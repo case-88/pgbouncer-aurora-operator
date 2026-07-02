@@ -131,8 +131,8 @@ func TestRoleServiceSelector(t *testing.T) {
 	if svc.Spec.Selector[LabelWriter] != "true" {
 		t.Fatalf("selector mismatch: %#v", svc.Spec.Selector)
 	}
-	if svc.Spec.Ports[0].TargetPort.IntVal != ListenPort(owner.Spec) {
-		t.Fatalf("targetPort should be explicitly rendered: %#v", svc.Spec.Ports[0])
+	if svc.Spec.Ports[0].TargetPort.StrVal != "pgbouncer" {
+		t.Fatalf("targetPort should use named container port: %#v", svc.Spec.Ports[0])
 	}
 	if svc.Spec.Ports[0].Protocol != corev1.ProtocolTCP {
 		t.Fatalf("protocol should be explicitly rendered: %#v", svc.Spec.Ports[0])
@@ -154,6 +154,37 @@ func TestRoleServiceDefaultName(t *testing.T) {
 	owner.Name = "sample"
 	if svc := RoleService(owner, v1alpha1.RoleWriter); svc == nil || svc.Name != "sample-writer" {
 		t.Fatalf("writer service should be rendered by default: %#v", svc)
+	}
+}
+
+func TestListenPortConfigDrivesDeploymentAndServices(t *testing.T) {
+	owner := &v1alpha1.PgBouncerAurora{}
+	owner.Name = "sample"
+	owner.Spec.PgBouncer.Image = "db/pgbouncer:1.25.2"
+	owner.Spec.PgBouncer.Config.PgBouncer = map[string]string{"listen_port": "15432"}
+	instance := domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-1"}, Replicas: 1}
+
+	deployment := InstanceDeployment(InstanceRenderInput{Owner: owner, Instance: instance})
+	container := deployment.Spec.Template.Spec.Containers[0]
+	if container.Ports[0].ContainerPort != 15432 {
+		t.Fatalf("container port mismatch: %#v", container.Ports[0])
+	}
+	if container.ReadinessProbe.TCPSocket.Port.IntVal != 15432 ||
+		container.LivenessProbe.TCPSocket.Port.IntVal != 15432 {
+		t.Fatalf("probe ports should follow listen_port: readiness=%#v liveness=%#v", container.ReadinessProbe, container.LivenessProbe)
+	}
+
+	for _, svc := range []*corev1.Service{
+		InstanceService(owner, instance),
+		RoleService(owner, v1alpha1.RoleWriter),
+	} {
+		port := svc.Spec.Ports[0]
+		if port.Port != 15432 {
+			t.Fatalf("%s service port mismatch: %#v", svc.Name, port)
+		}
+		if port.TargetPort.StrVal != "pgbouncer" {
+			t.Fatalf("%s targetPort should use named container port: %#v", svc.Name, port)
+		}
 	}
 }
 
@@ -306,7 +337,7 @@ func TestInstanceDeploymentAuthFileMountPathFollowsConfig(t *testing.T) {
 	}
 }
 
-func TestInstanceDeploymentAuthFileMountPathFollowsInstanceOverride(t *testing.T) {
+func TestInstanceDeploymentAuthFileMountPathIgnoresInstanceOverride(t *testing.T) {
 	owner := &v1alpha1.PgBouncerAurora{}
 	owner.Name = "sample"
 	owner.Spec.PgBouncer.Image = "db/pgbouncer:1.25.2"
@@ -324,8 +355,8 @@ func TestInstanceDeploymentAuthFileMountPathFollowsInstanceOverride(t *testing.T
 		Instance: domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-1"}, Replicas: 1},
 	})
 	overrideMount, ok := volumeMountByName(overrideDeployment.Spec.Template.Spec.Containers[0].VolumeMounts, "auth-file")
-	if !ok || overrideMount.MountPath != "/override/userlist.txt" {
-		t.Fatalf("override auth file mount mismatch: %#v", overrideMount)
+	if !ok || overrideMount.MountPath != "/base/userlist.txt" {
+		t.Fatalf("instance override must not change auth file mount path: %#v", overrideMount)
 	}
 
 	baseDeployment := InstanceDeployment(InstanceRenderInput{
