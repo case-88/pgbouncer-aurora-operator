@@ -393,7 +393,7 @@ TLS from PgBouncer to Aurora can be configured through PgBouncer settings such a
 | `spec.pgbouncer.replicas` | No | `1` | replicas | Default replica count for the per-instance PgBouncer Deployment. |
 | `spec.pgbouncer.config` | No | `{}` | PgBouncer config section | Structured PgBouncer config. See below. |
 | `spec.pgbouncer.instanceOverrides[]` | No | `[]` | list | Per-Aurora-instance enable/disable, replicas, and config overrides. |
-| `spec.pgbouncer.authFileSecretRef.name` | Yes | none | Secret name | Secret holding `userlist.txt`. Mounted at the default `auth_file` path `/etc/pgbouncer/userlist.txt`, or at the effective `[pgbouncer].auth_file` path when overridden. |
+| `spec.pgbouncer.authFileSecretRef.name` | Yes | none | Secret name | Secret holding `userlist.txt`. Mounted at the default `auth_file` path `/etc/pgbouncer/userlist.txt`, or at the effective path when global `[pgbouncer].auth_file` is overridden. |
 | `spec.pgbouncer.resources` | No | `{}` | Kubernetes `ResourceRequirements` | CPU/memory requests/limits for the main PgBouncer container. |
 | `spec.pgbouncer.labels` | No | `{}` | map[string]string | Extra labels on the generated PgBouncer Pod template. Operator-managed labels win on conflict. |
 | `spec.pgbouncer.annotations` | No | `{}` | map[string]string | Extra annotations on the generated PgBouncer Pod template. Operator-managed annotations win on conflict. |
@@ -421,25 +421,28 @@ or probe wiring beyond the fields above are not part of the v1alpha1 API.
 
 | Option | Required | Default | Description |
 |---|---:|---|---|
-| `spec.pgbouncer.config.pgbouncer` | No | `{auth_type: md5, auth_file: /etc/pgbouncer/userlist.txt, listen_addr: 0.0.0.0, listen_port: 6432}` | Rendered as `[pgbouncer]`. `listen_port` is the canonical value used by the container port, Services, and probes. `listen_addr`, `auth_file`, and `pidfile` can also be set here. |
-| `spec.pgbouncer.config.databases` | No | `{"*": {}}` | Rendered as `[databases]`. Each key is a database entry name. `host`/`port` are operator-managed per Aurora instance and ignored if provided. |
+| `spec.pgbouncer.config.pgbouncer` | No | `{auth_type: md5, auth_file: /etc/pgbouncer/userlist.txt, listen_addr: 0.0.0.0, listen_port: 6432}` | Rendered as `[pgbouncer]`. `listen_port`, `listen_addr`, `auth_file`, and `pidfile` are global-only settings and cannot be overridden per instance. |
+| `spec.pgbouncer.config.databases` | No | `{"*": {}}` | Rendered as `[databases]`. Each key is a database entry name. `host`/`port` are operator-managed per Aurora instance and ignored in both global config and instance overrides. |
 | `spec.pgbouncer.config.users` | No | `{}` | Rendered as `[users]`. |
 | `spec.pgbouncer.config.peers` | No | `{}` | Rendered as `[peers]`. |
 
-Operator-managed PgBouncer keys:
+Options handled by the operator:
 
 | Key | Value | Description |
 |---|---|---|
-| `[pgbouncer].listen_addr` | `spec.pgbouncer.config.pgbouncer.listen_addr` or `0.0.0.0` | The operator provides a default and it can be overridden. |
-| `[pgbouncer].listen_port` | `spec.pgbouncer.config.pgbouncer.listen_port` or `6432` | An allowed config key used by the generated resources. |
-| `[pgbouncer].auth_file` | `spec.pgbouncer.config.pgbouncer.auth_file` or `/etc/pgbouncer/userlist.txt` | The operator provides a default and it can be overridden. The `authFileSecretRef` Secret is automatically mounted at the effective path. |
-| `[pgbouncer].pidfile` | `spec.pgbouncer.config.pgbouncer.pidfile` | Optional PgBouncer key rendered only when set. |
-| `[databases].*.host` | Aurora instance endpoint | Rendered by the operator, not overridable. |
-| `[databases].*.port` | Aurora instance port | Rendered by the operator, not overridable. |
+| `[pgbouncer].listen_addr` | `spec.pgbouncer.config.pgbouncer.listen_addr` or `0.0.0.0` | Global config only; not allowed in instance overrides. Set it to an address the Kubernetes Service can reach. |
+| `[pgbouncer].listen_port` | `spec.pgbouncer.config.pgbouncer.listen_port` or `6432` | Global config only; not allowed in instance overrides. Used by the container port, Service port, and default probes. |
+| `[pgbouncer].auth_file` | `spec.pgbouncer.config.pgbouncer.auth_file` or `/etc/pgbouncer/userlist.txt` | Global config only; not allowed in instance overrides. The `authFileSecretRef` Secret is automatically mounted at the effective path. |
+| `[pgbouncer].pidfile` | `spec.pgbouncer.config.pgbouncer.pidfile` | Global config only; not allowed in instance overrides. Optional PgBouncer key rendered only when set. |
+| `[databases].*.host` | Aurora instance endpoint | Rendered per instance by the operator. Not overridable in global config or instance overrides. |
+| `[databases].*.port` | Aurora instance port | Rendered per instance by the operator. Not overridable in global config or instance overrides. |
 
 The operator does not validate arbitrary PgBouncer config keys.
-Except for the operator-managed keys above and parsing `listen_port` for the Kubernetes Service/container/probe ports, every provided `key: value` is rendered as-is into `pgbouncer.ini`.
-Invalid PgBouncer config is expected to fail at PgBouncer startup, not at CR admission time.
+Operator-handled keys are processed separately; for example, invalid `listen_port` values fall back to the default port.
+Ordinary PgBouncer `key: value` entries are rendered as-is into `pgbouncer.ini`, so invalid PgBouncer config is expected to fail at PgBouncer startup, not at CR admission time.
+
+> [!CAUTION]
+> Changing `[pgbouncer].listen_port` on an existing CR updates the generated ConfigMaps, Deployments, Pods, probes, and Services. Treat it as an operationally sensitive change in production.
 
 #### `spec.pgbouncer.instanceOverrides[]`
 
@@ -448,7 +451,7 @@ Invalid PgBouncer config is expected to fail at PgBouncer startup, not at CR adm
 | `spec.pgbouncer.instanceOverrides[].name` | Yes | none | Aurora DB instance identifier | Matches `server_id` from `aurora_replica_status()`. |
 | `spec.pgbouncer.instanceOverrides[].enabled` | No | `true` | boolean | Set to `false` to intentionally exclude that discovered instance from PgBouncer resources, monitor probes, and Writer/Reader Service membership. The instance remains visible in status as disabled. |
 | `spec.pgbouncer.instanceOverrides[].replicas` | No | `spec.pgbouncer.replicas` | replicas | PgBouncer Deployment replica count for that instance. |
-| `spec.pgbouncer.instanceOverrides[].config` | No | `{}` | PgBouncer config section | Deep-merged on top of `spec.pgbouncer.config` for that instance. |
+| `spec.pgbouncer.instanceOverrides[].config` | No | `{}` | PgBouncer config section | Deep-merged on top of `spec.pgbouncer.config` for that instance. `[pgbouncer].listen_port`, `[pgbouncer].listen_addr`, `[pgbouncer].auth_file`, `[pgbouncer].pidfile`, `[databases].*.host`, and `[databases].*.port` are operator-handled/global-only keys and cannot be overridden per instance. |
 
 #### `spec.services`
 
@@ -491,7 +494,7 @@ The PgBouncer auth file Secret referenced by `spec.pgbouncer.authFileSecretRef`:
 
 | Key | Required | Default | Unit | Description |
 |---|---:|---|---|---|
-| `userlist.txt` | Yes | none | file content | Mounted at the effective `[pgbouncer].auth_file` path (default `/etc/pgbouncer/userlist.txt`). Uses PgBouncer-compatible password entries. |
+| `userlist.txt` | Yes | none | file content | Mounted at the effective global `[pgbouncer].auth_file` path (default `/etc/pgbouncer/userlist.txt`). Uses PgBouncer-compatible password entries. |
 
 ### Operator
 

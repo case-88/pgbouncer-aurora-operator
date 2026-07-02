@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -20,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -51,14 +53,17 @@ type PgBouncerAuroraReconciler struct {
 	Scheme    *runtime.Scheme
 	Discovery Discovery
 	Monitor   Monitor
+	Recorder  events.EventRecorder
 
 	MaxConcurrentReconciles int
 	WatchName               string
 	ReconcileMinInterval    time.Duration
 	ScheduleEvents          <-chan event.GenericEvent
 
-	lastReconcileMu      sync.Mutex
-	lastReconcileStarted map[types.NamespacedName]time.Time
+	lastReconcileMu        sync.Mutex
+	lastReconcileStarted   map[types.NamespacedName]time.Time
+	ignoredOverrideMu      sync.Mutex
+	ignoredOverrideKeySets map[types.NamespacedName]string
 }
 
 const restartedAtAnnotation = "pgbouncer-aurora.io/restarted-at"
@@ -104,6 +109,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	if err := r.Get(ctx, req.NamespacedName, resource); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.forgetReconcileThrottle(req.NamespacedName)
+			r.forgetIgnoredInstanceOverridePgBouncerKeys(req.NamespacedName)
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
@@ -111,10 +117,12 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	if err := r.refreshResourceFromAPI(ctx, req.NamespacedName, resource); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.forgetReconcileThrottle(req.NamespacedName)
+			r.forgetIgnoredInstanceOverridePgBouncerKeys(req.NamespacedName)
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
 	}
+	r.reportIgnoredInstanceOverridePgBouncerKeys(req.NamespacedName, resource, log)
 	log.V(1).Info("reconcile started", "generation", resource.Generation, "observedGeneration", resource.Status.ObservedGeneration)
 	if r.Discovery == nil {
 		return ctrl.Result{}, fmt.Errorf("discovery is required")
@@ -331,6 +339,47 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 	log.V(1).Info("reconcile completed", "requeueAfter", result.RequeueAfter.String(), "duration", time.Since(started).String())
 	return result, nil
+}
+
+func (r *PgBouncerAuroraReconciler) reportIgnoredInstanceOverridePgBouncerKeys(key types.NamespacedName, resource *v1alpha1.PgBouncerAurora, log logr.Logger) {
+	ignored := render.IgnoredInstanceOverridePgBouncerKeys(resource.Spec)
+	if len(ignored) == 0 {
+		r.forgetIgnoredInstanceOverridePgBouncerKeys(key)
+		return
+	}
+	keys := strings.Join(ignored, ",")
+	if !r.markIgnoredInstanceOverridePgBouncerKeysChanged(key, keys) {
+		log.V(1).Info("ignored instance override PgBouncer options unchanged",
+			"keys", keys,
+			"reason", "operator-handled options are global-only")
+		return
+	}
+	log.Info("ignored instance override PgBouncer options",
+		"keys", keys,
+		"reason", "operator-handled options are global-only")
+	if r.Recorder != nil {
+		r.Recorder.Eventf(resource, nil, corev1.EventTypeWarning, "IgnoredInstanceOverrideOptions", "IgnoreInstanceOverrideOptions",
+			"ignored instance override PgBouncer options because they are operator-handled/global-only: %s", keys)
+	}
+}
+
+func (r *PgBouncerAuroraReconciler) markIgnoredInstanceOverridePgBouncerKeysChanged(key types.NamespacedName, keys string) bool {
+	r.ignoredOverrideMu.Lock()
+	defer r.ignoredOverrideMu.Unlock()
+	if r.ignoredOverrideKeySets == nil {
+		r.ignoredOverrideKeySets = map[types.NamespacedName]string{}
+	}
+	if r.ignoredOverrideKeySets[key] == keys {
+		return false
+	}
+	r.ignoredOverrideKeySets[key] = keys
+	return true
+}
+
+func (r *PgBouncerAuroraReconciler) forgetIgnoredInstanceOverridePgBouncerKeys(key types.NamespacedName) {
+	r.ignoredOverrideMu.Lock()
+	defer r.ignoredOverrideMu.Unlock()
+	delete(r.ignoredOverrideKeySets, key)
 }
 
 func (r *PgBouncerAuroraReconciler) applyWriterFailoverFastPath(ctx context.Context, resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, plan *planner.Output) error {

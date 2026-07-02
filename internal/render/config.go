@@ -17,6 +17,13 @@ const (
 	defaultPgBouncerListenPort int32 = 6432
 )
 
+var globalOnlyPgBouncerKeys = map[string]bool{
+	"auth_file":   true,
+	"listen_addr": true,
+	"listen_port": true,
+	"pidfile":     true,
+}
+
 func PgBouncerINI(spec v1alpha1.PgBouncerAuroraSpec, instance domain.InstanceObservation) string {
 	config := mergedConfig(spec, instance.Name)
 	pgbouncerConfig := map[string]string{
@@ -52,6 +59,26 @@ func ListenPort(spec v1alpha1.PgBouncerAuroraSpec) int32 {
 
 func AuthFilePath(spec v1alpha1.PgBouncerAuroraSpec, instanceName string) string {
 	return authFilePathFromConfig(mergedConfig(spec, instanceName))
+}
+
+func IgnoredInstanceOverridePgBouncerKeys(spec v1alpha1.PgBouncerAuroraSpec) []string {
+	var ignored []string
+	for _, override := range spec.PgBouncer.InstanceOverrides {
+		for key := range override.Config.PgBouncer {
+			if globalOnlyPgBouncerKeys[strings.ToLower(key)] {
+				ignored = append(ignored, fmt.Sprintf("%s.%s", override.Name, key))
+			}
+		}
+		for databaseName, options := range override.Config.Databases {
+			for key := range options {
+				if isManagedDatabaseKey(key) {
+					ignored = append(ignored, fmt.Sprintf("%s.databases.%s.%s", override.Name, databaseName, key))
+				}
+			}
+		}
+	}
+	sort.Strings(ignored)
+	return ignored
 }
 
 func authFilePathFromConfig(config v1alpha1.PgBouncerConfigSpec) string {
@@ -155,7 +182,7 @@ func mergedConfig(spec v1alpha1.PgBouncerAuroraSpec, instanceName string) v1alph
 		if override.Name != instanceName {
 			continue
 		}
-		mergeConfigInto(&config, override.Config)
+		mergeInstanceOverrideConfigInto(&config, override.Config)
 	}
 	return config
 }
@@ -169,14 +196,14 @@ func deepCopyConfig(in v1alpha1.PgBouncerConfigSpec) v1alpha1.PgBouncerConfigSpe
 	}
 }
 
-func mergeConfigInto(base *v1alpha1.PgBouncerConfigSpec, overlay v1alpha1.PgBouncerConfigSpec) {
-	mergeStringMapInto(&base.PgBouncer, overlay.PgBouncer)
+func mergeInstanceOverrideConfigInto(base *v1alpha1.PgBouncerConfigSpec, overlay v1alpha1.PgBouncerConfigSpec) {
+	mergeStringMapIntoIgnoring(&base.PgBouncer, overlay.PgBouncer, globalOnlyPgBouncerKeys)
 	mergeStringMapMapInto(&base.Databases, overlay.Databases)
 	mergeStringMapMapInto(&base.Users, overlay.Users)
 	mergeStringMapMapInto(&base.Peers, overlay.Peers)
 }
 
-func mergeStringMapInto(base *map[string]string, overlay map[string]string) {
+func mergeStringMapIntoIgnoring(base *map[string]string, overlay map[string]string, ignored map[string]bool) {
 	if len(overlay) == 0 {
 		return
 	}
@@ -184,6 +211,9 @@ func mergeStringMapInto(base *map[string]string, overlay map[string]string) {
 		*base = map[string]string{}
 	}
 	for key, value := range overlay {
+		if ignored != nil && ignored[strings.ToLower(key)] {
+			continue
+		}
 		(*base)[key] = value
 	}
 }

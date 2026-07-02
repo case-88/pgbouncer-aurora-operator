@@ -215,7 +215,7 @@ func InstanceService(owner *v1alpha1.PgBouncerAurora, instance domain.InstancePl
 				Name:       "pgbouncer",
 				Protocol:   corev1.ProtocolTCP,
 				Port:       listenPort,
-				TargetPort: intstr.FromInt(int(listenPort)),
+				TargetPort: intstr.FromString("pgbouncer"),
 			}},
 		},
 	}
@@ -257,7 +257,7 @@ func RoleService(owner *v1alpha1.PgBouncerAurora, role v1alpha1.Role) *corev1.Se
 				Name:       "pgbouncer",
 				Protocol:   corev1.ProtocolTCP,
 				Port:       listenPort,
-				TargetPort: intstr.FromInt(int(listenPort)),
+				TargetPort: intstr.FromString("pgbouncer"),
 			}},
 		},
 	}

@@ -130,21 +130,76 @@ func TestPgBouncerINIProtectsManagedKeysButAllowsConfigurableListenAddrAuthFileA
 	}
 }
 
-func TestAuthFilePathUsesInstanceOverride(t *testing.T) {
+func TestPgBouncerINIInstanceOverrideIgnoresGlobalOnlyPgBouncerKeys(t *testing.T) {
 	spec := v1alpha1.PgBouncerAuroraSpec{}
-	spec.PgBouncer.Config.PgBouncer = map[string]string{"auth_file": "/base/userlist.txt"}
+	spec.PgBouncer.Config.PgBouncer = map[string]string{
+		"auth_file":         "/base/userlist.txt",
+		"default_pool_size": "300",
+		"listen_addr":       "0.0.0.0",
+		"listen_port":       "16432",
+		"pidfile":           "/tmp/base.pid",
+	}
 	spec.PgBouncer.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{
 		Name: "db-1",
 		Config: v1alpha1.PgBouncerConfigSpec{
-			PgBouncer: map[string]string{"auth_file": "/override/userlist.txt"},
+			PgBouncer: map[string]string{
+				"AUTH_FILE":         "/override/userlist.txt",
+				"default_pool_size": "100",
+				"Listen_Addr":       "127.0.0.1",
+				"Listen_Port":       "25432",
+				"PIDFILE":           "/tmp/override.pid",
+			},
+			Databases: map[string]map[string]string{
+				"*": {
+					"host": "override.example",
+					"port": "15432",
+					"user": "svc",
+				},
+			},
 		},
 	}}
 
-	if got := AuthFilePath(spec, "db-1"); got != "/override/userlist.txt" {
-		t.Fatalf("override auth file path = %q", got)
+	ini := PgBouncerINI(spec, domain.InstanceObservation{Name: "db-1", Endpoint: "db-1.example"})
+	for _, expected := range []string{
+		"auth_file = /base/userlist.txt",
+		"default_pool_size = 100",
+		"listen_addr = 0.0.0.0",
+		"listen_port = 16432",
+		"pidfile = /tmp/base.pid",
+	} {
+		if !strings.Contains(ini, expected) {
+			t.Fatalf("missing %q in:\n%s", expected, ini)
+		}
 	}
-	if got := AuthFilePath(spec, "db-2"); got != "/base/userlist.txt" {
-		t.Fatalf("base auth file path = %q", got)
+	for _, unexpected := range []string{
+		"AUTH_FILE = /override/userlist.txt",
+		"Listen_Addr = 127.0.0.1",
+		"Listen_Port = 25432",
+		"PIDFILE = /tmp/override.pid",
+		"host=override.example",
+		"port=15432",
+	} {
+		if strings.Contains(ini, unexpected) {
+			t.Fatalf("unexpected %q in:\n%s", unexpected, ini)
+		}
+	}
+
+	if got := AuthFilePath(spec, "db-1"); got != "/base/userlist.txt" {
+		t.Fatalf("instance override must not change auth file path: %q", got)
+	}
+
+	ignored := IgnoredInstanceOverridePgBouncerKeys(spec)
+	for _, expected := range []string{
+		"db-1.AUTH_FILE",
+		"db-1.Listen_Addr",
+		"db-1.Listen_Port",
+		"db-1.PIDFILE",
+		"db-1.databases.*.host",
+		"db-1.databases.*.port",
+	} {
+		if !containsString(ignored, expected) {
+			t.Fatalf("ignored keys missing %q in %#v", expected, ignored)
+		}
 	}
 }
 
@@ -171,4 +226,13 @@ func TestPgBouncerINIRendersArbitraryConfigKeysWithoutValidation(t *testing.T) {
 			t.Fatalf("missing %q in:\n%s", expected, ini)
 		}
 	}
+}
+
+func containsString(values []string, target string) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
 }

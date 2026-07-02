@@ -210,6 +210,7 @@ func main() {
 			Metadata: metadataResolver,
 		},
 		Monitor:                 pgmonitor.ProbeMonitor{Client: mgr.GetClient(), DBFactory: dbFactory, WorkersPerCR: workersPerCR},
+		Recorder:                mgr.GetEventRecorder("pgbouncer-aurora-operator"),
 		MaxConcurrentReconciles: maxConcurrentReconciles,
 		WatchName:               watchTarget,
 		ReconcileMinInterval:    reconcileMinInterval,

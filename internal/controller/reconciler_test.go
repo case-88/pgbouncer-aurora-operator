@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -158,6 +159,88 @@ func TestReconcileCreatesInstanceAndRoleResources(t *testing.T) {
 		if !hasCondition(updated.Status.Conditions, condition.typ, condition.status) {
 			t.Fatalf("%s=%s condition missing: %#v", condition.typ, condition.status, updated.Status.Conditions)
 		}
+	}
+}
+
+func TestReconcileRecordsEventForIgnoredInstanceOverridePgBouncerKeys(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	resource := sampleResource()
+	resource.Spec.PgBouncer.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{
+		Name: "db-1",
+		Config: v1alpha1.PgBouncerConfigSpec{
+			PgBouncer: map[string]string{
+				"auth_file":   "/override/userlist.txt",
+				"listen_port": "15432",
+			},
+		},
+	}}
+	client := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource).Build()
+	recorder := events.NewFakeRecorder(4)
+	reconciler := &PgBouncerAuroraReconciler{
+		Client:   client,
+		Scheme:   scheme,
+		Recorder: recorder,
+		Discovery: fakeDiscovery{result: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{
+			Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleWriter,
+		}}}},
+		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{
+			"db-1": {Healthy: true, ReadyReplicas: 1},
+		}},
+	}
+
+	_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}})
+	if err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+
+	select {
+	case event := <-recorder.Events:
+		for _, expected := range []string{"Warning", "IgnoredInstanceOverrideOptions", "db-1.auth_file", "db-1.listen_port"} {
+			if !strings.Contains(event, expected) {
+				t.Fatalf("event missing %q: %s", expected, event)
+			}
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("expected ignored override warning event")
+	}
+
+	_, err = reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}})
+	if err != nil {
+		t.Fatalf("second reconcile failed: %v", err)
+	}
+	select {
+	case event := <-recorder.Events:
+		t.Fatalf("ignored override event should not repeat when key set is unchanged: %s", event)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestReconcileForgetsIgnoredInstanceOverrideKeysOnNotFound(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	key := types.NamespacedName{Name: "sample", Namespace: "default"}
+	client := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).Build()
+	reconciler := &PgBouncerAuroraReconciler{
+		Client: client,
+		Scheme: scheme,
+		lastReconcileStarted: map[types.NamespacedName]time.Time{
+			key: time.Now(),
+		},
+		ignoredOverrideKeySets: map[types.NamespacedName]string{
+			key: "db-1.auth_file",
+		},
+	}
+
+	_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+	if err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+	if _, exists := reconciler.lastReconcileStarted[key]; exists {
+		t.Fatalf("reconcile throttle cache was not cleared")
+	}
+	if _, exists := reconciler.ignoredOverrideKeySets[key]; exists {
+		t.Fatalf("ignored override key cache was not cleared")
 	}
 }
 

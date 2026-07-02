@@ -66,17 +66,22 @@ spec:
     # Default replica count for every per-instance PgBouncer Deployment.
     replicas: 1
 
-    # Structured PgBouncer ini config. Unknown keys are rendered as-is and are
-    # validated by PgBouncer at startup, not by the operator.
+    # Structured PgBouncer ini config. Unknown PgBouncer keys are rendered
+    # as-is and validated by PgBouncer at startup. Operator-handled keys are
+    # processed separately.
     config:
       pgbouncer:
-        # auth_file, listen_addr, listen_port, and pidfile can be overridden.
-        # The userlist Secret is mounted at the effective auth_file path.
+        # auth_file, listen_addr, listen_port, and pidfile are global-only
+        # PgBouncer options handled by the operator. They cannot be overridden
+        # per instance. The userlist Secret is mounted at the effective
+        # auth_file path.
         auth_file: /etc/pgbouncer/userlist.txt
         listen_addr: 0.0.0.0
         pidfile: /tmp/pgbouncer.pid
 
         # listen_port is also used for generated Services and default probes.
+        # Changing it on an existing CR is operationally sensitive in
+        # production because Services and Pods are updated.
         listen_port: "6432"
         pool_mode: transaction
         max_client_conn: "8000"
@@ -89,7 +94,8 @@ spec:
         ignore_startup_parameters: extra_float_digits
       databases:
         # The operator always renders host/port for each discovered Aurora
-        # instance. User-provided host/port values are ignored.
+        # instance. User-provided host/port values are ignored in both global
+        # config and instance overrides.
         "*":
           user: svc
       users: {}
@@ -101,6 +107,9 @@ spec:
     # exclude a discovered instance from PgBouncer resources, monitor probes,
     # and Writer/Reader Service membership.
     # config is deep-merged over the common config when the instance is enabled.
+    # Operator-handled/global-only keys cannot be overridden here:
+    # [pgbouncer].listen_port, listen_addr, auth_file, pidfile, and
+    # [databases].*.host/port.
     instanceOverrides:
       - name: example-pg-instance-1
         replicas: 2
