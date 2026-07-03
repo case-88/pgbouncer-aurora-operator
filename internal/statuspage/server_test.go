@@ -25,6 +25,7 @@ func TestRefreshBuildsSnapshotFromCRStatus(t *testing.T) {
 	ready.Status.LastDiscoveryTime = &now
 	ready.Status.LastMonitorTime = &now
 	ready.Status.LastAppliedTime = &now
+	ready.Status.OperatorClaim = v1alpha1.OperatorClaimStatus{OperatorID: "db/operator", LeaseName: "pgba-claim-ready", LastClaimTime: &now}
 	ready.Status.LastAppliedMembership = v1alpha1.MembershipStatus{Writer: []string{"ready-w"}, Reader: []string{"ready-r"}}
 	ready.Status.ServiceSummary.Writer.Members = 1
 	ready.Status.ServiceSummary.Reader.Members = 1
@@ -63,6 +64,19 @@ func TestRefreshBuildsSnapshotFromCRStatus(t *testing.T) {
 	}
 	if snapshot.Resources[0].Name != "degraded" || snapshot.Resources[0].State != "Degraded" {
 		t.Fatalf("resources should be sorted with state: %#v", snapshot.Resources)
+	}
+	var readyStatus *ResourceStatus
+	for i := range snapshot.Resources {
+		if snapshot.Resources[i].Name == "ready" {
+			readyStatus = &snapshot.Resources[i]
+			break
+		}
+	}
+	if readyStatus == nil {
+		t.Fatalf("ready resource missing from snapshot: %#v", snapshot.Resources)
+	}
+	if readyStatus.OperatorClaim.OperatorID != "db/operator" || readyStatus.OperatorClaim.LeaseName != "pgba-claim-ready" || readyStatus.OperatorClaim.LastClaimTime == nil {
+		t.Fatalf("operator claim missing from snapshot: %#v", readyStatus.OperatorClaim)
 	}
 }
 

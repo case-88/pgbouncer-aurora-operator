@@ -842,6 +842,7 @@ const statusHTML = `<!doctype html>
       }
       document.getElementById("selectedNamespace").textContent = item.namespace;
       var membership = item.lastAppliedMembership || {};
+      var operatorClaim = item.operatorClaim || {};
       var instances = arrayValue(item.instances);
       var conditions = arrayValue(item.conditions);
       detail.innerHTML =
@@ -853,6 +854,9 @@ const statusHTML = `<!doctype html>
         '<div class="time-item"><span class="time-label">Discovery</span><span class="time-value">' + escapeHtml(formatTime(item.lastDiscoveryTime)) + '</span></div>' +
         '<div class="time-item"><span class="time-label">Monitor</span><span class="time-value">' + escapeHtml(formatTime(item.lastMonitorTime)) + '</span></div>' +
         '<div class="time-item"><span class="time-label">Applied</span><span class="time-value">' + escapeHtml(formatTime(item.lastAppliedTime)) + '</span></div>' +
+        '<div class="time-item"><span class="time-label">Claim owner</span><span class="time-value">' + escapeHtml(operatorClaim.operatorId || "-") + '</span></div>' +
+        '<div class="time-item"><span class="time-label">Claim lease</span><span class="time-value">' + escapeHtml(operatorClaim.leaseName || "-") + '</span></div>' +
+        '<div class="time-item"><span class="time-label">Claimed</span><span class="time-value">' + escapeHtml(formatTime(operatorClaim.lastClaimTime)) + '</span></div>' +
         '<div class="time-item"><span class="time-label">Discovery failures</span><span class="time-value">' + (item.consecutiveDiscoveryFailures || 0) + '</span></div>' +
         '<div class="time-item"><span class="time-label">Writer members</span><span class="time-value">' + escapeHtml(arrayValue(membership.writer).join(", ") || "-") + '</span></div>' +
         '<div class="time-item"><span class="time-label">Reader members</span><span class="time-value">' + escapeHtml(arrayValue(membership.reader).join(", ") || "-") + '</span></div>' +

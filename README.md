@@ -621,7 +621,7 @@ What it shows:
 - **Top summary** — number of managed CRs, Writer/Reader Service member counts, and degraded/frozen CR counts.
 - **Managed CRs** — all CRs the operator watches with each one's state (Ready/Degraded/Frozen), generation, and Writer/Reader counts.
 - **Selected CR detail**
-  - *Lifecycle* — last discovery/monitor/applied times, consecutive discovery failures, and current Writer/Reader members.
+  - *Lifecycle* — last discovery/monitor/applied times, ownership claim owner, Lease name, claim time, consecutive discovery failures, and current Writer/Reader members.
   - *Services* — candidates/healthy/members/ready counts per Writer/Reader role Service.
   - *Instances* — role/health/ready/AZ/`DbiResourceId`/endpoint per Instance.
   - *Conditions* — `DiscoveryTrusted`, `MonitorSucceeded`, `Reconciled`, `Frozen`, `BackendHealthy`, `WriterReady`, `ReaderReady`, `ReaderFallback`, `Degraded`, and so on.
