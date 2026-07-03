@@ -1272,20 +1272,27 @@ func TestReaderFallbackDoesNotDegradeCluster(t *testing.T) {
 		Reasons: []string{"reader fallback to writer"},
 	}
 
-	status, reason, message := degradedCondition(
-		domain.DiscoveryResult{Trusted: true},
-		plan,
-		"",
-		metav1.ConditionTrue,
-		"",
-		metav1.ConditionTrue,
-		"",
-		metav1.ConditionTrue,
-		"",
-		"",
-	)
-	if status != metav1.ConditionFalse || reason != "Healthy" || message != "" {
-		t.Fatalf("reader fallback should not degrade cluster: status=%s reason=%s message=%q", status, reason, message)
+	for _, planReason := range []string{
+		"reader fallback to writer",
+		"reader fallback to writer: no confirmed reader",
+		"reader fallback carried: cached health",
+	} {
+		plan.Reasons = []string{planReason}
+		status, reason, message := degradedCondition(
+			domain.DiscoveryResult{Trusted: true},
+			plan,
+			"",
+			metav1.ConditionTrue,
+			"",
+			metav1.ConditionTrue,
+			"",
+			metav1.ConditionTrue,
+			"",
+			"",
+		)
+		if status != metav1.ConditionFalse || reason != "Healthy" || message != "" {
+			t.Fatalf("reader fallback %q should not degrade cluster: status=%s reason=%s message=%q", planReason, status, reason, message)
+		}
 	}
 }
 
