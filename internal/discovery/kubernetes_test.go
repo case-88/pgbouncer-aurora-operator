@@ -180,8 +180,9 @@ func TestKubernetesRowSourceRedactsEncodedPasswordInEndpointErrors(t *testing.T)
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
-	// DSN 특수문자(@ :) 포함 패스워드 — ConnString 이 percent-encoding 하므로
-	// 드라이버 에러에는 인코딩된 형태(s3cr3t%3Ap%40ss)로 노출될 수 있다.
+	// The password contains DSN-special characters (@ and :). ConnString
+	// percent-encodes credentials, so driver errors can expose the encoded
+	// form (s3cr3t%3Ap%40ss) instead of the raw value.
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "db-auth", Namespace: "default"}, Data: map[string][]byte{
 		"username": []byte("svc"),
 		"password": []byte("s3cr3t:p@ss"),
