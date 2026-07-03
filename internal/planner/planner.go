@@ -228,7 +228,15 @@ func previousMissingWriterBeforeRemoveThreshold(resource *v1alpha1.PgBouncerAuro
 }
 
 func stabilizeReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, missingInstances []v1alpha1.MissingInstanceStatus, cachedHealth bool) {
-	if !cachedHealth && confirmedReaderFallbackRequired(out) {
+	if cachedHealth {
+		if !out.ReaderFallbackSuppressed && readerEmptyFallbackEnabled(resource) && len(out.Membership.Writer) > 0 {
+			carried := intersectMembership(resource.Status.LastAppliedMembership.Reader, out.Membership.Writer)
+			if len(carried) > 0 {
+				out.Membership.Reader = mergeMembership(out.Membership.Reader, carried)
+				out.Reasons = append(out.Reasons, "reader fallback carried: cached health")
+			}
+		}
+	} else if confirmedReaderFallbackRequired(out) {
 		if out.ReaderFallbackSuppressed {
 			out.Reasons = append(out.Reasons, "reader fallback suppressed: "+out.ReaderFallbackSuppressedReason)
 			return
@@ -319,6 +327,21 @@ func membershipContainsAny(values []string, candidates []string) bool {
 		}
 	}
 	return false
+}
+
+func intersectMembership(left []string, right []string) []string {
+	if len(left) == 0 || len(right) == 0 {
+		return nil
+	}
+	rightSet := stringSet(right)
+	out := make([]string, 0, len(left))
+	for _, value := range left {
+		if rightSet[value] {
+			out = append(out, value)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func mergeMembership(base []string, additions []string) []string {

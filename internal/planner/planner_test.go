@@ -514,6 +514,34 @@ func TestPlanCachedHealthDoesNotReevaluateConfirmedFallback(t *testing.T) {
 	}
 }
 
+func TestPlanCachedHealthCarriesActiveReaderFallback(t *testing.T) {
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Status.LastAppliedMembership.Reader = []string{"db-new", "db-old"}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName: "db-new",
+		Role:         v1alpha1.RoleWriter,
+		Healthy:      true,
+	}, {
+		InstanceName: "db-old",
+		Role:         v1alpha1.RoleReader,
+		Healthy:      true,
+	}}
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		CachedHealth:     true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-new", Role: domain.RoleWriter},
+			{Name: "db-old", Role: domain.RoleReader},
+		},
+	})
+
+	if !sameMembers(out.Membership.Reader, []string{"db-new", "db-old"}) {
+		t.Fatalf("cached health should carry active writer fallback membership: %#v", out.Membership.Reader)
+	}
+}
+
 func TestPlanPreservesMissingReaderBeforeRemoveThreshold(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.RecoveryThreshold = 1
