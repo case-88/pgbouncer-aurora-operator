@@ -679,6 +679,97 @@ func TestPlanCachedHealthDoesNotRecontaminateAfterFallbackClears(t *testing.T) {
 	}
 }
 
+func TestPlanCachedHealthIntroducesFallbackForConfirmedUnhealthyReader(t *testing.T) {
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Status.LastAppliedMembership.Writer = []string{"db-writer"}
+	resource.Status.LastAppliedMembership.Reader = []string{"db-reader"}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName:  "db-writer",
+		Role:          v1alpha1.RoleWriter,
+		Healthy:       true,
+		ReadyReplicas: 1,
+	}, {
+		InstanceName:        "db-reader",
+		Role:                v1alpha1.RoleReader,
+		Healthy:             false,
+		ReadyReplicas:       1,
+		ConsecutiveFailures: 3,
+		Reason:              "direct db probe failed: connection refused",
+	}}
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		CachedHealth:     true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-writer", Role: domain.RoleWriter},
+			{Name: "db-reader", Role: domain.RoleReader},
+		},
+	})
+
+	if !sameMembers(out.Membership.Reader, []string{"db-reader", "db-writer"}) {
+		t.Fatalf("cached health should introduce writer fallback for confirmed unhealthy reader: %#v", out.Membership.Reader)
+	}
+}
+
+func TestPlanCachedHealthDoesNotIntroduceFallbackBelowFailureThreshold(t *testing.T) {
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Status.LastAppliedMembership.Writer = []string{"db-writer"}
+	resource.Status.LastAppliedMembership.Reader = []string{"db-reader"}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName:  "db-writer",
+		Role:          v1alpha1.RoleWriter,
+		Healthy:       true,
+		ReadyReplicas: 1,
+	}, {
+		InstanceName:        "db-reader",
+		Role:                v1alpha1.RoleReader,
+		Healthy:             false,
+		ReadyReplicas:       1,
+		ConsecutiveFailures: 1,
+		Reason:              "direct db probe failed: connection refused",
+	}}
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		CachedHealth:     true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-writer", Role: domain.RoleWriter},
+			{Name: "db-reader", Role: domain.RoleReader},
+		},
+	})
+
+	if !sameMembers(out.Membership.Reader, []string{"db-reader"}) {
+		t.Fatalf("cached health should not introduce fallback below failureThreshold: %#v", out.Membership.Reader)
+	}
+}
+
+func TestPlanCachedHealthDoesNotIntroduceFallbackForUnprobedReader(t *testing.T) {
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Status.LastAppliedMembership.Writer = []string{"db-writer"}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName:  "db-writer",
+		Role:          v1alpha1.RoleWriter,
+		Healthy:       true,
+		ReadyReplicas: 1,
+	}}
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		CachedHealth:     true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-writer", Role: domain.RoleWriter},
+			{Name: "db-new-reader", Role: domain.RoleReader},
+		},
+	})
+
+	if !sameMembers(out.Membership.Reader, []string{"db-new-reader"}) {
+		t.Fatalf("cached health should not introduce fallback for never-probed reader: %#v", out.Membership.Reader)
+	}
+}
+
 func TestPlanCachedHealthDisabledOnlyReaderSuppressesFallback(t *testing.T) {
 	disabled := false
 	resource := &v1alpha1.PgBouncerAurora{}

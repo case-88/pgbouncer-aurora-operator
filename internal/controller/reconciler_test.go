@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -1255,6 +1256,98 @@ func TestReconcileClearsReaderFallbackOnCachedHealthyReader(t *testing.T) {
 	}
 	if !hasCondition(updated.Status.Conditions, "Degraded", metav1.ConditionFalse) {
 		t.Fatalf("Degraded should transition to false: %#v", updated.Status.Conditions)
+	}
+}
+
+func TestScheduledReconcileAppliesConfirmedReaderFallback(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	now := metav1.NewTime(time.Now().Truncate(time.Second))
+	resource := sampleResource()
+	resource.Generation = 1
+	resource.Spec.Discovery.Interval = metav1.Duration{Duration: time.Hour}
+	resource.Spec.Monitor.Interval = metav1.Duration{Duration: time.Hour}
+	resource.Status.ObservedGeneration = 1
+	resource.Status.LastAppliedTime = &now
+	resource.Status.LastDiscoveryTime = &now
+	resource.Status.LastMonitorTime = &now
+	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{
+		{InstanceName: "db-new", Endpoint: "db-new.example", Port: 5432, Role: v1alpha1.RoleWriter, AvailabilityZone: "ap-northeast-2a"},
+		{InstanceName: "db-old", Endpoint: "db-old.example", Port: 5432, Role: v1alpha1.RoleReader, AvailabilityZone: "ap-northeast-2c"},
+	}
+	resource.Status.TopologyHash = hashObject(resource.Status.LastKnownTopology.Instances)
+	resource.Status.LastAppliedMembership.Writer = []string{"db-new"}
+	resource.Status.LastAppliedMembership.Reader = []string{"db-old"}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName:         "db-new",
+		Endpoint:             "db-new.example",
+		Port:                 5432,
+		Role:                 v1alpha1.RoleWriter,
+		AvailabilityZone:     "ap-northeast-2a",
+		Healthy:              true,
+		ReadyReplicas:        1,
+		DesiredReplicas:      1,
+		ConsecutiveSuccesses: 3,
+		Reason:               "healthy",
+	}, {
+		InstanceName:        "db-old",
+		Endpoint:            "db-old.example",
+		Port:                5432,
+		Role:                v1alpha1.RoleReader,
+		AvailabilityZone:    "ap-northeast-2c",
+		Healthy:             false,
+		ReadyReplicas:       1,
+		DesiredReplicas:     1,
+		ConsecutiveFailures: 3,
+		Reason:              "direct db probe failed: connection refused",
+	}}
+	resource.Status.Conditions = []metav1.Condition{
+		{Type: "DiscoveryTrusted", Status: metav1.ConditionTrue},
+	}
+	discovery := &countingDiscovery{result: domain.DiscoveryResult{Trusted: true}}
+	monitor := &countingMonitor{health: map[string]domain.HealthStatus{}}
+	newWriterPod := readyManagedPod(resource, "pod-db-new", "db-new")
+	newWriterPod.Labels[render.LabelWriter] = "true"
+	oldReaderPod := readyManagedPod(resource, "pod-db-old", "db-old")
+	oldReaderPod.Labels[render.LabelReader] = "true"
+	client := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(resource, newWriterPod, oldReaderPod).
+		Build()
+	reconciler := &PgBouncerAuroraReconciler{
+		Client:         client,
+		Scheme:         scheme,
+		Discovery:      discovery,
+		Monitor:        monitor,
+		ScheduleEvents: make(chan event.GenericEvent),
+	}
+
+	_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}})
+	if err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+	if discovery.calls != 0 || monitor.calls != 0 {
+		t.Fatalf("scheduled reconcile should not run checks: discovery=%d monitor=%d", discovery.calls, monitor.calls)
+	}
+	updated := &v1alpha1.PgBouncerAurora{}
+	if err := client.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
+		t.Fatalf("get status failed: %v", err)
+	}
+	reader := append([]string(nil), updated.Status.LastAppliedMembership.Reader...)
+	sort.Strings(reader)
+	if len(reader) != 2 || reader[0] != "db-new" || reader[1] != "db-old" {
+		t.Fatalf("scheduled reconcile should introduce writer fallback for confirmed unhealthy reader: %#v", updated.Status.LastAppliedMembership.Reader)
+	}
+	if !updated.Status.ServiceSummary.Reader.FallbackFromWriter {
+		t.Fatalf("reader fallback summary should be set: %#v", updated.Status.ServiceSummary.Reader)
+	}
+	writerPod := &corev1.Pod{}
+	if err := client.Get(ctx, types.NamespacedName{Name: "pod-db-new", Namespace: resource.Namespace}, writerPod); err != nil {
+		t.Fatalf("get writer pod failed: %v", err)
+	}
+	if writerPod.Labels[render.LabelReader] != "true" {
+		t.Fatalf("writer pod should carry member-reader fallback label: %#v", writerPod.Labels)
 	}
 }
 
