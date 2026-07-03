@@ -38,6 +38,12 @@ spec:
             {{- if .Values.controller.leaderElect }}
             - --leader-elect
             {{- end }}
+            - --leader-election-id=$(LEADER_ELECTION_ID)
+            {{- if .Values.operatorId }}
+            - --operator-id=$(OPERATOR_ID)
+            {{- end }}
+            - --operator-claim-ttl=$(OPERATOR_CLAIM_TTL)
+            - --operator-claim-renew-interval=$(OPERATOR_CLAIM_RENEW_INTERVAL)
             - --aws-region={{ .Values.aws.region }}
             - --watch-namespace=$(WATCH_NAMESPACE)
             - --watch-names=$(WATCH_NAMES)
@@ -57,12 +63,19 @@ spec:
             {{- end }}
           env:
             - name: WATCH_NAMESPACE
-              valueFrom:
-                fieldRef:
-                  apiVersion: v1
-                  fieldPath: metadata.namespace
+              value: {{ include "pgbouncer-aurora-operator.watchNamespace" . | quote }}
             - name: WATCH_NAMES
-              value: {{ .Values.watch.names | quote }}
+              value: {{ include "pgbouncer-aurora-operator.watchNames" . | quote }}
+            - name: LEADER_ELECTION_ID
+              value: {{ include "pgbouncer-aurora-operator.leaderElectionId" . | quote }}
+            {{- if .Values.operatorId }}
+            - name: OPERATOR_ID
+              value: {{ .Values.operatorId | quote }}
+            {{- end }}
+            - name: OPERATOR_CLAIM_TTL
+              value: {{ .Values.controller.operatorClaimTTL | quote }}
+            - name: OPERATOR_CLAIM_RENEW_INTERVAL
+              value: {{ .Values.controller.operatorClaimRenewInterval | quote }}
             - name: STATUS_REFRESH_MIN_INTERVAL
               value: {{ .Values.status.refreshMinInterval | quote }}
             - name: STATUS_RECENT_WINDOW

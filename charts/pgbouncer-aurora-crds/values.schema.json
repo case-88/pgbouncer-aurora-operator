@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "resourcePolicy": {
+      "type": "object",
+      "properties": {
+        "keep": {
+          "type": "boolean",
+          "description": "Add helm.sh/resource-policy=keep to the PgBouncerAurora CRD."
+        }
+      }
+    }
+  }
+}
