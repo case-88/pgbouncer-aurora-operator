@@ -535,6 +535,10 @@ Only the public operational flags are listed below. Discovery/Monitor execution 
 | `--metrics-bind-address` | `:8080` | address | Metrics bind address. |
 | `--health-probe-bind-address` | `:8081` | address | Health/readiness probe bind address. |
 | `--leader-elect` | `false` | boolean | Enable controller-runtime leader election. The default manifest passes this flag. |
+| `--leader-election-id` | auto-detected Deployment identity, then built-in fallback | string | Leader election Lease name. Replicas of the same operator Deployment must share this value. Different operator Deployments in the same namespace should use different values. |
+| `--operator-id` | auto-detected Deployment identity, then leader election ID | string | Stable identity written to CR ownership claim Leases. Same-Deployment replicas must share this value. |
+| `--operator-claim-ttl` | `OPERATOR_CLAIM_TTL` or `60s` | Go duration | Lease duration for per-CR ownership claims. Another operator may take over after this expires. |
+| `--operator-claim-renew-interval` | `OPERATOR_CLAIM_RENEW_INTERVAL` or `10s` | Go duration | Renew interval for per-CR ownership claim Leases. |
 | `--aws-region` | `""` | AWS region | Single AWS region for RDS metadata lookups. Must match the Aurora region the managed CRs use. The default manifest sets `ap-northeast-2`. |
 | `--rds-metadata-refresh-interval` | `RDS_METADATA_REFRESH_INTERVAL` or `1m` | Go duration | Shared RDS metadata refresh interval for AZ/`DbiResourceId` enrichment. Values below `10s` are clamped to `10s`. |
 | `--aws-api-qps` | `AWS_API_QPS` or `1` | requests/sec | Defensive AWS API limiter for the shared metadata worker. Normal load is already bounded by cluster de-duplication and the refresh interval. |
@@ -549,6 +553,33 @@ Only the public operational flags are listed below. Discovery/Monitor execution 
 | `--status-recent-window` | `STATUS_RECENT_WINDOW` or `1m` | Go duration | Time window used to highlight recently changed `/status` items. Values are clamped to `1m`–`24h`. |
 | `--zap-devel` | `false` | boolean | Enable development-mode logging. |
 
+The operator detects its Deployment identity from `POD_NAME`/`POD_NAMESPACE`
+and the owner chain `Pod -> ReplicaSet -> Deployment`. That identity is used
+for the default leader election ID and per-CR ownership claims. If detection is
+not possible, the built-in fallback remains available and a warning is logged.
+
+Each managed `PgBouncerAurora` has a namespaced Lease named
+`pgba-claim-<cr-name>` that records which operator Deployment owns it. Discovery,
+monitoring, RDS metadata refresh, status updates, and child-resource writes all
+check this claim. To manually hand a CR to another operator, stop or exclude the
+old operator and delete the claim Lease:
+
+```bash
+kubectl -n <namespace> delete lease pgba-claim-<cr-name>
+```
+
+The status field `.status.operatorClaim.operatorId` is updated when ownership is
+acquired or taken over, but heartbeat renewals are stored only in the Lease to
+avoid noisy CR status writes.
+
+Claim renewal currently piggybacks on reconcile, discovery, monitor, and shared
+RDS metadata worker activity. Keep the effective discovery/monitor intervals at
+or below half of `--operator-claim-ttl`, or increase the claim TTL. If a CR's
+configured intervals exceed half the TTL, the scheduler logs a warning because a
+mixed deployment can otherwise see ownership ping-pong. In a handoff, takeover
+latency is roughly `claim TTL + the other operator's next job/reconcile
+interval`; delete the claim Lease manually when immediate handoff is required.
+
 ### Role Binding
 
 The operator runs only within its own namespace via a namespaced **Role** ([`deploy/role.yaml`](deploy/role.yaml)) — not a ClusterRole, and it does not access resources in other namespaces. A **RoleBinding** ([`deploy/rolebinding.yaml`](deploy/rolebinding.yaml)) binds this Role to the operator ServiceAccount.
@@ -559,10 +590,11 @@ Permissions the Role grants:
 |---|---|---|
 | `pgbouncerauroras`, `.../status`, `.../finalizers` | get, list, watch, update, patch | Watch the CR and update status/finalizers. |
 | `apps/deployments` | get, list, watch, create, update, patch, delete | Manage per-instance PgBouncer Deployments. |
+| `apps/replicasets` | get | Detect the operator Deployment identity from the running Pod owner chain. |
 | `services`, `configmaps` | get, list, watch, create, update, patch, delete | Manage role/instance Services and PgBouncer config. |
-| `pods` | get, list, watch, patch | Service membership labeling. |
+| `pods` | get, list, watch, patch | Service membership labeling and operator Deployment identity detection. |
 | `secrets` | get | Read DB auth/userlist Secrets. |
-| `coordination.k8s.io/leases` | get, list, watch, create, update, patch, delete | Leader election. |
+| `coordination.k8s.io/leases` | get, list, watch, create, update, patch, delete | Leader election and per-CR ownership claims. |
 | `events` | create, patch, update | Record reconcile events. |
 
 ### Service Account
@@ -589,7 +621,7 @@ What it shows:
 - **Top summary** — number of managed CRs, Writer/Reader Service member counts, and degraded/frozen CR counts.
 - **Managed CRs** — all CRs the operator watches with each one's state (Ready/Degraded/Frozen), generation, and Writer/Reader counts.
 - **Selected CR detail**
-  - *Lifecycle* — last discovery/monitor/applied times, consecutive discovery failures, and current Writer/Reader members.
+  - *Lifecycle* — last discovery/monitor/applied times, ownership claim owner, Lease name, claim time, consecutive discovery failures, and current Writer/Reader members.
   - *Services* — candidates/healthy/members/ready counts per Writer/Reader role Service.
   - *Instances* — role/health/ready/AZ/`DbiResourceId`/endpoint per Instance.
   - *Conditions* — `DiscoveryTrusted`, `MonitorSucceeded`, `Reconciled`, `Frozen`, `BackendHealthy`, `WriterReady`, `ReaderReady`, `ReaderFallback`, `Degraded`, and so on.

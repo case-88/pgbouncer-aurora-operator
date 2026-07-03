@@ -31,9 +31,12 @@ type Scheduler struct {
 	WatchName string
 	Tick      time.Duration
 	Log       logr.Logger
+	Ownership *OwnershipManager
 
-	inFlightMu sync.Mutex
-	inFlight   map[string]struct{}
+	inFlightMu              sync.Mutex
+	inFlight                map[string]struct{}
+	claimIntervalWarningMu  sync.Mutex
+	claimIntervalWarningKey map[types.NamespacedName]string
 }
 
 func (s *Scheduler) Start(ctx context.Context) error {
@@ -116,6 +119,7 @@ func (s *Scheduler) enqueueDueJobs(ctx context.Context) {
 		if !schedulerMatchesWatchName(s.WatchName, resource.Name) {
 			continue
 		}
+		s.warnIfClaimIntervalExceedsTTL(resource)
 		key := types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}
 		if discoveryDue(resource, now) {
 			s.enqueueJob(ctx, "discovery", key, s.runDiscoveryJob)
@@ -171,6 +175,14 @@ func (s *Scheduler) runDiscoveryJob(ctx context.Context, key types.NamespacedNam
 		return
 	}
 	now := metav1.Now()
+	claimed, err := s.claimOrSkip(ctx, resource, now, log)
+	if err != nil {
+		log.Error(err, "discovery claim check failed")
+		return
+	}
+	if !claimed {
+		return
+	}
 	discovery, err := s.Discovery.Discover(logr.NewContext(ctx, log), resource)
 	discoveryFailed := false
 	if err == nil && !discovery.Trusted {
@@ -250,6 +262,14 @@ func (s *Scheduler) runMonitorJob(ctx context.Context, key types.NamespacedName)
 		return
 	}
 	now := metav1.Now()
+	claimed, err := s.claimOrSkip(ctx, resource, now, log)
+	if err != nil {
+		log.Error(err, "monitor claim check failed")
+		return
+	}
+	if !claimed {
+		return
+	}
 	health, err := s.Monitor.Check(ctx, resource, discovery.Instances)
 	monitorErr := ""
 	if err != nil {
@@ -311,6 +331,12 @@ func (s *Scheduler) updateDiscoveryStatus(ctx context.Context, resource *v1alpha
 		if err := s.getResource(ctx, key, fresh); err != nil {
 			return err
 		}
+		if err := s.ensureClaimOwner(ctx, fresh, now); err != nil {
+			if IsNotClaimOwner(err) {
+				return nil
+			}
+			return err
+		}
 		if fresh.Status.LastDiscoveryTime != nil && fresh.Status.LastDiscoveryTime.Time.After(now.Time) {
 			return nil
 		}
@@ -342,6 +368,12 @@ func (s *Scheduler) updateMonitorStatus(ctx context.Context, resource *v1alpha1.
 		if err := s.getResource(ctx, key, fresh); err != nil {
 			return err
 		}
+		if err := s.ensureClaimOwner(ctx, fresh, now); err != nil {
+			if IsNotClaimOwner(err) {
+				return nil
+			}
+			return err
+		}
 		if fresh.Status.LastMonitorTime != nil && fresh.Status.LastMonitorTime.Time.After(now.Time) {
 			return nil
 		}
@@ -368,6 +400,28 @@ func (s *Scheduler) getResource(ctx context.Context, key types.NamespacedName, r
 	return s.Client.Get(ctx, key, resource)
 }
 
+func (s *Scheduler) claimOrSkip(ctx context.Context, resource *v1alpha1.PgBouncerAurora, now metav1.Time, log logr.Logger) (bool, error) {
+	if s.Ownership == nil || !s.Ownership.Enabled() {
+		return true, nil
+	}
+	claimed, err := s.Ownership.ClaimOrSkip(ctx, resource, now)
+	if err != nil || claimed {
+		return claimed, err
+	}
+	log.V(1).Info("scheduled job skipped: resource claimed by another operator",
+		"operatorID", s.Ownership.OperatorID,
+		"claimTTL", NormalizeOperatorClaimDuration(s.Ownership.LeaseDuration).String(),
+	)
+	return false, nil
+}
+
+func (s *Scheduler) ensureClaimOwner(ctx context.Context, resource *v1alpha1.PgBouncerAurora, now metav1.Time) error {
+	if s.Ownership == nil || !s.Ownership.Enabled() {
+		return nil
+	}
+	return s.Ownership.EnsureOwner(ctx, resource, now)
+}
+
 func (s *Scheduler) markInFlight(kind string, key types.NamespacedName) bool {
 	s.inFlightMu.Lock()
 	defer s.inFlightMu.Unlock()
@@ -386,6 +440,47 @@ func (s *Scheduler) clearInFlight(kind string, key types.NamespacedName) {
 	s.inFlightMu.Lock()
 	defer s.inFlightMu.Unlock()
 	delete(s.inFlight, inFlightID(kind, key))
+}
+
+func (s *Scheduler) warnIfClaimIntervalExceedsTTL(resource *v1alpha1.PgBouncerAurora) {
+	if s.Ownership == nil || !s.Ownership.Enabled() || resource == nil {
+		return
+	}
+	ttl := NormalizeOperatorClaimDuration(s.Ownership.LeaseDuration)
+	threshold := ttl / 2
+	if threshold <= 0 {
+		return
+	}
+	discoveryEvery := discoveryInterval(resource)
+	monitorEvery := monitorInterval(resource)
+	effectiveRenewEvery := discoveryEvery
+	if len(resource.Status.LastKnownTopology.Instances) > 0 && monitorEvery < effectiveRenewEvery {
+		effectiveRenewEvery = monitorEvery
+	}
+	if effectiveRenewEvery <= threshold {
+		return
+	}
+	key := types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}
+	signature := fmt.Sprintf("%s/%s/%s/%s", ttl, discoveryEvery, monitorEvery, effectiveRenewEvery)
+	s.claimIntervalWarningMu.Lock()
+	if s.claimIntervalWarningKey == nil {
+		s.claimIntervalWarningKey = map[types.NamespacedName]string{}
+	}
+	if s.claimIntervalWarningKey[key] == signature {
+		s.claimIntervalWarningMu.Unlock()
+		return
+	}
+	s.claimIntervalWarningKey[key] = signature
+	s.claimIntervalWarningMu.Unlock()
+	s.Log.Error(fmt.Errorf("operator claim interval exceeds half TTL"), "operator claim may be taken over before the next scheduled renewal",
+		"namespace", resource.Namespace,
+		"cr", resource.Name,
+		"claimTTL", ttl.String(),
+		"halfTTL", threshold.String(),
+		"effectiveRenewInterval", effectiveRenewEvery.String(),
+		"discoveryInterval", discoveryEvery.String(),
+		"monitorInterval", monitorEvery.String(),
+	)
 }
 
 func inFlightID(kind string, key types.NamespacedName) string {

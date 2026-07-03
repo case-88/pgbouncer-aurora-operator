@@ -83,6 +83,11 @@ spec:
             - name: K8S_API_TIMEOUT
               value: {{ .Values.controller.k8sApiTimeout | quote }}
             {{- end }}
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: metadata.name
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:

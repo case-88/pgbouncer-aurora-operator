@@ -78,6 +78,7 @@ type ResourceStatus struct {
 	LastDiscoveryTime            *metav1.Time                     `json:"lastDiscoveryTime,omitempty"`
 	LastMonitorTime              *metav1.Time                     `json:"lastMonitorTime,omitempty"`
 	LastAppliedTime              *metav1.Time                     `json:"lastAppliedTime,omitempty"`
+	OperatorClaim                v1alpha1.OperatorClaimStatus     `json:"operatorClaim,omitempty"`
 	LastKnownTopology            v1alpha1.TopologyStatus          `json:"lastKnownTopology,omitempty"`
 	LastAppliedMembership        v1alpha1.MembershipStatus        `json:"lastAppliedMembership,omitempty"`
 	ServiceSummary               v1alpha1.ServiceSummaryStatus    `json:"serviceSummary,omitempty"`
@@ -264,6 +265,7 @@ func resourceStatus(resource *v1alpha1.PgBouncerAurora) ResourceStatus {
 		LastDiscoveryTime:            resource.Status.LastDiscoveryTime,
 		LastMonitorTime:              resource.Status.LastMonitorTime,
 		LastAppliedTime:              resource.Status.LastAppliedTime,
+		OperatorClaim:                resource.Status.OperatorClaim,
 		LastKnownTopology:            resource.Status.LastKnownTopology,
 		LastAppliedMembership:        resource.Status.LastAppliedMembership,
 		ServiceSummary:               resource.Status.ServiceSummary,

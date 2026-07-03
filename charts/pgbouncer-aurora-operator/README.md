@@ -20,6 +20,19 @@ The chart installs:
 The chart intentionally does not provide cluster-wide watch mode. The operator
 watches the Helm release namespace through a namespace-scoped Role.
 
+The operator auto-detects its Deployment identity from the running Pod owner
+chain and uses that identity for leader election and per-CR ownership claim
+Leases. To move a CR between operator Deployments immediately, stop or exclude
+the old operator and delete `lease/pgba-claim-<cr-name>` in the release
+namespace.
+
+Claim renewal currently piggybacks on reconcile, discovery, monitor, and shared
+RDS metadata worker activity. Keep managed CR discovery/monitor intervals at or
+below half of the operator claim TTL, or raise the TTL with `extraArgs`. In a
+handoff, takeover latency is roughly `claim TTL + the other operator's next
+job/reconcile interval`; delete `lease/pgba-claim-<cr-name>` when immediate
+handoff is required.
+
 ## Install
 
 Install from the Quay OCI registry:

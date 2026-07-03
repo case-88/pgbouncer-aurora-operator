@@ -107,18 +107,18 @@ func TestInstanceDeploymentDefaultsTerminationGracePeriodToThirtySeconds(t *test
 func TestInstanceDeploymentUsesConfiguredTerminationGracePeriod(t *testing.T) {
 	owner := &v1alpha1.PgBouncerAurora{}
 	owner.Name = "sample"
-	grace := int64(30)
+	grace := int64(45)
 	owner.Spec.PgBouncer.TerminationGracePeriodSeconds = &grace
 	deployment := InstanceDeployment(InstanceRenderInput{
 		Owner:    owner,
 		Instance: domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-1"}, Replicas: 1},
 	})
 	rendered := deployment.Spec.Template.Spec.TerminationGracePeriodSeconds
-	if rendered == nil || *rendered != 30 {
+	if rendered == nil || *rendered != 45 {
 		t.Fatalf("termination grace should use configured value, got %#v", rendered)
 	}
 	*rendered = 5
-	if *owner.Spec.PgBouncer.TerminationGracePeriodSeconds != 30 {
+	if *owner.Spec.PgBouncer.TerminationGracePeriodSeconds != 45 {
 		t.Fatalf("rendered termination grace must not alias spec pointer")
 	}
 }
