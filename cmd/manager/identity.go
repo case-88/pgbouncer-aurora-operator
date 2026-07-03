@@ -53,7 +53,7 @@ func newDeploymentIdentity(namespace string, deploymentName string) deploymentId
 		Namespace:        namespace,
 		DeploymentName:   deploymentName,
 		OperatorID:       operatorID,
-		LeaderElectionID: namespace + "-" + deploymentName + ".pgbouncer-aurora.io",
+		LeaderElectionID: namespace + "." + deploymentName + ".pgbouncer-aurora.io",
 	}
 }
 
