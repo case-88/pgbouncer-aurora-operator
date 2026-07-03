@@ -115,9 +115,9 @@ flowchart LR
 
 This operator's job is to detect topology and update connection paths. Its responsibility boundary is stated clearly here.
 
-### Not a high-availability (HA) proxy
+### Maintaining high availability (HA)
 
-PgBouncer is a lightweight, high-performance **connection pooler**, not an HA proxy that preserves connections without interruption. This operator does not change PgBouncer's role. Instead, it detects Aurora role changes quickly and updates Service membership so applications can keep using fixed Writer/Reader Service addresses.
+**PgBouncer is a lightweight, high-performance connection pooler, not an HA proxy that preserves connections without interruption.** This operator does not change PgBouncer's role. Instead, it detects Aurora role changes quickly and updates Service membership so applications can keep using fixed Writer/Reader Service addresses.
 
 - **Aurora failover behavior**: when the Writer changes, existing Writer connections can be dropped. Any in-flight transaction on that connection can fail, and no proxy layer can completely remove that behavior.
 - **Writer change cleanup**: during Aurora failover, the PgBouncer Deployments for the old and new Writer instances are restarted. This drops stale app→PgBouncer and PgBouncer→Aurora server connections and nudges the application/pool to reconnect through the new Writer path.
