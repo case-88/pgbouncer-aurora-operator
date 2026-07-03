@@ -17,6 +17,8 @@ import (
 )
 
 const (
+	defaultTerminationGracePeriodSeconds = int64(10)
+
 	LabelManagedBy          = "pgbouncer-aurora.io/managed-by"
 	LabelCluster            = "pgbouncer-aurora.io/cluster"
 	LabelInstance           = "pgbouncer-aurora.io/instance"
@@ -56,8 +58,11 @@ func InstanceDeployment(input InstanceRenderInput) *appsv1.Deployment {
 	listenPort := ListenPort(owner.Spec)
 	labels := mergeMap(owner.Spec.PgBouncer.Labels, baseLabels(owner.Name, instance.Name))
 	delete(labels, LabelDbiResourceID)
+	applyRoleMembershipLabels(labels, instance.Role)
 	deploymentLabels := cloneMap(labels)
 	deploymentLabels[LabelRole] = string(instance.Role)
+	delete(deploymentLabels, LabelWriter)
+	delete(deploymentLabels, LabelReader)
 	applyDbiResourceIDLabel(deploymentLabels, instance.DbiResourceId)
 	annotations := mergeMap(owner.Spec.PgBouncer.Annotations, podTemplateAnnotations(owner, instance.InstanceObservation, input.AuthFileHash))
 	delete(annotations, AnnotationDbiResourceID)
@@ -85,6 +90,20 @@ func InstanceDeployment(input InstanceRenderInput) *appsv1.Deployment {
 	return deployment
 }
 
+func applyRoleMembershipLabels(labels map[string]string, role v1alpha1.Role) {
+	delete(labels, LabelWriter)
+	delete(labels, LabelReader)
+	delete(labels, LabelRole)
+	switch role {
+	case v1alpha1.RoleWriter:
+		labels[LabelWriter] = "true"
+		labels[LabelRole] = string(v1alpha1.RoleWriter)
+	case v1alpha1.RoleReader:
+		labels[LabelReader] = "true"
+		labels[LabelRole] = string(v1alpha1.RoleReader)
+	}
+}
+
 func rollingUpdateStrategy() appsv1.DeploymentStrategy {
 	return appsv1.DeploymentStrategy{
 		Type: appsv1.RollingUpdateDeploymentStrategyType,
@@ -98,6 +117,19 @@ func rollingUpdateStrategy() appsv1.DeploymentStrategy {
 func intstrPtr(value int) *intstr.IntOrString {
 	out := intstr.FromInt(value)
 	return &out
+}
+
+func int64Ptr(value int64) *int64 {
+	return &value
+}
+
+func cloneInt64(in *int64) *int64 {
+	if in == nil {
+		return nil
+	}
+	out := new(int64)
+	*out = *in
+	return out
 }
 
 func podSpec(owner *v1alpha1.PgBouncerAurora, instanceName string, listenPort int32) corev1.PodSpec {
@@ -128,6 +160,7 @@ func podSpec(owner *v1alpha1.PgBouncerAurora, instanceName string, listenPort in
 	if pgbouncer.PodSecurityContext != nil {
 		spec.SecurityContext = pgbouncer.PodSecurityContext.DeepCopy()
 	}
+	spec.TerminationGracePeriodSeconds = terminationGracePeriodSeconds(pgbouncer)
 	if len(pgbouncer.Sidecars) > 0 {
 		spec.Containers = append(spec.Containers, cloneContainers(pgbouncer.Sidecars)...)
 	}
@@ -138,6 +171,13 @@ func podSpec(owner *v1alpha1.PgBouncerAurora, instanceName string, listenPort in
 	spec.Containers = mergeContainers(spec.Containers, pgbouncerContainer(owner, listenPort, instanceName))
 	spec.Volumes = mergeVolumes(spec.Volumes, requiredVolumes(owner, instanceName))
 	return spec
+}
+
+func terminationGracePeriodSeconds(pgbouncer v1alpha1.PgBouncerSpec) *int64 {
+	if pgbouncer.TerminationGracePeriodSeconds != nil {
+		return cloneInt64(pgbouncer.TerminationGracePeriodSeconds)
+	}
+	return int64Ptr(defaultTerminationGracePeriodSeconds)
 }
 
 func pgbouncerContainer(owner *v1alpha1.PgBouncerAurora, listenPort int32, instanceName string) corev1.Container {

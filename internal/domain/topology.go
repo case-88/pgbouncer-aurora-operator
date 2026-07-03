@@ -33,6 +33,8 @@ type HealthStatus struct {
 type InstancePlan struct {
 	InstanceObservation
 	Healthy              bool
+	ProbeObserved        bool
+	RawHealthy           bool
 	Disabled             bool
 	Reason               string
 	Replicas             int32

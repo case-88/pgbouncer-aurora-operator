@@ -208,7 +208,7 @@ func TestPlanDisabledWriterDoesNotSilentlyFallback(t *testing.T) {
 	}
 }
 
-func TestPlanDoesNotAddMembersWithoutHealth(t *testing.T) {
+func TestPlanAddsReaderRoleMembershipWithoutHealthButNotWriter(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.RecoveryThreshold = 1
 
@@ -221,8 +221,11 @@ func TestPlanDoesNotAddMembersWithoutHealth(t *testing.T) {
 		},
 	})
 
-	if len(out.Membership.Writer) != 0 || len(out.Membership.Reader) != 0 {
-		t.Fatalf("unknown health must not become service membership: %#v", out.Membership)
+	if len(out.Membership.Writer) != 0 {
+		t.Fatalf("unknown writer health must not become writer membership: %#v", out.Membership.Writer)
+	}
+	if len(out.Membership.Reader) != 1 || out.Membership.Reader[0] != "db-2" {
+		t.Fatalf("declared reader role should become reader membership even before health confirmation: %#v", out.Membership.Reader)
 	}
 	if out.Instances[0].Healthy || out.Instances[1].Healthy {
 		t.Fatalf("unknown health must be unhealthy by default: %#v", out.Instances)
@@ -419,8 +422,95 @@ func TestPlanDropsObservedUnhealthyPreviousReaderAfterFailureThreshold(t *testin
 	if out.Instances[0].Healthy {
 		t.Fatalf("reader instance should be unhealthy after failure threshold: %#v", out.Instances[0])
 	}
-	if len(out.Membership.Reader) != 0 {
-		t.Fatalf("observed unhealthy reader should be removed from membership: %#v", out.Membership.Reader)
+	if len(out.Membership.Reader) != 1 || out.Membership.Reader[0] != "db-2" {
+		t.Fatalf("observed unhealthy reader role should stay in reader membership: %#v", out.Membership.Reader)
+	}
+}
+
+func TestPlanFallbacksWhenOnlyPreservedReaderIsUnconfirmed(t *testing.T) {
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Spec.Monitor.FailureThreshold = 3
+	resource.Spec.Monitor.RecoveryThreshold = 1
+	resource.Status.LastAppliedMembership.Reader = []string{"db-old"}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName:        "db-old",
+		Healthy:             true,
+		ConsecutiveFailures: 1,
+	}}
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-new", Role: domain.RoleWriter},
+			{Name: "db-old", Role: domain.RoleReader},
+		},
+		Health: map[string]domain.HealthStatus{
+			"db-new": {Healthy: true},
+			"db-old": {Healthy: false, Reason: "direct db probe failed"},
+		},
+	})
+
+	if !sameMembers(out.Membership.Reader, []string{"db-new", "db-old"}) {
+		t.Fatalf("reader should keep preserved reader and add writer fallback: %#v", out.Membership.Reader)
+	}
+	oldReader := instancePlanByName(out.Instances, "db-old")
+	if oldReader == nil || !oldReader.ProbeObserved || oldReader.RawHealthy {
+		t.Fatalf("raw probe state should retain unhealthy observation: %#v", oldReader)
+	}
+}
+
+func TestPlanDoesNotFallbackWhenReaderEmptyFallbackDisabled(t *testing.T) {
+	enabled := false
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Spec.TopologyPolicy.ReaderEmptyFallback.Enabled = &enabled
+	resource.Spec.Monitor.FailureThreshold = 3
+	resource.Status.LastAppliedMembership.Reader = []string{"db-old"}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName:        "db-old",
+		Healthy:             true,
+		ConsecutiveFailures: 1,
+	}}
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-new", Role: domain.RoleWriter},
+			{Name: "db-old", Role: domain.RoleReader},
+		},
+		Health: map[string]domain.HealthStatus{
+			"db-new": {Healthy: true},
+			"db-old": {Healthy: false, Reason: "direct db probe failed"},
+		},
+	})
+
+	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
+		t.Fatalf("fallback disabled should keep only the declared reader role membership: %#v", out.Membership.Reader)
+	}
+}
+
+func TestPlanCachedHealthDoesNotReevaluateConfirmedFallback(t *testing.T) {
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Status.LastAppliedMembership.Reader = []string{"db-old"}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName: "db-old",
+		Role:         v1alpha1.RoleReader,
+		Healthy:      true,
+	}}
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		CachedHealth:     true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-new", Role: domain.RoleWriter},
+			{Name: "db-old", Role: domain.RoleReader},
+		},
+	})
+
+	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
+		t.Fatalf("cached health should preserve previous reader without adding fallback: %#v", out.Membership.Reader)
 	}
 }
 
@@ -441,8 +531,30 @@ func TestPlanPreservesMissingReaderBeforeRemoveThreshold(t *testing.T) {
 		}},
 	})
 
-	if len(out.Membership.Reader) != 1 || out.Membership.Reader[0] != "db-old" {
-		t.Fatalf("missing reader should be preserved before threshold: %#v", out.Membership.Reader)
+	if !sameMembers(out.Membership.Reader, []string{"db-new", "db-old"}) {
+		t.Fatalf("missing reader should be preserved with writer fallback before threshold: %#v", out.Membership.Reader)
+	}
+}
+
+func TestPlanFallbacksWhileMissingReaderIsPreserved(t *testing.T) {
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Spec.Monitor.RecoveryThreshold = 1
+	resource.Spec.TopologyPolicy.RemoveAfterMissingCount = 3
+	resource.Status.LastAppliedMembership.Reader = []string{"db-old"}
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		Discovered:       []domain.InstanceObservation{{Name: "db-new", Role: domain.RoleWriter}},
+		Health:           map[string]domain.HealthStatus{"db-new": {Healthy: true}},
+		MissingInstances: []v1alpha1.MissingInstanceStatus{{
+			InstanceName: "db-old",
+			MissingCount: 2,
+		}},
+	})
+
+	if !sameMembers(out.Membership.Reader, []string{"db-new", "db-old"}) {
+		t.Fatalf("missing reader should coexist with writer fallback: %#v", out.Membership.Reader)
 	}
 }
 
@@ -567,6 +679,91 @@ func TestPlanWaitsForRecoveryThreshold(t *testing.T) {
 	}
 }
 
+func TestPlanReaderRecoveryFastPathDuringFallback(t *testing.T) {
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Spec.Monitor.RecoveryThreshold = 2
+	resource.Status.LastAppliedMembership.Reader = []string{"db-new", "db-old"}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName: "db-old",
+		Role:         v1alpha1.RoleReader,
+		Healthy:      false,
+	}}
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-new", Role: domain.RoleWriter},
+			{Name: "db-old", Role: domain.RoleReader},
+		},
+		Health: map[string]domain.HealthStatus{
+			"db-new": {Healthy: true},
+			"db-old": {Healthy: true, Reason: "healthy", ReadyReplicas: 1},
+		},
+	})
+
+	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
+		t.Fatalf("recovered reader should replace writer fallback on first raw success: %#v", out.Membership.Reader)
+	}
+	oldReader := instancePlanByName(out.Instances, "db-old")
+	if oldReader == nil || !oldReader.Healthy || oldReader.ConsecutiveSuccesses != 1 {
+		t.Fatalf("reader fast path should bypass recovery threshold: %#v", oldReader)
+	}
+}
+
+func TestPlanDisabledReaderSuppressesConfirmedFallbackAndFastPath(t *testing.T) {
+	disabled := false
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Spec.Monitor.RecoveryThreshold = 2
+	resource.Spec.PgBouncer.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{Name: "db-old", Enabled: &disabled}}
+	resource.Status.LastAppliedMembership.Reader = []string{"db-new"}
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-new", Role: domain.RoleWriter},
+			{Name: "db-old", Role: domain.RoleReader},
+		},
+		Health: map[string]domain.HealthStatus{
+			"db-new": {Healthy: true},
+			"db-old": {Healthy: true, ReadyReplicas: 1},
+		},
+	})
+
+	if !out.ReaderFallbackSuppressed {
+		t.Fatalf("disabled reader should suppress fallback: %#v", out)
+	}
+	if len(out.Membership.Reader) != 0 {
+		t.Fatalf("disabled reader must not be reintroduced by fast path or fallback: %#v", out.Membership.Reader)
+	}
+}
+
 func boolPtr(value bool) *bool {
 	return &value
+}
+
+func sameMembers(left []string, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	expected := map[string]bool{}
+	for _, value := range right {
+		expected[value] = true
+	}
+	for _, value := range left {
+		if !expected[value] {
+			return false
+		}
+	}
+	return true
+}
+
+func instancePlanByName(instances []domain.InstancePlan, name string) *domain.InstancePlan {
+	for i := range instances {
+		if instances[i].Name == name {
+			return &instances[i]
+		}
+	}
+	return nil
 }

@@ -91,6 +91,38 @@ func TestInstanceDeploymentUsesSafeRollingUpdateStrategy(t *testing.T) {
 	}
 }
 
+func TestInstanceDeploymentDefaultsTerminationGracePeriodToTenSeconds(t *testing.T) {
+	owner := &v1alpha1.PgBouncerAurora{}
+	owner.Name = "sample"
+	deployment := InstanceDeployment(InstanceRenderInput{
+		Owner:    owner,
+		Instance: domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-1"}, Replicas: 1},
+	})
+	grace := deployment.Spec.Template.Spec.TerminationGracePeriodSeconds
+	if grace == nil || *grace != 10 {
+		t.Fatalf("termination grace should default to 10 seconds, got %#v", grace)
+	}
+}
+
+func TestInstanceDeploymentUsesConfiguredTerminationGracePeriod(t *testing.T) {
+	owner := &v1alpha1.PgBouncerAurora{}
+	owner.Name = "sample"
+	grace := int64(30)
+	owner.Spec.PgBouncer.TerminationGracePeriodSeconds = &grace
+	deployment := InstanceDeployment(InstanceRenderInput{
+		Owner:    owner,
+		Instance: domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-1"}, Replicas: 1},
+	})
+	rendered := deployment.Spec.Template.Spec.TerminationGracePeriodSeconds
+	if rendered == nil || *rendered != 30 {
+		t.Fatalf("termination grace should use configured value, got %#v", rendered)
+	}
+	*rendered = 5
+	if *owner.Spec.PgBouncer.TerminationGracePeriodSeconds != 30 {
+		t.Fatalf("rendered termination grace must not alias spec pointer")
+	}
+}
+
 func TestInstanceDeploymentUsesDbiResourceIDAsDeploymentMetadataOnly(t *testing.T) {
 	owner := &v1alpha1.PgBouncerAurora{}
 	owner.Name = "sample"
@@ -385,21 +417,30 @@ func isDNSLabel(value string) bool {
 	return true
 }
 
-func TestInstanceDeploymentDoesNotSetMembershipLabels(t *testing.T) {
+func TestInstanceDeploymentSetsRoleMembershipTemplateLabels(t *testing.T) {
 	owner := &v1alpha1.PgBouncerAurora{}
 	owner.Name = "sample"
 	deployment := InstanceDeployment(InstanceRenderInput{Owner: owner, Instance: domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-1", Role: domain.RoleWriter}, Replicas: 1}})
-	if _, ok := deployment.Spec.Template.Labels[LabelWriter]; ok {
-		t.Fatalf("deployment template must not include writer membership label")
+	if deployment.Spec.Template.Labels[LabelWriter] != "true" {
+		t.Fatalf("deployment template should include writer membership label: %#v", deployment.Spec.Template.Labels)
 	}
 	if _, ok := deployment.Spec.Template.Labels[LabelReader]; ok {
-		t.Fatalf("deployment template must not include reader membership label")
+		t.Fatalf("deployment template must not include reader membership label for writer: %#v", deployment.Spec.Template.Labels)
 	}
-	if _, ok := deployment.Spec.Template.Labels[LabelRole]; ok {
-		t.Fatalf("deployment template must not include dynamic role label")
+	if deployment.Spec.Template.Labels[LabelRole] != string(domain.RoleWriter) {
+		t.Fatalf("deployment template should include role label: %#v", deployment.Spec.Template.Labels)
+	}
+	if _, ok := deployment.Spec.Selector.MatchLabels[LabelWriter]; ok {
+		t.Fatalf("deployment selector must not include writer membership label: %#v", deployment.Spec.Selector.MatchLabels)
+	}
+	if _, ok := deployment.Spec.Selector.MatchLabels[LabelRole]; ok {
+		t.Fatalf("deployment selector must not include role label: %#v", deployment.Spec.Selector.MatchLabels)
 	}
 	if deployment.Labels[LabelRole] != string(domain.RoleWriter) {
 		t.Fatalf("deployment object should expose role label: %#v", deployment.Labels)
+	}
+	if _, ok := deployment.Labels[LabelWriter]; ok {
+		t.Fatalf("deployment object labels should not include membership label: %#v", deployment.Labels)
 	}
 }
 
