@@ -1409,7 +1409,7 @@ func (r *PgBouncerAuroraReconciler) patchDeploymentTemplateRole(ctx context.Cont
 		if patched.Spec.Template.Labels == nil {
 			patched.Spec.Template.Labels = map[string]string{}
 		}
-		setTemplateRoleLabels(patched.Labels, patched.Spec.Template.Labels, role)
+		render.ApplyRoleTemplateLabels(patched.Labels, patched.Spec.Template.Labels, role)
 		return r.Patch(ctx, patched, client.MergeFrom(deployment))
 	})
 }
@@ -1419,25 +1419,6 @@ func roleTemplateLabelsExact(deploymentLabels map[string]string, templateLabels 
 		roleMembershipLabelExact(templateLabels, role) &&
 		boolMembershipLabelExact(templateLabels, render.LabelWriter, role == v1alpha1.RoleWriter) &&
 		boolMembershipLabelExact(templateLabels, render.LabelReader, role == v1alpha1.RoleReader)
-}
-
-func setTemplateRoleLabels(deploymentLabels map[string]string, templateLabels map[string]string, role v1alpha1.Role) {
-	delete(deploymentLabels, render.LabelWriter)
-	delete(deploymentLabels, render.LabelReader)
-	delete(templateLabels, render.LabelWriter)
-	delete(templateLabels, render.LabelReader)
-	delete(templateLabels, render.LabelRole)
-	switch role {
-	case v1alpha1.RoleWriter:
-		templateLabels[render.LabelWriter] = "true"
-		templateLabels[render.LabelRole] = string(v1alpha1.RoleWriter)
-	case v1alpha1.RoleReader:
-		templateLabels[render.LabelReader] = "true"
-		templateLabels[render.LabelRole] = string(v1alpha1.RoleReader)
-	}
-	if role != "" {
-		deploymentLabels[render.LabelRole] = string(role)
-	}
 }
 
 func (r *PgBouncerAuroraReconciler) cleanupStaleRoleServices(ctx context.Context, resource *v1alpha1.PgBouncerAurora) error {

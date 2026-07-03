@@ -11,4 +11,4 @@
 ### Migration
 
 - Remove `spec.topologyPolicy.writerChangeConnectionHandling` from existing `PgBouncerAurora` manifests. Strict validation or GitOps pipelines can reject the removed field.
-- Review PgBouncer rollout drain expectations. The default stale app→PgBouncer connection tail is now bounded by a 10 second Pod termination grace instead of the Kubernetes default 30 seconds.
+- Review PgBouncer rollout drain expectations. The default stale app→PgBouncer connection tail is now bounded by a 10-second Pod termination grace instead of the Kubernetes default 30 seconds.

@@ -17,6 +17,8 @@ import (
 )
 
 const (
+	// Keep failover-driven PgBouncer rollouts bounded. Operators can raise this
+	// through spec.pgbouncer.terminationGracePeriodSeconds when longer drain is required.
 	defaultTerminationGracePeriodSeconds = int64(10)
 
 	LabelManagedBy          = "pgbouncer-aurora.io/managed-by"
@@ -58,11 +60,8 @@ func InstanceDeployment(input InstanceRenderInput) *appsv1.Deployment {
 	listenPort := ListenPort(owner.Spec)
 	labels := mergeMap(owner.Spec.PgBouncer.Labels, baseLabels(owner.Name, instance.Name))
 	delete(labels, LabelDbiResourceID)
-	applyRoleMembershipLabels(labels, instance.Role)
 	deploymentLabels := cloneMap(labels)
-	deploymentLabels[LabelRole] = string(instance.Role)
-	delete(deploymentLabels, LabelWriter)
-	delete(deploymentLabels, LabelReader)
+	ApplyRoleTemplateLabels(deploymentLabels, labels, instance.Role)
 	applyDbiResourceIDLabel(deploymentLabels, instance.DbiResourceId)
 	annotations := mergeMap(owner.Spec.PgBouncer.Annotations, podTemplateAnnotations(owner, instance.InstanceObservation, input.AuthFileHash))
 	delete(annotations, AnnotationDbiResourceID)
@@ -90,17 +89,25 @@ func InstanceDeployment(input InstanceRenderInput) *appsv1.Deployment {
 	return deployment
 }
 
-func applyRoleMembershipLabels(labels map[string]string, role v1alpha1.Role) {
-	delete(labels, LabelWriter)
-	delete(labels, LabelReader)
-	delete(labels, LabelRole)
+// ApplyRoleTemplateLabels keeps Deployment-level role labels and Pod-template
+// membership labels in sync without adding membership labels to the selector.
+func ApplyRoleTemplateLabels(deploymentLabels map[string]string, templateLabels map[string]string, role v1alpha1.Role) {
+	delete(deploymentLabels, LabelWriter)
+	delete(deploymentLabels, LabelReader)
+	delete(deploymentLabels, LabelRole)
+	delete(templateLabels, LabelWriter)
+	delete(templateLabels, LabelReader)
+	delete(templateLabels, LabelRole)
 	switch role {
 	case v1alpha1.RoleWriter:
-		labels[LabelWriter] = "true"
-		labels[LabelRole] = string(v1alpha1.RoleWriter)
+		templateLabels[LabelWriter] = "true"
+		templateLabels[LabelRole] = string(v1alpha1.RoleWriter)
 	case v1alpha1.RoleReader:
-		labels[LabelReader] = "true"
-		labels[LabelRole] = string(v1alpha1.RoleReader)
+		templateLabels[LabelReader] = "true"
+		templateLabels[LabelRole] = string(v1alpha1.RoleReader)
+	}
+	if role != "" {
+		deploymentLabels[LabelRole] = string(role)
 	}
 }
 
