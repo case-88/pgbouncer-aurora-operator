@@ -79,6 +79,15 @@ Deployment unless `operator.operatorId` is set.
 
 If more than one mode is enabled for the same Secret, rendering fails.
 
+For ExternalSecret remote references:
+
+- `operatorAuth` usually reads `username` and `password` from properties inside
+  a structured remote secret, so set `remoteRefs.username.property` and
+  `remoteRefs.password.property`.
+- `userlist` reads the PgBouncer `userlist.txt` file content as the entire
+  remote secret value. Set only `userlist.externalSecret.remoteRefs.userlist.key`;
+  `property` is not supported for the userlist ExternalSecret mode.
+
 ## CRD Checks
 
 The chart fails with a clear message when it needs to render a
