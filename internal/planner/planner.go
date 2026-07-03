@@ -3,6 +3,7 @@ package planner
 import (
 	"fmt"
 	"sort"
+	"strings"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
@@ -229,7 +230,7 @@ func previousMissingWriterBeforeRemoveThreshold(resource *v1alpha1.PgBouncerAuro
 
 func stabilizeReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, missingInstances []v1alpha1.MissingInstanceStatus, cachedHealth bool) {
 	if cachedHealth {
-		if !out.ReaderFallbackSuppressed && readerEmptyFallbackEnabled(resource) && len(out.Membership.Writer) > 0 {
+		if !out.ReaderFallbackSuppressed && readerEmptyFallbackEnabled(resource) && len(out.Membership.Writer) > 0 && !cachedConfirmedReaderAvailable(out) {
 			carried := intersectMembership(resource.Status.LastAppliedMembership.Reader, out.Membership.Writer)
 			if len(carried) > 0 {
 				out.Membership.Reader = mergeMembership(out.Membership.Reader, carried)
@@ -264,6 +265,20 @@ func stabilizeReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, 
 		out.Membership.Reader = previous
 		out.Reasons = append(out.Reasons, "reader membership preserved")
 	}
+}
+
+func cachedConfirmedReaderAvailable(out *Output) bool {
+	for _, instance := range out.Instances {
+		if instance.Disabled || instance.Role != domain.RoleReader || !instance.Healthy || instance.ReadyReplicas == 0 {
+			continue
+		}
+		if strings.HasPrefix(instance.Reason, "preserved until failureThreshold") ||
+			strings.HasPrefix(instance.Reason, "recovering ") {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func confirmedReaderFallbackRequired(out *Output) bool {

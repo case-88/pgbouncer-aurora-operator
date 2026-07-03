@@ -542,6 +542,37 @@ func TestPlanCachedHealthCarriesActiveReaderFallback(t *testing.T) {
 	}
 }
 
+func TestPlanCachedHealthClearsFallbackWhenReaderIsHealthyAndReady(t *testing.T) {
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Status.LastAppliedMembership.Reader = []string{"db-new", "db-old"}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName:  "db-new",
+		Role:          v1alpha1.RoleWriter,
+		Healthy:       true,
+		ReadyReplicas: 1,
+	}, {
+		InstanceName:  "db-old",
+		Role:          v1alpha1.RoleReader,
+		Healthy:       true,
+		ReadyReplicas: 1,
+		Reason:        "reader recovery fast path",
+	}}
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		CachedHealth:     true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-new", Role: domain.RoleWriter},
+			{Name: "db-old", Role: domain.RoleReader},
+		},
+	})
+
+	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
+		t.Fatalf("cached health should clear carried writer fallback when reader is healthy and ready: %#v", out.Membership.Reader)
+	}
+}
+
 func TestPlanPreservesMissingReaderBeforeRemoveThreshold(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.RecoveryThreshold = 1
