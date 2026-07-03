@@ -104,6 +104,20 @@ func TestEffectiveWatchNamesPrefersFlagsThenEnv(t *testing.T) {
 	}
 }
 
+func TestEffectiveLeaderElectionIDPrefersFlagThenEnvThenDefault(t *testing.T) {
+	t.Setenv("LEADER_ELECTION_ID", "env-lease")
+	if got := effectiveLeaderElectionID(" flag-lease "); got != "flag-lease" {
+		t.Fatalf("flag leader election ID should win: %q", got)
+	}
+	if got := effectiveLeaderElectionID(""); got != "env-lease" {
+		t.Fatalf("env leader election ID should be used: %q", got)
+	}
+	t.Setenv("LEADER_ELECTION_ID", "")
+	if got := effectiveLeaderElectionID(""); got != defaultLeaderElectionID {
+		t.Fatalf("default leader election ID should be used: %q", got)
+	}
+}
+
 func TestNormalizeWatchNames(t *testing.T) {
 	if got := normalizeWatchNames(" db-a, db-b ,, db-a "); got != "db-a,db-b" {
 		t.Fatalf("normalized watch names = %q", got)

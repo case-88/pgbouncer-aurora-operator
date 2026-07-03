@@ -44,6 +44,7 @@ const (
 	defaultWorkersPerCR            = 10
 	defaultRDSMetadataRefresh      = time.Minute
 	defaultKubernetesAPITimeout    = 10 * time.Second
+	defaultLeaderElectionID        = "pgbouncer-aurora-operator.pgbouncer-aurora.io"
 	minRDSMetadataCacheTTL         = 5 * time.Minute
 	minRDSMetadataRefresh          = 10 * time.Second
 )
@@ -59,6 +60,7 @@ func main() {
 	var metricsAddr string
 	var probeAddr string
 	var enableLeaderElection bool
+	var leaderElectionID string
 	var awsRegion string
 	var watchNamespace string
 	var watchNames watchNameListFlag
@@ -77,6 +79,7 @@ func main() {
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false, "Enable leader election for controller manager.")
+	flag.StringVar(&leaderElectionID, "leader-election-id", "", "Leader election lease ID. Defaults to LEADER_ELECTION_ID or the built-in stable ID.")
 	flag.StringVar(&awsRegion, "aws-region", "", "AWS region for RDS metadata lookups.")
 	flag.StringVar(&watchNamespace, "watch-namespace", "", "Namespace to watch. Defaults to WATCH_NAMESPACE. Empty is invalid.")
 	flag.Var(&watchNames, "watch-names", "Comma-separated PgBouncerAurora resource names to watch. Can be repeated. Defaults to WATCH_NAMES. Empty or * watches all resources in the namespace.")
@@ -97,6 +100,7 @@ func main() {
 	ctrl.SetLogger(zap.New(zap.UseDevMode(zapDevel)))
 	watchNamespace = effectiveWatchNamespace(watchNamespace)
 	watchTarget := effectiveWatchNames(watchNames.String(), watchNames.IsSet())
+	leaderElectionID = effectiveLeaderElectionID(leaderElectionID)
 	if err := validateWatchNamespace(watchNamespace); err != nil {
 		ctrl.Log.Error(err, "invalid watch namespace")
 		os.Exit(1)
@@ -166,7 +170,7 @@ func main() {
 		Metrics:                metricsserver.Options{BindAddress: metricsAddr, ExtraHandlers: statusServer.ExtraHandlers()},
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
-		LeaderElectionID:       "pgbouncer-aurora-operator.pgbouncer-aurora.io",
+		LeaderElectionID:       leaderElectionID,
 		Cache:                  cacheOptions,
 		Client: client.Options{Cache: &client.CacheOptions{
 			DisableFor: []client.Object{&corev1.Secret{}},
@@ -335,6 +339,16 @@ func effectiveWatchNames(flagValue string, flagSet bool) string {
 		return names
 	}
 	return "*"
+}
+
+func effectiveLeaderElectionID(flagValue string) string {
+	if value := strings.TrimSpace(flagValue); value != "" {
+		return value
+	}
+	if value := strings.TrimSpace(os.Getenv("LEADER_ELECTION_ID")); value != "" {
+		return value
+	}
+	return defaultLeaderElectionID
 }
 
 type watchNameListFlag struct {
