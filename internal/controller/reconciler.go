@@ -235,26 +235,8 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 	applyZoneAwareConflictPolicy(resource, &plan)
-	effectiveHealthy := countPlanHealthy(plan.Instances)
-	effectiveUnhealthy := countPlanUnhealthy(plan.Instances)
-	if monitorRan && monitorErr == "" && rawUnhealthy > 0 {
-		log.V(1).Info("monitor observed unhealthy backends",
-			"rawHealthy", rawHealthy,
-			"rawUnhealthy", rawUnhealthy,
-			"effectiveHealthy", effectiveHealthy,
-			"effectiveUnhealthy", effectiveUnhealthy,
-			"instances", len(health),
-		)
-	}
 	if monitorRan && monitorErr == "" {
-		if diff := healthDiffForLog(resource.Status.Instances, plan.Instances); len(diff.Changed) > 0 {
-			log.Info("backend health changed",
-				"changed", diff.Changed,
-				"healthy", effectiveHealthy,
-				"unhealthy", effectiveUnhealthy,
-				"instances", len(health),
-			)
-		}
+		logMonitorHealthEvents(log, rawHealthy, rawUnhealthy, plan.Instances, healthDiffForLog(resource.Status.Instances, plan.Instances))
 	}
 
 	shouldApply, applyReason, err := r.shouldApplyPlan(ctx, resource, plan, missingInstances, discoveryRan, monitorRan, now)

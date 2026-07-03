@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/go-logr/logr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
@@ -109,6 +110,29 @@ func topologyChangeSummary(status v1alpha1.InstanceTopologyStatus, instance doma
 
 type healthLogDiff struct {
 	Changed []string
+}
+
+func logMonitorHealthEvents(log logr.Logger, rawHealthy int, rawUnhealthy int, plans []domain.InstancePlan, diff healthLogDiff) {
+	effectiveHealthy := countPlanHealthy(plans)
+	effectiveUnhealthy := countPlanUnhealthy(plans)
+	effectiveInstances := len(plans)
+	if rawUnhealthy > 0 {
+		log.V(1).Info("monitor observed unhealthy backends",
+			"rawHealthy", rawHealthy,
+			"rawUnhealthy", rawUnhealthy,
+			"effectiveHealthy", effectiveHealthy,
+			"effectiveUnhealthy", effectiveUnhealthy,
+			"instances", effectiveInstances,
+		)
+	}
+	if len(diff.Changed) > 0 {
+		log.Info("backend health changed",
+			"changed", diff.Changed,
+			"healthy", effectiveHealthy,
+			"unhealthy", effectiveUnhealthy,
+			"instances", effectiveInstances,
+		)
+	}
 }
 
 func healthDiffForLog(statuses []v1alpha1.InstanceStatus, plans []domain.InstancePlan) healthLogDiff {
