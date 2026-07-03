@@ -135,7 +135,7 @@ func sanitizeIniWord(value string) string {
 // ([databases]/[users]/[peers] entries) where whitespace separates tokens.
 // Values containing whitespace or quotes are single-quoted (pgbouncer
 // connstring quoting); embedded single quotes are escaped by doubling them
-// (”) so legitimate inputs such as auth_query SQL survive unchanged.
+// ('') so legitimate inputs such as auth_query SQL survive unchanged.
 func quoteIniValueToken(value string) string {
 	value = sanitizeIniToken(value)
 	if !strings.ContainsAny(value, " \t'") {
