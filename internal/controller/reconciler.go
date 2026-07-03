@@ -303,6 +303,10 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			log.Error(err, "patch missing previous writer templates failed")
 			return ctrl.Result{}, err
 		}
+		if err := r.detachRetainedInstanceTemplates(ctx, resource, plan); err != nil {
+			log.Error(err, "detach retained instance templates failed")
+			return ctrl.Result{}, err
+		}
 		var err error
 		missingInstances, err = r.cleanupRemovedInstanceResources(ctx, resource, discovery, discoveryRan, missingInstances, now)
 		if err != nil {
@@ -703,6 +707,9 @@ func (r *PgBouncerAuroraReconciler) cachedPlanNeedsApply(ctx context.Context, re
 			if drifted {
 				return true, "deployment-template-drifted", nil
 			}
+			if retainedTemplateMembershipDrifted(resource, plan, list.items.(*appsv1.DeploymentList)) {
+				return true, "retained-template-membership-drifted", nil
+			}
 		}
 		if list.kind == "service" {
 			services := list.items.(*corev1.ServiceList)
@@ -1029,13 +1036,14 @@ func (r *PgBouncerAuroraReconciler) podMembershipLabelDrifted(ctx context.Contex
 	writer := stringSet(plan.Membership.Writer)
 	reader := stringSet(plan.Membership.Reader)
 	roles := instanceRoleSet(activePlanInstances(plan.Instances))
+	detached := trafficDetachedInstances(resource, plan)
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		instanceName := pod.Labels[render.LabelInstance]
 		if instanceName == "" {
 			continue
 		}
-		intent := desiredPodMembershipIntent(pod.Labels, instanceName, writer, reader, roles)
+		intent := desiredPodMembershipIntent(pod.Labels, instanceName, writer, reader, roles, detached)
 		if !membershipLabelsExact(pod.Labels, intent) {
 			return true, nil
 		}
@@ -1425,8 +1433,9 @@ func (r *PgBouncerAuroraReconciler) patchMissingPreviousWriterTemplates(ctx cont
 	}
 	desiredWriters := stringSet(plan.Membership.Writer)
 	activeRoles := instanceRoleSet(activePlanInstances(plan.Instances))
+	detached := trafficDetachedInstances(resource, plan)
 	for _, instanceName := range resource.Status.LastAppliedMembership.Writer {
-		if instanceName == "" || desiredWriters[instanceName] || activeRoles[instanceName] != "" || instanceDisabled(resource.Spec.PgBouncer, instanceName) {
+		if instanceName == "" || desiredWriters[instanceName] || activeRoles[instanceName] != "" || detached[instanceName] || instanceDisabled(resource.Spec.PgBouncer, instanceName) {
 			continue
 		}
 		if err := r.patchDeploymentTemplateRole(ctx, resource, instanceName, v1alpha1.RoleReader); err != nil {
@@ -1434,6 +1443,66 @@ func (r *PgBouncerAuroraReconciler) patchMissingPreviousWriterTemplates(ctx cont
 		}
 	}
 	return nil
+}
+
+// detachRetainedInstanceTemplates strips Writer/Reader Service membership
+// labels from Deployments of instances past removeAfterMissingCount.
+// removedInstanceRetention preserves the resources, not traffic membership:
+// the resulting rollout replaces pods with ones that never match the role
+// Service selectors, draining stale client connections gracefully. The role
+// label is kept as last observed role for observability.
+func (r *PgBouncerAuroraReconciler) detachRetainedInstanceTemplates(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output) error {
+	for instanceName := range trafficDetachedInstances(resource, plan) {
+		key := types.NamespacedName{Name: render.InstanceResourceName(resource.Name, instanceName), Namespace: resource.Namespace}
+		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			deployment := &appsv1.Deployment{}
+			if err := r.Get(ctx, key, deployment); err != nil {
+				return client.IgnoreNotFound(err)
+			}
+			if !deploymentHasMembershipLabels(deployment) {
+				return nil
+			}
+			patched := deployment.DeepCopy()
+			delete(patched.Labels, render.LabelWriter)
+			delete(patched.Labels, render.LabelReader)
+			delete(patched.Spec.Template.Labels, render.LabelWriter)
+			delete(patched.Spec.Template.Labels, render.LabelReader)
+			return r.Patch(ctx, patched, client.MergeFrom(deployment))
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func deploymentHasMembershipLabels(deployment *appsv1.Deployment) bool {
+	for _, labels := range []map[string]string{deployment.Labels, deployment.Spec.Template.Labels} {
+		if labels[render.LabelWriter] != "" || labels[render.LabelReader] != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// retainedTemplateMembershipDrifted reports whether a retained Deployment of a
+// traffic-detached instance still carries membership labels, so cached
+// reconciles trigger an apply to strip them even when live pods are clean.
+func retainedTemplateMembershipDrifted(resource *v1alpha1.PgBouncerAurora, plan planner.Output, deployments *appsv1.DeploymentList) bool {
+	detached := trafficDetachedInstances(resource, plan)
+	if len(detached) == 0 {
+		return false
+	}
+	for i := range deployments.Items {
+		deployment := &deployments.Items[i]
+		if !detached[deployment.Labels[render.LabelInstance]] {
+			continue
+		}
+		if deploymentHasMembershipLabels(deployment) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *PgBouncerAuroraReconciler) patchDeploymentTemplateRole(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instanceName string, role v1alpha1.Role) error {
@@ -1796,9 +1865,10 @@ func (r *PgBouncerAuroraReconciler) patchPodMembership(ctx context.Context, reso
 	writer := stringSet(plan.Membership.Writer)
 	reader := stringSet(plan.Membership.Reader)
 	roles := instanceRoleSet(activePlanInstances(plan.Instances))
+	detached := trafficDetachedInstances(resource, plan)
 	livePods := make([]corev1.Pod, 0, len(pods.Items))
 	for i := range pods.Items {
-		updated, err := r.patchPodMembershipAdditions(ctx, &pods.Items[i], writer, reader, roles)
+		updated, err := r.patchPodMembershipAdditions(ctx, &pods.Items[i], writer, reader, roles, detached)
 		if err != nil {
 			return err
 		}
@@ -1807,7 +1877,7 @@ func (r *PgBouncerAuroraReconciler) patchPodMembership(ctx context.Context, reso
 		}
 	}
 	for i := range livePods {
-		if err := r.patchPodMembershipExact(ctx, &livePods[i], writer, reader, roles); err != nil {
+		if err := r.patchPodMembershipExact(ctx, &livePods[i], writer, reader, roles, detached); err != nil {
 			return err
 		}
 	}
@@ -1820,6 +1890,7 @@ func (r *PgBouncerAuroraReconciler) patchPodMembershipAdditions(
 	writer map[string]bool,
 	reader map[string]bool,
 	roles map[string]v1alpha1.Role,
+	detached map[string]bool,
 ) (*corev1.Pod, error) {
 	var updated *corev1.Pod
 	key := types.NamespacedName{Name: pod.Name, Namespace: pod.Namespace}
@@ -1833,7 +1904,7 @@ func (r *PgBouncerAuroraReconciler) patchPodMembershipAdditions(
 			return err
 		}
 		instanceName := current.Labels[render.LabelInstance]
-		intent := desiredPodMembershipIntent(current.Labels, instanceName, writer, reader, roles)
+		intent := desiredPodMembershipIntent(current.Labels, instanceName, writer, reader, roles, detached)
 		if (!intent.Writer || current.Labels[render.LabelWriter] == "true") &&
 			(!intent.Reader || current.Labels[render.LabelReader] == "true") &&
 			(intent.Role == "" || current.Labels[render.LabelRole] == string(intent.Role)) {
@@ -1869,6 +1940,7 @@ func (r *PgBouncerAuroraReconciler) patchPodMembershipExact(
 	writer map[string]bool,
 	reader map[string]bool,
 	roles map[string]v1alpha1.Role,
+	detached map[string]bool,
 ) error {
 	key := types.NamespacedName{Name: pod.Name, Namespace: pod.Namespace}
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -1877,7 +1949,7 @@ func (r *PgBouncerAuroraReconciler) patchPodMembershipExact(
 			return client.IgnoreNotFound(err)
 		}
 		instanceName := current.Labels[render.LabelInstance]
-		intent := desiredPodMembershipIntent(current.Labels, instanceName, writer, reader, roles)
+		intent := desiredPodMembershipIntent(current.Labels, instanceName, writer, reader, roles, detached)
 		if membershipLabelsExact(current.Labels, intent) {
 			return nil
 		}
@@ -1902,13 +1974,24 @@ type podMembershipIntent struct {
 	Role   v1alpha1.Role
 }
 
-func desiredPodMembershipIntent(labels map[string]string, instanceName string, writer map[string]bool, reader map[string]bool, roles map[string]v1alpha1.Role) podMembershipIntent {
+func desiredPodMembershipIntent(labels map[string]string, instanceName string, writer map[string]bool, reader map[string]bool, roles map[string]v1alpha1.Role, detached map[string]bool) podMembershipIntent {
 	intent := podMembershipIntent{
 		Writer: writer[instanceName],
 		Reader: reader[instanceName],
 		Role:   roles[instanceName],
 	}
 	currentRole := v1alpha1.Role(labels[render.LabelRole])
+	if detached[instanceName] {
+		// The instance exceeded removeAfterMissingCount and is only retained
+		// for resource cleanup. Keep the last observed role label for
+		// observability but never revive Service membership from it.
+		intent.Writer = false
+		intent.Reader = false
+		if currentRole == v1alpha1.RoleReader || currentRole == v1alpha1.RoleWriter {
+			intent.Role = currentRole
+		}
+		return intent
+	}
 	switch intent.Role {
 	case v1alpha1.RoleReader:
 		intent.Reader = true
@@ -1969,6 +2052,32 @@ func activePlanInstances(instances []domain.InstancePlan) []domain.InstancePlan 
 			continue
 		}
 		out = append(out, instance)
+	}
+	return out
+}
+
+// trafficDetachedInstances returns instances that exceeded
+// removeAfterMissingCount and are only retained for resource cleanup.
+// removedInstanceRetention preserves resources, not traffic membership, so
+// these instances must not hold Writer/Reader Service membership labels.
+// Instances present in the current plan are excluded so a reappeared
+// instance regains membership through the regular active-plan path.
+func trafficDetachedInstances(resource *v1alpha1.PgBouncerAurora, plan planner.Output) map[string]bool {
+	threshold := removeAfterMissingCount(resource)
+	active := map[string]bool{}
+	for _, instance := range plan.Instances {
+		if instance.Name != "" {
+			active[instance.Name] = true
+		}
+	}
+	out := map[string]bool{}
+	for _, missing := range resource.Status.MissingInstances {
+		if missing.InstanceName == "" || active[missing.InstanceName] {
+			continue
+		}
+		if missing.MissingCount >= threshold {
+			out[missing.InstanceName] = true
+		}
 	}
 	return out
 }
