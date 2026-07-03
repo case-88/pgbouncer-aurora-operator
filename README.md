@@ -8,7 +8,7 @@
 
 `pgbouncer-aurora-operator` watches Aurora PostgreSQL topology and runs one PgBouncer per DB instance (1:1). Applications can connect through fixed Writer/Reader Kubernetes Services, or through per-instance Services as a host-list, while the operator keeps Service membership aligned with the current Aurora roles. Its goal is to reduce the Reader connection skew that PgBouncer pooling introduces and to reflect topology changes such as instance scaling and failover into the connection layer automatically.
 
-> Status: `v0.1.0` (CRD API `v1alpha1`). A multi-arch image (`linux/amd64`, `linux/arm64`) is published on Quay, manifests ship under `deploy/`, and the Helm chart is available from the Quay OCI chart registry. Helm packaging is versioned and released separately from the core manifest/image release.
+> Status: `v0.1.1` (CRD API `v1alpha1`). A multi-arch image (`linux/amd64`, `linux/arm64`) is published on Quay, manifests ship under `deploy/`, and Helm charts are available from the Quay OCI chart registry. Helm packaging is versioned and released separately from the core manifest/image release.
 
 ## Table of Contents
 
@@ -238,7 +238,7 @@ The AWS docs recommend "listing individual instance nodes in a host-list" for th
 
 ## Installation
 
-Use either Manifest or Helm chart to install the published operator runtime. To build and run your own image instead, see [Build from source](#build-from-source-custom-image).
+Use either Manifest or Helm charts to install the published operator runtime. To build and run your own image instead, see [Build from source](#build-from-source-custom-image).
 
 > Pin the explicit version tag shown below. See [Requirements](#requirements) for the cluster, Aurora, IAM, and network prerequisites.
 
@@ -246,7 +246,7 @@ Use either Manifest or Helm chart to install the published operator runtime. To 
 
 ```bash
 # Set your environment
-VERSION=v0.1.0
+VERSION=v0.1.1
 NAMESPACE=pgbouncer-aurora
 OPERATOR_IMAGE=quay.io/case-88/pgbouncer-aurora-operator:${VERSION}
 MANIFEST_BASE=https://raw.githubusercontent.com/case-88/pgbouncer-aurora-operator/${VERSION}/deploy
@@ -263,37 +263,73 @@ kubectl -n ${NAMESPACE} rollout status deploy/pgbouncer-aurora-operator
 
 The bundled manifests are namespaced to `pgbouncer-aurora`; keep `NAMESPACE` set to that value, or edit the manifests' `namespace:` fields to install elsewhere.
 
-### 1-B. Install the operator with Helm chart
+### 1-B. Install with Helm charts
 
-The Helm chart is installed from the Quay OCI registry.
+The Helm packaging is split into three charts:
+
+| Chart | Installs | Notes |
+|---|---|---|
+| `pgbouncer-aurora-crds` | `PgBouncerAurora` CRD only | CRD is rendered from `templates/` so `helm upgrade` can update the schema. |
+| `pgbouncer-aurora-operator` | Operator ServiceAccount, RBAC, Deployment, metrics/status Service, NetworkPolicy | Does not install CRD or CRs. |
+| `pgbouncer-aurora` | One `PgBouncerAurora` CR and related Secret/ExternalSecret resources | Can optionally install a dedicated operator through the operator subchart. |
+
+Install the CRD chart first:
+
+```bash
+helm install pgbouncer-aurora-crds oci://quay.io/case-88/charts/pgbouncer-aurora-crds \
+  --version 0.1.1 --namespace pgbouncer-aurora --create-namespace
+```
+
+Then install one shared operator for the namespace:
 
 ```bash
 helm install pgbouncer-aurora-operator oci://quay.io/case-88/charts/pgbouncer-aurora-operator \
-  --version 0.1.0 --namespace pgbouncer-aurora --create-namespace
+  --version 0.1.1 --namespace pgbouncer-aurora --create-namespace
 ```
 
-The chart installs the `PgBouncerAurora` CRD and operator runtime: ServiceAccount, Role, RoleBinding, Deployment, metrics Service, and status NetworkPolicy. Environment-specific Secrets and `PgBouncerAurora` resources are not created by the chart; apply them separately in the next step.
+The default topology is shared mode:
+
+```text
+crds chart -> one operator chart -> N pgbouncer-aurora instance chart releases
+```
+
+For dedicated mode, set `operator.enabled=true` on the instance chart. The
+operator subchart then watches only that CR by default.
+
+When mixing shared and dedicated operators in one namespace, keep the shared
+operator on an explicit `watch.names` include list and exclude dedicated CRs.
+Per-CR Lease claims prevent duplicate writes, but `watch.names` is still the
+intended management boundary.
 
 Helm upgrade:
 
 ```bash
+helm upgrade pgbouncer-aurora-crds oci://quay.io/case-88/charts/pgbouncer-aurora-crds \
+  --version 0.1.1 --namespace pgbouncer-aurora
+
 helm upgrade pgbouncer-aurora-operator oci://quay.io/case-88/charts/pgbouncer-aurora-operator \
-  --version 0.1.0 --namespace pgbouncer-aurora
+  --version 0.1.1 --namespace pgbouncer-aurora
 ```
 
-Reference: with Helm `3.17.0` or later, use `--take-ownership` if you need to take ownership of a CRD that was previously installed through a chart `crds/` directory.
+The CRD chart sets `helm.sh/resource-policy: keep` by default. Keep this default
+unless you deliberately want `helm uninstall` to delete the CRD and all
+`PgBouncerAurora` custom resources.
+
+Reference: with Helm `3.17.0` or later, use `--take-ownership` only if you need to take ownership of a CRD that was previously installed through a chart `crds/` directory.
 
 ```bash
-helm upgrade pgbouncer-aurora-operator oci://quay.io/case-88/charts/pgbouncer-aurora-operator \
-  --version 0.1.0 --namespace pgbouncer-aurora --take-ownership
+helm upgrade pgbouncer-aurora-crds oci://quay.io/case-88/charts/pgbouncer-aurora-crds \
+  --version 0.1.1 --namespace pgbouncer-aurora --take-ownership
 ```
 
 ### 2. Configure credentials and a PgBouncerAurora resource
 
-The Secret and the CR carry environment-specific values — DB user/password, `userlist.txt`, `clusterName`/`domainName`, the PgBouncer image, and so on — so download them, edit, then apply. Do not apply the remote URLs directly.
+The Secret and the CR carry environment-specific values — DB user/password, `userlist.txt`, `clusterName`/`domainName`, the PgBouncer image, and so on. Use either raw manifests or the `pgbouncer-aurora` Helm instance chart for this step.
+
+Manifest path:
 
 ```bash
-VERSION=v0.1.0
+VERSION=v0.1.1
 MANIFEST_BASE=https://raw.githubusercontent.com/case-88/pgbouncer-aurora-operator/${VERSION}/deploy
 curl -fsSLo /tmp/pgbouncer-aurora-secrets.yaml ${MANIFEST_BASE}/secrets.yaml
 curl -fsSLo /tmp/pgbouncer-aurora.yaml         ${MANIFEST_BASE}/cr.yaml
@@ -305,6 +341,21 @@ $EDITOR /tmp/pgbouncer-aurora-secrets.yaml /tmp/pgbouncer-aurora.yaml
 
 kubectl -n ${NAMESPACE} apply -f /tmp/pgbouncer-aurora-secrets.yaml
 kubectl -n ${NAMESPACE} apply -f /tmp/pgbouncer-aurora.yaml
+```
+
+Helm instance chart path:
+
+```bash
+# Prepare Secrets first. By default the chart references existing Secrets named
+# pgbouncer-operator-db-auth and pgbouncer-userlist; it also supports
+# operatorAuth.create/userlist.create and externalSecret.enabled modes.
+kubectl -n ${NAMESPACE} apply -f /tmp/pgbouncer-aurora-secrets.yaml
+
+helm install example-pg oci://quay.io/case-88/charts/pgbouncer-aurora \
+  --version 0.1.1 --namespace ${NAMESPACE} \
+  --set discovery.clusterName=example-pg \
+  --set discovery.domainName=xxxx.ap-northeast-2.rds.amazonaws.com \
+  --set pgbouncer.image=<your-registry>/pgbouncer:1.25.2
 ```
 
 See [Configuration](#configuration) for every Secret key and CR field.
@@ -319,6 +370,30 @@ kubectl -n ${NAMESPACE} get deploy,svc,pod -l pgbouncer-aurora.io/managed-by=pgb
 kubectl -n ${NAMESPACE} port-forward deploy/pgbouncer-aurora-operator 8080:8080
 # then open http://localhost:8080/status
 ```
+
+Optional connection check through the generated Writer/Reader Services:
+
+```bash
+CR_NAME=example-pg
+DB_NAME=postgres
+DB_USER=test
+PGBOUNCER_PORT=6432
+
+kubectl -n ${NAMESPACE} run pgba-psql-writer --rm -i --restart=Never \
+  --image=postgres:16 --env PGPASSWORD='<password>' -- \
+  psql "host=${CR_NAME}-writer.${NAMESPACE}.svc.cluster.local port=${PGBOUNCER_PORT} dbname=${DB_NAME} user=${DB_USER} sslmode=disable" \
+  -c "select inet_server_addr(), pg_is_in_recovery(), current_setting('transaction_read_only')"
+
+kubectl -n ${NAMESPACE} run pgba-psql-reader --rm -i --restart=Never \
+  --image=postgres:16 --env PGPASSWORD='<password>' -- \
+  psql "host=${CR_NAME}-reader.${NAMESPACE}.svc.cluster.local port=${PGBOUNCER_PORT} dbname=${DB_NAME} user=${DB_USER} sslmode=disable" \
+  -c "select inet_server_addr(), pg_is_in_recovery(), current_setting('transaction_read_only')"
+```
+
+The Writer Service should return `pg_is_in_recovery = false` and
+`transaction_read_only = off`. The Reader Service normally returns a read-only
+backend; when `readerEmptyFallback.enabled=true` and no Reader is available, it
+can temporarily return the Writer.
 
 ## Configuration
 
@@ -517,7 +592,7 @@ The PgBouncer auth file Secret referenced by `spec.pgbouncer.authFileSecretRef`:
 
 ### Operator
 
-The operator is a Deployment that watches a single namespace; the default manifest uses `replicas: 1` and enables leader election. The default manifest is [`deploy/operator.yaml`](deploy/operator.yaml), and the watch target is set by `--watch-namespace` (defaults to the operator Pod's namespace) and `--watch-names` (defaults to `*`, all CRs in that namespace).
+The operator is a Deployment that watches a single namespace; the default manifest uses `replicas: 2` and enables leader election because this process is part of the database availability path. The default manifest is [`deploy/operator.yaml`](deploy/operator.yaml), and the watch target is set by `--watch-namespace` (defaults to the operator Pod's namespace) and `--watch-names` (defaults to `*`, all CRs in that namespace).
 
 > [!IMPORTANT]
 > **Recommended operator deployment**

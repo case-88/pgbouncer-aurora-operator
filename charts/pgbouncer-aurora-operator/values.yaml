@@ -1,58 +1,123 @@
-replicaCount: 1
+# Number of operator replicas. Leader election is enabled by default so more
+# than one replica can be used for HA.
+replicaCount: 2
 
+# Operator container image settings.
 image:
+  # Operator image repository.
   repository: quay.io/case-88/pgbouncer-aurora-operator
-  tag: v0.1.0
+  # Operator image tag. Empty means Chart.yaml appVersion.
+  tag: ""
+  # Kubernetes imagePullPolicy for the operator container.
   pullPolicy: IfNotPresent
 
+# Optional imagePullSecrets for private registries.
 imagePullSecrets: []
+
+# Override the short chart name used in generated resource names.
 nameOverride: ""
+
+# Override the full generated resource name.
 fullnameOverride: ""
 
+# Override the leader election Lease name. Empty defaults to the chart fullname,
+# which isolates multiple operator releases in the same namespace.
+leaderElectionId: ""
+
+# Override the operator identity used for per-CR ownership claims. Empty lets
+# the operator detect its Kubernetes Deployment through POD_NAME/POD_NAMESPACE.
+# Same-Deployment replicas must share one operator ID.
+operatorId: ""
+
+# ServiceAccount settings for the operator Deployment.
 serviceAccount:
+  # Create a ServiceAccount as part of this chart.
   create: true
+  # Existing ServiceAccount name to use when create=false, or explicit name when create=true.
   name: ""
+  # Extra ServiceAccount annotations, for example IRSA annotations.
   annotations: {}
 
+# RBAC settings. This chart intentionally uses a namespaced Role/RoleBinding.
 rbac:
+  # Create the namespaced Role and RoleBinding.
   create: true
 
+# Watch scope for PgBouncerAurora CRs.
 watch:
+  # Namespace to watch. Empty defaults to the Helm release namespace.
+  namespace: ""
+  # PgBouncerAurora names to watch. Use "*" for every CR in the namespace, or a
+  # comma-separated include list such as "pg-a,pg-b".
   names: "*"
 
+# AWS settings for optional RDS metadata enrichment.
 aws:
+  # AWS region used by the shared RDS metadata worker.
   region: ap-northeast-2
+  # Defensive AWS API limiter QPS.
   apiQPS: 1
+  # Defensive AWS API limiter burst.
   apiBurst: 1
 
+# Controller runtime and scheduler settings.
 controller:
+  # Enable controller-runtime leader election.
   leaderElect: true
+  # Maximum concurrent reconciles across PgBouncerAurora CRs.
   maxConcurrentReconciles: 64
+  # Minimum interval between heavy reconciles for one CR.
   reconcileMinInterval: 1s
+  # Shared RDS metadata refresh interval.
   rdsMetadataRefreshInterval: 1m
+  # Maximum concurrent backend monitor probes per CR.
   workersPerCR: 10
+  # Timeout for short-lived Kubernetes API requests.
   k8sApiTimeout: 10s
+  # Lease duration for per-CR ownership claims.
+  operatorClaimTTL: 60s
+  # Renew interval for per-CR ownership claims. Keep this well below the TTL.
+  operatorClaimRenewInterval: 10s
 
+# /status dashboard settings.
 status:
+  # Minimum interval for refreshing the cached status snapshot.
   refreshMinInterval: 5s
+  # Local browser highlight window for recently changed status items.
   recentWindow: 1m
 
+# Metrics and status HTTP Service settings.
 metrics:
   service:
+    # Create a ClusterIP Service for metrics and /status.
     enabled: true
+    # Service port for metrics and /status.
     port: 8080
 
+# NetworkPolicy limiting direct access to the metrics/status port.
 networkPolicy:
+  # Create a namespace-local ingress NetworkPolicy for the operator Pod.
   enabled: true
 
+# Extra command-line args appended to the manager container.
 extraArgs: []
+
+# Extra environment variables appended to the manager container.
 extraEnv: []
+
+# Extra volume mounts appended to the manager container.
 extraVolumeMounts: []
+
+# Extra volumes appended to the operator Pod.
 extraVolumes: []
 
+# Extra annotations for the operator Pod template.
 podAnnotations: {}
+
+# Extra labels for the operator Pod template.
 podLabels: {}
 
+# Pod security context for the operator Pod.
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 65532
@@ -60,6 +125,7 @@ podSecurityContext:
   seccompProfile:
     type: RuntimeDefault
 
+# Container security context for the manager container.
 securityContext:
   allowPrivilegeEscalation: false
   readOnlyRootFilesystem: true
@@ -67,7 +133,14 @@ securityContext:
     drop:
       - ALL
 
+# Resource requests and limits for the manager container.
 resources: {}
+
+# Node selector for the operator Pod.
 nodeSelector: {}
+
+# Tolerations for the operator Pod.
 tolerations: []
+
+# Affinity for the operator Pod.
 affinity: {}

@@ -2,16 +2,111 @@
   "$schema": "https://json-schema.org/draft-07/schema#",
   "type": "object",
   "properties": {
+    "replicaCount": { "type": "integer", "minimum": 1 },
+    "image": {
+      "type": "object",
+      "properties": {
+        "repository": { "type": "string", "minLength": 1 },
+        "tag": { "type": "string" },
+        "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
+      }
+    },
+    "imagePullSecrets": { "type": "array" },
+    "nameOverride": { "type": "string" },
+    "fullnameOverride": { "type": "string" },
+    "leaderElectionId": {
+      "type": "string",
+      "description": "Optional leader election Lease name. Empty defaults to the chart fullname."
+    },
+    "operatorId": {
+      "type": "string",
+      "description": "Optional operator identity for per-CR ownership claims. Empty uses Deployment identity auto-detection."
+    },
+    "serviceAccount": {
+      "type": "object",
+      "properties": {
+        "create": { "type": "boolean" },
+        "name": { "type": "string" },
+        "annotations": { "type": "object" }
+      }
+    },
+    "rbac": {
+      "type": "object",
+      "properties": {
+        "create": { "type": "boolean" }
+      }
+    },
     "watch": {
       "type": "object",
       "properties": {
+        "namespace": {
+          "type": "string",
+          "description": "Namespace to watch. Empty defaults to the release namespace."
+        },
         "names": {
           "type": "string",
-          "minLength": 1,
-          "pattern": "^(\\*|[a-z0-9]([-a-z0-9]*[a-z0-9])?(,[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)$",
+          "pattern": "^(|\\*|[a-z0-9]([-a-z0-9]*[a-z0-9])?(,[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)$",
           "description": "Use * or a comma-separated list of PgBouncerAurora resource names."
         }
       }
-    }
+    },
+    "aws": {
+      "type": "object",
+      "properties": {
+        "region": { "type": "string", "minLength": 1 },
+        "apiQPS": { "type": "number", "minimum": 0 },
+        "apiBurst": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "controller": {
+      "type": "object",
+      "properties": {
+        "leaderElect": { "type": "boolean" },
+        "maxConcurrentReconciles": { "type": "integer", "minimum": 1 },
+        "reconcileMinInterval": { "type": "string" },
+        "rdsMetadataRefreshInterval": { "type": "string" },
+        "workersPerCR": { "type": "integer", "minimum": 1 },
+        "k8sApiTimeout": { "type": "string" },
+        "operatorClaimTTL": { "type": "string" },
+        "operatorClaimRenewInterval": { "type": "string" }
+      }
+    },
+    "status": {
+      "type": "object",
+      "properties": {
+        "refreshMinInterval": { "type": "string" },
+        "recentWindow": { "type": "string" }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "properties": {
+        "service": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+          }
+        }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" }
+      }
+    },
+    "extraArgs": { "type": "array" },
+    "extraEnv": { "type": "array" },
+    "extraVolumeMounts": { "type": "array" },
+    "extraVolumes": { "type": "array" },
+    "podAnnotations": { "type": "object" },
+    "podLabels": { "type": "object" },
+    "podSecurityContext": { "type": "object" },
+    "securityContext": { "type": "object" },
+    "resources": { "type": "object" },
+    "nodeSelector": { "type": "object" },
+    "tolerations": { "type": "array" },
+    "affinity": { "type": "object" }
   }
 }

@@ -1,0 +1,227 @@
+# Skip live CRD discovery checks. Keep false for real installs; set true for
+# helm template, CI, Argo CD, Flux, or other flows where Capabilities cannot see
+# CRDs installed by a different sync wave.
+skipCRDCheck: false
+
+# Global values shared with the optional operator subchart.
+global:
+  pgbouncerAurora:
+    # PgBouncerAurora CR name. Empty means the Helm release name.
+    name: ""
+
+# PgBouncerAurora CR rendering.
+cr:
+  # Render one PgBouncerAurora custom resource.
+  create: true
+  # Extra labels for the PgBouncerAurora CR.
+  labels: {}
+  # Extra annotations for the PgBouncerAurora CR.
+  annotations: {}
+
+# Optional dedicated operator. In shared mode keep this disabled and install
+# charts/pgbouncer-aurora-operator once per namespace.
+operator:
+  # Enable a dedicated operator subchart for this CR.
+  enabled: false
+  # Dedicated operator watch scope. Empty watch.names defaults to this release's
+  # CR name through the operator chart helper.
+  watch:
+    namespace: ""
+    names: ""
+  # Dedicated operator leader election Lease name. Empty defaults to the
+  # operator subchart fullname, which is release-scoped.
+  leaderElectionId: ""
+
+# Operator DB auth Secret referenced by spec.discovery.authSecretRef.
+operatorAuth:
+  # Create a plain Kubernetes Secret from values. Development only.
+  create: false
+  # Existing Secret name. Production recommended default.
+  existingSecretName: pgbouncer-operator-db-auth
+  # Secret name to create when create=true or externalSecret.enabled=true.
+  name: ""
+  # Plain Secret values used only when create=true.
+  values:
+    username: ""
+    password: ""
+  # external-secrets.io ExternalSecret mode.
+  externalSecret:
+    enabled: false
+    apiVersion: external-secrets.io/v1beta1
+    refreshInterval: 1h
+    secretStoreRef:
+      name: ""
+      kind: SecretStore
+    remoteRefs:
+      username:
+        key: ""
+        property: ""
+      password:
+        key: ""
+        property: ""
+
+# PgBouncer userlist Secret referenced by spec.pgbouncer.authFileSecretRef.
+userlist:
+  # Create a plain Kubernetes Secret from values. Development only.
+  create: false
+  # Existing Secret name. Production recommended default.
+  existingSecretName: pgbouncer-userlist
+  # Secret name to create when create=true or externalSecret.enabled=true.
+  name: ""
+  # userlist.txt content used only when create=true.
+  value: ""
+  # external-secrets.io ExternalSecret mode.
+  externalSecret:
+    enabled: false
+    apiVersion: external-secrets.io/v1beta1
+    refreshInterval: 1h
+    secretStoreRef:
+      name: ""
+      kind: SecretStore
+    remoteRefs:
+      userlist:
+        key: ""
+        property: ""
+
+# Discovery is the source of truth for Aurora topology and role changes.
+discovery:
+  # Aurora DB cluster identifier.
+  clusterName: ""
+  # Common Aurora endpoint suffix, without instance or cluster prefix.
+  domainName: ""
+  # Port used for generated cluster and instance endpoints.
+  port: 5432
+  # Optional explicit cluster endpoint overrides.
+  clusterEndpoints: {}
+  # Database used by discovery and direct monitor probe connections.
+  database: postgres
+  # PostgreSQL SSL mode for discovery and direct monitor probes.
+  sslMode: require
+  # Minimum interval for aurora_replica_status() topology checks.
+  interval: 3s
+  # Timeout for discovery DB queries.
+  timeout: 3s
+  # Consecutive untrusted discovery results allowed before freezing.
+  failureThreshold: 3
+
+# Monitor checks discovered backend health and role sanity.
+monitor:
+  # Minimum interval for backend health checks.
+  interval: 10s
+  # Timeout per backend probe.
+  timeout: 3s
+  # Consecutive failures before treating a backend as unhealthy.
+  failureThreshold: 3
+  # Consecutive successes before treating a backend as healthy again.
+  recoveryThreshold: 2
+
+# PgBouncer workload settings.
+pgbouncer:
+  # PgBouncer image. Required.
+  image: ""
+  # Default replica count for every per-instance PgBouncer Deployment.
+  replicas: 1
+  # Pod termination grace period for every per-instance PgBouncer Deployment.
+  terminationGracePeriodSeconds: 30
+  # Structured PgBouncer ini config.
+  config:
+    pgbouncer:
+      auth_file: /etc/pgbouncer/userlist.txt
+      listen_addr: 0.0.0.0
+      listen_port: "6432"
+      pidfile: /tmp/pgbouncer.pid
+      pool_mode: transaction
+      ignore_startup_parameters: extra_float_digits
+    databases:
+      "*": {}
+    users: {}
+    peers: {}
+  # Per Aurora instance overrides.
+  instanceOverrides: []
+  # Extra labels for generated PgBouncer resources.
+  labels: {}
+  # Extra annotations for generated PgBouncer resources.
+  annotations: {}
+  # Resource requests and limits for PgBouncer containers.
+  resources: {}
+  # ServiceAccount name for PgBouncer Pods.
+  serviceAccountName: ""
+  # Node selector for PgBouncer Pods.
+  nodeSelector: {}
+  # Affinity for PgBouncer Pods.
+  affinity: {}
+  # Tolerations for PgBouncer Pods.
+  tolerations: []
+  # PriorityClass name for PgBouncer Pods.
+  priorityClassName: ""
+  # RuntimeClass name for PgBouncer Pods.
+  runtimeClassName: ""
+  # Pod security context for PgBouncer Pods.
+  podSecurityContext:
+    seccompProfile:
+      type: RuntimeDefault
+  # Container security context for PgBouncer containers.
+  containerSecurityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+  # Optional livenessProbe override.
+  livenessProbe: {}
+  # Optional readinessProbe override.
+  readinessProbe: {}
+  # Extra sidecar containers.
+  sidecars: []
+  # Extra volumes.
+  volumes:
+    - name: tmp
+      emptyDir: {}
+  # Extra volume mounts.
+  volumeMounts:
+    - name: tmp
+      mountPath: /tmp
+  # ImagePullSecrets for PgBouncer Pods.
+  imagePullSecrets: []
+  # Native Kubernetes topology spread constraints.
+  topologySpreadConstraints: []
+
+# Writer, Reader, and per-instance Service settings.
+services:
+  writer:
+    name: writer
+    type: ClusterIP
+    annotations: {}
+  reader:
+    name: reader
+    type: ClusterIP
+    annotations: {}
+  perInstances:
+    type: ClusterIP
+    annotations: {}
+
+# Topology and traffic membership policy.
+topologyPolicy:
+  # A discovered instance must be missing this many consecutive trusted
+  # discovery cycles before it becomes a removal candidate.
+  removeAfterMissingCount: 3
+  # Retain removed per-instance resources for this duration before cleanup.
+  removedInstanceRetention: 1h
+  # If no healthy Reader is available, temporarily route Reader Service traffic
+  # to the Writer. If disabled, the Reader Service remains but has no traffic
+  # members.
+  readerEmptyFallback:
+    enabled: true
+  # Zone-aware placement uses optional RDS metadata for Aurora instance AZ
+  # affinity and DbiResourceId enrichment. Aurora SQL discovery remains the
+  # role/topology source of truth; RDS instance status does not remove traffic
+  # membership.
+  zoneAware:
+    enabled: true
+    # Preferred adds preferred node affinity. Required adds required affinity
+    # and may leave Pods Pending if no node is available in the target AZ.
+    enforcement: Preferred
+    topologyKey: topology.kubernetes.io/zone
+    # Warn records a ZoneAwareConflict condition and continues. Fail freezes
+    # reconcile for safety. Ignore hides the conflict condition.
+    conflictPolicy: Warn

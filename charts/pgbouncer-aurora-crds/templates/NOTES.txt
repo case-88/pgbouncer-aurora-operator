@@ -1,0 +1,12 @@
+PgBouncerAurora CRD has been rendered as a normal Helm template.
+
+resourcePolicy.keep={{ .Values.resourcePolicy.keep }}
+
+WARNING:
+Deleting this CRD deletes all PgBouncerAurora custom resources and their status
+objects through Kubernetes garbage collection. The default keeps the CRD on
+helm uninstall by setting helm.sh/resource-policy=keep.
+
+If you intentionally set resourcePolicy.keep=false, verify that all
+PgBouncerAurora CRs are already removed or backed up before uninstalling this
+release.
