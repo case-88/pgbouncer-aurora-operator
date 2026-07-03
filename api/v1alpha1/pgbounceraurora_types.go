@@ -70,7 +70,7 @@ type PgBouncerSpec struct {
 	// +kubebuilder:validation:MinLength=1
 	Image    string `json:"image,omitempty"`
 	Replicas *int32 `json:"replicas,omitempty"`
-	// +kubebuilder:default=10
+	// +kubebuilder:default=30
 	// +kubebuilder:validation:Minimum=0
 	TerminationGracePeriodSeconds *int64                 `json:"terminationGracePeriodSeconds,omitempty"`
 	Config                        PgBouncerConfigSpec    `json:"config,omitempty"`
@@ -178,6 +178,7 @@ type PgBouncerAuroraStatus struct {
 	ObservedGeneration           int64                   `json:"observedGeneration,omitempty"`
 	TopologyHash                 string                  `json:"topologyHash,omitempty"`
 	MembershipHash               string                  `json:"membershipHash,omitempty"`
+	OperatorClaim                OperatorClaimStatus     `json:"operatorClaim,omitempty"`
 	ConsecutiveDiscoveryFailures int32                   `json:"consecutiveDiscoveryFailures,omitempty"`
 	LastDiscoveryTime            *metav1.Time            `json:"lastDiscoveryTime,omitempty"`
 	LastMonitorTime              *metav1.Time            `json:"lastMonitorTime,omitempty"`
@@ -188,6 +189,12 @@ type PgBouncerAuroraStatus struct {
 	MissingInstances             []MissingInstanceStatus `json:"missingInstances,omitempty"`
 	Instances                    []InstanceStatus        `json:"instances,omitempty"`
 	Conditions                   []metav1.Condition      `json:"conditions,omitempty"`
+}
+
+type OperatorClaimStatus struct {
+	OperatorID    string       `json:"operatorId,omitempty"`
+	LeaseName     string       `json:"leaseName,omitempty"`
+	LastClaimTime *metav1.Time `json:"lastClaimTime,omitempty"`
 }
 
 type TopologyStatus struct {
@@ -396,6 +403,9 @@ func deepCopyPgBouncerConfigSpec(in PgBouncerConfigSpec) PgBouncerConfigSpec {
 
 func deepCopyStatus(in PgBouncerAuroraStatus) PgBouncerAuroraStatus {
 	out := in
+	if in.OperatorClaim.LastClaimTime != nil {
+		out.OperatorClaim.LastClaimTime = in.OperatorClaim.LastClaimTime.DeepCopy()
+	}
 	if in.LastDiscoveryTime != nil {
 		out.LastDiscoveryTime = in.LastDiscoveryTime.DeepCopy()
 	}

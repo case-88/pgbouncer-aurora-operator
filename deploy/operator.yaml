@@ -70,6 +70,10 @@ spec:
               value: "1s"
             - name: K8S_API_TIMEOUT
               value: "10s"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:

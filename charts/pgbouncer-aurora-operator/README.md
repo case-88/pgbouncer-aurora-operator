@@ -20,6 +20,12 @@ The chart installs:
 The chart intentionally does not provide cluster-wide watch mode. The operator
 watches the Helm release namespace through a namespace-scoped Role.
 
+The operator auto-detects its Deployment identity from the running Pod owner
+chain and uses that identity for leader election and per-CR ownership claim
+Leases. To move a CR between operator Deployments immediately, stop or exclude
+the old operator and delete `lease/pgba-claim-<cr-name>` in the release
+namespace.
+
 ## Install
 
 Install from the Quay OCI registry:

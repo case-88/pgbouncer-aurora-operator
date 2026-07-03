@@ -59,6 +59,7 @@ type PgBouncerAuroraReconciler struct {
 	WatchName               string
 	ReconcileMinInterval    time.Duration
 	ScheduleEvents          <-chan event.GenericEvent
+	Ownership               *OwnershipManager
 
 	lastReconcileMu        sync.Mutex
 	lastReconcileStarted   map[types.NamespacedName]time.Time
@@ -120,17 +121,23 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 		return ctrl.Result{}, err
 	}
+	now := metav1.Now()
+	claimed, err := r.claimOrSkip(ctx, resource, now, log)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if !claimed {
+		return ctrl.Result{}, nil
+	}
 	r.reportIgnoredInstanceOverridePgBouncerKeys(req.NamespacedName, resource, log)
 	log.V(1).Info("reconcile started", "generation", resource.Generation, "observedGeneration", resource.Status.ObservedGeneration)
 	if r.Discovery == nil {
 		return ctrl.Result{}, fmt.Errorf("discovery is required")
 	}
 
-	now := metav1.Now()
 	discoveryRan := false
 	discoveryFailed := false
 	discovery := cachedDiscovery(resource)
-	var err error
 	if r.ScheduleEvents == nil {
 		discovery, discoveryRan, discoveryFailed, err = r.discoveryFor(ctx, resource, now)
 		if err != nil {
@@ -267,6 +274,12 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		)
 	}
 	if shouldApply {
+		if err := r.ensureClaimOwner(ctx, resource, metav1.Now(), log); err != nil {
+			if IsNotClaimOwner(err) {
+				return ctrl.Result{}, nil
+			}
+			return ctrl.Result{}, err
+		}
 		if eventReport.Event != "" {
 			log.Info("topology event detected",
 				"event", eventReport.Event,
@@ -325,6 +338,12 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			)
 		}
 	}
+	if err := r.ensureClaimOwner(ctx, resource, metav1.Now(), log); err != nil {
+		if IsNotClaimOwner(err) {
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
+	}
 	if err := r.updateStatus(ctx, resource, discovery, plan, missingInstances, discoveryRan, discoveryFailed, monitorRan, monitorErr, now); err != nil {
 		log.Error(err, "status update failed")
 		return ctrl.Result{}, err
@@ -335,6 +354,37 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 	log.V(1).Info("reconcile completed", "requeueAfter", result.RequeueAfter.String(), "duration", time.Since(started).String())
 	return result, nil
+}
+
+func (r *PgBouncerAuroraReconciler) claimOrSkip(ctx context.Context, resource *v1alpha1.PgBouncerAurora, now metav1.Time, log logr.Logger) (bool, error) {
+	if r.Ownership == nil || !r.Ownership.Enabled() {
+		return true, nil
+	}
+	claimed, err := r.Ownership.ClaimOrSkip(ctx, resource, now)
+	if err != nil || claimed {
+		return claimed, err
+	}
+	log.V(1).Info("reconcile skipped: resource claimed by another operator",
+		"operatorID", r.Ownership.OperatorID,
+		"claimTTL", NormalizeOperatorClaimDuration(r.Ownership.LeaseDuration).String(),
+	)
+	return false, nil
+}
+
+func (r *PgBouncerAuroraReconciler) ensureClaimOwner(ctx context.Context, resource *v1alpha1.PgBouncerAurora, now metav1.Time, log logr.Logger) error {
+	if r.Ownership == nil || !r.Ownership.Enabled() {
+		return nil
+	}
+	if err := r.Ownership.EnsureOwner(ctx, resource, now); err != nil {
+		if IsNotClaimOwner(err) {
+			log.V(1).Info("write skipped: resource claim moved to another operator",
+				"operatorID", r.Ownership.OperatorID,
+				"claimTTL", NormalizeOperatorClaimDuration(r.Ownership.LeaseDuration).String(),
+			)
+		}
+		return err
+	}
+	return nil
 }
 
 func (r *PgBouncerAuroraReconciler) reportIgnoredInstanceOverridePgBouncerKeys(key types.NamespacedName, resource *v1alpha1.PgBouncerAurora, log logr.Logger) {

@@ -52,6 +52,7 @@ func TestPgBouncerAuroraDeepCopySeparatesMutableFields(t *testing.T) {
 			},
 		},
 		Status: PgBouncerAuroraStatus{
+			OperatorClaim:         OperatorClaimStatus{OperatorID: "operator-a", LeaseName: "pgba-claim-sample", LastClaimTime: &now},
 			LastMonitorTime:       &now,
 			LastAppliedMembership: MembershipStatus{Writer: []string{"db-1"}},
 			MissingInstances:      []MissingInstanceStatus{{InstanceName: "db-old", FirstMissingTime: &now, LastMissingTime: &now}},
@@ -79,6 +80,7 @@ func TestPgBouncerAuroraDeepCopySeparatesMutableFields(t *testing.T) {
 	*copied.Spec.TopologyPolicy.ZoneAware.Enabled = false
 	copied.Spec.Services.Writer.Annotations["k"] = "changed"
 	copied.Status.LastAppliedMembership.Writer[0] = "db-2"
+	copied.Status.OperatorClaim.LastClaimTime.Time = copied.Status.OperatorClaim.LastClaimTime.Time.Add(time.Second)
 	copied.Status.LastMonitorTime.Time = copied.Status.LastMonitorTime.Time.Add(time.Second)
 	copied.Status.MissingInstances[0].FirstMissingTime.Time = copied.Status.MissingInstances[0].FirstMissingTime.Time.Add(time.Second)
 	copied.Status.Instances[0].Healthy = false
@@ -125,6 +127,9 @@ func TestPgBouncerAuroraDeepCopySeparatesMutableFields(t *testing.T) {
 	}
 	if resource.Status.MissingInstances[0].FirstMissingTime.Time.Equal(copied.Status.MissingInstances[0].FirstMissingTime.Time) {
 		t.Fatalf("missing instance time alias detected")
+	}
+	if resource.Status.OperatorClaim.LastClaimTime.Time.Equal(copied.Status.OperatorClaim.LastClaimTime.Time) {
+		t.Fatalf("operator claim time alias detected")
 	}
 	if resource.Status.LastMonitorTime.Time.Equal(copied.Status.LastMonitorTime.Time) {
 		t.Fatalf("last monitor time alias detected")

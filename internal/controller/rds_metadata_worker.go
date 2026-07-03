@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -26,6 +27,7 @@ type RDSMetadataWorker struct {
 	Interval       time.Duration
 	ClusterTimeout time.Duration
 	Log            logr.Logger
+	Ownership      *OwnershipManager
 }
 
 const defaultRDSMetadataClusterTimeout = 10 * time.Second
@@ -102,6 +104,13 @@ func (w *RDSMetadataWorker) clusterNames(ctx context.Context) ([]string, error) 
 		if !schedulerMatchesWatchName(w.WatchName, resource.Name) {
 			continue
 		}
+		claimed, err := w.claimOrSkip(ctx, resource, metav1.Now())
+		if err != nil {
+			return nil, err
+		}
+		if !claimed {
+			continue
+		}
 		clusterName := strings.TrimSpace(resource.Spec.Discovery.ClusterName)
 		if clusterName == "" {
 			continue
@@ -114,6 +123,23 @@ func (w *RDSMetadataWorker) clusterNames(ctx context.Context) ([]string, error) 
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+func (w *RDSMetadataWorker) claimOrSkip(ctx context.Context, resource *v1alpha1.PgBouncerAurora, now metav1.Time) (bool, error) {
+	if w.Ownership == nil || !w.Ownership.Enabled() {
+		return true, nil
+	}
+	claimed, err := w.Ownership.ClaimOrSkip(ctx, resource, now)
+	if err != nil || claimed {
+		return claimed, err
+	}
+	w.Log.V(1).Info("rds metadata refresh skipped: resource claimed by another operator",
+		"namespace", resource.Namespace,
+		"cr", resource.Name,
+		"operatorID", w.Ownership.OperatorID,
+		"claimTTL", NormalizeOperatorClaimDuration(w.Ownership.LeaseDuration).String(),
+	)
+	return false, nil
 }
 
 func (w *RDSMetadataWorker) interval() time.Duration {

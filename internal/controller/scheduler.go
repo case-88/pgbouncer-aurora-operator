@@ -31,6 +31,7 @@ type Scheduler struct {
 	WatchName string
 	Tick      time.Duration
 	Log       logr.Logger
+	Ownership *OwnershipManager
 
 	inFlightMu sync.Mutex
 	inFlight   map[string]struct{}
@@ -171,6 +172,14 @@ func (s *Scheduler) runDiscoveryJob(ctx context.Context, key types.NamespacedNam
 		return
 	}
 	now := metav1.Now()
+	claimed, err := s.claimOrSkip(ctx, resource, now, log)
+	if err != nil {
+		log.Error(err, "discovery claim check failed")
+		return
+	}
+	if !claimed {
+		return
+	}
 	discovery, err := s.Discovery.Discover(logr.NewContext(ctx, log), resource)
 	discoveryFailed := false
 	if err == nil && !discovery.Trusted {
@@ -250,6 +259,14 @@ func (s *Scheduler) runMonitorJob(ctx context.Context, key types.NamespacedName)
 		return
 	}
 	now := metav1.Now()
+	claimed, err := s.claimOrSkip(ctx, resource, now, log)
+	if err != nil {
+		log.Error(err, "monitor claim check failed")
+		return
+	}
+	if !claimed {
+		return
+	}
 	health, err := s.Monitor.Check(ctx, resource, discovery.Instances)
 	monitorErr := ""
 	if err != nil {
@@ -311,6 +328,12 @@ func (s *Scheduler) updateDiscoveryStatus(ctx context.Context, resource *v1alpha
 		if err := s.getResource(ctx, key, fresh); err != nil {
 			return err
 		}
+		if err := s.ensureClaimOwner(ctx, fresh, now); err != nil {
+			if IsNotClaimOwner(err) {
+				return nil
+			}
+			return err
+		}
 		if fresh.Status.LastDiscoveryTime != nil && fresh.Status.LastDiscoveryTime.Time.After(now.Time) {
 			return nil
 		}
@@ -342,6 +365,12 @@ func (s *Scheduler) updateMonitorStatus(ctx context.Context, resource *v1alpha1.
 		if err := s.getResource(ctx, key, fresh); err != nil {
 			return err
 		}
+		if err := s.ensureClaimOwner(ctx, fresh, now); err != nil {
+			if IsNotClaimOwner(err) {
+				return nil
+			}
+			return err
+		}
 		if fresh.Status.LastMonitorTime != nil && fresh.Status.LastMonitorTime.Time.After(now.Time) {
 			return nil
 		}
@@ -366,6 +395,28 @@ func (s *Scheduler) getResource(ctx context.Context, key types.NamespacedName, r
 		return s.APIReader.Get(ctx, key, resource)
 	}
 	return s.Client.Get(ctx, key, resource)
+}
+
+func (s *Scheduler) claimOrSkip(ctx context.Context, resource *v1alpha1.PgBouncerAurora, now metav1.Time, log logr.Logger) (bool, error) {
+	if s.Ownership == nil || !s.Ownership.Enabled() {
+		return true, nil
+	}
+	claimed, err := s.Ownership.ClaimOrSkip(ctx, resource, now)
+	if err != nil || claimed {
+		return claimed, err
+	}
+	log.V(1).Info("scheduled job skipped: resource claimed by another operator",
+		"operatorID", s.Ownership.OperatorID,
+		"claimTTL", NormalizeOperatorClaimDuration(s.Ownership.LeaseDuration).String(),
+	)
+	return false, nil
+}
+
+func (s *Scheduler) ensureClaimOwner(ctx context.Context, resource *v1alpha1.PgBouncerAurora, now metav1.Time) error {
+	if s.Ownership == nil || !s.Ownership.Enabled() {
+		return nil
+	}
+	return s.Ownership.EnsureOwner(ctx, resource, now)
 }
 
 func (s *Scheduler) markInFlight(kind string, key types.NamespacedName) bool {
