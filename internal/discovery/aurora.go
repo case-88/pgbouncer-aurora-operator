@@ -158,6 +158,23 @@ func previousTopology(resource *v1alpha1.PgBouncerAurora) map[string]v1alpha1.In
 			out[name] = instance
 		}
 	}
+	for _, instance := range resource.Status.MissingInstances {
+		name := strings.TrimSpace(instance.InstanceName)
+		if name == "" {
+			continue
+		}
+		if _, ok := out[name]; ok {
+			continue
+		}
+		out[name] = v1alpha1.InstanceTopologyStatus{
+			InstanceName:     name,
+			Endpoint:         instance.Endpoint,
+			Port:             instance.Port,
+			Role:             instance.Role,
+			AvailabilityZone: instance.AvailabilityZone,
+			DbiResourceId:    instance.DbiResourceId,
+		}
+	}
 	return out
 }
 

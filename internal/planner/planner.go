@@ -79,6 +79,8 @@ func Plan(input Input) Output {
 		if input.CachedHealth {
 			plan = applyCachedHealth(plan, previousStatus)
 		} else if health, ok := input.Health[observed.Name]; ok {
+			plan.ProbeObserved = true
+			plan.RawHealthy = health.Healthy
 			plan.Healthy = health.Healthy
 			plan.Reason = health.Reason
 			plan.ReadyReplicas = health.ReadyReplicas
@@ -90,13 +92,15 @@ func Plan(input Input) Output {
 			plan = applyMonitorThresholds(input.Resource, plan, previousStatus, hadPrevious)
 		}
 		out.Instances = append(out.Instances, plan)
-		if !plan.Healthy {
-			continue
-		}
 		switch observed.Role {
 		case domain.RoleWriter:
-			out.Membership.Writer = append(out.Membership.Writer, observed.Name)
+			if plan.Healthy {
+				out.Membership.Writer = append(out.Membership.Writer, observed.Name)
+			}
 		case domain.RoleReader:
+			// Reader role membership follows the declared topology role. Health still
+			// drives fallback and status, but it no longer removes role-derived reader
+			// labels from PgBouncer pods.
 			out.Membership.Reader = append(out.Membership.Reader, observed.Name)
 		}
 	}
@@ -112,7 +116,8 @@ func Plan(input Input) Output {
 
 	stabilizeWriterMembership(input.Resource, &out, input.MissingInstances)
 	preserveMissingReaderMembership(input.Resource, &out, input.MissingInstances)
-	stabilizeReaderMembership(input.Resource, &out, input.MissingInstances)
+	applyReaderRecoveryFastPath(input.Resource, &out)
+	stabilizeReaderMembership(input.Resource, &out, input.MissingInstances, input.CachedHealth)
 	return out
 }
 
@@ -222,7 +227,26 @@ func previousMissingWriterBeforeRemoveThreshold(resource *v1alpha1.PgBouncerAuro
 	return filterEnabledInstances(resource.Spec.PgBouncer, previousMissingMembershipBeforeRemoveThreshold(resource.Status.LastAppliedMembership.Writer, missingInstances, defaultInt32(resource.Spec.TopologyPolicy.RemoveAfterMissingCount, 3)))
 }
 
-func stabilizeReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, missingInstances []v1alpha1.MissingInstanceStatus) {
+func stabilizeReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, missingInstances []v1alpha1.MissingInstanceStatus, cachedHealth bool) {
+	if cachedHealth {
+		if !out.ReaderFallbackSuppressed && readerEmptyFallbackEnabled(resource) && len(out.Membership.Writer) > 0 {
+			carried := intersectMembership(resource.Status.LastAppliedMembership.Reader, out.Membership.Writer)
+			if len(carried) > 0 {
+				out.Membership.Reader = mergeMembership(out.Membership.Reader, carried)
+				out.Reasons = append(out.Reasons, "reader fallback carried: cached health")
+			}
+		}
+	} else if confirmedReaderFallbackRequired(out) {
+		if out.ReaderFallbackSuppressed {
+			out.Reasons = append(out.Reasons, "reader fallback suppressed: "+out.ReaderFallbackSuppressedReason)
+			return
+		}
+		if readerEmptyFallbackEnabled(resource) && len(out.Membership.Writer) > 0 {
+			out.Membership.Reader = mergeMembership(out.Membership.Reader, out.Membership.Writer)
+			out.Reasons = append(out.Reasons, "reader fallback to writer: no confirmed reader")
+			return
+		}
+	}
 	if len(out.Membership.Reader) > 0 {
 		return
 	}
@@ -240,6 +264,119 @@ func stabilizeReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, 
 		out.Membership.Reader = previous
 		out.Reasons = append(out.Reasons, "reader membership preserved")
 	}
+}
+
+func confirmedReaderFallbackRequired(out *Output) bool {
+	hasReaderMembership := len(out.Membership.Reader) > 0
+	observedReaderProbe := false
+	for _, instance := range out.Instances {
+		if instance.Disabled || instance.Role != domain.RoleReader || !instance.ProbeObserved {
+			continue
+		}
+		observedReaderProbe = true
+		if instance.RawHealthy {
+			return false
+		}
+	}
+	return hasReaderMembership || observedReaderProbe
+}
+
+func applyReaderRecoveryFastPath(resource *v1alpha1.PgBouncerAurora, out *Output) {
+	if resource == nil || out == nil || out.ReaderFallbackSuppressed || !readerEmptyFallbackEnabled(resource) || len(out.Membership.Writer) == 0 {
+		return
+	}
+	if !membershipContainsAny(out.Membership.Reader, out.Membership.Writer) &&
+		!membershipContainsAny(resource.Status.LastAppliedMembership.Reader, out.Membership.Writer) {
+		return
+	}
+	writerSet := stringSet(out.Membership.Writer)
+	reader := removeMembership(out.Membership.Reader, writerSet)
+	changed := false
+	for i := range out.Instances {
+		instance := &out.Instances[i]
+		if instance.Disabled || instance.Role != domain.RoleReader || !instance.ProbeObserved || !instance.RawHealthy || instance.ReadyReplicas == 0 {
+			continue
+		}
+		if !containsString(reader, instance.Name) {
+			reader = append(reader, instance.Name)
+		}
+		instance.Healthy = true
+		if instance.Reason == "" || instance.Reason == "healthy" {
+			instance.Reason = "reader recovery fast path"
+		} else {
+			instance.Reason = "reader recovery fast path: " + instance.Reason
+		}
+		changed = true
+	}
+	if !changed {
+		return
+	}
+	sort.Strings(reader)
+	out.Membership.Reader = reader
+	out.Reasons = append(out.Reasons, "reader recovery fast path")
+}
+
+func membershipContainsAny(values []string, candidates []string) bool {
+	if len(values) == 0 || len(candidates) == 0 {
+		return false
+	}
+	candidateSet := stringSet(candidates)
+	for _, value := range values {
+		if candidateSet[value] {
+			return true
+		}
+	}
+	return false
+}
+
+func intersectMembership(left []string, right []string) []string {
+	if len(left) == 0 || len(right) == 0 {
+		return nil
+	}
+	rightSet := stringSet(right)
+	out := make([]string, 0, len(left))
+	for _, value := range left {
+		if rightSet[value] {
+			out = append(out, value)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func mergeMembership(base []string, additions []string) []string {
+	seen := stringSet(base)
+	out := cloneStrings(base)
+	for _, value := range additions {
+		if !seen[value] {
+			out = append(out, value)
+			seen[value] = true
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func removeMembership(values []string, remove map[string]bool) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		if !remove[value] {
+			out = append(out, value)
+		}
+	}
+	return out
+}
+
+func containsString(values []string, needle string) bool {
+	for _, value := range values {
+		if value == needle {
+			return true
+		}
+	}
+	return false
 }
 
 func readerEmptyFallbackEnabled(resource *v1alpha1.PgBouncerAurora) bool {

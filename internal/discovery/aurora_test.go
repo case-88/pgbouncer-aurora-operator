@@ -114,6 +114,39 @@ func TestBuildResultUsesSpecEndpointAndPreviousTopologyMetadataWhenMetadataIsMis
 	t.Fatalf("db-2 not found: %#v", result.Instances)
 }
 
+func TestBuildResultUsesMissingInstanceTopologyMetadataWhenMetadataIsMissing(t *testing.T) {
+	resource := sampleResource()
+	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{
+		{InstanceName: "db-1", Endpoint: "old-db-1.example", Role: domain.RoleWriter, AvailabilityZone: "ap-northeast-2a", DbiResourceId: "dbi-db-1"},
+	}
+	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
+		InstanceName:     "db-2",
+		Endpoint:         "old-db-2.example",
+		Port:             15433,
+		Role:             v1alpha1.RoleReader,
+		AvailabilityZone: "ap-northeast-2c",
+		DbiResourceId:    "dbi-db-2",
+	}}
+	metadata := sampleMetadata()
+	delete(metadata, "db-2")
+
+	result := BuildResult(resource, sampleRows(), metadata)
+	if !result.Trusted {
+		t.Fatalf("result = %#v", result)
+	}
+	for _, instance := range result.Instances {
+		if instance.Name != "db-2" {
+			continue
+		}
+		if instance.Endpoint != "db-2.example" || instance.Port != 5432 ||
+			instance.AvailabilityZone != "ap-northeast-2c" || instance.DbiResourceId != "dbi-db-2" {
+			t.Fatalf("spec endpoint/port should win while missing AZ/DBI is reused: %#v", instance)
+		}
+		return
+	}
+	t.Fatalf("db-2 not found: %#v", result.Instances)
+}
+
 func TestBuildResultFallsBackToPreviousEndpointAndPortWhenSpecCannotBuildThem(t *testing.T) {
 	resource := sampleResource()
 	resource.Spec.Discovery.DomainName = ""

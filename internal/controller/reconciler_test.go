@@ -113,8 +113,11 @@ func TestReconcileCreatesInstanceAndRoleResources(t *testing.T) {
 	}
 
 	deployment := assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-1")
-	if _, ok := deployment.Spec.Template.Labels[render.LabelWriter]; ok {
-		t.Fatalf("deployment template must not contain writer membership label: %#v", deployment.Spec.Template.Labels)
+	if deployment.Spec.Template.Labels[render.LabelWriter] != "true" || deployment.Spec.Template.Labels[render.LabelRole] != string(v1alpha1.RoleWriter) {
+		t.Fatalf("deployment template should contain writer role labels: %#v", deployment.Spec.Template.Labels)
+	}
+	if _, ok := deployment.Spec.Selector.MatchLabels[render.LabelWriter]; ok {
+		t.Fatalf("deployment selector must not contain writer membership label: %#v", deployment.Spec.Selector.MatchLabels)
 	}
 	preferred := deployment.Spec.Template.Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution
 	if len(preferred) != 1 || preferred[0].Preference.MatchExpressions[0].Values[0] != "ap-northeast-2a" {
@@ -616,8 +619,10 @@ func TestPatchPodMembershipAddsBeforeRemoving(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)
 	resource := sampleResource()
-	oldPod := readyManagedPod(resource, "old-reader", "db-old")
+	oldPod := readyManagedPod(resource, "old-fallback-writer", "db-old")
+	oldPod.Labels[render.LabelWriter] = "true"
 	oldPod.Labels[render.LabelReader] = "true"
+	oldPod.Labels[render.LabelRole] = string(v1alpha1.RoleWriter)
 	newPod := readyManagedPod(resource, "new-reader", "db-new")
 	var patchOrder []string
 	client := fake.NewClientBuilder().
@@ -629,8 +634,8 @@ func TestPatchPodMembershipAddsBeforeRemoving(t *testing.T) {
 					if pod.Name == "new-reader" && pod.Labels[render.LabelReader] == "true" {
 						patchOrder = append(patchOrder, "add-new")
 					}
-					if pod.Name == "old-reader" && pod.Labels[render.LabelReader] == "" {
-						patchOrder = append(patchOrder, "remove-old")
+					if pod.Name == "old-fallback-writer" && pod.Labels[render.LabelReader] == "" {
+						patchOrder = append(patchOrder, "remove-fallback")
 					}
 				}
 				return c.Patch(ctx, obj, patch, opts...)
@@ -640,18 +645,102 @@ func TestPatchPodMembershipAddsBeforeRemoving(t *testing.T) {
 	reconciler := &PgBouncerAuroraReconciler{Client: client, Scheme: scheme}
 	plan := planner.Output{
 		Instances: []domain.InstancePlan{{
-			InstanceObservation: domain.InstanceObservation{Name: "db-old", Role: v1alpha1.RoleReader},
+			InstanceObservation: domain.InstanceObservation{Name: "db-old", Role: v1alpha1.RoleWriter},
 		}, {
 			InstanceObservation: domain.InstanceObservation{Name: "db-new", Role: v1alpha1.RoleReader},
 		}},
-		Membership: domain.ServiceMembership{Reader: []string{"db-new"}},
+		Membership: domain.ServiceMembership{Writer: []string{"db-old"}, Reader: []string{"db-new"}},
 	}
 
 	if err := reconciler.patchPodMembership(ctx, resource, plan); err != nil {
 		t.Fatal(err)
 	}
-	if len(patchOrder) != 2 || patchOrder[0] != "add-new" || patchOrder[1] != "remove-old" {
+	if len(patchOrder) != 2 || patchOrder[0] != "add-new" || patchOrder[1] != "remove-fallback" {
 		t.Fatalf("membership patch order = %#v", patchOrder)
+	}
+}
+
+func TestPatchPodMembershipKeepsRoleDerivedReaderLabel(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	resource := sampleResource()
+	pod := readyManagedPod(resource, "reader", "db-reader")
+	pod.Labels[render.LabelReader] = "true"
+	pod.Labels[render.LabelRole] = string(v1alpha1.RoleReader)
+	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(resource, pod).Build()
+	reconciler := &PgBouncerAuroraReconciler{Client: client, Scheme: scheme}
+	plan := planner.Output{
+		Instances: []domain.InstancePlan{{
+			InstanceObservation: domain.InstanceObservation{Name: "db-reader", Role: v1alpha1.RoleReader},
+		}},
+		Membership: domain.ServiceMembership{},
+	}
+
+	if err := reconciler.patchPodMembership(ctx, resource, plan); err != nil {
+		t.Fatal(err)
+	}
+	updated := &corev1.Pod{}
+	if err := client.Get(ctx, types.NamespacedName{Name: pod.Name, Namespace: pod.Namespace}, updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.Labels[render.LabelReader] != "true" || updated.Labels[render.LabelRole] != string(v1alpha1.RoleReader) {
+		t.Fatalf("role-derived reader labels should be preserved: %#v", updated.Labels)
+	}
+}
+
+func TestPatchPodMembershipResumesAfterPartialFallbackRemovalFailure(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	resource := sampleResource()
+	podA := readyManagedPod(resource, "writer-a", "db-writer")
+	podA.Labels[render.LabelWriter] = "true"
+	podA.Labels[render.LabelReader] = "true"
+	podA.Labels[render.LabelRole] = string(v1alpha1.RoleWriter)
+	podB := podA.DeepCopy()
+	podB.Name = "writer-b"
+	failPodB := true
+	client := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(resource, podA, podB).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if pod, ok := obj.(*corev1.Pod); ok && pod.Name == "writer-b" && failPodB {
+					failPodB = false
+					return errors.New("temporary patch failure")
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		}).
+		Build()
+	reconciler := &PgBouncerAuroraReconciler{Client: client, Scheme: scheme}
+	plan := planner.Output{
+		Instances: []domain.InstancePlan{{
+			InstanceObservation: domain.InstanceObservation{Name: "db-writer", Role: v1alpha1.RoleWriter},
+		}},
+		Membership: domain.ServiceMembership{Writer: []string{"db-writer"}},
+	}
+
+	if err := reconciler.patchPodMembership(ctx, resource, plan); err == nil {
+		t.Fatal("first reconcile should report the temporary patch failure")
+	}
+	updatedA := &corev1.Pod{}
+	if err := client.Get(ctx, types.NamespacedName{Name: podA.Name, Namespace: podA.Namespace}, updatedA); err != nil {
+		t.Fatal(err)
+	}
+	if updatedA.Labels[render.LabelReader] != "" {
+		t.Fatalf("successful patch should not be rolled back: %#v", updatedA.Labels)
+	}
+	if err := reconciler.patchPodMembership(ctx, resource, plan); err != nil {
+		t.Fatalf("second reconcile should resume and converge: %v", err)
+	}
+	for _, name := range []string{podA.Name, podB.Name} {
+		updated := &corev1.Pod{}
+		if err := client.Get(ctx, types.NamespacedName{Name: name, Namespace: resource.Namespace}, updated); err != nil {
+			t.Fatal(err)
+		}
+		if updated.Labels[render.LabelWriter] != "true" || updated.Labels[render.LabelReader] != "" {
+			t.Fatalf("%s fallback labels not converged: %#v", name, updated.Labels)
+		}
 	}
 }
 
@@ -1847,7 +1936,14 @@ func TestReconcileTracksMissingInstanceAndRetainsResources(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)
 	resource := sampleResource()
-	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{{InstanceName: "db-old"}}
+	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{{
+		InstanceName:     "db-old",
+		Endpoint:         "db-old.example",
+		Port:             15432,
+		Role:             v1alpha1.RoleReader,
+		AvailabilityZone: "ap-northeast-2a",
+		DbiResourceId:    "dbi-old",
+	}}
 	resource.Status.LastAppliedMembership.Reader = []string{"db-old"}
 	oldPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "old-pod", Namespace: resource.Namespace, Labels: map[string]string{
 		render.LabelManagedBy: render.ManagedByValue,
@@ -1884,6 +1980,13 @@ func TestReconcileTracksMissingInstanceAndRetainsResources(t *testing.T) {
 		updated.Status.MissingInstances[0].InstanceName != "db-old" ||
 		updated.Status.MissingInstances[0].MissingCount != 1 {
 		t.Fatalf("missing instance status mismatch: %#v", updated.Status.MissingInstances)
+	}
+	missing := updated.Status.MissingInstances[0]
+	if missing.Endpoint != "db-old.example" || missing.Port != 15432 ||
+		missing.Role != v1alpha1.RoleReader ||
+		missing.AvailabilityZone != "ap-northeast-2a" ||
+		missing.DbiResourceId != "dbi-old" {
+		t.Fatalf("missing instance should retain last topology metadata: %#v", missing)
 	}
 	updatedPod := &corev1.Pod{}
 	if err := client.Get(ctx, types.NamespacedName{Name: "old-pod", Namespace: resource.Namespace}, updatedPod); err != nil {
@@ -2360,7 +2463,7 @@ func TestReconcileRemovesObservedUnhealthyWriterMembershipAfterFailureThreshold(
 	}
 }
 
-func TestReconcileDefaultsToRestartWritersOnWriterChange(t *testing.T) {
+func TestReconcileAppliesRoleTemplateLabelsOnWriterChange(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)
 	resource := sampleResource()
@@ -2385,50 +2488,36 @@ func TestReconcileDefaultsToRestartWritersOnWriterChange(t *testing.T) {
 	}
 
 	oldDeployment := assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-old")
-	restartToken := oldDeployment.Spec.Template.Annotations[restartedAtAnnotation]
-	if restartToken == "" {
-		t.Fatalf("old writer deployment should be restarted: %#v", oldDeployment.Spec.Template.Annotations)
+	if oldDeployment.Spec.Template.Labels[render.LabelReader] != "true" || oldDeployment.Spec.Template.Labels[render.LabelRole] != string(v1alpha1.RoleReader) {
+		t.Fatalf("old writer deployment should roll by reader template labels: %#v", oldDeployment.Spec.Template.Labels)
+	}
+	if _, ok := oldDeployment.Spec.Template.Labels[render.LabelWriter]; ok {
+		t.Fatalf("old writer deployment template must not retain writer label: %#v", oldDeployment.Spec.Template.Labels)
 	}
 	newDeployment := assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-new")
-	newRestartedAt := newDeployment.Spec.Template.Annotations[restartedAtAnnotation]
-	if newRestartedAt == "" {
-		t.Fatalf("new writer deployment should be restarted: %#v", newDeployment.Spec.Template.Annotations)
-	}
-	if newRestartedAt != restartToken {
-		t.Fatalf("old/new writer deployments should share the same restart token: old=%q new=%q", restartToken, newRestartedAt)
-	}
-
-	_, err = reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}})
-	if err != nil {
-		t.Fatalf("second reconcile failed: %v", err)
-	}
-	oldDeployment = assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-old")
-	if oldDeployment.Spec.Template.Annotations[restartedAtAnnotation] != restartToken {
-		t.Fatalf("restart annotation should be preserved: %#v", oldDeployment.Spec.Template.Annotations)
-	}
-	newDeployment = assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-new")
-	if newDeployment.Spec.Template.Annotations[restartedAtAnnotation] != restartToken {
-		t.Fatalf("new writer restart annotation should be preserved: %#v", newDeployment.Spec.Template.Annotations)
+	if newDeployment.Spec.Template.Labels[render.LabelWriter] != "true" || newDeployment.Spec.Template.Labels[render.LabelRole] != string(v1alpha1.RoleWriter) {
+		t.Fatalf("new writer deployment should roll by writer template labels: %#v", newDeployment.Spec.Template.Labels)
 	}
 }
 
-func TestReconcileKeepsExistingWhenExplicitlyConfigured(t *testing.T) {
+func TestReconcilePatchesMissingPreviousWriterTemplateRole(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)
 	resource := sampleResource()
-	resource.Spec.TopologyPolicy.WriterChangeConnectionHandling = v1alpha1.WriterChangeKeepExisting
 	resource.Status.LastAppliedMembership.Writer = []string{"db-old"}
-	client := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource).Build()
+	oldDeployment := render.InstanceDeployment(render.InstanceRenderInput{
+		Owner:    resource,
+		Instance: domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-old", Role: domain.RoleWriter}, Replicas: 1},
+	})
+	client := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource, oldDeployment).Build()
 	reconciler := &PgBouncerAuroraReconciler{
 		Client: client,
 		Scheme: scheme,
 		Discovery: fakeDiscovery{result: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{
 			{Name: "db-new", Endpoint: "db-new.example", Port: 5432, Role: domain.RoleWriter},
-			{Name: "db-old", Endpoint: "db-old.example", Port: 5432, Role: domain.RoleReader},
 		}}},
 		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{
 			"db-new": {Healthy: true},
-			"db-old": {Healthy: true},
 		}},
 	}
 
@@ -2437,57 +2526,12 @@ func TestReconcileKeepsExistingWhenExplicitlyConfigured(t *testing.T) {
 		t.Fatalf("reconcile failed: %v", err)
 	}
 
-	oldDeployment := assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-old")
-	if got := oldDeployment.Spec.Template.Annotations[restartedAtAnnotation]; got != "" {
-		t.Fatalf("old writer deployment should not be restarted: %q", got)
+	updatedOld := assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-old")
+	if updatedOld.Spec.Template.Labels[render.LabelReader] != "true" || updatedOld.Spec.Template.Labels[render.LabelRole] != string(v1alpha1.RoleReader) {
+		t.Fatalf("missing previous writer template should be flipped to reader: %#v", updatedOld.Spec.Template.Labels)
 	}
-	newDeployment := assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-new")
-	if got := newDeployment.Spec.Template.Annotations[restartedAtAnnotation]; got != "" {
-		t.Fatalf("new writer deployment should not be restarted: %q", got)
-	}
-}
-
-func TestRestartInstanceDeploymentsRetriesConflictAndSkipsSameToken(t *testing.T) {
-	ctx := context.Background()
-	scheme := testScheme(t)
-	resource := sampleResource()
-	existing := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "sample-db-1", Namespace: "default"}}
-	updateCount := 0
-	client := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithObjects(existing).
-		WithInterceptorFuncs(interceptor.Funcs{
-			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-				updateCount++
-				if updateCount == 1 {
-					return apierrors.NewConflict(
-						schema.GroupResource{Group: "apps", Resource: "deployments"},
-						obj.GetName(),
-						errors.New("deployment conflict"),
-					)
-				}
-				return c.Update(ctx, obj, opts...)
-			},
-		}).
-		Build()
-	reconciler := &PgBouncerAuroraReconciler{Client: client, Scheme: scheme}
-
-	if err := reconciler.restartInstanceDeployments(ctx, resource, map[string]bool{"db-1": true}, "stable-token"); err != nil {
-		t.Fatalf("restartInstanceDeployments failed: %v", err)
-	}
-	if updateCount != 2 {
-		t.Fatalf("update count = %d", updateCount)
-	}
-	updated := assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-1")
-	if updated.Spec.Template.Annotations[restartedAtAnnotation] != "stable-token" {
-		t.Fatalf("restart annotation mismatch: %#v", updated.Spec.Template.Annotations)
-	}
-
-	if err := reconciler.restartInstanceDeployments(ctx, resource, map[string]bool{"db-1": true}, "stable-token"); err != nil {
-		t.Fatalf("second restartInstanceDeployments failed: %v", err)
-	}
-	if updateCount != 2 {
-		t.Fatalf("same token should not update again, update count = %d", updateCount)
+	if _, ok := updatedOld.Spec.Template.Labels[render.LabelWriter]; ok {
+		t.Fatalf("missing previous writer template must not retain writer label: %#v", updatedOld.Spec.Template.Labels)
 	}
 }
 

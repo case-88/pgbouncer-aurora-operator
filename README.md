@@ -118,12 +118,15 @@ This operator's job is to detect topology and update connection paths. Its respo
 
 ### Not a high-availability (HA) proxy
 
-PgBouncer is a lightweight, high-performance **connection pooler**, not an HA proxy, and this operator does not change that nature. The HA scope this operator covers is keeping the pooling layer pointed at the instances with the correct roles and providing options to clean up stale connections when the Writer changes.
+PgBouncer is a lightweight, high-performance **connection pooler**, not an HA proxy, and this operator does not change that nature. The HA scope this operator covers is keeping the pooling layer pointed at the instances with the correct roles and cleaning up stale Writer-path connections when the Writer changes.
 
 - **The nature of Aurora failover**: at promotion, connections to the old Writer are dropped, and any in-flight transactions at that moment fail 100%. This is inherent to Aurora failover regardless of what proxy sits in front.
-- **Recommended Writer change cleanup**: `writerChangeConnectionHandling: RestartWriters` is recommended for production. Driver role checks such as `targetServerType` and `target_session_attrs` select a suitable host when a new connection is opened; they do not continuously monitor the role of an already-open connection. Restarting the old/new Writer PgBouncer Deployments drops stale app→PgBouncer and PgBouncer→Aurora connections and forces the application/pool to reconnect through the current Writer path.
-- **Non-destructive option**: `writerChangeConnectionHandling: KeepExisting` only switches Service membership and does not forcibly move already-established app→PgBouncer connections. It can preserve connections, but wrong-role connections may stay alive longer after failover, so it is not recommended for normal production failover handling.
-- **Restart scope**: `RestartWriters` restarts the PgBouncer Deployments connected to the old and new Writer members on Writer changes. `RestartAll` restarts all managed PgBouncer Deployments. Per-instance Deployments use `RollingUpdate(maxUnavailable=0, maxSurge=1)`, so **running with `replicas: 2` or more makes this a rolling restart that avoids taking all PgBouncer replicas for that instance down at once** — Pods are replaced one at a time while the instance keeps serving new connections (existing connections on a restarted Pod are still dropped). With `replicas: 1`, the instance has a brief interruption during the restart. Therefore **`replicas: 2` or more is recommended in production**.
+- **Writer change cleanup is automatic**: when the Writer changes, the old and new Writer instance Deployments roll through their Pod template role labels. This drops stale app→PgBouncer and PgBouncer→Aurora connections and forces the application/pool to reconnect through the current Writer path. Driver role checks such as `targetServerType` and `target_session_attrs` select a suitable host when a new connection is opened; they do not continuously monitor the role of an already-open connection.
+- **Restart scope**: Writer changes roll only the old/new Writer instance Deployments. To intentionally restart every managed PgBouncer Deployment for a CR, use `kubectl rollout restart deploy -n <namespace> -l pgbouncer-aurora.io/cluster=<cr-name>,pgbouncer-aurora.io/managed-by=pgbouncer-aurora-operator`. Per-instance Deployments use `RollingUpdate(maxUnavailable=0, maxSurge=1)`, so **running with `replicas: 2` or more makes this a rolling restart that avoids taking all PgBouncer replicas for that instance down at once**. With `replicas: 1`, the instance has a brief interruption during the restart. Therefore **`replicas: 2` or more is recommended in production**.
+- **Two-member cluster limit**: in a two-instance Aurora cluster, the Reader path availability is affected by both the new Writer promotion restart and the old Writer demotion restart. The operator reduces DNS endpoint lag and its own membership convergence delay, but it cannot remove the Aurora restart window itself. Use at least three instances when read-side continuity is a hard requirement.
+- **Reader fallback contract**: with `readerEmptyFallback.enabled=true`, the Reader Service can temporarily include the Writer when no Reader has been confirmed by a fresh probe. This keeps a live path, but a read connection can land on a Writer during that window. With `readerEmptyFallback.enabled=false`, the operator does not add the Writer, so strict read-only clients can use the Reader Service at the cost of connection failures while no confirmed Reader exists.
+- **Reader role label behavior**: Pod template role labels are treated as topology declarations. A Pod whose instance is declared as Reader keeps its `member-reader` label even while the backend is restarting or not yet confirmed. During that window the Reader Service can include a dead Reader member and, when fallback is enabled, the fallback Writer member. Applications must still retry and reconnect.
+- **Aurora Reader endpoint comparison**: in local failover measurements, Aurora's own Reader endpoint also continued to point at the promoted Writer for tens of seconds after Writer endpoint completion. The operator's Reader fallback is the same kind of temporary Writer-backed read path, but it is observable through `ReaderFallback` and `serviceSummary.reader.fallbackFromWriter`, and it is removed by state once a real Reader is confirmed instead of by a fixed DNS propagation delay.
 
 If you need strong zero-downtime HA at the level of preserving connections, consider a layer designed for that purpose, such as Pgpool-II or PgCat.
 
@@ -131,7 +134,20 @@ If you need strong zero-downtime HA at the level of preserving connections, cons
 
 Detecting disconnects, reconnecting, retrying, and deciding which role (Writer/Reader) to use a connection for are **the application's responsibility** and out of scope for this project (Non-goals: HA, zero-downtime failover, in-flight transaction recovery, query-time role selection).
 
-This operator only updates Kubernetes Services and PgBouncer workloads when Aurora topology changes; it does not move already-established app→PgBouncer TCP connections to a different Pod. Existing connections keep using the current PgBouncer process until the application or PgBouncer closes them, or the optional Writer change restart policy drops them.
+This operator only updates Kubernetes Services and PgBouncer workloads when Aurora topology changes; it does not move already-established app→PgBouncer TCP connections to a different Pod. Existing connections keep using the current PgBouncer process until the application or PgBouncer closes them, or until the Writer-change rolling restart drains/terminates the old Pod. Cleanup timing depends on PgBouncer shutdown behavior and `spec.pgbouncer.terminationGracePeriodSeconds` (30s by default).
+
+### Reader fallback application contract
+
+`readerEmptyFallback` is a contract between the operator and the application:
+
+| Mode | Behavior | Application requirement |
+|---|---|---|
+| `enabled: true` (default, availability first) | If no Reader is confirmed by a fresh monitor probe, the Reader Service also includes the Writer. Existing declared Reader Pods can remain in the Service even while their backend is restarting. | Read-side clients must tolerate landing on a Writer during the fallback window. Use `target_session_attrs=any` or `prefer-standby` for libpq-style clients, `targetServerType=any` or `preferSecondary` for pgjdbc, and `Target Session Attributes=any` or `prefer-standby` for Npgsql. Drivers without target-role support, such as Go `lib/pq` and pure-JS `node-postgres`, effectively behave as `any`. |
+| `enabled: false` (read-only purity first) | The operator never adds the Writer to the Reader Service. Reader Service members are declared Reader-role instances only. | Strict read-only settings such as libpq `read-only` or pgjdbc `secondary` are appropriate, but applications must retry through the window where no confirmed Reader is available or the only Reader member is still restarting. |
+
+Do not use strict read-only/secondary target settings against the Reader Service while fallback is enabled. They reject the temporary Writer member and can turn the fallback window into repeated connection failures until the demoted instance returns as a Reader.
+
+`prefer-*` settings are evaluated when a connection is opened. A connection made to the fallback Writer does not move automatically after a real Reader returns; use pool max lifetime / connection recycling so those temporary connections drain within a bounded time.
 
 So the application must configure connection lifetime, connection validation, and reconnection behavior. The goal is to avoid keeping stale topology, already-closed server sessions, or wrong-role connections in the pool for too long.
 
@@ -438,6 +454,7 @@ TLS from PgBouncer to Aurora can be configured through PgBouncer settings such a
 |---|---:|---|---|---|
 | `spec.pgbouncer.image` | Yes | empty | image reference | Required; no default. This project does not ship a PgBouncer image. Build your own PgBouncer image and host it on a registry your cluster can pull from (e.g. Amazon ECR), or use a third-party hub image. |
 | `spec.pgbouncer.replicas` | No | `1` | replicas | Default replica count for the per-instance PgBouncer Deployment. |
+| `spec.pgbouncer.terminationGracePeriodSeconds` | No | `30` | seconds | Kubernetes Pod termination grace for PgBouncer Pods. Lower values shorten the upper bound for stale app→PgBouncer connections during Writer-change rollouts, but can cut off graceful drain earlier. |
 | `spec.pgbouncer.config` | No | `{}` | PgBouncer config section | Structured PgBouncer config. See below. |
 | `spec.pgbouncer.instanceOverrides[]` | No | `[]` | list | Per-Aurora-instance enable/disable, replicas, and config overrides. |
 | `spec.pgbouncer.authFileSecretRef.name` | Yes | none | Secret name | Secret holding `userlist.txt`. Mounted at the default `auth_file` path `/etc/pgbouncer/userlist.txt`, or at the effective path when global `[pgbouncer].auth_file` is overridden. |
@@ -521,12 +538,14 @@ Because direct per-instance targeting depends on per-instance Services, a per-in
 |---|---:|---|---|---|
 | `spec.topologyPolicy.removeAfterMissingCount` | No | `3` | discovery observations | Number of consecutive trusted discovery cycles an instance must be missing before becoming a removal candidate from retained membership. |
 | `spec.topologyPolicy.removedInstanceRetention` | No | `1h` | Go duration | How long to retain a removed instance's ConfigMap/Deployment/Service before deletion. |
-| `spec.topologyPolicy.writerChangeConnectionHandling` | No | `RestartWriters` | enum | Behavior on Writer membership change. One of `KeepExisting`/`RestartWriters`/`RestartAll`. `RestartWriters` is recommended for production failover handling. |
-| `spec.topologyPolicy.readerEmptyFallback.enabled` | No | `true` | boolean | Whether to temporarily route Reader Service traffic to the Writer when there is no healthy Reader. If off, leave the Reader membership empty. |
+| `spec.topologyPolicy.readerEmptyFallback.enabled` | No | `true` | boolean | Whether to temporarily include the Writer in the Reader Service when no Reader is confirmed. |
 | `spec.topologyPolicy.zoneAware.enabled` | No | `true` | boolean | Whether to add node affinity based on the Aurora instance AZ. |
 | `spec.topologyPolicy.zoneAware.enforcement` | No | `Preferred` | enum | `Preferred` adds preferred node affinity, `Required` adds required node affinity. |
 | `spec.topologyPolicy.zoneAware.topologyKey` | No | `topology.kubernetes.io/zone` | node label key | Node label key used for zone-aware scheduling. |
 | `spec.topologyPolicy.zoneAware.conflictPolicy` | No | `Warn` | enum | Policy when user scheduling constraints conflict with the zone-aware intent. One of `Warn`/`Fail`/`Ignore`. `Warn` records a condition and continues, `Fail` freezes reconcile for safety, `Ignore` hides the conflict condition. |
+
+> [!NOTE]
+> When an Aurora cluster has only one Writer and one Reader, and the application uses driver-side role checks, prefer `preferSecondary` or `any` targets for Reader connections. During Aurora failover there can be a short period with no available Reader. If the driver strictly requires `secondary`/`read-only`, connections can keep failing until the demoted instance returns as a Reader.
 
 ### Secret
 
@@ -651,6 +670,8 @@ Aurora Writer/Reader role change
 
 > These numbers are the **convergence speed** of Service membership, not a zero-downtime guarantee for already-established connections or in-flight transactions. Connection/transaction recovery is the application responsibility described in the [Limitations and operating assumptions](#limitations-and-operating-assumptions) section above.
 
+In 20 two-instance Aurora failover runs, the observed sequence was: new Writer restart starts, old Writer restart starts, the Writer endpoint changes around the `Completed failover` event, the old Writer finishes restart, and the Reader endpoint changes last. The Reader endpoint changed at t0+43~62s and pointed at the new Writer during that lag. This is why the operator treats SQL discovery (`aurora_replica_status()`) as the topology source of truth and does not use Aurora Writer/Reader endpoint DNS membership as topology truth.
+
 In testing, the operator-managed Kubernetes Service generally converged faster, on a fresh-connection basis (each measurement opens a new connection instead of reusing an existing pooled connection), than waiting directly on the Aurora cluster endpoint, while an NLB-backed Service added target propagation time. This is expected — the internal Service path is updated via Kubernetes EndpointSlice, whereas an external NLB also depends on target health-check and deregistration behavior.
 
 For the NLB-backed measurements, the Writer/Reader Services were tuned with annotations that minimize NLB target deregistration and propagation latency — a short deregistration delay with connection termination on deregister, plus cross-zone balancing:
@@ -685,9 +706,9 @@ Beyond failover, common operational topology-change cases were measured.
 | Case | Expected behavior | Observed result | Response time |
 |---|---|---|---|
 | Writer deletion + failover | Remove the old Writer from the Service and switch to the new Writer | The Writer Service switches to the new Writer, and the instance being deleted is also excluded from the Reader Service | Topology event handling and Service membership apply are roughly 100–200ms. Fresh-query recovery is also affected by DB failover/backend reconnect |
-| Reader addition | Prepare the new Reader resource, but do not put it into the Reader Service until monitor/readiness passes | While two Readers are added consecutively, they are not put in immediately but added to the Reader Service in ready order | New Reader discovery follows the `aurora_replica_status()` discovery cycle. Added sequentially after readiness, apply \~100–200ms |
+| Reader addition | Create the new Reader resource with Reader role labels. Monitor results decide whether it is confirmed, not whether the declared Reader label exists. | The new Reader can enter the Reader Service as a declared Reader-role member; until a fresh probe confirms it, fallback logic still treats it as unconfirmed. | New Reader discovery follows the `aurora_replica_status()` discovery cycle. Resource apply is roughly \~100–200ms; backend availability still depends on Pod readiness and DB connectivity |
 | Reader deletion | Exclude the deleted Reader from the Reader Service, and clean up per-instance resources per the retention policy | Excluded from the Reader Service immediately once the discovery/missing-count policy is reflected | Excluded right after deletion detection, apply \~80ms |
-| All Readers removed | Temporarily join the Writer via `readerEmptyFallback` so the Reader Service is not empty | Once usable Readers reach 0, the Reader Service is temporarily corrected to the Writer instance | While Reader candidates are 0, the Reader Service is not emptied and points at the fallback Writer. Once a real Reader is ready, the fallback Writer is removed |
+| All Readers removed or unconfirmed | With `readerEmptyFallback=true`, temporarily join the Writer so the Reader Service has a live path. With it disabled, keep only declared Reader-role members and let clients retry failures | Once fresh Monitor results show 0 confirmed Readers, the Reader Service temporarily includes the Writer instance when fallback is enabled | Declared Reader-role Pods keep their reader label even before backend confirmation. They can coexist with the fallback Writer, but they do not count as confirmed. Once a real Reader is confirmed ready, the fallback Writer is removed |
 
 In these measurements too, the topology decision source is `aurora_replica_status()`, and RDS metadata is an optional layer for AZ/`DbiResourceId` enrichment and debugging. A metadata refresh failure does not make discovery untrusted, and ordinary add/remove proceeds via the discovery/monitor policy rather than RDS instance status.
 

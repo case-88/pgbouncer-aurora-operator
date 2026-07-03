@@ -68,10 +68,13 @@ type MonitorSpec struct {
 
 type PgBouncerSpec struct {
 	// +kubebuilder:validation:MinLength=1
-	Image             string                 `json:"image,omitempty"`
-	Replicas          *int32                 `json:"replicas,omitempty"`
-	Config            PgBouncerConfigSpec    `json:"config,omitempty"`
-	InstanceOverrides []InstanceOverrideSpec `json:"instanceOverrides,omitempty"`
+	Image    string `json:"image,omitempty"`
+	Replicas *int32 `json:"replicas,omitempty"`
+	// +kubebuilder:default=10
+	// +kubebuilder:validation:Minimum=0
+	TerminationGracePeriodSeconds *int64                 `json:"terminationGracePeriodSeconds,omitempty"`
+	Config                        PgBouncerConfigSpec    `json:"config,omitempty"`
+	InstanceOverrides             []InstanceOverrideSpec `json:"instanceOverrides,omitempty"`
 	// +kubebuilder:validation:Required
 	AuthFileSecretRef         corev1.LocalObjectReference       `json:"authFileSecretRef,omitempty"`
 	Labels                    map[string]string                 `json:"labels,omitempty"`
@@ -131,25 +134,23 @@ type PerInstanceServiceSpec struct {
 }
 
 type TopologyPolicySpec struct {
-	RemoveAfterMissingCount  int32           `json:"removeAfterMissingCount,omitempty"`
-	RemovedInstanceRetention metav1.Duration `json:"removedInstanceRetention,omitempty"`
-	// +kubebuilder:default=RestartWriters
-	WriterChangeConnectionHandling WriterChangeConnectionHandling `json:"writerChangeConnectionHandling,omitempty"`
-	ReaderEmptyFallback            ReaderEmptyFallbackSpec        `json:"readerEmptyFallback,omitempty"`
-	ZoneAware                      ZoneAwareSpec                  `json:"zoneAware,omitempty"`
+	RemoveAfterMissingCount  int32                   `json:"removeAfterMissingCount,omitempty"`
+	RemovedInstanceRetention metav1.Duration         `json:"removedInstanceRetention,omitempty"`
+	ReaderEmptyFallback      ReaderEmptyFallbackSpec `json:"readerEmptyFallback,omitempty"`
+	ZoneAware                ZoneAwareSpec           `json:"zoneAware,omitempty"`
 }
 
 type ReaderEmptyFallbackSpec struct {
+	// Enabled controls the Reader Service contract when no Reader has been
+	// confirmed by a fresh monitor probe. When true, the operator adds the
+	// current Writer to the Reader Service as a temporary fallback; applications
+	// must allow any/prefer reader targets and recycle fallback connections.
+	// When false, the operator never adds the Writer to the Reader Service;
+	// strict read-only clients can use the Reader Service but must retry through
+	// windows where no confirmed Reader is available.
+	// +kubebuilder:default=true
 	Enabled *bool `json:"enabled,omitempty"`
 }
-
-type WriterChangeConnectionHandling string
-
-const (
-	WriterChangeKeepExisting   WriterChangeConnectionHandling = "KeepExisting"
-	WriterChangeRestartWriters WriterChangeConnectionHandling = "RestartWriters"
-	WriterChangeRestartAll     WriterChangeConnectionHandling = "RestartAll"
-)
 
 type ZoneAwareSpec struct {
 	Enabled        *bool                   `json:"enabled,omitempty"`
@@ -209,6 +210,11 @@ type MembershipStatus struct {
 
 type MissingInstanceStatus struct {
 	InstanceName     string       `json:"instanceName,omitempty"`
+	Endpoint         string       `json:"endpoint,omitempty"`
+	Port             int32        `json:"port,omitempty"`
+	Role             Role         `json:"role,omitempty"`
+	AvailabilityZone string       `json:"availabilityZone,omitempty"`
+	DbiResourceId    string       `json:"dbiResourceId,omitempty"`
 	MissingCount     int32        `json:"missingCount,omitempty"`
 	FirstMissingTime *metav1.Time `json:"firstMissingTime,omitempty"`
 	LastMissingTime  *metav1.Time `json:"lastMissingTime,omitempty"`
@@ -305,6 +311,7 @@ func deepCopySpec(in PgBouncerAuroraSpec) PgBouncerAuroraSpec {
 		out.PgBouncer.Replicas = new(int32)
 		*out.PgBouncer.Replicas = *in.PgBouncer.Replicas
 	}
+	out.PgBouncer.TerminationGracePeriodSeconds = cloneInt64Ptr(in.PgBouncer.TerminationGracePeriodSeconds)
 	out.PgBouncer.Config = deepCopyPgBouncerConfigSpec(in.PgBouncer.Config)
 	if in.PgBouncer.InstanceOverrides != nil {
 		out.PgBouncer.InstanceOverrides = make([]InstanceOverrideSpec, len(in.PgBouncer.InstanceOverrides))
@@ -443,6 +450,15 @@ func cloneBoolPtr(in *bool) *bool {
 		return nil
 	}
 	out := new(bool)
+	*out = *in
+	return out
+}
+
+func cloneInt64Ptr(in *int64) *int64 {
+	if in == nil {
+		return nil
+	}
+	out := new(int64)
 	*out = *in
 	return out
 }

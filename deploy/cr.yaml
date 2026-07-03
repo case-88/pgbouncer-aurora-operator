@@ -66,6 +66,11 @@ spec:
     # Default replica count for every per-instance PgBouncer Deployment.
     replicas: 1
 
+    # Kubernetes Pod termination grace for PgBouncer. Lower values shorten the
+    # upper bound for stale app->PgBouncer connections during Writer failover
+    # rollouts, but can cut off graceful drain earlier.
+    terminationGracePeriodSeconds: 30
+
     # Structured PgBouncer ini config. Unknown PgBouncer keys are rendered
     # as-is and validated by PgBouncer at startup. Operator-handled keys are
     # processed separately.
@@ -183,15 +188,6 @@ spec:
 
     # Retain removed per-instance resources for this duration before cleanup.
     removedInstanceRetention: 1h
-
-    # Writer membership change handling. RestartWriters is recommended for
-    # production failover handling because driver role checks apply when opening
-    # new connections and do not continuously monitor already-open connections.
-    # - KeepExisting: switch Service membership only; wrong-role connections can
-    #   stay alive longer after failover.
-    # - RestartWriters: restart PgBouncer Deployments connected to old/new Writer members.
-    # - RestartAll: restart all managed PgBouncer Deployments on Writer changes.
-    writerChangeConnectionHandling: RestartWriters
 
     # If no healthy Reader is available, temporarily route Reader Service
     # traffic to the Writer. If disabled, the Reader Service remains but has no
