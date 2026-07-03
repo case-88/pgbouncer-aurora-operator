@@ -190,38 +190,31 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			return ctrl.Result{}, err
 		}
 	}
-	unhealthy := countUnhealthy(health)
+	rawHealthy := countHealthy(health)
+	rawUnhealthy := countUnhealthy(health)
 	log.V(1).Info("monitor evaluated",
 		"ran", monitorRan,
 		"cached", cachedHealth,
 		"error", truncateLogValue(monitorErr),
-		"healthy", countHealthy(health),
-		"unhealthy", unhealthy,
+		"healthy", rawHealthy,
+		"unhealthy", rawUnhealthy,
 		"instances", len(health),
 	)
 	if monitorErr != "" {
 		log.Error(logReasonError(monitorErr), "monitor failed",
 			"ran", monitorRan,
 			"cached", cachedHealth,
-			"healthy", countHealthy(health),
-			"unhealthy", unhealthy,
+			"healthy", rawHealthy,
+			"unhealthy", rawUnhealthy,
 			"instances", len(health),
 			"error", truncateLogValue(monitorErr),
 		)
-	} else if unhealthy > 0 && monitorRan {
-		log.Info("monitor observed unhealthy backends",
-			"ran", monitorRan,
-			"cached", cachedHealth,
-			"healthy", countHealthy(health),
-			"unhealthy", unhealthy,
-			"instances", len(health),
-		)
-	} else if unhealthy > 0 {
+	} else if rawUnhealthy > 0 && !monitorRan {
 		log.V(1).Info("cached monitor status has unhealthy backends",
 			"ran", monitorRan,
 			"cached", cachedHealth,
-			"healthy", countHealthy(health),
-			"unhealthy", unhealthy,
+			"healthy", rawHealthy,
+			"unhealthy", rawUnhealthy,
 			"instances", len(health),
 		)
 	}
@@ -242,14 +235,23 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 	applyZoneAwareConflictPolicy(resource, &plan)
+	effectiveHealthy := countPlanHealthy(plan.Instances)
+	effectiveUnhealthy := countPlanUnhealthy(plan.Instances)
+	if monitorRan && monitorErr == "" && rawUnhealthy > 0 {
+		log.V(1).Info("monitor observed unhealthy backends",
+			"rawHealthy", rawHealthy,
+			"rawUnhealthy", rawUnhealthy,
+			"effectiveHealthy", effectiveHealthy,
+			"effectiveUnhealthy", effectiveUnhealthy,
+			"instances", len(health),
+		)
+	}
 	if monitorRan && monitorErr == "" {
 		if diff := healthDiffForLog(resource.Status.Instances, plan.Instances); len(diff.Changed) > 0 {
 			log.Info("backend health changed",
 				"changed", diff.Changed,
-				"healthy", countHealthy(health),
-				"unhealthy", unhealthy,
-				"effectiveHealthy", countPlanHealthy(plan.Instances),
-				"effectiveUnhealthy", countPlanUnhealthy(plan.Instances),
+				"healthy", effectiveHealthy,
+				"unhealthy", effectiveUnhealthy,
 				"instances", len(health),
 			)
 		}

@@ -305,7 +305,7 @@ func (s *Scheduler) runMonitorJob(ctx context.Context, key types.NamespacedName)
 			"error", truncateLogValue(monitorErr),
 		)
 	} else if rawUnhealthy > 0 {
-		log.Info("monitor observed unhealthy backends",
+		log.V(1).Info("monitor observed unhealthy backends",
 			"rawHealthy", rawHealthy,
 			"rawUnhealthy", rawUnhealthy,
 			"effectiveHealthy", effectiveHealthy,
@@ -317,10 +317,8 @@ func (s *Scheduler) runMonitorJob(ctx context.Context, key types.NamespacedName)
 		if diff := healthDiffForLog(resource.Status.Instances, plan.Instances); len(diff.Changed) > 0 {
 			log.Info("backend health changed",
 				"changed", diff.Changed,
-				"rawHealthy", rawHealthy,
-				"rawUnhealthy", rawUnhealthy,
-				"effectiveHealthy", effectiveHealthy,
-				"effectiveUnhealthy", effectiveUnhealthy,
+				"healthy", effectiveHealthy,
+				"unhealthy", effectiveUnhealthy,
 				"instances", len(health),
 			)
 		}
