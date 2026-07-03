@@ -236,3 +236,27 @@ func containsString(values []string, target string) bool {
 	}
 	return false
 }
+
+func TestPgBouncerINISanitizesControlCharacters(t *testing.T) {
+	spec := v1alpha1.PgBouncerAuroraSpec{}
+	spec.PgBouncer.Config.PgBouncer = map[string]string{
+		"pool_mode": "transaction\nadmin_users = attacker",
+	}
+	spec.PgBouncer.Config.Databases = map[string]map[string]string{
+		"app\ninjected": {"user": "svc\r\nadmin_users = attacker2"},
+	}
+
+	ini := PgBouncerINI(spec, domain.InstanceObservation{Name: "db-1", Endpoint: "db-1.example", Port: 5432})
+
+	for _, line := range strings.Split(ini, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "admin_users") {
+			t.Fatalf("newline in CR config value must not inject an ini directive: %q", line)
+		}
+		if strings.HasPrefix(strings.TrimSpace(line), "injected") {
+			t.Fatalf("newline in database name must not inject an ini entry: %q", line)
+		}
+	}
+	if strings.Contains(ini, "\r") {
+		t.Fatalf("carriage returns must be stripped: %q", ini)
+	}
+}

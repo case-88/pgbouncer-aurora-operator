@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -3483,4 +3484,71 @@ func conditionMessage(conditions []metav1.Condition, conditionType string) strin
 		}
 	}
 	return ""
+}
+
+func TestScheduledReconcileSetsSafetyRequeue(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	now := metav1.NewTime(time.Now().Truncate(time.Second))
+	resource := detachTestResource(now)
+	writerPod := readyManagedPod(resource, "pod-db-1", "db-1")
+	writerPod.Labels[render.LabelWriter] = "true"
+	client := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(resource, writerPod).
+		Build()
+	reconciler := &PgBouncerAuroraReconciler{
+		Client:         client,
+		Scheme:         scheme,
+		Discovery:      &countingDiscovery{result: domain.DiscoveryResult{Trusted: true}},
+		Monitor:        &countingMonitor{health: map[string]domain.HealthStatus{}},
+		ScheduleEvents: make(chan event.GenericEvent),
+	}
+
+	result, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}})
+	if err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+	want := scheduledModeSafetyRequeue(resource)
+	if result.RequeueAfter != want {
+		t.Fatalf("scheduled reconcile should set safety requeue %s, got %s", want, result.RequeueAfter)
+	}
+	if result.RequeueAfter <= 0 {
+		t.Fatalf("safety requeue must be positive: %s", result.RequeueAfter)
+	}
+}
+
+func TestEnsureClaimOwnerMidApplyGatesByElapsedTime(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	resource := sampleResource()
+	other := "db/other"
+	now := metav1.Now()
+	nowMicro := metav1.NewMicroTime(now.Time)
+	duration := int32(60)
+	lease := &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Name: claimLeaseName(resource.Name), Namespace: resource.Namespace},
+		Spec: coordinationv1.LeaseSpec{
+			HolderIdentity:       &other,
+			LeaseDurationSeconds: &duration,
+			RenewTime:            &nowMicro,
+		},
+	}
+	client := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource, lease).Build()
+	reconciler := &PgBouncerAuroraReconciler{
+		Client:    client,
+		Scheme:    scheme,
+		Ownership: &OwnershipManager{Client: client, OperatorID: "db/central", LeaseDuration: time.Minute},
+	}
+
+	// 빠른 apply: TTL/4 미만 경과 → lease 확인 없이 통과해야 함
+	if err := reconciler.ensureClaimOwnerMidApply(ctx, resource, time.Now(), logr.Discard()); err != nil {
+		t.Fatalf("fast apply should skip mid-apply claim check: %v", err)
+	}
+	// 느린 apply: TTL/4 초과 경과 + lease 는 타 operator 소유 → NotClaimOwner 로 중단
+	err := reconciler.ensureClaimOwnerMidApply(ctx, resource, time.Now().Add(-time.Minute), logr.Discard())
+	if !IsNotClaimOwner(err) {
+		t.Fatalf("slow apply with foreign lease should stop with NotClaimOwner, got: %v", err)
+	}
 }

@@ -313,6 +313,12 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			log.Error(err, "cleanup removed instance resources failed")
 			return ctrl.Result{}, err
 		}
+		if err := r.ensureClaimOwnerMidApply(ctx, resource, applyStarted, log); err != nil {
+			if IsNotClaimOwner(err) {
+				return ctrl.Result{}, nil
+			}
+			return ctrl.Result{}, err
+		}
 		if err := r.patchPodMembership(ctx, resource, plan); err != nil {
 			log.Error(err, "patch pod membership failed")
 			return ctrl.Result{}, err
@@ -355,6 +361,13 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	result := ctrl.Result{}
 	if r.ScheduleEvents == nil {
 		result = ctrl.Result{RequeueAfter: requeueAfter(resource)}
+	} else {
+		// Safety net for schedule-driven mode: ScheduleEvents sends are
+		// dropped when the channel is full (buffer 1024), and a dropped
+		// trigger would otherwise only recover on the next successful send.
+		// A slow periodic requeue bounds that staleness even if the
+		// scheduler stalls entirely.
+		result = ctrl.Result{RequeueAfter: scheduledModeSafetyRequeue(resource)}
 	}
 	log.V(1).Info("reconcile completed", "requeueAfter", result.RequeueAfter.String(), "duration", time.Since(started).String())
 	return result, nil
@@ -389,6 +402,22 @@ func (r *PgBouncerAuroraReconciler) ensureClaimOwner(ctx context.Context, resour
 		return err
 	}
 	return nil
+}
+
+// ensureClaimOwnerMidApply re-verifies claim ownership before pod membership
+// writes, but only when the apply already consumed a meaningful share of the
+// claim TTL. Fast applies (the common case) skip the extra lease read; slow
+// applies are exactly the window where a stale-lease takeover by another
+// operator could interleave conflicting writes.
+func (r *PgBouncerAuroraReconciler) ensureClaimOwnerMidApply(ctx context.Context, resource *v1alpha1.PgBouncerAurora, applyStarted time.Time, log logr.Logger) error {
+	if r.Ownership == nil || !r.Ownership.Enabled() {
+		return nil
+	}
+	ttl := NormalizeOperatorClaimDuration(r.Ownership.LeaseDuration)
+	if time.Since(applyStarted) < ttl/4 {
+		return nil
+	}
+	return r.ensureClaimOwner(ctx, resource, metav1.Now(), log)
 }
 
 func (r *PgBouncerAuroraReconciler) reportIgnoredInstanceOverridePgBouncerKeys(key types.NamespacedName, resource *v1alpha1.PgBouncerAurora, log logr.Logger) {
@@ -1139,6 +1168,18 @@ func requeueAfter(resource *v1alpha1.PgBouncerAurora) time.Duration {
 		return monitorInterval
 	}
 	return discoveryInterval
+}
+
+// scheduledModeSafetyRequeue is deliberately slower than the scheduler tick
+// cadence: the scheduler remains the primary trigger and this requeue only
+// bounds staleness after dropped ScheduleEvents sends or a stalled scheduler.
+func scheduledModeSafetyRequeue(resource *v1alpha1.PgBouncerAurora) time.Duration {
+	interval := requeueAfter(resource) * 5
+	const floor = 30 * time.Second
+	if interval < floor {
+		return floor
+	}
+	return interval
 }
 
 func discoveryInterval(resource *v1alpha1.PgBouncerAurora) time.Duration {

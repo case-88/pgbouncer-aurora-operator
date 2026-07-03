@@ -106,6 +106,19 @@ func writeDatabasesSection(builder *strings.Builder, spec v1alpha1.PgBouncerAuro
 	builder.WriteByte('\n')
 }
 
+// sanitizeIniToken strips CR/LF and other control characters from CR-supplied
+// keys and values before they are written into pgbouncer.ini. Without this a
+// value like "transaction\nadmin_users = attacker" would inject arbitrary ini
+// directives (review finding F-7).
+func sanitizeIniToken(value string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, value)
+}
+
 func databaseLine(name string, spec v1alpha1.PgBouncerAuroraSpec, instance domain.InstanceObservation, options map[string]string) string {
 	port := instance.Port
 	if port == 0 {
@@ -115,7 +128,7 @@ func databaseLine(name string, spec v1alpha1.PgBouncerAuroraSpec, instance domai
 		port = 5432
 	}
 	parts := []string{
-		fmt.Sprintf("%s =", name),
+		fmt.Sprintf("%s =", sanitizeIniToken(name)),
 		fmt.Sprintf("host=%s", instance.Endpoint),
 		fmt.Sprintf("port=%d", port),
 	}
@@ -128,7 +141,7 @@ func databaseLine(name string, spec v1alpha1.PgBouncerAuroraSpec, instance domai
 		if isManagedDatabaseKey(key) {
 			continue
 		}
-		parts = append(parts, fmt.Sprintf("%s=%s", key, options[key]))
+		parts = append(parts, fmt.Sprintf("%s=%s", sanitizeIniToken(key), sanitizeIniToken(options[key])))
 	}
 	return strings.Join(parts, " ")
 }
@@ -143,9 +156,9 @@ func writeKeyValueSection(builder *strings.Builder, name string, values map[stri
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
-		builder.WriteString(key)
+		builder.WriteString(sanitizeIniToken(key))
 		builder.WriteString(" = ")
-		builder.WriteString(values[key])
+		builder.WriteString(sanitizeIniToken(values[key]))
 		builder.WriteByte('\n')
 	}
 	builder.WriteByte('\n')
@@ -159,7 +172,7 @@ func writeNamedKeyValueSection(builder *strings.Builder, section string, values 
 	builder.WriteString(section)
 	builder.WriteString("]\n")
 	for _, name := range sortedNames(values) {
-		builder.WriteString(name)
+		builder.WriteString(sanitizeIniToken(name))
 		builder.WriteString(" =")
 		keys := sortedKeys(values[name])
 		for _, key := range keys {
@@ -167,9 +180,9 @@ func writeNamedKeyValueSection(builder *strings.Builder, section string, values 
 				continue
 			}
 			builder.WriteByte(' ')
-			builder.WriteString(key)
+			builder.WriteString(sanitizeIniToken(key))
 			builder.WriteByte('=')
-			builder.WriteString(values[name][key])
+			builder.WriteString(sanitizeIniToken(values[name][key]))
 		}
 		builder.WriteByte('\n')
 	}
