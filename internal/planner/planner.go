@@ -234,6 +234,9 @@ func stabilizeReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, 
 			if len(carried) > 0 {
 				out.Membership.Reader = mergeMembership(out.Membership.Reader, carried)
 				out.Reasons = append(out.Reasons, "reader fallback carried: cached health")
+			} else if cachedConfirmedReaderFallbackRequired(resource, out) {
+				out.Membership.Reader = mergeMembership(out.Membership.Reader, out.Membership.Writer)
+				out.Reasons = append(out.Reasons, "reader fallback to writer: cached confirmed unhealthy reader")
 			}
 		}
 	} else if confirmedReaderFallbackRequired(out) {
@@ -283,6 +286,31 @@ func cachedConfirmedReaderAvailable(out *Output) bool {
 		return true
 	}
 	return false
+}
+
+// cachedConfirmedReaderFallbackRequired reports whether a cached-health
+// reconcile must introduce a new writer fallback: at least one enabled reader
+// in the cached status crossed the monitor failureThreshold (confirmed
+// unhealthy by a fresh monitor job before it was recorded) and no reader is
+// healthy. Readers that were never probed ("monitor unknown", zero recorded
+// failures) do not trigger the fallback, so newly discovered readers cannot
+// force it. Without this, scheduled reconciles could never introduce the
+// confirmed-reader fallback because fresh plans only update status.
+func cachedConfirmedReaderFallbackRequired(resource *v1alpha1.PgBouncerAurora, out *Output) bool {
+	failureThreshold := defaultInt32(resource.Spec.Monitor.FailureThreshold, 3)
+	confirmed := false
+	for _, instance := range out.Instances {
+		if instance.Disabled || instance.Role != domain.RoleReader {
+			continue
+		}
+		if instance.Healthy {
+			return false
+		}
+		if instance.ConsecutiveFailures >= failureThreshold {
+			confirmed = true
+		}
+	}
+	return confirmed
 }
 
 func confirmedReaderFallbackRequired(out *Output) bool {

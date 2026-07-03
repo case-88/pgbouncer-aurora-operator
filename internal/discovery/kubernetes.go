@@ -54,7 +54,9 @@ func (s KubernetesRowSource) Rows(ctx context.Context, resource *v1alpha1.PgBoun
 		if err == nil {
 			return rows, nil
 		}
-		errs = append(errs, fmt.Errorf("%s endpoint %s:%d failed: %w", endpoint.Name, endpoint.Host, endpoint.Port, err))
+		// Redact before the error reaches DiscoveryTrusted condition messages,
+		// logs, and the status page JSON: driver errors can embed the DSN.
+		errs = append(errs, fmt.Errorf("%s endpoint %s:%d failed: %s", endpoint.Name, endpoint.Host, endpoint.Port, postgres.RedactCredentialValue(err.Error(), creds.Password)))
 	}
 	return nil, fmt.Errorf("aurora replica status query failed on all discovery endpoints: %w", errors.Join(errs...))
 }

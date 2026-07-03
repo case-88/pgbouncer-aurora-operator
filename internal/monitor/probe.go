@@ -244,9 +244,9 @@ func (m ProbeMonitor) checkInstance(ctx context.Context, resource *v1alpha1.PgBo
 
 	if err := directProbe(probeCtx, resource, factory, creds, instance); err != nil {
 		if monitorProbeConfigurationError(err) {
-			return domain.HealthStatus{Healthy: false, Reason: "monitor configuration failed: " + redactCredentialValue(err.Error(), creds.Password)}
+			return domain.HealthStatus{Healthy: false, Reason: "monitor configuration failed: " + postgres.RedactCredentialValue(err.Error(), creds.Password)}
 		}
-		return domain.HealthStatus{Healthy: false, Reason: "direct db probe failed: " + redactCredentialValue(err.Error(), creds.Password)}
+		return domain.HealthStatus{Healthy: false, Reason: "direct db probe failed: " + postgres.RedactCredentialValue(err.Error(), creds.Password)}
 	}
 	return domain.HealthStatus{Healthy: true, Reason: "healthy"}
 }
@@ -273,13 +273,6 @@ func monitorProbeConfigurationError(err error) bool {
 		}
 	}
 	return false
-}
-
-func redactCredentialValue(message, secret string) string {
-	if secret == "" {
-		return message
-	}
-	return strings.ReplaceAll(message, secret, "[redacted]")
 }
 
 func directProbe(ctx context.Context, resource *v1alpha1.PgBouncerAurora, factory postgres.DBFactory, creds postgres.Credentials, instance domain.InstanceObservation) error {

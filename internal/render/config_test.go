@@ -236,3 +236,70 @@ func containsString(values []string, target string) bool {
 	}
 	return false
 }
+
+func TestPgBouncerINISanitizesControlCharacters(t *testing.T) {
+	spec := v1alpha1.PgBouncerAuroraSpec{}
+	spec.PgBouncer.Config.PgBouncer = map[string]string{
+		"pool_mode": "transaction\nadmin_users = attacker",
+	}
+	spec.PgBouncer.Config.Databases = map[string]map[string]string{
+		"app\ninjected": {"user": "svc\r\nadmin_users = attacker2"},
+	}
+
+	ini := PgBouncerINI(spec, domain.InstanceObservation{Name: "db-1", Endpoint: "db-1.example", Port: 5432})
+
+	for _, line := range strings.Split(ini, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "admin_users") {
+			t.Fatalf("newline in CR config value must not inject an ini directive: %q", line)
+		}
+		if strings.HasPrefix(strings.TrimSpace(line), "injected") {
+			t.Fatalf("newline in database name must not inject an ini entry: %q", line)
+		}
+	}
+	if strings.Contains(ini, "\r") {
+		t.Fatalf("carriage returns must be stripped: %q", ini)
+	}
+}
+
+func TestPgBouncerINIQuotesWhitespaceInSingleLineValues(t *testing.T) {
+	spec := v1alpha1.PgBouncerAuroraSpec{}
+	spec.PgBouncer.Config.Databases = map[string]map[string]string{
+		"app":   {"user": "svc pool_size=1000"},
+		"my db": {"po ol": "x"},
+	}
+	spec.PgBouncer.Config.Users = map[string]map[string]string{
+		"svc": {"pool_mode": "transaction max_user_connections=999"},
+	}
+
+	ini := PgBouncerINI(spec, domain.InstanceObservation{Name: "db-1", Endpoint: "db-1.example", Port: 5432})
+
+	if strings.Contains(ini, "user=svc pool_size=1000") {
+		t.Fatalf("whitespace in value must not inject an extra token: %q", ini)
+	}
+	if !strings.Contains(ini, "user='svc pool_size=1000'") {
+		t.Fatalf("whitespace value should be single-quoted: %q", ini)
+	}
+	if strings.Contains(ini, "pool_mode=transaction max_user_connections=999") {
+		t.Fatalf("users section value must not inject an extra token: %q", ini)
+	}
+	if !strings.Contains(ini, "pool_mode='transaction max_user_connections=999'") {
+		t.Fatalf("users section whitespace value should be single-quoted: %q", ini)
+	}
+	if strings.Contains(ini, "my db =") || strings.Contains(ini, "po ol=") {
+		t.Fatalf("whitespace in names/keys must be stripped: %q", ini)
+	}
+}
+
+func TestPgBouncerINIEscapesSingleQuotesInQuotedValues(t *testing.T) {
+	spec := v1alpha1.PgBouncerAuroraSpec{}
+	spec.PgBouncer.Config.Users = map[string]map[string]string{
+		"svc": {"auth_query": "SELECT passwd FROM pg_shadow WHERE usename='$1'"},
+	}
+
+	ini := PgBouncerINI(spec, domain.InstanceObservation{Name: "db-1", Endpoint: "db-1.example", Port: 5432})
+
+	want := `auth_query='SELECT passwd FROM pg_shadow WHERE usename=''$1'''`
+	if !strings.Contains(ini, want) {
+		t.Fatalf("embedded single quotes should be doubled inside quoted value, not stripped: %q", ini)
+	}
+}

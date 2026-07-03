@@ -45,3 +45,24 @@ func TestConnString(t *testing.T) {
 		}
 	}
 }
+
+func TestRedactCredentialValueCoversEncodedForms(t *testing.T) {
+	secret := "p@ss:w rd"
+	cases := []string{
+		"failed: password p@ss:w rd rejected",             // raw
+		"cannot parse postgres://svc:p%40ss%3Aw%20rd@h/d", // userinfo percent-encoding (ConnString)
+		"query param pw=p%40ss%3Aw+rd rejected",           // query percent-encoding
+	}
+	for _, message := range cases {
+		redacted := RedactCredentialValue(message, secret)
+		if strings.Contains(redacted, "p@ss:w rd") || strings.Contains(redacted, "p%40ss%3Aw%20rd") || strings.Contains(redacted, "p%40ss%3Aw+rd") {
+			t.Fatalf("credential form leaked: %q -> %q", message, redacted)
+		}
+		if !strings.Contains(redacted, "[redacted]") {
+			t.Fatalf("redaction marker missing: %q -> %q", message, redacted)
+		}
+	}
+	if got := RedactCredentialValue("no secret here", ""); got != "no secret here" {
+		t.Fatalf("empty secret must be no-op: %q", got)
+	}
+}

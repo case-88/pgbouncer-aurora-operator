@@ -144,3 +144,66 @@ func TestKubernetesRowSourceRequiresSecretRef(t *testing.T) {
 		t.Fatalf("expected error")
 	}
 }
+
+func TestKubernetesRowSourceRedactsPasswordInEndpointErrors(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "db-auth", Namespace: "default"}, Data: map[string][]byte{
+		"username": []byte("svc"),
+		"password": []byte("s3cr3t-pw"),
+	}}
+	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
+	factory := &fakeDBFactory{errs: []error{
+		errors.New("cannot parse `postgres://svc:s3cr3t-pw@writer.example:5432/postgres`: invalid dsn"),
+	}}
+	resource := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Name: "sample", Namespace: "default"}}
+	resource.Spec.Discovery.ClusterEndpoints.Writer.Host = "writer.example"
+	resource.Spec.Discovery.ClusterEndpoints.Writer.Port = 5432
+	resource.Spec.Discovery.AuthSecretRef.Name = "db-auth"
+
+	_, err := (KubernetesRowSource{Client: client, DBFactory: factory}).Rows(context.Background(), resource)
+	if err == nil {
+		t.Fatalf("expected error")
+	}
+	if strings.Contains(err.Error(), "s3cr3t-pw") {
+		t.Fatalf("discovery error must not leak the password: %v", err)
+	}
+	if !strings.Contains(err.Error(), "[redacted]") {
+		t.Fatalf("discovery error should carry redaction marker: %v", err)
+	}
+}
+
+func TestKubernetesRowSourceRedactsEncodedPasswordInEndpointErrors(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	// The password contains DSN-special characters (@ and :). ConnString
+	// percent-encodes credentials, so driver errors can expose the encoded
+	// form (s3cr3t%3Ap%40ss) instead of the raw value.
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "db-auth", Namespace: "default"}, Data: map[string][]byte{
+		"username": []byte("svc"),
+		"password": []byte("s3cr3t:p@ss"),
+	}}
+	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
+	factory := &fakeDBFactory{errs: []error{
+		errors.New("cannot parse `postgres://svc:s3cr3t%3Ap%40ss@writer.example:5432/postgres`: invalid dsn"),
+	}}
+	resource := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Name: "sample", Namespace: "default"}}
+	resource.Spec.Discovery.ClusterEndpoints.Writer.Host = "writer.example"
+	resource.Spec.Discovery.ClusterEndpoints.Writer.Port = 5432
+	resource.Spec.Discovery.AuthSecretRef.Name = "db-auth"
+
+	_, err := (KubernetesRowSource{Client: client, DBFactory: factory}).Rows(context.Background(), resource)
+	if err == nil {
+		t.Fatalf("expected error")
+	}
+	if strings.Contains(err.Error(), "s3cr3t:p@ss") || strings.Contains(err.Error(), "s3cr3t%3Ap%40ss") {
+		t.Fatalf("discovery error must not leak raw or encoded password: %v", err)
+	}
+	if !strings.Contains(err.Error(), "[redacted]") {
+		t.Fatalf("discovery error should carry redaction marker: %v", err)
+	}
+}
