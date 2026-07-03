@@ -3057,10 +3057,32 @@ func TestConditionsReportReaderFallbackSuppressed(t *testing.T) {
 	}
 }
 
+func TestConditionsClearFrozenMessageWhenNotFrozen(t *testing.T) {
+	plan := planner.Output{
+		Reasons: []string{"reader fallback carried: cached health"},
+	}
+
+	conditions := conditionsFor(sampleResource(), nil, domain.DiscoveryResult{Trusted: true}, plan, "", metav1.Now())
+	if !hasCondition(conditions, "Frozen", metav1.ConditionFalse) ||
+		conditionReason(conditions, "Frozen") != "NotFrozen" ||
+		conditionMessage(conditions, "Frozen") != "" {
+		t.Fatalf("Frozen false condition should not carry plan reasons: %#v", conditions)
+	}
+}
+
 func conditionReason(conditions []metav1.Condition, conditionType string) string {
 	for _, condition := range conditions {
 		if condition.Type == conditionType {
 			return condition.Reason
+		}
+	}
+	return ""
+}
+
+func conditionMessage(conditions []metav1.Condition, conditionType string) string {
+	for _, condition := range conditions {
+		if condition.Type == conditionType {
+			return condition.Message
 		}
 	}
 	return ""
