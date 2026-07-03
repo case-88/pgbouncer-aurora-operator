@@ -80,7 +80,7 @@ func TestPgBouncerAuroraDeepCopySeparatesMutableFields(t *testing.T) {
 	*copied.Spec.TopologyPolicy.ZoneAware.Enabled = false
 	copied.Spec.Services.Writer.Annotations["k"] = "changed"
 	copied.Status.LastAppliedMembership.Writer[0] = "db-2"
-	copied.Status.OperatorClaim.LastClaimTime.Time = copied.Status.OperatorClaim.LastClaimTime.Time.Add(time.Second)
+	copied.Status.OperatorClaim.LastClaimTime.Time = copied.Status.OperatorClaim.LastClaimTime.Add(time.Second)
 	copied.Status.LastMonitorTime.Time = copied.Status.LastMonitorTime.Time.Add(time.Second)
 	copied.Status.MissingInstances[0].FirstMissingTime.Time = copied.Status.MissingInstances[0].FirstMissingTime.Time.Add(time.Second)
 	copied.Status.Instances[0].Healthy = false

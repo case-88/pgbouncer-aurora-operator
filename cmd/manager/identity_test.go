@@ -52,7 +52,7 @@ func TestDetectDeploymentIdentityFromReplicaSetOwnerChain(t *testing.T) {
 	if identity.OperatorID != "db/operator" {
 		t.Fatalf("operator identity mismatch: %#v", identity)
 	}
-	if identity.LeaderElectionID != "operator.pgbouncer-aurora.io" {
+	if identity.LeaderElectionID != "db-operator.pgbouncer-aurora.io" {
 		t.Fatalf("leader election identity mismatch: %#v", identity)
 	}
 }
@@ -77,7 +77,7 @@ func TestEffectiveLeaderElectionIDPrefersFlagEnvDeploymentFallback(t *testing.T)
 		t.Fatalf("env leader election ID mismatch: got=%q source=%q", got, source)
 	}
 	t.Setenv("LEADER_ELECTION_ID", "")
-	if got, source := effectiveLeaderElectionID("", detected); got != "operator.pgbouncer-aurora.io" || source != "deployment" {
+	if got, source := effectiveLeaderElectionID("", detected); got != "db-operator.pgbouncer-aurora.io" || source != "deployment" {
 		t.Fatalf("detected leader election ID mismatch: got=%q source=%q", got, source)
 	}
 	if got, source := effectiveLeaderElectionID("", deploymentIdentity{}); got != defaultLeaderElectionID || source != "fallback" {

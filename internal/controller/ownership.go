@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 
@@ -14,9 +13,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
@@ -55,25 +54,22 @@ func (m *OwnershipManager) ClaimOrSkip(ctx context.Context, resource *v1alpha1.P
 	durationSeconds := int32(duration.Seconds())
 	nowMicro := metav1.NewMicroTime(now.Time)
 
-	for attempt := 0; attempt < 5; attempt++ {
+	outcome := claimOutcome{leaseName: key.Name}
+	err := retry.OnError(retry.DefaultRetry, retryableClaimError, func() error {
+		outcome = claimOutcome{leaseName: key.Name}
 		lease := &coordinationv1.Lease{}
 		err := m.Client.Get(ctx, key, lease)
 		if apierrors.IsNotFound(err) {
 			lease = claimLease(resource, key.Name, operatorID, durationSeconds, nowMicro)
 			if err := m.Client.Create(ctx, lease); err != nil {
-				if apierrors.IsAlreadyExists(err) || apierrors.IsConflict(err) {
-					continue
-				}
-				return false, err
+				return err
 			}
-			if err := m.updateClaimStatus(ctx, resource, key.Name, operatorID, now); err != nil {
-				return false, err
-			}
-			m.recordClaimEvent(resource, "OperatorClaimed", "operator %q claimed this PgBouncerAurora", operatorID)
-			return true, nil
+			outcome.claimed = true
+			outcome.changedOwner = true
+			return nil
 		}
 		if err != nil {
-			return false, err
+			return err
 		}
 
 		holder := stringPtrValue(lease.Spec.HolderIdentity)
@@ -88,13 +84,14 @@ func (m *OwnershipManager) ClaimOrSkip(ctx context.Context, resource *v1alpha1.P
 					"leaseDuration", duration.String(),
 				)
 			}
-			return false, nil
+			return nil
 		}
 
 		takeover := holder != "" && holder != operatorID
 		changedOwner := holder != operatorID
 		if !changedOwner && !leaseRenewDue(lease, renewInterval, now.Time) {
-			return true, nil
+			outcome.claimed = true
+			return nil
 		}
 		if changedOwner {
 			lease.Spec.AcquireTime = &nowMicro
@@ -103,24 +100,43 @@ func (m *OwnershipManager) ClaimOrSkip(ctx context.Context, resource *v1alpha1.P
 		lease.Spec.LeaseDurationSeconds = &durationSeconds
 		lease.Spec.RenewTime = &nowMicro
 		if err := m.Client.Update(ctx, lease); err != nil {
-			if apierrors.IsConflict(err) {
-				continue
-			}
+			return err
+		}
+		outcome.claimed = true
+		outcome.changedOwner = changedOwner
+		outcome.takeover = takeover
+		outcome.previousHolder = holder
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	if !outcome.claimed {
+		return false, nil
+	}
+	if outcome.changedOwner {
+		if err := m.updateClaimStatus(ctx, resource, outcome.leaseName, operatorID, now); err != nil {
 			return false, err
 		}
-		if changedOwner {
-			if err := m.updateClaimStatus(ctx, resource, key.Name, operatorID, now); err != nil {
-				return false, err
-			}
-			if takeover {
-				m.recordClaimEvent(resource, "OperatorClaimTakenOver", "operator %q took over stale claim from %q", operatorID, holder)
-			} else {
-				m.recordClaimEvent(resource, "OperatorClaimed", "operator %q claimed this PgBouncerAurora", operatorID)
-			}
+		if outcome.takeover {
+			m.recordClaimEvent(resource, "OperatorClaimTakenOver", "operator %q took over stale claim from %q", operatorID, outcome.previousHolder)
+		} else {
+			m.recordClaimEvent(resource, "OperatorClaimed", "operator %q claimed this PgBouncerAurora", operatorID)
 		}
-		return true, nil
 	}
-	return false, apierrors.NewConflict(schema.GroupResource{Group: "coordination.k8s.io", Resource: "leases"}, key.Name, fmt.Errorf("claim lease update kept conflicting"))
+	return true, nil
+}
+
+type claimOutcome struct {
+	claimed        bool
+	changedOwner   bool
+	takeover       bool
+	previousHolder string
+	leaseName      string
+}
+
+func retryableClaimError(err error) bool {
+	return apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err)
 }
 
 func (m *OwnershipManager) EnsureOwner(ctx context.Context, resource *v1alpha1.PgBouncerAurora, now metav1.Time) error {
@@ -192,18 +208,14 @@ func claimLease(resource *v1alpha1.PgBouncerAurora, name string, operatorID stri
 		},
 	}
 	if resource.UID != "" {
-		lease.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(resource, schema.GroupVersionKind{
-			Group:   "pgbouncer-aurora.io",
-			Version: "v1alpha1",
-			Kind:    "PgBouncerAurora",
-		})}
+		lease.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(resource, v1alpha1.GroupVersion.WithKind("PgBouncerAurora"))}
 	}
 	return lease
 }
 
 func (m *OwnershipManager) updateClaimStatus(ctx context.Context, resource *v1alpha1.PgBouncerAurora, leaseName string, operatorID string, now metav1.Time) error {
 	key := types.NamespacedName{Namespace: resource.Namespace, Name: resource.Name}
-	for attempt := 0; attempt < 5; attempt++ {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		fresh := &v1alpha1.PgBouncerAurora{}
 		if err := m.Client.Get(ctx, key, fresh); err != nil {
 			return err
@@ -218,14 +230,10 @@ func (m *OwnershipManager) updateClaimStatus(ctx context.Context, resource *v1al
 			LastClaimTime: &now,
 		}
 		if err := m.Client.Status().Update(ctx, fresh); err != nil {
-			if apierrors.IsConflict(err) {
-				continue
-			}
 			return err
 		}
 		return nil
-	}
-	return apierrors.NewConflict(schema.GroupResource{Group: "pgbouncer-aurora.io", Resource: "pgbouncerauroras/status"}, resource.Name, fmt.Errorf("claim status update kept conflicting"))
+	})
 }
 
 func (m *OwnershipManager) recordClaimEvent(resource *v1alpha1.PgBouncerAurora, reason string, message string, args ...any) {

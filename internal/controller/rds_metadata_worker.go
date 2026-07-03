@@ -106,7 +106,11 @@ func (w *RDSMetadataWorker) clusterNames(ctx context.Context) ([]string, error) 
 		}
 		claimed, err := w.claimOrSkip(ctx, resource, metav1.Now())
 		if err != nil {
-			return nil, err
+			w.Log.Error(err, "rds metadata claim check failed; skipping resource",
+				"namespace", resource.Namespace,
+				"cr", resource.Name,
+			)
+			continue
 		}
 		if !claimed {
 			continue
