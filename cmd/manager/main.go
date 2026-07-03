@@ -196,8 +196,8 @@ func main() {
 	}
 	leaderElectionID, leaderElectionSource := effectiveLeaderElectionID(leaderElectionID, detectedIdentity)
 	operatorID, operatorIDSource := effectiveOperatorID(operatorID, detectedIdentity, leaderElectionID)
-	if operatorIDSource == "fallback" || (operatorIDSource == "leader-election-id" && leaderElectionSource == "fallback") {
-		ctrl.Log.Error(fmt.Errorf("operator identity fallback in use"), "operator ownership claim protection may be ineffective for multiple operator Deployments; set --operator-id or enable Deployment identity detection",
+	if operatorIDSource == "fallback" || leaderElectionSource == "fallback" {
+		ctrl.Log.Error(fmt.Errorf("operator identity fallback in use"), "operator ownership claim protection or leader election may be ineffective for multiple operator Deployments; set --operator-id and --leader-election-id or enable Deployment identity detection",
 			"operatorID", operatorID,
 			"operatorIDSource", operatorIDSource,
 			"leaderElectionIDSource", leaderElectionSource,
