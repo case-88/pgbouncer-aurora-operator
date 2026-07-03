@@ -289,3 +289,17 @@ func TestPgBouncerINIQuotesWhitespaceInSingleLineValues(t *testing.T) {
 		t.Fatalf("whitespace in names/keys must be stripped: %q", ini)
 	}
 }
+
+func TestPgBouncerINIEscapesSingleQuotesInQuotedValues(t *testing.T) {
+	spec := v1alpha1.PgBouncerAuroraSpec{}
+	spec.PgBouncer.Config.Users = map[string]map[string]string{
+		"svc": {"auth_query": "SELECT passwd FROM pg_shadow WHERE usename='$1'"},
+	}
+
+	ini := PgBouncerINI(spec, domain.InstanceObservation{Name: "db-1", Endpoint: "db-1.example", Port: 5432})
+
+	want := `auth_query='SELECT passwd FROM pg_shadow WHERE usename=''$1'''`
+	if !strings.Contains(ini, want) {
+		t.Fatalf("embedded single quotes should be doubled inside quoted value, not stripped: %q", ini)
+	}
+}
