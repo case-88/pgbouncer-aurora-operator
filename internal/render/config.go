@@ -119,6 +119,30 @@ func sanitizeIniToken(value string) string {
 	}, value)
 }
 
+// sanitizeIniWord sanitizes tokens that must stay a single word on a
+// single-line key=value list (entry names and keys): control characters and
+// whitespace are stripped so a token cannot be split into extra tokens.
+func sanitizeIniWord(value string) string {
+	return strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, value)
+}
+
+// quoteIniValueToken renders a value for a single-line key=value list
+// ([databases]/[users]/[peers] entries) where whitespace separates tokens.
+// Values containing whitespace are single-quoted (pgbouncer connstring
+// quoting); embedded single quotes are stripped to keep quoting unambiguous.
+func quoteIniValueToken(value string) string {
+	value = sanitizeIniToken(value)
+	if !strings.ContainsAny(value, " \t") {
+		return value
+	}
+	return "'" + strings.ReplaceAll(value, "'", "") + "'"
+}
+
 func databaseLine(name string, spec v1alpha1.PgBouncerAuroraSpec, instance domain.InstanceObservation, options map[string]string) string {
 	port := instance.Port
 	if port == 0 {
@@ -128,7 +152,7 @@ func databaseLine(name string, spec v1alpha1.PgBouncerAuroraSpec, instance domai
 		port = 5432
 	}
 	parts := []string{
-		fmt.Sprintf("%s =", sanitizeIniToken(name)),
+		fmt.Sprintf("%s =", sanitizeIniWord(name)),
 		fmt.Sprintf("host=%s", instance.Endpoint),
 		fmt.Sprintf("port=%d", port),
 	}
@@ -141,7 +165,7 @@ func databaseLine(name string, spec v1alpha1.PgBouncerAuroraSpec, instance domai
 		if isManagedDatabaseKey(key) {
 			continue
 		}
-		parts = append(parts, fmt.Sprintf("%s=%s", sanitizeIniToken(key), sanitizeIniToken(options[key])))
+		parts = append(parts, fmt.Sprintf("%s=%s", sanitizeIniWord(key), quoteIniValueToken(options[key])))
 	}
 	return strings.Join(parts, " ")
 }
@@ -172,7 +196,7 @@ func writeNamedKeyValueSection(builder *strings.Builder, section string, values 
 	builder.WriteString(section)
 	builder.WriteString("]\n")
 	for _, name := range sortedNames(values) {
-		builder.WriteString(sanitizeIniToken(name))
+		builder.WriteString(sanitizeIniWord(name))
 		builder.WriteString(" =")
 		keys := sortedKeys(values[name])
 		for _, key := range keys {
@@ -180,9 +204,9 @@ func writeNamedKeyValueSection(builder *strings.Builder, section string, values 
 				continue
 			}
 			builder.WriteByte(' ')
-			builder.WriteString(sanitizeIniToken(key))
+			builder.WriteString(sanitizeIniWord(key))
 			builder.WriteByte('=')
-			builder.WriteString(sanitizeIniToken(values[name][key]))
+			builder.WriteString(quoteIniValueToken(values[name][key]))
 		}
 		builder.WriteByte('\n')
 	}

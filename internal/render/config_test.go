@@ -260,3 +260,32 @@ func TestPgBouncerINISanitizesControlCharacters(t *testing.T) {
 		t.Fatalf("carriage returns must be stripped: %q", ini)
 	}
 }
+
+func TestPgBouncerINIQuotesWhitespaceInSingleLineValues(t *testing.T) {
+	spec := v1alpha1.PgBouncerAuroraSpec{}
+	spec.PgBouncer.Config.Databases = map[string]map[string]string{
+		"app":   {"user": "svc pool_size=1000"},
+		"my db": {"po ol": "x"},
+	}
+	spec.PgBouncer.Config.Users = map[string]map[string]string{
+		"svc": {"pool_mode": "transaction max_user_connections=999"},
+	}
+
+	ini := PgBouncerINI(spec, domain.InstanceObservation{Name: "db-1", Endpoint: "db-1.example", Port: 5432})
+
+	if strings.Contains(ini, "user=svc pool_size=1000") {
+		t.Fatalf("whitespace in value must not inject an extra token: %q", ini)
+	}
+	if !strings.Contains(ini, "user='svc pool_size=1000'") {
+		t.Fatalf("whitespace value should be single-quoted: %q", ini)
+	}
+	if strings.Contains(ini, "pool_mode=transaction max_user_connections=999") {
+		t.Fatalf("users section value must not inject an extra token: %q", ini)
+	}
+	if !strings.Contains(ini, "pool_mode='transaction max_user_connections=999'") {
+		t.Fatalf("users section whitespace value should be single-quoted: %q", ini)
+	}
+	if strings.Contains(ini, "my db =") || strings.Contains(ini, "po ol=") {
+		t.Fatalf("whitespace in names/keys must be stripped: %q", ini)
+	}
+}
