@@ -2644,7 +2644,7 @@ func degradedCondition(
 func degradedPlanReasons(planReasons []string) []string {
 	reasons := make([]string, 0, len(planReasons))
 	for _, reason := range planReasons {
-		if reason == "reader fallback to writer" {
+		if strings.HasPrefix(reason, "reader fallback to writer") || strings.HasPrefix(reason, "reader fallback carried") {
 			continue
 		}
 		reasons = append(reasons, reason)
