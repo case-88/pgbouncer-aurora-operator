@@ -208,8 +208,16 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			"instances", len(health),
 			"error", truncateLogValue(monitorErr),
 		)
+	} else if unhealthy > 0 && monitorRan {
+		log.Info("monitor observed unhealthy backends",
+			"ran", monitorRan,
+			"cached", cachedHealth,
+			"healthy", countHealthy(health),
+			"unhealthy", unhealthy,
+			"instances", len(health),
+		)
 	} else if unhealthy > 0 {
-		log.Error(fmt.Errorf("%d unhealthy backend(s)", unhealthy), "monitor reported unhealthy backends",
+		log.V(1).Info("cached monitor status has unhealthy backends",
 			"ran", monitorRan,
 			"cached", cachedHealth,
 			"healthy", countHealthy(health),
@@ -240,6 +248,8 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 				"changed", diff.Changed,
 				"healthy", countHealthy(health),
 				"unhealthy", unhealthy,
+				"effectiveHealthy", countPlanHealthy(plan.Instances),
+				"effectiveUnhealthy", countPlanUnhealthy(plan.Instances),
 				"instances", len(health),
 			)
 		}
@@ -566,6 +576,26 @@ func countUnhealthy(health map[string]domain.HealthStatus) int {
 	count := 0
 	for _, status := range health {
 		if !status.Healthy {
+			count++
+		}
+	}
+	return count
+}
+
+func countPlanHealthy(instances []domain.InstancePlan) int {
+	count := 0
+	for _, instance := range instances {
+		if instance.Healthy {
+			count++
+		}
+	}
+	return count
+}
+
+func countPlanUnhealthy(instances []domain.InstancePlan) int {
+	count := 0
+	for _, instance := range instances {
+		if !instance.Healthy {
 			count++
 		}
 	}

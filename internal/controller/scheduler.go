@@ -292,19 +292,24 @@ func (s *Scheduler) runMonitorJob(ctx context.Context, key types.NamespacedName)
 		log.Error(err, "monitor status update failed")
 		return
 	}
-	unhealthy := countUnhealthy(health)
+	rawHealthy := countHealthy(health)
+	rawUnhealthy := countUnhealthy(health)
+	effectiveHealthy := countPlanHealthy(plan.Instances)
+	effectiveUnhealthy := countPlanUnhealthy(plan.Instances)
 	if monitorErr != "" {
 		log.Error(logReasonError(monitorErr), "monitor failed; using cached health",
 			"cached", true,
-			"healthy", countHealthy(health),
-			"unhealthy", unhealthy,
+			"healthy", rawHealthy,
+			"unhealthy", rawUnhealthy,
 			"instances", len(health),
 			"error", truncateLogValue(monitorErr),
 		)
-	} else if unhealthy > 0 {
-		log.Error(fmt.Errorf("%d unhealthy backend(s)", unhealthy), "monitor reported unhealthy backends",
-			"healthy", countHealthy(health),
-			"unhealthy", unhealthy,
+	} else if rawUnhealthy > 0 {
+		log.Info("monitor observed unhealthy backends",
+			"rawHealthy", rawHealthy,
+			"rawUnhealthy", rawUnhealthy,
+			"effectiveHealthy", effectiveHealthy,
+			"effectiveUnhealthy", effectiveUnhealthy,
 			"instances", len(health),
 		)
 	}
@@ -312,8 +317,10 @@ func (s *Scheduler) runMonitorJob(ctx context.Context, key types.NamespacedName)
 		if diff := healthDiffForLog(resource.Status.Instances, plan.Instances); len(diff.Changed) > 0 {
 			log.Info("backend health changed",
 				"changed", diff.Changed,
-				"healthy", countHealthy(health),
-				"unhealthy", unhealthy,
+				"rawHealthy", rawHealthy,
+				"rawUnhealthy", rawUnhealthy,
+				"effectiveHealthy", effectiveHealthy,
+				"effectiveUnhealthy", effectiveUnhealthy,
 				"instances", len(health),
 			)
 		}
@@ -321,8 +328,10 @@ func (s *Scheduler) runMonitorJob(ctx context.Context, key types.NamespacedName)
 	log.V(1).Info("monitor completed",
 		"duration", time.Since(startedAt).String(),
 		"error", truncateLogValue(monitorErr),
-		"healthy", countHealthy(health),
-		"unhealthy", unhealthy,
+		"rawHealthy", rawHealthy,
+		"rawUnhealthy", rawUnhealthy,
+		"effectiveHealthy", effectiveHealthy,
+		"effectiveUnhealthy", effectiveUnhealthy,
 		"instances", len(health),
 	)
 	s.enqueueReconcile(ctx, key)
