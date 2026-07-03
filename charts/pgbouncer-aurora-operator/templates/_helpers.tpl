@@ -56,3 +56,18 @@ ServiceAccount name.
 {{- default "default" .Values.serviceAccount.name -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+Namespace watched by this operator.
+*/}}
+{{- define "pgbouncer-aurora-operator.watchNamespace" -}}
+{{- default .Release.Namespace .Values.watch.namespace -}}
+{{- end -}}
+
+{{/*
+Leader election Lease name. Defaults to the release-scoped fullname so multiple
+operator releases in the same namespace do not share one Lease.
+*/}}
+{{- define "pgbouncer-aurora-operator.leaderElectionId" -}}
+{{- default (include "pgbouncer-aurora-operator.fullname" .) .Values.leaderElectionId | trunc 63 | trimSuffix "-" -}}
+{{- end -}}

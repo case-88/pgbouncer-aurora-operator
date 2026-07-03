@@ -38,6 +38,7 @@ spec:
             {{- if .Values.controller.leaderElect }}
             - --leader-elect
             {{- end }}
+            - --leader-election-id=$(LEADER_ELECTION_ID)
             - --aws-region={{ .Values.aws.region }}
             - --watch-namespace=$(WATCH_NAMESPACE)
             - --watch-names=$(WATCH_NAMES)
@@ -57,12 +58,11 @@ spec:
             {{- end }}
           env:
             - name: WATCH_NAMESPACE
-              valueFrom:
-                fieldRef:
-                  apiVersion: v1
-                  fieldPath: metadata.namespace
+              value: {{ include "pgbouncer-aurora-operator.watchNamespace" . | quote }}
             - name: WATCH_NAMES
               value: {{ .Values.watch.names | quote }}
+            - name: LEADER_ELECTION_ID
+              value: {{ include "pgbouncer-aurora-operator.leaderElectionId" . | quote }}
             - name: STATUS_REFRESH_MIN_INTERVAL
               value: {{ .Values.status.refreshMinInterval | quote }}
             - name: STATUS_RECENT_WINDOW

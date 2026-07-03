@@ -1,0 +1,13 @@
+PgBouncer Aurora Operator has been rendered.
+
+Watch namespace: {{ include "pgbouncer-aurora-operator.watchNamespace" . }}
+Watch names: {{ .Values.watch.names }}
+Leader election ID: {{ include "pgbouncer-aurora-operator.leaderElectionId" . }}
+
+This chart does not install the PgBouncerAurora CRD or any PgBouncerAurora CR.
+Install the CRD with the pgbouncer-aurora-crds chart before creating CRs.
+
+If you run both a shared operator and dedicated per-CR operators in the same
+namespace, do not leave the shared operator on watch.names="*". The current
+operator has no CR status ownership claim; --watch-names filtering is the
+only duplicate-management guard.

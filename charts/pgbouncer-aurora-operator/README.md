@@ -1,73 +1,77 @@
 # pgbouncer-aurora-operator Helm chart
 
-Helm chart for installing the `pgbouncer-aurora-operator`.
+Helm chart for installing only the namespace-scoped
+`pgbouncer-aurora-operator` runtime.
 
-The chart installs the `PgBouncerAurora` CRD and the operator runtime. It does
-not create `PgBouncerAurora` custom resources or DB credential Secrets. Manage
-those as separate manifests per release/environment.
+This chart does **not** install the `PgBouncerAurora` CRD and does **not**
+create `PgBouncerAurora` custom resources or DB credential Secrets.
 
 ## Scope
 
 The chart installs:
 
-- `PgBouncerAurora` CRD under `crds/`
 - ServiceAccount
 - namespace-scoped Role and RoleBinding
 - operator Deployment
-- metrics Service
-- status NetworkPolicy
+- metrics and `/status` Service
+- status/metrics NetworkPolicy
 
-The chart intentionally does not provide cluster-wide watch mode. The operator
-watches the Helm release namespace through a namespace-scoped Role.
+The chart intentionally keeps RBAC namespaced. Cluster-wide watch mode is not
+supported.
 
 ## Install
 
-Install from the Quay OCI registry:
+Install the CRD first:
 
 ```bash
-helm install pgbouncer-aurora-operator oci://quay.io/case-88/charts/pgbouncer-aurora-operator \
-  --version 0.1.0 --namespace pgbouncer-aurora --create-namespace
+helm install pgbouncer-aurora-crds charts/pgbouncer-aurora-crds
 ```
 
-Then apply environment-specific Secrets and `PgBouncerAurora` CR manifests
-separately.
-
-## Upgrade
+Then install the shared operator:
 
 ```bash
-helm upgrade pgbouncer-aurora-operator oci://quay.io/case-88/charts/pgbouncer-aurora-operator \
-  --version 0.1.0 --namespace pgbouncer-aurora
+helm install pgbouncer-aurora-operator charts/pgbouncer-aurora-operator \
+  --namespace pgbouncer-aurora --create-namespace
 ```
 
-Reference: if you use Helm 3.17.0 or later, use `--take-ownership` to take
-ownership of CRDs that were previously installed through a chart `crds/`
-directory:
+## Watch Scope
 
-```bash
-helm upgrade pgbouncer-aurora-operator oci://quay.io/case-88/charts/pgbouncer-aurora-operator \
-  --version 0.1.0 --namespace pgbouncer-aurora --take-ownership
+By default, the operator watches every `PgBouncerAurora` CR in the release
+namespace:
+
+```yaml
+watch:
+  namespace: "" # defaults to .Release.Namespace
+  names: "*"
 ```
 
-For local development, replace the OCI reference with
-`charts/pgbouncer-aurora-operator`.
+For mixed shared/dedicated deployments, set `watch.names` to an explicit
+comma-separated include list. The current operator does not have a CR status
+ownership claim; `--watch-names` filtering is the only duplicate-management
+guard between different operator Deployments.
 
-## Publish
+## Leader Election
 
-Package and push the chart to Quay OCI:
+The operator binary default remains the stable built-in lease ID, but this
+chart injects a release-scoped `--leader-election-id` by default:
 
-```bash
-helm package charts/pgbouncer-aurora-operator --destination dist/charts
-helm push dist/charts/pgbouncer-aurora-operator-0.1.0.tgz oci://quay.io/case-88/charts
+```yaml
+leaderElectionId: "" # defaults to the chart fullname
 ```
+
+This prevents lease collisions when multiple operator releases run in the same
+namespace.
 
 ## Values
 
 | Value | Default | Description |
 |---|---|---|
 | `image.repository` | `quay.io/case-88/pgbouncer-aurora-operator` | Operator image repository. |
-| `image.tag` | `v0.1.0` | Operator image tag. |
+| `image.tag` | `""` | Operator image tag. Empty uses Chart.yaml `appVersion`. |
+| `leaderElectionId` | `""` | Lease name for leader election. Empty uses the chart fullname. |
 | `serviceAccount.annotations` | `{}` | ServiceAccount annotations, for example IRSA. |
-| `watch.names` | `"*"` | `*` or comma-separated `PgBouncerAurora` names to watch in the release namespace. |
+| `watch.namespace` | `""` | Namespace to watch. Empty uses the release namespace. |
+| `watch.names` | `"*"` | `*` or comma-separated `PgBouncerAurora` names to watch. |
 | `aws.region` | `ap-northeast-2` | AWS region for RDS metadata lookup. |
 | `aws.apiQPS` | `1` | Defensive AWS API limiter QPS. |
 | `aws.apiBurst` | `1` | Defensive AWS API limiter burst. |
@@ -78,6 +82,8 @@ helm push dist/charts/pgbouncer-aurora-operator-0.1.0.tgz oci://quay.io/case-88/
 | `controller.k8sApiTimeout` | `10s` | Timeout for short-lived Kubernetes API requests. |
 | `status.refreshMinInterval` | `5s` | Minimum `/status` snapshot refresh interval. |
 | `status.recentWindow` | `1m` | Recent-change highlight window for `/status`. |
+| `metrics.service.enabled` | `true` | Create the metrics and `/status` Service. |
+| `networkPolicy.enabled` | `true` | Create the namespace-local NetworkPolicy. |
 | `extraArgs` | `[]` | Additional manager args. |
 | `extraEnv` | `[]` | Additional manager env entries. |
 | `extraVolumeMounts` | `[]` | Additional manager container volume mounts. |
@@ -87,12 +93,6 @@ helm push dist/charts/pgbouncer-aurora-operator-0.1.0.tgz oci://quay.io/case-88/
 
 ```bash
 helm lint charts/pgbouncer-aurora-operator
-helm template pgbouncer-aurora-operator charts/pgbouncer-aurora-operator
 helm template pgbouncer-aurora-operator charts/pgbouncer-aurora-operator \
-  --namespace pgbouncer-aurora \
-  | kubectl apply --dry-run=client --validate=false -f -
-helm install pgbouncer-aurora-operator charts/pgbouncer-aurora-operator \
-  --namespace pgbouncer-aurora \
-  --create-namespace \
-  --dry-run=server
+  --namespace pgbouncer-aurora
 ```
