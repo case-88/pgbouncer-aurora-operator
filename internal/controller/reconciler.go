@@ -2293,9 +2293,11 @@ func conditionsFor(resource *v1alpha1.PgBouncerAurora, previous []metav1.Conditi
 	}
 	frozenStatus := metav1.ConditionFalse
 	frozenReason := "NotFrozen"
+	frozenMessage := ""
 	if plan.Frozen {
 		frozenStatus = metav1.ConditionTrue
 		frozenReason = "Frozen"
+		frozenMessage = strings.Join(plan.Reasons, "; ")
 	}
 	backendHealthyStatus, backendHealthyReason, backendHealthyMessage := backendHealthyCondition(plan)
 	writerReadyStatus, writerReadyReason, writerReadyMessage := roleReadyCondition(resource, plan, v1alpha1.RoleWriter)
@@ -2339,7 +2341,7 @@ func conditionsFor(resource *v1alpha1.PgBouncerAurora, previous []metav1.Conditi
 		conditionWithTransition(previous, "DiscoveryTrusted", discoveryStatus, discoveryReason, discovery.Reason, now),
 		conditionWithTransition(previous, "MonitorSucceeded", monitorStatus, monitorReason, monitorErr, now),
 		conditionWithTransition(previous, "Reconciled", reconcileStatus, reconcileReason, "", now),
-		conditionWithTransition(previous, "Frozen", frozenStatus, frozenReason, strings.Join(plan.Reasons, "; "), now),
+		conditionWithTransition(previous, "Frozen", frozenStatus, frozenReason, frozenMessage, now),
 		conditionWithTransition(previous, "BackendHealthy", backendHealthyStatus, backendHealthyReason, backendHealthyMessage, now),
 		conditionWithTransition(previous, "WriterReady", writerReadyStatus, writerReadyReason, writerReadyMessage, now),
 		conditionWithTransition(previous, "ReaderReady", readerReadyStatus, readerReadyReason, readerReadyMessage, now),
