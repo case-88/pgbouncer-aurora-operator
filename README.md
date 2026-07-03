@@ -27,7 +27,6 @@
 - [Zone-aware placement](#zone-aware-placement)
 - [Writer and Reader Service membership convergence performance](#writer-and-reader-service-membership-convergence-performance)
 - [Reader Service load balancing](#reader-service-load-balancing)
-- [Resource label management](#resource-label-management)
 - [Development](#development)
 - [Contributing](#contributing)
 - [License](#license)
@@ -118,15 +117,12 @@ This operator's job is to detect topology and update connection paths. Its respo
 
 ### Not a high-availability (HA) proxy
 
-PgBouncer is a lightweight, high-performance **connection pooler**, not an HA proxy, and this operator does not change that nature. The HA scope this operator covers is keeping the pooling layer pointed at the instances with the correct roles and cleaning up stale Writer-path connections when the Writer changes.
+PgBouncer is a lightweight, high-performance **connection pooler**, not an HA proxy that preserves connections without interruption. This operator does not change PgBouncer's role. Instead, it detects Aurora role changes quickly and updates Service membership so applications can keep using fixed Writer/Reader Service addresses.
 
-- **The nature of Aurora failover**: at promotion, connections to the old Writer are dropped, and any in-flight transactions at that moment fail 100%. This is inherent to Aurora failover regardless of what proxy sits in front.
-- **Writer change cleanup is automatic**: when the Writer changes, the old and new Writer instance Deployments roll through their Pod template role labels. This drops stale app→PgBouncer and PgBouncer→Aurora connections and forces the application/pool to reconnect through the current Writer path. Driver role checks such as `targetServerType` and `target_session_attrs` select a suitable host when a new connection is opened; they do not continuously monitor the role of an already-open connection.
-- **Restart scope**: Writer changes roll only the old/new Writer instance Deployments. To intentionally restart every managed PgBouncer Deployment for a CR, use `kubectl rollout restart deploy -n <namespace> -l pgbouncer-aurora.io/cluster=<cr-name>,pgbouncer-aurora.io/managed-by=pgbouncer-aurora-operator`. Per-instance Deployments use `RollingUpdate(maxUnavailable=0, maxSurge=1)`, so **running with `replicas: 2` or more makes this a rolling restart that avoids taking all PgBouncer replicas for that instance down at once**. With `replicas: 1`, the instance has a brief interruption during the restart. Therefore **`replicas: 2` or more is recommended in production**.
-- **Two-member cluster limit**: in a two-instance Aurora cluster, the Reader path availability is affected by both the new Writer promotion restart and the old Writer demotion restart. The operator reduces DNS endpoint lag and its own membership convergence delay, but it cannot remove the Aurora restart window itself. Use at least three instances when read-side continuity is a hard requirement.
-- **Reader fallback contract**: with `readerEmptyFallback.enabled=true`, the Reader Service can temporarily include the Writer when no Reader has been confirmed by a fresh probe. This keeps a live path, but a read connection can land on a Writer during that window. With `readerEmptyFallback.enabled=false`, the operator does not add the Writer, so strict read-only clients can use the Reader Service at the cost of connection failures while no confirmed Reader exists.
-- **Reader role label behavior**: Pod template role labels are treated as topology declarations. A Pod whose instance is declared as Reader keeps its `member-reader` label even while the backend is restarting or not yet confirmed. During that window the Reader Service can include a dead Reader member and, when fallback is enabled, the fallback Writer member. Applications must still retry and reconnect.
-- **Aurora Reader endpoint comparison**: in local failover measurements, Aurora's own Reader endpoint also continued to point at the promoted Writer for tens of seconds after Writer endpoint completion. The operator's Reader fallback is the same kind of temporary Writer-backed read path, but it is observable through `ReaderFallback` and `serviceSummary.reader.fallbackFromWriter`, and it is removed by state once a real Reader is confirmed instead of by a fixed DNS propagation delay.
+- **Aurora failover behavior**: when the Writer changes, existing Writer connections can be dropped. Any in-flight transaction on that connection can fail, and no proxy layer can completely remove that behavior.
+- **Writer change cleanup**: during Aurora failover, the PgBouncer Deployments for the old and new Writer instances are restarted. This drops stale app→PgBouncer and PgBouncer→Aurora server connections and nudges the application/pool to reconnect through the new Writer path.
+- **PgBouncer pod redundancy**: use at least two PgBouncer replicas per Aurora instance. With graceful/rolling restarts, this keeps PgBouncer Pods available while old connections are drained and replaced.
+- **Reader fallback for availability**: when no Reader is available, `readerEmptyFallback` can temporarily include the Writer in the Reader Service. If the application uses role checks, set Reader connections to `targetServerType=preferSecondary` or `targetServerType=any`. This is especially useful for two-member Aurora clusters.
 
 If you need strong zero-downtime HA at the level of preserving connections, consider a layer designed for that purpose, such as Pgpool-II or PgCat.
 
@@ -136,21 +132,6 @@ Detecting disconnects, reconnecting, retrying, and deciding which role (Writer/R
 
 This operator only updates Kubernetes Services and PgBouncer workloads when Aurora topology changes; it does not move already-established app→PgBouncer TCP connections to a different Pod. Existing connections keep using the current PgBouncer process until the application or PgBouncer closes them, or until the Writer-change rolling restart drains/terminates the old Pod. Cleanup timing depends on PgBouncer shutdown behavior and `spec.pgbouncer.terminationGracePeriodSeconds` (30s by default).
 
-### Reader fallback application contract
-
-`readerEmptyFallback` is a contract between the operator and the application:
-
-| Mode | Behavior | Application requirement |
-|---|---|---|
-| `enabled: true` (default, availability first) | If no Reader is confirmed by a fresh monitor probe, the Reader Service also includes the Writer. Existing declared Reader Pods can remain in the Service even while their backend is restarting. | Read-side clients must tolerate landing on a Writer during the fallback window. Use `target_session_attrs=any` or `prefer-standby` for libpq-style clients, `targetServerType=any` or `preferSecondary` for pgjdbc, and `Target Session Attributes=any` or `prefer-standby` for Npgsql. Drivers without target-role support, such as Go `lib/pq` and pure-JS `node-postgres`, effectively behave as `any`. |
-| `enabled: false` (read-only purity first) | The operator never adds the Writer to the Reader Service. Reader Service members are declared Reader-role instances only. | Strict read-only settings such as libpq `read-only` or pgjdbc `secondary` are appropriate, but applications must retry through the window where no confirmed Reader is available or the only Reader member is still restarting. |
-
-Do not use strict read-only/secondary target settings against the Reader Service while fallback is enabled. They reject the temporary Writer member and can turn the fallback window into repeated connection failures until the demoted instance returns as a Reader.
-
-`prefer-*` settings are evaluated when a connection is opened. A connection made to the fallback Writer does not move automatically after a real Reader returns; use pool max lifetime / connection recycling so those temporary connections drain within a bounded time.
-
-So the application must configure connection lifetime, connection validation, and reconnection behavior. The goal is to avoid keeping stale topology, already-closed server sessions, or wrong-role connections in the pool for too long.
-
 ### Recommended application settings
 
 > The values below are conservative starting examples. Real values depend on the driver, pool framework, workload, and DB/PgBouncer timeout policies. Tune them from production observations.
@@ -159,12 +140,12 @@ So the application must configure connection lifetime, connection validation, an
 |---|---|
 | Connection validation / keepalive | Prefer the validation, keepalive, or ping features built into your driver/pool framework. If you split Writer/Reader connections, also consider role checks such as `targetServerType`. |
 | Periodic idle connection check | Periodically validate idle pooled connections so connections already closed by the DB server or network are detected and handled before application code receives them. |
-| Connection/login timeout | Keep login or connection timeouts short so temporary database delays fail fast and the application can recover quickly (for example, 2-3 seconds). |
 | Maximum connection lifetime | Use a finite pool connection lifetime (for example, around 15 minutes). Close and reopen connections after they return to the pool. |
 | Idle timeout | Keep the pool/client idle timeout shorter than server-side idle cleanup such as `idle_session_timeout` (for example, 10-15 minutes). |
 | Reconnect/retry | Enable short backoff retries on connection-acquisition failures. Enable automatic transaction retries only when the operation is safe and idempotent. |
 | Pool size | Keep the number of backend connections fixed and finite. `number of application instances × pool size` should stay comfortably below the `max_connections` equivalent limit of the DB/PgBouncer. |
 | DNS cache TTL | Avoid infinite DNS caching and use a short TTL (for example, no later than about 30 seconds). |
+| Connection/login timeout | Keep login or connection timeouts short so temporary database delays fail fast and the application can recover quickly (for example, 2-3 seconds). |
 
 ### Application connection guide
 
@@ -176,7 +157,7 @@ There are three ways for an application to point at the Services the operator cr
 postgresql://example-pg-writer.<namespace>.svc.cluster.local:6432,example-pg-reader.<namespace>.svc.cluster.local:6432/db?targetServerType=primary
 ```
 
-- The driver takes these two Services as a host-list and picks the target directly by role according to `targetServerType` when opening a new connection — `primary` attaches to the Writer, `secondary`/`preferSecondary` attaches to the Reader. The example above is a write connection (`primary`); a read connection uses the same host-list with `secondary`. Existing connections are not continuously role-checked by the driver, so failover recovery still depends on the application/pool discarding broken or wrong-role connections and opening new ones.
+- The driver takes these two Services as a host-list and chooses a Service that matches the requested role when opening a new connection. Write connections use `primary`. For read connections, use `preferSecondary`/`any` when `readerEmptyFallback.enabled=true`, or `secondary`/`read-only` when it is `false`.
 - The Service names (`<cr-name>-writer`, `<cr-name>-reader`) are fixed and the operator updates membership, so Aurora scale/topology changes are reflected automatically.
 
 **Method 2 — split read/write connections to the Reader/Writer Service respectively (simplest)**
@@ -196,7 +177,7 @@ postgresql://example-pg-reader.<namespace>.svc.cluster.local:6432/db
 **Method 3 — individual instance Services as a host-list**
 
 ```text
-postgresql://example-pg-reader-1.<namespace>.svc.cluster.local:6432,example-pg-reader-2.<namespace>.svc.cluster.local:6432/db?targetServerType=primary
+postgresql://example-pg-instance-1.<namespace>.svc.cluster.local:6432,example-pg-instance-2.<namespace>.svc.cluster.local:6432/db?targetServerType=primary
 ```
 
 - Listing per-instance Services (`<cr-name>-<dbInstanceIdentifier>`) directly makes the driver iterate over instances to find a valid connection (the same pattern as the AWS docs' "individual DB instance nodes").
@@ -276,15 +257,19 @@ The Helm packaging is split into three charts:
 Install the CRD chart first:
 
 ```bash
-helm install pgbouncer-aurora-crds oci://quay.io/case-88/charts/pgbouncer-aurora-crds \
-  --version 0.1.1 --namespace pgbouncer-aurora --create-namespace
+NAMESPACE=pgbouncer-aurora
+HELM_CHART_REPO=oci://quay.io/case-88/charts
+HELM_CHART_VERSION=0.1.1
+
+helm upgrade --install pgbouncer-aurora-crds ${HELM_CHART_REPO}/pgbouncer-aurora-crds \
+  --version ${HELM_CHART_VERSION} --namespace ${NAMESPACE} --create-namespace
 ```
 
 Then install one shared operator for the namespace:
 
 ```bash
-helm install pgbouncer-aurora-operator oci://quay.io/case-88/charts/pgbouncer-aurora-operator \
-  --version 0.1.1 --namespace pgbouncer-aurora --create-namespace
+helm upgrade --install pgbouncer-aurora-operator ${HELM_CHART_REPO}/pgbouncer-aurora-operator \
+  --version ${HELM_CHART_VERSION} --namespace ${NAMESPACE} --create-namespace
 ```
 
 The default topology is shared mode:
@@ -304,11 +289,11 @@ intended management boundary.
 Helm upgrade:
 
 ```bash
-helm upgrade pgbouncer-aurora-crds oci://quay.io/case-88/charts/pgbouncer-aurora-crds \
-  --version 0.1.1 --namespace pgbouncer-aurora
+helm upgrade pgbouncer-aurora-crds ${HELM_CHART_REPO}/pgbouncer-aurora-crds \
+  --version ${HELM_CHART_VERSION} --namespace ${NAMESPACE}
 
-helm upgrade pgbouncer-aurora-operator oci://quay.io/case-88/charts/pgbouncer-aurora-operator \
-  --version 0.1.1 --namespace pgbouncer-aurora
+helm upgrade pgbouncer-aurora-operator ${HELM_CHART_REPO}/pgbouncer-aurora-operator \
+  --version ${HELM_CHART_VERSION} --namespace ${NAMESPACE}
 ```
 
 The CRD chart sets `helm.sh/resource-policy: keep` by default. Keep this default
@@ -318,8 +303,8 @@ unless you deliberately want `helm uninstall` to delete the CRD and all
 Reference: with Helm `3.17.0` or later, use `--take-ownership` only if you need to take ownership of a CRD that was previously installed through a chart `crds/` directory.
 
 ```bash
-helm upgrade pgbouncer-aurora-crds oci://quay.io/case-88/charts/pgbouncer-aurora-crds \
-  --version 0.1.1 --namespace pgbouncer-aurora --take-ownership
+helm upgrade pgbouncer-aurora-crds ${HELM_CHART_REPO}/pgbouncer-aurora-crds \
+  --version ${HELM_CHART_VERSION} --namespace ${NAMESPACE} --take-ownership
 ```
 
 ### 2. Configure credentials and a PgBouncerAurora resource
@@ -351,11 +336,40 @@ Helm instance chart path:
 # operatorAuth.create/userlist.create and externalSecret.enabled modes.
 kubectl -n ${NAMESPACE} apply -f /tmp/pgbouncer-aurora-secrets.yaml
 
-helm install example-pg oci://quay.io/case-88/charts/pgbouncer-aurora \
-  --version 0.1.1 --namespace ${NAMESPACE} \
+helm upgrade --install example-pg ${HELM_CHART_REPO}/pgbouncer-aurora \
+  --version ${HELM_CHART_VERSION} --namespace ${NAMESPACE} \
   --set discovery.clusterName=example-pg \
   --set discovery.domainName=xxxx.ap-northeast-2.rds.amazonaws.com \
   --set pgbouncer.image=<your-registry>/pgbouncer:1.25.2
+```
+
+ExternalSecret mode is also supported. In that case the chart renders
+`ExternalSecret` resources and does not require pre-created Kubernetes Secrets:
+
+```bash
+helm upgrade --install example-pg ${HELM_CHART_REPO}/pgbouncer-aurora \
+  --version ${HELM_CHART_VERSION} --namespace ${NAMESPACE} \
+  --set skipCRDCheck=true \
+  --set discovery.clusterName=example-pg \
+  --set discovery.domainName=xxxx.ap-northeast-2.rds.amazonaws.com \
+  --set pgbouncer.image=<your-registry>/pgbouncer:1.25.2 \
+  --set operatorAuth.existingSecretName= \
+  --set operatorAuth.name=pgbouncer-operator-db-auth \
+  --set operatorAuth.externalSecret.enabled=true \
+  --set operatorAuth.externalSecret.apiVersion=external-secrets.io/v1 \
+  --set operatorAuth.externalSecret.secretStoreRef.kind=ClusterSecretStore \
+  --set operatorAuth.externalSecret.secretStoreRef.name=aws-cluster-secret-store \
+  --set operatorAuth.externalSecret.remoteRefs.username.key=dev-eks/db/pgba \
+  --set operatorAuth.externalSecret.remoteRefs.username.property=username \
+  --set operatorAuth.externalSecret.remoteRefs.password.key=dev-eks/db/pgba \
+  --set operatorAuth.externalSecret.remoteRefs.password.property=password \
+  --set userlist.existingSecretName= \
+  --set userlist.name=pgbouncer-userlist \
+  --set userlist.externalSecret.enabled=true \
+  --set userlist.externalSecret.apiVersion=external-secrets.io/v1 \
+  --set userlist.externalSecret.secretStoreRef.kind=ClusterSecretStore \
+  --set userlist.externalSecret.secretStoreRef.name=aws-cluster-secret-store \
+  --set userlist.externalSecret.remoteRefs.userlist.key=dev-eks/db/pgba/pg-poc
 ```
 
 See [Configuration](#configuration) for every Secret key and CR field.
@@ -715,9 +729,11 @@ If an Aurora instance and the PgBouncer Pod that serves it are in different AZs,
 
 ## Writer and Reader Service membership convergence performance
 
+### Failover recovery performance
+
 This operator's performance metric is "how fast an Aurora role/topology change is reflected into Writer/Reader Service membership." Overall failover performance cannot be described by a single number — role/topology change, Service membership update, and application query recovery are different stages.
 
-This operator focuses on making the Service membership update stage explicit and fast:
+This operator focuses on converging the connection path quickly through SQL discovery and Kubernetes Service membership, without waiting for Aurora endpoint DNS propagation:
 
 ```text
 Aurora Writer/Reader role change
@@ -728,13 +744,38 @@ Aurora Writer/Reader role change
 → Application reconnect / pool recycle
 ```
 
-> These numbers are the **convergence speed** of Service membership, not a zero-downtime guarantee for already-established connections or in-flight transactions. Connection/transaction recovery is the application responsibility described in the [Limitations and operating assumptions](#limitations-and-operating-assumptions) section above.
+> These numbers do not mean already-established connections or in-flight transactions are preserved without interruption. Detecting disconnects, reconnecting, and discarding wrong-role connections are the application responsibilities described in [Limitations and operating assumptions](#limitations-and-operating-assumptions).
 
-In 20 two-instance Aurora failover runs, the observed sequence was: new Writer restart starts, old Writer restart starts, the Writer endpoint changes around the `Completed failover` event, the old Writer finishes restart, and the Reader endpoint changes last. The Reader endpoint changed at t0+43~62s and pointed at the new Writer during that lag. This is why the operator treats SQL discovery (`aurora_replica_status()`) as the topology source of truth and does not use Aurora Writer/Reader endpoint DNS membership as topology truth.
+In repeated two-instance Aurora failover tests, the observed sequence was: new Writer restart starts, old Writer restart starts, the Writer endpoint changes around the `Completed failover` event, the old Writer finishes restart, and the Reader endpoint changes last. The Reader endpoint changed much later than the Writer endpoint and could point at the new Writer during that lag. This is why the operator treats SQL discovery (`aurora_replica_status()`) as the topology source of truth and does not use Aurora Writer/Reader endpoint DNS membership as topology truth.
 
-In testing, the operator-managed Kubernetes Service generally converged faster, on a fresh-connection basis (each measurement opens a new connection instead of reusing an existing pooled connection), than waiting directly on the Aurora cluster endpoint, while an NLB-backed Service added target propagation time. This is expected — the internal Service path is updated via Kubernetes EndpointSlice, whereas an external NLB also depends on target health-check and deregistration behavior.
+The table below shows app-like driver client recovery times measured with Aurora PostgreSQL 17.4, a **2-member cluster (1 Writer, 1 Reader)**, two PgBouncer replicas per instance, and **`readerEmptyFallback.enabled=true`**. Most clients used the Writer/Reader Kubernetes Services as a host-list, with `primary` for Writer connections and `preferSecondary` for Reader connections. Connection timeout was 3 seconds, query timeout was 5 seconds, and failed connections were discarded and retried every 1 second.
 
-For the NLB-backed measurements, the Writer/Reader Services were tuned with annotations that minimize NLB target deregistration and propagation latency — a short deregistration delay with connection termination on deregister, plus cross-zone balancing:
+Values are averages. Writer recovery is measured by role-match recovery; Reader recovery is measured by connection availability. Driver/library versions are from the test image.
+
+> [!NOTE]
+> These values are reference numbers from the test clients and driver settings used here. Real application recovery time depends on connection pool behavior, timeout settings, validation queries, maximum connection lifetime, retry policy, and workload shape.
+
+| Client | Driver/library version | Writer recovery time | Reader recovery time | Connection handling in test |
+|---|---|---:|---:|---|
+| `c-libpq` | libpq `15.18` | `15.4s` | `5.8s` | host-list + libpq `target_session_attrs` |
+| `go-libpq` | `github.com/lib/pq v1.12.3` | `14.0s` | `5.0s` | host-list + libpq-style `target_session_attrs` |
+| `go-pgx` | `github.com/jackc/pgx/v5 v5.5.5` | `11.0s` | `3.6s` | host-list + pgx `target_session_attrs` + app-level validation |
+| `java-pgjdbc` | pgjdbc `42.7.7` | `17.2s` | `2.1s` | host-list + pgjdbc `targetServerType` |
+| `node-pg` | `pg 8.22.0` | `13.0s` | `2.0s` | split datasources + app-level validation |
+| `node-pg-native` | `pg-native 3.8.0` | `14.8s` | `4.8s` | host-list + libpq `target_session_attrs` |
+| `php-pgsql` | PHP `8.2.31` + `pdo_pgsql`/`pgsql` | `16.6s` | `4.8s` | host-list + libpq `target_session_attrs` |
+| `python-asyncpg` | `asyncpg 0.31.0` | `14.2s` | `5.2s` | host-list + `target_session_attrs` |
+| `python-psycopg3` | `psycopg 3.3.4` | `16.8s` | `4.8s` | host-list + libpq `target_session_attrs` |
+| `ruby-pg` | `pg 1.6.3` | `16.2s` | `6.0s` | host-list + libpq `target_session_attrs` |
+| `rust-tokio-postgres` | `tokio-postgres 0.7.18` | `12.0s` | `4.2s` | split datasources + `any` + app-level validation |
+
+The Reader recovery times above use `readerEmptyFallback.enabled=true` together with `preferSecondary`/`any` Reader targets. If you use strict `secondary`/`read-only`, see the `spec.topologyPolicy.readerEmptyFallback.enabled=false` behavior in the configuration section.
+
+With a 3-member Aurora cluster, internal tests showed Reader recovery time converging to 0 seconds because an extra Reader instance not involved in the failover remained available to accept connections.
+
+### External exposure reference measurements
+
+When exposing the Services outside the cluster, you can create NLBs through AWS Load Balancer Controller. That path has target deregistration, health-check, and propagation latency, so Aurora topology changes can take 10-20+ seconds longer than the in-cluster Kubernetes Service path. To reduce that overhead, use a short deregistration delay, connection termination on deregistration, cross-zone balancing, and fast TCP health checks:
 
 ```yaml
 # spec.services.writer / spec.services.reader
@@ -743,60 +784,53 @@ annotations:
   service.beta.kubernetes.io/aws-load-balancer-type: external
   service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
   service.beta.kubernetes.io/aws-load-balancer-scheme: internal
+  service.beta.kubernetes.io/aws-load-balancer-healthcheck-protocol: TCP
+  service.beta.kubernetes.io/aws-load-balancer-healthcheck-port: traffic-port
+  service.beta.kubernetes.io/aws-load-balancer-healthcheck-healthy-threshold: "2"
+  service.beta.kubernetes.io/aws-load-balancer-healthcheck-unhealthy-threshold: "2"
+  service.beta.kubernetes.io/aws-load-balancer-healthcheck-timeout: "3"
+  service.beta.kubernetes.io/aws-load-balancer-healthcheck-interval: "5"
   service.beta.kubernetes.io/aws-load-balancer-target-group-attributes: deregistration_delay.timeout_seconds=10,deregistration_delay.connection_termination.enabled=true,load_balancing.cross_zone.enabled=true
   service.beta.kubernetes.io/aws-load-balancer-attributes: load_balancing.cross_zone.enabled=true
 ```
 
-In production, measure at least the following three paths separately. The internal reference values below are from 20 failover test runs:
-
-| Path | What it tells you | Internal reference |
-|---|---|---|
-| Aurora direct | Baseline Aurora endpoint behavior. | Writer 24\~59s / Reader 0\~65s |
-| Kubernetes Service | In-cluster operator/EndpointSlice convergence. | Writer 16\~40s / Reader 0\~6s |
-| NLB | External LoadBalancer propagation and target health behavior. | Writer 25\~69s / Reader 0\~4s |
-
-Fresh-connection tests alone are not enough for application-perspective recovery. Applications using long-lived pools must be tested with an app-like reconnection flow: an existing connection fails or returns the wrong role → the pool discards it → a new connection is established → a query succeeds on the expected Writer/Reader role.
-
-In the persistent-connection test, recovery stayed close to fresh-connection behavior when fast timeouts, reconnects, and role check (`targetServerType`) were configured. The important part is that the pool fails fast, detects stale or wrong-role connections, discards them, and opens new ones.
+These are aggressive values intended to speed up NLB target replacement and health-check convergence. In internal repeated tests, they reduced failover recovery time on the external exposure path by more than 50% compared with the default NLB settings. Lower health-check intervals increase target and network probe traffic, so tune them from the actual traffic pattern and target count in production.
 
 ### Topology change cases
 
 Beyond failover, common operational topology-change cases were measured.
 
-| Case | Expected behavior | Observed result | Response time |
-|---|---|---|---|
-| Writer deletion + failover | Remove the old Writer from the Service and switch to the new Writer | The Writer Service switches to the new Writer, and the instance being deleted is also excluded from the Reader Service | Topology event handling and Service membership apply are roughly 100–200ms. Fresh-query recovery is also affected by DB failover/backend reconnect |
-| Reader addition | Create the new Reader resource with Reader role labels. Monitor results decide whether it is confirmed, not whether the declared Reader label exists. | The new Reader can enter the Reader Service as a declared Reader-role member; until a fresh probe confirms it, fallback logic still treats it as unconfirmed. | New Reader discovery follows the `aurora_replica_status()` discovery cycle. Resource apply is roughly \~100–200ms; backend availability still depends on Pod readiness and DB connectivity |
-| Reader deletion | Exclude the deleted Reader from the Reader Service, and clean up per-instance resources per the retention policy | Excluded from the Reader Service immediately once the discovery/missing-count policy is reflected | Excluded right after deletion detection, apply \~80ms |
-| All Readers removed or unconfirmed | With `readerEmptyFallback=true`, temporarily join the Writer so the Reader Service has a live path. With it disabled, keep only declared Reader-role members and let clients retry failures | Once fresh Monitor results show 0 confirmed Readers, the Reader Service temporarily includes the Writer instance when fallback is enabled | Declared Reader-role Pods keep their reader label even before backend confirmation. They can coexist with the fallback Writer, but they do not count as confirmed. Once a real Reader is confirmed ready, the fallback Writer is removed |
+| Case | Service reflection | Response time |
+|---|---|---:|
+| Writer deletion + failover | Switch the Writer Service to the new Writer, and exclude the deleting instance from the Reader Service as well | about 3.1-3.2s |
+| Reader addition | Include the new Reader in the Reader Service. Until confirmed, fallback treats it as an unconfirmed Reader | about 3.1-3.2s |
+| Reader deletion | Exclude the Reader from the Reader Service according to the missing-count policy | about 3.1s |
+| All Readers removed or unconfirmed | With `readerEmptyFallback=true`, temporarily include the Writer in the Reader Service | about 0.1-0.2s |
+
+The response times above include the default 3-second discovery interval. Fallback cases that can be decided immediately from Monitor results are applied in the same reconcile without waiting for the discovery interval.
 
 In these measurements too, the topology decision source is `aurora_replica_status()`, and RDS metadata is an optional layer for AZ/`DbiResourceId` enrichment and debugging. A metadata refresh failure does not make discovery untrusted, and ordinary add/remove proceeds via the discovery/monitor policy rather than RDS instance status.
 
 ## Reader Service load balancing
+
+> This distribution is per connection, not per query. This project's scope is connection distribution across Reader instances; it does not provide per-query load balancing.
 
 The Reader Service delegates connection distribution to the default balancing of the Kubernetes Service (kube-proxy). It is important to understand the characteristics of this distribution.
 
 - **Distribution is random, not round-robin.** kube-proxy's default iptables mode picks a backend probabilistically at each connection-establishment time (statistic mode random). So the unit of distribution is the connection, and once established a connection is pinned to that Reader instance until it closes.
 - **Small samples can skew.** Random distribution is independent trials, so with few connections (within a few multiples of the instance count) load can skew onto a particular Reader. In a long-lived connection pool, this initial distribution tends to persist.
 - **In real production, however, it usually distributes evenly.** Applications typically run pools of dozens of connections per instance, with dozens to hundreds of such instances running at once. Since the total connection count comfortably exceeds the Reader instance count, random distribution statistically converges to uniform.
-- **For stricter distribution, consider IPVS mode.** Switching kube-proxy to IPVS mode lets you use the `rr` (round-robin) or `lc` (least-connection) scheduler for more even distribution even in low-connection ranges.
+- **Advanced networking data paths can be considered.** The default kube-proxy setup is usually sufficient at operating scale. If you need stricter distribution or higher Service processing performance, consider IPVS schedulers such as `rr` (round-robin) or `lc` (least-connection), nftables-based kube-proxy, or a Cilium eBPF kube-proxy replacement.
 
-> This distribution is per connection, not per query. This project's scope is connection distribution across Reader instances; it does not provide per-query load balancing.
+In repeated tests with three Readers and a simulated connection pool, distribution became even quickly as the connection count increased. The large scenario models 100 application processes, each opening 10 connections.
 
-## Resource label management
+| Scenario | Application processes | Pool size | Total connections | Reader distribution | Balance skew |
+|---|---:|---:|---:|---|---:|
+| small | 2 | 10 | 20 | 31.0% / 35.0% / 34.0% | 2.18x |
+| medium | 10 | 10 | 100 | 35.4% / 34.6% / 30.0% | 1.28x |
+| large | 100 | 10 | 1,000 | 33.4% / 32.9% / 33.7% | 1.12x |
 
-Generated PgBouncer resources carry both project-specific labels and the recommended Kubernetes app labels:
-
-| Label | Value |
-|---|---|
-| `pgbouncer-aurora.io/managed-by` | `pgbouncer-aurora-operator` |
-| `pgbouncer-aurora.io/cluster` | Safe label value derived from the CR name |
-| `pgbouncer-aurora.io/instance` | Aurora DB instance identifier |
-| `app.kubernetes.io/name` | `pgbouncer-aurora` |
-| `app.kubernetes.io/component` | `pgbouncer` |
-| `app.kubernetes.io/instance` | Safe label value derived from the CR name |
-| `app.kubernetes.io/managed-by` | `pgbouncer-aurora-operator` |
-| `app.kubernetes.io/part-of` | `pgbouncer-aurora` |
+`Reader distribution` and `Balance skew` are averages from repeated tests. `Balance skew` is the ratio between the most-connected Reader and the least-connected Reader in each run. Values closer to `1.00x` indicate more even distribution.
 
 ## Development
 

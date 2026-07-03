@@ -54,9 +54,13 @@ operatorAuth:
       kind: SecretStore
     remoteRefs:
       username:
+        # Remote secret key that contains a structured object with a username
+        # property.
         key: ""
         property: ""
       password:
+        # Remote secret key that contains a structured object with a password
+        # property.
         key: ""
         property: ""
 
@@ -80,6 +84,10 @@ userlist:
       kind: SecretStore
     remoteRefs:
       userlist:
+        # Remote secret key that contains the PgBouncer userlist.txt file
+        # content as the whole secret value. Leave property empty for this raw
+        # file mode. Set property only when the remote secret is a structured
+        # object and the userlist content lives under that property.
         key: ""
         property: ""
 
