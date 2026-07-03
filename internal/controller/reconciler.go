@@ -190,30 +190,31 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			return ctrl.Result{}, err
 		}
 	}
-	unhealthy := countUnhealthy(health)
+	rawHealthy := countHealthy(health)
+	rawUnhealthy := countUnhealthy(health)
 	log.V(1).Info("monitor evaluated",
 		"ran", monitorRan,
 		"cached", cachedHealth,
 		"error", truncateLogValue(monitorErr),
-		"healthy", countHealthy(health),
-		"unhealthy", unhealthy,
+		"healthy", rawHealthy,
+		"unhealthy", rawUnhealthy,
 		"instances", len(health),
 	)
 	if monitorErr != "" {
 		log.Error(logReasonError(monitorErr), "monitor failed",
 			"ran", monitorRan,
 			"cached", cachedHealth,
-			"healthy", countHealthy(health),
-			"unhealthy", unhealthy,
+			"healthy", rawHealthy,
+			"unhealthy", rawUnhealthy,
 			"instances", len(health),
 			"error", truncateLogValue(monitorErr),
 		)
-	} else if unhealthy > 0 {
-		log.Error(fmt.Errorf("%d unhealthy backend(s)", unhealthy), "monitor reported unhealthy backends",
+	} else if rawUnhealthy > 0 && !monitorRan {
+		log.V(1).Info("cached monitor status has unhealthy backends",
 			"ran", monitorRan,
 			"cached", cachedHealth,
-			"healthy", countHealthy(health),
-			"unhealthy", unhealthy,
+			"healthy", rawHealthy,
+			"unhealthy", rawUnhealthy,
 			"instances", len(health),
 		)
 	}
@@ -235,14 +236,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 	applyZoneAwareConflictPolicy(resource, &plan)
 	if monitorRan && monitorErr == "" {
-		if diff := healthDiffForLog(resource.Status.Instances, plan.Instances); len(diff.Changed) > 0 {
-			log.Info("backend health changed",
-				"changed", diff.Changed,
-				"healthy", countHealthy(health),
-				"unhealthy", unhealthy,
-				"instances", len(health),
-			)
-		}
+		logMonitorHealthEvents(log, rawHealthy, rawUnhealthy, plan.Instances, healthDiffForLog(resource.Status.Instances, plan.Instances))
 	}
 
 	shouldApply, applyReason, err := r.shouldApplyPlan(ctx, resource, plan, missingInstances, discoveryRan, monitorRan, now)
@@ -566,6 +560,26 @@ func countUnhealthy(health map[string]domain.HealthStatus) int {
 	count := 0
 	for _, status := range health {
 		if !status.Healthy {
+			count++
+		}
+	}
+	return count
+}
+
+func countPlanHealthy(instances []domain.InstancePlan) int {
+	count := 0
+	for _, instance := range instances {
+		if instance.Healthy {
+			count++
+		}
+	}
+	return count
+}
+
+func countPlanUnhealthy(instances []domain.InstancePlan) int {
+	count := 0
+	for _, instance := range instances {
+		if !instance.Healthy {
 			count++
 		}
 	}
