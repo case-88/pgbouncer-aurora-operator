@@ -85,11 +85,8 @@ userlist:
     remoteRefs:
       userlist:
         # Remote secret key that contains the PgBouncer userlist.txt file
-        # content as the whole secret value. Leave property empty for this raw
-        # file mode. Set property only when the remote secret is a structured
-        # object and the userlist content lives under that property.
+        # content as the whole secret value.
         key: ""
-        property: ""
 
 # Discovery is the source of truth for Aurora topology and role changes.
 discovery:

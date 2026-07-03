@@ -84,12 +84,9 @@ For ExternalSecret remote references:
 - `operatorAuth` usually reads `username` and `password` from properties inside
   a structured remote secret, so set `remoteRefs.username.property` and
   `remoteRefs.password.property`.
-- `userlist` usually reads the PgBouncer `userlist.txt` file content as the
-  entire remote secret value, so set only `remoteRefs.userlist.key` and leave
-  `remoteRefs.userlist.property` empty.
-- Set `userlist.externalSecret.remoteRefs.userlist.property` only when the
-  remote secret is a structured object and the userlist file content is stored
-  under that property.
+- `userlist` reads the PgBouncer `userlist.txt` file content as the entire
+  remote secret value. Set only `userlist.externalSecret.remoteRefs.userlist.key`;
+  `property` is not supported for the userlist ExternalSecret mode.
 
 ## CRD Checks
 

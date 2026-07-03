@@ -36,7 +36,7 @@
             "password": { "type": "string" }
           }
         },
-        "externalSecret": { "$ref": "#/definitions/externalSecret" }
+        "externalSecret": { "$ref": "#/definitions/operatorAuthExternalSecret" }
       }
     },
     "userlist": {
@@ -46,7 +46,7 @@
         "existingSecretName": { "type": "string" },
         "name": { "type": "string" },
         "value": { "type": "string" },
-        "externalSecret": { "$ref": "#/definitions/externalSecret" }
+        "externalSecret": { "$ref": "#/definitions/userlistExternalSecret" }
       }
     },
     "discovery": {
@@ -125,7 +125,7 @@
         "annotations": { "type": "object" }
       }
     },
-    "externalSecret": {
+    "operatorAuthExternalSecret": {
       "type": "object",
       "properties": {
         "enabled": { "type": "boolean" },
@@ -139,6 +139,34 @@
           }
         },
         "remoteRefs": { "type": "object" }
+      }
+    },
+    "userlistExternalSecret": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "apiVersion": { "type": "string" },
+        "refreshInterval": { "type": "string" },
+        "secretStoreRef": {
+          "type": "object",
+          "properties": {
+            "name": { "type": "string" },
+            "kind": { "type": "string" }
+          }
+        },
+        "remoteRefs": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "userlist": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "key": { "type": "string" }
+              }
+            }
+          }
+        }
       }
     }
   }

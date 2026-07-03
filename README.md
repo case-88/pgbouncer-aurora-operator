@@ -372,6 +372,9 @@ helm upgrade --install example-pg ${HELM_CHART_REPO}/pgbouncer-aurora \
   --set userlist.externalSecret.remoteRefs.userlist.key=dev-eks/db/pgba/pg-poc
 ```
 
+For `userlist`, the remote secret value is used as the full `userlist.txt`
+content; `property` is not supported for this mode.
+
 See [Configuration](#configuration) for every Secret key and CR field.
 
 ### 3. Verify
