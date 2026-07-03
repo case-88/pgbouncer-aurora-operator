@@ -542,6 +542,179 @@ func TestPlanCachedHealthCarriesActiveReaderFallback(t *testing.T) {
 	}
 }
 
+func TestPlanCachedHealthCarriesFallbackWhenReaderIsNotReady(t *testing.T) {
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Status.LastAppliedMembership.Reader = []string{"db-new", "db-old"}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName:  "db-new",
+		Role:          v1alpha1.RoleWriter,
+		Healthy:       true,
+		ReadyReplicas: 1,
+	}, {
+		InstanceName:  "db-old",
+		Role:          v1alpha1.RoleReader,
+		Healthy:       true,
+		ReadyReplicas: 0,
+		Reason:        "pod not ready",
+	}}
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		CachedHealth:     true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-new", Role: domain.RoleWriter},
+			{Name: "db-old", Role: domain.RoleReader},
+		},
+	})
+
+	if !sameMembers(out.Membership.Reader, []string{"db-new", "db-old"}) {
+		t.Fatalf("cached health should carry writer fallback while reader is not ready: %#v", out.Membership.Reader)
+	}
+}
+
+func TestPlanCachedHealthCarriesFallbackWhenReaderIsPreserved(t *testing.T) {
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Status.LastAppliedMembership.Reader = []string{"db-new", "db-old"}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName:  "db-new",
+		Role:          v1alpha1.RoleWriter,
+		Healthy:       true,
+		ReadyReplicas: 1,
+	}, {
+		InstanceName:         "db-old",
+		Role:                 v1alpha1.RoleReader,
+		Healthy:              true,
+		ReadyReplicas:        1,
+		ConsecutiveFailures:  1,
+		ConsecutiveSuccesses: 0,
+		Reason:               "different preserved wording is irrelevant",
+	}}
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		CachedHealth:     true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-new", Role: domain.RoleWriter},
+			{Name: "db-old", Role: domain.RoleReader},
+		},
+	})
+
+	if !sameMembers(out.Membership.Reader, []string{"db-new", "db-old"}) {
+		t.Fatalf("cached health should carry writer fallback while reader is preserved: %#v", out.Membership.Reader)
+	}
+}
+
+func TestPlanCachedHealthClearsFallbackWhenReaderIsHealthyAndReady(t *testing.T) {
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Status.LastAppliedMembership.Reader = []string{"db-new", "db-old"}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName:  "db-new",
+		Role:          v1alpha1.RoleWriter,
+		Healthy:       true,
+		ReadyReplicas: 1,
+	}, {
+		InstanceName:  "db-old",
+		Role:          v1alpha1.RoleReader,
+		Healthy:       true,
+		ReadyReplicas: 1,
+		Reason:        "reader recovery fast path",
+	}}
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		CachedHealth:     true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-new", Role: domain.RoleWriter},
+			{Name: "db-old", Role: domain.RoleReader},
+		},
+	})
+
+	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
+		t.Fatalf("cached health should clear carried writer fallback when reader is healthy and ready: %#v", out.Membership.Reader)
+	}
+}
+
+func TestPlanCachedHealthDoesNotRecontaminateAfterFallbackClears(t *testing.T) {
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Status.LastAppliedMembership.Reader = []string{"db-new", "db-old"}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName:  "db-new",
+		Role:          v1alpha1.RoleWriter,
+		Healthy:       true,
+		ReadyReplicas: 1,
+	}, {
+		InstanceName:  "db-old",
+		Role:          v1alpha1.RoleReader,
+		Healthy:       true,
+		ReadyReplicas: 1,
+		Reason:        "reader recovery fast path",
+	}}
+	discovered := []domain.InstanceObservation{
+		{Name: "db-new", Role: domain.RoleWriter},
+		{Name: "db-old", Role: domain.RoleReader},
+	}
+
+	first := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		CachedHealth:     true,
+		Discovered:       discovered,
+	})
+	if !sameMembers(first.Membership.Reader, []string{"db-old"}) {
+		t.Fatalf("first cached plan should clear writer fallback: %#v", first.Membership.Reader)
+	}
+
+	resource.Status.LastAppliedMembership.Reader = cloneStrings(first.Membership.Reader)
+	second := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		CachedHealth:     true,
+		Discovered:       discovered,
+	})
+	if !sameMembers(second.Membership.Reader, []string{"db-old"}) {
+		t.Fatalf("second cached plan should not reintroduce writer fallback: %#v", second.Membership.Reader)
+	}
+}
+
+func TestPlanCachedHealthDisabledOnlyReaderSuppressesFallback(t *testing.T) {
+	disabled := false
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Spec.PgBouncer.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{Name: "db-old", Enabled: &disabled}}
+	resource.Status.LastAppliedMembership.Reader = []string{"db-new", "db-old"}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName:  "db-new",
+		Role:          v1alpha1.RoleWriter,
+		Healthy:       true,
+		ReadyReplicas: 1,
+	}, {
+		InstanceName:  "db-old",
+		Role:          v1alpha1.RoleReader,
+		Healthy:       true,
+		ReadyReplicas: 1,
+		Disabled:      true,
+	}}
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		CachedHealth:     true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-new", Role: domain.RoleWriter},
+			{Name: "db-old", Role: domain.RoleReader},
+		},
+	})
+
+	if !out.ReaderFallbackSuppressed {
+		t.Fatalf("disabled-only reader should suppress fallback: %#v", out)
+	}
+	if len(out.Membership.Reader) != 0 {
+		t.Fatalf("disabled-only reader must not carry writer fallback: %#v", out.Membership.Reader)
+	}
+}
+
 func TestPlanPreservesMissingReaderBeforeRemoveThreshold(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.RecoveryThreshold = 1

@@ -1170,6 +1170,93 @@ func TestReconcileReportsReaderFallback(t *testing.T) {
 	}
 }
 
+func TestReconcileClearsReaderFallbackOnCachedHealthyReader(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	now := metav1.NewTime(time.Now().Truncate(time.Second))
+	resource := sampleResource()
+	resource.Generation = 1
+	resource.Spec.Discovery.Interval = metav1.Duration{Duration: time.Hour}
+	resource.Spec.Monitor.Interval = metav1.Duration{Duration: time.Hour}
+	resource.Status.ObservedGeneration = 1
+	resource.Status.LastAppliedTime = &now
+	resource.Status.LastDiscoveryTime = &now
+	resource.Status.LastMonitorTime = &now
+	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{
+		{InstanceName: "db-new", Endpoint: "db-new.example", Port: 5432, Role: v1alpha1.RoleWriter, AvailabilityZone: "ap-northeast-2a"},
+		{InstanceName: "db-old", Endpoint: "db-old.example", Port: 5432, Role: v1alpha1.RoleReader, AvailabilityZone: "ap-northeast-2c"},
+	}
+	resource.Status.TopologyHash = hashObject(resource.Status.LastKnownTopology.Instances)
+	resource.Status.LastAppliedMembership.Writer = []string{"db-new"}
+	resource.Status.LastAppliedMembership.Reader = []string{"db-new", "db-old"}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName:         "db-new",
+		Endpoint:             "db-new.example",
+		Port:                 5432,
+		Role:                 v1alpha1.RoleWriter,
+		AvailabilityZone:     "ap-northeast-2a",
+		Healthy:              true,
+		ReadyReplicas:        1,
+		DesiredReplicas:      1,
+		ConsecutiveSuccesses: 3,
+		Reason:               "healthy",
+	}, {
+		InstanceName:         "db-old",
+		Endpoint:             "db-old.example",
+		Port:                 5432,
+		Role:                 v1alpha1.RoleReader,
+		AvailabilityZone:     "ap-northeast-2c",
+		Healthy:              true,
+		ReadyReplicas:        1,
+		DesiredReplicas:      1,
+		ConsecutiveSuccesses: 1,
+		Reason:               "reader recovery fast path",
+	}}
+	resource.Status.Conditions = []metav1.Condition{
+		{Type: "DiscoveryTrusted", Status: metav1.ConditionTrue},
+		{Type: "ReaderFallback", Status: metav1.ConditionTrue, Reason: "FallbackFromWriter"},
+		{Type: "Degraded", Status: metav1.ConditionTrue, Reason: "Degraded"},
+	}
+	resource.Status.ServiceSummary.Reader.FallbackFromWriter = true
+	discovery := &countingDiscovery{result: domain.DiscoveryResult{Trusted: true}}
+	monitor := &countingMonitor{health: map[string]domain.HealthStatus{}}
+	newWriterPod := readyManagedPod(resource, "pod-db-new", "db-new")
+	newWriterPod.Labels[render.LabelWriter] = "true"
+	newWriterPod.Labels[render.LabelReader] = "true"
+	oldReaderPod := readyManagedPod(resource, "pod-db-old", "db-old")
+	oldReaderPod.Labels[render.LabelReader] = "true"
+	client := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(resource, newWriterPod, oldReaderPod).
+		Build()
+	reconciler := &PgBouncerAuroraReconciler{Client: client, Scheme: scheme, Discovery: discovery, Monitor: monitor}
+
+	_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}})
+	if err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+	if discovery.calls != 0 || monitor.calls != 0 {
+		t.Fatalf("cached reconcile should not run checks: discovery=%d monitor=%d", discovery.calls, monitor.calls)
+	}
+	updated := &v1alpha1.PgBouncerAurora{}
+	if err := client.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
+		t.Fatalf("get status failed: %v", err)
+	}
+	if len(updated.Status.LastAppliedMembership.Reader) != 1 || updated.Status.LastAppliedMembership.Reader[0] != "db-old" {
+		t.Fatalf("cached reconcile should clear writer fallback membership: %#v", updated.Status.LastAppliedMembership.Reader)
+	}
+	if updated.Status.ServiceSummary.Reader.FallbackFromWriter {
+		t.Fatalf("reader fallback summary should clear: %#v", updated.Status.ServiceSummary.Reader)
+	}
+	if !hasCondition(updated.Status.Conditions, "ReaderFallback", metav1.ConditionFalse) {
+		t.Fatalf("ReaderFallback should transition to false: %#v", updated.Status.Conditions)
+	}
+	if !hasCondition(updated.Status.Conditions, "Degraded", metav1.ConditionFalse) {
+		t.Fatalf("Degraded should transition to false: %#v", updated.Status.Conditions)
+	}
+}
+
 func TestReaderFallbackDoesNotDegradeCluster(t *testing.T) {
 	plan := planner.Output{
 		Instances: []domain.InstancePlan{{
