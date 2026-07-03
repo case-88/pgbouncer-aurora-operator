@@ -2180,12 +2180,43 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 			}
 		}
 		fresh.Status.MembershipHash = hashObject(fresh.Status.LastAppliedMembership)
-		fresh.Status.Conditions = conditionsFor(resource, previousConditions, discovery, plan, monitorErr, now)
+		// The monitor job owns the MonitorSucceeded condition in
+		// schedule-driven mode. A reconcile that did not run the monitor must
+		// not overwrite a recorded failure with monitorErr=="" — carry the
+		// recorded failure into the recomputation so MonitorSucceeded and the
+		// monitor contribution to Degraded stay consistent until the monitor
+		// job itself records a success.
+		effectiveMonitorErr := monitorErr
+		if !monitorRan {
+			if recorded := recordedMonitorError(previousConditions); recorded != "" {
+				effectiveMonitorErr = recorded
+			}
+		}
+		fresh.Status.Conditions = conditionsFor(resource, previousConditions, discovery, plan, effectiveMonitorErr, now)
 		if beforeStatus == hashObject(fresh.Status) {
 			return nil
 		}
 		return r.Status().Update(ctx, fresh)
 	})
+}
+
+// recordedMonitorError returns the failure message recorded by the monitor
+// job in the MonitorSucceeded condition, or "" when the last recorded
+// monitor run succeeded.
+func recordedMonitorError(conditions []metav1.Condition) string {
+	for _, condition := range conditions {
+		if condition.Type != "MonitorSucceeded" {
+			continue
+		}
+		if condition.Status != metav1.ConditionFalse {
+			return ""
+		}
+		if condition.Message != "" {
+			return condition.Message
+		}
+		return condition.Reason
+	}
+	return ""
 }
 
 func hashObject(value any) string {

@@ -1610,6 +1610,51 @@ func TestTrafficDetachedInstancesExcludesReappearedInstance(t *testing.T) {
 	}
 }
 
+func TestScheduledReconcileKeepsMonitorFailedCondition(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	now := metav1.NewTime(time.Now().Truncate(time.Second))
+	resource := detachTestResource(now)
+	resource.Status.Conditions = []metav1.Condition{
+		{Type: "DiscoveryTrusted", Status: metav1.ConditionTrue, Reason: "DiscoveryTrusted"},
+		{Type: "MonitorSucceeded", Status: metav1.ConditionFalse, Reason: "MonitorFailed", Message: "monitor check failed: probe timeout"},
+	}
+	writerPod := readyManagedPod(resource, "pod-db-1", "db-1")
+	writerPod.Labels[render.LabelWriter] = "true"
+	client := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(resource, writerPod).
+		Build()
+	reconciler := &PgBouncerAuroraReconciler{
+		Client:         client,
+		Scheme:         scheme,
+		Discovery:      &countingDiscovery{result: domain.DiscoveryResult{Trusted: true}},
+		Monitor:        &countingMonitor{health: map[string]domain.HealthStatus{}},
+		ScheduleEvents: make(chan event.GenericEvent),
+	}
+
+	_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}})
+	if err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+	updated := &v1alpha1.PgBouncerAurora{}
+	if err := client.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
+		t.Fatalf("get status failed: %v", err)
+	}
+	if !hasCondition(updated.Status.Conditions, "MonitorSucceeded", metav1.ConditionFalse) {
+		t.Fatalf("scheduled reconcile must not overwrite recorded monitor failure: %#v", updated.Status.Conditions)
+	}
+	for _, condition := range updated.Status.Conditions {
+		if condition.Type == "MonitorSucceeded" && condition.Message != "monitor check failed: probe timeout" {
+			t.Fatalf("monitor failure message should be preserved: %#v", condition)
+		}
+	}
+	if !hasCondition(updated.Status.Conditions, "Degraded", metav1.ConditionTrue) {
+		t.Fatalf("Degraded should keep the monitor failure contribution: %#v", updated.Status.Conditions)
+	}
+}
+
 func TestReaderFallbackDoesNotDegradeCluster(t *testing.T) {
 	plan := planner.Output{
 		Instances: []domain.InstancePlan{{
