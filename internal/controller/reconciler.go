@@ -729,14 +729,18 @@ func (r *PgBouncerAuroraReconciler) cachedPlanNeedsApply(ctx context.Context, re
 			return true, "configmap-drifted", nil
 		}
 		if list.kind == "deployment" {
-			drifted, err := r.deploymentTemplateDrifted(ctx, resource, plan, list.items.(*appsv1.DeploymentList))
+			deployments, ok := list.items.(*appsv1.DeploymentList)
+			if !ok {
+				return false, "", fmt.Errorf("unexpected list type for deployment kind: %T", list.items)
+			}
+			drifted, err := r.deploymentTemplateDrifted(ctx, resource, plan, deployments)
 			if err != nil {
 				return false, "", err
 			}
 			if drifted {
 				return true, "deployment-template-drifted", nil
 			}
-			if retainedTemplateMembershipDrifted(resource, plan, list.items.(*appsv1.DeploymentList)) {
+			if retainedTemplateMembershipDrifted(resource, plan, deployments) {
 				return true, "retained-template-membership-drifted", nil
 			}
 		}

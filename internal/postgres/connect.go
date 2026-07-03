@@ -100,10 +100,28 @@ func firstSecretValue(secret *corev1.Secret, keys ...string) string {
 
 // RedactCredentialValue masks every occurrence of secret in message so
 // connection errors can be surfaced in logs, conditions, and the status
-// page without leaking credentials.
+// page without leaking credentials. ConnString percent-encodes credentials,
+// so the encoded forms are redacted alongside the raw value.
 func RedactCredentialValue(message, secret string) string {
 	if secret == "" {
 		return message
 	}
-	return strings.ReplaceAll(message, secret, "[redacted]")
+	for _, form := range credentialForms(secret) {
+		message = strings.ReplaceAll(message, form, "[redacted]")
+	}
+	return message
+}
+
+// credentialForms returns the representations a credential can take in
+// driver errors: the raw value, the userinfo percent-encoding produced by
+// url.UserPassword in ConnString, and the query percent-encoding.
+func credentialForms(secret string) []string {
+	forms := []string{secret}
+	if encoded := strings.TrimPrefix(url.UserPassword("", secret).String(), ":"); encoded != secret {
+		forms = append(forms, encoded)
+	}
+	if escaped := url.QueryEscape(secret); escaped != secret {
+		forms = append(forms, escaped)
+	}
+	return forms
 }

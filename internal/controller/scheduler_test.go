@@ -348,4 +348,7 @@ func TestSchedulerMonitorJobRecordsZoneAwareFrozenCondition(t *testing.T) {
 	if !hasCondition(updated.Status.Conditions, "Reconciled", metav1.ConditionFalse) {
 		t.Fatalf("monitor job must record Reconciled=False for frozen plan: %#v", updated.Status.Conditions)
 	}
+	if !hasCondition(updated.Status.Conditions, "ZoneAwareConflict", metav1.ConditionTrue) {
+		t.Fatalf("monitor job must record ZoneAwareConflict=True: %#v", updated.Status.Conditions)
+	}
 }
