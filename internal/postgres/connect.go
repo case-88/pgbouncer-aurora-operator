@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -95,4 +96,14 @@ func firstSecretValue(secret *corev1.Secret, keys ...string) string {
 		}
 	}
 	return ""
+}
+
+// RedactCredentialValue masks every occurrence of secret in message so
+// connection errors can be surfaced in logs, conditions, and the status
+// page without leaking credentials.
+func RedactCredentialValue(message, secret string) string {
+	if secret == "" {
+		return message
+	}
+	return strings.ReplaceAll(message, secret, "[redacted]")
 }
