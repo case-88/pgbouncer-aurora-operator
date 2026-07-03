@@ -10,12 +10,14 @@ import (
 
 func TestPgBouncerAuroraDeepCopySeparatesMutableFields(t *testing.T) {
 	replicas := int32(2)
+	terminationGrace := int64(10)
 	now := metav1.Now()
 	resource := &PgBouncerAurora{
 		ObjectMeta: metav1.ObjectMeta{Name: "sample", Labels: map[string]string{"a": "b"}},
 		Spec: PgBouncerAuroraSpec{
 			PgBouncer: PgBouncerSpec{
-				Replicas: &replicas,
+				Replicas:                      &replicas,
+				TerminationGracePeriodSeconds: &terminationGrace,
 				Config: PgBouncerConfigSpec{
 					PgBouncer: map[string]string{"pool_mode": "transaction"},
 					Databases: map[string]map[string]string{"*": {"user": "svc"}},
@@ -61,6 +63,7 @@ func TestPgBouncerAuroraDeepCopySeparatesMutableFields(t *testing.T) {
 
 	copied := resource.DeepCopy()
 	*copied.Spec.PgBouncer.Replicas = 3
+	*copied.Spec.PgBouncer.TerminationGracePeriodSeconds = 30
 	copied.Spec.PgBouncer.Config.PgBouncer["pool_mode"] = "session"
 	copied.Spec.PgBouncer.Config.Databases["*"]["user"] = "other"
 	copied.Spec.PgBouncer.Labels["pod"] = "changed"
@@ -83,6 +86,9 @@ func TestPgBouncerAuroraDeepCopySeparatesMutableFields(t *testing.T) {
 
 	if *resource.Spec.PgBouncer.Replicas != 2 {
 		t.Fatalf("replicas alias detected")
+	}
+	if *resource.Spec.PgBouncer.TerminationGracePeriodSeconds != 10 {
+		t.Fatalf("termination grace alias detected")
 	}
 	if resource.Spec.PgBouncer.Config.PgBouncer["pool_mode"] != "transaction" {
 		t.Fatalf("config.pgbouncer alias detected")

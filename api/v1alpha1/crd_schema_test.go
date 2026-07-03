@@ -37,6 +37,9 @@ func TestCRDRequiresRuntimeCriticalFields(t *testing.T) {
 	assertRequired(t, pgbouncer, "image", "authFileSecretRef")
 	assertNoDefault(t, pgbouncer)
 	assertMinLength(t, objectAt(t, pgbouncer, "properties", "image"), 1)
+	terminationGrace := objectAt(t, pgbouncer, "properties", "terminationGracePeriodSeconds")
+	assertMinimum(t, terminationGrace, 0)
+	assertDefault(t, terminationGrace, float64(10))
 	assertRequired(t, objectAt(t, pgbouncer, "properties", "authFileSecretRef"), "name")
 	assertMinLength(t, objectAt(t, pgbouncer, "properties", "authFileSecretRef", "properties", "name"), 1)
 	instanceOverride := objectAt(t, pgbouncer, "properties", "instanceOverrides", "items")
@@ -48,7 +51,7 @@ func TestCRDRequiresRuntimeCriticalFields(t *testing.T) {
 
 	zoneAware := objectAt(t, specSchema, "properties", "topologyPolicy", "properties", "zoneAware")
 	assertDefault(t, objectAt(t, zoneAware, "properties", "conflictPolicy"), "Warn")
-	assertDefault(t, objectAt(t, specSchema, "properties", "topologyPolicy", "properties", "writerChangeConnectionHandling"), "RestartWriters")
+	assertPropertyAbsent(t, objectAt(t, specSchema, "properties", "topologyPolicy"), "writerChangeConnectionHandling")
 }
 
 func readCRDManifest(t *testing.T) []byte {
@@ -128,10 +131,29 @@ func assertMinLength(t *testing.T, schema map[string]any, want int) {
 	}
 }
 
+func assertMinimum(t *testing.T, schema map[string]any, want int) {
+	t.Helper()
+	got, ok := schema["minimum"].(float64)
+	if !ok || int(got) != want {
+		t.Fatalf("minimum mismatch: got %#v want %d in %#v", schema["minimum"], want, schema)
+	}
+}
+
 func assertNoDefault(t *testing.T, schema map[string]any) {
 	t.Helper()
 	if _, ok := schema["default"]; ok {
 		t.Fatalf("required object schema must not set default: %#v", schema)
+	}
+}
+
+func assertPropertyAbsent(t *testing.T, schema map[string]any, name string) {
+	t.Helper()
+	properties, ok := schema["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("schema has no properties: %#v", schema)
+	}
+	if _, ok := properties[name]; ok {
+		t.Fatalf("property %q should not exist in schema: %#v", name, properties[name])
 	}
 }
 

@@ -66,8 +66,6 @@ type PgBouncerAuroraReconciler struct {
 	ignoredOverrideKeySets map[types.NamespacedName]string
 }
 
-const restartedAtAnnotation = "pgbouncer-aurora.io/restarted-at"
-
 const (
 	defaultDiscoveryInterval = 3 * time.Second
 	defaultMonitorInterval   = 10 * time.Second
@@ -281,12 +279,15 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 				"writerMembersAfter", plan.Membership.Writer,
 				"readerMembersBefore", resource.Status.LastAppliedMembership.Reader,
 				"readerMembersAfter", plan.Membership.Reader,
-				"connectionHandling", effectiveWriterChangeConnectionHandling(resource),
 			)
 		}
 		applyStarted := time.Now()
 		if err := r.applyDesired(ctx, resource, plan); err != nil {
 			log.Error(err, "apply desired failed")
+			return ctrl.Result{}, err
+		}
+		if err := r.patchMissingPreviousWriterTemplates(ctx, resource, plan); err != nil {
+			log.Error(err, "patch missing previous writer templates failed")
 			return ctrl.Result{}, err
 		}
 		var err error
@@ -297,10 +298,6 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 		if err := r.patchPodMembership(ctx, resource, plan); err != nil {
 			log.Error(err, "patch pod membership failed")
-			return ctrl.Result{}, err
-		}
-		if err := r.handleWriterChangeConnection(ctx, resource, plan); err != nil {
-			log.Error(err, "writer change connection handling failed")
 			return ctrl.Result{}, err
 		}
 		log.Info("apply completed",
@@ -324,7 +321,6 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 				"writerMembersAfter", plan.Membership.Writer,
 				"readerMembersBefore", resource.Status.LastAppliedMembership.Reader,
 				"readerMembersAfter", plan.Membership.Reader,
-				"connectionHandling", effectiveWriterChangeConnectionHandling(resource),
 				"duration", time.Since(applyStarted).String(),
 			)
 		}
@@ -806,12 +802,6 @@ func podTemplateSemanticallyEqual(existing corev1.PodTemplateSpec, expected core
 }
 
 func normalizePodTemplateForDrift(template *corev1.PodTemplateSpec) {
-	if template.Annotations != nil {
-		delete(template.Annotations, restartedAtAnnotation)
-		if len(template.Annotations) == 0 {
-			template.Annotations = nil
-		}
-	}
 	if len(template.Labels) == 0 {
 		template.Labels = nil
 	}
@@ -823,9 +813,6 @@ func normalizePodTemplateForDrift(template *corev1.PodTemplateSpec) {
 	}
 	if template.Spec.DeprecatedServiceAccount != "" && template.Spec.DeprecatedServiceAccount == template.Spec.ServiceAccountName {
 		template.Spec.DeprecatedServiceAccount = ""
-	}
-	if template.Spec.TerminationGracePeriodSeconds != nil && *template.Spec.TerminationGracePeriodSeconds == 30 {
-		template.Spec.TerminationGracePeriodSeconds = nil
 	}
 	if template.Spec.SecurityContext != nil && reflect.DeepEqual(template.Spec.SecurityContext, &corev1.PodSecurityContext{}) {
 		template.Spec.SecurityContext = nil
@@ -998,7 +985,8 @@ func (r *PgBouncerAuroraReconciler) podMembershipLabelDrifted(ctx context.Contex
 		if instanceName == "" {
 			continue
 		}
-		if !membershipLabelsExact(pod.Labels, writer[instanceName], reader[instanceName], roles[instanceName]) {
+		intent := desiredPodMembershipIntent(pod.Labels, instanceName, writer, reader, roles)
+		if !membershipLabelsExact(pod.Labels, intent) {
 			return true, nil
 		}
 	}
@@ -1381,6 +1369,58 @@ func (r *PgBouncerAuroraReconciler) cleanupDisabledInstanceResources(ctx context
 	return nil
 }
 
+func (r *PgBouncerAuroraReconciler) patchMissingPreviousWriterTemplates(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output) error {
+	if resource == nil || !membershipChanged(resource.Status.LastAppliedMembership.Writer, plan.Membership.Writer) {
+		return nil
+	}
+	desiredWriters := stringSet(plan.Membership.Writer)
+	activeRoles := instanceRoleSet(activePlanInstances(plan.Instances))
+	for _, instanceName := range resource.Status.LastAppliedMembership.Writer {
+		if instanceName == "" || desiredWriters[instanceName] || activeRoles[instanceName] != "" || instanceDisabled(resource.Spec.PgBouncer, instanceName) {
+			continue
+		}
+		if err := r.patchDeploymentTemplateRole(ctx, resource, instanceName, v1alpha1.RoleReader); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *PgBouncerAuroraReconciler) patchDeploymentTemplateRole(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instanceName string, role v1alpha1.Role) error {
+	key := types.NamespacedName{Name: render.InstanceResourceName(resource.Name, instanceName), Namespace: resource.Namespace}
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		deployment := &appsv1.Deployment{}
+		if err := r.Get(ctx, key, deployment); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if deployment.Labels == nil {
+			deployment.Labels = map[string]string{}
+		}
+		if deployment.Spec.Template.Labels == nil {
+			deployment.Spec.Template.Labels = map[string]string{}
+		}
+		if roleTemplateLabelsExact(deployment.Labels, deployment.Spec.Template.Labels, role) {
+			return nil
+		}
+		patched := deployment.DeepCopy()
+		if patched.Labels == nil {
+			patched.Labels = map[string]string{}
+		}
+		if patched.Spec.Template.Labels == nil {
+			patched.Spec.Template.Labels = map[string]string{}
+		}
+		render.ApplyRoleTemplateLabels(patched.Labels, patched.Spec.Template.Labels, role)
+		return r.Patch(ctx, patched, client.MergeFrom(deployment))
+	})
+}
+
+func roleTemplateLabelsExact(deploymentLabels map[string]string, templateLabels map[string]string, role v1alpha1.Role) bool {
+	return roleMembershipLabelExact(deploymentLabels, role) &&
+		roleMembershipLabelExact(templateLabels, role) &&
+		boolMembershipLabelExact(templateLabels, render.LabelWriter, role == v1alpha1.RoleWriter) &&
+		boolMembershipLabelExact(templateLabels, render.LabelReader, role == v1alpha1.RoleReader)
+}
+
 func (r *PgBouncerAuroraReconciler) cleanupStaleRoleServices(ctx context.Context, resource *v1alpha1.PgBouncerAurora) error {
 	desiredNames := map[string]bool{}
 	for _, role := range []v1alpha1.Role{v1alpha1.RoleWriter, v1alpha1.RoleReader} {
@@ -1516,91 +1556,6 @@ func (r *PgBouncerAuroraReconciler) deleteInstanceResources(ctx context.Context,
 	return nil
 }
 
-func (r *PgBouncerAuroraReconciler) handleWriterChangeConnection(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output) error {
-	policy := effectiveWriterChangeConnectionHandling(resource)
-	if policy == v1alpha1.WriterChangeKeepExisting || !membershipChanged(resource.Status.LastAppliedMembership.Writer, plan.Membership.Writer) {
-		return nil
-	}
-	if len(resource.Status.LastAppliedMembership.Writer) == 0 {
-		return nil
-	}
-
-	names := map[string]bool{}
-	switch policy {
-	case v1alpha1.WriterChangeRestartWriters:
-		for _, name := range resource.Status.LastAppliedMembership.Writer {
-			names[name] = true
-		}
-		for _, name := range plan.Membership.Writer {
-			names[name] = true
-		}
-	case v1alpha1.WriterChangeRestartAll:
-		for _, instance := range activePlanInstances(plan.Instances) {
-			names[instance.Name] = true
-		}
-		for _, name := range resource.Status.LastAppliedMembership.Writer {
-			names[name] = true
-		}
-	default:
-		return nil
-	}
-	token := writerRestartToken(resource, plan, policy, names)
-	return r.restartInstanceDeployments(ctx, resource, names, token)
-}
-
-func effectiveWriterChangeConnectionHandling(resource *v1alpha1.PgBouncerAurora) v1alpha1.WriterChangeConnectionHandling {
-	if resource == nil || resource.Spec.TopologyPolicy.WriterChangeConnectionHandling == "" {
-		return v1alpha1.WriterChangeRestartWriters
-	}
-	return resource.Spec.TopologyPolicy.WriterChangeConnectionHandling
-}
-
-func (r *PgBouncerAuroraReconciler) restartInstanceDeployments(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instanceNames map[string]bool, token string) error {
-	for _, instanceName := range sortedBoolMapKeys(instanceNames) {
-		key := types.NamespacedName{Name: render.InstanceResourceName(resource.Name, instanceName), Namespace: resource.Namespace}
-		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			deployment := &appsv1.Deployment{}
-			if err := r.Get(ctx, key, deployment); err != nil {
-				if apierrors.IsNotFound(err) {
-					return nil
-				}
-				return err
-			}
-			if deployment.Spec.Template.Annotations == nil {
-				deployment.Spec.Template.Annotations = map[string]string{}
-			}
-			if deployment.Spec.Template.Annotations[restartedAtAnnotation] == token {
-				return nil
-			}
-			deployment.Spec.Template.Annotations[restartedAtAnnotation] = token
-			return r.Update(ctx, deployment)
-		}); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-type writerRestartTokenPayload struct {
-	Policy         v1alpha1.WriterChangeConnectionHandling `json:"policy,omitempty"`
-	PreviousWriter []string                                `json:"previousWriter,omitempty"`
-	DesiredWriter  []string                                `json:"desiredWriter,omitempty"`
-	RestartTargets []string                                `json:"restartTargets,omitempty"`
-	Instances      []instanceApplyShape                    `json:"instances,omitempty"`
-}
-
-func writerRestartToken(resource *v1alpha1.PgBouncerAurora, plan planner.Output, policy v1alpha1.WriterChangeConnectionHandling, instanceNames map[string]bool) string {
-	previousWriter := sortedStrings(resource.Status.LastAppliedMembership.Writer)
-	desiredWriter := sortedStrings(plan.Membership.Writer)
-	return hashObject(writerRestartTokenPayload{
-		Policy:         policy,
-		PreviousWriter: previousWriter,
-		DesiredWriter:  desiredWriter,
-		RestartTargets: sortedBoolMapKeys(instanceNames),
-		Instances:      instanceApplyShapeFromPlan(plan.Instances),
-	})
-}
-
 func membershipChanged(a, b []string) bool {
 	if len(a) != len(b) {
 		return true
@@ -1679,13 +1634,8 @@ func copyDesired(existing client.Object, desired client.Object) {
 		preserveServiceAllocatedFields(&target.Spec, allocated)
 	case *appsv1.Deployment:
 		source := desired.(*appsv1.Deployment)
-		restartToken := ""
-		if target.Spec.Template.Annotations != nil {
-			restartToken = target.Spec.Template.Annotations[restartedAtAnnotation]
-		}
 		target.Spec = source.Spec
 		preserveDeploymentDbiIdentity(target, source, existingDbiLabel, existingDbiAnnotation)
-		preserveRestartAnnotation(target, restartToken)
 	}
 }
 
@@ -1785,16 +1735,6 @@ func servicePortKey(port corev1.ServicePort) string {
 	return fmt.Sprintf("%s:%d", port.Protocol, port.Port)
 }
 
-func preserveRestartAnnotation(target *appsv1.Deployment, restartToken string) {
-	if restartToken == "" {
-		return
-	}
-	if target.Spec.Template.Annotations == nil {
-		target.Spec.Template.Annotations = map[string]string{}
-	}
-	target.Spec.Template.Annotations[restartedAtAnnotation] = restartToken
-}
-
 func (r *PgBouncerAuroraReconciler) patchPodMembership(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output) error {
 	pods := &corev1.PodList{}
 	if err := r.List(ctx, pods, client.InNamespace(resource.Namespace), client.MatchingLabels{
@@ -1843,12 +1783,10 @@ func (r *PgBouncerAuroraReconciler) patchPodMembershipAdditions(
 			return err
 		}
 		instanceName := current.Labels[render.LabelInstance]
-		desiredWriter := writer[instanceName]
-		desiredReader := reader[instanceName]
-		desiredRole := roles[instanceName]
-		if (!desiredWriter || current.Labels[render.LabelWriter] == "true") &&
-			(!desiredReader || current.Labels[render.LabelReader] == "true") &&
-			(desiredRole == "" || current.Labels[render.LabelRole] == string(desiredRole)) {
+		intent := desiredPodMembershipIntent(current.Labels, instanceName, writer, reader, roles)
+		if (!intent.Writer || current.Labels[render.LabelWriter] == "true") &&
+			(!intent.Reader || current.Labels[render.LabelReader] == "true") &&
+			(intent.Role == "" || current.Labels[render.LabelRole] == string(intent.Role)) {
 			updated = current
 			return nil
 		}
@@ -1856,14 +1794,14 @@ func (r *PgBouncerAuroraReconciler) patchPodMembershipAdditions(
 		if patched.Labels == nil {
 			patched.Labels = map[string]string{}
 		}
-		if desiredWriter {
+		if intent.Writer {
 			patched.Labels[render.LabelWriter] = "true"
 		}
-		if desiredReader {
+		if intent.Reader {
 			patched.Labels[render.LabelReader] = "true"
 		}
-		if desiredRole != "" {
-			patched.Labels[render.LabelRole] = string(desiredRole)
+		if intent.Role != "" {
+			patched.Labels[render.LabelRole] = string(intent.Role)
 		}
 		if err := r.Patch(ctx, patched, client.MergeFrom(current)); err != nil {
 			updated = nil
@@ -1889,20 +1827,18 @@ func (r *PgBouncerAuroraReconciler) patchPodMembershipExact(
 			return client.IgnoreNotFound(err)
 		}
 		instanceName := current.Labels[render.LabelInstance]
-		desiredWriter := writer[instanceName]
-		desiredReader := reader[instanceName]
-		desiredRole := roles[instanceName]
-		if membershipLabelsExact(current.Labels, desiredWriter, desiredReader, desiredRole) {
+		intent := desiredPodMembershipIntent(current.Labels, instanceName, writer, reader, roles)
+		if membershipLabelsExact(current.Labels, intent) {
 			return nil
 		}
 		patched := current.DeepCopy()
 		if patched.Labels == nil {
 			patched.Labels = map[string]string{}
 		}
-		setBoolLabel(patched.Labels, render.LabelWriter, desiredWriter)
-		setBoolLabel(patched.Labels, render.LabelReader, desiredReader)
-		if desiredRole != "" {
-			patched.Labels[render.LabelRole] = string(desiredRole)
+		setBoolLabel(patched.Labels, render.LabelWriter, intent.Writer)
+		setBoolLabel(patched.Labels, render.LabelReader, intent.Reader)
+		if intent.Role != "" {
+			patched.Labels[render.LabelRole] = string(intent.Role)
 		} else {
 			delete(patched.Labels, render.LabelRole)
 		}
@@ -1910,10 +1846,44 @@ func (r *PgBouncerAuroraReconciler) patchPodMembershipExact(
 	})
 }
 
-func membershipLabelsExact(labels map[string]string, desiredWriter bool, desiredReader bool, desiredRole v1alpha1.Role) bool {
-	return boolMembershipLabelExact(labels, render.LabelWriter, desiredWriter) &&
-		boolMembershipLabelExact(labels, render.LabelReader, desiredReader) &&
-		roleMembershipLabelExact(labels, desiredRole)
+type podMembershipIntent struct {
+	Writer bool
+	Reader bool
+	Role   v1alpha1.Role
+}
+
+func desiredPodMembershipIntent(labels map[string]string, instanceName string, writer map[string]bool, reader map[string]bool, roles map[string]v1alpha1.Role) podMembershipIntent {
+	intent := podMembershipIntent{
+		Writer: writer[instanceName],
+		Reader: reader[instanceName],
+		Role:   roles[instanceName],
+	}
+	currentRole := v1alpha1.Role(labels[render.LabelRole])
+	switch intent.Role {
+	case v1alpha1.RoleReader:
+		intent.Reader = true
+	case v1alpha1.RoleWriter:
+		// A writer pod only carries member-reader when readerEmptyFallback adds
+		// a temporary writer-as-reader exception.
+	default:
+		// Missing previous writers can have their Deployment template flipped to
+		// reader before discovery returns them. Preserve that declared role label
+		// instead of treating it as an unconfirmed reader exception.
+		if currentRole == v1alpha1.RoleReader {
+			intent.Reader = true
+			intent.Role = v1alpha1.RoleReader
+		}
+		if currentRole == v1alpha1.RoleWriter && intent.Writer {
+			intent.Role = v1alpha1.RoleWriter
+		}
+	}
+	return intent
+}
+
+func membershipLabelsExact(labels map[string]string, intent podMembershipIntent) bool {
+	return boolMembershipLabelExact(labels, render.LabelWriter, intent.Writer) &&
+		boolMembershipLabelExact(labels, render.LabelReader, intent.Reader) &&
+		roleMembershipLabelExact(labels, intent.Role)
 }
 
 func boolMembershipLabelExact(labels map[string]string, key string, desired bool) bool {
@@ -1972,15 +1942,6 @@ func stringSet(values []string) map[string]bool {
 
 func sortedStrings(values []string) []string {
 	out := cloneStrings(values)
-	sort.Strings(out)
-	return out
-}
-
-func sortedBoolMapKeys(values map[string]bool) []string {
-	out := make([]string, 0, len(values))
-	for value := range values {
-		out = append(out, value)
-	}
 	sort.Strings(out)
 	return out
 }
@@ -2084,6 +2045,12 @@ func missingInstancesFor(resource *v1alpha1.PgBouncerAurora, discovery domain.Di
 	current := discoveredInstanceSet(discovery.Instances)
 	existing := map[string]v1alpha1.MissingInstanceStatus{}
 	candidates := map[string]bool{}
+	previous := map[string]v1alpha1.InstanceTopologyStatus{}
+	for _, topology := range resource.Status.LastKnownTopology.Instances {
+		if topology.InstanceName != "" {
+			previous[topology.InstanceName] = topology
+		}
+	}
 	for _, missing := range resource.Status.MissingInstances {
 		if missing.InstanceName == "" || current[missing.InstanceName] {
 			continue
@@ -2091,11 +2058,11 @@ func missingInstancesFor(resource *v1alpha1.PgBouncerAurora, discovery domain.Di
 		existing[missing.InstanceName] = missing
 		candidates[missing.InstanceName] = true
 	}
-	for _, previous := range resource.Status.LastKnownTopology.Instances {
-		if previous.InstanceName == "" || current[previous.InstanceName] {
+	for _, topology := range resource.Status.LastKnownTopology.Instances {
+		if topology.InstanceName == "" || current[topology.InstanceName] {
 			continue
 		}
-		candidates[previous.InstanceName] = true
+		candidates[topology.InstanceName] = true
 	}
 
 	names := make([]string, 0, len(candidates))
@@ -2108,6 +2075,9 @@ func missingInstancesFor(resource *v1alpha1.PgBouncerAurora, discovery domain.Di
 	for _, name := range names {
 		item := existing[name]
 		item.InstanceName = name
+		if topology, ok := previous[name]; ok {
+			item = mergeMissingInstanceTopology(item, topology)
+		}
 		item.MissingCount++
 		if item.FirstMissingTime == nil {
 			item.FirstMissingTime = cloneTime(now)
@@ -2116,6 +2086,25 @@ func missingInstancesFor(resource *v1alpha1.PgBouncerAurora, discovery domain.Di
 		out = append(out, item)
 	}
 	return out
+}
+
+func mergeMissingInstanceTopology(item v1alpha1.MissingInstanceStatus, topology v1alpha1.InstanceTopologyStatus) v1alpha1.MissingInstanceStatus {
+	if item.Endpoint == "" {
+		item.Endpoint = topology.Endpoint
+	}
+	if item.Port == 0 {
+		item.Port = topology.Port
+	}
+	if item.Role == "" {
+		item.Role = topology.Role
+	}
+	if item.AvailabilityZone == "" {
+		item.AvailabilityZone = topology.AvailabilityZone
+	}
+	if item.DbiResourceId == "" {
+		item.DbiResourceId = topology.DbiResourceId
+	}
+	return item
 }
 
 func discoveredInstanceSet(instances []domain.InstanceObservation) map[string]bool {
