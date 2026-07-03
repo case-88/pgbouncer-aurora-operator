@@ -65,6 +65,20 @@ Namespace watched by this operator.
 {{- end -}}
 
 {{/*
+Resource names watched by this operator. The instance chart can leave
+operator.watch.names empty and rely on the shared release name default.
+*/}}
+{{- define "pgbouncer-aurora-operator.watchNames" -}}
+{{- if .Values.watch.names -}}
+{{- .Values.watch.names -}}
+{{- else if .Values.global.pgbouncerAurora.name -}}
+{{- .Values.global.pgbouncerAurora.name -}}
+{{- else -}}
+{{- .Release.Name -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Leader election Lease name. Defaults to the release-scoped fullname so multiple
 operator releases in the same namespace do not share one Lease.
 */}}

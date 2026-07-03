@@ -41,8 +41,7 @@
         },
         "names": {
           "type": "string",
-          "minLength": 1,
-          "pattern": "^(\\*|[a-z0-9]([-a-z0-9]*[a-z0-9])?(,[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)$",
+          "pattern": "^(|\\*|[a-z0-9]([-a-z0-9]*[a-z0-9])?(,[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)$",
           "description": "Use * or a comma-separated list of PgBouncerAurora resource names."
         }
       }

@@ -1,7 +1,7 @@
 PgBouncer Aurora Operator has been rendered.
 
 Watch namespace: {{ include "pgbouncer-aurora-operator.watchNamespace" . }}
-Watch names: {{ .Values.watch.names }}
+Watch names: {{ include "pgbouncer-aurora-operator.watchNames" . }}
 Leader election ID: {{ include "pgbouncer-aurora-operator.leaderElectionId" . }}
 
 This chart does not install the PgBouncerAurora CRD or any PgBouncerAurora CR.

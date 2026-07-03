@@ -1,0 +1,20 @@
+PgBouncerAurora instance chart has been rendered.
+
+CR name: {{ include "pgbouncer-aurora.name" . }}
+CR rendered: {{ .Values.cr.create }}
+Dedicated operator enabled: {{ .Values.operator.enabled }}
+
+If this is a real install, make sure the PgBouncerAurora CRD exists first:
+
+  helm install pgbouncer-aurora-crds charts/pgbouncer-aurora-crds
+
+For helm template, Argo CD, Flux, or CI flows where Helm cannot see CRDs
+installed by another sync wave, set:
+
+  skipCRDCheck=true
+
+Secret modes are mutually exclusive for both operatorAuth and userlist:
+
+  create=true, existingSecretName, externalSecret.enabled
+
+Use only one mode per Secret.
