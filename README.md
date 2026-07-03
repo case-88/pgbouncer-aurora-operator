@@ -8,7 +8,7 @@
 
 `pgbouncer-aurora-operator` watches Aurora PostgreSQL topology and runs one PgBouncer per DB instance (1:1). Applications can connect through fixed Writer/Reader Kubernetes Services, or through per-instance Services as a host-list, while the operator keeps Service membership aligned with the current Aurora roles. Its goal is to reduce the Reader connection skew that PgBouncer pooling introduces and to reflect topology changes such as instance scaling and failover into the connection layer automatically.
 
-> Status: `v0.1.0` (CRD API `v1alpha1`). A multi-arch image (`linux/amd64`, `linux/arm64`) is published on Quay, manifests ship under `deploy/`, and the Helm chart is available from the Quay OCI chart registry. Helm packaging is versioned and released separately from the core manifest/image release.
+> Status: `v0.1.0` (CRD API `v1alpha1`). A multi-arch image (`linux/amd64`, `linux/arm64`) is published on Quay, manifests ship under `deploy/`, and Helm charts are available under `charts/`. Helm packaging is versioned and released separately from the core manifest/image release.
 
 ## Table of Contents
 
@@ -247,30 +247,77 @@ kubectl -n ${NAMESPACE} rollout status deploy/pgbouncer-aurora-operator
 
 The bundled manifests are namespaced to `pgbouncer-aurora`; keep `NAMESPACE` set to that value, or edit the manifests' `namespace:` fields to install elsewhere.
 
-### 1-B. Install the operator with Helm chart
+### 1-B. Install with Helm charts
 
-The Helm chart is installed from the Quay OCI registry.
+Helm packaging is split into three charts:
 
-```bash
-helm install pgbouncer-aurora-operator oci://quay.io/case-88/charts/pgbouncer-aurora-operator \
-  --version 0.1.0 --namespace pgbouncer-aurora --create-namespace
-```
+| Chart | Scope | Installs |
+|---|---|---|
+| `pgbouncer-aurora-crds` | cluster CRD lifecycle | `PgBouncerAurora` CRD only |
+| `pgbouncer-aurora-operator` | shared operator runtime | ServiceAccount, namespaced Role/RoleBinding, Deployment, metrics/status Service, NetworkPolicy |
+| `pgbouncer-aurora` | one Aurora cluster instance | one `PgBouncerAurora` CR and its Secret/ExternalSecret resources; can optionally install a dedicated operator subchart |
 
-The chart installs the `PgBouncerAurora` CRD and operator runtime: ServiceAccount, Role, RoleBinding, Deployment, metrics Service, and status NetworkPolicy. Environment-specific Secrets and `PgBouncerAurora` resources are not created by the chart; apply them separately in the next step.
-
-Helm upgrade:
-
-```bash
-helm upgrade pgbouncer-aurora-operator oci://quay.io/case-88/charts/pgbouncer-aurora-operator \
-  --version 0.1.0 --namespace pgbouncer-aurora
-```
-
-Reference: with Helm `3.17.0` or later, use `--take-ownership` if you need to take ownership of a CRD that was previously installed through a chart `crds/` directory.
+Install or upgrade the CRD chart first:
 
 ```bash
-helm upgrade pgbouncer-aurora-operator oci://quay.io/case-88/charts/pgbouncer-aurora-operator \
-  --version 0.1.0 --namespace pgbouncer-aurora --take-ownership
+helm install pgbouncer-aurora-crds charts/pgbouncer-aurora-crds
 ```
+
+The CRD is rendered from `templates/`, not Helm's special `crds/` directory,
+so `helm upgrade` can update the CRD schema. By default it is annotated with
+`helm.sh/resource-policy: keep`. Keep this default unless you intentionally
+want `helm uninstall` to delete the CRD and every `PgBouncerAurora` CR.
+
+Shared operator mode:
+
+```bash
+helm install pgbouncer-aurora-operator charts/pgbouncer-aurora-operator \
+  --namespace pgbouncer-aurora --create-namespace
+
+helm install example-pg charts/pgbouncer-aurora \
+  --namespace pgbouncer-aurora \
+  --set skipCRDCheck=true \
+  --set discovery.clusterName=example-pg \
+  --set discovery.domainName=xxxx.ap-northeast-2.rds.amazonaws.com \
+  --set pgbouncer.image=<your-registry>/pgbouncer:1.25.2
+```
+
+Dedicated operator mode:
+
+```bash
+helm install example-pg charts/pgbouncer-aurora \
+  --namespace pgbouncer-aurora --create-namespace \
+  --set skipCRDCheck=true \
+  --set operator.enabled=true \
+  --set discovery.clusterName=example-pg \
+  --set discovery.domainName=xxxx.ap-northeast-2.rds.amazonaws.com \
+  --set pgbouncer.image=<your-registry>/pgbouncer:1.25.2
+```
+
+Deployment topology matrix:
+
+| Topology | Install order | Use when |
+|---|---|---|
+| Shared operator | `pgbouncer-aurora-crds` once → `pgbouncer-aurora-operator` once → `pgbouncer-aurora` N times with `operator.enabled=false` | One namespace-level operator manages many Aurora clusters. |
+| Dedicated operator | `pgbouncer-aurora-crds` once → `pgbouncer-aurora` per CR with `operator.enabled=true` | Each CR has its own operator Deployment. Helm injects a release-scoped leader election Lease ID. |
+| Mixed | Shared operator with explicit `watch.names` include list, plus dedicated instance releases for excluded CRs | Transitional setups only; keep the shared watch list explicit. |
+
+Mixed deployments need care. The current operator has no CR status ownership
+claim. Duplicate-management between different operator Deployments is handled
+only by `--watch-names` filtering. Therefore, do **not** run a shared operator
+with `watch.names="*"` while also running a dedicated operator for one CR in the
+same namespace. Use an explicit shared include list and exclude the dedicated
+CRs. Leader election only coordinates replicas of the same operator Deployment;
+it is not a cross-Deployment ownership mechanism. Helm charts inject a
+release-scoped `--leader-election-id`; raw manifest users must set a unique
+`--leader-election-id` or `LEADER_ELECTION_ID` manually when running multiple
+operator Deployments in one namespace. CR status ownership claim and stale
+claim takeover are tracked separately in
+[#29](https://github.com/case-88/pgbouncer-aurora-operator/issues/29).
+
+For `helm template`, Argo CD, Flux, or CI flows where Helm cannot see CRDs
+installed by another sync wave, set `skipCRDCheck=true`. This disables only the
+Helm Capabilities check; it does not skip CR rendering.
 
 ### 2. Configure credentials and a PgBouncerAurora resource
 
