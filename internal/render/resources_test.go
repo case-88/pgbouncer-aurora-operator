@@ -91,7 +91,7 @@ func TestInstanceDeploymentUsesSafeRollingUpdateStrategy(t *testing.T) {
 	}
 }
 
-func TestInstanceDeploymentDefaultsTerminationGracePeriodToTenSeconds(t *testing.T) {
+func TestInstanceDeploymentDefaultsTerminationGracePeriodToThirtySeconds(t *testing.T) {
 	owner := &v1alpha1.PgBouncerAurora{}
 	owner.Name = "sample"
 	deployment := InstanceDeployment(InstanceRenderInput{
@@ -99,8 +99,8 @@ func TestInstanceDeploymentDefaultsTerminationGracePeriodToTenSeconds(t *testing
 		Instance: domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-1"}, Replicas: 1},
 	})
 	grace := deployment.Spec.Template.Spec.TerminationGracePeriodSeconds
-	if grace == nil || *grace != 10 {
-		t.Fatalf("termination grace should default to 10 seconds, got %#v", grace)
+	if grace == nil || *grace != 30 {
+		t.Fatalf("termination grace should default to 30 seconds, got %#v", grace)
 	}
 }
 

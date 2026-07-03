@@ -17,9 +17,9 @@ import (
 )
 
 const (
-	// Keep failover-driven PgBouncer rollouts bounded. Operators can raise this
-	// through spec.pgbouncer.terminationGracePeriodSeconds when longer drain is required.
-	defaultTerminationGracePeriodSeconds = int64(10)
+	// Keep the Kubernetes default drain window unless an operator explicitly
+	// chooses a shorter stale-connection bound for failover-driven rollouts.
+	defaultTerminationGracePeriodSeconds = int64(30)
 
 	LabelManagedBy          = "pgbouncer-aurora.io/managed-by"
 	LabelCluster            = "pgbouncer-aurora.io/cluster"

@@ -68,8 +68,8 @@ spec:
 
     # Kubernetes Pod termination grace for PgBouncer. Lower values shorten the
     # upper bound for stale app->PgBouncer connections during Writer failover
-    # rollouts. Increase this for workloads that need longer graceful drain.
-    terminationGracePeriodSeconds: 10
+    # rollouts, but can cut off graceful drain earlier.
+    terminationGracePeriodSeconds: 30
 
     # Structured PgBouncer ini config. Unknown PgBouncer keys are rendered
     # as-is and validated by PgBouncer at startup. Operator-handled keys are
