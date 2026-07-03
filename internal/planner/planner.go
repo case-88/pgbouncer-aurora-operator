@@ -3,7 +3,6 @@ package planner
 import (
 	"fmt"
 	"sort"
-	"strings"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
@@ -267,13 +266,18 @@ func stabilizeReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, 
 	}
 }
 
+// cachedConfirmedReaderAvailable is only used to decide whether cached-health
+// reconciles may carry an already-active writer fallback forward. It
+// intentionally does not use ProbeObserved; live monitor results are handled by
+// confirmedReaderFallbackRequired. If the confirmed reader is outside the
+// computed reader membership, the later empty-reader fallback block still keeps
+// the Reader Service from going empty.
 func cachedConfirmedReaderAvailable(out *Output) bool {
 	for _, instance := range out.Instances {
 		if instance.Disabled || instance.Role != domain.RoleReader || !instance.Healthy || instance.ReadyReplicas == 0 {
 			continue
 		}
-		if strings.HasPrefix(instance.Reason, "preserved until failureThreshold") ||
-			strings.HasPrefix(instance.Reason, "recovering ") {
+		if instance.ConsecutiveFailures > 0 {
 			continue
 		}
 		return true
