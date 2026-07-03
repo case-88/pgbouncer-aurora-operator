@@ -33,8 +33,10 @@ type Scheduler struct {
 	Log       logr.Logger
 	Ownership *OwnershipManager
 
-	inFlightMu sync.Mutex
-	inFlight   map[string]struct{}
+	inFlightMu              sync.Mutex
+	inFlight                map[string]struct{}
+	claimIntervalWarningMu  sync.Mutex
+	claimIntervalWarningKey map[types.NamespacedName]string
 }
 
 func (s *Scheduler) Start(ctx context.Context) error {
@@ -117,6 +119,7 @@ func (s *Scheduler) enqueueDueJobs(ctx context.Context) {
 		if !schedulerMatchesWatchName(s.WatchName, resource.Name) {
 			continue
 		}
+		s.warnIfClaimIntervalExceedsTTL(resource)
 		key := types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}
 		if discoveryDue(resource, now) {
 			s.enqueueJob(ctx, "discovery", key, s.runDiscoveryJob)
@@ -437,6 +440,47 @@ func (s *Scheduler) clearInFlight(kind string, key types.NamespacedName) {
 	s.inFlightMu.Lock()
 	defer s.inFlightMu.Unlock()
 	delete(s.inFlight, inFlightID(kind, key))
+}
+
+func (s *Scheduler) warnIfClaimIntervalExceedsTTL(resource *v1alpha1.PgBouncerAurora) {
+	if s.Ownership == nil || !s.Ownership.Enabled() || resource == nil {
+		return
+	}
+	ttl := NormalizeOperatorClaimDuration(s.Ownership.LeaseDuration)
+	threshold := ttl / 2
+	if threshold <= 0 {
+		return
+	}
+	discoveryEvery := discoveryInterval(resource)
+	monitorEvery := monitorInterval(resource)
+	effectiveRenewEvery := discoveryEvery
+	if len(resource.Status.LastKnownTopology.Instances) > 0 && monitorEvery < effectiveRenewEvery {
+		effectiveRenewEvery = monitorEvery
+	}
+	if effectiveRenewEvery <= threshold {
+		return
+	}
+	key := types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}
+	signature := fmt.Sprintf("%s/%s/%s/%s", ttl, discoveryEvery, monitorEvery, effectiveRenewEvery)
+	s.claimIntervalWarningMu.Lock()
+	if s.claimIntervalWarningKey == nil {
+		s.claimIntervalWarningKey = map[types.NamespacedName]string{}
+	}
+	if s.claimIntervalWarningKey[key] == signature {
+		s.claimIntervalWarningMu.Unlock()
+		return
+	}
+	s.claimIntervalWarningKey[key] = signature
+	s.claimIntervalWarningMu.Unlock()
+	s.Log.Error(fmt.Errorf("operator claim interval exceeds half TTL"), "operator claim may be taken over before the next scheduled renewal",
+		"namespace", resource.Namespace,
+		"cr", resource.Name,
+		"claimTTL", ttl.String(),
+		"halfTTL", threshold.String(),
+		"effectiveRenewInterval", effectiveRenewEvery.String(),
+		"discoveryInterval", discoveryEvery.String(),
+		"monitorInterval", monitorEvery.String(),
+	)
 }
 
 func inFlightID(kind string, key types.NamespacedName) string {

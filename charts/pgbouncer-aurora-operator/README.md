@@ -26,6 +26,13 @@ Leases. To move a CR between operator Deployments immediately, stop or exclude
 the old operator and delete `lease/pgba-claim-<cr-name>` in the release
 namespace.
 
+Claim renewal currently piggybacks on reconcile, discovery, monitor, and shared
+RDS metadata worker activity. Keep managed CR discovery/monitor intervals at or
+below half of the operator claim TTL, or raise the TTL with `extraArgs`. In a
+handoff, takeover latency is roughly `claim TTL + the other operator's next
+job/reconcile interval`; delete `lease/pgba-claim-<cr-name>` when immediate
+handoff is required.
+
 ## Install
 
 Install from the Quay OCI registry:

@@ -32,6 +32,7 @@ var ErrNotClaimOwner = errors.New("pgbounceraurora is claimed by another operato
 
 type OwnershipManager struct {
 	Client        client.Client
+	LeaseReader   client.Reader
 	OperatorID    string
 	LeaseDuration time.Duration
 	RenewInterval time.Duration
@@ -58,7 +59,7 @@ func (m *OwnershipManager) ClaimOrSkip(ctx context.Context, resource *v1alpha1.P
 	err := retry.OnError(retry.DefaultRetry, retryableClaimError, func() error {
 		outcome = claimOutcome{leaseName: key.Name}
 		lease := &coordinationv1.Lease{}
-		err := m.Client.Get(ctx, key, lease)
+		err := m.leaseReader().Get(ctx, key, lease)
 		if apierrors.IsNotFound(err) {
 			lease = claimLease(resource, key.Name, operatorID, durationSeconds, nowMicro)
 			if err := m.Client.Create(ctx, lease); err != nil {
@@ -137,6 +138,13 @@ type claimOutcome struct {
 
 func retryableClaimError(err error) bool {
 	return apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err)
+}
+
+func (m *OwnershipManager) leaseReader() client.Reader {
+	if m.LeaseReader != nil {
+		return m.LeaseReader
+	}
+	return m.Client
 }
 
 func (m *OwnershipManager) EnsureOwner(ctx context.Context, resource *v1alpha1.PgBouncerAurora, now metav1.Time) error {

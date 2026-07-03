@@ -196,6 +196,13 @@ func main() {
 	}
 	leaderElectionID, leaderElectionSource := effectiveLeaderElectionID(leaderElectionID, detectedIdentity)
 	operatorID, operatorIDSource := effectiveOperatorID(operatorID, detectedIdentity, leaderElectionID)
+	if operatorIDSource == "fallback" || (operatorIDSource == "leader-election-id" && leaderElectionSource == "fallback") {
+		ctrl.Log.Error(fmt.Errorf("operator identity fallback in use"), "operator ownership claim protection may be ineffective for multiple operator Deployments; set --operator-id or enable Deployment identity detection",
+			"operatorID", operatorID,
+			"operatorIDSource", operatorIDSource,
+			"leaderElectionIDSource", leaderElectionSource,
+		)
+	}
 	ctrl.Log.Info("operator identity configured",
 		"operatorID", operatorID,
 		"operatorIDSource", operatorIDSource,
@@ -248,6 +255,7 @@ func main() {
 	recorder := mgr.GetEventRecorder("pgbouncer-aurora-operator")
 	ownership := &controller.OwnershipManager{
 		Client:        mgr.GetClient(),
+		LeaseReader:   kubernetesAPIReader,
 		OperatorID:    operatorID,
 		LeaseDuration: operatorClaimTTL,
 		RenewInterval: operatorClaimRenewInterval,

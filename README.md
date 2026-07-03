@@ -572,6 +572,14 @@ The status field `.status.operatorClaim.operatorId` is updated when ownership is
 acquired or taken over, but heartbeat renewals are stored only in the Lease to
 avoid noisy CR status writes.
 
+Claim renewal currently piggybacks on reconcile, discovery, monitor, and shared
+RDS metadata worker activity. Keep the effective discovery/monitor intervals at
+or below half of `--operator-claim-ttl`, or increase the claim TTL. If a CR's
+configured intervals exceed half the TTL, the scheduler logs a warning because a
+mixed deployment can otherwise see ownership ping-pong. In a handoff, takeover
+latency is roughly `claim TTL + the other operator's next job/reconcile
+interval`; delete the claim Lease manually when immediate handoff is required.
+
 ### Role Binding
 
 The operator runs only within its own namespace via a namespaced **Role** ([`deploy/role.yaml`](deploy/role.yaml)) — not a ClusterRole, and it does not access resources in other namespaces. A **RoleBinding** ([`deploy/rolebinding.yaml`](deploy/rolebinding.yaml)) binds this Role to the operator ServiceAccount.
