@@ -663,7 +663,7 @@ func TestPatchPodMembershipAddsBeforeRemoving(t *testing.T) {
 	}
 }
 
-func TestPatchPodMembershipKeepsRoleDerivedReaderLabel(t *testing.T) {
+func TestPatchPodMembershipDropsRoleDerivedReaderMembership(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)
 	resource := sampleResource()
@@ -686,8 +686,8 @@ func TestPatchPodMembershipKeepsRoleDerivedReaderLabel(t *testing.T) {
 	if err := client.Get(ctx, types.NamespacedName{Name: pod.Name, Namespace: pod.Namespace}, updated); err != nil {
 		t.Fatal(err)
 	}
-	if updated.Labels[render.LabelReader] != "true" || updated.Labels[render.LabelRole] != string(v1alpha1.RoleReader) {
-		t.Fatalf("role-derived reader labels should be preserved: %#v", updated.Labels)
+	if updated.Labels[render.LabelReader] != "" || updated.Labels[render.LabelRole] != string(v1alpha1.RoleReader) {
+		t.Fatalf("role label should stay but member-reader should be traffic-driven: %#v", updated.Labels)
 	}
 }
 
@@ -1337,7 +1337,7 @@ func TestScheduledReconcileAppliesConfirmedReaderFallback(t *testing.T) {
 	}
 	reader := append([]string(nil), updated.Status.LastAppliedMembership.Reader...)
 	sort.Strings(reader)
-	if len(reader) != 2 || reader[0] != "db-new" || reader[1] != "db-old" {
+	if len(reader) != 1 || reader[0] != "db-new" {
 		t.Fatalf("scheduled reconcile should introduce writer fallback for confirmed unhealthy reader: %#v", updated.Status.LastAppliedMembership.Reader)
 	}
 	if !updated.Status.ServiceSummary.Reader.FallbackFromWriter {

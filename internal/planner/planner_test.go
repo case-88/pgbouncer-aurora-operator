@@ -224,8 +224,8 @@ func TestPlanAddsReaderRoleMembershipWithoutHealthButNotWriter(t *testing.T) {
 	if len(out.Membership.Writer) != 0 {
 		t.Fatalf("unknown writer health must not become writer membership: %#v", out.Membership.Writer)
 	}
-	if len(out.Membership.Reader) != 1 || out.Membership.Reader[0] != "db-2" {
-		t.Fatalf("declared reader role should become reader membership even before health confirmation: %#v", out.Membership.Reader)
+	if len(out.Membership.Reader) != 0 {
+		t.Fatalf("unknown reader health must not become reader traffic membership: %#v", out.Membership.Reader)
 	}
 	if out.Instances[0].Healthy || out.Instances[1].Healthy {
 		t.Fatalf("unknown health must be unhealthy by default: %#v", out.Instances)
@@ -422,8 +422,8 @@ func TestPlanDropsObservedUnhealthyPreviousReaderAfterFailureThreshold(t *testin
 	if out.Instances[0].Healthy {
 		t.Fatalf("reader instance should be unhealthy after failure threshold: %#v", out.Instances[0])
 	}
-	if len(out.Membership.Reader) != 1 || out.Membership.Reader[0] != "db-2" {
-		t.Fatalf("observed unhealthy reader role should stay in reader membership: %#v", out.Membership.Reader)
+	if len(out.Membership.Reader) != 0 {
+		t.Fatalf("observed unhealthy reader should leave reader traffic membership: %#v", out.Membership.Reader)
 	}
 }
 
@@ -707,7 +707,7 @@ func TestPlanCachedHealthIntroducesFallbackForConfirmedUnhealthyReader(t *testin
 		},
 	})
 
-	if !sameMembers(out.Membership.Reader, []string{"db-reader", "db-writer"}) {
+	if !sameMembers(out.Membership.Reader, []string{"db-writer"}) {
 		t.Fatalf("cached health should introduce writer fallback for confirmed unhealthy reader: %#v", out.Membership.Reader)
 	}
 }
@@ -724,10 +724,10 @@ func TestPlanCachedHealthDoesNotIntroduceFallbackBelowFailureThreshold(t *testin
 	}, {
 		InstanceName:        "db-reader",
 		Role:                v1alpha1.RoleReader,
-		Healthy:             false,
+		Healthy:             true,
 		ReadyReplicas:       1,
 		ConsecutiveFailures: 1,
-		Reason:              "direct db probe failed: connection refused",
+		Reason:              "preserved until failureThreshold 1/3: direct db probe failed",
 	}}
 
 	out := Plan(Input{
@@ -765,8 +765,87 @@ func TestPlanCachedHealthDoesNotIntroduceFallbackForUnprobedReader(t *testing.T)
 		},
 	})
 
-	if !sameMembers(out.Membership.Reader, []string{"db-new-reader"}) {
-		t.Fatalf("cached health should not introduce fallback for never-probed reader: %#v", out.Membership.Reader)
+	if len(out.Membership.Reader) != 0 {
+		t.Fatalf("cached health should not introduce fallback or reader membership for never-probed reader: %#v", out.Membership.Reader)
+	}
+}
+
+func TestPlanPreservesOldWriterReaderMembershipDuringWriterTransition(t *testing.T) {
+	enabled := false
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Spec.Monitor.FailureThreshold = 1
+	resource.Spec.TopologyPolicy.ReaderEmptyFallback.Enabled = &enabled
+	resource.Status.LastAppliedMembership.Writer = []string{"db-old"}
+	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{
+		{InstanceName: "db-old", Role: v1alpha1.RoleWriter},
+		{InstanceName: "db-new", Role: v1alpha1.RoleReader},
+	}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName: "db-old",
+		Role:         v1alpha1.RoleWriter,
+		Healthy:      true,
+	}}
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-new", Role: domain.RoleWriter},
+			{Name: "db-old", Role: domain.RoleReader},
+		},
+		Health: map[string]domain.HealthStatus{
+			"db-new": {Healthy: false, ReadyReplicas: 1, Reason: "new writer still recovering"},
+			"db-old": {Healthy: false, Reason: "old writer restarting"},
+		},
+	})
+
+	if len(out.Membership.Writer) != 0 {
+		t.Fatalf("planner should leave unhealthy new writer promotion to reconciler fast path: %#v", out.Membership.Writer)
+	}
+	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
+		t.Fatalf("old writer should stay in reader membership during writer transition: %#v", out.Membership.Reader)
+	}
+	oldReader := instancePlanByName(out.Instances, "db-old")
+	if oldReader == nil || oldReader.Healthy {
+		t.Fatalf("transition exception must not hide monitor unhealthy state: %#v", oldReader)
+	}
+}
+
+func TestPlanDropsUnhealthyReaderWhenWriterIsUnchanged(t *testing.T) {
+	enabled := false
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Spec.Monitor.FailureThreshold = 1
+	resource.Spec.TopologyPolicy.ReaderEmptyFallback.Enabled = &enabled
+	resource.Status.LastAppliedMembership.Writer = []string{"db-writer"}
+	resource.Status.LastAppliedMembership.Reader = []string{"db-reader"}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName: "db-writer",
+		Role:         v1alpha1.RoleWriter,
+		Healthy:      true,
+	}, {
+		InstanceName: "db-reader",
+		Role:         v1alpha1.RoleReader,
+		Healthy:      true,
+	}}
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-writer", Role: domain.RoleWriter},
+			{Name: "db-reader", Role: domain.RoleReader},
+		},
+		Health: map[string]domain.HealthStatus{
+			"db-writer": {Healthy: true},
+			"db-reader": {Healthy: false, Reason: "reader deleted"},
+		},
+	})
+
+	if !sameMembers(out.Membership.Writer, []string{"db-writer"}) {
+		t.Fatalf("writer should stay unchanged: %#v", out.Membership.Writer)
+	}
+	if len(out.Membership.Reader) != 0 {
+		t.Fatalf("unhealthy non-transition reader should leave traffic membership: %#v", out.Membership.Reader)
 	}
 }
 

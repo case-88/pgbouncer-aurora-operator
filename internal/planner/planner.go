@@ -46,6 +46,7 @@ func Plan(input Input) Output {
 	}
 
 	previous := previousInstanceStatus(input.Resource.Status.Instances)
+	discoveredWriter := singleDiscoveredWriter(input.Discovered)
 	discoveredReaderCount := 0
 	disabledDiscoveredReaderCount := 0
 	enabledDiscoveredReaderCount := 0
@@ -98,10 +99,9 @@ func Plan(input Input) Output {
 				out.Membership.Writer = append(out.Membership.Writer, observed.Name)
 			}
 		case domain.RoleReader:
-			// Reader role membership follows the declared topology role. Health still
-			// drives fallback and status, but it no longer removes role-derived reader
-			// labels from PgBouncer pods.
-			out.Membership.Reader = append(out.Membership.Reader, observed.Name)
+			if plan.Healthy {
+				out.Membership.Reader = append(out.Membership.Reader, observed.Name)
+			}
 		}
 	}
 
@@ -115,6 +115,7 @@ func Plan(input Input) Output {
 	}
 
 	stabilizeWriterMembership(input.Resource, &out, input.MissingInstances)
+	preserveWriterTransitionReaderMembership(input.Resource, &out, discoveredWriter)
 	preserveMissingReaderMembership(input.Resource, &out, input.MissingInstances)
 	applyReaderRecoveryFastPath(input.Resource, &out)
 	stabilizeReaderMembership(input.Resource, &out, input.MissingInstances, input.CachedHealth)
@@ -151,6 +152,34 @@ func instancePlansFromStatus(items []v1alpha1.InstanceStatus) []domain.InstanceP
 
 func physicalIdentityChanged(current, previous string) bool {
 	return current != "" && previous != "" && current != previous
+}
+
+func singleDiscoveredWriter(instances []domain.InstanceObservation) string {
+	writer := ""
+	for _, instance := range instances {
+		if instance.Role != domain.RoleWriter {
+			continue
+		}
+		if writer != "" {
+			return ""
+		}
+		writer = instance.Name
+	}
+	return writer
+}
+
+func singleTopologyWriter(instances []v1alpha1.InstanceTopologyStatus) string {
+	writer := ""
+	for _, instance := range instances {
+		if instance.Role != v1alpha1.RoleWriter {
+			continue
+		}
+		if writer != "" {
+			return ""
+		}
+		writer = instance.InstanceName
+	}
+	return writer
 }
 
 func applyCachedHealth(plan domain.InstancePlan, previous v1alpha1.InstanceStatus) domain.InstancePlan {
@@ -227,6 +256,40 @@ func previousMissingWriterBeforeRemoveThreshold(resource *v1alpha1.PgBouncerAuro
 	return filterEnabledInstances(resource.Spec.PgBouncer, previousMissingMembershipBeforeRemoveThreshold(resource.Status.LastAppliedMembership.Writer, missingInstances, defaultInt32(resource.Spec.TopologyPolicy.RemoveAfterMissingCount, 3)))
 }
 
+func preserveWriterTransitionReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, discoveredWriter string) {
+	if resource == nil || out == nil || len(resource.Status.LastAppliedMembership.Writer) == 0 {
+		return
+	}
+	transitionWriters := stringSet(resource.Status.LastAppliedMembership.Writer)
+	writerTransition := len(out.Membership.Writer) > 0 && !sameMembership(resource.Status.LastAppliedMembership.Writer, out.Membership.Writer)
+	for _, name := range out.Membership.Writer {
+		transitionWriters[name] = true
+	}
+	previousTopologyWriter := singleTopologyWriter(resource.Status.LastKnownTopology.Instances)
+	if previousTopologyWriter != "" && discoveredWriter != "" && previousTopologyWriter != discoveredWriter && transitionWriters[previousTopologyWriter] {
+		writerTransition = true
+		transitionWriters[discoveredWriter] = true
+	}
+	if !writerTransition {
+		return
+	}
+	reader := stringSet(out.Membership.Reader)
+	changed := false
+	for _, instance := range out.Instances {
+		if instance.Disabled || instance.Role != domain.RoleReader || !transitionWriters[instance.Name] || reader[instance.Name] {
+			continue
+		}
+		out.Membership.Reader = append(out.Membership.Reader, instance.Name)
+		reader[instance.Name] = true
+		changed = true
+	}
+	if !changed {
+		return
+	}
+	sort.Strings(out.Membership.Reader)
+	out.Reasons = append(out.Reasons, "reader membership preserved for writer transition")
+}
+
 func stabilizeReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, missingInstances []v1alpha1.MissingInstanceStatus, cachedHealth bool) {
 	if cachedHealth {
 		if !out.ReaderFallbackSuppressed && readerEmptyFallbackEnabled(resource) && len(out.Membership.Writer) > 0 && !cachedConfirmedReaderAvailable(out) {
@@ -249,6 +312,9 @@ func stabilizeReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, 
 			out.Reasons = append(out.Reasons, "reader fallback to writer: no confirmed reader")
 			return
 		}
+	}
+	if cachedHealth {
+		return
 	}
 	if len(out.Membership.Reader) > 0 {
 		return
@@ -471,6 +537,19 @@ func previousCurrentMembership(previous []string, current []string) []string {
 		return nil
 	}
 	return out
+}
+
+func sameMembership(left []string, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	leftSet := stringSet(left)
+	for _, value := range right {
+		if !leftSet[value] {
+			return false
+		}
+	}
+	return true
 }
 
 func preserveMissingReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, missingInstances []v1alpha1.MissingInstanceStatus) {
