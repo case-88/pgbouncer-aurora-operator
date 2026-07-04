@@ -2053,16 +2053,16 @@ func desiredPodMembershipIntent(labels map[string]string, instanceName string, w
 	}
 	switch intent.Role {
 	case v1alpha1.RoleReader:
-		intent.Reader = true
+		// role=reader is the declared topology/rollout label. member-reader is
+		// traffic membership and must come from the planner, not from role alone.
 	case v1alpha1.RoleWriter:
 		// A writer pod only carries member-reader when readerEmptyFallback adds
 		// a temporary writer-as-reader exception.
 	default:
 		// Missing previous writers can have their Deployment template flipped to
-		// reader before discovery returns them. Preserve that declared role label
-		// instead of treating it as an unconfirmed reader exception.
+		// reader before discovery returns them. Preserve that declared role label,
+		// but do not revive Service membership from it.
 		if currentRole == v1alpha1.RoleReader {
-			intent.Reader = true
 			intent.Role = v1alpha1.RoleReader
 		}
 		if currentRole == v1alpha1.RoleWriter && intent.Writer {

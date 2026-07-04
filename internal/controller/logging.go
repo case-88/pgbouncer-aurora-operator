@@ -178,8 +178,5 @@ func healthChangeSummary(status v1alpha1.InstanceStatus, plan domain.InstancePla
 	if status.ReadyReplicas != plan.ReadyReplicas || status.DesiredReplicas != plan.Replicas {
 		changes = append(changes, fmt.Sprintf("ready=%d/%d->%d/%d", status.ReadyReplicas, status.DesiredReplicas, plan.ReadyReplicas, plan.Replicas))
 	}
-	if status.Reason != plan.Reason {
-		changes = append(changes, fmt.Sprintf("reason=%s->%s", truncateLogValue(status.Reason), truncateLogValue(plan.Reason)))
-	}
 	return strings.Join(changes, ",")
 }
