@@ -3480,6 +3480,76 @@ func TestReconcileAppliesRoleTemplateLabelsOnWriterChange(t *testing.T) {
 	}
 }
 
+func TestReconcileClearsWriterReaderFallbackWithoutDeploymentRollout(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	resource := sampleResource()
+	plan := planner.Output{
+		Instances: []domain.InstancePlan{{
+			InstanceObservation: domain.InstanceObservation{Name: "db-new", Endpoint: "db-new.example", Port: 5432, Role: domain.RoleWriter},
+			Healthy:             true,
+			ReadyReplicas:       1,
+			Replicas:            2,
+		}, {
+			InstanceObservation: domain.InstanceObservation{Name: "db-old", Endpoint: "db-old.example", Port: 5432, Role: domain.RoleReader},
+			Healthy:             true,
+			ReadyReplicas:       1,
+			Replicas:            2,
+		}},
+		Membership: domain.ServiceMembership{
+			Writer: []string{"db-new"},
+			Reader: []string{"db-old"},
+		},
+	}
+	newDeployment := render.InstanceDeployment(render.InstanceRenderInput{
+		Owner:    resource,
+		Instance: domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-new", Endpoint: "db-new.example", Port: 5432, Role: domain.RoleWriter}, Healthy: true, ReadyReplicas: 1, Replicas: 2},
+		Traffic:  render.TrafficTrueValue,
+	})
+	oldDeployment := render.InstanceDeployment(render.InstanceRenderInput{
+		Owner:    resource,
+		Instance: domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-old", Endpoint: "db-old.example", Port: 5432, Role: domain.RoleReader}, Healthy: true, ReadyReplicas: 1, Replicas: 2},
+		Traffic:  render.TrafficTrueValue,
+	})
+
+	clientForDrift := fake.NewClientBuilder().WithScheme(scheme).Build()
+	reconcilerForDrift := &PgBouncerAuroraReconciler{Client: clientForDrift, Scheme: scheme}
+	drifted, err := reconcilerForDrift.deploymentTemplateDrifted(ctx, resource, plan, &appsv1.DeploymentList{Items: []appsv1.Deployment{*newDeployment, *oldDeployment}})
+	if err != nil {
+		t.Fatalf("deployment drift check failed: %v", err)
+	}
+	if drifted {
+		t.Fatalf("clearing writer reader fallback must not require deployment template rollout")
+	}
+
+	newWriterPod := readyManagedPod(resource, "pod-db-new", "db-new")
+	newWriterPod.Labels[render.LabelWriter] = "true"
+	newWriterPod.Labels[render.LabelReader] = "true"
+	newWriterPod.Labels[render.LabelRole] = string(v1alpha1.RoleWriter)
+	newWriterPod.Labels[render.LabelTraffic] = render.TrafficTrueValue
+	oldReaderPod := readyManagedPod(resource, "pod-db-old", "db-old")
+	oldReaderPod.Labels[render.LabelReader] = "true"
+	oldReaderPod.Labels[render.LabelRole] = string(v1alpha1.RoleReader)
+	oldReaderPod.Labels[render.LabelTraffic] = render.TrafficTrueValue
+
+	client := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(resource, newWriterPod, oldReaderPod).
+		Build()
+	reconciler := &PgBouncerAuroraReconciler{Client: client, Scheme: scheme}
+	if err := reconciler.patchPodMembership(ctx, resource, plan, nil); err != nil {
+		t.Fatalf("patch pod membership failed: %v", err)
+	}
+	updatedWriterPod := &corev1.Pod{}
+	if err := client.Get(ctx, types.NamespacedName{Name: "pod-db-new", Namespace: resource.Namespace}, updatedWriterPod); err != nil {
+		t.Fatalf("get updated writer pod failed: %v", err)
+	}
+	if updatedWriterPod.Labels[render.LabelReader] != "" {
+		t.Fatalf("writer fallback reader label should be removed by live pod patch: %#v", updatedWriterPod.Labels)
+	}
+}
+
 func TestReconcilePatchesMissingPreviousWriterTemplateRole(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)
