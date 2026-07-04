@@ -54,16 +54,21 @@ func NewRDSMetadataResolver(ctx context.Context, region string) (*RDSMetadataRes
 }
 
 func (r *RDSMetadataResolver) Resolve(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instanceNames []string) (map[string]InstanceMetadata, error) {
+	result, err := r.ResolveFresh(ctx, resource, instanceNames)
+	return result.Instances, err
+}
+
+func (r *RDSMetadataResolver) ResolveFresh(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instanceNames []string) (MetadataResult, error) {
 	logger := log.FromContext(ctx)
 	if r.Client == nil {
-		return nil, fmt.Errorf("rds client is nil")
+		return MetadataResult{}, fmt.Errorf("rds client is nil")
 	}
 	clusterName := ""
 	if resource != nil {
 		clusterName = strings.TrimSpace(resource.Spec.Discovery.ClusterName)
 	}
 	if clusterName == "" {
-		return nil, fmt.Errorf("discovery.clusterName is required for RDS metadata inventory")
+		return MetadataResult{}, fmt.Errorf("discovery.clusterName is required for RDS metadata inventory")
 	}
 	now := r.now()
 	r.prune(now)
@@ -80,20 +85,20 @@ func (r *RDSMetadataResolver) Resolve(ctx context.Context, resource *v1alpha1.Pg
 				"instances", len(cached),
 				"ttl", r.cacheTTL().String(),
 			)
-			return cached, nil
+			return MetadataResult{Instances: cached, Fresh: true}, nil
 		}
 		if len(reappearedNames) > 0 {
 			logger.V(1).Info("rds metadata cache bypassed",
 				"cluster", clusterName,
 				"reason", "previously missing instance reappeared",
 			)
-			return map[string]InstanceMetadata{}, nil
+			return MetadataResult{Instances: map[string]InstanceMetadata{}}, nil
 		}
 		logger.V(1).Info("rds metadata cache miss; using aurora replica status only",
 			"cluster", clusterName,
 			"requestedInstances", len(requestedNames),
 		)
-		return map[string]InstanceMetadata{}, nil
+		return MetadataResult{Instances: map[string]InstanceMetadata{}}, nil
 	}
 	if !forceRefresh {
 		if cached, ok := r.clusterCached(clusterName, requestedNames, now); ok {
@@ -102,7 +107,7 @@ func (r *RDSMetadataResolver) Resolve(ctx context.Context, resource *v1alpha1.Pg
 				"instances", len(cached),
 				"ttl", r.cacheTTL().String(),
 			)
-			return cached, nil
+			return MetadataResult{Instances: cached, Fresh: true}, nil
 		}
 	} else {
 		logger.V(1).Info("rds metadata cache bypassed",
@@ -110,7 +115,8 @@ func (r *RDSMetadataResolver) Resolve(ctx context.Context, resource *v1alpha1.Pg
 			"reason", "previously missing instance reappeared",
 		)
 	}
-	return r.RefreshCluster(ctx, clusterName)
+	metadata, err := r.RefreshCluster(ctx, clusterName)
+	return MetadataResult{Instances: metadata, Fresh: err == nil}, err
 }
 
 func (r *RDSMetadataResolver) RefreshCluster(ctx context.Context, clusterName string) (map[string]InstanceMetadata, error) {

@@ -2464,6 +2464,9 @@ func missingInstancesFor(resource *v1alpha1.PgBouncerAurora, discovery domain.Di
 			item = mergeMissingInstanceTopology(item, topology)
 		}
 		item.MissingCount++
+		if shouldBypassMissingDebounceWithRDSMetadata(discovery, previous[name]) && item.MissingCount < missingDebounceThreshold() {
+			item.MissingCount = missingDebounceThreshold()
+		}
 		if item.FirstMissingTime == nil {
 			item.FirstMissingTime = cloneTime(now)
 		}
@@ -2471,6 +2474,26 @@ func missingInstancesFor(resource *v1alpha1.PgBouncerAurora, discovery domain.Di
 		out = append(out, item)
 	}
 	return out
+}
+
+func shouldBypassMissingDebounceWithRDSMetadata(discovery domain.DiscoveryResult, topology v1alpha1.InstanceTopologyStatus) bool {
+	if topology.InstanceName == "" || topology.Role != v1alpha1.RoleReader || !discovery.RDSMetadataFresh {
+		return false
+	}
+	status, found := rdsMetadataStatus(discovery.RDSMetadata, topology.InstanceName)
+	if !found {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(status), "deleting")
+}
+
+func rdsMetadataStatus(items []domain.RDSMetadataObservation, instanceName string) (string, bool) {
+	for _, item := range items {
+		if item.InstanceName == instanceName {
+			return item.Status, true
+		}
+	}
+	return "", false
 }
 
 func mergeMissingInstanceTopology(item v1alpha1.MissingInstanceStatus, topology v1alpha1.InstanceTopologyStatus) v1alpha1.MissingInstanceStatus {

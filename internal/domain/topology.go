@@ -19,9 +19,16 @@ type InstanceObservation struct {
 }
 
 type DiscoveryResult struct {
-	Trusted   bool
-	Instances []InstanceObservation
-	Reason    string
+	Trusted          bool
+	Instances        []InstanceObservation
+	Reason           string
+	RDSMetadataFresh bool
+	RDSMetadata      []RDSMetadataObservation
+}
+
+type RDSMetadataObservation struct {
+	InstanceName string
+	Status       string
 }
 
 type HealthStatus struct {

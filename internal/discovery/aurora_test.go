@@ -34,6 +34,25 @@ func (f *fakeMetadataResolver) Resolve(ctx context.Context, resource *v1alpha1.P
 	return f.metadata, f.err
 }
 
+type fakeFreshMetadataResolver struct {
+	metadata    map[string]InstanceMetadata
+	err         error
+	fresh       bool
+	seen        []string
+	hasDeadline bool
+}
+
+func (f *fakeFreshMetadataResolver) Resolve(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instanceNames []string) (map[string]InstanceMetadata, error) {
+	result, err := f.ResolveFresh(ctx, resource, instanceNames)
+	return result.Instances, err
+}
+
+func (f *fakeFreshMetadataResolver) ResolveFresh(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instanceNames []string) (MetadataResult, error) {
+	f.seen = append([]string{}, instanceNames...)
+	_, f.hasDeadline = ctx.Deadline()
+	return MetadataResult{Instances: f.metadata, Fresh: f.fresh}, f.err
+}
+
 func TestRoleFromSessionID(t *testing.T) {
 	if got := RoleFromSessionID("MASTER_SESSION_ID"); got != domain.RoleWriter {
 		t.Fatalf("role = %s", got)
@@ -332,6 +351,29 @@ func TestProviderResolvesUniqueSortedMetadata(t *testing.T) {
 	}
 }
 
+func TestProviderPropagatesFreshRDSMetadataObservations(t *testing.T) {
+	metadata := sampleMetadata()
+	meta := metadata["db-2"]
+	meta.Status = "deleting"
+	metadata["db-2"] = meta
+	resolver := &fakeFreshMetadataResolver{metadata: metadata, fresh: true}
+	provider := Provider{Rows: fakeRowsSource{rows: sampleRows()}, Metadata: resolver}
+
+	result, err := provider.Discover(context.Background(), sampleResource())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.RDSMetadataFresh {
+		t.Fatalf("fresh metadata flag not propagated: %#v", result)
+	}
+	if !reflect.DeepEqual(resolver.seen, []string{"db-1", "db-2"}) {
+		t.Fatalf("resolved names = %#v", resolver.seen)
+	}
+	if got, ok := rdsObservationStatus(result.RDSMetadata, "db-2"); !ok || got != "deleting" {
+		t.Fatalf("metadata observations missing deleting status: %#v", result.RDSMetadata)
+	}
+}
+
 func TestProviderIgnoresMetadataStatusForTrafficDecision(t *testing.T) {
 	resource := sampleResource()
 	metadata := sampleMetadata()
@@ -446,6 +488,15 @@ func TestProviderReturnsUntrustedOnSourceError(t *testing.T) {
 	if result.Trusted || !strings.Contains(result.Reason, "query failed") {
 		t.Fatalf("result = %#v", result)
 	}
+}
+
+func rdsObservationStatus(items []domain.RDSMetadataObservation, instanceName string) (string, bool) {
+	for _, item := range items {
+		if item.InstanceName == instanceName {
+			return item.Status, true
+		}
+	}
+	return "", false
 }
 
 func sampleResource() *v1alpha1.PgBouncerAurora {

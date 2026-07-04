@@ -2700,6 +2700,97 @@ func TestReconcilePreservesMissingInstanceBeforeRemoveThreshold(t *testing.T) {
 	}
 }
 
+func TestMissingInstancesForFreshRDSMetadataBypassesReaderDebounce(t *testing.T) {
+	now := metav1.NewTime(time.Now().Truncate(time.Second))
+	for _, tc := range []struct {
+		name           string
+		metadata       []domain.RDSMetadataObservation
+		wantMissingCnt int32
+	}{
+		{
+			name: "reader deleting",
+			metadata: []domain.RDSMetadataObservation{
+				{InstanceName: "db-1", Status: "available"},
+				{InstanceName: "db-old", Status: "deleting"},
+			},
+			wantMissingCnt: missingDebounceThreshold(),
+		},
+		{
+			name:           "reader absent from fresh metadata",
+			metadata:       []domain.RDSMetadataObservation{{InstanceName: "db-1", Status: "available"}},
+			wantMissingCnt: missingDebounceThreshold(),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resource := sampleResource()
+			resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{
+				{InstanceName: "db-1", Role: v1alpha1.RoleWriter},
+				{InstanceName: "db-old", Role: v1alpha1.RoleReader},
+			}
+			discovery := domain.DiscoveryResult{
+				Trusted: true,
+				Instances: []domain.InstanceObservation{
+					{Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleWriter},
+				},
+				RDSMetadataFresh: true,
+				RDSMetadata:      tc.metadata,
+			}
+
+			missing := missingInstancesFor(resource, discovery, true, now)
+			if len(missing) != 1 || missing[0].InstanceName != "db-old" || missing[0].MissingCount != tc.wantMissingCnt {
+				t.Fatalf("fresh metadata should bypass reader missing debounce: %#v", missing)
+			}
+		})
+	}
+}
+
+func TestMissingInstancesForStaleRDSMetadataDoesNotBypassReaderDebounce(t *testing.T) {
+	now := metav1.NewTime(time.Now().Truncate(time.Second))
+	resource := sampleResource()
+	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{
+		{InstanceName: "db-1", Role: v1alpha1.RoleWriter},
+		{InstanceName: "db-old", Role: v1alpha1.RoleReader},
+	}
+	discovery := domain.DiscoveryResult{
+		Trusted: true,
+		Instances: []domain.InstanceObservation{
+			{Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleWriter},
+		},
+		RDSMetadataFresh: false,
+		RDSMetadata: []domain.RDSMetadataObservation{
+			{InstanceName: "db-1", Status: "available"},
+			{InstanceName: "db-old", Status: "deleting"},
+		},
+	}
+
+	missing := missingInstancesFor(resource, discovery, true, now)
+	if len(missing) != 1 || missing[0].InstanceName != "db-old" || missing[0].MissingCount != 1 {
+		t.Fatalf("stale metadata must not bypass missing debounce: %#v", missing)
+	}
+}
+
+func TestMissingInstancesForFreshRDSMetadataDoesNotBypassWriterDebounce(t *testing.T) {
+	now := metav1.NewTime(time.Now().Truncate(time.Second))
+	resource := sampleResource()
+	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{
+		{InstanceName: "db-old-writer", Role: v1alpha1.RoleWriter},
+		{InstanceName: "db-1", Role: v1alpha1.RoleReader},
+	}
+	discovery := domain.DiscoveryResult{
+		Trusted: true,
+		Instances: []domain.InstanceObservation{
+			{Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleReader},
+		},
+		RDSMetadataFresh: true,
+		RDSMetadata:      []domain.RDSMetadataObservation{{InstanceName: "db-1", Status: "available"}},
+	}
+
+	missing := missingInstancesFor(resource, discovery, true, now)
+	if len(missing) != 1 || missing[0].InstanceName != "db-old-writer" || missing[0].MissingCount != 1 {
+		t.Fatalf("fresh metadata must not bypass writer missing debounce: %#v", missing)
+	}
+}
+
 func TestReconcileDeletesRemovedInstanceAfterRetention(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)

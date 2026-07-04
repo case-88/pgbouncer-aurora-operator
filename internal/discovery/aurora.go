@@ -40,6 +40,15 @@ type MetadataResolver interface {
 	Resolve(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instanceNames []string) (map[string]InstanceMetadata, error)
 }
 
+type FreshMetadataResolver interface {
+	ResolveFresh(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instanceNames []string) (MetadataResult, error)
+}
+
+type MetadataResult struct {
+	Instances map[string]InstanceMetadata
+	Fresh     bool
+}
+
 type Provider struct {
 	Rows     RowSource
 	Metadata MetadataResolver
@@ -60,20 +69,31 @@ func (p Provider) Discover(ctx context.Context, resource *v1alpha1.PgBouncerAuro
 		}
 	}
 	metadata := map[string]InstanceMetadata{}
+	metadataFresh := false
 	metadataErr := ""
 	if p.Metadata != nil && len(instanceNames) > 0 {
 		metadataCtx, cancel := context.WithTimeout(ctx, metadataTimeout(resource))
 		defer cancel()
-		metadata, err = p.Metadata.Resolve(metadataCtx, resource, uniqueSorted(instanceNames))
+		if freshResolver, ok := p.Metadata.(FreshMetadataResolver); ok {
+			result, resolveErr := freshResolver.ResolveFresh(metadataCtx, resource, uniqueSorted(instanceNames))
+			metadata = result.Instances
+			metadataFresh = result.Fresh
+			err = resolveErr
+		} else {
+			metadata, err = p.Metadata.Resolve(metadataCtx, resource, uniqueSorted(instanceNames))
+		}
 		if err != nil {
 			metadataErr = err.Error()
 			log.FromContext(ctx).Error(err, "rds metadata resolve failed; using aurora replica status only",
 				"component", "rdsMetadata",
 			)
 			metadata = map[string]InstanceMetadata{}
+			metadataFresh = false
 		}
 	}
 	result := BuildResult(resource, rows, metadata)
+	result.RDSMetadataFresh = metadataFresh
+	result.RDSMetadata = rdsMetadataObservations(metadata)
 	if metadataErr != "" {
 		result.Reason = fmt.Sprintf("%s; rds metadata refresh failed; using fallback", result.Reason)
 	}
@@ -134,6 +154,21 @@ func BuildResult(resource *v1alpha1.PgBouncerAurora, rows []AuroraReplicaStatusR
 	}
 	sort.Slice(instances, func(i, j int) bool { return instances[i].Name < instances[j].Name })
 	return domain.DiscoveryResult{Trusted: true, Instances: instances, Reason: "aurora discovery succeeded"}
+}
+
+func rdsMetadataObservations(metadata map[string]InstanceMetadata) []domain.RDSMetadataObservation {
+	if len(metadata) == 0 {
+		return nil
+	}
+	out := make([]domain.RDSMetadataObservation, 0, len(metadata))
+	for _, item := range metadata {
+		if strings.TrimSpace(item.InstanceName) == "" {
+			continue
+		}
+		out = append(out, domain.RDSMetadataObservation{InstanceName: item.InstanceName, Status: item.Status})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].InstanceName < out[j].InstanceName })
+	return out
 }
 
 func RoleFromSessionID(sessionID string) domain.Role {
