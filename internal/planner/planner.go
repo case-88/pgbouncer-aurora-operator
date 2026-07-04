@@ -268,7 +268,6 @@ func preserveWriterTransitionReaderMembership(resource *v1alpha1.PgBouncerAurora
 	previousTopologyWriter := singleTopologyWriter(resource.Status.LastKnownTopology.Instances)
 	if previousTopologyWriter != "" && discoveredWriter != "" && previousTopologyWriter != discoveredWriter && transitionWriters[previousTopologyWriter] {
 		writerTransition = true
-		transitionWriters[discoveredWriter] = true
 	}
 	if !writerTransition {
 		return
