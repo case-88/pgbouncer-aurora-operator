@@ -10,6 +10,7 @@ import (
 	"github.com/go-logr/logr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	auroradiscovery "github.com/case-88/pgbouncer-aurora-operator/internal/discovery"
@@ -80,6 +81,32 @@ func TestRDSMetadataWorkerCoalescesRequestedRefreshes(t *testing.T) {
 	want := []string{"pg-a", "pg-b", "pg-c"}
 	if !reflect.DeepEqual(refresher.clusters, want) {
 		t.Fatalf("requested clusters = %#v, want %#v", refresher.clusters, want)
+	}
+}
+
+func TestRDSMetadataWorkerEnqueuesMatchingCRAfterRefresh(t *testing.T) {
+	scheme := testScheme(t)
+	first := metadataWorkerResource("first", "pg-a")
+	second := metadataWorkerResource("second", "pg-b")
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(first, second).Build()
+	events := make(chan event.GenericEvent, 2)
+	worker := RDSMetadataWorker{
+		Client:    c,
+		Refresher: &recordingRefresher{},
+		Events:    events,
+		Namespace: first.Namespace,
+		WatchName: "*",
+	}
+
+	worker.refresh(context.Background())
+
+	got := map[string]bool{}
+	for len(events) > 0 {
+		event := <-events
+		got[event.Object.GetName()] = true
+	}
+	if !got["first"] || !got["second"] || len(got) != 2 {
+		t.Fatalf("metadata refresh should enqueue matching CRs: %#v", got)
 	}
 }
 

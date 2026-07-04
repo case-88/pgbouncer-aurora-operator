@@ -10,6 +10,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	auroradiscovery "github.com/case-88/pgbouncer-aurora-operator/internal/discovery"
@@ -24,6 +25,7 @@ type RDSMetadataWorker struct {
 	Client         client.Client
 	Refresher      RDSMetadataRefresher
 	Requests       <-chan RDSMetadataRefreshRequest
+	Events         chan<- event.GenericEvent
 	Namespace      string
 	WatchName      string
 	Interval       time.Duration
@@ -191,7 +193,9 @@ func (w *RDSMetadataWorker) refresh(ctx context.Context) {
 		if err != nil {
 			failures++
 			w.Log.Error(err, "rds metadata cluster refresh failed", "cluster", cluster)
+			continue
 		}
+		w.enqueueCluster(ctx, cluster)
 	}
 	w.Log.V(1).Info("rds metadata refresh completed",
 		"clusters", len(clusters),
@@ -218,7 +222,9 @@ func (w *RDSMetadataWorker) refreshRequested(ctx context.Context, initial []RDSM
 		if err != nil {
 			failures++
 			w.Log.Error(err, "requested rds metadata cluster refresh failed", "cluster", cluster)
+			continue
 		}
+		w.enqueueCluster(ctx, cluster)
 	}
 	w.Log.V(1).Info("requested rds metadata refresh completed",
 		"clusters", len(clusters),
@@ -262,6 +268,35 @@ func requestedClusterNames(requests []RDSMetadataRefreshRequest) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func (w *RDSMetadataWorker) enqueueCluster(ctx context.Context, clusterName string) {
+	if w.Events == nil || w.Client == nil {
+		return
+	}
+	list := &v1alpha1.PgBouncerAuroraList{}
+	if err := w.Client.List(ctx, list, client.InNamespace(w.Namespace)); err != nil {
+		w.Log.Error(err, "rds metadata enqueue list failed", "cluster", clusterName)
+		return
+	}
+	for i := range list.Items {
+		resource := &list.Items[i]
+		if !schedulerMatchesWatchName(w.WatchName, resource.Name) {
+			continue
+		}
+		if strings.TrimSpace(resource.Spec.Discovery.ClusterName) != clusterName {
+			continue
+		}
+		select {
+		case w.Events <- event.GenericEvent{Object: resource}:
+		default:
+			w.Log.Info("metadata refresh event dropped; scheduler queue full",
+				"namespace", resource.Namespace,
+				"cr", resource.Name,
+				"cluster", clusterName,
+			)
+		}
+	}
 }
 
 func (w *RDSMetadataWorker) clusterNames(ctx context.Context) ([]string, error) {

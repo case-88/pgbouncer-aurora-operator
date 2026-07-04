@@ -305,6 +305,7 @@ func main() {
 			Client:    mgr.GetClient(),
 			Refresher: metadataResolver,
 			Requests:  rdsMetadataRequests,
+			Events:    scheduleEvents,
 			Namespace: watchNamespace,
 			WatchName: watchTarget,
 			Interval:  rdsMetadataRefreshInterval,
