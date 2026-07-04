@@ -289,7 +289,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			)
 		}
 		applyStarted := time.Now()
-		if err := r.applyDesired(ctx, resource, plan); err != nil {
+		if err := r.applyDesiredWorkloads(ctx, resource, plan); err != nil {
 			log.Error(err, "apply desired failed")
 			return ctrl.Result{}, err
 		}
@@ -315,6 +315,10 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 		if err := r.patchPodMembership(ctx, resource, plan, missingInstances); err != nil {
 			log.Error(err, "patch pod membership failed")
+			return ctrl.Result{}, err
+		}
+		if err := r.applyRoleServices(ctx, resource); err != nil {
+			log.Error(err, "apply role services failed")
 			return ctrl.Result{}, err
 		}
 		log.Info("apply completed",
@@ -1428,6 +1432,13 @@ func topologyChanged(instances []domain.InstanceObservation, statuses []v1alpha1
 }
 
 func (r *PgBouncerAuroraReconciler) applyDesired(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output) error {
+	if err := r.applyDesiredWorkloads(ctx, resource, plan); err != nil {
+		return err
+	}
+	return r.applyRoleServices(ctx, resource)
+}
+
+func (r *PgBouncerAuroraReconciler) applyDesiredWorkloads(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output) error {
 	authFileHash := ""
 	activeInstances := activePlanInstances(plan.Instances)
 	if len(activeInstances) > 0 {
@@ -1446,6 +1457,13 @@ func (r *PgBouncerAuroraReconciler) applyDesired(ctx context.Context, resource *
 			}
 		}
 	}
+	if err := r.cleanupDisabledInstanceResources(ctx, resource, plan); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (r *PgBouncerAuroraReconciler) applyRoleServices(ctx context.Context, resource *v1alpha1.PgBouncerAurora) error {
 	for _, role := range []v1alpha1.Role{v1alpha1.RoleWriter, v1alpha1.RoleReader} {
 		service := render.RoleService(resource, role)
 		if service == nil {
@@ -1459,9 +1477,6 @@ func (r *PgBouncerAuroraReconciler) applyDesired(ctx context.Context, resource *
 		}
 	}
 	if err := r.cleanupStaleRoleServices(ctx, resource); err != nil {
-		return err
-	}
-	if err := r.cleanupDisabledInstanceResources(ctx, resource, plan); err != nil {
 		return err
 	}
 	return nil
@@ -1498,7 +1513,8 @@ func (r *PgBouncerAuroraReconciler) patchMissingPreviousWriterTemplates(ctx cont
 }
 
 // detachRetainedInstanceTemplates strips Writer/Reader Service membership
-// labels from Deployments of instances past removeAfterMissingCount.
+// labels and marks traffic=none on Deployments of instances past
+// removeAfterMissingCount.
 // removedInstanceRetention preserves the resources, not traffic membership:
 // the resulting rollout replaces pods with ones that never match the role
 // Service selectors, draining stale client connections gracefully. The role
@@ -1511,14 +1527,22 @@ func (r *PgBouncerAuroraReconciler) detachRetainedInstanceTemplates(ctx context.
 			if err := r.Get(ctx, key, deployment); err != nil {
 				return client.IgnoreNotFound(err)
 			}
-			if !deploymentHasMembershipLabels(deployment) {
+			if !deploymentHasTrafficMembershipDrift(deployment) {
 				return nil
 			}
 			patched := deployment.DeepCopy()
+			if patched.Labels == nil {
+				patched.Labels = map[string]string{}
+			}
+			if patched.Spec.Template.Labels == nil {
+				patched.Spec.Template.Labels = map[string]string{}
+			}
 			delete(patched.Labels, render.LabelWriter)
 			delete(patched.Labels, render.LabelReader)
+			patched.Labels[render.LabelTraffic] = render.TrafficNoneValue
 			delete(patched.Spec.Template.Labels, render.LabelWriter)
 			delete(patched.Spec.Template.Labels, render.LabelReader)
+			patched.Spec.Template.Labels[render.LabelTraffic] = render.TrafficNoneValue
 			return r.Patch(ctx, patched, client.MergeFrom(deployment))
 		})
 		if err != nil {
@@ -1528,9 +1552,11 @@ func (r *PgBouncerAuroraReconciler) detachRetainedInstanceTemplates(ctx context.
 	return nil
 }
 
-func deploymentHasMembershipLabels(deployment *appsv1.Deployment) bool {
+func deploymentHasTrafficMembershipDrift(deployment *appsv1.Deployment) bool {
 	for _, labels := range []map[string]string{deployment.Labels, deployment.Spec.Template.Labels} {
-		if labels[render.LabelWriter] != "" || labels[render.LabelReader] != "" {
+		if labels[render.LabelWriter] != "" ||
+			labels[render.LabelReader] != "" ||
+			labels[render.LabelTraffic] != render.TrafficNoneValue {
 			return true
 		}
 	}
@@ -1550,7 +1576,7 @@ func retainedTemplateMembershipDrifted(resource *v1alpha1.PgBouncerAurora, plan 
 		if !detached[deployment.Labels[render.LabelInstance]] {
 			continue
 		}
-		if deploymentHasMembershipLabels(deployment) {
+		if deploymentHasTrafficMembershipDrift(deployment) {
 			return true
 		}
 	}
@@ -1589,7 +1615,8 @@ func roleTemplateLabelsExact(deploymentLabels map[string]string, templateLabels 
 	return roleMembershipLabelExact(deploymentLabels, role) &&
 		roleMembershipLabelExact(templateLabels, role) &&
 		boolMembershipLabelExact(templateLabels, render.LabelWriter, role == v1alpha1.RoleWriter) &&
-		boolMembershipLabelExact(templateLabels, render.LabelReader, role == v1alpha1.RoleReader)
+		boolMembershipLabelExact(templateLabels, render.LabelReader, role == v1alpha1.RoleReader) &&
+		trafficLabelExact(templateLabels, render.TrafficTrueValue)
 }
 
 func (r *PgBouncerAuroraReconciler) cleanupStaleRoleServices(ctx context.Context, resource *v1alpha1.PgBouncerAurora) error {
@@ -1959,7 +1986,8 @@ func (r *PgBouncerAuroraReconciler) patchPodMembershipAdditions(
 		intent := desiredPodMembershipIntent(current.Labels, instanceName, writer, reader, roles, detached)
 		if (!intent.Writer || current.Labels[render.LabelWriter] == "true") &&
 			(!intent.Reader || current.Labels[render.LabelReader] == "true") &&
-			(intent.Role == "" || current.Labels[render.LabelRole] == string(intent.Role)) {
+			(intent.Role == "" || current.Labels[render.LabelRole] == string(intent.Role)) &&
+			(intent.Traffic == "" || current.Labels[render.LabelTraffic] == intent.Traffic) {
 			updated = current
 			return nil
 		}
@@ -1975,6 +2003,9 @@ func (r *PgBouncerAuroraReconciler) patchPodMembershipAdditions(
 		}
 		if intent.Role != "" {
 			patched.Labels[render.LabelRole] = string(intent.Role)
+		}
+		if intent.Traffic != "" {
+			patched.Labels[render.LabelTraffic] = intent.Traffic
 		}
 		if err := r.Patch(ctx, patched, client.MergeFrom(current)); err != nil {
 			updated = nil
@@ -2016,14 +2047,16 @@ func (r *PgBouncerAuroraReconciler) patchPodMembershipExact(
 		} else {
 			delete(patched.Labels, render.LabelRole)
 		}
+		setTrafficLabel(patched.Labels, intent.Traffic)
 		return client.IgnoreNotFound(r.Patch(ctx, patched, client.MergeFrom(current)))
 	})
 }
 
 type podMembershipIntent struct {
-	Writer bool
-	Reader bool
-	Role   v1alpha1.Role
+	Writer  bool
+	Reader  bool
+	Role    v1alpha1.Role
+	Traffic string
 }
 
 func desiredPodMembershipIntent(labels map[string]string, instanceName string, writer map[string]bool, reader map[string]bool, roles map[string]v1alpha1.Role, detached map[string]bool) podMembershipIntent {
@@ -2032,6 +2065,9 @@ func desiredPodMembershipIntent(labels map[string]string, instanceName string, w
 		Reader: reader[instanceName],
 		Role:   roles[instanceName],
 	}
+	if instanceName != "" {
+		intent.Traffic = render.TrafficTrueValue
+	}
 	currentRole := v1alpha1.Role(labels[render.LabelRole])
 	if detached[instanceName] {
 		// The instance exceeded removeAfterMissingCount and is only retained
@@ -2039,6 +2075,7 @@ func desiredPodMembershipIntent(labels map[string]string, instanceName string, w
 		// observability but never revive Service membership from it.
 		intent.Writer = false
 		intent.Reader = false
+		intent.Traffic = render.TrafficNoneValue
 		if currentRole == v1alpha1.RoleReader || currentRole == v1alpha1.RoleWriter {
 			intent.Role = currentRole
 		}
@@ -2068,7 +2105,8 @@ func desiredPodMembershipIntent(labels map[string]string, instanceName string, w
 func membershipLabelsExact(labels map[string]string, intent podMembershipIntent) bool {
 	return boolMembershipLabelExact(labels, render.LabelWriter, intent.Writer) &&
 		boolMembershipLabelExact(labels, render.LabelReader, intent.Reader) &&
-		roleMembershipLabelExact(labels, intent.Role)
+		roleMembershipLabelExact(labels, intent.Role) &&
+		trafficLabelExact(labels, intent.Traffic)
 }
 
 func boolMembershipLabelExact(labels map[string]string, key string, desired bool) bool {
@@ -2083,6 +2121,14 @@ func roleMembershipLabelExact(labels map[string]string, desired v1alpha1.Role) b
 	value, exists := labels[render.LabelRole]
 	if desired != "" {
 		return exists && value == string(desired)
+	}
+	return !exists
+}
+
+func trafficLabelExact(labels map[string]string, desired string) bool {
+	value, exists := labels[render.LabelTraffic]
+	if desired != "" {
+		return exists && value == desired
 	}
 	return !exists
 }
@@ -2160,6 +2206,14 @@ func setBoolLabel(labels map[string]string, key string, value bool) {
 		return
 	}
 	delete(labels, key)
+}
+
+func setTrafficLabel(labels map[string]string, value string) {
+	if value == "" {
+		delete(labels, render.LabelTraffic)
+		return
+	}
+	labels[render.LabelTraffic] = value
 }
 
 func (r *PgBouncerAuroraReconciler) updateStatus(

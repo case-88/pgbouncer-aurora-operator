@@ -163,6 +163,9 @@ func TestRoleServiceSelector(t *testing.T) {
 	if svc.Spec.Selector[LabelWriter] != "true" {
 		t.Fatalf("selector mismatch: %#v", svc.Spec.Selector)
 	}
+	if svc.Spec.Selector[LabelTraffic] != TrafficTrueValue {
+		t.Fatalf("traffic selector mismatch: %#v", svc.Spec.Selector)
+	}
 	if svc.Spec.Ports[0].TargetPort.StrVal != "pgbouncer" {
 		t.Fatalf("targetPort should use named container port: %#v", svc.Spec.Ports[0])
 	}
@@ -430,17 +433,26 @@ func TestInstanceDeploymentSetsRoleMembershipTemplateLabels(t *testing.T) {
 	if deployment.Spec.Template.Labels[LabelRole] != string(domain.RoleWriter) {
 		t.Fatalf("deployment template should include role label: %#v", deployment.Spec.Template.Labels)
 	}
+	if deployment.Spec.Template.Labels[LabelTraffic] != TrafficTrueValue {
+		t.Fatalf("deployment template should include traffic label: %#v", deployment.Spec.Template.Labels)
+	}
 	if _, ok := deployment.Spec.Selector.MatchLabels[LabelWriter]; ok {
 		t.Fatalf("deployment selector must not include writer membership label: %#v", deployment.Spec.Selector.MatchLabels)
 	}
 	if _, ok := deployment.Spec.Selector.MatchLabels[LabelRole]; ok {
 		t.Fatalf("deployment selector must not include role label: %#v", deployment.Spec.Selector.MatchLabels)
 	}
+	if _, ok := deployment.Spec.Selector.MatchLabels[LabelTraffic]; ok {
+		t.Fatalf("deployment selector must not include traffic label: %#v", deployment.Spec.Selector.MatchLabels)
+	}
 	if deployment.Labels[LabelRole] != string(domain.RoleWriter) {
 		t.Fatalf("deployment object should expose role label: %#v", deployment.Labels)
 	}
 	if _, ok := deployment.Labels[LabelWriter]; ok {
 		t.Fatalf("deployment object labels should not include membership label: %#v", deployment.Labels)
+	}
+	if _, ok := deployment.Labels[LabelTraffic]; ok {
+		t.Fatalf("deployment object labels should not include traffic label: %#v", deployment.Labels)
 	}
 }
 

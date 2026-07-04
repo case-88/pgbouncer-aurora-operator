@@ -28,6 +28,7 @@ const (
 	LabelServiceRole        = "pgbouncer-aurora.io/service-role"
 	LabelWriter             = "pgbouncer-aurora.io/member-writer"
 	LabelReader             = "pgbouncer-aurora.io/member-reader"
+	LabelTraffic            = "pgbouncer-aurora.io/traffic"
 	LabelDbiResourceID      = "pgbouncer-aurora.io/dbi-resource-id"
 	LabelAppName            = "app.kubernetes.io/name"
 	LabelAppComponent       = "app.kubernetes.io/component"
@@ -39,6 +40,8 @@ const (
 	AnnotationAuthFileHash  = "pgbouncer-aurora.io/auth-file-hash"
 	AnnotationDbiResourceID = LabelDbiResourceID
 	ManagedByValue          = "pgbouncer-aurora-operator"
+	TrafficTrueValue        = "true"
+	TrafficNoneValue        = "none"
 	AppNameValue            = "pgbouncer-aurora"
 	AppComponentValue       = "pgbouncer"
 	AppPartOfValue          = "pgbouncer-aurora"
@@ -95,9 +98,11 @@ func ApplyRoleTemplateLabels(deploymentLabels map[string]string, templateLabels 
 	delete(deploymentLabels, LabelWriter)
 	delete(deploymentLabels, LabelReader)
 	delete(deploymentLabels, LabelRole)
+	delete(deploymentLabels, LabelTraffic)
 	delete(templateLabels, LabelWriter)
 	delete(templateLabels, LabelReader)
 	delete(templateLabels, LabelRole)
+	templateLabels[LabelTraffic] = TrafficTrueValue
 	switch role {
 	case v1alpha1.RoleWriter:
 		templateLabels[LabelWriter] = "true"
@@ -299,6 +304,7 @@ func RoleService(owner *v1alpha1.PgBouncerAurora, role v1alpha1.Role) *corev1.Se
 				LabelManagedBy: ManagedByValue,
 				LabelCluster:   ClusterLabelValue(owner.Name),
 				selectorKey:    "true",
+				LabelTraffic:   TrafficTrueValue,
 			},
 			Ports: []corev1.ServicePort{{
 				Name:       "pgbouncer",

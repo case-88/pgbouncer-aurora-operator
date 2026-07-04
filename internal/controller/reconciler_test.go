@@ -111,13 +111,22 @@ func TestReconcileCreatesInstanceAndRoleResources(t *testing.T) {
 	if writer.Spec.Selector[render.LabelWriter] != "true" {
 		t.Fatalf("writer selector mismatch: %#v", writer.Spec.Selector)
 	}
+	if writer.Spec.Selector[render.LabelTraffic] != render.TrafficTrueValue {
+		t.Fatalf("writer traffic selector mismatch: %#v", writer.Spec.Selector)
+	}
 	if reader.Spec.Selector[render.LabelReader] != "true" {
 		t.Fatalf("reader selector mismatch: %#v", reader.Spec.Selector)
+	}
+	if reader.Spec.Selector[render.LabelTraffic] != render.TrafficTrueValue {
+		t.Fatalf("reader traffic selector mismatch: %#v", reader.Spec.Selector)
 	}
 
 	deployment := assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-1")
 	if deployment.Spec.Template.Labels[render.LabelWriter] != "true" || deployment.Spec.Template.Labels[render.LabelRole] != string(v1alpha1.RoleWriter) {
 		t.Fatalf("deployment template should contain writer role labels: %#v", deployment.Spec.Template.Labels)
+	}
+	if deployment.Spec.Template.Labels[render.LabelTraffic] != render.TrafficTrueValue {
+		t.Fatalf("deployment template should contain traffic label: %#v", deployment.Spec.Template.Labels)
 	}
 	if _, ok := deployment.Spec.Selector.MatchLabels[render.LabelWriter]; ok {
 		t.Fatalf("deployment selector must not contain writer membership label: %#v", deployment.Spec.Selector.MatchLabels)
@@ -165,6 +174,53 @@ func TestReconcileCreatesInstanceAndRoleResources(t *testing.T) {
 		if !hasCondition(updated.Status.Conditions, condition.typ, condition.status) {
 			t.Fatalf("%s=%s condition missing: %#v", condition.typ, condition.status, updated.Status.Conditions)
 		}
+	}
+}
+
+func TestReconcilePatchesTrafficLabelsBeforeRoleServiceSelector(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	resource := sampleResource()
+	pod := readyManagedPod(resource, "writer-pod", "db-1")
+	pod.Labels[render.LabelWriter] = "true"
+	pod.Labels[render.LabelRole] = string(v1alpha1.RoleWriter)
+	checkedRoleServiceCreate := false
+	client := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(resource, pod).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if svc, ok := obj.(*corev1.Service); ok && svc.Name == render.RoleServiceName(resource.Name, "writer") {
+					current := &corev1.Pod{}
+					if err := c.Get(ctx, types.NamespacedName{Name: pod.Name, Namespace: pod.Namespace}, current); err != nil {
+						return err
+					}
+					if current.Labels[render.LabelTraffic] != render.TrafficTrueValue {
+						t.Fatalf("role service selector must not be applied before pod traffic label patch: %#v", current.Labels)
+					}
+					checkedRoleServiceCreate = true
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		}).
+		Build()
+	reconciler := &PgBouncerAuroraReconciler{
+		Client: client,
+		Scheme: scheme,
+		Discovery: fakeDiscovery{result: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{
+			Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleWriter,
+		}}}},
+		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{
+			"db-1": {Healthy: true, ReadyReplicas: 1},
+		}},
+	}
+
+	if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}}); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+	if !checkedRoleServiceCreate {
+		t.Fatalf("writer role service create was not observed")
 	}
 }
 
@@ -520,6 +576,9 @@ func TestReconcileRepairsServiceDriftWhenChecksNotDue(t *testing.T) {
 	if updated.Spec.Selector[render.LabelWriter] != "true" {
 		t.Fatalf("service drift not repaired: %#v", updated.Spec.Selector)
 	}
+	if updated.Spec.Selector[render.LabelTraffic] != render.TrafficTrueValue {
+		t.Fatalf("traffic selector drift not repaired: %#v", updated.Spec.Selector)
+	}
 	if discovery.calls != 0 || monitor.calls != 0 {
 		t.Fatalf("checks should not run: discovery=%d monitor=%d", discovery.calls, monitor.calls)
 	}
@@ -699,6 +758,7 @@ func TestPatchPodMembershipResumesAfterPartialFallbackRemovalFailure(t *testing.
 	podA.Labels[render.LabelWriter] = "true"
 	podA.Labels[render.LabelReader] = "true"
 	podA.Labels[render.LabelRole] = string(v1alpha1.RoleWriter)
+	podA.Labels[render.LabelTraffic] = render.TrafficTrueValue
 	podB := podA.DeepCopy()
 	podB.Name = "writer-b"
 	failPodB := true
@@ -1462,6 +1522,9 @@ func TestReconcileDetachesRetainedReaderMembershipPastThreshold(t *testing.T) {
 	if updatedDeployment.Spec.Template.Labels[render.LabelRole] != string(v1alpha1.RoleReader) {
 		t.Fatalf("retained template should keep role label: %#v", updatedDeployment.Spec.Template.Labels)
 	}
+	if updatedDeployment.Spec.Template.Labels[render.LabelTraffic] != render.TrafficNoneValue {
+		t.Fatalf("retained template should mark traffic none: %#v", updatedDeployment.Spec.Template.Labels)
+	}
 	updatedPod := &corev1.Pod{}
 	if err := client.Get(ctx, types.NamespacedName{Name: "pod-db-old", Namespace: resource.Namespace}, updatedPod); err != nil {
 		t.Fatalf("get retained pod failed: %v", err)
@@ -1471,6 +1534,9 @@ func TestReconcileDetachesRetainedReaderMembershipPastThreshold(t *testing.T) {
 	}
 	if updatedPod.Labels[render.LabelRole] != string(v1alpha1.RoleReader) {
 		t.Fatalf("retained pod should keep role label: %#v", updatedPod.Labels)
+	}
+	if updatedPod.Labels[render.LabelTraffic] != render.TrafficNoneValue {
+		t.Fatalf("retained pod should mark traffic none: %#v", updatedPod.Labels)
 	}
 }
 
@@ -1571,6 +1637,9 @@ func TestReconcileDetachesRetainedWriterMembershipPastThreshold(t *testing.T) {
 	if updatedDeployment.Spec.Template.Labels[render.LabelRole] != string(v1alpha1.RoleWriter) {
 		t.Fatalf("retained template should keep role label: %#v", updatedDeployment.Spec.Template.Labels)
 	}
+	if updatedDeployment.Spec.Template.Labels[render.LabelTraffic] != render.TrafficNoneValue {
+		t.Fatalf("retained template should mark traffic none: %#v", updatedDeployment.Spec.Template.Labels)
+	}
 	updatedPod := &corev1.Pod{}
 	if err := client.Get(ctx, types.NamespacedName{Name: "pod-db-old-writer", Namespace: resource.Namespace}, updatedPod); err != nil {
 		t.Fatalf("get retained pod failed: %v", err)
@@ -1580,6 +1649,9 @@ func TestReconcileDetachesRetainedWriterMembershipPastThreshold(t *testing.T) {
 	}
 	if updatedPod.Labels[render.LabelRole] != string(v1alpha1.RoleWriter) {
 		t.Fatalf("retained pod should keep role label: %#v", updatedPod.Labels)
+	}
+	if updatedPod.Labels[render.LabelTraffic] != render.TrafficNoneValue {
+		t.Fatalf("retained pod should mark traffic none: %#v", updatedPod.Labels)
 	}
 }
 
@@ -3617,11 +3689,17 @@ func TestReconcileDetachesMembershipInThresholdCrossingReconcile(t *testing.T) {
 	if updatedDeployment.Spec.Template.Labels[render.LabelReader] != "" {
 		t.Fatalf("threshold-crossing reconcile must strip template member-reader immediately: %#v", updatedDeployment.Spec.Template.Labels)
 	}
+	if updatedDeployment.Spec.Template.Labels[render.LabelTraffic] != render.TrafficNoneValue {
+		t.Fatalf("threshold-crossing reconcile must mark template traffic none: %#v", updatedDeployment.Spec.Template.Labels)
+	}
 	updatedPod := &corev1.Pod{}
 	if err := client.Get(ctx, types.NamespacedName{Name: "pod-db-old", Namespace: resource.Namespace}, updatedPod); err != nil {
 		t.Fatalf("get retained pod failed: %v", err)
 	}
 	if updatedPod.Labels[render.LabelReader] != "" {
 		t.Fatalf("threshold-crossing reconcile must strip pod member-reader immediately: %#v", updatedPod.Labels)
+	}
+	if updatedPod.Labels[render.LabelTraffic] != render.TrafficNoneValue {
+		t.Fatalf("threshold-crossing reconcile must mark pod traffic none: %#v", updatedPod.Labels)
 	}
 }
