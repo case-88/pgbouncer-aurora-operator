@@ -1768,6 +1768,33 @@ func TestTrafficDetachedInstancesExcludesReappearedInstance(t *testing.T) {
 	}
 }
 
+func TestTrafficDetachedInstancesPreservesFailoverWindowOldWriter(t *testing.T) {
+	now := metav1.Now()
+	expiresAt := metav1.NewTime(now.Add(30 * time.Second))
+	resource := sampleResource()
+	resource.Status.FailoverWindow = v1alpha1.FailoverWindowStatus{
+		OldWriter: "db-old",
+		NewWriter: "db-new",
+		StartedAt: &now,
+		ExpiresAt: &expiresAt,
+	}
+	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
+		InstanceName: "db-old",
+		MissingCount: 8,
+	}, {
+		InstanceName: "db-gone",
+		MissingCount: 8,
+	}}
+
+	detached := trafficDetachedInstancesAt(resource, planner.Output{}, resource.Status.MissingInstances, now)
+	if detached["db-old"] {
+		t.Fatalf("failover window old writer must not be detached: %#v", detached)
+	}
+	if !detached["db-gone"] {
+		t.Fatalf("unprotected missing instance should still be detached: %#v", detached)
+	}
+}
+
 func TestTrafficIntentSetForceNoneOverridesHealthyReaderAndForceTrue(t *testing.T) {
 	plan := planner.Output{
 		Instances: []domain.InstancePlan{{

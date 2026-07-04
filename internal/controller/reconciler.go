@@ -235,6 +235,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		MissingInstances: missingInstances,
 		RDSMetadataFresh: discovery.RDSMetadataFresh,
 		RDSMetadata:      discovery.RDSMetadata,
+		Now:              now,
 	})
 	if err := r.applyWriterFailoverFastPath(ctx, resource, discovery, &plan); err != nil {
 		return ctrl.Result{}, err
@@ -294,7 +295,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 		applyStarted := time.Now()
 		applyMissingInstances := cloneMissingInstances(missingInstances)
-		if err := r.patchPodMembership(ctx, resource, plan, applyMissingInstances); err != nil {
+		if err := r.patchPodMembership(ctx, resource, plan, applyMissingInstances, now); err != nil {
 			log.Error(err, "patch pod membership failed")
 			return ctrl.Result{}, err
 		}
@@ -302,11 +303,11 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			log.Error(err, "apply desired failed")
 			return ctrl.Result{}, err
 		}
-		if err := r.patchMissingPreviousWriterTemplates(ctx, resource, plan, applyMissingInstances); err != nil {
+		if err := r.patchMissingPreviousWriterTemplates(ctx, resource, plan, applyMissingInstances, now); err != nil {
 			log.Error(err, "patch missing previous writer templates failed")
 			return ctrl.Result{}, err
 		}
-		if err := r.detachRetainedInstanceTemplates(ctx, resource, plan, applyMissingInstances); err != nil {
+		if err := r.detachRetainedInstanceTemplates(ctx, resource, plan, applyMissingInstances, now); err != nil {
 			log.Error(err, "detach retained instance templates failed")
 			return ctrl.Result{}, err
 		}
@@ -538,7 +539,7 @@ func (r *PgBouncerAuroraReconciler) shouldApplyPlan(ctx context.Context, resourc
 	if instanceLifecycleStateFor(resource, plan, missingInstances, now).DeletionDueAny() {
 		return true, "removed-instance-retention-expired", nil
 	}
-	needsApply, reason, err := r.cachedPlanNeedsApply(ctx, resource, plan, missingInstances)
+	needsApply, reason, err := r.cachedPlanNeedsApply(ctx, resource, plan, missingInstances, now)
 	if err != nil {
 		return false, "", err
 	}
@@ -716,7 +717,7 @@ func instanceApplyShapeFromStatus(instances []v1alpha1.InstanceStatus) []instanc
 	return out
 }
 
-func (r *PgBouncerAuroraReconciler) cachedPlanNeedsApply(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus) (bool, string, error) {
+func (r *PgBouncerAuroraReconciler) cachedPlanNeedsApply(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) (bool, string, error) {
 	expectedNames := expectedManagedResourceNames(resource, plan)
 	for _, list := range []struct {
 		items client.ObjectList
@@ -754,7 +755,7 @@ func (r *PgBouncerAuroraReconciler) cachedPlanNeedsApply(ctx context.Context, re
 			if drifted {
 				return true, "deployment-template-drifted", nil
 			}
-			if retainedTemplateMembershipDrifted(resource, plan, deployments, missingInstances) {
+			if retainedTemplateMembershipDrifted(resource, plan, deployments, missingInstances, now) {
 				return true, "retained-template-membership-drifted", nil
 			}
 		}
@@ -768,7 +769,7 @@ func (r *PgBouncerAuroraReconciler) cachedPlanNeedsApply(ctx context.Context, re
 			}
 		}
 	}
-	drifted, err := r.podMembershipLabelDrifted(ctx, resource, plan, missingInstances)
+	drifted, err := r.podMembershipLabelDrifted(ctx, resource, plan, missingInstances, now)
 	if err != nil {
 		return false, "", err
 	}
@@ -1066,7 +1067,7 @@ func listItems(list client.ObjectList) ([]client.Object, error) {
 	}
 }
 
-func (r *PgBouncerAuroraReconciler) podMembershipLabelDrifted(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus) (bool, error) {
+func (r *PgBouncerAuroraReconciler) podMembershipLabelDrifted(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) (bool, error) {
 	pods := &corev1.PodList{}
 	if err := r.List(ctx, pods, client.InNamespace(resource.Namespace), client.MatchingLabels{
 		render.LabelManagedBy: render.ManagedByValue,
@@ -1078,7 +1079,7 @@ func (r *PgBouncerAuroraReconciler) podMembershipLabelDrifted(ctx context.Contex
 	reader := stringSet(plan.Membership.Reader)
 	roles := instanceRoleSet(activePlanInstances(plan.Instances))
 	traffic := trafficIntentSet(plan)
-	detached := trafficDetachedInstances(resource, plan, missingInstances)
+	detached := trafficDetachedInstancesAt(resource, plan, missingInstances, now)
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		instanceName := pod.Labels[render.LabelInstance]
@@ -1535,13 +1536,13 @@ func (r *PgBouncerAuroraReconciler) cleanupDisabledInstanceResources(ctx context
 	return nil
 }
 
-func (r *PgBouncerAuroraReconciler) patchMissingPreviousWriterTemplates(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus) error {
+func (r *PgBouncerAuroraReconciler) patchMissingPreviousWriterTemplates(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) error {
 	if resource == nil || !membershipChanged(resource.Status.LastAppliedMembership.Writer, plan.Membership.Writer) {
 		return nil
 	}
 	desiredWriters := stringSet(plan.Membership.Writer)
 	activeRoles := instanceRoleSet(activePlanInstances(plan.Instances))
-	detached := trafficDetachedInstances(resource, plan, missingInstances)
+	detached := trafficDetachedInstancesAt(resource, plan, missingInstances, now)
 	for _, instanceName := range resource.Status.LastAppliedMembership.Writer {
 		if instanceName == "" || desiredWriters[instanceName] || activeRoles[instanceName] != "" || detached[instanceName] || instanceDisabled(resource.Spec.PgBouncer, instanceName) {
 			continue
@@ -1560,8 +1561,8 @@ func (r *PgBouncerAuroraReconciler) patchMissingPreviousWriterTemplates(ctx cont
 // the resulting rollout replaces pods with ones that never match the role
 // Service selectors, draining stale client connections gracefully. The role
 // label is kept as last observed role for observability.
-func (r *PgBouncerAuroraReconciler) detachRetainedInstanceTemplates(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus) error {
-	for instanceName := range trafficDetachedInstances(resource, plan, missingInstances) {
+func (r *PgBouncerAuroraReconciler) detachRetainedInstanceTemplates(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) error {
+	for instanceName := range trafficDetachedInstancesAt(resource, plan, missingInstances, now) {
 		key := types.NamespacedName{Name: render.InstanceResourceName(resource.Name, instanceName), Namespace: resource.Namespace}
 		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			deployment := &appsv1.Deployment{}
@@ -1607,8 +1608,8 @@ func deploymentHasTrafficMembershipDrift(deployment *appsv1.Deployment) bool {
 // retainedTemplateMembershipDrifted reports whether a retained Deployment of a
 // traffic-detached instance still carries membership labels, so cached
 // reconciles trigger an apply to strip them even when live pods are clean.
-func retainedTemplateMembershipDrifted(resource *v1alpha1.PgBouncerAurora, plan planner.Output, deployments *appsv1.DeploymentList, missingInstances []v1alpha1.MissingInstanceStatus) bool {
-	detached := trafficDetachedInstances(resource, plan, missingInstances)
+func retainedTemplateMembershipDrifted(resource *v1alpha1.PgBouncerAurora, plan planner.Output, deployments *appsv1.DeploymentList, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) bool {
+	detached := trafficDetachedInstancesAt(resource, plan, missingInstances, now)
 	if len(detached) == 0 {
 		return false
 	}
@@ -1809,11 +1810,12 @@ func instanceLifecycleStateFor(resource *v1alpha1.PgBouncerAurora, plan planner.
 		if missing.InstanceName == "" || state.Active[missing.InstanceName] {
 			continue
 		}
-		if missing.MissingCount < threshold {
+		if missing.MissingCount < threshold || failoverWindowProtectsMissingWriter(resource, missing, now) {
 			state.MissingPreserved[missing.InstanceName] = true
 			continue
 		}
 		if removedInstanceReadyForDelete(resource, missing, now) {
+			state.TrafficDetached[missing.InstanceName] = true
 			state.DeletionDue[missing.InstanceName] = true
 			continue
 		}
@@ -1824,6 +1826,16 @@ func instanceLifecycleStateFor(resource *v1alpha1.PgBouncerAurora, plan planner.
 
 func (s instanceLifecycleState) DeletionDueAny() bool {
 	return len(s.DeletionDue) > 0
+}
+
+func failoverWindowProtectsMissingWriter(resource *v1alpha1.PgBouncerAurora, missing v1alpha1.MissingInstanceStatus, now metav1.Time) bool {
+	return resource != nil &&
+		!now.Time.IsZero() &&
+		missing.InstanceName != "" &&
+		missing.InstanceName == resource.Status.FailoverWindow.OldWriter &&
+		resource.Status.FailoverWindow.ExpiresAt != nil &&
+		resource.Status.FailoverWindow.ExpiresAt.After(now.Time) &&
+		!removedInstanceReadyForDelete(resource, missing, now)
 }
 
 func (r *PgBouncerAuroraReconciler) deleteInstanceResources(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instanceName string) error {
@@ -2020,7 +2032,7 @@ func servicePortKey(port corev1.ServicePort) string {
 	return fmt.Sprintf("%s:%d", port.Protocol, port.Port)
 }
 
-func (r *PgBouncerAuroraReconciler) patchPodMembership(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus) error {
+func (r *PgBouncerAuroraReconciler) patchPodMembership(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, nowValues ...metav1.Time) error {
 	pods := &corev1.PodList{}
 	if err := r.List(ctx, pods, client.InNamespace(resource.Namespace), client.MatchingLabels{
 		render.LabelManagedBy: render.ManagedByValue,
@@ -2032,7 +2044,11 @@ func (r *PgBouncerAuroraReconciler) patchPodMembership(ctx context.Context, reso
 	reader := stringSet(plan.Membership.Reader)
 	roles := instanceRoleSet(activePlanInstances(plan.Instances))
 	traffic := trafficIntentSet(plan)
-	detached := trafficDetachedInstances(resource, plan, missingInstances)
+	now := metav1.Time{}
+	if len(nowValues) > 0 {
+		now = nowValues[0]
+	}
+	detached := trafficDetachedInstancesAt(resource, plan, missingInstances, now)
 	livePods := make([]corev1.Pod, 0, len(pods.Items))
 	for i := range pods.Items {
 		updated, err := r.patchPodMembershipAdditions(ctx, &pods.Items[i], writer, reader, roles, traffic, detached)
@@ -2283,7 +2299,11 @@ func activePlanInstances(instances []domain.InstancePlan) []domain.InstancePlan 
 // resource.Status.MissingInstances) so detachment applies in the same
 // reconcile that crosses the threshold.
 func trafficDetachedInstances(resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus) map[string]bool {
-	return instanceLifecycleStateFor(resource, plan, missingInstances, metav1.Time{}).TrafficDetached
+	return trafficDetachedInstancesAt(resource, plan, missingInstances, metav1.Time{})
+}
+
+func trafficDetachedInstancesAt(resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) map[string]bool {
+	return instanceLifecycleStateFor(resource, plan, missingInstances, now).TrafficDetached
 }
 
 func instanceDisabled(spec v1alpha1.PgBouncerSpec, instanceName string) bool {

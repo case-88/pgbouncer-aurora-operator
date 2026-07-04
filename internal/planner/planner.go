@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 const missingDebounceCount int32 = 3
@@ -20,6 +22,7 @@ type Input struct {
 	MissingInstances []v1alpha1.MissingInstanceStatus
 	RDSMetadataFresh bool
 	RDSMetadata      []domain.RDSMetadataObservation
+	Now              metav1.Time
 }
 
 type Output struct {
@@ -124,7 +127,7 @@ func Plan(input Input) Output {
 	}
 
 	stabilizeWriterMembership(input.Resource, &out, input.MissingInstances)
-	preserveWriterTransitionReaderMembership(input.Resource, &out, discoveredWriter, input.MissingInstances)
+	preserveWriterTransitionReaderMembership(input.Resource, &out, discoveredWriter, input.MissingInstances, input.Now)
 	preserveMissingReaderMembership(input.Resource, &out, input.MissingInstances)
 	applyReaderRecoveryFastPath(input.Resource, &out)
 	stabilizeReaderMembership(input.Resource, &out, input.MissingInstances, input.CachedHealth)
@@ -287,7 +290,7 @@ func previousMissingWriterBeforeRemoveThreshold(resource *v1alpha1.PgBouncerAuro
 	return filterEnabledInstances(resource.Spec.PgBouncer, previousMissingMembershipBeforeRemoveThreshold(resource.Status.LastAppliedMembership.Writer, missingInstances, missingDebounceCount))
 }
 
-func preserveWriterTransitionReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, discoveredWriter string, missingInstances []v1alpha1.MissingInstanceStatus) {
+func preserveWriterTransitionReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, discoveredWriter string, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) {
 	if resource == nil || out == nil || len(resource.Status.LastAppliedMembership.Writer) == 0 {
 		return
 	}
@@ -300,13 +303,16 @@ func preserveWriterTransitionReaderMembership(resource *v1alpha1.PgBouncerAurora
 	if previousTopologyWriter != "" && discoveredWriter != "" && previousTopologyWriter != discoveredWriter && transitionWriters[previousTopologyWriter] {
 		writerTransition = true
 	}
+	if failoverWindowActiveForPlanner(resource, now) && transitionWriters[resource.Status.FailoverWindow.NewWriter] {
+		writerTransition = true
+	}
 	if !writerTransition {
 		return
 	}
 	reader := stringSet(out.Membership.Reader)
 	changed := false
 	forced := false
-	for _, name := range previousMissingMembershipBeforeRemoveThreshold(resource.Status.LastAppliedMembership.Writer, missingInstances, missingDebounceCount) {
+	for _, name := range writerTransitionMissingReaders(resource, missingInstances, now) {
 		if name == "" || instanceDisabled(resource.Spec.PgBouncer, name) {
 			continue
 		}
@@ -340,6 +346,41 @@ func preserveWriterTransitionReaderMembership(resource *v1alpha1.PgBouncerAurora
 	sort.Strings(out.Membership.Reader)
 	sort.Strings(out.TrafficForceTrue)
 	out.Reasons = append(out.Reasons, "reader membership preserved for writer transition")
+}
+
+func writerTransitionMissingReaders(resource *v1alpha1.PgBouncerAurora, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) []string {
+	out := previousMissingMembershipBeforeRemoveThreshold(resource.Status.LastAppliedMembership.Writer, missingInstances, missingDebounceCount)
+	if !failoverWindowActiveForPlanner(resource, now) {
+		return out
+	}
+	oldWriter := strings.TrimSpace(resource.Status.FailoverWindow.OldWriter)
+	if oldWriter == "" || containsString(out, oldWriter) {
+		return out
+	}
+	for _, missing := range missingInstances {
+		if missing.InstanceName == oldWriter && !missingRetentionExpiredForPlanner(resource, missing, now) {
+			return append(out, oldWriter)
+		}
+	}
+	return out
+}
+
+func failoverWindowActiveForPlanner(resource *v1alpha1.PgBouncerAurora, now metav1.Time) bool {
+	return resource != nil &&
+		!now.Time.IsZero() &&
+		resource.Status.FailoverWindow.ExpiresAt != nil &&
+		resource.Status.FailoverWindow.ExpiresAt.After(now.Time)
+}
+
+func missingRetentionExpiredForPlanner(resource *v1alpha1.PgBouncerAurora, missing v1alpha1.MissingInstanceStatus, now metav1.Time) bool {
+	if missing.FirstMissingTime == nil || now.Time.IsZero() {
+		return false
+	}
+	retention := time.Hour
+	if resource != nil && resource.Spec.TopologyPolicy.RemovedInstanceRetention.Duration > 0 {
+		retention = resource.Spec.TopologyPolicy.RemovedInstanceRetention.Duration
+	}
+	return now.Sub(missing.FirstMissingTime.Time) >= retention
 }
 
 func stabilizeReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, missingInstances []v1alpha1.MissingInstanceStatus, cachedHealth bool) {

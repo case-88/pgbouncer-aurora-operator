@@ -2,6 +2,7 @@ package planner
 
 import (
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -796,6 +797,45 @@ func TestPlanPreservesMissingOldWriterReaderMembershipDuringWriterTransition(t *
 	}
 	if !sameMembers(out.TrafficForceTrue, []string{"db-old"}) {
 		t.Fatalf("missing old writer reader transition should force traffic true: %#v", out.TrafficForceTrue)
+	}
+}
+
+func TestPlanPreservesMissingOldWriterDuringFailoverWindowAfterDebounce(t *testing.T) {
+	now := metav1.Now()
+	expiresAt := metav1.NewTime(now.Add(30 * time.Second))
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Status.LastAppliedMembership.Writer = []string{"db-new"}
+	resource.Status.FailoverWindow = v1alpha1.FailoverWindowStatus{
+		OldWriter: "db-old",
+		NewWriter: "db-new",
+		StartedAt: &now,
+		ExpiresAt: &expiresAt,
+	}
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-new", Role: domain.RoleWriter},
+		},
+		Health: map[string]domain.HealthStatus{
+			"db-new": {Healthy: true, ReadyReplicas: 1, Reason: "healthy"},
+		},
+		MissingInstances: []v1alpha1.MissingInstanceStatus{{
+			InstanceName:     "db-old",
+			Role:             v1alpha1.RoleWriter,
+			MissingCount:     8,
+			FirstMissingTime: &now,
+			LastMissingTime:  &now,
+		}},
+		Now: now,
+	})
+
+	if !sameMembers(out.Membership.Reader, []string{"db-new", "db-old"}) {
+		t.Fatalf("failover window should preserve missing old writer and writer fallback: %#v", out.Membership.Reader)
+	}
+	if !sameMembers(out.TrafficForceTrue, []string{"db-old"}) {
+		t.Fatalf("failover window old writer should force traffic true: %#v", out.TrafficForceTrue)
 	}
 }
 
