@@ -332,9 +332,8 @@ func TestProviderResolvesUniqueSortedMetadata(t *testing.T) {
 	}
 }
 
-func TestProviderIgnoresMetadataStatusWhenZoneAwareDisabled(t *testing.T) {
+func TestProviderIgnoresMetadataStatusForTrafficDecision(t *testing.T) {
 	resource := sampleResource()
-	resource.Spec.TopologyPolicy.ZoneAware.Enabled = boolPtr(false)
 	metadata := sampleMetadata()
 	meta := metadata["db-2"]
 	meta.Status = "deleting"
@@ -453,12 +452,7 @@ func sampleResource() *v1alpha1.PgBouncerAurora {
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Discovery.DomainName = "example"
 	resource.Spec.Discovery.Port = 5432
-	resource.Spec.TopologyPolicy.ZoneAware.Enabled = boolPtr(true)
 	return resource
-}
-
-func boolPtr(value bool) *bool {
-	return &value
 }
 
 func assertObservation(t *testing.T, instances []domain.InstanceObservation, name string, role domain.Role, endpoint string, port int32, zone string) {

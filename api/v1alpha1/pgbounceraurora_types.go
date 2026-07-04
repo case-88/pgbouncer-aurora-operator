@@ -134,45 +134,8 @@ type PerInstanceServiceSpec struct {
 }
 
 type TopologyPolicySpec struct {
-	RemoveAfterMissingCount  int32                   `json:"removeAfterMissingCount,omitempty"`
-	RemovedInstanceRetention metav1.Duration         `json:"removedInstanceRetention,omitempty"`
-	ReaderEmptyFallback      ReaderEmptyFallbackSpec `json:"readerEmptyFallback,omitempty"`
-	ZoneAware                ZoneAwareSpec           `json:"zoneAware,omitempty"`
+	RemovedInstanceRetention metav1.Duration `json:"removedInstanceRetention,omitempty"`
 }
-
-type ReaderEmptyFallbackSpec struct {
-	// Enabled controls the Reader Service contract when no Reader has been
-	// confirmed by a fresh monitor probe. When true, the operator adds the
-	// current Writer to the Reader Service as a temporary fallback; applications
-	// must allow any/prefer reader targets and recycle fallback connections.
-	// When false, the operator never adds the Writer to the Reader Service;
-	// strict read-only clients can use the Reader Service but must retry through
-	// windows where no confirmed Reader is available.
-	// +kubebuilder:default=true
-	Enabled *bool `json:"enabled,omitempty"`
-}
-
-type ZoneAwareSpec struct {
-	Enabled        *bool                   `json:"enabled,omitempty"`
-	Enforcement    ZoneAwareEnforcement    `json:"enforcement,omitempty"`
-	TopologyKey    string                  `json:"topologyKey,omitempty"`
-	ConflictPolicy ZoneAwareConflictPolicy `json:"conflictPolicy,omitempty"`
-}
-
-type ZoneAwareEnforcement string
-
-const (
-	ZoneAwarePreferred ZoneAwareEnforcement = "Preferred"
-	ZoneAwareRequired  ZoneAwareEnforcement = "Required"
-)
-
-type ZoneAwareConflictPolicy string
-
-const (
-	ZoneAwareConflictWarn   ZoneAwareConflictPolicy = "Warn"
-	ZoneAwareConflictFail   ZoneAwareConflictPolicy = "Fail"
-	ZoneAwareConflictIgnore ZoneAwareConflictPolicy = "Ignore"
-)
 
 type PgBouncerAuroraStatus struct {
 	ObservedGeneration           int64                   `json:"observedGeneration,omitempty"`
@@ -387,8 +350,6 @@ func deepCopySpec(in PgBouncerAuroraSpec) PgBouncerAuroraSpec {
 	out.Services.Writer.Annotations = cloneStringMap(in.Services.Writer.Annotations)
 	out.Services.Reader.Annotations = cloneStringMap(in.Services.Reader.Annotations)
 	out.Services.PerInstances.Annotations = cloneStringMap(in.Services.PerInstances.Annotations)
-	out.TopologyPolicy.ReaderEmptyFallback.Enabled = cloneBoolPtr(in.TopologyPolicy.ReaderEmptyFallback.Enabled)
-	out.TopologyPolicy.ZoneAware.Enabled = cloneBoolPtr(in.TopologyPolicy.ZoneAware.Enabled)
 	return out
 }
 

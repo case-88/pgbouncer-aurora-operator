@@ -47,9 +47,6 @@ func TestPgBouncerAuroraDeepCopySeparatesMutableFields(t *testing.T) {
 				Writer: ServiceRoleSpec{Annotations: map[string]string{"k": "v"}},
 				Reader: ReaderServiceSpec{},
 			},
-			TopologyPolicy: TopologyPolicySpec{
-				ZoneAware: ZoneAwareSpec{Enabled: boolPtr(true)},
-			},
 		},
 		Status: PgBouncerAuroraStatus{
 			OperatorClaim:         OperatorClaimStatus{OperatorID: "operator-a", LeaseName: "pgba-claim-sample", LastClaimTime: &now},
@@ -77,7 +74,6 @@ func TestPgBouncerAuroraDeepCopySeparatesMutableFields(t *testing.T) {
 	*copied.Spec.PgBouncer.InstanceOverrides[0].Enabled = false
 	copied.Spec.PgBouncer.InstanceOverrides[0].Config.PgBouncer["default_pool_size"] = "200"
 	copied.Spec.PgBouncer.InstanceOverrides[0].Config.Databases["*"]["pool_size"] = "200"
-	*copied.Spec.TopologyPolicy.ZoneAware.Enabled = false
 	copied.Spec.Services.Writer.Annotations["k"] = "changed"
 	copied.Status.LastAppliedMembership.Writer[0] = "db-2"
 	copied.Status.OperatorClaim.LastClaimTime.Time = copied.Status.OperatorClaim.LastClaimTime.Add(time.Second)
@@ -118,9 +114,6 @@ func TestPgBouncerAuroraDeepCopySeparatesMutableFields(t *testing.T) {
 	}
 	if resource.Spec.Services.Writer.Annotations["k"] != "v" {
 		t.Fatalf("annotation alias detected")
-	}
-	if !*resource.Spec.TopologyPolicy.ZoneAware.Enabled {
-		t.Fatalf("enabled pointer alias detected")
 	}
 	if resource.Status.LastAppliedMembership.Writer[0] != "db-1" || !resource.Status.Instances[0].Healthy || resource.Status.Conditions[0].Status != metav1.ConditionTrue {
 		t.Fatalf("status alias detected: %#v", resource.Status)

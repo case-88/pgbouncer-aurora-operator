@@ -88,7 +88,6 @@ func InstanceDeployment(input InstanceRenderInput) *appsv1.Deployment {
 			},
 		},
 	}
-	applyZoneAffinity(deployment, owner.Spec.TopologyPolicy.ZoneAware, instance.AvailabilityZone)
 	return deployment
 }
 
@@ -330,40 +329,6 @@ func ConfigMap(owner *v1alpha1.PgBouncerAurora, instance domain.InstanceObservat
 	}
 }
 
-func applyZoneAffinity(deployment *appsv1.Deployment, spec v1alpha1.ZoneAwareSpec, zone string) {
-	if !enabledDefaultTrue(spec.Enabled) || zone == "" {
-		return
-	}
-	topologyKey := firstNonEmpty(spec.TopologyKey, "topology.kubernetes.io/zone")
-	requirement := corev1.NodeSelectorRequirement{Key: topologyKey, Operator: corev1.NodeSelectorOpIn, Values: []string{zone}}
-	if deployment.Spec.Template.Spec.Affinity == nil {
-		deployment.Spec.Template.Spec.Affinity = &corev1.Affinity{}
-	}
-	if deployment.Spec.Template.Spec.Affinity.NodeAffinity == nil {
-		deployment.Spec.Template.Spec.Affinity.NodeAffinity = &corev1.NodeAffinity{}
-	}
-	nodeAffinity := deployment.Spec.Template.Spec.Affinity.NodeAffinity
-	if spec.Enforcement == v1alpha1.ZoneAwareRequired {
-		nodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution = mergeRequiredNodeAffinity(nodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution, requirement)
-		return
-	}
-	nodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution = append(nodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution, corev1.PreferredSchedulingTerm{
-		Weight:     100,
-		Preference: corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{requirement}},
-	})
-}
-
-func mergeRequiredNodeAffinity(existing *corev1.NodeSelector, requirement corev1.NodeSelectorRequirement) *corev1.NodeSelector {
-	if existing == nil || len(existing.NodeSelectorTerms) == 0 {
-		return &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchExpressions: []corev1.NodeSelectorRequirement{requirement}}}}
-	}
-	out := existing.DeepCopy()
-	for i := range out.NodeSelectorTerms {
-		out.NodeSelectorTerms[i].MatchExpressions = append(out.NodeSelectorTerms[i].MatchExpressions, requirement)
-	}
-	return out
-}
-
 func baseLabels(clusterName, instanceName string) map[string]string {
 	labels := baseClusterLabels(clusterName)
 	labels[LabelInstance] = instanceName
@@ -532,8 +497,4 @@ func cloneVolumes(in []corev1.Volume) []corev1.Volume {
 		out[i] = *in[i].DeepCopy()
 	}
 	return out
-}
-
-func enabledDefaultTrue(value *bool) bool {
-	return value == nil || *value
 }

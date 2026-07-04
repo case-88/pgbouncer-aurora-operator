@@ -73,25 +73,6 @@ func TestPlanReaderFallbackDefaultsToWriter(t *testing.T) {
 	}
 }
 
-func TestPlanReaderEmptyFallbackPolicyOverridesDeprecatedServiceField(t *testing.T) {
-	resource := &v1alpha1.PgBouncerAurora{}
-	resource.Spec.Monitor.RecoveryThreshold = 1
-	resource.Spec.TopologyPolicy.ReaderEmptyFallback.Enabled = boolPtr(false)
-
-	out := Plan(Input{
-		Resource:         resource,
-		DiscoveryTrusted: true,
-		Discovered: []domain.InstanceObservation{{
-			Name: "db-1",
-			Role: domain.RoleWriter,
-		}},
-		Health: map[string]domain.HealthStatus{"db-1": {Healthy: true}},
-	})
-	if len(out.Membership.Reader) != 0 {
-		t.Fatalf("topology fallback policy should override deprecated service field: %#v", out.Membership.Reader)
-	}
-}
-
 func TestPlanReplicaOverride(t *testing.T) {
 	defaultReplicas := int32(1)
 	resource := &v1alpha1.PgBouncerAurora{}
@@ -276,7 +257,6 @@ func TestPlanDropsObservedUnhealthyPreviousWriterAfterFailureThreshold(t *testin
 func TestPlanPreservesMissingWriterBeforeRemoveThreshold(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.RecoveryThreshold = 1
-	resource.Spec.TopologyPolicy.RemoveAfterMissingCount = 3
 	resource.Status.LastAppliedMembership.Writer = []string{"db-old"}
 
 	out := Plan(Input{
@@ -298,7 +278,6 @@ func TestPlanPreservesMissingWriterBeforeRemoveThreshold(t *testing.T) {
 func TestPlanDropsMissingWriterAtRemoveThreshold(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.RecoveryThreshold = 1
-	resource.Spec.TopologyPolicy.RemoveAfterMissingCount = 3
 	resource.Status.LastAppliedMembership.Writer = []string{"db-old"}
 
 	out := Plan(Input{
@@ -320,7 +299,6 @@ func TestPlanDropsMissingWriterAtRemoveThreshold(t *testing.T) {
 func TestPlanPreservesMissingWriterWhenNoWriterObserved(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.RecoveryThreshold = 1
-	resource.Spec.TopologyPolicy.RemoveAfterMissingCount = 3
 	resource.Status.LastAppliedMembership.Writer = []string{"db-old"}
 
 	out := Plan(Input{
@@ -385,11 +363,10 @@ func TestPlanDropsStalePreviousWriterWhenWriterAmbiguous(t *testing.T) {
 	}
 }
 
-func TestPlanDropsStalePreviousReaderWhenNoReaderAndNoFallback(t *testing.T) {
+func TestPlanDropsStalePreviousReaderAndFallsBackToWriter(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.RecoveryThreshold = 1
 	resource.Status.LastAppliedMembership.Reader = []string{"old-reader"}
-	resource.Spec.TopologyPolicy.ReaderEmptyFallback.Enabled = boolPtr(false)
 
 	out := Plan(Input{
 		Resource:         resource,
@@ -398,8 +375,8 @@ func TestPlanDropsStalePreviousReaderWhenNoReaderAndNoFallback(t *testing.T) {
 		Health:           map[string]domain.HealthStatus{"writer": {Healthy: true}},
 	})
 
-	if len(out.Membership.Reader) != 0 {
-		t.Fatalf("stale reader without missing status should not be preserved: %#v", out.Membership.Reader)
+	if !sameMembers(out.Membership.Reader, []string{"writer"}) {
+		t.Fatalf("stale reader should be replaced by writer fallback: %#v", out.Membership.Reader)
 	}
 }
 
@@ -457,36 +434,6 @@ func TestPlanFallbacksWhenOnlyPreservedReaderIsUnconfirmed(t *testing.T) {
 	oldReader := instancePlanByName(out.Instances, "db-old")
 	if oldReader == nil || !oldReader.ProbeObserved || oldReader.RawHealthy {
 		t.Fatalf("raw probe state should retain unhealthy observation: %#v", oldReader)
-	}
-}
-
-func TestPlanDoesNotFallbackWhenReaderEmptyFallbackDisabled(t *testing.T) {
-	enabled := false
-	resource := &v1alpha1.PgBouncerAurora{}
-	resource.Spec.TopologyPolicy.ReaderEmptyFallback.Enabled = &enabled
-	resource.Spec.Monitor.FailureThreshold = 3
-	resource.Status.LastAppliedMembership.Reader = []string{"db-old"}
-	resource.Status.Instances = []v1alpha1.InstanceStatus{{
-		InstanceName:        "db-old",
-		Healthy:             true,
-		ConsecutiveFailures: 1,
-	}}
-
-	out := Plan(Input{
-		Resource:         resource,
-		DiscoveryTrusted: true,
-		Discovered: []domain.InstanceObservation{
-			{Name: "db-new", Role: domain.RoleWriter},
-			{Name: "db-old", Role: domain.RoleReader},
-		},
-		Health: map[string]domain.HealthStatus{
-			"db-new": {Healthy: true},
-			"db-old": {Healthy: false, Reason: "direct db probe failed"},
-		},
-	})
-
-	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
-		t.Fatalf("fallback disabled should keep only the declared reader role membership: %#v", out.Membership.Reader)
 	}
 }
 
@@ -771,10 +718,8 @@ func TestPlanCachedHealthDoesNotIntroduceFallbackForUnprobedReader(t *testing.T)
 }
 
 func TestPlanPreservesOldWriterReaderMembershipDuringWriterTransition(t *testing.T) {
-	enabled := false
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.FailureThreshold = 1
-	resource.Spec.TopologyPolicy.ReaderEmptyFallback.Enabled = &enabled
 	resource.Status.LastAppliedMembership.Writer = []string{"db-old"}
 	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{
 		{InstanceName: "db-old", Role: v1alpha1.RoleWriter},
@@ -811,11 +756,9 @@ func TestPlanPreservesOldWriterReaderMembershipDuringWriterTransition(t *testing
 	}
 }
 
-func TestPlanDropsUnhealthyReaderWhenWriterIsUnchanged(t *testing.T) {
-	enabled := false
+func TestPlanFallbacksWhenUnhealthyReaderIsDropped(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.FailureThreshold = 1
-	resource.Spec.TopologyPolicy.ReaderEmptyFallback.Enabled = &enabled
 	resource.Status.LastAppliedMembership.Writer = []string{"db-writer"}
 	resource.Status.LastAppliedMembership.Reader = []string{"db-reader"}
 	resource.Status.Instances = []v1alpha1.InstanceStatus{{
@@ -844,8 +787,8 @@ func TestPlanDropsUnhealthyReaderWhenWriterIsUnchanged(t *testing.T) {
 	if !sameMembers(out.Membership.Writer, []string{"db-writer"}) {
 		t.Fatalf("writer should stay unchanged: %#v", out.Membership.Writer)
 	}
-	if len(out.Membership.Reader) != 0 {
-		t.Fatalf("unhealthy non-transition reader should leave traffic membership: %#v", out.Membership.Reader)
+	if !sameMembers(out.Membership.Reader, []string{"db-writer"}) {
+		t.Fatalf("unhealthy non-transition reader should be replaced by writer fallback: %#v", out.Membership.Reader)
 	}
 }
 
@@ -888,7 +831,6 @@ func TestPlanCachedHealthDisabledOnlyReaderSuppressesFallback(t *testing.T) {
 func TestPlanPreservesMissingReaderBeforeRemoveThreshold(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.RecoveryThreshold = 1
-	resource.Spec.TopologyPolicy.RemoveAfterMissingCount = 3
 	resource.Status.LastAppliedMembership.Reader = []string{"db-old"}
 
 	out := Plan(Input{
@@ -910,7 +852,6 @@ func TestPlanPreservesMissingReaderBeforeRemoveThreshold(t *testing.T) {
 func TestPlanFallbacksWhileMissingReaderIsPreserved(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.RecoveryThreshold = 1
-	resource.Spec.TopologyPolicy.RemoveAfterMissingCount = 3
 	resource.Status.LastAppliedMembership.Reader = []string{"db-old"}
 
 	out := Plan(Input{
@@ -932,8 +873,6 @@ func TestPlanFallbacksWhileMissingReaderIsPreserved(t *testing.T) {
 func TestPlanDropsMissingReaderAtRemoveThreshold(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.RecoveryThreshold = 1
-	resource.Spec.TopologyPolicy.RemoveAfterMissingCount = 3
-	resource.Spec.TopologyPolicy.ReaderEmptyFallback.Enabled = boolPtr(false)
 	resource.Status.LastAppliedMembership.Reader = []string{"db-old"}
 
 	out := Plan(Input{
@@ -947,15 +886,14 @@ func TestPlanDropsMissingReaderAtRemoveThreshold(t *testing.T) {
 		}},
 	})
 
-	if len(out.Membership.Reader) != 0 {
-		t.Fatalf("missing reader should be dropped at threshold: %#v", out.Membership.Reader)
+	if !sameMembers(out.Membership.Reader, []string{"db-new"}) {
+		t.Fatalf("missing reader should be dropped at threshold and writer fallback should remain: %#v", out.Membership.Reader)
 	}
 }
 
 func TestPlanFallbacksToWriterAfterMissingReaderThreshold(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.RecoveryThreshold = 1
-	resource.Spec.TopologyPolicy.RemoveAfterMissingCount = 3
 	resource.Status.LastAppliedMembership.Reader = []string{"db-old"}
 
 	out := Plan(Input{

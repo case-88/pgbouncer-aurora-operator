@@ -114,7 +114,12 @@
         }
       }
     },
-    "topologyPolicy": { "type": "object" }
+    "topologyPolicy": {
+      "type": "object",
+      "properties": {
+        "removedInstanceRetention": { "type": "string" }
+      }
+    }
   },
   "definitions": {
     "service": {

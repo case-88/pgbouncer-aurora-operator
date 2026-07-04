@@ -131,11 +131,6 @@ func TestReconcileCreatesInstanceAndRoleResources(t *testing.T) {
 	if _, ok := deployment.Spec.Selector.MatchLabels[render.LabelWriter]; ok {
 		t.Fatalf("deployment selector must not contain writer membership label: %#v", deployment.Spec.Selector.MatchLabels)
 	}
-	preferred := deployment.Spec.Template.Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution
-	if len(preferred) != 1 || preferred[0].Preference.MatchExpressions[0].Values[0] != "ap-northeast-2a" {
-		t.Fatalf("zone affinity mismatch: %#v", preferred)
-	}
-
 	updated := &v1alpha1.PgBouncerAurora{}
 	if err := client.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
 		t.Fatalf("get status failed: %v", err)
@@ -2566,7 +2561,6 @@ func TestReconcilePreservesMissingInstanceBeforeRemoveThreshold(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)
 	resource := sampleResource()
-	resource.Spec.TopologyPolicy.RemoveAfterMissingCount = 3
 	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{{InstanceName: "db-old"}}
 	resource.Status.LastAppliedMembership.Reader = []string{"db-old"}
 	oldPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "old-pod", Namespace: resource.Namespace, Labels: map[string]string{
@@ -2605,7 +2599,7 @@ func TestReconcilePreservesMissingInstanceBeforeRemoveThreshold(t *testing.T) {
 	if len(updated.Status.MissingInstances) != 1 ||
 		updated.Status.MissingInstances[0].InstanceName != "db-old" ||
 		updated.Status.MissingInstances[0].MissingCount != 1 {
-		t.Fatalf("missing instance status should follow removeAfterMissingCount flow: %#v", updated.Status.MissingInstances)
+		t.Fatalf("missing instance status should follow missing debounce flow: %#v", updated.Status.MissingInstances)
 	}
 	updatedPod := &corev1.Pod{}
 	if err := client.Get(ctx, types.NamespacedName{Name: "old-pod", Namespace: resource.Namespace}, updatedPod); err != nil {
@@ -2921,7 +2915,6 @@ func TestReconcileDropsExpiredMissingWriterMembership(t *testing.T) {
 	resource := sampleResource()
 	past := metav1.NewTime(time.Now().Add(-2 * time.Hour))
 	resource.Spec.Monitor.FailureThreshold = 1
-	resource.Spec.TopologyPolicy.RemoveAfterMissingCount = 3
 	resource.Status.LastAppliedMembership.Writer = []string{"db-old"}
 	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
 		InstanceName:     "db-old",
@@ -3319,9 +3312,6 @@ func sampleResource() *v1alpha1.PgBouncerAurora {
 				},
 				PerInstances: v1alpha1.PerInstanceServiceSpec{Type: corev1.ServiceTypeClusterIP},
 			},
-			TopologyPolicy: v1alpha1.TopologyPolicySpec{
-				ZoneAware: v1alpha1.ZoneAwareSpec{Enabled: boolPtr(true), Enforcement: v1alpha1.ZoneAwarePreferred, TopologyKey: "topology.kubernetes.io/zone"},
-			},
 		},
 	}
 }
@@ -3433,64 +3423,6 @@ func hasCondition(conditions []metav1.Condition, conditionType string, status me
 		}
 	}
 	return false
-}
-
-func TestZoneAwareConflictConditionDefaultsToWarn(t *testing.T) {
-	resource := sampleResource()
-	resource.Spec.TopologyPolicy.ZoneAware.Enabled = boolPtr(true)
-	resource.Spec.TopologyPolicy.ZoneAware.Enforcement = v1alpha1.ZoneAwareRequired
-	resource.Spec.TopologyPolicy.ZoneAware.TopologyKey = "topology.kubernetes.io/zone"
-	resource.Spec.PgBouncer.NodeSelector = map[string]string{"topology.kubernetes.io/zone": "ap-northeast-2a"}
-	plan := planner.Output{Instances: []domain.InstancePlan{{
-		InstanceObservation: domain.InstanceObservation{Name: "db-1", Role: domain.RoleReader, AvailabilityZone: "ap-northeast-2c"},
-		Healthy:             true,
-		ReadyReplicas:       1,
-	}}}
-
-	status, reason, message := zoneAwareConflictCondition(resource, plan)
-	if status != metav1.ConditionTrue || reason != "ZoneAwareConflictWarn" {
-		t.Fatalf("condition mismatch: status=%s reason=%s message=%s", status, reason, message)
-	}
-	if message == "" || !strings.Contains(message, "db-1") || !strings.Contains(message, "ap-northeast-2c") {
-		t.Fatalf("message should explain conflicting instance/zone: %q", message)
-	}
-}
-
-func TestZoneAwareConflictConditionCanIgnore(t *testing.T) {
-	resource := sampleResource()
-	resource.Spec.TopologyPolicy.ZoneAware.Enabled = boolPtr(true)
-	resource.Spec.TopologyPolicy.ZoneAware.ConflictPolicy = v1alpha1.ZoneAwareConflictIgnore
-	resource.Spec.PgBouncer.NodeSelector = map[string]string{"topology.kubernetes.io/zone": "ap-northeast-2a"}
-	plan := planner.Output{Instances: []domain.InstancePlan{{
-		InstanceObservation: domain.InstanceObservation{Name: "db-1", Role: domain.RoleReader, AvailabilityZone: "ap-northeast-2c"},
-	}}}
-
-	status, reason, message := zoneAwareConflictCondition(resource, plan)
-	if status != metav1.ConditionFalse || reason != "ConflictIgnored" || message != "" {
-		t.Fatalf("condition mismatch: status=%s reason=%s message=%s", status, reason, message)
-	}
-}
-
-func TestApplyZoneAwareConflictPolicyFailFreezesPlan(t *testing.T) {
-	resource := sampleResource()
-	resource.Spec.TopologyPolicy.ZoneAware.Enabled = boolPtr(true)
-	resource.Spec.TopologyPolicy.ZoneAware.ConflictPolicy = v1alpha1.ZoneAwareConflictFail
-	resource.Spec.TopologyPolicy.ZoneAware.TopologyKey = "topology.kubernetes.io/zone"
-	resource.Spec.PgBouncer.NodeSelector = map[string]string{"topology.kubernetes.io/zone": "ap-northeast-2a"}
-	plan := planner.Output{Instances: []domain.InstancePlan{{
-		InstanceObservation: domain.InstanceObservation{Name: "db-1", Role: domain.RoleReader, AvailabilityZone: "ap-northeast-2c"},
-		Healthy:             true,
-		ReadyReplicas:       1,
-	}}}
-
-	applyZoneAwareConflictPolicy(resource, &plan)
-
-	if !plan.Frozen {
-		t.Fatalf("plan should be frozen when conflictPolicy=Fail and zone conflict exists")
-	}
-	if len(plan.Reasons) == 0 || !strings.Contains(plan.Reasons[0], "zoneAware conflict") {
-		t.Fatalf("plan reason should describe zoneAware conflict: %#v", plan.Reasons)
-	}
 }
 
 func TestConditionsReportReaderFallbackSuppressed(t *testing.T) {

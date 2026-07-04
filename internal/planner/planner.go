@@ -8,6 +8,8 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 )
 
+const missingDebounceCount int32 = 3
+
 type Input struct {
 	Resource         *v1alpha1.PgBouncerAurora
 	DiscoveryTrusted bool
@@ -253,7 +255,7 @@ func stabilizeWriterMembership(resource *v1alpha1.PgBouncerAurora, out *Output, 
 }
 
 func previousMissingWriterBeforeRemoveThreshold(resource *v1alpha1.PgBouncerAurora, missingInstances []v1alpha1.MissingInstanceStatus) []string {
-	return filterEnabledInstances(resource.Spec.PgBouncer, previousMissingMembershipBeforeRemoveThreshold(resource.Status.LastAppliedMembership.Writer, missingInstances, defaultInt32(resource.Spec.TopologyPolicy.RemoveAfterMissingCount, 3)))
+	return filterEnabledInstances(resource.Spec.PgBouncer, previousMissingMembershipBeforeRemoveThreshold(resource.Status.LastAppliedMembership.Writer, missingInstances, missingDebounceCount))
 }
 
 func preserveWriterTransitionReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, discoveredWriter string) {
@@ -291,7 +293,7 @@ func preserveWriterTransitionReaderMembership(resource *v1alpha1.PgBouncerAurora
 
 func stabilizeReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, missingInstances []v1alpha1.MissingInstanceStatus, cachedHealth bool) {
 	if cachedHealth {
-		if !out.ReaderFallbackSuppressed && readerEmptyFallbackEnabled(resource) && len(out.Membership.Writer) > 0 && !cachedConfirmedReaderAvailable(out) {
+		if !out.ReaderFallbackSuppressed && len(out.Membership.Writer) > 0 && !cachedConfirmedReaderAvailable(out) {
 			carried := intersectMembership(resource.Status.LastAppliedMembership.Reader, out.Membership.Writer)
 			if len(carried) > 0 {
 				out.Membership.Reader = mergeMembership(out.Membership.Reader, carried)
@@ -306,7 +308,7 @@ func stabilizeReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, 
 			out.Reasons = append(out.Reasons, "reader fallback suppressed: "+out.ReaderFallbackSuppressedReason)
 			return
 		}
-		if readerEmptyFallbackEnabled(resource) && len(out.Membership.Writer) > 0 {
+		if len(out.Membership.Writer) > 0 {
 			out.Membership.Reader = mergeMembership(out.Membership.Reader, out.Membership.Writer)
 			out.Reasons = append(out.Reasons, "reader fallback to writer: no confirmed reader")
 			return
@@ -322,7 +324,7 @@ func stabilizeReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, 
 		out.Reasons = append(out.Reasons, "reader fallback suppressed: "+out.ReaderFallbackSuppressedReason)
 		return
 	}
-	if readerEmptyFallbackEnabled(resource) && len(out.Membership.Writer) > 0 {
+	if len(out.Membership.Writer) > 0 {
 		out.Membership.Reader = cloneStrings(out.Membership.Writer)
 		out.Reasons = append(out.Reasons, "reader fallback to writer")
 		return
@@ -394,7 +396,7 @@ func confirmedReaderFallbackRequired(out *Output) bool {
 }
 
 func applyReaderRecoveryFastPath(resource *v1alpha1.PgBouncerAurora, out *Output) {
-	if resource == nil || out == nil || out.ReaderFallbackSuppressed || !readerEmptyFallbackEnabled(resource) || len(out.Membership.Writer) == 0 {
+	if resource == nil || out == nil || out.ReaderFallbackSuppressed || len(out.Membership.Writer) == 0 {
 		return
 	}
 	if !membershipContainsAny(out.Membership.Reader, out.Membership.Writer) &&
@@ -491,12 +493,8 @@ func containsString(values []string, needle string) bool {
 	return false
 }
 
-func readerEmptyFallbackEnabled(resource *v1alpha1.PgBouncerAurora) bool {
-	return enabledDefaultTrue(resource.Spec.TopologyPolicy.ReaderEmptyFallback.Enabled)
-}
-
 func previousMissingReaderBeforeRemoveThreshold(resource *v1alpha1.PgBouncerAurora, missingInstances []v1alpha1.MissingInstanceStatus) []string {
-	return filterEnabledInstances(resource.Spec.PgBouncer, previousMissingMembershipBeforeRemoveThreshold(resource.Status.LastAppliedMembership.Reader, missingInstances, defaultInt32(resource.Spec.TopologyPolicy.RemoveAfterMissingCount, 3)))
+	return filterEnabledInstances(resource.Spec.PgBouncer, previousMissingMembershipBeforeRemoveThreshold(resource.Status.LastAppliedMembership.Reader, missingInstances, missingDebounceCount))
 }
 
 func previousMissingMembershipBeforeRemoveThreshold(previous []string, missingInstances []v1alpha1.MissingInstanceStatus, threshold int32) []string {
@@ -557,9 +555,8 @@ func preserveMissingReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Ou
 	}
 	previousReader := stringSet(resource.Status.LastAppliedMembership.Reader)
 	currentReader := stringSet(out.Membership.Reader)
-	threshold := defaultInt32(resource.Spec.TopologyPolicy.RemoveAfterMissingCount, 3)
 	for _, missing := range missingInstances {
-		if missing.InstanceName == "" || missing.MissingCount >= threshold || !previousReader[missing.InstanceName] || currentReader[missing.InstanceName] || instanceDisabled(resource.Spec.PgBouncer, missing.InstanceName) {
+		if missing.InstanceName == "" || missing.MissingCount >= missingDebounceCount || !previousReader[missing.InstanceName] || currentReader[missing.InstanceName] || instanceDisabled(resource.Spec.PgBouncer, missing.InstanceName) {
 			continue
 		}
 		out.Membership.Reader = append(out.Membership.Reader, missing.InstanceName)

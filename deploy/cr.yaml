@@ -161,7 +161,6 @@ spec:
     imagePullSecrets: []
 
     # Use native Kubernetes topology spread for multiple PgBouncer replicas.
-    # Zone-aware backend placement is controlled separately by topologyPolicy.
     topologySpreadConstraints: []
 
   # Writer and Reader role Services are always managed. Per-instance Services
@@ -182,32 +181,5 @@ spec:
   # Topology policy controls how aggressively the operator changes traffic
   # membership when topology, health, or scheduling metadata changes.
   topologyPolicy:
-    # A discovered instance must be missing this many consecutive trusted
-    # discovery cycles before it becomes a removal candidate.
-    removeAfterMissingCount: 3
-
     # Retain removed per-instance resources for this duration before cleanup.
     removedInstanceRetention: 1h
-
-    # If no healthy Reader is available, temporarily route Reader Service
-    # traffic to the Writer. If disabled, the Reader Service remains but has no
-    # traffic members.
-    readerEmptyFallback:
-      enabled: true
-
-    # Zone-aware placement uses optional RDS metadata for Aurora instance AZ
-    # affinity and DbiResourceId enrichment. Aurora SQL discovery remains the
-    # role/topology source of truth; RDS instance status does not remove traffic
-    # membership.
-    zoneAware:
-      enabled: true
-
-      # Preferred adds preferred node affinity. Required adds required affinity
-      # and may leave Pods Pending if no node is available in the target AZ.
-      enforcement: Preferred
-
-      topologyKey: topology.kubernetes.io/zone
-
-      # Warn records a ZoneAwareConflict condition and continues. Fail freezes
-      # reconcile for safety. Ignore hides the conflict condition.
-      conflictPolicy: Warn

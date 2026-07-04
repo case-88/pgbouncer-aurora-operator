@@ -284,10 +284,6 @@ func (s *Scheduler) runMonitorJob(ctx context.Context, key types.NamespacedName)
 		CachedHealth:     err != nil,
 		MissingInstances: cloneMissingInstances(resource.Status.MissingInstances),
 	})
-	// Mirror the reconciler plan pipeline so the conditions this job records
-	// (Frozen/Reconciled/ZoneAwareConflict) do not flap against the ones the
-	// reconciler computes from its zone-policy-applied plan.
-	applyZoneAwareConflictPolicy(resource, &plan)
 	if err := s.updateMonitorStatus(ctx, resource, discovery, plan, monitorErr, now); err != nil {
 		log.Error(err, "monitor status update failed")
 		return

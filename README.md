@@ -23,7 +23,6 @@
   - [Secret](#secret)
   - [Operator](#operator)
 - [Status dashboard](#status-dashboard)
-- [Zone-aware placement](#zone-aware-placement)
 - [Writer and Reader Service membership convergence performance](#writer-and-reader-service-membership-convergence-performance)
 - [Reader Service load balancing](#reader-service-load-balancing)
 - [Development](#development)
@@ -79,7 +78,6 @@ flowchart LR
 - **Automatic Aurora topology sync** — detects instance add/remove and Writer failover, and reflects them into Writer/Reader Service membership.
 - **Per-instance 1:1 PgBouncer** — resolves Reader connection skew.
 - **Fast Writer failover detection** — once trusted Discovery confirms the new Writer and its PgBouncer Pod is Ready, the Writer Service membership is switched first without waiting for the next Monitor success (fast path).
-- **Zone-aware placement** — places each PgBouncer Pod on a node in the same AZ as its Aurora instance, preferred or required.
 - **Safety mechanisms** — last-known-good retention and freeze keep the last verified healthy traffic state when observations are uncertain.
 - **Built-in status dashboard** — the operator serves a `/status` web UI and `/status.json` that show managed CRs, topology, Writer/Reader membership, and conditions at a glance ([Status dashboard](#status-dashboard)).
 
@@ -90,8 +88,8 @@ flowchart LR
   - If the Writer cluster endpoint is briefly unavailable during failover, it immediately retries with the Reader cluster endpoint built in the same discovery tick.
   - Determines role from `session_id` (`MASTER_SESSION_ID` = Writer).
   - Instance endpoints are generated deterministically as `{instanceName}.{domainName}`.
-  - RDS metadata is used only for AZ data needed by zone-aware placement and `DbiResourceId` (physical instance identity) enrichment/debugging. It is not used as the topology decision source or as a Service membership-removal trigger.
-  - RDS API failures or timeouts do not affect normal Discovery. RDS metadata is currently referenced only for zone-aware placement and physical identity enrichment/debugging.
+  - RDS metadata is used only for optional AZ/`DbiResourceId` enrichment and debugging. It is not used as the topology decision source or as a Service membership-removal trigger.
+  - RDS API failures or timeouts do not affect normal Discovery.
 
 - **Rendering**
   - Creates one ConfigMap, Deployment, and Service per discovered Aurora DB instance.
@@ -108,7 +106,6 @@ flowchart LR
 - **Topology handling**
   - New Aurora instances get new PgBouncer resources.
   - Removed Aurora instances are first dropped from the role Services, and after retention the per-instance resources are deleted.
-  - Zone-aware scheduling can prefer (Preferred) or require (Required) the same AZ as the Aurora instance.
 
 ## Limitations and operating assumptions
 
@@ -121,7 +118,7 @@ This operator's job is to detect topology and update connection paths. Its respo
 - **Aurora failover behavior**: when the Writer changes, existing Writer connections can be dropped. Any in-flight transaction on that connection can fail, and no proxy layer can completely remove that behavior.
 - **Writer change cleanup**: during Aurora failover, the PgBouncer Deployments for the old and new Writer instances are restarted. This drops stale app→PgBouncer and PgBouncer→Aurora server connections and nudges the application/pool to reconnect through the new Writer path.
 - **PgBouncer pod redundancy**: use at least two PgBouncer replicas per Aurora instance. With graceful/rolling restarts, this keeps PgBouncer Pods available while old connections are drained and replaced.
-- **Reader fallback for availability**: when no Reader is available, `readerEmptyFallback` can temporarily include the Writer in the Reader Service. If the application uses role checks, set Reader connections to `targetServerType=preferSecondary` or `targetServerType=any`. This is especially useful for two-member Aurora clusters.
+- **Reader fallback for availability**: when no Reader is available, the operator can temporarily include the Writer in the Reader Service. If the application uses role checks, set Reader connections to `targetServerType=preferSecondary` or `targetServerType=any`. This is especially useful for two-member Aurora clusters.
 
 If you need strong zero-downtime HA at the level of preserving connections, consider a layer designed for that purpose, such as Pgpool-II or PgCat.
 
@@ -156,7 +153,7 @@ There are three ways for an application to point at the Services the operator cr
 postgresql://example-pg-writer.<namespace>.svc.cluster.local:6432,example-pg-reader.<namespace>.svc.cluster.local:6432/db?targetServerType=primary
 ```
 
-- The driver takes these two Services as a host-list and chooses a Service that matches the requested role when opening a new connection. Write connections use `primary`. For read connections, use `preferSecondary`/`any` when `readerEmptyFallback.enabled=true`, or `secondary`/`read-only` when it is `false`.
+- The driver takes these two Services as a host-list and chooses a Service that matches the requested role when opening a new connection. Write connections use `primary`. For read connections, use `preferSecondary` or `any` so temporary Reader fallback to the Writer remains usable during two-member failover windows.
 - The Service names (`<cr-name>-writer`, `<cr-name>-reader`) are fixed and the operator updates membership, so Aurora scale/topology changes are reflected automatically.
 
 **Method 2 — split read/write connections to the Reader/Writer Service respectively (simplest)**
@@ -204,7 +201,7 @@ The AWS docs recommend "listing individual instance nodes in a host-list" for th
 | Kubernetes | `>= 1.27` recommended | Uses `apiextensions.k8s.io/v1`, `apps/v1`, `rbac.authorization.k8s.io/v1`, and standard Service/Pod APIs. Lower versions may work but are not yet targeted. |
 | Aurora PostgreSQL | Aurora PostgreSQL with `aurora_replica_status()` | Discovery depends on `select server_id, session_id from aurora_replica_status()`. |
 | PgBouncer | `1.25.2` verified | Verified with PgBouncer `1.25.2`; provide your own image (see `spec.pgbouncer.image`). Other versions may work if the config options are compatible. |
-| AWS IAM | `rds:DescribeDBClusters`, `rds:DescribeDBInstances` | Needed only for RDS metadata used by zone-aware placement and `DbiResourceId` enrichment/debugging. RDS API failures or timeouts do not affect normal Discovery. EKS IRSA recommended. |
+| AWS IAM | `rds:DescribeDBClusters`, `rds:DescribeDBInstances` | Needed only for optional RDS metadata enrichment such as AZ and `DbiResourceId` debugging. RDS API failures or timeouts do not affect normal Discovery. EKS IRSA recommended. |
 | Network | Pod→Aurora connectivity | The operator and PgBouncer Pods must be able to reach the Aurora endpoints/ports. |
 
 ### Build / test tools
@@ -408,8 +405,7 @@ kubectl -n ${NAMESPACE} run pgba-psql-reader --rm -i --restart=Never \
 
 The Writer Service should return `pg_is_in_recovery = false` and
 `transaction_read_only = off`. The Reader Service normally returns a read-only
-backend; when `readerEmptyFallback.enabled=true` and no Reader is available, it
-can temporarily return the Writer.
+backend; when no Reader is available, it can temporarily return the Writer.
 
 ## Configuration
 
@@ -472,7 +468,7 @@ Endpoint generation rules:
 - Reader endpoint: `{clusterName}.cluster-ro-{domainName}`
 - Instance endpoint: `{dbInstanceIdentifier}.{domainName}`
 
-`spec.discovery.interval` defaults to `3s` to follow Aurora failover quickly. This only raises the Aurora topology query frequency. AWS RDS metadata calls for auxiliary AZ/`DbiResourceId` data are refreshed by the operator process's shared metadata worker. RDS API failures or timeouts do not affect normal Discovery. RDS metadata is currently referenced only for zone-aware placement and physical identity enrichment/debugging, not for traffic membership removal.
+`spec.discovery.interval` defaults to `3s` to follow Aurora failover quickly. This only raises the Aurora topology query frequency. AWS RDS metadata calls for auxiliary AZ/`DbiResourceId` data are refreshed by the operator process's shared metadata worker. RDS API failures or timeouts do not affect normal Discovery. RDS metadata is currently referenced only for enrichment/debugging, not for traffic membership removal.
 
 The operator does not infer the AWS region from `spec.discovery.domainName`. RDS metadata lookups use the operator process flag `--aws-region`, so this region must match the region of the Aurora cluster that `domainName` points at. For multi-region operation, run a separate operator deployment per region.
 
@@ -507,7 +503,7 @@ TLS from PgBouncer to Aurora can be configured through PgBouncer settings such a
 | `spec.pgbouncer.annotations` | No | `{}` | map[string]string | Extra annotations on the generated PgBouncer Pod template. Operator-managed annotations win on conflict. |
 | `spec.pgbouncer.serviceAccountName` | No | empty | ServiceAccount name | ServiceAccount used by the PgBouncer Pod when needed. |
 | `spec.pgbouncer.nodeSelector` | No | `{}` | map[string]string | PgBouncer Pod nodeSelector. |
-| `spec.pgbouncer.affinity` | No | `{}` | Kubernetes `Affinity` | node/pod affinity/anti-affinity. Zone-aware affinity is still operator-managed. |
+| `spec.pgbouncer.affinity` | No | `{}` | Kubernetes `Affinity` | node/pod affinity/anti-affinity. |
 | `spec.pgbouncer.tolerations` | No | `[]` | list | Pod tolerations. |
 | `spec.pgbouncer.priorityClassName` | No | empty | PriorityClass name | PgBouncer Pod priority class. |
 | `spec.pgbouncer.runtimeClassName` | No | empty | RuntimeClass name | PgBouncer Pod runtime class. |
@@ -580,13 +576,7 @@ Because direct per-instance targeting depends on per-instance Services, a per-in
 
 | Option | Required | Default | Unit | Description |
 |---|---:|---|---|---|
-| `spec.topologyPolicy.removeAfterMissingCount` | No | `3` | discovery observations | Number of consecutive trusted discovery cycles an instance must be missing before becoming a removal candidate from retained membership. |
 | `spec.topologyPolicy.removedInstanceRetention` | No | `1h` | Go duration | How long to retain a removed instance's ConfigMap/Deployment/Service before deletion. |
-| `spec.topologyPolicy.readerEmptyFallback.enabled` | No | `true` | boolean | Whether to temporarily include the Writer in the Reader Service when no Reader is confirmed. |
-| `spec.topologyPolicy.zoneAware.enabled` | No | `true` | boolean | Whether to add node affinity based on the Aurora instance AZ. |
-| `spec.topologyPolicy.zoneAware.enforcement` | No | `Preferred` | enum | `Preferred` adds preferred node affinity, `Required` adds required node affinity. |
-| `spec.topologyPolicy.zoneAware.topologyKey` | No | `topology.kubernetes.io/zone` | node label key | Node label key used for zone-aware scheduling. |
-| `spec.topologyPolicy.zoneAware.conflictPolicy` | No | `Warn` | enum | Policy when user scheduling constraints conflict with the zone-aware intent. One of `Warn`/`Fail`/`Ignore`. `Warn` records a condition and continues, `Fail` freezes reconcile for safety, `Ignore` hides the conflict condition. |
 
 > [!NOTE]
 > When an Aurora cluster has only one Writer and one Reader, and the application uses driver-side role checks, prefer `preferSecondary` or `any` targets for Reader connections. During Aurora failover there can be a short period with no available Reader. If the driver strictly requires `secondary`/`read-only`, connections can keep failing until the demoted instance returns as a Reader.
@@ -720,15 +710,6 @@ What it shows:
 > [!WARNING]
 > `/status` and `/status.json` have **no authentication** and expose topology information such as Aurora endpoints and instance identifiers as-is. Do not expose the metrics/status port to outside the cluster or to untrusted networks; restrict access with a NetworkPolicy or `port-forward`.
 
-## Zone-aware placement
-
-If an Aurora instance and the PgBouncer Pod that serves it are in different AZs, you incur cross-AZ latency and data transfer cost. Zone-aware placement reduces this by putting each PgBouncer Pod on a node in the same AZ as its Aurora instance. It is enabled by default and controlled by `spec.topologyPolicy.zoneAware`.
-
-- **AZ source** — `aurora_replica_status()` has no AZ, so only when zone-aware is on does the operator enrich each instance's AZ via RDS `DescribeDBClusters`/`DescribeDBInstances`. This metadata is only a placement hint and physical identity enrichment/debugging data, not the topology decision source or Service membership-removal trigger. A lookup failure does not block instance add/remove itself.
-- **Enforcement** — `Preferred` (default) generates `preferredDuringSchedulingIgnoredDuringExecution` nodeAffinity, while `Required` generates `requiredDuringSchedulingIgnoredDuringExecution` nodeAffinity. The default is Preferred so that the Pod still schedules and avoids a DB-connection outage even when no same-AZ node exists. Use `Required` when strongly steering node creation in a specific AZ via Karpenter or similar, but be aware the Pod may stay Pending if the NodePool/subnet/AZ constraints do not align.
-- **Relationship with user scheduling constraints** — zone-aware is additive to existing settings and does not replace user-specified `nodeSelector`, `affinity`, or `topologySpreadConstraints`. The operator detects common cases that may conflict with the zone-aware intent — a strict `nodeSelector`, a required `nodeAffinity`, or zone pinning + topology spread on the same key — and handles them per `conflictPolicy` (`Warn`/`Fail`/`Ignore`). It cannot prove every scheduler outcome, so also monitor the Kubernetes scheduling state.
-- **Replica spreading** — to spread the PgBouncer replicas of the same Aurora instance across nodes, use the native `spec.pgbouncer.topologySpreadConstraints` (there is no operator-specific `replicaSpread` option). The roles are split: zone nodeAffinity handles AZ alignment, and topologySpreadConstraints handles replica spreading.
-
 ## Writer and Reader Service membership convergence performance
 
 ### Failover recovery performance
@@ -750,7 +731,7 @@ Aurora Writer/Reader role change
 
 In repeated two-instance Aurora failover tests, the observed sequence was: new Writer restart starts, old Writer restart starts, the Writer endpoint changes around the `Completed failover` event, the old Writer finishes restart, and the Reader endpoint changes last. The Reader endpoint changed much later than the Writer endpoint and could point at the new Writer during that lag. This is why the operator treats SQL discovery (`aurora_replica_status()`) as the topology source of truth and does not use Aurora Writer/Reader endpoint DNS membership as topology truth.
 
-The table below shows app-like driver client recovery times measured with Aurora PostgreSQL 17.4, a **2-member cluster (1 Writer, 1 Reader)**, two PgBouncer replicas per instance, and **`readerEmptyFallback.enabled=true`**. Most clients used the Writer/Reader Kubernetes Services as a host-list, with `primary` for Writer connections and `preferSecondary` for Reader connections. Connection timeout was 3 seconds, query timeout was 5 seconds, and failed connections were discarded and retried every 1 second.
+The table below shows app-like driver client recovery times measured with Aurora PostgreSQL 17.4, a **2-member cluster (1 Writer, 1 Reader)**, two PgBouncer replicas per instance, and Reader fallback enabled by default. Most clients used the Writer/Reader Kubernetes Services as a host-list, with `primary` for Writer connections and `preferSecondary` for Reader connections. Connection timeout was 3 seconds, query timeout was 5 seconds, and failed connections were discarded and retried every 1 second.
 
 Values are averages. Writer recovery is measured by role-match recovery; Reader recovery is measured by connection availability. Driver/library versions are from the test image.
 
@@ -771,7 +752,7 @@ Values are averages. Writer recovery is measured by role-match recovery; Reader 
 | `ruby-pg` | `pg 1.6.3` | `16.2s` | `6.0s` | host-list + libpq `target_session_attrs` |
 | `rust-tokio-postgres` | `tokio-postgres 0.7.18` | `12.0s` | `4.2s` | split datasources + `any` + app-level validation |
 
-The Reader recovery times above use `readerEmptyFallback.enabled=true` together with `preferSecondary`/`any` Reader targets. If you use strict `secondary`/`read-only`, see the `spec.topologyPolicy.readerEmptyFallback.enabled=false` behavior in the configuration section.
+The Reader recovery times above use the default Reader fallback together with `preferSecondary`/`any` Reader targets. Strict `secondary`/`read-only` settings can keep failing until a true Reader is back.
 
 With a 3-member Aurora cluster, internal tests showed Reader recovery time converging to 0 seconds because an extra Reader instance not involved in the failover remained available to accept connections.
 
@@ -807,7 +788,7 @@ Beyond failover, common operational topology-change cases were measured.
 | Writer deletion + failover | Switch the Writer Service to the new Writer, and exclude the deleting instance from the Reader Service as well | about 3.1-3.2s |
 | Reader addition | Include the new Reader in the Reader Service. Until confirmed, fallback treats it as an unconfirmed Reader | about 3.1-3.2s |
 | Reader deletion | Exclude the Reader from the Reader Service according to the missing-count policy | about 3.1s |
-| All Readers removed or unconfirmed | With `readerEmptyFallback=true`, temporarily include the Writer in the Reader Service | about 0.1-0.2s |
+| All Readers removed or unconfirmed | Temporarily include the Writer in the Reader Service | about 0.1-0.2s |
 
 The response times above include the default 3-second discovery interval. Fallback cases that can be decided immediately from Monitor results are applied in the same reconcile without waiting for the discovery interval.
 

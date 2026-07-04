@@ -72,6 +72,7 @@ const (
 	defaultMonitorInterval   = 10 * time.Second
 	minCheckInterval         = time.Second
 	defaultMaxReconciles     = 64
+	missingDebounceCount     = int32(3)
 )
 
 func (r *PgBouncerAuroraReconciler) refreshResourceFromAPI(ctx context.Context, key types.NamespacedName, resource *v1alpha1.PgBouncerAurora) error {
@@ -234,7 +235,6 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	if err := r.applyWriterFailoverFastPath(ctx, resource, discovery, &plan); err != nil {
 		return ctrl.Result{}, err
 	}
-	applyZoneAwareConflictPolicy(resource, &plan)
 	if monitorRan && monitorErr == "" {
 		logMonitorHealthEvents(log, rawHealthy, rawUnhealthy, plan.Instances, healthDiffForLog(resource.Status.Instances, plan.Instances))
 	}
@@ -1514,7 +1514,7 @@ func (r *PgBouncerAuroraReconciler) patchMissingPreviousWriterTemplates(ctx cont
 
 // detachRetainedInstanceTemplates strips Writer/Reader Service membership
 // labels and marks traffic=none on Deployments of instances past
-// removeAfterMissingCount.
+// missingDebounceCount.
 // removedInstanceRetention preserves the resources, not traffic membership:
 // the resulting rollout replaces pods with ones that never match the role
 // Service selectors, draining stale client connections gracefully. The role
@@ -1719,17 +1719,14 @@ func (r *PgBouncerAuroraReconciler) cleanupRemovedInstanceResources(
 }
 
 func removedInstanceReadyForDelete(resource *v1alpha1.PgBouncerAurora, missing v1alpha1.MissingInstanceStatus, now metav1.Time) bool {
-	if missing.InstanceName == "" || missing.MissingCount < removeAfterMissingCount(resource) || missing.FirstMissingTime == nil {
+	if missing.InstanceName == "" || missing.MissingCount < missingDebounceThreshold() || missing.FirstMissingTime == nil {
 		return false
 	}
 	return now.Sub(missing.FirstMissingTime.Time) >= removedInstanceRetention(resource)
 }
 
-func removeAfterMissingCount(resource *v1alpha1.PgBouncerAurora) int32 {
-	if resource.Spec.TopologyPolicy.RemoveAfterMissingCount > 0 {
-		return resource.Spec.TopologyPolicy.RemoveAfterMissingCount
-	}
-	return 3
+func missingDebounceThreshold() int32 {
+	return missingDebounceCount
 }
 
 func removedInstanceRetention(resource *v1alpha1.PgBouncerAurora) time.Duration {
@@ -2070,7 +2067,7 @@ func desiredPodMembershipIntent(labels map[string]string, instanceName string, w
 	}
 	currentRole := v1alpha1.Role(labels[render.LabelRole])
 	if detached[instanceName] {
-		// The instance exceeded removeAfterMissingCount and is only retained
+		// The instance exceeded missingDebounceCount and is only retained
 		// for resource cleanup. Keep the last observed role label for
 		// observability but never revive Service membership from it.
 		intent.Writer = false
@@ -2086,7 +2083,7 @@ func desiredPodMembershipIntent(labels map[string]string, instanceName string, w
 		// role=reader is the declared topology/rollout label. member-reader is
 		// traffic membership and must come from the planner, not from role alone.
 	case v1alpha1.RoleWriter:
-		// A writer pod only carries member-reader when readerEmptyFallback adds
+		// A writer pod only carries member-reader when Reader fallback adds
 		// a temporary writer-as-reader exception.
 	default:
 		// Missing previous writers can have their Deployment template flipped to
@@ -2155,7 +2152,7 @@ func activePlanInstances(instances []domain.InstancePlan) []domain.InstancePlan 
 }
 
 // trafficDetachedInstances returns instances that exceeded
-// removeAfterMissingCount and are only retained for resource cleanup.
+// missingDebounceCount and are only retained for resource cleanup.
 // removedInstanceRetention preserves resources, not traffic membership, so
 // these instances must not hold Writer/Reader Service membership labels.
 // Instances present in the current plan are excluded so a reappeared
@@ -2164,7 +2161,7 @@ func activePlanInstances(instances []domain.InstancePlan) []domain.InstancePlan 
 // resource.Status.MissingInstances) so detachment applies in the same
 // reconcile that crosses the threshold.
 func trafficDetachedInstances(resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus) map[string]bool {
-	threshold := removeAfterMissingCount(resource)
+	threshold := missingDebounceThreshold()
 	active := map[string]bool{}
 	for _, instance := range plan.Instances {
 		if instance.Name != "" {
@@ -2560,7 +2557,6 @@ func conditionsFor(resource *v1alpha1.PgBouncerAurora, previous []metav1.Conditi
 		roleMismatchReason = "RoleMismatch"
 	}
 	trafficTransitionStatus, trafficTransitionReason, trafficTransitionMessage := trafficTransitionCondition(discovery, plan)
-	zoneAwareConflictStatus, zoneAwareConflictReason, zoneAwareConflictMessage := zoneAwareConflictCondition(resource, plan)
 	degradedStatus, degradedReason, degradedMessage := degradedCondition(
 		discovery,
 		plan,
@@ -2585,149 +2581,8 @@ func conditionsFor(resource *v1alpha1.PgBouncerAurora, previous []metav1.Conditi
 		conditionWithTransition(previous, "ReaderFallbackSuppressed", fallbackSuppressedStatus, fallbackSuppressedReason, "", now),
 		conditionWithTransition(previous, "RoleMismatch", roleMismatchStatus, roleMismatchReason, roleMismatchMessage, now),
 		conditionWithTransition(previous, "TrafficTransitioning", trafficTransitionStatus, trafficTransitionReason, trafficTransitionMessage, now),
-		conditionWithTransition(previous, "ZoneAwareConflict", zoneAwareConflictStatus, zoneAwareConflictReason, zoneAwareConflictMessage, now),
 		conditionWithTransition(previous, "Degraded", degradedStatus, degradedReason, degradedMessage, now),
 	}
-}
-
-func applyZoneAwareConflictPolicy(resource *v1alpha1.PgBouncerAurora, plan *planner.Output) {
-	if plan == nil || plan.Frozen || resource == nil {
-		return
-	}
-	policy := resource.Spec.TopologyPolicy.ZoneAware.ConflictPolicy
-	if policy != v1alpha1.ZoneAwareConflictFail {
-		return
-	}
-	status, reason, message := zoneAwareConflictCondition(resource, *plan)
-	if status != metav1.ConditionTrue {
-		return
-	}
-	plan.Frozen = true
-	if message == "" {
-		message = reason
-	}
-	plan.Reasons = append(plan.Reasons, "zoneAware conflict: "+message)
-}
-
-func zoneAwareConflictCondition(resource *v1alpha1.PgBouncerAurora, plan planner.Output) (metav1.ConditionStatus, string, string) {
-	if resource == nil || !enabledDefaultTrue(resource.Spec.TopologyPolicy.ZoneAware.Enabled) {
-		return metav1.ConditionFalse, "ZoneAwareDisabled", ""
-	}
-	zoneAware := resource.Spec.TopologyPolicy.ZoneAware
-	policy := zoneAware.ConflictPolicy
-	if policy == "" {
-		policy = v1alpha1.ZoneAwareConflictWarn
-	}
-	if policy == v1alpha1.ZoneAwareConflictIgnore {
-		return metav1.ConditionFalse, "ConflictIgnored", ""
-	}
-	topologyKey := firstNonEmpty(zoneAware.TopologyKey, "topology.kubernetes.io/zone")
-	messages := make([]string, 0)
-	nodeSelector := effectiveNodeSelector(resource)
-	for _, instance := range activePlanInstances(plan.Instances) {
-		if instance.AvailabilityZone == "" {
-			continue
-		}
-		if selected, ok := nodeSelector[topologyKey]; ok && selected != instance.AvailabilityZone {
-			messages = append(messages, fmt.Sprintf("%s requires %s=%s but nodeSelector fixes %s=%s", instance.Name, topologyKey, instance.AvailabilityZone, topologyKey, selected))
-		}
-		if requiredNodeAffinityConflicts(resource.Spec.PgBouncer.Affinity, topologyKey, instance.AvailabilityZone) {
-			messages = append(messages, fmt.Sprintf("%s requires %s=%s but required nodeAffinity excludes it", instance.Name, topologyKey, instance.AvailabilityZone))
-		}
-	}
-	if zoneAware.Enforcement == v1alpha1.ZoneAwareRequired && hasTopologySpreadOnKey(resource, topologyKey) {
-		messages = append(messages, fmt.Sprintf("zoneAware Required pins pods to a single %s while topologySpreadConstraints also spread by %s", topologyKey, topologyKey))
-	}
-	if len(messages) == 0 {
-		return metav1.ConditionFalse, "NoZoneAwareConflict", ""
-	}
-	sort.Strings(messages)
-	reason := "ZoneAwareConflictWarn"
-	if policy == v1alpha1.ZoneAwareConflictFail {
-		reason = "ZoneAwareConflictFail"
-	}
-	return metav1.ConditionTrue, reason, strings.Join(messages, "; ")
-}
-
-func effectiveNodeSelector(resource *v1alpha1.PgBouncerAurora) map[string]string {
-	out := map[string]string{}
-	if resource == nil {
-		return out
-	}
-	for key, value := range resource.Spec.PgBouncer.NodeSelector {
-		out[key] = value
-	}
-	return out
-}
-
-func requiredNodeAffinityConflicts(affinity *corev1.Affinity, topologyKey string, zone string) bool {
-	if affinity == nil || affinity.NodeAffinity == nil || affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil {
-		return false
-	}
-	terms := affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
-	if len(terms) == 0 {
-		return false
-	}
-	for _, term := range terms {
-		if nodeSelectorTermAllowsZone(term, topologyKey, zone) {
-			return false
-		}
-	}
-	return true
-}
-
-func nodeSelectorTermAllowsZone(term corev1.NodeSelectorTerm, topologyKey string, zone string) bool {
-	for _, expression := range term.MatchExpressions {
-		if expression.Key != topologyKey {
-			continue
-		}
-		switch expression.Operator {
-		case corev1.NodeSelectorOpIn:
-			return stringSliceContains(expression.Values, zone)
-		case corev1.NodeSelectorOpNotIn:
-			return !stringSliceContains(expression.Values, zone)
-		case corev1.NodeSelectorOpExists:
-			return true
-		case corev1.NodeSelectorOpDoesNotExist:
-			return false
-		}
-	}
-	for _, field := range term.MatchFields {
-		if field.Key == topologyKey {
-			return true
-		}
-	}
-	return true
-}
-
-func hasTopologySpreadOnKey(resource *v1alpha1.PgBouncerAurora, topologyKey string) bool {
-	if resource == nil {
-		return false
-	}
-	for _, constraint := range resource.Spec.PgBouncer.TopologySpreadConstraints {
-		if constraint.TopologyKey == topologyKey {
-			return true
-		}
-	}
-	return false
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, value := range values {
-		if strings.TrimSpace(value) != "" {
-			return value
-		}
-	}
-	return ""
-}
-
-func stringSliceContains(values []string, needle string) bool {
-	for _, value := range values {
-		if value == needle {
-			return true
-		}
-	}
-	return false
 }
 
 func trafficTransitionCondition(discovery domain.DiscoveryResult, plan planner.Output) (metav1.ConditionStatus, string, string) {
@@ -2816,10 +2671,6 @@ func roleReadyCondition(resource *v1alpha1.PgBouncerAurora, plan planner.Output,
 		notReady = append(notReady, fmt.Sprintf("%s missing from plan", member))
 	}
 	return metav1.ConditionFalse, fmt.Sprintf("%sPodsNotReady", roleName), strings.Join(notReady, "; ")
-}
-
-func enabledDefaultTrue(value *bool) bool {
-	return value == nil || *value
 }
 
 func degradedCondition(
