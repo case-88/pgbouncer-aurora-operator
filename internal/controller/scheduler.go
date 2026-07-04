@@ -285,6 +285,8 @@ func (s *Scheduler) runMonitorJob(ctx context.Context, key types.NamespacedName)
 		Health:           health,
 		CachedHealth:     err != nil,
 		MissingInstances: cloneMissingInstances(resource.Status.MissingInstances),
+		RDSMetadataFresh: discovery.RDSMetadataFresh,
+		RDSMetadata:      discovery.RDSMetadata,
 	})
 	if err := s.updateMonitorStatus(ctx, resource, discovery, plan, monitorErr, now); err != nil {
 		log.Error(err, "monitor status update failed")

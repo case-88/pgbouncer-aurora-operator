@@ -835,6 +835,114 @@ func TestPlanPreservesUnhealthyReaderMembershipAndAddsFallback(t *testing.T) {
 	}
 }
 
+func TestPlanExcludesFreshRDSDeletingReaderFromTrafficMembership(t *testing.T) {
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Spec.Monitor.RecoveryThreshold = 1
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-writer", Role: domain.RoleWriter},
+			{Name: "db-reader", Role: domain.RoleReader},
+		},
+		Health: map[string]domain.HealthStatus{
+			"db-writer": {Healthy: true},
+			"db-reader": {Healthy: true, ReadyReplicas: 1, Reason: "healthy"},
+		},
+		RDSMetadataFresh: true,
+		RDSMetadata: []domain.RDSMetadataObservation{
+			{InstanceName: "db-reader", Status: "deleting"},
+		},
+	})
+
+	if !sameMembers(out.Membership.Writer, []string{"db-writer"}) {
+		t.Fatalf("writer membership = %#v", out.Membership.Writer)
+	}
+	if !sameMembers(out.Membership.Reader, []string{"db-writer"}) {
+		t.Fatalf("deleting reader should be excluded and writer fallback should remain: %#v", out.Membership.Reader)
+	}
+	if !sameMembers(out.TrafficForceNone, []string{"db-reader"}) {
+		t.Fatalf("deleting reader should force traffic none: %#v", out.TrafficForceNone)
+	}
+}
+
+func TestPlanIgnoresStaleOrMissingRDSMetadataForActiveReaderTraffic(t *testing.T) {
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Spec.Monitor.RecoveryThreshold = 1
+
+	tests := []struct {
+		name     string
+		fresh    bool
+		metadata []domain.RDSMetadataObservation
+	}{
+		{
+			name:  "stale deleting metadata",
+			fresh: false,
+			metadata: []domain.RDSMetadataObservation{
+				{InstanceName: "db-reader", Status: "deleting"},
+			},
+		},
+		{
+			name:     "fresh metadata missing active reader",
+			fresh:    true,
+			metadata: []domain.RDSMetadataObservation{{InstanceName: "db-writer", Status: "available"}},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			out := Plan(Input{
+				Resource:         resource,
+				DiscoveryTrusted: true,
+				Discovered: []domain.InstanceObservation{
+					{Name: "db-writer", Role: domain.RoleWriter},
+					{Name: "db-reader", Role: domain.RoleReader},
+				},
+				Health: map[string]domain.HealthStatus{
+					"db-writer": {Healthy: true},
+					"db-reader": {Healthy: true, ReadyReplicas: 1, Reason: "healthy"},
+				},
+				RDSMetadataFresh: tc.fresh,
+				RDSMetadata:      tc.metadata,
+			})
+
+			if !sameMembers(out.Membership.Reader, []string{"db-reader"}) {
+				t.Fatalf("active reader should stay in membership: %#v", out.Membership.Reader)
+			}
+			if len(out.TrafficForceNone) != 0 {
+				t.Fatalf("traffic force none should stay empty: %#v", out.TrafficForceNone)
+			}
+		})
+	}
+}
+
+func TestPlanDoesNotApplyRDSDeletingTrafficExclusionToWriter(t *testing.T) {
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Spec.Monitor.RecoveryThreshold = 1
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-writer", Role: domain.RoleWriter},
+		},
+		Health: map[string]domain.HealthStatus{
+			"db-writer": {Healthy: true},
+		},
+		RDSMetadataFresh: true,
+		RDSMetadata: []domain.RDSMetadataObservation{
+			{InstanceName: "db-writer", Status: "deleting"},
+		},
+	})
+
+	if !sameMembers(out.Membership.Writer, []string{"db-writer"}) {
+		t.Fatalf("writer membership should not be gated by RDS deleting metadata: %#v", out.Membership.Writer)
+	}
+	if len(out.TrafficForceNone) != 0 {
+		t.Fatalf("writer should not force traffic none: %#v", out.TrafficForceNone)
+	}
+}
+
 func TestPlanCachedHealthDisabledOnlyReaderSuppressesFallback(t *testing.T) {
 	disabled := false
 	resource := &v1alpha1.PgBouncerAurora{}

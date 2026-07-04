@@ -1768,6 +1768,23 @@ func TestTrafficDetachedInstancesExcludesReappearedInstance(t *testing.T) {
 	}
 }
 
+func TestTrafficIntentSetForceNoneOverridesHealthyReaderAndForceTrue(t *testing.T) {
+	plan := planner.Output{
+		Instances: []domain.InstancePlan{{
+			InstanceObservation: domain.InstanceObservation{Name: "db-reader", Role: v1alpha1.RoleReader},
+			Healthy:             true,
+			ReadyReplicas:       1,
+		}},
+		TrafficForceTrue: []string{"db-reader"},
+		TrafficForceNone: []string{"db-reader"},
+	}
+
+	intent := trafficIntentSet(plan)
+	if intent["db-reader"] != render.TrafficNoneValue {
+		t.Fatalf("force-none should override healthy reader and force-true: %#v", intent)
+	}
+}
+
 func TestScheduledReconcileKeepsMonitorFailedCondition(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)

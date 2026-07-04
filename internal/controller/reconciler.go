@@ -235,6 +235,8 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		Health:           health,
 		CachedHealth:     cachedHealth,
 		MissingInstances: missingInstances,
+		RDSMetadataFresh: discovery.RDSMetadataFresh,
+		RDSMetadata:      discovery.RDSMetadata,
 	})
 	if err := r.applyWriterFailoverFastPath(ctx, resource, discovery, &plan); err != nil {
 		return ctrl.Result{}, err
@@ -2239,8 +2241,13 @@ func instanceRoleSet(instances []domain.InstancePlan) map[string]v1alpha1.Role {
 func trafficIntentSet(plan planner.Output) map[string]string {
 	out := make(map[string]string, len(plan.Instances))
 	forceTrue := stringSet(plan.TrafficForceTrue)
+	forceNone := stringSet(plan.TrafficForceNone)
 	for _, instance := range activePlanInstances(plan.Instances) {
 		if instance.Name == "" {
+			continue
+		}
+		if forceNone[instance.Name] {
+			out[instance.Name] = render.TrafficNoneValue
 			continue
 		}
 		switch instance.Role {

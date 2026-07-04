@@ -3,6 +3,7 @@ package planner
 import (
 	"fmt"
 	"sort"
+	"strings"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
@@ -17,12 +18,15 @@ type Input struct {
 	Health           map[string]domain.HealthStatus
 	CachedHealth     bool
 	MissingInstances []v1alpha1.MissingInstanceStatus
+	RDSMetadataFresh bool
+	RDSMetadata      []domain.RDSMetadataObservation
 }
 
 type Output struct {
 	Instances        []domain.InstancePlan
 	Membership       domain.ServiceMembership
 	TrafficForceTrue []string
+	TrafficForceNone []string
 	Frozen           bool
 	Reasons          []string
 
@@ -96,6 +100,11 @@ func Plan(input Input) Output {
 			plan = applyMonitorThresholds(input.Resource, plan, previousStatus, hadPrevious)
 		}
 		out.Instances = append(out.Instances, plan)
+		if rdsMetadataTrafficNone(input, observed) {
+			out.TrafficForceNone = append(out.TrafficForceNone, observed.Name)
+			out.Reasons = append(out.Reasons, "reader traffic disabled by fresh rds metadata")
+			continue
+		}
 		switch observed.Role {
 		case domain.RoleWriter:
 			out.Membership.Writer = append(out.Membership.Writer, observed.Name)
@@ -107,6 +116,7 @@ func Plan(input Input) Output {
 	sortInstancePlans(out.Instances)
 	sort.Strings(out.Membership.Writer)
 	sort.Strings(out.Membership.Reader)
+	sort.Strings(out.TrafficForceNone)
 
 	if discoveredReaderCount > 0 && enabledDiscoveredReaderCount == 0 && disabledDiscoveredReaderCount == discoveredReaderCount {
 		out.ReaderFallbackSuppressed = true
@@ -119,6 +129,26 @@ func Plan(input Input) Output {
 	applyReaderRecoveryFastPath(input.Resource, &out)
 	stabilizeReaderMembership(input.Resource, &out, input.MissingInstances, input.CachedHealth)
 	return out
+}
+
+func rdsMetadataTrafficNone(input Input, observed domain.InstanceObservation) bool {
+	if !input.RDSMetadataFresh || observed.Name == "" || observed.Role != domain.RoleReader {
+		return false
+	}
+	status, found := rdsMetadataStatus(input.RDSMetadata, observed.Name)
+	if !found {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(status), "deleting")
+}
+
+func rdsMetadataStatus(items []domain.RDSMetadataObservation, instanceName string) (string, bool) {
+	for _, item := range items {
+		if item.InstanceName == instanceName {
+			return item.Status, true
+		}
+	}
+	return "", false
 }
 
 func instancePlansFromStatus(items []v1alpha1.InstanceStatus) []domain.InstancePlan {
