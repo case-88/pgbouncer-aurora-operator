@@ -289,11 +289,15 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			)
 		}
 		applyStarted := time.Now()
+		applyMissingInstances := cloneMissingInstances(missingInstances)
+		if err := r.patchPodMembership(ctx, resource, plan, applyMissingInstances); err != nil {
+			log.Error(err, "patch pod membership failed")
+			return ctrl.Result{}, err
+		}
 		if err := r.applyDesiredWorkloads(ctx, resource, plan); err != nil {
 			log.Error(err, "apply desired failed")
 			return ctrl.Result{}, err
 		}
-		applyMissingInstances := cloneMissingInstances(missingInstances)
 		if err := r.patchMissingPreviousWriterTemplates(ctx, resource, plan, applyMissingInstances); err != nil {
 			log.Error(err, "patch missing previous writer templates failed")
 			return ctrl.Result{}, err
@@ -312,10 +316,6 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			if IsNotClaimOwner(err) {
 				return ctrl.Result{}, nil
 			}
-			return ctrl.Result{}, err
-		}
-		if err := r.patchPodMembership(ctx, resource, plan, applyMissingInstances); err != nil {
-			log.Error(err, "patch pod membership failed")
 			return ctrl.Result{}, err
 		}
 		if err := r.applyRoleServices(ctx, resource); err != nil {

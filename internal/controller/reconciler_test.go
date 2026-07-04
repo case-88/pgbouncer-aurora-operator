@@ -3122,7 +3122,56 @@ func TestReconcileAppliesRoleTemplateLabelsOnWriterChange(t *testing.T) {
 	scheme := testScheme(t)
 	resource := sampleResource()
 	resource.Status.LastAppliedMembership.Writer = []string{"db-old"}
-	client := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource).Build()
+	resource.Status.LastAppliedMembership.Reader = []string{"db-new"}
+	oldDeployment := render.InstanceDeployment(render.InstanceRenderInput{
+		Owner:    resource,
+		Instance: domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-old", Role: domain.RoleWriter}, Replicas: 1},
+	})
+	newDeployment := render.InstanceDeployment(render.InstanceRenderInput{
+		Owner:    resource,
+		Instance: domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-new", Role: domain.RoleReader}, Replicas: 1},
+	})
+	oldPod := readyManagedPod(resource, "pod-db-old", "db-old")
+	oldPod.Labels[render.LabelWriter] = "true"
+	oldPod.Labels[render.LabelRole] = string(v1alpha1.RoleWriter)
+	oldPod.Labels[render.LabelTraffic] = render.TrafficTrueValue
+	newPod := readyManagedPod(resource, "pod-db-new", "db-new")
+	newPod.Labels[render.LabelReader] = "true"
+	newPod.Labels[render.LabelRole] = string(v1alpha1.RoleReader)
+	newPod.Labels[render.LabelTraffic] = render.TrafficTrueValue
+	checkedOldDeploymentUpdate := false
+	checkedNewDeploymentUpdate := false
+	client := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(resource, oldDeployment, newDeployment, oldPod, newPod).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				deployment, ok := obj.(*appsv1.Deployment)
+				if ok && deployment.Name == "sample-db-old" {
+					current := &corev1.Pod{}
+					if err := c.Get(ctx, types.NamespacedName{Name: oldPod.Name, Namespace: oldPod.Namespace}, current); err != nil {
+						return err
+					}
+					if current.Labels[render.LabelWriter] != "" || current.Labels[render.LabelReader] != "true" || current.Labels[render.LabelTraffic] != render.TrafficTrueValue {
+						t.Fatalf("old writer pod must switch to reader traffic before deployment rollout: %#v", current.Labels)
+					}
+					checkedOldDeploymentUpdate = true
+				}
+				if ok && deployment.Name == "sample-db-new" {
+					current := &corev1.Pod{}
+					if err := c.Get(ctx, types.NamespacedName{Name: newPod.Name, Namespace: newPod.Namespace}, current); err != nil {
+						return err
+					}
+					if current.Labels[render.LabelWriter] != "true" || current.Labels[render.LabelReader] != "" || current.Labels[render.LabelTraffic] != render.TrafficTrueValue {
+						t.Fatalf("new writer pod must switch to writer traffic before deployment rollout: %#v", current.Labels)
+					}
+					checkedNewDeploymentUpdate = true
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		}).
+		Build()
 	reconciler := &PgBouncerAuroraReconciler{
 		Client: client,
 		Scheme: scheme,
@@ -3140,17 +3189,20 @@ func TestReconcileAppliesRoleTemplateLabelsOnWriterChange(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reconcile failed: %v", err)
 	}
+	if !checkedOldDeploymentUpdate || !checkedNewDeploymentUpdate {
+		t.Fatalf("deployment update order was not observed: old=%v new=%v", checkedOldDeploymentUpdate, checkedNewDeploymentUpdate)
+	}
 
-	oldDeployment := assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-old")
-	if oldDeployment.Spec.Template.Labels[render.LabelReader] != "true" || oldDeployment.Spec.Template.Labels[render.LabelRole] != string(v1alpha1.RoleReader) {
-		t.Fatalf("old writer deployment should roll by reader template labels: %#v", oldDeployment.Spec.Template.Labels)
+	updatedOldDeployment := assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-old")
+	if updatedOldDeployment.Spec.Template.Labels[render.LabelReader] != "true" || updatedOldDeployment.Spec.Template.Labels[render.LabelRole] != string(v1alpha1.RoleReader) {
+		t.Fatalf("old writer deployment should roll by reader template labels: %#v", updatedOldDeployment.Spec.Template.Labels)
 	}
-	if _, ok := oldDeployment.Spec.Template.Labels[render.LabelWriter]; ok {
-		t.Fatalf("old writer deployment template must not retain writer label: %#v", oldDeployment.Spec.Template.Labels)
+	if _, ok := updatedOldDeployment.Spec.Template.Labels[render.LabelWriter]; ok {
+		t.Fatalf("old writer deployment template must not retain writer label: %#v", updatedOldDeployment.Spec.Template.Labels)
 	}
-	newDeployment := assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-new")
-	if newDeployment.Spec.Template.Labels[render.LabelWriter] != "true" || newDeployment.Spec.Template.Labels[render.LabelRole] != string(v1alpha1.RoleWriter) {
-		t.Fatalf("new writer deployment should roll by writer template labels: %#v", newDeployment.Spec.Template.Labels)
+	updatedNewDeployment := assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-new")
+	if updatedNewDeployment.Spec.Template.Labels[render.LabelWriter] != "true" || updatedNewDeployment.Spec.Template.Labels[render.LabelRole] != string(v1alpha1.RoleWriter) {
+		t.Fatalf("new writer deployment should roll by writer template labels: %#v", updatedNewDeployment.Spec.Template.Labels)
 	}
 }
 
