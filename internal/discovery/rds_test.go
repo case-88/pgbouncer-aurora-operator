@@ -413,6 +413,83 @@ func TestRDSMetadataResolverCachedOnlyOmitsReappearedMissingInstanceMetadata(t *
 	}
 }
 
+func TestRDSMetadataResolverCachedOnlyKeepsReappearedRDSDeletingInstanceWhenNewAvailable(t *testing.T) {
+	az := "ap-northeast-2a"
+	client := &fakeRDSClient{data: map[string]types.DBInstance{
+		"db-1": {DBInstanceIdentifier: stringPtr("db-1"), DBInstanceStatus: stringPtr("available"), AvailabilityZone: &az, DbiResourceId: stringPtr("dbi-new")},
+	}}
+	resolver := RDSMetadataResolver{Client: client, CachedOnly: true}
+	if _, err := resolver.RefreshCluster(context.Background(), rdsTestClusterName); err != nil {
+		t.Fatal(err)
+	}
+	resource := rdsSampleResource()
+	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
+		InstanceName:  "db-1",
+		DbiResourceId: "dbi-old",
+		Reason:        v1alpha1.MissingInstanceReasonRDSDeleting,
+		MissingCount:  3,
+	}}
+
+	metadata, err := resolver.Resolve(context.Background(), resource, []string{"db-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metadata["db-1"].DbiResourceId != "dbi-new" || metadata["db-1"].Status != "available" {
+		t.Fatalf("reappeared rds-deleting instance should keep new available metadata: %#v", metadata["db-1"])
+	}
+	if !reflect.DeepEqual(client.seenInstances, []string{rdsTestClusterName}) {
+		t.Fatalf("cached-only resolve should not refresh, seen = %#v", client.seenInstances)
+	}
+}
+
+func TestRDSMetadataResolverCachedOnlyOmitsUnsafeReappearedRDSDeletingMetadata(t *testing.T) {
+	az := "ap-northeast-2a"
+	cases := []struct {
+		name       string
+		status     string
+		currentDbi string
+	}{
+		{name: "creating", status: "creating", currentDbi: "dbi-new"},
+		{name: "same dbi", status: "available", currentDbi: "dbi-old"},
+		{name: "missing dbi", status: "available", currentDbi: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			instance := types.DBInstance{
+				DBInstanceIdentifier: stringPtr("db-1"),
+				DBInstanceStatus:     stringPtr(tc.status),
+				AvailabilityZone:     &az,
+			}
+			if tc.currentDbi != "" {
+				instance.DbiResourceId = stringPtr(tc.currentDbi)
+			}
+			client := &fakeRDSClient{data: map[string]types.DBInstance{"db-1": instance}}
+			resolver := RDSMetadataResolver{Client: client, CachedOnly: true}
+			if _, err := resolver.RefreshCluster(context.Background(), rdsTestClusterName); err != nil {
+				t.Fatal(err)
+			}
+			resource := rdsSampleResource()
+			resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
+				InstanceName:  "db-1",
+				DbiResourceId: "dbi-old",
+				Reason:        v1alpha1.MissingInstanceReasonRDSDeleting,
+				MissingCount:  3,
+			}}
+
+			metadata, err := resolver.Resolve(context.Background(), resource, []string{"db-1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := metadata["db-1"]; ok {
+				t.Fatalf("unsafe reappeared metadata should be omitted: %#v", metadata["db-1"])
+			}
+			if !reflect.DeepEqual(client.seenInstances, []string{rdsTestClusterName}) {
+				t.Fatalf("cached-only resolve should not refresh, seen = %#v", client.seenInstances)
+			}
+		})
+	}
+}
+
 func clusterIDFromDescribeInput(params *rds.DescribeDBInstancesInput) string {
 	for _, filter := range params.Filters {
 		if filter.Name != nil && *filter.Name == "db-cluster-id" && len(filter.Values) == 1 {

@@ -78,7 +78,10 @@ func (r *RDSMetadataResolver) ResolveFresh(ctx context.Context, resource *v1alph
 	if r.CachedOnly {
 		if cached, ok := r.clusterSnapshot(clusterName, now); ok {
 			for name := range reappearedNames {
-				delete(cached, name)
+				missing, ok := reappearedMissingInstanceStatus(resource, name)
+				if !ok || !cachedReappearedMetadataIsNewAvailable(missing, cached[name]) {
+					delete(cached, name)
+				}
 			}
 			logger.V(1).Info("rds metadata cache hit",
 				"cluster", clusterName,
@@ -207,6 +210,31 @@ func reappearedInstanceNames(resource *v1alpha1.PgBouncerAurora, requestedNames 
 		}
 	}
 	return out
+}
+
+func reappearedMissingInstanceStatus(resource *v1alpha1.PgBouncerAurora, instanceName string) (v1alpha1.MissingInstanceStatus, bool) {
+	if resource == nil {
+		return v1alpha1.MissingInstanceStatus{}, false
+	}
+	instanceName = strings.TrimSpace(instanceName)
+	for _, missing := range resource.Status.MissingInstances {
+		if strings.TrimSpace(missing.InstanceName) == instanceName {
+			return missing, true
+		}
+	}
+	return v1alpha1.MissingInstanceStatus{}, false
+}
+
+func cachedReappearedMetadataIsNewAvailable(missing v1alpha1.MissingInstanceStatus, metadata InstanceMetadata) bool {
+	if missing.Reason != v1alpha1.MissingInstanceReasonRDSDeleting {
+		return false
+	}
+	previousDbi := strings.TrimSpace(missing.DbiResourceId)
+	currentDbi := strings.TrimSpace(metadata.DbiResourceId)
+	return previousDbi != "" &&
+		currentDbi != "" &&
+		currentDbi != previousDbi &&
+		strings.EqualFold(strings.TrimSpace(metadata.Status), "available")
 }
 
 func (r *RDSMetadataResolver) describeCluster(ctx context.Context, clusterName string, startedAt time.Time) error {
