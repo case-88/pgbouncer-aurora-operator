@@ -2028,7 +2028,7 @@ func TestRequestsForManagedPod(t *testing.T) {
 
 	reconciler := &PgBouncerAuroraReconciler{}
 	requests := reconciler.requestsForManagedPod(context.Background(), pod)
-	if len(requests) != 1 || requests[0].NamespacedName.Name != "sample" || requests[0].NamespacedName.Namespace != "default" {
+	if len(requests) != 1 || requests[0].Name != "sample" || requests[0].Namespace != "default" {
 		t.Fatalf("request mismatch: %#v", requests)
 	}
 
@@ -2052,7 +2052,7 @@ func TestRequestsForManagedPodUsesClusterNameAnnotation(t *testing.T) {
 	}}
 
 	requests := (&PgBouncerAuroraReconciler{}).requestsForManagedPod(context.Background(), pod)
-	if len(requests) != 1 || requests[0].NamespacedName.Name != clusterName {
+	if len(requests) != 1 || requests[0].Name != clusterName {
 		t.Fatalf("request mismatch: %#v", requests)
 	}
 }
@@ -2710,7 +2710,7 @@ func TestReconcileFastPathSwitchesWriterOnFailoverBeforeMonitorRecovery(t *testi
 	now := metav1.Now()
 	resource.Status.ObservedGeneration = resource.Generation
 	resource.Status.LastAppliedTime = &now
-	resource.Status.LastDiscoveryTime = &metav1.Time{Time: now.Time.Add(-time.Hour)}
+	resource.Status.LastDiscoveryTime = &metav1.Time{Time: now.Add(-time.Hour)}
 	resource.Status.LastMonitorTime = &now
 	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{
 		{InstanceName: "db-old", Endpoint: "db-old.example", Port: 5432, Role: v1alpha1.RoleWriter, AvailabilityZone: "ap-northeast-2a"},

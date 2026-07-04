@@ -89,7 +89,7 @@ func TestOwnershipClaimTakesOverStaleLease(t *testing.T) {
 	resource := sampleResource()
 	other := "db/other"
 	now := metav1.Now()
-	oldMicro := metav1.NewMicroTime(now.Time.Add(-2 * time.Minute))
+	oldMicro := metav1.NewMicroTime(now.Add(-2 * time.Minute))
 	duration := int32(60)
 	lease := &coordinationv1.Lease{
 		ObjectMeta: metav1.ObjectMeta{Name: claimLeaseName(resource.Name), Namespace: resource.Namespace},
@@ -125,13 +125,13 @@ func TestOwnershipClaimRenewsCurrentHolderWithoutStatusUpdate(t *testing.T) {
 	resource := sampleResource()
 	operatorID := "db/central"
 	now := metav1.NewTime(time.Date(2026, 7, 3, 13, 20, 0, 0, time.UTC))
-	oldClaimTime := metav1.NewTime(now.Time.Add(-5 * time.Minute))
+	oldClaimTime := metav1.NewTime(now.Add(-5 * time.Minute))
 	resource.Status.OperatorClaim = v1alpha1.OperatorClaimStatus{
 		OperatorID:    operatorID,
 		LeaseName:     claimLeaseName(resource.Name),
 		LastClaimTime: &oldClaimTime,
 	}
-	oldRenewMicro := metav1.NewMicroTime(now.Time.Add(-30 * time.Second))
+	oldRenewMicro := metav1.NewMicroTime(now.Add(-30 * time.Second))
 	duration := int32(60)
 	lease := &coordinationv1.Lease{
 		ObjectMeta: metav1.ObjectMeta{Name: claimLeaseName(resource.Name), Namespace: resource.Namespace},
@@ -156,7 +156,7 @@ func TestOwnershipClaimRenewsCurrentHolderWithoutStatusUpdate(t *testing.T) {
 	if err := c.Get(ctx, types.NamespacedName{Namespace: resource.Namespace, Name: lease.Name}, updatedLease); err != nil {
 		t.Fatal(err)
 	}
-	if updatedLease.Spec.RenewTime == nil || !updatedLease.Spec.RenewTime.Time.After(oldRenewMicro.Time) {
+	if updatedLease.Spec.RenewTime == nil || !updatedLease.Spec.RenewTime.After(oldRenewMicro.Time) {
 		t.Fatalf("lease renew time was not updated: %#v", updatedLease.Spec.RenewTime)
 	}
 
@@ -167,7 +167,7 @@ func TestOwnershipClaimRenewsCurrentHolderWithoutStatusUpdate(t *testing.T) {
 	if updated.Status.OperatorClaim.OperatorID != operatorID ||
 		updated.Status.OperatorClaim.LeaseName != claimLeaseName(resource.Name) ||
 		updated.Status.OperatorClaim.LastClaimTime == nil ||
-		updated.Status.OperatorClaim.LastClaimTime.Time.UnixNano() != oldClaimTime.Time.UnixNano() {
+		updated.Status.OperatorClaim.LastClaimTime.UnixNano() != oldClaimTime.UnixNano() {
 		t.Fatalf("operator claim status should not change on renewal: %#v", updated.Status.OperatorClaim)
 	}
 }
@@ -178,7 +178,7 @@ func TestOwnershipClaimRetriesConflictWithFreshLeaseRead(t *testing.T) {
 	resource := sampleResource()
 	operatorID := "db/central"
 	now := metav1.NewTime(time.Date(2026, 7, 3, 13, 30, 0, 0, time.UTC))
-	oldRenewMicro := metav1.NewMicroTime(now.Time.Add(-30 * time.Second))
+	oldRenewMicro := metav1.NewMicroTime(now.Add(-30 * time.Second))
 	duration := int32(60)
 	staleLease := &coordinationv1.Lease{
 		ObjectMeta: metav1.ObjectMeta{Name: claimLeaseName(resource.Name), Namespace: resource.Namespace, ResourceVersion: "1"},
@@ -227,7 +227,7 @@ func TestOwnershipClaimRetriesConflictWithFreshLeaseRead(t *testing.T) {
 	if err := c.Get(ctx, types.NamespacedName{Namespace: resource.Namespace, Name: freshLease.Name}, updatedLease); err != nil {
 		t.Fatal(err)
 	}
-	if updatedLease.Spec.RenewTime == nil || !updatedLease.Spec.RenewTime.Time.After(oldRenewMicro.Time) {
+	if updatedLease.Spec.RenewTime == nil || !updatedLease.Spec.RenewTime.After(oldRenewMicro.Time) {
 		t.Fatalf("lease renew time was not updated after conflict retry: %#v", updatedLease.Spec.RenewTime)
 	}
 }

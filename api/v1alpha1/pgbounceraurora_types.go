@@ -385,7 +385,7 @@ func deepCopySpec(in PgBouncerAuroraSpec) PgBouncerAuroraSpec {
 		}
 	}
 	out.Services.Writer.Annotations = cloneStringMap(in.Services.Writer.Annotations)
-	out.Services.Reader.ServiceRoleSpec.Annotations = cloneStringMap(in.Services.Reader.ServiceRoleSpec.Annotations)
+	out.Services.Reader.Annotations = cloneStringMap(in.Services.Reader.Annotations)
 	out.Services.PerInstances.Annotations = cloneStringMap(in.Services.PerInstances.Annotations)
 	out.TopologyPolicy.ReaderEmptyFallback.Enabled = cloneBoolPtr(in.TopologyPolicy.ReaderEmptyFallback.Enabled)
 	out.TopologyPolicy.ZoneAware.Enabled = cloneBoolPtr(in.TopologyPolicy.ZoneAware.Enabled)

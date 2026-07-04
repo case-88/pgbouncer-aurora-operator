@@ -18,7 +18,7 @@ func RowsFromStandardQueryer(ctx context.Context, db StandardQueryer) ([]AuroraR
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := []AuroraReplicaStatusRow{}
 	for rows.Next() {
 		var row AuroraReplicaStatusRow
@@ -53,7 +53,7 @@ func (s SQLRowSource) Rows(ctx context.Context, _ *v1alpha1.PgBouncerAurora) ([]
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := []AuroraReplicaStatusRow{}
 	for rows.Next() {
 		var row AuroraReplicaStatusRow

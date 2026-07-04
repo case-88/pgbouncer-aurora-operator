@@ -143,10 +143,6 @@ func RoleFromSessionID(sessionID string) domain.Role {
 	return domain.RoleReader
 }
 
-func enabledDefaultTrue(value *bool) bool {
-	return value == nil || *value
-}
-
 func previousTopology(resource *v1alpha1.PgBouncerAurora) map[string]v1alpha1.InstanceTopologyStatus {
 	out := map[string]v1alpha1.InstanceTopologyStatus{}
 	if resource == nil {
@@ -216,13 +212,6 @@ func portForInstance(resource *v1alpha1.PgBouncerAurora, name string, previous m
 		return item.Port
 	}
 	return 0
-}
-
-func zoneAwareEnabled(resource *v1alpha1.PgBouncerAurora) bool {
-	if resource == nil {
-		return false
-	}
-	return enabledDefaultTrue(resource.Spec.TopologyPolicy.ZoneAware.Enabled)
 }
 
 func uniqueSorted(values []string) []string {

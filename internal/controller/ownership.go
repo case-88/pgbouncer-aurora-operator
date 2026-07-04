@@ -262,14 +262,14 @@ func leaseExpired(lease *coordinationv1.Lease, duration time.Duration, now time.
 	if renewedAt == nil {
 		return true
 	}
-	return !renewedAt.Time.After(now.Add(-duration))
+	return !renewedAt.After(now.Add(-duration))
 }
 
 func leaseRenewDue(lease *coordinationv1.Lease, renewInterval time.Duration, now time.Time) bool {
 	if lease == nil || lease.Spec.RenewTime == nil {
 		return true
 	}
-	return !lease.Spec.RenewTime.Time.After(now.Add(-renewInterval))
+	return !lease.Spec.RenewTime.After(now.Add(-renewInterval))
 }
 
 func safeClaimDNSLabel(parts ...string) string {

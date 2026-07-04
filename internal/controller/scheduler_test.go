@@ -62,7 +62,7 @@ func TestDiscoveryDueRespectsIntervalAfterInitialFailure(t *testing.T) {
 		t.Fatalf("discovery should wait for interval after failed initial discovery")
 	}
 
-	stale := metav1.Time{Time: now.Time.Add(-discoveryInterval(resource))}
+	stale := metav1.Time{Time: now.Add(-discoveryInterval(resource))}
 	resource.Status.LastDiscoveryTime = &stale
 	if !discoveryDue(resource, now) {
 		t.Fatalf("discovery should be due after interval")
@@ -116,7 +116,7 @@ func TestSchedulerMonitorStatusSkipsOlderJobSnapshot(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(current).Build()
 	scheduler := Scheduler{Client: c}
 
-	if err := scheduler.updateMonitorStatus(ctx, oldSnapshot, oldDiscovery, oldPlan, "", metav1.Time{Time: current.Status.LastMonitorTime.Time.Add(-time.Second)}); err != nil {
+	if err := scheduler.updateMonitorStatus(ctx, oldSnapshot, oldDiscovery, oldPlan, "", metav1.Time{Time: current.Status.LastMonitorTime.Add(-time.Second)}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -140,7 +140,7 @@ func TestSchedulerDiscoveryStatusSkipsOlderJobSnapshot(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(current).Build()
 	scheduler := Scheduler{Client: c}
 
-	if err := scheduler.updateDiscoveryStatus(ctx, current.DeepCopy(), oldDiscovery, nil, false, metav1.Time{Time: current.Status.LastDiscoveryTime.Time.Add(-time.Second)}); err != nil {
+	if err := scheduler.updateDiscoveryStatus(ctx, current.DeepCopy(), oldDiscovery, nil, false, metav1.Time{Time: current.Status.LastDiscoveryTime.Add(-time.Second)}); err != nil {
 		t.Fatal(err)
 	}
 
