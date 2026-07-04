@@ -303,7 +303,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			return ctrl.Result{}, err
 		}
 		var err error
-		missingInstances, err = r.cleanupRemovedInstanceResources(ctx, resource, discovery, discoveryRan, missingInstances, now)
+		missingInstances, err = r.cleanupRemovedInstanceResources(ctx, resource, discovery, plan, discoveryRan, missingInstances, now)
 		if err != nil {
 			log.Error(err, "cleanup removed instance resources failed")
 			return ctrl.Result{}, err
@@ -531,7 +531,7 @@ func (r *PgBouncerAuroraReconciler) shouldApplyPlan(ctx context.Context, resourc
 			return true, "desired-state-changed", nil
 		}
 	}
-	if removedInstanceDeletionDue(resource, missingInstances, now) {
+	if instanceLifecycleStateFor(resource, plan, missingInstances, now).DeletionDueAny() {
 		return true, "removed-instance-retention-expired", nil
 	}
 	needsApply, reason, err := r.cachedPlanNeedsApply(ctx, resource, plan, missingInstances)
@@ -710,15 +710,6 @@ func instanceApplyShapeFromStatus(instances []v1alpha1.InstanceStatus) []instanc
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
-}
-
-func removedInstanceDeletionDue(resource *v1alpha1.PgBouncerAurora, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) bool {
-	for _, missing := range missingInstances {
-		if removedInstanceReadyForDelete(resource, missing, now) {
-			return true
-		}
-	}
-	return false
 }
 
 func (r *PgBouncerAuroraReconciler) cachedPlanNeedsApply(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus) (bool, string, error) {
@@ -1698,6 +1689,7 @@ func (r *PgBouncerAuroraReconciler) cleanupRemovedInstanceResources(
 	ctx context.Context,
 	resource *v1alpha1.PgBouncerAurora,
 	discovery domain.DiscoveryResult,
+	plan planner.Output,
 	discoveryRan bool,
 	missingInstances []v1alpha1.MissingInstanceStatus,
 	now metav1.Time,
@@ -1706,10 +1698,11 @@ func (r *PgBouncerAuroraReconciler) cleanupRemovedInstanceResources(
 	if !discovery.Trusted {
 		return missingInstances, nil
 	}
+	lifecycle := instanceLifecycleStateFor(resource, plan, missingInstances, now)
 	current := discoveredInstanceSet(discovery.Instances)
 	remaining := make([]v1alpha1.MissingInstanceStatus, 0, len(missingInstances))
 	for _, missing := range missingInstances {
-		if current[missing.InstanceName] || !removedInstanceReadyForDelete(resource, missing, now) {
+		if current[missing.InstanceName] || !lifecycle.DeletionDue[missing.InstanceName] {
 			remaining = append(remaining, missing)
 			continue
 		}
@@ -1736,6 +1729,53 @@ func removedInstanceRetention(resource *v1alpha1.PgBouncerAurora) time.Duration 
 		return resource.Spec.TopologyPolicy.RemovedInstanceRetention.Duration
 	}
 	return time.Hour
+}
+
+type instanceLifecycleState struct {
+	Active           map[string]bool
+	Disabled         map[string]bool
+	MissingPreserved map[string]bool
+	TrafficDetached  map[string]bool
+	DeletionDue      map[string]bool
+}
+
+func instanceLifecycleStateFor(resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) instanceLifecycleState {
+	state := instanceLifecycleState{
+		Active:           map[string]bool{},
+		Disabled:         map[string]bool{},
+		MissingPreserved: map[string]bool{},
+		TrafficDetached:  map[string]bool{},
+		DeletionDue:      map[string]bool{},
+	}
+	for _, instance := range plan.Instances {
+		if instance.Name == "" {
+			continue
+		}
+		state.Active[instance.Name] = true
+		if instance.Disabled {
+			state.Disabled[instance.Name] = true
+		}
+	}
+	threshold := missingDebounceThreshold()
+	for _, missing := range missingInstances {
+		if missing.InstanceName == "" || state.Active[missing.InstanceName] {
+			continue
+		}
+		if missing.MissingCount < threshold {
+			state.MissingPreserved[missing.InstanceName] = true
+			continue
+		}
+		if removedInstanceReadyForDelete(resource, missing, now) {
+			state.DeletionDue[missing.InstanceName] = true
+			continue
+		}
+		state.TrafficDetached[missing.InstanceName] = true
+	}
+	return state
+}
+
+func (s instanceLifecycleState) DeletionDueAny() bool {
+	return len(s.DeletionDue) > 0
 }
 
 func (r *PgBouncerAuroraReconciler) deleteInstanceResources(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instanceName string) error {
@@ -2190,23 +2230,7 @@ func activePlanInstances(instances []domain.InstancePlan) []domain.InstancePlan 
 // resource.Status.MissingInstances) so detachment applies in the same
 // reconcile that crosses the threshold.
 func trafficDetachedInstances(resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus) map[string]bool {
-	threshold := missingDebounceThreshold()
-	active := map[string]bool{}
-	for _, instance := range plan.Instances {
-		if instance.Name != "" {
-			active[instance.Name] = true
-		}
-	}
-	out := map[string]bool{}
-	for _, missing := range missingInstances {
-		if missing.InstanceName == "" || active[missing.InstanceName] {
-			continue
-		}
-		if missing.MissingCount >= threshold {
-			out[missing.InstanceName] = true
-		}
-	}
-	return out
+	return instanceLifecycleStateFor(resource, plan, missingInstances, metav1.Time{}).TrafficDetached
 }
 
 func instanceDisabled(spec v1alpha1.PgBouncerSpec, instanceName string) bool {
