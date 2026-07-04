@@ -3204,6 +3204,14 @@ func TestReconcileAppliesRoleTemplateLabelsOnWriterChange(t *testing.T) {
 	if updatedNewDeployment.Spec.Template.Labels[render.LabelWriter] != "true" || updatedNewDeployment.Spec.Template.Labels[render.LabelRole] != string(v1alpha1.RoleWriter) {
 		t.Fatalf("new writer deployment should roll by writer template labels: %#v", updatedNewDeployment.Spec.Template.Labels)
 	}
+	updatedResource := &v1alpha1.PgBouncerAurora{}
+	if err := client.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updatedResource); err != nil {
+		t.Fatalf("get resource failed: %v", err)
+	}
+	window := updatedResource.Status.FailoverWindow
+	if window.OldWriter != "db-old" || window.NewWriter != "db-new" || window.StartedAt == nil || window.ExpiresAt == nil {
+		t.Fatalf("failover window should open on writer change: %#v", window)
+	}
 }
 
 func TestReconcilePatchesMissingPreviousWriterTemplateRole(t *testing.T) {

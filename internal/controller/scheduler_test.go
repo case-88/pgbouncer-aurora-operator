@@ -69,6 +69,35 @@ func TestDiscoveryDueRespectsIntervalAfterInitialFailure(t *testing.T) {
 	}
 }
 
+func TestFailoverWindowUsesHardRefreshInterval(t *testing.T) {
+	now := metav1.Now()
+	last := metav1.NewTime(now.Add(-2 * time.Second))
+	expires := metav1.NewTime(now.Add(10 * time.Second))
+	resource := sampleResource()
+	resource.Status.ObservedGeneration = resource.Generation
+	resource.Status.LastDiscoveryTime = &last
+	resource.Status.LastMonitorTime = &last
+	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{{InstanceName: "db-1", Endpoint: "db-1.example", Port: 5432, Role: v1alpha1.RoleWriter}}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{InstanceName: "db-1", Healthy: true}}
+	resource.Status.FailoverWindow = v1alpha1.FailoverWindowStatus{OldWriter: "db-old", NewWriter: "db-1", StartedAt: &last, ExpiresAt: &expires}
+
+	if !discoveryDue(resource, now) {
+		t.Fatalf("discovery should use failover hard refresh interval")
+	}
+	if !monitorDue(resource, now) {
+		t.Fatalf("monitor should use failover hard refresh interval")
+	}
+
+	expired := metav1.NewTime(now.Add(-time.Second))
+	resource.Status.FailoverWindow.ExpiresAt = &expired
+	if discoveryDue(resource, now) {
+		t.Fatalf("expired failover window should restore discovery interval")
+	}
+	if monitorDue(resource, now) {
+		t.Fatalf("expired failover window should restore monitor interval")
+	}
+}
+
 func TestSchedulerMonitorStatusSkipsStaleTopologySnapshot(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)
@@ -99,6 +128,35 @@ func TestSchedulerMonitorStatusSkipsStaleTopologySnapshot(t *testing.T) {
 	}
 	if updated.Status.LastMonitorTime != nil {
 		t.Fatalf("stale monitor update should not refresh LastMonitorTime: %#v", updated.Status.LastMonitorTime)
+	}
+}
+
+func TestSchedulerDiscoveryStatusOpensFailoverWindow(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	resource := sampleResource()
+	resource.Status.LastAppliedMembership.Writer = []string{"db-old"}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource).Build()
+	scheduler := Scheduler{Client: c}
+	now := metav1.Now()
+	discovery := domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{
+		Name: "db-new", Endpoint: "db-new.example", Port: 5432, Role: domain.RoleWriter,
+	}}}
+
+	if err := scheduler.updateDiscoveryStatus(ctx, resource, discovery, nil, false, now); err != nil {
+		t.Fatal(err)
+	}
+
+	updated := &v1alpha1.PgBouncerAurora{}
+	if err := c.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
+		t.Fatal(err)
+	}
+	window := updated.Status.FailoverWindow
+	if window.OldWriter != "db-old" || window.NewWriter != "db-new" || window.StartedAt == nil || window.ExpiresAt == nil {
+		t.Fatalf("failover window was not opened: %#v", window)
+	}
+	if got := window.ExpiresAt.Sub(window.StartedAt.Time); got != defaultFailoverWindow {
+		t.Fatalf("failover window duration = %s, want %s", got, defaultFailoverWindow)
 	}
 }
 

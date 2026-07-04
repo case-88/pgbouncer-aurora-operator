@@ -148,6 +148,7 @@ type PgBouncerAuroraStatus struct {
 	LastAppliedTime              *metav1.Time            `json:"lastAppliedTime,omitempty"`
 	LastKnownTopology            TopologyStatus          `json:"lastKnownTopology,omitempty"`
 	LastAppliedMembership        MembershipStatus        `json:"lastAppliedMembership,omitempty"`
+	FailoverWindow               FailoverWindowStatus    `json:"failoverWindow,omitempty"`
 	ServiceSummary               ServiceSummaryStatus    `json:"serviceSummary,omitempty"`
 	MissingInstances             []MissingInstanceStatus `json:"missingInstances,omitempty"`
 	Instances                    []InstanceStatus        `json:"instances,omitempty"`
@@ -176,6 +177,13 @@ type InstanceTopologyStatus struct {
 type MembershipStatus struct {
 	Writer []string `json:"writer,omitempty"`
 	Reader []string `json:"reader,omitempty"`
+}
+
+type FailoverWindowStatus struct {
+	OldWriter string       `json:"oldWriter,omitempty"`
+	NewWriter string       `json:"newWriter,omitempty"`
+	StartedAt *metav1.Time `json:"startedAt,omitempty"`
+	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
 }
 
 type MissingInstanceStatus struct {
@@ -379,9 +387,21 @@ func deepCopyStatus(in PgBouncerAuroraStatus) PgBouncerAuroraStatus {
 	out.LastKnownTopology.Instances = cloneTopologyStatuses(in.LastKnownTopology.Instances)
 	out.LastAppliedMembership.Writer = cloneStringSlice(in.LastAppliedMembership.Writer)
 	out.LastAppliedMembership.Reader = cloneStringSlice(in.LastAppliedMembership.Reader)
+	out.FailoverWindow = cloneFailoverWindowStatus(in.FailoverWindow)
 	out.MissingInstances = cloneMissingInstanceStatuses(in.MissingInstances)
 	out.Instances = cloneInstanceStatuses(in.Instances)
 	out.Conditions = cloneConditions(in.Conditions)
+	return out
+}
+
+func cloneFailoverWindowStatus(in FailoverWindowStatus) FailoverWindowStatus {
+	out := in
+	if in.StartedAt != nil {
+		out.StartedAt = in.StartedAt.DeepCopy()
+	}
+	if in.ExpiresAt != nil {
+		out.ExpiresAt = in.ExpiresAt.DeepCopy()
+	}
 	return out
 }
 

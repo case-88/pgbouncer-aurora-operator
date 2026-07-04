@@ -70,6 +70,8 @@ type PgBouncerAuroraReconciler struct {
 const (
 	defaultDiscoveryInterval = 3 * time.Second
 	defaultMonitorInterval   = 10 * time.Second
+	defaultFailoverWindow    = 30 * time.Second
+	failoverRefreshInterval  = time.Second
 	minCheckInterval         = time.Second
 	defaultMaxReconciles     = 64
 	missingDebounceCount     = int32(3)
@@ -1286,14 +1288,56 @@ func (r *PgBouncerAuroraReconciler) healthFor(
 func discoveryDue(resource *v1alpha1.PgBouncerAurora, now metav1.Time) bool {
 	return resource.Generation != resource.Status.ObservedGeneration ||
 		resource.Status.LastDiscoveryTime == nil ||
-		now.Sub(resource.Status.LastDiscoveryTime.Time) >= discoveryInterval(resource)
+		now.Sub(resource.Status.LastDiscoveryTime.Time) >= effectiveDiscoveryInterval(resource, now)
 }
 
 func monitorDue(resource *v1alpha1.PgBouncerAurora, now metav1.Time) bool {
 	return resource.Generation != resource.Status.ObservedGeneration ||
 		resource.Status.LastMonitorTime == nil ||
 		len(resource.Status.Instances) == 0 ||
-		now.Sub(resource.Status.LastMonitorTime.Time) >= monitorInterval(resource)
+		now.Sub(resource.Status.LastMonitorTime.Time) >= effectiveMonitorInterval(resource, now)
+}
+
+func effectiveDiscoveryInterval(resource *v1alpha1.PgBouncerAurora, now metav1.Time) time.Duration {
+	if failoverWindowActive(resource, now) {
+		return failoverRefreshInterval
+	}
+	return discoveryInterval(resource)
+}
+
+func effectiveMonitorInterval(resource *v1alpha1.PgBouncerAurora, now metav1.Time) time.Duration {
+	if failoverWindowActive(resource, now) {
+		return failoverRefreshInterval
+	}
+	return monitorInterval(resource)
+}
+
+func failoverWindowActive(resource *v1alpha1.PgBouncerAurora, now metav1.Time) bool {
+	return resource != nil &&
+		resource.Status.FailoverWindow.ExpiresAt != nil &&
+		resource.Status.FailoverWindow.ExpiresAt.After(now.Time)
+}
+
+func failoverWindowStatus(current v1alpha1.FailoverWindowStatus, previousWriters []string, discovery domain.DiscoveryResult, now metav1.Time) v1alpha1.FailoverWindowStatus {
+	if current.ExpiresAt != nil && !current.ExpiresAt.After(now.Time) {
+		current = v1alpha1.FailoverWindowStatus{}
+	}
+	if !discovery.Trusted {
+		return current
+	}
+	oldWriter := singleString(previousWriters)
+	newWriter := singleDiscoveredWriter(discovery.Instances)
+	if oldWriter == "" || newWriter == "" || oldWriter == newWriter {
+		return current
+	}
+	startedAt := now.DeepCopy()
+	expiresAt := metav1.NewTime(now.Add(defaultFailoverWindow))
+	return v1alpha1.FailoverWindowStatus{
+		OldWriter: oldWriter,
+		NewWriter: newWriter,
+		StartedAt: startedAt,
+		ExpiresAt: &expiresAt,
+	}
 }
 
 func (r *PgBouncerAuroraReconciler) podReadinessChanged(ctx context.Context, resource *v1alpha1.PgBouncerAurora) (bool, error) {
@@ -2308,6 +2352,7 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 		if discovery.Trusted && !discoveryRan && hashObject(fresh.Status.MissingInstances) != hashObject(missingInstances) {
 			fresh.Status.MissingInstances = missingInstances
 		}
+		fresh.Status.FailoverWindow = failoverWindowStatus(fresh.Status.FailoverWindow, resource.Status.LastAppliedMembership.Writer, discovery, now)
 		if !plan.Frozen && ((monitorRan && !monitorStatusIsNewer) || len(fresh.Status.Instances) == 0) {
 			fresh.Status.Instances = instanceStatus(plan.Instances)
 		}

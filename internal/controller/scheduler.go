@@ -344,6 +344,7 @@ func (s *Scheduler) updateDiscoveryStatus(ctx context.Context, resource *v1alpha
 			fresh.Status.MissingInstances = missing
 			fresh.Status.TopologyHash = hashObject(fresh.Status.LastKnownTopology.Instances)
 		}
+		fresh.Status.FailoverWindow = failoverWindowStatus(fresh.Status.FailoverWindow, fresh.Status.LastAppliedMembership.Writer, discovery, now)
 		fresh.Status.Conditions = discoveryOnlyConditions(fresh.Status.Conditions, discovery, discoveryFailed, now)
 		if beforeStatus == hashObject(fresh.Status) {
 			return nil
