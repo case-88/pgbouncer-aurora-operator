@@ -1795,6 +1795,81 @@ func TestTrafficDetachedInstancesPreservesFailoverWindowOldWriter(t *testing.T) 
 	}
 }
 
+func TestReconcileResumesFailoverWindowFromStatus(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	now := metav1.Now()
+	expiresAt := metav1.NewTime(now.Add(30 * time.Second))
+	resource := sampleResource()
+	resource.Status.ObservedGeneration = resource.Generation
+	resource.Status.LastAppliedTime = &now
+	resource.Status.LastDiscoveryTime = &now
+	resource.Status.LastMonitorTime = &now
+	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{
+		{InstanceName: "db-new", Endpoint: "db-new.example", Port: 5432, Role: v1alpha1.RoleWriter},
+	}
+	resource.Status.TopologyHash = hashObject(resource.Status.LastKnownTopology.Instances)
+	resource.Status.LastAppliedMembership.Writer = []string{"db-new"}
+	resource.Status.LastAppliedMembership.Reader = []string{"db-new"}
+	resource.Status.Conditions = []metav1.Condition{{Type: "DiscoveryTrusted", Status: metav1.ConditionTrue}}
+	resource.Status.FailoverWindow = v1alpha1.FailoverWindowStatus{
+		OldWriter: "db-old",
+		NewWriter: "db-new",
+		StartedAt: &now,
+		ExpiresAt: &expiresAt,
+	}
+	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
+		InstanceName: "db-old",
+		Endpoint:     "db-old.example",
+		Port:         5432,
+		Role:         v1alpha1.RoleWriter,
+		MissingCount: 8,
+	}}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName:    "db-new",
+		Endpoint:        "db-new.example",
+		Port:            5432,
+		Role:            v1alpha1.RoleWriter,
+		Healthy:         true,
+		ReadyReplicas:   1,
+		DesiredReplicas: 2,
+		Reason:          "healthy",
+	}}
+	oldWriterPod := readyManagedPod(resource, "pod-db-old", "db-old")
+	oldWriterPod.Labels[render.LabelWriter] = "true"
+	oldWriterPod.Labels[render.LabelRole] = string(v1alpha1.RoleWriter)
+	oldWriterPod.Labels[render.LabelTraffic] = render.TrafficTrueValue
+	client := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource, oldWriterPod).Build()
+	reconciler := &PgBouncerAuroraReconciler{
+		Client:         client,
+		Scheme:         scheme,
+		Discovery:      &countingDiscovery{result: domain.DiscoveryResult{Trusted: true}},
+		Monitor:        &countingMonitor{health: map[string]domain.HealthStatus{}},
+		ScheduleEvents: make(chan event.GenericEvent),
+	}
+
+	_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}})
+	if err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+	updated := &v1alpha1.PgBouncerAurora{}
+	if err := client.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
+		t.Fatalf("get updated resource failed: %v", err)
+	}
+	reader := append([]string(nil), updated.Status.LastAppliedMembership.Reader...)
+	sort.Strings(reader)
+	if len(reader) != 2 || reader[0] != "db-new" || reader[1] != "db-old" {
+		t.Fatalf("active failover window should restore old writer reader membership from status: %#v", updated.Status.LastAppliedMembership.Reader)
+	}
+	updatedPod := &corev1.Pod{}
+	if err := client.Get(ctx, types.NamespacedName{Name: oldWriterPod.Name, Namespace: oldWriterPod.Namespace}, updatedPod); err != nil {
+		t.Fatalf("get old writer pod failed: %v", err)
+	}
+	if updatedPod.Labels[render.LabelWriter] != "" || updatedPod.Labels[render.LabelReader] != "true" || updatedPod.Labels[render.LabelTraffic] != render.TrafficTrueValue {
+		t.Fatalf("old writer pod should converge from persisted failover window: %#v", updatedPod.Labels)
+	}
+}
+
 func TestTrafficIntentSetForceNoneOverridesHealthyReaderAndForceTrue(t *testing.T) {
 	plan := planner.Output{
 		Instances: []domain.InstancePlan{{
@@ -3477,6 +3552,55 @@ func TestReconcileAppliesRoleTemplateLabelsOnWriterChange(t *testing.T) {
 	window := updatedResource.Status.FailoverWindow
 	if window.OldWriter != "db-old" || window.NewWriter != "db-new" || window.StartedAt == nil || window.ExpiresAt == nil {
 		t.Fatalf("failover window should open on writer change: %#v", window)
+	}
+}
+
+func TestFailoverWindowStatusOpensFromFreshRDSMetadataWriterHint(t *testing.T) {
+	now := metav1.Now()
+	resource := sampleResource()
+	resource.Status.LastAppliedMembership.Writer = []string{"db-old"}
+	discovery := domain.DiscoveryResult{
+		Trusted: true,
+		Instances: []domain.InstanceObservation{
+			{Name: "db-old", Role: domain.RoleWriter},
+			{Name: "db-new", Role: domain.RoleReader},
+		},
+		RDSMetadataFresh: true,
+		RDSMetadata: []domain.RDSMetadataObservation{
+			{InstanceName: "db-old", IsClusterWriter: false, ClusterWriterKnown: true},
+			{InstanceName: "db-new", IsClusterWriter: true, ClusterWriterKnown: true},
+		},
+	}
+
+	window := failoverWindowStatus(v1alpha1.FailoverWindowStatus{}, resource, discovery, planner.Output{}, now)
+	if window.OldWriter != "db-old" || window.NewWriter != "db-new" || window.StartedAt == nil || window.ExpiresAt == nil {
+		t.Fatalf("fresh RDS writer hint should open failover window: %#v", window)
+	}
+}
+
+func TestFailoverWindowStatusOpensFromRepeatedWriterRoleMismatch(t *testing.T) {
+	now := metav1.Now()
+	resource := sampleResource()
+	resource.Spec.Monitor.FailureThreshold = 3
+	resource.Status.LastAppliedMembership.Writer = []string{"db-old"}
+	discovery := domain.DiscoveryResult{
+		Trusted: true,
+		Instances: []domain.InstanceObservation{
+			{Name: "db-old", Role: domain.RoleWriter},
+			{Name: "db-new", Role: domain.RoleReader},
+		},
+	}
+	plan := planner.Output{Instances: []domain.InstancePlan{{
+		InstanceObservation: domain.InstanceObservation{Name: "db-old", Role: domain.RoleWriter},
+		RawHealthy:          false,
+		Healthy:             false,
+		ConsecutiveFailures: 3,
+		Reason:              "role mismatch: discovery=writer monitor=reader",
+	}}}
+
+	window := failoverWindowStatus(v1alpha1.FailoverWindowStatus{}, resource, discovery, plan, now)
+	if window.OldWriter != "db-old" || window.NewWriter != "" || window.StartedAt == nil || window.ExpiresAt == nil {
+		t.Fatalf("repeated writer role mismatch should open suspicion window without changing writer: %#v", window)
 	}
 }
 

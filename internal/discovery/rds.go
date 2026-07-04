@@ -139,7 +139,8 @@ func (r *RDSMetadataResolver) RefreshCluster(ctx context.Context, clusterName st
 		"ttl", ttl.String(),
 	)
 	startedAt := time.Now()
-	if err := r.describeCluster(ctx, clusterName, startedAt); err != nil {
+	clusterWriters, err := r.describeCluster(ctx, clusterName, startedAt)
+	if err != nil {
 		logger.Error(err, "rds cluster metadata refresh failed",
 			"cluster", clusterName,
 			"duration", time.Since(startedAt).String(),
@@ -167,6 +168,10 @@ func (r *RDSMetadataResolver) RefreshCluster(ctx context.Context, clusterName st
 		meta, ok := metadataFromDBInstance(instance)
 		if !ok {
 			continue
+		}
+		if isWriter, ok := clusterWriters[meta.InstanceName]; ok {
+			meta.IsClusterWriter = isWriter
+			meta.ClusterWriterKnown = true
 		}
 		out[meta.InstanceName] = meta
 		r.store(nameCacheKey(clusterName, meta.InstanceName), meta, now.Add(ttl))
@@ -237,18 +242,25 @@ func cachedReappearedMetadataIsNewAvailable(missing v1alpha1.MissingInstanceStat
 		strings.EqualFold(strings.TrimSpace(metadata.Status), "available")
 }
 
-func (r *RDSMetadataResolver) describeCluster(ctx context.Context, clusterName string, startedAt time.Time) error {
+func (r *RDSMetadataResolver) describeCluster(ctx context.Context, clusterName string, startedAt time.Time) (map[string]bool, error) {
 	if err := r.waitRateLimit(ctx, clusterName, "DescribeDBClusters", startedAt); err != nil {
-		return err
+		return nil, err
 	}
 	resp, err := r.Client.DescribeDBClusters(ctx, &rds.DescribeDBClustersInput{DBClusterIdentifier: aws.String(clusterName)})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(resp.DBClusters) == 0 {
-		return fmt.Errorf("DB cluster %q not found", clusterName)
+		return nil, fmt.Errorf("DB cluster %q not found", clusterName)
 	}
-	return nil
+	out := map[string]bool{}
+	for _, member := range resp.DBClusters[0].DBClusterMembers {
+		if member.DBInstanceIdentifier == nil || strings.TrimSpace(*member.DBInstanceIdentifier) == "" || member.IsClusterWriter == nil {
+			continue
+		}
+		out[strings.TrimSpace(*member.DBInstanceIdentifier)] = *member.IsClusterWriter
+	}
+	return out, nil
 }
 
 func (r *RDSMetadataResolver) waitRateLimit(ctx context.Context, clusterName string, operation string, startedAt time.Time) error {

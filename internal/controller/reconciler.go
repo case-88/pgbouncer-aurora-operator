@@ -1322,18 +1322,33 @@ func failoverWindowActive(resource *v1alpha1.PgBouncerAurora, now metav1.Time) b
 		resource.Status.FailoverWindow.ExpiresAt.After(now.Time)
 }
 
-func failoverWindowStatus(current v1alpha1.FailoverWindowStatus, previousWriters []string, discovery domain.DiscoveryResult, now metav1.Time) v1alpha1.FailoverWindowStatus {
+func failoverWindowStatus(current v1alpha1.FailoverWindowStatus, resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, plan planner.Output, now metav1.Time) v1alpha1.FailoverWindowStatus {
 	if current.ExpiresAt != nil && !current.ExpiresAt.After(now.Time) {
 		current = v1alpha1.FailoverWindowStatus{}
 	}
-	if !discovery.Trusted {
+	if resource == nil {
 		return current
 	}
-	oldWriter := singleString(previousWriters)
-	newWriter := singleDiscoveredWriter(discovery.Instances)
-	if oldWriter == "" || newWriter == "" || oldWriter == newWriter {
+	oldWriter := singleString(resource.Status.LastAppliedMembership.Writer)
+	if oldWriter == "" {
 		return current
 	}
+	if discovery.Trusted {
+		newWriter := singleDiscoveredWriter(discovery.Instances)
+		if newWriter != "" && oldWriter != newWriter {
+			return newFailoverWindowStatus(oldWriter, newWriter, now)
+		}
+	}
+	if newWriter := singleFreshRDSMetadataWriter(discovery); newWriter != "" && oldWriter != newWriter {
+		return newFailoverWindowStatus(oldWriter, newWriter, now)
+	}
+	if appliedWriterRoleMismatchAtThreshold(resource, plan) {
+		return newFailoverWindowStatus(oldWriter, current.NewWriter, now)
+	}
+	return current
+}
+
+func newFailoverWindowStatus(oldWriter string, newWriter string, now metav1.Time) v1alpha1.FailoverWindowStatus {
 	startedAt := now.DeepCopy()
 	expiresAt := metav1.NewTime(now.Add(defaultFailoverWindow))
 	return v1alpha1.FailoverWindowStatus{
@@ -1342,6 +1357,47 @@ func failoverWindowStatus(current v1alpha1.FailoverWindowStatus, previousWriters
 		StartedAt: startedAt,
 		ExpiresAt: &expiresAt,
 	}
+}
+
+func singleFreshRDSMetadataWriter(discovery domain.DiscoveryResult) string {
+	if !discovery.RDSMetadataFresh {
+		return ""
+	}
+	writer := ""
+	for _, item := range discovery.RDSMetadata {
+		if !item.ClusterWriterKnown || !item.IsClusterWriter || strings.TrimSpace(item.InstanceName) == "" {
+			continue
+		}
+		if writer != "" {
+			return ""
+		}
+		writer = strings.TrimSpace(item.InstanceName)
+	}
+	return writer
+}
+
+func appliedWriterRoleMismatchAtThreshold(resource *v1alpha1.PgBouncerAurora, plan planner.Output) bool {
+	writer := singleString(resource.Status.LastAppliedMembership.Writer)
+	if writer == "" {
+		return false
+	}
+	threshold := defaultInt32Value(resource.Spec.Monitor.FailureThreshold, 3)
+	for _, instance := range plan.Instances {
+		if instance.Name != writer || instance.Role != domain.RoleWriter {
+			continue
+		}
+		return !instance.RawHealthy &&
+			instance.ConsecutiveFailures >= threshold &&
+			strings.Contains(instance.Reason, "role mismatch")
+	}
+	return false
+}
+
+func defaultInt32Value(value int32, fallback int32) int32 {
+	if value > 0 {
+		return value
+	}
+	return fallback
 }
 
 func (r *PgBouncerAuroraReconciler) podReadinessChanged(ctx context.Context, resource *v1alpha1.PgBouncerAurora) (bool, error) {
@@ -2381,7 +2437,7 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 		if discovery.Trusted && !discoveryRan && hashObject(fresh.Status.MissingInstances) != hashObject(missingInstances) {
 			fresh.Status.MissingInstances = missingInstances
 		}
-		fresh.Status.FailoverWindow = failoverWindowStatus(fresh.Status.FailoverWindow, resource.Status.LastAppliedMembership.Writer, discovery, now)
+		fresh.Status.FailoverWindow = failoverWindowStatus(fresh.Status.FailoverWindow, resource, discovery, plan, now)
 		if !plan.Frozen && ((monitorRan && !monitorStatusIsNewer) || len(fresh.Status.Instances) == 0) {
 			fresh.Status.Instances = instanceStatus(plan.Instances)
 		}

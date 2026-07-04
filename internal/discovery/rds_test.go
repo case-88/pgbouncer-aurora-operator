@@ -15,10 +15,11 @@ import (
 )
 
 type fakeRDSClient struct {
-	seenClusters  []string
-	seenInstances []string
-	data          map[string]types.DBInstance
-	err           error
+	seenClusters   []string
+	seenInstances  []string
+	clusterMembers []types.DBClusterMember
+	data           map[string]types.DBInstance
+	err            error
 }
 
 func (f *fakeRDSClient) DescribeDBClusters(ctx context.Context, params *rds.DescribeDBClustersInput, optFns ...func(*rds.Options)) (*rds.DescribeDBClustersOutput, error) {
@@ -28,7 +29,7 @@ func (f *fakeRDSClient) DescribeDBClusters(ctx context.Context, params *rds.Desc
 	if f.err != nil {
 		return nil, f.err
 	}
-	return &rds.DescribeDBClustersOutput{DBClusters: []types.DBCluster{{DBClusterIdentifier: stringPtr(rdsTestClusterName)}}}, nil
+	return &rds.DescribeDBClustersOutput{DBClusters: []types.DBCluster{{DBClusterIdentifier: stringPtr(rdsTestClusterName), DBClusterMembers: f.clusterMembers}}}, nil
 }
 
 func (f *fakeRDSClient) DescribeDBInstances(ctx context.Context, params *rds.DescribeDBInstancesInput, optFns ...func(*rds.Options)) (*rds.DescribeDBInstancesOutput, error) {
@@ -65,6 +66,32 @@ func TestRDSMetadataResolverResolve(t *testing.T) {
 	got := metadata["db-1"]
 	if got.InstanceName != "db-1" || got.AvailabilityZone != az || got.DbiResourceId != "dbi-db-1" || got.Status != "available" {
 		t.Fatalf("metadata = %#v", got)
+	}
+}
+
+func TestRDSMetadataResolverIncludesClusterWriterFlag(t *testing.T) {
+	az := "ap-northeast-2a"
+	client := &fakeRDSClient{
+		clusterMembers: []types.DBClusterMember{
+			{DBInstanceIdentifier: stringPtr("db-1"), IsClusterWriter: boolPtr(true)},
+			{DBInstanceIdentifier: stringPtr("db-2"), IsClusterWriter: boolPtr(false)},
+		},
+		data: map[string]types.DBInstance{
+			"db-1": {DBInstanceIdentifier: stringPtr("db-1"), DBInstanceStatus: stringPtr("available"), AvailabilityZone: &az, DbiResourceId: stringPtr("dbi-db-1")},
+			"db-2": {DBInstanceIdentifier: stringPtr("db-2"), DBInstanceStatus: stringPtr("available"), AvailabilityZone: &az, DbiResourceId: stringPtr("dbi-db-2")},
+		},
+	}
+	resolver := RDSMetadataResolver{Client: client}
+
+	metadata, err := resolver.Resolve(context.Background(), rdsSampleResource(), []string{"db-1", "db-2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !metadata["db-1"].ClusterWriterKnown || !metadata["db-1"].IsClusterWriter {
+		t.Fatalf("writer metadata missing cluster writer flag: %#v", metadata["db-1"])
+	}
+	if !metadata["db-2"].ClusterWriterKnown || metadata["db-2"].IsClusterWriter {
+		t.Fatalf("reader metadata missing cluster writer false flag: %#v", metadata["db-2"])
 	}
 }
 
@@ -506,5 +533,9 @@ func rdsSampleResource() *v1alpha1.PgBouncerAurora {
 }
 
 func stringPtr(value string) *string {
+	return &value
+}
+
+func boolPtr(value bool) *bool {
 	return &value
 }

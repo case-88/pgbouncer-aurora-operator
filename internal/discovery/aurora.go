@@ -26,10 +26,12 @@ type AuroraReplicaStatusRow struct {
 }
 
 type InstanceMetadata struct {
-	InstanceName     string
-	AvailabilityZone string
-	DbiResourceId    string
-	Status           string
+	InstanceName       string
+	AvailabilityZone   string
+	DbiResourceId      string
+	Status             string
+	IsClusterWriter    bool
+	ClusterWriterKnown bool
 }
 
 type RowSource interface {
@@ -165,7 +167,12 @@ func rdsMetadataObservations(metadata map[string]InstanceMetadata) []domain.RDSM
 		if strings.TrimSpace(item.InstanceName) == "" {
 			continue
 		}
-		out = append(out, domain.RDSMetadataObservation{InstanceName: item.InstanceName, Status: item.Status})
+		out = append(out, domain.RDSMetadataObservation{
+			InstanceName:       item.InstanceName,
+			Status:             item.Status,
+			IsClusterWriter:    item.IsClusterWriter,
+			ClusterWriterKnown: item.ClusterWriterKnown,
+		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].InstanceName < out[j].InstanceName })
 	return out

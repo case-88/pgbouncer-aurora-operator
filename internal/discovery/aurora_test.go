@@ -257,8 +257,14 @@ func TestBuildResultKeepsDeletingReaderFromSQLDiscoveredInstances(t *testing.T) 
 		{InstanceName: "db-2", Endpoint: "db-2.example", Role: domain.RoleReader},
 	}
 	metadata := sampleMetadata()
+	writerMeta := metadata["db-1"]
+	writerMeta.ClusterWriterKnown = true
+	writerMeta.IsClusterWriter = true
+	metadata["db-1"] = writerMeta
 	meta := metadata["db-2"]
 	meta.Status = "deleting"
+	meta.ClusterWriterKnown = true
+	meta.IsClusterWriter = false
 	metadata["db-2"] = meta
 
 	result := BuildResult(resource, sampleRows(), metadata)
@@ -353,8 +359,14 @@ func TestProviderResolvesUniqueSortedMetadata(t *testing.T) {
 
 func TestProviderPropagatesFreshRDSMetadataObservations(t *testing.T) {
 	metadata := sampleMetadata()
+	writerMeta := metadata["db-1"]
+	writerMeta.IsClusterWriter = true
+	writerMeta.ClusterWriterKnown = true
+	metadata["db-1"] = writerMeta
 	meta := metadata["db-2"]
 	meta.Status = "deleting"
+	meta.ClusterWriterKnown = true
+	meta.IsClusterWriter = false
 	metadata["db-2"] = meta
 	resolver := &fakeFreshMetadataResolver{metadata: metadata, fresh: true}
 	provider := Provider{Rows: fakeRowsSource{rows: sampleRows()}, Metadata: resolver}
@@ -371,6 +383,10 @@ func TestProviderPropagatesFreshRDSMetadataObservations(t *testing.T) {
 	}
 	if got, ok := rdsObservationStatus(result.RDSMetadata, "db-2"); !ok || got != "deleting" {
 		t.Fatalf("metadata observations missing deleting status: %#v", result.RDSMetadata)
+	}
+	writer, ok := rdsObservation(result.RDSMetadata, "db-1")
+	if !ok || !writer.ClusterWriterKnown || !writer.IsClusterWriter {
+		t.Fatalf("metadata observations missing writer flag: %#v", result.RDSMetadata)
 	}
 }
 
@@ -491,12 +507,17 @@ func TestProviderReturnsUntrustedOnSourceError(t *testing.T) {
 }
 
 func rdsObservationStatus(items []domain.RDSMetadataObservation, instanceName string) (string, bool) {
+	item, ok := rdsObservation(items, instanceName)
+	return item.Status, ok
+}
+
+func rdsObservation(items []domain.RDSMetadataObservation, instanceName string) (domain.RDSMetadataObservation, bool) {
 	for _, item := range items {
 		if item.InstanceName == instanceName {
-			return item.Status, true
+			return item, true
 		}
 	}
-	return "", false
+	return domain.RDSMetadataObservation{}, false
 }
 
 func sampleResource() *v1alpha1.PgBouncerAurora {

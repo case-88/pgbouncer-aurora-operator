@@ -160,6 +160,41 @@ func TestSchedulerDiscoveryStatusOpensFailoverWindow(t *testing.T) {
 	}
 }
 
+func TestSchedulerDiscoveryStatusOpensFailoverWindowFromFreshRDSWriterHint(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	resource := sampleResource()
+	resource.Status.LastAppliedMembership.Writer = []string{"db-old"}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource).Build()
+	scheduler := Scheduler{Client: c}
+	now := metav1.Now()
+	discovery := domain.DiscoveryResult{
+		Trusted: true,
+		Instances: []domain.InstanceObservation{
+			{Name: "db-old", Endpoint: "db-old.example", Port: 5432, Role: domain.RoleWriter},
+			{Name: "db-new", Endpoint: "db-new.example", Port: 5432, Role: domain.RoleReader},
+		},
+		RDSMetadataFresh: true,
+		RDSMetadata: []domain.RDSMetadataObservation{
+			{InstanceName: "db-old", IsClusterWriter: false, ClusterWriterKnown: true},
+			{InstanceName: "db-new", IsClusterWriter: true, ClusterWriterKnown: true},
+		},
+	}
+
+	if err := scheduler.updateDiscoveryStatus(ctx, resource, discovery, nil, false, now); err != nil {
+		t.Fatal(err)
+	}
+
+	updated := &v1alpha1.PgBouncerAurora{}
+	if err := c.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
+		t.Fatal(err)
+	}
+	window := updated.Status.FailoverWindow
+	if window.OldWriter != "db-old" || window.NewWriter != "db-new" || window.StartedAt == nil || window.ExpiresAt == nil {
+		t.Fatalf("fresh RDS writer hint should open failover window: %#v", window)
+	}
+}
+
 func TestSchedulerMonitorStatusSkipsOlderJobSnapshot(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)
@@ -184,6 +219,46 @@ func TestSchedulerMonitorStatusSkipsOlderJobSnapshot(t *testing.T) {
 	}
 	if len(updated.Status.Instances) != 1 || !updated.Status.Instances[0].Healthy || updated.Status.Instances[0].Reason != "new" {
 		t.Fatalf("older monitor job overwrote newer health: %#v", updated.Status.Instances)
+	}
+}
+
+func TestSchedulerMonitorStatusOpensFailoverWindowOnWriterRoleMismatch(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	resource := sampleResource()
+	resource.Spec.Monitor.FailureThreshold = 3
+	resource.Status.LastAppliedMembership.Writer = []string{"db-old"}
+	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{
+		{InstanceName: "db-old", Endpoint: "db-old.example", Port: 5432, Role: v1alpha1.RoleWriter},
+		{InstanceName: "db-new", Endpoint: "db-new.example", Port: 5432, Role: v1alpha1.RoleReader},
+	}
+	resource.Status.TopologyHash = hashObject(resource.Status.LastKnownTopology.Instances)
+	discovery := domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{
+		{Name: "db-old", Endpoint: "db-old.example", Port: 5432, Role: domain.RoleWriter},
+		{Name: "db-new", Endpoint: "db-new.example", Port: 5432, Role: domain.RoleReader},
+	}}
+	plan := planner.Output{Instances: []domain.InstancePlan{{
+		InstanceObservation: domain.InstanceObservation{Name: "db-old", Endpoint: "db-old.example", Port: 5432, Role: domain.RoleWriter},
+		RawHealthy:          false,
+		Healthy:             false,
+		ConsecutiveFailures: 3,
+		Reason:              "role mismatch: discovery=writer monitor=reader",
+	}}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource).Build()
+	scheduler := Scheduler{Client: c}
+	now := metav1.Now()
+
+	if err := scheduler.updateMonitorStatus(ctx, resource, discovery, plan, "", now); err != nil {
+		t.Fatal(err)
+	}
+
+	updated := &v1alpha1.PgBouncerAurora{}
+	if err := c.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
+		t.Fatal(err)
+	}
+	window := updated.Status.FailoverWindow
+	if window.OldWriter != "db-old" || window.NewWriter != "" || window.StartedAt == nil || window.ExpiresAt == nil {
+		t.Fatalf("monitor role mismatch should open failover suspicion window: %#v", window)
 	}
 }
 

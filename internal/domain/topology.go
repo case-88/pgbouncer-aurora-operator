@@ -27,8 +27,10 @@ type DiscoveryResult struct {
 }
 
 type RDSMetadataObservation struct {
-	InstanceName string
-	Status       string
+	InstanceName       string
+	Status             string
+	IsClusterWriter    bool
+	ClusterWriterKnown bool
 }
 
 type HealthStatus struct {
