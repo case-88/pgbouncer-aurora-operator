@@ -22,15 +22,23 @@ type RDSMetadataRefresher interface {
 type RDSMetadataWorker struct {
 	Client         client.Client
 	Refresher      RDSMetadataRefresher
+	Requests       <-chan RDSMetadataRefreshRequest
 	Namespace      string
 	WatchName      string
 	Interval       time.Duration
+	CoalesceWindow time.Duration
 	ClusterTimeout time.Duration
 	Log            logr.Logger
 	Ownership      *OwnershipManager
 }
 
 const defaultRDSMetadataClusterTimeout = 10 * time.Second
+const defaultRDSMetadataCoalesceWindow = 3 * time.Second
+
+type RDSMetadataRefreshRequest struct {
+	ClusterName string
+	Reason      string
+}
 
 func (w *RDSMetadataWorker) Start(ctx context.Context) error {
 	if w.Client == nil || w.Refresher == nil || strings.TrimSpace(w.Namespace) == "" {
@@ -52,6 +60,12 @@ func (w *RDSMetadataWorker) Start(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return nil
+		case request, ok := <-w.Requests:
+			if !ok {
+				w.Requests = nil
+				continue
+			}
+			w.refreshRequested(ctx, []RDSMetadataRefreshRequest{request})
 		case <-ticker.C:
 			w.refresh(ctx)
 		}
@@ -91,6 +105,70 @@ func (w *RDSMetadataWorker) refresh(ctx context.Context) {
 		"failures", failures,
 		"duration", time.Since(startedAt).String(),
 	)
+}
+
+func (w *RDSMetadataWorker) refreshRequested(ctx context.Context, initial []RDSMetadataRefreshRequest) {
+	requests := w.collectRefreshRequests(ctx, initial)
+	clusters := requestedClusterNames(requests)
+	if len(clusters) == 0 {
+		return
+	}
+	startedAt := time.Now()
+	failures := 0
+	for _, cluster := range clusters {
+		if ctx.Err() != nil {
+			return
+		}
+		clusterCtx, cancel := context.WithTimeout(ctx, w.clusterTimeout())
+		_, err := w.Refresher.RefreshCluster(clusterCtx, cluster)
+		cancel()
+		if err != nil {
+			failures++
+			w.Log.Error(err, "requested rds metadata cluster refresh failed", "cluster", cluster)
+		}
+	}
+	w.Log.V(1).Info("requested rds metadata refresh completed",
+		"clusters", len(clusters),
+		"requests", len(requests),
+		"failures", failures,
+		"duration", time.Since(startedAt).String(),
+	)
+}
+
+func (w *RDSMetadataWorker) collectRefreshRequests(ctx context.Context, initial []RDSMetadataRefreshRequest) []RDSMetadataRefreshRequest {
+	requests := append([]RDSMetadataRefreshRequest(nil), initial...)
+	timer := time.NewTimer(w.coalesceWindow())
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return requests
+		case request, ok := <-w.Requests:
+			if !ok {
+				return requests
+			}
+			requests = append(requests, request)
+		case <-timer.C:
+			return requests
+		}
+	}
+}
+
+func requestedClusterNames(requests []RDSMetadataRefreshRequest) []string {
+	seen := map[string]struct{}{}
+	for _, request := range requests {
+		clusterName := strings.TrimSpace(request.ClusterName)
+		if clusterName == "" {
+			continue
+		}
+		seen[clusterName] = struct{}{}
+	}
+	out := make([]string, 0, len(seen))
+	for clusterName := range seen {
+		out = append(out, clusterName)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (w *RDSMetadataWorker) clusterNames(ctx context.Context) ([]string, error) {
@@ -151,6 +229,13 @@ func (w *RDSMetadataWorker) interval() time.Duration {
 		return w.Interval
 	}
 	return time.Minute
+}
+
+func (w *RDSMetadataWorker) coalesceWindow() time.Duration {
+	if w.CoalesceWindow > 0 {
+		return w.CoalesceWindow
+	}
+	return defaultRDSMetadataCoalesceWindow
 }
 
 func (w *RDSMetadataWorker) clusterTimeout() time.Duration {

@@ -60,6 +60,27 @@ func TestRDSMetadataWorkerUsesPerClusterDeadline(t *testing.T) {
 	}
 }
 
+func TestRDSMetadataWorkerCoalescesRequestedRefreshes(t *testing.T) {
+	requests := make(chan RDSMetadataRefreshRequest, 4)
+	requests <- RDSMetadataRefreshRequest{ClusterName: "pg-b", Reason: "reader-add"}
+	requests <- RDSMetadataRefreshRequest{ClusterName: "pg-a", Reason: "reader-remove"}
+	requests <- RDSMetadataRefreshRequest{ClusterName: "pg-a", Reason: "duplicate"}
+	requests <- RDSMetadataRefreshRequest{ClusterName: "  "}
+	refresher := &recordingRefresher{}
+	worker := RDSMetadataWorker{
+		Refresher:      refresher,
+		Requests:       requests,
+		CoalesceWindow: time.Millisecond,
+	}
+
+	worker.refreshRequested(context.Background(), []RDSMetadataRefreshRequest{{ClusterName: "pg-c", Reason: "initial"}})
+
+	want := []string{"pg-a", "pg-b", "pg-c"}
+	if !reflect.DeepEqual(refresher.clusters, want) {
+		t.Fatalf("requested clusters = %#v, want %#v", refresher.clusters, want)
+	}
+}
+
 func metadataWorkerResource(name string, clusterName string) *v1alpha1.PgBouncerAurora {
 	resource := sampleResource()
 	resource.ObjectMeta = metav1.ObjectMeta{Name: name, Namespace: "default"}
@@ -77,5 +98,14 @@ func (r *deadlineRefresher) RefreshCluster(ctx context.Context, clusterName stri
 	}
 	_, ok := ctx.Deadline()
 	r.deadlines = append(r.deadlines, ok)
+	return map[string]auroradiscovery.InstanceMetadata{}, nil
+}
+
+type recordingRefresher struct {
+	clusters []string
+}
+
+func (r *recordingRefresher) RefreshCluster(ctx context.Context, clusterName string) (map[string]auroradiscovery.InstanceMetadata, error) {
+	r.clusters = append(r.clusters, clusterName)
 	return map[string]auroradiscovery.InstanceMetadata{}, nil
 }
