@@ -3275,6 +3275,47 @@ func TestReconcilePatchesMissingPreviousWriterTemplateRole(t *testing.T) {
 	}
 }
 
+func TestReconcileCreatesNewReaderDeploymentWithTrafficFalseUntilHealthy(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	resource := sampleResource()
+	resource.Status.LastAppliedMembership.Writer = []string{"db-writer"}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName:  "db-writer",
+		Endpoint:      "db-writer.example",
+		Port:          5432,
+		Role:          v1alpha1.RoleWriter,
+		Healthy:       true,
+		ReadyReplicas: 1,
+	}}
+	client := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource).Build()
+	reconciler := &PgBouncerAuroraReconciler{
+		Client: client,
+		Scheme: scheme,
+		Discovery: fakeDiscovery{result: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{
+			{Name: "db-writer", Endpoint: "db-writer.example", Port: 5432, Role: domain.RoleWriter},
+			{Name: "db-reader", Endpoint: "db-reader.example", Port: 5432, Role: domain.RoleReader},
+		}}},
+		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{
+			"db-writer": {Healthy: true, ReadyReplicas: 1},
+		}},
+	}
+
+	_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}})
+	if err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+
+	readerDeployment := assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-reader")
+	labels := readerDeployment.Spec.Template.Labels
+	if labels[render.LabelReader] != "true" || labels[render.LabelRole] != string(v1alpha1.RoleReader) {
+		t.Fatalf("new reader deployment should declare reader membership: %#v", labels)
+	}
+	if labels[render.LabelTraffic] != render.TrafficFalseValue {
+		t.Fatalf("new reader deployment should stay out of traffic until healthy: %#v", labels)
+	}
+}
+
 func TestApplyObjectSkipsNoopUpdate(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)

@@ -392,6 +392,25 @@ func TestInstanceDeploymentSetsRoleMembershipTemplateLabels(t *testing.T) {
 	}
 }
 
+func TestInstanceDeploymentUsesTrafficIntent(t *testing.T) {
+	owner := &v1alpha1.PgBouncerAurora{}
+	owner.Name = "sample"
+	deployment := InstanceDeployment(InstanceRenderInput{
+		Owner:    owner,
+		Instance: domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-1", Role: domain.RoleReader}, Replicas: 1},
+		Traffic:  TrafficFalseValue,
+	})
+	if deployment.Spec.Template.Labels[LabelReader] != "true" {
+		t.Fatalf("deployment template should include reader membership label: %#v", deployment.Spec.Template.Labels)
+	}
+	if deployment.Spec.Template.Labels[LabelTraffic] != TrafficFalseValue {
+		t.Fatalf("deployment template should use requested traffic label: %#v", deployment.Spec.Template.Labels)
+	}
+	if _, ok := deployment.Labels[LabelTraffic]; ok {
+		t.Fatalf("deployment object labels should not expose traffic label: %#v", deployment.Labels)
+	}
+}
+
 func TestInstanceDeploymentMergesExplicitPodMetadataAndScheduling(t *testing.T) {
 	owner := &v1alpha1.PgBouncerAurora{}
 	owner.Name = "sample"

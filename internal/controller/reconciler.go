@@ -858,8 +858,9 @@ func (r *PgBouncerAuroraReconciler) deploymentTemplateDrifted(ctx context.Contex
 		byName[deployment.Name] = deployment
 	}
 	authFileHash := r.authFileHash(ctx, resource)
+	traffic := trafficIntentSet(plan)
 	for _, instance := range activePlanInstances(plan.Instances) {
-		expected := render.InstanceDeployment(render.InstanceRenderInput{Owner: resource, Instance: instance, AuthFileHash: authFileHash})
+		expected := render.InstanceDeployment(render.InstanceRenderInput{Owner: resource, Instance: instance, AuthFileHash: authFileHash, Traffic: traffic[instance.Name]})
 		existing := byName[expected.Name]
 		if existing == nil {
 			continue
@@ -1481,9 +1482,10 @@ func (r *PgBouncerAuroraReconciler) applyDesiredWorkloads(ctx context.Context, r
 	if len(activeInstances) > 0 {
 		authFileHash = r.authFileHash(ctx, resource)
 	}
+	traffic := trafficIntentSet(plan)
 	for _, instance := range activeInstances {
 		cm := render.ConfigMap(resource, instance.InstanceObservation)
-		deployment := render.InstanceDeployment(render.InstanceRenderInput{Owner: resource, Instance: instance, AuthFileHash: authFileHash})
+		deployment := render.InstanceDeployment(render.InstanceRenderInput{Owner: resource, Instance: instance, AuthFileHash: authFileHash, Traffic: traffic[instance.Name]})
 		service := render.InstanceService(resource, instance)
 		for _, object := range []client.Object{cm, deployment, service} {
 			if err := r.setOwner(resource, object); err != nil {
@@ -1633,7 +1635,7 @@ func (r *PgBouncerAuroraReconciler) patchDeploymentTemplateRole(ctx context.Cont
 		if deployment.Spec.Template.Labels == nil {
 			deployment.Spec.Template.Labels = map[string]string{}
 		}
-		if roleTemplateLabelsExact(deployment.Labels, deployment.Spec.Template.Labels, role) {
+		if roleTemplateLabelsExact(deployment.Labels, deployment.Spec.Template.Labels, role, render.TrafficTrueValue) {
 			return nil
 		}
 		patched := deployment.DeepCopy()
@@ -1643,17 +1645,17 @@ func (r *PgBouncerAuroraReconciler) patchDeploymentTemplateRole(ctx context.Cont
 		if patched.Spec.Template.Labels == nil {
 			patched.Spec.Template.Labels = map[string]string{}
 		}
-		render.ApplyRoleTemplateLabels(patched.Labels, patched.Spec.Template.Labels, role)
+		render.ApplyRoleTemplateLabels(patched.Labels, patched.Spec.Template.Labels, role, render.TrafficTrueValue)
 		return r.Patch(ctx, patched, client.MergeFrom(deployment))
 	})
 }
 
-func roleTemplateLabelsExact(deploymentLabels map[string]string, templateLabels map[string]string, role v1alpha1.Role) bool {
+func roleTemplateLabelsExact(deploymentLabels map[string]string, templateLabels map[string]string, role v1alpha1.Role, traffic string) bool {
 	return roleMembershipLabelExact(deploymentLabels, role) &&
 		roleMembershipLabelExact(templateLabels, role) &&
 		boolMembershipLabelExact(templateLabels, render.LabelWriter, role == v1alpha1.RoleWriter) &&
 		boolMembershipLabelExact(templateLabels, render.LabelReader, role == v1alpha1.RoleReader) &&
-		trafficLabelExact(templateLabels, render.TrafficTrueValue)
+		trafficLabelExact(templateLabels, traffic)
 }
 
 func (r *PgBouncerAuroraReconciler) cleanupStaleRoleServices(ctx context.Context, resource *v1alpha1.PgBouncerAurora) error {

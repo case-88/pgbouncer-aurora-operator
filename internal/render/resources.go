@@ -55,6 +55,7 @@ type InstanceRenderInput struct {
 	Owner        *v1alpha1.PgBouncerAurora
 	Instance     domain.InstancePlan
 	AuthFileHash string
+	Traffic      string
 }
 
 func InstanceDeployment(input InstanceRenderInput) *appsv1.Deployment {
@@ -65,7 +66,7 @@ func InstanceDeployment(input InstanceRenderInput) *appsv1.Deployment {
 	labels := mergeMap(owner.Spec.PgBouncer.Labels, baseLabels(owner.Name, instance.Name))
 	delete(labels, LabelDbiResourceID)
 	deploymentLabels := cloneMap(labels)
-	ApplyRoleTemplateLabels(deploymentLabels, labels, instance.Role)
+	ApplyRoleTemplateLabels(deploymentLabels, labels, instance.Role, input.Traffic)
 	applyDbiResourceIDLabel(deploymentLabels, instance.DbiResourceId)
 	annotations := mergeMap(owner.Spec.PgBouncer.Annotations, podTemplateAnnotations(owner, instance.InstanceObservation, input.AuthFileHash))
 	delete(annotations, AnnotationDbiResourceID)
@@ -94,7 +95,7 @@ func InstanceDeployment(input InstanceRenderInput) *appsv1.Deployment {
 
 // ApplyRoleTemplateLabels keeps Deployment-level role labels and Pod-template
 // membership labels in sync without adding membership labels to the selector.
-func ApplyRoleTemplateLabels(deploymentLabels map[string]string, templateLabels map[string]string, role v1alpha1.Role) {
+func ApplyRoleTemplateLabels(deploymentLabels map[string]string, templateLabels map[string]string, role v1alpha1.Role, traffic string) {
 	delete(deploymentLabels, LabelWriter)
 	delete(deploymentLabels, LabelReader)
 	delete(deploymentLabels, LabelRole)
@@ -102,7 +103,10 @@ func ApplyRoleTemplateLabels(deploymentLabels map[string]string, templateLabels 
 	delete(templateLabels, LabelWriter)
 	delete(templateLabels, LabelReader)
 	delete(templateLabels, LabelRole)
-	templateLabels[LabelTraffic] = TrafficTrueValue
+	if traffic == "" {
+		traffic = TrafficTrueValue
+	}
+	templateLabels[LabelTraffic] = traffic
 	switch role {
 	case v1alpha1.RoleWriter:
 		templateLabels[LabelWriter] = "true"
