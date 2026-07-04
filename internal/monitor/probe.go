@@ -287,7 +287,7 @@ func directProbe(ctx context.Context, resource *v1alpha1.PgBouncerAurora, factor
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	role, err := roleProbe(ctx, db)
 	if err != nil {
 		return err

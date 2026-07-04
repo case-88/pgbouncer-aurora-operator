@@ -333,7 +333,7 @@ func (s *Scheduler) updateDiscoveryStatus(ctx context.Context, resource *v1alpha
 			}
 			return err
 		}
-		if fresh.Status.LastDiscoveryTime != nil && fresh.Status.LastDiscoveryTime.Time.After(now.Time) {
+		if fresh.Status.LastDiscoveryTime != nil && fresh.Status.LastDiscoveryTime.After(now.Time) {
 			return nil
 		}
 		beforeStatus := hashObject(fresh.Status)
@@ -370,7 +370,7 @@ func (s *Scheduler) updateMonitorStatus(ctx context.Context, resource *v1alpha1.
 			}
 			return err
 		}
-		if fresh.Status.LastMonitorTime != nil && fresh.Status.LastMonitorTime.Time.After(now.Time) {
+		if fresh.Status.LastMonitorTime != nil && fresh.Status.LastMonitorTime.After(now.Time) {
 			return nil
 		}
 		if fresh.Status.TopologyHash != "" && monitorTopologyHash != "" && fresh.Status.TopologyHash != monitorTopologyHash {
@@ -488,10 +488,6 @@ func (s *Scheduler) tick() time.Duration {
 		return s.Tick
 	}
 	return time.Second
-}
-
-func schedulerDue(resource *v1alpha1.PgBouncerAurora, now metav1.Time) bool {
-	return discoveryDue(resource, now) || monitorDue(resource, now)
 }
 
 func schedulerMatchesWatchName(watchName string, name string) bool {

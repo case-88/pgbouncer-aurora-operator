@@ -279,22 +279,6 @@ func (r *RDSMetadataResolver) clusterSnapshot(clusterName string, now time.Time)
 	return out, true
 }
 
-func (r *RDSMetadataResolver) cached(name string, now time.Time) (InstanceMetadata, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.cache == nil {
-		return InstanceMetadata{}, false
-	}
-	entry, ok := r.cache[name]
-	if !ok || now.After(entry.expiresAt) {
-		if ok {
-			delete(r.cache, name)
-		}
-		return InstanceMetadata{}, false
-	}
-	return entry.metadata, true
-}
-
 func (r *RDSMetadataResolver) store(name string, metadata InstanceMetadata, expiresAt time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

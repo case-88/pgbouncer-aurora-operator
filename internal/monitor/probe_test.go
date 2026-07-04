@@ -62,7 +62,7 @@ func (f contextBlockingDBFactory) Open(ctx context.Context, info postgres.ConnIn
 func TestProbeMonitorDirectDBHealthy(t *testing.T) {
 	resource, c := monitorTestResource(t)
 	db, mock := newMockDB(t)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	mock.ExpectQuery("select pg_is_in_recovery").WillReturnRows(sqlmock.NewRows([]string{"pg_is_in_recovery", "transaction_read_only"}).AddRow(false, false))
 	factory := &mapDBFactory{dbs: map[string]*sql.DB{"db-1.example": db}}
 	monitor := ProbeMonitor{Client: c, DBFactory: factory}
@@ -84,7 +84,7 @@ func TestProbeMonitorDirectDBHealthy(t *testing.T) {
 func TestProbeMonitorDefaultsToDirectProbe(t *testing.T) {
 	resource, c := monitorTestResource(t)
 	directDB, directMock := newMockDB(t)
-	defer directDB.Close()
+	defer func() { _ = directDB.Close() }()
 	directMock.ExpectQuery("select pg_is_in_recovery").WillReturnRows(sqlmock.NewRows([]string{"pg_is_in_recovery", "transaction_read_only"}).AddRow(false, false))
 	factory := &mapDBFactory{dbs: map[string]*sql.DB{
 		"db-1.example": directDB,
@@ -113,7 +113,7 @@ func TestProbeMonitorSkipsDisabledInstances(t *testing.T) {
 		t.Fatal(err)
 	}
 	db, mock := newMockDB(t)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	mock.ExpectQuery("select pg_is_in_recovery").WillReturnRows(sqlmock.NewRows([]string{"pg_is_in_recovery", "transaction_read_only"}).AddRow(false, false))
 	factory := &mapDBFactory{dbs: map[string]*sql.DB{"db-1.example": db}}
 	result, err := (ProbeMonitor{Client: c, DBFactory: factory}).Check(context.Background(), resource, []domain.InstanceObservation{
@@ -138,7 +138,7 @@ func TestProbeMonitorUsesDiscoverySSLMode(t *testing.T) {
 	resource, c := monitorTestResource(t)
 	resource.Spec.Discovery.SSLMode = "verify-full"
 	directDB, directMock := newMockDB(t)
-	defer directDB.Close()
+	defer func() { _ = directDB.Close() }()
 	directMock.ExpectQuery("select pg_is_in_recovery").WillReturnRows(sqlmock.NewRows([]string{"pg_is_in_recovery", "transaction_read_only"}).AddRow(false, false))
 	factory := &mapDBFactory{dbs: map[string]*sql.DB{
 		"db-1.example": directDB,
@@ -159,7 +159,7 @@ func TestProbeMonitorUsesDiscoverySSLMode(t *testing.T) {
 func TestProbeMonitorRoleMismatch(t *testing.T) {
 	resource, c := monitorTestResource(t)
 	db, mock := newMockDB(t)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	mock.ExpectQuery("select pg_is_in_recovery").WillReturnRows(sqlmock.NewRows([]string{"pg_is_in_recovery", "transaction_read_only"}).AddRow(true, true))
 	monitor := ProbeMonitor{Client: c, DBFactory: &mapDBFactory{dbs: map[string]*sql.DB{"db-1.example": db}}}
 	result, err := monitor.Check(context.Background(), resource, []domain.InstanceObservation{{Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleWriter}})
@@ -174,7 +174,7 @@ func TestProbeMonitorRoleMismatch(t *testing.T) {
 func TestProbeMonitorRedactsPasswordFromDirectDBProbeFailure(t *testing.T) {
 	resource, c := monitorTestResource(t)
 	db, mock := newMockDB(t)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	mock.ExpectQuery("select pg_is_in_recovery").WillReturnError(fmt.Errorf("password pw rejected"))
 	monitor := ProbeMonitor{Client: c, DBFactory: &mapDBFactory{dbs: map[string]*sql.DB{"db-1.example": db}}}
 
@@ -193,7 +193,7 @@ func TestProbeMonitorRedactsPasswordFromDirectDBProbeFailure(t *testing.T) {
 
 func TestRoleProbeRejectsReadOnlyWriter(t *testing.T) {
 	db, mock := newMockDB(t)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	mock.ExpectQuery("select pg_is_in_recovery").WillReturnRows(sqlmock.NewRows([]string{"pg_is_in_recovery", "transaction_read_only"}).AddRow(false, true))
 
 	_, err := roleProbe(context.Background(), db)
@@ -224,7 +224,7 @@ func TestProbeMonitorUsesInternalMaxConcurrency(t *testing.T) {
 		objects = append(objects, readyPod("pod-"+name, name))
 		instances = append(instances, domain.InstanceObservation{Name: name, Endpoint: host, Port: 5432, Role: domain.RoleWriter})
 		db, mock := newMockDB(t)
-		defer db.Close()
+		defer func() { _ = db.Close() }()
 		mock.MatchExpectationsInOrder(false)
 		mock.ExpectQuery("select pg_is_in_recovery").WillReturnRows(sqlmock.NewRows([]string{"pg_is_in_recovery", "transaction_read_only"}).AddRow(false, false))
 		dbs[host] = db
@@ -273,7 +273,7 @@ func TestProbeMonitorWorkersPerCROverride(t *testing.T) {
 		objects = append(objects, readyPod("pod-"+name, name))
 		instances = append(instances, domain.InstanceObservation{Name: name, Endpoint: host, Port: 5432, Role: domain.RoleWriter})
 		db, mock := newMockDB(t)
-		defer db.Close()
+		defer func() { _ = db.Close() }()
 		mock.MatchExpectationsInOrder(false)
 		mock.ExpectQuery("select pg_is_in_recovery").WillReturnRows(sqlmock.NewRows([]string{"pg_is_in_recovery", "transaction_read_only"}).AddRow(false, false))
 		dbs[host] = db
@@ -321,7 +321,7 @@ func TestProbeMonitorCheckHasJobScopedDeadline(t *testing.T) {
 func TestProbeMonitorTreatsAuthFailureAsMonitorError(t *testing.T) {
 	resource, c := monitorTestResource(t)
 	db, mock := newMockDB(t)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	mock.ExpectQuery("select pg_is_in_recovery").WillReturnError(fmt.Errorf(`password authentication failed for user "svc"`))
 	factory := &mapDBFactory{dbs: map[string]*sql.DB{"db-1.example": db}}
 	monitor := ProbeMonitor{Client: c, DBFactory: factory}

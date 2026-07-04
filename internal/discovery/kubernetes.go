@@ -81,7 +81,7 @@ func (s KubernetesRowSource) rowsFromEndpoint(
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	return RowsFromStandardQueryer(queryCtx, db)
 }
 

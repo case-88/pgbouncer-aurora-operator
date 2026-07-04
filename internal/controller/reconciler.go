@@ -983,13 +983,6 @@ func int32Value(value *int32) int32 {
 	return *value
 }
 
-func templateAnnotation(deployment *appsv1.Deployment, key string) string {
-	if deployment == nil || deployment.Spec.Template.Annotations == nil {
-		return ""
-	}
-	return deployment.Spec.Template.Annotations[key]
-}
-
 func expectedManagedResourceNames(resource *v1alpha1.PgBouncerAurora, plan planner.Output) map[string]map[string]bool {
 	out := map[string]map[string]bool{
 		"configmap":  {},
@@ -1296,14 +1289,14 @@ func (r *PgBouncerAuroraReconciler) healthFor(
 func discoveryDue(resource *v1alpha1.PgBouncerAurora, now metav1.Time) bool {
 	return resource.Generation != resource.Status.ObservedGeneration ||
 		resource.Status.LastDiscoveryTime == nil ||
-		now.Time.Sub(resource.Status.LastDiscoveryTime.Time) >= discoveryInterval(resource)
+		now.Sub(resource.Status.LastDiscoveryTime.Time) >= discoveryInterval(resource)
 }
 
 func monitorDue(resource *v1alpha1.PgBouncerAurora, now metav1.Time) bool {
 	return resource.Generation != resource.Status.ObservedGeneration ||
 		resource.Status.LastMonitorTime == nil ||
 		len(resource.Status.Instances) == 0 ||
-		now.Time.Sub(resource.Status.LastMonitorTime.Time) >= monitorInterval(resource)
+		now.Sub(resource.Status.LastMonitorTime.Time) >= monitorInterval(resource)
 }
 
 func (r *PgBouncerAuroraReconciler) podReadinessChanged(ctx context.Context, resource *v1alpha1.PgBouncerAurora) (bool, error) {
@@ -1702,7 +1695,7 @@ func removedInstanceReadyForDelete(resource *v1alpha1.PgBouncerAurora, missing v
 	if missing.InstanceName == "" || missing.MissingCount < removeAfterMissingCount(resource) || missing.FirstMissingTime == nil {
 		return false
 	}
-	return now.Time.Sub(missing.FirstMissingTime.Time) >= removedInstanceRetention(resource)
+	return now.Sub(missing.FirstMissingTime.Time) >= removedInstanceRetention(resource)
 }
 
 func removeAfterMissingCount(resource *v1alpha1.PgBouncerAurora) int32 {
@@ -2161,19 +2154,6 @@ func stringSet(values []string) map[string]bool {
 	return out
 }
 
-func sortedStrings(values []string) []string {
-	out := cloneStrings(values)
-	sort.Strings(out)
-	return out
-}
-
-func boolLabel(value bool) string {
-	if value {
-		return "true"
-	}
-	return ""
-}
-
 func setBoolLabel(labels map[string]string, key string, value bool) {
 	if value {
 		labels[key] = "true"
@@ -2203,8 +2183,8 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 		beforeStatus := hashObject(fresh.Status)
 		previousConditions := fresh.Status.Conditions
 		fresh.Status.ObservedGeneration = resource.Generation
-		discoveryStatusIsNewer := fresh.Status.LastDiscoveryTime != nil && fresh.Status.LastDiscoveryTime.Time.After(now.Time)
-		monitorStatusIsNewer := fresh.Status.LastMonitorTime != nil && fresh.Status.LastMonitorTime.Time.After(now.Time)
+		discoveryStatusIsNewer := fresh.Status.LastDiscoveryTime != nil && fresh.Status.LastDiscoveryTime.After(now.Time)
+		monitorStatusIsNewer := fresh.Status.LastMonitorTime != nil && fresh.Status.LastMonitorTime.After(now.Time)
 		if discoveryRan && !discoveryStatusIsNewer {
 			fresh.Status.LastDiscoveryTime = &now
 			if discoveryFailed {

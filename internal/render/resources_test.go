@@ -315,8 +315,8 @@ func TestInstanceDeploymentConfigHashChangesWithPgBouncerConfig(t *testing.T) {
 
 	first := InstanceDeployment(InstanceRenderInput{Owner: owner, Instance: instance})
 	firstHash := first.Spec.Template.Annotations[AnnotationConfigHash]
-	if firstHash == "" || first.ObjectMeta.Annotations[AnnotationConfigHash] != firstHash {
-		t.Fatalf("config hash annotation missing: object=%#v template=%#v", first.ObjectMeta.Annotations, first.Spec.Template.Annotations)
+	if firstHash == "" || first.Annotations[AnnotationConfigHash] != firstHash {
+		t.Fatalf("config hash annotation missing: object=%#v template=%#v", first.Annotations, first.Spec.Template.Annotations)
 	}
 
 	owner.Spec.PgBouncer.Config.PgBouncer["pool_mode"] = "session"
@@ -335,7 +335,7 @@ func TestInstanceDeploymentAuthFileHashUsesInputWhenProvided(t *testing.T) {
 	first := InstanceDeployment(InstanceRenderInput{Owner: owner, Instance: instance, AuthFileHash: "secret-metadata-token"})
 	firstHash := first.Spec.Template.Annotations[AnnotationAuthFileHash]
 	if firstHash != "secret-metadata-token" || first.Annotations[AnnotationAuthFileHash] != firstHash {
-		t.Fatalf("auth ref hash annotation missing: object=%#v template=%#v", first.ObjectMeta.Annotations, first.Spec.Template.Annotations)
+		t.Fatalf("auth ref hash annotation missing: object=%#v template=%#v", first.Annotations, first.Spec.Template.Annotations)
 	}
 }
 
