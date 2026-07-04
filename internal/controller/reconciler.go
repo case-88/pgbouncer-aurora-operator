@@ -142,12 +142,10 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	discoveryRan := false
 	discoveryFailed := false
 	discovery := cachedDiscovery(resource)
-	if r.ScheduleEvents == nil {
-		discovery, discoveryRan, discoveryFailed, err = r.discoveryFor(ctx, resource, now)
-		if err != nil {
-			log.Error(err, "discovery errored")
-			return ctrl.Result{}, err
-		}
+	discovery, discoveryRan, discoveryFailed, err = r.discoveryFor(ctx, resource, now)
+	if err != nil {
+		log.Error(err, "discovery errored")
+		return ctrl.Result{}, err
 	}
 	log.V(1).Info("discovery evaluated",
 		"ran", discoveryRan,
