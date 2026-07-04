@@ -3159,11 +3159,18 @@ func TestReconcilePatchesMissingPreviousWriterTemplateRole(t *testing.T) {
 	scheme := testScheme(t)
 	resource := sampleResource()
 	resource.Status.LastAppliedMembership.Writer = []string{"db-old"}
+	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{{
+		InstanceName: "db-old",
+		Role:         v1alpha1.RoleWriter,
+	}}
 	oldDeployment := render.InstanceDeployment(render.InstanceRenderInput{
 		Owner:    resource,
 		Instance: domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-old", Role: domain.RoleWriter}, Replicas: 1},
 	})
-	client := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource, oldDeployment).Build()
+	oldPod := readyManagedPod(resource, "pod-db-old", "db-old")
+	oldPod.Labels[render.LabelWriter] = "true"
+	oldPod.Labels[render.LabelRole] = string(v1alpha1.RoleWriter)
+	client := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource, oldDeployment, oldPod).Build()
 	reconciler := &PgBouncerAuroraReconciler{
 		Client: client,
 		Scheme: scheme,
@@ -3186,6 +3193,25 @@ func TestReconcilePatchesMissingPreviousWriterTemplateRole(t *testing.T) {
 	}
 	if _, ok := updatedOld.Spec.Template.Labels[render.LabelWriter]; ok {
 		t.Fatalf("missing previous writer template must not retain writer label: %#v", updatedOld.Spec.Template.Labels)
+	}
+	updatedResource := &v1alpha1.PgBouncerAurora{}
+	if err := client.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updatedResource); err != nil {
+		t.Fatalf("get status failed: %v", err)
+	}
+	reader := append([]string(nil), updatedResource.Status.LastAppliedMembership.Reader...)
+	sort.Strings(reader)
+	if len(reader) != 2 || reader[0] != "db-new" || reader[1] != "db-old" {
+		t.Fatalf("missing previous writer should be protected as reader during transition: %#v", updatedResource.Status.LastAppliedMembership.Reader)
+	}
+	updatedPod := &corev1.Pod{}
+	if err := client.Get(ctx, types.NamespacedName{Name: "pod-db-old", Namespace: resource.Namespace}, updatedPod); err != nil {
+		t.Fatalf("get old writer pod failed: %v", err)
+	}
+	if updatedPod.Labels[render.LabelWriter] != "" || updatedPod.Labels[render.LabelReader] != "true" {
+		t.Fatalf("missing previous writer pod should switch traffic membership to reader: %#v", updatedPod.Labels)
+	}
+	if updatedPod.Labels[render.LabelTraffic] != render.TrafficTrueValue {
+		t.Fatalf("missing previous writer pod should stay traffic eligible during transition: %#v", updatedPod.Labels)
 	}
 }
 

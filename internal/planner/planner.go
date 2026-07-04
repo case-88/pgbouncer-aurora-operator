@@ -114,7 +114,7 @@ func Plan(input Input) Output {
 	}
 
 	stabilizeWriterMembership(input.Resource, &out, input.MissingInstances)
-	preserveWriterTransitionReaderMembership(input.Resource, &out, discoveredWriter)
+	preserveWriterTransitionReaderMembership(input.Resource, &out, discoveredWriter, input.MissingInstances)
 	preserveMissingReaderMembership(input.Resource, &out, input.MissingInstances)
 	applyReaderRecoveryFastPath(input.Resource, &out)
 	stabilizeReaderMembership(input.Resource, &out, input.MissingInstances, input.CachedHealth)
@@ -255,7 +255,7 @@ func previousMissingWriterBeforeRemoveThreshold(resource *v1alpha1.PgBouncerAuro
 	return filterEnabledInstances(resource.Spec.PgBouncer, previousMissingMembershipBeforeRemoveThreshold(resource.Status.LastAppliedMembership.Writer, missingInstances, missingDebounceCount))
 }
 
-func preserveWriterTransitionReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, discoveredWriter string) {
+func preserveWriterTransitionReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, discoveredWriter string, missingInstances []v1alpha1.MissingInstanceStatus) {
 	if resource == nil || out == nil || len(resource.Status.LastAppliedMembership.Writer) == 0 {
 		return
 	}
@@ -274,6 +274,20 @@ func preserveWriterTransitionReaderMembership(resource *v1alpha1.PgBouncerAurora
 	reader := stringSet(out.Membership.Reader)
 	changed := false
 	forced := false
+	for _, name := range previousMissingMembershipBeforeRemoveThreshold(resource.Status.LastAppliedMembership.Writer, missingInstances, missingDebounceCount) {
+		if name == "" || instanceDisabled(resource.Spec.PgBouncer, name) {
+			continue
+		}
+		if !containsString(out.TrafficForceTrue, name) {
+			out.TrafficForceTrue = append(out.TrafficForceTrue, name)
+			forced = true
+		}
+		if !reader[name] {
+			out.Membership.Reader = append(out.Membership.Reader, name)
+			reader[name] = true
+			changed = true
+		}
+	}
 	for _, instance := range out.Instances {
 		if instance.Disabled || instance.Role != domain.RoleReader || !transitionWriters[instance.Name] {
 			continue

@@ -3,6 +3,8 @@ package planner
 import (
 	"testing"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 )
@@ -756,6 +758,44 @@ func TestPlanPreservesOldWriterReaderMembershipDuringWriterTransition(t *testing
 	oldReader := instancePlanByName(out.Instances, "db-old")
 	if oldReader == nil || oldReader.Healthy {
 		t.Fatalf("transition exception must not hide monitor unhealthy state: %#v", oldReader)
+	}
+}
+
+func TestPlanPreservesMissingOldWriterReaderMembershipDuringWriterTransition(t *testing.T) {
+	now := metav1.Now()
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Status.LastAppliedMembership.Writer = []string{"db-old"}
+	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{
+		{InstanceName: "db-old", Role: v1alpha1.RoleWriter},
+		{InstanceName: "db-new", Role: v1alpha1.RoleReader},
+	}
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-new", Role: domain.RoleWriter},
+		},
+		Health: map[string]domain.HealthStatus{
+			"db-new": {Healthy: false, ReadyReplicas: 1, Reason: "new writer still recovering"},
+		},
+		MissingInstances: []v1alpha1.MissingInstanceStatus{{
+			InstanceName:     "db-old",
+			Role:             v1alpha1.RoleWriter,
+			MissingCount:     1,
+			FirstMissingTime: &now,
+			LastMissingTime:  &now,
+		}},
+	})
+
+	if !sameMembers(out.Membership.Writer, []string{"db-new"}) {
+		t.Fatalf("new writer should enter writer membership independent of monitor health: %#v", out.Membership.Writer)
+	}
+	if !sameMembers(out.Membership.Reader, []string{"db-new", "db-old"}) {
+		t.Fatalf("missing old writer should stay in reader membership during writer transition: %#v", out.Membership.Reader)
+	}
+	if !sameMembers(out.TrafficForceTrue, []string{"db-old"}) {
+		t.Fatalf("missing old writer reader transition should force traffic true: %#v", out.TrafficForceTrue)
 	}
 }
 
