@@ -22,16 +22,17 @@ import (
 )
 
 type Scheduler struct {
-	Client    client.Client
-	APIReader client.Reader
-	Discovery Discovery
-	Monitor   Monitor
-	Events    chan<- event.GenericEvent
-	Namespace string
-	WatchName string
-	Tick      time.Duration
-	Log       logr.Logger
-	Ownership *OwnershipManager
+	Client              client.Client
+	APIReader           client.Reader
+	Discovery           Discovery
+	Monitor             Monitor
+	Events              chan<- event.GenericEvent
+	RDSMetadataRequests chan<- RDSMetadataRefreshRequest
+	Namespace           string
+	WatchName           string
+	Tick                time.Duration
+	Log                 logr.Logger
+	Ownership           *OwnershipManager
 
 	inFlightMu              sync.Mutex
 	inFlight                map[string]struct{}

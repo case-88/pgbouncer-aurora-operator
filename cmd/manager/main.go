@@ -252,6 +252,7 @@ func main() {
 	}
 	dbFactory := postgres.SQLDBFactory{}
 	scheduleEvents := make(chan event.GenericEvent, 1024)
+	rdsMetadataRequests := make(chan controller.RDSMetadataRefreshRequest, 1024)
 	recorder := mgr.GetEventRecorder("pgbouncer-aurora-operator")
 	ownership := &controller.OwnershipManager{
 		Client:        mgr.GetClient(),
@@ -276,6 +277,7 @@ func main() {
 		WatchName:               watchTarget,
 		ReconcileMinInterval:    reconcileMinInterval,
 		ScheduleEvents:          scheduleEvents,
+		RDSMetadataRequests:     rdsMetadataRequests,
 		Ownership:               ownership,
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
@@ -283,16 +285,17 @@ func main() {
 		os.Exit(1)
 	}
 	if err := mgr.Add(&controller.Scheduler{
-		Client:    mgr.GetClient(),
-		APIReader: kubernetesAPIReader,
-		Discovery: reconciler.Discovery,
-		Monitor:   reconciler.Monitor,
-		Events:    scheduleEvents,
-		Namespace: watchNamespace,
-		WatchName: watchTarget,
-		Tick:      schedulerTick,
-		Log:       ctrl.Log.WithName("scheduler"),
-		Ownership: ownership,
+		Client:              mgr.GetClient(),
+		APIReader:           kubernetesAPIReader,
+		Discovery:           reconciler.Discovery,
+		Monitor:             reconciler.Monitor,
+		Events:              scheduleEvents,
+		RDSMetadataRequests: rdsMetadataRequests,
+		Namespace:           watchNamespace,
+		WatchName:           watchTarget,
+		Tick:                schedulerTick,
+		Log:                 ctrl.Log.WithName("scheduler"),
+		Ownership:           ownership,
 	}); err != nil {
 		ctrl.Log.Error(err, "unable to add scheduler")
 		os.Exit(1)
@@ -301,6 +304,7 @@ func main() {
 		if err := mgr.Add(&controller.RDSMetadataWorker{
 			Client:    mgr.GetClient(),
 			Refresher: metadataResolver,
+			Requests:  rdsMetadataRequests,
 			Namespace: watchNamespace,
 			WatchName: watchTarget,
 			Interval:  rdsMetadataRefreshInterval,
