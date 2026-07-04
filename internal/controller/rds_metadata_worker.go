@@ -13,6 +13,7 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	auroradiscovery "github.com/case-88/pgbouncer-aurora-operator/internal/discovery"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 )
 
 type RDSMetadataRefresher interface {
@@ -38,6 +39,98 @@ const defaultRDSMetadataCoalesceWindow = 3 * time.Second
 type RDSMetadataRefreshRequest struct {
 	ClusterName string
 	Reason      string
+}
+
+func requestRDSMetadataRefresh(requests chan<- RDSMetadataRefreshRequest, resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, previous []v1alpha1.InstanceTopologyStatus, log logr.Logger) {
+	if requests == nil || resource == nil || !discovery.Trusted {
+		return
+	}
+	clusterName := strings.TrimSpace(resource.Spec.Discovery.ClusterName)
+	if clusterName == "" {
+		return
+	}
+	reason := rdsMetadataRefreshReason(discovery.Instances, previous)
+	if reason == "" {
+		return
+	}
+	request := RDSMetadataRefreshRequest{ClusterName: clusterName, Reason: reason}
+	select {
+	case requests <- request:
+		log.V(1).Info("rds metadata refresh requested", "cluster", clusterName, "reason", reason)
+	default:
+		log.V(1).Info("rds metadata refresh request dropped: queue full", "cluster", clusterName, "reason", reason)
+	}
+}
+
+func rdsMetadataRefreshReason(instances []domain.InstanceObservation, previous []v1alpha1.InstanceTopologyStatus) string {
+	currentByName := make(map[string]domain.InstanceObservation, len(instances))
+	previousByName := make(map[string]v1alpha1.InstanceTopologyStatus, len(previous))
+	for _, instance := range instances {
+		if instance.Name != "" {
+			currentByName[instance.Name] = instance
+		}
+	}
+	for _, status := range previous {
+		if status.InstanceName != "" {
+			previousByName[status.InstanceName] = status
+		}
+	}
+	reasons := map[string]struct{}{}
+	if previousWriter, currentWriter := topologyWriter(previousByName), discoveryWriter(currentByName); previousWriter != "" && currentWriter != "" && previousWriter != currentWriter {
+		reasons["writer-change"] = struct{}{}
+	}
+	for name, instance := range currentByName {
+		status, hadPrevious := previousByName[name]
+		if instance.Role == domain.RoleReader && (!hadPrevious || status.Role != v1alpha1.RoleReader) {
+			reasons["reader-add"] = struct{}{}
+		}
+	}
+	for name, status := range previousByName {
+		if status.Role != v1alpha1.RoleReader {
+			continue
+		}
+		instance, stillPresent := currentByName[name]
+		if !stillPresent || instance.Role != domain.RoleReader {
+			reasons["reader-remove"] = struct{}{}
+		}
+	}
+	if len(reasons) == 0 {
+		return ""
+	}
+	out := make([]string, 0, len(reasons))
+	for reason := range reasons {
+		out = append(out, reason)
+	}
+	sort.Strings(out)
+	return strings.Join(out, ",")
+}
+
+func topologyWriter(previous map[string]v1alpha1.InstanceTopologyStatus) string {
+	writer := ""
+	for _, status := range previous {
+		if status.Role != v1alpha1.RoleWriter {
+			continue
+		}
+		if writer != "" {
+			return ""
+		}
+		writer = status.InstanceName
+	}
+	return writer
+}
+
+func discoveryWriter(current map[string]domain.InstanceObservation) string {
+	writer := ""
+	for _, instance := range current {
+		if instance.Role != domain.RoleWriter {
+			continue
+		}
+		if writer != "" {
+			return ""
+		}
+		writer = instance.Name
+	}
+	return writer
 }
 
 func (w *RDSMetadataWorker) Start(ctx context.Context) error {

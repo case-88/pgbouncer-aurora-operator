@@ -228,6 +228,7 @@ func (s *Scheduler) runDiscoveryJob(ctx context.Context, key types.NamespacedNam
 			"topologyHashBefore", resource.Status.TopologyHash,
 			"topologyHashAfter", hashObject(topologyStatus(discovery.Instances)),
 		)
+		requestRDSMetadataRefresh(s.RDSMetadataRequests, resource, discovery, resource.Status.LastKnownTopology.Instances, log)
 	}
 	log.V(1).Info("discovery completed",
 		"duration", time.Since(startedAt).String(),

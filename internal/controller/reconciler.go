@@ -182,6 +182,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			"topologyHashBefore", resource.Status.TopologyHash,
 			"topologyHashAfter", hashObject(topologyStatus(discovery.Instances)),
 		)
+		requestRDSMetadataRefresh(r.RDSMetadataRequests, resource, discovery, resource.Status.LastKnownTopology.Instances, log)
 	}
 	health := healthFromStatus(resource.Status.Instances)
 	monitorRan := false

@@ -7,11 +7,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	auroradiscovery "github.com/case-88/pgbouncer-aurora-operator/internal/discovery"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 )
 
 func TestRDSMetadataWorkerDedupeClustersAndHonorsWatchName(t *testing.T) {
@@ -78,6 +80,42 @@ func TestRDSMetadataWorkerCoalescesRequestedRefreshes(t *testing.T) {
 	want := []string{"pg-a", "pg-b", "pg-c"}
 	if !reflect.DeepEqual(refresher.clusters, want) {
 		t.Fatalf("requested clusters = %#v, want %#v", refresher.clusters, want)
+	}
+}
+
+func TestRDSMetadataRefreshReasonDetectsTopologyHints(t *testing.T) {
+	previous := []v1alpha1.InstanceTopologyStatus{
+		{InstanceName: "db-old", Role: v1alpha1.RoleWriter},
+		{InstanceName: "db-removed", Role: v1alpha1.RoleReader},
+		{InstanceName: "db-stable", Role: v1alpha1.RoleReader},
+	}
+	current := []domain.InstanceObservation{
+		{Name: "db-new", Role: domain.RoleWriter},
+		{Name: "db-added", Role: domain.RoleReader},
+		{Name: "db-stable", Role: domain.RoleReader},
+	}
+
+	got := rdsMetadataRefreshReason(current, previous)
+	if got != "reader-add,reader-remove,writer-change" {
+		t.Fatalf("refresh reason = %q", got)
+	}
+}
+
+func TestRequestRDSMetadataRefreshEnqueuesHint(t *testing.T) {
+	resource := metadataWorkerResource("sample", "pg-a")
+	requests := make(chan RDSMetadataRefreshRequest, 1)
+	previous := []v1alpha1.InstanceTopologyStatus{{InstanceName: "db-1", Role: v1alpha1.RoleReader}}
+	discovery := domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{Name: "db-2", Role: domain.RoleReader}}}
+
+	requestRDSMetadataRefresh(requests, resource, discovery, previous, logr.Discard())
+
+	select {
+	case request := <-requests:
+		if request.ClusterName != "pg-a" || request.Reason != "reader-add,reader-remove" {
+			t.Fatalf("request mismatch: %#v", request)
+		}
+	default:
+		t.Fatalf("metadata refresh request was not enqueued")
 	}
 }
 
