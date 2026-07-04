@@ -1392,7 +1392,7 @@ func TestScheduledReconcileAppliesConfirmedReaderFallback(t *testing.T) {
 	}
 	reader := append([]string(nil), updated.Status.LastAppliedMembership.Reader...)
 	sort.Strings(reader)
-	if len(reader) != 1 || reader[0] != "db-new" {
+	if len(reader) != 2 || reader[0] != "db-new" || reader[1] != "db-old" {
 		t.Fatalf("scheduled reconcile should introduce writer fallback for confirmed unhealthy reader: %#v", updated.Status.LastAppliedMembership.Reader)
 	}
 	if !updated.Status.ServiceSummary.Reader.FallbackFromWriter {
@@ -1404,6 +1404,96 @@ func TestScheduledReconcileAppliesConfirmedReaderFallback(t *testing.T) {
 	}
 	if writerPod.Labels[render.LabelReader] != "true" {
 		t.Fatalf("writer pod should carry member-reader fallback label: %#v", writerPod.Labels)
+	}
+	if writerPod.Labels[render.LabelTraffic] != render.TrafficTrueValue {
+		t.Fatalf("writer fallback pod should be eligible for traffic: %#v", writerPod.Labels)
+	}
+	readerPod := &corev1.Pod{}
+	if err := client.Get(ctx, types.NamespacedName{Name: "pod-db-old", Namespace: resource.Namespace}, readerPod); err != nil {
+		t.Fatalf("get unhealthy reader pod failed: %v", err)
+	}
+	if readerPod.Labels[render.LabelReader] != "true" {
+		t.Fatalf("unhealthy reader should keep role membership label: %#v", readerPod.Labels)
+	}
+	if readerPod.Labels[render.LabelTraffic] != render.TrafficFalseValue {
+		t.Fatalf("confirmed unhealthy reader should be excluded by traffic label: %#v", readerPod.Labels)
+	}
+}
+
+func TestReconcileExcludesConfirmedUnhealthyReaderByTrafficLabel(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	resource := sampleResource()
+	resource.Spec.Monitor.FailureThreshold = 1
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName:  "db-writer",
+		Endpoint:      "db-writer.example",
+		Port:          5432,
+		Role:          v1alpha1.RoleWriter,
+		Healthy:       true,
+		ReadyReplicas: 1,
+	}, {
+		InstanceName:  "db-reader",
+		Endpoint:      "db-reader.example",
+		Port:          5432,
+		Role:          v1alpha1.RoleReader,
+		Healthy:       true,
+		ReadyReplicas: 1,
+	}}
+	writerPod := readyManagedPod(resource, "pod-db-writer", "db-writer")
+	writerPod.Labels[render.LabelWriter] = "true"
+	readerPod := readyManagedPod(resource, "pod-db-reader", "db-reader")
+	readerPod.Labels[render.LabelReader] = "true"
+	client := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(resource, writerPod, readerPod).
+		Build()
+	reconciler := &PgBouncerAuroraReconciler{
+		Client: client,
+		Scheme: scheme,
+		Discovery: fakeDiscovery{result: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{
+			{Name: "db-writer", Endpoint: "db-writer.example", Port: 5432, Role: domain.RoleWriter},
+			{Name: "db-reader", Endpoint: "db-reader.example", Port: 5432, Role: domain.RoleReader},
+		}}},
+		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{
+			"db-writer": {Healthy: true, ReadyReplicas: 1},
+			"db-reader": {Healthy: false, ReadyReplicas: 1, Reason: "direct db probe failed"},
+		}},
+	}
+
+	_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}})
+	if err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+	updated := &v1alpha1.PgBouncerAurora{}
+	if err := client.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
+		t.Fatalf("get status failed: %v", err)
+	}
+	reader := append([]string(nil), updated.Status.LastAppliedMembership.Reader...)
+	sort.Strings(reader)
+	if len(reader) != 2 || reader[0] != "db-reader" || reader[1] != "db-writer" {
+		t.Fatalf("reader role membership should retain reader and add writer fallback: %#v", updated.Status.LastAppliedMembership.Reader)
+	}
+	if !updated.Status.ServiceSummary.Reader.FallbackFromWriter || updated.Status.ServiceSummary.Reader.Members != 1 {
+		t.Fatalf("reader service summary should count only traffic-eligible fallback: %#v", updated.Status.ServiceSummary.Reader)
+	}
+	updatedReaderPod := &corev1.Pod{}
+	if err := client.Get(ctx, types.NamespacedName{Name: "pod-db-reader", Namespace: resource.Namespace}, updatedReaderPod); err != nil {
+		t.Fatalf("get reader pod failed: %v", err)
+	}
+	if updatedReaderPod.Labels[render.LabelReader] != "true" {
+		t.Fatalf("unhealthy reader should keep member-reader label: %#v", updatedReaderPod.Labels)
+	}
+	if updatedReaderPod.Labels[render.LabelTraffic] != render.TrafficFalseValue {
+		t.Fatalf("unhealthy reader should be excluded by traffic=false: %#v", updatedReaderPod.Labels)
+	}
+	updatedWriterPod := &corev1.Pod{}
+	if err := client.Get(ctx, types.NamespacedName{Name: "pod-db-writer", Namespace: resource.Namespace}, updatedWriterPod); err != nil {
+		t.Fatalf("get writer pod failed: %v", err)
+	}
+	if updatedWriterPod.Labels[render.LabelReader] != "true" || updatedWriterPod.Labels[render.LabelTraffic] != render.TrafficTrueValue {
+		t.Fatalf("writer fallback should be traffic eligible: %#v", updatedWriterPod.Labels)
 	}
 }
 
@@ -2952,8 +3042,8 @@ func TestReconcileDropsExpiredMissingWriterMembership(t *testing.T) {
 	if err := client.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
 		t.Fatalf("get status failed: %v", err)
 	}
-	if len(updated.Status.LastAppliedMembership.Writer) != 0 {
-		t.Fatalf("expired missing writer should be dropped from status: %#v", updated.Status.LastAppliedMembership.Writer)
+	if len(updated.Status.LastAppliedMembership.Writer) != 1 || updated.Status.LastAppliedMembership.Writer[0] != "db-new" {
+		t.Fatalf("expired missing writer should be replaced by discovered writer: %#v", updated.Status.LastAppliedMembership.Writer)
 	}
 	updatedPod := &corev1.Pod{}
 	if err := client.Get(ctx, types.NamespacedName{Name: "old-pod", Namespace: resource.Namespace}, updatedPod); err != nil {
@@ -2962,9 +3052,12 @@ func TestReconcileDropsExpiredMissingWriterMembership(t *testing.T) {
 	if updatedPod.Labels[render.LabelWriter] != "" {
 		t.Fatalf("expired missing writer label should be removed: %#v", updatedPod.Labels)
 	}
+	if updatedPod.Labels[render.LabelTraffic] != render.TrafficNoneValue {
+		t.Fatalf("expired missing writer should be detached from traffic: %#v", updatedPod.Labels)
+	}
 }
 
-func TestReconcileRemovesObservedUnhealthyWriterMembershipAfterFailureThreshold(t *testing.T) {
+func TestReconcileKeepsObservedUnhealthyWriterMembershipAfterFailureThreshold(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)
 	resource := sampleResource()
@@ -3006,18 +3099,21 @@ func TestReconcileRemovesObservedUnhealthyWriterMembershipAfterFailureThreshold(
 	if err := client.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
 		t.Fatalf("get status failed: %v", err)
 	}
-	if len(updated.Status.LastAppliedMembership.Writer) != 0 {
-		t.Fatalf("observed unhealthy writer should be dropped from status: %#v", updated.Status.LastAppliedMembership.Writer)
+	if len(updated.Status.LastAppliedMembership.Writer) != 1 || updated.Status.LastAppliedMembership.Writer[0] != "db-1" {
+		t.Fatalf("observed unhealthy writer should stay in writer membership: %#v", updated.Status.LastAppliedMembership.Writer)
 	}
-	if updated.Status.ServiceSummary.Writer.Members != 0 {
-		t.Fatalf("writer service summary members should be zero: %#v", updated.Status.ServiceSummary.Writer)
+	if updated.Status.ServiceSummary.Writer.Members != 1 {
+		t.Fatalf("writer service summary members should stay one: %#v", updated.Status.ServiceSummary.Writer)
 	}
 	updatedPod := &corev1.Pod{}
 	if err := client.Get(ctx, types.NamespacedName{Name: "old-pod", Namespace: resource.Namespace}, updatedPod); err != nil {
 		t.Fatal(err)
 	}
-	if updatedPod.Labels[render.LabelWriter] != "" {
-		t.Fatalf("observed unhealthy writer label should be removed: %#v", updatedPod.Labels)
+	if updatedPod.Labels[render.LabelWriter] != "true" {
+		t.Fatalf("observed unhealthy writer label should stay: %#v", updatedPod.Labels)
+	}
+	if updatedPod.Labels[render.LabelTraffic] != render.TrafficTrueValue {
+		t.Fatalf("observed unhealthy writer should remain traffic eligible: %#v", updatedPod.Labels)
 	}
 }
 

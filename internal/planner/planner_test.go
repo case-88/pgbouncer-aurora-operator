@@ -189,7 +189,7 @@ func TestPlanDisabledWriterDoesNotSilentlyFallback(t *testing.T) {
 	}
 }
 
-func TestPlanAddsReaderRoleMembershipWithoutHealthButNotWriter(t *testing.T) {
+func TestPlanAddsRoleMembershipWithoutHealth(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.RecoveryThreshold = 1
 
@@ -202,18 +202,18 @@ func TestPlanAddsReaderRoleMembershipWithoutHealthButNotWriter(t *testing.T) {
 		},
 	})
 
-	if len(out.Membership.Writer) != 0 {
-		t.Fatalf("unknown writer health must not become writer membership: %#v", out.Membership.Writer)
+	if !sameMembers(out.Membership.Writer, []string{"db-1"}) {
+		t.Fatalf("unknown writer health should still become writer role membership: %#v", out.Membership.Writer)
 	}
-	if len(out.Membership.Reader) != 0 {
-		t.Fatalf("unknown reader health must not become reader traffic membership: %#v", out.Membership.Reader)
+	if !sameMembers(out.Membership.Reader, []string{"db-1", "db-2"}) {
+		t.Fatalf("unknown reader health should keep reader role membership and add writer fallback: %#v", out.Membership.Reader)
 	}
 	if out.Instances[0].Healthy || out.Instances[1].Healthy {
 		t.Fatalf("unknown health must be unhealthy by default: %#v", out.Instances)
 	}
 }
 
-func TestPlanDropsStalePreviousWriterWhenNoHealthyWriter(t *testing.T) {
+func TestPlanUsesDiscoveredWriterEvenWhenUnhealthy(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.FailureThreshold = 1
 	resource.Status.LastAppliedMembership.Writer = []string{"old-writer"}
@@ -225,12 +225,12 @@ func TestPlanDropsStalePreviousWriterWhenNoHealthyWriter(t *testing.T) {
 		Health:           map[string]domain.HealthStatus{"new-writer": {Healthy: false, Reason: "pod not ready"}},
 	})
 
-	if len(out.Membership.Writer) != 0 {
-		t.Fatalf("stale writer without missing status should not be preserved: %#v", out.Membership.Writer)
+	if !sameMembers(out.Membership.Writer, []string{"new-writer"}) {
+		t.Fatalf("discovered writer should own writer membership independent of monitor health: %#v", out.Membership.Writer)
 	}
 }
 
-func TestPlanDropsObservedUnhealthyPreviousWriterAfterFailureThreshold(t *testing.T) {
+func TestPlanKeepsObservedUnhealthyWriterMembershipAfterFailureThreshold(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.FailureThreshold = 1
 	resource.Status.LastAppliedMembership.Writer = []string{"db-1"}
@@ -249,8 +249,8 @@ func TestPlanDropsObservedUnhealthyPreviousWriterAfterFailureThreshold(t *testin
 	if out.Instances[0].Healthy {
 		t.Fatalf("writer instance should be unhealthy after failure threshold: %#v", out.Instances[0])
 	}
-	if len(out.Membership.Writer) != 0 {
-		t.Fatalf("observed unhealthy writer should be removed from membership: %#v", out.Membership.Writer)
+	if !sameMembers(out.Membership.Writer, []string{"db-1"}) {
+		t.Fatalf("observed unhealthy writer should remain writer membership: %#v", out.Membership.Writer)
 	}
 }
 
@@ -270,8 +270,8 @@ func TestPlanPreservesMissingWriterBeforeRemoveThreshold(t *testing.T) {
 		}},
 	})
 
-	if len(out.Membership.Writer) != 1 || out.Membership.Writer[0] != "db-old" {
-		t.Fatalf("missing writer should be preserved before threshold: %#v", out.Membership.Writer)
+	if !sameMembers(out.Membership.Writer, []string{"db-new"}) {
+		t.Fatalf("discovered writer should replace missing writer before threshold: %#v", out.Membership.Writer)
 	}
 }
 
@@ -291,8 +291,8 @@ func TestPlanDropsMissingWriterAtRemoveThreshold(t *testing.T) {
 		}},
 	})
 
-	if len(out.Membership.Writer) != 0 {
-		t.Fatalf("missing writer should be dropped at threshold: %#v", out.Membership.Writer)
+	if !sameMembers(out.Membership.Writer, []string{"db-new"}) {
+		t.Fatalf("missing writer should be dropped at threshold while discovered writer remains: %#v", out.Membership.Writer)
 	}
 }
 
@@ -399,8 +399,8 @@ func TestPlanDropsObservedUnhealthyPreviousReaderAfterFailureThreshold(t *testin
 	if out.Instances[0].Healthy {
 		t.Fatalf("reader instance should be unhealthy after failure threshold: %#v", out.Instances[0])
 	}
-	if len(out.Membership.Reader) != 0 {
-		t.Fatalf("observed unhealthy reader should leave reader traffic membership: %#v", out.Membership.Reader)
+	if !sameMembers(out.Membership.Reader, []string{"db-2"}) {
+		t.Fatalf("observed unhealthy reader should keep reader role membership: %#v", out.Membership.Reader)
 	}
 }
 
@@ -654,8 +654,8 @@ func TestPlanCachedHealthIntroducesFallbackForConfirmedUnhealthyReader(t *testin
 		},
 	})
 
-	if !sameMembers(out.Membership.Reader, []string{"db-writer"}) {
-		t.Fatalf("cached health should introduce writer fallback for confirmed unhealthy reader: %#v", out.Membership.Reader)
+	if !sameMembers(out.Membership.Reader, []string{"db-reader", "db-writer"}) {
+		t.Fatalf("cached health should keep reader membership and introduce writer fallback: %#v", out.Membership.Reader)
 	}
 }
 
@@ -712,8 +712,8 @@ func TestPlanCachedHealthDoesNotIntroduceFallbackForUnprobedReader(t *testing.T)
 		},
 	})
 
-	if len(out.Membership.Reader) != 0 {
-		t.Fatalf("cached health should not introduce fallback or reader membership for never-probed reader: %#v", out.Membership.Reader)
+	if !sameMembers(out.Membership.Reader, []string{"db-new-reader"}) {
+		t.Fatalf("cached health should keep new reader role membership without fallback: %#v", out.Membership.Reader)
 	}
 }
 
@@ -744,11 +744,14 @@ func TestPlanPreservesOldWriterReaderMembershipDuringWriterTransition(t *testing
 		},
 	})
 
-	if len(out.Membership.Writer) != 0 {
-		t.Fatalf("planner should leave unhealthy new writer promotion to reconciler fast path: %#v", out.Membership.Writer)
+	if !sameMembers(out.Membership.Writer, []string{"db-new"}) {
+		t.Fatalf("new writer should enter writer membership independent of monitor health: %#v", out.Membership.Writer)
 	}
-	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
+	if !sameMembers(out.Membership.Reader, []string{"db-new", "db-old"}) {
 		t.Fatalf("old writer should stay in reader membership during writer transition: %#v", out.Membership.Reader)
+	}
+	if !sameMembers(out.TrafficForceTrue, []string{"db-old"}) {
+		t.Fatalf("old writer reader transition should force traffic true: %#v", out.TrafficForceTrue)
 	}
 	oldReader := instancePlanByName(out.Instances, "db-old")
 	if oldReader == nil || oldReader.Healthy {
@@ -756,7 +759,7 @@ func TestPlanPreservesOldWriterReaderMembershipDuringWriterTransition(t *testing
 	}
 }
 
-func TestPlanFallbacksWhenUnhealthyReaderIsDropped(t *testing.T) {
+func TestPlanPreservesUnhealthyReaderMembershipAndAddsFallback(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.FailureThreshold = 1
 	resource.Status.LastAppliedMembership.Writer = []string{"db-writer"}
@@ -787,8 +790,8 @@ func TestPlanFallbacksWhenUnhealthyReaderIsDropped(t *testing.T) {
 	if !sameMembers(out.Membership.Writer, []string{"db-writer"}) {
 		t.Fatalf("writer should stay unchanged: %#v", out.Membership.Writer)
 	}
-	if !sameMembers(out.Membership.Reader, []string{"db-writer"}) {
-		t.Fatalf("unhealthy non-transition reader should be replaced by writer fallback: %#v", out.Membership.Reader)
+	if !sameMembers(out.Membership.Reader, []string{"db-reader", "db-writer"}) {
+		t.Fatalf("unhealthy reader should keep role membership while writer fallback is added: %#v", out.Membership.Reader)
 	}
 }
 
@@ -960,8 +963,8 @@ func TestPlanDoesNotCarryHealthAcrossPhysicalReplacement(t *testing.T) {
 	if out.Instances[0].Healthy || out.Instances[0].ConsecutiveSuccesses != 0 || out.Instances[0].Reason != "monitor unknown" {
 		t.Fatalf("replacement must not inherit cached health: %#v", out.Instances[0])
 	}
-	if len(out.Membership.Writer) != 0 {
-		t.Fatalf("replacement should wait for fresh monitor result: %#v", out.Membership.Writer)
+	if !sameMembers(out.Membership.Writer, []string{"db-1"}) {
+		t.Fatalf("replacement should still keep writer role membership: %#v", out.Membership.Writer)
 	}
 }
 
@@ -983,8 +986,8 @@ func TestPlanWaitsForRecoveryThreshold(t *testing.T) {
 	if out.Instances[0].Healthy || out.Instances[0].ConsecutiveSuccesses != 1 {
 		t.Fatalf("first recovery observation should stay unhealthy: %#v", out.Instances[0])
 	}
-	if len(out.Membership.Writer) != 0 {
-		t.Fatalf("membership should wait for recovery threshold: %#v", out.Membership.Writer)
+	if !sameMembers(out.Membership.Writer, []string{"db-1"}) {
+		t.Fatalf("writer role membership should not wait for recovery threshold: %#v", out.Membership.Writer)
 	}
 }
 

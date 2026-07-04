@@ -293,11 +293,12 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			log.Error(err, "apply desired failed")
 			return ctrl.Result{}, err
 		}
-		if err := r.patchMissingPreviousWriterTemplates(ctx, resource, plan, missingInstances); err != nil {
+		applyMissingInstances := cloneMissingInstances(missingInstances)
+		if err := r.patchMissingPreviousWriterTemplates(ctx, resource, plan, applyMissingInstances); err != nil {
 			log.Error(err, "patch missing previous writer templates failed")
 			return ctrl.Result{}, err
 		}
-		if err := r.detachRetainedInstanceTemplates(ctx, resource, plan, missingInstances); err != nil {
+		if err := r.detachRetainedInstanceTemplates(ctx, resource, plan, applyMissingInstances); err != nil {
 			log.Error(err, "detach retained instance templates failed")
 			return ctrl.Result{}, err
 		}
@@ -313,7 +314,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			}
 			return ctrl.Result{}, err
 		}
-		if err := r.patchPodMembership(ctx, resource, plan, missingInstances); err != nil {
+		if err := r.patchPodMembership(ctx, resource, plan, applyMissingInstances); err != nil {
 			log.Error(err, "patch pod membership failed")
 			return ctrl.Result{}, err
 		}
@@ -1080,6 +1081,7 @@ func (r *PgBouncerAuroraReconciler) podMembershipLabelDrifted(ctx context.Contex
 	writer := stringSet(plan.Membership.Writer)
 	reader := stringSet(plan.Membership.Reader)
 	roles := instanceRoleSet(activePlanInstances(plan.Instances))
+	traffic := trafficIntentSet(plan)
 	detached := trafficDetachedInstances(resource, plan, missingInstances)
 	for i := range pods.Items {
 		pod := &pods.Items[i]
@@ -1087,7 +1089,7 @@ func (r *PgBouncerAuroraReconciler) podMembershipLabelDrifted(ctx context.Contex
 		if instanceName == "" {
 			continue
 		}
-		intent := desiredPodMembershipIntent(pod.Labels, instanceName, writer, reader, roles, detached)
+		intent := desiredPodMembershipIntent(pod.Labels, instanceName, writer, reader, roles, traffic, detached)
 		if !membershipLabelsExact(pod.Labels, intent) {
 			return true, nil
 		}
@@ -1941,10 +1943,11 @@ func (r *PgBouncerAuroraReconciler) patchPodMembership(ctx context.Context, reso
 	writer := stringSet(plan.Membership.Writer)
 	reader := stringSet(plan.Membership.Reader)
 	roles := instanceRoleSet(activePlanInstances(plan.Instances))
+	traffic := trafficIntentSet(plan)
 	detached := trafficDetachedInstances(resource, plan, missingInstances)
 	livePods := make([]corev1.Pod, 0, len(pods.Items))
 	for i := range pods.Items {
-		updated, err := r.patchPodMembershipAdditions(ctx, &pods.Items[i], writer, reader, roles, detached)
+		updated, err := r.patchPodMembershipAdditions(ctx, &pods.Items[i], writer, reader, roles, traffic, detached)
 		if err != nil {
 			return err
 		}
@@ -1953,7 +1956,7 @@ func (r *PgBouncerAuroraReconciler) patchPodMembership(ctx context.Context, reso
 		}
 	}
 	for i := range livePods {
-		if err := r.patchPodMembershipExact(ctx, &livePods[i], writer, reader, roles, detached); err != nil {
+		if err := r.patchPodMembershipExact(ctx, &livePods[i], writer, reader, roles, traffic, detached); err != nil {
 			return err
 		}
 	}
@@ -1966,6 +1969,7 @@ func (r *PgBouncerAuroraReconciler) patchPodMembershipAdditions(
 	writer map[string]bool,
 	reader map[string]bool,
 	roles map[string]v1alpha1.Role,
+	traffic map[string]string,
 	detached map[string]bool,
 ) (*corev1.Pod, error) {
 	var updated *corev1.Pod
@@ -1980,7 +1984,7 @@ func (r *PgBouncerAuroraReconciler) patchPodMembershipAdditions(
 			return err
 		}
 		instanceName := current.Labels[render.LabelInstance]
-		intent := desiredPodMembershipIntent(current.Labels, instanceName, writer, reader, roles, detached)
+		intent := desiredPodMembershipIntent(current.Labels, instanceName, writer, reader, roles, traffic, detached)
 		if (!intent.Writer || current.Labels[render.LabelWriter] == "true") &&
 			(!intent.Reader || current.Labels[render.LabelReader] == "true") &&
 			(intent.Role == "" || current.Labels[render.LabelRole] == string(intent.Role)) &&
@@ -2020,6 +2024,7 @@ func (r *PgBouncerAuroraReconciler) patchPodMembershipExact(
 	writer map[string]bool,
 	reader map[string]bool,
 	roles map[string]v1alpha1.Role,
+	traffic map[string]string,
 	detached map[string]bool,
 ) error {
 	key := types.NamespacedName{Name: pod.Name, Namespace: pod.Namespace}
@@ -2029,7 +2034,7 @@ func (r *PgBouncerAuroraReconciler) patchPodMembershipExact(
 			return client.IgnoreNotFound(err)
 		}
 		instanceName := current.Labels[render.LabelInstance]
-		intent := desiredPodMembershipIntent(current.Labels, instanceName, writer, reader, roles, detached)
+		intent := desiredPodMembershipIntent(current.Labels, instanceName, writer, reader, roles, traffic, detached)
 		if membershipLabelsExact(current.Labels, intent) {
 			return nil
 		}
@@ -2056,7 +2061,7 @@ type podMembershipIntent struct {
 	Traffic string
 }
 
-func desiredPodMembershipIntent(labels map[string]string, instanceName string, writer map[string]bool, reader map[string]bool, roles map[string]v1alpha1.Role, detached map[string]bool) podMembershipIntent {
+func desiredPodMembershipIntent(labels map[string]string, instanceName string, writer map[string]bool, reader map[string]bool, roles map[string]v1alpha1.Role, traffic map[string]string, detached map[string]bool) podMembershipIntent {
 	intent := podMembershipIntent{
 		Writer: writer[instanceName],
 		Reader: reader[instanceName],
@@ -2064,6 +2069,9 @@ func desiredPodMembershipIntent(labels map[string]string, instanceName string, w
 	}
 	if instanceName != "" {
 		intent.Traffic = render.TrafficTrueValue
+	}
+	if value := traffic[instanceName]; value != "" {
+		intent.Traffic = value
 	}
 	currentRole := v1alpha1.Role(labels[render.LabelRole])
 	if detached[instanceName] {
@@ -2135,6 +2143,27 @@ func instanceRoleSet(instances []domain.InstancePlan) map[string]v1alpha1.Role {
 	for _, instance := range instances {
 		if instance.Name != "" {
 			out[instance.Name] = instance.Role
+		}
+	}
+	return out
+}
+
+func trafficIntentSet(plan planner.Output) map[string]string {
+	out := make(map[string]string, len(plan.Instances))
+	forceTrue := stringSet(plan.TrafficForceTrue)
+	for _, instance := range activePlanInstances(plan.Instances) {
+		if instance.Name == "" {
+			continue
+		}
+		switch instance.Role {
+		case v1alpha1.RoleWriter:
+			out[instance.Name] = render.TrafficTrueValue
+		case v1alpha1.RoleReader:
+			if forceTrue[instance.Name] || (instance.Healthy && instance.ReadyReplicas > 0) {
+				out[instance.Name] = render.TrafficTrueValue
+			} else {
+				out[instance.Name] = render.TrafficFalseValue
+			}
 		}
 	}
 	return out
@@ -2439,17 +2468,17 @@ func instanceStatus(instances []domain.InstancePlan) []v1alpha1.InstanceStatus {
 
 func serviceSummaryStatus(resource *v1alpha1.PgBouncerAurora, plan planner.Output) v1alpha1.ServiceSummaryStatus {
 	activeInstances := activePlanInstances(plan.Instances)
+	traffic := trafficIntentSet(plan)
 	return v1alpha1.ServiceSummaryStatus{
-		Writer: roleServiceSummary(resource, activeInstances, plan.Membership.Writer, v1alpha1.RoleWriter),
-		Reader: roleServiceSummary(resource, activeInstances, plan.Membership.Reader, v1alpha1.RoleReader),
+		Writer: roleServiceSummary(resource, activeInstances, plan.Membership.Writer, traffic, v1alpha1.RoleWriter),
+		Reader: roleServiceSummary(resource, activeInstances, plan.Membership.Reader, traffic, v1alpha1.RoleReader),
 	}
 }
 
-func roleServiceSummary(resource *v1alpha1.PgBouncerAurora, instances []domain.InstancePlan, members []string, role v1alpha1.Role) v1alpha1.RoleServiceSummaryStatus {
+func roleServiceSummary(resource *v1alpha1.PgBouncerAurora, instances []domain.InstancePlan, members []string, traffic map[string]string, role v1alpha1.Role) v1alpha1.RoleServiceSummaryStatus {
 	summary := v1alpha1.RoleServiceSummaryStatus{
 		ServiceName: serviceNameForRole(resource, role),
 		DesiredRole: role,
-		Members:     int32(len(members)),
 	}
 	byName := make(map[string]domain.InstancePlan, len(instances))
 	countedCandidates := make(map[string]struct{}, len(instances))
@@ -2467,6 +2496,10 @@ func roleServiceSummary(resource *v1alpha1.PgBouncerAurora, instances []domain.I
 		}
 	}
 	for _, member := range members {
+		if !trafficEligibleForService(traffic[member]) {
+			continue
+		}
+		summary.Members++
 		instance, ok := byName[member]
 		if !ok {
 			continue
@@ -2489,6 +2522,10 @@ func roleServiceSummary(resource *v1alpha1.PgBouncerAurora, instances []domain.I
 		}
 	}
 	return summary
+}
+
+func trafficEligibleForService(value string) bool {
+	return value == "" || value == render.TrafficTrueValue
 }
 
 func serviceNameForRole(resource *v1alpha1.PgBouncerAurora, role v1alpha1.Role) string {

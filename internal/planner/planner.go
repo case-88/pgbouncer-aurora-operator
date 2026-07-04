@@ -20,10 +20,11 @@ type Input struct {
 }
 
 type Output struct {
-	Instances  []domain.InstancePlan
-	Membership domain.ServiceMembership
-	Frozen     bool
-	Reasons    []string
+	Instances        []domain.InstancePlan
+	Membership       domain.ServiceMembership
+	TrafficForceTrue []string
+	Frozen           bool
+	Reasons          []string
 
 	ReaderFallbackSuppressed       bool
 	ReaderFallbackSuppressedReason string
@@ -97,13 +98,9 @@ func Plan(input Input) Output {
 		out.Instances = append(out.Instances, plan)
 		switch observed.Role {
 		case domain.RoleWriter:
-			if plan.Healthy {
-				out.Membership.Writer = append(out.Membership.Writer, observed.Name)
-			}
+			out.Membership.Writer = append(out.Membership.Writer, observed.Name)
 		case domain.RoleReader:
-			if plan.Healthy {
-				out.Membership.Reader = append(out.Membership.Reader, observed.Name)
-			}
+			out.Membership.Reader = append(out.Membership.Reader, observed.Name)
 		}
 	}
 
@@ -276,18 +273,26 @@ func preserveWriterTransitionReaderMembership(resource *v1alpha1.PgBouncerAurora
 	}
 	reader := stringSet(out.Membership.Reader)
 	changed := false
+	forced := false
 	for _, instance := range out.Instances {
-		if instance.Disabled || instance.Role != domain.RoleReader || !transitionWriters[instance.Name] || reader[instance.Name] {
+		if instance.Disabled || instance.Role != domain.RoleReader || !transitionWriters[instance.Name] {
 			continue
 		}
-		out.Membership.Reader = append(out.Membership.Reader, instance.Name)
-		reader[instance.Name] = true
-		changed = true
+		if !containsString(out.TrafficForceTrue, instance.Name) {
+			out.TrafficForceTrue = append(out.TrafficForceTrue, instance.Name)
+			forced = true
+		}
+		if !reader[instance.Name] {
+			out.Membership.Reader = append(out.Membership.Reader, instance.Name)
+			reader[instance.Name] = true
+			changed = true
+		}
 	}
-	if !changed {
+	if !changed && !forced {
 		return
 	}
 	sort.Strings(out.Membership.Reader)
+	sort.Strings(out.TrafficForceTrue)
 	out.Reasons = append(out.Reasons, "reader membership preserved for writer transition")
 }
 

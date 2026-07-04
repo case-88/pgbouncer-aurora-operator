@@ -41,6 +41,7 @@ const (
 	AnnotationDbiResourceID = LabelDbiResourceID
 	ManagedByValue          = "pgbouncer-aurora-operator"
 	TrafficTrueValue        = "true"
+	TrafficFalseValue       = "false"
 	TrafficNoneValue        = "none"
 	AppNameValue            = "pgbouncer-aurora"
 	AppComponentValue       = "pgbouncer"
