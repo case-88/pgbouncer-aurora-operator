@@ -186,6 +186,8 @@ type FailoverWindowStatus struct {
 	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
 }
 
+const MissingInstanceReasonRDSDeleting = "rds-deleting"
+
 type MissingInstanceStatus struct {
 	InstanceName     string       `json:"instanceName,omitempty"`
 	Endpoint         string       `json:"endpoint,omitempty"`
@@ -193,6 +195,7 @@ type MissingInstanceStatus struct {
 	Role             Role         `json:"role,omitempty"`
 	AvailabilityZone string       `json:"availabilityZone,omitempty"`
 	DbiResourceId    string       `json:"dbiResourceId,omitempty"`
+	Reason           string       `json:"reason,omitempty"`
 	MissingCount     int32        `json:"missingCount,omitempty"`
 	FirstMissingTime *metav1.Time `json:"firstMissingTime,omitempty"`
 	LastMissingTime  *metav1.Time `json:"lastMissingTime,omitempty"`

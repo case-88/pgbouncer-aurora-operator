@@ -100,9 +100,9 @@ func Plan(input Input) Output {
 			plan = applyMonitorThresholds(input.Resource, plan, previousStatus, hadPrevious)
 		}
 		out.Instances = append(out.Instances, plan)
-		if rdsMetadataTrafficNone(input, observed) {
+		if readerTrafficSuppressed(input, observed) {
 			out.TrafficForceNone = append(out.TrafficForceNone, observed.Name)
-			out.Reasons = append(out.Reasons, "reader traffic disabled by fresh rds metadata")
+			out.Reasons = append(out.Reasons, "reader traffic disabled by lifecycle")
 			continue
 		}
 		switch observed.Role {
@@ -131,15 +131,17 @@ func Plan(input Input) Output {
 	return out
 }
 
-func rdsMetadataTrafficNone(input Input, observed domain.InstanceObservation) bool {
-	if !input.RDSMetadataFresh || observed.Name == "" || observed.Role != domain.RoleReader {
+func readerTrafficSuppressed(input Input, observed domain.InstanceObservation) bool {
+	if observed.Name == "" || observed.Role != domain.RoleReader {
 		return false
 	}
-	status, found := rdsMetadataStatus(input.RDSMetadata, observed.Name)
-	if !found {
-		return false
+	if input.RDSMetadataFresh {
+		status, found := rdsMetadataStatus(input.RDSMetadata, observed.Name)
+		if found && strings.EqualFold(strings.TrimSpace(status), "deleting") {
+			return true
+		}
 	}
-	return strings.EqualFold(strings.TrimSpace(status), "deleting")
+	return missingInstanceReason(input.MissingInstances, observed.Name) == v1alpha1.MissingInstanceReasonRDSDeleting
 }
 
 func rdsMetadataStatus(items []domain.RDSMetadataObservation, instanceName string) (string, bool) {
@@ -352,6 +354,10 @@ func stabilizeReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, 
 				out.Reasons = append(out.Reasons, "reader fallback to writer: cached confirmed unhealthy reader")
 			}
 		}
+		if !out.ReaderFallbackSuppressed && len(out.Membership.Reader) == 0 && len(out.Membership.Writer) > 0 && hasTrafficSuppressedReader(out) {
+			out.Membership.Reader = mergeMembership(out.Membership.Reader, out.Membership.Writer)
+			out.Reasons = append(out.Reasons, "reader fallback to writer: traffic-suppressed reader")
+		}
 	} else if confirmedReaderFallbackRequired(out) {
 		if out.ReaderFallbackSuppressed {
 			out.Reasons = append(out.Reasons, "reader fallback suppressed: "+out.ReaderFallbackSuppressedReason)
@@ -392,8 +398,12 @@ func stabilizeReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, 
 // computed reader membership, the later empty-reader fallback block still keeps
 // the Reader Service from going empty.
 func cachedConfirmedReaderAvailable(out *Output) bool {
+	forceNone := stringSet(out.TrafficForceNone)
 	for _, instance := range out.Instances {
 		if instance.Disabled || instance.Role != domain.RoleReader || !instance.Healthy || instance.ReadyReplicas == 0 {
+			continue
+		}
+		if forceNone[instance.Name] {
 			continue
 		}
 		if instance.ConsecutiveFailures > 0 {
@@ -414,9 +424,13 @@ func cachedConfirmedReaderAvailable(out *Output) bool {
 // confirmed-reader fallback because fresh plans only update status.
 func cachedConfirmedReaderFallbackRequired(resource *v1alpha1.PgBouncerAurora, out *Output) bool {
 	failureThreshold := defaultInt32(resource.Spec.Monitor.FailureThreshold, 3)
+	forceNone := stringSet(out.TrafficForceNone)
 	confirmed := false
 	for _, instance := range out.Instances {
 		if instance.Disabled || instance.Role != domain.RoleReader {
+			continue
+		}
+		if forceNone[instance.Name] {
 			continue
 		}
 		if instance.Healthy {
@@ -432,8 +446,12 @@ func cachedConfirmedReaderFallbackRequired(resource *v1alpha1.PgBouncerAurora, o
 func confirmedReaderFallbackRequired(out *Output) bool {
 	hasReaderMembership := len(out.Membership.Reader) > 0
 	observedReaderProbe := false
+	forceNone := stringSet(out.TrafficForceNone)
 	for _, instance := range out.Instances {
 		if instance.Disabled || instance.Role != domain.RoleReader || !instance.ProbeObserved {
+			continue
+		}
+		if forceNone[instance.Name] {
 			continue
 		}
 		observedReaderProbe = true
@@ -453,11 +471,15 @@ func applyReaderRecoveryFastPath(resource *v1alpha1.PgBouncerAurora, out *Output
 		return
 	}
 	writerSet := stringSet(out.Membership.Writer)
+	forceNone := stringSet(out.TrafficForceNone)
 	reader := removeMembership(out.Membership.Reader, writerSet)
 	changed := false
 	for i := range out.Instances {
 		instance := &out.Instances[i]
 		if instance.Disabled || instance.Role != domain.RoleReader || !instance.ProbeObserved || !instance.RawHealthy || instance.ReadyReplicas == 0 {
+			continue
+		}
+		if forceNone[instance.Name] {
 			continue
 		}
 		if !containsString(reader, instance.Name) {
@@ -477,6 +499,28 @@ func applyReaderRecoveryFastPath(resource *v1alpha1.PgBouncerAurora, out *Output
 	sort.Strings(reader)
 	out.Membership.Reader = reader
 	out.Reasons = append(out.Reasons, "reader recovery fast path")
+}
+
+func hasTrafficSuppressedReader(out *Output) bool {
+	forceNone := stringSet(out.TrafficForceNone)
+	for _, instance := range out.Instances {
+		if instance.Disabled || instance.Role != domain.RoleReader {
+			continue
+		}
+		if forceNone[instance.Name] {
+			return true
+		}
+	}
+	return false
+}
+
+func missingInstanceReason(items []v1alpha1.MissingInstanceStatus, instanceName string) string {
+	for _, item := range items {
+		if item.InstanceName == instanceName {
+			return item.Reason
+		}
+	}
+	return ""
 }
 
 func membershipContainsAny(values []string, candidates []string) bool {

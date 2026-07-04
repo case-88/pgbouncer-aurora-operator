@@ -2761,6 +2761,137 @@ func TestMissingInstancesForFreshRDSMetadataBypassesReaderDebounce(t *testing.T)
 	}
 }
 
+func TestMissingInstancesForActiveFreshRDSDeletingReader(t *testing.T) {
+	now := metav1.NewTime(time.Now().Truncate(time.Second))
+	resource := sampleResource()
+	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{
+		{InstanceName: "db-1", Role: v1alpha1.RoleWriter},
+		{InstanceName: "db-old", Role: v1alpha1.RoleReader, Endpoint: "old.previous", Port: 15432},
+	}
+	discovery := domain.DiscoveryResult{
+		Trusted: true,
+		Instances: []domain.InstanceObservation{
+			{Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleWriter},
+			{Name: "db-old", Endpoint: "db-old.example", Port: 5432, Role: domain.RoleReader, AvailabilityZone: "ap-northeast-2a", DbiResourceId: "dbi-old"},
+		},
+		RDSMetadataFresh: true,
+		RDSMetadata: []domain.RDSMetadataObservation{
+			{InstanceName: "db-1", Status: "available"},
+			{InstanceName: "db-old", Status: "deleting"},
+		},
+	}
+
+	missing := missingInstancesFor(resource, discovery, true, now)
+	if len(missing) != 1 ||
+		missing[0].InstanceName != "db-old" ||
+		missing[0].MissingCount != missingDebounceThreshold() ||
+		missing[0].Reason != v1alpha1.MissingInstanceReasonRDSDeleting {
+		t.Fatalf("active deleting reader should enter traffic-detached lifecycle: %#v", missing)
+	}
+	if missing[0].Endpoint != "db-old.example" || missing[0].Port != 5432 || missing[0].Role != v1alpha1.RoleReader {
+		t.Fatalf("active deleting reader should use current topology metadata: %#v", missing[0])
+	}
+}
+
+func TestMissingInstancesRetainsActiveRDSDeletingReaderUntilFreshAvailable(t *testing.T) {
+	now := metav1.NewTime(time.Now().Truncate(time.Second))
+	resource := sampleResource()
+	past := metav1.NewTime(now.Add(-time.Minute))
+	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
+		InstanceName:     "db-old",
+		Role:             v1alpha1.RoleReader,
+		MissingCount:     missingDebounceThreshold(),
+		Reason:           v1alpha1.MissingInstanceReasonRDSDeleting,
+		FirstMissingTime: &past,
+		LastMissingTime:  &past,
+	}}
+	discovery := domain.DiscoveryResult{
+		Trusted: true,
+		Instances: []domain.InstanceObservation{
+			{Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleWriter},
+			{Name: "db-old", Endpoint: "db-old.example", Port: 5432, Role: domain.RoleReader},
+		},
+		RDSMetadataFresh: false,
+	}
+
+	missing := missingInstancesFor(resource, discovery, true, now)
+	if len(missing) != 1 ||
+		missing[0].InstanceName != "db-old" ||
+		missing[0].Reason != v1alpha1.MissingInstanceReasonRDSDeleting ||
+		missing[0].MissingCount < missingDebounceThreshold() {
+		t.Fatalf("active rds-deleting reader should stay detached without fresh metadata: %#v", missing)
+	}
+
+	discovery.RDSMetadataFresh = true
+	discovery.RDSMetadata = []domain.RDSMetadataObservation{{InstanceName: "db-old", Status: "available"}}
+	missing = missingInstancesFor(resource, discovery, true, now)
+	if len(missing) != 0 {
+		t.Fatalf("fresh available metadata should clear rds-deleting lifecycle: %#v", missing)
+	}
+}
+
+func TestReconcileKeepsActiveRDSDeletingReaderOutOfMembershipWithoutFreshMetadata(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	resource := sampleResource()
+	resource.Status.LastAppliedMembership.Writer = []string{"db-writer"}
+	resource.Status.LastAppliedMembership.Reader = []string{"db-reader"}
+	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
+		InstanceName: "db-reader",
+		Role:         v1alpha1.RoleReader,
+		MissingCount: missingDebounceThreshold(),
+		Reason:       v1alpha1.MissingInstanceReasonRDSDeleting,
+	}}
+	writerPod := readyManagedPod(resource, "pod-db-writer", "db-writer")
+	writerPod.Labels[render.LabelWriter] = "true"
+	writerPod.Labels[render.LabelTraffic] = render.TrafficTrueValue
+	readerPod := readyManagedPod(resource, "pod-db-reader", "db-reader")
+	readerPod.Labels[render.LabelReader] = "true"
+	readerPod.Labels[render.LabelTraffic] = render.TrafficNoneValue
+	client := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(resource, writerPod, readerPod).
+		Build()
+	reconciler := &PgBouncerAuroraReconciler{
+		Client: client,
+		Scheme: scheme,
+		Discovery: fakeDiscovery{result: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{
+			{Name: "db-writer", Endpoint: "db-writer.example", Port: 5432, Role: domain.RoleWriter},
+			{Name: "db-reader", Endpoint: "db-reader.example", Port: 5432, Role: domain.RoleReader},
+		}}},
+		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{
+			"db-writer": {Healthy: true, ReadyReplicas: 1},
+			"db-reader": {Healthy: true, ReadyReplicas: 1},
+		}},
+	}
+
+	_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}})
+	if err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+
+	updated := &v1alpha1.PgBouncerAurora{}
+	if err := client.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
+		t.Fatalf("get status failed: %v", err)
+	}
+	if !sameStringSet(updated.Status.LastAppliedMembership.Reader, []string{"db-writer"}) {
+		t.Fatalf("rds-deleting reader should not be reintroduced into reader membership: %#v", updated.Status.LastAppliedMembership.Reader)
+	}
+	if len(updated.Status.MissingInstances) != 1 ||
+		updated.Status.MissingInstances[0].InstanceName != "db-reader" ||
+		updated.Status.MissingInstances[0].Reason != v1alpha1.MissingInstanceReasonRDSDeleting {
+		t.Fatalf("rds-deleting lifecycle should persist: %#v", updated.Status.MissingInstances)
+	}
+	updatedReaderPod := &corev1.Pod{}
+	if err := client.Get(ctx, types.NamespacedName{Name: readerPod.Name, Namespace: readerPod.Namespace}, updatedReaderPod); err != nil {
+		t.Fatalf("get reader pod failed: %v", err)
+	}
+	if updatedReaderPod.Labels[render.LabelReader] != "" || updatedReaderPod.Labels[render.LabelTraffic] != render.TrafficNoneValue {
+		t.Fatalf("reader pod should stay traffic-detached: %#v", updatedReaderPod.Labels)
+	}
+}
+
 func TestMissingInstancesForStaleRDSMetadataDoesNotBypassReaderDebounce(t *testing.T) {
 	now := metav1.NewTime(time.Now().Truncate(time.Second))
 	resource := sampleResource()

@@ -2433,6 +2433,8 @@ func missingInstancesFor(resource *v1alpha1.PgBouncerAurora, discovery domain.Di
 		return cloneMissingInstances(resource.Status.MissingInstances)
 	}
 	current := discoveredInstanceSet(discovery.Instances)
+	currentTopology := discoveredTopologyStatus(discovery.Instances)
+	currentRDSDeleting := discoveredRDSDeletingReaders(discovery)
 	existing := map[string]v1alpha1.MissingInstanceStatus{}
 	candidates := map[string]bool{}
 	previous := map[string]v1alpha1.InstanceTopologyStatus{}
@@ -2442,11 +2444,17 @@ func missingInstancesFor(resource *v1alpha1.PgBouncerAurora, discovery domain.Di
 		}
 	}
 	for _, missing := range resource.Status.MissingInstances {
-		if missing.InstanceName == "" || current[missing.InstanceName] {
+		if missing.InstanceName == "" {
+			continue
+		}
+		if current[missing.InstanceName] && !retainCurrentMissingInstance(discovery, missing, currentRDSDeleting[missing.InstanceName]) {
 			continue
 		}
 		existing[missing.InstanceName] = missing
 		candidates[missing.InstanceName] = true
+	}
+	for name := range currentRDSDeleting {
+		candidates[name] = true
 	}
 	for _, topology := range resource.Status.LastKnownTopology.Instances {
 		if topology.InstanceName == "" || current[topology.InstanceName] {
@@ -2465,10 +2473,18 @@ func missingInstancesFor(resource *v1alpha1.PgBouncerAurora, discovery domain.Di
 	for _, name := range names {
 		item := existing[name]
 		item.InstanceName = name
-		if topology, ok := previous[name]; ok {
+		if topology, ok := currentTopology[name]; ok {
+			item = mergeMissingInstanceTopology(item, topology)
+		} else if topology, ok := previous[name]; ok {
 			item = mergeMissingInstanceTopology(item, topology)
 		}
 		item.MissingCount++
+		if currentRDSDeleting[name] {
+			item.Reason = v1alpha1.MissingInstanceReasonRDSDeleting
+			if item.MissingCount < missingDebounceThreshold() {
+				item.MissingCount = missingDebounceThreshold()
+			}
+		}
 		if shouldBypassMissingDebounceWithRDSMetadata(discovery, previous[name]) && item.MissingCount < missingDebounceThreshold() {
 			item.MissingCount = missingDebounceThreshold()
 		}
@@ -2479,6 +2495,58 @@ func missingInstancesFor(resource *v1alpha1.PgBouncerAurora, discovery domain.Di
 		out = append(out, item)
 	}
 	return out
+}
+
+func discoveredTopologyStatus(instances []domain.InstanceObservation) map[string]v1alpha1.InstanceTopologyStatus {
+	out := make(map[string]v1alpha1.InstanceTopologyStatus, len(instances))
+	for _, instance := range instances {
+		if instance.Name == "" {
+			continue
+		}
+		out[instance.Name] = v1alpha1.InstanceTopologyStatus{
+			InstanceName:     instance.Name,
+			Endpoint:         instance.Endpoint,
+			Port:             instance.Port,
+			Role:             instance.Role,
+			AvailabilityZone: instance.AvailabilityZone,
+			DbiResourceId:    instance.DbiResourceId,
+		}
+	}
+	return out
+}
+
+func discoveredRDSDeletingReaders(discovery domain.DiscoveryResult) map[string]bool {
+	out := map[string]bool{}
+	if !discovery.RDSMetadataFresh {
+		return out
+	}
+	for _, instance := range discovery.Instances {
+		if instance.Name == "" || instance.Role != domain.RoleReader {
+			continue
+		}
+		status, found := rdsMetadataStatus(discovery.RDSMetadata, instance.Name)
+		if found && strings.EqualFold(strings.TrimSpace(status), "deleting") {
+			out[instance.Name] = true
+		}
+	}
+	return out
+}
+
+func retainCurrentMissingInstance(discovery domain.DiscoveryResult, missing v1alpha1.MissingInstanceStatus, currentRDSDeleting bool) bool {
+	if missing.Reason != v1alpha1.MissingInstanceReasonRDSDeleting || missing.MissingCount < missingDebounceThreshold() {
+		return false
+	}
+	if currentRDSDeleting {
+		return true
+	}
+	if !discovery.RDSMetadataFresh {
+		return true
+	}
+	status, found := rdsMetadataStatus(discovery.RDSMetadata, missing.InstanceName)
+	if !found {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(status), "deleting")
 }
 
 func shouldBypassMissingDebounceWithRDSMetadata(discovery domain.DiscoveryResult, topology v1alpha1.InstanceTopologyStatus) bool {

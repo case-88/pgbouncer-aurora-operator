@@ -867,6 +867,39 @@ func TestPlanExcludesFreshRDSDeletingReaderFromTrafficMembership(t *testing.T) {
 	}
 }
 
+func TestPlanKeepsRDSDeletingReaderSuppressedWithoutFreshMetadata(t *testing.T) {
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Spec.Monitor.RecoveryThreshold = 1
+	resource.Status.LastAppliedMembership.Writer = []string{"db-writer"}
+	resource.Status.LastAppliedMembership.Reader = []string{"db-reader"}
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-writer", Role: domain.RoleWriter},
+			{Name: "db-reader", Role: domain.RoleReader},
+		},
+		CachedHealth: true,
+		MissingInstances: []v1alpha1.MissingInstanceStatus{{
+			InstanceName: "db-reader",
+			Role:         v1alpha1.RoleReader,
+			MissingCount: 3,
+			Reason:       v1alpha1.MissingInstanceReasonRDSDeleting,
+		}},
+	})
+
+	if !sameMembers(out.Membership.Writer, []string{"db-writer"}) {
+		t.Fatalf("writer membership = %#v", out.Membership.Writer)
+	}
+	if !sameMembers(out.Membership.Reader, []string{"db-writer"}) {
+		t.Fatalf("rds-deleting reader should stay suppressed and fallback to writer: %#v", out.Membership.Reader)
+	}
+	if !sameMembers(out.TrafficForceNone, []string{"db-reader"}) {
+		t.Fatalf("rds-deleting reader should keep traffic none without fresh metadata: %#v", out.TrafficForceNone)
+	}
+}
+
 func TestPlanIgnoresStaleOrMissingRDSMetadataForActiveReaderTraffic(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.RecoveryThreshold = 1
