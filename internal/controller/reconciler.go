@@ -157,28 +157,16 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		"reader", countDiscoveredRole(discovery.Instances, domain.RoleReader),
 	)
 	if discoveryFailed || (!discovery.Trusted && !conditionStatusIs(resource.Status.Conditions, "DiscoveryTrusted", metav1.ConditionFalse)) {
-		log.Error(logReasonError(discovery.Reason), "discovery failed",
-			"ran", discoveryRan,
-			"trusted", discovery.Trusted,
-			"failed", discoveryFailed,
-			"cached", discoveryFailed && discovery.Trusted,
-			"failureCount", nextDiscoveryFailureCount(resource, discoveryFailed),
-			"threshold", discoveryFailureThreshold(resource),
-			"reason", truncateLogValue(discovery.Reason),
-			"instances", len(discovery.Instances),
-		)
+		logDiscoveryFailure(log, resource, discovery, discoveryFailed)
 	}
 	if discoveryRan && discovery.Trusted && topologyChanged(discovery.Instances, resource.Status.LastKnownTopology.Instances) {
 		diff := topologyDiffForLog(discovery.Instances, resource.Status.LastKnownTopology.Instances)
-		log.Info("topology changed",
-			"added", diff.Added,
-			"removed", diff.Removed,
-			"changed", diff.Changed,
+		writer := countDiscoveredRole(discovery.Instances, domain.RoleWriter)
+		reader := countDiscoveredRole(discovery.Instances, domain.RoleReader)
+		log.Info(topologyChangeMessage(diff, writer, reader),
 			"instances", len(discovery.Instances),
-			"writer", countDiscoveredRole(discovery.Instances, domain.RoleWriter),
-			"reader", countDiscoveredRole(discovery.Instances, domain.RoleReader),
-			"topologyHashBefore", resource.Status.TopologyHash,
-			"topologyHashAfter", hashObject(topologyStatus(discovery.Instances)),
+			"writer", writer,
+			"reader", reader,
 		)
 		requestRDSMetadataRefresh(r.RDSMetadataRequests, resource, discovery, resource.Status.LastKnownTopology.Instances, log)
 	}
@@ -198,26 +186,25 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	log.V(1).Info("monitor evaluated",
 		"ran", monitorRan,
 		"cached", cachedHealth,
-		"error", truncateLogValue(monitorErr),
-		"healthy", rawHealthy,
-		"unhealthy", rawUnhealthy,
+		"reason", truncateLogValue(monitorErr),
+		"probed", rawHealthy,
+		"probedUnhealthy", rawUnhealthy,
 		"instances", len(health),
 	)
 	if monitorErr != "" {
-		log.Error(logReasonError(monitorErr), "monitor failed",
-			"ran", monitorRan,
-			"cached", cachedHealth,
-			"healthy", rawHealthy,
-			"unhealthy", rawUnhealthy,
+		// Falls back to cached health and self-heals next tick; a trace, not an Error.
+		log.V(1).Info("monitor probe failed; using cached health",
+			"probed", rawHealthy,
+			"probedUnhealthy", rawUnhealthy,
 			"instances", len(health),
-			"error", truncateLogValue(monitorErr),
+			"reason", truncateLogValue(monitorErr),
 		)
 	} else if rawUnhealthy > 0 && !monitorRan {
 		log.V(1).Info("cached monitor status has unhealthy backends",
 			"ran", monitorRan,
 			"cached", cachedHealth,
-			"healthy", rawHealthy,
-			"unhealthy", rawUnhealthy,
+			"probed", rawHealthy,
+			"probedUnhealthy", rawUnhealthy,
 			"instances", len(health),
 		)
 	}
@@ -270,29 +257,23 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 	eventReport := topologyEventReport(resource, plan)
-	planLog := log.V(1)
-	if shouldApply {
-		planLog = log
-	}
-	planFields := []any{
+	// "plan evaluated" is a function-completion trace; the operator-facing story
+	// is carried by the topology event and "apply completed" lines below.
+	log.V(1).Info("plan evaluated",
 		"apply", shouldApply,
-		"applyCause", applyCauseForLog(applyReason),
+		"reason", applyReason,
 		"frozen", plan.Frozen,
 		"planInstances", len(plan.Instances),
-		"writerMembers", len(plan.Membership.Writer),
-		"readerMembers", len(plan.Membership.Reader),
+		"writer", len(plan.Membership.Writer),
+		"reader", len(plan.Membership.Reader),
 		"missingInstances", len(missingInstances),
-	}
-	planFields = append(planFields, failoverWindowLogFields(resource.Status.FailoverWindow, now)...)
-	planLog.Info("plan evaluated", planFields...)
+	)
 	if plan.Frozen && !conditionStatusIs(resource.Status.Conditions, "Frozen", metav1.ConditionTrue) {
-		log.Error(logReasonError(planReasonsMessage(plan)), "plan frozen",
-			"apply", shouldApply,
-			"applyCause", applyCauseForLog(applyReason),
-			"reasons", planReasonsMessage(plan),
-			"planInstances", len(plan.Instances),
-			"writerMembers", len(plan.Membership.Writer),
-			"readerMembers", len(plan.Membership.Reader),
+		// Not an error: a deliberate safety hold that keeps the last known-good
+		// routing until discovery/health is trustworthy again.
+		log.Info("traffic held: keeping last known routing ("+planReasonsMessage(plan)+")",
+			"writer", len(plan.Membership.Writer),
+			"reader", len(plan.Membership.Reader),
 		)
 	}
 	if shouldApply {
@@ -302,18 +283,11 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			}
 			return ctrl.Result{}, err
 		}
+		// Breadcrumb before the mutating apply so a mid-apply failure still shows
+		// what was being attempted. V(1) keeps it out of normal production output;
+		// the "apply completed" / event line below is the one logged on success.
 		if eventReport.Event != "" {
-			fields := []any{
-				"event", eventReport.Event,
-				"applyCause", applyCauseForLog(applyReason),
-				"oldWriter", eventReport.OldWriter,
-				"newWriter", eventReport.NewWriter,
-				"addedReaders", eventReport.AddedReaders,
-				"removedReaders", eventReport.RemovedReaders,
-			}
-			fields = append(fields, membershipLogFields(resource.Status.LastAppliedMembership.Writer, plan.Membership.Writer, resource.Status.LastAppliedMembership.Reader, plan.Membership.Reader)...)
-			fields = append(fields, failoverWindowLogFields(resource.Status.FailoverWindow, now)...)
-			log.Info("topology event detected", fields...)
+			log.V(1).Info("applying " + topologyEventMessage(eventReport))
 		}
 		applyStarted := time.Now()
 		applyMissingInstances := cloneMissingInstances(missingInstances)
@@ -349,34 +323,19 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			log.Error(err, "apply role services failed")
 			return ctrl.Result{}, err
 		}
-		applyFields := []any{
-			"duration", time.Since(applyStarted).String(),
-			"applyCause", applyCauseForLog(applyReason),
-			"writerBefore", formatMemberList(resource.Status.LastAppliedMembership.Writer),
-			"writerAfter", formatMemberList(plan.Membership.Writer),
-			"writerAdded", formatMemberList(stringSetDiff(plan.Membership.Writer, resource.Status.LastAppliedMembership.Writer)),
-			"writerRemoved", formatMemberList(stringSetDiff(resource.Status.LastAppliedMembership.Writer, plan.Membership.Writer)),
-			"readerBefore", formatMemberList(resource.Status.LastAppliedMembership.Reader),
-			"readerAfter", formatMemberList(plan.Membership.Reader),
-			"readerAdded", formatMemberList(stringSetDiff(plan.Membership.Reader, resource.Status.LastAppliedMembership.Reader)),
-			"readerRemoved", formatMemberList(stringSetDiff(resource.Status.LastAppliedMembership.Reader, plan.Membership.Reader)),
-		}
-		applyFields = append(applyFields, failoverWindowLogFields(resource.Status.FailoverWindow, now)...)
-		log.Info("apply completed", applyFields...)
+		// One apply line. reason is the raw apply reason from shouldApplyPlan (no
+		// remapping). When the apply carried a topology event (failover / reader
+		// change) the message states the event and reason gives the trigger;
+		// otherwise the message is the raw reason itself (no duplicate field).
+		applyFields := []any{"duration", time.Since(applyStarted).String()}
+		applyFields = append(applyFields, membershipTransitionFields(
+			resource.Status.LastAppliedMembership.Writer, plan.Membership.Writer,
+			resource.Status.LastAppliedMembership.Reader, plan.Membership.Reader)...)
 		if eventReport.Event != "" {
-			fields := []any{
-				"event", eventReport.Event,
-				"result", "applied",
-				"applyCause", applyCauseForLog(applyReason),
-				"oldWriter", eventReport.OldWriter,
-				"newWriter", eventReport.NewWriter,
-				"addedReaders", eventReport.AddedReaders,
-				"removedReaders", eventReport.RemovedReaders,
-				"duration", time.Since(applyStarted).String(),
-			}
-			fields = append(fields, membershipLogFields(resource.Status.LastAppliedMembership.Writer, plan.Membership.Writer, resource.Status.LastAppliedMembership.Reader, plan.Membership.Reader)...)
-			fields = append(fields, failoverWindowLogFields(resource.Status.FailoverWindow, now)...)
-			log.Info("topology event handled", fields...)
+			applyFields = append(applyFields, "reason", applyReason)
+			log.Info(topologyEventMessage(eventReport), applyFields...)
+		} else {
+			log.Info("apply completed: "+applyReason, applyFields...)
 		}
 	}
 	if err := r.ensureClaimOwner(ctx, resource, metav1.Now(), log); err != nil {
@@ -550,21 +509,63 @@ func sameStringSet(left []string, right []string) bool {
 	return true
 }
 
+// applyReason* are the reasons shouldApplyPlan/cachedPlanNeedsApply return to
+// explain why a reconcile applied (or skipped) desired state. They are logged
+// verbatim as the apply "reason", so keep the string values stable — operators
+// grep them. Each comment states the condition that produces the reason.
+const (
+	// applyReasonFrozen: the plan is frozen because discovery/health is not
+	// trustworthy; nothing is applied and the last known-good routing is kept.
+	applyReasonFrozen = "frozen"
+	// applyReasonGenerationOrNeverApplied: the CR spec generation changed since
+	// the last apply, or the CR has never been applied yet.
+	applyReasonGenerationOrNeverApplied = "generation-or-never-applied"
+	// applyReasonDesiredStateChanged: a fresh discovery/monitor run produced a
+	// desired state (membership/topology) that differs from what is applied.
+	applyReasonDesiredStateChanged = "desired-state-changed"
+	// applyReasonRemovedInstanceRetentionExpired: a removed instance's retention
+	// window elapsed, so its retained resources are due for cleanup.
+	applyReasonRemovedInstanceRetentionExpired = "removed-instance-retention-expired"
+	// applyReasonConfigMapDrifted: a managed ConfigMap's content drifted from the
+	// desired render.
+	applyReasonConfigMapDrifted = "configmap-drifted"
+	// applyReasonDeploymentTemplateDrifted: a managed PgBouncer Deployment's pod
+	// template drifted from desired (e.g. a Writer/Reader role switch on failover).
+	applyReasonDeploymentTemplateDrifted = "deployment-template-drifted"
+	// applyReasonRetainedTemplateMembershipDrifted: a retained previous-writer
+	// Deployment's membership labels no longer match the retention/detach state.
+	applyReasonRetainedTemplateMembershipDrifted = "retained-template-membership-drifted"
+	// applyReasonStaleRoleServiceExists: a role Service exists that is no longer
+	// expected and must be cleaned up.
+	applyReasonStaleRoleServiceExists = "stale-role-service-exists"
+	// applyReasonServiceDrifted: a managed Service's spec drifted from desired.
+	applyReasonServiceDrifted = "service-drifted"
+	// applyReasonPodMembershipLabelDrifted: a live Pod's Writer/Reader membership
+	// label no longer matches the plan and must be re-synced.
+	applyReasonPodMembershipLabelDrifted = "pod-membership-label-drifted"
+	// applyReasonNoChange: everything already matches desired state; nothing to apply.
+	applyReasonNoChange = "no-change"
+	// applyReasonMissingSuffix builds "<kind>-missing:<name>" (kind = configmap,
+	// deployment, or service) when an expected managed resource is absent and
+	// must be created.
+	applyReasonMissingSuffix = "-missing:"
+)
+
 func (r *PgBouncerAuroraReconciler) shouldApplyPlan(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, discoveryRan bool, monitorRan bool, now metav1.Time) (bool, string, error) {
 	if plan.Frozen {
-		return false, "frozen", nil
+		return false, applyReasonFrozen, nil
 	}
 	if resource.Generation != resource.Status.ObservedGeneration ||
 		resource.Status.LastAppliedTime == nil {
-		return true, "generation-or-never-applied", nil
+		return true, applyReasonGenerationOrNeverApplied, nil
 	}
 	if discoveryRan || monitorRan {
 		if planDesiredStateChanged(resource, plan) {
-			return true, "desired-state-changed", nil
+			return true, applyReasonDesiredStateChanged, nil
 		}
 	}
 	if instanceLifecycleStateFor(resource, plan, missingInstances, now).DeletionDueAny() {
-		return true, "removed-instance-retention-expired", nil
+		return true, applyReasonRemovedInstanceRetentionExpired, nil
 	}
 	needsApply, reason, err := r.cachedPlanNeedsApply(ctx, resource, plan, missingInstances, now)
 	if err != nil {
@@ -765,10 +766,10 @@ func (r *PgBouncerAuroraReconciler) cachedPlanNeedsApply(ctx context.Context, re
 			return false, "", err
 		}
 		if missing {
-			return true, list.kind + "-missing:" + missingName, nil
+			return true, list.kind + applyReasonMissingSuffix + missingName, nil
 		}
 		if list.kind == "configmap" && configMapDrifted(resource, plan, list.items.(*corev1.ConfigMapList)) {
-			return true, "configmap-drifted", nil
+			return true, applyReasonConfigMapDrifted, nil
 		}
 		if list.kind == "deployment" {
 			deployments, ok := list.items.(*appsv1.DeploymentList)
@@ -780,19 +781,19 @@ func (r *PgBouncerAuroraReconciler) cachedPlanNeedsApply(ctx context.Context, re
 				return false, "", err
 			}
 			if drifted {
-				return true, "deployment-template-drifted", nil
+				return true, applyReasonDeploymentTemplateDrifted, nil
 			}
 			if retainedTemplateMembershipDrifted(resource, plan, deployments, missingInstances, now) {
-				return true, "retained-template-membership-drifted", nil
+				return true, applyReasonRetainedTemplateMembershipDrifted, nil
 			}
 		}
 		if list.kind == "service" {
 			services := list.items.(*corev1.ServiceList)
 			if staleRoleServiceExists(resource, services, expectedNames[list.kind]) {
-				return true, "stale-role-service-exists", nil
+				return true, applyReasonStaleRoleServiceExists, nil
 			}
 			if serviceDrifted(resource, plan, services) {
-				return true, "service-drifted", nil
+				return true, applyReasonServiceDrifted, nil
 			}
 		}
 	}
@@ -801,9 +802,9 @@ func (r *PgBouncerAuroraReconciler) cachedPlanNeedsApply(ctx context.Context, re
 		return false, "", err
 	}
 	if drifted {
-		return true, "pod-membership-label-drifted", nil
+		return true, applyReasonPodMembershipLabelDrifted, nil
 	}
-	return false, "no-change", nil
+	return false, applyReasonNoChange, nil
 }
 
 func configMapDrifted(resource *v1alpha1.PgBouncerAurora, plan planner.Output, configMaps *corev1.ConfigMapList) bool {

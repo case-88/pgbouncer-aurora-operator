@@ -19,17 +19,18 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
-	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/controller"
 	auroradiscovery "github.com/case-88/pgbouncer-aurora-operator/internal/discovery"
+	oplogging "github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	pgmonitor "github.com/case-88/pgbouncer-aurora-operator/internal/monitor"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/postgres"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
@@ -80,6 +81,7 @@ func main() {
 	var kubernetesAPITimeout time.Duration
 	var operatorClaimTTL time.Duration
 	var operatorClaimRenewInterval time.Duration
+	var logFormat string
 	var zapDevel bool
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
@@ -102,16 +104,29 @@ func main() {
 	flag.DurationVar(&kubernetesAPITimeout, "k8s-api-timeout", 0, "Kubernetes API request timeout. Defaults to K8S_API_TIMEOUT or 10s.")
 	flag.DurationVar(&operatorClaimTTL, "operator-claim-ttl", 0, "Lease duration for PgBouncerAurora ownership claims. Defaults to OPERATOR_CLAIM_TTL or 60s.")
 	flag.DurationVar(&operatorClaimRenewInterval, "operator-claim-renew-interval", 0, "Renew interval for PgBouncerAurora ownership claims. Defaults to OPERATOR_CLAIM_RENEW_INTERVAL or 10s.")
-	flag.BoolVar(&zapDevel, "zap-devel", false, "Enable development-mode logging.")
+	flag.StringVar(&logFormat, "log-format", "", "Log encoder: pretty (human-readable single line, default) or json (structured, for log pipelines). Defaults to LOG_FORMAT or pretty.")
+	flag.BoolVar(&zapDevel, "zap-devel", false, "Enable development-mode logging (lowers level so V(1) trace lines are shown).")
 	flag.Parse()
 
-	ctrl.SetLogger(zap.New(zap.UseDevMode(zapDevel)))
+	logFormat = effectiveLogFormat(logFormat)
+	rootLogger := oplogging.New(logFormat, zapDevel)
+	ctrl.SetLogger(rootLogger)
+	// Route klog (client-go leader election, etc.) through the same logger so
+	// those lines share our format instead of klog's native "I0705 ..." text.
+	klog.SetLogger(rootLogger)
 	watchNamespace = effectiveWatchNamespace(watchNamespace)
 	watchTarget := effectiveWatchNames(watchNames.String(), watchNames.IsSet())
 	if err := validateWatchNamespace(watchNamespace); err != nil {
 		ctrl.Log.Error(err, "invalid watch namespace")
 		os.Exit(1)
 	}
+	// The operator is namespace-scoped, so the namespace is stated once here (in
+	// the message, since per-line namespace fields are suppressed by the pretty
+	// encoder) instead of repeated on every reconcile/scheduler line.
+	ctrl.Log.Info(fmt.Sprintf("operator starting in namespace %q", watchNamespace),
+		"watchName", watchTarget,
+		"logFormat", logFormat,
+	)
 	resyncPeriod, err := effectiveDuration(resyncPeriod, "RESYNC_PERIOD", time.Minute)
 	if err != nil {
 		ctrl.Log.Error(err, "invalid resync period")
@@ -384,6 +399,13 @@ func kubernetesAPITimeoutConfig(config *rest.Config, timeout time.Duration) *res
 	copied := rest.CopyConfig(config)
 	copied.Timeout = timeout
 	return copied
+}
+
+func effectiveLogFormat(flagValue string) string {
+	if value := strings.TrimSpace(flagValue); value != "" {
+		return oplogging.Normalize(value)
+	}
+	return oplogging.Normalize(os.Getenv("LOG_FORMAT"))
 }
 
 func effectiveWatchNamespace(flagValue string) string {

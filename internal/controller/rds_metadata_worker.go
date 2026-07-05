@@ -42,6 +42,24 @@ type RDSMetadataWorker struct {
 const defaultRDSMetadataClusterTimeout = 10 * time.Second
 const defaultRDSMetadataCoalesceWindow = 3 * time.Second
 
+// rdsMetadataRefreshReason* explain why the operator pulled the periodic RDS
+// metadata refresh forward. They are logged verbatim as "reason", so keep the
+// string values stable for operators and log pipelines.
+const (
+	// rdsMetadataRefreshReasonBlueGreenAlias: SQL discovery saw an Aurora
+	// Blue/Green-style green alias name and wants fresh RDS metadata now.
+	rdsMetadataRefreshReasonBlueGreenAlias = "blue-green-alias"
+	// rdsMetadataRefreshReasonWriterChange: discovery saw a Writer identity
+	// change and wants fresh RDS metadata to catch up with the transition.
+	rdsMetadataRefreshReasonWriterChange = "writer-change"
+	// rdsMetadataRefreshReasonReaderAdd: discovery saw a new Reader topology
+	// member and wants fresh RDS metadata before the normal interval.
+	rdsMetadataRefreshReasonReaderAdd = "reader-add"
+	// rdsMetadataRefreshReasonReaderRemove: discovery saw a Reader disappear or
+	// change role and wants fresh RDS metadata before the normal interval.
+	rdsMetadataRefreshReasonReaderRemove = "reader-remove"
+)
+
 type RDSMetadataRefreshRequest struct {
 	ClusterName string
 	Reason      string
@@ -83,15 +101,15 @@ func rdsMetadataRefreshReason(instances []domain.InstanceObservation, previous [
 	}
 	reasons := map[string]struct{}{}
 	if blueGreenAliasDetected {
-		reasons["blue-green-alias"] = struct{}{}
+		reasons[rdsMetadataRefreshReasonBlueGreenAlias] = struct{}{}
 	}
 	if previousWriter, currentWriter := topologyWriter(previousByName), discoveryWriter(currentByName); previousWriter != "" && currentWriter != "" && previousWriter != currentWriter {
-		reasons["writer-change"] = struct{}{}
+		reasons[rdsMetadataRefreshReasonWriterChange] = struct{}{}
 	}
 	for name, instance := range currentByName {
 		status, hadPrevious := previousByName[name]
 		if instance.Role == domain.RoleReader && (!hadPrevious || status.Role != v1alpha1.RoleReader) {
-			reasons["reader-add"] = struct{}{}
+			reasons[rdsMetadataRefreshReasonReaderAdd] = struct{}{}
 		}
 	}
 	for name, status := range previousByName {
@@ -100,7 +118,7 @@ func rdsMetadataRefreshReason(instances []domain.InstanceObservation, previous [
 		}
 		instance, stillPresent := currentByName[name]
 		if !stillPresent || instance.Role != domain.RoleReader {
-			reasons["reader-remove"] = struct{}{}
+			reasons[rdsMetadataRefreshReasonReaderRemove] = struct{}{}
 		}
 	}
 	if len(reasons) == 0 {
@@ -239,12 +257,17 @@ func (w *RDSMetadataWorker) refreshRequested(ctx context.Context, initial []RDSM
 		}
 		w.enqueueCluster(ctx, cluster)
 	}
-	w.Log.V(1).Info("requested rds metadata refresh completed",
+	fields := []any{
+		"reason", requestedRefreshReasons(requests),
 		"clusters", len(clusters),
 		"requests", len(requests),
 		"failures", failures,
 		"duration", time.Since(startedAt).String(),
-	)
+	}
+	if len(clusters) == 1 {
+		fields = append([]any{"cluster", clusters[0]}, fields...)
+	}
+	w.Log.Info("rds metadata refresh pulled forward", fields...)
 }
 
 func (w *RDSMetadataWorker) refreshBlueGreenDeploymentsForCluster(ctx context.Context, clusterName string, metadata map[string]auroradiscovery.InstanceMetadata) error {
@@ -301,7 +324,7 @@ func blueGreenRequestedForCluster(requests []RDSMetadataRefreshRequest, clusterN
 			continue
 		}
 		for _, reason := range strings.Split(request.Reason, ",") {
-			if strings.TrimSpace(reason) == "blue-green-alias" {
+			if strings.TrimSpace(reason) == rdsMetadataRefreshReasonBlueGreenAlias {
 				return true
 			}
 		}
@@ -343,6 +366,25 @@ func requestedClusterNames(requests []RDSMetadataRefreshRequest) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func requestedRefreshReasons(requests []RDSMetadataRefreshRequest) string {
+	seen := map[string]struct{}{}
+	for _, request := range requests {
+		for _, reason := range strings.Split(request.Reason, ",") {
+			reason = strings.TrimSpace(reason)
+			if reason == "" {
+				continue
+			}
+			seen[reason] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for reason := range seen {
+		out = append(out, reason)
+	}
+	sort.Strings(out)
+	return strings.Join(out, ",")
 }
 
 func (w *RDSMetadataWorker) enqueueCluster(ctx context.Context, clusterName string) {

@@ -135,7 +135,7 @@ func (s *Scheduler) enqueueJob(ctx context.Context, kind string, key types.Names
 	if !s.markInFlight(kind, key) {
 		return
 	}
-	s.Log.V(1).Info("scheduled job", "kind", kind, "namespace", key.Namespace, "cr", key.Name)
+	ctrl.Log.WithName(kind).V(1).Info("scheduled", "namespace", key.Namespace, "cr", key.Name)
 	go func() {
 		defer s.clearInFlight(kind, key)
 		if ctx.Err() != nil {
@@ -159,7 +159,7 @@ func (s *Scheduler) enqueueReconcile(ctx context.Context, key types.NamespacedNa
 }
 
 func (s *Scheduler) runDiscoveryJob(ctx context.Context, key types.NamespacedName) {
-	log := s.Log.WithValues("kind", "discovery", "namespace", key.Namespace, "cr", key.Name)
+	log := ctrl.Log.WithName("discovery").WithValues("namespace", key.Namespace, "cr", key.Name)
 	startedAt := time.Now()
 	if s.Discovery == nil {
 		log.Info("discovery skipped: provider not configured")
@@ -200,33 +200,16 @@ func (s *Scheduler) runDiscoveryJob(ctx context.Context, key types.NamespacedNam
 		return
 	}
 	if discoveryFailed {
-		failureCount := nextDiscoveryFailureCount(resource, discoveryFailed)
-		threshold := discoveryFailureThreshold(resource)
-		message := "discovery failed"
-		if discovery.Trusted {
-			message = "transient discovery failure; using cached topology"
-		} else if failureCount >= threshold || len(resource.Status.LastKnownTopology.Instances) == 0 {
-			message = "discovery failure threshold reached; topology will freeze"
-		}
-		log.Error(logReasonError(discovery.Reason), message,
-			"trusted", discovery.Trusted,
-			"cached", discovery.Trusted,
-			"failureCount", failureCount,
-			"threshold", threshold,
-			"reason", truncateLogValue(discovery.Reason),
-		)
+		logDiscoveryFailure(log, resource, discovery, discoveryFailed)
 	}
 	if discovery.Trusted && topologyChanged(discovery.Instances, resource.Status.LastKnownTopology.Instances) {
 		diff := topologyDiffForLog(discovery.Instances, resource.Status.LastKnownTopology.Instances)
-		log.Info("topology changed",
-			"added", diff.Added,
-			"removed", diff.Removed,
-			"changed", diff.Changed,
+		writer := countDiscoveredRole(discovery.Instances, domain.RoleWriter)
+		reader := countDiscoveredRole(discovery.Instances, domain.RoleReader)
+		log.Info(topologyChangeMessage(diff, writer, reader),
 			"instances", len(discovery.Instances),
-			"writer", countDiscoveredRole(discovery.Instances, domain.RoleWriter),
-			"reader", countDiscoveredRole(discovery.Instances, domain.RoleReader),
-			"topologyHashBefore", resource.Status.TopologyHash,
-			"topologyHashAfter", hashObject(topologyStatus(discovery.Instances)),
+			"writer", writer,
+			"reader", reader,
 		)
 		requestRDSMetadataRefresh(s.RDSMetadataRequests, resource, discovery, resource.Status.LastKnownTopology.Instances, log)
 	}
@@ -243,7 +226,7 @@ func (s *Scheduler) runDiscoveryJob(ctx context.Context, key types.NamespacedNam
 }
 
 func (s *Scheduler) runMonitorJob(ctx context.Context, key types.NamespacedName) {
-	log := s.Log.WithValues("kind", "monitor", "namespace", key.Namespace, "cr", key.Name)
+	log := ctrl.Log.WithName("monitor").WithValues("namespace", key.Namespace, "cr", key.Name)
 	startedAt := time.Now()
 	if s.Monitor == nil {
 		log.V(1).Info("monitor skipped: provider not configured")
@@ -298,12 +281,13 @@ func (s *Scheduler) runMonitorJob(ctx context.Context, key types.NamespacedName)
 	effectiveHealthy := countPlanHealthy(plan.Instances)
 	effectiveUnhealthy := countPlanUnhealthy(plan.Instances)
 	if monitorErr != "" {
-		log.Error(logReasonError(monitorErr), "monitor failed; using cached health",
-			"cached", true,
-			"healthy", rawHealthy,
-			"unhealthy", rawUnhealthy,
+		// A probe failure falls back to cached health and self-heals on the
+		// next tick, so it is a trace, not an Error.
+		log.V(1).Info("monitor probe failed; using cached health",
+			"probed", rawHealthy,
+			"probedUnhealthy", rawUnhealthy,
 			"instances", len(health),
-			"error", truncateLogValue(monitorErr),
+			"reason", truncateLogValue(monitorErr),
 		)
 	}
 	if monitorErr == "" {
@@ -311,11 +295,11 @@ func (s *Scheduler) runMonitorJob(ctx context.Context, key types.NamespacedName)
 	}
 	log.V(1).Info("monitor completed",
 		"duration", time.Since(startedAt).String(),
-		"error", truncateLogValue(monitorErr),
-		"rawHealthy", rawHealthy,
-		"rawUnhealthy", rawUnhealthy,
-		"effectiveHealthy", effectiveHealthy,
-		"effectiveUnhealthy", effectiveUnhealthy,
+		"reason", truncateLogValue(monitorErr),
+		"probed", rawHealthy,
+		"probedUnhealthy", rawUnhealthy,
+		"serving", effectiveHealthy,
+		"notServing", effectiveUnhealthy,
 		"instances", len(health),
 	)
 	s.enqueueReconcile(ctx, key)

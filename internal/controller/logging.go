@@ -21,6 +21,37 @@ func logReasonError(reason string) error {
 	return fmt.Errorf("%s", reason)
 }
 
+// logDiscoveryFailure applies the discovery failure level policy: a transient
+// failure before the threshold (or one covered by cached topology) is a V(1)
+// trace, while reaching the threshold with no usable topology freezes routing
+// and is logged once at Error. This removes the per-tick Error spam that a few
+// seconds of failover used to produce.
+func logDiscoveryFailure(log logr.Logger, resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, discoveryFailed bool) {
+	failureCount := nextDiscoveryFailureCount(resource, discoveryFailed)
+	threshold := discoveryFailureThreshold(resource)
+	frozen := !discovery.Trusted && (failureCount >= threshold || len(resource.Status.LastKnownTopology.Instances) == 0)
+	switch {
+	case frozen:
+		log.Error(logReasonError(discovery.Reason), "discovery degraded: topology frozen after repeated failures",
+			"failureCount", failureCount,
+			"threshold", threshold,
+			"reason", truncateLogValue(discovery.Reason),
+		)
+	case discovery.Trusted:
+		log.V(1).Info("discovery hiccup; using cached topology",
+			"failureCount", failureCount,
+			"threshold", threshold,
+			"reason", truncateLogValue(discovery.Reason),
+		)
+	default:
+		log.V(1).Info("discovery failed; awaiting threshold before freezing",
+			"failureCount", failureCount,
+			"threshold", threshold,
+			"reason", truncateLogValue(discovery.Reason),
+		)
+	}
+}
+
 func nextDiscoveryFailureCount(resource *v1alpha1.PgBouncerAurora, discoveryFailed bool) int32 {
 	if resource == nil || !discoveryFailed {
 		return 0
@@ -45,60 +76,79 @@ func planReasonsMessage(plan planner.Output) string {
 	return message
 }
 
-func applyCauseForLog(reason string) string {
-	switch {
-	case strings.HasPrefix(reason, "configmap-missing:"):
-		return strings.Replace(reason, "configmap-missing:", "create-configmap:", 1)
-	case strings.HasPrefix(reason, "deployment-missing:"):
-		return strings.Replace(reason, "deployment-missing:", "create-deployment:", 1)
-	case strings.HasPrefix(reason, "service-missing:"):
-		return strings.Replace(reason, "service-missing:", "create-service:", 1)
-	}
-	switch reason {
-	case "generation-or-never-applied":
-		return "initial-or-spec-change"
-	case "desired-state-changed":
-		return "sync-observed-topology"
-	case "removed-instance-retention-expired":
-		return "cleanup-retained-instance"
-	case "configmap-drifted":
-		return "sync-configmap"
-	case "deployment-template-drifted":
-		return "sync-deployment-template"
-	case "retained-template-membership-drifted":
-		return "detach-retained-instance-template"
-	case "stale-role-service-exists":
-		return "cleanup-stale-role-service"
-	case "service-drifted":
-		return "sync-service"
-	case "pod-membership-label-drifted":
-		return "sync-live-pod-membership"
-	case "no-change", "frozen":
-		return reason
+// topologyEventMessage renders a topology apply as a human sentence, e.g.
+// "failover: writer pg-poc-0 -> pg-poc-1" or "readers added: pg-poc-2".
+func topologyEventMessage(report topologyEventLog) string {
+	switch report.Event {
+	case "failover":
+		return fmt.Sprintf("failover: writer %s -> %s", report.OldWriter, report.NewWriter)
+	case "reader_membership_changed":
+		return fmt.Sprintf("readers changed: +%s / -%s",
+			strings.Join(report.AddedReaders, ","), strings.Join(report.RemovedReaders, ","))
+	case "reader_added":
+		return "readers added: " + strings.Join(report.AddedReaders, ",")
+	case "reader_removed":
+		return "readers removed: " + strings.Join(report.RemovedReaders, ",")
 	default:
-		return truncateLogValue(reason)
+		return "membership updated"
 	}
 }
 
-func membershipLogFields(beforeWriter, afterWriter, beforeReader, afterReader []string) []any {
-	return []any{
-		"writerBefore", formatMemberList(beforeWriter),
-		"writerAfter", formatMemberList(afterWriter),
-		"writerAdded", formatMemberList(stringSetDiff(afterWriter, beforeWriter)),
-		"writerRemoved", formatMemberList(stringSetDiff(beforeWriter, afterWriter)),
-		"readerBefore", formatMemberList(beforeReader),
-		"readerAfter", formatMemberList(afterReader),
-		"readerAdded", formatMemberList(stringSetDiff(afterReader, beforeReader)),
-		"readerRemoved", formatMemberList(stringSetDiff(beforeReader, afterReader)),
+// membershipTransitionFields emits only the parts of the membership that
+// actually changed, in transition form (writer: a -> b, readers +x/-y), so a
+// routine apply line stays short instead of listing eight before/after fields.
+func membershipTransitionFields(beforeWriter, afterWriter, beforeReader, afterReader []string) []any {
+	fields := make([]any, 0, 4)
+	if before, after := formatMemberList(beforeWriter), formatMemberList(afterWriter); before != after {
+		fields = append(fields, "writer", memberTransition(before, after))
 	}
+	readersAdded := formatMemberList(stringSetDiff(afterReader, beforeReader))
+	readersRemoved := formatMemberList(stringSetDiff(beforeReader, afterReader))
+	if readersAdded != "" {
+		fields = append(fields, "readersAdded", readersAdded)
+	}
+	if readersRemoved != "" {
+		fields = append(fields, "readersRemoved", readersRemoved)
+	}
+	return fields
 }
 
-func failoverWindowLogFields(window v1alpha1.FailoverWindowStatus, now metav1.Time) []any {
-	return []any{
-		"failoverWindowActive", failoverWindowStatusActive(window, now),
-		"failoverWindowOldWriter", window.OldWriter,
-		"failoverWindowNewWriter", window.NewWriter,
+func memberTransition(before, after string) string {
+	if before == "" {
+		before = "none"
 	}
+	if after == "" {
+		after = "none"
+	}
+	return before + " -> " + after
+}
+
+// topologyChangeMessage renders a discovery topology diff as a human sentence,
+// leading with the failover if a reader was promoted to writer.
+func topologyChangeMessage(diff topologyLogDiff, writer, reader int) string {
+	parts := make([]string, 0, 3)
+	for _, changed := range diff.Changed {
+		name := changed
+		if idx := strings.Index(changed, ":"); idx >= 0 {
+			name = changed[:idx]
+		}
+		if strings.Contains(changed, "role=") && strings.Contains(changed, "->"+string(domain.RoleWriter)) {
+			parts = append(parts, fmt.Sprintf("failover: %s promoted to writer", name))
+		}
+	}
+	if len(diff.Added) > 0 {
+		parts = append(parts, "instances joined: "+strings.Join(diff.Added, ","))
+	}
+	if len(diff.Removed) > 0 {
+		parts = append(parts, "instances left: "+strings.Join(diff.Removed, ","))
+	}
+	if len(parts) == 0 && len(diff.Changed) > 0 {
+		parts = append(parts, "topology changed: "+strings.Join(diff.Changed, "; "))
+	}
+	if len(parts) == 0 {
+		parts = append(parts, "topology changed")
+	}
+	return fmt.Sprintf("%s (now %dw/%dr)", strings.Join(parts, "; "), writer, reader)
 }
 
 func formatMemberList(values []string) string {
@@ -156,19 +206,19 @@ func topologyDiffForLog(instances []domain.InstanceObservation, statuses []v1alp
 func topologyChangeSummary(status v1alpha1.InstanceTopologyStatus, instance domain.InstanceObservation) string {
 	changes := make([]string, 0, 5)
 	if status.Role != instance.Role {
-		changes = append(changes, fmt.Sprintf("role=%s->%s", status.Role, instance.Role))
+		changes = append(changes, fmt.Sprintf("role=%s->%s", noneIfEmpty(string(status.Role)), noneIfEmpty(string(instance.Role))))
 	}
 	if status.Endpoint != instance.Endpoint {
-		changes = append(changes, fmt.Sprintf("endpoint=%s->%s", status.Endpoint, instance.Endpoint))
+		changes = append(changes, fmt.Sprintf("endpoint=%s->%s", noneIfEmpty(status.Endpoint), noneIfEmpty(instance.Endpoint)))
 	}
 	if status.Port != instance.Port {
 		changes = append(changes, fmt.Sprintf("port=%d->%d", status.Port, instance.Port))
 	}
 	if status.AvailabilityZone != instance.AvailabilityZone {
-		changes = append(changes, fmt.Sprintf("az=%s->%s", status.AvailabilityZone, instance.AvailabilityZone))
+		changes = append(changes, fmt.Sprintf("az=%s->%s", noneIfEmpty(status.AvailabilityZone), noneIfEmpty(instance.AvailabilityZone)))
 	}
 	if status.DbiResourceId != instance.DbiResourceId {
-		changes = append(changes, fmt.Sprintf("dbiResourceId=%s->%s", status.DbiResourceId, instance.DbiResourceId))
+		changes = append(changes, fmt.Sprintf("dbiResourceId=%s->%s", noneIfEmpty(status.DbiResourceId), noneIfEmpty(instance.DbiResourceId)))
 	}
 	return strings.Join(changes, ",")
 }
@@ -182,19 +232,18 @@ func logMonitorHealthEvents(log logr.Logger, rawHealthy int, rawUnhealthy int, p
 	effectiveUnhealthy := countPlanUnhealthy(plans)
 	effectiveInstances := len(plans)
 	if rawUnhealthy > 0 {
-		log.V(1).Info("monitor observed unhealthy backends",
-			"rawHealthy", rawHealthy,
-			"rawUnhealthy", rawUnhealthy,
-			"effectiveHealthy", effectiveHealthy,
-			"effectiveUnhealthy", effectiveUnhealthy,
+		log.V(1).Info("monitor probed unhealthy backends",
+			"probed", rawHealthy,
+			"probedUnhealthy", rawUnhealthy,
+			"serving", effectiveHealthy,
+			"notServing", effectiveUnhealthy,
 			"instances", effectiveInstances,
 		)
 	}
 	if len(diff.Changed) > 0 {
-		log.Info("backend health changed",
-			"changed", diff.Changed,
-			"healthy", effectiveHealthy,
-			"unhealthy", effectiveUnhealthy,
+		log.Info("backend health changed: "+strings.Join(diff.Changed, "; "),
+			"serving", effectiveHealthy,
+			"notServing", effectiveUnhealthy,
 			"instances", effectiveInstances,
 		)
 	}
@@ -215,20 +264,18 @@ func healthDiffForLog(statuses []v1alpha1.InstanceStatus, plans []domain.Instanc
 		}
 		current[plan.Name] = plan
 	}
+	// Report only genuine health transitions for instances present in both
+	// snapshots. Instances appearing or leaving the set are topology changes,
+	// already logged by discovery ("instances joined/left"); emitting them here
+	// too would mix topology events into the health log and duplicate discovery.
 	diff := healthLogDiff{}
 	for name, plan := range current {
 		status, ok := previous[name]
 		if !ok {
-			diff.Changed = append(diff.Changed, fmt.Sprintf("%s:added healthy=%t ready=%d/%d failureKind=%s reason=%s", name, plan.Healthy, plan.ReadyReplicas, plan.Replicas, plan.FailureKind, truncateLogValue(plan.Reason)))
 			continue
 		}
 		if changed := healthChangeSummary(status, plan); changed != "" {
 			diff.Changed = append(diff.Changed, fmt.Sprintf("%s:%s", name, changed))
-		}
-	}
-	for name := range previous {
-		if _, ok := current[name]; !ok {
-			diff.Changed = append(diff.Changed, fmt.Sprintf("%s:removed", name))
 		}
 	}
 	sort.Strings(diff.Changed)
@@ -244,7 +291,16 @@ func healthChangeSummary(status v1alpha1.InstanceStatus, plan domain.InstancePla
 		changes = append(changes, fmt.Sprintf("ready=%d/%d->%d/%d", status.ReadyReplicas, status.DesiredReplicas, plan.ReadyReplicas, plan.Replicas))
 	}
 	if status.FailureKind != plan.FailureKind {
-		changes = append(changes, fmt.Sprintf("failureKind=%s->%s", status.FailureKind, plan.FailureKind))
+		changes = append(changes, fmt.Sprintf("failureKind=%s->%s", noneIfEmpty(status.FailureKind), noneIfEmpty(plan.FailureKind)))
 	}
 	return strings.Join(changes, ",")
+}
+
+// noneIfEmpty renders an empty transition side as "none" so a log never shows a
+// dangling "field=->value" or "field=value->".
+func noneIfEmpty(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "none"
+	}
+	return s
 }

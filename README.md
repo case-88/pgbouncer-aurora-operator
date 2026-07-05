@@ -633,7 +633,8 @@ Only the public operational flags are listed below. Discovery/Monitor execution 
 | `--k8s-api-timeout` | `K8S_API_TIMEOUT` or `10s` | Go duration | Timeout for each Kubernetes API request made by the operator. |
 | `--status-refresh-min-interval` | `STATUS_REFRESH_MIN_INTERVAL` or `5s` | Go duration | Minimum refresh interval for the cached snapshot the `/status` dashboard shows. |
 | `--status-recent-window` | `STATUS_RECENT_WINDOW` or `1m` | Go duration | Time window used to highlight recently changed `/status` items. Values are clamped to `1m`–`24h`. |
-| `--zap-devel` | `false` | boolean | Enable development-mode logging. |
+| `--log-format` | `LOG_FORMAT` or `pretty` | `pretty` \| `json` | Log encoder. `pretty` prints a human-readable single line per event (event-centric message, hierarchical logger name, local timestamp); `json` prints structured JSON with an ISO 8601 timestamp for log pipelines such as CloudWatch/Datadog. klog output (leader election, etc.) is routed through the same encoder. |
+| `--zap-devel` | `false` | boolean | Development-mode logging. Lowers the level so `V(1)` trace lines are shown. Independent of `--log-format`; leave off in production. |
 
 The operator detects its Deployment identity from `POD_NAME`/`POD_NAMESPACE`
 and the owner chain `Pod -> ReplicaSet -> Deployment`. That identity is used

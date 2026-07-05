@@ -43,11 +43,24 @@ type HealthStatus struct {
 	ReadyReplicas int32
 }
 
+// FailureKind* classify why a backend health check did not pass. They are set
+// by the monitor (see internal/monitor/probe.go) and logged verbatim as
+// "failureKind"; keep the string values stable since operators grep them.
 const (
-	FailureKindPodNotReady   = "pod-not-ready"
+	// FailureKindPodNotReady: the PgBouncer Pod backing the instance is not
+	// Ready, so no database probe was attempted against it.
+	FailureKindPodNotReady = "pod-not-ready"
+	// FailureKindConnectFailed: the probe could not establish a connection to the
+	// backend (failed to connect, connection refused/reset, dial/DNS error, or
+	// timeout / deadline exceeded).
 	FailureKindConnectFailed = "connect-failed"
-	FailureKindRoleMismatch  = "role-mismatch"
-	FailureKindQueryFailed   = "query-failed"
+	// FailureKindRoleMismatch: the backend answered but reported a different role
+	// than expected. Typically a transient state during an in-progress failover,
+	// before discovery re-settles Writer/Reader roles.
+	FailureKindRoleMismatch = "role-mismatch"
+	// FailureKindQueryFailed: the connection succeeded but the health/role probe
+	// query itself returned an error.
+	FailureKindQueryFailed = "query-failed"
 )
 
 type InstancePlan struct {

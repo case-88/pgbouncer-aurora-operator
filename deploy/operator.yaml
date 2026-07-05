@@ -45,6 +45,9 @@ spec:
             - --max-concurrent-reconciles=$(MAX_CONCURRENT_RECONCILES)
             - --reconcile-min-interval=$(RECONCILE_MIN_INTERVAL)
             - --k8s-api-timeout=$(K8S_API_TIMEOUT)
+            # Log encoder: pretty (human-readable single line) or json
+            # (structured, for log pipelines like CloudWatch/Datadog).
+            - --log-format=$(LOG_FORMAT)
           env:
             - name: WATCH_NAMESPACE
               valueFrom:
@@ -70,6 +73,8 @@ spec:
               value: "1s"
             - name: K8S_API_TIMEOUT
               value: "10s"
+            - name: LOG_FORMAT
+              value: "pretty"
             - name: POD_NAME
               valueFrom:
                 fieldRef:

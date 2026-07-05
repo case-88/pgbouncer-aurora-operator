@@ -84,6 +84,20 @@ func TestRDSMetadataWorkerCoalescesRequestedRefreshes(t *testing.T) {
 	}
 }
 
+func TestRequestedRefreshReasonsDeduplicatesAndSorts(t *testing.T) {
+	requests := []RDSMetadataRefreshRequest{
+		{ClusterName: "pg-b", Reason: "reader-add,writer-change"},
+		{ClusterName: "pg-a", Reason: " reader-remove "},
+		{ClusterName: "pg-a", Reason: "reader-add"},
+		{ClusterName: "pg-c"},
+	}
+
+	got := requestedRefreshReasons(requests)
+	if got != "reader-add,reader-remove,writer-change" {
+		t.Fatalf("requested reasons = %q", got)
+	}
+}
+
 func TestRDSMetadataWorkerRefreshesBlueGreenOnlyForAliasRequests(t *testing.T) {
 	requests := make(chan RDSMetadataRefreshRequest, 2)
 	requests <- RDSMetadataRefreshRequest{ClusterName: "pg-a", Reason: "reader-add"}
