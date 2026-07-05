@@ -208,5 +208,8 @@ services:
 
 # Topology and traffic membership policy.
 topologyPolicy:
+  # Remove a missing instance from role Service traffic after both thresholds pass.
+  removeAfterMissingCount: 3
+  removeAfterMissingSeconds: 10
   # Retain removed per-instance resources for this duration before cleanup.
   removedInstanceRetention: 1h

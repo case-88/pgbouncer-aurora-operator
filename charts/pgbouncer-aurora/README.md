@@ -110,6 +110,8 @@ The values file is intentionally close to `deploy/cr.yaml`:
 - `monitor.*` renders `spec.monitor`
 - `pgbouncer.*` renders `spec.pgbouncer`
 - `services.*` renders `spec.services`
+- `topologyPolicy.removeAfterMissingCount` renders `spec.topologyPolicy.removeAfterMissingCount`
+- `topologyPolicy.removeAfterMissingSeconds` renders `spec.topologyPolicy.removeAfterMissingSeconds`
 - `topologyPolicy.removedInstanceRetention` renders `spec.topologyPolicy.removedInstanceRetention`
 
 `pgbouncer.image` is required. The project publishes the operator image, not a

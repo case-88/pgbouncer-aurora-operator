@@ -577,6 +577,8 @@ Because direct per-instance targeting depends on per-instance Services, a per-in
 
 | Option | Required | Default | Unit | Description |
 |---|---:|---|---|---|
+| `spec.topologyPolicy.removeAfterMissingCount` | No | `3` | count | Minimum consecutive discovery misses before a missing instance can be removed from role Service traffic. |
+| `spec.topologyPolicy.removeAfterMissingSeconds` | No | `10` | seconds | Minimum elapsed time since the first discovery miss before a missing instance can be removed from role Service traffic. Both count and seconds must be satisfied. |
 | `spec.topologyPolicy.removedInstanceRetention` | No | `1h` | Go duration | How long to retain a removed instance's ConfigMap/Deployment/Service before deletion. |
 
 > [!NOTE]

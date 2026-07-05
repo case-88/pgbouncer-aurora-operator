@@ -134,7 +134,13 @@ type PerInstanceServiceSpec struct {
 }
 
 type TopologyPolicySpec struct {
-	RemovedInstanceRetention metav1.Duration `json:"removedInstanceRetention,omitempty"`
+	// +kubebuilder:default=3
+	// +kubebuilder:validation:Minimum=1
+	RemoveAfterMissingCount int32 `json:"removeAfterMissingCount,omitempty"`
+	// +kubebuilder:default=10
+	// +kubebuilder:validation:Minimum=1
+	RemoveAfterMissingSeconds int32           `json:"removeAfterMissingSeconds,omitempty"`
+	RemovedInstanceRetention  metav1.Duration `json:"removedInstanceRetention,omitempty"`
 }
 
 type PgBouncerAuroraStatus struct {

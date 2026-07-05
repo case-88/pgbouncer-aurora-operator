@@ -1211,6 +1211,8 @@ func TestPlanFallbacksWhileMissingReaderIsPreserved(t *testing.T) {
 }
 
 func TestPlanDropsMissingReaderAtRemoveThreshold(t *testing.T) {
+	now := metav1.NewTime(time.Now().Truncate(time.Second))
+	past := metav1.NewTime(now.Add(-11 * time.Second))
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.RecoveryThreshold = 1
 	resource.Status.LastAppliedMembership.Reader = []string{"db-old"}
@@ -1220,9 +1222,11 @@ func TestPlanDropsMissingReaderAtRemoveThreshold(t *testing.T) {
 		DiscoveryTrusted: true,
 		Discovered:       []domain.InstanceObservation{{Name: "db-new", Role: domain.RoleWriter}},
 		Health:           map[string]domain.HealthStatus{"db-new": {Healthy: true}},
+		Now:              now,
 		MissingInstances: []v1alpha1.MissingInstanceStatus{{
-			InstanceName: "db-old",
-			MissingCount: 3,
+			InstanceName:     "db-old",
+			MissingCount:     3,
+			FirstMissingTime: &past,
 		}},
 	})
 
@@ -1231,7 +1235,8 @@ func TestPlanDropsMissingReaderAtRemoveThreshold(t *testing.T) {
 	}
 }
 
-func TestPlanFallbacksToWriterAfterMissingReaderThreshold(t *testing.T) {
+func TestPlanPreservesMissingReaderUntilRemoveWindow(t *testing.T) {
+	now := metav1.NewTime(time.Now().Truncate(time.Second))
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.RecoveryThreshold = 1
 	resource.Status.LastAppliedMembership.Reader = []string{"db-old"}
@@ -1241,9 +1246,36 @@ func TestPlanFallbacksToWriterAfterMissingReaderThreshold(t *testing.T) {
 		DiscoveryTrusted: true,
 		Discovered:       []domain.InstanceObservation{{Name: "db-new", Role: domain.RoleWriter}},
 		Health:           map[string]domain.HealthStatus{"db-new": {Healthy: true}},
+		Now:              now,
 		MissingInstances: []v1alpha1.MissingInstanceStatus{{
-			InstanceName: "db-old",
-			MissingCount: 3,
+			InstanceName:     "db-old",
+			MissingCount:     3,
+			FirstMissingTime: &now,
+		}},
+	})
+
+	if !sameMembers(out.Membership.Reader, []string{"db-new", "db-old"}) {
+		t.Fatalf("missing reader should be preserved with writer fallback until removeAfterMissingSeconds passes: %#v", out.Membership.Reader)
+	}
+}
+
+func TestPlanFallbacksToWriterAfterMissingReaderThreshold(t *testing.T) {
+	now := metav1.NewTime(time.Now().Truncate(time.Second))
+	past := metav1.NewTime(now.Add(-11 * time.Second))
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Spec.Monitor.RecoveryThreshold = 1
+	resource.Status.LastAppliedMembership.Reader = []string{"db-old"}
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		Discovered:       []domain.InstanceObservation{{Name: "db-new", Role: domain.RoleWriter}},
+		Health:           map[string]domain.HealthStatus{"db-new": {Healthy: true}},
+		Now:              now,
+		MissingInstances: []v1alpha1.MissingInstanceStatus{{
+			InstanceName:     "db-old",
+			MissingCount:     3,
+			FirstMissingTime: &past,
 		}},
 	})
 

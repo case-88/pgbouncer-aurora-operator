@@ -113,6 +113,44 @@ func membershipTransitionFields(beforeWriter, afterWriter, beforeReader, afterRe
 	return fields
 }
 
+func trafficDetachFields(resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) []any {
+	detached := trafficDetachedInstancesAt(resource, plan, missingInstances, now)
+	if len(detached) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(detached))
+	details := make([]string, 0, len(detached))
+	seen := map[string]bool{}
+	threshold := missingDebounceThreshold(resource)
+	window := missingDebounceWindow(resource)
+	for _, missing := range missingInstances {
+		name := strings.TrimSpace(missing.InstanceName)
+		if name == "" || !detached[name] {
+			continue
+		}
+		seen[name] = true
+		names = append(names, name)
+		elapsed := "unknown"
+		if missing.FirstMissingTime != nil && !now.Time.IsZero() {
+			elapsed = now.Sub(missing.FirstMissingTime.Time).String()
+		}
+		details = append(details, fmt.Sprintf("%s:%d/%d,%s/%s", name, missing.MissingCount, threshold, elapsed, window.String()))
+	}
+	for name := range detached {
+		if !seen[name] {
+			names = append(names, name)
+			details = append(details, fmt.Sprintf("%s:unknown/%d,unknown/%s", name, threshold, window.String()))
+		}
+	}
+	sort.Strings(names)
+	sort.Strings(details)
+	return []any{
+		"trafficDetached", strings.Join(names, ","),
+		"trafficDetachReason", trafficDetachReasonMissingRemoveThreshold,
+		"missingThreshold", strings.Join(details, ";"),
+	}
+}
+
 func memberTransition(before, after string) string {
 	if before == "" {
 		before = "none"

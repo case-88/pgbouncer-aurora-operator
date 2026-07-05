@@ -76,6 +76,7 @@ const (
 	minCheckInterval         = time.Second
 	defaultMaxReconciles     = 64
 	missingDebounceCount     = int32(3)
+	missingDebounceDuration  = 10 * time.Second
 )
 
 func (r *PgBouncerAuroraReconciler) refreshResourceFromAPI(ctx context.Context, key types.NamespacedName, resource *v1alpha1.PgBouncerAurora) error {
@@ -331,6 +332,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		applyFields = append(applyFields, membershipTransitionFields(
 			resource.Status.LastAppliedMembership.Writer, plan.Membership.Writer,
 			resource.Status.LastAppliedMembership.Reader, plan.Membership.Reader)...)
+		applyFields = append(applyFields, trafficDetachFields(resource, plan, applyMissingInstances, now)...)
 		if eventReport.Event != "" {
 			applyFields = append(applyFields, "reason", applyReason)
 			log.Info(topologyEventMessage(eventReport), applyFields...)
@@ -549,6 +551,10 @@ const (
 	// deployment, or service) when an expected managed resource is absent and
 	// must be created.
 	applyReasonMissingSuffix = "-missing:"
+	// trafficDetachReasonMissingRemoveThreshold: a missing instance satisfied
+	// both removeAfterMissingCount and removeAfterMissingSeconds, so retained
+	// PgBouncer resources stay around but stop serving role Service traffic.
+	trafficDetachReasonMissingRemoveThreshold = "missing-remove-threshold"
 )
 
 func (r *PgBouncerAuroraReconciler) shouldApplyPlan(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, discoveryRan bool, monitorRan bool, now metav1.Time) (bool, string, error) {
@@ -1716,8 +1722,8 @@ func (r *PgBouncerAuroraReconciler) patchMissingPreviousWriterTemplates(ctx cont
 }
 
 // detachRetainedInstanceTemplates strips Writer/Reader Service membership
-// labels and marks traffic=none on Deployments of instances past
-// missingDebounceCount.
+// labels and marks traffic=none on Deployments of instances that satisfied
+// removeAfterMissingCount and removeAfterMissingSeconds.
 // removedInstanceRetention preserves the resources, not traffic membership:
 // the resulting rollout replaces pods with ones that never match the role
 // Service selectors, draining stale client connections gracefully. The role
@@ -1934,14 +1940,31 @@ func (r *PgBouncerAuroraReconciler) cleanupRemovedInstanceResources(
 }
 
 func removedInstanceReadyForDelete(resource *v1alpha1.PgBouncerAurora, missing v1alpha1.MissingInstanceStatus, now metav1.Time) bool {
-	if missing.InstanceName == "" || missing.MissingCount < missingDebounceThreshold() || missing.FirstMissingTime == nil {
+	if !missingRemovalReady(resource, missing, now) {
 		return false
 	}
 	return now.Sub(missing.FirstMissingTime.Time) >= removedInstanceRetention(resource)
 }
 
-func missingDebounceThreshold() int32 {
+func missingRemovalReady(resource *v1alpha1.PgBouncerAurora, missing v1alpha1.MissingInstanceStatus, now metav1.Time) bool {
+	if missing.InstanceName == "" || missing.MissingCount < missingDebounceThreshold(resource) || missing.FirstMissingTime == nil || now.Time.IsZero() {
+		return false
+	}
+	return now.Sub(missing.FirstMissingTime.Time) >= missingDebounceWindow(resource)
+}
+
+func missingDebounceThreshold(resource *v1alpha1.PgBouncerAurora) int32 {
+	if resource != nil && resource.Spec.TopologyPolicy.RemoveAfterMissingCount > 0 {
+		return resource.Spec.TopologyPolicy.RemoveAfterMissingCount
+	}
 	return missingDebounceCount
+}
+
+func missingDebounceWindow(resource *v1alpha1.PgBouncerAurora) time.Duration {
+	if resource != nil && resource.Spec.TopologyPolicy.RemoveAfterMissingSeconds > 0 {
+		return time.Duration(resource.Spec.TopologyPolicy.RemoveAfterMissingSeconds) * time.Second
+	}
+	return missingDebounceDuration
 }
 
 func removedInstanceRetention(resource *v1alpha1.PgBouncerAurora) time.Duration {
@@ -1976,12 +1999,11 @@ func instanceLifecycleStateFor(resource *v1alpha1.PgBouncerAurora, plan planner.
 			state.Disabled[instance.Name] = true
 		}
 	}
-	threshold := missingDebounceThreshold()
 	for _, missing := range missingInstances {
 		if missing.InstanceName == "" || state.Active[missing.InstanceName] {
 			continue
 		}
-		if missing.MissingCount < threshold || failoverWindowProtectsMissingWriter(resource, missing, now) {
+		if !missingRemovalReady(resource, missing, now) || failoverWindowProtectsMissingWriter(resource, missing, now) {
 			state.MissingPreserved[missing.InstanceName] = true
 			continue
 		}
@@ -2350,9 +2372,9 @@ func desiredPodMembershipIntent(labels map[string]string, instanceName string, w
 	}
 	currentRole := v1alpha1.Role(labels[render.LabelRole])
 	if detached[instanceName] {
-		// The instance exceeded missingDebounceCount and is only retained
-		// for resource cleanup. Keep the last observed role label for
-		// observability but never revive Service membership from it.
+		// The instance satisfied the missing removal policy and is only
+		// retained for resource cleanup. Keep the last observed role label
+		// for observability but never revive Service membership from it.
 		intent.Writer = false
 		intent.Reader = false
 		intent.Traffic = render.TrafficNoneValue
@@ -2475,8 +2497,8 @@ func activePlanInstances(instances []domain.InstancePlan) []domain.InstancePlan 
 	return out
 }
 
-// trafficDetachedInstances returns instances that exceeded
-// missingDebounceCount and are only retained for resource cleanup.
+// trafficDetachedInstancesAt returns instances that satisfied the missing
+// removal policy and are only retained for resource cleanup.
 // removedInstanceRetention preserves resources, not traffic membership, so
 // these instances must not hold Writer/Reader Service membership labels.
 // Instances present in the current plan are excluded so a reappeared
@@ -2484,10 +2506,6 @@ func activePlanInstances(instances []domain.InstancePlan) []domain.InstancePlan 
 // missingInstances must be the slice computed by the current reconcile (not
 // resource.Status.MissingInstances) so detachment applies in the same
 // reconcile that crosses the threshold.
-func trafficDetachedInstances(resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus) map[string]bool {
-	return trafficDetachedInstancesAt(resource, plan, missingInstances, metav1.Time{})
-}
-
 func trafficDetachedInstancesAt(resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) map[string]bool {
 	return instanceLifecycleStateFor(resource, plan, missingInstances, now).TrafficDetached
 }
@@ -2653,7 +2671,7 @@ func missingInstancesFor(resource *v1alpha1.PgBouncerAurora, discovery domain.Di
 		if missing.InstanceName == "" {
 			continue
 		}
-		if current[missing.InstanceName] && !retainCurrentMissingInstance(discovery, missing, currentRDSDeleting[missing.InstanceName]) {
+		if current[missing.InstanceName] && !retainCurrentMissingInstance(resource, discovery, missing, currentRDSDeleting[missing.InstanceName]) {
 			continue
 		}
 		existing[missing.InstanceName] = missing
@@ -2687,12 +2705,12 @@ func missingInstancesFor(resource *v1alpha1.PgBouncerAurora, discovery domain.Di
 		item.MissingCount++
 		if currentRDSDeleting[name] {
 			item.Reason = v1alpha1.MissingInstanceReasonRDSDeleting
-			if item.MissingCount < missingDebounceThreshold() {
-				item.MissingCount = missingDebounceThreshold()
+			if item.MissingCount < missingDebounceThreshold(resource) {
+				item.MissingCount = missingDebounceThreshold(resource)
 			}
 		}
-		if shouldBypassMissingDebounceWithRDSMetadata(discovery, previous[name]) && item.MissingCount < missingDebounceThreshold() {
-			item.MissingCount = missingDebounceThreshold()
+		if shouldBypassMissingDebounceWithRDSMetadata(discovery, previous[name]) && item.MissingCount < missingDebounceThreshold(resource) {
+			item.MissingCount = missingDebounceThreshold(resource)
 		}
 		if item.FirstMissingTime == nil {
 			item.FirstMissingTime = cloneTime(now)
@@ -2738,8 +2756,8 @@ func discoveredRDSDeletingReaders(discovery domain.DiscoveryResult) map[string]b
 	return out
 }
 
-func retainCurrentMissingInstance(discovery domain.DiscoveryResult, missing v1alpha1.MissingInstanceStatus, currentRDSDeleting bool) bool {
-	if missing.Reason != v1alpha1.MissingInstanceReasonRDSDeleting || missing.MissingCount < missingDebounceThreshold() {
+func retainCurrentMissingInstance(resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, missing v1alpha1.MissingInstanceStatus, currentRDSDeleting bool) bool {
+	if missing.Reason != v1alpha1.MissingInstanceReasonRDSDeleting || missing.MissingCount < missingDebounceThreshold(resource) {
 		return false
 	}
 	if currentRDSDeleting {

@@ -362,6 +362,16 @@ spec:
                   type: object
                   default: {}
                   properties:
+                    removeAfterMissingCount:
+                      type: integer
+                      format: int32
+                      minimum: 1
+                      default: 3
+                    removeAfterMissingSeconds:
+                      type: integer
+                      format: int32
+                      minimum: 1
+                      default: 10
                     removedInstanceRetention:
                       type: string
                       default: 1h

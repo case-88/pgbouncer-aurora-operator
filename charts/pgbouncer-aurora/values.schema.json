@@ -117,6 +117,8 @@
     "topologyPolicy": {
       "type": "object",
       "properties": {
+        "removeAfterMissingCount": { "type": "integer", "minimum": 1 },
+        "removeAfterMissingSeconds": { "type": "integer", "minimum": 1 },
         "removedInstanceRetention": { "type": "string" }
       }
     }

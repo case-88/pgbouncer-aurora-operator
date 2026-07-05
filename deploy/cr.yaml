@@ -182,5 +182,7 @@ spec:
   # Topology policy controls how aggressively the operator changes traffic
   # membership when topology, health, or scheduling metadata changes.
   topologyPolicy:
+    removeAfterMissingCount: 3
+    removeAfterMissingSeconds: 10
     # Retain removed per-instance resources for this duration before cleanup.
     removedInstanceRetention: 1h

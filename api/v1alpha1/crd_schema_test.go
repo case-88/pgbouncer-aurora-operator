@@ -51,7 +51,10 @@ func TestCRDRequiresRuntimeCriticalFields(t *testing.T) {
 
 	topologyPolicy := objectAt(t, specSchema, "properties", "topologyPolicy")
 	assertPropertyAbsent(t, topologyPolicy, "writerChangeConnectionHandling")
-	assertPropertyAbsent(t, topologyPolicy, "removeAfterMissingCount")
+	assertDefault(t, objectAt(t, topologyPolicy, "properties", "removeAfterMissingCount"), float64(3))
+	assertMinimum(t, objectAt(t, topologyPolicy, "properties", "removeAfterMissingCount"), 1)
+	assertDefault(t, objectAt(t, topologyPolicy, "properties", "removeAfterMissingSeconds"), float64(10))
+	assertMinimum(t, objectAt(t, topologyPolicy, "properties", "removeAfterMissingSeconds"), 1)
 	assertPropertyAbsent(t, topologyPolicy, "readerEmptyFallback")
 	assertPropertyAbsent(t, topologyPolicy, "zoneAware")
 }
