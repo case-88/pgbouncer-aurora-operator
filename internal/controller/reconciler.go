@@ -226,8 +226,10 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		missingInstances = missingInstancesFor(resource, discovery, discoveryRan, now)
 	}
 
+	effectiveResource := resource.DeepCopy()
+	effectiveResource.Status.FailoverWindow = effectiveFailoverWindowStatus(effectiveResource.Status.FailoverWindow, effectiveResource, discovery, planner.Output{}, missingInstances, now)
 	plan := planner.Plan(planner.Input{
-		Resource:         resource,
+		Resource:         effectiveResource,
 		DiscoveryTrusted: discovery.Trusted,
 		Discovered:       discovery.Instances,
 		Health:           health,
@@ -237,9 +239,28 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		RDSMetadata:      discovery.RDSMetadata,
 		Now:              now,
 	})
-	if err := r.applyWriterFailoverFastPath(ctx, resource, discovery, &plan); err != nil {
+	if err := r.applyWriterFailoverFastPath(ctx, effectiveResource, discovery, &plan); err != nil {
 		return ctrl.Result{}, err
 	}
+	finalWindow := effectiveFailoverWindowStatus(effectiveResource.Status.FailoverWindow, effectiveResource, discovery, plan, missingInstances, now)
+	if hashObject(finalWindow) != hashObject(effectiveResource.Status.FailoverWindow) {
+		effectiveResource.Status.FailoverWindow = finalWindow
+		plan = planner.Plan(planner.Input{
+			Resource:         effectiveResource,
+			DiscoveryTrusted: discovery.Trusted,
+			Discovered:       discovery.Instances,
+			Health:           health,
+			CachedHealth:     cachedHealth,
+			MissingInstances: missingInstances,
+			RDSMetadataFresh: discovery.RDSMetadataFresh,
+			RDSMetadata:      discovery.RDSMetadata,
+			Now:              now,
+		})
+		if err := r.applyWriterFailoverFastPath(ctx, effectiveResource, discovery, &plan); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	resource = effectiveResource
 	if monitorRan && monitorErr == "" {
 		logMonitorHealthEvents(log, rawHealthy, rawUnhealthy, plan.Instances, healthDiffForLog(resource.Status.Instances, plan.Instances))
 	}
@@ -253,7 +274,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	if shouldApply {
 		planLog = log
 	}
-	planLog.Info("plan evaluated",
+	planFields := []any{
 		"apply", shouldApply,
 		"applyCause", applyCauseForLog(applyReason),
 		"frozen", plan.Frozen,
@@ -261,7 +282,9 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		"writerMembers", len(plan.Membership.Writer),
 		"readerMembers", len(plan.Membership.Reader),
 		"missingInstances", len(missingInstances),
-	)
+	}
+	planFields = append(planFields, failoverWindowLogFields(resource.Status.FailoverWindow, now)...)
+	planLog.Info("plan evaluated", planFields...)
 	if plan.Frozen && !conditionStatusIs(resource.Status.Conditions, "Frozen", metav1.ConditionTrue) {
 		log.Error(logReasonError(planReasonsMessage(plan)), "plan frozen",
 			"apply", shouldApply,
@@ -289,6 +312,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 				"removedReaders", eventReport.RemovedReaders,
 			}
 			fields = append(fields, membershipLogFields(resource.Status.LastAppliedMembership.Writer, plan.Membership.Writer, resource.Status.LastAppliedMembership.Reader, plan.Membership.Reader)...)
+			fields = append(fields, failoverWindowLogFields(resource.Status.FailoverWindow, now)...)
 			log.Info("topology event detected", fields...)
 		}
 		applyStarted := time.Now()
@@ -325,7 +349,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			log.Error(err, "apply role services failed")
 			return ctrl.Result{}, err
 		}
-		log.Info("apply completed",
+		applyFields := []any{
 			"duration", time.Since(applyStarted).String(),
 			"applyCause", applyCauseForLog(applyReason),
 			"writerBefore", formatMemberList(resource.Status.LastAppliedMembership.Writer),
@@ -336,7 +360,9 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			"readerAfter", formatMemberList(plan.Membership.Reader),
 			"readerAdded", formatMemberList(stringSetDiff(plan.Membership.Reader, resource.Status.LastAppliedMembership.Reader)),
 			"readerRemoved", formatMemberList(stringSetDiff(resource.Status.LastAppliedMembership.Reader, plan.Membership.Reader)),
-		)
+		}
+		applyFields = append(applyFields, failoverWindowLogFields(resource.Status.FailoverWindow, now)...)
+		log.Info("apply completed", applyFields...)
 		if eventReport.Event != "" {
 			fields := []any{
 				"event", eventReport.Event,
@@ -349,6 +375,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 				"duration", time.Since(applyStarted).String(),
 			}
 			fields = append(fields, membershipLogFields(resource.Status.LastAppliedMembership.Writer, plan.Membership.Writer, resource.Status.LastAppliedMembership.Reader, plan.Membership.Reader)...)
+			fields = append(fields, failoverWindowLogFields(resource.Status.FailoverWindow, now)...)
 			log.Info("topology event handled", fields...)
 		}
 	}
@@ -1346,6 +1373,58 @@ func failoverWindowStatus(current v1alpha1.FailoverWindowStatus, resource *v1alp
 		return newFailoverWindowStatus(oldWriter, current.NewWriter, now)
 	}
 	return current
+}
+
+func effectiveFailoverWindowStatus(current v1alpha1.FailoverWindowStatus, resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) v1alpha1.FailoverWindowStatus {
+	window := failoverWindowStatus(current, resource, discovery, plan, now)
+	if failoverWindowStatusActive(window, now) {
+		return window
+	}
+	if reconstructed := reconstructFailoverWindowFromMissingOldWriter(resource, plan, missingInstances, now); failoverWindowStatusActive(reconstructed, now) {
+		return reconstructed
+	}
+	return window
+}
+
+func failoverWindowStatusActive(window v1alpha1.FailoverWindowStatus, now metav1.Time) bool {
+	return !now.Time.IsZero() &&
+		window.ExpiresAt != nil &&
+		window.ExpiresAt.After(now.Time)
+}
+
+func reconstructFailoverWindowFromMissingOldWriter(resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) v1alpha1.FailoverWindowStatus {
+	if resource == nil || now.Time.IsZero() {
+		return v1alpha1.FailoverWindowStatus{}
+	}
+	newWriter := singleString(plan.Membership.Writer)
+	if newWriter == "" {
+		return v1alpha1.FailoverWindowStatus{}
+	}
+	appliedReaders := stringSet(resource.Status.LastAppliedMembership.Reader)
+	for _, missing := range missingInstances {
+		if missing.InstanceName == "" ||
+			missing.InstanceName == newWriter ||
+			missing.Role != v1alpha1.RoleWriter ||
+			!appliedReaders[missing.InstanceName] ||
+			removedInstanceReadyForDelete(resource, missing, now) {
+			continue
+		}
+		startedAt := missing.FirstMissingTime
+		if startedAt == nil {
+			startedAt = missing.LastMissingTime
+		}
+		if startedAt == nil {
+			startedAt = &now
+		}
+		expiresAt := metav1.NewTime(startedAt.Add(defaultFailoverWindow))
+		return v1alpha1.FailoverWindowStatus{
+			OldWriter: missing.InstanceName,
+			NewWriter: newWriter,
+			StartedAt: cloneTimePtr(startedAt),
+			ExpiresAt: &expiresAt,
+		}
+	}
+	return v1alpha1.FailoverWindowStatus{}
 }
 
 func newFailoverWindowStatus(oldWriter string, newWriter string, now metav1.Time) v1alpha1.FailoverWindowStatus {
@@ -2437,7 +2516,7 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 		if discovery.Trusted && !discoveryRan && hashObject(fresh.Status.MissingInstances) != hashObject(missingInstances) {
 			fresh.Status.MissingInstances = missingInstances
 		}
-		fresh.Status.FailoverWindow = failoverWindowStatus(fresh.Status.FailoverWindow, resource, discovery, plan, now)
+		fresh.Status.FailoverWindow = effectiveFailoverWindowStatus(fresh.Status.FailoverWindow, resource, discovery, plan, missingInstances, now)
 		if !plan.Frozen && ((monitorRan && !monitorStatusIsNewer) || len(fresh.Status.Instances) == 0) {
 			fresh.Status.Instances = instanceStatus(plan.Instances)
 		}

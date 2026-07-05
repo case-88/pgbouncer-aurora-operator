@@ -93,6 +93,14 @@ func membershipLogFields(beforeWriter, afterWriter, beforeReader, afterReader []
 	}
 }
 
+func failoverWindowLogFields(window v1alpha1.FailoverWindowStatus, now metav1.Time) []any {
+	return []any{
+		"failoverWindowActive", failoverWindowStatusActive(window, now),
+		"failoverWindowOldWriter", window.OldWriter,
+		"failoverWindowNewWriter", window.NewWriter,
+	}
+}
+
 func formatMemberList(values []string) string {
 	if len(values) == 0 {
 		return ""

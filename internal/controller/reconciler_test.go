@@ -1795,6 +1795,39 @@ func TestTrafficDetachedInstancesPreservesFailoverWindowOldWriter(t *testing.T) 
 	}
 }
 
+func TestEffectiveFailoverWindowReconstructsMissingOldWriterBeforeStatusRoundTrip(t *testing.T) {
+	now := metav1.Now()
+	resource := sampleResource()
+	resource.Status.LastAppliedMembership.Writer = []string{"db-new"}
+	resource.Status.LastAppliedMembership.Reader = []string{"db-new", "db-old"}
+	missing := []v1alpha1.MissingInstanceStatus{{
+		InstanceName:     "db-old",
+		Role:             v1alpha1.RoleWriter,
+		MissingCount:     8,
+		FirstMissingTime: &now,
+		LastMissingTime:  &now,
+	}}
+	plan := planner.Output{
+		Instances: []domain.InstancePlan{{
+			InstanceObservation: domain.InstanceObservation{Name: "db-new", Role: domain.RoleWriter},
+			Healthy:             true,
+			ReadyReplicas:       1,
+		}},
+		Membership: domain.ServiceMembership{Writer: []string{"db-new"}, Reader: []string{"db-new"}},
+	}
+
+	window := effectiveFailoverWindowStatus(v1alpha1.FailoverWindowStatus{}, resource, domain.DiscoveryResult{Trusted: true}, plan, missing, now)
+	if window.OldWriter != "db-old" || window.NewWriter != "db-new" || window.StartedAt == nil || window.ExpiresAt == nil {
+		t.Fatalf("missing old writer should reconstruct effective failover window: %#v", window)
+	}
+	effective := resource.DeepCopy()
+	effective.Status.FailoverWindow = window
+	detached := trafficDetachedInstancesAt(effective, plan, missing, now)
+	if detached["db-old"] {
+		t.Fatalf("reconstructed failover window must protect old writer from traffic detach: %#v", detached)
+	}
+}
+
 func TestReconcileResumesFailoverWindowFromStatus(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)

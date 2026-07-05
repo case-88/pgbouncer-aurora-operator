@@ -349,7 +349,7 @@ func (s *Scheduler) updateDiscoveryStatus(ctx context.Context, resource *v1alpha
 			fresh.Status.MissingInstances = missing
 			fresh.Status.TopologyHash = hashObject(fresh.Status.LastKnownTopology.Instances)
 		}
-		fresh.Status.FailoverWindow = failoverWindowStatus(fresh.Status.FailoverWindow, fresh, discovery, planner.Output{}, now)
+		fresh.Status.FailoverWindow = effectiveFailoverWindowStatus(fresh.Status.FailoverWindow, fresh, discovery, planner.Output{}, missing, now)
 		fresh.Status.Conditions = discoveryOnlyConditions(fresh.Status.Conditions, discovery, discoveryFailed, now)
 		if beforeStatus == hashObject(fresh.Status) {
 			return nil
@@ -383,7 +383,7 @@ func (s *Scheduler) updateMonitorStatus(ctx context.Context, resource *v1alpha1.
 		fresh.Status.LastMonitorTime = &now
 		fresh.Status.Instances = instanceStatus(plan.Instances)
 		fresh.Status.ServiceSummary = serviceSummaryStatus(fresh, plan)
-		fresh.Status.FailoverWindow = failoverWindowStatus(fresh.Status.FailoverWindow, fresh, discovery, plan, now)
+		fresh.Status.FailoverWindow = effectiveFailoverWindowStatus(fresh.Status.FailoverWindow, fresh, discovery, plan, fresh.Status.MissingInstances, now)
 		fresh.Status.Conditions = conditionsFor(fresh, previousConditions, discovery, plan, monitorErr, now)
 		if beforeStatus == hashObject(fresh.Status) {
 			return nil
