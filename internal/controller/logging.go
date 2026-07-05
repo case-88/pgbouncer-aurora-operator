@@ -45,6 +45,63 @@ func planReasonsMessage(plan planner.Output) string {
 	return message
 }
 
+func applyCauseForLog(reason string) string {
+	switch {
+	case strings.HasPrefix(reason, "configmap-missing:"):
+		return strings.Replace(reason, "configmap-missing:", "create-configmap:", 1)
+	case strings.HasPrefix(reason, "deployment-missing:"):
+		return strings.Replace(reason, "deployment-missing:", "create-deployment:", 1)
+	case strings.HasPrefix(reason, "service-missing:"):
+		return strings.Replace(reason, "service-missing:", "create-service:", 1)
+	}
+	switch reason {
+	case "generation-or-never-applied":
+		return "initial-or-spec-change"
+	case "desired-state-changed":
+		return "sync-observed-topology"
+	case "removed-instance-retention-expired":
+		return "cleanup-retained-instance"
+	case "configmap-drifted":
+		return "sync-configmap"
+	case "deployment-template-drifted":
+		return "sync-deployment-template"
+	case "retained-template-membership-drifted":
+		return "detach-retained-instance-template"
+	case "stale-role-service-exists":
+		return "cleanup-stale-role-service"
+	case "service-drifted":
+		return "sync-service"
+	case "pod-membership-label-drifted":
+		return "sync-live-pod-membership"
+	case "no-change", "frozen":
+		return reason
+	default:
+		return truncateLogValue(reason)
+	}
+}
+
+func membershipLogFields(beforeWriter, afterWriter, beforeReader, afterReader []string) []any {
+	return []any{
+		"writerBefore", formatMemberList(beforeWriter),
+		"writerAfter", formatMemberList(afterWriter),
+		"writerAdded", formatMemberList(stringSetDiff(afterWriter, beforeWriter)),
+		"writerRemoved", formatMemberList(stringSetDiff(beforeWriter, afterWriter)),
+		"readerBefore", formatMemberList(beforeReader),
+		"readerAfter", formatMemberList(afterReader),
+		"readerAdded", formatMemberList(stringSetDiff(afterReader, beforeReader)),
+		"readerRemoved", formatMemberList(stringSetDiff(beforeReader, afterReader)),
+	}
+}
+
+func formatMemberList(values []string) string {
+	if len(values) == 0 {
+		return ""
+	}
+	out := append([]string(nil), values...)
+	sort.Strings(out)
+	return strings.Join(out, ",")
+}
+
 type topologyLogDiff struct {
 	Added   []string
 	Removed []string

@@ -255,7 +255,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 	planLog.Info("plan evaluated",
 		"apply", shouldApply,
-		"applyReason", applyReason,
+		"applyCause", applyCauseForLog(applyReason),
 		"frozen", plan.Frozen,
 		"planInstances", len(plan.Instances),
 		"writerMembers", len(plan.Membership.Writer),
@@ -265,7 +265,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	if plan.Frozen && !conditionStatusIs(resource.Status.Conditions, "Frozen", metav1.ConditionTrue) {
 		log.Error(logReasonError(planReasonsMessage(plan)), "plan frozen",
 			"apply", shouldApply,
-			"applyReason", applyReason,
+			"applyCause", applyCauseForLog(applyReason),
 			"reasons", planReasonsMessage(plan),
 			"planInstances", len(plan.Instances),
 			"writerMembers", len(plan.Membership.Writer),
@@ -280,18 +280,16 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			return ctrl.Result{}, err
 		}
 		if eventReport.Event != "" {
-			log.Info("topology event detected",
+			fields := []any{
 				"event", eventReport.Event,
-				"applyReason", applyReason,
+				"applyCause", applyCauseForLog(applyReason),
 				"oldWriter", eventReport.OldWriter,
 				"newWriter", eventReport.NewWriter,
 				"addedReaders", eventReport.AddedReaders,
 				"removedReaders", eventReport.RemovedReaders,
-				"writerMembersBefore", resource.Status.LastAppliedMembership.Writer,
-				"writerMembersAfter", plan.Membership.Writer,
-				"readerMembersBefore", resource.Status.LastAppliedMembership.Reader,
-				"readerMembersAfter", plan.Membership.Reader,
-			)
+			}
+			fields = append(fields, membershipLogFields(resource.Status.LastAppliedMembership.Writer, plan.Membership.Writer, resource.Status.LastAppliedMembership.Reader, plan.Membership.Reader)...)
+			log.Info("topology event detected", fields...)
 		}
 		applyStarted := time.Now()
 		applyMissingInstances := cloneMissingInstances(missingInstances)
@@ -329,27 +327,29 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 		log.Info("apply completed",
 			"duration", time.Since(applyStarted).String(),
-			"applyReason", applyReason,
-			"writerMembersBefore", resource.Status.LastAppliedMembership.Writer,
-			"writerMembersAfter", plan.Membership.Writer,
-			"readerMembersBefore", resource.Status.LastAppliedMembership.Reader,
-			"readerMembersAfter", plan.Membership.Reader,
+			"applyCause", applyCauseForLog(applyReason),
+			"writerBefore", formatMemberList(resource.Status.LastAppliedMembership.Writer),
+			"writerAfter", formatMemberList(plan.Membership.Writer),
+			"writerAdded", formatMemberList(stringSetDiff(plan.Membership.Writer, resource.Status.LastAppliedMembership.Writer)),
+			"writerRemoved", formatMemberList(stringSetDiff(resource.Status.LastAppliedMembership.Writer, plan.Membership.Writer)),
+			"readerBefore", formatMemberList(resource.Status.LastAppliedMembership.Reader),
+			"readerAfter", formatMemberList(plan.Membership.Reader),
+			"readerAdded", formatMemberList(stringSetDiff(plan.Membership.Reader, resource.Status.LastAppliedMembership.Reader)),
+			"readerRemoved", formatMemberList(stringSetDiff(resource.Status.LastAppliedMembership.Reader, plan.Membership.Reader)),
 		)
 		if eventReport.Event != "" {
-			log.Info("topology event handled",
+			fields := []any{
 				"event", eventReport.Event,
 				"result", "applied",
-				"applyReason", applyReason,
+				"applyCause", applyCauseForLog(applyReason),
 				"oldWriter", eventReport.OldWriter,
 				"newWriter", eventReport.NewWriter,
 				"addedReaders", eventReport.AddedReaders,
 				"removedReaders", eventReport.RemovedReaders,
-				"writerMembersBefore", resource.Status.LastAppliedMembership.Writer,
-				"writerMembersAfter", plan.Membership.Writer,
-				"readerMembersBefore", resource.Status.LastAppliedMembership.Reader,
-				"readerMembersAfter", plan.Membership.Reader,
 				"duration", time.Since(applyStarted).String(),
-			)
+			}
+			fields = append(fields, membershipLogFields(resource.Status.LastAppliedMembership.Writer, plan.Membership.Writer, resource.Status.LastAppliedMembership.Reader, plan.Membership.Reader)...)
+			log.Info("topology event handled", fields...)
 		}
 	}
 	if err := r.ensureClaimOwner(ctx, resource, metav1.Now(), log); err != nil {
