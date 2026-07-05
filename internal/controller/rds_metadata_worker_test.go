@@ -84,6 +84,43 @@ func TestRDSMetadataWorkerCoalescesRequestedRefreshes(t *testing.T) {
 	}
 }
 
+func TestRDSMetadataWorkerRefreshesBlueGreenOnlyForAliasRequests(t *testing.T) {
+	requests := make(chan RDSMetadataRefreshRequest, 2)
+	requests <- RDSMetadataRefreshRequest{ClusterName: "pg-a", Reason: "reader-add"}
+	requests <- RDSMetadataRefreshRequest{ClusterName: "pg-b", Reason: "blue-green-alias"}
+	refresher := &recordingRefresher{metadata: map[string]map[string]auroradiscovery.InstanceMetadata{
+		"pg-b": {
+			"pg-b-0": {
+				InstanceName: "pg-b-0",
+				ClusterArn:   "arn:aws:rds:ap-northeast-2:123456789012:cluster:pg-b",
+				InstanceArn:  "arn:aws:rds:ap-northeast-2:123456789012:db:pg-b-0",
+			},
+		},
+	}}
+	worker := RDSMetadataWorker{
+		Refresher:      refresher,
+		Requests:       requests,
+		CoalesceWindow: time.Millisecond,
+	}
+
+	worker.refreshRequested(context.Background(), nil)
+
+	if !reflect.DeepEqual(refresher.clusters, []string{"pg-a", "pg-b"}) {
+		t.Fatalf("requested clusters = %#v", refresher.clusters)
+	}
+	if len(refresher.blueGreenARNs) != 1 {
+		t.Fatalf("blue/green should run once for alias request: %#v", refresher.blueGreenARNs)
+	}
+	got := refresher.blueGreenARNs[0]
+	want := []string{
+		"arn:aws:rds:ap-northeast-2:123456789012:cluster:pg-b",
+		"arn:aws:rds:ap-northeast-2:123456789012:db:pg-b-0",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("blue/green ARNs = %#v, want %#v", got, want)
+	}
+}
+
 func TestRDSMetadataWorkerEnqueuesMatchingCRAfterRefresh(t *testing.T) {
 	scheme := testScheme(t)
 	first := metadataWorkerResource("first", "pg-a")
@@ -177,10 +214,20 @@ func (r *deadlineRefresher) RefreshCluster(ctx context.Context, clusterName stri
 }
 
 type recordingRefresher struct {
-	clusters []string
+	clusters      []string
+	blueGreenARNs [][]string
+	metadata      map[string]map[string]auroradiscovery.InstanceMetadata
 }
 
 func (r *recordingRefresher) RefreshCluster(ctx context.Context, clusterName string) (map[string]auroradiscovery.InstanceMetadata, error) {
 	r.clusters = append(r.clusters, clusterName)
+	if r.metadata != nil {
+		return r.metadata[clusterName], nil
+	}
 	return map[string]auroradiscovery.InstanceMetadata{}, nil
+}
+
+func (r *recordingRefresher) RefreshBlueGreenDeployments(ctx context.Context, resourceARNs []string) ([]auroradiscovery.BlueGreenDeploymentMetadata, error) {
+	r.blueGreenARNs = append(r.blueGreenARNs, append([]string(nil), resourceARNs...))
+	return nil, nil
 }

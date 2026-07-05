@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/rds"
 	"github.com/aws/aws-sdk-go-v2/service/rds/types"
 
@@ -17,8 +19,10 @@ import (
 type fakeRDSClient struct {
 	seenClusters   []string
 	seenInstances  []string
+	seenBlueGreen  []string
 	clusterMembers []types.DBClusterMember
 	clusterArn     *string
+	blueGreen      []types.BlueGreenDeployment
 	data           map[string]types.DBInstance
 	err            error
 }
@@ -44,6 +48,16 @@ func (f *fakeRDSClient) DescribeDBInstances(ctx context.Context, params *rds.Des
 		instances = append(instances, instance)
 	}
 	return &rds.DescribeDBInstancesOutput{DBInstances: instances}, nil
+}
+
+func (f *fakeRDSClient) DescribeBlueGreenDeployments(ctx context.Context, params *rds.DescribeBlueGreenDeploymentsInput, optFns ...func(*rds.Options)) (*rds.DescribeBlueGreenDeploymentsOutput, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	for _, filter := range params.Filters {
+		f.seenBlueGreen = append(f.seenBlueGreen, fmt.Sprintf("%s=%s", aws.ToString(filter.Name), strings.Join(filter.Values, ",")))
+	}
+	return &rds.DescribeBlueGreenDeploymentsOutput{BlueGreenDeployments: f.blueGreen}, nil
 }
 
 const rdsTestClusterName = "pg-poc"
@@ -98,6 +112,42 @@ func TestRDSMetadataResolverIncludesClusterWriterFlag(t *testing.T) {
 	}
 	if metadata["db-1"].ClusterArn != clusterArn || metadata["db-1"].InstanceArn == "" {
 		t.Fatalf("metadata missing ARN fields: %#v", metadata["db-1"])
+	}
+}
+
+func TestRDSMetadataResolverRefreshBlueGreenDeployments(t *testing.T) {
+	sourceArn := "arn:aws:rds:ap-northeast-2:123456789012:cluster:pg-a"
+	targetArn := "arn:aws:rds:ap-northeast-2:123456789012:cluster:pg-a-green"
+	client := &fakeRDSClient{blueGreen: []types.BlueGreenDeployment{{
+		BlueGreenDeploymentIdentifier: stringPtr("bgd-1"),
+		BlueGreenDeploymentName:       stringPtr("pg-a-bgd"),
+		Status:                        stringPtr("SWITCHOVER_IN_PROGRESS"),
+		Source:                        stringPtr(sourceArn),
+		Target:                        stringPtr(targetArn),
+		SwitchoverDetails: []types.SwitchoverDetail{{
+			SourceMember: stringPtr("arn:aws:rds:ap-northeast-2:123456789012:db:pg-a-0"),
+			TargetMember: stringPtr("arn:aws:rds:ap-northeast-2:123456789012:db:pg-a-0-green-t88kol"),
+			Status:       stringPtr("SWITCHOVER_IN_PROGRESS"),
+		}},
+	}}}
+	resolver := RDSMetadataResolver{Client: client}
+
+	deployments, err := resolver.RefreshBlueGreenDeployments(context.Background(), []string{sourceArn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deployments) != 1 {
+		t.Fatalf("blue/green deployments = %#v", deployments)
+	}
+	got := deployments[0]
+	if got.Identifier != "bgd-1" || got.Status != "SWITCHOVER_IN_PROGRESS" || got.Source != sourceArn || got.Target != targetArn {
+		t.Fatalf("deployment metadata mismatch: %#v", got)
+	}
+	if len(got.SwitchoverDetails) != 1 || got.SwitchoverDetails[0].TargetMember == "" {
+		t.Fatalf("switchover details mismatch: %#v", got.SwitchoverDetails)
+	}
+	if len(client.seenBlueGreen) != 2 || !strings.HasPrefix(client.seenBlueGreen[0], "source=") || !strings.HasPrefix(client.seenBlueGreen[1], "target=") {
+		t.Fatalf("expected source and target filters: %#v", client.seenBlueGreen)
 	}
 }
 

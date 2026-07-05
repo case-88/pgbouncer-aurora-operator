@@ -3,6 +3,7 @@ package discovery
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +19,7 @@ import (
 type RDSDescribeDBInstancesAPI interface {
 	DescribeDBClusters(ctx context.Context, params *rds.DescribeDBClustersInput, optFns ...func(*rds.Options)) (*rds.DescribeDBClustersOutput, error)
 	DescribeDBInstances(ctx context.Context, params *rds.DescribeDBInstancesInput, optFns ...func(*rds.Options)) (*rds.DescribeDBInstancesOutput, error)
+	DescribeBlueGreenDeployments(ctx context.Context, params *rds.DescribeBlueGreenDeploymentsInput, optFns ...func(*rds.Options)) (*rds.DescribeBlueGreenDeploymentsOutput, error)
 }
 
 type WaitLimiter interface {
@@ -44,6 +46,21 @@ type cachedInstanceMetadata struct {
 type rdsClusterMetadata struct {
 	ClusterArn       string
 	WriterByInstance map[string]bool
+}
+
+type BlueGreenDeploymentMetadata struct {
+	Identifier        string
+	Name              string
+	Status            string
+	Source            string
+	Target            string
+	SwitchoverDetails []BlueGreenSwitchoverDetailMetadata
+}
+
+type BlueGreenSwitchoverDetailMetadata struct {
+	SourceMember string
+	TargetMember string
+	Status       string
 }
 
 func NewRDSMetadataResolver(ctx context.Context, region string) (*RDSMetadataResolver, error) {
@@ -189,6 +206,95 @@ func (r *RDSMetadataResolver) RefreshCluster(ctx context.Context, clusterName st
 		"duration", time.Since(startedAt).String(),
 	)
 	return out, nil
+}
+
+func (r *RDSMetadataResolver) RefreshBlueGreenDeployments(ctx context.Context, resourceARNs []string) ([]BlueGreenDeploymentMetadata, error) {
+	if r.Client == nil {
+		return nil, fmt.Errorf("rds client is nil")
+	}
+	arns := uniqueSorted(resourceARNs)
+	if len(arns) == 0 {
+		return nil, nil
+	}
+	startedAt := time.Now()
+	out := map[string]BlueGreenDeploymentMetadata{}
+	for _, filterName := range []string{"source", "target"} {
+		items, err := r.describeBlueGreenDeployments(ctx, filterName, arns, startedAt)
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range items {
+			key := blueGreenDeploymentKey(item)
+			out[key] = item
+		}
+	}
+	items := make([]BlueGreenDeploymentMetadata, 0, len(out))
+	for _, item := range out {
+		items = append(items, item)
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Identifier != items[j].Identifier {
+			return items[i].Identifier < items[j].Identifier
+		}
+		if items[i].Source != items[j].Source {
+			return items[i].Source < items[j].Source
+		}
+		return items[i].Target < items[j].Target
+	})
+	return items, nil
+}
+
+func (r *RDSMetadataResolver) describeBlueGreenDeployments(ctx context.Context, filterName string, arns []string, startedAt time.Time) ([]BlueGreenDeploymentMetadata, error) {
+	input := &rds.DescribeBlueGreenDeploymentsInput{
+		Filters: []types.Filter{{
+			Name:   aws.String(filterName),
+			Values: arns,
+		}},
+		MaxRecords: aws.Int32(100),
+	}
+	out := []BlueGreenDeploymentMetadata{}
+	for {
+		if err := r.waitRateLimit(ctx, "", "DescribeBlueGreenDeployments", startedAt); err != nil {
+			return nil, err
+		}
+		resp, err := r.Client.DescribeBlueGreenDeployments(ctx, input)
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range resp.BlueGreenDeployments {
+			out = append(out, blueGreenDeploymentMetadata(item))
+		}
+		if resp.Marker == nil || strings.TrimSpace(*resp.Marker) == "" {
+			break
+		}
+		input.Marker = resp.Marker
+	}
+	return out, nil
+}
+
+func blueGreenDeploymentMetadata(item types.BlueGreenDeployment) BlueGreenDeploymentMetadata {
+	out := BlueGreenDeploymentMetadata{
+		Identifier: aws.ToString(item.BlueGreenDeploymentIdentifier),
+		Name:       aws.ToString(item.BlueGreenDeploymentName),
+		Status:     aws.ToString(item.Status),
+		Source:     aws.ToString(item.Source),
+		Target:     aws.ToString(item.Target),
+	}
+	for _, detail := range item.SwitchoverDetails {
+		out.SwitchoverDetails = append(out.SwitchoverDetails, BlueGreenSwitchoverDetailMetadata{
+			SourceMember: aws.ToString(detail.SourceMember),
+			TargetMember: aws.ToString(detail.TargetMember),
+			Status:       aws.ToString(detail.Status),
+		})
+	}
+	return out
+}
+
+func blueGreenDeploymentKey(item BlueGreenDeploymentMetadata) string {
+	if item.Identifier != "" {
+		return item.Identifier
+	}
+	return item.Source + "->" + item.Target
 }
 
 func (r *RDSMetadataResolver) now() time.Time {

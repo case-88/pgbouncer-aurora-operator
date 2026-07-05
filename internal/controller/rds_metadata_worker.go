@@ -21,6 +21,10 @@ type RDSMetadataRefresher interface {
 	RefreshCluster(ctx context.Context, clusterName string) (map[string]auroradiscovery.InstanceMetadata, error)
 }
 
+type RDSBlueGreenDeploymentRefresher interface {
+	RefreshBlueGreenDeployments(ctx context.Context, resourceARNs []string) ([]auroradiscovery.BlueGreenDeploymentMetadata, error)
+}
+
 type RDSMetadataWorker struct {
 	Client         client.Client
 	Refresher      RDSMetadataRefresher
@@ -220,12 +224,18 @@ func (w *RDSMetadataWorker) refreshRequested(ctx context.Context, initial []RDSM
 			return
 		}
 		clusterCtx, cancel := context.WithTimeout(ctx, w.clusterTimeout())
-		_, err := w.Refresher.RefreshCluster(clusterCtx, cluster)
+		metadata, err := w.Refresher.RefreshCluster(clusterCtx, cluster)
 		cancel()
 		if err != nil {
 			failures++
 			w.Log.Error(err, "requested rds metadata cluster refresh failed", "cluster", cluster)
 			continue
+		}
+		if blueGreenRequestedForCluster(requests, cluster) {
+			if err := w.refreshBlueGreenDeploymentsForCluster(ctx, cluster, metadata); err != nil {
+				failures++
+				w.Log.Error(err, "requested blue/green deployment refresh failed", "cluster", cluster)
+			}
 		}
 		w.enqueueCluster(ctx, cluster)
 	}
@@ -235,6 +245,31 @@ func (w *RDSMetadataWorker) refreshRequested(ctx context.Context, initial []RDSM
 		"failures", failures,
 		"duration", time.Since(startedAt).String(),
 	)
+}
+
+func (w *RDSMetadataWorker) refreshBlueGreenDeploymentsForCluster(ctx context.Context, clusterName string, metadata map[string]auroradiscovery.InstanceMetadata) error {
+	refresher, ok := w.Refresher.(RDSBlueGreenDeploymentRefresher)
+	if !ok {
+		w.Log.V(1).Info("blue/green deployment refresh skipped: refresher unsupported", "cluster", clusterName)
+		return nil
+	}
+	arns := metadataResourceARNs(metadata)
+	if len(arns) == 0 {
+		w.Log.V(1).Info("blue/green deployment refresh skipped: no resource ARNs", "cluster", clusterName)
+		return nil
+	}
+	clusterCtx, cancel := context.WithTimeout(ctx, w.clusterTimeout())
+	defer cancel()
+	deployments, err := refresher.RefreshBlueGreenDeployments(clusterCtx, arns)
+	if err != nil {
+		return err
+	}
+	w.Log.V(1).Info("blue/green deployment refresh completed",
+		"cluster", clusterName,
+		"resourceARNs", len(arns),
+		"deployments", len(deployments),
+	)
+	return nil
 }
 
 func (w *RDSMetadataWorker) collectRefreshRequests(ctx context.Context, initial []RDSMetadataRefreshRequest) []RDSMetadataRefreshRequest {
@@ -254,6 +289,43 @@ func (w *RDSMetadataWorker) collectRefreshRequests(ctx context.Context, initial 
 			return requests
 		}
 	}
+}
+
+func blueGreenRequestedForCluster(requests []RDSMetadataRefreshRequest, clusterName string) bool {
+	clusterName = strings.TrimSpace(clusterName)
+	if clusterName == "" {
+		return false
+	}
+	for _, request := range requests {
+		if strings.TrimSpace(request.ClusterName) != clusterName {
+			continue
+		}
+		for _, reason := range strings.Split(request.Reason, ",") {
+			if strings.TrimSpace(reason) == "blue-green-alias" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func metadataResourceARNs(metadata map[string]auroradiscovery.InstanceMetadata) []string {
+	seen := map[string]struct{}{}
+	for _, item := range metadata {
+		for _, arn := range []string{item.ClusterArn, item.InstanceArn} {
+			arn = strings.TrimSpace(arn)
+			if arn == "" {
+				continue
+			}
+			seen[arn] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for arn := range seen {
+		out = append(out, arn)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func requestedClusterNames(requests []RDSMetadataRefreshRequest) []string {
