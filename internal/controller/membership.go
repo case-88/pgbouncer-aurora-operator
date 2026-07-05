@@ -1,0 +1,356 @@
+package controller
+
+import (
+	"context"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/planner"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
+)
+
+func membershipChanged(a, b []string) bool {
+	if len(a) != len(b) {
+		return true
+	}
+	left := stringSet(a)
+	for _, value := range b {
+		if !left[value] {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *PgBouncerAuroraReconciler) patchPodMembership(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, nowValues ...metav1.Time) error {
+	pods := &corev1.PodList{}
+	if err := r.List(ctx, pods, client.InNamespace(resource.Namespace), client.MatchingLabels{
+		render.LabelManagedBy: render.ManagedByValue,
+		render.LabelCluster:   render.ClusterLabelValue(resource.Name),
+	}); err != nil {
+		return err
+	}
+	writer := stringSet(plan.Membership.Writer)
+	reader := stringSet(plan.Membership.Reader)
+	roles := instanceRoleSet(activePlanInstances(plan.Instances))
+	traffic := trafficIntentSet(plan)
+	now := metav1.Time{}
+	if len(nowValues) > 0 {
+		now = nowValues[0]
+	}
+	detached := trafficDetachedInstancesAt(resource, plan, missingInstances, now)
+	livePods := make([]corev1.Pod, 0, len(pods.Items))
+	for i := range pods.Items {
+		updated, err := r.patchPodMembershipAdditions(ctx, &pods.Items[i], writer, reader, roles, traffic, detached)
+		if err != nil {
+			return err
+		}
+		if updated != nil {
+			livePods = append(livePods, *updated)
+		}
+	}
+	for i := range livePods {
+		if err := r.patchPodMembershipExact(ctx, &livePods[i], writer, reader, roles, traffic, detached); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *PgBouncerAuroraReconciler) patchPodMembershipAdditions(
+	ctx context.Context,
+	pod *corev1.Pod,
+	writer map[string]bool,
+	reader map[string]bool,
+	roles map[string]v1alpha1.Role,
+	traffic map[string]string,
+	detached map[string]bool,
+) (*corev1.Pod, error) {
+	var updated *corev1.Pod
+	key := types.NamespacedName{Name: pod.Name, Namespace: pod.Namespace}
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &corev1.Pod{}
+		if err := r.Get(ctx, key, current); err != nil {
+			if apierrors.IsNotFound(err) {
+				updated = nil
+				return nil
+			}
+			return err
+		}
+		instanceName := current.Labels[render.LabelInstance]
+		intent := desiredPodMembershipIntent(current.Labels, instanceName, writer, reader, roles, traffic, detached)
+		if (!intent.Writer || current.Labels[render.LabelWriter] == "true") &&
+			(!intent.Reader || current.Labels[render.LabelReader] == "true") &&
+			(!intent.Any || current.Labels[render.LabelAny] == "true") &&
+			(intent.Role == "" || current.Labels[render.LabelRole] == string(intent.Role)) &&
+			(intent.Traffic == "" || current.Labels[render.LabelTraffic] == intent.Traffic) {
+			updated = current
+			return nil
+		}
+		patched := current.DeepCopy()
+		if patched.Labels == nil {
+			patched.Labels = map[string]string{}
+		}
+		if intent.Writer {
+			patched.Labels[render.LabelWriter] = "true"
+		}
+		if intent.Reader {
+			patched.Labels[render.LabelReader] = "true"
+		}
+		if intent.Any {
+			patched.Labels[render.LabelAny] = "true"
+		}
+		if intent.Role != "" {
+			patched.Labels[render.LabelRole] = string(intent.Role)
+		}
+		if intent.Traffic != "" {
+			patched.Labels[render.LabelTraffic] = intent.Traffic
+		}
+		if err := r.Patch(ctx, patched, client.MergeFrom(current)); err != nil {
+			updated = nil
+			return client.IgnoreNotFound(err)
+		}
+		updated = patched
+		return nil
+	})
+	return updated, err
+}
+
+func (r *PgBouncerAuroraReconciler) patchPodMembershipExact(
+	ctx context.Context,
+	pod *corev1.Pod,
+	writer map[string]bool,
+	reader map[string]bool,
+	roles map[string]v1alpha1.Role,
+	traffic map[string]string,
+	detached map[string]bool,
+) error {
+	key := types.NamespacedName{Name: pod.Name, Namespace: pod.Namespace}
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &corev1.Pod{}
+		if err := r.Get(ctx, key, current); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		instanceName := current.Labels[render.LabelInstance]
+		intent := desiredPodMembershipIntent(current.Labels, instanceName, writer, reader, roles, traffic, detached)
+		if membershipLabelsExact(current.Labels, intent) {
+			return nil
+		}
+		patched := current.DeepCopy()
+		if patched.Labels == nil {
+			patched.Labels = map[string]string{}
+		}
+		setBoolLabel(patched.Labels, render.LabelWriter, intent.Writer)
+		setBoolLabel(patched.Labels, render.LabelReader, intent.Reader)
+		setBoolLabel(patched.Labels, render.LabelAny, intent.Any)
+		if intent.Role != "" {
+			patched.Labels[render.LabelRole] = string(intent.Role)
+		} else {
+			delete(patched.Labels, render.LabelRole)
+		}
+		setTrafficLabel(patched.Labels, intent.Traffic)
+		return client.IgnoreNotFound(r.Patch(ctx, patched, client.MergeFrom(current)))
+	})
+}
+
+type podMembershipIntent struct {
+	Writer  bool
+	Reader  bool
+	Any     bool
+	Role    v1alpha1.Role
+	Traffic string
+}
+
+func desiredPodMembershipIntent(labels map[string]string, instanceName string, writer map[string]bool, reader map[string]bool, roles map[string]v1alpha1.Role, traffic map[string]string, detached map[string]bool) podMembershipIntent {
+	intent := podMembershipIntent{
+		Writer: writer[instanceName],
+		Reader: reader[instanceName],
+		Role:   roles[instanceName],
+	}
+	if instanceName != "" {
+		intent.Any = true
+		intent.Traffic = render.TrafficTrueValue
+	}
+	if value := traffic[instanceName]; value != "" {
+		intent.Traffic = value
+	}
+	currentRole := v1alpha1.Role(labels[render.LabelRole])
+	if detached[instanceName] {
+		// The instance satisfied the missing removal policy and is only
+		// retained for resource cleanup. Keep the last observed role label
+		// for observability but never revive Service membership from it.
+		intent.Writer = false
+		intent.Reader = false
+		intent.Traffic = render.TrafficNoneValue
+		if currentRole == v1alpha1.RoleReader || currentRole == v1alpha1.RoleWriter {
+			intent.Role = currentRole
+		}
+		return intent
+	}
+	switch intent.Role {
+	case v1alpha1.RoleReader:
+		// role=reader is the declared topology/rollout label. member-reader is
+		// traffic membership and must come from the planner, not from role alone.
+	case v1alpha1.RoleWriter:
+		// A writer pod only carries member-reader when Reader fallback adds
+		// a temporary writer-as-reader exception.
+	default:
+		// Missing previous writers can have their Deployment template flipped to
+		// reader before discovery returns them. Preserve that declared role label,
+		// but do not revive Service membership from it.
+		if currentRole == v1alpha1.RoleReader {
+			intent.Role = v1alpha1.RoleReader
+		}
+		if currentRole == v1alpha1.RoleWriter && intent.Writer {
+			intent.Role = v1alpha1.RoleWriter
+		}
+	}
+	return intent
+}
+
+func membershipLabelsExact(labels map[string]string, intent podMembershipIntent) bool {
+	return boolMembershipLabelExact(labels, render.LabelWriter, intent.Writer) &&
+		boolMembershipLabelExact(labels, render.LabelReader, intent.Reader) &&
+		boolMembershipLabelExact(labels, render.LabelAny, intent.Any) &&
+		roleMembershipLabelExact(labels, intent.Role) &&
+		trafficLabelExact(labels, intent.Traffic)
+}
+
+func boolMembershipLabelExact(labels map[string]string, key string, desired bool) bool {
+	value, exists := labels[key]
+	if desired {
+		return exists && value == "true"
+	}
+	return !exists
+}
+
+func roleMembershipLabelExact(labels map[string]string, desired v1alpha1.Role) bool {
+	value, exists := labels[render.LabelRole]
+	if desired != "" {
+		return exists && value == string(desired)
+	}
+	return !exists
+}
+
+func trafficLabelExact(labels map[string]string, desired string) bool {
+	value, exists := labels[render.LabelTraffic]
+	if desired != "" {
+		return exists && value == desired
+	}
+	return !exists
+}
+
+func instanceRoleSet(instances []domain.InstancePlan) map[string]v1alpha1.Role {
+	out := make(map[string]v1alpha1.Role, len(instances))
+	for _, instance := range instances {
+		if instance.Name != "" {
+			out[instance.Name] = instance.Role
+		}
+	}
+	return out
+}
+
+func trafficIntentSet(plan planner.Output) map[string]string {
+	out := make(map[string]string, len(plan.Instances))
+	forceTrue := stringSet(plan.TrafficForceTrue)
+	forceFalse := stringSet(plan.TrafficForceFalse)
+	forceNone := stringSet(plan.TrafficForceNone)
+	for _, instance := range activePlanInstances(plan.Instances) {
+		if instance.Name == "" {
+			continue
+		}
+		if forceNone[instance.Name] {
+			out[instance.Name] = render.TrafficNoneValue
+			continue
+		}
+		if forceFalse[instance.Name] {
+			out[instance.Name] = render.TrafficFalseValue
+			continue
+		}
+		switch instance.Role {
+		case v1alpha1.RoleWriter:
+			out[instance.Name] = render.TrafficTrueValue
+		case v1alpha1.RoleReader:
+			if forceTrue[instance.Name] || (instance.Healthy && instance.ReadyReplicas > 0) {
+				out[instance.Name] = render.TrafficTrueValue
+			} else {
+				out[instance.Name] = render.TrafficFalseValue
+			}
+		}
+	}
+	for name := range forceFalse {
+		if name != "" && out[name] == "" && !forceNone[name] {
+			out[name] = render.TrafficFalseValue
+		}
+	}
+	for name := range forceNone {
+		if name != "" {
+			out[name] = render.TrafficNoneValue
+		}
+	}
+	return out
+}
+
+func activePlanInstances(instances []domain.InstancePlan) []domain.InstancePlan {
+	out := make([]domain.InstancePlan, 0, len(instances))
+	for _, instance := range instances {
+		if instance.Disabled {
+			continue
+		}
+		out = append(out, instance)
+	}
+	return out
+}
+
+// trafficDetachedInstancesAt returns instances that satisfied the missing
+// removal policy and are only retained for resource cleanup.
+// removedInstanceRetention preserves resources, not traffic membership, so
+// these instances must not hold Writer/Reader Service membership labels.
+// Instances present in the current plan are excluded so a reappeared
+// instance regains membership through the regular active-plan path.
+// missingInstances must be the slice computed by the current reconcile (not
+// resource.Status.MissingInstances) so detachment applies in the same
+// reconcile that crosses the threshold.
+func trafficDetachedInstancesAt(resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) map[string]bool {
+	return instanceLifecycleStateFor(resource, plan, missingInstances, now).TrafficDetached
+}
+
+func instanceDisabled(spec v1alpha1.PgBouncerSpec, instanceName string) bool {
+	for _, override := range spec.InstanceOverrides {
+		if override.Name == instanceName && override.Enabled != nil && !*override.Enabled {
+			return true
+		}
+	}
+	return false
+}
+
+func stringSet(values []string) map[string]bool {
+	out := make(map[string]bool, len(values))
+	for _, value := range values {
+		out[value] = true
+	}
+	return out
+}
+
+func setBoolLabel(labels map[string]string, key string, value bool) {
+	if value {
+		labels[key] = "true"
+		return
+	}
+	delete(labels, key)
+}
+
+func setTrafficLabel(labels map[string]string, value string) {
+	if value == "" {
+		delete(labels, render.LabelTraffic)
+		return
+	}
+	labels[render.LabelTraffic] = value
+}
