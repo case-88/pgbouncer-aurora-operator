@@ -29,14 +29,23 @@ func boundedCheckInterval(value time.Duration, fallback time.Duration) time.Dura
 	return value
 }
 
+// discoveryFor returns the topology to reconcile against and whether it was
+// freshly run (discoveryRan) and whether that fresh run failed (discoveryFailed).
+// When discovery is not due, it serves the last trusted topology from status so
+// off-tick reconciles (pod events, status writes) plan against stable truth
+// rather than re-probing Aurora on every wake-up.
 func (r *PgBouncerAuroraReconciler) discoveryFor(ctx context.Context, resource *v1alpha1.PgBouncerAurora, now metav1.Time) (domain.DiscoveryResult, bool, bool, error) {
 	if discoveryDue(resource, now) {
 		discovery, err := r.Discovery.Discover(ctx, resource)
 		if err != nil || discovery.Trusted {
 			return discovery, true, false, err
 		}
+		// A single untrusted result is not yet acted on: absorb transient blips via
+		// the failure-threshold path before we drop the cached trusted topology.
 		return discoveryAfterFailureThreshold(resource, discovery), true, true, nil
 	}
+	// Not due and last run was untrusted: stay untrusted rather than fabricating
+	// a trusted topology from stale state.
 	if !lastDiscoveryTrusted(resource) {
 		return domain.DiscoveryResult{Trusted: false, Reason: "discovery retry interval not due"}, false, false, nil
 	}
@@ -47,9 +56,15 @@ func (r *PgBouncerAuroraReconciler) discoveryFor(ctx context.Context, resource *
 	}, false, false, nil
 }
 
+// discoveryAfterFailureThreshold keeps serving the last trusted topology while
+// discovery failures are still transient. Only once failures reach the
+// threshold (or there is no prior trusted topology to fall back to) does it let
+// the untrusted result through, which freezes routing at the last known-good state.
 func discoveryAfterFailureThreshold(resource *v1alpha1.PgBouncerAurora, failed domain.DiscoveryResult) domain.DiscoveryResult {
 	failures := resource.Status.ConsecutiveDiscoveryFailures + 1
 	threshold := discoveryFailureThreshold(resource)
+	// Give up caching and surface the untrusted result once we've failed enough
+	// times, or when there's simply nothing trusted to fall back to.
 	if failures >= threshold || !lastDiscoveryTrusted(resource) || len(resource.Status.LastKnownTopology.Instances) == 0 {
 		return failed
 	}
@@ -84,6 +99,9 @@ func monitorDue(resource *v1alpha1.PgBouncerAurora, now metav1.Time) bool {
 		now.Sub(resource.Status.LastMonitorTime.Time) >= effectiveMonitorInterval(resource, now)
 }
 
+// effectiveDiscoveryInterval collapses the discovery cadence to the fast
+// failover-refresh interval while a failover window is open, so the operator
+// tracks the new writer with sub-second latency instead of the normal interval.
 func effectiveDiscoveryInterval(resource *v1alpha1.PgBouncerAurora, now metav1.Time) time.Duration {
 	if failoverWindowActive(resource, now) {
 		return failoverRefreshInterval
@@ -91,6 +109,8 @@ func effectiveDiscoveryInterval(resource *v1alpha1.PgBouncerAurora, now metav1.T
 	return discoveryInterval(resource)
 }
 
+// effectiveMonitorInterval mirrors effectiveDiscoveryInterval: during a failover
+// window the monitor probes fast so a recovered backend can rejoin traffic quickly.
 func effectiveMonitorInterval(resource *v1alpha1.PgBouncerAurora, now metav1.Time) time.Duration {
 	if failoverWindowActive(resource, now) {
 		return failoverRefreshInterval

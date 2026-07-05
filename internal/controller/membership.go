@@ -29,6 +29,12 @@ func membershipChanged(a, b []string) bool {
 	return false
 }
 
+// patchPodMembership reconciles live Pod labels to the plan in two passes:
+// first an additions-only pass that grants membership/traffic without ever
+// removing a label, then an exact pass that converges the full set (including
+// removals). Adding first means a Pod gains Service traffic as soon as possible
+// and we never transiently strip a still-valid membership between the passes.
+// Only Pods that survived the additions pass (still present) are reconciled exactly.
 func (r *PgBouncerAuroraReconciler) patchPodMembership(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, nowValues ...metav1.Time) error {
 	pods := &corev1.PodList{}
 	if err := r.List(ctx, pods, client.InNamespace(resource.Namespace), client.MatchingLabels{
@@ -64,6 +70,10 @@ func (r *PgBouncerAuroraReconciler) patchPodMembership(ctx context.Context, reso
 	return nil
 }
 
+// patchPodMembershipAdditions performs the additive half of the two-pass patch:
+// it only ever sets member/role/traffic labels toward the intent and never
+// deletes one, so it is safe to run first and grants traffic quickly. It returns
+// the observed Pod (or nil if it vanished) for the exact pass to finish.
 func (r *PgBouncerAuroraReconciler) patchPodMembershipAdditions(
 	ctx context.Context,
 	pod *corev1.Pod,
@@ -123,6 +133,10 @@ func (r *PgBouncerAuroraReconciler) patchPodMembershipAdditions(
 	return updated, err
 }
 
+// patchPodMembershipExact performs the convergent half of the two-pass patch:
+// it sets labels to exactly the intent, deleting any that should no longer be
+// present (e.g. removing member-writer from a demoted old writer). Running it
+// after the additions pass keeps membership from ever being transiently empty.
 func (r *PgBouncerAuroraReconciler) patchPodMembershipExact(
 	ctx context.Context,
 	pod *corev1.Pod,
@@ -168,6 +182,12 @@ type podMembershipIntent struct {
 	Traffic string
 }
 
+// desiredPodMembershipIntent computes the target labels for one Pod. It keeps
+// the two meanings separate on purpose: member-writer/member-reader are
+// role/topology membership decided by the planner, while traffic is whether the
+// Pod may currently receive Service traffic. member-any defaults on for every
+// managed Pod (it is the Reader Fallback selector). role is the declared
+// topology label and is preserved for observability even when membership is off.
 func desiredPodMembershipIntent(labels map[string]string, instanceName string, writer map[string]bool, reader map[string]bool, roles map[string]v1alpha1.Role, traffic map[string]string, detached map[string]bool) podMembershipIntent {
 	intent := podMembershipIntent{
 		Writer: writer[instanceName],
@@ -257,6 +277,13 @@ func instanceRoleSet(instances []domain.InstancePlan) map[string]v1alpha1.Role {
 	return out
 }
 
+// trafficIntentSet resolves each active instance's traffic label. The planner's
+// force overrides win first (none > false > true), reflecting the rule that
+// traffic=none is a deliberate hold the monitor must never wake. Absent an
+// override, a Writer always serves traffic (it is not detached on monitor
+// failure), while a Reader only serves when it is both healthy and has a ready
+// replica - the failureThreshold/recoveryThreshold gate lives in the planner
+// and surfaces here as force-true/force-false.
 func trafficIntentSet(plan planner.Output) map[string]string {
 	out := make(map[string]string, len(plan.Instances))
 	forceTrue := stringSet(plan.TrafficForceTrue)
@@ -266,6 +293,8 @@ func trafficIntentSet(plan planner.Output) map[string]string {
 		if instance.Name == "" {
 			continue
 		}
+		// traffic=none is intentional (delete/disable/retention) and takes
+		// precedence over every health-derived value.
 		if forceNone[instance.Name] {
 			out[instance.Name] = render.TrafficNoneValue
 			continue
@@ -276,8 +305,12 @@ func trafficIntentSet(plan planner.Output) map[string]string {
 		}
 		switch instance.Role {
 		case v1alpha1.RoleWriter:
+			// Writer keeps traffic=true regardless of probe failures; a Writer is
+			// never detached on monitor failure, only on a trusted topology change.
 			out[instance.Name] = render.TrafficTrueValue
 		case v1alpha1.RoleReader:
+			// Reader serves only when actually healthy and Ready (or force-true after
+			// clearing recoveryThreshold); otherwise it is held out of traffic.
 			if forceTrue[instance.Name] || (instance.Healthy && instance.ReadyReplicas > 0) {
 				out[instance.Name] = render.TrafficTrueValue
 			} else {

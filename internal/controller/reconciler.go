@@ -89,13 +89,26 @@ func (r *PgBouncerAuroraReconciler) getFreshResource(ctx context.Context, key ty
 	return r.Get(ctx, key, resource)
 }
 
+// Reconcile drives one convergence pass for a single PgBouncerAurora CR. The
+// pipeline is intentionally ordered: discover Aurora topology -> evaluate
+// backend health -> compute missing instances -> plan the desired routing ->
+// apply it -> project the outcome into status. Everything is recomputed from
+// scratch every tick so the loop is idempotent and self-heals after operator
+// crashes, leader switches, or partial API failures (there is no atomic Service
+// membership transaction to rely on). Discovery is the topology truth; monitor
+// health and CR status are observations layered on top, never the source of
+// truth.
 func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	// This operator is single-CR scoped; ignore events for any other name so
+	// multiple operators can each own a distinct CR without fighting.
 	if !r.matchesWatchName(req.Name) {
 		return ctrl.Result{}, nil
 	}
 	started := time.Now()
 	log := ctrl.Log.WithName("reconciler").WithValues("namespace", req.Namespace, "cr", req.Name)
 	ctx = ctrl.LoggerInto(ctx, log)
+	// Coalesce bursts of events (pod churn, rapid status writes) into at most one
+	// pass per min-interval; requeue the remainder so nothing is dropped.
 	if remaining := r.reconcileThrottleRemaining(req.NamespacedName, started); remaining > 0 {
 		log.V(1).Info("reconcile throttled", "remaining", remaining.String(), "reconcileMinInterval", r.reconcileMinInterval().String())
 		return ctrl.Result{RequeueAfter: remaining}, nil
@@ -109,6 +122,9 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 		return ctrl.Result{}, err
 	}
+	// The cached client can lag our own status writes; re-read from the API
+	// server so throttle/claim/apply decisions run against the freshest spec and
+	// status rather than a stale informer snapshot.
 	if err := r.refreshResourceFromAPI(ctx, req.NamespacedName, resource); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.forgetReconcileThrottle(req.NamespacedName)
@@ -118,6 +134,8 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 	now := metav1.Now()
+	// Ownership gate: if another operator holds the claim we back off silently.
+	// Only the claim owner is allowed to mutate this CR's workloads/services.
 	claimed, err := r.claimOrSkip(ctx, resource, now, log)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -148,9 +166,14 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		"writer", countDiscoveredRole(discovery.Instances, domain.RoleWriter),
 		"reader", countDiscoveredRole(discovery.Instances, domain.RoleReader),
 	)
+	// Log a discovery failure only on the transition into untrusted, not on every
+	// tick we stay untrusted, so a persistent outage does not spam Error lines.
 	if discoveryFailed || (!discovery.Trusted && !conditionStatusIs(resource.Status.Conditions, "DiscoveryTrusted", metav1.ConditionFalse)) {
 		logDiscoveryFailure(log, resource, discovery, discoveryFailed)
 	}
+	// Only a fresh, trusted run that actually changed topology triggers the
+	// event log and an early RDS-metadata refresh (the Reader Add / Failover /
+	// Blue-Green cases where fresh AZ/DBI/ARN is worth fetching sooner).
 	if discoveryRan && discovery.Trusted && topologyChanged(discovery.Instances, resource.Status.LastKnownTopology.Instances) {
 		diff := topologyDiffForLog(discovery.Instances, resource.Status.LastKnownTopology.Instances)
 		writer := countDiscoveredRole(discovery.Instances, domain.RoleWriter)
@@ -166,6 +189,9 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	monitorRan := false
 	cachedHealth := true
 	monitorErr := ""
+	// In schedule-driven mode a separate monitor job owns health probing and
+	// records it into status; the reconciler just consumes cached health here.
+	// Only in the non-scheduled mode does the reconcile run probes inline.
 	if r.ScheduleEvents == nil {
 		health, monitorRan, cachedHealth, monitorErr, err = r.healthFor(ctx, resource, discovery, discoveryRan, now)
 		if err != nil {
@@ -200,12 +226,19 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			"instances", len(health),
 		)
 	}
+	// Missing-instance debounce state only advances on a fresh trusted discovery;
+	// a cached tick carries the last computed set forward unchanged.
 	missingInstances := cloneMissingInstances(resource.Status.MissingInstances)
 	if discoveryRan {
 		missingInstances = missingInstancesFor(resource, discovery, discoveryRan, now)
 	}
 
+	// Work on a copy: the failover window is recomputed and re-planned against it
+	// without mutating the object we re-read, so status is projected once at the end.
 	effectiveResource := resource.DeepCopy()
+	// Seed the window from discovery/missing state before planning. A plan-less
+	// pass here catches windows we can open from a bare writer change; the plan
+	// itself may reveal more (fast-path new writer), handled by the recompute below.
 	effectiveResource.Status.FailoverWindow = effectiveFailoverWindowStatus(effectiveResource.Status.FailoverWindow, effectiveResource, discovery, planner.Output{}, missingInstances, now)
 	plan := planner.Plan(planner.Input{
 		Resource:         effectiveResource,
@@ -218,9 +251,15 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		RDSMetadata:      discovery.RDSMetadata,
 		Now:              now,
 	})
+	// Promote a confirmed new writer into the plan immediately instead of waiting
+	// for the planner's normal health gating, so writer traffic follows a failover
+	// within the same tick once the new writer's pod is Ready.
 	if err := r.applyWriterFailoverFastPath(ctx, effectiveResource, discovery, &plan); err != nil {
 		return ctrl.Result{}, err
 	}
+	// The plan (incl. the fast-path writer) can reveal a failover the seed pass
+	// missed. If recomputing the window changes it, re-plan once against the
+	// updated window so old/new-writer protection is reflected in this same apply.
 	finalWindow := effectiveFailoverWindowStatus(effectiveResource.Status.FailoverWindow, effectiveResource, discovery, plan, missingInstances, now)
 	if hashObject(finalWindow) != hashObject(effectiveResource.Status.FailoverWindow) {
 		effectiveResource.Status.FailoverWindow = finalWindow
@@ -269,6 +308,8 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		)
 	}
 	if shouldApply {
+		// Re-verify ownership right before mutating: the claim may have moved to
+		// another operator since the pass began, and only the owner may write.
 		if err := r.ensureClaimOwner(ctx, resource, metav1.Now(), log); err != nil {
 			if IsNotClaimOwner(err) {
 				return ctrl.Result{}, nil
@@ -283,6 +324,10 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 		applyStarted := time.Now()
 		applyMissingInstances := cloneMissingInstances(missingInstances)
+		// Patch live Pod labels first so Service membership converges immediately,
+		// then reconcile the Deployment templates. The live patch is the fast,
+		// rollout-free path; the template apply below is what makes the change
+		// durable across pod restarts.
 		if err := r.patchPodMembership(ctx, resource, plan, applyMissingInstances, now); err != nil {
 			log.Error(err, "patch pod membership failed")
 			return ctrl.Result{}, err

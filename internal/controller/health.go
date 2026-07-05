@@ -52,6 +52,12 @@ func countPlanUnhealthy(instances []domain.InstancePlan) int {
 	return count
 }
 
+// healthFor decides whether to probe backends this tick and returns the health
+// map, whether it ran, whether the value is cached, and any probe error. It only
+// probes when there is something new to learn (monitor interval elapsed, topology
+// changed, first observation, or pod readiness shifted); otherwise it reuses
+// cached health to avoid hammering every backend on unrelated wake-ups. Health
+// is never trusted while discovery is untrusted.
 func (r *PgBouncerAuroraReconciler) healthFor(
 	ctx context.Context,
 	resource *v1alpha1.PgBouncerAurora,
@@ -59,6 +65,8 @@ func (r *PgBouncerAuroraReconciler) healthFor(
 	discoveryRan bool,
 	now metav1.Time,
 ) (map[string]domain.HealthStatus, bool, bool, string, error) {
+	// No trusted topology means no meaningful backend set to probe; return empty
+	// so the planner keeps the last known routing instead of reacting to health.
 	if !discovery.Trusted {
 		return map[string]domain.HealthStatus{}, false, false, "", nil
 	}
@@ -68,6 +76,8 @@ func (r *PgBouncerAuroraReconciler) healthFor(
 	shouldRunMonitor := monitorDue(resource, now) ||
 		topologyChanged(discovery.Instances, resource.Status.LastKnownTopology.Instances) ||
 		(discoveryRan && len(resource.Status.Instances) == 0)
+	// Even if not otherwise due, a change in pod readiness can flip traffic
+	// eligibility, so re-probe to keep membership decisions in sync with pods.
 	if !shouldRunMonitor {
 		readinessChanged, err := r.podReadinessChanged(ctx, resource)
 		if err != nil {
@@ -78,6 +88,8 @@ func (r *PgBouncerAuroraReconciler) healthFor(
 	if shouldRunMonitor {
 		health, err := r.Monitor.Check(ctx, resource, activeDiscoveryInstances(resource, discovery.Instances))
 		if err != nil {
+			// A probe error must not detach traffic: fall back to cached health and
+			// surface the error string so status/logs record it and self-heal next tick.
 			return healthFromStatus(resource.Status.Instances), false, true, err.Error(), nil
 		}
 		return health, true, false, "", nil

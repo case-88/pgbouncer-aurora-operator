@@ -53,6 +53,9 @@ func (r *PgBouncerAuroraReconciler) applyDesiredWorkloads(ctx context.Context, r
 	return nil
 }
 
+// applyRoleServices reconciles the Writer and Reader role Services. When the plan
+// is in Reader Fallback mode the Reader Service is rendered with the member-any
+// selector, which lets the writer receive reader traffic without a rollout.
 func (r *PgBouncerAuroraReconciler) applyRoleServices(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plans ...planner.Output) error {
 	readerFallbackAny := false
 	if len(plans) > 0 {
@@ -120,6 +123,9 @@ func (r *PgBouncerAuroraReconciler) cleanupStaleRoleServices(ctx context.Context
 	return nil
 }
 
+// isLegacyRoleService recognizes role Services created before the LabelServiceRole
+// marker existed, by their selector or their conventional name, so cleanup and
+// drift logic still treat them as managed role Services rather than strangers.
 func isLegacyRoleService(resource *v1alpha1.PgBouncerAurora, service *corev1.Service) bool {
 	if service == nil || service.Labels[render.LabelInstance] != "" {
 		return false
@@ -168,6 +174,10 @@ func (r *PgBouncerAuroraReconciler) setOwner(owner *v1alpha1.PgBouncerAurora, ob
 	return controllerutil.SetControllerReference(owner, object, r.Scheme)
 }
 
+// applyObject creates the object if absent, otherwise merges the desired spec
+// onto the live object and updates only when something actually changed. It runs
+// under RetryOnConflict and maps an AlreadyExists race on create into a conflict
+// so the retry re-reads and switches to the update path.
 func (r *PgBouncerAuroraReconciler) applyObject(ctx context.Context, desired client.Object) error {
 	key := types.NamespacedName{Name: desired.GetName(), Namespace: desired.GetNamespace()}
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -209,6 +219,10 @@ func emptyObjectFor(object client.Object) (client.Object, error) {
 	}
 }
 
+// copyDesired overwrites the live object's managed fields with the desired ones
+// while preserving values the cluster allocates and we do not render: Service
+// cluster/node IPs and ports (below) and the DBI identity label/annotation. This
+// keeps the update from thrashing server-assigned fields to empty every reconcile.
 func copyDesired(existing client.Object, desired client.Object) {
 	existingDbiLabel, existingDbiAnnotation := deploymentDbiIdentity(existing)
 	existing.SetLabels(desired.GetLabels())
@@ -247,6 +261,10 @@ func deploymentDbiIdentity(object client.Object) (string, string) {
 	return label, annotation
 }
 
+// preserveDeploymentDbiIdentity keeps a previously-recorded DbiResourceId on the
+// Deployment when the fresh render lacks one (RDS metadata not yet available), so
+// a temporary metadata gap never erases the physical-identity marker used to
+// detect instance re-creation.
 func preserveDeploymentDbiIdentity(target *appsv1.Deployment, source *appsv1.Deployment, previousLabel string, previousAnnotation string) {
 	if target == nil || source == nil {
 		return
@@ -269,6 +287,11 @@ func preserveDeploymentDbiIdentity(target *appsv1.Deployment, source *appsv1.Dep
 	}
 }
 
+// preserveServiceAllocatedFields carries over the cluster-allocated networking
+// fields (ClusterIP(s), IP families/policy, LoadBalancerClass, and NodePort /
+// HealthCheckNodePort where the Service type uses them) from the live spec onto
+// the desired spec. We never render these, so without preserving them each update
+// would try to clear immutable/allocated values and be rejected or cause churn.
 func preserveServiceAllocatedFields(target *corev1.ServiceSpec, allocated *corev1.ServiceSpec) {
 	if allocated == nil {
 		return

@@ -16,6 +16,12 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 )
 
+// updateStatus writes the projection of this reconcile into CR status. Status is
+// a description of the latest decision, not live traffic truth (that lives in Pod
+// labels and Service selectors), so it is written last and guarded: it re-reads a
+// fresh object, refuses to clobber a newer discovery/monitor timestamp from a
+// concurrent writer (e.g. the monitor job in schedule-driven mode), and skips the
+// write entirely when the computed status is byte-identical to what is stored.
 func (r *PgBouncerAuroraReconciler) updateStatus(
 	ctx context.Context,
 	resource *v1alpha1.PgBouncerAurora,
@@ -59,12 +65,16 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 			fresh.Status.MissingInstances = missingInstances
 		}
 		fresh.Status.FailoverWindow = effectiveFailoverWindowStatus(fresh.Status.FailoverWindow, resource, discovery, plan, missingInstances, now)
+		// A frozen plan means the health view is untrustworthy; keep the last
+		// projected instance status rather than overwriting it with frozen data.
 		if !plan.Frozen && ((monitorRan && !monitorStatusIsNewer) || len(fresh.Status.Instances) == 0) {
 			fresh.Status.Instances = instanceStatus(plan.Instances)
 		}
 		if !monitorStatusIsNewer {
 			fresh.Status.ServiceSummary = serviceSummaryStatus(resource, plan)
 		}
+		// LastAppliedMembership is the baseline future failover/topology diffs are
+		// measured against, so only record it from a non-frozen (actually applied) plan.
 		if !plan.Frozen {
 			membersChanged := membershipChanged(fresh.Status.LastAppliedMembership.Writer, plan.Membership.Writer) ||
 				membershipChanged(fresh.Status.LastAppliedMembership.Reader, plan.Membership.Reader)
@@ -148,6 +158,10 @@ func serviceSummaryStatus(resource *v1alpha1.PgBouncerAurora, plan planner.Outpu
 	}
 }
 
+// readerServiceMembers returns who the Reader Service actually routes to. In
+// normal mode that is the planned reader membership; in Reader Fallback mode the
+// selector switches to member-any, so effective membership becomes every
+// traffic-eligible instance (which is how the writer gets pulled in as a reader).
 func readerServiceMembers(plan planner.Output, instances []domain.InstancePlan, traffic map[string]string) []string {
 	if plan.ReaderServiceMode != planner.ReaderServiceModeFallbackAny {
 		return cloneStrings(plan.Membership.Reader)
@@ -212,6 +226,9 @@ func roleServiceSummary(resource *v1alpha1.PgBouncerAurora, instances []domain.I
 	return summary
 }
 
+// trafficEligibleForService treats an empty traffic value as eligible: a Pod with
+// no explicit traffic label defaults to receiving traffic, same as traffic=true.
+// Only explicit false/none exclude it from the Service.
 func trafficEligibleForService(value string) bool {
 	return value == "" || value == render.TrafficTrueValue
 }
@@ -230,6 +247,16 @@ func serviceNameForRole(resource *v1alpha1.PgBouncerAurora, role v1alpha1.Role) 
 	return render.RoleServiceName(resource.Name, name)
 }
 
+// conditionsFor builds the full condition set that summarizes the CR's state for
+// operators and tooling. The conditions, in short: DiscoveryTrusted (topology is
+// reliable), MonitorSucceeded (probes ran clean), Reconciled/Frozen (whether we
+// applied or held last-known routing), BackendHealthy (all backends passing),
+// WriterReady/ReaderReady (each role Service has a ready member),
+// ReaderFallback/ReaderFallbackSuppressed (writer is standing in for readers, or
+// that fallback is intentionally suppressed), RoleMismatch (a backend reports the
+// wrong role), TrafficTransitioning (some instance is still converging), and
+// Degraded (roll-up of anything wrong). Transitions are preserved via
+// conditionWithTransition so LastTransitionTime only moves on real changes.
 func conditionsFor(resource *v1alpha1.PgBouncerAurora, previous []metav1.Condition, discovery domain.DiscoveryResult, plan planner.Output, monitorErr string, now metav1.Time) []metav1.Condition {
 	discoveryStatus := metav1.ConditionFalse
 	discoveryReason := "DiscoveryUntrusted"
@@ -365,6 +392,10 @@ func backendHealthyCondition(plan planner.Output) (metav1.ConditionStatus, strin
 	return metav1.ConditionTrue, "AllBackendsHealthy", ""
 }
 
+// roleReadyCondition is True as soon as at least one member of the role Service
+// has a ready replica; a role with members but none ready is reported False with
+// a per-member readiness breakdown. A Reader role with no members but fallback
+// suppressed is distinguished from simply having no members.
 func roleReadyCondition(resource *v1alpha1.PgBouncerAurora, plan planner.Output, role v1alpha1.Role) (metav1.ConditionStatus, string, string) {
 	members := plan.Membership.Writer
 	roleName := "Writer"
@@ -455,9 +486,13 @@ func degradedCondition(
 	return metav1.ConditionTrue, "Degraded", strings.Join(reasons, "; ")
 }
 
+// degradedPlanReasons filters plan reasons before they feed the Degraded roll-up.
+// Reader Fallback is the designed availability behavior, not a degradation, so
+// its reasons are excluded to avoid flagging a healthy fallback as Degraded.
 func degradedPlanReasons(planReasons []string) []string {
 	reasons := make([]string, 0, len(planReasons))
 	for _, reason := range planReasons {
+		// Reader-fallback reasons are normal operation, not a degraded signal.
 		if strings.HasPrefix(reason, "reader fallback to writer") || strings.HasPrefix(reason, "reader fallback carried") {
 			continue
 		}
@@ -495,6 +530,9 @@ func readerFallbackFromWriter(plan planner.Output) bool {
 	return false
 }
 
+// conditionWithTransition carries forward the previous LastTransitionTime when
+// status/reason/message are unchanged, so the timestamp reflects the last real
+// state change rather than the last reconcile.
 func conditionWithTransition(previous []metav1.Condition, conditionType string, status metav1.ConditionStatus, reason string, message string, now metav1.Time) metav1.Condition {
 	condition := metav1.Condition{Type: conditionType, Status: status, Reason: reason, Message: message, LastTransitionTime: now}
 	for _, old := range previous {

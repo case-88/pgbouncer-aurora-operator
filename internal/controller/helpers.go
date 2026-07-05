@@ -53,6 +53,10 @@ func stringSetDiff(left []string, right []string) []string {
 	return out
 }
 
+// instanceApplyShape is the subset of instance fields that actually drive an
+// apply. Plan and status are both projected into this shape and hashed so
+// desired-state comparison ignores health/counter fields that change every tick
+// but do not require re-applying workloads.
 type instanceApplyShape struct {
 	Name             string        `json:"name,omitempty"`
 	Endpoint         string        `json:"endpoint,omitempty"`

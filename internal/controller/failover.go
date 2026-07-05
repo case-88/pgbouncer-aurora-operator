@@ -16,17 +16,28 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 )
 
+// applyWriterFailoverFastPath overrides the plan's Writer membership to a newly
+// discovered single writer the moment its Pod is Ready, instead of waiting for
+// the planner's usual health convergence. This closes the writer-recovery window
+// fast during a failover. It only acts on trusted discovery, a genuine writer
+// change (differs from last applied), a non-disabled instance, and a Ready pod;
+// any of those missing leaves the planner's decision untouched.
 func (r *PgBouncerAuroraReconciler) applyWriterFailoverFastPath(ctx context.Context, resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, plan *planner.Output) error {
+	// A frozen plan or untrusted discovery means we cannot trust a writer change;
+	// never fast-path routing off unreliable topology.
 	if resource == nil || plan == nil || plan.Frozen || !discovery.Trusted {
 		return nil
 	}
 	newWriter := singleDiscoveredWriter(discovery.Instances)
+	// Require a single, actually-new writer. No prior applied writer means this is
+	// initial bring-up, not a failover, so let the normal planner path handle it.
 	if newWriter == "" || sameStringSet(resource.Status.LastAppliedMembership.Writer, []string{newWriter}) || len(resource.Status.LastAppliedMembership.Writer) == 0 {
 		return nil
 	}
 	if instanceDisabled(resource.Spec.PgBouncer, newWriter) {
 		return nil
 	}
+	// Planner already routes to this writer; nothing to accelerate.
 	if sameStringSet(plan.Membership.Writer, []string{newWriter}) {
 		return nil
 	}
@@ -34,6 +45,7 @@ func (r *PgBouncerAuroraReconciler) applyWriterFailoverFastPath(ctx context.Cont
 	if err != nil {
 		return err
 	}
+	// Do not send writer traffic to a pod that has no Ready replica yet.
 	if readyCounts[newWriter] == 0 {
 		return nil
 	}
@@ -82,6 +94,10 @@ type topologyEventLog struct {
 	RemovedReaders []string
 }
 
+// topologyEventReport classifies what the operator-facing change is this tick by
+// diffing last-applied membership against the plan, so a single event
+// (failover / reader_added / reader_removed / reader_membership_changed) can be
+// logged instead of a raw label churn. A writer swap takes priority over reader diffs.
 func topologyEventReport(resource *v1alpha1.PgBouncerAurora, plan planner.Output) topologyEventLog {
 	previousWriter := singleString(resource.Status.LastAppliedMembership.Writer)
 	nextWriter := singleString(plan.Membership.Writer)
@@ -118,10 +134,20 @@ func failoverWindowActive(resource *v1alpha1.PgBouncerAurora, now metav1.Time) b
 		resource.Status.FailoverWindow.ExpiresAt.After(now.Time)
 }
 
+// failoverWindowStatus is the window state machine. An expired window is cleared
+// first. An already-open window stays open (only backfilling the new writer once
+// known) — it is a fixed protection window, not extended by fresh signals. When
+// no window is open, it opens one if any of the three failover triggers fires:
+// a writer change in trusted SQL discovery, a writer change in fresh RDS
+// metadata, or the applied writer hitting role-mismatch at the failure threshold.
 func failoverWindowStatus(current v1alpha1.FailoverWindowStatus, resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, plan planner.Output, now metav1.Time) v1alpha1.FailoverWindowStatus {
+	// Drop a window whose deadline already passed so we fall through to possibly
+	// opening a fresh one rather than resurrecting the old.
 	if current.ExpiresAt != nil && !current.ExpiresAt.After(now.Time) {
 		current = v1alpha1.FailoverWindowStatus{}
 	}
+	// While active, never restart the timer; just learn the new writer if it was
+	// not yet known when the window opened.
 	if failoverWindowStatusActive(current, now) {
 		return fillActiveFailoverWindowNewWriter(current, discovery)
 	}
@@ -132,15 +158,19 @@ func failoverWindowStatus(current v1alpha1.FailoverWindowStatus, resource *v1alp
 	if oldWriter == "" {
 		return current
 	}
+	// Trigger 1: trusted SQL discovery shows a different single writer.
 	if discovery.Trusted {
 		newWriter := singleDiscoveredWriter(discovery.Instances)
 		if newWriter != "" && oldWriter != newWriter {
 			return newFailoverWindowStatus(oldWriter, newWriter, now)
 		}
 	}
+	// Trigger 2: fresh RDS metadata reports a different cluster writer.
 	if newWriter := singleFreshRDSMetadataWriter(discovery); newWriter != "" && oldWriter != newWriter {
 		return newFailoverWindowStatus(oldWriter, newWriter, now)
 	}
+	// Trigger 3: our current writer keeps failing role sanity (read-only), a
+	// failover suspicion even before discovery confirms the new writer.
 	if appliedWriterRoleMismatchAtThreshold(resource, plan) {
 		return newFailoverWindowStatus(oldWriter, current.NewWriter, now)
 	}
@@ -165,6 +195,12 @@ func fillActiveFailoverWindowNewWriter(current v1alpha1.FailoverWindowStatus, di
 	return current
 }
 
+// effectiveFailoverWindowStatus is the value the rest of the reconcile uses. It
+// takes the normal state-machine result, but if that yields no active window it
+// tries to reconstruct one from a missing old writer. That covers the failover
+// case where the old writer vanished from discovery entirely (so trigger 1 never
+// fires) yet its protection window should still be honored idempotently across
+// operator restarts, computed from persisted missing-instance timestamps.
 func effectiveFailoverWindowStatus(current v1alpha1.FailoverWindowStatus, resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) v1alpha1.FailoverWindowStatus {
 	window := failoverWindowStatus(current, resource, discovery, plan, now)
 	if failoverWindowStatusActive(window, now) {
@@ -182,6 +218,12 @@ func failoverWindowStatusActive(window v1alpha1.FailoverWindowStatus, now metav1
 		window.ExpiresAt.After(now.Time)
 }
 
+// reconstructFailoverWindowFromMissingOldWriter rebuilds a failover window when
+// the old writer disappeared from discovery but was demoted into the Reader
+// membership (the normal failover step-3 outcome) and has not yet aged out for
+// deletion. The window is derived from the instance's persisted first/last
+// missing timestamps so the same window is recomputed deterministically even
+// after an operator restart, without needing in-memory state.
 func reconstructFailoverWindowFromMissingOldWriter(resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) v1alpha1.FailoverWindowStatus {
 	if resource == nil || now.Time.IsZero() {
 		return v1alpha1.FailoverWindowStatus{}
@@ -192,6 +234,8 @@ func reconstructFailoverWindowFromMissingOldWriter(resource *v1alpha1.PgBouncerA
 	}
 	appliedReaders := stringSet(resource.Status.LastAppliedMembership.Reader)
 	for _, missing := range missingInstances {
+		// Only a former writer, now carried as a reader and not yet ready for
+		// deletion, qualifies as the protected old writer to rebuild the window from.
 		if missing.InstanceName == "" ||
 			missing.InstanceName == newWriter ||
 			missing.Role != v1alpha1.RoleWriter ||
@@ -245,6 +289,11 @@ func singleFreshRDSMetadataWriter(discovery domain.DiscoveryResult) string {
 	return writer
 }
 
+// appliedWriterRoleMismatchAtThreshold reports whether the current writer has
+// been reporting the wrong role (read-only) past the failure threshold. Per the
+// spec a Writer's role mismatch is treated as failover suspicion, not as a
+// reason to detach writer traffic, so this only opens a failover window and does
+// not itself change membership.
 func appliedWriterRoleMismatchAtThreshold(resource *v1alpha1.PgBouncerAurora, plan planner.Output) bool {
 	writer := singleString(resource.Status.LastAppliedMembership.Writer)
 	if writer == "" {
@@ -262,6 +311,12 @@ func appliedWriterRoleMismatchAtThreshold(resource *v1alpha1.PgBouncerAurora, pl
 	return false
 }
 
+// patchMissingPreviousWriterTemplates handles the old writer that was demoted
+// during a failover but is no longer visible in discovery (so the normal
+// active-plan template apply skips it). It flips such a Deployment's template to
+// reader so a rollout drains its old writer connections. During an active
+// failover window the old writer is set traffic=false (protected: it can recover
+// and rejoin as a reader) rather than immediately serving.
 func (r *PgBouncerAuroraReconciler) patchMissingPreviousWriterTemplates(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) error {
 	if resource == nil || !membershipChanged(resource.Status.LastAppliedMembership.Writer, plan.Membership.Writer) {
 		return nil
@@ -270,10 +325,15 @@ func (r *PgBouncerAuroraReconciler) patchMissingPreviousWriterTemplates(ctx cont
 	activeRoles := instanceRoleSet(activePlanInstances(plan.Instances))
 	detached := trafficDetachedInstancesAt(resource, plan, missingInstances, now)
 	for _, instanceName := range resource.Status.LastAppliedMembership.Writer {
+		// Skip anyone still an active/desired writer, already handled elsewhere
+		// (active plan, detached retention), or disabled — only stranded former
+		// writers need this catch-up template flip.
 		if instanceName == "" || desiredWriters[instanceName] || activeRoles[instanceName] != "" || detached[instanceName] || instanceDisabled(resource.Spec.PgBouncer, instanceName) {
 			continue
 		}
 		traffic := render.TrafficTrueValue
+		// Old writer inside its protection window: hold traffic=false so it only
+		// serves once the monitor confirms it healthy as a reader.
 		if failoverWindowOldWriter(resource, instanceName, now) {
 			traffic = render.TrafficFalseValue
 		}
