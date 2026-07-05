@@ -471,6 +471,35 @@ func TestRDSMetadataResolverResolveFreshReportsSharedCacheHit(t *testing.T) {
 	}
 }
 
+func TestRDSMetadataResolverCachedOnlyReportsPartialSharedCacheAsStale(t *testing.T) {
+	az := "ap-northeast-2a"
+	client := &fakeRDSClient{data: map[string]types.DBInstance{
+		"db-1": {DBInstanceIdentifier: stringPtr("db-1"), DBInstanceStatus: stringPtr("available"), AvailabilityZone: &az, DbiResourceId: stringPtr("dbi-db-1")},
+	}}
+	resolver := RDSMetadataResolver{Client: client, CachedOnly: true}
+	if _, err := resolver.RefreshCluster(context.Background(), rdsTestClusterName); err != nil {
+		t.Fatal(err)
+	}
+	client.data = map[string]types.DBInstance{}
+
+	result, err := resolver.ResolveFresh(context.Background(), rdsSampleResource(), []string{"db-1", "db-2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Fresh {
+		t.Fatalf("cached-only partial cluster snapshot must not be reported as fresh")
+	}
+	if _, ok := result.Instances["db-1"]; !ok {
+		t.Fatalf("covered cached metadata should still be returned: %#v", result.Instances)
+	}
+	if _, ok := result.Instances["db-2"]; ok {
+		t.Fatalf("missing requested metadata should not be fabricated: %#v", result.Instances)
+	}
+	if !reflect.DeepEqual(client.seenInstances, []string{rdsTestClusterName}) {
+		t.Fatalf("cached-only resolve should not refresh, seen = %#v", client.seenInstances)
+	}
+}
+
 func TestRDSMetadataResolverCachedOnlyOmitsReappearedMissingInstanceMetadata(t *testing.T) {
 	az := "ap-northeast-2a"
 	client := &fakeRDSClient{data: map[string]types.DBInstance{

@@ -113,6 +113,44 @@ func membershipTransitionFields(beforeWriter, afterWriter, beforeReader, afterRe
 	return fields
 }
 
+func applyTargetFields(plan planner.Output) []any {
+	return []any{
+		"targetWriter", formatMemberList(plan.Membership.Writer),
+		"targetReaders", formatMemberList(plan.Membership.Reader),
+	}
+}
+
+func applyLogMessage(cause string) string {
+	switch {
+	case strings.HasPrefix(cause, "configmap"+applyReasonMissingSuffix):
+		return "configmap created"
+	case strings.HasPrefix(cause, "deployment"+applyReasonMissingSuffix):
+		return "deployment created"
+	case strings.HasPrefix(cause, "service"+applyReasonMissingSuffix):
+		return "service created"
+	case cause == applyReasonGenerationOrNeverApplied:
+		return "spec applied"
+	case cause == applyReasonDesiredStateChanged:
+		return "routing state applied"
+	case cause == applyReasonRemovedInstanceRetentionExpired:
+		return "retained instance cleaned up"
+	case cause == applyReasonConfigMapUpdated:
+		return "config updated"
+	case cause == applyReasonDeploymentTemplateUpdated:
+		return "deployment templates updated"
+	case cause == applyReasonRetainedInstanceDetached:
+		return "retained instance detached from traffic"
+	case cause == applyReasonStaleRoleServiceExists:
+		return "stale service cleaned up"
+	case cause == applyReasonServiceUpdated:
+		return "services updated"
+	case cause == applyReasonPodLabelsUpdated:
+		return "pod labels updated"
+	default:
+		return "apply completed"
+	}
+}
+
 func trafficDetachFields(resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) []any {
 	detached := trafficDetachedInstancesAt(resource, plan, missingInstances, now)
 	if len(detached) == 0 {
@@ -146,7 +184,7 @@ func trafficDetachFields(resource *v1alpha1.PgBouncerAurora, plan planner.Output
 	sort.Strings(details)
 	return []any{
 		"trafficDetached", strings.Join(names, ","),
-		"trafficDetachReason", trafficDetachReasonMissingRemoveThreshold,
+		"trafficDetachCause", trafficDetachCauseMissingThreshold,
 		"missingThreshold", strings.Join(details, ";"),
 	}
 }

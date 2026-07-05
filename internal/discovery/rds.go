@@ -105,12 +105,14 @@ func (r *RDSMetadataResolver) ResolveFresh(ctx context.Context, resource *v1alph
 					delete(cached, name)
 				}
 			}
+			fresh := requestedNamesCovered(cached, requestedNames)
 			logger.V(1).Info("rds metadata cache hit",
 				"cluster", clusterName,
 				"instances", len(cached),
+				"fresh", fresh,
 				"ttl", r.cacheTTL().String(),
 			)
-			return MetadataResult{Instances: cached, Fresh: true}, nil
+			return MetadataResult{Instances: cached, Fresh: fresh}, nil
 		}
 		if len(reappearedNames) > 0 {
 			logger.V(1).Info("rds metadata cache bypassed",
@@ -142,6 +144,18 @@ func (r *RDSMetadataResolver) ResolveFresh(ctx context.Context, resource *v1alph
 	}
 	metadata, err := r.RefreshCluster(ctx, clusterName)
 	return MetadataResult{Instances: metadata, Fresh: err == nil}, err
+}
+
+func requestedNamesCovered(metadata map[string]InstanceMetadata, requestedNames []string) bool {
+	for _, name := range requestedNames {
+		if strings.TrimSpace(name) == "" {
+			continue
+		}
+		if _, ok := metadata[name]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *RDSMetadataResolver) RefreshCluster(ctx context.Context, clusterName string) (map[string]InstanceMetadata, error) {

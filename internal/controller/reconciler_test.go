@@ -457,7 +457,7 @@ func TestReconcileRollsDeploymentOnAuthFileSecretResourceVersionChange(t *testin
 		t.Fatalf("auth file hash should change during reconcile: %s", firstHash)
 	}
 	if discovery.calls != 0 || monitor.calls != 0 {
-		t.Fatalf("secret-only drift should not require expensive checks: discovery=%d monitor=%d", discovery.calls, monitor.calls)
+		t.Fatalf("secret-only update should not require expensive checks: discovery=%d monitor=%d", discovery.calls, monitor.calls)
 	}
 }
 
@@ -496,7 +496,7 @@ func TestReconcileRestoresMissingOwnedResourceWhenChecksNotDue(t *testing.T) {
 	}
 }
 
-func TestReconcileRepairsConfigMapDriftWhenChecksNotDue(t *testing.T) {
+func TestReconcileRepairsConfigMapWhenChecksNotDue(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)
 	resource := sampleResource()
@@ -529,14 +529,14 @@ func TestReconcileRepairsConfigMapDriftWhenChecksNotDue(t *testing.T) {
 	}
 	updated := assertExists[*corev1.ConfigMap](t, ctx, client, "sample-db-1")
 	if updated.Data["pgbouncer.ini"] == "broken" {
-		t.Fatalf("configmap drift not repaired")
+		t.Fatalf("configmap update not repaired")
 	}
 	if discovery.calls != 0 || monitor.calls != 0 {
 		t.Fatalf("checks should not run: discovery=%d monitor=%d", discovery.calls, monitor.calls)
 	}
 }
 
-func TestReconcileRepairsServiceDriftWhenChecksNotDue(t *testing.T) {
+func TestReconcileRepairsServiceWhenChecksNotDue(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)
 	resource := sampleResource()
@@ -569,10 +569,10 @@ func TestReconcileRepairsServiceDriftWhenChecksNotDue(t *testing.T) {
 	}
 	updated := assertExists[*corev1.Service](t, ctx, client, "sample-writer")
 	if updated.Spec.Selector[render.LabelWriter] != "true" {
-		t.Fatalf("service drift not repaired: %#v", updated.Spec.Selector)
+		t.Fatalf("service update not repaired: %#v", updated.Spec.Selector)
 	}
 	if updated.Spec.Selector[render.LabelTraffic] != render.TrafficTrueValue {
-		t.Fatalf("traffic selector drift not repaired: %#v", updated.Spec.Selector)
+		t.Fatalf("traffic selector update not repaired: %#v", updated.Spec.Selector)
 	}
 	if discovery.calls != 0 || monitor.calls != 0 {
 		t.Fatalf("checks should not run: discovery=%d monitor=%d", discovery.calls, monitor.calls)
@@ -623,7 +623,7 @@ func TestReconcileDeletesStaleRoleServiceWhenChecksNotDue(t *testing.T) {
 	}
 }
 
-func TestReconcileRepairsPodMembershipDriftWhenChecksNotDue(t *testing.T) {
+func TestReconcileRepairsPodMembershipWhenChecksNotDue(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)
 	resource := sampleResource()
@@ -2568,7 +2568,7 @@ func TestApplyDesiredRollsDeploymentOnAuthFileSecretResourceVersionChange(t *tes
 	}
 }
 
-func TestDeploymentDbiMetadataDriftedRequiresNonEmptyIdentity(t *testing.T) {
+func TestDeploymentDbiMetadataNeedsUpdateRequiresNonEmptyIdentity(t *testing.T) {
 	resource := sampleResource()
 	existing := render.InstanceDeployment(render.InstanceRenderInput{
 		Owner: resource,
@@ -2585,23 +2585,23 @@ func TestDeploymentDbiMetadataDriftedRequiresNonEmptyIdentity(t *testing.T) {
 		}},
 	})
 
-	if !deploymentDbiMetadataDrifted(existing, expected) {
-		t.Fatalf("expected different non-empty DBI identities to drift")
+	if !deploymentDbiMetadataNeedsUpdate(existing, expected) {
+		t.Fatalf("expected different non-empty DBI identities to require update")
 	}
 
 	delete(existing.Labels, render.LabelDbiResourceID)
-	if !deploymentDbiMetadataDrifted(existing, expected) {
+	if !deploymentDbiMetadataNeedsUpdate(existing, expected) {
 		t.Fatalf("expected missing DBI label to be backfilled when desired DBI is known")
 	}
 
 	existing.Labels[render.LabelDbiResourceID] = "dbi-old"
 	expected.Labels[render.LabelDbiResourceID] = ""
-	if deploymentDbiMetadataDrifted(existing, expected) {
+	if deploymentDbiMetadataNeedsUpdate(existing, expected) {
 		t.Fatalf("unknown desired DBI should not be treated as replacement")
 	}
 }
 
-func TestPodTemplateDriftIgnoresDeprecatedServiceAccountDefaulting(t *testing.T) {
+func TestPodTemplateComparisonIgnoresDeprecatedServiceAccountDefaulting(t *testing.T) {
 	resource := sampleResource()
 	resource.Spec.PgBouncer.ServiceAccountName = "pgbouncer-options"
 	expected := render.InstanceDeployment(render.InstanceRenderInput{
@@ -2614,7 +2614,7 @@ func TestPodTemplateDriftIgnoresDeprecatedServiceAccountDefaulting(t *testing.T)
 	existing.Spec.Template.Spec.DeprecatedServiceAccount = "pgbouncer-options"
 
 	if !podTemplateSemanticallyEqual(existing.Spec.Template, expected.Spec.Template) {
-		t.Fatalf("deprecated serviceAccount defaulting should not drift")
+		t.Fatalf("deprecated serviceAccount defaulting should not require update")
 	}
 }
 
@@ -3737,13 +3737,13 @@ func TestReconcileClearsWriterReaderFallbackWithoutDeploymentRollout(t *testing.
 		Traffic:  render.TrafficTrueValue,
 	})
 
-	clientForDrift := fake.NewClientBuilder().WithScheme(scheme).Build()
-	reconcilerForDrift := &PgBouncerAuroraReconciler{Client: clientForDrift, Scheme: scheme}
-	drifted, err := reconcilerForDrift.deploymentTemplateDrifted(ctx, resource, plan, &appsv1.DeploymentList{Items: []appsv1.Deployment{*newDeployment, *oldDeployment}})
+	clientForComparison := fake.NewClientBuilder().WithScheme(scheme).Build()
+	reconcilerForComparison := &PgBouncerAuroraReconciler{Client: clientForComparison, Scheme: scheme}
+	needsUpdate, err := reconcilerForComparison.deploymentTemplateNeedsUpdate(ctx, resource, plan, &appsv1.DeploymentList{Items: []appsv1.Deployment{*newDeployment, *oldDeployment}})
 	if err != nil {
-		t.Fatalf("deployment drift check failed: %v", err)
+		t.Fatalf("deployment template comparison failed: %v", err)
 	}
-	if drifted {
+	if needsUpdate {
 		t.Fatalf("clearing writer reader fallback must not require deployment template rollout")
 	}
 

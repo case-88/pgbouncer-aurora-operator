@@ -1132,6 +1132,116 @@ func TestPlanDoesNotApplyRDSDeletingTrafficExclusionToWriter(t *testing.T) {
 	}
 }
 
+func TestPlanKeepsReappearedReaderOutOfTrafficUntilFreshDbiMetadata(t *testing.T) {
+	now := metav1.Now()
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
+		InstanceName:     "db-reader",
+		Role:             v1alpha1.RoleReader,
+		DbiResourceId:    "dbi-old",
+		MissingCount:     3,
+		FirstMissingTime: &now,
+	}}
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-writer", Role: domain.RoleWriter},
+			{Name: "db-reader", Role: domain.RoleReader, DbiResourceId: "dbi-old"},
+		},
+		Health: map[string]domain.HealthStatus{
+			"db-writer": {Healthy: true},
+			"db-reader": {Healthy: true, ReadyReplicas: 1, Reason: "healthy"},
+		},
+		RDSMetadataFresh: false,
+		MissingInstances: resource.Status.MissingInstances,
+		Now:              now,
+	})
+
+	if !containsString(out.Membership.Reader, "db-reader") {
+		t.Fatalf("reader role membership should remain declared: %#v", out.Membership.Reader)
+	}
+	if !containsString(out.Membership.Reader, "db-writer") {
+		t.Fatalf("pending reader should keep writer fallback active: %#v", out.Membership.Reader)
+	}
+	if !sameMembers(out.TrafficForceFalse, []string{"db-reader"}) {
+		t.Fatalf("reader traffic should wait for fresh DBI metadata: %#v", out.TrafficForceFalse)
+	}
+	reader := instancePlanByName(out.Instances, "db-reader")
+	if reader.Healthy {
+		t.Fatalf("pending identity reader must not be treated as healthy: %#v", reader)
+	}
+}
+
+func TestPlanStopsWaitingForReappearedReaderDbiMetadataAfterDecisionTimeout(t *testing.T) {
+	now := metav1.Now()
+	started := metav1.NewTime(now.Add(-rdsMetadataDecisionWait - time.Second))
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
+		InstanceName:     "db-reader",
+		Role:             v1alpha1.RoleReader,
+		DbiResourceId:    "dbi-old",
+		MissingCount:     3,
+		FirstMissingTime: &started,
+	}}
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-writer", Role: domain.RoleWriter},
+			{Name: "db-reader", Role: domain.RoleReader, DbiResourceId: "dbi-old"},
+		},
+		Health: map[string]domain.HealthStatus{
+			"db-writer": {Healthy: true},
+			"db-reader": {Healthy: true, ReadyReplicas: 1, Reason: "healthy"},
+		},
+		RDSMetadataFresh: false,
+		MissingInstances: resource.Status.MissingInstances,
+		Now:              now,
+	})
+
+	if !sameMembers(out.Membership.Reader, []string{"db-reader"}) {
+		t.Fatalf("reader should fall back to normal discovery/monitor path after metadata wait timeout: %#v", out.Membership.Reader)
+	}
+	if len(out.TrafficForceFalse) != 0 {
+		t.Fatalf("metadata wait timeout should release DBI gate: %#v", out.TrafficForceFalse)
+	}
+}
+
+func TestPlanAllowsReappearedReaderTrafficAfterFreshDbiChange(t *testing.T) {
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
+		InstanceName:  "db-reader",
+		Role:          v1alpha1.RoleReader,
+		DbiResourceId: "dbi-old",
+		MissingCount:  3,
+	}}
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-writer", Role: domain.RoleWriter},
+			{Name: "db-reader", Role: domain.RoleReader, DbiResourceId: "dbi-new"},
+		},
+		Health: map[string]domain.HealthStatus{
+			"db-writer": {Healthy: true},
+			"db-reader": {Healthy: true, ReadyReplicas: 1, Reason: "healthy"},
+		},
+		RDSMetadataFresh: true,
+		MissingInstances: resource.Status.MissingInstances,
+	})
+
+	if !sameMembers(out.Membership.Reader, []string{"db-reader"}) {
+		t.Fatalf("reader role membership should remain declared: %#v", out.Membership.Reader)
+	}
+	if len(out.TrafficForceFalse) != 0 {
+		t.Fatalf("fresh DBI change should release reader traffic gate: %#v", out.TrafficForceFalse)
+	}
+}
+
 func TestPlanCachedHealthDisabledOnlyReaderSuppressesFallback(t *testing.T) {
 	disabled := false
 	resource := &v1alpha1.PgBouncerAurora{}

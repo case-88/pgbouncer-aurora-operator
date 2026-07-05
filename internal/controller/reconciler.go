@@ -262,7 +262,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	// is carried by the topology event and "apply completed" lines below.
 	log.V(1).Info("plan evaluated",
 		"apply", shouldApply,
-		"reason", applyReason,
+		"cause", applyReason,
 		"frozen", plan.Frozen,
 		"planInstances", len(plan.Instances),
 		"writer", len(plan.Membership.Writer),
@@ -324,20 +324,20 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			log.Error(err, "apply role services failed")
 			return ctrl.Result{}, err
 		}
-		// One apply line. reason is the raw apply reason from shouldApplyPlan (no
-		// remapping). When the apply carried a topology event (failover / reader
-		// change) the message states the event and reason gives the trigger;
-		// otherwise the message is the raw reason itself (no duplicate field).
+		// One apply line. cause is the raw apply reason from shouldApplyPlan.
+		// The message states the operator-facing event; fields include the
+		// target membership so routine label/template syncs are still readable.
 		applyFields := []any{"duration", time.Since(applyStarted).String()}
 		applyFields = append(applyFields, membershipTransitionFields(
 			resource.Status.LastAppliedMembership.Writer, plan.Membership.Writer,
 			resource.Status.LastAppliedMembership.Reader, plan.Membership.Reader)...)
+		applyFields = append(applyFields, applyTargetFields(plan)...)
 		applyFields = append(applyFields, trafficDetachFields(resource, plan, applyMissingInstances, now)...)
 		if eventReport.Event != "" {
-			applyFields = append(applyFields, "reason", applyReason)
+			applyFields = append(applyFields, "cause", applyReason)
 			log.Info(topologyEventMessage(eventReport), applyFields...)
 		} else {
-			log.Info("apply completed: "+applyReason, applyFields...)
+			log.Info(applyLogMessage(applyReason), applyFields...)
 		}
 	}
 	if err := r.ensureClaimOwner(ctx, resource, metav1.Now(), log); err != nil {
@@ -511,50 +511,50 @@ func sameStringSet(left []string, right []string) bool {
 	return true
 }
 
-// applyReason* are the reasons shouldApplyPlan/cachedPlanNeedsApply return to
+// applyReason* are the causes shouldApplyPlan/cachedPlanNeedsApply return to
 // explain why a reconcile applied (or skipped) desired state. They are logged
-// verbatim as the apply "reason", so keep the string values stable — operators
-// grep them. Each comment states the condition that produces the reason.
+// verbatim as the apply "cause", so keep the string values readable and stable.
+// Each comment states the condition that produces the cause.
 const (
 	// applyReasonFrozen: the plan is frozen because discovery/health is not
 	// trustworthy; nothing is applied and the last known-good routing is kept.
 	applyReasonFrozen = "frozen"
 	// applyReasonGenerationOrNeverApplied: the CR spec generation changed since
 	// the last apply, or the CR has never been applied yet.
-	applyReasonGenerationOrNeverApplied = "generation-or-never-applied"
+	applyReasonGenerationOrNeverApplied = "spec-applied"
 	// applyReasonDesiredStateChanged: a fresh discovery/monitor run produced a
 	// desired state (membership/topology) that differs from what is applied.
-	applyReasonDesiredStateChanged = "desired-state-changed"
+	applyReasonDesiredStateChanged = "routing-changed"
 	// applyReasonRemovedInstanceRetentionExpired: a removed instance's retention
 	// window elapsed, so its retained resources are due for cleanup.
-	applyReasonRemovedInstanceRetentionExpired = "removed-instance-retention-expired"
-	// applyReasonConfigMapDrifted: a managed ConfigMap's content drifted from the
-	// desired render.
-	applyReasonConfigMapDrifted = "configmap-drifted"
-	// applyReasonDeploymentTemplateDrifted: a managed PgBouncer Deployment's pod
-	// template drifted from desired (e.g. a Writer/Reader role switch on failover).
-	applyReasonDeploymentTemplateDrifted = "deployment-template-drifted"
-	// applyReasonRetainedTemplateMembershipDrifted: a retained previous-writer
-	// Deployment's membership labels no longer match the retention/detach state.
-	applyReasonRetainedTemplateMembershipDrifted = "retained-template-membership-drifted"
+	applyReasonRemovedInstanceRetentionExpired = "retained-instance-cleanup"
+	// applyReasonConfigMapUpdated: a managed ConfigMap no longer matches the
+	// desired PgBouncer configuration render.
+	applyReasonConfigMapUpdated = "config-updated"
+	// applyReasonDeploymentTemplateUpdated: a managed PgBouncer Deployment's pod
+	// template must change, usually because role/traffic labels changed.
+	applyReasonDeploymentTemplateUpdated = "deployment-template-updated"
+	// applyReasonRetainedInstanceDetached: a retained missing instance still has
+	// role Service membership labels and must be detached from traffic.
+	applyReasonRetainedInstanceDetached = "retained-instance-detached"
 	// applyReasonStaleRoleServiceExists: a role Service exists that is no longer
 	// expected and must be cleaned up.
-	applyReasonStaleRoleServiceExists = "stale-role-service-exists"
-	// applyReasonServiceDrifted: a managed Service's spec drifted from desired.
-	applyReasonServiceDrifted = "service-drifted"
-	// applyReasonPodMembershipLabelDrifted: a live Pod's Writer/Reader membership
-	// label no longer matches the plan and must be re-synced.
-	applyReasonPodMembershipLabelDrifted = "pod-membership-label-drifted"
+	applyReasonStaleRoleServiceExists = "stale-service-cleanup"
+	// applyReasonServiceUpdated: a managed Service spec must change.
+	applyReasonServiceUpdated = "service-updated"
+	// applyReasonPodLabelsUpdated: a live Pod's role/traffic labels must be
+	// re-synced to match the current routing plan.
+	applyReasonPodLabelsUpdated = "pod-labels-updated"
 	// applyReasonNoChange: everything already matches desired state; nothing to apply.
 	applyReasonNoChange = "no-change"
 	// applyReasonMissingSuffix builds "<kind>-missing:<name>" (kind = configmap,
 	// deployment, or service) when an expected managed resource is absent and
 	// must be created.
 	applyReasonMissingSuffix = "-missing:"
-	// trafficDetachReasonMissingRemoveThreshold: a missing instance satisfied
-	// both removeAfterMissingCount and removeAfterMissingSeconds, so retained
+	// trafficDetachCauseMissingThreshold: a missing instance satisfied both
+	// removeAfterMissingCount and removeAfterMissingSeconds, so retained
 	// PgBouncer resources stay around but stop serving role Service traffic.
-	trafficDetachReasonMissingRemoveThreshold = "missing-remove-threshold"
+	trafficDetachCauseMissingThreshold = "missing-threshold-reached"
 )
 
 func (r *PgBouncerAuroraReconciler) shouldApplyPlan(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, discoveryRan bool, monitorRan bool, now metav1.Time) (bool, string, error) {
@@ -774,23 +774,23 @@ func (r *PgBouncerAuroraReconciler) cachedPlanNeedsApply(ctx context.Context, re
 		if missing {
 			return true, list.kind + applyReasonMissingSuffix + missingName, nil
 		}
-		if list.kind == "configmap" && configMapDrifted(resource, plan, list.items.(*corev1.ConfigMapList)) {
-			return true, applyReasonConfigMapDrifted, nil
+		if list.kind == "configmap" && configMapNeedsUpdate(resource, plan, list.items.(*corev1.ConfigMapList)) {
+			return true, applyReasonConfigMapUpdated, nil
 		}
 		if list.kind == "deployment" {
 			deployments, ok := list.items.(*appsv1.DeploymentList)
 			if !ok {
 				return false, "", fmt.Errorf("unexpected list type for deployment kind: %T", list.items)
 			}
-			drifted, err := r.deploymentTemplateDrifted(ctx, resource, plan, deployments)
+			needsUpdate, err := r.deploymentTemplateNeedsUpdate(ctx, resource, plan, deployments)
 			if err != nil {
 				return false, "", err
 			}
-			if drifted {
-				return true, applyReasonDeploymentTemplateDrifted, nil
+			if needsUpdate {
+				return true, applyReasonDeploymentTemplateUpdated, nil
 			}
-			if retainedTemplateMembershipDrifted(resource, plan, deployments, missingInstances, now) {
-				return true, applyReasonRetainedTemplateMembershipDrifted, nil
+			if retainedTemplateMembershipNeedsUpdate(resource, plan, deployments, missingInstances, now) {
+				return true, applyReasonRetainedInstanceDetached, nil
 			}
 		}
 		if list.kind == "service" {
@@ -798,22 +798,22 @@ func (r *PgBouncerAuroraReconciler) cachedPlanNeedsApply(ctx context.Context, re
 			if staleRoleServiceExists(resource, services, expectedNames[list.kind]) {
 				return true, applyReasonStaleRoleServiceExists, nil
 			}
-			if serviceDrifted(resource, plan, services) {
-				return true, applyReasonServiceDrifted, nil
+			if serviceNeedsUpdate(resource, plan, services) {
+				return true, applyReasonServiceUpdated, nil
 			}
 		}
 	}
-	drifted, err := r.podMembershipLabelDrifted(ctx, resource, plan, missingInstances, now)
+	needsUpdate, err := r.podMembershipLabelsNeedUpdate(ctx, resource, plan, missingInstances, now)
 	if err != nil {
 		return false, "", err
 	}
-	if drifted {
-		return true, applyReasonPodMembershipLabelDrifted, nil
+	if needsUpdate {
+		return true, applyReasonPodLabelsUpdated, nil
 	}
 	return false, applyReasonNoChange, nil
 }
 
-func configMapDrifted(resource *v1alpha1.PgBouncerAurora, plan planner.Output, configMaps *corev1.ConfigMapList) bool {
+func configMapNeedsUpdate(resource *v1alpha1.PgBouncerAurora, plan planner.Output, configMaps *corev1.ConfigMapList) bool {
 	byName := make(map[string]*corev1.ConfigMap, len(configMaps.Items))
 	for i := range configMaps.Items {
 		configMap := &configMaps.Items[i]
@@ -832,7 +832,7 @@ func configMapDrifted(resource *v1alpha1.PgBouncerAurora, plan planner.Output, c
 	return false
 }
 
-func serviceDrifted(resource *v1alpha1.PgBouncerAurora, plan planner.Output, services *corev1.ServiceList) bool {
+func serviceNeedsUpdate(resource *v1alpha1.PgBouncerAurora, plan planner.Output, services *corev1.ServiceList) bool {
 	byName := make(map[string]*corev1.Service, len(services.Items))
 	for i := range services.Items {
 		service := &services.Items[i]
@@ -841,7 +841,7 @@ func serviceDrifted(resource *v1alpha1.PgBouncerAurora, plan planner.Output, ser
 	for _, instance := range activePlanInstances(plan.Instances) {
 		expected := render.InstanceService(resource, instance)
 		existing := byName[expected.Name]
-		if existing != nil && serviceSpecDrifted(existing, expected) {
+		if existing != nil && serviceSpecNeedsUpdate(existing, expected) {
 			return true
 		}
 	}
@@ -851,14 +851,14 @@ func serviceDrifted(resource *v1alpha1.PgBouncerAurora, plan planner.Output, ser
 			continue
 		}
 		existing := byName[expected.Name]
-		if existing != nil && serviceSpecDrifted(existing, expected) {
+		if existing != nil && serviceSpecNeedsUpdate(existing, expected) {
 			return true
 		}
 	}
 	return false
 }
 
-func serviceSpecDrifted(existing *corev1.Service, expected *corev1.Service) bool {
+func serviceSpecNeedsUpdate(existing *corev1.Service, expected *corev1.Service) bool {
 	return existing.Spec.Type != expected.Spec.Type ||
 		!reflect.DeepEqual(existing.Spec.Selector, expected.Spec.Selector) ||
 		!servicePortsEqualIgnoringAllocated(existing.Spec.Ports, expected.Spec.Ports) ||
@@ -885,7 +885,7 @@ func servicePortsEqualIgnoringAllocated(left []corev1.ServicePort, right []corev
 	return true
 }
 
-func (r *PgBouncerAuroraReconciler) deploymentTemplateDrifted(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, deployments *appsv1.DeploymentList) (bool, error) {
+func (r *PgBouncerAuroraReconciler) deploymentTemplateNeedsUpdate(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, deployments *appsv1.DeploymentList) (bool, error) {
 	if len(activePlanInstances(plan.Instances)) == 0 {
 		return false, nil
 	}
@@ -902,7 +902,7 @@ func (r *PgBouncerAuroraReconciler) deploymentTemplateDrifted(ctx context.Contex
 		if existing == nil {
 			continue
 		}
-		if deploymentDbiMetadataDrifted(existing, expected) ||
+		if deploymentDbiMetadataNeedsUpdate(existing, expected) ||
 			int32Value(existing.Spec.Replicas) != int32Value(expected.Spec.Replicas) ||
 			existing.Spec.Strategy.Type != expected.Spec.Strategy.Type ||
 			!podTemplateSemanticallyEqual(existing.Spec.Template, expected.Spec.Template) {
@@ -912,7 +912,7 @@ func (r *PgBouncerAuroraReconciler) deploymentTemplateDrifted(ctx context.Contex
 	return false, nil
 }
 
-func deploymentDbiMetadataDrifted(existing *appsv1.Deployment, expected *appsv1.Deployment) bool {
+func deploymentDbiMetadataNeedsUpdate(existing *appsv1.Deployment, expected *appsv1.Deployment) bool {
 	return deploymentDbiLabelBackfillNeeded(existing, expected) || deploymentDbiIdentityChanged(existing, expected)
 }
 
@@ -936,12 +936,12 @@ func deploymentDbiLabel(deployment *appsv1.Deployment) string {
 }
 
 func podTemplateSemanticallyEqual(existing corev1.PodTemplateSpec, expected corev1.PodTemplateSpec) bool {
-	normalizePodTemplateForDrift(&existing)
-	normalizePodTemplateForDrift(&expected)
+	normalizePodTemplateForComparison(&existing)
+	normalizePodTemplateForComparison(&expected)
 	return apiequality.Semantic.DeepEqual(existing, expected)
 }
 
-func normalizePodTemplateForDrift(template *corev1.PodTemplateSpec) {
+func normalizePodTemplateForComparison(template *corev1.PodTemplateSpec) {
 	if len(template.Labels) == 0 {
 		template.Labels = nil
 	}
@@ -961,17 +961,17 @@ func normalizePodTemplateForDrift(template *corev1.PodTemplateSpec) {
 		template.Spec.EnableServiceLinks = nil
 	}
 	for i := range template.Spec.Volumes {
-		normalizeVolumeForDrift(&template.Spec.Volumes[i])
+		normalizeVolumeForComparison(&template.Spec.Volumes[i])
 	}
 	for i := range template.Spec.Containers {
-		normalizeContainerForDrift(&template.Spec.Containers[i])
+		normalizeContainerForComparison(&template.Spec.Containers[i])
 	}
 	for i := range template.Spec.InitContainers {
-		normalizeContainerForDrift(&template.Spec.InitContainers[i])
+		normalizeContainerForComparison(&template.Spec.InitContainers[i])
 	}
 }
 
-func normalizeContainerForDrift(container *corev1.Container) {
+func normalizeContainerForComparison(container *corev1.Container) {
 	if container.TerminationMessagePath == "/dev/termination-log" {
 		container.TerminationMessagePath = ""
 	}
@@ -981,9 +981,9 @@ func normalizeContainerForDrift(container *corev1.Container) {
 	if container.SecurityContext != nil && reflect.DeepEqual(container.SecurityContext, &corev1.SecurityContext{}) {
 		container.SecurityContext = nil
 	}
-	normalizeProbeForDrift(container.ReadinessProbe)
-	normalizeProbeForDrift(container.LivenessProbe)
-	normalizeProbeForDrift(container.StartupProbe)
+	normalizeProbeForComparison(container.ReadinessProbe)
+	normalizeProbeForComparison(container.LivenessProbe)
+	normalizeProbeForComparison(container.StartupProbe)
 	for i := range container.Ports {
 		if container.Ports[i].Protocol == corev1.ProtocolTCP {
 			container.Ports[i].Protocol = ""
@@ -991,7 +991,7 @@ func normalizeContainerForDrift(container *corev1.Container) {
 	}
 }
 
-func normalizeProbeForDrift(probe *corev1.Probe) {
+func normalizeProbeForComparison(probe *corev1.Probe) {
 	if probe == nil {
 		return
 	}
@@ -1003,7 +1003,7 @@ func normalizeProbeForDrift(probe *corev1.Probe) {
 	}
 }
 
-func normalizeVolumeForDrift(volume *corev1.Volume) {
+func normalizeVolumeForComparison(volume *corev1.Volume) {
 	if volume.ConfigMap != nil && volume.ConfigMap.DefaultMode != nil && *volume.ConfigMap.DefaultMode == 420 {
 		volume.ConfigMap.DefaultMode = nil
 	}
@@ -1101,7 +1101,7 @@ func listItems(list client.ObjectList) ([]client.Object, error) {
 	}
 }
 
-func (r *PgBouncerAuroraReconciler) podMembershipLabelDrifted(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) (bool, error) {
+func (r *PgBouncerAuroraReconciler) podMembershipLabelsNeedUpdate(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) (bool, error) {
 	pods := &corev1.PodList{}
 	if err := r.List(ctx, pods, client.InNamespace(resource.Namespace), client.MatchingLabels{
 		render.LabelManagedBy: render.ManagedByValue,
@@ -1736,7 +1736,7 @@ func (r *PgBouncerAuroraReconciler) detachRetainedInstanceTemplates(ctx context.
 			if err := r.Get(ctx, key, deployment); err != nil {
 				return client.IgnoreNotFound(err)
 			}
-			if !deploymentHasTrafficMembershipDrift(deployment) {
+			if !deploymentHasTrafficMembershipLabels(deployment) {
 				return nil
 			}
 			patched := deployment.DeepCopy()
@@ -1761,7 +1761,7 @@ func (r *PgBouncerAuroraReconciler) detachRetainedInstanceTemplates(ctx context.
 	return nil
 }
 
-func deploymentHasTrafficMembershipDrift(deployment *appsv1.Deployment) bool {
+func deploymentHasTrafficMembershipLabels(deployment *appsv1.Deployment) bool {
 	for _, labels := range []map[string]string{deployment.Labels, deployment.Spec.Template.Labels} {
 		if labels[render.LabelWriter] != "" ||
 			labels[render.LabelReader] != "" ||
@@ -1772,10 +1772,10 @@ func deploymentHasTrafficMembershipDrift(deployment *appsv1.Deployment) bool {
 	return false
 }
 
-// retainedTemplateMembershipDrifted reports whether a retained Deployment of a
+// retainedTemplateMembershipNeedsUpdate reports whether a retained Deployment of a
 // traffic-detached instance still carries membership labels, so cached
 // reconciles trigger an apply to strip them even when live pods are clean.
-func retainedTemplateMembershipDrifted(resource *v1alpha1.PgBouncerAurora, plan planner.Output, deployments *appsv1.DeploymentList, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) bool {
+func retainedTemplateMembershipNeedsUpdate(resource *v1alpha1.PgBouncerAurora, plan planner.Output, deployments *appsv1.DeploymentList, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) bool {
 	detached := trafficDetachedInstancesAt(resource, plan, missingInstances, now)
 	if len(detached) == 0 {
 		return false
@@ -1785,7 +1785,7 @@ func retainedTemplateMembershipDrifted(resource *v1alpha1.PgBouncerAurora, plan 
 		if !detached[deployment.Labels[render.LabelInstance]] {
 			continue
 		}
-		if deploymentHasTrafficMembershipDrift(deployment) {
+		if deploymentHasTrafficMembershipLabels(deployment) {
 			return true
 		}
 	}

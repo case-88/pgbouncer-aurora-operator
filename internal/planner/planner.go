@@ -14,6 +14,7 @@ import (
 const (
 	missingDebounceCount    int32 = 3
 	missingDebounceDuration       = 10 * time.Second
+	rdsMetadataDecisionWait       = 10 * time.Second
 )
 
 type Input struct {
@@ -107,6 +108,15 @@ func Plan(input Input) Output {
 		if !input.CachedHealth {
 			plan = applyMonitorThresholds(input.Resource, plan, previousStatus, hadPrevious)
 		}
+		if readerPhysicalIdentityPending(input, observed, input.Now) {
+			plan.Healthy = false
+			plan.RawHealthy = false
+			plan.Reason = "pending fresh RDS metadata"
+			if !containsString(out.TrafficForceFalse, observed.Name) {
+				out.TrafficForceFalse = append(out.TrafficForceFalse, observed.Name)
+			}
+			out.Reasons = append(out.Reasons, "reader traffic waiting for fresh RDS metadata")
+		}
 		out.Instances = append(out.Instances, plan)
 		if readerTrafficSuppressed(input, observed) {
 			out.TrafficForceNone = append(out.TrafficForceNone, observed.Name)
@@ -151,6 +161,41 @@ func readerTrafficSuppressed(input Input, observed domain.InstanceObservation) b
 		}
 	}
 	return missingInstanceReason(input.MissingInstances, observed.Name) == v1alpha1.MissingInstanceReasonRDSDeleting
+}
+
+func readerPhysicalIdentityPending(input Input, observed domain.InstanceObservation, now metav1.Time) bool {
+	if observed.Name == "" || observed.Role != domain.RoleReader {
+		return false
+	}
+	missing, ok := missingInstance(input.MissingInstances, observed.Name)
+	if !ok {
+		return false
+	}
+	previousDbi := strings.TrimSpace(missing.DbiResourceId)
+	if previousDbi == "" {
+		return false
+	}
+	if rdsMetadataDecisionWaitExpired(missing, now) {
+		return false
+	}
+	currentDbi := strings.TrimSpace(observed.DbiResourceId)
+	return !input.RDSMetadataFresh || currentDbi == "" || currentDbi == previousDbi
+}
+
+func rdsMetadataDecisionWaitExpired(missing v1alpha1.MissingInstanceStatus, now metav1.Time) bool {
+	if missing.FirstMissingTime == nil || now.Time.IsZero() {
+		return false
+	}
+	return !now.Time.Before(missing.FirstMissingTime.Add(rdsMetadataDecisionWait))
+}
+
+func missingInstance(items []v1alpha1.MissingInstanceStatus, instanceName string) (v1alpha1.MissingInstanceStatus, bool) {
+	for _, item := range items {
+		if item.InstanceName == instanceName {
+			return item, true
+		}
+	}
+	return v1alpha1.MissingInstanceStatus{}, false
 }
 
 func rdsMetadataStatus(items []domain.RDSMetadataObservation, instanceName string) (string, bool) {
