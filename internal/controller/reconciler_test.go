@@ -3611,6 +3611,31 @@ func TestFailoverWindowStatusOpensFromFreshRDSMetadataWriterHint(t *testing.T) {
 	}
 }
 
+func TestFailoverWindowStatusKeepsActiveWindowAgainstStaleReverseWriter(t *testing.T) {
+	now := metav1.Now()
+	expiresAt := metav1.NewTime(now.Add(defaultFailoverWindow))
+	resource := sampleResource()
+	resource.Status.LastAppliedMembership.Writer = []string{"db-new"}
+	current := v1alpha1.FailoverWindowStatus{
+		OldWriter: "db-old",
+		NewWriter: "db-new",
+		StartedAt: &now,
+		ExpiresAt: &expiresAt,
+	}
+	discovery := domain.DiscoveryResult{
+		Trusted: true,
+		Instances: []domain.InstanceObservation{
+			{Name: "db-old", Role: domain.RoleWriter},
+			{Name: "db-new", Role: domain.RoleReader},
+		},
+	}
+
+	window := failoverWindowStatus(current, resource, discovery, planner.Output{}, now)
+	if window.OldWriter != "db-old" || window.NewWriter != "db-new" {
+		t.Fatalf("active failover window must not reverse from stale discovery: %#v", window)
+	}
+}
+
 func TestFailoverWindowStatusOpensFromRepeatedWriterRoleMismatch(t *testing.T) {
 	now := metav1.Now()
 	resource := sampleResource()

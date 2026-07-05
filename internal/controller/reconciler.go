@@ -1353,6 +1353,9 @@ func failoverWindowStatus(current v1alpha1.FailoverWindowStatus, resource *v1alp
 	if current.ExpiresAt != nil && !current.ExpiresAt.After(now.Time) {
 		current = v1alpha1.FailoverWindowStatus{}
 	}
+	if failoverWindowStatusActive(current, now) {
+		return fillActiveFailoverWindowNewWriter(current, discovery)
+	}
 	if resource == nil {
 		return current
 	}
@@ -1372,6 +1375,24 @@ func failoverWindowStatus(current v1alpha1.FailoverWindowStatus, resource *v1alp
 	if appliedWriterRoleMismatchAtThreshold(resource, plan) {
 		return newFailoverWindowStatus(oldWriter, current.NewWriter, now)
 	}
+	return current
+}
+
+func fillActiveFailoverWindowNewWriter(current v1alpha1.FailoverWindowStatus, discovery domain.DiscoveryResult) v1alpha1.FailoverWindowStatus {
+	if strings.TrimSpace(current.NewWriter) != "" {
+		return current
+	}
+	newWriter := ""
+	if discovery.Trusted {
+		newWriter = singleDiscoveredWriter(discovery.Instances)
+	}
+	if newWriter == "" {
+		newWriter = singleFreshRDSMetadataWriter(discovery)
+	}
+	if newWriter == "" || newWriter == current.OldWriter {
+		return current
+	}
+	current.NewWriter = newWriter
 	return current
 }
 
