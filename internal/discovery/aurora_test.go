@@ -226,6 +226,43 @@ func TestBuildResultBuildsNewReaderEndpointFromDomainNameWithoutMetadata(t *test
 	}
 }
 
+func TestBuildResultNormalizesBlueGreenInstanceAlias(t *testing.T) {
+	resource := sampleResource()
+	resource.Spec.Discovery.DomainName = "cozyhlufqrb3.ap-northeast-2.rds.amazonaws.com"
+	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{
+		{InstanceName: "db-1", Endpoint: "db-1.example", Role: domain.RoleWriter, DbiResourceId: "dbi-old"},
+		{InstanceName: "db-2", Endpoint: "db-2.example", Role: domain.RoleReader},
+	}
+	rows := []AuroraReplicaStatusRow{
+		{ServerID: "db-1-green-t88kol", SessionID: MasterSessionID},
+		{ServerID: "db-2", SessionID: "reader-session"},
+	}
+	metadata := sampleMetadata()
+	metadata["db-1-green-t88kol"] = InstanceMetadata{
+		InstanceName:     "db-1-green-t88kol",
+		AvailabilityZone: "ap-northeast-2a",
+		DbiResourceId:    "dbi-green",
+		Status:           "available",
+	}
+
+	result := BuildResult(resource, rows, metadata)
+	if !result.Trusted {
+		t.Fatalf("expected trusted result with blue/green alias: %#v", result)
+	}
+	if !result.BlueGreenAliasDetected {
+		t.Fatalf("blue/green alias should be reported: %#v", result)
+	}
+	if len(result.Instances) != 2 {
+		t.Fatalf("alias should not create an extra instance: %#v", result.Instances)
+	}
+	assertObservation(t, result.Instances, "db-1", domain.RoleWriter, "db-1-green-t88kol.cozyhlufqrb3.ap-northeast-2.rds.amazonaws.com", 5432, "ap-northeast-2a")
+	for _, instance := range result.Instances {
+		if instance.Name == "db-1" && instance.DbiResourceId != "dbi-green" {
+			t.Fatalf("alias should carry green DBI on the canonical instance: %#v", instance)
+		}
+	}
+}
+
 func TestBuildResultIgnoresCreatingStatus(t *testing.T) {
 	resource := sampleResource()
 	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{
@@ -387,6 +424,9 @@ func TestProviderPropagatesFreshRDSMetadataObservations(t *testing.T) {
 	writer, ok := rdsObservation(result.RDSMetadata, "db-1")
 	if !ok || !writer.ClusterWriterKnown || !writer.IsClusterWriter {
 		t.Fatalf("metadata observations missing writer flag: %#v", result.RDSMetadata)
+	}
+	if writer.InstanceArn == "" || writer.ClusterArn == "" {
+		t.Fatalf("metadata observations missing ARN fields: %#v", writer)
 	}
 }
 
@@ -550,7 +590,7 @@ func sampleRows() []AuroraReplicaStatusRow {
 
 func sampleMetadata() map[string]InstanceMetadata {
 	return map[string]InstanceMetadata{
-		"db-1": {InstanceName: "db-1", AvailabilityZone: "ap-northeast-2a", DbiResourceId: "dbi-db-1"},
-		"db-2": {InstanceName: "db-2", AvailabilityZone: "ap-northeast-2c", DbiResourceId: "dbi-db-2"},
+		"db-1": {InstanceName: "db-1", AvailabilityZone: "ap-northeast-2a", DbiResourceId: "dbi-db-1", InstanceArn: "arn:aws:rds:ap-northeast-2:123456789012:db:db-1", ClusterArn: "arn:aws:rds:ap-northeast-2:123456789012:cluster:sample"},
+		"db-2": {InstanceName: "db-2", AvailabilityZone: "ap-northeast-2c", DbiResourceId: "dbi-db-2", InstanceArn: "arn:aws:rds:ap-northeast-2:123456789012:db:db-2", ClusterArn: "arn:aws:rds:ap-northeast-2:123456789012:cluster:sample"},
 	}
 }

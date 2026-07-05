@@ -122,8 +122,18 @@ func TestRDSMetadataRefreshReasonDetectsTopologyHints(t *testing.T) {
 		{Name: "db-stable", Role: domain.RoleReader},
 	}
 
-	got := rdsMetadataRefreshReason(current, previous)
+	got := rdsMetadataRefreshReason(current, previous, false)
 	if got != "reader-add,reader-remove,writer-change" {
+		t.Fatalf("refresh reason = %q", got)
+	}
+}
+
+func TestRDSMetadataRefreshReasonDetectsBlueGreenAliasHint(t *testing.T) {
+	previous := []v1alpha1.InstanceTopologyStatus{{InstanceName: "db-1", Role: v1alpha1.RoleWriter}}
+	current := []domain.InstanceObservation{{Name: "db-1", Role: domain.RoleWriter}}
+
+	got := rdsMetadataRefreshReason(current, previous, true)
+	if got != "blue-green-alias" {
 		t.Fatalf("refresh reason = %q", got)
 	}
 }

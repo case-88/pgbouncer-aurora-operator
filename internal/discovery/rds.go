@@ -41,6 +41,11 @@ type cachedInstanceMetadata struct {
 	expiresAt time.Time
 }
 
+type rdsClusterMetadata struct {
+	ClusterArn       string
+	WriterByInstance map[string]bool
+}
+
 func NewRDSMetadataResolver(ctx context.Context, region string) (*RDSMetadataResolver, error) {
 	var options []func(*awsconfig.LoadOptions) error
 	if region != "" {
@@ -139,7 +144,7 @@ func (r *RDSMetadataResolver) RefreshCluster(ctx context.Context, clusterName st
 		"ttl", ttl.String(),
 	)
 	startedAt := time.Now()
-	clusterWriters, err := r.describeCluster(ctx, clusterName, startedAt)
+	clusterMeta, err := r.describeCluster(ctx, clusterName, startedAt)
 	if err != nil {
 		logger.Error(err, "rds cluster metadata refresh failed",
 			"cluster", clusterName,
@@ -169,7 +174,8 @@ func (r *RDSMetadataResolver) RefreshCluster(ctx context.Context, clusterName st
 		if !ok {
 			continue
 		}
-		if isWriter, ok := clusterWriters[meta.InstanceName]; ok {
+		meta.ClusterArn = clusterMeta.ClusterArn
+		if isWriter, ok := clusterMeta.WriterByInstance[meta.InstanceName]; ok {
 			meta.IsClusterWriter = isWriter
 			meta.ClusterWriterKnown = true
 		}
@@ -242,23 +248,27 @@ func cachedReappearedMetadataIsNewAvailable(missing v1alpha1.MissingInstanceStat
 		strings.EqualFold(strings.TrimSpace(metadata.Status), "available")
 }
 
-func (r *RDSMetadataResolver) describeCluster(ctx context.Context, clusterName string, startedAt time.Time) (map[string]bool, error) {
+func (r *RDSMetadataResolver) describeCluster(ctx context.Context, clusterName string, startedAt time.Time) (rdsClusterMetadata, error) {
 	if err := r.waitRateLimit(ctx, clusterName, "DescribeDBClusters", startedAt); err != nil {
-		return nil, err
+		return rdsClusterMetadata{}, err
 	}
 	resp, err := r.Client.DescribeDBClusters(ctx, &rds.DescribeDBClustersInput{DBClusterIdentifier: aws.String(clusterName)})
 	if err != nil {
-		return nil, err
+		return rdsClusterMetadata{}, err
 	}
 	if len(resp.DBClusters) == 0 {
-		return nil, fmt.Errorf("DB cluster %q not found", clusterName)
+		return rdsClusterMetadata{}, fmt.Errorf("DB cluster %q not found", clusterName)
 	}
-	out := map[string]bool{}
-	for _, member := range resp.DBClusters[0].DBClusterMembers {
+	cluster := resp.DBClusters[0]
+	out := rdsClusterMetadata{WriterByInstance: map[string]bool{}}
+	if cluster.DBClusterArn != nil {
+		out.ClusterArn = strings.TrimSpace(*cluster.DBClusterArn)
+	}
+	for _, member := range cluster.DBClusterMembers {
 		if member.DBInstanceIdentifier == nil || strings.TrimSpace(*member.DBInstanceIdentifier) == "" || member.IsClusterWriter == nil {
 			continue
 		}
-		out[strings.TrimSpace(*member.DBInstanceIdentifier)] = *member.IsClusterWriter
+		out.WriterByInstance[strings.TrimSpace(*member.DBInstanceIdentifier)] = *member.IsClusterWriter
 	}
 	return out, nil
 }
@@ -378,6 +388,9 @@ func metadataFromDBInstance(instance types.DBInstance) (InstanceMetadata, bool) 
 	}
 	if instance.DBInstanceStatus != nil {
 		meta.Status = *instance.DBInstanceStatus
+	}
+	if instance.DBInstanceArn != nil {
+		meta.InstanceArn = *instance.DBInstanceArn
 	}
 	return meta, true
 }

@@ -51,7 +51,7 @@ func requestRDSMetadataRefresh(requests chan<- RDSMetadataRefreshRequest, resour
 	if clusterName == "" {
 		return
 	}
-	reason := rdsMetadataRefreshReason(discovery.Instances, previous)
+	reason := rdsMetadataRefreshReason(discovery.Instances, previous, discovery.BlueGreenAliasDetected)
 	if reason == "" {
 		return
 	}
@@ -64,7 +64,7 @@ func requestRDSMetadataRefresh(requests chan<- RDSMetadataRefreshRequest, resour
 	}
 }
 
-func rdsMetadataRefreshReason(instances []domain.InstanceObservation, previous []v1alpha1.InstanceTopologyStatus) string {
+func rdsMetadataRefreshReason(instances []domain.InstanceObservation, previous []v1alpha1.InstanceTopologyStatus, blueGreenAliasDetected bool) string {
 	currentByName := make(map[string]domain.InstanceObservation, len(instances))
 	previousByName := make(map[string]v1alpha1.InstanceTopologyStatus, len(previous))
 	for _, instance := range instances {
@@ -78,6 +78,9 @@ func rdsMetadataRefreshReason(instances []domain.InstanceObservation, previous [
 		}
 	}
 	reasons := map[string]struct{}{}
+	if blueGreenAliasDetected {
+		reasons["blue-green-alias"] = struct{}{}
+	}
 	if previousWriter, currentWriter := topologyWriter(previousByName), discoveryWriter(currentByName); previousWriter != "" && currentWriter != "" && previousWriter != currentWriter {
 		reasons["writer-change"] = struct{}{}
 	}
