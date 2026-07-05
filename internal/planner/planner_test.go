@@ -642,6 +642,51 @@ func TestPlanCachedHealthClearsFallbackWhenReaderIsHealthyAndReady(t *testing.T)
 	expectReaderNormalMode(t, out)
 }
 
+func TestPlanCachedHealthKeepsFallbackWhenReaderTrafficIsFalse(t *testing.T) {
+	now := metav1.Now()
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
+		InstanceName:     "db-old",
+		Role:             v1alpha1.RoleReader,
+		DbiResourceId:    "dbi-old",
+		MissingCount:     3,
+		FirstMissingTime: &now,
+	}}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName:  "db-new",
+		Role:          v1alpha1.RoleWriter,
+		Healthy:       true,
+		ReadyReplicas: 1,
+	}, {
+		InstanceName:  "db-old",
+		Role:          v1alpha1.RoleReader,
+		Healthy:       true,
+		ReadyReplicas: 1,
+		Reason:        "cached healthy before reappear",
+	}}
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		CachedHealth:     true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-new", Role: domain.RoleWriter},
+			{Name: "db-old", Role: domain.RoleReader, DbiResourceId: "dbi-old"},
+		},
+		MissingInstances: resource.Status.MissingInstances,
+		RDSMetadataFresh: false,
+		Now:              now,
+	})
+
+	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
+		t.Fatalf("traffic-suppressed reader should keep declared reader membership: %#v", out.Membership.Reader)
+	}
+	if !sameMembers(out.TrafficForceFalse, []string{"db-old"}) {
+		t.Fatalf("reappeared reader should start with traffic=false while identity is pending: %#v", out.TrafficForceFalse)
+	}
+	expectReaderFallbackMode(t, out)
+}
+
 func TestPlanCachedHealthDoesNotRecontaminateAfterFallbackClears(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Status.LastAppliedMembership.Reader = []string{"db-new", "db-old"}
