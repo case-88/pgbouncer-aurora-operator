@@ -1898,7 +1898,7 @@ func TestReconcileResumesFailoverWindowFromStatus(t *testing.T) {
 	if err := client.Get(ctx, types.NamespacedName{Name: oldWriterPod.Name, Namespace: oldWriterPod.Namespace}, updatedPod); err != nil {
 		t.Fatalf("get old writer pod failed: %v", err)
 	}
-	if updatedPod.Labels[render.LabelWriter] != "" || updatedPod.Labels[render.LabelReader] != "true" || updatedPod.Labels[render.LabelTraffic] != render.TrafficTrueValue {
+	if updatedPod.Labels[render.LabelWriter] != "" || updatedPod.Labels[render.LabelReader] != "true" || updatedPod.Labels[render.LabelTraffic] != render.TrafficFalseValue {
 		t.Fatalf("old writer pod should converge from persisted failover window: %#v", updatedPod.Labels)
 	}
 }
@@ -1910,13 +1910,31 @@ func TestTrafficIntentSetForceNoneOverridesHealthyReaderAndForceTrue(t *testing.
 			Healthy:             true,
 			ReadyReplicas:       1,
 		}},
-		TrafficForceTrue: []string{"db-reader"},
-		TrafficForceNone: []string{"db-reader"},
+		TrafficForceTrue:  []string{"db-reader"},
+		TrafficForceFalse: []string{"db-reader"},
+		TrafficForceNone:  []string{"db-reader"},
 	}
 
 	intent := trafficIntentSet(plan)
 	if intent["db-reader"] != render.TrafficNoneValue {
-		t.Fatalf("force-none should override healthy reader and force-true: %#v", intent)
+		t.Fatalf("force-none should override healthy reader, force-false, and force-true: %#v", intent)
+	}
+}
+
+func TestTrafficIntentSetForceFalseOverridesHealthyReaderAndForceTrue(t *testing.T) {
+	plan := planner.Output{
+		Instances: []domain.InstancePlan{{
+			InstanceObservation: domain.InstanceObservation{Name: "db-reader", Role: v1alpha1.RoleReader},
+			Healthy:             true,
+			ReadyReplicas:       1,
+		}},
+		TrafficForceTrue:  []string{"db-reader"},
+		TrafficForceFalse: []string{"db-reader"},
+	}
+
+	intent := trafficIntentSet(plan)
+	if intent["db-reader"] != render.TrafficFalseValue {
+		t.Fatalf("force-false should override healthy reader and force-true: %#v", intent)
 	}
 }
 
@@ -3527,8 +3545,8 @@ func TestReconcileAppliesRoleTemplateLabelsOnWriterChange(t *testing.T) {
 					if err := c.Get(ctx, types.NamespacedName{Name: oldPod.Name, Namespace: oldPod.Namespace}, current); err != nil {
 						return err
 					}
-					if current.Labels[render.LabelWriter] != "" || current.Labels[render.LabelReader] != "true" || current.Labels[render.LabelTraffic] != render.TrafficTrueValue {
-						t.Fatalf("old writer pod must switch to reader traffic before deployment rollout: %#v", current.Labels)
+					if current.Labels[render.LabelWriter] != "" || current.Labels[render.LabelReader] != "true" || current.Labels[render.LabelTraffic] != render.TrafficFalseValue {
+						t.Fatalf("old writer pod must switch to reader membership with traffic=false before deployment rollout: %#v", current.Labels)
 					}
 					checkedOldDeploymentUpdate = true
 				}
@@ -3769,6 +3787,9 @@ func TestReconcilePatchesMissingPreviousWriterTemplateRole(t *testing.T) {
 	if updatedOld.Spec.Template.Labels[render.LabelReader] != "true" || updatedOld.Spec.Template.Labels[render.LabelRole] != string(v1alpha1.RoleReader) {
 		t.Fatalf("missing previous writer template should be flipped to reader: %#v", updatedOld.Spec.Template.Labels)
 	}
+	if updatedOld.Spec.Template.Labels[render.LabelTraffic] != render.TrafficFalseValue {
+		t.Fatalf("missing previous writer template should stay out of traffic until recovery: %#v", updatedOld.Spec.Template.Labels)
+	}
 	if _, ok := updatedOld.Spec.Template.Labels[render.LabelWriter]; ok {
 		t.Fatalf("missing previous writer template must not retain writer label: %#v", updatedOld.Spec.Template.Labels)
 	}
@@ -3788,8 +3809,8 @@ func TestReconcilePatchesMissingPreviousWriterTemplateRole(t *testing.T) {
 	if updatedPod.Labels[render.LabelWriter] != "" || updatedPod.Labels[render.LabelReader] != "true" {
 		t.Fatalf("missing previous writer pod should switch traffic membership to reader: %#v", updatedPod.Labels)
 	}
-	if updatedPod.Labels[render.LabelTraffic] != render.TrafficTrueValue {
-		t.Fatalf("missing previous writer pod should stay traffic eligible during transition: %#v", updatedPod.Labels)
+	if updatedPod.Labels[render.LabelTraffic] != render.TrafficFalseValue {
+		t.Fatalf("missing previous writer pod should stay out of traffic until recovery: %#v", updatedPod.Labels)
 	}
 }
 

@@ -796,8 +796,8 @@ func TestPlanPreservesOldWriterReaderMembershipDuringWriterTransition(t *testing
 	if !sameMembers(out.Membership.Reader, []string{"db-new", "db-old"}) {
 		t.Fatalf("old writer should stay in reader membership during writer transition: %#v", out.Membership.Reader)
 	}
-	if !sameMembers(out.TrafficForceTrue, []string{"db-old"}) {
-		t.Fatalf("old writer reader transition should force traffic true: %#v", out.TrafficForceTrue)
+	if !sameMembers(out.TrafficForceFalse, []string{"db-old"}) {
+		t.Fatalf("old writer reader transition should force traffic false until recovery: %#v", out.TrafficForceFalse)
 	}
 	oldReader := instancePlanByName(out.Instances, "db-old")
 	if oldReader == nil || oldReader.Healthy {
@@ -838,8 +838,8 @@ func TestPlanPreservesMissingOldWriterReaderMembershipDuringWriterTransition(t *
 	if !sameMembers(out.Membership.Reader, []string{"db-new", "db-old"}) {
 		t.Fatalf("missing old writer should stay in reader membership during writer transition: %#v", out.Membership.Reader)
 	}
-	if !sameMembers(out.TrafficForceTrue, []string{"db-old"}) {
-		t.Fatalf("missing old writer reader transition should force traffic true: %#v", out.TrafficForceTrue)
+	if !sameMembers(out.TrafficForceFalse, []string{"db-old"}) {
+		t.Fatalf("missing old writer reader transition should force traffic false until recovery: %#v", out.TrafficForceFalse)
 	}
 }
 
@@ -877,8 +877,81 @@ func TestPlanPreservesMissingOldWriterDuringFailoverWindowAfterDebounce(t *testi
 	if !sameMembers(out.Membership.Reader, []string{"db-new", "db-old"}) {
 		t.Fatalf("failover window should preserve missing old writer and writer fallback: %#v", out.Membership.Reader)
 	}
-	if !sameMembers(out.TrafficForceTrue, []string{"db-old"}) {
-		t.Fatalf("failover window old writer should force traffic true: %#v", out.TrafficForceTrue)
+	if !sameMembers(out.TrafficForceFalse, []string{"db-old"}) {
+		t.Fatalf("failover window old writer should force traffic false until recovery: %#v", out.TrafficForceFalse)
+	}
+}
+
+func TestPlanForcesActiveOldWriterTrafficFalseDuringFailoverWindowUntilRecovery(t *testing.T) {
+	now := metav1.Now()
+	expiresAt := metav1.NewTime(now.Add(30 * time.Second))
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Spec.Monitor.FailureThreshold = 1
+	resource.Status.LastAppliedMembership.Writer = []string{"db-new"}
+	resource.Status.FailoverWindow = v1alpha1.FailoverWindowStatus{
+		OldWriter: "db-old",
+		NewWriter: "db-new",
+		StartedAt: &now,
+		ExpiresAt: &expiresAt,
+	}
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-new", Role: domain.RoleWriter},
+			{Name: "db-old", Role: domain.RoleReader},
+		},
+		Health: map[string]domain.HealthStatus{
+			"db-new": {Healthy: true, ReadyReplicas: 1, Reason: "healthy"},
+			"db-old": {Healthy: false, Reason: "old writer restarting"},
+		},
+		Now: now,
+	})
+
+	if !sameMembers(out.Membership.Writer, []string{"db-new"}) {
+		t.Fatalf("new writer should stay in writer membership: %#v", out.Membership.Writer)
+	}
+	if !sameMembers(out.Membership.Reader, []string{"db-new", "db-old"}) {
+		t.Fatalf("old writer and fallback writer should stay in reader membership during failover window: %#v", out.Membership.Reader)
+	}
+	if !sameMembers(out.TrafficForceFalse, []string{"db-old"}) {
+		t.Fatalf("active old writer should force traffic false during failover window until recovery: %#v", out.TrafficForceFalse)
+	}
+}
+
+func TestPlanAllowsRecoveredOldWriterTrafficDuringFailoverWindow(t *testing.T) {
+	now := metav1.Now()
+	expiresAt := metav1.NewTime(now.Add(30 * time.Second))
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Status.LastAppliedMembership.Writer = []string{"db-new"}
+	resource.Status.LastAppliedMembership.Reader = []string{"db-new"}
+	resource.Status.FailoverWindow = v1alpha1.FailoverWindowStatus{
+		OldWriter: "db-old",
+		NewWriter: "db-new",
+		StartedAt: &now,
+		ExpiresAt: &expiresAt,
+	}
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-new", Role: domain.RoleWriter},
+			{Name: "db-old", Role: domain.RoleReader},
+		},
+		Health: map[string]domain.HealthStatus{
+			"db-new": {Healthy: true, ReadyReplicas: 1, Reason: "healthy"},
+			"db-old": {Healthy: true, ReadyReplicas: 1, Reason: "healthy"},
+		},
+		Now: now,
+	})
+
+	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
+		t.Fatalf("recovered old writer should replace writer fallback in reader membership: %#v", out.Membership.Reader)
+	}
+	if len(out.TrafficForceFalse) != 0 {
+		t.Fatalf("recovered old writer should not force traffic false: %#v", out.TrafficForceFalse)
 	}
 }
 

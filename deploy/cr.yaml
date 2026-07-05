@@ -93,6 +93,7 @@ spec:
         default_pool_size: "300"
         server_idle_timeout: "3600"
         server_lifetime: "3600"
+        server_login_retry: "10"
         dns_max_ttl: "15"
         # Some drivers, including lib/pq, send extra_float_digits during startup.
         # PgBouncer should ignore it instead of rejecting the client connection.

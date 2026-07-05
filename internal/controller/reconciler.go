@@ -1703,7 +1703,11 @@ func (r *PgBouncerAuroraReconciler) patchMissingPreviousWriterTemplates(ctx cont
 		if instanceName == "" || desiredWriters[instanceName] || activeRoles[instanceName] != "" || detached[instanceName] || instanceDisabled(resource.Spec.PgBouncer, instanceName) {
 			continue
 		}
-		if err := r.patchDeploymentTemplateRole(ctx, resource, instanceName, v1alpha1.RoleReader); err != nil {
+		traffic := render.TrafficTrueValue
+		if failoverWindowOldWriter(resource, instanceName, now) {
+			traffic = render.TrafficFalseValue
+		}
+		if err := r.patchDeploymentTemplateRole(ctx, resource, instanceName, v1alpha1.RoleReader, traffic); err != nil {
 			return err
 		}
 	}
@@ -1781,7 +1785,7 @@ func retainedTemplateMembershipDrifted(resource *v1alpha1.PgBouncerAurora, plan 
 	return false
 }
 
-func (r *PgBouncerAuroraReconciler) patchDeploymentTemplateRole(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instanceName string, role v1alpha1.Role) error {
+func (r *PgBouncerAuroraReconciler) patchDeploymentTemplateRole(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instanceName string, role v1alpha1.Role, traffic string) error {
 	key := types.NamespacedName{Name: render.InstanceResourceName(resource.Name, instanceName), Namespace: resource.Namespace}
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		deployment := &appsv1.Deployment{}
@@ -1794,7 +1798,10 @@ func (r *PgBouncerAuroraReconciler) patchDeploymentTemplateRole(ctx context.Cont
 		if deployment.Spec.Template.Labels == nil {
 			deployment.Spec.Template.Labels = map[string]string{}
 		}
-		if roleTemplateLabelsExact(deployment.Labels, deployment.Spec.Template.Labels, role, render.TrafficTrueValue) {
+		if traffic == "" {
+			traffic = render.TrafficTrueValue
+		}
+		if roleTemplateLabelsExact(deployment.Labels, deployment.Spec.Template.Labels, role, traffic) {
 			return nil
 		}
 		patched := deployment.DeepCopy()
@@ -1804,9 +1811,16 @@ func (r *PgBouncerAuroraReconciler) patchDeploymentTemplateRole(ctx context.Cont
 		if patched.Spec.Template.Labels == nil {
 			patched.Spec.Template.Labels = map[string]string{}
 		}
-		render.ApplyRoleTemplateLabels(patched.Labels, patched.Spec.Template.Labels, role, render.TrafficTrueValue)
+		render.ApplyRoleTemplateLabels(patched.Labels, patched.Spec.Template.Labels, role, traffic)
 		return r.Patch(ctx, patched, client.MergeFrom(deployment))
 	})
+}
+
+func failoverWindowOldWriter(resource *v1alpha1.PgBouncerAurora, instanceName string, now metav1.Time) bool {
+	if resource == nil || strings.TrimSpace(instanceName) == "" || !failoverWindowStatusActive(resource.Status.FailoverWindow, now) {
+		return false
+	}
+	return strings.TrimSpace(resource.Status.FailoverWindow.OldWriter) == strings.TrimSpace(instanceName)
 }
 
 func roleTemplateLabelsExact(deploymentLabels map[string]string, templateLabels map[string]string, role v1alpha1.Role, traffic string) bool {
@@ -2411,6 +2425,7 @@ func instanceRoleSet(instances []domain.InstancePlan) map[string]v1alpha1.Role {
 func trafficIntentSet(plan planner.Output) map[string]string {
 	out := make(map[string]string, len(plan.Instances))
 	forceTrue := stringSet(plan.TrafficForceTrue)
+	forceFalse := stringSet(plan.TrafficForceFalse)
 	forceNone := stringSet(plan.TrafficForceNone)
 	for _, instance := range activePlanInstances(plan.Instances) {
 		if instance.Name == "" {
@@ -2418,6 +2433,10 @@ func trafficIntentSet(plan planner.Output) map[string]string {
 		}
 		if forceNone[instance.Name] {
 			out[instance.Name] = render.TrafficNoneValue
+			continue
+		}
+		if forceFalse[instance.Name] {
+			out[instance.Name] = render.TrafficFalseValue
 			continue
 		}
 		switch instance.Role {
@@ -2429,6 +2448,16 @@ func trafficIntentSet(plan planner.Output) map[string]string {
 			} else {
 				out[instance.Name] = render.TrafficFalseValue
 			}
+		}
+	}
+	for name := range forceFalse {
+		if name != "" && out[name] == "" && !forceNone[name] {
+			out[name] = render.TrafficFalseValue
+		}
+	}
+	for name := range forceNone {
+		if name != "" {
+			out[name] = render.TrafficNoneValue
 		}
 	}
 	return out

@@ -136,6 +136,7 @@ pgbouncer:
       listen_port: "6432"
       pidfile: /tmp/pgbouncer.pid
       pool_mode: transaction
+      server_login_retry: "10"
       ignore_startup_parameters: extra_float_digits
     databases:
       "*": {}

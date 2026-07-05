@@ -15,6 +15,7 @@ const (
 	defaultListenAddr                = "0.0.0.0"
 	defaultPgBouncerAuthType         = "md5"
 	defaultPgBouncerListenPort int32 = 6432
+	defaultServerLoginRetry          = "10"
 )
 
 var globalOnlyPgBouncerKeys = map[string]bool{
@@ -27,9 +28,10 @@ var globalOnlyPgBouncerKeys = map[string]bool{
 func PgBouncerINI(spec v1alpha1.PgBouncerAuroraSpec, instance domain.InstanceObservation) string {
 	config := mergedConfig(spec, instance.Name)
 	pgbouncerConfig := map[string]string{
-		"auth_type":   defaultPgBouncerAuthType,
-		"auth_file":   defaultAuthFilePath,
-		"listen_addr": defaultListenAddr,
+		"auth_type":          defaultPgBouncerAuthType,
+		"auth_file":          defaultAuthFilePath,
+		"listen_addr":        defaultListenAddr,
+		"server_login_retry": defaultServerLoginRetry,
 	}
 	for key, value := range config.PgBouncer {
 		pgbouncerConfig[key] = value

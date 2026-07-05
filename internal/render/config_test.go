@@ -38,6 +38,7 @@ func TestPgBouncerINIConfigSectionsAndInstanceOverride(t *testing.T) {
 		"listen_port = 16432",
 		"pool_mode = transaction",
 		"default_pool_size = 100",
+		"server_login_retry = 10",
 		"[users]\nsvc = pool_size=20",
 		"[peers]\npeer-1 = host=pgbouncer-1 port=6432",
 	} {

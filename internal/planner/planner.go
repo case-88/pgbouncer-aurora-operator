@@ -26,12 +26,13 @@ type Input struct {
 }
 
 type Output struct {
-	Instances        []domain.InstancePlan
-	Membership       domain.ServiceMembership
-	TrafficForceTrue []string
-	TrafficForceNone []string
-	Frozen           bool
-	Reasons          []string
+	Instances         []domain.InstancePlan
+	Membership        domain.ServiceMembership
+	TrafficForceTrue  []string
+	TrafficForceFalse []string
+	TrafficForceNone  []string
+	Frozen            bool
+	Reasons           []string
 
 	ReaderFallbackSuppressed       bool
 	ReaderFallbackSuppressedReason string
@@ -120,6 +121,7 @@ func Plan(input Input) Output {
 	sortInstancePlans(out.Instances)
 	sort.Strings(out.Membership.Writer)
 	sort.Strings(out.Membership.Reader)
+	sort.Strings(out.TrafficForceFalse)
 	sort.Strings(out.TrafficForceNone)
 
 	if discoveredReaderCount > 0 && enabledDiscoveredReaderCount == 0 && disabledDiscoveredReaderCount == discoveredReaderCount {
@@ -310,19 +312,31 @@ func preserveWriterTransitionReaderMembership(resource *v1alpha1.PgBouncerAurora
 	if failoverWindowActiveForPlanner(resource, now) && transitionWriters[resource.Status.FailoverWindow.NewWriter] {
 		writerTransition = true
 	}
+	if failoverWindowActiveForPlanner(resource, now) {
+		oldWriter := strings.TrimSpace(resource.Status.FailoverWindow.OldWriter)
+		newWriter := strings.TrimSpace(resource.Status.FailoverWindow.NewWriter)
+		if oldWriter != "" {
+			transitionWriters[oldWriter] = true
+			writerTransition = true
+		}
+		if newWriter != "" {
+			transitionWriters[newWriter] = true
+			writerTransition = true
+		}
+	}
 	if !writerTransition {
 		return
 	}
 	reader := stringSet(out.Membership.Reader)
 	changed := false
-	forced := false
+	trafficChanged := false
 	for _, name := range writerTransitionMissingReaders(resource, missingInstances, now) {
 		if name == "" || instanceDisabled(resource.Spec.PgBouncer, name) {
 			continue
 		}
-		if !containsString(out.TrafficForceTrue, name) {
-			out.TrafficForceTrue = append(out.TrafficForceTrue, name)
-			forced = true
+		if !containsString(out.TrafficForceFalse, name) {
+			out.TrafficForceFalse = append(out.TrafficForceFalse, name)
+			trafficChanged = true
 		}
 		if !reader[name] {
 			out.Membership.Reader = append(out.Membership.Reader, name)
@@ -334,9 +348,9 @@ func preserveWriterTransitionReaderMembership(resource *v1alpha1.PgBouncerAurora
 		if instance.Disabled || instance.Role != domain.RoleReader || !transitionWriters[instance.Name] {
 			continue
 		}
-		if !containsString(out.TrafficForceTrue, instance.Name) {
-			out.TrafficForceTrue = append(out.TrafficForceTrue, instance.Name)
-			forced = true
+		if !instanceTrafficRecovered(instance) && !containsString(out.TrafficForceFalse, instance.Name) {
+			out.TrafficForceFalse = append(out.TrafficForceFalse, instance.Name)
+			trafficChanged = true
 		}
 		if !reader[instance.Name] {
 			out.Membership.Reader = append(out.Membership.Reader, instance.Name)
@@ -344,12 +358,16 @@ func preserveWriterTransitionReaderMembership(resource *v1alpha1.PgBouncerAurora
 			changed = true
 		}
 	}
-	if !changed && !forced {
+	if !changed && !trafficChanged {
 		return
 	}
 	sort.Strings(out.Membership.Reader)
-	sort.Strings(out.TrafficForceTrue)
+	sort.Strings(out.TrafficForceFalse)
 	out.Reasons = append(out.Reasons, "reader membership preserved for writer transition")
+}
+
+func instanceTrafficRecovered(instance domain.InstancePlan) bool {
+	return !instance.Disabled && instance.ReadyReplicas > 0 && (instance.Healthy || (instance.ProbeObserved && instance.RawHealthy))
 }
 
 func writerTransitionMissingReaders(resource *v1alpha1.PgBouncerAurora, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) []string {

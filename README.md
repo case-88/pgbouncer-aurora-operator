@@ -525,7 +525,7 @@ or probe wiring beyond the fields above are not part of the v1alpha1 API.
 
 | Option | Required | Default | Description |
 |---|---:|---|---|
-| `spec.pgbouncer.config.pgbouncer` | No | `{auth_type: md5, auth_file: /etc/pgbouncer/userlist.txt, listen_addr: 0.0.0.0, listen_port: 6432}` | Rendered as `[pgbouncer]`. `listen_port`, `listen_addr`, `auth_file`, and `pidfile` are global-only settings and cannot be overridden per instance. |
+| `spec.pgbouncer.config.pgbouncer` | No | `{auth_type: md5, auth_file: /etc/pgbouncer/userlist.txt, listen_addr: 0.0.0.0, listen_port: 6432, server_login_retry: 10}` | Rendered as `[pgbouncer]`. `listen_port`, `listen_addr`, `auth_file`, and `pidfile` are global-only settings and cannot be overridden per instance. |
 | `spec.pgbouncer.config.databases` | No | `{"*": {}}` | Rendered as `[databases]`. Each key is a database entry name. `host`/`port` are operator-managed per Aurora instance and ignored in both global config and instance overrides. |
 | `spec.pgbouncer.config.users` | No | `{}` | Rendered as `[users]`. |
 | `spec.pgbouncer.config.peers` | No | `{}` | Rendered as `[peers]`. |
@@ -538,6 +538,7 @@ Options handled by the operator:
 | `[pgbouncer].listen_port` | `spec.pgbouncer.config.pgbouncer.listen_port` or `6432` | Global config only; not allowed in instance overrides. Used by the container port, Service port, and default probes. |
 | `[pgbouncer].auth_file` | `spec.pgbouncer.config.pgbouncer.auth_file` or `/etc/pgbouncer/userlist.txt` | Global config only; not allowed in instance overrides. The `authFileSecretRef` Secret is automatically mounted at the effective path. |
 | `[pgbouncer].pidfile` | `spec.pgbouncer.config.pgbouncer.pidfile` | Global config only; not allowed in instance overrides. Optional PgBouncer key rendered only when set. |
+| `[pgbouncer].server_login_retry` | `spec.pgbouncer.config.pgbouncer.server_login_retry` or `10` | Default PgBouncer backend login retry interval. Lower than PgBouncer's upstream default to reduce failover reconnect tail while avoiding overly aggressive retry loops. |
 | `[databases].*.host` | Aurora instance endpoint | Rendered per instance by the operator. Not overridable in global config or instance overrides. |
 | `[databases].*.port` | Aurora instance port | Rendered per instance by the operator. Not overridable in global config or instance overrides. |
 
