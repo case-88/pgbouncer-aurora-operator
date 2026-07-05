@@ -309,17 +309,17 @@ func logMonitorHealthEvents(log logr.Logger, rawHealthy int, rawUnhealthy int, p
 	effectiveInstances := len(plans)
 	if rawUnhealthy > 0 {
 		log.V(1).Info("monitor probed unhealthy backends",
-			"probed", rawHealthy,
+			"probedHealthy", rawHealthy,
 			"probedUnhealthy", rawUnhealthy,
-			"serving", effectiveHealthy,
-			"notServing", effectiveUnhealthy,
+			"healthy", effectiveHealthy,
+			"unhealthy", effectiveUnhealthy,
 			"instances", effectiveInstances,
 		)
 	}
 	if len(diff.Changed) > 0 {
 		log.Info("backend health changed: "+strings.Join(diff.Changed, "; "),
-			"serving", effectiveHealthy,
-			"notServing", effectiveUnhealthy,
+			"healthy", effectiveHealthy,
+			"unhealthy", effectiveUnhealthy,
 			"instances", effectiveInstances,
 		)
 	}

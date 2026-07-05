@@ -284,7 +284,7 @@ func (s *Scheduler) runMonitorJob(ctx context.Context, key types.NamespacedName)
 		// A probe failure falls back to cached health and self-heals on the
 		// next tick, so it is a trace, not an Error.
 		log.V(1).Info("monitor probe failed; using cached health",
-			"probed", rawHealthy,
+			"probedHealthy", rawHealthy,
 			"probedUnhealthy", rawUnhealthy,
 			"instances", len(health),
 			"reason", truncateLogValue(monitorErr),
@@ -296,10 +296,10 @@ func (s *Scheduler) runMonitorJob(ctx context.Context, key types.NamespacedName)
 	log.V(1).Info("monitor completed",
 		"duration", time.Since(startedAt).String(),
 		"reason", truncateLogValue(monitorErr),
-		"probed", rawHealthy,
+		"probedHealthy", rawHealthy,
 		"probedUnhealthy", rawUnhealthy,
-		"serving", effectiveHealthy,
-		"notServing", effectiveUnhealthy,
+		"healthy", effectiveHealthy,
+		"unhealthy", effectiveUnhealthy,
 		"instances", len(health),
 	)
 	s.enqueueReconcile(ctx, key)

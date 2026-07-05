@@ -188,14 +188,14 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		"ran", monitorRan,
 		"cached", cachedHealth,
 		"reason", truncateLogValue(monitorErr),
-		"probed", rawHealthy,
+		"probedHealthy", rawHealthy,
 		"probedUnhealthy", rawUnhealthy,
 		"instances", len(health),
 	)
 	if monitorErr != "" {
 		// Falls back to cached health and self-heals next tick; a trace, not an Error.
 		log.V(1).Info("monitor probe failed; using cached health",
-			"probed", rawHealthy,
+			"probedHealthy", rawHealthy,
 			"probedUnhealthy", rawUnhealthy,
 			"instances", len(health),
 			"reason", truncateLogValue(monitorErr),
@@ -204,7 +204,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		log.V(1).Info("cached monitor status has unhealthy backends",
 			"ran", monitorRan,
 			"cached", cachedHealth,
-			"probed", rawHealthy,
+			"probedHealthy", rawHealthy,
 			"probedUnhealthy", rawUnhealthy,
 			"instances", len(health),
 		)
