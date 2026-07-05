@@ -230,6 +230,7 @@ type InstanceStatus struct {
 	ReadyReplicas        int32  `json:"readyReplicas,omitempty"`
 	ConsecutiveFailures  int32  `json:"consecutiveFailures,omitempty"`
 	ConsecutiveSuccesses int32  `json:"consecutiveSuccesses,omitempty"`
+	FailureKind          string `json:"failureKind,omitempty"`
 	Reason               string `json:"reason,omitempty"`
 }
 

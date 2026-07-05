@@ -1501,7 +1501,7 @@ func healthFromStatus(statuses []v1alpha1.InstanceStatus) map[string]domain.Heal
 		if status.InstanceName == "" {
 			continue
 		}
-		out[status.InstanceName] = domain.HealthStatus{Healthy: status.Healthy, Reason: status.Reason}
+		out[status.InstanceName] = domain.HealthStatus{Healthy: status.Healthy, FailureKind: status.FailureKind, Reason: status.Reason}
 	}
 	return out
 }
@@ -2705,6 +2705,7 @@ func instanceStatus(instances []domain.InstancePlan) []v1alpha1.InstanceStatus {
 			ReadyReplicas:        instance.ReadyReplicas,
 			ConsecutiveFailures:  instance.ConsecutiveFailures,
 			ConsecutiveSuccesses: instance.ConsecutiveSuccesses,
+			FailureKind:          instance.FailureKind,
 			Reason:               instance.Reason,
 		})
 	}

@@ -93,6 +93,7 @@ func Plan(input Input) Output {
 			plan.ProbeObserved = true
 			plan.RawHealthy = health.Healthy
 			plan.Healthy = health.Healthy
+			plan.FailureKind = health.FailureKind
 			plan.Reason = health.Reason
 			plan.ReadyReplicas = health.ReadyReplicas
 			if plan.Healthy && plan.Reason == "" {
@@ -173,6 +174,7 @@ func instancePlansFromStatus(items []v1alpha1.InstanceStatus) []domain.InstanceP
 			},
 			Healthy:              item.Healthy,
 			Disabled:             item.Disabled,
+			FailureKind:          item.FailureKind,
 			Reason:               item.Reason,
 			Replicas:             item.DesiredReplicas,
 			ReadyReplicas:        item.ReadyReplicas,
@@ -221,6 +223,7 @@ func applyCachedHealth(plan domain.InstancePlan, previous v1alpha1.InstanceStatu
 		return plan
 	}
 	plan.Healthy = previous.Healthy
+	plan.FailureKind = previous.FailureKind
 	plan.Reason = previous.Reason
 	plan.ConsecutiveFailures = previous.ConsecutiveFailures
 	plan.ConsecutiveSuccesses = previous.ConsecutiveSuccesses
@@ -249,6 +252,7 @@ func applyMonitorThresholds(resource *v1alpha1.PgBouncerAurora, plan domain.Inst
 		plan.ConsecutiveFailures = 0
 		if hadPrevious && !previous.Healthy && plan.ConsecutiveSuccesses < recoveryThreshold {
 			plan.Healthy = false
+			plan.FailureKind = previous.FailureKind
 			plan.Reason = fmt.Sprintf("recovering %d/%d: %s", plan.ConsecutiveSuccesses, recoveryThreshold, rawReason)
 		}
 		return plan

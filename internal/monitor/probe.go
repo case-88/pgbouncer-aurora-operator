@@ -44,7 +44,7 @@ func (m ProbeMonitor) Check(ctx context.Context, resource *v1alpha1.PgBouncerAur
 	for _, instance := range instances {
 		readyReplicas := int32(readyByInstance[instance.Name])
 		if readyByInstance[instance.Name] == 0 {
-			out[instance.Name] = domain.HealthStatus{Healthy: false, Reason: "pod not ready", ReadyReplicas: readyReplicas}
+			out[instance.Name] = domain.HealthStatus{Healthy: false, FailureKind: domain.FailureKindPodNotReady, Reason: "pod not ready", ReadyReplicas: readyReplicas}
 			continue
 		}
 		readyInstances = append(readyInstances, instance)
@@ -243,12 +243,38 @@ func (m ProbeMonitor) checkInstance(ctx context.Context, resource *v1alpha1.PgBo
 	defer cancel()
 
 	if err := directProbe(probeCtx, resource, factory, creds, instance); err != nil {
+		failureKind := probeFailureKind(err)
 		if monitorProbeConfigurationError(err) {
-			return domain.HealthStatus{Healthy: false, Reason: "monitor configuration failed: " + postgres.RedactCredentialValue(err.Error(), creds.Password)}
+			return domain.HealthStatus{Healthy: false, FailureKind: failureKind, Reason: "monitor configuration failed: " + postgres.RedactCredentialValue(err.Error(), creds.Password)}
 		}
-		return domain.HealthStatus{Healthy: false, Reason: "direct db probe failed: " + postgres.RedactCredentialValue(err.Error(), creds.Password)}
+		return domain.HealthStatus{Healthy: false, FailureKind: failureKind, Reason: "direct db probe failed: " + postgres.RedactCredentialValue(err.Error(), creds.Password)}
 	}
 	return domain.HealthStatus{Healthy: true, Reason: "healthy"}
+}
+
+func probeFailureKind(err error) string {
+	if err == nil {
+		return ""
+	}
+	message := strings.ToLower(err.Error())
+	if strings.Contains(message, "role mismatch") || strings.Contains(message, "role sanity mismatch") {
+		return domain.FailureKindRoleMismatch
+	}
+	for _, pattern := range []string{
+		"failed to connect",
+		"connection refused",
+		"connection reset",
+		"context deadline exceeded",
+		"i/o timeout",
+		"dial",
+		"no such host",
+		"timeout",
+	} {
+		if strings.Contains(message, pattern) {
+			return domain.FailureKindConnectFailed
+		}
+	}
+	return domain.FailureKindQueryFailed
 }
 
 func monitorStatusIsConfigurationFailure(status domain.HealthStatus) bool {

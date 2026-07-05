@@ -169,6 +169,9 @@ func TestProbeMonitorRoleMismatch(t *testing.T) {
 	if result["db-1"].Healthy {
 		t.Fatalf("expected role mismatch unhealthy")
 	}
+	if result["db-1"].FailureKind != domain.FailureKindRoleMismatch {
+		t.Fatalf("failure kind = %q", result["db-1"].FailureKind)
+	}
 }
 
 func TestProbeMonitorRedactsPasswordFromDirectDBProbeFailure(t *testing.T) {
@@ -188,6 +191,9 @@ func TestProbeMonitorRedactsPasswordFromDirectDBProbeFailure(t *testing.T) {
 	}
 	if !strings.Contains(reason, "[redacted]") {
 		t.Fatalf("redacted marker missing from reason: %q", reason)
+	}
+	if result["db-1"].FailureKind != domain.FailureKindQueryFailed {
+		t.Fatalf("failure kind = %q", result["db-1"].FailureKind)
 	}
 }
 
@@ -386,7 +392,7 @@ func TestProbeMonitorRequiresReadyPod(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result["db-1"].Healthy || result["db-1"].Reason != "pod not ready" {
+	if result["db-1"].Healthy || result["db-1"].Reason != "pod not ready" || result["db-1"].FailureKind != domain.FailureKindPodNotReady {
 		t.Fatalf("health = %#v", result["db-1"])
 	}
 }

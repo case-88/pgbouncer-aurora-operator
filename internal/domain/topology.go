@@ -38,9 +38,17 @@ type RDSMetadataObservation struct {
 
 type HealthStatus struct {
 	Healthy       bool
+	FailureKind   string
 	Reason        string
 	ReadyReplicas int32
 }
+
+const (
+	FailureKindPodNotReady   = "pod-not-ready"
+	FailureKindConnectFailed = "connect-failed"
+	FailureKindRoleMismatch  = "role-mismatch"
+	FailureKindQueryFailed   = "query-failed"
+)
 
 type InstancePlan struct {
 	InstanceObservation
@@ -48,6 +56,7 @@ type InstancePlan struct {
 	ProbeObserved        bool
 	RawHealthy           bool
 	Disabled             bool
+	FailureKind          string
 	Reason               string
 	Replicas             int32
 	ReadyReplicas        int32

@@ -862,13 +862,14 @@ const statusHTML = `<!doctype html>
         '<div class="time-item"><span class="time-label">Reader members</span><span class="time-value">' + escapeHtml(arrayValue(membership.reader).join(", ") || "-") + '</span></div>' +
         '</div></section>' +
         '<section class="section"><h3>Services</h3><div class="service-grid">' + renderService("Writer", serviceValue(item, "writer")) + renderService("Reader", serviceValue(item, "reader")) + '</div></section>' +
-        '<section class="section"><h3>Instances</h3><div class="table-wrap"><table><thead><tr><th>Instance</th><th>Role</th><th>Health</th><th>Ready</th><th>AZ</th><th>DBI</th><th>Endpoint</th></tr></thead><tbody>' +
+        '<section class="section"><h3>Instances</h3><div class="table-wrap"><table><thead><tr><th>Instance</th><th>Role</th><th>Health</th><th>Failure</th><th>Ready</th><th>AZ</th><th>DBI</th><th>Endpoint</th></tr></thead><tbody>' +
         instances.map(function(instance) {
           var ready = (instance.readyReplicas || 0) + '/' + (instance.desiredReplicas || 0);
           var healthClass = instance.disabled ? "idle" : (instance.healthy ? "ok" : "error");
           var healthLabel = instance.disabled ? "disabled" : (instance.reason || (instance.healthy ? "healthy" : "unhealthy"));
           return '<tr><td class="mono">' + escapeHtml(instance.instanceName) + '</td><td>' + escapeHtml(instance.role) + '</td>' +
             '<td><span class="condition-pill ' + healthClass + '">' + escapeHtml(healthLabel) + '</span></td>' +
+            '<td>' + escapeHtml(instance.failureKind || "-") + '</td>' +
             '<td>' + ready + '</td><td>' + escapeHtml(instance.availabilityZone || "-") + '</td><td class="mono">' + escapeHtml(instance.dbiResourceId || "-") + '</td>' +
             '<td class="mono">' + escapeHtml(instance.endpoint || "-") + ':' + (instance.port || "-") + '</td></tr>';
         }).join("") +

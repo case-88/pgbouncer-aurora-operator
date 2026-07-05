@@ -154,7 +154,7 @@ func healthDiffForLog(statuses []v1alpha1.InstanceStatus, plans []domain.Instanc
 	for name, plan := range current {
 		status, ok := previous[name]
 		if !ok {
-			diff.Changed = append(diff.Changed, fmt.Sprintf("%s:added healthy=%t ready=%d/%d reason=%s", name, plan.Healthy, plan.ReadyReplicas, plan.Replicas, truncateLogValue(plan.Reason)))
+			diff.Changed = append(diff.Changed, fmt.Sprintf("%s:added healthy=%t ready=%d/%d failureKind=%s reason=%s", name, plan.Healthy, plan.ReadyReplicas, plan.Replicas, plan.FailureKind, truncateLogValue(plan.Reason)))
 			continue
 		}
 		if changed := healthChangeSummary(status, plan); changed != "" {
@@ -177,6 +177,9 @@ func healthChangeSummary(status v1alpha1.InstanceStatus, plan domain.InstancePla
 	}
 	if status.ReadyReplicas != plan.ReadyReplicas || status.DesiredReplicas != plan.Replicas {
 		changes = append(changes, fmt.Sprintf("ready=%d/%d->%d/%d", status.ReadyReplicas, status.DesiredReplicas, plan.ReadyReplicas, plan.Replicas))
+	}
+	if status.FailureKind != plan.FailureKind {
+		changes = append(changes, fmt.Sprintf("failureKind=%s->%s", status.FailureKind, plan.FailureKind))
 	}
 	return strings.Join(changes, ",")
 }

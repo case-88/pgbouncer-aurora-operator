@@ -76,6 +76,49 @@ func TestPlanReaderFallbackDefaultsToWriter(t *testing.T) {
 	}
 }
 
+func TestPlanProjectsFailureKindFromMonitorAndCachedStatus(t *testing.T) {
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Spec.Monitor.FailureThreshold = 1
+	resource.Spec.Monitor.RecoveryThreshold = 2
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName:        "db-1",
+		Role:                v1alpha1.RoleReader,
+		Healthy:             true,
+		FailureKind:         domain.FailureKindRoleMismatch,
+		ConsecutiveFailures: 1,
+		ReadyReplicas:       1,
+		Reason:              "role mismatch",
+	}}
+
+	cached := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		CachedHealth:     true,
+		Discovered: []domain.InstanceObservation{{
+			Name: "db-1",
+			Role: domain.RoleReader,
+		}},
+	})
+	if len(cached.Instances) != 1 || cached.Instances[0].FailureKind != domain.FailureKindRoleMismatch {
+		t.Fatalf("cached failure kind not preserved: %#v", cached.Instances)
+	}
+
+	fresh := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		Discovered: []domain.InstanceObservation{{
+			Name: "db-1",
+			Role: domain.RoleReader,
+		}},
+		Health: map[string]domain.HealthStatus{
+			"db-1": {Healthy: false, FailureKind: domain.FailureKindConnectFailed, Reason: "direct db probe failed", ReadyReplicas: 1},
+		},
+	})
+	if len(fresh.Instances) != 1 || fresh.Instances[0].FailureKind != domain.FailureKindConnectFailed {
+		t.Fatalf("fresh failure kind not projected: %#v", fresh.Instances)
+	}
+}
+
 func TestPlanReplicaOverride(t *testing.T) {
 	defaultReplicas := int32(1)
 	resource := &v1alpha1.PgBouncerAurora{}
