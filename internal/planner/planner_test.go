@@ -54,9 +54,10 @@ func TestPlanReaderEmptyFallback(t *testing.T) {
 		}},
 		Health: map[string]domain.HealthStatus{"db-1": {Healthy: true}},
 	})
-	if len(out.Membership.Reader) != 1 || out.Membership.Reader[0] != "db-1" {
-		t.Fatalf("reader fallback mismatch: %#v", out.Membership.Reader)
+	if len(out.Membership.Reader) != 0 {
+		t.Fatalf("reader fallback should not contaminate reader membership: %#v", out.Membership.Reader)
 	}
+	expectReaderFallbackMode(t, out)
 }
 
 func TestPlanReaderFallbackDefaultsToWriter(t *testing.T) {
@@ -71,9 +72,10 @@ func TestPlanReaderFallbackDefaultsToWriter(t *testing.T) {
 		}},
 		Health: map[string]domain.HealthStatus{"db-1": {Healthy: true}},
 	})
-	if len(out.Membership.Reader) != 1 || out.Membership.Reader[0] != "db-1" {
-		t.Fatalf("reader fallback default mismatch: %#v", out.Membership.Reader)
+	if len(out.Membership.Reader) != 0 {
+		t.Fatalf("reader fallback should not contaminate reader membership: %#v", out.Membership.Reader)
 	}
+	expectReaderFallbackMode(t, out)
 }
 
 func TestPlanProjectsFailureKindFromMonitorAndCachedStatus(t *testing.T) {
@@ -251,9 +253,10 @@ func TestPlanAddsRoleMembershipWithoutHealth(t *testing.T) {
 	if !sameMembers(out.Membership.Writer, []string{"db-1"}) {
 		t.Fatalf("unknown writer health should still become writer role membership: %#v", out.Membership.Writer)
 	}
-	if !sameMembers(out.Membership.Reader, []string{"db-1", "db-2"}) {
-		t.Fatalf("unknown reader health should keep reader role membership and add writer fallback: %#v", out.Membership.Reader)
+	if !sameMembers(out.Membership.Reader, []string{"db-2"}) {
+		t.Fatalf("unknown reader health should keep reader role membership: %#v", out.Membership.Reader)
 	}
+	expectReaderFallbackMode(t, out)
 	if out.Instances[0].Healthy || out.Instances[1].Healthy {
 		t.Fatalf("unknown health must be unhealthy by default: %#v", out.Instances)
 	}
@@ -421,9 +424,10 @@ func TestPlanDropsStalePreviousReaderAndFallsBackToWriter(t *testing.T) {
 		Health:           map[string]domain.HealthStatus{"writer": {Healthy: true}},
 	})
 
-	if !sameMembers(out.Membership.Reader, []string{"writer"}) {
-		t.Fatalf("stale reader should be replaced by writer fallback: %#v", out.Membership.Reader)
+	if len(out.Membership.Reader) != 0 {
+		t.Fatalf("stale reader should be dropped without contaminating reader membership: %#v", out.Membership.Reader)
 	}
+	expectReaderFallbackMode(t, out)
 }
 
 func TestPlanDropsObservedUnhealthyPreviousReaderAfterFailureThreshold(t *testing.T) {
@@ -474,9 +478,10 @@ func TestPlanFallbacksWhenOnlyPreservedReaderIsUnconfirmed(t *testing.T) {
 		},
 	})
 
-	if !sameMembers(out.Membership.Reader, []string{"db-new", "db-old"}) {
-		t.Fatalf("reader should keep preserved reader and add writer fallback: %#v", out.Membership.Reader)
+	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
+		t.Fatalf("reader should keep preserved reader role membership: %#v", out.Membership.Reader)
 	}
+	expectReaderFallbackMode(t, out)
 	oldReader := instancePlanByName(out.Instances, "db-old")
 	if oldReader == nil || !oldReader.ProbeObserved || oldReader.RawHealthy {
 		t.Fatalf("raw probe state should retain unhealthy observation: %#v", oldReader)
@@ -510,6 +515,7 @@ func TestPlanCachedHealthDoesNotReevaluateConfirmedFallback(t *testing.T) {
 func TestPlanCachedHealthCarriesActiveReaderFallback(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Status.LastAppliedMembership.Reader = []string{"db-new", "db-old"}
+	resource.Status.ServiceSummary.Reader.FallbackFromWriter = true
 	resource.Status.Instances = []v1alpha1.InstanceStatus{{
 		InstanceName: "db-new",
 		Role:         v1alpha1.RoleWriter,
@@ -530,14 +536,16 @@ func TestPlanCachedHealthCarriesActiveReaderFallback(t *testing.T) {
 		},
 	})
 
-	if !sameMembers(out.Membership.Reader, []string{"db-new", "db-old"}) {
-		t.Fatalf("cached health should carry active writer fallback membership: %#v", out.Membership.Reader)
+	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
+		t.Fatalf("cached health should keep reader role membership only: %#v", out.Membership.Reader)
 	}
+	expectReaderFallbackMode(t, out)
 }
 
 func TestPlanCachedHealthCarriesFallbackWhenReaderIsNotReady(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Status.LastAppliedMembership.Reader = []string{"db-new", "db-old"}
+	resource.Status.ServiceSummary.Reader.FallbackFromWriter = true
 	resource.Status.Instances = []v1alpha1.InstanceStatus{{
 		InstanceName:  "db-new",
 		Role:          v1alpha1.RoleWriter,
@@ -561,14 +569,16 @@ func TestPlanCachedHealthCarriesFallbackWhenReaderIsNotReady(t *testing.T) {
 		},
 	})
 
-	if !sameMembers(out.Membership.Reader, []string{"db-new", "db-old"}) {
-		t.Fatalf("cached health should carry writer fallback while reader is not ready: %#v", out.Membership.Reader)
+	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
+		t.Fatalf("cached health should keep reader role membership while reader is not ready: %#v", out.Membership.Reader)
 	}
+	expectReaderFallbackMode(t, out)
 }
 
 func TestPlanCachedHealthCarriesFallbackWhenReaderIsPreserved(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Status.LastAppliedMembership.Reader = []string{"db-new", "db-old"}
+	resource.Status.ServiceSummary.Reader.FallbackFromWriter = true
 	resource.Status.Instances = []v1alpha1.InstanceStatus{{
 		InstanceName:  "db-new",
 		Role:          v1alpha1.RoleWriter,
@@ -594,9 +604,10 @@ func TestPlanCachedHealthCarriesFallbackWhenReaderIsPreserved(t *testing.T) {
 		},
 	})
 
-	if !sameMembers(out.Membership.Reader, []string{"db-new", "db-old"}) {
-		t.Fatalf("cached health should carry writer fallback while reader is preserved: %#v", out.Membership.Reader)
+	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
+		t.Fatalf("cached health should keep reader role membership while reader is preserved: %#v", out.Membership.Reader)
 	}
+	expectReaderFallbackMode(t, out)
 }
 
 func TestPlanCachedHealthClearsFallbackWhenReaderIsHealthyAndReady(t *testing.T) {
@@ -628,6 +639,7 @@ func TestPlanCachedHealthClearsFallbackWhenReaderIsHealthyAndReady(t *testing.T)
 	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
 		t.Fatalf("cached health should clear carried writer fallback when reader is healthy and ready: %#v", out.Membership.Reader)
 	}
+	expectReaderNormalMode(t, out)
 }
 
 func TestPlanCachedHealthDoesNotRecontaminateAfterFallbackClears(t *testing.T) {
@@ -659,6 +671,7 @@ func TestPlanCachedHealthDoesNotRecontaminateAfterFallbackClears(t *testing.T) {
 	if !sameMembers(first.Membership.Reader, []string{"db-old"}) {
 		t.Fatalf("first cached plan should clear writer fallback: %#v", first.Membership.Reader)
 	}
+	expectReaderNormalMode(t, first)
 
 	resource.Status.LastAppliedMembership.Reader = cloneStrings(first.Membership.Reader)
 	second := Plan(Input{
@@ -670,6 +683,7 @@ func TestPlanCachedHealthDoesNotRecontaminateAfterFallbackClears(t *testing.T) {
 	if !sameMembers(second.Membership.Reader, []string{"db-old"}) {
 		t.Fatalf("second cached plan should not reintroduce writer fallback: %#v", second.Membership.Reader)
 	}
+	expectReaderNormalMode(t, second)
 }
 
 func TestPlanCachedHealthIntroducesFallbackForConfirmedUnhealthyReader(t *testing.T) {
@@ -700,9 +714,10 @@ func TestPlanCachedHealthIntroducesFallbackForConfirmedUnhealthyReader(t *testin
 		},
 	})
 
-	if !sameMembers(out.Membership.Reader, []string{"db-reader", "db-writer"}) {
-		t.Fatalf("cached health should keep reader membership and introduce writer fallback: %#v", out.Membership.Reader)
+	if !sameMembers(out.Membership.Reader, []string{"db-reader"}) {
+		t.Fatalf("cached health should keep reader role membership only: %#v", out.Membership.Reader)
 	}
+	expectReaderFallbackMode(t, out)
 }
 
 func TestPlanCachedHealthDoesNotIntroduceFallbackBelowFailureThreshold(t *testing.T) {
@@ -793,9 +808,10 @@ func TestPlanPreservesOldWriterReaderMembershipDuringWriterTransition(t *testing
 	if !sameMembers(out.Membership.Writer, []string{"db-new"}) {
 		t.Fatalf("new writer should enter writer membership independent of monitor health: %#v", out.Membership.Writer)
 	}
-	if !sameMembers(out.Membership.Reader, []string{"db-new", "db-old"}) {
+	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
 		t.Fatalf("old writer should stay in reader membership during writer transition: %#v", out.Membership.Reader)
 	}
+	expectReaderFallbackMode(t, out)
 	if !sameMembers(out.TrafficForceFalse, []string{"db-old"}) {
 		t.Fatalf("old writer reader transition should force traffic false until recovery: %#v", out.TrafficForceFalse)
 	}
@@ -835,9 +851,10 @@ func TestPlanPreservesMissingOldWriterReaderMembershipDuringWriterTransition(t *
 	if !sameMembers(out.Membership.Writer, []string{"db-new"}) {
 		t.Fatalf("new writer should enter writer membership independent of monitor health: %#v", out.Membership.Writer)
 	}
-	if !sameMembers(out.Membership.Reader, []string{"db-new", "db-old"}) {
+	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
 		t.Fatalf("missing old writer should stay in reader membership during writer transition: %#v", out.Membership.Reader)
 	}
+	expectReaderFallbackMode(t, out)
 	if !sameMembers(out.TrafficForceFalse, []string{"db-old"}) {
 		t.Fatalf("missing old writer reader transition should force traffic false until recovery: %#v", out.TrafficForceFalse)
 	}
@@ -874,9 +891,10 @@ func TestPlanPreservesMissingOldWriterDuringFailoverWindowAfterDebounce(t *testi
 		Now: now,
 	})
 
-	if !sameMembers(out.Membership.Reader, []string{"db-new", "db-old"}) {
+	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
 		t.Fatalf("failover window should preserve missing old writer and writer fallback: %#v", out.Membership.Reader)
 	}
+	expectReaderFallbackMode(t, out)
 	if !sameMembers(out.TrafficForceFalse, []string{"db-old"}) {
 		t.Fatalf("failover window old writer should force traffic false until recovery: %#v", out.TrafficForceFalse)
 	}
@@ -912,9 +930,10 @@ func TestPlanForcesActiveOldWriterTrafficFalseDuringFailoverWindowUntilRecovery(
 	if !sameMembers(out.Membership.Writer, []string{"db-new"}) {
 		t.Fatalf("new writer should stay in writer membership: %#v", out.Membership.Writer)
 	}
-	if !sameMembers(out.Membership.Reader, []string{"db-new", "db-old"}) {
+	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
 		t.Fatalf("old writer and fallback writer should stay in reader membership during failover window: %#v", out.Membership.Reader)
 	}
+	expectReaderFallbackMode(t, out)
 	if !sameMembers(out.TrafficForceFalse, []string{"db-old"}) {
 		t.Fatalf("active old writer should force traffic false during failover window until recovery: %#v", out.TrafficForceFalse)
 	}
@@ -950,6 +969,7 @@ func TestPlanAllowsRecoveredOldWriterTrafficDuringFailoverWindow(t *testing.T) {
 	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
 		t.Fatalf("recovered old writer should replace writer fallback in reader membership: %#v", out.Membership.Reader)
 	}
+	expectReaderNormalMode(t, out)
 	if len(out.TrafficForceFalse) != 0 {
 		t.Fatalf("recovered old writer should not force traffic false: %#v", out.TrafficForceFalse)
 	}
@@ -986,9 +1006,10 @@ func TestPlanPreservesUnhealthyReaderMembershipAndAddsFallback(t *testing.T) {
 	if !sameMembers(out.Membership.Writer, []string{"db-writer"}) {
 		t.Fatalf("writer should stay unchanged: %#v", out.Membership.Writer)
 	}
-	if !sameMembers(out.Membership.Reader, []string{"db-reader", "db-writer"}) {
-		t.Fatalf("unhealthy reader should keep role membership while writer fallback is added: %#v", out.Membership.Reader)
+	if !sameMembers(out.Membership.Reader, []string{"db-reader"}) {
+		t.Fatalf("unhealthy reader should keep role membership only: %#v", out.Membership.Reader)
 	}
+	expectReaderFallbackMode(t, out)
 }
 
 func TestPlanExcludesFreshRDSDeletingReaderFromTrafficMembership(t *testing.T) {
@@ -1015,9 +1036,10 @@ func TestPlanExcludesFreshRDSDeletingReaderFromTrafficMembership(t *testing.T) {
 	if !sameMembers(out.Membership.Writer, []string{"db-writer"}) {
 		t.Fatalf("writer membership = %#v", out.Membership.Writer)
 	}
-	if !sameMembers(out.Membership.Reader, []string{"db-writer"}) {
-		t.Fatalf("deleting reader should be excluded and writer fallback should remain: %#v", out.Membership.Reader)
+	if len(out.Membership.Reader) != 0 {
+		t.Fatalf("deleting reader should be excluded from reader membership: %#v", out.Membership.Reader)
 	}
+	expectReaderFallbackMode(t, out)
 	if !sameMembers(out.TrafficForceNone, []string{"db-reader"}) {
 		t.Fatalf("deleting reader should force traffic none: %#v", out.TrafficForceNone)
 	}
@@ -1048,9 +1070,10 @@ func TestPlanKeepsRDSDeletingReaderSuppressedWithoutFreshMetadata(t *testing.T) 
 	if !sameMembers(out.Membership.Writer, []string{"db-writer"}) {
 		t.Fatalf("writer membership = %#v", out.Membership.Writer)
 	}
-	if !sameMembers(out.Membership.Reader, []string{"db-writer"}) {
-		t.Fatalf("rds-deleting reader should stay suppressed and fallback to writer: %#v", out.Membership.Reader)
+	if len(out.Membership.Reader) != 0 {
+		t.Fatalf("rds-deleting reader should stay suppressed from reader membership: %#v", out.Membership.Reader)
 	}
+	expectReaderFallbackMode(t, out)
 	if !sameMembers(out.TrafficForceNone, []string{"db-reader"}) {
 		t.Fatalf("rds-deleting reader should keep traffic none without fresh metadata: %#v", out.TrafficForceNone)
 	}
@@ -1162,9 +1185,7 @@ func TestPlanKeepsReappearedReaderOutOfTrafficUntilFreshDbiMetadata(t *testing.T
 	if !containsString(out.Membership.Reader, "db-reader") {
 		t.Fatalf("reader role membership should remain declared: %#v", out.Membership.Reader)
 	}
-	if !containsString(out.Membership.Reader, "db-writer") {
-		t.Fatalf("pending reader should keep writer fallback active: %#v", out.Membership.Reader)
-	}
+	expectReaderFallbackMode(t, out)
 	if !sameMembers(out.TrafficForceFalse, []string{"db-reader"}) {
 		t.Fatalf("reader traffic should wait for fresh DBI metadata: %#v", out.TrafficForceFalse)
 	}
@@ -1294,9 +1315,10 @@ func TestPlanPreservesMissingReaderBeforeRemoveThreshold(t *testing.T) {
 		}},
 	})
 
-	if !sameMembers(out.Membership.Reader, []string{"db-new", "db-old"}) {
-		t.Fatalf("missing reader should be preserved with writer fallback before threshold: %#v", out.Membership.Reader)
+	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
+		t.Fatalf("missing reader should be preserved before threshold: %#v", out.Membership.Reader)
 	}
+	expectReaderFallbackMode(t, out)
 }
 
 func TestPlanFallbacksWhileMissingReaderIsPreserved(t *testing.T) {
@@ -1315,9 +1337,10 @@ func TestPlanFallbacksWhileMissingReaderIsPreserved(t *testing.T) {
 		}},
 	})
 
-	if !sameMembers(out.Membership.Reader, []string{"db-new", "db-old"}) {
-		t.Fatalf("missing reader should coexist with writer fallback: %#v", out.Membership.Reader)
+	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
+		t.Fatalf("missing reader should stay in reader membership: %#v", out.Membership.Reader)
 	}
+	expectReaderFallbackMode(t, out)
 }
 
 func TestPlanDropsMissingReaderAtRemoveThreshold(t *testing.T) {
@@ -1340,9 +1363,10 @@ func TestPlanDropsMissingReaderAtRemoveThreshold(t *testing.T) {
 		}},
 	})
 
-	if !sameMembers(out.Membership.Reader, []string{"db-new"}) {
-		t.Fatalf("missing reader should be dropped at threshold and writer fallback should remain: %#v", out.Membership.Reader)
+	if len(out.Membership.Reader) != 0 {
+		t.Fatalf("missing reader should be dropped at threshold without writer contamination: %#v", out.Membership.Reader)
 	}
+	expectReaderFallbackMode(t, out)
 }
 
 func TestPlanPreservesMissingReaderUntilRemoveWindow(t *testing.T) {
@@ -1364,9 +1388,10 @@ func TestPlanPreservesMissingReaderUntilRemoveWindow(t *testing.T) {
 		}},
 	})
 
-	if !sameMembers(out.Membership.Reader, []string{"db-new", "db-old"}) {
-		t.Fatalf("missing reader should be preserved with writer fallback until removeAfterMissingSeconds passes: %#v", out.Membership.Reader)
+	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
+		t.Fatalf("missing reader should be preserved until removeAfterMissingSeconds passes: %#v", out.Membership.Reader)
 	}
+	expectReaderFallbackMode(t, out)
 }
 
 func TestPlanFallbacksToWriterAfterMissingReaderThreshold(t *testing.T) {
@@ -1389,9 +1414,10 @@ func TestPlanFallbacksToWriterAfterMissingReaderThreshold(t *testing.T) {
 		}},
 	})
 
-	if len(out.Membership.Reader) != 1 || out.Membership.Reader[0] != "db-new" {
-		t.Fatalf("reader should fallback to writer after threshold: %#v", out.Membership.Reader)
+	if len(out.Membership.Reader) != 0 {
+		t.Fatalf("reader membership should be empty after missing threshold: %#v", out.Membership.Reader)
 	}
+	expectReaderFallbackMode(t, out)
 }
 
 func TestPlanKeepsHealthyUntilFailureThreshold(t *testing.T) {
@@ -1496,6 +1522,7 @@ func TestPlanReaderRecoveryFastPathDuringFallback(t *testing.T) {
 	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
 		t.Fatalf("recovered reader should replace writer fallback on first raw success: %#v", out.Membership.Reader)
 	}
+	expectReaderNormalMode(t, out)
 	oldReader := instancePlanByName(out.Instances, "db-old")
 	if oldReader == nil || !oldReader.Healthy || oldReader.ConsecutiveSuccesses != 1 {
 		t.Fatalf("reader fast path should bypass recovery threshold: %#v", oldReader)
@@ -1548,6 +1575,20 @@ func sameMembers(left []string, right []string) bool {
 		}
 	}
 	return true
+}
+
+func expectReaderFallbackMode(t *testing.T, out Output) {
+	t.Helper()
+	if out.ReaderServiceMode != ReaderServiceModeFallbackAny {
+		t.Fatalf("expected reader fallback-any mode, got %q with reader membership %#v", out.ReaderServiceMode, out.Membership.Reader)
+	}
+}
+
+func expectReaderNormalMode(t *testing.T, out Output) {
+	t.Helper()
+	if out.ReaderServiceMode != ReaderServiceModeNormal {
+		t.Fatalf("expected reader normal mode, got %q with reader membership %#v", out.ReaderServiceMode, out.Membership.Reader)
+	}
 }
 
 func instancePlanByName(instances []domain.InstancePlan, name string) *domain.InstancePlan {

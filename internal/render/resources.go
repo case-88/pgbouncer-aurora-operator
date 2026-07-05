@@ -28,6 +28,7 @@ const (
 	LabelServiceRole        = "pgbouncer-aurora.io/service-role"
 	LabelWriter             = "pgbouncer-aurora.io/member-writer"
 	LabelReader             = "pgbouncer-aurora.io/member-reader"
+	LabelAny                = "pgbouncer-aurora.io/member-any"
 	LabelTraffic            = "pgbouncer-aurora.io/traffic"
 	LabelDbiResourceID      = "pgbouncer-aurora.io/dbi-resource-id"
 	LabelAppName            = "app.kubernetes.io/name"
@@ -98,15 +99,20 @@ func InstanceDeployment(input InstanceRenderInput) *appsv1.Deployment {
 func ApplyRoleTemplateLabels(deploymentLabels map[string]string, templateLabels map[string]string, role v1alpha1.Role, traffic string) {
 	delete(deploymentLabels, LabelWriter)
 	delete(deploymentLabels, LabelReader)
+	delete(deploymentLabels, LabelAny)
 	delete(deploymentLabels, LabelRole)
 	delete(deploymentLabels, LabelTraffic)
 	delete(templateLabels, LabelWriter)
 	delete(templateLabels, LabelReader)
+	delete(templateLabels, LabelAny)
 	delete(templateLabels, LabelRole)
 	if traffic == "" {
 		traffic = TrafficTrueValue
 	}
 	templateLabels[LabelTraffic] = traffic
+	if role != "" {
+		templateLabels[LabelAny] = "true"
+	}
 	switch role {
 	case v1alpha1.RoleWriter:
 		templateLabels[LabelWriter] = "true"
@@ -277,7 +283,7 @@ func InstanceService(owner *v1alpha1.PgBouncerAurora, instance domain.InstancePl
 	}
 }
 
-func RoleService(owner *v1alpha1.PgBouncerAurora, role v1alpha1.Role) *corev1.Service {
+func RoleService(owner *v1alpha1.PgBouncerAurora, role v1alpha1.Role, readerFallbackAny ...bool) *corev1.Service {
 	spec := owner.Spec.Services.Writer
 	selectorKey := LabelWriter
 	defaultName := "writer"
@@ -285,6 +291,9 @@ func RoleService(owner *v1alpha1.PgBouncerAurora, role v1alpha1.Role) *corev1.Se
 		spec = owner.Spec.Services.Reader.ServiceRoleSpec
 		selectorKey = LabelReader
 		defaultName = "reader"
+		if len(readerFallbackAny) > 0 && readerFallbackAny[0] {
+			selectorKey = LabelAny
+		}
 	}
 	serviceType := spec.Type
 	if serviceType == "" {

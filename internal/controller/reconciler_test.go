@@ -785,8 +785,8 @@ func TestPatchPodMembershipResumesAfterPartialFallbackRemovalFailure(t *testing.
 	if err := client.Get(ctx, types.NamespacedName{Name: podA.Name, Namespace: podA.Namespace}, updatedA); err != nil {
 		t.Fatal(err)
 	}
-	if updatedA.Labels[render.LabelReader] != "" {
-		t.Fatalf("successful patch should not be rolled back: %#v", updatedA.Labels)
+	if updatedA.Labels[render.LabelAny] != "true" {
+		t.Fatalf("successful add-first patch should not be rolled back: %#v", updatedA.Labels)
 	}
 	if err := reconciler.patchPodMembership(ctx, resource, plan, resource.Status.MissingInstances); err != nil {
 		t.Fatalf("second reconcile should resume and converge: %v", err)
@@ -796,7 +796,7 @@ func TestPatchPodMembershipResumesAfterPartialFallbackRemovalFailure(t *testing.
 		if err := client.Get(ctx, types.NamespacedName{Name: name, Namespace: resource.Namespace}, updated); err != nil {
 			t.Fatal(err)
 		}
-		if updated.Labels[render.LabelWriter] != "true" || updated.Labels[render.LabelReader] != "" {
+		if updated.Labels[render.LabelWriter] != "true" || updated.Labels[render.LabelReader] != "" || updated.Labels[render.LabelAny] != "true" {
 			t.Fatalf("%s fallback labels not converged: %#v", name, updated.Labels)
 		}
 	}
@@ -1392,18 +1392,25 @@ func TestScheduledReconcileAppliesConfirmedReaderFallback(t *testing.T) {
 	}
 	reader := append([]string(nil), updated.Status.LastAppliedMembership.Reader...)
 	sort.Strings(reader)
-	if len(reader) != 2 || reader[0] != "db-new" || reader[1] != "db-old" {
-		t.Fatalf("scheduled reconcile should introduce writer fallback for confirmed unhealthy reader: %#v", updated.Status.LastAppliedMembership.Reader)
+	if len(reader) != 1 || reader[0] != "db-old" {
+		t.Fatalf("scheduled reconcile should keep reader role membership only: %#v", updated.Status.LastAppliedMembership.Reader)
 	}
 	if !updated.Status.ServiceSummary.Reader.FallbackFromWriter {
 		t.Fatalf("reader fallback summary should be set: %#v", updated.Status.ServiceSummary.Reader)
+	}
+	readerService := &corev1.Service{}
+	if err := client.Get(ctx, types.NamespacedName{Name: render.RoleServiceName(resource.Name, "reader"), Namespace: resource.Namespace}, readerService); err != nil {
+		t.Fatalf("get reader service failed: %v", err)
+	}
+	if readerService.Spec.Selector[render.LabelAny] != "true" || readerService.Spec.Selector[render.LabelReader] != "" {
+		t.Fatalf("reader service should use member-any selector during fallback: %#v", readerService.Spec.Selector)
 	}
 	writerPod := &corev1.Pod{}
 	if err := client.Get(ctx, types.NamespacedName{Name: "pod-db-new", Namespace: resource.Namespace}, writerPod); err != nil {
 		t.Fatalf("get writer pod failed: %v", err)
 	}
-	if writerPod.Labels[render.LabelReader] != "true" {
-		t.Fatalf("writer pod should carry member-reader fallback label: %#v", writerPod.Labels)
+	if writerPod.Labels[render.LabelReader] != "" || writerPod.Labels[render.LabelAny] != "true" {
+		t.Fatalf("writer pod should use member-any fallback label only: %#v", writerPod.Labels)
 	}
 	if writerPod.Labels[render.LabelTraffic] != render.TrafficTrueValue {
 		t.Fatalf("writer fallback pod should be eligible for traffic: %#v", writerPod.Labels)
@@ -1472,11 +1479,18 @@ func TestReconcileExcludesConfirmedUnhealthyReaderByTrafficLabel(t *testing.T) {
 	}
 	reader := append([]string(nil), updated.Status.LastAppliedMembership.Reader...)
 	sort.Strings(reader)
-	if len(reader) != 2 || reader[0] != "db-reader" || reader[1] != "db-writer" {
-		t.Fatalf("reader role membership should retain reader and add writer fallback: %#v", updated.Status.LastAppliedMembership.Reader)
+	if len(reader) != 1 || reader[0] != "db-reader" {
+		t.Fatalf("reader role membership should retain reader only: %#v", updated.Status.LastAppliedMembership.Reader)
 	}
 	if !updated.Status.ServiceSummary.Reader.FallbackFromWriter || updated.Status.ServiceSummary.Reader.Members != 1 {
 		t.Fatalf("reader service summary should count only traffic-eligible fallback: %#v", updated.Status.ServiceSummary.Reader)
+	}
+	readerService := &corev1.Service{}
+	if err := client.Get(ctx, types.NamespacedName{Name: render.RoleServiceName(resource.Name, "reader"), Namespace: resource.Namespace}, readerService); err != nil {
+		t.Fatalf("get reader service failed: %v", err)
+	}
+	if readerService.Spec.Selector[render.LabelAny] != "true" || readerService.Spec.Selector[render.LabelReader] != "" {
+		t.Fatalf("reader service should use member-any selector during fallback: %#v", readerService.Spec.Selector)
 	}
 	updatedReaderPod := &corev1.Pod{}
 	if err := client.Get(ctx, types.NamespacedName{Name: "pod-db-reader", Namespace: resource.Namespace}, updatedReaderPod); err != nil {
@@ -1492,7 +1506,7 @@ func TestReconcileExcludesConfirmedUnhealthyReaderByTrafficLabel(t *testing.T) {
 	if err := client.Get(ctx, types.NamespacedName{Name: "pod-db-writer", Namespace: resource.Namespace}, updatedWriterPod); err != nil {
 		t.Fatalf("get writer pod failed: %v", err)
 	}
-	if updatedWriterPod.Labels[render.LabelReader] != "true" || updatedWriterPod.Labels[render.LabelTraffic] != render.TrafficTrueValue {
+	if updatedWriterPod.Labels[render.LabelReader] != "" || updatedWriterPod.Labels[render.LabelAny] != "true" || updatedWriterPod.Labels[render.LabelTraffic] != render.TrafficTrueValue {
 		t.Fatalf("writer fallback should be traffic eligible: %#v", updatedWriterPod.Labels)
 	}
 }
@@ -1916,7 +1930,7 @@ func TestReconcileResumesFailoverWindowFromStatus(t *testing.T) {
 	}
 	reader := append([]string(nil), updated.Status.LastAppliedMembership.Reader...)
 	sort.Strings(reader)
-	if len(reader) != 2 || reader[0] != "db-new" || reader[1] != "db-old" {
+	if len(reader) != 1 || reader[0] != "db-old" {
 		t.Fatalf("active failover window should restore old writer reader membership from status: %#v", updated.Status.LastAppliedMembership.Reader)
 	}
 	updatedPod := &corev1.Pod{}
@@ -3053,7 +3067,7 @@ func TestReconcileKeepsActiveRDSDeletingReaderOutOfMembershipWithoutFreshMetadat
 	if err := client.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
 		t.Fatalf("get status failed: %v", err)
 	}
-	if !sameStringSet(updated.Status.LastAppliedMembership.Reader, []string{"db-writer"}) {
+	if len(updated.Status.LastAppliedMembership.Reader) != 0 {
 		t.Fatalf("rds-deleting reader should not be reintroduced into reader membership: %#v", updated.Status.LastAppliedMembership.Reader)
 	}
 	if len(updated.Status.MissingInstances) != 1 ||
@@ -3824,7 +3838,7 @@ func TestReconcilePatchesMissingPreviousWriterTemplateRole(t *testing.T) {
 	}
 	reader := append([]string(nil), updatedResource.Status.LastAppliedMembership.Reader...)
 	sort.Strings(reader)
-	if len(reader) != 2 || reader[0] != "db-new" || reader[1] != "db-old" {
+	if len(reader) != 1 || reader[0] != "db-old" {
 		t.Fatalf("missing previous writer should be protected as reader during transition: %#v", updatedResource.Status.LastAppliedMembership.Reader)
 	}
 	updatedPod := &corev1.Pod{}

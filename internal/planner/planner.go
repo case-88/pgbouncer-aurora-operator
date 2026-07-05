@@ -32,6 +32,7 @@ type Input struct {
 type Output struct {
 	Instances         []domain.InstancePlan
 	Membership        domain.ServiceMembership
+	ReaderServiceMode ReaderServiceMode
 	TrafficForceTrue  []string
 	TrafficForceFalse []string
 	TrafficForceNone  []string
@@ -42,8 +43,15 @@ type Output struct {
 	ReaderFallbackSuppressedReason string
 }
 
+type ReaderServiceMode string
+
+const (
+	ReaderServiceModeNormal      ReaderServiceMode = "normal"
+	ReaderServiceModeFallbackAny ReaderServiceMode = "fallback-any"
+)
+
 func Plan(input Input) Output {
-	out := Output{}
+	out := Output{ReaderServiceMode: ReaderServiceModeNormal}
 	if input.Resource == nil {
 		out.Frozen = true
 		out.Reasons = append(out.Reasons, "missing resource")
@@ -57,6 +65,7 @@ func Plan(input Input) Output {
 			Writer: cloneStrings(input.Resource.Status.LastAppliedMembership.Writer),
 			Reader: cloneStrings(input.Resource.Status.LastAppliedMembership.Reader),
 		}
+		out.ReaderServiceMode = readerServiceModeFromStatus(input.Resource)
 		return out
 	}
 
@@ -456,18 +465,14 @@ func missingRetentionExpiredForPlanner(resource *v1alpha1.PgBouncerAurora, missi
 func stabilizeReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, missingInstances []v1alpha1.MissingInstanceStatus, cachedHealth bool, now metav1.Time) {
 	if cachedHealth {
 		if !out.ReaderFallbackSuppressed && len(out.Membership.Writer) > 0 && !cachedConfirmedReaderAvailable(out) {
-			carried := intersectMembership(resource.Status.LastAppliedMembership.Reader, out.Membership.Writer)
-			if len(carried) > 0 {
-				out.Membership.Reader = mergeMembership(out.Membership.Reader, carried)
-				out.Reasons = append(out.Reasons, "reader fallback carried: cached health")
+			if readerFallbackActiveInStatus(resource) {
+				enableReaderFallback(out, "reader fallback carried: cached health")
 			} else if cachedConfirmedReaderFallbackRequired(resource, out) {
-				out.Membership.Reader = mergeMembership(out.Membership.Reader, out.Membership.Writer)
-				out.Reasons = append(out.Reasons, "reader fallback to writer: cached confirmed unhealthy reader")
+				enableReaderFallback(out, "reader fallback to writer: cached confirmed unhealthy reader")
 			}
 		}
 		if !out.ReaderFallbackSuppressed && len(out.Membership.Reader) == 0 && len(out.Membership.Writer) > 0 && hasTrafficSuppressedReader(out) {
-			out.Membership.Reader = mergeMembership(out.Membership.Reader, out.Membership.Writer)
-			out.Reasons = append(out.Reasons, "reader fallback to writer: traffic-suppressed reader")
+			enableReaderFallback(out, "reader fallback to writer: traffic-suppressed reader")
 		}
 	} else if confirmedReaderFallbackRequired(out) {
 		if out.ReaderFallbackSuppressed {
@@ -475,8 +480,7 @@ func stabilizeReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, 
 			return
 		}
 		if len(out.Membership.Writer) > 0 {
-			out.Membership.Reader = mergeMembership(out.Membership.Reader, out.Membership.Writer)
-			out.Reasons = append(out.Reasons, "reader fallback to writer: no confirmed reader")
+			enableReaderFallback(out, "reader fallback to writer: no confirmed reader")
 			return
 		}
 	}
@@ -491,8 +495,7 @@ func stabilizeReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, 
 		return
 	}
 	if len(out.Membership.Writer) > 0 {
-		out.Membership.Reader = cloneStrings(out.Membership.Writer)
-		out.Reasons = append(out.Reasons, "reader fallback to writer")
+		enableReaderFallback(out, "reader fallback to writer")
 		return
 	}
 	previous := previousMissingReaderBeforeRemoveThreshold(resource, missingInstances, now)
@@ -500,6 +503,27 @@ func stabilizeReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, 
 		out.Membership.Reader = previous
 		out.Reasons = append(out.Reasons, "reader membership preserved")
 	}
+}
+
+func enableReaderFallback(out *Output, reason string) {
+	if out == nil {
+		return
+	}
+	out.ReaderServiceMode = ReaderServiceModeFallbackAny
+	if reason != "" {
+		out.Reasons = append(out.Reasons, reason)
+	}
+}
+
+func readerServiceModeFromStatus(resource *v1alpha1.PgBouncerAurora) ReaderServiceMode {
+	if readerFallbackActiveInStatus(resource) {
+		return ReaderServiceModeFallbackAny
+	}
+	return ReaderServiceModeNormal
+}
+
+func readerFallbackActiveInStatus(resource *v1alpha1.PgBouncerAurora) bool {
+	return resource != nil && resource.Status.ServiceSummary.Reader.FallbackFromWriter
 }
 
 // cachedConfirmedReaderAvailable is only used to decide whether cached-health
@@ -577,7 +601,7 @@ func applyReaderRecoveryFastPath(resource *v1alpha1.PgBouncerAurora, out *Output
 	if resource == nil || out == nil || out.ReaderFallbackSuppressed || len(out.Membership.Writer) == 0 {
 		return
 	}
-	if !membershipContainsAny(out.Membership.Reader, out.Membership.Writer) &&
+	if out.ReaderServiceMode != ReaderServiceModeFallbackAny && !readerFallbackActiveInStatus(resource) &&
 		!membershipContainsAny(resource.Status.LastAppliedMembership.Reader, out.Membership.Writer) {
 		return
 	}

@@ -102,6 +102,17 @@ func TestRoleServiceSelector(t *testing.T) {
 	if svc.Spec.Selector[LabelTraffic] != TrafficTrueValue {
 		t.Fatalf("traffic selector mismatch: %#v", svc.Spec.Selector)
 	}
+	reader := RoleService(owner, v1alpha1.RoleReader)
+	if reader.Spec.Selector[LabelReader] != "true" || reader.Spec.Selector[LabelAny] != "" {
+		t.Fatalf("reader selector should use reader membership in normal mode: %#v", reader.Spec.Selector)
+	}
+	readerFallback := RoleService(owner, v1alpha1.RoleReader, true)
+	if readerFallback.Spec.Selector[LabelAny] != "true" || readerFallback.Spec.Selector[LabelReader] != "" {
+		t.Fatalf("reader selector should use member-any in fallback mode: %#v", readerFallback.Spec.Selector)
+	}
+	if readerFallback.Spec.Selector[LabelTraffic] != TrafficTrueValue {
+		t.Fatalf("fallback reader selector must keep traffic gate: %#v", readerFallback.Spec.Selector)
+	}
 	if svc.Spec.Ports[0].TargetPort.StrVal != "pgbouncer" {
 		t.Fatalf("targetPort should use named container port: %#v", svc.Spec.Ports[0])
 	}
@@ -369,6 +380,9 @@ func TestInstanceDeploymentSetsRoleMembershipTemplateLabels(t *testing.T) {
 	if deployment.Spec.Template.Labels[LabelRole] != string(domain.RoleWriter) {
 		t.Fatalf("deployment template should include role label: %#v", deployment.Spec.Template.Labels)
 	}
+	if deployment.Spec.Template.Labels[LabelAny] != "true" {
+		t.Fatalf("deployment template should include member-any label: %#v", deployment.Spec.Template.Labels)
+	}
 	if deployment.Spec.Template.Labels[LabelTraffic] != TrafficTrueValue {
 		t.Fatalf("deployment template should include traffic label: %#v", deployment.Spec.Template.Labels)
 	}
@@ -380,6 +394,9 @@ func TestInstanceDeploymentSetsRoleMembershipTemplateLabels(t *testing.T) {
 	}
 	if _, ok := deployment.Spec.Selector.MatchLabels[LabelTraffic]; ok {
 		t.Fatalf("deployment selector must not include traffic label: %#v", deployment.Spec.Selector.MatchLabels)
+	}
+	if _, ok := deployment.Spec.Selector.MatchLabels[LabelAny]; ok {
+		t.Fatalf("deployment selector must not include any membership label: %#v", deployment.Spec.Selector.MatchLabels)
 	}
 	if deployment.Labels[LabelRole] != string(domain.RoleWriter) {
 		t.Fatalf("deployment object should expose role label: %#v", deployment.Labels)
