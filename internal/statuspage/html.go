@@ -831,6 +831,44 @@ const statusHTML = `<!doctype html>
         '</div></div>';
     }
 
+    function selectorText(selector) {
+      if (!selector) return "-";
+      return Object.keys(selector).sort().map(function(key) {
+        return key + "=" + selector[key];
+      }).join(", ") || "-";
+    }
+
+    function renderKubernetesResources(kubernetes) {
+      kubernetes = kubernetes || {};
+      var deployments = arrayValue(kubernetes.deployments);
+      var services = arrayValue(kubernetes.services);
+      var endpointSlices = arrayValue(kubernetes.endpointSlices);
+      if (kubernetes.error) {
+        return '<section class="section"><h3>Kubernetes resources</h3><div class="empty">Failed to load Kubernetes resources: ' + escapeHtml(kubernetes.error) + '</div></section>';
+      }
+      return '<section class="section"><h3>Kubernetes resources</h3>' +
+        '<div class="table-wrap"><table><thead><tr><th>Deployment</th><th>Instance</th><th>Role</th><th>Traffic</th><th>Ready</th><th>Updated</th><th>Observed</th></tr></thead><tbody>' +
+        (deployments.length ? deployments.map(function(deployment) {
+          var ready = (deployment.readyReplicas || 0) + '/' + (deployment.desiredReplicas || 0);
+          var updated = (deployment.updatedReplicas || 0) + '/' + (deployment.desiredReplicas || 0);
+          return '<tr><td class="mono">' + escapeHtml(deployment.name) + '</td><td>' + escapeHtml(deployment.instance || "-") + '</td><td>' + escapeHtml(deployment.role || "-") + '</td>' +
+            '<td>' + escapeHtml(deployment.traffic || "-") + '</td><td>' + ready + '</td><td>' + updated + '</td>' +
+            '<td><span class="condition-pill ' + (deployment.observed ? "ok" : "warn") + '">' + escapeHtml(deployment.observed ? "yes" : "no") + '</span></td></tr>';
+        }).join("") : '<tr><td colspan="7" class="empty">No Deployments.</td></tr>') +
+        '</tbody></table></div>' +
+        '<div class="table-wrap"><table><thead><tr><th>Service</th><th>Role</th><th>Type</th><th>Selector</th></tr></thead><tbody>' +
+        (services.length ? services.map(function(service) {
+          return '<tr><td class="mono">' + escapeHtml(service.name) + '</td><td>' + escapeHtml(service.role || "-") + '</td><td>' + escapeHtml(service.type || "-") + '</td>' +
+            '<td class="mono">' + escapeHtml(selectorText(service.selector)) + '</td></tr>';
+        }).join("") : '<tr><td colspan="4" class="empty">No Services.</td></tr>') +
+        '</tbody></table></div>' +
+        '<div class="table-wrap"><table><thead><tr><th>EndpointSlice</th><th>Service</th><th>Ready</th><th>Total</th></tr></thead><tbody>' +
+        (endpointSlices.length ? endpointSlices.map(function(slice) {
+          return '<tr><td class="mono">' + escapeHtml(slice.name) + '</td><td class="mono">' + escapeHtml(slice.service || "-") + '</td><td>' + (slice.ready || 0) + '</td><td>' + (slice.endpoints || 0) + '</td></tr>';
+        }).join("") : '<tr><td colspan="4" class="empty">No EndpointSlices.</td></tr>') +
+        '</tbody></table></div></section>';
+    }
+
     function renderDetail() {
       var resources = arrayValue(snapshot.resources);
       var item = resources.find(function(candidate) { return candidate.name === selected; });
@@ -862,6 +900,7 @@ const statusHTML = `<!doctype html>
         '<div class="time-item"><span class="time-label">Reader members</span><span class="time-value">' + escapeHtml(arrayValue(membership.reader).join(", ") || "-") + '</span></div>' +
         '</div></section>' +
         '<section class="section"><h3>Services</h3><div class="service-grid">' + renderService("Writer", serviceValue(item, "writer")) + renderService("Reader", serviceValue(item, "reader")) + '</div></section>' +
+        renderKubernetesResources(item.kubernetes) +
         '<section class="section"><h3>Instances</h3><div class="table-wrap"><table><thead><tr><th>Instance</th><th>Role</th><th>Health</th><th>Failure</th><th>Ready</th><th>AZ</th><th>DBI</th><th>Endpoint</th></tr></thead><tbody>' +
         instances.map(function(instance) {
           var ready = (instance.readyReplicas || 0) + '/' + (instance.desiredReplicas || 0);

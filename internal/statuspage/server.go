@@ -10,10 +10,14 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 )
 
 const (
@@ -82,9 +86,43 @@ type ResourceStatus struct {
 	LastKnownTopology            v1alpha1.TopologyStatus          `json:"lastKnownTopology,omitempty"`
 	LastAppliedMembership        v1alpha1.MembershipStatus        `json:"lastAppliedMembership,omitempty"`
 	ServiceSummary               v1alpha1.ServiceSummaryStatus    `json:"serviceSummary,omitempty"`
+	Kubernetes                   KubernetesResourceStatus         `json:"kubernetes,omitempty"`
 	MissingInstances             []v1alpha1.MissingInstanceStatus `json:"missingInstances,omitempty"`
 	Instances                    []v1alpha1.InstanceStatus        `json:"instances,omitempty"`
 	Conditions                   []metav1.Condition               `json:"conditions,omitempty"`
+}
+
+type KubernetesResourceStatus struct {
+	Deployments    []DeploymentStatus    `json:"deployments,omitempty"`
+	Services       []ServiceStatus       `json:"services,omitempty"`
+	EndpointSlices []EndpointSliceStatus `json:"endpointSlices,omitempty"`
+	Error          string                `json:"error,omitempty"`
+}
+
+type DeploymentStatus struct {
+	Name              string `json:"name"`
+	Instance          string `json:"instance,omitempty"`
+	Role              string `json:"role,omitempty"`
+	Traffic           string `json:"traffic,omitempty"`
+	DesiredReplicas   int32  `json:"desiredReplicas"`
+	ReadyReplicas     int32  `json:"readyReplicas"`
+	UpdatedReplicas   int32  `json:"updatedReplicas"`
+	AvailableReplicas int32  `json:"availableReplicas"`
+	Observed          bool   `json:"observed"`
+}
+
+type ServiceStatus struct {
+	Name     string            `json:"name"`
+	Role     string            `json:"role,omitempty"`
+	Type     string            `json:"type"`
+	Selector map[string]string `json:"selector,omitempty"`
+}
+
+type EndpointSliceStatus struct {
+	Name      string `json:"name"`
+	Service   string `json:"service"`
+	Ready     int    `json:"ready"`
+	Endpoints int    `json:"endpoints"`
 }
 
 func NewServer(options Options) *Server {
@@ -220,6 +258,7 @@ func (s *Server) Refresh(ctx context.Context) error {
 			continue
 		}
 		status := resourceStatus(resource)
+		status.Kubernetes = s.kubernetesResourceStatus(ctx, resource)
 		snapshot.Resources = append(snapshot.Resources, status)
 		addSummary(&snapshot.Summary, status)
 	}
@@ -233,6 +272,39 @@ func (s *Server) Refresh(ctx context.Context) error {
 	s.snapshot = snapshot
 	s.mu.Unlock()
 	return nil
+}
+
+func (s *Server) kubernetesResourceStatus(ctx context.Context, resource *v1alpha1.PgBouncerAurora) KubernetesResourceStatus {
+	status := KubernetesResourceStatus{}
+	selector := client.MatchingLabels{
+		render.LabelManagedBy: render.ManagedByValue,
+		render.LabelCluster:   render.ClusterLabelValue(resource.Name),
+	}
+	deployments := &appsv1.DeploymentList{}
+	if err := s.reader.List(ctx, deployments, client.InNamespace(resource.Namespace), selector); err != nil {
+		status.Error = err.Error()
+		return status
+	}
+	status.Deployments = deploymentStatuses(deployments.Items)
+
+	services := &corev1.ServiceList{}
+	if err := s.reader.List(ctx, services, client.InNamespace(resource.Namespace), selector); err != nil {
+		status.Error = err.Error()
+		return status
+	}
+	status.Services = serviceStatuses(services.Items)
+
+	serviceNames := make(map[string]bool, len(services.Items))
+	for _, service := range services.Items {
+		serviceNames[service.Name] = true
+	}
+	endpointSlices := &discoveryv1.EndpointSliceList{}
+	if err := s.reader.List(ctx, endpointSlices, client.InNamespace(resource.Namespace)); err != nil {
+		status.Error = err.Error()
+		return status
+	}
+	status.EndpointSlices = endpointSliceStatuses(endpointSlices.Items, serviceNames)
+	return status
 }
 
 func (s *Server) refreshAndLog(ctx context.Context) {
@@ -273,6 +345,82 @@ func resourceStatus(resource *v1alpha1.PgBouncerAurora) ResourceStatus {
 		Instances:                    cloneInstanceStatuses(resource.Status.Instances),
 		Conditions:                   cloneConditions(resource.Status.Conditions),
 	}
+}
+
+func deploymentStatuses(items []appsv1.Deployment) []DeploymentStatus {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]DeploymentStatus, 0, len(items))
+	for _, deployment := range items {
+		desired := int32(0)
+		if deployment.Spec.Replicas != nil {
+			desired = *deployment.Spec.Replicas
+		}
+		labels := deployment.Spec.Template.Labels
+		out = append(out, DeploymentStatus{
+			Name:              deployment.Name,
+			Instance:          deployment.Labels[render.LabelInstance],
+			Role:              labels[render.LabelRole],
+			Traffic:           labels[render.LabelTraffic],
+			DesiredReplicas:   desired,
+			ReadyReplicas:     deployment.Status.ReadyReplicas,
+			UpdatedReplicas:   deployment.Status.UpdatedReplicas,
+			AvailableReplicas: deployment.Status.AvailableReplicas,
+			Observed:          deployment.Status.ObservedGeneration >= deployment.Generation,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+func serviceStatuses(items []corev1.Service) []ServiceStatus {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]ServiceStatus, 0, len(items))
+	for _, service := range items {
+		out = append(out, ServiceStatus{
+			Name:     service.Name,
+			Role:     service.Labels[render.LabelServiceRole],
+			Type:     string(service.Spec.Type),
+			Selector: cloneStringMap(service.Spec.Selector),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+func endpointSliceStatuses(items []discoveryv1.EndpointSlice, serviceNames map[string]bool) []EndpointSliceStatus {
+	if len(items) == 0 || len(serviceNames) == 0 {
+		return nil
+	}
+	out := make([]EndpointSliceStatus, 0, len(items))
+	for _, endpointSlice := range items {
+		serviceName := endpointSlice.Labels[discoveryv1.LabelServiceName]
+		if !serviceNames[serviceName] {
+			continue
+		}
+		ready := 0
+		for _, endpoint := range endpointSlice.Endpoints {
+			if endpoint.Conditions.Ready == nil || *endpoint.Conditions.Ready {
+				ready++
+			}
+		}
+		out = append(out, EndpointSliceStatus{
+			Name:      endpointSlice.Name,
+			Service:   serviceName,
+			Ready:     ready,
+			Endpoints: len(endpointSlice.Endpoints),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Service == out[j].Service {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].Service < out[j].Service
+	})
+	return out
 }
 
 func addSummary(summary *Summary, resource ResourceStatus) {
@@ -361,5 +509,16 @@ func cloneConditions(in []metav1.Condition) []metav1.Condition {
 	}
 	out := make([]metav1.Condition, len(in))
 	copy(out, in)
+	return out
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for key, value := range in {
+		out[key] = value
+	}
 	return out
 }
