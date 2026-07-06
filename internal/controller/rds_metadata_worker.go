@@ -453,20 +453,8 @@ func (w *RDSMetadataWorker) clusterNames(ctx context.Context) ([]string, error) 
 }
 
 func (w *RDSMetadataWorker) claimOrSkip(ctx context.Context, resource *v1alpha1.PgBouncerAurora, now metav1.Time) (bool, error) {
-	if w.Ownership == nil || !w.Ownership.Enabled() {
-		return true, nil
-	}
-	claimed, err := w.Ownership.ClaimOrSkip(ctx, resource, now)
-	if err != nil || claimed {
-		return claimed, err
-	}
-	w.Log.V(1).Info("rds metadata refresh skipped: resource claimed by another operator",
-		"namespace", resource.Namespace,
-		"cr", resource.Name,
-		"operatorID", w.Ownership.OperatorID,
-		"claimTTL", NormalizeOperatorClaimDuration(w.Ownership.LeaseDuration).String(),
-	)
-	return false, nil
+	log := w.Log.WithValues("namespace", resource.Namespace, "cr", resource.Name)
+	return claimOrSkipWithLog(ctx, w.Ownership, resource, now, log, "rds metadata refresh skipped: resource claimed by another operator")
 }
 
 func (w *RDSMetadataWorker) interval() time.Duration {

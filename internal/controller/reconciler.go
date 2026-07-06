@@ -221,18 +221,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 }
 
 func (r *PgBouncerAuroraReconciler) claimOrSkip(ctx context.Context, resource *v1alpha1.PgBouncerAurora, now metav1.Time, log logr.Logger) (bool, error) {
-	if r.Ownership == nil || !r.Ownership.Enabled() {
-		return true, nil
-	}
-	claimed, err := r.Ownership.ClaimOrSkip(ctx, resource, now)
-	if err != nil || claimed {
-		return claimed, err
-	}
-	log.V(1).Info("reconcile skipped: resource claimed by another operator",
-		"operatorID", r.Ownership.OperatorID,
-		"claimTTL", NormalizeOperatorClaimDuration(r.Ownership.LeaseDuration).String(),
-	)
-	return false, nil
+	return claimOrSkipWithLog(ctx, r.Ownership, resource, now, log, "reconcile skipped: resource claimed by another operator")
 }
 
 func (r *PgBouncerAuroraReconciler) ensureClaimOwner(ctx context.Context, resource *v1alpha1.PgBouncerAurora, now metav1.Time, log logr.Logger) error {

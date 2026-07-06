@@ -149,7 +149,7 @@ func TestApplyTargetFieldsShowsDesiredMembership(t *testing.T) {
 	if got["targetReaders"] != "pg-poc-1,pg-poc-2" {
 		t.Fatalf("target readers mismatch: %#v", got)
 	}
-	if got["servingReaders"] != "pg-poc-1" || got["waitingReaders"] != "pg-poc-2" {
+	if got["trafficReaders"] != "pg-poc-1" || got["waitingReaders"] != "pg-poc-2" {
 		t.Fatalf("reader traffic fields mismatch: %#v", got)
 	}
 }
@@ -179,7 +179,7 @@ func TestHealthDiffForLogSeparatesHealthReadinessAndFailureChanges(t *testing.T)
 	}
 }
 
-func TestApplyLogMessageReportsReaderServingEnabled(t *testing.T) {
+func TestApplyLogMessageReportsReaderTrafficEnabled(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Status.Instances = []v1alpha1.InstanceStatus{{
 		InstanceName:  "pg-poc-2",
@@ -197,7 +197,7 @@ func TestApplyLogMessageReportsReaderServingEnabled(t *testing.T) {
 		Membership: domain.ServiceMembership{Reader: []string{"pg-poc-2"}},
 	}
 	got := applyLogMessageForPlan(resource, plan, applyReasonDeploymentTemplateUpdated)
-	if got != "reader serving enabled: pg-poc-2" {
-		t.Fatalf("serving enabled message mismatch: %q", got)
+	if got != "reader traffic enabled: pg-poc-2" {
+		t.Fatalf("traffic enabled message mismatch: %q", got)
 	}
 }

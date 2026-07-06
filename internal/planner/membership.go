@@ -21,34 +21,6 @@ func membershipContainsAny(values []string, candidates []string) bool {
 	return false
 }
 
-func intersectMembership(left []string, right []string) []string {
-	if len(left) == 0 || len(right) == 0 {
-		return nil
-	}
-	rightSet := domain.StringSet(right)
-	out := make([]string, 0, len(left))
-	for _, value := range left {
-		if rightSet[value] {
-			out = append(out, value)
-		}
-	}
-	sort.Strings(out)
-	return out
-}
-
-func mergeMembership(base []string, additions []string) []string {
-	seen := domain.StringSet(base)
-	out := cloneStrings(base)
-	for _, value := range additions {
-		if !seen[value] {
-			out = append(out, value)
-			seen[value] = true
-		}
-	}
-	sort.Strings(out)
-	return out
-}
-
 func removeMembership(values []string, remove map[string]bool) []string {
 	if len(values) == 0 {
 		return nil

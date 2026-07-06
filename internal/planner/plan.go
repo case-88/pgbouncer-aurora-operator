@@ -201,7 +201,3 @@ func defaultInt32(value int32, fallback int32) int32 {
 	}
 	return fallback
 }
-
-func enabledDefaultTrue(value *bool) bool {
-	return value == nil || *value
-}

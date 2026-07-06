@@ -4202,10 +4202,6 @@ func sampleResource() *v1alpha1.PgBouncerAurora {
 	}
 }
 
-func boolPtr(value bool) *bool {
-	return &value
-}
-
 func staleInstanceObjects(resource *v1alpha1.PgBouncerAurora, instanceName string) []client.Object {
 	name := render.InstanceResourceName(resource.Name, instanceName)
 	return []client.Object{

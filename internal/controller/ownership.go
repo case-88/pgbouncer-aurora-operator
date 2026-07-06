@@ -136,10 +136,6 @@ type claimOutcome struct {
 	leaseName      string
 }
 
-func retryableClaimError(err error) bool {
-	return apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err)
-}
-
 func (m *OwnershipManager) leaseReader() client.Reader {
 	if m.LeaseReader != nil {
 		return m.LeaseReader
@@ -310,4 +306,27 @@ func stringPtrValue(value *string) string {
 		return ""
 	}
 	return strings.TrimSpace(*value)
+}
+
+func retryableClaimError(err error) bool {
+	return apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err)
+}
+
+// claimOrSkipWithLog is the shared claim gate for every operator work loop
+// (reconcile, scheduled jobs, RDS metadata refresh): claim the resource or
+// skip silently when another operator holds it, logging the skip once at V(1)
+// with the caller's own message.
+func claimOrSkipWithLog(ctx context.Context, ownership *OwnershipManager, resource *v1alpha1.PgBouncerAurora, now metav1.Time, log logr.Logger, skipMessage string) (bool, error) {
+	if ownership == nil || !ownership.Enabled() {
+		return true, nil
+	}
+	claimed, err := ownership.ClaimOrSkip(ctx, resource, now)
+	if err != nil || claimed {
+		return claimed, err
+	}
+	log.V(1).Info(skipMessage,
+		"operatorID", ownership.OperatorID,
+		"claimTTL", NormalizeOperatorClaimDuration(ownership.LeaseDuration).String(),
+	)
+	return false, nil
 }

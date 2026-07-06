@@ -1670,10 +1670,6 @@ func TestPlanDisabledReaderSuppressesConfirmedFallbackAndFastPath(t *testing.T) 
 	}
 }
 
-func boolPtr(value bool) *bool {
-	return &value
-}
-
 func sameMembers(left []string, right []string) bool {
 	if len(left) != len(right) {
 		return false

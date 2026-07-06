@@ -501,18 +501,7 @@ func (s *Scheduler) getResource(ctx context.Context, key types.NamespacedName, r
 }
 
 func (s *Scheduler) claimOrSkip(ctx context.Context, resource *v1alpha1.PgBouncerAurora, now metav1.Time, log logr.Logger) (bool, error) {
-	if s.Ownership == nil || !s.Ownership.Enabled() {
-		return true, nil
-	}
-	claimed, err := s.Ownership.ClaimOrSkip(ctx, resource, now)
-	if err != nil || claimed {
-		return claimed, err
-	}
-	log.V(1).Info("scheduled job skipped: resource claimed by another operator",
-		"operatorID", s.Ownership.OperatorID,
-		"claimTTL", NormalizeOperatorClaimDuration(s.Ownership.LeaseDuration).String(),
-	)
-	return false, nil
+	return claimOrSkipWithLog(ctx, s.Ownership, resource, now, log, "scheduled job skipped: resource claimed by another operator")
 }
 
 func (s *Scheduler) ensureClaimOwner(ctx context.Context, resource *v1alpha1.PgBouncerAurora, now metav1.Time) error {

@@ -129,9 +129,9 @@ func applyTargetFields(plan planner.Output) []any {
 		"targetWriter", formatMemberList(plan.Membership.Writer),
 		"targetReaders", formatMemberList(plan.Membership.Reader),
 	}
-	servingReaders, waitingReaders := readerTrafficLogSets(plan)
-	if len(servingReaders) > 0 {
-		fields = append(fields, "servingReaders", formatMemberList(servingReaders))
+	trafficReaders, waitingReaders := readerTrafficLogSets(plan)
+	if len(trafficReaders) > 0 {
+		fields = append(fields, "trafficReaders", formatMemberList(trafficReaders))
 	}
 	if len(waitingReaders) > 0 {
 		fields = append(fields, "waitingReaders", formatMemberList(waitingReaders))
@@ -172,8 +172,8 @@ func applyLogMessage(cause string) string {
 
 func applyLogMessageForPlan(resource *v1alpha1.PgBouncerAurora, plan planner.Output, cause string) string {
 	if cause == applyReasonDeploymentTemplateUpdated {
-		if enabled := readerServingEnabled(resource, plan); len(enabled) > 0 {
-			return "reader serving enabled: " + strings.Join(enabled, ",")
+		if enabled := readerTrafficEnabled(resource, plan); len(enabled) > 0 {
+			return "reader traffic enabled: " + strings.Join(enabled, ",")
 		}
 	}
 	return applyLogMessage(cause)
@@ -181,19 +181,19 @@ func applyLogMessageForPlan(resource *v1alpha1.PgBouncerAurora, plan planner.Out
 
 func readerTrafficLogSets(plan planner.Output) ([]string, []string) {
 	traffic := trafficIntentSet(plan)
-	serving := make([]string, 0)
+	trafficOn := make([]string, 0)
 	waiting := make([]string, 0)
 	if plan.ReaderServiceMode == planner.ReaderServiceModeFallbackAny {
 		for _, instance := range activePlanInstances(plan.Instances) {
 			if instance.Name == "" || !trafficEligibleForService(traffic[instance.Name]) {
 				continue
 			}
-			serving = append(serving, instance.Name)
+			trafficOn = append(trafficOn, instance.Name)
 		}
 	} else {
 		for _, reader := range plan.Membership.Reader {
 			if trafficEligibleForService(traffic[reader]) {
-				serving = append(serving, reader)
+				trafficOn = append(trafficOn, reader)
 			}
 		}
 	}
@@ -202,12 +202,12 @@ func readerTrafficLogSets(plan planner.Output) ([]string, []string) {
 			waiting = append(waiting, reader)
 		}
 	}
-	sort.Strings(serving)
+	sort.Strings(trafficOn)
 	sort.Strings(waiting)
-	return serving, waiting
+	return trafficOn, waiting
 }
 
-func readerServingEnabled(resource *v1alpha1.PgBouncerAurora, plan planner.Output) []string {
+func readerTrafficEnabled(resource *v1alpha1.PgBouncerAurora, plan planner.Output) []string {
 	if resource == nil {
 		return nil
 	}
