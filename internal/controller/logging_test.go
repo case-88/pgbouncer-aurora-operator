@@ -126,14 +126,17 @@ func TestApplyTargetFieldsShowsDesiredMembership(t *testing.T) {
 			InstanceObservation: domain.InstanceObservation{Name: "pg-poc-0", Role: domain.RoleWriter},
 			Healthy:             true,
 			ReadyReplicas:       1,
+			PodsReady:           true,
 		}, {
 			InstanceObservation: domain.InstanceObservation{Name: "pg-poc-1", Role: domain.RoleReader},
 			Healthy:             true,
 			ReadyReplicas:       1,
+			PodsReady:           true,
 		}, {
 			InstanceObservation: domain.InstanceObservation{Name: "pg-poc-2", Role: domain.RoleReader},
 			Healthy:             false,
 			ReadyReplicas:       2,
+			PodsReady:           true,
 		}},
 		Membership: domain.ServiceMembership{
 			Writer: []string{"pg-poc-0"},
@@ -189,6 +192,7 @@ func TestApplyLogMessageReportsReaderServingEnabled(t *testing.T) {
 			InstanceObservation: domain.InstanceObservation{Name: "pg-poc-2", Role: domain.RoleReader},
 			Healthy:             true,
 			ReadyReplicas:       2,
+			PodsReady:           true,
 		}},
 		Membership: domain.ServiceMembership{Reader: []string{"pg-poc-2"}},
 	}

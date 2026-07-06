@@ -34,7 +34,7 @@ func (r *PgBouncerAuroraReconciler) applyWriterFailoverFastPath(ctx context.Cont
 	if newWriter == "" || sameStringSet(resource.Status.LastAppliedMembership.Writer, []string{newWriter}) || len(resource.Status.LastAppliedMembership.Writer) == 0 {
 		return nil
 	}
-	if instanceDisabled(resource.Spec.PgBouncer, newWriter) {
+	if domain.InstanceDisabled(resource.Spec.PgBouncer, newWriter) {
 		return nil
 	}
 	// Planner already routes to this writer; nothing to accelerate.
@@ -53,6 +53,7 @@ func (r *PgBouncerAuroraReconciler) applyWriterFailoverFastPath(ctx context.Cont
 	for i := range plan.Instances {
 		if plan.Instances[i].Name == newWriter && plan.Instances[i].ReadyReplicas < readyCounts[newWriter] {
 			plan.Instances[i].ReadyReplicas = readyCounts[newWriter]
+			plan.Instances[i].PodsReady = domain.InstanceAllPodsReady(plan.Instances[i])
 		}
 	}
 	plan.Reasons = append(plan.Reasons, "writer failover fast path")
@@ -309,7 +310,7 @@ func (r *PgBouncerAuroraReconciler) patchMissingPreviousWriterTemplates(ctx cont
 		// Skip anyone still an active/desired writer, already handled elsewhere
 		// (active plan, detached retention), or disabled — only stranded former
 		// writers need this catch-up template flip.
-		if instanceName == "" || desiredWriters[instanceName] || activeRoles[instanceName] != "" || detached[instanceName] || instanceDisabled(resource.Spec.PgBouncer, instanceName) {
+		if instanceName == "" || desiredWriters[instanceName] || activeRoles[instanceName] != "" || detached[instanceName] || domain.InstanceDisabled(resource.Spec.PgBouncer, instanceName) {
 			continue
 		}
 		traffic := render.TrafficTrueValue

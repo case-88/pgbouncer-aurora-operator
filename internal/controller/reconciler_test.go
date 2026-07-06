@@ -92,8 +92,8 @@ func TestReconcileCreatesInstanceAndRoleResources(t *testing.T) {
 			{Name: "db-2", Endpoint: "db-2.example", Port: 5432, Role: domain.RoleReader, AvailabilityZone: "ap-northeast-2c"},
 		}}},
 		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{
-			"db-1": {Healthy: true, ReadyReplicas: 2},
-			"db-2": {Healthy: true, ReadyReplicas: 2},
+			"db-1": {Healthy: true, ReadyReplicas: 2, PodsReady: true},
+			"db-2": {Healthy: true, ReadyReplicas: 2, PodsReady: true},
 		}},
 	}
 
@@ -207,7 +207,7 @@ func TestReconcilePatchesTrafficLabelsBeforeRoleServiceSelector(t *testing.T) {
 			Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleWriter,
 		}}}},
 		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{
-			"db-1": {Healthy: true, ReadyReplicas: 1},
+			"db-1": {Healthy: true, ReadyReplicas: 1, PodsReady: true},
 		}},
 	}
 
@@ -242,7 +242,7 @@ func TestReconcileRecordsEventForIgnoredInstanceOverridePgBouncerKeys(t *testing
 			Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleWriter,
 		}}}},
 		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{
-			"db-1": {Healthy: true, ReadyReplicas: 1},
+			"db-1": {Healthy: true, ReadyReplicas: 1, PodsReady: true},
 		}},
 	}
 
@@ -331,8 +331,8 @@ func TestReconcileSkipsApplyWhenChecksNotDue(t *testing.T) {
 		{Name: "db-2", Endpoint: "db-2.example", Port: 5432, Role: domain.RoleReader, AvailabilityZone: "ap-northeast-2c"},
 	}}}
 	monitor := &countingMonitor{health: map[string]domain.HealthStatus{
-		"db-1": {Healthy: true, ReadyReplicas: 2},
-		"db-2": {Healthy: true, ReadyReplicas: 2},
+		"db-1": {Healthy: true, ReadyReplicas: 2, PodsReady: true},
+		"db-2": {Healthy: true, ReadyReplicas: 2, PodsReady: true},
 	}}
 	reconciler := &PgBouncerAuroraReconciler{Client: client, Scheme: scheme, Discovery: discovery, Monitor: monitor}
 
@@ -641,7 +641,7 @@ func TestReconcileRepairsPodMembershipWhenChecksNotDue(t *testing.T) {
 	discovery := &countingDiscovery{result: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{
 		Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleWriter, AvailabilityZone: "ap-northeast-2a",
 	}}}}
-	monitor := &countingMonitor{health: map[string]domain.HealthStatus{"db-1": {Healthy: true, ReadyReplicas: 1}}}
+	monitor := &countingMonitor{health: map[string]domain.HealthStatus{"db-1": {Healthy: true, ReadyReplicas: 1, PodsReady: true}}}
 	reconciler := &PgBouncerAuroraReconciler{Client: client, Scheme: scheme, Discovery: discovery, Monitor: monitor}
 
 	_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}})
@@ -1185,6 +1185,7 @@ func TestReconcileRunsMonitorWhenPodReadinessChangesBeforeInterval(t *testing.T)
 	monitor := &countingMonitor{health: map[string]domain.HealthStatus{"db-1": {
 		Healthy:       true,
 		ReadyReplicas: 2,
+		PodsReady:     true,
 		Reason:        "healthy",
 	}}}
 	client := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource, pod).Build()
@@ -1248,7 +1249,7 @@ func TestReconcileReportsReaderFallback(t *testing.T) {
 		Discovery: fakeDiscovery{result: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{
 			Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleWriter,
 		}}}},
-		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{"db-1": {Healthy: true, ReadyReplicas: 2}}},
+		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{"db-1": {Healthy: true, ReadyReplicas: 2, PodsReady: true}}},
 	}
 
 	_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}})
@@ -1510,7 +1511,7 @@ func TestReconcileExcludesConfirmedUnhealthyReaderByTrafficLabel(t *testing.T) {
 			{Name: "db-reader", Endpoint: "db-reader.example", Port: 5432, Role: domain.RoleReader},
 		}}},
 		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{
-			"db-writer": {Healthy: true, ReadyReplicas: 1},
+			"db-writer": {Healthy: true, ReadyReplicas: 1, PodsReady: true},
 			"db-reader": {Healthy: false, ReadyReplicas: 1, Reason: "direct db probe failed"},
 		}},
 	}
@@ -2242,7 +2243,7 @@ func TestReconcileUsesCachedDiscoveryBeforeFailureThreshold(t *testing.T) {
 		Client:    client,
 		Scheme:    scheme,
 		Discovery: fakeDiscovery{result: domain.DiscoveryResult{Trusted: false, Reason: "timeout"}},
-		Monitor:   fakeMonitor{health: map[string]domain.HealthStatus{"old-db": {Healthy: true, ReadyReplicas: 1}}},
+		Monitor:   fakeMonitor{health: map[string]domain.HealthStatus{"old-db": {Healthy: true, ReadyReplicas: 1, PodsReady: true}}},
 	}
 
 	_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}})
@@ -2550,7 +2551,7 @@ func TestReconcileThrottlesSameResourceWithinMinimumInterval(t *testing.T) {
 	discovery := &countingDiscovery{result: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{
 		Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleWriter, AvailabilityZone: "ap-northeast-2a",
 	}}}}
-	monitor := &countingMonitor{health: map[string]domain.HealthStatus{"db-1": {Healthy: true, ReadyReplicas: 1}}}
+	monitor := &countingMonitor{health: map[string]domain.HealthStatus{"db-1": {Healthy: true, ReadyReplicas: 1, PodsReady: true}}}
 	reconciler := &PgBouncerAuroraReconciler{
 		Client:               c,
 		Scheme:               scheme,
@@ -3112,8 +3113,8 @@ func TestReconcileKeepsActiveRDSDeletingReaderOutOfMembershipWithoutFreshMetadat
 			{Name: "db-reader", Endpoint: "db-reader.example", Port: 5432, Role: domain.RoleReader},
 		}}},
 		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{
-			"db-writer": {Healthy: true, ReadyReplicas: 1},
-			"db-reader": {Healthy: true, ReadyReplicas: 1},
+			"db-writer": {Healthy: true, ReadyReplicas: 1, PodsReady: true},
+			"db-reader": {Healthy: true, ReadyReplicas: 1, PodsReady: true},
 		}},
 	}
 
@@ -3245,7 +3246,7 @@ func TestReconcileExcludesDisabledInstanceOverride(t *testing.T) {
 		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
 		WithObjects(append([]client.Object{resource}, oldObjects...)...).
 		Build()
-	monitor := &recordingMonitor{health: map[string]domain.HealthStatus{"db-1": {Healthy: true, ReadyReplicas: 1}}}
+	monitor := &recordingMonitor{health: map[string]domain.HealthStatus{"db-1": {Healthy: true, ReadyReplicas: 1, PodsReady: true}}}
 	reconciler := &PgBouncerAuroraReconciler{
 		Client: client,
 		Scheme: scheme,
@@ -3811,11 +3812,13 @@ func TestReconcileClearsWriterReaderFallbackWithoutDeploymentRollout(t *testing.
 			Healthy:             true,
 			ReadyReplicas:       2,
 			Replicas:            2,
+			PodsReady:           true,
 		}, {
 			InstanceObservation: domain.InstanceObservation{Name: "db-old", Endpoint: "db-old.example", Port: 5432, Role: domain.RoleReader},
 			Healthy:             true,
 			ReadyReplicas:       2,
 			Replicas:            2,
+			PodsReady:           true,
 		}},
 		Membership: domain.ServiceMembership{
 			Writer: []string{"db-new"},
@@ -3824,12 +3827,12 @@ func TestReconcileClearsWriterReaderFallbackWithoutDeploymentRollout(t *testing.
 	}
 	newDeployment := render.InstanceDeployment(render.InstanceRenderInput{
 		Owner:    resource,
-		Instance: domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-new", Endpoint: "db-new.example", Port: 5432, Role: domain.RoleWriter}, Healthy: true, ReadyReplicas: 2, Replicas: 2},
+		Instance: domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-new", Endpoint: "db-new.example", Port: 5432, Role: domain.RoleWriter}, Healthy: true, ReadyReplicas: 2, Replicas: 2, PodsReady: true},
 		Traffic:  render.TrafficTrueValue,
 	})
 	oldDeployment := render.InstanceDeployment(render.InstanceRenderInput{
 		Owner:    resource,
-		Instance: domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-old", Endpoint: "db-old.example", Port: 5432, Role: domain.RoleReader}, Healthy: true, ReadyReplicas: 2, Replicas: 2},
+		Instance: domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-old", Endpoint: "db-old.example", Port: 5432, Role: domain.RoleReader}, Healthy: true, ReadyReplicas: 2, Replicas: 2, PodsReady: true},
 		Traffic:  render.TrafficTrueValue,
 	})
 
@@ -3957,7 +3960,7 @@ func TestReconcileCreatesNewReaderDeploymentWithTrafficFalseUntilHealthy(t *test
 			{Name: "db-reader", Endpoint: "db-reader.example", Port: 5432, Role: domain.RoleReader},
 		}}},
 		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{
-			"db-writer": {Healthy: true, ReadyReplicas: 1},
+			"db-writer": {Healthy: true, ReadyReplicas: 1, PodsReady: true},
 		}},
 	}
 

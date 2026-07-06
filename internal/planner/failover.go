@@ -84,7 +84,7 @@ func preserveWriterTransitionReaderMembership(resource *v1alpha1.PgBouncerAurora
 	reader := domain.StringSet(out.Membership.Reader)
 	changed := false
 	for _, name := range writerTransitionMissingReaders(resource, missingInstances, now) {
-		if name == "" || instanceDisabled(resource.Spec.PgBouncer, name) {
+		if name == "" || domain.InstanceDisabled(resource.Spec.PgBouncer, name) {
 			continue
 		}
 		if !reader[name] {

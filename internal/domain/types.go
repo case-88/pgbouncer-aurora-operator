@@ -41,6 +41,10 @@ type HealthStatus struct {
 	FailureKind   string
 	Reason        string
 	ReadyReplicas int32
+	// PodsReady reports whether every desired PgBouncer pod for the instance is
+	// Ready. Observed at the monitor boundary; not folded into Healthy, which
+	// stays probe-only.
+	PodsReady bool
 }
 
 // FailureKind* classify why a backend health check did not pass. They are set
@@ -73,6 +77,7 @@ type InstancePlan struct {
 	Reason               string
 	Replicas             int32
 	ReadyReplicas        int32
+	PodsReady            bool
 	ConsecutiveFailures  int32
 	ConsecutiveSuccesses int32
 }

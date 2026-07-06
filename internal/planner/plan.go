@@ -74,15 +74,16 @@ func Plan(input Input) Output {
 			InstanceObservation: observed,
 			Healthy:             false,
 			Reason:              "monitor unknown",
-			Replicas:            replicasFor(input.Resource.Spec.PgBouncer, observed.Name),
+			Replicas:            domain.DesiredReplicas(input.Resource.Spec.PgBouncer, observed.Name),
 		}
-		if instanceDisabled(input.Resource.Spec.PgBouncer, observed.Name) {
+		if domain.InstanceDisabled(input.Resource.Spec.PgBouncer, observed.Name) {
 			if observed.Role == domain.RoleReader {
 				discoveredReaderCount++
 				disabledDiscoveredReaderCount++
 			}
 			plan.Disabled = true
 			plan.Replicas = 0
+			plan.PodsReady = true
 			plan.Reason = "disabled by spec.pgbouncer.instanceOverrides"
 			out.Instances = append(out.Instances, plan)
 			continue
@@ -100,6 +101,7 @@ func Plan(input Input) Output {
 			plan.FailureKind = health.FailureKind
 			plan.Reason = health.Reason
 			plan.ReadyReplicas = health.ReadyReplicas
+			plan.PodsReady = health.PodsReady
 			if plan.Healthy && plan.Reason == "" {
 				plan.Reason = "healthy"
 			}
@@ -152,7 +154,7 @@ func instancePlansFromStatus(items []v1alpha1.InstanceStatus) []domain.InstanceP
 		if item.InstanceName == "" {
 			continue
 		}
-		out = append(out, domain.InstancePlan{
+		plan := domain.InstancePlan{
 			InstanceObservation: domain.InstanceObservation{
 				Name:             item.InstanceName,
 				Endpoint:         item.Endpoint,
@@ -169,32 +171,12 @@ func instancePlansFromStatus(items []v1alpha1.InstanceStatus) []domain.InstanceP
 			ReadyReplicas:        item.ReadyReplicas,
 			ConsecutiveFailures:  item.ConsecutiveFailures,
 			ConsecutiveSuccesses: item.ConsecutiveSuccesses,
-		})
+		}
+		plan.PodsReady = domain.InstanceAllPodsReady(plan)
+		out = append(out, plan)
 	}
 	sortInstancePlans(out)
 	return out
-}
-
-func replicasFor(spec v1alpha1.PgBouncerSpec, instanceName string) int32 {
-	replicas := int32(1)
-	if spec.Replicas != nil && *spec.Replicas > 0 {
-		replicas = *spec.Replicas
-	}
-	for _, override := range spec.InstanceOverrides {
-		if override.Name == instanceName && override.Replicas > 0 {
-			return override.Replicas
-		}
-	}
-	return replicas
-}
-
-func instanceDisabled(spec v1alpha1.PgBouncerSpec, instanceName string) bool {
-	for _, override := range spec.InstanceOverrides {
-		if override.Name == instanceName && override.Enabled != nil && !*override.Enabled {
-			return true
-		}
-	}
-	return false
 }
 
 func filterEnabledInstances(spec v1alpha1.PgBouncerSpec, values []string) []string {
@@ -203,7 +185,7 @@ func filterEnabledInstances(spec v1alpha1.PgBouncerSpec, values []string) []stri
 	}
 	out := make([]string, 0, len(values))
 	for _, value := range values {
-		if !instanceDisabled(spec, value) {
+		if !domain.InstanceDisabled(spec, value) {
 			out = append(out, value)
 		}
 	}

@@ -33,7 +33,7 @@ func preserveMissingReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Ou
 	previousReader := domain.StringSet(resource.Status.LastAppliedMembership.Reader)
 	currentReader := domain.StringSet(out.Membership.Reader)
 	for _, missing := range missingInstances {
-		if missing.InstanceName == "" || missing.Reason == v1alpha1.MissingInstanceReasonRDSDeleting || domain.MissingRemovalReady(resource, missing, now) || !previousReader[missing.InstanceName] || currentReader[missing.InstanceName] || instanceDisabled(resource.Spec.PgBouncer, missing.InstanceName) {
+		if missing.InstanceName == "" || missing.Reason == v1alpha1.MissingInstanceReasonRDSDeleting || domain.MissingRemovalReady(resource, missing, now) || !previousReader[missing.InstanceName] || currentReader[missing.InstanceName] || domain.InstanceDisabled(resource.Spec.PgBouncer, missing.InstanceName) {
 			continue
 		}
 		out.Membership.Reader = append(out.Membership.Reader, missing.InstanceName)

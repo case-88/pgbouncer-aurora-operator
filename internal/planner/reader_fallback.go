@@ -148,7 +148,7 @@ func applyReaderRecoveryFastPath(resource *v1alpha1.PgBouncerAurora, out *Output
 	changed := false
 	for i := range out.Instances {
 		instance := &out.Instances[i]
-		if instance.Disabled || instance.Role != domain.RoleReader || !instance.ProbeObserved || !instance.RawHealthy || !domain.InstanceAllPodsReady(*instance) {
+		if instance.Disabled || instance.Role != domain.RoleReader || !instance.ProbeObserved || !instance.RawHealthy || !instance.PodsReady {
 			continue
 		}
 		if forceNone[instance.Name] {

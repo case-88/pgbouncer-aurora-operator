@@ -44,7 +44,7 @@ func (m ProbeMonitor) Check(ctx context.Context, resource *v1alpha1.PgBouncerAur
 	for _, instance := range instances {
 		readyReplicas := int32(readyByInstance[instance.Name])
 		if readyByInstance[instance.Name] == 0 {
-			out[instance.Name] = domain.HealthStatus{Healthy: false, FailureKind: domain.FailureKindPodNotReady, Reason: "pod not ready", ReadyReplicas: readyReplicas}
+			out[instance.Name] = domain.HealthStatus{Healthy: false, FailureKind: domain.FailureKindPodNotReady, Reason: "pod not ready", ReadyReplicas: readyReplicas, PodsReady: false}
 			continue
 		}
 		readyInstances = append(readyInstances, instance)
@@ -75,6 +75,7 @@ func (m ProbeMonitor) Check(ctx context.Context, resource *v1alpha1.PgBouncerAur
 					return
 				}
 				status.ReadyReplicas = int32(readyByInstance[instance.Name])
+				status.PodsReady = status.ReadyReplicas >= domain.DesiredReplicas(resource.Spec.PgBouncer, instance.Name)
 				select {
 				case results <- probeResult{name: instance.Name, status: status}:
 				case <-jobCtx.Done():
@@ -128,21 +129,12 @@ func enabledInstances(resource *v1alpha1.PgBouncerAurora, instances []domain.Ins
 	}
 	out := make([]domain.InstanceObservation, 0, len(instances))
 	for _, instance := range instances {
-		if instanceDisabled(resource.Spec.PgBouncer, instance.Name) {
+		if domain.InstanceDisabled(resource.Spec.PgBouncer, instance.Name) {
 			continue
 		}
 		out = append(out, instance)
 	}
 	return out
-}
-
-func instanceDisabled(spec v1alpha1.PgBouncerSpec, instanceName string) bool {
-	for _, override := range spec.InstanceOverrides {
-		if override.Name == instanceName && override.Enabled != nil && !*override.Enabled {
-			return true
-		}
-	}
-	return false
 }
 
 type probeResult struct {

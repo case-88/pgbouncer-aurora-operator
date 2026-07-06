@@ -17,6 +17,7 @@ func applyCachedHealth(plan domain.InstancePlan, previous v1alpha1.InstanceStatu
 	plan.ConsecutiveFailures = previous.ConsecutiveFailures
 	plan.ConsecutiveSuccesses = previous.ConsecutiveSuccesses
 	plan.ReadyReplicas = previous.ReadyReplicas
+	plan.PodsReady = domain.InstanceAllPodsReady(plan)
 	return plan
 }
 
@@ -57,7 +58,7 @@ func applyMonitorThresholds(resource *v1alpha1.PgBouncerAurora, plan domain.Inst
 }
 
 func applyPodReadinessGate(plan domain.InstancePlan) domain.InstancePlan {
-	if !plan.RawHealthy || domain.InstanceAllPodsReady(plan) {
+	if !plan.RawHealthy || plan.PodsReady {
 		return plan
 	}
 	plan.Healthy = false
@@ -67,7 +68,7 @@ func applyPodReadinessGate(plan domain.InstancePlan) domain.InstancePlan {
 }
 
 func instanceTrafficRecovered(instance domain.InstancePlan) bool {
-	return !instance.Disabled && domain.InstanceAllPodsReady(instance) && (instance.Healthy || (instance.ProbeObserved && instance.RawHealthy))
+	return !instance.Disabled && instance.PodsReady && (instance.Healthy || (instance.ProbeObserved && instance.RawHealthy))
 }
 
 func readerTrafficEligible(instance domain.InstancePlan, forceNone map[string]bool, forceTrue map[string]bool) bool {

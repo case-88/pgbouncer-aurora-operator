@@ -157,7 +157,7 @@ func topologyObservations(statuses []v1alpha1.InstanceTopologyStatus) []domain.I
 func enabledDiscoveryInstances(resource *v1alpha1.PgBouncerAurora, instances []domain.InstanceObservation) []domain.InstanceObservation {
 	out := make([]domain.InstanceObservation, 0, len(instances))
 	for _, instance := range instances {
-		if resource != nil && instanceDisabled(resource.Spec.PgBouncer, instance.Name) {
+		if resource != nil && domain.InstanceDisabled(resource.Spec.PgBouncer, instance.Name) {
 			continue
 		}
 		out = append(out, instance)

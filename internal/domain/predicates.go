@@ -131,3 +131,30 @@ func MissingInstanceReason(items []v1alpha1.MissingInstanceStatus, instanceName 
 	}
 	return ""
 }
+
+// InstanceDisabled reports whether the operator user disabled this instance
+// via spec.pgbouncer.instanceOverrides.
+func InstanceDisabled(spec v1alpha1.PgBouncerSpec, instanceName string) bool {
+	for _, override := range spec.InstanceOverrides {
+		if override.Name == instanceName && override.Enabled != nil && !*override.Enabled {
+			return true
+		}
+	}
+	return false
+}
+
+// DesiredReplicas resolves the desired PgBouncer replica count for an
+// instance: per-instance override first, then spec.pgbouncer.replicas,
+// defaulting to 1.
+func DesiredReplicas(spec v1alpha1.PgBouncerSpec, instanceName string) int32 {
+	replicas := int32(1)
+	if spec.Replicas != nil && *spec.Replicas > 0 {
+		replicas = *spec.Replicas
+	}
+	for _, override := range spec.InstanceOverrides {
+		if override.Name == instanceName && override.Replicas > 0 {
+			return override.Replicas
+		}
+	}
+	return replicas
+}

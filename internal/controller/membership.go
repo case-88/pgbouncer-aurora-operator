@@ -317,7 +317,7 @@ func trafficIntentSet(plan planner.Output) map[string]string {
 		case v1alpha1.RoleReader:
 			// Reader serves only when actually healthy and Ready (or force-true after
 			// clearing recoveryThreshold); otherwise it is held out of traffic.
-			if forceTrue[instance.Name] || (instance.Healthy && domain.InstanceAllPodsReady(instance)) {
+			if forceTrue[instance.Name] || (instance.Healthy && instance.PodsReady) {
 				out[instance.Name] = render.TrafficTrueValue
 			} else {
 				out[instance.Name] = render.TrafficFalseValue
@@ -354,15 +354,6 @@ func activePlanInstances(instances []domain.InstancePlan) []domain.InstancePlan 
 // reconcile that crosses the threshold.
 func trafficDetachedInstancesAt(resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) map[string]bool {
 	return instanceLifecycleStateFor(resource, plan, missingInstances, now).TrafficDetached
-}
-
-func instanceDisabled(spec v1alpha1.PgBouncerSpec, instanceName string) bool {
-	for _, override := range spec.InstanceOverrides {
-		if override.Name == instanceName && override.Enabled != nil && !*override.Enabled {
-			return true
-		}
-	}
-	return false
 }
 
 func setBoolLabel(labels map[string]string, key string, value bool) {

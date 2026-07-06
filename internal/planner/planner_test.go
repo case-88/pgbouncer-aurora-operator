@@ -694,8 +694,8 @@ func TestPlanFailoverWindowPinsActiveReaderFallback(t *testing.T) {
 			{Name: "db-old", Role: domain.RoleReader},
 		},
 		Health: map[string]domain.HealthStatus{
-			"db-new": {Healthy: true, ReadyReplicas: 1, Reason: "healthy"},
-			"db-old": {Healthy: true, ReadyReplicas: 1, Reason: "healthy"},
+			"db-new": {Healthy: true, ReadyReplicas: 1, Reason: "healthy", PodsReady: true},
+			"db-old": {Healthy: true, ReadyReplicas: 1, Reason: "healthy", PodsReady: true},
 		},
 		Now: now,
 	})
@@ -1085,8 +1085,8 @@ func TestPlanAllowsRecoveredOldWriterReaderTrafficDuringFailoverWindow(t *testin
 			{Name: "db-old", Role: domain.RoleReader},
 		},
 		Health: map[string]domain.HealthStatus{
-			"db-new": {Healthy: true, ReadyReplicas: 1, Reason: "healthy"},
-			"db-old": {Healthy: true, ReadyReplicas: 1, Reason: "healthy"},
+			"db-new": {Healthy: true, ReadyReplicas: 1, Reason: "healthy", PodsReady: true},
+			"db-old": {Healthy: true, ReadyReplicas: 1, Reason: "healthy", PodsReady: true},
 		},
 		Now: now,
 	})
@@ -1598,7 +1598,7 @@ func TestPlanWaitsForRecoveryThreshold(t *testing.T) {
 		Resource:         resource,
 		DiscoveryTrusted: true,
 		Discovered:       []domain.InstanceObservation{{Name: "db-1", Role: domain.RoleWriter}},
-		Health:           map[string]domain.HealthStatus{"db-1": {Healthy: true, Reason: "healthy", ReadyReplicas: 1}},
+		Health:           map[string]domain.HealthStatus{"db-1": {Healthy: true, Reason: "healthy", ReadyReplicas: 1, PodsReady: true}},
 	})
 
 	if out.Instances[0].Healthy || out.Instances[0].ConsecutiveSuccesses != 1 {
@@ -1628,7 +1628,7 @@ func TestPlanReaderRecoveryFastPathDuringFallback(t *testing.T) {
 		},
 		Health: map[string]domain.HealthStatus{
 			"db-new": {Healthy: true},
-			"db-old": {Healthy: true, Reason: "healthy", ReadyReplicas: 1},
+			"db-old": {Healthy: true, Reason: "healthy", ReadyReplicas: 1, PodsReady: true},
 		},
 	})
 
@@ -1658,7 +1658,7 @@ func TestPlanDisabledReaderSuppressesConfirmedFallbackAndFastPath(t *testing.T) 
 		},
 		Health: map[string]domain.HealthStatus{
 			"db-new": {Healthy: true},
-			"db-old": {Healthy: true, ReadyReplicas: 1},
+			"db-old": {Healthy: true, ReadyReplicas: 1, PodsReady: true},
 		},
 	})
 

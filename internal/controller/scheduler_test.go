@@ -450,7 +450,7 @@ func TestSchedulerMonitorJobUpdatesHealthAndEnqueuesReconcile(t *testing.T) {
 	events := make(chan event.GenericEvent, 4)
 	scheduler := Scheduler{
 		Client:  c,
-		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{"db-1": {Healthy: true, Reason: "healthy", ReadyReplicas: 2}}},
+		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{"db-1": {Healthy: true, Reason: "healthy", ReadyReplicas: 2, PodsReady: true}}},
 		Events:  events,
 	}
 
@@ -491,7 +491,7 @@ func TestSchedulerMonitorJobSkipsTrafficNoneInstances(t *testing.T) {
 	}}
 	resource.Status.Conditions = []metav1.Condition{{Type: "DiscoveryTrusted", Status: metav1.ConditionTrue, Reason: "DiscoveryTrusted"}}
 	monitor := &recordingMonitor{health: map[string]domain.HealthStatus{
-		"db-writer": {Healthy: true, Reason: "healthy", ReadyReplicas: 1},
+		"db-writer": {Healthy: true, Reason: "healthy", ReadyReplicas: 1, PodsReady: true},
 	}}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource).Build()
 	scheduler := Scheduler{Client: c, Monitor: monitor}
