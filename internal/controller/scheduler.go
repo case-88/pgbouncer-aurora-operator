@@ -192,7 +192,7 @@ func (s *Scheduler) activateFailoverWindow(key types.NamespacedName, expiresAt *
 		s.Log.V(1).Info("failover window deadline updated",
 			"namespace", key.Namespace,
 			"cr", key.Name,
-			"expiresAt", expiresAt.Time.Format(time.RFC3339Nano),
+			"expiresAt", expiresAt.Format(time.RFC3339Nano),
 		)
 	}
 }
