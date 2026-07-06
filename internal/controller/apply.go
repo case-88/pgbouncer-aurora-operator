@@ -5,10 +5,13 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"time"
 
+	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
@@ -365,4 +368,92 @@ func servicePortKey(port corev1.ServicePort) string {
 		return "name:" + port.Name
 	}
 	return fmt.Sprintf("%s:%d", port.Protocol, port.Port)
+}
+
+// applyPlan executes one apply pass. The ordering rules live here and nowhere
+// else:
+//  1. re-verify claim ownership right before mutating,
+//  2. when entering reader fallback, switch the Reader Service selector to
+//     member-any first so it never briefly matches nothing,
+//  3. patch live Pod labels so Service membership converges immediately,
+//  4. reconcile Deployment templates to make the change durable,
+//  5. stage missing previous writers and detach retained instances,
+//  6. clean up removed instance resources,
+//  7. apply role Services last.
+//
+// It returns the missing-instance set, updated if cleanup removed entries.
+func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, obs observation, eventReport topologyEventLog, applyReason string, now metav1.Time, log logr.Logger) ([]v1alpha1.MissingInstanceStatus, error) {
+	missingInstances := obs.missing
+	// Re-verify ownership right before mutating: the claim may have moved to
+	// another operator since the pass began, and only the owner may write.
+	if err := r.ensureClaimOwner(ctx, resource, metav1.Now(), log); err != nil {
+		return missingInstances, err
+	}
+	// Breadcrumb before the mutating apply so a mid-apply failure still shows
+	// what was being attempted. V(1) keeps it out of normal production output;
+	// the "apply completed" / event line below is the one logged on success.
+	if eventReport.Event != "" {
+		log.V(1).Info("applying " + topologyEventMessage(eventReport))
+	}
+	applyStarted := time.Now()
+	applyMissingInstances := cloneMissingInstances(missingInstances)
+	// When entering reader fallback, switch the Reader Service selector to
+	// member-any before changing Pod membership labels. Otherwise the normal
+	// member-reader selector can briefly match nothing between the live label
+	// patch and the later Service apply.
+	if shouldApplyRoleServicesBeforeWorkloads(plan) {
+		if err := r.applyReaderRoleService(ctx, resource, plan); err != nil {
+			log.Error(err, "apply reader role service failed")
+			return missingInstances, err
+		}
+	}
+	// Patch live Pod labels first so Service membership converges immediately,
+	// then reconcile the Deployment templates. The live patch is the fast,
+	// rollout-free path; the template apply below is what makes the change
+	// durable across pod restarts.
+	if err := r.patchPodMembership(ctx, resource, plan, applyMissingInstances, now); err != nil {
+		log.Error(err, "patch pod membership failed")
+		return missingInstances, err
+	}
+	if err := r.applyDesiredWorkloads(ctx, resource, plan); err != nil {
+		log.Error(err, "apply desired failed")
+		return missingInstances, err
+	}
+	if err := r.patchMissingPreviousWriterTemplates(ctx, resource, plan, applyMissingInstances, now); err != nil {
+		log.Error(err, "patch missing previous writer templates failed")
+		return missingInstances, err
+	}
+	if err := r.detachRetainedInstanceTemplates(ctx, resource, plan, applyMissingInstances, now); err != nil {
+		log.Error(err, "detach retained instance templates failed")
+		return missingInstances, err
+	}
+	updatedMissing, err := r.cleanupRemovedInstanceResources(ctx, resource, obs.discovery, plan, obs.discoveryRan, missingInstances, now)
+	if err != nil {
+		log.Error(err, "cleanup removed instance resources failed")
+		return missingInstances, err
+	}
+	missingInstances = updatedMissing
+	if err := r.ensureClaimOwnerMidApply(ctx, resource, applyStarted, log); err != nil {
+		return missingInstances, err
+	}
+	if err := r.applyRoleServices(ctx, resource, plan); err != nil {
+		log.Error(err, "apply role services failed")
+		return missingInstances, err
+	}
+	// One apply line. cause is the raw apply reason from shouldApplyPlan.
+	// The message states the operator-facing event; fields include the
+	// target membership so routine label/template syncs are still readable.
+	applyFields := []any{"duration", time.Since(applyStarted).String()}
+	applyFields = append(applyFields, membershipTransitionFields(
+		resource.Status.LastAppliedMembership.Writer, plan.Membership.Writer,
+		resource.Status.LastAppliedMembership.Reader, plan.Membership.Reader)...)
+	applyFields = append(applyFields, applyTargetFields(plan)...)
+	applyFields = append(applyFields, trafficDetachFields(resource, plan, applyMissingInstances, now)...)
+	if eventReport.Event != "" {
+		applyFields = append(applyFields, "cause", applyReason)
+		log.Info(topologyEventMessageForPlan(eventReport, plan, applyMissingInstances), applyFields...)
+	} else {
+		log.Info(applyLogMessageForPlan(resource, plan, applyReason), applyFields...)
+	}
+	return missingInstances, nil
 }

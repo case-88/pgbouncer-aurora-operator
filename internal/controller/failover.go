@@ -412,3 +412,49 @@ func roleTemplateLabelsExact(deploymentLabels map[string]string, templateLabels 
 		boolMembershipLabelExact(templateLabels, render.LabelAny, role != "") &&
 		trafficLabelExact(templateLabels, traffic)
 }
+
+// planFromObservation feeds one observation snapshot into the planner.
+func (r *PgBouncerAuroraReconciler) planFromObservation(resource *v1alpha1.PgBouncerAurora, obs observation, now metav1.Time) planner.Output {
+	return planner.Plan(planner.Input{
+		Resource:         resource,
+		DiscoveryTrusted: obs.discovery.Trusted,
+		Discovered:       obs.discovery.Instances,
+		Health:           obs.health,
+		CachedHealth:     obs.cachedHealth,
+		MissingInstances: obs.missing,
+		RDSMetadataFresh: obs.discovery.RDSMetadataFresh,
+		RDSMetadata:      obs.discovery.RDSMetadata,
+		Now:              now,
+	})
+}
+
+// planWithFailoverWindow computes the plan against a working copy of the
+// resource whose failover window has been (re)computed. The window and the
+// plan feed each other: a bare writer change can open the window before
+// planning, and the plan (including the fast-path writer) can reveal a
+// failover the seed pass missed — in that case the window is recomputed and
+// the plan runs once more so old/new-writer protection lands in the same
+// apply. Returns the effective resource copy the rest of the pass must use.
+func (r *PgBouncerAuroraReconciler) planWithFailoverWindow(ctx context.Context, resource *v1alpha1.PgBouncerAurora, obs observation, now metav1.Time) (*v1alpha1.PgBouncerAurora, planner.Output, error) {
+	effectiveResource := resource.DeepCopy()
+	// Seed the window from discovery/missing state before planning. A plan-less
+	// pass here catches windows we can open from a bare writer change; the plan
+	// itself may reveal more (fast-path new writer), handled by the recompute below.
+	effectiveResource.Status.FailoverWindow = effectiveFailoverWindowStatus(effectiveResource.Status.FailoverWindow, effectiveResource, obs.discovery, planner.Output{}, obs.missing, now)
+	plan := r.planFromObservation(effectiveResource, obs, now)
+	// Promote a confirmed new writer into the plan immediately instead of waiting
+	// for the planner's normal health gating, so writer traffic follows a failover
+	// within the same tick once the new writer's pod is Ready.
+	if err := r.applyWriterFailoverFastPath(ctx, effectiveResource, obs.discovery, &plan); err != nil {
+		return nil, planner.Output{}, err
+	}
+	finalWindow := effectiveFailoverWindowStatus(effectiveResource.Status.FailoverWindow, effectiveResource, obs.discovery, plan, obs.missing, now)
+	if hashObject(finalWindow) != hashObject(effectiveResource.Status.FailoverWindow) {
+		effectiveResource.Status.FailoverWindow = finalWindow
+		plan = r.planFromObservation(effectiveResource, obs, now)
+		if err := r.applyWriterFailoverFastPath(ctx, effectiveResource, obs.discovery, &plan); err != nil {
+			return nil, planner.Output{}, err
+		}
+	}
+	return effectiveResource, plan, nil
+}

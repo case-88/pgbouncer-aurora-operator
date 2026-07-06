@@ -26,7 +26,6 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/planner"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 )
 
@@ -147,145 +146,27 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, fmt.Errorf("discovery is required")
 	}
 
-	discoveryRan := false
-	discoveryFailed := false
-	discovery := cachedDiscovery(resource)
-	discovery, discoveryRan, discoveryFailed, err = r.discoveryFor(ctx, resource, now)
-	if err != nil {
-		log.Error(err, "discovery errored")
-		return ctrl.Result{}, err
-	}
-	log.V(1).Info("discovery evaluated",
-		"ran", discoveryRan,
-		"trusted", discovery.Trusted,
-		"failed", discoveryFailed,
-		"reason", truncateLogValue(discovery.Reason),
-		"instances", len(discovery.Instances),
-		"writer", countDiscoveredRole(discovery.Instances, domain.RoleWriter),
-		"reader", countDiscoveredRole(discovery.Instances, domain.RoleReader),
-	)
-	// Log a discovery failure only on the transition into untrusted, not on every
-	// tick we stay untrusted, so a persistent outage does not spam Error lines.
-	if discoveryFailed || (!discovery.Trusted && !conditionStatusIs(resource.Status.Conditions, "DiscoveryTrusted", metav1.ConditionFalse)) {
-		logDiscoveryFailure(log, resource, discovery, discoveryFailed)
-	}
-	// Only a fresh, trusted run that actually changed topology triggers the
-	// event log and an early RDS-metadata refresh (the Reader Add / Failover /
-	// Blue-Green cases where fresh AZ/DBI/ARN is worth fetching sooner).
-	if discoveryRan && discovery.Trusted && topologyChanged(discovery.Instances, resource.Status.LastKnownTopology.Instances) {
-		diff := topologyDiffForLog(discovery.Instances, resource.Status.LastKnownTopology.Instances)
-		writer := countDiscoveredRole(discovery.Instances, domain.RoleWriter)
-		reader := countDiscoveredRole(discovery.Instances, domain.RoleReader)
-		log.Info(topologyChangeMessage(diff, writer, reader),
-			"instances", len(discovery.Instances),
-			"writer", writer,
-			"reader", reader,
-		)
-		requestRDSMetadataRefresh(r.RDSMetadataRequests, resource, discovery, resource.Status.LastKnownTopology.Instances, log)
-	}
-	health := healthFromStatus(resource.Status.Instances)
-	monitorRan := false
-	cachedHealth := true
-	monitorErr := ""
-	// In schedule-driven mode a separate monitor job owns health probing and
-	// records it into status; the reconciler just consumes cached health here.
-	// Only in the non-scheduled mode does the reconcile run probes inline.
-	if r.ScheduleEvents == nil {
-		health, monitorRan, cachedHealth, monitorErr, err = r.healthFor(ctx, resource, discovery, discoveryRan, now)
-		if err != nil {
-			log.Error(err, "monitor errored")
-			return ctrl.Result{}, err
-		}
-	}
-	rawHealthy := countHealthy(health)
-	rawUnhealthy := countUnhealthy(health)
-	log.V(1).Info("monitor evaluated",
-		"ran", monitorRan,
-		"cached", cachedHealth,
-		"reason", truncateLogValue(monitorErr),
-		"probedHealthy", rawHealthy,
-		"probedUnhealthy", rawUnhealthy,
-		"instances", len(health),
-	)
-	if monitorErr != "" {
-		// Falls back to cached health and self-heals next tick; a trace, not an Error.
-		log.V(1).Info("monitor probe failed; using cached health",
-			"probedHealthy", rawHealthy,
-			"probedUnhealthy", rawUnhealthy,
-			"instances", len(health),
-			"reason", truncateLogValue(monitorErr),
-		)
-	} else if rawUnhealthy > 0 && !monitorRan {
-		log.V(1).Info("cached monitor status has unhealthy backends",
-			"ran", monitorRan,
-			"cached", cachedHealth,
-			"probedHealthy", rawHealthy,
-			"probedUnhealthy", rawUnhealthy,
-			"instances", len(health),
-		)
-	}
-	// Missing-instance debounce state only advances on a fresh trusted discovery;
-	// a cached tick carries the last computed set forward unchanged.
-	missingInstances := cloneMissingInstances(resource.Status.MissingInstances)
-	if discoveryRan {
-		missingInstances = missingInstancesFor(resource, discovery, discoveryRan, now)
-	}
-
-	// Work on a copy: the failover window is recomputed and re-planned against it
-	// without mutating the object we re-read, so status is projected once at the end.
-	effectiveResource := resource.DeepCopy()
-	// Seed the window from discovery/missing state before planning. A plan-less
-	// pass here catches windows we can open from a bare writer change; the plan
-	// itself may reveal more (fast-path new writer), handled by the recompute below.
-	effectiveResource.Status.FailoverWindow = effectiveFailoverWindowStatus(effectiveResource.Status.FailoverWindow, effectiveResource, discovery, planner.Output{}, missingInstances, now)
-	plan := planner.Plan(planner.Input{
-		Resource:         effectiveResource,
-		DiscoveryTrusted: discovery.Trusted,
-		Discovered:       discovery.Instances,
-		Health:           health,
-		CachedHealth:     cachedHealth,
-		MissingInstances: missingInstances,
-		RDSMetadataFresh: discovery.RDSMetadataFresh,
-		RDSMetadata:      discovery.RDSMetadata,
-		Now:              now,
-	})
-	// Promote a confirmed new writer into the plan immediately instead of waiting
-	// for the planner's normal health gating, so writer traffic follows a failover
-	// within the same tick once the new writer's pod is Ready.
-	if err := r.applyWriterFailoverFastPath(ctx, effectiveResource, discovery, &plan); err != nil {
-		return ctrl.Result{}, err
-	}
-	// The plan (incl. the fast-path writer) can reveal a failover the seed pass
-	// missed. If recomputing the window changes it, re-plan once against the
-	// updated window so old/new-writer protection is reflected in this same apply.
-	finalWindow := effectiveFailoverWindowStatus(effectiveResource.Status.FailoverWindow, effectiveResource, discovery, plan, missingInstances, now)
-	if hashObject(finalWindow) != hashObject(effectiveResource.Status.FailoverWindow) {
-		effectiveResource.Status.FailoverWindow = finalWindow
-		plan = planner.Plan(planner.Input{
-			Resource:         effectiveResource,
-			DiscoveryTrusted: discovery.Trusted,
-			Discovered:       discovery.Instances,
-			Health:           health,
-			CachedHealth:     cachedHealth,
-			MissingInstances: missingInstances,
-			RDSMetadataFresh: discovery.RDSMetadataFresh,
-			RDSMetadata:      discovery.RDSMetadata,
-			Now:              now,
-		})
-		if err := r.applyWriterFailoverFastPath(ctx, effectiveResource, discovery, &plan); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
-	resource = effectiveResource
-	if monitorRan && monitorErr == "" {
-		logMonitorHealthEvents(log, rawHealthy, rawUnhealthy, plan.Instances, healthDiffForLog(resource.Status.Instances, plan.Instances))
-	}
-
-	shouldApply, applyReason, err := r.shouldApplyPlan(ctx, resource, plan, missingInstances, discoveryRan, monitorRan, now)
+	obs, err := r.observe(ctx, resource, now, log)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	eventReport := topologyEventReport(resource, plan)
+
+	// Plan against a working copy whose failover window has been recomputed; the
+	// copy becomes the effective resource for the rest of the pass so status is
+	// projected once at the end.
+	resource, plan, err := r.planWithFailoverWindow(ctx, resource, obs, now)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if obs.monitorRan && obs.monitorErr == "" {
+		logMonitorHealthEvents(log, countHealthy(obs.health), countUnhealthy(obs.health), plan.Instances, healthDiffForLog(resource.Status.Instances, plan.Instances))
+	}
+
+	missingInstances := obs.missing
+	shouldApply, applyReason, err := r.shouldApplyPlan(ctx, resource, plan, missingInstances, obs.discoveryRan, obs.monitorRan, now)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	// "plan evaluated" is a function-completion trace; the operator-facing story
 	// is carried by the topology event and "apply completed" lines below.
 	log.V(1).Info("plan evaluated",
@@ -306,82 +187,12 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		)
 	}
 	if shouldApply {
-		// Re-verify ownership right before mutating: the claim may have moved to
-		// another operator since the pass began, and only the owner may write.
-		if err := r.ensureClaimOwner(ctx, resource, metav1.Now(), log); err != nil {
-			if IsNotClaimOwner(err) {
-				return ctrl.Result{}, nil
-			}
-			return ctrl.Result{}, err
-		}
-		// Breadcrumb before the mutating apply so a mid-apply failure still shows
-		// what was being attempted. V(1) keeps it out of normal production output;
-		// the "apply completed" / event line below is the one logged on success.
-		if eventReport.Event != "" {
-			log.V(1).Info("applying " + topologyEventMessage(eventReport))
-		}
-		applyStarted := time.Now()
-		applyMissingInstances := cloneMissingInstances(missingInstances)
-		// When entering reader fallback, switch the Reader Service selector to
-		// member-any before changing Pod membership labels. Otherwise the normal
-		// member-reader selector can briefly match nothing between the live label
-		// patch and the later Service apply.
-		if shouldApplyRoleServicesBeforeWorkloads(plan) {
-			if err := r.applyReaderRoleService(ctx, resource, plan); err != nil {
-				log.Error(err, "apply reader role service failed")
-				return ctrl.Result{}, err
-			}
-		}
-		// Patch live Pod labels first so Service membership converges immediately,
-		// then reconcile the Deployment templates. The live patch is the fast,
-		// rollout-free path; the template apply below is what makes the change
-		// durable across pod restarts.
-		if err := r.patchPodMembership(ctx, resource, plan, applyMissingInstances, now); err != nil {
-			log.Error(err, "patch pod membership failed")
-			return ctrl.Result{}, err
-		}
-		if err := r.applyDesiredWorkloads(ctx, resource, plan); err != nil {
-			log.Error(err, "apply desired failed")
-			return ctrl.Result{}, err
-		}
-		if err := r.patchMissingPreviousWriterTemplates(ctx, resource, plan, applyMissingInstances, now); err != nil {
-			log.Error(err, "patch missing previous writer templates failed")
-			return ctrl.Result{}, err
-		}
-		if err := r.detachRetainedInstanceTemplates(ctx, resource, plan, applyMissingInstances, now); err != nil {
-			log.Error(err, "detach retained instance templates failed")
-			return ctrl.Result{}, err
-		}
-		var err error
-		missingInstances, err = r.cleanupRemovedInstanceResources(ctx, resource, discovery, plan, discoveryRan, missingInstances, now)
+		missingInstances, err = r.applyPlan(ctx, resource, plan, obs, topologyEventReport(resource, plan), applyReason, now, log)
 		if err != nil {
-			log.Error(err, "cleanup removed instance resources failed")
-			return ctrl.Result{}, err
-		}
-		if err := r.ensureClaimOwnerMidApply(ctx, resource, applyStarted, log); err != nil {
 			if IsNotClaimOwner(err) {
 				return ctrl.Result{}, nil
 			}
 			return ctrl.Result{}, err
-		}
-		if err := r.applyRoleServices(ctx, resource, plan); err != nil {
-			log.Error(err, "apply role services failed")
-			return ctrl.Result{}, err
-		}
-		// One apply line. cause is the raw apply reason from shouldApplyPlan.
-		// The message states the operator-facing event; fields include the
-		// target membership so routine label/template syncs are still readable.
-		applyFields := []any{"duration", time.Since(applyStarted).String()}
-		applyFields = append(applyFields, membershipTransitionFields(
-			resource.Status.LastAppliedMembership.Writer, plan.Membership.Writer,
-			resource.Status.LastAppliedMembership.Reader, plan.Membership.Reader)...)
-		applyFields = append(applyFields, applyTargetFields(plan)...)
-		applyFields = append(applyFields, trafficDetachFields(resource, plan, applyMissingInstances, now)...)
-		if eventReport.Event != "" {
-			applyFields = append(applyFields, "cause", applyReason)
-			log.Info(topologyEventMessageForPlan(eventReport, plan, applyMissingInstances), applyFields...)
-		} else {
-			log.Info(applyLogMessageForPlan(resource, plan, applyReason), applyFields...)
 		}
 	}
 	if err := r.ensureClaimOwner(ctx, resource, metav1.Now(), log); err != nil {
@@ -390,7 +201,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 		return ctrl.Result{}, err
 	}
-	if err := r.updateStatus(ctx, resource, discovery, plan, missingInstances, discoveryRan, discoveryFailed, monitorRan, monitorErr, now); err != nil {
+	if err := r.updateStatus(ctx, resource, obs.discovery, plan, missingInstances, obs.discoveryRan, obs.discoveryFailed, obs.monitorRan, obs.monitorErr, now); err != nil {
 		log.Error(err, "status update failed")
 		return ctrl.Result{}, err
 	}
