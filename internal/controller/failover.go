@@ -458,10 +458,3 @@ func (r *PgBouncerAuroraReconciler) planWithFailoverWindow(ctx context.Context, 
 	}
 	return effectiveResource, plan, nil
 }
-
-func defaultInt32Value(value int32, fallback int32) int32 {
-	if value > 0 {
-		return value
-	}
-	return fallback
-}

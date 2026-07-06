@@ -56,15 +56,6 @@ func InstanceAllPodsReady(instance InstancePlan) bool {
 	return instance.Replicas <= 0 || instance.ReadyReplicas >= instance.Replicas
 }
 
-// StringSet builds a membership set from a string slice.
-func StringSet(values []string) map[string]bool {
-	out := make(map[string]bool, len(values))
-	for _, value := range values {
-		out[value] = true
-	}
-	return out
-}
-
 // FailoverWindowActive reports whether the CR status carries a failover window
 // that has not expired yet. A zero now is treated as inactive.
 func FailoverWindowActive(resource *v1alpha1.PgBouncerAurora, now metav1.Time) bool {
@@ -179,36 +170,6 @@ func RemovedInstanceReadyForDelete(resource *v1alpha1.PgBouncerAurora, missing v
 	return MissingRemovalReady(resource, missing, now) && MissingRetentionExpired(resource, missing, now)
 }
 
-// CloneMissingInstances deep-copies a missing-instance list, including the
-// time pointers, so callers can mutate their copy without corrupting status.
-func CloneMissingInstances(in []v1alpha1.MissingInstanceStatus) []v1alpha1.MissingInstanceStatus {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([]v1alpha1.MissingInstanceStatus, len(in))
-	copy(out, in)
-	for i := range out {
-		out[i].FirstMissingTime = CloneTimePtr(in[i].FirstMissingTime)
-		out[i].LastMissingTime = CloneTimePtr(in[i].LastMissingTime)
-	}
-	return out
-}
-
-// CloneTime copies a time value into a fresh pointer.
-func CloneTime(value metav1.Time) *metav1.Time {
-	out := value
-	return &out
-}
-
-// CloneTimePtr copies an optional time pointer.
-func CloneTimePtr(value *metav1.Time) *metav1.Time {
-	if value == nil {
-		return nil
-	}
-	out := *value
-	return &out
-}
-
 // SingleTopologyWriter returns the writer name only when the recorded
 // topology carries exactly one writer, mirroring SingleDiscoveredWriter for
 // status snapshots.
@@ -224,14 +185,4 @@ func SingleTopologyWriter(instances []v1alpha1.InstanceTopologyStatus) string {
 		writer = instance.InstanceName
 	}
 	return writer
-}
-
-// CloneStrings copies a string slice; nil stays nil.
-func CloneStrings(in []string) []string {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([]string, len(in))
-	copy(out, in)
-	return out
 }

@@ -667,33 +667,3 @@ func noneIfEmpty(s string) string {
 	}
 	return s
 }
-
-func truncateLogValue(value string) string {
-	const max = 300
-	if len(value) <= max {
-		return value
-	}
-	return value[:max] + "..."
-}
-
-func singleString(values []string) string {
-	if len(values) == 1 {
-		return values[0]
-	}
-	if len(values) == 0 {
-		return ""
-	}
-	return strings.Join(values, ",")
-}
-
-func stringSetDiff(left []string, right []string) []string {
-	rightSet := domain.StringSet(right)
-	out := make([]string, 0)
-	for _, value := range left {
-		if _, ok := rightSet[value]; !ok {
-			out = append(out, value)
-		}
-	}
-	sort.Strings(out)
-	return out
-}

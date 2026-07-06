@@ -212,13 +212,3 @@ func topologyStatus(instances []domain.InstanceObservation) []v1alpha1.InstanceT
 	}
 	return out
 }
-
-func countDiscoveredRole(instances []domain.InstanceObservation, role domain.Role) int {
-	count := 0
-	for _, instance := range instances {
-		if instance.Role == role {
-			count++
-		}
-	}
-	return count
-}
