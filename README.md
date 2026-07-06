@@ -340,37 +340,10 @@ helm upgrade --install example-pg ${HELM_CHART_REPO}/pgbouncer-aurora \
   --set pgbouncer.image=<your-registry>/pgbouncer:1.25.2
 ```
 
-ExternalSecret mode is also supported. In that case the chart renders
-`ExternalSecret` resources and does not require pre-created Kubernetes Secrets:
-
-```bash
-helm upgrade --install example-pg ${HELM_CHART_REPO}/pgbouncer-aurora \
-  --version ${HELM_CHART_VERSION} --namespace ${NAMESPACE} \
-  --set skipCRDCheck=true \
-  --set discovery.clusterName=example-pg \
-  --set discovery.domainName=xxxx.ap-northeast-2.rds.amazonaws.com \
-  --set pgbouncer.image=<your-registry>/pgbouncer:1.25.2 \
-  --set operatorAuth.existingSecretName= \
-  --set operatorAuth.name=pgbouncer-operator-db-auth \
-  --set operatorAuth.externalSecret.enabled=true \
-  --set operatorAuth.externalSecret.apiVersion=external-secrets.io/v1 \
-  --set operatorAuth.externalSecret.secretStoreRef.kind=ClusterSecretStore \
-  --set operatorAuth.externalSecret.secretStoreRef.name=aws-cluster-secret-store \
-  --set operatorAuth.externalSecret.remoteRefs.username.key=dev-eks/db/pgba \
-  --set operatorAuth.externalSecret.remoteRefs.username.property=username \
-  --set operatorAuth.externalSecret.remoteRefs.password.key=dev-eks/db/pgba \
-  --set operatorAuth.externalSecret.remoteRefs.password.property=password \
-  --set userlist.existingSecretName= \
-  --set userlist.name=pgbouncer-userlist \
-  --set userlist.externalSecret.enabled=true \
-  --set userlist.externalSecret.apiVersion=external-secrets.io/v1 \
-  --set userlist.externalSecret.secretStoreRef.kind=ClusterSecretStore \
-  --set userlist.externalSecret.secretStoreRef.name=aws-cluster-secret-store \
-  --set userlist.externalSecret.remoteRefs.userlist.key=dev-eks/db/pgba/pg-poc
-```
-
-For `userlist`, the remote secret value is used as the full `userlist.txt`
-content; `property` is not supported for this mode.
+ExternalSecret mode (`operatorAuth.externalSecret.enabled` /
+`userlist.externalSecret.enabled`) is also supported; the chart then renders
+`ExternalSecret` resources instead of requiring pre-created Kubernetes Secrets.
+See the chart's `values.yaml` for the options.
 
 See [Configuration](#configuration) for every Secret key and CR field.
 
