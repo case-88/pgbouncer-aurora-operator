@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"github.com/go-logr/logr"
 	"testing"
 	"time"
 
@@ -132,11 +133,11 @@ func TestSchedulerFailoverFastLaneIsolatesActiveWindow(t *testing.T) {
 	if len(events) != 0 {
 		t.Fatalf("normal lane should not schedule active failover CR, got %d events", len(events))
 	}
-	if len(scheduler.failoverFastLaneSnapshot()) != 1 {
+	if len(scheduler.failoverWindowSnapshot()) != 1 {
 		t.Fatalf("active failover CR should be registered in fast lane")
 	}
 
-	scheduler.enqueueFailoverFastLane(ctx)
+	scheduler.enqueueFailoverWindow(ctx)
 	requireEvent(t, events, resource.Name)
 }
 
@@ -157,7 +158,7 @@ func TestSchedulerMonitorStatusSkipsStaleTopologySnapshot(t *testing.T) {
 	oldDiscovery := domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{Name: "db-old", Endpoint: "db-old.example", Port: 5432, Role: domain.RoleWriter}}}
 	oldPlan := planner.Output{Instances: []domain.InstancePlan{{InstanceObservation: oldDiscovery.Instances[0], Healthy: true}}}
 
-	if err := scheduler.updateMonitorStatus(ctx, oldSnapshot, oldDiscovery, oldPlan, "", metav1.Now()); err != nil {
+	if err := scheduler.updateMonitorStatus(ctx, logr.Discard(), oldSnapshot, oldDiscovery, oldPlan, "", metav1.Now()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -251,7 +252,7 @@ func TestSchedulerMonitorStatusSkipsOlderJobSnapshot(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(current).Build()
 	scheduler := Scheduler{Client: c}
 
-	if err := scheduler.updateMonitorStatus(ctx, oldSnapshot, oldDiscovery, oldPlan, "", metav1.Time{Time: current.Status.LastMonitorTime.Add(-time.Second)}); err != nil {
+	if err := scheduler.updateMonitorStatus(ctx, logr.Discard(), oldSnapshot, oldDiscovery, oldPlan, "", metav1.Time{Time: current.Status.LastMonitorTime.Add(-time.Second)}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -290,7 +291,7 @@ func TestSchedulerMonitorStatusOpensFailoverWindowOnWriterRoleMismatch(t *testin
 	scheduler := Scheduler{Client: c}
 	now := metav1.Now()
 
-	if err := scheduler.updateMonitorStatus(ctx, resource, discovery, plan, "", now); err != nil {
+	if err := scheduler.updateMonitorStatus(ctx, logr.Discard(), resource, discovery, plan, "", now); err != nil {
 		t.Fatal(err)
 	}
 
@@ -526,7 +527,7 @@ func TestSchedulerMonitorStatusDoesNotPersistReconstructedFailoverWindow(t *test
 		Membership: domain.ServiceMembership{Writer: []string{"db-new"}, Reader: []string{"db-new"}},
 	}
 
-	if err := scheduler.updateMonitorStatus(ctx, resource, discovery, plan, "", now); err != nil {
+	if err := scheduler.updateMonitorStatus(ctx, logr.Discard(), resource, discovery, plan, "", now); err != nil {
 		t.Fatal(err)
 	}
 

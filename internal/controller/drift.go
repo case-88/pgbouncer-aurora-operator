@@ -71,34 +71,34 @@ const (
 // discovery/monitor actually ran this tick); then retention-expiry cleanup; and
 // finally the expensive live-object drift scan. The first match wins so we do
 // no more API reads than needed to justify (or skip) an apply.
-func (r *PgBouncerAuroraReconciler) shouldApplyPlan(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, discoveryRan bool, monitorRan bool, now metav1.Time) (bool, string, error) {
+func (r *PgBouncerAuroraReconciler) shouldApplyPlan(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, discoveryRan bool, monitorRan bool, now metav1.Time) (bool, string, string, error) {
 	// A frozen plan is a deliberate safety hold: keep last known routing, apply nothing.
 	if plan.Frozen {
-		return false, applyReasonFrozen, nil
+		return false, applyReasonFrozen, "", nil
 	}
 	if resource.Generation != resource.Status.ObservedGeneration ||
 		resource.Status.LastAppliedTime == nil {
-		return true, applyReasonGenerationOrNeverApplied, nil
+		return true, applyReasonGenerationOrNeverApplied, "", nil
 	}
 	// Only trust a "routing changed" signal when fresh data produced it; a cached
 	// tick must not flip membership off stale health/topology.
 	if discoveryRan || monitorRan {
 		if planDesiredStateChanged(resource, plan) {
-			return true, applyReasonDesiredStateChanged, nil
+			return true, applyReasonDesiredStateChanged, "", nil
 		}
 	}
 	// A retained instance whose retention window expired is due for deletion even
 	// if nothing else changed this tick.
 	if planner.InstanceLifecycleStateFor(resource, plan, missingInstances, now).DeletionDueAny() {
-		return true, applyReasonRemovedInstanceRetentionExpired, nil
+		return true, applyReasonRemovedInstanceRetentionExpired, "", nil
 	}
 	// Nothing in the plan changed; fall back to scanning live objects for drift
 	// (missing resources, template/label divergence) that needs re-converging.
-	needsApply, reason, err := r.cachedPlanNeedsApply(ctx, resource, plan, missingInstances, now)
+	needsApply, reason, detail, err := r.cachedPlanNeedsApply(ctx, resource, plan, missingInstances, now)
 	if err != nil {
-		return false, "", err
+		return false, "", "", err
 	}
-	return needsApply, reason, nil
+	return needsApply, reason, detail, nil
 }
 
 func planDesiredStateChanged(resource *v1alpha1.PgBouncerAurora, plan planner.Output) bool {
@@ -112,7 +112,7 @@ func planDesiredStateChanged(resource *v1alpha1.PgBouncerAurora, plan planner.Ou
 // first divergence found as the apply cause. This is the fallback path used when
 // the plan itself is unchanged, so it catches out-of-band edits, missing
 // resources, and label/template skew that still require re-convergence.
-func (r *PgBouncerAuroraReconciler) cachedPlanNeedsApply(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) (bool, string, error) {
+func (r *PgBouncerAuroraReconciler) cachedPlanNeedsApply(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) (bool, string, string, error) {
 	expectedNames := expectedManagedResourceNames(resource, plan)
 	for _, list := range []struct {
 		items client.ObjectList
@@ -126,52 +126,52 @@ func (r *PgBouncerAuroraReconciler) cachedPlanNeedsApply(ctx context.Context, re
 			render.LabelManagedBy: render.ManagedByValue,
 			render.LabelCluster:   render.ClusterLabelValue(resource.Name),
 		}); err != nil {
-			return false, "", err
+			return false, "", "", err
 		}
 		missing, missingName, err := missingExpectedNames(list.items, expectedNames[list.kind])
 		if err != nil {
-			return false, "", err
+			return false, "", "", err
 		}
 		if missing {
-			return true, list.kind + applyReasonMissingSuffix + missingName, nil
+			return true, list.kind + applyReasonMissingSuffix + missingName, "", nil
 		}
 		if list.kind == "configmap" && configMapNeedsUpdate(resource, plan, list.items.(*corev1.ConfigMapList)) {
-			return true, applyReasonConfigMapUpdated, nil
+			return true, applyReasonConfigMapUpdated, "", nil
 		}
 		if list.kind == "deployment" {
 			deployments, ok := list.items.(*appsv1.DeploymentList)
 			if !ok {
-				return false, "", fmt.Errorf("unexpected list type for deployment kind: %T", list.items)
+				return false, "", "", fmt.Errorf("unexpected list type for deployment kind: %T", list.items)
 			}
-			needsUpdate, err := r.deploymentTemplateNeedsUpdate(ctx, resource, plan, deployments)
+			needsUpdate, detail, err := r.deploymentTemplateNeedsUpdate(ctx, resource, plan, deployments)
 			if err != nil {
-				return false, "", err
+				return false, "", "", err
 			}
 			if needsUpdate {
-				return true, applyReasonDeploymentTemplateUpdated, nil
+				return true, applyReasonDeploymentTemplateUpdated, detail, nil
 			}
 			if retainedTemplateMembershipNeedsUpdate(resource, plan, deployments, missingInstances, now) {
-				return true, applyReasonRetainedInstanceDetached, nil
+				return true, applyReasonRetainedInstanceDetached, "", nil
 			}
 		}
 		if list.kind == "service" {
 			services := list.items.(*corev1.ServiceList)
 			if staleRoleServiceExists(resource, services, expectedNames[list.kind]) {
-				return true, applyReasonStaleRoleServiceExists, nil
+				return true, applyReasonStaleRoleServiceExists, "", nil
 			}
 			if serviceNeedsUpdate(resource, plan, services) {
-				return true, applyReasonServiceUpdated, nil
+				return true, applyReasonServiceUpdated, "", nil
 			}
 		}
 	}
 	needsUpdate, err := r.podMembershipLabelsNeedUpdate(ctx, resource, plan, missingInstances, now)
 	if err != nil {
-		return false, "", err
+		return false, "", "", err
 	}
 	if needsUpdate {
-		return true, applyReasonPodLabelsUpdated, nil
+		return true, applyReasonPodLabelsUpdated, "", nil
 	}
-	return false, applyReasonNoChange, nil
+	return false, applyReasonNoChange, "", nil
 }
 
 // configMapNeedsUpdate reports whether any existing instance ConfigMap's data
@@ -261,9 +261,9 @@ func servicePortsEqualIgnoringAllocated(left []corev1.ServicePort, right []corev
 // or the pod template itself (which carries the role/traffic membership labels).
 // A template change here is what triggers the rollout that drains stale client
 // connections during role transitions.
-func (r *PgBouncerAuroraReconciler) deploymentTemplateNeedsUpdate(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, deployments *appsv1.DeploymentList) (bool, error) {
+func (r *PgBouncerAuroraReconciler) deploymentTemplateNeedsUpdate(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, deployments *appsv1.DeploymentList) (bool, string, error) {
 	if len(activePlanInstances(plan.Instances)) == 0 {
-		return false, nil
+		return false, "", nil
 	}
 	byName := make(map[string]*appsv1.Deployment, len(deployments.Items))
 	for i := range deployments.Items {
@@ -278,14 +278,26 @@ func (r *PgBouncerAuroraReconciler) deploymentTemplateNeedsUpdate(ctx context.Co
 		if existing == nil {
 			continue
 		}
-		if deploymentDbiMetadataNeedsUpdate(existing, expected) ||
-			int32Value(existing.Spec.Replicas) != int32Value(expected.Spec.Replicas) ||
-			existing.Spec.Strategy.Type != expected.Spec.Strategy.Type ||
-			!podTemplateSemanticallyEqual(existing.Spec.Template, expected.Spec.Template) {
-			return true, nil
+		// Summarize which aspect diverged so the apply log can say what a
+		// routine template sync actually changed.
+		aspects := make([]string, 0, 3)
+		if deploymentDbiMetadataNeedsUpdate(existing, expected) {
+			aspects = append(aspects, "dbi identity")
+		}
+		if int32Value(existing.Spec.Replicas) != int32Value(expected.Spec.Replicas) {
+			aspects = append(aspects, "replicas")
+		}
+		if existing.Spec.Strategy.Type != expected.Spec.Strategy.Type {
+			aspects = append(aspects, "strategy")
+		}
+		if !podTemplateSemanticallyEqual(existing.Spec.Template, expected.Spec.Template) {
+			aspects = append(aspects, "pod template")
+		}
+		if len(aspects) > 0 {
+			return true, fmt.Sprintf("%s (%s)", instance.Name, strings.Join(aspects, ", ")), nil
 		}
 	}
-	return false, nil
+	return false, "", nil
 }
 
 // deploymentDbiMetadataNeedsUpdate covers the two DBI-label cases worth a write:

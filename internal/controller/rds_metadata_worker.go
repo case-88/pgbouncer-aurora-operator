@@ -62,13 +62,15 @@ const (
 	// rdsMetadataRefreshReasonReaderAdd: discovery saw a new Reader topology
 	// member and wants fresh RDS metadata before the normal interval.
 	rdsMetadataRefreshReasonReaderAdd = "reader-add"
-	// rdsMetadataRefreshReasonReaderRemove: discovery saw a Reader disappear or
-	// change role and wants fresh RDS metadata before the normal interval.
-	rdsMetadataRefreshReasonReaderRemove = "reader-remove"
+	// rdsMetadataRefreshReasonReaderDelete: discovery saw a Reader disappear or
+	// change role and wants fresh RDS metadata to confirm whether the instance
+	// is being deleted.
+	rdsMetadataRefreshReasonReaderDelete = "reader-delete"
 )
 
 type RDSMetadataRefreshRequest struct {
 	ClusterName string
+	CRName      string
 	Reason      string
 	// RequestedAt stamps when the requester fired the request; the worker logs
 	// it (with the resulting queue wait) on completion.
@@ -92,7 +94,7 @@ func requestRDSMetadataRefresh(requests chan<- RDSMetadataRefreshRequest, resour
 	if reason == "" {
 		return
 	}
-	request := RDSMetadataRefreshRequest{ClusterName: clusterName, Reason: reason, RequestedAt: time.Now()}
+	request := RDSMetadataRefreshRequest{ClusterName: clusterName, CRName: resource.Name, Reason: reason, RequestedAt: time.Now()}
 	// Blue/green decisions want their metadata confirmation inside this pass if
 	// it is cheap: mark the request urgent and wait a short, bounded budget.
 	// Other reasons stay fire-and-forget; the completion event plus the
@@ -158,7 +160,7 @@ func rdsMetadataRefreshReason(instances []domain.InstanceObservation, previous [
 		}
 		instance, stillPresent := currentByName[name]
 		if !stillPresent || instance.Role != domain.RoleReader {
-			reasons[rdsMetadataRefreshReasonReaderRemove] = struct{}{}
+			reasons[rdsMetadataRefreshReasonReaderDelete] = struct{}{}
 		}
 	}
 	if len(reasons) == 0 {
@@ -303,11 +305,12 @@ func (w *RDSMetadataWorker) refreshRequested(ctx context.Context, initial []RDSM
 		w.enqueueCluster(ctx, cluster)
 	}
 	fields := []any{
-		"reason", requestedRefreshReasons(requests),
-		"clusters", len(clusters),
 		"requests", len(requests),
 		"failures", failures,
 		"duration", time.Since(startedAt).String(),
+	}
+	if crNames := requestedCRNames(requests); crNames != "" {
+		fields = append([]any{"cr", crNames}, fields...)
 	}
 	if requestedAt := earliestRequestTime(requests); !requestedAt.IsZero() {
 		fields = append(fields,
@@ -315,10 +318,10 @@ func (w *RDSMetadataWorker) refreshRequested(ctx context.Context, initial []RDSM
 			"queueWait", startedAt.Sub(requestedAt).String(),
 		)
 	}
-	if len(clusters) == 1 {
-		fields = append([]any{"cluster", clusters[0]}, fields...)
+	if len(clusters) > 1 {
+		fields = append(fields, "clusters", len(clusters))
 	}
-	w.Log.Info("rds metadata refresh pulled forward", fields...)
+	w.Log.Info("rds metadata refreshed early: triggered by "+requestedRefreshReasons(requests), fields...)
 }
 
 func (w *RDSMetadataWorker) refreshBlueGreenDeploymentsForCluster(ctx context.Context, clusterName string, metadata map[string]auroradiscovery.InstanceMetadata) error {
@@ -470,6 +473,21 @@ func requestedClusterNames(requests []RDSMetadataRefreshRequest) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func requestedCRNames(requests []RDSMetadataRefreshRequest) string {
+	seen := map[string]bool{}
+	names := make([]string, 0, len(requests))
+	for _, request := range requests {
+		name := strings.TrimSpace(request.CRName)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return strings.Join(names, ",")
 }
 
 func requestedRefreshReasons(requests []RDSMetadataRefreshRequest) string {

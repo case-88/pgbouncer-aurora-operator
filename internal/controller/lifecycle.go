@@ -7,6 +7,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
@@ -43,6 +44,7 @@ func (r *PgBouncerAuroraReconciler) cleanupRemovedInstanceResources(
 		if err := r.deleteInstanceResources(ctx, resource, missing.InstanceName); err != nil {
 			return nil, err
 		}
+		ctrl.LoggerFrom(ctx).Info("instance resources deleted: " + missing.InstanceName + " (retention expired)")
 	}
 	return remaining, nil
 }

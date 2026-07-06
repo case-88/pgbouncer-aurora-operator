@@ -61,7 +61,7 @@ func TestTopologyEventMessageReadsAsAnEvent(t *testing.T) {
 		t.Fatalf("failover message mismatch: %q", msg)
 	}
 	msg = topologyEventMessage(topologyEventLog{Event: "reader_added", AddedReaders: []string{"pg-poc-2"}})
-	if msg != "readers registered: pg-poc-2" {
+	if msg != "reader added: pg-poc-2, traffic off until healthy" {
 		t.Fatalf("reader add message mismatch: %q", msg)
 	}
 }
@@ -75,7 +75,7 @@ func TestTopologyEventMessageReportsRDSDeletingTrafficDisable(t *testing.T) {
 	}}
 
 	got := topologyEventMessageForPlan(report, plan, missing)
-	if got != "reader traffic disabled: pg-poc-2" {
+	if got != "reader deleted: pg-poc-2, traffic disabled (found rds instance status: deleting)" {
 		t.Fatalf("rds deleting removal message = %q", got)
 	}
 }
@@ -168,7 +168,7 @@ func TestHealthDiffForLogSeparatesHealthReadinessAndFailureChanges(t *testing.T)
 		Replicas:            2,
 		FailureKind:         "",
 	}})
-	if len(diff.HealthyChanged) != 1 || diff.HealthyChanged[0] != "pg-poc-1:healthy=false->true" {
+	if len(diff.Healthy) != 1 || diff.Healthy[0].Name != "pg-poc-1" || !diff.Healthy[0].Healthy || diff.Healthy[0].Joined {
 		t.Fatalf("healthy diff mismatch: %#v", diff)
 	}
 	if len(diff.ReadyChanged) != 1 || diff.ReadyChanged[0] != "pg-poc-1:ready=2/2->3/2" {
@@ -196,8 +196,80 @@ func TestApplyLogMessageReportsReaderTrafficEnabled(t *testing.T) {
 		}},
 		Membership: domain.ServiceMembership{Reader: []string{"pg-poc-2"}},
 	}
-	got := applyLogMessageForPlan(resource, plan, applyReasonDeploymentTemplateUpdated)
-	if got != "reader traffic enabled: pg-poc-2" {
+	got := applyLogMessageForPlan(resource, plan, applyReasonDeploymentTemplateUpdated, "")
+	if got != "reader traffic enabled: pg-poc-2 (deployment rollout)" {
 		t.Fatalf("traffic enabled message mismatch: %q", got)
+	}
+}
+
+func TestDiscoveryTopologyMessageDescribesFailover(t *testing.T) {
+	previous := []v1alpha1.InstanceTopologyStatus{
+		{InstanceName: "pg-poc-1", Role: v1alpha1.RoleWriter},
+		{InstanceName: "pg-poc-0", Role: v1alpha1.RoleReader},
+	}
+	// old writer vanished from discovery at detection time
+	instances := []domain.InstanceObservation{{Name: "pg-poc-0", Role: domain.RoleWriter}}
+	got := discoveryTopologyMessage(instances, previous, 1, 0)
+	want := "failover detected: writer pg-poc-1 -> pg-poc-0, old writer missing from discovery (now 1w/0r)"
+	if got != want {
+		t.Fatalf("failover message = %q, want %q", got, want)
+	}
+
+	// old writer still visible: no missing clause
+	instances = []domain.InstanceObservation{
+		{Name: "pg-poc-0", Role: domain.RoleWriter},
+		{Name: "pg-poc-1", Role: domain.RoleReader},
+	}
+	got = discoveryTopologyMessage(instances, previous, 1, 1)
+	if got != "failover detected: writer pg-poc-1 -> pg-poc-0 (now 1w/1r)" {
+		t.Fatalf("failover message with visible old writer = %q", got)
+	}
+}
+
+func TestDiscoveryTopologyMessageDescribesReaderJoinAndMissing(t *testing.T) {
+	previous := []v1alpha1.InstanceTopologyStatus{
+		{InstanceName: "pg-poc-0", Role: v1alpha1.RoleWriter},
+		{InstanceName: "pg-poc-1", Role: v1alpha1.RoleReader},
+	}
+	instances := []domain.InstanceObservation{
+		{Name: "pg-poc-0", Role: domain.RoleWriter},
+		{Name: "pg-poc-2", Role: domain.RoleReader},
+	}
+	got := discoveryTopologyMessage(instances, previous, 1, 1)
+	want := "reader joined: pg-poc-2; reader missing from discovery: pg-poc-1 (now 1w/1r)"
+	if got != want {
+		t.Fatalf("reader change message = %q, want %q", got, want)
+	}
+}
+
+func TestFallbackTransitionMessage(t *testing.T) {
+	plan := planner.Output{Membership: domain.ServiceMembership{Writer: []string{"pg-poc-1"}}}
+	if got := fallbackTransitionMessage(false, true, plan); got != "reader fallback started: reader service now routes to writer pg-poc-1" {
+		t.Fatalf("fallback start message = %q", got)
+	}
+	recovered := planner.Output{
+		Instances: []domain.InstancePlan{{
+			InstanceObservation: domain.InstanceObservation{Name: "pg-poc-0", Role: domain.RoleReader},
+			Healthy:             true,
+			ReadyReplicas:       1,
+			PodsReady:           true,
+		}},
+		Membership: domain.ServiceMembership{Writer: []string{"pg-poc-1"}, Reader: []string{"pg-poc-0"}},
+	}
+	if got := fallbackTransitionMessage(true, false, recovered); got != "reader fallback ended: reader traffic restored to pg-poc-0" {
+		t.Fatalf("fallback end message = %q", got)
+	}
+	if got := fallbackTransitionMessage(true, true, recovered); got != "" {
+		t.Fatalf("no transition should be silent, got %q", got)
+	}
+}
+
+func TestTopologyEventMessageForPlanDescribesFailoverBothMoves(t *testing.T) {
+	report := topologyEventLog{Event: "failover", OldWriter: "pg-poc-1", NewWriter: "pg-poc-0"}
+	staged := planner.Output{Membership: domain.ServiceMembership{Writer: []string{"pg-poc-0"}, Reader: []string{"pg-poc-1"}}}
+	got := topologyEventMessageForPlan(report, staged, nil)
+	want := "failover applied: writer pg-poc-0 registered; old writer pg-poc-1 staged as reader, traffic off until healthy"
+	if got != want {
+		t.Fatalf("failover applied message = %q, want %q", got, want)
 	}
 }

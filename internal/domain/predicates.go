@@ -208,3 +208,20 @@ func CloneTimePtr(value *metav1.Time) *metav1.Time {
 	out := *value
 	return &out
 }
+
+// SingleTopologyWriter returns the writer name only when the recorded
+// topology carries exactly one writer, mirroring SingleDiscoveredWriter for
+// status snapshots.
+func SingleTopologyWriter(instances []v1alpha1.InstanceTopologyStatus) string {
+	writer := ""
+	for _, instance := range instances {
+		if instance.Role != v1alpha1.RoleWriter {
+			continue
+		}
+		if writer != "" {
+			return ""
+		}
+		writer = instance.InstanceName
+	}
+	return writer
+}

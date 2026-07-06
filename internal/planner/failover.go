@@ -13,20 +13,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-func singleTopologyWriter(instances []v1alpha1.InstanceTopologyStatus) string {
-	writer := ""
-	for _, instance := range instances {
-		if instance.Role != v1alpha1.RoleWriter {
-			continue
-		}
-		if writer != "" {
-			return ""
-		}
-		writer = instance.InstanceName
-	}
-	return writer
-}
-
 func stabilizeWriterMembership(resource *v1alpha1.PgBouncerAurora, out *Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) {
 	if len(out.Membership.Writer) == 1 {
 		return
@@ -63,7 +49,7 @@ func preserveWriterTransitionReaderMembership(resource *v1alpha1.PgBouncerAurora
 	for _, name := range out.Membership.Writer {
 		transitionWriters[name] = true
 	}
-	previousTopologyWriter := singleTopologyWriter(resource.Status.LastKnownTopology.Instances)
+	previousTopologyWriter := domain.SingleTopologyWriter(resource.Status.LastKnownTopology.Instances)
 	if previousTopologyWriter != "" && discoveredWriter != "" && previousTopologyWriter != discoveredWriter && transitionWriters[previousTopologyWriter] {
 		writerTransition = true
 	}

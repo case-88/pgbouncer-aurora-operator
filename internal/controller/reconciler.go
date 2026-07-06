@@ -159,12 +159,9 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if obs.monitorRan && obs.monitorErr == "" {
-		logMonitorHealthEvents(log, countHealthy(obs.health), countUnhealthy(obs.health), plan.Instances, healthDiffForLog(resource.Status.Instances, plan.Instances))
-	}
 
 	missingInstances := obs.missing
-	shouldApply, applyReason, err := r.shouldApplyPlan(ctx, resource, plan, missingInstances, obs.discoveryRan, obs.monitorRan, now)
+	shouldApply, applyReason, applyDetail, err := r.shouldApplyPlan(ctx, resource, plan, missingInstances, obs.discoveryRan, obs.monitorRan, now)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -188,7 +185,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		)
 	}
 	if shouldApply {
-		missingInstances, err = r.applyPlan(ctx, resource, plan, obs, topologyEventReport(resource, plan), applyReason, now, log)
+		missingInstances, err = r.applyPlan(ctx, resource, plan, obs, topologyEventReport(resource, plan), applyReason, applyDetail, now, log)
 		if err != nil {
 			if IsNotClaimOwner(err) {
 				return ctrl.Result{}, nil

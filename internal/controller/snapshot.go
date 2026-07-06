@@ -57,10 +57,9 @@ func (r *PgBouncerAuroraReconciler) observe(ctx context.Context, resource *v1alp
 	// event log and an early RDS-metadata refresh (the Reader Add / Failover /
 	// Blue-Green cases where fresh AZ/DBI/ARN is worth fetching sooner).
 	if obs.discoveryRan && obs.discovery.Trusted && topologyChanged(obs.discovery.Instances, resource.Status.LastKnownTopology.Instances) {
-		diff := topologyDiffForLog(obs.discovery.Instances, resource.Status.LastKnownTopology.Instances)
 		writer := countDiscoveredRole(obs.discovery.Instances, domain.RoleWriter)
 		reader := countDiscoveredRole(obs.discovery.Instances, domain.RoleReader)
-		log.Info(topologyChangeMessage(diff, writer, reader),
+		log.Info(discoveryTopologyMessage(obs.discovery.Instances, resource.Status.LastKnownTopology.Instances, writer, reader),
 			"instances", len(obs.discovery.Instances),
 			"writer", writer,
 			"reader", reader,

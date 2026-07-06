@@ -383,7 +383,7 @@ func servicePortKey(port corev1.ServicePort) string {
 //  7. apply role Services last.
 //
 // It returns the missing-instance set, updated if cleanup removed entries.
-func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, obs observation, eventReport topologyEventLog, applyReason string, now metav1.Time, log logr.Logger) ([]v1alpha1.MissingInstanceStatus, error) {
+func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, obs observation, eventReport topologyEventLog, applyReason string, applyDetail string, now metav1.Time, log logr.Logger) ([]v1alpha1.MissingInstanceStatus, error) {
 	missingInstances := obs.missing
 	// Re-verify ownership right before mutating: the claim may have moved to
 	// another operator since the pass began, and only the owner may write.
@@ -454,7 +454,7 @@ func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1a
 		applyFields = append(applyFields, "cause", applyReason)
 		log.Info(topologyEventMessageForPlan(eventReport, plan, applyMissingInstances), applyFields...)
 	} else {
-		log.Info(applyLogMessageForPlan(resource, plan, applyReason), applyFields...)
+		log.Info(applyLogMessageForPlan(resource, plan, applyReason, applyDetail), applyFields...)
 	}
 	return missingInstances, nil
 }

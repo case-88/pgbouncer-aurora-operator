@@ -3838,7 +3838,7 @@ func TestReconcileClearsWriterReaderFallbackWithoutDeploymentRollout(t *testing.
 
 	clientForComparison := fake.NewClientBuilder().WithScheme(scheme).Build()
 	reconcilerForComparison := &PgBouncerAuroraReconciler{Client: clientForComparison, Scheme: scheme}
-	needsUpdate, err := reconcilerForComparison.deploymentTemplateNeedsUpdate(ctx, resource, plan, &appsv1.DeploymentList{Items: []appsv1.Deployment{*newDeployment, *oldDeployment}})
+	needsUpdate, _, err := reconcilerForComparison.deploymentTemplateNeedsUpdate(ctx, resource, plan, &appsv1.DeploymentList{Items: []appsv1.Deployment{*newDeployment, *oldDeployment}})
 	if err != nil {
 		t.Fatalf("deployment template comparison failed: %v", err)
 	}

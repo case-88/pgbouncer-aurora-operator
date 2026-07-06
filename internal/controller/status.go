@@ -9,6 +9,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
+	ctrl "sigs.k8s.io/controller-runtime"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
@@ -35,7 +36,13 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 	now metav1.Time,
 ) error {
 	key := types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	var healthDiff healthLogDiff
+	var fallbackMessage string
+	updated := false
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		updated = false
+		healthDiff = healthLogDiff{}
+		fallbackMessage = ""
 		fresh := &v1alpha1.PgBouncerAurora{}
 		if err := r.getFreshResource(ctx, key, fresh); err != nil {
 			return err
@@ -68,10 +75,15 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 		// A frozen plan means the health view is untrustworthy; keep the last
 		// projected instance status rather than overwriting it with frozen data.
 		if !plan.Frozen && ((monitorRan && !monitorStatusIsNewer) || len(fresh.Status.Instances) == 0) {
+			// Diff against the status being replaced so the transition is logged
+			// by whichever write actually records it, exactly once.
+			healthDiff = healthDiffForLog(fresh.Status.Instances, plan.Instances)
 			fresh.Status.Instances = instanceStatus(plan.Instances)
 		}
 		if !monitorStatusIsNewer {
+			fallbackBefore := fresh.Status.ServiceSummary.Reader.FallbackFromWriter
 			fresh.Status.ServiceSummary = serviceSummaryStatus(resource, plan)
+			fallbackMessage = fallbackTransitionMessage(fallbackBefore, fresh.Status.ServiceSummary.Reader.FallbackFromWriter, plan)
 		}
 		// LastAppliedMembership is the baseline future failover/topology diffs are
 		// measured against, so only record it from a non-frozen (actually applied) plan.
@@ -103,8 +115,20 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 		if beforeStatus == hashObject(fresh.Status) {
 			return nil
 		}
+		updated = true
 		return r.Status().Update(ctx, fresh)
 	})
+	if err == nil && updated {
+		// Health transitions speak with the monitor voice regardless of which
+		// pass recorded them; the fallback flip is a routing decision and keeps
+		// the reconciler voice from the pass logger.
+		monitorLog := ctrl.Log.WithName("monitor").WithValues("namespace", resource.Namespace, "cr", resource.Name)
+		logHealthTransitions(monitorLog, plan.Instances, healthDiff)
+		if fallbackMessage != "" {
+			ctrl.LoggerFrom(ctx).Info(fallbackMessage)
+		}
+	}
+	return err
 }
 
 // recordedMonitorError returns the failure message recorded by the monitor

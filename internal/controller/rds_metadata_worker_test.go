@@ -66,7 +66,7 @@ func TestRDSMetadataWorkerUsesPerClusterDeadline(t *testing.T) {
 func TestRDSMetadataWorkerCoalescesRequestedRefreshes(t *testing.T) {
 	requests := make(chan RDSMetadataRefreshRequest, 4)
 	requests <- RDSMetadataRefreshRequest{ClusterName: "pg-b", Reason: "reader-add"}
-	requests <- RDSMetadataRefreshRequest{ClusterName: "pg-a", Reason: "reader-remove"}
+	requests <- RDSMetadataRefreshRequest{ClusterName: "pg-a", Reason: "reader-delete"}
 	requests <- RDSMetadataRefreshRequest{ClusterName: "pg-a", Reason: "duplicate"}
 	requests <- RDSMetadataRefreshRequest{ClusterName: "  "}
 	refresher := &recordingRefresher{}
@@ -87,13 +87,13 @@ func TestRDSMetadataWorkerCoalescesRequestedRefreshes(t *testing.T) {
 func TestRequestedRefreshReasonsDeduplicatesAndSorts(t *testing.T) {
 	requests := []RDSMetadataRefreshRequest{
 		{ClusterName: "pg-b", Reason: "reader-add,writer-change"},
-		{ClusterName: "pg-a", Reason: " reader-remove "},
+		{ClusterName: "pg-a", Reason: " reader-delete "},
 		{ClusterName: "pg-a", Reason: "reader-add"},
 		{ClusterName: "pg-c"},
 	}
 
 	got := requestedRefreshReasons(requests)
-	if got != "reader-add,reader-remove,writer-change" {
+	if got != "reader-add,reader-delete,writer-change" {
 		t.Fatalf("requested reasons = %q", got)
 	}
 }
@@ -174,7 +174,7 @@ func TestRDSMetadataRefreshReasonDetectsTopologyHints(t *testing.T) {
 	}
 
 	got := rdsMetadataRefreshReason(current, previous, false)
-	if got != "reader-add,reader-remove,writer-change" {
+	if got != "reader-add,reader-delete,writer-change" {
 		t.Fatalf("refresh reason = %q", got)
 	}
 }
@@ -199,7 +199,7 @@ func TestRequestRDSMetadataRefreshEnqueuesHint(t *testing.T) {
 
 	select {
 	case request := <-requests:
-		if request.ClusterName != "pg-a" || request.Reason != "reader-add,reader-remove" {
+		if request.ClusterName != "pg-a" || request.Reason != "reader-add,reader-delete" {
 			t.Fatalf("request mismatch: %#v", request)
 		}
 	default:
@@ -310,7 +310,7 @@ func TestRDSMetadataWorkerRecordsCompletionForRequestedRefresh(t *testing.T) {
 	}
 	before := metav1.NewTime(time.Now().Add(-time.Second))
 
-	worker.refreshRequested(context.Background(), []RDSMetadataRefreshRequest{{ClusterName: "pg-a", Reason: "reader-remove"}})
+	worker.refreshRequested(context.Background(), []RDSMetadataRefreshRequest{{ClusterName: "pg-a", Reason: "reader-delete"}})
 
 	if !completions.CompletedSince("pg-a", &before) {
 		t.Fatalf("completed refresh should be recorded for the cluster")
