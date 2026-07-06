@@ -183,6 +183,8 @@ spec:
   # Topology policy controls how aggressively the operator changes traffic
   # membership when topology, health, or scheduling metadata changes.
   topologyPolicy:
+    # Remove a missing instance from role Service traffic only after both
+    # thresholds pass: seen missing this many times AND for this long.
     removeAfterMissingCount: 3
     removeAfterMissingSeconds: 10
     # Retain removed per-instance resources for this duration before cleanup.

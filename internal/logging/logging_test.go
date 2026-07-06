@@ -56,3 +56,33 @@ func TestPrettyEncoderEventLine(t *testing.T) {
 	}
 	t.Logf("rendered: %s", strings.TrimRight(got, "\n"))
 }
+
+func TestNormalizeFallsBackToPretty(t *testing.T) {
+	cases := map[string]string{
+		"json":    FormatJSON,
+		" JSON ":  FormatJSON,
+		"pretty":  FormatPretty,
+		"":        FormatPretty,
+		"bogus":   FormatPretty,
+		"Pretty ": FormatPretty,
+	}
+	for in, want := range cases {
+		if got := Normalize(in); got != want {
+			t.Fatalf("Normalize(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestNewSelectsEncoderAndLevel(t *testing.T) {
+	// The logr contract we care about: devel exposes V(1), production does not,
+	// and an unknown format still yields a working (pretty) logger.
+	if log := New("bogus", true); !log.V(1).Enabled() {
+		t.Fatalf("devel mode must enable V(1)")
+	}
+	if log := New("json", false); log.V(1).Enabled() {
+		t.Fatalf("production mode must not enable V(1)")
+	}
+	if log := New("json", false); !log.Enabled() {
+		t.Fatalf("info level must stay enabled")
+	}
+}

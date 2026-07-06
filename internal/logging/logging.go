@@ -37,7 +37,7 @@ func New(format string, devel bool) logr.Logger {
 	}
 
 	var encoder zapcore.Encoder
-	switch strings.ToLower(strings.TrimSpace(format)) {
+	switch Normalize(format) {
 	case FormatJSON:
 		encoder = zapcore.NewJSONEncoder(jsonEncoderConfig())
 	default:
@@ -164,6 +164,12 @@ func (e *prettyEncoder) EncodeEntry(ent zapcore.Entry, fields []zapcore.Field) (
 
 func levelLabel(l zapcore.Level) string {
 	switch {
+	case l >= zapcore.FatalLevel:
+		return "FATAL"
+	case l >= zapcore.PanicLevel:
+		return "PANIC"
+	case l >= zapcore.DPanicLevel:
+		return "DPANIC"
 	case l >= zapcore.ErrorLevel:
 		return "ERROR"
 	case l == zapcore.WarnLevel:

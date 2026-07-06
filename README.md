@@ -741,8 +741,6 @@ Aurora Writer/Reader role change
 
 When a failover is detected, a 30-second failover window opens; for its duration, discovery and monitor run on a 100ms fast cadence regardless of `spec.discovery.interval`/`spec.monitor.interval`, then return to their normal cadence when the window closes.
 
-> These numbers do not mean already-established connections or in-flight transactions are preserved without interruption. Detecting disconnects, reconnecting, and discarding wrong-role connections are the application responsibilities described in [Limitations and operating assumptions](#limitations-and-operating-assumptions).
-
 In repeated two-instance Aurora failover tests, the observed sequence was: new Writer restart starts, old Writer restart starts, the Writer endpoint changes around the `Completed failover` event, the old Writer finishes restart, and the Reader endpoint changes last. The Reader endpoint changed much later than the Writer endpoint and could point at the new Writer during that lag. This is why the operator treats SQL discovery (`aurora_replica_status()`) as the topology source of truth and does not use Aurora Writer/Reader endpoint DNS membership as topology truth.
 
 The table below shows app-like driver client recovery times measured with Aurora PostgreSQL 17.4, a **2-member cluster (1 Writer, 1 Reader)**, two PgBouncer replicas per instance, and Reader fallback enabled by default. Most clients used the Writer/Reader Kubernetes Services as a host-list, with `primary` for Writer connections and `preferSecondary` for Reader connections. Connection timeout was 3 seconds, query timeout was 5 seconds, and failed connections were discarded and retried every 1 second.
@@ -750,7 +748,7 @@ The table below shows app-like driver client recovery times measured with Aurora
 Values are averages. Writer recovery is measured by role-match recovery; Reader recovery is measured by connection availability. Driver/library versions are from the test image.
 
 > [!NOTE]
-> These values are reference numbers from the test clients and driver settings used here. Real application recovery time depends on connection pool behavior, timeout settings, validation queries, maximum connection lifetime, retry policy, and workload shape.
+> These values are reference numbers from the test clients and driver settings used here. Real application recovery time depends on connection pool behavior, timeout settings, validation queries, maximum connection lifetime, retry policy, and workload shape. They also measure how quickly new connections recover — they do not mean already-established connections or in-flight transactions survive without interruption; detecting disconnects, reconnecting, and discarding wrong-role connections remain the application responsibilities described in [Limitations and operating assumptions](#limitations-and-operating-assumptions).
 
 | Client | Driver/library version | Writer recovery time | Reader recovery time | Connection handling in test |
 |---|---|---:|---:|---|

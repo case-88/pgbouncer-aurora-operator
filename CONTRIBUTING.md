@@ -40,8 +40,9 @@ Rules that keep the boundaries honest:
   live in `internal/domain` — never duplicate them per package.
 - `healthy` means the monitor probe succeeded, nothing else. Pod readiness is
   a separate signal (`PodsReady`); a reader serves traffic only with both.
-- New scenarios (for example zone-aware placement) follow the same vertical
-  alignment: a decision file in `planner/`, execution code in `controller/`.
+- New topology scenarios (a Blue/Green switch handler, for example) follow the
+  same vertical alignment: a decision file in `planner/`, execution code in
+  `controller/`.
 
 ## Pull Requests
 

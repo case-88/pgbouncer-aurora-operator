@@ -253,13 +253,21 @@ func (s *Server) Refresh(ctx context.Context) error {
 		RecentWindowSeconds:       int64(s.recentWindow.Seconds()),
 		Resources:                 make([]ResourceStatus, 0, len(list.Items)),
 	}
+	// EndpointSlices carry kubernetes.io/service-name rather than the operator
+	// labels, so they cannot be filtered server-side per resource. List them
+	// once per refresh and let each resource pick its own slices from the set.
+	endpointSlices := &discoveryv1.EndpointSliceList{}
+	endpointSlicesErr := ""
+	if err := s.reader.List(ctx, endpointSlices, client.InNamespace(s.namespace)); err != nil {
+		endpointSlicesErr = err.Error()
+	}
 	for i := range list.Items {
 		resource := &list.Items[i]
 		if !matchesWatchName(s.watchName, resource.Name) {
 			continue
 		}
 		status := resourceStatus(resource)
-		status.Kubernetes = s.kubernetesResourceStatus(ctx, resource)
+		status.Kubernetes = s.kubernetesResourceStatus(ctx, resource, endpointSlices.Items, endpointSlicesErr)
 		snapshot.Resources = append(snapshot.Resources, status)
 		addSummary(&snapshot.Summary, status)
 	}
@@ -275,7 +283,7 @@ func (s *Server) Refresh(ctx context.Context) error {
 	return nil
 }
 
-func (s *Server) kubernetesResourceStatus(ctx context.Context, resource *v1alpha1.PgBouncerAurora) KubernetesResourceStatus {
+func (s *Server) kubernetesResourceStatus(ctx context.Context, resource *v1alpha1.PgBouncerAurora, endpointSlices []discoveryv1.EndpointSlice, endpointSlicesErr string) KubernetesResourceStatus {
 	status := KubernetesResourceStatus{}
 	selector := client.MatchingLabels{
 		render.LabelManagedBy: render.ManagedByValue,
@@ -295,16 +303,15 @@ func (s *Server) kubernetesResourceStatus(ctx context.Context, resource *v1alpha
 	}
 	status.Services = serviceStatuses(services.Items)
 
+	if endpointSlicesErr != "" {
+		status.Error = endpointSlicesErr
+		return status
+	}
 	serviceNames := make(map[string]bool, len(services.Items))
 	for _, service := range services.Items {
 		serviceNames[service.Name] = true
 	}
-	endpointSlices := &discoveryv1.EndpointSliceList{}
-	if err := s.reader.List(ctx, endpointSlices, client.InNamespace(resource.Namespace)); err != nil {
-		status.Error = err.Error()
-		return status
-	}
-	status.EndpointSlices = endpointSliceStatuses(endpointSlices.Items, serviceNames)
+	status.EndpointSlices = endpointSliceStatuses(endpointSlices, serviceNames)
 	return status
 }
 
