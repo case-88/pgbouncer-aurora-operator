@@ -66,8 +66,6 @@ const (
 	failoverRefreshInterval  = 100 * time.Millisecond
 	minCheckInterval         = time.Second
 	defaultMaxReconciles     = 64
-	missingDebounceCount     = int32(3)
-	missingDebounceDuration  = 10 * time.Second
 )
 
 func (r *PgBouncerAuroraReconciler) refreshResourceFromAPI(ctx context.Context, key types.NamespacedName, resource *v1alpha1.PgBouncerAurora) error {

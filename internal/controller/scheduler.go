@@ -130,7 +130,7 @@ func (s *Scheduler) enqueueDueJobs(ctx context.Context) {
 		}
 		s.warnIfClaimIntervalExceedsTTL(resource)
 		key := types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}
-		if failoverWindowActive(resource, now) {
+		if domain.FailoverWindowActive(resource, now) {
 			s.activateFailoverFastLane(key, resource.Status.FailoverWindow.ExpiresAt)
 			continue
 		}
@@ -155,7 +155,7 @@ func (s *Scheduler) enqueueFailoverFastLane(ctx context.Context) {
 			continue
 		}
 		now := metav1.Now()
-		if !schedulerMatchesWatchName(s.WatchName, resource.Name) || !failoverWindowActive(resource, now) {
+		if !schedulerMatchesWatchName(s.WatchName, resource.Name) || !domain.FailoverWindowActive(resource, now) {
 			s.deactivateFailoverFastLane(key)
 			continue
 		}
@@ -239,7 +239,7 @@ func (s *Scheduler) syncFailoverFastLaneKey(ctx context.Context, key types.Names
 		s.deactivateFailoverFastLane(key)
 		return
 	}
-	if failoverWindowActive(resource, metav1.Now()) {
+	if domain.FailoverWindowActive(resource, metav1.Now()) {
 		s.activateFailoverFastLane(key, resource.Status.FailoverWindow.ExpiresAt)
 		return
 	}

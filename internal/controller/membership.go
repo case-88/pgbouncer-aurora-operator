@@ -20,7 +20,7 @@ func membershipChanged(a, b []string) bool {
 	if len(a) != len(b) {
 		return true
 	}
-	left := stringSet(a)
+	left := domain.StringSet(a)
 	for _, value := range b {
 		if !left[value] {
 			return true
@@ -43,8 +43,8 @@ func (r *PgBouncerAuroraReconciler) patchPodMembership(ctx context.Context, reso
 	}); err != nil {
 		return err
 	}
-	writer := stringSet(plan.Membership.Writer)
-	reader := stringSet(plan.Membership.Reader)
+	writer := domain.StringSet(plan.Membership.Writer)
+	reader := domain.StringSet(plan.Membership.Reader)
 	roles := instanceRoleSet(activePlanInstances(plan.Instances))
 	traffic := trafficIntentSet(plan)
 	now := metav1.Time{}
@@ -297,8 +297,8 @@ func instanceRoleSet(instances []domain.InstancePlan) map[string]v1alpha1.Role {
 // serves when it is both healthy and has all desired Pods Ready.
 func trafficIntentSet(plan planner.Output) map[string]string {
 	out := make(map[string]string, len(plan.Instances))
-	forceTrue := stringSet(plan.TrafficForceTrue)
-	forceNone := stringSet(plan.TrafficForceNone)
+	forceTrue := domain.StringSet(plan.TrafficForceTrue)
+	forceNone := domain.StringSet(plan.TrafficForceNone)
 	for _, instance := range activePlanInstances(plan.Instances) {
 		if instance.Name == "" {
 			continue
@@ -317,7 +317,7 @@ func trafficIntentSet(plan planner.Output) map[string]string {
 		case v1alpha1.RoleReader:
 			// Reader serves only when actually healthy and Ready (or force-true after
 			// clearing recoveryThreshold); otherwise it is held out of traffic.
-			if forceTrue[instance.Name] || (instance.Healthy && instanceAllPodsReady(instance)) {
+			if forceTrue[instance.Name] || (instance.Healthy && domain.InstanceAllPodsReady(instance)) {
 				out[instance.Name] = render.TrafficTrueValue
 			} else {
 				out[instance.Name] = render.TrafficFalseValue
@@ -330,10 +330,6 @@ func trafficIntentSet(plan planner.Output) map[string]string {
 		}
 	}
 	return out
-}
-
-func instanceAllPodsReady(instance domain.InstancePlan) bool {
-	return instance.Replicas <= 0 || instance.ReadyReplicas >= instance.Replicas
 }
 
 func activePlanInstances(instances []domain.InstancePlan) []domain.InstancePlan {
@@ -367,14 +363,6 @@ func instanceDisabled(spec v1alpha1.PgBouncerSpec, instanceName string) bool {
 		}
 	}
 	return false
-}
-
-func stringSet(values []string) map[string]bool {
-	out := make(map[string]bool, len(values))
-	for _, value := range values {
-		out[value] = true
-	}
-	return out
 }
 
 func setBoolLabel(labels map[string]string, key string, value bool) {

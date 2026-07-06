@@ -28,7 +28,7 @@ func (r *PgBouncerAuroraReconciler) applyWriterFailoverFastPath(ctx context.Cont
 	if resource == nil || plan == nil || plan.Frozen || !discovery.Trusted {
 		return nil
 	}
-	newWriter := singleDiscoveredWriter(discovery.Instances)
+	newWriter := domain.SingleDiscoveredWriter(discovery.Instances)
 	// Require a single, actually-new writer. No prior applied writer means this is
 	// initial bring-up, not a failover, so let the normal planner path handle it.
 	if newWriter == "" || sameStringSet(resource.Status.LastAppliedMembership.Writer, []string{newWriter}) || len(resource.Status.LastAppliedMembership.Writer) == 0 {
@@ -59,25 +59,11 @@ func (r *PgBouncerAuroraReconciler) applyWriterFailoverFastPath(ctx context.Cont
 	return nil
 }
 
-func singleDiscoveredWriter(instances []domain.InstanceObservation) string {
-	writer := ""
-	for _, instance := range instances {
-		if instance.Role != domain.RoleWriter {
-			continue
-		}
-		if writer != "" {
-			return ""
-		}
-		writer = instance.Name
-	}
-	return writer
-}
-
 func sameStringSet(left []string, right []string) bool {
 	if len(left) != len(right) {
 		return false
 	}
-	seen := stringSet(left)
+	seen := domain.StringSet(left)
 	for _, value := range right {
 		if !seen[value] {
 			return false
@@ -128,12 +114,6 @@ func topologyEventReport(resource *v1alpha1.PgBouncerAurora, plan planner.Output
 	return report
 }
 
-func failoverWindowActive(resource *v1alpha1.PgBouncerAurora, now metav1.Time) bool {
-	return resource != nil &&
-		resource.Status.FailoverWindow.ExpiresAt != nil &&
-		resource.Status.FailoverWindow.ExpiresAt.After(now.Time)
-}
-
 // failoverWindowStatus is the window state machine. An expired window is cleared
 // first. An already-open window stays open (only backfilling the new writer once
 // known) — it is a fixed protection window, not extended by fresh signals. When
@@ -161,7 +141,7 @@ func failoverWindowStatus(current v1alpha1.FailoverWindowStatus, resource *v1alp
 	// Trigger 1: trusted SQL discovery shows a different single writer.
 	sqlWriter := ""
 	if discovery.Trusted {
-		sqlWriter = singleDiscoveredWriter(discovery.Instances)
+		sqlWriter = domain.SingleDiscoveredWriter(discovery.Instances)
 		if sqlWriter != "" && oldWriter != sqlWriter {
 			return newFailoverWindowStatus(oldWriter, sqlWriter, now)
 		}
@@ -184,7 +164,7 @@ func fillActiveFailoverWindowNewWriter(current v1alpha1.FailoverWindowStatus, di
 	}
 	newWriter := ""
 	if discovery.Trusted {
-		newWriter = singleDiscoveredWriter(discovery.Instances)
+		newWriter = domain.SingleDiscoveredWriter(discovery.Instances)
 	}
 	if newWriter == "" {
 		newWriter = singleFreshRDSMetadataWriter(discovery)
@@ -233,7 +213,7 @@ func reconstructFailoverWindowFromMissingOldWriter(resource *v1alpha1.PgBouncerA
 	if newWriter == "" {
 		return v1alpha1.FailoverWindowStatus{}
 	}
-	appliedReaders := stringSet(resource.Status.LastAppliedMembership.Reader)
+	appliedReaders := domain.StringSet(resource.Status.LastAppliedMembership.Reader)
 	for _, missing := range missingInstances {
 		// Only a former writer, now carried as a reader and not yet ready for
 		// deletion, qualifies as the protected old writer to rebuild the window from.
@@ -322,7 +302,7 @@ func (r *PgBouncerAuroraReconciler) patchMissingPreviousWriterTemplates(ctx cont
 	if resource == nil || !membershipChanged(resource.Status.LastAppliedMembership.Writer, plan.Membership.Writer) {
 		return nil
 	}
-	desiredWriters := stringSet(plan.Membership.Writer)
+	desiredWriters := domain.StringSet(plan.Membership.Writer)
 	activeRoles := instanceRoleSet(activePlanInstances(plan.Instances))
 	detached := trafficDetachedInstancesAt(resource, plan, missingInstances, now)
 	for _, instanceName := range resource.Status.LastAppliedMembership.Writer {

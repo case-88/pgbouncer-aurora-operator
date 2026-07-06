@@ -12,9 +12,7 @@ import (
 )
 
 const (
-	missingDebounceCount    int32 = 3
-	missingDebounceDuration       = 10 * time.Second
-	rdsMetadataDecisionWait       = 10 * time.Second
+	rdsMetadataDecisionWait = 10 * time.Second
 )
 
 type Input struct {
@@ -69,7 +67,7 @@ func Plan(input Input) Output {
 	}
 
 	previous := previousInstanceStatus(input.Resource.Status.Instances)
-	discoveredWriter := singleDiscoveredWriter(input.Discovered)
+	discoveredWriter := domain.SingleDiscoveredWriter(input.Discovered)
 	discoveredReaderCount := 0
 	disabledDiscoveredReaderCount := 0
 	enabledDiscoveredReaderCount := 0
@@ -160,12 +158,12 @@ func readerTrafficSuppressed(input Input, observed domain.InstanceObservation) b
 		return false
 	}
 	if input.RDSMetadataFresh {
-		status, found := rdsMetadataStatus(input.RDSMetadata, observed.Name)
+		status, found := domain.RDSMetadataStatus(input.RDSMetadata, observed.Name)
 		if found && strings.EqualFold(strings.TrimSpace(status), "deleting") {
 			return true
 		}
 	}
-	return missingInstanceReason(input.MissingInstances, observed.Name) == v1alpha1.MissingInstanceReasonRDSDeleting
+	return domain.MissingInstanceReason(input.MissingInstances, observed.Name) == v1alpha1.MissingInstanceReasonRDSDeleting
 }
 
 func readerPhysicalIdentityPending(input Input, observed domain.InstanceObservation, now metav1.Time) bool {
@@ -203,15 +201,6 @@ func missingInstance(items []v1alpha1.MissingInstanceStatus, instanceName string
 	return v1alpha1.MissingInstanceStatus{}, false
 }
 
-func rdsMetadataStatus(items []domain.RDSMetadataObservation, instanceName string) (string, bool) {
-	for _, item := range items {
-		if item.InstanceName == instanceName {
-			return item.Status, true
-		}
-	}
-	return "", false
-}
-
 func instancePlansFromStatus(items []v1alpha1.InstanceStatus) []domain.InstancePlan {
 	out := make([]domain.InstancePlan, 0, len(items))
 	for _, item := range items {
@@ -243,20 +232,6 @@ func instancePlansFromStatus(items []v1alpha1.InstanceStatus) []domain.InstanceP
 
 func physicalIdentityChanged(current, previous string) bool {
 	return current != "" && previous != "" && current != previous
-}
-
-func singleDiscoveredWriter(instances []domain.InstanceObservation) string {
-	writer := ""
-	for _, instance := range instances {
-		if instance.Role != domain.RoleWriter {
-			continue
-		}
-		if writer != "" {
-			return ""
-		}
-		writer = instance.Name
-	}
-	return writer
 }
 
 func singleTopologyWriter(instances []v1alpha1.InstanceTopologyStatus) string {
@@ -323,7 +298,7 @@ func applyMonitorThresholds(resource *v1alpha1.PgBouncerAurora, plan domain.Inst
 }
 
 func applyPodReadinessGate(plan domain.InstancePlan) domain.InstancePlan {
-	if !plan.RawHealthy || instanceAllPodsReady(plan) {
+	if !plan.RawHealthy || domain.InstanceAllPodsReady(plan) {
 		return plan
 	}
 	plan.Healthy = false
@@ -363,7 +338,7 @@ func preserveWriterTransitionReaderMembership(resource *v1alpha1.PgBouncerAurora
 	if resource == nil || out == nil || len(resource.Status.LastAppliedMembership.Writer) == 0 {
 		return
 	}
-	transitionWriters := stringSet(resource.Status.LastAppliedMembership.Writer)
+	transitionWriters := domain.StringSet(resource.Status.LastAppliedMembership.Writer)
 	writerTransition := len(out.Membership.Writer) > 0 && !sameMembership(resource.Status.LastAppliedMembership.Writer, out.Membership.Writer)
 	for _, name := range out.Membership.Writer {
 		transitionWriters[name] = true
@@ -372,10 +347,10 @@ func preserveWriterTransitionReaderMembership(resource *v1alpha1.PgBouncerAurora
 	if previousTopologyWriter != "" && discoveredWriter != "" && previousTopologyWriter != discoveredWriter && transitionWriters[previousTopologyWriter] {
 		writerTransition = true
 	}
-	if failoverWindowActiveForPlanner(resource, now) && transitionWriters[resource.Status.FailoverWindow.NewWriter] {
+	if domain.FailoverWindowActive(resource, now) && transitionWriters[resource.Status.FailoverWindow.NewWriter] {
 		writerTransition = true
 	}
-	if failoverWindowActiveForPlanner(resource, now) {
+	if domain.FailoverWindowActive(resource, now) {
 		oldWriter := strings.TrimSpace(resource.Status.FailoverWindow.OldWriter)
 		newWriter := strings.TrimSpace(resource.Status.FailoverWindow.NewWriter)
 		if oldWriter != "" {
@@ -390,7 +365,7 @@ func preserveWriterTransitionReaderMembership(resource *v1alpha1.PgBouncerAurora
 	if !writerTransition {
 		return
 	}
-	reader := stringSet(out.Membership.Reader)
+	reader := domain.StringSet(out.Membership.Reader)
 	changed := false
 	for _, name := range writerTransitionMissingReaders(resource, missingInstances, now) {
 		if name == "" || instanceDisabled(resource.Spec.PgBouncer, name) {
@@ -420,16 +395,12 @@ func preserveWriterTransitionReaderMembership(resource *v1alpha1.PgBouncerAurora
 }
 
 func instanceTrafficRecovered(instance domain.InstancePlan) bool {
-	return !instance.Disabled && instanceAllPodsReady(instance) && (instance.Healthy || (instance.ProbeObserved && instance.RawHealthy))
-}
-
-func instanceAllPodsReady(instance domain.InstancePlan) bool {
-	return instance.Replicas <= 0 || instance.ReadyReplicas >= instance.Replicas
+	return !instance.Disabled && domain.InstanceAllPodsReady(instance) && (instance.Healthy || (instance.ProbeObserved && instance.RawHealthy))
 }
 
 func writerTransitionMissingReaders(resource *v1alpha1.PgBouncerAurora, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) []string {
 	out := previousMissingMembershipBeforeRemoveThreshold(resource, resource.Status.LastAppliedMembership.Writer, missingInstances, now)
-	if !failoverWindowActiveForPlanner(resource, now) {
+	if !domain.FailoverWindowActive(resource, now) {
 		return out
 	}
 	oldWriter := strings.TrimSpace(resource.Status.FailoverWindow.OldWriter)
@@ -437,33 +408,15 @@ func writerTransitionMissingReaders(resource *v1alpha1.PgBouncerAurora, missingI
 		return out
 	}
 	for _, missing := range missingInstances {
-		if missing.InstanceName == oldWriter && !missingRetentionExpiredForPlanner(resource, missing, now) {
+		if missing.InstanceName == oldWriter && !domain.MissingRetentionExpired(resource, missing, now) {
 			return append(out, oldWriter)
 		}
 	}
 	return out
 }
 
-func failoverWindowActiveForPlanner(resource *v1alpha1.PgBouncerAurora, now metav1.Time) bool {
-	return resource != nil &&
-		!now.Time.IsZero() &&
-		resource.Status.FailoverWindow.ExpiresAt != nil &&
-		resource.Status.FailoverWindow.ExpiresAt.After(now.Time)
-}
-
-func missingRetentionExpiredForPlanner(resource *v1alpha1.PgBouncerAurora, missing v1alpha1.MissingInstanceStatus, now metav1.Time) bool {
-	if missing.FirstMissingTime == nil || now.Time.IsZero() {
-		return false
-	}
-	retention := time.Hour
-	if resource != nil && resource.Spec.TopologyPolicy.RemovedInstanceRetention.Duration > 0 {
-		retention = resource.Spec.TopologyPolicy.RemovedInstanceRetention.Duration
-	}
-	return now.Sub(missing.FirstMissingTime.Time) >= retention
-}
-
 func stabilizeReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, missingInstances []v1alpha1.MissingInstanceStatus, cachedHealth bool, now metav1.Time) {
-	if failoverWindowActiveForPlanner(resource, now) && readerFallbackActiveInStatus(resource) && !out.ReaderFallbackSuppressed && len(out.Membership.Writer) > 0 {
+	if domain.FailoverWindowActive(resource, now) && readerFallbackActiveInStatus(resource) && !out.ReaderFallbackSuppressed && len(out.Membership.Writer) > 0 {
 		enableReaderFallback(out, "reader fallback carried: failover window")
 	}
 	if cachedHealth {
@@ -535,7 +488,7 @@ func readerFallbackActiveInStatus(resource *v1alpha1.PgBouncerAurora) bool {
 // computed reader membership, the later empty-reader fallback block still keeps
 // the Reader Service from going empty.
 func cachedConfirmedReaderAvailable(out *Output) bool {
-	forceNone := stringSet(out.TrafficForceNone)
+	forceNone := domain.StringSet(out.TrafficForceNone)
 	for _, instance := range out.Instances {
 		if instance.Disabled || instance.Role != domain.RoleReader || !readerTrafficEligible(instance, forceNone, nil) {
 			continue
@@ -555,7 +508,7 @@ func cachedConfirmedReaderAvailable(out *Output) bool {
 // confirmed-reader fallback because fresh plans only update status.
 func cachedConfirmedReaderFallbackRequired(resource *v1alpha1.PgBouncerAurora, out *Output) bool {
 	failureThreshold := defaultInt32(resource.Spec.Monitor.FailureThreshold, 3)
-	forceNone := stringSet(out.TrafficForceNone)
+	forceNone := domain.StringSet(out.TrafficForceNone)
 	confirmed := false
 	for _, instance := range out.Instances {
 		if instance.Disabled || instance.Role != domain.RoleReader {
@@ -574,8 +527,8 @@ func cachedConfirmedReaderFallbackRequired(resource *v1alpha1.PgBouncerAurora, o
 func confirmedReaderFallbackRequired(out *Output) bool {
 	hasReaderMembership := len(out.Membership.Reader) > 0
 	observedReaderProbe := false
-	forceNone := stringSet(out.TrafficForceNone)
-	forceTrue := stringSet(out.TrafficForceTrue)
+	forceNone := domain.StringSet(out.TrafficForceNone)
+	forceTrue := domain.StringSet(out.TrafficForceTrue)
 	for _, instance := range out.Instances {
 		if instance.Disabled || instance.Role != domain.RoleReader || !instance.ProbeObserved {
 			continue
@@ -596,13 +549,13 @@ func applyReaderRecoveryFastPath(resource *v1alpha1.PgBouncerAurora, out *Output
 		!membershipContainsAny(resource.Status.LastAppliedMembership.Reader, out.Membership.Writer) {
 		return
 	}
-	writerSet := stringSet(out.Membership.Writer)
-	forceNone := stringSet(out.TrafficForceNone)
+	writerSet := domain.StringSet(out.Membership.Writer)
+	forceNone := domain.StringSet(out.TrafficForceNone)
 	reader := removeMembership(out.Membership.Reader, writerSet)
 	changed := false
 	for i := range out.Instances {
 		instance := &out.Instances[i]
-		if instance.Disabled || instance.Role != domain.RoleReader || !instance.ProbeObserved || !instance.RawHealthy || !instanceAllPodsReady(*instance) {
+		if instance.Disabled || instance.Role != domain.RoleReader || !instance.ProbeObserved || !instance.RawHealthy || !domain.InstanceAllPodsReady(*instance) {
 			continue
 		}
 		if forceNone[instance.Name] {
@@ -628,8 +581,8 @@ func applyReaderRecoveryFastPath(resource *v1alpha1.PgBouncerAurora, out *Output
 }
 
 func hasTrafficSuppressedReader(out *Output) bool {
-	forceNone := stringSet(out.TrafficForceNone)
-	forceTrue := stringSet(out.TrafficForceTrue)
+	forceNone := domain.StringSet(out.TrafficForceNone)
+	forceTrue := domain.StringSet(out.TrafficForceTrue)
 	for _, instance := range out.Instances {
 		if instance.Disabled || instance.Role != domain.RoleReader {
 			continue
@@ -651,20 +604,11 @@ func readerTrafficEligible(instance domain.InstancePlan, forceNone map[string]bo
 	return instanceTrafficRecovered(instance)
 }
 
-func missingInstanceReason(items []v1alpha1.MissingInstanceStatus, instanceName string) string {
-	for _, item := range items {
-		if item.InstanceName == instanceName {
-			return item.Reason
-		}
-	}
-	return ""
-}
-
 func membershipContainsAny(values []string, candidates []string) bool {
 	if len(values) == 0 || len(candidates) == 0 {
 		return false
 	}
-	candidateSet := stringSet(candidates)
+	candidateSet := domain.StringSet(candidates)
 	for _, value := range values {
 		if candidateSet[value] {
 			return true
@@ -677,7 +621,7 @@ func intersectMembership(left []string, right []string) []string {
 	if len(left) == 0 || len(right) == 0 {
 		return nil
 	}
-	rightSet := stringSet(right)
+	rightSet := domain.StringSet(right)
 	out := make([]string, 0, len(left))
 	for _, value := range left {
 		if rightSet[value] {
@@ -689,7 +633,7 @@ func intersectMembership(left []string, right []string) []string {
 }
 
 func mergeMembership(base []string, additions []string) []string {
-	seen := stringSet(base)
+	seen := domain.StringSet(base)
 	out := cloneStrings(base)
 	for _, value := range additions {
 		if !seen[value] {
@@ -733,7 +677,7 @@ func previousMissingMembershipBeforeRemoveThreshold(resource *v1alpha1.PgBouncer
 	}
 	activeMissing := map[string]bool{}
 	for _, missing := range missingInstances {
-		if missing.InstanceName != "" && !missingRemovalReadyForPlanner(resource, missing, now) {
+		if missing.InstanceName != "" && !domain.MissingRemovalReady(resource, missing, now) {
 			activeMissing[missing.InstanceName] = true
 		}
 	}
@@ -749,32 +693,11 @@ func previousMissingMembershipBeforeRemoveThreshold(resource *v1alpha1.PgBouncer
 	return out
 }
 
-func missingRemovalReadyForPlanner(resource *v1alpha1.PgBouncerAurora, missing v1alpha1.MissingInstanceStatus, now metav1.Time) bool {
-	if missing.InstanceName == "" || missing.MissingCount < removeAfterMissingCount(resource) || missing.FirstMissingTime == nil || now.Time.IsZero() {
-		return false
-	}
-	return now.Sub(missing.FirstMissingTime.Time) >= removeAfterMissingDuration(resource)
-}
-
-func removeAfterMissingCount(resource *v1alpha1.PgBouncerAurora) int32 {
-	if resource != nil && resource.Spec.TopologyPolicy.RemoveAfterMissingCount > 0 {
-		return resource.Spec.TopologyPolicy.RemoveAfterMissingCount
-	}
-	return missingDebounceCount
-}
-
-func removeAfterMissingDuration(resource *v1alpha1.PgBouncerAurora) time.Duration {
-	if resource != nil && resource.Spec.TopologyPolicy.RemoveAfterMissingSeconds > 0 {
-		return time.Duration(resource.Spec.TopologyPolicy.RemoveAfterMissingSeconds) * time.Second
-	}
-	return missingDebounceDuration
-}
-
 func previousCurrentMembership(previous []string, current []string) []string {
 	if len(previous) == 0 || len(current) == 0 {
 		return nil
 	}
-	currentSet := stringSet(current)
+	currentSet := domain.StringSet(current)
 	out := make([]string, 0, len(previous))
 	for _, name := range previous {
 		if currentSet[name] {
@@ -791,7 +714,7 @@ func sameMembership(left []string, right []string) bool {
 	if len(left) != len(right) {
 		return false
 	}
-	leftSet := stringSet(left)
+	leftSet := domain.StringSet(left)
 	for _, value := range right {
 		if !leftSet[value] {
 			return false
@@ -804,24 +727,16 @@ func preserveMissingReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Ou
 	if len(missingInstances) == 0 || len(resource.Status.LastAppliedMembership.Reader) == 0 {
 		return
 	}
-	previousReader := stringSet(resource.Status.LastAppliedMembership.Reader)
-	currentReader := stringSet(out.Membership.Reader)
+	previousReader := domain.StringSet(resource.Status.LastAppliedMembership.Reader)
+	currentReader := domain.StringSet(out.Membership.Reader)
 	for _, missing := range missingInstances {
-		if missing.InstanceName == "" || missing.Reason == v1alpha1.MissingInstanceReasonRDSDeleting || missingRemovalReadyForPlanner(resource, missing, now) || !previousReader[missing.InstanceName] || currentReader[missing.InstanceName] || instanceDisabled(resource.Spec.PgBouncer, missing.InstanceName) {
+		if missing.InstanceName == "" || missing.Reason == v1alpha1.MissingInstanceReasonRDSDeleting || domain.MissingRemovalReady(resource, missing, now) || !previousReader[missing.InstanceName] || currentReader[missing.InstanceName] || instanceDisabled(resource.Spec.PgBouncer, missing.InstanceName) {
 			continue
 		}
 		out.Membership.Reader = append(out.Membership.Reader, missing.InstanceName)
 		out.Reasons = append(out.Reasons, "missing reader membership preserved")
 	}
 	sort.Strings(out.Membership.Reader)
-}
-
-func stringSet(values []string) map[string]bool {
-	out := make(map[string]bool, len(values))
-	for _, value := range values {
-		out[value] = true
-	}
-	return out
 }
 
 func replicasFor(spec v1alpha1.PgBouncerSpec, instanceName string) int32 {

@@ -42,7 +42,7 @@ func singleString(values []string) string {
 }
 
 func stringSetDiff(left []string, right []string) []string {
-	rightSet := stringSet(right)
+	rightSet := domain.StringSet(right)
 	out := make([]string, 0)
 	for _, value := range left {
 		if _, ok := rightSet[value]; !ok {

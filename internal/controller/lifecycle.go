@@ -4,7 +4,6 @@ import (
 	"context"
 	"sort"
 	"strings"
-	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -55,42 +54,10 @@ func (r *PgBouncerAuroraReconciler) cleanupRemovedInstanceResources(
 // outlived removedInstanceRetention. Retention preserves the resources (and the
 // operator's ability to observe them) well past the point traffic was detached.
 func removedInstanceReadyForDelete(resource *v1alpha1.PgBouncerAurora, missing v1alpha1.MissingInstanceStatus, now metav1.Time) bool {
-	if !missingRemovalReady(resource, missing, now) {
+	if !domain.MissingRemovalReady(resource, missing, now) {
 		return false
 	}
-	return now.Sub(missing.FirstMissingTime.Time) >= removedInstanceRetention(resource)
-}
-
-// missingRemovalReady reports whether a missing instance cleared the debounce:
-// seen missing at least removeAfterMissingCount times AND missing for at least
-// removeAfterMissingSeconds. Both are required so a brief flap neither detaches
-// traffic nor schedules deletion.
-func missingRemovalReady(resource *v1alpha1.PgBouncerAurora, missing v1alpha1.MissingInstanceStatus, now metav1.Time) bool {
-	if missing.InstanceName == "" || missing.MissingCount < missingDebounceThreshold(resource) || missing.FirstMissingTime == nil || now.Time.IsZero() {
-		return false
-	}
-	return now.Sub(missing.FirstMissingTime.Time) >= missingDebounceWindow(resource)
-}
-
-func missingDebounceThreshold(resource *v1alpha1.PgBouncerAurora) int32 {
-	if resource != nil && resource.Spec.TopologyPolicy.RemoveAfterMissingCount > 0 {
-		return resource.Spec.TopologyPolicy.RemoveAfterMissingCount
-	}
-	return missingDebounceCount
-}
-
-func missingDebounceWindow(resource *v1alpha1.PgBouncerAurora) time.Duration {
-	if resource != nil && resource.Spec.TopologyPolicy.RemoveAfterMissingSeconds > 0 {
-		return time.Duration(resource.Spec.TopologyPolicy.RemoveAfterMissingSeconds) * time.Second
-	}
-	return missingDebounceDuration
-}
-
-func removedInstanceRetention(resource *v1alpha1.PgBouncerAurora) time.Duration {
-	if resource.Spec.TopologyPolicy.RemovedInstanceRetention.Duration > 0 {
-		return resource.Spec.TopologyPolicy.RemovedInstanceRetention.Duration
-	}
-	return time.Hour
+	return now.Sub(missing.FirstMissingTime.Time) >= domain.RemovedInstanceRetention(resource)
 }
 
 type instanceLifecycleState struct {
@@ -130,7 +97,7 @@ func instanceLifecycleStateFor(resource *v1alpha1.PgBouncerAurora, plan planner.
 		}
 		// Still debouncing, or the missing instance is the failover-protected old
 		// writer: preserve it untouched until the window/debounce clears.
-		if !missingRemovalReady(resource, missing, now) || failoverWindowProtectsMissingWriter(resource, missing, now) {
+		if !domain.MissingRemovalReady(resource, missing, now) || failoverWindowProtectsMissingWriter(resource, missing, now) {
 			state.MissingPreserved[missing.InstanceName] = true
 			continue
 		}
@@ -241,12 +208,12 @@ func missingInstancesFor(resource *v1alpha1.PgBouncerAurora, discovery domain.Di
 		// and let it be detached/removed this tick.
 		if currentRDSDeleting[name] {
 			item.Reason = v1alpha1.MissingInstanceReasonRDSDeleting
-			if item.MissingCount < missingDebounceThreshold(resource) {
-				item.MissingCount = missingDebounceThreshold(resource)
+			if item.MissingCount < domain.RemoveAfterMissingCount(resource) {
+				item.MissingCount = domain.RemoveAfterMissingCount(resource)
 			}
 		}
-		if shouldBypassMissingDebounceWithRDSMetadata(discovery, previous[name]) && item.MissingCount < missingDebounceThreshold(resource) {
-			item.MissingCount = missingDebounceThreshold(resource)
+		if shouldBypassMissingDebounceWithRDSMetadata(discovery, previous[name]) && item.MissingCount < domain.RemoveAfterMissingCount(resource) {
+			item.MissingCount = domain.RemoveAfterMissingCount(resource)
 		}
 		if item.FirstMissingTime == nil {
 			item.FirstMissingTime = cloneTime(now)
@@ -266,7 +233,7 @@ func discoveredRDSDeletingReaders(discovery domain.DiscoveryResult) map[string]b
 		if instance.Name == "" || instance.Role != domain.RoleReader {
 			continue
 		}
-		status, found := rdsMetadataStatus(discovery.RDSMetadata, instance.Name)
+		status, found := domain.RDSMetadataStatus(discovery.RDSMetadata, instance.Name)
 		if found && strings.EqualFold(strings.TrimSpace(status), "deleting") {
 			out[instance.Name] = true
 		}
@@ -279,7 +246,7 @@ func discoveredRDSDeletingReaders(discovery domain.DiscoveryResult) map[string]b
 // middle of deletion is not repeatedly re-added to traffic. It is only released
 // once fresh metadata affirmatively shows the instance is no longer "deleting".
 func retainCurrentMissingInstance(resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, missing v1alpha1.MissingInstanceStatus, currentRDSDeleting bool) bool {
-	if missing.Reason != v1alpha1.MissingInstanceReasonRDSDeleting || missing.MissingCount < missingDebounceThreshold(resource) {
+	if missing.Reason != v1alpha1.MissingInstanceReasonRDSDeleting || missing.MissingCount < domain.RemoveAfterMissingCount(resource) {
 		return false
 	}
 	if currentRDSDeleting {
@@ -290,7 +257,7 @@ func retainCurrentMissingInstance(resource *v1alpha1.PgBouncerAurora, discovery 
 	if !discovery.RDSMetadataFresh {
 		return true
 	}
-	status, found := rdsMetadataStatus(discovery.RDSMetadata, missing.InstanceName)
+	status, found := domain.RDSMetadataStatus(discovery.RDSMetadata, missing.InstanceName)
 	if !found {
 		return true
 	}
@@ -305,20 +272,11 @@ func shouldBypassMissingDebounceWithRDSMetadata(discovery domain.DiscoveryResult
 	if topology.InstanceName == "" || topology.Role != v1alpha1.RoleReader || !discovery.RDSMetadataFresh {
 		return false
 	}
-	status, found := rdsMetadataStatus(discovery.RDSMetadata, topology.InstanceName)
+	status, found := domain.RDSMetadataStatus(discovery.RDSMetadata, topology.InstanceName)
 	if !found {
 		return true
 	}
 	return strings.EqualFold(strings.TrimSpace(status), "deleting")
-}
-
-func rdsMetadataStatus(items []domain.RDSMetadataObservation, instanceName string) (string, bool) {
-	for _, item := range items {
-		if item.InstanceName == instanceName {
-			return item.Status, true
-		}
-	}
-	return "", false
 }
 
 func mergeMissingInstanceTopology(item v1alpha1.MissingInstanceStatus, topology v1alpha1.InstanceTopologyStatus) v1alpha1.MissingInstanceStatus {

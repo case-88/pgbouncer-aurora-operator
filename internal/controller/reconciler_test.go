@@ -1626,7 +1626,7 @@ func TestReconcileDetachesRetainedReaderMembershipPastThreshold(t *testing.T) {
 	scheme := testScheme(t)
 	now := metav1.NewTime(time.Now().Truncate(time.Second))
 	resource := detachTestResource(now)
-	pastMissing := metav1.NewTime(now.Add(-missingDebounceWindow(resource) - time.Second))
+	pastMissing := metav1.NewTime(now.Add(-domain.RemoveAfterMissingDuration(resource) - time.Second))
 	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
 		InstanceName:     "db-old",
 		Role:             v1alpha1.RoleReader,
@@ -1743,7 +1743,7 @@ func TestReconcileDetachesRetainedWriterMembershipPastThreshold(t *testing.T) {
 	scheme := testScheme(t)
 	now := metav1.NewTime(time.Now().Truncate(time.Second))
 	resource := detachTestResource(now)
-	pastMissing := metav1.NewTime(now.Add(-missingDebounceWindow(resource) - time.Second))
+	pastMissing := metav1.NewTime(now.Add(-domain.RemoveAfterMissingDuration(resource) - time.Second))
 	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
 		InstanceName:     "db-old-writer",
 		Role:             v1alpha1.RoleWriter,
@@ -1804,7 +1804,7 @@ func TestReconcileDetachesRetainedWriterMembershipPastThreshold(t *testing.T) {
 
 func TestTrafficDetachedInstancesExcludesReappearedInstance(t *testing.T) {
 	now := metav1.Now()
-	pastMissing := metav1.NewTime(now.Add(-missingDebounceWindow(nil) - time.Second))
+	pastMissing := metav1.NewTime(now.Add(-domain.RemoveAfterMissingDuration(nil) - time.Second))
 	resource := sampleResource()
 	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
 		InstanceName:     "db-old",
@@ -1852,7 +1852,7 @@ func TestTrafficDetachedInstancesWaitsForRemoveWindow(t *testing.T) {
 
 func TestTrafficDetachedInstancesDoesNotTrafficNoneFailoverOldWriter(t *testing.T) {
 	now := metav1.Now()
-	pastMissing := metav1.NewTime(now.Add(-missingDebounceWindow(nil) - time.Second))
+	pastMissing := metav1.NewTime(now.Add(-domain.RemoveAfterMissingDuration(nil) - time.Second))
 	expiresAt := metav1.NewTime(now.Add(30 * time.Second))
 	resource := sampleResource()
 	resource.Status.FailoverWindow = v1alpha1.FailoverWindowStatus{
@@ -2981,12 +2981,12 @@ func TestMissingInstancesForFreshRDSMetadataBypassesReaderDebounce(t *testing.T)
 				{InstanceName: "db-1", Status: "available"},
 				{InstanceName: "db-old", Status: "deleting"},
 			},
-			wantMissingCnt: missingDebounceThreshold(nil),
+			wantMissingCnt: domain.RemoveAfterMissingCount(nil),
 		},
 		{
 			name:           "reader absent from fresh metadata",
 			metadata:       []domain.RDSMetadataObservation{{InstanceName: "db-1", Status: "available"}},
-			wantMissingCnt: missingDebounceThreshold(nil),
+			wantMissingCnt: domain.RemoveAfterMissingCount(nil),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3035,7 +3035,7 @@ func TestMissingInstancesForActiveFreshRDSDeletingReader(t *testing.T) {
 	missing := missingInstancesFor(resource, discovery, true, now)
 	if len(missing) != 1 ||
 		missing[0].InstanceName != "db-old" ||
-		missing[0].MissingCount != missingDebounceThreshold(nil) ||
+		missing[0].MissingCount != domain.RemoveAfterMissingCount(nil) ||
 		missing[0].Reason != v1alpha1.MissingInstanceReasonRDSDeleting {
 		t.Fatalf("active deleting reader should enter traffic-detached lifecycle: %#v", missing)
 	}
@@ -3051,7 +3051,7 @@ func TestMissingInstancesRetainsActiveRDSDeletingReaderUntilFreshAvailable(t *te
 	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
 		InstanceName:     "db-old",
 		Role:             v1alpha1.RoleReader,
-		MissingCount:     missingDebounceThreshold(nil),
+		MissingCount:     domain.RemoveAfterMissingCount(nil),
 		Reason:           v1alpha1.MissingInstanceReasonRDSDeleting,
 		FirstMissingTime: &past,
 		LastMissingTime:  &past,
@@ -3069,7 +3069,7 @@ func TestMissingInstancesRetainsActiveRDSDeletingReaderUntilFreshAvailable(t *te
 	if len(missing) != 1 ||
 		missing[0].InstanceName != "db-old" ||
 		missing[0].Reason != v1alpha1.MissingInstanceReasonRDSDeleting ||
-		missing[0].MissingCount < missingDebounceThreshold(nil) {
+		missing[0].MissingCount < domain.RemoveAfterMissingCount(nil) {
 		t.Fatalf("active rds-deleting reader should stay detached without fresh metadata: %#v", missing)
 	}
 
@@ -3090,7 +3090,7 @@ func TestReconcileKeepsActiveRDSDeletingReaderOutOfMembershipWithoutFreshMetadat
 	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
 		InstanceName: "db-reader",
 		Role:         v1alpha1.RoleReader,
-		MissingCount: missingDebounceThreshold(nil),
+		MissingCount: domain.RemoveAfterMissingCount(nil),
 		Reason:       v1alpha1.MissingInstanceReasonRDSDeleting,
 	}}
 	writerPod := readyManagedPod(resource, "pod-db-writer", "db-writer")

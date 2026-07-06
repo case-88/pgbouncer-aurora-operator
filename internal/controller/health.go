@@ -113,7 +113,7 @@ func monitorDiscoveryInstances(resource *v1alpha1.PgBouncerAurora, discovery dom
 		RDSMetadata:      discovery.RDSMetadata,
 		Now:              now,
 	})
-	suppressed := stringSet(prePlan.TrafficForceNone)
+	suppressed := domain.StringSet(prePlan.TrafficForceNone)
 	if len(suppressed) == 0 {
 		return instances
 	}

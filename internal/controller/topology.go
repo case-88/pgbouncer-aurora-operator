@@ -103,7 +103,7 @@ func monitorDue(resource *v1alpha1.PgBouncerAurora, now metav1.Time) bool {
 // failover-refresh interval while a failover window is open, so the operator
 // tracks the new writer with sub-second latency instead of the normal interval.
 func effectiveDiscoveryInterval(resource *v1alpha1.PgBouncerAurora, now metav1.Time) time.Duration {
-	if failoverWindowActive(resource, now) {
+	if domain.FailoverWindowActive(resource, now) {
 		return failoverRefreshInterval
 	}
 	return discoveryInterval(resource)
@@ -112,7 +112,7 @@ func effectiveDiscoveryInterval(resource *v1alpha1.PgBouncerAurora, now metav1.T
 // effectiveMonitorInterval mirrors effectiveDiscoveryInterval: during a failover
 // window the monitor probes fast so a recovered backend can rejoin traffic quickly.
 func effectiveMonitorInterval(resource *v1alpha1.PgBouncerAurora, now metav1.Time) time.Duration {
-	if failoverWindowActive(resource, now) {
+	if domain.FailoverWindowActive(resource, now) {
 		return failoverRefreshInterval
 	}
 	return monitorInterval(resource)

@@ -244,8 +244,8 @@ func trafficDetachFields(resource *v1alpha1.PgBouncerAurora, plan planner.Output
 	names := make([]string, 0, len(detached))
 	details := make([]string, 0, len(detached))
 	seen := map[string]bool{}
-	threshold := missingDebounceThreshold(resource)
-	window := missingDebounceWindow(resource)
+	threshold := domain.RemoveAfterMissingCount(resource)
+	window := domain.RemoveAfterMissingDuration(resource)
 	for _, missing := range missingInstances {
 		name := strings.TrimSpace(missing.InstanceName)
 		if name == "" || !detached[name] {
@@ -282,7 +282,7 @@ func trafficNoneReaders(readers []string, plan planner.Output, missingInstances 
 	if len(readers) == 0 {
 		return nil
 	}
-	forceNone := stringSet(plan.TrafficForceNone)
+	forceNone := domain.StringSet(plan.TrafficForceNone)
 	missingByName := missingInstanceReasonSet(missingInstances)
 	out := make([]string, 0, len(readers))
 	for _, reader := range readers {
