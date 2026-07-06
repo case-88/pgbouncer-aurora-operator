@@ -538,9 +538,15 @@ Options handled by the operator:
 | `[pgbouncer].listen_port` | `spec.pgbouncer.config.pgbouncer.listen_port` or `6432` | Global config only; not allowed in instance overrides. Used by the container port, Service port, and default probes. |
 | `[pgbouncer].auth_file` | `spec.pgbouncer.config.pgbouncer.auth_file` or `/etc/pgbouncer/userlist.txt` | Global config only; not allowed in instance overrides. The `authFileSecretRef` Secret is automatically mounted at the effective path. |
 | `[pgbouncer].pidfile` | `spec.pgbouncer.config.pgbouncer.pidfile` | Global config only; not allowed in instance overrides. Optional PgBouncer key rendered only when set. |
-| `[pgbouncer].server_login_retry` | `spec.pgbouncer.config.pgbouncer.server_login_retry` when set | PgBouncer backend login retry interval. The sample CR and Helm values set `2`; for Aurora failover, keep this low, typically 1-2 seconds, so PgBouncer does not hold new backend login attempts behind the upstream 15-second retry delay. |
 | `[databases].*.host` | Aurora instance endpoint | Rendered per instance by the operator. Not overridable in global config or instance overrides. |
 | `[databases].*.port` | Aurora instance port | Rendered per instance by the operator. Not overridable in global config or instance overrides. |
+
+Recommended PgBouncer settings:
+
+| Key | Recommended | Description |
+|---|---:|---|
+| `[pgbouncer].server_login_retry` | `1-2` seconds | The sample CR and Helm values set `2`. Keeping this low reduces Aurora failover reconnect tail by avoiding PgBouncer's upstream 15-second backend login retry delay. |
+| `[pgbouncer].ignore_startup_parameters` | `extra_float_digits` | The sample CR and Helm values set this because several PostgreSQL drivers send `extra_float_digits` during startup. PgBouncer should ignore it instead of rejecting the client connection. |
 
 The operator does not validate arbitrary PgBouncer config keys.
 Operator-handled keys are processed separately; for example, invalid `listen_port` values fall back to the default port.
