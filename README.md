@@ -100,7 +100,7 @@ flowchart LR
 
 - **Monitoring**
   - Always connects directly to the backend DB and checks role/health via `pg_is_in_recovery()` and `transaction_read_only`. `healthy` means exactly that the probe succeeded; PgBouncer Pod readiness is observed as a separate signal alongside it.
-  - A Reader serves traffic only after both signals (probe success and all Pods Ready) clear the thresholds: crossing failureThreshold takes it out of traffic, crossing recoveryThreshold brings it back.
+  - A Reader serves traffic only when both signals hold: the probe has cleared `failureThreshold`/`recoveryThreshold`, and all Pods are Ready (a plain readiness gate, not threshold-based).
   - A Writer never loses traffic to a monitor failure alone; only a trusted topology change replaces the Writer.
   - During Writer failover, Discovery is the role decision source. Monitor is treated as a sanity check rather than the primary gate.
 
