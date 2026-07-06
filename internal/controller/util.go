@@ -4,8 +4,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 )
@@ -69,4 +71,10 @@ func hashObject(value any) string {
 	}
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:])
+}
+
+// formatSeconds renders a duration for logs as seconds with millisecond
+// precision, e.g. "1.105s", so every duration field reads the same.
+func formatSeconds(d time.Duration) string {
+	return fmt.Sprintf("%.3fs", d.Seconds())
 }

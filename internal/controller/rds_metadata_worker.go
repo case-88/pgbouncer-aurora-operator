@@ -38,6 +38,11 @@ type RDSMetadataWorker struct {
 	Log            logr.Logger
 	Ownership      *OwnershipManager
 	Completions    *RDSMetadataCompletions
+
+	// reportedDeleting remembers, per cluster, which instances were already
+	// logged as deleting so the periodic refresh does not repeat the event
+	// every interval while the deletion is in progress.
+	reportedDeleting map[string]map[string]bool
 }
 
 const defaultRDSMetadataClusterTimeout = 10 * time.Second
@@ -119,12 +124,12 @@ func requestRDSMetadataRefresh(requests chan<- RDSMetadataRefreshRequest, resour
 	select {
 	case <-request.Done:
 		log.V(1).Info("rds metadata urgent refresh completed within budget",
-			"cluster", clusterName, "waited", time.Since(waitStarted).String())
+			"cluster", clusterName, "waited", formatSeconds(time.Since(waitStarted)))
 	case <-timer.C:
 		// Stale metadata is never promoted to truth: blue/green handling
 		// proceeds on suspicion and the fresh result lands next pass.
 		log.V(1).Info("rds metadata urgent refresh wait budget exceeded; continuing",
-			"cluster", clusterName, "waited", time.Since(waitStarted).String())
+			"cluster", clusterName, "waited", formatSeconds(time.Since(waitStarted)))
 	}
 }
 
@@ -255,20 +260,21 @@ func (w *RDSMetadataWorker) refresh(ctx context.Context) {
 			return
 		}
 		clusterCtx, cancel := context.WithTimeout(ctx, w.clusterTimeout())
-		_, err := w.Refresher.RefreshCluster(clusterCtx, cluster)
+		metadata, err := w.Refresher.RefreshCluster(clusterCtx, cluster)
 		cancel()
 		if err != nil {
 			failures++
 			w.Log.Error(err, "rds metadata cluster refresh failed", "cluster", cluster)
 			continue
 		}
+		w.reportDeletingInstances(cluster, metadata)
 		w.Completions.MarkCompleted(cluster, time.Now())
 		w.enqueueCluster(ctx, cluster)
 	}
 	w.Log.V(1).Info("rds metadata refresh completed",
 		"clusters", len(clusters),
 		"failures", failures,
-		"duration", time.Since(startedAt).String(),
+		"duration", formatSeconds(time.Since(startedAt)),
 	)
 }
 
@@ -301,13 +307,14 @@ func (w *RDSMetadataWorker) refreshRequested(ctx context.Context, initial []RDSM
 				w.Log.Error(err, "requested blue/green deployment refresh failed", "cluster", cluster)
 			}
 		}
+		w.reportDeletingInstances(cluster, metadata)
 		w.Completions.MarkCompleted(cluster, time.Now())
 		w.enqueueCluster(ctx, cluster)
 	}
 	fields := []any{
 		"requests", len(requests),
 		"failures", failures,
-		"duration", time.Since(startedAt).String(),
+		"duration", formatSeconds(time.Since(startedAt)),
 	}
 	if crNames := requestedCRNames(requests); crNames != "" {
 		fields = append([]any{"cr", crNames}, fields...)
@@ -315,7 +322,7 @@ func (w *RDSMetadataWorker) refreshRequested(ctx context.Context, initial []RDSM
 	if requestedAt := earliestRequestTime(requests); !requestedAt.IsZero() {
 		fields = append(fields,
 			"requestedAt", requestedAt.Format("2006-01-02T15:04:05.000Z07:00"),
-			"queueWait", startedAt.Sub(requestedAt).String(),
+			"queueWait", formatSeconds(startedAt.Sub(requestedAt)),
 		)
 	}
 	if len(clusters) > 1 {
@@ -507,6 +514,40 @@ func requestedRefreshReasons(requests []RDSMetadataRefreshRequest) string {
 	}
 	sort.Strings(out)
 	return strings.Join(out, ",")
+}
+
+// reportDeletingInstances logs, once per instance, the moment a refresh first
+// shows an RDS instance in "deleting" status — the evidence the later
+// "reader deleted ... (found rds instance status: deleting)" apply acts on.
+// The worker runs single-threaded, so the dedupe map needs no lock.
+func (w *RDSMetadataWorker) reportDeletingInstances(clusterName string, metadata map[string]auroradiscovery.InstanceMetadata) {
+	if w.reportedDeleting == nil {
+		w.reportedDeleting = map[string]map[string]bool{}
+	}
+	reported := w.reportedDeleting[clusterName]
+	if reported == nil {
+		reported = map[string]bool{}
+		w.reportedDeleting[clusterName] = reported
+	}
+	current := map[string]bool{}
+	for name, instance := range metadata {
+		if !strings.EqualFold(strings.TrimSpace(instance.Status), "deleting") {
+			continue
+		}
+		current[name] = true
+		if reported[name] {
+			continue
+		}
+		reported[name] = true
+		w.Log.Info("found rds instance status deleting: "+name, "cluster", clusterName)
+	}
+	// Forget instances that finished deleting (or came back) so a future
+	// deletion of the same name logs again.
+	for name := range reported {
+		if !current[name] {
+			delete(reported, name)
+		}
+	}
 }
 
 func (w *RDSMetadataWorker) enqueueCluster(ctx context.Context, clusterName string) {

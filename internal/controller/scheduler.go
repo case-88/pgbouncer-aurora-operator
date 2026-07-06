@@ -329,7 +329,7 @@ func (s *Scheduler) runDiscoveryJob(ctx context.Context, key types.NamespacedNam
 		requestRDSMetadataRefresh(s.RDSMetadataRequests, resource, discovery, resource.Status.LastKnownTopology.Instances, log)
 	}
 	log.V(1).Info("discovery completed",
-		"duration", time.Since(startedAt).String(),
+		"duration", formatSeconds(time.Since(startedAt)),
 		"trusted", discovery.Trusted,
 		"failed", discoveryFailed,
 		"reason", truncateLogValue(discovery.Reason),
@@ -414,7 +414,7 @@ func (s *Scheduler) runMonitorJob(ctx context.Context, key types.NamespacedName)
 		)
 	}
 	log.V(1).Info("monitor completed",
-		"duration", time.Since(startedAt).String(),
+		"duration", formatSeconds(time.Since(startedAt)),
 		"reason", truncateLogValue(monitorErr),
 		"probedHealthy", rawHealthy,
 		"probedUnhealthy", rawUnhealthy,

@@ -358,3 +358,24 @@ type failingRefresher struct{}
 func (failingRefresher) RefreshCluster(ctx context.Context, clusterName string) (map[string]auroradiscovery.InstanceMetadata, error) {
 	return nil, context.DeadlineExceeded
 }
+
+func TestRDSMetadataWorkerReportsDeletingInstancesOnce(t *testing.T) {
+	worker := RDSMetadataWorker{Log: logr.Discard()}
+	deleting := map[string]auroradiscovery.InstanceMetadata{
+		"pg-poc-2": {InstanceName: "pg-poc-2", Status: "deleting"},
+	}
+	worker.reportDeletingInstances("pg-poc", deleting)
+	if !worker.reportedDeleting["pg-poc"]["pg-poc-2"] {
+		t.Fatalf("deleting instance should be remembered after the first report")
+	}
+	// 같은 상태 반복 → 계속 기억 (재로그 방지)
+	worker.reportDeletingInstances("pg-poc", deleting)
+	if !worker.reportedDeleting["pg-poc"]["pg-poc-2"] {
+		t.Fatalf("still-deleting instance must stay remembered")
+	}
+	// 삭제 완료(메타데이터에서 사라짐) → 기억 해제
+	worker.reportDeletingInstances("pg-poc", map[string]auroradiscovery.InstanceMetadata{})
+	if worker.reportedDeleting["pg-poc"]["pg-poc-2"] {
+		t.Fatalf("finished deletion must be forgotten so a future delete logs again")
+	}
+}

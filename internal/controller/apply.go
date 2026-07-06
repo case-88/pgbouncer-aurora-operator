@@ -444,7 +444,7 @@ func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1a
 	// One apply line. cause is the raw apply reason from shouldApplyPlan.
 	// The message states the operator-facing event; fields include the
 	// target membership so routine label/template syncs are still readable.
-	applyFields := []any{"duration", time.Since(applyStarted).String()}
+	applyFields := []any{"duration", formatSeconds(time.Since(applyStarted))}
 	applyFields = append(applyFields, membershipTransitionFields(
 		resource.Status.LastAppliedMembership.Writer, plan.Membership.Writer,
 		resource.Status.LastAppliedMembership.Reader, plan.Membership.Reader)...)

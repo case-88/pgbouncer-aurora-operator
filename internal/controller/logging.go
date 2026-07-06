@@ -580,11 +580,15 @@ func logHealthTransitions(log logr.Logger, plans []domain.InstancePlan, diff hea
 	for _, transition := range diff.Healthy {
 		switch {
 		case transition.Healthy && transition.Joined:
-			log.Info(fmt.Sprintf("backend healthy: %s joined healthy (%d/%d healthy)", transition.Name, effectiveHealthy, effectiveInstances))
+			log.Info(fmt.Sprintf("backend healthy: %s became healthy (%d/%d healthy)", transition.Name, effectiveHealthy, effectiveInstances))
 		case transition.Healthy:
 			log.Info(fmt.Sprintf("backend healthy: %s recovered (%d/%d healthy)", transition.Name, effectiveHealthy, effectiveInstances))
 		default:
-			log.Info(fmt.Sprintf("backend unhealthy: %s %s (%d/%d healthy)", transition.Name, noneIfEmpty(transition.FailureKind), effectiveHealthy, effectiveInstances),
+			kind := strings.TrimSpace(transition.FailureKind)
+			if kind != "" {
+				kind = " " + kind
+			}
+			log.Info(fmt.Sprintf("backend unhealthy: %s%s (%d/%d healthy)", transition.Name, kind, effectiveHealthy, effectiveInstances),
 				"reason", truncateLogValue(transition.Reason),
 			)
 		}

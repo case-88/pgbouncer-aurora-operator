@@ -214,7 +214,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		// scheduler stalls entirely.
 		result = ctrl.Result{RequeueAfter: scheduledModeSafetyRequeue(resource)}
 	}
-	log.V(1).Info("reconcile completed", "requeueAfter", result.RequeueAfter.String(), "duration", time.Since(started).String())
+	log.V(1).Info("reconcile completed", "requeueAfter", result.RequeueAfter.String(), "duration", formatSeconds(time.Since(started)))
 	return result, nil
 }
 
