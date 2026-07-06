@@ -268,6 +268,7 @@ func main() {
 	dbFactory := postgres.SQLDBFactory{}
 	scheduleEvents := make(chan event.GenericEvent, 1024)
 	rdsMetadataRequests := make(chan controller.RDSMetadataRefreshRequest, 1024)
+	rdsMetadataCompletions := controller.NewRDSMetadataCompletions()
 	recorder := mgr.GetEventRecorder("pgbouncer-aurora-operator")
 	ownership := &controller.OwnershipManager{
 		Client:        mgr.GetClient(),
@@ -293,6 +294,7 @@ func main() {
 		ReconcileMinInterval:    reconcileMinInterval,
 		ScheduleEvents:          scheduleEvents,
 		RDSMetadataRequests:     rdsMetadataRequests,
+		MetadataCompletions:     rdsMetadataCompletions,
 		Ownership:               ownership,
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
@@ -306,6 +308,7 @@ func main() {
 		Monitor:             reconciler.Monitor,
 		Events:              scheduleEvents,
 		RDSMetadataRequests: rdsMetadataRequests,
+		MetadataCompletions: rdsMetadataCompletions,
 		Namespace:           watchNamespace,
 		WatchName:           watchTarget,
 		Tick:                schedulerTick,
@@ -317,15 +320,16 @@ func main() {
 	}
 	if metadataResolver != nil {
 		if err := mgr.Add(&controller.RDSMetadataWorker{
-			Client:    mgr.GetClient(),
-			Refresher: metadataResolver,
-			Requests:  rdsMetadataRequests,
-			Events:    scheduleEvents,
-			Namespace: watchNamespace,
-			WatchName: watchTarget,
-			Interval:  rdsMetadataRefreshInterval,
-			Log:       ctrl.Log.WithName("rds-metadata"),
-			Ownership: ownership,
+			Client:      mgr.GetClient(),
+			Refresher:   metadataResolver,
+			Requests:    rdsMetadataRequests,
+			Events:      scheduleEvents,
+			Namespace:   watchNamespace,
+			WatchName:   watchTarget,
+			Interval:    rdsMetadataRefreshInterval,
+			Log:         ctrl.Log.WithName("rds-metadata"),
+			Completions: rdsMetadataCompletions,
+			Ownership:   ownership,
 		}); err != nil {
 			ctrl.Log.Error(err, "unable to add RDS metadata worker")
 			os.Exit(1)

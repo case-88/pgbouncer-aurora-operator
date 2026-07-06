@@ -37,10 +37,17 @@ type RDSMetadataWorker struct {
 	ClusterTimeout time.Duration
 	Log            logr.Logger
 	Ownership      *OwnershipManager
+	Completions    *RDSMetadataCompletions
 }
 
 const defaultRDSMetadataClusterTimeout = 10 * time.Second
 const defaultRDSMetadataCoalesceWindow = time.Second
+
+// rdsMetadataUrgentWaitBudget bounds how long an urgent requester waits for
+// its refresh to finish inside the current pass. Observed refresh latency is
+// around 1.1s, so timing out here is normal — the metadata-aware discovery
+// gate consumes the result on the next pass either way.
+const rdsMetadataUrgentWaitBudget = 800 * time.Millisecond
 
 // rdsMetadataRefreshReason* explain why the operator pulled the periodic RDS
 // metadata refresh forward. They are logged verbatim as "reason", so keep the
@@ -63,6 +70,14 @@ const (
 type RDSMetadataRefreshRequest struct {
 	ClusterName string
 	Reason      string
+	// RequestedAt stamps when the requester fired the request; the worker logs
+	// it (with the resulting queue wait) on completion.
+	RequestedAt time.Time
+	// Done, when set, marks the request urgent: the worker skips the coalesce
+	// window and closes the channel once the refresh attempt for this batch
+	// finished (regardless of success). Requesters wait on it with a bounded
+	// budget; nobody blocks the worker.
+	Done chan struct{}
 }
 
 func requestRDSMetadataRefresh(requests chan<- RDSMetadataRefreshRequest, resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, previous []v1alpha1.InstanceTopologyStatus, log logr.Logger) {
@@ -77,12 +92,37 @@ func requestRDSMetadataRefresh(requests chan<- RDSMetadataRefreshRequest, resour
 	if reason == "" {
 		return
 	}
-	request := RDSMetadataRefreshRequest{ClusterName: clusterName, Reason: reason}
+	request := RDSMetadataRefreshRequest{ClusterName: clusterName, Reason: reason, RequestedAt: time.Now()}
+	// Blue/green decisions want their metadata confirmation inside this pass if
+	// it is cheap: mark the request urgent and wait a short, bounded budget.
+	// Other reasons stay fire-and-forget; the completion event plus the
+	// metadata-aware discovery gate deliver the result on the next pass.
+	urgent := strings.Contains(reason, rdsMetadataRefreshReasonBlueGreenAlias)
+	if urgent {
+		request.Done = make(chan struct{})
+	}
 	select {
 	case requests <- request:
-		log.V(1).Info("rds metadata refresh requested", "cluster", clusterName, "reason", reason)
+		log.V(1).Info("rds metadata refresh requested", "cluster", clusterName, "reason", reason, "urgent", urgent)
 	default:
 		log.V(1).Info("rds metadata refresh request dropped: queue full", "cluster", clusterName, "reason", reason)
+		return
+	}
+	if !urgent {
+		return
+	}
+	waitStarted := time.Now()
+	timer := time.NewTimer(rdsMetadataUrgentWaitBudget)
+	defer timer.Stop()
+	select {
+	case <-request.Done:
+		log.V(1).Info("rds metadata urgent refresh completed within budget",
+			"cluster", clusterName, "waited", time.Since(waitStarted).String())
+	case <-timer.C:
+		// Stale metadata is never promoted to truth: blue/green handling
+		// proceeds on suspicion and the fresh result lands next pass.
+		log.V(1).Info("rds metadata urgent refresh wait budget exceeded; continuing",
+			"cluster", clusterName, "waited", time.Since(waitStarted).String())
 	}
 }
 
@@ -220,6 +260,7 @@ func (w *RDSMetadataWorker) refresh(ctx context.Context) {
 			w.Log.Error(err, "rds metadata cluster refresh failed", "cluster", cluster)
 			continue
 		}
+		w.Completions.MarkCompleted(cluster, time.Now())
 		w.enqueueCluster(ctx, cluster)
 	}
 	w.Log.V(1).Info("rds metadata refresh completed",
@@ -231,6 +272,9 @@ func (w *RDSMetadataWorker) refresh(ctx context.Context) {
 
 func (w *RDSMetadataWorker) refreshRequested(ctx context.Context, initial []RDSMetadataRefreshRequest) {
 	requests := w.collectRefreshRequests(ctx, initial)
+	// Whatever happens below, urgent requesters must be released: Done means
+	// "this batch's attempt finished", not "it succeeded".
+	defer closeRequestDones(requests)
 	clusters := requestedClusterNames(requests)
 	if len(clusters) == 0 {
 		return
@@ -255,6 +299,7 @@ func (w *RDSMetadataWorker) refreshRequested(ctx context.Context, initial []RDSM
 				w.Log.Error(err, "requested blue/green deployment refresh failed", "cluster", cluster)
 			}
 		}
+		w.Completions.MarkCompleted(cluster, time.Now())
 		w.enqueueCluster(ctx, cluster)
 	}
 	fields := []any{
@@ -263,6 +308,12 @@ func (w *RDSMetadataWorker) refreshRequested(ctx context.Context, initial []RDSM
 		"requests", len(requests),
 		"failures", failures,
 		"duration", time.Since(startedAt).String(),
+	}
+	if requestedAt := earliestRequestTime(requests); !requestedAt.IsZero() {
+		fields = append(fields,
+			"requestedAt", requestedAt.Format("2006-01-02T15:04:05.000Z07:00"),
+			"queueWait", startedAt.Sub(requestedAt).String(),
+		)
 	}
 	if len(clusters) == 1 {
 		fields = append([]any{"cluster", clusters[0]}, fields...)
@@ -297,6 +348,11 @@ func (w *RDSMetadataWorker) refreshBlueGreenDeploymentsForCluster(ctx context.Co
 
 func (w *RDSMetadataWorker) collectRefreshRequests(ctx context.Context, initial []RDSMetadataRefreshRequest) []RDSMetadataRefreshRequest {
 	requests := append([]RDSMetadataRefreshRequest(nil), initial...)
+	// An urgent request must not pay the coalesce window: drain whatever is
+	// already queued and run immediately.
+	if urgentRefreshRequested(requests) {
+		return drainPendingRefreshRequests(w.Requests, requests)
+	}
 	timer := time.NewTimer(w.coalesceWindow())
 	defer timer.Stop()
 	for {
@@ -308,10 +364,58 @@ func (w *RDSMetadataWorker) collectRefreshRequests(ctx context.Context, initial 
 				return requests
 			}
 			requests = append(requests, request)
+			// An urgent arrival cuts the remaining window short.
+			if request.Done != nil {
+				return drainPendingRefreshRequests(w.Requests, requests)
+			}
 		case <-timer.C:
 			return requests
 		}
 	}
+}
+
+func urgentRefreshRequested(requests []RDSMetadataRefreshRequest) bool {
+	for _, request := range requests {
+		if request.Done != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func drainPendingRefreshRequests(ch <-chan RDSMetadataRefreshRequest, requests []RDSMetadataRefreshRequest) []RDSMetadataRefreshRequest {
+	for {
+		select {
+		case request, ok := <-ch:
+			if !ok {
+				return requests
+			}
+			requests = append(requests, request)
+		default:
+			return requests
+		}
+	}
+}
+
+func closeRequestDones(requests []RDSMetadataRefreshRequest) {
+	for _, request := range requests {
+		if request.Done != nil {
+			close(request.Done)
+		}
+	}
+}
+
+func earliestRequestTime(requests []RDSMetadataRefreshRequest) time.Time {
+	var earliest time.Time
+	for _, request := range requests {
+		if request.RequestedAt.IsZero() {
+			continue
+		}
+		if earliest.IsZero() || request.RequestedAt.Before(earliest) {
+			earliest = request.RequestedAt
+		}
+	}
+	return earliest
 }
 
 func blueGreenRequestedForCluster(requests []RDSMetadataRefreshRequest, clusterName string) bool {

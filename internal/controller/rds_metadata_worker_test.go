@@ -245,3 +245,116 @@ func (r *recordingRefresher) RefreshBlueGreenDeployments(ctx context.Context, re
 	r.blueGreenARNs = append(r.blueGreenARNs, append([]string(nil), resourceARNs...))
 	return nil, nil
 }
+
+func TestRDSMetadataWorkerUrgentRequestSkipsCoalesceWindow(t *testing.T) {
+	requests := make(chan RDSMetadataRefreshRequest, 4)
+	refresher := &recordingRefresher{}
+	worker := RDSMetadataWorker{
+		Refresher:      refresher,
+		Requests:       requests,
+		CoalesceWindow: 5 * time.Second,
+	}
+	done := make(chan struct{})
+	started := time.Now()
+
+	worker.refreshRequested(context.Background(), []RDSMetadataRefreshRequest{{
+		ClusterName: "pg-a",
+		Reason:      "blue-green-alias",
+		RequestedAt: started,
+		Done:        done,
+	}})
+
+	if elapsed := time.Since(started); elapsed >= worker.CoalesceWindow {
+		t.Fatalf("urgent request should skip the coalesce window, took %s", elapsed)
+	}
+	select {
+	case <-done:
+	default:
+		t.Fatalf("urgent request done channel should be closed after the batch")
+	}
+	if !reflect.DeepEqual(refresher.clusters, []string{"pg-a"}) {
+		t.Fatalf("urgent request should refresh its cluster: %#v", refresher.clusters)
+	}
+}
+
+func TestRDSMetadataWorkerClosesDoneEvenWhenRefreshFails(t *testing.T) {
+	requests := make(chan RDSMetadataRefreshRequest, 1)
+	worker := RDSMetadataWorker{
+		Refresher:      failingRefresher{},
+		Requests:       requests,
+		CoalesceWindow: time.Millisecond,
+	}
+	done := make(chan struct{})
+
+	worker.refreshRequested(context.Background(), []RDSMetadataRefreshRequest{{
+		ClusterName: "pg-a",
+		Reason:      "blue-green-alias",
+		Done:        done,
+	}})
+
+	select {
+	case <-done:
+	default:
+		t.Fatalf("done must be closed even when the refresh attempt fails")
+	}
+}
+
+func TestRDSMetadataWorkerRecordsCompletionForRequestedRefresh(t *testing.T) {
+	requests := make(chan RDSMetadataRefreshRequest, 1)
+	completions := NewRDSMetadataCompletions()
+	worker := RDSMetadataWorker{
+		Refresher:      &recordingRefresher{},
+		Requests:       requests,
+		CoalesceWindow: time.Millisecond,
+		Completions:    completions,
+	}
+	before := metav1.NewTime(time.Now().Add(-time.Second))
+
+	worker.refreshRequested(context.Background(), []RDSMetadataRefreshRequest{{ClusterName: "pg-a", Reason: "reader-remove"}})
+
+	if !completions.CompletedSince("pg-a", &before) {
+		t.Fatalf("completed refresh should be recorded for the cluster")
+	}
+	if completions.CompletedSince("pg-other", &before) {
+		t.Fatalf("completion must be scoped to the refreshed cluster")
+	}
+}
+
+func TestDiscoveryMetadataDueTriggersOnFreshCompletion(t *testing.T) {
+	now := metav1.Now()
+	lastDiscovery := metav1.NewTime(now.Add(-time.Second))
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Spec.Discovery.ClusterName = "pg-a"
+	resource.Status.LastDiscoveryTime = &lastDiscovery
+
+	if discoveryMetadataDue(resource, nil, now) {
+		t.Fatalf("inside the interval with no completions, discovery must not be due")
+	}
+	completions := NewRDSMetadataCompletions()
+	completions.MarkCompleted("pg-a", now.Add(-2*time.Second))
+	if discoveryMetadataDue(resource, completions, now) {
+		t.Fatalf("a completion older than the last discovery must not force discovery")
+	}
+	completions.MarkCompleted("pg-a", now.Time)
+	if !discoveryMetadataDue(resource, completions, now) {
+		t.Fatalf("a completion newer than the last discovery must force discovery")
+	}
+}
+
+func TestEarliestRequestTimePicksOldestStamp(t *testing.T) {
+	now := time.Now()
+	got := earliestRequestTime([]RDSMetadataRefreshRequest{
+		{ClusterName: "a", RequestedAt: now},
+		{ClusterName: "b"},
+		{ClusterName: "c", RequestedAt: now.Add(-time.Second)},
+	})
+	if !got.Equal(now.Add(-time.Second)) {
+		t.Fatalf("earliest request time = %v", got)
+	}
+}
+
+type failingRefresher struct{}
+
+func (failingRefresher) RefreshCluster(ctx context.Context, clusterName string) (map[string]auroradiscovery.InstanceMetadata, error) {
+	return nil, context.DeadlineExceeded
+}

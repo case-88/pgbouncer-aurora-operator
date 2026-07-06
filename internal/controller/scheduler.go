@@ -33,6 +33,7 @@ type Scheduler struct {
 	Tick                time.Duration
 	Log                 logr.Logger
 	Ownership           *OwnershipManager
+	MetadataCompletions *RDSMetadataCompletions
 
 	inFlightMu              sync.Mutex
 	inFlight                map[string]struct{}
@@ -135,7 +136,7 @@ func (s *Scheduler) enqueueDueJobs(ctx context.Context) {
 			continue
 		}
 		s.deactivateFailoverFastLane(key)
-		if discoveryDue(resource, now) {
+		if discoveryMetadataDue(resource, s.MetadataCompletions, now) {
 			s.enqueueJob(ctx, "discovery", key, s.runDiscoveryJob)
 		}
 		if monitorDue(resource, now) && len(resource.Status.LastKnownTopology.Instances) > 0 {
@@ -287,7 +288,7 @@ func (s *Scheduler) runDiscoveryJob(ctx context.Context, key types.NamespacedNam
 		}
 		return
 	}
-	if !schedulerMatchesWatchName(s.WatchName, resource.Name) || !discoveryDue(resource, metav1.Now()) {
+	if !schedulerMatchesWatchName(s.WatchName, resource.Name) || !discoveryMetadataDue(resource, s.MetadataCompletions, metav1.Now()) {
 		return
 	}
 	now := metav1.Now()

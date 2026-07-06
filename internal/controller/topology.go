@@ -35,7 +35,7 @@ func boundedCheckInterval(value time.Duration, fallback time.Duration) time.Dura
 // off-tick reconciles (pod events, status writes) plan against stable truth
 // rather than re-probing Aurora on every wake-up.
 func (r *PgBouncerAuroraReconciler) discoveryFor(ctx context.Context, resource *v1alpha1.PgBouncerAurora, now metav1.Time) (domain.DiscoveryResult, bool, bool, error) {
-	if discoveryDue(resource, now) {
+	if discoveryMetadataDue(resource, r.MetadataCompletions, now) {
 		discovery, err := r.Discovery.Discover(ctx, resource)
 		if err != nil || discovery.Trusted {
 			return discovery, true, false, err
@@ -84,6 +84,17 @@ func discoveryFailureThreshold(resource *v1alpha1.PgBouncerAurora) int32 {
 		return resource.Spec.Discovery.FailureThreshold
 	}
 	return 3
+}
+
+// discoveryMetadataDue extends the interval gate with the metadata-refresh
+// signal: even inside the interval, a metadata refresh that completed after
+// the last discovery run makes discovery due now, so the fresh metadata is
+// consumed immediately instead of on the next tick.
+func discoveryMetadataDue(resource *v1alpha1.PgBouncerAurora, completions *RDSMetadataCompletions, now metav1.Time) bool {
+	if discoveryDue(resource, now) {
+		return true
+	}
+	return completions.CompletedSince(resource.Spec.Discovery.ClusterName, resource.Status.LastDiscoveryTime)
 }
 
 func discoveryDue(resource *v1alpha1.PgBouncerAurora, now metav1.Time) bool {

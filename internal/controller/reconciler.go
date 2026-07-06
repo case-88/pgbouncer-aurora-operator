@@ -50,6 +50,7 @@ type PgBouncerAuroraReconciler struct {
 	ReconcileMinInterval    time.Duration
 	ScheduleEvents          <-chan event.GenericEvent
 	RDSMetadataRequests     chan<- RDSMetadataRefreshRequest
+	MetadataCompletions     *RDSMetadataCompletions
 	Ownership               *OwnershipManager
 
 	lastReconcileMu        sync.Mutex
