@@ -7,8 +7,6 @@
 
 `pgbouncer-aurora-operator` watches Aurora PostgreSQL topology and runs one PgBouncer per DB instance (1:1). Applications can connect through fixed Writer/Reader Kubernetes Services, or through per-instance Services as a host-list, while the operator keeps Service membership aligned with the current Aurora roles. Its goal is to reduce the Reader connection skew that PgBouncer pooling introduces and to reflect topology changes such as instance scaling and failover into the connection layer automatically.
 
-> Status: `v0.1.1` (CRD API `v1alpha1`). A multi-arch image (`linux/amd64`, `linux/arm64`) is published on Quay, manifests ship under `deploy/`, and Helm charts are available from the Quay OCI chart registry. Helm packaging is versioned and released separately from the core manifest/image release.
-
 ## Table of Contents
 
 - [Why it exists](#why-it-exists)
@@ -77,7 +75,7 @@ flowchart LR
 
 - **Automatic Aurora topology sync** — detects instance add/remove and Writer failover, and reflects them into Writer/Reader Service membership.
 - **Per-instance 1:1 PgBouncer** — resolves Reader connection skew.
-- **Fast Writer failover detection** — once trusted Discovery confirms the new Writer and its PgBouncer Pod is Ready, the Writer Service membership is switched first without waiting for the next Monitor success (fast path).
+- **Fast Writer failover response** — once trusted Discovery confirms the new Writer and its PgBouncer Pod is Ready, the Writer Service membership is switched first without waiting for the next Monitor success (fast path). Detecting a failover opens a 30-second failover window during which discovery and monitor run on a 100ms fast cadence.
 - **Safety mechanisms** — last-known-good retention and freeze keep the last verified healthy traffic state when observations are uncertain.
 - **Built-in status dashboard** — the operator serves a `/status` web UI and `/status.json` that show managed CRs, topology, Writer/Reader membership, and conditions at a glance ([Status dashboard](#status-dashboard)).
 
@@ -88,24 +86,27 @@ flowchart LR
   - If the Writer cluster endpoint is briefly unavailable during failover, it immediately retries with the Reader cluster endpoint built in the same discovery tick.
   - Determines role from `session_id` (`MASTER_SESSION_ID` = Writer).
   - Instance endpoints are generated deterministically as `{instanceName}.{domainName}`.
-  - RDS metadata is used only for optional AZ/`DbiResourceId` enrichment and debugging. It is not used as the topology decision source or as a Service membership-removal trigger.
-  - RDS API failures or timeouts do not affect normal Discovery.
+  - RDS metadata assists SQL discovery: it enriches AZ and `DbiResourceId` (the physical instance identity) for status, and when fresh metadata confirms a Reader instance is `deleting`, the operator detaches it from traffic immediately instead of waiting out the debounce. The topology truth is always `aurora_replica_status()`.
+  - Topology changes such as failover and reader add/delete pull the metadata refresh forward instead of waiting for the periodic interval, and a completed refresh is consumed in the same decision pass.
+  - RDS API failures or timeouts do not affect normal Discovery. Without metadata, the operator keeps going on SQL discovery and the debounce policy alone.
 
 - **Rendering**
   - Creates one ConfigMap, Deployment, and Service per discovered Aurora DB instance.
   - By default, renders a PgBouncer `[databases]` wildcard route to the corresponding Aurora instance. You can add or override database entries, but each entry's `host`/`port` is still managed per instance by the operator.
   - Creates role Services for Writer/Reader traffic.
-  - Role Services use operator-managed Pod labels as the Kubernetes Service selector.
+  - Role Services select Pods through two operator-managed label axes: `member-writer`/`member-reader` say which role a Pod belongs to, and `traffic` says whether it may be routed to right now. A Service only picks Pods that match both the membership and `traffic="true"`.
+  - Every Pod starts with `traffic="false"` and earns traffic through monitor health and Pod readiness. Deleted, disabled, or retained instances carry `traffic="none"`, which the monitor never wakes up.
+  - Every Pod also carries a `member-any` label, so when no healthy Reader exists the Reader Service can fall back to the Writer by switching only its selector to `member-any` — no rollout required.
 
 - **Monitoring**
-  - Checks PgBouncer Pod readiness first.
-  - Always connects directly to the backend DB and checks role/health via `pg_is_in_recovery()` and `transaction_read_only`.
-  - Applies failure/recovery thresholds before changing healthy Service membership.
+  - Always connects directly to the backend DB and checks role/health via `pg_is_in_recovery()` and `transaction_read_only`. `healthy` means exactly that the probe succeeded; PgBouncer Pod readiness is observed as a separate signal alongside it.
+  - A Reader serves traffic only after both signals (probe success and all Pods Ready) clear the thresholds: crossing failureThreshold takes it out of traffic, crossing recoveryThreshold brings it back.
+  - A Writer never loses traffic to a monitor failure alone; only a trusted topology change replaces the Writer.
   - During Writer failover, Discovery is the role decision source. Monitor is treated as a sanity check rather than the primary gate.
 
 - **Topology handling**
-  - New Aurora instances get new PgBouncer resources.
-  - Removed Aurora instances are first dropped from the role Services, and after retention the per-instance resources are deleted.
+  - New Aurora instances get new PgBouncer resources and join traffic only after proving their health.
+  - Instances that vanish from discovery pass the missing debounce (`removeAfterMissingCount` plus `removeAfterMissingSeconds`) before losing traffic, and their per-instance resources are deleted after retention. When fresh RDS metadata confirms `deleting`, the debounce is skipped and traffic is detached immediately.
 
 ## Limitations and operating assumptions
 
@@ -118,7 +119,7 @@ This operator's job is to detect topology and update connection paths. Its respo
 - **Aurora failover behavior**: when the Writer changes, existing Writer connections can be dropped. Any in-flight transaction on that connection can fail, and no proxy layer can completely remove that behavior.
 - **Writer change cleanup**: during Aurora failover, the PgBouncer Deployments for the old and new Writer instances are restarted. This drops stale app→PgBouncer and PgBouncer→Aurora server connections and nudges the application/pool to reconnect through the new Writer path.
 - **PgBouncer pod redundancy**: use at least two PgBouncer replicas per Aurora instance. With graceful/rolling restarts, this keeps PgBouncer Pods available while old connections are drained and replaced.
-- **Reader fallback for availability**: when no Reader is available, the operator can temporarily include the Writer in the Reader Service. If the application uses role checks, set Reader connections to `targetServerType=preferSecondary` or `targetServerType=any`. This is especially useful for two-member Aurora clusters.
+- **Reader fallback built in**: availability comes first in production, so when no Reader is available the operator temporarily includes the Writer in the Reader Service. This behavior is built in and cannot be turned off. If the application uses role checks, set Reader connections to `targetServerType=preferSecondary` or `targetServerType=any`. This is especially valuable for two-member Aurora clusters.
 
 If you need strong zero-downtime HA at the level of preserving connections, consider a layer designed for that purpose, such as Pgpool-II or PgCat.
 
@@ -201,7 +202,7 @@ The AWS docs recommend "listing individual instance nodes in a host-list" for th
 | Kubernetes | `>= 1.27` recommended | Uses `apiextensions.k8s.io/v1`, `apps/v1`, `rbac.authorization.k8s.io/v1`, and standard Service/Pod APIs. Lower versions may work but are not yet targeted. |
 | Aurora PostgreSQL | Aurora PostgreSQL with `aurora_replica_status()` | Discovery depends on `select server_id, session_id from aurora_replica_status()`. |
 | PgBouncer | `1.25.2` verified | Verified with PgBouncer `1.25.2`; provide your own image (see `spec.pgbouncer.image`). Other versions may work if the config options are compatible. |
-| AWS IAM | `rds:DescribeDBClusters`, `rds:DescribeDBInstances` | Needed only for optional RDS metadata enrichment such as AZ and `DbiResourceId` debugging. RDS API failures or timeouts do not affect normal Discovery. EKS IRSA recommended. |
+| AWS IAM | `rds:DescribeDBClusters`, `rds:DescribeDBInstances` | Needed for RDS metadata: AZ/`DbiResourceId` enrichment and confirming a Reader is `deleting`. RDS API failures or timeouts do not affect normal Discovery. EKS IRSA recommended. |
 | Network | Pod→Aurora connectivity | The operator and PgBouncer Pods must be able to reach the Aurora endpoints/ports. |
 
 ### Build / test tools
@@ -223,7 +224,7 @@ Use either Manifest or Helm charts to install the published operator runtime. To
 
 ```bash
 # Set your environment
-VERSION=v0.1.1
+VERSION=v0.2.0
 NAMESPACE=pgbouncer-aurora
 OPERATOR_IMAGE=quay.io/case-88/pgbouncer-aurora-operator:${VERSION}
 MANIFEST_BASE=https://raw.githubusercontent.com/case-88/pgbouncer-aurora-operator/${VERSION}/deploy
@@ -255,7 +256,7 @@ Install the CRD chart first:
 ```bash
 NAMESPACE=pgbouncer-aurora
 HELM_CHART_REPO=oci://quay.io/case-88/charts
-HELM_CHART_VERSION=0.1.1
+HELM_CHART_VERSION=0.2.0
 
 helm upgrade --install pgbouncer-aurora-crds ${HELM_CHART_REPO}/pgbouncer-aurora-crds \
   --version ${HELM_CHART_VERSION} --namespace ${NAMESPACE} --create-namespace
@@ -310,7 +311,7 @@ The Secret and the CR carry environment-specific values — DB user/password, `u
 Manifest path:
 
 ```bash
-VERSION=v0.1.1
+VERSION=v0.2.0
 MANIFEST_BASE=https://raw.githubusercontent.com/case-88/pgbouncer-aurora-operator/${VERSION}/deploy
 curl -fsSLo /tmp/pgbouncer-aurora-secrets.yaml ${MANIFEST_BASE}/secrets.yaml
 curl -fsSLo /tmp/pgbouncer-aurora.yaml         ${MANIFEST_BASE}/cr.yaml
@@ -468,7 +469,7 @@ Endpoint generation rules:
 - Reader endpoint: `{clusterName}.cluster-ro-{domainName}`
 - Instance endpoint: `{dbInstanceIdentifier}.{domainName}`
 
-`spec.discovery.interval` defaults to `3s` to follow Aurora failover quickly. This only raises the Aurora topology query frequency. AWS RDS metadata calls for auxiliary AZ/`DbiResourceId` data are refreshed by the operator process's shared metadata worker. RDS API failures or timeouts do not affect normal Discovery. RDS metadata is currently referenced only for enrichment/debugging, not for traffic membership removal.
+`spec.discovery.interval` defaults to `3s` to follow Aurora failover quickly. This only raises the Aurora topology query frequency. AWS RDS metadata is refreshed by the operator process's shared metadata worker, which pulls the refresh forward on topology changes and feeds a completed refresh into the same decision pass. RDS API failures or timeouts do not affect normal Discovery.
 
 The operator does not infer the AWS region from `spec.discovery.domainName`. RDS metadata lookups use the operator process flag `--aws-region`, so this region must match the region of the Aurora cluster that `domainName` points at. For multi-region operation, run a separate operator deployment per region.
 
@@ -715,10 +716,11 @@ What it shows:
   - *Lifecycle* — last discovery/monitor/applied times, ownership claim owner, Lease name, claim time, consecutive discovery failures, and current Writer/Reader members.
   - *Services* — candidates/healthy/members/ready counts per Writer/Reader role Service.
   - *Instances* — role/health/ready/AZ/`DbiResourceId`/endpoint per Instance.
-  - *Conditions* — `DiscoveryTrusted`, `MonitorSucceeded`, `Reconciled`, `Frozen`, `BackendHealthy`, `WriterReady`, `ReaderReady`, `ReaderFallback`, `Degraded`, and so on.
+  - *Conditions* — `DiscoveryTrusted`, `MonitorSucceeded`, `Reconciled`, `Frozen`, `BackendHealthy`, `WriterReady`, `ReaderReady`, `ReaderFallback`, `ReaderFallbackSuppressed`, `RoleMismatch`, `TrafficTransitioning`, `Degraded`, and so on.
 
 > [!WARNING]
 > `/status` and `/status.json` have **no authentication** and expose topology information such as Aurora endpoints and instance identifiers as-is. Do not expose the metrics/status port to outside the cluster or to untrusted networks; restrict access with a NetworkPolicy or `port-forward`.
+
 
 ## Writer and Reader Service membership convergence performance
 
@@ -736,6 +738,8 @@ Aurora Writer/Reader role change
 → PgBouncer backend reconnect
 → Application reconnect / pool recycle
 ```
+
+When a failover is detected, a 30-second failover window opens; for its duration, discovery and monitor run on a 100ms fast cadence regardless of `spec.discovery.interval`/`spec.monitor.interval`, then return to their normal cadence when the window closes.
 
 > These numbers do not mean already-established connections or in-flight transactions are preserved without interruption. Detecting disconnects, reconnecting, and discarding wrong-role connections are the application responsibilities described in [Limitations and operating assumptions](#limitations-and-operating-assumptions).
 
@@ -802,7 +806,7 @@ Beyond failover, common operational topology-change cases were measured.
 
 The response times above include the default 3-second discovery interval. Fallback cases that can be decided immediately from Monitor results are applied in the same reconcile without waiting for the discovery interval.
 
-In these measurements too, the topology decision source is `aurora_replica_status()`, and RDS metadata is an optional layer for AZ/`DbiResourceId` enrichment and debugging. A metadata refresh failure does not make discovery untrusted, and ordinary add/remove proceeds via the discovery/monitor policy rather than RDS instance status.
+In these measurements too, the topology decision source is `aurora_replica_status()`. RDS metadata is an assisting layer — a refresh failure does not make discovery untrusted, and ordinary add/remove proceeds via the discovery/monitor policy. The one exception: when fresh metadata confirms a Reader is `deleting`, the missing debounce is skipped and traffic is detached immediately, with the evidence logged (`found rds instance status deleting`).
 
 ## Reader Service load balancing
 
