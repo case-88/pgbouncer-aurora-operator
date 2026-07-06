@@ -94,8 +94,8 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 				fresh.Status.LastAppliedTime = &now
 			}
 			if membersChanged {
-				fresh.Status.LastAppliedMembership.Writer = cloneStrings(plan.Membership.Writer)
-				fresh.Status.LastAppliedMembership.Reader = cloneStrings(plan.Membership.Reader)
+				fresh.Status.LastAppliedMembership.Writer = domain.CloneStrings(plan.Membership.Writer)
+				fresh.Status.LastAppliedMembership.Reader = domain.CloneStrings(plan.Membership.Reader)
 			}
 		}
 		fresh.Status.MembershipHash = hashObject(fresh.Status.LastAppliedMembership)
@@ -188,7 +188,7 @@ func serviceSummaryStatus(resource *v1alpha1.PgBouncerAurora, plan planner.Outpu
 // traffic-eligible instance (which is how the writer gets pulled in as a reader).
 func readerServiceMembers(plan planner.Output, instances []domain.InstancePlan, traffic map[string]string) []string {
 	if plan.ReaderServiceMode != planner.ReaderServiceModeFallbackAny {
-		return cloneStrings(plan.Membership.Reader)
+		return domain.CloneStrings(plan.Membership.Reader)
 	}
 	out := make([]string, 0, len(instances))
 	for _, instance := range instances {

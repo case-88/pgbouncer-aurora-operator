@@ -65,8 +65,8 @@ func Plan(input Input) Output {
 		out.Reasons = append(out.Reasons, "discovery untrusted")
 		out.Instances = instancePlansFromStatus(input.Resource.Status.Instances)
 		out.Membership = domain.ServiceMembership{
-			Writer: cloneStrings(input.Resource.Status.LastAppliedMembership.Writer),
-			Reader: cloneStrings(input.Resource.Status.LastAppliedMembership.Reader),
+			Writer: domain.CloneStrings(input.Resource.Status.LastAppliedMembership.Writer),
+			Reader: domain.CloneStrings(input.Resource.Status.LastAppliedMembership.Reader),
 		}
 		out.ReaderServiceMode = readerServiceModeFromStatus(input.Resource)
 		return out

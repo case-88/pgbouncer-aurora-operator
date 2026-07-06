@@ -806,7 +806,7 @@ func TestPlanCachedHealthDoesNotRecontaminateAfterFallbackClears(t *testing.T) {
 	}
 	expectReaderNormalMode(t, first)
 
-	resource.Status.LastAppliedMembership.Reader = cloneStrings(first.Membership.Reader)
+	resource.Status.LastAppliedMembership.Reader = domain.CloneStrings(first.Membership.Reader)
 	second := Plan(Input{
 		Resource:         resource,
 		DiscoveryTrusted: true,

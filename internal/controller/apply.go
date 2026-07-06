@@ -319,7 +319,7 @@ func preserveServiceAllocatedFields(target *corev1.ServiceSpec, allocated *corev
 	}
 	if allocated.ClusterIP != "" {
 		target.ClusterIP = allocated.ClusterIP
-		target.ClusterIPs = cloneStrings(allocated.ClusterIPs)
+		target.ClusterIPs = domain.CloneStrings(allocated.ClusterIPs)
 	}
 	if len(allocated.IPFamilies) > 0 {
 		target.IPFamilies = append([]corev1.IPFamily(nil), allocated.IPFamilies...)

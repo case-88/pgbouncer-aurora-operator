@@ -225,3 +225,13 @@ func SingleTopologyWriter(instances []v1alpha1.InstanceTopologyStatus) string {
 	}
 	return writer
 }
+
+// CloneStrings copies a string slice; nil stays nil.
+func CloneStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"sort"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -565,4 +566,55 @@ func retainedTemplateMembershipNeedsUpdate(resource *v1alpha1.PgBouncerAurora, p
 		}
 	}
 	return false
+}
+
+// instanceApplyShape is the subset of instance fields that actually drive an
+// apply. Plan and status are both projected into this shape and hashed so
+// desired-state comparison ignores health/counter fields that change every tick
+// but do not require re-applying workloads.
+type instanceApplyShape struct {
+	Name             string        `json:"name,omitempty"`
+	Endpoint         string        `json:"endpoint,omitempty"`
+	Port             int32         `json:"port,omitempty"`
+	Role             v1alpha1.Role `json:"role,omitempty"`
+	AvailabilityZone string        `json:"availabilityZone,omitempty"`
+	DbiResourceId    string        `json:"dbiResourceId,omitempty"`
+	Disabled         bool          `json:"disabled,omitempty"`
+	Replicas         int32         `json:"replicas,omitempty"`
+}
+
+func instanceApplyShapeFromPlan(instances []domain.InstancePlan) []instanceApplyShape {
+	out := make([]instanceApplyShape, 0, len(instances))
+	for _, instance := range instances {
+		out = append(out, instanceApplyShape{
+			Name:             instance.Name,
+			Endpoint:         instance.Endpoint,
+			Port:             instance.Port,
+			Role:             instance.Role,
+			AvailabilityZone: instance.AvailabilityZone,
+			DbiResourceId:    instance.DbiResourceId,
+			Disabled:         instance.Disabled,
+			Replicas:         instance.Replicas,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+func instanceApplyShapeFromStatus(instances []v1alpha1.InstanceStatus) []instanceApplyShape {
+	out := make([]instanceApplyShape, 0, len(instances))
+	for _, instance := range instances {
+		out = append(out, instanceApplyShape{
+			Name:             instance.InstanceName,
+			Endpoint:         instance.Endpoint,
+			Port:             instance.Port,
+			Role:             instance.Role,
+			AvailabilityZone: instance.AvailabilityZone,
+			DbiResourceId:    instance.DbiResourceId,
+			Disabled:         instance.Disabled,
+			Replicas:         instance.DesiredReplicas,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
 }
