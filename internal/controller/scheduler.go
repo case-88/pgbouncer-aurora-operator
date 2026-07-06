@@ -182,7 +182,7 @@ func (s *Scheduler) activateFailoverWindow(key types.NamespacedName, expiresAt *
 	previous, existed := s.failoverWindowKeys[key]
 	s.failoverWindowKeys[key] = expiresAt.Time
 	if !existed && s.Log.GetSink() != nil {
-		s.Log.Info("failover window opened: fast refresh until "+expiresAt.Time.UTC().Format("15:04:05Z"),
+		s.Log.Info("failover window opened: fast refresh until "+expiresAt.UTC().Format("15:04:05Z"),
 			"namespace", key.Namespace,
 			"cr", key.Name,
 		)

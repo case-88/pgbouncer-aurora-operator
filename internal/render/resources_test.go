@@ -557,7 +557,3 @@ func volumeMountByName(mounts []corev1.VolumeMount, name string) (corev1.VolumeM
 	}
 	return corev1.VolumeMount{}, false
 }
-
-func boolPtr(value bool) *bool {
-	return &value
-}

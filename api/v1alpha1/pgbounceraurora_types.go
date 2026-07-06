@@ -446,15 +446,6 @@ func cloneStringSlice(in []string) []string {
 	return out
 }
 
-func cloneBoolPtr(in *bool) *bool {
-	if in == nil {
-		return nil
-	}
-	out := new(bool)
-	*out = *in
-	return out
-}
-
 func cloneInt64Ptr(in *int64) *int64 {
 	if in == nil {
 		return nil
