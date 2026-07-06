@@ -44,7 +44,7 @@ func (m ProbeMonitor) Check(ctx context.Context, resource *v1alpha1.PgBouncerAur
 	for _, instance := range instances {
 		readyReplicas := int32(readyByInstance[instance.Name])
 		if readyByInstance[instance.Name] == 0 {
-			out[instance.Name] = domain.HealthStatus{Healthy: false, Reason: "pod not ready", ReadyReplicas: readyReplicas}
+			out[instance.Name] = domain.HealthStatus{Healthy: false, FailureKind: domain.FailureKindPodNotReady, Reason: "pod not ready", ReadyReplicas: readyReplicas, PodsReady: false}
 			continue
 		}
 		readyInstances = append(readyInstances, instance)
@@ -75,6 +75,7 @@ func (m ProbeMonitor) Check(ctx context.Context, resource *v1alpha1.PgBouncerAur
 					return
 				}
 				status.ReadyReplicas = int32(readyByInstance[instance.Name])
+				status.PodsReady = status.ReadyReplicas >= domain.DesiredReplicas(resource.Spec.PgBouncer, instance.Name)
 				select {
 				case results <- probeResult{name: instance.Name, status: status}:
 				case <-jobCtx.Done():
@@ -128,21 +129,12 @@ func enabledInstances(resource *v1alpha1.PgBouncerAurora, instances []domain.Ins
 	}
 	out := make([]domain.InstanceObservation, 0, len(instances))
 	for _, instance := range instances {
-		if instanceDisabled(resource.Spec.PgBouncer, instance.Name) {
+		if domain.InstanceDisabled(resource.Spec.PgBouncer, instance.Name) {
 			continue
 		}
 		out = append(out, instance)
 	}
 	return out
-}
-
-func instanceDisabled(spec v1alpha1.PgBouncerSpec, instanceName string) bool {
-	for _, override := range spec.InstanceOverrides {
-		if override.Name == instanceName && override.Enabled != nil && !*override.Enabled {
-			return true
-		}
-	}
-	return false
 }
 
 type probeResult struct {
@@ -243,12 +235,38 @@ func (m ProbeMonitor) checkInstance(ctx context.Context, resource *v1alpha1.PgBo
 	defer cancel()
 
 	if err := directProbe(probeCtx, resource, factory, creds, instance); err != nil {
+		failureKind := probeFailureKind(err)
 		if monitorProbeConfigurationError(err) {
-			return domain.HealthStatus{Healthy: false, Reason: "monitor configuration failed: " + postgres.RedactCredentialValue(err.Error(), creds.Password)}
+			return domain.HealthStatus{Healthy: false, FailureKind: failureKind, Reason: "monitor configuration failed: " + postgres.RedactCredentialValue(err.Error(), creds.Password)}
 		}
-		return domain.HealthStatus{Healthy: false, Reason: "direct db probe failed: " + postgres.RedactCredentialValue(err.Error(), creds.Password)}
+		return domain.HealthStatus{Healthy: false, FailureKind: failureKind, Reason: "direct db probe failed: " + postgres.RedactCredentialValue(err.Error(), creds.Password)}
 	}
 	return domain.HealthStatus{Healthy: true, Reason: "healthy"}
+}
+
+func probeFailureKind(err error) string {
+	if err == nil {
+		return ""
+	}
+	message := strings.ToLower(err.Error())
+	if strings.Contains(message, "role mismatch") || strings.Contains(message, "role sanity mismatch") {
+		return domain.FailureKindRoleMismatch
+	}
+	for _, pattern := range []string{
+		"failed to connect",
+		"connection refused",
+		"connection reset",
+		"context deadline exceeded",
+		"i/o timeout",
+		"dial",
+		"no such host",
+		"timeout",
+	} {
+		if strings.Contains(message, pattern) {
+			return domain.FailureKindConnectFailed
+		}
+	}
+	return domain.FailureKindQueryFailed
 }
 
 func monitorStatusIsConfigurationFailure(status domain.HealthStatus) bool {

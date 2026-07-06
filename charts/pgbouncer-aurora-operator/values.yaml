@@ -86,6 +86,15 @@ status:
   # Local browser highlight window for recently changed status items.
   recentWindow: 1m
 
+# Logging settings.
+logging:
+  # Log encoder. "pretty" prints a human-readable single line per event;
+  # "json" prints structured JSON for log pipelines (CloudWatch/Datadog).
+  format: pretty
+  # Development-mode logging. When true, lowers the level so V(1) trace lines
+  # are shown. Leave false in production.
+  devel: false
+
 # Metrics and status HTTP Service settings.
 metrics:
   service:

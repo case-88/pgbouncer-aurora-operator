@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"github.com/go-logr/logr"
 	"testing"
 	"time"
 
@@ -69,6 +70,77 @@ func TestDiscoveryDueRespectsIntervalAfterInitialFailure(t *testing.T) {
 	}
 }
 
+func TestFailoverWindowUsesHardRefreshInterval(t *testing.T) {
+	now := metav1.Now()
+	last := metav1.NewTime(now.Add(-2 * failoverRefreshInterval))
+	expires := metav1.NewTime(now.Add(10 * time.Second))
+	resource := sampleResource()
+	resource.Status.ObservedGeneration = resource.Generation
+	resource.Status.LastDiscoveryTime = &last
+	resource.Status.LastMonitorTime = &last
+	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{{InstanceName: "db-1", Endpoint: "db-1.example", Port: 5432, Role: v1alpha1.RoleWriter}}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{InstanceName: "db-1", Healthy: true}}
+	resource.Status.FailoverWindow = v1alpha1.FailoverWindowStatus{OldWriter: "db-old", NewWriter: "db-1", StartedAt: &last, ExpiresAt: &expires}
+
+	if !discoveryDue(resource, now) {
+		t.Fatalf("discovery should use failover hard refresh interval")
+	}
+	if !monitorDue(resource, now) {
+		t.Fatalf("monitor should use failover hard refresh interval")
+	}
+
+	expired := metav1.NewTime(now.Add(-time.Second))
+	resource.Status.FailoverWindow.ExpiresAt = &expired
+	if discoveryDue(resource, now) {
+		t.Fatalf("expired failover window should restore discovery interval")
+	}
+	if monitorDue(resource, now) {
+		t.Fatalf("expired failover window should restore monitor interval")
+	}
+}
+
+func TestSchedulerFailoverFastLaneIsolatesActiveWindow(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	resource := sampleResource()
+	resource.Status.ObservedGeneration = resource.Generation
+	old := metav1.NewTime(time.Now().Add(-2 * failoverRefreshInterval))
+	expires := metav1.NewTime(time.Now().Add(defaultFailoverWindow))
+	resource.Status.LastDiscoveryTime = &old
+	resource.Status.LastMonitorTime = &old
+	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{{
+		InstanceName: "db-old", Endpoint: "db-old.example", Port: 5432, Role: v1alpha1.RoleWriter,
+	}}
+	resource.Status.FailoverWindow = v1alpha1.FailoverWindowStatus{
+		OldWriter: "db-old",
+		NewWriter: "db-new",
+		StartedAt: &old,
+		ExpiresAt: &expires,
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource).Build()
+	events := make(chan event.GenericEvent, 4)
+	scheduler := Scheduler{
+		Client: c,
+		Discovery: fakeDiscovery{result: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{
+			Name: "db-new", Endpoint: "db-new.example", Port: 5432, Role: domain.RoleWriter,
+		}}}},
+		Events:    events,
+		Namespace: resource.Namespace,
+		WatchName: "*",
+	}
+
+	scheduler.enqueueDue(ctx)
+	if len(events) != 0 {
+		t.Fatalf("normal lane should not schedule active failover CR, got %d events", len(events))
+	}
+	if len(scheduler.failoverWindowSnapshot()) != 1 {
+		t.Fatalf("active failover CR should be registered in fast lane")
+	}
+
+	scheduler.enqueueFailoverWindow(ctx)
+	requireEvent(t, events, resource.Name)
+}
+
 func TestSchedulerMonitorStatusSkipsStaleTopologySnapshot(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)
@@ -86,7 +158,7 @@ func TestSchedulerMonitorStatusSkipsStaleTopologySnapshot(t *testing.T) {
 	oldDiscovery := domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{Name: "db-old", Endpoint: "db-old.example", Port: 5432, Role: domain.RoleWriter}}}
 	oldPlan := planner.Output{Instances: []domain.InstancePlan{{InstanceObservation: oldDiscovery.Instances[0], Healthy: true}}}
 
-	if err := scheduler.updateMonitorStatus(ctx, oldSnapshot, oldDiscovery, oldPlan, "", metav1.Now()); err != nil {
+	if err := scheduler.updateMonitorStatus(ctx, logr.Discard(), oldSnapshot, oldDiscovery, oldPlan, "", metav1.Now()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -99,6 +171,70 @@ func TestSchedulerMonitorStatusSkipsStaleTopologySnapshot(t *testing.T) {
 	}
 	if updated.Status.LastMonitorTime != nil {
 		t.Fatalf("stale monitor update should not refresh LastMonitorTime: %#v", updated.Status.LastMonitorTime)
+	}
+}
+
+func TestSchedulerDiscoveryStatusOpensFailoverWindow(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	resource := sampleResource()
+	resource.Status.LastAppliedMembership.Writer = []string{"db-old"}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource).Build()
+	scheduler := Scheduler{Client: c}
+	now := metav1.Now()
+	discovery := domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{
+		Name: "db-new", Endpoint: "db-new.example", Port: 5432, Role: domain.RoleWriter,
+	}}}
+
+	if err := scheduler.updateDiscoveryStatus(ctx, resource, discovery, nil, false, now); err != nil {
+		t.Fatal(err)
+	}
+
+	updated := &v1alpha1.PgBouncerAurora{}
+	if err := c.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
+		t.Fatal(err)
+	}
+	window := updated.Status.FailoverWindow
+	if window.OldWriter != "db-old" || window.NewWriter != "db-new" || window.StartedAt == nil || window.ExpiresAt == nil {
+		t.Fatalf("failover window was not opened: %#v", window)
+	}
+	if got := window.ExpiresAt.Sub(window.StartedAt.Time); got != defaultFailoverWindow {
+		t.Fatalf("failover window duration = %s, want %s", got, defaultFailoverWindow)
+	}
+}
+
+func TestSchedulerDiscoveryStatusOpensFailoverWindowFromFreshRDSWriterHint(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	resource := sampleResource()
+	resource.Status.LastAppliedMembership.Writer = []string{"db-old"}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource).Build()
+	scheduler := Scheduler{Client: c}
+	now := metav1.Now()
+	discovery := domain.DiscoveryResult{
+		Trusted: false,
+		Instances: []domain.InstanceObservation{
+			{Name: "db-old", Endpoint: "db-old.example", Port: 5432},
+			{Name: "db-new", Endpoint: "db-new.example", Port: 5432},
+		},
+		RDSMetadataFresh: true,
+		RDSMetadata: []domain.RDSMetadataObservation{
+			{InstanceName: "db-old", IsClusterWriter: false, ClusterWriterKnown: true},
+			{InstanceName: "db-new", IsClusterWriter: true, ClusterWriterKnown: true},
+		},
+	}
+
+	if err := scheduler.updateDiscoveryStatus(ctx, resource, discovery, nil, false, now); err != nil {
+		t.Fatal(err)
+	}
+
+	updated := &v1alpha1.PgBouncerAurora{}
+	if err := c.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
+		t.Fatal(err)
+	}
+	window := updated.Status.FailoverWindow
+	if window.OldWriter != "db-old" || window.NewWriter != "db-new" || window.StartedAt == nil || window.ExpiresAt == nil {
+		t.Fatalf("fresh RDS writer hint should open failover window: %#v", window)
 	}
 }
 
@@ -116,7 +252,7 @@ func TestSchedulerMonitorStatusSkipsOlderJobSnapshot(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(current).Build()
 	scheduler := Scheduler{Client: c}
 
-	if err := scheduler.updateMonitorStatus(ctx, oldSnapshot, oldDiscovery, oldPlan, "", metav1.Time{Time: current.Status.LastMonitorTime.Add(-time.Second)}); err != nil {
+	if err := scheduler.updateMonitorStatus(ctx, logr.Discard(), oldSnapshot, oldDiscovery, oldPlan, "", metav1.Time{Time: current.Status.LastMonitorTime.Add(-time.Second)}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -126,6 +262,46 @@ func TestSchedulerMonitorStatusSkipsOlderJobSnapshot(t *testing.T) {
 	}
 	if len(updated.Status.Instances) != 1 || !updated.Status.Instances[0].Healthy || updated.Status.Instances[0].Reason != "new" {
 		t.Fatalf("older monitor job overwrote newer health: %#v", updated.Status.Instances)
+	}
+}
+
+func TestSchedulerMonitorStatusOpensFailoverWindowOnWriterRoleMismatch(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	resource := sampleResource()
+	resource.Spec.Monitor.FailureThreshold = 3
+	resource.Status.LastAppliedMembership.Writer = []string{"db-old"}
+	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{
+		{InstanceName: "db-old", Endpoint: "db-old.example", Port: 5432, Role: v1alpha1.RoleWriter},
+		{InstanceName: "db-new", Endpoint: "db-new.example", Port: 5432, Role: v1alpha1.RoleReader},
+	}
+	resource.Status.TopologyHash = hashObject(resource.Status.LastKnownTopology.Instances)
+	discovery := domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{
+		{Name: "db-old", Endpoint: "db-old.example", Port: 5432, Role: domain.RoleWriter},
+		{Name: "db-new", Endpoint: "db-new.example", Port: 5432, Role: domain.RoleReader},
+	}}
+	plan := planner.Output{Instances: []domain.InstancePlan{{
+		InstanceObservation: domain.InstanceObservation{Name: "db-old", Endpoint: "db-old.example", Port: 5432, Role: domain.RoleWriter},
+		RawHealthy:          false,
+		Healthy:             false,
+		ConsecutiveFailures: 3,
+		Reason:              "role mismatch: discovery=writer monitor=reader",
+	}}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource).Build()
+	scheduler := Scheduler{Client: c}
+	now := metav1.Now()
+
+	if err := scheduler.updateMonitorStatus(ctx, logr.Discard(), resource, discovery, plan, "", now); err != nil {
+		t.Fatal(err)
+	}
+
+	updated := &v1alpha1.PgBouncerAurora{}
+	if err := c.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
+		t.Fatal(err)
+	}
+	window := updated.Status.FailoverWindow
+	if window.OldWriter != "db-old" || window.NewWriter != "" || window.StartedAt == nil || window.ExpiresAt == nil {
+		t.Fatalf("monitor role mismatch should open failover suspicion window: %#v", window)
 	}
 }
 
@@ -275,7 +451,7 @@ func TestSchedulerMonitorJobUpdatesHealthAndEnqueuesReconcile(t *testing.T) {
 	events := make(chan event.GenericEvent, 4)
 	scheduler := Scheduler{
 		Client:  c,
-		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{"db-1": {Healthy: true, Reason: "healthy", ReadyReplicas: 1}}},
+		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{"db-1": {Healthy: true, Reason: "healthy", ReadyReplicas: 2, PodsReady: true}}},
 		Events:  events,
 	}
 
@@ -288,11 +464,79 @@ func TestSchedulerMonitorJobUpdatesHealthAndEnqueuesReconcile(t *testing.T) {
 	if updated.Status.LastMonitorTime == nil || len(updated.Status.Instances) != 1 {
 		t.Fatalf("monitor status not updated: %#v", updated.Status)
 	}
-	if !updated.Status.Instances[0].Healthy || updated.Status.Instances[0].ReadyReplicas != 1 {
+	if !updated.Status.Instances[0].Healthy || updated.Status.Instances[0].ReadyReplicas != 2 {
 		t.Fatalf("instance health = %#v", updated.Status.Instances[0])
 	}
 	if len(events) != 1 {
 		t.Fatalf("expected reconcile event, got %d", len(events))
+	}
+}
+
+func TestSchedulerMonitorJobSkipsTrafficNoneInstances(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	resource := sampleResource()
+	resource.Status.ObservedGeneration = resource.Generation
+	old := metav1.NewTime(time.Now().Add(-time.Minute))
+	resource.Status.LastDiscoveryTime = &old
+	resource.Status.LastMonitorTime = &old
+	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{
+		{InstanceName: "db-writer", Endpoint: "db-writer.example", Port: 5432, Role: v1alpha1.RoleWriter},
+		{InstanceName: "db-reader", Endpoint: "db-reader.example", Port: 5432, Role: v1alpha1.RoleReader},
+	}
+	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
+		InstanceName: "db-reader",
+		Role:         v1alpha1.RoleReader,
+		Reason:       v1alpha1.MissingInstanceReasonRDSDeleting,
+		MissingCount: 3,
+	}}
+	resource.Status.Conditions = []metav1.Condition{{Type: "DiscoveryTrusted", Status: metav1.ConditionTrue, Reason: "DiscoveryTrusted"}}
+	monitor := &recordingMonitor{health: map[string]domain.HealthStatus{
+		"db-writer": {Healthy: true, Reason: "healthy", ReadyReplicas: 1, PodsReady: true},
+	}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource).Build()
+	scheduler := Scheduler{Client: c, Monitor: monitor}
+
+	scheduler.runMonitorJob(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace})
+
+	if len(monitor.instances) != 1 || monitor.instances[0].Name != "db-writer" {
+		t.Fatalf("traffic=none reader must not be probed: %#v", monitor.instances)
+	}
+}
+
+func TestSchedulerMonitorStatusDoesNotPersistReconstructedFailoverWindow(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	now := metav1.Now()
+	resource := sampleResource()
+	resource.Status.LastAppliedMembership.Writer = []string{"db-new"}
+	resource.Status.LastAppliedMembership.Reader = []string{"db-new", "db-old"}
+	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{{InstanceName: "db-new", Endpoint: "db-new.example", Port: 5432, Role: v1alpha1.RoleWriter}}
+	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
+		InstanceName:     "db-old",
+		Role:             v1alpha1.RoleWriter,
+		MissingCount:     5,
+		FirstMissingTime: &now,
+		LastMissingTime:  &now,
+	}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource).Build()
+	scheduler := Scheduler{Client: c}
+	discovery := domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{Name: "db-new", Endpoint: "db-new.example", Port: 5432, Role: domain.RoleWriter}}}
+	plan := planner.Output{
+		Instances:  []domain.InstancePlan{{InstanceObservation: discovery.Instances[0], Healthy: true, ReadyReplicas: 1}},
+		Membership: domain.ServiceMembership{Writer: []string{"db-new"}, Reader: []string{"db-new"}},
+	}
+
+	if err := scheduler.updateMonitorStatus(ctx, logr.Discard(), resource, discovery, plan, "", now); err != nil {
+		t.Fatal(err)
+	}
+
+	updated := &v1alpha1.PgBouncerAurora{}
+	if err := c.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.Status.FailoverWindow.ExpiresAt != nil {
+		t.Fatalf("reconstructed missing-writer window must not be persisted to status: %#v", updated.Status.FailoverWindow)
 	}
 }
 
@@ -305,50 +549,5 @@ func requireEvent(t *testing.T, events <-chan event.GenericEvent, name string) {
 		}
 	case <-time.After(time.Second):
 		t.Fatalf("timed out waiting for reconcile event for %s", name)
-	}
-}
-
-func TestSchedulerMonitorJobRecordsZoneAwareFrozenCondition(t *testing.T) {
-	ctx := context.Background()
-	scheme := testScheme(t)
-	resource := sampleResource()
-	resource.Status.ObservedGeneration = resource.Generation
-	now := metav1.Now()
-	resource.Status.LastDiscoveryTime = &now
-	resource.Spec.TopologyPolicy.ZoneAware.Enabled = boolPtr(true)
-	resource.Spec.TopologyPolicy.ZoneAware.ConflictPolicy = v1alpha1.ZoneAwareConflictFail
-	resource.Spec.TopologyPolicy.ZoneAware.TopologyKey = "topology.kubernetes.io/zone"
-	resource.Spec.PgBouncer.NodeSelector = map[string]string{"topology.kubernetes.io/zone": "ap-northeast-2a"}
-	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{{
-		InstanceName: "db-1", Endpoint: "db-1.example", Port: 5432, Role: v1alpha1.RoleWriter, AvailabilityZone: "ap-northeast-2a",
-	}, {
-		InstanceName: "db-2", Endpoint: "db-2.example", Port: 5432, Role: v1alpha1.RoleReader, AvailabilityZone: "ap-northeast-2c",
-	}}
-	resource.Status.Conditions = []metav1.Condition{{Type: "DiscoveryTrusted", Status: metav1.ConditionTrue, Reason: "DiscoveryTrusted"}}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource).Build()
-	events := make(chan event.GenericEvent, 4)
-	scheduler := Scheduler{
-		Client: c,
-		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{
-			"db-1": {Healthy: true, Reason: "healthy", ReadyReplicas: 1},
-			"db-2": {Healthy: true, Reason: "healthy", ReadyReplicas: 1},
-		}},
-		Events: events,
-	}
-
-	scheduler.runMonitorJob(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace})
-
-	updated := &v1alpha1.PgBouncerAurora{}
-	if err := c.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
-		t.Fatal(err)
-	}
-	if !hasCondition(updated.Status.Conditions, "Frozen", metav1.ConditionTrue) {
-		t.Fatalf("monitor job must record zone-policy-applied Frozen condition: %#v", updated.Status.Conditions)
-	}
-	if !hasCondition(updated.Status.Conditions, "Reconciled", metav1.ConditionFalse) {
-		t.Fatalf("monitor job must record Reconciled=False for frozen plan: %#v", updated.Status.Conditions)
-	}
-	if !hasCondition(updated.Status.Conditions, "ZoneAwareConflict", metav1.ConditionTrue) {
-		t.Fatalf("monitor job must record ZoneAwareConflict=True: %#v", updated.Status.Conditions)
 	}
 }

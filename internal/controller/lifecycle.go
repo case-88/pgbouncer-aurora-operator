@@ -1,0 +1,65 @@
+package controller
+
+import (
+	"context"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/planner"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
+)
+
+func (r *PgBouncerAuroraReconciler) cleanupRemovedInstanceResources(
+	ctx context.Context,
+	resource *v1alpha1.PgBouncerAurora,
+	discovery domain.DiscoveryResult,
+	plan planner.Output,
+	discoveryRan bool,
+	missingInstances []v1alpha1.MissingInstanceStatus,
+	now metav1.Time,
+) ([]v1alpha1.MissingInstanceStatus, error) {
+	_ = discoveryRan
+	// Never delete anything off untrusted topology; a discovery blip must not be
+	// read as an instance removal.
+	if !discovery.Trusted {
+		return missingInstances, nil
+	}
+	lifecycle := planner.InstanceLifecycleStateFor(resource, plan, missingInstances, now)
+	current := domain.DiscoveredInstanceSet(discovery.Instances)
+	remaining := make([]v1alpha1.MissingInstanceStatus, 0, len(missingInstances))
+	for _, missing := range missingInstances {
+		// Keep tracking anything that reappeared or whose retention has not expired;
+		// only actually-due removals fall through to resource deletion.
+		if current[missing.InstanceName] || !lifecycle.DeletionDue[missing.InstanceName] {
+			remaining = append(remaining, missing)
+			continue
+		}
+		if err := r.deleteInstanceResources(ctx, resource, missing.InstanceName); err != nil {
+			return nil, err
+		}
+		ctrl.LoggerFrom(ctx).Info("instance resources deleted: " + missing.InstanceName + " (retention expired)")
+	}
+	return remaining, nil
+}
+
+func (r *PgBouncerAuroraReconciler) deleteInstanceResources(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instanceName string) error {
+	name := render.InstanceResourceName(resource.Name, instanceName)
+	objects := []client.Object{
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: resource.Namespace}},
+		&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: resource.Namespace}},
+		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: resource.Namespace}},
+	}
+	for _, object := range objects {
+		if err := r.Delete(ctx, object); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+	return nil
+}

@@ -9,6 +9,9 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -16,6 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 )
 
 func TestRefreshBuildsSnapshotFromCRStatus(t *testing.T) {
@@ -42,8 +46,11 @@ func TestRefreshBuildsSnapshotFromCRStatus(t *testing.T) {
 	degraded.Status.Conditions = []metav1.Condition{
 		{Type: "Degraded", Status: metav1.ConditionTrue, Reason: "MonitorFailed"},
 	}
+	readyDeployment := statusDeployment("ready-ready-w", "ready", "ready-w")
+	readyService := statusService("ready-writer", "ready", string(v1alpha1.RoleWriter))
+	readyEndpointSlice := statusEndpointSlice("ready-writer-abc", "ready-writer", 1, 2)
 	ignored := statusResource("ignored", "Ready")
-	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ready, degraded, ignored).Build()
+	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ready, degraded, ignored, readyDeployment, readyService, readyEndpointSlice).Build()
 	server := NewServer(Options{Reader: client, Namespace: "db-pgbouncer", WatchName: "*", RefreshMinInterval: time.Second})
 
 	if err := server.Refresh(context.Background()); err != nil {
@@ -77,6 +84,21 @@ func TestRefreshBuildsSnapshotFromCRStatus(t *testing.T) {
 	}
 	if readyStatus.OperatorClaim.OperatorID != "db/operator" || readyStatus.OperatorClaim.LeaseName != "pgba-claim-ready" || readyStatus.OperatorClaim.LastClaimTime == nil {
 		t.Fatalf("operator claim missing from snapshot: %#v", readyStatus.OperatorClaim)
+	}
+	if len(readyStatus.Kubernetes.Deployments) != 1 ||
+		readyStatus.Kubernetes.Deployments[0].Name != "ready-ready-w" ||
+		readyStatus.Kubernetes.Deployments[0].ReadyReplicas != 1 {
+		t.Fatalf("deployment status missing from snapshot: %#v", readyStatus.Kubernetes.Deployments)
+	}
+	if len(readyStatus.Kubernetes.Services) != 1 ||
+		readyStatus.Kubernetes.Services[0].Name != "ready-writer" ||
+		readyStatus.Kubernetes.Services[0].Selector[render.LabelTraffic] != render.TrafficTrueValue {
+		t.Fatalf("service status missing from snapshot: %#v", readyStatus.Kubernetes.Services)
+	}
+	if len(readyStatus.Kubernetes.EndpointSlices) != 1 ||
+		readyStatus.Kubernetes.EndpointSlices[0].Ready != 1 ||
+		readyStatus.Kubernetes.EndpointSlices[0].Endpoints != 2 {
+		t.Fatalf("endpoint slice status missing from snapshot: %#v", readyStatus.Kubernetes.EndpointSlices)
 	}
 }
 
@@ -147,6 +169,74 @@ func statusResource(name string, state string) *v1alpha1.PgBouncerAurora {
 		resource.Status.Conditions = []metav1.Condition{{Type: "Degraded", Status: metav1.ConditionTrue, Reason: "Test"}}
 	}
 	return resource
+}
+
+func statusDeployment(name string, cluster string, instance string) *appsv1.Deployment {
+	replicas := int32(2)
+	return &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: "db-pgbouncer",
+			Labels: map[string]string{
+				render.LabelManagedBy: render.ManagedByValue,
+				render.LabelCluster:   render.ClusterLabelValue(cluster),
+				render.LabelInstance:  instance,
+			},
+			Generation: 3,
+		},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: &replicas,
+			Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+				render.LabelRole:    string(v1alpha1.RoleWriter),
+				render.LabelTraffic: render.TrafficTrueValue,
+			}}},
+		},
+		Status: appsv1.DeploymentStatus{
+			ObservedGeneration: 3,
+			ReadyReplicas:      1,
+			UpdatedReplicas:    2,
+			AvailableReplicas:  1,
+		},
+	}
+}
+
+func statusService(name string, cluster string, role string) *corev1.Service {
+	return &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: "db-pgbouncer",
+			Labels: map[string]string{
+				render.LabelManagedBy:   render.ManagedByValue,
+				render.LabelCluster:     render.ClusterLabelValue(cluster),
+				render.LabelServiceRole: role,
+			},
+		},
+		Spec: corev1.ServiceSpec{
+			Type: corev1.ServiceTypeClusterIP,
+			Selector: map[string]string{
+				render.LabelManagedBy: render.ManagedByValue,
+				render.LabelCluster:   render.ClusterLabelValue(cluster),
+				render.LabelWriter:    "true",
+				render.LabelTraffic:   render.TrafficTrueValue,
+			},
+		},
+	}
+}
+
+func statusEndpointSlice(name string, service string, ready int, total int) *discoveryv1.EndpointSlice {
+	endpoints := make([]discoveryv1.Endpoint, 0, total)
+	for i := 0; i < total; i++ {
+		isReady := i < ready
+		endpoints = append(endpoints, discoveryv1.Endpoint{Conditions: discoveryv1.EndpointConditions{Ready: &isReady}})
+	}
+	return &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: "db-pgbouncer",
+			Labels:    map[string]string{discoveryv1.LabelServiceName: service},
+		},
+		Endpoints: endpoints,
+	}
 }
 
 func testScheme() *runtime.Scheme {

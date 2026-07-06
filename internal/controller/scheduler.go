@@ -22,19 +22,23 @@ import (
 )
 
 type Scheduler struct {
-	Client    client.Client
-	APIReader client.Reader
-	Discovery Discovery
-	Monitor   Monitor
-	Events    chan<- event.GenericEvent
-	Namespace string
-	WatchName string
-	Tick      time.Duration
-	Log       logr.Logger
-	Ownership *OwnershipManager
+	Client              client.Client
+	APIReader           client.Reader
+	Discovery           Discovery
+	Monitor             Monitor
+	Events              chan<- event.GenericEvent
+	RDSMetadataRequests chan<- RDSMetadataRefreshRequest
+	Namespace           string
+	WatchName           string
+	Tick                time.Duration
+	Log                 logr.Logger
+	Ownership           *OwnershipManager
+	MetadataCompletions *RDSMetadataCompletions
 
 	inFlightMu              sync.Mutex
 	inFlight                map[string]struct{}
+	failoverWindowMu        sync.Mutex
+	failoverWindowKeys      map[types.NamespacedName]time.Time
 	claimIntervalWarningMu  sync.Mutex
 	claimIntervalWarningKey map[types.NamespacedName]string
 }
@@ -43,6 +47,8 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	tick := s.tick()
 	ticker := time.NewTicker(tick)
 	defer ticker.Stop()
+	failoverTicker := time.NewTicker(failoverRefreshInterval)
+	defer failoverTicker.Stop()
 	if s.Log.GetSink() == nil {
 		s.Log = ctrl.Log.WithName("scheduler")
 	}
@@ -51,14 +57,18 @@ func (s *Scheduler) Start(ctx context.Context) error {
 		"namespace", s.Namespace,
 		"watchName", s.WatchName,
 		"tick", tick.String(),
+		"failoverTick", failoverRefreshInterval.String(),
 	)
 	s.logManagedResources(ctx)
+	s.enqueueDueJobs(ctx)
 	for {
-		s.enqueueDueJobs(ctx)
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
+			s.enqueueDueJobs(ctx)
+		case <-failoverTicker.C:
+			s.enqueueFailoverWindow(ctx)
 		}
 	}
 }
@@ -121,6 +131,36 @@ func (s *Scheduler) enqueueDueJobs(ctx context.Context) {
 		}
 		s.warnIfClaimIntervalExceedsTTL(resource)
 		key := types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}
+		if domain.FailoverWindowActive(resource, now) {
+			s.activateFailoverWindow(key, resource.Status.FailoverWindow.ExpiresAt)
+			continue
+		}
+		s.deactivateFailoverWindow(key)
+		if discoveryMetadataDue(resource, s.MetadataCompletions, now) {
+			s.enqueueJob(ctx, "discovery", key, s.runDiscoveryJob)
+		}
+		if monitorDue(resource, now) && len(resource.Status.LastKnownTopology.Instances) > 0 {
+			s.enqueueJob(ctx, "monitor", key, s.runMonitorJob)
+		}
+	}
+}
+
+func (s *Scheduler) enqueueFailoverWindow(ctx context.Context) {
+	for _, key := range s.failoverWindowSnapshot() {
+		resource := &v1alpha1.PgBouncerAurora{}
+		if err := s.getResource(ctx, key, resource); err != nil {
+			if client.IgnoreNotFound(err) != nil {
+				s.Log.Error(err, "failover fast lane get failed", "namespace", key.Namespace, "cr", key.Name)
+			}
+			s.deactivateFailoverWindow(key)
+			continue
+		}
+		now := metav1.Now()
+		if !schedulerMatchesWatchName(s.WatchName, resource.Name) || !domain.FailoverWindowActive(resource, now) {
+			s.deactivateFailoverWindow(key)
+			continue
+		}
+		s.warnIfClaimIntervalExceedsTTL(resource)
 		if discoveryDue(resource, now) {
 			s.enqueueJob(ctx, "discovery", key, s.runDiscoveryJob)
 		}
@@ -130,11 +170,87 @@ func (s *Scheduler) enqueueDueJobs(ctx context.Context) {
 	}
 }
 
+func (s *Scheduler) activateFailoverWindow(key types.NamespacedName, expiresAt *metav1.Time) {
+	if expiresAt == nil {
+		return
+	}
+	s.failoverWindowMu.Lock()
+	defer s.failoverWindowMu.Unlock()
+	if s.failoverWindowKeys == nil {
+		s.failoverWindowKeys = map[types.NamespacedName]time.Time{}
+	}
+	previous, existed := s.failoverWindowKeys[key]
+	s.failoverWindowKeys[key] = expiresAt.Time
+	if !existed && s.Log.GetSink() != nil {
+		s.Log.Info("failover window opened: fast refresh until "+expiresAt.UTC().Format("15:04:05Z"),
+			"namespace", key.Namespace,
+			"cr", key.Name,
+		)
+		return
+	}
+	if existed && !previous.Equal(expiresAt.Time) && s.Log.GetSink() != nil {
+		s.Log.V(1).Info("failover window deadline updated",
+			"namespace", key.Namespace,
+			"cr", key.Name,
+			"expiresAt", expiresAt.Format(time.RFC3339Nano),
+		)
+	}
+}
+
+func (s *Scheduler) deactivateFailoverWindow(key types.NamespacedName) {
+	s.failoverWindowMu.Lock()
+	defer s.failoverWindowMu.Unlock()
+	if len(s.failoverWindowKeys) == 0 {
+		return
+	}
+	if _, existed := s.failoverWindowKeys[key]; !existed {
+		return
+	}
+	delete(s.failoverWindowKeys, key)
+	if s.Log.GetSink() != nil {
+		s.Log.Info("failover window closed: normal refresh resumed",
+			"namespace", key.Namespace,
+			"cr", key.Name,
+		)
+	}
+}
+
+func (s *Scheduler) failoverWindowSnapshot() []types.NamespacedName {
+	s.failoverWindowMu.Lock()
+	defer s.failoverWindowMu.Unlock()
+	if len(s.failoverWindowKeys) == 0 {
+		return nil
+	}
+	now := time.Now()
+	keys := make([]types.NamespacedName, 0, len(s.failoverWindowKeys))
+	for key, expiresAt := range s.failoverWindowKeys {
+		if !expiresAt.After(now) {
+			delete(s.failoverWindowKeys, key)
+			continue
+		}
+		keys = append(keys, key)
+	}
+	return keys
+}
+
+func (s *Scheduler) syncFailoverWindowKey(ctx context.Context, key types.NamespacedName) {
+	resource := &v1alpha1.PgBouncerAurora{}
+	if err := s.getResource(ctx, key, resource); err != nil {
+		s.deactivateFailoverWindow(key)
+		return
+	}
+	if domain.FailoverWindowActive(resource, metav1.Now()) {
+		s.activateFailoverWindow(key, resource.Status.FailoverWindow.ExpiresAt)
+		return
+	}
+	s.deactivateFailoverWindow(key)
+}
+
 func (s *Scheduler) enqueueJob(ctx context.Context, kind string, key types.NamespacedName, run func(context.Context, types.NamespacedName)) {
 	if !s.markInFlight(kind, key) {
 		return
 	}
-	s.Log.V(1).Info("scheduled job", "kind", kind, "namespace", key.Namespace, "cr", key.Name)
+	ctrl.Log.WithName(kind).V(1).Info("scheduled", "namespace", key.Namespace, "cr", key.Name)
 	go func() {
 		defer s.clearInFlight(kind, key)
 		if ctx.Err() != nil {
@@ -158,7 +274,7 @@ func (s *Scheduler) enqueueReconcile(ctx context.Context, key types.NamespacedNa
 }
 
 func (s *Scheduler) runDiscoveryJob(ctx context.Context, key types.NamespacedName) {
-	log := s.Log.WithValues("kind", "discovery", "namespace", key.Namespace, "cr", key.Name)
+	log := ctrl.Log.WithName("discovery").WithValues("namespace", key.Namespace, "cr", key.Name)
 	startedAt := time.Now()
 	if s.Discovery == nil {
 		log.Info("discovery skipped: provider not configured")
@@ -171,7 +287,7 @@ func (s *Scheduler) runDiscoveryJob(ctx context.Context, key types.NamespacedNam
 		}
 		return
 	}
-	if !schedulerMatchesWatchName(s.WatchName, resource.Name) || !discoveryDue(resource, metav1.Now()) {
+	if !schedulerMatchesWatchName(s.WatchName, resource.Name) || !discoveryMetadataDue(resource, s.MetadataCompletions, metav1.Now()) {
 		return
 	}
 	now := metav1.Now()
@@ -193,43 +309,27 @@ func (s *Scheduler) runDiscoveryJob(ctx context.Context, key types.NamespacedNam
 		discovery = domain.DiscoveryResult{Trusted: false, Reason: fmt.Sprintf("discovery errored: %v", err)}
 		discoveryFailed = true
 	}
-	missing := missingInstancesFor(resource, discovery, true, now)
+	missing := planner.MissingInstancesFor(resource, discovery, true, now)
 	if err := s.updateDiscoveryStatus(ctx, resource, discovery, missing, discoveryFailed, now); err != nil {
 		log.Error(err, "discovery status update failed")
 		return
 	}
+	s.syncFailoverWindowKey(ctx, key)
 	if discoveryFailed {
-		failureCount := nextDiscoveryFailureCount(resource, discoveryFailed)
-		threshold := discoveryFailureThreshold(resource)
-		message := "discovery failed"
-		if discovery.Trusted {
-			message = "transient discovery failure; using cached topology"
-		} else if failureCount >= threshold || len(resource.Status.LastKnownTopology.Instances) == 0 {
-			message = "discovery failure threshold reached; topology will freeze"
-		}
-		log.Error(logReasonError(discovery.Reason), message,
-			"trusted", discovery.Trusted,
-			"cached", discovery.Trusted,
-			"failureCount", failureCount,
-			"threshold", threshold,
-			"reason", truncateLogValue(discovery.Reason),
-		)
+		logDiscoveryFailure(log, resource, discovery, discoveryFailed)
 	}
 	if discovery.Trusted && topologyChanged(discovery.Instances, resource.Status.LastKnownTopology.Instances) {
-		diff := topologyDiffForLog(discovery.Instances, resource.Status.LastKnownTopology.Instances)
-		log.Info("topology changed",
-			"added", diff.Added,
-			"removed", diff.Removed,
-			"changed", diff.Changed,
+		writer := countDiscoveredRole(discovery.Instances, domain.RoleWriter)
+		reader := countDiscoveredRole(discovery.Instances, domain.RoleReader)
+		log.Info(discoveryTopologyMessage(discovery.Instances, resource.Status.LastKnownTopology.Instances, writer, reader),
 			"instances", len(discovery.Instances),
-			"writer", countDiscoveredRole(discovery.Instances, domain.RoleWriter),
-			"reader", countDiscoveredRole(discovery.Instances, domain.RoleReader),
-			"topologyHashBefore", resource.Status.TopologyHash,
-			"topologyHashAfter", hashObject(topologyStatus(discovery.Instances)),
+			"writer", writer,
+			"reader", reader,
 		)
+		requestRDSMetadataRefresh(s.RDSMetadataRequests, resource, discovery, resource.Status.LastKnownTopology.Instances, log)
 	}
 	log.V(1).Info("discovery completed",
-		"duration", time.Since(startedAt).String(),
+		"duration", formatSeconds(time.Since(startedAt)),
 		"trusted", discovery.Trusted,
 		"failed", discoveryFailed,
 		"reason", truncateLogValue(discovery.Reason),
@@ -241,7 +341,7 @@ func (s *Scheduler) runDiscoveryJob(ctx context.Context, key types.NamespacedNam
 }
 
 func (s *Scheduler) runMonitorJob(ctx context.Context, key types.NamespacedName) {
-	log := s.Log.WithValues("kind", "monitor", "namespace", key.Namespace, "cr", key.Name)
+	log := ctrl.Log.WithName("monitor").WithValues("namespace", key.Namespace, "cr", key.Name)
 	startedAt := time.Now()
 	if s.Monitor == nil {
 		log.V(1).Info("monitor skipped: provider not configured")
@@ -270,7 +370,7 @@ func (s *Scheduler) runMonitorJob(ctx context.Context, key types.NamespacedName)
 	if !claimed {
 		return
 	}
-	health, err := s.Monitor.Check(ctx, resource, discovery.Instances)
+	health, err := s.Monitor.Check(ctx, resource, monitorDiscoveryInstances(resource, discovery, now))
 	monitorErr := ""
 	if err != nil {
 		health = healthFromStatus(resource.Status.Instances)
@@ -282,47 +382,58 @@ func (s *Scheduler) runMonitorJob(ctx context.Context, key types.NamespacedName)
 		Discovered:       discovery.Instances,
 		Health:           health,
 		CachedHealth:     err != nil,
-		MissingInstances: cloneMissingInstances(resource.Status.MissingInstances),
+		MissingInstances: domain.CloneMissingInstances(resource.Status.MissingInstances),
+		RDSMetadataFresh: discovery.RDSMetadataFresh,
+		RDSMetadata:      discovery.RDSMetadata,
+		Now:              now,
 	})
-	// Mirror the reconciler plan pipeline so the conditions this job records
-	// (Frozen/Reconciled/ZoneAwareConflict) do not flap against the ones the
-	// reconciler computes from its zone-policy-applied plan.
-	applyZoneAwareConflictPolicy(resource, &plan)
-	if err := s.updateMonitorStatus(ctx, resource, discovery, plan, monitorErr, now); err != nil {
+	if err := s.updateMonitorStatus(ctx, log, resource, discovery, plan, monitorErr, now); err != nil {
 		log.Error(err, "monitor status update failed")
 		return
 	}
+	s.syncFailoverWindowKey(ctx, key)
 	rawHealthy := countHealthy(health)
 	rawUnhealthy := countUnhealthy(health)
 	effectiveHealthy := countPlanHealthy(plan.Instances)
 	effectiveUnhealthy := countPlanUnhealthy(plan.Instances)
 	if monitorErr != "" {
-		log.Error(logReasonError(monitorErr), "monitor failed; using cached health",
-			"cached", true,
-			"healthy", rawHealthy,
-			"unhealthy", rawUnhealthy,
+		// A probe failure falls back to cached health and self-heals on the
+		// next tick, so it is a trace, not an Error.
+		log.V(1).Info("monitor probe failed; using cached health",
+			"probedHealthy", rawHealthy,
+			"probedUnhealthy", rawUnhealthy,
 			"instances", len(health),
-			"error", truncateLogValue(monitorErr),
+			"reason", truncateLogValue(monitorErr),
 		)
 	}
-	if monitorErr == "" {
-		logMonitorHealthEvents(log, rawHealthy, rawUnhealthy, plan.Instances, healthDiffForLog(resource.Status.Instances, plan.Instances))
+	if monitorErr == "" && rawUnhealthy > 0 {
+		log.V(1).Info("monitor probed unhealthy backends",
+			"probedHealthy", rawHealthy,
+			"probedUnhealthy", rawUnhealthy,
+			"instances", len(health),
+		)
 	}
 	log.V(1).Info("monitor completed",
-		"duration", time.Since(startedAt).String(),
-		"error", truncateLogValue(monitorErr),
-		"rawHealthy", rawHealthy,
-		"rawUnhealthy", rawUnhealthy,
-		"effectiveHealthy", effectiveHealthy,
-		"effectiveUnhealthy", effectiveUnhealthy,
+		"duration", formatSeconds(time.Since(startedAt)),
+		"reason", truncateLogValue(monitorErr),
+		"probedHealthy", rawHealthy,
+		"probedUnhealthy", rawUnhealthy,
+		"healthy", effectiveHealthy,
+		"unhealthy", effectiveUnhealthy,
 		"instances", len(health),
 	)
 	s.enqueueReconcile(ctx, key)
 }
 
-func (s *Scheduler) updateDiscoveryStatus(ctx context.Context, resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, missing []v1alpha1.MissingInstanceStatus, discoveryFailed bool, now metav1.Time) error {
-	key := types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+// mutateStatusWithRetry is the shared write skeleton for the scheduled jobs'
+// partial status projections: re-read fresh, verify claim ownership, apply the
+// caller's mutation (which returns false to skip, e.g. on a staleness guard),
+// and only issue the update when the status actually changed. Each job still
+// owns which slice of status it writes.
+func (s *Scheduler) mutateStatusWithRetry(ctx context.Context, key types.NamespacedName, now metav1.Time, mutate func(fresh *v1alpha1.PgBouncerAurora) bool) (bool, error) {
+	updated := false
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		updated = false
 		fresh := &v1alpha1.PgBouncerAurora{}
 		if err := s.getResource(ctx, key, fresh); err != nil {
 			return err
@@ -333,10 +444,26 @@ func (s *Scheduler) updateDiscoveryStatus(ctx context.Context, resource *v1alpha
 			}
 			return err
 		}
-		if fresh.Status.LastDiscoveryTime != nil && fresh.Status.LastDiscoveryTime.After(now.Time) {
+		beforeStatus := hashObject(fresh.Status)
+		if !mutate(fresh) {
 			return nil
 		}
-		beforeStatus := hashObject(fresh.Status)
+		if beforeStatus == hashObject(fresh.Status) {
+			return nil
+		}
+		updated = true
+		return s.Client.Status().Update(ctx, fresh)
+	})
+	return updated, err
+}
+
+func (s *Scheduler) updateDiscoveryStatus(ctx context.Context, resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, missing []v1alpha1.MissingInstanceStatus, discoveryFailed bool, now metav1.Time) error {
+	key := types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}
+	_, err := s.mutateStatusWithRetry(ctx, key, now, func(fresh *v1alpha1.PgBouncerAurora) bool {
+		// A newer discovery pass already recorded its result; do not go backwards.
+		if fresh.Status.LastDiscoveryTime != nil && fresh.Status.LastDiscoveryTime.After(now.Time) {
+			return false
+		}
 		fresh.Status.LastDiscoveryTime = &now
 		if discoveryFailed {
 			fresh.Status.ConsecutiveDiscoveryFailures++
@@ -348,45 +475,48 @@ func (s *Scheduler) updateDiscoveryStatus(ctx context.Context, resource *v1alpha
 			fresh.Status.MissingInstances = missing
 			fresh.Status.TopologyHash = hashObject(fresh.Status.LastKnownTopology.Instances)
 		}
+		fresh.Status.FailoverWindow = failoverWindowStatus(fresh.Status.FailoverWindow, fresh, discovery, planner.Output{}, now)
 		fresh.Status.Conditions = discoveryOnlyConditions(fresh.Status.Conditions, discovery, discoveryFailed, now)
-		if beforeStatus == hashObject(fresh.Status) {
-			return nil
-		}
-		return s.Client.Status().Update(ctx, fresh)
+		return true
 	})
+	return err
 }
 
-func (s *Scheduler) updateMonitorStatus(ctx context.Context, resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, plan planner.Output, monitorErr string, now metav1.Time) error {
+func (s *Scheduler) updateMonitorStatus(ctx context.Context, log logr.Logger, resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, plan planner.Output, monitorErr string, now metav1.Time) error {
 	key := types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}
 	monitorTopologyHash := hashObject(topologyStatus(discovery.Instances))
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		fresh := &v1alpha1.PgBouncerAurora{}
-		if err := s.getResource(ctx, key, fresh); err != nil {
-			return err
-		}
-		if err := s.ensureClaimOwner(ctx, fresh, now); err != nil {
-			if IsNotClaimOwner(err) {
-				return nil
-			}
-			return err
-		}
+	var healthDiff healthLogDiff
+	var fallbackMessage string
+	updated, err := s.mutateStatusWithRetry(ctx, key, now, func(fresh *v1alpha1.PgBouncerAurora) bool {
+		// A newer monitor pass already recorded its result; do not go backwards.
 		if fresh.Status.LastMonitorTime != nil && fresh.Status.LastMonitorTime.After(now.Time) {
-			return nil
+			return false
 		}
+		// Health was probed against a different topology than the one recorded in
+		// status; discard it rather than mixing snapshots.
 		if fresh.Status.TopologyHash != "" && monitorTopologyHash != "" && fresh.Status.TopologyHash != monitorTopologyHash {
-			return nil
+			return false
 		}
-		beforeStatus := hashObject(fresh.Status)
+		// Diff against the status being replaced so the transition is logged by
+		// whichever write actually records it, exactly once.
+		healthDiff = healthDiffForLog(fresh.Status.Instances, plan.Instances)
+		fallbackBefore := fresh.Status.ServiceSummary.Reader.FallbackFromWriter
 		previousConditions := fresh.Status.Conditions
 		fresh.Status.LastMonitorTime = &now
 		fresh.Status.Instances = instanceStatus(plan.Instances)
 		fresh.Status.ServiceSummary = serviceSummaryStatus(fresh, plan)
+		fallbackMessage = fallbackTransitionMessage(fallbackBefore, fresh.Status.ServiceSummary.Reader.FallbackFromWriter, plan)
+		fresh.Status.FailoverWindow = failoverWindowStatus(fresh.Status.FailoverWindow, fresh, discovery, plan, now)
 		fresh.Status.Conditions = conditionsFor(fresh, previousConditions, discovery, plan, monitorErr, now)
-		if beforeStatus == hashObject(fresh.Status) {
-			return nil
-		}
-		return s.Client.Status().Update(ctx, fresh)
+		return true
 	})
+	if err == nil && updated {
+		logHealthTransitions(log, plan.Instances, healthDiff)
+		if fallbackMessage != "" {
+			log.Info(fallbackMessage)
+		}
+	}
+	return err
 }
 
 func (s *Scheduler) getResource(ctx context.Context, key types.NamespacedName, resource *v1alpha1.PgBouncerAurora) error {
@@ -397,18 +527,7 @@ func (s *Scheduler) getResource(ctx context.Context, key types.NamespacedName, r
 }
 
 func (s *Scheduler) claimOrSkip(ctx context.Context, resource *v1alpha1.PgBouncerAurora, now metav1.Time, log logr.Logger) (bool, error) {
-	if s.Ownership == nil || !s.Ownership.Enabled() {
-		return true, nil
-	}
-	claimed, err := s.Ownership.ClaimOrSkip(ctx, resource, now)
-	if err != nil || claimed {
-		return claimed, err
-	}
-	log.V(1).Info("scheduled job skipped: resource claimed by another operator",
-		"operatorID", s.Ownership.OperatorID,
-		"claimTTL", NormalizeOperatorClaimDuration(s.Ownership.LeaseDuration).String(),
-	)
-	return false, nil
+	return claimOrSkipWithLog(ctx, s.Ownership, resource, now, log, "scheduled job skipped: resource claimed by another operator")
 }
 
 func (s *Scheduler) ensureClaimOwner(ctx context.Context, resource *v1alpha1.PgBouncerAurora, now metav1.Time) error {

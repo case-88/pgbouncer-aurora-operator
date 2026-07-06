@@ -11,70 +11,6 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 )
 
-func TestInstanceDeploymentPreferredZoneAffinity(t *testing.T) {
-	replicas := int32(2)
-	owner := &v1alpha1.PgBouncerAurora{}
-	owner.Name = "sample"
-	owner.Spec.PgBouncer.Image = "db/pgbouncer:1.25.2"
-	owner.Spec.PgBouncer.Replicas = &replicas
-	owner.Spec.TopologyPolicy.ZoneAware.Enabled = boolPtr(true)
-	owner.Spec.TopologyPolicy.ZoneAware.Enforcement = v1alpha1.ZoneAwarePreferred
-	owner.Spec.TopologyPolicy.ZoneAware.TopologyKey = "topology.kubernetes.io/zone"
-
-	deployment := InstanceDeployment(InstanceRenderInput{
-		Owner: owner,
-		Instance: domain.InstancePlan{InstanceObservation: domain.InstanceObservation{
-			Name: "db-1", Role: domain.RoleWriter, AvailabilityZone: "ap-northeast-2a",
-		}, Replicas: replicas},
-	})
-
-	preferred := deployment.Spec.Template.Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution
-	if len(preferred) != 1 || preferred[0].Preference.MatchExpressions[0].Values[0] != "ap-northeast-2a" {
-		t.Fatalf("preferred affinity mismatch: %#v", preferred)
-	}
-	container := deployment.Spec.Template.Spec.Containers[0]
-	if container.ReadinessProbe == nil || container.ReadinessProbe.TCPSocket == nil || container.ReadinessProbe.TCPSocket.Port.IntVal != 6432 {
-		t.Fatalf("readiness probe mismatch: %#v", container.ReadinessProbe)
-	}
-	if container.LivenessProbe == nil || container.LivenessProbe.TCPSocket == nil || container.LivenessProbe.TCPSocket.Port.IntVal != 6432 {
-		t.Fatalf("liveness probe mismatch: %#v", container.LivenessProbe)
-	}
-}
-
-func TestInstanceDeploymentRequiredZoneAffinity(t *testing.T) {
-	owner := &v1alpha1.PgBouncerAurora{}
-	owner.Name = "sample"
-	owner.Spec.TopologyPolicy.ZoneAware.Enabled = boolPtr(true)
-	owner.Spec.TopologyPolicy.ZoneAware.Enforcement = v1alpha1.ZoneAwareRequired
-
-	deployment := InstanceDeployment(InstanceRenderInput{
-		Owner: owner,
-		Instance: domain.InstancePlan{InstanceObservation: domain.InstanceObservation{
-			Name: "db-1", AvailabilityZone: "ap-northeast-2a",
-		}, Replicas: 1},
-	})
-	required := deployment.Spec.Template.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
-	if required == nil || required.NodeSelectorTerms[0].MatchExpressions[0].Values[0] != "ap-northeast-2a" {
-		t.Fatalf("required affinity mismatch: %#v", required)
-	}
-}
-
-func TestInstanceDeploymentZoneAwareDefaultEnabled(t *testing.T) {
-	owner := &v1alpha1.PgBouncerAurora{}
-	owner.Name = "sample"
-	deployment := InstanceDeployment(InstanceRenderInput{
-		Owner: owner,
-		Instance: domain.InstancePlan{InstanceObservation: domain.InstanceObservation{
-			Name: "db-1", AvailabilityZone: "ap-northeast-2a",
-		}, Replicas: 2},
-	})
-	if deployment.Spec.Template.Spec.Affinity == nil ||
-		deployment.Spec.Template.Spec.Affinity.NodeAffinity == nil ||
-		len(deployment.Spec.Template.Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution) != 1 {
-		t.Fatalf("zoneAware should default enabled: %#v", deployment.Spec.Template.Spec.Affinity)
-	}
-}
-
 func TestInstanceDeploymentUsesSafeRollingUpdateStrategy(t *testing.T) {
 	owner := &v1alpha1.PgBouncerAurora{}
 	owner.Name = "sample"
@@ -162,6 +98,20 @@ func TestRoleServiceSelector(t *testing.T) {
 	}
 	if svc.Spec.Selector[LabelWriter] != "true" {
 		t.Fatalf("selector mismatch: %#v", svc.Spec.Selector)
+	}
+	if svc.Spec.Selector[LabelTraffic] != TrafficTrueValue {
+		t.Fatalf("traffic selector mismatch: %#v", svc.Spec.Selector)
+	}
+	reader := RoleService(owner, v1alpha1.RoleReader)
+	if reader.Spec.Selector[LabelReader] != "true" || reader.Spec.Selector[LabelAny] != "" {
+		t.Fatalf("reader selector should use reader membership in normal mode: %#v", reader.Spec.Selector)
+	}
+	readerFallback := RoleService(owner, v1alpha1.RoleReader, true)
+	if readerFallback.Spec.Selector[LabelAny] != "true" || readerFallback.Spec.Selector[LabelReader] != "" {
+		t.Fatalf("reader selector should use member-any in fallback mode: %#v", readerFallback.Spec.Selector)
+	}
+	if readerFallback.Spec.Selector[LabelTraffic] != TrafficTrueValue {
+		t.Fatalf("fallback reader selector must keep traffic gate: %#v", readerFallback.Spec.Selector)
 	}
 	if svc.Spec.Ports[0].TargetPort.StrVal != "pgbouncer" {
 		t.Fatalf("targetPort should use named container port: %#v", svc.Spec.Ports[0])
@@ -430,17 +380,51 @@ func TestInstanceDeploymentSetsRoleMembershipTemplateLabels(t *testing.T) {
 	if deployment.Spec.Template.Labels[LabelRole] != string(domain.RoleWriter) {
 		t.Fatalf("deployment template should include role label: %#v", deployment.Spec.Template.Labels)
 	}
+	if deployment.Spec.Template.Labels[LabelAny] != "true" {
+		t.Fatalf("deployment template should include member-any label: %#v", deployment.Spec.Template.Labels)
+	}
+	if deployment.Spec.Template.Labels[LabelTraffic] != TrafficTrueValue {
+		t.Fatalf("deployment template should include traffic label: %#v", deployment.Spec.Template.Labels)
+	}
 	if _, ok := deployment.Spec.Selector.MatchLabels[LabelWriter]; ok {
 		t.Fatalf("deployment selector must not include writer membership label: %#v", deployment.Spec.Selector.MatchLabels)
 	}
 	if _, ok := deployment.Spec.Selector.MatchLabels[LabelRole]; ok {
 		t.Fatalf("deployment selector must not include role label: %#v", deployment.Spec.Selector.MatchLabels)
 	}
+	if _, ok := deployment.Spec.Selector.MatchLabels[LabelTraffic]; ok {
+		t.Fatalf("deployment selector must not include traffic label: %#v", deployment.Spec.Selector.MatchLabels)
+	}
+	if _, ok := deployment.Spec.Selector.MatchLabels[LabelAny]; ok {
+		t.Fatalf("deployment selector must not include any membership label: %#v", deployment.Spec.Selector.MatchLabels)
+	}
 	if deployment.Labels[LabelRole] != string(domain.RoleWriter) {
 		t.Fatalf("deployment object should expose role label: %#v", deployment.Labels)
 	}
 	if _, ok := deployment.Labels[LabelWriter]; ok {
 		t.Fatalf("deployment object labels should not include membership label: %#v", deployment.Labels)
+	}
+	if _, ok := deployment.Labels[LabelTraffic]; ok {
+		t.Fatalf("deployment object labels should not include traffic label: %#v", deployment.Labels)
+	}
+}
+
+func TestInstanceDeploymentUsesTrafficIntent(t *testing.T) {
+	owner := &v1alpha1.PgBouncerAurora{}
+	owner.Name = "sample"
+	deployment := InstanceDeployment(InstanceRenderInput{
+		Owner:    owner,
+		Instance: domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-1", Role: domain.RoleReader}, Replicas: 1},
+		Traffic:  TrafficFalseValue,
+	})
+	if deployment.Spec.Template.Labels[LabelReader] != "true" {
+		t.Fatalf("deployment template should include reader membership label: %#v", deployment.Spec.Template.Labels)
+	}
+	if deployment.Spec.Template.Labels[LabelTraffic] != TrafficFalseValue {
+		t.Fatalf("deployment template should use requested traffic label: %#v", deployment.Spec.Template.Labels)
+	}
+	if _, ok := deployment.Labels[LabelTraffic]; ok {
+		t.Fatalf("deployment object labels should not expose traffic label: %#v", deployment.Labels)
 	}
 }
 
@@ -572,8 +556,4 @@ func volumeMountByName(mounts []corev1.VolumeMount, name string) (corev1.VolumeM
 		}
 	}
 	return corev1.VolumeMount{}, false
-}
-
-func boolPtr(value bool) *bool {
-	return &value
 }

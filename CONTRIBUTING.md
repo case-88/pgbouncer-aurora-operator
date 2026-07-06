@@ -3,6 +3,47 @@
 This project publishes versioned releases. The `PgBouncerAurora` API is
 `v1alpha1`.
 
+## Architecture & Code Layout
+
+The reconcile pipeline has three layers: **observe → decide → apply**.
+`Reconcile` is a thin conductor that calls the layers in order; scenario
+logic never lives in its body.
+
+- **Observe** — `internal/controller/snapshot.go` assembles one snapshot per
+  tick (SQL discovery, monitor health, missing-instance debounce). Nothing is
+  mutated during observation.
+- **Decide** — the `internal/planner` package. Pure functions with no
+  Kubernetes API access: snapshot in, desired routing state out. Files are
+  split by topology scenario (`failover.go`, `reader_fallback.go`,
+  `reader_add.go`, `reader_remove.go`, `traffic.go`).
+- **Apply** — the `internal/controller` package. All Kubernetes writes happen
+  here. The apply ordering rules (fallback selector first, live pod labels,
+  deployment templates, cleanup, role services last) exist only in
+  `applyPlan` in `controller/apply.go`.
+
+Matching file names across `planner/` and `controller/` (for example
+`failover.go`) are intentional vertical alignment: the planner side decides
+*what should be*, the controller side executes *what to change*. One known
+exception: the failover fast path and window recomputation live in
+`controller/failover.go` because they need live observations (pod ready
+counts) that a pure planner cannot make.
+
+Rules that keep the boundaries honest:
+
+- Merge precedence is stated once, in `planner/plan.go`:
+  `traffic=none` > failover desired state > reader fallback > health policy >
+  default `traffic=false`. Scenario modules must not overwrite each other's
+  results ad hoc.
+- A scenario module reads the snapshot and contributes only its own slice of
+  desired state; it never calls into another scenario's internals.
+- Predicates shared by both sides (debounce, retention, failover window)
+  live in `internal/domain` — never duplicate them per package.
+- `healthy` means the monitor probe succeeded, nothing else. Pod readiness is
+  a separate signal (`PodsReady`); a reader serves traffic only with both.
+- New topology scenarios (a Blue/Green switch handler, for example) follow the
+  same vertical alignment: a decision file in `planner/`, execution code in
+  `controller/`.
+
 ## Pull Requests
 
 - Keep changes focused.

@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/rds"
 	"github.com/aws/aws-sdk-go-v2/service/rds/types"
 
@@ -15,10 +17,14 @@ import (
 )
 
 type fakeRDSClient struct {
-	seenClusters  []string
-	seenInstances []string
-	data          map[string]types.DBInstance
-	err           error
+	seenClusters   []string
+	seenInstances  []string
+	seenBlueGreen  []string
+	clusterMembers []types.DBClusterMember
+	clusterArn     *string
+	blueGreen      []types.BlueGreenDeployment
+	data           map[string]types.DBInstance
+	err            error
 }
 
 func (f *fakeRDSClient) DescribeDBClusters(ctx context.Context, params *rds.DescribeDBClustersInput, optFns ...func(*rds.Options)) (*rds.DescribeDBClustersOutput, error) {
@@ -28,7 +34,7 @@ func (f *fakeRDSClient) DescribeDBClusters(ctx context.Context, params *rds.Desc
 	if f.err != nil {
 		return nil, f.err
 	}
-	return &rds.DescribeDBClustersOutput{DBClusters: []types.DBCluster{{DBClusterIdentifier: stringPtr(rdsTestClusterName)}}}, nil
+	return &rds.DescribeDBClustersOutput{DBClusters: []types.DBCluster{{DBClusterIdentifier: stringPtr(rdsTestClusterName), DBClusterArn: f.clusterArn, DBClusterMembers: f.clusterMembers}}}, nil
 }
 
 func (f *fakeRDSClient) DescribeDBInstances(ctx context.Context, params *rds.DescribeDBInstancesInput, optFns ...func(*rds.Options)) (*rds.DescribeDBInstancesOutput, error) {
@@ -42,6 +48,16 @@ func (f *fakeRDSClient) DescribeDBInstances(ctx context.Context, params *rds.Des
 		instances = append(instances, instance)
 	}
 	return &rds.DescribeDBInstancesOutput{DBInstances: instances}, nil
+}
+
+func (f *fakeRDSClient) DescribeBlueGreenDeployments(ctx context.Context, params *rds.DescribeBlueGreenDeploymentsInput, optFns ...func(*rds.Options)) (*rds.DescribeBlueGreenDeploymentsOutput, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	for _, filter := range params.Filters {
+		f.seenBlueGreen = append(f.seenBlueGreen, fmt.Sprintf("%s=%s", aws.ToString(filter.Name), strings.Join(filter.Values, ",")))
+	}
+	return &rds.DescribeBlueGreenDeploymentsOutput{BlueGreenDeployments: f.blueGreen}, nil
 }
 
 const rdsTestClusterName = "pg-poc"
@@ -65,6 +81,73 @@ func TestRDSMetadataResolverResolve(t *testing.T) {
 	got := metadata["db-1"]
 	if got.InstanceName != "db-1" || got.AvailabilityZone != az || got.DbiResourceId != "dbi-db-1" || got.Status != "available" {
 		t.Fatalf("metadata = %#v", got)
+	}
+}
+
+func TestRDSMetadataResolverIncludesClusterWriterFlag(t *testing.T) {
+	az := "ap-northeast-2a"
+	clusterArn := "arn:aws:rds:ap-northeast-2:123456789012:cluster:pg-a"
+	client := &fakeRDSClient{
+		clusterArn: &clusterArn,
+		clusterMembers: []types.DBClusterMember{
+			{DBInstanceIdentifier: stringPtr("db-1"), IsClusterWriter: boolPtr(true)},
+			{DBInstanceIdentifier: stringPtr("db-2"), IsClusterWriter: boolPtr(false)},
+		},
+		data: map[string]types.DBInstance{
+			"db-1": {DBInstanceIdentifier: stringPtr("db-1"), DBInstanceStatus: stringPtr("available"), AvailabilityZone: &az, DbiResourceId: stringPtr("dbi-db-1"), DBInstanceArn: stringPtr("arn:aws:rds:ap-northeast-2:123456789012:db:db-1")},
+			"db-2": {DBInstanceIdentifier: stringPtr("db-2"), DBInstanceStatus: stringPtr("available"), AvailabilityZone: &az, DbiResourceId: stringPtr("dbi-db-2"), DBInstanceArn: stringPtr("arn:aws:rds:ap-northeast-2:123456789012:db:db-2")},
+		},
+	}
+	resolver := RDSMetadataResolver{Client: client}
+
+	metadata, err := resolver.Resolve(context.Background(), rdsSampleResource(), []string{"db-1", "db-2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !metadata["db-1"].ClusterWriterKnown || !metadata["db-1"].IsClusterWriter {
+		t.Fatalf("writer metadata missing cluster writer flag: %#v", metadata["db-1"])
+	}
+	if !metadata["db-2"].ClusterWriterKnown || metadata["db-2"].IsClusterWriter {
+		t.Fatalf("reader metadata missing cluster writer false flag: %#v", metadata["db-2"])
+	}
+	if metadata["db-1"].ClusterArn != clusterArn || metadata["db-1"].InstanceArn == "" {
+		t.Fatalf("metadata missing ARN fields: %#v", metadata["db-1"])
+	}
+}
+
+func TestRDSMetadataResolverRefreshBlueGreenDeployments(t *testing.T) {
+	sourceArn := "arn:aws:rds:ap-northeast-2:123456789012:cluster:pg-a"
+	targetArn := "arn:aws:rds:ap-northeast-2:123456789012:cluster:pg-a-green"
+	client := &fakeRDSClient{blueGreen: []types.BlueGreenDeployment{{
+		BlueGreenDeploymentIdentifier: stringPtr("bgd-1"),
+		BlueGreenDeploymentName:       stringPtr("pg-a-bgd"),
+		Status:                        stringPtr("SWITCHOVER_IN_PROGRESS"),
+		Source:                        stringPtr(sourceArn),
+		Target:                        stringPtr(targetArn),
+		SwitchoverDetails: []types.SwitchoverDetail{{
+			SourceMember: stringPtr("arn:aws:rds:ap-northeast-2:123456789012:db:pg-a-0"),
+			TargetMember: stringPtr("arn:aws:rds:ap-northeast-2:123456789012:db:pg-a-0-green-t88kol"),
+			Status:       stringPtr("SWITCHOVER_IN_PROGRESS"),
+		}},
+	}}}
+	resolver := RDSMetadataResolver{Client: client}
+
+	deployments, err := resolver.RefreshBlueGreenDeployments(context.Background(), []string{sourceArn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deployments) != 1 {
+		t.Fatalf("blue/green deployments = %#v", deployments)
+	}
+	got := deployments[0]
+	if got.Identifier != "bgd-1" || got.Status != "SWITCHOVER_IN_PROGRESS" || got.Source != sourceArn || got.Target != targetArn {
+		t.Fatalf("deployment metadata mismatch: %#v", got)
+	}
+	if len(got.SwitchoverDetails) != 1 || got.SwitchoverDetails[0].TargetMember == "" {
+		t.Fatalf("switchover details mismatch: %#v", got.SwitchoverDetails)
+	}
+	if len(client.seenBlueGreen) != 2 || !strings.HasPrefix(client.seenBlueGreen[0], "source=") || !strings.HasPrefix(client.seenBlueGreen[1], "target=") {
+		t.Fatalf("expected source and target filters: %#v", client.seenBlueGreen)
 	}
 }
 
@@ -362,6 +445,61 @@ func TestRDSMetadataResolverCachedOnlyUsesSharedCache(t *testing.T) {
 	}
 }
 
+func TestRDSMetadataResolverResolveFreshReportsSharedCacheHit(t *testing.T) {
+	az := "ap-northeast-2a"
+	client := &fakeRDSClient{data: map[string]types.DBInstance{
+		"db-1": {DBInstanceIdentifier: stringPtr("db-1"), DBInstanceStatus: stringPtr("deleting"), AvailabilityZone: &az, DbiResourceId: stringPtr("dbi-db-1")},
+	}}
+	resolver := RDSMetadataResolver{Client: client, CachedOnly: true}
+	if _, err := resolver.RefreshCluster(context.Background(), rdsTestClusterName); err != nil {
+		t.Fatal(err)
+	}
+	client.data = map[string]types.DBInstance{}
+
+	result, err := resolver.ResolveFresh(context.Background(), rdsSampleResource(), []string{"db-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Fresh {
+		t.Fatalf("cached cluster snapshot should be reported as fresh")
+	}
+	if result.Instances["db-1"].Status != "deleting" {
+		t.Fatalf("cached status mismatch: %#v", result.Instances)
+	}
+	if !reflect.DeepEqual(client.seenInstances, []string{rdsTestClusterName}) {
+		t.Fatalf("cached-only resolve should not refresh, seen = %#v", client.seenInstances)
+	}
+}
+
+func TestRDSMetadataResolverCachedOnlyReportsPartialSharedCacheAsStale(t *testing.T) {
+	az := "ap-northeast-2a"
+	client := &fakeRDSClient{data: map[string]types.DBInstance{
+		"db-1": {DBInstanceIdentifier: stringPtr("db-1"), DBInstanceStatus: stringPtr("available"), AvailabilityZone: &az, DbiResourceId: stringPtr("dbi-db-1")},
+	}}
+	resolver := RDSMetadataResolver{Client: client, CachedOnly: true}
+	if _, err := resolver.RefreshCluster(context.Background(), rdsTestClusterName); err != nil {
+		t.Fatal(err)
+	}
+	client.data = map[string]types.DBInstance{}
+
+	result, err := resolver.ResolveFresh(context.Background(), rdsSampleResource(), []string{"db-1", "db-2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Fresh {
+		t.Fatalf("cached-only partial cluster snapshot must not be reported as fresh")
+	}
+	if _, ok := result.Instances["db-1"]; !ok {
+		t.Fatalf("covered cached metadata should still be returned: %#v", result.Instances)
+	}
+	if _, ok := result.Instances["db-2"]; ok {
+		t.Fatalf("missing requested metadata should not be fabricated: %#v", result.Instances)
+	}
+	if !reflect.DeepEqual(client.seenInstances, []string{rdsTestClusterName}) {
+		t.Fatalf("cached-only resolve should not refresh, seen = %#v", client.seenInstances)
+	}
+}
+
 func TestRDSMetadataResolverCachedOnlyOmitsReappearedMissingInstanceMetadata(t *testing.T) {
 	az := "ap-northeast-2a"
 	client := &fakeRDSClient{data: map[string]types.DBInstance{
@@ -387,6 +525,83 @@ func TestRDSMetadataResolverCachedOnlyOmitsReappearedMissingInstanceMetadata(t *
 	}
 }
 
+func TestRDSMetadataResolverCachedOnlyKeepsReappearedRDSDeletingInstanceWhenNewAvailable(t *testing.T) {
+	az := "ap-northeast-2a"
+	client := &fakeRDSClient{data: map[string]types.DBInstance{
+		"db-1": {DBInstanceIdentifier: stringPtr("db-1"), DBInstanceStatus: stringPtr("available"), AvailabilityZone: &az, DbiResourceId: stringPtr("dbi-new")},
+	}}
+	resolver := RDSMetadataResolver{Client: client, CachedOnly: true}
+	if _, err := resolver.RefreshCluster(context.Background(), rdsTestClusterName); err != nil {
+		t.Fatal(err)
+	}
+	resource := rdsSampleResource()
+	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
+		InstanceName:  "db-1",
+		DbiResourceId: "dbi-old",
+		Reason:        v1alpha1.MissingInstanceReasonRDSDeleting,
+		MissingCount:  3,
+	}}
+
+	metadata, err := resolver.Resolve(context.Background(), resource, []string{"db-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metadata["db-1"].DbiResourceId != "dbi-new" || metadata["db-1"].Status != "available" {
+		t.Fatalf("reappeared rds-deleting instance should keep new available metadata: %#v", metadata["db-1"])
+	}
+	if !reflect.DeepEqual(client.seenInstances, []string{rdsTestClusterName}) {
+		t.Fatalf("cached-only resolve should not refresh, seen = %#v", client.seenInstances)
+	}
+}
+
+func TestRDSMetadataResolverCachedOnlyOmitsUnsafeReappearedRDSDeletingMetadata(t *testing.T) {
+	az := "ap-northeast-2a"
+	cases := []struct {
+		name       string
+		status     string
+		currentDbi string
+	}{
+		{name: "creating", status: "creating", currentDbi: "dbi-new"},
+		{name: "same dbi", status: "available", currentDbi: "dbi-old"},
+		{name: "missing dbi", status: "available", currentDbi: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			instance := types.DBInstance{
+				DBInstanceIdentifier: stringPtr("db-1"),
+				DBInstanceStatus:     stringPtr(tc.status),
+				AvailabilityZone:     &az,
+			}
+			if tc.currentDbi != "" {
+				instance.DbiResourceId = stringPtr(tc.currentDbi)
+			}
+			client := &fakeRDSClient{data: map[string]types.DBInstance{"db-1": instance}}
+			resolver := RDSMetadataResolver{Client: client, CachedOnly: true}
+			if _, err := resolver.RefreshCluster(context.Background(), rdsTestClusterName); err != nil {
+				t.Fatal(err)
+			}
+			resource := rdsSampleResource()
+			resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
+				InstanceName:  "db-1",
+				DbiResourceId: "dbi-old",
+				Reason:        v1alpha1.MissingInstanceReasonRDSDeleting,
+				MissingCount:  3,
+			}}
+
+			metadata, err := resolver.Resolve(context.Background(), resource, []string{"db-1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := metadata["db-1"]; ok {
+				t.Fatalf("unsafe reappeared metadata should be omitted: %#v", metadata["db-1"])
+			}
+			if !reflect.DeepEqual(client.seenInstances, []string{rdsTestClusterName}) {
+				t.Fatalf("cached-only resolve should not refresh, seen = %#v", client.seenInstances)
+			}
+		})
+	}
+}
+
 func clusterIDFromDescribeInput(params *rds.DescribeDBInstancesInput) string {
 	for _, filter := range params.Filters {
 		if filter.Name != nil && *filter.Name == "db-cluster-id" && len(filter.Values) == 1 {
@@ -403,5 +618,9 @@ func rdsSampleResource() *v1alpha1.PgBouncerAurora {
 }
 
 func stringPtr(value string) *string {
+	return &value
+}
+
+func boolPtr(value bool) *bool {
 	return &value
 }

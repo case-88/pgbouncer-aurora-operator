@@ -93,6 +93,8 @@ spec:
         default_pool_size: "300"
         server_idle_timeout: "3600"
         server_lifetime: "3600"
+        # Keep backend login retry low for Aurora failover; 1-2s is recommended.
+        server_login_retry: "2"
         dns_max_ttl: "15"
         # Some drivers, including lib/pq, send extra_float_digits during startup.
         # PgBouncer should ignore it instead of rejecting the client connection.
@@ -161,7 +163,6 @@ spec:
     imagePullSecrets: []
 
     # Use native Kubernetes topology spread for multiple PgBouncer replicas.
-    # Zone-aware backend placement is controlled separately by topologyPolicy.
     topologySpreadConstraints: []
 
   # Writer and Reader role Services are always managed. Per-instance Services
@@ -182,32 +183,9 @@ spec:
   # Topology policy controls how aggressively the operator changes traffic
   # membership when topology, health, or scheduling metadata changes.
   topologyPolicy:
-    # A discovered instance must be missing this many consecutive trusted
-    # discovery cycles before it becomes a removal candidate.
+    # Remove a missing instance from role Service traffic only after both
+    # thresholds pass: seen missing this many times AND for this long.
     removeAfterMissingCount: 3
-
+    removeAfterMissingSeconds: 10
     # Retain removed per-instance resources for this duration before cleanup.
     removedInstanceRetention: 1h
-
-    # If no healthy Reader is available, temporarily route Reader Service
-    # traffic to the Writer. If disabled, the Reader Service remains but has no
-    # traffic members.
-    readerEmptyFallback:
-      enabled: true
-
-    # Zone-aware placement uses optional RDS metadata for Aurora instance AZ
-    # affinity and DbiResourceId enrichment. Aurora SQL discovery remains the
-    # role/topology source of truth; RDS instance status does not remove traffic
-    # membership.
-    zoneAware:
-      enabled: true
-
-      # Preferred adds preferred node affinity. Required adds required affinity
-      # and may leave Pods Pending if no node is available in the target AZ.
-      enforcement: Preferred
-
-      topologyKey: topology.kubernetes.io/zone
-
-      # Warn records a ZoneAwareConflict condition and continues. Fail freezes
-      # reconcile for safety. Ignore hides the conflict condition.
-      conflictPolicy: Warn

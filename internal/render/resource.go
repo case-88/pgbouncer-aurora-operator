@@ -28,6 +28,8 @@ const (
 	LabelServiceRole        = "pgbouncer-aurora.io/service-role"
 	LabelWriter             = "pgbouncer-aurora.io/member-writer"
 	LabelReader             = "pgbouncer-aurora.io/member-reader"
+	LabelAny                = "pgbouncer-aurora.io/member-any"
+	LabelTraffic            = "pgbouncer-aurora.io/traffic"
 	LabelDbiResourceID      = "pgbouncer-aurora.io/dbi-resource-id"
 	LabelAppName            = "app.kubernetes.io/name"
 	LabelAppComponent       = "app.kubernetes.io/component"
@@ -39,6 +41,9 @@ const (
 	AnnotationAuthFileHash  = "pgbouncer-aurora.io/auth-file-hash"
 	AnnotationDbiResourceID = LabelDbiResourceID
 	ManagedByValue          = "pgbouncer-aurora-operator"
+	TrafficTrueValue        = "true"
+	TrafficFalseValue       = "false"
+	TrafficNoneValue        = "none"
 	AppNameValue            = "pgbouncer-aurora"
 	AppComponentValue       = "pgbouncer"
 	AppPartOfValue          = "pgbouncer-aurora"
@@ -51,6 +56,7 @@ type InstanceRenderInput struct {
 	Owner        *v1alpha1.PgBouncerAurora
 	Instance     domain.InstancePlan
 	AuthFileHash string
+	Traffic      string
 }
 
 func InstanceDeployment(input InstanceRenderInput) *appsv1.Deployment {
@@ -61,7 +67,7 @@ func InstanceDeployment(input InstanceRenderInput) *appsv1.Deployment {
 	labels := mergeMap(owner.Spec.PgBouncer.Labels, baseLabels(owner.Name, instance.Name))
 	delete(labels, LabelDbiResourceID)
 	deploymentLabels := cloneMap(labels)
-	ApplyRoleTemplateLabels(deploymentLabels, labels, instance.Role)
+	ApplyRoleTemplateLabels(deploymentLabels, labels, instance.Role, input.Traffic)
 	applyDbiResourceIDLabel(deploymentLabels, instance.DbiResourceId)
 	annotations := mergeMap(owner.Spec.PgBouncer.Annotations, podTemplateAnnotations(owner, instance.InstanceObservation, input.AuthFileHash))
 	delete(annotations, AnnotationDbiResourceID)
@@ -85,19 +91,28 @@ func InstanceDeployment(input InstanceRenderInput) *appsv1.Deployment {
 			},
 		},
 	}
-	applyZoneAffinity(deployment, owner.Spec.TopologyPolicy.ZoneAware, instance.AvailabilityZone)
 	return deployment
 }
 
 // ApplyRoleTemplateLabels keeps Deployment-level role labels and Pod-template
 // membership labels in sync without adding membership labels to the selector.
-func ApplyRoleTemplateLabels(deploymentLabels map[string]string, templateLabels map[string]string, role v1alpha1.Role) {
+func ApplyRoleTemplateLabels(deploymentLabels map[string]string, templateLabels map[string]string, role v1alpha1.Role, traffic string) {
 	delete(deploymentLabels, LabelWriter)
 	delete(deploymentLabels, LabelReader)
+	delete(deploymentLabels, LabelAny)
 	delete(deploymentLabels, LabelRole)
+	delete(deploymentLabels, LabelTraffic)
 	delete(templateLabels, LabelWriter)
 	delete(templateLabels, LabelReader)
+	delete(templateLabels, LabelAny)
 	delete(templateLabels, LabelRole)
+	if traffic == "" {
+		traffic = TrafficTrueValue
+	}
+	templateLabels[LabelTraffic] = traffic
+	if role != "" {
+		templateLabels[LabelAny] = "true"
+	}
 	switch role {
 	case v1alpha1.RoleWriter:
 		templateLabels[LabelWriter] = "true"
@@ -268,7 +283,7 @@ func InstanceService(owner *v1alpha1.PgBouncerAurora, instance domain.InstancePl
 	}
 }
 
-func RoleService(owner *v1alpha1.PgBouncerAurora, role v1alpha1.Role) *corev1.Service {
+func RoleService(owner *v1alpha1.PgBouncerAurora, role v1alpha1.Role, readerFallbackAny ...bool) *corev1.Service {
 	spec := owner.Spec.Services.Writer
 	selectorKey := LabelWriter
 	defaultName := "writer"
@@ -276,6 +291,9 @@ func RoleService(owner *v1alpha1.PgBouncerAurora, role v1alpha1.Role) *corev1.Se
 		spec = owner.Spec.Services.Reader.ServiceRoleSpec
 		selectorKey = LabelReader
 		defaultName = "reader"
+		if len(readerFallbackAny) > 0 && readerFallbackAny[0] {
+			selectorKey = LabelAny
+		}
 	}
 	serviceType := spec.Type
 	if serviceType == "" {
@@ -299,6 +317,7 @@ func RoleService(owner *v1alpha1.PgBouncerAurora, role v1alpha1.Role) *corev1.Se
 				LabelManagedBy: ManagedByValue,
 				LabelCluster:   ClusterLabelValue(owner.Name),
 				selectorKey:    "true",
+				LabelTraffic:   TrafficTrueValue,
 			},
 			Ports: []corev1.ServicePort{{
 				Name:       "pgbouncer",
@@ -322,40 +341,6 @@ func ConfigMap(owner *v1alpha1.PgBouncerAurora, instance domain.InstanceObservat
 			"pgbouncer.ini": PgBouncerINI(owner.Spec, instance),
 		},
 	}
-}
-
-func applyZoneAffinity(deployment *appsv1.Deployment, spec v1alpha1.ZoneAwareSpec, zone string) {
-	if !enabledDefaultTrue(spec.Enabled) || zone == "" {
-		return
-	}
-	topologyKey := firstNonEmpty(spec.TopologyKey, "topology.kubernetes.io/zone")
-	requirement := corev1.NodeSelectorRequirement{Key: topologyKey, Operator: corev1.NodeSelectorOpIn, Values: []string{zone}}
-	if deployment.Spec.Template.Spec.Affinity == nil {
-		deployment.Spec.Template.Spec.Affinity = &corev1.Affinity{}
-	}
-	if deployment.Spec.Template.Spec.Affinity.NodeAffinity == nil {
-		deployment.Spec.Template.Spec.Affinity.NodeAffinity = &corev1.NodeAffinity{}
-	}
-	nodeAffinity := deployment.Spec.Template.Spec.Affinity.NodeAffinity
-	if spec.Enforcement == v1alpha1.ZoneAwareRequired {
-		nodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution = mergeRequiredNodeAffinity(nodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution, requirement)
-		return
-	}
-	nodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution = append(nodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution, corev1.PreferredSchedulingTerm{
-		Weight:     100,
-		Preference: corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{requirement}},
-	})
-}
-
-func mergeRequiredNodeAffinity(existing *corev1.NodeSelector, requirement corev1.NodeSelectorRequirement) *corev1.NodeSelector {
-	if existing == nil || len(existing.NodeSelectorTerms) == 0 {
-		return &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchExpressions: []corev1.NodeSelectorRequirement{requirement}}}}
-	}
-	out := existing.DeepCopy()
-	for i := range out.NodeSelectorTerms {
-		out.NodeSelectorTerms[i].MatchExpressions = append(out.NodeSelectorTerms[i].MatchExpressions, requirement)
-	}
-	return out
 }
 
 func baseLabels(clusterName, instanceName string) map[string]string {
@@ -526,8 +511,4 @@ func cloneVolumes(in []corev1.Volume) []corev1.Volume {
 		out[i] = *in[i].DeepCopy()
 	}
 	return out
-}
-
-func enabledDefaultTrue(value *bool) bool {
-	return value == nil || *value
 }

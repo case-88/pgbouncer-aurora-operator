@@ -47,14 +47,12 @@ func TestPgBouncerAuroraDeepCopySeparatesMutableFields(t *testing.T) {
 				Writer: ServiceRoleSpec{Annotations: map[string]string{"k": "v"}},
 				Reader: ReaderServiceSpec{},
 			},
-			TopologyPolicy: TopologyPolicySpec{
-				ZoneAware: ZoneAwareSpec{Enabled: boolPtr(true)},
-			},
 		},
 		Status: PgBouncerAuroraStatus{
 			OperatorClaim:         OperatorClaimStatus{OperatorID: "operator-a", LeaseName: "pgba-claim-sample", LastClaimTime: &now},
 			LastMonitorTime:       &now,
 			LastAppliedMembership: MembershipStatus{Writer: []string{"db-1"}},
+			FailoverWindow:        FailoverWindowStatus{OldWriter: "db-old", NewWriter: "db-new", StartedAt: &now, ExpiresAt: &now},
 			MissingInstances:      []MissingInstanceStatus{{InstanceName: "db-old", FirstMissingTime: &now, LastMissingTime: &now}},
 			Instances:             []InstanceStatus{{InstanceName: "db-1", Healthy: true}},
 			Conditions:            []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}},
@@ -77,9 +75,10 @@ func TestPgBouncerAuroraDeepCopySeparatesMutableFields(t *testing.T) {
 	*copied.Spec.PgBouncer.InstanceOverrides[0].Enabled = false
 	copied.Spec.PgBouncer.InstanceOverrides[0].Config.PgBouncer["default_pool_size"] = "200"
 	copied.Spec.PgBouncer.InstanceOverrides[0].Config.Databases["*"]["pool_size"] = "200"
-	*copied.Spec.TopologyPolicy.ZoneAware.Enabled = false
 	copied.Spec.Services.Writer.Annotations["k"] = "changed"
 	copied.Status.LastAppliedMembership.Writer[0] = "db-2"
+	copied.Status.FailoverWindow.StartedAt.Time = copied.Status.FailoverWindow.StartedAt.Add(time.Second)
+	copied.Status.FailoverWindow.ExpiresAt.Time = copied.Status.FailoverWindow.ExpiresAt.Add(time.Second)
 	copied.Status.OperatorClaim.LastClaimTime.Time = copied.Status.OperatorClaim.LastClaimTime.Add(time.Second)
 	copied.Status.LastMonitorTime.Time = copied.Status.LastMonitorTime.Add(time.Second)
 	copied.Status.MissingInstances[0].FirstMissingTime.Time = copied.Status.MissingInstances[0].FirstMissingTime.Add(time.Second)
@@ -119,9 +118,6 @@ func TestPgBouncerAuroraDeepCopySeparatesMutableFields(t *testing.T) {
 	if resource.Spec.Services.Writer.Annotations["k"] != "v" {
 		t.Fatalf("annotation alias detected")
 	}
-	if !*resource.Spec.TopologyPolicy.ZoneAware.Enabled {
-		t.Fatalf("enabled pointer alias detected")
-	}
 	if resource.Status.LastAppliedMembership.Writer[0] != "db-1" || !resource.Status.Instances[0].Healthy || resource.Status.Conditions[0].Status != metav1.ConditionTrue {
 		t.Fatalf("status alias detected: %#v", resource.Status)
 	}
@@ -133,6 +129,10 @@ func TestPgBouncerAuroraDeepCopySeparatesMutableFields(t *testing.T) {
 	}
 	if resource.Status.LastMonitorTime.Time.Equal(copied.Status.LastMonitorTime.Time) {
 		t.Fatalf("last monitor time alias detected")
+	}
+	if resource.Status.FailoverWindow.StartedAt.Time.Equal(copied.Status.FailoverWindow.StartedAt.Time) ||
+		resource.Status.FailoverWindow.ExpiresAt.Time.Equal(copied.Status.FailoverWindow.ExpiresAt.Time) {
+		t.Fatalf("failover window alias detected")
 	}
 }
 

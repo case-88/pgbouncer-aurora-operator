@@ -134,45 +134,14 @@ type PerInstanceServiceSpec struct {
 }
 
 type TopologyPolicySpec struct {
-	RemoveAfterMissingCount  int32                   `json:"removeAfterMissingCount,omitempty"`
-	RemovedInstanceRetention metav1.Duration         `json:"removedInstanceRetention,omitempty"`
-	ReaderEmptyFallback      ReaderEmptyFallbackSpec `json:"readerEmptyFallback,omitempty"`
-	ZoneAware                ZoneAwareSpec           `json:"zoneAware,omitempty"`
+	// +kubebuilder:default=3
+	// +kubebuilder:validation:Minimum=1
+	RemoveAfterMissingCount int32 `json:"removeAfterMissingCount,omitempty"`
+	// +kubebuilder:default=10
+	// +kubebuilder:validation:Minimum=1
+	RemoveAfterMissingSeconds int32           `json:"removeAfterMissingSeconds,omitempty"`
+	RemovedInstanceRetention  metav1.Duration `json:"removedInstanceRetention,omitempty"`
 }
-
-type ReaderEmptyFallbackSpec struct {
-	// Enabled controls the Reader Service contract when no Reader has been
-	// confirmed by a fresh monitor probe. When true, the operator adds the
-	// current Writer to the Reader Service as a temporary fallback; applications
-	// must allow any/prefer reader targets and recycle fallback connections.
-	// When false, the operator never adds the Writer to the Reader Service;
-	// strict read-only clients can use the Reader Service but must retry through
-	// windows where no confirmed Reader is available.
-	// +kubebuilder:default=true
-	Enabled *bool `json:"enabled,omitempty"`
-}
-
-type ZoneAwareSpec struct {
-	Enabled        *bool                   `json:"enabled,omitempty"`
-	Enforcement    ZoneAwareEnforcement    `json:"enforcement,omitempty"`
-	TopologyKey    string                  `json:"topologyKey,omitempty"`
-	ConflictPolicy ZoneAwareConflictPolicy `json:"conflictPolicy,omitempty"`
-}
-
-type ZoneAwareEnforcement string
-
-const (
-	ZoneAwarePreferred ZoneAwareEnforcement = "Preferred"
-	ZoneAwareRequired  ZoneAwareEnforcement = "Required"
-)
-
-type ZoneAwareConflictPolicy string
-
-const (
-	ZoneAwareConflictWarn   ZoneAwareConflictPolicy = "Warn"
-	ZoneAwareConflictFail   ZoneAwareConflictPolicy = "Fail"
-	ZoneAwareConflictIgnore ZoneAwareConflictPolicy = "Ignore"
-)
 
 type PgBouncerAuroraStatus struct {
 	ObservedGeneration           int64                   `json:"observedGeneration,omitempty"`
@@ -185,6 +154,7 @@ type PgBouncerAuroraStatus struct {
 	LastAppliedTime              *metav1.Time            `json:"lastAppliedTime,omitempty"`
 	LastKnownTopology            TopologyStatus          `json:"lastKnownTopology,omitempty"`
 	LastAppliedMembership        MembershipStatus        `json:"lastAppliedMembership,omitempty"`
+	FailoverWindow               FailoverWindowStatus    `json:"failoverWindow,omitempty"`
 	ServiceSummary               ServiceSummaryStatus    `json:"serviceSummary,omitempty"`
 	MissingInstances             []MissingInstanceStatus `json:"missingInstances,omitempty"`
 	Instances                    []InstanceStatus        `json:"instances,omitempty"`
@@ -215,6 +185,15 @@ type MembershipStatus struct {
 	Reader []string `json:"reader,omitempty"`
 }
 
+type FailoverWindowStatus struct {
+	OldWriter string       `json:"oldWriter,omitempty"`
+	NewWriter string       `json:"newWriter,omitempty"`
+	StartedAt *metav1.Time `json:"startedAt,omitempty"`
+	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
+}
+
+const MissingInstanceReasonRDSDeleting = "rds-deleting"
+
 type MissingInstanceStatus struct {
 	InstanceName     string       `json:"instanceName,omitempty"`
 	Endpoint         string       `json:"endpoint,omitempty"`
@@ -222,6 +201,7 @@ type MissingInstanceStatus struct {
 	Role             Role         `json:"role,omitempty"`
 	AvailabilityZone string       `json:"availabilityZone,omitempty"`
 	DbiResourceId    string       `json:"dbiResourceId,omitempty"`
+	Reason           string       `json:"reason,omitempty"`
 	MissingCount     int32        `json:"missingCount,omitempty"`
 	FirstMissingTime *metav1.Time `json:"firstMissingTime,omitempty"`
 	LastMissingTime  *metav1.Time `json:"lastMissingTime,omitempty"`
@@ -256,6 +236,7 @@ type InstanceStatus struct {
 	ReadyReplicas        int32  `json:"readyReplicas,omitempty"`
 	ConsecutiveFailures  int32  `json:"consecutiveFailures,omitempty"`
 	ConsecutiveSuccesses int32  `json:"consecutiveSuccesses,omitempty"`
+	FailureKind          string `json:"failureKind,omitempty"`
 	Reason               string `json:"reason,omitempty"`
 }
 
@@ -387,8 +368,6 @@ func deepCopySpec(in PgBouncerAuroraSpec) PgBouncerAuroraSpec {
 	out.Services.Writer.Annotations = cloneStringMap(in.Services.Writer.Annotations)
 	out.Services.Reader.Annotations = cloneStringMap(in.Services.Reader.Annotations)
 	out.Services.PerInstances.Annotations = cloneStringMap(in.Services.PerInstances.Annotations)
-	out.TopologyPolicy.ReaderEmptyFallback.Enabled = cloneBoolPtr(in.TopologyPolicy.ReaderEmptyFallback.Enabled)
-	out.TopologyPolicy.ZoneAware.Enabled = cloneBoolPtr(in.TopologyPolicy.ZoneAware.Enabled)
 	return out
 }
 
@@ -418,9 +397,21 @@ func deepCopyStatus(in PgBouncerAuroraStatus) PgBouncerAuroraStatus {
 	out.LastKnownTopology.Instances = cloneTopologyStatuses(in.LastKnownTopology.Instances)
 	out.LastAppliedMembership.Writer = cloneStringSlice(in.LastAppliedMembership.Writer)
 	out.LastAppliedMembership.Reader = cloneStringSlice(in.LastAppliedMembership.Reader)
+	out.FailoverWindow = cloneFailoverWindowStatus(in.FailoverWindow)
 	out.MissingInstances = cloneMissingInstanceStatuses(in.MissingInstances)
 	out.Instances = cloneInstanceStatuses(in.Instances)
 	out.Conditions = cloneConditions(in.Conditions)
+	return out
+}
+
+func cloneFailoverWindowStatus(in FailoverWindowStatus) FailoverWindowStatus {
+	out := in
+	if in.StartedAt != nil {
+		out.StartedAt = in.StartedAt.DeepCopy()
+	}
+	if in.ExpiresAt != nil {
+		out.ExpiresAt = in.ExpiresAt.DeepCopy()
+	}
 	return out
 }
 
@@ -452,15 +443,6 @@ func cloneStringSlice(in []string) []string {
 	}
 	out := make([]string, len(in))
 	copy(out, in)
-	return out
-}
-
-func cloneBoolPtr(in *bool) *bool {
-	if in == nil {
-		return nil
-	}
-	out := new(bool)
-	*out = *in
 	return out
 }
 

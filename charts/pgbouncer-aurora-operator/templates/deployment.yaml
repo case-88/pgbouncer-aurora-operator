@@ -58,6 +58,12 @@ spec:
             {{- if .Values.controller.k8sApiTimeout }}
             - --k8s-api-timeout=$(K8S_API_TIMEOUT)
             {{- end }}
+            {{- if .Values.logging.format }}
+            - --log-format={{ .Values.logging.format }}
+            {{- end }}
+            {{- if .Values.logging.devel }}
+            - --zap-devel
+            {{- end }}
             {{- with .Values.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

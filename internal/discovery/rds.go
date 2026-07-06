@@ -3,6 +3,7 @@ package discovery
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +19,7 @@ import (
 type RDSDescribeDBInstancesAPI interface {
 	DescribeDBClusters(ctx context.Context, params *rds.DescribeDBClustersInput, optFns ...func(*rds.Options)) (*rds.DescribeDBClustersOutput, error)
 	DescribeDBInstances(ctx context.Context, params *rds.DescribeDBInstancesInput, optFns ...func(*rds.Options)) (*rds.DescribeDBInstancesOutput, error)
+	DescribeBlueGreenDeployments(ctx context.Context, params *rds.DescribeBlueGreenDeploymentsInput, optFns ...func(*rds.Options)) (*rds.DescribeBlueGreenDeploymentsOutput, error)
 }
 
 type WaitLimiter interface {
@@ -41,6 +43,26 @@ type cachedInstanceMetadata struct {
 	expiresAt time.Time
 }
 
+type rdsClusterMetadata struct {
+	ClusterArn       string
+	WriterByInstance map[string]bool
+}
+
+type BlueGreenDeploymentMetadata struct {
+	Identifier        string
+	Name              string
+	Status            string
+	Source            string
+	Target            string
+	SwitchoverDetails []BlueGreenSwitchoverDetailMetadata
+}
+
+type BlueGreenSwitchoverDetailMetadata struct {
+	SourceMember string
+	TargetMember string
+	Status       string
+}
+
 func NewRDSMetadataResolver(ctx context.Context, region string) (*RDSMetadataResolver, error) {
 	var options []func(*awsconfig.LoadOptions) error
 	if region != "" {
@@ -54,16 +76,21 @@ func NewRDSMetadataResolver(ctx context.Context, region string) (*RDSMetadataRes
 }
 
 func (r *RDSMetadataResolver) Resolve(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instanceNames []string) (map[string]InstanceMetadata, error) {
+	result, err := r.ResolveFresh(ctx, resource, instanceNames)
+	return result.Instances, err
+}
+
+func (r *RDSMetadataResolver) ResolveFresh(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instanceNames []string) (MetadataResult, error) {
 	logger := log.FromContext(ctx)
 	if r.Client == nil {
-		return nil, fmt.Errorf("rds client is nil")
+		return MetadataResult{}, fmt.Errorf("rds client is nil")
 	}
 	clusterName := ""
 	if resource != nil {
 		clusterName = strings.TrimSpace(resource.Spec.Discovery.ClusterName)
 	}
 	if clusterName == "" {
-		return nil, fmt.Errorf("discovery.clusterName is required for RDS metadata inventory")
+		return MetadataResult{}, fmt.Errorf("discovery.clusterName is required for RDS metadata inventory")
 	}
 	now := r.now()
 	r.prune(now)
@@ -73,27 +100,32 @@ func (r *RDSMetadataResolver) Resolve(ctx context.Context, resource *v1alpha1.Pg
 	if r.CachedOnly {
 		if cached, ok := r.clusterSnapshot(clusterName, now); ok {
 			for name := range reappearedNames {
-				delete(cached, name)
+				missing, ok := reappearedMissingInstanceStatus(resource, name)
+				if !ok || !cachedReappearedMetadataIsNewAvailable(missing, cached[name]) {
+					delete(cached, name)
+				}
 			}
+			fresh := requestedNamesCovered(cached, requestedNames)
 			logger.V(1).Info("rds metadata cache hit",
 				"cluster", clusterName,
 				"instances", len(cached),
+				"fresh", fresh,
 				"ttl", r.cacheTTL().String(),
 			)
-			return cached, nil
+			return MetadataResult{Instances: cached, Fresh: fresh}, nil
 		}
 		if len(reappearedNames) > 0 {
 			logger.V(1).Info("rds metadata cache bypassed",
 				"cluster", clusterName,
 				"reason", "previously missing instance reappeared",
 			)
-			return map[string]InstanceMetadata{}, nil
+			return MetadataResult{Instances: map[string]InstanceMetadata{}}, nil
 		}
 		logger.V(1).Info("rds metadata cache miss; using aurora replica status only",
 			"cluster", clusterName,
 			"requestedInstances", len(requestedNames),
 		)
-		return map[string]InstanceMetadata{}, nil
+		return MetadataResult{Instances: map[string]InstanceMetadata{}}, nil
 	}
 	if !forceRefresh {
 		if cached, ok := r.clusterCached(clusterName, requestedNames, now); ok {
@@ -102,7 +134,7 @@ func (r *RDSMetadataResolver) Resolve(ctx context.Context, resource *v1alpha1.Pg
 				"instances", len(cached),
 				"ttl", r.cacheTTL().String(),
 			)
-			return cached, nil
+			return MetadataResult{Instances: cached, Fresh: true}, nil
 		}
 	} else {
 		logger.V(1).Info("rds metadata cache bypassed",
@@ -110,7 +142,20 @@ func (r *RDSMetadataResolver) Resolve(ctx context.Context, resource *v1alpha1.Pg
 			"reason", "previously missing instance reappeared",
 		)
 	}
-	return r.RefreshCluster(ctx, clusterName)
+	metadata, err := r.RefreshCluster(ctx, clusterName)
+	return MetadataResult{Instances: metadata, Fresh: err == nil}, err
+}
+
+func requestedNamesCovered(metadata map[string]InstanceMetadata, requestedNames []string) bool {
+	for _, name := range requestedNames {
+		if strings.TrimSpace(name) == "" {
+			continue
+		}
+		if _, ok := metadata[name]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *RDSMetadataResolver) RefreshCluster(ctx context.Context, clusterName string) (map[string]InstanceMetadata, error) {
@@ -130,7 +175,8 @@ func (r *RDSMetadataResolver) RefreshCluster(ctx context.Context, clusterName st
 		"ttl", ttl.String(),
 	)
 	startedAt := time.Now()
-	if err := r.describeCluster(ctx, clusterName, startedAt); err != nil {
+	clusterMeta, err := r.describeCluster(ctx, clusterName, startedAt)
+	if err != nil {
 		logger.Error(err, "rds cluster metadata refresh failed",
 			"cluster", clusterName,
 			"duration", time.Since(startedAt).String(),
@@ -159,6 +205,11 @@ func (r *RDSMetadataResolver) RefreshCluster(ctx context.Context, clusterName st
 		if !ok {
 			continue
 		}
+		meta.ClusterArn = clusterMeta.ClusterArn
+		if isWriter, ok := clusterMeta.WriterByInstance[meta.InstanceName]; ok {
+			meta.IsClusterWriter = isWriter
+			meta.ClusterWriterKnown = true
+		}
 		out[meta.InstanceName] = meta
 		r.store(nameCacheKey(clusterName, meta.InstanceName), meta, now.Add(ttl))
 	}
@@ -169,6 +220,95 @@ func (r *RDSMetadataResolver) RefreshCluster(ctx context.Context, clusterName st
 		"duration", time.Since(startedAt).String(),
 	)
 	return out, nil
+}
+
+func (r *RDSMetadataResolver) RefreshBlueGreenDeployments(ctx context.Context, resourceARNs []string) ([]BlueGreenDeploymentMetadata, error) {
+	if r.Client == nil {
+		return nil, fmt.Errorf("rds client is nil")
+	}
+	arns := uniqueSorted(resourceARNs)
+	if len(arns) == 0 {
+		return nil, nil
+	}
+	startedAt := time.Now()
+	out := map[string]BlueGreenDeploymentMetadata{}
+	for _, filterName := range []string{"source", "target"} {
+		items, err := r.describeBlueGreenDeployments(ctx, filterName, arns, startedAt)
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range items {
+			key := blueGreenDeploymentKey(item)
+			out[key] = item
+		}
+	}
+	items := make([]BlueGreenDeploymentMetadata, 0, len(out))
+	for _, item := range out {
+		items = append(items, item)
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Identifier != items[j].Identifier {
+			return items[i].Identifier < items[j].Identifier
+		}
+		if items[i].Source != items[j].Source {
+			return items[i].Source < items[j].Source
+		}
+		return items[i].Target < items[j].Target
+	})
+	return items, nil
+}
+
+func (r *RDSMetadataResolver) describeBlueGreenDeployments(ctx context.Context, filterName string, arns []string, startedAt time.Time) ([]BlueGreenDeploymentMetadata, error) {
+	input := &rds.DescribeBlueGreenDeploymentsInput{
+		Filters: []types.Filter{{
+			Name:   aws.String(filterName),
+			Values: arns,
+		}},
+		MaxRecords: aws.Int32(100),
+	}
+	out := []BlueGreenDeploymentMetadata{}
+	for {
+		if err := r.waitRateLimit(ctx, "", "DescribeBlueGreenDeployments", startedAt); err != nil {
+			return nil, err
+		}
+		resp, err := r.Client.DescribeBlueGreenDeployments(ctx, input)
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range resp.BlueGreenDeployments {
+			out = append(out, blueGreenDeploymentMetadata(item))
+		}
+		if resp.Marker == nil || strings.TrimSpace(*resp.Marker) == "" {
+			break
+		}
+		input.Marker = resp.Marker
+	}
+	return out, nil
+}
+
+func blueGreenDeploymentMetadata(item types.BlueGreenDeployment) BlueGreenDeploymentMetadata {
+	out := BlueGreenDeploymentMetadata{
+		Identifier: aws.ToString(item.BlueGreenDeploymentIdentifier),
+		Name:       aws.ToString(item.BlueGreenDeploymentName),
+		Status:     aws.ToString(item.Status),
+		Source:     aws.ToString(item.Source),
+		Target:     aws.ToString(item.Target),
+	}
+	for _, detail := range item.SwitchoverDetails {
+		out.SwitchoverDetails = append(out.SwitchoverDetails, BlueGreenSwitchoverDetailMetadata{
+			SourceMember: aws.ToString(detail.SourceMember),
+			TargetMember: aws.ToString(detail.TargetMember),
+			Status:       aws.ToString(detail.Status),
+		})
+	}
+	return out
+}
+
+func blueGreenDeploymentKey(item BlueGreenDeploymentMetadata) string {
+	if item.Identifier != "" {
+		return item.Identifier
+	}
+	return item.Source + "->" + item.Target
 }
 
 func (r *RDSMetadataResolver) now() time.Time {
@@ -203,18 +343,54 @@ func reappearedInstanceNames(resource *v1alpha1.PgBouncerAurora, requestedNames 
 	return out
 }
 
-func (r *RDSMetadataResolver) describeCluster(ctx context.Context, clusterName string, startedAt time.Time) error {
+func reappearedMissingInstanceStatus(resource *v1alpha1.PgBouncerAurora, instanceName string) (v1alpha1.MissingInstanceStatus, bool) {
+	if resource == nil {
+		return v1alpha1.MissingInstanceStatus{}, false
+	}
+	instanceName = strings.TrimSpace(instanceName)
+	for _, missing := range resource.Status.MissingInstances {
+		if strings.TrimSpace(missing.InstanceName) == instanceName {
+			return missing, true
+		}
+	}
+	return v1alpha1.MissingInstanceStatus{}, false
+}
+
+func cachedReappearedMetadataIsNewAvailable(missing v1alpha1.MissingInstanceStatus, metadata InstanceMetadata) bool {
+	if missing.Reason != v1alpha1.MissingInstanceReasonRDSDeleting {
+		return false
+	}
+	previousDbi := strings.TrimSpace(missing.DbiResourceId)
+	currentDbi := strings.TrimSpace(metadata.DbiResourceId)
+	return previousDbi != "" &&
+		currentDbi != "" &&
+		currentDbi != previousDbi &&
+		strings.EqualFold(strings.TrimSpace(metadata.Status), "available")
+}
+
+func (r *RDSMetadataResolver) describeCluster(ctx context.Context, clusterName string, startedAt time.Time) (rdsClusterMetadata, error) {
 	if err := r.waitRateLimit(ctx, clusterName, "DescribeDBClusters", startedAt); err != nil {
-		return err
+		return rdsClusterMetadata{}, err
 	}
 	resp, err := r.Client.DescribeDBClusters(ctx, &rds.DescribeDBClustersInput{DBClusterIdentifier: aws.String(clusterName)})
 	if err != nil {
-		return err
+		return rdsClusterMetadata{}, err
 	}
 	if len(resp.DBClusters) == 0 {
-		return fmt.Errorf("DB cluster %q not found", clusterName)
+		return rdsClusterMetadata{}, fmt.Errorf("DB cluster %q not found", clusterName)
 	}
-	return nil
+	cluster := resp.DBClusters[0]
+	out := rdsClusterMetadata{WriterByInstance: map[string]bool{}}
+	if cluster.DBClusterArn != nil {
+		out.ClusterArn = strings.TrimSpace(*cluster.DBClusterArn)
+	}
+	for _, member := range cluster.DBClusterMembers {
+		if member.DBInstanceIdentifier == nil || strings.TrimSpace(*member.DBInstanceIdentifier) == "" || member.IsClusterWriter == nil {
+			continue
+		}
+		out.WriterByInstance[strings.TrimSpace(*member.DBInstanceIdentifier)] = *member.IsClusterWriter
+	}
+	return out, nil
 }
 
 func (r *RDSMetadataResolver) waitRateLimit(ctx context.Context, clusterName string, operation string, startedAt time.Time) error {
@@ -332,6 +508,9 @@ func metadataFromDBInstance(instance types.DBInstance) (InstanceMetadata, bool) 
 	}
 	if instance.DBInstanceStatus != nil {
 		meta.Status = *instance.DBInstanceStatus
+	}
+	if instance.DBInstanceArn != nil {
+		meta.InstanceArn = *instance.DBInstanceArn
 	}
 	return meta, true
 }

@@ -358,35 +358,14 @@ spec:
                       format: int32
                       minimum: 1
                       default: 3
+                    removeAfterMissingSeconds:
+                      type: integer
+                      format: int32
+                      minimum: 1
+                      default: 10
                     removedInstanceRetention:
                       type: string
                       default: 1h
-                    readerEmptyFallback:
-                      type: object
-                      default: {}
-                      properties:
-                        enabled:
-                          type: boolean
-                          default: true
-                          description: "Reader Service contract when no Reader has been confirmed by a fresh monitor probe. true adds the current Writer to the Reader Service as a temporary availability fallback; applications must allow any/prefer reader targets and recycle fallback connections. false never adds the Writer, preserving read-only purity while clients retry through no-confirmed-Reader windows."
-                    zoneAware:
-                      type: object
-                      default: {}
-                      properties:
-                        enabled:
-                          type: boolean
-                          default: true
-                        enforcement:
-                          type: string
-                          enum: [Preferred, Required]
-                          default: Preferred
-                        topologyKey:
-                          type: string
-                          default: topology.kubernetes.io/zone
-                        conflictPolicy:
-                          type: string
-                          enum: [Warn, Fail, Ignore]
-                          default: Warn
             status:
               type: object
               x-kubernetes-preserve-unknown-fields: true

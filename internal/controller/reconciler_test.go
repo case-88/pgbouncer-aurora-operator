@@ -92,8 +92,8 @@ func TestReconcileCreatesInstanceAndRoleResources(t *testing.T) {
 			{Name: "db-2", Endpoint: "db-2.example", Port: 5432, Role: domain.RoleReader, AvailabilityZone: "ap-northeast-2c"},
 		}}},
 		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{
-			"db-1": {Healthy: true, ReadyReplicas: 1},
-			"db-2": {Healthy: true, ReadyReplicas: 1},
+			"db-1": {Healthy: true, ReadyReplicas: 2, PodsReady: true},
+			"db-2": {Healthy: true, ReadyReplicas: 2, PodsReady: true},
 		}},
 	}
 
@@ -111,22 +111,26 @@ func TestReconcileCreatesInstanceAndRoleResources(t *testing.T) {
 	if writer.Spec.Selector[render.LabelWriter] != "true" {
 		t.Fatalf("writer selector mismatch: %#v", writer.Spec.Selector)
 	}
+	if writer.Spec.Selector[render.LabelTraffic] != render.TrafficTrueValue {
+		t.Fatalf("writer traffic selector mismatch: %#v", writer.Spec.Selector)
+	}
 	if reader.Spec.Selector[render.LabelReader] != "true" {
 		t.Fatalf("reader selector mismatch: %#v", reader.Spec.Selector)
+	}
+	if reader.Spec.Selector[render.LabelTraffic] != render.TrafficTrueValue {
+		t.Fatalf("reader traffic selector mismatch: %#v", reader.Spec.Selector)
 	}
 
 	deployment := assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-1")
 	if deployment.Spec.Template.Labels[render.LabelWriter] != "true" || deployment.Spec.Template.Labels[render.LabelRole] != string(v1alpha1.RoleWriter) {
 		t.Fatalf("deployment template should contain writer role labels: %#v", deployment.Spec.Template.Labels)
 	}
+	if deployment.Spec.Template.Labels[render.LabelTraffic] != render.TrafficTrueValue {
+		t.Fatalf("deployment template should contain traffic label: %#v", deployment.Spec.Template.Labels)
+	}
 	if _, ok := deployment.Spec.Selector.MatchLabels[render.LabelWriter]; ok {
 		t.Fatalf("deployment selector must not contain writer membership label: %#v", deployment.Spec.Selector.MatchLabels)
 	}
-	preferred := deployment.Spec.Template.Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution
-	if len(preferred) != 1 || preferred[0].Preference.MatchExpressions[0].Values[0] != "ap-northeast-2a" {
-		t.Fatalf("zone affinity mismatch: %#v", preferred)
-	}
-
 	updated := &v1alpha1.PgBouncerAurora{}
 	if err := client.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
 		t.Fatalf("get status failed: %v", err)
@@ -168,6 +172,53 @@ func TestReconcileCreatesInstanceAndRoleResources(t *testing.T) {
 	}
 }
 
+func TestReconcilePatchesTrafficLabelsBeforeRoleServiceSelector(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	resource := sampleResource()
+	pod := readyManagedPod(resource, "writer-pod", "db-1")
+	pod.Labels[render.LabelWriter] = "true"
+	pod.Labels[render.LabelRole] = string(v1alpha1.RoleWriter)
+	checkedRoleServiceCreate := false
+	client := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(resource, pod).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if svc, ok := obj.(*corev1.Service); ok && svc.Name == render.RoleServiceName(resource.Name, "writer") {
+					current := &corev1.Pod{}
+					if err := c.Get(ctx, types.NamespacedName{Name: pod.Name, Namespace: pod.Namespace}, current); err != nil {
+						return err
+					}
+					if current.Labels[render.LabelTraffic] != render.TrafficTrueValue {
+						t.Fatalf("role service selector must not be applied before pod traffic label patch: %#v", current.Labels)
+					}
+					checkedRoleServiceCreate = true
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		}).
+		Build()
+	reconciler := &PgBouncerAuroraReconciler{
+		Client: client,
+		Scheme: scheme,
+		Discovery: fakeDiscovery{result: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{
+			Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleWriter,
+		}}}},
+		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{
+			"db-1": {Healthy: true, ReadyReplicas: 1, PodsReady: true},
+		}},
+	}
+
+	if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}}); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+	if !checkedRoleServiceCreate {
+		t.Fatalf("writer role service create was not observed")
+	}
+}
+
 func TestReconcileRecordsEventForIgnoredInstanceOverridePgBouncerKeys(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)
@@ -191,7 +242,7 @@ func TestReconcileRecordsEventForIgnoredInstanceOverridePgBouncerKeys(t *testing
 			Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleWriter,
 		}}}},
 		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{
-			"db-1": {Healthy: true, ReadyReplicas: 1},
+			"db-1": {Healthy: true, ReadyReplicas: 1, PodsReady: true},
 		}},
 	}
 
@@ -254,11 +305,17 @@ func TestReconcileSkipsApplyWhenChecksNotDue(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)
 	resource := sampleResource()
+	pods := []client.Object{
+		readyManagedPod(resource, "db-1-pod-0", "db-1"),
+		readyManagedPod(resource, "db-1-pod-1", "db-1"),
+		readyManagedPod(resource, "db-2-pod-0", "db-2"),
+		readyManagedPod(resource, "db-2-pod-1", "db-2"),
+	}
 	applyGets := 0
 	client := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
-		WithObjects(resource).
+		WithObjects(append([]client.Object{resource}, pods...)...).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 				switch obj.(type) {
@@ -274,8 +331,8 @@ func TestReconcileSkipsApplyWhenChecksNotDue(t *testing.T) {
 		{Name: "db-2", Endpoint: "db-2.example", Port: 5432, Role: domain.RoleReader, AvailabilityZone: "ap-northeast-2c"},
 	}}}
 	monitor := &countingMonitor{health: map[string]domain.HealthStatus{
-		"db-1": {Healthy: true},
-		"db-2": {Healthy: true},
+		"db-1": {Healthy: true, ReadyReplicas: 2, PodsReady: true},
+		"db-2": {Healthy: true, ReadyReplicas: 2, PodsReady: true},
 	}}
 	reconciler := &PgBouncerAuroraReconciler{Client: client, Scheme: scheme, Discovery: discovery, Monitor: monitor}
 
@@ -406,7 +463,7 @@ func TestReconcileRollsDeploymentOnAuthFileSecretResourceVersionChange(t *testin
 		t.Fatalf("auth file hash should change during reconcile: %s", firstHash)
 	}
 	if discovery.calls != 0 || monitor.calls != 0 {
-		t.Fatalf("secret-only drift should not require expensive checks: discovery=%d monitor=%d", discovery.calls, monitor.calls)
+		t.Fatalf("secret-only update should not require expensive checks: discovery=%d monitor=%d", discovery.calls, monitor.calls)
 	}
 }
 
@@ -445,7 +502,7 @@ func TestReconcileRestoresMissingOwnedResourceWhenChecksNotDue(t *testing.T) {
 	}
 }
 
-func TestReconcileRepairsConfigMapDriftWhenChecksNotDue(t *testing.T) {
+func TestReconcileRepairsConfigMapWhenChecksNotDue(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)
 	resource := sampleResource()
@@ -478,14 +535,14 @@ func TestReconcileRepairsConfigMapDriftWhenChecksNotDue(t *testing.T) {
 	}
 	updated := assertExists[*corev1.ConfigMap](t, ctx, client, "sample-db-1")
 	if updated.Data["pgbouncer.ini"] == "broken" {
-		t.Fatalf("configmap drift not repaired")
+		t.Fatalf("configmap update not repaired")
 	}
 	if discovery.calls != 0 || monitor.calls != 0 {
 		t.Fatalf("checks should not run: discovery=%d monitor=%d", discovery.calls, monitor.calls)
 	}
 }
 
-func TestReconcileRepairsServiceDriftWhenChecksNotDue(t *testing.T) {
+func TestReconcileRepairsServiceWhenChecksNotDue(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)
 	resource := sampleResource()
@@ -518,7 +575,10 @@ func TestReconcileRepairsServiceDriftWhenChecksNotDue(t *testing.T) {
 	}
 	updated := assertExists[*corev1.Service](t, ctx, client, "sample-writer")
 	if updated.Spec.Selector[render.LabelWriter] != "true" {
-		t.Fatalf("service drift not repaired: %#v", updated.Spec.Selector)
+		t.Fatalf("service update not repaired: %#v", updated.Spec.Selector)
+	}
+	if updated.Spec.Selector[render.LabelTraffic] != render.TrafficTrueValue {
+		t.Fatalf("traffic selector update not repaired: %#v", updated.Spec.Selector)
 	}
 	if discovery.calls != 0 || monitor.calls != 0 {
 		t.Fatalf("checks should not run: discovery=%d monitor=%d", discovery.calls, monitor.calls)
@@ -569,7 +629,7 @@ func TestReconcileDeletesStaleRoleServiceWhenChecksNotDue(t *testing.T) {
 	}
 }
 
-func TestReconcileRepairsPodMembershipDriftWhenChecksNotDue(t *testing.T) {
+func TestReconcileRepairsPodMembershipWhenChecksNotDue(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)
 	resource := sampleResource()
@@ -581,7 +641,7 @@ func TestReconcileRepairsPodMembershipDriftWhenChecksNotDue(t *testing.T) {
 	discovery := &countingDiscovery{result: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{
 		Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleWriter, AvailabilityZone: "ap-northeast-2a",
 	}}}}
-	monitor := &countingMonitor{health: map[string]domain.HealthStatus{"db-1": {Healthy: true, ReadyReplicas: 1}}}
+	monitor := &countingMonitor{health: map[string]domain.HealthStatus{"db-1": {Healthy: true, ReadyReplicas: 1, PodsReady: true}}}
 	reconciler := &PgBouncerAuroraReconciler{Client: client, Scheme: scheme, Discovery: discovery, Monitor: monitor}
 
 	_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}})
@@ -691,6 +751,44 @@ func TestPatchPodMembershipDropsRoleDerivedReaderMembership(t *testing.T) {
 	}
 }
 
+func TestPatchPodMembershipDoesNotPromoteSuppressedTrafficLive(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	resource := sampleResource()
+	pod := readyManagedPod(resource, "reader", "db-reader")
+	pod.Labels[render.LabelReader] = "true"
+	pod.Labels[render.LabelRole] = string(v1alpha1.RoleReader)
+	pod.Labels[render.LabelTraffic] = render.TrafficFalseValue
+	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(resource, pod).Build()
+	reconciler := &PgBouncerAuroraReconciler{Client: client, Scheme: scheme}
+	plan := planner.Output{
+		Instances: []domain.InstancePlan{{
+			InstanceObservation: domain.InstanceObservation{Name: "db-reader", Role: v1alpha1.RoleReader},
+			Healthy:             true,
+			ReadyReplicas:       1,
+		}},
+		Membership: domain.ServiceMembership{Reader: []string{"db-reader"}},
+	}
+
+	if err := reconciler.patchPodMembership(ctx, resource, plan, resource.Status.MissingInstances); err != nil {
+		t.Fatal(err)
+	}
+	updated := &corev1.Pod{}
+	if err := client.Get(ctx, types.NamespacedName{Name: pod.Name, Namespace: pod.Namespace}, updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.Labels[render.LabelTraffic] != render.TrafficFalseValue {
+		t.Fatalf("live pod traffic should wait for deployment rollout before promotion: %#v", updated.Labels)
+	}
+	needsUpdate, err := reconciler.podMembershipLabelsNeedUpdate(ctx, resource, plan, resource.Status.MissingInstances, metav1.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if needsUpdate {
+		t.Fatalf("suppressed live traffic promotion should not cause repeated pod label drift")
+	}
+}
+
 func TestPatchPodMembershipResumesAfterPartialFallbackRemovalFailure(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)
@@ -699,6 +797,7 @@ func TestPatchPodMembershipResumesAfterPartialFallbackRemovalFailure(t *testing.
 	podA.Labels[render.LabelWriter] = "true"
 	podA.Labels[render.LabelReader] = "true"
 	podA.Labels[render.LabelRole] = string(v1alpha1.RoleWriter)
+	podA.Labels[render.LabelTraffic] = render.TrafficTrueValue
 	podB := podA.DeepCopy()
 	podB.Name = "writer-b"
 	failPodB := true
@@ -730,8 +829,8 @@ func TestPatchPodMembershipResumesAfterPartialFallbackRemovalFailure(t *testing.
 	if err := client.Get(ctx, types.NamespacedName{Name: podA.Name, Namespace: podA.Namespace}, updatedA); err != nil {
 		t.Fatal(err)
 	}
-	if updatedA.Labels[render.LabelReader] != "" {
-		t.Fatalf("successful patch should not be rolled back: %#v", updatedA.Labels)
+	if updatedA.Labels[render.LabelAny] != "true" {
+		t.Fatalf("successful add-first patch should not be rolled back: %#v", updatedA.Labels)
 	}
 	if err := reconciler.patchPodMembership(ctx, resource, plan, resource.Status.MissingInstances); err != nil {
 		t.Fatalf("second reconcile should resume and converge: %v", err)
@@ -741,7 +840,7 @@ func TestPatchPodMembershipResumesAfterPartialFallbackRemovalFailure(t *testing.
 		if err := client.Get(ctx, types.NamespacedName{Name: name, Namespace: resource.Namespace}, updated); err != nil {
 			t.Fatal(err)
 		}
-		if updated.Labels[render.LabelWriter] != "true" || updated.Labels[render.LabelReader] != "" {
+		if updated.Labels[render.LabelWriter] != "true" || updated.Labels[render.LabelReader] != "" || updated.Labels[render.LabelAny] != "true" {
 			t.Fatalf("%s fallback labels not converged: %#v", name, updated.Labels)
 		}
 	}
@@ -1085,7 +1184,8 @@ func TestReconcileRunsMonitorWhenPodReadinessChangesBeforeInterval(t *testing.T)
 	discovery := &countingDiscovery{result: domain.DiscoveryResult{Trusted: true}}
 	monitor := &countingMonitor{health: map[string]domain.HealthStatus{"db-1": {
 		Healthy:       true,
-		ReadyReplicas: 1,
+		ReadyReplicas: 2,
+		PodsReady:     true,
 		Reason:        "healthy",
 	}}}
 	client := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource, pod).Build()
@@ -1102,7 +1202,7 @@ func TestReconcileRunsMonitorWhenPodReadinessChangesBeforeInterval(t *testing.T)
 	if err := client.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
 		t.Fatalf("get status failed: %v", err)
 	}
-	if !updated.Status.Instances[0].Healthy || updated.Status.Instances[0].ReadyReplicas != 1 {
+	if !updated.Status.Instances[0].Healthy || updated.Status.Instances[0].ReadyReplicas != 2 {
 		t.Fatalf("readiness-triggered monitor should refresh health: %#v", updated.Status.Instances[0])
 	}
 	if len(updated.Status.LastAppliedMembership.Writer) != 1 || updated.Status.LastAppliedMembership.Writer[0] != "db-1" {
@@ -1149,7 +1249,7 @@ func TestReconcileReportsReaderFallback(t *testing.T) {
 		Discovery: fakeDiscovery{result: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{
 			Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleWriter,
 		}}}},
-		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{"db-1": {Healthy: true}}},
+		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{"db-1": {Healthy: true, ReadyReplicas: 2, PodsReady: true}}},
 	}
 
 	_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}})
@@ -1178,6 +1278,8 @@ func TestReconcileClearsReaderFallbackOnCachedHealthyReader(t *testing.T) {
 	scheme := testScheme(t)
 	now := metav1.NewTime(time.Now().Truncate(time.Second))
 	resource := sampleResource()
+	replicas := int32(1)
+	resource.Spec.PgBouncer.Replicas = &replicas
 	resource.Generation = 1
 	resource.Spec.Discovery.Interval = metav1.Duration{Duration: time.Hour}
 	resource.Spec.Monitor.Interval = metav1.Duration{Duration: time.Hour}
@@ -1337,18 +1439,122 @@ func TestScheduledReconcileAppliesConfirmedReaderFallback(t *testing.T) {
 	}
 	reader := append([]string(nil), updated.Status.LastAppliedMembership.Reader...)
 	sort.Strings(reader)
-	if len(reader) != 1 || reader[0] != "db-new" {
-		t.Fatalf("scheduled reconcile should introduce writer fallback for confirmed unhealthy reader: %#v", updated.Status.LastAppliedMembership.Reader)
+	if len(reader) != 1 || reader[0] != "db-old" {
+		t.Fatalf("scheduled reconcile should keep reader role membership only: %#v", updated.Status.LastAppliedMembership.Reader)
 	}
 	if !updated.Status.ServiceSummary.Reader.FallbackFromWriter {
 		t.Fatalf("reader fallback summary should be set: %#v", updated.Status.ServiceSummary.Reader)
+	}
+	readerService := &corev1.Service{}
+	if err := client.Get(ctx, types.NamespacedName{Name: render.RoleServiceName(resource.Name, "reader"), Namespace: resource.Namespace}, readerService); err != nil {
+		t.Fatalf("get reader service failed: %v", err)
+	}
+	if readerService.Spec.Selector[render.LabelAny] != "true" || readerService.Spec.Selector[render.LabelReader] != "" {
+		t.Fatalf("reader service should use member-any selector during fallback: %#v", readerService.Spec.Selector)
 	}
 	writerPod := &corev1.Pod{}
 	if err := client.Get(ctx, types.NamespacedName{Name: "pod-db-new", Namespace: resource.Namespace}, writerPod); err != nil {
 		t.Fatalf("get writer pod failed: %v", err)
 	}
-	if writerPod.Labels[render.LabelReader] != "true" {
-		t.Fatalf("writer pod should carry member-reader fallback label: %#v", writerPod.Labels)
+	if writerPod.Labels[render.LabelReader] != "" || writerPod.Labels[render.LabelAny] != "true" {
+		t.Fatalf("writer pod should use member-any fallback label only: %#v", writerPod.Labels)
+	}
+	if writerPod.Labels[render.LabelTraffic] != render.TrafficTrueValue {
+		t.Fatalf("writer fallback pod should be eligible for traffic: %#v", writerPod.Labels)
+	}
+	readerPod := &corev1.Pod{}
+	if err := client.Get(ctx, types.NamespacedName{Name: "pod-db-old", Namespace: resource.Namespace}, readerPod); err != nil {
+		t.Fatalf("get unhealthy reader pod failed: %v", err)
+	}
+	if readerPod.Labels[render.LabelReader] != "true" {
+		t.Fatalf("unhealthy reader should keep role membership label: %#v", readerPod.Labels)
+	}
+	if readerPod.Labels[render.LabelTraffic] != render.TrafficFalseValue {
+		t.Fatalf("confirmed unhealthy reader should be excluded by traffic label: %#v", readerPod.Labels)
+	}
+}
+
+func TestReconcileExcludesConfirmedUnhealthyReaderByTrafficLabel(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	resource := sampleResource()
+	resource.Spec.Monitor.FailureThreshold = 1
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName:  "db-writer",
+		Endpoint:      "db-writer.example",
+		Port:          5432,
+		Role:          v1alpha1.RoleWriter,
+		Healthy:       true,
+		ReadyReplicas: 1,
+	}, {
+		InstanceName:  "db-reader",
+		Endpoint:      "db-reader.example",
+		Port:          5432,
+		Role:          v1alpha1.RoleReader,
+		Healthy:       true,
+		ReadyReplicas: 1,
+	}}
+	writerPod := readyManagedPod(resource, "pod-db-writer", "db-writer")
+	writerPod.Labels[render.LabelWriter] = "true"
+	readerPod := readyManagedPod(resource, "pod-db-reader", "db-reader")
+	readerPod.Labels[render.LabelReader] = "true"
+	client := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(resource, writerPod, readerPod).
+		Build()
+	reconciler := &PgBouncerAuroraReconciler{
+		Client: client,
+		Scheme: scheme,
+		Discovery: fakeDiscovery{result: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{
+			{Name: "db-writer", Endpoint: "db-writer.example", Port: 5432, Role: domain.RoleWriter},
+			{Name: "db-reader", Endpoint: "db-reader.example", Port: 5432, Role: domain.RoleReader},
+		}}},
+		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{
+			"db-writer": {Healthy: true, ReadyReplicas: 1, PodsReady: true},
+			"db-reader": {Healthy: false, ReadyReplicas: 1, Reason: "direct db probe failed"},
+		}},
+	}
+
+	_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}})
+	if err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+	updated := &v1alpha1.PgBouncerAurora{}
+	if err := client.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
+		t.Fatalf("get status failed: %v", err)
+	}
+	reader := append([]string(nil), updated.Status.LastAppliedMembership.Reader...)
+	sort.Strings(reader)
+	if len(reader) != 1 || reader[0] != "db-reader" {
+		t.Fatalf("reader role membership should retain reader only: %#v", updated.Status.LastAppliedMembership.Reader)
+	}
+	if !updated.Status.ServiceSummary.Reader.FallbackFromWriter || updated.Status.ServiceSummary.Reader.Members != 1 {
+		t.Fatalf("reader service summary should count only traffic-eligible fallback: %#v", updated.Status.ServiceSummary.Reader)
+	}
+	readerService := &corev1.Service{}
+	if err := client.Get(ctx, types.NamespacedName{Name: render.RoleServiceName(resource.Name, "reader"), Namespace: resource.Namespace}, readerService); err != nil {
+		t.Fatalf("get reader service failed: %v", err)
+	}
+	if readerService.Spec.Selector[render.LabelAny] != "true" || readerService.Spec.Selector[render.LabelReader] != "" {
+		t.Fatalf("reader service should use member-any selector during fallback: %#v", readerService.Spec.Selector)
+	}
+	updatedReaderPod := &corev1.Pod{}
+	if err := client.Get(ctx, types.NamespacedName{Name: "pod-db-reader", Namespace: resource.Namespace}, updatedReaderPod); err != nil {
+		t.Fatalf("get reader pod failed: %v", err)
+	}
+	if updatedReaderPod.Labels[render.LabelReader] != "true" {
+		t.Fatalf("unhealthy reader should keep member-reader label: %#v", updatedReaderPod.Labels)
+	}
+	if updatedReaderPod.Labels[render.LabelTraffic] != render.TrafficFalseValue {
+		t.Fatalf("unhealthy reader should be excluded by traffic=false: %#v", updatedReaderPod.Labels)
+	}
+	updatedWriterPod := &corev1.Pod{}
+	if err := client.Get(ctx, types.NamespacedName{Name: "pod-db-writer", Namespace: resource.Namespace}, updatedWriterPod); err != nil {
+		t.Fatalf("get writer pod failed: %v", err)
+	}
+	if updatedWriterPod.Labels[render.LabelReader] != "" || updatedWriterPod.Labels[render.LabelAny] != "true" || updatedWriterPod.Labels[render.LabelTraffic] != render.TrafficTrueValue {
+		t.Fatalf("writer fallback should be traffic eligible: %#v", updatedWriterPod.Labels)
 	}
 }
 
@@ -1421,11 +1627,12 @@ func TestReconcileDetachesRetainedReaderMembershipPastThreshold(t *testing.T) {
 	scheme := testScheme(t)
 	now := metav1.NewTime(time.Now().Truncate(time.Second))
 	resource := detachTestResource(now)
+	pastMissing := metav1.NewTime(now.Add(-domain.RemoveAfterMissingDuration(resource) - time.Second))
 	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
 		InstanceName:     "db-old",
 		Role:             v1alpha1.RoleReader,
 		MissingCount:     3,
-		FirstMissingTime: &now,
+		FirstMissingTime: &pastMissing,
 		LastMissingTime:  &now,
 	}}
 	retained := retainedInstanceDeployment(resource, "db-old", v1alpha1.RoleReader)
@@ -1462,6 +1669,9 @@ func TestReconcileDetachesRetainedReaderMembershipPastThreshold(t *testing.T) {
 	if updatedDeployment.Spec.Template.Labels[render.LabelRole] != string(v1alpha1.RoleReader) {
 		t.Fatalf("retained template should keep role label: %#v", updatedDeployment.Spec.Template.Labels)
 	}
+	if updatedDeployment.Spec.Template.Labels[render.LabelTraffic] != render.TrafficNoneValue {
+		t.Fatalf("retained template should mark traffic none: %#v", updatedDeployment.Spec.Template.Labels)
+	}
 	updatedPod := &corev1.Pod{}
 	if err := client.Get(ctx, types.NamespacedName{Name: "pod-db-old", Namespace: resource.Namespace}, updatedPod); err != nil {
 		t.Fatalf("get retained pod failed: %v", err)
@@ -1471,6 +1681,9 @@ func TestReconcileDetachesRetainedReaderMembershipPastThreshold(t *testing.T) {
 	}
 	if updatedPod.Labels[render.LabelRole] != string(v1alpha1.RoleReader) {
 		t.Fatalf("retained pod should keep role label: %#v", updatedPod.Labels)
+	}
+	if updatedPod.Labels[render.LabelTraffic] != render.TrafficNoneValue {
+		t.Fatalf("retained pod should mark traffic none: %#v", updatedPod.Labels)
 	}
 }
 
@@ -1531,11 +1744,12 @@ func TestReconcileDetachesRetainedWriterMembershipPastThreshold(t *testing.T) {
 	scheme := testScheme(t)
 	now := metav1.NewTime(time.Now().Truncate(time.Second))
 	resource := detachTestResource(now)
+	pastMissing := metav1.NewTime(now.Add(-domain.RemoveAfterMissingDuration(resource) - time.Second))
 	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
 		InstanceName:     "db-old-writer",
 		Role:             v1alpha1.RoleWriter,
 		MissingCount:     3,
-		FirstMissingTime: &now,
+		FirstMissingTime: &pastMissing,
 		LastMissingTime:  &now,
 	}}
 	retained := retainedInstanceDeployment(resource, "db-old-writer", v1alpha1.RoleWriter)
@@ -1571,6 +1785,9 @@ func TestReconcileDetachesRetainedWriterMembershipPastThreshold(t *testing.T) {
 	if updatedDeployment.Spec.Template.Labels[render.LabelRole] != string(v1alpha1.RoleWriter) {
 		t.Fatalf("retained template should keep role label: %#v", updatedDeployment.Spec.Template.Labels)
 	}
+	if updatedDeployment.Spec.Template.Labels[render.LabelTraffic] != render.TrafficNoneValue {
+		t.Fatalf("retained template should mark traffic none: %#v", updatedDeployment.Spec.Template.Labels)
+	}
 	updatedPod := &corev1.Pod{}
 	if err := client.Get(ctx, types.NamespacedName{Name: "pod-db-old-writer", Namespace: resource.Namespace}, updatedPod); err != nil {
 		t.Fatalf("get retained pod failed: %v", err)
@@ -1581,25 +1798,33 @@ func TestReconcileDetachesRetainedWriterMembershipPastThreshold(t *testing.T) {
 	if updatedPod.Labels[render.LabelRole] != string(v1alpha1.RoleWriter) {
 		t.Fatalf("retained pod should keep role label: %#v", updatedPod.Labels)
 	}
+	if updatedPod.Labels[render.LabelTraffic] != render.TrafficNoneValue {
+		t.Fatalf("retained pod should mark traffic none: %#v", updatedPod.Labels)
+	}
 }
 
 func TestTrafficDetachedInstancesExcludesReappearedInstance(t *testing.T) {
+	now := metav1.Now()
+	pastMissing := metav1.NewTime(now.Add(-domain.RemoveAfterMissingDuration(nil) - time.Second))
 	resource := sampleResource()
 	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
-		InstanceName: "db-old",
-		MissingCount: 3,
+		InstanceName:     "db-old",
+		MissingCount:     3,
+		FirstMissingTime: &pastMissing,
 	}, {
-		InstanceName: "db-gone",
-		MissingCount: 3,
+		InstanceName:     "db-gone",
+		MissingCount:     3,
+		FirstMissingTime: &pastMissing,
 	}, {
-		InstanceName: "db-transient",
-		MissingCount: 2,
+		InstanceName:     "db-transient",
+		MissingCount:     2,
+		FirstMissingTime: &pastMissing,
 	}}
 	plan := planner.Output{Instances: []domain.InstancePlan{{
 		InstanceObservation: domain.InstanceObservation{Name: "db-old", Role: v1alpha1.RoleReader},
 	}}}
 
-	detached := trafficDetachedInstances(resource, plan, resource.Status.MissingInstances)
+	detached := trafficDetachedInstancesAt(resource, plan, resource.Status.MissingInstances, now)
 	if detached["db-old"] {
 		t.Fatalf("reappeared instance must not be detached: %#v", detached)
 	}
@@ -1608,6 +1833,207 @@ func TestTrafficDetachedInstancesExcludesReappearedInstance(t *testing.T) {
 	}
 	if detached["db-transient"] {
 		t.Fatalf("pre-threshold missing instance must not be detached: %#v", detached)
+	}
+}
+
+func TestTrafficDetachedInstancesWaitsForRemoveWindow(t *testing.T) {
+	now := metav1.Now()
+	resource := sampleResource()
+	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
+		InstanceName:     "db-gone",
+		MissingCount:     8,
+		FirstMissingTime: &now,
+	}}
+
+	detached := trafficDetachedInstancesAt(resource, planner.Output{}, resource.Status.MissingInstances, now)
+	if detached["db-gone"] {
+		t.Fatalf("missing instance must not detach before removeAfterMissingSeconds passes: %#v", detached)
+	}
+}
+
+func TestTrafficDetachedInstancesDoesNotTrafficNoneFailoverOldWriter(t *testing.T) {
+	now := metav1.Now()
+	pastMissing := metav1.NewTime(now.Add(-domain.RemoveAfterMissingDuration(nil) - time.Second))
+	expiresAt := metav1.NewTime(now.Add(30 * time.Second))
+	resource := sampleResource()
+	resource.Status.FailoverWindow = v1alpha1.FailoverWindowStatus{
+		OldWriter: "db-old",
+		NewWriter: "db-new",
+		StartedAt: &now,
+		ExpiresAt: &expiresAt,
+	}
+	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
+		InstanceName:     "db-old",
+		MissingCount:     8,
+		FirstMissingTime: &pastMissing,
+	}, {
+		InstanceName:     "db-gone",
+		MissingCount:     8,
+		FirstMissingTime: &pastMissing,
+	}}
+
+	detached := trafficDetachedInstancesAt(resource, planner.Output{}, resource.Status.MissingInstances, now)
+	if detached["db-old"] {
+		t.Fatalf("failover window old writer must not become traffic=none: %#v", detached)
+	}
+	if !detached["db-gone"] {
+		t.Fatalf("unprotected missing instance should still be detached: %#v", detached)
+	}
+}
+
+func TestEffectiveFailoverWindowReconstructsMissingOldWriterBeforeStatusRoundTrip(t *testing.T) {
+	now := metav1.Now()
+	resource := sampleResource()
+	resource.Status.LastAppliedMembership.Writer = []string{"db-new"}
+	resource.Status.LastAppliedMembership.Reader = []string{"db-new", "db-old"}
+	missing := []v1alpha1.MissingInstanceStatus{{
+		InstanceName:     "db-old",
+		Role:             v1alpha1.RoleWriter,
+		MissingCount:     8,
+		FirstMissingTime: &now,
+		LastMissingTime:  &now,
+	}}
+	plan := planner.Output{
+		Instances: []domain.InstancePlan{{
+			InstanceObservation: domain.InstanceObservation{Name: "db-new", Role: domain.RoleWriter},
+			Healthy:             true,
+			ReadyReplicas:       1,
+		}},
+		Membership: domain.ServiceMembership{Writer: []string{"db-new"}, Reader: []string{"db-new"}},
+	}
+
+	window := effectiveFailoverWindowStatus(v1alpha1.FailoverWindowStatus{}, resource, domain.DiscoveryResult{Trusted: true}, plan, missing, now)
+	if window.OldWriter != "db-old" || window.NewWriter != "db-new" || window.StartedAt == nil || window.ExpiresAt == nil {
+		t.Fatalf("missing old writer should reconstruct effective failover window: %#v", window)
+	}
+	effective := resource.DeepCopy()
+	effective.Status.FailoverWindow = window
+	detached := trafficDetachedInstancesAt(effective, plan, missing, now)
+	if detached["db-old"] {
+		t.Fatalf("reconstructed failover window must protect old writer from traffic=none: %#v", detached)
+	}
+}
+
+func TestReconcileResumesFailoverWindowFromStatus(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	now := metav1.Now()
+	expiresAt := metav1.NewTime(now.Add(30 * time.Second))
+	resource := sampleResource()
+	resource.Status.ObservedGeneration = resource.Generation
+	resource.Status.LastAppliedTime = &now
+	resource.Status.LastDiscoveryTime = &now
+	resource.Status.LastMonitorTime = &now
+	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{
+		{InstanceName: "db-new", Endpoint: "db-new.example", Port: 5432, Role: v1alpha1.RoleWriter},
+	}
+	resource.Status.TopologyHash = hashObject(resource.Status.LastKnownTopology.Instances)
+	resource.Status.LastAppliedMembership.Writer = []string{"db-new"}
+	resource.Status.LastAppliedMembership.Reader = []string{"db-new"}
+	resource.Status.Conditions = []metav1.Condition{{Type: "DiscoveryTrusted", Status: metav1.ConditionTrue}}
+	resource.Status.FailoverWindow = v1alpha1.FailoverWindowStatus{
+		OldWriter: "db-old",
+		NewWriter: "db-new",
+		StartedAt: &now,
+		ExpiresAt: &expiresAt,
+	}
+	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
+		InstanceName: "db-old",
+		Endpoint:     "db-old.example",
+		Port:         5432,
+		Role:         v1alpha1.RoleWriter,
+		MissingCount: 8,
+	}}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName:    "db-new",
+		Endpoint:        "db-new.example",
+		Port:            5432,
+		Role:            v1alpha1.RoleWriter,
+		Healthy:         true,
+		ReadyReplicas:   1,
+		DesiredReplicas: 2,
+		Reason:          "healthy",
+	}}
+	oldWriterPod := readyManagedPod(resource, "pod-db-old", "db-old")
+	oldWriterPod.Labels[render.LabelWriter] = "true"
+	oldWriterPod.Labels[render.LabelRole] = string(v1alpha1.RoleWriter)
+	oldWriterPod.Labels[render.LabelTraffic] = render.TrafficTrueValue
+	client := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource, oldWriterPod).Build()
+	reconciler := &PgBouncerAuroraReconciler{
+		Client:         client,
+		Scheme:         scheme,
+		Discovery:      &countingDiscovery{result: domain.DiscoveryResult{Trusted: true}},
+		Monitor:        &countingMonitor{health: map[string]domain.HealthStatus{}},
+		ScheduleEvents: make(chan event.GenericEvent),
+	}
+
+	_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}})
+	if err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+	updated := &v1alpha1.PgBouncerAurora{}
+	if err := client.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
+		t.Fatalf("get updated resource failed: %v", err)
+	}
+	reader := append([]string(nil), updated.Status.LastAppliedMembership.Reader...)
+	sort.Strings(reader)
+	if !stringSliceContains(reader, "db-old") {
+		t.Fatalf("active failover window should stage old writer as reader membership from status: %#v", updated.Status.LastAppliedMembership.Reader)
+	}
+	updatedPod := &corev1.Pod{}
+	if err := client.Get(ctx, types.NamespacedName{Name: oldWriterPod.Name, Namespace: oldWriterPod.Namespace}, updatedPod); err != nil {
+		t.Fatalf("get old writer pod failed: %v", err)
+	}
+	if updatedPod.Labels[render.LabelWriter] != "" || updatedPod.Labels[render.LabelReader] != "true" || updatedPod.Labels[render.LabelTraffic] != render.TrafficFalseValue {
+		t.Fatalf("old writer pod should stage as reader with traffic=false from persisted failover window: %#v", updatedPod.Labels)
+	}
+}
+
+func TestTrafficIntentSetForceNoneOverridesHealthyReaderAndForceTrue(t *testing.T) {
+	plan := planner.Output{
+		Instances: []domain.InstancePlan{{
+			InstanceObservation: domain.InstanceObservation{Name: "db-reader", Role: v1alpha1.RoleReader},
+			Healthy:             true,
+			ReadyReplicas:       1,
+		}},
+		TrafficForceTrue: []string{"db-reader"},
+		TrafficForceNone: []string{"db-reader"},
+	}
+
+	intent := trafficIntentSet(plan)
+	if intent["db-reader"] != render.TrafficNoneValue {
+		t.Fatalf("force-none should override healthy reader and force-true: %#v", intent)
+	}
+}
+
+func TestTrafficIntentSetDefaultsUnhealthyReaderToFalse(t *testing.T) {
+	plan := planner.Output{
+		Instances: []domain.InstancePlan{{
+			InstanceObservation: domain.InstanceObservation{Name: "db-reader", Role: v1alpha1.RoleReader},
+			Healthy:             false,
+			ReadyReplicas:       1,
+		}},
+	}
+
+	intent := trafficIntentSet(plan)
+	if intent["db-reader"] != render.TrafficFalseValue {
+		t.Fatalf("unhealthy reader should default to traffic=false: %#v", intent)
+	}
+}
+
+func TestTrafficIntentSetRequiresAllPodsReadyForReaderTraffic(t *testing.T) {
+	plan := planner.Output{
+		Instances: []domain.InstancePlan{{
+			InstanceObservation: domain.InstanceObservation{Name: "db-reader", Role: v1alpha1.RoleReader},
+			Healthy:             true,
+			ReadyReplicas:       1,
+			Replicas:            2,
+		}},
+	}
+
+	intent := trafficIntentSet(plan)
+	if intent["db-reader"] != render.TrafficFalseValue {
+		t.Fatalf("not-all-ready reader should stay out of traffic: %#v", intent)
 	}
 }
 
@@ -1817,7 +2243,7 @@ func TestReconcileUsesCachedDiscoveryBeforeFailureThreshold(t *testing.T) {
 		Client:    client,
 		Scheme:    scheme,
 		Discovery: fakeDiscovery{result: domain.DiscoveryResult{Trusted: false, Reason: "timeout"}},
-		Monitor:   fakeMonitor{health: map[string]domain.HealthStatus{"old-db": {Healthy: true, ReadyReplicas: 1}}},
+		Monitor:   fakeMonitor{health: map[string]domain.HealthStatus{"old-db": {Healthy: true, ReadyReplicas: 1, PodsReady: true}}},
 	}
 
 	_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}})
@@ -2125,7 +2551,7 @@ func TestReconcileThrottlesSameResourceWithinMinimumInterval(t *testing.T) {
 	discovery := &countingDiscovery{result: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{
 		Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleWriter, AvailabilityZone: "ap-northeast-2a",
 	}}}}
-	monitor := &countingMonitor{health: map[string]domain.HealthStatus{"db-1": {Healthy: true, ReadyReplicas: 1}}}
+	monitor := &countingMonitor{health: map[string]domain.HealthStatus{"db-1": {Healthy: true, ReadyReplicas: 1, PodsReady: true}}}
 	reconciler := &PgBouncerAuroraReconciler{
 		Client:               c,
 		Scheme:               scheme,
@@ -2216,7 +2642,7 @@ func TestApplyDesiredRollsDeploymentOnAuthFileSecretResourceVersionChange(t *tes
 	}
 }
 
-func TestDeploymentDbiMetadataDriftedRequiresNonEmptyIdentity(t *testing.T) {
+func TestDeploymentDbiMetadataNeedsUpdateRequiresNonEmptyIdentity(t *testing.T) {
 	resource := sampleResource()
 	existing := render.InstanceDeployment(render.InstanceRenderInput{
 		Owner: resource,
@@ -2233,23 +2659,23 @@ func TestDeploymentDbiMetadataDriftedRequiresNonEmptyIdentity(t *testing.T) {
 		}},
 	})
 
-	if !deploymentDbiMetadataDrifted(existing, expected) {
-		t.Fatalf("expected different non-empty DBI identities to drift")
+	if !deploymentDbiMetadataNeedsUpdate(existing, expected) {
+		t.Fatalf("expected different non-empty DBI identities to require update")
 	}
 
 	delete(existing.Labels, render.LabelDbiResourceID)
-	if !deploymentDbiMetadataDrifted(existing, expected) {
+	if !deploymentDbiMetadataNeedsUpdate(existing, expected) {
 		t.Fatalf("expected missing DBI label to be backfilled when desired DBI is known")
 	}
 
 	existing.Labels[render.LabelDbiResourceID] = "dbi-old"
 	expected.Labels[render.LabelDbiResourceID] = ""
-	if deploymentDbiMetadataDrifted(existing, expected) {
+	if deploymentDbiMetadataNeedsUpdate(existing, expected) {
 		t.Fatalf("unknown desired DBI should not be treated as replacement")
 	}
 }
 
-func TestPodTemplateDriftIgnoresDeprecatedServiceAccountDefaulting(t *testing.T) {
+func TestPodTemplateComparisonIgnoresDeprecatedServiceAccountDefaulting(t *testing.T) {
 	resource := sampleResource()
 	resource.Spec.PgBouncer.ServiceAccountName = "pgbouncer-options"
 	expected := render.InstanceDeployment(render.InstanceRenderInput{
@@ -2262,7 +2688,7 @@ func TestPodTemplateDriftIgnoresDeprecatedServiceAccountDefaulting(t *testing.T)
 	existing.Spec.Template.Spec.DeprecatedServiceAccount = "pgbouncer-options"
 
 	if !podTemplateSemanticallyEqual(existing.Spec.Template, expected.Spec.Template) {
-		t.Fatalf("deprecated serviceAccount defaulting should not drift")
+		t.Fatalf("deprecated serviceAccount defaulting should not require update")
 	}
 }
 
@@ -2494,7 +2920,6 @@ func TestReconcilePreservesMissingInstanceBeforeRemoveThreshold(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)
 	resource := sampleResource()
-	resource.Spec.TopologyPolicy.RemoveAfterMissingCount = 3
 	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{{InstanceName: "db-old"}}
 	resource.Status.LastAppliedMembership.Reader = []string{"db-old"}
 	oldPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "old-pod", Namespace: resource.Namespace, Labels: map[string]string{
@@ -2533,7 +2958,7 @@ func TestReconcilePreservesMissingInstanceBeforeRemoveThreshold(t *testing.T) {
 	if len(updated.Status.MissingInstances) != 1 ||
 		updated.Status.MissingInstances[0].InstanceName != "db-old" ||
 		updated.Status.MissingInstances[0].MissingCount != 1 {
-		t.Fatalf("missing instance status should follow removeAfterMissingCount flow: %#v", updated.Status.MissingInstances)
+		t.Fatalf("missing instance status should follow missing debounce flow: %#v", updated.Status.MissingInstances)
 	}
 	updatedPod := &corev1.Pod{}
 	if err := client.Get(ctx, types.NamespacedName{Name: "old-pod", Namespace: resource.Namespace}, updatedPod); err != nil {
@@ -2541,6 +2966,228 @@ func TestReconcilePreservesMissingInstanceBeforeRemoveThreshold(t *testing.T) {
 	}
 	if updatedPod.Labels[render.LabelReader] != "true" {
 		t.Fatalf("missing reader label should be preserved before threshold: %#v", updatedPod.Labels)
+	}
+}
+
+func TestMissingInstancesForFreshRDSMetadataBypassesReaderDebounce(t *testing.T) {
+	now := metav1.NewTime(time.Now().Truncate(time.Second))
+	for _, tc := range []struct {
+		name           string
+		metadata       []domain.RDSMetadataObservation
+		wantMissingCnt int32
+	}{
+		{
+			name: "reader deleting",
+			metadata: []domain.RDSMetadataObservation{
+				{InstanceName: "db-1", Status: "available"},
+				{InstanceName: "db-old", Status: "deleting"},
+			},
+			wantMissingCnt: domain.RemoveAfterMissingCount(nil),
+		},
+		{
+			name:           "reader absent from fresh metadata",
+			metadata:       []domain.RDSMetadataObservation{{InstanceName: "db-1", Status: "available"}},
+			wantMissingCnt: domain.RemoveAfterMissingCount(nil),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resource := sampleResource()
+			resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{
+				{InstanceName: "db-1", Role: v1alpha1.RoleWriter},
+				{InstanceName: "db-old", Role: v1alpha1.RoleReader},
+			}
+			discovery := domain.DiscoveryResult{
+				Trusted: true,
+				Instances: []domain.InstanceObservation{
+					{Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleWriter},
+				},
+				RDSMetadataFresh: true,
+				RDSMetadata:      tc.metadata,
+			}
+
+			missing := planner.MissingInstancesFor(resource, discovery, true, now)
+			if len(missing) != 1 || missing[0].InstanceName != "db-old" || missing[0].MissingCount != tc.wantMissingCnt {
+				t.Fatalf("fresh metadata should bypass reader missing debounce: %#v", missing)
+			}
+		})
+	}
+}
+
+func TestMissingInstancesForActiveFreshRDSDeletingReader(t *testing.T) {
+	now := metav1.NewTime(time.Now().Truncate(time.Second))
+	resource := sampleResource()
+	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{
+		{InstanceName: "db-1", Role: v1alpha1.RoleWriter},
+		{InstanceName: "db-old", Role: v1alpha1.RoleReader, Endpoint: "old.previous", Port: 15432},
+	}
+	discovery := domain.DiscoveryResult{
+		Trusted: true,
+		Instances: []domain.InstanceObservation{
+			{Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleWriter},
+			{Name: "db-old", Endpoint: "db-old.example", Port: 5432, Role: domain.RoleReader, AvailabilityZone: "ap-northeast-2a", DbiResourceId: "dbi-old"},
+		},
+		RDSMetadataFresh: true,
+		RDSMetadata: []domain.RDSMetadataObservation{
+			{InstanceName: "db-1", Status: "available"},
+			{InstanceName: "db-old", Status: "deleting"},
+		},
+	}
+
+	missing := planner.MissingInstancesFor(resource, discovery, true, now)
+	if len(missing) != 1 ||
+		missing[0].InstanceName != "db-old" ||
+		missing[0].MissingCount != domain.RemoveAfterMissingCount(nil) ||
+		missing[0].Reason != v1alpha1.MissingInstanceReasonRDSDeleting {
+		t.Fatalf("active deleting reader should enter traffic-detached lifecycle: %#v", missing)
+	}
+	if missing[0].Endpoint != "db-old.example" || missing[0].Port != 5432 || missing[0].Role != v1alpha1.RoleReader {
+		t.Fatalf("active deleting reader should use current topology metadata: %#v", missing[0])
+	}
+}
+
+func TestMissingInstancesRetainsActiveRDSDeletingReaderUntilFreshAvailable(t *testing.T) {
+	now := metav1.NewTime(time.Now().Truncate(time.Second))
+	resource := sampleResource()
+	past := metav1.NewTime(now.Add(-time.Minute))
+	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
+		InstanceName:     "db-old",
+		Role:             v1alpha1.RoleReader,
+		MissingCount:     domain.RemoveAfterMissingCount(nil),
+		Reason:           v1alpha1.MissingInstanceReasonRDSDeleting,
+		FirstMissingTime: &past,
+		LastMissingTime:  &past,
+	}}
+	discovery := domain.DiscoveryResult{
+		Trusted: true,
+		Instances: []domain.InstanceObservation{
+			{Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleWriter},
+			{Name: "db-old", Endpoint: "db-old.example", Port: 5432, Role: domain.RoleReader},
+		},
+		RDSMetadataFresh: false,
+	}
+
+	missing := planner.MissingInstancesFor(resource, discovery, true, now)
+	if len(missing) != 1 ||
+		missing[0].InstanceName != "db-old" ||
+		missing[0].Reason != v1alpha1.MissingInstanceReasonRDSDeleting ||
+		missing[0].MissingCount < domain.RemoveAfterMissingCount(nil) {
+		t.Fatalf("active rds-deleting reader should stay detached without fresh metadata: %#v", missing)
+	}
+
+	discovery.RDSMetadataFresh = true
+	discovery.RDSMetadata = []domain.RDSMetadataObservation{{InstanceName: "db-old", Status: "available"}}
+	missing = planner.MissingInstancesFor(resource, discovery, true, now)
+	if len(missing) != 0 {
+		t.Fatalf("fresh available metadata should clear rds-deleting lifecycle: %#v", missing)
+	}
+}
+
+func TestReconcileKeepsActiveRDSDeletingReaderOutOfMembershipWithoutFreshMetadata(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	resource := sampleResource()
+	resource.Status.LastAppliedMembership.Writer = []string{"db-writer"}
+	resource.Status.LastAppliedMembership.Reader = []string{"db-reader"}
+	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
+		InstanceName: "db-reader",
+		Role:         v1alpha1.RoleReader,
+		MissingCount: domain.RemoveAfterMissingCount(nil),
+		Reason:       v1alpha1.MissingInstanceReasonRDSDeleting,
+	}}
+	writerPod := readyManagedPod(resource, "pod-db-writer", "db-writer")
+	writerPod.Labels[render.LabelWriter] = "true"
+	writerPod.Labels[render.LabelTraffic] = render.TrafficTrueValue
+	readerPod := readyManagedPod(resource, "pod-db-reader", "db-reader")
+	readerPod.Labels[render.LabelReader] = "true"
+	readerPod.Labels[render.LabelTraffic] = render.TrafficNoneValue
+	client := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(resource, writerPod, readerPod).
+		Build()
+	reconciler := &PgBouncerAuroraReconciler{
+		Client: client,
+		Scheme: scheme,
+		Discovery: fakeDiscovery{result: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{
+			{Name: "db-writer", Endpoint: "db-writer.example", Port: 5432, Role: domain.RoleWriter},
+			{Name: "db-reader", Endpoint: "db-reader.example", Port: 5432, Role: domain.RoleReader},
+		}}},
+		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{
+			"db-writer": {Healthy: true, ReadyReplicas: 1, PodsReady: true},
+			"db-reader": {Healthy: true, ReadyReplicas: 1, PodsReady: true},
+		}},
+	}
+
+	_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}})
+	if err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+
+	updated := &v1alpha1.PgBouncerAurora{}
+	if err := client.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
+		t.Fatalf("get status failed: %v", err)
+	}
+	if len(updated.Status.LastAppliedMembership.Reader) != 0 {
+		t.Fatalf("rds-deleting reader should not be reintroduced into reader membership: %#v", updated.Status.LastAppliedMembership.Reader)
+	}
+	if len(updated.Status.MissingInstances) != 1 ||
+		updated.Status.MissingInstances[0].InstanceName != "db-reader" ||
+		updated.Status.MissingInstances[0].Reason != v1alpha1.MissingInstanceReasonRDSDeleting {
+		t.Fatalf("rds-deleting lifecycle should persist: %#v", updated.Status.MissingInstances)
+	}
+	updatedReaderPod := &corev1.Pod{}
+	if err := client.Get(ctx, types.NamespacedName{Name: readerPod.Name, Namespace: readerPod.Namespace}, updatedReaderPod); err != nil {
+		t.Fatalf("get reader pod failed: %v", err)
+	}
+	if updatedReaderPod.Labels[render.LabelReader] != "" || updatedReaderPod.Labels[render.LabelTraffic] != render.TrafficNoneValue {
+		t.Fatalf("reader pod should stay traffic-detached: %#v", updatedReaderPod.Labels)
+	}
+}
+
+func TestMissingInstancesForStaleRDSMetadataDoesNotBypassReaderDebounce(t *testing.T) {
+	now := metav1.NewTime(time.Now().Truncate(time.Second))
+	resource := sampleResource()
+	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{
+		{InstanceName: "db-1", Role: v1alpha1.RoleWriter},
+		{InstanceName: "db-old", Role: v1alpha1.RoleReader},
+	}
+	discovery := domain.DiscoveryResult{
+		Trusted: true,
+		Instances: []domain.InstanceObservation{
+			{Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleWriter},
+		},
+		RDSMetadataFresh: false,
+		RDSMetadata: []domain.RDSMetadataObservation{
+			{InstanceName: "db-1", Status: "available"},
+			{InstanceName: "db-old", Status: "deleting"},
+		},
+	}
+
+	missing := planner.MissingInstancesFor(resource, discovery, true, now)
+	if len(missing) != 1 || missing[0].InstanceName != "db-old" || missing[0].MissingCount != 1 {
+		t.Fatalf("stale metadata must not bypass missing debounce: %#v", missing)
+	}
+}
+
+func TestMissingInstancesForFreshRDSMetadataDoesNotBypassWriterDebounce(t *testing.T) {
+	now := metav1.NewTime(time.Now().Truncate(time.Second))
+	resource := sampleResource()
+	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{
+		{InstanceName: "db-old-writer", Role: v1alpha1.RoleWriter},
+		{InstanceName: "db-1", Role: v1alpha1.RoleReader},
+	}
+	discovery := domain.DiscoveryResult{
+		Trusted: true,
+		Instances: []domain.InstanceObservation{
+			{Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleReader},
+		},
+		RDSMetadataFresh: true,
+		RDSMetadata:      []domain.RDSMetadataObservation{{InstanceName: "db-1", Status: "available"}},
+	}
+
+	missing := planner.MissingInstancesFor(resource, discovery, true, now)
+	if len(missing) != 1 || missing[0].InstanceName != "db-old-writer" || missing[0].MissingCount != 1 {
+		t.Fatalf("fresh metadata must not bypass writer missing debounce: %#v", missing)
 	}
 }
 
@@ -2599,7 +3246,7 @@ func TestReconcileExcludesDisabledInstanceOverride(t *testing.T) {
 		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
 		WithObjects(append([]client.Object{resource}, oldObjects...)...).
 		Build()
-	monitor := &recordingMonitor{health: map[string]domain.HealthStatus{"db-1": {Healthy: true, ReadyReplicas: 1}}}
+	monitor := &recordingMonitor{health: map[string]domain.HealthStatus{"db-1": {Healthy: true, ReadyReplicas: 1, PodsReady: true}}}
 	reconciler := &PgBouncerAuroraReconciler{
 		Client: client,
 		Scheme: scheme,
@@ -2849,7 +3496,6 @@ func TestReconcileDropsExpiredMissingWriterMembership(t *testing.T) {
 	resource := sampleResource()
 	past := metav1.NewTime(time.Now().Add(-2 * time.Hour))
 	resource.Spec.Monitor.FailureThreshold = 1
-	resource.Spec.TopologyPolicy.RemoveAfterMissingCount = 3
 	resource.Status.LastAppliedMembership.Writer = []string{"db-old"}
 	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
 		InstanceName:     "db-old",
@@ -2887,8 +3533,8 @@ func TestReconcileDropsExpiredMissingWriterMembership(t *testing.T) {
 	if err := client.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
 		t.Fatalf("get status failed: %v", err)
 	}
-	if len(updated.Status.LastAppliedMembership.Writer) != 0 {
-		t.Fatalf("expired missing writer should be dropped from status: %#v", updated.Status.LastAppliedMembership.Writer)
+	if len(updated.Status.LastAppliedMembership.Writer) != 1 || updated.Status.LastAppliedMembership.Writer[0] != "db-new" {
+		t.Fatalf("expired missing writer should be replaced by discovered writer: %#v", updated.Status.LastAppliedMembership.Writer)
 	}
 	updatedPod := &corev1.Pod{}
 	if err := client.Get(ctx, types.NamespacedName{Name: "old-pod", Namespace: resource.Namespace}, updatedPod); err != nil {
@@ -2897,9 +3543,12 @@ func TestReconcileDropsExpiredMissingWriterMembership(t *testing.T) {
 	if updatedPod.Labels[render.LabelWriter] != "" {
 		t.Fatalf("expired missing writer label should be removed: %#v", updatedPod.Labels)
 	}
+	if updatedPod.Labels[render.LabelTraffic] != render.TrafficNoneValue {
+		t.Fatalf("expired missing writer should be detached from traffic: %#v", updatedPod.Labels)
+	}
 }
 
-func TestReconcileRemovesObservedUnhealthyWriterMembershipAfterFailureThreshold(t *testing.T) {
+func TestReconcileKeepsObservedUnhealthyWriterMembershipAfterFailureThreshold(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)
 	resource := sampleResource()
@@ -2941,18 +3590,21 @@ func TestReconcileRemovesObservedUnhealthyWriterMembershipAfterFailureThreshold(
 	if err := client.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
 		t.Fatalf("get status failed: %v", err)
 	}
-	if len(updated.Status.LastAppliedMembership.Writer) != 0 {
-		t.Fatalf("observed unhealthy writer should be dropped from status: %#v", updated.Status.LastAppliedMembership.Writer)
+	if len(updated.Status.LastAppliedMembership.Writer) != 1 || updated.Status.LastAppliedMembership.Writer[0] != "db-1" {
+		t.Fatalf("observed unhealthy writer should stay in writer membership: %#v", updated.Status.LastAppliedMembership.Writer)
 	}
-	if updated.Status.ServiceSummary.Writer.Members != 0 {
-		t.Fatalf("writer service summary members should be zero: %#v", updated.Status.ServiceSummary.Writer)
+	if updated.Status.ServiceSummary.Writer.Members != 1 {
+		t.Fatalf("writer service summary members should stay one: %#v", updated.Status.ServiceSummary.Writer)
 	}
 	updatedPod := &corev1.Pod{}
 	if err := client.Get(ctx, types.NamespacedName{Name: "old-pod", Namespace: resource.Namespace}, updatedPod); err != nil {
 		t.Fatal(err)
 	}
-	if updatedPod.Labels[render.LabelWriter] != "" {
-		t.Fatalf("observed unhealthy writer label should be removed: %#v", updatedPod.Labels)
+	if updatedPod.Labels[render.LabelWriter] != "true" {
+		t.Fatalf("observed unhealthy writer label should stay: %#v", updatedPod.Labels)
+	}
+	if updatedPod.Labels[render.LabelTraffic] != render.TrafficTrueValue {
+		t.Fatalf("observed unhealthy writer should remain traffic eligible: %#v", updatedPod.Labels)
 	}
 }
 
@@ -2961,7 +3613,56 @@ func TestReconcileAppliesRoleTemplateLabelsOnWriterChange(t *testing.T) {
 	scheme := testScheme(t)
 	resource := sampleResource()
 	resource.Status.LastAppliedMembership.Writer = []string{"db-old"}
-	client := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource).Build()
+	resource.Status.LastAppliedMembership.Reader = []string{"db-new"}
+	oldDeployment := render.InstanceDeployment(render.InstanceRenderInput{
+		Owner:    resource,
+		Instance: domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-old", Role: domain.RoleWriter}, Replicas: 1},
+	})
+	newDeployment := render.InstanceDeployment(render.InstanceRenderInput{
+		Owner:    resource,
+		Instance: domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-new", Role: domain.RoleReader}, Replicas: 1},
+	})
+	oldPod := readyManagedPod(resource, "pod-db-old", "db-old")
+	oldPod.Labels[render.LabelWriter] = "true"
+	oldPod.Labels[render.LabelRole] = string(v1alpha1.RoleWriter)
+	oldPod.Labels[render.LabelTraffic] = render.TrafficTrueValue
+	newPod := readyManagedPod(resource, "pod-db-new", "db-new")
+	newPod.Labels[render.LabelReader] = "true"
+	newPod.Labels[render.LabelRole] = string(v1alpha1.RoleReader)
+	newPod.Labels[render.LabelTraffic] = render.TrafficTrueValue
+	checkedOldDeploymentUpdate := false
+	checkedNewDeploymentUpdate := false
+	client := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(resource, oldDeployment, newDeployment, oldPod, newPod).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				deployment, ok := obj.(*appsv1.Deployment)
+				if ok && deployment.Name == "sample-db-old" {
+					current := &corev1.Pod{}
+					if err := c.Get(ctx, types.NamespacedName{Name: oldPod.Name, Namespace: oldPod.Namespace}, current); err != nil {
+						return err
+					}
+					if current.Labels[render.LabelWriter] != "" || current.Labels[render.LabelReader] != "true" || current.Labels[render.LabelTraffic] != render.TrafficFalseValue {
+						t.Fatalf("old writer pod must switch to reader membership with traffic=false before deployment rollout: %#v", current.Labels)
+					}
+					checkedOldDeploymentUpdate = true
+				}
+				if ok && deployment.Name == "sample-db-new" {
+					current := &corev1.Pod{}
+					if err := c.Get(ctx, types.NamespacedName{Name: newPod.Name, Namespace: newPod.Namespace}, current); err != nil {
+						return err
+					}
+					if current.Labels[render.LabelWriter] != "true" || current.Labels[render.LabelReader] != "" || current.Labels[render.LabelTraffic] != render.TrafficTrueValue {
+						t.Fatalf("new writer pod must switch to writer traffic before deployment rollout: %#v", current.Labels)
+					}
+					checkedNewDeploymentUpdate = true
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		}).
+		Build()
 	reconciler := &PgBouncerAuroraReconciler{
 		Client: client,
 		Scheme: scheme,
@@ -2979,17 +3680,197 @@ func TestReconcileAppliesRoleTemplateLabelsOnWriterChange(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reconcile failed: %v", err)
 	}
+	if !checkedOldDeploymentUpdate || !checkedNewDeploymentUpdate {
+		t.Fatalf("deployment update order was not observed: old=%v new=%v", checkedOldDeploymentUpdate, checkedNewDeploymentUpdate)
+	}
 
-	oldDeployment := assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-old")
-	if oldDeployment.Spec.Template.Labels[render.LabelReader] != "true" || oldDeployment.Spec.Template.Labels[render.LabelRole] != string(v1alpha1.RoleReader) {
-		t.Fatalf("old writer deployment should roll by reader template labels: %#v", oldDeployment.Spec.Template.Labels)
+	updatedOldDeployment := assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-old")
+	if updatedOldDeployment.Spec.Template.Labels[render.LabelReader] != "true" || updatedOldDeployment.Spec.Template.Labels[render.LabelRole] != string(v1alpha1.RoleReader) {
+		t.Fatalf("old writer deployment should roll by reader template labels: %#v", updatedOldDeployment.Spec.Template.Labels)
 	}
-	if _, ok := oldDeployment.Spec.Template.Labels[render.LabelWriter]; ok {
-		t.Fatalf("old writer deployment template must not retain writer label: %#v", oldDeployment.Spec.Template.Labels)
+	if _, ok := updatedOldDeployment.Spec.Template.Labels[render.LabelWriter]; ok {
+		t.Fatalf("old writer deployment template must not retain writer label: %#v", updatedOldDeployment.Spec.Template.Labels)
 	}
-	newDeployment := assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-new")
-	if newDeployment.Spec.Template.Labels[render.LabelWriter] != "true" || newDeployment.Spec.Template.Labels[render.LabelRole] != string(v1alpha1.RoleWriter) {
-		t.Fatalf("new writer deployment should roll by writer template labels: %#v", newDeployment.Spec.Template.Labels)
+	updatedNewDeployment := assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-new")
+	if updatedNewDeployment.Spec.Template.Labels[render.LabelWriter] != "true" || updatedNewDeployment.Spec.Template.Labels[render.LabelRole] != string(v1alpha1.RoleWriter) {
+		t.Fatalf("new writer deployment should roll by writer template labels: %#v", updatedNewDeployment.Spec.Template.Labels)
+	}
+	updatedResource := &v1alpha1.PgBouncerAurora{}
+	if err := client.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updatedResource); err != nil {
+		t.Fatalf("get resource failed: %v", err)
+	}
+	window := updatedResource.Status.FailoverWindow
+	if window.OldWriter != "db-old" || window.NewWriter != "db-new" || window.StartedAt == nil || window.ExpiresAt == nil {
+		t.Fatalf("failover window should open on writer change: %#v", window)
+	}
+}
+
+func TestFailoverWindowStatusOpensFromFreshRDSMetadataWriterHint(t *testing.T) {
+	now := metav1.Now()
+	resource := sampleResource()
+	resource.Status.LastAppliedMembership.Writer = []string{"db-old"}
+	discovery := domain.DiscoveryResult{
+		Trusted: false,
+		Instances: []domain.InstanceObservation{
+			{Name: "db-old"},
+			{Name: "db-new"},
+		},
+		RDSMetadataFresh: true,
+		RDSMetadata: []domain.RDSMetadataObservation{
+			{InstanceName: "db-old", IsClusterWriter: false, ClusterWriterKnown: true},
+			{InstanceName: "db-new", IsClusterWriter: true, ClusterWriterKnown: true},
+		},
+	}
+
+	window := failoverWindowStatus(v1alpha1.FailoverWindowStatus{}, resource, discovery, planner.Output{}, now)
+	if window.OldWriter != "db-old" || window.NewWriter != "db-new" || window.StartedAt == nil || window.ExpiresAt == nil {
+		t.Fatalf("fresh RDS writer hint should open failover window: %#v", window)
+	}
+}
+
+func TestFailoverWindowStatusIgnoresStaleRDSWriterWhenTrustedSQLMatchesApplied(t *testing.T) {
+	now := metav1.Now()
+	resource := sampleResource()
+	resource.Status.LastAppliedMembership.Writer = []string{"db-new"}
+	discovery := domain.DiscoveryResult{
+		Trusted: true,
+		Instances: []domain.InstanceObservation{
+			{Name: "db-new", Role: domain.RoleWriter},
+			{Name: "db-old", Role: domain.RoleReader},
+		},
+		RDSMetadataFresh: true,
+		RDSMetadata: []domain.RDSMetadataObservation{
+			{InstanceName: "db-new", IsClusterWriter: false, ClusterWriterKnown: true},
+			{InstanceName: "db-old", IsClusterWriter: true, ClusterWriterKnown: true},
+		},
+	}
+
+	window := failoverWindowStatus(v1alpha1.FailoverWindowStatus{}, resource, discovery, planner.Output{}, now)
+	if window.ExpiresAt != nil {
+		t.Fatalf("trusted SQL writer should dominate stale RDS metadata writer: %#v", window)
+	}
+}
+
+func TestFailoverWindowStatusKeepsActiveWindowAgainstStaleReverseWriter(t *testing.T) {
+	now := metav1.Now()
+	expiresAt := metav1.NewTime(now.Add(defaultFailoverWindow))
+	resource := sampleResource()
+	resource.Status.LastAppliedMembership.Writer = []string{"db-new"}
+	current := v1alpha1.FailoverWindowStatus{
+		OldWriter: "db-old",
+		NewWriter: "db-new",
+		StartedAt: &now,
+		ExpiresAt: &expiresAt,
+	}
+	discovery := domain.DiscoveryResult{
+		Trusted: true,
+		Instances: []domain.InstanceObservation{
+			{Name: "db-old", Role: domain.RoleWriter},
+			{Name: "db-new", Role: domain.RoleReader},
+		},
+	}
+
+	window := failoverWindowStatus(current, resource, discovery, planner.Output{}, now)
+	if window.OldWriter != "db-old" || window.NewWriter != "db-new" {
+		t.Fatalf("active failover window must not reverse from stale discovery: %#v", window)
+	}
+}
+
+func TestFailoverWindowStatusOpensFromRepeatedWriterRoleMismatch(t *testing.T) {
+	now := metav1.Now()
+	resource := sampleResource()
+	resource.Spec.Monitor.FailureThreshold = 3
+	resource.Status.LastAppliedMembership.Writer = []string{"db-old"}
+	discovery := domain.DiscoveryResult{
+		Trusted: true,
+		Instances: []domain.InstanceObservation{
+			{Name: "db-old", Role: domain.RoleWriter},
+			{Name: "db-new", Role: domain.RoleReader},
+		},
+	}
+	plan := planner.Output{Instances: []domain.InstancePlan{{
+		InstanceObservation: domain.InstanceObservation{Name: "db-old", Role: domain.RoleWriter},
+		RawHealthy:          false,
+		Healthy:             false,
+		ConsecutiveFailures: 3,
+		Reason:              "role mismatch: discovery=writer monitor=reader",
+	}}}
+
+	window := failoverWindowStatus(v1alpha1.FailoverWindowStatus{}, resource, discovery, plan, now)
+	if window.OldWriter != "db-old" || window.NewWriter != "" || window.StartedAt == nil || window.ExpiresAt == nil {
+		t.Fatalf("repeated writer role mismatch should open suspicion window without changing writer: %#v", window)
+	}
+}
+
+func TestReconcileClearsWriterReaderFallbackWithoutDeploymentRollout(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	resource := sampleResource()
+	plan := planner.Output{
+		Instances: []domain.InstancePlan{{
+			InstanceObservation: domain.InstanceObservation{Name: "db-new", Endpoint: "db-new.example", Port: 5432, Role: domain.RoleWriter},
+			Healthy:             true,
+			ReadyReplicas:       2,
+			Replicas:            2,
+			PodsReady:           true,
+		}, {
+			InstanceObservation: domain.InstanceObservation{Name: "db-old", Endpoint: "db-old.example", Port: 5432, Role: domain.RoleReader},
+			Healthy:             true,
+			ReadyReplicas:       2,
+			Replicas:            2,
+			PodsReady:           true,
+		}},
+		Membership: domain.ServiceMembership{
+			Writer: []string{"db-new"},
+			Reader: []string{"db-old"},
+		},
+	}
+	newDeployment := render.InstanceDeployment(render.InstanceRenderInput{
+		Owner:    resource,
+		Instance: domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-new", Endpoint: "db-new.example", Port: 5432, Role: domain.RoleWriter}, Healthy: true, ReadyReplicas: 2, Replicas: 2, PodsReady: true},
+		Traffic:  render.TrafficTrueValue,
+	})
+	oldDeployment := render.InstanceDeployment(render.InstanceRenderInput{
+		Owner:    resource,
+		Instance: domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-old", Endpoint: "db-old.example", Port: 5432, Role: domain.RoleReader}, Healthy: true, ReadyReplicas: 2, Replicas: 2, PodsReady: true},
+		Traffic:  render.TrafficTrueValue,
+	})
+
+	clientForComparison := fake.NewClientBuilder().WithScheme(scheme).Build()
+	reconcilerForComparison := &PgBouncerAuroraReconciler{Client: clientForComparison, Scheme: scheme}
+	needsUpdate, _, err := reconcilerForComparison.deploymentTemplateNeedsUpdate(ctx, resource, plan, &appsv1.DeploymentList{Items: []appsv1.Deployment{*newDeployment, *oldDeployment}})
+	if err != nil {
+		t.Fatalf("deployment template comparison failed: %v", err)
+	}
+	if needsUpdate {
+		t.Fatalf("clearing writer reader fallback must not require deployment template rollout")
+	}
+
+	newWriterPod := readyManagedPod(resource, "pod-db-new", "db-new")
+	newWriterPod.Labels[render.LabelWriter] = "true"
+	newWriterPod.Labels[render.LabelReader] = "true"
+	newWriterPod.Labels[render.LabelRole] = string(v1alpha1.RoleWriter)
+	newWriterPod.Labels[render.LabelTraffic] = render.TrafficTrueValue
+	oldReaderPod := readyManagedPod(resource, "pod-db-old", "db-old")
+	oldReaderPod.Labels[render.LabelReader] = "true"
+	oldReaderPod.Labels[render.LabelRole] = string(v1alpha1.RoleReader)
+	oldReaderPod.Labels[render.LabelTraffic] = render.TrafficTrueValue
+
+	client := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(resource, newWriterPod, oldReaderPod).
+		Build()
+	reconciler := &PgBouncerAuroraReconciler{Client: client, Scheme: scheme}
+	if err := reconciler.patchPodMembership(ctx, resource, plan, nil); err != nil {
+		t.Fatalf("patch pod membership failed: %v", err)
+	}
+	updatedWriterPod := &corev1.Pod{}
+	if err := client.Get(ctx, types.NamespacedName{Name: "pod-db-new", Namespace: resource.Namespace}, updatedWriterPod); err != nil {
+		t.Fatalf("get updated writer pod failed: %v", err)
+	}
+	if updatedWriterPod.Labels[render.LabelReader] != "" {
+		t.Fatalf("writer fallback reader label should be removed by live pod patch: %#v", updatedWriterPod.Labels)
 	}
 }
 
@@ -2998,11 +3879,18 @@ func TestReconcilePatchesMissingPreviousWriterTemplateRole(t *testing.T) {
 	scheme := testScheme(t)
 	resource := sampleResource()
 	resource.Status.LastAppliedMembership.Writer = []string{"db-old"}
+	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{{
+		InstanceName: "db-old",
+		Role:         v1alpha1.RoleWriter,
+	}}
 	oldDeployment := render.InstanceDeployment(render.InstanceRenderInput{
 		Owner:    resource,
 		Instance: domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-old", Role: domain.RoleWriter}, Replicas: 1},
 	})
-	client := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource, oldDeployment).Build()
+	oldPod := readyManagedPod(resource, "pod-db-old", "db-old")
+	oldPod.Labels[render.LabelWriter] = "true"
+	oldPod.Labels[render.LabelRole] = string(v1alpha1.RoleWriter)
+	client := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource, oldDeployment, oldPod).Build()
 	reconciler := &PgBouncerAuroraReconciler{
 		Client: client,
 		Scheme: scheme,
@@ -3023,8 +3911,71 @@ func TestReconcilePatchesMissingPreviousWriterTemplateRole(t *testing.T) {
 	if updatedOld.Spec.Template.Labels[render.LabelReader] != "true" || updatedOld.Spec.Template.Labels[render.LabelRole] != string(v1alpha1.RoleReader) {
 		t.Fatalf("missing previous writer template should be flipped to reader: %#v", updatedOld.Spec.Template.Labels)
 	}
+	if updatedOld.Spec.Template.Labels[render.LabelTraffic] != render.TrafficFalseValue {
+		t.Fatalf("missing previous writer template should stay out of traffic until recovery: %#v", updatedOld.Spec.Template.Labels)
+	}
 	if _, ok := updatedOld.Spec.Template.Labels[render.LabelWriter]; ok {
 		t.Fatalf("missing previous writer template must not retain writer label: %#v", updatedOld.Spec.Template.Labels)
+	}
+	updatedResource := &v1alpha1.PgBouncerAurora{}
+	if err := client.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updatedResource); err != nil {
+		t.Fatalf("get status failed: %v", err)
+	}
+	reader := append([]string(nil), updatedResource.Status.LastAppliedMembership.Reader...)
+	sort.Strings(reader)
+	if len(reader) != 1 || reader[0] != "db-old" {
+		t.Fatalf("missing previous writer should be protected as reader during transition: %#v", updatedResource.Status.LastAppliedMembership.Reader)
+	}
+	updatedPod := &corev1.Pod{}
+	if err := client.Get(ctx, types.NamespacedName{Name: "pod-db-old", Namespace: resource.Namespace}, updatedPod); err != nil {
+		t.Fatalf("get old writer pod failed: %v", err)
+	}
+	if updatedPod.Labels[render.LabelWriter] != "" || updatedPod.Labels[render.LabelReader] != "true" {
+		t.Fatalf("missing previous writer pod should switch traffic membership to reader: %#v", updatedPod.Labels)
+	}
+	if updatedPod.Labels[render.LabelTraffic] != render.TrafficFalseValue {
+		t.Fatalf("missing previous writer pod should stay out of traffic until recovery: %#v", updatedPod.Labels)
+	}
+}
+
+func TestReconcileCreatesNewReaderDeploymentWithTrafficFalseUntilHealthy(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	resource := sampleResource()
+	resource.Status.LastAppliedMembership.Writer = []string{"db-writer"}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName:  "db-writer",
+		Endpoint:      "db-writer.example",
+		Port:          5432,
+		Role:          v1alpha1.RoleWriter,
+		Healthy:       true,
+		ReadyReplicas: 1,
+	}}
+	client := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource).Build()
+	reconciler := &PgBouncerAuroraReconciler{
+		Client: client,
+		Scheme: scheme,
+		Discovery: fakeDiscovery{result: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{
+			{Name: "db-writer", Endpoint: "db-writer.example", Port: 5432, Role: domain.RoleWriter},
+			{Name: "db-reader", Endpoint: "db-reader.example", Port: 5432, Role: domain.RoleReader},
+		}}},
+		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{
+			"db-writer": {Healthy: true, ReadyReplicas: 1, PodsReady: true},
+		}},
+	}
+
+	_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}})
+	if err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+
+	readerDeployment := assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-reader")
+	labels := readerDeployment.Spec.Template.Labels
+	if labels[render.LabelReader] != "true" || labels[render.LabelRole] != string(v1alpha1.RoleReader) {
+		t.Fatalf("new reader deployment should declare reader membership: %#v", labels)
+	}
+	if labels[render.LabelTraffic] != render.TrafficFalseValue {
+		t.Fatalf("new reader deployment should stay out of traffic until healthy: %#v", labels)
 	}
 }
 
@@ -3247,15 +4198,8 @@ func sampleResource() *v1alpha1.PgBouncerAurora {
 				},
 				PerInstances: v1alpha1.PerInstanceServiceSpec{Type: corev1.ServiceTypeClusterIP},
 			},
-			TopologyPolicy: v1alpha1.TopologyPolicySpec{
-				ZoneAware: v1alpha1.ZoneAwareSpec{Enabled: boolPtr(true), Enforcement: v1alpha1.ZoneAwarePreferred, TopologyKey: "topology.kubernetes.io/zone"},
-			},
 		},
 	}
-}
-
-func boolPtr(value bool) *bool {
-	return &value
 }
 
 func staleInstanceObjects(resource *v1alpha1.PgBouncerAurora, instanceName string) []client.Object {
@@ -3361,64 +4305,6 @@ func hasCondition(conditions []metav1.Condition, conditionType string, status me
 		}
 	}
 	return false
-}
-
-func TestZoneAwareConflictConditionDefaultsToWarn(t *testing.T) {
-	resource := sampleResource()
-	resource.Spec.TopologyPolicy.ZoneAware.Enabled = boolPtr(true)
-	resource.Spec.TopologyPolicy.ZoneAware.Enforcement = v1alpha1.ZoneAwareRequired
-	resource.Spec.TopologyPolicy.ZoneAware.TopologyKey = "topology.kubernetes.io/zone"
-	resource.Spec.PgBouncer.NodeSelector = map[string]string{"topology.kubernetes.io/zone": "ap-northeast-2a"}
-	plan := planner.Output{Instances: []domain.InstancePlan{{
-		InstanceObservation: domain.InstanceObservation{Name: "db-1", Role: domain.RoleReader, AvailabilityZone: "ap-northeast-2c"},
-		Healthy:             true,
-		ReadyReplicas:       1,
-	}}}
-
-	status, reason, message := zoneAwareConflictCondition(resource, plan)
-	if status != metav1.ConditionTrue || reason != "ZoneAwareConflictWarn" {
-		t.Fatalf("condition mismatch: status=%s reason=%s message=%s", status, reason, message)
-	}
-	if message == "" || !strings.Contains(message, "db-1") || !strings.Contains(message, "ap-northeast-2c") {
-		t.Fatalf("message should explain conflicting instance/zone: %q", message)
-	}
-}
-
-func TestZoneAwareConflictConditionCanIgnore(t *testing.T) {
-	resource := sampleResource()
-	resource.Spec.TopologyPolicy.ZoneAware.Enabled = boolPtr(true)
-	resource.Spec.TopologyPolicy.ZoneAware.ConflictPolicy = v1alpha1.ZoneAwareConflictIgnore
-	resource.Spec.PgBouncer.NodeSelector = map[string]string{"topology.kubernetes.io/zone": "ap-northeast-2a"}
-	plan := planner.Output{Instances: []domain.InstancePlan{{
-		InstanceObservation: domain.InstanceObservation{Name: "db-1", Role: domain.RoleReader, AvailabilityZone: "ap-northeast-2c"},
-	}}}
-
-	status, reason, message := zoneAwareConflictCondition(resource, plan)
-	if status != metav1.ConditionFalse || reason != "ConflictIgnored" || message != "" {
-		t.Fatalf("condition mismatch: status=%s reason=%s message=%s", status, reason, message)
-	}
-}
-
-func TestApplyZoneAwareConflictPolicyFailFreezesPlan(t *testing.T) {
-	resource := sampleResource()
-	resource.Spec.TopologyPolicy.ZoneAware.Enabled = boolPtr(true)
-	resource.Spec.TopologyPolicy.ZoneAware.ConflictPolicy = v1alpha1.ZoneAwareConflictFail
-	resource.Spec.TopologyPolicy.ZoneAware.TopologyKey = "topology.kubernetes.io/zone"
-	resource.Spec.PgBouncer.NodeSelector = map[string]string{"topology.kubernetes.io/zone": "ap-northeast-2a"}
-	plan := planner.Output{Instances: []domain.InstancePlan{{
-		InstanceObservation: domain.InstanceObservation{Name: "db-1", Role: domain.RoleReader, AvailabilityZone: "ap-northeast-2c"},
-		Healthy:             true,
-		ReadyReplicas:       1,
-	}}}
-
-	applyZoneAwareConflictPolicy(resource, &plan)
-
-	if !plan.Frozen {
-		t.Fatalf("plan should be frozen when conflictPolicy=Fail and zone conflict exists")
-	}
-	if len(plan.Reasons) == 0 || !strings.Contains(plan.Reasons[0], "zoneAware conflict") {
-		t.Fatalf("plan reason should describe zoneAware conflict: %#v", plan.Reasons)
-	}
 }
 
 func TestConditionsReportReaderFallbackSuppressed(t *testing.T) {
@@ -3617,6 +4503,9 @@ func TestReconcileDetachesMembershipInThresholdCrossingReconcile(t *testing.T) {
 	if updatedDeployment.Spec.Template.Labels[render.LabelReader] != "" {
 		t.Fatalf("threshold-crossing reconcile must strip template member-reader immediately: %#v", updatedDeployment.Spec.Template.Labels)
 	}
+	if updatedDeployment.Spec.Template.Labels[render.LabelTraffic] != render.TrafficNoneValue {
+		t.Fatalf("threshold-crossing reconcile must mark template traffic none: %#v", updatedDeployment.Spec.Template.Labels)
+	}
 	updatedPod := &corev1.Pod{}
 	if err := client.Get(ctx, types.NamespacedName{Name: "pod-db-old", Namespace: resource.Namespace}, updatedPod); err != nil {
 		t.Fatalf("get retained pod failed: %v", err)
@@ -3624,4 +4513,16 @@ func TestReconcileDetachesMembershipInThresholdCrossingReconcile(t *testing.T) {
 	if updatedPod.Labels[render.LabelReader] != "" {
 		t.Fatalf("threshold-crossing reconcile must strip pod member-reader immediately: %#v", updatedPod.Labels)
 	}
+	if updatedPod.Labels[render.LabelTraffic] != render.TrafficNoneValue {
+		t.Fatalf("threshold-crossing reconcile must mark pod traffic none: %#v", updatedPod.Labels)
+	}
+}
+
+func stringSliceContains(values []string, target string) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
 }

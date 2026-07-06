@@ -3,6 +3,7 @@ package discovery
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -20,16 +21,22 @@ const (
 	auroraInstanceEndpointTemplate = "{instanceName}.{domainName}"
 )
 
+var blueGreenInstanceAliasPattern = regexp.MustCompile(`^(.+)-green-[a-z0-9]{6}$`)
+
 type AuroraReplicaStatusRow struct {
 	ServerID  string
 	SessionID string
 }
 
 type InstanceMetadata struct {
-	InstanceName     string
-	AvailabilityZone string
-	DbiResourceId    string
-	Status           string
+	InstanceName       string
+	AvailabilityZone   string
+	DbiResourceId      string
+	Status             string
+	InstanceArn        string
+	ClusterArn         string
+	IsClusterWriter    bool
+	ClusterWriterKnown bool
 }
 
 type RowSource interface {
@@ -38,6 +45,15 @@ type RowSource interface {
 
 type MetadataResolver interface {
 	Resolve(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instanceNames []string) (map[string]InstanceMetadata, error)
+}
+
+type FreshMetadataResolver interface {
+	ResolveFresh(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instanceNames []string) (MetadataResult, error)
+}
+
+type MetadataResult struct {
+	Instances map[string]InstanceMetadata
+	Fresh     bool
 }
 
 type Provider struct {
@@ -60,20 +76,31 @@ func (p Provider) Discover(ctx context.Context, resource *v1alpha1.PgBouncerAuro
 		}
 	}
 	metadata := map[string]InstanceMetadata{}
+	metadataFresh := false
 	metadataErr := ""
 	if p.Metadata != nil && len(instanceNames) > 0 {
 		metadataCtx, cancel := context.WithTimeout(ctx, metadataTimeout(resource))
 		defer cancel()
-		metadata, err = p.Metadata.Resolve(metadataCtx, resource, uniqueSorted(instanceNames))
+		if freshResolver, ok := p.Metadata.(FreshMetadataResolver); ok {
+			result, resolveErr := freshResolver.ResolveFresh(metadataCtx, resource, uniqueSorted(instanceNames))
+			metadata = result.Instances
+			metadataFresh = result.Fresh
+			err = resolveErr
+		} else {
+			metadata, err = p.Metadata.Resolve(metadataCtx, resource, uniqueSorted(instanceNames))
+		}
 		if err != nil {
 			metadataErr = err.Error()
 			log.FromContext(ctx).Error(err, "rds metadata resolve failed; using aurora replica status only",
 				"component", "rdsMetadata",
 			)
 			metadata = map[string]InstanceMetadata{}
+			metadataFresh = false
 		}
 	}
 	result := BuildResult(resource, rows, metadata)
+	result.RDSMetadataFresh = metadataFresh
+	result.RDSMetadata = rdsMetadataObservations(metadata)
 	if metadataErr != "" {
 		result.Reason = fmt.Sprintf("%s; rds metadata refresh failed; using fallback", result.Reason)
 	}
@@ -92,8 +119,13 @@ func BuildResult(resource *v1alpha1.PgBouncerAurora, rows []AuroraReplicaStatusR
 	seen := map[string]struct{}{}
 	instances := make([]domain.InstanceObservation, 0, len(rows))
 	writerCount := 0
+	blueGreenAliasDetected := false
 	for _, row := range rows {
-		name := strings.TrimSpace(row.ServerID)
+		rawName := strings.TrimSpace(row.ServerID)
+		name, blueGreenAlias := normalizeBlueGreenInstanceName(rawName)
+		if blueGreenAlias {
+			blueGreenAliasDetected = true
+		}
 		if name == "" {
 			return untrusted("aurora_replica_status row has empty server_id")
 		}
@@ -102,12 +134,12 @@ func BuildResult(resource *v1alpha1.PgBouncerAurora, rows []AuroraReplicaStatusR
 		}
 		seen[name] = struct{}{}
 
-		meta := metadata[name]
+		meta := metadataForInstance(metadata, rawName, name)
 		role := RoleFromSessionID(row.SessionID)
 		if role == domain.RoleWriter {
 			writerCount++
 		}
-		endpoint := endpointForInstance(resource, name, previous)
+		endpoint := endpointForDiscoveredInstance(resource, rawName, name, previous)
 		if endpoint == "" {
 			return untrusted(fmt.Sprintf("endpoint missing for instance %q", name))
 		}
@@ -133,7 +165,45 @@ func BuildResult(resource *v1alpha1.PgBouncerAurora, rows []AuroraReplicaStatusR
 		return untrusted("no usable instances discovered")
 	}
 	sort.Slice(instances, func(i, j int) bool { return instances[i].Name < instances[j].Name })
-	return domain.DiscoveryResult{Trusted: true, Instances: instances, Reason: "aurora discovery succeeded"}
+	return domain.DiscoveryResult{Trusted: true, Instances: instances, Reason: "aurora discovery succeeded", BlueGreenAliasDetected: blueGreenAliasDetected}
+}
+
+func normalizeBlueGreenInstanceName(name string) (string, bool) {
+	name = strings.TrimSpace(name)
+	matches := blueGreenInstanceAliasPattern.FindStringSubmatch(name)
+	if len(matches) != 2 || strings.TrimSpace(matches[1]) == "" {
+		return name, false
+	}
+	return strings.TrimSpace(matches[1]), true
+}
+
+func metadataForInstance(metadata map[string]InstanceMetadata, rawName string, canonicalName string) InstanceMetadata {
+	if item, ok := metadata[rawName]; ok {
+		return item
+	}
+	return metadata[canonicalName]
+}
+
+func rdsMetadataObservations(metadata map[string]InstanceMetadata) []domain.RDSMetadataObservation {
+	if len(metadata) == 0 {
+		return nil
+	}
+	out := make([]domain.RDSMetadataObservation, 0, len(metadata))
+	for _, item := range metadata {
+		if strings.TrimSpace(item.InstanceName) == "" {
+			continue
+		}
+		out = append(out, domain.RDSMetadataObservation{
+			InstanceName:       item.InstanceName,
+			Status:             item.Status,
+			InstanceArn:        item.InstanceArn,
+			ClusterArn:         item.ClusterArn,
+			IsClusterWriter:    item.IsClusterWriter,
+			ClusterWriterKnown: item.ClusterWriterKnown,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].InstanceName < out[j].InstanceName })
+	return out
 }
 
 func RoleFromSessionID(sessionID string) domain.Role {
@@ -172,6 +242,14 @@ func previousTopology(resource *v1alpha1.PgBouncerAurora) map[string]v1alpha1.In
 		}
 	}
 	return out
+}
+
+func endpointForDiscoveredInstance(resource *v1alpha1.PgBouncerAurora, rawName string, canonicalName string, previous map[string]v1alpha1.InstanceTopologyStatus) string {
+	endpoint := endpointForInstance(resource, rawName, previous)
+	if endpoint != "" {
+		return endpoint
+	}
+	return endpointForInstance(resource, canonicalName, previous)
 }
 
 func endpointForInstance(resource *v1alpha1.PgBouncerAurora, name string, previous map[string]v1alpha1.InstanceTopologyStatus) string {

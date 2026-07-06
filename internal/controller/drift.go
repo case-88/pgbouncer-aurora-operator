@@ -1,0 +1,620 @@
+package controller
+
+import (
+	"context"
+	"fmt"
+	"reflect"
+	"sort"
+	"strings"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/planner"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
+)
+
+// applyReason* are the causes shouldApplyPlan/cachedPlanNeedsApply return to
+// explain why a reconcile applied (or skipped) desired state. They are logged
+// verbatim as the apply "cause", so keep the string values readable and stable.
+// Each comment states the condition that produces the cause.
+const (
+	// applyReasonFrozen: the plan is frozen because discovery/health is not
+	// trustworthy; nothing is applied and the last known-good routing is kept.
+	applyReasonFrozen = "frozen"
+	// applyReasonGenerationOrNeverApplied: the CR spec generation changed since
+	// the last apply, or the CR has never been applied yet.
+	applyReasonGenerationOrNeverApplied = "spec-applied"
+	// applyReasonDesiredStateChanged: a fresh discovery/monitor run produced a
+	// desired state (membership/topology) that differs from what is applied.
+	applyReasonDesiredStateChanged = "routing-changed"
+	// applyReasonRemovedInstanceRetentionExpired: a removed instance's retention
+	// window elapsed, so its retained resources are due for cleanup.
+	applyReasonRemovedInstanceRetentionExpired = "retained-instance-cleanup"
+	// applyReasonConfigMapUpdated: a managed ConfigMap no longer matches the
+	// desired PgBouncer configuration render.
+	applyReasonConfigMapUpdated = "config-updated"
+	// applyReasonDeploymentTemplateUpdated: a managed PgBouncer Deployment's pod
+	// template must change, usually because role/traffic labels changed.
+	applyReasonDeploymentTemplateUpdated = "deployment-template-updated"
+	// applyReasonRetainedInstanceDetached: a retained missing instance still has
+	// role Service membership labels and must be detached from traffic.
+	applyReasonRetainedInstanceDetached = "retained-instance-detached"
+	// applyReasonStaleRoleServiceExists: a role Service exists that is no longer
+	// expected and must be cleaned up.
+	applyReasonStaleRoleServiceExists = "stale-service-cleanup"
+	// applyReasonServiceUpdated: a managed Service spec must change.
+	applyReasonServiceUpdated = "service-updated"
+	// applyReasonPodLabelsUpdated: a live Pod's role/traffic labels must be
+	// re-synced to match the current routing plan.
+	applyReasonPodLabelsUpdated = "pod-labels-updated"
+	// applyReasonNoChange: everything already matches desired state; nothing to apply.
+	applyReasonNoChange = "no-change"
+	// applyReasonMissingSuffix builds "<kind>-missing:<name>" (kind = configmap,
+	// deployment, or service) when an expected managed resource is absent and
+	// must be created.
+	applyReasonMissingSuffix = "-missing:"
+	// trafficDetachCauseMissingThreshold: a missing instance satisfied both
+	// removeAfterMissingCount and removeAfterMissingSeconds, so retained
+	// PgBouncer resources stay around but stop serving role Service traffic.
+	trafficDetachCauseMissingThreshold = "missing-threshold-reached"
+)
+
+// shouldApplyPlan decides whether this tick mutates cluster state, and returns
+// the cause string logged as the apply reason. Checks are ordered cheapest and
+// most decisive first: a frozen plan never applies; a spec generation bump or a
+// never-applied CR always does; then a changed desired state (only trusted when
+// discovery/monitor actually ran this tick); then retention-expiry cleanup; and
+// finally the expensive live-object drift scan. The first match wins so we do
+// no more API reads than needed to justify (or skip) an apply.
+func (r *PgBouncerAuroraReconciler) shouldApplyPlan(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, discoveryRan bool, monitorRan bool, now metav1.Time) (bool, string, string, error) {
+	// A frozen plan is a deliberate safety hold: keep last known routing, apply nothing.
+	if plan.Frozen {
+		return false, applyReasonFrozen, "", nil
+	}
+	if resource.Generation != resource.Status.ObservedGeneration ||
+		resource.Status.LastAppliedTime == nil {
+		return true, applyReasonGenerationOrNeverApplied, "", nil
+	}
+	// Only trust a "routing changed" signal when fresh data produced it; a cached
+	// tick must not flip membership off stale health/topology.
+	if discoveryRan || monitorRan {
+		if planDesiredStateChanged(resource, plan) {
+			return true, applyReasonDesiredStateChanged, "", nil
+		}
+	}
+	// A retained instance whose retention window expired is due for deletion even
+	// if nothing else changed this tick.
+	if planner.InstanceLifecycleStateFor(resource, plan, missingInstances, now).DeletionDueAny() {
+		return true, applyReasonRemovedInstanceRetentionExpired, "", nil
+	}
+	// Nothing in the plan changed; fall back to scanning live objects for drift
+	// (missing resources, template/label divergence) that needs re-converging.
+	needsApply, reason, detail, err := r.cachedPlanNeedsApply(ctx, resource, plan, missingInstances, now)
+	if err != nil {
+		return false, "", "", err
+	}
+	return needsApply, reason, detail, nil
+}
+
+func planDesiredStateChanged(resource *v1alpha1.PgBouncerAurora, plan planner.Output) bool {
+	return membershipChanged(resource.Status.LastAppliedMembership.Writer, plan.Membership.Writer) ||
+		membershipChanged(resource.Status.LastAppliedMembership.Reader, plan.Membership.Reader) ||
+		hashObject(instanceApplyShapeFromStatus(resource.Status.Instances)) != hashObject(instanceApplyShapeFromPlan(plan.Instances))
+}
+
+// cachedPlanNeedsApply scans the live managed objects (ConfigMaps, Deployments,
+// Services, then Pods) for any drift from what the plan expects and returns the
+// first divergence found as the apply cause. This is the fallback path used when
+// the plan itself is unchanged, so it catches out-of-band edits, missing
+// resources, and label/template skew that still require re-convergence.
+func (r *PgBouncerAuroraReconciler) cachedPlanNeedsApply(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) (bool, string, string, error) {
+	expectedNames := expectedManagedResourceNames(resource, plan)
+	for _, list := range []struct {
+		items client.ObjectList
+		kind  string
+	}{
+		{items: &corev1.ConfigMapList{}, kind: "configmap"},
+		{items: &appsv1.DeploymentList{}, kind: "deployment"},
+		{items: &corev1.ServiceList{}, kind: "service"},
+	} {
+		if err := r.List(ctx, list.items, client.InNamespace(resource.Namespace), client.MatchingLabels{
+			render.LabelManagedBy: render.ManagedByValue,
+			render.LabelCluster:   render.ClusterLabelValue(resource.Name),
+		}); err != nil {
+			return false, "", "", err
+		}
+		missing, missingName, err := missingExpectedNames(list.items, expectedNames[list.kind])
+		if err != nil {
+			return false, "", "", err
+		}
+		if missing {
+			return true, list.kind + applyReasonMissingSuffix + missingName, "", nil
+		}
+		if list.kind == "configmap" && configMapNeedsUpdate(resource, plan, list.items.(*corev1.ConfigMapList)) {
+			return true, applyReasonConfigMapUpdated, "", nil
+		}
+		if list.kind == "deployment" {
+			deployments, ok := list.items.(*appsv1.DeploymentList)
+			if !ok {
+				return false, "", "", fmt.Errorf("unexpected list type for deployment kind: %T", list.items)
+			}
+			needsUpdate, detail, err := r.deploymentTemplateNeedsUpdate(ctx, resource, plan, deployments)
+			if err != nil {
+				return false, "", "", err
+			}
+			if needsUpdate {
+				return true, applyReasonDeploymentTemplateUpdated, detail, nil
+			}
+			if retainedTemplateMembershipNeedsUpdate(resource, plan, deployments, missingInstances, now) {
+				return true, applyReasonRetainedInstanceDetached, "", nil
+			}
+		}
+		if list.kind == "service" {
+			services := list.items.(*corev1.ServiceList)
+			if staleRoleServiceExists(resource, services, expectedNames[list.kind]) {
+				return true, applyReasonStaleRoleServiceExists, "", nil
+			}
+			if serviceNeedsUpdate(resource, plan, services) {
+				return true, applyReasonServiceUpdated, "", nil
+			}
+		}
+	}
+	needsUpdate, err := r.podMembershipLabelsNeedUpdate(ctx, resource, plan, missingInstances, now)
+	if err != nil {
+		return false, "", "", err
+	}
+	if needsUpdate {
+		return true, applyReasonPodLabelsUpdated, "", nil
+	}
+	return false, applyReasonNoChange, "", nil
+}
+
+// configMapNeedsUpdate reports whether any existing instance ConfigMap's data
+// diverged from a fresh render of the desired PgBouncer configuration. Absent
+// ConfigMaps are handled by the missing-name check, not here.
+func configMapNeedsUpdate(resource *v1alpha1.PgBouncerAurora, plan planner.Output, configMaps *corev1.ConfigMapList) bool {
+	byName := make(map[string]*corev1.ConfigMap, len(configMaps.Items))
+	for i := range configMaps.Items {
+		configMap := &configMaps.Items[i]
+		byName[configMap.Name] = configMap
+	}
+	for _, instance := range activePlanInstances(plan.Instances) {
+		expected := render.ConfigMap(resource, instance.InstanceObservation)
+		existing := byName[expected.Name]
+		if existing == nil {
+			continue
+		}
+		if !reflect.DeepEqual(existing.Data, expected.Data) || !reflect.DeepEqual(existing.BinaryData, expected.BinaryData) {
+			return true
+		}
+	}
+	return false
+}
+
+// serviceNeedsUpdate reports whether any per-instance Service or either role
+// Service (Writer/Reader) drifted from desired. The Reader role Service is
+// rendered with the fallback-any selector when the plan is in Reader Fallback
+// mode, so a change in fallback state shows up here as a selector diff.
+func serviceNeedsUpdate(resource *v1alpha1.PgBouncerAurora, plan planner.Output, services *corev1.ServiceList) bool {
+	byName := make(map[string]*corev1.Service, len(services.Items))
+	for i := range services.Items {
+		service := &services.Items[i]
+		byName[service.Name] = service
+	}
+	for _, instance := range activePlanInstances(plan.Instances) {
+		expected := render.InstanceService(resource, instance)
+		existing := byName[expected.Name]
+		if existing != nil && serviceSpecNeedsUpdate(existing, expected) {
+			return true
+		}
+	}
+	for _, role := range []v1alpha1.Role{v1alpha1.RoleWriter, v1alpha1.RoleReader} {
+		expected := render.RoleService(resource, role, plan.ReaderServiceMode == planner.ReaderServiceModeFallbackAny)
+		if expected == nil {
+			continue
+		}
+		existing := byName[expected.Name]
+		if existing != nil && serviceSpecNeedsUpdate(existing, expected) {
+			return true
+		}
+	}
+	return false
+}
+
+func serviceSpecNeedsUpdate(existing *corev1.Service, expected *corev1.Service) bool {
+	return existing.Spec.Type != expected.Spec.Type ||
+		!reflect.DeepEqual(existing.Spec.Selector, expected.Spec.Selector) ||
+		!servicePortsEqualIgnoringAllocated(existing.Spec.Ports, expected.Spec.Ports) ||
+		!reflect.DeepEqual(existing.Annotations, expected.Annotations)
+}
+
+// servicePortsEqualIgnoringAllocated compares ports while ignoring NodePort,
+// which the API server allocates. Comparing it would report perpetual drift and
+// cause needless updates, so only the declared fields are matched here.
+func servicePortsEqualIgnoringAllocated(left []corev1.ServicePort, right []corev1.ServicePort) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for i := range left {
+		if left[i].Name != right[i].Name ||
+			left[i].Protocol != right[i].Protocol ||
+			left[i].Port != right[i].Port ||
+			left[i].TargetPort != right[i].TargetPort ||
+			left[i].AppProtocol == nil && right[i].AppProtocol != nil ||
+			left[i].AppProtocol != nil && right[i].AppProtocol == nil {
+			return false
+		}
+		if left[i].AppProtocol != nil && right[i].AppProtocol != nil && *left[i].AppProtocol != *right[i].AppProtocol {
+			return false
+		}
+	}
+	return true
+}
+
+// deploymentTemplateNeedsUpdate reports whether any instance Deployment's pod
+// template diverged from desired: DBI identity/backfill, replica count, strategy,
+// or the pod template itself (which carries the role/traffic membership labels).
+// A template change here is what triggers the rollout that drains stale client
+// connections during role transitions.
+func (r *PgBouncerAuroraReconciler) deploymentTemplateNeedsUpdate(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, deployments *appsv1.DeploymentList) (bool, string, error) {
+	if len(activePlanInstances(plan.Instances)) == 0 {
+		return false, "", nil
+	}
+	byName := make(map[string]*appsv1.Deployment, len(deployments.Items))
+	for i := range deployments.Items {
+		deployment := &deployments.Items[i]
+		byName[deployment.Name] = deployment
+	}
+	authFileHash := r.authFileHash(ctx, resource)
+	traffic := trafficIntentSet(plan)
+	for _, instance := range activePlanInstances(plan.Instances) {
+		expected := render.InstanceDeployment(render.InstanceRenderInput{Owner: resource, Instance: instance, AuthFileHash: authFileHash, Traffic: traffic[instance.Name]})
+		existing := byName[expected.Name]
+		if existing == nil {
+			continue
+		}
+		// Summarize which aspect diverged so the apply log can say what a
+		// routine template sync actually changed.
+		aspects := make([]string, 0, 3)
+		if deploymentDbiMetadataNeedsUpdate(existing, expected) {
+			aspects = append(aspects, "dbi identity")
+		}
+		if int32Value(existing.Spec.Replicas) != int32Value(expected.Spec.Replicas) {
+			aspects = append(aspects, "replicas")
+		}
+		if existing.Spec.Strategy.Type != expected.Spec.Strategy.Type {
+			aspects = append(aspects, "strategy")
+		}
+		if !podTemplateSemanticallyEqual(existing.Spec.Template, expected.Spec.Template) {
+			aspects = append(aspects, "pod template")
+		}
+		if len(aspects) > 0 {
+			return true, fmt.Sprintf("%s (%s)", instance.Name, strings.Join(aspects, ", ")), nil
+		}
+	}
+	return false, "", nil
+}
+
+// deploymentDbiMetadataNeedsUpdate covers the two DBI-label cases worth a write:
+// backfilling a newly-known DbiResourceId onto a Deployment that lacked it, and
+// a genuine identity change (same instance name, different physical DBI) which
+// signals a re-created backend that must be re-rolled.
+func deploymentDbiMetadataNeedsUpdate(existing *appsv1.Deployment, expected *appsv1.Deployment) bool {
+	return deploymentDbiLabelBackfillNeeded(existing, expected) || deploymentDbiIdentityChanged(existing, expected)
+}
+
+func deploymentDbiLabelBackfillNeeded(existing *appsv1.Deployment, expected *appsv1.Deployment) bool {
+	existingValue := deploymentDbiLabel(existing)
+	expectedValue := deploymentDbiLabel(expected)
+	return existingValue == "" && expectedValue != ""
+}
+
+func deploymentDbiIdentityChanged(existing *appsv1.Deployment, expected *appsv1.Deployment) bool {
+	existingValue := deploymentDbiLabel(existing)
+	expectedValue := deploymentDbiLabel(expected)
+	return existingValue != "" && expectedValue != "" && existingValue != expectedValue
+}
+
+func deploymentDbiLabel(deployment *appsv1.Deployment) string {
+	if deployment == nil || deployment.Labels == nil {
+		return ""
+	}
+	return strings.TrimSpace(deployment.Labels[render.LabelDbiResourceID])
+}
+
+// podTemplateSemanticallyEqual compares pod templates after normalizing away
+// server-defaulted fields (DNS policy, scheduler name, probe defaults, TCP
+// protocol, etc.). Without this, the API server's defaults on the stored object
+// would never match our render and every reconcile would report false drift.
+func podTemplateSemanticallyEqual(existing corev1.PodTemplateSpec, expected corev1.PodTemplateSpec) bool {
+	normalizePodTemplateForComparison(&existing)
+	normalizePodTemplateForComparison(&expected)
+	return apiequality.Semantic.DeepEqual(existing, expected)
+}
+
+func normalizePodTemplateForComparison(template *corev1.PodTemplateSpec) {
+	if len(template.Labels) == 0 {
+		template.Labels = nil
+	}
+	if template.Spec.DNSPolicy == corev1.DNSClusterFirst {
+		template.Spec.DNSPolicy = ""
+	}
+	if template.Spec.SchedulerName == corev1.DefaultSchedulerName {
+		template.Spec.SchedulerName = ""
+	}
+	if template.Spec.DeprecatedServiceAccount != "" && template.Spec.DeprecatedServiceAccount == template.Spec.ServiceAccountName {
+		template.Spec.DeprecatedServiceAccount = ""
+	}
+	if template.Spec.SecurityContext != nil && reflect.DeepEqual(template.Spec.SecurityContext, &corev1.PodSecurityContext{}) {
+		template.Spec.SecurityContext = nil
+	}
+	if template.Spec.EnableServiceLinks != nil && *template.Spec.EnableServiceLinks {
+		template.Spec.EnableServiceLinks = nil
+	}
+	for i := range template.Spec.Volumes {
+		normalizeVolumeForComparison(&template.Spec.Volumes[i])
+	}
+	for i := range template.Spec.Containers {
+		normalizeContainerForComparison(&template.Spec.Containers[i])
+	}
+	for i := range template.Spec.InitContainers {
+		normalizeContainerForComparison(&template.Spec.InitContainers[i])
+	}
+}
+
+func normalizeContainerForComparison(container *corev1.Container) {
+	if container.TerminationMessagePath == "/dev/termination-log" {
+		container.TerminationMessagePath = ""
+	}
+	if container.TerminationMessagePolicy == corev1.TerminationMessageReadFile {
+		container.TerminationMessagePolicy = ""
+	}
+	if container.SecurityContext != nil && reflect.DeepEqual(container.SecurityContext, &corev1.SecurityContext{}) {
+		container.SecurityContext = nil
+	}
+	normalizeProbeForComparison(container.ReadinessProbe)
+	normalizeProbeForComparison(container.LivenessProbe)
+	normalizeProbeForComparison(container.StartupProbe)
+	for i := range container.Ports {
+		if container.Ports[i].Protocol == corev1.ProtocolTCP {
+			container.Ports[i].Protocol = ""
+		}
+	}
+}
+
+func normalizeProbeForComparison(probe *corev1.Probe) {
+	if probe == nil {
+		return
+	}
+	if probe.SuccessThreshold == 1 {
+		probe.SuccessThreshold = 0
+	}
+	if probe.FailureThreshold == 3 {
+		probe.FailureThreshold = 0
+	}
+}
+
+func normalizeVolumeForComparison(volume *corev1.Volume) {
+	if volume.ConfigMap != nil && volume.ConfigMap.DefaultMode != nil && *volume.ConfigMap.DefaultMode == 420 {
+		volume.ConfigMap.DefaultMode = nil
+	}
+	if volume.Secret != nil && volume.Secret.DefaultMode != nil && *volume.Secret.DefaultMode == 420 {
+		volume.Secret.DefaultMode = nil
+	}
+}
+
+func int32Value(value *int32) int32 {
+	if value == nil {
+		return 0
+	}
+	return *value
+}
+
+func expectedManagedResourceNames(resource *v1alpha1.PgBouncerAurora, plan planner.Output) map[string]map[string]bool {
+	out := map[string]map[string]bool{
+		"configmap":  {},
+		"deployment": {},
+		"service":    {},
+	}
+	for _, instance := range activePlanInstances(plan.Instances) {
+		name := render.InstanceResourceName(resource.Name, instance.Name)
+		out["configmap"][name] = true
+		out["deployment"][name] = true
+		out["service"][name] = true
+	}
+	for _, role := range []v1alpha1.Role{v1alpha1.RoleWriter, v1alpha1.RoleReader} {
+		if service := render.RoleService(resource, role); service != nil {
+			out["service"][service.Name] = true
+		}
+	}
+	return out
+}
+
+func missingExpectedNames(list client.ObjectList, expected map[string]bool) (bool, string, error) {
+	if len(expected) == 0 {
+		return false, "", nil
+	}
+	seen := map[string]bool{}
+	items, err := listItems(list)
+	if err != nil {
+		return false, "", err
+	}
+	for _, item := range items {
+		seen[item.GetName()] = true
+	}
+	for name := range expected {
+		if !seen[name] {
+			return true, name, nil
+		}
+	}
+	return false, "", nil
+}
+
+// staleRoleServiceExists reports whether a role Service survives that the plan
+// no longer wants (e.g. after the configured Service name changed), so it can be
+// cleaned up. Per-instance Services and non-role Services are skipped.
+func staleRoleServiceExists(resource *v1alpha1.PgBouncerAurora, services *corev1.ServiceList, desiredNames map[string]bool) bool {
+	for i := range services.Items {
+		service := &services.Items[i]
+		// Per-instance Services carry LabelInstance; only cluster-wide role
+		// Services are candidates for stale-role cleanup.
+		if service.Labels[render.LabelInstance] != "" {
+			continue
+		}
+		if service.Labels[render.LabelServiceRole] == "" && !isLegacyRoleService(resource, service) {
+			continue
+		}
+		if desiredNames[service.Name] {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func listItems(list client.ObjectList) ([]client.Object, error) {
+	switch typed := list.(type) {
+	case *corev1.ConfigMapList:
+		out := make([]client.Object, 0, len(typed.Items))
+		for i := range typed.Items {
+			out = append(out, &typed.Items[i])
+		}
+		return out, nil
+	case *appsv1.DeploymentList:
+		out := make([]client.Object, 0, len(typed.Items))
+		for i := range typed.Items {
+			out = append(out, &typed.Items[i])
+		}
+		return out, nil
+	case *corev1.ServiceList:
+		out := make([]client.Object, 0, len(typed.Items))
+		for i := range typed.Items {
+			out = append(out, &typed.Items[i])
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("unsupported list type %T", list)
+	}
+}
+
+// podMembershipLabelsNeedUpdate reports whether any live Pod's membership/traffic
+// labels differ from the plan's intent. This is the last drift check because
+// live Pod labels are the actual traffic truth (Service selectors match them),
+// so they must be reconciled even when templates already look correct.
+func (r *PgBouncerAuroraReconciler) podMembershipLabelsNeedUpdate(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) (bool, error) {
+	pods := &corev1.PodList{}
+	if err := r.List(ctx, pods, client.InNamespace(resource.Namespace), client.MatchingLabels{
+		render.LabelManagedBy: render.ManagedByValue,
+		render.LabelCluster:   render.ClusterLabelValue(resource.Name),
+	}); err != nil {
+		return false, err
+	}
+	writer := domain.StringSet(plan.Membership.Writer)
+	reader := domain.StringSet(plan.Membership.Reader)
+	roles := instanceRoleSet(activePlanInstances(plan.Instances))
+	traffic := trafficIntentSet(plan)
+	detached := trafficDetachedInstancesAt(resource, plan, missingInstances, now)
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		instanceName := pod.Labels[render.LabelInstance]
+		if instanceName == "" {
+			continue
+		}
+		intent := desiredPodMembershipIntent(pod.Labels, instanceName, writer, reader, roles, traffic, detached)
+		if holdLiveTrafficPromotion(pod.Labels, intent.Traffic) {
+			intent.Traffic = pod.Labels[render.LabelTraffic]
+		}
+		if !membershipLabelsExact(pod.Labels, intent) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func deploymentHasTrafficMembershipLabels(deployment *appsv1.Deployment) bool {
+	for _, labels := range []map[string]string{deployment.Labels, deployment.Spec.Template.Labels} {
+		if labels[render.LabelWriter] != "" ||
+			labels[render.LabelReader] != "" ||
+			labels[render.LabelTraffic] != render.TrafficNoneValue {
+			return true
+		}
+	}
+	return false
+}
+
+// retainedTemplateMembershipNeedsUpdate reports whether a retained Deployment of a
+// traffic-detached instance still carries membership labels, so cached
+// reconciles trigger an apply to strip them even when live pods are clean.
+func retainedTemplateMembershipNeedsUpdate(resource *v1alpha1.PgBouncerAurora, plan planner.Output, deployments *appsv1.DeploymentList, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) bool {
+	detached := trafficDetachedInstancesAt(resource, plan, missingInstances, now)
+	if len(detached) == 0 {
+		return false
+	}
+	for i := range deployments.Items {
+		deployment := &deployments.Items[i]
+		if !detached[deployment.Labels[render.LabelInstance]] {
+			continue
+		}
+		if deploymentHasTrafficMembershipLabels(deployment) {
+			return true
+		}
+	}
+	return false
+}
+
+// instanceApplyShape is the subset of instance fields that actually drive an
+// apply. Plan and status are both projected into this shape and hashed so
+// desired-state comparison ignores health/counter fields that change every tick
+// but do not require re-applying workloads.
+type instanceApplyShape struct {
+	Name             string        `json:"name,omitempty"`
+	Endpoint         string        `json:"endpoint,omitempty"`
+	Port             int32         `json:"port,omitempty"`
+	Role             v1alpha1.Role `json:"role,omitempty"`
+	AvailabilityZone string        `json:"availabilityZone,omitempty"`
+	DbiResourceId    string        `json:"dbiResourceId,omitempty"`
+	Disabled         bool          `json:"disabled,omitempty"`
+	Replicas         int32         `json:"replicas,omitempty"`
+}
+
+func instanceApplyShapeFromPlan(instances []domain.InstancePlan) []instanceApplyShape {
+	out := make([]instanceApplyShape, 0, len(instances))
+	for _, instance := range instances {
+		out = append(out, instanceApplyShape{
+			Name:             instance.Name,
+			Endpoint:         instance.Endpoint,
+			Port:             instance.Port,
+			Role:             instance.Role,
+			AvailabilityZone: instance.AvailabilityZone,
+			DbiResourceId:    instance.DbiResourceId,
+			Disabled:         instance.Disabled,
+			Replicas:         instance.Replicas,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+func instanceApplyShapeFromStatus(instances []v1alpha1.InstanceStatus) []instanceApplyShape {
+	out := make([]instanceApplyShape, 0, len(instances))
+	for _, instance := range instances {
+		out = append(out, instanceApplyShape{
+			Name:             instance.InstanceName,
+			Endpoint:         instance.Endpoint,
+			Port:             instance.Port,
+			Role:             instance.Role,
+			AvailabilityZone: instance.AvailabilityZone,
+			DbiResourceId:    instance.DbiResourceId,
+			Disabled:         instance.Disabled,
+			Replicas:         instance.DesiredReplicas,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
