@@ -1,3 +1,6 @@
+// reader_add.go decides how a newly discovered reader is admitted: when the
+// same name might be a physically different instance (DbiResourceId), traffic
+// waits for fresh RDS metadata before trusting it.
 package planner
 
 import (

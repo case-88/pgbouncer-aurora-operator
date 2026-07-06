@@ -422,8 +422,12 @@ func (s *Scheduler) runMonitorJob(ctx context.Context, key types.NamespacedName)
 	s.enqueueReconcile(ctx, key)
 }
 
-func (s *Scheduler) updateDiscoveryStatus(ctx context.Context, resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, missing []v1alpha1.MissingInstanceStatus, discoveryFailed bool, now metav1.Time) error {
-	key := types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}
+// mutateStatusWithRetry is the shared write skeleton for the scheduled jobs'
+// partial status projections: re-read fresh, verify claim ownership, apply the
+// caller's mutation (which returns false to skip, e.g. on a staleness guard),
+// and only issue the update when the status actually changed. Each job still
+// owns which slice of status it writes.
+func (s *Scheduler) mutateStatusWithRetry(ctx context.Context, key types.NamespacedName, now metav1.Time, mutate func(fresh *v1alpha1.PgBouncerAurora) bool) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		fresh := &v1alpha1.PgBouncerAurora{}
 		if err := s.getResource(ctx, key, fresh); err != nil {
@@ -435,10 +439,24 @@ func (s *Scheduler) updateDiscoveryStatus(ctx context.Context, resource *v1alpha
 			}
 			return err
 		}
-		if fresh.Status.LastDiscoveryTime != nil && fresh.Status.LastDiscoveryTime.After(now.Time) {
+		beforeStatus := hashObject(fresh.Status)
+		if !mutate(fresh) {
 			return nil
 		}
-		beforeStatus := hashObject(fresh.Status)
+		if beforeStatus == hashObject(fresh.Status) {
+			return nil
+		}
+		return s.Client.Status().Update(ctx, fresh)
+	})
+}
+
+func (s *Scheduler) updateDiscoveryStatus(ctx context.Context, resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, missing []v1alpha1.MissingInstanceStatus, discoveryFailed bool, now metav1.Time) error {
+	key := types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}
+	return s.mutateStatusWithRetry(ctx, key, now, func(fresh *v1alpha1.PgBouncerAurora) bool {
+		// A newer discovery pass already recorded its result; do not go backwards.
+		if fresh.Status.LastDiscoveryTime != nil && fresh.Status.LastDiscoveryTime.After(now.Time) {
+			return false
+		}
 		fresh.Status.LastDiscoveryTime = &now
 		if discoveryFailed {
 			fresh.Status.ConsecutiveDiscoveryFailures++
@@ -452,44 +470,30 @@ func (s *Scheduler) updateDiscoveryStatus(ctx context.Context, resource *v1alpha
 		}
 		fresh.Status.FailoverWindow = failoverWindowStatus(fresh.Status.FailoverWindow, fresh, discovery, planner.Output{}, now)
 		fresh.Status.Conditions = discoveryOnlyConditions(fresh.Status.Conditions, discovery, discoveryFailed, now)
-		if beforeStatus == hashObject(fresh.Status) {
-			return nil
-		}
-		return s.Client.Status().Update(ctx, fresh)
+		return true
 	})
 }
 
 func (s *Scheduler) updateMonitorStatus(ctx context.Context, resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, plan planner.Output, monitorErr string, now metav1.Time) error {
 	key := types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}
 	monitorTopologyHash := hashObject(topologyStatus(discovery.Instances))
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		fresh := &v1alpha1.PgBouncerAurora{}
-		if err := s.getResource(ctx, key, fresh); err != nil {
-			return err
-		}
-		if err := s.ensureClaimOwner(ctx, fresh, now); err != nil {
-			if IsNotClaimOwner(err) {
-				return nil
-			}
-			return err
-		}
+	return s.mutateStatusWithRetry(ctx, key, now, func(fresh *v1alpha1.PgBouncerAurora) bool {
+		// A newer monitor pass already recorded its result; do not go backwards.
 		if fresh.Status.LastMonitorTime != nil && fresh.Status.LastMonitorTime.After(now.Time) {
-			return nil
+			return false
 		}
+		// Health was probed against a different topology than the one recorded in
+		// status; discard it rather than mixing snapshots.
 		if fresh.Status.TopologyHash != "" && monitorTopologyHash != "" && fresh.Status.TopologyHash != monitorTopologyHash {
-			return nil
+			return false
 		}
-		beforeStatus := hashObject(fresh.Status)
 		previousConditions := fresh.Status.Conditions
 		fresh.Status.LastMonitorTime = &now
 		fresh.Status.Instances = instanceStatus(plan.Instances)
 		fresh.Status.ServiceSummary = serviceSummaryStatus(fresh, plan)
 		fresh.Status.FailoverWindow = failoverWindowStatus(fresh.Status.FailoverWindow, fresh, discovery, plan, now)
 		fresh.Status.Conditions = conditionsFor(fresh, previousConditions, discovery, plan, monitorErr, now)
-		if beforeStatus == hashObject(fresh.Status) {
-			return nil
-		}
-		return s.Client.Status().Update(ctx, fresh)
+		return true
 	})
 }
 

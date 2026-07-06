@@ -1,3 +1,7 @@
+// reader_remove.go decides how a disappearing reader leaves traffic: the
+// missing-instance debounce, the fresh RDS "deleting" fast path to
+// traffic=none, and the lifecycle classification (preserved -> detached ->
+// deletion due) that the apply layer executes.
 package planner
 
 import (

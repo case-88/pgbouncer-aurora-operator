@@ -1,3 +1,6 @@
+// membership.go holds the small membership-list utilities (set intersection,
+// preservation of previous membership while the missing debounce runs) shared
+// by the scenario files. No policy lives here.
 package planner
 
 import (

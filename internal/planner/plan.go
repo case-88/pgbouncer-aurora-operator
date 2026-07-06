@@ -1,3 +1,16 @@
+// plan.go is the decide-layer entry point. Plan() turns one observation
+// snapshot (discovery, health, missing debounce, RDS metadata) into the
+// desired routing state, then lets each topology scenario contribute in a
+// fixed order. Merge precedence, from strongest to weakest:
+//
+//  1. traffic=none (deletion/disable/retention)   — reader_remove.go
+//  2. failover desired state (writer transition)  — failover.go
+//  3. reader fallback (member-any, window pin)    — reader_fallback.go
+//  4. health policy (thresholds, writer invariant) — traffic.go
+//  5. default: every workload starts traffic=false
+//
+// Scenarios never call into each other's internals; they only read the
+// snapshot and amend the Output.
 package planner
 
 import (

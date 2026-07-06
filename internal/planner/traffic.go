@@ -1,3 +1,9 @@
+// traffic.go is the shared traffic/health policy every scenario builds on:
+// failure/recovery thresholds, the pod-readiness gate, and what makes an
+// instance eligible for reader traffic. healthy means the monitor probe
+// succeeded — pod readiness is a separate signal (PodsReady) and both are
+// required before a reader serves traffic. Writers never lose traffic to a
+// monitor failure.
 package planner
 
 import (

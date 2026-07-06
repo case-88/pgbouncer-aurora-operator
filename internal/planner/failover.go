@@ -1,3 +1,7 @@
+// failover.go decides the writer-transition desired state: keep exactly one
+// writer, stage the old writer as a reader (traffic stays closed until it
+// earns it back through health), and force the transition even when the old
+// writer is temporarily missing from discovery.
 package planner
 
 import (
