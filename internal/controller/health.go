@@ -108,7 +108,7 @@ func monitorDiscoveryInstances(resource *v1alpha1.PgBouncerAurora, discovery dom
 		DiscoveryTrusted: discovery.Trusted,
 		Discovered:       instances,
 		CachedHealth:     true,
-		MissingInstances: cloneMissingInstances(resource.Status.MissingInstances),
+		MissingInstances: domain.CloneMissingInstances(resource.Status.MissingInstances),
 		RDSMetadataFresh: discovery.RDSMetadataFresh,
 		RDSMetadata:      discovery.RDSMetadata,
 		Now:              now,

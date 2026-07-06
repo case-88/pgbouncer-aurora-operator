@@ -187,34 +187,6 @@ func topologyChanged(instances []domain.InstanceObservation, statuses []v1alpha1
 	return false
 }
 
-func discoveredTopologyStatus(instances []domain.InstanceObservation) map[string]v1alpha1.InstanceTopologyStatus {
-	out := make(map[string]v1alpha1.InstanceTopologyStatus, len(instances))
-	for _, instance := range instances {
-		if instance.Name == "" {
-			continue
-		}
-		out[instance.Name] = v1alpha1.InstanceTopologyStatus{
-			InstanceName:     instance.Name,
-			Endpoint:         instance.Endpoint,
-			Port:             instance.Port,
-			Role:             instance.Role,
-			AvailabilityZone: instance.AvailabilityZone,
-			DbiResourceId:    instance.DbiResourceId,
-		}
-	}
-	return out
-}
-
-func discoveredInstanceSet(instances []domain.InstanceObservation) map[string]bool {
-	out := make(map[string]bool, len(instances))
-	for _, instance := range instances {
-		if instance.Name != "" {
-			out[instance.Name] = true
-		}
-	}
-	return out
-}
-
 func topologyStatus(instances []domain.InstanceObservation) []v1alpha1.InstanceTopologyStatus {
 	out := make([]v1alpha1.InstanceTopologyStatus, 0, len(instances))
 	for _, instance := range instances {

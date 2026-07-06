@@ -7,8 +7,6 @@ import (
 	"sort"
 	"strings"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 )
@@ -127,29 +125,4 @@ func cloneStrings(in []string) []string {
 	out := make([]string, len(in))
 	copy(out, in)
 	return out
-}
-
-func cloneMissingInstances(in []v1alpha1.MissingInstanceStatus) []v1alpha1.MissingInstanceStatus {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([]v1alpha1.MissingInstanceStatus, len(in))
-	for i := range in {
-		out[i] = in[i]
-		out[i].FirstMissingTime = cloneTimePtr(in[i].FirstMissingTime)
-		out[i].LastMissingTime = cloneTimePtr(in[i].LastMissingTime)
-	}
-	return out
-}
-
-func cloneTime(value metav1.Time) *metav1.Time {
-	out := value.DeepCopy()
-	return out
-}
-
-func cloneTimePtr(value *metav1.Time) *metav1.Time {
-	if value == nil {
-		return nil
-	}
-	return value.DeepCopy()
 }

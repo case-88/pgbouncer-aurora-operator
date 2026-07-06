@@ -3005,7 +3005,7 @@ func TestMissingInstancesForFreshRDSMetadataBypassesReaderDebounce(t *testing.T)
 				RDSMetadata:      tc.metadata,
 			}
 
-			missing := missingInstancesFor(resource, discovery, true, now)
+			missing := planner.MissingInstancesFor(resource, discovery, true, now)
 			if len(missing) != 1 || missing[0].InstanceName != "db-old" || missing[0].MissingCount != tc.wantMissingCnt {
 				t.Fatalf("fresh metadata should bypass reader missing debounce: %#v", missing)
 			}
@@ -3033,7 +3033,7 @@ func TestMissingInstancesForActiveFreshRDSDeletingReader(t *testing.T) {
 		},
 	}
 
-	missing := missingInstancesFor(resource, discovery, true, now)
+	missing := planner.MissingInstancesFor(resource, discovery, true, now)
 	if len(missing) != 1 ||
 		missing[0].InstanceName != "db-old" ||
 		missing[0].MissingCount != domain.RemoveAfterMissingCount(nil) ||
@@ -3066,7 +3066,7 @@ func TestMissingInstancesRetainsActiveRDSDeletingReaderUntilFreshAvailable(t *te
 		RDSMetadataFresh: false,
 	}
 
-	missing := missingInstancesFor(resource, discovery, true, now)
+	missing := planner.MissingInstancesFor(resource, discovery, true, now)
 	if len(missing) != 1 ||
 		missing[0].InstanceName != "db-old" ||
 		missing[0].Reason != v1alpha1.MissingInstanceReasonRDSDeleting ||
@@ -3076,7 +3076,7 @@ func TestMissingInstancesRetainsActiveRDSDeletingReaderUntilFreshAvailable(t *te
 
 	discovery.RDSMetadataFresh = true
 	discovery.RDSMetadata = []domain.RDSMetadataObservation{{InstanceName: "db-old", Status: "available"}}
-	missing = missingInstancesFor(resource, discovery, true, now)
+	missing = planner.MissingInstancesFor(resource, discovery, true, now)
 	if len(missing) != 0 {
 		t.Fatalf("fresh available metadata should clear rds-deleting lifecycle: %#v", missing)
 	}
@@ -3163,7 +3163,7 @@ func TestMissingInstancesForStaleRDSMetadataDoesNotBypassReaderDebounce(t *testi
 		},
 	}
 
-	missing := missingInstancesFor(resource, discovery, true, now)
+	missing := planner.MissingInstancesFor(resource, discovery, true, now)
 	if len(missing) != 1 || missing[0].InstanceName != "db-old" || missing[0].MissingCount != 1 {
 		t.Fatalf("stale metadata must not bypass missing debounce: %#v", missing)
 	}
@@ -3185,7 +3185,7 @@ func TestMissingInstancesForFreshRDSMetadataDoesNotBypassWriterDebounce(t *testi
 		RDSMetadata:      []domain.RDSMetadataObservation{{InstanceName: "db-1", Status: "available"}},
 	}
 
-	missing := missingInstancesFor(resource, discovery, true, now)
+	missing := planner.MissingInstancesFor(resource, discovery, true, now)
 	if len(missing) != 1 || missing[0].InstanceName != "db-old-writer" || missing[0].MissingCount != 1 {
 		t.Fatalf("fresh metadata must not bypass writer missing debounce: %#v", missing)
 	}

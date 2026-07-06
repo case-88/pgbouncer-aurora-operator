@@ -8,6 +8,7 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/planner"
 )
 
 // observation is one tick's collected view of the world: Aurora topology from
@@ -109,9 +110,9 @@ func (r *PgBouncerAuroraReconciler) observe(ctx context.Context, resource *v1alp
 
 	// Missing-instance debounce state only advances on a fresh trusted discovery;
 	// a cached tick carries the last computed set forward unchanged.
-	obs.missing = cloneMissingInstances(resource.Status.MissingInstances)
+	obs.missing = domain.CloneMissingInstances(resource.Status.MissingInstances)
 	if obs.discoveryRan {
-		obs.missing = missingInstancesFor(resource, obs.discovery, obs.discoveryRan, now)
+		obs.missing = planner.MissingInstancesFor(resource, obs.discovery, obs.discoveryRan, now)
 	}
 	return obs, nil
 }

@@ -17,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 )
 
@@ -341,7 +342,7 @@ func resourceStatus(resource *v1alpha1.PgBouncerAurora) ResourceStatus {
 		LastKnownTopology:            resource.Status.LastKnownTopology,
 		LastAppliedMembership:        resource.Status.LastAppliedMembership,
 		ServiceSummary:               resource.Status.ServiceSummary,
-		MissingInstances:             cloneMissingInstances(resource.Status.MissingInstances),
+		MissingInstances:             domain.CloneMissingInstances(resource.Status.MissingInstances),
 		Instances:                    cloneInstanceStatuses(resource.Status.Instances),
 		Conditions:                   cloneConditions(resource.Status.Conditions),
 	}
@@ -490,15 +491,6 @@ func cloneInstanceStatuses(in []v1alpha1.InstanceStatus) []v1alpha1.InstanceStat
 		return nil
 	}
 	out := make([]v1alpha1.InstanceStatus, len(in))
-	copy(out, in)
-	return out
-}
-
-func cloneMissingInstances(in []v1alpha1.MissingInstanceStatus) []v1alpha1.MissingInstanceStatus {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([]v1alpha1.MissingInstanceStatus, len(in))
 	copy(out, in)
 	return out
 }

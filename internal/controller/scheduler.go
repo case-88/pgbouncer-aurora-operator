@@ -309,7 +309,7 @@ func (s *Scheduler) runDiscoveryJob(ctx context.Context, key types.NamespacedNam
 		discovery = domain.DiscoveryResult{Trusted: false, Reason: fmt.Sprintf("discovery errored: %v", err)}
 		discoveryFailed = true
 	}
-	missing := missingInstancesFor(resource, discovery, true, now)
+	missing := planner.MissingInstancesFor(resource, discovery, true, now)
 	if err := s.updateDiscoveryStatus(ctx, resource, discovery, missing, discoveryFailed, now); err != nil {
 		log.Error(err, "discovery status update failed")
 		return
@@ -383,7 +383,7 @@ func (s *Scheduler) runMonitorJob(ctx context.Context, key types.NamespacedName)
 		Discovered:       discovery.Instances,
 		Health:           health,
 		CachedHealth:     err != nil,
-		MissingInstances: cloneMissingInstances(resource.Status.MissingInstances),
+		MissingInstances: domain.CloneMissingInstances(resource.Status.MissingInstances),
 		RDSMetadataFresh: discovery.RDSMetadataFresh,
 		RDSMetadata:      discovery.RDSMetadata,
 		Now:              now,

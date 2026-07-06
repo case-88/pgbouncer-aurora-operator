@@ -158,3 +158,53 @@ func DesiredReplicas(spec v1alpha1.PgBouncerSpec, instanceName string) int32 {
 	}
 	return replicas
 }
+
+// DiscoveredInstanceSet builds a name set of the discovered instances.
+func DiscoveredInstanceSet(instances []InstanceObservation) map[string]bool {
+	out := make(map[string]bool, len(instances))
+	for _, instance := range instances {
+		if instance.Name != "" {
+			out[instance.Name] = true
+		}
+	}
+	return out
+}
+
+// RemovedInstanceReadyForDelete reports the final, hardest gate: an instance
+// is only deleted once it has both passed the missing-removal debounce AND
+// then outlived removedInstanceRetention. Retention preserves the resources
+// (and the operator's ability to observe them) well past the point traffic
+// was detached.
+func RemovedInstanceReadyForDelete(resource *v1alpha1.PgBouncerAurora, missing v1alpha1.MissingInstanceStatus, now metav1.Time) bool {
+	return MissingRemovalReady(resource, missing, now) && MissingRetentionExpired(resource, missing, now)
+}
+
+// CloneMissingInstances deep-copies a missing-instance list, including the
+// time pointers, so callers can mutate their copy without corrupting status.
+func CloneMissingInstances(in []v1alpha1.MissingInstanceStatus) []v1alpha1.MissingInstanceStatus {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]v1alpha1.MissingInstanceStatus, len(in))
+	copy(out, in)
+	for i := range out {
+		out[i].FirstMissingTime = CloneTimePtr(in[i].FirstMissingTime)
+		out[i].LastMissingTime = CloneTimePtr(in[i].LastMissingTime)
+	}
+	return out
+}
+
+// CloneTime copies a time value into a fresh pointer.
+func CloneTime(value metav1.Time) *metav1.Time {
+	out := value
+	return &out
+}
+
+// CloneTimePtr copies an optional time pointer.
+func CloneTimePtr(value *metav1.Time) *metav1.Time {
+	if value == nil {
+		return nil
+	}
+	out := *value
+	return &out
+}

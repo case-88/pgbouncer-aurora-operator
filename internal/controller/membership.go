@@ -353,7 +353,7 @@ func activePlanInstances(instances []domain.InstancePlan) []domain.InstancePlan 
 // resource.Status.MissingInstances) so detachment applies in the same
 // reconcile that crosses the threshold.
 func trafficDetachedInstancesAt(resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) map[string]bool {
-	return instanceLifecycleStateFor(resource, plan, missingInstances, now).TrafficDetached
+	return planner.InstanceLifecycleStateFor(resource, plan, missingInstances, now).TrafficDetached
 }
 
 func setBoolLabel(labels map[string]string, key string, value bool) {

@@ -19,6 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/planner"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 )
@@ -396,7 +397,7 @@ func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1a
 		log.V(1).Info("applying " + topologyEventMessage(eventReport))
 	}
 	applyStarted := time.Now()
-	applyMissingInstances := cloneMissingInstances(missingInstances)
+	applyMissingInstances := domain.CloneMissingInstances(missingInstances)
 	// When entering reader fallback, switch the Reader Service selector to
 	// member-any before changing Pod membership labels. Otherwise the normal
 	// member-reader selector can briefly match nothing between the live label

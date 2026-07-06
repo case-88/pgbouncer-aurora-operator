@@ -126,3 +126,17 @@ func writerTransitionMissingReaders(resource *v1alpha1.PgBouncerAurora, missingI
 	}
 	return out
 }
+
+// failoverWindowProtectsMissingWriter shields the old writer from removal
+// bookkeeping while its failover window is open, even if it has gone missing
+// from discovery: during the window the old writer may still recover and rejoin
+// as a reader, so it must not be detached or deleted early.
+func failoverWindowProtectsMissingWriter(resource *v1alpha1.PgBouncerAurora, missing v1alpha1.MissingInstanceStatus, now metav1.Time) bool {
+	return resource != nil &&
+		!now.Time.IsZero() &&
+		missing.InstanceName != "" &&
+		missing.InstanceName == resource.Status.FailoverWindow.OldWriter &&
+		resource.Status.FailoverWindow.ExpiresAt != nil &&
+		resource.Status.FailoverWindow.ExpiresAt.After(now.Time) &&
+		!domain.RemovedInstanceReadyForDelete(resource, missing, now)
+}

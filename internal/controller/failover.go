@@ -222,7 +222,7 @@ func reconstructFailoverWindowFromMissingOldWriter(resource *v1alpha1.PgBouncerA
 			missing.InstanceName == newWriter ||
 			missing.Role != v1alpha1.RoleWriter ||
 			!appliedReaders[missing.InstanceName] ||
-			removedInstanceReadyForDelete(resource, missing, now) {
+			domain.RemovedInstanceReadyForDelete(resource, missing, now) {
 			continue
 		}
 		startedAt := missing.FirstMissingTime
@@ -236,7 +236,7 @@ func reconstructFailoverWindowFromMissingOldWriter(resource *v1alpha1.PgBouncerA
 		return v1alpha1.FailoverWindowStatus{
 			OldWriter: missing.InstanceName,
 			NewWriter: newWriter,
-			StartedAt: cloneTimePtr(startedAt),
+			StartedAt: domain.CloneTimePtr(startedAt),
 			ExpiresAt: &expiresAt,
 		}
 	}

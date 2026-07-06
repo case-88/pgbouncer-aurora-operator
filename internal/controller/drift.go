@@ -89,7 +89,7 @@ func (r *PgBouncerAuroraReconciler) shouldApplyPlan(ctx context.Context, resourc
 	}
 	// A retained instance whose retention window expired is due for deletion even
 	// if nothing else changed this tick.
-	if instanceLifecycleStateFor(resource, plan, missingInstances, now).DeletionDueAny() {
+	if planner.InstanceLifecycleStateFor(resource, plan, missingInstances, now).DeletionDueAny() {
 		return true, applyReasonRemovedInstanceRetentionExpired, nil
 	}
 	// Nothing in the plan changed; fall back to scanning live objects for drift
