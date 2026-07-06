@@ -159,14 +159,15 @@ func failoverWindowStatus(current v1alpha1.FailoverWindowStatus, resource *v1alp
 		return current
 	}
 	// Trigger 1: trusted SQL discovery shows a different single writer.
+	sqlWriter := ""
 	if discovery.Trusted {
-		newWriter := singleDiscoveredWriter(discovery.Instances)
-		if newWriter != "" && oldWriter != newWriter {
-			return newFailoverWindowStatus(oldWriter, newWriter, now)
+		sqlWriter = singleDiscoveredWriter(discovery.Instances)
+		if sqlWriter != "" && oldWriter != sqlWriter {
+			return newFailoverWindowStatus(oldWriter, sqlWriter, now)
 		}
 	}
 	// Trigger 2: fresh RDS metadata reports a different cluster writer.
-	if newWriter := singleFreshRDSMetadataWriter(discovery); newWriter != "" && oldWriter != newWriter {
+	if newWriter := singleFreshRDSMetadataWriter(discovery); sqlWriter == "" && newWriter != "" && oldWriter != newWriter {
 		return newFailoverWindowStatus(oldWriter, newWriter, now)
 	}
 	// Trigger 3: our current writer keeps failing role sanity (read-only), a

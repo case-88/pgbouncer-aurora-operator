@@ -513,6 +513,9 @@ func (r *PgBouncerAuroraReconciler) podMembershipLabelsNeedUpdate(ctx context.Co
 			continue
 		}
 		intent := desiredPodMembershipIntent(pod.Labels, instanceName, writer, reader, roles, traffic, detached)
+		if holdLiveTrafficPromotion(pod.Labels, intent.Traffic) {
+			intent.Traffic = pod.Labels[render.LabelTraffic]
+		}
 		if !membershipLabelsExact(pod.Labels, intent) {
 			return true, nil
 		}

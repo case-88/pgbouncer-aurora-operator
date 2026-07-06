@@ -40,7 +40,7 @@ type RDSMetadataWorker struct {
 }
 
 const defaultRDSMetadataClusterTimeout = 10 * time.Second
-const defaultRDSMetadataCoalesceWindow = 3 * time.Second
+const defaultRDSMetadataCoalesceWindow = time.Second
 
 // rdsMetadataRefreshReason* explain why the operator pulled the periodic RDS
 // metadata refresh forward. They are logged verbatim as "reason", so keep the

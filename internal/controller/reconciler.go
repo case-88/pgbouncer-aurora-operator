@@ -63,7 +63,7 @@ const (
 	defaultDiscoveryInterval = 3 * time.Second
 	defaultMonitorInterval   = 10 * time.Second
 	defaultFailoverWindow    = 30 * time.Second
-	failoverRefreshInterval  = time.Second
+	failoverRefreshInterval  = 100 * time.Millisecond
 	minCheckInterval         = time.Second
 	defaultMaxReconciles     = 64
 	missingDebounceCount     = int32(3)
@@ -107,12 +107,6 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	started := time.Now()
 	log := ctrl.Log.WithName("reconciler").WithValues("namespace", req.Namespace, "cr", req.Name)
 	ctx = ctrl.LoggerInto(ctx, log)
-	// Coalesce bursts of events (pod churn, rapid status writes) into at most one
-	// pass per min-interval; requeue the remainder so nothing is dropped.
-	if remaining := r.reconcileThrottleRemaining(req.NamespacedName, started); remaining > 0 {
-		log.V(1).Info("reconcile throttled", "remaining", remaining.String(), "reconcileMinInterval", r.reconcileMinInterval().String())
-		return ctrl.Result{RequeueAfter: remaining}, nil
-	}
 	resource := &v1alpha1.PgBouncerAurora{}
 	if err := r.Get(ctx, req.NamespacedName, resource); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -121,6 +115,12 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
+	}
+	// Coalesce bursts of events (pod churn, rapid status writes) into at most one
+	// pass per min-interval; requeue the remainder so nothing is dropped.
+	if remaining := r.reconcileThrottleRemaining(req.NamespacedName, started); remaining > 0 {
+		log.V(1).Info("reconcile throttled", "remaining", remaining.String(), "reconcileMinInterval", r.reconcileMinInterval().String())
+		return ctrl.Result{RequeueAfter: remaining}, nil
 	}
 	// The cached client can lag our own status writes; re-read from the API
 	// server so throttle/claim/apply decisions run against the freshest spec and
@@ -324,6 +324,16 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 		applyStarted := time.Now()
 		applyMissingInstances := cloneMissingInstances(missingInstances)
+		// When entering reader fallback, switch the Reader Service selector to
+		// member-any before changing Pod membership labels. Otherwise the normal
+		// member-reader selector can briefly match nothing between the live label
+		// patch and the later Service apply.
+		if shouldApplyRoleServicesBeforeWorkloads(plan) {
+			if err := r.applyReaderRoleService(ctx, resource, plan); err != nil {
+				log.Error(err, "apply reader role service failed")
+				return ctrl.Result{}, err
+			}
+		}
 		// Patch live Pod labels first so Service membership converges immediately,
 		// then reconcile the Deployment templates. The live patch is the fast,
 		// rollout-free path; the template apply below is what makes the change
@@ -371,9 +381,9 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		applyFields = append(applyFields, trafficDetachFields(resource, plan, applyMissingInstances, now)...)
 		if eventReport.Event != "" {
 			applyFields = append(applyFields, "cause", applyReason)
-			log.Info(topologyEventMessage(eventReport), applyFields...)
+			log.Info(topologyEventMessageForPlan(eventReport, plan, applyMissingInstances), applyFields...)
 		} else {
-			log.Info(applyLogMessage(applyReason), applyFields...)
+			log.Info(applyLogMessageForPlan(resource, plan, applyReason), applyFields...)
 		}
 	}
 	if err := r.ensureClaimOwner(ctx, resource, metav1.Now(), log); err != nil {

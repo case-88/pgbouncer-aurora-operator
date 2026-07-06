@@ -77,7 +77,7 @@ func planReasonsMessage(plan planner.Output) string {
 }
 
 // topologyEventMessage renders a topology apply as a human sentence, e.g.
-// "failover: writer pg-poc-0 -> pg-poc-1" or "readers added: pg-poc-2".
+// "failover: writer pg-poc-0 -> pg-poc-1" or "readers registered: pg-poc-2".
 func topologyEventMessage(report topologyEventLog) string {
 	switch report.Event {
 	case "failover":
@@ -86,12 +86,23 @@ func topologyEventMessage(report topologyEventLog) string {
 		return fmt.Sprintf("readers changed: +%s / -%s",
 			strings.Join(report.AddedReaders, ","), strings.Join(report.RemovedReaders, ","))
 	case "reader_added":
-		return "readers added: " + strings.Join(report.AddedReaders, ",")
+		return "readers registered: " + strings.Join(report.AddedReaders, ",")
 	case "reader_removed":
-		return "readers removed: " + strings.Join(report.RemovedReaders, ",")
+		return "readers unregistered: " + strings.Join(report.RemovedReaders, ",")
 	default:
 		return "membership updated"
 	}
+}
+
+func topologyEventMessageForPlan(report topologyEventLog, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus) string {
+	if report.Event != "reader_removed" {
+		return topologyEventMessage(report)
+	}
+	disabled := trafficNoneReaders(report.RemovedReaders, plan, missingInstances)
+	if len(disabled) == 0 {
+		return topologyEventMessage(report)
+	}
+	return "reader traffic disabled: " + strings.Join(disabled, ",")
 }
 
 // membershipTransitionFields emits only the parts of the membership that
@@ -114,10 +125,18 @@ func membershipTransitionFields(beforeWriter, afterWriter, beforeReader, afterRe
 }
 
 func applyTargetFields(plan planner.Output) []any {
-	return []any{
+	fields := []any{
 		"targetWriter", formatMemberList(plan.Membership.Writer),
 		"targetReaders", formatMemberList(plan.Membership.Reader),
 	}
+	servingReaders, waitingReaders := readerTrafficLogSets(plan)
+	if len(servingReaders) > 0 {
+		fields = append(fields, "servingReaders", formatMemberList(servingReaders))
+	}
+	if len(waitingReaders) > 0 {
+		fields = append(fields, "waitingReaders", formatMemberList(waitingReaders))
+	}
+	return fields
 }
 
 func applyLogMessage(cause string) string {
@@ -151,8 +170,74 @@ func applyLogMessage(cause string) string {
 	}
 }
 
+func applyLogMessageForPlan(resource *v1alpha1.PgBouncerAurora, plan planner.Output, cause string) string {
+	if cause == applyReasonDeploymentTemplateUpdated {
+		if enabled := readerServingEnabled(resource, plan); len(enabled) > 0 {
+			return "reader serving enabled: " + strings.Join(enabled, ",")
+		}
+	}
+	return applyLogMessage(cause)
+}
+
+func readerTrafficLogSets(plan planner.Output) ([]string, []string) {
+	traffic := trafficIntentSet(plan)
+	serving := make([]string, 0)
+	waiting := make([]string, 0)
+	if plan.ReaderServiceMode == planner.ReaderServiceModeFallbackAny {
+		for _, instance := range activePlanInstances(plan.Instances) {
+			if instance.Name == "" || !trafficEligibleForService(traffic[instance.Name]) {
+				continue
+			}
+			serving = append(serving, instance.Name)
+		}
+	} else {
+		for _, reader := range plan.Membership.Reader {
+			if trafficEligibleForService(traffic[reader]) {
+				serving = append(serving, reader)
+			}
+		}
+	}
+	for _, reader := range plan.Membership.Reader {
+		if !trafficEligibleForService(traffic[reader]) {
+			waiting = append(waiting, reader)
+		}
+	}
+	sort.Strings(serving)
+	sort.Strings(waiting)
+	return serving, waiting
+}
+
+func readerServingEnabled(resource *v1alpha1.PgBouncerAurora, plan planner.Output) []string {
+	if resource == nil {
+		return nil
+	}
+	previous := map[string]bool{}
+	for _, status := range resource.Status.Instances {
+		if status.Role == v1alpha1.RoleReader && status.Healthy && status.ReadyReplicas > 0 {
+			previous[status.InstanceName] = true
+		}
+	}
+	traffic := trafficIntentSet(plan)
+	enabled := make([]string, 0)
+	for _, instance := range activePlanInstances(plan.Instances) {
+		if instance.Role != v1alpha1.RoleReader || !trafficEligibleForService(traffic[instance.Name]) {
+			continue
+		}
+		if !previous[instance.Name] {
+			enabled = append(enabled, instance.Name)
+		}
+	}
+	sort.Strings(enabled)
+	return enabled
+}
+
 func trafficDetachFields(resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) []any {
 	detached := trafficDetachedInstancesAt(resource, plan, missingInstances, now)
+	for _, name := range plan.TrafficForceNone {
+		if strings.TrimSpace(name) != "" {
+			detached[name] = true
+		}
+	}
 	if len(detached) == 0 {
 		return nil
 	}
@@ -168,6 +253,10 @@ func trafficDetachFields(resource *v1alpha1.PgBouncerAurora, plan planner.Output
 		}
 		seen[name] = true
 		names = append(names, name)
+		if missing.Reason == v1alpha1.MissingInstanceReasonRDSDeleting {
+			details = append(details, fmt.Sprintf("%s:rds-deleting", name))
+			continue
+		}
 		elapsed := "unknown"
 		if missing.FirstMissingTime != nil && !now.Time.IsZero() {
 			elapsed = now.Sub(missing.FirstMissingTime.Time).String()
@@ -183,10 +272,63 @@ func trafficDetachFields(resource *v1alpha1.PgBouncerAurora, plan planner.Output
 	sort.Strings(names)
 	sort.Strings(details)
 	return []any{
-		"trafficDetached", strings.Join(names, ","),
-		"trafficDetachCause", trafficDetachCauseMissingThreshold,
-		"missingThreshold", strings.Join(details, ";"),
+		"trafficNone", strings.Join(names, ","),
+		"trafficNoneCause", trafficNoneCause(detached, missingInstances),
+		"trafficNoneDetail", strings.Join(details, ";"),
 	}
+}
+
+func trafficNoneReaders(readers []string, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus) []string {
+	if len(readers) == 0 {
+		return nil
+	}
+	forceNone := stringSet(plan.TrafficForceNone)
+	missingByName := missingInstanceReasonSet(missingInstances)
+	out := make([]string, 0, len(readers))
+	for _, reader := range readers {
+		if !forceNone[reader] && missingByName[reader] != v1alpha1.MissingInstanceReasonRDSDeleting {
+			continue
+		}
+		out = append(out, reader)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func trafficNoneCause(detached map[string]bool, missingInstances []v1alpha1.MissingInstanceStatus) string {
+	reasons := map[string]bool{}
+	for _, missing := range missingInstances {
+		if !detached[missing.InstanceName] {
+			continue
+		}
+		if missing.Reason == v1alpha1.MissingInstanceReasonRDSDeleting {
+			reasons["rds-deleting"] = true
+		}
+	}
+	if len(reasons) == 0 {
+		return trafficDetachCauseMissingThreshold
+	}
+	if len(reasons) == 1 && reasons["rds-deleting"] {
+		return "rds-deleting"
+	}
+	reasons[trafficDetachCauseMissingThreshold] = true
+	out := make([]string, 0, len(reasons))
+	for reason := range reasons {
+		out = append(out, reason)
+	}
+	sort.Strings(out)
+	return strings.Join(out, ",")
+}
+
+func missingInstanceReasonSet(missingInstances []v1alpha1.MissingInstanceStatus) map[string]string {
+	out := map[string]string{}
+	for _, missing := range missingInstances {
+		if missing.InstanceName == "" || missing.Reason == "" {
+			continue
+		}
+		out[missing.InstanceName] = missing.Reason
+	}
+	return out
 }
 
 func memberTransition(before, after string) string {
@@ -300,7 +442,9 @@ func topologyChangeSummary(status v1alpha1.InstanceTopologyStatus, instance doma
 }
 
 type healthLogDiff struct {
-	Changed []string
+	HealthyChanged []string
+	ReadyChanged   []string
+	FailureChanged []string
 }
 
 func logMonitorHealthEvents(log logr.Logger, rawHealthy int, rawUnhealthy int, plans []domain.InstancePlan, diff healthLogDiff) {
@@ -316,8 +460,22 @@ func logMonitorHealthEvents(log logr.Logger, rawHealthy int, rawUnhealthy int, p
 			"instances", effectiveInstances,
 		)
 	}
-	if len(diff.Changed) > 0 {
-		log.Info("backend health changed: "+strings.Join(diff.Changed, "; "),
+	for _, changed := range diff.HealthyChanged {
+		log.Info("backend healthy: "+changed,
+			"healthy", effectiveHealthy,
+			"unhealthy", effectiveUnhealthy,
+			"instances", effectiveInstances,
+		)
+	}
+	for _, changed := range diff.ReadyChanged {
+		log.V(1).Info("backend readiness changed: "+changed,
+			"healthy", effectiveHealthy,
+			"unhealthy", effectiveUnhealthy,
+			"instances", effectiveInstances,
+		)
+	}
+	for _, changed := range diff.FailureChanged {
+		log.V(1).Info("backend probe detail changed: "+changed,
 			"healthy", effectiveHealthy,
 			"unhealthy", effectiveUnhealthy,
 			"instances", effectiveInstances,
@@ -350,26 +508,37 @@ func healthDiffForLog(statuses []v1alpha1.InstanceStatus, plans []domain.Instanc
 		if !ok {
 			continue
 		}
-		if changed := healthChangeSummary(status, plan); changed != "" {
-			diff.Changed = append(diff.Changed, fmt.Sprintf("%s:%s", name, changed))
+		healthyChanged, readyChanged, failureChanged := healthChangeSummary(status, plan)
+		if healthyChanged != "" {
+			diff.HealthyChanged = append(diff.HealthyChanged, fmt.Sprintf("%s:%s", name, healthyChanged))
+		}
+		if readyChanged != "" {
+			diff.ReadyChanged = append(diff.ReadyChanged, fmt.Sprintf("%s:%s", name, readyChanged))
+		}
+		if failureChanged != "" {
+			diff.FailureChanged = append(diff.FailureChanged, fmt.Sprintf("%s:%s", name, failureChanged))
 		}
 	}
-	sort.Strings(diff.Changed)
+	sort.Strings(diff.HealthyChanged)
+	sort.Strings(diff.ReadyChanged)
+	sort.Strings(diff.FailureChanged)
 	return diff
 }
 
-func healthChangeSummary(status v1alpha1.InstanceStatus, plan domain.InstancePlan) string {
-	changes := make([]string, 0, 4)
+func healthChangeSummary(status v1alpha1.InstanceStatus, plan domain.InstancePlan) (string, string, string) {
+	healthChanges := make([]string, 0, 1)
+	readyChanges := make([]string, 0, 1)
+	failureChanges := make([]string, 0, 1)
 	if status.Healthy != plan.Healthy {
-		changes = append(changes, fmt.Sprintf("healthy=%t->%t", status.Healthy, plan.Healthy))
+		healthChanges = append(healthChanges, fmt.Sprintf("healthy=%t->%t", status.Healthy, plan.Healthy))
 	}
 	if status.ReadyReplicas != plan.ReadyReplicas || status.DesiredReplicas != plan.Replicas {
-		changes = append(changes, fmt.Sprintf("ready=%d/%d->%d/%d", status.ReadyReplicas, status.DesiredReplicas, plan.ReadyReplicas, plan.Replicas))
+		readyChanges = append(readyChanges, fmt.Sprintf("ready=%d/%d->%d/%d", status.ReadyReplicas, status.DesiredReplicas, plan.ReadyReplicas, plan.Replicas))
 	}
 	if status.FailureKind != plan.FailureKind {
-		changes = append(changes, fmt.Sprintf("failureKind=%s->%s", noneIfEmpty(status.FailureKind), noneIfEmpty(plan.FailureKind)))
+		failureChanges = append(failureChanges, fmt.Sprintf("failureKind=%s->%s", noneIfEmpty(status.FailureKind), noneIfEmpty(plan.FailureKind)))
 	}
-	return strings.Join(changes, ",")
+	return strings.Join(healthChanges, ","), strings.Join(readyChanges, ","), strings.Join(failureChanges, ",")
 }
 
 // noneIfEmpty renders an empty transition side as "none" so a log never shows a

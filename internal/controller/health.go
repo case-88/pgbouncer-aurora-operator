@@ -9,6 +9,7 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/planner"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 )
 
@@ -86,7 +87,7 @@ func (r *PgBouncerAuroraReconciler) healthFor(
 		shouldRunMonitor = readinessChanged
 	}
 	if shouldRunMonitor {
-		health, err := r.Monitor.Check(ctx, resource, activeDiscoveryInstances(resource, discovery.Instances))
+		health, err := r.Monitor.Check(ctx, resource, monitorDiscoveryInstances(resource, discovery, now))
 		if err != nil {
 			// A probe error must not detach traffic: fall back to cached health and
 			// surface the error string so status/logs record it and self-heal next tick.
@@ -95,6 +96,35 @@ func (r *PgBouncerAuroraReconciler) healthFor(
 		return health, true, false, "", nil
 	}
 	return healthFromStatus(resource.Status.Instances), false, true, "", nil
+}
+
+func monitorDiscoveryInstances(resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, now metav1.Time) []domain.InstanceObservation {
+	instances := enabledDiscoveryInstances(resource, discovery.Instances)
+	if resource == nil || !discovery.Trusted || len(instances) == 0 {
+		return instances
+	}
+	prePlan := planner.Plan(planner.Input{
+		Resource:         resource,
+		DiscoveryTrusted: discovery.Trusted,
+		Discovered:       instances,
+		CachedHealth:     true,
+		MissingInstances: cloneMissingInstances(resource.Status.MissingInstances),
+		RDSMetadataFresh: discovery.RDSMetadataFresh,
+		RDSMetadata:      discovery.RDSMetadata,
+		Now:              now,
+	})
+	suppressed := stringSet(prePlan.TrafficForceNone)
+	if len(suppressed) == 0 {
+		return instances
+	}
+	out := make([]domain.InstanceObservation, 0, len(instances))
+	for _, instance := range instances {
+		if suppressed[instance.Name] {
+			continue
+		}
+		out = append(out, instance)
+	}
+	return out
 }
 
 func (r *PgBouncerAuroraReconciler) podReadinessChanged(ctx context.Context, resource *v1alpha1.PgBouncerAurora) (bool, error) {

@@ -21,10 +21,19 @@ import (
 )
 
 func (r *PgBouncerAuroraReconciler) applyDesired(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output) error {
+	if shouldApplyRoleServicesBeforeWorkloads(plan) {
+		if err := r.applyReaderRoleService(ctx, resource, plan); err != nil {
+			return err
+		}
+	}
 	if err := r.applyDesiredWorkloads(ctx, resource, plan); err != nil {
 		return err
 	}
 	return r.applyRoleServices(ctx, resource, plan)
+}
+
+func shouldApplyRoleServicesBeforeWorkloads(plan planner.Output) bool {
+	return plan.ReaderServiceMode == planner.ReaderServiceModeFallbackAny
 }
 
 func (r *PgBouncerAuroraReconciler) applyDesiredWorkloads(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output) error {
@@ -62,14 +71,7 @@ func (r *PgBouncerAuroraReconciler) applyRoleServices(ctx context.Context, resou
 		readerFallbackAny = plans[0].ReaderServiceMode == planner.ReaderServiceModeFallbackAny
 	}
 	for _, role := range []v1alpha1.Role{v1alpha1.RoleWriter, v1alpha1.RoleReader} {
-		service := render.RoleService(resource, role, readerFallbackAny)
-		if service == nil {
-			continue
-		}
-		if err := r.setOwner(resource, service); err != nil {
-			return err
-		}
-		if err := r.applyObject(ctx, service); err != nil {
+		if err := r.applyRoleService(ctx, resource, role, readerFallbackAny); err != nil {
 			return err
 		}
 	}
@@ -77,6 +79,21 @@ func (r *PgBouncerAuroraReconciler) applyRoleServices(ctx context.Context, resou
 		return err
 	}
 	return nil
+}
+
+func (r *PgBouncerAuroraReconciler) applyReaderRoleService(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output) error {
+	return r.applyRoleService(ctx, resource, v1alpha1.RoleReader, plan.ReaderServiceMode == planner.ReaderServiceModeFallbackAny)
+}
+
+func (r *PgBouncerAuroraReconciler) applyRoleService(ctx context.Context, resource *v1alpha1.PgBouncerAurora, role v1alpha1.Role, readerFallbackAny bool) error {
+	service := render.RoleService(resource, role, readerFallbackAny)
+	if service == nil {
+		return nil
+	}
+	if err := r.setOwner(resource, service); err != nil {
+		return err
+	}
+	return r.applyObject(ctx, service)
 }
 
 func (r *PgBouncerAuroraReconciler) cleanupDisabledInstanceResources(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output) error {

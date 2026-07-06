@@ -96,6 +96,9 @@ func (r *PgBouncerAuroraReconciler) patchPodMembershipAdditions(
 		}
 		instanceName := current.Labels[render.LabelInstance]
 		intent := desiredPodMembershipIntent(current.Labels, instanceName, writer, reader, roles, traffic, detached)
+		if holdLiveTrafficPromotion(current.Labels, intent.Traffic) {
+			intent.Traffic = current.Labels[render.LabelTraffic]
+		}
 		if (!intent.Writer || current.Labels[render.LabelWriter] == "true") &&
 			(!intent.Reader || current.Labels[render.LabelReader] == "true") &&
 			(!intent.Any || current.Labels[render.LabelAny] == "true") &&
@@ -154,6 +157,9 @@ func (r *PgBouncerAuroraReconciler) patchPodMembershipExact(
 		}
 		instanceName := current.Labels[render.LabelInstance]
 		intent := desiredPodMembershipIntent(current.Labels, instanceName, writer, reader, roles, traffic, detached)
+		if holdLiveTrafficPromotion(current.Labels, intent.Traffic) {
+			intent.Traffic = current.Labels[render.LabelTraffic]
+		}
 		if membershipLabelsExact(current.Labels, intent) {
 			return nil
 		}
@@ -196,7 +202,7 @@ func desiredPodMembershipIntent(labels map[string]string, instanceName string, w
 	}
 	if instanceName != "" {
 		intent.Any = true
-		intent.Traffic = render.TrafficTrueValue
+		intent.Traffic = render.TrafficFalseValue
 	}
 	if value := traffic[instanceName]; value != "" {
 		intent.Traffic = value
@@ -233,6 +239,14 @@ func desiredPodMembershipIntent(labels map[string]string, instanceName string, w
 		}
 	}
 	return intent
+}
+
+func holdLiveTrafficPromotion(labels map[string]string, desired string) bool {
+	if desired != render.TrafficTrueValue {
+		return false
+	}
+	current := labels[render.LabelTraffic]
+	return current == render.TrafficFalseValue || current == render.TrafficNoneValue
 }
 
 func membershipLabelsExact(labels map[string]string, intent podMembershipIntent) bool {
@@ -277,17 +291,13 @@ func instanceRoleSet(instances []domain.InstancePlan) map[string]v1alpha1.Role {
 	return out
 }
 
-// trafficIntentSet resolves each active instance's traffic label. The planner's
-// force overrides win first (none > false > true), reflecting the rule that
-// traffic=none is a deliberate hold the monitor must never wake. Absent an
-// override, a Writer always serves traffic (it is not detached on monitor
-// failure), while a Reader only serves when it is both healthy and has a ready
-// replica - the failureThreshold/recoveryThreshold gate lives in the planner
-// and surfaces here as force-true/force-false.
+// trafficIntentSet resolves each active instance's traffic label. traffic=none is
+// a deliberate hold the monitor must never wake. Absent that, a Writer always
+// serves traffic (it is not detached on monitor failure), while a Reader only
+// serves when it is both healthy and has all desired Pods Ready.
 func trafficIntentSet(plan planner.Output) map[string]string {
 	out := make(map[string]string, len(plan.Instances))
 	forceTrue := stringSet(plan.TrafficForceTrue)
-	forceFalse := stringSet(plan.TrafficForceFalse)
 	forceNone := stringSet(plan.TrafficForceNone)
 	for _, instance := range activePlanInstances(plan.Instances) {
 		if instance.Name == "" {
@@ -299,10 +309,6 @@ func trafficIntentSet(plan planner.Output) map[string]string {
 			out[instance.Name] = render.TrafficNoneValue
 			continue
 		}
-		if forceFalse[instance.Name] {
-			out[instance.Name] = render.TrafficFalseValue
-			continue
-		}
 		switch instance.Role {
 		case v1alpha1.RoleWriter:
 			// Writer keeps traffic=true regardless of probe failures; a Writer is
@@ -311,16 +317,11 @@ func trafficIntentSet(plan planner.Output) map[string]string {
 		case v1alpha1.RoleReader:
 			// Reader serves only when actually healthy and Ready (or force-true after
 			// clearing recoveryThreshold); otherwise it is held out of traffic.
-			if forceTrue[instance.Name] || (instance.Healthy && instance.ReadyReplicas > 0) {
+			if forceTrue[instance.Name] || (instance.Healthy && instanceAllPodsReady(instance)) {
 				out[instance.Name] = render.TrafficTrueValue
 			} else {
 				out[instance.Name] = render.TrafficFalseValue
 			}
-		}
-	}
-	for name := range forceFalse {
-		if name != "" && out[name] == "" && !forceNone[name] {
-			out[name] = render.TrafficFalseValue
 		}
 	}
 	for name := range forceNone {
@@ -329,6 +330,10 @@ func trafficIntentSet(plan planner.Output) map[string]string {
 		}
 	}
 	return out
+}
+
+func instanceAllPodsReady(instance domain.InstancePlan) bool {
+	return instance.Replicas <= 0 || instance.ReadyReplicas >= instance.Replicas
 }
 
 func activePlanInstances(instances []domain.InstancePlan) []domain.InstancePlan {

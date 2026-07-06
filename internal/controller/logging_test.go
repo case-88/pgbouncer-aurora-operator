@@ -4,6 +4,9 @@ import (
 	"strings"
 	"testing"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/planner"
 )
@@ -57,6 +60,24 @@ func TestTopologyEventMessageReadsAsAnEvent(t *testing.T) {
 	if msg != "failover: writer pg-poc-0 -> pg-poc-1" {
 		t.Fatalf("failover message mismatch: %q", msg)
 	}
+	msg = topologyEventMessage(topologyEventLog{Event: "reader_added", AddedReaders: []string{"pg-poc-2"}})
+	if msg != "readers registered: pg-poc-2" {
+		t.Fatalf("reader add message mismatch: %q", msg)
+	}
+}
+
+func TestTopologyEventMessageReportsRDSDeletingTrafficDisable(t *testing.T) {
+	report := topologyEventLog{Event: "reader_removed", RemovedReaders: []string{"pg-poc-2"}}
+	plan := planner.Output{TrafficForceNone: []string{"pg-poc-2"}}
+	missing := []v1alpha1.MissingInstanceStatus{{
+		InstanceName: "pg-poc-2",
+		Reason:       v1alpha1.MissingInstanceReasonRDSDeleting,
+	}}
+
+	got := topologyEventMessageForPlan(report, plan, missing)
+	if got != "reader traffic disabled: pg-poc-2" {
+		t.Fatalf("rds deleting removal message = %q", got)
+	}
 }
 
 func TestApplyLogMessageUsesOperatorTerms(t *testing.T) {
@@ -85,8 +106,35 @@ func TestApplyLogMessageUsesOperatorTerms(t *testing.T) {
 	}
 }
 
+func TestTrafficDetachFieldsReportsRDSDeletingCause(t *testing.T) {
+	resource := &v1alpha1.PgBouncerAurora{}
+	plan := planner.Output{TrafficForceNone: []string{"pg-poc-2"}}
+	missing := []v1alpha1.MissingInstanceStatus{{
+		InstanceName: "pg-poc-2",
+		Reason:       v1alpha1.MissingInstanceReasonRDSDeleting,
+	}}
+
+	got := fieldsToMap(t, trafficDetachFields(resource, plan, missing, metav1.Now()))
+	if got["trafficNone"] != "pg-poc-2" || got["trafficNoneCause"] != "rds-deleting" || got["trafficNoneDetail"] != "pg-poc-2:rds-deleting" {
+		t.Fatalf("traffic none fields mismatch: %#v", got)
+	}
+}
+
 func TestApplyTargetFieldsShowsDesiredMembership(t *testing.T) {
 	got := fieldsToMap(t, applyTargetFields(planner.Output{
+		Instances: []domain.InstancePlan{{
+			InstanceObservation: domain.InstanceObservation{Name: "pg-poc-0", Role: domain.RoleWriter},
+			Healthy:             true,
+			ReadyReplicas:       1,
+		}, {
+			InstanceObservation: domain.InstanceObservation{Name: "pg-poc-1", Role: domain.RoleReader},
+			Healthy:             true,
+			ReadyReplicas:       1,
+		}, {
+			InstanceObservation: domain.InstanceObservation{Name: "pg-poc-2", Role: domain.RoleReader},
+			Healthy:             false,
+			ReadyReplicas:       2,
+		}},
 		Membership: domain.ServiceMembership{
 			Writer: []string{"pg-poc-0"},
 			Reader: []string{"pg-poc-2", "pg-poc-1"},
@@ -97,5 +145,55 @@ func TestApplyTargetFieldsShowsDesiredMembership(t *testing.T) {
 	}
 	if got["targetReaders"] != "pg-poc-1,pg-poc-2" {
 		t.Fatalf("target readers mismatch: %#v", got)
+	}
+	if got["servingReaders"] != "pg-poc-1" || got["waitingReaders"] != "pg-poc-2" {
+		t.Fatalf("reader traffic fields mismatch: %#v", got)
+	}
+}
+
+func TestHealthDiffForLogSeparatesHealthReadinessAndFailureChanges(t *testing.T) {
+	diff := healthDiffForLog([]v1alpha1.InstanceStatus{{
+		InstanceName:    "pg-poc-1",
+		Healthy:         false,
+		ReadyReplicas:   2,
+		DesiredReplicas: 2,
+		FailureKind:     "connect-failed",
+	}}, []domain.InstancePlan{{
+		InstanceObservation: domain.InstanceObservation{Name: "pg-poc-1"},
+		Healthy:             true,
+		ReadyReplicas:       3,
+		Replicas:            2,
+		FailureKind:         "",
+	}})
+	if len(diff.HealthyChanged) != 1 || diff.HealthyChanged[0] != "pg-poc-1:healthy=false->true" {
+		t.Fatalf("healthy diff mismatch: %#v", diff)
+	}
+	if len(diff.ReadyChanged) != 1 || diff.ReadyChanged[0] != "pg-poc-1:ready=2/2->3/2" {
+		t.Fatalf("ready diff mismatch: %#v", diff)
+	}
+	if len(diff.FailureChanged) != 1 || diff.FailureChanged[0] != "pg-poc-1:failureKind=connect-failed->none" {
+		t.Fatalf("failure diff mismatch: %#v", diff)
+	}
+}
+
+func TestApplyLogMessageReportsReaderServingEnabled(t *testing.T) {
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName:  "pg-poc-2",
+		Role:          v1alpha1.RoleReader,
+		Healthy:       false,
+		ReadyReplicas: 2,
+	}}
+	plan := planner.Output{
+		Instances: []domain.InstancePlan{{
+			InstanceObservation: domain.InstanceObservation{Name: "pg-poc-2", Role: domain.RoleReader},
+			Healthy:             true,
+			ReadyReplicas:       2,
+		}},
+		Membership: domain.ServiceMembership{Reader: []string{"pg-poc-2"}},
+	}
+	got := applyLogMessageForPlan(resource, plan, applyReasonDeploymentTemplateUpdated)
+	if got != "reader serving enabled: pg-poc-2" {
+		t.Fatalf("serving enabled message mismatch: %q", got)
 	}
 }

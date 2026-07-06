@@ -121,6 +121,36 @@ func TestPlanProjectsFailureKindFromMonitorAndCachedStatus(t *testing.T) {
 	}
 }
 
+func TestPlanRequiresAllPodsReadyForHealthyInstance(t *testing.T) {
+	replicas := int32(2)
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Spec.Monitor.FailureThreshold = 1
+	resource.Spec.PgBouncer.Replicas = &replicas
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		Discovered: []domain.InstanceObservation{{
+			Name: "db-1",
+			Role: domain.RoleReader,
+		}},
+		Health: map[string]domain.HealthStatus{
+			"db-1": {Healthy: true, Reason: "healthy", ReadyReplicas: 1},
+		},
+	})
+
+	if len(out.Instances) != 1 {
+		t.Fatalf("instance count mismatch: %#v", out.Instances)
+	}
+	instance := out.Instances[0]
+	if instance.RawHealthy != true || instance.Healthy != false {
+		t.Fatalf("probe-only success must wait for all pods ready: %#v", instance)
+	}
+	if instance.FailureKind != domain.FailureKindPodNotReady {
+		t.Fatalf("failure kind = %q", instance.FailureKind)
+	}
+}
+
 func TestPlanReplicaOverride(t *testing.T) {
 	defaultReplicas := int32(1)
 	resource := &v1alpha1.PgBouncerAurora{}
@@ -575,7 +605,7 @@ func TestPlanCachedHealthCarriesFallbackWhenReaderIsNotReady(t *testing.T) {
 	expectReaderFallbackMode(t, out)
 }
 
-func TestPlanCachedHealthCarriesFallbackWhenReaderIsPreserved(t *testing.T) {
+func TestPlanCachedHealthClearsFallbackWhenReaderIsPreserved(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Status.LastAppliedMembership.Reader = []string{"db-new", "db-old"}
 	resource.Status.ServiceSummary.Reader.FallbackFromWriter = true
@@ -607,7 +637,7 @@ func TestPlanCachedHealthCarriesFallbackWhenReaderIsPreserved(t *testing.T) {
 	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
 		t.Fatalf("cached health should keep reader role membership while reader is preserved: %#v", out.Membership.Reader)
 	}
-	expectReaderFallbackMode(t, out)
+	expectReaderNormalMode(t, out)
 }
 
 func TestPlanCachedHealthClearsFallbackWhenReaderIsHealthyAndReady(t *testing.T) {
@@ -640,6 +670,40 @@ func TestPlanCachedHealthClearsFallbackWhenReaderIsHealthyAndReady(t *testing.T)
 		t.Fatalf("cached health should clear carried writer fallback when reader is healthy and ready: %#v", out.Membership.Reader)
 	}
 	expectReaderNormalMode(t, out)
+}
+
+func TestPlanFailoverWindowPinsActiveReaderFallback(t *testing.T) {
+	now := metav1.Now()
+	expiresAt := metav1.NewTime(now.Add(30 * time.Second))
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Status.LastAppliedMembership.Writer = []string{"db-new"}
+	resource.Status.LastAppliedMembership.Reader = []string{"db-new", "db-old"}
+	resource.Status.ServiceSummary.Reader.FallbackFromWriter = true
+	resource.Status.FailoverWindow = v1alpha1.FailoverWindowStatus{
+		OldWriter: "db-old",
+		NewWriter: "db-new",
+		StartedAt: &now,
+		ExpiresAt: &expiresAt,
+	}
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-new", Role: domain.RoleWriter},
+			{Name: "db-old", Role: domain.RoleReader},
+		},
+		Health: map[string]domain.HealthStatus{
+			"db-new": {Healthy: true, ReadyReplicas: 1, Reason: "healthy"},
+			"db-old": {Healthy: true, ReadyReplicas: 1, Reason: "healthy"},
+		},
+		Now: now,
+	})
+
+	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
+		t.Fatalf("healthy reader should be the declared reader membership: %#v", out.Membership.Reader)
+	}
+	expectReaderFallbackMode(t, out)
 }
 
 func TestPlanCachedHealthKeepsFallbackWhenReaderTrafficIsFalse(t *testing.T) {
@@ -681,10 +745,34 @@ func TestPlanCachedHealthKeepsFallbackWhenReaderTrafficIsFalse(t *testing.T) {
 	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
 		t.Fatalf("traffic-suppressed reader should keep declared reader membership: %#v", out.Membership.Reader)
 	}
-	if !sameMembers(out.TrafficForceFalse, []string{"db-old"}) {
-		t.Fatalf("reappeared reader should start with traffic=false while identity is pending: %#v", out.TrafficForceFalse)
-	}
 	expectReaderFallbackMode(t, out)
+	reader := instancePlanByName(out.Instances, "db-old")
+	if reader == nil || reader.Healthy {
+		t.Fatalf("reappeared reader should wait for fresh DBI metadata before serving traffic: %#v", reader)
+	}
+}
+
+func TestPlanKeepsWriterTrafficOnMonitorFailure(t *testing.T) {
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Spec.Monitor.FailureThreshold = 1
+
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		Discovered: []domain.InstanceObservation{
+			{Name: "db-writer", Role: domain.RoleWriter},
+		},
+		Health: map[string]domain.HealthStatus{
+			"db-writer": {Healthy: false, ReadyReplicas: 1, Reason: "connect failed"},
+		},
+	})
+
+	if !sameMembers(out.Membership.Writer, []string{"db-writer"}) {
+		t.Fatalf("writer must stay in writer membership despite monitor failure: %#v", out.Membership.Writer)
+	}
+	if len(out.TrafficForceNone) != 0 {
+		t.Fatalf("writer must not be traffic=none on monitor failure: %#v", out.TrafficForceNone)
+	}
 }
 
 func TestPlanCachedHealthDoesNotRecontaminateAfterFallbackClears(t *testing.T) {
@@ -823,7 +911,7 @@ func TestPlanCachedHealthDoesNotIntroduceFallbackForUnprobedReader(t *testing.T)
 	}
 }
 
-func TestPlanPreservesOldWriterReaderMembershipDuringWriterTransition(t *testing.T) {
+func TestPlanStagesOldWriterAsReaderWithTrafficFalseDuringTransition(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.FailureThreshold = 1
 	resource.Status.LastAppliedMembership.Writer = []string{"db-old"}
@@ -854,19 +942,16 @@ func TestPlanPreservesOldWriterReaderMembershipDuringWriterTransition(t *testing
 		t.Fatalf("new writer should enter writer membership independent of monitor health: %#v", out.Membership.Writer)
 	}
 	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
-		t.Fatalf("old writer should stay in reader membership during writer transition: %#v", out.Membership.Reader)
+		t.Fatalf("old writer should be staged as reader membership during writer transition: %#v", out.Membership.Reader)
 	}
 	expectReaderFallbackMode(t, out)
-	if !sameMembers(out.TrafficForceFalse, []string{"db-old"}) {
-		t.Fatalf("old writer reader transition should force traffic false until recovery: %#v", out.TrafficForceFalse)
-	}
 	oldReader := instancePlanByName(out.Instances, "db-old")
 	if oldReader == nil || oldReader.Healthy {
 		t.Fatalf("transition exception must not hide monitor unhealthy state: %#v", oldReader)
 	}
 }
 
-func TestPlanPreservesMissingOldWriterReaderMembershipDuringWriterTransition(t *testing.T) {
+func TestPlanStagesMissingOldWriterAsReaderWithTrafficFalseDuringTransition(t *testing.T) {
 	now := metav1.Now()
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Status.LastAppliedMembership.Writer = []string{"db-old"}
@@ -897,15 +982,12 @@ func TestPlanPreservesMissingOldWriterReaderMembershipDuringWriterTransition(t *
 		t.Fatalf("new writer should enter writer membership independent of monitor health: %#v", out.Membership.Writer)
 	}
 	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
-		t.Fatalf("missing old writer should stay in reader membership during writer transition: %#v", out.Membership.Reader)
+		t.Fatalf("missing old writer should be staged as reader membership during writer transition: %#v", out.Membership.Reader)
 	}
 	expectReaderFallbackMode(t, out)
-	if !sameMembers(out.TrafficForceFalse, []string{"db-old"}) {
-		t.Fatalf("missing old writer reader transition should force traffic false until recovery: %#v", out.TrafficForceFalse)
-	}
 }
 
-func TestPlanPreservesMissingOldWriterDuringFailoverWindowAfterDebounce(t *testing.T) {
+func TestPlanStagesMissingOldWriterAsTrafficFalseReaderDuringFailoverWindow(t *testing.T) {
 	now := metav1.Now()
 	expiresAt := metav1.NewTime(now.Add(30 * time.Second))
 	resource := &v1alpha1.PgBouncerAurora{}
@@ -937,15 +1019,12 @@ func TestPlanPreservesMissingOldWriterDuringFailoverWindowAfterDebounce(t *testi
 	})
 
 	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
-		t.Fatalf("failover window should preserve missing old writer and writer fallback: %#v", out.Membership.Reader)
+		t.Fatalf("failover window should stage missing old writer as reader membership: %#v", out.Membership.Reader)
 	}
 	expectReaderFallbackMode(t, out)
-	if !sameMembers(out.TrafficForceFalse, []string{"db-old"}) {
-		t.Fatalf("failover window old writer should force traffic false until recovery: %#v", out.TrafficForceFalse)
-	}
 }
 
-func TestPlanForcesActiveOldWriterTrafficFalseDuringFailoverWindowUntilRecovery(t *testing.T) {
+func TestPlanKeepsActiveOldWriterReaderTrafficFalseUntilRecovery(t *testing.T) {
 	now := metav1.Now()
 	expiresAt := metav1.NewTime(now.Add(30 * time.Second))
 	resource := &v1alpha1.PgBouncerAurora{}
@@ -976,15 +1055,16 @@ func TestPlanForcesActiveOldWriterTrafficFalseDuringFailoverWindowUntilRecovery(
 		t.Fatalf("new writer should stay in writer membership: %#v", out.Membership.Writer)
 	}
 	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
-		t.Fatalf("old writer and fallback writer should stay in reader membership during failover window: %#v", out.Membership.Reader)
+		t.Fatalf("old writer should be staged as reader membership during failover window: %#v", out.Membership.Reader)
 	}
 	expectReaderFallbackMode(t, out)
-	if !sameMembers(out.TrafficForceFalse, []string{"db-old"}) {
-		t.Fatalf("active old writer should force traffic false during failover window until recovery: %#v", out.TrafficForceFalse)
+	oldReader := instancePlanByName(out.Instances, "db-old")
+	if oldReader == nil || oldReader.Healthy {
+		t.Fatalf("active old writer must stay unhealthy until recovery: %#v", oldReader)
 	}
 }
 
-func TestPlanAllowsRecoveredOldWriterTrafficDuringFailoverWindow(t *testing.T) {
+func TestPlanAllowsRecoveredOldWriterReaderTrafficDuringFailoverWindow(t *testing.T) {
 	now := metav1.Now()
 	expiresAt := metav1.NewTime(now.Add(30 * time.Second))
 	resource := &v1alpha1.PgBouncerAurora{}
@@ -1012,12 +1092,9 @@ func TestPlanAllowsRecoveredOldWriterTrafficDuringFailoverWindow(t *testing.T) {
 	})
 
 	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
-		t.Fatalf("recovered old writer should replace writer fallback in reader membership: %#v", out.Membership.Reader)
+		t.Fatalf("recovered old writer should become the serving reader membership: %#v", out.Membership.Reader)
 	}
 	expectReaderNormalMode(t, out)
-	if len(out.TrafficForceFalse) != 0 {
-		t.Fatalf("recovered old writer should not force traffic false: %#v", out.TrafficForceFalse)
-	}
 }
 
 func TestPlanPreservesUnhealthyReaderMembershipAndAddsFallback(t *testing.T) {
@@ -1231,9 +1308,6 @@ func TestPlanKeepsReappearedReaderOutOfTrafficUntilFreshDbiMetadata(t *testing.T
 		t.Fatalf("reader role membership should remain declared: %#v", out.Membership.Reader)
 	}
 	expectReaderFallbackMode(t, out)
-	if !sameMembers(out.TrafficForceFalse, []string{"db-reader"}) {
-		t.Fatalf("reader traffic should wait for fresh DBI metadata: %#v", out.TrafficForceFalse)
-	}
 	reader := instancePlanByName(out.Instances, "db-reader")
 	if reader.Healthy {
 		t.Fatalf("pending identity reader must not be treated as healthy: %#v", reader)
@@ -1271,9 +1345,6 @@ func TestPlanStopsWaitingForReappearedReaderDbiMetadataAfterDecisionTimeout(t *t
 	if !sameMembers(out.Membership.Reader, []string{"db-reader"}) {
 		t.Fatalf("reader should fall back to normal discovery/monitor path after metadata wait timeout: %#v", out.Membership.Reader)
 	}
-	if len(out.TrafficForceFalse) != 0 {
-		t.Fatalf("metadata wait timeout should release DBI gate: %#v", out.TrafficForceFalse)
-	}
 }
 
 func TestPlanAllowsReappearedReaderTrafficAfterFreshDbiChange(t *testing.T) {
@@ -1302,9 +1373,6 @@ func TestPlanAllowsReappearedReaderTrafficAfterFreshDbiChange(t *testing.T) {
 
 	if !sameMembers(out.Membership.Reader, []string{"db-reader"}) {
 		t.Fatalf("reader role membership should remain declared: %#v", out.Membership.Reader)
-	}
-	if len(out.TrafficForceFalse) != 0 {
-		t.Fatalf("fresh DBI change should release reader traffic gate: %#v", out.TrafficForceFalse)
 	}
 }
 
@@ -1530,7 +1598,7 @@ func TestPlanWaitsForRecoveryThreshold(t *testing.T) {
 		Resource:         resource,
 		DiscoveryTrusted: true,
 		Discovered:       []domain.InstanceObservation{{Name: "db-1", Role: domain.RoleWriter}},
-		Health:           map[string]domain.HealthStatus{"db-1": {Healthy: true, Reason: "healthy"}},
+		Health:           map[string]domain.HealthStatus{"db-1": {Healthy: true, Reason: "healthy", ReadyReplicas: 1}},
 	})
 
 	if out.Instances[0].Healthy || out.Instances[0].ConsecutiveSuccesses != 1 {

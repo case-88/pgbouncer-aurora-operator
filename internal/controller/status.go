@@ -64,7 +64,7 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 		if discovery.Trusted && !discoveryRan && hashObject(fresh.Status.MissingInstances) != hashObject(missingInstances) {
 			fresh.Status.MissingInstances = missingInstances
 		}
-		fresh.Status.FailoverWindow = effectiveFailoverWindowStatus(fresh.Status.FailoverWindow, resource, discovery, plan, missingInstances, now)
+		fresh.Status.FailoverWindow = failoverWindowStatus(fresh.Status.FailoverWindow, resource, discovery, plan, now)
 		// A frozen plan means the health view is untrustworthy; keep the last
 		// projected instance status rather than overwriting it with frozen data.
 		if !plan.Frozen && ((monitorRan && !monitorStatusIsNewer) || len(fresh.Status.Instances) == 0) {
