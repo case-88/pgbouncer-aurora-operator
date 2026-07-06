@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.2.0 - 2026-07-07
+
+### Changed
+
+- Traffic routing rebuilt around explicit Pod labels: `member-writer`/`member-reader` membership plus a `traffic` label (`true`/`false`/`none`). Role Services select membership and `traffic="true"` together, and every Pod carries `member-any` for Reader fallback.
+- Reconcile pipeline refactored into observe → decide → apply layers: snapshot assembly, a pure planner with per-scenario decision files, and a controller apply layer that owns all Kubernetes writes.
+- Reader fallback to the Writer is now built-in and always on. When no healthy Reader exists, the Reader Service selector switches to `member-any` without a rollout.
+- `healthy` now means exactly that the monitor probe succeeded. PgBouncer Pod readiness is tracked as a separate signal, and a Reader serves traffic only when both hold.
+- Missing-instance debounce now requires both `removeAfterMissingCount` and the new `spec.topologyPolicy.removeAfterMissingSeconds` before an instance loses traffic.
+- Fresh RDS metadata reporting an instance as `deleting` skips the missing debounce and detaches traffic immediately. Completed RDS metadata refreshes also pull the next discovery forward instead of waiting for the periodic interval.
+- Operator logs overhauled into human-readable one-line messages: failover window open/close, health transitions, reader fallback start/end, topology changes, and deleting-instance detection.
+- CR status now reports the active failover window (`status.failoverWindow`) and per-instance monitor failure kind.
+- Status page lists EndpointSlices once per refresh and filters them per resource.
+
+### Removed
+
+- `spec.topologyPolicy.zoneAware` (zone-aware placement) has been removed.
+- `spec.topologyPolicy.readerEmptyFallback` has been removed; Reader fallback is always enabled.
+
+### Migration
+
+- Apply the v0.2.0 CRD before upgrading the operator.
+- Remove `spec.topologyPolicy.zoneAware` and `spec.topologyPolicy.readerEmptyFallback` from existing `PgBouncerAurora` manifests. Strict validation or GitOps pipelines can reject the removed fields.
+
 ## v0.1.1 - 2026-07-04
 
 ### Changed
