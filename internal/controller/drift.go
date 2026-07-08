@@ -105,7 +105,7 @@ func (r *PgBouncerAuroraReconciler) shouldApplyPlan(ctx context.Context, resourc
 func planDesiredStateChanged(resource *v1alpha1.PgBouncerAurora, plan topology.Output) bool {
 	return membershipChanged(resource.Status.LastAppliedMembership.Writer, plan.Membership.Writer) ||
 		membershipChanged(resource.Status.LastAppliedMembership.Reader, plan.Membership.Reader) ||
-		hashObject(instanceApplyShapeFromStatus(resource.Status.Instances)) != hashObject(instanceApplyShapeFromPlan(plan.Instances))
+		domain.HashObject(instanceApplyShapeFromStatus(resource.Status.Instances)) != domain.HashObject(instanceApplyShapeFromPlan(plan.Instances))
 }
 
 // cachedPlanNeedsApply scans the live managed objects (ConfigMaps, Deployments,

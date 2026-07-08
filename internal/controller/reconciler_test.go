@@ -1316,7 +1316,7 @@ func TestReconcileClearsReaderFallbackOnCachedHealthyReader(t *testing.T) {
 		{InstanceName: "db-new", Endpoint: "db-new.example", Port: 5432, Role: v1alpha1.RoleWriter, AvailabilityZone: "ap-northeast-2a"},
 		{InstanceName: "db-old", Endpoint: "db-old.example", Port: 5432, Role: v1alpha1.RoleReader, AvailabilityZone: "ap-northeast-2c"},
 	}
-	resource.Status.TopologyHash = hashObject(resource.Status.LastKnownTopology.Instances)
+	resource.Status.TopologyHash = domain.HashObject(resource.Status.LastKnownTopology.Instances)
 	resource.Status.LastAppliedMembership.Writer = []string{"db-new"}
 	resource.Status.LastAppliedMembership.Reader = []string{"db-new", "db-old"}
 	resource.Status.Instances = []v1alpha1.InstanceStatus{{
@@ -1403,7 +1403,7 @@ func TestScheduledReconcileAppliesConfirmedReaderFallback(t *testing.T) {
 		{InstanceName: "db-new", Endpoint: "db-new.example", Port: 5432, Role: v1alpha1.RoleWriter, AvailabilityZone: "ap-northeast-2a"},
 		{InstanceName: "db-old", Endpoint: "db-old.example", Port: 5432, Role: v1alpha1.RoleReader, AvailabilityZone: "ap-northeast-2c"},
 	}
-	resource.Status.TopologyHash = hashObject(resource.Status.LastKnownTopology.Instances)
+	resource.Status.TopologyHash = domain.HashObject(resource.Status.LastKnownTopology.Instances)
 	resource.Status.LastAppliedMembership.Writer = []string{"db-new"}
 	resource.Status.LastAppliedMembership.Reader = []string{"db-old"}
 	resource.Status.Instances = []v1alpha1.InstanceStatus{{
@@ -1627,7 +1627,7 @@ func detachTestResource(now metav1.Time) *v1alpha1.PgBouncerAurora {
 	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{
 		{InstanceName: "db-1", Endpoint: "db-1.example", Port: 5432, Role: v1alpha1.RoleWriter, AvailabilityZone: "ap-northeast-2a"},
 	}
-	resource.Status.TopologyHash = hashObject(resource.Status.LastKnownTopology.Instances)
+	resource.Status.TopologyHash = domain.HashObject(resource.Status.LastKnownTopology.Instances)
 	resource.Status.LastAppliedMembership.Writer = []string{"db-1"}
 	resource.Status.Instances = []v1alpha1.InstanceStatus{{
 		InstanceName:         "db-1",
@@ -1952,7 +1952,7 @@ func TestReconcileResumesFailoverWindowFromStatus(t *testing.T) {
 	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{
 		{InstanceName: "db-new", Endpoint: "db-new.example", Port: 5432, Role: v1alpha1.RoleWriter},
 	}
-	resource.Status.TopologyHash = hashObject(resource.Status.LastKnownTopology.Instances)
+	resource.Status.TopologyHash = domain.HashObject(resource.Status.LastKnownTopology.Instances)
 	resource.Status.LastAppliedMembership.Writer = []string{"db-new"}
 	resource.Status.LastAppliedMembership.Reader = []string{"db-new"}
 	resource.Status.Conditions = []metav1.Condition{{Type: "DiscoveryTrusted", Status: metav1.ConditionTrue}}
@@ -3447,7 +3447,7 @@ func TestReconcileUsesAPIReaderFreshStatusForScheduledPlan(t *testing.T) {
 		{InstanceName: "db-test", Endpoint: "db-test.example", Port: 5432, Role: v1alpha1.RoleReader, AvailabilityZone: "ap-northeast-2a"},
 		{InstanceName: "db-2", Endpoint: "db-2.example", Port: 5432, Role: v1alpha1.RoleWriter, AvailabilityZone: "ap-northeast-2c"},
 	}
-	stale.Status.TopologyHash = hashObject(stale.Status.LastKnownTopology.Instances)
+	stale.Status.TopologyHash = domain.HashObject(stale.Status.LastKnownTopology.Instances)
 	stale.Status.LastAppliedMembership.Writer = []string{"db-2"}
 	stale.Status.LastAppliedMembership.Reader = []string{"db-test"}
 	stale.Status.Instances = []v1alpha1.InstanceStatus{

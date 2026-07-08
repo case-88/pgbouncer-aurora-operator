@@ -8,6 +8,7 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
@@ -64,10 +65,10 @@ func (r *PgBouncerAuroraReconciler) observe(ctx context.Context, resource *v1alp
 		"ran", obs.discoveryRan,
 		"trusted", obs.discovery.Trusted,
 		"failed", obs.discoveryFailed,
-		"reason", truncateLogValue(obs.discovery.Reason),
+		"reason", logging.Truncate(obs.discovery.Reason),
 		"instances", len(obs.discovery.Instances),
-		"writer", countDiscoveredRole(obs.discovery.Instances, domain.RoleWriter),
-		"reader", countDiscoveredRole(obs.discovery.Instances, domain.RoleReader),
+		"writer", domain.CountDiscoveredRole(obs.discovery.Instances, domain.RoleWriter),
+		"reader", domain.CountDiscoveredRole(obs.discovery.Instances, domain.RoleReader),
 	)
 	// Log a discovery failure only on the transition into untrusted, not on every
 	// tick we stay untrusted, so a persistent outage does not spam Error lines.
@@ -78,8 +79,8 @@ func (r *PgBouncerAuroraReconciler) observe(ctx context.Context, resource *v1alp
 	// event log and an early RDS-metadata refresh (the Reader Add / Failover /
 	// Blue-Green cases where fresh AZ/DBI/ARN is worth fetching sooner).
 	if obs.discoveryRan && obs.discovery.Trusted && topologyChanged(obs.discovery.Instances, resource.Status.LastKnownTopology.Instances) {
-		writer := countDiscoveredRole(obs.discovery.Instances, domain.RoleWriter)
-		reader := countDiscoveredRole(obs.discovery.Instances, domain.RoleReader)
+		writer := domain.CountDiscoveredRole(obs.discovery.Instances, domain.RoleWriter)
+		reader := domain.CountDiscoveredRole(obs.discovery.Instances, domain.RoleReader)
 		log.Info(discoveryTopologyMessage(obs.discovery.Instances, resource.Status.LastKnownTopology.Instances, writer, reader),
 			"instances", len(obs.discovery.Instances),
 			"writer", writer,
@@ -105,7 +106,7 @@ func (r *PgBouncerAuroraReconciler) observe(ctx context.Context, resource *v1alp
 	log.V(1).Info("monitor evaluated",
 		"ran", obs.monitorRan,
 		"cached", obs.cachedHealth,
-		"reason", truncateLogValue(obs.monitorErr),
+		"reason", logging.Truncate(obs.monitorErr),
 		"probedHealthy", rawHealthy,
 		"probedUnhealthy", rawUnhealthy,
 		"instances", len(obs.health),
@@ -116,7 +117,7 @@ func (r *PgBouncerAuroraReconciler) observe(ctx context.Context, resource *v1alp
 			"probedHealthy", rawHealthy,
 			"probedUnhealthy", rawUnhealthy,
 			"instances", len(obs.health),
-			"reason", truncateLogValue(obs.monitorErr),
+			"reason", logging.Truncate(obs.monitorErr),
 		)
 	} else if rawUnhealthy > 0 && !obs.monitorRan {
 		log.V(1).Info("cached monitor status has unhealthy backends",

@@ -60,7 +60,7 @@ func FailoverWindowStatus(current v1alpha1.FailoverWindowStatus, resource *v1alp
 	if domain.BlueGreenWindowActive(resource, now) {
 		return current
 	}
-	oldWriter := singleString(resource.Status.LastAppliedMembership.Writer)
+	oldWriter := domain.SingleString(resource.Status.LastAppliedMembership.Writer)
 	if oldWriter == "" {
 		return current
 	}
@@ -140,7 +140,7 @@ func reconstructFailoverWindowFromMissingOldWriter(resource *v1alpha1.PgBouncerA
 	if resource == nil || now.Time.IsZero() {
 		return v1alpha1.FailoverWindowStatus{}
 	}
-	newWriter := singleString(plan.Membership.Writer)
+	newWriter := domain.SingleString(plan.Membership.Writer)
 	if newWriter == "" {
 		return v1alpha1.FailoverWindowStatus{}
 	}
@@ -212,7 +212,7 @@ func singleFreshRDSMetadataWriter(discovery domain.DiscoveryResult) string {
 // reason to detach writer traffic, so this only opens a failover window and does
 // not itself change membership.
 func appliedWriterRoleMismatchAtThreshold(resource *v1alpha1.PgBouncerAurora, plan Output) bool {
-	writer := singleString(resource.Status.LastAppliedMembership.Writer)
+	writer := domain.SingleString(resource.Status.LastAppliedMembership.Writer)
 	if writer == "" {
 		return false
 	}
@@ -467,12 +467,6 @@ func FailoverWindowOldWriter(resource *v1alpha1.PgBouncerAurora, instanceName st
 }
 
 // singleString returns the sole element of a one-element slice, else "".
-func singleString(values []string) string {
-	if len(values) == 1 {
-		return strings.TrimSpace(values[0])
-	}
-	return ""
-}
 
 // ── WRITER TARGET ───────────────────────────────────────────────────────────
 

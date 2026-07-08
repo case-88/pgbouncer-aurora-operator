@@ -47,7 +47,7 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 		if err := r.getFreshResource(ctx, key, fresh); err != nil {
 			return err
 		}
-		beforeStatus := hashObject(fresh.Status)
+		beforeStatus := domain.HashObject(fresh.Status)
 		previousConditions := fresh.Status.Conditions
 		fresh.Status.ObservedGeneration = resource.Generation
 		discoveryStatusIsNewer := fresh.Status.LastDiscoveryTime != nil && fresh.Status.LastDiscoveryTime.After(now.Time)
@@ -66,9 +66,9 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 		if discovery.Trusted && discoveryRan && !discoveryStatusIsNewer {
 			fresh.Status.LastKnownTopology.Instances = topologyStatus(discovery.Instances)
 			fresh.Status.MissingInstances = missingInstances
-			fresh.Status.TopologyHash = hashObject(fresh.Status.LastKnownTopology.Instances)
+			fresh.Status.TopologyHash = domain.HashObject(fresh.Status.LastKnownTopology.Instances)
 		}
-		if discovery.Trusted && !discoveryRan && hashObject(fresh.Status.MissingInstances) != hashObject(missingInstances) {
+		if discovery.Trusted && !discoveryRan && domain.HashObject(fresh.Status.MissingInstances) != domain.HashObject(missingInstances) {
 			fresh.Status.MissingInstances = missingInstances
 		}
 		fresh.Status.FailoverWindow = topology.FailoverWindowStatus(fresh.Status.FailoverWindow, resource, discovery, plan, now)
@@ -101,7 +101,7 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 				fresh.Status.LastAppliedMembership.Reader = domain.CloneStrings(plan.Membership.Reader)
 			}
 		}
-		fresh.Status.MembershipHash = hashObject(fresh.Status.LastAppliedMembership)
+		fresh.Status.MembershipHash = domain.HashObject(fresh.Status.LastAppliedMembership)
 		// The monitor job owns the MonitorSucceeded condition in
 		// schedule-driven mode. A reconcile that did not run the monitor must
 		// not overwrite a recorded failure with monitorErr=="" - carry the
@@ -115,7 +115,7 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 			}
 		}
 		fresh.Status.Conditions = conditionsFor(resource, previousConditions, discovery, plan, effectiveMonitorErr, now)
-		if beforeStatus == hashObject(fresh.Status) {
+		if beforeStatus == domain.HashObject(fresh.Status) {
 			return nil
 		}
 		updated = true

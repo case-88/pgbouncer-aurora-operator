@@ -10,6 +10,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/zapr"
@@ -23,6 +24,22 @@ const (
 	FormatPretty = "pretty"
 	FormatJSON   = "json"
 )
+
+// Truncate caps a string at 300 characters with an ellipsis, so a long reason
+// string does not blow out a single log field.
+func Truncate(value string) string {
+	const max = 300
+	if len(value) <= max {
+		return value
+	}
+	return value[:max] + "..."
+}
+
+// FormatSeconds renders a duration for logs as seconds with millisecond
+// precision, e.g. "1.105s", so every duration field reads the same.
+func FormatSeconds(d time.Duration) string {
+	return fmt.Sprintf("%.3fs", d.Seconds())
+}
 
 var bufferPool = buffer.NewPool()
 

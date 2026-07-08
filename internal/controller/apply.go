@@ -22,6 +22,7 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
@@ -203,7 +204,7 @@ func authFileMetadataHash(secret *corev1.Secret) string {
 	if secret == nil || secret.Name == "" {
 		return ""
 	}
-	return hashObject(authFileMetadataHashPayload{
+	return domain.HashObject(authFileMetadataHashPayload{
 		Namespace:       secret.Namespace,
 		Name:            secret.Name,
 		UID:             string(secret.UID),
@@ -467,7 +468,7 @@ func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1a
 	// One apply line. cause is the raw apply reason from shouldApplyPlan.
 	// The message states the operator-facing event; fields include the
 	// target membership so routine label/template syncs are still readable.
-	applyFields := []any{"duration", formatSeconds(time.Since(applyStarted))}
+	applyFields := []any{"duration", logging.FormatSeconds(time.Since(applyStarted))}
 	applyFields = append(applyFields, membershipTransitionFields(
 		resource.Status.LastAppliedMembership.Writer, plan.Membership.Writer,
 		resource.Status.LastAppliedMembership.Reader, plan.Membership.Reader)...)

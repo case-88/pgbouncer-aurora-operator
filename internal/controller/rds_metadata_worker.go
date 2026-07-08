@@ -14,6 +14,7 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
@@ -137,12 +138,12 @@ func requestRDSMetadataRefresh(requests chan<- RDSMetadataRefreshRequest, resour
 	select {
 	case <-request.Done:
 		log.V(1).Info("rds metadata urgent refresh completed within budget",
-			"cluster", clusterName, "waited", formatSeconds(time.Since(waitStarted)))
+			"cluster", clusterName, "waited", logging.FormatSeconds(time.Since(waitStarted)))
 	case <-timer.C:
 		// Stale metadata is never promoted to truth: blue/green handling
 		// proceeds on suspicion and the fresh result lands next pass.
 		log.V(1).Info("rds metadata urgent refresh wait budget exceeded; continuing",
-			"cluster", clusterName, "waited", formatSeconds(time.Since(waitStarted)))
+			"cluster", clusterName, "waited", logging.FormatSeconds(time.Since(waitStarted)))
 	}
 }
 
@@ -180,10 +181,10 @@ func requestRDSMetadataRefreshForBlueGreenSwitch(requests chan<- RDSMetadataRefr
 	select {
 	case <-request.Done:
 		log.V(1).Info("rds metadata hard refresh completed within budget",
-			"cluster", clusterName, "waited", formatSeconds(time.Since(waitStarted)))
+			"cluster", clusterName, "waited", logging.FormatSeconds(time.Since(waitStarted)))
 	case <-timer.C:
 		log.V(1).Info("rds metadata hard refresh wait budget exceeded; continuing",
-			"cluster", clusterName, "waited", formatSeconds(time.Since(waitStarted)))
+			"cluster", clusterName, "waited", logging.FormatSeconds(time.Since(waitStarted)))
 	}
 }
 
@@ -334,7 +335,7 @@ func (w *RDSMetadataWorker) refresh(ctx context.Context) {
 	w.Log.V(1).Info("rds metadata refresh completed",
 		"clusters", len(clusters),
 		"failures", failures,
-		"duration", formatSeconds(time.Since(startedAt)),
+		"duration", logging.FormatSeconds(time.Since(startedAt)),
 	)
 }
 
@@ -374,7 +375,7 @@ func (w *RDSMetadataWorker) refreshRequested(ctx context.Context, initial []RDSM
 	fields := []any{
 		"requests", len(requests),
 		"failures", failures,
-		"duration", formatSeconds(time.Since(startedAt)),
+		"duration", logging.FormatSeconds(time.Since(startedAt)),
 	}
 	if crNames := requestedCRNames(requests); crNames != "" {
 		fields = append([]any{"cr", crNames}, fields...)
@@ -382,7 +383,7 @@ func (w *RDSMetadataWorker) refreshRequested(ctx context.Context, initial []RDSM
 	if requestedAt := earliestRequestTime(requests); !requestedAt.IsZero() {
 		fields = append(fields,
 			"requestedAt", requestedAt.Format("2006-01-02T15:04:05.000Z07:00"),
-			"queueWait", formatSeconds(startedAt.Sub(requestedAt)),
+			"queueWait", logging.FormatSeconds(startedAt.Sub(requestedAt)),
 		)
 	}
 	if len(clusters) > 1 {

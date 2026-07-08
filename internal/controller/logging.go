@@ -10,12 +10,13 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
 
 func logReasonError(reason string) error {
-	reason = strings.TrimSpace(truncateLogValue(reason))
+	reason = strings.TrimSpace(logging.Truncate(reason))
 	if reason == "" {
 		reason = "unknown"
 	}
@@ -36,19 +37,19 @@ func logDiscoveryFailure(log logr.Logger, resource *v1alpha1.PgBouncerAurora, di
 		log.Error(logReasonError(discovery.Reason), "discovery degraded: topology frozen after repeated failures",
 			"failureCount", failureCount,
 			"threshold", threshold,
-			"reason", truncateLogValue(discovery.Reason),
+			"reason", logging.Truncate(discovery.Reason),
 		)
 	case discovery.Trusted:
 		log.V(1).Info("discovery hiccup; using cached topology",
 			"failureCount", failureCount,
 			"threshold", threshold,
-			"reason", truncateLogValue(discovery.Reason),
+			"reason", logging.Truncate(discovery.Reason),
 		)
 	default:
 		log.V(1).Info("discovery failed; awaiting threshold before freezing",
 			"failureCount", failureCount,
 			"threshold", threshold,
-			"reason", truncateLogValue(discovery.Reason),
+			"reason", logging.Truncate(discovery.Reason),
 		)
 	}
 }
@@ -147,8 +148,8 @@ func membershipTransitionFields(beforeWriter, afterWriter, beforeReader, afterRe
 	if before, after := formatMemberList(beforeWriter), formatMemberList(afterWriter); before != after {
 		fields = append(fields, "writer", memberTransition(before, after))
 	}
-	readersAdded := formatMemberList(stringSetDiff(afterReader, beforeReader))
-	readersRemoved := formatMemberList(stringSetDiff(beforeReader, afterReader))
+	readersAdded := formatMemberList(domain.StringSetDiff(afterReader, beforeReader))
+	readersRemoved := formatMemberList(domain.StringSetDiff(beforeReader, afterReader))
 	if readersAdded != "" {
 		fields = append(fields, "readersAdded", readersAdded)
 	}
@@ -590,7 +591,7 @@ func logHealthTransitions(log logr.Logger, plans []domain.InstancePlan, diff hea
 				kind = " " + kind
 			}
 			log.Info(fmt.Sprintf("backend unhealthy: %s%s (%d/%d healthy)", transition.Name, kind, effectiveHealthy, effectiveInstances),
-				"reason", truncateLogValue(transition.Reason),
+				"reason", logging.Truncate(transition.Reason),
 			)
 		}
 	}

@@ -18,6 +18,7 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
@@ -315,8 +316,8 @@ func (s *Scheduler) runDiscoveryJob(ctx context.Context, key types.NamespacedNam
 		logDiscoveryFailure(log, resource, discovery, discoveryFailed)
 	}
 	if discovery.Trusted && topologyChanged(discovery.Instances, resource.Status.LastKnownTopology.Instances) {
-		writer := countDiscoveredRole(discovery.Instances, domain.RoleWriter)
-		reader := countDiscoveredRole(discovery.Instances, domain.RoleReader)
+		writer := domain.CountDiscoveredRole(discovery.Instances, domain.RoleWriter)
+		reader := domain.CountDiscoveredRole(discovery.Instances, domain.RoleReader)
 		log.Info(discoveryTopologyMessage(discovery.Instances, resource.Status.LastKnownTopology.Instances, writer, reader),
 			"instances", len(discovery.Instances),
 			"writer", writer,
@@ -325,13 +326,13 @@ func (s *Scheduler) runDiscoveryJob(ctx context.Context, key types.NamespacedNam
 		requestRDSMetadataRefresh(s.RDSMetadataRequests, resource, discovery, resource.Status.LastKnownTopology.Instances, log)
 	}
 	log.V(1).Info("discovery completed",
-		"duration", formatSeconds(time.Since(startedAt)),
+		"duration", logging.FormatSeconds(time.Since(startedAt)),
 		"trusted", discovery.Trusted,
 		"failed", discoveryFailed,
-		"reason", truncateLogValue(discovery.Reason),
+		"reason", logging.Truncate(discovery.Reason),
 		"instances", len(discovery.Instances),
-		"writer", countDiscoveredRole(discovery.Instances, domain.RoleWriter),
-		"reader", countDiscoveredRole(discovery.Instances, domain.RoleReader),
+		"writer", domain.CountDiscoveredRole(discovery.Instances, domain.RoleWriter),
+		"reader", domain.CountDiscoveredRole(discovery.Instances, domain.RoleReader),
 	)
 	s.enqueueReconcile(ctx, key)
 }
@@ -399,7 +400,7 @@ func (s *Scheduler) runMonitorJob(ctx context.Context, key types.NamespacedName)
 			"probedHealthy", rawHealthy,
 			"probedUnhealthy", rawUnhealthy,
 			"instances", len(health),
-			"reason", truncateLogValue(monitorErr),
+			"reason", logging.Truncate(monitorErr),
 		)
 	}
 	if monitorErr == "" && rawUnhealthy > 0 {
@@ -410,8 +411,8 @@ func (s *Scheduler) runMonitorJob(ctx context.Context, key types.NamespacedName)
 		)
 	}
 	log.V(1).Info("monitor completed",
-		"duration", formatSeconds(time.Since(startedAt)),
-		"reason", truncateLogValue(monitorErr),
+		"duration", logging.FormatSeconds(time.Since(startedAt)),
+		"reason", logging.Truncate(monitorErr),
 		"probedHealthy", rawHealthy,
 		"probedUnhealthy", rawUnhealthy,
 		"healthy", effectiveHealthy,
@@ -440,11 +441,11 @@ func (s *Scheduler) mutateStatusWithRetry(ctx context.Context, key types.Namespa
 			}
 			return err
 		}
-		beforeStatus := hashObject(fresh.Status)
+		beforeStatus := domain.HashObject(fresh.Status)
 		if !mutate(fresh) {
 			return nil
 		}
-		if beforeStatus == hashObject(fresh.Status) {
+		if beforeStatus == domain.HashObject(fresh.Status) {
 			return nil
 		}
 		updated = true
@@ -469,7 +470,7 @@ func (s *Scheduler) updateDiscoveryStatus(ctx context.Context, resource *v1alpha
 		if discovery.Trusted {
 			fresh.Status.LastKnownTopology.Instances = topologyStatus(discovery.Instances)
 			fresh.Status.MissingInstances = missing
-			fresh.Status.TopologyHash = hashObject(fresh.Status.LastKnownTopology.Instances)
+			fresh.Status.TopologyHash = domain.HashObject(fresh.Status.LastKnownTopology.Instances)
 		}
 		fresh.Status.FailoverWindow = topology.FailoverWindowStatus(fresh.Status.FailoverWindow, fresh, discovery, topology.Output{}, now)
 		fresh.Status.Conditions = discoveryOnlyConditions(fresh.Status.Conditions, discovery, discoveryFailed, now)
@@ -480,7 +481,7 @@ func (s *Scheduler) updateDiscoveryStatus(ctx context.Context, resource *v1alpha
 
 func (s *Scheduler) updateMonitorStatus(ctx context.Context, log logr.Logger, resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, plan topology.Output, monitorErr string, now metav1.Time) error {
 	key := types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}
-	monitorTopologyHash := hashObject(topologyStatus(discovery.Instances))
+	monitorTopologyHash := domain.HashObject(topologyStatus(discovery.Instances))
 	var healthDiff healthLogDiff
 	var fallbackMessage string
 	updated, err := s.mutateStatusWithRetry(ctx, key, now, func(fresh *v1alpha1.PgBouncerAurora) bool {

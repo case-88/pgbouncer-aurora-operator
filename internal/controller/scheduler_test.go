@@ -149,11 +149,11 @@ func TestSchedulerMonitorStatusSkipsStaleTopologySnapshot(t *testing.T) {
 	oldTopology := []v1alpha1.InstanceTopologyStatus{{InstanceName: "db-old", Endpoint: "db-old.example", Port: 5432, Role: v1alpha1.RoleWriter}}
 	newTopology := []v1alpha1.InstanceTopologyStatus{{InstanceName: "db-new", Endpoint: "db-new.example", Port: 5432, Role: v1alpha1.RoleWriter}}
 	current.Status.LastKnownTopology.Instances = newTopology
-	current.Status.TopologyHash = hashObject(newTopology)
+	current.Status.TopologyHash = domain.HashObject(newTopology)
 	current.Status.Instances = []v1alpha1.InstanceStatus{{InstanceName: "db-new", Healthy: true}}
 	oldSnapshot := current.DeepCopy()
 	oldSnapshot.Status.LastKnownTopology.Instances = oldTopology
-	oldSnapshot.Status.TopologyHash = hashObject(oldTopology)
+	oldSnapshot.Status.TopologyHash = domain.HashObject(oldTopology)
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(current).Build()
 	scheduler := Scheduler{Client: c}
 	oldDiscovery := domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{Name: "db-old", Endpoint: "db-old.example", Port: 5432, Role: domain.RoleWriter}}}
@@ -245,7 +245,7 @@ func TestSchedulerMonitorStatusSkipsOlderJobSnapshot(t *testing.T) {
 	current := sampleResource()
 	current.Status.LastMonitorTime = &metav1.Time{Time: time.Now()}
 	current.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{{InstanceName: "db-1", Endpoint: "db-1.example", Port: 5432, Role: v1alpha1.RoleWriter}}
-	current.Status.TopologyHash = hashObject(current.Status.LastKnownTopology.Instances)
+	current.Status.TopologyHash = domain.HashObject(current.Status.LastKnownTopology.Instances)
 	current.Status.Instances = []v1alpha1.InstanceStatus{{InstanceName: "db-1", Healthy: true, Reason: "new"}}
 	oldSnapshot := current.DeepCopy()
 	oldDiscovery := domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleWriter}}}
@@ -276,7 +276,7 @@ func TestSchedulerMonitorStatusOpensFailoverWindowOnWriterRoleMismatch(t *testin
 		{InstanceName: "db-old", Endpoint: "db-old.example", Port: 5432, Role: v1alpha1.RoleWriter},
 		{InstanceName: "db-new", Endpoint: "db-new.example", Port: 5432, Role: v1alpha1.RoleReader},
 	}
-	resource.Status.TopologyHash = hashObject(resource.Status.LastKnownTopology.Instances)
+	resource.Status.TopologyHash = domain.HashObject(resource.Status.LastKnownTopology.Instances)
 	discovery := domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{
 		{Name: "db-old", Endpoint: "db-old.example", Port: 5432, Role: domain.RoleWriter},
 		{Name: "db-new", Endpoint: "db-new.example", Port: 5432, Role: domain.RoleReader},
@@ -312,7 +312,7 @@ func TestSchedulerDiscoveryStatusSkipsOlderJobSnapshot(t *testing.T) {
 	current := sampleResource()
 	current.Status.LastDiscoveryTime = &metav1.Time{Time: time.Now()}
 	current.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{{InstanceName: "db-new", Endpoint: "db-new.example", Port: 5432, Role: v1alpha1.RoleWriter}}
-	current.Status.TopologyHash = hashObject(current.Status.LastKnownTopology.Instances)
+	current.Status.TopologyHash = domain.HashObject(current.Status.LastKnownTopology.Instances)
 	oldDiscovery := domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{Name: "db-old", Endpoint: "db-old.example", Port: 5432, Role: domain.RoleWriter}}}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(current).Build()
 	scheduler := Scheduler{Client: c}

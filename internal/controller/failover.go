@@ -28,10 +28,10 @@ type topologyEventLog struct {
 // (failover / reader_added / reader_removed / reader_membership_changed) can be
 // logged instead of a raw label churn. A writer swap takes priority over reader diffs.
 func topologyEventReport(resource *v1alpha1.PgBouncerAurora, plan topology.Output) topologyEventLog {
-	previousWriter := singleString(resource.Status.LastAppliedMembership.Writer)
-	nextWriter := singleString(plan.Membership.Writer)
-	addedReaders := stringSetDiff(plan.Membership.Reader, resource.Status.LastAppliedMembership.Reader)
-	removedReaders := stringSetDiff(resource.Status.LastAppliedMembership.Reader, plan.Membership.Reader)
+	previousWriter := domain.SingleString(resource.Status.LastAppliedMembership.Writer)
+	nextWriter := domain.SingleString(plan.Membership.Writer)
+	addedReaders := domain.StringSetDiff(plan.Membership.Reader, resource.Status.LastAppliedMembership.Reader)
+	removedReaders := domain.StringSetDiff(resource.Status.LastAppliedMembership.Reader, plan.Membership.Reader)
 	report := topologyEventLog{
 		OldWriter:      previousWriter,
 		NewWriter:      nextWriter,

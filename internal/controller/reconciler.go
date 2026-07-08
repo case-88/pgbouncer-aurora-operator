@@ -26,6 +26,7 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/apply"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 )
@@ -231,7 +232,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		// scheduler stalls entirely.
 		result = ctrl.Result{RequeueAfter: scheduledModeSafetyRequeue(resource)}
 	}
-	log.V(1).Info("reconcile completed", "requeueAfter", result.RequeueAfter.String(), "duration", formatSeconds(time.Since(started)))
+	log.V(1).Info("reconcile completed", "requeueAfter", result.RequeueAfter.String(), "duration", logging.FormatSeconds(time.Since(started)))
 	return result, nil
 }
 
