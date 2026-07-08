@@ -14,6 +14,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/apply"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
@@ -275,7 +276,7 @@ func (r *PgBouncerAuroraReconciler) deploymentTemplateNeedsUpdate(ctx context.Co
 		deployment := &deployments.Items[i]
 		byName[deployment.Name] = deployment
 	}
-	authFileHash := r.authFileHash(ctx, resource)
+	authFileHash := apply.AuthFileHash(ctx, r.Client, resource)
 	traffic := trafficIntentSet(plan)
 	for _, instance := range activePlanInstances(plan.Instances) {
 		input := render.InstanceRenderInput{Owner: resource, Instance: instance, AuthFileHash: authFileHash, Traffic: traffic[instance.Name]}

@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/apply"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
@@ -468,8 +469,8 @@ func TestReconcileRollsDeploymentOnAuthFileSecretResourceVersionChange(t *testin
 	}
 	deployment := assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-1")
 	firstHash := deployment.Spec.Template.Annotations[render.AnnotationAuthFileHash]
-	if firstHash != authFileMetadataHash(secret) {
-		t.Fatalf("auth hash mismatch: got=%q want=%q", firstHash, authFileMetadataHash(secret))
+	if firstHash != apply.AuthFileMetadataHash(secret) {
+		t.Fatalf("auth hash mismatch: got=%q want=%q", firstHash, apply.AuthFileMetadataHash(secret))
 	}
 
 	secret.Data["userlist.txt"] = []byte(`"svc" "md5-new"`)
@@ -2650,8 +2651,8 @@ func TestApplyDesiredRollsDeploymentOnAuthFileSecretResourceVersionChange(t *tes
 	}
 	deployment := assertExists[*appsv1.Deployment](t, ctx, c, "sample-db-1")
 	firstHash := deployment.Spec.Template.Annotations[render.AnnotationAuthFileHash]
-	if firstHash == "" || firstHash != authFileMetadataHash(secret) {
-		t.Fatalf("auth file hash mismatch: got=%q want=%q", firstHash, authFileMetadataHash(secret))
+	if firstHash == "" || firstHash != apply.AuthFileMetadataHash(secret) {
+		t.Fatalf("auth file hash mismatch: got=%q want=%q", firstHash, apply.AuthFileMetadataHash(secret))
 	}
 
 	secret.Data["userlist.txt"] = []byte(`"svc" "md5-new"`)
@@ -4024,7 +4025,7 @@ func TestApplyObjectSkipsNoopUpdate(t *testing.T) {
 		Build()
 	reconciler := &PgBouncerAuroraReconciler{Client: client, Scheme: scheme}
 
-	if err := reconciler.applyObject(ctx, existing.DeepCopy()); err != nil {
+	if err := apply.Object(ctx, reconciler.Client, existing.DeepCopy()); err != nil {
 		t.Fatal(err)
 	}
 	if updateCount != 0 {
@@ -4033,7 +4034,7 @@ func TestApplyObjectSkipsNoopUpdate(t *testing.T) {
 
 	changed := existing.DeepCopy()
 	changed.Data["pgbouncer.ini"] = "changed"
-	if err := reconciler.applyObject(ctx, changed); err != nil {
+	if err := apply.Object(ctx, reconciler.Client, changed); err != nil {
 		t.Fatal(err)
 	}
 	if updateCount != 1 {
@@ -4070,7 +4071,7 @@ func TestApplyObjectRetriesConflict(t *testing.T) {
 	desired := existing.DeepCopy()
 	desired.Data["pgbouncer.ini"] = "new"
 
-	if err := reconciler.applyObject(ctx, desired); err != nil {
+	if err := apply.Object(ctx, reconciler.Client, desired); err != nil {
 		t.Fatalf("applyObject failed: %v", err)
 	}
 	if updateCount != 2 {
@@ -4120,7 +4121,7 @@ func TestApplyObjectRetriesCreateAlreadyExists(t *testing.T) {
 	desired := existing.DeepCopy()
 	desired.Data["pgbouncer.ini"] = "new"
 
-	if err := reconciler.applyObject(ctx, desired); err != nil {
+	if err := apply.Object(ctx, reconciler.Client, desired); err != nil {
 		t.Fatalf("applyObject failed: %v", err)
 	}
 	if createCount != 1 || updateCount != 1 {
@@ -4160,7 +4161,7 @@ func TestCopyDesiredPreservesServiceAllocatedFields(t *testing.T) {
 			Protocol: corev1.ProtocolTCP,
 		}},
 	}}
-	copyDesired(existing, desired)
+	apply.CopyDesired(existing, desired)
 	if existing.Spec.ClusterIP != "10.0.0.10" ||
 		len(existing.Spec.ClusterIPs) != 1 ||
 		len(existing.Spec.IPFamilies) != 1 ||
@@ -4193,7 +4194,7 @@ func TestCopyDesiredDropsNodePortFieldsWhenServiceBecomesClusterIP(t *testing.T)
 			Protocol: corev1.ProtocolTCP,
 		}},
 	}}
-	copyDesired(existing, desired)
+	apply.CopyDesired(existing, desired)
 	if existing.Spec.HealthCheckNodePort != 0 || existing.Spec.Ports[0].NodePort != 0 {
 		t.Fatalf("nodeport fields should be dropped for ClusterIP: %#v", existing.Spec)
 	}
