@@ -7,10 +7,48 @@ import (
 	"time"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+// DecideReaderBackend decides one reader deployment's desired backend: its
+// canonical instance endpoint normally, its green counterpart during a
+// confirmed blue/green switch. ApplyMode semantics mirror the writer's: a
+// coordinate change is the standard pause procedure (the blue side is dying),
+// the settle back to the canonical name inside the window is a plain reload,
+// and an unchanged host publishes nothing at all. This is the reader mirror of
+// the writer switch decision (Decide / DecideWriterHost) and lives here, in
+// topology, with it.
+func DecideReaderBackend(instance domain.InstancePlan, sw BlueGreenSwitch, tuning AgentTuning, windowActive bool, currentHost string) WriterTarget {
+	target := instance.Endpoint
+	targetPort := instance.Port
+	if sw.Confirmed {
+		if green, ok := sw.Targets[instance.Name]; ok && green != "" {
+			target = green
+			if p, ok := sw.TargetPorts[instance.Name]; ok && p > 0 {
+				targetPort = p
+			}
+		}
+	}
+	defaults := tuning.WithDefaults()
+	slot := WriterTarget{
+		Known:                   true,
+		Host:                    target,
+		Port:                    targetPort,
+		ApplyMode:               contract.ApplyModeReload,
+		KillPolicy:              contract.KillPolicyActive,
+		DrainMillis:             defaults.DrainMillis,
+		PausePhaseTimeoutMillis: defaults.PausePhaseTimeoutMillis,
+		TimeoutSeconds:          30,
+	}
+	if currentHost != "" && currentHost != target && !windowActive {
+		slot.ApplyMode = contract.ApplyModePauseKillReloadResume
+	}
+	return slot
+}
 
 // BlueGreenSwitchDesired confirms a blue/green switchover and produces the
 // bulk backend move: every deployment jumps to its green counterpart's

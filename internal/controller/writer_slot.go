@@ -304,49 +304,16 @@ func blueReadersAllProbedFailing(obs observation) bool {
 	return readers > 0
 }
 
-// readerBackendSlot decides one reader deployment's desired backend: its
-// canonical instance endpoint normally, its green counterpart during a
-// confirmed switch. Mode semantics mirror the writer's: a coordinate change
-// is the standard pause procedure (the blue side is dying), the settle back
-// to the canonical name inside the window is a plain reload, and an
-// unchanged host publishes nothing at all.
-func readerBackendSlot(instance domain.InstancePlan, slotCtx *fixedWriterContext, currentHost string) topology.WriterTarget {
-	target := instance.Endpoint
-	targetPort := instance.Port
-	if slotCtx.out.BlueGreen.Confirmed {
-		if green, ok := slotCtx.out.BlueGreen.Targets[instance.Name]; ok && green != "" {
-			target = green
-			if p, ok := slotCtx.out.BlueGreen.TargetPorts[instance.Name]; ok && p > 0 {
-				targetPort = p
-			}
-		}
-	}
-	tuning := slotCtx.tuning.WithDefaults()
-	slot := topology.WriterTarget{
-		Known:                   true,
-		Host:                    target,
-		Port:                    targetPort,
-		ApplyMode:               contract.ApplyModeReload,
-		KillPolicy:              contract.KillPolicyActive,
-		DrainMillis:             tuning.DrainMillis,
-		PausePhaseTimeoutMillis: tuning.PausePhaseTimeoutMillis,
-		TimeoutSeconds:          30,
-	}
-	if currentHost != "" && currentHost != target && !slotCtx.windowActive {
-		slot.ApplyMode = contract.ApplyModePauseKillReloadResume
-	}
-	return slot
-}
-
 // ensureReaderDesiredConfig publishes a reader's desired ConfigMap when its
-// backend coordinate or config content changed.
+// backend coordinate or config content changed. The backend target itself is
+// decided in topology (DecideReaderBackend); this only writes the result.
 func (r *PgBouncerAuroraReconciler) ensureReaderDesiredConfig(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instance domain.InstancePlan, slotCtx *fixedWriterContext, log logr.Logger) error {
 	name := render.InstanceResourceName(resource.Name, instance.Name)
 	current, err := r.FixedWriter.DesiredConfigMapFor(ctx, resource, name)
 	if err != nil {
 		return err
 	}
-	slot := readerBackendSlot(instance, slotCtx, apply.CurrentWriterBackendHost(current))
+	slot := topology.DecideReaderBackend(instance, slotCtx.out.BlueGreen, slotCtx.tuning, slotCtx.windowActive, apply.CurrentWriterBackendHost(current))
 	desired, changed, err := apply.BuildReaderDesiredConfigMap(resource, instance.Name, slot, slotCtx.control, current)
 	if err != nil {
 		return err
