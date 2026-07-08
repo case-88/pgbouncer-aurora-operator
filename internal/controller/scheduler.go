@@ -11,25 +11,22 @@ import (
 	"github.com/go-logr/logr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
 
+// Scheduler is a plain cron: it ticks, decides which CRs are due (or in a
+// failover fast lane), and enqueues a reconcile. It runs no discovery/monitor
+// work and writes no status — the reconcile pump owns all of that.
 type Scheduler struct {
 	Client              client.Client
 	APIReader           client.Reader
-	Discovery           observe.Discovery
-	Monitor             observe.Monitor
 	Events              chan<- event.GenericEvent
-	RDSMetadataRequests chan<- RDSMetadataRefreshRequest
 	Namespace           string
 	WatchName           string
 	Tick                time.Duration
@@ -37,8 +34,6 @@ type Scheduler struct {
 	Ownership           *OwnershipManager
 	MetadataCompletions *observe.RDSMetadataCompletions
 
-	inFlightMu              sync.Mutex
-	inFlight                map[string]struct{}
 	failoverWindowMu        sync.Mutex
 	failoverWindowKeys      map[types.NamespacedName]time.Time
 	claimIntervalWarningMu  sync.Mutex
@@ -54,7 +49,6 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	if s.Log.GetSink() == nil {
 		s.Log = ctrl.Log.WithName("scheduler")
 	}
-	s.inFlight = map[string]struct{}{}
 	s.Log.Info("scheduler started",
 		"namespace", s.Namespace,
 		"watchName", s.WatchName,
@@ -62,13 +56,13 @@ func (s *Scheduler) Start(ctx context.Context) error {
 		"failoverTick", observe.FailoverRefreshInterval.String(),
 	)
 	s.logManagedResources(ctx)
-	s.enqueueDueJobs(ctx)
+	s.enqueueDueReconciles(ctx)
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
-			s.enqueueDueJobs(ctx)
+			s.enqueueDueReconciles(ctx)
 		case <-failoverTicker.C:
 			s.enqueueFailoverWindow(ctx)
 		}
@@ -76,7 +70,7 @@ func (s *Scheduler) Start(ctx context.Context) error {
 }
 
 func (s *Scheduler) enqueueDue(ctx context.Context) {
-	s.enqueueDueJobs(ctx)
+	s.enqueueDueReconciles(ctx)
 }
 
 func (s *Scheduler) logManagedResources(ctx context.Context) {
@@ -116,7 +110,7 @@ func (s *Scheduler) logManagedResources(ctx context.Context) {
 	)
 }
 
-func (s *Scheduler) enqueueDueJobs(ctx context.Context) {
+func (s *Scheduler) enqueueDueReconciles(ctx context.Context) {
 	if s.Client == nil || strings.TrimSpace(s.Namespace) == "" {
 		return
 	}
@@ -138,11 +132,11 @@ func (s *Scheduler) enqueueDueJobs(ctx context.Context) {
 			continue
 		}
 		s.deactivateFailoverWindow(key)
-		if observe.DiscoveryMetadataDue(resource, s.MetadataCompletions, now) {
-			s.enqueueJob(ctx, "discovery", key, s.runDiscoveryJob)
-		}
-		if observe.MonitorDue(resource, now) && len(resource.Status.LastKnownTopology.Instances) > 0 {
-			s.enqueueJob(ctx, "monitor", key, s.runMonitorJob)
+		// One reconcile covers both discovery and monitor: the pump re-gates each
+		// internally (DiscoveryFor by DiscoveryMetadataDue, healthFor by MonitorDue).
+		if observe.DiscoveryMetadataDue(resource, s.MetadataCompletions, now) ||
+			(observe.MonitorDue(resource, now) && len(resource.Status.LastKnownTopology.Instances) > 0) {
+			s.enqueueReconcile(ctx, key)
 		}
 	}
 }
@@ -163,11 +157,11 @@ func (s *Scheduler) enqueueFailoverWindow(ctx context.Context) {
 			continue
 		}
 		s.warnIfClaimIntervalExceedsTTL(resource)
-		if observe.DiscoveryDue(resource, now) {
-			s.enqueueJob(ctx, "discovery", key, s.runDiscoveryJob)
-		}
-		if observe.MonitorDue(resource, now) && len(resource.Status.LastKnownTopology.Instances) > 0 {
-			s.enqueueJob(ctx, "monitor", key, s.runMonitorJob)
+		// Fast lane: sub-second reconciles while the window is open (the pump's own
+		// requeue floors far slower). One reconcile covers discovery and monitor.
+		if observe.DiscoveryDue(resource, now) ||
+			(observe.MonitorDue(resource, now) && len(resource.Status.LastKnownTopology.Instances) > 0) {
+			s.enqueueReconcile(ctx, key)
 		}
 	}
 }
@@ -235,33 +229,6 @@ func (s *Scheduler) failoverWindowSnapshot() []types.NamespacedName {
 	return keys
 }
 
-func (s *Scheduler) syncFailoverWindowKey(ctx context.Context, key types.NamespacedName) {
-	resource := &v1alpha1.PgBouncerAurora{}
-	if err := s.getResource(ctx, key, resource); err != nil {
-		s.deactivateFailoverWindow(key)
-		return
-	}
-	if domain.FailoverWindowActive(resource, metav1.Now()) {
-		s.activateFailoverWindow(key, resource.Status.FailoverWindow.ExpiresAt)
-		return
-	}
-	s.deactivateFailoverWindow(key)
-}
-
-func (s *Scheduler) enqueueJob(ctx context.Context, kind string, key types.NamespacedName, run func(context.Context, types.NamespacedName)) {
-	if !s.markInFlight(kind, key) {
-		return
-	}
-	ctrl.Log.WithName(kind).V(1).Info("scheduled", "namespace", key.Namespace, "cr", key.Name)
-	go func() {
-		defer s.clearInFlight(kind, key)
-		if ctx.Err() != nil {
-			return
-		}
-		run(ctx, key)
-	}()
-}
-
 func (s *Scheduler) enqueueReconcile(ctx context.Context, key types.NamespacedName) {
 	if s.Events == nil {
 		return
@@ -275,295 +242,11 @@ func (s *Scheduler) enqueueReconcile(ctx context.Context, key types.NamespacedNa
 	}
 }
 
-func (s *Scheduler) runDiscoveryJob(ctx context.Context, key types.NamespacedName) {
-	log := ctrl.Log.WithName("discovery").WithValues("namespace", key.Namespace, "cr", key.Name)
-	startedAt := time.Now()
-	if s.Discovery == nil {
-		log.Info("discovery skipped: provider not configured")
-		return
-	}
-	resource := &v1alpha1.PgBouncerAurora{}
-	if err := s.getResource(ctx, key, resource); err != nil {
-		if client.IgnoreNotFound(err) != nil {
-			log.Error(err, "discovery get failed")
-		}
-		return
-	}
-	if !schedulerMatchesWatchName(s.WatchName, resource.Name) || !observe.DiscoveryMetadataDue(resource, s.MetadataCompletions, metav1.Now()) {
-		return
-	}
-	now := metav1.Now()
-	claimed, err := s.claimOrSkip(ctx, resource, now, log)
-	if err != nil {
-		log.Error(err, "discovery claim check failed")
-		return
-	}
-	if !claimed {
-		return
-	}
-	discovery, _, discoveryFailed, err := s.observer().DiscoveryFor(logr.NewContext(ctx, log), resource, now)
-	if err != nil {
-		discovery = domain.DiscoveryResult{Trusted: false, Reason: fmt.Sprintf("discovery errored: %v", err)}
-		discoveryFailed = true
-	}
-	missing := topology.MissingInstancesFor(resource, discovery, true, now)
-	if err := s.updateDiscoveryStatus(ctx, resource, discovery, missing, discoveryFailed, now); err != nil {
-		log.Error(err, "discovery status update failed")
-		return
-	}
-	s.syncFailoverWindowKey(ctx, key)
-	if discoveryFailed {
-		logDiscoveryFailure(log, resource, discovery, discoveryFailed)
-	}
-	if discovery.Trusted && topologyChanged(discovery.Instances, resource.Status.LastKnownTopology.Instances) {
-		writer := domain.CountDiscoveredRole(discovery.Instances, domain.RoleWriter)
-		reader := domain.CountDiscoveredRole(discovery.Instances, domain.RoleReader)
-		log.Info(discoveryTopologyMessage(discovery.Instances, resource.Status.LastKnownTopology.Instances, writer, reader),
-			"instances", len(discovery.Instances),
-			"writer", writer,
-			"reader", reader,
-		)
-		requestRDSMetadataRefresh(s.RDSMetadataRequests, resource, discovery, resource.Status.LastKnownTopology.Instances, log)
-	}
-	log.V(1).Info("discovery completed",
-		"duration", logging.FormatSeconds(time.Since(startedAt)),
-		"trusted", discovery.Trusted,
-		"failed", discoveryFailed,
-		"reason", logging.Truncate(discovery.Reason),
-		"instances", len(discovery.Instances),
-		"writer", domain.CountDiscoveredRole(discovery.Instances, domain.RoleWriter),
-		"reader", domain.CountDiscoveredRole(discovery.Instances, domain.RoleReader),
-	)
-	s.enqueueReconcile(ctx, key)
-}
-
-func (s *Scheduler) runMonitorJob(ctx context.Context, key types.NamespacedName) {
-	log := ctrl.Log.WithName("monitor").WithValues("namespace", key.Namespace, "cr", key.Name)
-	startedAt := time.Now()
-	if s.Monitor == nil {
-		log.V(1).Info("monitor skipped: provider not configured")
-		return
-	}
-	resource := &v1alpha1.PgBouncerAurora{}
-	if err := s.getResource(ctx, key, resource); err != nil {
-		if client.IgnoreNotFound(err) != nil {
-			log.Error(err, "monitor get failed")
-		}
-		return
-	}
-	if !schedulerMatchesWatchName(s.WatchName, resource.Name) || !observe.MonitorDue(resource, metav1.Now()) {
-		return
-	}
-	discovery := observe.CachedDiscovery(resource)
-	if !discovery.Trusted {
-		return
-	}
-	now := metav1.Now()
-	claimed, err := s.claimOrSkip(ctx, resource, now, log)
-	if err != nil {
-		log.Error(err, "monitor claim check failed")
-		return
-	}
-	if !claimed {
-		return
-	}
-	health, err := s.Monitor.Check(ctx, resource, monitorDiscoveryInstances(resource, discovery, now))
-	monitorErr := ""
-	if err != nil {
-		health = observe.HealthFromStatus(resource.Status.Instances)
-		monitorErr = err.Error()
-	}
-	plan := topology.Plan(topology.Input{
-		Resource:         resource,
-		DiscoveryTrusted: discovery.Trusted,
-		Discovered:       discovery.Instances,
-		Health:           health,
-		CachedHealth:     err != nil,
-		MissingInstances: domain.CloneMissingInstances(resource.Status.MissingInstances),
-		RDSMetadataFresh: discovery.RDSMetadataFresh,
-		RDSMetadata:      discovery.RDSMetadata,
-		Now:              now,
-	})
-	if err := s.updateMonitorStatus(ctx, log, resource, discovery, plan, monitorErr, now); err != nil {
-		log.Error(err, "monitor status update failed")
-		return
-	}
-	s.syncFailoverWindowKey(ctx, key)
-	rawHealthy := observe.CountHealthy(health)
-	rawUnhealthy := observe.CountUnhealthy(health)
-	effectiveHealthy := observe.CountPlanHealthy(plan.Instances)
-	effectiveUnhealthy := observe.CountPlanUnhealthy(plan.Instances)
-	if monitorErr != "" {
-		// A probe failure falls back to cached health and self-heals on the
-		// next tick, so it is a trace, not an Error.
-		log.V(1).Info("monitor probe failed; using cached health",
-			"probedHealthy", rawHealthy,
-			"probedUnhealthy", rawUnhealthy,
-			"instances", len(health),
-			"reason", logging.Truncate(monitorErr),
-		)
-	}
-	if monitorErr == "" && rawUnhealthy > 0 {
-		log.V(1).Info("monitor probed unhealthy backends",
-			"probedHealthy", rawHealthy,
-			"probedUnhealthy", rawUnhealthy,
-			"instances", len(health),
-		)
-	}
-	log.V(1).Info("monitor completed",
-		"duration", logging.FormatSeconds(time.Since(startedAt)),
-		"reason", logging.Truncate(monitorErr),
-		"probedHealthy", rawHealthy,
-		"probedUnhealthy", rawUnhealthy,
-		"healthy", effectiveHealthy,
-		"unhealthy", effectiveUnhealthy,
-		"instances", len(health),
-	)
-	s.enqueueReconcile(ctx, key)
-}
-
-// mutateStatusWithRetry is the shared write skeleton for the scheduled jobs'
-// partial status projections: re-read fresh, verify claim ownership, apply the
-// caller's mutation (which returns false to skip, e.g. on a staleness guard),
-// and only issue the update when the status actually changed. Each job still
-// owns which slice of status it writes.
-func (s *Scheduler) mutateStatusWithRetry(ctx context.Context, key types.NamespacedName, now metav1.Time, mutate func(fresh *v1alpha1.PgBouncerAurora) bool) (bool, error) {
-	updated := false
-	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		updated = false
-		fresh := &v1alpha1.PgBouncerAurora{}
-		if err := s.getResource(ctx, key, fresh); err != nil {
-			return err
-		}
-		if err := s.ensureClaimOwner(ctx, fresh, now); err != nil {
-			if IsNotClaimOwner(err) {
-				return nil
-			}
-			return err
-		}
-		beforeStatus := domain.HashObject(fresh.Status)
-		if !mutate(fresh) {
-			return nil
-		}
-		if beforeStatus == domain.HashObject(fresh.Status) {
-			return nil
-		}
-		updated = true
-		return s.Client.Status().Update(ctx, fresh)
-	})
-	return updated, err
-}
-
-func (s *Scheduler) updateDiscoveryStatus(ctx context.Context, resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, missing []v1alpha1.MissingInstanceStatus, discoveryFailed bool, now metav1.Time) error {
-	key := types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}
-	_, err := s.mutateStatusWithRetry(ctx, key, now, func(fresh *v1alpha1.PgBouncerAurora) bool {
-		// A newer discovery pass already recorded its result; do not go backwards.
-		if fresh.Status.LastDiscoveryTime != nil && fresh.Status.LastDiscoveryTime.After(now.Time) {
-			return false
-		}
-		fresh.Status.LastDiscoveryTime = &now
-		if discoveryFailed {
-			fresh.Status.ConsecutiveDiscoveryFailures++
-		} else {
-			fresh.Status.ConsecutiveDiscoveryFailures = 0
-		}
-		if discovery.Trusted {
-			fresh.Status.LastKnownTopology.Instances = topologyStatus(discovery.Instances)
-			fresh.Status.MissingInstances = missing
-			fresh.Status.TopologyHash = domain.HashObject(fresh.Status.LastKnownTopology.Instances)
-		}
-		fresh.Status.FailoverWindow = topology.FailoverWindowStatus(fresh.Status.FailoverWindow, fresh, discovery, topology.Output{}, now)
-		fresh.Status.Conditions = discoveryOnlyConditions(fresh.Status.Conditions, discovery, discoveryFailed, now)
-		return true
-	})
-	return err
-}
-
-func (s *Scheduler) updateMonitorStatus(ctx context.Context, log logr.Logger, resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, plan topology.Output, monitorErr string, now metav1.Time) error {
-	key := types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}
-	monitorTopologyHash := domain.HashObject(topologyStatus(discovery.Instances))
-	var healthDiff healthLogDiff
-	var fallbackMessage string
-	updated, err := s.mutateStatusWithRetry(ctx, key, now, func(fresh *v1alpha1.PgBouncerAurora) bool {
-		// A newer monitor pass already recorded its result; do not go backwards.
-		if fresh.Status.LastMonitorTime != nil && fresh.Status.LastMonitorTime.After(now.Time) {
-			return false
-		}
-		// Health was probed against a different topology than the one recorded in
-		// status; discard it rather than mixing snapshots.
-		if fresh.Status.TopologyHash != "" && monitorTopologyHash != "" && fresh.Status.TopologyHash != monitorTopologyHash {
-			return false
-		}
-		// Diff against the status being replaced so the transition is logged by
-		// whichever write actually records it, exactly once.
-		healthDiff = healthDiffForLog(fresh.Status.Instances, plan.Instances)
-		fallbackBefore := fresh.Status.ServiceSummary.Reader.FallbackFromWriter
-		previousConditions := fresh.Status.Conditions
-		fresh.Status.LastMonitorTime = &now
-		fresh.Status.Instances = instanceStatus(plan.Instances)
-		fresh.Status.ServiceSummary = serviceSummaryStatus(fresh, plan)
-		fallbackMessage = fallbackTransitionMessage(fallbackBefore, fresh.Status.ServiceSummary.Reader.FallbackFromWriter, plan)
-		fresh.Status.FailoverWindow = topology.FailoverWindowStatus(fresh.Status.FailoverWindow, fresh, discovery, plan, now)
-		fresh.Status.Conditions = conditionsFor(fresh, previousConditions, discovery, plan, monitorErr, now)
-		return true
-	})
-	if err == nil && updated {
-		logHealthTransitions(log, plan.Instances, healthDiff)
-		if fallbackMessage != "" {
-			log.Info(fallbackMessage)
-		}
-	}
-	return err
-}
-
-// observer builds the observation facade over the scheduler's discovery
-// dependency, so the scheduled discovery job reuses the same freshness gate and
-// failure-threshold logic as the reconcile pump instead of reimplementing it.
-func (s *Scheduler) observer() *observe.Observer {
-	return &observe.Observer{
-		Client:              s.Client,
-		Discovery:           s.Discovery,
-		Monitor:             s.Monitor,
-		MetadataCompletions: s.MetadataCompletions,
-	}
-}
-
 func (s *Scheduler) getResource(ctx context.Context, key types.NamespacedName, resource *v1alpha1.PgBouncerAurora) error {
 	if s.APIReader != nil {
 		return s.APIReader.Get(ctx, key, resource)
 	}
 	return s.Client.Get(ctx, key, resource)
-}
-
-func (s *Scheduler) claimOrSkip(ctx context.Context, resource *v1alpha1.PgBouncerAurora, now metav1.Time, log logr.Logger) (bool, error) {
-	return claimOrSkipWithLog(ctx, s.Ownership, resource, now, log, "scheduled job skipped: resource claimed by another operator")
-}
-
-func (s *Scheduler) ensureClaimOwner(ctx context.Context, resource *v1alpha1.PgBouncerAurora, now metav1.Time) error {
-	if s.Ownership == nil || !s.Ownership.Enabled() {
-		return nil
-	}
-	return s.Ownership.EnsureOwner(ctx, resource, now)
-}
-
-func (s *Scheduler) markInFlight(kind string, key types.NamespacedName) bool {
-	s.inFlightMu.Lock()
-	defer s.inFlightMu.Unlock()
-	if s.inFlight == nil {
-		s.inFlight = map[string]struct{}{}
-	}
-	id := inFlightID(kind, key)
-	if _, ok := s.inFlight[id]; ok {
-		return false
-	}
-	s.inFlight[id] = struct{}{}
-	return true
-}
-
-func (s *Scheduler) clearInFlight(kind string, key types.NamespacedName) {
-	s.inFlightMu.Lock()
-	defer s.inFlightMu.Unlock()
-	delete(s.inFlight, inFlightID(kind, key))
 }
 
 func (s *Scheduler) warnIfClaimIntervalExceedsTTL(resource *v1alpha1.PgBouncerAurora) {
@@ -607,10 +290,6 @@ func (s *Scheduler) warnIfClaimIntervalExceedsTTL(resource *v1alpha1.PgBouncerAu
 	)
 }
 
-func inFlightID(kind string, key types.NamespacedName) string {
-	return kind + ":" + key.String()
-}
-
 func (s *Scheduler) tick() time.Duration {
 	if s.Tick > 0 {
 		return s.Tick
@@ -648,30 +327,4 @@ func matchesWatchNames(watchNames string, name string) bool {
 		}
 	}
 	return false
-}
-
-func discoveryOnlyConditions(previous []metav1.Condition, discovery domain.DiscoveryResult, discoveryFailed bool, now metav1.Time) []metav1.Condition {
-	status := metav1.ConditionFalse
-	reason := "DiscoveryUntrusted"
-	if discovery.Trusted {
-		status = metav1.ConditionTrue
-		reason = "DiscoveryTrusted"
-	}
-	if discoveryFailed && !discovery.Trusted {
-		reason = "DiscoveryFailed"
-	}
-	out := append([]metav1.Condition{}, previous...)
-	condition := conditionWithTransition(previous, "DiscoveryTrusted", status, reason, discovery.Reason, now)
-	replaced := false
-	for i := range out {
-		if out[i].Type == condition.Type {
-			out[i] = condition
-			replaced = true
-			break
-		}
-	}
-	if !replaced {
-		out = append(out, condition)
-	}
-	return out
 }

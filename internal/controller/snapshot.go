@@ -89,17 +89,16 @@ func (r *PgBouncerAuroraReconciler) observe(ctx context.Context, resource *v1alp
 		requestRDSMetadataRefresh(r.RDSMetadataRequests, resource, obs.discovery, resource.Status.LastKnownTopology.Instances, log)
 	}
 
+	// The reconcile pump is the single prober: it evaluates health every pass,
+	// self-gated by healthFor (monitor interval, topology change, or pod
+	// readiness shift) so unrelated wake-ups reuse cached health. The scheduler
+	// is a plain cron that only enqueues reconciles; it no longer probes.
 	obs.health = observe.HealthFromStatus(resource.Status.Instances)
 	obs.cachedHealth = true
-	// In schedule-driven mode a separate monitor job owns health probing and
-	// records it into status; the reconciler just consumes cached health here.
-	// Only in the non-scheduled mode does the reconcile run probes inline.
-	if r.ScheduleEvents == nil {
-		obs.health, obs.monitorRan, obs.cachedHealth, obs.monitorErr, err = r.healthFor(ctx, resource, obs.discovery, obs.discoveryRan, now)
-		if err != nil {
-			log.Error(err, "monitor errored")
-			return obs, err
-		}
+	obs.health, obs.monitorRan, obs.cachedHealth, obs.monitorErr, err = r.healthFor(ctx, resource, obs.discovery, obs.discoveryRan, now)
+	if err != nil {
+		log.Error(err, "monitor errored")
+		return obs, err
 	}
 	rawHealthy := observe.CountHealthy(obs.health)
 	rawUnhealthy := observe.CountUnhealthy(obs.health)

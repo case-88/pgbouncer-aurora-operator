@@ -225,10 +225,7 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 	if err := mgr.Add(&controller.Scheduler{
 		Client:              mgr.GetClient(),
 		APIReader:           kubernetesAPIReader,
-		Discovery:           reconciler.Discovery,
-		Monitor:             reconciler.Monitor,
 		Events:              scheduleEvents,
-		RDSMetadataRequests: rdsMetadataRequests,
 		MetadataCompletions: rdsMetadataCompletions,
 		Namespace:           opts.watchNamespace,
 		WatchName:           opts.watchTarget,
