@@ -22,7 +22,6 @@ import (
 	"sort"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
@@ -40,51 +39,11 @@ func Decide(snapshot Snapshot) Decision {
 		Writer:         DecideWriterHost(snapshot),
 		BlueGreen:      BlueGreenSwitchDesired(snapshot),
 	}
-
-	if out.BlueGreen.Confirmed {
-		if green, blue := blueGreenWriterTarget(snapshot, out); green != "" {
-			// The switch window is short and blue is already gone; jump the
-			// fixed writer straight to the green coordinate with the standard
-			// pause procedure — held paused, because clients released before
-			// the green writer opens read-write would only collect errors.
-			// The resume gate below releases it.
-			tuning := snapshot.AgentTuning.WithDefaults()
-			timeoutSeconds := out.Writer.TimeoutSeconds
-			if timeoutSeconds == 0 {
-				timeoutSeconds = 30
-			}
-			backendPort := out.Writer.Port
-			if p, ok := out.BlueGreen.TargetPorts[blue]; ok && p > 0 {
-				backendPort = p
-			}
-			out.Writer = WriterTarget{
-				Known:                   true,
-				Host:                    green,
-				Port:                    backendPort,
-				ApplyMode:               contract.ApplyModePauseKillReloadHold,
-				KillPolicy:              contract.KillPolicyActive,
-				DrainMillis:             tuning.DrainMillis,
-				PausePhaseTimeoutMillis: tuning.PausePhaseTimeoutMillis,
-				TimeoutSeconds:          timeoutSeconds,
-			}
-		}
-	}
-	// Resume gate: while a hold is published, nothing else may replace it.
-	// The observed green writer opening read-write releases the hold with a
-	// resume generation; until then the writer decision is "keep holding".
-	if snapshot.CurrentWriterApplyMode == contract.ApplyModePauseKillReloadHold {
-		if snapshot.BlueGreen.GreenWriterReadWrite {
-			out.Writer = WriterTarget{
-				Known:          true,
-				Host:           snapshot.CurrentWriterBackendHost,
-				ApplyMode:      contract.ApplyModeResume,
-				KillPolicy:     contract.KillPolicyNone,
-				TimeoutSeconds: 30,
-			}
-		} else {
-			out.Writer = WriterTarget{}
-		}
-	}
+	// A confirmed blue/green switch overrides the failover-decided writer backend,
+	// and the resume gate releases the hold once the green writer opens read-write.
+	// Both are the blue/green switch's business and live in bluegreen.go; Decide
+	// only merges by priority.
+	out.Writer = blueGreenWriterOverride(snapshot, out)
 	return out
 }
 

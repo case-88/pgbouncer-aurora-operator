@@ -58,8 +58,15 @@ func (r *PgBouncerAuroraReconciler) observe(ctx context.Context, resource *v1alp
 	var err error
 	obs.discovery, obs.discoveryRan, obs.discoveryFailed, err = r.observer().DiscoveryFor(ctx, resource, now)
 	if err != nil {
-		log.Error(err, "discovery errored")
-		return obs, err
+		// A discovery provider hard error (throttling, network, IAM) is folded into
+		// an untrusted, failed observation so the pass still records the failure in
+		// status (ConsecutiveDiscoveryFailures, DiscoveryTrusted=false) and freezes
+		// routing at the last known-good, instead of aborting before the status
+		// write. Aborting would leave status stale during the exact outage it should
+		// surface, and re-log an Error every tick. This mirrors the old scheduled
+		// discovery job; logDiscoveryFailure below throttles the line to transitions.
+		obs.discovery = domain.DiscoveryResult{Trusted: false, Reason: "discovery errored: " + err.Error()}
+		obs.discoveryRan, obs.discoveryFailed, err = true, true, nil
 	}
 	log.V(1).Info("discovery evaluated",
 		"ran", obs.discoveryRan,

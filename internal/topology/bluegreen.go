@@ -111,6 +111,57 @@ func confirmedSwitch(bg observe.BlueGreenObservation, reason string) BlueGreenSw
 	return BlueGreenSwitch{Confirmed: true, Reason: reason, Targets: targets, TargetPorts: targetPorts}
 }
 
+// blueGreenWriterOverride overlays the blue/green switch on the failover-decided
+// writer target. A confirmed switch jumps the fixed writer straight to the green
+// coordinate under a pause-kill-reload-HOLD: the switch window is short and blue
+// is already gone, and clients released before the green writer opens read-write
+// would only collect errors, so the writer is held paused. The resume gate then
+// turns that hold into a resume once the green writer is observed read-write
+// (until then the decision is "keep holding"). The whole switch-vs-failover
+// priority lives here so bluegreen.go owns the entire blue/green story.
+func blueGreenWriterOverride(snapshot Snapshot, out Decision) WriterTarget {
+	writer := out.Writer
+	if out.BlueGreen.Confirmed {
+		if green, blue := blueGreenWriterTarget(snapshot, out); green != "" {
+			tuning := snapshot.AgentTuning.WithDefaults()
+			timeoutSeconds := writer.TimeoutSeconds
+			if timeoutSeconds == 0 {
+				timeoutSeconds = 30
+			}
+			backendPort := writer.Port
+			if p, ok := out.BlueGreen.TargetPorts[blue]; ok && p > 0 {
+				backendPort = p
+			}
+			writer = WriterTarget{
+				Known:                   true,
+				Host:                    green,
+				Port:                    backendPort,
+				ApplyMode:               contract.ApplyModePauseKillReloadHold,
+				KillPolicy:              contract.KillPolicyActive,
+				DrainMillis:             tuning.DrainMillis,
+				PausePhaseTimeoutMillis: tuning.PausePhaseTimeoutMillis,
+				TimeoutSeconds:          timeoutSeconds,
+			}
+		}
+	}
+	// Resume gate: while a hold is published, nothing else may replace it. The
+	// observed green writer opening read-write releases the hold with a resume
+	// generation; until then keep holding.
+	if snapshot.CurrentWriterApplyMode == contract.ApplyModePauseKillReloadHold {
+		if snapshot.BlueGreen.GreenWriterReadWrite {
+			return WriterTarget{
+				Known:          true,
+				Host:           snapshot.CurrentWriterBackendHost,
+				ApplyMode:      contract.ApplyModeResume,
+				KillPolicy:     contract.KillPolicyNone,
+				TimeoutSeconds: 30,
+			}
+		}
+		return WriterTarget{}
+	}
+	return writer
+}
+
 // blueGreenWriterTarget resolves the green coordinate for the current writer:
 // prefer the mapping keyed by the trusted writer instance, fall back to the
 // currently published backend's mapping when topology is already unreadable.
