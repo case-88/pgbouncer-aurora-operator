@@ -80,7 +80,7 @@ type BlueGreenObservation struct {
 }
 
 // WriterTarget is the desired state of the fixed <cr>-writer deployment's
-// backend, consumed by apply/config to publish the desired ConfigMap.
+// backend, consumed by apply to publish the desired ConfigMap.
 type WriterTarget struct {
 	// Known is false when trusted topology cannot name a single writer; the
 	// publisher then leaves the last published config untouched.

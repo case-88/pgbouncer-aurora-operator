@@ -2,7 +2,7 @@
 // applier owns the fixed <cr>-writer deployment and its desired ConfigMap:
 // it publishes config generations for the agent and keeps the deployment
 // shape converged, without ever rolling the pod for a backend change.
-package workload
+package apply
 
 import (
 	"context"
@@ -21,7 +21,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
-	applyconfig "github.com/case-88/pgbouncer-aurora-operator/internal/apply/config"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
@@ -67,8 +66,8 @@ func (a *FixedWriterApplier) PublishedFor(ctx context.Context, owner *v1alpha1.P
 		return PublishedState{}, err
 	}
 	state := PublishedState{
-		BackendHost: applyconfig.CurrentWriterBackendHost(current),
-		PublishedAt: applyconfig.PublishedAt(current),
+		BackendHost: CurrentWriterBackendHost(current),
+		PublishedAt: PublishedAt(current),
 	}
 	if desired, err := contract.ParseDesiredConfig([]byte(current.Data[contract.DesiredConfigMapDesiredKey])); err == nil {
 		state.Generation = desired.DesiredGeneration
@@ -105,7 +104,7 @@ func (a *FixedWriterApplier) Ensure(ctx context.Context, owner *v1alpha1.PgBounc
 	if err != nil {
 		return err
 	}
-	desired, changed, err := applyconfig.BuildWriterDesiredConfigMap(owner, slot, control, current)
+	desired, changed, err := BuildWriterDesiredConfigMap(owner, slot, control, current)
 	if err != nil {
 		return err
 	}

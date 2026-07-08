@@ -12,8 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
-	applyconfig "github.com/case-88/pgbouncer-aurora-operator/internal/apply/config"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/apply/workload"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/apply"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
@@ -23,7 +22,7 @@ import (
 
 // Migration glue between the v0.2 reconcile pipeline and the v0.3 fixed writer.
 // The topology decision and its conducting (blue/green window, ack-gated writer
-// switch) live in internal/topology; Kubernetes writes in apply/workload. This
+// switch) live in internal/topology; Kubernetes writes in apply. This
 // file assembles observations (green probes, source-0, blue/green inputs) and
 // gathers the switch observation and executes topology.DecideSwitchActions
 // (finishFixedWriter). It dissolves into internal/runtime when the pipeline moves.
@@ -39,7 +38,7 @@ func (r *PgBouncerAuroraReconciler) fixedWriterEnabled() bool {
 // the pre-apply computation and the post-apply execution.
 type fixedWriterContext struct {
 	out       topology.Decision
-	published workload.PublishedState
+	published apply.PublishedState
 	acks      []observe.PodAck
 	control   contract.InternalControlSecret
 	tuning    topology.AgentTuning
@@ -200,7 +199,7 @@ func (r *PgBouncerAuroraReconciler) finishFixedWriter(ctx context.Context, resou
 
 // toTopologyPublished converts the apply-layer published state to the topology
 // switch decision's minimal view.
-func toTopologyPublished(p workload.PublishedState) topology.Published {
+func toTopologyPublished(p apply.PublishedState) topology.Published {
 	return topology.Published{BackendHost: p.BackendHost, Generation: p.Generation, PublishedAt: p.PublishedAt}
 }
 
@@ -347,8 +346,8 @@ func (r *PgBouncerAuroraReconciler) ensureReaderDesiredConfig(ctx context.Contex
 	if err != nil {
 		return err
 	}
-	slot := readerBackendSlot(instance, slotCtx, applyconfig.CurrentWriterBackendHost(current))
-	desired, changed, err := applyconfig.BuildReaderDesiredConfigMap(resource, instance.Name, slot, slotCtx.control, current)
+	slot := readerBackendSlot(instance, slotCtx, apply.CurrentWriterBackendHost(current))
+	desired, changed, err := apply.BuildReaderDesiredConfigMap(resource, instance.Name, slot, slotCtx.control, current)
 	if err != nil {
 		return err
 	}

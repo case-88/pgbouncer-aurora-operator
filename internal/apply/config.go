@@ -3,7 +3,7 @@
 // state and return the desired object plus whether publishing is needed, so
 // the reconcile loop stays idempotent and never counts generations in
 // operator memory.
-package config
+package apply
 
 import (
 	"fmt"

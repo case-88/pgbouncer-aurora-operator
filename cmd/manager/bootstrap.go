@@ -26,7 +26,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/apply/workload"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/apply"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/controller"
 	oplogging "github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
@@ -189,7 +189,7 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 		ctrl.Log.Error(err, "unable to resolve the config-agent image; set --agent-image or AGENT_IMAGE")
 		return err
 	}
-	fixedWriter := &workload.FixedWriterApplier{
+	fixedWriter := &apply.FixedWriterApplier{
 		Client:     mgr.GetClient(),
 		AgentImage: agentImage,
 		SetOwner: func(owner *v1alpha1.PgBouncerAurora, object client.Object) error {

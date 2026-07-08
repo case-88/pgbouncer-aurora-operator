@@ -25,7 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/apply/workload"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/apply"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 )
@@ -49,7 +49,7 @@ type PgBouncerAuroraReconciler struct {
 	// FixedWriter enables the v0.3 fixed-fixed-writer path when non-nil: the
 	// writer role is served by <cr>-writer with the config-agent, and no
 	// per-instance writer workload is rendered.
-	FixedWriter *workload.FixedWriterApplier
+	FixedWriter *apply.FixedWriterApplier
 
 	// BlueGreenCache is the metadata worker's blue/green observation shared
 	// into the planner glue (read-only here).
