@@ -13,8 +13,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
-	auroradiscovery "github.com/case-88/pgbouncer-aurora-operator/internal/discovery"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
 func TestRDSMetadataWorkerDedupeClustersAndHonorsWatchName(t *testing.T) {
@@ -102,7 +102,7 @@ func TestRDSMetadataWorkerRefreshesBlueGreenOnlyForAliasRequests(t *testing.T) {
 	requests := make(chan RDSMetadataRefreshRequest, 2)
 	requests <- RDSMetadataRefreshRequest{ClusterName: "pg-a", Reason: "reader-add"}
 	requests <- RDSMetadataRefreshRequest{ClusterName: "pg-b", Reason: "blue-green-alias"}
-	refresher := &recordingRefresher{metadata: map[string]map[string]auroradiscovery.InstanceMetadata{
+	refresher := &recordingRefresher{metadata: map[string]map[string]observe.InstanceMetadata{
 		"pg-b": {
 			"pg-b-0": {
 				InstanceName: "pg-b-0",
@@ -218,30 +218,30 @@ type deadlineRefresher struct {
 	deadlines []bool
 }
 
-func (r *deadlineRefresher) RefreshCluster(ctx context.Context, clusterName string) (map[string]auroradiscovery.InstanceMetadata, error) {
+func (r *deadlineRefresher) RefreshCluster(ctx context.Context, clusterName string) (map[string]observe.InstanceMetadata, error) {
 	if clusterName == "" {
 		return nil, fmt.Errorf("clusterName is empty")
 	}
 	_, ok := ctx.Deadline()
 	r.deadlines = append(r.deadlines, ok)
-	return map[string]auroradiscovery.InstanceMetadata{}, nil
+	return map[string]observe.InstanceMetadata{}, nil
 }
 
 type recordingRefresher struct {
 	clusters      []string
 	blueGreenARNs [][]string
-	metadata      map[string]map[string]auroradiscovery.InstanceMetadata
+	metadata      map[string]map[string]observe.InstanceMetadata
 }
 
-func (r *recordingRefresher) RefreshCluster(ctx context.Context, clusterName string) (map[string]auroradiscovery.InstanceMetadata, error) {
+func (r *recordingRefresher) RefreshCluster(ctx context.Context, clusterName string) (map[string]observe.InstanceMetadata, error) {
 	r.clusters = append(r.clusters, clusterName)
 	if r.metadata != nil {
 		return r.metadata[clusterName], nil
 	}
-	return map[string]auroradiscovery.InstanceMetadata{}, nil
+	return map[string]observe.InstanceMetadata{}, nil
 }
 
-func (r *recordingRefresher) RefreshBlueGreenDeployments(ctx context.Context, resourceARNs []string) ([]auroradiscovery.BlueGreenDeploymentMetadata, error) {
+func (r *recordingRefresher) RefreshBlueGreenDeployments(ctx context.Context, resourceARNs []string) ([]observe.BlueGreenDeploymentMetadata, error) {
 	r.blueGreenARNs = append(r.blueGreenARNs, append([]string(nil), resourceARNs...))
 	return nil, nil
 }
@@ -301,7 +301,7 @@ func TestRDSMetadataWorkerClosesDoneEvenWhenRefreshFails(t *testing.T) {
 
 func TestRDSMetadataWorkerRecordsCompletionForRequestedRefresh(t *testing.T) {
 	requests := make(chan RDSMetadataRefreshRequest, 1)
-	completions := NewRDSMetadataCompletions()
+	completions := observe.NewRDSMetadataCompletions()
 	worker := RDSMetadataWorker{
 		Refresher:      &recordingRefresher{},
 		Requests:       requests,
@@ -330,7 +330,7 @@ func TestDiscoveryMetadataDueTriggersOnFreshCompletion(t *testing.T) {
 	if discoveryMetadataDue(resource, nil, now) {
 		t.Fatalf("inside the interval with no completions, discovery must not be due")
 	}
-	completions := NewRDSMetadataCompletions()
+	completions := observe.NewRDSMetadataCompletions()
 	completions.MarkCompleted("pg-a", now.Add(-2*time.Second))
 	if discoveryMetadataDue(resource, completions, now) {
 		t.Fatalf("a completion older than the last discovery must not force discovery")
@@ -355,26 +355,26 @@ func TestEarliestRequestTimePicksOldestStamp(t *testing.T) {
 
 type failingRefresher struct{}
 
-func (failingRefresher) RefreshCluster(ctx context.Context, clusterName string) (map[string]auroradiscovery.InstanceMetadata, error) {
+func (failingRefresher) RefreshCluster(ctx context.Context, clusterName string) (map[string]observe.InstanceMetadata, error) {
 	return nil, context.DeadlineExceeded
 }
 
 func TestRDSMetadataWorkerReportsDeletingInstancesOnce(t *testing.T) {
 	worker := RDSMetadataWorker{Log: logr.Discard()}
-	deleting := map[string]auroradiscovery.InstanceMetadata{
+	deleting := map[string]observe.InstanceMetadata{
 		"pg-poc-2": {InstanceName: "pg-poc-2", Status: "deleting"},
 	}
 	worker.reportDeletingInstances("pg-poc", deleting)
 	if !worker.reportedDeleting["pg-poc"]["pg-poc-2"] {
 		t.Fatalf("deleting instance should be remembered after the first report")
 	}
-	// 같은 상태 반복 → 계속 기억 (재로그 방지)
+	// same state repeated -> keep remembering (avoid re-logging)
 	worker.reportDeletingInstances("pg-poc", deleting)
 	if !worker.reportedDeleting["pg-poc"]["pg-poc-2"] {
 		t.Fatalf("still-deleting instance must stay remembered")
 	}
-	// 삭제 완료(메타데이터에서 사라짐) → 기억 해제
-	worker.reportDeletingInstances("pg-poc", map[string]auroradiscovery.InstanceMetadata{})
+	// deletion finished (gone from metadata) -> forget it
+	worker.reportDeletingInstances("pg-poc", map[string]observe.InstanceMetadata{})
 	if worker.reportedDeleting["pg-poc"]["pg-poc-2"] {
 		t.Fatalf("finished deletion must be forgotten so a future delete logs again")
 	}

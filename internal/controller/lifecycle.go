@@ -12,15 +12,15 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/planner"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
 
 func (r *PgBouncerAuroraReconciler) cleanupRemovedInstanceResources(
 	ctx context.Context,
 	resource *v1alpha1.PgBouncerAurora,
 	discovery domain.DiscoveryResult,
-	plan planner.Output,
+	plan topology.Output,
 	discoveryRan bool,
 	missingInstances []v1alpha1.MissingInstanceStatus,
 	now metav1.Time,
@@ -31,7 +31,7 @@ func (r *PgBouncerAuroraReconciler) cleanupRemovedInstanceResources(
 	if !discovery.Trusted {
 		return missingInstances, nil
 	}
-	lifecycle := planner.InstanceLifecycleStateFor(resource, plan, missingInstances, now)
+	lifecycle := topology.InstanceLifecycleStateFor(resource, plan, missingInstances, now)
 	current := domain.DiscoveredInstanceSet(discovery.Instances)
 	remaining := make([]v1alpha1.MissingInstanceStatus, 0, len(missingInstances))
 	for _, missing := range missingInstances {

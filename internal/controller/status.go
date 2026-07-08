@@ -13,8 +13,8 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/planner"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
 
 // updateStatus writes the projection of this reconcile into CR status. Status is
@@ -27,7 +27,7 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 	ctx context.Context,
 	resource *v1alpha1.PgBouncerAurora,
 	discovery domain.DiscoveryResult,
-	plan planner.Output,
+	plan topology.Output,
 	missingInstances []v1alpha1.MissingInstanceStatus,
 	discoveryRan bool,
 	discoveryFailed bool,
@@ -71,7 +71,10 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 		if discovery.Trusted && !discoveryRan && hashObject(fresh.Status.MissingInstances) != hashObject(missingInstances) {
 			fresh.Status.MissingInstances = missingInstances
 		}
-		fresh.Status.FailoverWindow = failoverWindowStatus(fresh.Status.FailoverWindow, resource, discovery, plan, now)
+		fresh.Status.FailoverWindow = topology.FailoverWindowStatus(fresh.Status.FailoverWindow, resource, discovery, plan, now)
+		// The blue/green window is maintained on the working copy by the
+		// fixed-writer pass; project it as-is (open, extended, or cleared).
+		fresh.Status.BlueGreenWindow = resource.Status.BlueGreenWindow
 		// A frozen plan means the health view is untrustworthy; keep the last
 		// projected instance status rather than overwriting it with frozen data.
 		if !plan.Frozen && ((monitorRan && !monitorStatusIsNewer) || len(fresh.Status.Instances) == 0) {
@@ -173,7 +176,7 @@ func instanceStatus(instances []domain.InstancePlan) []v1alpha1.InstanceStatus {
 	return out
 }
 
-func serviceSummaryStatus(resource *v1alpha1.PgBouncerAurora, plan planner.Output) v1alpha1.ServiceSummaryStatus {
+func serviceSummaryStatus(resource *v1alpha1.PgBouncerAurora, plan topology.Output) v1alpha1.ServiceSummaryStatus {
 	activeInstances := activePlanInstances(plan.Instances)
 	traffic := trafficIntentSet(plan)
 	return v1alpha1.ServiceSummaryStatus{
@@ -186,8 +189,8 @@ func serviceSummaryStatus(resource *v1alpha1.PgBouncerAurora, plan planner.Outpu
 // normal mode that is the planned reader membership; in Reader Fallback mode the
 // selector switches to member-any, so effective membership becomes every
 // traffic-eligible instance (which is how the writer gets pulled in as a reader).
-func readerServiceMembers(plan planner.Output, instances []domain.InstancePlan, traffic map[string]string) []string {
-	if plan.ReaderServiceMode != planner.ReaderServiceModeFallbackAny {
+func readerServiceMembers(plan topology.Output, instances []domain.InstancePlan, traffic map[string]string) []string {
+	if plan.ReaderServiceMode != topology.ReaderServiceModeFallbackAny {
 		return domain.CloneStrings(plan.Membership.Reader)
 	}
 	out := make([]string, 0, len(instances))
@@ -281,7 +284,7 @@ func serviceNameForRole(resource *v1alpha1.PgBouncerAurora, role v1alpha1.Role) 
 // wrong role), TrafficTransitioning (some instance is still converging), and
 // Degraded (roll-up of anything wrong). Transitions are preserved via
 // conditionWithTransition so LastTransitionTime only moves on real changes.
-func conditionsFor(resource *v1alpha1.PgBouncerAurora, previous []metav1.Condition, discovery domain.DiscoveryResult, plan planner.Output, monitorErr string, now metav1.Time) []metav1.Condition {
+func conditionsFor(resource *v1alpha1.PgBouncerAurora, previous []metav1.Condition, discovery domain.DiscoveryResult, plan topology.Output, monitorErr string, now metav1.Time) []metav1.Condition {
 	discoveryStatus := metav1.ConditionFalse
 	discoveryReason := "DiscoveryUntrusted"
 	if discovery.Trusted {
@@ -361,7 +364,7 @@ func conditionsFor(resource *v1alpha1.PgBouncerAurora, previous []metav1.Conditi
 	}
 }
 
-func trafficTransitionCondition(discovery domain.DiscoveryResult, plan planner.Output) (metav1.ConditionStatus, string, string) {
+func trafficTransitionCondition(discovery domain.DiscoveryResult, plan topology.Output) (metav1.ConditionStatus, string, string) {
 	messages := make([]string, 0)
 	members := make(map[string]struct{}, len(plan.Membership.Writer)+len(plan.Membership.Reader))
 	for _, name := range plan.Membership.Writer {
@@ -394,7 +397,7 @@ func trafficTransitionCondition(discovery domain.DiscoveryResult, plan planner.O
 	return metav1.ConditionTrue, "TrafficTransitioning", strings.Join(messages, "; ")
 }
 
-func backendHealthyCondition(plan planner.Output) (metav1.ConditionStatus, string, string) {
+func backendHealthyCondition(plan topology.Output) (metav1.ConditionStatus, string, string) {
 	instances := activePlanInstances(plan.Instances)
 	if len(instances) == 0 {
 		return metav1.ConditionFalse, "NoBackends", "no backend instances"
@@ -420,7 +423,7 @@ func backendHealthyCondition(plan planner.Output) (metav1.ConditionStatus, strin
 // has a ready replica; a role with members but none ready is reported False with
 // a per-member readiness breakdown. A Reader role with no members but fallback
 // suppressed is distinguished from simply having no members.
-func roleReadyCondition(resource *v1alpha1.PgBouncerAurora, plan planner.Output, role v1alpha1.Role) (metav1.ConditionStatus, string, string) {
+func roleReadyCondition(resource *v1alpha1.PgBouncerAurora, plan topology.Output, role v1alpha1.Role) (metav1.ConditionStatus, string, string) {
 	members := plan.Membership.Writer
 	roleName := "Writer"
 	if role == v1alpha1.RoleReader {
@@ -455,7 +458,7 @@ func roleReadyCondition(resource *v1alpha1.PgBouncerAurora, plan planner.Output,
 
 func degradedCondition(
 	discovery domain.DiscoveryResult,
-	plan planner.Output,
+	plan topology.Output,
 	monitorErr string,
 	backendHealthyStatus metav1.ConditionStatus,
 	backendHealthyMessage string,
@@ -525,7 +528,7 @@ func degradedPlanReasons(planReasons []string) []string {
 	return reasons
 }
 
-func roleMismatchMessage(plan planner.Output) string {
+func roleMismatchMessage(plan topology.Output) string {
 	messages := make([]string, 0)
 	for _, instance := range activePlanInstances(plan.Instances) {
 		if !strings.Contains(instance.Reason, "role mismatch") {
@@ -536,8 +539,8 @@ func roleMismatchMessage(plan planner.Output) string {
 	return strings.Join(messages, "; ")
 }
 
-func readerFallbackFromWriter(plan planner.Output) bool {
-	if plan.ReaderServiceMode != planner.ReaderServiceModeFallbackAny {
+func readerFallbackFromWriter(plan topology.Output) bool {
+	if plan.ReaderServiceMode != topology.ReaderServiceModeFallbackAny {
 		return false
 	}
 	activeInstances := activePlanInstances(plan.Instances)

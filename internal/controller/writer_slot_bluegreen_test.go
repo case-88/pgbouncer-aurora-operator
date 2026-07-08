@@ -1,0 +1,247 @@
+package controller
+
+import (
+	"context"
+	"net"
+	"testing"
+
+	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
+)
+
+// twoTierMonitor scripts ProbeGreen by endpoint kind: a name endpoint (tier 1)
+// returns the configured member probe; an IP endpoint (tier 2) returns whether
+// the IP is directly reachable.
+type twoTierMonitor struct {
+	nameProbe   map[string]domain.GreenProbe
+	ipReachable bool
+}
+
+func (m twoTierMonitor) Check(context.Context, *v1alpha1.PgBouncerAurora, []domain.InstanceObservation) (map[string]domain.HealthStatus, error) {
+	return nil, nil
+}
+
+func (m twoTierMonitor) ProbeSwitchoverMetadata(context.Context, *v1alpha1.PgBouncerAurora, string, int32) (observe.SwitchoverProbe, error) {
+	return observe.SwitchoverProbe{}, nil
+}
+
+func (m twoTierMonitor) ProbeGreen(_ context.Context, _ *v1alpha1.PgBouncerAurora, instances []domain.InstanceObservation) map[string]domain.GreenProbe {
+	out := map[string]domain.GreenProbe{}
+	for _, inst := range instances {
+		if net.ParseIP(inst.Endpoint) != nil {
+			out[inst.Name] = domain.GreenProbe{Reachable: m.ipReachable}
+		} else {
+			out[inst.Name] = m.nameProbe[inst.Name]
+		}
+	}
+	return out
+}
+
+func TestProbeGreenMembersDropsUnreachableIP(t *testing.T) {
+	cache := observe.NewBlueGreenCache()
+	cache.Set("bg-cluster", observe.BlueGreenState{
+		Deployment:   observe.BlueGreenDeploymentMetadata{Status: "AVAILABLE"},
+		GreenMembers: []string{"pg-0-green"},
+	})
+	resource := sampleResource()
+	resource.Spec.Discovery.ClusterName = "bg-cluster"
+	resource.Spec.Discovery.DomainName = "x.rds"
+
+	nameProbe := map[string]domain.GreenProbe{
+		"pg-0-green": {Reachable: true, ReadWrite: true, Address: "10.0.0.42", Port: 5432},
+	}
+
+	// IP directly reachable -> the coordinate keeps the IP.
+	rOK := &PgBouncerAuroraReconciler{BlueGreenCache: cache, Monitor: twoTierMonitor{nameProbe: nameProbe, ipReachable: true}}
+	if got := rOK.probeGreenMembers(context.Background(), resource)["pg-0-green"]; got.Address != "10.0.0.42" {
+		t.Fatalf("a reachable IP must be kept as the coordinate: %+v", got)
+	}
+
+	// IP not directly reachable -> Address dropped, write-readiness preserved.
+	rBad := &PgBouncerAuroraReconciler{BlueGreenCache: cache, Monitor: twoTierMonitor{nameProbe: nameProbe, ipReachable: false}}
+	got := rBad.probeGreenMembers(context.Background(), resource)["pg-0-green"]
+	if got.Address != "" {
+		t.Fatalf("an unreachable IP must be dropped so the coordinate falls back to name: %+v", got)
+	}
+	if !got.ReadWrite {
+		t.Fatalf("the endpoint probe's write-readiness must survive the IP check: %+v", got)
+	}
+}
+
+func TestBlueGreenObservationDerivesProbeSignals(t *testing.T) {
+	cache := observe.NewBlueGreenCache()
+	cache.Set("bg-cluster", observe.BlueGreenState{
+		Deployment:          observe.BlueGreenDeploymentMetadata{Status: "AVAILABLE"},
+		PairsByBlueInstance: map[string]string{"pg-0": "pg-0-green", "pg-1": "pg-1-green"},
+		GreenMembers:        []string{"pg-0-green", "pg-1-green", "pg-2-green"}, // pg-2-green is unmapped
+	})
+
+	resource := sampleResource()
+	resource.Spec.Discovery.ClusterName = "bg-cluster"
+	resource.Spec.Discovery.DomainName = "x.rds"
+	resource.Spec.Discovery.Port = 5432
+
+	r := &PgBouncerAuroraReconciler{BlueGreenCache: cache}
+	obs := observation{
+		discovery: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{
+			{Name: "pg-0", Role: domain.RoleWriter},
+			{Name: "pg-1", Role: domain.RoleReader},
+		}},
+		health: map[string]domain.HealthStatus{
+			"pg-0": {Healthy: false}, // blue writer down
+			"pg-1": {Healthy: false}, // blue reader down -> coordinated outage
+		},
+		greenProbes: map[string]domain.GreenProbe{
+			"pg-0-green": {Reachable: true, ReadWrite: true, Address: "10.0.0.42", Port: 5432},
+			"pg-2-green": {Reachable: true, Address: "10.0.0.99", Port: 5432},
+			// pg-1-green intentionally unprobed -> name fallback
+		},
+	}
+
+	got := r.blueGreenObservation(resource, obs)
+
+	if !got.GreenWriterProbeOK || !got.GreenWriterReadWrite {
+		t.Fatalf("green writer signals must reflect the probe: %+v", got)
+	}
+	if !got.BlueWriterFailing || !got.BlueReadersFailing {
+		t.Fatalf("coordinated blue outage must be reported: %+v", got)
+	}
+	// Mapped writer resolves to its probed VPC IP; the unprobed reader falls
+	// back to the green endpoint name.
+	if got.GreenEndpoints["pg-0"] != "10.0.0.42" {
+		t.Fatalf("probed writer coordinate must be the IP: %q", got.GreenEndpoints["pg-0"])
+	}
+	if got.GreenEndpoints["pg-1"] != "pg-1-green.x.rds" {
+		t.Fatalf("unprobed reader must fall back to the endpoint name: %q", got.GreenEndpoints["pg-1"])
+	}
+}
+
+func TestBlueGreenObservationColdHealthDoesNotConfirmSwitch(t *testing.T) {
+	cache := observe.NewBlueGreenCache()
+	cache.Set("bg-cluster", observe.BlueGreenState{
+		Deployment:          observe.BlueGreenDeploymentMetadata{Status: "AVAILABLE"},
+		PairsByBlueInstance: map[string]string{"pg-0": "pg-0-green"},
+		GreenMembers:        []string{"pg-0-green"},
+	})
+	resource := sampleResource()
+	resource.Spec.Discovery.ClusterName = "bg-cluster"
+	resource.Spec.Discovery.DomainName = "x.rds"
+
+	r := &PgBouncerAuroraReconciler{BlueGreenCache: cache}
+	obs := observation{
+		discovery: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{
+			{Name: "pg-0", Role: domain.RoleWriter},
+			{Name: "pg-1", Role: domain.RoleReader},
+		}},
+		health: map[string]domain.HealthStatus{}, // cold: nothing probed yet
+	}
+	got := r.blueGreenObservation(resource, obs)
+	if got.BlueWriterFailing || got.BlueReadersFailing {
+		t.Fatalf("a cold health map is not evidence of failure and must not affirm a switch: %+v", got)
+	}
+}
+
+func TestBlueGreenObservationUntrustedDiscoveryDoesNotConfirmSwitch(t *testing.T) {
+	cache := observe.NewBlueGreenCache()
+	cache.Set("bg-cluster", observe.BlueGreenState{
+		Deployment:          observe.BlueGreenDeploymentMetadata{Status: "AVAILABLE"},
+		PairsByBlueInstance: map[string]string{"pg-0": "pg-0-green"},
+		GreenMembers:        []string{"pg-0-green"},
+	})
+	resource := sampleResource()
+	resource.Spec.Discovery.ClusterName = "bg-cluster"
+	resource.Spec.Discovery.DomainName = "x.rds"
+
+	r := &PgBouncerAuroraReconciler{BlueGreenCache: cache}
+	obs := observation{
+		discovery: domain.DiscoveryResult{Trusted: false, Instances: []domain.InstanceObservation{
+			{Name: "pg-0", Role: domain.RoleWriter},
+			{Name: "pg-1", Role: domain.RoleReader},
+		}},
+		health: map[string]domain.HealthStatus{"pg-0": {Healthy: false}, "pg-1": {Healthy: false}},
+	}
+	got := r.blueGreenObservation(resource, obs)
+	if got.BlueWriterFailing || got.BlueReadersFailing {
+		t.Fatalf("untrusted topology must not affirm a switch even if health looks bad: %+v", got)
+	}
+}
+
+func TestBlueGreenObservationBlueWriterWriteLocked(t *testing.T) {
+	cache := observe.NewBlueGreenCache()
+	cache.Set("bg-cluster", observe.BlueGreenState{
+		Deployment:          observe.BlueGreenDeploymentMetadata{Status: "AVAILABLE"},
+		PairsByBlueInstance: map[string]string{"pg-0": "pg-0-green"},
+		GreenMembers:        []string{"pg-0-green"},
+	})
+	resource := sampleResource()
+	resource.Spec.Discovery.ClusterName = "bg-cluster"
+	resource.Spec.Discovery.DomainName = "x.rds"
+	r := &PgBouncerAuroraReconciler{BlueGreenCache: cache}
+
+	base := func(readOnly bool) observation {
+		return observation{
+			discovery: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{
+				{Name: "pg-0", Role: domain.RoleWriter},
+			}},
+			health: map[string]domain.HealthStatus{"pg-0": {Healthy: true, ReadOnly: readOnly}},
+		}
+	}
+
+	if got := r.blueGreenObservation(resource, base(true)); !got.BlueWriterWriteLocked {
+		t.Fatalf("a healthy but read-only blue writer must set the write-lock signal: %+v", got)
+	}
+	if got := r.blueGreenObservation(resource, base(false)); got.BlueWriterWriteLocked {
+		t.Fatalf("a writable blue writer is not write-locked: %+v", got)
+	}
+}
+
+func TestBlueGreenObservationSource0StartsSwitchover(t *testing.T) {
+	cache := observe.NewBlueGreenCache()
+	cache.Set("bg-cluster", observe.BlueGreenState{
+		Deployment:          observe.BlueGreenDeploymentMetadata{Status: "AVAILABLE"}, // describe cache: not yet in progress
+		PairsByBlueInstance: map[string]string{"pg-0": "pg-0-green"},
+		GreenMembers:        []string{"pg-0-green"},
+	})
+	resource := sampleResource()
+	resource.Spec.Discovery.ClusterName = "bg-cluster"
+	resource.Spec.Discovery.DomainName = "x.rds"
+
+	r := &PgBouncerAuroraReconciler{BlueGreenCache: cache}
+	obs := observation{
+		discovery: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{
+			{Name: "pg-0", Role: domain.RoleWriter},
+		}},
+		// Source 0 saw the TARGET row go in-progress before the RDS describe cache did.
+		switchover: switchoverSignal{queried: true, ok: true, started: true},
+	}
+	got := r.blueGreenObservation(resource, obs)
+	if !got.SwitchoverInProgress {
+		t.Fatalf("source 0 in-progress must confirm the switchover even before the describe cache: %+v", got)
+	}
+}
+
+func TestBlueGreenObservationHealthyBlueReadersAreNotFailing(t *testing.T) {
+	cache := observe.NewBlueGreenCache()
+	cache.Set("bg-cluster", observe.BlueGreenState{
+		Deployment:          observe.BlueGreenDeploymentMetadata{Status: "AVAILABLE"},
+		PairsByBlueInstance: map[string]string{"pg-0": "pg-0-green"},
+		GreenMembers:        []string{"pg-0-green"},
+	})
+	resource := sampleResource()
+	resource.Spec.Discovery.ClusterName = "bg-cluster"
+	resource.Spec.Discovery.DomainName = "x.rds"
+
+	r := &PgBouncerAuroraReconciler{BlueGreenCache: cache}
+	obs := observation{
+		discovery: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{
+			{Name: "pg-0", Role: domain.RoleWriter},
+			{Name: "pg-1", Role: domain.RoleReader},
+		}},
+		health: map[string]domain.HealthStatus{"pg-0": {Healthy: false}, "pg-1": {Healthy: true}},
+	}
+	got := r.blueGreenObservation(resource, obs)
+	if got.BlueReadersFailing {
+		t.Fatalf("a healthy blue reader means the outage is not coordinated: %+v", got)
+	}
+}

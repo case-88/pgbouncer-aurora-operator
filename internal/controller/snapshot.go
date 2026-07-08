@@ -8,7 +8,8 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/planner"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
 
 // observation is one tick's collected view of the world: Aurora topology from
@@ -24,6 +25,29 @@ type observation struct {
 	cachedHealth    bool
 	monitorErr      string
 	missing         []v1alpha1.MissingInstanceStatus
+	// greenProbes holds the tolerant green-side probe results gathered while a
+	// blue/green deployment is in its prepared window, keyed by green instance
+	// name. Empty outside that window.
+	greenProbes map[string]domain.GreenProbe
+	// switchover is the source-0 fast-switchover metadata signal read from the
+	// blue endpoint during the prepared window.
+	switchover switchoverSignal
+}
+
+// switchoverSignal is the interpreted source-0 result: whether the metadata
+// function was queried, whether it answered usefully, and what the TARGET row
+// reported. ok=false during the prepared window means the null-arg approach is
+// not working here and source 1 should lead.
+type switchoverSignal struct {
+	queried bool
+	// capable is false when the fast-switchover function does not exist on this
+	// server; source 1 then leads.
+	capable    bool
+	ok         bool
+	started    bool
+	inProgress bool
+	completed  bool
+	failed     bool
 }
 
 // observe runs the observe phase of the reconcile pipeline: evaluate
@@ -67,7 +91,7 @@ func (r *PgBouncerAuroraReconciler) observe(ctx context.Context, resource *v1alp
 		requestRDSMetadataRefresh(r.RDSMetadataRequests, resource, obs.discovery, resource.Status.LastKnownTopology.Instances, log)
 	}
 
-	obs.health = healthFromStatus(resource.Status.Instances)
+	obs.health = observe.HealthFromStatus(resource.Status.Instances)
 	obs.cachedHealth = true
 	// In schedule-driven mode a separate monitor job owns health probing and
 	// records it into status; the reconciler just consumes cached health here.
@@ -79,8 +103,8 @@ func (r *PgBouncerAuroraReconciler) observe(ctx context.Context, resource *v1alp
 			return obs, err
 		}
 	}
-	rawHealthy := countHealthy(obs.health)
-	rawUnhealthy := countUnhealthy(obs.health)
+	rawHealthy := observe.CountHealthy(obs.health)
+	rawUnhealthy := observe.CountUnhealthy(obs.health)
 	log.V(1).Info("monitor evaluated",
 		"ran", obs.monitorRan,
 		"cached", obs.cachedHealth,
@@ -107,11 +131,20 @@ func (r *PgBouncerAuroraReconciler) observe(ctx context.Context, resource *v1alp
 		)
 	}
 
+	// Blue/green prepared window: probe the green side (tolerant of its
+	// pre-switch read-only-writer state) so the planner can see the green
+	// writer open read-write and read the IP coordinate. Runs in both health
+	// modes because green is not a status instance the scheduled monitor caches.
+	obs.greenProbes = r.probeGreenMembers(ctx, resource)
+
+	// Source 0: read the fast-switchover metadata function on the blue endpoint.
+	obs.switchover = r.probeSwitchoverStatus(ctx, resource, obs.discovery, log)
+
 	// Missing-instance debounce state only advances on a fresh trusted discovery;
 	// a cached tick carries the last computed set forward unchanged.
 	obs.missing = domain.CloneMissingInstances(resource.Status.MissingInstances)
 	if obs.discoveryRan {
-		obs.missing = planner.MissingInstancesFor(resource, obs.discovery, obs.discoveryRan, now)
+		obs.missing = topology.MissingInstancesFor(resource, obs.discovery, obs.discoveryRan, now)
 	}
 	return obs, nil
 }

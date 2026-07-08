@@ -1,0 +1,341 @@
+package topology
+
+import (
+	"fmt"
+	"reflect"
+	"strings"
+	"time"
+
+	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// BlueGreenSwitchDesired confirms a blue/green switchover and produces the
+// bulk backend move: every deployment jumps to its green counterpart's
+// coordinate (IP when the prepared-mode map is warm, green endpoint name as
+// the degraded path).
+//
+// Confirmation is layered exactly as the planning doc fixes it:
+//
+//   - New-engine path: the blue/green metadata function already reported the
+//     switchover in progress. That alone confirms.
+//   - Old-engine path: a blue/green deployment must be known in advance AND
+//     blue writer and readers must be failing together AND green must still
+//     answer. The simultaneity is what separates a switchover from an
+//     ordinary failover (which fails over sequentially), so a single blue
+//     probe failure never confirms by itself.
+//
+// Without a usable green coordinate map the switch cannot be executed even
+// when detected; the decision reports Confirmed with empty Targets so the
+// composer can surface the degraded condition instead of guessing targets.
+func BlueGreenSwitchDesired(snapshot Snapshot) BlueGreenSwitch {
+	bg := snapshot.BlueGreen
+	if !bg.DeploymentKnown {
+		return BlueGreenSwitch{}
+	}
+	switch {
+	case bg.SwitchoverInProgress:
+		return confirmedSwitch(bg, "blue/green metadata reports switchover in progress")
+	case bg.GreenWriterReadWrite:
+		// Source 1 condition 3: the green writer opened read-write, which only
+		// happens once the switch is underway. It doubles as the resume gate, so
+		// a hold released against it releases immediately.
+		return confirmedSwitch(bg, "green writer opened read-write")
+	case bg.BlueWriterFailing && bg.BlueReadersFailing && bg.GreenWriterProbeOK:
+		return confirmedSwitch(bg, "coordinated blue outage with green still answering")
+	default:
+		return BlueGreenSwitch{}
+	}
+}
+
+// confirmedSwitch builds the confirmed decision: map every blue instance to its
+// green counterpart's coordinate (host + port) for the bulk backend jump. When
+// no usable green coordinate is warm yet it still confirms but with empty
+// targets, tagging the reason so the caller can surface the degraded state
+// rather than guess a target.
+func confirmedSwitch(bg BlueGreenObservation, reason string) BlueGreenSwitch {
+	targets := map[string]string{}
+	targetPorts := map[string]int32{}
+	for blue, green := range bg.GreenEndpoints {
+		if green == "" {
+			continue
+		}
+		targets[blue] = green
+		if p, ok := bg.GreenEndpointPorts[blue]; ok && p > 0 {
+			targetPorts[blue] = p
+		}
+	}
+	if len(targets) == 0 {
+		reason = fmt.Sprintf("%s (no usable green coordinates yet)", reason)
+	}
+	return BlueGreenSwitch{Confirmed: true, Reason: reason, Targets: targets, TargetPorts: targetPorts}
+}
+
+// blueGreenWriterTarget resolves the green coordinate for the current writer:
+// prefer the mapping keyed by the trusted writer instance, fall back to the
+// currently published backend's mapping when topology is already unreadable.
+// Returns the green host and the blue instance name it mapped from (for the
+// port lookup); an empty host means no target.
+func blueGreenWriterTarget(snapshot Snapshot, out Decision) (string, string) {
+	if len(out.BlueGreen.Targets) == 0 {
+		return "", ""
+	}
+	if out.Writer.Known {
+		for _, instance := range snapshot.Discovered {
+			if instance.Endpoint == out.Writer.Host {
+				if green, ok := out.BlueGreen.Targets[instance.Name]; ok {
+					return green, instance.Name
+				}
+			}
+		}
+	}
+	// Targets are keyed by blue instance name while the published backend is
+	// an instance endpoint, so match on the endpoint's leading label.
+	for blue, green := range out.BlueGreen.Targets {
+		if snapshot.CurrentWriterBackendHost != "" &&
+			strings.HasPrefix(snapshot.CurrentWriterBackendHost, blue+".") {
+			return green, blue
+		}
+	}
+	// Single-entry maps are unambiguous even without a name match.
+	if len(out.BlueGreen.Targets) == 1 {
+		for blue, green := range out.BlueGreen.Targets {
+			return green, blue
+		}
+	}
+	return "", ""
+}
+
+// ── SWITCH CONDUCTING (decision) ─────────────────────────────────────────────
+// The writer switch (failover backend + blue/green window) is decided here as
+// pure data and executed by apply. SwitchObservation is the observed state the
+// decision reads (gathered by the caller); SwitchActions is the list apply runs.
+// No Kubernetes client, ports, or side effect lives in this decision.
+
+// SwitchObservation is the observed state the switch decision reads: the fixed
+// writer's and each reader's published desired state, the agent acks, whether
+// the switchover is still running (source 0 / describe), and the reclaim
+// deadline. The caller gathers it before deciding.
+type SwitchObservation struct {
+	Published         Published
+	ReaderPublished   map[string]Published
+	Acks              []observe.PodAck
+	SwitchInProgress  bool
+	PodReclaimTimeout time.Duration
+}
+
+// SwitchActions is the fully-decided desired outcome of the writer switch that
+// apply executes verbatim — no judgment in apply.
+type SwitchActions struct {
+	// NextBlueGreenWindow is the window status to persist; WindowChanged is
+	// whether it differs from the current one, WindowLog the transition reason.
+	NextBlueGreenWindow v1alpha1.BlueGreenWindowStatus
+	WindowChanged       bool
+	WindowLog           string
+	// RequestMetadataRefresh asks the RDS metadata worker for a fresh describe.
+	RequestMetadataRefresh bool
+	// EnsureWriterBackend is the writer target the fixed-writer deployment must
+	// converge onto; nil when there is nothing to converge (last-known-good).
+	EnsureWriterBackend *WriterTarget
+	// DeletePods are agent pods past their reclaim deadline to delete so a fresh
+	// agent restarts from the current desired state.
+	DeletePods []string
+	// DemoteFormerWriterReader closes the new writer's former reader deployment,
+	// gated on the writer generation being acked.
+	DemoteFormerWriterReader bool
+}
+
+// DecideSwitchActions is the pure writer-switch decision. It runs the blue/green
+// window state machine, then — unless there is nothing to converge — decides the
+// backend to ensure, the pods to escalate, and whether to demote the new
+// writer's former reader.
+func DecideSwitchActions(resource *v1alpha1.PgBouncerAurora, in ConductInput, obs SwitchObservation, now metav1.Time) SwitchActions {
+	current := resource.Status.BlueGreenWindow
+	settled := blueGreenSettled(in, obs)
+	next, refresh, windowLog := nextBlueGreenWindow(current, in, obs.SwitchInProgress, settled, now)
+	actions := SwitchActions{
+		NextBlueGreenWindow:    next,
+		WindowChanged:          !reflect.DeepEqual(next, current),
+		WindowLog:              windowLog,
+		RequestMetadataRefresh: refresh,
+	}
+	// Last-known-good with nothing published yet: only the window bookkeeping runs.
+	if !in.Decision.Writer.Known && obs.Published.BackendHost == "" {
+		return actions
+	}
+	writer := in.Decision.Writer
+	actions.EnsureWriterBackend = &writer
+	actions.DeletePods = escalationDeletes(in, obs, now)
+	// Demote the former writer's reader only once the fixed writer has acked the
+	// published generation, so reader capacity is not reduced mid-switch.
+	if observe.Converged(observe.ForInstance(obs.Acks, render.FixedWriterInstanceName), obs.Published.Generation) {
+		actions.DemoteFormerWriterReader = true
+	}
+	return actions
+}
+
+// nextBlueGreenWindow is the blue/green window state machine as a pure
+// transition: given the current window, the switch decision, whether the
+// switchover is still running, and whether the situation has settled, it returns
+// the next window status, whether a metadata refresh should fire, and a log line
+// describing the transition ("" when nothing changed). The window drives the
+// 100ms fast mode, so it opens on confirmation/suspicion and closes on settle or
+// expiry — the bound being a floor that a still-running switchover pushes out.
+func nextBlueGreenWindow(current v1alpha1.BlueGreenWindowStatus, in ConductInput, switchInProgress bool, settled bool, now metav1.Time) (v1alpha1.BlueGreenWindowStatus, bool, string) {
+	window := current
+	// Push expiry out while the switchover is still running, before deciding to
+	// close: the bound is a floor. Applies to both the suspicion and the
+	// confirmed window.
+	if window.ExpiresAt != nil && window.ExpiresAt.Time.Sub(now.Time) <= blueGreenWindowNearExpiry && switchInProgress {
+		extended := metav1.NewTime(now.Add(blueGreenWindowExtension))
+		window.ExpiresAt = &extended
+		return window, false, "blue/green window extended: switchover still in progress"
+	}
+	if window.ExpiresAt != nil && !window.ExpiresAt.After(now.Time) {
+		return v1alpha1.BlueGreenWindowStatus{}, false, "blue/green window expired; resuming normal policy"
+	}
+	if window.ExpiresAt != nil && window.ExpiresAt.After(now.Time) {
+		if window.Suspected {
+			// Suspicion phase: nothing has moved to green (only staged). Wait for a
+			// confirming signal (or expiry). Once BlueGreen.Confirmed, promote the
+			// suspicion window to a full switch window.
+			if in.Decision.BlueGreen.Confirmed {
+				expires := metav1.NewTime(now.Add(defaultBlueGreenWindow))
+				window.Suspected = false
+				window.Reason = in.Decision.BlueGreen.Reason
+				window.ExpiresAt = &expires
+				window.SettledTicks = 0
+				return window, true, "blue/green suspicion confirmed; switch window active"
+			}
+			return window, false, ""
+		}
+		if settled {
+			window.SettledTicks++
+			if window.SettledTicks >= blueGreenSettleStableTicks {
+				return v1alpha1.BlueGreenWindowStatus{}, true, "blue/green switchover settled; closing window"
+			}
+			return window, false, ""
+		}
+		if window.SettledTicks > 0 {
+			// The streak must be consecutive: any unsettled pass starts over.
+			window.SettledTicks = 0
+		}
+		return window, false, ""
+	}
+	// Window not open: decide whether to open one.
+	if in.Decision.BlueGreen.Confirmed {
+		expires := metav1.NewTime(now.Add(defaultBlueGreenWindow))
+		return v1alpha1.BlueGreenWindowStatus{
+			Reason:    in.Decision.BlueGreen.Reason,
+			StartedAt: now.DeepCopy(),
+			ExpiresAt: &expires,
+		}, true, "blue/green window opened"
+	}
+	if in.BlueGreen.BlueWriterWriteLocked {
+		// Source 1 condition 1: open the suspicion window early so discovery/monitor
+		// go fast and the green config is staged; a short bound reverts it if no
+		// confirmation arrives.
+		expires := metav1.NewTime(now.Add(defaultBlueGreenSuspicionWindow))
+		return v1alpha1.BlueGreenWindowStatus{
+			Reason:    "suspected: blue writer write-locked (source1 cond1)",
+			StartedAt: now.DeepCopy(),
+			ExpiresAt: &expires,
+			Suspected: true,
+		}, true, "blue/green suspicion window opened"
+	}
+	return window, false, ""
+}
+
+// blueGreenSettled is the end-of-situation judgment: trusted discovery returns
+// only canonical names, and every deployment — the fixed writer and each active
+// reader — is back on its canonical endpoint with its agents converged on the
+// published generation. Pure: it reads the pre-gathered published state.
+func blueGreenSettled(in ConductInput, obs SwitchObservation) bool {
+	if !in.DiscoveryTrusted || in.BlueGreenAliasDetected {
+		return false
+	}
+	if !in.Decision.Writer.Known || obs.Published.BackendHost == "" || obs.Published.BackendHost != in.Decision.Writer.Host {
+		return false
+	}
+	if !observe.Converged(observe.ForInstance(obs.Acks, render.FixedWriterInstanceName), obs.Published.Generation) {
+		return false
+	}
+	for _, instance := range ActivePlanInstances(in.Plan.Instances) {
+		if instance.Role == v1alpha1.RoleWriter {
+			continue
+		}
+		readerPublished := obs.ReaderPublished[instance.Name]
+		if readerPublished.BackendHost == "" || readerPublished.BackendHost != instance.Endpoint {
+			return false
+		}
+		if !observe.Converged(observe.ForInstance(obs.Acks, instance.Name), readerPublished.Generation) {
+			return false
+		}
+	}
+	return true
+}
+
+// escalationDeletes computes the agent pods to delete across the fixed writer and
+// each active reader: those past their T2 reclaim deadline for the published
+// generation. Pure.
+func escalationDeletes(in ConductInput, obs SwitchObservation, now metav1.Time) []string {
+	var pods []string
+	pods = append(pods, escalationsForInstance(render.FixedWriterInstanceName, obs.Published, obs.Acks, obs.PodReclaimTimeout, now)...)
+	for _, instance := range ActivePlanInstances(in.Plan.Instances) {
+		if instance.Role == v1alpha1.RoleWriter {
+			continue
+		}
+		readerPublished := obs.ReaderPublished[instance.Name]
+		pods = append(pods, escalationsForInstance(instance.Name, readerPublished, obs.Acks, obs.PodReclaimTimeout, now)...)
+	}
+	return pods
+}
+
+func escalationsForInstance(instance string, published Published, acks []observe.PodAck, reclaim time.Duration, now metav1.Time) []string {
+	due := observe.EscalationsDue(observe.ForInstance(acks, instance), published.Generation, published.PublishedAt, now.Time, reclaim)
+	pods := make([]string, 0, len(due))
+	for _, escalation := range due {
+		pods = append(pods, escalation.Pod)
+	}
+	return pods
+}
+
+// Blue/green window bounds. The window drives the 100ms fast mode, so it opens
+// on confirmation/suspicion and closes on settle or expiry; the bound is a floor
+// a still-running switchover pushes out (see nextBlueGreenWindow).
+const defaultBlueGreenWindow = 2 * time.Minute
+const defaultBlueGreenSuspicionWindow = 30 * time.Second
+const (
+	blueGreenWindowNearExpiry = 10 * time.Second
+	blueGreenWindowExtension  = 30 * time.Second
+)
+const blueGreenSettleStableTicks = 3
+
+// Published is the minimal view of a deployment's published desired state the
+// switch decision reads.
+type Published struct {
+	BackendHost string
+	Generation  int64
+	PublishedAt time.Time
+}
+
+// ConductInput is the topology-side state one pass feeds into the switch
+// decision: the composed decision, the raw blue/green observation, the reader
+// plan, and the two discovery bits the settle judgment reads.
+type ConductInput struct {
+	Decision               Decision
+	BlueGreen              BlueGreenObservation
+	Plan                   Output
+	DiscoveryTrusted       bool
+	BlueGreenAliasDetected bool
+}
+
+// WindowNearExpiry reports whether the blue/green window is within the
+// near-expiry band, where the executor should probe whether the switchover is
+// still running before deciding to extend.
+func WindowNearExpiry(resource *v1alpha1.PgBouncerAurora, now metav1.Time) bool {
+	w := resource.Status.BlueGreenWindow
+	return w.ExpiresAt != nil && w.ExpiresAt.Time.Sub(now.Time) <= blueGreenWindowNearExpiry
+}

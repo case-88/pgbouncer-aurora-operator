@@ -18,7 +18,8 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/planner"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
 
 type Scheduler struct {
@@ -33,7 +34,7 @@ type Scheduler struct {
 	Tick                time.Duration
 	Log                 logr.Logger
 	Ownership           *OwnershipManager
-	MetadataCompletions *RDSMetadataCompletions
+	MetadataCompletions *observe.RDSMetadataCompletions
 
 	inFlightMu              sync.Mutex
 	inFlight                map[string]struct{}
@@ -131,8 +132,8 @@ func (s *Scheduler) enqueueDueJobs(ctx context.Context) {
 		}
 		s.warnIfClaimIntervalExceedsTTL(resource)
 		key := types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}
-		if domain.FailoverWindowActive(resource, now) {
-			s.activateFailoverWindow(key, resource.Status.FailoverWindow.ExpiresAt)
+		if domain.FastModeWindowActive(resource, now) {
+			s.activateFailoverWindow(key, fastModeWindowExpiry(resource))
 			continue
 		}
 		s.deactivateFailoverWindow(key)
@@ -156,7 +157,7 @@ func (s *Scheduler) enqueueFailoverWindow(ctx context.Context) {
 			continue
 		}
 		now := metav1.Now()
-		if !schedulerMatchesWatchName(s.WatchName, resource.Name) || !domain.FailoverWindowActive(resource, now) {
+		if !schedulerMatchesWatchName(s.WatchName, resource.Name) || !domain.FastModeWindowActive(resource, now) {
 			s.deactivateFailoverWindow(key)
 			continue
 		}
@@ -309,7 +310,7 @@ func (s *Scheduler) runDiscoveryJob(ctx context.Context, key types.NamespacedNam
 		discovery = domain.DiscoveryResult{Trusted: false, Reason: fmt.Sprintf("discovery errored: %v", err)}
 		discoveryFailed = true
 	}
-	missing := planner.MissingInstancesFor(resource, discovery, true, now)
+	missing := topology.MissingInstancesFor(resource, discovery, true, now)
 	if err := s.updateDiscoveryStatus(ctx, resource, discovery, missing, discoveryFailed, now); err != nil {
 		log.Error(err, "discovery status update failed")
 		return
@@ -373,10 +374,10 @@ func (s *Scheduler) runMonitorJob(ctx context.Context, key types.NamespacedName)
 	health, err := s.Monitor.Check(ctx, resource, monitorDiscoveryInstances(resource, discovery, now))
 	monitorErr := ""
 	if err != nil {
-		health = healthFromStatus(resource.Status.Instances)
+		health = observe.HealthFromStatus(resource.Status.Instances)
 		monitorErr = err.Error()
 	}
-	plan := planner.Plan(planner.Input{
+	plan := topology.Plan(topology.Input{
 		Resource:         resource,
 		DiscoveryTrusted: discovery.Trusted,
 		Discovered:       discovery.Instances,
@@ -392,10 +393,10 @@ func (s *Scheduler) runMonitorJob(ctx context.Context, key types.NamespacedName)
 		return
 	}
 	s.syncFailoverWindowKey(ctx, key)
-	rawHealthy := countHealthy(health)
-	rawUnhealthy := countUnhealthy(health)
-	effectiveHealthy := countPlanHealthy(plan.Instances)
-	effectiveUnhealthy := countPlanUnhealthy(plan.Instances)
+	rawHealthy := observe.CountHealthy(health)
+	rawUnhealthy := observe.CountUnhealthy(health)
+	effectiveHealthy := observe.CountPlanHealthy(plan.Instances)
+	effectiveUnhealthy := observe.CountPlanUnhealthy(plan.Instances)
 	if monitorErr != "" {
 		// A probe failure falls back to cached health and self-heals on the
 		// next tick, so it is a trace, not an Error.
@@ -475,14 +476,14 @@ func (s *Scheduler) updateDiscoveryStatus(ctx context.Context, resource *v1alpha
 			fresh.Status.MissingInstances = missing
 			fresh.Status.TopologyHash = hashObject(fresh.Status.LastKnownTopology.Instances)
 		}
-		fresh.Status.FailoverWindow = failoverWindowStatus(fresh.Status.FailoverWindow, fresh, discovery, planner.Output{}, now)
+		fresh.Status.FailoverWindow = topology.FailoverWindowStatus(fresh.Status.FailoverWindow, fresh, discovery, topology.Output{}, now)
 		fresh.Status.Conditions = discoveryOnlyConditions(fresh.Status.Conditions, discovery, discoveryFailed, now)
 		return true
 	})
 	return err
 }
 
-func (s *Scheduler) updateMonitorStatus(ctx context.Context, log logr.Logger, resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, plan planner.Output, monitorErr string, now metav1.Time) error {
+func (s *Scheduler) updateMonitorStatus(ctx context.Context, log logr.Logger, resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, plan topology.Output, monitorErr string, now metav1.Time) error {
 	key := types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}
 	monitorTopologyHash := hashObject(topologyStatus(discovery.Instances))
 	var healthDiff healthLogDiff
@@ -506,7 +507,7 @@ func (s *Scheduler) updateMonitorStatus(ctx context.Context, log logr.Logger, re
 		fresh.Status.Instances = instanceStatus(plan.Instances)
 		fresh.Status.ServiceSummary = serviceSummaryStatus(fresh, plan)
 		fallbackMessage = fallbackTransitionMessage(fallbackBefore, fresh.Status.ServiceSummary.Reader.FallbackFromWriter, plan)
-		fresh.Status.FailoverWindow = failoverWindowStatus(fresh.Status.FailoverWindow, fresh, discovery, plan, now)
+		fresh.Status.FailoverWindow = topology.FailoverWindowStatus(fresh.Status.FailoverWindow, fresh, discovery, plan, now)
 		fresh.Status.Conditions = conditionsFor(fresh, previousConditions, discovery, plan, monitorErr, now)
 		return true
 	})
@@ -607,6 +608,20 @@ func (s *Scheduler) tick() time.Duration {
 		return s.Tick
 	}
 	return time.Second
+}
+
+// fastModeWindowExpiry returns the later expiry of the open special windows
+// so the fast tick keeps running until the last one closes.
+func fastModeWindowExpiry(resource *v1alpha1.PgBouncerAurora) *metav1.Time {
+	failover := resource.Status.FailoverWindow.ExpiresAt
+	blueGreen := resource.Status.BlueGreenWindow.ExpiresAt
+	if failover == nil {
+		return blueGreen
+	}
+	if blueGreen == nil || failover.After(blueGreen.Time) {
+		return failover
+	}
+	return blueGreen
 }
 
 func schedulerMatchesWatchName(watchName string, name string) bool {

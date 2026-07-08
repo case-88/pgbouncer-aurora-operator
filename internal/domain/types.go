@@ -36,6 +36,22 @@ type RDSMetadataObservation struct {
 	ClusterWriterKnown bool
 }
 
+// GreenProbe is the tolerant probe result for one green-side blue/green
+// instance. Unlike the blue-side role probe it accepts the read-only-writer
+// state a green instance holds before the switch.
+type GreenProbe struct {
+	Reachable bool
+	// ReadWrite is true once the instance accepts writes (not in recovery and
+	// not read-only) — the green writer's switch-open signal.
+	ReadWrite bool
+	// Address/Port are the instance's own coordinate (inet_server_addr /
+	// inet_server_port). This is a VPC-internal IP, valid only from inside the
+	// cluster's VPC; an empty address means callers fall back to the green
+	// endpoint name.
+	Address string
+	Port    int32
+}
+
 type HealthStatus struct {
 	Healthy       bool
 	FailureKind   string
@@ -45,6 +61,12 @@ type HealthStatus struct {
 	// Ready. Observed at the monitor boundary; not folded into Healthy, which
 	// stays probe-only.
 	PodsReady bool
+	// ReadOnly is the probed transaction_read_only value. It is orthogonal to
+	// role: pg_is_in_recovery names the WAL emitter (the writer) as an invariant,
+	// so a writer reporting read_only=true is a real, legal state — an instance
+	// whose writes were deliberately disabled, which is what a blue/green
+	// cutover does to the source before completing. It is not a health failure.
+	ReadOnly bool
 }
 
 // FailureKind* classify why a backend health check did not pass. They are set

@@ -8,7 +8,7 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/planner"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
 
 func fieldsToMap(t *testing.T, fields []any) map[string]string {
@@ -68,7 +68,7 @@ func TestTopologyEventMessageReadsAsAnEvent(t *testing.T) {
 
 func TestTopologyEventMessageReportsRDSDeletingTrafficDisable(t *testing.T) {
 	report := topologyEventLog{Event: "reader_removed", RemovedReaders: []string{"pg-poc-2"}}
-	plan := planner.Output{TrafficForceNone: []string{"pg-poc-2"}}
+	plan := topology.Output{TrafficForceNone: []string{"pg-poc-2"}}
 	missing := []v1alpha1.MissingInstanceStatus{{
 		InstanceName: "pg-poc-2",
 		Reason:       v1alpha1.MissingInstanceReasonRDSDeleting,
@@ -108,7 +108,7 @@ func TestApplyLogMessageUsesOperatorTerms(t *testing.T) {
 
 func TestTrafficDetachFieldsReportsRDSDeletingCause(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{}
-	plan := planner.Output{TrafficForceNone: []string{"pg-poc-2"}}
+	plan := topology.Output{TrafficForceNone: []string{"pg-poc-2"}}
 	missing := []v1alpha1.MissingInstanceStatus{{
 		InstanceName: "pg-poc-2",
 		Reason:       v1alpha1.MissingInstanceReasonRDSDeleting,
@@ -121,7 +121,7 @@ func TestTrafficDetachFieldsReportsRDSDeletingCause(t *testing.T) {
 }
 
 func TestApplyTargetFieldsShowsDesiredMembership(t *testing.T) {
-	got := fieldsToMap(t, applyTargetFields(planner.Output{
+	got := fieldsToMap(t, applyTargetFields(topology.Output{
 		Instances: []domain.InstancePlan{{
 			InstanceObservation: domain.InstanceObservation{Name: "pg-poc-0", Role: domain.RoleWriter},
 			Healthy:             true,
@@ -187,7 +187,7 @@ func TestApplyLogMessageReportsReaderTrafficEnabled(t *testing.T) {
 		Healthy:       false,
 		ReadyReplicas: 2,
 	}}
-	plan := planner.Output{
+	plan := topology.Output{
 		Instances: []domain.InstancePlan{{
 			InstanceObservation: domain.InstanceObservation{Name: "pg-poc-2", Role: domain.RoleReader},
 			Healthy:             true,
@@ -243,11 +243,11 @@ func TestDiscoveryTopologyMessageDescribesReaderJoinAndMissing(t *testing.T) {
 }
 
 func TestFallbackTransitionMessage(t *testing.T) {
-	plan := planner.Output{Membership: domain.ServiceMembership{Writer: []string{"pg-poc-1"}}}
+	plan := topology.Output{Membership: domain.ServiceMembership{Writer: []string{"pg-poc-1"}}}
 	if got := fallbackTransitionMessage(false, true, plan); got != "reader fallback started: reader service now routes to writer pg-poc-1" {
 		t.Fatalf("fallback start message = %q", got)
 	}
-	recovered := planner.Output{
+	recovered := topology.Output{
 		Instances: []domain.InstancePlan{{
 			InstanceObservation: domain.InstanceObservation{Name: "pg-poc-0", Role: domain.RoleReader},
 			Healthy:             true,
@@ -266,7 +266,7 @@ func TestFallbackTransitionMessage(t *testing.T) {
 
 func TestTopologyEventMessageForPlanDescribesFailoverBothMoves(t *testing.T) {
 	report := topologyEventLog{Event: "failover", OldWriter: "pg-poc-1", NewWriter: "pg-poc-0"}
-	staged := planner.Output{Membership: domain.ServiceMembership{Writer: []string{"pg-poc-0"}, Reader: []string{"pg-poc-1"}}}
+	staged := topology.Output{Membership: domain.ServiceMembership{Writer: []string{"pg-poc-0"}, Reader: []string{"pg-poc-1"}}}
 	got := topologyEventMessageForPlan(report, staged, nil)
 	want := "failover applied: writer pg-poc-0 registered; old writer pg-poc-1 staged as reader, traffic off until healthy"
 	if got != want {

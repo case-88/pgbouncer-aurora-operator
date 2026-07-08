@@ -3,55 +3,13 @@ package controller
 import (
 	"context"
 
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/planner"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
-
-func countHealthy(health map[string]domain.HealthStatus) int {
-	count := 0
-	for _, status := range health {
-		if status.Healthy {
-			count++
-		}
-	}
-	return count
-}
-
-func countUnhealthy(health map[string]domain.HealthStatus) int {
-	count := 0
-	for _, status := range health {
-		if !status.Healthy {
-			count++
-		}
-	}
-	return count
-}
-
-func countPlanHealthy(instances []domain.InstancePlan) int {
-	count := 0
-	for _, instance := range instances {
-		if instance.Healthy {
-			count++
-		}
-	}
-	return count
-}
-
-func countPlanUnhealthy(instances []domain.InstancePlan) int {
-	count := 0
-	for _, instance := range instances {
-		if !instance.Healthy {
-			count++
-		}
-	}
-	return count
-}
 
 // healthFor decides whether to probe backends this tick and returns the health
 // map, whether it ran, whether the value is cached, and any probe error. It only
@@ -72,7 +30,7 @@ func (r *PgBouncerAuroraReconciler) healthFor(
 		return map[string]domain.HealthStatus{}, false, false, "", nil
 	}
 	if r.Monitor == nil {
-		return healthFromStatus(resource.Status.Instances), false, true, "", nil
+		return observe.HealthFromStatus(resource.Status.Instances), false, true, "", nil
 	}
 	shouldRunMonitor := monitorDue(resource, now) ||
 		topologyChanged(discovery.Instances, resource.Status.LastKnownTopology.Instances) ||
@@ -91,11 +49,11 @@ func (r *PgBouncerAuroraReconciler) healthFor(
 		if err != nil {
 			// A probe error must not detach traffic: fall back to cached health and
 			// surface the error string so status/logs record it and self-heal next tick.
-			return healthFromStatus(resource.Status.Instances), false, true, err.Error(), nil
+			return observe.HealthFromStatus(resource.Status.Instances), false, true, err.Error(), nil
 		}
 		return health, true, false, "", nil
 	}
-	return healthFromStatus(resource.Status.Instances), false, true, "", nil
+	return observe.HealthFromStatus(resource.Status.Instances), false, true, "", nil
 }
 
 func monitorDiscoveryInstances(resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, now metav1.Time) []domain.InstanceObservation {
@@ -103,7 +61,7 @@ func monitorDiscoveryInstances(resource *v1alpha1.PgBouncerAurora, discovery dom
 	if resource == nil || !discovery.Trusted || len(instances) == 0 {
 		return instances
 	}
-	prePlan := planner.Plan(planner.Input{
+	prePlan := topology.Plan(topology.Input{
 		Resource:         resource,
 		DiscoveryTrusted: discovery.Trusted,
 		Discovered:       instances,
@@ -144,47 +102,19 @@ func (r *PgBouncerAuroraReconciler) podReadinessChanged(ctx context.Context, res
 	return len(readyCounts) > 0, nil
 }
 
+// readyPodCounts consumes observe's single readiness source (observe.ReadyPodsByInstance)
+// rather than re-listing pods here: readiness is owned by observe, the controller
+// only adapts the per-instance counts to the int32 the status/failover paths use.
 func (r *PgBouncerAuroraReconciler) readyPodCounts(ctx context.Context, resource *v1alpha1.PgBouncerAurora) (map[string]int32, error) {
-	pods := &corev1.PodList{}
-	if err := r.List(ctx, pods, client.InNamespace(resource.Namespace), client.MatchingLabels{
-		render.LabelManagedBy: render.ManagedByValue,
-		render.LabelCluster:   render.ClusterLabelValue(resource.Name),
-	}); err != nil {
+	counts, err := observe.ReadyPodsByInstance(ctx, r.Client, resource)
+	if err != nil {
 		return nil, err
 	}
-	readyCounts := map[string]int32{}
-	for i := range pods.Items {
-		pod := &pods.Items[i]
-		if !podReady(pod) {
-			continue
-		}
-		instanceName := pod.Labels[render.LabelInstance]
-		if instanceName != "" {
-			readyCounts[instanceName]++
+	readyCounts := make(map[string]int32, len(counts))
+	for name, n := range counts {
+		if name != "" {
+			readyCounts[name] = int32(n)
 		}
 	}
 	return readyCounts, nil
-}
-
-func podReady(pod *corev1.Pod) bool {
-	if pod == nil || pod.DeletionTimestamp != nil {
-		return false
-	}
-	for _, condition := range pod.Status.Conditions {
-		if condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue {
-			return true
-		}
-	}
-	return false
-}
-
-func healthFromStatus(statuses []v1alpha1.InstanceStatus) map[string]domain.HealthStatus {
-	out := make(map[string]domain.HealthStatus, len(statuses))
-	for _, status := range statuses {
-		if status.InstanceName == "" {
-			continue
-		}
-		out[status.InstanceName] = domain.HealthStatus{Healthy: status.Healthy, FailureKind: status.FailureKind, Reason: status.Reason}
-	}
-	return out
 }

@@ -25,7 +25,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/apply/workload"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 )
 
@@ -35,6 +37,12 @@ type Discovery interface {
 
 type Monitor interface {
 	Check(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instances []domain.InstanceObservation) (map[string]domain.HealthStatus, error)
+	// ProbeGreen runs the tolerant blue/green green-side probe used during the
+	// prepared window to read write-readiness and the IP coordinate.
+	ProbeGreen(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instances []domain.InstanceObservation) map[string]domain.GreenProbe
+	// ProbeSwitchoverMetadata runs the Aurora fast-switchover metadata function
+	// (source 0) on the blue endpoint to read the TARGET switchover status.
+	ProbeSwitchoverMetadata(ctx context.Context, resource *v1alpha1.PgBouncerAurora, endpoint string, port int32) (observe.SwitchoverProbe, error)
 }
 
 type PgBouncerAuroraReconciler struct {
@@ -50,8 +58,17 @@ type PgBouncerAuroraReconciler struct {
 	ReconcileMinInterval    time.Duration
 	ScheduleEvents          <-chan event.GenericEvent
 	RDSMetadataRequests     chan<- RDSMetadataRefreshRequest
-	MetadataCompletions     *RDSMetadataCompletions
+	MetadataCompletions     *observe.RDSMetadataCompletions
 	Ownership               *OwnershipManager
+
+	// FixedWriter enables the v0.3 fixed-fixed-writer path when non-nil: the
+	// writer role is served by <cr>-writer with the config-agent, and no
+	// per-instance writer workload is rendered.
+	FixedWriter *workload.FixedWriterApplier
+
+	// BlueGreenCache is the metadata worker's blue/green observation shared
+	// into the planner glue (read-only here).
+	BlueGreenCache *observe.BlueGreenCache
 
 	lastReconcileMu        sync.Mutex
 	lastReconcileStarted   map[types.NamespacedName]time.Time
@@ -62,7 +79,6 @@ type PgBouncerAuroraReconciler struct {
 const (
 	defaultDiscoveryInterval = 3 * time.Second
 	defaultMonitorInterval   = 10 * time.Second
-	defaultFailoverWindow    = 30 * time.Second
 	failoverRefreshInterval  = 100 * time.Millisecond
 	minCheckInterval         = time.Second
 	defaultMaxReconciles     = 64
@@ -152,13 +168,17 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 
-	// Plan against a working copy whose failover window has been recomputed; the
-	// copy becomes the effective resource for the rest of the pass so status is
-	// projected once at the end.
-	resource, plan, err := r.planWithFailoverWindow(ctx, resource, obs, now)
+	// One decision entry: topology.Decide (via r.decide) produces the reader
+	// plan, effective failover window, writer target, and blue/green switch in a
+	// single pass. The effective window becomes part of the working resource copy
+	// so status is projected once at the end.
+	decision, slotCtx, err := r.decide(ctx, resource, obs, now)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	resource = resource.DeepCopy()
+	resource.Status.FailoverWindow = decision.FailoverWindow
+	plan := r.stripPerInstanceWriterMembership(decision.Planner)
 
 	missingInstances := obs.missing
 	shouldApply, applyReason, applyDetail, err := r.shouldApplyPlan(ctx, resource, plan, missingInstances, obs.discoveryRan, obs.monitorRan, now)
@@ -185,11 +205,29 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		)
 	}
 	if shouldApply {
-		missingInstances, err = r.applyPlan(ctx, resource, plan, obs, topologyEventReport(resource, plan), applyReason, applyDetail, now, log)
+		missingInstances, err = r.applyPlan(ctx, resource, plan, obs, slotCtx, topologyEventReport(resource, plan), applyReason, applyDetail, now, log)
 		if err != nil {
 			if IsNotClaimOwner(err) {
 				return ctrl.Result{}, nil
 			}
+			return ctrl.Result{}, err
+		}
+	}
+	if r.fixedWriterEnabled() {
+		// Runs every round, not only on apply: publishing is idempotent (the
+		// generation advances only on real change), the slot deployment must
+		// exist even when the reader-side plan has nothing to do, and reader
+		// desired configs must follow a blue/green switch without waiting
+		// for a membership change.
+		for _, instance := range activePlanInstances(plan.Instances) {
+			if instance.Role == v1alpha1.RoleWriter {
+				continue
+			}
+			if err := r.ensureReaderDesiredConfig(ctx, resource, instance, slotCtx, log); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		if err := r.finishFixedWriter(ctx, resource, slotCtx, obs, plan, now, log); err != nil {
 			return ctrl.Result{}, err
 		}
 	}

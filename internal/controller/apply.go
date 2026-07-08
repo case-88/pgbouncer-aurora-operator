@@ -18,29 +18,31 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
+	ctrl "sigs.k8s.io/controller-runtime"
+
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/planner"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
 
-func (r *PgBouncerAuroraReconciler) applyDesired(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output) error {
+func (r *PgBouncerAuroraReconciler) applyDesired(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan topology.Output, slotCtx *fixedWriterContext) error {
 	if shouldApplyRoleServicesBeforeWorkloads(plan) {
 		if err := r.applyReaderRoleService(ctx, resource, plan); err != nil {
 			return err
 		}
 	}
-	if err := r.applyDesiredWorkloads(ctx, resource, plan); err != nil {
+	if err := r.applyDesiredWorkloads(ctx, resource, plan, slotCtx); err != nil {
 		return err
 	}
 	return r.applyRoleServices(ctx, resource, plan)
 }
 
-func shouldApplyRoleServicesBeforeWorkloads(plan planner.Output) bool {
-	return plan.ReaderServiceMode == planner.ReaderServiceModeFallbackAny
+func shouldApplyRoleServicesBeforeWorkloads(plan topology.Output) bool {
+	return plan.ReaderServiceMode == topology.ReaderServiceModeFallbackAny
 }
 
-func (r *PgBouncerAuroraReconciler) applyDesiredWorkloads(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output) error {
+func (r *PgBouncerAuroraReconciler) applyDesiredWorkloads(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan topology.Output, slotCtx *fixedWriterContext) error {
 	authFileHash := ""
 	activeInstances := activePlanInstances(plan.Instances)
 	if len(activeInstances) > 0 {
@@ -48,10 +50,31 @@ func (r *PgBouncerAuroraReconciler) applyDesiredWorkloads(ctx context.Context, r
 	}
 	traffic := trafficIntentSet(plan)
 	for _, instance := range activeInstances {
-		cm := render.ConfigMap(resource, instance.InstanceObservation)
-		deployment := render.InstanceDeployment(render.InstanceRenderInput{Owner: resource, Instance: instance, AuthFileHash: authFileHash, Traffic: traffic[instance.Name]})
-		service := render.InstanceService(resource, instance)
-		for _, object := range []client.Object{cm, deployment, service} {
+		// Fixed writer mode: the writer role is served by the fixed
+		// <cr>-writer deployment, so no per-instance workload is rendered
+		// for the writer instance. Its reader-side resources appear through
+		// the normal reader-add path once it demotes.
+		if r.fixedWriterEnabled() && instance.Role == v1alpha1.RoleWriter {
+			continue
+		}
+		input := render.InstanceRenderInput{Owner: resource, Instance: instance, AuthFileHash: authFileHash, Traffic: traffic[instance.Name]}
+		objects := make([]client.Object, 0, 3)
+		if r.fixedWriterEnabled() && slotCtx != nil {
+			// Agent-managed reader: the desired ConfigMap must exist before
+			// the pod's init container runs, so publish it ahead of the
+			// deployment. Config changes and blue/green coordinate swaps
+			// flow through the agent's RELOAD, never through a rollout.
+			if err := r.ensureReaderDesiredConfig(ctx, resource, instance, slotCtx, ctrl.LoggerFrom(ctx)); err != nil {
+				return err
+			}
+			objects = append(objects, render.ReaderAgentDeployment(input, r.FixedWriter.AgentImage))
+		} else {
+			objects = append(objects,
+				render.ConfigMap(resource, instance.InstanceObservation),
+				render.InstanceDeployment(input))
+		}
+		objects = append(objects, render.InstanceService(resource, instance))
+		for _, object := range objects {
 			if err := r.setOwner(resource, object); err != nil {
 				return err
 			}
@@ -69,10 +92,10 @@ func (r *PgBouncerAuroraReconciler) applyDesiredWorkloads(ctx context.Context, r
 // applyRoleServices reconciles the Writer and Reader role Services. When the plan
 // is in Reader Fallback mode the Reader Service is rendered with the member-any
 // selector, which lets the writer receive reader traffic without a rollout.
-func (r *PgBouncerAuroraReconciler) applyRoleServices(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plans ...planner.Output) error {
+func (r *PgBouncerAuroraReconciler) applyRoleServices(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plans ...topology.Output) error {
 	readerFallbackAny := false
 	if len(plans) > 0 {
-		readerFallbackAny = plans[0].ReaderServiceMode == planner.ReaderServiceModeFallbackAny
+		readerFallbackAny = plans[0].ReaderServiceMode == topology.ReaderServiceModeFallbackAny
 	}
 	for _, role := range []v1alpha1.Role{v1alpha1.RoleWriter, v1alpha1.RoleReader} {
 		if err := r.applyRoleService(ctx, resource, role, readerFallbackAny); err != nil {
@@ -85,8 +108,8 @@ func (r *PgBouncerAuroraReconciler) applyRoleServices(ctx context.Context, resou
 	return nil
 }
 
-func (r *PgBouncerAuroraReconciler) applyReaderRoleService(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output) error {
-	return r.applyRoleService(ctx, resource, v1alpha1.RoleReader, plan.ReaderServiceMode == planner.ReaderServiceModeFallbackAny)
+func (r *PgBouncerAuroraReconciler) applyReaderRoleService(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan topology.Output) error {
+	return r.applyRoleService(ctx, resource, v1alpha1.RoleReader, plan.ReaderServiceMode == topology.ReaderServiceModeFallbackAny)
 }
 
 func (r *PgBouncerAuroraReconciler) applyRoleService(ctx context.Context, resource *v1alpha1.PgBouncerAurora, role v1alpha1.Role, readerFallbackAny bool) error {
@@ -100,7 +123,7 @@ func (r *PgBouncerAuroraReconciler) applyRoleService(ctx context.Context, resour
 	return r.applyObject(ctx, service)
 }
 
-func (r *PgBouncerAuroraReconciler) cleanupDisabledInstanceResources(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output) error {
+func (r *PgBouncerAuroraReconciler) cleanupDisabledInstanceResources(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan topology.Output) error {
 	for _, instance := range plan.Instances {
 		if !instance.Disabled {
 			continue
@@ -383,7 +406,7 @@ func servicePortKey(port corev1.ServicePort) string {
 //  7. apply role Services last.
 //
 // It returns the missing-instance set, updated if cleanup removed entries.
-func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, obs observation, eventReport topologyEventLog, applyReason string, applyDetail string, now metav1.Time, log logr.Logger) ([]v1alpha1.MissingInstanceStatus, error) {
+func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan topology.Output, obs observation, slotCtx *fixedWriterContext, eventReport topologyEventLog, applyReason string, applyDetail string, now metav1.Time, log logr.Logger) ([]v1alpha1.MissingInstanceStatus, error) {
 	missingInstances := obs.missing
 	// Re-verify ownership right before mutating: the claim may have moved to
 	// another operator since the pass began, and only the owner may write.
@@ -416,7 +439,7 @@ func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1a
 		log.Error(err, "patch pod membership failed")
 		return missingInstances, err
 	}
-	if err := r.applyDesiredWorkloads(ctx, resource, plan); err != nil {
+	if err := r.applyDesiredWorkloads(ctx, resource, plan, slotCtx); err != nil {
 		log.Error(err, "apply desired failed")
 		return missingInstances, err
 	}

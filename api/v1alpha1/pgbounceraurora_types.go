@@ -21,6 +21,22 @@ type PgBouncerAuroraSpec struct {
 	PgBouncer      PgBouncerSpec      `json:"pgbouncer,omitempty"`
 	Services       ServicesSpec       `json:"services,omitempty"`
 	TopologyPolicy TopologyPolicySpec `json:"topologyPolicy,omitempty"`
+	Agent          AgentSpec          `json:"agent,omitempty"`
+}
+
+// AgentSpec tunes the sidecar's pause-kill switch timing. All fields are
+// optional; unset values take documented defaults (drain 1500ms, pausePhase
+// 15s, podReclaim 30s). Zero-valued durations are read as "use the default",
+// so set a small non-zero drain (e.g. 1ms) for a near-immediate kill.
+type AgentSpec struct {
+	// Drain is the natural-drain grace between PAUSE and the first kill sweep.
+	Drain metav1.Duration `json:"drain,omitempty"`
+	// PausePhaseTimeout (T1) bounds the whole pause phase; on expiry the agent
+	// forces completion with a bare KILL and reloads.
+	PausePhaseTimeout metav1.Duration `json:"pausePhaseTimeout,omitempty"`
+	// PodReclaimTimeout (T2) is how long the operator tolerates a
+	// non-converging or stuck-paused agent before deleting its Pod.
+	PodReclaimTimeout metav1.Duration `json:"podReclaimTimeout,omitempty"`
 }
 
 type DiscoverySpec struct {
@@ -155,6 +171,7 @@ type PgBouncerAuroraStatus struct {
 	LastKnownTopology            TopologyStatus          `json:"lastKnownTopology,omitempty"`
 	LastAppliedMembership        MembershipStatus        `json:"lastAppliedMembership,omitempty"`
 	FailoverWindow               FailoverWindowStatus    `json:"failoverWindow,omitempty"`
+	BlueGreenWindow              BlueGreenWindowStatus   `json:"blueGreenWindow,omitempty"`
 	ServiceSummary               ServiceSummaryStatus    `json:"serviceSummary,omitempty"`
 	MissingInstances             []MissingInstanceStatus `json:"missingInstances,omitempty"`
 	Instances                    []InstanceStatus        `json:"instances,omitempty"`
@@ -190,6 +207,28 @@ type FailoverWindowStatus struct {
 	NewWriter string       `json:"newWriter,omitempty"`
 	StartedAt *metav1.Time `json:"startedAt,omitempty"`
 	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
+}
+
+// BlueGreenWindowStatus marks the special-handling window of a confirmed
+// blue/green switchover. While it is open the failover window must not open:
+// one topology disturbance is handled by exactly one scenario.
+type BlueGreenWindowStatus struct {
+	Reason    string       `json:"reason,omitempty"`
+	StartedAt *metav1.Time `json:"startedAt,omitempty"`
+	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
+	// Suspected marks the early-opened suspicion phase: source 1 condition 1
+	// (blue writer write-locked) opened the window before the switch is
+	// confirmed. While suspected the settle logic is skipped (nothing has moved
+	// to green yet) and the green config is only staged, not activated. A
+	// confirming signal clears this and the window becomes a normal switch
+	// window; expiry closes it and reverts the staging.
+	Suspected bool `json:"suspected,omitempty"`
+	// SettledTicks counts consecutive reconcile passes in which the settle
+	// conditions held (canonical-only roster, every deployment back on its
+	// canonical endpoint). The window closes once the required streak is
+	// reached; any unsettled pass resets it. Kept in status so a restarted
+	// operator continues the same count.
+	SettledTicks int32 `json:"settledTicks,omitempty"`
 }
 
 const MissingInstanceReasonRDSDeleting = "rds-deleting"
@@ -398,6 +437,7 @@ func deepCopyStatus(in PgBouncerAuroraStatus) PgBouncerAuroraStatus {
 	out.LastAppliedMembership.Writer = cloneStringSlice(in.LastAppliedMembership.Writer)
 	out.LastAppliedMembership.Reader = cloneStringSlice(in.LastAppliedMembership.Reader)
 	out.FailoverWindow = cloneFailoverWindowStatus(in.FailoverWindow)
+	out.BlueGreenWindow = cloneBlueGreenWindowStatus(in.BlueGreenWindow)
 	out.MissingInstances = cloneMissingInstanceStatuses(in.MissingInstances)
 	out.Instances = cloneInstanceStatuses(in.Instances)
 	out.Conditions = cloneConditions(in.Conditions)
@@ -405,6 +445,17 @@ func deepCopyStatus(in PgBouncerAuroraStatus) PgBouncerAuroraStatus {
 }
 
 func cloneFailoverWindowStatus(in FailoverWindowStatus) FailoverWindowStatus {
+	out := in
+	if in.StartedAt != nil {
+		out.StartedAt = in.StartedAt.DeepCopy()
+	}
+	if in.ExpiresAt != nil {
+		out.ExpiresAt = in.ExpiresAt.DeepCopy()
+	}
+	return out
+}
+
+func cloneBlueGreenWindowStatus(in BlueGreenWindowStatus) BlueGreenWindowStatus {
 	out := in
 	if in.StartedAt != nil {
 		out.StartedAt = in.StartedAt.DeepCopy()

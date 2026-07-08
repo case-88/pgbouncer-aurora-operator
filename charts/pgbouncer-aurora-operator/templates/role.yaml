@@ -26,7 +26,9 @@ rules:
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["get", "list", "watch", "patch"]
+    # delete: the v0.3 writer-slot escalation ladder reclaims a stuck agent
+    # Pod (paused or unconverged past T2) by deleting it.
+    verbs: ["get", "list", "watch", "patch", "delete"]
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
     verbs: ["get", "list", "watch"]

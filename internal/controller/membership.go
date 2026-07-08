@@ -12,8 +12,8 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/planner"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
 
 func membershipChanged(a, b []string) bool {
@@ -35,7 +35,7 @@ func membershipChanged(a, b []string) bool {
 // removals). Adding first means a Pod gains Service traffic as soon as possible
 // and we never transiently strip a still-valid membership between the passes.
 // Only Pods that survived the additions pass (still present) are reconciled exactly.
-func (r *PgBouncerAuroraReconciler) patchPodMembership(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, nowValues ...metav1.Time) error {
+func (r *PgBouncerAuroraReconciler) patchPodMembership(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan topology.Output, missingInstances []v1alpha1.MissingInstanceStatus, nowValues ...metav1.Time) error {
 	pods := &corev1.PodList{}
 	if err := r.List(ctx, pods, client.InNamespace(resource.Namespace), client.MatchingLabels{
 		render.LabelManagedBy: render.ManagedByValue,
@@ -295,7 +295,7 @@ func instanceRoleSet(instances []domain.InstancePlan) map[string]v1alpha1.Role {
 // a deliberate hold the monitor must never wake. Absent that, a Writer always
 // serves traffic (it is not detached on monitor failure), while a Reader only
 // serves when it is both healthy and has all desired Pods Ready.
-func trafficIntentSet(plan planner.Output) map[string]string {
+func trafficIntentSet(plan topology.Output) map[string]string {
 	out := make(map[string]string, len(plan.Instances))
 	forceTrue := domain.StringSet(plan.TrafficForceTrue)
 	forceNone := domain.StringSet(plan.TrafficForceNone)
@@ -332,15 +332,10 @@ func trafficIntentSet(plan planner.Output) map[string]string {
 	return out
 }
 
+// activePlanInstances forwards to topology.ActivePlanInstances so the "which
+// instances are active" judgment lives in exactly one place.
 func activePlanInstances(instances []domain.InstancePlan) []domain.InstancePlan {
-	out := make([]domain.InstancePlan, 0, len(instances))
-	for _, instance := range instances {
-		if instance.Disabled {
-			continue
-		}
-		out = append(out, instance)
-	}
-	return out
+	return topology.ActivePlanInstances(instances)
 }
 
 // trafficDetachedInstancesAt returns instances that satisfied the missing
@@ -352,8 +347,8 @@ func activePlanInstances(instances []domain.InstancePlan) []domain.InstancePlan 
 // missingInstances must be the slice computed by the current reconcile (not
 // resource.Status.MissingInstances) so detachment applies in the same
 // reconcile that crosses the threshold.
-func trafficDetachedInstancesAt(resource *v1alpha1.PgBouncerAurora, plan planner.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) map[string]bool {
-	return planner.InstanceLifecycleStateFor(resource, plan, missingInstances, now).TrafficDetached
+func trafficDetachedInstancesAt(resource *v1alpha1.PgBouncerAurora, plan topology.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) map[string]bool {
+	return topology.InstanceLifecycleStateFor(resource, plan, missingInstances, now).TrafficDetached
 }
 
 func setBoolLabel(labels map[string]string, key string, value bool) {

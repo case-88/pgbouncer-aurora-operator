@@ -65,6 +65,23 @@ func FailoverWindowActive(resource *v1alpha1.PgBouncerAurora, now metav1.Time) b
 		resource.Status.FailoverWindow.ExpiresAt.After(now.Time)
 }
 
+// BlueGreenWindowActive reports whether a confirmed blue/green switchover's
+// special-handling window is open. While it is, failover-window handling is
+// suppressed so exactly one scenario owns the transition.
+func BlueGreenWindowActive(resource *v1alpha1.PgBouncerAurora, now metav1.Time) bool {
+	return resource != nil &&
+		!now.Time.IsZero() &&
+		resource.Status.BlueGreenWindow.ExpiresAt != nil &&
+		resource.Status.BlueGreenWindow.ExpiresAt.After(now.Time)
+}
+
+// FastModeWindowActive reports whether any special-handling window that
+// demands the fast (100ms) discovery/monitor cadence is open: a failover
+// window or a blue/green window. Both track sub-second topology movement.
+func FastModeWindowActive(resource *v1alpha1.PgBouncerAurora, now metav1.Time) bool {
+	return FailoverWindowActive(resource, now) || BlueGreenWindowActive(resource, now)
+}
+
 // RemoveAfterMissingCount returns spec.topologyPolicy.removeAfterMissingCount
 // or the default debounce count.
 func RemoveAfterMissingCount(resource *v1alpha1.PgBouncerAurora) int32 {

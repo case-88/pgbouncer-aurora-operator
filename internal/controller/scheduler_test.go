@@ -14,8 +14,8 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/planner"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
 
 func TestSchedulerEnqueuesDueResources(t *testing.T) {
@@ -105,7 +105,7 @@ func TestSchedulerFailoverFastLaneIsolatesActiveWindow(t *testing.T) {
 	resource := sampleResource()
 	resource.Status.ObservedGeneration = resource.Generation
 	old := metav1.NewTime(time.Now().Add(-2 * failoverRefreshInterval))
-	expires := metav1.NewTime(time.Now().Add(defaultFailoverWindow))
+	expires := metav1.NewTime(time.Now().Add(topology.DefaultFailoverWindow))
 	resource.Status.LastDiscoveryTime = &old
 	resource.Status.LastMonitorTime = &old
 	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{{
@@ -156,7 +156,7 @@ func TestSchedulerMonitorStatusSkipsStaleTopologySnapshot(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(current).Build()
 	scheduler := Scheduler{Client: c}
 	oldDiscovery := domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{Name: "db-old", Endpoint: "db-old.example", Port: 5432, Role: domain.RoleWriter}}}
-	oldPlan := planner.Output{Instances: []domain.InstancePlan{{InstanceObservation: oldDiscovery.Instances[0], Healthy: true}}}
+	oldPlan := topology.Output{Instances: []domain.InstancePlan{{InstanceObservation: oldDiscovery.Instances[0], Healthy: true}}}
 
 	if err := scheduler.updateMonitorStatus(ctx, logr.Discard(), oldSnapshot, oldDiscovery, oldPlan, "", metav1.Now()); err != nil {
 		t.Fatal(err)
@@ -198,8 +198,8 @@ func TestSchedulerDiscoveryStatusOpensFailoverWindow(t *testing.T) {
 	if window.OldWriter != "db-old" || window.NewWriter != "db-new" || window.StartedAt == nil || window.ExpiresAt == nil {
 		t.Fatalf("failover window was not opened: %#v", window)
 	}
-	if got := window.ExpiresAt.Sub(window.StartedAt.Time); got != defaultFailoverWindow {
-		t.Fatalf("failover window duration = %s, want %s", got, defaultFailoverWindow)
+	if got := window.ExpiresAt.Sub(window.StartedAt.Time); got != topology.DefaultFailoverWindow {
+		t.Fatalf("failover window duration = %s, want %s", got, topology.DefaultFailoverWindow)
 	}
 }
 
@@ -248,7 +248,7 @@ func TestSchedulerMonitorStatusSkipsOlderJobSnapshot(t *testing.T) {
 	current.Status.Instances = []v1alpha1.InstanceStatus{{InstanceName: "db-1", Healthy: true, Reason: "new"}}
 	oldSnapshot := current.DeepCopy()
 	oldDiscovery := domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleWriter}}}
-	oldPlan := planner.Output{Instances: []domain.InstancePlan{{InstanceObservation: oldDiscovery.Instances[0], Healthy: false, Reason: "old"}}}
+	oldPlan := topology.Output{Instances: []domain.InstancePlan{{InstanceObservation: oldDiscovery.Instances[0], Healthy: false, Reason: "old"}}}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(current).Build()
 	scheduler := Scheduler{Client: c}
 
@@ -280,7 +280,7 @@ func TestSchedulerMonitorStatusOpensFailoverWindowOnWriterRoleMismatch(t *testin
 		{Name: "db-old", Endpoint: "db-old.example", Port: 5432, Role: domain.RoleWriter},
 		{Name: "db-new", Endpoint: "db-new.example", Port: 5432, Role: domain.RoleReader},
 	}}
-	plan := planner.Output{Instances: []domain.InstancePlan{{
+	plan := topology.Output{Instances: []domain.InstancePlan{{
 		InstanceObservation: domain.InstanceObservation{Name: "db-old", Endpoint: "db-old.example", Port: 5432, Role: domain.RoleWriter},
 		RawHealthy:          false,
 		Healthy:             false,
@@ -522,7 +522,7 @@ func TestSchedulerMonitorStatusDoesNotPersistReconstructedFailoverWindow(t *test
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource).Build()
 	scheduler := Scheduler{Client: c}
 	discovery := domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{Name: "db-new", Endpoint: "db-new.example", Port: 5432, Role: domain.RoleWriter}}}
-	plan := planner.Output{
+	plan := topology.Output{
 		Instances:  []domain.InstancePlan{{InstanceObservation: discovery.Instances[0], Healthy: true, ReadyReplicas: 1}},
 		Membership: domain.ServiceMembership{Writer: []string{"db-new"}, Reader: []string{"db-new"}},
 	}

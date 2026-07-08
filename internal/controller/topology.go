@@ -9,6 +9,7 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
 func discoveryInterval(resource *v1alpha1.PgBouncerAurora) time.Duration {
@@ -90,7 +91,7 @@ func discoveryFailureThreshold(resource *v1alpha1.PgBouncerAurora) int32 {
 // signal: even inside the interval, a metadata refresh that completed after
 // the last discovery run makes discovery due now, so the fresh metadata is
 // consumed immediately instead of on the next tick.
-func discoveryMetadataDue(resource *v1alpha1.PgBouncerAurora, completions *RDSMetadataCompletions, now metav1.Time) bool {
+func discoveryMetadataDue(resource *v1alpha1.PgBouncerAurora, completions *observe.RDSMetadataCompletions, now metav1.Time) bool {
 	if discoveryDue(resource, now) {
 		return true
 	}
@@ -111,19 +112,20 @@ func monitorDue(resource *v1alpha1.PgBouncerAurora, now metav1.Time) bool {
 }
 
 // effectiveDiscoveryInterval collapses the discovery cadence to the fast
-// failover-refresh interval while a failover window is open, so the operator
-// tracks the new writer with sub-second latency instead of the normal interval.
+// refresh interval while a failover or blue/green window is open, so the
+// operator tracks the moving topology with sub-second latency.
 func effectiveDiscoveryInterval(resource *v1alpha1.PgBouncerAurora, now metav1.Time) time.Duration {
-	if domain.FailoverWindowActive(resource, now) {
+	if domain.FastModeWindowActive(resource, now) {
 		return failoverRefreshInterval
 	}
 	return discoveryInterval(resource)
 }
 
-// effectiveMonitorInterval mirrors effectiveDiscoveryInterval: during a failover
-// window the monitor probes fast so a recovered backend can rejoin traffic quickly.
+// effectiveMonitorInterval mirrors effectiveDiscoveryInterval: during a
+// failover or blue/green window the monitor probes fast so recovering and
+// green backends can be judged quickly.
 func effectiveMonitorInterval(resource *v1alpha1.PgBouncerAurora, now metav1.Time) time.Duration {
-	if domain.FailoverWindowActive(resource, now) {
+	if domain.FastModeWindowActive(resource, now) {
 		return failoverRefreshInterval
 	}
 	return monitorInterval(resource)
