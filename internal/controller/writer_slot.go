@@ -45,7 +45,7 @@ type fixedWriterContext struct {
 	// bgObs is the blue/green observation the switch decision was composed
 	// from. The window logic needs its raw signals (BlueWriterWriteLocked) that
 	// the composed switch output does not carry.
-	bgObs topology.BlueGreenObservation
+	bgObs observe.BlueGreenObservation
 	// windowActive reflects the window state at the start of the pass, which
 	// is what apply-mode decisions must use: the pass that confirms a switch
 	// still publishes the coordinate jump with the standard pause procedure.
@@ -107,7 +107,7 @@ func (r *PgBouncerAuroraReconciler) decide(ctx context.Context, resource *v1alph
 	}
 	windowActive := domain.BlueGreenWindowActive(resource, now)
 	tuning := resolveAgentTuning(resource)
-	bgObs := r.blueGreenObservation(resource, obs)
+	bgObs := r.observer().BlueGreenObservation(resource, obs.discovery, obs.health, obs.greenProbes, obs.switchover)
 	snapshot.CurrentWriterBackendHost = published.BackendHost
 	snapshot.BlueGreenWindowActive = windowActive
 	snapshot.BlueGreen = bgObs
@@ -201,107 +201,6 @@ func (r *PgBouncerAuroraReconciler) finishFixedWriter(ctx context.Context, resou
 // switch decision's minimal view.
 func toTopologyPublished(p apply.PublishedState) topology.Published {
 	return topology.Published{BackendHost: p.BackendHost, Generation: p.Generation, PublishedAt: p.PublishedAt}
-}
-
-// blueGreenObservation assembles the blue/green inputs for the composer from
-// the metadata worker's cache: deployment presence, the blue->green member
-// mapping (green instance endpoints as coordinates; the IP map upgrade rides
-// on green monitoring later), switchover progress, and green-only members.
-// SQL discovery's green-alias signal stays as the fallback when the cache
-// has nothing yet.
-func (r *PgBouncerAuroraReconciler) blueGreenObservation(resource *v1alpha1.PgBouncerAurora, obs observation) topology.BlueGreenObservation {
-	observed := topology.BlueGreenObservation{
-		DeploymentKnown: obs.discovery.BlueGreenAliasDetected,
-	}
-	if r.BlueGreenCache == nil {
-		return observed
-	}
-	state, ok := r.BlueGreenCache.Get(strings.TrimSpace(resource.Spec.Discovery.ClusterName))
-	if !ok || state.SwitchoverCompleted() {
-		return observed
-	}
-	domainName := strings.TrimSpace(resource.Spec.Discovery.DomainName)
-	port := resource.Spec.Discovery.Port
-	if port == 0 {
-		port = 5432
-	}
-	observed.DeploymentKnown = true
-	// Source 0 (the fast-switchover metadata function) is the primary START
-	// signal; the RDS describe-cache status backs it. Either one confirms.
-	observed.SwitchoverInProgress = obs.switchover.Started || state.SwitchoverInProgress()
-
-	// greenCoordinate prefers the probed VPC-internal IP (which tracks the
-	// green side across the window and any mid-window re-address), and falls
-	// back to the green endpoint name when the IP was not readable — the IP is
-	// only valid inside the VPC, so an unprobed member routes by name.
-	greenCoordinate := func(greenName string) (string, int32) {
-		coordPort := observe.GreenMemberPort(state, greenName, port)
-		if probe, ok := obs.greenProbes[greenName]; ok && probe.Address != "" {
-			return probe.Address, coordPort
-		}
-		return greenName + "." + domainName, coordPort
-	}
-
-	observed.GreenEndpoints = map[string]string{}
-	observed.GreenEndpointPorts = map[string]int32{}
-	for blue, green := range state.PairsByBlueInstance {
-		host, greenPort := greenCoordinate(green)
-		observed.GreenEndpoints[blue] = host
-		observed.GreenEndpointPorts[blue] = greenPort
-	}
-
-	// Old-engine detector inputs and the resume gate come from probes: the
-	// green writer is the counterpart of the trusted blue writer.
-	blueWriter := domain.SingleDiscoveredWriter(obs.discovery.Instances)
-	if blueWriter != "" {
-		if greenWriter, ok := state.PairsByBlueInstance[blueWriter]; ok {
-			probe := obs.greenProbes[greenWriter]
-			observed.GreenWriterProbeOK = probe.Reachable
-			observed.GreenWriterReadWrite = probe.ReadWrite
-		}
-	}
-	// The coordinated-outage confirmation must rest on observed failure, not on
-	// absence of data: a missing health entry (cold cache, monitor error) or an
-	// untrusted topology is not evidence that blue failed, and treating it as
-	// such could affirm a switch before blue actually goes down.
-	if obs.discovery.Trusted {
-		if blueWriter != "" {
-			observed.BlueWriterFailing = blueInstanceProbedUnhealthy(obs.health, blueWriter)
-			// Source 1 condition 1: the writer is up (healthy) but read_only —
-			// writes deliberately disabled, the cutover's first move.
-			if writer, ok := obs.health[blueWriter]; ok && writer.Healthy && writer.ReadOnly {
-				observed.BlueWriterWriteLocked = true
-			}
-		}
-		observed.BlueReadersFailing = blueReadersAllProbedFailing(obs)
-	}
-	return observed
-}
-
-// blueInstanceProbedUnhealthy is true only when the instance was actually
-// probed and reported unhealthy. A missing entry returns false: absence of a
-// fresh probe is not evidence of failure, so it can never affirm a switch.
-func blueInstanceProbedUnhealthy(health map[string]domain.HealthStatus, name string) bool {
-	status, ok := health[name]
-	return ok && !status.Healthy
-}
-
-// blueReadersAllProbedFailing is true when there is at least one blue reader
-// and every one of them was probed and reported unhealthy. If any reader lacks
-// a fresh probe result, it returns false — a coordinated outage cannot be
-// affirmed on partial data.
-func blueReadersAllProbedFailing(obs observation) bool {
-	readers := 0
-	for _, instance := range obs.discovery.Instances {
-		if instance.Role != domain.RoleReader {
-			continue
-		}
-		readers++
-		if !blueInstanceProbedUnhealthy(obs.health, instance.Name) {
-			return false
-		}
-	}
-	return readers > 0
 }
 
 // ensureReaderDesiredConfig publishes a reader's desired ConfigMap when its

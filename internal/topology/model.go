@@ -8,6 +8,7 @@ import (
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -36,47 +37,13 @@ type Snapshot struct {
 	// apply as a plain reload, never as a client-visible pause.
 	BlueGreenWindowActive bool
 
-	// BlueGreen carries the prepared-mode observations. Zero value means no
-	// blue/green deployment is known for this cluster.
-	BlueGreen BlueGreenObservation
+	// BlueGreen carries the prepared-mode observations (derived by observe).
+	// Zero value means no blue/green deployment is known for this cluster.
+	BlueGreen observe.BlueGreenObservation
 
 	// AgentTuning is the CR-configured drain/T1 timing the writer and reader
 	// slot decisions stamp into the desired config. Zero fields default.
 	AgentTuning AgentTuning
-}
-
-// BlueGreenObservation is what the observe layer knows about an in-flight
-// blue/green deployment: whether one exists, and the green side's identity
-// coordinates collected during prepared mode.
-type BlueGreenObservation struct {
-	// DeploymentKnown is true while describe-blue-green-deployments reports a
-	// deployment for this cluster ARN.
-	DeploymentKnown bool
-	// GreenEndpoints maps blue instance name -> its green counterpart's
-	// stable coordinate (IP when the map is warm, green endpoint name as the
-	// downgrade path). Empty entries mean the map is not usable yet.
-	GreenEndpoints map[string]string
-	// GreenEndpointPorts maps blue instance name -> its green counterpart's
-	// port. A green cluster can listen on a port other than the CR's discovery
-	// port, so the switch must carry it; missing entries default downstream.
-	GreenEndpointPorts map[string]int32
-	// GreenWriterProbeOK / BlueProbesFailing feed the old-engine switch
-	// detector: a coordinated blue outage with green still answering.
-	GreenWriterProbeOK bool
-	// GreenWriterReadWrite means the green writer answered a probe with
-	// read-write open — the resume gate for the fixed writer's hold.
-	GreenWriterReadWrite bool
-	BlueWriterFailing    bool
-	BlueReadersFailing   bool
-	// BlueWriterWriteLocked is source 1 condition 1: the blue writer is
-	// reachable but reports read_only=true (writes deliberately disabled), which
-	// during a prepared window is the earliest sign a cutover has begun. It only
-	// opens the suspicion window and stages the green config; confirmation still
-	// needs source 0, the describe status, or the green writer opening.
-	BlueWriterWriteLocked bool
-	// SwitchoverInProgress is the new-engine path: the metadata function
-	// reported SWITCHOVER_IN_PROGRESS (or later) directly.
-	SwitchoverInProgress bool
 }
 
 // WriterTarget is the desired state of the fixed <cr>-writer deployment's

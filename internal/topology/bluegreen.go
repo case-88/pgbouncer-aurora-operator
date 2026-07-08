@@ -93,7 +93,7 @@ func BlueGreenSwitchDesired(snapshot Snapshot) BlueGreenSwitch {
 // no usable green coordinate is warm yet it still confirms but with empty
 // targets, tagging the reason so the caller can surface the degraded state
 // rather than guess a target.
-func confirmedSwitch(bg BlueGreenObservation, reason string) BlueGreenSwitch {
+func confirmedSwitch(bg observe.BlueGreenObservation, reason string) BlueGreenSwitch {
 	targets := map[string]string{}
 	targetPorts := map[string]int32{}
 	for blue, green := range bg.GreenEndpoints {
@@ -364,7 +364,7 @@ type Published struct {
 // plan, and the two discovery bits the settle judgment reads.
 type ConductInput struct {
 	Decision               Decision
-	BlueGreen              BlueGreenObservation
+	BlueGreen              observe.BlueGreenObservation
 	Plan                   Output
 	DiscoveryTrusted       bool
 	BlueGreenAliasDetected bool

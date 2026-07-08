@@ -145,3 +145,111 @@ func greenReadWriteProbe(ctx context.Context, db *sql.DB) domain.GreenProbe {
 	}
 	return probe
 }
+
+// BlueGreenObservation is what the observe layer knows about an in-flight
+// blue/green switch this reconcile: deployment presence, the blue->green
+// coordinate map, switchover progress, and the source-0/1/2 probe signals.
+// topology decides on these; it does not re-derive them.
+type BlueGreenObservation struct {
+	// DeploymentKnown is true while describe-blue-green-deployments reports a
+	// deployment for this cluster ARN.
+	DeploymentKnown bool
+	// GreenEndpoints maps blue instance name -> its green counterpart's
+	// stable coordinate (IP when the map is warm, green endpoint name as the
+	// downgrade path). Empty entries mean the map is not usable yet.
+	GreenEndpoints map[string]string
+	// GreenEndpointPorts maps blue instance name -> its green counterpart's
+	// port. A green cluster can listen on a port other than the CR's discovery
+	// port, so the switch must carry it; missing entries default downstream.
+	GreenEndpointPorts map[string]int32
+	// GreenWriterProbeOK / BlueProbesFailing feed the old-engine switch
+	// detector: a coordinated blue outage with green still answering.
+	GreenWriterProbeOK bool
+	// GreenWriterReadWrite means the green writer answered a probe with
+	// read-write open — the resume gate for the fixed writer's hold.
+	GreenWriterReadWrite bool
+	BlueWriterFailing    bool
+	BlueReadersFailing   bool
+	// BlueWriterWriteLocked is source 1 condition 1: the blue writer is
+	// reachable but reports read_only=true (writes deliberately disabled), which
+	// during a prepared window is the earliest sign a cutover has begun. It only
+	// opens the suspicion window and stages the green config; confirmation still
+	// needs source 0, the describe status, or the green writer opening.
+	BlueWriterWriteLocked bool
+	// SwitchoverInProgress is the new-engine path: the metadata function
+	// reported SWITCHOVER_IN_PROGRESS (or later) directly.
+	SwitchoverInProgress bool
+}
+
+// BlueGreenObservation assembles the blue/green switch signals from the
+// metadata worker's cache and this pass's probes/health: deployment presence,
+// the blue->green member coordinate map (probed VPC IP when warm, green
+// endpoint name as the downgrade), switchover progress, and the source-0/1/2
+// confirmation signals. Pure observation — it derives what is true; topology
+// (BlueGreenSwitchDesired) decides what to do about it.
+func (o *Observer) BlueGreenObservation(resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, health map[string]domain.HealthStatus, greenProbes map[string]domain.GreenProbe, switchover SwitchoverSignal) BlueGreenObservation {
+	observed := BlueGreenObservation{DeploymentKnown: discovery.BlueGreenAliasDetected}
+	if o.BlueGreenCache == nil {
+		return observed
+	}
+	state, ok := o.BlueGreenCache.Get(strings.TrimSpace(resource.Spec.Discovery.ClusterName))
+	if !ok || state.SwitchoverCompleted() {
+		return observed
+	}
+	domainName := strings.TrimSpace(resource.Spec.Discovery.DomainName)
+	port := resource.Spec.Discovery.Port
+	if port == 0 {
+		port = 5432
+	}
+	observed.DeploymentKnown = true
+	// Source 0 (the fast-switchover metadata function) is the primary START
+	// signal; the RDS describe-cache status backs it. Either one confirms.
+	observed.SwitchoverInProgress = switchover.Started || state.SwitchoverInProgress()
+
+	// greenCoordinate prefers the probed VPC-internal IP (which tracks the
+	// green side across the window and any mid-window re-address), and falls
+	// back to the green endpoint name when the IP was not readable — the IP is
+	// only valid inside the VPC, so an unprobed member routes by name.
+	greenCoordinate := func(greenName string) (string, int32) {
+		coordPort := GreenMemberPort(state, greenName, port)
+		if probe, ok := greenProbes[greenName]; ok && probe.Address != "" {
+			return probe.Address, coordPort
+		}
+		return greenName + "." + domainName, coordPort
+	}
+
+	observed.GreenEndpoints = map[string]string{}
+	observed.GreenEndpointPorts = map[string]int32{}
+	for blue, green := range state.PairsByBlueInstance {
+		host, greenPort := greenCoordinate(green)
+		observed.GreenEndpoints[blue] = host
+		observed.GreenEndpointPorts[blue] = greenPort
+	}
+
+	// Old-engine detector inputs and the resume gate come from probes: the
+	// green writer is the counterpart of the trusted blue writer.
+	blueWriter := domain.SingleDiscoveredWriter(discovery.Instances)
+	if blueWriter != "" {
+		if greenWriter, ok := state.PairsByBlueInstance[blueWriter]; ok {
+			probe := greenProbes[greenWriter]
+			observed.GreenWriterProbeOK = probe.Reachable
+			observed.GreenWriterReadWrite = probe.ReadWrite
+		}
+	}
+	// The coordinated-outage confirmation must rest on observed failure, not on
+	// absence of data: a missing health entry (cold cache, monitor error) or an
+	// untrusted topology is not evidence that blue failed, and treating it as
+	// such could affirm a switch before blue actually goes down.
+	if discovery.Trusted {
+		if blueWriter != "" {
+			observed.BlueWriterFailing = BlueInstanceProbedUnhealthy(health, blueWriter)
+			// Source 1 condition 1: the writer is up (healthy) but read_only —
+			// writes deliberately disabled, the cutover's first move.
+			if writer, ok := health[blueWriter]; ok && writer.Healthy && writer.ReadOnly {
+				observed.BlueWriterWriteLocked = true
+			}
+		}
+		observed.BlueReadersFailing = BlueReadersAllProbedFailing(discovery.Instances, health)
+	}
+	return observed
+}

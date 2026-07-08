@@ -142,3 +142,29 @@ func HealthFromStatus(statuses []v1alpha1.InstanceStatus) map[string]domain.Heal
 	}
 	return out
 }
+
+// BlueInstanceProbedUnhealthy is true only when the instance was actually
+// probed and reported unhealthy. A missing entry returns false: absence of a
+// fresh probe is not evidence of failure, so it can never affirm a switch.
+func BlueInstanceProbedUnhealthy(health map[string]domain.HealthStatus, name string) bool {
+	status, ok := health[name]
+	return ok && !status.Healthy
+}
+
+// BlueReadersAllProbedFailing is true when there is at least one blue reader
+// and every one of them was probed and reported unhealthy. If any reader lacks
+// a fresh probe result, it returns false — a coordinated outage cannot be
+// affirmed on partial data.
+func BlueReadersAllProbedFailing(instances []domain.InstanceObservation, health map[string]domain.HealthStatus) bool {
+	readers := 0
+	for _, instance := range instances {
+		if instance.Role != domain.RoleReader {
+			continue
+		}
+		readers++
+		if !BlueInstanceProbedUnhealthy(health, instance.Name) {
+			return false
+		}
+	}
+	return readers > 0
+}

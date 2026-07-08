@@ -38,6 +38,12 @@ func (m twoTierMonitor) ProbeGreen(_ context.Context, _ *v1alpha1.PgBouncerAuror
 	return out
 }
 
+// obsBG runs the observe-layer blue/green derivation the pump feeds to topology,
+// from a controller observation snapshot the tests already build.
+func obsBG(cache *observe.BlueGreenCache, resource *v1alpha1.PgBouncerAurora, obs observation) observe.BlueGreenObservation {
+	return (&observe.Observer{BlueGreenCache: cache}).BlueGreenObservation(resource, obs.discovery, obs.health, obs.greenProbes, obs.switchover)
+}
+
 func TestProbeGreenMembersDropsUnreachableIP(t *testing.T) {
 	cache := observe.NewBlueGreenCache()
 	cache.Set("bg-cluster", observe.BlueGreenState{
@@ -82,7 +88,6 @@ func TestBlueGreenObservationDerivesProbeSignals(t *testing.T) {
 	resource.Spec.Discovery.DomainName = "x.rds"
 	resource.Spec.Discovery.Port = 5432
 
-	r := &PgBouncerAuroraReconciler{BlueGreenCache: cache}
 	obs := observation{
 		discovery: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{
 			{Name: "pg-0", Role: domain.RoleWriter},
@@ -99,7 +104,7 @@ func TestBlueGreenObservationDerivesProbeSignals(t *testing.T) {
 		},
 	}
 
-	got := r.blueGreenObservation(resource, obs)
+	got := obsBG(cache, resource, obs)
 
 	if !got.GreenWriterProbeOK || !got.GreenWriterReadWrite {
 		t.Fatalf("green writer signals must reflect the probe: %+v", got)
@@ -128,7 +133,6 @@ func TestBlueGreenObservationColdHealthDoesNotConfirmSwitch(t *testing.T) {
 	resource.Spec.Discovery.ClusterName = "bg-cluster"
 	resource.Spec.Discovery.DomainName = "x.rds"
 
-	r := &PgBouncerAuroraReconciler{BlueGreenCache: cache}
 	obs := observation{
 		discovery: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{
 			{Name: "pg-0", Role: domain.RoleWriter},
@@ -136,7 +140,7 @@ func TestBlueGreenObservationColdHealthDoesNotConfirmSwitch(t *testing.T) {
 		}},
 		health: map[string]domain.HealthStatus{}, // cold: nothing probed yet
 	}
-	got := r.blueGreenObservation(resource, obs)
+	got := obsBG(cache, resource, obs)
 	if got.BlueWriterFailing || got.BlueReadersFailing {
 		t.Fatalf("a cold health map is not evidence of failure and must not affirm a switch: %+v", got)
 	}
@@ -153,7 +157,6 @@ func TestBlueGreenObservationUntrustedDiscoveryDoesNotConfirmSwitch(t *testing.T
 	resource.Spec.Discovery.ClusterName = "bg-cluster"
 	resource.Spec.Discovery.DomainName = "x.rds"
 
-	r := &PgBouncerAuroraReconciler{BlueGreenCache: cache}
 	obs := observation{
 		discovery: domain.DiscoveryResult{Trusted: false, Instances: []domain.InstanceObservation{
 			{Name: "pg-0", Role: domain.RoleWriter},
@@ -161,7 +164,7 @@ func TestBlueGreenObservationUntrustedDiscoveryDoesNotConfirmSwitch(t *testing.T
 		}},
 		health: map[string]domain.HealthStatus{"pg-0": {Healthy: false}, "pg-1": {Healthy: false}},
 	}
-	got := r.blueGreenObservation(resource, obs)
+	got := obsBG(cache, resource, obs)
 	if got.BlueWriterFailing || got.BlueReadersFailing {
 		t.Fatalf("untrusted topology must not affirm a switch even if health looks bad: %+v", got)
 	}
@@ -177,7 +180,6 @@ func TestBlueGreenObservationBlueWriterWriteLocked(t *testing.T) {
 	resource := sampleResource()
 	resource.Spec.Discovery.ClusterName = "bg-cluster"
 	resource.Spec.Discovery.DomainName = "x.rds"
-	r := &PgBouncerAuroraReconciler{BlueGreenCache: cache}
 
 	base := func(readOnly bool) observation {
 		return observation{
@@ -188,10 +190,10 @@ func TestBlueGreenObservationBlueWriterWriteLocked(t *testing.T) {
 		}
 	}
 
-	if got := r.blueGreenObservation(resource, base(true)); !got.BlueWriterWriteLocked {
+	if got := obsBG(cache, resource, base(true)); !got.BlueWriterWriteLocked {
 		t.Fatalf("a healthy but read-only blue writer must set the write-lock signal: %+v", got)
 	}
-	if got := r.blueGreenObservation(resource, base(false)); got.BlueWriterWriteLocked {
+	if got := obsBG(cache, resource, base(false)); got.BlueWriterWriteLocked {
 		t.Fatalf("a writable blue writer is not write-locked: %+v", got)
 	}
 }
@@ -207,7 +209,6 @@ func TestBlueGreenObservationSource0StartsSwitchover(t *testing.T) {
 	resource.Spec.Discovery.ClusterName = "bg-cluster"
 	resource.Spec.Discovery.DomainName = "x.rds"
 
-	r := &PgBouncerAuroraReconciler{BlueGreenCache: cache}
 	obs := observation{
 		discovery: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{
 			{Name: "pg-0", Role: domain.RoleWriter},
@@ -215,7 +216,7 @@ func TestBlueGreenObservationSource0StartsSwitchover(t *testing.T) {
 		// Source 0 saw the TARGET row go in-progress before the RDS describe cache did.
 		switchover: observe.SwitchoverSignal{Queried: true, OK: true, Started: true},
 	}
-	got := r.blueGreenObservation(resource, obs)
+	got := obsBG(cache, resource, obs)
 	if !got.SwitchoverInProgress {
 		t.Fatalf("source 0 in-progress must confirm the switchover even before the describe cache: %+v", got)
 	}
@@ -232,7 +233,6 @@ func TestBlueGreenObservationHealthyBlueReadersAreNotFailing(t *testing.T) {
 	resource.Spec.Discovery.ClusterName = "bg-cluster"
 	resource.Spec.Discovery.DomainName = "x.rds"
 
-	r := &PgBouncerAuroraReconciler{BlueGreenCache: cache}
 	obs := observation{
 		discovery: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{
 			{Name: "pg-0", Role: domain.RoleWriter},
@@ -240,7 +240,7 @@ func TestBlueGreenObservationHealthyBlueReadersAreNotFailing(t *testing.T) {
 		}},
 		health: map[string]domain.HealthStatus{"pg-0": {Healthy: false}, "pg-1": {Healthy: true}},
 	}
-	got := r.blueGreenObservation(resource, obs)
+	got := obsBG(cache, resource, obs)
 	if got.BlueReadersFailing {
 		t.Fatalf("a healthy blue reader means the outage is not coordinated: %+v", got)
 	}

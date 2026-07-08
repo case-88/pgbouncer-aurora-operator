@@ -8,6 +8,7 @@ import (
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
 func trustedSnapshot(currentBackend string) Snapshot {
@@ -68,7 +69,7 @@ func TestWriterTargetUnknownWhenWriterAmbiguous(t *testing.T) {
 
 func TestBlueGreenNotConfirmedWithoutPriorKnowledge(t *testing.T) {
 	snapshot := trustedSnapshot("pg-0.x.rds")
-	snapshot.BlueGreen = BlueGreenObservation{
+	snapshot.BlueGreen = observe.BlueGreenObservation{
 		BlueWriterFailing:  true,
 		BlueReadersFailing: true,
 		GreenWriterProbeOK: true,
@@ -81,7 +82,7 @@ func TestBlueGreenNotConfirmedWithoutPriorKnowledge(t *testing.T) {
 
 func TestBlueGreenOldEngineDetectorRequiresSimultaneousBlueOutage(t *testing.T) {
 	snapshot := trustedSnapshot("pg-0.x.rds")
-	snapshot.BlueGreen = BlueGreenObservation{
+	snapshot.BlueGreen = observe.BlueGreenObservation{
 		DeploymentKnown:    true,
 		BlueWriterFailing:  true,
 		BlueReadersFailing: false, // sequential failure = ordinary failover
@@ -95,7 +96,7 @@ func TestBlueGreenOldEngineDetectorRequiresSimultaneousBlueOutage(t *testing.T) 
 
 func TestBlueGreenConfirmedSwitchMovesWriterToGreenCoordinate(t *testing.T) {
 	snapshot := trustedSnapshot("pg-0.x.rds")
-	snapshot.BlueGreen = BlueGreenObservation{
+	snapshot.BlueGreen = observe.BlueGreenObservation{
 		DeploymentKnown:      true,
 		SwitchoverInProgress: true,
 		GreenEndpoints:       map[string]string{"pg-0": "10.0.0.42", "pg-1": "10.0.0.43"},
@@ -114,7 +115,7 @@ func TestBlueGreenConfirmedSwitchMovesWriterToGreenCoordinate(t *testing.T) {
 
 func TestBlueGreenConfirmedWithoutCoordinatesKeepsFailoverWriter(t *testing.T) {
 	snapshot := trustedSnapshot("pg-0.x.rds")
-	snapshot.BlueGreen = BlueGreenObservation{
+	snapshot.BlueGreen = observe.BlueGreenObservation{
 		DeploymentKnown:      true,
 		SwitchoverInProgress: true,
 	}
@@ -129,7 +130,7 @@ func TestBlueGreenConfirmedWithoutCoordinatesKeepsFailoverWriter(t *testing.T) {
 
 func TestBlueGreenGreenWriterReadWriteConfirmsSwitch(t *testing.T) {
 	snapshot := trustedSnapshot("pg-0.x.rds")
-	snapshot.BlueGreen = BlueGreenObservation{
+	snapshot.BlueGreen = observe.BlueGreenObservation{
 		DeploymentKnown:      true,
 		GreenWriterReadWrite: true, // condition 3: green writer opened for writes
 		GreenEndpoints:       map[string]string{"pg-0": "10.0.0.42"},
@@ -141,7 +142,7 @@ func TestBlueGreenGreenWriterReadWriteConfirmsSwitch(t *testing.T) {
 
 func TestBlueGreenSwitchCarriesGreenPortToWriter(t *testing.T) {
 	snapshot := trustedSnapshot("pg-0.x.rds")
-	snapshot.BlueGreen = BlueGreenObservation{
+	snapshot.BlueGreen = observe.BlueGreenObservation{
 		DeploymentKnown:      true,
 		SwitchoverInProgress: true,
 		GreenEndpoints:       map[string]string{"pg-0": "10.0.0.42"},
