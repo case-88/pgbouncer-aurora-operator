@@ -27,11 +27,11 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/apply"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/controller"
 	oplogging "github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/postgres"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
+	oprt "github.com/case-88/pgbouncer-aurora-operator/internal/runtime"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/statuspage"
 )
 
@@ -170,10 +170,10 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 	blueGreenCache := observe.NewBlueGreenCache()
 	dbFactory := postgres.SQLDBFactory{}
 	scheduleEvents := make(chan event.GenericEvent, 1024)
-	rdsMetadataRequests := make(chan controller.RDSMetadataRefreshRequest, 1024)
+	rdsMetadataRequests := make(chan oprt.RDSMetadataRefreshRequest, 1024)
 	rdsMetadataCompletions := observe.NewRDSMetadataCompletions()
 	recorder := mgr.GetEventRecorder("pgbouncer-aurora-operator")
-	ownership := &controller.OwnershipManager{
+	ownership := &oprt.OwnershipManager{
 		Client:        mgr.GetClient(),
 		LeaseReader:   kubernetesAPIReader,
 		OperatorID:    operatorID,
@@ -198,7 +198,7 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 		Log: ctrl.Log.WithName("fixed-writer"),
 	}
 	ctrl.Log.Info("fixed writer active", "agentImage", agentImage)
-	reconciler := &controller.PgBouncerAuroraReconciler{
+	reconciler := &oprt.PgBouncerAuroraReconciler{
 		Client:         mgr.GetClient(),
 		APIReader:      kubernetesAPIReader,
 		Scheme:         mgr.GetScheme(),
@@ -222,7 +222,7 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 		ctrl.Log.Error(err, "unable to create controller")
 		return err
 	}
-	if err := mgr.Add(&controller.Scheduler{
+	if err := mgr.Add(&oprt.Scheduler{
 		Client:              mgr.GetClient(),
 		APIReader:           kubernetesAPIReader,
 		Events:              scheduleEvents,
@@ -237,7 +237,7 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 		return err
 	}
 	if metadataResolver != nil {
-		if err := mgr.Add(&controller.RDSMetadataWorker{
+		if err := mgr.Add(&oprt.RDSMetadataWorker{
 			Client:      mgr.GetClient(),
 			Refresher:   metadataResolver,
 			BlueGreen:   blueGreenCache,

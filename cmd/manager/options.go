@@ -10,8 +10,8 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/case-88/pgbouncer-aurora-operator/internal/controller"
 	oplogging "github.com/case-88/pgbouncer-aurora-operator/internal/logging"
+	oprt "github.com/case-88/pgbouncer-aurora-operator/internal/runtime"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/statuspage"
 )
 
@@ -345,19 +345,19 @@ func rdsMetadataCacheTTL(refreshInterval time.Duration) time.Duration {
 }
 
 func effectiveOperatorClaimTTL(flagValue time.Duration) (time.Duration, error) {
-	value, err := effectiveDuration(flagValue, "OPERATOR_CLAIM_TTL", controller.DefaultOperatorClaimDuration)
+	value, err := effectiveDuration(flagValue, "OPERATOR_CLAIM_TTL", oprt.DefaultOperatorClaimDuration)
 	if err != nil {
 		return 0, err
 	}
-	return controller.NormalizeOperatorClaimDuration(value), nil
+	return oprt.NormalizeOperatorClaimDuration(value), nil
 }
 
 func effectiveOperatorClaimRenewInterval(flagValue time.Duration, ttl time.Duration) (time.Duration, error) {
-	value, err := effectiveDuration(flagValue, "OPERATOR_CLAIM_RENEW_INTERVAL", controller.DefaultOperatorClaimRenew)
+	value, err := effectiveDuration(flagValue, "OPERATOR_CLAIM_RENEW_INTERVAL", oprt.DefaultOperatorClaimRenew)
 	if err != nil {
 		return 0, err
 	}
-	return controller.NormalizeOperatorClaimRenewInterval(value, ttl), nil
+	return oprt.NormalizeOperatorClaimRenewInterval(value, ttl), nil
 }
 
 func effectiveStatusRecentWindow(flagValue time.Duration) (time.Duration, error) {

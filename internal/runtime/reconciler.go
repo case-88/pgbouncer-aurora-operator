@@ -1,4 +1,4 @@
-package controller
+package runtime
 
 import (
 	"context"
@@ -12,7 +12,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -34,7 +34,7 @@ import (
 type PgBouncerAuroraReconciler struct {
 	client.Client
 	APIReader client.Reader
-	Scheme    *runtime.Scheme
+	Scheme    *k8sruntime.Scheme
 	Discovery observe.Discovery
 	Monitor   observe.Monitor
 	Recorder  events.EventRecorder

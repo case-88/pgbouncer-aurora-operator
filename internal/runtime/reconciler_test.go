@@ -1,4 +1,4 @@
-package controller
+package runtime
 
 import (
 	"context"
@@ -14,7 +14,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
@@ -4255,9 +4255,9 @@ func readyManagedPod(resource *v1alpha1.PgBouncerAurora, podName string, instanc
 	}
 }
 
-func testScheme(t *testing.T) *runtime.Scheme {
+func testScheme(t *testing.T) *k8sruntime.Scheme {
 	t.Helper()
-	scheme := runtime.NewScheme()
+	scheme := k8sruntime.NewScheme()
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
