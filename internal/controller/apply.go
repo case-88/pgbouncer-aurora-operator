@@ -27,13 +27,13 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
 
-func (r *PgBouncerAuroraReconciler) applyDesired(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan topology.Output, slotCtx *fixedWriterContext) error {
+func (r *PgBouncerAuroraReconciler) applyDesired(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan topology.Output, fwCtx *fixedWriterContext) error {
 	if shouldApplyRoleServicesBeforeWorkloads(plan) {
 		if err := r.applyReaderRoleService(ctx, resource, plan); err != nil {
 			return err
 		}
 	}
-	if err := r.applyDesiredWorkloads(ctx, resource, plan, slotCtx); err != nil {
+	if err := r.applyDesiredWorkloads(ctx, resource, plan, fwCtx); err != nil {
 		return err
 	}
 	return r.applyRoleServices(ctx, resource, plan)
@@ -43,7 +43,7 @@ func shouldApplyRoleServicesBeforeWorkloads(plan topology.Output) bool {
 	return plan.ReaderServiceMode == topology.ReaderServiceModeFallbackAny
 }
 
-func (r *PgBouncerAuroraReconciler) applyDesiredWorkloads(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan topology.Output, slotCtx *fixedWriterContext) error {
+func (r *PgBouncerAuroraReconciler) applyDesiredWorkloads(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan topology.Output, fwCtx *fixedWriterContext) error {
 	authFileHash := ""
 	activeInstances := activePlanInstances(plan.Instances)
 	if len(activeInstances) > 0 {
@@ -60,12 +60,12 @@ func (r *PgBouncerAuroraReconciler) applyDesiredWorkloads(ctx context.Context, r
 		}
 		input := render.InstanceRenderInput{Owner: resource, Instance: instance, AuthFileHash: authFileHash, Traffic: traffic[instance.Name]}
 		objects := make([]client.Object, 0, 3)
-		if r.fixedWriterEnabled() && slotCtx != nil {
+		if r.fixedWriterEnabled() && fwCtx != nil {
 			// Agent-managed reader: the desired ConfigMap must exist before
 			// the pod's init container runs, so publish it ahead of the
 			// deployment. Config changes and blue/green coordinate swaps
 			// flow through the agent's RELOAD, never through a rollout.
-			if err := r.ensureReaderDesiredConfig(ctx, resource, instance, slotCtx, ctrl.LoggerFrom(ctx)); err != nil {
+			if err := r.ensureReaderDesiredConfig(ctx, resource, instance, fwCtx, ctrl.LoggerFrom(ctx)); err != nil {
 				return err
 			}
 			objects = append(objects, render.ReaderAgentDeployment(input, r.FixedWriter.AgentImage))
@@ -407,7 +407,7 @@ func servicePortKey(port corev1.ServicePort) string {
 //  7. apply role Services last.
 //
 // It returns the missing-instance set, updated if cleanup removed entries.
-func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan topology.Output, obs observation, slotCtx *fixedWriterContext, eventReport topologyEventLog, applyReason string, applyDetail string, now metav1.Time, log logr.Logger) ([]v1alpha1.MissingInstanceStatus, error) {
+func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan topology.Output, obs observation, fwCtx *fixedWriterContext, eventReport topologyEventLog, applyReason string, applyDetail string, now metav1.Time, log logr.Logger) ([]v1alpha1.MissingInstanceStatus, error) {
 	missingInstances := obs.missing
 	// Re-verify ownership right before mutating: the claim may have moved to
 	// another operator since the pass began, and only the owner may write.
@@ -440,7 +440,7 @@ func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1a
 		log.Error(err, "patch pod membership failed")
 		return missingInstances, err
 	}
-	if err := r.applyDesiredWorkloads(ctx, resource, plan, slotCtx); err != nil {
+	if err := r.applyDesiredWorkloads(ctx, resource, plan, fwCtx); err != nil {
 		log.Error(err, "apply desired failed")
 		return missingInstances, err
 	}

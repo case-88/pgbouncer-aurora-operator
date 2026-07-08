@@ -34,7 +34,7 @@ func (r *PgBouncerAuroraReconciler) fixedWriterEnabled() bool {
 	return r.FixedWriter != nil
 }
 
-// fixedWriterContext carries one reconcile pass's slot-related state between
+// fixedWriterContext carries one reconcile pass's fixed-writer state between
 // the pre-apply computation and the post-apply execution.
 type fixedWriterContext struct {
 	out       topology.Decision
@@ -53,7 +53,7 @@ type fixedWriterContext struct {
 }
 
 // stripPerInstanceWriterMembership empties the plan's per-instance writer
-// membership in slot mode: the Writer Service is served exclusively by the
+// membership in fixed-writer mode: the Writer Service is served exclusively by the
 // <cr>-writer pods (whose labels are static), so per-instance pods must never
 // carry member-writer or the service would route to two writer paths. The
 // old writer's former reader pods consequently lose both memberships and
@@ -69,7 +69,7 @@ func (r *PgBouncerAuroraReconciler) stripPerInstanceWriterMembership(plan topolo
 // calls topology.Decide exactly once, so the whole desired state (reader plan,
 // effective failover window, writer target, blue/green switch) comes from one
 // place. In fixed-writer mode it also gathers the published/ack/control state the
-// slot conducting needs and returns the slot context. The reconciler consumes
+// fixed-writer conducting needs and returns its context. The reconciler consumes
 // the Decision; no other path recomputes the plan.
 func (r *PgBouncerAuroraReconciler) decide(ctx context.Context, resource *v1alpha1.PgBouncerAurora, obs observation, now metav1.Time) (topology.Decision, *fixedWriterContext, error) {
 	readyCounts, err := r.observer().ReadyPodCounts(ctx, resource)
@@ -128,7 +128,7 @@ func (r *PgBouncerAuroraReconciler) decide(ctx context.Context, resource *v1alph
 // state, asks topology for the decided SwitchActions (pure, in bluegreen.go),
 // and runs them. All judgment lives in the pure decision; this only reads and
 // writes Kubernetes. It moves into internal/runtime with the reconcile pump.
-func (r *PgBouncerAuroraReconciler) finishFixedWriter(ctx context.Context, resource *v1alpha1.PgBouncerAurora, slotCtx *fixedWriterContext, obs observation, plan topology.Output, now metav1.Time, log logr.Logger) error {
+func (r *PgBouncerAuroraReconciler) finishFixedWriter(ctx context.Context, resource *v1alpha1.PgBouncerAurora, fwCtx *fixedWriterContext, obs observation, plan topology.Output, now metav1.Time, log logr.Logger) error {
 	acks, err := observe.ClusterAgentAcks(ctx, r.Client, resource)
 	if err != nil {
 		return err
@@ -156,8 +156,8 @@ func (r *PgBouncerAuroraReconciler) finishFixedWriter(ctx context.Context, resou
 	}
 
 	actions := topology.DecideSwitchActions(resource, topology.ConductInput{
-		Decision:               slotCtx.out,
-		BlueGreen:              slotCtx.bgObs,
+		Decision:               fwCtx.out,
+		BlueGreen:              fwCtx.bgObs,
 		Plan:                   plan,
 		DiscoveryTrusted:       obs.discovery.Trusted,
 		BlueGreenAliasDetected: obs.discovery.BlueGreenAliasDetected,
@@ -206,14 +206,14 @@ func toTopologyPublished(p apply.PublishedState) topology.Published {
 // ensureReaderDesiredConfig publishes a reader's desired ConfigMap when its
 // backend coordinate or config content changed. The backend target itself is
 // decided in topology (DecideReaderBackend); this only writes the result.
-func (r *PgBouncerAuroraReconciler) ensureReaderDesiredConfig(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instance domain.InstancePlan, slotCtx *fixedWriterContext, log logr.Logger) error {
+func (r *PgBouncerAuroraReconciler) ensureReaderDesiredConfig(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instance domain.InstancePlan, fwCtx *fixedWriterContext, log logr.Logger) error {
 	name := render.InstanceResourceName(resource.Name, instance.Name)
 	current, err := r.FixedWriter.DesiredConfigMapFor(ctx, resource, name)
 	if err != nil {
 		return err
 	}
-	slot := topology.DecideReaderBackend(instance, slotCtx.out.BlueGreen, slotCtx.tuning, slotCtx.windowActive, apply.CurrentWriterBackendHost(current))
-	desired, changed, err := apply.BuildReaderDesiredConfigMap(resource, instance.Name, slot, slotCtx.control, current)
+	target := topology.DecideReaderBackend(instance, fwCtx.out.BlueGreen, fwCtx.tuning, fwCtx.windowActive, apply.CurrentWriterBackendHost(current))
+	desired, changed, err := apply.BuildReaderDesiredConfigMap(resource, instance.Name, target, fwCtx.control, current)
 	if err != nil {
 		return err
 	}
@@ -221,7 +221,7 @@ func (r *PgBouncerAuroraReconciler) ensureReaderDesiredConfig(ctx context.Contex
 		return nil
 	}
 	log.Info("published reader desired config",
-		"instance", instance.Name, "backendHost", slot.Host, "applyMode", string(slot.ApplyMode))
+		"instance", instance.Name, "backendHost", target.Host, "applyMode", string(target.ApplyMode))
 	return r.FixedWriter.ApplyDesiredConfigMap(ctx, resource, desired)
 }
 
@@ -248,7 +248,7 @@ func (r *PgBouncerAuroraReconciler) switchoverInProgressNearExpiry(resource *v1a
 
 // demoteFormerReaderOfWriter sets traffic=none on the per-instance
 // deployment that belonged to the instance now serving as writer. Ack-gated:
-// it only runs after every slot agent applied the published generation, so
+// it only runs after every agent applied the published generation, so
 // reader capacity is never reduced while the writer switch is still in
 // flight.
 func (r *PgBouncerAuroraReconciler) demoteFormerReaderOfWriter(ctx context.Context, resource *v1alpha1.PgBouncerAurora, log logr.Logger) error {

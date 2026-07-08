@@ -152,7 +152,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	// plan, effective failover window, writer target, and blue/green switch in a
 	// single pass. The effective window becomes part of the working resource copy
 	// so status is projected once at the end.
-	decision, slotCtx, err := r.decide(ctx, resource, obs, now)
+	decision, fwCtx, err := r.decide(ctx, resource, obs, now)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -185,7 +185,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		)
 	}
 	if shouldApply {
-		missingInstances, err = r.applyPlan(ctx, resource, plan, obs, slotCtx, topologyEventReport(resource, plan), applyReason, applyDetail, now, log)
+		missingInstances, err = r.applyPlan(ctx, resource, plan, obs, fwCtx, topologyEventReport(resource, plan), applyReason, applyDetail, now, log)
 		if err != nil {
 			if IsNotClaimOwner(err) {
 				return ctrl.Result{}, nil
@@ -203,11 +203,11 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			if instance.Role == v1alpha1.RoleWriter {
 				continue
 			}
-			if err := r.ensureReaderDesiredConfig(ctx, resource, instance, slotCtx, log); err != nil {
+			if err := r.ensureReaderDesiredConfig(ctx, resource, instance, fwCtx, log); err != nil {
 				return ctrl.Result{}, err
 			}
 		}
-		if err := r.finishFixedWriter(ctx, resource, slotCtx, obs, plan, now, log); err != nil {
+		if err := r.finishFixedWriter(ctx, resource, fwCtx, obs, plan, now, log); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
