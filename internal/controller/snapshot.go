@@ -31,23 +31,20 @@ type observation struct {
 	greenProbes map[string]domain.GreenProbe
 	// switchover is the source-0 fast-switchover metadata signal read from the
 	// blue endpoint during the prepared window.
-	switchover switchoverSignal
+	switchover observe.SwitchoverSignal
 }
 
-// switchoverSignal is the interpreted source-0 result: whether the metadata
-// function was queried, whether it answered usefully, and what the TARGET row
-// reported. ok=false during the prepared window means the null-arg approach is
-// not working here and source 1 should lead.
-type switchoverSignal struct {
-	queried bool
-	// capable is false when the fast-switchover function does not exist on this
-	// server; source 1 then leads.
-	capable    bool
-	ok         bool
-	started    bool
-	inProgress bool
-	completed  bool
-	failed     bool
+// observer builds the observation facade over this reconciler's component
+// dependencies. Observation logic lives in internal/observe; the pump just
+// asks the Observer to look and hands back the primitives it needs.
+func (r *PgBouncerAuroraReconciler) observer() *observe.Observer {
+	return &observe.Observer{
+		Client:              r.Client,
+		Discovery:           r.Discovery,
+		Monitor:             r.Monitor,
+		BlueGreenCache:      r.BlueGreenCache,
+		MetadataCompletions: r.MetadataCompletions,
+	}
 }
 
 // observe runs the observe phase of the reconcile pipeline: evaluate
@@ -58,7 +55,7 @@ type switchoverSignal struct {
 func (r *PgBouncerAuroraReconciler) observe(ctx context.Context, resource *v1alpha1.PgBouncerAurora, now metav1.Time, log logr.Logger) (observation, error) {
 	obs := observation{}
 	var err error
-	obs.discovery, obs.discoveryRan, obs.discoveryFailed, err = r.discoveryFor(ctx, resource, now)
+	obs.discovery, obs.discoveryRan, obs.discoveryFailed, err = r.observer().DiscoveryFor(ctx, resource, now)
 	if err != nil {
 		log.Error(err, "discovery errored")
 		return obs, err
@@ -135,10 +132,10 @@ func (r *PgBouncerAuroraReconciler) observe(ctx context.Context, resource *v1alp
 	// pre-switch read-only-writer state) so the planner can see the green
 	// writer open read-write and read the IP coordinate. Runs in both health
 	// modes because green is not a status instance the scheduled monitor caches.
-	obs.greenProbes = r.probeGreenMembers(ctx, resource)
+	obs.greenProbes = r.observer().ProbeGreenMembers(ctx, resource)
 
 	// Source 0: read the fast-switchover metadata function on the blue endpoint.
-	obs.switchover = r.probeSwitchoverStatus(ctx, resource, obs.discovery, log)
+	obs.switchover = r.observer().ProbeSwitchoverStatus(ctx, resource, obs.discovery, log)
 
 	// Missing-instance debounce state only advances on a fresh trusted discovery;
 	// a cached tick carries the last computed set forward unchanged.
@@ -147,4 +144,58 @@ func (r *PgBouncerAuroraReconciler) observe(ctx context.Context, resource *v1alp
 		obs.missing = topology.MissingInstancesFor(resource, obs.discovery, obs.discoveryRan, now)
 	}
 	return obs, nil
+}
+
+// enabledDiscoveryInstances removes instances explicitly disabled by the user.
+// It does not apply health or traffic policy; those belong to topology/monitor
+// specific filters layered on top of this base discovery set.
+func enabledDiscoveryInstances(resource *v1alpha1.PgBouncerAurora, instances []domain.InstanceObservation) []domain.InstanceObservation {
+	out := make([]domain.InstanceObservation, 0, len(instances))
+	for _, instance := range instances {
+		if resource != nil && domain.InstanceDisabled(resource.Spec.PgBouncer, instance.Name) {
+			continue
+		}
+		out = append(out, instance)
+	}
+	return out
+}
+
+// topologyChanged reports whether the freshly observed instance set differs from
+// the last known topology recorded in status — the trigger for topology events
+// and an early RDS-metadata refresh.
+func topologyChanged(instances []domain.InstanceObservation, statuses []v1alpha1.InstanceTopologyStatus) bool {
+	if len(instances) != len(statuses) {
+		return true
+	}
+	statusByName := make(map[string]v1alpha1.InstanceTopologyStatus, len(statuses))
+	for _, status := range statuses {
+		statusByName[status.InstanceName] = status
+	}
+	for _, instance := range instances {
+		status, ok := statusByName[instance.Name]
+		if !ok ||
+			status.Endpoint != instance.Endpoint ||
+			status.Port != instance.Port ||
+			status.Role != instance.Role ||
+			status.AvailabilityZone != instance.AvailabilityZone ||
+			status.DbiResourceId != instance.DbiResourceId {
+			return true
+		}
+	}
+	return false
+}
+
+func topologyStatus(instances []domain.InstanceObservation) []v1alpha1.InstanceTopologyStatus {
+	out := make([]v1alpha1.InstanceTopologyStatus, 0, len(instances))
+	for _, instance := range instances {
+		out = append(out, v1alpha1.InstanceTopologyStatus{
+			InstanceName:     instance.Name,
+			Endpoint:         instance.Endpoint,
+			Port:             instance.Port,
+			Role:             instance.Role,
+			AvailabilityZone: instance.AvailabilityZone,
+			DbiResourceId:    instance.DbiResourceId,
+		})
+	}
+	return out
 }

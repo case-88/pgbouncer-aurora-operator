@@ -25,8 +25,8 @@ import (
 type Scheduler struct {
 	Client              client.Client
 	APIReader           client.Reader
-	Discovery           Discovery
-	Monitor             Monitor
+	Discovery           observe.Discovery
+	Monitor             observe.Monitor
 	Events              chan<- event.GenericEvent
 	RDSMetadataRequests chan<- RDSMetadataRefreshRequest
 	Namespace           string
@@ -48,7 +48,7 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	tick := s.tick()
 	ticker := time.NewTicker(tick)
 	defer ticker.Stop()
-	failoverTicker := time.NewTicker(failoverRefreshInterval)
+	failoverTicker := time.NewTicker(observe.FailoverRefreshInterval)
 	defer failoverTicker.Stop()
 	if s.Log.GetSink() == nil {
 		s.Log = ctrl.Log.WithName("scheduler")
@@ -58,7 +58,7 @@ func (s *Scheduler) Start(ctx context.Context) error {
 		"namespace", s.Namespace,
 		"watchName", s.WatchName,
 		"tick", tick.String(),
-		"failoverTick", failoverRefreshInterval.String(),
+		"failoverTick", observe.FailoverRefreshInterval.String(),
 	)
 	s.logManagedResources(ctx)
 	s.enqueueDueJobs(ctx)
@@ -97,10 +97,10 @@ func (s *Scheduler) logManagedResources(ctx context.Context) {
 			continue
 		}
 		crs = append(crs, resource.Name)
-		if discoveryDue(resource, now) {
+		if observe.DiscoveryDue(resource, now) {
 			discoveryDueCount++
 		}
-		if monitorDue(resource, now) && len(resource.Status.LastKnownTopology.Instances) > 0 {
+		if observe.MonitorDue(resource, now) && len(resource.Status.LastKnownTopology.Instances) > 0 {
 			monitorDueCount++
 		}
 	}
@@ -137,10 +137,10 @@ func (s *Scheduler) enqueueDueJobs(ctx context.Context) {
 			continue
 		}
 		s.deactivateFailoverWindow(key)
-		if discoveryMetadataDue(resource, s.MetadataCompletions, now) {
+		if observe.DiscoveryMetadataDue(resource, s.MetadataCompletions, now) {
 			s.enqueueJob(ctx, "discovery", key, s.runDiscoveryJob)
 		}
-		if monitorDue(resource, now) && len(resource.Status.LastKnownTopology.Instances) > 0 {
+		if observe.MonitorDue(resource, now) && len(resource.Status.LastKnownTopology.Instances) > 0 {
 			s.enqueueJob(ctx, "monitor", key, s.runMonitorJob)
 		}
 	}
@@ -162,10 +162,10 @@ func (s *Scheduler) enqueueFailoverWindow(ctx context.Context) {
 			continue
 		}
 		s.warnIfClaimIntervalExceedsTTL(resource)
-		if discoveryDue(resource, now) {
+		if observe.DiscoveryDue(resource, now) {
 			s.enqueueJob(ctx, "discovery", key, s.runDiscoveryJob)
 		}
-		if monitorDue(resource, now) && len(resource.Status.LastKnownTopology.Instances) > 0 {
+		if observe.MonitorDue(resource, now) && len(resource.Status.LastKnownTopology.Instances) > 0 {
 			s.enqueueJob(ctx, "monitor", key, s.runMonitorJob)
 		}
 	}
@@ -288,7 +288,7 @@ func (s *Scheduler) runDiscoveryJob(ctx context.Context, key types.NamespacedNam
 		}
 		return
 	}
-	if !schedulerMatchesWatchName(s.WatchName, resource.Name) || !discoveryMetadataDue(resource, s.MetadataCompletions, metav1.Now()) {
+	if !schedulerMatchesWatchName(s.WatchName, resource.Name) || !observe.DiscoveryMetadataDue(resource, s.MetadataCompletions, metav1.Now()) {
 		return
 	}
 	now := metav1.Now()
@@ -300,12 +300,7 @@ func (s *Scheduler) runDiscoveryJob(ctx context.Context, key types.NamespacedNam
 	if !claimed {
 		return
 	}
-	discovery, err := s.Discovery.Discover(logr.NewContext(ctx, log), resource)
-	discoveryFailed := false
-	if err == nil && !discovery.Trusted {
-		discoveryFailed = true
-		discovery = discoveryAfterFailureThreshold(resource, discovery)
-	}
+	discovery, _, discoveryFailed, err := s.observer().DiscoveryFor(logr.NewContext(ctx, log), resource, now)
 	if err != nil {
 		discovery = domain.DiscoveryResult{Trusted: false, Reason: fmt.Sprintf("discovery errored: %v", err)}
 		discoveryFailed = true
@@ -355,10 +350,10 @@ func (s *Scheduler) runMonitorJob(ctx context.Context, key types.NamespacedName)
 		}
 		return
 	}
-	if !schedulerMatchesWatchName(s.WatchName, resource.Name) || !monitorDue(resource, metav1.Now()) {
+	if !schedulerMatchesWatchName(s.WatchName, resource.Name) || !observe.MonitorDue(resource, metav1.Now()) {
 		return
 	}
-	discovery := cachedDiscovery(resource)
+	discovery := observe.CachedDiscovery(resource)
 	if !discovery.Trusted {
 		return
 	}
@@ -520,6 +515,18 @@ func (s *Scheduler) updateMonitorStatus(ctx context.Context, log logr.Logger, re
 	return err
 }
 
+// observer builds the observation facade over the scheduler's discovery
+// dependency, so the scheduled discovery job reuses the same freshness gate and
+// failure-threshold logic as the reconcile pump instead of reimplementing it.
+func (s *Scheduler) observer() *observe.Observer {
+	return &observe.Observer{
+		Client:              s.Client,
+		Discovery:           s.Discovery,
+		Monitor:             s.Monitor,
+		MetadataCompletions: s.MetadataCompletions,
+	}
+}
+
 func (s *Scheduler) getResource(ctx context.Context, key types.NamespacedName, resource *v1alpha1.PgBouncerAurora) error {
 	if s.APIReader != nil {
 		return s.APIReader.Get(ctx, key, resource)
@@ -567,8 +574,8 @@ func (s *Scheduler) warnIfClaimIntervalExceedsTTL(resource *v1alpha1.PgBouncerAu
 	if threshold <= 0 {
 		return
 	}
-	discoveryEvery := discoveryInterval(resource)
-	monitorEvery := monitorInterval(resource)
+	discoveryEvery := observe.DiscoveryInterval(resource)
+	monitorEvery := observe.MonitorInterval(resource)
 	effectiveRenewEvery := discoveryEvery
 	if len(resource.Status.LastKnownTopology.Instances) > 0 && monitorEvery < effectiveRenewEvery {
 		effectiveRenewEvery = monitorEvery
@@ -640,17 +647,6 @@ func matchesWatchNames(watchNames string, name string) bool {
 		}
 	}
 	return false
-}
-
-func cachedDiscovery(resource *v1alpha1.PgBouncerAurora) domain.DiscoveryResult {
-	if !lastDiscoveryTrusted(resource) || len(resource.Status.LastKnownTopology.Instances) == 0 {
-		return domain.DiscoveryResult{Trusted: false, Reason: lastDiscoveryMessage(resource)}
-	}
-	return domain.DiscoveryResult{
-		Trusted:   true,
-		Instances: topologyObservations(resource.Status.LastKnownTopology.Instances),
-		Reason:    lastDiscoveryMessage(resource),
-	}
 }
 
 func discoveryOnlyConditions(previous []metav1.Condition, discovery domain.DiscoveryResult, discoveryFailed bool, now metav1.Time) []metav1.Condition {

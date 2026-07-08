@@ -3,10 +3,80 @@ package observe
 import (
 	"context"
 	"database/sql"
+	"strings"
+
+	"github.com/go-logr/logr"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/postgres"
 )
+
+// SwitchoverSignal is the interpreted source-0 result: whether the metadata
+// function was queried, whether it answered usefully, and what the TARGET row
+// reported. OK=false during the prepared window means the null-arg approach is
+// not working here and source 1 should lead.
+type SwitchoverSignal struct {
+	Queried bool
+	// Capable is false when the fast-switchover function does not exist on this
+	// server; source 1 then leads.
+	Capable    bool
+	OK         bool
+	Started    bool
+	InProgress bool
+	Completed  bool
+	Failed     bool
+}
+
+// ProbeSwitchoverStatus runs source 0 — the fast-switchover metadata function
+// on the blue writer endpoint — during the prepared window. A query failure or
+// zero rows leaves OK=false, the operator's signal that the null-arg approach is
+// not usable here and source 1 (blue write-lock) must lead; source 0 keeps
+// being checked regardless.
+func (o *Observer) ProbeSwitchoverStatus(ctx context.Context, resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, log logr.Logger) SwitchoverSignal {
+	if o.BlueGreenCache == nil || o.Monitor == nil {
+		return SwitchoverSignal{}
+	}
+	state, ok := o.BlueGreenCache.Get(strings.TrimSpace(resource.Spec.Discovery.ClusterName))
+	if !ok || state.SwitchoverCompleted() {
+		return SwitchoverSignal{}
+	}
+	writer := domain.SingleDiscoveredWriter(discovery.Instances)
+	var endpoint string
+	var port int32
+	for _, instance := range discovery.Instances {
+		if instance.Name == writer {
+			endpoint, port = instance.Endpoint, instance.Port
+			break
+		}
+	}
+	if endpoint == "" {
+		return SwitchoverSignal{}
+	}
+	probe, err := o.Monitor.ProbeSwitchoverMetadata(ctx, resource, endpoint, port)
+	sig := SwitchoverSignal{Queried: true}
+	if err != nil {
+		log.V(1).Info("source0 fast-switchover probe errored; source1 leads", "error", err)
+		return sig
+	}
+	sig.Capable = probe.Capable
+	if !probe.Capable {
+		// Older Aurora PG without the function: this is a clean capability gap,
+		// not an alpha problem — source 1 leads.
+		log.V(1).Info("source0 fast-switchover function absent; source1 leads")
+		return sig
+	}
+	if len(probe.Rows) == 0 {
+		log.V(1).Info("source0 fast-switchover returned no rows; source1 leads")
+		return sig
+	}
+	sig.OK = true
+	sig.Started = SwitchoverStarted(probe.Rows)
+	sig.InProgress = SwitchoverInProgress(probe.Rows)
+	sig.Completed = SwitchoverCompleted(probe.Rows)
+	sig.Failed = SwitchoverFailed(probe.Rows)
+	return sig
+}
 
 // Blue/green fast-switchover roles returned by the metadata function.
 const (

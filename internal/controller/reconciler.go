@@ -26,31 +26,16 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/apply/workload"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 )
-
-type Discovery interface {
-	Discover(ctx context.Context, resource *v1alpha1.PgBouncerAurora) (domain.DiscoveryResult, error)
-}
-
-type Monitor interface {
-	Check(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instances []domain.InstanceObservation) (map[string]domain.HealthStatus, error)
-	// ProbeGreen runs the tolerant blue/green green-side probe used during the
-	// prepared window to read write-readiness and the IP coordinate.
-	ProbeGreen(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instances []domain.InstanceObservation) map[string]domain.GreenProbe
-	// ProbeSwitchoverMetadata runs the Aurora fast-switchover metadata function
-	// (source 0) on the blue endpoint to read the TARGET switchover status.
-	ProbeSwitchoverMetadata(ctx context.Context, resource *v1alpha1.PgBouncerAurora, endpoint string, port int32) (observe.SwitchoverProbe, error)
-}
 
 type PgBouncerAuroraReconciler struct {
 	client.Client
 	APIReader client.Reader
 	Scheme    *runtime.Scheme
-	Discovery Discovery
-	Monitor   Monitor
+	Discovery observe.Discovery
+	Monitor   observe.Monitor
 	Recorder  events.EventRecorder
 
 	MaxConcurrentReconciles int
@@ -76,13 +61,7 @@ type PgBouncerAuroraReconciler struct {
 	ignoredOverrideKeySets map[types.NamespacedName]string
 }
 
-const (
-	defaultDiscoveryInterval = 3 * time.Second
-	defaultMonitorInterval   = 10 * time.Second
-	failoverRefreshInterval  = 100 * time.Millisecond
-	minCheckInterval         = time.Second
-	defaultMaxReconciles     = 64
-)
+const defaultMaxReconciles = 64
 
 func (r *PgBouncerAuroraReconciler) refreshResourceFromAPI(ctx context.Context, key types.NamespacedName, resource *v1alpha1.PgBouncerAurora) error {
 	if r.APIReader == nil {
@@ -415,8 +394,8 @@ func (r *PgBouncerAuroraReconciler) matchesWatchName(name string) bool {
 }
 
 func requeueAfter(resource *v1alpha1.PgBouncerAurora) time.Duration {
-	discoveryInterval := discoveryInterval(resource)
-	monitorInterval := monitorInterval(resource)
+	discoveryInterval := observe.DiscoveryInterval(resource)
+	monitorInterval := observe.MonitorInterval(resource)
 	if monitorInterval < discoveryInterval {
 		return monitorInterval
 	}

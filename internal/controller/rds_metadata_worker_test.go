@@ -327,16 +327,16 @@ func TestDiscoveryMetadataDueTriggersOnFreshCompletion(t *testing.T) {
 	resource.Spec.Discovery.ClusterName = "pg-a"
 	resource.Status.LastDiscoveryTime = &lastDiscovery
 
-	if discoveryMetadataDue(resource, nil, now) {
+	if observe.DiscoveryMetadataDue(resource, nil, now) {
 		t.Fatalf("inside the interval with no completions, discovery must not be due")
 	}
 	completions := observe.NewRDSMetadataCompletions()
 	completions.MarkCompleted("pg-a", now.Add(-2*time.Second))
-	if discoveryMetadataDue(resource, completions, now) {
+	if observe.DiscoveryMetadataDue(resource, completions, now) {
 		t.Fatalf("a completion older than the last discovery must not force discovery")
 	}
 	completions.MarkCompleted("pg-a", now.Time)
-	if !discoveryMetadataDue(resource, completions, now) {
+	if !observe.DiscoveryMetadataDue(resource, completions, now) {
 		t.Fatalf("a completion newer than the last discovery must force discovery")
 	}
 }

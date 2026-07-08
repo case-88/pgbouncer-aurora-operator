@@ -32,13 +32,13 @@ func (r *PgBouncerAuroraReconciler) healthFor(
 	if r.Monitor == nil {
 		return observe.HealthFromStatus(resource.Status.Instances), false, true, "", nil
 	}
-	shouldRunMonitor := monitorDue(resource, now) ||
+	shouldRunMonitor := observe.MonitorDue(resource, now) ||
 		topologyChanged(discovery.Instances, resource.Status.LastKnownTopology.Instances) ||
 		(discoveryRan && len(resource.Status.Instances) == 0)
 	// Even if not otherwise due, a change in pod readiness can flip traffic
 	// eligibility, so re-probe to keep membership decisions in sync with pods.
 	if !shouldRunMonitor {
-		readinessChanged, err := r.podReadinessChanged(ctx, resource)
+		readinessChanged, err := r.observer().PodReadinessChanged(ctx, resource)
 		if err != nil {
 			return nil, false, false, "", err
 		}
@@ -83,38 +83,4 @@ func monitorDiscoveryInstances(resource *v1alpha1.PgBouncerAurora, discovery dom
 		out = append(out, instance)
 	}
 	return out
-}
-
-func (r *PgBouncerAuroraReconciler) podReadinessChanged(ctx context.Context, resource *v1alpha1.PgBouncerAurora) (bool, error) {
-	readyCounts, err := r.readyPodCounts(ctx, resource)
-	if err != nil {
-		return false, err
-	}
-	for _, status := range resource.Status.Instances {
-		if status.InstanceName == "" {
-			continue
-		}
-		if readyCounts[status.InstanceName] != status.ReadyReplicas {
-			return true, nil
-		}
-		delete(readyCounts, status.InstanceName)
-	}
-	return len(readyCounts) > 0, nil
-}
-
-// readyPodCounts consumes observe's single readiness source (observe.ReadyPodsByInstance)
-// rather than re-listing pods here: readiness is owned by observe, the controller
-// only adapts the per-instance counts to the int32 the status/failover paths use.
-func (r *PgBouncerAuroraReconciler) readyPodCounts(ctx context.Context, resource *v1alpha1.PgBouncerAurora) (map[string]int32, error) {
-	counts, err := observe.ReadyPodsByInstance(ctx, r.Client, resource)
-	if err != nil {
-		return nil, err
-	}
-	readyCounts := make(map[string]int32, len(counts))
-	for name, n := range counts {
-		if name != "" {
-			readyCounts[name] = int32(n)
-		}
-	}
-	return readyCounts, nil
 }

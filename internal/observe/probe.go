@@ -9,6 +9,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -17,6 +18,113 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/postgres"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 )
+
+// Monitor is the backend-health observation surface: the raw probe (Check), the
+// tolerant blue/green green-side probe (ProbeGreen), and the Aurora
+// fast-switchover metadata read (ProbeSwitchoverMetadata). ProbeMonitor is the
+// production implementation; the interface lets the reconcile pump, the
+// scheduler, and tests share one seam.
+type Monitor interface {
+	Check(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instances []domain.InstanceObservation) (map[string]domain.HealthStatus, error)
+	ProbeGreen(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instances []domain.InstanceObservation) map[string]domain.GreenProbe
+	ProbeSwitchoverMetadata(ctx context.Context, resource *v1alpha1.PgBouncerAurora, endpoint string, port int32) (SwitchoverProbe, error)
+}
+
+// Observer reads the world for one CR: Aurora topology (Discovery), backend
+// health and the blue/green probes (Monitor), pod readiness (Client), and the
+// blue/green deployment cache. Every method is pure observation — it looks and
+// reports, it never mutates a workload or Service. The reconcile pump sequences
+// these reads into one snapshot; the Observer owns the primitives.
+type Observer struct {
+	Client              client.Client
+	Discovery           Discovery
+	Monitor             Monitor
+	BlueGreenCache      *BlueGreenCache
+	MetadataCompletions *RDSMetadataCompletions
+}
+
+const (
+	defaultDiscoveryInterval = 3 * time.Second
+	defaultMonitorInterval   = 10 * time.Second
+	FailoverRefreshInterval  = 100 * time.Millisecond
+	minCheckInterval         = time.Second
+)
+
+// DiscoveryInterval and MonitorInterval report the configured (bounded) observe
+// cadence for the CR. The reconcile pump uses them to compute its requeue delay
+// and the scheduler to pace its ticks.
+func DiscoveryInterval(resource *v1alpha1.PgBouncerAurora) time.Duration {
+	return boundedCheckInterval(resource.Spec.Discovery.Interval.Duration, defaultDiscoveryInterval)
+}
+
+func MonitorInterval(resource *v1alpha1.PgBouncerAurora) time.Duration {
+	return boundedCheckInterval(resource.Spec.Monitor.Interval.Duration, defaultMonitorInterval)
+}
+
+func boundedCheckInterval(value time.Duration, fallback time.Duration) time.Duration {
+	if value <= 0 {
+		value = fallback
+	}
+	if value < minCheckInterval {
+		return minCheckInterval
+	}
+	return value
+}
+
+// MonitorDue reports whether the health monitor is due to probe this tick.
+func MonitorDue(resource *v1alpha1.PgBouncerAurora, now metav1.Time) bool {
+	return resource.Generation != resource.Status.ObservedGeneration ||
+		resource.Status.LastMonitorTime == nil ||
+		len(resource.Status.Instances) == 0 ||
+		now.Sub(resource.Status.LastMonitorTime.Time) >= effectiveMonitorInterval(resource, now)
+}
+
+// effectiveMonitorInterval collapses the monitor cadence to the fast refresh
+// interval while a failover or blue/green window is open, so recovering and
+// green backends can be judged quickly.
+func effectiveMonitorInterval(resource *v1alpha1.PgBouncerAurora, now metav1.Time) time.Duration {
+	if domain.FastModeWindowActive(resource, now) {
+		return FailoverRefreshInterval
+	}
+	return MonitorInterval(resource)
+}
+
+// PodReadinessChanged reports whether any instance's ready-pod count drifted
+// from the count recorded in status — a change that can flip traffic
+// eligibility even when the monitor is not otherwise due.
+func (o *Observer) PodReadinessChanged(ctx context.Context, resource *v1alpha1.PgBouncerAurora) (bool, error) {
+	readyCounts, err := o.ReadyPodCounts(ctx, resource)
+	if err != nil {
+		return false, err
+	}
+	for _, status := range resource.Status.Instances {
+		if status.InstanceName == "" {
+			continue
+		}
+		if readyCounts[status.InstanceName] != status.ReadyReplicas {
+			return true, nil
+		}
+		delete(readyCounts, status.InstanceName)
+	}
+	return len(readyCounts) > 0, nil
+}
+
+// ReadyPodCounts consumes the single readiness source (ReadyPodsByInstance)
+// rather than re-listing pods: readiness is owned here, and callers only need
+// the per-instance counts as the int32 the status/failover paths use.
+func (o *Observer) ReadyPodCounts(ctx context.Context, resource *v1alpha1.PgBouncerAurora) (map[string]int32, error) {
+	counts, err := ReadyPodsByInstance(ctx, o.Client, resource)
+	if err != nil {
+		return nil, err
+	}
+	readyCounts := make(map[string]int32, len(counts))
+	for name, n := range counts {
+		if name != "" {
+			readyCounts[name] = int32(n)
+		}
+	}
+	return readyCounts, nil
+}
 
 type ProbeMonitor struct {
 	Client       client.Client

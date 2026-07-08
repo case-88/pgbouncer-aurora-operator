@@ -53,14 +53,14 @@ func TestProbeGreenMembersDropsUnreachableIP(t *testing.T) {
 	}
 
 	// IP directly reachable -> the coordinate keeps the IP.
-	rOK := &PgBouncerAuroraReconciler{BlueGreenCache: cache, Monitor: twoTierMonitor{nameProbe: nameProbe, ipReachable: true}}
-	if got := rOK.probeGreenMembers(context.Background(), resource)["pg-0-green"]; got.Address != "10.0.0.42" {
+	rOK := &observe.Observer{BlueGreenCache: cache, Monitor: twoTierMonitor{nameProbe: nameProbe, ipReachable: true}}
+	if got := rOK.ProbeGreenMembers(context.Background(), resource)["pg-0-green"]; got.Address != "10.0.0.42" {
 		t.Fatalf("a reachable IP must be kept as the coordinate: %+v", got)
 	}
 
 	// IP not directly reachable -> Address dropped, write-readiness preserved.
-	rBad := &PgBouncerAuroraReconciler{BlueGreenCache: cache, Monitor: twoTierMonitor{nameProbe: nameProbe, ipReachable: false}}
-	got := rBad.probeGreenMembers(context.Background(), resource)["pg-0-green"]
+	rBad := &observe.Observer{BlueGreenCache: cache, Monitor: twoTierMonitor{nameProbe: nameProbe, ipReachable: false}}
+	got := rBad.ProbeGreenMembers(context.Background(), resource)["pg-0-green"]
 	if got.Address != "" {
 		t.Fatalf("an unreachable IP must be dropped so the coordinate falls back to name: %+v", got)
 	}
@@ -213,7 +213,7 @@ func TestBlueGreenObservationSource0StartsSwitchover(t *testing.T) {
 			{Name: "pg-0", Role: domain.RoleWriter},
 		}},
 		// Source 0 saw the TARGET row go in-progress before the RDS describe cache did.
-		switchover: switchoverSignal{queried: true, ok: true, started: true},
+		switchover: observe.SwitchoverSignal{Queried: true, OK: true, Started: true},
 	}
 	got := r.blueGreenObservation(resource, obs)
 	if !got.SwitchoverInProgress {

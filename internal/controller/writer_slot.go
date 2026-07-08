@@ -73,7 +73,7 @@ func (r *PgBouncerAuroraReconciler) stripPerInstanceWriterMembership(plan topolo
 // slot conducting needs and returns the slot context. The reconciler consumes
 // the Decision; no other path recomputes the plan.
 func (r *PgBouncerAuroraReconciler) decide(ctx context.Context, resource *v1alpha1.PgBouncerAurora, obs observation, now metav1.Time) (topology.Decision, *fixedWriterContext, error) {
-	readyCounts, err := r.readyPodCounts(ctx, resource)
+	readyCounts, err := r.observer().ReadyPodCounts(ctx, resource)
 	if err != nil {
 		return topology.Decision{}, nil, err
 	}
@@ -210,126 +210,6 @@ func toTopologyPublished(p workload.PublishedState) topology.Published {
 // on green monitoring later), switchover progress, and green-only members.
 // SQL discovery's green-alias signal stays as the fallback when the cache
 // has nothing yet.
-// probeGreenMembers runs the tolerant green probe over every green member of a
-// prepared blue/green deployment. Returns nil outside the prepared window
-// (no cache, no state, or the switch already completed).
-func (r *PgBouncerAuroraReconciler) probeGreenMembers(ctx context.Context, resource *v1alpha1.PgBouncerAurora) map[string]domain.GreenProbe {
-	if r.BlueGreenCache == nil || r.Monitor == nil {
-		return nil
-	}
-	state, ok := r.BlueGreenCache.Get(strings.TrimSpace(resource.Spec.Discovery.ClusterName))
-	if !ok || state.SwitchoverCompleted() || len(state.GreenMembers) == 0 {
-		return nil
-	}
-	domainName := strings.TrimSpace(resource.Spec.Discovery.DomainName)
-	port := resource.Spec.Discovery.Port
-	if port == 0 {
-		port = 5432
-	}
-	// Tier 1 — endpoint monitor: probe each green member by its name to read
-	// write-readiness and discover its current IP. Dial the member's own RDS
-	// port (a green cluster may listen on a non-default one the probe cannot
-	// self-discover).
-	greens := make([]domain.InstanceObservation, 0, len(state.GreenMembers))
-	for _, member := range state.GreenMembers {
-		greens = append(greens, domain.InstanceObservation{
-			Name:     member,
-			Endpoint: member + "." + domainName,
-			Port:     greenMemberPort(state, member, port),
-		})
-	}
-	byName := r.Monitor.ProbeGreen(ctx, resource, greens)
-
-	// Tier 2 — IP monitor: the switch routes to the discovered IP directly, so
-	// verify that IP is reachable on its own before committing to it. Probe the
-	// IP:port directly; if it does not answer (e.g. a network path that only
-	// works by name, or verify-full TLS that rejects an IP), drop the IP so the
-	// coordinate falls back to the green endpoint name.
-	ipTargets := make([]domain.InstanceObservation, 0, len(byName))
-	for member, probe := range byName {
-		if probe.Address == "" {
-			continue
-		}
-		ipTargets = append(ipTargets, domain.InstanceObservation{
-			Name:     member,
-			Endpoint: probe.Address,
-			Port:     greenMemberPort(state, member, port),
-		})
-	}
-	if len(ipTargets) > 0 {
-		ipReachable := r.Monitor.ProbeGreen(ctx, resource, ipTargets)
-		for member, probe := range byName {
-			if probe.Address == "" {
-				continue
-			}
-			if ip, ok := ipReachable[member]; !ok || !ip.Reachable {
-				probe.Address = ""
-				byName[member] = probe
-			}
-		}
-	}
-	return byName
-}
-
-// greenMemberPort returns the green member's RDS-reported port, falling back to
-// the CR discovery port when RDS did not report one.
-func greenMemberPort(state observe.BlueGreenState, member string, fallback int32) int32 {
-	if p, ok := state.GreenMemberPorts[member]; ok && p > 0 {
-		return p
-	}
-	return fallback
-}
-
-// probeSwitchoverStatus runs source 0 — the fast-switchover metadata function
-// on the blue writer endpoint — during the prepared window. A query failure or
-// zero rows leaves ok=false, the operator's signal that the null-arg approach is
-// not usable here and source 1 (blue write-lock) must lead; source 0 keeps
-// being checked regardless.
-func (r *PgBouncerAuroraReconciler) probeSwitchoverStatus(ctx context.Context, resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, log logr.Logger) switchoverSignal {
-	if r.BlueGreenCache == nil || r.Monitor == nil {
-		return switchoverSignal{}
-	}
-	state, ok := r.BlueGreenCache.Get(strings.TrimSpace(resource.Spec.Discovery.ClusterName))
-	if !ok || state.SwitchoverCompleted() {
-		return switchoverSignal{}
-	}
-	writer := domain.SingleDiscoveredWriter(discovery.Instances)
-	var endpoint string
-	var port int32
-	for _, instance := range discovery.Instances {
-		if instance.Name == writer {
-			endpoint, port = instance.Endpoint, instance.Port
-			break
-		}
-	}
-	if endpoint == "" {
-		return switchoverSignal{}
-	}
-	probe, err := r.Monitor.ProbeSwitchoverMetadata(ctx, resource, endpoint, port)
-	sig := switchoverSignal{queried: true}
-	if err != nil {
-		log.V(1).Info("source0 fast-switchover probe errored; source1 leads", "error", err)
-		return sig
-	}
-	sig.capable = probe.Capable
-	if !probe.Capable {
-		// Older Aurora PG without the function: this is a clean capability gap,
-		// not an alpha problem — source 1 leads.
-		log.V(1).Info("source0 fast-switchover function absent; source1 leads")
-		return sig
-	}
-	if len(probe.Rows) == 0 {
-		log.V(1).Info("source0 fast-switchover returned no rows; source1 leads")
-		return sig
-	}
-	sig.ok = true
-	sig.started = observe.SwitchoverStarted(probe.Rows)
-	sig.inProgress = observe.SwitchoverInProgress(probe.Rows)
-	sig.completed = observe.SwitchoverCompleted(probe.Rows)
-	sig.failed = observe.SwitchoverFailed(probe.Rows)
-	return sig
-}
-
 func (r *PgBouncerAuroraReconciler) blueGreenObservation(resource *v1alpha1.PgBouncerAurora, obs observation) topology.BlueGreenObservation {
 	observed := topology.BlueGreenObservation{
 		DeploymentKnown: obs.discovery.BlueGreenAliasDetected,
@@ -349,14 +229,14 @@ func (r *PgBouncerAuroraReconciler) blueGreenObservation(resource *v1alpha1.PgBo
 	observed.DeploymentKnown = true
 	// Source 0 (the fast-switchover metadata function) is the primary START
 	// signal; the RDS describe-cache status backs it. Either one confirms.
-	observed.SwitchoverInProgress = obs.switchover.started || state.SwitchoverInProgress()
+	observed.SwitchoverInProgress = obs.switchover.Started || state.SwitchoverInProgress()
 
 	// greenCoordinate prefers the probed VPC-internal IP (which tracks the
 	// green side across the window and any mid-window re-address), and falls
 	// back to the green endpoint name when the IP was not readable — the IP is
 	// only valid inside the VPC, so an unprobed member routes by name.
 	greenCoordinate := func(greenName string) (string, int32) {
-		coordPort := greenMemberPort(state, greenName, port)
+		coordPort := observe.GreenMemberPort(state, greenName, port)
 		if probe, ok := obs.greenProbes[greenName]; ok && probe.Address != "" {
 			return probe.Address, coordPort
 		}
@@ -486,8 +366,8 @@ func (r *PgBouncerAuroraReconciler) ensureReaderDesiredConfig(ctx context.Contex
 // COMPLETED/FAILED, or a status showing nothing in flight, returns false so the
 // window is allowed to close.
 func (r *PgBouncerAuroraReconciler) switchoverInProgressNearExpiry(resource *v1alpha1.PgBouncerAurora, obs observation, log logr.Logger) bool {
-	if obs.switchover.capable && obs.switchover.ok {
-		return obs.switchover.inProgress && !obs.switchover.completed && !obs.switchover.failed
+	if obs.switchover.Capable && obs.switchover.OK {
+		return obs.switchover.InProgress && !obs.switchover.Completed && !obs.switchover.Failed
 	}
 	// Source 0 unavailable: pull a fresh describe (bounded wait) before deciding.
 	requestRDSMetadataRefreshForBlueGreenSwitch(r.RDSMetadataRequests, resource, log)

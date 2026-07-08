@@ -14,6 +14,7 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
@@ -59,20 +60,20 @@ func TestDiscoveryDueRespectsIntervalAfterInitialFailure(t *testing.T) {
 	resource.Status.LastDiscoveryTime = &now
 	resource.Status.LastKnownTopology.Instances = nil
 
-	if discoveryDue(resource, now) {
+	if observe.DiscoveryDue(resource, now) {
 		t.Fatalf("discovery should wait for interval after failed initial discovery")
 	}
 
-	stale := metav1.Time{Time: now.Add(-discoveryInterval(resource))}
+	stale := metav1.Time{Time: now.Add(-observe.DiscoveryInterval(resource))}
 	resource.Status.LastDiscoveryTime = &stale
-	if !discoveryDue(resource, now) {
+	if !observe.DiscoveryDue(resource, now) {
 		t.Fatalf("discovery should be due after interval")
 	}
 }
 
 func TestFailoverWindowUsesHardRefreshInterval(t *testing.T) {
 	now := metav1.Now()
-	last := metav1.NewTime(now.Add(-2 * failoverRefreshInterval))
+	last := metav1.NewTime(now.Add(-2 * observe.FailoverRefreshInterval))
 	expires := metav1.NewTime(now.Add(10 * time.Second))
 	resource := sampleResource()
 	resource.Status.ObservedGeneration = resource.Generation
@@ -82,19 +83,19 @@ func TestFailoverWindowUsesHardRefreshInterval(t *testing.T) {
 	resource.Status.Instances = []v1alpha1.InstanceStatus{{InstanceName: "db-1", Healthy: true}}
 	resource.Status.FailoverWindow = v1alpha1.FailoverWindowStatus{OldWriter: "db-old", NewWriter: "db-1", StartedAt: &last, ExpiresAt: &expires}
 
-	if !discoveryDue(resource, now) {
+	if !observe.DiscoveryDue(resource, now) {
 		t.Fatalf("discovery should use failover hard refresh interval")
 	}
-	if !monitorDue(resource, now) {
+	if !observe.MonitorDue(resource, now) {
 		t.Fatalf("monitor should use failover hard refresh interval")
 	}
 
 	expired := metav1.NewTime(now.Add(-time.Second))
 	resource.Status.FailoverWindow.ExpiresAt = &expired
-	if discoveryDue(resource, now) {
+	if observe.DiscoveryDue(resource, now) {
 		t.Fatalf("expired failover window should restore discovery interval")
 	}
-	if monitorDue(resource, now) {
+	if observe.MonitorDue(resource, now) {
 		t.Fatalf("expired failover window should restore monitor interval")
 	}
 }
@@ -104,7 +105,7 @@ func TestSchedulerFailoverFastLaneIsolatesActiveWindow(t *testing.T) {
 	scheme := testScheme(t)
 	resource := sampleResource()
 	resource.Status.ObservedGeneration = resource.Generation
-	old := metav1.NewTime(time.Now().Add(-2 * failoverRefreshInterval))
+	old := metav1.NewTime(time.Now().Add(-2 * observe.FailoverRefreshInterval))
 	expires := metav1.NewTime(time.Now().Add(topology.DefaultFailoverWindow))
 	resource.Status.LastDiscoveryTime = &old
 	resource.Status.LastMonitorTime = &old
@@ -391,7 +392,7 @@ func TestSchedulerDiscoveryJobCountsCachedDiscoveryFailure(t *testing.T) {
 	resource.Spec.Discovery.FailureThreshold = 3
 	resource.Status.ObservedGeneration = resource.Generation
 	resource.Status.ConsecutiveDiscoveryFailures = 1
-	resource.Status.LastDiscoveryTime = &metav1.Time{Time: time.Now().Add(-discoveryInterval(resource))}
+	resource.Status.LastDiscoveryTime = &metav1.Time{Time: time.Now().Add(-observe.DiscoveryInterval(resource))}
 	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{{
 		InstanceName:     "old-db",
 		Endpoint:         "old-db.example",

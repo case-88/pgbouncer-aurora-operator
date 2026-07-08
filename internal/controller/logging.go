@@ -29,7 +29,7 @@ func logReasonError(reason string) error {
 // seconds of failover used to produce.
 func logDiscoveryFailure(log logr.Logger, resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, discoveryFailed bool) {
 	failureCount := nextDiscoveryFailureCount(resource, discoveryFailed)
-	threshold := discoveryFailureThreshold(resource)
+	threshold := observe.DiscoveryFailureThreshold(resource)
 	frozen := !discovery.Trusted && (failureCount >= threshold || len(resource.Status.LastKnownTopology.Instances) == 0)
 	switch {
 	case frozen:

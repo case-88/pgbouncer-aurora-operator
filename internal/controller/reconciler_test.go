@@ -1249,7 +1249,7 @@ func TestRequeueAfterUsesDefaultAndMinimumIntervals(t *testing.T) {
 
 	resource = sampleResource()
 	resource.Spec.Discovery.Interval = metav1.Duration{Duration: time.Minute}
-	if got := monitorInterval(resource); got != 10*time.Second {
+	if got := observe.MonitorInterval(resource); got != 10*time.Second {
 		t.Fatalf("monitor default should not inherit discovery interval: %v", got)
 	}
 	if got := requeueAfter(resource); got != 10*time.Second {
