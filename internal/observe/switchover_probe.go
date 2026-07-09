@@ -128,7 +128,7 @@ func (m ProbeMonitor) ProbeSwitchoverMetadata(ctx context.Context, resource *v1a
 	probeCtx, cancel := context.WithTimeout(ctx, monitorProbeTimeout(resource))
 	defer cancel()
 
-	db, err := m.DBFactory.Open(probeCtx, postgres.ConnInfo{
+	db, err := m.resolveDBFactory().Open(probeCtx, postgres.ConnInfo{
 		Host:     endpoint,
 		Port:     defaultPort(port, resource.Spec.Discovery.Port),
 		Database: defaultString(resource.Spec.Discovery.Database, "postgres"),

@@ -108,7 +108,7 @@ func (m ProbeMonitor) probeGreenInstance(ctx context.Context, resource *v1alpha1
 	probeCtx, cancel := context.WithTimeout(ctx, monitorProbeTimeout(resource))
 	defer cancel()
 
-	db, err := m.DBFactory.Open(probeCtx, postgres.ConnInfo{
+	db, err := m.resolveDBFactory().Open(probeCtx, postgres.ConnInfo{
 		Host:     instance.Endpoint,
 		Port:     defaultPort(instance.Port, resource.Spec.Discovery.Port),
 		Database: defaultString(resource.Spec.Discovery.Database, "postgres"),

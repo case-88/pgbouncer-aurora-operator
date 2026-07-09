@@ -52,6 +52,7 @@ func stabilizeReaderMembership(resource *v1alpha1.PgBouncerAurora, out *Output, 
 	}
 	previous := previousMissingReaderBeforeRemoveThreshold(resource, missingInstances, now)
 	if len(previous) > 0 {
+		sort.Strings(previous)
 		out.Membership.Reader = previous
 		out.Reasons = append(out.Reasons, "reader membership preserved")
 	}

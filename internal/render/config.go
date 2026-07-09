@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 )
 
@@ -25,6 +26,16 @@ var globalOnlyPgBouncerKeys = map[string]bool{
 }
 
 func PgBouncerINI(spec v1alpha1.PgBouncerAuroraSpec, instance domain.InstanceObservation) string {
+	return renderPgBouncerINI(spec, instance, nil)
+}
+
+// renderPgBouncerINI renders pgbouncer.ini. When manager is non-nil (the agent
+// path), the operator-managed keys that keep the local admin console and unix
+// socket working — auth_file, unix_socket_dir, and the manager admin/stats
+// accounts — are forced AFTER the user override merge, so a writer/reader
+// config override can never drop them (only auth_file/listen_* were previously
+// merge-protected, leaving unix_socket_dir/admin_users/stats_users clobberable).
+func renderPgBouncerINI(spec v1alpha1.PgBouncerAuroraSpec, instance domain.InstanceObservation, manager *contract.ManagerSecret) string {
 	config := mergedConfig(spec, instance.Name)
 	pgbouncerConfig := map[string]string{
 		"auth_type":   defaultPgBouncerAuthType,
@@ -36,6 +47,18 @@ func PgBouncerINI(spec v1alpha1.PgBouncerAuroraSpec, instance domain.InstanceObs
 	}
 	pgbouncerConfig["auth_file"] = authFilePathFromConfig(config)
 	pgbouncerConfig["listen_port"] = fmt.Sprintf("%d", ListenPort(spec))
+	if manager != nil {
+		pgbouncerConfig["auth_file"] = WriterGeneratedAuthPath
+		pgbouncerConfig["unix_socket_dir"] = WriterSocketDir
+		// Merge the manager admin/stats accounts into the effective (post-override)
+		// user values, keeping user entries first and dropping duplicates.
+		if admins := mergeUsernames(pgbouncerConfig["admin_users"], manager.AdminUsernames()); admins != "" {
+			pgbouncerConfig["admin_users"] = admins
+		}
+		if stats := mergeUsernames(pgbouncerConfig["stats_users"], manager.StatsUsernames()); stats != "" {
+			pgbouncerConfig["stats_users"] = stats
+		}
+	}
 
 	var builder strings.Builder
 	writeDatabasesSection(&builder, spec, instance, config.Databases)

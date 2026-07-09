@@ -3,6 +3,7 @@ package topology
 import (
 	"fmt"
 	"reflect"
+	"sort"
 	"strings"
 	"time"
 
@@ -226,12 +227,21 @@ func blueGreenWriterTarget(snapshot Snapshot, out Decision) (string, string) {
 			}
 		}
 	}
-	// Targets are keyed by blue instance name while the published backend is
-	// an instance endpoint, so match on the endpoint's leading label.
-	for blue, green := range out.BlueGreen.Targets {
-		if snapshot.CurrentWriterBackendHost != "" &&
-			strings.HasPrefix(snapshot.CurrentWriterBackendHost, blue+".") {
-			return green, blue
+	// Targets are keyed by blue instance name while the published backend is an
+	// instance endpoint, so match on the endpoint's leading label. Collect the
+	// matches and pick the sorted-first so the result never depends on map
+	// iteration order (label uniqueness makes this at most one match today).
+	if snapshot.CurrentWriterBackendHost != "" {
+		matchedBlues := make([]string, 0, 1)
+		for blue := range out.BlueGreen.Targets {
+			if strings.HasPrefix(snapshot.CurrentWriterBackendHost, blue+".") {
+				matchedBlues = append(matchedBlues, blue)
+			}
+		}
+		if len(matchedBlues) > 0 {
+			sort.Strings(matchedBlues)
+			blue := matchedBlues[0]
+			return out.BlueGreen.Targets[blue], blue
 		}
 	}
 	// Single-entry maps are unambiguous even without a name match.

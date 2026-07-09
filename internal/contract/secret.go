@@ -79,6 +79,9 @@ func (s ManagerSecret) Validate() error {
 	if strings.TrimSpace(s.AdminPassword) == "" {
 		problems = append(problems, ManagerKeyAdminPassword+" must not be empty")
 	}
+	if s.MonitorUsername != "" && strings.TrimSpace(s.MonitorPassword) == "" {
+		problems = append(problems, ManagerKeyMonitorPassword+" must not be empty when "+ManagerKeyMonitorUsername+" is set")
+	}
 	if s.StatsUsername != "" && strings.TrimSpace(s.StatsPassword) == "" {
 		problems = append(problems, ManagerKeyStatsPassword+" must not be empty when "+ManagerKeyStatsUsername+" is set")
 	}

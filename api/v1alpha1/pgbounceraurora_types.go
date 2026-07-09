@@ -103,11 +103,9 @@ type DiscoverySpec struct {
 	Database         string                        `json:"database,omitempty"`
 	// +kubebuilder:default=require
 	// +kubebuilder:validation:Enum=disable;allow;prefer;require;verify-ca;verify-full
-	SSLMode string `json:"sslMode,omitempty"`
-	// +kubebuilder:validation:Required
-	AuthSecretRef corev1.LocalObjectReference `json:"authSecretRef,omitempty"`
-	Interval      metav1.Duration             `json:"interval,omitempty"`
-	Timeout       metav1.Duration             `json:"timeout,omitempty"`
+	SSLMode  string          `json:"sslMode,omitempty"`
+	Interval metav1.Duration `json:"interval,omitempty"`
+	Timeout  metav1.Duration `json:"timeout,omitempty"`
 	// +kubebuilder:validation:Minimum=1
 	FailureThreshold int32 `json:"failureThreshold,omitempty"`
 }
@@ -143,7 +141,9 @@ type PgBouncerSpec struct {
 	// Reader overrides the common config and deployment options for reader
 	// instances, and carries the optional per-reader instanceOverrides.
 	Reader ReaderOverrideSpec `json:"reader,omitempty"`
-	// +kubebuilder:validation:Required
+	// AuthFileSecretRef is used only by the legacy (non-fixed-writer) render
+	// path; the production fixed-writer path takes the userlist from
+	// spec.secrets.user instead. Optional and superseded — do not mark required.
 	AuthFileSecretRef corev1.LocalObjectReference `json:"authFileSecretRef,omitempty"`
 	// PgBouncerWorkloadSpec is the common Deployment/Pod configuration. Each of
 	// writer/reader/reader.instanceOverrides carries the same fields and

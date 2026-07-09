@@ -99,14 +99,6 @@ spec:
                       type: string
                       enum: [disable, allow, prefer, require, verify-ca, verify-full]
                       default: require
-                    authSecretRef:
-                      type: object
-                      required:
-                        - name
-                      properties:
-                        name:
-                          type: string
-                          minLength: 1
                     interval:
                       type: string
                       default: 3s

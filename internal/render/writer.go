@@ -29,25 +29,11 @@ const (
 // generated file paths, the local admin console accounts, and the unix
 // socket the agent connects through.
 func FixedWriterINI(spec v1alpha1.PgBouncerAuroraSpec, backend domain.InstanceObservation, manager contract.ManagerSecret) string {
-	// Shallow-copy the spec and replace only the [pgbouncer] map, so the
-	// caller's object is never mutated by the forced keys.
-	forced := spec
-	pgb := make(map[string]string, len(spec.PgBouncer.Config.PgBouncer)+4)
-	for key, value := range spec.PgBouncer.Config.PgBouncer {
-		pgb[key] = value
-	}
-	pgb["auth_file"] = WriterGeneratedAuthPath
-	pgb["unix_socket_dir"] = WriterSocketDir
-	// Merge the manager secret's admin/stats accounts into any user-provided
-	// admin_users/stats_users (user entries kept first, duplicates dropped).
-	if admins := mergeUsernames(pgb["admin_users"], manager.AdminUsernames()); admins != "" {
-		pgb["admin_users"] = admins
-	}
-	if stats := mergeUsernames(pgb["stats_users"], manager.StatsUsernames()); stats != "" {
-		pgb["stats_users"] = stats
-	}
-	forced.PgBouncer.Config.PgBouncer = pgb
-	return PgBouncerINI(forced, backend)
+	// The operator-managed keys (auth_file, unix_socket_dir, admin/stats
+	// accounts) are forced AFTER the user override merge inside
+	// renderPgBouncerINI, so a writer/reader config override cannot clobber the
+	// local admin console account or the unix socket the agent connects through.
+	return renderPgBouncerINI(spec, backend, &manager)
 }
 
 // mergeUsernames appends add[] to the comma-separated existing usernames,

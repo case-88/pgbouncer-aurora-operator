@@ -134,6 +134,16 @@ type ProbeMonitor struct {
 
 const defaultWorkersPerCR = 10
 
+// resolveDBFactory returns the configured factory or a live SQL factory default,
+// so every probe path (health Check, green probe, switchover probe) is safe when
+// DBFactory is nil instead of only Check.
+func (m ProbeMonitor) resolveDBFactory() postgres.DBFactory {
+	if m.DBFactory == nil {
+		return postgres.SQLDBFactory{}
+	}
+	return m.DBFactory
+}
+
 func (m ProbeMonitor) Check(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instances []domain.InstanceObservation) (map[string]domain.HealthStatus, error) {
 	instances = enabledInstances(resource, instances)
 	jobCtx, cancel := context.WithTimeout(ctx, m.jobTimeout(resource, len(instances)))
@@ -142,10 +152,7 @@ func (m ProbeMonitor) Check(ctx context.Context, resource *v1alpha1.PgBouncerAur
 	if err != nil {
 		return nil, err
 	}
-	factory := m.DBFactory
-	if factory == nil {
-		factory = postgres.SQLDBFactory{}
-	}
+	factory := m.resolveDBFactory()
 	out := make(map[string]domain.HealthStatus, len(instances))
 	readyInstances := make([]domain.InstanceObservation, 0, len(instances))
 	for _, instance := range instances {

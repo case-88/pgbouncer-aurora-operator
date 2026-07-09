@@ -289,6 +289,7 @@ func stabilizeWriterMembership(resource *v1alpha1.PgBouncerAurora, out *Output, 
 	}
 	previous := previousMissingWriterBeforeRemoveThreshold(resource, missingInstances, now)
 	if len(previous) > 0 {
+		sort.Strings(previous)
 		out.Membership.Writer = previous
 		out.Reasons = append(out.Reasons, "writer membership preserved")
 		return
@@ -456,17 +457,6 @@ func sameStringSet(left []string, right []string) bool {
 	}
 	return true
 }
-
-// FailoverWindowOldWriter reports whether instanceName is the old writer
-// protected by the currently-open failover window.
-func FailoverWindowOldWriter(resource *v1alpha1.PgBouncerAurora, instanceName string, now metav1.Time) bool {
-	if resource == nil || strings.TrimSpace(instanceName) == "" || !FailoverWindowStatusActive(resource.Status.FailoverWindow, now) {
-		return false
-	}
-	return strings.TrimSpace(resource.Status.FailoverWindow.OldWriter) == strings.TrimSpace(instanceName)
-}
-
-// singleString returns the sole element of a one-element slice, else "".
 
 // ── WRITER TARGET ───────────────────────────────────────────────────────────
 
