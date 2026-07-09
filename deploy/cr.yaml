@@ -207,7 +207,11 @@ spec:
     labels: {}
     annotations: {}
     resources: {}
-    serviceAccountName: ""
+    # The PgBouncer Pods run the config-agent, which needs RBAC to watch its
+    # desired ConfigMap and patch its own Pod ack. Point this at a ServiceAccount
+    # bound to that Role (see deploy/agent-rbac.yaml). The default ServiceAccount
+    # will fail: the agent init container cannot read its ConfigMap.
+    serviceAccountName: pgbouncer-agent
     nodeSelector: {}
     affinity: {}
     tolerations: []

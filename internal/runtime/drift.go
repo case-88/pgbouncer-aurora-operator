@@ -586,11 +586,11 @@ func (r *PgBouncerAuroraReconciler) podMembershipLabelsNeedUpdate(ctx context.Co
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		instanceName := pod.Labels[render.LabelInstance]
-		// The fixed writer's membership is static (set in its own deployment
-		// template); it is not a per-instance pod. Skipping it here mirrors
-		// patchPodMembership — otherwise its labels never match the per-instance
-		// intent and this detector reports "needs update" on every reconcile.
-		if instanceName == "" || instanceName == render.FixedWriterInstanceName {
+		// The fixed writer's membership is static; it is not a per-instance pod.
+		// Mirror patchPodMembership (see render.IsFixedWriterInstance) — otherwise
+		// its labels never match the per-instance intent and this detector reports
+		// "needs update" on every reconcile.
+		if instanceName == "" || render.IsFixedWriterInstance(instanceName) {
 			continue
 		}
 		intent := desiredPodMembershipIntent(pod.Labels, instanceName, writer, reader, roles, traffic, detached)

@@ -77,6 +77,15 @@ func FixedWriterName(owner *v1alpha1.PgBouncerAurora) string {
 	return InstanceResourceName(owner.Name, FixedWriterInstanceName)
 }
 
+// IsFixedWriterInstance reports whether an instance label names the fixed writer
+// (as opposed to a per-instance Aurora reader). Per-instance live-pod membership
+// code uses this to leave the fixed writer's static labels alone: the fixed
+// writer shares the managed-by/cluster labels but is never in the per-instance
+// plan maps.
+func IsFixedWriterInstance(instanceName string) bool {
+	return instanceName == FixedWriterInstanceName
+}
+
 // Fixed writer volume and mount layout. The agent renders files into the
 // generated emptyDir and steers PgBouncer over the shared unix socket, so
 // backend switches never restart the Pod.
