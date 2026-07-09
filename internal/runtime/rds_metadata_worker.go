@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -52,6 +53,10 @@ type RDSMetadataWorker struct {
 	// lastBlueGreenCheck tracks the low-frequency periodic blue/green probe
 	// per cluster (advance detection before any green name shows up in SQL).
 	lastBlueGreenCheck map[string]time.Time
+	// lastBlueGreenObserved remembers, per cluster, the signature of the last
+	// logged blue/green observation so the periodic refresh only logs when the
+	// observation actually changes instead of every interval.
+	lastBlueGreenObserved map[string]string
 }
 
 const defaultRDSMetadataClusterTimeout = 10 * time.Second
@@ -420,17 +425,30 @@ func (w *RDSMetadataWorker) refreshBlueGreenDeploymentsForCluster(ctx context.Co
 	}
 	if len(deployments) == 0 {
 		w.BlueGreen.Clear(clusterName)
+		// Forget the last observation so a re-appearing blue/green logs again.
+		delete(w.lastBlueGreenObserved, clusterName)
 		return nil
 	}
 	state := w.resolveBlueGreenState(ctx, clusterName, deployments[0])
 	w.BlueGreen.Set(clusterName, state)
-	w.Log.Info("blue/green deployment observed",
-		"cluster", clusterName,
-		"status", state.Deployment.Status,
-		"greenCluster", state.GreenClusterName,
-		"mappedPairs", len(state.PairsByBlueInstance),
-		"unmappedGreen", len(state.UnmappedGreenMembers()),
-	)
+	// Log only when the observation actually changes; the periodic refresh
+	// re-observes the same state every interval and must not repeat the event.
+	signature := fmt.Sprintf("%s|%s|%d|%d",
+		state.Deployment.Status, state.GreenClusterName,
+		len(state.PairsByBlueInstance), len(state.UnmappedGreenMembers()))
+	if w.lastBlueGreenObserved == nil {
+		w.lastBlueGreenObserved = map[string]string{}
+	}
+	if w.lastBlueGreenObserved[clusterName] != signature {
+		w.lastBlueGreenObserved[clusterName] = signature
+		w.Log.Info("blue/green deployment observed",
+			"cluster", clusterName,
+			"status", state.Deployment.Status,
+			"greenCluster", state.GreenClusterName,
+			"mappedPairs", len(state.PairsByBlueInstance),
+			"unmappedGreen", len(state.UnmappedGreenMembers()),
+		)
+	}
 	return nil
 }
 
