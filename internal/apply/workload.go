@@ -113,7 +113,7 @@ func (a *FixedWriterApplier) ApplyDesiredConfigMap(ctx context.Context, owner *v
 
 // Ensure publishes the desired ConfigMap (bumping the generation only on
 // real change) and converges the fixed writer deployment.
-func (a *FixedWriterApplier) Ensure(ctx context.Context, owner *v1alpha1.PgBouncerAurora, slot topology.WriterTarget) error {
+func (a *FixedWriterApplier) Ensure(ctx context.Context, owner *v1alpha1.PgBouncerAurora, slot topology.WriterTarget, agentVersion int) error {
 	manager, err := a.managerSecret(ctx, owner)
 	if err != nil {
 		return err
@@ -122,7 +122,7 @@ func (a *FixedWriterApplier) Ensure(ctx context.Context, owner *v1alpha1.PgBounc
 	if err != nil {
 		return err
 	}
-	desired, changed, err := BuildWriterDesiredConfigMap(owner, slot, manager, current)
+	desired, changed, err := BuildWriterDesiredConfigMap(owner, slot, manager, current, agentVersion)
 	if err != nil {
 		return err
 	}

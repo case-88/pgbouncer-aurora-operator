@@ -49,7 +49,7 @@ func TestApplyMonitorThresholdsDropsAtFailureThreshold(t *testing.T) {
 // recovery threshold.
 func TestApplyMonitorThresholdsWithholdsUntilRecoveryThreshold(t *testing.T) {
 	res := resourceWithThresholds(3, 2)
-	plan := domain.InstancePlan{Healthy: true, Reason: "healthy"}
+	plan := domain.InstancePlan{RawHealthy: true, Healthy: true, Reason: "healthy"}
 	previous := v1alpha1.InstanceStatus{Healthy: false, FailureKind: domain.FailureKindConnectFailed, ConsecutiveSuccesses: 0}
 
 	got := ApplyMonitorThresholds(res, plan, previous, true)
@@ -64,6 +64,19 @@ func TestApplyMonitorThresholdsWithholdsUntilRecoveryThreshold(t *testing.T) {
 	got = ApplyMonitorThresholds(res, plan, previous, true)
 	if !got.Healthy {
 		t.Fatalf("expected instance restored once recovery threshold reached")
+	}
+}
+
+// Recovering from a pod-readiness hold (not a probe failure) must open
+// immediately: the probe never failed, so the recovery debounce must not apply.
+func TestApplyMonitorThresholdsOpensImmediatelyAfterPodReadinessHold(t *testing.T) {
+	res := resourceWithThresholds(3, 2)
+	plan := domain.InstancePlan{RawHealthy: true, Healthy: true, Reason: "healthy"}
+	previous := v1alpha1.InstanceStatus{Healthy: false, FailureKind: domain.FailureKindPodNotReady, ConsecutiveSuccesses: 0}
+
+	got := ApplyMonitorThresholds(res, plan, previous, true)
+	if !got.Healthy {
+		t.Fatalf("a pod-readiness hold must not trigger the probe recovery debounce: %#v", got)
 	}
 }
 

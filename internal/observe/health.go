@@ -48,13 +48,20 @@ func ApplyCachedHealth(plan domain.InstancePlan, previous v1alpha1.InstanceStatu
 func ApplyMonitorThresholds(resource *v1alpha1.PgBouncerAurora, plan domain.InstancePlan, previous v1alpha1.InstanceStatus, hadPrevious bool) domain.InstancePlan {
 	failureThreshold := defaultInt32(resource.Spec.Monitor.FailureThreshold, 3)
 	recoveryThreshold := defaultInt32(resource.Spec.Monitor.RecoveryThreshold, 2)
-	rawHealthy := plan.Healthy
+	// Debounce the raw PROBE verdict, not the pod-readiness-gated one (the gate
+	// is applied after this). RawHealthy is the probe result the counters track.
+	rawHealthy := plan.RawHealthy
 	rawReason := plan.Reason
 
 	if rawHealthy {
 		plan.ConsecutiveSuccesses = previous.ConsecutiveSuccesses + 1
 		plan.ConsecutiveFailures = 0
-		if hadPrevious && !previous.Healthy && plan.ConsecutiveSuccesses < recoveryThreshold {
+		// Apply the recovery debounce only when the previous not-healthy was an
+		// actual probe failure. If it was a pod-readiness hold
+		// (FailureKind=PodNotReady) the probe never failed, so a recovered pod
+		// must open immediately instead of re-serving the recoveryThreshold wait.
+		probeWasFailing := hadPrevious && !previous.Healthy && previous.FailureKind != domain.FailureKindPodNotReady
+		if probeWasFailing && plan.ConsecutiveSuccesses < recoveryThreshold {
 			plan.Healthy = false
 			plan.FailureKind = previous.FailureKind
 			plan.Reason = fmt.Sprintf("recovering %d/%d: %s", plan.ConsecutiveSuccesses, recoveryThreshold, rawReason)

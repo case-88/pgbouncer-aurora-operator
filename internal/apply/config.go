@@ -61,13 +61,14 @@ func BuildWriterDesiredConfigMap(
 	slot topology.WriterTarget,
 	manager contract.ManagerSecret,
 	current *corev1.ConfigMap,
+	agentVersion int,
 ) (*corev1.ConfigMap, bool, error) {
 	if !slot.Known {
 		// Last-known-good: without a trusted writer the published config
 		// stays exactly as it is.
 		return current, false, nil
 	}
-	return buildDesiredConfigMap(owner, render.FixedWriterName(owner), render.FixedWriterInstanceName, slot, manager, current)
+	return buildDesiredConfigMap(owner, render.FixedWriterName(owner), render.FixedWriterInstanceName, slot, manager, current, agentVersion)
 }
 
 // BuildReaderDesiredConfigMap publishes a per-instance reader's desired
@@ -80,11 +81,12 @@ func BuildReaderDesiredConfigMap(
 	slot topology.WriterTarget,
 	manager contract.ManagerSecret,
 	current *corev1.ConfigMap,
+	agentVersion int,
 ) (*corev1.ConfigMap, bool, error) {
 	if !slot.Known {
 		return current, false, nil
 	}
-	return buildDesiredConfigMap(owner, render.InstanceResourceName(owner.Name, instanceName), instanceName, slot, manager, current)
+	return buildDesiredConfigMap(owner, render.InstanceResourceName(owner.Name, instanceName), instanceName, slot, manager, current, agentVersion)
 }
 
 func buildDesiredConfigMap(
@@ -94,6 +96,7 @@ func buildDesiredConfigMap(
 	slot topology.WriterTarget,
 	manager contract.ManagerSecret,
 	current *corev1.ConfigMap,
+	agentVersion int,
 ) (*corev1.ConfigMap, bool, error) {
 	backend := domain.InstanceObservation{
 		Name:     instanceName,
@@ -103,8 +106,11 @@ func buildDesiredConfigMap(
 	ini := render.FixedWriterINI(owner.Spec, backend, manager)
 
 	desired := contract.DesiredConfig{
-		ContractVersion:         contract.CurrentContractVersion,
-		ApplyMode:               slot.ApplyMode,
+		ContractVersion: contract.CurrentContractVersion,
+		// Clamp the apply mode to what the target agents understand, so a newer
+		// operator never publishes a mode an older (lower contract version)
+		// agent would reject. Today every mode is v1, so this is a passthrough.
+		ApplyMode:               contract.NegotiateApplyMode(slot.ApplyMode, agentVersion),
 		TimeoutSeconds:          slot.TimeoutSeconds,
 		PoolMode:                poolMode(owner.Spec),
 		KillPolicy:              slot.KillPolicy,

@@ -179,7 +179,8 @@ func (r *PgBouncerAuroraReconciler) finishFixedWriter(ctx context.Context, resou
 		requestRDSMetadataRefreshForBlueGreenSwitch(r.RDSMetadataRequests, resource, log)
 	}
 	if actions.EnsureWriterBackend != nil {
-		if err := r.FixedWriter.Ensure(ctx, resource, *actions.EnsureWriterBackend); err != nil {
+		writerVersion := observe.MinSupportedContractVersion(observe.ForInstance(acks, render.FixedWriterInstanceName))
+		if err := r.FixedWriter.Ensure(ctx, resource, *actions.EnsureWriterBackend, writerVersion); err != nil {
 			return err
 		}
 	}
@@ -213,7 +214,8 @@ func (r *PgBouncerAuroraReconciler) ensureReaderDesiredConfig(ctx context.Contex
 		return err
 	}
 	target := topology.DecideReaderBackend(instance, fwCtx.out.BlueGreen, fwCtx.tuning, fwCtx.windowActive, apply.CurrentWriterBackendHost(current))
-	desired, changed, err := apply.BuildReaderDesiredConfigMap(resource, instance.Name, target, fwCtx.manager, current)
+	agentVersion := observe.MinSupportedContractVersion(observe.ForInstance(fwCtx.acks, instance.Name))
+	desired, changed, err := apply.BuildReaderDesiredConfigMap(resource, instance.Name, target, fwCtx.manager, current, agentVersion)
 	if err != nil {
 		return err
 	}

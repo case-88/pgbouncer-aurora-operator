@@ -220,6 +220,20 @@ func ApplyModeSupportedAt(version int, mode ApplyMode) bool {
 	return ok && introduced <= version
 }
 
+// NegotiateApplyMode clamps a desired apply mode to what an agent speaking
+// contract version `agentVersion` can understand. If the agent is too old for
+// the mode, it degrades to reload (introduced at v1, understood by every agent)
+// instead of publishing an unknown mode the agent would reject — which would
+// stall that deployment's convergence, worst of all during a failover or
+// blue/green switch. Every mode is v1 today, so this never clamps yet; it wires
+// the forward-compatibility guarantee the version scheme exists for.
+func NegotiateApplyMode(mode ApplyMode, agentVersion int) ApplyMode {
+	if ApplyModeSupportedAt(agentVersion, mode) {
+		return mode
+	}
+	return ApplyModeReload
+}
+
 var allowedPoolModes = map[PoolMode]bool{
 	PoolModeSession:     true,
 	PoolModeTransaction: true,

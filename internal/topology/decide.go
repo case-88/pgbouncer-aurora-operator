@@ -178,10 +178,15 @@ func assembleBaseMembership(input Input) Output {
 			if plan.Healthy && plan.Reason == "" {
 				plan.Reason = "healthy"
 			}
-			plan = observe.ApplyPodReadinessGate(plan)
 		}
 		if !input.CachedHealth {
+			// Debounce the raw PROBE result first, then apply the pod-readiness
+			// gate. Gating before the debounce made a not-ready pod (whose probe
+			// was still healthy) count as a probe failure, restarting the
+			// recovery counter and withholding traffic for an extra
+			// recoveryThreshold ticks once the pod became Ready again.
 			plan = observe.ApplyMonitorThresholds(input.Resource, plan, previousStatus, hadPrevious)
+			plan = observe.ApplyPodReadinessGate(plan)
 		}
 		if readerPhysicalIdentityPending(input, observed, input.Now) {
 			plan.Healthy = false

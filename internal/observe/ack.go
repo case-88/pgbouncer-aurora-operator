@@ -76,6 +76,28 @@ func ForInstance(acks []PodAck, instance string) []PodAck {
 	return filtered
 }
 
+// MinSupportedContractVersion returns the lowest contract version any of the
+// given agents supports, so the operator can publish a mode every one of them
+// understands. A Pod with no parseable ack yet is treated as speaking the
+// baseline v1 (conservative: never assume an unconfirmed agent is newer). With
+// no Pods at all it also returns v1.
+func MinSupportedContractVersion(acks []PodAck) int {
+	minVersion := 0
+	for _, item := range acks {
+		version := contract.ContractVersionV1
+		if item.HasAck && item.Ack.SupportedContractVersion > 0 {
+			version = item.Ack.SupportedContractVersion
+		}
+		if minVersion == 0 || version < minVersion {
+			minVersion = version
+		}
+	}
+	if minVersion == 0 {
+		return contract.ContractVersionV1
+	}
+	return minVersion
+}
+
 // Escalation is the judged action for one Pod.
 type Escalation struct {
 	Pod    string

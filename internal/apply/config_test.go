@@ -66,7 +66,7 @@ func slot(host string, mode contract.ApplyMode) topology.WriterTarget {
 }
 
 func TestBuildWriterDesiredConfigMapFirstPublishIsGenerationOne(t *testing.T) {
-	cm, changed, err := BuildWriterDesiredConfigMap(owner(), slot("pg-0.x.rds", contract.ApplyModeReload), control(), nil)
+	cm, changed, err := BuildWriterDesiredConfigMap(owner(), slot("pg-0.x.rds", contract.ApplyModeReload), control(), nil, contract.CurrentContractVersion)
 	if err != nil || !changed {
 		t.Fatalf("changed=%v err=%v", changed, err)
 	}
@@ -89,11 +89,11 @@ func TestBuildWriterDesiredConfigMapFirstPublishIsGenerationOne(t *testing.T) {
 }
 
 func TestBuildWriterDesiredConfigMapIsIdempotentOnSameBackend(t *testing.T) {
-	first, _, err := BuildWriterDesiredConfigMap(owner(), slot("pg-0.x.rds", contract.ApplyModeReload), control(), nil)
+	first, _, err := BuildWriterDesiredConfigMap(owner(), slot("pg-0.x.rds", contract.ApplyModeReload), control(), nil, contract.CurrentContractVersion)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, changed, err := BuildWriterDesiredConfigMap(owner(), slot("pg-0.x.rds", contract.ApplyModeReload), control(), first)
+	_, changed, err := BuildWriterDesiredConfigMap(owner(), slot("pg-0.x.rds", contract.ApplyModeReload), control(), first, contract.CurrentContractVersion)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +103,7 @@ func TestBuildWriterDesiredConfigMapIsIdempotentOnSameBackend(t *testing.T) {
 }
 
 func TestBuildWriterDesiredConfigMapRepublishesOnTuningChange(t *testing.T) {
-	first, _, err := BuildWriterDesiredConfigMap(owner(), slot("pg-0.x.rds", contract.ApplyModeReload), control(), nil)
+	first, _, err := BuildWriterDesiredConfigMap(owner(), slot("pg-0.x.rds", contract.ApplyModeReload), control(), nil, contract.CurrentContractVersion)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +111,7 @@ func TestBuildWriterDesiredConfigMapRepublishesOnTuningChange(t *testing.T) {
 	// acts on this, so it must advance the generation, not be suppressed.
 	tuned := slot("pg-0.x.rds", contract.ApplyModeReload)
 	tuned.DrainMillis = 42
-	second, changed, err := BuildWriterDesiredConfigMap(owner(), tuned, control(), first)
+	second, changed, err := BuildWriterDesiredConfigMap(owner(), tuned, control(), first, contract.CurrentContractVersion)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,11 +128,11 @@ func TestBuildWriterDesiredConfigMapRepublishesOnTuningChange(t *testing.T) {
 }
 
 func TestBuildWriterDesiredConfigMapBumpsGenerationOnHostChange(t *testing.T) {
-	first, _, err := BuildWriterDesiredConfigMap(owner(), slot("pg-0.x.rds", contract.ApplyModeReload), control(), nil)
+	first, _, err := BuildWriterDesiredConfigMap(owner(), slot("pg-0.x.rds", contract.ApplyModeReload), control(), nil, contract.CurrentContractVersion)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, changed, err := BuildWriterDesiredConfigMap(owner(), slot("pg-1.x.rds", contract.ApplyModePauseKillReloadResume), control(), first)
+	second, changed, err := BuildWriterDesiredConfigMap(owner(), slot("pg-1.x.rds", contract.ApplyModePauseKillReloadResume), control(), first, contract.CurrentContractVersion)
 	if err != nil || !changed {
 		t.Fatalf("changed=%v err=%v", changed, err)
 	}
@@ -146,11 +146,11 @@ func TestBuildWriterDesiredConfigMapBumpsGenerationOnHostChange(t *testing.T) {
 }
 
 func TestBuildWriterDesiredConfigMapKeepsCurrentWhenUnknown(t *testing.T) {
-	first, _, err := BuildWriterDesiredConfigMap(owner(), slot("pg-0.x.rds", contract.ApplyModeReload), control(), nil)
+	first, _, err := BuildWriterDesiredConfigMap(owner(), slot("pg-0.x.rds", contract.ApplyModeReload), control(), nil, contract.CurrentContractVersion)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, changed, err := BuildWriterDesiredConfigMap(owner(), topology.WriterTarget{}, control(), first)
+	got, changed, err := BuildWriterDesiredConfigMap(owner(), topology.WriterTarget{}, control(), first, contract.CurrentContractVersion)
 	if err != nil || changed || got != first {
 		t.Fatalf("unknown slot must keep last published config (changed=%v)", changed)
 	}
@@ -168,7 +168,7 @@ func TestBuildWriterDesiredConfigMapForcesHostOnEveryDatabaseEntry(t *testing.T)
 		"billing": {},
 		"report":  {"host": "user-supplied-host", "port": "9999"},
 	}
-	cm, _, err := BuildWriterDesiredConfigMap(resource, slot("pg-1.x.rds", contract.ApplyModePauseKillReloadResume), control(), nil)
+	cm, _, err := BuildWriterDesiredConfigMap(resource, slot("pg-1.x.rds", contract.ApplyModePauseKillReloadResume), control(), nil, contract.CurrentContractVersion)
 	if err != nil {
 		t.Fatal(err)
 	}

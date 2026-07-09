@@ -181,3 +181,19 @@ appliedGeneration: 2
 		t.Fatalf("missing supportedContractVersion must default to %d, got %d", ContractVersionV1, ack.SupportedContractVersion)
 	}
 }
+
+func TestNegotiateApplyMode(t *testing.T) {
+	// A supported mode passes through unchanged.
+	if got := NegotiateApplyMode(ApplyModePauseKillReloadResume, CurrentContractVersion); got != ApplyModePauseKillReloadResume {
+		t.Fatalf("supported mode must pass through, got %q", got)
+	}
+	// An agent too old for the mode (version below the mode's introduced
+	// version) degrades to reload rather than an unknown mode it would reject.
+	if got := NegotiateApplyMode(ApplyModePauseKillReloadResume, ContractVersionV1-1); got != ApplyModeReload {
+		t.Fatalf("mode unsupported at old version must degrade to reload, got %q", got)
+	}
+	// reload is understood by every version at or above its introduction.
+	if got := NegotiateApplyMode(ApplyModeReload, CurrentContractVersion); got != ApplyModeReload {
+		t.Fatalf("reload must pass through, got %q", got)
+	}
+}
