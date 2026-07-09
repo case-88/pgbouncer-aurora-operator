@@ -40,7 +40,7 @@ type fixedWriterContext struct {
 	out       topology.Decision
 	published apply.PublishedState
 	acks      []observe.PodAck
-	control   contract.InternalControlSecret
+	manager   contract.ManagerSecret
 	tuning    topology.AgentTuning
 	// bgObs is the blue/green observation the switch decision was composed
 	// from. The window logic needs its raw signals (BlueWriterWriteLocked) that
@@ -101,7 +101,7 @@ func (r *PgBouncerAuroraReconciler) decide(ctx context.Context, resource *v1alph
 	if err != nil {
 		return topology.Decision{}, nil, err
 	}
-	control, err := r.FixedWriter.InternalControl(ctx, resource)
+	manager, err := r.FixedWriter.ManagerSecret(ctx, resource)
 	if err != nil {
 		return topology.Decision{}, nil, err
 	}
@@ -117,7 +117,7 @@ func (r *PgBouncerAuroraReconciler) decide(ctx context.Context, resource *v1alph
 		out:          out,
 		published:    published,
 		acks:         acks,
-		control:      control,
+		manager:      manager,
 		tuning:       tuning,
 		bgObs:        bgObs,
 		windowActive: windowActive,
@@ -213,7 +213,7 @@ func (r *PgBouncerAuroraReconciler) ensureReaderDesiredConfig(ctx context.Contex
 		return err
 	}
 	target := topology.DecideReaderBackend(instance, fwCtx.out.BlueGreen, fwCtx.tuning, fwCtx.windowActive, apply.CurrentWriterBackendHost(current))
-	desired, changed, err := apply.BuildReaderDesiredConfigMap(resource, instance.Name, target, fwCtx.control, current)
+	desired, changed, err := apply.BuildReaderDesiredConfigMap(resource, instance.Name, target, fwCtx.manager, current)
 	if err != nil {
 		return err
 	}

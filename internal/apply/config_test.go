@@ -16,9 +16,10 @@ func owner() *v1alpha1.PgBouncerAurora {
 	return resource
 }
 
-func control() contract.InternalControlSecret {
-	return contract.InternalControlSecret{
-		AdminUsers: []contract.SecretUser{{Username: "pgb_admin", Password: "x"}},
+func control() contract.ManagerSecret {
+	return contract.ManagerSecret{
+		DiscoveryUsername: "mon", DiscoveryPassword: "x",
+		AdminUsername: "pgb_admin", AdminPassword: "x",
 	}
 }
 

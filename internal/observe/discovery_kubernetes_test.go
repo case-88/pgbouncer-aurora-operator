@@ -45,8 +45,10 @@ func TestKubernetesRowSourceReadsSecretAndBuildsConnInfo(t *testing.T) {
 		t.Fatal(err)
 	}
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "db-auth", Namespace: "default"}, Data: map[string][]byte{
-		"username": []byte("svc"),
-		"password": []byte("pw"),
+		"discovery_username": []byte("svc"),
+		"admin_username":     []byte("adm"),
+		"admin_password":     []byte("apw"),
+		"discovery_password": []byte("pw"),
 	}}
 	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
 	factory := &fakeDBFactory{}
@@ -54,7 +56,7 @@ func TestKubernetesRowSourceReadsSecretAndBuildsConnInfo(t *testing.T) {
 	resource.Spec.Discovery.ClusterName = "sample"
 	resource.Spec.Discovery.DomainName = "example"
 	resource.Spec.Discovery.Port = 5432
-	resource.Spec.Discovery.AuthSecretRef.Name = "db-auth"
+	resource.Spec.Secrets.Manager = "db-auth"
 	resource.Spec.Discovery.Database = "postgres"
 	resource.Spec.Discovery.SSLMode = "verify-full"
 
@@ -76,8 +78,10 @@ func TestKubernetesRowSourceFallsBackToReaderEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "db-auth", Namespace: "default"}, Data: map[string][]byte{
-		"username": []byte("svc"),
-		"password": []byte("pw"),
+		"discovery_username": []byte("svc"),
+		"admin_username":     []byte("adm"),
+		"admin_password":     []byte("apw"),
+		"discovery_password": []byte("pw"),
 	}}
 	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
 	factory := &fakeDBFactory{errs: []error{errors.New("writer down"), errors.New("reader attempted")}}
@@ -86,7 +90,7 @@ func TestKubernetesRowSourceFallsBackToReaderEndpoint(t *testing.T) {
 	resource.Spec.Discovery.ClusterEndpoints.Writer.Port = 32133
 	resource.Spec.Discovery.ClusterEndpoints.Reader.Host = "reader.example"
 	resource.Spec.Discovery.ClusterEndpoints.Reader.Port = 32134
-	resource.Spec.Discovery.AuthSecretRef.Name = "db-auth"
+	resource.Spec.Secrets.Manager = "db-auth"
 
 	_, err := (KubernetesRowSource{Client: client, DBFactory: factory}).Rows(context.Background(), resource)
 	if err == nil {
@@ -109,8 +113,10 @@ func TestKubernetesRowSourceBuildsClusterEndpointsFromClusterNameAndDomainName(t
 		t.Fatal(err)
 	}
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "db-auth", Namespace: "default"}, Data: map[string][]byte{
-		"username": []byte("svc"),
-		"password": []byte("pw"),
+		"discovery_username": []byte("svc"),
+		"admin_username":     []byte("adm"),
+		"admin_password":     []byte("apw"),
+		"discovery_password": []byte("pw"),
 	}}
 	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
 	factory := &fakeDBFactory{errs: []error{errors.New("writer down"), errors.New("reader attempted")}}
@@ -118,7 +124,7 @@ func TestKubernetesRowSourceBuildsClusterEndpointsFromClusterNameAndDomainName(t
 	resource.Spec.Discovery.ClusterName = "pg-poc"
 	resource.Spec.Discovery.DomainName = "cozyhlufqrb3.ap-northeast-2.rds.amazonaws.com"
 	resource.Spec.Discovery.Port = 32133
-	resource.Spec.Discovery.AuthSecretRef.Name = "db-auth"
+	resource.Spec.Secrets.Manager = "db-auth"
 
 	_, err := (KubernetesRowSource{Client: client, DBFactory: factory}).Rows(context.Background(), resource)
 	if err == nil {
@@ -151,8 +157,10 @@ func TestKubernetesRowSourceRedactsPasswordInEndpointErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "db-auth", Namespace: "default"}, Data: map[string][]byte{
-		"username": []byte("svc"),
-		"password": []byte("s3cr3t-pw"),
+		"discovery_username": []byte("svc"),
+		"admin_username":     []byte("adm"),
+		"admin_password":     []byte("apw"),
+		"discovery_password": []byte("s3cr3t-pw"),
 	}}
 	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
 	factory := &fakeDBFactory{errs: []error{
@@ -161,7 +169,7 @@ func TestKubernetesRowSourceRedactsPasswordInEndpointErrors(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Name: "sample", Namespace: "default"}}
 	resource.Spec.Discovery.ClusterEndpoints.Writer.Host = "writer.example"
 	resource.Spec.Discovery.ClusterEndpoints.Writer.Port = 5432
-	resource.Spec.Discovery.AuthSecretRef.Name = "db-auth"
+	resource.Spec.Secrets.Manager = "db-auth"
 
 	_, err := (KubernetesRowSource{Client: client, DBFactory: factory}).Rows(context.Background(), resource)
 	if err == nil {
@@ -184,8 +192,10 @@ func TestKubernetesRowSourceRedactsEncodedPasswordInEndpointErrors(t *testing.T)
 	// percent-encodes credentials, so driver errors can expose the encoded
 	// form (s3cr3t%3Ap%40ss) instead of the raw value.
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "db-auth", Namespace: "default"}, Data: map[string][]byte{
-		"username": []byte("svc"),
-		"password": []byte("s3cr3t:p@ss"),
+		"discovery_username": []byte("svc"),
+		"admin_username":     []byte("adm"),
+		"admin_password":     []byte("apw"),
+		"discovery_password": []byte("s3cr3t:p@ss"),
 	}}
 	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
 	factory := &fakeDBFactory{errs: []error{
@@ -194,7 +204,7 @@ func TestKubernetesRowSourceRedactsEncodedPasswordInEndpointErrors(t *testing.T)
 	resource := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Name: "sample", Namespace: "default"}}
 	resource.Spec.Discovery.ClusterEndpoints.Writer.Host = "writer.example"
 	resource.Spec.Discovery.ClusterEndpoints.Writer.Port = 5432
-	resource.Spec.Discovery.AuthSecretRef.Name = "db-auth"
+	resource.Spec.Secrets.Manager = "db-auth"
 
 	_, err := (KubernetesRowSource{Client: client, DBFactory: factory}).Rows(context.Background(), resource)
 	if err == nil {

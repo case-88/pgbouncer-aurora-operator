@@ -48,11 +48,11 @@ spec:
               required:
                 - discovery
                 - pgbouncer
+                - secrets
               properties:
                 discovery:
                   type: object
                   required:
-                    - authSecretRef
                     - clusterName
                     - domainName
                   properties:
@@ -138,11 +138,34 @@ spec:
                       format: int32
                       minimum: 1
                       default: 2
+                agent:
+                  type: object
+                  default: {}
+                  properties:
+                    drain:
+                      type: string
+                    softDrain:
+                      type: string
+                    pausePhaseTimeout:
+                      type: string
+                    podReclaimTimeout:
+                      type: string
+                secrets:
+                  type: object
+                  required:
+                    - manager
+                    - user
+                  properties:
+                    manager:
+                      type: string
+                      minLength: 1
+                    user:
+                      type: string
+                      minLength: 1
                 pgbouncer:
                   type: object
                   required:
                     - image
-                    - authFileSecretRef
                   properties:
                     image:
                       type: string

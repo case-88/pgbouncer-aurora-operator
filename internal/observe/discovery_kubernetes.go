@@ -11,6 +11,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/postgres"
 )
 
@@ -25,6 +26,26 @@ type discoveryEndpoint struct {
 	Port int32
 }
 
+// managerSecretFor loads and parses the CR's manager secret (spec.secrets.manager).
+func managerSecretFor(ctx context.Context, c client.Reader, resource *v1alpha1.PgBouncerAurora) (contract.ManagerSecret, error) {
+	name := resource.Spec.Secrets.Manager
+	if name == "" {
+		return contract.ManagerSecret{}, fmt.Errorf("spec.secrets.manager is empty")
+	}
+	var secret corev1.Secret
+	if err := c.Get(ctx, types.NamespacedName{Namespace: resource.Namespace, Name: name}, &secret); err != nil {
+		return contract.ManagerSecret{}, err
+	}
+	data := make(map[string]string, len(secret.Data)+len(secret.StringData))
+	for k, v := range secret.Data {
+		data[k] = string(v)
+	}
+	for k, v := range secret.StringData {
+		data[k] = v
+	}
+	return contract.ParseManagerSecret(data)
+}
+
 func (s KubernetesRowSource) Rows(ctx context.Context, resource *v1alpha1.PgBouncerAurora) ([]AuroraReplicaStatusRow, error) {
 	if s.Client == nil {
 		return nil, fmt.Errorf("kubernetes client is nil")
@@ -37,17 +58,11 @@ func (s KubernetesRowSource) Rows(ctx context.Context, resource *v1alpha1.PgBoun
 	if len(endpoints) == 0 {
 		return nil, fmt.Errorf("spec.discovery.clusterName/domainName or clusterEndpoints.writer.host is empty")
 	}
-	if resource.Spec.Discovery.AuthSecretRef.Name == "" {
-		return nil, fmt.Errorf("spec.discovery.authSecretRef.name is empty")
-	}
-	secret := &corev1.Secret{}
-	if err := s.Client.Get(ctx, types.NamespacedName{Name: resource.Spec.Discovery.AuthSecretRef.Name, Namespace: resource.Namespace}, secret); err != nil {
-		return nil, err
-	}
-	creds, err := postgres.CredentialsFromSecret(secret)
+	manager, err := managerSecretFor(ctx, s.Client, resource)
 	if err != nil {
 		return nil, err
 	}
+	creds := postgres.Credentials{Username: manager.DiscoveryUsername, Password: manager.DiscoveryPassword}
 	var errs []error
 	for _, endpoint := range endpoints {
 		rows, err := s.rowsFromEndpoint(ctx, factory, resource, creds, endpoint)

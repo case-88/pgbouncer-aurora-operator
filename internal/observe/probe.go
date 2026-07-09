@@ -10,7 +10,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
@@ -333,15 +332,11 @@ func (m ProbeMonitor) credentials(ctx context.Context, resource *v1alpha1.PgBoun
 	if m.Client == nil {
 		return postgres.Credentials{}, fmt.Errorf("kubernetes client is nil")
 	}
-	secretName := resource.Spec.Discovery.AuthSecretRef.Name
-	if secretName == "" {
-		return postgres.Credentials{}, fmt.Errorf("spec.discovery.authSecretRef.name is empty")
-	}
-	secret := &corev1.Secret{}
-	if err := m.Client.Get(ctx, types.NamespacedName{Name: secretName, Namespace: resource.Namespace}, secret); err != nil {
+	manager, err := managerSecretFor(ctx, m.Client, resource)
+	if err != nil {
 		return postgres.Credentials{}, err
 	}
-	return postgres.CredentialsFromSecret(secret)
+	return postgres.Credentials{Username: manager.MonitorUsername, Password: manager.MonitorPassword}, nil
 }
 
 func (m ProbeMonitor) checkInstance(ctx context.Context, resource *v1alpha1.PgBouncerAurora, factory postgres.DBFactory, creds postgres.Credentials, instance domain.InstanceObservation) domain.HealthStatus {

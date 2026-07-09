@@ -2,7 +2,6 @@ package render
 
 import (
 	"fmt"
-	"sort"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -29,7 +28,7 @@ const (
 // architecture depends on, which user config must not be able to break: the
 // generated file paths, the local admin console accounts, and the unix
 // socket the agent connects through.
-func FixedWriterINI(spec v1alpha1.PgBouncerAuroraSpec, backend domain.InstanceObservation, control contract.InternalControlSecret) string {
+func FixedWriterINI(spec v1alpha1.PgBouncerAuroraSpec, backend domain.InstanceObservation, manager contract.ManagerSecret) string {
 	// Shallow-copy the spec and replace only the [pgbouncer] map, so the
 	// caller's object is never mutated by the forced keys.
 	forced := spec
@@ -39,25 +38,38 @@ func FixedWriterINI(spec v1alpha1.PgBouncerAuroraSpec, backend domain.InstanceOb
 	}
 	pgb["auth_file"] = WriterGeneratedAuthPath
 	pgb["unix_socket_dir"] = WriterSocketDir
-	if admins := usernames(control.AdminUsers); admins != "" {
+	// Merge the manager secret's admin/stats accounts into any user-provided
+	// admin_users/stats_users (user entries kept first, duplicates dropped).
+	if admins := mergeUsernames(pgb["admin_users"], manager.AdminUsernames()); admins != "" {
 		pgb["admin_users"] = admins
 	}
-	if stats := usernames(control.StatsUsers); stats != "" {
+	if stats := mergeUsernames(pgb["stats_users"], manager.StatsUsernames()); stats != "" {
 		pgb["stats_users"] = stats
 	}
 	forced.PgBouncer.Config.PgBouncer = pgb
 	return PgBouncerINI(forced, backend)
 }
 
-func usernames(users []contract.SecretUser) string {
-	names := make([]string, 0, len(users))
-	for _, user := range users {
-		if name := strings.TrimSpace(user.Username); name != "" {
-			names = append(names, name)
+// mergeUsernames appends add[] to the comma-separated existing usernames,
+// preserving the user's order and dropping duplicates.
+func mergeUsernames(existing string, add []string) string {
+	seen := map[string]bool{}
+	out := make([]string, 0)
+	appendName := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" || seen[name] {
+			return
 		}
+		seen[name] = true
+		out = append(out, name)
 	}
-	sort.Strings(names)
-	return strings.Join(names, ",")
+	for _, name := range strings.Split(existing, ",") {
+		appendName(name)
+	}
+	for _, name := range add {
+		appendName(name)
+	}
+	return strings.Join(out, ",")
 }
 
 // FixedWriterName is the fixed writer deployment/ConfigMap name: <cr>-writer.
@@ -71,19 +83,13 @@ func FixedWriterName(owner *v1alpha1.PgBouncerAurora) string {
 const (
 	writerGeneratedVolume = "generated"
 	writerSocketVolume    = "socket"
-	writerControlVolume   = "control-secret"
+	writerManagerVolume   = "manager-secret"
 	writerAppAuthVolume   = "app-userlist"
 
-	writerControlMountPath = "/etc/pgbouncer/control"
+	writerManagerMountPath = "/etc/pgbouncer/manager"
 	writerAppAuthMountPath = "/etc/pgbouncer/app-userlist"
 	agentReadyPort         = 8093
 )
-
-// InternalControlSecretName is the conventional name of the internal control
-// secret (PgBouncer local admin/stats accounts) for a CR: <cr>-internal-control.
-func InternalControlSecretName(owner *v1alpha1.PgBouncerAurora) string {
-	return InstanceResourceName(owner.Name, "internal-control")
-}
 
 // FixedWriterDeployment renders the fixed <cr>-writer deployment: the regular
 // PgBouncer container plus the config-agent as init container (seed files
@@ -189,10 +195,8 @@ func agentContainer(owner *v1alpha1.PgBouncerAurora, agentImage string, desiredC
 		"--desired-configmap=" + desiredConfigMap,
 		"--pgbouncer-ini=" + WriterGeneratedINIPath,
 		"--userlist=" + WriterGeneratedAuthPath,
-		"--internal-control-secret-file=" + writerControlMountPath + "/control.json",
-	}
-	if owner.Spec.PgBouncer.AuthFileSecretRef.Name != "" {
-		args = append(args, "--app-userlist-file="+writerAppAuthMountPath+"/userlist.txt")
+		"--manager-secret-dir=" + writerManagerMountPath,
+		"--app-userlist-file=" + writerAppAuthMountPath + "/userlist.txt",
 	}
 	container := corev1.Container{
 		Image:           agentImage,
@@ -203,12 +207,9 @@ func agentContainer(owner *v1alpha1.PgBouncerAurora, agentImage string, desiredC
 		},
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: writerGeneratedVolume, MountPath: "/etc/pgbouncer/generated"},
-			{Name: writerControlVolume, MountPath: writerControlMountPath, ReadOnly: true},
+			{Name: writerManagerVolume, MountPath: writerManagerMountPath, ReadOnly: true},
+			{Name: writerAppAuthVolume, MountPath: writerAppAuthMountPath, ReadOnly: true},
 		},
-	}
-	if owner.Spec.PgBouncer.AuthFileSecretRef.Name != "" {
-		container.VolumeMounts = append(container.VolumeMounts,
-			corev1.VolumeMount{Name: writerAppAuthVolume, MountPath: writerAppAuthMountPath, ReadOnly: true})
 	}
 	if initMode {
 		container.Name = "agent-init"
@@ -245,10 +246,8 @@ func fixedWriterVolumes(owner *v1alpha1.PgBouncerAurora, userVolumes []corev1.Vo
 	volumes = append(volumes,
 		corev1.Volume{Name: writerGeneratedVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 		corev1.Volume{Name: writerSocketVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
-		corev1.Volume{Name: writerControlVolume, VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: InternalControlSecretName(owner)}}},
+		corev1.Volume{Name: writerManagerVolume, VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: owner.Spec.Secrets.Manager}}},
+		corev1.Volume{Name: writerAppAuthVolume, VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: owner.Spec.Secrets.User}}},
 	)
-	if owner.Spec.PgBouncer.AuthFileSecretRef.Name != "" {
-		volumes = append(volumes, corev1.Volume{Name: writerAppAuthVolume, VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: owner.Spec.PgBouncer.AuthFileSecretRef.Name}}})
-	}
 	return volumes
 }

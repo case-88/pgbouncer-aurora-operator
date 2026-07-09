@@ -3,6 +3,18 @@ kind: PgBouncerAurora
 metadata:
   name: example-pg
 spec:
+  # The two secrets the operator and agent share.
+  #   manager: discovery/monitor DB login + PgBouncer admin/stats accounts.
+  #     Flat keys: discovery_username/discovery_password (required),
+  #     monitor_username/monitor_password (optional, falls back to discovery_*),
+  #     admin_username/admin_password (required), stats_username/stats_password
+  #     (optional). The agent merges admin/stats into the final userlist.txt and
+  #     into config.pgbouncer.admin_users/stats_users.
+  #   user: the application userlist.txt secret (app/service accounts).
+  secrets:
+    manager: pgbouncer-manager
+    user: pgbouncer-userlist
+
   # Discovery is the source of truth for Aurora topology and role changes.
   # One PgBouncerAurora custom resource manages one Aurora PostgreSQL cluster.
   discovery:
@@ -26,10 +38,6 @@ spec:
     # PostgreSQL SSL mode used by discovery and direct monitor probe
     # connections. The referenced Secret contains only username/password.
     sslMode: require
-
-    # DB credentials used for Aurora discovery and direct DB monitor probes.
-    authSecretRef:
-      name: pgbouncer-operator-db-auth
 
     # Minimum interval for aurora_replica_status() topology checks. During a
     # failover or blue/green window discovery collapses to a 100ms fast mode.
@@ -68,6 +76,11 @@ spec:
   agent:
     # Natural-drain grace between PAUSE and the first kill sweep. Default 1500ms.
     drain: 1500ms
+    # Longer natural-drain grace used only for a blue/green host switch (writer's
+    # jump to green and each reader's), so long-running transactions can finish
+    # before a kill. Failover keeps using drain above. Unset/0 keeps the plain
+    # reload (writer still holds; readers reload) — set it to enable soft drain.
+    softDrain: 30s
     # T1: bounds the whole pause phase; on expiry the agent forces completion
     # with a bare KILL and reloads. Default 15s.
     pausePhaseTimeout: 15s
@@ -181,10 +194,6 @@ spec:
 
         - name: example-pg-instance-2
           enabled: false
-
-    # Secret containing userlist.txt.
-    authFileSecretRef:
-      name: pgbouncer-userlist
 
     labels: {}
     annotations: {}

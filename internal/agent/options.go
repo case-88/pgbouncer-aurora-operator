@@ -43,10 +43,10 @@ type Options struct {
 	UserlistPath     string
 
 	// Inputs for userlist rendering and admin credentials.
-	AppUserlistFile           string
-	InternalControlSecretFile string
-	AdminUser                 string
-	AdminPassword             string
+	AppUserlistFile  string
+	ManagerSecretDir string
+	AdminUser        string
+	AdminPassword    string
 
 	// Admin console endpoint.
 	AdminSocketDir string
@@ -73,8 +73,8 @@ func ParseOptions(args []string) (Options, error) {
 	fs.StringVar(&opts.PGBouncerINIPath, "pgbouncer-ini", "/etc/pgbouncer/generated/pgbouncer.ini", "where the rendered pgbouncer.ini is written")
 	fs.StringVar(&opts.UserlistPath, "userlist", "/etc/pgbouncer/generated/userlist.txt", "where the merged userlist.txt is written")
 	fs.StringVar(&opts.AppUserlistFile, "app-userlist-file", "", "mounted application userlist.txt; merged into the rendered userlist when set")
-	fs.StringVar(&opts.InternalControlSecretFile, "internal-control-secret-file", "", "mounted internal control secret (JSON with admin_users/stats_users)")
-	fs.StringVar(&opts.AdminUser, "admin-user", "", "admin console user; defaults to the first admin_users entry of the internal control secret")
+	fs.StringVar(&opts.ManagerSecretDir, "manager-secret-dir", "", "mounted manager secret directory (flat key files: discovery_*/monitor_*/admin_*/stats_*)")
+	fs.StringVar(&opts.AdminUser, "admin-user", "", "admin console user; defaults to the manager secret's admin_username")
 	fs.StringVar(&opts.AdminPassword, "admin-password", "", "admin console password; defaults to the matching internal control secret entry")
 	fs.StringVar(&opts.AdminSocketDir, "admin-socket-dir", "/var/run/pgbouncer", "PgBouncer unix socket directory; preferred over TCP when set")
 	fs.StringVar(&opts.AdminHost, "admin-host", "127.0.0.1", "admin console TCP host used when no socket directory is set")
@@ -109,8 +109,8 @@ func (o Options) validate() error {
 	if o.Mode == ModeRun && o.AckMode == AckPodAnnotation && o.PodName == "" {
 		return fmt.Errorf("--pod-name (or POD_NAME) is required with --ack=pod-annotation")
 	}
-	if o.InternalControlSecretFile == "" && o.AdminUser == "" && o.Mode == ModeRun {
-		return fmt.Errorf("admin credentials required: set --internal-control-secret-file or --admin-user/--admin-password")
+	if o.ManagerSecretDir == "" && o.AdminUser == "" && o.Mode == ModeRun {
+		return fmt.Errorf("admin credentials required: set --manager-secret-dir or --admin-user/--admin-password")
 	}
 	return nil
 }

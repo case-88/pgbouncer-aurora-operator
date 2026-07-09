@@ -72,6 +72,9 @@ type WriterTarget struct {
 type AgentTuning struct {
 	DrainMillis             int
 	PausePhaseTimeoutMillis int
+	// SoftDrainMillis, when non-zero, replaces DrainMillis for blue/green host
+	// switches (writer and reader) so long transactions drain before a kill.
+	SoftDrainMillis int
 }
 
 // BlueGreenSwitch is the bulk decision for a confirmed switchover: every

@@ -11,15 +11,12 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 )
 
-// Render merges the application userlist with the internal control accounts.
-// The application content is preserved line-for-line; internal accounts are
-// appended after it. A username that appears in both inputs must carry the
-// same password, otherwise the merge is ambiguous and rendering fails instead
-// of silently picking a side.
-func Render(appUserlist string, internal contract.InternalControlSecret) (string, error) {
-	if err := internal.Validate(); err != nil {
-		return "", err
-	}
+// Render merges the application userlist with the extra machine accounts (the
+// manager secret's admin/stats accounts). The application content is preserved
+// line-for-line; extra accounts are appended after it. A username that appears
+// in both inputs must carry the same password, otherwise the merge is ambiguous
+// and rendering fails instead of silently picking a side.
+func Render(appUserlist string, extra []contract.SecretUser) (string, error) {
 	appUsers, err := parseEntries(appUserlist)
 	if err != nil {
 		return "", fmt.Errorf("parse application userlist: %w", err)
@@ -31,7 +28,7 @@ func Render(appUserlist string, internal contract.InternalControlSecret) (string
 		out.WriteString(trimmed)
 		out.WriteString("\n")
 	}
-	for _, user := range internal.AllUsers() {
+	for _, user := range extra {
 		if existing, ok := appUsers[user.Username]; ok {
 			if existing != user.Password {
 				return "", fmt.Errorf("username %q exists in application userlist with a different password", user.Username)

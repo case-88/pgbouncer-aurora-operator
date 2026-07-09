@@ -47,7 +47,7 @@ func runInit(ctx context.Context, opts Options, log logr.Logger) error {
 	log.Info("initialized pgbouncer.ini", "path", opts.PGBouncerINIPath,
 		"generation", desired.Desired.DesiredGeneration, "backendHost", desired.Desired.ExpectedBackendHost)
 
-	if opts.InternalControlSecretFile != "" {
+	if opts.ManagerSecretDir != "" {
 		content, err := renderUserlist(opts)
 		if err != nil {
 			return fmt.Errorf("render userlist: %w", err)
@@ -176,11 +176,7 @@ func loadDesiredOnce(ctx context.Context, opts Options) (contract.DesiredConfigM
 }
 
 func renderUserlist(opts Options) (string, error) {
-	secretData, err := os.ReadFile(opts.InternalControlSecretFile)
-	if err != nil {
-		return "", err
-	}
-	internal, err := contract.ParseInternalControlSecret(secretData)
+	manager, err := readManagerSecretDir(opts.ManagerSecretDir)
 	if err != nil {
 		return "", err
 	}
@@ -192,25 +188,44 @@ func renderUserlist(opts Options) (string, error) {
 		}
 		appContent = string(raw)
 	}
-	return userlist.Render(appContent, internal)
+	return userlist.Render(appContent, manager.UserlistUsers())
+}
+
+// readManagerSecretDir reads the manager secret's flat keys from its mounted
+// directory (each key is a file). Absent optional keys are skipped;
+// ParseManagerSecret enforces the required ones.
+func readManagerSecretDir(dir string) (contract.ManagerSecret, error) {
+	keys := []string{
+		contract.ManagerKeyDiscoveryUsername, contract.ManagerKeyDiscoveryPassword,
+		contract.ManagerKeyMonitorUsername, contract.ManagerKeyMonitorPassword,
+		contract.ManagerKeyAdminUsername, contract.ManagerKeyAdminPassword,
+		contract.ManagerKeyStatsUsername, contract.ManagerKeyStatsPassword,
+	}
+	data := map[string]string{}
+	for _, key := range keys {
+		content, err := os.ReadFile(filepath.Join(dir, key))
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return contract.ManagerSecret{}, err
+		}
+		data[key] = string(content)
+	}
+	return contract.ParseManagerSecret(data)
 }
 
 // resolveAdminCredentials prefers explicit flags, then falls back to the
-// first admin account of the internal control secret.
+// manager secret's admin account.
 func resolveAdminCredentials(opts Options) (string, string, error) {
 	if opts.AdminUser != "" {
 		return opts.AdminUser, opts.AdminPassword, nil
 	}
-	secretData, err := os.ReadFile(opts.InternalControlSecretFile)
+	manager, err := readManagerSecretDir(opts.ManagerSecretDir)
 	if err != nil {
-		return "", "", fmt.Errorf("read internal control secret: %w", err)
+		return "", "", fmt.Errorf("read manager secret: %w", err)
 	}
-	internal, err := contract.ParseInternalControlSecret(secretData)
-	if err != nil {
-		return "", "", err
-	}
-	first := internal.AdminUsers[0]
-	return first.Username, first.Password, nil
+	return manager.AdminUsername, manager.AdminPassword, nil
 }
 
 func kubeClient(opts Options) (kubernetes.Interface, error) {

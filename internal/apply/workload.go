@@ -26,10 +26,6 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
 
-// InternalControlSecretKey is the key holding the JSON payload inside the
-// conventional <cr>-internal-control secret.
-const InternalControlSecretKey = "control.json"
-
 // FixedWriterApplier converges the fixed writer's Kubernetes objects.
 type FixedWriterApplier struct {
 	Client client.Client
@@ -76,10 +72,10 @@ func (a *FixedWriterApplier) PublishedFor(ctx context.Context, owner *v1alpha1.P
 	return state, nil
 }
 
-// InternalControl exposes the CR's internal control secret for callers that
-// build reader desired configs through the same contract.
-func (a *FixedWriterApplier) InternalControl(ctx context.Context, owner *v1alpha1.PgBouncerAurora) (contract.InternalControlSecret, error) {
-	return a.internalControlSecret(ctx, owner)
+// ManagerSecret exposes the CR's manager secret for callers that build reader
+// desired configs through the same contract.
+func (a *FixedWriterApplier) ManagerSecret(ctx context.Context, owner *v1alpha1.PgBouncerAurora) (contract.ManagerSecret, error) {
+	return a.managerSecret(ctx, owner)
 }
 
 // DesiredConfigMapFor fetches the current desired ConfigMap for a resource
@@ -96,7 +92,7 @@ func (a *FixedWriterApplier) ApplyDesiredConfigMap(ctx context.Context, owner *v
 // Ensure publishes the desired ConfigMap (bumping the generation only on
 // real change) and converges the fixed writer deployment.
 func (a *FixedWriterApplier) Ensure(ctx context.Context, owner *v1alpha1.PgBouncerAurora, slot topology.WriterTarget) error {
-	control, err := a.internalControlSecret(ctx, owner)
+	manager, err := a.managerSecret(ctx, owner)
 	if err != nil {
 		return err
 	}
@@ -104,7 +100,7 @@ func (a *FixedWriterApplier) Ensure(ctx context.Context, owner *v1alpha1.PgBounc
 	if err != nil {
 		return err
 	}
-	desired, changed, err := BuildWriterDesiredConfigMap(owner, slot, control, current)
+	desired, changed, err := BuildWriterDesiredConfigMap(owner, slot, manager, current)
 	if err != nil {
 		return err
 	}
@@ -136,17 +132,20 @@ func (a *FixedWriterApplier) desiredConfigMap(ctx context.Context, namespace str
 	return &cm, nil
 }
 
-func (a *FixedWriterApplier) internalControlSecret(ctx context.Context, owner *v1alpha1.PgBouncerAurora) (contract.InternalControlSecret, error) {
+func (a *FixedWriterApplier) managerSecret(ctx context.Context, owner *v1alpha1.PgBouncerAurora) (contract.ManagerSecret, error) {
 	var secret corev1.Secret
-	key := types.NamespacedName{Namespace: owner.Namespace, Name: render.InternalControlSecretName(owner)}
+	key := types.NamespacedName{Namespace: owner.Namespace, Name: owner.Spec.Secrets.Manager}
 	if err := a.Client.Get(ctx, key, &secret); err != nil {
-		return contract.InternalControlSecret{}, fmt.Errorf("internal control secret %s: %w", key.Name, err)
+		return contract.ManagerSecret{}, fmt.Errorf("manager secret %s: %w", key.Name, err)
 	}
-	payload, ok := secret.Data[InternalControlSecretKey]
-	if !ok {
-		return contract.InternalControlSecret{}, fmt.Errorf("internal control secret %s missing key %s", key.Name, InternalControlSecretKey)
+	data := make(map[string]string, len(secret.Data)+len(secret.StringData))
+	for k, v := range secret.Data {
+		data[k] = string(v)
 	}
-	return contract.ParseInternalControlSecret(payload)
+	for k, v := range secret.StringData {
+		data[k] = v
+	}
+	return contract.ParseManagerSecret(data)
 }
 
 func (a *FixedWriterApplier) applyConfigMap(ctx context.Context, owner *v1alpha1.PgBouncerAurora, desired *corev1.ConfigMap) error {

@@ -25,9 +25,11 @@ import (
 func DecideReaderBackend(instance domain.InstancePlan, sw BlueGreenSwitch, tuning AgentTuning, windowActive bool, currentHost string) WriterTarget {
 	target := instance.Endpoint
 	targetPort := instance.Port
+	jumpingToGreen := false
 	if sw.Confirmed {
 		if green, ok := sw.Targets[instance.Name]; ok && green != "" {
 			target = green
+			jumpingToGreen = true
 			if p, ok := sw.TargetPorts[instance.Name]; ok && p > 0 {
 				targetPort = p
 			}
@@ -44,8 +46,16 @@ func DecideReaderBackend(instance domain.InstancePlan, sw BlueGreenSwitch, tunin
 		PausePhaseTimeoutMillis: defaults.PausePhaseTimeoutMillis,
 		TimeoutSeconds:          30,
 	}
-	if currentHost != "" && currentHost != target && !windowActive {
-		slot.ApplyMode = contract.ApplyModePauseKillReloadResume
+	if currentHost != "" && currentHost != target {
+		if jumpingToGreen && defaults.SoftDrainMillis > 0 {
+			// Reader blue/green jump: actively drain long-running reader
+			// transactions with the longer soft drain before killing, instead of
+			// a plain reload that waits for them to end on their own.
+			slot.ApplyMode = contract.ApplyModePauseKillReloadResume
+			slot.DrainMillis = defaults.SoftDrainMillis
+		} else if !windowActive {
+			slot.ApplyMode = contract.ApplyModePauseKillReloadResume
+		}
 	}
 	return slot
 }
@@ -132,13 +142,20 @@ func blueGreenWriterOverride(snapshot Snapshot, out Decision) WriterTarget {
 			if p, ok := out.BlueGreen.TargetPorts[blue]; ok && p > 0 {
 				backendPort = p
 			}
+			// The writer's jump to green drains long write transactions with the
+			// soft drain when set, so they finish before a kill; failover keeps
+			// the shorter drain.
+			drainMillis := tuning.DrainMillis
+			if tuning.SoftDrainMillis > 0 {
+				drainMillis = tuning.SoftDrainMillis
+			}
 			writer = WriterTarget{
 				Known:                   true,
 				Host:                    green,
 				Port:                    backendPort,
 				ApplyMode:               contract.ApplyModePauseKillReloadHold,
 				KillPolicy:              contract.KillPolicyActive,
-				DrainMillis:             tuning.DrainMillis,
+				DrainMillis:             drainMillis,
 				PausePhaseTimeoutMillis: tuning.PausePhaseTimeoutMillis,
 				TimeoutSeconds:          timeoutSeconds,
 			}
@@ -146,7 +163,10 @@ func blueGreenWriterOverride(snapshot Snapshot, out Decision) WriterTarget {
 	}
 	// Resume gate: while a hold is published, nothing else may replace it. The
 	// observed green writer opening read-write releases the hold with a resume
-	// generation; until then keep holding.
+	// generation. If the switch window closes while still holding and green never
+	// opened read-write, the switch aborted or expired: release the hold instead
+	// of holding forever. Re-point to the real writer from trusted discovery when
+	// known, otherwise resume in place, so the writer is never frozen indefinitely.
 	if snapshot.CurrentWriterApplyMode == contract.ApplyModePauseKillReloadHold {
 		if snapshot.BlueGreen.GreenWriterReadWrite {
 			return WriterTarget{
@@ -157,7 +177,33 @@ func blueGreenWriterOverride(snapshot Snapshot, out Decision) WriterTarget {
 				TimeoutSeconds: 30,
 			}
 		}
-		return WriterTarget{}
+		if snapshot.BlueGreenWindowActive {
+			return WriterTarget{}
+		}
+		if out.Writer.Known {
+			tuning := snapshot.AgentTuning.WithDefaults()
+			timeoutSeconds := out.Writer.TimeoutSeconds
+			if timeoutSeconds == 0 {
+				timeoutSeconds = 30
+			}
+			return WriterTarget{
+				Known:                   true,
+				Host:                    out.Writer.Host,
+				Port:                    out.Writer.Port,
+				ApplyMode:               contract.ApplyModePauseKillReloadResume,
+				KillPolicy:              contract.KillPolicyActive,
+				DrainMillis:             tuning.DrainMillis,
+				PausePhaseTimeoutMillis: tuning.PausePhaseTimeoutMillis,
+				TimeoutSeconds:          timeoutSeconds,
+			}
+		}
+		return WriterTarget{
+			Known:          true,
+			Host:           snapshot.CurrentWriterBackendHost,
+			ApplyMode:      contract.ApplyModeResume,
+			KillPolicy:     contract.KillPolicyNone,
+			TimeoutSeconds: 30,
+		}
 	}
 	return writer
 }

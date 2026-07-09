@@ -59,7 +59,7 @@ func CurrentWriterBackendHost(current *corev1.ConfigMap) string {
 func BuildWriterDesiredConfigMap(
 	owner *v1alpha1.PgBouncerAurora,
 	slot topology.WriterTarget,
-	control contract.InternalControlSecret,
+	manager contract.ManagerSecret,
 	current *corev1.ConfigMap,
 ) (*corev1.ConfigMap, bool, error) {
 	if !slot.Known {
@@ -67,7 +67,7 @@ func BuildWriterDesiredConfigMap(
 		// stays exactly as it is.
 		return current, false, nil
 	}
-	return buildDesiredConfigMap(owner, render.FixedWriterName(owner), render.FixedWriterInstanceName, slot, control, current)
+	return buildDesiredConfigMap(owner, render.FixedWriterName(owner), render.FixedWriterInstanceName, slot, manager, current)
 }
 
 // BuildReaderDesiredConfigMap publishes a per-instance reader's desired
@@ -78,13 +78,13 @@ func BuildReaderDesiredConfigMap(
 	owner *v1alpha1.PgBouncerAurora,
 	instanceName string,
 	slot topology.WriterTarget,
-	control contract.InternalControlSecret,
+	manager contract.ManagerSecret,
 	current *corev1.ConfigMap,
 ) (*corev1.ConfigMap, bool, error) {
 	if !slot.Known {
 		return current, false, nil
 	}
-	return buildDesiredConfigMap(owner, render.InstanceResourceName(owner.Name, instanceName), instanceName, slot, control, current)
+	return buildDesiredConfigMap(owner, render.InstanceResourceName(owner.Name, instanceName), instanceName, slot, manager, current)
 }
 
 func buildDesiredConfigMap(
@@ -92,7 +92,7 @@ func buildDesiredConfigMap(
 	resourceName string,
 	instanceName string,
 	slot topology.WriterTarget,
-	control contract.InternalControlSecret,
+	manager contract.ManagerSecret,
 	current *corev1.ConfigMap,
 ) (*corev1.ConfigMap, bool, error) {
 	backend := domain.InstanceObservation{
@@ -100,7 +100,7 @@ func buildDesiredConfigMap(
 		Endpoint: slot.Host,
 		Port:     slot.Port,
 	}
-	ini := render.FixedWriterINI(owner.Spec, backend, control)
+	ini := render.FixedWriterINI(owner.Spec, backend, manager)
 
 	desired := contract.DesiredConfig{
 		ApplyMode:               slot.ApplyMode,

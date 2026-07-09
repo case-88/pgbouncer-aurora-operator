@@ -46,50 +46,46 @@ expectedBackendHost: backend
 	}
 }
 
-func TestParseInternalControlSecretRejectsConflictingDuplicatePassword(t *testing.T) {
-	_, err := ParseInternalControlSecret([]byte(`
-admin_users:
-  - username: pgb_admin
-    password: first
-stats_users:
-  - username: pgb_admin
-    password: second
-`))
-	if err == nil || !strings.Contains(err.Error(), "reuses a different password") {
-		t.Fatalf("expected duplicate password error, got %v", err)
+func TestParseManagerSecretRequiresDiscoveryAndAdmin(t *testing.T) {
+	_, err := ParseManagerSecret(map[string]string{
+		ManagerKeyDiscoveryUsername: "mon",
+		ManagerKeyDiscoveryPassword: "pw",
+	})
+	if err == nil || !strings.Contains(err.Error(), "admin_username") {
+		t.Fatalf("expected admin_username validation error, got %v", err)
 	}
 }
 
-func TestInternalControlSecretAllUsersDeduplicatesStableEntries(t *testing.T) {
-	secret, err := ParseInternalControlSecret([]byte(`
-admin_users:
-  - username: pgb_admin
-    password: first
-stats_users:
-  - username: pgb_admin
-    password: first
-  - username: pgb_stats
-    password: second
-`))
+func TestParseManagerSecretMonitorFallsBackToDiscovery(t *testing.T) {
+	s, err := ParseManagerSecret(map[string]string{
+		ManagerKeyDiscoveryUsername: "disc",
+		ManagerKeyDiscoveryPassword: "dpw",
+		ManagerKeyAdminUsername:     "adm",
+		ManagerKeyAdminPassword:     "apw",
+	})
 	if err != nil {
-		t.Fatalf("ParseInternalControlSecret() error = %v", err)
+		t.Fatalf("ParseManagerSecret() error = %v", err)
 	}
-	users := secret.AllUsers()
-	if len(users) != 2 {
-		t.Fatalf("AllUsers() len = %d, want 2", len(users))
-	}
-	if users[0].Username != "pgb_admin" || users[1].Username != "pgb_stats" {
-		t.Fatalf("AllUsers() usernames = %#v", users)
+	if s.MonitorUsername != "disc" || s.MonitorPassword != "dpw" {
+		t.Fatalf("monitor should fall back to discovery, got %q/%q", s.MonitorUsername, s.MonitorPassword)
 	}
 }
 
-func TestParseAuroraAuthSecretRequiresUsernamePassword(t *testing.T) {
-	_, err := ParseAuroraAuthSecret([]byte(`
-user: legacy
-password: pw
-`))
-	if err == nil || !strings.Contains(err.Error(), "username") {
-		t.Fatalf("expected username validation error, got %v", err)
+func TestManagerSecretUserlistUsersAreAdminAndStatsOnly(t *testing.T) {
+	s, err := ParseManagerSecret(map[string]string{
+		ManagerKeyDiscoveryUsername: "disc",
+		ManagerKeyDiscoveryPassword: "dpw",
+		ManagerKeyAdminUsername:     "adm",
+		ManagerKeyAdminPassword:     "apw",
+		ManagerKeyStatsUsername:     "st",
+		ManagerKeyStatsPassword:     "spw",
+	})
+	if err != nil {
+		t.Fatalf("ParseManagerSecret() error = %v", err)
+	}
+	users := s.UserlistUsers()
+	if len(users) != 2 || users[0].Username != "adm" || users[1].Username != "st" {
+		t.Fatalf("UserlistUsers() = %#v", users)
 	}
 }
 

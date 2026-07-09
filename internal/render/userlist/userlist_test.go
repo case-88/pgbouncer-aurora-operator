@@ -7,15 +7,15 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 )
 
-func internalSecret() contract.InternalControlSecret {
-	return contract.InternalControlSecret{
-		AdminUsers: []contract.SecretUser{{Username: "pgb_admin", Password: "adm"}},
-		StatsUsers: []contract.SecretUser{{Username: "pgb_stats", Password: "st"}},
+func internalUsers() []contract.SecretUser {
+	return []contract.SecretUser{
+		{Username: "pgb_admin", Password: "adm"},
+		{Username: "pgb_stats", Password: "st"},
 	}
 }
 
 func TestRenderAppendsInternalUsersAfterAppContent(t *testing.T) {
-	out, err := Render("\"svc\" \"pw\"\n", internalSecret())
+	out, err := Render("\"svc\" \"pw\"\n", internalUsers())
 	if err != nil {
 		t.Fatalf("Render() error = %v", err)
 	}
@@ -26,14 +26,14 @@ func TestRenderAppendsInternalUsersAfterAppContent(t *testing.T) {
 }
 
 func TestRenderRejectsConflictingDuplicate(t *testing.T) {
-	_, err := Render("\"pgb_admin\" \"different\"\n", internalSecret())
+	_, err := Render("\"pgb_admin\" \"different\"\n", internalUsers())
 	if err == nil || !strings.Contains(err.Error(), "different password") {
 		t.Fatalf("expected conflict error, got %v", err)
 	}
 }
 
 func TestRenderSkipsExactDuplicate(t *testing.T) {
-	out, err := Render("\"pgb_admin\" \"adm\"\n", internalSecret())
+	out, err := Render("\"pgb_admin\" \"adm\"\n", internalUsers())
 	if err != nil {
 		t.Fatalf("Render() error = %v", err)
 	}
@@ -43,7 +43,7 @@ func TestRenderSkipsExactDuplicate(t *testing.T) {
 }
 
 func TestRenderHandlesEmptyAppUserlistAndComments(t *testing.T) {
-	out, err := Render("; comment\n\n", internalSecret())
+	out, err := Render("; comment\n\n", internalUsers())
 	if err != nil {
 		t.Fatalf("Render() error = %v", err)
 	}
@@ -53,17 +53,14 @@ func TestRenderHandlesEmptyAppUserlistAndComments(t *testing.T) {
 }
 
 func TestRenderRejectsMalformedAppLine(t *testing.T) {
-	_, err := Render("svc pw\n", internalSecret())
+	_, err := Render("svc pw\n", internalUsers())
 	if err == nil {
 		t.Fatalf("expected malformed line error")
 	}
 }
 
 func TestRenderEscapesEmbeddedQuotes(t *testing.T) {
-	secret := contract.InternalControlSecret{
-		AdminUsers: []contract.SecretUser{{Username: "adm", Password: `p"w`}},
-	}
-	out, err := Render("", secret)
+	out, err := Render("", []contract.SecretUser{{Username: "adm", Password: `p"w`}})
 	if err != nil {
 		t.Fatalf("Render() error = %v", err)
 	}

@@ -22,6 +22,26 @@ type PgBouncerAuroraSpec struct {
 	Services       ServicesSpec       `json:"services,omitempty"`
 	TopologyPolicy TopologyPolicySpec `json:"topologyPolicy,omitempty"`
 	Agent          AgentSpec          `json:"agent,omitempty"`
+	// Secrets names the two secrets shared by the operator and agent. It
+	// replaces the former discovery.authSecretRef and pgbouncer.authFileSecretRef.
+	// +kubebuilder:validation:Required
+	Secrets SecretsSpec `json:"secrets,omitempty"`
+}
+
+// SecretsSpec names the two secrets shared by the operator and agent.
+type SecretsSpec struct {
+	// Manager holds the machine accounts as flat keys: discovery_username/
+	// discovery_password (required), monitor_username/monitor_password
+	// (optional, falls back to discovery_*), admin_username/admin_password
+	// (required), and stats_username/stats_password (optional).
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	Manager string `json:"manager,omitempty"`
+	// User holds userlist.txt (application/service accounts). The agent merges
+	// the manager secret's admin/stats accounts into the final userlist.txt.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	User string `json:"user,omitempty"`
 }
 
 // AgentSpec tunes the sidecar's pause-kill switch timing. All fields are
@@ -31,6 +51,11 @@ type PgBouncerAuroraSpec struct {
 type AgentSpec struct {
 	// Drain is the natural-drain grace between PAUSE and the first kill sweep.
 	Drain metav1.Duration `json:"drain,omitempty"`
+	// SoftDrain, when non-zero, is a longer natural-drain grace used for a
+	// blue/green host switch (the writer's jump to green and each reader's), so
+	// long-running transactions can finish before a kill. Failover keeps using
+	// the shorter Drain above. Zero (default) keeps the existing switch behavior.
+	SoftDrain metav1.Duration `json:"softDrain,omitempty"`
 	// PausePhaseTimeout (T1) bounds the whole pause phase; on expiry the agent
 	// forces completion with a bare KILL and reloads.
 	PausePhaseTimeout metav1.Duration `json:"pausePhaseTimeout,omitempty"`

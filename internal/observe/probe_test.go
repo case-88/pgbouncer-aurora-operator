@@ -238,8 +238,10 @@ func TestProbeMonitorUsesInternalMaxConcurrency(t *testing.T) {
 		t.Fatal(err)
 	}
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "db-auth", Namespace: "default"}, Data: map[string][]byte{
-		"username": []byte("svc"),
-		"password": []byte("pw"),
+		"discovery_username": []byte("svc"),
+		"admin_username":     []byte("adm"),
+		"admin_password":     []byte("apw"),
+		"discovery_password": []byte("pw"),
 	}}
 	objects := []client.Object{secret}
 	instances := make([]domain.InstanceObservation, 0, 5)
@@ -259,7 +261,7 @@ func TestProbeMonitorUsesInternalMaxConcurrency(t *testing.T) {
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
 	resource := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Name: "sample", Namespace: "default"}}
-	resource.Spec.Discovery.AuthSecretRef.Name = "db-auth"
+	resource.Spec.Secrets.Manager = "db-auth"
 	factory := &blockingDBFactory{dbs: dbs, delay: 10 * time.Millisecond}
 
 	result, err := (ProbeMonitor{Client: c, DBFactory: factory}).Check(context.Background(), resource, instances)
@@ -287,8 +289,10 @@ func TestProbeMonitorWorkersPerCROverride(t *testing.T) {
 		t.Fatal(err)
 	}
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "db-auth", Namespace: "default"}, Data: map[string][]byte{
-		"username": []byte("svc"),
-		"password": []byte("pw"),
+		"discovery_username": []byte("svc"),
+		"admin_username":     []byte("adm"),
+		"admin_password":     []byte("apw"),
+		"discovery_password": []byte("pw"),
 	}}
 	objects := []client.Object{secret}
 	instances := make([]domain.InstanceObservation, 0, 5)
@@ -308,7 +312,7 @@ func TestProbeMonitorWorkersPerCROverride(t *testing.T) {
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
 	resource := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Name: "sample", Namespace: "default"}}
-	resource.Spec.Discovery.AuthSecretRef.Name = "db-auth"
+	resource.Spec.Secrets.Manager = "db-auth"
 	factory := &blockingDBFactory{dbs: dbs, delay: 10 * time.Millisecond}
 
 	result, err := (ProbeMonitor{Client: c, DBFactory: factory, WorkersPerCR: 2}).Check(context.Background(), resource, instances)
@@ -385,13 +389,15 @@ func monitorTestResource(t *testing.T) (*v1alpha1.PgBouncerAurora, client.Client
 		t.Fatal(err)
 	}
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "db-auth", Namespace: "default"}, Data: map[string][]byte{
-		"username": []byte("svc"),
-		"password": []byte("pw"),
+		"discovery_username": []byte("svc"),
+		"admin_username":     []byte("adm"),
+		"admin_password":     []byte("apw"),
+		"discovery_password": []byte("pw"),
 	}}
 	pod := readyPod("pod-1", "db-1")
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret, pod).Build()
 	resource := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Name: "sample", Namespace: "default"}}
-	resource.Spec.Discovery.AuthSecretRef.Name = "db-auth"
+	resource.Spec.Secrets.Manager = "db-auth"
 	resource.Spec.PgBouncer.Config.PgBouncer = map[string]string{"listen_port": "6432"}
 	return resource, c
 }
@@ -402,12 +408,14 @@ func TestProbeMonitorRequiresReadyPod(t *testing.T) {
 		t.Fatal(err)
 	}
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "db-auth", Namespace: "default"}, Data: map[string][]byte{
-		"username": []byte("svc"),
-		"password": []byte("pw"),
+		"discovery_username": []byte("svc"),
+		"admin_username":     []byte("adm"),
+		"admin_password":     []byte("apw"),
+		"discovery_password": []byte("pw"),
 	}}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
 	resource := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Name: "sample", Namespace: "default"}}
-	resource.Spec.Discovery.AuthSecretRef.Name = "db-auth"
+	resource.Spec.Secrets.Manager = "db-auth"
 	monitor := ProbeMonitor{Client: c, DBFactory: &mapDBFactory{dbs: map[string]*sql.DB{}}}
 	result, err := monitor.Check(context.Background(), resource, []domain.InstanceObservation{{Name: "db-1", Endpoint: "db-1.example", Role: domain.RoleWriter}})
 	if err != nil {
@@ -425,7 +433,7 @@ func TestProbeMonitorSkipsCredentialsWhenNoReadyPods(t *testing.T) {
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).Build()
 	resource := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Name: "sample", Namespace: "default"}}
-	resource.Spec.Discovery.AuthSecretRef.Name = "missing-db-auth"
+	resource.Spec.Secrets.Manager = "missing-db-auth"
 	monitor := ProbeMonitor{Client: c, DBFactory: &mapDBFactory{dbs: map[string]*sql.DB{}}}
 
 	result, err := monitor.Check(context.Background(), resource, []domain.InstanceObservation{{Name: "db-1", Endpoint: "db-1.example", Role: domain.RoleWriter}})

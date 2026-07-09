@@ -157,3 +157,105 @@ func TestBlueGreenSwitchCarriesGreenPortToWriter(t *testing.T) {
 			out.Writer.Host, out.Writer.Port)
 	}
 }
+
+func holdSnapshot(currentBackend string) Snapshot {
+	s := trustedSnapshot(currentBackend)
+	s.CurrentWriterApplyMode = contract.ApplyModePauseKillReloadHold
+	return s
+}
+
+func TestBlueGreenHoldResumesWhenGreenOpensReadWrite(t *testing.T) {
+	s := holdSnapshot("10.0.0.42")
+	s.BlueGreen = observe.BlueGreenObservation{GreenWriterReadWrite: true}
+	out := Decide(s)
+	if !out.Writer.Known || out.Writer.ApplyMode != contract.ApplyModeResume {
+		t.Fatalf("green read-write must release the hold with a resume, got known=%v mode=%s",
+			out.Writer.Known, out.Writer.ApplyMode)
+	}
+	if out.Writer.Host != "10.0.0.42" {
+		t.Fatalf("resume must keep the current green backend, got %q", out.Writer.Host)
+	}
+}
+
+func TestBlueGreenHoldKeepsHoldingInsideWindow(t *testing.T) {
+	s := holdSnapshot("10.0.0.42")
+	s.BlueGreenWindowActive = true // green not read-write yet, window still open
+	out := Decide(s)
+	if out.Writer.Known {
+		t.Fatalf("inside the window with green not open the hold must persist (no republish), got %+v", out.Writer)
+	}
+}
+
+func TestBlueGreenHoldAbortsToRealWriterWhenWindowCloses(t *testing.T) {
+	s := holdSnapshot("10.0.0.42")  // currently held on a green coordinate
+	s.BlueGreenWindowActive = false // window expired/closed, green never opened read-write
+	out := Decide(s)
+	if !out.Writer.Known {
+		t.Fatalf("a closed window must release the hold, not keep holding")
+	}
+	if out.Writer.Host != "pg-0.x.rds" {
+		t.Fatalf("abort must re-point to the real trusted writer, got %q", out.Writer.Host)
+	}
+	if out.Writer.ApplyMode != contract.ApplyModePauseKillReloadResume {
+		t.Fatalf("abort must resume (not stay paused), got %s", out.Writer.ApplyMode)
+	}
+}
+
+func TestBlueGreenHoldAbortResumesInPlaceWhenUntrusted(t *testing.T) {
+	s := holdSnapshot("10.0.0.42")
+	s.BlueGreenWindowActive = false
+	s.DiscoveryTrusted = false // no trusted writer to re-point to
+	out := Decide(s)
+	if !out.Writer.Known || out.Writer.ApplyMode != contract.ApplyModeResume {
+		t.Fatalf("untrusted abort must still resume in place, got known=%v mode=%s",
+			out.Writer.Known, out.Writer.ApplyMode)
+	}
+	if out.Writer.Host != "10.0.0.42" {
+		t.Fatalf("in-place resume must keep the current backend, got %q", out.Writer.Host)
+	}
+}
+
+func TestBlueGreenWriterJumpUsesSoftDrainWhenSet(t *testing.T) {
+	snapshot := trustedSnapshot("pg-0.x.rds")
+	snapshot.AgentTuning = AgentTuning{SoftDrainMillis: 30000}
+	snapshot.BlueGreen = observe.BlueGreenObservation{
+		DeploymentKnown:      true,
+		SwitchoverInProgress: true,
+		GreenEndpoints:       map[string]string{"pg-0": "10.0.0.42"},
+	}
+	out := Decide(snapshot)
+	if out.Writer.ApplyMode != contract.ApplyModePauseKillReloadHold {
+		t.Fatalf("writer jump must still hold until green opens, got %s", out.Writer.ApplyMode)
+	}
+	if out.Writer.DrainMillis != 30000 {
+		t.Fatalf("writer green jump must drain with the soft drain, got %d", out.Writer.DrainMillis)
+	}
+}
+
+func readerInstance(name, endpoint string, port int32) domain.InstancePlan {
+	return domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: name, Endpoint: endpoint, Port: port}}
+}
+
+func TestReaderBlueGreenJumpUsesSoftDrainEvenInsideWindow(t *testing.T) {
+	sw := BlueGreenSwitch{Confirmed: true, Targets: map[string]string{"pg-1": "10.0.0.43"}}
+	slot := DecideReaderBackend(readerInstance("pg-1", "pg-1.x.rds", 5432), sw,
+		AgentTuning{SoftDrainMillis: 30000}, true /* windowActive */, "pg-1.x.rds")
+	if slot.Host != "10.0.0.43" {
+		t.Fatalf("reader must jump to green, got %q", slot.Host)
+	}
+	if slot.ApplyMode != contract.ApplyModePauseKillReloadResume {
+		t.Fatalf("reader green jump with soft drain must pause-kill even inside the window, got %s", slot.ApplyMode)
+	}
+	if slot.DrainMillis != 30000 {
+		t.Fatalf("reader green jump must use the soft drain, got %d", slot.DrainMillis)
+	}
+}
+
+func TestReaderBlueGreenJumpWithoutSoftDrainStaysReloadInsideWindow(t *testing.T) {
+	sw := BlueGreenSwitch{Confirmed: true, Targets: map[string]string{"pg-1": "10.0.0.43"}}
+	slot := DecideReaderBackend(readerInstance("pg-1", "pg-1.x.rds", 5432), sw,
+		AgentTuning{}, true /* windowActive */, "pg-1.x.rds")
+	if slot.ApplyMode != contract.ApplyModeReload {
+		t.Fatalf("without soft drain an in-window reader jump stays a plain reload, got %s", slot.ApplyMode)
+	}
+}

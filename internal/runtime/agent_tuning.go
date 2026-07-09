@@ -20,6 +20,7 @@ func resolveAgentTuning(resource *v1alpha1.PgBouncerAurora) topology.AgentTuning
 	return topology.AgentTuning{
 		DrainMillis:             clampNonNegative(int(agent.Drain.Milliseconds())),
 		PausePhaseTimeoutMillis: clampNonNegative(int(agent.PausePhaseTimeout.Milliseconds())),
+		SoftDrainMillis:         clampNonNegative(int(agent.SoftDrain.Milliseconds())),
 	}
 }
 
