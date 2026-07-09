@@ -7,6 +7,7 @@ package apply
 
 import (
 	"fmt"
+	"strconv"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -24,6 +25,11 @@ import (
 // timestamp instead of any operator-memory clock, so restarts keep the same
 // judgment.
 const PublishedAtAnnotation = "pgbouncer-aurora.io/published-at"
+
+// DesiredGenerationAnnotation stores the published desired generation as plain
+// text so the operator can advance it even when the encoded payload is
+// unparsable (see previousDesiredGeneration).
+const DesiredGenerationAnnotation = "pgbouncer-aurora.io/desired-generation"
 
 // PublishedAt reads the publish timestamp of the current desired ConfigMap;
 // the zero time means unknown (no ConfigMap or a pre-annotation publish).
@@ -121,6 +127,13 @@ func buildDesiredConfigMap(
 
 	generation := int64(1)
 	if current != nil {
+		// Fall back to the plaintext generation annotation first, so a corrupt
+		// or unparsable stored payload cannot reset the generation to 1 — an
+		// agent that already applied a higher generation would ignore the reset
+		// (lower) republish and never converge on the corrected config.
+		if prevGen := previousDesiredGeneration(current); prevGen > 0 {
+			generation = prevGen + 1
+		}
 		previous, err := contract.ParseDesiredConfig([]byte(current.Data[contract.DesiredConfigMapDesiredKey]))
 		if err == nil {
 			// Compare the whole desired payload (generation aside) plus the INI:
@@ -149,13 +162,28 @@ func buildDesiredConfigMap(
 			Name:        resourceName,
 			Namespace:   owner.Namespace,
 			Labels:      labels,
-			Annotations: map[string]string{PublishedAtAnnotation: time.Now().UTC().Format(time.RFC3339)},
+			Annotations: map[string]string{
+				PublishedAtAnnotation:       time.Now().UTC().Format(time.RFC3339),
+				DesiredGenerationAnnotation: strconv.FormatInt(generation, 10),
+			},
 		},
 		Data: map[string]string{
 			contract.DesiredConfigMapPGBouncerINIKey: ini,
 			contract.DesiredConfigMapDesiredKey:      string(encoded),
 		},
 	}, true, nil
+}
+
+// previousDesiredGeneration reads the plaintext generation annotation the last
+// publish stamped, so the next generation can advance even when the encoded
+// desired payload no longer parses. Returns 0 when absent or malformed.
+func previousDesiredGeneration(current *corev1.ConfigMap) int64 {
+	value := current.Annotations[DesiredGenerationAnnotation]
+	generation, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || generation < 0 {
+		return 0
+	}
+	return generation
 }
 
 // FixedWriterLabels is the shared label set for fixed-writer owned objects.

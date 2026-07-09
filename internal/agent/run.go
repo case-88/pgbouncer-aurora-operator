@@ -88,8 +88,27 @@ func runSidecar(ctx context.Context, opts Options, log logr.Logger) error {
 	source := buildDesiredSource(opts, kube, log)
 
 	applier := &agentruntime.Applier{
-		Admin:             adminClient,
-		WriteConfig:       func(ini string) error { return writeFileAtomic(opts.PGBouncerINIPath, ini) },
+		Admin: adminClient,
+		WriteConfig: func(ini string) error {
+			if err := writeFileAtomic(opts.PGBouncerINIPath, ini); err != nil {
+				return err
+			}
+			// Re-render the merged userlist from the (possibly rotated) mounted
+			// secrets on every apply, so a RELOAD picks up user/credential
+			// changes instead of re-reading the stale init-time auth_file. init
+			// renders it once; without this the sidecar never refreshed it and a
+			// user add/remove or admin/stats rotation needed a pod restart.
+			if opts.ManagerSecretDir != "" {
+				content, err := renderUserlist(opts)
+				if err != nil {
+					return fmt.Errorf("render userlist: %w", err)
+				}
+				if err := writeFileAtomic(opts.UserlistPath, content); err != nil {
+					return fmt.Errorf("write userlist: %w", err)
+				}
+			}
+			return nil
+		},
 		Report:            reporter.Report,
 		Log:               log.WithName("apply"),
 		KillSweepInterval: opts.KillSweepInterval,
