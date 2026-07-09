@@ -198,7 +198,7 @@ func TestInstanceResourceNameShortensOnlyWhenCombinedNameExceedsDNSLabelLimit(t 
 	shortCluster := "pg-poc"
 	shortInstance := "pg-poc-3"
 	shortName := InstanceResourceName(shortCluster, shortInstance)
-	if shortName != "pg-poc-pg-poc-3" {
+	if shortName != "pg-poc-reader-pg-poc-3" {
 		t.Fatalf("short name should remain readable, got %s", shortName)
 	}
 
@@ -210,7 +210,7 @@ func TestInstanceResourceNameShortensOnlyWhenCombinedNameExceedsDNSLabelLimit(t 
 	if longName == shortCluster+"-"+longInstance {
 		t.Fatalf("long combined name should be shortened")
 	}
-	if !strings.HasPrefix(longName, "pg-poc-aurora-instance-name") {
+	if !strings.HasPrefix(longName, "pg-poc-reader-aurora-instance-name") {
 		t.Fatalf("long name should keep readable prefix, got %s", longName)
 	}
 	if !isDNSLabel(longName) {

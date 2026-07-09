@@ -128,9 +128,9 @@ func TestReconcileCreatesInstanceAndRoleResources(t *testing.T) {
 		t.Fatalf("reconcile failed: %v", err)
 	}
 
-	assertExists[*corev1.ConfigMap](t, ctx, client, "sample-db-1")
-	assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-1")
-	assertExists[*corev1.Service](t, ctx, client, "sample-db-1")
+	assertExists[*corev1.ConfigMap](t, ctx, client, "sample-reader-db-1")
+	assertExists[*appsv1.Deployment](t, ctx, client, "sample-reader-db-1")
+	assertExists[*corev1.Service](t, ctx, client, "sample-reader-db-1")
 	writer := assertExists[*corev1.Service](t, ctx, client, "sample-writer")
 	reader := assertExists[*corev1.Service](t, ctx, client, "sample-reader")
 
@@ -147,7 +147,7 @@ func TestReconcileCreatesInstanceAndRoleResources(t *testing.T) {
 		t.Fatalf("reader traffic selector mismatch: %#v", reader.Spec.Selector)
 	}
 
-	deployment := assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-1")
+	deployment := assertExists[*appsv1.Deployment](t, ctx, client, "sample-reader-db-1")
 	if deployment.Spec.Template.Labels[render.LabelWriter] != "true" || deployment.Spec.Template.Labels[render.LabelRole] != string(v1alpha1.RoleWriter) {
 		t.Fatalf("deployment template should contain writer role labels: %#v", deployment.Spec.Template.Labels)
 	}
@@ -467,7 +467,7 @@ func TestReconcileRollsDeploymentOnAuthFileSecretResourceVersionChange(t *testin
 	if err != nil {
 		t.Fatalf("first reconcile failed: %v", err)
 	}
-	deployment := assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-1")
+	deployment := assertExists[*appsv1.Deployment](t, ctx, client, "sample-reader-db-1")
 	firstHash := deployment.Spec.Template.Annotations[render.AnnotationAuthFileHash]
 	if firstHash != apply.AuthFileMetadataHash(secret) {
 		t.Fatalf("auth hash mismatch: got=%q want=%q", firstHash, apply.AuthFileMetadataHash(secret))
@@ -484,7 +484,7 @@ func TestReconcileRollsDeploymentOnAuthFileSecretResourceVersionChange(t *testin
 	if err != nil {
 		t.Fatalf("second reconcile failed: %v", err)
 	}
-	deployment = assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-1")
+	deployment = assertExists[*appsv1.Deployment](t, ctx, client, "sample-reader-db-1")
 	if deployment.Spec.Template.Annotations[render.AnnotationAuthFileHash] == firstHash {
 		t.Fatalf("auth file hash should change during reconcile: %s", firstHash)
 	}
@@ -512,7 +512,7 @@ func TestReconcileRestoresMissingOwnedResourceWhenChecksNotDue(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first reconcile failed: %v", err)
 	}
-	if err := client.Delete(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "sample-db-1", Namespace: resource.Namespace}}); err != nil {
+	if err := client.Delete(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "sample-reader-db-1", Namespace: resource.Namespace}}); err != nil {
 		t.Fatal(err)
 	}
 	discovery.calls = 0
@@ -522,7 +522,7 @@ func TestReconcileRestoresMissingOwnedResourceWhenChecksNotDue(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second reconcile failed: %v", err)
 	}
-	assertExists[*corev1.ConfigMap](t, ctx, client, "sample-db-1")
+	assertExists[*corev1.ConfigMap](t, ctx, client, "sample-reader-db-1")
 	if discovery.calls != 0 || monitor.calls != 0 {
 		t.Fatalf("checks should not run: discovery=%d monitor=%d", discovery.calls, monitor.calls)
 	}
@@ -547,7 +547,7 @@ func TestReconcileRepairsConfigMapWhenChecksNotDue(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first reconcile failed: %v", err)
 	}
-	cm := assertExists[*corev1.ConfigMap](t, ctx, client, "sample-db-1")
+	cm := assertExists[*corev1.ConfigMap](t, ctx, client, "sample-reader-db-1")
 	cm.Data["pgbouncer.ini"] = "broken"
 	if err := client.Update(ctx, cm); err != nil {
 		t.Fatal(err)
@@ -559,7 +559,7 @@ func TestReconcileRepairsConfigMapWhenChecksNotDue(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second reconcile failed: %v", err)
 	}
-	updated := assertExists[*corev1.ConfigMap](t, ctx, client, "sample-db-1")
+	updated := assertExists[*corev1.ConfigMap](t, ctx, client, "sample-reader-db-1")
 	if updated.Data["pgbouncer.ini"] == "broken" {
 		t.Fatalf("configmap update not repaired")
 	}
@@ -631,7 +631,7 @@ func TestReconcileDeletesStaleRoleServiceWhenChecksNotDue(t *testing.T) {
 		t.Fatalf("first reconcile failed: %v", err)
 	}
 	stale := &corev1.Service{ObjectMeta: metav1.ObjectMeta{
-		Name:      "sample-old-writer",
+		Name:      "sample-reader-old-writer",
 		Namespace: resource.Namespace,
 		Labels: map[string]string{
 			render.LabelManagedBy:   render.ManagedByValue,
@@ -2225,7 +2225,7 @@ func TestReconcileDoesNotApplyWhenDiscoveryUntrusted(t *testing.T) {
 	}
 
 	service := &corev1.Service{}
-	err = client.Get(ctx, types.NamespacedName{Name: "sample-new-db", Namespace: resource.Namespace}, service)
+	err = client.Get(ctx, types.NamespacedName{Name: "sample-reader-new-db", Namespace: resource.Namespace}, service)
 	if err == nil {
 		t.Fatalf("unexpected service created during frozen reconcile")
 	}
@@ -2277,7 +2277,7 @@ func TestReconcileUsesCachedDiscoveryBeforeFailureThreshold(t *testing.T) {
 		t.Fatalf("reconcile failed: %v", err)
 	}
 
-	assertExists[*corev1.Service](t, ctx, client, "sample-old-db")
+	assertExists[*corev1.Service](t, ctx, client, "sample-reader-old-db")
 	updated := &v1alpha1.PgBouncerAurora{}
 	if err := client.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
 		t.Fatalf("get status failed: %v", err)
@@ -2649,7 +2649,7 @@ func TestApplyDesiredRollsDeploymentOnAuthFileSecretResourceVersionChange(t *tes
 	if err := reconciler.applyDesired(ctx, resource, plan, nil); err != nil {
 		t.Fatal(err)
 	}
-	deployment := assertExists[*appsv1.Deployment](t, ctx, c, "sample-db-1")
+	deployment := assertExists[*appsv1.Deployment](t, ctx, c, "sample-reader-db-1")
 	firstHash := deployment.Spec.Template.Annotations[render.AnnotationAuthFileHash]
 	if firstHash == "" || firstHash != apply.AuthFileMetadataHash(secret) {
 		t.Fatalf("auth file hash mismatch: got=%q want=%q", firstHash, apply.AuthFileMetadataHash(secret))
@@ -2662,7 +2662,7 @@ func TestApplyDesiredRollsDeploymentOnAuthFileSecretResourceVersionChange(t *tes
 	if err := reconciler.applyDesired(ctx, resource, plan, nil); err != nil {
 		t.Fatal(err)
 	}
-	deployment = assertExists[*appsv1.Deployment](t, ctx, c, "sample-db-1")
+	deployment = assertExists[*appsv1.Deployment](t, ctx, c, "sample-reader-db-1")
 	if deployment.Spec.Template.Annotations[render.AnnotationAuthFileHash] == firstHash {
 		t.Fatalf("auth file hash should change when secret resourceVersion changes: %s", firstHash)
 	}
@@ -2739,7 +2739,7 @@ func TestApplyDesiredStoresDbiIdentityOnDeploymentMetadataOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	deployment := assertExists[*appsv1.Deployment](t, ctx, c, "sample-db-1")
+	deployment := assertExists[*appsv1.Deployment](t, ctx, c, "sample-reader-db-1")
 	if deployment.Labels[render.LabelDbiResourceID] != "dbi-new" {
 		t.Fatalf("deployment DBI label mismatch: %q", deployment.Labels[render.LabelDbiResourceID])
 	}
@@ -2791,7 +2791,7 @@ func TestApplyDesiredPreservesDbiIdentityWhenDesiredDbiUnknown(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	deployment := assertExists[*appsv1.Deployment](t, ctx, c, "sample-db-1")
+	deployment := assertExists[*appsv1.Deployment](t, ctx, c, "sample-reader-db-1")
 	if deployment.Labels[render.LabelDbiResourceID] != "dbi-old" {
 		t.Fatalf("known deployment DBI label should be preserved while desired DBI is unknown: %q", deployment.Labels[render.LabelDbiResourceID])
 	}
@@ -2854,7 +2854,7 @@ func TestApplyDesiredDeletesStaleRoleServices(t *testing.T) {
 		},
 	}, Spec: corev1.ServiceSpec{Selector: map[string]string{render.LabelReader: "true"}}}
 	perInstance := &corev1.Service{ObjectMeta: metav1.ObjectMeta{
-		Name:      "sample-db-1",
+		Name:      "sample-reader-db-1",
 		Namespace: resource.Namespace,
 		Labels: map[string]string{
 			render.LabelManagedBy:   render.ManagedByValue,
@@ -2874,7 +2874,7 @@ func TestApplyDesiredDeletesStaleRoleServices(t *testing.T) {
 	assertNotFound[*corev1.Service](t, ctx, c, "sample-reader")
 	assertExists[*corev1.Service](t, ctx, c, "sample-writer-v2")
 	assertExists[*corev1.Service](t, ctx, c, "sample-reader-v2")
-	assertExists[*corev1.Service](t, ctx, c, "sample-db-1")
+	assertExists[*corev1.Service](t, ctx, c, "sample-reader-db-1")
 }
 
 func TestReconcileTracksMissingInstanceAndRetainsResources(t *testing.T) {
@@ -2916,7 +2916,7 @@ func TestReconcileTracksMissingInstanceAndRetainsResources(t *testing.T) {
 		t.Fatalf("reconcile failed: %v", err)
 	}
 
-	assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-old")
+	assertExists[*appsv1.Deployment](t, ctx, client, "sample-reader-db-old")
 	updated := &v1alpha1.PgBouncerAurora{}
 	if err := client.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
 		t.Fatalf("get status failed: %v", err)
@@ -3248,9 +3248,9 @@ func TestReconcileDeletesRemovedInstanceAfterRetention(t *testing.T) {
 		t.Fatalf("reconcile failed: %v", err)
 	}
 
-	assertNotFound[*corev1.ConfigMap](t, ctx, client, "sample-db-old")
-	assertNotFound[*appsv1.Deployment](t, ctx, client, "sample-db-old")
-	assertNotFound[*corev1.Service](t, ctx, client, "sample-db-old")
+	assertNotFound[*corev1.ConfigMap](t, ctx, client, "sample-reader-db-old")
+	assertNotFound[*appsv1.Deployment](t, ctx, client, "sample-reader-db-old")
+	assertNotFound[*corev1.Service](t, ctx, client, "sample-reader-db-old")
 	updated := &v1alpha1.PgBouncerAurora{}
 	if err := client.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
 		t.Fatalf("get status failed: %v", err)
@@ -3291,10 +3291,10 @@ func TestReconcileExcludesDisabledInstanceOverride(t *testing.T) {
 	if len(monitor.instances) != 1 || monitor.instances[0].Name != "db-1" {
 		t.Fatalf("monitor should only receive enabled instances: %#v", monitor.instances)
 	}
-	assertExists[*corev1.ConfigMap](t, ctx, client, "sample-db-1")
-	assertNotFound[*corev1.ConfigMap](t, ctx, client, "sample-db-2")
-	assertNotFound[*appsv1.Deployment](t, ctx, client, "sample-db-2")
-	assertNotFound[*corev1.Service](t, ctx, client, "sample-db-2")
+	assertExists[*corev1.ConfigMap](t, ctx, client, "sample-reader-db-1")
+	assertNotFound[*corev1.ConfigMap](t, ctx, client, "sample-reader-db-2")
+	assertNotFound[*appsv1.Deployment](t, ctx, client, "sample-reader-db-2")
+	assertNotFound[*corev1.Service](t, ctx, client, "sample-reader-db-2")
 
 	updated := &v1alpha1.PgBouncerAurora{}
 	if err := client.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
@@ -3364,9 +3364,9 @@ func TestReconcileDeletesRemovedInstanceAfterRetentionWithCachedDiscovery(t *tes
 		t.Fatalf("reconcile failed: %v", err)
 	}
 
-	assertNotFound[*corev1.ConfigMap](t, ctx, client, "sample-db-old")
-	assertNotFound[*appsv1.Deployment](t, ctx, client, "sample-db-old")
-	assertNotFound[*corev1.Service](t, ctx, client, "sample-db-old")
+	assertNotFound[*corev1.ConfigMap](t, ctx, client, "sample-reader-db-old")
+	assertNotFound[*appsv1.Deployment](t, ctx, client, "sample-reader-db-old")
+	assertNotFound[*corev1.Service](t, ctx, client, "sample-reader-db-old")
 	updated := &v1alpha1.PgBouncerAurora{}
 	if err := client.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
 		t.Fatalf("get status failed: %v", err)
@@ -3665,7 +3665,7 @@ func TestReconcileAppliesRoleTemplateLabelsOnWriterChange(t *testing.T) {
 		WithInterceptorFuncs(interceptor.Funcs{
 			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 				deployment, ok := obj.(*appsv1.Deployment)
-				if ok && deployment.Name == "sample-db-old" {
+				if ok && deployment.Name == "sample-reader-db-old" {
 					current := &corev1.Pod{}
 					if err := c.Get(ctx, types.NamespacedName{Name: oldPod.Name, Namespace: oldPod.Namespace}, current); err != nil {
 						return err
@@ -3675,7 +3675,7 @@ func TestReconcileAppliesRoleTemplateLabelsOnWriterChange(t *testing.T) {
 					}
 					checkedOldDeploymentUpdate = true
 				}
-				if ok && deployment.Name == "sample-db-new" {
+				if ok && deployment.Name == "sample-reader-db-new" {
 					current := &corev1.Pod{}
 					if err := c.Get(ctx, types.NamespacedName{Name: newPod.Name, Namespace: newPod.Namespace}, current); err != nil {
 						return err
@@ -3710,14 +3710,14 @@ func TestReconcileAppliesRoleTemplateLabelsOnWriterChange(t *testing.T) {
 		t.Fatalf("deployment update order was not observed: old=%v new=%v", checkedOldDeploymentUpdate, checkedNewDeploymentUpdate)
 	}
 
-	updatedOldDeployment := assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-old")
+	updatedOldDeployment := assertExists[*appsv1.Deployment](t, ctx, client, "sample-reader-db-old")
 	if updatedOldDeployment.Spec.Template.Labels[render.LabelReader] != "true" || updatedOldDeployment.Spec.Template.Labels[render.LabelRole] != string(v1alpha1.RoleReader) {
 		t.Fatalf("old writer deployment should roll by reader template labels: %#v", updatedOldDeployment.Spec.Template.Labels)
 	}
 	if _, ok := updatedOldDeployment.Spec.Template.Labels[render.LabelWriter]; ok {
 		t.Fatalf("old writer deployment template must not retain writer label: %#v", updatedOldDeployment.Spec.Template.Labels)
 	}
-	updatedNewDeployment := assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-new")
+	updatedNewDeployment := assertExists[*appsv1.Deployment](t, ctx, client, "sample-reader-db-new")
 	if updatedNewDeployment.Spec.Template.Labels[render.LabelWriter] != "true" || updatedNewDeployment.Spec.Template.Labels[render.LabelRole] != string(v1alpha1.RoleWriter) {
 		t.Fatalf("new writer deployment should roll by writer template labels: %#v", updatedNewDeployment.Spec.Template.Labels)
 	}
@@ -3935,7 +3935,7 @@ func TestReconcilePatchesMissingPreviousWriterTemplateRole(t *testing.T) {
 		t.Fatalf("reconcile failed: %v", err)
 	}
 
-	updatedOld := assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-old")
+	updatedOld := assertExists[*appsv1.Deployment](t, ctx, client, "sample-reader-db-old")
 	if updatedOld.Spec.Template.Labels[render.LabelReader] != "true" || updatedOld.Spec.Template.Labels[render.LabelRole] != string(v1alpha1.RoleReader) {
 		t.Fatalf("missing previous writer template should be flipped to reader: %#v", updatedOld.Spec.Template.Labels)
 	}
@@ -3997,7 +3997,7 @@ func TestReconcileCreatesNewReaderDeploymentWithTrafficFalseUntilHealthy(t *test
 		t.Fatalf("reconcile failed: %v", err)
 	}
 
-	readerDeployment := assertExists[*appsv1.Deployment](t, ctx, client, "sample-db-reader")
+	readerDeployment := assertExists[*appsv1.Deployment](t, ctx, client, "sample-reader-db-reader")
 	labels := readerDeployment.Spec.Template.Labels
 	if labels[render.LabelReader] != "true" || labels[render.LabelRole] != string(v1alpha1.RoleReader) {
 		t.Fatalf("new reader deployment should declare reader membership: %#v", labels)
@@ -4011,7 +4011,7 @@ func TestApplyObjectSkipsNoopUpdate(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)
 	existing := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: "sample-db-1", Namespace: "default", Labels: map[string]string{"a": "b"}},
+		ObjectMeta: metav1.ObjectMeta{Name: "sample-reader-db-1", Namespace: "default", Labels: map[string]string{"a": "b"}},
 		Data:       map[string]string{"pgbouncer.ini": "same"},
 	}
 	updateCount := 0
@@ -4048,7 +4048,7 @@ func TestApplyObjectRetriesConflict(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)
 	existing := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: "sample-db-1", Namespace: "default", Labels: map[string]string{"a": "b"}},
+		ObjectMeta: metav1.ObjectMeta{Name: "sample-reader-db-1", Namespace: "default", Labels: map[string]string{"a": "b"}},
 		Data:       map[string]string{"pgbouncer.ini": "old"},
 	}
 	updateCount := 0
@@ -4079,7 +4079,7 @@ func TestApplyObjectRetriesConflict(t *testing.T) {
 	if updateCount != 2 {
 		t.Fatalf("update count = %d", updateCount)
 	}
-	updated := assertExists[*corev1.ConfigMap](t, ctx, client, "sample-db-1")
+	updated := assertExists[*corev1.ConfigMap](t, ctx, client, "sample-reader-db-1")
 	if updated.Data["pgbouncer.ini"] != "new" {
 		t.Fatalf("configmap data mismatch: %#v", updated.Data)
 	}
@@ -4089,7 +4089,7 @@ func TestApplyObjectRetriesCreateAlreadyExists(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)
 	existing := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: "sample-db-1", Namespace: "default"},
+		ObjectMeta: metav1.ObjectMeta{Name: "sample-reader-db-1", Namespace: "default"},
 		Data:       map[string]string{"pgbouncer.ini": "old"},
 	}
 	firstGet := true

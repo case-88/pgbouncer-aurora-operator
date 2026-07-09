@@ -403,8 +403,17 @@ func ClusterLabelValue(clusterName string) string {
 	return safeDNSLabel(clusterName)
 }
 
+// instanceResourceName names an instance's Deployment/ConfigMap/Service. The
+// fixed writer keeps <cr>-writer; every other (per-instance, always a reader in
+// fixed-writer mode) instance is <cr>-reader-<instance>, so the role is legible
+// in the resource name and the awkward <cr>-<cr>-N doubling goes away. Readers
+// are named this way regardless of failover/reader-add because a per-instance
+// deployment is always a reader — only the fixed writer's backend switches.
 func instanceResourceName(clusterName, instanceName string) string {
-	return safeDNSLabel(clusterName, instanceName)
+	if instanceName == FixedWriterInstanceName {
+		return safeDNSLabel(clusterName, instanceName)
+	}
+	return safeDNSLabel(clusterName, "reader", instanceName)
 }
 
 func InstanceResourceName(clusterName, instanceName string) string {
