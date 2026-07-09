@@ -206,13 +206,18 @@ func applyLogMessage(cause string) string {
 }
 
 func applyLogMessageForPlan(resource *v1alpha1.PgBouncerAurora, plan topology.Output, cause string, causeDetail string) string {
-	if cause == applyReasonDeploymentTemplateUpdated {
+	switch cause {
+	case applyReasonPodLabelsUpdated:
+		// Reader traffic open/close is a live Pod-label patch now, not a
+		// deployment rollout, so it is reported under the pod-labels cause and
+		// without the stale "(deployment rollout)" suffix.
 		if enabled := readerTrafficEnabled(resource, plan); len(enabled) > 0 {
-			return "reader traffic enabled: " + strings.Join(enabled, ",") + " (deployment rollout)"
+			return "reader traffic enabled: " + strings.Join(enabled, ",")
 		}
 		if disabled := readerTrafficDisabledForLog(resource, plan); len(disabled) > 0 {
-			return "reader traffic disabled: " + strings.Join(disabled, ",") + " (deployment rollout)"
+			return "reader traffic disabled: " + strings.Join(disabled, ",")
 		}
+	case applyReasonDeploymentTemplateUpdated:
 		if causeDetail != "" {
 			return "deployment templates updated: " + causeDetail
 		}

@@ -196,8 +196,10 @@ func TestApplyLogMessageReportsReaderTrafficEnabled(t *testing.T) {
 		}},
 		Membership: domain.ServiceMembership{Reader: []string{"pg-poc-2"}},
 	}
-	got := applyLogMessageForPlan(resource, plan, applyReasonDeploymentTemplateUpdated, "")
-	if got != "reader traffic enabled: pg-poc-2 (deployment rollout)" {
+	// Reader traffic open is a live Pod-label patch now, reported under the
+	// pod-labels cause without a "(deployment rollout)" suffix.
+	got := applyLogMessageForPlan(resource, plan, applyReasonPodLabelsUpdated, "")
+	if got != "reader traffic enabled: pg-poc-2" {
 		t.Fatalf("traffic enabled message mismatch: %q", got)
 	}
 }
