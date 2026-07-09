@@ -301,7 +301,7 @@ func (r *PgBouncerAuroraReconciler) deploymentTemplateNeedsUpdate(ctx context.Co
 		byName[deployment.Name] = deployment
 	}
 	authFileHash := apply.AuthFileHash(ctx, r.Client, resource)
-	traffic := trafficIntentSet(plan)
+	traffic := templateTrafficSet(plan)
 	for _, instance := range activePlanInstances(plan.Instances) {
 		input := render.InstanceRenderInput{Owner: resource, Instance: instance, AuthFileHash: authFileHash, Traffic: traffic[instance.Name]}
 		var expected *appsv1.Deployment
@@ -594,9 +594,6 @@ func (r *PgBouncerAuroraReconciler) podMembershipLabelsNeedUpdate(ctx context.Co
 			continue
 		}
 		intent := desiredPodMembershipIntent(pod.Labels, instanceName, writer, reader, roles, traffic, detached)
-		if holdLiveTrafficPromotion(pod.Labels, intent.Traffic) {
-			intent.Traffic = pod.Labels[render.LabelTraffic]
-		}
 		if !membershipLabelsExact(pod.Labels, intent) {
 			return true, nil
 		}

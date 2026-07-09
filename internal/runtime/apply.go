@@ -42,7 +42,7 @@ func (r *PgBouncerAuroraReconciler) applyDesiredWorkloads(ctx context.Context, r
 	if len(activeInstances) > 0 {
 		authFileHash = apply.AuthFileHash(ctx, r.Client, resource)
 	}
-	traffic := trafficIntentSet(plan)
+	traffic := templateTrafficSet(plan)
 	for _, instance := range activeInstances {
 		// Fixed writer mode: the writer role is served by the fixed
 		// <cr>-writer deployment, so no per-instance workload is rendered

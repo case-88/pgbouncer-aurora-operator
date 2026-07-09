@@ -77,13 +77,13 @@ func (r *PgBouncerAuroraReconciler) patchMissingPreviousWriterTemplates(ctx cont
 		if instanceName == "" || desiredWriters[instanceName] || activeRoles[instanceName] != "" || detached[instanceName] || domain.InstanceDisabled(resource.Spec.PgBouncer, instanceName) {
 			continue
 		}
-		traffic := render.TrafficTrueValue
-		// Old writer inside its protection window: hold traffic=false so it only
-		// serves once the monitor confirms it healthy as a reader.
-		if topology.FailoverWindowOldWriter(resource, instanceName, now) {
-			traffic = render.TrafficFalseValue
-		}
-		if err := r.patchDeploymentTemplateRole(ctx, resource, instanceName, v1alpha1.RoleReader, traffic); err != nil {
+		// A demoted old writer rejoins as a reader born closed (traffic=false):
+		// the template flip to reader still rolls its pods to drain old writer
+		// connections, and the monitor opens it by live-patching the Pod to
+		// traffic=true once it is confirmed healthy as a reader. This is the same
+		// born-closed rule templateTrafficSet applies to every reader, so the
+		// failover window no longer needs a special template value.
+		if err := r.patchDeploymentTemplateRole(ctx, resource, instanceName, v1alpha1.RoleReader, render.TrafficFalseValue); err != nil {
 			return err
 		}
 	}

@@ -3856,10 +3856,12 @@ func TestReconcileClearsWriterReaderFallbackWithoutDeploymentRollout(t *testing.
 		Instance: domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-new", Endpoint: "db-new.example", Port: 5432, Role: domain.RoleWriter}, Healthy: true, ReadyReplicas: 2, Replicas: 2, PodsReady: true},
 		Traffic:  render.TrafficTrueValue,
 	})
+	// A reader's Deployment template is born closed (traffic=false); the monitor
+	// opens the live Pod, not the template. See templateTrafficSet.
 	oldDeployment := render.InstanceDeployment(render.InstanceRenderInput{
 		Owner:    resource,
 		Instance: domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-old", Endpoint: "db-old.example", Port: 5432, Role: domain.RoleReader}, Healthy: true, ReadyReplicas: 2, Replicas: 2, PodsReady: true},
-		Traffic:  render.TrafficTrueValue,
+		Traffic:  render.TrafficFalseValue,
 	})
 
 	clientForComparison := fake.NewClientBuilder().WithScheme(scheme).Build()

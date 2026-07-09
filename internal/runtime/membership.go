@@ -103,9 +103,6 @@ func (r *PgBouncerAuroraReconciler) patchPodMembershipAdditions(
 		}
 		instanceName := current.Labels[render.LabelInstance]
 		intent := desiredPodMembershipIntent(current.Labels, instanceName, writer, reader, roles, traffic, detached)
-		if holdLiveTrafficPromotion(current.Labels, intent.Traffic) {
-			intent.Traffic = current.Labels[render.LabelTraffic]
-		}
 		if (!intent.Writer || current.Labels[render.LabelWriter] == "true") &&
 			(!intent.Reader || current.Labels[render.LabelReader] == "true") &&
 			(!intent.Any || current.Labels[render.LabelAny] == "true") &&
@@ -164,9 +161,6 @@ func (r *PgBouncerAuroraReconciler) patchPodMembershipExact(
 		}
 		instanceName := current.Labels[render.LabelInstance]
 		intent := desiredPodMembershipIntent(current.Labels, instanceName, writer, reader, roles, traffic, detached)
-		if holdLiveTrafficPromotion(current.Labels, intent.Traffic) {
-			intent.Traffic = current.Labels[render.LabelTraffic]
-		}
 		if membershipLabelsExact(current.Labels, intent) {
 			return nil
 		}
@@ -248,12 +242,42 @@ func desiredPodMembershipIntent(labels map[string]string, instanceName string, w
 	return intent
 }
 
-func holdLiveTrafficPromotion(labels map[string]string, desired string) bool {
-	if desired != render.TrafficTrueValue {
-		return false
+// templateTrafficSet resolves each active instance's traffic label for the
+// Deployment pod template. Unlike trafficIntentSet (which drives the live Pod
+// label off momentary monitor health), the template value is structural and
+// stable: a reader is born traffic=false (closed) and the monitor opens it by
+// live-patching the Pod to traffic=true once it is healthy and Ready; a writer
+// is born traffic=true; a detached/deleting instance is traffic=none. Keeping
+// health out of the template is deliberate — a health flap must never rewrite
+// the template, because that would trigger a Deployment rollout ("open traffic,
+// then roll it again"). Genuine role/removal transitions still change the
+// template (writer->reader flips true->false, detach flips to none), so their
+// rollout still drains stale client connections.
+func templateTrafficSet(plan topology.Output) map[string]string {
+	out := make(map[string]string, len(plan.Instances))
+	forceNone := domain.StringSet(plan.TrafficForceNone)
+	for _, instance := range activePlanInstances(plan.Instances) {
+		if instance.Name == "" {
+			continue
+		}
+		switch {
+		case forceNone[instance.Name]:
+			out[instance.Name] = render.TrafficNoneValue
+		case instance.Role == v1alpha1.RoleWriter:
+			// A writer serves immediately; it is born open.
+			out[instance.Name] = render.TrafficTrueValue
+		default:
+			// A reader is born closed; the monitor opens it via the live Pod
+			// patch once it is confirmed healthy and Ready.
+			out[instance.Name] = render.TrafficFalseValue
+		}
 	}
-	current := labels[render.LabelTraffic]
-	return current == render.TrafficFalseValue || current == render.TrafficNoneValue
+	for name := range forceNone {
+		if name != "" {
+			out[name] = render.TrafficNoneValue
+		}
+	}
+	return out
 }
 
 func membershipLabelsExact(labels map[string]string, intent podMembershipIntent) bool {
