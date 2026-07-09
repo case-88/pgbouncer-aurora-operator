@@ -10,7 +10,9 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
@@ -267,6 +269,28 @@ func servicePortsEqualIgnoringAllocated(left []corev1.ServicePort, right []corev
 // or the pod template itself (which carries the role/traffic membership labels).
 // A template change here is what triggers the rollout that drains stale client
 // connections during role transitions.
+// agentImageForInstance applies the upgrade policy to a per-instance reader
+// deployment: under None it keeps the deployment's current agent image when the
+// deployment already exists (so an operator upgrade never rolls existing pods),
+// otherwise it uses the target image.
+func (r *PgBouncerAuroraReconciler) agentImageForInstance(ctx context.Context, resource *v1alpha1.PgBouncerAurora, name string) (string, error) {
+	target := r.FixedWriter.EffectiveAgentImage(resource)
+	if resource.Spec.Agent.UpgradePolicy != v1alpha1.AgentUpgradeNone {
+		return target, nil
+	}
+	var existing appsv1.Deployment
+	if err := r.Get(ctx, types.NamespacedName{Namespace: resource.Namespace, Name: name}, &existing); err != nil {
+		if apierrors.IsNotFound(err) {
+			return target, nil
+		}
+		return "", err
+	}
+	if current := render.AgentContainerImage(&existing); current != "" {
+		return current, nil
+	}
+	return target, nil
+}
+
 func (r *PgBouncerAuroraReconciler) deploymentTemplateNeedsUpdate(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan topology.Output, deployments *appsv1.DeploymentList) (bool, string, error) {
 	if len(activePlanInstances(plan.Instances)) == 0 {
 		return false, "", nil
@@ -287,7 +311,11 @@ func (r *PgBouncerAuroraReconciler) deploymentTemplateNeedsUpdate(ctx context.Co
 				// hash-annotation path, not the per-instance scan.
 				continue
 			}
-			expected = render.ReaderAgentDeployment(input, r.FixedWriter.EffectiveAgentImage(input.Owner))
+			image, imgErr := r.agentImageForInstance(ctx, resource, render.InstanceResourceName(resource.Name, instance.Name))
+			if imgErr != nil {
+				return false, "", imgErr
+			}
+			expected = render.ReaderAgentDeployment(input, image)
 		} else {
 			expected = render.InstanceDeployment(input)
 		}

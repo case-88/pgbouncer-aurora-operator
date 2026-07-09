@@ -88,6 +88,18 @@ func (a *FixedWriterApplier) EffectiveAgentImage(owner *v1alpha1.PgBouncerAurora
 	return a.AgentImage
 }
 
+// agentImageForExisting applies the upgrade policy to an existing deployment:
+// under None it keeps the deployment's current agent image (an operator upgrade
+// must not roll existing pods), otherwise it uses the target image.
+func (a *FixedWriterApplier) agentImageForExisting(owner *v1alpha1.PgBouncerAurora, existing *appsv1.Deployment) string {
+	if owner.Spec.Agent.UpgradePolicy == v1alpha1.AgentUpgradeNone && existing != nil {
+		if current := render.AgentContainerImage(existing); current != "" {
+			return current
+		}
+	}
+	return a.EffectiveAgentImage(owner)
+}
+
 // DesiredConfigMapFor fetches the current desired ConfigMap for a resource
 // name, nil when none exists yet.
 func (a *FixedWriterApplier) DesiredConfigMapFor(ctx context.Context, owner *v1alpha1.PgBouncerAurora, resourceName string) (*corev1.ConfigMap, error) {
@@ -180,7 +192,21 @@ func (a *FixedWriterApplier) applyConfigMap(ctx context.Context, owner *v1alpha1
 const fixedWriterHashAnnotation = "pgbouncer-aurora.io/fixed-writer-hash"
 
 func (a *FixedWriterApplier) ensureDeployment(ctx context.Context, owner *v1alpha1.PgBouncerAurora) error {
-	desired := render.FixedWriterDeployment(owner, a.EffectiveAgentImage(owner))
+	var existing appsv1.Deployment
+	key := types.NamespacedName{Namespace: owner.Namespace, Name: render.FixedWriterName(owner)}
+	getErr := a.Client.Get(ctx, key, &existing)
+	if getErr != nil && !apierrors.IsNotFound(getErr) {
+		return getErr
+	}
+	exists := getErr == nil
+
+	// Under the None upgrade policy an existing deployment keeps its current
+	// agent image, so an operator upgrade never rolls its pods.
+	image := a.EffectiveAgentImage(owner)
+	if exists {
+		image = a.agentImageForExisting(owner, &existing)
+	}
+	desired := render.FixedWriterDeployment(owner, image)
 	hash, err := hashDeploymentSpec(desired)
 	if err != nil {
 		return err
@@ -195,14 +221,9 @@ func (a *FixedWriterApplier) ensureDeployment(ctx context.Context, owner *v1alph
 		}
 	}
 
-	var existing appsv1.Deployment
-	key := types.NamespacedName{Namespace: desired.Namespace, Name: desired.Name}
-	if err := a.Client.Get(ctx, key, &existing); err != nil {
-		if apierrors.IsNotFound(err) {
-			a.Log.Info("creating fixed writer deployment", "cr", owner.Name, "name", desired.Name)
-			return a.Client.Create(ctx, desired)
-		}
-		return err
+	if !exists {
+		a.Log.Info("creating fixed writer deployment", "cr", owner.Name, "name", desired.Name)
+		return a.Client.Create(ctx, desired)
 	}
 	if existing.Annotations[fixedWriterHashAnnotation] == hash {
 		return nil

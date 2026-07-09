@@ -6,6 +6,7 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
 
@@ -32,6 +33,27 @@ func TestEffectiveAgentImage(t *testing.T) {
 	o.Spec.Agent.Image = "pinned:2"
 	if got := a.EffectiveAgentImage(o); got != "pinned:2" {
 		t.Fatalf("spec.agent.image must win, got %q", got)
+	}
+}
+
+func TestAgentImageForExistingNoneKeepsCurrent(t *testing.T) {
+	a := &FixedWriterApplier{AgentImage: "operator:2"}
+	o := owner()
+	o.Spec.Agent.Image = "pinned:2"
+	existing := render.FixedWriterDeployment(o, "running:1")
+
+	// Rollout (default) always uses the target image.
+	if got := a.agentImageForExisting(o, existing); got != "pinned:2" {
+		t.Fatalf("rollout must use the target image, got %q", got)
+	}
+	// None keeps the existing deployment's current image.
+	o.Spec.Agent.UpgradePolicy = v1alpha1.AgentUpgradeNone
+	if got := a.agentImageForExisting(o, existing); got != "running:1" {
+		t.Fatalf("none must keep the existing image, got %q", got)
+	}
+	// None with no existing deployment uses the target (new deployment).
+	if got := a.agentImageForExisting(o, nil); got != "pinned:2" {
+		t.Fatalf("none with no existing must use the target, got %q", got)
 	}
 }
 

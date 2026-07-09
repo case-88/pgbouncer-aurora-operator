@@ -55,6 +55,12 @@ type AgentSpec struct {
 	// this value changes. When empty, the operator's own default image is used
 	// (which follows the operator on upgrade).
 	Image string `json:"image,omitempty"`
+	// UpgradePolicy controls how the agent image on EXISTING deployments is
+	// updated when the target image changes. None keeps existing pods on their
+	// current image (only newly created deployments get the target image);
+	// Rollout (default) lets Kubernetes roll every deployment immediately.
+	// +kubebuilder:validation:Enum=None;Rollout
+	UpgradePolicy AgentUpgradePolicy `json:"upgradePolicy,omitempty"`
 	// Drain is the natural-drain grace between PAUSE and the first kill sweep.
 	Drain metav1.Duration `json:"drain,omitempty"`
 	// SoftDrain, when non-zero, is a longer natural-drain grace used for a
@@ -69,6 +75,19 @@ type AgentSpec struct {
 	// non-converging or stuck-paused agent before deleting its Pod.
 	PodReclaimTimeout metav1.Duration `json:"podReclaimTimeout,omitempty"`
 }
+
+// AgentUpgradePolicy controls how the operator updates the agent image on
+// existing PgBouncer deployments when the target image changes.
+type AgentUpgradePolicy string
+
+const (
+	// AgentUpgradeRollout (default) lets Kubernetes roll every deployment as
+	// soon as the target agent image changes.
+	AgentUpgradeRollout AgentUpgradePolicy = "Rollout"
+	// AgentUpgradeNone never changes an existing deployment's agent image; only
+	// newly created deployments get the target image.
+	AgentUpgradeNone AgentUpgradePolicy = "None"
+)
 
 type DiscoverySpec struct {
 	// +kubebuilder:validation:Required

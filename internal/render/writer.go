@@ -190,6 +190,21 @@ func writerPgBouncerContainer(container corev1.Container) corev1.Container {
 	return container
 }
 
+// AgentContainerImage returns the image of the agent sidecar container in a
+// rendered or live PgBouncer deployment, or "" if there is none. It lets the
+// upgrade policy read the image a deployment is currently running.
+func AgentContainerImage(deployment *appsv1.Deployment) string {
+	if deployment == nil {
+		return ""
+	}
+	for _, container := range deployment.Spec.Template.Spec.Containers {
+		if container.Name == "agent" {
+			return container.Image
+		}
+	}
+	return ""
+}
+
 func agentContainer(owner *v1alpha1.PgBouncerAurora, agentImage string, desiredConfigMap string, initMode bool) corev1.Container {
 	args := []string{
 		"--desired-configmap=" + desiredConfigMap,

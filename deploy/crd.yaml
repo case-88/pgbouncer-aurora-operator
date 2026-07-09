@@ -144,6 +144,9 @@ spec:
                   properties:
                     image:
                       type: string
+                    upgradePolicy:
+                      type: string
+                      enum: [None, Rollout]
                     drain:
                       type: string
                     softDrain:
