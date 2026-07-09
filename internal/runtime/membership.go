@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -52,6 +53,20 @@ func (r *PgBouncerAuroraReconciler) patchPodMembership(ctx context.Context, reso
 		now = nowValues[0]
 	}
 	detached := trafficDetachedInstancesAt(resource, plan, missingInstances, now)
+	// A per-instance Deployment demoted to traffic=none (the former reader
+	// deployment of an instance that is now the writer, drained after the
+	// ack-gated demote) must have its live pods follow the template to none —
+	// otherwise trafficIntentSet keeps them traffic=true (writer role) and they
+	// re-enter the Reader Service via member-any during reader fallback. Reading
+	// the template respects the existing ack-gating: it is only none once the
+	// switch is confirmed.
+	demoted, err := r.demotedInstanceTemplates(ctx, resource)
+	if err != nil {
+		return err
+	}
+	for name := range demoted {
+		detached[name] = true
+	}
 	livePods := make([]corev1.Pod, 0, len(pods.Items))
 	for i := range pods.Items {
 		// The fixed writer's membership is static (member-writer + traffic=true,
@@ -240,6 +255,35 @@ func desiredPodMembershipIntent(labels map[string]string, instanceName string, w
 		}
 	}
 	return intent
+}
+
+// demotedInstanceTemplates returns the set of per-instance instances whose
+// Deployment pod template is traffic=none — the drained, demoted state a former
+// reader deployment reaches after its instance became the writer (set ack-gated
+// by demoteFormerReaderOfWriter). Their live pods must follow the template to
+// none instead of trafficIntentSet's writer=true, so a leftover writer-instance
+// deployment cannot serve reads through member-any during reader fallback. The
+// fixed writer is excluded: its static membership is handled elsewhere.
+func (r *PgBouncerAuroraReconciler) demotedInstanceTemplates(ctx context.Context, resource *v1alpha1.PgBouncerAurora) (map[string]bool, error) {
+	deployments := &appsv1.DeploymentList{}
+	if err := r.List(ctx, deployments, client.InNamespace(resource.Namespace), client.MatchingLabels{
+		render.LabelManagedBy: render.ManagedByValue,
+		render.LabelCluster:   render.ClusterLabelValue(resource.Name),
+	}); err != nil {
+		return nil, err
+	}
+	out := map[string]bool{}
+	for i := range deployments.Items {
+		deployment := &deployments.Items[i]
+		instanceName := deployment.Labels[render.LabelInstance]
+		if instanceName == "" || render.IsFixedWriterInstance(instanceName) {
+			continue
+		}
+		if deployment.Spec.Template.Labels[render.LabelTraffic] == render.TrafficNoneValue {
+			out[instanceName] = true
+		}
+	}
+	return out, nil
 }
 
 // templateTrafficSet resolves each active instance's traffic label for the

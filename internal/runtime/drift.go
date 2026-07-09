@@ -583,6 +583,16 @@ func (r *PgBouncerAuroraReconciler) podMembershipLabelsNeedUpdate(ctx context.Co
 	roles := instanceRoleSet(activePlanInstances(plan.Instances))
 	traffic := trafficIntentSet(plan)
 	detached := trafficDetachedInstancesAt(resource, plan, missingInstances, now)
+	// Mirror patchPodMembership: a per-instance Deployment demoted to
+	// traffic=none must drive its live pods to none, so this detector triggers
+	// an apply while their labels still say traffic=true.
+	demoted, err := r.demotedInstanceTemplates(ctx, resource)
+	if err != nil {
+		return false, err
+	}
+	for name := range demoted {
+		detached[name] = true
+	}
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		instanceName := pod.Labels[render.LabelInstance]
