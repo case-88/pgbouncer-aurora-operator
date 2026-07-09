@@ -287,7 +287,7 @@ func (r *PgBouncerAuroraReconciler) deploymentTemplateNeedsUpdate(ctx context.Co
 				// hash-annotation path, not the per-instance scan.
 				continue
 			}
-			expected = render.ReaderAgentDeployment(input, r.FixedWriter.AgentImage)
+			expected = render.ReaderAgentDeployment(input, r.FixedWriter.EffectiveAgentImage(input.Owner))
 		} else {
 			expected = render.InstanceDeployment(input)
 		}

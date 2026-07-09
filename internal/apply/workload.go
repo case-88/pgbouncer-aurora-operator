@@ -78,6 +78,16 @@ func (a *FixedWriterApplier) ManagerSecret(ctx context.Context, owner *v1alpha1.
 	return a.managerSecret(ctx, owner)
 }
 
+// EffectiveAgentImage is the agent image for this CR: spec.agent.image when
+// set, otherwise the operator's default image (resolved at startup). Pinning it
+// per CR decouples agent upgrades from operator upgrades.
+func (a *FixedWriterApplier) EffectiveAgentImage(owner *v1alpha1.PgBouncerAurora) string {
+	if owner.Spec.Agent.Image != "" {
+		return owner.Spec.Agent.Image
+	}
+	return a.AgentImage
+}
+
 // DesiredConfigMapFor fetches the current desired ConfigMap for a resource
 // name, nil when none exists yet.
 func (a *FixedWriterApplier) DesiredConfigMapFor(ctx context.Context, owner *v1alpha1.PgBouncerAurora, resourceName string) (*corev1.ConfigMap, error) {
@@ -170,7 +180,7 @@ func (a *FixedWriterApplier) applyConfigMap(ctx context.Context, owner *v1alpha1
 const fixedWriterHashAnnotation = "pgbouncer-aurora.io/fixed-writer-hash"
 
 func (a *FixedWriterApplier) ensureDeployment(ctx context.Context, owner *v1alpha1.PgBouncerAurora) error {
-	desired := render.FixedWriterDeployment(owner, a.AgentImage)
+	desired := render.FixedWriterDeployment(owner, a.EffectiveAgentImage(owner))
 	hash, err := hashDeploymentSpec(desired)
 	if err != nil {
 		return err

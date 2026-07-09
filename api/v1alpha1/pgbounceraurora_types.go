@@ -49,6 +49,12 @@ type SecretsSpec struct {
 // 15s, podReclaim 30s). Zero-valued durations are read as "use the default",
 // so set a small non-zero drain (e.g. 1ms) for a near-immediate kill.
 type AgentSpec struct {
+	// Image pins the agent (init + sidecar) image for this CR. When set, an
+	// operator upgrade does not change it, so the operator can be upgraded
+	// without rolling this CR's PgBouncer pods; the agent is upgraded only when
+	// this value changes. When empty, the operator's own default image is used
+	// (which follows the operator on upgrade).
+	Image string `json:"image,omitempty"`
 	// Drain is the natural-drain grace between PAUSE and the first kill sweep.
 	Drain metav1.Duration `json:"drain,omitempty"`
 	// SoftDrain, when non-zero, is a longer natural-drain grace used for a

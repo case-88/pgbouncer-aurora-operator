@@ -74,6 +74,10 @@ spec:
   # takes the documented default. Zero-valued durations mean "use the default",
   # so set a small non-zero drain (e.g. 1ms) for a near-immediate kill.
   agent:
+    # Pin the agent (init + sidecar) image so an operator upgrade does not roll
+    # this CR's PgBouncer pods; the agent is upgraded only when this changes.
+    # Unset = follow the operator's own image (rolls with the operator upgrade).
+    # image: registry.example.com/pgbouncer-aurora-operator:v0.3.0
     # Natural-drain grace between PAUSE and the first kill sweep. Default 1500ms.
     drain: 1500ms
     # Longer natural-drain grace used only for a blue/green host switch (writer's

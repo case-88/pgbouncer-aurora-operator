@@ -61,7 +61,7 @@ func (r *PgBouncerAuroraReconciler) applyDesiredWorkloads(ctx context.Context, r
 			if err := r.ensureReaderDesiredConfig(ctx, resource, instance, fwCtx, ctrl.LoggerFrom(ctx)); err != nil {
 				return err
 			}
-			objects = append(objects, render.ReaderAgentDeployment(input, r.FixedWriter.AgentImage))
+			objects = append(objects, render.ReaderAgentDeployment(input, r.FixedWriter.EffectiveAgentImage(input.Owner)))
 		} else {
 			objects = append(objects,
 				render.ConfigMap(resource, instance.InstanceObservation),

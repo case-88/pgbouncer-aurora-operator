@@ -142,6 +142,8 @@ spec:
                   type: object
                   default: {}
                   properties:
+                    image:
+                      type: string
                     drain:
                       type: string
                     softDrain:

@@ -23,6 +23,18 @@ func control() contract.ManagerSecret {
 	}
 }
 
+func TestEffectiveAgentImage(t *testing.T) {
+	a := &FixedWriterApplier{AgentImage: "operator:1"}
+	o := owner()
+	if got := a.EffectiveAgentImage(o); got != "operator:1" {
+		t.Fatalf("unset must fall back to the operator image, got %q", got)
+	}
+	o.Spec.Agent.Image = "pinned:2"
+	if got := a.EffectiveAgentImage(o); got != "pinned:2" {
+		t.Fatalf("spec.agent.image must win, got %q", got)
+	}
+}
+
 func slot(host string, mode contract.ApplyMode) topology.WriterTarget {
 	return topology.WriterTarget{
 		Known: true, Host: host, Port: 5432,
