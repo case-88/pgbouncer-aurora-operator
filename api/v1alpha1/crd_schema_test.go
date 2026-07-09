@@ -18,30 +18,31 @@ func TestCRDRequiresRuntimeCriticalFields(t *testing.T) {
 	specSchema := objectAt(t, doc,
 		"spec", "versions", 0, "schema", "openAPIV3Schema", "properties", "spec",
 	)
-	assertRequired(t, specSchema, "discovery", "pgbouncer")
+	assertRequired(t, specSchema, "discovery", "pgbouncer", "secrets")
 
 	discovery := objectAt(t, specSchema, "properties", "discovery")
-	assertRequired(t, discovery, "authSecretRef", "clusterName", "domainName")
+	assertRequired(t, discovery, "clusterName", "domainName")
 	assertNoDefault(t, discovery)
 	assertMinLength(t, objectAt(t, discovery, "properties", "clusterName"), 1)
 	assertMinLength(t, objectAt(t, discovery, "properties", "domainName"), 1)
 	assertMinLength(t, objectAt(t, discovery, "properties", "clusterEndpoints", "properties", "writer", "properties", "host"), 1)
 	assertMinLength(t, objectAt(t, discovery, "properties", "clusterEndpoints", "properties", "reader", "properties", "host"), 1)
-	assertRequired(t, objectAt(t, discovery, "properties", "authSecretRef"), "name")
-	assertMinLength(t, objectAt(t, discovery, "properties", "authSecretRef", "properties", "name"), 1)
 	sslMode := objectAt(t, discovery, "properties", "sslMode")
 	assertDefault(t, sslMode, "require")
 	assertEnum(t, sslMode, "disable", "allow", "prefer", "require", "verify-ca", "verify-full")
 
+	secrets := objectAt(t, specSchema, "properties", "secrets")
+	assertRequired(t, secrets, "manager", "user")
+	assertMinLength(t, objectAt(t, secrets, "properties", "manager"), 1)
+	assertMinLength(t, objectAt(t, secrets, "properties", "user"), 1)
+
 	pgbouncer := objectAt(t, specSchema, "properties", "pgbouncer")
-	assertRequired(t, pgbouncer, "image", "authFileSecretRef")
+	assertRequired(t, pgbouncer, "image")
 	assertNoDefault(t, pgbouncer)
 	assertMinLength(t, objectAt(t, pgbouncer, "properties", "image"), 1)
 	terminationGrace := objectAt(t, pgbouncer, "properties", "terminationGracePeriodSeconds")
 	assertMinimum(t, terminationGrace, 0)
 	assertDefault(t, terminationGrace, float64(30))
-	assertRequired(t, objectAt(t, pgbouncer, "properties", "authFileSecretRef"), "name")
-	assertMinLength(t, objectAt(t, pgbouncer, "properties", "authFileSecretRef", "properties", "name"), 1)
 	instanceOverride := objectAt(t, pgbouncer, "properties", "reader", "properties", "instanceOverrides", "items")
 	assertDefault(t, objectAt(t, instanceOverride, "properties", "enabled"), true)
 

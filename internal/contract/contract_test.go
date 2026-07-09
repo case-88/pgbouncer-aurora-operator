@@ -142,3 +142,42 @@ expectedBackendHost: backend
 		t.Fatalf("expected pausePhaseTimeoutMillis validation error, got %v", err)
 	}
 }
+
+func TestParseDesiredConfigDefaultsContractVersionToOne(t *testing.T) {
+	desired, err := ParseDesiredConfig([]byte(`
+desiredGeneration: 1
+applyMode: reload
+timeoutSeconds: 30
+poolMode: transaction
+killPolicy: none
+expectedBackendHost: backend
+`))
+	if err != nil {
+		t.Fatalf("ParseDesiredConfig() error = %v", err)
+	}
+	if desired.ContractVersion != ContractVersionV1 {
+		t.Fatalf("missing contractVersion must default to %d, got %d", ContractVersionV1, desired.ContractVersion)
+	}
+}
+
+func TestApplyModeSupportedAt(t *testing.T) {
+	if !ApplyModeSupportedAt(ContractVersionV1, ApplyModePauseKillReloadHold) {
+		t.Fatalf("v1 must support the hold mode")
+	}
+	if ApplyModeSupportedAt(ContractVersionV1, ApplyMode("future-mode")) {
+		t.Fatalf("an unknown mode must not be reported as supported")
+	}
+}
+
+func TestParseAgentAckDefaultsContractVersionToOne(t *testing.T) {
+	ack, err := ParseAgentAck([]byte(`
+desiredGeneration: 3
+appliedGeneration: 2
+`))
+	if err != nil {
+		t.Fatalf("ParseAgentAck() error = %v", err)
+	}
+	if ack.SupportedContractVersion != ContractVersionV1 {
+		t.Fatalf("missing supportedContractVersion must default to %d, got %d", ContractVersionV1, ack.SupportedContractVersion)
+	}
+}

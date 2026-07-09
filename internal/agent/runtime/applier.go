@@ -471,14 +471,15 @@ func (a *Applier) resumeBestEffort(ctx context.Context) {
 func (a *Applier) reportStep(spec contract.DesiredConfig, applied int64, step contract.AgentStep, pausedAt *time.Time) {
 	now := a.clock()
 	a.report(contract.AgentAck{
-		DesiredGeneration:   spec.DesiredGeneration,
-		AppliedGeneration:   applied,
-		CurrentPhase:        PhaseApply,
-		CurrentStep:         step,
-		CurrentBackendHost:  spec.ExpectedBackendHost,
-		CurrentBackendState: BackendStateApplying,
-		CurrentUpdatedAt:    &now,
-		PausedAt:            pausedAt,
+		DesiredGeneration:        spec.DesiredGeneration,
+		SupportedContractVersion: contract.CurrentContractVersion,
+		AppliedGeneration:        applied,
+		CurrentPhase:             PhaseApply,
+		CurrentStep:              step,
+		CurrentBackendHost:       spec.ExpectedBackendHost,
+		CurrentBackendState:      BackendStateApplying,
+		CurrentUpdatedAt:         &now,
+		PausedAt:                 pausedAt,
 	})
 }
 
@@ -546,13 +547,14 @@ func (a *Applier) collectHostStats(ctx context.Context) ([]contract.HostConnStat
 
 func ackIdle(spec contract.DesiredConfig, applied int64, lastSuccess *time.Time, lastErr string, now time.Time) contract.AgentAck {
 	return contract.AgentAck{
-		DesiredGeneration:   spec.DesiredGeneration,
-		AppliedGeneration:   applied,
-		CurrentPhase:        PhaseIdle,
-		CurrentBackendHost:  spec.ExpectedBackendHost,
-		CurrentBackendState: BackendStateReloaded,
-		CurrentUpdatedAt:    &now,
-		LastSuccessAt:       lastSuccess,
-		LastError:           lastErr,
+		DesiredGeneration:        spec.DesiredGeneration,
+		SupportedContractVersion: contract.CurrentContractVersion,
+		AppliedGeneration:        applied,
+		CurrentPhase:             PhaseIdle,
+		CurrentBackendHost:       spec.ExpectedBackendHost,
+		CurrentBackendState:      BackendStateReloaded,
+		CurrentUpdatedAt:         &now,
+		LastSuccessAt:            lastSuccess,
+		LastError:                lastErr,
 	}
 }

@@ -103,6 +103,7 @@ func buildDesiredConfigMap(
 	ini := render.FixedWriterINI(owner.Spec, backend, manager)
 
 	desired := contract.DesiredConfig{
+		ContractVersion:         contract.CurrentContractVersion,
 		ApplyMode:               slot.ApplyMode,
 		TimeoutSeconds:          slot.TimeoutSeconds,
 		PoolMode:                poolMode(owner.Spec),

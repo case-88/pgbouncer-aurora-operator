@@ -15,6 +15,16 @@ const (
 	AppUserlistSecretKey            = "userlist.txt"
 )
 
+// Contract version of the operator<->agent wire. It increments by one whenever
+// the DesiredConfig/AgentAck shape, an enum's meaning, or the generation/HOLD
+// semantics change. The operator stamps CurrentContractVersion on every desired
+// config; the agent reports the highest version it understands in its ack. A
+// missing version on the wire is read as version 1 (the v0.3 baseline).
+const (
+	ContractVersionV1      = 1
+	CurrentContractVersion = ContractVersionV1
+)
+
 // ApplyMode tells the agent which PgBouncer control flow it should run for the
 // current desired generation.
 type ApplyMode string
@@ -72,6 +82,7 @@ const (
 // that never kill.
 type DesiredConfig struct {
 	DesiredGeneration       int64      `json:"desiredGeneration" yaml:"desiredGeneration"`
+	ContractVersion         int        `json:"contractVersion,omitempty" yaml:"contractVersion,omitempty"`
 	ApplyMode               ApplyMode  `json:"applyMode" yaml:"applyMode"`
 	TimeoutSeconds          int        `json:"timeoutSeconds" yaml:"timeoutSeconds"`
 	PoolMode                PoolMode   `json:"poolMode" yaml:"poolMode"`
@@ -119,6 +130,9 @@ func ParseDesiredConfig(data []byte) (DesiredConfig, error) {
 	if err := yaml.Unmarshal(data, &desired); err != nil {
 		return DesiredConfig{}, fmt.Errorf("parse desired config: %w", err)
 	}
+	if desired.ContractVersion == 0 {
+		desired.ContractVersion = ContractVersionV1
+	}
 	if err := desired.Validate(); err != nil {
 		return DesiredConfig{}, err
 	}
@@ -128,6 +142,9 @@ func ParseDesiredConfig(data []byte) (DesiredConfig, error) {
 // EncodeDesiredConfig writes the desired file back in a stable YAML form so
 // tests and future writers can share the same contract package.
 func EncodeDesiredConfig(desired DesiredConfig) ([]byte, error) {
+	if desired.ContractVersion == 0 {
+		desired.ContractVersion = CurrentContractVersion
+	}
 	if err := desired.Validate(); err != nil {
 		return nil, err
 	}
@@ -145,6 +162,9 @@ func (d DesiredConfig) Validate() error {
 	var problems []string
 	if d.DesiredGeneration <= 0 {
 		problems = append(problems, "desiredGeneration must be greater than 0")
+	}
+	if d.ContractVersion < 1 {
+		problems = append(problems, "contractVersion must be at least 1")
 	}
 	if !allowedApplyModes[d.ApplyMode] {
 		problems = append(problems, fmt.Sprintf("applyMode must be one of %s", joinSortedKeys(allowedApplyModes)))
@@ -179,6 +199,25 @@ var allowedApplyModes = map[ApplyMode]bool{
 	ApplyModePauseKillReloadResume: true,
 	ApplyModePauseKillReloadHold:   true,
 	ApplyModeResume:                true,
+}
+
+// applyModeIntroducedAt records the contract version each apply mode first
+// appeared in. The operator uses ApplyModeSupportedAt to avoid emitting a mode
+// an older agent cannot understand. New modes are added here with the version
+// that introduces them; the set only ever grows.
+var applyModeIntroducedAt = map[ApplyMode]int{
+	ApplyModeReload:                ContractVersionV1,
+	ApplyModePauseReloadResume:     ContractVersionV1,
+	ApplyModePauseKillReloadResume: ContractVersionV1,
+	ApplyModePauseKillReloadHold:   ContractVersionV1,
+	ApplyModeResume:                ContractVersionV1,
+}
+
+// ApplyModeSupportedAt reports whether an agent speaking contract version
+// `version` understands apply mode `mode`.
+func ApplyModeSupportedAt(version int, mode ApplyMode) bool {
+	introduced, ok := applyModeIntroducedAt[mode]
+	return ok && introduced <= version
 }
 
 var allowedPoolModes = map[PoolMode]bool{

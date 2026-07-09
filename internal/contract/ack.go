@@ -33,16 +33,17 @@ type BackendState string
 // escalation ladder: a stale CurrentUpdatedAt means the agent stopped making
 // progress, and PausedAt bounds how long clients have been held behind PAUSE.
 type AgentAck struct {
-	DesiredGeneration   int64        `json:"desiredGeneration" yaml:"desiredGeneration"`
-	AppliedGeneration   int64        `json:"appliedGeneration,omitempty" yaml:"appliedGeneration,omitempty"`
-	CurrentPhase        AgentPhase   `json:"currentPhase,omitempty" yaml:"currentPhase,omitempty"`
-	CurrentStep         AgentStep    `json:"currentStep,omitempty" yaml:"currentStep,omitempty"`
-	CurrentBackendHost  string       `json:"currentBackendHost,omitempty" yaml:"currentBackendHost,omitempty"`
-	CurrentBackendState BackendState `json:"currentBackendState,omitempty" yaml:"currentBackendState,omitempty"`
-	CurrentUpdatedAt    *time.Time   `json:"currentUpdatedAt,omitempty" yaml:"currentUpdatedAt,omitempty"`
-	PausedAt            *time.Time   `json:"pausedAt,omitempty" yaml:"pausedAt,omitempty"`
-	LastSuccessAt       *time.Time   `json:"lastSuccessAt,omitempty" yaml:"lastSuccessAt,omitempty"`
-	LastError           string       `json:"lastError,omitempty" yaml:"lastError,omitempty"`
+	DesiredGeneration        int64        `json:"desiredGeneration" yaml:"desiredGeneration"`
+	SupportedContractVersion int          `json:"supportedContractVersion,omitempty" yaml:"supportedContractVersion,omitempty"`
+	AppliedGeneration        int64        `json:"appliedGeneration,omitempty" yaml:"appliedGeneration,omitempty"`
+	CurrentPhase             AgentPhase   `json:"currentPhase,omitempty" yaml:"currentPhase,omitempty"`
+	CurrentStep              AgentStep    `json:"currentStep,omitempty" yaml:"currentStep,omitempty"`
+	CurrentBackendHost       string       `json:"currentBackendHost,omitempty" yaml:"currentBackendHost,omitempty"`
+	CurrentBackendState      BackendState `json:"currentBackendState,omitempty" yaml:"currentBackendState,omitempty"`
+	CurrentUpdatedAt         *time.Time   `json:"currentUpdatedAt,omitempty" yaml:"currentUpdatedAt,omitempty"`
+	PausedAt                 *time.Time   `json:"pausedAt,omitempty" yaml:"pausedAt,omitempty"`
+	LastSuccessAt            *time.Time   `json:"lastSuccessAt,omitempty" yaml:"lastSuccessAt,omitempty"`
+	LastError                string       `json:"lastError,omitempty" yaml:"lastError,omitempty"`
 	// HostConnections is the agent's periodic SHOW DATABASES roll-up, one entry
 	// per distinct backend host, summed across that host's [databases] entries.
 	// It lets the operator surface live connection load per backend without
@@ -67,6 +68,9 @@ func ParseAgentAck(data []byte) (AgentAck, error) {
 	if err := yaml.Unmarshal(data, &ack); err != nil {
 		return AgentAck{}, fmt.Errorf("parse agent ack: %w", err)
 	}
+	if ack.SupportedContractVersion == 0 {
+		ack.SupportedContractVersion = ContractVersionV1
+	}
 	if err := ack.Validate(); err != nil {
 		return AgentAck{}, err
 	}
@@ -76,6 +80,9 @@ func ParseAgentAck(data []byte) (AgentAck, error) {
 // EncodeAgentAck gives tests and future writers a single place to serialize the
 // status contract.
 func EncodeAgentAck(ack AgentAck) ([]byte, error) {
+	if ack.SupportedContractVersion == 0 {
+		ack.SupportedContractVersion = CurrentContractVersion
+	}
 	if err := ack.Validate(); err != nil {
 		return nil, err
 	}
@@ -95,6 +102,9 @@ func (a AgentAck) Validate() error {
 	}
 	if a.AppliedGeneration < 0 {
 		problems = append(problems, "appliedGeneration must not be negative")
+	}
+	if a.SupportedContractVersion < 1 {
+		problems = append(problems, "supportedContractVersion must be at least 1")
 	}
 	if a.AppliedGeneration > a.DesiredGeneration {
 		problems = append(problems, "appliedGeneration must not exceed desiredGeneration")
