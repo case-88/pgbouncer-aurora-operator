@@ -94,7 +94,8 @@ func InternalControlSecretName(owner *v1alpha1.PgBouncerAurora) string {
 // PAUSE/RELOAD path, never through a rollout.
 func FixedWriterDeployment(owner *v1alpha1.PgBouncerAurora, agentImage string) *appsv1.Deployment {
 	listenPort := ListenPort(owner.Spec)
-	labels := mergeMap(owner.Spec.PgBouncer.Labels, baseLabels(owner.Name, FixedWriterInstanceName))
+	wl := domain.EffectiveWorkload(owner.Spec.PgBouncer, FixedWriterInstanceName, true)
+	labels := mergeMap(wl.Labels, baseLabels(owner.Name, FixedWriterInstanceName))
 	delete(labels, LabelDbiResourceID)
 	deploymentLabels := cloneMap(labels)
 	// The fixed writer's membership is effectively static: always the writer,
@@ -102,8 +103,8 @@ func FixedWriterDeployment(owner *v1alpha1.PgBouncerAurora, agentImage string) *
 	ApplyRoleTemplateLabels(deploymentLabels, labels, v1alpha1.RoleWriter, TrafficTrueValue)
 
 	replicas := int32(1)
-	if owner.Spec.PgBouncer.Replicas != nil && *owner.Spec.PgBouncer.Replicas > 0 {
-		replicas = *owner.Spec.PgBouncer.Replicas
+	if wl.Replicas != nil && *wl.Replicas > 0 {
+		replicas = *wl.Replicas
 	}
 
 	spec := podSpec(owner, FixedWriterInstanceName, listenPort)
@@ -121,7 +122,7 @@ func FixedWriterDeployment(owner *v1alpha1.PgBouncerAurora, agentImage string) *
 			Name:        FixedWriterName(owner),
 			Namespace:   owner.Namespace,
 			Labels:      deploymentLabels,
-			Annotations: mergeMap(owner.Spec.PgBouncer.Annotations, map[string]string{AnnotationClusterName: owner.Name}),
+			Annotations: mergeMap(wl.Annotations, map[string]string{AnnotationClusterName: owner.Name}),
 		},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: &replicas,
@@ -130,7 +131,7 @@ func FixedWriterDeployment(owner *v1alpha1.PgBouncerAurora, agentImage string) *
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels:      labels,
-					Annotations: cloneMap(owner.Spec.PgBouncer.Annotations),
+					Annotations: cloneMap(wl.Annotations),
 				},
 				Spec: spec,
 			},

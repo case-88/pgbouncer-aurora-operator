@@ -125,18 +125,34 @@ spec:
       users: {}
       peers: {}
 
-    # Writer-only override, deep-merged over config for the fixed <cr>-writer.
+    # Writer-only override for the fixed <cr>-writer. config deep-merges over the
+    # common config; the deployment options (replicas/resources/affinity/
+    # nodeSelector/tolerations/...) override the common ones per field (maps
+    # merge by key, slices replace when set, everything else replaces when set).
     # The writer is a single deployment, so it has no per-instance overrides.
     writer:
+      # Deployment-option overrides for the writer only.
+      replicas: 2
+      resources:
+        requests:
+          cpu: "500m"
+          memory: 512Mi
       config:
         pgbouncer:
           # Writers usually want a smaller, tightly-bounded server pool.
           default_pool_size: "200"
 
-    # Reader override. config is deep-merged over the common config for every
-    # reader. instanceOverrides tune (or disable) individual readers by
-    # server_id from aurora_replica_status().
+    # Reader override applied to every reader: config deep-merges over common,
+    # and the deployment options override common per field. instanceOverrides
+    # then tune (or disable) individual readers by server_id.
     reader:
+      # Deployment-option overrides for every reader.
+      nodeSelector:
+        workload: reader
+      resources:
+        requests:
+          cpu: "250m"
+          memory: 256Mi
       config:
         pgbouncer:
           default_pool_size: "300"
@@ -151,6 +167,11 @@ spec:
       instanceOverrides:
         - name: example-pg-instance-1
           replicas: 2
+          # Per-reader deployment options override common + reader per field.
+          resources:
+            requests:
+              cpu: "1"
+              memory: 1Gi
           config:
             pgbouncer:
               default_pool_size: "100"

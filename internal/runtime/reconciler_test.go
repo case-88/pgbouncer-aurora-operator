@@ -4209,8 +4209,8 @@ func sampleResource() *v1alpha1.PgBouncerAurora {
 			Discovery: v1alpha1.DiscoverySpec{Port: 5432},
 			Monitor:   v1alpha1.MonitorSpec{FailureThreshold: 1, RecoveryThreshold: 1},
 			PgBouncer: v1alpha1.PgBouncerSpec{
-				Image:    "db/pgbouncer:1.25.2",
-				Replicas: &replicas,
+				Image:                 "db/pgbouncer:1.25.2",
+				PgBouncerWorkloadSpec: v1alpha1.PgBouncerWorkloadSpec{Replicas: &replicas},
 				Config: v1alpha1.PgBouncerConfigSpec{
 					PgBouncer: map[string]string{"listen_port": "6432", "pool_mode": "transaction"},
 					Databases: map[string]map[string]string{"*": {"user": "svc"}},

@@ -557,3 +557,39 @@ func volumeMountByName(mounts []corev1.VolumeMount, name string) (corev1.VolumeM
 	}
 	return corev1.VolumeMount{}, false
 }
+
+func TestWorkloadOverridesLayerAcrossWriterReaderInstance(t *testing.T) {
+	owner := &v1alpha1.PgBouncerAurora{}
+	owner.Name = "sample"
+	owner.Spec.PgBouncer.NodeSelector = map[string]string{"pool": "common"}
+	writerReplicas := int32(3)
+	owner.Spec.PgBouncer.Writer.Replicas = &writerReplicas
+	owner.Spec.PgBouncer.Reader.NodeSelector = map[string]string{"role": "reader"}
+	owner.Spec.PgBouncer.Reader.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{
+		Name:                  "db-2",
+		PgBouncerWorkloadSpec: v1alpha1.PgBouncerWorkloadSpec{NodeSelector: map[string]string{"instance": "db-2"}},
+	}}
+
+	// Writer takes its replicas override but inherits the common nodeSelector.
+	wd := FixedWriterDeployment(owner, "agent:img")
+	if wd.Spec.Replicas == nil || *wd.Spec.Replicas != 3 {
+		t.Fatalf("writer.replicas override should apply: %#v", wd.Spec.Replicas)
+	}
+	if wd.Spec.Template.Spec.NodeSelector["pool"] != "common" {
+		t.Fatalf("writer should inherit common nodeSelector: %v", wd.Spec.Template.Spec.NodeSelector)
+	}
+
+	// A plain reader merges common + reader nodeSelector.
+	rd := InstanceDeployment(InstanceRenderInput{Owner: owner, Instance: domain.InstancePlan{
+		InstanceObservation: domain.InstanceObservation{Name: "db-1", Role: domain.RoleReader}, Replicas: 1}})
+	if ns := rd.Spec.Template.Spec.NodeSelector; ns["pool"] != "common" || ns["role"] != "reader" {
+		t.Fatalf("reader nodeSelector should merge common+reader: %v", ns)
+	}
+
+	// The overridden reader merges all three layers, most-specific last.
+	rd2 := InstanceDeployment(InstanceRenderInput{Owner: owner, Instance: domain.InstancePlan{
+		InstanceObservation: domain.InstanceObservation{Name: "db-2", Role: domain.RoleReader}, Replicas: 1}})
+	if ns := rd2.Spec.Template.Spec.NodeSelector; ns["pool"] != "common" || ns["role"] != "reader" || ns["instance"] != "db-2" {
+		t.Fatalf("db-2 nodeSelector should merge common+reader+instance: %v", ns)
+	}
+}

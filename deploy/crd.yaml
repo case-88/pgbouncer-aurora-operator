@@ -211,6 +211,84 @@ spec:
                                 type: object
                                 additionalProperties:
                                   type: string
+                        replicas:
+                          type: integer
+                          format: int32
+                          minimum: 1
+                        terminationGracePeriodSeconds:
+                          type: integer
+                          format: int64
+                          minimum: 0
+                        labels:
+                          type: object
+                          additionalProperties:
+                            type: string
+                        annotations:
+                          type: object
+                          additionalProperties:
+                            type: string
+                        resources:
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                        serviceAccountName:
+                          type: string
+                        nodeSelector:
+                          type: object
+                          additionalProperties:
+                            type: string
+                        affinity:
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                        tolerations:
+                          type: array
+                          items:
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
+                        priorityClassName:
+                          type: string
+                        runtimeClassName:
+                          type: string
+                        podSecurityContext:
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                        containerSecurityContext:
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                        livenessProbe:
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                        readinessProbe:
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                        sidecars:
+                          type: array
+                          items:
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
+                        volumes:
+                          type: array
+                          items:
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
+                        volumeMounts:
+                          type: array
+                          items:
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
+                        imagePullSecrets:
+                          type: array
+                          items:
+                            type: object
+                            required:
+                              - name
+                            properties:
+                              name:
+                                type: string
+                        topologySpreadConstraints:
+                          type: array
+                          items:
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
                     reader:
                       type: object
                       properties:
@@ -239,6 +317,84 @@ spec:
                                 type: object
                                 additionalProperties:
                                   type: string
+                        replicas:
+                          type: integer
+                          format: int32
+                          minimum: 1
+                        terminationGracePeriodSeconds:
+                          type: integer
+                          format: int64
+                          minimum: 0
+                        labels:
+                          type: object
+                          additionalProperties:
+                            type: string
+                        annotations:
+                          type: object
+                          additionalProperties:
+                            type: string
+                        resources:
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                        serviceAccountName:
+                          type: string
+                        nodeSelector:
+                          type: object
+                          additionalProperties:
+                            type: string
+                        affinity:
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                        tolerations:
+                          type: array
+                          items:
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
+                        priorityClassName:
+                          type: string
+                        runtimeClassName:
+                          type: string
+                        podSecurityContext:
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                        containerSecurityContext:
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                        livenessProbe:
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                        readinessProbe:
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                        sidecars:
+                          type: array
+                          items:
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
+                        volumes:
+                          type: array
+                          items:
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
+                        volumeMounts:
+                          type: array
+                          items:
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
+                        imagePullSecrets:
+                          type: array
+                          items:
+                            type: object
+                            required:
+                              - name
+                            properties:
+                              name:
+                                type: string
+                        topologySpreadConstraints:
+                          type: array
+                          items:
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
                         instanceOverrides:
                           type: array
                           items:
@@ -252,10 +408,6 @@ spec:
                               enabled:
                                 type: boolean
                                 default: true
-                              replicas:
-                                type: integer
-                                format: int32
-                                minimum: 1
                               config:
                                 type: object
                                 properties:
@@ -281,6 +433,84 @@ spec:
                                       type: object
                                       additionalProperties:
                                         type: string
+                              replicas:
+                                type: integer
+                                format: int32
+                                minimum: 1
+                              terminationGracePeriodSeconds:
+                                type: integer
+                                format: int64
+                                minimum: 0
+                              labels:
+                                type: object
+                                additionalProperties:
+                                  type: string
+                              annotations:
+                                type: object
+                                additionalProperties:
+                                  type: string
+                              resources:
+                                type: object
+                                x-kubernetes-preserve-unknown-fields: true
+                              serviceAccountName:
+                                type: string
+                              nodeSelector:
+                                type: object
+                                additionalProperties:
+                                  type: string
+                              affinity:
+                                type: object
+                                x-kubernetes-preserve-unknown-fields: true
+                              tolerations:
+                                type: array
+                                items:
+                                  type: object
+                                  x-kubernetes-preserve-unknown-fields: true
+                              priorityClassName:
+                                type: string
+                              runtimeClassName:
+                                type: string
+                              podSecurityContext:
+                                type: object
+                                x-kubernetes-preserve-unknown-fields: true
+                              containerSecurityContext:
+                                type: object
+                                x-kubernetes-preserve-unknown-fields: true
+                              livenessProbe:
+                                type: object
+                                x-kubernetes-preserve-unknown-fields: true
+                              readinessProbe:
+                                type: object
+                                x-kubernetes-preserve-unknown-fields: true
+                              sidecars:
+                                type: array
+                                items:
+                                  type: object
+                                  x-kubernetes-preserve-unknown-fields: true
+                              volumes:
+                                type: array
+                                items:
+                                  type: object
+                                  x-kubernetes-preserve-unknown-fields: true
+                              volumeMounts:
+                                type: array
+                                items:
+                                  type: object
+                                  x-kubernetes-preserve-unknown-fields: true
+                              imagePullSecrets:
+                                type: array
+                                items:
+                                  type: object
+                                  required:
+                                    - name
+                                  properties:
+                                    name:
+                                      type: string
+                              topologySpreadConstraints:
+                                type: array
+                                items:
+                                  type: object
+                                  x-kubernetes-preserve-unknown-fields: true
                     authFileSecretRef:
                       type: object
                       required:

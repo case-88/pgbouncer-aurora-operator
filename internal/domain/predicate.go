@@ -3,6 +3,7 @@ package domain
 import (
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
@@ -151,20 +152,113 @@ func InstanceDisabled(spec v1alpha1.PgBouncerSpec, instanceName string) bool {
 	return false
 }
 
-// DesiredReplicas resolves the desired PgBouncer replica count for an
-// instance: per-reader override first, then spec.pgbouncer.replicas,
+// DesiredReplicas resolves the desired PgBouncer replica count for a reader
+// instance from the effective (common -> reader -> per-reader) workload,
 // defaulting to 1.
 func DesiredReplicas(spec v1alpha1.PgBouncerSpec, instanceName string) int32 {
-	replicas := int32(1)
-	if spec.Replicas != nil && *spec.Replicas > 0 {
-		replicas = *spec.Replicas
+	if r := EffectiveWorkload(spec, instanceName, false).Replicas; r != nil && *r > 0 {
+		return *r
 	}
+	return 1
+}
+
+// EffectiveWorkload resolves the Deployment/Pod configuration for one instance
+// by layering, most-specific-wins, the role and per-reader overrides over the
+// common base: the writer takes spec.pgbouncer + spec.pgbouncer.writer; every
+// reader takes spec.pgbouncer + spec.pgbouncer.reader + its matching
+// reader.instanceOverrides entry. A set field overrides the base (maps merge by
+// key, slices replace when non-empty, everything else replaces when set).
+func EffectiveWorkload(spec v1alpha1.PgBouncerSpec, instanceName string, writer bool) v1alpha1.PgBouncerWorkloadSpec {
+	out := spec.PgBouncerWorkloadSpec
+	if writer {
+		return mergeWorkload(out, spec.Writer.PgBouncerWorkloadSpec)
+	}
+	out = mergeWorkload(out, spec.Reader.PgBouncerWorkloadSpec)
 	for _, override := range spec.Reader.InstanceOverrides {
-		if override.Name == instanceName && override.Replicas > 0 {
-			return override.Replicas
+		if override.Name == instanceName {
+			out = mergeWorkload(out, override.PgBouncerWorkloadSpec)
 		}
 	}
-	return replicas
+	return out
+}
+
+func mergeWorkload(base, override v1alpha1.PgBouncerWorkloadSpec) v1alpha1.PgBouncerWorkloadSpec {
+	out := base
+	if override.Replicas != nil {
+		out.Replicas = override.Replicas
+	}
+	if override.TerminationGracePeriodSeconds != nil {
+		out.TerminationGracePeriodSeconds = override.TerminationGracePeriodSeconds
+	}
+	if resourcesSet(override.Resources) {
+		out.Resources = override.Resources
+	}
+	out.Labels = mergeStringMap(out.Labels, override.Labels)
+	out.Annotations = mergeStringMap(out.Annotations, override.Annotations)
+	out.NodeSelector = mergeStringMap(out.NodeSelector, override.NodeSelector)
+	if override.ServiceAccountName != "" {
+		out.ServiceAccountName = override.ServiceAccountName
+	}
+	if override.Affinity != nil {
+		out.Affinity = override.Affinity
+	}
+	if len(override.Tolerations) > 0 {
+		out.Tolerations = override.Tolerations
+	}
+	if override.PriorityClassName != "" {
+		out.PriorityClassName = override.PriorityClassName
+	}
+	if override.RuntimeClassName != "" {
+		out.RuntimeClassName = override.RuntimeClassName
+	}
+	if override.PodSecurityContext != nil {
+		out.PodSecurityContext = override.PodSecurityContext
+	}
+	if override.ContainerSecurityContext != nil {
+		out.ContainerSecurityContext = override.ContainerSecurityContext
+	}
+	if override.LivenessProbe != nil {
+		out.LivenessProbe = override.LivenessProbe
+	}
+	if override.ReadinessProbe != nil {
+		out.ReadinessProbe = override.ReadinessProbe
+	}
+	if len(override.Sidecars) > 0 {
+		out.Sidecars = override.Sidecars
+	}
+	if len(override.Volumes) > 0 {
+		out.Volumes = override.Volumes
+	}
+	if len(override.VolumeMounts) > 0 {
+		out.VolumeMounts = override.VolumeMounts
+	}
+	if len(override.ImagePullSecrets) > 0 {
+		out.ImagePullSecrets = override.ImagePullSecrets
+	}
+	if len(override.TopologySpreadConstraints) > 0 {
+		out.TopologySpreadConstraints = override.TopologySpreadConstraints
+	}
+	return out
+}
+
+func resourcesSet(r corev1.ResourceRequirements) bool {
+	return len(r.Requests) > 0 || len(r.Limits) > 0 || len(r.Claims) > 0
+}
+
+// mergeStringMap returns base with override's keys applied on top; a nil result
+// stays nil so callers treat "no map" and "empty map" alike.
+func mergeStringMap(base, override map[string]string) map[string]string {
+	if len(override) == 0 {
+		return base
+	}
+	out := make(map[string]string, len(base)+len(override))
+	for key, value := range base {
+		out[key] = value
+	}
+	for key, value := range override {
+		out[key] = value
+	}
+	return out
 }
 
 // DiscoveredInstanceSet builds a name set of the discovered instances.

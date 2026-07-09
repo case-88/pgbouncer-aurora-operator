@@ -156,7 +156,7 @@ func TestPlanReplicaOverride(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.RecoveryThreshold = 1
 	resource.Spec.PgBouncer.Replicas = &defaultReplicas
-	resource.Spec.PgBouncer.Reader.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{Name: "db-2", Replicas: 3}}
+	resource.Spec.PgBouncer.Reader.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{Name: "db-2", PgBouncerWorkloadSpec: v1alpha1.PgBouncerWorkloadSpec{Replicas: int32Ptr(3)}}}
 
 	out := Plan(Input{
 		Resource:         resource,
@@ -179,7 +179,7 @@ func TestPlanDisabledInstanceOverrideExcludesMembership(t *testing.T) {
 	disabled := false
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.RecoveryThreshold = 1
-	resource.Spec.PgBouncer.Reader.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{Name: "db-2", Enabled: &disabled, Replicas: 3}}
+	resource.Spec.PgBouncer.Reader.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{Name: "db-2", Enabled: &disabled, PgBouncerWorkloadSpec: v1alpha1.PgBouncerWorkloadSpec{Replicas: int32Ptr(3)}}}
 
 	out := Plan(Input{
 		Resource:         resource,
@@ -1708,3 +1708,5 @@ func instancePlanByName(instances []domain.InstancePlan, name string) *domain.In
 	}
 	return nil
 }
+
+func int32Ptr(v int32) *int32 { return &v }

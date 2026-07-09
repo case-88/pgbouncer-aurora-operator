@@ -84,38 +84,53 @@ type MonitorSpec struct {
 
 type PgBouncerSpec struct {
 	// +kubebuilder:validation:MinLength=1
-	Image    string `json:"image,omitempty"`
+	Image string `json:"image,omitempty"`
+	// Config is the writer/reader common PgBouncer config base.
+	Config PgBouncerConfigSpec `json:"config,omitempty"`
+	// Writer overrides the common config and deployment options for the fixed
+	// writer (<cr>-writer).
+	Writer WriterOverrideSpec `json:"writer,omitempty"`
+	// Reader overrides the common config and deployment options for reader
+	// instances, and carries the optional per-reader instanceOverrides.
+	Reader ReaderOverrideSpec `json:"reader,omitempty"`
+	// +kubebuilder:validation:Required
+	AuthFileSecretRef corev1.LocalObjectReference `json:"authFileSecretRef,omitempty"`
+	// PgBouncerWorkloadSpec is the common Deployment/Pod configuration. Each of
+	// writer/reader/reader.instanceOverrides carries the same fields and
+	// overrides these per field.
+	PgBouncerWorkloadSpec `json:",inline"`
+}
+
+// PgBouncerWorkloadSpec is the per-Deployment configuration applied to every
+// PgBouncer Pod. It is the common base on spec.pgbouncer and appears again on
+// writer/reader/reader.instanceOverrides, where a set field overrides the
+// common value: maps (labels/annotations/nodeSelector) merge by key, slices
+// (tolerations/sidecars/volumes/...) replace when non-empty, and everything
+// else replaces when set (non-nil pointer / non-zero value).
+type PgBouncerWorkloadSpec struct {
+	// +kubebuilder:validation:Minimum=1
 	Replicas *int32 `json:"replicas,omitempty"`
 	// +kubebuilder:default=30
 	// +kubebuilder:validation:Minimum=0
-	TerminationGracePeriodSeconds *int64 `json:"terminationGracePeriodSeconds,omitempty"`
-	// Config is the writer/reader common PgBouncer config base.
-	Config PgBouncerConfigSpec `json:"config,omitempty"`
-	// Writer overrides the common config for the fixed writer (<cr>-writer).
-	Writer WriterOverrideSpec `json:"writer,omitempty"`
-	// Reader overrides the common config for reader instances, and carries the
-	// optional per-reader instanceOverrides (config/replicas/enabled).
-	Reader ReaderOverrideSpec `json:"reader,omitempty"`
-	// +kubebuilder:validation:Required
-	AuthFileSecretRef         corev1.LocalObjectReference       `json:"authFileSecretRef,omitempty"`
-	Labels                    map[string]string                 `json:"labels,omitempty"`
-	Annotations               map[string]string                 `json:"annotations,omitempty"`
-	Resources                 corev1.ResourceRequirements       `json:"resources,omitempty"`
-	ServiceAccountName        string                            `json:"serviceAccountName,omitempty"`
-	NodeSelector              map[string]string                 `json:"nodeSelector,omitempty"`
-	Affinity                  *corev1.Affinity                  `json:"affinity,omitempty"`
-	Tolerations               []corev1.Toleration               `json:"tolerations,omitempty"`
-	PriorityClassName         string                            `json:"priorityClassName,omitempty"`
-	RuntimeClassName          string                            `json:"runtimeClassName,omitempty"`
-	PodSecurityContext        *corev1.PodSecurityContext        `json:"podSecurityContext,omitempty"`
-	ContainerSecurityContext  *corev1.SecurityContext           `json:"containerSecurityContext,omitempty"`
-	LivenessProbe             *corev1.Probe                     `json:"livenessProbe,omitempty"`
-	ReadinessProbe            *corev1.Probe                     `json:"readinessProbe,omitempty"`
-	Sidecars                  []corev1.Container                `json:"sidecars,omitempty"`
-	Volumes                   []corev1.Volume                   `json:"volumes,omitempty"`
-	VolumeMounts              []corev1.VolumeMount              `json:"volumeMounts,omitempty"`
-	ImagePullSecrets          []corev1.LocalObjectReference     `json:"imagePullSecrets,omitempty"`
-	TopologySpreadConstraints []corev1.TopologySpreadConstraint `json:"topologySpreadConstraints,omitempty"`
+	TerminationGracePeriodSeconds *int64                            `json:"terminationGracePeriodSeconds,omitempty"`
+	Labels                        map[string]string                 `json:"labels,omitempty"`
+	Annotations                   map[string]string                 `json:"annotations,omitempty"`
+	Resources                     corev1.ResourceRequirements       `json:"resources,omitempty"`
+	ServiceAccountName            string                            `json:"serviceAccountName,omitempty"`
+	NodeSelector                  map[string]string                 `json:"nodeSelector,omitempty"`
+	Affinity                      *corev1.Affinity                  `json:"affinity,omitempty"`
+	Tolerations                   []corev1.Toleration               `json:"tolerations,omitempty"`
+	PriorityClassName             string                            `json:"priorityClassName,omitempty"`
+	RuntimeClassName              string                            `json:"runtimeClassName,omitempty"`
+	PodSecurityContext            *corev1.PodSecurityContext        `json:"podSecurityContext,omitempty"`
+	ContainerSecurityContext      *corev1.SecurityContext           `json:"containerSecurityContext,omitempty"`
+	LivenessProbe                 *corev1.Probe                     `json:"livenessProbe,omitempty"`
+	ReadinessProbe                *corev1.Probe                     `json:"readinessProbe,omitempty"`
+	Sidecars                      []corev1.Container                `json:"sidecars,omitempty"`
+	Volumes                       []corev1.Volume                   `json:"volumes,omitempty"`
+	VolumeMounts                  []corev1.VolumeMount              `json:"volumeMounts,omitempty"`
+	ImagePullSecrets              []corev1.LocalObjectReference     `json:"imagePullSecrets,omitempty"`
+	TopologySpreadConstraints     []corev1.TopologySpreadConstraint `json:"topologySpreadConstraints,omitempty"`
 }
 
 type PgBouncerConfigSpec struct {
@@ -125,27 +140,30 @@ type PgBouncerConfigSpec struct {
 	Peers     map[string]map[string]string `json:"peers,omitempty"`
 }
 
-// WriterOverrideSpec overrides the common PgBouncer config for the fixed
-// writer. The writer is a single <cr>-writer deployment, so it has no
+// WriterOverrideSpec overrides the common config and deployment options for the
+// fixed writer. The writer is a single <cr>-writer deployment, so it has no
 // per-instance overrides.
 type WriterOverrideSpec struct {
-	Config PgBouncerConfigSpec `json:"config,omitempty"`
+	Config                PgBouncerConfigSpec `json:"config,omitempty"`
+	PgBouncerWorkloadSpec `json:",inline"`
 }
 
-// ReaderOverrideSpec overrides the common PgBouncer config for reader
-// instances. Config applies to every reader; InstanceOverrides tune (or
-// disable) individual readers by server_id from aurora_replica_status().
+// ReaderOverrideSpec overrides the common config and deployment options for
+// reader instances. Config/workload apply to every reader; InstanceOverrides
+// tune (or disable) individual readers by server_id from
+// aurora_replica_status().
 type ReaderOverrideSpec struct {
-	Config            PgBouncerConfigSpec    `json:"config,omitempty"`
-	InstanceOverrides []InstanceOverrideSpec `json:"instanceOverrides,omitempty"`
+	Config                PgBouncerConfigSpec    `json:"config,omitempty"`
+	InstanceOverrides     []InstanceOverrideSpec `json:"instanceOverrides,omitempty"`
+	PgBouncerWorkloadSpec `json:",inline"`
 }
 
 type InstanceOverrideSpec struct {
 	// +kubebuilder:validation:MinLength=1
-	Name     string              `json:"name,omitempty"`
-	Enabled  *bool               `json:"enabled,omitempty"`
-	Replicas int32               `json:"replicas,omitempty"`
-	Config   PgBouncerConfigSpec `json:"config,omitempty"`
+	Name                  string              `json:"name,omitempty"`
+	Enabled               *bool               `json:"enabled,omitempty"`
+	Config                PgBouncerConfigSpec `json:"config,omitempty"`
+	PgBouncerWorkloadSpec `json:",inline"`
 }
 
 type ServicesSpec struct {
@@ -354,81 +372,92 @@ func (in *PgBouncerAuroraList) DeepCopy() *PgBouncerAuroraList {
 
 func deepCopySpec(in PgBouncerAuroraSpec) PgBouncerAuroraSpec {
 	out := in
-	if in.PgBouncer.Replicas != nil {
-		out.PgBouncer.Replicas = new(int32)
-		*out.PgBouncer.Replicas = *in.PgBouncer.Replicas
-	}
-	out.PgBouncer.TerminationGracePeriodSeconds = cloneInt64Ptr(in.PgBouncer.TerminationGracePeriodSeconds)
 	out.PgBouncer.Config = deepCopyPgBouncerConfigSpec(in.PgBouncer.Config)
+	out.PgBouncer.PgBouncerWorkloadSpec = deepCopyWorkload(in.PgBouncer.PgBouncerWorkloadSpec)
 	out.PgBouncer.Writer.Config = deepCopyPgBouncerConfigSpec(in.PgBouncer.Writer.Config)
+	out.PgBouncer.Writer.PgBouncerWorkloadSpec = deepCopyWorkload(in.PgBouncer.Writer.PgBouncerWorkloadSpec)
 	out.PgBouncer.Reader.Config = deepCopyPgBouncerConfigSpec(in.PgBouncer.Reader.Config)
+	out.PgBouncer.Reader.PgBouncerWorkloadSpec = deepCopyWorkload(in.PgBouncer.Reader.PgBouncerWorkloadSpec)
 	if in.PgBouncer.Reader.InstanceOverrides != nil {
 		out.PgBouncer.Reader.InstanceOverrides = make([]InstanceOverrideSpec, len(in.PgBouncer.Reader.InstanceOverrides))
 		for i := range in.PgBouncer.Reader.InstanceOverrides {
-			out.PgBouncer.Reader.InstanceOverrides[i] = in.PgBouncer.Reader.InstanceOverrides[i]
-			if in.PgBouncer.Reader.InstanceOverrides[i].Enabled != nil {
-				out.PgBouncer.Reader.InstanceOverrides[i].Enabled = new(bool)
-				*out.PgBouncer.Reader.InstanceOverrides[i].Enabled = *in.PgBouncer.Reader.InstanceOverrides[i].Enabled
+			src := in.PgBouncer.Reader.InstanceOverrides[i]
+			dst := src
+			if src.Enabled != nil {
+				dst.Enabled = new(bool)
+				*dst.Enabled = *src.Enabled
 			}
-			out.PgBouncer.Reader.InstanceOverrides[i].Config = deepCopyPgBouncerConfigSpec(in.PgBouncer.Reader.InstanceOverrides[i].Config)
-		}
-	}
-	out.PgBouncer.Resources = *in.PgBouncer.Resources.DeepCopy()
-	out.PgBouncer.Labels = cloneStringMap(in.PgBouncer.Labels)
-	out.PgBouncer.Annotations = cloneStringMap(in.PgBouncer.Annotations)
-	out.PgBouncer.NodeSelector = cloneStringMap(in.PgBouncer.NodeSelector)
-	if in.PgBouncer.Affinity != nil {
-		out.PgBouncer.Affinity = in.PgBouncer.Affinity.DeepCopy()
-	}
-	if in.PgBouncer.Tolerations != nil {
-		out.PgBouncer.Tolerations = make([]corev1.Toleration, len(in.PgBouncer.Tolerations))
-		for i := range in.PgBouncer.Tolerations {
-			out.PgBouncer.Tolerations[i] = *in.PgBouncer.Tolerations[i].DeepCopy()
-		}
-	}
-	if in.PgBouncer.PodSecurityContext != nil {
-		out.PgBouncer.PodSecurityContext = in.PgBouncer.PodSecurityContext.DeepCopy()
-	}
-	if in.PgBouncer.ContainerSecurityContext != nil {
-		out.PgBouncer.ContainerSecurityContext = in.PgBouncer.ContainerSecurityContext.DeepCopy()
-	}
-	if in.PgBouncer.LivenessProbe != nil {
-		out.PgBouncer.LivenessProbe = in.PgBouncer.LivenessProbe.DeepCopy()
-	}
-	if in.PgBouncer.ReadinessProbe != nil {
-		out.PgBouncer.ReadinessProbe = in.PgBouncer.ReadinessProbe.DeepCopy()
-	}
-	if in.PgBouncer.Sidecars != nil {
-		out.PgBouncer.Sidecars = make([]corev1.Container, len(in.PgBouncer.Sidecars))
-		for i := range in.PgBouncer.Sidecars {
-			out.PgBouncer.Sidecars[i] = *in.PgBouncer.Sidecars[i].DeepCopy()
-		}
-	}
-	if in.PgBouncer.Volumes != nil {
-		out.PgBouncer.Volumes = make([]corev1.Volume, len(in.PgBouncer.Volumes))
-		for i := range in.PgBouncer.Volumes {
-			out.PgBouncer.Volumes[i] = *in.PgBouncer.Volumes[i].DeepCopy()
-		}
-	}
-	if in.PgBouncer.VolumeMounts != nil {
-		out.PgBouncer.VolumeMounts = make([]corev1.VolumeMount, len(in.PgBouncer.VolumeMounts))
-		for i := range in.PgBouncer.VolumeMounts {
-			out.PgBouncer.VolumeMounts[i] = *in.PgBouncer.VolumeMounts[i].DeepCopy()
-		}
-	}
-	if in.PgBouncer.ImagePullSecrets != nil {
-		out.PgBouncer.ImagePullSecrets = make([]corev1.LocalObjectReference, len(in.PgBouncer.ImagePullSecrets))
-		copy(out.PgBouncer.ImagePullSecrets, in.PgBouncer.ImagePullSecrets)
-	}
-	if in.PgBouncer.TopologySpreadConstraints != nil {
-		out.PgBouncer.TopologySpreadConstraints = make([]corev1.TopologySpreadConstraint, len(in.PgBouncer.TopologySpreadConstraints))
-		for i := range in.PgBouncer.TopologySpreadConstraints {
-			out.PgBouncer.TopologySpreadConstraints[i] = *in.PgBouncer.TopologySpreadConstraints[i].DeepCopy()
+			dst.Config = deepCopyPgBouncerConfigSpec(src.Config)
+			dst.PgBouncerWorkloadSpec = deepCopyWorkload(src.PgBouncerWorkloadSpec)
+			out.PgBouncer.Reader.InstanceOverrides[i] = dst
 		}
 	}
 	out.Services.Writer.Annotations = cloneStringMap(in.Services.Writer.Annotations)
 	out.Services.Reader.Annotations = cloneStringMap(in.Services.Reader.Annotations)
 	out.Services.PerInstances.Annotations = cloneStringMap(in.Services.PerInstances.Annotations)
+	return out
+}
+
+func deepCopyWorkload(in PgBouncerWorkloadSpec) PgBouncerWorkloadSpec {
+	out := in
+	if in.Replicas != nil {
+		out.Replicas = new(int32)
+		*out.Replicas = *in.Replicas
+	}
+	out.TerminationGracePeriodSeconds = cloneInt64Ptr(in.TerminationGracePeriodSeconds)
+	out.Resources = *in.Resources.DeepCopy()
+	out.Labels = cloneStringMap(in.Labels)
+	out.Annotations = cloneStringMap(in.Annotations)
+	out.NodeSelector = cloneStringMap(in.NodeSelector)
+	if in.Affinity != nil {
+		out.Affinity = in.Affinity.DeepCopy()
+	}
+	if in.Tolerations != nil {
+		out.Tolerations = make([]corev1.Toleration, len(in.Tolerations))
+		for i := range in.Tolerations {
+			out.Tolerations[i] = *in.Tolerations[i].DeepCopy()
+		}
+	}
+	if in.PodSecurityContext != nil {
+		out.PodSecurityContext = in.PodSecurityContext.DeepCopy()
+	}
+	if in.ContainerSecurityContext != nil {
+		out.ContainerSecurityContext = in.ContainerSecurityContext.DeepCopy()
+	}
+	if in.LivenessProbe != nil {
+		out.LivenessProbe = in.LivenessProbe.DeepCopy()
+	}
+	if in.ReadinessProbe != nil {
+		out.ReadinessProbe = in.ReadinessProbe.DeepCopy()
+	}
+	if in.Sidecars != nil {
+		out.Sidecars = make([]corev1.Container, len(in.Sidecars))
+		for i := range in.Sidecars {
+			out.Sidecars[i] = *in.Sidecars[i].DeepCopy()
+		}
+	}
+	if in.Volumes != nil {
+		out.Volumes = make([]corev1.Volume, len(in.Volumes))
+		for i := range in.Volumes {
+			out.Volumes[i] = *in.Volumes[i].DeepCopy()
+		}
+	}
+	if in.VolumeMounts != nil {
+		out.VolumeMounts = make([]corev1.VolumeMount, len(in.VolumeMounts))
+		for i := range in.VolumeMounts {
+			out.VolumeMounts[i] = *in.VolumeMounts[i].DeepCopy()
+		}
+	}
+	if in.ImagePullSecrets != nil {
+		out.ImagePullSecrets = make([]corev1.LocalObjectReference, len(in.ImagePullSecrets))
+		copy(out.ImagePullSecrets, in.ImagePullSecrets)
+	}
+	if in.TopologySpreadConstraints != nil {
+		out.TopologySpreadConstraints = make([]corev1.TopologySpreadConstraint, len(in.TopologySpreadConstraints))
+		for i := range in.TopologySpreadConstraints {
+			out.TopologySpreadConstraints[i] = *in.TopologySpreadConstraints[i].DeepCopy()
+		}
+	}
 	return out
 }
 

@@ -64,12 +64,13 @@ func InstanceDeployment(input InstanceRenderInput) *appsv1.Deployment {
 	instance := input.Instance
 	replicas := instance.Replicas
 	listenPort := ListenPort(owner.Spec)
-	labels := mergeMap(owner.Spec.PgBouncer.Labels, baseLabels(owner.Name, instance.Name))
+	wl := domain.EffectiveWorkload(owner.Spec.PgBouncer, instance.Name, false)
+	labels := mergeMap(wl.Labels, baseLabels(owner.Name, instance.Name))
 	delete(labels, LabelDbiResourceID)
 	deploymentLabels := cloneMap(labels)
 	ApplyRoleTemplateLabels(deploymentLabels, labels, instance.Role, input.Traffic)
 	applyDbiResourceIDLabel(deploymentLabels, instance.DbiResourceId)
-	annotations := mergeMap(owner.Spec.PgBouncer.Annotations, podTemplateAnnotations(owner, instance.InstanceObservation, input.AuthFileHash))
+	annotations := mergeMap(wl.Annotations, podTemplateAnnotations(owner, instance.InstanceObservation, input.AuthFileHash))
 	delete(annotations, AnnotationDbiResourceID)
 	selector := baseLabels(owner.Name, instance.Name)
 	podSpec := podSpec(owner, instance.Name, listenPort)
@@ -156,63 +157,64 @@ func cloneInt64(in *int64) *int64 {
 
 func podSpec(owner *v1alpha1.PgBouncerAurora, instanceName string, listenPort int32) corev1.PodSpec {
 	spec := corev1.PodSpec{}
-	pgbouncer := owner.Spec.PgBouncer
-	if pgbouncer.ServiceAccountName != "" {
-		spec.ServiceAccountName = pgbouncer.ServiceAccountName
+	// The effective workload layers writer/reader/per-reader overrides over the
+	// common spec.pgbouncer for this instance.
+	wl := domain.EffectiveWorkload(owner.Spec.PgBouncer, instanceName, instanceName == FixedWriterInstanceName)
+	if wl.ServiceAccountName != "" {
+		spec.ServiceAccountName = wl.ServiceAccountName
 	}
-	spec.NodeSelector = mergeMap(spec.NodeSelector, pgbouncer.NodeSelector)
-	if pgbouncer.Affinity != nil {
-		spec.Affinity = pgbouncer.Affinity.DeepCopy()
+	spec.NodeSelector = mergeMap(spec.NodeSelector, wl.NodeSelector)
+	if wl.Affinity != nil {
+		spec.Affinity = wl.Affinity.DeepCopy()
 	}
-	if len(pgbouncer.Tolerations) > 0 {
-		spec.Tolerations = append(spec.Tolerations, cloneTolerations(pgbouncer.Tolerations)...)
+	if len(wl.Tolerations) > 0 {
+		spec.Tolerations = append(spec.Tolerations, cloneTolerations(wl.Tolerations)...)
 	}
-	if len(pgbouncer.ImagePullSecrets) > 0 {
-		spec.ImagePullSecrets = append(spec.ImagePullSecrets, pgbouncer.ImagePullSecrets...)
+	if len(wl.ImagePullSecrets) > 0 {
+		spec.ImagePullSecrets = append(spec.ImagePullSecrets, wl.ImagePullSecrets...)
 	}
-	if len(pgbouncer.TopologySpreadConstraints) > 0 {
-		spec.TopologySpreadConstraints = append(spec.TopologySpreadConstraints, cloneTopologySpreadConstraints(pgbouncer.TopologySpreadConstraints)...)
+	if len(wl.TopologySpreadConstraints) > 0 {
+		spec.TopologySpreadConstraints = append(spec.TopologySpreadConstraints, cloneTopologySpreadConstraints(wl.TopologySpreadConstraints)...)
 	}
-	if pgbouncer.PriorityClassName != "" {
-		spec.PriorityClassName = pgbouncer.PriorityClassName
+	if wl.PriorityClassName != "" {
+		spec.PriorityClassName = wl.PriorityClassName
 	}
-	if pgbouncer.RuntimeClassName != "" {
-		spec.RuntimeClassName = stringPtr(pgbouncer.RuntimeClassName)
+	if wl.RuntimeClassName != "" {
+		spec.RuntimeClassName = stringPtr(wl.RuntimeClassName)
 	}
-	if pgbouncer.PodSecurityContext != nil {
-		spec.SecurityContext = pgbouncer.PodSecurityContext.DeepCopy()
+	if wl.PodSecurityContext != nil {
+		spec.SecurityContext = wl.PodSecurityContext.DeepCopy()
 	}
-	spec.TerminationGracePeriodSeconds = terminationGracePeriodSeconds(pgbouncer)
-	if len(pgbouncer.Sidecars) > 0 {
-		spec.Containers = append(spec.Containers, cloneContainers(pgbouncer.Sidecars)...)
+	spec.TerminationGracePeriodSeconds = terminationGracePeriodSeconds(wl)
+	if len(wl.Sidecars) > 0 {
+		spec.Containers = append(spec.Containers, cloneContainers(wl.Sidecars)...)
 	}
-	if len(pgbouncer.Volumes) > 0 {
-		spec.Volumes = append(spec.Volumes, cloneVolumes(pgbouncer.Volumes)...)
+	if len(wl.Volumes) > 0 {
+		spec.Volumes = append(spec.Volumes, cloneVolumes(wl.Volumes)...)
 	}
 	spec.RestartPolicy = corev1.RestartPolicyAlways
-	spec.Containers = mergeContainers(spec.Containers, pgbouncerContainer(owner, listenPort, instanceName))
+	spec.Containers = mergeContainers(spec.Containers, pgbouncerContainer(owner, wl, listenPort, instanceName))
 	spec.Volumes = mergeVolumes(spec.Volumes, requiredVolumes(owner, instanceName))
 	return spec
 }
 
-func terminationGracePeriodSeconds(pgbouncer v1alpha1.PgBouncerSpec) *int64 {
-	if pgbouncer.TerminationGracePeriodSeconds != nil {
-		return cloneInt64(pgbouncer.TerminationGracePeriodSeconds)
+func terminationGracePeriodSeconds(wl v1alpha1.PgBouncerWorkloadSpec) *int64 {
+	if wl.TerminationGracePeriodSeconds != nil {
+		return cloneInt64(wl.TerminationGracePeriodSeconds)
 	}
 	return int64Ptr(defaultTerminationGracePeriodSeconds)
 }
 
-func pgbouncerContainer(owner *v1alpha1.PgBouncerAurora, listenPort int32, instanceName string) corev1.Container {
-	pgbouncer := owner.Spec.PgBouncer
+func pgbouncerContainer(owner *v1alpha1.PgBouncerAurora, wl v1alpha1.PgBouncerWorkloadSpec, listenPort int32, instanceName string) corev1.Container {
 	readinessProbe := tcpProbe(listenPort)
-	if probeConfigured(pgbouncer.ReadinessProbe) {
-		readinessProbe = pgbouncer.ReadinessProbe.DeepCopy()
+	if probeConfigured(wl.ReadinessProbe) {
+		readinessProbe = wl.ReadinessProbe.DeepCopy()
 	}
 	livenessProbe := tcpProbe(listenPort)
-	if probeConfigured(pgbouncer.LivenessProbe) {
-		livenessProbe = pgbouncer.LivenessProbe.DeepCopy()
+	if probeConfigured(wl.LivenessProbe) {
+		livenessProbe = wl.LivenessProbe.DeepCopy()
 	}
-	volumeMounts := mergeVolumeMounts(pgbouncer.VolumeMounts, []corev1.VolumeMount{
+	volumeMounts := mergeVolumeMounts(wl.VolumeMounts, []corev1.VolumeMount{
 		{Name: "config", MountPath: "/etc/pgbouncer/pgbouncer.ini", SubPath: "pgbouncer.ini", ReadOnly: true},
 		{Name: "auth-file", MountPath: AuthFilePath(owner.Spec, instanceName), SubPath: "userlist.txt", ReadOnly: true},
 	})
@@ -226,8 +228,8 @@ func pgbouncerContainer(owner *v1alpha1.PgBouncerAurora, listenPort int32, insta
 		}},
 		ReadinessProbe:  readinessProbe,
 		LivenessProbe:   livenessProbe,
-		Resources:       owner.Spec.PgBouncer.Resources,
-		SecurityContext: pgbouncer.ContainerSecurityContext.DeepCopy(),
+		Resources:       wl.Resources,
+		SecurityContext: wl.ContainerSecurityContext.DeepCopy(),
 		VolumeMounts:    volumeMounts,
 	}
 }
