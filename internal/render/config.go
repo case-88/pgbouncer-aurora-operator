@@ -63,7 +63,7 @@ func AuthFilePath(spec v1alpha1.PgBouncerAuroraSpec, instanceName string) string
 
 func IgnoredInstanceOverridePgBouncerKeys(spec v1alpha1.PgBouncerAuroraSpec) []string {
 	var ignored []string
-	for _, override := range spec.PgBouncer.InstanceOverrides {
+	for _, override := range spec.PgBouncer.Reader.InstanceOverrides {
 		for key := range override.Config.PgBouncer {
 			if globalOnlyPgBouncerKeys[strings.ToLower(key)] {
 				ignored = append(ignored, fmt.Sprintf("%s.%s", override.Name, key))
@@ -215,13 +215,26 @@ func writeNamedKeyValueSection(builder *strings.Builder, section string, values 
 	builder.WriteByte('\n')
 }
 
+// mergedConfig resolves the effective PgBouncer config for one instance by
+// deep-merging the role override, then any per-reader override, over the common
+// base. The fixed writer ("writer") takes spec.pgbouncer.writer.config; every
+// other instance takes spec.pgbouncer.reader.config plus its matching
+// reader.instanceOverrides entry. The empty name is a global-only lookup
+// (listen_port, auth_file) and reads the common base alone.
 func mergedConfig(spec v1alpha1.PgBouncerAuroraSpec, instanceName string) v1alpha1.PgBouncerConfigSpec {
 	config := deepCopyConfig(spec.PgBouncer.Config)
-	for _, override := range spec.PgBouncer.InstanceOverrides {
-		if override.Name != instanceName {
-			continue
+	switch instanceName {
+	case "":
+		return config
+	case FixedWriterInstanceName:
+		mergeInstanceOverrideConfigInto(&config, spec.PgBouncer.Writer.Config)
+	default:
+		mergeInstanceOverrideConfigInto(&config, spec.PgBouncer.Reader.Config)
+		for _, override := range spec.PgBouncer.Reader.InstanceOverrides {
+			if override.Name == instanceName {
+				mergeInstanceOverrideConfigInto(&config, override.Config)
+			}
 		}
-		mergeInstanceOverrideConfigInto(&config, override.Config)
 	}
 	return config
 }

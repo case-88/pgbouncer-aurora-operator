@@ -34,14 +34,14 @@ func TestPgBouncerAuroraDeepCopySeparatesMutableFields(t *testing.T) {
 				Sidecars:                 []corev1.Container{{Name: "sidecar", Env: []corev1.EnvVar{{Name: "A", Value: "B"}}}},
 				Volumes:                  []corev1.Volume{{Name: "extra"}},
 				VolumeMounts:             []corev1.VolumeMount{{Name: "extra", MountPath: "/extra"}},
-				InstanceOverrides: []InstanceOverrideSpec{{
+				Reader: ReaderOverrideSpec{InstanceOverrides: []InstanceOverrideSpec{{
 					Name:    "db-1",
 					Enabled: boolPtr(true),
 					Config: PgBouncerConfigSpec{
 						PgBouncer: map[string]string{"default_pool_size": "100"},
 						Databases: map[string]map[string]string{"*": {"pool_size": "100"}},
 					},
-				}},
+				}}},
 			},
 			Services: ServicesSpec{
 				Writer: ServiceRoleSpec{Annotations: map[string]string{"k": "v"}},
@@ -72,9 +72,9 @@ func TestPgBouncerAuroraDeepCopySeparatesMutableFields(t *testing.T) {
 	copied.Spec.PgBouncer.Sidecars[0].Env[0].Value = "C"
 	copied.Spec.PgBouncer.Volumes[0].Name = "other"
 	copied.Spec.PgBouncer.VolumeMounts[0].MountPath = "/other"
-	*copied.Spec.PgBouncer.InstanceOverrides[0].Enabled = false
-	copied.Spec.PgBouncer.InstanceOverrides[0].Config.PgBouncer["default_pool_size"] = "200"
-	copied.Spec.PgBouncer.InstanceOverrides[0].Config.Databases["*"]["pool_size"] = "200"
+	*copied.Spec.PgBouncer.Reader.InstanceOverrides[0].Enabled = false
+	copied.Spec.PgBouncer.Reader.InstanceOverrides[0].Config.PgBouncer["default_pool_size"] = "200"
+	copied.Spec.PgBouncer.Reader.InstanceOverrides[0].Config.Databases["*"]["pool_size"] = "200"
 	copied.Spec.Services.Writer.Annotations["k"] = "changed"
 	copied.Status.LastAppliedMembership.Writer[0] = "db-2"
 	copied.Status.FailoverWindow.StartedAt.Time = copied.Status.FailoverWindow.StartedAt.Add(time.Second)
@@ -106,13 +106,13 @@ func TestPgBouncerAuroraDeepCopySeparatesMutableFields(t *testing.T) {
 		resource.Spec.PgBouncer.VolumeMounts[0].MountPath != "/extra" {
 		t.Fatalf("pod alias detected")
 	}
-	if resource.Spec.PgBouncer.InstanceOverrides[0].Config.PgBouncer["default_pool_size"] != "100" {
+	if resource.Spec.PgBouncer.Reader.InstanceOverrides[0].Config.PgBouncer["default_pool_size"] != "100" {
 		t.Fatalf("instance override alias detected")
 	}
-	if !*resource.Spec.PgBouncer.InstanceOverrides[0].Enabled {
+	if !*resource.Spec.PgBouncer.Reader.InstanceOverrides[0].Enabled {
 		t.Fatalf("instance override enabled pointer alias detected")
 	}
-	if resource.Spec.PgBouncer.InstanceOverrides[0].Config.Databases["*"]["pool_size"] != "100" {
+	if resource.Spec.PgBouncer.Reader.InstanceOverrides[0].Config.Databases["*"]["pool_size"] != "100" {
 		t.Fatalf("instance database override alias detected")
 	}
 	if resource.Spec.Services.Writer.Annotations["k"] != "v" {

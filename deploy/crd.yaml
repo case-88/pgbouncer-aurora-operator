@@ -183,48 +183,104 @@ spec:
                             type: object
                             additionalProperties:
                               type: string
-                    instanceOverrides:
-                      type: array
-                      items:
-                        type: object
-                        required:
-                          - name
-                        properties:
-                          name:
-                            type: string
-                            minLength: 1
-                          enabled:
-                            type: boolean
-                            default: true
-                          replicas:
-                            type: integer
-                            format: int32
-                            minimum: 1
-                          config:
-                            type: object
-                            properties:
-                              pgbouncer:
+                    writer:
+                      type: object
+                      properties:
+                        config:
+                          type: object
+                          properties:
+                            pgbouncer:
+                              type: object
+                              additionalProperties:
+                                type: string
+                            databases:
+                              type: object
+                              additionalProperties:
                                 type: object
                                 additionalProperties:
                                   type: string
-                              databases:
+                            users:
+                              type: object
+                              additionalProperties:
                                 type: object
                                 additionalProperties:
-                                  type: object
-                                  additionalProperties:
-                                    type: string
-                              users:
+                                  type: string
+                            peers:
+                              type: object
+                              additionalProperties:
                                 type: object
                                 additionalProperties:
-                                  type: object
-                                  additionalProperties:
-                                    type: string
-                              peers:
+                                  type: string
+                    reader:
+                      type: object
+                      properties:
+                        config:
+                          type: object
+                          properties:
+                            pgbouncer:
+                              type: object
+                              additionalProperties:
+                                type: string
+                            databases:
+                              type: object
+                              additionalProperties:
                                 type: object
                                 additionalProperties:
-                                  type: object
-                                  additionalProperties:
-                                    type: string
+                                  type: string
+                            users:
+                              type: object
+                              additionalProperties:
+                                type: object
+                                additionalProperties:
+                                  type: string
+                            peers:
+                              type: object
+                              additionalProperties:
+                                type: object
+                                additionalProperties:
+                                  type: string
+                        instanceOverrides:
+                          type: array
+                          items:
+                            type: object
+                            required:
+                              - name
+                            properties:
+                              name:
+                                type: string
+                                minLength: 1
+                              enabled:
+                                type: boolean
+                                default: true
+                              replicas:
+                                type: integer
+                                format: int32
+                                minimum: 1
+                              config:
+                                type: object
+                                properties:
+                                  pgbouncer:
+                                    type: object
+                                    additionalProperties:
+                                      type: string
+                                  databases:
+                                    type: object
+                                    additionalProperties:
+                                      type: object
+                                      additionalProperties:
+                                        type: string
+                                  users:
+                                    type: object
+                                    additionalProperties:
+                                      type: object
+                                      additionalProperties:
+                                        type: string
+                                  peers:
+                                    type: object
+                                    additionalProperties:
+                                      type: object
+                                      additionalProperties:
+                                        type: string
                     authFileSecretRef:
                       type: object
                       required:

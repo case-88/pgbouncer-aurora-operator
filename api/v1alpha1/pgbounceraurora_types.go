@@ -88,9 +88,14 @@ type PgBouncerSpec struct {
 	Replicas *int32 `json:"replicas,omitempty"`
 	// +kubebuilder:default=30
 	// +kubebuilder:validation:Minimum=0
-	TerminationGracePeriodSeconds *int64                 `json:"terminationGracePeriodSeconds,omitempty"`
-	Config                        PgBouncerConfigSpec    `json:"config,omitempty"`
-	InstanceOverrides             []InstanceOverrideSpec `json:"instanceOverrides,omitempty"`
+	TerminationGracePeriodSeconds *int64 `json:"terminationGracePeriodSeconds,omitempty"`
+	// Config is the writer/reader common PgBouncer config base.
+	Config PgBouncerConfigSpec `json:"config,omitempty"`
+	// Writer overrides the common config for the fixed writer (<cr>-writer).
+	Writer WriterOverrideSpec `json:"writer,omitempty"`
+	// Reader overrides the common config for reader instances, and carries the
+	// optional per-reader instanceOverrides (config/replicas/enabled).
+	Reader ReaderOverrideSpec `json:"reader,omitempty"`
 	// +kubebuilder:validation:Required
 	AuthFileSecretRef         corev1.LocalObjectReference       `json:"authFileSecretRef,omitempty"`
 	Labels                    map[string]string                 `json:"labels,omitempty"`
@@ -118,6 +123,21 @@ type PgBouncerConfigSpec struct {
 	Databases map[string]map[string]string `json:"databases,omitempty"`
 	Users     map[string]map[string]string `json:"users,omitempty"`
 	Peers     map[string]map[string]string `json:"peers,omitempty"`
+}
+
+// WriterOverrideSpec overrides the common PgBouncer config for the fixed
+// writer. The writer is a single <cr>-writer deployment, so it has no
+// per-instance overrides.
+type WriterOverrideSpec struct {
+	Config PgBouncerConfigSpec `json:"config,omitempty"`
+}
+
+// ReaderOverrideSpec overrides the common PgBouncer config for reader
+// instances. Config applies to every reader; InstanceOverrides tune (or
+// disable) individual readers by server_id from aurora_replica_status().
+type ReaderOverrideSpec struct {
+	Config            PgBouncerConfigSpec    `json:"config,omitempty"`
+	InstanceOverrides []InstanceOverrideSpec `json:"instanceOverrides,omitempty"`
 }
 
 type InstanceOverrideSpec struct {
@@ -340,15 +360,17 @@ func deepCopySpec(in PgBouncerAuroraSpec) PgBouncerAuroraSpec {
 	}
 	out.PgBouncer.TerminationGracePeriodSeconds = cloneInt64Ptr(in.PgBouncer.TerminationGracePeriodSeconds)
 	out.PgBouncer.Config = deepCopyPgBouncerConfigSpec(in.PgBouncer.Config)
-	if in.PgBouncer.InstanceOverrides != nil {
-		out.PgBouncer.InstanceOverrides = make([]InstanceOverrideSpec, len(in.PgBouncer.InstanceOverrides))
-		for i := range in.PgBouncer.InstanceOverrides {
-			out.PgBouncer.InstanceOverrides[i] = in.PgBouncer.InstanceOverrides[i]
-			if in.PgBouncer.InstanceOverrides[i].Enabled != nil {
-				out.PgBouncer.InstanceOverrides[i].Enabled = new(bool)
-				*out.PgBouncer.InstanceOverrides[i].Enabled = *in.PgBouncer.InstanceOverrides[i].Enabled
+	out.PgBouncer.Writer.Config = deepCopyPgBouncerConfigSpec(in.PgBouncer.Writer.Config)
+	out.PgBouncer.Reader.Config = deepCopyPgBouncerConfigSpec(in.PgBouncer.Reader.Config)
+	if in.PgBouncer.Reader.InstanceOverrides != nil {
+		out.PgBouncer.Reader.InstanceOverrides = make([]InstanceOverrideSpec, len(in.PgBouncer.Reader.InstanceOverrides))
+		for i := range in.PgBouncer.Reader.InstanceOverrides {
+			out.PgBouncer.Reader.InstanceOverrides[i] = in.PgBouncer.Reader.InstanceOverrides[i]
+			if in.PgBouncer.Reader.InstanceOverrides[i].Enabled != nil {
+				out.PgBouncer.Reader.InstanceOverrides[i].Enabled = new(bool)
+				*out.PgBouncer.Reader.InstanceOverrides[i].Enabled = *in.PgBouncer.Reader.InstanceOverrides[i].Enabled
 			}
-			out.PgBouncer.InstanceOverrides[i].Config = deepCopyPgBouncerConfigSpec(in.PgBouncer.InstanceOverrides[i].Config)
+			out.PgBouncer.Reader.InstanceOverrides[i].Config = deepCopyPgBouncerConfigSpec(in.PgBouncer.Reader.InstanceOverrides[i].Config)
 		}
 	}
 	out.PgBouncer.Resources = *in.PgBouncer.Resources.DeepCopy()

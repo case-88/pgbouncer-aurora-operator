@@ -108,7 +108,7 @@ func TestProbeMonitorDefaultsToDirectProbe(t *testing.T) {
 func TestProbeMonitorSkipsDisabledInstances(t *testing.T) {
 	resource, c := monitorTestResource(t)
 	disabled := false
-	resource.Spec.PgBouncer.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{Name: "db-2", Enabled: &disabled}}
+	resource.Spec.PgBouncer.Reader.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{Name: "db-2", Enabled: &disabled}}
 	if err := c.Create(context.Background(), readyPod("pod-2", "db-2")); err != nil {
 		t.Fatal(err)
 	}

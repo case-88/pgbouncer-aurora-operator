@@ -20,7 +20,7 @@ func TestPgBouncerINIConfigSectionsAndInstanceOverride(t *testing.T) {
 		Users: map[string]map[string]string{"svc": {"pool_size": "20"}},
 		Peers: map[string]map[string]string{"peer-1": {"host": "pgbouncer-1", "port": "6432"}},
 	}
-	spec.PgBouncer.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{
+	spec.PgBouncer.Reader.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{
 		Name: "db-1",
 		Config: v1alpha1.PgBouncerConfigSpec{
 			PgBouncer: map[string]string{"default_pool_size": "100"},
@@ -139,7 +139,7 @@ func TestPgBouncerINIInstanceOverrideIgnoresGlobalOnlyPgBouncerKeys(t *testing.T
 		"listen_port":       "16432",
 		"pidfile":           "/tmp/base.pid",
 	}
-	spec.PgBouncer.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{
+	spec.PgBouncer.Reader.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{
 		Name: "db-1",
 		Config: v1alpha1.PgBouncerConfigSpec{
 			PgBouncer: map[string]string{

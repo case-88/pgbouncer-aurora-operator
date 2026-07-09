@@ -156,7 +156,7 @@ func TestPlanReplicaOverride(t *testing.T) {
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.RecoveryThreshold = 1
 	resource.Spec.PgBouncer.Replicas = &defaultReplicas
-	resource.Spec.PgBouncer.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{Name: "db-2", Replicas: 3}}
+	resource.Spec.PgBouncer.Reader.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{Name: "db-2", Replicas: 3}}
 
 	out := Plan(Input{
 		Resource:         resource,
@@ -179,7 +179,7 @@ func TestPlanDisabledInstanceOverrideExcludesMembership(t *testing.T) {
 	disabled := false
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.RecoveryThreshold = 1
-	resource.Spec.PgBouncer.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{Name: "db-2", Enabled: &disabled, Replicas: 3}}
+	resource.Spec.PgBouncer.Reader.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{Name: "db-2", Enabled: &disabled, Replicas: 3}}
 
 	out := Plan(Input{
 		Resource:         resource,
@@ -212,7 +212,7 @@ func TestPlanPartialDisabledReaderUsesEnabledReader(t *testing.T) {
 	disabled := false
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.RecoveryThreshold = 1
-	resource.Spec.PgBouncer.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{Name: "db-3", Enabled: &disabled}}
+	resource.Spec.PgBouncer.Reader.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{Name: "db-3", Enabled: &disabled}}
 
 	out := Plan(Input{
 		Resource:         resource,
@@ -241,7 +241,7 @@ func TestPlanDisabledWriterDoesNotSilentlyFallback(t *testing.T) {
 	disabled := false
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.RecoveryThreshold = 1
-	resource.Spec.PgBouncer.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{Name: "db-1", Enabled: &disabled}}
+	resource.Spec.PgBouncer.Reader.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{Name: "db-1", Enabled: &disabled}}
 
 	out := Plan(Input{
 		Resource:         resource,
@@ -1379,7 +1379,7 @@ func TestPlanAllowsReappearedReaderTrafficAfterFreshDbiChange(t *testing.T) {
 func TestPlanCachedHealthDisabledOnlyReaderSuppressesFallback(t *testing.T) {
 	disabled := false
 	resource := &v1alpha1.PgBouncerAurora{}
-	resource.Spec.PgBouncer.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{Name: "db-old", Enabled: &disabled}}
+	resource.Spec.PgBouncer.Reader.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{Name: "db-old", Enabled: &disabled}}
 	resource.Status.LastAppliedMembership.Reader = []string{"db-new", "db-old"}
 	resource.Status.Instances = []v1alpha1.InstanceStatus{{
 		InstanceName:  "db-new",
@@ -1646,7 +1646,7 @@ func TestPlanDisabledReaderSuppressesConfirmedFallbackAndFastPath(t *testing.T) 
 	disabled := false
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Spec.Monitor.RecoveryThreshold = 2
-	resource.Spec.PgBouncer.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{Name: "db-old", Enabled: &disabled}}
+	resource.Spec.PgBouncer.Reader.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{Name: "db-old", Enabled: &disabled}}
 	resource.Status.LastAppliedMembership.Reader = []string{"db-new"}
 
 	out := Plan(Input{

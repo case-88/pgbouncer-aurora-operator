@@ -31,7 +31,10 @@ spec:
     authSecretRef:
       name: pgbouncer-operator-db-auth
 
-    # Minimum interval for aurora_replica_status() topology checks.
+    # Minimum interval for aurora_replica_status() topology checks. During a
+    # failover or blue/green window discovery collapses to a 100ms fast mode.
+    # Do not raise this: a longer interval delays detection and widens the
+    # disruption during a switch.
     interval: 3s
 
     # Timeout for discovery DB queries.
@@ -58,12 +61,27 @@ spec:
     # healthy again.
     recoveryThreshold: 2
 
+  # Agent tunes the config-agent sidecar's pause-kill switch timing during a
+  # writer backend change (failover / blue-green). All fields optional; unset
+  # takes the documented default. Zero-valued durations mean "use the default",
+  # so set a small non-zero drain (e.g. 1ms) for a near-immediate kill.
+  agent:
+    # Natural-drain grace between PAUSE and the first kill sweep. Default 1500ms.
+    drain: 1500ms
+    # T1: bounds the whole pause phase; on expiry the agent forces completion
+    # with a bare KILL and reloads. Default 15s.
+    pausePhaseTimeout: 15s
+    # T2: how long the operator tolerates a non-converging or stuck-paused agent
+    # before deleting its Pod. Default 30s.
+    podReclaimTimeout: 30s
+
   pgbouncer:
     # PgBouncer image is intentionally user supplied. This project publishes
     # the operator image only, not a bundled PgBouncer image.
     image: db/pgbouncer:1.25.2
 
-    # Default replica count for every per-instance PgBouncer Deployment.
+    # Default replica count for every per-instance reader PgBouncer Deployment.
+    # Override per reader in reader.instanceOverrides[].replicas.
     replicas: 1
 
     # Kubernetes Pod termination grace for PgBouncer. Lower values shorten the
@@ -71,15 +89,15 @@ spec:
     # rollouts, but can cut off graceful drain earlier.
     terminationGracePeriodSeconds: 30
 
-    # Structured PgBouncer ini config. Unknown PgBouncer keys are rendered
-    # as-is and validated by PgBouncer at startup. Operator-handled keys are
-    # processed separately.
+    # Structured PgBouncer ini config shared by the writer and every reader.
+    # Unknown PgBouncer keys are rendered as-is and validated by PgBouncer at
+    # startup. Operator-handled keys are processed separately.
     config:
       pgbouncer:
         # auth_file, listen_addr, listen_port, and pidfile are global-only
         # PgBouncer options handled by the operator. They cannot be overridden
-        # per instance. The userlist Secret is mounted at the effective
-        # auth_file path.
+        # in writer/reader/instance overrides. The userlist Secret is mounted at
+        # the effective auth_file path.
         auth_file: /etc/pgbouncer/userlist.txt
         listen_addr: 0.0.0.0
         pidfile: /tmp/pgbouncer.pid
@@ -100,35 +118,48 @@ spec:
         # PgBouncer should ignore it instead of rejecting the client connection.
         ignore_startup_parameters: extra_float_digits
       databases:
-        # The operator always renders host/port for each discovered Aurora
-        # instance. User-provided host/port values are ignored in both global
-        # config and instance overrides.
+        # The operator always renders host/port for each backend. User-provided
+        # host/port values are ignored in every config layer.
         "*":
           user: svc
       users: {}
       peers: {}
 
-    # Per Aurora instance override. name must match server_id from
-    # aurora_replica_status().
-    # enabled defaults to true when omitted. Set enabled:false to intentionally
-    # exclude a discovered instance from PgBouncer resources, monitor probes,
-    # and Writer/Reader Service membership.
-    # config is deep-merged over the common config when the instance is enabled.
-    # Operator-handled/global-only keys cannot be overridden here:
-    # [pgbouncer].listen_port, listen_addr, auth_file, pidfile, and
-    # [databases].*.host/port.
-    instanceOverrides:
-      - name: example-pg-instance-1
-        replicas: 2
-        config:
-          pgbouncer:
-            default_pool_size: "100"
-          databases:
-            "*":
-              pool_size: "100"
+    # Writer-only override, deep-merged over config for the fixed <cr>-writer.
+    # The writer is a single deployment, so it has no per-instance overrides.
+    writer:
+      config:
+        pgbouncer:
+          # Writers usually want a smaller, tightly-bounded server pool.
+          default_pool_size: "200"
 
-      - name: example-pg-instance-2
-        enabled: false
+    # Reader override. config is deep-merged over the common config for every
+    # reader. instanceOverrides tune (or disable) individual readers by
+    # server_id from aurora_replica_status().
+    reader:
+      config:
+        pgbouncer:
+          default_pool_size: "300"
+      # Per Aurora reader override. name must match server_id from
+      # aurora_replica_status().
+      # enabled defaults to true; set enabled:false to intentionally exclude a
+      # discovered reader from PgBouncer resources, monitor probes, and Reader
+      # Service membership. config is deep-merged over common + reader.config
+      # when the instance is enabled. Operator-handled/global-only keys cannot
+      # be overridden here: [pgbouncer].listen_port, listen_addr, auth_file,
+      # pidfile, and [databases].*.host/port.
+      instanceOverrides:
+        - name: example-pg-instance-1
+          replicas: 2
+          config:
+            pgbouncer:
+              default_pool_size: "100"
+            databases:
+              "*":
+                pool_size: "100"
+
+        - name: example-pg-instance-2
+          enabled: false
 
     # Secret containing userlist.txt.
     authFileSecretRef:
@@ -179,7 +210,7 @@ spec:
       type: ClusterIP
     perInstances:
       type: ClusterIP
-      
+
   # Topology policy controls how aggressively the operator changes traffic
   # membership when topology, health, or scheduling metadata changes.
   topologyPolicy:

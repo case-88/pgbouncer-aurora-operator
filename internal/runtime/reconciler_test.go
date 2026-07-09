@@ -249,7 +249,7 @@ func TestReconcileRecordsEventForIgnoredInstanceOverridePgBouncerKeys(t *testing
 	ctx := context.Background()
 	scheme := testScheme(t)
 	resource := sampleResource()
-	resource.Spec.PgBouncer.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{
+	resource.Spec.PgBouncer.Reader.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{
 		Name: "db-1",
 		Config: v1alpha1.PgBouncerConfigSpec{
 			PgBouncer: map[string]string{
@@ -3265,7 +3265,7 @@ func TestReconcileExcludesDisabledInstanceOverride(t *testing.T) {
 	scheme := testScheme(t)
 	resource := sampleResource()
 	disabled := false
-	resource.Spec.PgBouncer.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{Name: "db-2", Enabled: &disabled}}
+	resource.Spec.PgBouncer.Reader.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{Name: "db-2", Enabled: &disabled}}
 	oldObjects := staleInstanceObjects(resource, "db-2")
 	client := fake.NewClientBuilder().
 		WithScheme(scheme).

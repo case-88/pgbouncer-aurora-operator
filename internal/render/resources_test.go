@@ -325,7 +325,7 @@ func TestInstanceDeploymentAuthFileMountPathIgnoresInstanceOverride(t *testing.T
 	owner.Spec.PgBouncer.Image = "db/pgbouncer:1.25.2"
 	owner.Spec.PgBouncer.AuthFileSecretRef.Name = "pgbouncer-userlist"
 	owner.Spec.PgBouncer.Config.PgBouncer = map[string]string{"auth_file": "/base/userlist.txt"}
-	owner.Spec.PgBouncer.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{
+	owner.Spec.PgBouncer.Reader.InstanceOverrides = []v1alpha1.InstanceOverrideSpec{{
 		Name: "db-1",
 		Config: v1alpha1.PgBouncerConfigSpec{
 			PgBouncer: map[string]string{"auth_file": "/override/userlist.txt"},

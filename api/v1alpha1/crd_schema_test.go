@@ -42,7 +42,7 @@ func TestCRDRequiresRuntimeCriticalFields(t *testing.T) {
 	assertDefault(t, terminationGrace, float64(30))
 	assertRequired(t, objectAt(t, pgbouncer, "properties", "authFileSecretRef"), "name")
 	assertMinLength(t, objectAt(t, pgbouncer, "properties", "authFileSecretRef", "properties", "name"), 1)
-	instanceOverride := objectAt(t, pgbouncer, "properties", "instanceOverrides", "items")
+	instanceOverride := objectAt(t, pgbouncer, "properties", "reader", "properties", "instanceOverrides", "items")
 	assertDefault(t, objectAt(t, instanceOverride, "properties", "enabled"), true)
 
 	services := objectAt(t, specSchema, "properties", "services")
