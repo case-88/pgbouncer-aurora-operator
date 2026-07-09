@@ -54,6 +54,14 @@ func (r *PgBouncerAuroraReconciler) patchPodMembership(ctx context.Context, reso
 	detached := trafficDetachedInstancesAt(resource, plan, missingInstances, now)
 	livePods := make([]corev1.Pod, 0, len(pods.Items))
 	for i := range pods.Items {
+		// The fixed writer's membership is static (member-writer + traffic=true,
+		// set in its own deployment template). It shares the managed-by/cluster
+		// labels used to list here, but its instance label is the reserved
+		// "writer" and never appears in the per-instance plan maps, so the
+		// dynamic per-instance patch would wrongly strip its membership. Skip it.
+		if pods.Items[i].Labels[render.LabelInstance] == render.FixedWriterInstanceName {
+			continue
+		}
 		updated, err := r.patchPodMembershipAdditions(ctx, &pods.Items[i], writer, reader, roles, traffic, detached)
 		if err != nil {
 			return err

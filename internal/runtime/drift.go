@@ -430,6 +430,14 @@ func normalizeContainerForComparison(container *corev1.Container) {
 			container.Ports[i].Protocol = ""
 		}
 	}
+	// The API server defaults a downward-API fieldRef's apiVersion to v1; the
+	// renderer leaves it unset. Without this the rendered and live templates
+	// never compare equal, which drives an endless template-update loop.
+	for i := range container.Env {
+		if ref := container.Env[i].ValueFrom; ref != nil && ref.FieldRef != nil && ref.FieldRef.APIVersion == "v1" {
+			ref.FieldRef.APIVersion = ""
+		}
+	}
 }
 
 func normalizeProbeForComparison(probe *corev1.Probe) {
@@ -441,6 +449,12 @@ func normalizeProbeForComparison(probe *corev1.Probe) {
 	}
 	if probe.FailureThreshold == 3 {
 		probe.FailureThreshold = 0
+	}
+	// The API server defaults an HTTPGet probe's scheme to HTTP; the renderer
+	// leaves it unset. Without this the rendered and live templates never
+	// compare equal, which drives an endless template-update loop.
+	if probe.HTTPGet != nil && probe.HTTPGet.Scheme == corev1.URISchemeHTTP {
+		probe.HTTPGet.Scheme = ""
 	}
 }
 
@@ -572,7 +586,11 @@ func (r *PgBouncerAuroraReconciler) podMembershipLabelsNeedUpdate(ctx context.Co
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		instanceName := pod.Labels[render.LabelInstance]
-		if instanceName == "" {
+		// The fixed writer's membership is static (set in its own deployment
+		// template); it is not a per-instance pod. Skipping it here mirrors
+		// patchPodMembership — otherwise its labels never match the per-instance
+		// intent and this detector reports "needs update" on every reconcile.
+		if instanceName == "" || instanceName == render.FixedWriterInstanceName {
 			continue
 		}
 		intent := desiredPodMembershipIntent(pod.Labels, instanceName, writer, reader, roles, traffic, detached)
