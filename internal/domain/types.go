@@ -50,6 +50,12 @@ type GreenProbe struct {
 	// endpoint name.
 	Address string
 	Port    int32
+	// IPReachable reports whether Address answered a direct IP:port probe this
+	// pass (Tier 2). It is a detection signal only — the coordinate judgment
+	// (prefer IP, fall back to the green name, or freeze on the IP) lives in
+	// topology, not here. False when Address is empty or the direct probe did
+	// not answer.
+	IPReachable bool
 }
 
 type HealthStatus struct {

@@ -44,7 +44,7 @@ func obsBG(cache *observe.BlueGreenCache, resource *v1alpha1.PgBouncerAurora, ob
 	return (&observe.Observer{BlueGreenCache: cache}).BlueGreenObservation(resource, obs.discovery, obs.health, obs.greenProbes, obs.switchover)
 }
 
-func TestProbeGreenMembersDropsUnreachableIP(t *testing.T) {
+func TestProbeGreenMembersReportsIPReachability(t *testing.T) {
 	cache := observe.NewBlueGreenCache()
 	cache.Set("bg-cluster", observe.BlueGreenState{
 		Deployment:   observe.BlueGreenDeploymentMetadata{Status: "AVAILABLE"},
@@ -58,17 +58,22 @@ func TestProbeGreenMembersDropsUnreachableIP(t *testing.T) {
 		"pg-0-green": {Reachable: true, ReadWrite: true, Address: "10.0.0.42", Port: 5432},
 	}
 
-	// IP directly reachable -> the coordinate keeps the IP.
+	// IP directly reachable -> Address kept AND marked reachable.
 	rOK := &observe.Observer{BlueGreenCache: cache, Monitor: twoTierMonitor{nameProbe: nameProbe, ipReachable: true}}
-	if got := rOK.ProbeGreenMembers(context.Background(), resource)["pg-0-green"]; got.Address != "10.0.0.42" {
-		t.Fatalf("a reachable IP must be kept as the coordinate: %+v", got)
+	if got := rOK.ProbeGreenMembers(context.Background(), resource)["pg-0-green"]; got.Address != "10.0.0.42" || !got.IPReachable {
+		t.Fatalf("a reachable IP must be kept and marked reachable: %+v", got)
 	}
 
-	// IP not directly reachable -> Address dropped, write-readiness preserved.
+	// IP not directly reachable -> Address is NEVER dropped here (observe only
+	// detects); IPReachable is false and write-readiness is preserved. The
+	// coordinate fallback is topology's call (ResolveGreenCoordinate), not observe's.
 	rBad := &observe.Observer{BlueGreenCache: cache, Monitor: twoTierMonitor{nameProbe: nameProbe, ipReachable: false}}
 	got := rBad.ProbeGreenMembers(context.Background(), resource)["pg-0-green"]
-	if got.Address != "" {
-		t.Fatalf("an unreachable IP must be dropped so the coordinate falls back to name: %+v", got)
+	if got.Address != "10.0.0.42" {
+		t.Fatalf("observe must not drop the Address; topology owns the fallback: %+v", got)
+	}
+	if got.IPReachable {
+		t.Fatalf("an unreachable IP must be reported not reachable: %+v", got)
 	}
 	if !got.ReadWrite {
 		t.Fatalf("the endpoint probe's write-readiness must survive the IP check: %+v", got)
@@ -98,9 +103,9 @@ func TestBlueGreenObservationDerivesProbeSignals(t *testing.T) {
 			"pg-1": {Healthy: false}, // blue reader down -> coordinated outage
 		},
 		greenProbes: map[string]domain.GreenProbe{
-			"pg-0-green": {Reachable: true, ReadWrite: true, Address: "10.0.0.42", Port: 5432},
+			"pg-0-green": {Reachable: true, ReadWrite: true, Address: "10.0.0.42", Port: 5432, IPReachable: true},
 			"pg-2-green": {Reachable: true, Address: "10.0.0.99", Port: 5432},
-			// pg-1-green intentionally unprobed -> name fallback
+			// pg-1-green intentionally unprobed -> name-only, no IP
 		},
 	}
 
@@ -112,13 +117,18 @@ func TestBlueGreenObservationDerivesProbeSignals(t *testing.T) {
 	if !got.BlueWriterFailing || !got.BlueReadersFailing {
 		t.Fatalf("coordinated blue outage must be reported: %+v", got)
 	}
-	// Mapped writer resolves to its probed VPC IP; the unprobed reader falls
-	// back to the green endpoint name.
-	if got.GreenEndpoints["pg-0"] != "10.0.0.42" {
-		t.Fatalf("probed writer coordinate must be the IP: %q", got.GreenEndpoints["pg-0"])
+	// observe exposes raw signals; topology resolves the coordinate. The mapped
+	// writer exposes its probed VPC IP (marked reachable); the unprobed reader
+	// exposes only the green endpoint name, with no IP.
+	if got.GreenIP["pg-0"] != "10.0.0.42" || !got.GreenIPReachable["pg-0"] {
+		t.Fatalf("probed writer must expose its reachable IP: ip=%q reachable=%v",
+			got.GreenIP["pg-0"], got.GreenIPReachable["pg-0"])
 	}
-	if got.GreenEndpoints["pg-1"] != "pg-1-green.x.rds" {
-		t.Fatalf("unprobed reader must fall back to the endpoint name: %q", got.GreenEndpoints["pg-1"])
+	if got.GreenName["pg-1"] != "pg-1-green.x.rds" {
+		t.Fatalf("unprobed reader must expose the endpoint name: %q", got.GreenName["pg-1"])
+	}
+	if got.GreenIP["pg-1"] != "" {
+		t.Fatalf("unprobed reader has no IP to expose: %q", got.GreenIP["pg-1"])
 	}
 }
 

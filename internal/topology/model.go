@@ -82,11 +82,25 @@ type AgentTuning struct {
 type BlueGreenSwitch struct {
 	Confirmed bool
 	Reason    string
-	// Targets maps blue instance name -> green coordinate (host) to publish.
-	Targets map[string]string
-	// TargetPorts maps blue instance name -> green port. Missing entries mean
-	// the consumer keeps the instance's existing port.
-	TargetPorts map[string]int32
+	// Targets maps blue instance name -> the raw green coordinate signals for
+	// that member. The consumer, which knows the deployment's current backend
+	// host, resolves the coordinate to publish (and applies the ridge freeze)
+	// via ResolveGreenCoordinate — the switch does not pre-collapse IP vs name.
+	Targets map[string]GreenTarget
+}
+
+// GreenTarget carries a blue instance's green counterpart's raw coordinate
+// signals so the consumer can pick the host to publish and apply the ridge
+// (능선) freeze from the deployment's current backend host.
+type GreenTarget struct {
+	// IP is the green member's discovered VPC-internal IP ("" if none yet).
+	IP string
+	// IPReachable is whether that IP answered a direct probe this pass.
+	IPReachable bool
+	// Name is the green endpoint DNS name — the pre-jump / degraded coordinate.
+	Name string
+	// Port is the green member's port (0 keeps the instance's existing port).
+	Port int32
 }
 
 // Decision is the composed desired state of one reconcile round.

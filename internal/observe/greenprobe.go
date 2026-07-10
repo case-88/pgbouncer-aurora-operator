@@ -40,11 +40,15 @@ func (o *Observer) ProbeGreenMembers(ctx context.Context, resource *v1alpha1.PgB
 	}
 	byName := o.Monitor.ProbeGreen(ctx, resource, greens)
 
-	// Tier 2 — IP monitor: the switch routes to the discovered IP directly, so
-	// verify that IP is reachable on its own before committing to it. Probe the
-	// IP:port directly; if it does not answer (e.g. a network path that only
-	// works by name, or verify-full TLS that rejects an IP), drop the IP so the
-	// coordinate falls back to the green endpoint name.
+	// Tier 2 — IP monitor: the switch may route to the discovered IP directly,
+	// so detect whether that IP answers on its own. Probe the IP:port directly.
+	// A single transient miss must not condemn the IP — in 100ms fast mode one
+	// blip would otherwise flip the reported reachability every pass and make the
+	// coordinate oscillate — so retry a few times and report it reachable if any
+	// attempt answers, unreachable only when every consecutive attempt fails.
+	// This is detection only: the Address is never dropped here. The coordinate
+	// choice (prefer the IP, fall back to the green name, or freeze on the IP
+	// once committed) is topology's call (ResolveGreenCoordinate).
 	ipTargets := make([]domain.InstanceObservation, 0, len(byName))
 	for member, probe := range byName {
 		if probe.Address == "" {
@@ -57,19 +61,40 @@ func (o *Observer) ProbeGreenMembers(ctx context.Context, resource *v1alpha1.PgB
 		})
 	}
 	if len(ipTargets) > 0 {
-		ipReachable := o.Monitor.ProbeGreen(ctx, resource, ipTargets)
+		reachable := make(map[string]bool, len(ipTargets))
+		for attempt := 0; attempt < greenIPProbeAttempts; attempt++ {
+			pending := make([]domain.InstanceObservation, 0, len(ipTargets))
+			for _, t := range ipTargets {
+				if !reachable[t.Name] {
+					pending = append(pending, t)
+				}
+			}
+			if len(pending) == 0 {
+				break
+			}
+			ipProbe := o.Monitor.ProbeGreen(ctx, resource, pending)
+			for member, ip := range ipProbe {
+				if ip.Reachable {
+					reachable[member] = true
+				}
+			}
+		}
 		for member, probe := range byName {
 			if probe.Address == "" {
 				continue
 			}
-			if ip, ok := ipReachable[member]; !ok || !ip.Reachable {
-				probe.Address = ""
-				byName[member] = probe
-			}
+			probe.IPReachable = reachable[member]
+			byName[member] = probe
 		}
 	}
 	return byName
 }
+
+// greenIPProbeAttempts is how many consecutive direct-IP probes must all fail
+// before the green IP is reported unreachable. A single failure never condemns
+// it — the design's "3 consecutive failures" rule so a transient blip in fast
+// mode does not flip the reported reachability.
+const greenIPProbeAttempts = 3
 
 // GreenMemberPort returns the green member's RDS-reported port, falling back to
 // the CR discovery port when RDS did not report one.
@@ -147,17 +172,26 @@ func greenReadWriteProbe(ctx context.Context, db *sql.DB) domain.GreenProbe {
 }
 
 // BlueGreenObservation is what the observe layer knows about an in-flight
-// blue/green switch this reconcile: deployment presence, the blue->green
-// coordinate map, switchover progress, and the source-0/1/2 probe signals.
-// topology decides on these; it does not re-derive them.
+// blue/green switch this reconcile: deployment presence, the raw per-member
+// green coordinate signals (IP, IP reachability, endpoint name, port),
+// switchover progress, and the source-0/1/2 probe signals. observe reports
+// these facts; topology (ResolveGreenCoordinate) decides the coordinate to
+// publish from them — the layer does not pre-decide IP-vs-name here.
 type BlueGreenObservation struct {
 	// DeploymentKnown is true while describe-blue-green-deployments reports a
 	// deployment for this cluster ARN.
 	DeploymentKnown bool
-	// GreenEndpoints maps blue instance name -> its green counterpart's
-	// stable coordinate (IP when the map is warm, green endpoint name as the
-	// downgrade path). Empty entries mean the map is not usable yet.
-	GreenEndpoints map[string]string
+	// GreenIP maps blue instance name -> its green counterpart's discovered
+	// VPC-internal IP (empty until a probe discovers one). The IP is valid only
+	// inside the cluster VPC.
+	GreenIP map[string]string
+	// GreenIPReachable maps blue instance name -> whether that green IP answered
+	// a direct IP probe this pass (Tier 2, debounced over greenIPProbeAttempts).
+	// Detection only; the coordinate choice is topology's.
+	GreenIPReachable map[string]bool
+	// GreenName maps blue instance name -> its green counterpart's endpoint DNS
+	// name, the pre-jump / degraded coordinate used before (or instead of) the IP.
+	GreenName map[string]string
 	// GreenEndpointPorts maps blue instance name -> its green counterpart's
 	// port. A green cluster can listen on a port other than the CR's discovery
 	// port, so the switch must carry it; missing entries default downstream.
@@ -206,24 +240,24 @@ func (o *Observer) BlueGreenObservation(resource *v1alpha1.PgBouncerAurora, disc
 	// signal; the RDS describe-cache status backs it. Either one confirms.
 	observed.SwitchoverInProgress = switchover.Started || state.SwitchoverInProgress()
 
-	// greenCoordinate prefers the probed VPC-internal IP (which tracks the
-	// green side across the window and any mid-window re-address), and falls
-	// back to the green endpoint name when the IP was not readable — the IP is
-	// only valid inside the VPC, so an unprobed member routes by name.
-	greenCoordinate := func(greenName string) (string, int32) {
-		coordPort := GreenMemberPort(state, greenName, port)
-		if probe, ok := greenProbes[greenName]; ok && probe.Address != "" {
-			return probe.Address, coordPort
-		}
-		return greenName + "." + domainName, coordPort
-	}
-
-	observed.GreenEndpoints = map[string]string{}
+	// Report the raw per-member signals; topology decides the coordinate.
+	// The IP (when a probe discovered it) tracks the green side across the
+	// window and any mid-window re-address, but is valid only inside the VPC;
+	// the green endpoint name is the pre-jump / degraded path. IPReachable is
+	// the debounced Tier-2 result. No IP-vs-name choice is made here.
+	observed.GreenIP = map[string]string{}
+	observed.GreenIPReachable = map[string]bool{}
+	observed.GreenName = map[string]string{}
 	observed.GreenEndpointPorts = map[string]int32{}
 	for blue, green := range state.PairsByBlueInstance {
-		host, greenPort := greenCoordinate(green)
-		observed.GreenEndpoints[blue] = host
-		observed.GreenEndpointPorts[blue] = greenPort
+		observed.GreenName[blue] = green + "." + domainName
+		observed.GreenEndpointPorts[blue] = GreenMemberPort(state, green, port)
+		if probe, ok := greenProbes[green]; ok {
+			if probe.Address != "" {
+				observed.GreenIP[blue] = probe.Address
+			}
+			observed.GreenIPReachable[blue] = probe.IPReachable
+		}
 	}
 
 	// Old-engine detector inputs and the resume gate come from probes: the

@@ -99,7 +99,9 @@ func TestBlueGreenConfirmedSwitchMovesWriterToGreenCoordinate(t *testing.T) {
 	snapshot.BlueGreen = observe.BlueGreenObservation{
 		DeploymentKnown:      true,
 		SwitchoverInProgress: true,
-		GreenEndpoints:       map[string]string{"pg-0": "10.0.0.42", "pg-1": "10.0.0.43"},
+		GreenName:            map[string]string{"pg-0": "pg-0-green.x.rds", "pg-1": "pg-1-green.x.rds"},
+		GreenIP:              map[string]string{"pg-0": "10.0.0.42", "pg-1": "10.0.0.43"},
+		GreenIPReachable:     map[string]bool{"pg-0": true, "pg-1": true},
 	}
 	out := Decide(snapshot)
 	if !out.BlueGreen.Confirmed {
@@ -133,7 +135,9 @@ func TestBlueGreenGreenWriterReadWriteConfirmsSwitch(t *testing.T) {
 	snapshot.BlueGreen = observe.BlueGreenObservation{
 		DeploymentKnown:      true,
 		GreenWriterReadWrite: true, // condition 3: green writer opened for writes
-		GreenEndpoints:       map[string]string{"pg-0": "10.0.0.42"},
+		GreenName:            map[string]string{"pg-0": "pg-0-green.x.rds"},
+		GreenIP:              map[string]string{"pg-0": "10.0.0.42"},
+		GreenIPReachable:     map[string]bool{"pg-0": true},
 	}
 	if out := Decide(snapshot); !out.BlueGreen.Confirmed {
 		t.Fatalf("green writer opening read-write must confirm the switch: %+v", out.BlueGreen)
@@ -145,7 +149,9 @@ func TestBlueGreenSwitchCarriesGreenPortToWriter(t *testing.T) {
 	snapshot.BlueGreen = observe.BlueGreenObservation{
 		DeploymentKnown:      true,
 		SwitchoverInProgress: true,
-		GreenEndpoints:       map[string]string{"pg-0": "10.0.0.42"},
+		GreenName:            map[string]string{"pg-0": "pg-0-green.x.rds"},
+		GreenIP:              map[string]string{"pg-0": "10.0.0.42"},
+		GreenIPReachable:     map[string]bool{"pg-0": true},
 		GreenEndpointPorts:   map[string]int32{"pg-0": 32133}, // green listens on a non-default port
 	}
 	out := Decide(snapshot)
@@ -221,7 +227,9 @@ func TestBlueGreenWriterJumpUsesSoftDrainWhenSet(t *testing.T) {
 	snapshot.BlueGreen = observe.BlueGreenObservation{
 		DeploymentKnown:      true,
 		SwitchoverInProgress: true,
-		GreenEndpoints:       map[string]string{"pg-0": "10.0.0.42"},
+		GreenName:            map[string]string{"pg-0": "pg-0-green.x.rds"},
+		GreenIP:              map[string]string{"pg-0": "10.0.0.42"},
+		GreenIPReachable:     map[string]bool{"pg-0": true},
 	}
 	out := Decide(snapshot)
 	if out.Writer.ApplyMode != contract.ApplyModePauseKillReloadHold {
@@ -237,7 +245,8 @@ func readerInstance(name, endpoint string, port int32) domain.InstancePlan {
 }
 
 func TestReaderBlueGreenJumpUsesSoftDrainEvenInsideWindow(t *testing.T) {
-	sw := BlueGreenSwitch{Confirmed: true, Targets: map[string]string{"pg-1": "10.0.0.43"}}
+	sw := BlueGreenSwitch{Confirmed: true, Targets: map[string]GreenTarget{
+		"pg-1": {IP: "10.0.0.43", IPReachable: true, Name: "pg-1-green.x.rds"}}}
 	slot := DecideReaderBackend(readerInstance("pg-1", "pg-1.x.rds", 5432), sw,
 		AgentTuning{SoftDrainMillis: 30000}, true /* windowActive */, "pg-1.x.rds")
 	if slot.Host != "10.0.0.43" {
@@ -252,10 +261,55 @@ func TestReaderBlueGreenJumpUsesSoftDrainEvenInsideWindow(t *testing.T) {
 }
 
 func TestReaderBlueGreenJumpWithoutSoftDrainStaysReloadInsideWindow(t *testing.T) {
-	sw := BlueGreenSwitch{Confirmed: true, Targets: map[string]string{"pg-1": "10.0.0.43"}}
+	sw := BlueGreenSwitch{Confirmed: true, Targets: map[string]GreenTarget{
+		"pg-1": {IP: "10.0.0.43", IPReachable: true, Name: "pg-1-green.x.rds"}}}
 	slot := DecideReaderBackend(readerInstance("pg-1", "pg-1.x.rds", 5432), sw,
 		AgentTuning{}, true /* windowActive */, "pg-1.x.rds")
 	if slot.ApplyMode != contract.ApplyModeReload {
 		t.Fatalf("without soft drain an in-window reader jump stays a plain reload, got %s", slot.ApplyMode)
+	}
+}
+
+// The ridge (능선) freeze, tested directly: once the coordinate is the green IP,
+// a transient IP-probe miss must not resolve back to the green DNS name.
+func TestResolveGreenCoordinateRidgeModel(t *testing.T) {
+	const name = "pg-1-green.x.rds"
+	// Before the jump: prefer the IP when it answered a probe this pass.
+	if h, _ := ResolveGreenCoordinate(GreenTarget{IP: "10.0.0.43", IPReachable: true, Name: name}, "pg-1.x.rds"); h != "10.0.0.43" {
+		t.Fatalf("reachable IP must be preferred before the jump, got %q", h)
+	}
+	// Before the jump: fall back to the green name when the IP is unreachable.
+	if h, _ := ResolveGreenCoordinate(GreenTarget{IP: "10.0.0.43", IPReachable: false, Name: name}, "pg-1.x.rds"); h != name {
+		t.Fatalf("unreachable IP before the jump must fall back to the name, got %q", h)
+	}
+	// After the jump (currentHost is the green IP): freeze on the IP even when
+	// this pass's probe missed — never flap back to the green name (part-1
+	// crossed; recovery is the part-2 canonical settle, decided elsewhere).
+	if h, _ := ResolveGreenCoordinate(GreenTarget{IP: "10.0.0.43", IPReachable: false, Name: name}, "10.0.0.43"); h != "10.0.0.43" {
+		t.Fatalf("frozen on the green IP must not flap to the name, got %q", h)
+	}
+	// No IP discovered yet: the green name is the only coordinate.
+	if h, _ := ResolveGreenCoordinate(GreenTarget{Name: name}, "pg-1.x.rds"); h != name {
+		t.Fatalf("with no IP the green name is the coordinate, got %q", h)
+	}
+	// The green port is carried through the resolution.
+	if _, p := ResolveGreenCoordinate(GreenTarget{IP: "10.0.0.43", IPReachable: true, Name: name, Port: 32133}, ""); p != 32133 {
+		t.Fatalf("green port must be carried, got %d", p)
+	}
+}
+
+// The flap regression at the consumer: a reader already on the green IP holds
+// there when this pass's IP probe reports unreachable — no backend change, so a
+// plain reload (no re-pause), never a jump to the green DNS name.
+func TestReaderFrozenOnGreenIPDoesNotFlapToName(t *testing.T) {
+	sw := BlueGreenSwitch{Confirmed: true, Targets: map[string]GreenTarget{
+		"pg-1": {IP: "10.0.0.43", IPReachable: false, Name: "pg-1-green.x.rds"}}}
+	slot := DecideReaderBackend(readerInstance("pg-1", "pg-1.x.rds", 5432), sw,
+		AgentTuning{}, true /* windowActive */, "10.0.0.43" /* already on the green IP */)
+	if slot.Host != "10.0.0.43" {
+		t.Fatalf("frozen reader must stay on the green IP, not flap to the name, got %q", slot.Host)
+	}
+	if slot.ApplyMode != contract.ApplyModeReload {
+		t.Fatalf("no coordinate change means a plain reload (no re-pause), got %s", slot.ApplyMode)
 	}
 }

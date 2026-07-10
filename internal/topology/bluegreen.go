@@ -28,11 +28,15 @@ func DecideReaderBackend(instance domain.InstancePlan, sw BlueGreenSwitch, tunin
 	targetPort := instance.Port
 	jumpingToGreen := false
 	if sw.Confirmed {
-		if green, ok := sw.Targets[instance.Name]; ok && green != "" {
-			target = green
-			jumpingToGreen = true
-			if p, ok := sw.TargetPorts[instance.Name]; ok && p > 0 {
-				targetPort = p
+		if gt, ok := sw.Targets[instance.Name]; ok {
+			// Resolve the green coordinate from this reader's current backend
+			// host so the ridge freeze holds it on the green IP once jumped.
+			if host, port := ResolveGreenCoordinate(gt, currentHost); host != "" {
+				target = host
+				jumpingToGreen = true
+				if port > 0 {
+					targetPort = port
+				}
 			}
 		}
 	}
@@ -100,26 +104,51 @@ func BlueGreenSwitchDesired(snapshot Snapshot) BlueGreenSwitch {
 }
 
 // confirmedSwitch builds the confirmed decision: map every blue instance to its
-// green counterpart's coordinate (host + port) for the bulk backend jump. When
-// no usable green coordinate is warm yet it still confirms but with empty
-// targets, tagging the reason so the caller can surface the degraded state
-// rather than guess a target.
+// green counterpart's raw coordinate signals (IP, IP reachability, endpoint
+// name, port) for the bulk backend jump. The consumer resolves the host to
+// publish via ResolveGreenCoordinate. When no green coordinate is warm yet
+// (cold cache: no pairs known) it still confirms but with empty targets,
+// tagging the reason so the caller can surface the degraded state.
 func confirmedSwitch(bg observe.BlueGreenObservation, reason string) BlueGreenSwitch {
-	targets := map[string]string{}
-	targetPorts := map[string]int32{}
-	for blue, green := range bg.GreenEndpoints {
-		if green == "" {
+	targets := map[string]GreenTarget{}
+	for blue, name := range bg.GreenName {
+		gt := GreenTarget{
+			IP:          bg.GreenIP[blue],
+			IPReachable: bg.GreenIPReachable[blue],
+			Name:        name,
+			Port:        bg.GreenEndpointPorts[blue],
+		}
+		if gt.IP == "" && gt.Name == "" {
 			continue
 		}
-		targets[blue] = green
-		if p, ok := bg.GreenEndpointPorts[blue]; ok && p > 0 {
-			targetPorts[blue] = p
-		}
+		targets[blue] = gt
 	}
 	if len(targets) == 0 {
 		reason = fmt.Sprintf("%s (no usable green coordinates yet)", reason)
 	}
-	return BlueGreenSwitch{Confirmed: true, Reason: reason, Targets: targets, TargetPorts: targetPorts}
+	return BlueGreenSwitch{Confirmed: true, Reason: reason, Targets: targets}
+}
+
+// ResolveGreenCoordinate picks the host+port to publish for a blue instance's
+// green counterpart from its raw signals, applying the ridge (능선) model.
+// currentHost is the deployment's currently-published backend host.
+//
+//   - Freeze (part-1 ridge crossed): once the deployment already points at the
+//     green IP, never flap back to the green DNS name — hold the IP. Only the
+//     part-2 settle to the canonical name (decided elsewhere, latest-wins)
+//     moves off it. This is what stops the IP<->green-name oscillation that a
+//     single transient IP-probe miss would otherwise cause in 100ms fast mode.
+//   - Otherwise prefer the IP when it answered a direct probe this pass, and
+//     fall back to the green endpoint name when it did not (the degraded path,
+//     valid before the IP is confirmed / when the IP is only reachable by name).
+func ResolveGreenCoordinate(t GreenTarget, currentHost string) (string, int32) {
+	if t.IP != "" && currentHost == t.IP {
+		return t.IP, t.Port // frozen on the green IP (part-1 ridge crossed)
+	}
+	if t.IP != "" && t.IPReachable {
+		return t.IP, t.Port
+	}
+	return t.Name, t.Port
 }
 
 // blueGreenWriterOverride overlays the blue/green switch on the failover-decided
@@ -133,32 +162,36 @@ func confirmedSwitch(bg observe.BlueGreenObservation, reason string) BlueGreenSw
 func blueGreenWriterOverride(snapshot Snapshot, out Decision) WriterTarget {
 	writer := out.Writer
 	if out.BlueGreen.Confirmed {
-		if green, blue := blueGreenWriterTarget(snapshot, out); green != "" {
-			tuning := snapshot.AgentTuning.WithDefaults()
-			timeoutSeconds := writer.TimeoutSeconds
-			if timeoutSeconds == 0 {
-				timeoutSeconds = 30
-			}
-			backendPort := writer.Port
-			if p, ok := out.BlueGreen.TargetPorts[blue]; ok && p > 0 {
-				backendPort = p
-			}
-			// The writer's jump to green drains long write transactions with the
-			// soft drain when set, so they finish before a kill; failover keeps
-			// the shorter drain.
-			drainMillis := tuning.DrainMillis
-			if tuning.SoftDrainMillis > 0 {
-				drainMillis = tuning.SoftDrainMillis
-			}
-			writer = WriterTarget{
-				Known:                   true,
-				Host:                    green,
-				Port:                    backendPort,
-				ApplyMode:               contract.ApplyModePauseKillReloadHold,
-				KillPolicy:              contract.KillPolicyActive,
-				DrainMillis:             drainMillis,
-				PausePhaseTimeoutMillis: tuning.PausePhaseTimeoutMillis,
-				TimeoutSeconds:          timeoutSeconds,
+		if gt, ok := blueGreenWriterTarget(snapshot, out); ok {
+			// Resolve from the writer's current backend host so the ridge freeze
+			// holds it on the green IP once jumped (never flapping to green-DNS).
+			if green, greenPort := ResolveGreenCoordinate(gt, snapshot.CurrentWriterBackendHost); green != "" {
+				tuning := snapshot.AgentTuning.WithDefaults()
+				timeoutSeconds := writer.TimeoutSeconds
+				if timeoutSeconds == 0 {
+					timeoutSeconds = 30
+				}
+				backendPort := writer.Port
+				if greenPort > 0 {
+					backendPort = greenPort
+				}
+				// The writer's jump to green drains long write transactions with
+				// the soft drain when set, so they finish before a kill; failover
+				// keeps the shorter drain.
+				drainMillis := tuning.DrainMillis
+				if tuning.SoftDrainMillis > 0 {
+					drainMillis = tuning.SoftDrainMillis
+				}
+				writer = WriterTarget{
+					Known:                   true,
+					Host:                    green,
+					Port:                    backendPort,
+					ApplyMode:               contract.ApplyModePauseKillReloadHold,
+					KillPolicy:              contract.KillPolicyActive,
+					DrainMillis:             drainMillis,
+					PausePhaseTimeoutMillis: tuning.PausePhaseTimeoutMillis,
+					TimeoutSeconds:          timeoutSeconds,
+				}
 			}
 		}
 	}
@@ -209,20 +242,20 @@ func blueGreenWriterOverride(snapshot Snapshot, out Decision) WriterTarget {
 	return writer
 }
 
-// blueGreenWriterTarget resolves the green coordinate for the current writer:
+// blueGreenWriterTarget resolves the green target for the current writer:
 // prefer the mapping keyed by the trusted writer instance, fall back to the
 // currently published backend's mapping when topology is already unreadable.
-// Returns the green host and the blue instance name it mapped from (for the
-// port lookup); an empty host means no target.
-func blueGreenWriterTarget(snapshot Snapshot, out Decision) (string, string) {
+// Returns the matched green target's raw signals and whether one was found; the
+// caller resolves the host+port via ResolveGreenCoordinate.
+func blueGreenWriterTarget(snapshot Snapshot, out Decision) (GreenTarget, bool) {
 	if len(out.BlueGreen.Targets) == 0 {
-		return "", ""
+		return GreenTarget{}, false
 	}
 	if out.Writer.Known {
 		for _, instance := range snapshot.Discovered {
 			if instance.Endpoint == out.Writer.Host {
-				if green, ok := out.BlueGreen.Targets[instance.Name]; ok {
-					return green, instance.Name
+				if gt, ok := out.BlueGreen.Targets[instance.Name]; ok {
+					return gt, true
 				}
 			}
 		}
@@ -240,17 +273,16 @@ func blueGreenWriterTarget(snapshot Snapshot, out Decision) (string, string) {
 		}
 		if len(matchedBlues) > 0 {
 			sort.Strings(matchedBlues)
-			blue := matchedBlues[0]
-			return out.BlueGreen.Targets[blue], blue
+			return out.BlueGreen.Targets[matchedBlues[0]], true
 		}
 	}
 	// Single-entry maps are unambiguous even without a name match.
 	if len(out.BlueGreen.Targets) == 1 {
-		for blue, green := range out.BlueGreen.Targets {
-			return green, blue
+		for _, gt := range out.BlueGreen.Targets {
+			return gt, true
 		}
 	}
-	return "", ""
+	return GreenTarget{}, false
 }
 
 // ── SWITCH CONDUCTING (decision) ─────────────────────────────────────────────
