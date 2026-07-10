@@ -22,6 +22,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 )
 
 // ConfigMapSource watches a single named ConfigMap and emits every valid
@@ -55,8 +56,12 @@ func (s *ConfigMapSource) Run(ctx context.Context, out chan contract.DesiredConf
 		}
 		desired, err := contract.ParseDesiredConfigMap(cm.Data)
 		if err != nil {
-			s.Log.Error(err, "desired configmap is invalid; keeping current config",
-				"configmap", cm.Name)
+			logging.Error(s.Log, logging.Event{
+				Summary: "desired configmap rejected",
+				Detail:  "the ConfigMap failed contract validation; ignoring it so a malformed desired state cannot overwrite the working config",
+				Attrs:   []any{"configmap", cm.Name},
+				Err:     err,
+			})
 			return
 		}
 		send(ctx, out, desired)
@@ -94,11 +99,21 @@ func (s *FileSource) Run(ctx context.Context, out chan contract.DesiredConfigMap
 	for {
 		stamp, data, err := s.read()
 		if err != nil {
-			s.Log.Error(err, "reading desired files failed; keeping current config", "dir", s.Dir)
+			logging.Error(s.Log, logging.Event{
+				Summary: "desired files read failed",
+				Detail:  "failed to read the desired files directory; keeping the current config",
+				Attrs:   []any{"dir", s.Dir},
+				Err:     err,
+			})
 		} else if stamp != lastStamp {
 			desired, err := contract.ParseDesiredConfigMap(data)
 			if err != nil {
-				s.Log.Error(err, "desired files are invalid; keeping current config", "dir", s.Dir)
+				logging.Error(s.Log, logging.Event{
+					Summary: "desired files rejected",
+					Detail:  "the desired files failed contract validation; keeping the current config",
+					Attrs:   []any{"dir", s.Dir},
+					Err:     err,
+				})
 			} else {
 				send(ctx, out, desired)
 			}

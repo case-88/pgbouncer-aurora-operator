@@ -16,6 +16,7 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 )
@@ -176,7 +177,11 @@ func (r *PgBouncerAuroraReconciler) finishWriter(ctx context.Context, resource *
 	if actions.WindowChanged {
 		resource.Status.BlueGreenWindow = actions.NextBlueGreenWindow
 		if actions.WindowLog != "" {
-			log.Info(actions.WindowLog, "reason", actions.NextBlueGreenWindow.Reason)
+			logging.Info(log, logging.Event{
+				Summary: "blue-green window changed",
+				Detail:  actions.WindowLog,
+				Attrs:   []any{"reason", actions.NextBlueGreenWindow.Reason},
+			})
 		}
 	}
 	if actions.RequestMetadataRefresh {
@@ -239,8 +244,11 @@ func (r *PgBouncerAuroraReconciler) ensureReaderDesiredConfig(ctx context.Contex
 	if !changed {
 		return nil
 	}
-	log.Info("published reader desired config",
-		"instance", instance.Name, "backendHost", target.Host, "applyMode", string(target.ApplyMode))
+	logging.Info(log, logging.Event{
+		Summary: "reader desired config published",
+		Detail:  "Reader backend target or config changed, so published a new ConfigMap generation to apply",
+		Attrs:   []any{"instance", instance.Name, "backendHost", target.Host, "applyMode", string(target.ApplyMode)},
+	})
 	return r.Writer.ApplyDesiredConfigMap(ctx, resource, desired)
 }
 
@@ -290,7 +298,10 @@ func (r *PgBouncerAuroraReconciler) demoteFormerReaderOfWriter(ctx context.Conte
 	if deployment.Spec.Template.Labels[render.LabelTraffic] == render.TrafficNoneValue {
 		return nil
 	}
-	log.Info("demoting former reader deployment of the new writer to traffic=none",
-		"deployment", name, "instance", writerName)
+	logging.Info(log, logging.Event{
+		Summary: "former reader demoted",
+		Detail:  "Set traffic=none on the former reader deployment of the instance now promoted to writer, removing it from traffic",
+		Attrs:   []any{"deployment", name, "instance", writerName},
+	})
 	return r.patchDeploymentTemplateRole(ctx, resource, writerName, v1alpha1.RoleReader, render.TrafficNoneValue)
 }

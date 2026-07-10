@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 )
 
 // Pinger is the readiness probe target, satisfied by the admin client.
@@ -49,12 +51,18 @@ func (t *Tracker) Run(ctx context.Context) {
 		if err := t.Admin.Ping(ctx); err != nil {
 			t.failures++
 			if t.failures >= threshold && t.ready.Swap(false) {
-				t.Log.Info("admin control plane lost; agent is NotReady", "error", err.Error())
+				logging.Info(t.Log, logging.Event{
+					Summary: "control plane lost",
+					Detail:  "consecutive ping failures hit the threshold; the admin control plane is unusable, flipping the agent to NotReady",
+					Attrs:   []any{"error", err.Error()},
+				})
 			}
 		} else {
 			t.failures = 0
 			if !t.ready.Swap(true) {
-				t.Log.Info("admin control plane usable; agent is Ready")
+				logging.Info(t.Log, logging.Event{
+					Summary: "control plane recovered",
+				})
 			}
 		}
 		select {

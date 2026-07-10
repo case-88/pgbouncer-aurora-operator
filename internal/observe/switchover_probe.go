@@ -9,6 +9,7 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/postgres"
 )
 
@@ -56,22 +57,33 @@ func (o *Observer) ProbeSwitchoverStatus(ctx context.Context, resource *v1alpha1
 	probe, err := o.Monitor.ProbeSwitchoverMetadata(ctx, resource, endpoint, port)
 	sig := SwitchoverSignal{Queried: true}
 	if err != nil {
-		log.V(1).Info("source0 fast-switchover probe errored; source1 leads", "error", err)
+		logging.Debug(log, logging.Event{
+			Summary: "source0 fast-switchover probe errored; source1 leads",
+			Attrs:   []any{"error", err},
+		})
 		return sig
 	}
 	sig.Capable = probe.Capable
 	if !probe.Capable {
 		// Older Aurora PG without the function: this is a clean capability gap,
 		// not an alpha problem — source 1 leads.
-		log.V(1).Info("source0 fast-switchover function absent; source1 leads")
+		logging.Debug(log, logging.Event{
+			Summary: "source0 fast-switchover function absent; source1 leads",
+			Detail:  "this server lacks the fast-switchover metadata function (older Aurora PG), so source1 leads the decision",
+		})
 		return sig
 	}
 	if len(probe.Rows) == 0 {
-		log.V(1).Info("source0 fast-switchover returned no rows; source1 leads")
+		logging.Debug(log, logging.Event{
+			Summary: "source0 fast-switchover returned no rows; source1 leads",
+		})
 		return sig
 	}
 	if !hasTargetRow(probe.Rows) {
-		log.V(1).Info("source0 fast-switchover returned no target row; source1 leads")
+		logging.Debug(log, logging.Event{
+			Summary: "source0 fast-switchover returned no target row; source1 leads",
+			Detail:  "the fast-switchover result has no TARGET (green) row, so source1 leads the decision",
+		})
 		return sig
 	}
 	sig.OK = true

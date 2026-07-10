@@ -94,7 +94,7 @@ type BlueGreenSwitch struct {
 
 // GreenTarget carries a blue instance's green counterpart's raw coordinate
 // signals so the consumer can pick the host to publish and apply the ridge
-// (능선) freeze from the deployment's current backend host.
+// freeze from the deployment's current backend host.
 type GreenTarget struct {
 	// IP is the green member's discovered VPC-internal IP ("" if none yet).
 	IP string

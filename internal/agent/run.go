@@ -50,10 +50,19 @@ func runInit(ctx context.Context, opts Options, log logr.Logger) error {
 	// generation and skip a redundant startup RELOAD. Best-effort: a write failure
 	// only costs that one reload, so it must not block PgBouncer's boot.
 	if err := writeFileAtomic(generationMarkerPath(opts), strconv.FormatInt(desired.Desired.DesiredGeneration, 10)); err != nil {
-		log.Info("could not write applied-generation marker; sidecar will apply the boot generation once", "error", err.Error())
+		logging.Info(log, logging.Event{
+			Summary: "marker write failed",
+			Detail:  "failed to record the generation marker the init container materialized (best-effort); the sidecar will apply the boot generation once",
+			Attrs:   []any{"error", err.Error()},
+		})
 	}
-	log.Info("initialized pgbouncer.ini", "path", opts.PGBouncerINIPath,
-		"generation", desired.Desired.DesiredGeneration, "backendHost", desired.Desired.ExpectedBackendHost)
+	logging.Info(log, logging.Event{
+		Summary: "pgbouncer.ini initialized",
+		Attrs: []any{
+			"path", opts.PGBouncerINIPath,
+			"generation", desired.Desired.DesiredGeneration, "backendHost", desired.Desired.ExpectedBackendHost,
+		},
+	})
 
 	if opts.ManagerSecretDir != "" {
 		content, err := renderUserlist(opts)
@@ -63,7 +72,10 @@ func runInit(ctx context.Context, opts Options, log logr.Logger) error {
 		if err := writeFileAtomic(opts.UserlistPath, content); err != nil {
 			return fmt.Errorf("write userlist: %w", err)
 		}
-		log.Info("initialized userlist", "path", opts.UserlistPath)
+		logging.Info(log, logging.Event{
+			Summary: "userlist initialized",
+			Attrs:   []any{"path", opts.UserlistPath},
+		})
 	}
 	return nil
 }
@@ -168,8 +180,13 @@ func runSidecar(ctx context.Context, opts Options, log logr.Logger) error {
 		errCh <- nil
 	}()
 
-	log.Info("agent started", "mode", ModeRun,
-		"desiredSource", desiredSourceName(opts), "ack", opts.AckMode, "readyAddr", opts.ReadyAddr)
+	logging.Info(log, logging.Event{
+		Summary: "agent started",
+		Attrs: []any{
+			"mode", ModeRun,
+			"desiredSource", desiredSourceName(opts), "ack", opts.AckMode, "readyAddr", opts.ReadyAddr,
+		},
+	})
 
 	select {
 	case <-runCtx.Done():

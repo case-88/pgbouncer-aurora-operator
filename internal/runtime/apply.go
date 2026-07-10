@@ -266,7 +266,10 @@ func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1a
 	// what was being attempted. V(1) keeps it out of normal production output;
 	// the "apply completed" / event line below is the one logged on success.
 	if eventReport.Event != "" {
-		log.V(1).Info("applying " + topologyEventMessage(eventReport))
+		logging.Debug(log, logging.Event{
+			Summary: "apply initiated",
+			Detail:  "recording what is about to be applied: " + topologyEventMessage(eventReport),
+		})
 	}
 	applyStarted := time.Now()
 	applyMissingInstances := domain.CloneMissingInstances(missingInstances)
@@ -276,7 +279,11 @@ func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1a
 	// patch and the later Service apply.
 	if shouldApplyRoleServicesBeforeWorkloads(plan) {
 		if err := r.applyReaderRoleService(ctx, resource, plan); err != nil {
-			log.Error(err, "apply reader role service failed")
+			logging.Error(log, logging.Event{
+				Summary: "reader role service apply failed",
+				Detail:  "failed to switch the Reader Service selector to member-any first when entering reader fallback",
+				Err:     err,
+			})
 			return missingInstances, err
 		}
 	}
@@ -285,36 +292,62 @@ func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1a
 	// rollout-free path; the template apply below is what makes the change
 	// durable across pod restarts.
 	if err := r.patchPodMembership(ctx, resource, plan, applyMissingInstances, now); err != nil {
-		log.Error(err, "patch pod membership failed")
+		logging.Error(log, logging.Event{
+			Summary: "pod membership patch failed",
+			Detail:  "failed to patch live Pod labels to converge Service membership immediately",
+			Err:     err,
+		})
 		return missingInstances, err
 	}
 	if err := r.applyDesiredWorkloads(ctx, resource, plan, fwCtx, agentUpgrade); err != nil {
-		log.Error(err, "apply desired failed")
+		logging.Error(log, logging.Event{
+			Summary: "desired workloads apply failed",
+			Detail:  "failed to apply the desired workloads (Deployment, ConfigMap, Service)",
+			Err:     err,
+		})
 		return missingInstances, err
 	}
 	if err := r.patchMissingPreviousWriterTemplates(ctx, resource, plan, applyMissingInstances, now); err != nil {
-		log.Error(err, "patch missing previous writer templates failed")
+		logging.Error(log, logging.Event{
+			Summary: "missing writer template patch failed",
+			Detail:  "failed to patch templates staging a previous writer that vanished from discovery as a reader",
+			Err:     err,
+		})
 		return missingInstances, err
 	}
 	if err := r.detachRetainedInstanceTemplates(ctx, resource, plan, applyMissingInstances, now); err != nil {
-		log.Error(err, "detach retained instance templates failed")
+		logging.Error(log, logging.Event{
+			Summary: "retained instance detach failed",
+			Detail:  "failed to patch templates detaching a retained instance from traffic",
+			Err:     err,
+		})
 		return missingInstances, err
 	}
 	updatedMissing, err := r.cleanupRemovedInstanceResources(ctx, resource, obs.discovery, plan, obs.discoveryRan, missingInstances, now)
 	if err != nil {
-		log.Error(err, "cleanup removed instance resources failed")
+		logging.Error(log, logging.Event{
+			Summary: "removed instance cleanup failed",
+			Detail:  "failed to clean up resources for an instance removed from the topology",
+			Err:     err,
+		})
 		return missingInstances, err
 	}
 	missingInstances = updatedMissing
 	if err := r.cleanupRetiredReaderResources(ctx, resource, retiredReaderPlan); err != nil {
-		log.Error(err, "cleanup retired reader resources failed")
+		logging.Error(log, logging.Event{
+			Summary: "retired reader cleanup failed",
+			Err:     err,
+		})
 		return missingInstances, err
 	}
 	if err := r.ensureClaimOwnerMidApply(ctx, resource, applyStarted, log); err != nil {
 		return missingInstances, err
 	}
 	if err := r.applyRoleServices(ctx, resource, plan); err != nil {
-		log.Error(err, "apply role services failed")
+		logging.Error(log, logging.Event{
+			Summary: "role services apply failed",
+			Err:     err,
+		})
 		return missingInstances, err
 	}
 	// One apply line. cause is the raw apply reason from shouldApplyPlan.
@@ -332,9 +365,17 @@ func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1a
 	applyFields = append(applyFields, trafficDetachFields(resource, plan, applyMissingInstances, now)...)
 	if eventReport.Event != "" {
 		applyFields = append(applyFields, "cause", applyReason)
-		log.Info(topologyEventMessageForPlan(eventReport, plan, applyMissingInstances), applyFields...)
+		logging.Info(log, logging.Event{
+			Summary: "topology change applied",
+			Detail:  topologyEventMessageForPlan(eventReport, plan, applyMissingInstances),
+			Attrs:   applyFields,
+		})
 	} else {
-		log.Info(applyLogMessageForPlan(resource, plan, applyReason, applyDetail), applyFields...)
+		logging.Info(log, logging.Event{
+			Summary: "apply completed",
+			Detail:  applyLogMessageForPlan(resource, plan, applyReason, applyDetail),
+			Attrs:   applyFields,
+		})
 	}
 	return missingInstances, nil
 }

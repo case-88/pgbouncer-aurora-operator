@@ -14,6 +14,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 )
 
 // Reporter accepts ack snapshots from the apply loop. Implementations must
@@ -68,8 +69,11 @@ func (r *PodAnnotationReporter) Run(ctx context.Context) {
 			return
 		case ack := <-r.updates:
 			if err := r.patch(ctx, ack); err != nil {
-				r.Log.Error(err, "publishing ack annotation failed",
-					"pod", r.PodName, "generation", ack.DesiredGeneration)
+				logging.Error(r.Log, logging.Event{
+					Summary: "ack publish failed",
+					Attrs:   []any{"pod", r.PodName, "generation", ack.DesiredGeneration},
+					Err:     err,
+				})
 			}
 		}
 	}
@@ -99,11 +103,16 @@ type LogReporter struct {
 }
 
 func (r LogReporter) Report(ack contract.AgentAck) {
-	r.Log.Info("ack",
-		"desired", ack.DesiredGeneration, "applied", ack.AppliedGeneration,
-		"phase", string(ack.CurrentPhase), "step", string(ack.CurrentStep),
-		"backendHost", ack.CurrentBackendHost, "pausedAt", timeOrEmpty(ack),
-		"lastError", ack.LastError)
+	logging.Info(r.Log, logging.Event{
+		Summary: "ack reported",
+		Detail:  "the PoC log reporter printed the latest ack snapshot (--ack=log run with no Pod to annotate)",
+		Attrs: []any{
+			"desired", ack.DesiredGeneration, "applied", ack.AppliedGeneration,
+			"phase", string(ack.CurrentPhase), "step", string(ack.CurrentStep),
+			"backendHost", ack.CurrentBackendHost, "pausedAt", timeOrEmpty(ack),
+			"lastError", ack.LastError,
+		},
+	})
 }
 
 func timeOrEmpty(ack contract.AgentAck) string {

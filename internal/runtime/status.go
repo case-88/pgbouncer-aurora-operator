@@ -15,6 +15,7 @@ import (
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 )
 
@@ -147,7 +148,10 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 		monitorLog := ctrl.Log.WithName("observe.health").WithValues("namespace", resource.Namespace, "cr", resource.Name)
 		logHealthTransitions(monitorLog, plan.Instances, healthDiff)
 		if fallbackMessage != "" {
-			ctrl.LoggerFrom(ctx).Info(fallbackMessage)
+			logging.Info(ctrl.LoggerFrom(ctx), logging.Event{
+				Summary: "reader fallback changed",
+				Detail:  fallbackMessage,
+			})
 		}
 	}
 	return err

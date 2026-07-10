@@ -62,23 +62,34 @@ func run(raw rawOptions) error {
 
 	opts, err := resolveOptions(raw)
 	if err != nil {
-		setupLog.Error(err, "invalid options")
+		oplogging.Error(setupLog, oplogging.Event{
+			Summary: "options validation failed",
+			Detail:  "Invalid option found while parsing command-line flags and environment variables.",
+			Err:     err,
+		})
 		return err
 	}
-	// The operator is namespace-scoped, so the namespace is stated once here (in
-	// the message, since per-line namespace fields are suppressed by the pretty
-	// encoder) instead of repeated on every reconcile/scheduler line.
-	setupLog.Info(fmt.Sprintf("operator starting in namespace %q", opts.watchNamespace),
-		"watchName", opts.watchTarget,
-		"logFormat", opts.logFormat,
-	)
+	// The operator is namespace-scoped, so the namespace is stated once here (as an
+	// Attr, since per-line namespace fields are suppressed by the pretty encoder)
+	// instead of repeated on every reconcile/scheduler line.
+	oplogging.Info(setupLog, oplogging.Event{
+		Summary: "operator starting",
+		Attrs: []any{
+			"namespace", opts.watchNamespace,
+			"watchName", opts.watchTarget,
+			"logFormat", opts.logFormat,
+		},
+	})
 
 	kubernetesConfig := ctrl.GetConfigOrDie()
 	leaderElectionID, operatorID := resolveOperatorIdentity(kubernetesConfig, opts)
 
 	mgr, err := buildManager(kubernetesConfig, opts, leaderElectionID)
 	if err != nil {
-		setupLog.Error(err, "unable to start manager")
+		oplogging.Error(setupLog, oplogging.Event{
+			Summary: "manager build failed",
+			Err:     err,
+		})
 		return err
 	}
 	kubernetesAPIReader, err := newKubernetesAPIReader(kubernetesConfig, client.Options{
@@ -86,16 +97,25 @@ func run(raw rawOptions) error {
 		Mapper: mgr.GetRESTMapper(),
 	}, opts.kubernetesAPITimeout)
 	if err != nil {
-		setupLog.Error(err, "unable to create Kubernetes API reader")
+		oplogging.Error(setupLog, oplogging.Event{
+			Summary: "kubernetes API reader creation failed",
+			Detail:  "Could not create the Kubernetes API reader that reads directly from the API server, bypassing the cache.",
+			Err:     err,
+		})
 		return err
 	}
 	if err := registerComponents(mgr, kubernetesAPIReader, opts, operatorID); err != nil {
 		return err
 	}
 
-	setupLog.Info("starting manager")
+	oplogging.Info(setupLog, oplogging.Event{
+		Summary: "manager starting",
+	})
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
-		setupLog.Error(err, "problem running manager")
+		oplogging.Error(setupLog, oplogging.Event{
+			Summary: "manager run failed",
+			Err:     err,
+		})
 		return err
 	}
 	return nil
@@ -107,30 +127,46 @@ func resolveOperatorIdentity(kubernetesConfig *rest.Config, opts options) (leade
 	detectedIdentity := deploymentIdentity{}
 	identityReader, err := newKubernetesAPIReader(kubernetesConfig, client.Options{Scheme: scheme}, opts.kubernetesAPITimeout)
 	if err != nil {
-		setupLog.Error(err, "unable to create identity reader; operator identity will use fallback")
+		oplogging.Error(setupLog, oplogging.Event{
+			Summary: "identity reader creation failed",
+			Detail:  "Could not create the API reader used to detect the operator identity; falling back to default identity values.",
+			Err:     err,
+		})
 	} else {
 		detectedIdentity, err = detectDeploymentIdentity(context.Background(), identityReader, os.Getenv("POD_NAMESPACE"), os.Getenv("POD_NAME"))
 		if err != nil {
-			setupLog.Error(err, "unable to detect Deployment identity; operator identity will use fallback")
+			oplogging.Error(setupLog, oplogging.Event{
+				Summary: "deployment identity detection failed",
+				Detail:  "Could not detect the Deployment the operator belongs to; falling back to default identity values.",
+				Err:     err,
+			})
 		}
 	}
 	leaderElectionID, leaderElectionSource := effectiveLeaderElectionID(opts.leaderElectionIDFlag, detectedIdentity)
 	operatorID, operatorIDSource := effectiveOperatorID(opts.operatorIDFlag, detectedIdentity, leaderElectionID)
 	if operatorIDSource == "fallback" || leaderElectionSource == "fallback" {
-		setupLog.Error(fmt.Errorf("operator identity fallback in use"), "operator ownership claim protection or leader election may be ineffective for multiple operator Deployments; set --operator-id and --leader-election-id or enable Deployment identity detection",
+		oplogging.Error(setupLog, oplogging.Event{
+			Summary: "operator identity using fallback",
+			Detail:  "In multi-operator-Deployment setups, ownership-claim protection or leader election may be invalidated. Specify --operator-id and --leader-election-id, or enable Deployment identity detection.",
+			Attrs: []any{
+				"operatorID", operatorID,
+				"operatorIDSource", operatorIDSource,
+				"leaderElectionIDSource", leaderElectionSource,
+			},
+			Err: fmt.Errorf("operator identity fallback in use"),
+		})
+	}
+	oplogging.Info(setupLog, oplogging.Event{
+		Summary: "operator identity configured",
+		Attrs: []any{
 			"operatorID", operatorID,
 			"operatorIDSource", operatorIDSource,
+			"leaderElectionID", leaderElectionID,
 			"leaderElectionIDSource", leaderElectionSource,
-		)
-	}
-	setupLog.Info("operator identity configured",
-		"operatorID", operatorID,
-		"operatorIDSource", operatorIDSource,
-		"leaderElectionID", leaderElectionID,
-		"leaderElectionIDSource", leaderElectionSource,
-		"claimTTL", opts.operatorClaimTTL.String(),
-		"claimRenewInterval", opts.operatorClaimRenewInterval.String(),
-	)
+			"claimTTL", opts.operatorClaimTTL.String(),
+			"claimRenewInterval", opts.operatorClaimRenewInterval.String(),
+		},
+	})
 	return leaderElectionID, operatorID
 }
 
@@ -191,7 +227,11 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 	// image needs resolving (flag/env first, own container image otherwise).
 	agentImage, err := resolveAgentImage(kubernetesAPIReader, opts)
 	if err != nil {
-		setupLog.Error(err, "unable to resolve the config-agent image; set --agent-image or AGENT_IMAGE")
+		oplogging.Error(setupLog, oplogging.Event{
+			Summary: "agent image resolution failed",
+			Detail:  "Could not determine the config-agent container image. Specify --agent-image or AGENT_IMAGE.",
+			Err:     err,
+		})
 		return err
 	}
 	writer := &apply.WriterApplier{
@@ -202,7 +242,10 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 		},
 		Log: ctrl.Log.WithName("apply.writer"),
 	}
-	setupLog.Info("writer active", "agentImage", agentImage)
+	oplogging.Info(setupLog, oplogging.Event{
+		Summary: "writer active",
+		Attrs:   []any{"agentImage", agentImage},
+	})
 	fastModeWindows := oprt.NewFastModeWindowRegistry(ctrl.Log.WithName("runtime.schedule"))
 	reconciler := &oprt.PgBouncerAuroraReconciler{
 		Client:         mgr.GetClient(),
@@ -226,7 +269,10 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 		FastModeWindows:         fastModeWindows,
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "unable to create controller")
+		oplogging.Error(setupLog, oplogging.Event{
+			Summary: "controller setup failed",
+			Err:     err,
+		})
 		return err
 	}
 	if err := mgr.Add(&oprt.Scheduler{
@@ -241,7 +287,10 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 		Ownership:           ownership,
 		FastModeWindows:     fastModeWindows,
 	}); err != nil {
-		setupLog.Error(err, "unable to add scheduler")
+		oplogging.Error(setupLog, oplogging.Event{
+			Summary: "scheduler registration failed",
+			Err:     err,
+		})
 		return err
 	}
 	if metadataResolver != nil {
@@ -258,16 +307,25 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 			Completions: rdsMetadataCompletions,
 			Ownership:   ownership,
 		}); err != nil {
-			setupLog.Error(err, "unable to add RDS metadata worker")
+			oplogging.Error(setupLog, oplogging.Event{
+				Summary: "RDS metadata worker registration failed",
+				Err:     err,
+			})
 			return err
 		}
 	}
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
-		setupLog.Error(err, "unable to set up health check")
+		oplogging.Error(setupLog, oplogging.Event{
+			Summary: "health check setup failed",
+			Err:     err,
+		})
 		return err
 	}
 	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
-		setupLog.Error(err, "unable to set up ready check")
+		oplogging.Error(setupLog, oplogging.Event{
+			Summary: "ready check setup failed",
+			Err:     err,
+		})
 		return err
 	}
 	return nil
@@ -304,7 +362,11 @@ func resolveAgentImage(reader client.Reader, opts options) (string, error) {
 func buildMetadataResolver(opts options) *observe.RDSMetadataResolver {
 	metadataResolver, err := observe.NewRDSMetadataResolver(context.Background(), opts.awsRegion)
 	if err != nil {
-		setupLog.Error(err, "unable to initialize RDS metadata resolver; zone-aware AZ enrichment will be unavailable")
+		oplogging.Error(setupLog, oplogging.Event{
+			Summary: "RDS metadata resolver init failed",
+			Detail:  "Could not initialize the RDS metadata resolver; availability-zone (AZ) enrichment is unavailable.",
+			Err:     err,
+		})
 		return nil
 	}
 	metadataResolver.CacheTTL = rdsMetadataCacheTTL(opts.rdsMetadataRefreshInterval)

@@ -34,23 +34,36 @@ func logDiscoveryFailure(log logr.Logger, resource *v1alpha1.PgBouncerAurora, di
 	frozen := !discovery.Trusted && (failureCount >= threshold || len(resource.Status.LastKnownTopology.Instances) == 0)
 	switch {
 	case frozen:
-		log.Error(logReasonError(discovery.Reason), "discovery degraded: topology frozen after repeated failures",
-			"failureCount", failureCount,
-			"threshold", threshold,
-			"reason", logging.Truncate(discovery.Reason),
-		)
+		logging.Error(log, logging.Event{
+			Summary: "topology frozen",
+			Detail:  "discovery failed repeatedly up to the threshold, so routing is frozen at the last known-good topology",
+			Attrs: []any{
+				"failureCount", failureCount,
+				"threshold", threshold,
+				"reason", logging.Truncate(discovery.Reason),
+			},
+			Err: logReasonError(discovery.Reason),
+		})
 	case discovery.Trusted:
-		log.V(1).Info("discovery hiccup; using cached topology",
-			"failureCount", failureCount,
-			"threshold", threshold,
-			"reason", logging.Truncate(discovery.Reason),
-		)
+		logging.Debug(log, logging.Event{
+			Summary: "discovery hiccup",
+			Detail:  "a transient discovery failure, but the cached topology is still trustworthy so it is used as-is",
+			Attrs: []any{
+				"failureCount", failureCount,
+				"threshold", threshold,
+				"reason", logging.Truncate(discovery.Reason),
+			},
+		})
 	default:
-		log.V(1).Info("discovery failed; awaiting threshold before freezing",
-			"failureCount", failureCount,
-			"threshold", threshold,
-			"reason", logging.Truncate(discovery.Reason),
-		)
+		logging.Debug(log, logging.Event{
+			Summary: "discovery failed",
+			Detail:  "discovery failed but is still below the threshold, so routing is not frozen yet",
+			Attrs: []any{
+				"failureCount", failureCount,
+				"threshold", threshold,
+				"reason", logging.Truncate(discovery.Reason),
+			},
+		})
 	}
 }
 
@@ -591,24 +604,38 @@ func logHealthTransitions(log logr.Logger, plans []domain.InstancePlan, diff hea
 	for _, transition := range diff.Healthy {
 		switch {
 		case transition.Healthy && transition.Joined:
-			log.Info(fmt.Sprintf("backend healthy: %s became healthy (%d/%d healthy)", transition.Name, effectiveHealthy, effectiveInstances))
+			logging.Info(log, logging.Event{
+				Summary: "backend became healthy",
+				Detail:  fmt.Sprintf("%s joined already healthy from its first status record (healthy %d/%d)", transition.Name, effectiveHealthy, effectiveInstances),
+			})
 		case transition.Healthy:
-			log.Info(fmt.Sprintf("backend healthy: %s recovered (%d/%d healthy)", transition.Name, effectiveHealthy, effectiveInstances))
+			logging.Info(log, logging.Event{
+				Summary: "backend recovered",
+				Detail:  fmt.Sprintf("%s recovered to healthy (healthy %d/%d)", transition.Name, effectiveHealthy, effectiveInstances),
+			})
 		default:
 			kind := strings.TrimSpace(transition.FailureKind)
 			if kind != "" {
 				kind = " " + kind
 			}
-			log.Info(fmt.Sprintf("backend unhealthy: %s%s (%d/%d healthy)", transition.Name, kind, effectiveHealthy, effectiveInstances),
-				"reason", logging.Truncate(transition.Reason),
-			)
+			logging.Info(log, logging.Event{
+				Summary: "backend unhealthy",
+				Detail:  fmt.Sprintf("%s turned unhealthy%s (healthy %d/%d)", transition.Name, kind, effectiveHealthy, effectiveInstances),
+				Attrs:   []any{"reason", logging.Truncate(transition.Reason)},
+			})
 		}
 	}
 	for _, changed := range diff.ReadyChanged {
-		log.V(1).Info("backend readiness changed: " + changed)
+		logging.Debug(log, logging.Event{
+			Summary: "backend readiness changed",
+			Detail:  "ready replica count changed: " + changed,
+		})
 	}
 	for _, changed := range diff.FailureChanged {
-		log.V(1).Info("backend probe detail changed: " + changed)
+		logging.Debug(log, logging.Event{
+			Summary: "backend probe detail changed",
+			Detail:  "probe failure detail changed: " + changed,
+		})
 	}
 }
 

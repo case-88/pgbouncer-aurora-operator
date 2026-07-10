@@ -14,6 +14,7 @@ import (
 
 	"github.com/case-88/pgbouncer-aurora-operator/internal/agent/admin"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 )
 
 // AdminAPI is the slice of the admin client the applier drives. It is an
@@ -130,8 +131,11 @@ func (a *Applier) Run(ctx context.Context, desired <-chan contract.DesiredConfig
 		// no ini diff) and no redundant startup RELOAD is issued.
 		t := a.clock()
 		lastSuccess = &t
-		a.Log.V(1).Info("seeded applied generation from init; skipping redundant startup reload",
-			"generation", applied)
+		logging.Debug(a.Log, logging.Event{
+			Summary: "startup reload skipped",
+			Detail:  "init container already materialized this generation, so the boot config re-apply (RELOAD) is skipped",
+			Attrs:   []any{"generation", applied},
+		})
 	}
 	var lastErr string
 	var lastSpec contract.DesiredConfig
@@ -170,7 +174,11 @@ func (a *Applier) Run(ctx context.Context, desired <-chan contract.DesiredConfig
 			lastSpec = latestSpec
 			if err != nil {
 				lastErr = err.Error()
-				a.Log.Error(err, "apply failed", "generation", latestSpec.DesiredGeneration)
+				logging.Error(a.Log, logging.Event{
+					Summary: "apply failed",
+					Attrs:   []any{"generation", latestSpec.DesiredGeneration},
+					Err:     err,
+				})
 			} else {
 				lastErr = ""
 				t := a.clock()
@@ -202,16 +210,26 @@ func (a *Applier) apply(ctx context.Context, d contract.DesiredConfigMap, incomi
 	applyCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 
-	a.Log.Info("apply started",
-		"generation", spec.DesiredGeneration, "mode", string(spec.ApplyMode),
-		"backendHost", spec.ExpectedBackendHost)
+	logging.Info(a.Log, logging.Event{
+		Summary: "apply started",
+		Attrs: []any{
+			"generation", spec.DesiredGeneration, "mode", string(spec.ApplyMode),
+			"backendHost", spec.ExpectedBackendHost,
+		},
+	})
 
 	if spec.ApplyMode == contract.ApplyModeReload {
 		if err := a.writeAndReload(applyCtx, d, applied, nil); err != nil {
 			return applied, spec, err
 		}
-		a.Log.Info("apply completed", "generation", spec.DesiredGeneration,
-			"mode", string(spec.ApplyMode), "resumed", false, "killedClients", 0)
+		logging.Info(a.Log, logging.Event{
+			Summary: "apply completed",
+			Detail:  "reload mode: rewrote config and issued RELOAD only, no pause",
+			Attrs: []any{
+				"generation", spec.DesiredGeneration,
+				"mode", string(spec.ApplyMode), "resumed", false, "killedClients", 0,
+			},
+		})
 		return spec.DesiredGeneration, spec, nil
 	}
 	if spec.ApplyMode == contract.ApplyModeResume {
@@ -225,8 +243,14 @@ func (a *Applier) apply(ctx context.Context, d contract.DesiredConfigMap, incomi
 			return applied, spec, err
 		}
 		a.heldPausedAt = nil
-		a.Log.Info("apply completed: hold released", "generation", spec.DesiredGeneration,
-			"mode", string(spec.ApplyMode), "resumed", true, "killedClients", 0)
+		logging.Info(a.Log, logging.Event{
+			Summary: "hold released",
+			Detail:  "resume generation released the previous hold via RESUME; no config rewrite or RELOAD",
+			Attrs: []any{
+				"generation", spec.DesiredGeneration,
+				"mode", string(spec.ApplyMode), "resumed", true, "killedClients", 0,
+			},
+		})
 		return spec.DesiredGeneration, spec, nil
 	}
 
@@ -276,10 +300,15 @@ func (a *Applier) apply(ctx context.Context, d contract.DesiredConfigMap, incomi
 		// releases it with a follow-up resume generation once its gate
 		// condition is observed.
 		a.heldPausedAt = &pausedAt
-		a.Log.Info("apply completed: holding paused for operator gate",
-			"generation", latest.Desired.DesiredGeneration,
-			"mode", string(latest.Desired.ApplyMode), "resumed", false,
-			"killedClients", killedClients, "pausedFor", a.clock().Sub(pausedAt).String())
+		logging.Info(a.Log, logging.Event{
+			Summary: "held paused",
+			Detail:  "RELOAD finished but hold mode keeps the pooler paused until the operator's follow-up resume generation releases it",
+			Attrs: []any{
+				"generation", latest.Desired.DesiredGeneration,
+				"mode", string(latest.Desired.ApplyMode), "resumed", false,
+				"killedClients", killedClients, "pausedFor", a.clock().Sub(pausedAt).String(),
+			},
+		})
 		return latest.Desired.DesiredGeneration, latest.Desired, nil
 	}
 	a.reportStep(latest.Desired, applied, StepResume, &pausedAt)
@@ -290,9 +319,15 @@ func (a *Applier) apply(ctx context.Context, d contract.DesiredConfigMap, incomi
 		return applied, latest.Desired, err
 	}
 	a.heldPausedAt = nil
-	a.Log.Info("apply completed", "generation", latest.Desired.DesiredGeneration,
-		"mode", string(latest.Desired.ApplyMode), "resumed", true,
-		"killedClients", killedClients, "pausedFor", a.clock().Sub(pausedAt).String())
+	logging.Info(a.Log, logging.Event{
+		Summary: "apply completed",
+		Detail:  "rewrote config, reloaded, and resumed the pooler to complete the switch; clients can now reach the new backend",
+		Attrs: []any{
+			"generation", latest.Desired.DesiredGeneration,
+			"mode", string(latest.Desired.ApplyMode), "resumed", true,
+			"killedClients", killedClients, "pausedFor", a.clock().Sub(pausedAt).String(),
+		},
+	})
 	return latest.Desired.DesiredGeneration, latest.Desired, nil
 }
 
@@ -302,8 +337,11 @@ func (a *Applier) absorbNewer(incoming <-chan contract.DesiredConfigMap, latest 
 	select {
 	case next, ok := <-incoming:
 		if ok && next.Desired.DesiredGeneration > latest.Desired.DesiredGeneration {
-			a.Log.Info("absorbing newer generation inside pause window",
-				"from", latest.Desired.DesiredGeneration, "to", next.Desired.DesiredGeneration)
+			logging.Info(a.Log, logging.Event{
+				Summary: "newer generation absorbed",
+				Detail:  "a newer generation arrived while paused; absorbing it to rewrite and reload with the latest config before resuming",
+				Attrs:   []any{"from", latest.Desired.DesiredGeneration, "to", next.Desired.DesiredGeneration},
+			})
 			return next, true
 		}
 	default:
@@ -403,16 +441,29 @@ func (a *Applier) pauseKillSweep(ctx context.Context, spec contract.DesiredConfi
 			killed, err := a.killSweep(ctx, spec.KillPolicy)
 			killedClients += killed
 			if err != nil {
-				a.Log.Error(err, "kill sweep failed; pause continues")
+				logging.Error(a.Log, logging.Event{
+					Summary: "kill sweep failed",
+					Detail:  "a kill-sweep round failed; retrying next round while PAUSE keeps draining",
+					Err:     err,
+				})
 			}
 		}
 		if !forced && !a.clock().Before(deadline) {
-			a.Log.Info("pause phase exceeded T1; forcing completion with KILL",
-				"generation", spec.DesiredGeneration,
-				"t1", pausePhaseTimeout(spec).String(),
-				"pausedFor", a.clock().Sub(*pausedAt).String())
+			logging.Info(a.Log, logging.Event{
+				Summary: "pause phase forced",
+				Detail:  "graceful drain exceeded the T1 budget; sacrificing waiting clients and forcing PAUSE to finish with a bare KILL",
+				Attrs: []any{
+					"generation", spec.DesiredGeneration,
+					"t1", pausePhaseTimeout(spec).String(),
+					"pausedFor", a.clock().Sub(*pausedAt).String(),
+				},
+			})
 			if err := a.Admin.Kill(ctx); err != nil {
-				a.Log.Error(err, "force KILL failed; pause continues")
+				logging.Error(a.Log, logging.Event{
+					Summary: "force kill failed",
+					Detail:  "the bare KILL forcing T1 completion failed; pause continues",
+					Err:     err,
+				})
 			}
 			forced = true
 		}
@@ -482,7 +533,11 @@ func (a *Applier) retryAdmin(ctx context.Context, name string, op func() error) 
 		if ctx.Err() != nil {
 			break
 		}
-		a.Log.Error(err, "admin command failed; retrying", "command", name, "attempt", attempt, "max", maxAdminRetries)
+		logging.Error(a.Log, logging.Event{
+			Summary: "admin command retrying",
+			Attrs:   []any{"command", name, "attempt", attempt, "max", maxAdminRetries},
+			Err:     err,
+		})
 	}
 	return fmt.Errorf("%s failed after %d attempts: %w", name, maxAdminRetries, err)
 }
@@ -497,7 +552,11 @@ func (a *Applier) resumeBestEffort(ctx context.Context) {
 	resumeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
 	if err := a.Admin.ForceResume(resumeCtx); err != nil {
-		a.Log.Error(err, "best-effort resume after failure did not succeed")
+		logging.Error(a.Log, logging.Event{
+			Summary: "best-effort resume failed",
+			Detail:  "the detached best-effort RESUME (ForceResume) meant to release waiting clients after the apply failure failed",
+			Err:     err,
+		})
 	}
 }
 
@@ -528,7 +587,11 @@ func (a *Applier) report(ack contract.AgentAck) {
 func (a *Applier) reportStats(ctx context.Context, spec contract.DesiredConfig, applied int64, lastSuccess *time.Time, lastErr string) {
 	stats, err := a.collectHostStats(ctx)
 	if err != nil {
-		a.Log.Error(err, "SHOW DATABASES status sample failed; keeping last report")
+		logging.Error(a.Log, logging.Event{
+			Summary: "status sample failed",
+			Detail:  "the per-host connection-load SHOW DATABASES sample failed; skipping this tick and keeping the previous ack",
+			Err:     err,
+		})
 		return
 	}
 	idle := ackIdle(spec, applied, lastSuccess, lastErr, a.clock())

@@ -12,6 +12,7 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+	oplog "github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -106,7 +107,10 @@ func (p Provider) Discover(ctx context.Context, resource *v1alpha1.PgBouncerAuro
 		}
 		if err != nil {
 			metadataErr = err.Error()
-			log.Log.WithName("observe.discovery").WithValues("cr", resource.Name).Error(err, "rds metadata resolve failed; using aurora replica status only")
+			oplog.Error(log.Log.WithName("observe.discovery").WithValues("cr", resource.Name), oplog.Event{
+				Summary: "rds metadata resolve failed; using aurora replica status only",
+				Err:     err,
+			})
 			metadata = map[string]InstanceMetadata{}
 			metadataFresh = false
 		}

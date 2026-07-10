@@ -149,19 +149,32 @@ func requestRDSMetadataRefresh(requests chan<- RDSMetadataRefreshRequest, resour
 	waitStarted := time.Now()
 	select {
 	case requests <- request:
-		log.V(1).Info("rds metadata refresh requested", "cluster", clusterName, "reason", reason, "urgent", urgent)
+		logging.Debug(log.WithValues("cluster", clusterName), logging.Event{
+			Summary: "rds metadata refresh requested",
+			Detail:  "enqueued an RDS metadata refresh after discovery detected a topology change",
+			Attrs:   []any{"reason", reason, "urgent", urgent},
+		})
 	default:
 		if urgent {
 			if cache != nil {
 				cache.MarkRefreshFailed(clusterName)
 			}
-			log.Info("rds metadata urgent refresh result",
-				"cluster", clusterName, "waited", logging.FormatSeconds(time.Since(waitStarted)),
-				"endToEnd", logging.FormatSeconds(refreshEndToEnd(waitStarted, request.RequestedAt)),
-				"targetExceeded", true, "status", "queue-full", "success", false,
-				"cacheUpdated", false, "eventEnqueued", false)
+			logging.Info(log.WithValues("cluster", clusterName), logging.Event{
+				Summary: "rds metadata urgent refresh result",
+				Detail:  "worker queue was full, so the urgent refresh request could not be enqueued and is reported as failed",
+				Attrs: []any{
+					"waited", logging.FormatSeconds(time.Since(waitStarted)),
+					"endToEnd", logging.FormatSeconds(refreshEndToEnd(waitStarted, request.RequestedAt)),
+					"targetExceeded", true, "status", "queue-full", "success", false,
+					"cacheUpdated", false, "eventEnqueued", false,
+				},
+			})
 		} else {
-			log.V(1).Info("rds metadata refresh request dropped: queue full", "cluster", clusterName, "reason", reason)
+			logging.Debug(log.WithValues("cluster", clusterName), logging.Event{
+				Summary: "rds metadata refresh request dropped",
+				Detail:  "worker queue was full; dropped this non-urgent refresh request",
+				Attrs:   []any{"reason", reason},
+			})
 		}
 		return
 	}
@@ -196,16 +209,24 @@ func requestRDSMetadataRefreshForBlueGreenSwitch(requests chan<- RDSMetadataRefr
 	waitStarted := time.Now()
 	select {
 	case requests <- request:
-		log.V(1).Info("rds metadata hard refresh requested for blue/green switch", "cluster", clusterName)
+		logging.Debug(log.WithValues("cluster", clusterName), logging.Event{
+			Summary: "rds metadata hard refresh requested",
+			Detail:  "enqueued a hard RDS metadata refresh after a blue/green switchover was confirmed or strongly suspected",
+		})
 	default:
 		if cache != nil {
 			cache.MarkRefreshFailed(clusterName)
 		}
-		log.Info("rds metadata hard refresh result",
-			"cluster", clusterName, "waited", logging.FormatSeconds(time.Since(waitStarted)),
-			"endToEnd", logging.FormatSeconds(refreshEndToEnd(waitStarted, request.RequestedAt)),
-			"targetExceeded", true, "status", "queue-full", "success", false,
-			"cacheUpdated", false, "eventEnqueued", false)
+		logging.Info(log.WithValues("cluster", clusterName), logging.Event{
+			Summary: "rds metadata hard refresh result",
+			Detail:  "worker queue was full, so the blue/green-switch hard refresh request could not be enqueued and is reported as failed",
+			Attrs: []any{
+				"waited", logging.FormatSeconds(time.Since(waitStarted)),
+				"endToEnd", logging.FormatSeconds(refreshEndToEnd(waitStarted, request.RequestedAt)),
+				"targetExceeded", true, "status", "queue-full", "success", false,
+				"cacheUpdated", false, "eventEnqueued", false,
+			},
+		})
 		return false
 	}
 	awaitUrgentRefreshResult(request, waitStarted, cache, log, "rds metadata hard refresh result")
@@ -250,15 +271,19 @@ func awaitUrgentRefreshResultWithBudget(request RDSMetadataRefreshRequest, waitS
 
 func logRefreshResult(log logr.Logger, message string, request RDSMetadataRefreshRequest, waitStarted time.Time, result RDSMetadataRefreshResult, completion string) {
 	endToEnd := refreshEndToEnd(waitStarted, request.RequestedAt)
-	log.Info(message,
-		"cluster", strings.TrimSpace(request.ClusterName),
-		"waited", logging.FormatSeconds(time.Since(waitStarted)),
-		"endToEnd", logging.FormatSeconds(endToEnd),
-		"targetExceeded", endToEnd > rdsMetadataUrgentWaitTarget,
-		"completion", completion,
-		"status", result.Status, "success", result.Success,
-		"cacheUpdated", result.CacheUpdated, "eventEnqueued", result.EventEnqueued,
-		"error", result.Error)
+	logging.Info(log.WithValues("cluster", strings.TrimSpace(request.ClusterName)), logging.Event{
+		Summary: message,
+		Detail:  "records the bounded-wait outcome of an urgent or hard refresh request (completed within budget, timed out, or completed after timeout)",
+		Attrs: []any{
+			"waited", logging.FormatSeconds(time.Since(waitStarted)),
+			"endToEnd", logging.FormatSeconds(endToEnd),
+			"targetExceeded", endToEnd > rdsMetadataUrgentWaitTarget,
+			"completion", completion,
+			"status", result.Status, "success", result.Success,
+			"cacheUpdated", result.CacheUpdated, "eventEnqueued", result.EventEnqueued,
+			"error", result.Error,
+		},
+	})
 }
 
 func rdsMetadataRefreshReason(instances []domain.InstanceObservation, previous []v1alpha1.InstanceTopologyStatus, blueGreenAliasDetected bool) string {
@@ -343,11 +368,13 @@ func (w *RDSMetadataWorker) Start(ctx context.Context) error {
 		w.Log = ctrl.Log.WithName("observe.rds")
 	}
 	interval := w.interval()
-	w.Log.Info("rds metadata worker started",
-		"namespace", w.Namespace,
-		"watchName", w.WatchName,
-		"interval", interval.String(),
-	)
+	logging.Info(w.Log.WithValues("namespace", w.Namespace), logging.Event{
+		Summary: "rds metadata worker started",
+		Attrs: []any{
+			"watchName", w.WatchName,
+			"interval", interval.String(),
+		},
+	})
 	w.refresh(ctx)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -374,11 +401,18 @@ func (w *RDSMetadataWorker) NeedLeaderElection() bool {
 func (w *RDSMetadataWorker) refresh(ctx context.Context) {
 	clusters, err := w.clusterNames(ctx)
 	if err != nil {
-		w.Log.Error(err, "rds metadata managed CR list failed")
+		logging.Error(w.Log, logging.Event{
+			Summary: "rds metadata managed CR list failed",
+			Detail:  "could not list managed CRs, so this refresh cycle is skipped",
+			Err:     err,
+		})
 		return
 	}
 	if len(clusters) == 0 {
-		w.Log.V(1).Info("rds metadata refresh skipped: no managed clusters")
+		logging.Debug(w.Log, logging.Event{
+			Summary: "rds metadata refresh skipped",
+			Detail:  "no managed clusters, so this refresh cycle is skipped",
+		})
 		return
 	}
 	startedAt := time.Now()
@@ -392,24 +426,34 @@ func (w *RDSMetadataWorker) refresh(ctx context.Context) {
 		cancel()
 		if err != nil {
 			failures++
-			w.Log.Error(err, "rds metadata cluster refresh failed", "cluster", cluster)
+			logging.Error(w.Log.WithValues("cluster", cluster), logging.Event{
+				Summary: "rds metadata cluster refresh failed",
+				Detail:  "could not refresh this cluster's RDS metadata, so it is skipped this cycle",
+				Err:     err,
+			})
 			continue
 		}
 		w.reportDeletingInstances(cluster, metadata)
 		if w.blueGreenCheckDue(cluster) {
 			if err := w.refreshBlueGreenDeploymentsForCluster(ctx, cluster, metadata); err != nil {
 				failures++
-				w.Log.Error(err, "periodic blue/green deployment check failed", "cluster", cluster)
+				logging.Error(w.Log.WithValues("cluster", cluster), logging.Event{
+					Summary: "periodic blue/green deployment check failed",
+					Err:     err,
+				})
 			}
 		}
 		w.Completions.MarkCompleted(cluster, time.Now())
 		w.enqueueCluster(ctx, cluster)
 	}
-	w.Log.V(1).Info("rds metadata refresh completed",
-		"clusters", len(clusters),
-		"failures", failures,
-		"duration", logging.FormatSeconds(time.Since(startedAt)),
-	)
+	logging.Debug(w.Log, logging.Event{
+		Summary: "rds metadata refresh completed",
+		Attrs: []any{
+			"clusters", len(clusters),
+			"failures", failures,
+			"duration", logging.FormatSeconds(time.Since(startedAt)),
+		},
+	})
 }
 
 func (w *RDSMetadataWorker) refreshRequested(ctx context.Context, initial []RDSMetadataRefreshRequest) {
@@ -442,7 +486,10 @@ func (w *RDSMetadataWorker) refreshRequested(ctx context.Context, initial []RDSM
 			if blueGreenRequestedForCluster(requests, cluster) && w.BlueGreen != nil {
 				w.BlueGreen.MarkRefreshFailed(cluster)
 			}
-			w.Log.Error(err, "requested rds metadata cluster refresh failed", "cluster", cluster)
+			logging.Error(w.Log.WithValues("cluster", cluster), logging.Event{
+				Summary: "requested rds metadata cluster refresh failed",
+				Err:     err,
+			})
 			result.Error = err.Error()
 			results[cluster] = result
 			continue
@@ -455,7 +502,10 @@ func (w *RDSMetadataWorker) refreshRequested(ctx context.Context, initial []RDSM
 				result.Status = "blue-green-refresh-failed"
 				result.Success = false
 				result.Error = err.Error()
-				w.Log.Error(err, "requested blue/green deployment refresh failed", "cluster", cluster)
+				logging.Error(w.Log.WithValues("cluster", cluster), logging.Event{
+					Summary: "requested blue/green deployment refresh failed",
+					Err:     err,
+				})
 			} else if w.BlueGreen != nil {
 				result.CacheUpdated = true
 			}
@@ -465,13 +515,15 @@ func (w *RDSMetadataWorker) refreshRequested(ctx context.Context, initial []RDSM
 		result.EventEnqueued = w.enqueueCluster(ctx, cluster)
 		results[cluster] = result
 	}
+	log := w.Log
+	if crNames := requestedCRNames(requests); crNames != "" {
+		log = log.WithValues("cr", crNames)
+	}
 	fields := []any{
+		"reason", requestedRefreshReasons(requests),
 		"requests", len(requests),
 		"failures", failures,
 		"duration", logging.FormatSeconds(time.Since(startedAt)),
-	}
-	if crNames := requestedCRNames(requests); crNames != "" {
-		fields = append([]any{"cr", crNames}, fields...)
 	}
 	if requestedAt := earliestRequestTime(requests); !requestedAt.IsZero() {
 		fields = append(fields,
@@ -482,7 +534,11 @@ func (w *RDSMetadataWorker) refreshRequested(ctx context.Context, initial []RDSM
 	if len(clusters) > 1 {
 		fields = append(fields, "clusters", len(clusters))
 	}
-	w.Log.Info("rds metadata refreshed early: triggered by "+requestedRefreshReasons(requests), fields...)
+	logging.Info(log, logging.Event{
+		Summary: "rds metadata refreshed early",
+		Detail:  "coalesced refresh requests pulled the RDS metadata refresh ahead of the normal interval",
+		Attrs:   fields,
+	})
 }
 
 func (w *RDSMetadataWorker) refreshBlueGreenDeploymentsForCluster(ctx context.Context, clusterName string, metadata map[string]observe.InstanceMetadata) error {
@@ -491,7 +547,10 @@ func (w *RDSMetadataWorker) refreshBlueGreenDeploymentsForCluster(ctx context.Co
 		if w.BlueGreen != nil {
 			w.BlueGreen.MarkRefreshFailed(clusterName)
 		}
-		w.Log.V(1).Info("blue/green deployment refresh skipped: refresher unsupported", "cluster", clusterName)
+		logging.Debug(w.Log.WithValues("cluster", clusterName), logging.Event{
+			Summary: "blue/green deployment refresh skipped",
+			Detail:  "refresher does not support blue/green deployment lookups, so the refresh is skipped",
+		})
 		return fmt.Errorf("blue/green refresher unsupported")
 	}
 	arns := metadataResourceARNs(metadata)
@@ -499,7 +558,10 @@ func (w *RDSMetadataWorker) refreshBlueGreenDeploymentsForCluster(ctx context.Co
 		if w.BlueGreen != nil {
 			w.BlueGreen.MarkRefreshFailed(clusterName)
 		}
-		w.Log.V(1).Info("blue/green deployment refresh skipped: no resource ARNs", "cluster", clusterName)
+		logging.Debug(w.Log.WithValues("cluster", clusterName), logging.Event{
+			Summary: "blue/green deployment refresh skipped",
+			Detail:  "target cluster has no resource ARNs, so the refresh is skipped",
+		})
 		return fmt.Errorf("blue/green refresh has no resource ARNs")
 	}
 	clusterCtx, cancel := context.WithTimeout(ctx, w.clusterTimeout())
@@ -512,11 +574,13 @@ func (w *RDSMetadataWorker) refreshBlueGreenDeploymentsForCluster(ctx context.Co
 		return err
 	}
 	w.markBlueGreenChecked(clusterName)
-	w.Log.V(1).Info("blue/green deployment refresh completed",
-		"cluster", clusterName,
-		"resourceARNs", len(arns),
-		"deployments", len(deployments),
-	)
+	logging.Debug(w.Log.WithValues("cluster", clusterName), logging.Event{
+		Summary: "blue/green deployment refresh completed",
+		Attrs: []any{
+			"resourceARNs", len(arns),
+			"deployments", len(deployments),
+		},
+	})
 	if w.BlueGreen == nil {
 		return nil
 	}
@@ -542,11 +606,14 @@ func (w *RDSMetadataWorker) refreshBlueGreenDeploymentsForCluster(ctx context.Co
 		}
 		if w.lastBlueGreenObserved[clusterName] != signature {
 			w.lastBlueGreenObserved[clusterName] = signature
-			w.Log.Info("blue/green deployment ignored",
-				"cluster", clusterName,
-				"status", status,
-				"reason", "deployment is no longer active",
-			)
+			logging.Info(w.Log.WithValues("cluster", clusterName), logging.Event{
+				Summary: "blue/green deployment ignored",
+				Detail:  "cleared the cached blue/green mapping and ignored this deployment",
+				Attrs: []any{
+					"status", status,
+					"reason", "deployment is no longer active",
+				},
+			})
 		}
 		return nil
 	}
@@ -562,13 +629,16 @@ func (w *RDSMetadataWorker) refreshBlueGreenDeploymentsForCluster(ctx context.Co
 	}
 	if w.lastBlueGreenObserved[clusterName] != signature {
 		w.lastBlueGreenObserved[clusterName] = signature
-		w.Log.Info("blue/green deployment observed",
-			"cluster", clusterName,
-			"status", state.Deployment.Status,
-			"greenCluster", state.GreenClusterName,
-			"mappedPairs", len(state.PairsByBlueInstance),
-			"unmappedGreen", len(state.UnmappedGreenMembers()),
-		)
+		logging.Info(w.Log.WithValues("cluster", clusterName), logging.Event{
+			Summary: "blue/green deployment observed",
+			Detail:  "observed an active blue/green deployment and cached the member mapping state",
+			Attrs: []any{
+				"status", state.Deployment.Status,
+				"greenCluster", state.GreenClusterName,
+				"mappedPairs", len(state.PairsByBlueInstance),
+				"unmappedGreen", len(state.UnmappedGreenMembers()),
+			},
+		})
 	}
 	return nil
 }
@@ -598,7 +668,12 @@ func (w *RDSMetadataWorker) resolveBlueGreenState(ctx context.Context, clusterNa
 		if greenMetadata, err := w.Refresher.RefreshCluster(greenCtx, state.GreenClusterName); err != nil {
 			// The mapped pairs still work without the full green roster;
 			// only green-only additions stay invisible until the next check.
-			w.Log.Error(err, "green cluster member refresh failed", "greenCluster", state.GreenClusterName)
+			logging.Error(w.Log, logging.Event{
+				Summary: "green cluster member refresh failed",
+				Detail:  "failed to list the green cluster's full member set; mapped pairs stay valid, but green-only additions remain invisible until the next check",
+				Attrs:   []any{"greenCluster", state.GreenClusterName},
+				Err:     err,
+			})
 		} else {
 			for name, meta := range greenMetadata {
 				state.GreenMembers = append(state.GreenMembers, name)
@@ -845,7 +920,11 @@ func (w *RDSMetadataWorker) reportDeletingInstances(clusterName string, metadata
 			continue
 		}
 		reported[name] = true
-		w.Log.Info("found rds instance status deleting: "+name, "cluster", clusterName)
+		logging.Info(w.Log.WithValues("cluster", clusterName), logging.Event{
+			Summary: "rds instance deleting observed",
+			Detail:  "first refresh to see this RDS instance in 'deleting' status (logged once per instance)",
+			Attrs:   []any{"instance", name},
+		})
 	}
 	// Forget instances that finished deleting (or came back) so a future
 	// deletion of the same name logs again.
@@ -862,7 +941,11 @@ func (w *RDSMetadataWorker) enqueueCluster(ctx context.Context, clusterName stri
 	}
 	list := &v1alpha1.PgBouncerAuroraList{}
 	if err := w.Client.List(ctx, list, client.InNamespace(w.Namespace)); err != nil {
-		w.Log.Error(err, "rds metadata enqueue list failed", "cluster", clusterName)
+		logging.Error(w.Log.WithValues("cluster", clusterName), logging.Event{
+			Summary: "rds metadata enqueue list failed",
+			Detail:  "failed to list CRs while enqueuing metadata refresh events",
+			Err:     err,
+		})
 		return false
 	}
 	enqueued := false
@@ -878,11 +961,10 @@ func (w *RDSMetadataWorker) enqueueCluster(ctx context.Context, clusterName stri
 		case w.Events <- event.GenericEvent{Object: resource}:
 			enqueued = true
 		default:
-			w.Log.Info("metadata refresh event dropped; scheduler queue full",
-				"namespace", resource.Namespace,
-				"cr", resource.Name,
-				"cluster", clusterName,
-			)
+			logging.Info(w.Log.WithValues("namespace", resource.Namespace, "cr", resource.Name, "cluster", clusterName), logging.Event{
+				Summary: "metadata refresh event dropped",
+				Detail:  "scheduler queue was full, so this metadata refresh event was dropped",
+			})
 		}
 	}
 	return enqueued
@@ -901,10 +983,11 @@ func (w *RDSMetadataWorker) clusterNames(ctx context.Context) ([]string, error) 
 		}
 		claimed, err := w.claimOrSkip(ctx, resource, metav1.Now())
 		if err != nil {
-			w.Log.Error(err, "rds metadata claim check failed; skipping resource",
-				"namespace", resource.Namespace,
-				"cr", resource.Name,
-			)
+			logging.Error(w.Log.WithValues("namespace", resource.Namespace, "cr", resource.Name), logging.Event{
+				Summary: "rds metadata claim check failed",
+				Detail:  "ownership claim check failed, so this resource is skipped",
+				Err:     err,
+			})
 			continue
 		}
 		if !claimed {

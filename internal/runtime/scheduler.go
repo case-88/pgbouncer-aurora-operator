@@ -17,6 +17,7 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
@@ -48,12 +49,14 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	if s.Log.GetSink() == nil {
 		s.Log = ctrl.Log.WithName("runtime.schedule")
 	}
-	s.Log.Info("scheduler started",
-		"namespace", s.Namespace,
-		"watchName", s.WatchName,
-		"tick", tick.String(),
-		"failoverTick", observe.FailoverRefreshInterval.String(),
-	)
+	logging.Info(s.Log.WithValues("namespace", s.Namespace), logging.Event{
+		Summary: "scheduler started",
+		Attrs: []any{
+			"watchName", s.WatchName,
+			"tick", tick.String(),
+			"failoverTick", observe.FailoverRefreshInterval.String(),
+		},
+	})
 	s.logManagedResources(ctx)
 	s.enqueueDueReconciles(ctx)
 	for {
@@ -78,7 +81,11 @@ func (s *Scheduler) logManagedResources(ctx context.Context) {
 	}
 	list := &v1alpha1.PgBouncerAuroraList{}
 	if err := s.Client.List(ctx, list, client.InNamespace(s.Namespace)); err != nil {
-		s.Log.Error(err, "scheduler startup list failed")
+		logging.Error(s.Log, logging.Event{
+			Summary: "scheduler startup list failed",
+			Detail:  "Failed to list managed CRs in this namespace at startup",
+			Err:     err,
+		})
 		return
 	}
 	crs := make([]string, 0, len(list.Items))
@@ -99,14 +106,17 @@ func (s *Scheduler) logManagedResources(ctx context.Context) {
 		}
 	}
 	sort.Strings(crs)
-	s.Log.Info("managed CR scheduling started",
-		"namespace", s.Namespace,
-		"watchName", s.WatchName,
-		"count", len(crs),
-		"crs", crs,
-		"discoveryDue", discoveryDueCount,
-		"monitorDue", monitorDueCount,
-	)
+	logging.Info(s.Log.WithValues("namespace", s.Namespace), logging.Event{
+		Summary: "managed CR scheduling started",
+		Detail:  "Registered watched CRs for scheduling and tallied how many are due for discovery/monitor",
+		Attrs: []any{
+			"watchName", s.WatchName,
+			"count", len(crs),
+			"crs", crs,
+			"discoveryDue", discoveryDueCount,
+			"monitorDue", monitorDueCount,
+		},
+	})
 }
 
 func (s *Scheduler) enqueueDueReconciles(ctx context.Context) {
@@ -115,7 +125,11 @@ func (s *Scheduler) enqueueDueReconciles(ctx context.Context) {
 	}
 	list := &v1alpha1.PgBouncerAuroraList{}
 	if err := s.Client.List(ctx, list, client.InNamespace(s.Namespace)); err != nil {
-		s.Log.Error(err, "scheduler list failed")
+		logging.Error(s.Log, logging.Event{
+			Summary: "scheduler list failed",
+			Detail:  "Failed to list CRs for reconcile enqueue; skipping this tick",
+			Err:     err,
+		})
 		return
 	}
 	now := metav1.Now()
@@ -145,7 +159,11 @@ func (s *Scheduler) enqueueFailoverWindow(ctx context.Context) {
 		resource := &v1alpha1.PgBouncerAurora{}
 		if err := s.getResource(ctx, key, resource); err != nil {
 			if client.IgnoreNotFound(err) != nil {
-				s.Log.Error(err, "failover fast lane get failed", "namespace", key.Namespace, "cr", key.Name)
+				logging.Error(s.Log.WithValues("namespace", key.Namespace, "cr", key.Name), logging.Event{
+					Summary: "failover fast lane get failed",
+					Detail:  "Failed to get the target CR during a failover fast-lane tick",
+					Err:     err,
+				})
 			}
 			s.deactivateFastModeWindow(key)
 			continue
@@ -199,7 +217,11 @@ func (s *Scheduler) enqueueReconcile(ctx context.Context, key types.NamespacedNa
 	case s.Events <- event.GenericEvent{Object: resource}:
 	case <-ctx.Done():
 	default:
-		s.Log.Error(fmt.Errorf("reconcile event queue is full"), "reconcile event queue full", "namespace", key.Namespace, "cr", key.Name)
+		logging.Error(s.Log.WithValues("namespace", key.Namespace, "cr", key.Name), logging.Event{
+			Summary: "reconcile event queue full",
+			Detail:  "Reconcile event queue is full; dropped this CR's reconcile trigger",
+			Err:     fmt.Errorf("reconcile event queue is full"),
+		})
 	}
 }
 
@@ -240,15 +262,18 @@ func (s *Scheduler) warnIfClaimIntervalExceedsTTL(resource *v1alpha1.PgBouncerAu
 	}
 	s.claimIntervalWarningKey[key] = signature
 	s.claimIntervalWarningMu.Unlock()
-	s.Log.Error(fmt.Errorf("operator claim interval exceeds half TTL"), "operator claim may be taken over before the next scheduled renewal",
-		"namespace", resource.Namespace,
-		"cr", resource.Name,
-		"claimTTL", ttl.String(),
-		"halfTTL", threshold.String(),
-		"effectiveRenewInterval", effectiveRenewEvery.String(),
-		"discoveryInterval", discoveryEvery.String(),
-		"monitorInterval", monitorEvery.String(),
-	)
+	logging.Error(s.Log.WithValues("namespace", resource.Namespace, "cr", resource.Name), logging.Event{
+		Summary: "operator claim renewal at risk",
+		Detail:  "Discovery/monitor interval exceeds half the claim TTL, so the claim may be lost to another operator before the next scheduled renewal",
+		Attrs: []any{
+			"claimTTL", ttl.String(),
+			"halfTTL", threshold.String(),
+			"effectiveRenewInterval", effectiveRenewEvery.String(),
+			"discoveryInterval", discoveryEvery.String(),
+			"monitorInterval", monitorEvery.String(),
+		},
+		Err: fmt.Errorf("operator claim interval exceeds half TTL"),
+	})
 }
 
 func (s *Scheduler) tick() time.Duration {

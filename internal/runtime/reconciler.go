@@ -115,7 +115,11 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	// Coalesce bursts of events (pod churn, rapid status writes) into at most one
 	// pass per min-interval; requeue the remainder so nothing is dropped.
 	if remaining := r.reconcileThrottleRemaining(req.NamespacedName, started); remaining > 0 {
-		log.V(1).Info("reconcile throttled", "remaining", remaining.String(), "reconcileMinInterval", r.reconcileMinInterval().String())
+		logging.Debug(log, logging.Event{
+			Summary: "reconcile throttled",
+			Detail:  "coalescing an event burst into at most one pass per min-interval; skipped this pass and requeued the remainder",
+			Attrs:   []any{"remaining", remaining.String(), "reconcileMinInterval", r.reconcileMinInterval().String()},
+		})
 		return ctrl.Result{RequeueAfter: remaining}, nil
 	}
 	// The cached client can lag our own status writes; re-read from the API
@@ -140,7 +144,11 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, nil
 	}
 	r.reportIgnoredInstanceOverridePgBouncerKeys(req.NamespacedName, resource, log)
-	log.V(1).Info("reconcile started", "generation", resource.Generation, "observedGeneration", resource.Status.ObservedGeneration)
+	logging.Debug(log, logging.Event{
+		Summary: "reconcile started",
+		Detail:  "starting this tick's convergence pass (discover -> health -> plan -> apply -> status)",
+		Attrs:   []any{"generation", resource.Generation, "observedGeneration", resource.Status.ObservedGeneration},
+	})
 	if r.Discovery == nil {
 		return ctrl.Result{}, fmt.Errorf("discovery is required")
 	}
@@ -173,12 +181,18 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		decideReasons = append(decideReasons, "blue/green switch confirmed: "+decision.BlueGreen.Reason)
 	}
 	if len(decideReasons) > 0 {
-		ctrl.Log.WithName("control.decide").WithValues("namespace", resource.Namespace, "cr", resource.Name).
-			V(1).Info("decision: "+strings.Join(decideReasons, "; "),
-			"writer", decision.Writer.Host,
-			"readers", formatMemberList(plan.Membership.Reader),
-			"readerService", string(plan.ReaderServiceMode),
-			"frozen", plan.Frozen,
+		logging.Debug(
+			ctrl.Log.WithName("control.decide").WithValues("namespace", resource.Namespace, "cr", resource.Name),
+			logging.Event{
+				Summary: "decision recorded",
+				Detail:  strings.Join(decideReasons, "; "),
+				Attrs: []any{
+					"writer", decision.Writer.Host,
+					"readers", formatMemberList(plan.Membership.Reader),
+					"readerService", string(plan.ReaderServiceMode),
+					"frozen", plan.Frozen,
+				},
+			},
 		)
 	}
 	agentUpgradeProjection, err := r.planAgentUpgrade(ctx, resource, plan, fwCtx, now)
@@ -188,8 +202,14 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	agentUpgrade := agentUpgradeProjection.Plan
 	retiredReaders := agentUpgradeProjection.RetiredReaders
 	if len(agentUpgrade.Reasons) > 0 && agentUpgradeLogStateChanged(resource.Status.AgentUpgrade, agentUpgradeProjection.Status) {
-		ctrl.Log.WithName("control.upgrade").WithValues("namespace", resource.Namespace, "cr", resource.Name).
-			Info(strings.Join(agentUpgrade.Reasons, "; "), agentUpgradeLogFields(agentUpgradeProjection.Status)...)
+		logging.Info(
+			ctrl.Log.WithName("control.upgrade").WithValues("namespace", resource.Namespace, "cr", resource.Name),
+			logging.Event{
+				Summary: "agent upgrade planned",
+				Detail:  strings.Join(agentUpgrade.Reasons, "; "),
+				Attrs:   agentUpgradeLogFields(agentUpgradeProjection.Status),
+			},
+		)
 	}
 
 	missingInstances := obs.missing
@@ -199,22 +219,29 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 	// "plan evaluated" is a function-completion trace; the operator-facing story
 	// is carried by the topology event and "apply completed" lines below.
-	log.V(1).Info("plan evaluated",
-		"apply", shouldApply,
-		"cause", applyReason,
-		"frozen", plan.Frozen,
-		"planInstances", len(plan.Instances),
-		"writer", len(plan.Membership.Writer),
-		"reader", len(plan.Membership.Reader),
-		"missingInstances", len(missingInstances),
-	)
+	logging.Debug(log, logging.Event{
+		Summary: "plan evaluated",
+		Attrs: []any{
+			"apply", shouldApply,
+			"cause", applyReason,
+			"frozen", plan.Frozen,
+			"planInstances", len(plan.Instances),
+			"writer", len(plan.Membership.Writer),
+			"reader", len(plan.Membership.Reader),
+			"missingInstances", len(missingInstances),
+		},
+	})
 	if plan.Frozen && !conditionStatusIs(resource.Status.Conditions, "Frozen", metav1.ConditionTrue) {
 		// Not an error: a deliberate safety hold that keeps the last known-good
 		// routing until discovery/health is trustworthy again.
-		log.Info("traffic held: keeping last known routing ("+planReasonsMessage(plan)+")",
-			"writer", len(plan.Membership.Writer),
-			"reader", len(plan.Membership.Reader),
-		)
+		logging.Info(log, logging.Event{
+			Summary: "traffic held",
+			Detail:  "holding the last known-good routing until discovery/health is trustworthy again (reason: " + planReasonsMessage(plan) + ")",
+			Attrs: []any{
+				"writer", len(plan.Membership.Writer),
+				"reader", len(plan.Membership.Reader),
+			},
+		})
 	}
 	if shouldApply {
 		missingInstances, err = r.applyPlan(ctx, resource, plan, obs, fwCtx, agentUpgrade, topologyEventReportForMode(resource, plan, r.writerEnabled()), applyReason, applyDetail, now, log, retiredReaders)
@@ -251,7 +278,10 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 	if err := r.updateStatus(ctx, resource, obs.discovery, plan, agentUpgradeProjection.Status, missingInstances, obs.discoveryRan, obs.discoveryFailed, obs.monitorRan, obs.monitorErr, now, retiredReaders.Statuses); err != nil {
-		log.Error(err, "status update failed")
+		logging.Error(log, logging.Event{
+			Summary: "status update failed",
+			Err:     err,
+		})
 		return ctrl.Result{}, err
 	}
 	result := ctrl.Result{}
@@ -266,7 +296,10 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		result = ctrl.Result{RequeueAfter: scheduledModeSafetyRequeue(resource)}
 	}
 	result.RequeueAfter = soonerRequeueAfter(result.RequeueAfter, agentUpgradeProjection.RequeueAfter)
-	log.V(1).Info("reconcile completed", "requeueAfter", result.RequeueAfter.String(), "duration", logging.FormatSeconds(time.Since(started)))
+	logging.Debug(log, logging.Event{
+		Summary: "reconcile completed",
+		Attrs:   []any{"requeueAfter", result.RequeueAfter.String(), "duration", logging.FormatSeconds(time.Since(started))},
+	})
 	return result, nil
 }
 
@@ -280,10 +313,14 @@ func (r *PgBouncerAuroraReconciler) ensureClaimOwner(ctx context.Context, resour
 	}
 	if err := r.Ownership.EnsureOwner(ctx, resource, now); err != nil {
 		if IsNotClaimOwner(err) {
-			log.V(1).Info("write skipped: resource claim moved to another operator",
-				"operatorID", r.Ownership.OperatorID,
-				"claimTTL", NormalizeOperatorClaimDuration(r.Ownership.LeaseDuration).String(),
-			)
+			logging.Debug(log, logging.Event{
+				Summary: "write skipped",
+				Detail:  "the ownership claim for this CR moved to another operator, so this write was skipped",
+				Attrs: []any{
+					"operatorID", r.Ownership.OperatorID,
+					"claimTTL", NormalizeOperatorClaimDuration(r.Ownership.LeaseDuration).String(),
+				},
+			})
 		}
 		return err
 	}
@@ -314,14 +351,22 @@ func (r *PgBouncerAuroraReconciler) reportIgnoredInstanceOverridePgBouncerKeys(k
 	}
 	keys := strings.Join(ignored, ",")
 	if !r.markIgnoredInstanceOverridePgBouncerKeysChanged(key, keys) {
-		log.V(1).Info("ignored instance override PgBouncer options unchanged",
-			"keys", keys,
-			"reason", "operator-handled options are global-only")
+		logging.Debug(log, logging.Event{
+			Summary: "ignored override options unchanged",
+			Attrs: []any{
+				"keys", keys,
+				"reason", "operator-handled options are global-only",
+			},
+		})
 		return
 	}
-	log.Info("ignored instance override PgBouncer options",
-		"keys", keys,
-		"reason", "operator-handled options are global-only")
+	logging.Info(log, logging.Event{
+		Summary: "ignored override options",
+		Attrs: []any{
+			"keys", keys,
+			"reason", "operator-handled options are global-only",
+		},
+	})
 	if r.Recorder != nil {
 		r.Recorder.Eventf(resource, nil, corev1.EventTypeWarning, "IgnoredInstanceOverrideOptions", "IgnoreInstanceOverrideOptions",
 			"ignored instance override PgBouncer options because they are operator-handled/global-only: %s", keys)

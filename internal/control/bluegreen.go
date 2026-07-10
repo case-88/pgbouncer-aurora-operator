@@ -154,7 +154,7 @@ func confirmedSwitch(bg observe.BlueGreenObservation, reason string) BlueGreenSw
 }
 
 // ResolveGreenCoordinate picks the host+port to publish for a blue instance's
-// green counterpart from its raw signals, applying the ridge (능선) model.
+// green counterpart from its raw signals, applying the ridge model.
 // currentHost is the deployment's currently-published backend host.
 //
 //   - Freeze (part-1 ridge crossed): once the deployment already points at the

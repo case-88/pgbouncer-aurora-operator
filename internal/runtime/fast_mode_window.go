@@ -9,6 +9,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 )
 
 // FastModeWindowRegistry shares active failover and blue/green windows between
@@ -50,18 +52,19 @@ func (r *FastModeWindowRegistry) Activate(key types.NamespacedName, expiresAt *m
 		return
 	}
 	if !existed {
-		log.Info("fast refresh window opened: until "+expiresAt.UTC().Format("15:04:05Z"),
-			"namespace", key.Namespace,
-			"cr", key.Name,
-		)
+		logging.Info(log.WithValues("namespace", key.Namespace, "cr", key.Name), logging.Event{
+			Summary: "fast-mode window opened",
+			Detail:  "Accelerated this CR's reconcile to a 100ms cadence to handle failover/blue-green",
+			Attrs:   []any{"until", expiresAt.UTC().Format("15:04:05Z")},
+		})
 		return
 	}
 	if !existed || expiresAt.Time.After(previous) {
-		log.V(1).Info("fast refresh window deadline updated",
-			"namespace", key.Namespace,
-			"cr", key.Name,
-			"expiresAt", expiresAt.Format(time.RFC3339Nano),
-		)
+		logging.Debug(log.WithValues("namespace", key.Namespace, "cr", key.Name), logging.Event{
+			Summary: "fast-mode window deadline extended",
+			Detail:  "New expiry is later than the current one, so extended the fast-mode window deadline",
+			Attrs:   []any{"expiresAt", expiresAt.Format(time.RFC3339Nano)},
+		})
 	}
 }
 
@@ -81,10 +84,9 @@ func (r *FastModeWindowRegistry) Deactivate(key types.NamespacedName) {
 	log := r.log
 	r.mu.Unlock()
 	if existed && log.GetSink() != nil {
-		log.Info("fast refresh window closed: normal refresh resumed",
-			"namespace", key.Namespace,
-			"cr", key.Name,
-		)
+		logging.Info(log.WithValues("namespace", key.Namespace, "cr", key.Name), logging.Event{
+			Summary: "fast-mode window closed",
+		})
 	}
 }
 

@@ -18,6 +18,7 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 )
 
@@ -181,12 +182,15 @@ func (s *Server) NeedLeaderElection() bool {
 
 func (s *Server) Start(ctx context.Context) error {
 	if s.log.GetSink() != nil {
-		s.log.Info("status snapshotter started",
-			"namespace", s.namespace,
-			"watchName", s.watchName,
-			"refreshMinInterval", s.refreshMinInterval.String(),
-			"recentWindow", s.recentWindow.String(),
-		)
+		logging.Info(s.log, logging.Event{
+			Summary: "status snapshotter started",
+			Attrs: []any{
+				"namespace", s.namespace,
+				"watchName", s.watchName,
+				"refreshMinInterval", s.refreshMinInterval.String(),
+				"recentWindow", s.recentWindow.String(),
+			},
+		})
 	}
 	s.refreshAndLog(ctx)
 	ticker := time.NewTicker(s.refreshMinInterval)
@@ -224,7 +228,11 @@ func (s *Server) JSONHandler() http.Handler {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		if err := json.NewEncoder(w).Encode(s.Snapshot()); err != nil && s.log.GetSink() != nil {
-			s.log.Error(err, "status snapshot encode failed")
+			logging.Error(s.log, logging.Event{
+				Summary: "status snapshot encode failed",
+				Detail:  "failed while encoding the status snapshot as JSON for the HTTP response",
+				Err:     err,
+			})
 		}
 	})
 }
@@ -317,7 +325,11 @@ func (s *Server) kubernetesResourceStatus(ctx context.Context, resource *v1alpha
 
 func (s *Server) refreshAndLog(ctx context.Context) {
 	if err := s.Refresh(ctx); err != nil && s.log.GetSink() != nil {
-		s.log.Error(err, "status snapshot refresh failed")
+		logging.Error(s.log, logging.Event{
+			Summary: "status snapshot refresh failed",
+			Detail:  "periodic refresh that re-lists resources and recomputes the snapshot failed",
+			Err:     err,
+		})
 	}
 }
 

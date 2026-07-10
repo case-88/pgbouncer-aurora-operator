@@ -23,6 +23,7 @@ import (
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 )
 
@@ -118,10 +119,15 @@ func (a *WriterApplier) Ensure(ctx context.Context, owner *v1alpha1.PgBouncerAur
 		if err := a.applyConfigMap(ctx, owner, desired); err != nil {
 			return err
 		}
-		a.Log.Info("published writer desired config",
-			"cr", owner.Name,
-			"backendHost", slot.Host,
-			"applyMode", string(slot.ApplyMode))
+		logging.Info(a.Log, logging.Event{
+			Summary: "writer desired config published",
+			Detail:  "published a new pgbouncer config generation for the writer pod to apply",
+			Attrs: []any{
+				"cr", owner.Name,
+				"backendHost", slot.Host,
+				"applyMode", string(slot.ApplyMode),
+			},
+		})
 	}
 	return a.ensureDeployment(ctx, owner, agentImage, agentConfigHash, applyAgentConfig)
 }
@@ -216,13 +222,20 @@ func (a *WriterApplier) ensureDeployment(ctx context.Context, owner *v1alpha1.Pg
 	}
 
 	if !exists {
-		a.Log.Info("creating writer deployment", "cr", owner.Name, "name", desired.Name)
+		logging.Info(a.Log, logging.Event{
+			Summary: "writer deployment created",
+			Attrs:   []any{"cr", owner.Name, "name", desired.Name},
+		})
 		return a.Client.Create(ctx, desired)
 	}
 	if existing.Annotations[writerHashAnnotation] == hash {
 		return nil
 	}
-	a.Log.Info("updating writer deployment", "cr", owner.Name, "name", desired.Name)
+	logging.Info(a.Log, logging.Event{
+		Summary: "writer deployment updated",
+		Detail:  "writer deployment spec hash changed, so it was updated to the rendered spec",
+		Attrs:   []any{"cr", owner.Name, "name", desired.Name},
+	})
 	updated := existing.DeepCopy()
 	updated.Labels = desired.Labels
 	updated.Annotations = desired.Annotations

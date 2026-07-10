@@ -85,8 +85,8 @@ func jsonEncoderConfig() zapcore.EncoderConfig {
 	cfg := zap.NewProductionEncoderConfig()
 	cfg.TimeKey = "ts"
 	cfg.LevelKey = "level"
-	cfg.NameKey = "logger"
-	cfg.MessageKey = "msg"
+	cfg.NameKey = "source"
+	cfg.MessageKey = "summary"
 	cfg.EncodeTime = zapcore.ISO8601TimeEncoder
 	cfg.EncodeDuration = zapcore.StringDurationEncoder
 	cfg.EncodeLevel = zapcore.LowercaseLevelEncoder
@@ -165,6 +165,15 @@ func (e *prettyEncoder) EncodeEntry(ent zapcore.Entry, fields []zapcore.Field) (
 	}
 
 	line.AppendString(ent.Message)
+	// Detail rides after the summary as "— <detail>", set apart from the trailing
+	// attrs. It is removed from the field map so it is not also printed as an attr.
+	if detail, ok := merged["detail"]; ok {
+		delete(merged, "detail")
+		if s := toString(detail); s != "" {
+			line.AppendString(" — ")
+			line.AppendString(s)
+		}
+	}
 
 	keys := make([]string, 0, len(merged))
 	for k := range merged {

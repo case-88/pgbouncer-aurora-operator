@@ -13,6 +13,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/rds"
 	"github.com/aws/aws-sdk-go-v2/service/rds/types"
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	oplog "github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -109,41 +110,61 @@ func (r *RDSMetadataResolver) ResolveFresh(ctx context.Context, resource *v1alph
 				}
 			}
 			fresh := requestedNamesCovered(cached, requestedNames)
-			logger.V(1).Info("rds metadata cache hit",
-				"cluster", clusterName,
-				"instances", len(cached),
-				"fresh", fresh,
-				"ttl", r.cacheTTL().String(),
-			)
+			oplog.Debug(logger, oplog.Event{
+				Summary: "rds metadata cache hit",
+				Detail:  "served the cached cluster instance metadata and skipped a fresh describe (CachedOnly mode)",
+				Attrs: []any{
+					"cluster", clusterName,
+					"instances", len(cached),
+					"fresh", fresh,
+					"ttl", r.cacheTTL().String(),
+				},
+			})
 			return MetadataResult{Instances: cached, Fresh: fresh}, nil
 		}
 		if len(reappearedNames) > 0 {
-			logger.V(1).Info("rds metadata cache bypassed",
-				"cluster", clusterName,
-				"reason", "previously missing instance reappeared",
-			)
+			oplog.Debug(logger, oplog.Event{
+				Summary: "rds metadata cache bypassed",
+				Detail:  "a previously missing instance reappeared, so the cache was bypassed (CachedOnly mode returns an empty result)",
+				Attrs: []any{
+					"cluster", clusterName,
+					"reason", "previously missing instance reappeared",
+				},
+			})
 			return MetadataResult{Instances: map[string]InstanceMetadata{}}, nil
 		}
-		logger.V(1).Info("rds metadata cache miss; using aurora replica status only",
-			"cluster", clusterName,
-			"requestedInstances", len(requestedNames),
-		)
+		oplog.Debug(logger, oplog.Event{
+			Summary: "rds metadata cache miss; using aurora replica status only",
+			Detail:  "no cluster snapshot in cache, so proceeding on Aurora replica status alone without a describe (CachedOnly mode)",
+			Attrs: []any{
+				"cluster", clusterName,
+				"requestedInstances", len(requestedNames),
+			},
+		})
 		return MetadataResult{Instances: map[string]InstanceMetadata{}}, nil
 	}
 	if !forceRefresh {
 		if cached, ok := r.clusterCached(clusterName, requestedNames, now); ok {
-			logger.V(1).Info("rds metadata cache hit",
-				"cluster", clusterName,
-				"instances", len(cached),
-				"ttl", r.cacheTTL().String(),
-			)
+			oplog.Debug(logger, oplog.Event{
+				Summary: "rds metadata cache hit",
+				Detail:  "served the cached instance metadata and skipped a fresh describe",
+				Attrs: []any{
+					"cluster", clusterName,
+					"instances", len(cached),
+					"ttl", r.cacheTTL().String(),
+				},
+			})
 			return MetadataResult{Instances: cached, Fresh: true}, nil
 		}
 	} else {
-		logger.V(1).Info("rds metadata cache bypassed",
-			"cluster", clusterName,
-			"reason", "previously missing instance reappeared",
-		)
+		oplog.Debug(logger, oplog.Event{
+			Summary: "rds metadata cache bypassed",
+			Detail:  "a previously missing instance reappeared, so the cache was skipped and a fresh describe was run",
+			Attrs: []any{
+				"cluster", clusterName,
+				"reason", "previously missing instance reappeared",
+			},
+		})
 	}
 	metadata, err := r.RefreshCluster(ctx, clusterName)
 	return MetadataResult{Instances: metadata, Fresh: err == nil}, err
@@ -173,17 +194,25 @@ func (r *RDSMetadataResolver) RefreshCluster(ctx context.Context, clusterName st
 	now := r.now()
 	ttl := r.cacheTTL()
 	r.prune(now)
-	logger.V(1).Info("rds metadata refresh started",
-		"cluster", clusterName,
-		"ttl", ttl.String(),
-	)
+	oplog.Debug(logger, oplog.Event{
+		Summary: "rds metadata refresh started",
+		Attrs: []any{
+			"cluster", clusterName,
+			"ttl", ttl.String(),
+		},
+	})
 	startedAt := time.Now()
 	clusterMeta, err := r.describeCluster(ctx, clusterName, startedAt)
 	if err != nil {
-		logger.Error(err, "rds cluster metadata refresh failed",
-			"cluster", clusterName,
-			"duration", time.Since(startedAt).String(),
-		)
+		oplog.Error(logger, oplog.Event{
+			Summary: "rds cluster metadata refresh failed",
+			Detail:  "DescribeDBClusters call failed, so cluster metadata could not be refreshed",
+			Attrs: []any{
+				"cluster", clusterName,
+				"duration", time.Since(startedAt).String(),
+			},
+			Err: err,
+		})
 		return nil, err
 	}
 	if err := r.waitRateLimit(ctx, clusterName, "DescribeDBInstances", startedAt); err != nil {
@@ -196,10 +225,15 @@ func (r *RDSMetadataResolver) RefreshCluster(ctx context.Context, clusterName st
 		}},
 	})
 	if err != nil {
-		logger.Error(err, "rds metadata refresh failed",
-			"cluster", clusterName,
-			"duration", time.Since(startedAt).String(),
-		)
+		oplog.Error(logger, oplog.Event{
+			Summary: "rds metadata refresh failed",
+			Detail:  "DescribeDBInstances call failed, so instance metadata could not be refreshed",
+			Attrs: []any{
+				"cluster", clusterName,
+				"duration", time.Since(startedAt).String(),
+			},
+			Err: err,
+		})
 		return nil, err
 	}
 	out := make(map[string]InstanceMetadata, len(resp.DBInstances))
@@ -217,11 +251,14 @@ func (r *RDSMetadataResolver) RefreshCluster(ctx context.Context, clusterName st
 		r.store(nameCacheKey(clusterName, meta.InstanceName), meta, now.Add(ttl))
 	}
 	r.storeCluster(clusterName, out, now.Add(ttl))
-	logger.V(1).Info("rds metadata refresh completed",
-		"cluster", clusterName,
-		"found", len(out),
-		"duration", time.Since(startedAt).String(),
-	)
+	oplog.Debug(logger, oplog.Event{
+		Summary: "rds metadata refresh completed",
+		Attrs: []any{
+			"cluster", clusterName,
+			"found", len(out),
+			"duration", time.Since(startedAt).String(),
+		},
+	})
 	return out, nil
 }
 
@@ -401,11 +438,16 @@ func (r *RDSMetadataResolver) waitRateLimit(ctx context.Context, clusterName str
 		return nil
 	}
 	if err := r.RateLimiter.Wait(ctx); err != nil {
-		log.Log.WithName("observe.rds").Error(err, "rds metadata rate limit wait failed",
-			"cluster", clusterName,
-			"operation", operation,
-			"duration", time.Since(startedAt).String(),
-		)
+		oplog.Error(log.Log.WithName("observe.rds"), oplog.Event{
+			Summary: "rds metadata rate limit wait failed",
+			Detail:  "rate limiter wait failed, so the describe call could not proceed",
+			Attrs: []any{
+				"cluster", clusterName,
+				"operation", operation,
+				"duration", time.Since(startedAt).String(),
+			},
+			Err: err,
+		})
 		return err
 	}
 	return nil

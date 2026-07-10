@@ -19,6 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 )
 
 const (
@@ -76,14 +77,16 @@ func (m *OwnershipManager) ClaimOrSkip(ctx context.Context, resource *v1alpha1.P
 		holder := stringPtrValue(lease.Spec.HolderIdentity)
 		if holder != "" && holder != operatorID && !leaseExpired(lease, duration, now.Time) {
 			if m.Log.GetSink() != nil {
-				m.Log.V(1).Info("pgbounceraurora claimed by another operator",
-					"namespace", resource.Namespace,
-					"cr", resource.Name,
-					"lease", key.Name,
-					"owner", holder,
-					"operatorID", operatorID,
-					"leaseDuration", duration.String(),
-				)
+				logging.Debug(m.Log.WithValues("namespace", resource.Namespace, "cr", resource.Name), logging.Event{
+					Summary: "claim held by another operator",
+					Detail:  "Another operator still holds a valid lease, so skipped renewing this CR's claim",
+					Attrs: []any{
+						"lease", key.Name,
+						"owner", holder,
+						"operatorID", operatorID,
+						"leaseDuration", duration.String(),
+					},
+				})
 			}
 			return nil
 		}
@@ -324,9 +327,13 @@ func claimOrSkipWithLog(ctx context.Context, ownership *OwnershipManager, resour
 	if err != nil || claimed {
 		return claimed, err
 	}
-	log.V(1).Info(skipMessage,
-		"operatorID", ownership.OperatorID,
-		"claimTTL", NormalizeOperatorClaimDuration(ownership.LeaseDuration).String(),
-	)
+	logging.Debug(log, logging.Event{
+		Summary: "claim skipped",
+		Detail:  skipMessage,
+		Attrs: []any{
+			"operatorID", ownership.OperatorID,
+			"claimTTL", NormalizeOperatorClaimDuration(ownership.LeaseDuration).String(),
+		},
+	})
 	return false, nil
 }

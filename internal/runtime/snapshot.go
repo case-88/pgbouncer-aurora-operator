@@ -69,15 +69,18 @@ func (r *PgBouncerAuroraReconciler) observe(ctx context.Context, resource *v1alp
 		obs.discovery = domain.DiscoveryResult{Trusted: false, Reason: "discovery errored: " + err.Error()}
 		obs.discoveryRan, obs.discoveryFailed, err = true, true, nil
 	}
-	log.V(1).Info("discovery evaluated",
-		"ran", obs.discoveryRan,
-		"trusted", obs.discovery.Trusted,
-		"failed", obs.discoveryFailed,
-		"reason", logging.Truncate(obs.discovery.Reason),
-		"instances", len(obs.discovery.Instances),
-		"writer", domain.CountDiscoveredRole(obs.discovery.Instances, domain.RoleWriter),
-		"reader", domain.CountDiscoveredRole(obs.discovery.Instances, domain.RoleReader),
-	)
+	logging.Debug(log, logging.Event{
+		Summary: "discovery evaluated",
+		Attrs: []any{
+			"ran", obs.discoveryRan,
+			"trusted", obs.discovery.Trusted,
+			"failed", obs.discoveryFailed,
+			"reason", logging.Truncate(obs.discovery.Reason),
+			"instances", len(obs.discovery.Instances),
+			"writer", domain.CountDiscoveredRole(obs.discovery.Instances, domain.RoleWriter),
+			"reader", domain.CountDiscoveredRole(obs.discovery.Instances, domain.RoleReader),
+		},
+	})
 	// Log a discovery failure only on the transition into untrusted, not on every
 	// tick we stay untrusted, so a persistent outage does not spam Error lines.
 	if obs.discoveryFailed || (!obs.discovery.Trusted && !conditionStatusIs(resource.Status.Conditions, "DiscoveryTrusted", metav1.ConditionFalse)) {
@@ -89,11 +92,15 @@ func (r *PgBouncerAuroraReconciler) observe(ctx context.Context, resource *v1alp
 	if obs.discoveryRan && obs.discovery.Trusted && topologyChanged(obs.discovery.Instances, resource.Status.LastKnownTopology.Instances) {
 		writer := domain.CountDiscoveredRole(obs.discovery.Instances, domain.RoleWriter)
 		reader := domain.CountDiscoveredRole(obs.discovery.Instances, domain.RoleReader)
-		log.Info(discoveryTopologyMessage(obs.discovery.Instances, resource.Status.LastKnownTopology.Instances, writer, reader),
-			"instances", len(obs.discovery.Instances),
-			"writer", writer,
-			"reader", reader,
-		)
+		logging.Info(log, logging.Event{
+			Summary: "topology change detected",
+			Detail:  discoveryTopologyMessage(obs.discovery.Instances, resource.Status.LastKnownTopology.Instances, writer, reader),
+			Attrs: []any{
+				"instances", len(obs.discovery.Instances),
+				"writer", writer,
+				"reader", reader,
+			},
+		})
 		requestRDSMetadataRefresh(r.RDSMetadataRequests, resource, obs.discovery, resource.Status.LastKnownTopology.Instances, r.BlueGreenCache, log)
 	}
 	obs.readyCounts, err = r.observer().ReadyPodCountsForDiscovery(ctx, resource, obs.discovery.Instances)
@@ -109,35 +116,49 @@ func (r *PgBouncerAuroraReconciler) observe(ctx context.Context, resource *v1alp
 	obs.cachedHealth = true
 	obs.health, obs.monitorRan, obs.cachedHealth, obs.monitorErr, err = r.healthFor(ctx, resource, obs.discovery, obs.discoveryRan, obs.readyCounts, now)
 	if err != nil {
-		log.Error(err, "monitor errored")
+		logging.Error(log, logging.Event{
+			Summary: "monitor errored",
+			Err:     err,
+		})
 		return obs, err
 	}
 	rawHealthy := observe.CountHealthy(obs.health)
 	rawUnhealthy := observe.CountUnhealthy(obs.health)
-	log.V(1).Info("monitor evaluated",
-		"ran", obs.monitorRan,
-		"cached", obs.cachedHealth,
-		"reason", logging.Truncate(obs.monitorErr),
-		"probedHealthy", rawHealthy,
-		"probedUnhealthy", rawUnhealthy,
-		"instances", len(obs.health),
-	)
-	if obs.monitorErr != "" {
-		// Falls back to cached health and self-heals next tick; a trace, not an Error.
-		log.V(1).Info("monitor probe failed; using cached health",
-			"probedHealthy", rawHealthy,
-			"probedUnhealthy", rawUnhealthy,
-			"instances", len(obs.health),
-			"reason", logging.Truncate(obs.monitorErr),
-		)
-	} else if rawUnhealthy > 0 && !obs.monitorRan {
-		log.V(1).Info("cached monitor status has unhealthy backends",
+	logging.Debug(log, logging.Event{
+		Summary: "monitor evaluated",
+		Attrs: []any{
 			"ran", obs.monitorRan,
 			"cached", obs.cachedHealth,
+			"reason", logging.Truncate(obs.monitorErr),
 			"probedHealthy", rawHealthy,
 			"probedUnhealthy", rawUnhealthy,
 			"instances", len(obs.health),
-		)
+		},
+	})
+	if obs.monitorErr != "" {
+		// Falls back to cached health and self-heals next tick; a trace, not an Error.
+		logging.Debug(log, logging.Event{
+			Summary: "monitor probe failed",
+			Detail:  "probe failed; fell back to cached health and will self-heal next tick",
+			Attrs: []any{
+				"probedHealthy", rawHealthy,
+				"probedUnhealthy", rawUnhealthy,
+				"instances", len(obs.health),
+				"reason", logging.Truncate(obs.monitorErr),
+			},
+		})
+	} else if rawUnhealthy > 0 && !obs.monitorRan {
+		logging.Debug(log, logging.Event{
+			Summary: "cached unhealthy backends observed",
+			Detail:  "this tick did not probe, but cached health still shows unhealthy backends",
+			Attrs: []any{
+				"ran", obs.monitorRan,
+				"cached", obs.cachedHealth,
+				"probedHealthy", rawHealthy,
+				"probedUnhealthy", rawUnhealthy,
+				"instances", len(obs.health),
+			},
+		})
 	}
 
 	// Blue/green prepared window: probe the green side (tolerant of its

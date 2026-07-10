@@ -13,6 +13,7 @@ import (
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 )
 
@@ -44,7 +45,11 @@ func (r *PgBouncerAuroraReconciler) cleanupRemovedInstanceResources(
 		if err := r.deleteInstanceResources(ctx, resource, missing.InstanceName); err != nil {
 			return nil, err
 		}
-		ctrl.LoggerFrom(ctx).Info("instance resources deleted: " + missing.InstanceName + " (retention expired)")
+		logging.Info(ctrl.LoggerFrom(ctx), logging.Event{
+			Summary: "instance resources deleted",
+			Detail:  "Retention expired for an instance that vanished from the topology, so deleted its ConfigMap/Deployment/Service",
+			Attrs:   []any{"instance", missing.InstanceName},
+		})
 	}
 	return remaining, nil
 }
@@ -71,6 +76,10 @@ func (r *PgBouncerAuroraReconciler) cleanupRetiredReaderResources(ctx context.Co
 	if err := r.deleteInstanceResources(ctx, resource, plan.CleanupInstance); err != nil {
 		return err
 	}
-	ctrl.LoggerFrom(ctx).Info("retired reader resources deleted: " + plan.CleanupInstance + " (retention expired)")
+	logging.Info(ctrl.LoggerFrom(ctx), logging.Event{
+		Summary: "retired reader resources deleted",
+		Detail:  "The retired reader's retention period expired, so deleted its ConfigMap/Deployment/Service",
+		Attrs:   []any{"instance", plan.CleanupInstance},
+	})
 	return nil
 }

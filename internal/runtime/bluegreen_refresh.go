@@ -9,6 +9,7 @@ import (
 	"github.com/go-logr/logr"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 )
 
 // blueGreenRefreshGate suppresses only duplicate urgent attempts for the same
@@ -74,8 +75,11 @@ func (r *PgBouncerAuroraReconciler) requestBlueGreenHardRefresh(resource *v1alph
 	scope := cluster
 	window := blueGreenRefreshWindowKey(resource)
 	if !r.urgentBlueGreenRefreshGate.tryStart(scope, window, phase) {
-		log.V(1).Info("rds metadata hard refresh skipped: duplicate urgent attempt",
-			"cluster", cluster, "phase", phase)
+		logging.Debug(log, logging.Event{
+			Summary: "rds metadata hard refresh skipped",
+			Detail:  "An urgent refresh was already requested for the same window phase, so skipped the duplicate request",
+			Attrs:   []any{"cluster", cluster, "phase", phase},
+		})
 		return
 	}
 	if !requestRDSMetadataRefreshForBlueGreenSwitch(r.RDSMetadataRequests, resource, r.BlueGreenCache, log) {
