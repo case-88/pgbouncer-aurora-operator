@@ -159,6 +159,25 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	resource = resource.DeepCopy()
 	resource.Status.FailoverWindow = decision.FailoverWindow
 	plan := r.stripPerInstanceWriterMembership(decision.Planner)
+	// The control layer is pure and never logs; its decision reasoning surfaces
+	// here at V(1) under the decide voice so the "why" behind a writer/reader/
+	// fallback/blue-green choice is visible with --zap-devel. Event-driven:
+	// control records a reason only on a notable decision (Output.Reasons is
+	// empty on a boring healthy tick), so this stays silent in the steady state
+	// and does not spam the 100ms fast-mode window.
+	decideReasons := append([]string(nil), plan.Reasons...)
+	if decision.BlueGreen.Confirmed {
+		decideReasons = append(decideReasons, "blue/green switch confirmed: "+decision.BlueGreen.Reason)
+	}
+	if len(decideReasons) > 0 {
+		ctrl.Log.WithName("decide").WithValues("namespace", resource.Namespace, "cr", resource.Name).
+			V(1).Info("decision: "+strings.Join(decideReasons, "; "),
+			"writer", decision.Writer.Host,
+			"readers", formatMemberList(plan.Membership.Reader),
+			"readerService", string(plan.ReaderServiceMode),
+			"frozen", plan.Frozen,
+		)
+	}
 	agentUpgrade, agentUpgradeStatus, agentUpgradeRequeue, err := r.planAgentUpgrade(ctx, resource, plan, fwCtx, now)
 	if err != nil {
 		return ctrl.Result{}, err
