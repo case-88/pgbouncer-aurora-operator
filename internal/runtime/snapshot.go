@@ -93,7 +93,7 @@ func (r *PgBouncerAuroraReconciler) observe(ctx context.Context, resource *v1alp
 			"writer", writer,
 			"reader", reader,
 		)
-		requestRDSMetadataRefresh(r.RDSMetadataRequests, resource, obs.discovery, resource.Status.LastKnownTopology.Instances, log)
+		requestRDSMetadataRefresh(r.RDSMetadataRequests, resource, obs.discovery, resource.Status.LastKnownTopology.Instances, r.BlueGreenCache, log)
 	}
 
 	// The reconcile pump is the single prober: it evaluates health every pass,

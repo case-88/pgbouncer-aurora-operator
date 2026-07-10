@@ -54,13 +54,14 @@ func FailoverWindowStatus(current v1alpha1.FailoverWindowStatus, resource *v1alp
 	if resource == nil {
 		return current
 	}
-	// A confirmed blue/green switchover owns this disturbance: the writer
-	// change it causes must not additionally open a failover window, or two
-	// scenarios would fight over the same transition. (bluegreen.go owns that window.)
-	if domain.BlueGreenWindowActive(resource, now) {
+	// A confirmed blue/green switchover owns this disturbance while the trusted
+	// writer identity is unchanged. A different trusted writer is the one
+	// exception: it is a real failover overlapping HOLD, so failover must take
+	// ownership even while the blue/green window is still open.
+	if domain.BlueGreenWindowActive(resource, now) && !discoveryWriterChanged(resource, discovery.Trusted, discovery.Instances) {
 		return current
 	}
-	oldWriter := domain.SingleString(resource.Status.LastAppliedMembership.Writer)
+	oldWriter := failoverBaselineWriter(resource)
 	if oldWriter == "" {
 		return current
 	}
@@ -82,6 +83,62 @@ func FailoverWindowStatus(current v1alpha1.FailoverWindowStatus, resource *v1alp
 		return newFailoverWindowStatus(oldWriter, current.NewWriter, now)
 	}
 	return current
+}
+
+// failoverBaselineWriter returns the writer identity from the last applied
+// membership. Writer mode strips per-instance writer membership before apply,
+// so the last-known topology is a conservative fallback for older status
+// objects that have no applied writer recorded.
+func failoverBaselineWriter(resource *v1alpha1.PgBouncerAurora) string {
+	if resource == nil {
+		return ""
+	}
+	if writer := domain.SingleString(resource.Status.LastAppliedMembership.Writer); writer != "" {
+		return writer
+	}
+	return domain.SingleTopologyWriter(resource.Status.LastKnownTopology.Instances)
+}
+
+// discoveryWriterChanged is deliberately strict: only a trusted, unique
+// writer can hand ownership to failover. Missing or ambiguous discovery is an
+// unknown state, never a reason to veto blue/green.
+func discoveryWriterChanged(resource *v1alpha1.PgBouncerAurora, trusted bool, instances []domain.InstanceObservation) bool {
+	if resource == nil || !trusted {
+		return false
+	}
+	oldWriter := failoverBaselineWriter(resource)
+	newWriter := domain.SingleDiscoveredWriter(instances)
+	if oldWriter == "" || newWriter == "" {
+		return false
+	}
+	if oldWriter != newWriter {
+		return true
+	}
+	oldInstance := baselineWriterObservation(resource, oldWriter)
+	newInstance := discoveredWriterObservation(instances, newWriter)
+	return oldInstance.DbiResourceId != "" && newInstance.DbiResourceId != "" &&
+		oldInstance.DbiResourceId != newInstance.DbiResourceId
+}
+
+func baselineWriterObservation(resource *v1alpha1.PgBouncerAurora, writerName string) domain.InstanceObservation {
+	if resource == nil {
+		return domain.InstanceObservation{}
+	}
+	for _, instance := range resource.Status.LastKnownTopology.Instances {
+		if instance.InstanceName == writerName {
+			return domain.InstanceObservation{Name: instance.InstanceName, DbiResourceId: instance.DbiResourceId}
+		}
+	}
+	return domain.InstanceObservation{Name: writerName}
+}
+
+func discoveredWriterObservation(instances []domain.InstanceObservation, writerName string) domain.InstanceObservation {
+	for _, instance := range instances {
+		if instance.Name == writerName {
+			return instance
+		}
+	}
+	return domain.InstanceObservation{}
 }
 
 // fillActiveFailoverWindowNewWriter backfills an open window's NewWriter once

@@ -106,7 +106,7 @@ func (r *PgBouncerAuroraReconciler) decide(ctx context.Context, resource *v1alph
 	}
 	windowActive := domain.BlueGreenWindowActive(resource, now)
 	tuning := resolveAgentTuning(resource)
-	bgObs := r.observer().BlueGreenObservation(resource, obs.discovery, obs.health, obs.greenProbes, obs.switchover)
+	bgObs := r.observer().BlueGreenObservation(resource, obs.discovery, obs.health, obs.greenProbes, obs.switchover, obs.monitorRan)
 	snapshot.CurrentWriterBackendHost = published.BackendHost
 	snapshot.BlueGreenWindowActive = windowActive
 	snapshot.BlueGreen = bgObs
@@ -165,6 +165,7 @@ func (r *PgBouncerAuroraReconciler) finishWriter(ctx context.Context, resource *
 		ReaderPublished:   readerPublished,
 		Acks:              acks,
 		SwitchInProgress:  switchInProgress,
+		SwitchFailed:      fwCtx.bgObs.SwitchoverFailed,
 		PodReclaimTimeout: resolvePodReclaimTimeout(resource),
 	}, now)
 
@@ -175,7 +176,7 @@ func (r *PgBouncerAuroraReconciler) finishWriter(ctx context.Context, resource *
 		}
 	}
 	if actions.RequestMetadataRefresh {
-		requestRDSMetadataRefreshForBlueGreenSwitch(r.RDSMetadataRequests, resource, log)
+		requestRDSMetadataRefreshForBlueGreenSwitch(r.RDSMetadataRequests, resource, r.BlueGreenCache, log)
 	}
 	writerImage := agentUpgrade.ImageFor(render.WriterName(resource), r.Writer.EffectiveAgentImage(resource))
 	writerDeploymentEnsured := false
@@ -244,12 +245,12 @@ func (r *PgBouncerAuroraReconciler) switchoverInProgressNearExpiry(resource *v1a
 		return obs.switchover.InProgress && !obs.switchover.Completed && !obs.switchover.Failed
 	}
 	// Source 0 unavailable: pull a fresh describe (bounded wait) before deciding.
-	requestRDSMetadataRefreshForBlueGreenSwitch(r.RDSMetadataRequests, resource, log)
+	requestRDSMetadataRefreshForBlueGreenSwitch(r.RDSMetadataRequests, resource, r.BlueGreenCache, log)
 	if r.BlueGreenCache == nil {
 		return false
 	}
 	state, ok := r.BlueGreenCache.Get(strings.TrimSpace(resource.Spec.Discovery.ClusterName))
-	if !ok || state.SwitchoverCompleted() {
+	if !ok || state.RefreshFailed || state.SwitchoverCompleted() {
 		return false
 	}
 	return state.SwitchoverInProgress()

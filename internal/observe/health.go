@@ -31,6 +31,8 @@ func ApplyCachedHealth(plan domain.InstancePlan, previous v1alpha1.InstanceStatu
 		return plan
 	}
 	plan.Healthy = previous.Healthy
+	plan.ReadOnly = previous.ReadOnly
+	plan.ReadOnlyKnown = previous.ReadOnlyKnown
 	plan.FailureKind = previous.FailureKind
 	plan.Reason = previous.Reason
 	plan.ConsecutiveFailures = previous.ConsecutiveFailures
@@ -54,6 +56,8 @@ func ApplyMonitorThresholds(resource *v1alpha1.PgBouncerAurora, plan domain.Inst
 	rawReason := plan.Reason
 
 	if rawHealthy {
+		// Read-only is an instantaneous role-side signal, not a traffic health
+		// verdict. Preserve the probe value even while health is debounced.
 		plan.ConsecutiveSuccesses = previous.ConsecutiveSuccesses + 1
 		plan.ConsecutiveFailures = 0
 		// Apply the recovery debounce only when the previous not-healthy was an
@@ -71,6 +75,13 @@ func ApplyMonitorThresholds(resource *v1alpha1.PgBouncerAurora, plan domain.Inst
 
 	plan.ConsecutiveFailures = previous.ConsecutiveFailures + 1
 	plan.ConsecutiveSuccesses = 0
+	if hadPrevious {
+		// A failed probe does not answer transaction_read_only. Carry the last
+		// known value instead of turning "unknown" into a false edge on the next
+		// healthy pass.
+		plan.ReadOnly = previous.ReadOnly
+		plan.ReadOnlyKnown = previous.ReadOnlyKnown
+	}
 	if previous.Healthy && plan.ConsecutiveFailures < failureThreshold {
 		plan.Healthy = true
 		plan.Reason = fmt.Sprintf("preserved until failureThreshold %d/%d: %s", plan.ConsecutiveFailures, failureThreshold, rawReason)
@@ -145,7 +156,13 @@ func HealthFromStatus(statuses []v1alpha1.InstanceStatus) map[string]domain.Heal
 		if status.InstanceName == "" {
 			continue
 		}
-		out[status.InstanceName] = domain.HealthStatus{Healthy: status.Healthy, FailureKind: status.FailureKind, Reason: status.Reason}
+		out[status.InstanceName] = domain.HealthStatus{
+			Healthy:       status.Healthy,
+			FailureKind:   status.FailureKind,
+			Reason:        status.Reason,
+			ReadOnly:      status.ReadOnly,
+			ReadOnlyKnown: status.ReadOnlyKnown,
+		}
 	}
 	return out
 }

@@ -36,7 +36,7 @@ func TestFailoverWindowSuppressedWhileBlueGreenWindowActive(t *testing.T) {
 	discovery := domain.DiscoveryResult{
 		Trusted: true,
 		Instances: []domain.InstanceObservation{
-			{Name: "pg-1", Endpoint: "pg-1.x.rds", Role: v1alpha1.RoleWriter},
+			{Name: "pg-0", Endpoint: "pg-0.x.rds", Role: v1alpha1.RoleWriter},
 		},
 	}
 	window := control.FailoverWindowStatus(v1alpha1.FailoverWindowStatus{}, resource, discovery, control.Output{}, now)
@@ -45,6 +45,8 @@ func TestFailoverWindowSuppressedWhileBlueGreenWindowActive(t *testing.T) {
 	}
 
 	resource = blueGreenWindowResource(now, false)
+	discovery.Instances[0].Name = "pg-1"
+	discovery.Instances[0].Endpoint = "pg-1.x.rds"
 	window = control.FailoverWindowStatus(v1alpha1.FailoverWindowStatus{}, resource, discovery, control.Output{}, now)
 	if window.ExpiresAt == nil {
 		t.Fatalf("without a blue/green window the same writer change must open the failover window")

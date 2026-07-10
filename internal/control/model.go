@@ -81,6 +81,9 @@ type AgentTuning struct {
 // deployment's backend moves to its green counterpart coordinate.
 type BlueGreenSwitch struct {
 	Confirmed bool
+	// Suspected opens only the short fast-mode window. It never authorizes a
+	// green jump or suppresses failover.
+	Suspected bool
 	Reason    string
 	// Targets maps blue instance name -> the raw green coordinate signals for
 	// that member. The consumer, which knows the deployment's current backend
@@ -116,6 +119,10 @@ type Decision struct {
 	// computed (seeded, then recomputed against the planned writer). The runtime
 	// projects it into status; nothing else recomputes it.
 	FailoverWindow v1alpha1.FailoverWindowStatus
+	// FailoverOwned prevents an ambiguous blue/green fallback from overriding
+	// a trusted writer change. Explicit Source 0/green-RW signals clear this
+	// ownership before the blue/green decision is composed.
+	FailoverOwned bool
 }
 
 type Input struct {

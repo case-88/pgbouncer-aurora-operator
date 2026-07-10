@@ -360,7 +360,7 @@ func (m ProbeMonitor) checkInstance(ctx context.Context, resource *v1alpha1.PgBo
 		}
 		return domain.HealthStatus{Healthy: false, FailureKind: failureKind, Reason: "direct db probe failed: " + postgres.RedactCredentialValue(err.Error(), creds.Password)}
 	}
-	return domain.HealthStatus{Healthy: true, Reason: "healthy", ReadOnly: readOnly}
+	return domain.HealthStatus{Healthy: true, Reason: "healthy", ReadOnly: readOnly, ReadOnlyKnown: true}
 }
 
 func probeFailureKind(err error) string {

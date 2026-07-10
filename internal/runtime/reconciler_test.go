@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -1068,6 +1069,44 @@ func TestUpdateStatusRetriesConflict(t *testing.T) {
 	}
 	if len(updated.Status.LastAppliedMembership.Writer) != 1 || updated.Status.LastAppliedMembership.Writer[0] != "db-1" {
 		t.Fatalf("writer status mismatch: %#v", updated.Status.LastAppliedMembership.Writer)
+	}
+}
+
+func TestUpdateStatusWriterModePreservesDiscoveredWriterBaseline(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	resource := sampleResource()
+	resource.Status.LastAppliedMembership.Writer = []string{"db-old"}
+	client := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(resource).
+		Build()
+	reconciler := &PgBouncerAuroraReconciler{
+		Client: client,
+		Scheme: scheme,
+		Writer: &apply.WriterApplier{},
+	}
+	now := metav1.NewTime(time.Now().Truncate(time.Second))
+	discovery := domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{
+		Name: "db-new", Endpoint: "db-new.example", Port: 5432, Role: domain.RoleWriter,
+	}}}
+	plan := control.Output{Instances: []domain.InstancePlan{{
+		InstanceObservation: discovery.Instances[0],
+		Healthy:             true,
+		Replicas:            1,
+		ReadyReplicas:       1,
+	}}, Membership: domain.ServiceMembership{Reader: nil}}
+
+	if err := reconciler.updateStatus(ctx, resource, discovery, plan, v1alpha1.AgentUpgradeStatus{}, nil, true, false, true, "", now); err != nil {
+		t.Fatalf("updateStatus failed: %v", err)
+	}
+	updated := &v1alpha1.PgBouncerAurora{}
+	if err := client.Get(ctx, types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, updated); err != nil {
+		t.Fatalf("get status failed: %v", err)
+	}
+	if !reflect.DeepEqual(updated.Status.LastAppliedMembership.Writer, []string{"db-new"}) {
+		t.Fatalf("writer mode must preserve discovered writer baseline: %#v", updated.Status.LastAppliedMembership.Writer)
 	}
 }
 

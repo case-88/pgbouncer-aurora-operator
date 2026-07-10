@@ -36,11 +36,15 @@ func Decide(snapshot Snapshot) Decision {
 	// decidePlan builds the base membership then dispatches every topology
 	// scenario in priority order (below); we take its plan and effective window.
 	plan, failoverWindow := decidePlan(snapshot)
+	bgExplicit := snapshot.BlueGreen.SwitchoverInProgress || snapshot.BlueGreen.GreenWriterReadWrite
+	failoverOwned := !bgExplicit && (FailoverWindowStatusActive(failoverWindow, snapshot.Now) ||
+		discoveryWriterChanged(snapshot.Resource, snapshot.DiscoveryTrusted, snapshot.Discovered))
 	out := Decision{
 		Planner:        plan,
 		FailoverWindow: failoverWindow,
 		Writer:         DecideWriterHost(snapshot),
-		BlueGreen:      BlueGreenSwitchDesired(snapshot),
+		FailoverOwned:  failoverOwned,
+		BlueGreen:      blueGreenSwitchDesired(snapshot, failoverOwned),
 	}
 	// A confirmed blue/green switch overrides the failover-decided writer backend,
 	// and the resume gate releases the hold once the green writer opens read-write.
@@ -178,6 +182,8 @@ func assembleBaseMembership(input Input) Output {
 			plan.Reason = health.Reason
 			plan.ReadyReplicas = health.ReadyReplicas
 			plan.PodsReady = health.PodsReady
+			plan.ReadOnly = health.ReadOnly
+			plan.ReadOnlyKnown = health.ReadOnlyKnown
 			if plan.Healthy && plan.Reason == "" {
 				plan.Reason = "healthy"
 			}

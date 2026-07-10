@@ -101,13 +101,22 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 		// LastAppliedMembership is the baseline future failover/topology diffs are
 		// measured against, so only record it from a non-frozen (actually applied) plan.
 		if !plan.Frozen {
-			membersChanged := membershipChanged(fresh.Status.LastAppliedMembership.Writer, plan.Membership.Writer) ||
+			appliedWriter := plan.Membership.Writer
+			// Writer mode strips per-instance writer membership before workload
+			// apply. Keep the trusted discovered writer as the failover baseline
+			// instead of persisting an empty writer and losing the next diff.
+			if r.writerEnabled() && discovery.Trusted {
+				if discoveredWriter := domain.SingleDiscoveredWriter(discovery.Instances); discoveredWriter != "" {
+					appliedWriter = []string{discoveredWriter}
+				}
+			}
+			membersChanged := membershipChanged(fresh.Status.LastAppliedMembership.Writer, appliedWriter) ||
 				membershipChanged(fresh.Status.LastAppliedMembership.Reader, plan.Membership.Reader)
 			if membersChanged || fresh.Status.LastAppliedTime == nil {
 				fresh.Status.LastAppliedTime = &now
 			}
 			if membersChanged {
-				fresh.Status.LastAppliedMembership.Writer = domain.CloneStrings(plan.Membership.Writer)
+				fresh.Status.LastAppliedMembership.Writer = domain.CloneStrings(appliedWriter)
 				fresh.Status.LastAppliedMembership.Reader = domain.CloneStrings(plan.Membership.Reader)
 			}
 		}
@@ -175,6 +184,8 @@ func instanceStatus(instances []domain.InstancePlan) []v1alpha1.InstanceStatus {
 			DbiResourceId:        instance.DbiResourceId,
 			Disabled:             instance.Disabled,
 			Healthy:              instance.Healthy,
+			ReadOnly:             instance.ReadOnly,
+			ReadOnlyKnown:        instance.ReadOnlyKnown,
 			DesiredReplicas:      instance.Replicas,
 			ReadyReplicas:        instance.ReadyReplicas,
 			ConsecutiveFailures:  instance.ConsecutiveFailures,

@@ -41,7 +41,7 @@ func (m twoTierMonitor) ProbeGreen(_ context.Context, _ *v1alpha1.PgBouncerAuror
 // obsBG runs the observe-layer blue/green derivation the pump feeds to topology,
 // from a controller observation snapshot the tests already build.
 func obsBG(cache *observe.BlueGreenCache, resource *v1alpha1.PgBouncerAurora, obs observation) observe.BlueGreenObservation {
-	return (&observe.Observer{BlueGreenCache: cache}).BlueGreenObservation(resource, obs.discovery, obs.health, obs.greenProbes, obs.switchover)
+	return (&observe.Observer{BlueGreenCache: cache}).BlueGreenObservation(resource, obs.discovery, obs.health, obs.greenProbes, obs.switchover, obs.monitorRan)
 }
 
 func TestProbeGreenMembersReportsIPReachability(t *testing.T) {
@@ -102,6 +102,7 @@ func TestBlueGreenObservationDerivesProbeSignals(t *testing.T) {
 			"pg-0": {Healthy: false}, // blue writer down
 			"pg-1": {Healthy: false}, // blue reader down -> coordinated outage
 		},
+		monitorRan: true,
 		greenProbes: map[string]domain.GreenProbe{
 			"pg-0-green": {Reachable: true, ReadWrite: true, Address: "10.0.0.42", Port: 5432, IPReachable: true},
 			"pg-2-green": {Reachable: true, Address: "10.0.0.99", Port: 5432},
@@ -129,6 +130,33 @@ func TestBlueGreenObservationDerivesProbeSignals(t *testing.T) {
 	}
 	if got.GreenIP["pg-1"] != "" {
 		t.Fatalf("unprobed reader has no IP to expose: %q", got.GreenIP["pg-1"])
+	}
+}
+
+func TestBlueGreenObservationStaleUnhealthyHealthDoesNotAssertBlueOutage(t *testing.T) {
+	cache := observe.NewBlueGreenCache()
+	cache.Set("bg-cluster", observe.BlueGreenState{
+		Deployment:          observe.BlueGreenDeploymentMetadata{Status: "AVAILABLE"},
+		PairsByBlueInstance: map[string]string{"pg-0": "pg-0-green", "pg-1": "pg-1-green"},
+		GreenMembers:        []string{"pg-0-green", "pg-1-green"},
+	})
+	resource := sampleResource()
+	resource.Spec.Discovery.ClusterName = "bg-cluster"
+	resource.Spec.Discovery.DomainName = "x.rds"
+	obs := observation{
+		discovery: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{
+			{Name: "pg-0", Role: domain.RoleWriter},
+			{Name: "pg-1", Role: domain.RoleReader},
+		}},
+		health: map[string]domain.HealthStatus{
+			"pg-0": {Healthy: false},
+			"pg-1": {Healthy: false},
+		},
+		monitorRan: false,
+	}
+	got := obsBG(cache, resource, obs)
+	if got.BlueWriterFailing || got.BlueReadersFailing {
+		t.Fatalf("cached unhealthy health must not assert a fresh blue outage: %+v", got)
 	}
 }
 
@@ -190,6 +218,12 @@ func TestBlueGreenObservationBlueWriterWriteLocked(t *testing.T) {
 	resource := sampleResource()
 	resource.Spec.Discovery.ClusterName = "bg-cluster"
 	resource.Spec.Discovery.DomainName = "x.rds"
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName:  "pg-0",
+		ReadOnly:      false,
+		ReadOnlyKnown: true,
+		Healthy:       true,
+	}}
 
 	base := func(readOnly bool) observation {
 		return observation{
@@ -201,10 +235,24 @@ func TestBlueGreenObservationBlueWriterWriteLocked(t *testing.T) {
 	}
 
 	if got := obsBG(cache, resource, base(true)); !got.BlueWriterWriteLocked {
-		t.Fatalf("a healthy but read-only blue writer must set the write-lock signal: %+v", got)
+		t.Fatalf("a writable-to-read-only edge must set the write-lock signal: %+v", got)
 	}
-	if got := obsBG(cache, resource, base(false)); got.BlueWriterWriteLocked {
-		t.Fatalf("a writable blue writer is not write-locked: %+v", got)
+	resource.Status.Instances[0].ReadOnly = true
+	if got := obsBG(cache, resource, base(true)); got.BlueWriterWriteLocked {
+		t.Fatalf("an already read-only writer must not reopen the edge: %+v", got)
+	}
+	resource.Status.Instances = nil
+	if got := obsBG(cache, resource, base(true)); got.BlueWriterWriteLocked {
+		t.Fatalf("without prior state the edge is unknown: %+v", got)
+	}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName:  "pg-0",
+		ReadOnly:      false,
+		ReadOnlyKnown: false,
+		Healthy:       true,
+	}}
+	if got := obsBG(cache, resource, base(true)); got.BlueWriterWriteLocked {
+		t.Fatalf("an old status without a known read_only observation must not open the edge: %+v", got)
 	}
 }
 
@@ -229,6 +277,24 @@ func TestBlueGreenObservationSource0StartsSwitchover(t *testing.T) {
 	got := obsBG(cache, resource, obs)
 	if !got.SwitchoverInProgress {
 		t.Fatalf("source 0 in-progress must confirm the switchover even before the describe cache: %+v", got)
+	}
+}
+
+func TestBlueGreenRefreshFailureDoesNotPromoteStaleSwitchover(t *testing.T) {
+	cache := observe.NewBlueGreenCache()
+	cache.Set("bg-cluster", observe.BlueGreenState{
+		Deployment:          observe.BlueGreenDeploymentMetadata{Status: "SWITCHOVER_IN_PROGRESS"},
+		PairsByBlueInstance: map[string]string{"pg-0": "pg-0-green"},
+		GreenMembers:        []string{"pg-0-green"},
+	})
+	cache.MarkRefreshFailed("bg-cluster")
+	resource := sampleResource()
+	resource.Spec.Discovery.ClusterName = "bg-cluster"
+	resource.Spec.Discovery.DomainName = "x.rds"
+	obs := observation{discovery: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{Name: "pg-0", Role: domain.RoleWriter}}}}
+	got := obsBG(cache, resource, obs)
+	if got.SwitchoverInProgress {
+		t.Fatalf("failed refresh must fence stale in-progress status: %+v", got)
 	}
 }
 

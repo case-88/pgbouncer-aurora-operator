@@ -213,6 +213,9 @@ type BlueGreenObservation struct {
 	// SwitchoverInProgress is the new-engine path: the metadata function
 	// reported SWITCHOVER_IN_PROGRESS (or later) directly.
 	SwitchoverInProgress bool
+	// SwitchoverFailed is terminal evidence that the source-0/metadata
+	// switchover was aborted. The window state machine consumes it immediately.
+	SwitchoverFailed bool
 }
 
 // BlueGreenObservation assembles the blue/green switch signals from the
@@ -220,8 +223,10 @@ type BlueGreenObservation struct {
 // the blue->green member coordinate map (probed VPC IP when warm, green
 // endpoint name as the downgrade), switchover progress, and the source-0/1/2
 // confirmation signals. Pure observation — it derives what is true; topology
-// (BlueGreenSwitchDesired) decides what to do about it.
-func (o *Observer) BlueGreenObservation(resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, health map[string]domain.HealthStatus, greenProbes map[string]domain.GreenProbe, switchover SwitchoverSignal) BlueGreenObservation {
+// (BlueGreenSwitchDesired) decides what to do about it. monitorRan is true
+// only when the monitor produced a fresh health map this pass; outage flags
+// never infer failure from cached status.
+func (o *Observer) BlueGreenObservation(resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, health map[string]domain.HealthStatus, greenProbes map[string]domain.GreenProbe, switchover SwitchoverSignal, monitorRan bool) BlueGreenObservation {
 	observed := BlueGreenObservation{DeploymentKnown: discovery.BlueGreenAliasDetected}
 	if o.BlueGreenCache == nil {
 		return observed
@@ -238,7 +243,8 @@ func (o *Observer) BlueGreenObservation(resource *v1alpha1.PgBouncerAurora, disc
 	observed.DeploymentKnown = true
 	// Source 0 (the fast-switchover metadata function) is the primary START
 	// signal; the RDS describe-cache status backs it. Either one confirms.
-	observed.SwitchoverInProgress = switchover.Started || state.SwitchoverInProgress()
+	observed.SwitchoverInProgress = switchover.Started || (!state.RefreshFailed && state.SwitchoverInProgress())
+	observed.SwitchoverFailed = switchover.Failed || (!state.RefreshFailed && state.SwitchoverFailed())
 
 	// Report the raw per-member signals; control decides the coordinate.
 	// The IP (when a probe discovered it) tracks the green side across the
@@ -276,14 +282,48 @@ func (o *Observer) BlueGreenObservation(resource *v1alpha1.PgBouncerAurora, disc
 	// such could affirm a switch before blue actually goes down.
 	if discovery.Trusted {
 		if blueWriter != "" {
-			observed.BlueWriterFailing = BlueInstanceProbedUnhealthy(health, blueWriter)
+			if monitorRan {
+				observed.BlueWriterFailing = BlueInstanceProbedUnhealthy(health, blueWriter)
+			}
 			// Source 1 condition 1: the writer is up (healthy) but read_only —
 			// writes deliberately disabled, the cutover's first move.
-			if writer, ok := health[blueWriter]; ok && writer.Healthy && writer.ReadOnly {
+			if writer, ok := health[blueWriter]; ok && writer.Healthy && writer.ReadOnly &&
+				previousWriterWasWritable(resource, blueWriter, currentWriterIdentity(discovery.Instances, blueWriter)) {
 				observed.BlueWriterWriteLocked = true
 			}
 		}
-		observed.BlueReadersFailing = BlueReadersAllProbedFailing(discovery.Instances, health)
+		if monitorRan {
+			observed.BlueReadersFailing = BlueReadersAllProbedFailing(discovery.Instances, health)
+		}
 	}
 	return observed
+}
+
+// previousWriterWasWritable implements Source 1 condition 1 as an edge, not
+// a level: the trusted unique blue writer must have a persisted prior
+// read_only=false observation for the same physical instance. Missing or
+// identity-changed history is unknown and therefore cannot open suspicion.
+func previousWriterWasWritable(resource *v1alpha1.PgBouncerAurora, writerName, dbiResourceID string) bool {
+	if resource == nil || writerName == "" {
+		return false
+	}
+	for _, previous := range resource.Status.Instances {
+		if previous.InstanceName != writerName {
+			continue
+		}
+		if dbiResourceID != "" && previous.DbiResourceId != "" && previous.DbiResourceId != dbiResourceID {
+			return false
+		}
+		return previous.ReadOnlyKnown && !previous.ReadOnly
+	}
+	return false
+}
+
+func currentWriterIdentity(instances []domain.InstanceObservation, writerName string) string {
+	for _, instance := range instances {
+		if instance.Name == writerName {
+			return instance.DbiResourceId
+		}
+	}
+	return ""
 }

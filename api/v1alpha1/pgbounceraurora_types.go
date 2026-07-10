@@ -393,6 +393,8 @@ type InstanceStatus struct {
 	DbiResourceId        string `json:"dbiResourceId,omitempty"`
 	Disabled             bool   `json:"disabled,omitempty"`
 	Healthy              bool   `json:"healthy,omitempty"`
+	ReadOnly             bool   `json:"readOnly,omitempty"`
+	ReadOnlyKnown        bool   `json:"readOnlyKnown,omitempty"`
 	DesiredReplicas      int32  `json:"desiredReplicas,omitempty"`
 	ReadyReplicas        int32  `json:"readyReplicas,omitempty"`
 	ConsecutiveFailures  int32  `json:"consecutiveFailures,omitempty"`

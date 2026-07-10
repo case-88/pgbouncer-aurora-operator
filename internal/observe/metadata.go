@@ -29,6 +29,10 @@ type BlueGreenState struct {
 	// Missing entries fall back to the CR's discovery port.
 	GreenMemberPorts map[string]int32
 	UpdatedAt        time.Time
+	// RefreshFailed marks the last control-plane refresh as unusable. Existing
+	// coordinates remain available for direct probes, but cached switchover
+	// status must not be promoted to a new confirmation until a refresh succeeds.
+	RefreshFailed bool
 }
 
 // SwitchoverInProgress reports whether the deployment (or any member pair)
@@ -39,6 +43,20 @@ func (s BlueGreenState) SwitchoverInProgress() bool {
 	}
 	for _, detail := range s.Deployment.SwitchoverDetails {
 		if strings.Contains(strings.ToUpper(detail.Status), "SWITCHOVER_IN_PROGRESS") {
+			return true
+		}
+	}
+	return false
+}
+
+// SwitchoverFailed reports the terminal failed/aborted status from either the
+// deployment summary or an instance-level switchover detail.
+func (s BlueGreenState) SwitchoverFailed() bool {
+	if strings.Contains(strings.ToUpper(s.Deployment.Status), "SWITCHOVER_FAILED") {
+		return true
+	}
+	for _, detail := range s.Deployment.SwitchoverDetails {
+		if strings.Contains(strings.ToUpper(detail.Status), "SWITCHOVER_FAILED") {
 			return true
 		}
 	}
@@ -82,6 +100,24 @@ func NewBlueGreenCache() *BlueGreenCache {
 func (c *BlueGreenCache) Set(clusterName string, state BlueGreenState) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	state.RefreshFailed = false
+	c.byCluster[clusterName] = state
+}
+
+// MarkRefreshFailed preserves the last coordinate map for probing while
+// fencing stale deployment status from the confirmation path.
+func (c *BlueGreenCache) MarkRefreshFailed(clusterName string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	state, ok := c.byCluster[clusterName]
+	if !ok {
+		return
+	}
+	state.RefreshFailed = true
+	state.UpdatedAt = time.Now()
 	c.byCluster[clusterName] = state
 }
 

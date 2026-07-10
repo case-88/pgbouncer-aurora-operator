@@ -76,16 +76,23 @@ func DecideReaderBackend(instance domain.InstancePlan, sw BlueGreenSwitch, tunin
 //     switchover in progress. That alone confirms.
 //   - Old-engine path: a blue/green deployment must be known in advance AND
 //     blue writer and readers must be failing together AND green must still
-//     answer. The simultaneity is what separates a switchover from an
-//     ordinary failover (which fails over sequentially), so a single blue
-//     probe failure never confirms by itself.
+//     answer. The simultaneity opens suspicion only; it never confirms or
+//     suppresses failover because an ordinary failover can produce the same
+//     observation vector.
 //
 // Without a usable green coordinate map the switch cannot be executed even
 // when detected; the decision reports Confirmed with empty Targets so the
 // composer can surface the degraded condition instead of guessing targets.
 func BlueGreenSwitchDesired(snapshot Snapshot) BlueGreenSwitch {
+	return blueGreenSwitchDesired(snapshot, false)
+}
+
+func blueGreenSwitchDesired(snapshot Snapshot, failoverOwned bool) BlueGreenSwitch {
 	bg := snapshot.BlueGreen
 	if !bg.DeploymentKnown {
+		return BlueGreenSwitch{}
+	}
+	if bg.SwitchoverFailed {
 		return BlueGreenSwitch{}
 	}
 	switch {
@@ -97,10 +104,27 @@ func BlueGreenSwitchDesired(snapshot Snapshot) BlueGreenSwitch {
 		// a hold released against it releases immediately.
 		return confirmedSwitch(bg, "green writer opened read-write")
 	case bg.BlueWriterFailing && bg.BlueReadersFailing && bg.GreenWriterProbeOK:
-		return confirmedSwitch(bg, "coordinated blue outage with green still answering")
+		if failoverOwned || !sameBlueWriter(snapshot) {
+			return BlueGreenSwitch{}
+		}
+		return suspectedSwitch("coordinated blue outage with green still answering")
 	default:
 		return BlueGreenSwitch{}
 	}
+}
+
+func suspectedSwitch(reason string) BlueGreenSwitch {
+	return BlueGreenSwitch{Suspected: true, Reason: reason}
+}
+
+func sameBlueWriter(snapshot Snapshot) bool {
+	if snapshot.Resource == nil || !snapshot.DiscoveryTrusted {
+		return false
+	}
+	current := domain.SingleDiscoveredWriter(snapshot.Discovered)
+	baseline := failoverBaselineWriter(snapshot.Resource)
+	return current != "" && baseline != "" && current == baseline &&
+		!discoveryWriterChanged(snapshot.Resource, snapshot.DiscoveryTrusted, snapshot.Discovered)
 }
 
 // confirmedSwitch builds the confirmed decision: map every blue instance to its
@@ -161,7 +185,7 @@ func ResolveGreenCoordinate(t GreenTarget, currentHost string) (string, int32) {
 // priority lives here so bluegreen.go owns the entire blue/green story.
 func blueGreenWriterOverride(snapshot Snapshot, out Decision) WriterTarget {
 	writer := out.Writer
-	if out.BlueGreen.Confirmed {
+	if out.BlueGreen.Confirmed && !out.FailoverOwned {
 		if gt, ok := blueGreenWriterTarget(snapshot, out); ok {
 			// Resolve from the writer's current backend host so the ridge freeze
 			// holds it on the green IP once jumped (never flapping to green-DNS).
@@ -211,7 +235,7 @@ func blueGreenWriterOverride(snapshot Snapshot, out Decision) WriterTarget {
 				TimeoutSeconds: 30,
 			}
 		}
-		if snapshot.BlueGreenWindowActive {
+		if snapshot.BlueGreenWindowActive && !out.FailoverOwned {
 			return WriterTarget{}
 		}
 		if out.Writer.Known {
@@ -264,7 +288,8 @@ func blueGreenWriterTarget(snapshot Snapshot, out Decision) (GreenTarget, bool) 
 	// instance endpoint, so match on the endpoint's leading label. Collect the
 	// matches and pick the sorted-first so the result never depends on map
 	// iteration order (label uniqueness makes this at most one match today).
-	if snapshot.CurrentWriterBackendHost != "" {
+	if snapshot.CurrentWriterBackendHost != "" &&
+		(!snapshot.DiscoveryTrusted || domain.SingleDiscoveredWriter(snapshot.Discovered) == "") {
 		matchedBlues := make([]string, 0, 1)
 		for blue := range out.BlueGreen.Targets {
 			if strings.HasPrefix(snapshot.CurrentWriterBackendHost, blue+".") {
@@ -276,8 +301,11 @@ func blueGreenWriterTarget(snapshot Snapshot, out Decision) (GreenTarget, bool) 
 			return out.BlueGreen.Targets[matchedBlues[0]], true
 		}
 	}
-	// Single-entry maps are unambiguous even without a name match.
-	if len(out.BlueGreen.Targets) == 1 {
+	// A single-entry fallback is safe only when discovery cannot name a trusted
+	// writer. A trusted unmatched writer is precisely the failover overlap case;
+	// routing it to the old green target would resurrect the false positive.
+	if len(out.BlueGreen.Targets) == 1 &&
+		(!snapshot.DiscoveryTrusted || domain.SingleDiscoveredWriter(snapshot.Discovered) == "") {
 		for _, gt := range out.BlueGreen.Targets {
 			return gt, true
 		}
@@ -300,6 +328,7 @@ type SwitchObservation struct {
 	ReaderPublished   map[string]Published
 	Acks              []observe.PodAck
 	SwitchInProgress  bool
+	SwitchFailed      bool
 	PodReclaimTimeout time.Duration
 }
 
@@ -331,7 +360,7 @@ type SwitchActions struct {
 func DecideSwitchActions(resource *v1alpha1.PgBouncerAurora, in ConductInput, obs SwitchObservation, now metav1.Time) SwitchActions {
 	current := resource.Status.BlueGreenWindow
 	settled := blueGreenSettled(in, obs)
-	next, refresh, windowLog := nextBlueGreenWindow(current, in, obs.SwitchInProgress, settled, now)
+	next, refresh, windowLog := nextBlueGreenWindow(current, in, obs.SwitchInProgress, obs.SwitchFailed, settled, now)
 	actions := SwitchActions{
 		NextBlueGreenWindow:    next,
 		WindowChanged:          !reflect.DeepEqual(next, current),
@@ -360,8 +389,17 @@ func DecideSwitchActions(resource *v1alpha1.PgBouncerAurora, in ConductInput, ob
 // describing the transition ("" when nothing changed). The window drives the
 // 100ms fast mode, so it opens on confirmation/suspicion and closes on settle or
 // expiry — the bound being a floor that a still-running switchover pushes out.
-func nextBlueGreenWindow(current v1alpha1.BlueGreenWindowStatus, in ConductInput, switchInProgress bool, settled bool, now metav1.Time) (v1alpha1.BlueGreenWindowStatus, bool, string) {
+func nextBlueGreenWindow(current v1alpha1.BlueGreenWindowStatus, in ConductInput, switchInProgress, switchFailed bool, settled bool, now metav1.Time) (v1alpha1.BlueGreenWindowStatus, bool, string) {
 	window := current
+	if switchFailed {
+		if window.ExpiresAt != nil {
+			return v1alpha1.BlueGreenWindowStatus{}, true, "blue/green switchover failed; returning ownership to failover"
+		}
+		return window, false, ""
+	}
+	if in.Decision.FailoverOwned && !in.Decision.BlueGreen.Confirmed && window.ExpiresAt != nil {
+		return v1alpha1.BlueGreenWindowStatus{}, true, "failover superseded blue/green window"
+	}
 	// Push expiry out while the switchover is still running, before deciding to
 	// close: the bound is a floor. Applies to both the suspicion and the
 	// confirmed window.
@@ -410,7 +448,7 @@ func nextBlueGreenWindow(current v1alpha1.BlueGreenWindowStatus, in ConductInput
 			ExpiresAt: &expires,
 		}, true, "blue/green window opened"
 	}
-	if in.BlueGreen.BlueWriterWriteLocked {
+	if !in.Decision.FailoverOwned && (in.Decision.BlueGreen.Suspected || in.BlueGreen.BlueWriterWriteLocked) {
 		// Source 1 condition 1: open the suspicion window early so discovery/monitor
 		// go fast and the green config is staged; a short bound reverts it if no
 		// confirmation arrives.

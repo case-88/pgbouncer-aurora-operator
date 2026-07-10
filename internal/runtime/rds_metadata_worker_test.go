@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -195,7 +197,7 @@ func TestRequestRDSMetadataRefreshEnqueuesHint(t *testing.T) {
 	previous := []v1alpha1.InstanceTopologyStatus{{InstanceName: "db-1", Role: v1alpha1.RoleReader}}
 	discovery := domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{Name: "db-2", Role: domain.RoleReader}}}
 
-	requestRDSMetadataRefresh(requests, resource, discovery, previous, logr.Discard())
+	requestRDSMetadataRefresh(requests, resource, discovery, previous, nil, logr.Discard())
 
 	select {
 	case request := <-requests:
@@ -204,6 +206,103 @@ func TestRequestRDSMetadataRefreshEnqueuesHint(t *testing.T) {
 		}
 	default:
 		t.Fatalf("metadata refresh request was not enqueued")
+	}
+}
+
+func TestRequestRDSMetadataRefreshForBlueGreenSwitchQueueFullFencesCache(t *testing.T) {
+	requests := make(chan RDSMetadataRefreshRequest, 1)
+	requests <- RDSMetadataRefreshRequest{ClusterName: "other"}
+	cache := observe.NewBlueGreenCache()
+	cache.Set("pg-a", observe.BlueGreenState{
+		Deployment: observe.BlueGreenDeploymentMetadata{Status: observe.SwitchoverStatusInProgress},
+	})
+	resource := metadataWorkerResource("sample", "pg-a")
+
+	requestRDSMetadataRefreshForBlueGreenSwitch(requests, resource, cache, logr.Discard())
+
+	state, ok := cache.Get("pg-a")
+	if !ok || !state.RefreshFailed {
+		t.Fatalf("queue-full hard refresh must fence the cached status: ok=%v state=%+v", ok, state)
+	}
+	observed := (&observe.Observer{BlueGreenCache: cache}).BlueGreenObservation(
+		resource,
+		domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{Name: "db-1", Role: domain.RoleWriter}}},
+		nil, nil, observe.SwitchoverSignal{}, false,
+	)
+	if observed.SwitchoverInProgress {
+		t.Fatalf("queue-full hard refresh must not promote stale switchover status: %+v", observed)
+	}
+}
+
+func TestRequestRDSMetadataRefreshBlueGreenAliasQueueFullFencesCache(t *testing.T) {
+	requests := make(chan RDSMetadataRefreshRequest, 1)
+	requests <- RDSMetadataRefreshRequest{ClusterName: "other"}
+	cache := observe.NewBlueGreenCache()
+	cache.Set("pg-a", observe.BlueGreenState{
+		Deployment: observe.BlueGreenDeploymentMetadata{Status: observe.SwitchoverStatusInProgress},
+	})
+	resource := metadataWorkerResource("sample", "pg-a")
+	discovery := domain.DiscoveryResult{
+		Trusted:                true,
+		BlueGreenAliasDetected: true,
+		Instances:              []domain.InstanceObservation{{Name: "db-1", Role: domain.RoleWriter}},
+	}
+
+	requestRDSMetadataRefresh(requests, resource, discovery, nil, cache, logr.Discard())
+
+	state, ok := cache.Get("pg-a")
+	if !ok || !state.RefreshFailed {
+		t.Fatalf("queue-full alias refresh must fence the cached status: ok=%v state=%+v", ok, state)
+	}
+}
+
+func TestAwaitUrgentRefreshResultLogsCompletionAfterTimeout(t *testing.T) {
+	request := RDSMetadataRefreshRequest{
+		ClusterName: "pg-a",
+		RequestedAt: time.Now(),
+		Done:        make(chan struct{}),
+		Result:      make(chan RDSMetadataRefreshResult, 1),
+	}
+	cache := observe.NewBlueGreenCache()
+	cache.Set("pg-a", observe.BlueGreenState{
+		Deployment: observe.BlueGreenDeploymentMetadata{Status: observe.SwitchoverStatusInProgress},
+	})
+	logs := make(chan string, 4)
+	log := funcr.New(func(_ string, args string) { logs <- args }, funcr.Options{})
+	finished := make(chan struct{})
+	go func() {
+		awaitUrgentRefreshResultWithBudget(request, time.Now(), cache, log, "test refresh result", time.Millisecond)
+		close(finished)
+	}()
+
+	select {
+	case timeoutLog := <-logs:
+		if !strings.Contains(timeoutLog, "wait-timeout") || !strings.Contains(timeoutLog, "timeout") {
+			t.Fatalf("unexpected timeout log: %s", timeoutLog)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for the bounded wait log")
+	}
+	state, ok := cache.Get("pg-a")
+	if !ok || !state.RefreshFailed {
+		t.Fatalf("timeout must fence the cached status: ok=%v state=%+v", ok, state)
+	}
+
+	request.Result <- RDSMetadataRefreshResult{ClusterName: "pg-a", Status: "refreshed", Success: true, CacheUpdated: true, EventEnqueued: true}
+	close(request.Result)
+	close(request.Done)
+	select {
+	case finalLog := <-logs:
+		if !strings.Contains(finalLog, "after-timeout") || !strings.Contains(finalLog, "refreshed") || !strings.Contains(finalLog, "success") {
+			t.Fatalf("unexpected post-timeout completion log: %s", finalLog)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for the post-timeout completion log")
+	}
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("bounded wait helper did not return")
 	}
 }
 
@@ -277,6 +376,18 @@ func TestRDSMetadataWorkerUrgentRequestSkipsCoalesceWindow(t *testing.T) {
 	}
 }
 
+func TestRDSMetadataUrgentWaitUses1300TargetAndBudget(t *testing.T) {
+	if rdsMetadataUrgentWaitTarget != 1300*time.Millisecond {
+		t.Fatalf("urgent wait target = %s, want 1.3s", rdsMetadataUrgentWaitTarget)
+	}
+	if rdsMetadataUrgentWaitBudget != 1300*time.Millisecond {
+		t.Fatalf("urgent wait budget = %s, want 1.3s", rdsMetadataUrgentWaitBudget)
+	}
+	if rdsMetadataUrgentWaitTarget != rdsMetadataUrgentWaitBudget {
+		t.Fatalf("target and hard cap must match: target=%s budget=%s", rdsMetadataUrgentWaitTarget, rdsMetadataUrgentWaitBudget)
+	}
+}
+
 func TestRDSMetadataWorkerClosesDoneEvenWhenRefreshFails(t *testing.T) {
 	requests := make(chan RDSMetadataRefreshRequest, 1)
 	worker := RDSMetadataWorker{
@@ -296,6 +407,37 @@ func TestRDSMetadataWorkerClosesDoneEvenWhenRefreshFails(t *testing.T) {
 	case <-done:
 	default:
 		t.Fatalf("done must be closed even when the refresh attempt fails")
+	}
+}
+
+func TestRDSMetadataWorkerReportsUrgentRefreshResult(t *testing.T) {
+	requests := make(chan RDSMetadataRefreshRequest, 1)
+	done := make(chan struct{})
+	result := make(chan RDSMetadataRefreshResult, 1)
+	worker := RDSMetadataWorker{
+		Refresher: &recordingRefresher{metadata: map[string]map[string]observe.InstanceMetadata{
+			"pg-a": {"pg-a-0": {InstanceName: "pg-a-0", ClusterArn: "arn:aws:rds:region:acct:cluster:pg-a"}},
+		}},
+		Requests: requests,
+	}
+	worker.refreshRequested(context.Background(), []RDSMetadataRefreshRequest{{
+		ClusterName: "pg-a",
+		Reason:      "blue-green-switch",
+		Done:        done,
+		Result:      result,
+	}})
+	select {
+	case got := <-result:
+		if got.Status != "refreshed" || !got.Success || got.ClusterName != "pg-a" {
+			t.Fatalf("unexpected successful refresh result: %+v", got)
+		}
+	default:
+		t.Fatalf("worker did not publish refresh result")
+	}
+	select {
+	case <-done:
+	default:
+		t.Fatalf("worker must close Done after publishing result")
 	}
 }
 

@@ -67,11 +67,23 @@ func FailoverWindowActive(resource *v1alpha1.PgBouncerAurora, now metav1.Time) b
 }
 
 // BlueGreenWindowActive reports whether a confirmed blue/green switchover's
-// special-handling window is open. While it is, failover-window handling is
-// suppressed so exactly one scenario owns the transition.
+// special-handling window is open. A suspected window is intentionally not
+// included: suspicion only accelerates observation and never suppresses
+// failover.
 func BlueGreenWindowActive(resource *v1alpha1.PgBouncerAurora, now metav1.Time) bool {
 	return resource != nil &&
 		!now.Time.IsZero() &&
+		!resource.Status.BlueGreenWindow.Suspected &&
+		resource.Status.BlueGreenWindow.ExpiresAt != nil &&
+		resource.Status.BlueGreenWindow.ExpiresAt.After(now.Time)
+}
+
+// BlueGreenSuspicionWindowActive reports whether the early source-1 window is
+// open. It drives fast cadence only; it is not an ownership window.
+func BlueGreenSuspicionWindowActive(resource *v1alpha1.PgBouncerAurora, now metav1.Time) bool {
+	return resource != nil &&
+		!now.Time.IsZero() &&
+		resource.Status.BlueGreenWindow.Suspected &&
 		resource.Status.BlueGreenWindow.ExpiresAt != nil &&
 		resource.Status.BlueGreenWindow.ExpiresAt.After(now.Time)
 }
@@ -80,7 +92,7 @@ func BlueGreenWindowActive(resource *v1alpha1.PgBouncerAurora, now metav1.Time) 
 // demands the fast (100ms) discovery/monitor cadence is open: a failover
 // window or a blue/green window. Both track sub-second topology movement.
 func FastModeWindowActive(resource *v1alpha1.PgBouncerAurora, now metav1.Time) bool {
-	return FailoverWindowActive(resource, now) || BlueGreenWindowActive(resource, now)
+	return FailoverWindowActive(resource, now) || BlueGreenWindowActive(resource, now) || BlueGreenSuspicionWindowActive(resource, now)
 }
 
 // RemoveAfterMissingCount returns spec.topologyPolicy.removeAfterMissingCount

@@ -73,6 +73,9 @@ type HealthStatus struct {
 	// whose writes were deliberately disabled, which is what a blue/green
 	// cutover does to the source before completing. It is not a health failure.
 	ReadOnly bool
+	// ReadOnlyKnown distinguishes a fresh probe result from a cached or failed
+	// probe where the bool value has no evidentiary meaning.
+	ReadOnlyKnown bool
 }
 
 // FailureKind* classify why a backend health check did not pass. They are set
@@ -98,6 +101,8 @@ const (
 type InstancePlan struct {
 	InstanceObservation
 	Healthy              bool
+	ReadOnly             bool
+	ReadOnlyKnown        bool
 	ProbeObserved        bool
 	RawHealthy           bool
 	Disabled             bool
