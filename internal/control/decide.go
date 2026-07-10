@@ -1,9 +1,12 @@
-// Package topology is the single decide layer for Aurora topology changes: it
-// reads one observation snapshot and produces the whole desired state for the
-// round. Every topology response lives here together — failover (the fixed
-// writer's backend, DecideWriterHost), the blue/green switch
-// (BlueGreenSwitchDesired), and the reader add/delete/fallback membership math
-// — so the flow reads in one place rather than split across packages.
+// Package control turns observations into deterministic desired state and
+// ordered actions. It performs no I/O. Aurora topology responses live here
+// together with operational policies such as staged agent upgrades, while
+// observation and execution remain in their own layers.
+//
+// The topology side covers failover (the fixed writer's backend,
+// DecideWriterHost), the blue/green switch (BlueGreenSwitchDesired), and the
+// reader add/delete/fallback membership math, so each scenario reads in one
+// place rather than being split across packages.
 //
 // Decide (this file) is the thin entry: it builds the reader/membership plan
 // (Plan), overlays the writer target and blue/green switch, and merges them by
@@ -14,8 +17,8 @@
 //     address that works, so it wins over the (dead) blue writer endpoint.
 //  2. The writer target decision (DecideWriterHost) applies otherwise.
 //  3. Reader membership, traffic gating, fallback, and lifecycle come from the
-//     inherited v0.2 reader math (Plan) unchanged.
-package topology
+//     reader plan (Plan).
+package control
 
 import (
 	"reflect"
@@ -26,7 +29,7 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
-// Decide runs every topology decision against the snapshot and composes them.
+// Decide runs every Aurora topology decision against the snapshot and composes them.
 // It stays thin: each response owns its own logic in its file, and Decide only
 // calls them and merges by priority.
 func Decide(snapshot Snapshot) Decision {

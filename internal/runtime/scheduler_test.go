@@ -10,9 +10,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
 
 func TestSchedulerEnqueuesDueResources(t *testing.T) {
@@ -99,7 +99,7 @@ func TestSchedulerFailoverFastLaneIsolatesActiveWindow(t *testing.T) {
 	resource := sampleResource()
 	resource.Status.ObservedGeneration = resource.Generation
 	old := metav1.NewTime(time.Now().Add(-2 * observe.FailoverRefreshInterval))
-	expires := metav1.NewTime(time.Now().Add(topology.DefaultFailoverWindow))
+	expires := metav1.NewTime(time.Now().Add(control.DefaultFailoverWindow))
 	resource.Status.LastDiscoveryTime = &old
 	resource.Status.LastMonitorTime = &old
 	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{{

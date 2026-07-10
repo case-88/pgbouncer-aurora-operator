@@ -27,10 +27,10 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/apply"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
 
 type fakeDiscovery struct {
@@ -732,7 +732,7 @@ func TestPatchPodMembershipAddsBeforeRemoving(t *testing.T) {
 		}).
 		Build()
 	reconciler := &PgBouncerAuroraReconciler{Client: client, Scheme: scheme}
-	plan := topology.Output{
+	plan := control.Output{
 		Instances: []domain.InstancePlan{{
 			InstanceObservation: domain.InstanceObservation{Name: "db-old", Role: v1alpha1.RoleWriter},
 		}, {
@@ -758,7 +758,7 @@ func TestPatchPodMembershipDropsRoleDerivedReaderMembership(t *testing.T) {
 	pod.Labels[render.LabelRole] = string(v1alpha1.RoleReader)
 	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(resource, pod).Build()
 	reconciler := &PgBouncerAuroraReconciler{Client: client, Scheme: scheme}
-	plan := topology.Output{
+	plan := control.Output{
 		Instances: []domain.InstancePlan{{
 			InstanceObservation: domain.InstanceObservation{Name: "db-reader", Role: v1alpha1.RoleReader},
 		}},
@@ -787,7 +787,7 @@ func TestPatchPodMembershipDoesNotPromoteSuppressedTrafficLive(t *testing.T) {
 	pod.Labels[render.LabelTraffic] = render.TrafficFalseValue
 	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(resource, pod).Build()
 	reconciler := &PgBouncerAuroraReconciler{Client: client, Scheme: scheme}
-	plan := topology.Output{
+	plan := control.Output{
 		Instances: []domain.InstancePlan{{
 			InstanceObservation: domain.InstanceObservation{Name: "db-reader", Role: v1alpha1.RoleReader},
 			Healthy:             true,
@@ -841,7 +841,7 @@ func TestPatchPodMembershipResumesAfterPartialFallbackRemovalFailure(t *testing.
 		}).
 		Build()
 	reconciler := &PgBouncerAuroraReconciler{Client: client, Scheme: scheme}
-	plan := topology.Output{
+	plan := control.Output{
 		Instances: []domain.InstancePlan{{
 			InstanceObservation: domain.InstanceObservation{Name: "db-writer", Role: v1alpha1.RoleWriter},
 		}},
@@ -897,7 +897,7 @@ func TestPatchPodMembershipRetriesConflict(t *testing.T) {
 		}).
 		Build()
 	reconciler := &PgBouncerAuroraReconciler{Client: client, Scheme: scheme}
-	plan := topology.Output{
+	plan := control.Output{
 		Instances: []domain.InstancePlan{{
 			InstanceObservation: domain.InstanceObservation{Name: "db-1", Role: v1alpha1.RoleWriter},
 		}},
@@ -938,7 +938,7 @@ func TestPatchPodMembershipIgnoresNotFoundDuringPatch(t *testing.T) {
 			}).
 			Build()
 		reconciler := &PgBouncerAuroraReconciler{Client: k8sClient, Scheme: scheme}
-		plan := topology.Output{
+		plan := control.Output{
 			Instances: []domain.InstancePlan{{
 				InstanceObservation: domain.InstanceObservation{Name: "db-1", Role: v1alpha1.RoleWriter},
 			}},
@@ -970,7 +970,7 @@ func TestPatchPodMembershipIgnoresNotFoundDuringPatch(t *testing.T) {
 			}).
 			Build()
 		reconciler := &PgBouncerAuroraReconciler{Client: k8sClient, Scheme: scheme}
-		plan := topology.Output{
+		plan := control.Output{
 			Instances: []domain.InstancePlan{{
 				InstanceObservation: domain.InstanceObservation{Name: "db-1", Role: v1alpha1.RoleWriter},
 			}},
@@ -996,7 +996,7 @@ func TestPatchPodMembershipRemovesPresentEmptyLabels(t *testing.T) {
 	pod.Labels[render.LabelRole] = ""
 	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(resource, pod).Build()
 	reconciler := &PgBouncerAuroraReconciler{Client: k8sClient, Scheme: scheme}
-	plan := topology.Output{Instances: []domain.InstancePlan{{
+	plan := control.Output{Instances: []domain.InstancePlan{{
 		InstanceObservation: domain.InstanceObservation{Name: "db-1"},
 	}}}
 
@@ -1044,7 +1044,7 @@ func TestUpdateStatusRetriesConflict(t *testing.T) {
 	discovery := domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{
 		Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleWriter,
 	}}}
-	plan := topology.Output{
+	plan := control.Output{
 		Instances: []domain.InstancePlan{{
 			InstanceObservation: discovery.Instances[0],
 			Healthy:             true,
@@ -1055,7 +1055,7 @@ func TestUpdateStatusRetriesConflict(t *testing.T) {
 		Membership: domain.ServiceMembership{Writer: []string{"db-1"}},
 	}
 
-	err := reconciler.updateStatus(ctx, resource, discovery, plan, nil, true, false, true, "", now)
+	err := reconciler.updateStatus(ctx, resource, discovery, plan, v1alpha1.AgentUpgradeStatus{}, nil, true, false, true, "", now)
 	if err != nil {
 		t.Fatalf("updateStatus failed: %v", err)
 	}
@@ -1088,7 +1088,7 @@ func TestUpdateStatusDoesNotObserveNewerGeneration(t *testing.T) {
 	discovery := domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{
 		Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleWriter,
 	}}}
-	plan := topology.Output{
+	plan := control.Output{
 		Instances: []domain.InstancePlan{{
 			InstanceObservation: discovery.Instances[0],
 			Healthy:             true,
@@ -1099,7 +1099,7 @@ func TestUpdateStatusDoesNotObserveNewerGeneration(t *testing.T) {
 		Membership: domain.ServiceMembership{Writer: []string{"db-1"}},
 	}
 
-	if err := reconciler.updateStatus(ctx, resource, discovery, plan, nil, true, false, true, "", now); err != nil {
+	if err := reconciler.updateStatus(ctx, resource, discovery, plan, v1alpha1.AgentUpgradeStatus{}, nil, true, false, true, "", now); err != nil {
 		t.Fatalf("updateStatus failed: %v", err)
 	}
 	updated := &v1alpha1.PgBouncerAurora{}
@@ -1846,7 +1846,7 @@ func TestTrafficDetachedInstancesExcludesReappearedInstance(t *testing.T) {
 		MissingCount:     2,
 		FirstMissingTime: &pastMissing,
 	}}
-	plan := topology.Output{Instances: []domain.InstancePlan{{
+	plan := control.Output{Instances: []domain.InstancePlan{{
 		InstanceObservation: domain.InstanceObservation{Name: "db-old", Role: v1alpha1.RoleReader},
 	}}}
 
@@ -1871,7 +1871,7 @@ func TestTrafficDetachedInstancesWaitsForRemoveWindow(t *testing.T) {
 		FirstMissingTime: &now,
 	}}
 
-	detached := trafficDetachedInstancesAt(resource, topology.Output{}, resource.Status.MissingInstances, now)
+	detached := trafficDetachedInstancesAt(resource, control.Output{}, resource.Status.MissingInstances, now)
 	if detached["db-gone"] {
 		t.Fatalf("missing instance must not detach before removeAfterMissingSeconds passes: %#v", detached)
 	}
@@ -1898,7 +1898,7 @@ func TestTrafficDetachedInstancesDoesNotTrafficNoneFailoverOldWriter(t *testing.
 		FirstMissingTime: &pastMissing,
 	}}
 
-	detached := trafficDetachedInstancesAt(resource, topology.Output{}, resource.Status.MissingInstances, now)
+	detached := trafficDetachedInstancesAt(resource, control.Output{}, resource.Status.MissingInstances, now)
 	if detached["db-old"] {
 		t.Fatalf("failover window old writer must not become traffic=none: %#v", detached)
 	}
@@ -1919,7 +1919,7 @@ func TestEffectiveFailoverWindowReconstructsMissingOldWriterBeforeStatusRoundTri
 		FirstMissingTime: &now,
 		LastMissingTime:  &now,
 	}}
-	plan := topology.Output{
+	plan := control.Output{
 		Instances: []domain.InstancePlan{{
 			InstanceObservation: domain.InstanceObservation{Name: "db-new", Role: domain.RoleWriter},
 			Healthy:             true,
@@ -1928,7 +1928,7 @@ func TestEffectiveFailoverWindowReconstructsMissingOldWriterBeforeStatusRoundTri
 		Membership: domain.ServiceMembership{Writer: []string{"db-new"}, Reader: []string{"db-new"}},
 	}
 
-	window := topology.EffectiveFailoverWindowStatus(v1alpha1.FailoverWindowStatus{}, resource, domain.DiscoveryResult{Trusted: true}, plan, missing, now)
+	window := control.EffectiveFailoverWindowStatus(v1alpha1.FailoverWindowStatus{}, resource, domain.DiscoveryResult{Trusted: true}, plan, missing, now)
 	if window.OldWriter != "db-old" || window.NewWriter != "db-new" || window.StartedAt == nil || window.ExpiresAt == nil {
 		t.Fatalf("missing old writer should reconstruct effective failover window: %#v", window)
 	}
@@ -2016,7 +2016,7 @@ func TestReconcileResumesFailoverWindowFromStatus(t *testing.T) {
 }
 
 func TestTrafficIntentSetForceNoneOverridesHealthyReaderAndForceTrue(t *testing.T) {
-	plan := topology.Output{
+	plan := control.Output{
 		Instances: []domain.InstancePlan{{
 			InstanceObservation: domain.InstanceObservation{Name: "db-reader", Role: v1alpha1.RoleReader},
 			Healthy:             true,
@@ -2033,7 +2033,7 @@ func TestTrafficIntentSetForceNoneOverridesHealthyReaderAndForceTrue(t *testing.
 }
 
 func TestTrafficIntentSetDefaultsUnhealthyReaderToFalse(t *testing.T) {
-	plan := topology.Output{
+	plan := control.Output{
 		Instances: []domain.InstancePlan{{
 			InstanceObservation: domain.InstanceObservation{Name: "db-reader", Role: v1alpha1.RoleReader},
 			Healthy:             false,
@@ -2048,7 +2048,7 @@ func TestTrafficIntentSetDefaultsUnhealthyReaderToFalse(t *testing.T) {
 }
 
 func TestTrafficIntentSetRequiresAllPodsReadyForReaderTraffic(t *testing.T) {
-	plan := topology.Output{
+	plan := control.Output{
 		Instances: []domain.InstancePlan{{
 			InstanceObservation: domain.InstanceObservation{Name: "db-reader", Role: v1alpha1.RoleReader},
 			Healthy:             true,
@@ -2109,7 +2109,7 @@ func TestScheduledReconcileKeepsMonitorFailedCondition(t *testing.T) {
 }
 
 func TestReaderFallbackDoesNotDegradeCluster(t *testing.T) {
-	plan := topology.Output{
+	plan := control.Output{
 		Instances: []domain.InstancePlan{{
 			InstanceObservation: domain.InstanceObservation{Name: "db-1", Role: v1alpha1.RoleWriter},
 			Healthy:             true,
@@ -2181,7 +2181,7 @@ func TestRoleServiceSummaryUsesRenderedServiceName(t *testing.T) {
 	resource := sampleResource()
 	resource.Name = "sample-pgbouncer-aurora-operator-cluster-name"
 	resource.Spec.Services.Writer.Name = "writer"
-	plan := topology.Output{Instances: []domain.InstancePlan{{
+	plan := control.Output{Instances: []domain.InstancePlan{{
 		InstanceObservation: domain.InstanceObservation{Name: "db-1", Role: v1alpha1.RoleWriter},
 		Healthy:             true,
 	}}, Membership: domain.ServiceMembership{Writer: []string{"db-1"}}}
@@ -2641,7 +2641,7 @@ func TestApplyDesiredRollsDeploymentOnAuthFileSecretResourceVersionChange(t *tes
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(resource, secret).Build()
 	reconciler := &PgBouncerAuroraReconciler{Client: c, Scheme: scheme}
-	plan := topology.Output{Instances: []domain.InstancePlan{{
+	plan := control.Output{Instances: []domain.InstancePlan{{
 		InstanceObservation: domain.InstanceObservation{Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleWriter},
 		Replicas:            1,
 	}}}
@@ -2724,7 +2724,7 @@ func TestApplyDesiredStoresDbiIdentityOnDeploymentMetadataOnly(t *testing.T) {
 	resource := sampleResource()
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(resource).Build()
 	reconciler := &PgBouncerAuroraReconciler{Client: c, Scheme: scheme}
-	plan := topology.Output{Instances: []domain.InstancePlan{{
+	plan := control.Output{Instances: []domain.InstancePlan{{
 		InstanceObservation: domain.InstanceObservation{
 			Name:          "db-1",
 			Endpoint:      "db-1.example",
@@ -2777,7 +2777,7 @@ func TestApplyDesiredPreservesDbiIdentityWhenDesiredDbiUnknown(t *testing.T) {
 	existing.Spec.Template.Annotations[render.AnnotationDbiResourceID] = "dbi-old"
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(resource, existing).Build()
 	reconciler := &PgBouncerAuroraReconciler{Client: c, Scheme: scheme}
-	plan := topology.Output{Instances: []domain.InstancePlan{{
+	plan := control.Output{Instances: []domain.InstancePlan{{
 		InstanceObservation: domain.InstanceObservation{
 			Name:     "db-1",
 			Endpoint: "db-1.example",
@@ -2822,7 +2822,7 @@ func TestApplyDesiredSkipsAuthSecretLookupWithoutInstances(t *testing.T) {
 		Build()
 	reconciler := &PgBouncerAuroraReconciler{Client: c, Scheme: scheme}
 
-	if err := reconciler.applyDesired(ctx, resource, topology.Output{}, nil); err != nil {
+	if err := reconciler.applyDesired(ctx, resource, control.Output{}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if secretGets != 0 {
@@ -2866,7 +2866,7 @@ func TestApplyDesiredDeletesStaleRoleServices(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(resource, staleWriter, staleReader, perInstance).Build()
 	reconciler := &PgBouncerAuroraReconciler{Client: c, Scheme: scheme}
 
-	if err := reconciler.applyDesired(ctx, resource, topology.Output{}, nil); err != nil {
+	if err := reconciler.applyDesired(ctx, resource, control.Output{}, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -3031,7 +3031,7 @@ func TestMissingInstancesForFreshRDSMetadataBypassesReaderDebounce(t *testing.T)
 				RDSMetadata:      tc.metadata,
 			}
 
-			missing := topology.MissingInstancesFor(resource, discovery, true, now)
+			missing := control.MissingInstancesFor(resource, discovery, true, now)
 			if len(missing) != 1 || missing[0].InstanceName != "db-old" || missing[0].MissingCount != tc.wantMissingCnt {
 				t.Fatalf("fresh metadata should bypass reader missing debounce: %#v", missing)
 			}
@@ -3059,7 +3059,7 @@ func TestMissingInstancesForActiveFreshRDSDeletingReader(t *testing.T) {
 		},
 	}
 
-	missing := topology.MissingInstancesFor(resource, discovery, true, now)
+	missing := control.MissingInstancesFor(resource, discovery, true, now)
 	if len(missing) != 1 ||
 		missing[0].InstanceName != "db-old" ||
 		missing[0].MissingCount != domain.RemoveAfterMissingCount(nil) ||
@@ -3092,7 +3092,7 @@ func TestMissingInstancesRetainsActiveRDSDeletingReaderUntilFreshAvailable(t *te
 		RDSMetadataFresh: false,
 	}
 
-	missing := topology.MissingInstancesFor(resource, discovery, true, now)
+	missing := control.MissingInstancesFor(resource, discovery, true, now)
 	if len(missing) != 1 ||
 		missing[0].InstanceName != "db-old" ||
 		missing[0].Reason != v1alpha1.MissingInstanceReasonRDSDeleting ||
@@ -3102,7 +3102,7 @@ func TestMissingInstancesRetainsActiveRDSDeletingReaderUntilFreshAvailable(t *te
 
 	discovery.RDSMetadataFresh = true
 	discovery.RDSMetadata = []domain.RDSMetadataObservation{{InstanceName: "db-old", Status: "available"}}
-	missing = topology.MissingInstancesFor(resource, discovery, true, now)
+	missing = control.MissingInstancesFor(resource, discovery, true, now)
 	if len(missing) != 0 {
 		t.Fatalf("fresh available metadata should clear rds-deleting lifecycle: %#v", missing)
 	}
@@ -3189,7 +3189,7 @@ func TestMissingInstancesForStaleRDSMetadataDoesNotBypassReaderDebounce(t *testi
 		},
 	}
 
-	missing := topology.MissingInstancesFor(resource, discovery, true, now)
+	missing := control.MissingInstancesFor(resource, discovery, true, now)
 	if len(missing) != 1 || missing[0].InstanceName != "db-old" || missing[0].MissingCount != 1 {
 		t.Fatalf("stale metadata must not bypass missing debounce: %#v", missing)
 	}
@@ -3211,7 +3211,7 @@ func TestMissingInstancesForFreshRDSMetadataDoesNotBypassWriterDebounce(t *testi
 		RDSMetadata:      []domain.RDSMetadataObservation{{InstanceName: "db-1", Status: "available"}},
 	}
 
-	missing := topology.MissingInstancesFor(resource, discovery, true, now)
+	missing := control.MissingInstancesFor(resource, discovery, true, now)
 	if len(missing) != 1 || missing[0].InstanceName != "db-old-writer" || missing[0].MissingCount != 1 {
 		t.Fatalf("fresh metadata must not bypass writer missing debounce: %#v", missing)
 	}
@@ -3748,7 +3748,7 @@ func TestFailoverWindowStatusOpensFromFreshRDSMetadataWriterHint(t *testing.T) {
 		},
 	}
 
-	window := topology.FailoverWindowStatus(v1alpha1.FailoverWindowStatus{}, resource, discovery, topology.Output{}, now)
+	window := control.FailoverWindowStatus(v1alpha1.FailoverWindowStatus{}, resource, discovery, control.Output{}, now)
 	if window.OldWriter != "db-old" || window.NewWriter != "db-new" || window.StartedAt == nil || window.ExpiresAt == nil {
 		t.Fatalf("fresh RDS writer hint should open failover window: %#v", window)
 	}
@@ -3771,7 +3771,7 @@ func TestFailoverWindowStatusIgnoresStaleRDSWriterWhenTrustedSQLMatchesApplied(t
 		},
 	}
 
-	window := topology.FailoverWindowStatus(v1alpha1.FailoverWindowStatus{}, resource, discovery, topology.Output{}, now)
+	window := control.FailoverWindowStatus(v1alpha1.FailoverWindowStatus{}, resource, discovery, control.Output{}, now)
 	if window.ExpiresAt != nil {
 		t.Fatalf("trusted SQL writer should dominate stale RDS metadata writer: %#v", window)
 	}
@@ -3779,7 +3779,7 @@ func TestFailoverWindowStatusIgnoresStaleRDSWriterWhenTrustedSQLMatchesApplied(t
 
 func TestFailoverWindowStatusKeepsActiveWindowAgainstStaleReverseWriter(t *testing.T) {
 	now := metav1.Now()
-	expiresAt := metav1.NewTime(now.Add(topology.DefaultFailoverWindow))
+	expiresAt := metav1.NewTime(now.Add(control.DefaultFailoverWindow))
 	resource := sampleResource()
 	resource.Status.LastAppliedMembership.Writer = []string{"db-new"}
 	current := v1alpha1.FailoverWindowStatus{
@@ -3796,7 +3796,7 @@ func TestFailoverWindowStatusKeepsActiveWindowAgainstStaleReverseWriter(t *testi
 		},
 	}
 
-	window := topology.FailoverWindowStatus(current, resource, discovery, topology.Output{}, now)
+	window := control.FailoverWindowStatus(current, resource, discovery, control.Output{}, now)
 	if window.OldWriter != "db-old" || window.NewWriter != "db-new" {
 		t.Fatalf("active failover window must not reverse from stale discovery: %#v", window)
 	}
@@ -3814,7 +3814,7 @@ func TestFailoverWindowStatusOpensFromRepeatedWriterRoleMismatch(t *testing.T) {
 			{Name: "db-new", Role: domain.RoleReader},
 		},
 	}
-	plan := topology.Output{Instances: []domain.InstancePlan{{
+	plan := control.Output{Instances: []domain.InstancePlan{{
 		InstanceObservation: domain.InstanceObservation{Name: "db-old", Role: domain.RoleWriter},
 		RawHealthy:          false,
 		Healthy:             false,
@@ -3822,7 +3822,7 @@ func TestFailoverWindowStatusOpensFromRepeatedWriterRoleMismatch(t *testing.T) {
 		Reason:              "role mismatch: discovery=writer monitor=reader",
 	}}}
 
-	window := topology.FailoverWindowStatus(v1alpha1.FailoverWindowStatus{}, resource, discovery, plan, now)
+	window := control.FailoverWindowStatus(v1alpha1.FailoverWindowStatus{}, resource, discovery, plan, now)
 	if window.OldWriter != "db-old" || window.NewWriter != "" || window.StartedAt == nil || window.ExpiresAt == nil {
 		t.Fatalf("repeated writer role mismatch should open suspicion window without changing writer: %#v", window)
 	}
@@ -3832,7 +3832,7 @@ func TestReconcileClearsWriterReaderFallbackWithoutDeploymentRollout(t *testing.
 	ctx := context.Background()
 	scheme := testScheme(t)
 	resource := sampleResource()
-	plan := topology.Output{
+	plan := control.Output{
 		Instances: []domain.InstancePlan{{
 			InstanceObservation: domain.InstanceObservation{Name: "db-new", Endpoint: "db-new.example", Port: 5432, Role: domain.RoleWriter},
 			Healthy:             true,
@@ -3866,7 +3866,7 @@ func TestReconcileClearsWriterReaderFallbackWithoutDeploymentRollout(t *testing.
 
 	clientForComparison := fake.NewClientBuilder().WithScheme(scheme).Build()
 	reconcilerForComparison := &PgBouncerAuroraReconciler{Client: clientForComparison, Scheme: scheme}
-	needsUpdate, _, err := reconcilerForComparison.deploymentTemplateNeedsUpdate(ctx, resource, plan, &appsv1.DeploymentList{Items: []appsv1.Deployment{*newDeployment, *oldDeployment}})
+	needsUpdate, _, err := reconcilerForComparison.deploymentTemplateNeedsUpdate(ctx, resource, plan, control.AgentUpgradePlan{}, &appsv1.DeploymentList{Items: []appsv1.Deployment{*newDeployment, *oldDeployment}})
 	if err != nil {
 		t.Fatalf("deployment template comparison failed: %v", err)
 	}
@@ -4336,7 +4336,7 @@ func hasCondition(conditions []metav1.Condition, conditionType string, status me
 }
 
 func TestConditionsReportReaderFallbackSuppressed(t *testing.T) {
-	plan := topology.Output{
+	plan := control.Output{
 		Instances: []domain.InstancePlan{
 			{
 				InstanceObservation: domain.InstanceObservation{Name: "db-1", Role: v1alpha1.RoleWriter},
@@ -4370,7 +4370,7 @@ func TestConditionsReportReaderFallbackSuppressed(t *testing.T) {
 }
 
 func TestWriterReadyFromFixedWriterReadiness(t *testing.T) {
-	plan := topology.Output{}
+	plan := control.Output{}
 	ready := conditionsFor(sampleResource(), nil, domain.DiscoveryResult{Trusted: true}, plan, "", metav1.Now(), fixedWriterReadiness{Enabled: true, ReadyReplicas: 2})
 	if !hasCondition(ready, "WriterReady", metav1.ConditionTrue) || conditionReason(ready, "WriterReady") != "WriterReady" {
 		t.Fatalf("a ready fixed writer must make WriterReady=True: %#v", ready)
@@ -4382,7 +4382,7 @@ func TestWriterReadyFromFixedWriterReadiness(t *testing.T) {
 }
 
 func TestConditionsClearFrozenMessageWhenNotFrozen(t *testing.T) {
-	plan := topology.Output{
+	plan := control.Output{
 		Reasons: []string{"reader fallback carried: cached health"},
 	}
 

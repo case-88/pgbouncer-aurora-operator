@@ -58,9 +58,14 @@ type AgentSpec struct {
 	// UpgradePolicy controls how the agent image on EXISTING deployments is
 	// updated when the target image changes. None keeps existing pods on their
 	// current image (only newly created deployments get the target image);
-	// Rollout (default) lets Kubernetes roll every deployment immediately.
-	// +kubebuilder:validation:Enum=None;Rollout
+	// Rollout (default) lets Kubernetes roll every deployment immediately;
+	// Smart upgrades one healthy, converged deployment at a time, readers first.
+	// +kubebuilder:validation:Enum=None;Rollout;Smart
 	UpgradePolicy AgentUpgradePolicy `json:"upgradePolicy,omitempty"`
+	// UpgradeWindow limits Smart rollout advances to matching cron minutes.
+	// Standard five-field cron expressions and CRON_TZ IANA locations are
+	// accepted. Empty means Smart may advance at any time.
+	UpgradeWindow string `json:"upgradeWindow,omitempty"`
 	// Drain is the natural-drain grace between PAUSE and the first kill sweep.
 	Drain metav1.Duration `json:"drain,omitempty"`
 	// SoftDrain, when non-zero, is a longer natural-drain grace used for a
@@ -87,6 +92,9 @@ const (
 	// AgentUpgradeNone never changes an existing deployment's agent image; only
 	// newly created deployments get the target image.
 	AgentUpgradeNone AgentUpgradePolicy = "None"
+	// AgentUpgradeSmart upgrades one deployment at a time in deterministic
+	// reader-first order and waits for health and agent convergence between steps.
+	AgentUpgradeSmart AgentUpgradePolicy = "Smart"
 )
 
 type DiscoverySpec struct {
@@ -260,10 +268,25 @@ type PgBouncerAuroraStatus struct {
 	LastAppliedMembership        MembershipStatus        `json:"lastAppliedMembership,omitempty"`
 	FailoverWindow               FailoverWindowStatus    `json:"failoverWindow,omitempty"`
 	BlueGreenWindow              BlueGreenWindowStatus   `json:"blueGreenWindow,omitempty"`
+	AgentUpgrade                 AgentUpgradeStatus      `json:"agentUpgrade,omitempty"`
 	ServiceSummary               ServiceSummaryStatus    `json:"serviceSummary,omitempty"`
 	MissingInstances             []MissingInstanceStatus `json:"missingInstances,omitempty"`
 	Instances                    []InstanceStatus        `json:"instances,omitempty"`
 	Conditions                   []metav1.Condition      `json:"conditions,omitempty"`
+}
+
+// AgentUpgradeStatus exposes the rollout projection rebuilt from live
+// deployments and agent acknowledgements on every reconcile.
+type AgentUpgradeStatus struct {
+	Policy               AgentUpgradePolicy `json:"policy,omitempty"`
+	TargetImage          string             `json:"targetImage,omitempty"`
+	Phase                string             `json:"phase,omitempty"`
+	CurrentDeployment    string             `json:"currentDeployment,omitempty"`
+	PendingDeployments   []string           `json:"pendingDeployments,omitempty"`
+	CompletedDeployments []string           `json:"completedDeployments,omitempty"`
+	WindowOpen           bool               `json:"windowOpen,omitempty"`
+	NextWindowTime       *metav1.Time       `json:"nextWindowTime,omitempty"`
+	Message              string             `json:"message,omitempty"`
 }
 
 type OperatorClaimStatus struct {
@@ -539,9 +562,20 @@ func deepCopyStatus(in PgBouncerAuroraStatus) PgBouncerAuroraStatus {
 	out.LastAppliedMembership.Reader = cloneStringSlice(in.LastAppliedMembership.Reader)
 	out.FailoverWindow = cloneFailoverWindowStatus(in.FailoverWindow)
 	out.BlueGreenWindow = cloneBlueGreenWindowStatus(in.BlueGreenWindow)
+	out.AgentUpgrade = cloneAgentUpgradeStatus(in.AgentUpgrade)
 	out.MissingInstances = cloneMissingInstanceStatuses(in.MissingInstances)
 	out.Instances = cloneInstanceStatuses(in.Instances)
 	out.Conditions = cloneConditions(in.Conditions)
+	return out
+}
+
+func cloneAgentUpgradeStatus(in AgentUpgradeStatus) AgentUpgradeStatus {
+	out := in
+	out.PendingDeployments = cloneStringSlice(in.PendingDeployments)
+	out.CompletedDeployments = cloneStringSlice(in.CompletedDeployments)
+	if in.NextWindowTime != nil {
+		out.NextWindowTime = in.NextWindowTime.DeepCopy()
+	}
 	return out
 }
 

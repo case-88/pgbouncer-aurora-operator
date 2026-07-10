@@ -14,17 +14,17 @@ import (
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/apply"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
 
 // Migration glue between the v0.2 reconcile pipeline and the v0.3 fixed writer.
 // The topology decision and its conducting (blue/green window, ack-gated writer
-// switch) live in internal/topology; Kubernetes writes in apply. This
+// switch) live in internal/control; Kubernetes writes in apply. This
 // file assembles observations (green probes, source-0, blue/green inputs) and
-// gathers the switch observation and executes topology.DecideSwitchActions
+// gathers the switch observation and executes control.DecideSwitchActions
 // (finishFixedWriter). It dissolves into internal/runtime when the pipeline moves.
 
 // fixedWriterEnabled reports whether the v0.3 fixed writer path is active for
@@ -37,11 +37,11 @@ func (r *PgBouncerAuroraReconciler) fixedWriterEnabled() bool {
 // fixedWriterContext carries one reconcile pass's fixed-writer state between
 // the pre-apply computation and the post-apply execution.
 type fixedWriterContext struct {
-	out       topology.Decision
+	out       control.Decision
 	published apply.PublishedState
 	acks      []observe.PodAck
 	manager   contract.ManagerSecret
-	tuning    topology.AgentTuning
+	tuning    control.AgentTuning
 	// bgObs is the blue/green observation the switch decision was composed
 	// from. The window logic needs its raw signals (BlueWriterWriteLocked) that
 	// the composed switch output does not carry.
@@ -58,26 +58,25 @@ type fixedWriterContext struct {
 // carry member-writer or the service would route to two writer paths. The
 // old writer's former reader pods consequently lose both memberships and
 // drop out of traffic, which is the intended demotion behavior.
-func (r *PgBouncerAuroraReconciler) stripPerInstanceWriterMembership(plan topology.Output) topology.Output {
+func (r *PgBouncerAuroraReconciler) stripPerInstanceWriterMembership(plan control.Output) control.Output {
 	if !r.fixedWriterEnabled() {
 		return plan
 	}
-	return topology.StripPerInstanceWriterMembership(plan)
+	return control.StripPerInstanceWriterMembership(plan)
 }
 
-// decide is the single decision entry: it builds the observation snapshot and
-// calls topology.Decide exactly once, so the whole desired state (reader plan,
-// effective failover window, writer target, blue/green switch) comes from one
-// place. In fixed-writer mode it also gathers the published/ack/control state the
-// fixed-writer conducting needs and returns its context. The reconciler consumes
-// the Decision; no other path recomputes the plan.
-func (r *PgBouncerAuroraReconciler) decide(ctx context.Context, resource *v1alpha1.PgBouncerAurora, obs observation, now metav1.Time) (topology.Decision, *fixedWriterContext, error) {
+// decide is the Aurora topology entry: it builds the observation snapshot and
+// calls control.Decide exactly once, so the reader plan, effective failover
+// window, writer target, and blue/green switch come from one place. In
+// fixed-writer mode it also gathers the published/ack state the switch control
+// needs and returns its context. No other path recomputes the topology plan.
+func (r *PgBouncerAuroraReconciler) decide(ctx context.Context, resource *v1alpha1.PgBouncerAurora, obs observation, now metav1.Time) (control.Decision, *fixedWriterContext, error) {
 	readyCounts, err := r.observer().ReadyPodCounts(ctx, resource)
 	if err != nil {
-		return topology.Decision{}, nil, err
+		return control.Decision{}, nil, err
 	}
-	snapshot := topology.Snapshot{
-		Input: topology.Input{
+	snapshot := control.Snapshot{
+		Input: control.Input{
 			Resource:         resource,
 			DiscoveryTrusted: obs.discovery.Trusted,
 			Discovered:       obs.discovery.Instances,
@@ -91,19 +90,19 @@ func (r *PgBouncerAuroraReconciler) decide(ctx context.Context, resource *v1alph
 		},
 	}
 	if !r.fixedWriterEnabled() {
-		return topology.Decide(snapshot), nil, nil
+		return control.Decide(snapshot), nil, nil
 	}
 	published, err := r.FixedWriter.CurrentPublished(ctx, resource)
 	if err != nil {
-		return topology.Decision{}, nil, err
+		return control.Decision{}, nil, err
 	}
 	acks, err := observe.ClusterAgentAcks(ctx, r.Client, resource)
 	if err != nil {
-		return topology.Decision{}, nil, err
+		return control.Decision{}, nil, err
 	}
 	manager, err := r.FixedWriter.ManagerSecret(ctx, resource)
 	if err != nil {
-		return topology.Decision{}, nil, err
+		return control.Decision{}, nil, err
 	}
 	windowActive := domain.BlueGreenWindowActive(resource, now)
 	tuning := resolveAgentTuning(resource)
@@ -112,7 +111,7 @@ func (r *PgBouncerAuroraReconciler) decide(ctx context.Context, resource *v1alph
 	snapshot.BlueGreenWindowActive = windowActive
 	snapshot.BlueGreen = bgObs
 	snapshot.AgentTuning = tuning
-	out := topology.Decide(snapshot)
+	out := control.Decide(snapshot)
 	return out, &fixedWriterContext{
 		out:          out,
 		published:    published,
@@ -125,10 +124,10 @@ func (r *PgBouncerAuroraReconciler) decide(ctx context.Context, resource *v1alph
 }
 
 // finishFixedWriter is the writer-switch executor: it gathers the observed
-// state, asks topology for the decided SwitchActions (pure, in bluegreen.go),
+// state, asks control for the decided SwitchActions (pure, in bluegreen.go),
 // and runs them. All judgment lives in the pure decision; this only reads and
 // writes Kubernetes. It moves into internal/runtime with the reconcile pump.
-func (r *PgBouncerAuroraReconciler) finishFixedWriter(ctx context.Context, resource *v1alpha1.PgBouncerAurora, fwCtx *fixedWriterContext, obs observation, plan topology.Output, now metav1.Time, log logr.Logger) error {
+func (r *PgBouncerAuroraReconciler) finishFixedWriter(ctx context.Context, resource *v1alpha1.PgBouncerAurora, fwCtx *fixedWriterContext, obs observation, plan control.Output, agentUpgrade control.AgentUpgradePlan, now metav1.Time, log logr.Logger) error {
 	acks, err := observe.ClusterAgentAcks(ctx, r.Client, resource)
 	if err != nil {
 		return err
@@ -137,8 +136,8 @@ func (r *PgBouncerAuroraReconciler) finishFixedWriter(ctx context.Context, resou
 	if err != nil {
 		return err
 	}
-	readerPublished := map[string]topology.Published{}
-	for _, instance := range topology.ActivePlanInstances(plan.Instances) {
+	readerPublished := map[string]control.Published{}
+	for _, instance := range control.ActivePlanInstances(plan.Instances) {
 		if instance.Role == v1alpha1.RoleWriter {
 			continue
 		}
@@ -151,17 +150,17 @@ func (r *PgBouncerAuroraReconciler) finishFixedWriter(ctx context.Context, resou
 	// SwitchStillInProgress backs the near-expiry window extension only and can be
 	// a live describe, so probe it only in that band.
 	switchInProgress := false
-	if topology.WindowNearExpiry(resource, now) {
+	if control.WindowNearExpiry(resource, now) {
 		switchInProgress = r.switchoverInProgressNearExpiry(resource, obs, log)
 	}
 
-	actions := topology.DecideSwitchActions(resource, topology.ConductInput{
+	actions := control.DecideSwitchActions(resource, control.ConductInput{
 		Decision:               fwCtx.out,
 		BlueGreen:              fwCtx.bgObs,
 		Plan:                   plan,
 		DiscoveryTrusted:       obs.discovery.Trusted,
 		BlueGreenAliasDetected: obs.discovery.BlueGreenAliasDetected,
-	}, topology.SwitchObservation{
+	}, control.SwitchObservation{
 		Published:         toTopologyPublished(published),
 		ReaderPublished:   readerPublished,
 		Acks:              acks,
@@ -178,9 +177,17 @@ func (r *PgBouncerAuroraReconciler) finishFixedWriter(ctx context.Context, resou
 	if actions.RequestMetadataRefresh {
 		requestRDSMetadataRefreshForBlueGreenSwitch(r.RDSMetadataRequests, resource, log)
 	}
+	writerImage := agentUpgrade.ImageFor(render.FixedWriterName(resource), r.FixedWriter.EffectiveAgentImage(resource))
+	writerDeploymentEnsured := false
 	if actions.EnsureWriterBackend != nil {
 		writerVersion := observe.MinSupportedContractVersion(observe.ForInstance(acks, render.FixedWriterInstanceName))
-		if err := r.FixedWriter.Ensure(ctx, resource, *actions.EnsureWriterBackend, writerVersion); err != nil {
+		if err := r.FixedWriter.Ensure(ctx, resource, *actions.EnsureWriterBackend, writerVersion, writerImage); err != nil {
+			return err
+		}
+		writerDeploymentEnsured = true
+	}
+	if !writerDeploymentEnsured && agentUpgrade.SelectedDeployment == render.FixedWriterName(resource) {
+		if err := r.FixedWriter.EnsureDeployment(ctx, resource, writerImage); err != nil {
 			return err
 		}
 	}
@@ -198,10 +205,10 @@ func (r *PgBouncerAuroraReconciler) finishFixedWriter(ctx context.Context, resou
 	return nil
 }
 
-// toTopologyPublished converts the apply-layer published state to the topology
-// switch decision's minimal view.
-func toTopologyPublished(p apply.PublishedState) topology.Published {
-	return topology.Published{BackendHost: p.BackendHost, Generation: p.Generation, PublishedAt: p.PublishedAt}
+// toTopologyPublished converts the apply-layer published state to control's
+// minimal view of the published topology.
+func toTopologyPublished(p apply.PublishedState) control.Published {
+	return control.Published{BackendHost: p.BackendHost, Generation: p.Generation, PublishedAt: p.PublishedAt}
 }
 
 // ensureReaderDesiredConfig publishes a reader's desired ConfigMap when its
@@ -213,7 +220,7 @@ func (r *PgBouncerAuroraReconciler) ensureReaderDesiredConfig(ctx context.Contex
 	if err != nil {
 		return err
 	}
-	target := topology.DecideReaderBackend(instance, fwCtx.out.BlueGreen, fwCtx.tuning, fwCtx.windowActive, apply.CurrentWriterBackendHost(current))
+	target := control.DecideReaderBackend(instance, fwCtx.out.BlueGreen, fwCtx.tuning, fwCtx.windowActive, apply.CurrentWriterBackendHost(current))
 	agentVersion := observe.MinSupportedContractVersion(observe.ForInstance(fwCtx.acks, instance.Name))
 	desired, changed, err := apply.BuildReaderDesiredConfigMap(resource, instance.Name, target, fwCtx.manager, current, agentVersion)
 	if err != nil {

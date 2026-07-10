@@ -6,9 +6,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
 
 // healthFor decides whether to probe backends this tick and returns the health
@@ -61,7 +61,7 @@ func monitorDiscoveryInstances(resource *v1alpha1.PgBouncerAurora, discovery dom
 	if resource == nil || !discovery.Trusted || len(instances) == 0 {
 		return instances
 	}
-	prePlan := topology.Plan(topology.Input{
+	prePlan := control.Plan(control.Input{
 		Resource:         resource,
 		DiscoveryTrusted: discovery.Trusted,
 		Discovered:       instances,

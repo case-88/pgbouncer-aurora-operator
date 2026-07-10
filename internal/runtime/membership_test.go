@@ -11,9 +11,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
 
 // A reader pod is born closed (traffic=false). Once the monitor confirms it
@@ -30,7 +30,7 @@ func TestPatchPodMembershipOpensHealthyReaderLive(t *testing.T) {
 	pod.Labels[render.LabelTraffic] = render.TrafficFalseValue
 	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(resource, pod).Build()
 	reconciler := &PgBouncerAuroraReconciler{Client: client, Scheme: scheme}
-	plan := topology.Output{
+	plan := control.Output{
 		Instances: []domain.InstancePlan{{
 			InstanceObservation: domain.InstanceObservation{Name: "db-reader", Role: v1alpha1.RoleReader},
 			Healthy:             true,
@@ -63,7 +63,7 @@ func TestPatchPodMembershipKeepsNotReadyReaderClosed(t *testing.T) {
 	pod.Labels[render.LabelTraffic] = render.TrafficFalseValue
 	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(resource, pod).Build()
 	reconciler := &PgBouncerAuroraReconciler{Client: client, Scheme: scheme}
-	plan := topology.Output{
+	plan := control.Output{
 		Instances: []domain.InstancePlan{{
 			InstanceObservation: domain.InstanceObservation{Name: "db-reader", Role: v1alpha1.RoleReader},
 			Healthy:             true,
@@ -96,7 +96,7 @@ func TestPatchPodMembershipClosesUnhealthyReaderLive(t *testing.T) {
 	pod.Labels[render.LabelTraffic] = render.TrafficTrueValue
 	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(resource, pod).Build()
 	reconciler := &PgBouncerAuroraReconciler{Client: client, Scheme: scheme}
-	plan := topology.Output{
+	plan := control.Output{
 		Instances: []domain.InstancePlan{{
 			InstanceObservation: domain.InstanceObservation{Name: "db-reader", Role: v1alpha1.RoleReader},
 			Healthy:             false,
@@ -153,7 +153,7 @@ func TestPatchPodMembershipDemotesWriterLeftoverToNone(t *testing.T) {
 	pod.Labels[render.LabelTraffic] = render.TrafficTrueValue
 	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(resource, deployment, pod).Build()
 	reconciler := &PgBouncerAuroraReconciler{Client: client, Scheme: scheme}
-	plan := topology.Output{
+	plan := control.Output{
 		Instances: []domain.InstancePlan{{
 			InstanceObservation: domain.InstanceObservation{Name: "db-0", Role: v1alpha1.RoleWriter},
 			Healthy:             true,
@@ -181,7 +181,7 @@ func TestPatchPodMembershipDemotesWriterLeftoverToNone(t *testing.T) {
 // closed (false), a writer born open (true), a detached instance none. Health
 // never appears here, so a health flap never rewrites the template (no churn).
 func TestTemplateTrafficSetIsStructural(t *testing.T) {
-	plan := topology.Output{
+	plan := control.Output{
 		Instances: []domain.InstancePlan{{
 			InstanceObservation: domain.InstanceObservation{Name: "db-writer", Role: v1alpha1.RoleWriter},
 			Healthy:             false, // unhealthy writer still born open structurally

@@ -9,10 +9,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
 
 func logReasonError(reason string) error {
@@ -70,7 +70,7 @@ func conditionStatusIs(conditions []metav1.Condition, conditionType string, stat
 	return false
 }
 
-func planReasonsMessage(plan topology.Output) string {
+func planReasonsMessage(plan control.Output) string {
 	message := strings.TrimSpace(strings.Join(plan.Reasons, "; "))
 	if message == "" {
 		message = "plan frozen"
@@ -96,7 +96,7 @@ func topologyEventMessage(report topologyEventLog) string {
 	}
 }
 
-func topologyEventMessageForPlan(report topologyEventLog, plan topology.Output, missingInstances []v1alpha1.MissingInstanceStatus) string {
+func topologyEventMessageForPlan(report topologyEventLog, plan control.Output, missingInstances []v1alpha1.MissingInstanceStatus) string {
 	switch report.Event {
 	case "failover":
 		// One apply performs both membership moves; say both explicitly.
@@ -159,7 +159,7 @@ func membershipTransitionFields(beforeWriter, afterWriter, beforeReader, afterRe
 	return fields
 }
 
-func applyTargetFields(plan topology.Output) []any {
+func applyTargetFields(plan control.Output) []any {
 	fields := []any{
 		"targetWriter", formatMemberList(plan.Membership.Writer),
 		"targetReaders", formatMemberList(plan.Membership.Reader),
@@ -205,7 +205,7 @@ func applyLogMessage(cause string) string {
 	}
 }
 
-func applyLogMessageForPlan(resource *v1alpha1.PgBouncerAurora, plan topology.Output, cause string, causeDetail string) string {
+func applyLogMessageForPlan(resource *v1alpha1.PgBouncerAurora, plan control.Output, cause string, causeDetail string) string {
 	switch cause {
 	case applyReasonPodLabelsUpdated:
 		// Reader traffic open/close is a live Pod-label patch now, not a
@@ -228,7 +228,7 @@ func applyLogMessageForPlan(resource *v1alpha1.PgBouncerAurora, plan topology.Ou
 // readerTrafficDisabledForLog mirrors readerTrafficEnabled for the opposite
 // transition: readers that were routable in the recorded status but lose
 // traffic in this plan.
-func readerTrafficDisabledForLog(resource *v1alpha1.PgBouncerAurora, plan topology.Output) []string {
+func readerTrafficDisabledForLog(resource *v1alpha1.PgBouncerAurora, plan control.Output) []string {
 	if resource == nil {
 		return nil
 	}
@@ -252,11 +252,11 @@ func readerTrafficDisabledForLog(resource *v1alpha1.PgBouncerAurora, plan topolo
 	return disabled
 }
 
-func readerTrafficLogSets(plan topology.Output) ([]string, []string) {
+func readerTrafficLogSets(plan control.Output) ([]string, []string) {
 	traffic := trafficIntentSet(plan)
 	trafficOn := make([]string, 0)
 	waiting := make([]string, 0)
-	if plan.ReaderServiceMode == topology.ReaderServiceModeFallbackAny {
+	if plan.ReaderServiceMode == control.ReaderServiceModeFallbackAny {
 		for _, instance := range activePlanInstances(plan.Instances) {
 			if instance.Name == "" || !trafficEligibleForService(traffic[instance.Name]) {
 				continue
@@ -280,7 +280,7 @@ func readerTrafficLogSets(plan topology.Output) ([]string, []string) {
 	return trafficOn, waiting
 }
 
-func readerTrafficEnabled(resource *v1alpha1.PgBouncerAurora, plan topology.Output) []string {
+func readerTrafficEnabled(resource *v1alpha1.PgBouncerAurora, plan control.Output) []string {
 	if resource == nil {
 		return nil
 	}
@@ -304,7 +304,7 @@ func readerTrafficEnabled(resource *v1alpha1.PgBouncerAurora, plan topology.Outp
 	return enabled
 }
 
-func trafficDetachFields(resource *v1alpha1.PgBouncerAurora, plan topology.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) []any {
+func trafficDetachFields(resource *v1alpha1.PgBouncerAurora, plan control.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) []any {
 	detached := trafficDetachedInstancesAt(resource, plan, missingInstances, now)
 	for _, name := range plan.TrafficForceNone {
 		if strings.TrimSpace(name) != "" {
@@ -351,7 +351,7 @@ func trafficDetachFields(resource *v1alpha1.PgBouncerAurora, plan topology.Outpu
 	}
 }
 
-func trafficNoneReaders(readers []string, plan topology.Output, missingInstances []v1alpha1.MissingInstanceStatus) []string {
+func trafficNoneReaders(readers []string, plan control.Output, missingInstances []v1alpha1.MissingInstanceStatus) []string {
 	if len(readers) == 0 {
 		return nil
 	}
@@ -659,7 +659,7 @@ func healthDiffForLog(statuses []v1alpha1.InstanceStatus, plans []domain.Instanc
 
 // fallbackTransitionMessage renders the reader fallback state flip recorded
 // into status.ServiceSummary, or "" when nothing flipped.
-func fallbackTransitionMessage(before bool, after bool, plan topology.Output) string {
+func fallbackTransitionMessage(before bool, after bool, plan control.Output) string {
 	if before == after {
 		return ""
 	}

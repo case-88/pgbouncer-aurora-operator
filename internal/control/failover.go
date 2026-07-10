@@ -14,7 +14,7 @@
 // the shared switch harness (conduct.go) repoints the fixed-writer backend, the
 // monitor traffic-open verdict (observe) reopens traffic, and reader_add returns
 // the recovered old writer to service.
-package topology
+package control
 
 import (
 	"sort"

@@ -4,20 +4,20 @@ import (
 	"time"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
 
 // resolveAgentTuning reads the CR's agent timing into the planner's tuning
-// shape. Zero fields are left zero here — topology.AgentTuning.WithDefaults()
+// shape. Zero fields are left zero here — control.AgentTuning.WithDefaults()
 // applies the documented defaults at the point of use, so a single rule ("0
 // means default") holds across the operator and the agent.
-func resolveAgentTuning(resource *v1alpha1.PgBouncerAurora) topology.AgentTuning {
+func resolveAgentTuning(resource *v1alpha1.PgBouncerAurora) control.AgentTuning {
 	agent := resource.Spec.Agent
 	// Clamp negatives to 0 ("use default"): a negative CR duration must not flow
 	// into the desired config, where Validate() would reject it and wedge every
 	// publish for the CR until it is corrected.
-	return topology.AgentTuning{
+	return control.AgentTuning{
 		DrainMillis:             clampNonNegative(int(agent.Drain.Milliseconds())),
 		PausePhaseTimeoutMillis: clampNonNegative(int(agent.PausePhaseTimeout.Milliseconds())),
 		SoftDrainMillis:         clampNonNegative(int(agent.SoftDrain.Milliseconds())),

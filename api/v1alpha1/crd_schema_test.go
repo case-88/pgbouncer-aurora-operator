@@ -50,6 +50,10 @@ func TestCRDRequiresRuntimeCriticalFields(t *testing.T) {
 	assertDefault(t, objectAt(t, services, "properties", "writer", "properties", "name"), "writer")
 	assertDefault(t, objectAt(t, services, "properties", "reader", "properties", "name"), "reader")
 
+	agent := objectAt(t, specSchema, "properties", "agent")
+	assertEnum(t, objectAt(t, agent, "properties", "upgradePolicy"), "None", "Rollout", "Smart")
+	assertType(t, objectAt(t, agent, "properties", "upgradeWindow"), "string")
+
 	topologyPolicy := objectAt(t, specSchema, "properties", "topologyPolicy")
 	assertPropertyAbsent(t, topologyPolicy, "writerChangeConnectionHandling")
 	assertDefault(t, objectAt(t, topologyPolicy, "properties", "removeAfterMissingCount"), float64(3))
@@ -192,5 +196,13 @@ func assertEnum(t *testing.T, schema map[string]any, names ...string) {
 		if !seen[name] {
 			t.Fatalf("enum value %q not found in %v", name, values)
 		}
+	}
+}
+
+func assertType(t *testing.T, schema map[string]any, want string) {
+	t.Helper()
+	got, ok := schema["type"].(string)
+	if !ok || got != want {
+		t.Fatalf("type mismatch: got %#v want %q in %#v", schema["type"], want, schema)
 	}
 }

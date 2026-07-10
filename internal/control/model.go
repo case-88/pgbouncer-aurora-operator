@@ -1,8 +1,8 @@
-// model.go defines the topology decide layer's input snapshot and output
+// model.go defines the Aurora topology control input snapshot and output
 // shapes: the Snapshot every scenario reads, the reader-membership Output, the
 // composed Decision (Output + writer target + blue/green), and the writer
 // target / blue/green types.
-package topology
+package control
 
 import (
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"

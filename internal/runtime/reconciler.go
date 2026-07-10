@@ -148,10 +148,10 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 
-	// One decision entry: topology.Decide (via r.decide) produces the reader
-	// plan, effective failover window, writer target, and blue/green switch in a
-	// single pass. The effective window becomes part of the working resource copy
-	// so status is projected once at the end.
+	// One Aurora topology entry: control.Decide (via r.decide) produces the
+	// reader plan, effective failover window, writer target, and blue/green
+	// switch in a single pass. Agent upgrade policy is the second pure control
+	// decision below. Status projects both at the end.
 	decision, fwCtx, err := r.decide(ctx, resource, obs, now)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -159,9 +159,13 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	resource = resource.DeepCopy()
 	resource.Status.FailoverWindow = decision.FailoverWindow
 	plan := r.stripPerInstanceWriterMembership(decision.Planner)
+	agentUpgrade, agentUpgradeStatus, agentUpgradeRequeue, err := r.planAgentUpgrade(ctx, resource, plan, fwCtx, now)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 
 	missingInstances := obs.missing
-	shouldApply, applyReason, applyDetail, err := r.shouldApplyPlan(ctx, resource, plan, missingInstances, obs.discoveryRan, obs.monitorRan, now)
+	shouldApply, applyReason, applyDetail, err := r.shouldApplyPlan(ctx, resource, plan, agentUpgrade, missingInstances, obs.discoveryRan, obs.monitorRan, now)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -185,7 +189,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		)
 	}
 	if shouldApply {
-		missingInstances, err = r.applyPlan(ctx, resource, plan, obs, fwCtx, topologyEventReport(resource, plan), applyReason, applyDetail, now, log)
+		missingInstances, err = r.applyPlan(ctx, resource, plan, obs, fwCtx, agentUpgrade, topologyEventReport(resource, plan), applyReason, applyDetail, now, log)
 		if err != nil {
 			if IsNotClaimOwner(err) {
 				return ctrl.Result{}, nil
@@ -207,7 +211,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 				return ctrl.Result{}, err
 			}
 		}
-		if err := r.finishFixedWriter(ctx, resource, fwCtx, obs, plan, now, log); err != nil {
+		if err := r.finishFixedWriter(ctx, resource, fwCtx, obs, plan, agentUpgrade, now, log); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -217,7 +221,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 		return ctrl.Result{}, err
 	}
-	if err := r.updateStatus(ctx, resource, obs.discovery, plan, missingInstances, obs.discoveryRan, obs.discoveryFailed, obs.monitorRan, obs.monitorErr, now); err != nil {
+	if err := r.updateStatus(ctx, resource, obs.discovery, plan, agentUpgradeStatus, missingInstances, obs.discoveryRan, obs.discoveryFailed, obs.monitorRan, obs.monitorErr, now); err != nil {
 		log.Error(err, "status update failed")
 		return ctrl.Result{}, err
 	}
@@ -232,6 +236,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		// scheduler stalls entirely.
 		result = ctrl.Result{RequeueAfter: scheduledModeSafetyRequeue(resource)}
 	}
+	result.RequeueAfter = soonerRequeueAfter(result.RequeueAfter, agentUpgradeRequeue)
 	log.V(1).Info("reconcile completed", "requeueAfter", result.RequeueAfter.String(), "duration", logging.FormatSeconds(time.Since(started)))
 	return result, nil
 }

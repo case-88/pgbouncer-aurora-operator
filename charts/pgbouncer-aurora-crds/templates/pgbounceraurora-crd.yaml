@@ -147,6 +147,25 @@ spec:
                       format: int32
                       minimum: 1
                       default: 2
+                agent:
+                  type: object
+                  default: {}
+                  properties:
+                    image:
+                      type: string
+                    upgradePolicy:
+                      type: string
+                      enum: [None, Rollout, Smart]
+                    upgradeWindow:
+                      type: string
+                    drain:
+                      type: string
+                    softDrain:
+                      type: string
+                    pausePhaseTimeout:
+                      type: string
+                    podReclaimTimeout:
+                      type: string
                 pgbouncer:
                   type: object
                   required:

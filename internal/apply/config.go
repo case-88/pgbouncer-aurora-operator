@@ -15,9 +15,9 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
 
 // PublishedAtAnnotation records when the current desired generation was
@@ -64,7 +64,7 @@ func CurrentWriterBackendHost(current *corev1.ConfigMap) string {
 // and duplicate watch events publish nothing.
 func BuildWriterDesiredConfigMap(
 	owner *v1alpha1.PgBouncerAurora,
-	slot topology.WriterTarget,
+	slot control.WriterTarget,
 	manager contract.ManagerSecret,
 	current *corev1.ConfigMap,
 	agentVersion int,
@@ -84,7 +84,7 @@ func BuildWriterDesiredConfigMap(
 func BuildReaderDesiredConfigMap(
 	owner *v1alpha1.PgBouncerAurora,
 	instanceName string,
-	slot topology.WriterTarget,
+	slot control.WriterTarget,
 	manager contract.ManagerSecret,
 	current *corev1.ConfigMap,
 	agentVersion int,
@@ -99,7 +99,7 @@ func buildDesiredConfigMap(
 	owner *v1alpha1.PgBouncerAurora,
 	resourceName string,
 	instanceName string,
-	slot topology.WriterTarget,
+	slot control.WriterTarget,
 	manager contract.ManagerSecret,
 	current *corev1.ConfigMap,
 	agentVersion int,
@@ -159,9 +159,9 @@ func buildDesiredConfigMap(
 	labels[render.LabelInstance] = instanceName
 	return &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:        resourceName,
-			Namespace:   owner.Namespace,
-			Labels:      labels,
+			Name:      resourceName,
+			Namespace: owner.Namespace,
+			Labels:    labels,
 			Annotations: map[string]string{
 				PublishedAtAnnotation:       time.Now().UTC().Format(time.RFC3339),
 				DesiredGenerationAnnotation: strconv.FormatInt(generation, 10),

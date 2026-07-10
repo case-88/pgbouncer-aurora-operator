@@ -240,7 +240,7 @@ func (o *Observer) BlueGreenObservation(resource *v1alpha1.PgBouncerAurora, disc
 	// signal; the RDS describe-cache status backs it. Either one confirms.
 	observed.SwitchoverInProgress = switchover.Started || state.SwitchoverInProgress()
 
-	// Report the raw per-member signals; topology decides the coordinate.
+	// Report the raw per-member signals; control decides the coordinate.
 	// The IP (when a probe discovered it) tracks the green side across the
 	// window and any mid-window re-address, but is valid only inside the VPC;
 	// the green endpoint name is the pre-jump / degraded path. IPReachable is

@@ -22,8 +22,8 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
 
 // FixedWriterApplier converges the fixed writer's Kubernetes objects.
@@ -88,18 +88,6 @@ func (a *FixedWriterApplier) EffectiveAgentImage(owner *v1alpha1.PgBouncerAurora
 	return a.AgentImage
 }
 
-// agentImageForExisting applies the upgrade policy to an existing deployment:
-// under None it keeps the deployment's current agent image (an operator upgrade
-// must not roll existing pods), otherwise it uses the target image.
-func (a *FixedWriterApplier) agentImageForExisting(owner *v1alpha1.PgBouncerAurora, existing *appsv1.Deployment) string {
-	if owner.Spec.Agent.UpgradePolicy == v1alpha1.AgentUpgradeNone && existing != nil {
-		if current := render.AgentContainerImage(existing); current != "" {
-			return current
-		}
-	}
-	return a.EffectiveAgentImage(owner)
-}
-
 // DesiredConfigMapFor fetches the current desired ConfigMap for a resource
 // name, nil when none exists yet.
 func (a *FixedWriterApplier) DesiredConfigMapFor(ctx context.Context, owner *v1alpha1.PgBouncerAurora, resourceName string) (*corev1.ConfigMap, error) {
@@ -113,7 +101,7 @@ func (a *FixedWriterApplier) ApplyDesiredConfigMap(ctx context.Context, owner *v
 
 // Ensure publishes the desired ConfigMap (bumping the generation only on
 // real change) and converges the fixed writer deployment.
-func (a *FixedWriterApplier) Ensure(ctx context.Context, owner *v1alpha1.PgBouncerAurora, slot topology.WriterTarget, agentVersion int) error {
+func (a *FixedWriterApplier) Ensure(ctx context.Context, owner *v1alpha1.PgBouncerAurora, slot control.WriterTarget, agentVersion int, agentImage string) error {
 	manager, err := a.managerSecret(ctx, owner)
 	if err != nil {
 		return err
@@ -135,7 +123,13 @@ func (a *FixedWriterApplier) Ensure(ctx context.Context, owner *v1alpha1.PgBounc
 			"backendHost", slot.Host,
 			"applyMode", string(slot.ApplyMode))
 	}
-	return a.ensureDeployment(ctx, owner)
+	return a.ensureDeployment(ctx, owner, agentImage)
+}
+
+// EnsureDeployment renders the fixed writer with the image already selected by
+// control. It does not publish or change the writer backend configuration.
+func (a *FixedWriterApplier) EnsureDeployment(ctx context.Context, owner *v1alpha1.PgBouncerAurora, agentImage string) error {
+	return a.ensureDeployment(ctx, owner, agentImage)
 }
 
 func (a *FixedWriterApplier) currentConfigMap(ctx context.Context, owner *v1alpha1.PgBouncerAurora) (*corev1.ConfigMap, error) {
@@ -191,7 +185,7 @@ func (a *FixedWriterApplier) applyConfigMap(ctx context.Context, owner *v1alpha1
 // API-server-defaulted object, avoiding a permanent update loop.
 const fixedWriterHashAnnotation = "pgbouncer-aurora.io/fixed-writer-hash"
 
-func (a *FixedWriterApplier) ensureDeployment(ctx context.Context, owner *v1alpha1.PgBouncerAurora) error {
+func (a *FixedWriterApplier) ensureDeployment(ctx context.Context, owner *v1alpha1.PgBouncerAurora, agentImage string) error {
 	var existing appsv1.Deployment
 	key := types.NamespacedName{Namespace: owner.Namespace, Name: render.FixedWriterName(owner)}
 	getErr := a.Client.Get(ctx, key, &existing)
@@ -200,13 +194,10 @@ func (a *FixedWriterApplier) ensureDeployment(ctx context.Context, owner *v1alph
 	}
 	exists := getErr == nil
 
-	// Under the None upgrade policy an existing deployment keeps its current
-	// agent image, so an operator upgrade never rolls its pods.
-	image := a.EffectiveAgentImage(owner)
-	if exists {
-		image = a.agentImageForExisting(owner, &existing)
+	if agentImage == "" {
+		agentImage = a.EffectiveAgentImage(owner)
 	}
-	desired := render.FixedWriterDeployment(owner, image)
+	desired := render.FixedWriterDeployment(owner, agentImage)
 	hash, err := hashDeploymentSpec(desired)
 	if err != nil {
 		return err

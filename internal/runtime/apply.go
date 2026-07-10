@@ -14,29 +14,33 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/apply"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
 
-func (r *PgBouncerAuroraReconciler) applyDesired(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan topology.Output, fwCtx *fixedWriterContext) error {
+func (r *PgBouncerAuroraReconciler) applyDesired(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, fwCtx *fixedWriterContext, upgrades ...control.AgentUpgradePlan) error {
+	agentUpgrade := control.AgentUpgradePlan{}
+	if len(upgrades) > 0 {
+		agentUpgrade = upgrades[0]
+	}
 	if shouldApplyRoleServicesBeforeWorkloads(plan) {
 		if err := r.applyReaderRoleService(ctx, resource, plan); err != nil {
 			return err
 		}
 	}
-	if err := r.applyDesiredWorkloads(ctx, resource, plan, fwCtx); err != nil {
+	if err := r.applyDesiredWorkloads(ctx, resource, plan, fwCtx, agentUpgrade); err != nil {
 		return err
 	}
 	return r.applyRoleServices(ctx, resource, plan)
 }
 
-func shouldApplyRoleServicesBeforeWorkloads(plan topology.Output) bool {
-	return plan.ReaderServiceMode == topology.ReaderServiceModeFallbackAny
+func shouldApplyRoleServicesBeforeWorkloads(plan control.Output) bool {
+	return plan.ReaderServiceMode == control.ReaderServiceModeFallbackAny
 }
 
-func (r *PgBouncerAuroraReconciler) applyDesiredWorkloads(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan topology.Output, fwCtx *fixedWriterContext) error {
+func (r *PgBouncerAuroraReconciler) applyDesiredWorkloads(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, fwCtx *fixedWriterContext, agentUpgrade control.AgentUpgradePlan) error {
 	authFileHash := ""
 	activeInstances := activePlanInstances(plan.Instances)
 	if len(activeInstances) > 0 {
@@ -61,10 +65,8 @@ func (r *PgBouncerAuroraReconciler) applyDesiredWorkloads(ctx context.Context, r
 			if err := r.ensureReaderDesiredConfig(ctx, resource, instance, fwCtx, ctrl.LoggerFrom(ctx)); err != nil {
 				return err
 			}
-			image, imgErr := r.agentImageForInstance(ctx, resource, render.InstanceResourceName(resource.Name, instance.Name))
-			if imgErr != nil {
-				return imgErr
-			}
+			name := render.InstanceResourceName(resource.Name, instance.Name)
+			image := agentUpgrade.ImageFor(name, r.FixedWriter.EffectiveAgentImage(resource))
 			objects = append(objects, render.ReaderAgentDeployment(input, image))
 		} else {
 			objects = append(objects,
@@ -90,10 +92,10 @@ func (r *PgBouncerAuroraReconciler) applyDesiredWorkloads(ctx context.Context, r
 // applyRoleServices reconciles the Writer and Reader role Services. When the plan
 // is in Reader Fallback mode the Reader Service is rendered with the member-any
 // selector, which lets the writer receive reader traffic without a rollout.
-func (r *PgBouncerAuroraReconciler) applyRoleServices(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plans ...topology.Output) error {
+func (r *PgBouncerAuroraReconciler) applyRoleServices(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plans ...control.Output) error {
 	readerFallbackAny := false
 	if len(plans) > 0 {
-		readerFallbackAny = plans[0].ReaderServiceMode == topology.ReaderServiceModeFallbackAny
+		readerFallbackAny = plans[0].ReaderServiceMode == control.ReaderServiceModeFallbackAny
 	}
 	for _, role := range []v1alpha1.Role{v1alpha1.RoleWriter, v1alpha1.RoleReader} {
 		if err := r.applyRoleService(ctx, resource, role, readerFallbackAny); err != nil {
@@ -106,8 +108,8 @@ func (r *PgBouncerAuroraReconciler) applyRoleServices(ctx context.Context, resou
 	return nil
 }
 
-func (r *PgBouncerAuroraReconciler) applyReaderRoleService(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan topology.Output) error {
-	return r.applyRoleService(ctx, resource, v1alpha1.RoleReader, plan.ReaderServiceMode == topology.ReaderServiceModeFallbackAny)
+func (r *PgBouncerAuroraReconciler) applyReaderRoleService(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output) error {
+	return r.applyRoleService(ctx, resource, v1alpha1.RoleReader, plan.ReaderServiceMode == control.ReaderServiceModeFallbackAny)
 }
 
 func (r *PgBouncerAuroraReconciler) applyRoleService(ctx context.Context, resource *v1alpha1.PgBouncerAurora, role v1alpha1.Role, readerFallbackAny bool) error {
@@ -121,7 +123,7 @@ func (r *PgBouncerAuroraReconciler) applyRoleService(ctx context.Context, resour
 	return apply.Object(ctx, r.Client, service)
 }
 
-func (r *PgBouncerAuroraReconciler) cleanupDisabledInstanceResources(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan topology.Output) error {
+func (r *PgBouncerAuroraReconciler) cleanupDisabledInstanceResources(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output) error {
 	for _, instance := range plan.Instances {
 		if !instance.Disabled {
 			continue
@@ -190,7 +192,7 @@ func isLegacyRoleService(resource *v1alpha1.PgBouncerAurora, service *corev1.Ser
 //  7. apply role Services last.
 //
 // It returns the missing-instance set, updated if cleanup removed entries.
-func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan topology.Output, obs observation, fwCtx *fixedWriterContext, eventReport topologyEventLog, applyReason string, applyDetail string, now metav1.Time, log logr.Logger) ([]v1alpha1.MissingInstanceStatus, error) {
+func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, obs observation, fwCtx *fixedWriterContext, agentUpgrade control.AgentUpgradePlan, eventReport topologyEventLog, applyReason string, applyDetail string, now metav1.Time, log logr.Logger) ([]v1alpha1.MissingInstanceStatus, error) {
 	missingInstances := obs.missing
 	// Re-verify ownership right before mutating: the claim may have moved to
 	// another operator since the pass began, and only the owner may write.
@@ -223,7 +225,7 @@ func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1a
 		log.Error(err, "patch pod membership failed")
 		return missingInstances, err
 	}
-	if err := r.applyDesiredWorkloads(ctx, resource, plan, fwCtx); err != nil {
+	if err := r.applyDesiredWorkloads(ctx, resource, plan, fwCtx, agentUpgrade); err != nil {
 		log.Error(err, "apply desired failed")
 		return missingInstances, err
 	}

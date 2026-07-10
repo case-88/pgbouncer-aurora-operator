@@ -138,7 +138,9 @@ spec:
                       type: string
                     upgradePolicy:
                       type: string
-                      enum: [None, Rollout]
+                      enum: [None, Rollout, Smart]
+                    upgradeWindow:
+                      type: string
                     drain:
                       type: string
                     softDrain:

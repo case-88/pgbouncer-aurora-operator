@@ -4,7 +4,7 @@
 //   - removal: the missing-instance debounce, the fresh RDS "deleting" fast path
 //     to traffic=none, and the lifecycle classification (preserved -> detached ->
 //     deletion due) the apply layer executes.
-package topology
+package control
 
 import (
 	"sort"

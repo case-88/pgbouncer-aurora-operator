@@ -7,10 +7,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
 
 // observation is one tick's collected view of the world: Aurora topology from
@@ -148,7 +148,7 @@ func (r *PgBouncerAuroraReconciler) observe(ctx context.Context, resource *v1alp
 	// a cached tick carries the last computed set forward unchanged.
 	obs.missing = domain.CloneMissingInstances(resource.Status.MissingInstances)
 	if obs.discoveryRan {
-		obs.missing = topology.MissingInstancesFor(resource, obs.discovery, obs.discoveryRan, now)
+		obs.missing = control.MissingInstancesFor(resource, obs.discovery, obs.discoveryRan, now)
 	}
 	return obs, nil
 }

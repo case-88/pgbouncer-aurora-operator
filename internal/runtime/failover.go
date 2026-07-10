@@ -10,9 +10,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
 
 type topologyEventLog struct {
@@ -27,7 +27,7 @@ type topologyEventLog struct {
 // diffing last-applied membership against the plan, so a single event
 // (failover / reader_added / reader_removed / reader_membership_changed) can be
 // logged instead of a raw label churn. A writer swap takes priority over reader diffs.
-func topologyEventReport(resource *v1alpha1.PgBouncerAurora, plan topology.Output) topologyEventLog {
+func topologyEventReport(resource *v1alpha1.PgBouncerAurora, plan control.Output) topologyEventLog {
 	previousWriter := domain.SingleString(resource.Status.LastAppliedMembership.Writer)
 	nextWriter := domain.SingleString(plan.Membership.Writer)
 	addedReaders := domain.StringSetDiff(plan.Membership.Reader, resource.Status.LastAppliedMembership.Reader)
@@ -63,7 +63,7 @@ func topologyEventReport(resource *v1alpha1.PgBouncerAurora, plan topology.Outpu
 // reader so a rollout drains its old writer connections. During an active
 // failover window the old writer is set traffic=false (protected: it can recover
 // and rejoin as a reader) rather than immediately serving.
-func (r *PgBouncerAuroraReconciler) patchMissingPreviousWriterTemplates(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan topology.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) error {
+func (r *PgBouncerAuroraReconciler) patchMissingPreviousWriterTemplates(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) error {
 	if resource == nil || !membershipChanged(resource.Status.LastAppliedMembership.Writer, plan.Membership.Writer) {
 		return nil
 	}
@@ -97,7 +97,7 @@ func (r *PgBouncerAuroraReconciler) patchMissingPreviousWriterTemplates(ctx cont
 // the resulting rollout replaces pods with ones that never match the role
 // Service selectors, draining stale client connections gracefully. The role
 // label is kept as last observed role for observability.
-func (r *PgBouncerAuroraReconciler) detachRetainedInstanceTemplates(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan topology.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) error {
+func (r *PgBouncerAuroraReconciler) detachRetainedInstanceTemplates(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) error {
 	for instanceName := range trafficDetachedInstancesAt(resource, plan, missingInstances, now) {
 		key := types.NamespacedName{Name: render.InstanceResourceName(resource.Name, instanceName), Namespace: resource.Namespace}
 		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {

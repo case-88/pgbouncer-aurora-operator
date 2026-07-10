@@ -462,6 +462,22 @@ Monitor uses Pod readiness and an always-on direct DB probe.
 
 TLS from PgBouncer to Aurora can be configured through PgBouncer settings such as `server_tls_sslmode` and `server_tls_ca_file`, with the CA file mounted through `spec.pgbouncer.volumes` and `volumeMounts`. Client-to-PgBouncer TLS is not managed directly by the operator API; terminate it outside the operator or provide the required PgBouncer files through custom volumes if you choose to manage it yourself.
 
+#### `spec.agent`
+
+| 옵션 | 필수 | 기본값 | 설명 |
+|---|---:|---|---|
+| `spec.agent.image` | 아니요 | operator image | CR에서 사용할 config-agent image다. 값을 고정하면 operator image가 바뀌어도 이 CR의 agent target은 바뀌지 않는다. |
+| `spec.agent.upgradePolicy` | 아니요 | `Rollout` | 기존 Deployment의 agent image를 바꾸는 방법이다. `None`, `Rollout`, `Smart` 중 하나를 쓴다. |
+| `spec.agent.upgradeWindow` | 아니요 | 빈 값 | `Smart`가 다음 Deployment로 진행할 수 있는 표준 5-field cron 표현식이다. `CRON_TZ=Asia/Seoul` 같은 IANA timezone을 붙일 수 있다. |
+
+정책별 동작은 다음과 같다.
+
+- `None`: 기존 Deployment의 agent image는 유지한다. 새 Deployment만 target image를 쓴다.
+- `Rollout`: target image가 바뀌면 모든 Deployment를 일반 Kubernetes rolling update로 갱신한다.
+- `Smart`: reader Deployment를 instance 이름순으로 하나씩 갱신하고 fixed writer를 마지막에 갱신한다. 앞 Deployment가 healthy 상태이고 현재 desired generation을 agent가 ack한 뒤에만 다음 Deployment로 진행한다.
+
+`upgradeWindow`가 비어 있으면 `Smart`의 순서 제어만 적용되고 시간 제한은 없다. 값이 있으면 cron과 일치하는 1분 동안만 다음 Deployment를 시작한다. 예를 들어 `CRON_TZ=Asia/Seoul 0 2 * * *`는 매일 KST 02:00부터 02:00:59까지 한 단계를 시작할 수 있다. 진행 상태는 `status.agentUpgrade`에서 확인한다.
+
 #### `spec.pgbouncer`
 
 | Option | Required | Default | Unit | Description |

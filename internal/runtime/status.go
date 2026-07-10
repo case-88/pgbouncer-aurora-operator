@@ -13,9 +13,9 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
 
 // updateStatus writes the projection of this reconcile into CR status. Status is
@@ -28,7 +28,8 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 	ctx context.Context,
 	resource *v1alpha1.PgBouncerAurora,
 	discovery domain.DiscoveryResult,
-	plan topology.Output,
+	plan control.Output,
+	agentUpgrade v1alpha1.AgentUpgradeStatus,
 	missingInstances []v1alpha1.MissingInstanceStatus,
 	discoveryRan bool,
 	discoveryFailed bool,
@@ -73,10 +74,11 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 		if discovery.Trusted && !discoveryRan && domain.HashObject(fresh.Status.MissingInstances) != domain.HashObject(missingInstances) {
 			fresh.Status.MissingInstances = missingInstances
 		}
-		fresh.Status.FailoverWindow = topology.FailoverWindowStatus(fresh.Status.FailoverWindow, resource, discovery, plan, now)
+		fresh.Status.FailoverWindow = control.FailoverWindowStatus(fresh.Status.FailoverWindow, resource, discovery, plan, now)
 		// The blue/green window is maintained on the working copy by the
 		// fixed-writer pass; project it as-is (open, extended, or cleared).
 		fresh.Status.BlueGreenWindow = resource.Status.BlueGreenWindow
+		fresh.Status.AgentUpgrade = agentUpgrade
 		// A frozen plan means the health view is untrustworthy; keep the last
 		// projected instance status rather than overwriting it with frozen data.
 		if !plan.Frozen && ((monitorRan && !monitorStatusIsNewer) || len(fresh.Status.Instances) == 0) {
@@ -202,7 +204,7 @@ func (r *PgBouncerAuroraReconciler) observeFixedWriterReady(ctx context.Context,
 	return fixedWriterReadiness{Enabled: true, ReadyReplicas: deployment.Status.ReadyReplicas}
 }
 
-func serviceSummaryStatus(resource *v1alpha1.PgBouncerAurora, plan topology.Output, fixedWriter fixedWriterReadiness) v1alpha1.ServiceSummaryStatus {
+func serviceSummaryStatus(resource *v1alpha1.PgBouncerAurora, plan control.Output, fixedWriter fixedWriterReadiness) v1alpha1.ServiceSummaryStatus {
 	activeInstances := activePlanInstances(plan.Instances)
 	traffic := trafficIntentSet(plan)
 	writer := roleServiceSummary(resource, activeInstances, plan.Membership.Writer, traffic, v1alpha1.RoleWriter)
@@ -236,8 +238,8 @@ func fixedWriterServiceSummary(resource *v1alpha1.PgBouncerAurora, fixedWriter f
 // normal mode that is the planned reader membership; in Reader Fallback mode the
 // selector switches to member-any, so effective membership becomes every
 // traffic-eligible instance (which is how the writer gets pulled in as a reader).
-func readerServiceMembers(plan topology.Output, instances []domain.InstancePlan, traffic map[string]string) []string {
-	if plan.ReaderServiceMode != topology.ReaderServiceModeFallbackAny {
+func readerServiceMembers(plan control.Output, instances []domain.InstancePlan, traffic map[string]string) []string {
+	if plan.ReaderServiceMode != control.ReaderServiceModeFallbackAny {
 		return domain.CloneStrings(plan.Membership.Reader)
 	}
 	out := make([]string, 0, len(instances))
@@ -331,7 +333,7 @@ func serviceNameForRole(resource *v1alpha1.PgBouncerAurora, role v1alpha1.Role) 
 // wrong role), TrafficTransitioning (some instance is still converging), and
 // Degraded (roll-up of anything wrong). Transitions are preserved via
 // conditionWithTransition so LastTransitionTime only moves on real changes.
-func conditionsFor(resource *v1alpha1.PgBouncerAurora, previous []metav1.Condition, discovery domain.DiscoveryResult, plan topology.Output, monitorErr string, now metav1.Time, fixedWriter fixedWriterReadiness) []metav1.Condition {
+func conditionsFor(resource *v1alpha1.PgBouncerAurora, previous []metav1.Condition, discovery domain.DiscoveryResult, plan control.Output, monitorErr string, now metav1.Time, fixedWriter fixedWriterReadiness) []metav1.Condition {
 	discoveryStatus := metav1.ConditionFalse
 	discoveryReason := "DiscoveryUntrusted"
 	if discovery.Trusted {
@@ -411,7 +413,7 @@ func conditionsFor(resource *v1alpha1.PgBouncerAurora, previous []metav1.Conditi
 	}
 }
 
-func trafficTransitionCondition(discovery domain.DiscoveryResult, plan topology.Output) (metav1.ConditionStatus, string, string) {
+func trafficTransitionCondition(discovery domain.DiscoveryResult, plan control.Output) (metav1.ConditionStatus, string, string) {
 	messages := make([]string, 0)
 	members := make(map[string]struct{}, len(plan.Membership.Writer)+len(plan.Membership.Reader))
 	for _, name := range plan.Membership.Writer {
@@ -444,7 +446,7 @@ func trafficTransitionCondition(discovery domain.DiscoveryResult, plan topology.
 	return metav1.ConditionTrue, "TrafficTransitioning", strings.Join(messages, "; ")
 }
 
-func backendHealthyCondition(plan topology.Output) (metav1.ConditionStatus, string, string) {
+func backendHealthyCondition(plan control.Output) (metav1.ConditionStatus, string, string) {
 	instances := activePlanInstances(plan.Instances)
 	if len(instances) == 0 {
 		return metav1.ConditionFalse, "NoBackends", "no backend instances"
@@ -470,7 +472,7 @@ func backendHealthyCondition(plan topology.Output) (metav1.ConditionStatus, stri
 // has a ready replica; a role with members but none ready is reported False with
 // a per-member readiness breakdown. A Reader role with no members but fallback
 // suppressed is distinguished from simply having no members.
-func roleReadyCondition(resource *v1alpha1.PgBouncerAurora, plan topology.Output, role v1alpha1.Role, fixedWriter fixedWriterReadiness) (metav1.ConditionStatus, string, string) {
+func roleReadyCondition(resource *v1alpha1.PgBouncerAurora, plan control.Output, role v1alpha1.Role, fixedWriter fixedWriterReadiness) (metav1.ConditionStatus, string, string) {
 	if role == v1alpha1.RoleWriter && fixedWriter.Enabled {
 		// The fixed writer serves the writer Service directly; its readiness is
 		// the writer's readiness, not any per-instance membership.
@@ -513,7 +515,7 @@ func roleReadyCondition(resource *v1alpha1.PgBouncerAurora, plan topology.Output
 
 func degradedCondition(
 	discovery domain.DiscoveryResult,
-	plan topology.Output,
+	plan control.Output,
 	monitorErr string,
 	backendHealthyStatus metav1.ConditionStatus,
 	backendHealthyMessage string,
@@ -583,7 +585,7 @@ func degradedPlanReasons(planReasons []string) []string {
 	return reasons
 }
 
-func roleMismatchMessage(plan topology.Output) string {
+func roleMismatchMessage(plan control.Output) string {
 	messages := make([]string, 0)
 	for _, instance := range activePlanInstances(plan.Instances) {
 		if !strings.Contains(instance.Reason, "role mismatch") {
@@ -594,8 +596,8 @@ func roleMismatchMessage(plan topology.Output) string {
 	return strings.Join(messages, "; ")
 }
 
-func readerFallbackFromWriter(plan topology.Output) bool {
-	if plan.ReaderServiceMode != topology.ReaderServiceModeFallbackAny {
+func readerFallbackFromWriter(plan control.Output) bool {
+	if plan.ReaderServiceMode != control.ReaderServiceModeFallbackAny {
 		return false
 	}
 	activeInstances := activePlanInstances(plan.Instances)

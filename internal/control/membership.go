@@ -3,7 +3,7 @@
 // intersection, preservation of previous membership while the missing debounce
 // runs) it and the scenario files share. Plan assembles the base and then lets
 // each scenario (failover, reader add/delete/fallback, traffic) amend it.
-package topology
+package control
 
 import (
 	"sort"

@@ -10,16 +10,14 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/apply"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/topology"
 )
 
 // applyReason* are the causes shouldApplyPlan/cachedPlanNeedsApply return to
@@ -75,7 +73,7 @@ const (
 // discovery/monitor actually ran this tick); then retention-expiry cleanup; and
 // finally the expensive live-object drift scan. The first match wins so we do
 // no more API reads than needed to justify (or skip) an apply.
-func (r *PgBouncerAuroraReconciler) shouldApplyPlan(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan topology.Output, missingInstances []v1alpha1.MissingInstanceStatus, discoveryRan bool, monitorRan bool, now metav1.Time) (bool, string, string, error) {
+func (r *PgBouncerAuroraReconciler) shouldApplyPlan(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, agentUpgrade control.AgentUpgradePlan, missingInstances []v1alpha1.MissingInstanceStatus, discoveryRan bool, monitorRan bool, now metav1.Time) (bool, string, string, error) {
 	// A frozen plan is a deliberate safety hold: keep last known routing, apply nothing.
 	if plan.Frozen {
 		return false, applyReasonFrozen, "", nil
@@ -85,7 +83,7 @@ func (r *PgBouncerAuroraReconciler) shouldApplyPlan(ctx context.Context, resourc
 		return true, applyReasonGenerationOrNeverApplied, "", nil
 	}
 	// Only trust a "routing changed" signal when fresh data produced it; a cached
-	// tick must not flip membership off stale health/topology.
+	// tick must not flip membership off stale health/control.
 	if discoveryRan || monitorRan {
 		if planDesiredStateChanged(resource, plan) {
 			return true, applyReasonDesiredStateChanged, "", nil
@@ -93,19 +91,19 @@ func (r *PgBouncerAuroraReconciler) shouldApplyPlan(ctx context.Context, resourc
 	}
 	// A retained instance whose retention window expired is due for deletion even
 	// if nothing else changed this tick.
-	if topology.InstanceLifecycleStateFor(resource, plan, missingInstances, now).DeletionDueAny() {
+	if control.InstanceLifecycleStateFor(resource, plan, missingInstances, now).DeletionDueAny() {
 		return true, applyReasonRemovedInstanceRetentionExpired, "", nil
 	}
 	// Nothing in the plan changed; fall back to scanning live objects for drift
 	// (missing resources, template/label divergence) that needs re-converging.
-	needsApply, reason, detail, err := r.cachedPlanNeedsApply(ctx, resource, plan, missingInstances, now)
+	needsApply, reason, detail, err := r.cachedPlanNeedsApply(ctx, resource, plan, agentUpgrade, missingInstances, now)
 	if err != nil {
 		return false, "", "", err
 	}
 	return needsApply, reason, detail, nil
 }
 
-func planDesiredStateChanged(resource *v1alpha1.PgBouncerAurora, plan topology.Output) bool {
+func planDesiredStateChanged(resource *v1alpha1.PgBouncerAurora, plan control.Output) bool {
 	return membershipChanged(resource.Status.LastAppliedMembership.Writer, plan.Membership.Writer) ||
 		membershipChanged(resource.Status.LastAppliedMembership.Reader, plan.Membership.Reader) ||
 		domain.HashObject(instanceApplyShapeFromStatus(resource.Status.Instances)) != domain.HashObject(instanceApplyShapeFromPlan(plan.Instances))
@@ -116,7 +114,7 @@ func planDesiredStateChanged(resource *v1alpha1.PgBouncerAurora, plan topology.O
 // first divergence found as the apply cause. This is the fallback path used when
 // the plan itself is unchanged, so it catches out-of-band edits, missing
 // resources, and label/template skew that still require re-convergence.
-func (r *PgBouncerAuroraReconciler) cachedPlanNeedsApply(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan topology.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) (bool, string, string, error) {
+func (r *PgBouncerAuroraReconciler) cachedPlanNeedsApply(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, agentUpgrade control.AgentUpgradePlan, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) (bool, string, string, error) {
 	expectedNames := expectedManagedResourceNames(resource, plan, r.fixedWriterEnabled())
 	for _, list := range []struct {
 		items client.ObjectList
@@ -151,7 +149,7 @@ func (r *PgBouncerAuroraReconciler) cachedPlanNeedsApply(ctx context.Context, re
 			if !ok {
 				return false, "", "", fmt.Errorf("unexpected list type for deployment kind: %T", list.items)
 			}
-			needsUpdate, detail, err := r.deploymentTemplateNeedsUpdate(ctx, resource, plan, deployments)
+			needsUpdate, detail, err := r.deploymentTemplateNeedsUpdate(ctx, resource, plan, agentUpgrade, deployments)
 			if err != nil {
 				return false, "", "", err
 			}
@@ -185,7 +183,7 @@ func (r *PgBouncerAuroraReconciler) cachedPlanNeedsApply(ctx context.Context, re
 // configMapNeedsUpdate reports whether any existing instance ConfigMap's data
 // diverged from a fresh render of the desired PgBouncer configuration. Absent
 // ConfigMaps are handled by the missing-name check, not here.
-func configMapNeedsUpdate(resource *v1alpha1.PgBouncerAurora, plan topology.Output, configMaps *corev1.ConfigMapList) bool {
+func configMapNeedsUpdate(resource *v1alpha1.PgBouncerAurora, plan control.Output, configMaps *corev1.ConfigMapList) bool {
 	byName := make(map[string]*corev1.ConfigMap, len(configMaps.Items))
 	for i := range configMaps.Items {
 		configMap := &configMaps.Items[i]
@@ -208,7 +206,7 @@ func configMapNeedsUpdate(resource *v1alpha1.PgBouncerAurora, plan topology.Outp
 // Service (Writer/Reader) drifted from desired. The Reader role Service is
 // rendered with the fallback-any selector when the plan is in Reader Fallback
 // mode, so a change in fallback state shows up here as a selector diff.
-func serviceNeedsUpdate(resource *v1alpha1.PgBouncerAurora, plan topology.Output, services *corev1.ServiceList) bool {
+func serviceNeedsUpdate(resource *v1alpha1.PgBouncerAurora, plan control.Output, services *corev1.ServiceList) bool {
 	byName := make(map[string]*corev1.Service, len(services.Items))
 	for i := range services.Items {
 		service := &services.Items[i]
@@ -222,7 +220,7 @@ func serviceNeedsUpdate(resource *v1alpha1.PgBouncerAurora, plan topology.Output
 		}
 	}
 	for _, role := range []v1alpha1.Role{v1alpha1.RoleWriter, v1alpha1.RoleReader} {
-		expected := render.RoleService(resource, role, plan.ReaderServiceMode == topology.ReaderServiceModeFallbackAny)
+		expected := render.RoleService(resource, role, plan.ReaderServiceMode == control.ReaderServiceModeFallbackAny)
 		if expected == nil {
 			continue
 		}
@@ -269,29 +267,7 @@ func servicePortsEqualIgnoringAllocated(left []corev1.ServicePort, right []corev
 // or the pod template itself (which carries the role/traffic membership labels).
 // A template change here is what triggers the rollout that drains stale client
 // connections during role transitions.
-// agentImageForInstance applies the upgrade policy to a per-instance reader
-// deployment: under None it keeps the deployment's current agent image when the
-// deployment already exists (so an operator upgrade never rolls existing pods),
-// otherwise it uses the target image.
-func (r *PgBouncerAuroraReconciler) agentImageForInstance(ctx context.Context, resource *v1alpha1.PgBouncerAurora, name string) (string, error) {
-	target := r.FixedWriter.EffectiveAgentImage(resource)
-	if resource.Spec.Agent.UpgradePolicy != v1alpha1.AgentUpgradeNone {
-		return target, nil
-	}
-	var existing appsv1.Deployment
-	if err := r.Get(ctx, types.NamespacedName{Namespace: resource.Namespace, Name: name}, &existing); err != nil {
-		if apierrors.IsNotFound(err) {
-			return target, nil
-		}
-		return "", err
-	}
-	if current := render.AgentContainerImage(&existing); current != "" {
-		return current, nil
-	}
-	return target, nil
-}
-
-func (r *PgBouncerAuroraReconciler) deploymentTemplateNeedsUpdate(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan topology.Output, deployments *appsv1.DeploymentList) (bool, string, error) {
+func (r *PgBouncerAuroraReconciler) deploymentTemplateNeedsUpdate(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, agentUpgrade control.AgentUpgradePlan, deployments *appsv1.DeploymentList) (bool, string, error) {
 	if len(activePlanInstances(plan.Instances)) == 0 {
 		return false, "", nil
 	}
@@ -311,10 +287,8 @@ func (r *PgBouncerAuroraReconciler) deploymentTemplateNeedsUpdate(ctx context.Co
 				// hash-annotation path, not the per-instance scan.
 				continue
 			}
-			image, imgErr := r.agentImageForInstance(ctx, resource, render.InstanceResourceName(resource.Name, instance.Name))
-			if imgErr != nil {
-				return false, "", imgErr
-			}
+			name := render.InstanceResourceName(resource.Name, instance.Name)
+			image := agentUpgrade.ImageFor(name, r.FixedWriter.EffectiveAgentImage(resource))
 			expected = render.ReaderAgentDeployment(input, image)
 		} else {
 			expected = render.InstanceDeployment(input)
@@ -474,7 +448,7 @@ func int32Value(value *int32) int32 {
 	return *value
 }
 
-func expectedManagedResourceNames(resource *v1alpha1.PgBouncerAurora, plan topology.Output, fixedWriter bool) map[string]map[string]bool {
+func expectedManagedResourceNames(resource *v1alpha1.PgBouncerAurora, plan control.Output, fixedWriter bool) map[string]map[string]bool {
 	out := map[string]map[string]bool{
 		"configmap":  {},
 		"deployment": {},
@@ -570,7 +544,7 @@ func listItems(list client.ObjectList) ([]client.Object, error) {
 // labels differ from the plan's intent. This is the last drift check because
 // live Pod labels are the actual traffic truth (Service selectors match them),
 // so they must be reconciled even when templates already look correct.
-func (r *PgBouncerAuroraReconciler) podMembershipLabelsNeedUpdate(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan topology.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) (bool, error) {
+func (r *PgBouncerAuroraReconciler) podMembershipLabelsNeedUpdate(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) (bool, error) {
 	pods := &corev1.PodList{}
 	if err := r.List(ctx, pods, client.InNamespace(resource.Namespace), client.MatchingLabels{
 		render.LabelManagedBy: render.ManagedByValue,
@@ -625,7 +599,7 @@ func deploymentHasTrafficMembershipLabels(deployment *appsv1.Deployment) bool {
 // retainedTemplateMembershipNeedsUpdate reports whether a retained Deployment of a
 // traffic-detached instance still carries membership labels, so cached
 // reconciles trigger an apply to strip them even when live pods are clean.
-func retainedTemplateMembershipNeedsUpdate(resource *v1alpha1.PgBouncerAurora, plan topology.Output, deployments *appsv1.DeploymentList, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) bool {
+func retainedTemplateMembershipNeedsUpdate(resource *v1alpha1.PgBouncerAurora, plan control.Output, deployments *appsv1.DeploymentList, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) bool {
 	detached := trafficDetachedInstancesAt(resource, plan, missingInstances, now)
 	if len(detached) == 0 {
 		return false

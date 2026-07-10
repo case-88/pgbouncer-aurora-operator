@@ -2,7 +2,7 @@
 // through the writer (member-any selector): fallback turns on when no reader
 // is actually routable, stays pinned for the whole failover window, and turns
 // off only once a real routable reader exists.
-package topology
+package control
 
 import (
 	"sort"
