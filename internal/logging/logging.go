@@ -95,7 +95,7 @@ func jsonEncoderConfig() zapcore.EncoderConfig {
 
 // prettyEncoder renders an event-centric single line:
 //
-//	15:04:05.000  INFO   scheduler.discovery  [cr]  <message>  key=val key=val
+//	15:04:05.000  INFO   reconcile  [cr]  <message>  key=val key=val
 //
 // It embeds a MapObjectEncoder to satisfy the ObjectEncoder half of
 // zapcore.Encoder (accumulating WithValues context fields), and implements

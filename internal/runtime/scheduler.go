@@ -47,7 +47,7 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	failoverTicker := time.NewTicker(observe.FailoverRefreshInterval)
 	defer failoverTicker.Stop()
 	if s.Log.GetSink() == nil {
-		s.Log = ctrl.Log.WithName("scheduler")
+		s.Log = ctrl.Log.WithName("schedule")
 	}
 	s.Log.Info("scheduler started",
 		"namespace", s.Namespace,

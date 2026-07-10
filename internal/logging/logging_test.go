@@ -21,7 +21,7 @@ func TestPrettyEncoderEventLine(t *testing.T) {
 	entry := zapcore.Entry{
 		Level:      zapcore.InfoLevel,
 		Time:       ts.Local(),
-		LoggerName: "scheduler.discovery",
+		LoggerName: "reconcile",
 		Message:    "failover: writer pg-poc-0 -> pg-poc-1 (was reader); cluster 1w/0r",
 	}
 	buf, err := enc.EncodeEntry(entry, []zapcore.Field{
@@ -39,7 +39,7 @@ func TestPrettyEncoderEventLine(t *testing.T) {
 	if !strings.Contains(got, "[cs-agent]") {
 		t.Errorf("cr should lead in brackets, got: %q", got)
 	}
-	if !strings.Contains(got, "scheduler.discovery") {
+	if !strings.Contains(got, "reconcile") {
 		t.Errorf("logger name missing, got: %q", got)
 	}
 	if !strings.Contains(got, "INFO") {

@@ -126,10 +126,10 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 		return r.Status().Update(ctx, fresh)
 	})
 	if err == nil && updated {
-		// Health transitions speak with the monitor voice regardless of which
+		// Health transitions speak with the health voice regardless of which
 		// pass recorded them; the fallback flip is a routing decision and keeps
 		// the reconciler voice from the pass logger.
-		monitorLog := ctrl.Log.WithName("monitor").WithValues("namespace", resource.Namespace, "cr", resource.Name)
+		monitorLog := ctrl.Log.WithName("health").WithValues("namespace", resource.Namespace, "cr", resource.Name)
 		logHealthTransitions(monitorLog, plan.Instances, healthDiff)
 		if fallbackMessage != "" {
 			ctrl.LoggerFrom(ctx).Info(fallbackMessage)

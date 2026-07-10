@@ -159,7 +159,7 @@ func newStatusServer(opts options) *statuspage.Server {
 		WatchName:          opts.watchTarget,
 		RefreshMinInterval: opts.statusRefreshMinInterval,
 		RecentWindow:       opts.statusRecentWindow,
-		Log:                ctrl.Log.WithName("status"),
+		Log:                ctrl.Log.WithName("statuspage"),
 	})
 }
 
@@ -230,7 +230,7 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 		Namespace:           opts.watchNamespace,
 		WatchName:           opts.watchTarget,
 		Tick:                opts.schedulerTick,
-		Log:                 ctrl.Log.WithName("scheduler"),
+		Log:                 ctrl.Log.WithName("schedule"),
 		Ownership:           ownership,
 	}); err != nil {
 		ctrl.Log.Error(err, "unable to add scheduler")
@@ -246,7 +246,7 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 			Namespace:   opts.watchNamespace,
 			WatchName:   opts.watchTarget,
 			Interval:    opts.rdsMetadataRefreshInterval,
-			Log:         ctrl.Log.WithName("rds-metadata"),
+			Log:         ctrl.Log.WithName("rds"),
 			Completions: rdsMetadataCompletions,
 			Ownership:   ownership,
 		}); err != nil {
