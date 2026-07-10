@@ -202,7 +202,7 @@ The AWS docs recommend "listing individual instance nodes in a host-list" for th
 | Kubernetes | `>= 1.27` recommended | Uses `apiextensions.k8s.io/v1`, `apps/v1`, `rbac.authorization.k8s.io/v1`, and standard Service/Pod APIs. Lower versions may work but are not yet targeted. |
 | Aurora PostgreSQL | Aurora PostgreSQL with `aurora_replica_status()` | Discovery depends on `select server_id, session_id from aurora_replica_status()`. |
 | PgBouncer | `1.25.2` verified | Verified with PgBouncer `1.25.2`; provide your own image (see `spec.pgbouncer.image`). Other versions may work if the config options are compatible. |
-| AWS IAM | `rds:DescribeDBClusters`, `rds:DescribeDBInstances` | Needed for RDS metadata: AZ/`DbiResourceId` enrichment and confirming a Reader is `deleting`. RDS API failures or timeouts do not affect normal Discovery. EKS IRSA recommended. |
+| AWS IAM | `rds:DescribeDBClusters`, `rds:DescribeDBInstances`, `rds:DescribeBlueGreenDeployments` | Needed for RDS metadata: AZ/`DbiResourceId` enrichment, confirming a Reader is `deleting`, and detecting a Blue/Green switchover early. RDS API failures or timeouts do not affect normal Discovery (topology changes are still caught through SQL discovery). EKS IRSA recommended. |
 | Network | Pod→Aurora connectivity | The operator and PgBouncer Pods must be able to reach the Aurora endpoints/ports. |
 
 ### Build / test tools
