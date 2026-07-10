@@ -673,7 +673,7 @@ Permissions the Role grants:
 |---|---|---|
 | `pgbouncerauroras`, `.../status`, `.../finalizers` | get, list, watch, update, patch | Watch the CR and update status/finalizers. |
 | `apps/deployments` | get, list, watch, create, update, patch, delete | Manage per-instance PgBouncer Deployments. |
-| `apps/replicasets` | get | Detect the operator Deployment identity from the running Pod owner chain. |
+| `apps/replicasets` | get, list | Detect the operator Deployment identity and observe the current reader revision readiness. |
 | `services`, `configmaps` | get, list, watch, create, update, patch, delete | Manage role/instance Services and PgBouncer config. |
 | `pods` | get, list, watch, patch | Service membership labeling and operator Deployment identity detection. |
 | `secrets` | get | Read DB auth/userlist Secrets. |

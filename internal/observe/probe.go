@@ -4,10 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -132,11 +134,15 @@ func (o *Observer) CheckHealth(ctx context.Context, resource *v1alpha1.PgBouncer
 	return o.Monitor.Check(ctx, resource, instances)
 }
 
-// ReadyPodCounts consumes the single readiness source (ReadyPodsByInstance)
-// rather than re-listing pods: readiness is owned here, and callers only need
-// the per-instance counts as the int32 the status/failover paths use.
+// ReadyPodCounts consumes the effective revision-aware readiness snapshot rather
+// than re-listing Pods: readiness is owned here, and callers only need the
+// per-instance counts as the int32 the status/failover paths use.
 func (o *Observer) ReadyPodCounts(ctx context.Context, resource *v1alpha1.PgBouncerAurora) (map[string]int32, error) {
-	counts, err := ReadyPodsByInstance(ctx, o.Client, resource)
+	instances := make([]domain.InstanceObservation, 0, len(resource.Status.Instances))
+	for _, status := range resource.Status.Instances {
+		instances = append(instances, domain.InstanceObservation{Name: status.InstanceName, Role: status.Role})
+	}
+	counts, err := ReadyPodCountsForInstances(ctx, o.Client, resource, instances)
 	if err != nil {
 		return nil, err
 	}
@@ -161,9 +167,15 @@ func (o *Observer) ReadyPodCounts(ctx context.Context, resource *v1alpha1.PgBoun
 // readiness snapshot. Fixed writer Pods use the static "writer" label while
 // control plans use the current Aurora writer instance name.
 func (o *Observer) ReadyPodCountsForDiscovery(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instances []domain.InstanceObservation) (map[string]int32, error) {
-	readyCounts, err := o.ReadyPodCounts(ctx, resource)
+	readyCountsRaw, err := ReadyPodCountsForInstances(ctx, o.Client, resource, instances)
 	if err != nil {
 		return nil, err
+	}
+	readyCounts := make(map[string]int32, len(readyCountsRaw))
+	for name, count := range readyCountsRaw {
+		if name != "" {
+			readyCounts[name] = int32(count)
+		}
 	}
 	if writerName := domain.SingleDiscoveredWriter(instances); writerName != "" {
 		if writerCount, ok := readyCounts[render.WriterInstanceName]; ok {
@@ -196,7 +208,7 @@ func (m ProbeMonitor) Check(ctx context.Context, resource *v1alpha1.PgBouncerAur
 	instances = enabledInstances(resource, instances)
 	jobCtx, cancel := context.WithTimeout(ctx, m.jobTimeout(resource, len(instances)))
 	defer cancel()
-	rawReadyByInstance, err := m.readyPodsByInstance(jobCtx, resource)
+	rawReadyByInstance, err := ReadyPodCountsForInstances(jobCtx, m.Client, resource, instances)
 	if err != nil {
 		return nil, err
 	}
@@ -386,14 +398,150 @@ func clampDuration(value, minValue, maxValue time.Duration) time.Duration {
 	return value
 }
 
-func (m ProbeMonitor) readyPodsByInstance(ctx context.Context, resource *v1alpha1.PgBouncerAurora) (map[string]int, error) {
-	return ReadyPodsByInstance(ctx, m.Client, resource)
+// ReadyPodCountsForInstances is the readiness snapshot shared by the Observer
+// and the production monitor. Raw Pod readiness is retained for instances that
+// have no Deployment yet; once a reader Deployment exists, its current revision
+// ReplicaSet is authoritative so an old Ready Pod cannot hide a new NotReady
+// revision during a rollout.
+func ReadyPodCountsForInstances(ctx context.Context, cl client.Client, resource *v1alpha1.PgBouncerAurora, instances []domain.InstanceObservation) (map[string]int, error) {
+	counts, err := ReadyPodsByInstance(ctx, cl, resource)
+	if err != nil {
+		return nil, err
+	}
+	readerCounts, err := readyReaderRevisionReplicas(ctx, cl, resource, instances)
+	if err != nil {
+		return nil, err
+	}
+	for instance, count := range readerCounts {
+		counts[instance] = count
+	}
+	return counts, nil
 }
 
-// ReadyPodsByInstance is the single source of pod-readiness truth: it lists the
-// CR's managed pods and counts the Ready ones per instance. Both the monitor
-// probe and the controller's readiness checks consume this — readiness is not
-// computed anywhere else.
+const deploymentRevisionAnnotation = "deployment.kubernetes.io/revision"
+
+// readyReaderRevisionReplicas returns the Ready count from the current
+// ReplicaSet for each observed reader. Deployment ReadyReplicas is not enough:
+// it includes old and new ReplicaSet Pods together, which is exactly the state
+// that can make fallback disappear before the new reader is ready.
+func readyReaderRevisionReplicas(ctx context.Context, cl client.Client, resource *v1alpha1.PgBouncerAurora, instances []domain.InstanceObservation) (map[string]int, error) {
+	readers := make([]domain.InstanceObservation, 0, len(instances))
+	for _, instance := range instances {
+		if instance.Name != "" && instance.Role == domain.RoleReader {
+			readers = append(readers, instance)
+		}
+	}
+	if len(readers) == 0 {
+		return nil, nil
+	}
+
+	deployments := &appsv1.DeploymentList{}
+	if err := cl.List(ctx, deployments, client.InNamespace(resource.Namespace), client.MatchingLabels{
+		render.LabelManagedBy: render.ManagedByValue,
+		render.LabelCluster:   render.ClusterLabelValue(resource.Name),
+	}); err != nil {
+		return nil, err
+	}
+	deploymentByName := make(map[string]*appsv1.Deployment, len(deployments.Items))
+	for i := range deployments.Items {
+		deploymentByName[deployments.Items[i].Name] = &deployments.Items[i]
+	}
+
+	replicaSets := &appsv1.ReplicaSetList{}
+	if err := cl.List(ctx, replicaSets, client.InNamespace(resource.Namespace), client.MatchingLabels{
+		render.LabelManagedBy: render.ManagedByValue,
+		render.LabelCluster:   render.ClusterLabelValue(resource.Name),
+	}); err != nil {
+		return nil, err
+	}
+
+	out := make(map[string]int, len(readers))
+	for _, reader := range readers {
+		name := render.InstanceResourceName(resource.Name, reader.Name)
+		deployment, ok := deploymentByName[name]
+		if !ok {
+			continue
+		}
+		if ready, known := currentRevisionReadyReplicas(deployment, replicaSets.Items); known {
+			out[reader.Name] = ready
+		}
+	}
+	return out, nil
+}
+
+func currentRevisionReadyReplicas(deployment *appsv1.Deployment, replicaSets []appsv1.ReplicaSet) (int, bool) {
+	if deployment == nil {
+		return 0, false
+	}
+	desired := int32(1)
+	if deployment.Spec.Replicas != nil {
+		desired = *deployment.Spec.Replicas
+	}
+	if desired <= 0 {
+		return 0, true
+	}
+	currentRevision, ok := latestReplicaSetRevision(deployment, replicaSets)
+	if !ok {
+		return 0, false
+	}
+	if deployment.Status.ObservedGeneration < deployment.Generation || deployment.Status.UpdatedReplicas < desired {
+		return 0, true
+	}
+	for i := range replicaSets {
+		replicaSet := &replicaSets[i]
+		if !replicaSetControlsDeployment(replicaSet, deployment) || replicaSet.Annotations[deploymentRevisionAnnotation] != currentRevision {
+			continue
+		}
+		if replicaSet.Status.ObservedGeneration < replicaSet.Generation {
+			return 0, true
+		}
+		ready := replicaSet.Status.ReadyReplicas
+		if ready > desired {
+			ready = desired
+		}
+		return int(ready), true
+	}
+	return 0, true
+}
+
+func latestReplicaSetRevision(deployment *appsv1.Deployment, replicaSets []appsv1.ReplicaSet) (string, bool) {
+	if deployment == nil {
+		return "", false
+	}
+	latest := -1
+	latestRevision := ""
+	for i := range replicaSets {
+		replicaSet := &replicaSets[i]
+		if !replicaSetControlsDeployment(replicaSet, deployment) {
+			continue
+		}
+		revision, err := strconv.Atoi(replicaSet.Annotations[deploymentRevisionAnnotation])
+		if err != nil || revision <= latest {
+			continue
+		}
+		latest = revision
+		latestRevision = strconv.Itoa(revision)
+	}
+	return latestRevision, latestRevision != ""
+}
+
+func replicaSetControlsDeployment(replicaSet *appsv1.ReplicaSet, deployment *appsv1.Deployment) bool {
+	if replicaSet == nil || deployment == nil {
+		return false
+	}
+	for _, owner := range replicaSet.OwnerReferences {
+		if owner.Kind != "Deployment" || owner.Name != deployment.Name {
+			continue
+		}
+		return deployment.UID == "" || owner.UID == deployment.UID
+	}
+	return false
+}
+
+// ReadyPodsByInstance is the raw Pod-readiness primitive: it lists the CR's
+// managed Pods and counts Ready Pods per instance. ReadyPodCountsForInstances
+// overlays the current reader revision on top before callers use the result for
+// routing decisions.
 func ReadyPodsByInstance(ctx context.Context, cl client.Client, resource *v1alpha1.PgBouncerAurora) (map[string]int, error) {
 	pods := &corev1.PodList{}
 	if err := cl.List(ctx, pods, client.InNamespace(resource.Namespace), client.MatchingLabels{

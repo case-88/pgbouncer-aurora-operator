@@ -10,9 +10,11 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -135,6 +137,92 @@ func TestReadyReplicasForInstanceUsesFixedWriterLabel(t *testing.T) {
 	}
 	if got := readyReplicasForStatus(status, "db-writer", v1alpha1.RoleWriter); got != 2 {
 		t.Fatalf("fixed writer status replicas = %d, want 2", got)
+	}
+}
+
+func TestReadyPodCountsForInstancesIgnoresOldReaderRevision(t *testing.T) {
+	for _, test := range []struct {
+		name             string
+		currentReady     int32
+		currentPodReady  corev1.ConditionStatus
+		wantReadyReplica int
+	}{
+		{name: "current revision not ready", currentReady: 0, currentPodReady: corev1.ConditionFalse, wantReadyReplica: 0},
+		{name: "current revision ready", currentReady: 1, currentPodReady: corev1.ConditionTrue, wantReadyReplica: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			if err := corev1.AddToScheme(scheme); err != nil {
+				t.Fatal(err)
+			}
+			if err := appsv1.AddToScheme(scheme); err != nil {
+				t.Fatal(err)
+			}
+			resource := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Name: "sample", Namespace: "default"}}
+			replicas := int32(1)
+			deploymentUID := types.UID("reader-deployment")
+			oldReplicaSetUID := types.UID("old-reader-rs")
+			currentReplicaSetUID := types.UID("current-reader-rs")
+			deploymentName := render.InstanceResourceName(resource.Name, "db-reader")
+			deployment := &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      deploymentName,
+					Namespace: resource.Namespace,
+					UID:       deploymentUID,
+					Labels: map[string]string{
+						render.LabelManagedBy: render.ManagedByValue,
+						render.LabelCluster:   render.ClusterLabelValue(resource.Name),
+					},
+				},
+				Spec: appsv1.DeploymentSpec{Replicas: &replicas},
+				Status: appsv1.DeploymentStatus{
+					ObservedGeneration: 1,
+					UpdatedReplicas:    1,
+				},
+			}
+			oldReplicaSet := &appsv1.ReplicaSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "reader-old",
+					Namespace: resource.Namespace,
+					UID:       oldReplicaSetUID,
+					Labels: map[string]string{
+						render.LabelManagedBy: render.ManagedByValue,
+						render.LabelCluster:   render.ClusterLabelValue(resource.Name),
+					},
+					Annotations:     map[string]string{deploymentRevisionAnnotation: "1"},
+					OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: deploymentName, UID: deploymentUID}},
+				},
+				Status: appsv1.ReplicaSetStatus{ObservedGeneration: 1, ReadyReplicas: 1},
+			}
+			currentReplicaSet := &appsv1.ReplicaSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "reader-current",
+					Namespace: resource.Namespace,
+					UID:       currentReplicaSetUID,
+					Labels: map[string]string{
+						render.LabelManagedBy: render.ManagedByValue,
+						render.LabelCluster:   render.ClusterLabelValue(resource.Name),
+					},
+					Annotations:     map[string]string{deploymentRevisionAnnotation: "2"},
+					OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: deploymentName, UID: deploymentUID}},
+				},
+				Status: appsv1.ReplicaSetStatus{ObservedGeneration: 1, ReadyReplicas: test.currentReady},
+			}
+			oldPod := readyPod("reader-old-pod", "db-reader")
+			oldPod.OwnerReferences = []metav1.OwnerReference{{Kind: "ReplicaSet", Name: oldReplicaSet.Name, UID: oldReplicaSetUID}}
+			currentPod := readyPod("reader-current-pod", "db-reader")
+			currentPod.Status.Conditions[0].Status = test.currentPodReady
+			currentPod.OwnerReferences = []metav1.OwnerReference{{Kind: "ReplicaSet", Name: currentReplicaSet.Name, UID: currentReplicaSetUID}}
+			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(deployment, oldReplicaSet, currentReplicaSet, oldPod, currentPod).Build()
+
+			got, err := ReadyPodCountsForInstances(context.Background(), cl, resource, []domain.InstanceObservation{{Name: "db-reader", Role: domain.RoleReader}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got["db-reader"] != test.wantReadyReplica {
+				t.Fatalf("reader readiness = %d, want %d; snapshot=%#v", got["db-reader"], test.wantReadyReplica, got)
+			}
+		})
 	}
 }
 
@@ -511,4 +599,8 @@ func readyPod(name string, instance string) *corev1.Pod {
 		}, Annotations: map[string]string{render.AnnotationClusterName: "sample"}},
 		Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
 	}
+}
+
+func int32Ptr(value int32) *int32 {
+	return &value
 }

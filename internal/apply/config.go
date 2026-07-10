@@ -144,7 +144,7 @@ func buildDesiredConfigMap(
 			sameINI := current.Data[contract.DesiredConfigMapPGBouncerINIKey] == ini
 			previousNoGen := previous
 			previousNoGen.DesiredGeneration = 0
-			if sameINI && previousNoGen == desired {
+			if sameINI && (previousNoGen == desired || isApplyModeDeescalation(previousNoGen, desired)) {
 				return current, false, nil
 			}
 			generation = previous.DesiredGeneration + 1
@@ -172,6 +172,25 @@ func buildDesiredConfigMap(
 			contract.DesiredConfigMapDesiredKey:      string(encoded),
 		},
 	}, true, nil
+}
+
+// isApplyModeDeescalation permits only the stable settle transition after a
+// completed pause switch. The published pause mode stays in the ConfigMap, so
+// the following reload decision cannot manufacture a no-op generation. Hold
+// and resume are deliberately excluded: they are blue/green control signals.
+func isApplyModeDeescalation(previous, desired contract.DesiredConfig) bool {
+	if desired.ApplyMode != contract.ApplyModeReload {
+		return false
+	}
+	switch previous.ApplyMode {
+	case contract.ApplyModePauseReloadResume, contract.ApplyModePauseKillReloadResume:
+	default:
+		return false
+	}
+
+	previous.ApplyMode = ""
+	desired.ApplyMode = ""
+	return previous == desired
 }
 
 // previousDesiredGeneration reads the plaintext generation annotation the last

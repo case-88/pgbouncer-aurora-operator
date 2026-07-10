@@ -123,6 +123,129 @@ func TestBuildWriterDesiredConfigMapBumpsGenerationOnHostChange(t *testing.T) {
 	}
 }
 
+func TestBuildWriterDesiredConfigMapSuppressesOnlySettledPauseMode(t *testing.T) {
+	first, _, err := BuildWriterDesiredConfigMap(owner(), slot("pg-0.x.rds", contract.ApplyModeReload), managerSecret(), nil, contract.CurrentContractVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	switched, changed, err := BuildWriterDesiredConfigMap(owner(), slot("pg-1.x.rds", contract.ApplyModePauseKillReloadResume), managerSecret(), first, contract.CurrentContractVersion)
+	if err != nil || !changed {
+		t.Fatalf("failover switch changed=%v err=%v", changed, err)
+	}
+	settled, changed, err := BuildWriterDesiredConfigMap(owner(), slot("pg-1.x.rds", contract.ApplyModeReload), managerSecret(), switched, contract.CurrentContractVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed || settled != switched {
+		t.Fatalf("mode-only settle must retain the failover generation (changed=%v)", changed)
+	}
+	settledAgain, changed, err := BuildWriterDesiredConfigMap(owner(), slot("pg-1.x.rds", contract.ApplyModeReload), managerSecret(), settled, contract.CurrentContractVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed || settledAgain != switched {
+		t.Fatalf("identical settle passes must not flap into a publish (changed=%v)", changed)
+	}
+
+	tuned := slot("pg-1.x.rds", contract.ApplyModeReload)
+	tuned.DrainMillis = 42
+	updated, changed, err := BuildWriterDesiredConfigMap(owner(), tuned, managerSecret(), settled, contract.CurrentContractVersion)
+	if err != nil || !changed {
+		t.Fatalf("same-host tuning change changed=%v err=%v", changed, err)
+	}
+	desired, err := contract.ParseDesiredConfig([]byte(updated.Data[contract.DesiredConfigMapDesiredKey]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if desired.DesiredGeneration != 3 || desired.ApplyMode != contract.ApplyModeReload || desired.DrainMillis != 42 {
+		t.Fatalf("real change must publish generation 3, got %+v", desired)
+	}
+}
+
+func TestBuildWriterDesiredConfigMapNeverSuppressesControlModesOrEscalation(t *testing.T) {
+	tests := []struct {
+		name     string
+		previous contract.ApplyMode
+		desired  contract.ApplyMode
+		changed  bool
+	}{
+		{name: "escalation", previous: contract.ApplyModeReload, desired: contract.ApplyModePauseKillReloadResume, changed: true},
+		{name: "pause reload settle", previous: contract.ApplyModePauseReloadResume, desired: contract.ApplyModeReload, changed: false},
+		{name: "hold", previous: contract.ApplyModePauseKillReloadResume, desired: contract.ApplyModePauseKillReloadHold, changed: true},
+		{name: "resume", previous: contract.ApplyModePauseKillReloadHold, desired: contract.ApplyModeResume, changed: true},
+		{name: "reload after resume", previous: contract.ApplyModeResume, desired: contract.ApplyModeReload, changed: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			current, _, err := BuildWriterDesiredConfigMap(owner(), slot("pg-1.x.rds", tt.previous), managerSecret(), nil, contract.CurrentContractVersion)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, changed, err := BuildWriterDesiredConfigMap(owner(), slot("pg-1.x.rds", tt.desired), managerSecret(), current, contract.CurrentContractVersion)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if changed != tt.changed {
+				t.Fatalf("changed=%v, want %v for %s -> %s", changed, tt.changed, tt.previous, tt.desired)
+			}
+		})
+	}
+}
+
+func TestBuildWriterDesiredConfigMapDeescalationStillPublishesOtherChanges(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*v1alpha1.PgBouncerAurora, *controlpkg.WriterTarget)
+	}{
+		{name: "drain", mutate: func(_ *v1alpha1.PgBouncerAurora, target *controlpkg.WriterTarget) { target.DrainMillis = 42 }},
+		{name: "pause phase timeout", mutate: func(_ *v1alpha1.PgBouncerAurora, target *controlpkg.WriterTarget) {
+			target.PausePhaseTimeoutMillis = 16
+		}},
+		{name: "kill policy", mutate: func(_ *v1alpha1.PgBouncerAurora, target *controlpkg.WriterTarget) {
+			target.KillPolicy = contract.KillPolicyNone
+		}},
+		{name: "timeout", mutate: func(_ *v1alpha1.PgBouncerAurora, target *controlpkg.WriterTarget) { target.TimeoutSeconds = 31 }},
+		{name: "pool mode", mutate: func(resource *v1alpha1.PgBouncerAurora, _ *controlpkg.WriterTarget) {
+			resource.Spec.PgBouncer.Config.PgBouncer = map[string]string{"pool_mode": string(contract.PoolModeSession)}
+		}},
+		{name: "ini", mutate: func(resource *v1alpha1.PgBouncerAurora, _ *controlpkg.WriterTarget) {
+			resource.Spec.PgBouncer.Config.PgBouncer = map[string]string{"max_client_conn": "200"}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resource := owner()
+			current, _, err := BuildWriterDesiredConfigMap(resource, slot("pg-1.x.rds", contract.ApplyModePauseKillReloadResume), managerSecret(), nil, contract.CurrentContractVersion)
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := slot("pg-1.x.rds", contract.ApplyModeReload)
+			tt.mutate(resource, &target)
+			_, changed, err := BuildWriterDesiredConfigMap(resource, target, managerSecret(), current, contract.CurrentContractVersion)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !changed {
+				t.Fatalf("%s change must publish", tt.name)
+			}
+		})
+	}
+}
+
+func TestBuildReaderDesiredConfigMapSuppressesSettledPauseMode(t *testing.T) {
+	first, _, err := BuildReaderDesiredConfigMap(owner(), "pg-1", slot("pg-1.x.rds", contract.ApplyModePauseKillReloadResume), managerSecret(), nil, contract.CurrentContractVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settled, changed, err := BuildReaderDesiredConfigMap(owner(), "pg-1", slot("pg-1.x.rds", contract.ApplyModeReload), managerSecret(), first, contract.CurrentContractVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed || settled != first {
+		t.Fatalf("reader mode-only settle must retain the current generation (changed=%v)", changed)
+	}
+}
+
 func TestBuildWriterDesiredConfigMapKeepsCurrentWhenUnknown(t *testing.T) {
 	first, _, err := BuildWriterDesiredConfigMap(owner(), slot("pg-0.x.rds", contract.ApplyModeReload), managerSecret(), nil, contract.CurrentContractVersion)
 	if err != nil {
