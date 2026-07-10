@@ -99,7 +99,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, nil
 	}
 	started := time.Now()
-	log := ctrl.Log.WithName("reconcile").WithValues("namespace", req.Namespace, "cr", req.Name)
+	log := ctrl.Log.WithName("runtime.reconcile").WithValues("namespace", req.Namespace, "cr", req.Name)
 	ctx = ctrl.LoggerInto(ctx, log)
 	resource := &v1alpha1.PgBouncerAurora{}
 	if err := r.Get(ctx, req.NamespacedName, resource); err != nil {
@@ -170,7 +170,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		decideReasons = append(decideReasons, "blue/green switch confirmed: "+decision.BlueGreen.Reason)
 	}
 	if len(decideReasons) > 0 {
-		ctrl.Log.WithName("decide").WithValues("namespace", resource.Namespace, "cr", resource.Name).
+		ctrl.Log.WithName("control.decide").WithValues("namespace", resource.Namespace, "cr", resource.Name).
 			V(1).Info("decision: "+strings.Join(decideReasons, "; "),
 			"writer", decision.Writer.Host,
 			"readers", formatMemberList(plan.Membership.Reader),
@@ -185,7 +185,8 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	agentUpgrade := agentUpgradeProjection.Plan
 	retiredReaders := agentUpgradeProjection.RetiredReaders
 	if len(agentUpgrade.Reasons) > 0 && agentUpgradeLogStateChanged(resource.Status.AgentUpgrade, agentUpgradeProjection.Status) {
-		log.Info("agent upgrade: "+strings.Join(agentUpgrade.Reasons, "; "), agentUpgradeLogFields(agentUpgradeProjection.Status)...)
+		ctrl.Log.WithName("control.upgrade").WithValues("namespace", resource.Namespace, "cr", resource.Name).
+			Info(strings.Join(agentUpgrade.Reasons, "; "), agentUpgradeLogFields(agentUpgradeProjection.Status)...)
 	}
 
 	missingInstances := obs.missing

@@ -339,7 +339,7 @@ func (w *RDSMetadataWorker) Start(ctx context.Context) error {
 		return nil
 	}
 	if w.Log.GetSink() == nil {
-		w.Log = ctrl.Log.WithName("rds")
+		w.Log = ctrl.Log.WithName("observe.rds")
 	}
 	interval := w.interval()
 	w.Log.Info("rds metadata worker started",

@@ -146,10 +146,21 @@ func (e *prettyEncoder) EncodeEntry(ent zapcore.Entry, fields []zapcore.Field) (
 	// startup, so drop it from every line. cr identifies which resource and
 	// leads the message in brackets.
 	delete(merged, "namespace")
-	if cr, ok := merged["cr"]; ok {
-		delete(merged, "cr")
+	// The subject leads the message in brackets: the cr when present, else the
+	// cluster for cluster-scoped logs (the rds/discovery paths dedup across CRs
+	// and carry no single cr). Whichever is bracketed is removed from the
+	// trailing fields so the subject is never printed twice.
+	subjectKey := ""
+	if _, ok := merged["cr"]; ok {
+		subjectKey = "cr"
+	} else if _, ok := merged["cluster"]; ok {
+		subjectKey = "cluster"
+	}
+	if subjectKey != "" {
+		subject := merged[subjectKey]
+		delete(merged, subjectKey)
 		line.AppendString("[")
-		line.AppendString(toString(cr))
+		line.AppendString(toString(subject))
 		line.AppendString("]  ")
 	}
 

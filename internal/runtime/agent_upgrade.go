@@ -419,16 +419,28 @@ func agentUpgradeLogStateChanged(previous, current v1alpha1.AgentUpgradeStatus) 
 }
 
 func agentUpgradeLogFields(status v1alpha1.AgentUpgradeStatus) []any {
+	// Always-present context; the member lists and window fields are added only
+	// when they carry signal, so a routine state change is not buried under
+	// four mostly-empty lists.
 	fields := []any{
+		"phase", status.Phase,
 		"policy", string(status.Policy),
 		"targetImage", status.TargetImage,
-		"phase", status.Phase,
-		"deployment", status.CurrentDeployment,
-		"pending", formatMemberList(status.PendingDeployments),
-		"completed", formatMemberList(status.CompletedDeployments),
-		"retained", formatMemberList(status.RetainedDeployments),
-		"obsolete", formatMemberList(status.ObsoleteDeployments),
-		"windowOpen", status.WindowOpen,
+	}
+	if status.CurrentDeployment != "" {
+		fields = append(fields, "deployment", status.CurrentDeployment)
+	}
+	if len(status.PendingDeployments) > 0 {
+		fields = append(fields, "pending", formatMemberList(status.PendingDeployments))
+	}
+	if len(status.CompletedDeployments) > 0 {
+		fields = append(fields, "completed", formatMemberList(status.CompletedDeployments))
+	}
+	if len(status.ObsoleteDeployments) > 0 {
+		fields = append(fields, "obsolete", formatMemberList(status.ObsoleteDeployments))
+	}
+	if status.WindowOpen {
+		fields = append(fields, "windowOpen", true)
 	}
 	if status.NextWindowTime != nil {
 		fields = append(fields, "nextWindow", status.NextWindowTime.UTC().Format(time.RFC3339))

@@ -106,9 +106,7 @@ func (p Provider) Discover(ctx context.Context, resource *v1alpha1.PgBouncerAuro
 		}
 		if err != nil {
 			metadataErr = err.Error()
-			log.FromContext(ctx).Error(err, "rds metadata resolve failed; using aurora replica status only",
-				"component", "rdsMetadata",
-			)
+			log.Log.WithName("observe.discovery").WithValues("cr", resource.Name).Error(err, "rds metadata resolve failed; using aurora replica status only")
 			metadata = map[string]InstanceMetadata{}
 			metadataFresh = false
 		}

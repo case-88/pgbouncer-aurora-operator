@@ -81,7 +81,10 @@ func (r *RDSMetadataResolver) Resolve(ctx context.Context, resource *v1alpha1.Pg
 }
 
 func (r *RDSMetadataResolver) ResolveFresh(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instanceNames []string) (MetadataResult, error) {
-	logger := log.FromContext(ctx)
+	logger := log.Log.WithName("observe.rds")
+	if resource != nil {
+		logger = logger.WithValues("cr", resource.Name)
+	}
 	if r.Client == nil {
 		return MetadataResult{}, fmt.Errorf("rds client is nil")
 	}
@@ -166,7 +169,7 @@ func (r *RDSMetadataResolver) RefreshCluster(ctx context.Context, clusterName st
 	if clusterName == "" {
 		return nil, fmt.Errorf("clusterName is required for RDS metadata refresh")
 	}
-	logger := log.FromContext(ctx)
+	logger := log.Log.WithName("observe.rds")
 	now := r.now()
 	ttl := r.cacheTTL()
 	r.prune(now)
@@ -398,7 +401,7 @@ func (r *RDSMetadataResolver) waitRateLimit(ctx context.Context, clusterName str
 		return nil
 	}
 	if err := r.RateLimiter.Wait(ctx); err != nil {
-		log.FromContext(ctx).Error(err, "rds metadata rate limit wait failed",
+		log.Log.WithName("observe.rds").Error(err, "rds metadata rate limit wait failed",
 			"cluster", clusterName,
 			"operation", operation,
 			"duration", time.Since(startedAt).String(),

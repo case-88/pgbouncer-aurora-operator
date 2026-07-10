@@ -37,6 +37,11 @@ import (
 
 var scheme = runtime.NewScheme()
 
+// setupLog names the operator's startup and lifecycle logs (identity, manager
+// wiring, component registration). Per-CR reconcile logs use their own named
+// loggers; these are operator-scoped so they carry no cr.
+var setupLog = ctrl.Log.WithName("setup")
+
 func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(appsv1.AddToScheme(scheme))
@@ -57,13 +62,13 @@ func run(raw rawOptions) error {
 
 	opts, err := resolveOptions(raw)
 	if err != nil {
-		ctrl.Log.Error(err, "invalid options")
+		setupLog.Error(err, "invalid options")
 		return err
 	}
 	// The operator is namespace-scoped, so the namespace is stated once here (in
 	// the message, since per-line namespace fields are suppressed by the pretty
 	// encoder) instead of repeated on every reconcile/scheduler line.
-	ctrl.Log.Info(fmt.Sprintf("operator starting in namespace %q", opts.watchNamespace),
+	setupLog.Info(fmt.Sprintf("operator starting in namespace %q", opts.watchNamespace),
 		"watchName", opts.watchTarget,
 		"logFormat", opts.logFormat,
 	)
@@ -73,7 +78,7 @@ func run(raw rawOptions) error {
 
 	mgr, err := buildManager(kubernetesConfig, opts, leaderElectionID)
 	if err != nil {
-		ctrl.Log.Error(err, "unable to start manager")
+		setupLog.Error(err, "unable to start manager")
 		return err
 	}
 	kubernetesAPIReader, err := newKubernetesAPIReader(kubernetesConfig, client.Options{
@@ -81,16 +86,16 @@ func run(raw rawOptions) error {
 		Mapper: mgr.GetRESTMapper(),
 	}, opts.kubernetesAPITimeout)
 	if err != nil {
-		ctrl.Log.Error(err, "unable to create Kubernetes API reader")
+		setupLog.Error(err, "unable to create Kubernetes API reader")
 		return err
 	}
 	if err := registerComponents(mgr, kubernetesAPIReader, opts, operatorID); err != nil {
 		return err
 	}
 
-	ctrl.Log.Info("starting manager")
+	setupLog.Info("starting manager")
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
-		ctrl.Log.Error(err, "problem running manager")
+		setupLog.Error(err, "problem running manager")
 		return err
 	}
 	return nil
@@ -102,23 +107,23 @@ func resolveOperatorIdentity(kubernetesConfig *rest.Config, opts options) (leade
 	detectedIdentity := deploymentIdentity{}
 	identityReader, err := newKubernetesAPIReader(kubernetesConfig, client.Options{Scheme: scheme}, opts.kubernetesAPITimeout)
 	if err != nil {
-		ctrl.Log.Error(err, "unable to create identity reader; operator identity will use fallback")
+		setupLog.Error(err, "unable to create identity reader; operator identity will use fallback")
 	} else {
 		detectedIdentity, err = detectDeploymentIdentity(context.Background(), identityReader, os.Getenv("POD_NAMESPACE"), os.Getenv("POD_NAME"))
 		if err != nil {
-			ctrl.Log.Error(err, "unable to detect Deployment identity; operator identity will use fallback")
+			setupLog.Error(err, "unable to detect Deployment identity; operator identity will use fallback")
 		}
 	}
 	leaderElectionID, leaderElectionSource := effectiveLeaderElectionID(opts.leaderElectionIDFlag, detectedIdentity)
 	operatorID, operatorIDSource := effectiveOperatorID(opts.operatorIDFlag, detectedIdentity, leaderElectionID)
 	if operatorIDSource == "fallback" || leaderElectionSource == "fallback" {
-		ctrl.Log.Error(fmt.Errorf("operator identity fallback in use"), "operator ownership claim protection or leader election may be ineffective for multiple operator Deployments; set --operator-id and --leader-election-id or enable Deployment identity detection",
+		setupLog.Error(fmt.Errorf("operator identity fallback in use"), "operator ownership claim protection or leader election may be ineffective for multiple operator Deployments; set --operator-id and --leader-election-id or enable Deployment identity detection",
 			"operatorID", operatorID,
 			"operatorIDSource", operatorIDSource,
 			"leaderElectionIDSource", leaderElectionSource,
 		)
 	}
-	ctrl.Log.Info("operator identity configured",
+	setupLog.Info("operator identity configured",
 		"operatorID", operatorID,
 		"operatorIDSource", operatorIDSource,
 		"leaderElectionID", leaderElectionID,
@@ -180,13 +185,13 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 		LeaseDuration: opts.operatorClaimTTL,
 		RenewInterval: opts.operatorClaimRenewInterval,
 		Recorder:      recorder,
-		Log:           ctrl.Log.WithName("ownership"),
+		Log:           ctrl.Log.WithName("runtime.ownership"),
 	}
 	// The writer is the only writer path in v0.3; only the agent
 	// image needs resolving (flag/env first, own container image otherwise).
 	agentImage, err := resolveAgentImage(kubernetesAPIReader, opts)
 	if err != nil {
-		ctrl.Log.Error(err, "unable to resolve the config-agent image; set --agent-image or AGENT_IMAGE")
+		setupLog.Error(err, "unable to resolve the config-agent image; set --agent-image or AGENT_IMAGE")
 		return err
 	}
 	writer := &apply.WriterApplier{
@@ -195,9 +200,9 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 		SetOwner: func(owner *v1alpha1.PgBouncerAurora, object client.Object) error {
 			return ctrl.SetControllerReference(owner, object, mgr.GetScheme())
 		},
-		Log: ctrl.Log.WithName("writer"),
+		Log: ctrl.Log.WithName("apply.writer"),
 	}
-	ctrl.Log.Info("writer active", "agentImage", agentImage)
+	setupLog.Info("writer active", "agentImage", agentImage)
 	reconciler := &oprt.PgBouncerAuroraReconciler{
 		Client:         mgr.GetClient(),
 		APIReader:      kubernetesAPIReader,
@@ -219,7 +224,7 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 		Ownership:               ownership,
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
-		ctrl.Log.Error(err, "unable to create controller")
+		setupLog.Error(err, "unable to create controller")
 		return err
 	}
 	if err := mgr.Add(&oprt.Scheduler{
@@ -230,10 +235,10 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 		Namespace:           opts.watchNamespace,
 		WatchName:           opts.watchTarget,
 		Tick:                opts.schedulerTick,
-		Log:                 ctrl.Log.WithName("schedule"),
+		Log:                 ctrl.Log.WithName("runtime.schedule"),
 		Ownership:           ownership,
 	}); err != nil {
-		ctrl.Log.Error(err, "unable to add scheduler")
+		setupLog.Error(err, "unable to add scheduler")
 		return err
 	}
 	if metadataResolver != nil {
@@ -246,20 +251,20 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 			Namespace:   opts.watchNamespace,
 			WatchName:   opts.watchTarget,
 			Interval:    opts.rdsMetadataRefreshInterval,
-			Log:         ctrl.Log.WithName("rds"),
+			Log:         ctrl.Log.WithName("observe.rds"),
 			Completions: rdsMetadataCompletions,
 			Ownership:   ownership,
 		}); err != nil {
-			ctrl.Log.Error(err, "unable to add RDS metadata worker")
+			setupLog.Error(err, "unable to add RDS metadata worker")
 			return err
 		}
 	}
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
-		ctrl.Log.Error(err, "unable to set up health check")
+		setupLog.Error(err, "unable to set up health check")
 		return err
 	}
 	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
-		ctrl.Log.Error(err, "unable to set up ready check")
+		setupLog.Error(err, "unable to set up ready check")
 		return err
 	}
 	return nil
@@ -296,7 +301,7 @@ func resolveAgentImage(reader client.Reader, opts options) (string, error) {
 func buildMetadataResolver(opts options) *observe.RDSMetadataResolver {
 	metadataResolver, err := observe.NewRDSMetadataResolver(context.Background(), opts.awsRegion)
 	if err != nil {
-		ctrl.Log.Error(err, "unable to initialize RDS metadata resolver; zone-aware AZ enrichment will be unavailable")
+		setupLog.Error(err, "unable to initialize RDS metadata resolver; zone-aware AZ enrichment will be unavailable")
 		return nil
 	}
 	metadataResolver.CacheTTL = rdsMetadataCacheTTL(opts.rdsMetadataRefreshInterval)
