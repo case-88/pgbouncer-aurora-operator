@@ -30,6 +30,33 @@ func membershipChanged(a, b []string) bool {
 	return false
 }
 
+// writerMembershipForComparison returns the logical writer membership used by
+// status/drift/event comparisons. Writer mode intentionally strips the
+// per-instance writer Service membership before apply because the writer
+// Deployment owns that Service; comparisons still need the plan's actual
+// writer instance so a stable pass is not mistaken for a change to nil. The
+// bool is false when the plan does not identify exactly one writer, so callers
+// can hold the previous comparison baseline instead of inventing a transition.
+func writerMembershipForComparison(plan control.Output, writerMode bool) ([]string, bool) {
+	if !writerMode {
+		return domain.CloneStrings(plan.Membership.Writer), true
+	}
+	writer := ""
+	for _, instance := range plan.Instances {
+		if instance.Disabled || instance.Role != v1alpha1.RoleWriter {
+			continue
+		}
+		if writer != "" {
+			return nil, false
+		}
+		writer = instance.Name
+	}
+	if writer == "" {
+		return nil, false
+	}
+	return []string{writer}, true
+}
+
 // patchPodMembership reconciles live Pod labels to the plan in two passes:
 // first an additions-only pass that grants membership/traffic without ever
 // removing a label, then an exact pass that converges the full set (including

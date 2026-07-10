@@ -262,8 +262,12 @@ func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1a
 	// The message states the operator-facing event; fields include the
 	// target membership so routine label/template syncs are still readable.
 	applyFields := []any{"duration", logging.FormatSeconds(time.Since(applyStarted))}
+	desiredWriter, writerKnown := writerMembershipForComparison(plan, r.writerEnabled())
+	if !writerKnown {
+		desiredWriter = resource.Status.LastAppliedMembership.Writer
+	}
 	applyFields = append(applyFields, membershipTransitionFields(
-		resource.Status.LastAppliedMembership.Writer, plan.Membership.Writer,
+		resource.Status.LastAppliedMembership.Writer, desiredWriter,
 		resource.Status.LastAppliedMembership.Reader, plan.Membership.Reader)...)
 	applyFields = append(applyFields, applyTargetFields(plan)...)
 	applyFields = append(applyFields, trafficDetachFields(resource, plan, applyMissingInstances, now)...)

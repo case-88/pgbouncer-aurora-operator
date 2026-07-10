@@ -16,6 +16,45 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 )
 
+func TestWriterMembershipForComparisonUsesLogicalWriter(t *testing.T) {
+	plan := control.Output{
+		Instances: []domain.InstancePlan{{
+			InstanceObservation: domain.InstanceObservation{Name: "db-writer", Role: v1alpha1.RoleWriter},
+		}},
+		// Writer mode strips this membership before apply.
+		Membership: domain.ServiceMembership{},
+	}
+	got, known := writerMembershipForComparison(plan, true)
+	if !known || len(got) != 1 || got[0] != "db-writer" {
+		t.Fatalf("writer-mode comparison membership = %#v, want [db-writer]", got)
+	}
+
+	plan.Membership.Writer = []string{"slot-writer"}
+	got, known = writerMembershipForComparison(plan, false)
+	if !known || len(got) != 1 || got[0] != "slot-writer" {
+		t.Fatalf("slot-mode comparison membership = %#v, want [slot-writer]", got)
+	}
+
+	plan.Instances = append(plan.Instances, domain.InstancePlan{
+		InstanceObservation: domain.InstanceObservation{Name: "db-other", Role: v1alpha1.RoleWriter},
+	})
+	if _, known = writerMembershipForComparison(plan, true); known {
+		t.Fatal("ambiguous writer-mode plan must not produce a comparison membership")
+	}
+}
+
+func TestTopologyEventReportWriterModeDetectsWriterChange(t *testing.T) {
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Status.LastAppliedMembership.Writer = []string{"db-old"}
+	plan := control.Output{Instances: []domain.InstancePlan{{
+		InstanceObservation: domain.InstanceObservation{Name: "db-new", Role: v1alpha1.RoleWriter},
+	}}}
+	report := topologyEventReportForMode(resource, plan, true)
+	if report.Event != "failover" || report.OldWriter != "db-old" || report.NewWriter != "db-new" {
+		t.Fatalf("writer-mode topology report = %#v", report)
+	}
+}
+
 // A reader pod is born closed (traffic=false). Once the monitor confirms it
 // healthy and Ready, the live Pod patch opens it (traffic=true) directly — the
 // open is a live-patch, never a deployment rollout — so it cannot get stranded

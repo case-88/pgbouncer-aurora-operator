@@ -95,7 +95,7 @@ func (r *PgBouncerAuroraReconciler) shouldApplyPlan(ctx context.Context, resourc
 	// Only trust a "routing changed" signal when fresh data produced it; a cached
 	// tick must not flip membership off stale health/control.
 	if discoveryRan || monitorRan {
-		if planDesiredStateChanged(resource, plan) {
+		if planDesiredStateChanged(resource, plan, r.writerEnabled()) {
 			return true, applyReasonDesiredStateChanged, "", nil
 		}
 	}
@@ -119,8 +119,12 @@ func (r *PgBouncerAuroraReconciler) shouldApplyPlan(ctx context.Context, resourc
 	return needsApply, reason, detail, nil
 }
 
-func planDesiredStateChanged(resource *v1alpha1.PgBouncerAurora, plan control.Output) bool {
-	return membershipChanged(resource.Status.LastAppliedMembership.Writer, plan.Membership.Writer) ||
+func planDesiredStateChanged(resource *v1alpha1.PgBouncerAurora, plan control.Output, writerMode bool) bool {
+	writerChanged := false
+	if desiredWriter, known := writerMembershipForComparison(plan, writerMode); known {
+		writerChanged = membershipChanged(resource.Status.LastAppliedMembership.Writer, desiredWriter)
+	}
+	return writerChanged ||
 		membershipChanged(resource.Status.LastAppliedMembership.Reader, plan.Membership.Reader) ||
 		domain.HashObject(instanceApplyShapeFromStatus(resource.Status.Instances)) != domain.HashObject(instanceApplyShapeFromPlan(plan.Instances))
 }

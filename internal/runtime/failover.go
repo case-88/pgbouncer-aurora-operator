@@ -28,8 +28,15 @@ type topologyEventLog struct {
 // (failover / reader_added / reader_removed / reader_membership_changed) can be
 // logged instead of a raw label churn. A writer swap takes priority over reader diffs.
 func topologyEventReport(resource *v1alpha1.PgBouncerAurora, plan control.Output) topologyEventLog {
+	return topologyEventReportForMode(resource, plan, false)
+}
+
+func topologyEventReportForMode(resource *v1alpha1.PgBouncerAurora, plan control.Output, writerMode bool) topologyEventLog {
 	previousWriter := domain.SingleString(resource.Status.LastAppliedMembership.Writer)
-	nextWriter := domain.SingleString(plan.Membership.Writer)
+	nextWriter := previousWriter
+	if desiredWriter, known := writerMembershipForComparison(plan, writerMode); known {
+		nextWriter = domain.SingleString(desiredWriter)
+	}
 	addedReaders := domain.StringSetDiff(plan.Membership.Reader, resource.Status.LastAppliedMembership.Reader)
 	removedReaders := domain.StringSetDiff(resource.Status.LastAppliedMembership.Reader, plan.Membership.Reader)
 	report := topologyEventLog{
@@ -64,10 +71,14 @@ func topologyEventReport(resource *v1alpha1.PgBouncerAurora, plan control.Output
 // failover window the old writer is set traffic=false (protected: it can recover
 // and rejoin as a reader) rather than immediately serving.
 func (r *PgBouncerAuroraReconciler) patchMissingPreviousWriterTemplates(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) error {
-	if resource == nil || !membershipChanged(resource.Status.LastAppliedMembership.Writer, plan.Membership.Writer) {
+	desiredWriter, known := writerMembershipForComparison(plan, r.writerEnabled())
+	if !known {
 		return nil
 	}
-	desiredWriters := domain.StringSet(plan.Membership.Writer)
+	if resource == nil || !membershipChanged(resource.Status.LastAppliedMembership.Writer, desiredWriter) {
+		return nil
+	}
+	desiredWriters := domain.StringSet(desiredWriter)
 	activeRoles := instanceRoleSet(activePlanInstances(plan.Instances))
 	detached := trafficDetachedInstancesAt(resource, plan, missingInstances, now)
 	for _, instanceName := range resource.Status.LastAppliedMembership.Writer {

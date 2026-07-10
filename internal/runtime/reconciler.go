@@ -213,7 +213,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		)
 	}
 	if shouldApply {
-		missingInstances, err = r.applyPlan(ctx, resource, plan, obs, fwCtx, agentUpgrade, topologyEventReport(resource, plan), applyReason, applyDetail, now, log, retiredReaders)
+		missingInstances, err = r.applyPlan(ctx, resource, plan, obs, fwCtx, agentUpgrade, topologyEventReportForMode(resource, plan, r.writerEnabled()), applyReason, applyDetail, now, log, retiredReaders)
 		if err != nil {
 			if IsNotClaimOwner(err) {
 				return ctrl.Result{}, nil
