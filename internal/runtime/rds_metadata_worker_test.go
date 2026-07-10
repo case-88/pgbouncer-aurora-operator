@@ -137,6 +137,33 @@ func TestRDSMetadataWorkerRefreshesBlueGreenOnlyForAliasRequests(t *testing.T) {
 	}
 }
 
+func TestRDSMetadataWorkerIgnoresDeletingBlueGreenDeployment(t *testing.T) {
+	cache := observe.NewBlueGreenCache()
+	cache.Set("pg-a", observe.BlueGreenState{
+		Deployment: observe.BlueGreenDeploymentMetadata{Status: "AVAILABLE"},
+	})
+	refresher := &recordingRefresher{
+		blueGreen: []observe.BlueGreenDeploymentMetadata{{Status: "DELETING"}},
+	}
+	worker := RDSMetadataWorker{
+		Refresher:      refresher,
+		BlueGreen:      cache,
+		ClusterTimeout: time.Second,
+	}
+	metadata := map[string]observe.InstanceMetadata{
+		"pg-a-0": {
+			ClusterArn:  "arn:aws:rds:ap-northeast-2:123456789012:cluster:pg-a",
+			InstanceArn: "arn:aws:rds:ap-northeast-2:123456789012:db:pg-a-0",
+		},
+	}
+	if err := worker.refreshBlueGreenDeploymentsForCluster(context.Background(), "pg-a", metadata); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cache.Get("pg-a"); ok {
+		t.Fatal("deleting deployment must clear the blue/green cache")
+	}
+}
+
 func TestRDSMetadataWorkerEnqueuesMatchingCRAfterRefresh(t *testing.T) {
 	scheme := testScheme(t)
 	first := metadataWorkerResource("first", "pg-a")
@@ -330,6 +357,7 @@ type recordingRefresher struct {
 	clusters      []string
 	blueGreenARNs [][]string
 	metadata      map[string]map[string]observe.InstanceMetadata
+	blueGreen     []observe.BlueGreenDeploymentMetadata
 }
 
 func (r *recordingRefresher) RefreshCluster(ctx context.Context, clusterName string) (map[string]observe.InstanceMetadata, error) {
@@ -342,7 +370,7 @@ func (r *recordingRefresher) RefreshCluster(ctx context.Context, clusterName str
 
 func (r *recordingRefresher) RefreshBlueGreenDeployments(ctx context.Context, resourceARNs []string) ([]observe.BlueGreenDeploymentMetadata, error) {
 	r.blueGreenARNs = append(r.blueGreenARNs, append([]string(nil), resourceARNs...))
-	return nil, nil
+	return r.blueGreen, nil
 }
 
 func TestRDSMetadataWorkerUrgentRequestSkipsCoalesceWindow(t *testing.T) {

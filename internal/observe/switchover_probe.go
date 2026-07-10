@@ -38,7 +38,7 @@ func (o *Observer) ProbeSwitchoverStatus(ctx context.Context, resource *v1alpha1
 		return SwitchoverSignal{}
 	}
 	state, ok := o.BlueGreenCache.Get(strings.TrimSpace(resource.Spec.Discovery.ClusterName))
-	if !ok || state.SwitchoverCompleted() {
+	if !ok || !state.UsableForDecision() {
 		return SwitchoverSignal{}
 	}
 	writer := domain.SingleDiscoveredWriter(discovery.Instances)

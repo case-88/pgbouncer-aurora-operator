@@ -230,7 +230,8 @@ func TestBlueGreenObservationBlueWriterWriteLocked(t *testing.T) {
 			discovery: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{
 				{Name: "pg-0", Role: domain.RoleWriter},
 			}},
-			health: map[string]domain.HealthStatus{"pg-0": {Healthy: true, ReadOnly: readOnly}},
+			health:     map[string]domain.HealthStatus{"pg-0": {Healthy: true, ReadOnly: readOnly, ReadOnlyKnown: true}},
+			monitorRan: true,
 		}
 	}
 
@@ -253,6 +254,52 @@ func TestBlueGreenObservationBlueWriterWriteLocked(t *testing.T) {
 	}}
 	if got := obsBG(cache, resource, base(true)); got.BlueWriterWriteLocked {
 		t.Fatalf("an old status without a known read_only observation must not open the edge: %+v", got)
+	}
+}
+
+func TestBlueGreenObservationDoesNotUseCachedReadOnlyForWriteLock(t *testing.T) {
+	cache := observe.NewBlueGreenCache()
+	cache.Set("bg-cluster", observe.BlueGreenState{
+		Deployment:          observe.BlueGreenDeploymentMetadata{Status: "AVAILABLE"},
+		PairsByBlueInstance: map[string]string{"pg-0": "pg-0-green"},
+	})
+	resource := sampleResource()
+	resource.Spec.Discovery.ClusterName = "bg-cluster"
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName:  "pg-0",
+		ReadOnly:      false,
+		ReadOnlyKnown: true,
+		Healthy:       true,
+	}}
+	obs := observation{
+		discovery: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{Name: "pg-0", Role: domain.RoleWriter}}},
+		health: map[string]domain.HealthStatus{
+			"pg-0": {Healthy: true, ReadOnly: true, ReadOnlyKnown: true},
+		},
+		monitorRan: false,
+	}
+	if got := obsBG(cache, resource, obs); got.BlueWriterWriteLocked {
+		t.Fatalf("cached read_only must not open the write-lock edge: %+v", got)
+	}
+}
+
+func TestBlueGreenObservationIgnoresDeletingDeployment(t *testing.T) {
+	cache := observe.NewBlueGreenCache()
+	cache.Set("bg-cluster", observe.BlueGreenState{
+		Deployment:          observe.BlueGreenDeploymentMetadata{Status: "DELETING"},
+		PairsByBlueInstance: map[string]string{"pg-0": "pg-0-green"},
+		GreenMembers:        []string{"pg-0-green"},
+	})
+	resource := sampleResource()
+	resource.Spec.Discovery.ClusterName = "bg-cluster"
+	obs := observation{
+		discovery:  domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{Name: "pg-0", Role: domain.RoleWriter}}},
+		health:     map[string]domain.HealthStatus{"pg-0": {Healthy: true, ReadOnly: true, ReadOnlyKnown: true}},
+		monitorRan: true,
+	}
+	got := obsBG(cache, resource, obs)
+	if got.DeploymentKnown || got.BlueWriterWriteLocked || got.GreenWriterProbeOK {
+		t.Fatalf("deleting deployment must not feed blue/green observation: %+v", got)
 	}
 }
 

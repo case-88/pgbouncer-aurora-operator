@@ -177,13 +177,13 @@ func requestRDSMetadataRefresh(requests chan<- RDSMetadataRefreshRequest, resour
 // the alias path. Stale metadata is never promoted; the switch handling
 // proceeds either way and fresh identity mapping lands within this pass when
 // it is cheap, next pass otherwise.
-func requestRDSMetadataRefreshForBlueGreenSwitch(requests chan<- RDSMetadataRefreshRequest, resource *v1alpha1.PgBouncerAurora, cache *observe.BlueGreenCache, log logr.Logger) {
+func requestRDSMetadataRefreshForBlueGreenSwitch(requests chan<- RDSMetadataRefreshRequest, resource *v1alpha1.PgBouncerAurora, cache *observe.BlueGreenCache, log logr.Logger) bool {
 	if requests == nil || resource == nil {
-		return
+		return false
 	}
 	clusterName := strings.TrimSpace(resource.Spec.Discovery.ClusterName)
 	if clusterName == "" {
-		return
+		return false
 	}
 	request := RDSMetadataRefreshRequest{
 		ClusterName: clusterName,
@@ -206,9 +206,10 @@ func requestRDSMetadataRefreshForBlueGreenSwitch(requests chan<- RDSMetadataRefr
 			"endToEnd", logging.FormatSeconds(refreshEndToEnd(waitStarted, request.RequestedAt)),
 			"targetExceeded", true, "status", "queue-full", "success", false,
 			"cacheUpdated", false, "eventEnqueued", false)
-		return
+		return false
 	}
 	awaitUrgentRefreshResult(request, waitStarted, cache, log, "rds metadata hard refresh result")
+	return true
 }
 
 func refreshEndToEnd(waitStarted, requestedAt time.Time) time.Duration {
@@ -525,7 +526,31 @@ func (w *RDSMetadataWorker) refreshBlueGreenDeploymentsForCluster(ctx context.Co
 		delete(w.lastBlueGreenObserved, clusterName)
 		return nil
 	}
-	state := w.resolveBlueGreenState(ctx, clusterName, deployments[0])
+	activeIndex := -1
+	for index := range deployments {
+		if observe.BlueGreenDeploymentStatusUsable(deployments[index].Status) {
+			activeIndex = index
+			break
+		}
+	}
+	if activeIndex < 0 {
+		w.BlueGreen.Clear(clusterName)
+		status := deployments[0].Status
+		signature := "ignored|" + strings.ToUpper(strings.TrimSpace(status))
+		if w.lastBlueGreenObserved == nil {
+			w.lastBlueGreenObserved = map[string]string{}
+		}
+		if w.lastBlueGreenObserved[clusterName] != signature {
+			w.lastBlueGreenObserved[clusterName] = signature
+			w.Log.Info("blue/green deployment ignored",
+				"cluster", clusterName,
+				"status", status,
+				"reason", "deployment is no longer active",
+			)
+		}
+		return nil
+	}
+	state := w.resolveBlueGreenState(ctx, clusterName, deployments[activeIndex])
 	w.BlueGreen.Set(clusterName, state)
 	// Log only when the observation actually changes; the periodic refresh
 	// re-observes the same state every interval and must not repeat the event.

@@ -35,6 +35,35 @@ type BlueGreenState struct {
 	RefreshFailed bool
 }
 
+// BlueGreenDeploymentStatusUsable reports whether a deployment can still feed
+// the switch decision. Deleting and terminal historical objects must not keep
+// their old member pairs alive after the AWS object is being removed.
+func BlueGreenDeploymentStatusUsable(status string) bool {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "PROVISIONING", "AVAILABLE", "SWITCHOVER_IN_PROGRESS", "SWITCHOVER_FAILED":
+		return true
+	default:
+		return false
+	}
+}
+
+// UsableForDecision keeps a failed switchover visible long enough for the
+// window state machine to hand ownership back to failover.
+func (s BlueGreenState) UsableForDecision() bool {
+	return BlueGreenDeploymentStatusUsable(s.Deployment.Status) && !s.SwitchoverCompleted()
+}
+
+// UsableForProbe excludes terminal failure from green-side probing while the
+// decision layer can still consume it as a failure signal.
+func (s BlueGreenState) UsableForProbe() bool {
+	switch strings.ToUpper(strings.TrimSpace(s.Deployment.Status)) {
+	case "PROVISIONING", "AVAILABLE", "SWITCHOVER_IN_PROGRESS":
+		return true
+	default:
+		return false
+	}
+}
+
 // SwitchoverInProgress reports whether the deployment (or any member pair)
 // says the switchover started.
 func (s BlueGreenState) SwitchoverInProgress() bool {

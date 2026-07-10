@@ -56,10 +56,11 @@ type PgBouncerAuroraReconciler struct {
 	// into the planner glue (read-only here).
 	BlueGreenCache *observe.BlueGreenCache
 
-	lastReconcileMu        sync.Mutex
-	lastReconcileStarted   map[types.NamespacedName]time.Time
-	ignoredOverrideMu      sync.Mutex
-	ignoredOverrideKeySets map[types.NamespacedName]string
+	lastReconcileMu            sync.Mutex
+	lastReconcileStarted       map[types.NamespacedName]time.Time
+	ignoredOverrideMu          sync.Mutex
+	ignoredOverrideKeySets     map[types.NamespacedName]string
+	urgentBlueGreenRefreshGate blueGreenRefreshGate
 }
 
 const defaultMaxReconciles = 64

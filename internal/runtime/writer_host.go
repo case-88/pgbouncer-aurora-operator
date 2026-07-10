@@ -180,7 +180,7 @@ func (r *PgBouncerAuroraReconciler) finishWriter(ctx context.Context, resource *
 		}
 	}
 	if actions.RequestMetadataRefresh {
-		requestRDSMetadataRefreshForBlueGreenSwitch(r.RDSMetadataRequests, resource, r.BlueGreenCache, log)
+		r.requestBlueGreenHardRefresh(resource, "transition:"+actions.WindowLog, log)
 	}
 	writerImage := agentUpgrade.ImageFor(render.WriterName(resource), r.Writer.EffectiveAgentImage(resource))
 	writerConfigHash := agentUpgrade.ConfigHashFor(
@@ -254,12 +254,16 @@ func (r *PgBouncerAuroraReconciler) switchoverInProgressNearExpiry(resource *v1a
 		return obs.switchover.InProgress && !obs.switchover.Completed && !obs.switchover.Failed
 	}
 	// Source 0 unavailable: pull a fresh describe (bounded wait) before deciding.
-	requestRDSMetadataRefreshForBlueGreenSwitch(r.RDSMetadataRequests, resource, r.BlueGreenCache, log)
+	phase := "near-expiry-confirmed"
+	if resource.Status.BlueGreenWindow.Suspected {
+		phase = "near-expiry-suspected"
+	}
+	r.requestBlueGreenHardRefresh(resource, phase, log)
 	if r.BlueGreenCache == nil {
 		return false
 	}
 	state, ok := r.BlueGreenCache.Get(strings.TrimSpace(resource.Spec.Discovery.ClusterName))
-	if !ok || state.RefreshFailed || state.SwitchoverCompleted() {
+	if !ok || !state.UsableForDecision() || state.RefreshFailed {
 		return false
 	}
 	return state.SwitchoverInProgress()

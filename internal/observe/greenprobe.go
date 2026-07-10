@@ -18,7 +18,7 @@ func (o *Observer) ProbeGreenMembers(ctx context.Context, resource *v1alpha1.PgB
 		return nil
 	}
 	state, ok := o.BlueGreenCache.Get(strings.TrimSpace(resource.Spec.Discovery.ClusterName))
-	if !ok || state.SwitchoverCompleted() || len(state.GreenMembers) == 0 {
+	if !ok || !state.UsableForProbe() || len(state.GreenMembers) == 0 {
 		return nil
 	}
 	domainName := strings.TrimSpace(resource.Spec.Discovery.DomainName)
@@ -232,7 +232,7 @@ func (o *Observer) BlueGreenObservation(resource *v1alpha1.PgBouncerAurora, disc
 		return observed
 	}
 	state, ok := o.BlueGreenCache.Get(strings.TrimSpace(resource.Spec.Discovery.ClusterName))
-	if !ok || state.SwitchoverCompleted() {
+	if !ok || !state.UsableForDecision() {
 		return observed
 	}
 	domainName := strings.TrimSpace(resource.Spec.Discovery.DomainName)
@@ -287,7 +287,7 @@ func (o *Observer) BlueGreenObservation(resource *v1alpha1.PgBouncerAurora, disc
 			}
 			// Source 1 condition 1: the writer is up (healthy) but read_only —
 			// writes deliberately disabled, the cutover's first move.
-			if writer, ok := health[blueWriter]; ok && writer.Healthy && writer.ReadOnly &&
+			if writer, ok := health[blueWriter]; ok && monitorRan && writer.Healthy && writer.ReadOnly && writer.ReadOnlyKnown &&
 				previousWriterWasWritable(resource, blueWriter, currentWriterIdentity(discovery.Instances, blueWriter)) {
 				observed.BlueWriterWriteLocked = true
 			}
