@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	"github.com/go-logr/logr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -44,6 +46,12 @@ func runInit(ctx context.Context, opts Options, log logr.Logger) error {
 	if err := writeFileAtomic(opts.PGBouncerINIPath, desired.PGBouncerINI); err != nil {
 		return fmt.Errorf("write pgbouncer.ini: %w", err)
 	}
+	// Record the generation just materialized so the sidecar can seed its applied
+	// generation and skip a redundant startup RELOAD. Best-effort: a write failure
+	// only costs that one reload, so it must not block PgBouncer's boot.
+	if err := writeFileAtomic(generationMarkerPath(opts), strconv.FormatInt(desired.Desired.DesiredGeneration, 10)); err != nil {
+		log.Info("could not write applied-generation marker; sidecar will apply the boot generation once", "error", err.Error())
+	}
 	log.Info("initialized pgbouncer.ini", "path", opts.PGBouncerINIPath,
 		"generation", desired.Desired.DesiredGeneration, "backendHost", desired.Desired.ExpectedBackendHost)
 
@@ -58,6 +66,31 @@ func runInit(ctx context.Context, opts Options, log logr.Logger) error {
 		log.Info("initialized userlist", "path", opts.UserlistPath)
 	}
 	return nil
+}
+
+// generationMarkerPath is where the init container records the desired
+// generation it materialized into pgbouncer.ini, alongside the ini in the shared
+// config volume. It is per-pod (ephemeral with the volume): every pod's init
+// writes it fresh before the sidecar starts, so it never needs to survive a
+// reschedule.
+func generationMarkerPath(opts Options) string {
+	return filepath.Join(filepath.Dir(opts.PGBouncerINIPath), ".applied-generation")
+}
+
+// readInitialGeneration reads the generation the init container recorded so the
+// sidecar can seed its applied generation and skip a redundant startup RELOAD. A
+// missing or unparsable marker yields 0, which applies the first generation as
+// before (no optimization, still correct).
+func readInitialGeneration(opts Options) int64 {
+	content, err := os.ReadFile(generationMarkerPath(opts))
+	if err != nil {
+		return 0
+	}
+	gen, err := strconv.ParseInt(strings.TrimSpace(string(content)), 10, 64)
+	if err != nil || gen < 0 {
+		return 0
+	}
+	return gen
 }
 
 // runSidecar is the converge loop: watch desired state, apply through the
@@ -112,6 +145,10 @@ func runSidecar(ctx context.Context, opts Options, log logr.Logger) error {
 		Report:            reporter.Report,
 		Log:               log.WithName("apply"),
 		KillSweepInterval: opts.KillSweepInterval,
+		// Seeded from the init container's marker: skips a redundant startup
+		// RELOAD when the first desired still matches the generation init
+		// materialized (a generation compare, no ini diff).
+		InitialGeneration: readInitialGeneration(opts),
 	}
 	tracker := &ready.Tracker{Admin: adminClient, Log: log.WithName("ready")}
 

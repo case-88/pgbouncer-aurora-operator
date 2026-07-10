@@ -243,6 +243,70 @@ func run(t *testing.T, h *harness, feed func(chan<- contract.DesiredConfigMap)) 
 	}
 }
 
+func reloadCount(calls []string) int {
+	n := 0
+	for _, c := range calls {
+		if c == "reload" {
+			n++
+		}
+	}
+	return n
+}
+
+// A fresh pod: the init container already materialized the current generation
+// (recorded in the marker) and PgBouncer booted with it. Seeding the applied
+// generation with it makes the first matching desired a generation no-op, so no
+// redundant startup RELOAD is issued.
+func TestInitialGenerationSkipsStartupReload(t *testing.T) {
+	h := newHarness()
+	h.applier.InitialGeneration = 3
+
+	run(t, h, func(ch chan<- contract.DesiredConfigMap) {
+		ch <- desired(3, contract.ApplyModeReload, contract.KillPolicyNone)
+	})
+
+	if n := reloadCount(h.admin.callList()); n != 0 {
+		t.Fatalf("reloads = %d, want 0 (gen 3 already materialized by init); calls=%v", n, h.admin.callList())
+	}
+	if len(h.written) != 0 {
+		t.Fatalf("startup rewrote the config; written=%v", h.written)
+	}
+	if got := h.lastAck().AppliedGeneration; got != 3 {
+		t.Fatalf("AppliedGeneration = %d, want 3 (seeded from init)", got)
+	}
+}
+
+// Seeding must not swallow a genuine change: a desired past the seeded generation
+// (the config moved on between init and sidecar start) still applies.
+func TestInitialGenerationDoesNotBlockNewerGeneration(t *testing.T) {
+	h := newHarness()
+	h.applier.InitialGeneration = 3
+
+	run(t, h, func(ch chan<- contract.DesiredConfigMap) {
+		ch <- desired(4, contract.ApplyModeReload, contract.KillPolicyNone)
+	})
+
+	if n := reloadCount(h.admin.callList()); n != 1 {
+		t.Fatalf("reloads = %d, want 1 (gen 4 > seeded gen 3 must apply); calls=%v", n, h.admin.callList())
+	}
+	if got := h.lastAck().AppliedGeneration; got != 4 {
+		t.Fatalf("AppliedGeneration = %d, want 4", got)
+	}
+}
+
+// No marker (InitialGeneration 0): the first generation applies as before.
+func TestNoInitialGenerationAppliesFirstGeneration(t *testing.T) {
+	h := newHarness()
+
+	run(t, h, func(ch chan<- contract.DesiredConfigMap) {
+		ch <- desired(3, contract.ApplyModeReload, contract.KillPolicyNone)
+	})
+
+	if n := reloadCount(h.admin.callList()); n != 1 {
+		t.Fatalf("reloads = %d, want 1 (no marker, first generation applies); calls=%v", n, h.admin.callList())
+	}
+}
+
 func TestReloadModeSkipsPause(t *testing.T) {
 	h := newHarness()
 	run(t, h, func(ch chan<- contract.DesiredConfigMap) {

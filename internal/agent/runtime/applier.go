@@ -66,6 +66,16 @@ type Applier struct {
 	Report      func(contract.AgentAck)
 	Log         logr.Logger
 
+	// InitialGeneration is the desired generation the init container already
+	// materialized into pgbouncer.ini before PgBouncer booted. Seeding the
+	// applied generation with it makes the first desired snapshot a cheap
+	// generation no-op (desired <= applied) instead of a redundant startup
+	// RELOAD — no config diff, so a long ini costs nothing. A generation is a
+	// content version (the operator bumps it only when the payload changes), so
+	// desired == this means identical config. Zero when unknown (no init or an
+	// unreadable marker), which applies the first generation as before.
+	InitialGeneration int64
+
 	// KillSweepInterval is agent-local tuning, deliberately outside the
 	// desired contract: it shapes how the sweep runs, not what it means.
 	KillSweepInterval time.Duration
@@ -111,8 +121,18 @@ func (a *Applier) statsInterval() time.Duration {
 // applied one are acknowledged and skipped, which makes duplicate watch
 // events and operator retries naturally idempotent.
 func (a *Applier) Run(ctx context.Context, desired <-chan contract.DesiredConfigMap) {
-	var applied int64
+	applied := a.InitialGeneration
 	var lastSuccess *time.Time
+	if applied > 0 {
+		// The init container already materialized this generation and PgBouncer
+		// booted with it, so it counts as applied: the first matching desired is
+		// skipped by the desired<=applied gate below (a cheap generation compare,
+		// no ini diff) and no redundant startup RELOAD is issued.
+		t := a.clock()
+		lastSuccess = &t
+		a.Log.V(1).Info("seeded applied generation from init; skipping redundant startup reload",
+			"generation", applied)
+	}
 	var lastErr string
 	var lastSpec contract.DesiredConfig
 
