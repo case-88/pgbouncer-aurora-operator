@@ -184,6 +184,9 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 	agentUpgrade := agentUpgradeProjection.Plan
 	retiredReaders := agentUpgradeProjection.RetiredReaders
+	if len(agentUpgrade.Reasons) > 0 && agentUpgradeLogStateChanged(resource.Status.AgentUpgrade, agentUpgradeProjection.Status) {
+		log.V(1).Info("agent upgrade: "+strings.Join(agentUpgrade.Reasons, "; "), agentUpgradeLogFields(agentUpgradeProjection.Status)...)
+	}
 
 	missingInstances := obs.missing
 	shouldApply, applyReason, applyDetail, err := r.shouldApplyPlan(ctx, resource, plan, agentUpgrade, missingInstances, obs.discoveryRan, obs.monitorRan, now, retiredReaders)

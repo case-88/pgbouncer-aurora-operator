@@ -48,6 +48,9 @@ type AgentUpgradePlan struct {
 	WaitingForWindow     bool
 	Held                 bool
 	BlockedReason        string
+	// Reasons explains the selected action or hold for the reconcile pump's
+	// transition-only V(1) log; control itself never writes logs.
+	Reasons []string
 }
 
 // ImageFor returns the image selected for a deployment. The desired image is
@@ -83,11 +86,17 @@ func DecideAgentUpgrade(in AgentUpgradeInput) AgentUpgradePlan {
 		for _, state := range states {
 			plan.Images[state.Name] = imageForExisting(state, in.DesiredImage)
 		}
+		if agentImageChangePending(states, in.DesiredImage) {
+			plan.Reasons = append(plan.Reasons, "image change applies to new deployments only")
+		}
 		plan.Complete = true
 		return plan
 	case v1alpha1.AgentUpgradeRollout:
 		for _, state := range states {
 			plan.Images[state.Name] = in.DesiredImage
+		}
+		if agentImageChangePending(states, in.DesiredImage) {
+			plan.Reasons = append(plan.Reasons, "rolling all active deployments")
 		}
 		plan.Complete = true
 		return plan
@@ -102,6 +111,7 @@ func DecideAgentUpgrade(in AgentUpgradeInput) AgentUpgradePlan {
 			plan.InProgressDeployment = state.Name
 			plan.PendingDeployments = pendingAgentDeployments(states[index:], in.DesiredImage)
 			plan.BlockedReason = "deployment has not been created"
+			plan.Reasons = append(plan.Reasons, "waiting for deployment creation: "+state.Name)
 			return plan
 		}
 		if state.CurrentImage != in.DesiredImage {
@@ -109,22 +119,26 @@ func DecideAgentUpgrade(in AgentUpgradeInput) AgentUpgradePlan {
 			if in.Hold {
 				plan.Held = true
 				plan.BlockedReason = in.HoldReason
+				plan.Reasons = append(plan.Reasons, "rollout held: "+in.HoldReason)
 				return plan
 			}
 			if !in.WindowOpen {
 				plan.WaitingForWindow = true
 				plan.BlockedReason = "maintenance window is closed"
+				plan.Reasons = append(plan.Reasons, "waiting for maintenance window")
 				return plan
 			}
 			plan.SelectedDeployment = state.Name
 			plan.InProgressDeployment = state.Name
 			plan.Images[state.Name] = in.DesiredImage
+			plan.Reasons = append(plan.Reasons, "selected deployment: "+state.Name)
 			return plan
 		}
 		if !state.Healthy || !state.Converged || !state.ContractCompatible {
 			plan.InProgressDeployment = state.Name
 			plan.PendingDeployments = pendingAgentDeployments(states[index+1:], in.DesiredImage)
 			plan.BlockedReason = agentUpgradeBlockedReason(state)
+			plan.Reasons = append(plan.Reasons, "waiting for "+state.Name+": "+plan.BlockedReason)
 			return plan
 		}
 		plan.CompletedDeployments = append(plan.CompletedDeployments, state.Name)
@@ -134,18 +148,31 @@ func DecideAgentUpgrade(in AgentUpgradeInput) AgentUpgradePlan {
 		if in.Hold {
 			plan.Held = true
 			plan.BlockedReason = in.HoldReason
+			plan.Reasons = append(plan.Reasons, "retired reader cleanup held: "+in.HoldReason)
 			return plan
 		}
 		if in.CleanupDeployment != "" && containsDeployment(plan.ObsoleteDeployments, in.CleanupDeployment) {
 			plan.CleanupDeployment = in.CleanupDeployment
 			plan.BlockedReason = "retired reader cleanup is due"
+			plan.Reasons = append(plan.Reasons, "retired reader cleanup selected: "+in.CleanupDeployment)
 			return plan
 		}
 		plan.BlockedReason = "waiting for retired reader retention"
+		plan.Reasons = append(plan.Reasons, plan.BlockedReason)
 		return plan
 	}
 	plan.Complete = true
+	plan.Reasons = append(plan.Reasons, "rollout complete")
 	return plan
+}
+
+func agentImageChangePending(states []AgentDeploymentState, desiredImage string) bool {
+	for _, state := range states {
+		if state.Exists && state.CurrentImage != desiredImage {
+			return true
+		}
+	}
+	return false
 }
 
 func effectiveAgentUpgradePolicy(policy v1alpha1.AgentUpgradePolicy) v1alpha1.AgentUpgradePolicy {

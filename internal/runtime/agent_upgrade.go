@@ -168,6 +168,9 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 		ObsoleteDeployments: retiredReaders.ObsoleteDeployments,
 		CleanupDeployment:   retiredReaders.CleanupDeployment,
 	})
+	if window.Err != nil {
+		upgradePlan.Reasons = []string{"invalid maintenance window: " + window.Err.Error()}
+	}
 	status := agentUpgradeStatus(upgradePlan, r.Writer.EffectiveAgentImage(resource), window)
 	return agentUpgradeProjection{
 		Plan:           upgradePlan,
@@ -322,6 +325,37 @@ func agentUpgradeStatus(plan control.AgentUpgradePlan, targetImage string, windo
 		}
 	}
 	return status
+}
+
+func agentUpgradeLogStateChanged(previous, current v1alpha1.AgentUpgradeStatus) bool {
+	return previous.Policy != current.Policy ||
+		previous.TargetImage != current.TargetImage ||
+		previous.Phase != current.Phase ||
+		previous.CurrentDeployment != current.CurrentDeployment ||
+		previous.WindowOpen != current.WindowOpen ||
+		previous.Message != current.Message ||
+		domain.HashObject(previous.PendingDeployments) != domain.HashObject(current.PendingDeployments) ||
+		domain.HashObject(previous.CompletedDeployments) != domain.HashObject(current.CompletedDeployments) ||
+		domain.HashObject(previous.RetainedDeployments) != domain.HashObject(current.RetainedDeployments) ||
+		domain.HashObject(previous.ObsoleteDeployments) != domain.HashObject(current.ObsoleteDeployments)
+}
+
+func agentUpgradeLogFields(status v1alpha1.AgentUpgradeStatus) []any {
+	fields := []any{
+		"policy", string(status.Policy),
+		"targetImage", status.TargetImage,
+		"phase", status.Phase,
+		"deployment", status.CurrentDeployment,
+		"pending", formatMemberList(status.PendingDeployments),
+		"completed", formatMemberList(status.CompletedDeployments),
+		"retained", formatMemberList(status.RetainedDeployments),
+		"obsolete", formatMemberList(status.ObsoleteDeployments),
+		"windowOpen", status.WindowOpen,
+	}
+	if status.NextWindowTime != nil {
+		fields = append(fields, "nextWindow", status.NextWindowTime.UTC().Format(time.RFC3339))
+	}
+	return fields
 }
 
 func agentUpgradeRequeueAfter(plan control.AgentUpgradePlan, window agentUpgradeWindowState, now time.Time) time.Duration {

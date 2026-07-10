@@ -143,3 +143,38 @@ func TestPlanAgentUpgradePreservesRetirementWithoutWriterPath(t *testing.T) {
 		t.Fatalf("retirement status was cleared without writer path: %#v", projection.RetiredReaders)
 	}
 }
+
+func TestAgentUpgradeLogStateChanged(t *testing.T) {
+	now := metav1.Now()
+	base := v1alpha1.AgentUpgradeStatus{
+		Policy:             v1alpha1.AgentUpgradeSmart,
+		TargetImage:        "agent:new",
+		Phase:              agentUpgradePhaseWaitingForAgent,
+		CurrentDeployment:  "sample-reader-db-a",
+		PendingDeployments: []string{"sample-writer"},
+		NextWindowTime:     &now,
+		Message:            "previous deployment has not acknowledged the desired generation",
+	}
+	if agentUpgradeLogStateChanged(base, base) {
+		t.Fatal("identical status must not log again")
+	}
+
+	nextWindow := metav1.NewTime(now.Add(time.Hour))
+	withNextWindow := base
+	withNextWindow.NextWindowTime = &nextWindow
+	if agentUpgradeLogStateChanged(base, withNextWindow) {
+		t.Fatal("next window refresh alone must not log again")
+	}
+
+	next := base
+	next.Phase = agentUpgradePhaseUpgrading
+	if !agentUpgradeLogStateChanged(base, next) {
+		t.Fatal("phase transition must log")
+	}
+
+	next = base
+	next.ObsoleteDeployments = []string{"sample-reader-db-writer"}
+	if !agentUpgradeLogStateChanged(base, next) {
+		t.Fatal("obsolete lifecycle transition must log")
+	}
+}

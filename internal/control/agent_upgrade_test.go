@@ -20,6 +20,9 @@ func TestDecideAgentUpgradeSmartOrdersReadersBeforeWriter(t *testing.T) {
 	if plan.SelectedDeployment != "sample-reader-db-a" {
 		t.Fatalf("selected deployment = %q, want first sorted reader", plan.SelectedDeployment)
 	}
+	if !reflect.DeepEqual(plan.Reasons, []string{"selected deployment: sample-reader-db-a"}) {
+		t.Fatalf("selection reasons = %#v", plan.Reasons)
+	}
 	if got := plan.Images["sample-reader-db-a"]; got != "agent:new" {
 		t.Fatalf("selected image = %q, want agent:new", got)
 	}
@@ -103,6 +106,9 @@ func TestDecideAgentUpgradeSmartHonorsWindow(t *testing.T) {
 	if plan.SelectedDeployment != "" || !plan.WaitingForWindow {
 		t.Fatalf("closed-window plan = %#v", plan)
 	}
+	if !reflect.DeepEqual(plan.Reasons, []string{"waiting for maintenance window"}) {
+		t.Fatalf("window reasons = %#v", plan.Reasons)
+	}
 	if got := plan.Images["sample-reader-db-a"]; got != "agent:old" {
 		t.Fatalf("reader image = %q, want agent:old", got)
 	}
@@ -153,12 +159,18 @@ func TestDecideAgentUpgradeSmartWaitsForObsoleteReaderCleanup(t *testing.T) {
 	if plan.CleanupDeployment != "sample-reader-db-old" || plan.Complete {
 		t.Fatalf("due cleanup selection = %#v", plan)
 	}
+	if !reflect.DeepEqual(plan.Reasons, []string{"retired reader cleanup selected: sample-reader-db-old"}) {
+		t.Fatalf("cleanup reasons = %#v", plan.Reasons)
+	}
 
 	input.ObsoleteDeployments = nil
 	input.CleanupDeployment = ""
 	plan = DecideAgentUpgrade(input)
 	if !plan.Complete {
 		t.Fatalf("rollout must complete after obsolete cleanup: %#v", plan)
+	}
+	if !reflect.DeepEqual(plan.Reasons, []string{"rollout complete"}) {
+		t.Fatalf("completion reasons = %#v", plan.Reasons)
 	}
 }
 
