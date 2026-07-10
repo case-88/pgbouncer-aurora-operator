@@ -1,8 +1,11 @@
 package runtime
 
 import (
+	"context"
 	"testing"
 	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
@@ -104,5 +107,39 @@ func TestPlannedWriterHealthyDoesNotRequirePerInstanceWriterPods(t *testing.T) {
 
 	if !plannedWriterHealthy(plan) {
 		t.Fatalf("writer health must use backend health; its Deployment readiness is observed separately")
+	}
+}
+
+func TestAgentUpgradeStatusWaitsForRetiredReaderCleanup(t *testing.T) {
+	plan := control.AgentUpgradePlan{
+		Policy:              v1alpha1.AgentUpgradeSmart,
+		ObsoleteDeployments: []string{"sample-reader-db-writer"},
+	}
+	status := agentUpgradeStatus(plan, "agent:new", agentUpgradeWindowState{Open: true})
+	if status.Phase != agentUpgradePhaseWaitingForRetiredReader || status.CurrentDeployment != "" {
+		t.Fatalf("retention status = %#v", status)
+	}
+
+	plan.CleanupDeployment = "sample-reader-db-writer"
+	status = agentUpgradeStatus(plan, "agent:new", agentUpgradeWindowState{Open: true})
+	if status.Phase != agentUpgradePhaseCleaningRetiredReader || status.CurrentDeployment != "sample-reader-db-writer" {
+		t.Fatalf("cleanup status = %#v", status)
+	}
+}
+
+func TestPlanAgentUpgradePreservesRetirementWithoutWriterPath(t *testing.T) {
+	now := metav1.Now()
+	resource := sampleResource()
+	resource.Status.RetiredReaderResources = []v1alpha1.RetiredReaderStatus{{
+		InstanceName: "db-writer",
+		RetiredAt:    &now,
+	}}
+
+	projection, err := (&PgBouncerAuroraReconciler{}).planAgentUpgrade(context.Background(), resource, control.Output{}, nil, now)
+	if err != nil {
+		t.Fatalf("plan agent upgrade: %v", err)
+	}
+	if len(projection.RetiredReaders.Statuses) != 1 || projection.RetiredReaders.Statuses[0].InstanceName != "db-writer" {
+		t.Fatalf("retirement status was cleared without writer path: %#v", projection.RetiredReaders)
 	}
 }

@@ -20,16 +20,25 @@ import (
 )
 
 const (
-	agentUpgradePhaseNone             = "None"
-	agentUpgradePhaseRollout          = "Rollout"
-	agentUpgradePhasePending          = "Pending"
-	agentUpgradePhaseUpgrading        = "Upgrading"
-	agentUpgradePhaseWaitingForAgent  = "WaitingForConvergence"
-	agentUpgradePhaseWaitingForWindow = "WaitingForWindow"
-	agentUpgradePhaseWaitingForSafety = "WaitingForTopology"
-	agentUpgradePhaseComplete         = "Complete"
-	agentUpgradePhaseInvalidWindow    = "InvalidWindow"
+	agentUpgradePhaseNone                    = "None"
+	agentUpgradePhaseRollout                 = "Rollout"
+	agentUpgradePhasePending                 = "Pending"
+	agentUpgradePhaseUpgrading               = "Upgrading"
+	agentUpgradePhaseWaitingForAgent         = "WaitingForConvergence"
+	agentUpgradePhaseWaitingForWindow        = "WaitingForWindow"
+	agentUpgradePhaseWaitingForSafety        = "WaitingForTopology"
+	agentUpgradePhaseWaitingForRetiredReader = "WaitingForRetiredReader"
+	agentUpgradePhaseCleaningRetiredReader   = "CleaningRetiredReader"
+	agentUpgradePhaseComplete                = "Complete"
+	agentUpgradePhaseInvalidWindow           = "InvalidWindow"
 )
+
+type agentUpgradeProjection struct {
+	Plan           control.AgentUpgradePlan
+	Status         v1alpha1.AgentUpgradeStatus
+	RetiredReaders control.RetiredReaderPlan
+	RequeueAfter   time.Duration
+}
 
 type agentUpgradeWindowState struct {
 	Configured bool
@@ -78,9 +87,11 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 	plan control.Output,
 	fwCtx *writerContext,
 	now metav1.Time,
-) (control.AgentUpgradePlan, v1alpha1.AgentUpgradeStatus, time.Duration, error) {
+) (agentUpgradeProjection, error) {
 	if !r.writerEnabled() || fwCtx == nil {
-		return control.AgentUpgradePlan{}, v1alpha1.AgentUpgradeStatus{}, 0, nil
+		return agentUpgradeProjection{RetiredReaders: control.RetiredReaderPlan{
+			Statuses: resource.Status.RetiredReaderResources,
+		}}, nil
 	}
 
 	window := evaluateAgentUpgradeWindow(resource.Spec.Agent.UpgradePolicy, resource.Spec.Agent.UpgradeWindow, now.Time)
@@ -89,7 +100,7 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 		render.LabelManagedBy: render.ManagedByValue,
 		render.LabelCluster:   render.ClusterLabelValue(resource.Name),
 	}); err != nil {
-		return control.AgentUpgradePlan{}, v1alpha1.AgentUpgradeStatus{}, 0, err
+		return agentUpgradeProjection{}, err
 	}
 	byName := make(map[string]*appsv1.Deployment, len(deployments.Items))
 	for i := range deployments.Items {
@@ -105,7 +116,7 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 		name := render.InstanceResourceName(resource.Name, instance.Name)
 		published, err := r.Writer.PublishedFor(ctx, resource, name)
 		if err != nil {
-			return control.AgentUpgradePlan{}, v1alpha1.AgentUpgradeStatus{}, 0, err
+			return agentUpgradeProjection{}, err
 		}
 		acks := observe.ForInstance(fwCtx.acks, instance.Name)
 		states = append(states, observedAgentDeployment(
@@ -121,7 +132,7 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 
 	writerName := render.WriterName(resource)
 	writerAcks := observe.ForInstance(fwCtx.acks, render.WriterInstanceName)
-	states = append(states, observedAgentDeployment(
+	writerState := observedAgentDeployment(
 		writerName,
 		render.WriterInstanceName,
 		true,
@@ -129,18 +140,94 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 		plannedWriterHealthy(plan),
 		writerAcks,
 		fwCtx.published.Generation,
-	))
+	)
+	states = append(states, writerState)
+
+	retiredReaders := control.RetiredReaderPlan{Statuses: resource.Status.RetiredReaderResources}
+	if !plan.Frozen {
+		retiredReaders = control.DecideRetiredReaders(control.RetiredReaderInput{
+			ActiveReaderInstances:   plannedReaderInstances(plan),
+			RetainedReaderInstances: missingReaderInstances(resource.Status.MissingInstances),
+			WriterInstance:          plannedWriterInstance(plan),
+			Workloads:               observedReaderWorkloads(resource, deployments),
+			Previous:                resource.Status.RetiredReaderResources,
+			Retention:               domain.RemovedInstanceRetention(resource),
+			WriterReady:             agentDeploymentReady(writerState),
+			Now:                     now,
+		})
+	}
 
 	upgradePlan := control.DecideAgentUpgrade(control.AgentUpgradeInput{
-		Policy:       resource.Spec.Agent.UpgradePolicy,
-		DesiredImage: r.Writer.EffectiveAgentImage(resource),
-		WindowOpen:   window.Open && window.Err == nil,
-		Hold:         plan.Frozen,
-		HoldReason:   "topology plan is frozen",
-		Deployments:  states,
+		Policy:              resource.Spec.Agent.UpgradePolicy,
+		DesiredImage:        r.Writer.EffectiveAgentImage(resource),
+		WindowOpen:          window.Open && window.Err == nil,
+		Hold:                plan.Frozen,
+		HoldReason:          "topology plan is frozen",
+		Deployments:         states,
+		RetainedDeployments: retiredReaders.RetainedDeployments,
+		ObsoleteDeployments: retiredReaders.ObsoleteDeployments,
+		CleanupDeployment:   retiredReaders.CleanupDeployment,
 	})
 	status := agentUpgradeStatus(upgradePlan, r.Writer.EffectiveAgentImage(resource), window)
-	return upgradePlan, status, agentUpgradeRequeueAfter(upgradePlan, window, now.Time), nil
+	return agentUpgradeProjection{
+		Plan:           upgradePlan,
+		Status:         status,
+		RetiredReaders: retiredReaders,
+		RequeueAfter:   agentUpgradeRequeueAfter(upgradePlan, window, now.Time),
+	}, nil
+}
+
+func plannedReaderInstances(plan control.Output) []string {
+	out := make([]string, 0, len(plan.Instances))
+	for _, instance := range activePlanInstances(plan.Instances) {
+		if instance.Role == v1alpha1.RoleReader {
+			out = append(out, instance.Name)
+		}
+	}
+	return out
+}
+
+func missingReaderInstances(missing []v1alpha1.MissingInstanceStatus) []string {
+	out := make([]string, 0, len(missing))
+	for _, instance := range missing {
+		if instance.Role == v1alpha1.RoleReader {
+			out = append(out, instance.InstanceName)
+		}
+	}
+	return out
+}
+
+func plannedWriterInstance(plan control.Output) string {
+	for _, instance := range activePlanInstances(plan.Instances) {
+		if instance.Role == v1alpha1.RoleWriter {
+			return instance.Name
+		}
+	}
+	return ""
+}
+
+func observedReaderWorkloads(resource *v1alpha1.PgBouncerAurora, deployments *appsv1.DeploymentList) []control.ReaderWorkloadObservation {
+	out := make([]control.ReaderWorkloadObservation, 0, len(deployments.Items))
+	for i := range deployments.Items {
+		deployment := &deployments.Items[i]
+		instanceName := deployment.Labels[render.LabelInstance]
+		if instanceName == "" || render.IsWriterInstance(instanceName) {
+			continue
+		}
+		if deployment.Name != render.InstanceResourceName(resource.Name, instanceName) {
+			continue
+		}
+		out = append(out, control.ReaderWorkloadObservation{
+			Name:         deployment.Name,
+			InstanceName: instanceName,
+			TrafficNone:  deployment.Spec.Template.Labels[render.LabelTraffic] == render.TrafficNoneValue,
+		})
+	}
+	return out
+}
+
+func agentDeploymentReady(state control.AgentDeploymentState) bool {
+	return state.Exists && state.Healthy && state.Converged && state.ContractCompatible
 }
 
 func observedAgentDeployment(
@@ -194,6 +281,8 @@ func agentUpgradeStatus(plan control.AgentUpgradePlan, targetImage string, windo
 		CurrentDeployment:    plan.InProgressDeployment,
 		PendingDeployments:   domain.CloneStrings(plan.PendingDeployments),
 		CompletedDeployments: domain.CloneStrings(plan.CompletedDeployments),
+		RetainedDeployments:  domain.CloneStrings(plan.RetainedDeployments),
+		ObsoleteDeployments:  domain.CloneStrings(plan.ObsoleteDeployments),
 		WindowOpen:           plan.Policy == v1alpha1.AgentUpgradeSmart && window.Open && window.Err == nil,
 		Message:              plan.BlockedReason,
 	}
@@ -215,6 +304,11 @@ func agentUpgradeStatus(plan control.AgentUpgradePlan, targetImage string, windo
 		switch {
 		case plan.Complete:
 			status.Phase = agentUpgradePhaseComplete
+		case plan.CleanupDeployment != "":
+			status.Phase = agentUpgradePhaseCleaningRetiredReader
+			status.CurrentDeployment = plan.CleanupDeployment
+		case len(plan.ObsoleteDeployments) > 0:
+			status.Phase = agentUpgradePhaseWaitingForRetiredReader
 		case plan.WaitingForWindow:
 			status.Phase = agentUpgradePhaseWaitingForWindow
 		case plan.Held:

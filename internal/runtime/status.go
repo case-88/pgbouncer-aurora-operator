@@ -36,7 +36,12 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 	monitorRan bool,
 	monitorErr string,
 	now metav1.Time,
+	retiredReaders ...[]v1alpha1.RetiredReaderStatus,
 ) error {
+	retiredReaderStatuses := []v1alpha1.RetiredReaderStatus(nil)
+	if len(retiredReaders) > 0 {
+		retiredReaderStatuses = retiredReaders[0]
+	}
 	key := types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}
 	var healthDiff healthLogDiff
 	var fallbackMessage string
@@ -74,6 +79,7 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 		if discovery.Trusted && !discoveryRan && domain.HashObject(fresh.Status.MissingInstances) != domain.HashObject(missingInstances) {
 			fresh.Status.MissingInstances = missingInstances
 		}
+		fresh.Status.RetiredReaderResources = retiredReaderStatuses
 		fresh.Status.FailoverWindow = control.FailoverWindowStatus(fresh.Status.FailoverWindow, resource, discovery, plan, now)
 		// The blue/green window is maintained on the working copy by the
 		// writer pass; project it as-is (open, extended, or cleared).

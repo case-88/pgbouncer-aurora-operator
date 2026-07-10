@@ -178,13 +178,15 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			"frozen", plan.Frozen,
 		)
 	}
-	agentUpgrade, agentUpgradeStatus, agentUpgradeRequeue, err := r.planAgentUpgrade(ctx, resource, plan, fwCtx, now)
+	agentUpgradeProjection, err := r.planAgentUpgrade(ctx, resource, plan, fwCtx, now)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	agentUpgrade := agentUpgradeProjection.Plan
+	retiredReaders := agentUpgradeProjection.RetiredReaders
 
 	missingInstances := obs.missing
-	shouldApply, applyReason, applyDetail, err := r.shouldApplyPlan(ctx, resource, plan, agentUpgrade, missingInstances, obs.discoveryRan, obs.monitorRan, now)
+	shouldApply, applyReason, applyDetail, err := r.shouldApplyPlan(ctx, resource, plan, agentUpgrade, missingInstances, obs.discoveryRan, obs.monitorRan, now, retiredReaders)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -208,7 +210,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		)
 	}
 	if shouldApply {
-		missingInstances, err = r.applyPlan(ctx, resource, plan, obs, fwCtx, agentUpgrade, topologyEventReport(resource, plan), applyReason, applyDetail, now, log)
+		missingInstances, err = r.applyPlan(ctx, resource, plan, obs, fwCtx, agentUpgrade, topologyEventReport(resource, plan), applyReason, applyDetail, now, log, retiredReaders)
 		if err != nil {
 			if IsNotClaimOwner(err) {
 				return ctrl.Result{}, nil
@@ -240,7 +242,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 		return ctrl.Result{}, err
 	}
-	if err := r.updateStatus(ctx, resource, obs.discovery, plan, agentUpgradeStatus, missingInstances, obs.discoveryRan, obs.discoveryFailed, obs.monitorRan, obs.monitorErr, now); err != nil {
+	if err := r.updateStatus(ctx, resource, obs.discovery, plan, agentUpgradeProjection.Status, missingInstances, obs.discoveryRan, obs.discoveryFailed, obs.monitorRan, obs.monitorErr, now, retiredReaders.Statuses); err != nil {
 		log.Error(err, "status update failed")
 		return ctrl.Result{}, err
 	}
@@ -255,7 +257,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		// scheduler stalls entirely.
 		result = ctrl.Result{RequeueAfter: scheduledModeSafetyRequeue(resource)}
 	}
-	result.RequeueAfter = soonerRequeueAfter(result.RequeueAfter, agentUpgradeRequeue)
+	result.RequeueAfter = soonerRequeueAfter(result.RequeueAfter, agentUpgradeProjection.RequeueAfter)
 	log.V(1).Info("reconcile completed", "requeueAfter", result.RequeueAfter.String(), "duration", logging.FormatSeconds(time.Since(started)))
 	return result, nil
 }

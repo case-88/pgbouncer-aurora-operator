@@ -188,12 +188,16 @@ func isLegacyRoleService(resource *v1alpha1.PgBouncerAurora, service *corev1.Ser
 //  3. patch live Pod labels so Service membership converges immediately,
 //  4. reconcile Deployment templates to make the change durable,
 //  5. stage missing previous writers and detach retained instances,
-//  6. clean up removed instance resources,
+//  6. clean up removed and retired reader resources,
 //  7. apply role Services last.
 //
 // It returns the missing-instance set, updated if cleanup removed entries.
-func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, obs observation, fwCtx *writerContext, agentUpgrade control.AgentUpgradePlan, eventReport topologyEventLog, applyReason string, applyDetail string, now metav1.Time, log logr.Logger) ([]v1alpha1.MissingInstanceStatus, error) {
+func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, obs observation, fwCtx *writerContext, agentUpgrade control.AgentUpgradePlan, eventReport topologyEventLog, applyReason string, applyDetail string, now metav1.Time, log logr.Logger, retiredReaders ...control.RetiredReaderPlan) ([]v1alpha1.MissingInstanceStatus, error) {
 	missingInstances := obs.missing
+	retiredReaderPlan := control.RetiredReaderPlan{}
+	if len(retiredReaders) > 0 {
+		retiredReaderPlan = retiredReaders[0]
+	}
 	// Re-verify ownership right before mutating: the claim may have moved to
 	// another operator since the pass began, and only the owner may write.
 	if err := r.ensureClaimOwner(ctx, resource, metav1.Now(), log); err != nil {
@@ -243,6 +247,10 @@ func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1a
 		return missingInstances, err
 	}
 	missingInstances = updatedMissing
+	if err := r.cleanupRetiredReaderResources(ctx, resource, retiredReaderPlan); err != nil {
+		log.Error(err, "cleanup retired reader resources failed")
+		return missingInstances, err
+	}
 	if err := r.ensureClaimOwnerMidApply(ctx, resource, applyStarted, log); err != nil {
 		return missingInstances, err
 	}

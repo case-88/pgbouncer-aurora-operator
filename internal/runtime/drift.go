@@ -37,6 +37,12 @@ const (
 	// applyReasonRemovedInstanceRetentionExpired: a removed instance's retention
 	// window elapsed, so its retained resources are due for cleanup.
 	applyReasonRemovedInstanceRetentionExpired = "retained-instance-cleanup"
+	// applyReasonRetiredReaderDetected: a demoted per-instance reader now
+	// belongs to the fixed writer and has entered its independent retention.
+	applyReasonRetiredReaderDetected = "retired-reader-detected"
+	// applyReasonRetiredReaderRetentionExpired: a retired reader's retention
+	// elapsed after the fixed writer returned to a healthy, acknowledged state.
+	applyReasonRetiredReaderRetentionExpired = "retired-reader-cleanup"
 	// applyReasonConfigMapUpdated: a managed ConfigMap no longer matches the
 	// desired PgBouncer configuration render.
 	applyReasonConfigMapUpdated = "config-updated"
@@ -73,7 +79,11 @@ const (
 // discovery/monitor actually ran this tick); then retention-expiry cleanup; and
 // finally the expensive live-object drift scan. The first match wins so we do
 // no more API reads than needed to justify (or skip) an apply.
-func (r *PgBouncerAuroraReconciler) shouldApplyPlan(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, agentUpgrade control.AgentUpgradePlan, missingInstances []v1alpha1.MissingInstanceStatus, discoveryRan bool, monitorRan bool, now metav1.Time) (bool, string, string, error) {
+func (r *PgBouncerAuroraReconciler) shouldApplyPlan(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, agentUpgrade control.AgentUpgradePlan, missingInstances []v1alpha1.MissingInstanceStatus, discoveryRan bool, monitorRan bool, now metav1.Time, retiredReaders ...control.RetiredReaderPlan) (bool, string, string, error) {
+	retiredReaderPlan := control.RetiredReaderPlan{}
+	if len(retiredReaders) > 0 {
+		retiredReaderPlan = retiredReaders[0]
+	}
 	// A frozen plan is a deliberate safety hold: keep last known routing, apply nothing.
 	if plan.Frozen {
 		return false, applyReasonFrozen, "", nil
@@ -93,6 +103,12 @@ func (r *PgBouncerAuroraReconciler) shouldApplyPlan(ctx context.Context, resourc
 	// if nothing else changed this tick.
 	if control.InstanceLifecycleStateFor(resource, plan, missingInstances, now).DeletionDueAny() {
 		return true, applyReasonRemovedInstanceRetentionExpired, "", nil
+	}
+	if retiredReaderPlan.NewRetirements {
+		return true, applyReasonRetiredReaderDetected, "", nil
+	}
+	if retiredReaderPlan.CleanupDue() {
+		return true, applyReasonRetiredReaderRetentionExpired, "", nil
 	}
 	// Nothing in the plan changed; fall back to scanning live objects for drift
 	// (missing resources, template/label divergence) that needs re-converging.

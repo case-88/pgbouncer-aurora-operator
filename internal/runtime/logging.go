@@ -188,6 +188,10 @@ func applyLogMessage(cause string) string {
 		return "routing state applied"
 	case cause == applyReasonRemovedInstanceRetentionExpired:
 		return "retained instance cleaned up"
+	case cause == applyReasonRetiredReaderDetected:
+		return "retired reader marked for cleanup"
+	case cause == applyReasonRetiredReaderRetentionExpired:
+		return "retired reader cleaned up"
 	case cause == applyReasonConfigMapUpdated:
 		return "config updated"
 	case cause == applyReasonDeploymentTemplateUpdated:

@@ -63,3 +63,14 @@ func (r *PgBouncerAuroraReconciler) deleteInstanceResources(ctx context.Context,
 	}
 	return nil
 }
+
+func (r *PgBouncerAuroraReconciler) cleanupRetiredReaderResources(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.RetiredReaderPlan) error {
+	if !plan.CleanupDue() {
+		return nil
+	}
+	if err := r.deleteInstanceResources(ctx, resource, plan.CleanupInstance); err != nil {
+		return err
+	}
+	ctrl.LoggerFrom(ctx).Info("retired reader resources deleted: " + plan.CleanupInstance + " (retention expired)")
+	return nil
+}

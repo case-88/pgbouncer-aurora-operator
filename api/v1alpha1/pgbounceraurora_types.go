@@ -271,6 +271,7 @@ type PgBouncerAuroraStatus struct {
 	AgentUpgrade                 AgentUpgradeStatus      `json:"agentUpgrade,omitempty"`
 	ServiceSummary               ServiceSummaryStatus    `json:"serviceSummary,omitempty"`
 	MissingInstances             []MissingInstanceStatus `json:"missingInstances,omitempty"`
+	RetiredReaderResources       []RetiredReaderStatus   `json:"retiredReaderResources,omitempty"`
 	Instances                    []InstanceStatus        `json:"instances,omitempty"`
 	Conditions                   []metav1.Condition      `json:"conditions,omitempty"`
 }
@@ -284,9 +285,19 @@ type AgentUpgradeStatus struct {
 	CurrentDeployment    string             `json:"currentDeployment,omitempty"`
 	PendingDeployments   []string           `json:"pendingDeployments,omitempty"`
 	CompletedDeployments []string           `json:"completedDeployments,omitempty"`
+	RetainedDeployments  []string           `json:"retainedDeployments,omitempty"`
+	ObsoleteDeployments  []string           `json:"obsoleteDeployments,omitempty"`
 	WindowOpen           bool               `json:"windowOpen,omitempty"`
 	NextWindowTime       *metav1.Time       `json:"nextWindowTime,omitempty"`
 	Message              string             `json:"message,omitempty"`
+}
+
+// RetiredReaderStatus records a per-instance reader workload that belongs to
+// an Aurora instance now serving the fixed writer role. It is retained out of
+// Service traffic until the configured cleanup window expires.
+type RetiredReaderStatus struct {
+	InstanceName string       `json:"instanceName,omitempty"`
+	RetiredAt    *metav1.Time `json:"retiredAt,omitempty"`
 }
 
 type OperatorClaimStatus struct {
@@ -564,6 +575,7 @@ func deepCopyStatus(in PgBouncerAuroraStatus) PgBouncerAuroraStatus {
 	out.BlueGreenWindow = cloneBlueGreenWindowStatus(in.BlueGreenWindow)
 	out.AgentUpgrade = cloneAgentUpgradeStatus(in.AgentUpgrade)
 	out.MissingInstances = cloneMissingInstanceStatuses(in.MissingInstances)
+	out.RetiredReaderResources = cloneRetiredReaderStatuses(in.RetiredReaderResources)
 	out.Instances = cloneInstanceStatuses(in.Instances)
 	out.Conditions = cloneConditions(in.Conditions)
 	return out
@@ -573,8 +585,24 @@ func cloneAgentUpgradeStatus(in AgentUpgradeStatus) AgentUpgradeStatus {
 	out := in
 	out.PendingDeployments = cloneStringSlice(in.PendingDeployments)
 	out.CompletedDeployments = cloneStringSlice(in.CompletedDeployments)
+	out.RetainedDeployments = cloneStringSlice(in.RetainedDeployments)
+	out.ObsoleteDeployments = cloneStringSlice(in.ObsoleteDeployments)
 	if in.NextWindowTime != nil {
 		out.NextWindowTime = in.NextWindowTime.DeepCopy()
+	}
+	return out
+}
+
+func cloneRetiredReaderStatuses(in []RetiredReaderStatus) []RetiredReaderStatus {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]RetiredReaderStatus, len(in))
+	for i := range in {
+		out[i] = in[i]
+		if in[i].RetiredAt != nil {
+			out[i].RetiredAt = in[i].RetiredAt.DeepCopy()
+		}
 	}
 	return out
 }

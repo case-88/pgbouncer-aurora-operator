@@ -21,12 +21,15 @@ type AgentDeploymentState struct {
 
 // AgentUpgradeInput contains only observed values and injected scheduling gates.
 type AgentUpgradeInput struct {
-	Policy       v1alpha1.AgentUpgradePolicy
-	DesiredImage string
-	WindowOpen   bool
-	Hold         bool
-	HoldReason   string
-	Deployments  []AgentDeploymentState
+	Policy              v1alpha1.AgentUpgradePolicy
+	DesiredImage        string
+	WindowOpen          bool
+	Hold                bool
+	HoldReason          string
+	Deployments         []AgentDeploymentState
+	RetainedDeployments []string
+	ObsoleteDeployments []string
+	CleanupDeployment   string
 }
 
 // AgentUpgradePlan fixes the image each deployment may receive in this pass.
@@ -38,6 +41,9 @@ type AgentUpgradePlan struct {
 	InProgressDeployment string
 	PendingDeployments   []string
 	CompletedDeployments []string
+	RetainedDeployments  []string
+	ObsoleteDeployments  []string
+	CleanupDeployment    string
 	Complete             bool
 	WaitingForWindow     bool
 	Held                 bool
@@ -67,8 +73,10 @@ func DecideAgentUpgrade(in AgentUpgradeInput) AgentUpgradePlan {
 	})
 
 	plan := AgentUpgradePlan{
-		Policy: effectiveAgentUpgradePolicy(in.Policy),
-		Images: make(map[string]string, len(states)),
+		Policy:              effectiveAgentUpgradePolicy(in.Policy),
+		Images:              make(map[string]string, len(states)),
+		RetainedDeployments: sortedDeploymentNames(in.RetainedDeployments),
+		ObsoleteDeployments: sortedDeploymentNames(in.ObsoleteDeployments),
 	}
 	switch plan.Policy {
 	case v1alpha1.AgentUpgradeNone:
@@ -91,7 +99,10 @@ func DecideAgentUpgrade(in AgentUpgradeInput) AgentUpgradePlan {
 
 	for index, state := range states {
 		if !state.Exists {
-			continue
+			plan.InProgressDeployment = state.Name
+			plan.PendingDeployments = pendingAgentDeployments(states[index:], in.DesiredImage)
+			plan.BlockedReason = "deployment has not been created"
+			return plan
 		}
 		if state.CurrentImage != in.DesiredImage {
 			plan.PendingDeployments = pendingAgentDeployments(states[index:], in.DesiredImage)
@@ -119,6 +130,20 @@ func DecideAgentUpgrade(in AgentUpgradeInput) AgentUpgradePlan {
 		plan.CompletedDeployments = append(plan.CompletedDeployments, state.Name)
 	}
 
+	if len(plan.ObsoleteDeployments) > 0 {
+		if in.Hold {
+			plan.Held = true
+			plan.BlockedReason = in.HoldReason
+			return plan
+		}
+		if in.CleanupDeployment != "" && containsDeployment(plan.ObsoleteDeployments, in.CleanupDeployment) {
+			plan.CleanupDeployment = in.CleanupDeployment
+			plan.BlockedReason = "retired reader cleanup is due"
+			return plan
+		}
+		plan.BlockedReason = "waiting for retired reader retention"
+		return plan
+	}
 	plan.Complete = true
 	return plan
 }
@@ -144,11 +169,29 @@ func imageForExisting(state AgentDeploymentState, desiredImage string) string {
 func pendingAgentDeployments(states []AgentDeploymentState, desiredImage string) []string {
 	pending := make([]string, 0, len(states))
 	for _, state := range states {
-		if state.Exists && state.CurrentImage != desiredImage {
+		if !state.Exists || state.CurrentImage != desiredImage {
 			pending = append(pending, state.Name)
 		}
 	}
 	return pending
+}
+
+func sortedDeploymentNames(names []string) []string {
+	if len(names) == 0 {
+		return nil
+	}
+	out := append([]string(nil), names...)
+	sort.Strings(out)
+	return out
+}
+
+func containsDeployment(names []string, target string) bool {
+	for _, name := range names {
+		if name == target {
+			return true
+		}
+	}
+	return false
 }
 
 func agentUpgradeBlockedReason(state AgentDeploymentState) string {

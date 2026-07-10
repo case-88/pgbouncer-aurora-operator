@@ -132,6 +132,69 @@ func TestDecideAgentUpgradeSmartHonorsSafetyHold(t *testing.T) {
 	}
 }
 
+func TestDecideAgentUpgradeSmartWaitsForObsoleteReaderCleanup(t *testing.T) {
+	input := smartUpgradeInput()
+	input.Deployments = []AgentDeploymentState{
+		readyAgentDeployment("sample-reader-db-a", "db-a", false, "agent:new"),
+		readyAgentDeployment("sample-writer", "writer", true, "agent:new"),
+	}
+	input.ObsoleteDeployments = []string{"sample-reader-db-old"}
+
+	plan := DecideAgentUpgrade(input)
+	if plan.Complete || plan.BlockedReason != "waiting for retired reader retention" {
+		t.Fatalf("obsolete reader must block completion: %#v", plan)
+	}
+	if !reflect.DeepEqual(plan.CompletedDeployments, []string{"sample-reader-db-a", "sample-writer"}) {
+		t.Fatalf("active deployments should still complete first: %#v", plan.CompletedDeployments)
+	}
+
+	input.CleanupDeployment = "sample-reader-db-old"
+	plan = DecideAgentUpgrade(input)
+	if plan.CleanupDeployment != "sample-reader-db-old" || plan.Complete {
+		t.Fatalf("due cleanup selection = %#v", plan)
+	}
+
+	input.ObsoleteDeployments = nil
+	input.CleanupDeployment = ""
+	plan = DecideAgentUpgrade(input)
+	if !plan.Complete {
+		t.Fatalf("rollout must complete after obsolete cleanup: %#v", plan)
+	}
+}
+
+func TestDecideAgentUpgradeSmartHoldsObsoleteCleanupForFrozenTopology(t *testing.T) {
+	input := smartUpgradeInput()
+	input.Hold = true
+	input.HoldReason = "topology plan is frozen"
+	input.Deployments = []AgentDeploymentState{
+		readyAgentDeployment("sample-reader-db-a", "db-a", false, "agent:new"),
+		readyAgentDeployment("sample-writer", "writer", true, "agent:new"),
+	}
+	input.ObsoleteDeployments = []string{"sample-reader-db-old"}
+	input.CleanupDeployment = "sample-reader-db-old"
+
+	plan := DecideAgentUpgrade(input)
+	if !plan.Held || plan.CleanupDeployment != "" || plan.BlockedReason != input.HoldReason {
+		t.Fatalf("frozen topology must hold cleanup: %#v", plan)
+	}
+}
+
+func TestDecideAgentUpgradeSmartWaitsForNewDeployment(t *testing.T) {
+	input := smartUpgradeInput()
+	input.Deployments = []AgentDeploymentState{
+		{Name: "sample-reader-db-a", InstanceName: "db-a"},
+		readyAgentDeployment("sample-writer", "writer", true, "agent:old"),
+	}
+
+	plan := DecideAgentUpgrade(input)
+	if plan.InProgressDeployment != "sample-reader-db-a" || plan.Complete {
+		t.Fatalf("new deployment must converge before advancing: %#v", plan)
+	}
+	if !reflect.DeepEqual(plan.PendingDeployments, []string{"sample-reader-db-a", "sample-writer"}) {
+		t.Fatalf("pending deployments = %#v", plan.PendingDeployments)
+	}
+}
+
 func TestDecideAgentUpgradePreservesNoneAndRollout(t *testing.T) {
 	states := []AgentDeploymentState{
 		readyAgentDeployment("existing", "db-a", false, "agent:old"),
@@ -139,24 +202,35 @@ func TestDecideAgentUpgradePreservesNoneAndRollout(t *testing.T) {
 	}
 
 	none := DecideAgentUpgrade(AgentUpgradeInput{
-		Policy:       v1alpha1.AgentUpgradeNone,
-		DesiredImage: "agent:new",
-		WindowOpen:   true,
-		Deployments:  states,
+		Policy:              v1alpha1.AgentUpgradeNone,
+		DesiredImage:        "agent:new",
+		WindowOpen:          true,
+		Deployments:         states,
+		RetainedDeployments: []string{"sample-reader-db-missing"},
+		ObsoleteDeployments: []string{"sample-reader-db-writer"},
+		CleanupDeployment:   "sample-reader-db-writer",
 	})
 	if none.Images["existing"] != "agent:old" || none.Images["new"] != "agent:new" {
 		t.Fatalf("None images = %#v", none.Images)
 	}
+	if !none.Complete || none.CleanupDeployment != "" {
+		t.Fatalf("None policy changed by lifecycle metadata: %#v", none)
+	}
 
 	for _, policy := range []v1alpha1.AgentUpgradePolicy{"", v1alpha1.AgentUpgradeRollout} {
 		rollout := DecideAgentUpgrade(AgentUpgradeInput{
-			Policy:       policy,
-			DesiredImage: "agent:new",
-			WindowOpen:   false,
-			Deployments:  states,
+			Policy:              policy,
+			DesiredImage:        "agent:new",
+			WindowOpen:          false,
+			Deployments:         states,
+			ObsoleteDeployments: []string{"sample-reader-db-writer"},
+			CleanupDeployment:   "sample-reader-db-writer",
 		})
 		if rollout.Images["existing"] != "agent:new" || rollout.Images["new"] != "agent:new" {
 			t.Fatalf("Rollout images for policy %q = %#v", policy, rollout.Images)
+		}
+		if !rollout.Complete || rollout.CleanupDeployment != "" {
+			t.Fatalf("Rollout policy %q changed by lifecycle metadata: %#v", policy, rollout)
 		}
 	}
 }

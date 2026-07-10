@@ -58,11 +58,14 @@ func TestPgBouncerAuroraDeepCopySeparatesMutableFields(t *testing.T) {
 			AgentUpgrade: AgentUpgradeStatus{
 				PendingDeployments:   []string{"sample-reader-db-1"},
 				CompletedDeployments: []string{"sample-reader-db-2"},
+				RetainedDeployments:  []string{"sample-reader-db-old"},
+				ObsoleteDeployments:  []string{"sample-reader-db-writer"},
 				NextWindowTime:       &now,
 			},
-			MissingInstances: []MissingInstanceStatus{{InstanceName: "db-old", FirstMissingTime: &now, LastMissingTime: &now}},
-			Instances:        []InstanceStatus{{InstanceName: "db-1", Healthy: true}},
-			Conditions:       []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}},
+			MissingInstances:       []MissingInstanceStatus{{InstanceName: "db-old", FirstMissingTime: &now, LastMissingTime: &now}},
+			RetiredReaderResources: []RetiredReaderStatus{{InstanceName: "db-writer", RetiredAt: &now}},
+			Instances:              []InstanceStatus{{InstanceName: "db-1", Healthy: true}},
+			Conditions:             []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}},
 		},
 	}
 	resource.Spec.PgBouncer.Resources.Requests = corev1.ResourceList{}
@@ -88,10 +91,13 @@ func TestPgBouncerAuroraDeepCopySeparatesMutableFields(t *testing.T) {
 	copied.Status.FailoverWindow.ExpiresAt.Time = copied.Status.FailoverWindow.ExpiresAt.Add(time.Second)
 	copied.Status.AgentUpgrade.PendingDeployments[0] = "changed"
 	copied.Status.AgentUpgrade.CompletedDeployments[0] = "changed"
+	copied.Status.AgentUpgrade.RetainedDeployments[0] = "changed"
+	copied.Status.AgentUpgrade.ObsoleteDeployments[0] = "changed"
 	copied.Status.AgentUpgrade.NextWindowTime.Time = copied.Status.AgentUpgrade.NextWindowTime.Add(time.Second)
 	copied.Status.OperatorClaim.LastClaimTime.Time = copied.Status.OperatorClaim.LastClaimTime.Add(time.Second)
 	copied.Status.LastMonitorTime.Time = copied.Status.LastMonitorTime.Add(time.Second)
 	copied.Status.MissingInstances[0].FirstMissingTime.Time = copied.Status.MissingInstances[0].FirstMissingTime.Add(time.Second)
+	copied.Status.RetiredReaderResources[0].RetiredAt.Time = copied.Status.RetiredReaderResources[0].RetiredAt.Add(time.Second)
 	copied.Status.Instances[0].Healthy = false
 	copied.Status.Conditions[0].Status = metav1.ConditionFalse
 
@@ -146,8 +152,13 @@ func TestPgBouncerAuroraDeepCopySeparatesMutableFields(t *testing.T) {
 	}
 	if resource.Status.AgentUpgrade.PendingDeployments[0] != "sample-reader-db-1" ||
 		resource.Status.AgentUpgrade.CompletedDeployments[0] != "sample-reader-db-2" ||
+		resource.Status.AgentUpgrade.RetainedDeployments[0] != "sample-reader-db-old" ||
+		resource.Status.AgentUpgrade.ObsoleteDeployments[0] != "sample-reader-db-writer" ||
 		resource.Status.AgentUpgrade.NextWindowTime.Time.Equal(copied.Status.AgentUpgrade.NextWindowTime.Time) {
 		t.Fatalf("agent upgrade status alias detected")
+	}
+	if resource.Status.RetiredReaderResources[0].RetiredAt.Time.Equal(copied.Status.RetiredReaderResources[0].RetiredAt.Time) {
+		t.Fatalf("retired reader status alias detected")
 	}
 }
 
