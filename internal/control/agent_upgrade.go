@@ -14,9 +14,12 @@ type AgentDeploymentState struct {
 	Writer             bool
 	Exists             bool
 	CurrentImage       string
+	CurrentConfigHash  string
+	DesiredConfigHash  string
 	Healthy            bool
 	Converged          bool
 	ContractCompatible bool
+	FailureReason      string
 }
 
 // AgentUpgradeInput contains only observed values and injected scheduling gates.
@@ -37,6 +40,8 @@ type AgentUpgradeInput struct {
 type AgentUpgradePlan struct {
 	Policy               v1alpha1.AgentUpgradePolicy
 	Images               map[string]string
+	ConfigHashes         map[string]string
+	ApplyConfig          map[string]bool
 	SelectedDeployment   string
 	InProgressDeployment string
 	PendingDeployments   []string
@@ -49,7 +54,7 @@ type AgentUpgradePlan struct {
 	Held                 bool
 	BlockedReason        string
 	// Reasons explains the selected action or hold for the reconcile pump's
-	// transition-only V(1) log; control itself never writes logs.
+	// transition-only INFO log; control itself never writes logs.
 	Reasons []string
 }
 
@@ -60,6 +65,24 @@ func (p AgentUpgradePlan) ImageFor(deploymentName, desiredImage string) string {
 		return image
 	}
 	return desiredImage
+}
+
+// ConfigHashFor returns the agent configuration fingerprint selected for a
+// Deployment. Empty is meaningful for an existing Deployment that an upgrade
+// policy intentionally leaves untouched.
+func (p AgentUpgradePlan) ConfigHashFor(deploymentName, desiredConfigHash string) string {
+	if hash, ok := p.ConfigHashes[deploymentName]; ok {
+		return hash
+	}
+	return desiredConfigHash
+}
+
+// ShouldApplyConfig reports whether this reconcile may replace the live agent
+// init/sidecar configuration for a Deployment. A selected fingerprint alone is
+// not enough: None and an unselected Smart target must preserve the live
+// container configuration exactly.
+func (p AgentUpgradePlan) ShouldApplyConfig(deploymentName string) bool {
+	return p.ApplyConfig[deploymentName]
 }
 
 // DecideAgentUpgrade is the pure policy boundary for agent image changes.
@@ -78,6 +101,8 @@ func DecideAgentUpgrade(in AgentUpgradeInput) AgentUpgradePlan {
 	plan := AgentUpgradePlan{
 		Policy:              effectiveAgentUpgradePolicy(in.Policy),
 		Images:              make(map[string]string, len(states)),
+		ConfigHashes:        make(map[string]string, len(states)),
+		ApplyConfig:         make(map[string]bool, len(states)),
 		RetainedDeployments: sortedDeploymentNames(in.RetainedDeployments),
 		ObsoleteDeployments: sortedDeploymentNames(in.ObsoleteDeployments),
 	}
@@ -85,17 +110,21 @@ func DecideAgentUpgrade(in AgentUpgradeInput) AgentUpgradePlan {
 	case v1alpha1.AgentUpgradeNone:
 		for _, state := range states {
 			plan.Images[state.Name] = imageForExisting(state, in.DesiredImage)
+			plan.ConfigHashes[state.Name] = configHashForExisting(state)
+			plan.ApplyConfig[state.Name] = !state.Exists
 		}
-		if agentImageChangePending(states, in.DesiredImage) {
-			plan.Reasons = append(plan.Reasons, "image change applies to new deployments only")
+		if agentUpgradePending(states, in.DesiredImage) {
+			plan.Reasons = append(plan.Reasons, "agent change applies to new deployments only")
 		}
 		plan.Complete = true
 		return plan
 	case v1alpha1.AgentUpgradeRollout:
 		for _, state := range states {
 			plan.Images[state.Name] = in.DesiredImage
+			plan.ConfigHashes[state.Name] = state.DesiredConfigHash
+			plan.ApplyConfig[state.Name] = true
 		}
-		if agentImageChangePending(states, in.DesiredImage) {
+		if agentUpgradePending(states, in.DesiredImage) {
 			plan.Reasons = append(plan.Reasons, "rolling all active deployments")
 		}
 		plan.Complete = true
@@ -104,6 +133,8 @@ func DecideAgentUpgrade(in AgentUpgradeInput) AgentUpgradePlan {
 
 	for _, state := range states {
 		plan.Images[state.Name] = imageForExisting(state, in.DesiredImage)
+		plan.ConfigHashes[state.Name] = configHashForExisting(state)
+		plan.ApplyConfig[state.Name] = !state.Exists
 	}
 
 	for index, state := range states {
@@ -114,7 +145,7 @@ func DecideAgentUpgrade(in AgentUpgradeInput) AgentUpgradePlan {
 			plan.Reasons = append(plan.Reasons, "waiting for deployment creation: "+state.Name)
 			return plan
 		}
-		if state.CurrentImage != in.DesiredImage {
+		if agentUpgradeNeeded(state, in.DesiredImage) {
 			plan.PendingDeployments = pendingAgentDeployments(states[index:], in.DesiredImage)
 			if in.Hold {
 				plan.Held = true
@@ -131,10 +162,12 @@ func DecideAgentUpgrade(in AgentUpgradeInput) AgentUpgradePlan {
 			plan.SelectedDeployment = state.Name
 			plan.InProgressDeployment = state.Name
 			plan.Images[state.Name] = in.DesiredImage
+			plan.ConfigHashes[state.Name] = state.DesiredConfigHash
+			plan.ApplyConfig[state.Name] = true
 			plan.Reasons = append(plan.Reasons, "selected deployment: "+state.Name)
 			return plan
 		}
-		if !state.Healthy || !state.Converged || !state.ContractCompatible {
+		if state.FailureReason != "" || !state.Healthy || !state.Converged || !state.ContractCompatible {
 			plan.InProgressDeployment = state.Name
 			plan.PendingDeployments = pendingAgentDeployments(states[index+1:], in.DesiredImage)
 			plan.BlockedReason = agentUpgradeBlockedReason(state)
@@ -166,13 +199,17 @@ func DecideAgentUpgrade(in AgentUpgradeInput) AgentUpgradePlan {
 	return plan
 }
 
-func agentImageChangePending(states []AgentDeploymentState, desiredImage string) bool {
+func agentUpgradePending(states []AgentDeploymentState, desiredImage string) bool {
 	for _, state := range states {
-		if state.Exists && state.CurrentImage != desiredImage {
+		if state.Exists && agentUpgradeNeeded(state, desiredImage) {
 			return true
 		}
 	}
 	return false
+}
+
+func agentUpgradeNeeded(state AgentDeploymentState, desiredImage string) bool {
+	return state.CurrentImage != desiredImage || state.CurrentConfigHash != state.DesiredConfigHash
 }
 
 func effectiveAgentUpgradePolicy(policy v1alpha1.AgentUpgradePolicy) v1alpha1.AgentUpgradePolicy {
@@ -193,10 +230,17 @@ func imageForExisting(state AgentDeploymentState, desiredImage string) string {
 	return state.CurrentImage
 }
 
+func configHashForExisting(state AgentDeploymentState) string {
+	if !state.Exists {
+		return state.DesiredConfigHash
+	}
+	return state.CurrentConfigHash
+}
+
 func pendingAgentDeployments(states []AgentDeploymentState, desiredImage string) []string {
 	pending := make([]string, 0, len(states))
 	for _, state := range states {
-		if !state.Exists || state.CurrentImage != desiredImage {
+		if !state.Exists || agentUpgradeNeeded(state, desiredImage) {
 			pending = append(pending, state.Name)
 		}
 	}
@@ -223,6 +267,8 @@ func containsDeployment(names []string, target string) bool {
 
 func agentUpgradeBlockedReason(state AgentDeploymentState) string {
 	switch {
+	case state.FailureReason != "":
+		return state.FailureReason
 	case !state.Healthy:
 		return "previous deployment is not healthy"
 	case !state.Converged:

@@ -22,6 +22,7 @@ func (r *PgBouncerAuroraReconciler) healthFor(
 	resource *v1alpha1.PgBouncerAurora,
 	discovery domain.DiscoveryResult,
 	discoveryRan bool,
+	readyCounts map[string]int32,
 	now metav1.Time,
 ) (map[string]domain.HealthStatus, bool, bool, string, error) {
 	// No trusted topology means no meaningful backend set to probe; return empty
@@ -38,14 +39,10 @@ func (r *PgBouncerAuroraReconciler) healthFor(
 	// Even if not otherwise due, a change in pod readiness can flip traffic
 	// eligibility, so re-probe to keep membership decisions in sync with pods.
 	if !shouldRunMonitor {
-		readinessChanged, err := r.observer().PodReadinessChanged(ctx, resource)
-		if err != nil {
-			return nil, false, false, "", err
-		}
-		shouldRunMonitor = readinessChanged
+		shouldRunMonitor = observe.ReadinessChanged(resource, readyCounts)
 	}
 	if shouldRunMonitor {
-		health, err := r.Monitor.Check(ctx, resource, monitorDiscoveryInstances(resource, discovery, now))
+		health, err := r.observer().CheckHealth(ctx, resource, monitorDiscoveryInstances(resource, discovery, now), readyCounts)
 		if err != nil {
 			// A probe error must not detach traffic: fall back to cached health and
 			// surface the error string so status/logs record it and self-heal next tick.

@@ -1,6 +1,7 @@
 package render
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -90,10 +91,10 @@ const (
 // PgBouncer container plus the config-agent as init container (seed files
 // before first start) and sidecar (converge on the desired ConfigMap).
 //
-// Unlike per-instance readers, the pod template carries no config-hash
-// annotation on purpose: desired config changes must flow through the agent's
-// PAUSE/RELOAD path, never through a rollout.
-func WriterDeployment(owner *v1alpha1.PgBouncerAurora, agentImage string) *appsv1.Deployment {
+// The agent configuration hash is supplied by the upgrade plan. It changes only
+// when that plan selects this Deployment, so ConfigMap updates still flow
+// through the agent's PAUSE/RELOAD path instead of a Pod rollout.
+func WriterDeployment(owner *v1alpha1.PgBouncerAurora, agentImage, agentConfigHash string) *appsv1.Deployment {
 	listenPort := ListenPort(owner.Spec)
 	wl := domain.EffectiveWorkload(owner.Spec.PgBouncer, WriterInstanceName, true)
 	labels := mergeMap(wl.Labels, baseLabels(owner.Name, WriterInstanceName))
@@ -118,7 +119,7 @@ func WriterDeployment(owner *v1alpha1.PgBouncerAurora, agentImage string) *appsv
 	spec.Containers = append(spec.Containers, agentContainer(owner, agentImage, WriterName(owner), false))
 	spec.Volumes = writerVolumes(owner, spec.Volumes)
 
-	return &appsv1.Deployment{
+	deployment := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        WriterName(owner),
 			Namespace:   owner.Namespace,
@@ -138,15 +139,19 @@ func WriterDeployment(owner *v1alpha1.PgBouncerAurora, agentImage string) *appsv
 			},
 		},
 	}
+	applyAgentConfigurationHash(deployment, agentConfigHash)
+	return deployment
 }
 
 // ReaderAgentDeployment renders a per-instance reader deployment in the
 // agent-managed layout: same naming, labels, and traffic machinery as the
 // classic per-instance deployment, but config arrives through the desired
 // ConfigMap and the agent applies it — a blue/green bulk swap or a settle
-// rename never rolls the pod. Config-hash annotations are stripped for the
-// same reason: config changes must flow through RELOAD, not rollouts.
-func ReaderAgentDeployment(input InstanceRenderInput, agentImage string) *appsv1.Deployment {
+// rename never rolls the pod. PgBouncer config-hash annotations are stripped
+// for the same reason: config changes must flow through RELOAD, not rollouts.
+// The separate agent configuration hash is retained only when the pure upgrade
+// plan selects this Deployment, which makes staged image rollouts observable.
+func ReaderAgentDeployment(input InstanceRenderInput, agentImage, agentConfigHash string) *appsv1.Deployment {
 	deployment := InstanceDeployment(input)
 	desiredName := instanceResourceName(input.Owner.Name, input.Instance.Name)
 	for _, annotations := range []map[string]string{deployment.Annotations, deployment.Spec.Template.Annotations} {
@@ -162,7 +167,121 @@ func ReaderAgentDeployment(input InstanceRenderInput, agentImage string) *appsv1
 	}
 	spec.Containers = append(spec.Containers, agentContainer(input.Owner, agentImage, desiredName, false))
 	spec.Volumes = writerVolumes(input.Owner, spec.Volumes)
+	applyAgentConfigurationHash(deployment, agentConfigHash)
 	return deployment
+}
+
+// ApplyAgentConfiguration updates only the agent init/sidecar portion of an
+// existing agent-managed Deployment. Retention keeps a former reader's
+// PgBouncer template and traffic state intact, but Smart may still need to
+// roll that Deployment before its scheduled deletion.
+func ApplyAgentConfiguration(deployment *appsv1.Deployment, owner *v1alpha1.PgBouncerAurora, agentImage, desiredConfigMap, agentConfigHash string) {
+	if deployment == nil {
+		return
+	}
+	spec := &deployment.Spec.Template.Spec
+	setNamedContainer(&spec.InitContainers, agentContainer(owner, agentImage, desiredConfigMap, true))
+	setNamedContainer(&spec.Containers, agentContainer(owner, agentImage, desiredConfigMap, false))
+	spec.Volumes = writerVolumes(owner, spec.Volumes)
+	applyAgentConfigurationHash(deployment, agentConfigHash)
+}
+
+// PreserveAgentConfiguration copies the live agent-specific template fields
+// into a new render. It is used for None and unselected Smart Deployments so a
+// routine topology/config reconcile cannot bypass the upgrade plan.
+func PreserveAgentConfiguration(target, existing *appsv1.Deployment) {
+	if target == nil || existing == nil {
+		return
+	}
+	preserveNamedContainer(&target.Spec.Template.Spec.InitContainers, existing.Spec.Template.Spec.InitContainers, "agent-init")
+	preserveNamedContainer(&target.Spec.Template.Spec.Containers, existing.Spec.Template.Spec.Containers, "agent")
+	preserveAgentVolumes(&target.Spec.Template.Spec.Volumes, existing.Spec.Template.Spec.Volumes)
+	preserveAgentConfigurationAnnotation(&target.Annotations, existing.Annotations)
+	preserveAgentConfigurationAnnotation(&target.Spec.Template.Annotations, existing.Spec.Template.Annotations)
+}
+
+func preserveNamedContainer(target *[]corev1.Container, existing []corev1.Container, name string) {
+	for _, container := range existing {
+		if container.Name != name {
+			continue
+		}
+		setNamedContainer(target, container)
+		return
+	}
+}
+
+func preserveAgentVolumes(target *[]corev1.Volume, existing []corev1.Volume) {
+	for _, name := range []string{writerGeneratedVolume, writerSocketVolume, writerManagerVolume, writerAppAuthVolume} {
+		for _, volume := range existing {
+			if volume.Name != name {
+				continue
+			}
+			setNamedVolume(target, volume)
+			break
+		}
+	}
+}
+
+func setNamedVolume(volumes *[]corev1.Volume, desired corev1.Volume) {
+	for i := range *volumes {
+		if (*volumes)[i].Name == desired.Name {
+			(*volumes)[i] = desired
+			return
+		}
+	}
+	*volumes = append(*volumes, desired)
+}
+
+func preserveAgentConfigurationAnnotation(target *map[string]string, existing map[string]string) {
+	if existing[AnnotationAgentConfigHash] == "" {
+		delete(*target, AnnotationAgentConfigHash)
+		return
+	}
+	if *target == nil {
+		*target = map[string]string{}
+	}
+	(*target)[AnnotationAgentConfigHash] = existing[AnnotationAgentConfigHash]
+}
+
+func setNamedContainer(containers *[]corev1.Container, desired corev1.Container) {
+	for i := range *containers {
+		if (*containers)[i].Name == desired.Name {
+			(*containers)[i] = desired
+			return
+		}
+	}
+	*containers = append(*containers, desired)
+}
+
+// AgentConfigurationHash fingerprints the full init and sidecar container
+// configuration rendered for one Deployment. It intentionally excludes the
+// desired ConfigMap contents and generation: those are applied in place by the
+// agent and must never trigger a Deployment rollout.
+func AgentConfigurationHash(owner *v1alpha1.PgBouncerAurora, agentImage, desiredConfigMap string) string {
+	payload, err := json.Marshal([]corev1.Container{
+		agentContainer(owner, agentImage, desiredConfigMap, true),
+		agentContainer(owner, agentImage, desiredConfigMap, false),
+	})
+	if err != nil {
+		// corev1.Container is JSON-serializable. Keep a deterministic, minimal
+		// fallback if a future Kubernetes field becomes unsupported.
+		return hashString(agentImage + "\x00" + desiredConfigMap)
+	}
+	return hashString(string(payload))
+}
+
+func applyAgentConfigurationHash(deployment *appsv1.Deployment, value string) {
+	if value == "" {
+		return
+	}
+	if deployment.Annotations == nil {
+		deployment.Annotations = map[string]string{}
+	}
+	if deployment.Spec.Template.Annotations == nil {
+		deployment.Spec.Template.Annotations = map[string]string{}
+	}
+	deployment.Annotations[AnnotationAgentConfigHash] = value
+	deployment.Spec.Template.Annotations[AnnotationAgentConfigHash] = value
 }
 
 // writerPgBouncerContainer adapts the shared PgBouncer container to the
@@ -246,18 +365,17 @@ func agentContainer(owner *v1alpha1.PgBouncerAurora, agentImage string, desiredC
 }
 
 func writerVolumes(owner *v1alpha1.PgBouncerAurora, userVolumes []corev1.Volume) []corev1.Volume {
-	volumes := make([]corev1.Volume, 0, len(userVolumes)+4)
+	volumes := make([]corev1.Volume, 0, len(userVolumes))
 	for _, volume := range userVolumes {
 		if volume.Name == "config" || volume.Name == "auth-file" {
 			continue
 		}
 		volumes = append(volumes, volume)
 	}
-	volumes = append(volumes,
+	return mergeVolumes([]corev1.Volume{
 		corev1.Volume{Name: writerGeneratedVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 		corev1.Volume{Name: writerSocketVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 		corev1.Volume{Name: writerManagerVolume, VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: owner.Spec.Secrets.Manager}}},
 		corev1.Volume{Name: writerAppAuthVolume, VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: owner.Spec.Secrets.User}}},
-	)
-	return volumes
+	}, volumes)
 }

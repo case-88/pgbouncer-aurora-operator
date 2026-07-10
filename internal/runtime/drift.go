@@ -49,6 +49,9 @@ const (
 	// applyReasonDeploymentTemplateUpdated: a managed PgBouncer Deployment's pod
 	// template must change, usually because role/traffic labels changed.
 	applyReasonDeploymentTemplateUpdated = "deployment-template-updated"
+	// applyReasonAgentUpgrade: Smart selected exactly one Deployment whose agent
+	// configuration fingerprint must be recorded in its Pod template.
+	applyReasonAgentUpgrade = "agent-upgrade"
 	// applyReasonRetainedInstanceDetached: a retained missing instance still has
 	// role Service membership labels and must be detached from traffic.
 	applyReasonRetainedInstanceDetached = "retained-instance-detached"
@@ -109,6 +112,9 @@ func (r *PgBouncerAuroraReconciler) shouldApplyPlan(ctx context.Context, resourc
 	}
 	if retiredReaderPlan.CleanupDue() {
 		return true, applyReasonRetiredReaderRetentionExpired, "", nil
+	}
+	if agentUpgrade.SelectedDeployment != "" {
+		return true, applyReasonAgentUpgrade, agentUpgrade.SelectedDeployment, nil
 	}
 	// Nothing in the plan changed; fall back to scanning live objects for drift
 	// (missing resources, template/label divergence) that needs re-converging.
@@ -309,13 +315,17 @@ func (r *PgBouncerAuroraReconciler) deploymentTemplateNeedsUpdate(ctx context.Co
 			}
 			name := render.InstanceResourceName(resource.Name, instance.Name)
 			image := agentUpgrade.ImageFor(name, r.Writer.EffectiveAgentImage(resource))
-			expected = render.ReaderAgentDeployment(input, image)
+			configHash := agentUpgrade.ConfigHashFor(name, render.AgentConfigurationHash(resource, r.Writer.EffectiveAgentImage(resource), name))
+			expected = render.ReaderAgentDeployment(input, image, configHash)
 		} else {
 			expected = render.InstanceDeployment(input)
 		}
 		existing := byName[expected.Name]
 		if existing == nil {
 			continue
+		}
+		if r.writerEnabled() && !agentUpgrade.ShouldApplyConfig(expected.Name) {
+			render.PreserveAgentConfiguration(expected, existing)
 		}
 		// Summarize which aspect diverged so the apply log can say what a
 		// routine template sync actually changed.

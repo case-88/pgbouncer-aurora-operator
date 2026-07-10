@@ -71,9 +71,13 @@ func (r *PgBouncerAuroraReconciler) stripPerInstanceWriterMembership(plan contro
 // writer mode it also gathers the published/ack state the switch control
 // needs and returns its context. No other path recomputes the topology plan.
 func (r *PgBouncerAuroraReconciler) decide(ctx context.Context, resource *v1alpha1.PgBouncerAurora, obs observation, now metav1.Time) (control.Decision, *writerContext, error) {
-	readyCounts, err := r.observer().ReadyPodCounts(ctx, resource)
-	if err != nil {
-		return control.Decision{}, nil, err
+	readyCounts := obs.readyCounts
+	if readyCounts == nil {
+		var err error
+		readyCounts, err = r.observer().ReadyPodCountsForDiscovery(ctx, resource, obs.discovery.Instances)
+		if err != nil {
+			return control.Decision{}, nil, err
+		}
 	}
 	snapshot := control.Snapshot{
 		Input: control.Input{
@@ -179,16 +183,21 @@ func (r *PgBouncerAuroraReconciler) finishWriter(ctx context.Context, resource *
 		requestRDSMetadataRefreshForBlueGreenSwitch(r.RDSMetadataRequests, resource, r.BlueGreenCache, log)
 	}
 	writerImage := agentUpgrade.ImageFor(render.WriterName(resource), r.Writer.EffectiveAgentImage(resource))
+	writerConfigHash := agentUpgrade.ConfigHashFor(
+		render.WriterName(resource),
+		render.AgentConfigurationHash(resource, r.Writer.EffectiveAgentImage(resource), render.WriterName(resource)),
+	)
+	applyWriterConfig := agentUpgrade.ShouldApplyConfig(render.WriterName(resource))
 	writerDeploymentEnsured := false
 	if actions.EnsureWriterBackend != nil {
 		writerVersion := observe.MinSupportedContractVersion(observe.ForInstance(acks, render.WriterInstanceName))
-		if err := r.Writer.Ensure(ctx, resource, *actions.EnsureWriterBackend, writerVersion, writerImage); err != nil {
+		if err := r.Writer.Ensure(ctx, resource, *actions.EnsureWriterBackend, writerVersion, writerImage, writerConfigHash, applyWriterConfig); err != nil {
 			return err
 		}
 		writerDeploymentEnsured = true
 	}
 	if !writerDeploymentEnsured && agentUpgrade.SelectedDeployment == render.WriterName(resource) {
-		if err := r.Writer.EnsureDeployment(ctx, resource, writerImage); err != nil {
+		if err := r.Writer.EnsureDeployment(ctx, resource, writerImage, writerConfigHash, applyWriterConfig); err != nil {
 			return err
 		}
 	}

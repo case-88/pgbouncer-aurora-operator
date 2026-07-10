@@ -5,11 +5,15 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/apply"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 )
 
 func TestEvaluateAgentUpgradeWindow(t *testing.T) {
@@ -124,6 +128,102 @@ func TestAgentUpgradeStatusWaitsForRetiredReaderCleanup(t *testing.T) {
 	status = agentUpgradeStatus(plan, "agent:new", agentUpgradeWindowState{Open: true})
 	if status.Phase != agentUpgradePhaseCleaningRetiredReader || status.CurrentDeployment != "sample-reader-db-writer" {
 		t.Fatalf("cleanup status = %#v", status)
+	}
+}
+
+func TestAgentUpgradeStatusPrioritizesWindowOverRetiredReader(t *testing.T) {
+	plan := control.AgentUpgradePlan{
+		Policy:              v1alpha1.AgentUpgradeSmart,
+		ObsoleteDeployments: []string{"sample-reader-db-writer"},
+		WaitingForWindow:    true,
+		BlockedReason:       "maintenance window is closed",
+		PendingDeployments:  []string{"sample-writer"},
+	}
+	status := agentUpgradeStatus(plan, "agent:new", agentUpgradeWindowState{Configured: true, Next: time.Now().Add(time.Minute)})
+	if status.Phase != agentUpgradePhaseWaitingForWindow {
+		t.Fatalf("window phase = %q, want %q: %#v", status.Phase, agentUpgradePhaseWaitingForWindow, status)
+	}
+}
+
+func TestApplyObsoleteReaderAgentUpgradesUpdatesOnlyAgentConfiguration(t *testing.T) {
+	ctx := context.Background()
+	resource := sampleResource()
+	resource.Spec.Agent.Image = "agent:new"
+	instance := domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-old"}, Replicas: 1}
+	name := render.InstanceResourceName(resource.Name, instance.Name)
+	deployment := render.ReaderAgentDeployment(
+		render.InstanceRenderInput{Owner: resource, Instance: instance, Traffic: render.TrafficNoneValue},
+		"agent:old",
+		"",
+	)
+	client := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(deployment).Build()
+	reconciler := &PgBouncerAuroraReconciler{
+		Client: client,
+		Scheme: testScheme(t),
+		Writer: &apply.WriterApplier{AgentImage: "agent:new"},
+	}
+	configHash := render.AgentConfigurationHash(resource, "agent:new", name)
+	upgrade := control.AgentUpgradePlan{
+		ObsoleteDeployments: []string{name},
+		Images:              map[string]string{name: "agent:new"},
+		ConfigHashes:        map[string]string{name: configHash},
+		ApplyConfig:         map[string]bool{name: true},
+	}
+
+	if err := reconciler.applyObsoleteReaderAgentUpgrades(ctx, resource, upgrade); err != nil {
+		t.Fatalf("apply obsolete reader agent upgrade: %v", err)
+	}
+	updated := assertExists[*appsv1.Deployment](t, ctx, client, name)
+	if got := render.AgentContainerImage(updated); got != "agent:new" {
+		t.Fatalf("agent image = %q, want agent:new", got)
+	}
+	if got := updated.Spec.Template.Annotations[render.AnnotationAgentConfigHash]; got != configHash {
+		t.Fatalf("agent config hash = %q, want %q", got, configHash)
+	}
+	if got := updated.Spec.Template.Labels[render.LabelTraffic]; got != render.TrafficNoneValue {
+		t.Fatalf("retired reader traffic = %q, want none", got)
+	}
+}
+
+func TestAgentConfigurationHashRequiresDeploymentAndTemplateRecord(t *testing.T) {
+	resource := sampleResource()
+	instance := domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-old"}, Replicas: 1}
+	name := render.InstanceResourceName(resource.Name, instance.Name)
+	hash := render.AgentConfigurationHash(resource, "agent:new", name)
+	deployment := render.ReaderAgentDeployment(render.InstanceRenderInput{Owner: resource, Instance: instance}, "agent:new", hash)
+
+	if got := agentConfigurationHash(deployment); got != hash {
+		t.Fatalf("recorded hash = %q, want %q", got, hash)
+	}
+	delete(deployment.Annotations, render.AnnotationAgentConfigHash)
+	if got := agentConfigurationHash(deployment); got != "" {
+		t.Fatalf("template-only hash must be treated as drift, got %q", got)
+	}
+}
+
+func TestShouldApplyPlanRunsSelectedAgentUpgrade(t *testing.T) {
+	resource := sampleResource()
+	now := metav1.Now()
+	resource.Generation = 1
+	resource.Status.ObservedGeneration = 1
+	resource.Status.LastAppliedTime = &now
+	reconciler := &PgBouncerAuroraReconciler{Client: fake.NewClientBuilder().WithScheme(testScheme(t)).Build()}
+
+	apply, reason, detail, err := reconciler.shouldApplyPlan(
+		context.Background(),
+		resource,
+		control.Output{},
+		control.AgentUpgradePlan{SelectedDeployment: "sample-reader-db-old"},
+		nil,
+		false,
+		false,
+		now,
+	)
+	if err != nil {
+		t.Fatalf("should apply selected agent upgrade: %v", err)
+	}
+	if !apply || reason != applyReasonAgentUpgrade || detail != "sample-reader-db-old" {
+		t.Fatalf("selected upgrade apply = %v reason=%q detail=%q", apply, reason, detail)
 	}
 }
 

@@ -21,32 +21,36 @@ const (
 	// chooses a shorter stale-connection bound for failover-driven rollouts.
 	defaultTerminationGracePeriodSeconds = int64(30)
 
-	LabelManagedBy          = "pgbouncer-aurora.io/managed-by"
-	LabelCluster            = "pgbouncer-aurora.io/cluster"
-	LabelInstance           = "pgbouncer-aurora.io/instance"
-	LabelRole               = "pgbouncer-aurora.io/role"
-	LabelServiceRole        = "pgbouncer-aurora.io/service-role"
-	LabelWriter             = "pgbouncer-aurora.io/member-writer"
-	LabelReader             = "pgbouncer-aurora.io/member-reader"
-	LabelAny                = "pgbouncer-aurora.io/member-any"
-	LabelTraffic            = "pgbouncer-aurora.io/traffic"
-	LabelDbiResourceID      = "pgbouncer-aurora.io/dbi-resource-id"
-	LabelAppName            = "app.kubernetes.io/name"
-	LabelAppComponent       = "app.kubernetes.io/component"
-	LabelAppInstance        = "app.kubernetes.io/instance"
-	LabelAppManagedBy       = "app.kubernetes.io/managed-by"
-	LabelAppPartOf          = "app.kubernetes.io/part-of"
-	AnnotationClusterName   = "pgbouncer-aurora.io/cluster-name"
-	AnnotationConfigHash    = "pgbouncer-aurora.io/config-hash"
-	AnnotationAuthFileHash  = "pgbouncer-aurora.io/auth-file-hash"
-	AnnotationDbiResourceID = LabelDbiResourceID
-	ManagedByValue          = "pgbouncer-aurora-operator"
-	TrafficTrueValue        = "true"
-	TrafficFalseValue       = "false"
-	TrafficNoneValue        = "none"
-	AppNameValue            = "pgbouncer-aurora"
-	AppComponentValue       = "pgbouncer"
-	AppPartOfValue          = "pgbouncer-aurora"
+	LabelManagedBy         = "pgbouncer-aurora.io/managed-by"
+	LabelCluster           = "pgbouncer-aurora.io/cluster"
+	LabelInstance          = "pgbouncer-aurora.io/instance"
+	LabelRole              = "pgbouncer-aurora.io/role"
+	LabelServiceRole       = "pgbouncer-aurora.io/service-role"
+	LabelWriter            = "pgbouncer-aurora.io/member-writer"
+	LabelReader            = "pgbouncer-aurora.io/member-reader"
+	LabelAny               = "pgbouncer-aurora.io/member-any"
+	LabelTraffic           = "pgbouncer-aurora.io/traffic"
+	LabelDbiResourceID     = "pgbouncer-aurora.io/dbi-resource-id"
+	LabelAppName           = "app.kubernetes.io/name"
+	LabelAppComponent      = "app.kubernetes.io/component"
+	LabelAppInstance       = "app.kubernetes.io/instance"
+	LabelAppManagedBy      = "app.kubernetes.io/managed-by"
+	LabelAppPartOf         = "app.kubernetes.io/part-of"
+	AnnotationClusterName  = "pgbouncer-aurora.io/cluster-name"
+	AnnotationConfigHash   = "pgbouncer-aurora.io/config-hash"
+	AnnotationAuthFileHash = "pgbouncer-aurora.io/auth-file-hash"
+	// AnnotationAgentConfigHash records the complete rendered agent container
+	// configuration. It is deliberately separate from the PgBouncer config
+	// hash: a backend/config generation must reload in place, not roll Pods.
+	AnnotationAgentConfigHash = "pgbouncer-aurora.io/agent-config-hash"
+	AnnotationDbiResourceID   = LabelDbiResourceID
+	ManagedByValue            = "pgbouncer-aurora-operator"
+	TrafficTrueValue          = "true"
+	TrafficFalseValue         = "false"
+	TrafficNoneValue          = "none"
+	AppNameValue              = "pgbouncer-aurora"
+	AppComponentValue         = "pgbouncer"
+	AppPartOfValue            = "pgbouncer-aurora"
 
 	maxDNSLabelLength = 63
 	nameHashLength    = 10

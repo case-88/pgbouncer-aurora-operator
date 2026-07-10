@@ -21,6 +21,7 @@ type observation struct {
 	discovery       domain.DiscoveryResult
 	discoveryRan    bool
 	discoveryFailed bool
+	readyCounts     map[string]int32
 	health          map[string]domain.HealthStatus
 	monitorRan      bool
 	cachedHealth    bool
@@ -95,6 +96,10 @@ func (r *PgBouncerAuroraReconciler) observe(ctx context.Context, resource *v1alp
 		)
 		requestRDSMetadataRefresh(r.RDSMetadataRequests, resource, obs.discovery, resource.Status.LastKnownTopology.Instances, r.BlueGreenCache, log)
 	}
+	obs.readyCounts, err = r.observer().ReadyPodCountsForDiscovery(ctx, resource, obs.discovery.Instances)
+	if err != nil {
+		return obs, err
+	}
 
 	// The reconcile pump is the single prober: it evaluates health every pass,
 	// self-gated by healthFor (monitor interval, topology change, or pod
@@ -102,7 +107,7 @@ func (r *PgBouncerAuroraReconciler) observe(ctx context.Context, resource *v1alp
 	// is a plain cron that only enqueues reconciles; it no longer probes.
 	obs.health = observe.HealthFromStatus(resource.Status.Instances)
 	obs.cachedHealth = true
-	obs.health, obs.monitorRan, obs.cachedHealth, obs.monitorErr, err = r.healthFor(ctx, resource, obs.discovery, obs.discoveryRan, now)
+	obs.health, obs.monitorRan, obs.cachedHealth, obs.monitorErr, err = r.healthFor(ctx, resource, obs.discovery, obs.discoveryRan, obs.readyCounts, now)
 	if err != nil {
 		log.Error(err, "monitor errored")
 		return obs, err

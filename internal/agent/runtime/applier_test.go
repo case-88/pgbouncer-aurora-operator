@@ -153,6 +153,44 @@ type harness struct {
 	mu      sync.Mutex
 }
 
+type logEntry struct {
+	message string
+	values  map[string]any
+}
+
+type recordingLogSink struct {
+	mu      sync.Mutex
+	entries []logEntry
+}
+
+func (s *recordingLogSink) Init(logr.RuntimeInfo) {}
+
+func (s *recordingLogSink) Enabled(int) bool { return true }
+
+func (s *recordingLogSink) Info(_ int, message string, keysAndValues ...any) {
+	values := make(map[string]any, len(keysAndValues)/2)
+	for i := 0; i+1 < len(keysAndValues); i += 2 {
+		values[fmt.Sprint(keysAndValues[i])] = keysAndValues[i+1]
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entries = append(s.entries, logEntry{message: message, values: values})
+}
+
+func (s *recordingLogSink) Error(_ error, message string, keysAndValues ...any) {
+	s.Info(0, message, keysAndValues...)
+}
+
+func (s *recordingLogSink) WithValues(...any) logr.LogSink { return s }
+
+func (s *recordingLogSink) WithName(string) logr.LogSink { return s }
+
+func (s *recordingLogSink) snapshot() []logEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]logEntry(nil), s.entries...)
+}
+
 func newHarness() *harness {
 	h := &harness{admin: newFakeAdmin()}
 	h.applier = &Applier{
@@ -216,6 +254,36 @@ func TestReloadModeSkipsPause(t *testing.T) {
 	}
 	if ack := h.lastAck(); ack.AppliedGeneration != 1 || ack.LastError != "" {
 		t.Fatalf("last ack = %+v", ack)
+	}
+}
+
+func TestApplyCompletedLogsModeAndResumeDetails(t *testing.T) {
+	h := newHarness()
+	sink := &recordingLogSink{}
+	h.applier.Log = logr.New(sink)
+	h.admin.pauseRelease <- nil
+	run(t, h, func(ch chan<- contract.DesiredConfigMap) {
+		ch <- desired(1, contract.ApplyModePauseReloadResume, contract.KillPolicyNone)
+	})
+
+	var completed *logEntry
+	for _, entry := range sink.snapshot() {
+		if entry.message == "apply completed" {
+			entryCopy := entry
+			completed = &entryCopy
+		}
+	}
+	if completed == nil {
+		t.Fatal("apply completed log was not emitted")
+	}
+	if completed.values["mode"] != string(contract.ApplyModePauseReloadResume) {
+		t.Fatalf("completed mode = %#v", completed.values["mode"])
+	}
+	if completed.values["resumed"] != true {
+		t.Fatalf("completed resumed = %#v", completed.values["resumed"])
+	}
+	if completed.values["killedClients"] != 0 {
+		t.Fatalf("completed killedClients = %#v", completed.values["killedClients"])
 	}
 }
 

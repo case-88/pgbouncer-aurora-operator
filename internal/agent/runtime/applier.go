@@ -190,7 +190,8 @@ func (a *Applier) apply(ctx context.Context, d contract.DesiredConfigMap, incomi
 		if err := a.writeAndReload(applyCtx, d, applied, nil); err != nil {
 			return applied, spec, err
 		}
-		a.Log.Info("apply completed", "generation", spec.DesiredGeneration)
+		a.Log.Info("apply completed", "generation", spec.DesiredGeneration,
+			"mode", string(spec.ApplyMode), "resumed", false, "killedClients", 0)
 		return spec.DesiredGeneration, spec, nil
 	}
 	if spec.ApplyMode == contract.ApplyModeResume {
@@ -204,18 +205,22 @@ func (a *Applier) apply(ctx context.Context, d contract.DesiredConfigMap, incomi
 			return applied, spec, err
 		}
 		a.heldPausedAt = nil
-		a.Log.Info("apply completed: hold released", "generation", spec.DesiredGeneration)
+		a.Log.Info("apply completed: hold released", "generation", spec.DesiredGeneration,
+			"mode", string(spec.ApplyMode), "resumed", true, "killedClients", 0)
 		return spec.DesiredGeneration, spec, nil
 	}
 
 	pausedAt := a.clock()
+	killedClients := 0
 	a.reportStep(spec, applied, StepPause, &pausedAt)
 
 	pauseDone := make(chan error, 1)
 	go func() { pauseDone <- a.Admin.Pause(applyCtx) }()
 
 	if (spec.ApplyMode == contract.ApplyModePauseKillReloadResume || spec.ApplyMode == contract.ApplyModePauseKillReloadHold) && spec.KillPolicy != contract.KillPolicyNone {
-		if err := a.pauseKillSweep(applyCtx, spec, applied, pauseDone, &pausedAt); err != nil {
+		var err error
+		killedClients, err = a.pauseKillSweep(applyCtx, spec, applied, pauseDone, &pausedAt)
+		if err != nil {
 			a.resumeBestEffort(ctx)
 			return applied, spec, err
 		}
@@ -253,7 +258,8 @@ func (a *Applier) apply(ctx context.Context, d contract.DesiredConfigMap, incomi
 		a.heldPausedAt = &pausedAt
 		a.Log.Info("apply completed: holding paused for operator gate",
 			"generation", latest.Desired.DesiredGeneration,
-			"pausedFor", a.clock().Sub(pausedAt).String())
+			"mode", string(latest.Desired.ApplyMode), "resumed", false,
+			"killedClients", killedClients, "pausedFor", a.clock().Sub(pausedAt).String())
 		return latest.Desired.DesiredGeneration, latest.Desired, nil
 	}
 	a.reportStep(latest.Desired, applied, StepResume, &pausedAt)
@@ -265,7 +271,8 @@ func (a *Applier) apply(ctx context.Context, d contract.DesiredConfigMap, incomi
 	}
 	a.heldPausedAt = nil
 	a.Log.Info("apply completed", "generation", latest.Desired.DesiredGeneration,
-		"pausedFor", a.clock().Sub(pausedAt).String())
+		"mode", string(latest.Desired.ApplyMode), "resumed", true,
+		"killedClients", killedClients, "pausedFor", a.clock().Sub(pausedAt).String())
 	return latest.Desired.DesiredGeneration, latest.Desired, nil
 }
 
@@ -333,9 +340,10 @@ func pausePhaseTimeout(spec contract.DesiredConfig) time.Duration {
 // is skipped: the agent waits out the natural drain until T1 and then forces
 // with the same KILL. The admin exclusion means even that coarse KILL never
 // cuts the agent's control plane, so no separate legacy path is needed.
-func (a *Applier) pauseKillSweep(ctx context.Context, spec contract.DesiredConfig, applied int64, pauseDone <-chan error, pausedAt *time.Time) error {
+func (a *Applier) pauseKillSweep(ctx context.Context, spec contract.DesiredConfig, applied int64, pauseDone <-chan error, pausedAt *time.Time) (int, error) {
 	canKillClient := a.Admin.SupportsKillClient(ctx)
 	deadline := pausedAt.Add(pausePhaseTimeout(spec))
+	killedClients := 0
 
 	// Natural-drain grace: give in-flight transactions a moment to finish
 	// before killing. PAUSE completing here means a clean drain — nothing to
@@ -354,12 +362,12 @@ func (a *Applier) pauseKillSweep(ctx context.Context, spec contract.DesiredConfi
 			select {
 			case err := <-pauseDone:
 				if err != nil {
-					return fmt.Errorf("pause: %w", err)
+					return killedClients, fmt.Errorf("pause: %w", err)
 				}
-				return nil
+				return killedClients, nil
 			case <-time.After(drain):
 			case <-ctx.Done():
-				return fmt.Errorf("pause did not complete within %ds", spec.TimeoutSeconds)
+				return killedClients, fmt.Errorf("pause did not complete within %ds", spec.TimeoutSeconds)
 			}
 		}
 	}
@@ -372,7 +380,9 @@ func (a *Applier) pauseKillSweep(ctx context.Context, spec contract.DesiredConfi
 		// while PAUSE keeps the control session blocked.
 		a.reportStep(spec, applied, StepKillSweep, pausedAt)
 		if canKillClient {
-			if err := a.killSweep(ctx, spec.KillPolicy); err != nil {
+			killed, err := a.killSweep(ctx, spec.KillPolicy)
+			killedClients += killed
+			if err != nil {
 				a.Log.Error(err, "kill sweep failed; pause continues")
 			}
 		}
@@ -389,12 +399,12 @@ func (a *Applier) pauseKillSweep(ctx context.Context, spec contract.DesiredConfi
 		select {
 		case err := <-pauseDone:
 			if err != nil {
-				return fmt.Errorf("pause: %w", err)
+				return killedClients, fmt.Errorf("pause: %w", err)
 			}
-			return nil
+			return killedClients, nil
 		case <-ticker.C:
 		case <-ctx.Done():
-			return fmt.Errorf("pause did not complete within %ds", spec.TimeoutSeconds)
+			return killedClients, fmt.Errorf("pause did not complete within %ds", spec.TimeoutSeconds)
 		}
 	}
 }
@@ -402,12 +412,13 @@ func (a *Applier) pauseKillSweep(ctx context.Context, spec contract.DesiredConfi
 // killSweep terminates the client connections that block PAUSE completion.
 // Admin-console clients are always excluded so the agent cannot cut its own
 // control sessions.
-func (a *Applier) killSweep(ctx context.Context, policy contract.KillPolicy) error {
+func (a *Applier) killSweep(ctx context.Context, policy contract.KillPolicy) (int, error) {
 	clients, err := a.Admin.ShowClients(ctx)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	var killErr error
+	killedClients := 0
 	for _, client := range clients {
 		if client.Database == admin.AdminDatabase {
 			continue
@@ -419,9 +430,11 @@ func (a *Applier) killSweep(ctx context.Context, policy contract.KillPolicy) err
 			// Keep sweeping: the client may already be gone, and the
 			// next round retries anything genuinely stuck.
 			killErr = err
+			continue
 		}
+		killedClients++
 	}
-	return killErr
+	return killedClients, killErr
 }
 
 func (a *Applier) writeAndReload(ctx context.Context, d contract.DesiredConfigMap, applied int64, pausedAt *time.Time) error {

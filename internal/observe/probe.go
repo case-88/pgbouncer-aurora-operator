@@ -29,6 +29,13 @@ type Monitor interface {
 	ProbeSwitchoverMetadata(ctx context.Context, resource *v1alpha1.PgBouncerAurora, endpoint string, port int32) (SwitchoverProbe, error)
 }
 
+// ReadinessAwareMonitor consumes the readiness snapshot collected by the
+// Observer for the current reconcile pass. It is optional so test monitors and
+// other observation implementations can keep the small Monitor interface.
+type ReadinessAwareMonitor interface {
+	CheckWithReadiness(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instances []domain.InstanceObservation, readyByInstance map[string]int32) (map[string]domain.HealthStatus, error)
+}
+
 // Observer reads the world for one CR: Aurora topology (Discovery), backend
 // health and the blue/green probes (Monitor), pod readiness (Client), and the
 // blue/green deployment cache. Every method is pure observation — it looks and
@@ -88,24 +95,41 @@ func effectiveMonitorInterval(resource *v1alpha1.PgBouncerAurora, now metav1.Tim
 	return MonitorInterval(resource)
 }
 
-// PodReadinessChanged reports whether any instance's ready-pod count drifted
-// from the count recorded in status — a change that can flip traffic
-// eligibility even when the monitor is not otherwise due.
-func (o *Observer) PodReadinessChanged(ctx context.Context, resource *v1alpha1.PgBouncerAurora) (bool, error) {
-	readyCounts, err := o.ReadyPodCounts(ctx, resource)
-	if err != nil {
-		return false, err
+// ReadinessChanged compares an already observed readiness snapshot with the
+// counts recorded in status. It performs no Kubernetes read, so the same
+// snapshot can drive both monitor gating and topology planning.
+func ReadinessChanged(resource *v1alpha1.PgBouncerAurora, readyCounts map[string]int32) bool {
+	if resource == nil {
+		return false
+	}
+	remaining := make(map[string]int32, len(readyCounts))
+	for name, count := range readyCounts {
+		remaining[name] = count
 	}
 	for _, status := range resource.Status.Instances {
 		if status.InstanceName == "" {
 			continue
 		}
-		if readyCounts[status.InstanceName] != status.ReadyReplicas {
-			return true, nil
+		if readyReplicasForStatus(remaining, status.InstanceName, status.Role) != status.ReadyReplicas {
+			return true
 		}
-		delete(readyCounts, status.InstanceName)
+		delete(remaining, status.InstanceName)
 	}
-	return len(readyCounts) > 0, nil
+	// The fixed writer Pods are also counted under the static "writer" label.
+	// That alias is not an extra Aurora instance and must not look like a new
+	// readiness change after the status writer entry has been compared.
+	delete(remaining, render.WriterInstanceName)
+	return len(remaining) > 0
+}
+
+// CheckHealth lets the Observer pass the current readiness snapshot into a
+// production monitor without changing the Monitor interface used by tests and
+// alternate implementations.
+func (o *Observer) CheckHealth(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instances []domain.InstanceObservation, readyCounts map[string]int32) (map[string]domain.HealthStatus, error) {
+	if monitor, ok := o.Monitor.(ReadinessAwareMonitor); ok {
+		return monitor.CheckWithReadiness(ctx, resource, instances, readyCounts)
+	}
+	return o.Monitor.Check(ctx, resource, instances)
 }
 
 // ReadyPodCounts consumes the single readiness source (ReadyPodsByInstance)
@@ -120,6 +144,30 @@ func (o *Observer) ReadyPodCounts(ctx context.Context, resource *v1alpha1.PgBoun
 	for name, n := range counts {
 		if name != "" {
 			readyCounts[name] = int32(n)
+		}
+	}
+	for _, status := range resource.Status.Instances {
+		if status.Role != v1alpha1.RoleWriter || status.InstanceName == "" {
+			continue
+		}
+		if writerCount, ok := readyCounts[render.WriterInstanceName]; ok {
+			readyCounts[status.InstanceName] = writerCount
+		}
+	}
+	return readyCounts, nil
+}
+
+// ReadyPodCountsForDiscovery adds the discovered writer alias to the single
+// readiness snapshot. Fixed writer Pods use the static "writer" label while
+// control plans use the current Aurora writer instance name.
+func (o *Observer) ReadyPodCountsForDiscovery(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instances []domain.InstanceObservation) (map[string]int32, error) {
+	readyCounts, err := o.ReadyPodCounts(ctx, resource)
+	if err != nil {
+		return nil, err
+	}
+	if writerName := domain.SingleDiscoveredWriter(instances); writerName != "" {
+		if writerCount, ok := readyCounts[render.WriterInstanceName]; ok {
+			readyCounts[writerName] = writerCount
 		}
 	}
 	return readyCounts, nil
@@ -148,16 +196,34 @@ func (m ProbeMonitor) Check(ctx context.Context, resource *v1alpha1.PgBouncerAur
 	instances = enabledInstances(resource, instances)
 	jobCtx, cancel := context.WithTimeout(ctx, m.jobTimeout(resource, len(instances)))
 	defer cancel()
-	readyByInstance, err := m.readyPodsByInstance(jobCtx, resource)
+	rawReadyByInstance, err := m.readyPodsByInstance(jobCtx, resource)
 	if err != nil {
 		return nil, err
 	}
+	readyByInstance := make(map[string]int32, len(rawReadyByInstance))
+	for name, count := range rawReadyByInstance {
+		readyByInstance[name] = int32(count)
+	}
+	return m.checkWithReadiness(jobCtx, resource, instances, readyByInstance)
+}
+
+// CheckWithReadiness uses the pass-level readiness snapshot instead of listing
+// Pods again. The runtime calls this after observe has already collected the
+// readiness source for the same reconcile pass.
+func (m ProbeMonitor) CheckWithReadiness(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instances []domain.InstanceObservation, readyByInstance map[string]int32) (map[string]domain.HealthStatus, error) {
+	instances = enabledInstances(resource, instances)
+	jobCtx, cancel := context.WithTimeout(ctx, m.jobTimeout(resource, len(instances)))
+	defer cancel()
+	return m.checkWithReadiness(jobCtx, resource, instances, readyByInstance)
+}
+
+func (m ProbeMonitor) checkWithReadiness(jobCtx context.Context, resource *v1alpha1.PgBouncerAurora, instances []domain.InstanceObservation, readyByInstance map[string]int32) (map[string]domain.HealthStatus, error) {
 	factory := m.resolveDBFactory()
 	out := make(map[string]domain.HealthStatus, len(instances))
 	readyInstances := make([]domain.InstanceObservation, 0, len(instances))
 	for _, instance := range instances {
-		readyReplicas := int32(readyByInstance[instance.Name])
-		if readyByInstance[instance.Name] == 0 {
+		readyReplicas := readyReplicasForStatus(readyByInstance, instance.Name, instance.Role)
+		if readyReplicas == 0 {
 			out[instance.Name] = domain.HealthStatus{Healthy: false, FailureKind: domain.FailureKindPodNotReady, Reason: "pod not ready", ReadyReplicas: readyReplicas, PodsReady: false}
 			continue
 		}
@@ -188,7 +254,7 @@ func (m ProbeMonitor) Check(ctx context.Context, resource *v1alpha1.PgBouncerAur
 					results <- probeResult{name: instance.Name, err: fmt.Errorf("%s: %s", instance.Name, status.Reason)}
 					return
 				}
-				status.ReadyReplicas = int32(readyByInstance[instance.Name])
+				status.ReadyReplicas = readyReplicasForStatus(readyByInstance, instance.Name, instance.Role)
 				status.PodsReady = status.ReadyReplicas >= domain.DesiredReplicas(resource.Spec.PgBouncer, instance.Name)
 				select {
 				case results <- probeResult{name: instance.Name, status: status}:
@@ -235,6 +301,28 @@ func (m ProbeMonitor) Check(ctx context.Context, resource *v1alpha1.PgBouncerAur
 		}
 	}
 	return out, nil
+}
+
+// readyReplicasForRawInstance maps the fixed writer Deployment's static
+// instance label back to the discovered Aurora writer name. Readers keep their
+// own per-instance label. This keeps monitor health aligned with fixed-writer
+// readiness without changing the raw observation map.
+func readyReplicasForRawInstance(readyByInstance map[string]int, instanceName string, role v1alpha1.Role) int32 {
+	if role == v1alpha1.RoleWriter {
+		if count, ok := readyByInstance[render.WriterInstanceName]; ok {
+			return int32(count)
+		}
+	}
+	return int32(readyByInstance[instanceName])
+}
+
+func readyReplicasForStatus(readyByInstance map[string]int32, instanceName string, role v1alpha1.Role) int32 {
+	if role == v1alpha1.RoleWriter {
+		if count, ok := readyByInstance[render.WriterInstanceName]; ok {
+			return count
+		}
+	}
+	return readyByInstance[instanceName]
 }
 
 func enabledInstances(resource *v1alpha1.PgBouncerAurora, instances []domain.InstanceObservation) []domain.InstanceObservation {

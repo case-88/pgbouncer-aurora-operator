@@ -101,7 +101,7 @@ func (a *WriterApplier) ApplyDesiredConfigMap(ctx context.Context, owner *v1alph
 
 // Ensure publishes the desired ConfigMap (bumping the generation only on
 // real change) and converges the writer deployment.
-func (a *WriterApplier) Ensure(ctx context.Context, owner *v1alpha1.PgBouncerAurora, slot control.WriterTarget, agentVersion int, agentImage string) error {
+func (a *WriterApplier) Ensure(ctx context.Context, owner *v1alpha1.PgBouncerAurora, slot control.WriterTarget, agentVersion int, agentImage, agentConfigHash string, applyAgentConfig bool) error {
 	manager, err := a.managerSecret(ctx, owner)
 	if err != nil {
 		return err
@@ -123,13 +123,13 @@ func (a *WriterApplier) Ensure(ctx context.Context, owner *v1alpha1.PgBouncerAur
 			"backendHost", slot.Host,
 			"applyMode", string(slot.ApplyMode))
 	}
-	return a.ensureDeployment(ctx, owner, agentImage)
+	return a.ensureDeployment(ctx, owner, agentImage, agentConfigHash, applyAgentConfig)
 }
 
 // EnsureDeployment renders the writer with the image already selected by
 // control. It does not publish or change the writer backend configuration.
-func (a *WriterApplier) EnsureDeployment(ctx context.Context, owner *v1alpha1.PgBouncerAurora, agentImage string) error {
-	return a.ensureDeployment(ctx, owner, agentImage)
+func (a *WriterApplier) EnsureDeployment(ctx context.Context, owner *v1alpha1.PgBouncerAurora, agentImage, agentConfigHash string, applyAgentConfig bool) error {
+	return a.ensureDeployment(ctx, owner, agentImage, agentConfigHash, applyAgentConfig)
 }
 
 func (a *WriterApplier) currentConfigMap(ctx context.Context, owner *v1alpha1.PgBouncerAurora) (*corev1.ConfigMap, error) {
@@ -185,7 +185,7 @@ func (a *WriterApplier) applyConfigMap(ctx context.Context, owner *v1alpha1.PgBo
 // API-server-defaulted object, avoiding a permanent update loop.
 const writerHashAnnotation = "pgbouncer-aurora.io/writer-hash"
 
-func (a *WriterApplier) ensureDeployment(ctx context.Context, owner *v1alpha1.PgBouncerAurora, agentImage string) error {
+func (a *WriterApplier) ensureDeployment(ctx context.Context, owner *v1alpha1.PgBouncerAurora, agentImage, agentConfigHash string, applyAgentConfig bool) error {
 	var existing appsv1.Deployment
 	key := types.NamespacedName{Namespace: owner.Namespace, Name: render.WriterName(owner)}
 	getErr := a.Client.Get(ctx, key, &existing)
@@ -197,7 +197,10 @@ func (a *WriterApplier) ensureDeployment(ctx context.Context, owner *v1alpha1.Pg
 	if agentImage == "" {
 		agentImage = a.EffectiveAgentImage(owner)
 	}
-	desired := render.WriterDeployment(owner, agentImage)
+	desired := render.WriterDeployment(owner, agentImage, agentConfigHash)
+	if exists && !applyAgentConfig {
+		render.PreserveAgentConfiguration(desired, &existing)
+	}
 	hash, err := hashDeploymentSpec(desired)
 	if err != nil {
 		return err

@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -67,7 +68,14 @@ func (r *PgBouncerAuroraReconciler) applyDesiredWorkloads(ctx context.Context, r
 			}
 			name := render.InstanceResourceName(resource.Name, instance.Name)
 			image := agentUpgrade.ImageFor(name, r.Writer.EffectiveAgentImage(resource))
-			objects = append(objects, render.ReaderAgentDeployment(input, image))
+			configHash := agentUpgrade.ConfigHashFor(name, render.AgentConfigurationHash(resource, r.Writer.EffectiveAgentImage(resource), name))
+			deployment := render.ReaderAgentDeployment(input, image, configHash)
+			if !agentUpgrade.ShouldApplyConfig(name) {
+				if err := r.preserveExistingAgentConfiguration(ctx, deployment); err != nil {
+					return err
+				}
+			}
+			objects = append(objects, deployment)
 		} else {
 			objects = append(objects,
 				render.ConfigMap(resource, instance.InstanceObservation),
@@ -85,6 +93,57 @@ func (r *PgBouncerAuroraReconciler) applyDesiredWorkloads(ctx context.Context, r
 	}
 	if err := r.cleanupDisabledInstanceResources(ctx, resource, plan); err != nil {
 		return err
+	}
+	if err := r.applyObsoleteReaderAgentUpgrades(ctx, resource, agentUpgrade); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (r *PgBouncerAuroraReconciler) preserveExistingAgentConfiguration(ctx context.Context, desired *appsv1.Deployment) error {
+	existing := &appsv1.Deployment{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(desired), existing); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	render.PreserveAgentConfiguration(desired, existing)
+	return nil
+}
+
+// applyObsoleteReaderAgentUpgrades consumes only values explicitly planned by
+// control. Smart therefore changes one selected reader, Rollout changes every
+// obsolete reader, and None preserves the live configuration.
+func (r *PgBouncerAuroraReconciler) applyObsoleteReaderAgentUpgrades(ctx context.Context, resource *v1alpha1.PgBouncerAurora, upgrade control.AgentUpgradePlan) error {
+	for _, name := range upgrade.ObsoleteDeployments {
+		if name == upgrade.CleanupDeployment {
+			continue
+		}
+		if !upgrade.ShouldApplyConfig(name) {
+			continue
+		}
+		image, imagePlanned := upgrade.Images[name]
+		configHash, configPlanned := upgrade.ConfigHashes[name]
+		if !imagePlanned || !configPlanned {
+			continue
+		}
+		deployment := &appsv1.Deployment{}
+		if err := r.Get(ctx, client.ObjectKey{Namespace: resource.Namespace, Name: name}, deployment); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return err
+		}
+		desired := deployment.DeepCopy()
+		render.ApplyAgentConfiguration(desired, resource, image, name, configHash)
+		if podTemplateSemanticallyEqual(deployment.Spec.Template, desired.Spec.Template) &&
+			deployment.Annotations[render.AnnotationAgentConfigHash] == desired.Annotations[render.AnnotationAgentConfigHash] {
+			continue
+		}
+		if err := apply.Object(ctx, r.Client, desired); err != nil {
+			return err
+		}
 	}
 	return nil
 }

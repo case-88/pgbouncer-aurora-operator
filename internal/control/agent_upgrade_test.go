@@ -46,6 +46,7 @@ func TestDecideAgentUpgradeSmartWaitsForPreviousDeployment(t *testing.T) {
 		{name: "health", mutate: func(state *AgentDeploymentState) { state.Healthy = false }},
 		{name: "ack", mutate: func(state *AgentDeploymentState) { state.Converged = false }},
 		{name: "contract", mutate: func(state *AgentDeploymentState) { state.ContractCompatible = false }},
+		{name: "image pull", mutate: func(state *AgentDeploymentState) { state.FailureReason = "pod-1: agent-init: ImagePullBackOff" }},
 	}
 
 	for _, tt := range tests {
@@ -90,6 +91,46 @@ func TestDecideAgentUpgradeSmartSelectsWriterLast(t *testing.T) {
 	wantCompleted := []string{"sample-reader-db-a", "sample-reader-db-b"}
 	if !reflect.DeepEqual(plan.CompletedDeployments, wantCompleted) {
 		t.Fatalf("completed = %#v, want %#v", plan.CompletedDeployments, wantCompleted)
+	}
+}
+
+func TestDecideAgentUpgradeSmartSelectsMissingAgentConfigurationRecord(t *testing.T) {
+	input := smartUpgradeInput()
+	reader := readyAgentDeployment("sample-reader-db-a", "db-a", false, "agent:new")
+	reader.CurrentConfigHash = ""
+	reader.DesiredConfigHash = "agent-config:new"
+	input.Deployments = []AgentDeploymentState{
+		reader,
+		readyAgentDeployment("sample-writer", "writer", true, "agent:new"),
+	}
+
+	plan := DecideAgentUpgrade(input)
+	if plan.SelectedDeployment != "sample-reader-db-a" {
+		t.Fatalf("selected deployment = %q, want reader with missing config record", plan.SelectedDeployment)
+	}
+	if got := plan.Images[reader.Name]; got != "agent:new" {
+		t.Fatalf("selected image = %q, want unchanged image", got)
+	}
+	if got := plan.ConfigHashFor(reader.Name, ""); got != "agent-config:new" {
+		t.Fatalf("selected config hash = %q, want target record", got)
+	}
+}
+
+func TestDecideAgentUpgradeSmartSelectsObsoleteReaderBeforeActiveReaderAndWriter(t *testing.T) {
+	input := smartUpgradeInput()
+	input.ObsoleteDeployments = []string{"sample-reader-db-old"}
+	input.Deployments = []AgentDeploymentState{
+		readyAgentDeployment("sample-writer", "writer", true, "agent:new"),
+		readyAgentDeployment("sample-reader-db-active", "db-active", false, "agent:new"),
+		readyAgentDeployment("sample-reader-db-old", "db-old", false, "agent:old"),
+	}
+
+	plan := DecideAgentUpgrade(input)
+	if plan.SelectedDeployment != "sample-reader-db-old" {
+		t.Fatalf("selected deployment = %q, want obsolete reader first", plan.SelectedDeployment)
+	}
+	if !reflect.DeepEqual(plan.PendingDeployments, []string{"sample-reader-db-old"}) {
+		t.Fatalf("pending deployments = %#v", plan.PendingDeployments)
 	}
 }
 
@@ -225,6 +266,9 @@ func TestDecideAgentUpgradePreservesNoneAndRollout(t *testing.T) {
 	if none.Images["existing"] != "agent:old" || none.Images["new"] != "agent:new" {
 		t.Fatalf("None images = %#v", none.Images)
 	}
+	if none.ShouldApplyConfig("existing") || !none.ShouldApplyConfig("new") {
+		t.Fatalf("None apply config = %#v", none.ApplyConfig)
+	}
 	if !none.Complete || none.CleanupDeployment != "" {
 		t.Fatalf("None policy changed by lifecycle metadata: %#v", none)
 	}
@@ -241,9 +285,87 @@ func TestDecideAgentUpgradePreservesNoneAndRollout(t *testing.T) {
 		if rollout.Images["existing"] != "agent:new" || rollout.Images["new"] != "agent:new" {
 			t.Fatalf("Rollout images for policy %q = %#v", policy, rollout.Images)
 		}
+		if !rollout.ShouldApplyConfig("existing") || !rollout.ShouldApplyConfig("new") {
+			t.Fatalf("Rollout apply config for policy %q = %#v", policy, rollout.ApplyConfig)
+		}
 		if !rollout.Complete || rollout.CleanupDeployment != "" {
 			t.Fatalf("Rollout policy %q changed by lifecycle metadata: %#v", policy, rollout)
 		}
+	}
+}
+
+func TestDecideAgentUpgradeImageChangePolicyMatrix(t *testing.T) {
+	baseStates := []AgentDeploymentState{
+		readyAgentDeployment("sample-reader-db-a", "db-a", false, "agent:old"),
+		readyAgentDeployment("sample-writer", "writer", true, "agent:old"),
+	}
+	tests := []struct {
+		name              string
+		policy            v1alpha1.AgentUpgradePolicy
+		wantSelected      string
+		wantComplete      bool
+		wantExistingImg   string
+		wantWriterImg     string
+		wantExistingApply bool
+		wantWriterApply   bool
+	}{
+		{
+			name:              "none keeps existing image",
+			policy:            v1alpha1.AgentUpgradeNone,
+			wantComplete:      true,
+			wantExistingImg:   "agent:old",
+			wantWriterImg:     "agent:old",
+			wantExistingApply: false,
+			wantWriterApply:   false,
+		},
+		{
+			name:              "rollout changes every image",
+			policy:            v1alpha1.AgentUpgradeRollout,
+			wantComplete:      true,
+			wantExistingImg:   "agent:new",
+			wantWriterImg:     "agent:new",
+			wantExistingApply: true,
+			wantWriterApply:   true,
+		},
+		{
+			name:              "smart changes one reader",
+			policy:            v1alpha1.AgentUpgradeSmart,
+			wantSelected:      "sample-reader-db-a",
+			wantExistingImg:   "agent:new",
+			wantWriterImg:     "agent:old",
+			wantExistingApply: true,
+			wantWriterApply:   false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := AgentUpgradeInput{
+				Policy:       tt.policy,
+				DesiredImage: "agent:new",
+				WindowOpen:   true,
+				Deployments:  append([]AgentDeploymentState(nil), baseStates...),
+			}
+			plan := DecideAgentUpgrade(input)
+			if plan.SelectedDeployment != tt.wantSelected {
+				t.Fatalf("selected deployment = %q, want %q", plan.SelectedDeployment, tt.wantSelected)
+			}
+			if plan.Complete != tt.wantComplete {
+				t.Fatalf("complete = %v, want %v", plan.Complete, tt.wantComplete)
+			}
+			if got := plan.Images["sample-reader-db-a"]; got != tt.wantExistingImg {
+				t.Fatalf("reader image = %q, want %q", got, tt.wantExistingImg)
+			}
+			if got := plan.Images["sample-writer"]; got != tt.wantWriterImg {
+				t.Fatalf("writer image = %q, want %q", got, tt.wantWriterImg)
+			}
+			if got := plan.ShouldApplyConfig("sample-reader-db-a"); got != tt.wantExistingApply {
+				t.Fatalf("reader apply = %v, want %v", got, tt.wantExistingApply)
+			}
+			if got := plan.ShouldApplyConfig("sample-writer"); got != tt.wantWriterApply {
+				t.Fatalf("writer apply = %v, want %v", got, tt.wantWriterApply)
+			}
+		})
 	}
 }
 
@@ -262,6 +384,8 @@ func readyAgentDeployment(name, instance string, writer bool, image string) Agen
 		Writer:             writer,
 		Exists:             true,
 		CurrentImage:       image,
+		CurrentConfigHash:  "config:" + image,
+		DesiredConfigHash:  "config:agent:new",
 		Healthy:            true,
 		Converged:          true,
 		ContractCompatible: true,

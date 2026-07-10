@@ -106,6 +106,50 @@ func (f *recordingMonitor) ProbeSwitchoverMetadata(ctx context.Context, resource
 	return observe.SwitchoverProbe{}, nil
 }
 
+func TestObserveAndDecideShareReadinessSnapshot(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	resource := sampleResource()
+	pod := readyManagedPod(resource, "writer-pod", "writer")
+	listCalls := 0
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(resource, pod).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*corev1.PodList); ok {
+				listCalls++
+			}
+			return c.List(ctx, list, opts...)
+		},
+	}).Build()
+	reconciler := &PgBouncerAuroraReconciler{
+		Client: k8sClient,
+		Scheme: scheme,
+		Discovery: fakeDiscovery{result: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{
+			Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleWriter,
+		}}}},
+		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{
+			"db-1": {Healthy: true, ReadyReplicas: 1, PodsReady: true},
+		}},
+	}
+
+	obs, err := reconciler.observe(ctx, resource, metav1.Now(), logr.Discard())
+	if err != nil {
+		t.Fatalf("observe failed: %v", err)
+	}
+	if listCalls != 1 {
+		t.Fatalf("pod list calls after observe = %d, want 1", listCalls)
+	}
+	if obs.readyCounts["writer"] != 1 || obs.readyCounts["db-1"] != 1 {
+		t.Fatalf("readiness snapshot = %#v", obs.readyCounts)
+	}
+
+	if _, _, err := reconciler.decide(ctx, resource, obs, metav1.Now()); err != nil {
+		t.Fatalf("decide failed: %v", err)
+	}
+	if listCalls != 1 {
+		t.Fatalf("pod list calls after decide = %d, want 1", listCalls)
+	}
+}
+
 func TestReconcileCreatesInstanceAndRoleResources(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)

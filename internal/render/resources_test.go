@@ -571,7 +571,7 @@ func TestWorkloadOverridesLayerAcrossWriterReaderInstance(t *testing.T) {
 	}}
 
 	// Writer takes its replicas override but inherits the common nodeSelector.
-	wd := WriterDeployment(owner, "agent:img")
+	wd := WriterDeployment(owner, "agent:img", AgentConfigurationHash(owner, "agent:img", WriterName(owner)))
 	if wd.Spec.Replicas == nil || *wd.Spec.Replicas != 3 {
 		t.Fatalf("writer.replicas override should apply: %#v", wd.Spec.Replicas)
 	}
@@ -591,5 +591,65 @@ func TestWorkloadOverridesLayerAcrossWriterReaderInstance(t *testing.T) {
 		InstanceObservation: domain.InstanceObservation{Name: "db-2", Role: domain.RoleReader}, Replicas: 1}})
 	if ns := rd2.Spec.Template.Spec.NodeSelector; ns["pool"] != "common" || ns["role"] != "reader" || ns["instance"] != "db-2" {
 		t.Fatalf("db-2 nodeSelector should merge common+reader+instance: %v", ns)
+	}
+}
+
+func TestAgentConfigurationHashIsRecordedSeparatelyFromPgBouncerConfig(t *testing.T) {
+	owner := &v1alpha1.PgBouncerAurora{}
+	owner.Name = "sample"
+	instance := domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-1"}, Replicas: 1}
+	name := InstanceResourceName(owner.Name, instance.Name)
+	hash := AgentConfigurationHash(owner, "agent:new", name)
+
+	deployment := ReaderAgentDeployment(InstanceRenderInput{Owner: owner, Instance: instance}, "agent:new", hash)
+	if got := deployment.Annotations[AnnotationAgentConfigHash]; got != hash {
+		t.Fatalf("deployment agent hash = %q, want %q", got, hash)
+	}
+	if got := deployment.Spec.Template.Annotations[AnnotationAgentConfigHash]; got != hash {
+		t.Fatalf("template agent hash = %q, want %q", got, hash)
+	}
+	if _, found := deployment.Spec.Template.Annotations[AnnotationConfigHash]; found {
+		t.Fatalf("PgBouncer config hash must not trigger agent-managed rollout: %#v", deployment.Spec.Template.Annotations)
+	}
+}
+
+func TestPreserveAgentConfigurationKeepsLiveTemplate(t *testing.T) {
+	owner := &v1alpha1.PgBouncerAurora{}
+	owner.Name = "sample"
+	instance := domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-1"}, Replicas: 1}
+	name := InstanceResourceName(owner.Name, instance.Name)
+	oldHash := AgentConfigurationHash(owner, "agent:old", name)
+	newHash := AgentConfigurationHash(owner, "agent:new", name)
+	existing := ReaderAgentDeployment(InstanceRenderInput{Owner: owner, Instance: instance}, "agent:old", oldHash)
+	desired := ReaderAgentDeployment(InstanceRenderInput{Owner: owner, Instance: instance}, "agent:new", newHash)
+
+	PreserveAgentConfiguration(desired, existing)
+	if got := AgentContainerImage(desired); got != "agent:old" {
+		t.Fatalf("preserved agent image = %q, want agent:old", got)
+	}
+	if got := desired.Spec.Template.Annotations[AnnotationAgentConfigHash]; got != oldHash {
+		t.Fatalf("preserved template hash = %q, want %q", got, oldHash)
+	}
+	if got := desired.Annotations[AnnotationAgentConfigHash]; got != oldHash {
+		t.Fatalf("preserved deployment hash = %q, want %q", got, oldHash)
+	}
+}
+
+func TestApplyAgentConfigurationDoesNotDuplicateVolumes(t *testing.T) {
+	owner := &v1alpha1.PgBouncerAurora{}
+	owner.Name = "sample"
+	instance := domain.InstancePlan{InstanceObservation: domain.InstanceObservation{Name: "db-1"}, Replicas: 1}
+	deployment := ReaderAgentDeployment(InstanceRenderInput{Owner: owner, Instance: instance}, "agent:old", "old-hash")
+	ApplyAgentConfiguration(deployment, owner, "agent:new", InstanceResourceName(owner.Name, instance.Name), "new-hash")
+
+	seen := make(map[string]struct{}, len(deployment.Spec.Template.Spec.Volumes))
+	for _, volume := range deployment.Spec.Template.Spec.Volumes {
+		if _, found := seen[volume.Name]; found {
+			t.Fatalf("duplicate volume name %q in rendered deployment", volume.Name)
+		}
+		seen[volume.Name] = struct{}{}
+	}
+	if got := AgentContainerImage(deployment); got != "agent:new" {
+		t.Fatalf("updated agent image = %q, want agent:new", got)
 	}
 }

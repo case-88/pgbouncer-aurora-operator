@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
@@ -78,6 +79,62 @@ func TestProbeMonitorDirectDBHealthy(t *testing.T) {
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestProbeMonitorCheckWithReadinessDoesNotListPods(t *testing.T) {
+	resource, baseClient := monitorTestResource(t)
+	db, mock := newMockDB(t)
+	defer func() { _ = db.Close() }()
+	mock.ExpectQuery("select pg_is_in_recovery").WillReturnRows(sqlmock.NewRows([]string{"pg_is_in_recovery", "transaction_read_only"}).AddRow(false, false))
+	factory := &mapDBFactory{dbs: map[string]*sql.DB{"db-1.example": db}}
+	listCalls := 0
+	client := fake.NewClientBuilder().WithScheme(baseClient.Scheme()).WithObjects(
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "db-auth", Namespace: "default"}, Data: map[string][]byte{
+			"discovery_username": []byte("svc"),
+			"admin_username":     []byte("adm"),
+			"admin_password":     []byte("apw"),
+			"discovery_password": []byte("pw"),
+		}},
+	).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*corev1.PodList); ok {
+				listCalls++
+			}
+			return c.List(ctx, list, opts...)
+		},
+	}).Build()
+	monitor := ProbeMonitor{Client: client, DBFactory: factory}
+	result, err := monitor.CheckWithReadiness(context.Background(), resource, []domain.InstanceObservation{{Name: "db-1", Endpoint: "db-1.example", Role: domain.RoleWriter}}, map[string]int32{"db-1": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result["db-1"].Healthy {
+		t.Fatalf("health = %#v", result["db-1"])
+	}
+	if listCalls != 0 {
+		t.Fatalf("pod list calls = %d, want 0", listCalls)
+	}
+}
+
+func TestReadyReplicasForInstanceUsesFixedWriterLabel(t *testing.T) {
+	raw := map[string]int{
+		render.WriterInstanceName: 2,
+		"db-reader":               1,
+	}
+	if got := readyReplicasForRawInstance(raw, "db-writer", v1alpha1.RoleWriter); got != 2 {
+		t.Fatalf("fixed writer ready replicas = %d, want 2", got)
+	}
+	if got := readyReplicasForRawInstance(raw, "db-reader", v1alpha1.RoleReader); got != 1 {
+		t.Fatalf("reader ready replicas = %d, want 1", got)
+	}
+
+	status := map[string]int32{
+		render.WriterInstanceName: 2,
+		"db-reader":               1,
+	}
+	if got := readyReplicasForStatus(status, "db-writer", v1alpha1.RoleWriter); got != 2 {
+		t.Fatalf("fixed writer status replicas = %d, want 2", got)
 	}
 }
 

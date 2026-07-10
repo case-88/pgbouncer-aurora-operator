@@ -71,3 +71,13 @@ func TestConverged(t *testing.T) {
 		t.Fatal("applied generation must count as converged")
 	}
 }
+
+func TestMinSupportedContractVersionUsesLowestAck(t *testing.T) {
+	acks := []PodAck{
+		{Pod: "reader-1", HasAck: true, Ack: contract.AgentAck{SupportedContractVersion: 2}},
+		{Pod: "reader-2", HasAck: true, Ack: contract.AgentAck{SupportedContractVersion: 1}},
+	}
+	if got := MinSupportedContractVersion(acks); got != 1 {
+		t.Fatalf("minimum supported contract version = %d, want 1", got)
+	}
+}

@@ -9,7 +9,6 @@ import (
 	"github.com/robfig/cron/v3"
 	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
@@ -95,11 +94,8 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 	}
 
 	window := evaluateAgentUpgradeWindow(resource.Spec.Agent.UpgradePolicy, resource.Spec.Agent.UpgradeWindow, now.Time)
-	deployments := &appsv1.DeploymentList{}
-	if err := r.List(ctx, deployments, client.InNamespace(resource.Namespace), client.MatchingLabels{
-		render.LabelManagedBy: render.ManagedByValue,
-		render.LabelCluster:   render.ClusterLabelValue(resource.Name),
-	}); err != nil {
+	deployments, err := observe.ManagedDeployments(ctx, r.Client, resource)
+	if err != nil {
 		return agentUpgradeProjection{}, err
 	}
 	byName := make(map[string]*appsv1.Deployment, len(deployments.Items))
@@ -108,6 +104,7 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 		byName[deployment.Name] = deployment
 	}
 
+	targetImage := r.Writer.EffectiveAgentImage(resource)
 	states := make([]control.AgentDeploymentState, 0, len(plan.Instances)+1)
 	for _, instance := range activePlanInstances(plan.Instances) {
 		if instance.Role == v1alpha1.RoleWriter {
@@ -119,6 +116,10 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 			return agentUpgradeProjection{}, err
 		}
 		acks := observe.ForInstance(fwCtx.acks, instance.Name)
+		failureReason, err := observe.AgentImagePullFailure(ctx, r.Client, byName[name])
+		if err != nil {
+			return agentUpgradeProjection{}, err
+		}
 		states = append(states, observedAgentDeployment(
 			name,
 			instance.Name,
@@ -127,11 +128,17 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 			instance.Healthy && domain.InstanceAllPodsReady(instance),
 			acks,
 			published.Generation,
+			render.AgentConfigurationHash(resource, targetImage, name),
+			failureReason,
 		))
 	}
 
 	writerName := render.WriterName(resource)
 	writerAcks := observe.ForInstance(fwCtx.acks, render.WriterInstanceName)
+	writerFailureReason, err := observe.AgentImagePullFailure(ctx, r.Client, byName[writerName])
+	if err != nil {
+		return agentUpgradeProjection{}, err
+	}
 	writerState := observedAgentDeployment(
 		writerName,
 		render.WriterInstanceName,
@@ -140,6 +147,8 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 		plannedWriterHealthy(plan),
 		writerAcks,
 		fwCtx.published.Generation,
+		render.AgentConfigurationHash(resource, targetImage, writerName),
+		writerFailureReason,
 	)
 	states = append(states, writerState)
 
@@ -156,10 +165,45 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 			Now:                     now,
 		})
 	}
+	// An obsolete reader remains a live Deployment throughout retention. Keep it
+	// in Smart's reader-first sequence until it is due for deletion; otherwise a
+	// reader left behind by a writer promotion can never receive the agent update.
+	for _, name := range retiredReaders.ObsoleteDeployments {
+		if name == retiredReaders.CleanupDeployment || agentDeploymentStateExists(states, name) {
+			continue
+		}
+		deployment := byName[name]
+		if deployment == nil {
+			continue
+		}
+		instanceName := deployment.Labels[render.LabelInstance]
+		if instanceName == "" {
+			continue
+		}
+		published, err := r.Writer.PublishedFor(ctx, resource, name)
+		if err != nil {
+			return agentUpgradeProjection{}, err
+		}
+		failureReason, err := observe.AgentImagePullFailure(ctx, r.Client, deployment)
+		if err != nil {
+			return agentUpgradeProjection{}, err
+		}
+		states = append(states, observedAgentDeployment(
+			name,
+			instanceName,
+			false,
+			deployment,
+			retiredReaderHealthy(plan, instanceName),
+			observe.ForInstance(fwCtx.acks, instanceName),
+			published.Generation,
+			render.AgentConfigurationHash(resource, targetImage, name),
+			failureReason,
+		))
+	}
 
 	upgradePlan := control.DecideAgentUpgrade(control.AgentUpgradeInput{
 		Policy:              resource.Spec.Agent.UpgradePolicy,
-		DesiredImage:        r.Writer.EffectiveAgentImage(resource),
+		DesiredImage:        targetImage,
 		WindowOpen:          window.Open && window.Err == nil,
 		Hold:                plan.Frozen,
 		HoldReason:          "topology plan is frozen",
@@ -171,13 +215,22 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 	if window.Err != nil {
 		upgradePlan.Reasons = []string{"invalid maintenance window: " + window.Err.Error()}
 	}
-	status := agentUpgradeStatus(upgradePlan, r.Writer.EffectiveAgentImage(resource), window)
+	status := agentUpgradeStatus(upgradePlan, targetImage, window)
 	return agentUpgradeProjection{
 		Plan:           upgradePlan,
 		Status:         status,
 		RetiredReaders: retiredReaders,
 		RequeueAfter:   agentUpgradeRequeueAfter(upgradePlan, window, now.Time),
 	}, nil
+}
+
+func agentDeploymentStateExists(states []control.AgentDeploymentState, name string) bool {
+	for _, state := range states {
+		if state.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func plannedReaderInstances(plan control.Output) []string {
@@ -241,6 +294,8 @@ func observedAgentDeployment(
 	backendHealthy bool,
 	acks []observe.PodAck,
 	desiredGeneration int64,
+	desiredConfigHash string,
+	failureReason string,
 ) control.AgentDeploymentState {
 	return control.AgentDeploymentState{
 		Name:               name,
@@ -248,10 +303,24 @@ func observedAgentDeployment(
 		Writer:             writer,
 		Exists:             deployment != nil,
 		CurrentImage:       render.AgentContainerImage(deployment),
+		CurrentConfigHash:  agentConfigurationHash(deployment),
+		DesiredConfigHash:  desiredConfigHash,
 		Healthy:            backendHealthy && deploymentRolloutHealthy(deployment),
 		Converged:          observe.Converged(acks, desiredGeneration),
 		ContractCompatible: observe.MinSupportedContractVersion(acks) >= contract.CurrentContractVersion,
+		FailureReason:      failureReason,
 	}
+}
+
+func agentConfigurationHash(deployment *appsv1.Deployment) string {
+	if deployment == nil {
+		return ""
+	}
+	hash := deployment.Spec.Template.Annotations[render.AnnotationAgentConfigHash]
+	if hash == "" || deployment.Annotations[render.AnnotationAgentConfigHash] != hash {
+		return ""
+	}
+	return hash
 }
 
 func deploymentRolloutHealthy(deployment *appsv1.Deployment) bool {
@@ -271,6 +340,15 @@ func deploymentRolloutHealthy(deployment *appsv1.Deployment) bool {
 func plannedWriterHealthy(plan control.Output) bool {
 	for _, instance := range activePlanInstances(plan.Instances) {
 		if instance.Role == v1alpha1.RoleWriter {
+			return instance.Healthy
+		}
+	}
+	return false
+}
+
+func retiredReaderHealthy(plan control.Output, instanceName string) bool {
+	for _, instance := range activePlanInstances(plan.Instances) {
+		if instance.Name == instanceName {
 			return instance.Healthy
 		}
 	}
@@ -310,8 +388,6 @@ func agentUpgradeStatus(plan control.AgentUpgradePlan, targetImage string, windo
 		case plan.CleanupDeployment != "":
 			status.Phase = agentUpgradePhaseCleaningRetiredReader
 			status.CurrentDeployment = plan.CleanupDeployment
-		case len(plan.ObsoleteDeployments) > 0:
-			status.Phase = agentUpgradePhaseWaitingForRetiredReader
 		case plan.WaitingForWindow:
 			status.Phase = agentUpgradePhaseWaitingForWindow
 		case plan.Held:
@@ -320,6 +396,8 @@ func agentUpgradeStatus(plan control.AgentUpgradePlan, targetImage string, windo
 			status.Phase = agentUpgradePhaseUpgrading
 		case plan.InProgressDeployment != "":
 			status.Phase = agentUpgradePhaseWaitingForAgent
+		case len(plan.ObsoleteDeployments) > 0:
+			status.Phase = agentUpgradePhaseWaitingForRetiredReader
 		default:
 			status.Phase = agentUpgradePhasePending
 		}
