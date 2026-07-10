@@ -46,6 +46,7 @@ type PgBouncerAuroraReconciler struct {
 	RDSMetadataRequests     chan<- RDSMetadataRefreshRequest
 	MetadataCompletions     *observe.RDSMetadataCompletions
 	Ownership               *OwnershipManager
+	FastModeWindows         *FastModeWindowRegistry
 
 	// Writer enables the v0.3 writer path when non-nil: the
 	// writer role is served by <cr>-writer with the config-agent, and no
@@ -159,6 +160,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 	resource = resource.DeepCopy()
 	resource.Status.FailoverWindow = decision.FailoverWindow
+	r.registerFastModeWindow(resource, now)
 	plan := r.stripPerInstanceWriterMembership(decision.Planner)
 	// The control layer is pure and never logs; its decision reasoning surfaces
 	// here at V(1) under the decide voice so the "why" behind a writer/reader/
@@ -240,6 +242,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		if err := r.finishWriter(ctx, resource, fwCtx, obs, plan, agentUpgrade, now, log); err != nil {
 			return ctrl.Result{}, err
 		}
+		r.registerFastModeWindow(resource, now)
 	}
 	if err := r.ensureClaimOwner(ctx, resource, metav1.Now(), log); err != nil {
 		if IsNotClaimOwner(err) {

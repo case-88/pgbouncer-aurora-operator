@@ -203,6 +203,7 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 		Log: ctrl.Log.WithName("apply.writer"),
 	}
 	setupLog.Info("writer active", "agentImage", agentImage)
+	fastModeWindows := oprt.NewFastModeWindowRegistry(ctrl.Log.WithName("runtime.schedule"))
 	reconciler := &oprt.PgBouncerAuroraReconciler{
 		Client:         mgr.GetClient(),
 		APIReader:      kubernetesAPIReader,
@@ -222,6 +223,7 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 		RDSMetadataRequests:     rdsMetadataRequests,
 		MetadataCompletions:     rdsMetadataCompletions,
 		Ownership:               ownership,
+		FastModeWindows:         fastModeWindows,
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller")
@@ -237,6 +239,7 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 		Tick:                opts.schedulerTick,
 		Log:                 ctrl.Log.WithName("runtime.schedule"),
 		Ownership:           ownership,
+		FastModeWindows:     fastModeWindows,
 	}); err != nil {
 		setupLog.Error(err, "unable to add scheduler")
 		return err
