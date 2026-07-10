@@ -448,7 +448,11 @@ func nextBlueGreenWindow(current v1alpha1.BlueGreenWindowStatus, in ConductInput
 			ExpiresAt: &expires,
 		}, true, "blue/green window opened"
 	}
-	if !in.Decision.FailoverOwned && (in.Decision.BlueGreen.Suspected || in.BlueGreen.BlueWriterWriteLocked) {
+	if !in.Decision.FailoverOwned && (in.Decision.BlueGreen.Suspected || source1SuspicionAllowed(
+		in.BlueGreen.Source0Usable,
+		in.BlueGreen.BlueWriterWriteLocked,
+		allowSource1WhenSource0UsableForTest,
+	)) {
 		// Source 1 condition 1: open the suspicion window early so discovery/monitor
 		// go fast and the green config is staged; a short bound reverts it if no
 		// confirmation arrives.
@@ -522,11 +526,19 @@ func escalationsForInstance(instance string, published Published, acks []observe
 // a still-running switchover pushes out (see nextBlueGreenWindow).
 const defaultBlueGreenWindow = 2 * time.Minute
 const defaultBlueGreenSuspicionWindow = 30 * time.Second
+
+// POC-only override: keep source 1 exercisable even when source 0 is usable.
+// Set false for the normal source-0-first behavior before production use.
+const allowSource1WhenSource0UsableForTest = true
 const (
 	blueGreenWindowNearExpiry = 10 * time.Second
 	blueGreenWindowExtension  = 30 * time.Second
 )
 const blueGreenSettleStableTicks = 3
+
+func source1SuspicionAllowed(source0Usable, source1WriteLocked, allowSource1WhenSource0Usable bool) bool {
+	return source1WriteLocked && (!source0Usable || allowSource1WhenSource0Usable)
+}
 
 // Published is the minimal view of a deployment's published desired state the
 // switch decision reads.

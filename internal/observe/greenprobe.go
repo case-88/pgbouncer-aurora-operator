@@ -213,6 +213,10 @@ type BlueGreenObservation struct {
 	// SwitchoverInProgress is the new-engine path: the metadata function
 	// reported SWITCHOVER_IN_PROGRESS (or later) directly.
 	SwitchoverInProgress bool
+	// Source0Usable means the fast-switchover function existed, executed
+	// successfully, and returned a valid target row. It does not mean a switch
+	// is in progress; that is SwitchoverInProgress's role.
+	Source0Usable bool
 	// SwitchoverFailed is terminal evidence that the source-0/metadata
 	// switchover was aborted. The window state machine consumes it immediately.
 	SwitchoverFailed bool
@@ -241,6 +245,7 @@ func (o *Observer) BlueGreenObservation(resource *v1alpha1.PgBouncerAurora, disc
 		port = 5432
 	}
 	observed.DeploymentKnown = true
+	observed.Source0Usable = switchover.Capable && switchover.OK
 	// Source 0 (the fast-switchover metadata function) is the primary START
 	// signal; the RDS describe-cache status backs it. Either one confirms.
 	observed.SwitchoverInProgress = switchover.Started || (!state.RefreshFailed && state.SwitchoverInProgress())

@@ -319,11 +319,35 @@ func TestBlueGreenObservationSource0StartsSwitchover(t *testing.T) {
 			{Name: "pg-0", Role: domain.RoleWriter},
 		}},
 		// Source 0 saw the TARGET row go in-progress before the RDS describe cache did.
-		switchover: observe.SwitchoverSignal{Queried: true, OK: true, Started: true},
+		switchover: observe.SwitchoverSignal{Queried: true, Capable: true, OK: true, Started: true},
 	}
 	got := obsBG(cache, resource, obs)
-	if !got.SwitchoverInProgress {
+	if !got.Source0Usable || !got.SwitchoverInProgress {
 		t.Fatalf("source 0 in-progress must confirm the switchover even before the describe cache: %+v", got)
+	}
+}
+
+func TestBlueGreenObservationCarriesUsableSource0WithoutSwitch(t *testing.T) {
+	cache := observe.NewBlueGreenCache()
+	cache.Set("bg-cluster", observe.BlueGreenState{
+		Deployment:          observe.BlueGreenDeploymentMetadata{Status: "AVAILABLE"},
+		PairsByBlueInstance: map[string]string{"pg-0": "pg-0-green"},
+	})
+	resource := sampleResource()
+	resource.Spec.Discovery.ClusterName = "bg-cluster"
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName:  "pg-0",
+		ReadOnly:      false,
+		ReadOnlyKnown: true,
+	}}
+	got := obsBG(cache, resource, observation{
+		discovery:  domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{Name: "pg-0", Role: domain.RoleWriter}}},
+		health:     map[string]domain.HealthStatus{"pg-0": {Healthy: true, ReadOnly: true, ReadOnlyKnown: true}},
+		monitorRan: true,
+		switchover: observe.SwitchoverSignal{Queried: true, Capable: true, OK: true},
+	})
+	if !got.Source0Usable || got.SwitchoverInProgress {
+		t.Fatalf("source0 response should be usable without confirming a switch: %+v", got)
 	}
 }
 

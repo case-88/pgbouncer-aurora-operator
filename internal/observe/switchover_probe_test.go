@@ -84,4 +84,7 @@ func TestSwitchoverStartedAndFailed(t *testing.T) {
 	if SwitchoverStarted(sourceOnly) {
 		t.Fatal("SOURCE-role status must be ignored by the detector")
 	}
+	if hasTargetRow(sourceOnly) {
+		t.Fatal("SOURCE-only response must not be considered a usable source0 result")
+	}
 }

@@ -70,6 +70,10 @@ func (o *Observer) ProbeSwitchoverStatus(ctx context.Context, resource *v1alpha1
 		log.V(1).Info("source0 fast-switchover returned no rows; source1 leads")
 		return sig
 	}
+	if !hasTargetRow(probe.Rows) {
+		log.V(1).Info("source0 fast-switchover returned no target row; source1 leads")
+		return sig
+	}
 	sig.OK = true
 	sig.Started = SwitchoverStarted(probe.Rows)
 	sig.InProgress = SwitchoverInProgress(probe.Rows)
@@ -199,6 +203,15 @@ func SwitchoverCompleted(rows []SwitchoverMetadata) bool {
 func targetStatusIs(rows []SwitchoverMetadata, status string) bool {
 	for _, row := range rows {
 		if row.Role == SwitchoverRoleTarget && row.Status == status {
+			return true
+		}
+	}
+	return false
+}
+
+func hasTargetRow(rows []SwitchoverMetadata) bool {
+	for _, row := range rows {
+		if row.Role == SwitchoverRoleTarget {
 			return true
 		}
 	}
