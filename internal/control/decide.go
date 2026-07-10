@@ -3,7 +3,7 @@
 // together with operational policies such as staged agent upgrades, while
 // observation and execution remain in their own layers.
 //
-// The topology side covers failover (the fixed writer's backend,
+// The topology side covers failover (the writer's backend,
 // DecideWriterHost), the blue/green switch (BlueGreenSwitchDesired), and the
 // reader add/delete/fallback membership math, so each scenario reads in one
 // place rather than being split across packages.

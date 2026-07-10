@@ -11,7 +11,7 @@
 //     writer as a closed reader across the switch. Called by Decide().
 //
 // Where the flow hands off to another layer, a comment says where it continues:
-// the shared switch harness (conduct.go) repoints the fixed-writer backend, the
+// the shared switch harness (conduct.go) repoints the writer backend, the
 // monitor traffic-open verdict (observe) reopens traffic, and reader_add returns
 // the recovered old writer to service.
 package control
@@ -242,10 +242,10 @@ func appliedWriterRoleMismatchAtThreshold(resource *v1alpha1.PgBouncerAurora, pl
 //     paths. If discovery transiently reports zero or many writers, hold the
 //     last-applied single writer until it settles.  -> stabilizeWriterMembership
 //
-//  3. Switch the fixed-writer backend. The <cr>-writer deployment stays put;
+//  3. Switch the writer backend. The <cr>-writer deployment stays put;
 //     only its backend host is repointed at the new writer. That is NOT done
 //     here — DecideWriterHost (writer.go) chooses the host and the shared switch
-//     switch executor applies it (finishFixedWriter runs DecideSwitchActions
+//     switch executor applies it (finishWriter runs DecideSwitchActions
 //     in bluegreen.go, then Ensure).
 //
 //  4. Stage the old writer as a closed reader. The old writer, and anyone caught

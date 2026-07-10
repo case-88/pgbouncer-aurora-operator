@@ -103,6 +103,6 @@ func TestPlannedWriterHealthyDoesNotRequirePerInstanceWriterPods(t *testing.T) {
 	}}}
 
 	if !plannedWriterHealthy(plan) {
-		t.Fatalf("fixed writer health must use backend health; its Deployment readiness is observed separately")
+		t.Fatalf("writer health must use backend health; its Deployment readiness is observed separately")
 	}
 }

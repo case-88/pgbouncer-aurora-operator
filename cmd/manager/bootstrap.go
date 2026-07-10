@@ -182,27 +182,27 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 		Recorder:      recorder,
 		Log:           ctrl.Log.WithName("ownership"),
 	}
-	// The fixed fixed writer is the only writer path in v0.3; only the agent
+	// The writer is the only writer path in v0.3; only the agent
 	// image needs resolving (flag/env first, own container image otherwise).
 	agentImage, err := resolveAgentImage(kubernetesAPIReader, opts)
 	if err != nil {
 		ctrl.Log.Error(err, "unable to resolve the config-agent image; set --agent-image or AGENT_IMAGE")
 		return err
 	}
-	fixedWriter := &apply.FixedWriterApplier{
+	writer := &apply.WriterApplier{
 		Client:     mgr.GetClient(),
 		AgentImage: agentImage,
 		SetOwner: func(owner *v1alpha1.PgBouncerAurora, object client.Object) error {
 			return ctrl.SetControllerReference(owner, object, mgr.GetScheme())
 		},
-		Log: ctrl.Log.WithName("fixed-writer"),
+		Log: ctrl.Log.WithName("writer"),
 	}
-	ctrl.Log.Info("fixed writer active", "agentImage", agentImage)
+	ctrl.Log.Info("writer active", "agentImage", agentImage)
 	reconciler := &oprt.PgBouncerAuroraReconciler{
 		Client:         mgr.GetClient(),
 		APIReader:      kubernetesAPIReader,
 		Scheme:         mgr.GetScheme(),
-		FixedWriter:    fixedWriter,
+		Writer:         writer,
 		BlueGreenCache: blueGreenCache,
 		Discovery: observe.Provider{
 			Rows:     observe.KubernetesRowSource{Client: mgr.GetClient(), DBFactory: dbFactory},
@@ -265,10 +265,10 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 	return nil
 }
 
-// resolveAgentImage decides which image the fixed writer's agent containers
+// resolveAgentImage decides which image the writer's agent containers
 // run: the explicit flag/env wins, otherwise the operator's own container
 // image is detected from its Pod (dual binaries, single image). Failing both
-// is a startup error — the fixed writer cannot exist without an agent.
+// is a startup error — the writer cannot exist without an agent.
 func resolveAgentImage(reader client.Reader, opts options) (string, error) {
 	if opts.agentImage != "" {
 		return opts.agentImage, nil

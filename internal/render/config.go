@@ -240,7 +240,7 @@ func writeNamedKeyValueSection(builder *strings.Builder, section string, values 
 
 // mergedConfig resolves the effective PgBouncer config for one instance by
 // deep-merging the role override, then any per-reader override, over the common
-// base. The fixed writer ("writer") takes spec.pgbouncer.writer.config; every
+// base. The writer ("writer") takes spec.pgbouncer.writer.config; every
 // other instance takes spec.pgbouncer.reader.config plus its matching
 // reader.instanceOverrides entry. The empty name is a global-only lookup
 // (listen_port, auth_file) and reads the common base alone.
@@ -249,7 +249,7 @@ func mergedConfig(spec v1alpha1.PgBouncerAuroraSpec, instanceName string) v1alph
 	switch instanceName {
 	case "":
 		return config
-	case FixedWriterInstanceName:
+	case WriterInstanceName:
 		mergeInstanceOverrideConfigInto(&config, spec.PgBouncer.Writer.Config)
 	default:
 		mergeInstanceOverrideConfigInto(&config, spec.PgBouncer.Reader.Config)

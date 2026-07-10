@@ -24,7 +24,7 @@ const DefaultEscalationT2 = 30 * time.Second
 // PodAck is one agent's report tied to the Pod that published it.
 type PodAck struct {
 	Pod string
-	// Instance is the pod's instance label: the fixed writer's fixed name or
+	// Instance is the pod's instance label: the writer's fixed name or
 	// a reader's instance name. Lets callers group acks per deployment.
 	Instance string
 	Ack      contract.AgentAck
@@ -37,7 +37,7 @@ type PodAck struct {
 	StartedAt time.Time
 }
 
-// ClusterAgentAcks lists every agent-carrying Pod of the CR (fixed writer and
+// ClusterAgentAcks lists every agent-carrying Pod of the CR (writer and
 // readers alike) and parses their acks.
 func ClusterAgentAcks(ctx context.Context, reader client.Reader, owner *v1alpha1.PgBouncerAurora) ([]PodAck, error) {
 	var pods corev1.PodList

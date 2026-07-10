@@ -159,7 +159,7 @@ func podSpec(owner *v1alpha1.PgBouncerAurora, instanceName string, listenPort in
 	spec := corev1.PodSpec{}
 	// The effective workload layers writer/reader/per-reader overrides over the
 	// common spec.pgbouncer for this instance.
-	wl := domain.EffectiveWorkload(owner.Spec.PgBouncer, instanceName, instanceName == FixedWriterInstanceName)
+	wl := domain.EffectiveWorkload(owner.Spec.PgBouncer, instanceName, instanceName == WriterInstanceName)
 	if wl.ServiceAccountName != "" {
 		spec.ServiceAccountName = wl.ServiceAccountName
 	}
@@ -404,13 +404,13 @@ func ClusterLabelValue(clusterName string) string {
 }
 
 // instanceResourceName names an instance's Deployment/ConfigMap/Service. The
-// fixed writer keeps <cr>-writer; every other (per-instance, always a reader in
-// fixed-writer mode) instance is <cr>-reader-<instance>, so the role is legible
+// writer keeps <cr>-writer; every other (per-instance, always a reader in
+// writer mode) instance is <cr>-reader-<instance>, so the role is legible
 // in the resource name and the awkward <cr>-<cr>-N doubling goes away. Readers
 // are named this way regardless of failover/reader-add because a per-instance
-// deployment is always a reader — only the fixed writer's backend switches.
+// deployment is always a reader — only the writer's backend switches.
 func instanceResourceName(clusterName, instanceName string) string {
-	if instanceName == FixedWriterInstanceName {
+	if instanceName == WriterInstanceName {
 		return safeDNSLabel(clusterName, instanceName)
 	}
 	return safeDNSLabel(clusterName, "reader", instanceName)

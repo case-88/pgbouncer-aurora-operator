@@ -110,7 +110,7 @@ func parseFlags() rawOptions {
 	flag.DurationVar(&raw.kubernetesAPITimeout, "k8s-api-timeout", 0, "Kubernetes API request timeout. Defaults to K8S_API_TIMEOUT or 10s.")
 	flag.DurationVar(&raw.operatorClaimTTL, "operator-claim-ttl", 0, "Lease duration for PgBouncerAurora ownership claims. Defaults to OPERATOR_CLAIM_TTL or 60s.")
 	flag.DurationVar(&raw.operatorClaimRenewInterval, "operator-claim-renew-interval", 0, "Renew interval for PgBouncerAurora ownership claims. Defaults to OPERATOR_CLAIM_RENEW_INTERVAL or 10s.")
-	flag.StringVar(&raw.agentImage, "agent-image", "", "Image the fixed writer's config-agent containers run (normally the operator's own image). Defaults to AGENT_IMAGE, then to the operator's own container image detected from its Pod.")
+	flag.StringVar(&raw.agentImage, "agent-image", "", "Image the writer's config-agent containers run (normally the operator's own image). Defaults to AGENT_IMAGE, then to the operator's own container image detected from its Pod.")
 	flag.StringVar(&raw.logFormat, "log-format", "", "Log encoder: pretty (human-readable single line, default) or json (structured, for log pipelines). Defaults to LOG_FORMAT or pretty.")
 	flag.BoolVar(&raw.zapDevel, "zap-devel", false, "Enable development-mode logging (lowers level so V(1) trace lines are shown).")
 	flag.Parse()

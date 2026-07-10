@@ -200,7 +200,7 @@ type BlueGreenObservation struct {
 	// detector: a coordinated blue outage with green still answering.
 	GreenWriterProbeOK bool
 	// GreenWriterReadWrite means the green writer answered a probe with
-	// read-write open — the resume gate for the fixed writer's hold.
+	// read-write open — the resume gate for the writer's hold.
 	GreenWriterReadWrite bool
 	BlueWriterFailing    bool
 	BlueReadersFailing   bool

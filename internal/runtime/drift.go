@@ -115,7 +115,7 @@ func planDesiredStateChanged(resource *v1alpha1.PgBouncerAurora, plan control.Ou
 // the plan itself is unchanged, so it catches out-of-band edits, missing
 // resources, and label/template skew that still require re-convergence.
 func (r *PgBouncerAuroraReconciler) cachedPlanNeedsApply(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, agentUpgrade control.AgentUpgradePlan, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) (bool, string, string, error) {
-	expectedNames := expectedManagedResourceNames(resource, plan, r.fixedWriterEnabled())
+	expectedNames := expectedManagedResourceNames(resource, plan, r.writerEnabled())
 	for _, list := range []struct {
 		items client.ObjectList
 		kind  string
@@ -139,9 +139,9 @@ func (r *PgBouncerAuroraReconciler) cachedPlanNeedsApply(ctx context.Context, re
 		}
 		// In slot mode the per-instance ConfigMaps are agent desired configs
 		// whose convergence (generation bumps on real change only) is owned by
-		// the fixed-writer pass every tick, so the byte-compare against the
+		// the writer pass every tick, so the byte-compare against the
 		// classic render does not apply.
-		if list.kind == "configmap" && !r.fixedWriterEnabled() && configMapNeedsUpdate(resource, plan, list.items.(*corev1.ConfigMapList)) {
+		if list.kind == "configmap" && !r.writerEnabled() && configMapNeedsUpdate(resource, plan, list.items.(*corev1.ConfigMapList)) {
 			return true, applyReasonConfigMapUpdated, "", nil
 		}
 		if list.kind == "deployment" {
@@ -281,14 +281,14 @@ func (r *PgBouncerAuroraReconciler) deploymentTemplateNeedsUpdate(ctx context.Co
 	for _, instance := range activePlanInstances(plan.Instances) {
 		input := render.InstanceRenderInput{Owner: resource, Instance: instance, AuthFileHash: authFileHash, Traffic: traffic[instance.Name]}
 		var expected *appsv1.Deployment
-		if r.fixedWriterEnabled() {
+		if r.writerEnabled() {
 			if instance.Role == v1alpha1.RoleWriter {
-				// The fixed writer deployment converges through its own
+				// The writer deployment converges through its own
 				// hash-annotation path, not the per-instance scan.
 				continue
 			}
 			name := render.InstanceResourceName(resource.Name, instance.Name)
-			image := agentUpgrade.ImageFor(name, r.FixedWriter.EffectiveAgentImage(resource))
+			image := agentUpgrade.ImageFor(name, r.Writer.EffectiveAgentImage(resource))
 			expected = render.ReaderAgentDeployment(input, image)
 		} else {
 			expected = render.InstanceDeployment(input)
@@ -448,16 +448,16 @@ func int32Value(value *int32) int32 {
 	return *value
 }
 
-func expectedManagedResourceNames(resource *v1alpha1.PgBouncerAurora, plan control.Output, fixedWriter bool) map[string]map[string]bool {
+func expectedManagedResourceNames(resource *v1alpha1.PgBouncerAurora, plan control.Output, writer bool) map[string]map[string]bool {
 	out := map[string]map[string]bool{
 		"configmap":  {},
 		"deployment": {},
 		"service":    {},
 	}
 	for _, instance := range activePlanInstances(plan.Instances) {
-		// In fixed-writer mode the writer instance has no per-instance
+		// In writer mode the writer instance has no per-instance
 		// workload: the fixed <cr>-writer deployment owns that role.
-		if fixedWriter && instance.Role == v1alpha1.RoleWriter {
+		if writer && instance.Role == v1alpha1.RoleWriter {
 			continue
 		}
 		name := render.InstanceResourceName(resource.Name, instance.Name)
@@ -570,11 +570,11 @@ func (r *PgBouncerAuroraReconciler) podMembershipLabelsNeedUpdate(ctx context.Co
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		instanceName := pod.Labels[render.LabelInstance]
-		// The fixed writer's membership is static; it is not a per-instance pod.
-		// Mirror patchPodMembership (see render.IsFixedWriterInstance) — otherwise
+		// The writer's membership is static; it is not a per-instance pod.
+		// Mirror patchPodMembership (see render.IsWriterInstance) — otherwise
 		// its labels never match the per-instance intent and this detector reports
 		// "needs update" on every reconcile.
-		if instanceName == "" || render.IsFixedWriterInstance(instanceName) {
+		if instanceName == "" || render.IsWriterInstance(instanceName) {
 			continue
 		}
 		intent := desiredPodMembershipIntent(pod.Labels, instanceName, writer, reader, roles, traffic, detached)

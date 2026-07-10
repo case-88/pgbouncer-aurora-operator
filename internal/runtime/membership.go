@@ -69,11 +69,11 @@ func (r *PgBouncerAuroraReconciler) patchPodMembership(ctx context.Context, reso
 	}
 	livePods := make([]corev1.Pod, 0, len(pods.Items))
 	for i := range pods.Items {
-		// The fixed writer's membership is static (member-writer + traffic=true,
+		// The writer's membership is static (member-writer + traffic=true,
 		// set in its own deployment template); it is not a per-instance pod, so
 		// the dynamic per-instance patch must leave it alone. See
-		// render.IsFixedWriterInstance.
-		if render.IsFixedWriterInstance(pods.Items[i].Labels[render.LabelInstance]) {
+		// render.IsWriterInstance.
+		if render.IsWriterInstance(pods.Items[i].Labels[render.LabelInstance]) {
 			continue
 		}
 		updated, err := r.patchPodMembershipAdditions(ctx, &pods.Items[i], writer, reader, roles, traffic, detached)
@@ -263,7 +263,7 @@ func desiredPodMembershipIntent(labels map[string]string, instanceName string, w
 // by demoteFormerReaderOfWriter). Their live pods must follow the template to
 // none instead of trafficIntentSet's writer=true, so a leftover writer-instance
 // deployment cannot serve reads through member-any during reader fallback. The
-// fixed writer is excluded: its static membership is handled elsewhere.
+// writer is excluded: its static membership is handled elsewhere.
 func (r *PgBouncerAuroraReconciler) demotedInstanceTemplates(ctx context.Context, resource *v1alpha1.PgBouncerAurora) (map[string]bool, error) {
 	deployments := &appsv1.DeploymentList{}
 	if err := r.List(ctx, deployments, client.InNamespace(resource.Namespace), client.MatchingLabels{
@@ -276,7 +276,7 @@ func (r *PgBouncerAuroraReconciler) demotedInstanceTemplates(ctx context.Context
 	for i := range deployments.Items {
 		deployment := &deployments.Items[i]
 		instanceName := deployment.Labels[render.LabelInstance]
-		if instanceName == "" || render.IsFixedWriterInstance(instanceName) {
+		if instanceName == "" || render.IsWriterInstance(instanceName) {
 			continue
 		}
 		if deployment.Spec.Template.Labels[render.LabelTraffic] == render.TrafficNoneValue {

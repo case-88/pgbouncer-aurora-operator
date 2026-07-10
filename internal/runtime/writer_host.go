@@ -20,23 +20,23 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 )
 
-// Migration glue between the v0.2 reconcile pipeline and the v0.3 fixed writer.
+// Migration glue between the v0.2 reconcile pipeline and the v0.3 writer.
 // The topology decision and its conducting (blue/green window, ack-gated writer
 // switch) live in internal/control; Kubernetes writes in apply. This
 // file assembles observations (green probes, source-0, blue/green inputs) and
 // gathers the switch observation and executes control.DecideSwitchActions
-// (finishFixedWriter). It dissolves into internal/runtime when the pipeline moves.
+// (finishWriter). It dissolves into internal/runtime when the pipeline moves.
 
-// fixedWriterEnabled reports whether the v0.3 fixed writer path is active for
+// writerEnabled reports whether the v0.3 writer path is active for
 // this operator process. Always true in production wiring; unit tests of the
 // inherited v0.2 pipeline run with it disabled.
-func (r *PgBouncerAuroraReconciler) fixedWriterEnabled() bool {
-	return r.FixedWriter != nil
+func (r *PgBouncerAuroraReconciler) writerEnabled() bool {
+	return r.Writer != nil
 }
 
-// fixedWriterContext carries one reconcile pass's fixed-writer state between
+// writerContext carries one reconcile pass's writer state between
 // the pre-apply computation and the post-apply execution.
-type fixedWriterContext struct {
+type writerContext struct {
 	out       control.Decision
 	published apply.PublishedState
 	acks      []observe.PodAck
@@ -53,13 +53,13 @@ type fixedWriterContext struct {
 }
 
 // stripPerInstanceWriterMembership empties the plan's per-instance writer
-// membership in fixed-writer mode: the Writer Service is served exclusively by the
+// membership in writer mode: the Writer Service is served exclusively by the
 // <cr>-writer pods (whose labels are static), so per-instance pods must never
 // carry member-writer or the service would route to two writer paths. The
 // old writer's former reader pods consequently lose both memberships and
 // drop out of traffic, which is the intended demotion behavior.
 func (r *PgBouncerAuroraReconciler) stripPerInstanceWriterMembership(plan control.Output) control.Output {
-	if !r.fixedWriterEnabled() {
+	if !r.writerEnabled() {
 		return plan
 	}
 	return control.StripPerInstanceWriterMembership(plan)
@@ -68,9 +68,9 @@ func (r *PgBouncerAuroraReconciler) stripPerInstanceWriterMembership(plan contro
 // decide is the Aurora topology entry: it builds the observation snapshot and
 // calls control.Decide exactly once, so the reader plan, effective failover
 // window, writer target, and blue/green switch come from one place. In
-// fixed-writer mode it also gathers the published/ack state the switch control
+// writer mode it also gathers the published/ack state the switch control
 // needs and returns its context. No other path recomputes the topology plan.
-func (r *PgBouncerAuroraReconciler) decide(ctx context.Context, resource *v1alpha1.PgBouncerAurora, obs observation, now metav1.Time) (control.Decision, *fixedWriterContext, error) {
+func (r *PgBouncerAuroraReconciler) decide(ctx context.Context, resource *v1alpha1.PgBouncerAurora, obs observation, now metav1.Time) (control.Decision, *writerContext, error) {
 	readyCounts, err := r.observer().ReadyPodCounts(ctx, resource)
 	if err != nil {
 		return control.Decision{}, nil, err
@@ -89,10 +89,10 @@ func (r *PgBouncerAuroraReconciler) decide(ctx context.Context, resource *v1alph
 			Now:              now,
 		},
 	}
-	if !r.fixedWriterEnabled() {
+	if !r.writerEnabled() {
 		return control.Decide(snapshot), nil, nil
 	}
-	published, err := r.FixedWriter.CurrentPublished(ctx, resource)
+	published, err := r.Writer.CurrentPublished(ctx, resource)
 	if err != nil {
 		return control.Decision{}, nil, err
 	}
@@ -100,7 +100,7 @@ func (r *PgBouncerAuroraReconciler) decide(ctx context.Context, resource *v1alph
 	if err != nil {
 		return control.Decision{}, nil, err
 	}
-	manager, err := r.FixedWriter.ManagerSecret(ctx, resource)
+	manager, err := r.Writer.ManagerSecret(ctx, resource)
 	if err != nil {
 		return control.Decision{}, nil, err
 	}
@@ -112,7 +112,7 @@ func (r *PgBouncerAuroraReconciler) decide(ctx context.Context, resource *v1alph
 	snapshot.BlueGreen = bgObs
 	snapshot.AgentTuning = tuning
 	out := control.Decide(snapshot)
-	return out, &fixedWriterContext{
+	return out, &writerContext{
 		out:          out,
 		published:    published,
 		acks:         acks,
@@ -123,16 +123,16 @@ func (r *PgBouncerAuroraReconciler) decide(ctx context.Context, resource *v1alph
 	}, nil
 }
 
-// finishFixedWriter is the writer-switch executor: it gathers the observed
+// finishWriter is the writer-switch executor: it gathers the observed
 // state, asks control for the decided SwitchActions (pure, in bluegreen.go),
 // and runs them. All judgment lives in the pure decision; this only reads and
 // writes Kubernetes. It moves into internal/runtime with the reconcile pump.
-func (r *PgBouncerAuroraReconciler) finishFixedWriter(ctx context.Context, resource *v1alpha1.PgBouncerAurora, fwCtx *fixedWriterContext, obs observation, plan control.Output, agentUpgrade control.AgentUpgradePlan, now metav1.Time, log logr.Logger) error {
+func (r *PgBouncerAuroraReconciler) finishWriter(ctx context.Context, resource *v1alpha1.PgBouncerAurora, fwCtx *writerContext, obs observation, plan control.Output, agentUpgrade control.AgentUpgradePlan, now metav1.Time, log logr.Logger) error {
 	acks, err := observe.ClusterAgentAcks(ctx, r.Client, resource)
 	if err != nil {
 		return err
 	}
-	published, err := r.FixedWriter.CurrentPublished(ctx, resource)
+	published, err := r.Writer.CurrentPublished(ctx, resource)
 	if err != nil {
 		return err
 	}
@@ -141,7 +141,7 @@ func (r *PgBouncerAuroraReconciler) finishFixedWriter(ctx context.Context, resou
 		if instance.Role == v1alpha1.RoleWriter {
 			continue
 		}
-		rp, err := r.FixedWriter.PublishedFor(ctx, resource, render.InstanceResourceName(resource.Name, instance.Name))
+		rp, err := r.Writer.PublishedFor(ctx, resource, render.InstanceResourceName(resource.Name, instance.Name))
 		if err != nil {
 			return err
 		}
@@ -177,17 +177,17 @@ func (r *PgBouncerAuroraReconciler) finishFixedWriter(ctx context.Context, resou
 	if actions.RequestMetadataRefresh {
 		requestRDSMetadataRefreshForBlueGreenSwitch(r.RDSMetadataRequests, resource, log)
 	}
-	writerImage := agentUpgrade.ImageFor(render.FixedWriterName(resource), r.FixedWriter.EffectiveAgentImage(resource))
+	writerImage := agentUpgrade.ImageFor(render.WriterName(resource), r.Writer.EffectiveAgentImage(resource))
 	writerDeploymentEnsured := false
 	if actions.EnsureWriterBackend != nil {
-		writerVersion := observe.MinSupportedContractVersion(observe.ForInstance(acks, render.FixedWriterInstanceName))
-		if err := r.FixedWriter.Ensure(ctx, resource, *actions.EnsureWriterBackend, writerVersion, writerImage); err != nil {
+		writerVersion := observe.MinSupportedContractVersion(observe.ForInstance(acks, render.WriterInstanceName))
+		if err := r.Writer.Ensure(ctx, resource, *actions.EnsureWriterBackend, writerVersion, writerImage); err != nil {
 			return err
 		}
 		writerDeploymentEnsured = true
 	}
-	if !writerDeploymentEnsured && agentUpgrade.SelectedDeployment == render.FixedWriterName(resource) {
-		if err := r.FixedWriter.EnsureDeployment(ctx, resource, writerImage); err != nil {
+	if !writerDeploymentEnsured && agentUpgrade.SelectedDeployment == render.WriterName(resource) {
+		if err := r.Writer.EnsureDeployment(ctx, resource, writerImage); err != nil {
 			return err
 		}
 	}
@@ -214,9 +214,9 @@ func toTopologyPublished(p apply.PublishedState) control.Published {
 // ensureReaderDesiredConfig publishes a reader's desired ConfigMap when its
 // backend coordinate or config content changed. The backend target itself is
 // decided in topology (DecideReaderBackend); this only writes the result.
-func (r *PgBouncerAuroraReconciler) ensureReaderDesiredConfig(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instance domain.InstancePlan, fwCtx *fixedWriterContext, log logr.Logger) error {
+func (r *PgBouncerAuroraReconciler) ensureReaderDesiredConfig(ctx context.Context, resource *v1alpha1.PgBouncerAurora, instance domain.InstancePlan, fwCtx *writerContext, log logr.Logger) error {
 	name := render.InstanceResourceName(resource.Name, instance.Name)
-	current, err := r.FixedWriter.DesiredConfigMapFor(ctx, resource, name)
+	current, err := r.Writer.DesiredConfigMapFor(ctx, resource, name)
 	if err != nil {
 		return err
 	}
@@ -231,7 +231,7 @@ func (r *PgBouncerAuroraReconciler) ensureReaderDesiredConfig(ctx context.Contex
 	}
 	log.Info("published reader desired config",
 		"instance", instance.Name, "backendHost", target.Host, "applyMode", string(target.ApplyMode))
-	return r.FixedWriter.ApplyDesiredConfigMap(ctx, resource, desired)
+	return r.Writer.ApplyDesiredConfigMap(ctx, resource, desired)
 }
 
 // switchoverInProgressNearExpiry reads whether the switch is still running.

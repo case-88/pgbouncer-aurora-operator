@@ -47,10 +47,10 @@ type PgBouncerAuroraReconciler struct {
 	MetadataCompletions     *observe.RDSMetadataCompletions
 	Ownership               *OwnershipManager
 
-	// FixedWriter enables the v0.3 fixed-fixed-writer path when non-nil: the
+	// Writer enables the v0.3 writer path when non-nil: the
 	// writer role is served by <cr>-writer with the config-agent, and no
 	// per-instance writer workload is rendered.
-	FixedWriter *apply.FixedWriterApplier
+	Writer *apply.WriterApplier
 
 	// BlueGreenCache is the metadata worker's blue/green observation shared
 	// into the planner glue (read-only here).
@@ -197,7 +197,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			return ctrl.Result{}, err
 		}
 	}
-	if r.fixedWriterEnabled() {
+	if r.writerEnabled() {
 		// Runs every round, not only on apply: publishing is idempotent (the
 		// generation advances only on real change), the slot deployment must
 		// exist even when the reader-side plan has nothing to do, and reader
@@ -211,7 +211,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 				return ctrl.Result{}, err
 			}
 		}
-		if err := r.finishFixedWriter(ctx, resource, fwCtx, obs, plan, agentUpgrade, now, log); err != nil {
+		if err := r.finishWriter(ctx, resource, fwCtx, obs, plan, agentUpgrade, now, log); err != nil {
 			return ctrl.Result{}, err
 		}
 	}

@@ -185,7 +185,7 @@ func readerTrafficEligible(instance domain.InstancePlan, forceNone map[string]bo
 }
 
 // StripPerInstanceWriterMembership empties the plan's per-instance writer
-// membership in fixed-writer mode: the Writer Service is served exclusively by
+// membership in writer mode: the Writer Service is served exclusively by
 // the <cr>-writer pods, so per-instance pods must never carry member-writer.
 func StripPerInstanceWriterMembership(plan Output) Output {
 	plan.Membership.Writer = nil

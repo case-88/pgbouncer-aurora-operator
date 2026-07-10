@@ -32,7 +32,7 @@ func trustedSnapshot(currentBackend string) Snapshot {
 func TestWriterTargetFollowsTrustedWriterEndpoint(t *testing.T) {
 	out := Decide(trustedSnapshot(""))
 	if !out.Writer.Known {
-		t.Fatalf("fixed writer must be known: %+v", out.Writer)
+		t.Fatalf("writer must be known: %+v", out.Writer)
 	}
 	if out.Writer.Host != "pg-0.x.rds" || out.Writer.Port != 5432 {
 		t.Fatalf("backend = %s:%d", out.Writer.Host, out.Writer.Port)

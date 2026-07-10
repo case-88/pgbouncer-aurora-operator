@@ -76,10 +76,10 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 	ctx context.Context,
 	resource *v1alpha1.PgBouncerAurora,
 	plan control.Output,
-	fwCtx *fixedWriterContext,
+	fwCtx *writerContext,
 	now metav1.Time,
 ) (control.AgentUpgradePlan, v1alpha1.AgentUpgradeStatus, time.Duration, error) {
-	if !r.fixedWriterEnabled() || fwCtx == nil {
+	if !r.writerEnabled() || fwCtx == nil {
 		return control.AgentUpgradePlan{}, v1alpha1.AgentUpgradeStatus{}, 0, nil
 	}
 
@@ -103,7 +103,7 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 			continue
 		}
 		name := render.InstanceResourceName(resource.Name, instance.Name)
-		published, err := r.FixedWriter.PublishedFor(ctx, resource, name)
+		published, err := r.Writer.PublishedFor(ctx, resource, name)
 		if err != nil {
 			return control.AgentUpgradePlan{}, v1alpha1.AgentUpgradeStatus{}, 0, err
 		}
@@ -119,11 +119,11 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 		))
 	}
 
-	writerName := render.FixedWriterName(resource)
-	writerAcks := observe.ForInstance(fwCtx.acks, render.FixedWriterInstanceName)
+	writerName := render.WriterName(resource)
+	writerAcks := observe.ForInstance(fwCtx.acks, render.WriterInstanceName)
 	states = append(states, observedAgentDeployment(
 		writerName,
-		render.FixedWriterInstanceName,
+		render.WriterInstanceName,
 		true,
 		byName[writerName],
 		plannedWriterHealthy(plan),
@@ -133,13 +133,13 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 
 	upgradePlan := control.DecideAgentUpgrade(control.AgentUpgradeInput{
 		Policy:       resource.Spec.Agent.UpgradePolicy,
-		DesiredImage: r.FixedWriter.EffectiveAgentImage(resource),
+		DesiredImage: r.Writer.EffectiveAgentImage(resource),
 		WindowOpen:   window.Open && window.Err == nil,
 		Hold:         plan.Frozen,
 		HoldReason:   "topology plan is frozen",
 		Deployments:  states,
 	})
-	status := agentUpgradeStatus(upgradePlan, r.FixedWriter.EffectiveAgentImage(resource), window)
+	status := agentUpgradeStatus(upgradePlan, r.Writer.EffectiveAgentImage(resource), window)
 	return upgradePlan, status, agentUpgradeRequeueAfter(upgradePlan, window, now.Time), nil
 }
 

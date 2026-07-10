@@ -58,7 +58,7 @@ func CurrentWriterBackendHost(current *corev1.ConfigMap) string {
 	return desired.ExpectedBackendHost
 }
 
-// BuildWriterDesiredConfigMap produces the fixed writer's desired ConfigMap
+// BuildWriterDesiredConfigMap produces the writer's desired ConfigMap
 // for the planned backend. The generation only advances when the payload
 // meaningfully changes (rendered ini or backend host), so repeated reconciles
 // and duplicate watch events publish nothing.
@@ -74,7 +74,7 @@ func BuildWriterDesiredConfigMap(
 		// stays exactly as it is.
 		return current, false, nil
 	}
-	return buildDesiredConfigMap(owner, render.FixedWriterName(owner), render.FixedWriterInstanceName, slot, manager, current, agentVersion)
+	return buildDesiredConfigMap(owner, render.WriterName(owner), render.WriterInstanceName, slot, manager, current, agentVersion)
 }
 
 // BuildReaderDesiredConfigMap publishes a per-instance reader's desired
@@ -109,7 +109,7 @@ func buildDesiredConfigMap(
 		Endpoint: slot.Host,
 		Port:     slot.Port,
 	}
-	ini := render.FixedWriterINI(owner.Spec, backend, manager)
+	ini := render.WriterINI(owner.Spec, backend, manager)
 
 	desired := contract.DesiredConfig{
 		ContractVersion: contract.CurrentContractVersion,
@@ -155,7 +155,7 @@ func buildDesiredConfigMap(
 	if err != nil {
 		return nil, false, fmt.Errorf("encode writer desired config: %w", err)
 	}
-	labels := FixedWriterLabels(owner)
+	labels := WriterLabels(owner)
 	labels[render.LabelInstance] = instanceName
 	return &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
@@ -186,12 +186,12 @@ func previousDesiredGeneration(current *corev1.ConfigMap) int64 {
 	return generation
 }
 
-// FixedWriterLabels is the shared label set for fixed-writer owned objects.
-func FixedWriterLabels(owner *v1alpha1.PgBouncerAurora) map[string]string {
+// WriterLabels is the shared label set for writer owned objects.
+func WriterLabels(owner *v1alpha1.PgBouncerAurora) map[string]string {
 	return map[string]string{
 		render.LabelManagedBy: render.ManagedByValue,
 		render.LabelCluster:   render.ClusterLabelValue(owner.Name),
-		render.LabelInstance:  render.FixedWriterInstanceName,
+		render.LabelInstance:  render.WriterInstanceName,
 	}
 }
 

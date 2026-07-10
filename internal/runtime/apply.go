@@ -20,7 +20,7 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 )
 
-func (r *PgBouncerAuroraReconciler) applyDesired(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, fwCtx *fixedWriterContext, upgrades ...control.AgentUpgradePlan) error {
+func (r *PgBouncerAuroraReconciler) applyDesired(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, fwCtx *writerContext, upgrades ...control.AgentUpgradePlan) error {
 	agentUpgrade := control.AgentUpgradePlan{}
 	if len(upgrades) > 0 {
 		agentUpgrade = upgrades[0]
@@ -40,7 +40,7 @@ func shouldApplyRoleServicesBeforeWorkloads(plan control.Output) bool {
 	return plan.ReaderServiceMode == control.ReaderServiceModeFallbackAny
 }
 
-func (r *PgBouncerAuroraReconciler) applyDesiredWorkloads(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, fwCtx *fixedWriterContext, agentUpgrade control.AgentUpgradePlan) error {
+func (r *PgBouncerAuroraReconciler) applyDesiredWorkloads(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, fwCtx *writerContext, agentUpgrade control.AgentUpgradePlan) error {
 	authFileHash := ""
 	activeInstances := activePlanInstances(plan.Instances)
 	if len(activeInstances) > 0 {
@@ -48,16 +48,16 @@ func (r *PgBouncerAuroraReconciler) applyDesiredWorkloads(ctx context.Context, r
 	}
 	traffic := templateTrafficSet(plan)
 	for _, instance := range activeInstances {
-		// Fixed writer mode: the writer role is served by the fixed
+		// Writer mode: the writer role is served by the fixed
 		// <cr>-writer deployment, so no per-instance workload is rendered
 		// for the writer instance. Its reader-side resources appear through
 		// the normal reader-add path once it demotes.
-		if r.fixedWriterEnabled() && instance.Role == v1alpha1.RoleWriter {
+		if r.writerEnabled() && instance.Role == v1alpha1.RoleWriter {
 			continue
 		}
 		input := render.InstanceRenderInput{Owner: resource, Instance: instance, AuthFileHash: authFileHash, Traffic: traffic[instance.Name]}
 		objects := make([]client.Object, 0, 3)
-		if r.fixedWriterEnabled() && fwCtx != nil {
+		if r.writerEnabled() && fwCtx != nil {
 			// Agent-managed reader: the desired ConfigMap must exist before
 			// the pod's init container runs, so publish it ahead of the
 			// deployment. Config changes and blue/green coordinate swaps
@@ -66,7 +66,7 @@ func (r *PgBouncerAuroraReconciler) applyDesiredWorkloads(ctx context.Context, r
 				return err
 			}
 			name := render.InstanceResourceName(resource.Name, instance.Name)
-			image := agentUpgrade.ImageFor(name, r.FixedWriter.EffectiveAgentImage(resource))
+			image := agentUpgrade.ImageFor(name, r.Writer.EffectiveAgentImage(resource))
 			objects = append(objects, render.ReaderAgentDeployment(input, image))
 		} else {
 			objects = append(objects,
@@ -192,7 +192,7 @@ func isLegacyRoleService(resource *v1alpha1.PgBouncerAurora, service *corev1.Ser
 //  7. apply role Services last.
 //
 // It returns the missing-instance set, updated if cleanup removed entries.
-func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, obs observation, fwCtx *fixedWriterContext, agentUpgrade control.AgentUpgradePlan, eventReport topologyEventLog, applyReason string, applyDetail string, now metav1.Time, log logr.Logger) ([]v1alpha1.MissingInstanceStatus, error) {
+func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, obs observation, fwCtx *writerContext, agentUpgrade control.AgentUpgradePlan, eventReport topologyEventLog, applyReason string, applyDetail string, now metav1.Time, log logr.Logger) ([]v1alpha1.MissingInstanceStatus, error) {
 	missingInstances := obs.missing
 	// Re-verify ownership right before mutating: the claim may have moved to
 	// another operator since the pass began, and only the owner may write.

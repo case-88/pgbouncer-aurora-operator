@@ -152,7 +152,7 @@ func ResolveGreenCoordinate(t GreenTarget, currentHost string) (string, int32) {
 }
 
 // blueGreenWriterOverride overlays the blue/green switch on the failover-decided
-// writer target. A confirmed switch jumps the fixed writer straight to the green
+// writer target. A confirmed switch jumps the writer straight to the green
 // coordinate under a pause-kill-reload-HOLD: the switch window is short and blue
 // is already gone, and clients released before the green writer opens read-write
 // would only collect errors, so the writer is held paused. The resume gate then
@@ -313,7 +313,7 @@ type SwitchActions struct {
 	WindowLog           string
 	// RequestMetadataRefresh asks the RDS metadata worker for a fresh describe.
 	RequestMetadataRefresh bool
-	// EnsureWriterBackend is the writer target the fixed-writer deployment must
+	// EnsureWriterBackend is the writer target the writer deployment must
 	// converge onto; nil when there is nothing to converge (last-known-good).
 	EnsureWriterBackend *WriterTarget
 	// DeletePods are agent pods past their reclaim deadline to delete so a fresh
@@ -345,9 +345,9 @@ func DecideSwitchActions(resource *v1alpha1.PgBouncerAurora, in ConductInput, ob
 	writer := in.Decision.Writer
 	actions.EnsureWriterBackend = &writer
 	actions.DeletePods = escalationDeletes(in, obs, now)
-	// Demote the former writer's reader only once the fixed writer has acked the
+	// Demote the former writer's reader only once the writer has acked the
 	// published generation, so reader capacity is not reduced mid-switch.
-	if observe.Converged(observe.ForInstance(obs.Acks, render.FixedWriterInstanceName), obs.Published.Generation) {
+	if observe.Converged(observe.ForInstance(obs.Acks, render.WriterInstanceName), obs.Published.Generation) {
 		actions.DemoteFormerWriterReader = true
 	}
 	return actions
@@ -426,7 +426,7 @@ func nextBlueGreenWindow(current v1alpha1.BlueGreenWindowStatus, in ConductInput
 }
 
 // blueGreenSettled is the end-of-situation judgment: trusted discovery returns
-// only canonical names, and every deployment — the fixed writer and each active
+// only canonical names, and every deployment — the writer and each active
 // reader — is back on its canonical endpoint with its agents converged on the
 // published generation. Pure: it reads the pre-gathered published state.
 func blueGreenSettled(in ConductInput, obs SwitchObservation) bool {
@@ -436,7 +436,7 @@ func blueGreenSettled(in ConductInput, obs SwitchObservation) bool {
 	if !in.Decision.Writer.Known || obs.Published.BackendHost == "" || obs.Published.BackendHost != in.Decision.Writer.Host {
 		return false
 	}
-	if !observe.Converged(observe.ForInstance(obs.Acks, render.FixedWriterInstanceName), obs.Published.Generation) {
+	if !observe.Converged(observe.ForInstance(obs.Acks, render.WriterInstanceName), obs.Published.Generation) {
 		return false
 	}
 	for _, instance := range ActivePlanInstances(in.Plan.Instances) {
@@ -454,12 +454,12 @@ func blueGreenSettled(in ConductInput, obs SwitchObservation) bool {
 	return true
 }
 
-// escalationDeletes computes the agent pods to delete across the fixed writer and
+// escalationDeletes computes the agent pods to delete across the writer and
 // each active reader: those past their T2 reclaim deadline for the published
 // generation. Pure.
 func escalationDeletes(in ConductInput, obs SwitchObservation, now metav1.Time) []string {
 	var pods []string
-	pods = append(pods, escalationsForInstance(render.FixedWriterInstanceName, obs.Published, obs.Acks, obs.PodReclaimTimeout, now)...)
+	pods = append(pods, escalationsForInstance(render.WriterInstanceName, obs.Published, obs.Acks, obs.PodReclaimTimeout, now)...)
 	for _, instance := range ActivePlanInstances(in.Plan.Instances) {
 		if instance.Role == v1alpha1.RoleWriter {
 			continue

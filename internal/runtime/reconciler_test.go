@@ -2186,7 +2186,7 @@ func TestRoleServiceSummaryUsesRenderedServiceName(t *testing.T) {
 		Healthy:             true,
 	}}, Membership: domain.ServiceMembership{Writer: []string{"db-1"}}}
 
-	summary := serviceSummaryStatus(resource, plan, fixedWriterReadiness{})
+	summary := serviceSummaryStatus(resource, plan, writerReadiness{})
 	if summary.Writer.ServiceName != render.RoleServiceName(resource.Name, "writer") {
 		t.Fatalf("service name mismatch: %s", summary.Writer.ServiceName)
 	}
@@ -4355,7 +4355,7 @@ func TestConditionsReportReaderFallbackSuppressed(t *testing.T) {
 		ReaderFallbackSuppressedReason: "AllDiscoveredReadersDisabledByOverride",
 	}
 
-	conditions := conditionsFor(sampleResource(), nil, domain.DiscoveryResult{Trusted: true}, plan, "", metav1.Now(), fixedWriterReadiness{})
+	conditions := conditionsFor(sampleResource(), nil, domain.DiscoveryResult{Trusted: true}, plan, "", metav1.Now(), writerReadiness{})
 	if conditionReason(conditions, "ReaderFallback") != "SuppressedByDisabledReaders" {
 		t.Fatalf("ReaderFallback reason mismatch: %#v", conditions)
 	}
@@ -4369,15 +4369,15 @@ func TestConditionsReportReaderFallbackSuppressed(t *testing.T) {
 	}
 }
 
-func TestWriterReadyFromFixedWriterReadiness(t *testing.T) {
+func TestWriterReadyFromWriterReadiness(t *testing.T) {
 	plan := control.Output{}
-	ready := conditionsFor(sampleResource(), nil, domain.DiscoveryResult{Trusted: true}, plan, "", metav1.Now(), fixedWriterReadiness{Enabled: true, ReadyReplicas: 2})
+	ready := conditionsFor(sampleResource(), nil, domain.DiscoveryResult{Trusted: true}, plan, "", metav1.Now(), writerReadiness{Enabled: true, ReadyReplicas: 2})
 	if !hasCondition(ready, "WriterReady", metav1.ConditionTrue) || conditionReason(ready, "WriterReady") != "WriterReady" {
-		t.Fatalf("a ready fixed writer must make WriterReady=True: %#v", ready)
+		t.Fatalf("a ready writer must make WriterReady=True: %#v", ready)
 	}
-	notReady := conditionsFor(sampleResource(), nil, domain.DiscoveryResult{Trusted: true}, plan, "", metav1.Now(), fixedWriterReadiness{Enabled: true, ReadyReplicas: 0})
+	notReady := conditionsFor(sampleResource(), nil, domain.DiscoveryResult{Trusted: true}, plan, "", metav1.Now(), writerReadiness{Enabled: true, ReadyReplicas: 0})
 	if !hasCondition(notReady, "WriterReady", metav1.ConditionFalse) || conditionReason(notReady, "WriterReady") != "WriterPodsNotReady" {
-		t.Fatalf("a fixed writer with 0 ready replicas must make WriterReady=False/WriterPodsNotReady: %#v", notReady)
+		t.Fatalf("a writer with 0 ready replicas must make WriterReady=False/WriterPodsNotReady: %#v", notReady)
 	}
 }
 
@@ -4386,7 +4386,7 @@ func TestConditionsClearFrozenMessageWhenNotFrozen(t *testing.T) {
 		Reasons: []string{"reader fallback carried: cached health"},
 	}
 
-	conditions := conditionsFor(sampleResource(), nil, domain.DiscoveryResult{Trusted: true}, plan, "", metav1.Now(), fixedWriterReadiness{})
+	conditions := conditionsFor(sampleResource(), nil, domain.DiscoveryResult{Trusted: true}, plan, "", metav1.Now(), writerReadiness{})
 	if !hasCondition(conditions, "Frozen", metav1.ConditionFalse) ||
 		conditionReason(conditions, "Frozen") != "NotFrozen" ||
 		conditionMessage(conditions, "Frozen") != "" {

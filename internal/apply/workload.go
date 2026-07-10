@@ -1,4 +1,4 @@
-// Package workload applies deployment-level desired state. The fixed writer
+// Package workload applies deployment-level desired state. The writer
 // applier owns the fixed <cr>-writer deployment and its desired ConfigMap:
 // it publishes config generations for the agent and keeps the deployment
 // shape converged, without ever rolling the pod for a backend change.
@@ -26,8 +26,8 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 )
 
-// FixedWriterApplier converges the fixed writer's Kubernetes objects.
-type FixedWriterApplier struct {
+// WriterApplier converges the writer's Kubernetes objects.
+type WriterApplier struct {
 	Client client.Client
 	// AgentImage is the operator's own image (dual binaries, single image);
 	// the writer pod runs /agent from it.
@@ -48,15 +48,15 @@ type PublishedState struct {
 	PublishedAt time.Time
 }
 
-// CurrentPublished reads the fixed writer's published state; the zero value
+// CurrentPublished reads the writer's published state; the zero value
 // means nothing has been published yet.
-func (a *FixedWriterApplier) CurrentPublished(ctx context.Context, owner *v1alpha1.PgBouncerAurora) (PublishedState, error) {
-	return a.PublishedFor(ctx, owner, render.FixedWriterName(owner))
+func (a *WriterApplier) CurrentPublished(ctx context.Context, owner *v1alpha1.PgBouncerAurora) (PublishedState, error) {
+	return a.PublishedFor(ctx, owner, render.WriterName(owner))
 }
 
 // PublishedFor reads the published state of any agent desired ConfigMap by
-// resource name (the fixed writer's or a per-instance reader's).
-func (a *FixedWriterApplier) PublishedFor(ctx context.Context, owner *v1alpha1.PgBouncerAurora, resourceName string) (PublishedState, error) {
+// resource name (the writer's or a per-instance reader's).
+func (a *WriterApplier) PublishedFor(ctx context.Context, owner *v1alpha1.PgBouncerAurora, resourceName string) (PublishedState, error) {
 	current, err := a.desiredConfigMap(ctx, owner.Namespace, resourceName)
 	if err != nil || current == nil {
 		return PublishedState{}, err
@@ -74,14 +74,14 @@ func (a *FixedWriterApplier) PublishedFor(ctx context.Context, owner *v1alpha1.P
 
 // ManagerSecret exposes the CR's manager secret for callers that build reader
 // desired configs through the same contract.
-func (a *FixedWriterApplier) ManagerSecret(ctx context.Context, owner *v1alpha1.PgBouncerAurora) (contract.ManagerSecret, error) {
+func (a *WriterApplier) ManagerSecret(ctx context.Context, owner *v1alpha1.PgBouncerAurora) (contract.ManagerSecret, error) {
 	return a.managerSecret(ctx, owner)
 }
 
 // EffectiveAgentImage is the agent image for this CR: spec.agent.image when
 // set, otherwise the operator's default image (resolved at startup). Pinning it
 // per CR decouples agent upgrades from operator upgrades.
-func (a *FixedWriterApplier) EffectiveAgentImage(owner *v1alpha1.PgBouncerAurora) string {
+func (a *WriterApplier) EffectiveAgentImage(owner *v1alpha1.PgBouncerAurora) string {
 	if owner.Spec.Agent.Image != "" {
 		return owner.Spec.Agent.Image
 	}
@@ -90,18 +90,18 @@ func (a *FixedWriterApplier) EffectiveAgentImage(owner *v1alpha1.PgBouncerAurora
 
 // DesiredConfigMapFor fetches the current desired ConfigMap for a resource
 // name, nil when none exists yet.
-func (a *FixedWriterApplier) DesiredConfigMapFor(ctx context.Context, owner *v1alpha1.PgBouncerAurora, resourceName string) (*corev1.ConfigMap, error) {
+func (a *WriterApplier) DesiredConfigMapFor(ctx context.Context, owner *v1alpha1.PgBouncerAurora, resourceName string) (*corev1.ConfigMap, error) {
 	return a.desiredConfigMap(ctx, owner.Namespace, resourceName)
 }
 
 // ApplyDesiredConfigMap creates or updates a built desired ConfigMap.
-func (a *FixedWriterApplier) ApplyDesiredConfigMap(ctx context.Context, owner *v1alpha1.PgBouncerAurora, desired *corev1.ConfigMap) error {
+func (a *WriterApplier) ApplyDesiredConfigMap(ctx context.Context, owner *v1alpha1.PgBouncerAurora, desired *corev1.ConfigMap) error {
 	return a.applyConfigMap(ctx, owner, desired)
 }
 
 // Ensure publishes the desired ConfigMap (bumping the generation only on
-// real change) and converges the fixed writer deployment.
-func (a *FixedWriterApplier) Ensure(ctx context.Context, owner *v1alpha1.PgBouncerAurora, slot control.WriterTarget, agentVersion int, agentImage string) error {
+// real change) and converges the writer deployment.
+func (a *WriterApplier) Ensure(ctx context.Context, owner *v1alpha1.PgBouncerAurora, slot control.WriterTarget, agentVersion int, agentImage string) error {
 	manager, err := a.managerSecret(ctx, owner)
 	if err != nil {
 		return err
@@ -126,17 +126,17 @@ func (a *FixedWriterApplier) Ensure(ctx context.Context, owner *v1alpha1.PgBounc
 	return a.ensureDeployment(ctx, owner, agentImage)
 }
 
-// EnsureDeployment renders the fixed writer with the image already selected by
+// EnsureDeployment renders the writer with the image already selected by
 // control. It does not publish or change the writer backend configuration.
-func (a *FixedWriterApplier) EnsureDeployment(ctx context.Context, owner *v1alpha1.PgBouncerAurora, agentImage string) error {
+func (a *WriterApplier) EnsureDeployment(ctx context.Context, owner *v1alpha1.PgBouncerAurora, agentImage string) error {
 	return a.ensureDeployment(ctx, owner, agentImage)
 }
 
-func (a *FixedWriterApplier) currentConfigMap(ctx context.Context, owner *v1alpha1.PgBouncerAurora) (*corev1.ConfigMap, error) {
-	return a.desiredConfigMap(ctx, owner.Namespace, render.FixedWriterName(owner))
+func (a *WriterApplier) currentConfigMap(ctx context.Context, owner *v1alpha1.PgBouncerAurora) (*corev1.ConfigMap, error) {
+	return a.desiredConfigMap(ctx, owner.Namespace, render.WriterName(owner))
 }
 
-func (a *FixedWriterApplier) desiredConfigMap(ctx context.Context, namespace string, name string) (*corev1.ConfigMap, error) {
+func (a *WriterApplier) desiredConfigMap(ctx context.Context, namespace string, name string) (*corev1.ConfigMap, error) {
 	var cm corev1.ConfigMap
 	key := types.NamespacedName{Namespace: namespace, Name: name}
 	if err := a.Client.Get(ctx, key, &cm); err != nil {
@@ -148,7 +148,7 @@ func (a *FixedWriterApplier) desiredConfigMap(ctx context.Context, namespace str
 	return &cm, nil
 }
 
-func (a *FixedWriterApplier) managerSecret(ctx context.Context, owner *v1alpha1.PgBouncerAurora) (contract.ManagerSecret, error) {
+func (a *WriterApplier) managerSecret(ctx context.Context, owner *v1alpha1.PgBouncerAurora) (contract.ManagerSecret, error) {
 	var secret corev1.Secret
 	key := types.NamespacedName{Namespace: owner.Namespace, Name: owner.Spec.Secrets.Manager}
 	if err := a.Client.Get(ctx, key, &secret); err != nil {
@@ -164,7 +164,7 @@ func (a *FixedWriterApplier) managerSecret(ctx context.Context, owner *v1alpha1.
 	return contract.ParseManagerSecret(data)
 }
 
-func (a *FixedWriterApplier) applyConfigMap(ctx context.Context, owner *v1alpha1.PgBouncerAurora, desired *corev1.ConfigMap) error {
+func (a *WriterApplier) applyConfigMap(ctx context.Context, owner *v1alpha1.PgBouncerAurora, desired *corev1.ConfigMap) error {
 	cm := &corev1.ConfigMap{ObjectMeta: desired.ObjectMeta}
 	cm.Name = desired.Name
 	cm.Namespace = desired.Namespace
@@ -180,14 +180,14 @@ func (a *FixedWriterApplier) applyConfigMap(ctx context.Context, owner *v1alpha1
 	return err
 }
 
-// fixedWriterHashAnnotation records the hash of the rendered deployment so
+// writerHashAnnotation records the hash of the rendered deployment so
 // convergence compares against what the operator rendered rather than the
 // API-server-defaulted object, avoiding a permanent update loop.
-const fixedWriterHashAnnotation = "pgbouncer-aurora.io/fixed-writer-hash"
+const writerHashAnnotation = "pgbouncer-aurora.io/writer-hash"
 
-func (a *FixedWriterApplier) ensureDeployment(ctx context.Context, owner *v1alpha1.PgBouncerAurora, agentImage string) error {
+func (a *WriterApplier) ensureDeployment(ctx context.Context, owner *v1alpha1.PgBouncerAurora, agentImage string) error {
 	var existing appsv1.Deployment
-	key := types.NamespacedName{Namespace: owner.Namespace, Name: render.FixedWriterName(owner)}
+	key := types.NamespacedName{Namespace: owner.Namespace, Name: render.WriterName(owner)}
 	getErr := a.Client.Get(ctx, key, &existing)
 	if getErr != nil && !apierrors.IsNotFound(getErr) {
 		return getErr
@@ -197,7 +197,7 @@ func (a *FixedWriterApplier) ensureDeployment(ctx context.Context, owner *v1alph
 	if agentImage == "" {
 		agentImage = a.EffectiveAgentImage(owner)
 	}
-	desired := render.FixedWriterDeployment(owner, agentImage)
+	desired := render.WriterDeployment(owner, agentImage)
 	hash, err := hashDeploymentSpec(desired)
 	if err != nil {
 		return err
@@ -205,7 +205,7 @@ func (a *FixedWriterApplier) ensureDeployment(ctx context.Context, owner *v1alph
 	if desired.Annotations == nil {
 		desired.Annotations = map[string]string{}
 	}
-	desired.Annotations[fixedWriterHashAnnotation] = hash
+	desired.Annotations[writerHashAnnotation] = hash
 	if a.SetOwner != nil {
 		if err := a.SetOwner(owner, desired); err != nil {
 			return err
@@ -213,13 +213,13 @@ func (a *FixedWriterApplier) ensureDeployment(ctx context.Context, owner *v1alph
 	}
 
 	if !exists {
-		a.Log.Info("creating fixed writer deployment", "cr", owner.Name, "name", desired.Name)
+		a.Log.Info("creating writer deployment", "cr", owner.Name, "name", desired.Name)
 		return a.Client.Create(ctx, desired)
 	}
-	if existing.Annotations[fixedWriterHashAnnotation] == hash {
+	if existing.Annotations[writerHashAnnotation] == hash {
 		return nil
 	}
-	a.Log.Info("updating fixed writer deployment", "cr", owner.Name, "name", desired.Name)
+	a.Log.Info("updating writer deployment", "cr", owner.Name, "name", desired.Name)
 	updated := existing.DeepCopy()
 	updated.Labels = desired.Labels
 	updated.Annotations = desired.Annotations

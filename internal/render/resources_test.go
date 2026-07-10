@@ -571,7 +571,7 @@ func TestWorkloadOverridesLayerAcrossWriterReaderInstance(t *testing.T) {
 	}}
 
 	// Writer takes its replicas override but inherits the common nodeSelector.
-	wd := FixedWriterDeployment(owner, "agent:img")
+	wd := WriterDeployment(owner, "agent:img")
 	if wd.Spec.Replicas == nil || *wd.Spec.Replicas != 3 {
 		t.Fatalf("writer.replicas override should apply: %#v", wd.Spec.Replicas)
 	}

@@ -24,7 +24,7 @@ func managerSecret() contract.ManagerSecret {
 }
 
 func TestEffectiveAgentImage(t *testing.T) {
-	a := &FixedWriterApplier{AgentImage: "operator:1"}
+	a := &WriterApplier{AgentImage: "operator:1"}
 	o := owner()
 	if got := a.EffectiveAgentImage(o); got != "operator:1" {
 		t.Fatalf("unset must fall back to the operator image, got %q", got)

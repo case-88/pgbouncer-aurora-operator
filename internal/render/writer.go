@@ -14,21 +14,21 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 )
 
-// Fixed writer file layout shared between the operator's rendering and the
+// Writer file layout shared between the operator's rendering and the
 // agent's runtime: the agent owns these paths inside the Pod.
 const (
-	FixedWriterInstanceName = "writer"
+	WriterInstanceName      = "writer"
 	WriterGeneratedINIPath  = "/etc/pgbouncer/generated/pgbouncer.ini"
 	WriterGeneratedAuthPath = "/etc/pgbouncer/generated/userlist.txt"
 	WriterSocketDir         = "/var/run/pgbouncer"
 )
 
-// FixedWriterINI renders pgbouncer.ini for the fixed fixed writer. It reuses
+// WriterINI renders pgbouncer.ini for the writer. It reuses
 // the regular per-instance renderer and then forces the keys the agent
 // architecture depends on, which user config must not be able to break: the
 // generated file paths, the local admin console accounts, and the unix
 // socket the agent connects through.
-func FixedWriterINI(spec v1alpha1.PgBouncerAuroraSpec, backend domain.InstanceObservation, manager contract.ManagerSecret) string {
+func WriterINI(spec v1alpha1.PgBouncerAuroraSpec, backend domain.InstanceObservation, manager contract.ManagerSecret) string {
 	// The operator-managed keys (auth_file, unix_socket_dir, admin/stats
 	// accounts) are forced AFTER the user override merge inside
 	// renderPgBouncerINI, so a writer/reader config override cannot clobber the
@@ -58,21 +58,21 @@ func mergeUsernames(existing string, add []string) string {
 	return strings.Join(out, ",")
 }
 
-// FixedWriterName is the fixed writer deployment/ConfigMap name: <cr>-writer.
-func FixedWriterName(owner *v1alpha1.PgBouncerAurora) string {
-	return InstanceResourceName(owner.Name, FixedWriterInstanceName)
+// WriterName is the writer deployment/ConfigMap name: <cr>-writer.
+func WriterName(owner *v1alpha1.PgBouncerAurora) string {
+	return InstanceResourceName(owner.Name, WriterInstanceName)
 }
 
-// IsFixedWriterInstance reports whether an instance label names the fixed writer
+// IsWriterInstance reports whether an instance label names the writer
 // (as opposed to a per-instance Aurora reader). Per-instance live-pod membership
-// code uses this to leave the fixed writer's static labels alone: the fixed
+// code uses this to leave the writer's static labels alone: the fixed
 // writer shares the managed-by/cluster labels but is never in the per-instance
 // plan maps.
-func IsFixedWriterInstance(instanceName string) bool {
-	return instanceName == FixedWriterInstanceName
+func IsWriterInstance(instanceName string) bool {
+	return instanceName == WriterInstanceName
 }
 
-// Fixed writer volume and mount layout. The agent renders files into the
+// Writer volume and mount layout. The agent renders files into the
 // generated emptyDir and steers PgBouncer over the shared unix socket, so
 // backend switches never restart the Pod.
 const (
@@ -86,20 +86,20 @@ const (
 	agentReadyPort         = 8093
 )
 
-// FixedWriterDeployment renders the fixed <cr>-writer deployment: the regular
+// WriterDeployment renders the fixed <cr>-writer deployment: the regular
 // PgBouncer container plus the config-agent as init container (seed files
 // before first start) and sidecar (converge on the desired ConfigMap).
 //
 // Unlike per-instance readers, the pod template carries no config-hash
 // annotation on purpose: desired config changes must flow through the agent's
 // PAUSE/RELOAD path, never through a rollout.
-func FixedWriterDeployment(owner *v1alpha1.PgBouncerAurora, agentImage string) *appsv1.Deployment {
+func WriterDeployment(owner *v1alpha1.PgBouncerAurora, agentImage string) *appsv1.Deployment {
 	listenPort := ListenPort(owner.Spec)
-	wl := domain.EffectiveWorkload(owner.Spec.PgBouncer, FixedWriterInstanceName, true)
-	labels := mergeMap(wl.Labels, baseLabels(owner.Name, FixedWriterInstanceName))
+	wl := domain.EffectiveWorkload(owner.Spec.PgBouncer, WriterInstanceName, true)
+	labels := mergeMap(wl.Labels, baseLabels(owner.Name, WriterInstanceName))
 	delete(labels, LabelDbiResourceID)
 	deploymentLabels := cloneMap(labels)
-	// The fixed writer's membership is effectively static: always the writer,
+	// The writer's membership is effectively static: always the writer,
 	// always traffic-capable. Dynamic gating lives on the reader side.
 	ApplyRoleTemplateLabels(deploymentLabels, labels, v1alpha1.RoleWriter, TrafficTrueValue)
 
@@ -108,19 +108,19 @@ func FixedWriterDeployment(owner *v1alpha1.PgBouncerAurora, agentImage string) *
 		replicas = *wl.Replicas
 	}
 
-	spec := podSpec(owner, FixedWriterInstanceName, listenPort)
-	spec.InitContainers = append(spec.InitContainers, agentContainer(owner, agentImage, FixedWriterName(owner), true))
+	spec := podSpec(owner, WriterInstanceName, listenPort)
+	spec.InitContainers = append(spec.InitContainers, agentContainer(owner, agentImage, WriterName(owner), true))
 	for i := range spec.Containers {
 		if spec.Containers[i].Name == "pgbouncer" {
 			spec.Containers[i] = writerPgBouncerContainer(spec.Containers[i])
 		}
 	}
-	spec.Containers = append(spec.Containers, agentContainer(owner, agentImage, FixedWriterName(owner), false))
-	spec.Volumes = fixedWriterVolumes(owner, spec.Volumes)
+	spec.Containers = append(spec.Containers, agentContainer(owner, agentImage, WriterName(owner), false))
+	spec.Volumes = writerVolumes(owner, spec.Volumes)
 
 	return &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:        FixedWriterName(owner),
+			Name:        WriterName(owner),
 			Namespace:   owner.Namespace,
 			Labels:      deploymentLabels,
 			Annotations: mergeMap(wl.Annotations, map[string]string{AnnotationClusterName: owner.Name}),
@@ -128,7 +128,7 @@ func FixedWriterDeployment(owner *v1alpha1.PgBouncerAurora, agentImage string) *
 		Spec: appsv1.DeploymentSpec{
 			Replicas: &replicas,
 			Strategy: rollingUpdateStrategy(),
-			Selector: &metav1.LabelSelector{MatchLabels: baseLabels(owner.Name, FixedWriterInstanceName)},
+			Selector: &metav1.LabelSelector{MatchLabels: baseLabels(owner.Name, WriterInstanceName)},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels:      labels,
@@ -161,7 +161,7 @@ func ReaderAgentDeployment(input InstanceRenderInput, agentImage string) *appsv1
 		}
 	}
 	spec.Containers = append(spec.Containers, agentContainer(input.Owner, agentImage, desiredName, false))
-	spec.Volumes = fixedWriterVolumes(input.Owner, spec.Volumes)
+	spec.Volumes = writerVolumes(input.Owner, spec.Volumes)
 	return deployment
 }
 
@@ -245,7 +245,7 @@ func agentContainer(owner *v1alpha1.PgBouncerAurora, agentImage string, desiredC
 	return container
 }
 
-func fixedWriterVolumes(owner *v1alpha1.PgBouncerAurora, userVolumes []corev1.Volume) []corev1.Volume {
+func writerVolumes(owner *v1alpha1.PgBouncerAurora, userVolumes []corev1.Volume) []corev1.Volume {
 	volumes := make([]corev1.Volume, 0, len(userVolumes)+4)
 	for _, volume := range userVolumes {
 		if volume.Name == "config" || volume.Name == "auth-file" {
