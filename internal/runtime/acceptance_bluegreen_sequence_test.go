@@ -286,3 +286,141 @@ func TestReconcileBlueGreenCoordinateSequenceKeepsGreenIPStable(t *testing.T) {
 		t.Fatalf("the whole switch must issue exactly one hold, got %d (%+v)", holdCount(), publishes)
 	}
 }
+
+// TestReconcileBlueGreenHoldSurvivesOperatorRestart replays plan §4.2's restart
+// clause: the operator restarts while a pause-kill-reload-hold is on the wire.
+// Everything the verdict needs must come from durable state (the published
+// ConfigMap and CR status) plus fresh observation — a brand-new reconciler
+// (empty in-memory gates, snapshots, fast-mode registries) must keep the hold
+// through a coordinate flap and still release it once the green writer opens.
+func TestReconcileBlueGreenHoldSurvivesOperatorRestart(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	resource := sampleResource()
+	resource.Spec.Discovery.ClusterName = "bg-cluster"
+	resource.Spec.Discovery.DomainName = "x.rds"
+	resource.Spec.Secrets.Manager = "manager-secret"
+	managerSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "manager-secret", Namespace: resource.Namespace},
+		Data: map[string][]byte{
+			contract.ManagerKeyDiscoveryUsername: []byte("disc"),
+			contract.ManagerKeyDiscoveryPassword: []byte("disc-pw"),
+			contract.ManagerKeyAdminUsername:     []byte("admin"),
+			contract.ManagerKeyAdminPassword:     []byte("admin-pw"),
+		},
+	}
+
+	cache := observe.NewBlueGreenCache()
+	cache.Set("bg-cluster", observe.BlueGreenState{
+		Deployment:          observe.BlueGreenDeploymentMetadata{Status: "SWITCHOVER_IN_PROGRESS"},
+		SourceWriter:        "pg-0",
+		GreenWriter:         "pg-0-green",
+		PairsByBlueInstance: map[string]string{"pg-0": "pg-0-green"},
+		GreenMembers:        []string{"pg-0-green"},
+	})
+	monitor := &scriptedBlueGreenMonitor{
+		health: map[string]domain.HealthStatus{
+			"pg-0": {Healthy: true, ReadyReplicas: 1, PodsReady: true},
+		},
+		nameProbe: map[string]domain.GreenProbe{
+			"pg-0-green": {Reachable: true, ReadWrite: false, Address: "10.0.0.42", Port: 5432},
+		},
+		ipReachable:       true,
+		switchoverCapable: true,
+		switchoverRows: []observe.SwitchoverMetadata{
+			{Role: "writer", Endpoint: "pg-0.x.rds", Port: 5432, Status: "SWITCHOVER_IN_PROGRESS"},
+		},
+	}
+
+	var publishes []writerPublish
+	var publishMu sync.Mutex
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(resource, managerSecret).
+		WithInterceptorFuncs(recordWriterPublishes(t, &publishes, &publishMu)).
+		Build()
+	discovery := fakeDiscovery{result: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{Name: "pg-0", Endpoint: "pg-0.x.rds", Port: 5432, Role: domain.RoleWriter}}}}
+	newReconciler := func() *PgBouncerAuroraReconciler {
+		return &PgBouncerAuroraReconciler{
+			Client:         fakeClient,
+			Scheme:         scheme,
+			Discovery:      discovery,
+			Monitor:        monitor,
+			Writer:         &apply.WriterApplier{Client: fakeClient, AgentImage: "agent:test"},
+			BlueGreenCache: cache,
+		}
+	}
+	request := ctrl.Request{NamespacedName: types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}}
+	reconcilePass := func(step string, reconciler *PgBouncerAuroraReconciler) {
+		t.Helper()
+		if _, err := reconciler.Reconcile(ctx, request); err != nil {
+			t.Fatalf("%s reconcile failed: %v", step, err)
+		}
+		stored := &v1alpha1.PgBouncerAurora{}
+		if err := fakeClient.Get(ctx, request.NamespacedName, stored); err != nil {
+			t.Fatalf("%s get resource: %v", step, err)
+		}
+		aged := metav1.NewTime(time.Now().Add(-time.Hour))
+		stored.Status.LastDiscoveryTime = &aged
+		stored.Status.LastMonitorTime = &aged
+		if err := fakeClient.Status().Update(ctx, stored); err != nil {
+			t.Fatalf("%s age observation status: %v", step, err)
+		}
+	}
+	holdCount := func() int {
+		publishMu.Lock()
+		defer publishMu.Unlock()
+		count := 0
+		for _, publish := range publishes {
+			if publish.ApplyMode == string(contract.ApplyModePauseKillReloadHold) {
+				count++
+			}
+		}
+		return count
+	}
+
+	// Before the restart: the switch confirms and the hold lands on green.
+	first := newReconciler()
+	reconcilePass("pre-restart", first)
+	if holdCount() != 1 {
+		t.Fatalf("pre-restart expects the single hold, got %d (%+v)", holdCount(), publishes)
+	}
+
+	// Restart: a brand-new reconciler with empty in-memory state observes the
+	// flap (green IP gone, switchover still in progress). The hold must be kept
+	// purely from durable state — no second hold, no source publish.
+	monitor.set(func(m *scriptedBlueGreenMonitor) {
+		m.nameProbe = map[string]domain.GreenProbe{"pg-0-green": {Reachable: false}}
+		m.ipReachable = false
+	})
+	restarted := newReconciler()
+	beforeLen := len(publishes)
+	reconcilePass("post-restart-flap", restarted)
+	publishMu.Lock()
+	flapPublishes := publishes[beforeLen:]
+	publishMu.Unlock()
+	for _, publish := range flapPublishes {
+		if publish.ApplyMode == string(contract.ApplyModePauseKillReloadHold) || publish.Host == "pg-0.x.rds" {
+			t.Fatalf("post-restart flap must keep the hold from durable state: %+v", publish)
+		}
+	}
+
+	// The restarted operator still owns the release: green opens read-write.
+	monitor.set(func(m *scriptedBlueGreenMonitor) {
+		m.nameProbe = map[string]domain.GreenProbe{
+			"pg-0-green": {Reachable: true, ReadWrite: true, Address: "10.0.0.42", Port: 5432},
+		}
+		m.ipReachable = true
+	})
+	reconcilePass("post-restart-release", restarted)
+	publishMu.Lock()
+	last := publishes[len(publishes)-1]
+	publishMu.Unlock()
+	if last.ApplyMode != string(contract.ApplyModeResume) {
+		t.Fatalf("restarted operator must release the hold with a resume: %+v", last)
+	}
+	if holdCount() != 1 {
+		t.Fatalf("restart must not add a second hold, got %d (%+v)", holdCount(), publishes)
+	}
+}
