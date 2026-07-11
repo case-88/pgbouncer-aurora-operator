@@ -287,6 +287,147 @@ func TestReconcileBlueGreenCoordinateSequenceKeepsGreenIPStable(t *testing.T) {
 	}
 }
 
+// TestReconcileSourceReturnRequiresBothSourcesComplete pins plan §4.3's
+// release clause: returning the writer to the source endpoint is allowed only
+// after BOTH observations — source 0 (the metadata function) and the RDS
+// blue/green metadata — report the switchover complete. One completed source
+// while the other still says IN_PROGRESS must keep the green coordinate.
+func TestReconcileSourceReturnRequiresBothSourcesComplete(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	resource := sampleResource()
+	resource.Spec.Discovery.ClusterName = "bg-cluster"
+	resource.Spec.Discovery.DomainName = "x.rds"
+	resource.Spec.Secrets.Manager = "manager-secret"
+	managerSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "manager-secret", Namespace: resource.Namespace},
+		Data: map[string][]byte{
+			contract.ManagerKeyDiscoveryUsername: []byte("disc"),
+			contract.ManagerKeyDiscoveryPassword: []byte("disc-pw"),
+			contract.ManagerKeyAdminUsername:     []byte("admin"),
+			contract.ManagerKeyAdminPassword:     []byte("admin-pw"),
+		},
+	}
+
+	cache := observe.NewBlueGreenCache()
+	inProgress := observe.BlueGreenState{
+		Deployment:          observe.BlueGreenDeploymentMetadata{Status: "SWITCHOVER_IN_PROGRESS"},
+		SourceWriter:        "pg-0",
+		GreenWriter:         "pg-0-green",
+		PairsByBlueInstance: map[string]string{"pg-0": "pg-0-green"},
+		GreenMembers:        []string{"pg-0-green"},
+	}
+	cache.Set("bg-cluster", inProgress)
+	monitor := &scriptedBlueGreenMonitor{
+		health: map[string]domain.HealthStatus{
+			"pg-0": {Healthy: true, ReadyReplicas: 1, PodsReady: true},
+		},
+		nameProbe: map[string]domain.GreenProbe{
+			"pg-0-green": {Reachable: true, ReadWrite: false, Address: "10.0.0.42", Port: 5432},
+		},
+		ipReachable:       true,
+		switchoverCapable: true,
+		switchoverRows: []observe.SwitchoverMetadata{
+			{Role: "writer", Endpoint: "pg-0.x.rds", Port: 5432, Status: "SWITCHOVER_IN_PROGRESS"},
+		},
+	}
+
+	var publishes []writerPublish
+	var publishMu sync.Mutex
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(resource, managerSecret).
+		WithInterceptorFuncs(recordWriterPublishes(t, &publishes, &publishMu)).
+		Build()
+	reconciler := &PgBouncerAuroraReconciler{
+		Client:         fakeClient,
+		Scheme:         scheme,
+		Discovery:      fakeDiscovery{result: domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{Name: "pg-0", Endpoint: "pg-0.x.rds", Port: 5432, Role: domain.RoleWriter}}}},
+		Monitor:        monitor,
+		Writer:         &apply.WriterApplier{Client: fakeClient, AgentImage: "agent:test"},
+		BlueGreenCache: cache,
+	}
+	request := ctrl.Request{NamespacedName: types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}}
+	reconcilePass := func(step string) {
+		t.Helper()
+		if _, err := reconciler.Reconcile(ctx, request); err != nil {
+			t.Fatalf("%s reconcile failed: %v", step, err)
+		}
+		stored := &v1alpha1.PgBouncerAurora{}
+		if err := fakeClient.Get(ctx, request.NamespacedName, stored); err != nil {
+			t.Fatalf("%s get resource: %v", step, err)
+		}
+		aged := metav1.NewTime(time.Now().Add(-time.Hour))
+		stored.Status.LastDiscoveryTime = &aged
+		stored.Status.LastMonitorTime = &aged
+		if err := fakeClient.Status().Update(ctx, stored); err != nil {
+			t.Fatalf("%s age observation status: %v", step, err)
+		}
+	}
+	assertNoSourcePublish := func(step string, since int) {
+		t.Helper()
+		publishMu.Lock()
+		defer publishMu.Unlock()
+		for _, publish := range publishes[since:] {
+			if publish.Host == "pg-0.x.rds" {
+				t.Fatalf("%s published the source endpoint before both sources completed: %+v", step, publish)
+			}
+		}
+	}
+
+	// Confirm + hold on green, then the green writer opens and the hold is
+	// released with a resume — still on the green coordinate.
+	reconcilePass("confirm")
+	monitor.set(func(m *scriptedBlueGreenMonitor) {
+		m.nameProbe = map[string]domain.GreenProbe{
+			"pg-0-green": {Reachable: true, ReadWrite: true, Address: "10.0.0.42", Port: 5432},
+		}
+	})
+	reconcilePass("release-hold")
+
+	// Source 0 completes first; RDS metadata still says IN_PROGRESS. The
+	// writer must stay on green.
+	monitor.set(func(m *scriptedBlueGreenMonitor) {
+		m.switchoverRows = []observe.SwitchoverMetadata{
+			{Role: "writer", Endpoint: "pg-0.x.rds", Port: 5432, Status: "SWITCHOVER_COMPLETED"},
+		}
+	})
+	mark := len(publishes)
+	reconcilePass("source0-complete-only")
+	assertNoSourcePublish("source0-complete-only", mark)
+
+	// Both sources complete: the deployment status flips to completed, the
+	// suspicion evidence drains, and the source endpoint (now routing to the
+	// promoted green) may be published again — with a plain reload, no kill.
+	completed := inProgress
+	completed.Deployment = observe.BlueGreenDeploymentMetadata{Status: "SWITCHOVER_COMPLETED"}
+	cache.Set("bg-cluster", completed)
+	// The blue/green window must run out before the writer may leave green;
+	// expire it instead of waiting.
+	stored := &v1alpha1.PgBouncerAurora{}
+	if err := fakeClient.Get(ctx, request.NamespacedName, stored); err != nil {
+		t.Fatalf("get resource for window expiry: %v", err)
+	}
+	if stored.Status.BlueGreenWindow.StartedAt != nil {
+		expired := metav1.NewTime(time.Now().Add(-time.Minute))
+		stored.Status.BlueGreenWindow.ExpiresAt = &expired
+		if err := fakeClient.Status().Update(ctx, stored); err != nil {
+			t.Fatalf("expire blue/green window: %v", err)
+		}
+	}
+	reconcilePass("both-complete")
+	publishMu.Lock()
+	last := publishes[len(publishes)-1]
+	publishMu.Unlock()
+	if last.Host != "pg-0.x.rds" {
+		t.Fatalf("after both sources complete the writer must return to the source endpoint: %+v", last)
+	}
+	if last.ApplyMode == string(contract.ApplyModePauseKillReloadHold) {
+		t.Fatalf("the source return must not be another hold: %+v", last)
+	}
+}
+
 // TestReconcileBlueGreenHoldSurvivesOperatorRestart replays plan §4.2's restart
 // clause: the operator restarts while a pause-kill-reload-hold is on the wire.
 // Everything the verdict needs must come from durable state (the published
