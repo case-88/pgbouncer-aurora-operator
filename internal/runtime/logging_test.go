@@ -121,7 +121,7 @@ func TestTrafficDetachFieldsReportsRDSDeletingCause(t *testing.T) {
 }
 
 func TestApplyTargetFieldsShowsDesiredMembership(t *testing.T) {
-	got := fieldsToMap(t, applyTargetFields(control.Output{
+	plan := control.Output{
 		Instances: []domain.InstancePlan{{
 			InstanceObservation: domain.InstanceObservation{Name: "pg-poc-0", Role: domain.RoleWriter},
 			Healthy:             true,
@@ -142,7 +142,8 @@ func TestApplyTargetFieldsShowsDesiredMembership(t *testing.T) {
 			Writer: []string{"pg-poc-0"},
 			Reader: []string{"pg-poc-2", "pg-poc-1"},
 		},
-	}))
+	}
+	got := fieldsToMap(t, applyTargetFields(plan, plan.Membership.Writer))
 	if got["targetWriter"] != "pg-poc-0" {
 		t.Fatalf("target writer mismatch: %#v", got)
 	}
@@ -151,6 +152,25 @@ func TestApplyTargetFieldsShowsDesiredMembership(t *testing.T) {
 	}
 	if got["trafficReaders"] != "pg-poc-1" || got["waitingReaders"] != "pg-poc-2" {
 		t.Fatalf("reader traffic fields mismatch: %#v", got)
+	}
+}
+
+func TestApplyTargetFieldsUsesSemanticWriterInWriterMode(t *testing.T) {
+	// Writer mode: Membership.Writer is stripped to nil before apply; the
+	// semantic writer must still be printed instead of an empty target.
+	stripped := control.Output{
+		Instances: []domain.InstancePlan{{
+			InstanceObservation: domain.InstanceObservation{Name: "pg-poc-0", Role: domain.RoleWriter},
+			Healthy:             true,
+		}},
+	}
+	semanticWriter, ok := writerMembershipForComparison(stripped, true)
+	if !ok || len(semanticWriter) != 1 || semanticWriter[0] != "pg-poc-0" {
+		t.Fatalf("semantic writer derivation = %v, ok=%v", semanticWriter, ok)
+	}
+	got := fieldsToMap(t, applyTargetFields(stripped, semanticWriter))
+	if got["targetWriter"] != "pg-poc-0" {
+		t.Fatalf("stripped plan must not erase the writer from logs: %#v", got)
 	}
 }
 
@@ -246,7 +266,7 @@ func TestDiscoveryTopologyMessageDescribesReaderJoinAndMissing(t *testing.T) {
 
 func TestFallbackTransitionMessage(t *testing.T) {
 	plan := control.Output{Membership: domain.ServiceMembership{Writer: []string{"pg-poc-1"}}}
-	if got := fallbackTransitionMessage(false, true, plan); got != "reader fallback started: reader service now routes to writer pg-poc-1" {
+	if got := fallbackTransitionMessage(false, true, plan, plan.Membership.Writer); got != "reader fallback started: reader service now routes to writer pg-poc-1" {
 		t.Fatalf("fallback start message = %q", got)
 	}
 	recovered := control.Output{
@@ -258,11 +278,33 @@ func TestFallbackTransitionMessage(t *testing.T) {
 		}},
 		Membership: domain.ServiceMembership{Writer: []string{"pg-poc-1"}, Reader: []string{"pg-poc-0"}},
 	}
-	if got := fallbackTransitionMessage(true, false, recovered); got != "reader fallback ended: reader traffic restored to pg-poc-0" {
+	if got := fallbackTransitionMessage(true, false, recovered, recovered.Membership.Writer); got != "reader fallback ended: reader traffic restored to pg-poc-0" {
 		t.Fatalf("fallback end message = %q", got)
 	}
-	if got := fallbackTransitionMessage(true, true, recovered); got != "" {
+	if got := fallbackTransitionMessage(true, true, recovered, recovered.Membership.Writer); got != "" {
 		t.Fatalf("no transition should be silent, got %q", got)
+	}
+}
+
+func TestFallbackTransitionMessageNeverPrintsWriterNoneInWriterMode(t *testing.T) {
+	// Writer mode strips Membership.Writer before apply. The fallback log must
+	// use the semantic writer derived from the plan instances — printing
+	// "writer none" while <cr>-writer is the actual fallback target was the
+	// lossy-projection defect.
+	stripped := control.Output{
+		Instances: []domain.InstancePlan{{
+			InstanceObservation: domain.InstanceObservation{Name: "aurora-writer-1", Role: domain.RoleWriter},
+			Healthy:             true,
+		}},
+	}
+	semanticWriter, ok := writerMembershipForComparison(stripped, true)
+	if !ok {
+		t.Fatalf("semantic writer must be derivable from the plan instances")
+	}
+	got := fallbackTransitionMessage(false, true, stripped, semanticWriter)
+	want := "reader fallback started: reader service now routes to writer aurora-writer-1"
+	if got != want {
+		t.Fatalf("fallback start message = %q, want %q", got, want)
 	}
 }
 

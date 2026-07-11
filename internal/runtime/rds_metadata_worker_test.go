@@ -315,7 +315,7 @@ func TestRequestRDSMetadataRefreshForBlueGreenSwitchQueueFullFencesCache(t *test
 	})
 	resource := metadataWorkerResource("sample", "pg-a")
 
-	requestRDSMetadataRefreshForBlueGreenSwitch(requests, resource, cache, logr.Discard())
+	requestRDSMetadataRefreshForBlueGreenSwitch(requests, resource, cache, "req-queue-full", nil, logr.Discard())
 
 	state, ok := cache.Get("pg-a")
 	if !ok || !state.RefreshFailed {

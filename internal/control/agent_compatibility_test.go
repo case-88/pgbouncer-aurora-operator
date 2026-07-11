@@ -41,14 +41,52 @@ func TestDecideAgentCompatibility(t *testing.T) {
 			incompatiblePods: []string{"writer-0"},
 		},
 		{
-			name: "existing pod without ack is unknown",
+			name: "new pod without ack is a scoped pending transition, not a global freeze",
 			pods: []AgentContractObservation{
 				{Pod: "writer-0"},
 				{Pod: "reader-0", HasAck: true, SupportedContractVersion: 1},
 			},
-			phase:              v1alpha1.AgentCompatibilityPhaseUnknown,
-			freeze:             true,
+			phase:              v1alpha1.AgentCompatibilityPhasePendingAck,
+			freeze:             false,
 			unacknowledgedPods: []string{"writer-0"},
+		},
+		{
+			name: "serving pod without ack freezes",
+			pods: []AgentContractObservation{
+				{Pod: "reader-0-x", Serving: true},
+				{Pod: "reader-1-y", HasAck: true, SupportedContractVersion: 1},
+			},
+			phase:              v1alpha1.AgentCompatibilityPhaseServingUnknown,
+			freeze:             true,
+			unacknowledgedPods: []string{"reader-0-x"},
+		},
+		{
+			name: "retired and deleting pods never freeze",
+			pods: []AgentContractObservation{
+				{Pod: "old-writer-reader-a", Detached: true},
+				{Pod: "old-rs-pod-b", Deleting: true},
+				{Pod: "reader-0", HasAck: true, SupportedContractVersion: 1},
+			},
+			phase: v1alpha1.AgentCompatibilityPhaseCompatible,
+		},
+		{
+			name: "mismatch on a retired pod does not freeze",
+			pods: []AgentContractObservation{
+				{Pod: "old-writer-reader-a", Detached: true, HasAck: true, SupportedContractVersion: 2},
+				{Pod: "reader-0", HasAck: true, SupportedContractVersion: 1},
+			},
+			phase: v1alpha1.AgentCompatibilityPhaseCompatible,
+		},
+		{
+			name: "acknowledged mismatch on a live pod still freezes even during a rollout",
+			pods: []AgentContractObservation{
+				{Pod: "writer-0", HasAck: true, SupportedContractVersion: 2},
+				{Pod: "reader-0-surge"},
+			},
+			phase:              v1alpha1.AgentCompatibilityPhaseMismatch,
+			freeze:             true,
+			incompatiblePods:   []string{"writer-0"},
+			unacknowledgedPods: []string{"reader-0-surge"},
 		},
 	}
 

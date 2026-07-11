@@ -172,9 +172,13 @@ func membershipTransitionFields(beforeWriter, afterWriter, beforeReader, afterRe
 	return fields
 }
 
-func applyTargetFields(plan control.Output) []any {
+// applyTargetFields renders the plan's target membership. writerMembership is
+// the semantic writer identity (pre-strip): the apply projection empties
+// Membership.Writer in writer mode, and a log must never read that emptiness
+// as "no writer".
+func applyTargetFields(plan control.Output, writerMembership []string) []any {
 	fields := []any{
-		"targetWriter", formatMemberList(plan.Membership.Writer),
+		"targetWriter", formatMemberList(writerMembership),
 		"targetReaders", formatMemberList(plan.Membership.Reader),
 	}
 	trafficReaders, waitingReaders := readerTrafficLogSets(plan)
@@ -689,13 +693,16 @@ func healthDiffForLog(statuses []v1alpha1.InstanceStatus, plans []domain.Instanc
 }
 
 // fallbackTransitionMessage renders the reader fallback state flip recorded
-// into status.ServiceSummary, or "" when nothing flipped.
-func fallbackTransitionMessage(before bool, after bool, plan control.Output) string {
+// into status.ServiceSummary, or "" when nothing flipped. writerMembership is
+// the semantic writer identity (pre-strip), never the apply-only projection —
+// in writer mode Membership.Writer is deliberately empty and would print the
+// misleading "writer none" while <cr>-writer is the actual fallback target.
+func fallbackTransitionMessage(before bool, after bool, plan control.Output, writerMembership []string) string {
 	if before == after {
 		return ""
 	}
 	if after {
-		return "reader fallback started: reader service now routes to writer " + noneIfEmpty(formatMemberList(plan.Membership.Writer))
+		return "reader fallback started: reader service now routes to writer " + noneIfEmpty(formatMemberList(writerMembership))
 	}
 	trafficOn, _ := readerTrafficLogSets(plan)
 	return "reader fallback ended: reader traffic restored to " + noneIfEmpty(formatMemberList(trafficOn))

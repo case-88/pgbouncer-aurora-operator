@@ -376,7 +376,7 @@ func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1a
 	applyFields = append(applyFields, membershipTransitionFields(
 		resource.Status.LastAppliedMembership.Writer, desiredWriter,
 		resource.Status.LastAppliedMembership.Reader, plan.Membership.Reader)...)
-	applyFields = append(applyFields, applyTargetFields(plan)...)
+	applyFields = append(applyFields, applyTargetFields(plan, desiredWriter)...)
 	applyFields = append(applyFields, trafficDetachFields(resource, plan, applyMissingInstances, now)...)
 	if eventReport.Event != "" {
 		applyFields = append(applyFields, "cause", applyReason)

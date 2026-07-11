@@ -52,16 +52,16 @@ func (r *PgBouncerAuroraReconciler) advanceReaderMetadataGates(resource *v1alpha
 			continue
 		}
 		decision := control.DecideRDSMetadataGate(control.RDSMetadataGateInput{
-			Scenario:              v1alpha1.RDSMetadataGateReaderReappearance,
-			Target:                instance.Name,
-			TriggerID:             trigger,
-			PreviousDbiResourceId: previousDbi,
-			Existing:              gate,
-			Config:                control.EffectiveRDSMetadataGateConfig(resource, v1alpha1.RDSMetadataGateReaderReappearance),
-			MetadataRefreshedAt:   discovery.RDSMetadataRefreshedAt,
-			Metadata:              discovery.RDSMetadata,
-			Attempt:               r.metadataAttemptObservation(gate.LastRequestId),
-			Now:                   now,
+			Scenario:                 v1alpha1.RDSMetadataGateReaderReappearance,
+			Target:                   instance.Name,
+			TriggerID:                trigger,
+			PreviousDbiResourceId:    previousDbi,
+			Existing:                 gate,
+			Config:                   control.EffectiveRDSMetadataGateConfig(resource, v1alpha1.RDSMetadataGateReaderReappearance),
+			MetadataRefreshStartedAt: discovery.RDSMetadataRefreshStartedAt,
+			Metadata:                 discovery.RDSMetadata,
+			Attempt:                  r.metadataAttemptObservation(gate.LastRequestId),
+			Now:                      now,
 		})
 		before := gate
 		decision.Status = r.enqueueMetadataGateAttempt(resource, decision, now, rdsMetadataRefreshReasonReaderAdd)
@@ -72,10 +72,12 @@ func (r *PgBouncerAuroraReconciler) advanceReaderMetadataGates(resource *v1alpha
 	resource.Status.RDSMetadataGates = next
 }
 
-// advanceBlueGreenSource1Gate starts only after source 1 opened a suspicion
-// window. Its Prefer budget is observable but never blocks condition 3.
+// advanceBlueGreenSource1Gate starts only while source 1's suspicion window is
+// open. Its Prefer budget is observable but never blocks condition 3. The
+// window predicate includes expiry so a lapsed suspicion window that the state
+// machine has not cleared yet cannot keep advancing the gate.
 func (r *PgBouncerAuroraReconciler) advanceBlueGreenSource1Gate(resource *v1alpha1.PgBouncerAurora, now metav1.Time, log logr.Logger) {
-	if resource == nil || !resource.Status.BlueGreenWindow.Suspected || resource.Status.BlueGreenWindow.StartedAt == nil {
+	if resource == nil || !domain.BlueGreenSuspicionWindowActive(resource, now) || resource.Status.BlueGreenWindow.StartedAt == nil {
 		return
 	}
 	target := strings.TrimSpace(resource.Spec.Discovery.ClusterName)

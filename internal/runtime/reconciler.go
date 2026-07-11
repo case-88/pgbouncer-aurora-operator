@@ -266,6 +266,12 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 	// "plan evaluated" is a function-completion trace; the operator-facing story
 	// is carried by the topology event and "apply completed" lines below.
+	// Writer counts come from the semantic writer, never the apply-only
+	// projection that writer mode deliberately empties.
+	semanticWriter, semanticWriterKnown := writerMembershipForComparison(plan, r.writerEnabled())
+	if !semanticWriterKnown {
+		semanticWriter = plan.Membership.Writer
+	}
 	logging.Debug(log, logging.Event{
 		Summary: "plan evaluated",
 		Attrs: []any{
@@ -273,7 +279,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			"cause", applyReason,
 			"frozen", plan.Frozen,
 			"planInstances", len(plan.Instances),
-			"writer", len(plan.Membership.Writer),
+			"writer", len(semanticWriter),
 			"reader", len(plan.Membership.Reader),
 			"missingInstances", len(missingInstances),
 		},
@@ -285,7 +291,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			Summary: "traffic held",
 			Detail:  "holding the last known-good routing and normal CR mutation (reason: " + planReasonsMessage(plan) + ")",
 			Attrs: []any{
-				"writer", len(plan.Membership.Writer),
+				"writer", len(semanticWriter),
 				"reader", len(plan.Membership.Reader),
 			},
 		})

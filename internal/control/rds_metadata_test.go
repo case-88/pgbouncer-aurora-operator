@@ -164,13 +164,13 @@ func TestDecideRDSMetadataGateReaderPreferAssumesReplacementAndKeepsTerminalResu
 
 	lateRefresh := started.Add(12 * time.Second)
 	stable := DecideRDSMetadataGate(RDSMetadataGateInput{
-		Scenario:              exhausted.Scenario,
-		Target:                exhausted.Target,
-		TriggerID:             exhausted.TriggerId,
-		PreviousDbiResourceId: exhausted.PreviousDbiResourceId,
-		Existing:              exhausted,
-		Config:                config,
-		MetadataRefreshedAt:   lateRefresh,
+		Scenario:                 exhausted.Scenario,
+		Target:                   exhausted.Target,
+		TriggerID:                exhausted.TriggerId,
+		PreviousDbiResourceId:    exhausted.PreviousDbiResourceId,
+		Existing:                 exhausted,
+		Config:                   config,
+		MetadataRefreshStartedAt: lateRefresh,
 		Metadata: []domain.RDSMetadataObservation{{
 			InstanceName: "pg-0", DbiResourceId: "dbi-old", Status: "available",
 		}},
@@ -291,13 +291,13 @@ func TestDecideRDSMetadataGateFreshEvidenceSatisfiesRequire(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			refreshedAt := started.Add(time.Second)
 			decision := DecideRDSMetadataGate(RDSMetadataGateInput{
-				Scenario:              v1alpha1.RDSMetadataGateReaderReappearance,
-				Target:                "pg-0",
-				TriggerID:             "missing-1",
-				PreviousDbiResourceId: "dbi-old",
-				Existing:              initial,
-				Config:                config,
-				MetadataRefreshedAt:   refreshedAt,
+				Scenario:                 v1alpha1.RDSMetadataGateReaderReappearance,
+				Target:                   "pg-0",
+				TriggerID:                "missing-1",
+				PreviousDbiResourceId:    "dbi-old",
+				Existing:                 initial,
+				Config:                   config,
+				MetadataRefreshStartedAt: refreshedAt,
 				Metadata: []domain.RDSMetadataObservation{{
 					InstanceName: "pg-0", DbiResourceId: tt.currentDbi, Status: "available",
 				}},
@@ -325,13 +325,13 @@ func TestDecideRDSMetadataGateRejectsSnapshotOlderThanGate(t *testing.T) {
 		Now:                   started,
 	}).Status
 	decision := DecideRDSMetadataGate(RDSMetadataGateInput{
-		Scenario:              v1alpha1.RDSMetadataGateReaderReappearance,
-		Target:                "pg-0",
-		TriggerID:             "missing-1",
-		PreviousDbiResourceId: "dbi-old",
-		Existing:              initial,
-		Config:                config,
-		MetadataRefreshedAt:   started.Add(-time.Second),
+		Scenario:                 v1alpha1.RDSMetadataGateReaderReappearance,
+		Target:                   "pg-0",
+		TriggerID:                "missing-1",
+		PreviousDbiResourceId:    "dbi-old",
+		Existing:                 initial,
+		Config:                   config,
+		MetadataRefreshStartedAt: started.Add(-time.Second),
 		Metadata: []domain.RDSMetadataObservation{{
 			InstanceName: "pg-0", DbiResourceId: "dbi-old", Status: "available",
 		}},

@@ -35,6 +35,16 @@ type PodAck struct {
 	// younger than T2, or a replacement Pod would be deleted again before it
 	// had any chance to converge.
 	StartedAt time.Time
+	// Deleting is true when the Pod carries a deletionTimestamp: it is on
+	// its way out and can never re-enter traffic.
+	Deleting bool
+	// Ready mirrors the Pod's Ready condition — whether Kubernetes would
+	// route Service traffic to it right now.
+	Ready bool
+	// TrafficLabel is the Pod's live traffic label value ("true", "false",
+	// "none", or empty). It is the routing switch the role Services select
+	// on, and lets pure policy tell a serving Pod from a detached one.
+	TrafficLabel string
 }
 
 // ClusterAgentAcks lists every agent-carrying Pod of the CR (writer and
@@ -50,9 +60,12 @@ func ClusterAgentAcks(ctx context.Context, reader client.Reader, owner *v1alpha1
 	acks := make([]PodAck, 0, len(pods.Items))
 	for _, pod := range pods.Items {
 		item := PodAck{
-			Pod:       pod.Name,
-			Instance:  pod.Labels[render.LabelInstance],
-			StartedAt: pod.CreationTimestamp.Time,
+			Pod:          pod.Name,
+			Instance:     pod.Labels[render.LabelInstance],
+			StartedAt:    pod.CreationTimestamp.Time,
+			Deleting:     pod.DeletionTimestamp != nil,
+			Ready:        podConditionReady(pod),
+			TrafficLabel: pod.Labels[render.LabelTraffic],
 		}
 		if raw, ok := pod.Annotations[contract.AckAnnotationKey]; ok {
 			if parsed, err := contract.ParseAgentAck([]byte(raw)); err == nil {
@@ -63,6 +76,15 @@ func ClusterAgentAcks(ctx context.Context, reader client.Reader, owner *v1alpha1
 		acks = append(acks, item)
 	}
 	return acks, nil
+}
+
+func podConditionReady(pod corev1.Pod) bool {
+	for _, condition := range pod.Status.Conditions {
+		if condition.Type == corev1.PodReady {
+			return condition.Status == corev1.ConditionTrue
+		}
+	}
+	return false
 }
 
 // ForInstance filters acks down to one deployment's pods.

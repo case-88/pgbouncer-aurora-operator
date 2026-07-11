@@ -121,7 +121,7 @@ func (p Provider) Discover(ctx context.Context, resource *v1alpha1.PgBouncerAuro
 	}
 	result := BuildResult(resource, rows, metadata)
 	result.RDSMetadataFresh = metadataFresh
-	result.RDSMetadataRefreshedAt = metadataRefreshedAt
+	result.RDSMetadataRefreshStartedAt = metadataRefreshedAt
 	result.RDSMetadata = rdsMetadataObservations(metadata)
 	if metadataErr != "" {
 		result.Reason = fmt.Sprintf("%s; rds metadata refresh failed; using fallback", result.Reason)

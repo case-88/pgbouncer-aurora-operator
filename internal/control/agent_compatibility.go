@@ -8,14 +8,24 @@ import (
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 )
 
-// AgentContractObservation is one Pod's observed wire-contract report. The
-// runtime layer builds these values from Pod annotations; compatibility policy
-// remains pure and independent of Kubernetes reads.
+// AgentContractObservation is one Pod's observed wire-contract report plus
+// the lifecycle facts needed to judge whether the Pod can matter for safety.
+// The runtime layer builds these values from Pod metadata and annotations;
+// compatibility policy remains pure and independent of Kubernetes reads.
 type AgentContractObservation struct {
 	Pod                      string
 	Instance                 string
 	HasAck                   bool
 	SupportedContractVersion int
+	// Deleting marks a Pod with a deletionTimestamp: it is on its way out
+	// and can never re-enter traffic, so it must not drive a freeze.
+	Deleting bool
+	// Serving means the Pod's live traffic label is true: the role Services
+	// select it right now.
+	Serving bool
+	// Detached means the Pod's live traffic label is none: deliberately and
+	// durably excluded from routing (retired or demoted workloads).
+	Detached bool
 }
 
 type AgentCompatibilityInput struct {
@@ -32,14 +42,32 @@ type AgentCompatibilityDecision struct {
 	ObservedPods            int
 	AcknowledgedPods        int
 	IncompatiblePods        []AgentContractObservation
-	UnacknowledgedPods      []string
-	Freeze                  bool
-	Message                 string
+	// UnacknowledgedPods lists every live Pod without an ack, pending and
+	// serving alike, for status visibility.
+	UnacknowledgedPods []string
+	// PendingAckPods are new, not-yet-serving Pods of a rollout: a transition
+	// state that holds only their own Deployment's promotion.
+	PendingAckPods []string
+	// ServingUnknownPods are routable right now without any ack — the
+	// operator cannot guarantee control over them.
+	ServingUnknownPods []string
+	// RetiredPods counts deleting or detached Pods excluded from the safety
+	// judgment because they can no longer serve.
+	RetiredPods int
+	Freeze      bool
+	Message     string
 }
 
-// DecideAgentCompatibility requires an exact contract match. A higher agent
-// contract is not assumed backward-compatible: both binaries must explicitly
-// agree on the one wire contract this operator will publish.
+// DecideAgentCompatibility requires an exact contract match on every Pod that
+// can serve traffic. A higher agent contract is not assumed
+// backward-compatible: both binaries must explicitly agree on the one wire
+// contract this operator will publish.
+//
+// The judgment is lifecycle-aware so the operator does not freeze itself with
+// rollouts it deliberately started (template traffic transitions roll Pods by
+// design): deleting and detached Pods never freeze, a new unacked Pod only
+// holds its own Deployment (PendingAck), and the global freeze is reserved
+// for an acknowledged version mismatch or a serving Pod without any ack.
 func DecideAgentCompatibility(in AgentCompatibilityInput) AgentCompatibilityDecision {
 	decision := AgentCompatibilityDecision{
 		OperatorContractVersion: in.OperatorContractVersion,
@@ -59,8 +87,20 @@ func DecideAgentCompatibility(in AgentCompatibilityInput) AgentCompatibilityDeci
 		return pods[i].Instance < pods[j].Instance
 	})
 	for _, pod := range pods {
+		if pod.Deleting || pod.Detached {
+			decision.RetiredPods++
+			if pod.HasAck {
+				decision.AcknowledgedPods++
+			}
+			continue
+		}
 		if !pod.HasAck {
 			decision.UnacknowledgedPods = append(decision.UnacknowledgedPods, pod.Pod)
+			if pod.Serving {
+				decision.ServingUnknownPods = append(decision.ServingUnknownPods, pod.Pod)
+			} else {
+				decision.PendingAckPods = append(decision.PendingAckPods, pod.Pod)
+			}
 			continue
 		}
 		decision.AcknowledgedPods++
@@ -78,13 +118,16 @@ func DecideAgentCompatibility(in AgentCompatibilityInput) AgentCompatibilityDeci
 			in.OperatorContractVersion,
 			formatAgentContractObservations(decision.IncompatiblePods),
 		)
-	case len(decision.UnacknowledgedPods) > 0:
-		decision.Phase = v1alpha1.AgentCompatibilityPhaseUnknown
+	case len(decision.ServingUnknownPods) > 0:
+		decision.Phase = v1alpha1.AgentCompatibilityPhaseServingUnknown
 		decision.Freeze = true
-		decision.Message = "agent contract is not acknowledged by pods: " + strings.Join(decision.UnacknowledgedPods, ",")
+		decision.Message = "pods are serving traffic without an agent ack: " + strings.Join(decision.ServingUnknownPods, ",")
+	case len(decision.PendingAckPods) > 0:
+		decision.Phase = v1alpha1.AgentCompatibilityPhasePendingAck
+		decision.Message = "new pods have not posted their first ack yet; holding only their own deployments: " + strings.Join(decision.PendingAckPods, ",")
 	default:
 		decision.Phase = v1alpha1.AgentCompatibilityPhaseCompatible
-		decision.Message = fmt.Sprintf("all %d agent pods report contract %d", decision.ObservedPods, in.OperatorContractVersion)
+		decision.Message = fmt.Sprintf("all %d agent pods report contract %d", decision.AcknowledgedPods, in.OperatorContractVersion)
 	}
 	return decision
 }

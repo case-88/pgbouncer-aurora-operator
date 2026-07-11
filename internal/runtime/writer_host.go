@@ -184,7 +184,7 @@ func (r *PgBouncerAuroraReconciler) finishWriter(ctx context.Context, resource *
 			})
 		}
 	}
-	if resource.Status.BlueGreenWindow.Suspected {
+	if domain.BlueGreenSuspicionWindowActive(resource, now) {
 		r.advanceBlueGreenSource1Gate(resource, now, log)
 	} else if actions.RequestMetadataRefresh {
 		r.requestBlueGreenRefresh(resource, "transition:"+actions.WindowLog, log)

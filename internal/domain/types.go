@@ -28,10 +28,14 @@ type DiscoveryResult struct {
 	Reason                 string
 	BlueGreenAliasDetected bool
 	RDSMetadataFresh       bool
-	// RDSMetadataRefreshedAt is when the shared cluster snapshot was produced.
-	// Policies use it to reject cache data older than the event being confirmed.
-	RDSMetadataRefreshedAt time.Time
-	RDSMetadata            []RDSMetadataObservation
+	// RDSMetadataRefreshStartedAt is captured at the START of the refresh,
+	// before the AWS describe calls run — a lower bound on the snapshot's
+	// freshness, not its completion time. Gates compare it against their own
+	// StartedAt, so a refresh that began before the gate can never satisfy
+	// it; the conservative failure mode is delayed satisfaction, never a
+	// false accept with pre-trigger data.
+	RDSMetadataRefreshStartedAt time.Time
+	RDSMetadata                 []RDSMetadataObservation
 }
 
 type RDSMetadataObservation struct {

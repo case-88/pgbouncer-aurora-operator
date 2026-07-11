@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
 
@@ -11,9 +12,11 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 )
 
-// blueGreenRefreshGate suppresses only duplicate urgent attempts for the same
-// window phase. It does not add a delay to the first request and resets when a
-// new phase or window key is observed.
+// blueGreenRefreshGate suppresses duplicate urgent attempts for the same
+// window phase while one is in flight or has already succeeded. A phase whose
+// attempt completed WITHOUT success is released for one replacement attempt,
+// so a transient worker failure does not forfeit the phase for the rest of
+// the window. Retry pace stays bounded by actual worker completions.
 type blueGreenRefreshGate struct {
 	mu      sync.Mutex
 	byScope map[string]blueGreenRefreshWindow
@@ -21,10 +24,13 @@ type blueGreenRefreshGate struct {
 
 type blueGreenRefreshWindow struct {
 	key    string
-	phases map[string]struct{}
+	phases map[string]string
 }
 
-func (g *blueGreenRefreshGate) tryStart(scope, window, phase string) bool {
+// tryStart admits the attempt and records its requestID unless the same
+// window phase already holds one. The held attempt is replaced only when
+// attemptFailed reports that its request completed without success.
+func (g *blueGreenRefreshGate) tryStart(scope, window, phase, requestID string, attemptFailed func(requestID string) bool) bool {
 	if scope == "" || window == "" || phase == "" {
 		return true
 	}
@@ -35,12 +41,14 @@ func (g *blueGreenRefreshGate) tryStart(scope, window, phase string) bool {
 	}
 	entry := g.byScope[scope]
 	if entry.key != window {
-		entry = blueGreenRefreshWindow{key: window, phases: map[string]struct{}{}}
+		entry = blueGreenRefreshWindow{key: window, phases: map[string]string{}}
 	}
-	if _, ok := entry.phases[phase]; ok {
-		return false
+	if held, ok := entry.phases[phase]; ok {
+		if attemptFailed == nil || !attemptFailed(held) {
+			return false
+		}
 	}
-	entry.phases[phase] = struct{}{}
+	entry.phases[phase] = requestID
 	g.byScope[scope] = entry
 	return true
 }
@@ -73,17 +81,26 @@ func (r *PgBouncerAuroraReconciler) requestBlueGreenRefresh(resource *v1alpha1.P
 	}
 	scope := cluster
 	window := blueGreenRefreshWindowKey(resource)
-	if !r.urgentBlueGreenRefreshGate.tryStart(scope, window, phase) {
+	requestID := blueGreenRefreshRequestID(window, phase, time.Now())
+	attemptFailed := func(heldRequestID string) bool {
+		result, ok := r.MetadataCompletions.Attempt(heldRequestID)
+		return ok && !result.Success
+	}
+	if !r.urgentBlueGreenRefreshGate.tryStart(scope, window, phase, requestID, attemptFailed) {
 		logging.Debug(log, logging.Event{
 			Summary: "rds metadata refresh skipped",
-			Detail:  "A high-priority refresh was already requested for the same window phase, so skipped the duplicate request",
+			Detail:  "A high-priority refresh for the same window phase is in flight or already succeeded, so skipped the duplicate request",
 			Attrs:   []any{"cluster", cluster, "phase", phase},
 		})
 		return
 	}
-	if !requestRDSMetadataRefreshForBlueGreenSwitch(r.RDSMetadataRequests, resource, r.BlueGreenCache, log) {
+	if !requestRDSMetadataRefreshForBlueGreenSwitch(r.RDSMetadataRequests, resource, r.BlueGreenCache, requestID, r.MetadataCompletions, log) {
 		r.urgentBlueGreenRefreshGate.release(scope, window, phase)
 	}
+}
+
+func blueGreenRefreshRequestID(window, phase string, now time.Time) string {
+	return fmt.Sprintf("bluegreen-refresh|%s|%s|%d", window, phase, now.UnixNano())
 }
 
 func blueGreenRefreshWindowKey(resource *v1alpha1.PgBouncerAurora) string {

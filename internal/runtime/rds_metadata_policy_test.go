@@ -69,10 +69,12 @@ func TestEnqueueMetadataGateAttemptCountsOnlyAcceptedRequests(t *testing.T) {
 
 func TestBlueGreenSource1GateDeduplicatesAcrossStatusTimeRoundTrip(t *testing.T) {
 	started := metav1.NewTime(time.Date(2026, 7, 11, 8, 33, 32, 146000000, time.UTC))
+	expires := metav1.NewTime(started.Add(30 * time.Second))
 	resource := metadataWorkerResource("sample", "pg-a")
 	resource.Status.BlueGreenWindow = v1alpha1.BlueGreenWindowStatus{
 		Suspected: true,
 		StartedAt: &started,
+		ExpiresAt: &expires,
 	}
 	stale := resource.DeepCopy()
 	requests := make(chan RDSMetadataRefreshRequest, 2)
@@ -96,6 +98,32 @@ func TestBlueGreenSource1GateDeduplicatesAcrossStatusTimeRoundTrip(t *testing.T)
 	gate, ok := control.RDSMetadataGateStatusFor(stale, v1alpha1.RDSMetadataGateBlueGreenSource1, "pg-a")
 	if !ok || gate.LastRequestId != first.RequestID || gate.Attempts != 1 {
 		t.Fatalf("stale-cache retry did not recover the tracked attempt: %+v", gate)
+	}
+}
+
+func TestAdvanceBlueGreenSource1GateIgnoresLapsedSuspicionWindow(t *testing.T) {
+	started := metav1.NewTime(time.Date(2026, 7, 11, 8, 33, 32, 0, time.UTC))
+	expires := metav1.NewTime(started.Add(30 * time.Second))
+	resource := metadataWorkerResource("sample", "pg-a")
+	resource.Status.BlueGreenWindow = v1alpha1.BlueGreenWindowStatus{
+		Suspected: true,
+		StartedAt: &started,
+		ExpiresAt: &expires,
+	}
+	requests := make(chan RDSMetadataRefreshRequest, 1)
+	completions := observe.NewRDSMetadataCompletions()
+	reconciler := &PgBouncerAuroraReconciler{RDSMetadataRequests: requests, MetadataCompletions: completions}
+
+	lapsed := metav1.NewTime(expires.Add(time.Second))
+	reconciler.advanceBlueGreenSource1Gate(resource, lapsed, logr.Discard())
+
+	select {
+	case request := <-requests:
+		t.Fatalf("a lapsed suspicion window must not request metadata: %#v", request)
+	default:
+	}
+	if _, ok := control.RDSMetadataGateStatusFor(resource, v1alpha1.RDSMetadataGateBlueGreenSource1, "pg-a"); ok {
+		t.Fatal("a lapsed suspicion window must not advance the source 1 gate")
 	}
 }
 
@@ -131,7 +159,7 @@ func TestAdvanceReaderMetadataGateConvergesAfterOneFreshAttempt(t *testing.T) {
 				Status:      "refreshed",
 			})
 			discovery.RDSMetadataFresh = true
-			discovery.RDSMetadataRefreshedAt = completedAt
+			discovery.RDSMetadataRefreshStartedAt = completedAt
 			discovery.RDSMetadata = []domain.RDSMetadataObservation{{
 				InstanceName:  "pg-a-0",
 				DbiResourceId: currentDbi,

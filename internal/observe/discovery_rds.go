@@ -195,6 +195,10 @@ func (r *RDSMetadataResolver) RefreshCluster(ctx context.Context, clusterName st
 		return nil, fmt.Errorf("clusterName is required for RDS metadata refresh")
 	}
 	logger := log.Log.WithName("observe.rds")
+	// now is captured BEFORE the describe calls and becomes the snapshot's
+	// refresh-started stamp (DiscoveryResult.RDSMetadataRefreshStartedAt): a
+	// freshness lower bound, deliberately conservative for the evidence gates
+	// that compare it against their own StartedAt.
 	now := r.now()
 	ttl := r.cacheTTL()
 	r.prune(now)

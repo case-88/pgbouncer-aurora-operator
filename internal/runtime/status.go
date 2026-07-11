@@ -48,6 +48,12 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 	var fallbackMessage string
 	updated := false
 	writer := r.observeWriterReady(ctx, resource)
+	// The plan's Membership.Writer is the apply-only projection (empty in
+	// writer mode); logs about routing must speak with the semantic writer.
+	semanticWriter, writerKnown := writerMembershipForComparison(plan, r.writerEnabled())
+	if !writerKnown {
+		semanticWriter = plan.Membership.Writer
+	}
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		updated = false
 		healthDiff = healthLogDiff{}
@@ -99,7 +105,7 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 		if !monitorStatusIsNewer {
 			fallbackBefore := fresh.Status.ServiceSummary.Reader.FallbackFromWriter
 			fresh.Status.ServiceSummary = serviceSummaryStatus(resource, plan, writer)
-			fallbackMessage = fallbackTransitionMessage(fallbackBefore, fresh.Status.ServiceSummary.Reader.FallbackFromWriter, plan)
+			fallbackMessage = fallbackTransitionMessage(fallbackBefore, fresh.Status.ServiceSummary.Reader.FallbackFromWriter, plan, semanticWriter)
 		}
 		// LastAppliedMembership is the baseline future failover/topology diffs are
 		// measured against, so only record it from a non-frozen (actually applied) plan.
@@ -150,9 +156,14 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 		monitorLog := ctrl.Log.WithName("observe.health").WithValues("namespace", resource.Namespace, "cr", resource.Name)
 		logHealthTransitions(monitorLog, plan.Instances, healthDiff)
 		if fallbackMessage != "" {
+			fallbackAttrs := []any{"backendInstance", noneIfEmpty(formatMemberList(semanticWriter))}
+			if r.writerEnabled() {
+				fallbackAttrs = append([]any{"deployment", render.WriterName(resource)}, fallbackAttrs...)
+			}
 			logging.Info(ctrl.LoggerFrom(ctx), logging.Event{
 				Summary: "reader fallback changed",
 				Detail:  fallbackMessage,
+				Attrs:   fallbackAttrs,
 			})
 		}
 	}

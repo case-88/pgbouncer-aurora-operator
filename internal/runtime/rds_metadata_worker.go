@@ -266,7 +266,9 @@ func (reason metadataRefreshReason) scenario() control.MetadataScenario {
 // requestRDSMetadataRefreshForBlueGreenSwitch fires the high-pass path for a
 // confirmed (or strongly suspected) blue/green switchover. It skips coalescing
 // but never blocks reconcile; the next pass consumes the completed refresh.
-func requestRDSMetadataRefreshForBlueGreenSwitch(requests chan<- RDSMetadataRefreshRequest, resource *v1alpha1.PgBouncerAurora, cache *observe.BlueGreenCache, log logr.Logger) bool {
+// The requestID lets the caller observe the attempt outcome and retry a
+// failed refresh instead of losing the window phase for good.
+func requestRDSMetadataRefreshForBlueGreenSwitch(requests chan<- RDSMetadataRefreshRequest, resource *v1alpha1.PgBouncerAurora, cache *observe.BlueGreenCache, requestID string, completions *observe.RDSMetadataCompletions, log logr.Logger) bool {
 	if requests == nil || resource == nil {
 		return false
 	}
@@ -278,12 +280,14 @@ func requestRDSMetadataRefreshForBlueGreenSwitch(requests chan<- RDSMetadataRefr
 		ClusterName:      clusterName,
 		CRName:           resource.Name,
 		Reason:           string(rdsMetadataRefreshReasonBlueGreenSwitch),
+		RequestID:        strings.TrimSpace(requestID),
 		RefreshBlueGreen: true,
 		RequestedAt:      time.Now(),
 		Dispatch:         control.MetadataPolicyForScenario(resource, control.MetadataScenarioBlueGreenBackendJump).Dispatch,
 	}
 	select {
 	case requests <- request:
+		completions.MarkAccepted(request.RequestID, request.RequestedAt)
 		logging.Debug(log.WithValues("cluster", clusterName), logging.Event{
 			Summary: "rds metadata refresh requested",
 			Detail:  "enqueued an asynchronous high-priority refresh for blue/green evidence",

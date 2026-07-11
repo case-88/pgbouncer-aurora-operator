@@ -14,6 +14,7 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 )
 
 func observedAgentCompatibility(acks []observe.PodAck) control.AgentCompatibilityDecision {
@@ -24,6 +25,9 @@ func observedAgentCompatibility(acks []observe.PodAck) control.AgentCompatibilit
 			Instance:                 ack.Instance,
 			HasAck:                   ack.HasAck,
 			SupportedContractVersion: ack.Ack.SupportedContractVersion,
+			Deleting:                 ack.Deleting,
+			Serving:                  ack.TrafficLabel == render.TrafficTrueValue,
+			Detached:                 ack.TrafficLabel == render.TrafficNoneValue,
 		})
 	}
 	return control.DecideAgentCompatibility(control.AgentCompatibilityInput{
@@ -54,16 +58,21 @@ func agentCompatibilityStatus(decision control.AgentCompatibilityDecision) v1alp
 	return status
 }
 
+// agentContractExactlyCompatible gates one deployment's rollout progression.
+// Deleting Pods are skipped: an old-ReplicaSet Pod on its way out must not
+// stall its own replacement's convergence check.
 func agentContractExactlyCompatible(acks []observe.PodAck) bool {
-	if len(acks) == 0 {
-		return false
-	}
+	observed := 0
 	for _, ack := range acks {
+		if ack.Deleting {
+			continue
+		}
+		observed++
 		if !ack.HasAck || ack.Ack.SupportedContractVersion != contract.CurrentContractVersion {
 			return false
 		}
 	}
-	return true
+	return observed > 0
 }
 
 func logAgentCompatibilityTransition(log logr.Logger, previous, current v1alpha1.AgentCompatibilityStatus) {
@@ -83,12 +92,18 @@ func logAgentCompatibilityTransition(log logr.Logger, previous, current v1alpha1
 		attrs = append(attrs, "unacknowledgedPods", strings.Join(current.UnacknowledgedPods, ","))
 	}
 	switch current.Phase {
-	case v1alpha1.AgentCompatibilityPhaseMismatch, v1alpha1.AgentCompatibilityPhaseUnknown:
+	case v1alpha1.AgentCompatibilityPhaseMismatch, v1alpha1.AgentCompatibilityPhaseServingUnknown, v1alpha1.AgentCompatibilityPhaseUnknown:
 		logging.Error(log, logging.Event{
 			Summary: "agent contract incompatible",
 			Detail:  current.Message + "; normal CR mutation is frozen while the configured upgrade policy may remediate agent deployments",
 			Attrs:   attrs,
 			Err:     errors.New(current.Message),
+		})
+	case v1alpha1.AgentCompatibilityPhasePendingAck:
+		logging.Info(log, logging.Event{
+			Summary: "agent contract ack pending",
+			Detail:  current.Message + "; normal CR mutation continues",
+			Attrs:   attrs,
 		})
 	case v1alpha1.AgentCompatibilityPhaseCompatible:
 		logging.Info(log, logging.Event{

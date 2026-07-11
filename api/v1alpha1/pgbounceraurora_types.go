@@ -395,15 +395,27 @@ type RDSMetadataGateStatus struct {
 }
 
 // AgentCompatibilityPhase is the operator's current judgment of the agent
-// wire contract. Bootstrap is the only non-compatible phase that does not
-// freeze normal CR mutation because no agent Pods exist yet to inspect.
+// wire contract. Only Mismatch and ServingUnknown freeze normal CR mutation:
+// PendingAck is the expected transition state of a rollout the operator
+// itself started, and retired or deleting Pods can never serve traffic.
 type AgentCompatibilityPhase string
 
 const (
 	AgentCompatibilityPhaseBootstrap  AgentCompatibilityPhase = "Bootstrap"
 	AgentCompatibilityPhaseCompatible AgentCompatibilityPhase = "Compatible"
-	AgentCompatibilityPhaseUnknown    AgentCompatibilityPhase = "Unknown"
-	AgentCompatibilityPhaseMismatch   AgentCompatibilityPhase = "Mismatch"
+	// AgentCompatibilityPhaseUnknown is retained for status objects written
+	// before lifecycle-aware classification; current decisions produce
+	// PendingAck or ServingUnknown instead.
+	AgentCompatibilityPhaseUnknown AgentCompatibilityPhase = "Unknown"
+	// AgentCompatibilityPhasePendingAck marks new Pods of an in-progress
+	// rollout that have not posted their first ack yet. Scoped: only their
+	// own Deployment's promotion waits; normal CR mutation continues.
+	AgentCompatibilityPhasePendingAck AgentCompatibilityPhase = "PendingAck"
+	// AgentCompatibilityPhaseServingUnknown marks a Pod that is routable
+	// (live traffic=true) without any ack — the operator cannot guarantee
+	// control over a serving backend, so mutation freezes.
+	AgentCompatibilityPhaseServingUnknown AgentCompatibilityPhase = "ServingUnknown"
+	AgentCompatibilityPhaseMismatch       AgentCompatibilityPhase = "Mismatch"
 )
 
 // AgentContractPodStatus identifies an agent Pod whose reported contract does
@@ -418,7 +430,7 @@ type AgentContractPodStatus struct {
 // protects every operator mutation, while AgentUpgradeStatus only describes
 // how a configured policy remediates an image/configuration change.
 type AgentCompatibilityStatus struct {
-	// +kubebuilder:validation:Enum=Bootstrap;Compatible;Unknown;Mismatch
+	// +kubebuilder:validation:Enum=Bootstrap;Compatible;Unknown;PendingAck;ServingUnknown;Mismatch
 	Phase                   AgentCompatibilityPhase  `json:"phase,omitempty"`
 	OperatorContractVersion int32                    `json:"operatorContractVersion,omitempty"`
 	ObservedPods            int32                    `json:"observedPods,omitempty"`

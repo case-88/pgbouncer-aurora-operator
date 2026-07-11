@@ -164,10 +164,12 @@ type RDSMetadataGateInput struct {
 	PreviousDbiResourceId string
 	Existing              v1alpha1.RDSMetadataGateStatus
 	Config                MetadataScenarioPolicy
-	MetadataRefreshedAt   time.Time
-	Metadata              []domain.RDSMetadataObservation
-	Attempt               RDSMetadataAttemptObservation
-	Now                   metav1.Time
+	// MetadataRefreshStartedAt is the refresh's start-of-snapshot stamp (a
+	// freshness lower bound), not its completion time.
+	MetadataRefreshStartedAt time.Time
+	Metadata                 []domain.RDSMetadataObservation
+	Attempt                  RDSMetadataAttemptObservation
+	Now                      metav1.Time
 }
 
 type RDSMetadataGateDecision struct {
@@ -211,8 +213,8 @@ func DecideRDSMetadataGate(input RDSMetadataGateInput) RDSMetadataGateDecision {
 		status.Message = evidence.Message
 		status.ObservedDbiResourceId = evidence.ObservedDbiResourceId
 		status.IdentityResult = evidence.IdentityResult
-		if !input.MetadataRefreshedAt.IsZero() {
-			refreshedAt := metav1.NewTime(input.MetadataRefreshedAt)
+		if !input.MetadataRefreshStartedAt.IsZero() {
+			refreshedAt := metav1.NewTime(input.MetadataRefreshStartedAt)
 			status.EvidenceRefreshedAt = &refreshedAt
 		}
 		return rdsMetadataGateDecision(before, status, false)
@@ -247,7 +249,7 @@ type rdsMetadataEvidenceResult struct {
 func rdsMetadataEvidence(status v1alpha1.RDSMetadataGateStatus, input RDSMetadataGateInput) rdsMetadataEvidenceResult {
 	switch input.Scenario {
 	case v1alpha1.RDSMetadataGateReaderReappearance:
-		if status.StartedAt == nil || input.MetadataRefreshedAt.IsZero() || !input.MetadataRefreshedAt.After(status.StartedAt.Time) {
+		if status.StartedAt == nil || input.MetadataRefreshStartedAt.IsZero() || !input.MetadataRefreshStartedAt.After(status.StartedAt.Time) {
 			return rdsMetadataEvidenceResult{}
 		}
 		for _, item := range input.Metadata {
