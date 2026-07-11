@@ -39,6 +39,9 @@ const (
 	AnnotationClusterName  = "pgbouncer-aurora.io/cluster-name"
 	AnnotationConfigHash   = "pgbouncer-aurora.io/config-hash"
 	AnnotationAuthFileHash = "pgbouncer-aurora.io/auth-file-hash"
+	// AnnotationDeploymentRevision is managed by the Kubernetes Deployment
+	// controller. The operator must preserve it when applying a Deployment.
+	AnnotationDeploymentRevision = "deployment.kubernetes.io/revision"
 	// AnnotationAgentConfigHash records the complete rendered agent container
 	// configuration. It is deliberately separate from the PgBouncer config
 	// hash: a backend/config generation must reload in place, not roll Pods.

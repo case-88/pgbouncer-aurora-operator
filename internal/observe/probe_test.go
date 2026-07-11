@@ -189,7 +189,7 @@ func TestReadyPodCountsForInstancesIgnoresOldReaderRevision(t *testing.T) {
 						render.LabelManagedBy: render.ManagedByValue,
 						render.LabelCluster:   render.ClusterLabelValue(resource.Name),
 					},
-					Annotations:     map[string]string{deploymentRevisionAnnotation: "1"},
+					Annotations:     map[string]string{render.AnnotationDeploymentRevision: "1"},
 					OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: deploymentName, UID: deploymentUID}},
 				},
 				Status: appsv1.ReplicaSetStatus{ObservedGeneration: 1, ReadyReplicas: 1},
@@ -203,7 +203,7 @@ func TestReadyPodCountsForInstancesIgnoresOldReaderRevision(t *testing.T) {
 						render.LabelManagedBy: render.ManagedByValue,
 						render.LabelCluster:   render.ClusterLabelValue(resource.Name),
 					},
-					Annotations:     map[string]string{deploymentRevisionAnnotation: "2"},
+					Annotations:     map[string]string{render.AnnotationDeploymentRevision: "2"},
 					OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: deploymentName, UID: deploymentUID}},
 				},
 				Status: appsv1.ReplicaSetStatus{ObservedGeneration: 1, ReadyReplicas: test.currentReady},
@@ -223,6 +223,75 @@ func TestReadyPodCountsForInstancesIgnoresOldReaderRevision(t *testing.T) {
 				t.Fatalf("reader readiness = %d, want %d; snapshot=%#v", got["db-reader"], test.wantReadyReplica, got)
 			}
 		})
+	}
+}
+
+func TestReadyPodCountsForInstancesFailsClosedWithoutReaderDeployment(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := appsv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	resource := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Name: "sample", Namespace: "default"}}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(readyPod("stale-reader-pod", "db-reader")).Build()
+
+	got, err := ReadyPodCountsForInstances(context.Background(), cl, resource, []domain.InstanceObservation{{Name: "db-reader", Role: domain.RoleReader}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["db-reader"] != 0 {
+		t.Fatalf("reader without a Deployment must be fail-closed, got snapshot=%#v", got)
+	}
+}
+
+func TestReadyPodCountsForInstancesFailsClosedWhenCurrentReplicaSetIsMissing(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := appsv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	resource := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Name: "sample", Namespace: "default"}}
+	deploymentUID := types.UID("reader-deployment")
+	deploymentName := render.InstanceResourceName(resource.Name, "db-reader")
+	replicas := int32(1)
+	deployment := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        deploymentName,
+			Namespace:   resource.Namespace,
+			UID:         deploymentUID,
+			Labels:      map[string]string{render.LabelManagedBy: render.ManagedByValue, render.LabelCluster: render.ClusterLabelValue(resource.Name)},
+			Annotations: map[string]string{render.AnnotationDeploymentRevision: "2"},
+		},
+		Spec:   appsv1.DeploymentSpec{Replicas: &replicas},
+		Status: appsv1.DeploymentStatus{ObservedGeneration: 1, UpdatedReplicas: 1},
+	}
+	oldReplicaSet := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "reader-old",
+			Namespace:   resource.Namespace,
+			UID:         types.UID("reader-old-rs"),
+			Labels:      map[string]string{render.LabelManagedBy: render.ManagedByValue, render.LabelCluster: render.ClusterLabelValue(resource.Name)},
+			Annotations: map[string]string{render.AnnotationDeploymentRevision: "1"},
+			OwnerReferences: []metav1.OwnerReference{{
+				Kind: "Deployment",
+				Name: deploymentName,
+				UID:  deploymentUID,
+			}},
+		},
+		Status: appsv1.ReplicaSetStatus{ObservedGeneration: 1, ReadyReplicas: 1},
+	}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(deployment, oldReplicaSet, readyPod("stale-reader-pod", "db-reader")).Build()
+
+	got, err := ReadyPodCountsForInstances(context.Background(), cl, resource, []domain.InstanceObservation{{Name: "db-reader", Role: domain.RoleReader}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["db-reader"] != 0 {
+		t.Fatalf("missing current ReplicaSet must be fail-closed, got snapshot=%#v", got)
 	}
 }
 

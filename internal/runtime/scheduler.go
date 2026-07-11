@@ -144,6 +144,12 @@ func (s *Scheduler) enqueueDueReconciles(ctx context.Context) {
 			s.activateFastModeWindow(key, fastModeWindowExpiry(resource))
 			continue
 		}
+		// A reconcile registers a newly detected window before it persists status.
+		// Do not let this scheduler pass close that in-flight window because it read
+		// the previous CR version from the API.
+		if s.fastModeRegistry().IsActive(key, now.Time) {
+			continue
+		}
 		s.deactivateFastModeWindow(key)
 		// One reconcile covers both discovery and monitor: the pump re-gates each
 		// internally (DiscoveryFor by DiscoveryMetadataDue, healthFor by MonitorDue).
@@ -169,9 +175,14 @@ func (s *Scheduler) enqueueFailoverWindow(ctx context.Context) {
 			continue
 		}
 		now := metav1.Now()
-		if !schedulerMatchesWatchName(s.WatchName, resource.Name) || !domain.FastModeWindowActive(resource, now) {
+		persistedActive := domain.FastModeWindowActive(resource, now)
+		inMemoryActive := s.fastModeRegistry().IsActive(key, now.Time)
+		if !schedulerMatchesWatchName(s.WatchName, resource.Name) || (!persistedActive && !inMemoryActive) {
 			s.deactivateFastModeWindow(key)
 			continue
+		}
+		if persistedActive {
+			s.activateFastModeWindow(key, fastModeWindowExpiry(resource))
 		}
 		s.warnIfClaimIntervalExceedsTTL(resource)
 		// Fast lane: sub-second reconciles while the window is open (the pump's own

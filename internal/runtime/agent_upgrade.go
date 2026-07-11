@@ -19,17 +19,15 @@ import (
 )
 
 const (
-	agentUpgradePhaseNone                    = "None"
-	agentUpgradePhaseRollout                 = "Rollout"
-	agentUpgradePhasePending                 = "Pending"
-	agentUpgradePhaseUpgrading               = "Upgrading"
-	agentUpgradePhaseWaitingForAgent         = "WaitingForConvergence"
-	agentUpgradePhaseWaitingForWindow        = "WaitingForWindow"
-	agentUpgradePhaseWaitingForSafety        = "WaitingForTopology"
-	agentUpgradePhaseWaitingForRetiredReader = "WaitingForRetiredReader"
-	agentUpgradePhaseCleaningRetiredReader   = "CleaningRetiredReader"
-	agentUpgradePhaseComplete                = "Complete"
-	agentUpgradePhaseInvalidWindow           = "InvalidWindow"
+	agentUpgradePhaseNone             = "None"
+	agentUpgradePhaseRollout          = "Rollout"
+	agentUpgradePhasePending          = "Pending"
+	agentUpgradePhaseUpgrading        = "Upgrading"
+	agentUpgradePhaseWaitingForAgent  = "WaitingForConvergence"
+	agentUpgradePhaseWaitingForWindow = "WaitingForWindow"
+	agentUpgradePhaseWaitingForSafety = "WaitingForTopology"
+	agentUpgradePhaseComplete         = "Complete"
+	agentUpgradePhaseInvalidWindow    = "InvalidWindow"
 )
 
 type agentUpgradeProjection struct {
@@ -105,6 +103,7 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 	}
 
 	targetImage := r.Writer.EffectiveAgentImage(resource)
+	inProgressDeployment := activeAgentUpgradeDeployment(resource.Status.AgentUpgrade, targetImage)
 	states := make([]control.AgentDeploymentState, 0, len(plan.Instances)+1)
 	for _, instance := range activePlanInstances(plan.Instances) {
 		if instance.Role == v1alpha1.RoleWriter {
@@ -202,15 +201,17 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 	}
 
 	upgradePlan := control.DecideAgentUpgrade(control.AgentUpgradeInput{
-		Policy:              resource.Spec.Agent.UpgradePolicy,
-		DesiredImage:        targetImage,
-		WindowOpen:          window.Open && window.Err == nil,
-		Hold:                plan.Frozen,
-		HoldReason:          "topology plan is frozen",
-		Deployments:         states,
-		RetainedDeployments: retiredReaders.RetainedDeployments,
-		ObsoleteDeployments: retiredReaders.ObsoleteDeployments,
-		CleanupDeployment:   retiredReaders.CleanupDeployment,
+		Policy:               resource.Spec.Agent.UpgradePolicy,
+		DesiredImage:         targetImage,
+		WindowOpen:           window.Open && window.Err == nil,
+		Hold:                 plan.Frozen,
+		HoldReason:           "topology plan is frozen",
+		RolloutActive:        inProgressDeployment != "",
+		InProgressDeployment: inProgressDeployment,
+		Deployments:          states,
+		RetainedDeployments:  retiredReaders.RetainedDeployments,
+		ObsoleteDeployments:  retiredReaders.ObsoleteDeployments,
+		CleanupDeployment:    retiredReaders.CleanupDeployment,
 	})
 	if window.Err != nil {
 		upgradePlan.Reasons = []string{"invalid maintenance window: " + window.Err.Error()}
@@ -222,6 +223,21 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 		RetiredReaders: retiredReaders,
 		RequeueAfter:   agentUpgradeRequeueAfter(upgradePlan, window, now.Time),
 	}, nil
+}
+
+// activeAgentUpgradeDeployment restores only a rollout that actually selected
+// a Deployment in an earlier pass. A completed plan or retired-reader
+// retention must not turn unrelated health changes into an agent upgrade.
+func activeAgentUpgradeDeployment(status v1alpha1.AgentUpgradeStatus, targetImage string) string {
+	if status.TargetImage != targetImage || status.CurrentDeployment == "" {
+		return ""
+	}
+	switch status.Phase {
+	case agentUpgradePhaseUpgrading, agentUpgradePhaseWaitingForAgent, agentUpgradePhaseWaitingForSafety:
+		return status.CurrentDeployment
+	default:
+		return ""
+	}
 }
 
 func agentDeploymentStateExists(states []control.AgentDeploymentState, name string) bool {
@@ -385,9 +401,6 @@ func agentUpgradeStatus(plan control.AgentUpgradePlan, targetImage string, windo
 		switch {
 		case plan.Complete:
 			status.Phase = agentUpgradePhaseComplete
-		case plan.CleanupDeployment != "":
-			status.Phase = agentUpgradePhaseCleaningRetiredReader
-			status.CurrentDeployment = plan.CleanupDeployment
 		case plan.WaitingForWindow:
 			status.Phase = agentUpgradePhaseWaitingForWindow
 		case plan.Held:
@@ -396,8 +409,6 @@ func agentUpgradeStatus(plan control.AgentUpgradePlan, targetImage string, windo
 			status.Phase = agentUpgradePhaseUpgrading
 		case plan.InProgressDeployment != "":
 			status.Phase = agentUpgradePhaseWaitingForAgent
-		case len(plan.ObsoleteDeployments) > 0:
-			status.Phase = agentUpgradePhaseWaitingForRetiredReader
 		default:
 			status.Phase = agentUpgradePhasePending
 		}

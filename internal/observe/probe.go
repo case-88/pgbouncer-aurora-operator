@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -399,10 +400,10 @@ func clampDuration(value, minValue, maxValue time.Duration) time.Duration {
 }
 
 // ReadyPodCountsForInstances is the readiness snapshot shared by the Observer
-// and the production monitor. Raw Pod readiness is retained for instances that
-// have no Deployment yet; once a reader Deployment exists, its current revision
-// ReplicaSet is authoritative so an old Ready Pod cannot hide a new NotReady
-// revision during a rollout.
+// and the production monitor. Reader counts always come from the current
+// Deployment revision; raw reader Pod readiness is never used as a fallback.
+// This fail-closed rule prevents an old Ready Pod from hiding a new NotReady
+// revision or a missing workload.
 func ReadyPodCountsForInstances(ctx context.Context, cl client.Client, resource *v1alpha1.PgBouncerAurora, instances []domain.InstanceObservation) (map[string]int, error) {
 	counts, err := ReadyPodsByInstance(ctx, cl, resource)
 	if err != nil {
@@ -417,8 +418,6 @@ func ReadyPodCountsForInstances(ctx context.Context, cl client.Client, resource 
 	}
 	return counts, nil
 }
-
-const deploymentRevisionAnnotation = "deployment.kubernetes.io/revision"
 
 // readyReaderRevisionReplicas returns the Ready count from the current
 // ReplicaSet for each observed reader. Deployment ReadyReplicas is not enough:
@@ -460,69 +459,91 @@ func readyReaderRevisionReplicas(ctx context.Context, cl client.Client, resource
 		name := render.InstanceResourceName(resource.Name, reader.Name)
 		deployment, ok := deploymentByName[name]
 		if !ok {
+			out[reader.Name] = 0
 			continue
 		}
-		if ready, known := currentRevisionReadyReplicas(deployment, replicaSets.Items); known {
-			out[reader.Name] = ready
-		}
+		out[reader.Name] = currentRevisionReadyReplicas(deployment, replicaSets.Items)
 	}
 	return out, nil
 }
 
-func currentRevisionReadyReplicas(deployment *appsv1.Deployment, replicaSets []appsv1.ReplicaSet) (int, bool) {
+func currentRevisionReadyReplicas(deployment *appsv1.Deployment, replicaSets []appsv1.ReplicaSet) int {
 	if deployment == nil {
-		return 0, false
+		return 0
 	}
 	desired := int32(1)
 	if deployment.Spec.Replicas != nil {
 		desired = *deployment.Spec.Replicas
 	}
 	if desired <= 0 {
-		return 0, true
+		return 0
 	}
-	currentRevision, ok := latestReplicaSetRevision(deployment, replicaSets)
+	currentReplicaSet, ok := currentReplicaSetForDeployment(deployment, replicaSets)
 	if !ok {
-		return 0, false
+		return 0
 	}
 	if deployment.Status.ObservedGeneration < deployment.Generation || deployment.Status.UpdatedReplicas < desired {
-		return 0, true
+		return 0
 	}
-	for i := range replicaSets {
-		replicaSet := &replicaSets[i]
-		if !replicaSetControlsDeployment(replicaSet, deployment) || replicaSet.Annotations[deploymentRevisionAnnotation] != currentRevision {
-			continue
-		}
-		if replicaSet.Status.ObservedGeneration < replicaSet.Generation {
-			return 0, true
-		}
-		ready := replicaSet.Status.ReadyReplicas
-		if ready > desired {
-			ready = desired
-		}
-		return int(ready), true
+	if currentReplicaSet.Status.ObservedGeneration < currentReplicaSet.Generation {
+		return 0
 	}
-	return 0, true
+	ready := currentReplicaSet.Status.ReadyReplicas
+	if ready > desired {
+		ready = desired
+	}
+	return int(ready)
 }
 
-func latestReplicaSetRevision(deployment *appsv1.Deployment, replicaSets []appsv1.ReplicaSet) (string, bool) {
+func currentReplicaSetForDeployment(deployment *appsv1.Deployment, replicaSets []appsv1.ReplicaSet) (*appsv1.ReplicaSet, bool) {
 	if deployment == nil {
-		return "", false
+		return nil, false
 	}
+	revision := deployment.Annotations[render.AnnotationDeploymentRevision]
+	if revision != "" {
+		for i := range replicaSets {
+			replicaSet := &replicaSets[i]
+			if replicaSetControlsDeployment(replicaSet, deployment) && replicaSet.Annotations[render.AnnotationDeploymentRevision] == revision {
+				return replicaSet, true
+			}
+		}
+		// The Deployment says which revision is current, but that ReplicaSet is
+		// not in the informer snapshot yet. Do not fall back to an older RS.
+		return nil, false
+	}
+
+	// Older operator versions could erase the Deployment revision annotation.
+	// Recover safely by matching the desired Pod template, not by selecting the
+	// highest cached revision: an unseen new RS must not make an old RS current.
+	var match *appsv1.ReplicaSet
 	latest := -1
-	latestRevision := ""
 	for i := range replicaSets {
 		replicaSet := &replicaSets[i]
 		if !replicaSetControlsDeployment(replicaSet, deployment) {
 			continue
 		}
-		revision, err := strconv.Atoi(replicaSet.Annotations[deploymentRevisionAnnotation])
-		if err != nil || revision <= latest {
+		if !sameDeploymentTemplate(deployment, replicaSet) {
 			continue
 		}
-		latest = revision
-		latestRevision = strconv.Itoa(revision)
+		candidateRevision, err := strconv.Atoi(replicaSet.Annotations[render.AnnotationDeploymentRevision])
+		if match != nil && (err != nil || candidateRevision <= latest) {
+			continue
+		}
+		if err == nil {
+			latest = candidateRevision
+		}
+		match = replicaSet
 	}
-	return latestRevision, latestRevision != ""
+	return match, match != nil
+}
+
+func sameDeploymentTemplate(deployment *appsv1.Deployment, replicaSet *appsv1.ReplicaSet) bool {
+	if deployment == nil || replicaSet == nil {
+		return false
+	}
+	template := replicaSet.Spec.Template.DeepCopy()
+	delete(template.Labels, appsv1.DefaultDeploymentUniqueLabelKey)
+	return reflect.DeepEqual(deployment.Spec.Template, *template)
 }
 
 func replicaSetControlsDeployment(replicaSet *appsv1.ReplicaSet, deployment *appsv1.Deployment) bool {

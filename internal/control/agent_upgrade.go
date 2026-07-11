@@ -24,15 +24,20 @@ type AgentDeploymentState struct {
 
 // AgentUpgradeInput contains only observed values and injected scheduling gates.
 type AgentUpgradeInput struct {
-	Policy              v1alpha1.AgentUpgradePolicy
-	DesiredImage        string
-	WindowOpen          bool
-	Hold                bool
-	HoldReason          string
-	Deployments         []AgentDeploymentState
-	RetainedDeployments []string
-	ObsoleteDeployments []string
-	CleanupDeployment   string
+	Policy       v1alpha1.AgentUpgradePolicy
+	DesiredImage string
+	WindowOpen   bool
+	Hold         bool
+	HoldReason   string
+	// RolloutActive identifies a Deployment selected by an earlier pass.
+	// Health and convergence are gates for that active rollout, not triggers
+	// for a new one.
+	RolloutActive        bool
+	InProgressDeployment string
+	Deployments          []AgentDeploymentState
+	RetainedDeployments  []string
+	ObsoleteDeployments  []string
+	CleanupDeployment    string
 }
 
 // AgentUpgradePlan fixes the image each deployment may receive in this pass.
@@ -130,6 +135,7 @@ func DecideAgentUpgrade(in AgentUpgradeInput) AgentUpgradePlan {
 		plan.Complete = true
 		return plan
 	}
+	plan.CleanupDeployment = in.CleanupDeployment
 
 	for _, state := range states {
 		plan.Images[state.Name] = imageForExisting(state, in.DesiredImage)
@@ -144,6 +150,15 @@ func DecideAgentUpgrade(in AgentUpgradeInput) AgentUpgradePlan {
 			plan.BlockedReason = "deployment has not been created"
 			plan.Reasons = append(plan.Reasons, "waiting for deployment creation: "+state.Name)
 			return plan
+		}
+		if in.RolloutActive && state.Name == in.InProgressDeployment {
+			if state.FailureReason != "" || !state.Healthy || !state.Converged || !state.ContractCompatible {
+				plan.InProgressDeployment = state.Name
+				plan.PendingDeployments = pendingAgentDeployments(states[index:], in.DesiredImage)
+				plan.BlockedReason = agentUpgradeBlockedReason(state)
+				plan.Reasons = append(plan.Reasons, "waiting for "+state.Name+": "+plan.BlockedReason)
+				return plan
+			}
 		}
 		if agentUpgradeNeeded(state, in.DesiredImage) {
 			plan.PendingDeployments = pendingAgentDeployments(states[index:], in.DesiredImage)
@@ -167,35 +182,13 @@ func DecideAgentUpgrade(in AgentUpgradeInput) AgentUpgradePlan {
 			plan.Reasons = append(plan.Reasons, "selected deployment: "+state.Name)
 			return plan
 		}
-		if state.FailureReason != "" || !state.Healthy || !state.Converged || !state.ContractCompatible {
-			plan.InProgressDeployment = state.Name
-			plan.PendingDeployments = pendingAgentDeployments(states[index+1:], in.DesiredImage)
-			plan.BlockedReason = agentUpgradeBlockedReason(state)
-			plan.Reasons = append(plan.Reasons, "waiting for "+state.Name+": "+plan.BlockedReason)
-			return plan
-		}
 		plan.CompletedDeployments = append(plan.CompletedDeployments, state.Name)
 	}
 
-	if len(plan.ObsoleteDeployments) > 0 {
-		if in.Hold {
-			plan.Held = true
-			plan.BlockedReason = in.HoldReason
-			plan.Reasons = append(plan.Reasons, "retired reader cleanup held: "+in.HoldReason)
-			return plan
-		}
-		if in.CleanupDeployment != "" && containsDeployment(plan.ObsoleteDeployments, in.CleanupDeployment) {
-			plan.CleanupDeployment = in.CleanupDeployment
-			plan.BlockedReason = "retired reader cleanup is due"
-			plan.Reasons = append(plan.Reasons, "retired reader cleanup selected: "+in.CleanupDeployment)
-			return plan
-		}
-		plan.BlockedReason = "waiting for retired reader retention"
-		plan.Reasons = append(plan.Reasons, plan.BlockedReason)
-		return plan
-	}
 	plan.Complete = true
-	plan.Reasons = append(plan.Reasons, "rollout complete")
+	if in.RolloutActive {
+		plan.Reasons = append(plan.Reasons, "rollout complete")
+	}
 	return plan
 }
 
@@ -254,15 +247,6 @@ func sortedDeploymentNames(names []string) []string {
 	out := append([]string(nil), names...)
 	sort.Strings(out)
 	return out
-}
-
-func containsDeployment(names []string, target string) bool {
-	for _, name := range names {
-		if name == target {
-			return true
-		}
-	}
-	return false
 }
 
 func agentUpgradeBlockedReason(state AgentDeploymentState) string {

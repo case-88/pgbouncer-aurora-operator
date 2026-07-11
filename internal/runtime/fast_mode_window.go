@@ -90,6 +90,19 @@ func (r *FastModeWindowRegistry) Deactivate(key types.NamespacedName) {
 	}
 }
 
+// IsActive reports whether the in-memory window is still live. The scheduler
+// uses this to avoid closing a window while its reconcile has not persisted the
+// newly computed status yet.
+func (r *FastModeWindowRegistry) IsActive(key types.NamespacedName, now time.Time) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	expiresAt, ok := r.keys[key]
+	return ok && expiresAt.After(now)
+}
+
 // Snapshot returns active keys and removes expired entries.
 func (r *FastModeWindowRegistry) Snapshot(now time.Time) []types.NamespacedName {
 	if r == nil {

@@ -382,11 +382,12 @@ func TestReconcileSkipsApplyWhenChecksNotDue(t *testing.T) {
 		readyManagedPod(resource, "db-2-pod-0", "db-2"),
 		readyManagedPod(resource, "db-2-pod-1", "db-2"),
 	}
+	readerDeployment, readerReplicaSet := readyReaderRolloutObjects(resource, "db-2")
 	applyGets := 0
 	client := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
-		WithObjects(append([]client.Object{resource}, pods...)...).
+		WithObjects(append([]client.Object{resource, readerDeployment, readerReplicaSet}, pods...)...).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 				switch obj.(type) {
@@ -1439,10 +1440,11 @@ func TestReconcileClearsReaderFallbackOnCachedHealthyReader(t *testing.T) {
 	newWriterPod.Labels[render.LabelReader] = "true"
 	oldReaderPod := readyManagedPod(resource, "pod-db-old", "db-old")
 	oldReaderPod.Labels[render.LabelReader] = "true"
+	readerDeployment, readerReplicaSet := readyReaderRolloutObjects(resource, "db-old")
 	client := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
-		WithObjects(resource, newWriterPod, oldReaderPod).
+		WithObjects(resource, newWriterPod, oldReaderPod, readerDeployment, readerReplicaSet).
 		Build()
 	reconciler := &PgBouncerAuroraReconciler{Client: client, Scheme: scheme, Discovery: discovery, Monitor: monitor}
 
@@ -1476,6 +1478,8 @@ func TestScheduledReconcileAppliesConfirmedReaderFallback(t *testing.T) {
 	scheme := testScheme(t)
 	now := metav1.NewTime(time.Now().Truncate(time.Second))
 	resource := sampleResource()
+	replicas := int32(1)
+	resource.Spec.PgBouncer.Replicas = &replicas
 	resource.Generation = 1
 	resource.Spec.Discovery.Interval = metav1.Duration{Duration: time.Hour}
 	resource.Spec.Monitor.Interval = metav1.Duration{Duration: time.Hour}
@@ -1522,10 +1526,11 @@ func TestScheduledReconcileAppliesConfirmedReaderFallback(t *testing.T) {
 	newWriterPod.Labels[render.LabelWriter] = "true"
 	oldReaderPod := readyManagedPod(resource, "pod-db-old", "db-old")
 	oldReaderPod.Labels[render.LabelReader] = "true"
+	readerDeployment, readerReplicaSet := readyReaderRolloutObjects(resource, "db-old")
 	client := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
-		WithObjects(resource, newWriterPod, oldReaderPod).
+		WithObjects(resource, newWriterPod, oldReaderPod, readerDeployment, readerReplicaSet).
 		Build()
 	reconciler := &PgBouncerAuroraReconciler{
 		Client:         client,
@@ -4339,6 +4344,49 @@ func readyManagedPod(resource *v1alpha1.PgBouncerAurora, podName string, instanc
 			Status: corev1.ConditionTrue,
 		}}},
 	}
+}
+
+func readyReaderRolloutObjects(resource *v1alpha1.PgBouncerAurora, instanceName string) (*appsv1.Deployment, *appsv1.ReplicaSet) {
+	desired := domain.DesiredReplicas(resource.Spec.PgBouncer, instanceName)
+	deploymentName := render.InstanceResourceName(resource.Name, instanceName)
+	deploymentUID := types.UID("deployment-" + instanceName)
+	replicaSetUID := types.UID("replicaset-" + instanceName)
+	deployment := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      deploymentName,
+			Namespace: resource.Namespace,
+			UID:       deploymentUID,
+			Labels: map[string]string{
+				render.LabelManagedBy: render.ManagedByValue,
+				render.LabelCluster:   render.ClusterLabelValue(resource.Name),
+			},
+			Annotations: map[string]string{render.AnnotationDeploymentRevision: "1"},
+		},
+		Spec: appsv1.DeploymentSpec{Replicas: &desired},
+		Status: appsv1.DeploymentStatus{
+			ObservedGeneration: 1,
+			UpdatedReplicas:    desired,
+		},
+	}
+	replicaSet := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      deploymentName + "-rs",
+			Namespace: resource.Namespace,
+			UID:       replicaSetUID,
+			Labels: map[string]string{
+				render.LabelManagedBy: render.ManagedByValue,
+				render.LabelCluster:   render.ClusterLabelValue(resource.Name),
+			},
+			Annotations: map[string]string{render.AnnotationDeploymentRevision: "1"},
+			OwnerReferences: []metav1.OwnerReference{{
+				Kind: "Deployment",
+				Name: deploymentName,
+				UID:  deploymentUID,
+			}},
+		},
+		Status: appsv1.ReplicaSetStatus{ObservedGeneration: 1, ReadyReplicas: desired},
+	}
+	return deployment, replicaSet
 }
 
 func testScheme(t *testing.T) *k8sruntime.Scheme {

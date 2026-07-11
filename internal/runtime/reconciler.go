@@ -269,7 +269,10 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		if err := r.finishWriter(ctx, resource, fwCtx, obs, plan, agentUpgrade, now, log); err != nil {
 			return ctrl.Result{}, err
 		}
-		r.registerFastModeWindow(resource, now)
+		// This pass may have spent several seconds in discovery/RDS work. Use the
+		// wall clock at the end of the pass so an expired window captured at the
+		// start cannot be reactivated after the scheduler already closed it.
+		r.registerFastModeWindow(resource, metav1.Now())
 	}
 	if err := r.ensureClaimOwner(ctx, resource, metav1.Now(), log); err != nil {
 		if IsNotClaimOwner(err) {

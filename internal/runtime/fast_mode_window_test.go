@@ -1,12 +1,15 @@
 package runtime
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 )
@@ -55,6 +58,54 @@ func TestReconcilerRegistersFailoverAndBlueGreenWindowImmediately(t *testing.T) 
 	reconciler.registerFastModeWindow(resource, now)
 	if got := registry.expiry(key); !got.Equal(blueGreenExpiry.Time) {
 		t.Fatalf("combined fast window must keep later blue/green expiry: %s", got)
+	}
+}
+
+func TestFastModeWindowRegistryReportsInFlightWindowAsActive(t *testing.T) {
+	registry := NewFastModeWindowRegistry(logr.Discard())
+	key := types.NamespacedName{Namespace: "db-pgbouncer", Name: "pg-poc"}
+	now := time.Date(2026, 7, 11, 1, 0, 0, 0, time.UTC)
+	expires := metav1.NewTime(now.Add(30 * time.Second))
+	registry.Activate(key, &expires)
+
+	if !registry.IsActive(key, now) {
+		t.Fatalf("in-flight window should remain active before its expiry")
+	}
+	if registry.IsActive(key, expires.Time) {
+		t.Fatalf("window should not remain active at its expiry")
+	}
+}
+
+func TestSchedulerPreservesInFlightWindowBeforeStatusPersistence(t *testing.T) {
+	ctx := context.Background()
+	resource := sampleResource()
+	now := metav1.Now()
+	resource.Status.ObservedGeneration = resource.Generation
+	resource.Status.LastDiscoveryTime = &now
+	resource.Status.LastMonitorTime = &now
+
+	registry := NewFastModeWindowRegistry(logr.Discard())
+	key := types.NamespacedName{Namespace: resource.Namespace, Name: resource.Name}
+	expires := metav1.NewTime(time.Now().Add(30 * time.Second))
+	registry.Activate(key, &expires)
+
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(resource).Build()
+	scheduler := &Scheduler{
+		Client:          c,
+		APIReader:       c,
+		Events:          make(chan event.GenericEvent, 4),
+		Namespace:       resource.Namespace,
+		WatchName:       "*",
+		FastModeWindows: registry,
+	}
+
+	scheduler.enqueueDueReconciles(ctx)
+	if !registry.IsActive(key, time.Now()) {
+		t.Fatalf("due scheduler pass must preserve an in-flight window")
+	}
+	scheduler.enqueueFailoverWindow(ctx)
+	if !registry.IsActive(key, time.Now()) {
+		t.Fatalf("fast-lane scheduler pass must preserve an in-flight window")
 	}
 }
 

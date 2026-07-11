@@ -54,6 +54,8 @@ func TestDecideAgentUpgradeSmartWaitsForPreviousDeployment(t *testing.T) {
 			first := readyAgentDeployment("sample-reader-db-a", "db-a", false, "agent:new")
 			tt.mutate(&first)
 			input := smartUpgradeInput()
+			input.RolloutActive = true
+			input.InProgressDeployment = first.Name
 			input.Deployments = []AgentDeploymentState{
 				readyAgentDeployment("sample-reader-db-b", "db-b", false, "agent:old"),
 				first,
@@ -179,43 +181,28 @@ func TestDecideAgentUpgradeSmartHonorsSafetyHold(t *testing.T) {
 	}
 }
 
-func TestDecideAgentUpgradeSmartWaitsForObsoleteReaderCleanup(t *testing.T) {
+func TestDecideAgentUpgradeSmartDoesNotWaitForRetiredReaderCleanup(t *testing.T) {
 	input := smartUpgradeInput()
 	input.Deployments = []AgentDeploymentState{
 		readyAgentDeployment("sample-reader-db-a", "db-a", false, "agent:new"),
 		readyAgentDeployment("sample-writer", "writer", true, "agent:new"),
 	}
 	input.ObsoleteDeployments = []string{"sample-reader-db-old"}
+	input.CleanupDeployment = "sample-reader-db-old"
 
 	plan := DecideAgentUpgrade(input)
-	if plan.Complete || plan.BlockedReason != "waiting for retired reader retention" {
-		t.Fatalf("obsolete reader must block completion: %#v", plan)
+	if !plan.Complete || plan.CleanupDeployment != "sample-reader-db-old" {
+		t.Fatalf("retired reader cleanup must not block agent completion: %#v", plan)
 	}
 	if !reflect.DeepEqual(plan.CompletedDeployments, []string{"sample-reader-db-a", "sample-writer"}) {
 		t.Fatalf("active deployments should still complete first: %#v", plan.CompletedDeployments)
 	}
-
-	input.CleanupDeployment = "sample-reader-db-old"
-	plan = DecideAgentUpgrade(input)
-	if plan.CleanupDeployment != "sample-reader-db-old" || plan.Complete {
-		t.Fatalf("due cleanup selection = %#v", plan)
-	}
-	if !reflect.DeepEqual(plan.Reasons, []string{"retired reader cleanup selected: sample-reader-db-old"}) {
-		t.Fatalf("cleanup reasons = %#v", plan.Reasons)
-	}
-
-	input.ObsoleteDeployments = nil
-	input.CleanupDeployment = ""
-	plan = DecideAgentUpgrade(input)
-	if !plan.Complete {
-		t.Fatalf("rollout must complete after obsolete cleanup: %#v", plan)
-	}
-	if !reflect.DeepEqual(plan.Reasons, []string{"rollout complete"}) {
-		t.Fatalf("completion reasons = %#v", plan.Reasons)
+	if len(plan.Reasons) != 0 {
+		t.Fatalf("retired reader cleanup must not create an upgrade reason: %#v", plan.Reasons)
 	}
 }
 
-func TestDecideAgentUpgradeSmartHoldsObsoleteCleanupForFrozenTopology(t *testing.T) {
+func TestDecideAgentUpgradeSmartDoesNotHoldRetiredReaderCleanup(t *testing.T) {
 	input := smartUpgradeInput()
 	input.Hold = true
 	input.HoldReason = "topology plan is frozen"
@@ -227,8 +214,23 @@ func TestDecideAgentUpgradeSmartHoldsObsoleteCleanupForFrozenTopology(t *testing
 	input.CleanupDeployment = "sample-reader-db-old"
 
 	plan := DecideAgentUpgrade(input)
-	if !plan.Held || plan.CleanupDeployment != "" || plan.BlockedReason != input.HoldReason {
-		t.Fatalf("frozen topology must hold cleanup: %#v", plan)
+	if plan.Held || plan.CleanupDeployment != input.CleanupDeployment || !plan.Complete {
+		t.Fatalf("frozen topology must not change agent completion: %#v", plan)
+	}
+}
+
+func TestDecideAgentUpgradeSmartIgnoresHealthWithoutActiveRollout(t *testing.T) {
+	input := smartUpgradeInput()
+	reader := readyAgentDeployment("sample-reader-db-a", "db-a", false, "agent:new")
+	reader.Healthy = false
+	input.Deployments = []AgentDeploymentState{
+		reader,
+		readyAgentDeployment("sample-writer", "writer", true, "agent:new"),
+	}
+
+	plan := DecideAgentUpgrade(input)
+	if !plan.Complete || plan.InProgressDeployment != "" || len(plan.Reasons) != 0 {
+		t.Fatalf("unrelated health must not create upgrade work: %#v", plan)
 	}
 }
 

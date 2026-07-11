@@ -81,6 +81,7 @@ func emptyObjectFor(object client.Object) (client.Object, error) {
 // keeps the update from thrashing server-assigned fields to empty every reconcile.
 func CopyDesired(existing client.Object, desired client.Object) {
 	existingDbiLabel, existingDbiAnnotation := deploymentDbiIdentity(existing)
+	existingDeploymentRevision := deploymentRevision(existing)
 	existing.SetLabels(desired.GetLabels())
 	existing.SetAnnotations(desired.GetAnnotations())
 	existing.SetOwnerReferences(desired.GetOwnerReferences())
@@ -98,7 +99,30 @@ func CopyDesired(existing client.Object, desired client.Object) {
 		source := desired.(*appsv1.Deployment)
 		target.Spec = source.Spec
 		preserveDeploymentDbiIdentity(target, source, existingDbiLabel, existingDbiAnnotation)
+		preserveDeploymentRevision(target, existingDeploymentRevision)
 	}
+}
+
+func deploymentRevision(object client.Object) string {
+	deployment, ok := object.(*appsv1.Deployment)
+	if !ok || deployment.Annotations == nil {
+		return ""
+	}
+	return strings.TrimSpace(deployment.Annotations[render.AnnotationDeploymentRevision])
+}
+
+// preserveDeploymentRevision keeps the revision marker owned by the Kubernetes
+// Deployment controller. The rendered Deployment intentionally does not own
+// this annotation, but removing it makes current ReplicaSet observation
+// ambiguous during a rollout.
+func preserveDeploymentRevision(target *appsv1.Deployment, revision string) {
+	if target == nil || revision == "" {
+		return
+	}
+	if target.Annotations == nil {
+		target.Annotations = map[string]string{}
+	}
+	target.Annotations[render.AnnotationDeploymentRevision] = revision
 }
 
 func deploymentDbiIdentity(object client.Object) (string, string) {

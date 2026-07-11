@@ -114,20 +114,21 @@ func TestPlannedWriterHealthyDoesNotRequirePerInstanceWriterPods(t *testing.T) {
 	}
 }
 
-func TestAgentUpgradeStatusWaitsForRetiredReaderCleanup(t *testing.T) {
+func TestAgentUpgradeStatusKeepsRetiredReaderCleanupOutOfUpgradePhase(t *testing.T) {
 	plan := control.AgentUpgradePlan{
 		Policy:              v1alpha1.AgentUpgradeSmart,
 		ObsoleteDeployments: []string{"sample-reader-db-writer"},
+		Complete:            true,
 	}
 	status := agentUpgradeStatus(plan, "agent:new", agentUpgradeWindowState{Open: true})
-	if status.Phase != agentUpgradePhaseWaitingForRetiredReader || status.CurrentDeployment != "" {
-		t.Fatalf("retention status = %#v", status)
+	if status.Phase != agentUpgradePhaseComplete || status.CurrentDeployment != "" {
+		t.Fatalf("retention must not block upgrade status = %#v", status)
 	}
 
 	plan.CleanupDeployment = "sample-reader-db-writer"
 	status = agentUpgradeStatus(plan, "agent:new", agentUpgradeWindowState{Open: true})
-	if status.Phase != agentUpgradePhaseCleaningRetiredReader || status.CurrentDeployment != "sample-reader-db-writer" {
-		t.Fatalf("cleanup status = %#v", status)
+	if status.Phase != agentUpgradePhaseComplete || status.CurrentDeployment != "" {
+		t.Fatalf("cleanup must remain outside upgrade status = %#v", status)
 	}
 }
 
