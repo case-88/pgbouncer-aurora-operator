@@ -9,6 +9,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 )
 
 func TestDecideAgentUpgradeTrigger(t *testing.T) {
@@ -126,5 +127,24 @@ func TestAgentUpgradeWindowTriggersOnlyWhenDue(t *testing.T) {
 	due := reconciler.decideAgentUpgradeTrigger(key, resource, "agent:new", compatibility, next.Time)
 	if !due.Observe || !slices.Contains(due.Reasons, agentUpgradeTriggerWindow) {
 		t.Fatalf("due window trigger = %#v", due)
+	}
+}
+
+func TestAgentCompatibilityStatusKeepsEmptyListsStableAcrossAPIRoundTrip(t *testing.T) {
+	current := agentCompatibilityStatus(control.AgentCompatibilityDecision{
+		Phase:                   v1alpha1.AgentCompatibilityPhaseCompatible,
+		OperatorContractVersion: 1,
+		ObservedPods:            4,
+		AcknowledgedPods:        4,
+		Message:                 "all 4 agent pods report contract 1",
+	})
+	if current.IncompatiblePods != nil || current.UnacknowledgedPods != nil {
+		t.Fatalf("empty compatibility lists must remain nil for stable API round trips: %#v", current)
+	}
+	previous := current
+	previous.IncompatiblePods = nil
+	previous.UnacknowledgedPods = nil
+	if agentCompatibilityLogStateChanged(previous, current) {
+		t.Fatalf("equal compatible status must not emit another transition: previous=%#v current=%#v", previous, current)
 	}
 }

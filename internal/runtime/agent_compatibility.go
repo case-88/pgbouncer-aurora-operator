@@ -41,13 +41,15 @@ func agentCompatibilityStatus(decision control.AgentCompatibilityDecision) v1alp
 		UnacknowledgedPods:      append([]string(nil), decision.UnacknowledgedPods...),
 		Message:                 decision.Message,
 	}
-	status.IncompatiblePods = make([]v1alpha1.AgentContractPodStatus, 0, len(decision.IncompatiblePods))
-	for _, pod := range decision.IncompatiblePods {
-		status.IncompatiblePods = append(status.IncompatiblePods, v1alpha1.AgentContractPodStatus{
-			Pod:                      pod.Pod,
-			Instance:                 pod.Instance,
-			SupportedContractVersion: int32(pod.SupportedContractVersion),
-		})
+	if len(decision.IncompatiblePods) > 0 {
+		status.IncompatiblePods = make([]v1alpha1.AgentContractPodStatus, 0, len(decision.IncompatiblePods))
+		for _, pod := range decision.IncompatiblePods {
+			status.IncompatiblePods = append(status.IncompatiblePods, v1alpha1.AgentContractPodStatus{
+				Pod:                      pod.Pod,
+				Instance:                 pod.Instance,
+				SupportedContractVersion: int32(pod.SupportedContractVersion),
+			})
+		}
 	}
 	return status
 }

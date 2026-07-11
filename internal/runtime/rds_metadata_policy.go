@@ -82,7 +82,7 @@ func (r *PgBouncerAuroraReconciler) advanceBlueGreenSource1Gate(resource *v1alph
 	if target == "" {
 		return
 	}
-	trigger := resource.Status.BlueGreenWindow.StartedAt.Time.UTC().Format(time.RFC3339Nano)
+	trigger := metadataGateTriggerTime(resource.Status.BlueGreenWindow.StartedAt.Time)
 	existing, _ := control.RDSMetadataGateStatusFor(resource, v1alpha1.RDSMetadataGateBlueGreenSource1, target)
 	attempt := r.metadataAttemptObservation(existing.LastRequestId)
 	decision := control.DecideRDSMetadataGate(control.RDSMetadataGateInput{
@@ -157,7 +157,14 @@ func missingTrigger(missing v1alpha1.MissingInstanceStatus) string {
 	if missing.FirstMissingTime == nil {
 		return "missing-without-timestamp"
 	}
-	return missing.FirstMissingTime.Time.UTC().Format(time.RFC3339Nano)
+	return metadataGateTriggerTime(missing.FirstMissingTime.Time)
+}
+
+func metadataGateTriggerTime(value time.Time) string {
+	if value.IsZero() {
+		return ""
+	}
+	return value.UTC().Truncate(time.Second).Format(time.RFC3339)
 }
 
 func rdsMetadataGateMap(items []v1alpha1.RDSMetadataGateStatus) map[string]v1alpha1.RDSMetadataGateStatus {

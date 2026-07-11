@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/go-logr/logr"
 
@@ -90,7 +89,7 @@ func (r *PgBouncerAuroraReconciler) requestBlueGreenRefresh(resource *v1alpha1.P
 func blueGreenRefreshWindowKey(resource *v1alpha1.PgBouncerAurora) string {
 	started := "no-window"
 	if resource != nil && resource.Status.BlueGreenWindow.StartedAt != nil {
-		started = resource.Status.BlueGreenWindow.StartedAt.Time.UTC().Format(time.RFC3339Nano)
+		started = metadataGateTriggerTime(resource.Status.BlueGreenWindow.StartedAt.Time)
 	}
 	return fmt.Sprintf("%s|%s", started, strings.TrimSpace(resource.Spec.Discovery.ClusterName))
 }

@@ -28,6 +28,20 @@ func TestBlueGreenRefreshGateDeduplicatesOnlySamePhase(t *testing.T) {
 	}
 }
 
+func TestBlueGreenRefreshWindowKeyIsStableAcrossStatusTimeRoundTrip(t *testing.T) {
+	started := metav1.NewTime(time.Date(2026, 7, 11, 8, 33, 32, 146000000, time.UTC))
+	resource := metadataWorkerResource("sample", "pg-a")
+	resource.Status.BlueGreenWindow.StartedAt = &started
+	before := blueGreenRefreshWindowKey(resource)
+
+	stored := metav1.NewTime(started.Time.Truncate(time.Second))
+	resource.Status.BlueGreenWindow.StartedAt = &stored
+	after := blueGreenRefreshWindowKey(resource)
+	if before != after {
+		t.Fatalf("window key changed across API time normalization: before=%q after=%q", before, after)
+	}
+}
+
 func TestBlueGreenRefreshFirstAttemptIsAsyncAndSamePhaseIsSkipped(t *testing.T) {
 	requests := make(chan RDSMetadataRefreshRequest, 2)
 	reconciler := &PgBouncerAuroraReconciler{RDSMetadataRequests: requests}

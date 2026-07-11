@@ -67,6 +67,38 @@ func TestEnqueueMetadataGateAttemptCountsOnlyAcceptedRequests(t *testing.T) {
 	}
 }
 
+func TestBlueGreenSource1GateDeduplicatesAcrossStatusTimeRoundTrip(t *testing.T) {
+	started := metav1.NewTime(time.Date(2026, 7, 11, 8, 33, 32, 146000000, time.UTC))
+	resource := metadataWorkerResource("sample", "pg-a")
+	resource.Status.BlueGreenWindow = v1alpha1.BlueGreenWindowStatus{
+		Suspected: true,
+		StartedAt: &started,
+	}
+	stale := resource.DeepCopy()
+	requests := make(chan RDSMetadataRefreshRequest, 2)
+	completions := observe.NewRDSMetadataCompletions()
+	reconciler := &PgBouncerAuroraReconciler{RDSMetadataRequests: requests, MetadataCompletions: completions}
+
+	reconciler.advanceBlueGreenSource1Gate(resource, started, logr.Discard())
+	first := <-requests
+	if first.RequestID == "" {
+		t.Fatal("first source 1 request has no stable ID")
+	}
+
+	storedTime := metav1.NewTime(started.Time.Truncate(time.Second))
+	stale.Status.BlueGreenWindow.StartedAt = &storedTime
+	reconciler.advanceBlueGreenSource1Gate(stale, metav1.NewTime(started.Add(time.Second)), logr.Discard())
+	select {
+	case duplicate := <-requests:
+		t.Fatalf("status time normalization must not enqueue the same gate twice: first=%q duplicate=%q", first.RequestID, duplicate.RequestID)
+	default:
+	}
+	gate, ok := control.RDSMetadataGateStatusFor(stale, v1alpha1.RDSMetadataGateBlueGreenSource1, "pg-a")
+	if !ok || gate.LastRequestId != first.RequestID || gate.Attempts != 1 {
+		t.Fatalf("stale-cache retry did not recover the tracked attempt: %+v", gate)
+	}
+}
+
 func TestAdvanceReaderMetadataGateConvergesAfterOneFreshAttempt(t *testing.T) {
 	now := metav1.NewTime(time.Date(2026, 7, 11, 1, 0, 0, 0, time.UTC))
 	for _, currentDbi := range []string{"dbi-old", "dbi-new"} {
