@@ -7,6 +7,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 
+	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 )
 
@@ -69,5 +70,34 @@ func TestProbeGreenNoInstancesReturnsEmpty(t *testing.T) {
 	monitor := ProbeMonitor{Client: c, DBFactory: &mapDBFactory{}}
 	if got := monitor.ProbeGreen(context.Background(), resource, nil); len(got) != 0 {
 		t.Fatalf("no instances must yield no results, got %+v", got)
+	}
+}
+
+func TestBlueGreenObservationProbesCurrentGreenWriterAfterGreenFailover(t *testing.T) {
+	cache := NewBlueGreenCache()
+	cache.Set("pg", BlueGreenState{
+		Deployment:          BlueGreenDeploymentMetadata{Status: "AVAILABLE"},
+		GreenClusterName:    "pg-green",
+		GreenWriter:         "pg-0-green",
+		PairsByBlueInstance: map[string]string{"pg-1": "pg-1-green"},
+	})
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Spec.Discovery.ClusterName = "pg"
+	resource.Spec.Discovery.DomainName = "example.rds.amazonaws.com"
+	discovery := domain.DiscoveryResult{
+		Trusted:   true,
+		Instances: []domain.InstanceObservation{{Name: "pg-1", Role: domain.RoleWriter}},
+	}
+	probes := map[string]domain.GreenProbe{
+		"pg-0-green": {Reachable: true, ReadWrite: true},
+		"pg-1-green": {Reachable: true, ReadWrite: false},
+	}
+
+	observed := (&Observer{BlueGreenCache: cache}).BlueGreenObservation(resource, discovery, nil, probes, SwitchoverSignal{}, false)
+	if !observed.GreenWriterProbeOK || !observed.GreenWriterReadWrite {
+		t.Fatalf("current green writer probe was not used: %+v", observed)
+	}
+	if observed.GreenInstance["pg-1"] != "pg-1-green" {
+		t.Fatalf("role-aware green instance mapping was not exposed: %+v", observed.GreenInstance)
 	}
 }

@@ -706,7 +706,7 @@ func TestPlanFailoverWindowPinsActiveReaderFallback(t *testing.T) {
 	expectReaderFallbackMode(t, out)
 }
 
-func TestPlanCachedHealthKeepsFallbackWhenReaderTrafficIsFalse(t *testing.T) {
+func TestPlanCachedHealthDoesNotGateReappearedReaderOnRDSMetadata(t *testing.T) {
 	now := metav1.Now()
 	resource := &v1alpha1.PgBouncerAurora{}
 	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
@@ -743,12 +743,12 @@ func TestPlanCachedHealthKeepsFallbackWhenReaderTrafficIsFalse(t *testing.T) {
 	})
 
 	if !sameMembers(out.Membership.Reader, []string{"db-old"}) {
-		t.Fatalf("traffic-suppressed reader should keep declared reader membership: %#v", out.Membership.Reader)
+		t.Fatalf("reappeared reader should keep declared reader membership: %#v", out.Membership.Reader)
 	}
-	expectReaderFallbackMode(t, out)
+	expectReaderNormalMode(t, out)
 	reader := instancePlanByName(out.Instances, "db-old")
-	if reader == nil || reader.Healthy {
-		t.Fatalf("reappeared reader should wait for fresh DBI metadata before serving traffic: %#v", reader)
+	if reader == nil || !reader.Healthy {
+		t.Fatalf("cached monitor health remains the traffic signal while identity reconciles: %#v", reader)
 	}
 }
 
@@ -1277,9 +1277,10 @@ func TestPlanDoesNotApplyRDSDeletingTrafficExclusionToWriter(t *testing.T) {
 	}
 }
 
-func TestPlanKeepsReappearedReaderOutOfTrafficUntilFreshDbiMetadata(t *testing.T) {
+func TestPlanDoesNotGateReappearedReaderTrafficOnRDSMetadata(t *testing.T) {
 	now := metav1.Now()
 	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Spec.Monitor.RecoveryThreshold = 1
 	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
 		InstanceName:     "db-reader",
 		Role:             v1alpha1.RoleReader,
@@ -1297,7 +1298,7 @@ func TestPlanKeepsReappearedReaderOutOfTrafficUntilFreshDbiMetadata(t *testing.T
 		},
 		Health: map[string]domain.HealthStatus{
 			"db-writer": {Healthy: true},
-			"db-reader": {Healthy: true, ReadyReplicas: 1, Reason: "healthy"},
+			"db-reader": {Healthy: true, ReadyReplicas: 1, PodsReady: true, Reason: "healthy"},
 		},
 		RDSMetadataFresh: false,
 		MissingInstances: resource.Status.MissingInstances,
@@ -1307,23 +1308,29 @@ func TestPlanKeepsReappearedReaderOutOfTrafficUntilFreshDbiMetadata(t *testing.T
 	if !containsString(out.Membership.Reader, "db-reader") {
 		t.Fatalf("reader role membership should remain declared: %#v", out.Membership.Reader)
 	}
-	expectReaderFallbackMode(t, out)
+	expectReaderNormalMode(t, out)
 	reader := instancePlanByName(out.Instances, "db-reader")
-	if reader.Healthy {
-		t.Fatalf("pending identity reader must not be treated as healthy: %#v", reader)
+	if reader == nil || !reader.Healthy {
+		t.Fatalf("RDS identity is not a reader traffic admission condition: %#v", reader)
 	}
 }
 
-func TestPlanStopsWaitingForReappearedReaderDbiMetadataAfterDecisionTimeout(t *testing.T) {
+func TestPlanDoesNotGateReaderTrafficAfterRequireBudgetExhaustion(t *testing.T) {
 	now := metav1.Now()
-	started := metav1.NewTime(now.Add(-rdsMetadataDecisionWait - time.Second))
 	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Spec.Monitor.RecoveryThreshold = 1
+	resource.Status.RDSMetadataGates = []v1alpha1.RDSMetadataGateStatus{{
+		Scenario: v1alpha1.RDSMetadataGateReaderReappearance,
+		Target:   "db-reader",
+		Policy:   v1alpha1.RDSMetadataRequire,
+		Scope:    v1alpha1.RDSMetadataScopeReaderIdentityReconcile,
+		Phase:    v1alpha1.RDSMetadataGateExhausted,
+	}}
 	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
-		InstanceName:     "db-reader",
-		Role:             v1alpha1.RoleReader,
-		DbiResourceId:    "dbi-old",
-		MissingCount:     3,
-		FirstMissingTime: &started,
+		InstanceName:  "db-reader",
+		Role:          v1alpha1.RoleReader,
+		DbiResourceId: "dbi-old",
+		MissingCount:  3,
 	}}
 
 	out := Plan(Input{
@@ -1335,15 +1342,96 @@ func TestPlanStopsWaitingForReappearedReaderDbiMetadataAfterDecisionTimeout(t *t
 		},
 		Health: map[string]domain.HealthStatus{
 			"db-writer": {Healthy: true},
-			"db-reader": {Healthy: true, ReadyReplicas: 1, Reason: "healthy"},
+			"db-reader": {Healthy: true, ReadyReplicas: 1, PodsReady: true, Reason: "healthy"},
 		},
 		RDSMetadataFresh: false,
 		MissingInstances: resource.Status.MissingInstances,
 		Now:              now,
 	})
 
-	if !sameMembers(out.Membership.Reader, []string{"db-reader"}) {
-		t.Fatalf("reader should fall back to normal discovery/monitor path after metadata wait timeout: %#v", out.Membership.Reader)
+	expectReaderNormalMode(t, out)
+	if reader := instancePlanByName(out.Instances, "db-reader"); reader == nil || !reader.Healthy {
+		t.Fatalf("Require holds identity reconciliation, not traffic: %#v", reader)
+	}
+}
+
+func TestPlanAppliesReaderReplacementTokenOncePerMissingEpisode(t *testing.T) {
+	now := metav1.Now()
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Spec.Monitor.RecoveryThreshold = 1
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName:     "db-reader",
+		Role:             v1alpha1.RoleReader,
+		DbiResourceId:    "dbi-old",
+		ReplacementToken: "missing-old",
+	}}
+	resource.Status.MissingInstances = []v1alpha1.MissingInstanceStatus{{
+		InstanceName:     "db-reader",
+		Role:             v1alpha1.RoleReader,
+		DbiResourceId:    "dbi-old",
+		ReplacementToken: "missing-old",
+		FirstMissingTime: &now,
+	}}
+	resource.Status.RDSMetadataGates = []v1alpha1.RDSMetadataGateStatus{{
+		Scenario:       v1alpha1.RDSMetadataGateReaderReappearance,
+		Target:         "db-reader",
+		TriggerId:      "missing-new",
+		Policy:         v1alpha1.RDSMetadataPrefer,
+		Dispatch:       v1alpha1.RDSMetadataDispatchUrgent,
+		Scope:          v1alpha1.RDSMetadataScopeReaderIdentityReconcile,
+		Phase:          v1alpha1.RDSMetadataGateExhausted,
+		IdentityResult: v1alpha1.RDSMetadataIdentityReplacement,
+	}}
+	input := Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		Discovered: []domain.InstanceObservation{{
+			Name: "db-reader", Role: domain.RoleReader, DbiResourceId: "dbi-old",
+		}},
+		Health: map[string]domain.HealthStatus{
+			"db-reader": {Healthy: true, ReadyReplicas: 1, PodsReady: true, Reason: "healthy"},
+		},
+		MissingInstances: resource.Status.MissingInstances,
+		Now:              now,
+	}
+
+	first := Plan(input)
+	reader := instancePlanByName(first.Instances, "db-reader")
+	if reader == nil || reader.ReplacementToken != "missing-new" {
+		t.Fatalf("replacement token was not advanced: %#v", reader)
+	}
+
+	resource.Status.Instances[0].ReplacementToken = reader.ReplacementToken
+	second := Plan(input)
+	reader = instancePlanByName(second.Instances, "db-reader")
+	if reader == nil || reader.ReplacementToken != "missing-new" {
+		t.Fatalf("same missing episode must retain one stable token: %#v", reader)
+	}
+}
+
+func TestPlanKeepsReaderReplacementTokenWhenIdentityIsSame(t *testing.T) {
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName: "db-reader", Role: v1alpha1.RoleReader, DbiResourceId: "dbi-old", ReplacementToken: "missing-old",
+	}}
+	resource.Status.RDSMetadataGates = []v1alpha1.RDSMetadataGateStatus{{
+		Scenario:       v1alpha1.RDSMetadataGateReaderReappearance,
+		Target:         "db-reader",
+		TriggerId:      "missing-new",
+		Phase:          v1alpha1.RDSMetadataGateSatisfied,
+		IdentityResult: v1alpha1.RDSMetadataIdentitySame,
+	}}
+	out := Plan(Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		CachedHealth:     true,
+		Discovered: []domain.InstanceObservation{{
+			Name: "db-reader", Role: domain.RoleReader, DbiResourceId: "dbi-old",
+		}},
+	})
+	reader := instancePlanByName(out.Instances, "db-reader")
+	if reader == nil || reader.ReplacementToken != "missing-old" {
+		t.Fatalf("same physical reader must keep the existing rollout token: %#v", reader)
 	}
 }
 

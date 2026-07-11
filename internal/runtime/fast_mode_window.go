@@ -10,8 +10,24 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 
+	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 )
+
+// registerFastModeWindow publishes the effective failover/blue-green expiry
+// to the scheduler before status persistence. It is safe to call more than
+// once in a pass because the registry keeps the latest deadline.
+func (r *PgBouncerAuroraReconciler) registerFastModeWindow(resource *v1alpha1.PgBouncerAurora, now metav1.Time) {
+	if r == nil || r.FastModeWindows == nil || resource == nil || !domain.FastModeWindowActive(resource, now) {
+		return
+	}
+	expiresAt := fastModeWindowExpiry(resource)
+	if expiresAt == nil {
+		return
+	}
+	r.FastModeWindows.Activate(types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}, expiresAt)
+}
 
 // FastModeWindowRegistry shares active failover and blue/green windows between
 // the reconcile pump and scheduler. Reconcile registers a newly computed

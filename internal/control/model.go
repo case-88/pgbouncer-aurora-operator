@@ -85,6 +85,9 @@ type BlueGreenSwitch struct {
 	// green jump or suppresses failover.
 	Suspected bool
 	Reason    string
+	// MetadataPolicy identifies the only decision RDS evidence may affect in
+	// this phase. A confirmed switch with no targets holds BackendJump only.
+	MetadataPolicy MetadataScenarioPolicy
 	// Targets maps blue instance name -> the raw green coordinate signals for
 	// that member. The consumer, which knows the deployment's current backend
 	// host, resolves the coordinate to publish (and applies the ridge freeze)

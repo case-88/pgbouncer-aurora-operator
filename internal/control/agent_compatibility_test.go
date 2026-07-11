@@ -1,0 +1,95 @@
+package control
+
+import (
+	"reflect"
+	"slices"
+	"testing"
+
+	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+)
+
+func TestDecideAgentCompatibility(t *testing.T) {
+	tests := []struct {
+		name               string
+		pods               []AgentContractObservation
+		phase              v1alpha1.AgentCompatibilityPhase
+		freeze             bool
+		incompatiblePods   []string
+		unacknowledgedPods []string
+	}{
+		{
+			name:  "bootstrap without pods remains mutable",
+			phase: v1alpha1.AgentCompatibilityPhaseBootstrap,
+		},
+		{
+			name: "all pods exactly match",
+			pods: []AgentContractObservation{
+				{Pod: "writer-0", HasAck: true, SupportedContractVersion: 1},
+				{Pod: "reader-0", HasAck: true, SupportedContractVersion: 1},
+			},
+			phase: v1alpha1.AgentCompatibilityPhaseCompatible,
+		},
+		{
+			name: "higher contract is not assumed compatible",
+			pods: []AgentContractObservation{
+				{Pod: "writer-0", HasAck: true, SupportedContractVersion: 2},
+				{Pod: "reader-0", HasAck: true, SupportedContractVersion: 1},
+			},
+			phase:            v1alpha1.AgentCompatibilityPhaseMismatch,
+			freeze:           true,
+			incompatiblePods: []string{"writer-0"},
+		},
+		{
+			name: "existing pod without ack is unknown",
+			pods: []AgentContractObservation{
+				{Pod: "writer-0"},
+				{Pod: "reader-0", HasAck: true, SupportedContractVersion: 1},
+			},
+			phase:              v1alpha1.AgentCompatibilityPhaseUnknown,
+			freeze:             true,
+			unacknowledgedPods: []string{"writer-0"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			decision := DecideAgentCompatibility(AgentCompatibilityInput{
+				OperatorContractVersion: 1,
+				Pods:                    tt.pods,
+			})
+			if decision.Phase != tt.phase || decision.Freeze != tt.freeze {
+				t.Fatalf("decision = %#v, want phase=%q freeze=%v", decision, tt.phase, tt.freeze)
+			}
+			gotIncompatible := make([]string, 0, len(decision.IncompatiblePods))
+			for _, pod := range decision.IncompatiblePods {
+				gotIncompatible = append(gotIncompatible, pod.Pod)
+			}
+			if !slices.Equal(gotIncompatible, tt.incompatiblePods) {
+				t.Fatalf("incompatible pods = %#v, want %#v", gotIncompatible, tt.incompatiblePods)
+			}
+			if !slices.Equal(decision.UnacknowledgedPods, tt.unacknowledgedPods) {
+				t.Fatalf("unacknowledged pods = %#v, want %#v", decision.UnacknowledgedPods, tt.unacknowledgedPods)
+			}
+		})
+	}
+}
+
+func TestEnforceAgentCompatibilityFreezesWithoutReplacingTopology(t *testing.T) {
+	plan := Output{
+		Membership: domain.ServiceMembership{Reader: []string{"reader-0"}},
+		Reasons:    []string{"topology reason"},
+	}
+	decision := AgentCompatibilityDecision{Freeze: true, Message: "contract mismatch"}
+
+	got := EnforceAgentCompatibility(plan, decision)
+	if !got.Frozen || !reflect.DeepEqual(got.Membership, plan.Membership) {
+		t.Fatalf("frozen plan = %#v", got)
+	}
+	if !reflect.DeepEqual(got.Reasons, []string{"topology reason", "contract mismatch"}) {
+		t.Fatalf("reasons = %#v", got.Reasons)
+	}
+	if plan.Frozen || !reflect.DeepEqual(plan.Reasons, []string{"topology reason"}) {
+		t.Fatalf("input plan was mutated: %#v", plan)
+	}
+}

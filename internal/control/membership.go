@@ -121,6 +121,7 @@ func instancePlansFromStatus(items []v1alpha1.InstanceStatus) []domain.InstanceP
 				AvailabilityZone: item.AvailabilityZone,
 				DbiResourceId:    item.DbiResourceId,
 			},
+			ReplacementToken:     item.ReplacementToken,
 			Healthy:              item.Healthy,
 			ReadOnly:             item.ReadOnly,
 			ReadOnlyKnown:        item.ReadOnlyKnown,

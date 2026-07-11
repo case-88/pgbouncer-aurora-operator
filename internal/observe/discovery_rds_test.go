@@ -12,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/rds"
 	"github.com/aws/aws-sdk-go-v2/service/rds/types"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 )
@@ -527,10 +528,12 @@ func TestRDSMetadataResolverCachedOnlyOmitsReappearedMissingInstanceMetadata(t *
 
 func TestRDSMetadataResolverCachedOnlyKeepsReappearedRDSDeletingInstanceWhenNewAvailable(t *testing.T) {
 	az := "ap-northeast-2a"
+	gateStarted := time.Date(2026, 7, 11, 5, 50, 25, 0, time.UTC)
+	refreshedAt := gateStarted.Add(time.Second)
 	client := &fakeRDSClient{data: map[string]types.DBInstance{
 		"db-1": {DBInstanceIdentifier: stringPtr("db-1"), DBInstanceStatus: stringPtr("available"), AvailabilityZone: &az, DbiResourceId: stringPtr("dbi-new")},
 	}}
-	resolver := RDSMetadataResolver{Client: client, CachedOnly: true}
+	resolver := RDSMetadataResolver{Client: client, CachedOnly: true, Now: func() time.Time { return refreshedAt }}
 	if _, err := resolver.RefreshCluster(context.Background(), rdsTestClusterName); err != nil {
 		t.Fatal(err)
 	}
@@ -540,6 +543,14 @@ func TestRDSMetadataResolverCachedOnlyKeepsReappearedRDSDeletingInstanceWhenNewA
 		DbiResourceId: "dbi-old",
 		Reason:        v1alpha1.MissingInstanceReasonRDSDeleting,
 		MissingCount:  3,
+	}}
+	startedAt := metav1.NewTime(gateStarted)
+	resource.Status.RDSMetadataGates = []v1alpha1.RDSMetadataGateStatus{{
+		Scenario:  v1alpha1.RDSMetadataGateReaderReappearance,
+		Target:    "db-1",
+		Policy:    v1alpha1.RDSMetadataRequire,
+		Phase:     v1alpha1.RDSMetadataGateWaiting,
+		StartedAt: &startedAt,
 	}}
 
 	metadata, err := resolver.Resolve(context.Background(), resource, []string{"db-1"})
@@ -551,6 +562,68 @@ func TestRDSMetadataResolverCachedOnlyKeepsReappearedRDSDeletingInstanceWhenNewA
 	}
 	if !reflect.DeepEqual(client.seenInstances, []string{rdsTestClusterName}) {
 		t.Fatalf("cached-only resolve should not refresh, seen = %#v", client.seenInstances)
+	}
+}
+
+func TestRDSMetadataResolverCachedOnlyUsesReaderGateAfterMissingRecordIsDropped(t *testing.T) {
+	az := "ap-northeast-2a"
+	gateStarted := time.Date(2026, 7, 11, 5, 50, 25, 0, time.UTC)
+	refreshedAt := gateStarted.Add(time.Second)
+	client := &fakeRDSClient{data: map[string]types.DBInstance{
+		"db-1": {DBInstanceIdentifier: stringPtr("db-1"), DBInstanceStatus: stringPtr("available"), AvailabilityZone: &az, DbiResourceId: stringPtr("dbi-new")},
+	}}
+	resolver := RDSMetadataResolver{Client: client, CachedOnly: true, Now: func() time.Time { return refreshedAt }}
+	if _, err := resolver.RefreshCluster(context.Background(), rdsTestClusterName); err != nil {
+		t.Fatal(err)
+	}
+	resource := rdsSampleResource()
+	startedAt := metav1.NewTime(gateStarted)
+	resource.Status.RDSMetadataGates = []v1alpha1.RDSMetadataGateStatus{{
+		Scenario:              v1alpha1.RDSMetadataGateReaderReappearance,
+		Target:                "db-1",
+		Policy:                v1alpha1.RDSMetadataRequire,
+		Phase:                 v1alpha1.RDSMetadataGateWaiting,
+		PreviousDbiResourceId: "dbi-old",
+		StartedAt:             &startedAt,
+	}}
+
+	result, err := resolver.ResolveFresh(context.Background(), resource, []string{"db-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Fresh || result.Instances["db-1"].DbiResourceId != "dbi-new" {
+		t.Fatalf("reader gate should accept the fresh replacement identity: %+v", result)
+	}
+}
+
+func TestRDSMetadataResolverCachedOnlyUsesReaderGateForSameIdentity(t *testing.T) {
+	az := "ap-northeast-2a"
+	gateStarted := time.Date(2026, 7, 11, 5, 50, 25, 0, time.UTC)
+	refreshedAt := gateStarted.Add(time.Second)
+	client := &fakeRDSClient{data: map[string]types.DBInstance{
+		"db-1": {DBInstanceIdentifier: stringPtr("db-1"), DBInstanceStatus: stringPtr("available"), AvailabilityZone: &az, DbiResourceId: stringPtr("dbi-old")},
+	}}
+	resolver := RDSMetadataResolver{Client: client, CachedOnly: true, Now: func() time.Time { return refreshedAt }}
+	if _, err := resolver.RefreshCluster(context.Background(), rdsTestClusterName); err != nil {
+		t.Fatal(err)
+	}
+	startedAt := metav1.NewTime(gateStarted)
+	resource := rdsSampleResource()
+	resource.Status.RDSMetadataGates = []v1alpha1.RDSMetadataGateStatus{{
+		Scenario:              v1alpha1.RDSMetadataGateReaderReappearance,
+		Target:                "db-1",
+		Policy:                v1alpha1.RDSMetadataRequire,
+		Phase:                 v1alpha1.RDSMetadataGateWaiting,
+		PreviousDbiResourceId: "dbi-old",
+		StartedAt:             &startedAt,
+	}}
+
+	result, err := resolver.ResolveFresh(context.Background(), resource, []string{"db-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Fresh || result.Instances["db-1"].DbiResourceId != "dbi-old" || !result.RefreshedAt.Equal(refreshedAt) {
+		t.Fatalf("reader gate should accept the fresh same identity: %+v", result)
 	}
 }
 

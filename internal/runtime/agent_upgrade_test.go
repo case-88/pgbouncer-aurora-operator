@@ -2,11 +2,14 @@ package runtime
 
 import (
 	"context"
+	"reflect"
 	"testing"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
@@ -85,6 +88,37 @@ func TestEvaluateAgentUpgradeWindow(t *testing.T) {
 	}
 }
 
+func TestPersistAgentUpgradeIntentBeforeWorkloadMutation(t *testing.T) {
+	ctx := context.Background()
+	resource := sampleResource()
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(testScheme(t)).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(resource).
+		Build()
+	reconciler := &PgBouncerAuroraReconciler{Client: fakeClient, APIReader: fakeClient}
+	intent := v1alpha1.AgentUpgradeStatus{
+		Policy:            v1alpha1.AgentUpgradeSmart,
+		TargetImage:       "agent:new",
+		Phase:             v1alpha1.AgentUpgradePhaseUpgrading,
+		CurrentDeployment: "sample-reader-db-a",
+	}
+
+	if err := reconciler.persistAgentUpgradeIntent(ctx, resource, intent); err != nil {
+		t.Fatal(err)
+	}
+	updated := &v1alpha1.PgBouncerAurora{}
+	if err := fakeClient.Get(ctx, client.ObjectKeyFromObject(resource), updated); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(updated.Status.AgentUpgrade, intent) {
+		t.Fatalf("persisted intent = %#v, want %#v", updated.Status.AgentUpgrade, intent)
+	}
+	if !reflect.DeepEqual(resource.Status.AgentUpgrade, intent) {
+		t.Fatalf("working copy intent = %#v, want %#v", resource.Status.AgentUpgrade, intent)
+	}
+}
+
 func TestAgentUpgradeRequeueAfterUsesNextClosedWindow(t *testing.T) {
 	now := time.Date(2026, time.July, 10, 2, 31, 0, 0, time.UTC)
 	next := now.Add(23*time.Hour + 59*time.Minute)
@@ -121,13 +155,13 @@ func TestAgentUpgradeStatusKeepsRetiredReaderCleanupOutOfUpgradePhase(t *testing
 		Complete:            true,
 	}
 	status := agentUpgradeStatus(plan, "agent:new", agentUpgradeWindowState{Open: true})
-	if status.Phase != agentUpgradePhaseComplete || status.CurrentDeployment != "" {
+	if status.Phase != v1alpha1.AgentUpgradePhaseComplete || status.CurrentDeployment != "" {
 		t.Fatalf("retention must not block upgrade status = %#v", status)
 	}
 
 	plan.CleanupDeployment = "sample-reader-db-writer"
 	status = agentUpgradeStatus(plan, "agent:new", agentUpgradeWindowState{Open: true})
-	if status.Phase != agentUpgradePhaseComplete || status.CurrentDeployment != "" {
+	if status.Phase != v1alpha1.AgentUpgradePhaseComplete || status.CurrentDeployment != "" {
 		t.Fatalf("cleanup must remain outside upgrade status = %#v", status)
 	}
 }
@@ -141,8 +175,8 @@ func TestAgentUpgradeStatusPrioritizesWindowOverRetiredReader(t *testing.T) {
 		PendingDeployments:  []string{"sample-writer"},
 	}
 	status := agentUpgradeStatus(plan, "agent:new", agentUpgradeWindowState{Configured: true, Next: time.Now().Add(time.Minute)})
-	if status.Phase != agentUpgradePhaseWaitingForWindow {
-		t.Fatalf("window phase = %q, want %q: %#v", status.Phase, agentUpgradePhaseWaitingForWindow, status)
+	if status.Phase != v1alpha1.AgentUpgradePhaseWaitingForWindow {
+		t.Fatalf("window phase = %q, want %q: %#v", status.Phase, v1alpha1.AgentUpgradePhaseWaitingForWindow, status)
 	}
 }
 
@@ -161,7 +195,7 @@ func TestApplyObsoleteReaderAgentUpgradesUpdatesOnlyAgentConfiguration(t *testin
 	reconciler := &PgBouncerAuroraReconciler{
 		Client: client,
 		Scheme: testScheme(t),
-		Writer: &apply.WriterApplier{AgentImage: "agent:new"},
+		Writer: &apply.WriterApplier{Client: client, AgentImage: "agent:new"},
 	}
 	configHash := render.AgentConfigurationHash(resource, "agent:new", name)
 	upgrade := control.AgentUpgradePlan{
@@ -183,6 +217,44 @@ func TestApplyObsoleteReaderAgentUpgradesUpdatesOnlyAgentConfiguration(t *testin
 	}
 	if got := updated.Spec.Template.Labels[render.LabelTraffic]; got != render.TrafficNoneValue {
 		t.Fatalf("retired reader traffic = %q, want none", got)
+	}
+}
+
+func TestApplyAgentUpgradeOnlyPreservesActiveDeploymentRouting(t *testing.T) {
+	ctx := context.Background()
+	resource := sampleResource()
+	resource.Spec.Agent.Image = "agent:new"
+	instance := domain.InstancePlan{
+		InstanceObservation: domain.InstanceObservation{Name: "db-reader", Role: v1alpha1.RoleReader},
+		Replicas:            2,
+	}
+	name := render.InstanceResourceName(resource.Name, instance.Name)
+	deployment := render.ReaderAgentDeployment(
+		render.InstanceRenderInput{Owner: resource, Instance: instance, Traffic: render.TrafficTrueValue},
+		"agent:old",
+		"old-hash",
+	)
+	cl := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(deployment).Build()
+	reconciler := &PgBouncerAuroraReconciler{Client: cl, Writer: &apply.WriterApplier{Client: cl}}
+	configHash := render.AgentConfigurationHash(resource, "agent:new", name)
+	upgrade := control.AgentUpgradePlan{
+		Images:       map[string]string{name: "agent:new"},
+		ConfigHashes: map[string]string{name: configHash},
+		ApplyConfig:  map[string]bool{name: true},
+	}
+
+	if err := reconciler.applyAgentUpgradeOnly(ctx, resource, upgrade); err != nil {
+		t.Fatalf("apply agent-only remediation: %v", err)
+	}
+	updated := assertExists[*appsv1.Deployment](t, ctx, cl, name)
+	if got := render.AgentContainerImage(updated); got != "agent:new" {
+		t.Fatalf("agent image = %q, want agent:new", got)
+	}
+	if updated.Spec.Replicas == nil || *updated.Spec.Replicas != 2 {
+		t.Fatalf("replicas changed during agent-only remediation: %#v", updated.Spec.Replicas)
+	}
+	if got := updated.Spec.Template.Labels[render.LabelTraffic]; got != render.TrafficTrueValue {
+		t.Fatalf("traffic label = %q, want %q", got, render.TrafficTrueValue)
 	}
 }
 
@@ -236,7 +308,9 @@ func TestPlanAgentUpgradePreservesRetirementWithoutWriterPath(t *testing.T) {
 		RetiredAt:    &now,
 	}}
 
-	projection, err := (&PgBouncerAuroraReconciler{}).planAgentUpgrade(context.Background(), resource, control.Output{}, nil, now)
+	projection, err := (&PgBouncerAuroraReconciler{}).planAgentUpgrade(
+		context.Background(), resource, control.Output{}, nil, control.AgentCompatibilityDecision{}, false, now,
+	)
 	if err != nil {
 		t.Fatalf("plan agent upgrade: %v", err)
 	}
@@ -245,12 +319,80 @@ func TestPlanAgentUpgradePreservesRetirementWithoutWriterPath(t *testing.T) {
 	}
 }
 
+type podListCountingClient struct {
+	client.Client
+	podLists int
+}
+
+func (c *podListCountingClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*corev1.PodList); ok {
+		c.podLists++
+	}
+	return c.Client.List(ctx, list, opts...)
+}
+
+func TestPlanAgentUpgradeSkipsPerDeploymentPodListsWhenIdle(t *testing.T) {
+	ctx := context.Background()
+	resource := sampleResource()
+	resource.Spec.Agent.Image = "agent:new"
+	resource.Spec.Agent.UpgradePolicy = v1alpha1.AgentUpgradeSmart
+	reader := domain.InstancePlan{
+		InstanceObservation: domain.InstanceObservation{Name: "db-reader", Role: v1alpha1.RoleReader},
+		Healthy:             true,
+		Replicas:            1,
+		ReadyReplicas:       1,
+	}
+	writer := domain.InstancePlan{
+		InstanceObservation: domain.InstanceObservation{Name: "db-writer", Role: v1alpha1.RoleWriter},
+		Healthy:             true,
+		Replicas:            1,
+		ReadyReplicas:       1,
+	}
+	readerName := render.InstanceResourceName(resource.Name, reader.Name)
+	readerDeployment := render.ReaderAgentDeployment(
+		render.InstanceRenderInput{Owner: resource, Instance: reader},
+		"agent:old",
+		render.AgentConfigurationHash(resource, "agent:old", readerName),
+	)
+	writerDeployment := render.WriterDeployment(
+		resource,
+		"agent:old",
+		render.AgentConfigurationHash(resource, "agent:old", render.WriterName(resource)),
+	)
+	base := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(readerDeployment, writerDeployment).Build()
+	counting := &podListCountingClient{Client: base}
+	reconciler := &PgBouncerAuroraReconciler{
+		Client: counting,
+		Writer: &apply.WriterApplier{Client: counting, AgentImage: "agent:new"},
+	}
+	compatibility := control.AgentCompatibilityDecision{Phase: v1alpha1.AgentCompatibilityPhaseMismatch, Freeze: true}
+	plan := control.Output{Instances: []domain.InstancePlan{reader, writer}}
+	fwCtx := &writerContext{}
+
+	if _, err := reconciler.planAgentUpgrade(ctx, resource, plan, fwCtx, compatibility, false, metav1.Now()); err != nil {
+		t.Fatalf("idle agent projection: %v", err)
+	}
+	if counting.podLists != 0 {
+		t.Fatalf("idle projection listed Pods %d times, want 0", counting.podLists)
+	}
+	projection, err := reconciler.planAgentUpgrade(ctx, resource, plan, fwCtx, compatibility, true, metav1.Now())
+	if err != nil {
+		t.Fatalf("triggered agent projection: %v", err)
+	}
+	if counting.podLists != 2 {
+		t.Fatalf("triggered projection listed Pods %d times, want reader+writer=2", counting.podLists)
+	}
+	if projection.Plan.SelectedDeployment != readerName {
+		t.Fatalf("compatibility remediation selected %q, want reader first %q", projection.Plan.SelectedDeployment, readerName)
+	}
+}
+
 func TestAgentUpgradeLogStateChanged(t *testing.T) {
 	now := metav1.Now()
 	base := v1alpha1.AgentUpgradeStatus{
 		Policy:             v1alpha1.AgentUpgradeSmart,
 		TargetImage:        "agent:new",
-		Phase:              agentUpgradePhaseWaitingForAgent,
+		Phase:              v1alpha1.AgentUpgradePhaseWaitingForConvergence,
 		CurrentDeployment:  "sample-reader-db-a",
 		PendingDeployments: []string{"sample-writer"},
 		NextWindowTime:     &now,
@@ -268,7 +410,7 @@ func TestAgentUpgradeLogStateChanged(t *testing.T) {
 	}
 
 	next := base
-	next.Phase = agentUpgradePhaseUpgrading
+	next.Phase = v1alpha1.AgentUpgradePhaseUpgrading
 	if !agentUpgradeLogStateChanged(base, next) {
 		t.Fatal("phase transition must log")
 	}

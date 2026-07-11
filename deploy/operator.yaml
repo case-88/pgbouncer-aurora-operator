@@ -39,6 +39,7 @@ spec:
             - --status-refresh-min-interval=$(STATUS_REFRESH_MIN_INTERVAL)
             - --status-recent-window=$(STATUS_RECENT_WINDOW)
             - --rds-metadata-refresh-interval=$(RDS_METADATA_REFRESH_INTERVAL)
+            - --blue-green-metadata-refresh-interval=$(BLUE_GREEN_METADATA_REFRESH_INTERVAL)
             - --aws-api-qps=$(AWS_API_QPS)
             - --aws-api-burst=$(AWS_API_BURST)
             - --workers-per-cr=$(WORKERS_PER_CR)
@@ -61,6 +62,8 @@ spec:
               value: "1m"
             - name: RDS_METADATA_REFRESH_INTERVAL
               value: "1m"
+            - name: BLUE_GREEN_METADATA_REFRESH_INTERVAL
+              value: "5m"
             - name: AWS_API_QPS
               value: "1"
             - name: AWS_API_BURST

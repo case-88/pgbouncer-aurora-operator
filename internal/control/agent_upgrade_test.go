@@ -77,6 +77,45 @@ func TestDecideAgentUpgradeSmartWaitsForPreviousDeployment(t *testing.T) {
 	}
 }
 
+func TestDecideAgentUpgradeSmartKeepsPersistedWriterSelection(t *testing.T) {
+	input := smartUpgradeInput()
+	input.RolloutActive = true
+	input.InProgressDeployment = "sample-writer"
+	input.Deployments = []AgentDeploymentState{
+		readyAgentDeployment("sample-reader-db-a", "db-a", false, "agent:old"),
+		{Name: "sample-reader-db-new", InstanceName: "db-new"},
+		readyAgentDeployment("sample-writer", "writer", true, "agent:old"),
+	}
+
+	plan := DecideAgentUpgrade(input)
+	if plan.SelectedDeployment != "sample-writer" || plan.InProgressDeployment != "sample-writer" {
+		t.Fatalf("persisted writer selection was replaced: %#v", plan)
+	}
+	if got := plan.Images["sample-reader-db-a"]; got != "agent:old" {
+		t.Fatalf("earlier reader image = %q, want preserved old image", got)
+	}
+	if got := plan.Images["sample-writer"]; got != "agent:new" {
+		t.Fatalf("persisted writer image = %q, want target image", got)
+	}
+}
+
+func TestDecideAgentUpgradeSmartWaitsForPersistedWriterBeforeNewReader(t *testing.T) {
+	input := smartUpgradeInput()
+	input.RolloutActive = true
+	input.InProgressDeployment = "sample-writer"
+	writer := readyAgentDeployment("sample-writer", "writer", true, "agent:new")
+	writer.Healthy = false
+	input.Deployments = []AgentDeploymentState{
+		{Name: "sample-reader-db-new", InstanceName: "db-new"},
+		writer,
+	}
+
+	plan := DecideAgentUpgrade(input)
+	if plan.SelectedDeployment != "" || plan.InProgressDeployment != "sample-writer" || plan.BlockedReason != "previous deployment is not healthy" {
+		t.Fatalf("active writer convergence must win over new reader creation: %#v", plan)
+	}
+}
+
 func TestDecideAgentUpgradeSmartSelectsWriterLast(t *testing.T) {
 	input := smartUpgradeInput()
 	input.Deployments = []AgentDeploymentState{
@@ -247,6 +286,25 @@ func TestDecideAgentUpgradeSmartWaitsForNewDeployment(t *testing.T) {
 	}
 	if !reflect.DeepEqual(plan.PendingDeployments, []string{"sample-reader-db-a", "sample-writer"}) {
 		t.Fatalf("pending deployments = %#v", plan.PendingDeployments)
+	}
+}
+
+func TestDecideAgentUpgradeSmartIgnoresNewDeploymentWithoutUpgradePending(t *testing.T) {
+	input := smartUpgradeInput()
+	input.Deployments = []AgentDeploymentState{
+		{Name: "sample-reader-db-a", InstanceName: "db-a"},
+		readyAgentDeployment("sample-writer", "writer", true, "agent:new"),
+	}
+
+	plan := DecideAgentUpgrade(input)
+	if !plan.Complete || plan.InProgressDeployment != "" || len(plan.Reasons) != 0 {
+		t.Fatalf("topology-owned deployment creation must not become agent upgrade work: %#v", plan)
+	}
+	if got := plan.ImageFor("sample-reader-db-a", "agent:new"); got != "agent:new" {
+		t.Fatalf("new deployment image = %q, want target image", got)
+	}
+	if !plan.ShouldApplyConfig("sample-reader-db-a") {
+		t.Fatal("new deployment must still receive the target agent configuration")
 	}
 }
 

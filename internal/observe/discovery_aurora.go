@@ -68,8 +68,9 @@ type FreshMetadataResolver interface {
 }
 
 type MetadataResult struct {
-	Instances map[string]InstanceMetadata
-	Fresh     bool
+	Instances   map[string]InstanceMetadata
+	Fresh       bool
+	RefreshedAt time.Time
 }
 
 type Provider struct {
@@ -93,6 +94,7 @@ func (p Provider) Discover(ctx context.Context, resource *v1alpha1.PgBouncerAuro
 	}
 	metadata := map[string]InstanceMetadata{}
 	metadataFresh := false
+	var metadataRefreshedAt time.Time
 	metadataErr := ""
 	if p.Metadata != nil && len(instanceNames) > 0 {
 		metadataCtx, cancel := context.WithTimeout(ctx, metadataTimeout(resource))
@@ -101,6 +103,7 @@ func (p Provider) Discover(ctx context.Context, resource *v1alpha1.PgBouncerAuro
 			result, resolveErr := freshResolver.ResolveFresh(metadataCtx, resource, uniqueSorted(instanceNames))
 			metadata = result.Instances
 			metadataFresh = result.Fresh
+			metadataRefreshedAt = result.RefreshedAt
 			err = resolveErr
 		} else {
 			metadata, err = p.Metadata.Resolve(metadataCtx, resource, uniqueSorted(instanceNames))
@@ -113,10 +116,12 @@ func (p Provider) Discover(ctx context.Context, resource *v1alpha1.PgBouncerAuro
 			})
 			metadata = map[string]InstanceMetadata{}
 			metadataFresh = false
+			metadataRefreshedAt = time.Time{}
 		}
 	}
 	result := BuildResult(resource, rows, metadata)
 	result.RDSMetadataFresh = metadataFresh
+	result.RDSMetadataRefreshedAt = metadataRefreshedAt
 	result.RDSMetadata = rdsMetadataObservations(metadata)
 	if metadataErr != "" {
 		result.Reason = fmt.Sprintf("%s; rds metadata refresh failed; using fallback", result.Reason)
@@ -212,6 +217,8 @@ func rdsMetadataObservations(metadata map[string]InstanceMetadata) []domain.RDSM
 		}
 		out = append(out, domain.RDSMetadataObservation{
 			InstanceName:       item.InstanceName,
+			AvailabilityZone:   item.AvailabilityZone,
+			DbiResourceId:      item.DbiResourceId,
 			Status:             item.Status,
 			InstanceArn:        item.InstanceArn,
 			ClusterArn:         item.ClusterArn,

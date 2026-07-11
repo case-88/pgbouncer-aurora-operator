@@ -26,6 +26,7 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/apply"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
@@ -61,6 +62,10 @@ type PgBouncerAuroraReconciler struct {
 	lastReconcileStarted       map[types.NamespacedName]time.Time
 	ignoredOverrideMu          sync.Mutex
 	ignoredOverrideKeySets     map[types.NamespacedName]string
+	agentUpgradeObservationMu  sync.Mutex
+	agentUpgradeObserved       map[types.NamespacedName]bool
+	blueGreenBackendLogMu      sync.Mutex
+	blueGreenBackendSnapshots  map[types.NamespacedName]blueGreenBackendSnapshot
 	urgentBlueGreenRefreshGate blueGreenRefreshGate
 }
 
@@ -108,6 +113,8 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		if apierrors.IsNotFound(err) {
 			r.forgetReconcileThrottle(req.NamespacedName)
 			r.forgetIgnoredInstanceOverridePgBouncerKeys(req.NamespacedName)
+			r.forgetAgentUpgradeObservation(req.NamespacedName)
+			r.forgetBlueGreenBackendSnapshot(req.NamespacedName)
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
@@ -129,6 +136,8 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		if apierrors.IsNotFound(err) {
 			r.forgetReconcileThrottle(req.NamespacedName)
 			r.forgetIgnoredInstanceOverridePgBouncerKeys(req.NamespacedName)
+			r.forgetAgentUpgradeObservation(req.NamespacedName)
+			r.forgetBlueGreenBackendSnapshot(req.NamespacedName)
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
@@ -166,17 +175,20 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	if fwCtx != nil {
+		r.logBlueGreenBackendCoordinates(resource, fwCtx.bgObs, log)
+	}
 	resource = resource.DeepCopy()
 	resource.Status.FailoverWindow = decision.FailoverWindow
 	r.registerFastModeWindow(resource, now)
-	plan := r.stripPerInstanceWriterMembership(decision.Planner)
+	topologyPlan := r.stripPerInstanceWriterMembership(decision.Planner)
 	// The control layer is pure and never logs; its decision reasoning surfaces
 	// here at V(1) under the decide voice so the "why" behind a writer/reader/
 	// fallback/blue-green choice is visible with --zap-devel. Event-driven:
 	// control records a reason only on a notable decision (Output.Reasons is
 	// empty on a boring healthy tick), so this stays silent in the steady state
 	// and does not spam the 100ms fast-mode window.
-	decideReasons := append([]string(nil), plan.Reasons...)
+	decideReasons := append([]string(nil), topologyPlan.Reasons...)
 	if decision.BlueGreen.Confirmed {
 		decideReasons = append(decideReasons, "blue/green switch confirmed: "+decision.BlueGreen.Reason)
 	}
@@ -188,20 +200,55 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 				Detail:  strings.Join(decideReasons, "; "),
 				Attrs: []any{
 					"writer", decision.Writer.Host,
-					"readers", formatMemberList(plan.Membership.Reader),
-					"readerService", string(plan.ReaderServiceMode),
-					"frozen", plan.Frozen,
+					"readers", formatMemberList(topologyPlan.Membership.Reader),
+					"readerService", string(topologyPlan.ReaderServiceMode),
+					"frozen", topologyPlan.Frozen,
 				},
 			},
 		)
 	}
-	agentUpgradeProjection, err := r.planAgentUpgrade(ctx, resource, plan, fwCtx, now)
+	compatibility := control.AgentCompatibilityDecision{}
+	compatibilityStatus := v1alpha1.AgentCompatibilityStatus{}
+	upgradeTrigger := agentUpgradeTrigger{}
+	if fwCtx != nil {
+		compatibility = observedAgentCompatibility(fwCtx.acks)
+		compatibilityStatus = agentCompatibilityStatus(compatibility)
+		upgradeTrigger = r.decideAgentUpgradeTrigger(
+			req.NamespacedName,
+			resource,
+			r.Writer.EffectiveAgentImage(resource),
+			compatibilityStatus,
+			now.Time,
+		)
+	}
+	agentUpgradeProjection, err := r.planAgentUpgrade(ctx, resource, topologyPlan, fwCtx, compatibility, upgradeTrigger.Observe, now)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	if upgradeTrigger.Observe {
+		r.markAgentUpgradeObserved(req.NamespacedName)
+	}
+	previousCompatibilityStatus := resource.Status.AgentCompatibility
+	resource.Status.AgentCompatibility = compatibilityStatus
+	if fwCtx != nil {
+		logAgentCompatibilityTransition(
+			ctrl.Log.WithName("control.contract").WithValues("namespace", resource.Namespace, "cr", resource.Name),
+			previousCompatibilityStatus,
+			compatibilityStatus,
+		)
+	}
+	plan := control.EnforceAgentCompatibility(topologyPlan, compatibility)
 	agentUpgrade := agentUpgradeProjection.Plan
 	retiredReaders := agentUpgradeProjection.RetiredReaders
-	if len(agentUpgrade.Reasons) > 0 && agentUpgradeLogStateChanged(resource.Status.AgentUpgrade, agentUpgradeProjection.Status) {
+	previousAgentUpgradeStatus := resource.Status.AgentUpgrade
+	if agentUpgrade.SelectedDeployment != "" {
+		// Persist selection before mutating a Deployment. This closes the crash /
+		// status-conflict gap that could otherwise let Smart advance twice.
+		if err := r.persistAgentUpgradeIntent(ctx, resource, agentUpgradeProjection.Status); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	if len(agentUpgrade.Reasons) > 0 && agentUpgradeLogStateChanged(previousAgentUpgradeStatus, agentUpgradeProjection.Status) {
 		logging.Info(
 			ctrl.Log.WithName("control.upgrade").WithValues("namespace", resource.Namespace, "cr", resource.Name),
 			logging.Event{
@@ -232,47 +279,59 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		},
 	})
 	if plan.Frozen && !conditionStatusIs(resource.Status.Conditions, "Frozen", metav1.ConditionTrue) {
-		// Not an error: a deliberate safety hold that keeps the last known-good
-		// routing until discovery/health is trustworthy again.
+		// A deliberate safety hold keeps the last known-good routing until the
+		// condition that froze this plan becomes trustworthy again.
 		logging.Info(log, logging.Event{
 			Summary: "traffic held",
-			Detail:  "holding the last known-good routing until discovery/health is trustworthy again (reason: " + planReasonsMessage(plan) + ")",
+			Detail:  "holding the last known-good routing and normal CR mutation (reason: " + planReasonsMessage(plan) + ")",
 			Attrs: []any{
 				"writer", len(plan.Membership.Writer),
 				"reader", len(plan.Membership.Reader),
 			},
 		})
 	}
-	if shouldApply {
-		missingInstances, err = r.applyPlan(ctx, resource, plan, obs, fwCtx, agentUpgrade, topologyEventReportForMode(resource, plan, r.writerEnabled()), applyReason, applyDetail, now, log, retiredReaders)
-		if err != nil {
+	if compatibility.Freeze {
+		if err := r.ensureClaimOwner(ctx, resource, metav1.Now(), log); err != nil {
 			if IsNotClaimOwner(err) {
 				return ctrl.Result{}, nil
 			}
 			return ctrl.Result{}, err
 		}
-	}
-	if r.writerEnabled() {
-		// Runs every round, not only on apply: publishing is idempotent (the
-		// generation advances only on real change), the slot deployment must
-		// exist even when the reader-side plan has nothing to do, and reader
-		// desired configs must follow a blue/green switch without waiting
-		// for a membership change.
-		for _, instance := range activePlanInstances(plan.Instances) {
-			if instance.Role == v1alpha1.RoleWriter {
-				continue
-			}
-			if err := r.ensureReaderDesiredConfig(ctx, resource, instance, fwCtx, log); err != nil {
+		if err := r.applyAgentUpgradeOnly(ctx, resource, agentUpgrade); err != nil {
+			return ctrl.Result{}, err
+		}
+	} else {
+		if shouldApply {
+			missingInstances, err = r.applyPlan(ctx, resource, plan, obs, fwCtx, agentUpgrade, topologyEventReportForMode(resource, plan, r.writerEnabled()), applyReason, applyDetail, now, log, retiredReaders)
+			if err != nil {
+				if IsNotClaimOwner(err) {
+					return ctrl.Result{}, nil
+				}
 				return ctrl.Result{}, err
 			}
 		}
-		if err := r.finishWriter(ctx, resource, fwCtx, obs, plan, agentUpgrade, now, log); err != nil {
-			return ctrl.Result{}, err
+		if r.writerEnabled() {
+			// Runs every round, not only on apply: publishing is idempotent (the
+			// generation advances only on real change), the slot deployment must
+			// exist even when the reader-side plan has nothing to do, and reader
+			// desired configs must follow a blue/green switch without waiting
+			// for a membership change.
+			for _, instance := range activePlanInstances(plan.Instances) {
+				if instance.Role == v1alpha1.RoleWriter {
+					continue
+				}
+				if err := r.ensureReaderDesiredConfig(ctx, resource, instance, fwCtx, log); err != nil {
+					return ctrl.Result{}, err
+				}
+			}
+			if err := r.finishWriter(ctx, resource, fwCtx, obs, plan, agentUpgrade, now, log); err != nil {
+				return ctrl.Result{}, err
+			}
+			// This pass may have spent several seconds in discovery/RDS work. Use the
+			// wall clock at the end of the pass so an expired window captured at the
+			// start cannot be reactivated after the scheduler already closed it.
+			r.registerFastModeWindow(resource, metav1.Now())
 		}
-		// This pass may have spent several seconds in discovery/RDS work. Use the
-		// wall clock at the end of the pass so an expired window captured at the
-		// start cannot be reactivated after the scheduler already closed it.
-		r.registerFastModeWindow(resource, metav1.Now())
 	}
 	if err := r.ensureClaimOwner(ctx, resource, metav1.Now(), log); err != nil {
 		if IsNotClaimOwner(err) {
@@ -299,6 +358,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		result = ctrl.Result{RequeueAfter: scheduledModeSafetyRequeue(resource)}
 	}
 	result.RequeueAfter = soonerRequeueAfter(result.RequeueAfter, agentUpgradeProjection.RequeueAfter)
+	result.RequeueAfter = soonerRequeueAfter(result.RequeueAfter, rdsMetadataGateRequeueAfter(resource, metav1.Now()))
 	logging.Debug(log, logging.Event{
 		Summary: "reconcile completed",
 		Attrs:   []any{"requeueAfter", result.RequeueAfter.String(), "duration", logging.FormatSeconds(time.Since(started))},

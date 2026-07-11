@@ -46,15 +46,17 @@ func runInit(ctx context.Context, opts Options, log logr.Logger) error {
 	if err := writeFileAtomic(opts.PGBouncerINIPath, desired.PGBouncerINI); err != nil {
 		return fmt.Errorf("write pgbouncer.ini: %w", err)
 	}
-	// Record the generation just materialized so the sidecar can seed its applied
-	// generation and skip a redundant startup RELOAD. Best-effort: a write failure
-	// only costs that one reload, so it must not block PgBouncer's boot.
-	if err := writeFileAtomic(generationMarkerPath(opts), strconv.FormatInt(desired.Desired.DesiredGeneration, 10)); err != nil {
-		logging.Info(log, logging.Event{
-			Summary: "marker write failed",
-			Detail:  "failed to record the generation marker the init container materialized (best-effort); the sidecar will apply the boot generation once",
-			Attrs:   []any{"error", err.Error()},
-		})
+	// A booted PgBouncer is equivalent to the final state of every apply mode
+	// except hold. Hold must execute PAUSE in the sidecar before it can be acked.
+	if startupGenerationCanBeSeeded(desired.Desired.ApplyMode) {
+		// Best-effort: a write failure only costs one harmless startup reload.
+		if err := writeFileAtomic(generationMarkerPath(opts), strconv.FormatInt(desired.Desired.DesiredGeneration, 10)); err != nil {
+			logging.Info(log, logging.Event{
+				Summary: "marker write failed",
+				Detail:  "failed to record the generation marker the init container materialized (best-effort); the sidecar will apply the boot generation once",
+				Attrs:   []any{"error", err.Error()},
+			})
+		}
 	}
 	logging.Info(log, logging.Event{
 		Summary: "pgbouncer.ini initialized",
@@ -87,6 +89,13 @@ func runInit(ctx context.Context, opts Options, log logr.Logger) error {
 // reschedule.
 func generationMarkerPath(opts Options) string {
 	return filepath.Join(filepath.Dir(opts.PGBouncerINIPath), ".applied-generation")
+}
+
+// startupGenerationCanBeSeeded reports whether booting with the rendered INI
+// already reaches the apply mode's final state. Hold is excluded because its
+// final state is paused, which only the runtime sidecar can establish.
+func startupGenerationCanBeSeeded(mode contract.ApplyMode) bool {
+	return mode != contract.ApplyModePauseKillReloadHold
 }
 
 // readInitialGeneration reads the generation the init container recorded so the

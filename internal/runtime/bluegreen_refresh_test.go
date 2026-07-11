@@ -28,35 +28,25 @@ func TestBlueGreenRefreshGateDeduplicatesOnlySamePhase(t *testing.T) {
 	}
 }
 
-func TestBlueGreenHardRefreshFirstAttemptIsImmediateAndSamePhaseIsSkipped(t *testing.T) {
+func TestBlueGreenRefreshFirstAttemptIsAsyncAndSamePhaseIsSkipped(t *testing.T) {
 	requests := make(chan RDSMetadataRefreshRequest, 2)
 	reconciler := &PgBouncerAuroraReconciler{RDSMetadataRequests: requests}
 	resource := metadataWorkerResource("sample", "pg-a")
 	started := metav1.Now()
 	resource.Status.BlueGreenWindow.StartedAt = &started
 
-	finished := make(chan struct{})
-	go func() {
-		reconciler.requestBlueGreenHardRefresh(resource, "near-expiry-confirmed", logr.Discard())
-		close(finished)
-	}()
+	reconciler.requestBlueGreenRefresh(resource, "near-expiry-confirmed", logr.Discard())
 
-	var request RDSMetadataRefreshRequest
 	select {
-	case request = <-requests:
+	case request := <-requests:
+		if request.Dispatch != "Urgent" {
+			t.Fatalf("refresh must be high-priority but asynchronous: %#v", request)
+		}
 	case <-time.After(100 * time.Millisecond):
 		t.Fatal("the first urgent refresh must be enqueued without an added delay")
 	}
-	request.Result <- RDSMetadataRefreshResult{ClusterName: "pg-a", Status: "refreshed", Success: true}
-	close(request.Result)
-	close(request.Done)
-	select {
-	case <-finished:
-	case <-time.After(time.Second):
-		t.Fatal("urgent refresh requester did not finish")
-	}
 
-	reconciler.requestBlueGreenHardRefresh(resource, "near-expiry-confirmed", logr.Discard())
+	reconciler.requestBlueGreenRefresh(resource, "near-expiry-confirmed", logr.Discard())
 	select {
 	case duplicate := <-requests:
 		t.Fatalf("same window phase must not enqueue another request: %#v", duplicate)

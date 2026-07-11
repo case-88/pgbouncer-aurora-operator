@@ -104,7 +104,7 @@ func DecideAgentUpgrade(in AgentUpgradeInput) AgentUpgradePlan {
 	})
 
 	plan := AgentUpgradePlan{
-		Policy:              effectiveAgentUpgradePolicy(in.Policy),
+		Policy:              EffectiveAgentUpgradePolicy(in.Policy),
 		Images:              make(map[string]string, len(states)),
 		ConfigHashes:        make(map[string]string, len(states)),
 		ApplyConfig:         make(map[string]bool, len(states)),
@@ -143,22 +143,56 @@ func DecideAgentUpgrade(in AgentUpgradeInput) AgentUpgradePlan {
 		plan.ApplyConfig[state.Name] = !state.Exists
 	}
 
+	// A persisted selection owns the rollout until that exact Deployment has
+	// converged. New topology or configuration drift must not replace it merely
+	// because readers sort before the active writer.
+	if in.RolloutActive {
+		if active, ok := agentDeploymentState(states, in.InProgressDeployment); ok {
+			plan.InProgressDeployment = active.Name
+			plan.PendingDeployments = pendingAgentDeployments(states, in.DesiredImage)
+			switch {
+			case !active.Exists:
+				plan.BlockedReason = "deployment has not been created"
+				plan.Reasons = append(plan.Reasons, "waiting for deployment creation: "+active.Name)
+				return plan
+			case agentUpgradeNeeded(active, in.DesiredImage):
+				if in.Hold {
+					plan.Held = true
+					plan.BlockedReason = in.HoldReason
+					plan.Reasons = append(plan.Reasons, "rollout held: "+in.HoldReason)
+					return plan
+				}
+				if !in.WindowOpen {
+					plan.WaitingForWindow = true
+					plan.BlockedReason = "maintenance window is closed"
+					plan.Reasons = append(plan.Reasons, "waiting for maintenance window")
+					return plan
+				}
+				plan.SelectedDeployment = active.Name
+				plan.Images[active.Name] = in.DesiredImage
+				plan.ConfigHashes[active.Name] = active.DesiredConfigHash
+				plan.ApplyConfig[active.Name] = true
+				plan.Reasons = append(plan.Reasons, "resuming selected deployment: "+active.Name)
+				return plan
+			case active.FailureReason != "" || !active.Healthy || !active.Converged || !active.ContractCompatible:
+				plan.BlockedReason = agentUpgradeBlockedReason(active)
+				plan.Reasons = append(plan.Reasons, "waiting for "+active.Name+": "+plan.BlockedReason)
+				return plan
+			}
+		}
+	}
+
+	rolloutPending := agentUpgradePending(states, in.DesiredImage)
 	for index, state := range states {
 		if !state.Exists {
+			if !rolloutPending {
+				continue
+			}
 			plan.InProgressDeployment = state.Name
 			plan.PendingDeployments = pendingAgentDeployments(states[index:], in.DesiredImage)
 			plan.BlockedReason = "deployment has not been created"
 			plan.Reasons = append(plan.Reasons, "waiting for deployment creation: "+state.Name)
 			return plan
-		}
-		if in.RolloutActive && state.Name == in.InProgressDeployment {
-			if state.FailureReason != "" || !state.Healthy || !state.Converged || !state.ContractCompatible {
-				plan.InProgressDeployment = state.Name
-				plan.PendingDeployments = pendingAgentDeployments(states[index:], in.DesiredImage)
-				plan.BlockedReason = agentUpgradeBlockedReason(state)
-				plan.Reasons = append(plan.Reasons, "waiting for "+state.Name+": "+plan.BlockedReason)
-				return plan
-			}
 		}
 		if agentUpgradeNeeded(state, in.DesiredImage) {
 			plan.PendingDeployments = pendingAgentDeployments(states[index:], in.DesiredImage)
@@ -192,6 +226,15 @@ func DecideAgentUpgrade(in AgentUpgradeInput) AgentUpgradePlan {
 	return plan
 }
 
+func agentDeploymentState(states []AgentDeploymentState, name string) (AgentDeploymentState, bool) {
+	for _, state := range states {
+		if state.Name == name {
+			return state, true
+		}
+	}
+	return AgentDeploymentState{}, false
+}
+
 func agentUpgradePending(states []AgentDeploymentState, desiredImage string) bool {
 	for _, state := range states {
 		if state.Exists && agentUpgradeNeeded(state, desiredImage) {
@@ -205,7 +248,9 @@ func agentUpgradeNeeded(state AgentDeploymentState, desiredImage string) bool {
 	return state.CurrentImage != desiredImage || state.CurrentConfigHash != state.DesiredConfigHash
 }
 
-func effectiveAgentUpgradePolicy(policy v1alpha1.AgentUpgradePolicy) v1alpha1.AgentUpgradePolicy {
+// EffectiveAgentUpgradePolicy normalizes the empty API default and protects
+// callers from an unknown value that escaped schema validation.
+func EffectiveAgentUpgradePolicy(policy v1alpha1.AgentUpgradePolicy) v1alpha1.AgentUpgradePolicy {
 	switch policy {
 	case v1alpha1.AgentUpgradeNone, v1alpha1.AgentUpgradeSmart:
 		return policy

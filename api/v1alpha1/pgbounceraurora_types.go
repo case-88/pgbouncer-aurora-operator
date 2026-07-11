@@ -253,43 +253,210 @@ type TopologyPolicySpec struct {
 	// +kubebuilder:validation:Minimum=1
 	RemoveAfterMissingSeconds int32           `json:"removeAfterMissingSeconds,omitempty"`
 	RemovedInstanceRetention  metav1.Duration `json:"removedInstanceRetention,omitempty"`
+	// RDSMetadata defines how topology scenarios use the assisting RDS API
+	// evidence. SQL discovery remains the topology truth.
+	RDSMetadata RDSMetadataPolicySpec `json:"rdsMetadata,omitempty"`
 }
+
+// RDSMetadataDependencyPolicy controls whether missing RDS evidence may block
+// the scenario-specific action. Prefer observes best-effort; Require keeps that
+// action closed after its attempt budget is exhausted.
+type RDSMetadataDependencyPolicy string
+
+const (
+	RDSMetadataPrefer  RDSMetadataDependencyPolicy = "Prefer"
+	RDSMetadataRequire RDSMetadataDependencyPolicy = "Require"
+)
+
+// RDSMetadataDispatch controls when an asynchronous metadata request is sent.
+// Urgent skips the worker coalesce window; it never waits inside reconcile.
+type RDSMetadataDispatch string
+
+const (
+	RDSMetadataDispatchNone      RDSMetadataDispatch = "None"
+	RDSMetadataDispatchPeriodic  RDSMetadataDispatch = "Periodic"
+	RDSMetadataDispatchCoalesced RDSMetadataDispatch = "Coalesced"
+	RDSMetadataDispatchUrgent    RDSMetadataDispatch = "Urgent"
+)
+
+// RDSMetadataScope names the single domain decision that metadata evidence may
+// influence. There is deliberately no global reconcile scope.
+type RDSMetadataScope string
+
+const (
+	RDSMetadataScopeNone                    RDSMetadataScope = "None"
+	RDSMetadataScopeFailoverWindowOpen      RDSMetadataScope = "FailoverWindowOpen"
+	RDSMetadataScopeReaderIdentityReconcile RDSMetadataScope = "ReaderIdentityReconcile"
+	RDSMetadataScopeReaderRemovalDebounce   RDSMetadataScope = "ReaderRemovalDebounce"
+	RDSMetadataScopeBlueGreenSource1        RDSMetadataScope = "BlueGreenSource1Evidence"
+	RDSMetadataScopeBlueGreenBackendJump    RDSMetadataScope = "BlueGreenBackendJump"
+	RDSMetadataScopeBlueGreenWindowExtend   RDSMetadataScope = "BlueGreenWindowExtension"
+	RDSMetadataScopeReaderPlacement         RDSMetadataScope = "ReaderPlacement"
+	RDSMetadataScopeReaderWorkloadAdmission RDSMetadataScope = "ReaderWorkloadAdmission"
+)
+
+// RDSMetadataPolicySpec holds the global posture and the scenarios that need a
+// stricter budget or exhausted action.
+type RDSMetadataPolicySpec struct {
+	// +kubebuilder:default=Prefer
+	// +kubebuilder:validation:Enum=Prefer;Require
+	DefaultPolicy RDSMetadataDependencyPolicy `json:"defaultPolicy,omitempty"`
+	// ReaderReappearance reconciles the physical identity behind a rediscovered
+	// reader name. Traffic remains governed by monitor health and all-Pod
+	// readiness, independently of this evidence budget.
+	ReaderReappearance RDSMetadataScenarioPolicySpec `json:"readerReappearance,omitempty"`
+	// BlueGreenSource1 requests one control-plane observation after source 1
+	// opens the suspicion window. It never blocks source 1 condition 3.
+	BlueGreenSource1 RDSMetadataScenarioPolicySpec `json:"blueGreenSource1,omitempty"`
+}
+
+type RDSMetadataScenarioPolicySpec struct {
+	// +kubebuilder:validation:Enum=Prefer;Require
+	Policy RDSMetadataDependencyPolicy `json:"policy,omitempty"`
+	// MaxWait bounds the active refresh attempt budget. Require may hold only the
+	// scenario's named scope; the rest of reconcile continues.
+	MaxWait metav1.Duration `json:"maxWait,omitempty"`
+	// +kubebuilder:validation:Minimum=1
+	MaxAttempts int32 `json:"maxAttempts,omitempty"`
+}
+
+type RDSMetadataGateScenario string
+
+const (
+	RDSMetadataGateReaderReappearance RDSMetadataGateScenario = "ReaderReappearance"
+	RDSMetadataGateBlueGreenSource1   RDSMetadataGateScenario = "BlueGreenSource1"
+)
+
+type RDSMetadataGatePhase string
+
+const (
+	RDSMetadataGatePending   RDSMetadataGatePhase = "Pending"
+	RDSMetadataGateWaiting   RDSMetadataGatePhase = "Waiting"
+	RDSMetadataGateSatisfied RDSMetadataGatePhase = "Satisfied"
+	RDSMetadataGateExhausted RDSMetadataGatePhase = "Exhausted"
+)
+
+type RDSMetadataIdentityResult string
+
+const (
+	RDSMetadataIdentitySame        RDSMetadataIdentityResult = "Same"
+	RDSMetadataIdentityReplacement RDSMetadataIdentityResult = "Replacement"
+)
 
 type PgBouncerAuroraStatus struct {
-	ObservedGeneration           int64                   `json:"observedGeneration,omitempty"`
-	TopologyHash                 string                  `json:"topologyHash,omitempty"`
-	MembershipHash               string                  `json:"membershipHash,omitempty"`
-	OperatorClaim                OperatorClaimStatus     `json:"operatorClaim,omitempty"`
-	ConsecutiveDiscoveryFailures int32                   `json:"consecutiveDiscoveryFailures,omitempty"`
-	LastDiscoveryTime            *metav1.Time            `json:"lastDiscoveryTime,omitempty"`
-	LastMonitorTime              *metav1.Time            `json:"lastMonitorTime,omitempty"`
-	LastAppliedTime              *metav1.Time            `json:"lastAppliedTime,omitempty"`
-	LastKnownTopology            TopologyStatus          `json:"lastKnownTopology,omitempty"`
-	LastAppliedMembership        MembershipStatus        `json:"lastAppliedMembership,omitempty"`
-	FailoverWindow               FailoverWindowStatus    `json:"failoverWindow,omitempty"`
-	BlueGreenWindow              BlueGreenWindowStatus   `json:"blueGreenWindow,omitempty"`
-	AgentUpgrade                 AgentUpgradeStatus      `json:"agentUpgrade,omitempty"`
-	ServiceSummary               ServiceSummaryStatus    `json:"serviceSummary,omitempty"`
-	MissingInstances             []MissingInstanceStatus `json:"missingInstances,omitempty"`
-	RetiredReaderResources       []RetiredReaderStatus   `json:"retiredReaderResources,omitempty"`
-	Instances                    []InstanceStatus        `json:"instances,omitempty"`
-	Conditions                   []metav1.Condition      `json:"conditions,omitempty"`
+	ObservedGeneration           int64                    `json:"observedGeneration,omitempty"`
+	TopologyHash                 string                   `json:"topologyHash,omitempty"`
+	MembershipHash               string                   `json:"membershipHash,omitempty"`
+	OperatorClaim                OperatorClaimStatus      `json:"operatorClaim,omitempty"`
+	ConsecutiveDiscoveryFailures int32                    `json:"consecutiveDiscoveryFailures,omitempty"`
+	LastDiscoveryTime            *metav1.Time             `json:"lastDiscoveryTime,omitempty"`
+	LastMonitorTime              *metav1.Time             `json:"lastMonitorTime,omitempty"`
+	LastAppliedTime              *metav1.Time             `json:"lastAppliedTime,omitempty"`
+	LastKnownTopology            TopologyStatus           `json:"lastKnownTopology,omitempty"`
+	LastAppliedMembership        MembershipStatus         `json:"lastAppliedMembership,omitempty"`
+	FailoverWindow               FailoverWindowStatus     `json:"failoverWindow,omitempty"`
+	BlueGreenWindow              BlueGreenWindowStatus    `json:"blueGreenWindow,omitempty"`
+	RDSMetadataGates             []RDSMetadataGateStatus  `json:"rdsMetadataGates,omitempty"`
+	AgentCompatibility           AgentCompatibilityStatus `json:"agentCompatibility,omitempty"`
+	AgentUpgrade                 AgentUpgradeStatus       `json:"agentUpgrade,omitempty"`
+	ServiceSummary               ServiceSummaryStatus     `json:"serviceSummary,omitempty"`
+	MissingInstances             []MissingInstanceStatus  `json:"missingInstances,omitempty"`
+	RetiredReaderResources       []RetiredReaderStatus    `json:"retiredReaderResources,omitempty"`
+	Instances                    []InstanceStatus         `json:"instances,omitempty"`
+	Conditions                   []metav1.Condition       `json:"conditions,omitempty"`
 }
 
-// AgentUpgradeStatus exposes the rollout projection rebuilt from live
-// deployments and agent acknowledgements on every reconcile.
+// RDSMetadataGateStatus makes each bounded RDS evidence attempt observable and
+// stable across reconciles and operator restarts.
+type RDSMetadataGateStatus struct {
+	Scenario              RDSMetadataGateScenario     `json:"scenario,omitempty"`
+	Target                string                      `json:"target,omitempty"`
+	TriggerId             string                      `json:"triggerId,omitempty"`
+	Policy                RDSMetadataDependencyPolicy `json:"policy,omitempty"`
+	Dispatch              RDSMetadataDispatch         `json:"dispatch,omitempty"`
+	Scope                 RDSMetadataScope            `json:"scope,omitempty"`
+	MaxWait               metav1.Duration             `json:"maxWait,omitempty"`
+	MaxAttempts           int32                       `json:"maxAttempts,omitempty"`
+	Phase                 RDSMetadataGatePhase        `json:"phase,omitempty"`
+	PreviousDbiResourceId string                      `json:"previousDbiResourceId,omitempty"`
+	ObservedDbiResourceId string                      `json:"observedDbiResourceId,omitempty"`
+	IdentityResult        RDSMetadataIdentityResult   `json:"identityResult,omitempty"`
+	EvidenceRefreshedAt   *metav1.Time                `json:"evidenceRefreshedAt,omitempty"`
+	StartedAt             *metav1.Time                `json:"startedAt,omitempty"`
+	Deadline              *metav1.Time                `json:"deadline,omitempty"`
+	Attempts              int32                       `json:"attempts,omitempty"`
+	LastRequestId         string                      `json:"lastRequestId,omitempty"`
+	LastAttemptAt         *metav1.Time                `json:"lastAttemptAt,omitempty"`
+	LastCompletedAt       *metav1.Time                `json:"lastCompletedAt,omitempty"`
+	EnqueueFailures       int32                       `json:"enqueueFailures,omitempty"`
+	LastEnqueueFailureAt  *metav1.Time                `json:"lastEnqueueFailureAt,omitempty"`
+	LastOutcome           string                      `json:"lastOutcome,omitempty"`
+	Message               string                      `json:"message,omitempty"`
+}
+
+// AgentCompatibilityPhase is the operator's current judgment of the agent
+// wire contract. Bootstrap is the only non-compatible phase that does not
+// freeze normal CR mutation because no agent Pods exist yet to inspect.
+type AgentCompatibilityPhase string
+
+const (
+	AgentCompatibilityPhaseBootstrap  AgentCompatibilityPhase = "Bootstrap"
+	AgentCompatibilityPhaseCompatible AgentCompatibilityPhase = "Compatible"
+	AgentCompatibilityPhaseUnknown    AgentCompatibilityPhase = "Unknown"
+	AgentCompatibilityPhaseMismatch   AgentCompatibilityPhase = "Mismatch"
+)
+
+// AgentContractPodStatus identifies an agent Pod whose reported contract does
+// not exactly match the operator contract.
+type AgentContractPodStatus struct {
+	Pod                      string `json:"pod,omitempty"`
+	Instance                 string `json:"instance,omitempty"`
+	SupportedContractVersion int32  `json:"supportedContractVersion,omitempty"`
+}
+
+// AgentCompatibilityStatus is separate from rollout progress: compatibility
+// protects every operator mutation, while AgentUpgradeStatus only describes
+// how a configured policy remediates an image/configuration change.
+type AgentCompatibilityStatus struct {
+	// +kubebuilder:validation:Enum=Bootstrap;Compatible;Unknown;Mismatch
+	Phase                   AgentCompatibilityPhase  `json:"phase,omitempty"`
+	OperatorContractVersion int32                    `json:"operatorContractVersion,omitempty"`
+	ObservedPods            int32                    `json:"observedPods,omitempty"`
+	AcknowledgedPods        int32                    `json:"acknowledgedPods,omitempty"`
+	IncompatiblePods        []AgentContractPodStatus `json:"incompatiblePods,omitempty"`
+	UnacknowledgedPods      []string                 `json:"unacknowledgedPods,omitempty"`
+	Message                 string                   `json:"message,omitempty"`
+}
+
+type AgentUpgradePhase string
+
+const (
+	AgentUpgradePhaseNone                  AgentUpgradePhase = "None"
+	AgentUpgradePhaseRollout               AgentUpgradePhase = "Rollout"
+	AgentUpgradePhasePending               AgentUpgradePhase = "Pending"
+	AgentUpgradePhaseUpgrading             AgentUpgradePhase = "Upgrading"
+	AgentUpgradePhaseWaitingForConvergence AgentUpgradePhase = "WaitingForConvergence"
+	AgentUpgradePhaseWaitingForWindow      AgentUpgradePhase = "WaitingForWindow"
+	AgentUpgradePhaseWaitingForTopology    AgentUpgradePhase = "WaitingForTopology"
+	AgentUpgradePhaseComplete              AgentUpgradePhase = "Complete"
+	AgentUpgradePhaseInvalidWindow         AgentUpgradePhase = "InvalidWindow"
+)
+
+// AgentUpgradeStatus exposes rollout progress rebuilt only when an explicit
+// upgrade trigger is active. Quiet topology reconciles retain this projection.
 type AgentUpgradeStatus struct {
-	Policy               AgentUpgradePolicy `json:"policy,omitempty"`
-	TargetImage          string             `json:"targetImage,omitempty"`
-	Phase                string             `json:"phase,omitempty"`
-	CurrentDeployment    string             `json:"currentDeployment,omitempty"`
-	PendingDeployments   []string           `json:"pendingDeployments,omitempty"`
-	CompletedDeployments []string           `json:"completedDeployments,omitempty"`
-	RetainedDeployments  []string           `json:"retainedDeployments,omitempty"`
-	ObsoleteDeployments  []string           `json:"obsoleteDeployments,omitempty"`
-	WindowOpen           bool               `json:"windowOpen,omitempty"`
-	NextWindowTime       *metav1.Time       `json:"nextWindowTime,omitempty"`
-	Message              string             `json:"message,omitempty"`
+	Policy      AgentUpgradePolicy `json:"policy,omitempty"`
+	TargetImage string             `json:"targetImage,omitempty"`
+	// +kubebuilder:validation:Enum=None;Rollout;Pending;Upgrading;WaitingForConvergence;WaitingForWindow;WaitingForTopology;Complete;InvalidWindow
+	Phase                AgentUpgradePhase `json:"phase,omitempty"`
+	CurrentDeployment    string            `json:"currentDeployment,omitempty"`
+	PendingDeployments   []string          `json:"pendingDeployments,omitempty"`
+	CompletedDeployments []string          `json:"completedDeployments,omitempty"`
+	RetainedDeployments  []string          `json:"retainedDeployments,omitempty"`
+	ObsoleteDeployments  []string          `json:"obsoleteDeployments,omitempty"`
+	WindowOpen           bool              `json:"windowOpen,omitempty"`
+	NextWindowTime       *metav1.Time      `json:"nextWindowTime,omitempty"`
+	Message              string            `json:"message,omitempty"`
 }
 
 // RetiredReaderStatus records a per-instance reader workload that belongs to
@@ -362,6 +529,7 @@ type MissingInstanceStatus struct {
 	Role             Role         `json:"role,omitempty"`
 	AvailabilityZone string       `json:"availabilityZone,omitempty"`
 	DbiResourceId    string       `json:"dbiResourceId,omitempty"`
+	ReplacementToken string       `json:"replacementToken,omitempty"`
 	Reason           string       `json:"reason,omitempty"`
 	MissingCount     int32        `json:"missingCount,omitempty"`
 	FirstMissingTime *metav1.Time `json:"firstMissingTime,omitempty"`
@@ -391,6 +559,7 @@ type InstanceStatus struct {
 	Role                 Role   `json:"role,omitempty"`
 	AvailabilityZone     string `json:"availabilityZone,omitempty"`
 	DbiResourceId        string `json:"dbiResourceId,omitempty"`
+	ReplacementToken     string `json:"replacementToken,omitempty"`
 	Disabled             bool   `json:"disabled,omitempty"`
 	Healthy              bool   `json:"healthy,omitempty"`
 	ReadOnly             bool   `json:"readOnly,omitempty"`
@@ -575,11 +744,52 @@ func deepCopyStatus(in PgBouncerAuroraStatus) PgBouncerAuroraStatus {
 	out.LastAppliedMembership.Reader = cloneStringSlice(in.LastAppliedMembership.Reader)
 	out.FailoverWindow = cloneFailoverWindowStatus(in.FailoverWindow)
 	out.BlueGreenWindow = cloneBlueGreenWindowStatus(in.BlueGreenWindow)
+	out.RDSMetadataGates = cloneRDSMetadataGateStatuses(in.RDSMetadataGates)
+	out.AgentCompatibility = cloneAgentCompatibilityStatus(in.AgentCompatibility)
 	out.AgentUpgrade = cloneAgentUpgradeStatus(in.AgentUpgrade)
 	out.MissingInstances = cloneMissingInstanceStatuses(in.MissingInstances)
 	out.RetiredReaderResources = cloneRetiredReaderStatuses(in.RetiredReaderResources)
 	out.Instances = cloneInstanceStatuses(in.Instances)
 	out.Conditions = cloneConditions(in.Conditions)
+	return out
+}
+
+func cloneRDSMetadataGateStatuses(in []RDSMetadataGateStatus) []RDSMetadataGateStatus {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]RDSMetadataGateStatus, len(in))
+	for i := range in {
+		out[i] = in[i]
+		if in[i].StartedAt != nil {
+			out[i].StartedAt = in[i].StartedAt.DeepCopy()
+		}
+		if in[i].EvidenceRefreshedAt != nil {
+			out[i].EvidenceRefreshedAt = in[i].EvidenceRefreshedAt.DeepCopy()
+		}
+		if in[i].Deadline != nil {
+			out[i].Deadline = in[i].Deadline.DeepCopy()
+		}
+		if in[i].LastAttemptAt != nil {
+			out[i].LastAttemptAt = in[i].LastAttemptAt.DeepCopy()
+		}
+		if in[i].LastCompletedAt != nil {
+			out[i].LastCompletedAt = in[i].LastCompletedAt.DeepCopy()
+		}
+		if in[i].LastEnqueueFailureAt != nil {
+			out[i].LastEnqueueFailureAt = in[i].LastEnqueueFailureAt.DeepCopy()
+		}
+	}
+	return out
+}
+
+func cloneAgentCompatibilityStatus(in AgentCompatibilityStatus) AgentCompatibilityStatus {
+	out := in
+	if in.IncompatiblePods != nil {
+		out.IncompatiblePods = make([]AgentContractPodStatus, len(in.IncompatiblePods))
+		copy(out.IncompatiblePods, in.IncompatiblePods)
+	}
+	out.UnacknowledgedPods = cloneStringSlice(in.UnacknowledgedPods)
 	return out
 }
 

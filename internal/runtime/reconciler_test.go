@@ -3127,6 +3127,22 @@ func TestMissingInstancesForFreshRDSMetadataBypassesReaderDebounce(t *testing.T)
 	}
 }
 
+func TestMissingInstancesForPreservesReaderReplacementToken(t *testing.T) {
+	now := metav1.NewTime(time.Now().Truncate(time.Second))
+	resource := sampleResource()
+	resource.Status.LastKnownTopology.Instances = []v1alpha1.InstanceTopologyStatus{{
+		InstanceName: "db-old", Role: v1alpha1.RoleReader, DbiResourceId: "dbi-old",
+	}}
+	resource.Status.Instances = []v1alpha1.InstanceStatus{{
+		InstanceName: "db-old", Role: v1alpha1.RoleReader, DbiResourceId: "dbi-old", ReplacementToken: "missing-previous",
+	}}
+
+	missing := control.MissingInstancesFor(resource, domain.DiscoveryResult{Trusted: true}, true, now)
+	if len(missing) != 1 || missing[0].ReplacementToken != "missing-previous" {
+		t.Fatalf("missing reader must retain its rollout token: %#v", missing)
+	}
+}
+
 func TestMissingInstancesForActiveFreshRDSDeletingReader(t *testing.T) {
 	now := metav1.NewTime(time.Now().Truncate(time.Second))
 	resource := sampleResource()

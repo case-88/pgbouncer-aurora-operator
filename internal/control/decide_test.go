@@ -128,6 +128,10 @@ func TestBlueGreenConfirmedWithoutCoordinatesKeepsFailoverWriter(t *testing.T) {
 	if out.Writer.Host != "pg-0.x.rds" {
 		t.Fatalf("without coordinates the failover decision must stand, got %q", out.Writer.Host)
 	}
+	if out.BlueGreen.MetadataPolicy.Dependency != v1alpha1.RDSMetadataRequire ||
+		out.BlueGreen.MetadataPolicy.Scope != v1alpha1.RDSMetadataScopeBlueGreenBackendJump {
+		t.Fatalf("only the backend jump may be held: %+v", out.BlueGreen.MetadataPolicy)
+	}
 }
 
 func TestBlueGreenGreenWriterReadWriteConfirmsSwitch(t *testing.T) {

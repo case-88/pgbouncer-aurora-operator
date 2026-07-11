@@ -97,24 +97,28 @@ func blueGreenSwitchDesired(snapshot Snapshot, failoverOwned bool) BlueGreenSwit
 	}
 	switch {
 	case bg.SwitchoverInProgress:
-		return confirmedSwitch(bg, "blue/green metadata reports switchover in progress")
+		return confirmedSwitch(snapshot.Resource, bg, "blue/green metadata reports switchover in progress")
 	case bg.GreenWriterReadWrite:
 		// Source 1 condition 3: the green writer opened read-write, which only
 		// happens once the switch is underway. It doubles as the resume gate, so
 		// a hold released against it releases immediately.
-		return confirmedSwitch(bg, "green writer opened read-write")
+		return confirmedSwitch(snapshot.Resource, bg, "green writer opened read-write")
 	case bg.BlueWriterFailing && bg.BlueReadersFailing && bg.GreenWriterProbeOK:
 		if failoverOwned || !sameBlueWriter(snapshot) {
 			return BlueGreenSwitch{}
 		}
-		return suspectedSwitch("coordinated blue outage with green still answering")
+		return suspectedSwitch(snapshot.Resource, "coordinated blue outage with green still answering")
 	default:
 		return BlueGreenSwitch{}
 	}
 }
 
-func suspectedSwitch(reason string) BlueGreenSwitch {
-	return BlueGreenSwitch{Suspected: true, Reason: reason}
+func suspectedSwitch(resource *v1alpha1.PgBouncerAurora, reason string) BlueGreenSwitch {
+	return BlueGreenSwitch{
+		Suspected:      true,
+		Reason:         reason,
+		MetadataPolicy: MetadataPolicyForScenario(resource, MetadataScenarioBlueGreenSource1),
+	}
 }
 
 func sameBlueWriter(snapshot Snapshot) bool {
@@ -133,7 +137,7 @@ func sameBlueWriter(snapshot Snapshot) bool {
 // publish via ResolveGreenCoordinate. When no green coordinate is warm yet
 // (cold cache: no pairs known) it still confirms but with empty targets,
 // tagging the reason so the caller can surface the degraded state.
-func confirmedSwitch(bg observe.BlueGreenObservation, reason string) BlueGreenSwitch {
+func confirmedSwitch(resource *v1alpha1.PgBouncerAurora, bg observe.BlueGreenObservation, reason string) BlueGreenSwitch {
 	targets := map[string]GreenTarget{}
 	for blue, name := range bg.GreenName {
 		gt := GreenTarget{
@@ -150,7 +154,12 @@ func confirmedSwitch(bg observe.BlueGreenObservation, reason string) BlueGreenSw
 	if len(targets) == 0 {
 		reason = fmt.Sprintf("%s (no usable green coordinates yet)", reason)
 	}
-	return BlueGreenSwitch{Confirmed: true, Reason: reason, Targets: targets}
+	return BlueGreenSwitch{
+		Confirmed:      true,
+		Reason:         reason,
+		Targets:        targets,
+		MetadataPolicy: MetadataPolicyForScenario(resource, MetadataScenarioBlueGreenBackendJump),
+	}
 }
 
 // ResolveGreenCoordinate picks the host+port to publish for a blue instance's

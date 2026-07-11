@@ -4,12 +4,10 @@ import (
 	"context"
 	"fmt"
 	"reflect"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
-	"github.com/go-logr/logr/funcr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -100,10 +98,32 @@ func TestRequestedRefreshReasonsDeduplicatesAndSorts(t *testing.T) {
 	}
 }
 
+func TestRDSMetadataDispatchForReasonsUsesScenarioPolicy(t *testing.T) {
+	resource := &v1alpha1.PgBouncerAurora{}
+	for _, tt := range []struct {
+		name    string
+		reasons []metadataRefreshReason
+		want    v1alpha1.RDSMetadataDispatch
+	}{
+		{name: "reader add", reasons: []metadataRefreshReason{rdsMetadataRefreshReasonReaderAdd}, want: v1alpha1.RDSMetadataDispatchCoalesced},
+		{name: "failover", reasons: []metadataRefreshReason{rdsMetadataRefreshReasonWriterChange}, want: v1alpha1.RDSMetadataDispatchCoalesced},
+		{name: "reader removal", reasons: []metadataRefreshReason{rdsMetadataRefreshReasonReaderDelete}, want: v1alpha1.RDSMetadataDispatchCoalesced},
+		{name: "blue green alias", reasons: []metadataRefreshReason{rdsMetadataRefreshReasonBlueGreenAlias}, want: v1alpha1.RDSMetadataDispatchUrgent},
+		{name: "blue green switch", reasons: []metadataRefreshReason{rdsMetadataRefreshReasonBlueGreenSwitch}, want: v1alpha1.RDSMetadataDispatchUrgent},
+		{name: "mixed", reasons: []metadataRefreshReason{rdsMetadataRefreshReasonReaderAdd, rdsMetadataRefreshReasonBlueGreenAlias}, want: v1alpha1.RDSMetadataDispatchUrgent},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := (metadataRefreshIntent{reasons: tt.reasons}).dispatch(resource); got != tt.want {
+				t.Fatalf("dispatch = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestRDSMetadataWorkerRefreshesBlueGreenOnlyForAliasRequests(t *testing.T) {
 	requests := make(chan RDSMetadataRefreshRequest, 2)
 	requests <- RDSMetadataRefreshRequest{ClusterName: "pg-a", Reason: "reader-add"}
-	requests <- RDSMetadataRefreshRequest{ClusterName: "pg-b", Reason: "blue-green-alias"}
+	requests <- RDSMetadataRefreshRequest{ClusterName: "pg-b", Reason: "blue-green-alias", RefreshBlueGreen: true}
 	refresher := &recordingRefresher{metadata: map[string]map[string]observe.InstanceMetadata{
 		"pg-b": {
 			"pg-b-0": {
@@ -202,8 +222,8 @@ func TestRDSMetadataRefreshReasonDetectsTopologyHints(t *testing.T) {
 		{Name: "db-stable", Role: domain.RoleReader},
 	}
 
-	got := rdsMetadataRefreshReason(current, previous, false)
-	if got != "reader-add,reader-delete,writer-change" {
+	got := rdsMetadataRefreshIntent(current, previous, false)
+	if got.String() != "reader-add,reader-delete,writer-change" {
 		t.Fatalf("refresh reason = %q", got)
 	}
 }
@@ -212,8 +232,8 @@ func TestRDSMetadataRefreshReasonDetectsBlueGreenAliasHint(t *testing.T) {
 	previous := []v1alpha1.InstanceTopologyStatus{{InstanceName: "db-1", Role: v1alpha1.RoleWriter}}
 	current := []domain.InstanceObservation{{Name: "db-1", Role: domain.RoleWriter}}
 
-	got := rdsMetadataRefreshReason(current, previous, true)
-	if got != "blue-green-alias" {
+	got := rdsMetadataRefreshIntent(current, previous, true)
+	if got.String() != "blue-green-alias" {
 		t.Fatalf("refresh reason = %q", got)
 	}
 }
@@ -236,6 +256,56 @@ func TestRequestRDSMetadataRefreshEnqueuesHint(t *testing.T) {
 	}
 }
 
+func TestRequestRDSMetadataRefreshSkipsReaderAddAlreadyCoveredByGate(t *testing.T) {
+	resource := metadataWorkerResource("sample", "pg-a")
+	resource.Status.RDSMetadataGates = []v1alpha1.RDSMetadataGateStatus{{
+		Scenario: v1alpha1.RDSMetadataGateReaderReappearance,
+		Target:   "db-returned",
+		Phase:    v1alpha1.RDSMetadataGateSatisfied,
+	}}
+	requests := make(chan RDSMetadataRefreshRequest, 1)
+	previous := []v1alpha1.InstanceTopologyStatus{{InstanceName: "db-writer", Role: v1alpha1.RoleWriter}}
+	discovery := domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{
+		{Name: "db-writer", Role: domain.RoleWriter},
+		{Name: "db-returned", Role: domain.RoleReader},
+	}}
+
+	requestRDSMetadataRefresh(requests, resource, discovery, previous, nil, logr.Discard())
+
+	select {
+	case request := <-requests:
+		t.Fatalf("gate-covered reader add must not enqueue a second refresh: %+v", request)
+	default:
+	}
+}
+
+func TestRequestRDSMetadataRefreshKeepsReaderAddForUngatedReader(t *testing.T) {
+	resource := metadataWorkerResource("sample", "pg-a")
+	resource.Status.RDSMetadataGates = []v1alpha1.RDSMetadataGateStatus{{
+		Scenario: v1alpha1.RDSMetadataGateReaderReappearance,
+		Target:   "db-returned",
+		Phase:    v1alpha1.RDSMetadataGateWaiting,
+	}}
+	requests := make(chan RDSMetadataRefreshRequest, 1)
+	previous := []v1alpha1.InstanceTopologyStatus{{InstanceName: "db-writer", Role: v1alpha1.RoleWriter}}
+	discovery := domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{
+		{Name: "db-writer", Role: domain.RoleWriter},
+		{Name: "db-returned", Role: domain.RoleReader},
+		{Name: "db-new", Role: domain.RoleReader},
+	}}
+
+	requestRDSMetadataRefresh(requests, resource, discovery, previous, nil, logr.Discard())
+
+	select {
+	case request := <-requests:
+		if request.Reason != string(rdsMetadataRefreshReasonReaderAdd) {
+			t.Fatalf("ungated reader add reason = %q", request.Reason)
+		}
+	default:
+		t.Fatal("ungated reader add must keep its coalesced refresh")
+	}
+}
+
 func TestRequestRDSMetadataRefreshForBlueGreenSwitchQueueFullFencesCache(t *testing.T) {
 	requests := make(chan RDSMetadataRefreshRequest, 1)
 	requests <- RDSMetadataRefreshRequest{ClusterName: "other"}
@@ -249,7 +319,7 @@ func TestRequestRDSMetadataRefreshForBlueGreenSwitchQueueFullFencesCache(t *test
 
 	state, ok := cache.Get("pg-a")
 	if !ok || !state.RefreshFailed {
-		t.Fatalf("queue-full hard refresh must fence the cached status: ok=%v state=%+v", ok, state)
+		t.Fatalf("queue-full Blue/Green refresh must fence the cached status: ok=%v state=%+v", ok, state)
 	}
 	observed := (&observe.Observer{BlueGreenCache: cache}).BlueGreenObservation(
 		resource,
@@ -257,7 +327,7 @@ func TestRequestRDSMetadataRefreshForBlueGreenSwitchQueueFullFencesCache(t *test
 		nil, nil, observe.SwitchoverSignal{}, false,
 	)
 	if observed.SwitchoverInProgress {
-		t.Fatalf("queue-full hard refresh must not promote stale switchover status: %+v", observed)
+		t.Fatalf("queue-full Blue/Green refresh must not promote stale switchover status: %+v", observed)
 	}
 }
 
@@ -280,56 +350,6 @@ func TestRequestRDSMetadataRefreshBlueGreenAliasQueueFullFencesCache(t *testing.
 	state, ok := cache.Get("pg-a")
 	if !ok || !state.RefreshFailed {
 		t.Fatalf("queue-full alias refresh must fence the cached status: ok=%v state=%+v", ok, state)
-	}
-}
-
-func TestAwaitUrgentRefreshResultLogsCompletionAfterTimeout(t *testing.T) {
-	request := RDSMetadataRefreshRequest{
-		ClusterName: "pg-a",
-		RequestedAt: time.Now(),
-		Done:        make(chan struct{}),
-		Result:      make(chan RDSMetadataRefreshResult, 1),
-	}
-	cache := observe.NewBlueGreenCache()
-	cache.Set("pg-a", observe.BlueGreenState{
-		Deployment: observe.BlueGreenDeploymentMetadata{Status: observe.SwitchoverStatusInProgress},
-	})
-	logs := make(chan string, 4)
-	log := funcr.New(func(_ string, args string) { logs <- args }, funcr.Options{})
-	finished := make(chan struct{})
-	go func() {
-		awaitUrgentRefreshResultWithBudget(request, time.Now(), cache, log, "test refresh result", time.Millisecond)
-		close(finished)
-	}()
-
-	select {
-	case timeoutLog := <-logs:
-		if !strings.Contains(timeoutLog, "wait-timeout") || !strings.Contains(timeoutLog, "timeout") {
-			t.Fatalf("unexpected timeout log: %s", timeoutLog)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for the bounded wait log")
-	}
-	state, ok := cache.Get("pg-a")
-	if !ok || !state.RefreshFailed {
-		t.Fatalf("timeout must fence the cached status: ok=%v state=%+v", ok, state)
-	}
-
-	request.Result <- RDSMetadataRefreshResult{ClusterName: "pg-a", Status: "refreshed", Success: true, CacheUpdated: true, EventEnqueued: true}
-	close(request.Result)
-	close(request.Done)
-	select {
-	case finalLog := <-logs:
-		if !strings.Contains(finalLog, "after-timeout") || !strings.Contains(finalLog, "refreshed") || !strings.Contains(finalLog, "success") {
-			t.Fatalf("unexpected post-timeout completion log: %s", finalLog)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for the post-timeout completion log")
-	}
-	select {
-	case <-finished:
-	case <-time.After(time.Second):
-		t.Fatal("bounded wait helper did not return")
 	}
 }
 
@@ -358,6 +378,7 @@ type recordingRefresher struct {
 	blueGreenARNs [][]string
 	metadata      map[string]map[string]observe.InstanceMetadata
 	blueGreen     []observe.BlueGreenDeploymentMetadata
+	blueGreenErr  error
 }
 
 func (r *recordingRefresher) RefreshCluster(ctx context.Context, clusterName string) (map[string]observe.InstanceMetadata, error) {
@@ -370,7 +391,7 @@ func (r *recordingRefresher) RefreshCluster(ctx context.Context, clusterName str
 
 func (r *recordingRefresher) RefreshBlueGreenDeployments(ctx context.Context, resourceARNs []string) ([]observe.BlueGreenDeploymentMetadata, error) {
 	r.blueGreenARNs = append(r.blueGreenARNs, append([]string(nil), resourceARNs...))
-	return r.blueGreen, nil
+	return r.blueGreen, r.blueGreenErr
 }
 
 func TestRDSMetadataWorkerUrgentRequestSkipsCoalesceWindow(t *testing.T) {
@@ -381,91 +402,68 @@ func TestRDSMetadataWorkerUrgentRequestSkipsCoalesceWindow(t *testing.T) {
 		Requests:       requests,
 		CoalesceWindow: 5 * time.Second,
 	}
-	done := make(chan struct{})
 	started := time.Now()
 
 	worker.refreshRequested(context.Background(), []RDSMetadataRefreshRequest{{
-		ClusterName: "pg-a",
-		Reason:      "blue-green-alias",
-		RequestedAt: started,
-		Done:        done,
+		ClusterName:      "pg-a",
+		Reason:           "blue-green-alias",
+		RefreshBlueGreen: true,
+		RequestedAt:      started,
+		Dispatch:         v1alpha1.RDSMetadataDispatchUrgent,
 	}})
 
 	if elapsed := time.Since(started); elapsed >= worker.CoalesceWindow {
 		t.Fatalf("urgent request should skip the coalesce window, took %s", elapsed)
-	}
-	select {
-	case <-done:
-	default:
-		t.Fatalf("urgent request done channel should be closed after the batch")
 	}
 	if !reflect.DeepEqual(refresher.clusters, []string{"pg-a"}) {
 		t.Fatalf("urgent request should refresh its cluster: %#v", refresher.clusters)
 	}
 }
 
-func TestRDSMetadataUrgentWaitUses1300TargetAndBudget(t *testing.T) {
-	if rdsMetadataUrgentWaitTarget != 1300*time.Millisecond {
-		t.Fatalf("urgent wait target = %s, want 1.3s", rdsMetadataUrgentWaitTarget)
-	}
-	if rdsMetadataUrgentWaitBudget != 1300*time.Millisecond {
-		t.Fatalf("urgent wait budget = %s, want 1.3s", rdsMetadataUrgentWaitBudget)
-	}
-	if rdsMetadataUrgentWaitTarget != rdsMetadataUrgentWaitBudget {
-		t.Fatalf("target and hard cap must match: target=%s budget=%s", rdsMetadataUrgentWaitTarget, rdsMetadataUrgentWaitBudget)
-	}
-}
-
-func TestRDSMetadataWorkerClosesDoneEvenWhenRefreshFails(t *testing.T) {
+func TestRDSMetadataWorkerRecordsFailedAsynchronousAttempt(t *testing.T) {
 	requests := make(chan RDSMetadataRefreshRequest, 1)
+	completions := observe.NewRDSMetadataCompletions()
 	worker := RDSMetadataWorker{
 		Refresher:      failingRefresher{},
 		Requests:       requests,
 		CoalesceWindow: time.Millisecond,
+		Completions:    completions,
 	}
-	done := make(chan struct{})
-
 	worker.refreshRequested(context.Background(), []RDSMetadataRefreshRequest{{
-		ClusterName: "pg-a",
-		Reason:      "blue-green-alias",
-		Done:        done,
+		ClusterName:      "pg-a",
+		Reason:           "blue-green-alias",
+		RequestID:        "attempt-1",
+		RefreshBlueGreen: true,
+		Dispatch:         v1alpha1.RDSMetadataDispatchUrgent,
 	}})
 
-	select {
-	case <-done:
-	default:
-		t.Fatalf("done must be closed even when the refresh attempt fails")
+	if result, ok := completions.Attempt("attempt-1"); !ok || result.Success || result.Status != "refresh-failed" {
+		t.Fatalf("failed worker attempt was not recorded: result=%+v ok=%v", result, ok)
 	}
 }
 
-func TestRDSMetadataWorkerReportsUrgentRefreshResult(t *testing.T) {
-	requests := make(chan RDSMetadataRefreshRequest, 1)
-	done := make(chan struct{})
-	result := make(chan RDSMetadataRefreshResult, 1)
+func TestRDSMetadataWorkerKeepsRequestResultsIndependentWithinBatch(t *testing.T) {
+	completions := observe.NewRDSMetadataCompletions()
 	worker := RDSMetadataWorker{
 		Refresher: &recordingRefresher{metadata: map[string]map[string]observe.InstanceMetadata{
 			"pg-a": {"pg-a-0": {InstanceName: "pg-a-0", ClusterArn: "arn:aws:rds:region:acct:cluster:pg-a"}},
-		}},
-		Requests: requests,
+		}, blueGreenErr: fmt.Errorf("blue/green lookup failed")},
+		BlueGreen:   observe.NewBlueGreenCache(),
+		Completions: completions,
+		Log:         logr.Discard(),
 	}
-	worker.refreshRequested(context.Background(), []RDSMetadataRefreshRequest{{
-		ClusterName: "pg-a",
-		Reason:      "blue-green-switch",
-		Done:        done,
-		Result:      result,
-	}})
-	select {
-	case got := <-result:
-		if got.Status != "refreshed" || !got.Success || got.ClusterName != "pg-a" {
-			t.Fatalf("unexpected successful refresh result: %+v", got)
-		}
-	default:
-		t.Fatalf("worker did not publish refresh result")
+	worker.refreshRequested(context.Background(), []RDSMetadataRefreshRequest{
+		{ClusterName: "pg-a", Reason: "reader-add", RequestID: "reader-attempt", Dispatch: v1alpha1.RDSMetadataDispatchUrgent},
+		{ClusterName: "pg-a", Reason: "blue-green-switch", RequestID: "blue-green-attempt", RefreshBlueGreen: true, Dispatch: v1alpha1.RDSMetadataDispatchUrgent},
+	})
+
+	reader, ok := completions.Attempt("reader-attempt")
+	if !ok || !reader.Success || reader.Status != "refreshed" {
+		t.Fatalf("reader attempt must keep the successful metadata result: result=%+v ok=%v", reader, ok)
 	}
-	select {
-	case <-done:
-	default:
-		t.Fatalf("worker must close Done after publishing result")
+	blueGreen, ok := completions.Attempt("blue-green-attempt")
+	if !ok || blueGreen.Success || blueGreen.Status != "blue-green-refresh-failed" {
+		t.Fatalf("blue/green attempt must report only its own failure: result=%+v ok=%v", blueGreen, ok)
 	}
 }
 

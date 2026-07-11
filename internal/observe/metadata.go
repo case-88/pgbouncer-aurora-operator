@@ -18,8 +18,14 @@ type BlueGreenState struct {
 	Deployment BlueGreenDeploymentMetadata
 	// GreenClusterName is the target cluster's identifier parsed from its ARN.
 	GreenClusterName string
-	// PairsByBlueInstance maps blue instance name -> green instance name,
-	// from SwitchoverDetails instance-level entries.
+	// SourceWriter and GreenWriter are the current role owners from fresh RDS
+	// cluster metadata. SwitchoverDetails pairs are static and do not follow a
+	// failover on either side, so writer decisions must use these fields.
+	SourceWriter string
+	GreenWriter  string
+	// PairsByBlueInstance maps the current source roles to current target roles.
+	// The worker starts from SwitchoverDetails, then normalizes writer-to-writer
+	// and reader-to-reader using fresh cluster metadata.
 	PairsByBlueInstance map[string]string
 	// GreenMembers is every green cluster member name (mapped or not), from
 	// describing the green cluster directly.

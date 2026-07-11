@@ -88,6 +88,24 @@ func TestInstanceDeploymentUsesDbiResourceIDAsDeploymentMetadataOnly(t *testing.
 	}
 }
 
+func TestInstanceDeploymentUsesReplacementTokenAsPodRolloutNonce(t *testing.T) {
+	owner := &v1alpha1.PgBouncerAurora{}
+	owner.Name = "sample"
+	deployment := InstanceDeployment(InstanceRenderInput{
+		Owner: owner,
+		Instance: domain.InstancePlan{
+			InstanceObservation: domain.InstanceObservation{Name: "db-1"},
+			ReplacementToken:    "missing-2026-07-11T01:00:00Z",
+			Replicas:            1,
+		},
+	})
+	want := "missing-2026-07-11T01:00:00Z"
+	if deployment.Annotations[AnnotationReplacementToken] != want ||
+		deployment.Spec.Template.Annotations[AnnotationReplacementToken] != want {
+		t.Fatalf("replacement token must reach the Pod template: deployment=%#v template=%#v", deployment.Annotations, deployment.Spec.Template.Annotations)
+	}
+}
+
 func TestRoleServiceSelector(t *testing.T) {
 	owner := &v1alpha1.PgBouncerAurora{}
 	owner.Name = "sample"
@@ -610,6 +628,27 @@ func TestAgentConfigurationHashIsRecordedSeparatelyFromPgBouncerConfig(t *testin
 	}
 	if _, found := deployment.Spec.Template.Annotations[AnnotationConfigHash]; found {
 		t.Fatalf("PgBouncer config hash must not trigger agent-managed rollout: %#v", deployment.Spec.Template.Annotations)
+	}
+}
+
+func TestAgentConfigurationHashIncludesSecretVolumeSources(t *testing.T) {
+	owner := &v1alpha1.PgBouncerAurora{}
+	owner.Name = "sample"
+	owner.Spec.Secrets.Manager = "manager-a"
+	owner.Spec.Secrets.User = "user-a"
+
+	base := AgentConfigurationHash(owner, "agent:image", WriterName(owner))
+	owner.Spec.Secrets.Manager = "manager-b"
+	managerChanged := AgentConfigurationHash(owner, "agent:image", WriterName(owner))
+	if managerChanged == base {
+		t.Fatal("manager Secret volume source must change the agent configuration hash")
+	}
+
+	owner.Spec.Secrets.Manager = "manager-a"
+	owner.Spec.Secrets.User = "user-b"
+	userChanged := AgentConfigurationHash(owner, "agent:image", WriterName(owner))
+	if userChanged == base {
+		t.Fatal("user Secret volume source must change the agent configuration hash")
 	}
 }
 

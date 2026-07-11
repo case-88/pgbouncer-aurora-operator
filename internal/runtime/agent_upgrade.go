@@ -3,31 +3,21 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
 	"github.com/robfig/cron/v3"
 	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
-)
-
-const (
-	agentUpgradePhaseNone             = "None"
-	agentUpgradePhaseRollout          = "Rollout"
-	agentUpgradePhasePending          = "Pending"
-	agentUpgradePhaseUpgrading        = "Upgrading"
-	agentUpgradePhaseWaitingForAgent  = "WaitingForConvergence"
-	agentUpgradePhaseWaitingForWindow = "WaitingForWindow"
-	agentUpgradePhaseWaitingForSafety = "WaitingForTopology"
-	agentUpgradePhaseComplete         = "Complete"
-	agentUpgradePhaseInvalidWindow    = "InvalidWindow"
 )
 
 type agentUpgradeProjection struct {
@@ -83,15 +73,19 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 	resource *v1alpha1.PgBouncerAurora,
 	plan control.Output,
 	fwCtx *writerContext,
+	compatibility control.AgentCompatibilityDecision,
+	observeUpgrade bool,
 	now metav1.Time,
 ) (agentUpgradeProjection, error) {
 	if !r.writerEnabled() || fwCtx == nil {
-		return agentUpgradeProjection{RetiredReaders: control.RetiredReaderPlan{
-			Statuses: resource.Status.RetiredReaderResources,
-		}}, nil
+		return agentUpgradeProjection{
+			Status: resource.Status.AgentUpgrade,
+			RetiredReaders: control.RetiredReaderPlan{
+				Statuses: resource.Status.RetiredReaderResources,
+			},
+		}, nil
 	}
 
-	window := evaluateAgentUpgradeWindow(resource.Spec.Agent.UpgradePolicy, resource.Spec.Agent.UpgradeWindow, now.Time)
 	deployments, err := observe.ManagedDeployments(ctx, r.Client, resource)
 	if err != nil {
 		return agentUpgradeProjection{}, err
@@ -103,6 +97,37 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 	}
 
 	targetImage := r.Writer.EffectiveAgentImage(resource)
+	writerName := render.WriterName(resource)
+	writerAcks := observe.ForInstance(fwCtx.acks, render.WriterInstanceName)
+	writerReady := plannedWriterHealthy(plan) &&
+		deploymentRolloutHealthy(byName[writerName]) &&
+		observe.Converged(writerAcks, fwCtx.published.Generation) &&
+		agentContractExactlyCompatible(writerAcks)
+	retiredReaders := control.RetiredReaderPlan{Statuses: resource.Status.RetiredReaderResources}
+	if !plan.Frozen && !compatibility.Freeze {
+		retiredReaders = control.DecideRetiredReaders(control.RetiredReaderInput{
+			ActiveReaderInstances:   plannedReaderInstances(plan),
+			RetainedReaderInstances: missingReaderInstances(resource.Status.MissingInstances),
+			WriterInstance:          plannedWriterInstance(plan),
+			Workloads:               observedReaderWorkloads(resource, deployments),
+			Previous:                resource.Status.RetiredReaderResources,
+			Retention:               domain.RemovedInstanceRetention(resource),
+			WriterReady:             writerReady,
+			Now:                     now,
+		})
+	}
+	if !observeUpgrade {
+		status := resource.Status.AgentUpgrade
+		status.RetainedDeployments = domain.CloneStrings(retiredReaders.RetainedDeployments)
+		status.ObsoleteDeployments = domain.CloneStrings(retiredReaders.ObsoleteDeployments)
+		return agentUpgradeProjection{
+			Status:         status,
+			RetiredReaders: retiredReaders,
+			RequeueAfter:   agentUpgradeStatusRequeueAfter(resource.Status.AgentUpgrade, now.Time),
+		}, nil
+	}
+
+	window := evaluateAgentUpgradeWindow(resource.Spec.Agent.UpgradePolicy, resource.Spec.Agent.UpgradeWindow, now.Time)
 	inProgressDeployment := activeAgentUpgradeDeployment(resource.Status.AgentUpgrade, targetImage)
 	states := make([]control.AgentDeploymentState, 0, len(plan.Instances)+1)
 	for _, instance := range activePlanInstances(plan.Instances) {
@@ -132,8 +157,6 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 		))
 	}
 
-	writerName := render.WriterName(resource)
-	writerAcks := observe.ForInstance(fwCtx.acks, render.WriterInstanceName)
 	writerFailureReason, err := observe.AgentImagePullFailure(ctx, r.Client, byName[writerName])
 	if err != nil {
 		return agentUpgradeProjection{}, err
@@ -150,20 +173,6 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 		writerFailureReason,
 	)
 	states = append(states, writerState)
-
-	retiredReaders := control.RetiredReaderPlan{Statuses: resource.Status.RetiredReaderResources}
-	if !plan.Frozen {
-		retiredReaders = control.DecideRetiredReaders(control.RetiredReaderInput{
-			ActiveReaderInstances:   plannedReaderInstances(plan),
-			RetainedReaderInstances: missingReaderInstances(resource.Status.MissingInstances),
-			WriterInstance:          plannedWriterInstance(plan),
-			Workloads:               observedReaderWorkloads(resource, deployments),
-			Previous:                resource.Status.RetiredReaderResources,
-			Retention:               domain.RemovedInstanceRetention(resource),
-			WriterReady:             agentDeploymentReady(writerState),
-			Now:                     now,
-		})
-	}
 	// An obsolete reader remains a live Deployment throughout retention. Keep it
 	// in Smart's reader-first sequence until it is due for deletion; otherwise a
 	// reader left behind by a writer promotion can never receive the agent update.
@@ -233,7 +242,7 @@ func activeAgentUpgradeDeployment(status v1alpha1.AgentUpgradeStatus, targetImag
 		return ""
 	}
 	switch status.Phase {
-	case agentUpgradePhaseUpgrading, agentUpgradePhaseWaitingForAgent, agentUpgradePhaseWaitingForSafety:
+	case v1alpha1.AgentUpgradePhaseUpgrading, v1alpha1.AgentUpgradePhaseWaitingForConvergence, v1alpha1.AgentUpgradePhaseWaitingForTopology:
 		return status.CurrentDeployment
 	default:
 		return ""
@@ -298,10 +307,6 @@ func observedReaderWorkloads(resource *v1alpha1.PgBouncerAurora, deployments *ap
 	return out
 }
 
-func agentDeploymentReady(state control.AgentDeploymentState) bool {
-	return state.Exists && state.Healthy && state.Converged && state.ContractCompatible
-}
-
 func observedAgentDeployment(
 	name string,
 	instanceName string,
@@ -323,7 +328,7 @@ func observedAgentDeployment(
 		DesiredConfigHash:  desiredConfigHash,
 		Healthy:            backendHealthy && deploymentRolloutHealthy(deployment),
 		Converged:          observe.Converged(acks, desiredGeneration),
-		ContractCompatible: observe.MinSupportedContractVersion(acks) >= contract.CurrentContractVersion,
+		ContractCompatible: agentContractExactlyCompatible(acks),
 		FailureReason:      failureReason,
 	}
 }
@@ -388,29 +393,29 @@ func agentUpgradeStatus(plan control.AgentUpgradePlan, targetImage string, windo
 		status.NextWindowTime = &next
 	}
 	if window.Err != nil {
-		status.Phase = agentUpgradePhaseInvalidWindow
+		status.Phase = v1alpha1.AgentUpgradePhaseInvalidWindow
 		status.Message = window.Err.Error()
 		return status
 	}
 	switch plan.Policy {
 	case v1alpha1.AgentUpgradeNone:
-		status.Phase = agentUpgradePhaseNone
+		status.Phase = v1alpha1.AgentUpgradePhaseNone
 	case v1alpha1.AgentUpgradeRollout:
-		status.Phase = agentUpgradePhaseRollout
+		status.Phase = v1alpha1.AgentUpgradePhaseRollout
 	case v1alpha1.AgentUpgradeSmart:
 		switch {
 		case plan.Complete:
-			status.Phase = agentUpgradePhaseComplete
+			status.Phase = v1alpha1.AgentUpgradePhaseComplete
 		case plan.WaitingForWindow:
-			status.Phase = agentUpgradePhaseWaitingForWindow
+			status.Phase = v1alpha1.AgentUpgradePhaseWaitingForWindow
 		case plan.Held:
-			status.Phase = agentUpgradePhaseWaitingForSafety
+			status.Phase = v1alpha1.AgentUpgradePhaseWaitingForTopology
 		case plan.SelectedDeployment != "":
-			status.Phase = agentUpgradePhaseUpgrading
+			status.Phase = v1alpha1.AgentUpgradePhaseUpgrading
 		case plan.InProgressDeployment != "":
-			status.Phase = agentUpgradePhaseWaitingForAgent
+			status.Phase = v1alpha1.AgentUpgradePhaseWaitingForConvergence
 		default:
-			status.Phase = agentUpgradePhasePending
+			status.Phase = v1alpha1.AgentUpgradePhasePending
 		}
 	}
 	return status
@@ -475,4 +480,34 @@ func soonerRequeueAfter(current, candidate time.Duration) time.Duration {
 		return current
 	}
 	return candidate
+}
+
+// persistAgentUpgradeIntent makes Smart selection durable before the selected
+// Deployment is mutated. If the operator stops after the workload write, the
+// next pass still knows which rollout must converge before another can start.
+func (r *PgBouncerAuroraReconciler) persistAgentUpgradeIntent(
+	ctx context.Context,
+	resource *v1alpha1.PgBouncerAurora,
+	intent v1alpha1.AgentUpgradeStatus,
+) error {
+	if r == nil || resource == nil || intent.Policy != v1alpha1.AgentUpgradeSmart ||
+		intent.Phase != v1alpha1.AgentUpgradePhaseUpgrading || intent.CurrentDeployment == "" {
+		return nil
+	}
+	key := types.NamespacedName{Namespace: resource.Namespace, Name: resource.Name}
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		fresh := &v1alpha1.PgBouncerAurora{}
+		if err := r.getFreshResource(ctx, key, fresh); err != nil {
+			return err
+		}
+		if reflect.DeepEqual(fresh.Status.AgentUpgrade, intent) {
+			return nil
+		}
+		fresh.Status.AgentUpgrade = intent
+		return r.Status().Update(ctx, fresh)
+	}); err != nil {
+		return err
+	}
+	resource.Status.AgentUpgrade = intent
+	return nil
 }

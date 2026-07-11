@@ -2,6 +2,8 @@ package runtime
 
 import (
 	"context"
+	"fmt"
+	"sort"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -116,7 +118,33 @@ func (r *PgBouncerAuroraReconciler) preserveExistingAgentConfiguration(ctx conte
 // control. Smart therefore changes one selected reader, Rollout changes every
 // obsolete reader, and None preserves the live configuration.
 func (r *PgBouncerAuroraReconciler) applyObsoleteReaderAgentUpgrades(ctx context.Context, resource *v1alpha1.PgBouncerAurora, upgrade control.AgentUpgradePlan) error {
-	for _, name := range upgrade.ObsoleteDeployments {
+	return r.applyPlannedAgentConfigurations(ctx, resource, upgrade, upgrade.ObsoleteDeployments)
+}
+
+// applyAgentUpgradeOnly is the sole write path allowed during an agent
+// compatibility freeze. It patches existing Deployment agent configuration
+// only; it never creates topology resources or changes routing labels.
+func (r *PgBouncerAuroraReconciler) applyAgentUpgradeOnly(ctx context.Context, resource *v1alpha1.PgBouncerAurora, upgrade control.AgentUpgradePlan) error {
+	names := make([]string, 0, len(upgrade.ApplyConfig))
+	for name, applyConfig := range upgrade.ApplyConfig {
+		if applyConfig {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return r.applyPlannedAgentConfigurations(ctx, resource, upgrade, names)
+}
+
+func (r *PgBouncerAuroraReconciler) applyPlannedAgentConfigurations(
+	ctx context.Context,
+	resource *v1alpha1.PgBouncerAurora,
+	upgrade control.AgentUpgradePlan,
+	names []string,
+) error {
+	if len(names) > 0 && r.Writer == nil {
+		return fmt.Errorf("writer applier is required for agent configuration updates")
+	}
+	for _, name := range names {
 		if name == upgrade.CleanupDeployment {
 			continue
 		}
@@ -128,20 +156,7 @@ func (r *PgBouncerAuroraReconciler) applyObsoleteReaderAgentUpgrades(ctx context
 		if !imagePlanned || !configPlanned {
 			continue
 		}
-		deployment := &appsv1.Deployment{}
-		if err := r.Get(ctx, client.ObjectKey{Namespace: resource.Namespace, Name: name}, deployment); err != nil {
-			if apierrors.IsNotFound(err) {
-				continue
-			}
-			return err
-		}
-		desired := deployment.DeepCopy()
-		render.ApplyAgentConfiguration(desired, resource, image, name, configHash)
-		if podTemplateSemanticallyEqual(deployment.Spec.Template, desired.Spec.Template) &&
-			deployment.Annotations[render.AnnotationAgentConfigHash] == desired.Annotations[render.AnnotationAgentConfigHash] {
-			continue
-		}
-		if err := apply.Object(ctx, r.Client, desired); err != nil {
+		if _, err := r.Writer.ApplyAgentConfiguration(ctx, resource, name, image, configHash); err != nil {
 			return err
 		}
 	}

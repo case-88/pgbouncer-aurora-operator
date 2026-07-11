@@ -142,12 +142,21 @@ func assembleBaseMembership(input Input) Output {
 	enabledDiscoveredReaderCount := 0
 	for _, observed := range input.Discovered {
 		previousStatus, hadPrevious := previous[observed.Name]
+		replacementToken := ""
+		if observed.Role == domain.RoleReader {
+			replacementToken = readerReplacementToken(input, observed.Name, previousStatus)
+		}
 		if physicalIdentityChanged(observed.DbiResourceId, previousStatus.DbiResourceId) {
+			previousStatus = v1alpha1.InstanceStatus{}
+			hadPrevious = false
+		}
+		if replacementToken != "" && replacementToken != previousStatus.ReplacementToken {
 			previousStatus = v1alpha1.InstanceStatus{}
 			hadPrevious = false
 		}
 		plan := domain.InstancePlan{
 			InstanceObservation: observed,
+			ReplacementToken:    replacementToken,
 			Healthy:             false,
 			Reason:              "monitor unknown",
 			Replicas:            domain.DesiredReplicas(input.Resource.Spec.PgBouncer, observed.Name),
@@ -196,12 +205,6 @@ func assembleBaseMembership(input Input) Output {
 			// recoveryThreshold ticks once the pod became Ready again.
 			plan = observe.ApplyMonitorThresholds(input.Resource, plan, previousStatus, hadPrevious)
 			plan = observe.ApplyPodReadinessGate(plan)
-		}
-		if readerPhysicalIdentityPending(input, observed, input.Now) {
-			plan.Healthy = false
-			plan.RawHealthy = false
-			plan.Reason = "pending fresh RDS metadata"
-			out.Reasons = append(out.Reasons, "reader traffic waiting for fresh RDS metadata")
 		}
 		out.Instances = append(out.Instances, plan)
 		if readerTrafficSuppressed(input, observed) {

@@ -77,10 +77,10 @@ func TestFailoverWindowUsesHardRefreshInterval(t *testing.T) {
 	resource.Status.FailoverWindow = v1alpha1.FailoverWindowStatus{OldWriter: "db-old", NewWriter: "db-1", StartedAt: &last, ExpiresAt: &expires}
 
 	if !observe.DiscoveryDue(resource, now) {
-		t.Fatalf("discovery should use failover hard refresh interval")
+		t.Fatalf("discovery should use the failover fast-mode interval")
 	}
 	if !observe.MonitorDue(resource, now) {
-		t.Fatalf("monitor should use failover hard refresh interval")
+		t.Fatalf("monitor should use the failover fast-mode interval")
 	}
 
 	expired := metav1.NewTime(now.Add(-time.Second))

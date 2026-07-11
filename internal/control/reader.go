@@ -1,6 +1,6 @@
 // reader.go decides a reader's traffic across its lifecycle:
-//   - admission: a rediscovered reader name may be a physically different
-//     instance (DbiResourceId), so traffic waits for fresh RDS metadata;
+//   - admission: monitor health and all-Pod readiness decide traffic;
+//     RDS metadata identity reconciliation is independent;
 //   - removal: the missing-instance debounce, the fresh RDS "deleting" fast path
 //     to traffic=none, and the lifecycle classification (preserved -> detached ->
 //     deletion due) the apply layer executes.
@@ -9,7 +9,6 @@ package control
 import (
 	"sort"
 	"strings"
-	"time"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
@@ -65,9 +64,15 @@ func MissingInstancesFor(resource *v1alpha1.PgBouncerAurora, discovery domain.Di
 	existing := map[string]v1alpha1.MissingInstanceStatus{}
 	candidates := map[string]bool{}
 	previous := map[string]v1alpha1.InstanceTopologyStatus{}
+	previousActive := map[string]v1alpha1.InstanceStatus{}
 	for _, topology := range resource.Status.LastKnownTopology.Instances {
 		if topology.InstanceName != "" {
 			previous[topology.InstanceName] = topology
+		}
+	}
+	for _, status := range resource.Status.Instances {
+		if status.InstanceName != "" {
+			previousActive[status.InstanceName] = status
 		}
 	}
 	for _, missing := range resource.Status.MissingInstances {
@@ -104,6 +109,9 @@ func MissingInstancesFor(resource *v1alpha1.PgBouncerAurora, discovery domain.Di
 			item = mergeMissingInstanceTopology(item, topology)
 		} else if topology, ok := previous[name]; ok {
 			item = mergeMissingInstanceTopology(item, topology)
+		}
+		if item.ReplacementToken == "" {
+			item.ReplacementToken = previousActive[name].ReplacementToken
 		}
 		item.MissingCount++
 		// Fresh RDS metadata explicitly reporting the reader as "deleting" is a hard
@@ -276,40 +284,6 @@ func discoveredTopologyStatus(instances []domain.InstanceObservation) map[string
 	return out
 }
 
-// ── ADMISSION ────────────────────────────────────────────────────────────────
-
-const rdsMetadataDecisionWait = 10 * time.Second
-
-// readerPhysicalIdentityPending holds a rediscovered reader's traffic while its
-// physical identity is uncertain: the same name reappeared but might be a
-// different instance (DbiResourceId), so traffic waits for fresh RDS metadata to
-// confirm it before trusting the reader again.
-func readerPhysicalIdentityPending(input Input, observed domain.InstanceObservation, now metav1.Time) bool {
-	if observed.Name == "" || observed.Role != domain.RoleReader {
-		return false
-	}
-	missing, ok := missingInstance(input.MissingInstances, observed.Name)
-	if !ok {
-		return false
-	}
-	previousDbi := strings.TrimSpace(missing.DbiResourceId)
-	if previousDbi == "" {
-		return false
-	}
-	if rdsMetadataDecisionWaitExpired(missing, now) {
-		return false
-	}
-	currentDbi := strings.TrimSpace(observed.DbiResourceId)
-	return !input.RDSMetadataFresh || currentDbi == "" || currentDbi == previousDbi
-}
-
-func rdsMetadataDecisionWaitExpired(missing v1alpha1.MissingInstanceStatus, now metav1.Time) bool {
-	if missing.FirstMissingTime == nil || now.Time.IsZero() {
-		return false
-	}
-	return !now.Time.Before(missing.FirstMissingTime.Add(rdsMetadataDecisionWait))
-}
-
 func missingInstance(items []v1alpha1.MissingInstanceStatus, instanceName string) (v1alpha1.MissingInstanceStatus, bool) {
 	for _, item := range items {
 		if item.InstanceName == instanceName {
@@ -317,4 +291,20 @@ func missingInstance(items []v1alpha1.MissingInstanceStatus, instanceName string
 		}
 	}
 	return v1alpha1.MissingInstanceStatus{}, false
+}
+
+func readerReplacementToken(input Input, instanceName string, previous v1alpha1.InstanceStatus) string {
+	token := strings.TrimSpace(previous.ReplacementToken)
+	if missing, ok := missingInstance(input.MissingInstances, instanceName); ok && strings.TrimSpace(missing.ReplacementToken) != "" {
+		token = strings.TrimSpace(missing.ReplacementToken)
+	}
+	gate, ok := RDSMetadataGateStatusFor(input.Resource, v1alpha1.RDSMetadataGateReaderReappearance, instanceName)
+	if !ok || gate.IdentityResult != v1alpha1.RDSMetadataIdentityReplacement ||
+		(gate.Phase != v1alpha1.RDSMetadataGateSatisfied && gate.Phase != v1alpha1.RDSMetadataGateExhausted) {
+		return token
+	}
+	if trigger := strings.TrimSpace(gate.TriggerId); trigger != "" {
+		return trigger
+	}
+	return token
 }

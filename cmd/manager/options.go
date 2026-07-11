@@ -17,73 +17,76 @@ import (
 
 // Option defaults and clamps for the operator process.
 const (
-	defaultMaxConcurrentReconciles = 64
-	defaultAWSAPIQPS               = 1
-	defaultAWSAPIBurst             = 1
-	defaultWorkersPerCR            = 10
-	defaultRDSMetadataRefresh      = time.Minute
-	defaultKubernetesAPITimeout    = 10 * time.Second
-	defaultLeaderElectionID        = "pgbouncer-aurora-operator.pgbouncer-aurora.io"
-	minRDSMetadataCacheTTL         = 5 * time.Minute
-	minRDSMetadataRefresh          = 10 * time.Second
+	defaultMaxConcurrentReconciles  = 64
+	defaultAWSAPIQPS                = 1
+	defaultAWSAPIBurst              = 1
+	defaultWorkersPerCR             = 10
+	defaultRDSMetadataRefresh       = time.Minute
+	defaultBlueGreenMetadataRefresh = 5 * time.Minute
+	defaultKubernetesAPITimeout     = 10 * time.Second
+	defaultLeaderElectionID         = "pgbouncer-aurora-operator.pgbouncer-aurora.io"
+	minRDSMetadataCacheTTL          = 5 * time.Minute
+	minRDSMetadataRefresh           = 10 * time.Second
 )
 
 // rawOptions holds flag values exactly as given on the command line, before
 // environment fallbacks and clamping are applied.
 type rawOptions struct {
-	metricsAddr                string
-	probeAddr                  string
-	enableLeaderElection       bool
-	leaderElectionID           string
-	operatorID                 string
-	awsRegion                  string
-	watchNamespace             string
-	watchNames                 watchNameListFlag
-	maxConcurrentReconciles    int
-	rdsMetadataRefreshInterval time.Duration
-	resyncPeriod               time.Duration
-	reconcileMinInterval       time.Duration
-	awsAPIQPS                  float64
-	awsAPIBurst                int
-	schedulerTick              time.Duration
-	workersPerCR               int
-	statusRefreshMinInterval   time.Duration
-	statusRecentWindow         time.Duration
-	kubernetesAPITimeout       time.Duration
-	operatorClaimTTL           time.Duration
-	operatorClaimRenewInterval time.Duration
-	agentImage                 string
-	logFormat                  string
-	zapDevel                   bool
+	metricsAddr                      string
+	probeAddr                        string
+	enableLeaderElection             bool
+	leaderElectionID                 string
+	operatorID                       string
+	awsRegion                        string
+	watchNamespace                   string
+	watchNames                       watchNameListFlag
+	maxConcurrentReconciles          int
+	rdsMetadataRefreshInterval       time.Duration
+	blueGreenMetadataRefreshInterval time.Duration
+	resyncPeriod                     time.Duration
+	reconcileMinInterval             time.Duration
+	awsAPIQPS                        float64
+	awsAPIBurst                      int
+	schedulerTick                    time.Duration
+	workersPerCR                     int
+	statusRefreshMinInterval         time.Duration
+	statusRecentWindow               time.Duration
+	kubernetesAPITimeout             time.Duration
+	operatorClaimTTL                 time.Duration
+	operatorClaimRenewInterval       time.Duration
+	agentImage                       string
+	logFormat                        string
+	zapDevel                         bool
 }
 
 // options is the fully resolved runtime configuration: flags first, then
 // environment variables, then defaults, with clamps applied.
 type options struct {
-	metricsAddr                string
-	probeAddr                  string
-	enableLeaderElection       bool
-	leaderElectionIDFlag       string
-	operatorIDFlag             string
-	awsRegion                  string
-	watchNamespace             string
-	watchTarget                string
-	maxConcurrentReconciles    int
-	rdsMetadataRefreshInterval time.Duration
-	resyncPeriod               time.Duration
-	reconcileMinInterval       time.Duration
-	awsAPIQPS                  float64
-	awsAPIBurst                int
-	schedulerTick              time.Duration
-	workersPerCR               int
-	statusRefreshMinInterval   time.Duration
-	statusRecentWindow         time.Duration
-	kubernetesAPITimeout       time.Duration
-	operatorClaimTTL           time.Duration
-	operatorClaimRenewInterval time.Duration
-	agentImage                 string
-	logFormat                  string
-	zapDevel                   bool
+	metricsAddr                      string
+	probeAddr                        string
+	enableLeaderElection             bool
+	leaderElectionIDFlag             string
+	operatorIDFlag                   string
+	awsRegion                        string
+	watchNamespace                   string
+	watchTarget                      string
+	maxConcurrentReconciles          int
+	rdsMetadataRefreshInterval       time.Duration
+	blueGreenMetadataRefreshInterval time.Duration
+	resyncPeriod                     time.Duration
+	reconcileMinInterval             time.Duration
+	awsAPIQPS                        float64
+	awsAPIBurst                      int
+	schedulerTick                    time.Duration
+	workersPerCR                     int
+	statusRefreshMinInterval         time.Duration
+	statusRecentWindow               time.Duration
+	kubernetesAPITimeout             time.Duration
+	operatorClaimTTL                 time.Duration
+	operatorClaimRenewInterval       time.Duration
+	agentImage                       string
+	logFormat                        string
+	zapDevel                         bool
 }
 
 // parseFlags declares and parses the operator's command line.
@@ -99,6 +102,7 @@ func parseFlags() rawOptions {
 	flag.Var(&raw.watchNames, "watch-names", "Comma-separated PgBouncerAurora resource names to watch. Can be repeated. Defaults to WATCH_NAMES. Empty or * watches all resources in the namespace.")
 	flag.IntVar(&raw.maxConcurrentReconciles, "max-concurrent-reconciles", defaultMaxConcurrentReconciles, "Advanced: maximum number of concurrent PgBouncerAurora reconciles.")
 	flag.DurationVar(&raw.rdsMetadataRefreshInterval, "rds-metadata-refresh-interval", 0, "Shared RDS metadata refresh interval. Defaults to RDS_METADATA_REFRESH_INTERVAL or 1m; values below 10s are clamped.")
+	flag.DurationVar(&raw.blueGreenMetadataRefreshInterval, "blue-green-metadata-refresh-interval", 0, "Independent Blue/Green deployment metadata refresh interval. Defaults to BLUE_GREEN_METADATA_REFRESH_INTERVAL or 5m; values below 10s are clamped.")
 	flag.DurationVar(&raw.resyncPeriod, "resync-period", 0, "Controller cache resync period. Defaults to RESYNC_PERIOD or 60s.")
 	flag.DurationVar(&raw.reconcileMinInterval, "reconcile-min-interval", 0, "Minimum interval between heavy reconciles for the same PgBouncerAurora CR. Defaults to RECONCILE_MIN_INTERVAL or 1s.")
 	flag.Float64Var(&raw.awsAPIQPS, "aws-api-qps", 0, "Defensive AWS API rate limit QPS. Defaults to AWS_API_QPS or 1.")
@@ -144,6 +148,9 @@ func resolveOptions(raw rawOptions) (options, error) {
 	}
 	if opts.rdsMetadataRefreshInterval, err = effectiveRDSMetadataRefreshInterval(raw.rdsMetadataRefreshInterval); err != nil {
 		return options{}, fmt.Errorf("invalid RDS metadata refresh interval: %w", err)
+	}
+	if opts.blueGreenMetadataRefreshInterval, err = effectiveBlueGreenMetadataRefreshInterval(raw.blueGreenMetadataRefreshInterval); err != nil {
+		return options{}, fmt.Errorf("invalid Blue/Green metadata refresh interval: %w", err)
 	}
 	if opts.reconcileMinInterval, err = effectiveDuration(raw.reconcileMinInterval, "RECONCILE_MIN_INTERVAL", time.Second); err != nil {
 		return options{}, fmt.Errorf("invalid reconcile minimum interval: %w", err)
@@ -327,6 +334,17 @@ func effectiveStatusRefreshMinInterval(flagValue time.Duration) (time.Duration, 
 
 func effectiveRDSMetadataRefreshInterval(flagValue time.Duration) (time.Duration, error) {
 	value, err := effectiveDuration(flagValue, "RDS_METADATA_REFRESH_INTERVAL", defaultRDSMetadataRefresh)
+	if err != nil {
+		return 0, err
+	}
+	if value < minRDSMetadataRefresh {
+		return minRDSMetadataRefresh, nil
+	}
+	return value, nil
+}
+
+func effectiveBlueGreenMetadataRefreshInterval(flagValue time.Duration) (time.Duration, error) {
+	value, err := effectiveDuration(flagValue, "BLUE_GREEN_METADATA_REFRESH_INTERVAL", defaultBlueGreenMetadataRefresh)
 	if err != nil {
 		return 0, err
 	}

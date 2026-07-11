@@ -657,6 +657,7 @@ type instanceApplyShape struct {
 	Role             v1alpha1.Role `json:"role,omitempty"`
 	AvailabilityZone string        `json:"availabilityZone,omitempty"`
 	DbiResourceId    string        `json:"dbiResourceId,omitempty"`
+	ReplacementToken string        `json:"replacementToken,omitempty"`
 	Disabled         bool          `json:"disabled,omitempty"`
 	Replicas         int32         `json:"replicas,omitempty"`
 }
@@ -671,6 +672,7 @@ func instanceApplyShapeFromPlan(instances []domain.InstancePlan) []instanceApply
 			Role:             instance.Role,
 			AvailabilityZone: instance.AvailabilityZone,
 			DbiResourceId:    instance.DbiResourceId,
+			ReplacementToken: instance.ReplacementToken,
 			Disabled:         instance.Disabled,
 			Replicas:         instance.Replicas,
 		})
@@ -689,6 +691,7 @@ func instanceApplyShapeFromStatus(instances []v1alpha1.InstanceStatus) []instanc
 			Role:             instance.Role,
 			AvailabilityZone: instance.AvailabilityZone,
 			DbiResourceId:    instance.DbiResourceId,
+			ReplacementToken: instance.ReplacementToken,
 			Disabled:         instance.Disabled,
 			Replicas:         instance.DesiredReplicas,
 		})

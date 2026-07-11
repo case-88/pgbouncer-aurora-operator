@@ -184,8 +184,10 @@ func (r *PgBouncerAuroraReconciler) finishWriter(ctx context.Context, resource *
 			})
 		}
 	}
-	if actions.RequestMetadataRefresh {
-		r.requestBlueGreenHardRefresh(resource, "transition:"+actions.WindowLog, log)
+	if resource.Status.BlueGreenWindow.Suspected {
+		r.advanceBlueGreenSource1Gate(resource, now, log)
+	} else if actions.RequestMetadataRefresh {
+		r.requestBlueGreenRefresh(resource, "transition:"+actions.WindowLog, log)
 	}
 	writerImage := agentUpgrade.ImageFor(render.WriterName(resource), r.Writer.EffectiveAgentImage(resource))
 	writerConfigHash := agentUpgrade.ConfigHashFor(
@@ -253,20 +255,21 @@ func (r *PgBouncerAuroraReconciler) ensureReaderDesiredConfig(ctx context.Contex
 }
 
 // switchoverInProgressNearExpiry reads whether the switch is still running.
-// Source 0 (the function) is authoritative when available; otherwise it pulls a
-// fresh describe (source 1's control-plane path) and reads the cache status.
-// COMPLETED/FAILED, or a status showing nothing in flight, returns false so the
-// window is allowed to close.
+// Source 0 (the function) is authoritative when available. Otherwise it
+// enqueues one urgent describe and reads the current cache without waiting;
+// missing evidence does not extend the window. COMPLETED/FAILED, or a status
+// showing nothing in flight, also lets the window close.
 func (r *PgBouncerAuroraReconciler) switchoverInProgressNearExpiry(resource *v1alpha1.PgBouncerAurora, obs observation, log logr.Logger) bool {
 	if obs.switchover.Capable && obs.switchover.OK {
 		return obs.switchover.InProgress && !obs.switchover.Completed && !obs.switchover.Failed
 	}
-	// Source 0 unavailable: pull a fresh describe (bounded wait) before deciding.
+	// Source 0 unavailable: request fresh evidence asynchronously. This pass may
+	// use only an already-usable cache entry; the completion event drives another.
 	phase := "near-expiry-confirmed"
 	if resource.Status.BlueGreenWindow.Suspected {
 		phase = "near-expiry-suspected"
 	}
-	r.requestBlueGreenHardRefresh(resource, phase, log)
+	r.requestBlueGreenRefresh(resource, phase, log)
 	if r.BlueGreenCache == nil {
 		return false
 	}

@@ -253,19 +253,26 @@ func setNamedContainer(containers *[]corev1.Container, desired corev1.Container)
 	*containers = append(*containers, desired)
 }
 
-// AgentConfigurationHash fingerprints the full init and sidecar container
-// configuration rendered for one Deployment. It intentionally excludes the
-// desired ConfigMap contents and generation: those are applied in place by the
-// agent and must never trigger a Deployment rollout.
+// AgentConfigurationHash fingerprints the init/sidecar containers and every
+// volume source they own. It intentionally excludes desired ConfigMap contents
+// and generation: those are applied in place and must never roll the Pod.
 func AgentConfigurationHash(owner *v1alpha1.PgBouncerAurora, agentImage, desiredConfigMap string) string {
-	payload, err := json.Marshal([]corev1.Container{
-		agentContainer(owner, agentImage, desiredConfigMap, true),
-		agentContainer(owner, agentImage, desiredConfigMap, false),
+	payload, err := json.Marshal(struct {
+		ContractVersion int                `json:"contractVersion"`
+		Containers      []corev1.Container `json:"containers"`
+		Volumes         []corev1.Volume    `json:"volumes"`
+	}{
+		ContractVersion: contract.CurrentContractVersion,
+		Containers: []corev1.Container{
+			agentContainer(owner, agentImage, desiredConfigMap, true),
+			agentContainer(owner, agentImage, desiredConfigMap, false),
+		},
+		Volumes: writerVolumes(owner, nil),
 	})
 	if err != nil {
 		// corev1.Container is JSON-serializable. Keep a deterministic, minimal
 		// fallback if a future Kubernetes field becomes unsupported.
-		return hashString(agentImage + "\x00" + desiredConfigMap)
+		return hashString(fmt.Sprintf("%d\x00%s\x00%s", contract.CurrentContractVersion, agentImage, desiredConfigMap))
 	}
 	return hashString(string(payload))
 }

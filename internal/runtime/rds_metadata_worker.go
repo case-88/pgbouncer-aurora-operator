@@ -14,6 +14,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
@@ -28,18 +29,19 @@ type RDSBlueGreenDeploymentRefresher interface {
 }
 
 type RDSMetadataWorker struct {
-	Client         client.Client
-	Refresher      RDSMetadataRefresher
-	Requests       <-chan RDSMetadataRefreshRequest
-	Events         chan<- event.GenericEvent
-	Namespace      string
-	WatchName      string
-	Interval       time.Duration
-	CoalesceWindow time.Duration
-	ClusterTimeout time.Duration
-	Log            logr.Logger
-	Ownership      *OwnershipManager
-	Completions    *observe.RDSMetadataCompletions
+	Client            client.Client
+	Refresher         RDSMetadataRefresher
+	Requests          <-chan RDSMetadataRefreshRequest
+	Events            chan<- event.GenericEvent
+	Namespace         string
+	WatchName         string
+	Interval          time.Duration
+	BlueGreenInterval time.Duration
+	CoalesceWindow    time.Duration
+	ClusterTimeout    time.Duration
+	Log               logr.Logger
+	Ownership         *OwnershipManager
+	Completions       *observe.RDSMetadataCompletions
 
 	// BlueGreen shares the blue/green deployment state (mapping table, green
 	// members) with the reconcile loop. Written here, read by the planner
@@ -56,71 +58,60 @@ type RDSMetadataWorker struct {
 	// lastBlueGreenObserved remembers, per cluster, the signature of the last
 	// logged blue/green observation so the periodic refresh only logs when the
 	// observation actually changes instead of every interval.
-	lastBlueGreenObserved map[string]string
+	lastBlueGreenObserved map[string]blueGreenLogSnapshot
 }
 
 const defaultRDSMetadataClusterTimeout = 10 * time.Second
 const defaultRDSMetadataCoalesceWindow = time.Second
-
-// rdsMetadataUrgentWaitTarget is the maximum acceptable end-to-end goal for a
-// hard refresh. It is measured from request creation in the completion log.
-const rdsMetadataUrgentWaitTarget = 1300 * time.Millisecond
-
-// rdsMetadataUrgentWaitBudget is the hard upper bound for an urgent requester.
-// Client-visible failover errors continue during the wait, so this cap is kept
-// equal to the 1300ms target rather than spending extra time for tail stability.
-const rdsMetadataUrgentWaitBudget = 1300 * time.Millisecond
+const defaultBlueGreenMetadataRefreshInterval = 5 * time.Minute
 
 // rdsMetadataRefreshReason* explain why the operator pulled the periodic RDS
 // metadata refresh forward. They are logged verbatim as "reason", so keep the
 // string values stable for operators and log pipelines.
+type metadataRefreshReason string
+
 const (
 	// rdsMetadataRefreshReasonBlueGreenAlias: SQL discovery saw an Aurora
 	// Blue/Green-style green alias name and wants fresh RDS metadata now.
-	rdsMetadataRefreshReasonBlueGreenAlias = "blue-green-alias"
+	rdsMetadataRefreshReasonBlueGreenAlias metadataRefreshReason = "blue-green-alias"
 	// rdsMetadataRefreshReasonBlueGreenSwitch: the blue/green switch detector
 	// confirmed (or strongly suspects) an in-flight switchover; fresh metadata
 	// is wanted urgently for identity mapping and confirmation.
-	rdsMetadataRefreshReasonBlueGreenSwitch = "blue-green-switch"
+	rdsMetadataRefreshReasonBlueGreenSwitch metadataRefreshReason = "blue-green-switch"
 	// rdsMetadataRefreshReasonWriterChange: discovery saw a Writer identity
 	// change and wants fresh RDS metadata to catch up with the transition.
-	rdsMetadataRefreshReasonWriterChange = "writer-change"
+	rdsMetadataRefreshReasonWriterChange metadataRefreshReason = "writer-change"
 	// rdsMetadataRefreshReasonReaderAdd: discovery saw a new Reader topology
 	// member and wants fresh RDS metadata before the normal interval.
-	rdsMetadataRefreshReasonReaderAdd = "reader-add"
+	rdsMetadataRefreshReasonReaderAdd metadataRefreshReason = "reader-add"
 	// rdsMetadataRefreshReasonReaderDelete: discovery saw a Reader disappear or
 	// change role and wants fresh RDS metadata to confirm whether the instance
 	// is being deleted.
-	rdsMetadataRefreshReasonReaderDelete = "reader-delete"
+	rdsMetadataRefreshReasonReaderDelete metadataRefreshReason = "reader-delete"
 )
 
+type metadataRefreshIntent struct {
+	reasons []metadataRefreshReason
+}
+
 type RDSMetadataRefreshRequest struct {
-	ClusterName string
-	CRName      string
-	Reason      string
+	ClusterName      string
+	CRName           string
+	Reason           string
+	RequestID        string
+	RefreshBlueGreen bool
+	// Dispatch is decided by control. Urgent skips the coalesce window but
+	// never makes reconcile wait.
+	Dispatch v1alpha1.RDSMetadataDispatch
 	// RequestedAt stamps when the requester fired the request; the worker logs
 	// it (with the resulting queue wait) on completion.
 	RequestedAt time.Time
-	// Done, when set, marks the request urgent: the worker skips the coalesce
-	// window and closes the channel once the refresh attempt for this batch
-	// finished (regardless of success). Requesters wait on it with a bounded
-	// budget; nobody blocks the worker.
-	Done chan struct{}
-	// Result receives the worker's outcome before Done is closed. It is buffered
-	// so reporting never blocks the single refresh worker.
-	Result chan RDSMetadataRefreshResult
 }
 
-// RDSMetadataRefreshResult is the outcome a bounded-wait requester logs after
-// the worker signals completion. Success includes the blue/green deployment
-// refresh when the request asked for one.
-type RDSMetadataRefreshResult struct {
-	ClusterName   string
-	Status        string
-	Success       bool
-	CacheUpdated  bool
-	EventEnqueued bool
-	Error         string
+type rdsMetadataRefreshOutcome struct {
+	Status  string
+	Success bool
+	Error   string
 }
 
 func requestRDSMetadataRefresh(requests chan<- RDSMetadataRefreshRequest, resource *v1alpha1.PgBouncerAurora, discovery domain.DiscoveryResult, previous []v1alpha1.InstanceTopologyStatus, cache *observe.BlueGreenCache, log logr.Logger) {
@@ -131,43 +122,39 @@ func requestRDSMetadataRefresh(requests chan<- RDSMetadataRefreshRequest, resour
 	if clusterName == "" {
 		return
 	}
-	reason := rdsMetadataRefreshReason(discovery.Instances, previous, discovery.BlueGreenAliasDetected)
-	if reason == "" {
+	intent := rdsMetadataRefreshIntent(discovery.Instances, previous, discovery.BlueGreenAliasDetected)
+	if readerAddRefreshCoveredByGates(resource, discovery.Instances, previous) {
+		intent = intent.without(rdsMetadataRefreshReasonReaderAdd)
+	}
+	if intent.empty() {
 		return
 	}
-	request := RDSMetadataRefreshRequest{ClusterName: clusterName, CRName: resource.Name, Reason: reason, RequestedAt: time.Now()}
-	// Blue/green decisions want their metadata confirmation inside this pass if
-	// it is cheap: mark the request urgent and wait a short, bounded budget.
-	// Other reasons stay fire-and-forget; the completion event plus the
-	// metadata-aware discovery gate deliver the result on the next pass.
-	urgent := strings.Contains(reason, rdsMetadataRefreshReasonBlueGreenAlias) ||
-		strings.Contains(reason, rdsMetadataRefreshReasonBlueGreenSwitch)
-	if urgent {
-		request.Done = make(chan struct{})
-		request.Result = make(chan RDSMetadataRefreshResult, 1)
+	reason := intent.String()
+	dispatch := intent.dispatch(resource)
+	request := RDSMetadataRefreshRequest{
+		ClusterName:      clusterName,
+		CRName:           resource.Name,
+		Reason:           reason,
+		RefreshBlueGreen: intent.refreshBlueGreen(),
+		RequestedAt:      time.Now(),
+		Dispatch:         dispatch,
 	}
-	waitStarted := time.Now()
 	select {
 	case requests <- request:
 		logging.Debug(log.WithValues("cluster", clusterName), logging.Event{
 			Summary: "rds metadata refresh requested",
 			Detail:  "enqueued an RDS metadata refresh after discovery detected a topology change",
-			Attrs:   []any{"reason", reason, "urgent", urgent},
+			Attrs:   []any{"reason", reason, "dispatch", dispatch},
 		})
 	default:
-		if urgent {
+		if dispatch == v1alpha1.RDSMetadataDispatchUrgent {
 			if cache != nil {
 				cache.MarkRefreshFailed(clusterName)
 			}
 			logging.Info(log.WithValues("cluster", clusterName), logging.Event{
 				Summary: "rds metadata urgent refresh result",
-				Detail:  "worker queue was full, so the urgent refresh request could not be enqueued and is reported as failed",
-				Attrs: []any{
-					"waited", logging.FormatSeconds(time.Since(waitStarted)),
-					"endToEnd", logging.FormatSeconds(refreshEndToEnd(waitStarted, request.RequestedAt)),
-					"targetExceeded", true, "status", "queue-full", "success", false,
-					"cacheUpdated", false, "eventEnqueued", false,
-				},
+				Detail:  "worker queue was full, so the asynchronous urgent refresh request was not accepted",
+				Attrs:   []any{"status", "queue-full", "success", false},
 			})
 		} else {
 			logging.Debug(log.WithValues("cluster", clusterName), logging.Event{
@@ -178,18 +165,107 @@ func requestRDSMetadataRefresh(requests chan<- RDSMetadataRefreshRequest, resour
 		}
 		return
 	}
-	if !urgent {
-		return
+}
+
+func readerAddRefreshCoveredByGates(resource *v1alpha1.PgBouncerAurora, current []domain.InstanceObservation, previous []v1alpha1.InstanceTopologyStatus) bool {
+	if resource == nil {
+		return false
 	}
-	awaitUrgentRefreshResult(request, waitStarted, cache, log, "rds metadata urgent refresh result")
+	previousReaders := make(map[string]bool, len(previous))
+	for _, status := range previous {
+		if status.Role == v1alpha1.RoleReader {
+			previousReaders[strings.TrimSpace(status.InstanceName)] = true
+		}
+	}
+	addedReaders := make([]string, 0)
+	for _, instance := range current {
+		name := strings.TrimSpace(instance.Name)
+		if instance.Role == domain.RoleReader && name != "" && !previousReaders[name] {
+			addedReaders = append(addedReaders, name)
+		}
+	}
+	if len(addedReaders) == 0 {
+		return false
+	}
+	gated := make(map[string]bool, len(resource.Status.RDSMetadataGates))
+	for _, gate := range resource.Status.RDSMetadataGates {
+		if gate.Scenario == v1alpha1.RDSMetadataGateReaderReappearance {
+			gated[strings.TrimSpace(gate.Target)] = true
+		}
+	}
+	for _, name := range addedReaders {
+		if !gated[name] {
+			return false
+		}
+	}
+	return true
+}
+
+func (intent metadataRefreshIntent) dispatch(resource *v1alpha1.PgBouncerAurora) v1alpha1.RDSMetadataDispatch {
+	dispatch := v1alpha1.RDSMetadataDispatchCoalesced
+	for _, reason := range intent.reasons {
+		candidate := control.MetadataPolicyForScenario(resource, reason.scenario()).Dispatch
+		if candidate == v1alpha1.RDSMetadataDispatchUrgent {
+			return candidate
+		}
+		if candidate != v1alpha1.RDSMetadataDispatchNone {
+			dispatch = candidate
+		}
+	}
+	return dispatch
+}
+
+func (intent metadataRefreshIntent) without(excluded metadataRefreshReason) metadataRefreshIntent {
+	out := make([]metadataRefreshReason, 0, len(intent.reasons))
+	for _, reason := range intent.reasons {
+		if reason != excluded {
+			out = append(out, reason)
+		}
+	}
+	return metadataRefreshIntent{reasons: out}
+}
+
+func (intent metadataRefreshIntent) empty() bool {
+	return len(intent.reasons) == 0
+}
+
+func (intent metadataRefreshIntent) String() string {
+	out := make([]string, 0, len(intent.reasons))
+	for _, reason := range intent.reasons {
+		out = append(out, string(reason))
+	}
+	return strings.Join(out, ",")
+}
+
+func (intent metadataRefreshIntent) refreshBlueGreen() bool {
+	for _, reason := range intent.reasons {
+		if reason == rdsMetadataRefreshReasonBlueGreenAlias || reason == rdsMetadataRefreshReasonBlueGreenSwitch {
+			return true
+		}
+	}
+	return false
+}
+
+func (reason metadataRefreshReason) scenario() control.MetadataScenario {
+	switch reason {
+	case rdsMetadataRefreshReasonBlueGreenAlias:
+		return control.MetadataScenarioBlueGreenAlias
+	case rdsMetadataRefreshReasonBlueGreenSwitch:
+		return control.MetadataScenarioBlueGreenBackendJump
+	case rdsMetadataRefreshReasonWriterChange:
+		return control.MetadataScenarioFailoverDetection
+	case rdsMetadataRefreshReasonReaderAdd:
+		return control.MetadataScenarioReaderAdd
+	case rdsMetadataRefreshReasonReaderDelete:
+		return control.MetadataScenarioReaderRemoval
+	default:
+		return ""
+	}
 }
 
 // requestRDSMetadataRefreshForBlueGreenSwitch fires the high-pass path for a
-// confirmed (or strongly suspected) blue/green switchover: an urgent request
-// that skips the coalesce window, waited on with the same bounded budget as
-// the alias path. Stale metadata is never promoted; the switch handling
-// proceeds either way and fresh identity mapping lands within this pass when
-// it is cheap, next pass otherwise.
+// confirmed (or strongly suspected) blue/green switchover. It skips coalescing
+// but never blocks reconcile; the next pass consumes the completed refresh.
 func requestRDSMetadataRefreshForBlueGreenSwitch(requests chan<- RDSMetadataRefreshRequest, resource *v1alpha1.PgBouncerAurora, cache *observe.BlueGreenCache, log logr.Logger) bool {
 	if requests == nil || resource == nil {
 		return false
@@ -199,94 +275,34 @@ func requestRDSMetadataRefreshForBlueGreenSwitch(requests chan<- RDSMetadataRefr
 		return false
 	}
 	request := RDSMetadataRefreshRequest{
-		ClusterName: clusterName,
-		CRName:      resource.Name,
-		Reason:      rdsMetadataRefreshReasonBlueGreenSwitch,
-		RequestedAt: time.Now(),
-		Done:        make(chan struct{}),
-		Result:      make(chan RDSMetadataRefreshResult, 1),
+		ClusterName:      clusterName,
+		CRName:           resource.Name,
+		Reason:           string(rdsMetadataRefreshReasonBlueGreenSwitch),
+		RefreshBlueGreen: true,
+		RequestedAt:      time.Now(),
+		Dispatch:         control.MetadataPolicyForScenario(resource, control.MetadataScenarioBlueGreenBackendJump).Dispatch,
 	}
-	waitStarted := time.Now()
 	select {
 	case requests <- request:
 		logging.Debug(log.WithValues("cluster", clusterName), logging.Event{
-			Summary: "rds metadata hard refresh requested",
-			Detail:  "enqueued a hard RDS metadata refresh after a blue/green switchover was confirmed or strongly suspected",
+			Summary: "rds metadata refresh requested",
+			Detail:  "enqueued an asynchronous high-priority refresh for blue/green evidence",
 		})
 	default:
 		if cache != nil {
 			cache.MarkRefreshFailed(clusterName)
 		}
 		logging.Info(log.WithValues("cluster", clusterName), logging.Event{
-			Summary: "rds metadata hard refresh result",
-			Detail:  "worker queue was full, so the blue/green-switch hard refresh request could not be enqueued and is reported as failed",
-			Attrs: []any{
-				"waited", logging.FormatSeconds(time.Since(waitStarted)),
-				"endToEnd", logging.FormatSeconds(refreshEndToEnd(waitStarted, request.RequestedAt)),
-				"targetExceeded", true, "status", "queue-full", "success", false,
-				"cacheUpdated", false, "eventEnqueued", false,
-			},
+			Summary: "rds metadata refresh result",
+			Detail:  "worker queue was full, so the blue/green refresh request was not accepted",
+			Attrs:   []any{"status", "queue-full", "success", false},
 		})
 		return false
 	}
-	awaitUrgentRefreshResult(request, waitStarted, cache, log, "rds metadata hard refresh result")
 	return true
 }
 
-func refreshEndToEnd(waitStarted, requestedAt time.Time) time.Duration {
-	if requestedAt.IsZero() {
-		return time.Since(waitStarted)
-	}
-	return time.Since(requestedAt)
-}
-
-// awaitUrgentRefreshResult keeps the reconcile path bounded while preserving
-// the eventual worker outcome for operators. A timeout fences cached
-// blue/green status immediately; when the accepted request later completes,
-// the asynchronous completion log records the real cache/event result.
-func awaitUrgentRefreshResult(request RDSMetadataRefreshRequest, waitStarted time.Time, cache *observe.BlueGreenCache, log logr.Logger, message string) {
-	awaitUrgentRefreshResultWithBudget(request, waitStarted, cache, log, message, rdsMetadataUrgentWaitBudget)
-}
-
-func awaitUrgentRefreshResultWithBudget(request RDSMetadataRefreshRequest, waitStarted time.Time, cache *observe.BlueGreenCache, log logr.Logger, message string, budget time.Duration) {
-	timer := time.NewTimer(budget)
-	defer timer.Stop()
-	select {
-	case <-request.Done:
-		logRefreshResult(log, message, request, waitStarted, receiveRefreshResult(request), "within-budget")
-	case <-timer.C:
-		if cache != nil {
-			cache.MarkRefreshFailed(strings.TrimSpace(request.ClusterName))
-		}
-		logRefreshResult(log, message, request, waitStarted, RDSMetadataRefreshResult{
-			ClusterName: request.ClusterName,
-			Status:      "wait-timeout",
-		}, "timeout")
-		go func() {
-			<-request.Done
-			logRefreshResult(log, message, request, waitStarted, receiveRefreshResult(request), "after-timeout")
-		}()
-	}
-}
-
-func logRefreshResult(log logr.Logger, message string, request RDSMetadataRefreshRequest, waitStarted time.Time, result RDSMetadataRefreshResult, completion string) {
-	endToEnd := refreshEndToEnd(waitStarted, request.RequestedAt)
-	logging.Info(log.WithValues("cluster", strings.TrimSpace(request.ClusterName)), logging.Event{
-		Summary: message,
-		Detail:  "records the bounded-wait outcome of an urgent or hard refresh request (completed within budget, timed out, or completed after timeout)",
-		Attrs: []any{
-			"waited", logging.FormatSeconds(time.Since(waitStarted)),
-			"endToEnd", logging.FormatSeconds(endToEnd),
-			"targetExceeded", endToEnd > rdsMetadataUrgentWaitTarget,
-			"completion", completion,
-			"status", result.Status, "success", result.Success,
-			"cacheUpdated", result.CacheUpdated, "eventEnqueued", result.EventEnqueued,
-			"error", result.Error,
-		},
-	})
-}
-
-func rdsMetadataRefreshReason(instances []domain.InstanceObservation, previous []v1alpha1.InstanceTopologyStatus, blueGreenAliasDetected bool) string {
+func rdsMetadataRefreshIntent(instances []domain.InstanceObservation, previous []v1alpha1.InstanceTopologyStatus, blueGreenAliasDetected bool) metadataRefreshIntent {
 	currentByName := make(map[string]domain.InstanceObservation, len(instances))
 	previousByName := make(map[string]v1alpha1.InstanceTopologyStatus, len(previous))
 	for _, instance := range instances {
@@ -299,7 +315,7 @@ func rdsMetadataRefreshReason(instances []domain.InstanceObservation, previous [
 			previousByName[status.InstanceName] = status
 		}
 	}
-	reasons := map[string]struct{}{}
+	reasons := map[metadataRefreshReason]struct{}{}
 	if blueGreenAliasDetected {
 		reasons[rdsMetadataRefreshReasonBlueGreenAlias] = struct{}{}
 	}
@@ -322,14 +338,14 @@ func rdsMetadataRefreshReason(instances []domain.InstanceObservation, previous [
 		}
 	}
 	if len(reasons) == 0 {
-		return ""
+		return metadataRefreshIntent{}
 	}
-	out := make([]string, 0, len(reasons))
+	out := make([]metadataRefreshReason, 0, len(reasons))
 	for reason := range reasons {
 		out = append(out, reason)
 	}
-	sort.Strings(out)
-	return strings.Join(out, ",")
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return metadataRefreshIntent{reasons: out}
 }
 
 func topologyWriter(previous map[string]v1alpha1.InstanceTopologyStatus) string {
@@ -368,16 +384,20 @@ func (w *RDSMetadataWorker) Start(ctx context.Context) error {
 		w.Log = ctrl.Log.WithName("observe.rds")
 	}
 	interval := w.interval()
+	blueGreenInterval := w.blueGreenInterval()
 	logging.Info(w.Log.WithValues("namespace", w.Namespace), logging.Event{
 		Summary: "rds metadata worker started",
 		Attrs: []any{
 			"watchName", w.WatchName,
 			"interval", interval.String(),
+			"blueGreenInterval", blueGreenInterval.String(),
 		},
 	})
 	w.refresh(ctx)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	blueGreenTicker := time.NewTicker(blueGreenInterval)
+	defer blueGreenTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -390,6 +410,8 @@ func (w *RDSMetadataWorker) Start(ctx context.Context) error {
 			w.refreshRequested(ctx, []RDSMetadataRefreshRequest{request})
 		case <-ticker.C:
 			w.refresh(ctx)
+		case <-blueGreenTicker.C:
+			w.refreshBlueGreen(ctx)
 		}
 	}
 }
@@ -456,12 +478,64 @@ func (w *RDSMetadataWorker) refresh(ctx context.Context) {
 	})
 }
 
+func (w *RDSMetadataWorker) refreshBlueGreen(ctx context.Context) {
+	if w.BlueGreen == nil {
+		return
+	}
+	clusters, err := w.clusterNames(ctx)
+	if err != nil {
+		logging.Error(w.Log, logging.Event{
+			Summary: "blue/green metadata managed CR list failed",
+			Detail:  "could not list managed CRs, so this Blue/Green refresh cycle is skipped",
+			Err:     err,
+		})
+		return
+	}
+	startedAt := time.Now()
+	failures := 0
+	for _, cluster := range clusters {
+		if ctx.Err() != nil {
+			return
+		}
+		if !w.blueGreenCheckDue(cluster) {
+			continue
+		}
+		clusterCtx, cancel := context.WithTimeout(ctx, w.clusterTimeout())
+		metadata, err := w.Refresher.RefreshCluster(clusterCtx, cluster)
+		cancel()
+		if err != nil {
+			failures++
+			logging.Error(w.Log.WithValues("cluster", cluster), logging.Event{
+				Summary: "blue/green source metadata refresh failed",
+				Detail:  "could not refresh source cluster metadata, so this Blue/Green deployment check is skipped",
+				Err:     err,
+			})
+			continue
+		}
+		w.reportDeletingInstances(cluster, metadata)
+		if err := w.refreshBlueGreenDeploymentsForCluster(ctx, cluster, metadata); err != nil {
+			failures++
+			logging.Error(w.Log.WithValues("cluster", cluster), logging.Event{
+				Summary: "periodic blue/green deployment check failed",
+				Err:     err,
+			})
+			continue
+		}
+		w.Completions.MarkCompleted(cluster, time.Now())
+		w.enqueueCluster(ctx, cluster)
+	}
+	logging.Debug(w.Log, logging.Event{
+		Summary: "blue/green metadata refresh completed",
+		Attrs: []any{
+			"clusters", len(clusters),
+			"failures", failures,
+			"duration", logging.FormatSeconds(time.Since(startedAt)),
+		},
+	})
+}
+
 func (w *RDSMetadataWorker) refreshRequested(ctx context.Context, initial []RDSMetadataRefreshRequest) {
 	requests := w.collectRefreshRequests(ctx, initial)
-	// Whatever happens below, urgent requesters must be released: Done means
-	// "this batch's attempt finished", not "it succeeded".
-	results := map[string]RDSMetadataRefreshResult{}
-	defer closeRequestDones(requests, results)
 	clusters := requestedClusterNames(requests)
 	if len(clusters) == 0 {
 		return
@@ -470,14 +544,15 @@ func (w *RDSMetadataWorker) refreshRequested(ctx context.Context, initial []RDSM
 	failures := 0
 	for _, cluster := range clusters {
 		if ctx.Err() != nil {
-			results[cluster] = RDSMetadataRefreshResult{
-				ClusterName: cluster,
-				Status:      "canceled",
-				Error:       ctx.Err().Error(),
+			outcome := rdsMetadataRefreshOutcome{
+				Status: "canceled",
+				Error:  ctx.Err().Error(),
 			}
+			w.recordRequestAttemptsForCluster(requests, cluster, outcome, outcome, time.Now())
 			return
 		}
-		result := RDSMetadataRefreshResult{ClusterName: cluster, Status: "refresh-failed"}
+		metadataOutcome := rdsMetadataRefreshOutcome{Status: "refresh-failed"}
+		blueGreenOutcome := rdsMetadataRefreshOutcome{Status: "blue-green-not-requested", Success: true}
 		clusterCtx, cancel := context.WithTimeout(ctx, w.clusterTimeout())
 		metadata, err := w.Refresher.RefreshCluster(clusterCtx, cluster)
 		cancel()
@@ -490,30 +565,30 @@ func (w *RDSMetadataWorker) refreshRequested(ctx context.Context, initial []RDSM
 				Summary: "requested rds metadata cluster refresh failed",
 				Err:     err,
 			})
-			result.Error = err.Error()
-			results[cluster] = result
+			metadataOutcome.Error = err.Error()
+			w.recordRequestAttemptsForCluster(requests, cluster, metadataOutcome, metadataOutcome, time.Now())
+			w.enqueueCluster(ctx, cluster)
 			continue
 		}
-		result.Status = "refreshed"
-		result.Success = true
+		metadataOutcome.Status = "refreshed"
+		metadataOutcome.Success = true
 		if blueGreenRequestedForCluster(requests, cluster) {
+			blueGreenOutcome = rdsMetadataRefreshOutcome{Status: "blue-green-refreshed", Success: true}
 			if err := w.refreshBlueGreenDeploymentsForCluster(ctx, cluster, metadata); err != nil {
 				failures++
-				result.Status = "blue-green-refresh-failed"
-				result.Success = false
-				result.Error = err.Error()
+				blueGreenOutcome.Status = "blue-green-refresh-failed"
+				blueGreenOutcome.Success = false
+				blueGreenOutcome.Error = err.Error()
 				logging.Error(w.Log.WithValues("cluster", cluster), logging.Event{
 					Summary: "requested blue/green deployment refresh failed",
 					Err:     err,
 				})
-			} else if w.BlueGreen != nil {
-				result.CacheUpdated = true
 			}
 		}
 		w.reportDeletingInstances(cluster, metadata)
 		w.Completions.MarkCompleted(cluster, time.Now())
-		result.EventEnqueued = w.enqueueCluster(ctx, cluster)
-		results[cluster] = result
+		w.recordRequestAttemptsForCluster(requests, cluster, metadataOutcome, blueGreenOutcome, time.Now())
+		w.enqueueCluster(ctx, cluster)
 	}
 	log := w.Log
 	if crNames := requestedCRNames(requests); crNames != "" {
@@ -534,9 +609,15 @@ func (w *RDSMetadataWorker) refreshRequested(ctx context.Context, initial []RDSM
 	if len(clusters) > 1 {
 		fields = append(fields, "clusters", len(clusters))
 	}
+	dispatch, detail := "coalesced", "completed a refresh batch after the coalesce window combined nearby requests"
+	if urgentRefreshRequested(requests) {
+		dispatch = "urgent"
+		detail = "completed an urgent asynchronous refresh that bypassed the coalesce window"
+	}
+	fields = append(fields, "dispatch", dispatch)
 	logging.Info(log, logging.Event{
-		Summary: "rds metadata refreshed early",
-		Detail:  "coalesced refresh requests pulled the RDS metadata refresh ahead of the normal interval",
+		Summary: "rds metadata refresh completed",
+		Detail:  detail,
 		Attrs:   fields,
 	})
 }
@@ -599,47 +680,12 @@ func (w *RDSMetadataWorker) refreshBlueGreenDeploymentsForCluster(ctx context.Co
 	}
 	if activeIndex < 0 {
 		w.BlueGreen.Clear(clusterName)
-		status := deployments[0].Status
-		signature := "ignored|" + strings.ToUpper(strings.TrimSpace(status))
-		if w.lastBlueGreenObserved == nil {
-			w.lastBlueGreenObserved = map[string]string{}
-		}
-		if w.lastBlueGreenObserved[clusterName] != signature {
-			w.lastBlueGreenObserved[clusterName] = signature
-			logging.Info(w.Log.WithValues("cluster", clusterName), logging.Event{
-				Summary: "blue/green deployment ignored",
-				Detail:  "cleared the cached blue/green mapping and ignored this deployment",
-				Attrs: []any{
-					"status", status,
-					"reason", "deployment is no longer active",
-				},
-			})
-		}
+		w.logBlueGreenIgnored(clusterName, deployments[0].Status)
 		return nil
 	}
-	state := w.resolveBlueGreenState(ctx, clusterName, deployments[activeIndex])
+	state := w.resolveBlueGreenState(ctx, clusterName, metadata, deployments[activeIndex])
 	w.BlueGreen.Set(clusterName, state)
-	// Log only when the observation actually changes; the periodic refresh
-	// re-observes the same state every interval and must not repeat the event.
-	signature := fmt.Sprintf("%s|%s|%d|%d",
-		state.Deployment.Status, state.GreenClusterName,
-		len(state.PairsByBlueInstance), len(state.UnmappedGreenMembers()))
-	if w.lastBlueGreenObserved == nil {
-		w.lastBlueGreenObserved = map[string]string{}
-	}
-	if w.lastBlueGreenObserved[clusterName] != signature {
-		w.lastBlueGreenObserved[clusterName] = signature
-		logging.Info(w.Log.WithValues("cluster", clusterName), logging.Event{
-			Summary: "blue/green deployment observed",
-			Detail:  "observed an active blue/green deployment and cached the member mapping state",
-			Attrs: []any{
-				"status", state.Deployment.Status,
-				"greenCluster", state.GreenClusterName,
-				"mappedPairs", len(state.PairsByBlueInstance),
-				"unmappedGreen", len(state.UnmappedGreenMembers()),
-			},
-		})
-	}
+	w.logBlueGreenObserved(clusterName, state)
 	return nil
 }
 
@@ -647,7 +693,7 @@ func (w *RDSMetadataWorker) refreshBlueGreenDeploymentsForCluster(ctx context.Co
 // mapping the planner consumes: instance-level SwitchoverDetails pairs plus
 // the green cluster's full member list (so green-only additions are visible
 // even though they have no blue source).
-func (w *RDSMetadataWorker) resolveBlueGreenState(ctx context.Context, clusterName string, deployment observe.BlueGreenDeploymentMetadata) observe.BlueGreenState {
+func (w *RDSMetadataWorker) resolveBlueGreenState(ctx context.Context, clusterName string, sourceMetadata map[string]observe.InstanceMetadata, deployment observe.BlueGreenDeploymentMetadata) observe.BlueGreenState {
 	state := observe.BlueGreenState{
 		Deployment:          deployment,
 		GreenClusterName:    observe.ClusterNameFromARN(deployment.Target),
@@ -655,13 +701,16 @@ func (w *RDSMetadataWorker) resolveBlueGreenState(ctx context.Context, clusterNa
 		GreenMemberPorts:    map[string]int32{},
 		UpdatedAt:           time.Now(),
 	}
+	rawPairs := map[string]string{}
 	for _, detail := range deployment.SwitchoverDetails {
 		blue := observe.InstanceNameFromARN(detail.SourceMember)
 		green := observe.InstanceNameFromARN(detail.TargetMember)
 		if blue != "" && green != "" {
-			state.PairsByBlueInstance[blue] = green
+			rawPairs[blue] = green
 		}
 	}
+	state.PairsByBlueInstance = rawPairs
+	state.SourceWriter = clusterWriterFromMetadata(sourceMetadata)
 	if state.GreenClusterName != "" {
 		greenCtx, cancel := context.WithTimeout(ctx, w.clusterTimeout())
 		defer cancel()
@@ -675,6 +724,8 @@ func (w *RDSMetadataWorker) resolveBlueGreenState(ctx context.Context, clusterNa
 				Err:     err,
 			})
 		} else {
+			state.GreenWriter = clusterWriterFromMetadata(greenMetadata)
+			state.PairsByBlueInstance = roleAwareBlueGreenPairs(sourceMetadata, greenMetadata, rawPairs, state.SourceWriter, state.GreenWriter)
 			for name, meta := range greenMetadata {
 				state.GreenMembers = append(state.GreenMembers, name)
 				if meta.Port > 0 {
@@ -687,19 +738,101 @@ func (w *RDSMetadataWorker) resolveBlueGreenState(ctx context.Context, clusterNa
 	return state
 }
 
+func clusterWriterFromMetadata(metadata map[string]observe.InstanceMetadata) string {
+	writer := ""
+	for name, item := range metadata {
+		if !item.ClusterWriterKnown || !item.IsClusterWriter {
+			continue
+		}
+		if writer != "" {
+			return ""
+		}
+		writer = name
+	}
+	return writer
+}
+
+// roleAwareBlueGreenPairs repairs the static AWS source-target pairs after a
+// failover on either cluster. It only rewrites when both current writers are
+// known; otherwise the raw mapping is safer than inventing a role assignment.
+func roleAwareBlueGreenPairs(source, target map[string]observe.InstanceMetadata, raw map[string]string, sourceWriter, targetWriter string) map[string]string {
+	if sourceWriter == "" || targetWriter == "" {
+		return cloneStringPairs(raw)
+	}
+	out := map[string]string{sourceWriter: targetWriter}
+	usedTargets := map[string]bool{targetWriter: true}
+	sourceReaders := metadataReaders(source, sourceWriter)
+	targetReaders := metadataReaders(target, targetWriter)
+	targetReaderSet := make(map[string]bool, len(targetReaders))
+	for _, name := range targetReaders {
+		targetReaderSet[name] = true
+	}
+	for _, sourceReader := range sourceReaders {
+		if paired := raw[sourceReader]; targetReaderSet[paired] && !usedTargets[paired] {
+			out[sourceReader] = paired
+			usedTargets[paired] = true
+			continue
+		}
+		for _, targetReader := range targetReaders {
+			if usedTargets[targetReader] {
+				continue
+			}
+			out[sourceReader] = targetReader
+			usedTargets[targetReader] = true
+			break
+		}
+	}
+	// Preserve role-unknown raw pairs only when they do not collide with a
+	// writer or an already assigned reader.
+	rawSources := make([]string, 0, len(raw))
+	for name := range raw {
+		rawSources = append(rawSources, name)
+	}
+	sort.Strings(rawSources)
+	for _, sourceName := range rawSources {
+		if _, assigned := out[sourceName]; assigned {
+			continue
+		}
+		targetName := raw[sourceName]
+		if targetName == "" || usedTargets[targetName] || targetName == targetWriter {
+			continue
+		}
+		out[sourceName] = targetName
+		usedTargets[targetName] = true
+	}
+	return out
+}
+
+func metadataReaders(metadata map[string]observe.InstanceMetadata, writer string) []string {
+	readers := make([]string, 0, len(metadata))
+	for name, item := range metadata {
+		if name == writer || (item.ClusterWriterKnown && item.IsClusterWriter) {
+			continue
+		}
+		readers = append(readers, name)
+	}
+	sort.Strings(readers)
+	return readers
+}
+
+func cloneStringPairs(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for key, value := range in {
+		out[key] = value
+	}
+	return out
+}
+
 // blueGreenCheckDue paces the advance detection probe: frequent enough to
-// notice a new blue/green deployment before any switch, cheap enough to run
-// forever (MIN(metadata interval x 10, 5m)).
+// notice a new blue/green deployment before any switch. It has an independent
+// operator interval because multiplying the general metadata interval hid the
+// actual cadence and made it change as an unrelated option changed.
 func (w *RDSMetadataWorker) blueGreenCheckDue(clusterName string) bool {
 	if w.BlueGreen == nil {
 		return false
 	}
-	interval := 10 * w.interval()
-	if interval > 5*time.Minute {
-		interval = 5 * time.Minute
-	}
 	last, ok := w.lastBlueGreenCheck[clusterName]
-	return !ok || time.Since(last) >= interval
+	return !ok || time.Since(last) >= w.blueGreenInterval()
 }
 
 func (w *RDSMetadataWorker) markBlueGreenChecked(clusterName string) {
@@ -728,7 +861,7 @@ func (w *RDSMetadataWorker) collectRefreshRequests(ctx context.Context, initial 
 			}
 			requests = append(requests, request)
 			// An urgent arrival cuts the remaining window short.
-			if request.Done != nil {
+			if request.Dispatch == v1alpha1.RDSMetadataDispatchUrgent {
 				return drainPendingRefreshRequests(w.Requests, requests)
 			}
 		case <-timer.C:
@@ -739,7 +872,7 @@ func (w *RDSMetadataWorker) collectRefreshRequests(ctx context.Context, initial 
 
 func urgentRefreshRequested(requests []RDSMetadataRefreshRequest) bool {
 	for _, request := range requests {
-		if request.Done != nil {
+		if request.Dispatch == v1alpha1.RDSMetadataDispatchUrgent {
 			return true
 		}
 	}
@@ -760,39 +893,22 @@ func drainPendingRefreshRequests(ch <-chan RDSMetadataRefreshRequest, requests [
 	}
 }
 
-func closeRequestDones(requests []RDSMetadataRefreshRequest, results map[string]RDSMetadataRefreshResult) {
+func (w *RDSMetadataWorker) recordRequestAttemptsForCluster(requests []RDSMetadataRefreshRequest, clusterName string, metadata, blueGreen rdsMetadataRefreshOutcome, completedAt time.Time) {
 	for _, request := range requests {
-		if request.Result != nil {
-			result, ok := results[strings.TrimSpace(request.ClusterName)]
-			if !ok {
-				result = RDSMetadataRefreshResult{
-					ClusterName: strings.TrimSpace(request.ClusterName),
-					Status:      "not-processed",
-				}
-			}
-			select {
-			case request.Result <- result:
-			default:
-				// Result is advisory; Done must never be held up by a caller
-				// that supplied an unbuffered or abandoned result channel.
-			}
-			close(request.Result)
+		if strings.TrimSpace(request.RequestID) == "" || strings.TrimSpace(request.ClusterName) != strings.TrimSpace(clusterName) {
+			continue
 		}
-		if request.Done != nil {
-			close(request.Done)
+		result := metadata
+		if requestNeedsBlueGreenRefresh(request) && metadata.Success {
+			result = blueGreen
 		}
+		w.Completions.MarkAttempt(request.RequestID, observe.RDSMetadataAttemptResult{
+			CompletedAt: completedAt,
+			Success:     result.Success,
+			Status:      result.Status,
+			Error:       result.Error,
+		})
 	}
-}
-
-func receiveRefreshResult(request RDSMetadataRefreshRequest) RDSMetadataRefreshResult {
-	if request.Result == nil {
-		return RDSMetadataRefreshResult{ClusterName: request.ClusterName, Status: "attempt-completed"}
-	}
-	result, ok := <-request.Result
-	if !ok {
-		return RDSMetadataRefreshResult{ClusterName: request.ClusterName, Status: "attempt-completed"}
-	}
-	return result
 }
 
 func earliestRequestTime(requests []RDSMetadataRefreshRequest) time.Time {
@@ -817,14 +933,15 @@ func blueGreenRequestedForCluster(requests []RDSMetadataRefreshRequest, clusterN
 		if strings.TrimSpace(request.ClusterName) != clusterName {
 			continue
 		}
-		for _, reason := range strings.Split(request.Reason, ",") {
-			trimmed := strings.TrimSpace(reason)
-			if trimmed == rdsMetadataRefreshReasonBlueGreenAlias || trimmed == rdsMetadataRefreshReasonBlueGreenSwitch {
-				return true
-			}
+		if requestNeedsBlueGreenRefresh(request) {
+			return true
 		}
 	}
 	return false
+}
+
+func requestNeedsBlueGreenRefresh(request RDSMetadataRefreshRequest) bool {
+	return request.RefreshBlueGreen
 }
 
 func metadataResourceARNs(metadata map[string]observe.InstanceMetadata) []string {
@@ -1017,6 +1134,13 @@ func (w *RDSMetadataWorker) interval() time.Duration {
 		return w.Interval
 	}
 	return time.Minute
+}
+
+func (w *RDSMetadataWorker) blueGreenInterval() time.Duration {
+	if w.BlueGreenInterval > 0 {
+		return w.BlueGreenInterval
+	}
+	return defaultBlueGreenMetadataRefreshInterval
 }
 
 func (w *RDSMetadataWorker) coalesceWindow() time.Duration {

@@ -1,0 +1,120 @@
+package runtime
+
+import (
+	"errors"
+	"fmt"
+	"reflect"
+	"sort"
+	"strings"
+
+	"github.com/go-logr/logr"
+
+	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
+)
+
+func observedAgentCompatibility(acks []observe.PodAck) control.AgentCompatibilityDecision {
+	pods := make([]control.AgentContractObservation, 0, len(acks))
+	for _, ack := range acks {
+		pods = append(pods, control.AgentContractObservation{
+			Pod:                      ack.Pod,
+			Instance:                 ack.Instance,
+			HasAck:                   ack.HasAck,
+			SupportedContractVersion: ack.Ack.SupportedContractVersion,
+		})
+	}
+	return control.DecideAgentCompatibility(control.AgentCompatibilityInput{
+		OperatorContractVersion: contract.CurrentContractVersion,
+		Pods:                    pods,
+	})
+}
+
+func agentCompatibilityStatus(decision control.AgentCompatibilityDecision) v1alpha1.AgentCompatibilityStatus {
+	status := v1alpha1.AgentCompatibilityStatus{
+		Phase:                   decision.Phase,
+		OperatorContractVersion: int32(decision.OperatorContractVersion),
+		ObservedPods:            int32(decision.ObservedPods),
+		AcknowledgedPods:        int32(decision.AcknowledgedPods),
+		UnacknowledgedPods:      append([]string(nil), decision.UnacknowledgedPods...),
+		Message:                 decision.Message,
+	}
+	status.IncompatiblePods = make([]v1alpha1.AgentContractPodStatus, 0, len(decision.IncompatiblePods))
+	for _, pod := range decision.IncompatiblePods {
+		status.IncompatiblePods = append(status.IncompatiblePods, v1alpha1.AgentContractPodStatus{
+			Pod:                      pod.Pod,
+			Instance:                 pod.Instance,
+			SupportedContractVersion: int32(pod.SupportedContractVersion),
+		})
+	}
+	return status
+}
+
+func agentContractExactlyCompatible(acks []observe.PodAck) bool {
+	if len(acks) == 0 {
+		return false
+	}
+	for _, ack := range acks {
+		if !ack.HasAck || ack.Ack.SupportedContractVersion != contract.CurrentContractVersion {
+			return false
+		}
+	}
+	return true
+}
+
+func logAgentCompatibilityTransition(log logr.Logger, previous, current v1alpha1.AgentCompatibilityStatus) {
+	if !agentCompatibilityLogStateChanged(previous, current) {
+		return
+	}
+	attrs := []any{
+		"phase", current.Phase,
+		"operatorContract", current.OperatorContractVersion,
+		"observedPods", current.ObservedPods,
+		"acknowledgedPods", current.AcknowledgedPods,
+	}
+	if incompatible := formatIncompatibleAgentPods(current.IncompatiblePods); incompatible != "" {
+		attrs = append(attrs, "incompatiblePods", incompatible)
+	}
+	if len(current.UnacknowledgedPods) > 0 {
+		attrs = append(attrs, "unacknowledgedPods", strings.Join(current.UnacknowledgedPods, ","))
+	}
+	switch current.Phase {
+	case v1alpha1.AgentCompatibilityPhaseMismatch, v1alpha1.AgentCompatibilityPhaseUnknown:
+		logging.Error(log, logging.Event{
+			Summary: "agent contract incompatible",
+			Detail:  current.Message + "; normal CR mutation is frozen while the configured upgrade policy may remediate agent deployments",
+			Attrs:   attrs,
+			Err:     errors.New(current.Message),
+		})
+	case v1alpha1.AgentCompatibilityPhaseCompatible:
+		logging.Info(log, logging.Event{
+			Summary: "agent contract compatible",
+			Detail:  current.Message + "; normal CR mutation is enabled",
+			Attrs:   attrs,
+		})
+	case v1alpha1.AgentCompatibilityPhaseBootstrap:
+		logging.Info(log, logging.Event{
+			Summary: "agent contract bootstrap",
+			Detail:  current.Message,
+			Attrs:   attrs,
+		})
+	}
+}
+
+func agentCompatibilityLogStateChanged(previous, current v1alpha1.AgentCompatibilityStatus) bool {
+	return previous.Phase != current.Phase ||
+		previous.OperatorContractVersion != current.OperatorContractVersion ||
+		!reflect.DeepEqual(previous.IncompatiblePods, current.IncompatiblePods) ||
+		!reflect.DeepEqual(previous.UnacknowledgedPods, current.UnacknowledgedPods)
+}
+
+func formatIncompatibleAgentPods(pods []v1alpha1.AgentContractPodStatus) string {
+	items := make([]string, 0, len(pods))
+	for _, pod := range pods {
+		items = append(items, fmt.Sprintf("%s=%d", pod.Pod, pod.SupportedContractVersion))
+	}
+	sort.Strings(items)
+	return strings.Join(items, ",")
+}

@@ -351,6 +351,23 @@ func TestBlueGreenObservationCarriesUsableSource0WithoutSwitch(t *testing.T) {
 	}
 }
 
+func TestBlueGreenObservationRequiresSource0Execution(t *testing.T) {
+	cache := observe.NewBlueGreenCache()
+	cache.Set("bg-cluster", observe.BlueGreenState{
+		Deployment:          observe.BlueGreenDeploymentMetadata{Status: "AVAILABLE"},
+		PairsByBlueInstance: map[string]string{"pg-0": "pg-0-green"},
+	})
+	resource := sampleResource()
+	resource.Spec.Discovery.ClusterName = "bg-cluster"
+	got := obsBG(cache, resource, observation{
+		discovery:  domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{Name: "pg-0", Role: domain.RoleWriter}}},
+		switchover: observe.SwitchoverSignal{Capable: true, OK: true},
+	})
+	if got.Source0Usable {
+		t.Fatalf("source0 must not be usable unless the function was actually queried: %+v", got)
+	}
+}
+
 func TestBlueGreenRefreshFailureDoesNotPromoteStaleSwitchover(t *testing.T) {
 	cache := observe.NewBlueGreenCache()
 	cache.Set("bg-cluster", observe.BlueGreenState{

@@ -295,17 +295,18 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 	}
 	if metadataResolver != nil {
 		if err := mgr.Add(&oprt.RDSMetadataWorker{
-			Client:      mgr.GetClient(),
-			Refresher:   metadataResolver,
-			BlueGreen:   blueGreenCache,
-			Requests:    rdsMetadataRequests,
-			Events:      scheduleEvents,
-			Namespace:   opts.watchNamespace,
-			WatchName:   opts.watchTarget,
-			Interval:    opts.rdsMetadataRefreshInterval,
-			Log:         ctrl.Log.WithName("observe.rds"),
-			Completions: rdsMetadataCompletions,
-			Ownership:   ownership,
+			Client:            mgr.GetClient(),
+			Refresher:         metadataResolver,
+			BlueGreen:         blueGreenCache,
+			Requests:          rdsMetadataRequests,
+			Events:            scheduleEvents,
+			Namespace:         opts.watchNamespace,
+			WatchName:         opts.watchTarget,
+			Interval:          opts.rdsMetadataRefreshInterval,
+			BlueGreenInterval: opts.blueGreenMetadataRefreshInterval,
+			Log:               ctrl.Log.WithName("observe.rds"),
+			Completions:       rdsMetadataCompletions,
+			Ownership:         ownership,
 		}); err != nil {
 			oplogging.Error(setupLog, oplogging.Event{
 				Summary: "RDS metadata worker registration failed",

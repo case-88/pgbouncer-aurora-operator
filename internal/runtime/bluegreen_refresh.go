@@ -64,7 +64,7 @@ func (g *blueGreenRefreshGate) release(scope, window, phase string) {
 	g.byScope[scope] = entry
 }
 
-func (r *PgBouncerAuroraReconciler) requestBlueGreenHardRefresh(resource *v1alpha1.PgBouncerAurora, phase string, log logr.Logger) {
+func (r *PgBouncerAuroraReconciler) requestBlueGreenRefresh(resource *v1alpha1.PgBouncerAurora, phase string, log logr.Logger) {
 	if r.RDSMetadataRequests == nil || resource == nil {
 		return
 	}
@@ -76,8 +76,8 @@ func (r *PgBouncerAuroraReconciler) requestBlueGreenHardRefresh(resource *v1alph
 	window := blueGreenRefreshWindowKey(resource)
 	if !r.urgentBlueGreenRefreshGate.tryStart(scope, window, phase) {
 		logging.Debug(log, logging.Event{
-			Summary: "rds metadata hard refresh skipped",
-			Detail:  "An urgent refresh was already requested for the same window phase, so skipped the duplicate request",
+			Summary: "rds metadata refresh skipped",
+			Detail:  "A high-priority refresh was already requested for the same window phase, so skipped the duplicate request",
 			Attrs:   []any{"cluster", cluster, "phase", phase},
 		})
 		return

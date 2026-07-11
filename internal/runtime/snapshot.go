@@ -86,6 +86,10 @@ func (r *PgBouncerAuroraReconciler) observe(ctx context.Context, resource *v1alp
 	if obs.discoveryFailed || (!obs.discovery.Trusted && !conditionStatusIs(resource.Status.Conditions, "DiscoveryTrusted", metav1.ConditionFalse)) {
 		logDiscoveryFailure(log, resource, obs.discovery, obs.discoveryFailed)
 	}
+	// Reader identity reconciliation is a bounded RDS-evidence policy, not part
+	// of SQL discovery or traffic admission. Advance its persisted gate before
+	// control builds the workload plan.
+	r.advanceReaderMetadataGates(resource, obs.discovery, now, log)
 	// Only a fresh, trusted run that actually changed topology triggers the
 	// event log and an early RDS-metadata refresh (the Reader Add / Failover /
 	// Blue-Green cases where fresh AZ/DBI/ARN is worth fetching sooner).

@@ -60,6 +60,20 @@ func TestCRDRequiresRuntimeCriticalFields(t *testing.T) {
 	assertMinimum(t, objectAt(t, topologyPolicy, "properties", "removeAfterMissingCount"), 1)
 	assertDefault(t, objectAt(t, topologyPolicy, "properties", "removeAfterMissingSeconds"), float64(10))
 	assertMinimum(t, objectAt(t, topologyPolicy, "properties", "removeAfterMissingSeconds"), 1)
+	rdsMetadata := objectAt(t, topologyPolicy, "properties", "rdsMetadata")
+	assertDefault(t, objectAt(t, rdsMetadata, "properties", "defaultPolicy"), "Prefer")
+	assertEnum(t, objectAt(t, rdsMetadata, "properties", "defaultPolicy"), "Prefer", "Require")
+	readerReappearance := objectAt(t, rdsMetadata, "properties", "readerReappearance")
+	assertObjectDefault(t, readerReappearance, map[string]any{
+		"policy": "Prefer", "maxWait": "10s", "maxAttempts": float64(3),
+	})
+	assertMinimum(t, objectAt(t, readerReappearance, "properties", "maxAttempts"), 1)
+	blueGreenSource1 := objectAt(t, rdsMetadata, "properties", "blueGreenSource1")
+	assertObjectDefault(t, blueGreenSource1, map[string]any{
+		"policy": "Prefer", "maxWait": "1500ms", "maxAttempts": float64(1),
+	})
+	assertEnum(t, objectAt(t, blueGreenSource1, "properties", "policy"), "Prefer")
+	assertMinimum(t, objectAt(t, blueGreenSource1, "properties", "maxAttempts"), 1)
 	assertPropertyAbsent(t, topologyPolicy, "readerEmptyFallback")
 	assertPropertyAbsent(t, topologyPolicy, "zoneAware")
 }
@@ -172,6 +186,19 @@ func assertDefault(t *testing.T, schema map[string]any, want any) {
 	got, ok := schema["default"]
 	if !ok || got != want {
 		t.Fatalf("default mismatch: got %#v want %#v in %#v", schema["default"], want, schema)
+	}
+}
+
+func assertObjectDefault(t *testing.T, schema map[string]any, want map[string]any) {
+	t.Helper()
+	got, ok := schema["default"].(map[string]any)
+	if !ok {
+		t.Fatalf("object default missing: %#v", schema["default"])
+	}
+	for key, value := range want {
+		if got[key] != value {
+			t.Fatalf("object default %q mismatch: got %#v want %#v", key, got[key], value)
+		}
 	}
 }
 

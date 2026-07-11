@@ -224,6 +224,20 @@ func TestEffectiveRDSMetadataRefreshIntervalClampsTooSmallValues(t *testing.T) {
 	}
 }
 
+func TestEffectiveBlueGreenMetadataRefreshInterval(t *testing.T) {
+	t.Setenv("BLUE_GREEN_METADATA_REFRESH_INTERVAL", "")
+	if got, err := effectiveBlueGreenMetadataRefreshInterval(0); err != nil || got != 5*time.Minute {
+		t.Fatalf("default Blue/Green interval: got=%s err=%v", got, err)
+	}
+	t.Setenv("BLUE_GREEN_METADATA_REFRESH_INTERVAL", "30s")
+	if got, err := effectiveBlueGreenMetadataRefreshInterval(0); err != nil || got != 30*time.Second {
+		t.Fatalf("env Blue/Green interval: got=%s err=%v", got, err)
+	}
+	if got, err := effectiveBlueGreenMetadataRefreshInterval(2 * time.Second); err != nil || got != minRDSMetadataRefresh {
+		t.Fatalf("clamped flag Blue/Green interval: got=%s err=%v", got, err)
+	}
+}
+
 func TestRDSMetadataCacheTTLLongerThanRefreshInterval(t *testing.T) {
 	if got := rdsMetadataCacheTTL(10 * time.Second); got != minRDSMetadataCacheTTL {
 		t.Fatalf("small refresh interval should use cache TTL floor: %s", got)

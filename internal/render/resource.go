@@ -45,15 +45,16 @@ const (
 	// AnnotationAgentConfigHash records the complete rendered agent container
 	// configuration. It is deliberately separate from the PgBouncer config
 	// hash: a backend/config generation must reload in place, not roll Pods.
-	AnnotationAgentConfigHash = "pgbouncer-aurora.io/agent-config-hash"
-	AnnotationDbiResourceID   = LabelDbiResourceID
-	ManagedByValue            = "pgbouncer-aurora-operator"
-	TrafficTrueValue          = "true"
-	TrafficFalseValue         = "false"
-	TrafficNoneValue          = "none"
-	AppNameValue              = "pgbouncer-aurora"
-	AppComponentValue         = "pgbouncer"
-	AppPartOfValue            = "pgbouncer-aurora"
+	AnnotationAgentConfigHash  = "pgbouncer-aurora.io/agent-config-hash"
+	AnnotationDbiResourceID    = LabelDbiResourceID
+	AnnotationReplacementToken = "pgbouncer-aurora.io/replacement-token"
+	ManagedByValue             = "pgbouncer-aurora-operator"
+	TrafficTrueValue           = "true"
+	TrafficFalseValue          = "false"
+	TrafficNoneValue           = "none"
+	AppNameValue               = "pgbouncer-aurora"
+	AppComponentValue          = "pgbouncer"
+	AppPartOfValue             = "pgbouncer-aurora"
 
 	maxDNSLabelLength = 63
 	nameHashLength    = 10
@@ -79,6 +80,9 @@ func InstanceDeployment(input InstanceRenderInput) *appsv1.Deployment {
 	applyDbiResourceIDLabel(deploymentLabels, instance.DbiResourceId)
 	annotations := mergeMap(wl.Annotations, podTemplateAnnotations(owner, instance.InstanceObservation, input.AuthFileHash))
 	delete(annotations, AnnotationDbiResourceID)
+	applyReplacementTokenAnnotation(annotations, instance.ReplacementToken)
+	deploymentMetadataAnnotations := deploymentAnnotations(owner, instance.InstanceObservation, input.AuthFileHash)
+	applyReplacementTokenAnnotation(deploymentMetadataAnnotations, instance.ReplacementToken)
 	selector := baseLabels(owner.Name, instance.Name)
 	podSpec := podSpec(owner, instance.Name, listenPort)
 
@@ -87,7 +91,7 @@ func InstanceDeployment(input InstanceRenderInput) *appsv1.Deployment {
 			Name:        instanceResourceName(owner.Name, instance.Name),
 			Namespace:   owner.Namespace,
 			Labels:      deploymentLabels,
-			Annotations: deploymentAnnotations(owner, instance.InstanceObservation, input.AuthFileHash),
+			Annotations: deploymentMetadataAnnotations,
 		},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: &replicas,
@@ -399,6 +403,15 @@ func applyDbiResourceIDLabel(labels map[string]string, dbiResourceID string) {
 		return
 	}
 	labels[LabelDbiResourceID] = value
+}
+
+func applyReplacementTokenAnnotation(annotations map[string]string, token string) {
+	value := strings.TrimSpace(token)
+	if value == "" {
+		delete(annotations, AnnotationReplacementToken)
+		return
+	}
+	annotations[AnnotationReplacementToken] = value
 }
 
 func hashString(value string) string {

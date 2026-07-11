@@ -244,6 +244,40 @@ func (a *WriterApplier) ensureDeployment(ctx context.Context, owner *v1alpha1.Pg
 	return a.Client.Update(ctx, updated)
 }
 
+// ApplyAgentConfiguration updates only the agent-owned part of an existing
+// Deployment. It never creates a missing topology workload and never rewrites
+// traffic labels, replicas, or the PgBouncer container.
+func (a *WriterApplier) ApplyAgentConfiguration(
+	ctx context.Context,
+	owner *v1alpha1.PgBouncerAurora,
+	deploymentName string,
+	agentImage string,
+	agentConfigHash string,
+) (bool, error) {
+	var existing appsv1.Deployment
+	key := types.NamespacedName{Namespace: owner.Namespace, Name: deploymentName}
+	if err := a.Client.Get(ctx, key, &existing); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	desired := existing.DeepCopy()
+	render.ApplyAgentConfiguration(desired, owner, agentImage, deploymentName, agentConfigHash)
+	beforeHash, err := hashDeploymentSpec(&existing)
+	if err != nil {
+		return false, err
+	}
+	afterHash, err := hashDeploymentSpec(desired)
+	if err != nil {
+		return false, err
+	}
+	if beforeHash == afterHash && existing.Annotations[render.AnnotationAgentConfigHash] == desired.Annotations[render.AnnotationAgentConfigHash] {
+		return false, nil
+	}
+	return true, a.Client.Update(ctx, desired)
+}
+
 func hashDeploymentSpec(deployment *appsv1.Deployment) (string, error) {
 	payload, err := json.Marshal(deployment.Spec)
 	if err != nil {

@@ -39,9 +39,10 @@ type RDSMetadataResolver struct {
 }
 
 type cachedInstanceMetadata struct {
-	metadata  InstanceMetadata
-	cluster   map[string]InstanceMetadata
-	expiresAt time.Time
+	metadata    InstanceMetadata
+	cluster     map[string]InstanceMetadata
+	refreshedAt time.Time
+	expiresAt   time.Time
 }
 
 type rdsClusterMetadata struct {
@@ -102,10 +103,9 @@ func (r *RDSMetadataResolver) ResolveFresh(ctx context.Context, resource *v1alph
 	reappearedNames := reappearedInstanceNames(resource, requestedNames)
 	forceRefresh := len(reappearedNames) > 0
 	if r.CachedOnly {
-		if cached, ok := r.clusterSnapshot(clusterName, now); ok {
+		if cached, refreshedAt, ok := r.clusterSnapshot(clusterName, now); ok {
 			for name := range reappearedNames {
-				missing, ok := reappearedMissingInstanceStatus(resource, name)
-				if !ok || !cachedReappearedMetadataIsNewAvailable(missing, cached[name]) {
+				if !cachedReappearedMetadataAvailableAfterGate(resource, name, cached[name], refreshedAt) {
 					delete(cached, name)
 				}
 			}
@@ -120,7 +120,7 @@ func (r *RDSMetadataResolver) ResolveFresh(ctx context.Context, resource *v1alph
 					"ttl", r.cacheTTL().String(),
 				},
 			})
-			return MetadataResult{Instances: cached, Fresh: fresh}, nil
+			return MetadataResult{Instances: cached, Fresh: fresh, RefreshedAt: refreshedAt}, nil
 		}
 		if len(reappearedNames) > 0 {
 			oplog.Debug(logger, oplog.Event{
@@ -144,7 +144,7 @@ func (r *RDSMetadataResolver) ResolveFresh(ctx context.Context, resource *v1alph
 		return MetadataResult{Instances: map[string]InstanceMetadata{}}, nil
 	}
 	if !forceRefresh {
-		if cached, ok := r.clusterCached(clusterName, requestedNames, now); ok {
+		if cached, refreshedAt, ok := r.clusterCached(clusterName, requestedNames, now); ok {
 			oplog.Debug(logger, oplog.Event{
 				Summary: "rds metadata cache hit",
 				Detail:  "served the cached instance metadata and skipped a fresh describe",
@@ -154,7 +154,7 @@ func (r *RDSMetadataResolver) ResolveFresh(ctx context.Context, resource *v1alph
 					"ttl", r.cacheTTL().String(),
 				},
 			})
-			return MetadataResult{Instances: cached, Fresh: true}, nil
+			return MetadataResult{Instances: cached, Fresh: true, RefreshedAt: refreshedAt}, nil
 		}
 	} else {
 		oplog.Debug(logger, oplog.Event{
@@ -167,7 +167,11 @@ func (r *RDSMetadataResolver) ResolveFresh(ctx context.Context, resource *v1alph
 		})
 	}
 	metadata, err := r.RefreshCluster(ctx, clusterName)
-	return MetadataResult{Instances: metadata, Fresh: err == nil}, err
+	if err != nil {
+		return MetadataResult{Instances: metadata}, err
+	}
+	_, refreshedAt, _ := r.clusterSnapshot(clusterName, r.now())
+	return MetadataResult{Instances: metadata, Fresh: true, RefreshedAt: refreshedAt}, nil
 }
 
 func requestedNamesCovered(metadata map[string]InstanceMetadata, requestedNames []string) bool {
@@ -248,9 +252,9 @@ func (r *RDSMetadataResolver) RefreshCluster(ctx context.Context, clusterName st
 			meta.ClusterWriterKnown = true
 		}
 		out[meta.InstanceName] = meta
-		r.store(nameCacheKey(clusterName, meta.InstanceName), meta, now.Add(ttl))
+		r.store(nameCacheKey(clusterName, meta.InstanceName), meta, now, now.Add(ttl))
 	}
-	r.storeCluster(clusterName, out, now.Add(ttl))
+	r.storeCluster(clusterName, out, now, now.Add(ttl))
 	oplog.Debug(logger, oplog.Event{
 		Summary: "rds metadata refresh completed",
 		Attrs: []any{
@@ -367,7 +371,7 @@ func (r *RDSMetadataResolver) cacheTTL() time.Duration {
 
 func reappearedInstanceNames(resource *v1alpha1.PgBouncerAurora, requestedNames []string) map[string]struct{} {
 	out := map[string]struct{}{}
-	if resource == nil || len(resource.Status.MissingInstances) == 0 || len(requestedNames) == 0 {
+	if resource == nil || len(requestedNames) == 0 {
 		return out
 	}
 	requested := map[string]bool{}
@@ -380,31 +384,33 @@ func reappearedInstanceNames(resource *v1alpha1.PgBouncerAurora, requestedNames 
 			out[name] = struct{}{}
 		}
 	}
+	for _, gate := range resource.Status.RDSMetadataGates {
+		name := strings.TrimSpace(gate.Target)
+		if gate.Scenario == v1alpha1.RDSMetadataGateReaderReappearance &&
+			gate.Phase != v1alpha1.RDSMetadataGateSatisfied && requested[name] {
+			out[name] = struct{}{}
+		}
+	}
 	return out
 }
 
-func reappearedMissingInstanceStatus(resource *v1alpha1.PgBouncerAurora, instanceName string) (v1alpha1.MissingInstanceStatus, bool) {
+func readerReappearanceGateStatus(resource *v1alpha1.PgBouncerAurora, instanceName string) (v1alpha1.RDSMetadataGateStatus, bool) {
 	if resource == nil {
-		return v1alpha1.MissingInstanceStatus{}, false
+		return v1alpha1.RDSMetadataGateStatus{}, false
 	}
 	instanceName = strings.TrimSpace(instanceName)
-	for _, missing := range resource.Status.MissingInstances {
-		if strings.TrimSpace(missing.InstanceName) == instanceName {
-			return missing, true
+	for _, gate := range resource.Status.RDSMetadataGates {
+		if gate.Scenario == v1alpha1.RDSMetadataGateReaderReappearance && strings.TrimSpace(gate.Target) == instanceName {
+			return gate, true
 		}
 	}
-	return v1alpha1.MissingInstanceStatus{}, false
+	return v1alpha1.RDSMetadataGateStatus{}, false
 }
 
-func cachedReappearedMetadataIsNewAvailable(missing v1alpha1.MissingInstanceStatus, metadata InstanceMetadata) bool {
-	if missing.Reason != v1alpha1.MissingInstanceReasonRDSDeleting {
-		return false
-	}
-	previousDbi := strings.TrimSpace(missing.DbiResourceId)
-	currentDbi := strings.TrimSpace(metadata.DbiResourceId)
-	return previousDbi != "" &&
-		currentDbi != "" &&
-		currentDbi != previousDbi &&
+func cachedReappearedMetadataAvailableAfterGate(resource *v1alpha1.PgBouncerAurora, instanceName string, metadata InstanceMetadata, refreshedAt time.Time) bool {
+	gate, ok := readerReappearanceGateStatus(resource, instanceName)
+	return ok && gate.StartedAt != nil && refreshedAt.After(gate.StartedAt.Time) &&
+		strings.TrimSpace(metadata.DbiResourceId) != "" &&
 		strings.EqualFold(strings.TrimSpace(metadata.Status), "available")
 }
 
@@ -453,11 +459,11 @@ func (r *RDSMetadataResolver) waitRateLimit(ctx context.Context, clusterName str
 	return nil
 }
 
-func (r *RDSMetadataResolver) clusterCached(clusterName string, requestedNames []string, now time.Time) (map[string]InstanceMetadata, bool) {
+func (r *RDSMetadataResolver) clusterCached(clusterName string, requestedNames []string, now time.Time) (map[string]InstanceMetadata, time.Time, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.cache == nil {
-		return nil, false
+		return nil, time.Time{}, false
 	}
 	key := clusterCacheKey(clusterName)
 	entry, ok := r.cache[key]
@@ -465,7 +471,7 @@ func (r *RDSMetadataResolver) clusterCached(clusterName string, requestedNames [
 		if ok {
 			delete(r.cache, key)
 		}
-		return nil, false
+		return nil, time.Time{}, false
 	}
 	out := map[string]InstanceMetadata{}
 	for name, meta := range entry.cluster {
@@ -473,17 +479,17 @@ func (r *RDSMetadataResolver) clusterCached(clusterName string, requestedNames [
 	}
 	for _, name := range requestedNames {
 		if _, ok := out[name]; !ok {
-			return nil, false
+			return nil, time.Time{}, false
 		}
 	}
-	return out, true
+	return out, entry.refreshedAt, true
 }
 
-func (r *RDSMetadataResolver) clusterSnapshot(clusterName string, now time.Time) (map[string]InstanceMetadata, bool) {
+func (r *RDSMetadataResolver) clusterSnapshot(clusterName string, now time.Time) (map[string]InstanceMetadata, time.Time, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.cache == nil {
-		return nil, false
+		return nil, time.Time{}, false
 	}
 	key := clusterCacheKey(clusterName)
 	entry, ok := r.cache[key]
@@ -491,25 +497,25 @@ func (r *RDSMetadataResolver) clusterSnapshot(clusterName string, now time.Time)
 		if ok {
 			delete(r.cache, key)
 		}
-		return nil, false
+		return nil, time.Time{}, false
 	}
 	out := map[string]InstanceMetadata{}
 	for name, meta := range entry.cluster {
 		out[name] = meta
 	}
-	return out, true
+	return out, entry.refreshedAt, true
 }
 
-func (r *RDSMetadataResolver) store(name string, metadata InstanceMetadata, expiresAt time.Time) {
+func (r *RDSMetadataResolver) store(name string, metadata InstanceMetadata, refreshedAt, expiresAt time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.cache == nil {
 		r.cache = map[string]cachedInstanceMetadata{}
 	}
-	r.cache[name] = cachedInstanceMetadata{metadata: metadata, expiresAt: expiresAt}
+	r.cache[name] = cachedInstanceMetadata{metadata: metadata, refreshedAt: refreshedAt, expiresAt: expiresAt}
 }
 
-func (r *RDSMetadataResolver) storeCluster(clusterName string, metadata map[string]InstanceMetadata, expiresAt time.Time) {
+func (r *RDSMetadataResolver) storeCluster(clusterName string, metadata map[string]InstanceMetadata, refreshedAt, expiresAt time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.cache == nil {
@@ -519,7 +525,7 @@ func (r *RDSMetadataResolver) storeCluster(clusterName string, metadata map[stri
 	for name, meta := range metadata {
 		cluster[name] = meta
 	}
-	r.cache[clusterCacheKey(clusterName)] = cachedInstanceMetadata{cluster: cluster, expiresAt: expiresAt}
+	r.cache[clusterCacheKey(clusterName)] = cachedInstanceMetadata{cluster: cluster, refreshedAt: refreshedAt, expiresAt: expiresAt}
 }
 
 func nameCacheKey(clusterName, instanceName string) string {

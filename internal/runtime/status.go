@@ -85,6 +85,8 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 		// The blue/green window is maintained on the working copy by the
 		// writer pass; project it as-is (open, extended, or cleared).
 		fresh.Status.BlueGreenWindow = resource.Status.BlueGreenWindow
+		fresh.Status.RDSMetadataGates = append([]v1alpha1.RDSMetadataGateStatus(nil), resource.Status.RDSMetadataGates...)
+		fresh.Status.AgentCompatibility = resource.Status.AgentCompatibility
 		fresh.Status.AgentUpgrade = agentUpgrade
 		// A frozen plan means the health view is untrustworthy; keep the last
 		// projected instance status rather than overwriting it with frozen data.
@@ -186,6 +188,7 @@ func instanceStatus(instances []domain.InstancePlan) []v1alpha1.InstanceStatus {
 			Role:                 instance.Role,
 			AvailabilityZone:     instance.AvailabilityZone,
 			DbiResourceId:        instance.DbiResourceId,
+			ReplacementToken:     instance.ReplacementToken,
 			Disabled:             instance.Disabled,
 			Healthy:              instance.Healthy,
 			ReadOnly:             instance.ReadOnly,
@@ -346,7 +349,8 @@ func serviceNameForRole(resource *v1alpha1.PgBouncerAurora, role v1alpha1.Role) 
 
 // conditionsFor builds the full condition set that summarizes the CR's state for
 // operators and tooling. The conditions, in short: DiscoveryTrusted (topology is
-// reliable), MonitorSucceeded (probes ran clean), Reconciled/Frozen (whether we
+// reliable), MonitorSucceeded (probes ran clean), AgentContractCompatible
+// (operator and agent wire contract agree), Reconciled/Frozen (whether we
 // applied or held last-known routing), BackendHealthy (all backends passing),
 // WriterReady/ReaderReady (each role Service has a ready member),
 // ReaderFallback/ReaderFallbackSuppressed (writer is standing in for readers, or
@@ -418,7 +422,7 @@ func conditionsFor(resource *v1alpha1.PgBouncerAurora, previous []metav1.Conditi
 		readerReadyMessage,
 		roleMismatchMessage,
 	)
-	return []metav1.Condition{
+	conditions := []metav1.Condition{
 		conditionWithTransition(previous, "DiscoveryTrusted", discoveryStatus, discoveryReason, discovery.Reason, now),
 		conditionWithTransition(previous, "MonitorSucceeded", monitorStatus, monitorReason, monitorErr, now),
 		conditionWithTransition(previous, "Reconciled", reconcileStatus, reconcileReason, "", now),
@@ -431,6 +435,26 @@ func conditionsFor(resource *v1alpha1.PgBouncerAurora, previous []metav1.Conditi
 		conditionWithTransition(previous, "RoleMismatch", roleMismatchStatus, roleMismatchReason, roleMismatchMessage, now),
 		conditionWithTransition(previous, "TrafficTransitioning", trafficTransitionStatus, trafficTransitionReason, trafficTransitionMessage, now),
 		conditionWithTransition(previous, "Degraded", degradedStatus, degradedReason, degradedMessage, now),
+	}
+	if resource.Status.AgentCompatibility.Phase != "" {
+		status, reason, message := agentContractCompatibilityCondition(resource.Status.AgentCompatibility)
+		conditions = append(conditions, conditionWithTransition(previous, "AgentContractCompatible", status, reason, message, now))
+	}
+	return conditions
+}
+
+func agentContractCompatibilityCondition(status v1alpha1.AgentCompatibilityStatus) (metav1.ConditionStatus, string, string) {
+	switch status.Phase {
+	case v1alpha1.AgentCompatibilityPhaseCompatible:
+		return metav1.ConditionTrue, "ContractCompatible", status.Message
+	case v1alpha1.AgentCompatibilityPhaseMismatch:
+		return metav1.ConditionFalse, "ContractMismatch", status.Message
+	case v1alpha1.AgentCompatibilityPhaseUnknown:
+		return metav1.ConditionUnknown, "ContractUnacknowledged", status.Message
+	case v1alpha1.AgentCompatibilityPhaseBootstrap:
+		return metav1.ConditionUnknown, "AgentBootstrap", status.Message
+	default:
+		return metav1.ConditionUnknown, "ContractNotObserved", status.Message
 	}
 }
 

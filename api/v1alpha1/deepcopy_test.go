@@ -55,6 +55,26 @@ func TestPgBouncerAuroraDeepCopySeparatesMutableFields(t *testing.T) {
 			LastMonitorTime:       &now,
 			LastAppliedMembership: MembershipStatus{Writer: []string{"db-1"}},
 			FailoverWindow:        FailoverWindowStatus{OldWriter: "db-old", NewWriter: "db-new", StartedAt: &now, ExpiresAt: &now},
+			RDSMetadataGates: []RDSMetadataGateStatus{{
+				Scenario:             RDSMetadataGateReaderReappearance,
+				Target:               "db-1",
+				Dispatch:             RDSMetadataDispatchUrgent,
+				Scope:                RDSMetadataScopeReaderIdentityReconcile,
+				EvidenceRefreshedAt:  &now,
+				StartedAt:            &now,
+				Deadline:             &now,
+				LastAttemptAt:        &now,
+				LastCompletedAt:      &now,
+				LastEnqueueFailureAt: &now,
+			}},
+			AgentCompatibility: AgentCompatibilityStatus{
+				Phase: AgentCompatibilityPhaseMismatch,
+				IncompatiblePods: []AgentContractPodStatus{{
+					Pod:                      "sample-writer-0",
+					SupportedContractVersion: 2,
+				}},
+				UnacknowledgedPods: []string{"sample-reader-db-1-0"},
+			},
 			AgentUpgrade: AgentUpgradeStatus{
 				PendingDeployments:   []string{"sample-reader-db-1"},
 				CompletedDeployments: []string{"sample-reader-db-2"},
@@ -62,9 +82,9 @@ func TestPgBouncerAuroraDeepCopySeparatesMutableFields(t *testing.T) {
 				ObsoleteDeployments:  []string{"sample-reader-db-writer"},
 				NextWindowTime:       &now,
 			},
-			MissingInstances:       []MissingInstanceStatus{{InstanceName: "db-old", FirstMissingTime: &now, LastMissingTime: &now}},
+			MissingInstances:       []MissingInstanceStatus{{InstanceName: "db-old", ReplacementToken: "missing-old", FirstMissingTime: &now, LastMissingTime: &now}},
 			RetiredReaderResources: []RetiredReaderStatus{{InstanceName: "db-writer", RetiredAt: &now}},
-			Instances:              []InstanceStatus{{InstanceName: "db-1", Healthy: true}},
+			Instances:              []InstanceStatus{{InstanceName: "db-1", ReplacementToken: "missing-current", Healthy: true}},
 			Conditions:             []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}},
 		},
 	}
@@ -89,6 +109,15 @@ func TestPgBouncerAuroraDeepCopySeparatesMutableFields(t *testing.T) {
 	copied.Status.LastAppliedMembership.Writer[0] = "db-2"
 	copied.Status.FailoverWindow.StartedAt.Time = copied.Status.FailoverWindow.StartedAt.Add(time.Second)
 	copied.Status.FailoverWindow.ExpiresAt.Time = copied.Status.FailoverWindow.ExpiresAt.Add(time.Second)
+	copied.Status.RDSMetadataGates[0].Target = "changed"
+	copied.Status.RDSMetadataGates[0].EvidenceRefreshedAt.Time = copied.Status.RDSMetadataGates[0].EvidenceRefreshedAt.Add(time.Second)
+	copied.Status.RDSMetadataGates[0].StartedAt.Time = copied.Status.RDSMetadataGates[0].StartedAt.Add(time.Second)
+	copied.Status.RDSMetadataGates[0].Deadline.Time = copied.Status.RDSMetadataGates[0].Deadline.Add(time.Second)
+	copied.Status.RDSMetadataGates[0].LastAttemptAt.Time = copied.Status.RDSMetadataGates[0].LastAttemptAt.Add(time.Second)
+	copied.Status.RDSMetadataGates[0].LastCompletedAt.Time = copied.Status.RDSMetadataGates[0].LastCompletedAt.Add(time.Second)
+	copied.Status.RDSMetadataGates[0].LastEnqueueFailureAt.Time = copied.Status.RDSMetadataGates[0].LastEnqueueFailureAt.Add(time.Second)
+	copied.Status.AgentCompatibility.IncompatiblePods[0].Pod = "changed"
+	copied.Status.AgentCompatibility.UnacknowledgedPods[0] = "changed"
 	copied.Status.AgentUpgrade.PendingDeployments[0] = "changed"
 	copied.Status.AgentUpgrade.CompletedDeployments[0] = "changed"
 	copied.Status.AgentUpgrade.RetainedDeployments[0] = "changed"
@@ -97,8 +126,10 @@ func TestPgBouncerAuroraDeepCopySeparatesMutableFields(t *testing.T) {
 	copied.Status.OperatorClaim.LastClaimTime.Time = copied.Status.OperatorClaim.LastClaimTime.Add(time.Second)
 	copied.Status.LastMonitorTime.Time = copied.Status.LastMonitorTime.Add(time.Second)
 	copied.Status.MissingInstances[0].FirstMissingTime.Time = copied.Status.MissingInstances[0].FirstMissingTime.Add(time.Second)
+	copied.Status.MissingInstances[0].ReplacementToken = "changed"
 	copied.Status.RetiredReaderResources[0].RetiredAt.Time = copied.Status.RetiredReaderResources[0].RetiredAt.Add(time.Second)
 	copied.Status.Instances[0].Healthy = false
+	copied.Status.Instances[0].ReplacementToken = "changed"
 	copied.Status.Conditions[0].Status = metav1.ConditionFalse
 
 	if *resource.Spec.PgBouncer.Replicas != 2 {
@@ -157,8 +188,24 @@ func TestPgBouncerAuroraDeepCopySeparatesMutableFields(t *testing.T) {
 		resource.Status.AgentUpgrade.NextWindowTime.Time.Equal(copied.Status.AgentUpgrade.NextWindowTime.Time) {
 		t.Fatalf("agent upgrade status alias detected")
 	}
+	if resource.Status.AgentCompatibility.IncompatiblePods[0].Pod != "sample-writer-0" ||
+		resource.Status.AgentCompatibility.UnacknowledgedPods[0] != "sample-reader-db-1-0" {
+		t.Fatalf("agent compatibility status alias detected")
+	}
+	if resource.Status.RDSMetadataGates[0].Target != "db-1" ||
+		resource.Status.RDSMetadataGates[0].EvidenceRefreshedAt.Time.Equal(copied.Status.RDSMetadataGates[0].EvidenceRefreshedAt.Time) ||
+		resource.Status.RDSMetadataGates[0].StartedAt.Time.Equal(copied.Status.RDSMetadataGates[0].StartedAt.Time) ||
+		resource.Status.RDSMetadataGates[0].Deadline.Time.Equal(copied.Status.RDSMetadataGates[0].Deadline.Time) ||
+		resource.Status.RDSMetadataGates[0].LastAttemptAt.Time.Equal(copied.Status.RDSMetadataGates[0].LastAttemptAt.Time) ||
+		resource.Status.RDSMetadataGates[0].LastCompletedAt.Time.Equal(copied.Status.RDSMetadataGates[0].LastCompletedAt.Time) ||
+		resource.Status.RDSMetadataGates[0].LastEnqueueFailureAt.Time.Equal(copied.Status.RDSMetadataGates[0].LastEnqueueFailureAt.Time) {
+		t.Fatalf("RDS metadata gate status alias detected")
+	}
 	if resource.Status.RetiredReaderResources[0].RetiredAt.Time.Equal(copied.Status.RetiredReaderResources[0].RetiredAt.Time) {
 		t.Fatalf("retired reader status alias detected")
+	}
+	if resource.Status.MissingInstances[0].ReplacementToken != "missing-old" || resource.Status.Instances[0].ReplacementToken != "missing-current" {
+		t.Fatalf("replacement tokens were not copied independently")
 	}
 }
 

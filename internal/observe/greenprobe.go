@@ -181,6 +181,10 @@ type BlueGreenObservation struct {
 	// DeploymentKnown is true while describe-blue-green-deployments reports a
 	// deployment for this cluster ARN.
 	DeploymentKnown bool
+	// GreenInstance maps each blue instance to the current role-aware green
+	// instance identity. It makes the probe coordinate trace explicit without
+	// parsing the green endpoint DNS name.
+	GreenInstance map[string]string
 	// GreenIP maps blue instance name -> its green counterpart's discovered
 	// VPC-internal IP (empty until a probe discovers one). The IP is valid only
 	// inside the cluster VPC.
@@ -245,7 +249,7 @@ func (o *Observer) BlueGreenObservation(resource *v1alpha1.PgBouncerAurora, disc
 		port = 5432
 	}
 	observed.DeploymentKnown = true
-	observed.Source0Usable = switchover.Capable && switchover.OK
+	observed.Source0Usable = switchover.Queried && switchover.Capable && switchover.OK
 	// Source 0 (the fast-switchover metadata function) is the primary START
 	// signal; the RDS describe-cache status backs it. Either one confirms.
 	observed.SwitchoverInProgress = switchover.Started || (!state.RefreshFailed && state.SwitchoverInProgress())
@@ -256,11 +260,13 @@ func (o *Observer) BlueGreenObservation(resource *v1alpha1.PgBouncerAurora, disc
 	// window and any mid-window re-address, but is valid only inside the VPC;
 	// the green endpoint name is the pre-jump / degraded path. IPReachable is
 	// the debounced Tier-2 result. No IP-vs-name choice is made here.
+	observed.GreenInstance = map[string]string{}
 	observed.GreenIP = map[string]string{}
 	observed.GreenIPReachable = map[string]bool{}
 	observed.GreenName = map[string]string{}
 	observed.GreenEndpointPorts = map[string]int32{}
 	for blue, green := range state.PairsByBlueInstance {
+		observed.GreenInstance[blue] = green
 		observed.GreenName[blue] = green + "." + domainName
 		observed.GreenEndpointPorts[blue] = GreenMemberPort(state, green, port)
 		if probe, ok := greenProbes[green]; ok {
@@ -271,11 +277,16 @@ func (o *Observer) BlueGreenObservation(resource *v1alpha1.PgBouncerAurora, disc
 		}
 	}
 
-	// Old-engine detector inputs and the resume gate come from probes: the
-	// green writer is the counterpart of the trusted blue writer.
+	// Old-engine detector inputs and the resume gate come from probes against
+	// the current green writer. Static AWS member pairs do not follow a green-
+	// side failover, so use the role-aware field when available.
 	blueWriter := domain.SingleDiscoveredWriter(discovery.Instances)
 	if blueWriter != "" {
-		if greenWriter, ok := state.PairsByBlueInstance[blueWriter]; ok {
+		greenWriter := state.GreenWriter
+		if greenWriter == "" {
+			greenWriter = state.PairsByBlueInstance[blueWriter]
+		}
+		if greenWriter != "" {
 			probe := greenProbes[greenWriter]
 			observed.GreenWriterProbeOK = probe.Reachable
 			observed.GreenWriterReadWrite = probe.ReadWrite

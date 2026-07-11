@@ -394,6 +394,46 @@ spec:
                     removedInstanceRetention:
                       type: string
                       default: 1h
+                    rdsMetadata:
+                      type: object
+                      default: {}
+                      properties:
+                        defaultPolicy:
+                          type: string
+                          enum: [Prefer, Require]
+                          default: Prefer
+                        readerReappearance:
+                          type: object
+                          default:
+                            policy: Prefer
+                            maxWait: 10s
+                            maxAttempts: 3
+                          properties:
+                            policy:
+                              type: string
+                              enum: [Prefer, Require]
+                            maxWait:
+                              type: string
+                            maxAttempts:
+                              type: integer
+                              format: int32
+                              minimum: 1
+                        blueGreenSource1:
+                          type: object
+                          default:
+                            policy: Prefer
+                            maxWait: 1500ms
+                            maxAttempts: 1
+                          properties:
+                            policy:
+                              type: string
+                              enum: [Prefer]
+                            maxWait:
+                              type: string
+                            maxAttempts:
+                              type: integer
+                              format: int32
+                              minimum: 1
             status:
               type: object
               x-kubernetes-preserve-unknown-fields: true

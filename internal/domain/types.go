@@ -1,6 +1,10 @@
 package domain
 
-import v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+import (
+	"time"
+
+	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+)
 
 type Role = v1alpha1.Role
 
@@ -24,11 +28,16 @@ type DiscoveryResult struct {
 	Reason                 string
 	BlueGreenAliasDetected bool
 	RDSMetadataFresh       bool
+	// RDSMetadataRefreshedAt is when the shared cluster snapshot was produced.
+	// Policies use it to reject cache data older than the event being confirmed.
+	RDSMetadataRefreshedAt time.Time
 	RDSMetadata            []RDSMetadataObservation
 }
 
 type RDSMetadataObservation struct {
 	InstanceName       string
+	AvailabilityZone   string
+	DbiResourceId      string
 	Status             string
 	InstanceArn        string
 	ClusterArn         string
@@ -100,6 +109,9 @@ const (
 
 type InstancePlan struct {
 	InstanceObservation
+	// ReplacementToken identifies one physical-reader replacement episode. It
+	// is rendered into the Pod template so a new token causes one rollout.
+	ReplacementToken     string
 	Healthy              bool
 	ReadOnly             bool
 	ReadOnlyKnown        bool

@@ -87,8 +87,9 @@ flowchart LR
   - Determines role from `session_id` (`MASTER_SESSION_ID` = Writer).
   - Instance endpoints are generated deterministically as `{instanceName}.{domainName}`.
   - RDS metadata assists SQL discovery: it enriches AZ and `DbiResourceId` (the physical instance identity) for status, and when fresh metadata confirms a Reader instance is `deleting`, the operator detaches it from traffic immediately instead of waiting out the debounce. The topology truth is always `aurora_replica_status()`.
-  - Topology changes such as failover and reader add/delete pull the metadata refresh forward instead of waiting for the periodic interval, and a completed refresh is consumed in the same decision pass.
-  - RDS API failures or timeouts do not affect normal Discovery. Without metadata, the operator keeps going on SQL discovery and the debounce policy alone.
+  - Topology changes such as failover and reader add/delete pull the metadata refresh forward instead of waiting for the periodic interval. Normal hints are coalesced for 1 second; evidence-gate and Blue/Green requests are urgent and bypass that window. Every request remains asynchronous.
+  - RDS API failures or timeouts do not make normal SQL Discovery untrusted. A reappeared Reader's identity gate classifies fresh `available` metadata with a non-empty `DbiResourceId` as `Same` or `Replacement`. If its bounded `Prefer` budget expires, the operator assumes `Replacement` and rolls that Reader workload once. Reader traffic remains governed only by monitor health and all-Pod readiness.
+  - Blue/Green deployment metadata is checked on its own `5m` interval. After source 1 opens a suspicion window, the operator requests one asynchronous refresh (`1500ms`, one accepted attempt) and continues watching the green-writer read-write signal even if metadata is late. Static AWS member pairs are normalized against the current source and green Writer roles, so a failover on the green cluster cannot point the Writer switch at a green Reader.
 
 - **Rendering**
   - Creates one ConfigMap, Deployment, and Service per discovered Aurora DB instance.
@@ -444,6 +445,8 @@ Endpoint generation rules:
 
 `spec.discovery.interval` defaults to `3s` to follow Aurora failover quickly. This only raises the Aurora topology query frequency. AWS RDS metadata is refreshed by the operator process's shared metadata worker, which pulls the refresh forward on topology changes and feeds a completed refresh into the same decision pass. RDS API failures or timeouts do not affect normal Discovery.
 
+RDS metadata use is explicit on three axes: `Dispatch` (`Periodic`, `Coalesced`, or `Urgent`), `Dependency` (`Prefer` or `Require`), and the exact dependent `Scope`. `Urgent` only skips the 1-second worker coalesce window; it never waits inside reconcile. `Require` can hold only its named action and never the whole reconcile. Effective dispatch, dependency, scope, accepted requests, deadlines, outcomes, identity results, and queue failures are exposed in `status.rdsMetadataGates`.
+
 The operator does not infer the AWS region from `spec.discovery.domainName`. RDS metadata lookups use the operator process flag `--aws-region`, so this region must match the region of the Aurora cluster that `domainName` points at. For multi-region operation, run a separate operator deployment per region.
 
 #### `spec.monitor`
@@ -476,7 +479,11 @@ TLS from PgBouncer to Aurora can be configured through PgBouncer settings such a
 - `Rollout`: target agent configuration이 바뀌면 모든 Deployment를 일반 Kubernetes rolling update로 갱신한다.
 - `Smart`: reader Deployment를 instance 이름순으로 하나씩 갱신하고 fixed writer를 마지막에 갱신한다. writer로 승격돼 `traffic=none`인 이전 reader도 retention이 끝나기 전에는 reader 순서에 포함한다. 앞 Deployment가 healthy 상태이고 현재 desired generation을 agent가 ack한 뒤에만 다음 Deployment로 진행한다.
 
-operator는 `agent` init container와 sidecar의 image, command, environment, mount, probe를 hash로 만들어 Deployment와 Pod template에 `pgbouncer-aurora.io/agent-config-hash`로 기록한다. 이 값이 rollout 신호다. PgBouncer desired ConfigMap의 내용과 generation은 이 hash에 넣지 않으므로 failover와 일반 config apply는 Pod rollout 없이 agent의 RELOAD 경로로 처리된다.
+operator는 contract version과 `agent` init container·sidecar의 image, command, environment, mount, probe를 hash로 만들어 Deployment와 Pod template에 `pgbouncer-aurora.io/agent-config-hash`로 기록한다. 이 값이 rollout 신호다. PgBouncer desired ConfigMap의 내용과 generation은 이 hash에 넣지 않으므로 failover와 일반 config apply는 Pod rollout 없이 agent의 RELOAD 경로로 처리된다.
+
+agent contract 호환성은 upgrade 정책과 별개다. operator는 기존 agent Pod가 보고한 `supportedContractVersion`이 자신의 contract version과 정확히 같은지 매 reconcile에서 확인한다. 기존 Pod가 ack를 아직 쓰지 않았거나 version이 다르면 `status.agentCompatibility`와 `AgentContractCompatible` condition에 원인을 기록하고, topology·Service·ConfigMap 등 일반 CR 변경은 마지막 정상 상태에서 멈춘다. agent Pod가 하나도 없는 최초 bootstrap만 생성 경로를 열어 둔다. `Rollout`과 `Smart`는 freeze 중에도 agent init/sidecar 설정만 갱신해 호환성을 복구할 수 있고, `None`은 기존 Deployment를 바꾸지 않으므로 호환되는 agent가 배포될 때까지 freeze를 유지한다.
+
+전체 Deployment별 upgrade 관측은 operator 기동 후 첫 reconcile, 관련 spec/target 변경, 진행 중인 `Smart`, cron window 도래, contract 상태 전이에만 실행한다. 평상시 topology·health reconcile은 저장된 `status.agentUpgrade`를 유지하고 Deployment별 Pod 조회를 반복하지 않는다.
 
 `upgradeWindow`가 비어 있으면 `Smart`의 순서 제어만 적용되고 시간 제한은 없다. 값이 있으면 cron과 일치하는 1분 동안만 다음 Deployment를 시작한다. 예를 들어 `CRON_TZ=Asia/Seoul 0 2 * * *`는 매일 KST 02:00부터 02:00:59까지 한 단계를 시작할 수 있다. 진행 상태는 `status.agentUpgrade`에서 확인한다. 같은 mutable tag를 다시 push해도 Kubernetes spec만으로 새 image digest를 알 수 없으므로 agent release에는 새 tag나 digest reference를 사용한다.
 
@@ -578,6 +585,13 @@ Because direct per-instance targeting depends on per-instance Services, a per-in
 | `spec.topologyPolicy.removeAfterMissingCount` | No | `3` | count | Minimum consecutive discovery misses before a missing instance can be removed from role Service traffic. |
 | `spec.topologyPolicy.removeAfterMissingSeconds` | No | `10` | seconds | Minimum elapsed time since the first discovery miss before a missing instance can be removed from role Service traffic. Both count and seconds must be satisfied. |
 | `spec.topologyPolicy.removedInstanceRetention` | No | `1h` | Go duration | How long to retain a removed instance's ConfigMap/Deployment/Service before deletion. |
+| `spec.topologyPolicy.rdsMetadata.defaultPolicy` | No | `Prefer` | enum | Default RDS evidence posture. One of `Prefer` or `Require`; scenario defaults below override it. |
+| `spec.topologyPolicy.rdsMetadata.readerReappearance.policy` | No | `Prefer` | enum | Reconciles a reappeared Reader's physical identity independently of traffic admission. Fresh evidence records `Same` or `Replacement`; `Prefer` exhaustion assumes `Replacement` and rolls the workload once. |
+| `spec.topologyPolicy.rdsMetadata.readerReappearance.maxWait` | No | `10s` | Go duration | Reader identity refresh budget. The first of this deadline or `maxAttempts` ends active retries. Monitor health and all-Pod readiness continue to govern traffic. |
+| `spec.topologyPolicy.rdsMetadata.readerReappearance.maxAttempts` | No | `3` | accepted worker attempts | Maximum accepted RDS worker refreshes for one Reader reappearance. Queue-full requests do not count. |
+| `spec.topologyPolicy.rdsMetadata.blueGreenSource1.policy` | No | `Prefer` | fixed enum | Fixed to `Prefer`. RDS evidence is requested only after source 1 opens the Blue/Green suspicion window and never blocks green-writer condition 3. |
+| `spec.topologyPolicy.rdsMetadata.blueGreenSource1.maxWait` | No | `1500ms` | Go duration | Observation budget for the source-1 refresh. Reconcile does not synchronously wait for it. |
+| `spec.topologyPolicy.rdsMetadata.blueGreenSource1.maxAttempts` | No | `1` | accepted worker attempts | One high-priority asynchronous refresh per suspicion window. |
 
 > [!NOTE]
 > When an Aurora cluster has only one Writer and one Reader, and the application uses driver-side role checks, prefer `preferSecondary` or `any` targets for Reader connections. During Aurora failover there can be a short period with no available Reader. If the driver strictly requires `secondary`/`read-only`, connections can keep failing until the demoted instance returns as a Reader.
@@ -623,6 +637,7 @@ Only the public operational flags are listed below. Discovery/Monitor execution 
 | `--operator-claim-renew-interval` | `OPERATOR_CLAIM_RENEW_INTERVAL` or `10s` | Go duration | Renew interval for per-CR ownership claim Leases. |
 | `--aws-region` | `""` | AWS region | Single AWS region for RDS metadata lookups. Must match the Aurora region the managed CRs use. The default manifest sets `ap-northeast-2`. |
 | `--rds-metadata-refresh-interval` | `RDS_METADATA_REFRESH_INTERVAL` or `1m` | Go duration | Shared RDS metadata refresh interval for AZ/`DbiResourceId` enrichment. Values below `10s` are clamped to `10s`. |
+| `--blue-green-metadata-refresh-interval` | `BLUE_GREEN_METADATA_REFRESH_INTERVAL` or `5m` | Go duration | Independent interval for Blue/Green deployment discovery and role-aware member mapping. It is not calculated from the general metadata interval. Values below `10s` are clamped. |
 | `--aws-api-qps` | `AWS_API_QPS` or `1` | requests/sec | Defensive AWS API limiter for the shared metadata worker. Normal load is already bounded by cluster de-duplication and the refresh interval. |
 | `--aws-api-burst` | `AWS_API_BURST` or `1` | requests | Defensive AWS API limiter burst. |
 | `--workers-per-cr` | `WORKERS_PER_CR` or `10` | count | Maximum concurrent backend monitor probes within one CR. The monitor creates only as many worker goroutines as the current backend count requires. |

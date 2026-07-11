@@ -46,6 +46,10 @@ func TestCoordinatedOutageOpensSuspicionWhenWriterIdentityIsStable(t *testing.T)
 	if out.BlueGreen.Confirmed || !out.BlueGreen.Suspected {
 		t.Fatalf("coordinated outage must open suspicion, not confirm: %+v", out.BlueGreen)
 	}
+	if out.BlueGreen.MetadataPolicy.Dependency != v1alpha1.RDSMetadataPrefer ||
+		out.BlueGreen.MetadataPolicy.Scope != v1alpha1.RDSMetadataScopeBlueGreenSource1 {
+		t.Fatalf("source 1 evidence must remain Prefer and scoped: %+v", out.BlueGreen.MetadataPolicy)
+	}
 }
 
 func TestCoordinatedOutageWithWriterChangeBelongsToFailover(t *testing.T) {
