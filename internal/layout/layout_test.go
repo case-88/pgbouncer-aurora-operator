@@ -1,0 +1,93 @@
+// The layout lock: this repository's Go files are fixed to the list
+// below. Adding, renaming, or removing a Go file fails go test until the
+// planning document and this list are changed together, on purpose.
+package layout
+
+import (
+	"io/fs"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+)
+
+var fixed = []string{
+	"api/v1alpha1/deepcopy.go",
+	"api/v1alpha1/types.go",
+	"api/v1alpha1/types_test.go",
+	"cmd/agent/main.go",
+	"cmd/manager/main.go",
+	"internal/agent/admin.go",
+	"internal/agent/agent.go",
+	"internal/agent/agent_test.go",
+	"internal/apply/apply.go",
+	"internal/apply/apply_test.go",
+	"internal/apply/config.go",
+	"internal/apply/status.go",
+	"internal/apply/workload.go",
+	"internal/contract/contract.go",
+	"internal/contract/contract_test.go",
+	"internal/control/bluegreen.go",
+	"internal/control/control.go",
+	"internal/control/control_test.go",
+	"internal/control/evidence.go",
+	"internal/control/failover.go",
+	"internal/control/readers.go",
+	"internal/control/upgrade.go",
+	"internal/layout/layout_test.go",
+	"internal/observe/kube.go",
+	"internal/observe/monitor.go",
+	"internal/observe/observe.go",
+	"internal/observe/observe_test.go",
+	"internal/observe/rds.go",
+	"internal/observe/sql.go",
+	"internal/runtime/acceptance_test.go",
+	"internal/runtime/reconcile.go",
+	"internal/runtime/reconcile_test.go",
+	"internal/runtime/schedule.go",
+}
+
+func TestLayoutIsFixed(t *testing.T) {
+	var got []string
+	for _, root := range []string{"api", "cmd", "internal"} {
+		err := filepath.WalkDir(filepath.Join("../..", root), func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() || !strings.HasSuffix(path, ".go") {
+				return nil
+			}
+			rel, err := filepath.Rel("../..", path)
+			if err != nil {
+				return err
+			}
+			got = append(got, filepath.ToSlash(rel))
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", root, err)
+		}
+	}
+	sort.Strings(got)
+	want := append([]string(nil), fixed...)
+	sort.Strings(want)
+
+	wantSet := make(map[string]bool, len(want))
+	for _, f := range want {
+		wantSet[f] = true
+	}
+	gotSet := make(map[string]bool, len(got))
+	for _, f := range got {
+		gotSet[f] = true
+	}
+	for _, f := range want {
+		if !gotSet[f] {
+			t.Errorf("missing fixed file: %s", f)
+		}
+	}
+	for _, f := range got {
+		if !wantSet[f] {
+			t.Errorf("unexpected go file (the layout is fixed; change the planning document first): %s", f)
+		}
+	}
+}

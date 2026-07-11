@@ -1,5 +1,0 @@
-# Control Helm's resource-policy annotation on the CRD.
-resourcePolicy:
-  # Keep the CRD when this Helm release is uninstalled. This is the safe default
-  # because deleting the CRD also deletes every PgBouncerAurora custom resource.
-  keep: true

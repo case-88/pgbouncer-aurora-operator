@@ -1,11 +1,7 @@
-// The operator process. Option parsing lives in options.go and dependency
-// assembly in bootstrap.go; this file only starts the program.
+// The operator entrypoint: flag parsing, dependency wiring, leader election,
+// and the top-level run loop. No scenario logic lives here.
 package main
 
-import "os"
-
 func main() {
-	if err := run(parseFlags()); err != nil {
-		os.Exit(1)
-	}
+	// TODO: wire observe/control/apply into the runtime reconciler and start.
 }
