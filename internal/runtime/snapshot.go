@@ -90,23 +90,6 @@ func (r *PgBouncerAuroraReconciler) observe(ctx context.Context, resource *v1alp
 	// of SQL discovery or traffic admission. Advance its persisted gate before
 	// control builds the workload plan.
 	r.advanceReaderMetadataGates(resource, obs.discovery, now, log)
-	// Only a fresh, trusted run that actually changed topology triggers the
-	// event log and an early RDS-metadata refresh (the Reader Add / Failover /
-	// Blue-Green cases where fresh AZ/DBI/ARN is worth fetching sooner).
-	if obs.discoveryRan && obs.discovery.Trusted && topologyChanged(obs.discovery.Instances, resource.Status.LastKnownTopology.Instances) {
-		writer := domain.CountDiscoveredRole(obs.discovery.Instances, domain.RoleWriter)
-		reader := domain.CountDiscoveredRole(obs.discovery.Instances, domain.RoleReader)
-		logging.Info(log, logging.Event{
-			Summary: "topology change detected",
-			Detail:  discoveryTopologyMessage(obs.discovery.Instances, resource.Status.LastKnownTopology.Instances, writer, reader),
-			Attrs: []any{
-				"instances", len(obs.discovery.Instances),
-				"writer", writer,
-				"reader", reader,
-			},
-		})
-		requestRDSMetadataRefresh(r.RDSMetadataRequests, resource, obs.discovery, resource.Status.LastKnownTopology.Instances, r.BlueGreenCache, log)
-	}
 	obs.readyCounts, err = r.observer().ReadyPodCountsForDiscovery(ctx, resource, obs.discovery.Instances)
 	if err != nil {
 		return obs, err
@@ -195,31 +178,6 @@ func enabledDiscoveryInstances(resource *v1alpha1.PgBouncerAurora, instances []d
 		out = append(out, instance)
 	}
 	return out
-}
-
-// topologyChanged reports whether the freshly observed instance set differs from
-// the last known topology recorded in status — the trigger for topology events
-// and an early RDS-metadata refresh.
-func topologyChanged(instances []domain.InstanceObservation, statuses []v1alpha1.InstanceTopologyStatus) bool {
-	if len(instances) != len(statuses) {
-		return true
-	}
-	statusByName := make(map[string]v1alpha1.InstanceTopologyStatus, len(statuses))
-	for _, status := range statuses {
-		statusByName[status.InstanceName] = status
-	}
-	for _, instance := range instances {
-		status, ok := statusByName[instance.Name]
-		if !ok ||
-			status.Endpoint != instance.Endpoint ||
-			status.Port != instance.Port ||
-			status.Role != instance.Role ||
-			status.AvailabilityZone != instance.AvailabilityZone ||
-			status.DbiResourceId != instance.DbiResourceId {
-			return true
-		}
-	}
-	return false
 }
 
 func topologyStatus(instances []domain.InstanceObservation) []v1alpha1.InstanceTopologyStatus {

@@ -63,6 +63,13 @@ type WriterTarget struct {
 	DrainMillis             int
 	PausePhaseTimeoutMillis int
 	TimeoutSeconds          int
+	// CommittedPhysicalTarget identifies the database behind the coordinate.
+	// It is used to distinguish an address representation change from a target
+	// change during a blue/green settle.
+	CommittedPhysicalTarget string
+	CommittedCoordinate     string
+	CoordinateKind          CoordinateKind
+	ReturnToSourceAllowed   bool
 }
 
 // AgentTuning is the operator-configurable timing (all in milliseconds) the
@@ -95,10 +102,90 @@ type BlueGreenSwitch struct {
 	Targets map[string]GreenTarget
 }
 
+// BlueGreenVerdict is the complete blue/green decision for one observation.
+// It owns both switch evidence and the fixed-writer action so the composer
+// does not calculate a failover writer and then let a second function mutate
+// that decision through a partially composed Decision.
+type BlueGreenVerdict struct {
+	Switch        BlueGreenSwitch
+	Writer        WriterTarget
+	FailoverOwned bool
+}
+
+// ReaderLifecycleVerdict is the complete reader-side topology result for one
+// observation. Plan contains membership, traffic and fallback intent; State
+// classifies missing readers into preserve, detach and deletion phases for
+// consumers that execute cleanup and traffic actions.
+type ReaderLifecycleVerdict struct {
+	Plan  Output
+	State InstanceLifecycleState
+}
+
+// TopologyTransitionEvent is the operator-facing classification of a change
+// between the last applied membership and the current control plan.
+type TopologyTransitionEvent string
+
+const (
+	TopologyTransitionNone          TopologyTransitionEvent = ""
+	TopologyTransitionFailover      TopologyTransitionEvent = "failover"
+	TopologyTransitionReaderChanged TopologyTransitionEvent = "reader_membership_changed"
+	TopologyTransitionReaderAdded   TopologyTransitionEvent = "reader_added"
+	TopologyTransitionReaderRemoved TopologyTransitionEvent = "reader_removed"
+)
+
+// TopologyTransitionVerdict is the complete topology-change classification for
+// one decision. Runtime uses it for logging and apply narration; it must not
+// reconstruct the event from the plan a second time.
+type TopologyTransitionVerdict struct {
+	Event          TopologyTransitionEvent
+	OldWriter      string
+	NewWriter      string
+	AddedReaders   []string
+	RemovedReaders []string
+}
+
+// TopologyInstanceChange contains raw before/after facts for one instance.
+// Runtime may format these facts for logs, but does not decide what changed.
+type TopologyInstanceChange struct {
+	InstanceName     string
+	PreviousRole     v1alpha1.Role
+	CurrentRole      v1alpha1.Role
+	PreviousEndpoint string
+	CurrentEndpoint  string
+	PreviousPort     int32
+	CurrentPort      int32
+	PreviousAZ       string
+	CurrentAZ        string
+	PreviousDbiID    string
+	CurrentDbiID     string
+}
+
+// DiscoveryTopologyVerdict is the pure diff between the last known topology
+// and the current SQL discovery result. It is also the single trigger fact for
+// topology-change logging, health refresh, and early RDS metadata refresh.
+type DiscoveryTopologyVerdict struct {
+	Changed          bool
+	PreviousWriter   string
+	CurrentWriter    string
+	OldWriterMissing bool
+	Added            []string
+	Removed          []string
+	JoinedReaders    []string
+	MissingReaders   []string
+	JoinedWriters    []string
+	MissingWriters   []string
+	ChangedInstances []TopologyInstanceChange
+	WriterCount      int
+	ReaderCount      int
+}
+
 // GreenTarget carries a blue instance's green counterpart's raw coordinate
 // signals so the consumer can pick the host to publish and apply the ridge
 // freeze from the deployment's current backend host.
 type GreenTarget struct {
+	// PhysicalIdentity is the role-aware green member identity, independent of
+	// whether the published coordinate is its IP or endpoint name.
+	PhysicalIdentity string
 	// IP is the green member's discovered VPC-internal IP ("" if none yet).
 	IP string
 	// IPReachable is whether that IP answered a direct probe this pass.
@@ -109,11 +196,19 @@ type GreenTarget struct {
 	Port int32
 }
 
+type CoordinateKind string
+
+const (
+	CoordinateCanonical CoordinateKind = "canonical"
+	CoordinateDirectIP  CoordinateKind = "direct-ip"
+	CoordinateDNS       CoordinateKind = "dns"
+)
+
 // Decision is the composed desired state of one reconcile round.
 type Decision struct {
-	// Reader membership, traffic, fallback, and lifecycle come from the
-	// inherited v0.2 planner unchanged.
-	Planner Output
+	Reader            ReaderLifecycleVerdict
+	Topology          TopologyTransitionVerdict
+	DiscoveryTopology DiscoveryTopologyVerdict
 
 	Writer    WriterTarget
 	BlueGreen BlueGreenSwitch
@@ -141,6 +236,9 @@ type Input struct {
 	// failover fast-path to promote a new writer only once its pod is Ready.
 	ReadyCounts map[string]int32
 	Now         metav1.Time
+	// AgentCompatibility carries the observe-derived contract lifecycle facts
+	// into topology planning without making runtime re-derive traffic policy.
+	AgentCompatibility AgentCompatibilityDecision
 }
 
 type Output struct {

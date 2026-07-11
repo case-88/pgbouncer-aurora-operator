@@ -211,6 +211,7 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 	blueGreenCache := observe.NewBlueGreenCache()
 	dbFactory := postgres.SQLDBFactory{}
 	scheduleEvents := make(chan event.GenericEvent, 1024)
+	agentUpgradeEvents := make(chan event.GenericEvent, 1024)
 	rdsMetadataRequests := make(chan oprt.RDSMetadataRefreshRequest, 1024)
 	rdsMetadataCompletions := observe.NewRDSMetadataCompletions()
 	recorder := mgr.GetEventRecorder("pgbouncer-aurora-operator")
@@ -265,6 +266,7 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 		WatchName:               opts.watchTarget,
 		ReconcileMinInterval:    opts.reconcileMinInterval,
 		ScheduleEvents:          scheduleEvents,
+		AgentUpgradeEvents:      agentUpgradeEvents,
 		RDSMetadataRequests:     rdsMetadataRequests,
 		MetadataCompletions:     rdsMetadataCompletions,
 		Ownership:               ownership,
@@ -282,6 +284,7 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 		Client:              mgr.GetClient(),
 		APIReader:           kubernetesAPIReader,
 		Events:              scheduleEvents,
+		UpgradeEvents:       agentUpgradeEvents,
 		MetadataCompletions: rdsMetadataCompletions,
 		Namespace:           opts.watchNamespace,
 		WatchName:           opts.watchTarget,

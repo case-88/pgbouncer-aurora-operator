@@ -48,6 +48,9 @@ type AgentCompatibilityDecision struct {
 	// PendingAckPods are new, not-yet-serving Pods of a rollout: a transition
 	// state that holds only their own Deployment's promotion.
 	PendingAckPods []string
+	// PendingAckInstances maps pending Pods to their managed instance so the
+	// reader lifecycle verdict can withhold only the affected reader workload.
+	PendingAckInstances []string
 	// ServingUnknownPods are routable right now without any ack — the
 	// operator cannot guarantee control over them.
 	ServingUnknownPods []string
@@ -100,6 +103,9 @@ func DecideAgentCompatibility(in AgentCompatibilityInput) AgentCompatibilityDeci
 				decision.ServingUnknownPods = append(decision.ServingUnknownPods, pod.Pod)
 			} else {
 				decision.PendingAckPods = append(decision.PendingAckPods, pod.Pod)
+				if pod.Instance != "" {
+					decision.PendingAckInstances = append(decision.PendingAckInstances, pod.Instance)
+				}
 			}
 			continue
 		}

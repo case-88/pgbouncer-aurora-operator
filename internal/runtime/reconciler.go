@@ -44,6 +44,7 @@ type PgBouncerAuroraReconciler struct {
 	WatchName               string
 	ReconcileMinInterval    time.Duration
 	ScheduleEvents          <-chan event.GenericEvent
+	AgentUpgradeEvents      <-chan event.GenericEvent
 	RDSMetadataRequests     chan<- RDSMetadataRefreshRequest
 	MetadataCompletions     *observe.RDSMetadataCompletions
 	Ownership               *OwnershipManager
@@ -101,6 +102,14 @@ func (r *PgBouncerAuroraReconciler) getFreshResource(ctx context.Context, key ty
 // health and CR status are observations layered on top, never the source of
 // truth.
 func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	return r.reconcile(ctx, req, false)
+}
+
+func (r *PgBouncerAuroraReconciler) reconcileAgentUpgrade(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	return r.reconcile(ctx, req, true)
+}
+
+func (r *PgBouncerAuroraReconciler) reconcile(ctx context.Context, req ctrl.Request, agentUpgradeTrigger bool) (ctrl.Result, error) {
 	// This operator is single-CR scoped; ignore events for any other name so
 	// multiple operators can each own a distinct CR without fighting.
 	if !r.matchesWatchName(req.Name) {
@@ -176,13 +185,25 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	if obs.discoveryRan && obs.discovery.Trusted && decision.DiscoveryTopology.Changed {
+		logging.Info(log, logging.Event{
+			Summary: "topology change detected",
+			Detail:  discoveryTopologyMessage(decision.DiscoveryTopology),
+			Attrs: []any{
+				"instances", len(obs.discovery.Instances),
+				"writer", decision.DiscoveryTopology.WriterCount,
+				"reader", decision.DiscoveryTopology.ReaderCount,
+			},
+		})
+		requestRDSMetadataRefresh(r.RDSMetadataRequests, resource, obs.discovery, resource.Status.LastKnownTopology.Instances, r.BlueGreenCache, log)
+	}
 	if fwCtx != nil {
 		r.logBlueGreenBackendCoordinates(resource, fwCtx.bgObs, log)
 	}
 	resource = resource.DeepCopy()
 	resource.Status.FailoverWindow = decision.FailoverWindow
 	r.registerFastModeWindow(resource, now)
-	topologyPlan := r.stripPerInstanceWriterMembership(decision.Planner)
+	topologyPlan := r.stripPerInstanceWriterMembership(decision.Reader.Plan)
 	// The control layer is pure and never logs; its decision reasoning surfaces
 	// here at V(1) under the decide voice so the "why" behind a writer/reader/
 	// fallback/blue-green choice is visible with --zap-devel. Event-driven:
@@ -234,7 +255,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 	agentUpgradeProjection := agentUpgradeProjection{Status: resource.Status.AgentUpgrade}
 	upgradeTopologyIdle := agentUpgradeTopologyIdle(resource, decision, now.Time)
-	if upgradeTopologyIdle && r.AgentUpgradeRuns.Consume(req.NamespacedName, now.Time) {
+	if agentUpgradeTrigger && upgradeTopologyIdle && r.AgentUpgradeRuns.Consume(req.NamespacedName, now.Time) {
 		agentUpgradeProjection, err = r.planAgentUpgrade(ctx, resource, topologyPlan, fwCtx, managedDeployments, retiredReaders, now)
 		if err != nil {
 			return ctrl.Result{}, err
@@ -243,9 +264,9 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			agentUpgradeProjection.Status.Phase != v1alpha1.AgentUpgradePhaseComplete {
 			r.AgentUpgradeRuns.ScheduleAfter(req.NamespacedName, agentUpgradeContinuationInterval)
 		}
-	} else if !upgradeTopologyIdle && r.AgentUpgradeRuns.Pending(req.NamespacedName) {
-		// Keep a scheduled upgrade request alive without allowing a failover or
-		// blue/green pass to consume it or re-enqueue it on every scheduler tick.
+	} else if agentUpgradeTrigger && !upgradeTopologyIdle && r.AgentUpgradeRuns.Pending(req.NamespacedName) {
+		// Keep the scheduler-owned trigger alive. The next scheduler tick will
+		// send another upgrade-only event after the topology window closes.
 		r.AgentUpgradeRuns.ScheduleAfter(req.NamespacedName, agentUpgradeContinuationInterval)
 	}
 	plan := control.EnforceAgentCompatibility(topologyPlan, compatibility)
@@ -275,7 +296,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 
 	missingInstances := obs.missing
-	shouldApply, applyReason, applyDetail, err := r.shouldApplyPlan(ctx, resource, plan, agentUpgrade, missingInstances, obs.discoveryRan, obs.monitorRan, now, retiredReaders)
+	shouldApply, applyReason, applyDetail, err := r.shouldApplyPlan(ctx, resource, plan, decision.Reader, agentUpgrade, missingInstances, obs.discoveryRan, obs.monitorRan, now, retiredReaders)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -323,7 +344,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 	} else {
 		if shouldApply {
-			missingInstances, err = r.applyPlan(ctx, resource, plan, obs, fwCtx, agentUpgrade, topologyEventReportForMode(resource, plan, r.writerEnabled()), applyReason, applyDetail, now, log, retiredReaders)
+			missingInstances, err = r.applyPlan(ctx, resource, plan, decision.Reader, obs, fwCtx, agentUpgrade, decision.Topology, applyReason, applyDetail, now, log, retiredReaders)
 			if err != nil {
 				if IsNotClaimOwner(err) {
 					return ctrl.Result{}, nil
@@ -360,7 +381,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 		return ctrl.Result{}, err
 	}
-	if err := r.updateStatus(ctx, resource, obs.discovery, plan, agentUpgradeProjection.Status, missingInstances, obs.discoveryRan, obs.discoveryFailed, obs.monitorRan, obs.monitorErr, now, retiredReaders.Statuses); err != nil {
+	if err := r.updateStatus(ctx, resource, obs.discovery, plan, agentUpgradeProjection.Status, missingInstances, obs.discoveryRan, obs.discoveryFailed, obs.monitorRan, obs.monitorErr, now, decision, retiredReaders.Statuses); err != nil {
 		logging.Error(log, logging.Event{
 			Summary: "status update failed",
 			Err:     err,
@@ -378,10 +399,9 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		// scheduler stalls entirely.
 		result = ctrl.Result{RequeueAfter: scheduledModeSafetyRequeue(resource)}
 	}
-	if agentUpgradeProjection.Status.CurrentDeployment != "" &&
-		agentUpgradeProjection.Status.Phase != v1alpha1.AgentUpgradePhaseComplete {
-		result.RequeueAfter = soonerRequeueAfter(result.RequeueAfter, agentUpgradeContinuationInterval)
-	}
+	// Active agent rollouts are re-triggered by Scheduler through the dedicated
+	// upgrade channel. A normal reconcile requeue must not become an upgrade
+	// trigger.
 	result.RequeueAfter = soonerRequeueAfter(result.RequeueAfter, rdsMetadataGateRequeueAfter(resource, metav1.Now()))
 	logging.Debug(log, logging.Event{
 		Summary: "reconcile completed",
@@ -489,9 +509,27 @@ func (r *PgBouncerAuroraReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.ScheduleEvents != nil {
 		builder = builder.WatchesRawSource(source.Channel(r.ScheduleEvents, &handler.EnqueueRequestForObject{}))
 	}
-	return builder.
+	if err := builder.
 		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: r.maxConcurrentReconciles()}).
-		Complete(r)
+		Complete(r); err != nil {
+		return err
+	}
+	if r.AgentUpgradeEvents == nil {
+		return nil
+	}
+	return ctrl.NewControllerManagedBy(mgr).
+		Named("pgbounceraurora-agent-upgrade").
+		WatchesRawSource(source.Channel(r.AgentUpgradeEvents, &handler.EnqueueRequestForObject{})).
+		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: r.maxConcurrentReconciles()}).
+		Complete(&agentUpgradeReconciler{parent: r})
+}
+
+type agentUpgradeReconciler struct {
+	parent *PgBouncerAuroraReconciler
+}
+
+func (r *agentUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	return r.parent.reconcileAgentUpgrade(ctx, req)
 }
 
 func (r *PgBouncerAuroraReconciler) maxConcurrentReconciles() int {

@@ -264,7 +264,7 @@ func isLegacyRoleService(resource *v1alpha1.PgBouncerAurora, service *corev1.Ser
 //  7. apply role Services last.
 //
 // It returns the missing-instance set, updated if cleanup removed entries.
-func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, obs observation, fwCtx *writerContext, agentUpgrade control.AgentUpgradePlan, eventReport topologyEventLog, applyReason string, applyDetail string, now metav1.Time, log logr.Logger, retiredReaders ...control.RetiredReaderPlan) ([]v1alpha1.MissingInstanceStatus, error) {
+func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, readerLifecycle control.ReaderLifecycleVerdict, obs observation, fwCtx *writerContext, agentUpgrade control.AgentUpgradePlan, eventReport topologyEventLog, applyReason string, applyDetail string, now metav1.Time, log logr.Logger, retiredReaders ...control.RetiredReaderPlan) ([]v1alpha1.MissingInstanceStatus, error) {
 	missingInstances := obs.missing
 	retiredReaderPlan := control.RetiredReaderPlan{}
 	if len(retiredReaders) > 0 {
@@ -304,7 +304,7 @@ func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1a
 	// then reconcile the Deployment templates. The live patch is the fast,
 	// rollout-free path; the template apply below is what makes the change
 	// durable across pod restarts.
-	if err := r.patchPodMembership(ctx, resource, plan, applyMissingInstances, now); err != nil {
+	if err := r.patchPodMembershipForLifecycle(ctx, resource, plan, readerLifecycle); err != nil {
 		logging.Error(log, logging.Event{
 			Summary: "pod membership patch failed",
 			Detail:  "failed to patch live Pod labels to converge Service membership immediately",
@@ -320,7 +320,7 @@ func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1a
 		})
 		return missingInstances, err
 	}
-	if err := r.patchMissingPreviousWriterTemplates(ctx, resource, plan, applyMissingInstances, now); err != nil {
+	if err := r.patchMissingPreviousWriterTemplates(ctx, resource, plan, readerLifecycle); err != nil {
 		logging.Error(log, logging.Event{
 			Summary: "missing writer template patch failed",
 			Detail:  "failed to patch templates staging a previous writer that vanished from discovery as a reader",
@@ -328,7 +328,7 @@ func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1a
 		})
 		return missingInstances, err
 	}
-	if err := r.detachRetainedInstanceTemplates(ctx, resource, plan, applyMissingInstances, now); err != nil {
+	if err := r.detachRetainedInstanceTemplates(ctx, resource, readerLifecycle); err != nil {
 		logging.Error(log, logging.Event{
 			Summary: "retained instance detach failed",
 			Detail:  "failed to patch templates detaching a retained instance from traffic",
@@ -336,7 +336,7 @@ func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1a
 		})
 		return missingInstances, err
 	}
-	updatedMissing, err := r.cleanupRemovedInstanceResources(ctx, resource, obs.discovery, plan, obs.discoveryRan, missingInstances, now)
+	updatedMissing, err := r.cleanupRemovedInstanceResources(ctx, resource, obs.discovery, readerLifecycle.State, obs.discoveryRan, missingInstances)
 	if err != nil {
 		logging.Error(log, logging.Event{
 			Summary: "removed instance cleanup failed",
@@ -375,7 +375,7 @@ func (r *PgBouncerAuroraReconciler) applyPlan(ctx context.Context, resource *v1a
 		resource.Status.LastAppliedMembership.Writer, desiredWriter,
 		resource.Status.LastAppliedMembership.Reader, plan.Membership.Reader)...)
 	applyFields = append(applyFields, applyTargetFields(plan, desiredWriter)...)
-	applyFields = append(applyFields, trafficDetachFields(resource, plan, applyMissingInstances, now)...)
+	applyFields = append(applyFields, trafficDetachFieldsForLifecycle(resource, plan, applyMissingInstances, now, readerLifecycle)...)
 	if eventReport.Event != "" {
 		applyFields = append(applyFields, "cause", applyReason)
 		logging.Info(log, logging.Event{

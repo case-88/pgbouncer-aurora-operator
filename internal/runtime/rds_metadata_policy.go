@@ -261,7 +261,7 @@ func logRDSMetadataGateTransition(log logr.Logger, before, after v1alpha1.RDSMet
 			"deadline", metadataGateDeadline(after),
 			"observedDbiResourceId", valueOrNone(after.ObservedDbiResourceId),
 			"identityResult", valueOrNone(string(after.IdentityResult)),
-			"evidenceRefreshedAt", metadataGateEvidenceRefreshedAt(after),
+			"metadataRefreshStartedAt", metadataGateRefreshStartedAt(after),
 		},
 	})
 }
@@ -273,7 +273,7 @@ func metadataGateDeadline(status v1alpha1.RDSMetadataGateStatus) string {
 	return status.Deadline.Time.Format(time.RFC3339Nano)
 }
 
-func metadataGateEvidenceRefreshedAt(status v1alpha1.RDSMetadataGateStatus) string {
+func metadataGateRefreshStartedAt(status v1alpha1.RDSMetadataGateStatus) string {
 	if status.EvidenceRefreshedAt == nil {
 		return "none"
 	}

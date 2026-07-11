@@ -231,7 +231,7 @@ func TestDiscoveryTopologyMessageDescribesFailover(t *testing.T) {
 	}
 	// old writer vanished from discovery at detection time
 	instances := []domain.InstanceObservation{{Name: "pg-poc-0", Role: domain.RoleWriter}}
-	got := discoveryTopologyMessage(instances, previous, 1, 0)
+	got := discoveryTopologyMessage(control.DecideDiscoveryTopology(instances, previous))
 	want := "failover detected: writer pg-poc-1 -> pg-poc-0, old writer missing from discovery (now 1w/0r)"
 	if got != want {
 		t.Fatalf("failover message = %q, want %q", got, want)
@@ -242,7 +242,7 @@ func TestDiscoveryTopologyMessageDescribesFailover(t *testing.T) {
 		{Name: "pg-poc-0", Role: domain.RoleWriter},
 		{Name: "pg-poc-1", Role: domain.RoleReader},
 	}
-	got = discoveryTopologyMessage(instances, previous, 1, 1)
+	got = discoveryTopologyMessage(control.DecideDiscoveryTopology(instances, previous))
 	if got != "failover detected: writer pg-poc-1 -> pg-poc-0 (now 1w/1r)" {
 		t.Fatalf("failover message with visible old writer = %q", got)
 	}
@@ -257,7 +257,7 @@ func TestDiscoveryTopologyMessageDescribesReaderJoinAndMissing(t *testing.T) {
 		{Name: "pg-poc-0", Role: domain.RoleWriter},
 		{Name: "pg-poc-2", Role: domain.RoleReader},
 	}
-	got := discoveryTopologyMessage(instances, previous, 1, 1)
+	got := discoveryTopologyMessage(control.DecideDiscoveryTopology(instances, previous))
 	want := "reader joined: pg-poc-2; reader missing from discovery: pg-poc-1 (now 1w/1r)"
 	if got != want {
 		t.Fatalf("reader change message = %q, want %q", got, want)

@@ -4,7 +4,6 @@ import (
 	"context"
 
 	appsv1 "k8s.io/api/apps/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -15,54 +14,7 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 )
 
-type topologyEventLog struct {
-	Event          string
-	OldWriter      string
-	NewWriter      string
-	AddedReaders   []string
-	RemovedReaders []string
-}
-
-// topologyEventReport classifies what the operator-facing change is this tick by
-// diffing last-applied membership against the plan, so a single event
-// (failover / reader_added / reader_removed / reader_membership_changed) can be
-// logged instead of a raw label churn. A writer swap takes priority over reader diffs.
-func topologyEventReport(resource *v1alpha1.PgBouncerAurora, plan control.Output) topologyEventLog {
-	return topologyEventReportForMode(resource, plan, false)
-}
-
-func topologyEventReportForMode(resource *v1alpha1.PgBouncerAurora, plan control.Output, writerMode bool) topologyEventLog {
-	previousWriter := domain.SingleString(resource.Status.LastAppliedMembership.Writer)
-	nextWriter := previousWriter
-	if desiredWriter, known := writerMembershipForComparison(plan, writerMode); known {
-		nextWriter = domain.SingleString(desiredWriter)
-	}
-	addedReaders := domain.StringSetDiff(plan.Membership.Reader, resource.Status.LastAppliedMembership.Reader)
-	removedReaders := domain.StringSetDiff(resource.Status.LastAppliedMembership.Reader, plan.Membership.Reader)
-	report := topologyEventLog{
-		OldWriter:      previousWriter,
-		NewWriter:      nextWriter,
-		AddedReaders:   addedReaders,
-		RemovedReaders: removedReaders,
-	}
-	if previousWriter != "" && nextWriter != "" && previousWriter != nextWriter {
-		report.Event = "failover"
-		return report
-	}
-	if len(addedReaders) > 0 && len(removedReaders) > 0 {
-		report.Event = "reader_membership_changed"
-		return report
-	}
-	if len(addedReaders) > 0 {
-		report.Event = "reader_added"
-		return report
-	}
-	if len(removedReaders) > 0 {
-		report.Event = "reader_removed"
-		return report
-	}
-	return report
-}
+type topologyEventLog = control.TopologyTransitionVerdict
 
 // patchMissingPreviousWriterTemplates handles the old writer that was demoted
 // during a failover but is no longer visible in discovery (so the normal
@@ -70,7 +22,7 @@ func topologyEventReportForMode(resource *v1alpha1.PgBouncerAurora, plan control
 // reader so a rollout drains its old writer connections. During an active
 // failover window the old writer is set traffic=false (protected: it can recover
 // and rejoin as a reader) rather than immediately serving.
-func (r *PgBouncerAuroraReconciler) patchMissingPreviousWriterTemplates(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) error {
+func (r *PgBouncerAuroraReconciler) patchMissingPreviousWriterTemplates(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, lifecycle control.ReaderLifecycleVerdict) error {
 	desiredWriter, known := writerMembershipForComparison(plan, r.writerEnabled())
 	if !known {
 		return nil
@@ -80,7 +32,7 @@ func (r *PgBouncerAuroraReconciler) patchMissingPreviousWriterTemplates(ctx cont
 	}
 	desiredWriters := domain.StringSet(desiredWriter)
 	activeRoles := instanceRoleSet(activePlanInstances(plan.Instances))
-	detached := trafficDetachedInstancesAt(resource, plan, missingInstances, now)
+	detached := lifecycle.State.TrafficDetached
 	for _, instanceName := range resource.Status.LastAppliedMembership.Writer {
 		// Skip anyone still an active/desired writer, already handled elsewhere
 		// (active plan, detached retention), or disabled — only stranded former
@@ -108,8 +60,8 @@ func (r *PgBouncerAuroraReconciler) patchMissingPreviousWriterTemplates(ctx cont
 // the resulting rollout replaces pods with ones that never match the role
 // Service selectors, draining stale client connections gracefully. The role
 // label is kept as last observed role for observability.
-func (r *PgBouncerAuroraReconciler) detachRetainedInstanceTemplates(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) error {
-	for instanceName := range trafficDetachedInstancesAt(resource, plan, missingInstances, now) {
+func (r *PgBouncerAuroraReconciler) detachRetainedInstanceTemplates(ctx context.Context, resource *v1alpha1.PgBouncerAurora, lifecycle control.ReaderLifecycleVerdict) error {
+	for instanceName := range lifecycle.State.TrafficDetached {
 		key := types.NamespacedName{Name: render.InstanceResourceName(resource.Name, instanceName), Namespace: resource.Namespace}
 		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			deployment := &appsv1.Deployment{}

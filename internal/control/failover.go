@@ -566,6 +566,10 @@ func DecideWriterHost(snapshot Snapshot) WriterTarget {
 		DrainMillis:             tuning.DrainMillis,
 		PausePhaseTimeoutMillis: tuning.PausePhaseTimeoutMillis,
 		TimeoutSeconds:          defaultWriterTimeoutSeconds,
+		CommittedPhysicalTarget: writer.DbiResourceId,
+		CommittedCoordinate:     writer.Endpoint,
+		CoordinateKind:          CoordinateCanonical,
+		ReturnToSourceAllowed:   true,
 	}
 	if snapshot.CurrentWriterBackendHost != "" && snapshot.CurrentWriterBackendHost != writer.Endpoint {
 		if snapshot.BlueGreenWindowActive {

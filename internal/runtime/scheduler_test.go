@@ -203,6 +203,44 @@ func TestSchedulerMarksAgentUpgradeAtStartup(t *testing.T) {
 	}
 }
 
+func TestSchedulerSendsAgentUpgradeToDedicatedChannel(t *testing.T) {
+	ctx := context.Background()
+	resource := sampleResource()
+	resource.Spec.Agent.Image = "agent:new"
+	resource.Spec.Agent.UpgradePolicy = v1alpha1.AgentUpgradeSmart
+	resource.Status.AgentUpgrade = v1alpha1.AgentUpgradeStatus{
+		Policy:      v1alpha1.AgentUpgradeSmart,
+		TargetImage: "agent:new",
+		Phase:       v1alpha1.AgentUpgradePhaseComplete,
+	}
+	now := metav1.Now()
+	resource.Status.LastDiscoveryTime = &now
+	resource.Status.LastMonitorTime = &now
+	cl := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(resource).Build()
+	normalEvents := make(chan event.GenericEvent, 1)
+	upgradeEvents := make(chan event.GenericEvent, 1)
+	runs := NewAgentUpgradeRuns()
+	scheduler := &Scheduler{
+		Client:           cl,
+		Events:           normalEvents,
+		UpgradeEvents:    upgradeEvents,
+		Namespace:        resource.Namespace,
+		AgentImage:       "agent:new",
+		AgentUpgradeRuns: runs,
+	}
+
+	scheduler.enqueueScheduledReconciles(ctx, true)
+	if len(normalEvents) != 0 {
+		t.Fatalf("startup upgrade must not use the normal reconcile channel, got %d events", len(normalEvents))
+	}
+	if len(upgradeEvents) != 1 {
+		t.Fatalf("startup upgrade must use the dedicated channel, got %d events", len(upgradeEvents))
+	}
+	if !runs.Pending(client.ObjectKeyFromObject(resource)) {
+		t.Fatal("startup upgrade marker must remain pending until the upgrade controller consumes it")
+	}
+}
+
 func TestAgentUpgradeScheduleDueIgnoresTopologyAndCompatibilityEvents(t *testing.T) {
 	now := time.Date(2026, time.July, 11, 5, 0, 0, 0, time.UTC)
 	resource := sampleResource()

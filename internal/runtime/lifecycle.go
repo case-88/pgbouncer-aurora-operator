@@ -21,10 +21,9 @@ func (r *PgBouncerAuroraReconciler) cleanupRemovedInstanceResources(
 	ctx context.Context,
 	resource *v1alpha1.PgBouncerAurora,
 	discovery domain.DiscoveryResult,
-	plan control.Output,
+	lifecycle control.InstanceLifecycleState,
 	discoveryRan bool,
 	missingInstances []v1alpha1.MissingInstanceStatus,
-	now metav1.Time,
 ) ([]v1alpha1.MissingInstanceStatus, error) {
 	_ = discoveryRan
 	// Never delete anything off untrusted topology; a discovery blip must not be
@@ -32,7 +31,6 @@ func (r *PgBouncerAuroraReconciler) cleanupRemovedInstanceResources(
 	if !discovery.Trusted {
 		return missingInstances, nil
 	}
-	lifecycle := control.InstanceLifecycleStateFor(resource, plan, missingInstances, now)
 	current := domain.DiscoveredInstanceSet(discovery.Instances)
 	remaining := make([]v1alpha1.MissingInstanceStatus, 0, len(missingInstances))
 	for _, missing := range missingInstances {

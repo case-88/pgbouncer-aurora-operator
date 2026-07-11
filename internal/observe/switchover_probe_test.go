@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 )
 
 func switchoverRows(targetStatus string) *sqlmock.Rows {
@@ -86,5 +87,34 @@ func TestSwitchoverStartedAndFailed(t *testing.T) {
 	}
 	if hasTargetRow(sourceOnly) {
 		t.Fatal("SOURCE-only response must not be considered a usable source0 result")
+	}
+}
+
+func TestBlueGreenObservationDoesNotTreatCompletedSource0AsInProgress(t *testing.T) {
+	cache := NewBlueGreenCache()
+	cache.Set("bg-cluster", BlueGreenState{
+		Deployment:   BlueGreenDeploymentMetadata{Status: "AVAILABLE"},
+		GreenMembers: []string{"pg-0-green"},
+	})
+	resource, _ := monitorTestResource(t)
+	resource.Spec.Discovery.ClusterName = "bg-cluster"
+
+	observer := &Observer{BlueGreenCache: cache}
+	got := observer.BlueGreenObservation(
+		resource,
+		domain.DiscoveryResult{Trusted: true, Instances: []domain.InstanceObservation{{Name: "pg-0", Role: domain.RoleWriter}}},
+		nil,
+		nil,
+		SwitchoverSignal{
+			Queried:   true,
+			Capable:   true,
+			OK:        true,
+			Started:   true,
+			Completed: true,
+		},
+		true,
+	)
+	if got.SwitchoverInProgress {
+		t.Fatalf("completed source-0 evidence must not be projected as in-progress: %+v", got)
 	}
 }

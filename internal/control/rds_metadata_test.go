@@ -242,6 +242,63 @@ func TestDecideRDSMetadataGateRetriesOnlyOrphanedAcceptedRequest(t *testing.T) {
 	}
 }
 
+func TestRDSMetadataGateRestartPreservesAttemptBudget(t *testing.T) {
+	now := metav1.NewTime(time.Date(2026, 7, 11, 1, 0, 0, 0, time.UTC))
+	config := MetadataScenarioPolicy{
+		Dispatch:   v1alpha1.RDSMetadataDispatchUrgent,
+		Dependency: v1alpha1.RDSMetadataRequire,
+		Scope:      v1alpha1.RDSMetadataScopeReaderIdentityReconcile,
+		MaxWait:    10 * time.Second,
+		Attempts:   3,
+	}
+	initial := DecideRDSMetadataGate(RDSMetadataGateInput{
+		Scenario:              v1alpha1.RDSMetadataGateReaderReappearance,
+		Target:                "pg-0",
+		TriggerID:             "missing-1",
+		PreviousDbiResourceId: "dbi-old",
+		Config:                config,
+		Now:                   now,
+	}).Status
+	accepted := RecordRDSMetadataAttemptAccepted(initial, "request-1", now)
+
+	// A restarted operator has the serialized gate status but no in-memory
+	// completion record. It may spend the next attempt, not reset to zero.
+	restartedResource := &v1alpha1.PgBouncerAurora{}
+	restartedResource.Status.RDSMetadataGates = []v1alpha1.RDSMetadataGateStatus{accepted}
+	existing := restartedResource.Status.RDSMetadataGates[0]
+	decision := DecideRDSMetadataGate(RDSMetadataGateInput{
+		Scenario:              accepted.Scenario,
+		Target:                accepted.Target,
+		TriggerID:             accepted.TriggerId,
+		PreviousDbiResourceId: accepted.PreviousDbiResourceId,
+		Existing:              existing,
+		Config:                config,
+		Now:                   metav1.NewTime(now.Add(time.Second)),
+		Attempt:               RDSMetadataAttemptObservation{},
+	})
+	if !decision.Request || decision.Status.Attempts != 1 || decision.Status.Phase != v1alpha1.RDSMetadataGatePending {
+		t.Fatalf("restart orphan retry = %+v", decision)
+	}
+
+	for attempt := int32(2); attempt <= 3; attempt++ {
+		acceptedAt := metav1.NewTime(now.Add(time.Duration(attempt) * time.Second))
+		accepted = RecordRDSMetadataAttemptAccepted(decision.Status, "request", acceptedAt)
+		decision = DecideRDSMetadataGate(RDSMetadataGateInput{
+			Scenario:              accepted.Scenario,
+			Target:                accepted.Target,
+			TriggerID:             accepted.TriggerId,
+			PreviousDbiResourceId: accepted.PreviousDbiResourceId,
+			Existing:              accepted,
+			Config:                config,
+			Now:                   acceptedAt,
+			Attempt:               RDSMetadataAttemptObservation{Found: true, Status: "refresh-failed", CompletedAt: acceptedAt},
+		})
+	}
+	if decision.Request || decision.Status.Attempts != 3 || decision.Status.Phase != v1alpha1.RDSMetadataGateExhausted {
+		t.Fatalf("restart must preserve and exhaust the budget: %+v", decision)
+	}
+}
+
 func TestDecideRDSMetadataGatePreferExhaustionDoesNotBlock(t *testing.T) {
 	now := metav1.NewTime(time.Date(2026, 7, 11, 1, 0, 0, 0, time.UTC))
 	config := MetadataScenarioPolicy{Dispatch: v1alpha1.RDSMetadataDispatchUrgent, Dependency: v1alpha1.RDSMetadataPrefer, Scope: v1alpha1.RDSMetadataScopeBlueGreenSource1, MaxWait: 1500 * time.Millisecond, Attempts: 1}

@@ -82,7 +82,7 @@ const (
 // discovery/monitor actually ran this tick); then retention-expiry cleanup; and
 // finally the expensive live-object drift scan. The first match wins so we do
 // no more API reads than needed to justify (or skip) an apply.
-func (r *PgBouncerAuroraReconciler) shouldApplyPlan(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, agentUpgrade control.AgentUpgradePlan, missingInstances []v1alpha1.MissingInstanceStatus, discoveryRan bool, monitorRan bool, now metav1.Time, retiredReaders ...control.RetiredReaderPlan) (bool, string, string, error) {
+func (r *PgBouncerAuroraReconciler) shouldApplyPlan(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, readerLifecycle control.ReaderLifecycleVerdict, agentUpgrade control.AgentUpgradePlan, missingInstances []v1alpha1.MissingInstanceStatus, discoveryRan bool, monitorRan bool, now metav1.Time, retiredReaders ...control.RetiredReaderPlan) (bool, string, string, error) {
 	retiredReaderPlan := control.RetiredReaderPlan{}
 	if len(retiredReaders) > 0 {
 		retiredReaderPlan = retiredReaders[0]
@@ -104,7 +104,7 @@ func (r *PgBouncerAuroraReconciler) shouldApplyPlan(ctx context.Context, resourc
 	}
 	// A retained instance whose retention window expired is due for deletion even
 	// if nothing else changed this tick.
-	if control.InstanceLifecycleStateFor(resource, plan, missingInstances, now).DeletionDueAny() {
+	if readerLifecycle.State.DeletionDueAny() {
 		return true, applyReasonRemovedInstanceRetentionExpired, "", nil
 	}
 	if retiredReaderPlan.NewRetirements {
@@ -118,7 +118,7 @@ func (r *PgBouncerAuroraReconciler) shouldApplyPlan(ctx context.Context, resourc
 	}
 	// Nothing in the plan changed; fall back to scanning live objects for drift
 	// (missing resources, template/label divergence) that needs re-converging.
-	needsApply, reason, detail, err := r.cachedPlanNeedsApply(ctx, resource, plan, agentUpgrade, missingInstances, now)
+	needsApply, reason, detail, err := r.cachedPlanNeedsApply(ctx, resource, plan, readerLifecycle, agentUpgrade, missingInstances, now)
 	if err != nil {
 		return false, "", "", err
 	}
@@ -140,7 +140,7 @@ func planDesiredStateChanged(resource *v1alpha1.PgBouncerAurora, plan control.Ou
 // first divergence found as the apply cause. This is the fallback path used when
 // the plan itself is unchanged, so it catches out-of-band edits, missing
 // resources, and label/template skew that still require re-convergence.
-func (r *PgBouncerAuroraReconciler) cachedPlanNeedsApply(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, agentUpgrade control.AgentUpgradePlan, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) (bool, string, string, error) {
+func (r *PgBouncerAuroraReconciler) cachedPlanNeedsApply(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, readerLifecycle control.ReaderLifecycleVerdict, agentUpgrade control.AgentUpgradePlan, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) (bool, string, string, error) {
 	expectedNames := expectedManagedResourceNames(resource, plan, r.writerEnabled())
 	for _, list := range []struct {
 		items client.ObjectList
@@ -196,7 +196,7 @@ func (r *PgBouncerAuroraReconciler) cachedPlanNeedsApply(ctx context.Context, re
 			}
 		}
 	}
-	needsUpdate, err := r.podMembershipLabelsNeedUpdate(ctx, resource, plan, missingInstances, now)
+	needsUpdate, err := r.podMembershipLabelsNeedUpdateForLifecycle(ctx, resource, plan, readerLifecycle)
 	if err != nil {
 		return false, "", "", err
 	}
@@ -575,6 +575,15 @@ func listItems(list client.ObjectList) ([]client.Object, error) {
 // live Pod labels are the actual traffic truth (Service selectors match them),
 // so they must be reconciled even when templates already look correct.
 func (r *PgBouncerAuroraReconciler) podMembershipLabelsNeedUpdate(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) (bool, error) {
+	detached := trafficDetachedInstancesAt(resource, plan, missingInstances, now)
+	return r.podMembershipLabelsNeedUpdateWithDetached(ctx, resource, plan, detached)
+}
+
+func (r *PgBouncerAuroraReconciler) podMembershipLabelsNeedUpdateForLifecycle(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, lifecycle control.ReaderLifecycleVerdict) (bool, error) {
+	return r.podMembershipLabelsNeedUpdateWithDetached(ctx, resource, plan, lifecycle.State.TrafficDetached)
+}
+
+func (r *PgBouncerAuroraReconciler) podMembershipLabelsNeedUpdateWithDetached(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, detached map[string]bool) (bool, error) {
 	pods := &corev1.PodList{}
 	if err := r.List(ctx, pods, client.InNamespace(resource.Namespace), client.MatchingLabels{
 		render.LabelManagedBy: render.ManagedByValue,
@@ -586,7 +595,6 @@ func (r *PgBouncerAuroraReconciler) podMembershipLabelsNeedUpdate(ctx context.Co
 	reader := domain.StringSet(plan.Membership.Reader)
 	roles := instanceRoleSet(activePlanInstances(plan.Instances))
 	traffic := trafficIntentSet(plan)
-	detached := trafficDetachedInstancesAt(resource, plan, missingInstances, now)
 	// Mirror patchPodMembership: a per-instance Deployment demoted to
 	// traffic=none must drive its live pods to none, so this detector triggers
 	// an apply while their labels still say traffic=true.

@@ -37,6 +37,7 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 	monitorRan bool,
 	monitorErr string,
 	now metav1.Time,
+	decision control.Decision,
 	retiredReaders ...[]v1alpha1.RetiredReaderStatus,
 ) error {
 	retiredReaderStatuses := []v1alpha1.RetiredReaderStatus(nil)
@@ -87,7 +88,9 @@ func (r *PgBouncerAuroraReconciler) updateStatus(
 			fresh.Status.MissingInstances = missingInstances
 		}
 		fresh.Status.RetiredReaderResources = retiredReaderStatuses
-		fresh.Status.FailoverWindow = control.FailoverWindowStatus(fresh.Status.FailoverWindow, resource, discovery, plan, now)
+		// The window is a control verdict. Status only projects the decision that
+		// drove this pass; it must not re-run the window state machine.
+		fresh.Status.FailoverWindow = decision.FailoverWindow
 		// The blue/green window is maintained on the working copy by the
 		// writer pass; project it as-is (open, extended, or cleared).
 		fresh.Status.BlueGreenWindow = resource.Status.BlueGreenWindow
@@ -460,6 +463,10 @@ func agentContractCompatibilityCondition(status v1alpha1.AgentCompatibilityStatu
 		return metav1.ConditionTrue, "ContractCompatible", status.Message
 	case v1alpha1.AgentCompatibilityPhaseMismatch:
 		return metav1.ConditionFalse, "ContractMismatch", status.Message
+	case v1alpha1.AgentCompatibilityPhaseServingUnknown:
+		return metav1.ConditionFalse, "ServingUnknown", status.Message
+	case v1alpha1.AgentCompatibilityPhasePendingAck:
+		return metav1.ConditionUnknown, "ContractPendingAck", status.Message
 	case v1alpha1.AgentCompatibilityPhaseUnknown:
 		return metav1.ConditionUnknown, "ContractUnacknowledged", status.Message
 	case v1alpha1.AgentCompatibilityPhaseBootstrap:

@@ -34,7 +34,7 @@ func (r *PgBouncerAuroraReconciler) healthFor(
 		return observe.HealthFromStatus(resource.Status.Instances), false, true, "", nil
 	}
 	shouldRunMonitor := observe.MonitorDue(resource, now) ||
-		topologyChanged(discovery.Instances, resource.Status.LastKnownTopology.Instances) ||
+		control.DecideDiscoveryTopology(discovery.Instances, resource.Status.LastKnownTopology.Instances).Changed ||
 		(discoveryRan && len(resource.Status.Instances) == 0)
 	// Even if not otherwise due, a change in pod readiness can flip traffic
 	// eligibility, so re-probe to keep membership decisions in sync with pods.

@@ -12,20 +12,20 @@ import (
 
 func TestBlueGreenRefreshGateDeduplicatesOnlySamePhase(t *testing.T) {
 	var gate blueGreenRefreshGate
-	if !gate.tryStart("pg-poc", "window-1", "near-expiry-confirmed", "req-1", nil) {
+	if !gate.tryStart("pg-poc", "window-1", "near-expiry-confirmed", "req-1", 3, nil) {
 		t.Fatal("first urgent attempt must be allowed immediately")
 	}
-	if gate.tryStart("pg-poc", "window-1", "near-expiry-confirmed", "req-2", nil) {
+	if gate.tryStart("pg-poc", "window-1", "near-expiry-confirmed", "req-2", 3, nil) {
 		t.Fatal("same window phase must be deduplicated")
 	}
-	if !gate.tryStart("pg-poc", "window-1", "transition:confirmed", "req-3", nil) {
+	if !gate.tryStart("pg-poc", "window-1", "transition:confirmed", "req-3", 3, nil) {
 		t.Fatal("a new phase must be allowed immediately")
 	}
-	if !gate.tryStart("pg-poc", "window-2", "near-expiry-confirmed", "req-4", nil) {
+	if !gate.tryStart("pg-poc", "window-2", "near-expiry-confirmed", "req-4", 3, nil) {
 		t.Fatal("a new window must be allowed immediately")
 	}
 	gate.release("pg-poc", "window-2", "near-expiry-confirmed")
-	if !gate.tryStart("pg-poc", "window-2", "near-expiry-confirmed", "req-5", nil) {
+	if !gate.tryStart("pg-poc", "window-2", "near-expiry-confirmed", "req-5", 3, nil) {
 		t.Fatal("a failed enqueue must be retryable after release")
 	}
 }
@@ -35,18 +35,46 @@ func TestBlueGreenRefreshGateAllowsRetryOnlyAfterFailedAttempt(t *testing.T) {
 	failed := map[string]bool{}
 	attemptFailed := func(requestID string) bool { return failed[requestID] }
 
-	if !gate.tryStart("pg-poc", "window-1", "near-expiry-confirmed", "req-1", attemptFailed) {
+	if !gate.tryStart("pg-poc", "window-1", "near-expiry-confirmed", "req-1", 3, attemptFailed) {
 		t.Fatal("first urgent attempt must be allowed immediately")
 	}
-	if gate.tryStart("pg-poc", "window-1", "near-expiry-confirmed", "req-2", attemptFailed) {
+	if gate.tryStart("pg-poc", "window-1", "near-expiry-confirmed", "req-2", 3, attemptFailed) {
 		t.Fatal("an in-flight attempt must be deduplicated")
 	}
 	failed["req-1"] = true
-	if !gate.tryStart("pg-poc", "window-1", "near-expiry-confirmed", "req-2", attemptFailed) {
+	if !gate.tryStart("pg-poc", "window-1", "near-expiry-confirmed", "req-2", 3, attemptFailed) {
 		t.Fatal("a completed failed attempt must free the phase for a retry")
 	}
-	if gate.tryStart("pg-poc", "window-1", "near-expiry-confirmed", "req-3", attemptFailed) {
+	if gate.tryStart("pg-poc", "window-1", "near-expiry-confirmed", "req-3", 3, attemptFailed) {
 		t.Fatal("the replacement attempt must be deduplicated while it has not failed")
+	}
+}
+
+func TestBlueGreenRefreshGateStopsAfterAttemptBudget(t *testing.T) {
+	var gate blueGreenRefreshGate
+	failed := map[string]bool{}
+	attemptFailed := func(requestID string) bool { return failed[requestID] }
+	if !gate.tryStart("pg-poc", "window-1", "phase", "req-1", 2, attemptFailed) {
+		t.Fatal("first attempt must be allowed")
+	}
+	failed["req-1"] = true
+	if !gate.tryStart("pg-poc", "window-1", "phase", "req-2", 2, attemptFailed) {
+		t.Fatal("second attempt must be allowed after failure")
+	}
+	failed["req-2"] = true
+	if gate.tryStart("pg-poc", "window-1", "phase", "req-3", 2, attemptFailed) {
+		t.Fatal("attempt budget must stop repeated failures in one window")
+	}
+}
+
+func TestBlueGreenRefreshGateCancelDoesNotConsumeBudget(t *testing.T) {
+	var gate blueGreenRefreshGate
+	if !gate.tryStart("pg-poc", "window-1", "phase", "req-1", 1, nil) {
+		t.Fatal("first attempt must be allowed")
+	}
+	gate.cancel("pg-poc", "window-1", "phase")
+	if !gate.tryStart("pg-poc", "window-1", "phase", "req-2", 1, nil) {
+		t.Fatal("queue rejection cancellation must return the attempt budget")
 	}
 }
 

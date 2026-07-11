@@ -319,7 +319,7 @@ func TestBlueGreenObservationSource0StartsSwitchover(t *testing.T) {
 			{Name: "pg-0", Role: domain.RoleWriter},
 		}},
 		// Source 0 saw the TARGET row go in-progress before the RDS describe cache did.
-		switchover: observe.SwitchoverSignal{Queried: true, Capable: true, OK: true, Started: true},
+		switchover: observe.SwitchoverSignal{Queried: true, Capable: true, OK: true, InProgress: true},
 	}
 	got := obsBG(cache, resource, obs)
 	if !got.Source0Usable || !got.SwitchoverInProgress {

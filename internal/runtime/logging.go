@@ -327,6 +327,15 @@ func readerTrafficEnabled(resource *v1alpha1.PgBouncerAurora, plan control.Outpu
 
 func trafficDetachFields(resource *v1alpha1.PgBouncerAurora, plan control.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time) []any {
 	detached := trafficDetachedInstancesAt(resource, plan, missingInstances, now)
+	return trafficDetachFieldsForDetached(resource, plan, missingInstances, now, detached)
+}
+
+func trafficDetachFieldsForLifecycle(resource *v1alpha1.PgBouncerAurora, plan control.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time, lifecycle control.ReaderLifecycleVerdict) []any {
+	return trafficDetachFieldsForDetached(resource, plan, missingInstances, now, lifecycle.State.TrafficDetached)
+}
+
+func trafficDetachFieldsForDetached(resource *v1alpha1.PgBouncerAurora, plan control.Output, missingInstances []v1alpha1.MissingInstanceStatus, now metav1.Time, detached map[string]bool) []any {
+	detached = cloneStringBoolMap(detached)
 	for _, name := range plan.TrafficForceNone {
 		if strings.TrimSpace(name) != "" {
 			detached[name] = true
@@ -370,6 +379,14 @@ func trafficDetachFields(resource *v1alpha1.PgBouncerAurora, plan control.Output
 		"trafficNoneCause", trafficNoneCause(detached, missingInstances),
 		"trafficNoneDetail", strings.Join(details, ";"),
 	}
+}
+
+func cloneStringBoolMap(input map[string]bool) map[string]bool {
+	output := make(map[string]bool, len(input))
+	for key, value := range input {
+		output[key] = value
+	}
+	return output
 }
 
 func trafficNoneReaders(readers []string, plan control.Output, missingInstances []v1alpha1.MissingInstanceStatus) []string {
@@ -435,59 +452,36 @@ func memberTransition(before, after string) string {
 	return before + " -> " + after
 }
 
-// discoveryTopologyMessage renders a discovery topology change as a human
-// sentence: a writer change leads with "failover detected", joined readers and
-// readers gone missing follow, and remaining field-level changes come last.
-func discoveryTopologyMessage(instances []domain.InstanceObservation, statuses []v1alpha1.InstanceTopologyStatus, writer, reader int) string {
-	diff := topologyDiffForLog(instances, statuses)
-	current := domain.DiscoveredInstanceSet(instances)
-	previousWriter := domain.SingleTopologyWriter(statuses)
-	newWriter := domain.SingleDiscoveredWriter(instances)
-	failover := previousWriter != "" && newWriter != "" && previousWriter != newWriter
+// discoveryTopologyMessage renders a control verdict as a human sentence.
+// Classification and change detection happen in internal/control.
+func discoveryTopologyMessage(verdict control.DiscoveryTopologyVerdict) string {
 	parts := make([]string, 0, 3)
-	if failover {
-		msg := fmt.Sprintf("failover detected: writer %s -> %s", previousWriter, newWriter)
-		if !current[previousWriter] {
+	if verdict.PreviousWriter != "" && verdict.CurrentWriter != "" && verdict.PreviousWriter != verdict.CurrentWriter {
+		msg := fmt.Sprintf("failover detected: writer %s -> %s", verdict.PreviousWriter, verdict.CurrentWriter)
+		if verdict.OldWriterMissing {
 			msg += ", old writer missing from discovery"
 		}
 		parts = append(parts, msg)
 	}
-	roleOf := map[string]v1alpha1.Role{}
-	for _, instance := range instances {
-		roleOf[instance.Name] = instance.Role
+	if len(verdict.JoinedReaders) > 0 {
+		parts = append(parts, "reader joined: "+strings.Join(verdict.JoinedReaders, ","))
 	}
-	previousRoleOf := map[string]v1alpha1.Role{}
-	for _, status := range statuses {
-		previousRoleOf[status.InstanceName] = status.Role
+	if len(verdict.JoinedWriters) > 0 && verdict.PreviousWriter == verdict.CurrentWriter {
+		parts = append(parts, "writer joined: "+strings.Join(verdict.JoinedWriters, ","))
 	}
-	if joined := namesWithRole(diff.Added, roleOf, v1alpha1.RoleReader); len(joined) > 0 {
-		parts = append(parts, "reader joined: "+strings.Join(joined, ","))
+	if len(verdict.MissingReaders) > 0 {
+		parts = append(parts, "reader missing from discovery: "+strings.Join(verdict.MissingReaders, ","))
 	}
-	if joined := namesWithRole(diff.Added, roleOf, v1alpha1.RoleWriter); len(joined) > 0 && !failover {
-		parts = append(parts, "writer joined: "+strings.Join(joined, ","))
+	if len(verdict.MissingWriters) > 0 && verdict.PreviousWriter == verdict.CurrentWriter {
+		parts = append(parts, "writer missing from discovery: "+strings.Join(verdict.MissingWriters, ","))
 	}
-	missing := make([]string, 0, len(diff.Removed))
-	for _, name := range diff.Removed {
-		// The failover sentence already covers the vanished old writer.
-		if failover && name == previousWriter {
+	changed := make([]string, 0, len(verdict.ChangedInstances))
+	for _, change := range verdict.ChangedInstances {
+		if verdict.PreviousWriter != "" && verdict.CurrentWriter != "" && verdict.PreviousWriter != verdict.CurrentWriter &&
+			(change.InstanceName == verdict.PreviousWriter || change.InstanceName == verdict.CurrentWriter) && topologyRoleOnlyChanged(change) {
 			continue
 		}
-		missing = append(missing, name)
-	}
-	if readers := namesWithRole(missing, previousRoleOf, v1alpha1.RoleReader); len(readers) > 0 {
-		parts = append(parts, "reader missing from discovery: "+strings.Join(readers, ","))
-	}
-	if writers := namesWithRole(missing, previousRoleOf, v1alpha1.RoleWriter); len(writers) > 0 && !failover {
-		parts = append(parts, "writer missing from discovery: "+strings.Join(writers, ","))
-	}
-	changed := make([]string, 0, len(diff.Changed))
-	for _, entry := range diff.Changed {
-		// Drop the pure role-flip entries that the failover sentence already tells.
-		name, detail, _ := strings.Cut(entry, ":")
-		if failover && (name == previousWriter || name == newWriter) && strings.HasPrefix(detail, "role=") && !strings.Contains(detail, ",") {
-			continue
-		}
-		changed = append(changed, entry)
+		changed = append(changed, change.InstanceName+":"+topologyChangeSummary(change))
 	}
 	if len(changed) > 0 {
 		parts = append(parts, "topology changed: "+strings.Join(changed, "; "))
@@ -495,17 +489,7 @@ func discoveryTopologyMessage(instances []domain.InstanceObservation, statuses [
 	if len(parts) == 0 {
 		parts = append(parts, "topology changed")
 	}
-	return fmt.Sprintf("%s (now %dw/%dr)", strings.Join(parts, "; "), writer, reader)
-}
-
-func namesWithRole(names []string, roles map[string]v1alpha1.Role, role v1alpha1.Role) []string {
-	out := make([]string, 0, len(names))
-	for _, name := range names {
-		if roles[name] == role {
-			out = append(out, name)
-		}
-	}
-	return out
+	return fmt.Sprintf("%s (now %dw/%dr)", strings.Join(parts, "; "), verdict.WriterCount, verdict.ReaderCount)
 }
 
 func formatMemberList(values []string) string {
@@ -517,67 +501,32 @@ func formatMemberList(values []string) string {
 	return strings.Join(out, ",")
 }
 
-type topologyLogDiff struct {
-	Added   []string
-	Removed []string
-	Changed []string
-}
-
-func topologyDiffForLog(instances []domain.InstanceObservation, statuses []v1alpha1.InstanceTopologyStatus) topologyLogDiff {
-	current := make(map[string]domain.InstanceObservation, len(instances))
-	previous := make(map[string]v1alpha1.InstanceTopologyStatus, len(statuses))
-	for _, instance := range instances {
-		if instance.Name == "" {
-			continue
-		}
-		current[instance.Name] = instance
-	}
-	for _, status := range statuses {
-		if status.InstanceName == "" {
-			continue
-		}
-		previous[status.InstanceName] = status
-	}
-	diff := topologyLogDiff{}
-	for name, instance := range current {
-		status, ok := previous[name]
-		if !ok {
-			diff.Added = append(diff.Added, name)
-			continue
-		}
-		if changed := topologyChangeSummary(status, instance); changed != "" {
-			diff.Changed = append(diff.Changed, fmt.Sprintf("%s:%s", name, changed))
-		}
-	}
-	for name := range previous {
-		if _, ok := current[name]; !ok {
-			diff.Removed = append(diff.Removed, name)
-		}
-	}
-	sort.Strings(diff.Added)
-	sort.Strings(diff.Removed)
-	sort.Strings(diff.Changed)
-	return diff
-}
-
-func topologyChangeSummary(status v1alpha1.InstanceTopologyStatus, instance domain.InstanceObservation) string {
+func topologyChangeSummary(change control.TopologyInstanceChange) string {
 	changes := make([]string, 0, 5)
-	if status.Role != instance.Role {
-		changes = append(changes, fmt.Sprintf("role=%s->%s", noneIfEmpty(string(status.Role)), noneIfEmpty(string(instance.Role))))
+	if change.PreviousRole != change.CurrentRole {
+		changes = append(changes, fmt.Sprintf("role=%s->%s", noneIfEmpty(string(change.PreviousRole)), noneIfEmpty(string(change.CurrentRole))))
 	}
-	if status.Endpoint != instance.Endpoint {
-		changes = append(changes, fmt.Sprintf("endpoint=%s->%s", noneIfEmpty(status.Endpoint), noneIfEmpty(instance.Endpoint)))
+	if change.PreviousEndpoint != change.CurrentEndpoint {
+		changes = append(changes, fmt.Sprintf("endpoint=%s->%s", noneIfEmpty(change.PreviousEndpoint), noneIfEmpty(change.CurrentEndpoint)))
 	}
-	if status.Port != instance.Port {
-		changes = append(changes, fmt.Sprintf("port=%d->%d", status.Port, instance.Port))
+	if change.PreviousPort != change.CurrentPort {
+		changes = append(changes, fmt.Sprintf("port=%d->%d", change.PreviousPort, change.CurrentPort))
 	}
-	if status.AvailabilityZone != instance.AvailabilityZone {
-		changes = append(changes, fmt.Sprintf("az=%s->%s", noneIfEmpty(status.AvailabilityZone), noneIfEmpty(instance.AvailabilityZone)))
+	if change.PreviousAZ != change.CurrentAZ {
+		changes = append(changes, fmt.Sprintf("az=%s->%s", noneIfEmpty(change.PreviousAZ), noneIfEmpty(change.CurrentAZ)))
 	}
-	if status.DbiResourceId != instance.DbiResourceId {
-		changes = append(changes, fmt.Sprintf("dbiResourceId=%s->%s", noneIfEmpty(status.DbiResourceId), noneIfEmpty(instance.DbiResourceId)))
+	if change.PreviousDbiID != change.CurrentDbiID {
+		changes = append(changes, fmt.Sprintf("dbiResourceId=%s->%s", noneIfEmpty(change.PreviousDbiID), noneIfEmpty(change.CurrentDbiID)))
 	}
 	return strings.Join(changes, ",")
+}
+
+func topologyRoleOnlyChanged(change control.TopologyInstanceChange) bool {
+	return change.PreviousRole != change.CurrentRole &&
+		change.PreviousEndpoint == change.CurrentEndpoint &&
+		change.PreviousPort == change.CurrentPort &&
+		change.PreviousAZ == change.CurrentAZ &&
+		change.PreviousDbiID == change.CurrentDbiID
 }
 
 // healthTransition is one instance's health flip as recorded into status.

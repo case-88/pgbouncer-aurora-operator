@@ -105,6 +105,7 @@ func (r *PgBouncerAuroraReconciler) decide(ctx context.Context, resource *v1alph
 	if err != nil {
 		return control.Decision{}, nil, err
 	}
+	compatibility := observedAgentCompatibility(acks)
 	manager, err := r.Writer.ManagerSecret(ctx, resource)
 	if err != nil {
 		return control.Decision{}, nil, err
@@ -116,6 +117,7 @@ func (r *PgBouncerAuroraReconciler) decide(ctx context.Context, resource *v1alph
 	snapshot.BlueGreenWindowActive = windowActive
 	snapshot.BlueGreen = bgObs
 	snapshot.AgentTuning = tuning
+	snapshot.Input.AgentCompatibility = compatibility
 	out := control.Decide(snapshot)
 	return out, &writerContext{
 		out:          out,
@@ -183,6 +185,14 @@ func (r *PgBouncerAuroraReconciler) finishWriter(ctx context.Context, resource *
 				Attrs:   []any{"reason", actions.NextBlueGreenWindow.Reason},
 			})
 		}
+	}
+	if actions.EnsureWriterBackend != nil &&
+		actions.EnsureWriterBackend.CommittedPhysicalTarget != "" &&
+		actions.EnsureWriterBackend.CoordinateKind != control.CoordinateCanonical &&
+		resource.Status.BlueGreenWindow.ExpiresAt != nil {
+		resource.Status.BlueGreenWindow.CommittedPhysicalTarget = actions.EnsureWriterBackend.CommittedPhysicalTarget
+		resource.Status.BlueGreenWindow.CommittedCoordinate = actions.EnsureWriterBackend.CommittedCoordinate
+		resource.Status.BlueGreenWindow.CommittedCoordinateKind = string(actions.EnsureWriterBackend.CoordinateKind)
 	}
 	if domain.BlueGreenSuspicionWindowActive(resource, now) {
 		r.advanceBlueGreenSource1Gate(resource, now, log)

@@ -87,6 +87,19 @@ func BlueGreenSwitchDesired(snapshot Snapshot) BlueGreenSwitch {
 	return blueGreenSwitchDesired(snapshot, false)
 }
 
+// DecideBlueGreen returns the complete blue/green verdict. The failover writer
+// is an input to arbitration, not an intermediate Decision that blue/green
+// logic must inspect and overwrite.
+func DecideBlueGreen(snapshot Snapshot, failoverWriter WriterTarget, failoverOwned bool) BlueGreenVerdict {
+	switchDecision := blueGreenSwitchDesired(snapshot, failoverOwned)
+	writer := decideBlueGreenWriter(snapshot, failoverWriter, switchDecision, failoverOwned)
+	return BlueGreenVerdict{
+		Switch:        switchDecision,
+		Writer:        writer,
+		FailoverOwned: failoverOwned,
+	}
+}
+
 func blueGreenSwitchDesired(snapshot Snapshot, failoverOwned bool) BlueGreenSwitch {
 	bg := snapshot.BlueGreen
 	if !bg.DeploymentKnown {
@@ -141,10 +154,11 @@ func confirmedSwitch(resource *v1alpha1.PgBouncerAurora, bg observe.BlueGreenObs
 	targets := map[string]GreenTarget{}
 	for blue, name := range bg.GreenName {
 		gt := GreenTarget{
-			IP:          bg.GreenIP[blue],
-			IPReachable: bg.GreenIPReachable[blue],
-			Name:        name,
-			Port:        bg.GreenEndpointPorts[blue],
+			PhysicalIdentity: bg.GreenInstance[blue],
+			IP:               bg.GreenIP[blue],
+			IPReachable:      bg.GreenIPReachable[blue],
+			Name:             name,
+			Port:             bg.GreenEndpointPorts[blue],
 		}
 		if gt.IP == "" && gt.Name == "" {
 			continue
@@ -175,16 +189,28 @@ func confirmedSwitch(resource *v1alpha1.PgBouncerAurora, bg observe.BlueGreenObs
 //     fall back to the green endpoint name when it did not (the degraded path,
 //     valid before the IP is confirmed / when the IP is only reachable by name).
 func ResolveGreenCoordinate(t GreenTarget, currentHost string) (string, int32) {
-	if t.IP != "" && currentHost == t.IP {
-		return t.IP, t.Port // frozen on the green IP (part-1 ridge crossed)
-	}
-	if t.IP != "" && t.IPReachable {
-		return t.IP, t.Port
-	}
-	return t.Name, t.Port
+	resolved := resolveGreenCoordinate(t, currentHost)
+	return resolved.Host, resolved.Port
 }
 
-// blueGreenWriterOverride overlays the blue/green switch on the failover-decided
+type resolvedGreenCoordinate struct {
+	Host           string
+	Port           int32
+	Kind           CoordinateKind
+	PhysicalTarget string
+}
+
+func resolveGreenCoordinate(t GreenTarget, currentHost string) resolvedGreenCoordinate {
+	if t.IP != "" && currentHost == t.IP {
+		return resolvedGreenCoordinate{Host: t.IP, Port: t.Port, Kind: CoordinateDirectIP, PhysicalTarget: t.PhysicalIdentity}
+	}
+	if t.IP != "" && t.IPReachable {
+		return resolvedGreenCoordinate{Host: t.IP, Port: t.Port, Kind: CoordinateDirectIP, PhysicalTarget: t.PhysicalIdentity}
+	}
+	return resolvedGreenCoordinate{Host: t.Name, Port: t.Port, Kind: CoordinateDNS, PhysicalTarget: t.PhysicalIdentity}
+}
+
+// decideBlueGreenWriter completes the blue/green verdict for the failover-decided
 // writer target. A confirmed switch jumps the writer straight to the green
 // coordinate under a pause-kill-reload-HOLD: the switch window is short and blue
 // is already gone, and clients released before the green writer opens read-write
@@ -192,21 +218,21 @@ func ResolveGreenCoordinate(t GreenTarget, currentHost string) (string, int32) {
 // turns that hold into a resume once the green writer is observed read-write
 // (until then the decision is "keep holding"). The whole switch-vs-failover
 // priority lives here so bluegreen.go owns the entire blue/green story.
-func blueGreenWriterOverride(snapshot Snapshot, out Decision) WriterTarget {
-	writer := out.Writer
-	if out.BlueGreen.Confirmed && !out.FailoverOwned {
-		if gt, ok := blueGreenWriterTarget(snapshot, out); ok {
+func decideBlueGreenWriter(snapshot Snapshot, writer WriterTarget, switchDecision BlueGreenSwitch, failoverOwned bool) WriterTarget {
+	if switchDecision.Confirmed && !failoverOwned {
+		if gt, ok := blueGreenWriterTarget(snapshot, switchDecision, writer); ok {
 			// Resolve from the writer's current backend host so the ridge freeze
 			// holds it on the green IP once jumped (never flapping to green-DNS).
-			if green, greenPort := ResolveGreenCoordinate(gt, snapshot.CurrentWriterBackendHost); green != "" {
+			resolved := resolveGreenCoordinate(gt, snapshot.CurrentWriterBackendHost)
+			if resolved.Host != "" {
 				tuning := snapshot.AgentTuning.WithDefaults()
 				timeoutSeconds := writer.TimeoutSeconds
 				if timeoutSeconds == 0 {
 					timeoutSeconds = 30
 				}
 				backendPort := writer.Port
-				if greenPort > 0 {
-					backendPort = greenPort
+				if resolved.Port > 0 {
+					backendPort = resolved.Port
 				}
 				// The writer's jump to green drains long write transactions with
 				// the soft drain when set, so they finish before a kill; failover
@@ -217,13 +243,17 @@ func blueGreenWriterOverride(snapshot Snapshot, out Decision) WriterTarget {
 				}
 				writer = WriterTarget{
 					Known:                   true,
-					Host:                    green,
+					Host:                    resolved.Host,
 					Port:                    backendPort,
 					ApplyMode:               contract.ApplyModePauseKillReloadHold,
 					KillPolicy:              contract.KillPolicyActive,
 					DrainMillis:             drainMillis,
 					PausePhaseTimeoutMillis: tuning.PausePhaseTimeoutMillis,
 					TimeoutSeconds:          timeoutSeconds,
+					CommittedPhysicalTarget: resolved.PhysicalTarget,
+					CommittedCoordinate:     resolved.Host,
+					CoordinateKind:          resolved.Kind,
+					ReturnToSourceAllowed:   snapshot.BlueGreen.ReturnToSourceAllowed,
 				}
 			}
 		}
@@ -244,19 +274,19 @@ func blueGreenWriterOverride(snapshot Snapshot, out Decision) WriterTarget {
 				TimeoutSeconds: 30,
 			}
 		}
-		if snapshot.BlueGreenWindowActive && !out.FailoverOwned {
+		if snapshot.BlueGreenWindowActive && !failoverOwned {
 			return WriterTarget{}
 		}
-		if out.Writer.Known {
+		if writer.Known {
 			tuning := snapshot.AgentTuning.WithDefaults()
-			timeoutSeconds := out.Writer.TimeoutSeconds
+			timeoutSeconds := writer.TimeoutSeconds
 			if timeoutSeconds == 0 {
 				timeoutSeconds = 30
 			}
 			return WriterTarget{
 				Known:                   true,
-				Host:                    out.Writer.Host,
-				Port:                    out.Writer.Port,
+				Host:                    writer.Host,
+				Port:                    writer.Port,
 				ApplyMode:               contract.ApplyModePauseKillReloadResume,
 				KillPolicy:              contract.KillPolicyActive,
 				DrainMillis:             tuning.DrainMillis,
@@ -272,7 +302,35 @@ func blueGreenWriterOverride(snapshot Snapshot, out Decision) WriterTarget {
 			TimeoutSeconds: 30,
 		}
 	}
+	if snapshot.BlueGreenWindowActive && !failoverOwned && !switchDecision.Confirmed &&
+		greenCoordinateCommitted(snapshot) && !snapshot.BlueGreen.ReturnToSourceAllowed {
+		// The source endpoint is not a safe target while either source-0 or the
+		// RDS mapping still says the switch is active. Keep the current green
+		// coordinate and avoid a second pause/kill during the same switch.
+		return WriterTarget{}
+	}
 	return writer
+}
+
+func greenCoordinateCommitted(snapshot Snapshot) bool {
+	if snapshot.Resource != nil && snapshot.Resource.Status.BlueGreenWindow.CommittedPhysicalTarget != "" {
+		return true
+	}
+	current := strings.TrimSpace(snapshot.CurrentWriterBackendHost)
+	if current == "" {
+		return false
+	}
+	for blue, ip := range snapshot.BlueGreen.GreenIP {
+		if snapshot.BlueGreen.GreenInstance[blue] != "" && (current == ip || current == snapshot.BlueGreen.GreenName[blue]) {
+			return true
+		}
+	}
+	for _, name := range snapshot.BlueGreen.GreenName {
+		if current == name {
+			return true
+		}
+	}
+	return false
 }
 
 // blueGreenWriterTarget resolves the green target for the current writer:
@@ -280,14 +338,14 @@ func blueGreenWriterOverride(snapshot Snapshot, out Decision) WriterTarget {
 // currently published backend's mapping when topology is already unreadable.
 // Returns the matched green target's raw signals and whether one was found; the
 // caller resolves the host+port via ResolveGreenCoordinate.
-func blueGreenWriterTarget(snapshot Snapshot, out Decision) (GreenTarget, bool) {
-	if len(out.BlueGreen.Targets) == 0 {
+func blueGreenWriterTarget(snapshot Snapshot, switchDecision BlueGreenSwitch, writer WriterTarget) (GreenTarget, bool) {
+	if len(switchDecision.Targets) == 0 {
 		return GreenTarget{}, false
 	}
-	if out.Writer.Known {
+	if writer.Known {
 		for _, instance := range snapshot.Discovered {
-			if instance.Endpoint == out.Writer.Host {
-				if gt, ok := out.BlueGreen.Targets[instance.Name]; ok {
+			if instance.Endpoint == writer.Host {
+				if gt, ok := switchDecision.Targets[instance.Name]; ok {
 					return gt, true
 				}
 			}
@@ -300,22 +358,22 @@ func blueGreenWriterTarget(snapshot Snapshot, out Decision) (GreenTarget, bool) 
 	if snapshot.CurrentWriterBackendHost != "" &&
 		(!snapshot.DiscoveryTrusted || domain.SingleDiscoveredWriter(snapshot.Discovered) == "") {
 		matchedBlues := make([]string, 0, 1)
-		for blue := range out.BlueGreen.Targets {
+		for blue := range switchDecision.Targets {
 			if strings.HasPrefix(snapshot.CurrentWriterBackendHost, blue+".") {
 				matchedBlues = append(matchedBlues, blue)
 			}
 		}
 		if len(matchedBlues) > 0 {
 			sort.Strings(matchedBlues)
-			return out.BlueGreen.Targets[matchedBlues[0]], true
+			return switchDecision.Targets[matchedBlues[0]], true
 		}
 	}
 	// A single-entry fallback is safe only when discovery cannot name a trusted
 	// writer. A trusted unmatched writer is precisely the failover overlap case;
 	// routing it to the old green target would resurrect the false positive.
-	if len(out.BlueGreen.Targets) == 1 &&
+	if len(switchDecision.Targets) == 1 &&
 		(!snapshot.DiscoveryTrusted || domain.SingleDiscoveredWriter(snapshot.Discovered) == "") {
-		for _, gt := range out.BlueGreen.Targets {
+		for _, gt := range switchDecision.Targets {
 			return gt, true
 		}
 	}
@@ -460,7 +518,7 @@ func nextBlueGreenWindow(current v1alpha1.BlueGreenWindowStatus, in ConductInput
 	if !in.Decision.FailoverOwned && (in.Decision.BlueGreen.Suspected || source1SuspicionAllowed(
 		in.BlueGreen.Source0Usable,
 		in.BlueGreen.BlueWriterWriteLocked,
-		allowSource1WhenSource0UsableForTest,
+		false,
 	)) {
 		// Source 1 condition 1: open the suspicion window early so discovery/monitor
 		// go fast and the green config is staged; a short bound reverts it if no
@@ -536,9 +594,6 @@ func escalationsForInstance(instance string, published Published, acks []observe
 const defaultBlueGreenWindow = 2 * time.Minute
 const defaultBlueGreenSuspicionWindow = 30 * time.Second
 
-// POC-only override: keep source 1 exercisable even when source 0 is usable.
-// Set false for the normal source-0-first behavior before production use.
-const allowSource1WhenSource0UsableForTest = true
 const (
 	blueGreenWindowNearExpiry = 10 * time.Second
 	blueGreenWindowExtension  = 30 * time.Second

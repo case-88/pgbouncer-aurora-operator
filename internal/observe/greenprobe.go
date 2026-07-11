@@ -221,6 +221,11 @@ type BlueGreenObservation struct {
 	// successfully, and returned a valid target row. It does not mean a switch
 	// is in progress; that is SwitchoverInProgress's role.
 	Source0Usable bool
+	// MappingStable means fresh RDS metadata reports a usable AVAILABLE mapping
+	// for the current green members. It is a release guard, not a switch trigger.
+	MappingStable bool
+	// ReturnToSourceAllowed is the observe-side release fact consumed by control.
+	ReturnToSourceAllowed bool
 	// SwitchoverFailed is terminal evidence that the source-0/metadata
 	// switchover was aborted. The window state machine consumes it immediately.
 	SwitchoverFailed bool
@@ -250,10 +255,15 @@ func (o *Observer) BlueGreenObservation(resource *v1alpha1.PgBouncerAurora, disc
 	}
 	observed.DeploymentKnown = true
 	observed.Source0Usable = switchover.Queried && switchover.Capable && switchover.OK
-	// Source 0 (the fast-switchover metadata function) is the primary START
-	// signal; the RDS describe-cache status backs it. Either one confirms.
-	observed.SwitchoverInProgress = switchover.Started || (!state.RefreshFailed && state.SwitchoverInProgress())
+	// Source 0 is the primary current-progress signal; the RDS describe-cache
+	// status backs it. A late source-0 read may report COMPLETED through
+	// SwitchoverStarted, but completion is not evidence that a switch is still
+	// running and must not reopen or extend the active window.
+	observed.SwitchoverInProgress = switchover.InProgress || (!state.RefreshFailed && state.SwitchoverInProgress())
 	observed.SwitchoverFailed = switchover.Failed || (!state.RefreshFailed && state.SwitchoverFailed())
+	observed.MappingStable = !state.RefreshFailed && strings.EqualFold(strings.TrimSpace(state.Deployment.Status), "AVAILABLE") &&
+		state.GreenWriter != "" && len(state.PairsByBlueInstance) > 0
+	observed.ReturnToSourceAllowed = !observed.SwitchoverInProgress && !observed.SwitchoverFailed && observed.MappingStable
 
 	// Report the raw per-member signals; control decides the coordinate.
 	// The IP (when a probe discovered it) tracks the green side across the

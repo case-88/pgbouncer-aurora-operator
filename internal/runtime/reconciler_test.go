@@ -39,6 +39,23 @@ type fakeDiscovery struct {
 	err    error
 }
 
+type sequenceDiscovery struct {
+	results []domain.DiscoveryResult
+	index   int
+}
+
+func (s *sequenceDiscovery) Discover(ctx context.Context, resource *v1alpha1.PgBouncerAurora) (domain.DiscoveryResult, error) {
+	if len(s.results) == 0 {
+		return domain.DiscoveryResult{Trusted: true}, nil
+	}
+	index := s.index
+	if index >= len(s.results) {
+		index = len(s.results) - 1
+	}
+	s.index++
+	return s.results[index], nil
+}
+
 func (f fakeDiscovery) Discover(ctx context.Context, resource *v1alpha1.PgBouncerAurora) (domain.DiscoveryResult, error) {
 	return f.result, f.err
 }
@@ -240,6 +257,60 @@ func TestReconcileCreatesInstanceAndRoleResources(t *testing.T) {
 		if !hasCondition(updated.Status.Conditions, condition.typ, condition.status) {
 			t.Fatalf("%s=%s condition missing: %#v", condition.typ, condition.status, updated.Status.Conditions)
 		}
+	}
+}
+
+func TestReconcileFailoverKeepsWriterAndReaderPlanInOnePass(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	resource := sampleResource()
+	discovery := &sequenceDiscovery{results: []domain.DiscoveryResult{
+		{Trusted: true, Instances: []domain.InstanceObservation{
+			{Name: "db-0", Endpoint: "db-0.example", Port: 5432, Role: domain.RoleWriter},
+			{Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleReader},
+		}},
+		{Trusted: true, Instances: []domain.InstanceObservation{
+			{Name: "db-1", Endpoint: "db-1.example", Port: 5432, Role: domain.RoleWriter},
+		}},
+	}}
+	client := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource).Build()
+	reconciler := &PgBouncerAuroraReconciler{
+		Client:    client,
+		Scheme:    scheme,
+		Discovery: discovery,
+		Monitor: fakeMonitor{health: map[string]domain.HealthStatus{
+			"db-0": {Healthy: true, ReadyReplicas: 1, PodsReady: true},
+			"db-1": {Healthy: true, ReadyReplicas: 1, PodsReady: true},
+		}},
+	}
+	request := ctrl.Request{NamespacedName: types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}}
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
+		t.Fatalf("initial reconcile failed: %v", err)
+	}
+	stored := &v1alpha1.PgBouncerAurora{}
+	if err := client.Get(ctx, request.NamespacedName, stored); err != nil {
+		t.Fatalf("get initial status: %v", err)
+	}
+	old := metav1.NewTime(time.Now().Add(-time.Hour))
+	stored.Status.LastDiscoveryTime = &old
+	if err := client.Status().Update(ctx, stored); err != nil {
+		t.Fatalf("age discovery status: %v", err)
+	}
+
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
+		t.Fatalf("failover reconcile failed: %v", err)
+	}
+	if err := client.Get(ctx, request.NamespacedName, stored); err != nil {
+		t.Fatalf("get failover status: %v", err)
+	}
+	if !reflect.DeepEqual(stored.Status.LastAppliedMembership.Writer, []string{"db-1"}) {
+		t.Fatalf("writer membership after failover = %#v", stored.Status.LastAppliedMembership.Writer)
+	}
+	if !containsMember(stored.Status.LastAppliedMembership.Reader, "db-0") {
+		t.Fatalf("old writer must be staged as reader during the failover window: %#v", stored.Status.LastAppliedMembership.Reader)
+	}
+	if discovery.index < 2 {
+		t.Fatalf("reconciler did not consume the second discovery observation: %d", discovery.index)
 	}
 }
 
@@ -1101,7 +1172,7 @@ func TestUpdateStatusRetriesConflict(t *testing.T) {
 		Membership: domain.ServiceMembership{Writer: []string{"db-1"}},
 	}
 
-	err := reconciler.updateStatus(ctx, resource, discovery, plan, v1alpha1.AgentUpgradeStatus{}, nil, true, false, true, "", now)
+	err := reconciler.updateStatus(ctx, resource, discovery, plan, v1alpha1.AgentUpgradeStatus{}, nil, true, false, true, "", now, control.Decision{})
 	if err != nil {
 		t.Fatalf("updateStatus failed: %v", err)
 	}
@@ -1143,7 +1214,7 @@ func TestUpdateStatusWriterModePreservesDiscoveredWriterBaseline(t *testing.T) {
 		ReadyReplicas:       1,
 	}}, Membership: domain.ServiceMembership{Reader: nil}}
 
-	if err := reconciler.updateStatus(ctx, resource, discovery, plan, v1alpha1.AgentUpgradeStatus{}, nil, true, false, true, "", now); err != nil {
+	if err := reconciler.updateStatus(ctx, resource, discovery, plan, v1alpha1.AgentUpgradeStatus{}, nil, true, false, true, "", now, control.Decision{}); err != nil {
 		t.Fatalf("updateStatus failed: %v", err)
 	}
 	updated := &v1alpha1.PgBouncerAurora{}
@@ -1183,7 +1254,7 @@ func TestUpdateStatusDoesNotObserveNewerGeneration(t *testing.T) {
 		Membership: domain.ServiceMembership{Writer: []string{"db-1"}},
 	}
 
-	if err := reconciler.updateStatus(ctx, resource, discovery, plan, v1alpha1.AgentUpgradeStatus{}, nil, true, false, true, "", now); err != nil {
+	if err := reconciler.updateStatus(ctx, resource, discovery, plan, v1alpha1.AgentUpgradeStatus{}, nil, true, false, true, "", now, control.Decision{}); err != nil {
 		t.Fatalf("updateStatus failed: %v", err)
 	}
 	updated := &v1alpha1.PgBouncerAurora{}

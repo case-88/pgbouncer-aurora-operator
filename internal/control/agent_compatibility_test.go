@@ -113,6 +113,19 @@ func TestDecideAgentCompatibility(t *testing.T) {
 	}
 }
 
+func TestPendingAckReaderIsRemovedFromTrafficPlan(t *testing.T) {
+	out := Output{
+		Membership: domain.ServiceMembership{Reader: []string{"reader-0", "reader-1"}},
+	}
+	applyPendingAckTrafficGate(&out, AgentCompatibilityDecision{PendingAckInstances: []string{"reader-0"}})
+	if !slices.Equal(out.Membership.Reader, []string{"reader-1"}) {
+		t.Fatalf("pending reader must be withheld from membership: %#v", out.Membership.Reader)
+	}
+	if !slices.Equal(out.TrafficForceNone, []string{"reader-0"}) {
+		t.Fatalf("pending reader must be forced out of traffic: %#v", out.TrafficForceNone)
+	}
+}
+
 func TestEnforceAgentCompatibilityFreezesWithoutReplacingTopology(t *testing.T) {
 	plan := Output{
 		Membership: domain.ServiceMembership{Reader: []string{"reader-0"}},

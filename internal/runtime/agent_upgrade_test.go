@@ -252,6 +252,7 @@ func TestShouldApplyPlanRunsSelectedAgentUpgrade(t *testing.T) {
 		context.Background(),
 		resource,
 		control.Output{},
+		control.ReaderLifecycleVerdict{},
 		control.AgentUpgradePlan{SelectedDeployment: "sample-reader-db-old"},
 		nil,
 		false,
@@ -370,10 +371,30 @@ func TestObservedAgentCompatibilityDoesNotTreatNotReadyPodAsServing(t *testing.T
 	if decision.Freeze || decision.Phase != v1alpha1.AgentCompatibilityPhasePendingAck {
 		t.Fatalf("not-ready rollout pod = %#v, want non-freezing PendingAck", decision)
 	}
+	if len(decision.PendingAckInstances) != 1 || decision.PendingAckInstances[0] != render.WriterInstanceName {
+		t.Fatalf("pending instance = %#v, want writer instance", decision.PendingAckInstances)
+	}
 
 	ack.Ready = true
 	decision = observedAgentCompatibility([]observe.PodAck{ack})
 	if !decision.Freeze || decision.Phase != v1alpha1.AgentCompatibilityPhaseServingUnknown {
 		t.Fatalf("ready serving pod without ack = %#v, want freezing ServingUnknown", decision)
+	}
+}
+
+func TestAgentCompatibilityConditionMapsLifecyclePhases(t *testing.T) {
+	tests := []struct {
+		phase  v1alpha1.AgentCompatibilityPhase
+		status metav1.ConditionStatus
+		reason string
+	}{
+		{v1alpha1.AgentCompatibilityPhasePendingAck, metav1.ConditionUnknown, "ContractPendingAck"},
+		{v1alpha1.AgentCompatibilityPhaseServingUnknown, metav1.ConditionFalse, "ServingUnknown"},
+	}
+	for _, tt := range tests {
+		status, reason, _ := agentContractCompatibilityCondition(v1alpha1.AgentCompatibilityStatus{Phase: tt.phase})
+		if status != tt.status || reason != tt.reason {
+			t.Fatalf("phase %s mapped to status=%s reason=%s, want status=%s reason=%s", tt.phase, status, reason, tt.status, tt.reason)
+		}
 	}
 }

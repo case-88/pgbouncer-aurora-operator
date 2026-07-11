@@ -23,14 +23,17 @@ type blueGreenRefreshGate struct {
 }
 
 type blueGreenRefreshWindow struct {
-	key    string
-	phases map[string]string
+	key      string
+	phases   map[string]string
+	attempts map[string]int
 }
+
+const blueGreenRefreshMaxAttempts = 3
 
 // tryStart admits the attempt and records its requestID unless the same
 // window phase already holds one. The held attempt is replaced only when
 // attemptFailed reports that its request completed without success.
-func (g *blueGreenRefreshGate) tryStart(scope, window, phase, requestID string, attemptFailed func(requestID string) bool) bool {
+func (g *blueGreenRefreshGate) tryStart(scope, window, phase, requestID string, maxAttempts int, attemptFailed func(requestID string) bool) bool {
 	if scope == "" || window == "" || phase == "" {
 		return true
 	}
@@ -41,7 +44,13 @@ func (g *blueGreenRefreshGate) tryStart(scope, window, phase, requestID string, 
 	}
 	entry := g.byScope[scope]
 	if entry.key != window {
-		entry = blueGreenRefreshWindow{key: window, phases: map[string]string{}}
+		entry = blueGreenRefreshWindow{key: window, phases: map[string]string{}, attempts: map[string]int{}}
+	}
+	if maxAttempts <= 0 {
+		maxAttempts = blueGreenRefreshMaxAttempts
+	}
+	if entry.attempts[phase] >= maxAttempts {
+		return false
 	}
 	if held, ok := entry.phases[phase]; ok {
 		if attemptFailed == nil || !attemptFailed(held) {
@@ -49,6 +58,7 @@ func (g *blueGreenRefreshGate) tryStart(scope, window, phase, requestID string, 
 		}
 	}
 	entry.phases[phase] = requestID
+	entry.attempts[phase]++
 	g.byScope[scope] = entry
 	return true
 }
@@ -64,7 +74,33 @@ func (g *blueGreenRefreshGate) release(scope, window, phase string) {
 		return
 	}
 	delete(entry.phases, phase)
-	if len(entry.phases) == 0 {
+	if len(entry.phases) == 0 && len(entry.attempts) == 0 {
+		delete(g.byScope, scope)
+		return
+	}
+	g.byScope[scope] = entry
+}
+
+// cancel returns a queue-rejected attempt to the budget. A queue-full event is
+// not a worker attempt and must not consume the window's retry limit.
+func (g *blueGreenRefreshGate) cancel(scope, window, phase string) {
+	if scope == "" || window == "" || phase == "" {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	entry, ok := g.byScope[scope]
+	if !ok || entry.key != window {
+		return
+	}
+	delete(entry.phases, phase)
+	if entry.attempts[phase] > 0 {
+		entry.attempts[phase]--
+	}
+	if entry.attempts[phase] == 0 {
+		delete(entry.attempts, phase)
+	}
+	if len(entry.phases) == 0 && len(entry.attempts) == 0 {
 		delete(g.byScope, scope)
 		return
 	}
@@ -86,7 +122,7 @@ func (r *PgBouncerAuroraReconciler) requestBlueGreenRefresh(resource *v1alpha1.P
 		result, ok := r.MetadataCompletions.Attempt(heldRequestID)
 		return ok && !result.Success
 	}
-	if !r.urgentBlueGreenRefreshGate.tryStart(scope, window, phase, requestID, attemptFailed) {
+	if !r.urgentBlueGreenRefreshGate.tryStart(scope, window, phase, requestID, blueGreenRefreshMaxAttempts, attemptFailed) {
 		logging.Debug(log, logging.Event{
 			Summary: "rds metadata refresh skipped",
 			Detail:  "A high-priority refresh for the same window phase is in flight or already succeeded, so skipped the duplicate request",
@@ -95,7 +131,7 @@ func (r *PgBouncerAuroraReconciler) requestBlueGreenRefresh(resource *v1alpha1.P
 		return
 	}
 	if !requestRDSMetadataRefreshForBlueGreenSwitch(r.RDSMetadataRequests, resource, r.BlueGreenCache, requestID, r.MetadataCompletions, log) {
-		r.urgentBlueGreenRefreshGate.release(scope, window, phase)
+		r.urgentBlueGreenRefreshGate.cancel(scope, window, phase)
 	}
 }
 

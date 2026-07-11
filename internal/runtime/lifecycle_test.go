@@ -45,7 +45,7 @@ func TestShouldApplyPlanForRetiredReaderLifecycle(t *testing.T) {
 	}
 
 	apply, reason, _, err := reconciler.shouldApplyPlan(
-		context.Background(), resource, control.Output{}, control.AgentUpgradePlan{}, nil, false, false, now,
+		context.Background(), resource, control.Output{}, control.ReaderLifecycleVerdict{}, control.AgentUpgradePlan{}, nil, false, false, now,
 		control.RetiredReaderPlan{NewRetirements: true},
 	)
 	if err != nil {

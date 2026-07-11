@@ -29,6 +29,56 @@ func trustedSnapshot(currentBackend string) Snapshot {
 	}
 }
 
+func TestDecideIncludesSemanticTopologyTransition(t *testing.T) {
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Status.LastAppliedMembership.Writer = []string{"old-writer"}
+
+	decision := Decide(Snapshot{Input: Input{
+		Resource:         resource,
+		DiscoveryTrusted: true,
+		Discovered:       []domain.InstanceObservation{{Name: "new-writer", Role: domain.RoleWriter}},
+	}})
+	if decision.Topology.Event != TopologyTransitionFailover {
+		t.Fatalf("event = %q, want failover", decision.Topology.Event)
+	}
+	if decision.Topology.OldWriter != "old-writer" || decision.Topology.NewWriter != "new-writer" {
+		t.Fatalf("writer transition = %#v", decision.Topology)
+	}
+}
+
+func TestDecideTopologyUsesSemanticWriterBeforeFixedWriterProjection(t *testing.T) {
+	resource := &v1alpha1.PgBouncerAurora{}
+	resource.Status.LastAppliedMembership.Writer = []string{"old-writer"}
+	plan := Output{Instances: []domain.InstancePlan{{
+		InstanceObservation: domain.InstanceObservation{Name: "new-writer", Role: domain.RoleWriter},
+	}}}
+	verdict := DecideTopologyTransition(resource, plan)
+	if verdict.Event != TopologyTransitionFailover || verdict.NewWriter != "new-writer" {
+		t.Fatalf("semantic writer was not used: %#v", verdict)
+	}
+}
+
+func TestDecideDiscoveryTopologyReturnsTypedFacts(t *testing.T) {
+	previous := []v1alpha1.InstanceTopologyStatus{
+		{InstanceName: "pg-0", Role: v1alpha1.RoleWriter},
+		{InstanceName: "pg-1", Role: v1alpha1.RoleReader},
+	}
+	current := []domain.InstanceObservation{
+		{Name: "pg-0", Role: domain.RoleWriter},
+		{Name: "pg-2", Role: domain.RoleReader, Endpoint: "pg-2.rds"},
+	}
+	verdict := DecideDiscoveryTopology(current, previous)
+	if !verdict.Changed || len(verdict.JoinedReaders) != 1 || verdict.JoinedReaders[0] != "pg-2" {
+		t.Fatalf("reader join verdict = %#v", verdict)
+	}
+	if len(verdict.MissingReaders) != 1 || verdict.MissingReaders[0] != "pg-1" {
+		t.Fatalf("reader missing verdict = %#v", verdict)
+	}
+	if verdict.WriterCount != 1 || verdict.ReaderCount != 1 {
+		t.Fatalf("role counts = %d/%d", verdict.WriterCount, verdict.ReaderCount)
+	}
+}
+
 func TestWriterTargetFollowsTrustedWriterEndpoint(t *testing.T) {
 	out := Decide(trustedSnapshot(""))
 	if !out.Writer.Known {
@@ -39,6 +89,16 @@ func TestWriterTargetFollowsTrustedWriterEndpoint(t *testing.T) {
 	}
 	if out.Writer.ApplyMode != contract.ApplyModeReload {
 		t.Fatalf("first publish/same host must be plain reload, got %s", out.Writer.ApplyMode)
+	}
+}
+
+func TestDecideReturnsReaderLifecycleVerdict(t *testing.T) {
+	out := Decide(trustedSnapshot(""))
+	if len(out.Reader.Plan.Instances) != 2 {
+		t.Fatalf("reader verdict must carry the complete plan: %+v", out.Reader)
+	}
+	if !out.Reader.State.Active["pg-1"] {
+		t.Fatalf("reader verdict must classify the discovered reader as active: %+v", out.Reader.State)
 	}
 }
 
@@ -112,6 +172,28 @@ func TestBlueGreenConfirmedSwitchMovesWriterToGreenCoordinate(t *testing.T) {
 	}
 	if out.Writer.ApplyMode != contract.ApplyModePauseKillReloadHold {
 		t.Fatalf("switch must hold paused until the resume gate, got %s", out.Writer.ApplyMode)
+	}
+}
+
+func TestDecideBlueGreenReturnsCompleteWriterAndSwitchVerdict(t *testing.T) {
+	snapshot := trustedSnapshot("pg-0.x.rds")
+	snapshot.BlueGreen = observe.BlueGreenObservation{
+		DeploymentKnown:      true,
+		SwitchoverInProgress: true,
+		GreenName:            map[string]string{"pg-0": "pg-0-green.x.rds"},
+		GreenIP:              map[string]string{"pg-0": "10.0.0.42"},
+		GreenIPReachable:     map[string]bool{"pg-0": true},
+	}
+	baseWriter := DecideWriterHost(snapshot)
+	verdict := DecideBlueGreen(snapshot, baseWriter, false)
+	if !verdict.Switch.Confirmed || verdict.Writer.Host != "10.0.0.42" {
+		t.Fatalf("blue/green verdict must own switch and writer target: %+v", verdict)
+	}
+	composed := Decide(snapshot)
+	if composed.BlueGreen.Confirmed != verdict.Switch.Confirmed ||
+		composed.BlueGreen.Reason != verdict.Switch.Reason ||
+		composed.Writer != verdict.Writer {
+		t.Fatalf("Decide must compose the complete blue/green verdict without recalculation: decision=%+v verdict=%+v", composed, verdict)
 	}
 }
 
@@ -208,6 +290,59 @@ func TestBlueGreenHoldAbortsToRealWriterWhenWindowCloses(t *testing.T) {
 	}
 	if out.Writer.ApplyMode != contract.ApplyModePauseKillReloadResume {
 		t.Fatalf("abort must resume (not stay paused), got %s", out.Writer.ApplyMode)
+	}
+}
+
+func TestBlueGreenWindowDoesNotReturnFromGreenCoordinateBeforeRelease(t *testing.T) {
+	s := trustedSnapshot("10.0.0.42")
+	s.BlueGreenWindowActive = true
+	s.BlueGreen = observe.BlueGreenObservation{
+		DeploymentKnown:       true,
+		ReturnToSourceAllowed: false,
+		GreenInstance:         map[string]string{"pg-0": "pg-0-green"},
+		GreenName:             map[string]string{"pg-0": "pg-0-green.x.rds"},
+		GreenIP:               map[string]string{"pg-0": "10.0.0.42"},
+	}
+	out := Decide(s)
+	if out.Writer.Known {
+		t.Fatalf("source return must be held during an unstable blue/green window: %+v", out.Writer)
+	}
+}
+
+func TestBlueGreenCoordinateSequenceDoesNotRepublishOrKillTwice(t *testing.T) {
+	base := trustedSnapshot("pg-0.x.rds")
+	base.BlueGreenWindowActive = true
+	base.BlueGreen = observe.BlueGreenObservation{
+		DeploymentKnown:       true,
+		GreenInstance:         map[string]string{"pg-0": "pg-0-green"},
+		GreenName:             map[string]string{"pg-0": "pg-0-green.x.rds"},
+		GreenIP:               map[string]string{"pg-0": "10.0.0.42"},
+		GreenIPReachable:      map[string]bool{"pg-0": true},
+		SwitchoverInProgress:  true,
+		ReturnToSourceAllowed: false,
+	}
+	first := Decide(base)
+	if !first.Writer.Known || first.Writer.Host != "10.0.0.42" || first.Writer.ApplyMode != contract.ApplyModePauseKillReloadHold {
+		t.Fatalf("green entry = %+v", first.Writer)
+	}
+
+	secondSnapshot := base
+	secondSnapshot.CurrentWriterBackendHost = "pg-0.x.rds"
+	secondSnapshot.CurrentWriterApplyMode = contract.ApplyModePauseKillReloadHold
+	secondSnapshot.Resource.Status.BlueGreenWindow.CommittedPhysicalTarget = "pg-0-green"
+	secondSnapshot.BlueGreen.SwitchoverInProgress = false
+	secondSnapshot.BlueGreen.GreenWriterReadWrite = false
+	second := Decide(secondSnapshot)
+	if second.Writer.Known {
+		t.Fatalf("unstable source/canonical observation must be a no-op: %+v", second.Writer)
+	}
+
+	thirdSnapshot := secondSnapshot
+	thirdSnapshot.CurrentWriterBackendHost = "10.0.0.42"
+	thirdSnapshot.BlueGreen.GreenWriterReadWrite = true
+	third := Decide(thirdSnapshot)
+	if !third.Writer.Known || third.Writer.Host != "10.0.0.42" || third.Writer.ApplyMode != contract.ApplyModeResume {
+		t.Fatalf("green release = %+v", third.Writer)
 	}
 }
 

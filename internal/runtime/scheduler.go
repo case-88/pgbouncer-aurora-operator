@@ -29,6 +29,7 @@ type Scheduler struct {
 	Client              client.Client
 	APIReader           client.Reader
 	Events              chan<- event.GenericEvent
+	UpgradeEvents       chan<- event.GenericEvent
 	Namespace           string
 	WatchName           string
 	Tick                time.Duration
@@ -237,9 +238,12 @@ func (s *Scheduler) enqueueScheduledReconciles(ctx context.Context, startup bool
 			s.AgentUpgradeRuns.Mark(key)
 		}
 		upgradeDue := s.AgentUpgradeRuns.Pending(key)
+		if upgradeDue {
+			s.enqueueUpgradeReconcile(ctx, key)
+		}
 		// One reconcile covers both discovery and monitor: the pump re-gates each
 		// internally (DiscoveryFor by DiscoveryMetadataDue, healthFor by MonitorDue).
-		if upgradeDue || observe.DiscoveryMetadataDue(resource, s.MetadataCompletions, now) ||
+		if observe.DiscoveryMetadataDue(resource, s.MetadataCompletions, now) ||
 			(observe.MonitorDue(resource, now) && len(resource.Status.LastKnownTopology.Instances) > 0) {
 			s.enqueueReconcile(ctx, key)
 		}
@@ -365,6 +369,23 @@ func (s *Scheduler) enqueueReconcile(ctx context.Context, key types.NamespacedNa
 			Summary: "reconcile event queue full",
 			Detail:  "Reconcile event queue is full; dropped this CR's reconcile trigger",
 			Err:     fmt.Errorf("reconcile event queue is full"),
+		})
+	}
+}
+
+func (s *Scheduler) enqueueUpgradeReconcile(ctx context.Context, key types.NamespacedName) {
+	if s.UpgradeEvents == nil {
+		return
+	}
+	resource := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}}
+	select {
+	case s.UpgradeEvents <- event.GenericEvent{Object: resource}:
+	case <-ctx.Done():
+	default:
+		logging.Error(s.Log.WithValues("namespace", key.Namespace, "cr", key.Name), logging.Event{
+			Summary: "agent upgrade event queue full",
+			Detail:  "Agent upgrade event queue is full; dropped this scheduled upgrade trigger",
+			Err:     fmt.Errorf("agent upgrade event queue is full"),
 		})
 	}
 }

@@ -65,6 +65,22 @@ func writerMembershipForComparison(plan control.Output, writerMode bool) ([]stri
 // and we never transiently strip a still-valid membership between the passes.
 // Only Pods that survived the additions pass (still present) are reconciled exactly.
 func (r *PgBouncerAuroraReconciler) patchPodMembership(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, missingInstances []v1alpha1.MissingInstanceStatus, nowValues ...metav1.Time) error {
+	now := metav1.Time{}
+	if len(nowValues) > 0 {
+		now = nowValues[0]
+	}
+	detached := trafficDetachedInstancesAt(resource, plan, missingInstances, now)
+	return r.patchPodMembershipWithDetached(ctx, resource, plan, detached)
+}
+
+// patchPodMembershipForLifecycle executes the same label mechanism with the
+// lifecycle verdict already calculated by control. The compatibility wrapper
+// above remains for focused tests and callers that do not have a Decision.
+func (r *PgBouncerAuroraReconciler) patchPodMembershipForLifecycle(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, lifecycle control.ReaderLifecycleVerdict) error {
+	return r.patchPodMembershipWithDetached(ctx, resource, plan, lifecycle.State.TrafficDetached)
+}
+
+func (r *PgBouncerAuroraReconciler) patchPodMembershipWithDetached(ctx context.Context, resource *v1alpha1.PgBouncerAurora, plan control.Output, detached map[string]bool) error {
 	pods := &corev1.PodList{}
 	if err := r.List(ctx, pods, client.InNamespace(resource.Namespace), client.MatchingLabels{
 		render.LabelManagedBy: render.ManagedByValue,
@@ -76,11 +92,6 @@ func (r *PgBouncerAuroraReconciler) patchPodMembership(ctx context.Context, reso
 	reader := domain.StringSet(plan.Membership.Reader)
 	roles := instanceRoleSet(activePlanInstances(plan.Instances))
 	traffic := trafficIntentSet(plan)
-	now := metav1.Time{}
-	if len(nowValues) > 0 {
-		now = nowValues[0]
-	}
-	detached := trafficDetachedInstancesAt(resource, plan, missingInstances, now)
 	// A per-instance Deployment demoted to traffic=none (the former reader
 	// deployment of an instance that is now the writer, drained after the
 	// ack-gated demote) must have its live pods follow the template to none —

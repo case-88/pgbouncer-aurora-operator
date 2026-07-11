@@ -49,7 +49,7 @@ func TestTopologyEventReportWriterModeDetectsWriterChange(t *testing.T) {
 	plan := control.Output{Instances: []domain.InstancePlan{{
 		InstanceObservation: domain.InstanceObservation{Name: "db-new", Role: v1alpha1.RoleWriter},
 	}}}
-	report := topologyEventReportForMode(resource, plan, true)
+	report := control.DecideTopologyTransition(resource, plan)
 	if report.Event != "failover" || report.OldWriter != "db-old" || report.NewWriter != "db-new" {
 		t.Fatalf("writer-mode topology report = %#v", report)
 	}

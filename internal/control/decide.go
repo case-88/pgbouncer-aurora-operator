@@ -36,22 +36,32 @@ func Decide(snapshot Snapshot) Decision {
 	// decidePlan builds the base membership then dispatches every topology
 	// scenario in priority order (below); we take its plan and effective window.
 	plan, failoverWindow := decidePlan(snapshot)
+	reader := ReaderLifecycleVerdict{Plan: plan}
+	if snapshot.Resource != nil {
+		reader.State = InstanceLifecycleStateFor(snapshot.Resource, plan, snapshot.MissingInstances, snapshot.Now)
+	}
 	bgExplicit := snapshot.BlueGreen.SwitchoverInProgress || snapshot.BlueGreen.GreenWriterReadWrite
 	failoverOwned := !bgExplicit && (FailoverWindowStatusActive(failoverWindow, snapshot.Now) ||
 		discoveryWriterChanged(snapshot.Resource, snapshot.DiscoveryTrusted, snapshot.Discovered))
+	failoverWriter := DecideWriterHost(snapshot)
+	blueGreen := DecideBlueGreen(snapshot, failoverWriter, failoverOwned)
 	out := Decision{
-		Planner:        plan,
-		FailoverWindow: failoverWindow,
-		Writer:         DecideWriterHost(snapshot),
-		FailoverOwned:  failoverOwned,
-		BlueGreen:      blueGreenSwitchDesired(snapshot, failoverOwned),
+		Reader:            reader,
+		Topology:          DecideTopologyTransition(snapshot.Resource, plan),
+		DiscoveryTopology: DecideDiscoveryTopology(snapshot.Discovered, lastKnownTopology(snapshot.Resource)),
+		FailoverWindow:    failoverWindow,
+		Writer:            blueGreen.Writer,
+		FailoverOwned:     failoverOwned,
+		BlueGreen:         blueGreen.Switch,
 	}
-	// A confirmed blue/green switch overrides the failover-decided writer backend,
-	// and the resume gate releases the hold once the green writer opens read-write.
-	// Both are the blue/green switch's business and live in bluegreen.go; Decide
-	// only merges by priority.
-	out.Writer = blueGreenWriterOverride(snapshot, out)
 	return out
+}
+
+func lastKnownTopology(resource *v1alpha1.PgBouncerAurora) []v1alpha1.InstanceTopologyStatus {
+	if resource == nil {
+		return nil
+	}
+	return resource.Status.LastKnownTopology.Instances
 }
 
 // decidePlan is the plan side of Decide: it seeds the failover protection window,
@@ -109,8 +119,32 @@ func Plan(input Input) Output {
 	preserveMissingReaderMembership(input.Resource, &out, input.MissingInstances, input.Now)
 	applyReaderRecoveryFastPath(input.Resource, &out)
 	stabilizeReaderMembership(input.Resource, &out, input.MissingInstances, input.CachedHealth, input.Now)
+	// Apply this last: fallback stabilization may preserve or re-add a reader,
+	// but a new non-serving Pod must remain outside traffic until its first ack.
+	applyPendingAckTrafficGate(&out, input.AgentCompatibility)
 	ApplyWriterFailoverFastPath(input.Resource, discovery, &out, input.ReadyCounts)
 	return out
+}
+
+// applyPendingAckTrafficGate keeps a newly rolled reader Deployment out of
+// reader traffic until its agent posts the first contract ack. Existing writer
+// pods continue serving while their replacement is pending, so writer
+// membership is intentionally not removed here.
+func applyPendingAckTrafficGate(out *Output, compatibility AgentCompatibilityDecision) {
+	if out == nil || len(compatibility.PendingAckInstances) == 0 {
+		return
+	}
+	pending := domain.StringSet(compatibility.PendingAckInstances)
+	readers := make([]string, 0, len(out.Membership.Reader))
+	for _, reader := range out.Membership.Reader {
+		if pending[reader] {
+			out.TrafficForceNone = append(out.TrafficForceNone, reader)
+			out.Reasons = append(out.Reasons, "reader traffic held for pending agent ack")
+			continue
+		}
+		readers = append(readers, reader)
+	}
+	out.Membership.Reader = readers
 }
 
 // assembleBaseMembership turns one observation into the base reader/writer

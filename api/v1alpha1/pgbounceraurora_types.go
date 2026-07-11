@@ -515,6 +515,12 @@ type BlueGreenWindowStatus struct {
 	Reason    string       `json:"reason,omitempty"`
 	StartedAt *metav1.Time `json:"startedAt,omitempty"`
 	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
+	// CommittedPhysicalTarget is the role-aware green member identity after the
+	// switch has published a green coordinate. It survives a transient
+	// canonical-DNS observation so control cannot forget the green ridge.
+	CommittedPhysicalTarget string `json:"committedPhysicalTarget,omitempty"`
+	CommittedCoordinate     string `json:"committedCoordinate,omitempty"`
+	CommittedCoordinateKind string `json:"committedCoordinateKind,omitempty"`
 	// Suspected marks the early-opened suspicion phase: source 1 condition 1
 	// (blue writer write-locked) opened the window before the switch is
 	// confirmed. While suspected the settle logic is skipped (nothing has moved
