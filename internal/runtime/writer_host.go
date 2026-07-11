@@ -114,6 +114,11 @@ func (r *PgBouncerAuroraReconciler) decide(ctx context.Context, resource *v1alph
 	tuning := resolveAgentTuning(resource)
 	bgObs := r.observer().BlueGreenObservation(resource, obs.discovery, obs.health, obs.greenProbes, obs.switchover, obs.monitorRan)
 	snapshot.CurrentWriterBackendHost = published.BackendHost
+	// The published apply mode arms control's resume gate: while a
+	// pause-kill-reload-hold is on the wire nothing may replace it except the
+	// green writer's read-write release. Without this the gate never fires and
+	// a mid-switch coordinate re-observation republishes a second hold.
+	snapshot.CurrentWriterApplyMode = published.ApplyMode
 	snapshot.BlueGreenWindowActive = windowActive
 	snapshot.BlueGreen = bgObs
 	snapshot.AgentTuning = tuning
