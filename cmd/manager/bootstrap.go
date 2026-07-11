@@ -236,6 +236,7 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 	}
 	writer := &apply.WriterApplier{
 		Client:     mgr.GetClient(),
+		APIReader:  kubernetesAPIReader,
 		AgentImage: agentImage,
 		SetOwner: func(owner *v1alpha1.PgBouncerAurora, object client.Object) error {
 			return ctrl.SetControllerReference(owner, object, mgr.GetScheme())
@@ -247,6 +248,7 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 		Attrs:   []any{"agentImage", agentImage},
 	})
 	fastModeWindows := oprt.NewFastModeWindowRegistry(ctrl.Log.WithName("runtime.schedule"))
+	agentUpgradeRuns := oprt.NewAgentUpgradeRuns()
 	reconciler := &oprt.PgBouncerAuroraReconciler{
 		Client:         mgr.GetClient(),
 		APIReader:      kubernetesAPIReader,
@@ -267,6 +269,7 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 		MetadataCompletions:     rdsMetadataCompletions,
 		Ownership:               ownership,
 		FastModeWindows:         fastModeWindows,
+		AgentUpgradeRuns:        agentUpgradeRuns,
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		oplogging.Error(setupLog, oplogging.Event{
@@ -286,6 +289,8 @@ func registerComponents(mgr ctrl.Manager, kubernetesAPIReader client.Reader, opt
 		Log:                 ctrl.Log.WithName("runtime.schedule"),
 		Ownership:           ownership,
 		FastModeWindows:     fastModeWindows,
+		AgentImage:          agentImage,
+		AgentUpgradeRuns:    agentUpgradeRuns,
 	}); err != nil {
 		oplogging.Error(setupLog, oplogging.Event{
 			Summary: "scheduler registration failed",

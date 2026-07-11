@@ -6,6 +6,8 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
@@ -111,13 +113,22 @@ func TestSchedulerFailoverFastLaneIsolatesActiveWindow(t *testing.T) {
 		StartedAt: &old,
 		ExpiresAt: &expires,
 	}
+	resource.Spec.Agent.Image = "agent:new"
+	resource.Status.AgentUpgrade = v1alpha1.AgentUpgradeStatus{
+		Policy:      v1alpha1.AgentUpgradeSmart,
+		TargetImage: "agent:old",
+		Phase:       v1alpha1.AgentUpgradePhaseComplete,
+	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(resource).Build()
 	events := make(chan event.GenericEvent, 4)
+	upgradeRuns := NewAgentUpgradeRuns()
 	scheduler := Scheduler{
-		Client:    c,
-		Events:    events,
-		Namespace: resource.Namespace,
-		WatchName: "*",
+		Client:           c,
+		Events:           events,
+		Namespace:        resource.Namespace,
+		WatchName:        "*",
+		AgentImage:       "agent:new",
+		AgentUpgradeRuns: upgradeRuns,
 	}
 
 	scheduler.enqueueDue(ctx)
@@ -127,9 +138,173 @@ func TestSchedulerFailoverFastLaneIsolatesActiveWindow(t *testing.T) {
 	if len(scheduler.failoverWindowSnapshot()) != 1 {
 		t.Fatalf("active failover CR should be registered in fast lane")
 	}
+	if upgradeRuns.Pending(client.ObjectKeyFromObject(resource)) {
+		t.Fatal("active failover must not schedule an agent upgrade even when the target image changed")
+	}
+	scheduler.enqueueScheduledReconciles(ctx, true)
+	if len(events) != 0 {
+		t.Fatalf("startup must defer its upgrade inspection during failover, got %d events", len(events))
+	}
+	if !upgradeRuns.Pending(client.ObjectKeyFromObject(resource)) {
+		t.Fatal("deferred startup inspection must remain pending until failover ends")
+	}
 
 	scheduler.enqueueFailoverWindow(ctx)
 	requireEvent(t, events, resource.Name)
+	if !upgradeRuns.Pending(client.ObjectKeyFromObject(resource)) {
+		t.Fatal("failover fast-lane reconcile must not consume the pending startup inspection")
+	}
+}
+
+func TestAgentUpgradeRunsAreConsumedOnce(t *testing.T) {
+	runs := NewAgentUpgradeRuns()
+	key := client.ObjectKey{Namespace: "default", Name: "sample"}
+	if runs.Consume(types.NamespacedName(key), time.Now()) {
+		t.Fatal("unmarked run must stay idle")
+	}
+	runs.Mark(key)
+	if !runs.Consume(types.NamespacedName(key), time.Now()) {
+		t.Fatal("marked run was not consumed")
+	}
+	if runs.Consume(types.NamespacedName(key), time.Now()) {
+		t.Fatal("a run must be consumed exactly once")
+	}
+}
+
+func TestSchedulerMarksAgentUpgradeAtStartup(t *testing.T) {
+	ctx := context.Background()
+	resource := sampleResource()
+	resource.Spec.Agent.Image = "agent:new"
+	resource.Spec.Agent.UpgradePolicy = v1alpha1.AgentUpgradeSmart
+	resource.Status.AgentUpgrade = v1alpha1.AgentUpgradeStatus{
+		Policy:      v1alpha1.AgentUpgradeSmart,
+		TargetImage: "agent:new",
+		Phase:       v1alpha1.AgentUpgradePhaseComplete,
+	}
+	cl := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(resource).Build()
+	events := make(chan event.GenericEvent, 1)
+	runs := NewAgentUpgradeRuns()
+	scheduler := &Scheduler{
+		Client:           cl,
+		Events:           events,
+		Namespace:        resource.Namespace,
+		AgentImage:       "agent:new",
+		AgentUpgradeRuns: runs,
+	}
+
+	scheduler.enqueueScheduledReconciles(ctx, true)
+	select {
+	case <-events:
+	default:
+		t.Fatal("startup did not enqueue the CR")
+	}
+	if !runs.Consume(types.NamespacedName(client.ObjectKeyFromObject(resource)), time.Now()) {
+		t.Fatal("startup did not mark an agent upgrade inspection")
+	}
+}
+
+func TestAgentUpgradeScheduleDueIgnoresTopologyAndCompatibilityEvents(t *testing.T) {
+	now := time.Date(2026, time.July, 11, 5, 0, 0, 0, time.UTC)
+	resource := sampleResource()
+	resource.Spec.Agent.Image = "agent:new"
+	resource.Spec.Agent.UpgradePolicy = v1alpha1.AgentUpgradeSmart
+	resource.Status.AgentUpgrade = v1alpha1.AgentUpgradeStatus{
+		Policy:      v1alpha1.AgentUpgradeSmart,
+		TargetImage: "agent:new",
+		Phase:       v1alpha1.AgentUpgradePhaseComplete,
+	}
+	resource.Status.FailoverWindow = v1alpha1.FailoverWindowStatus{
+		ExpiresAt: schedulerTimePointer(now.Add(30 * time.Second)),
+	}
+	resource.Status.AgentCompatibility = v1alpha1.AgentCompatibilityStatus{
+		Phase:              v1alpha1.AgentCompatibilityPhaseServingUnknown,
+		UnacknowledgedPods: []string{"sample-reader-db-a-new"},
+	}
+
+	if agentUpgradeScheduleDue(resource, "agent:new", now) {
+		t.Fatal("failover or compatibility state must not schedule an agent upgrade")
+	}
+}
+
+func TestAgentUpgradeTopologyIdleRejectsFailoverAndBlueGreen(t *testing.T) {
+	now := time.Date(2026, time.July, 11, 5, 0, 0, 0, time.UTC)
+	resource := sampleResource()
+	resource.Status.FailoverWindow.ExpiresAt = schedulerTimePointer(now.Add(30 * time.Second))
+	if agentUpgradeTopologyIdle(resource, control.Decision{}, now) {
+		t.Fatal("active failover window must defer a scheduled agent upgrade")
+	}
+
+	resource.Status.FailoverWindow = v1alpha1.FailoverWindowStatus{}
+	if agentUpgradeTopologyIdle(resource, control.Decision{BlueGreen: control.BlueGreenSwitch{Suspected: true}}, now) {
+		t.Fatal("new blue/green suspicion must defer a scheduled agent upgrade")
+	}
+	if agentUpgradeTopologyIdle(resource, control.Decision{BlueGreen: control.BlueGreenSwitch{Confirmed: true}}, now) {
+		t.Fatal("confirmed blue/green switch must defer a scheduled agent upgrade")
+	}
+	if !agentUpgradeTopologyIdle(resource, control.Decision{}, now) {
+		t.Fatal("steady topology must allow a scheduled agent upgrade")
+	}
+}
+
+func TestAgentUpgradeScheduleDueUsesOnlyStartupAndSmartCron(t *testing.T) {
+	now := time.Date(2026, time.July, 11, 5, 0, 0, 0, time.UTC)
+	resource := sampleResource()
+	resource.Spec.Agent.Image = "agent:new"
+	resource.Spec.Agent.UpgradePolicy = v1alpha1.AgentUpgradeSmart
+	resource.Status.AgentUpgrade = v1alpha1.AgentUpgradeStatus{
+		Policy:      v1alpha1.AgentUpgradeSmart,
+		TargetImage: "agent:new",
+		Phase:       v1alpha1.AgentUpgradePhaseComplete,
+	}
+
+	if agentUpgradeScheduleDue(resource, "agent:new", now) {
+		t.Fatal("completed matching target must stay idle")
+	}
+	if agentUpgradeScheduleDue(resource, "agent:next", now) {
+		t.Fatal("target image change alone must not start an upgrade")
+	}
+
+	resource.Status.AgentUpgrade.Phase = v1alpha1.AgentUpgradePhaseWaitingForConvergence
+	if agentUpgradeScheduleDue(resource, "agent:new", now) {
+		t.Fatal("active Smart rollout must not be re-registered on every scheduler tick")
+	}
+	resource.Spec.Agent.UpgradeWindow = "1 5 * * *"
+	resource.Status.AgentUpgrade.Phase = v1alpha1.AgentUpgradePhaseWaitingForWindow
+	resource.Status.AgentUpgrade.NextWindowTime = schedulerTimePointer(now.Add(time.Minute))
+	if agentUpgradeScheduleDue(resource, "agent:new", now) {
+		t.Fatal("closed Smart window must not advance")
+	}
+	if !agentUpgradeScheduleDue(resource, "agent:new", now.Add(time.Minute)) {
+		t.Fatal("matching Smart cron minute must advance")
+	}
+}
+
+func TestAgentUpgradeScheduleDueInspectsCompletedSmartOncePerCronOccurrence(t *testing.T) {
+	now := time.Date(2026, time.July, 11, 5, 0, 0, 0, time.UTC)
+	resource := sampleResource()
+	resource.Spec.Agent.Image = "agent:new"
+	resource.Spec.Agent.UpgradePolicy = v1alpha1.AgentUpgradeSmart
+	resource.Spec.Agent.UpgradeWindow = "0 5 * * *"
+	resource.Status.AgentUpgrade = v1alpha1.AgentUpgradeStatus{
+		Policy:         v1alpha1.AgentUpgradeSmart,
+		TargetImage:    "agent:new",
+		Phase:          v1alpha1.AgentUpgradePhaseComplete,
+		NextWindowTime: schedulerTimePointer(now),
+	}
+	if !agentUpgradeScheduleDue(resource, "agent:new", now) {
+		t.Fatal("cron occurrence must inspect a completed Smart target")
+	}
+
+	resource.Status.AgentUpgrade.WindowOpen = true
+	resource.Status.AgentUpgrade.NextWindowTime = schedulerTimePointer(now.Add(24 * time.Hour))
+	if agentUpgradeScheduleDue(resource, "agent:new", now.Add(30*time.Second)) {
+		t.Fatal("the same cron minute must not schedule a second completed inspection")
+	}
+}
+
+func schedulerTimePointer(value time.Time) *metav1.Time {
+	t := metav1.NewTime(value)
+	return &t
 }
 
 func TestSchedulerHonorsWatchName(t *testing.T) {

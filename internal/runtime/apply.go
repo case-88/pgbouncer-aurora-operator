@@ -96,7 +96,7 @@ func (r *PgBouncerAuroraReconciler) applyDesiredWorkloads(ctx context.Context, r
 	if err := r.cleanupDisabledInstanceResources(ctx, resource, plan); err != nil {
 		return err
 	}
-	if err := r.applyObsoleteReaderAgentUpgrades(ctx, resource, agentUpgrade); err != nil {
+	if err := r.applyDetachedAgentUpgrades(ctx, resource, agentUpgrade); err != nil {
 		return err
 	}
 	return nil
@@ -114,16 +114,17 @@ func (r *PgBouncerAuroraReconciler) preserveExistingAgentConfiguration(ctx conte
 	return nil
 }
 
-// applyObsoleteReaderAgentUpgrades consumes only values explicitly planned by
+// applyDetachedAgentUpgrades consumes only values explicitly planned by
 // control. Smart therefore changes one selected reader, Rollout changes every
-// obsolete reader, and None preserves the live configuration.
-func (r *PgBouncerAuroraReconciler) applyObsoleteReaderAgentUpgrades(ctx context.Context, resource *v1alpha1.PgBouncerAurora, upgrade control.AgentUpgradePlan) error {
-	return r.applyPlannedAgentConfigurations(ctx, resource, upgrade, upgrade.ObsoleteDeployments)
+// detached reader, and None preserves the live configuration.
+func (r *PgBouncerAuroraReconciler) applyDetachedAgentUpgrades(ctx context.Context, resource *v1alpha1.PgBouncerAurora, upgrade control.AgentUpgradePlan) error {
+	return r.applyPlannedAgentConfigurations(ctx, resource, upgrade, upgrade.DetachedDeployments)
 }
 
 // applyAgentUpgradeOnly is the sole write path allowed during an agent
-// compatibility freeze. It patches existing Deployment agent configuration
-// only; it never creates topology resources or changes routing labels.
+// compatibility freeze. It executes an already scheduled image/configuration
+// rollout only; compatibility itself never starts one. It never creates
+// topology resources or changes routing labels.
 func (r *PgBouncerAuroraReconciler) applyAgentUpgradeOnly(ctx context.Context, resource *v1alpha1.PgBouncerAurora, upgrade control.AgentUpgradePlan) error {
 	names := make([]string, 0, len(upgrade.ApplyConfig))
 	for name, applyConfig := range upgrade.ApplyConfig {
@@ -145,9 +146,6 @@ func (r *PgBouncerAuroraReconciler) applyPlannedAgentConfigurations(
 		return fmt.Errorf("writer applier is required for agent configuration updates")
 	}
 	for _, name := range names {
-		if name == upgrade.CleanupDeployment {
-			continue
-		}
 		if !upgrade.ShouldApplyConfig(name) {
 			continue
 		}

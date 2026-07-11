@@ -30,6 +30,10 @@ import (
 // WriterApplier converges the writer's Kubernetes objects.
 type WriterApplier struct {
 	Client client.Client
+	// APIReader bypasses the informer cache for deployment convergence checks.
+	// A just-updated Deployment can otherwise be observed with its old writer
+	// hash on the next reconcile and be updated a second time.
+	APIReader client.Reader
 	// AgentImage is the operator's own image (dual binaries, single image);
 	// the writer pod runs /agent from it.
 	AgentImage string
@@ -194,7 +198,11 @@ const writerHashAnnotation = "pgbouncer-aurora.io/writer-hash"
 func (a *WriterApplier) ensureDeployment(ctx context.Context, owner *v1alpha1.PgBouncerAurora, agentImage, agentConfigHash string, applyAgentConfig bool) error {
 	var existing appsv1.Deployment
 	key := types.NamespacedName{Namespace: owner.Namespace, Name: render.WriterName(owner)}
-	getErr := a.Client.Get(ctx, key, &existing)
+	reader := client.Reader(a.Client)
+	if a.APIReader != nil {
+		reader = a.APIReader
+	}
+	getErr := reader.Get(ctx, key, &existing)
 	if getErr != nil && !apierrors.IsNotFound(getErr) {
 		return getErr
 	}

@@ -14,6 +14,7 @@ import (
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 )
 
@@ -467,4 +468,115 @@ func setTrafficLabel(labels map[string]string, value string) {
 		return
 	}
 	labels[render.LabelTraffic] = value
+}
+
+func (r *PgBouncerAuroraReconciler) planRetiredReaders(
+	resource *v1alpha1.PgBouncerAurora,
+	plan control.Output,
+	fwCtx *writerContext,
+	compatibility control.AgentCompatibilityDecision,
+	deployments *appsv1.DeploymentList,
+	now metav1.Time,
+) control.RetiredReaderPlan {
+	previous := control.RetiredReaderPlan{Statuses: resource.Status.RetiredReaderResources}
+	if plan.Frozen || compatibility.Freeze || fwCtx == nil || deployments == nil {
+		return previous
+	}
+
+	writerName := render.WriterName(resource)
+	var writerDeployment *appsv1.Deployment
+	for i := range deployments.Items {
+		if deployments.Items[i].Name == writerName {
+			writerDeployment = &deployments.Items[i]
+			break
+		}
+	}
+	writerAcks := observe.ForInstance(fwCtx.acks, render.WriterInstanceName)
+	writerReady := plannedWriterHealthy(plan) &&
+		deploymentRolloutHealthy(writerDeployment) &&
+		observe.Converged(writerAcks, fwCtx.published.Generation) &&
+		agentContractExactlyCompatible(writerAcks)
+
+	return control.DecideRetiredReaders(control.RetiredReaderInput{
+		ActiveReaderInstances:   plannedReaderInstances(plan),
+		RetainedReaderInstances: missingReaderInstances(resource.Status.MissingInstances),
+		WriterInstance:          plannedWriterInstance(plan),
+		Workloads:               observedReaderWorkloads(resource, deployments),
+		Previous:                resource.Status.RetiredReaderResources,
+		Retention:               domain.RemovedInstanceRetention(resource),
+		WriterReady:             writerReady,
+		Now:                     now,
+	})
+}
+
+func plannedReaderInstances(plan control.Output) []string {
+	out := make([]string, 0, len(plan.Instances))
+	for _, instance := range activePlanInstances(plan.Instances) {
+		if instance.Role == v1alpha1.RoleReader {
+			out = append(out, instance.Name)
+		}
+	}
+	return out
+}
+
+func missingReaderInstances(missing []v1alpha1.MissingInstanceStatus) []string {
+	out := make([]string, 0, len(missing))
+	for _, instance := range missing {
+		if instance.Role == v1alpha1.RoleReader {
+			out = append(out, instance.InstanceName)
+		}
+	}
+	return out
+}
+
+func plannedWriterInstance(plan control.Output) string {
+	for _, instance := range activePlanInstances(plan.Instances) {
+		if instance.Role == v1alpha1.RoleWriter {
+			return instance.Name
+		}
+	}
+	return ""
+}
+
+func observedReaderWorkloads(resource *v1alpha1.PgBouncerAurora, deployments *appsv1.DeploymentList) []control.ReaderWorkloadObservation {
+	out := make([]control.ReaderWorkloadObservation, 0, len(deployments.Items))
+	for i := range deployments.Items {
+		deployment := &deployments.Items[i]
+		instanceName := deployment.Labels[render.LabelInstance]
+		if instanceName == "" || render.IsWriterInstance(instanceName) {
+			continue
+		}
+		if deployment.Name != render.InstanceResourceName(resource.Name, instanceName) {
+			continue
+		}
+		out = append(out, control.ReaderWorkloadObservation{
+			Name:         deployment.Name,
+			InstanceName: instanceName,
+			TrafficNone:  deployment.Spec.Template.Labels[render.LabelTraffic] == render.TrafficNoneValue,
+		})
+	}
+	return out
+}
+
+func plannedWriterHealthy(plan control.Output) bool {
+	for _, instance := range activePlanInstances(plan.Instances) {
+		if instance.Role == v1alpha1.RoleWriter {
+			return instance.Healthy
+		}
+	}
+	return false
+}
+
+func deploymentRolloutHealthy(deployment *appsv1.Deployment) bool {
+	if deployment == nil || deployment.Status.ObservedGeneration < deployment.Generation {
+		return false
+	}
+	desired := int32(1)
+	if deployment.Spec.Replicas != nil {
+		desired = *deployment.Spec.Replicas
+	}
+	return deployment.Status.UpdatedReplicas >= desired &&
+		deployment.Status.ReadyReplicas >= desired &&
+		deployment.Status.AvailableReplicas >= desired &&
+		deployment.Status.UnavailableReplicas == 0
 }

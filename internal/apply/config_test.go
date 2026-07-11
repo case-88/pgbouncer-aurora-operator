@@ -1,13 +1,30 @@
 package apply
 
 import (
+	"context"
 	"strings"
 	"testing"
+
+	appsv1 "k8s.io/api/apps/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 	controlpkg "github.com/case-88/pgbouncer-aurora-operator/internal/control"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 )
+
+type countingClient struct {
+	client.Client
+	updates int
+}
+
+func (c *countingClient) Update(ctx context.Context, object client.Object, options ...client.UpdateOption) error {
+	c.updates++
+	return c.Client.Update(ctx, object, options...)
+}
 
 func owner() *v1alpha1.PgBouncerAurora {
 	resource := &v1alpha1.PgBouncerAurora{}
@@ -32,6 +49,38 @@ func TestEffectiveAgentImage(t *testing.T) {
 	o.Spec.Agent.Image = "pinned:2"
 	if got := a.EffectiveAgentImage(o); got != "pinned:2" {
 		t.Fatalf("spec.agent.image must win, got %q", got)
+	}
+}
+
+func TestEnsureDeploymentIsIdempotentAcrossSmartSelection(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := appsv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	base := fake.NewClientBuilder().WithScheme(scheme).Build()
+	cl := &countingClient{Client: base}
+	applier := &WriterApplier{Client: cl}
+	resource := owner()
+	ctx := context.Background()
+
+	if err := applier.ensureDeployment(ctx, resource, "agent:new", "config:new", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := applier.ensureDeployment(ctx, resource, "agent:new", "config:new", false); err != nil {
+		t.Fatal(err)
+	}
+	if cl.updates != 0 {
+		t.Fatalf("same rendered writer must not update on the second reconcile, got %d updates", cl.updates)
+	}
+	var deployment appsv1.Deployment
+	if err := cl.Get(ctx, client.ObjectKey{Name: render.WriterName(resource), Namespace: resource.Namespace}, &deployment); err != nil {
+		t.Fatal(err)
+	}
+	if deployment.Annotations[writerHashAnnotation] == "" {
+		t.Fatal("writer hash annotation is missing")
 	}
 }
 

@@ -78,8 +78,6 @@ func TestPgBouncerAuroraDeepCopySeparatesMutableFields(t *testing.T) {
 			AgentUpgrade: AgentUpgradeStatus{
 				PendingDeployments:   []string{"sample-reader-db-1"},
 				CompletedDeployments: []string{"sample-reader-db-2"},
-				RetainedDeployments:  []string{"sample-reader-db-old"},
-				ObsoleteDeployments:  []string{"sample-reader-db-writer"},
 				NextWindowTime:       &now,
 			},
 			MissingInstances:       []MissingInstanceStatus{{InstanceName: "db-old", ReplacementToken: "missing-old", FirstMissingTime: &now, LastMissingTime: &now}},
@@ -120,8 +118,6 @@ func TestPgBouncerAuroraDeepCopySeparatesMutableFields(t *testing.T) {
 	copied.Status.AgentCompatibility.UnacknowledgedPods[0] = "changed"
 	copied.Status.AgentUpgrade.PendingDeployments[0] = "changed"
 	copied.Status.AgentUpgrade.CompletedDeployments[0] = "changed"
-	copied.Status.AgentUpgrade.RetainedDeployments[0] = "changed"
-	copied.Status.AgentUpgrade.ObsoleteDeployments[0] = "changed"
 	copied.Status.AgentUpgrade.NextWindowTime.Time = copied.Status.AgentUpgrade.NextWindowTime.Add(time.Second)
 	copied.Status.OperatorClaim.LastClaimTime.Time = copied.Status.OperatorClaim.LastClaimTime.Add(time.Second)
 	copied.Status.LastMonitorTime.Time = copied.Status.LastMonitorTime.Add(time.Second)
@@ -183,8 +179,6 @@ func TestPgBouncerAuroraDeepCopySeparatesMutableFields(t *testing.T) {
 	}
 	if resource.Status.AgentUpgrade.PendingDeployments[0] != "sample-reader-db-1" ||
 		resource.Status.AgentUpgrade.CompletedDeployments[0] != "sample-reader-db-2" ||
-		resource.Status.AgentUpgrade.RetainedDeployments[0] != "sample-reader-db-old" ||
-		resource.Status.AgentUpgrade.ObsoleteDeployments[0] != "sample-reader-db-writer" ||
 		resource.Status.AgentUpgrade.NextWindowTime.Time.Equal(copied.Status.AgentUpgrade.NextWindowTime.Time) {
 		t.Fatalf("agent upgrade status alias detected")
 	}

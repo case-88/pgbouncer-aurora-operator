@@ -48,6 +48,7 @@ type PgBouncerAuroraReconciler struct {
 	MetadataCompletions     *observe.RDSMetadataCompletions
 	Ownership               *OwnershipManager
 	FastModeWindows         *FastModeWindowRegistry
+	AgentUpgradeRuns        *AgentUpgradeRuns
 
 	// Writer enables the v0.3 writer path when non-nil: the
 	// writer role is served by <cr>-writer with the config-agent, and no
@@ -62,14 +63,14 @@ type PgBouncerAuroraReconciler struct {
 	lastReconcileStarted       map[types.NamespacedName]time.Time
 	ignoredOverrideMu          sync.Mutex
 	ignoredOverrideKeySets     map[types.NamespacedName]string
-	agentUpgradeObservationMu  sync.Mutex
-	agentUpgradeObserved       map[types.NamespacedName]bool
 	blueGreenBackendLogMu      sync.Mutex
 	blueGreenBackendSnapshots  map[types.NamespacedName]blueGreenBackendSnapshot
 	urgentBlueGreenRefreshGate blueGreenRefreshGate
 }
 
 const defaultMaxReconciles = 64
+
+const agentUpgradeContinuationInterval = time.Second
 
 func (r *PgBouncerAuroraReconciler) refreshResourceFromAPI(ctx context.Context, key types.NamespacedName, resource *v1alpha1.PgBouncerAurora) error {
 	if r.APIReader == nil {
@@ -113,7 +114,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		if apierrors.IsNotFound(err) {
 			r.forgetReconcileThrottle(req.NamespacedName)
 			r.forgetIgnoredInstanceOverridePgBouncerKeys(req.NamespacedName)
-			r.forgetAgentUpgradeObservation(req.NamespacedName)
+			r.AgentUpgradeRuns.Forget(req.NamespacedName)
 			r.forgetBlueGreenBackendSnapshot(req.NamespacedName)
 			return ctrl.Result{}, nil
 		}
@@ -136,7 +137,7 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		if apierrors.IsNotFound(err) {
 			r.forgetReconcileThrottle(req.NamespacedName)
 			r.forgetIgnoredInstanceOverridePgBouncerKeys(req.NamespacedName)
-			r.forgetAgentUpgradeObservation(req.NamespacedName)
+			r.AgentUpgradeRuns.Forget(req.NamespacedName)
 			r.forgetBlueGreenBackendSnapshot(req.NamespacedName)
 			return ctrl.Result{}, nil
 		}
@@ -169,8 +170,8 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 
 	// One Aurora topology entry: control.Decide (via r.decide) produces the
 	// reader plan, effective failover window, writer target, and blue/green
-	// switch in a single pass. Agent upgrade policy is the second pure control
-	// decision below. Status projects both at the end.
+	// switch in a single pass. Agent upgrade is a separate pure control decision
+	// invoked only when Scheduler marks a startup or upgrade-schedule run.
 	decision, fwCtx, err := r.decide(ctx, resource, obs, now)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -209,24 +210,9 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 	compatibility := control.AgentCompatibilityDecision{}
 	compatibilityStatus := v1alpha1.AgentCompatibilityStatus{}
-	upgradeTrigger := agentUpgradeTrigger{}
 	if fwCtx != nil {
 		compatibility = observedAgentCompatibility(fwCtx.acks)
 		compatibilityStatus = agentCompatibilityStatus(compatibility)
-		upgradeTrigger = r.decideAgentUpgradeTrigger(
-			req.NamespacedName,
-			resource,
-			r.Writer.EffectiveAgentImage(resource),
-			compatibilityStatus,
-			now.Time,
-		)
-	}
-	agentUpgradeProjection, err := r.planAgentUpgrade(ctx, resource, topologyPlan, fwCtx, compatibility, upgradeTrigger.Observe, now)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if upgradeTrigger.Observe {
-		r.markAgentUpgradeObserved(req.NamespacedName)
 	}
 	previousCompatibilityStatus := resource.Status.AgentCompatibility
 	resource.Status.AgentCompatibility = compatibilityStatus
@@ -237,9 +223,33 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			compatibilityStatus,
 		)
 	}
+	retiredReaders := control.RetiredReaderPlan{Statuses: resource.Status.RetiredReaderResources}
+	var managedDeployments *appsv1.DeploymentList
+	if fwCtx != nil {
+		managedDeployments, err = observe.ManagedDeployments(ctx, r.Client, resource)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		retiredReaders = r.planRetiredReaders(resource, topologyPlan, fwCtx, compatibility, managedDeployments, now)
+	}
+	agentUpgradeProjection := agentUpgradeProjection{Status: resource.Status.AgentUpgrade}
+	upgradeTopologyIdle := agentUpgradeTopologyIdle(resource, decision, now.Time)
+	if upgradeTopologyIdle && r.AgentUpgradeRuns.Consume(req.NamespacedName, now.Time) {
+		agentUpgradeProjection, err = r.planAgentUpgrade(ctx, resource, topologyPlan, fwCtx, managedDeployments, retiredReaders, now)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if agentUpgradeProjection.Status.CurrentDeployment != "" &&
+			agentUpgradeProjection.Status.Phase != v1alpha1.AgentUpgradePhaseComplete {
+			r.AgentUpgradeRuns.ScheduleAfter(req.NamespacedName, agentUpgradeContinuationInterval)
+		}
+	} else if !upgradeTopologyIdle && r.AgentUpgradeRuns.Pending(req.NamespacedName) {
+		// Keep a scheduled upgrade request alive without allowing a failover or
+		// blue/green pass to consume it or re-enqueue it on every scheduler tick.
+		r.AgentUpgradeRuns.ScheduleAfter(req.NamespacedName, agentUpgradeContinuationInterval)
+	}
 	plan := control.EnforceAgentCompatibility(topologyPlan, compatibility)
 	agentUpgrade := agentUpgradeProjection.Plan
-	retiredReaders := agentUpgradeProjection.RetiredReaders
 	previousAgentUpgradeStatus := resource.Status.AgentUpgrade
 	if agentUpgrade.SelectedDeployment != "" {
 		// Persist selection before mutating a Deployment. This closes the crash /
@@ -249,14 +259,19 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 	}
 	if len(agentUpgrade.Reasons) > 0 && agentUpgradeLogStateChanged(previousAgentUpgradeStatus, agentUpgradeProjection.Status) {
-		logging.Info(
-			ctrl.Log.WithName("control.upgrade").WithValues("namespace", resource.Namespace, "cr", resource.Name),
-			logging.Event{
-				Summary: "agent upgrade planned",
-				Detail:  strings.Join(agentUpgrade.Reasons, "; "),
-				Attrs:   agentUpgradeLogFields(agentUpgradeProjection.Status),
-			},
-		)
+		upgradeLog := ctrl.Log.WithName("control.upgrade").WithValues("namespace", resource.Namespace, "cr", resource.Name)
+		event := logging.Event{
+			Summary: "agent upgrade planned",
+			Detail:  strings.Join(agentUpgrade.Reasons, "; "),
+			Attrs:   agentUpgradeLogFields(agentUpgradeProjection.Status),
+		}
+		if agentUpgrade.FailureReason != "" {
+			event.Summary = "agent upgrade blocked"
+			event.Err = fmt.Errorf("%s", agentUpgrade.FailureReason)
+			logging.Error(upgradeLog, event)
+		} else {
+			logging.Info(upgradeLog, event)
+		}
 	}
 
 	missingInstances := obs.missing
@@ -363,7 +378,10 @@ func (r *PgBouncerAuroraReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		// scheduler stalls entirely.
 		result = ctrl.Result{RequeueAfter: scheduledModeSafetyRequeue(resource)}
 	}
-	result.RequeueAfter = soonerRequeueAfter(result.RequeueAfter, agentUpgradeProjection.RequeueAfter)
+	if agentUpgradeProjection.Status.CurrentDeployment != "" &&
+		agentUpgradeProjection.Status.Phase != v1alpha1.AgentUpgradePhaseComplete {
+		result.RequeueAfter = soonerRequeueAfter(result.RequeueAfter, agentUpgradeContinuationInterval)
+	}
 	result.RequeueAfter = soonerRequeueAfter(result.RequeueAfter, rdsMetadataGateRequeueAfter(resource, metav1.Now()))
 	logging.Debug(log, logging.Event{
 		Summary: "reconcile completed",
@@ -561,4 +579,11 @@ func scheduledModeSafetyRequeue(resource *v1alpha1.PgBouncerAurora) time.Duratio
 		return floor
 	}
 	return interval
+}
+
+func soonerRequeueAfter(current, candidate time.Duration) time.Duration {
+	if candidate <= 0 || current > 0 && current <= candidate {
+		return current
+	}
+	return candidate
 }

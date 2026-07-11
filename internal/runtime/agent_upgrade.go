@@ -21,10 +21,8 @@ import (
 )
 
 type agentUpgradeProjection struct {
-	Plan           control.AgentUpgradePlan
-	Status         v1alpha1.AgentUpgradeStatus
-	RetiredReaders control.RetiredReaderPlan
-	RequeueAfter   time.Duration
+	Plan   control.AgentUpgradePlan
+	Status v1alpha1.AgentUpgradeStatus
 }
 
 type agentUpgradeWindowState struct {
@@ -73,22 +71,15 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 	resource *v1alpha1.PgBouncerAurora,
 	plan control.Output,
 	fwCtx *writerContext,
-	compatibility control.AgentCompatibilityDecision,
-	observeUpgrade bool,
+	deployments *appsv1.DeploymentList,
+	retiredReaders control.RetiredReaderPlan,
 	now metav1.Time,
 ) (agentUpgradeProjection, error) {
 	if !r.writerEnabled() || fwCtx == nil {
-		return agentUpgradeProjection{
-			Status: resource.Status.AgentUpgrade,
-			RetiredReaders: control.RetiredReaderPlan{
-				Statuses: resource.Status.RetiredReaderResources,
-			},
-		}, nil
+		return agentUpgradeProjection{Status: resource.Status.AgentUpgrade}, nil
 	}
-
-	deployments, err := observe.ManagedDeployments(ctx, r.Client, resource)
-	if err != nil {
-		return agentUpgradeProjection{}, err
+	if deployments == nil {
+		return agentUpgradeProjection{}, fmt.Errorf("managed deployments are required for an agent upgrade run")
 	}
 	byName := make(map[string]*appsv1.Deployment, len(deployments.Items))
 	for i := range deployments.Items {
@@ -99,34 +90,6 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 	targetImage := r.Writer.EffectiveAgentImage(resource)
 	writerName := render.WriterName(resource)
 	writerAcks := observe.ForInstance(fwCtx.acks, render.WriterInstanceName)
-	writerReady := plannedWriterHealthy(plan) &&
-		deploymentRolloutHealthy(byName[writerName]) &&
-		observe.Converged(writerAcks, fwCtx.published.Generation) &&
-		agentContractExactlyCompatible(writerAcks)
-	retiredReaders := control.RetiredReaderPlan{Statuses: resource.Status.RetiredReaderResources}
-	if !plan.Frozen && !compatibility.Freeze {
-		retiredReaders = control.DecideRetiredReaders(control.RetiredReaderInput{
-			ActiveReaderInstances:   plannedReaderInstances(plan),
-			RetainedReaderInstances: missingReaderInstances(resource.Status.MissingInstances),
-			WriterInstance:          plannedWriterInstance(plan),
-			Workloads:               observedReaderWorkloads(resource, deployments),
-			Previous:                resource.Status.RetiredReaderResources,
-			Retention:               domain.RemovedInstanceRetention(resource),
-			WriterReady:             writerReady,
-			Now:                     now,
-		})
-	}
-	if !observeUpgrade {
-		status := resource.Status.AgentUpgrade
-		status.RetainedDeployments = domain.CloneStrings(retiredReaders.RetainedDeployments)
-		status.ObsoleteDeployments = domain.CloneStrings(retiredReaders.ObsoleteDeployments)
-		return agentUpgradeProjection{
-			Status:         status,
-			RetiredReaders: retiredReaders,
-			RequeueAfter:   agentUpgradeStatusRequeueAfter(resource.Status.AgentUpgrade, now.Time),
-		}, nil
-	}
-
 	window := evaluateAgentUpgradeWindow(resource.Spec.Agent.UpgradePolicy, resource.Spec.Agent.UpgradeWindow, now.Time)
 	inProgressDeployment := activeAgentUpgradeDeployment(resource.Status.AgentUpgrade, targetImage)
 	states := make([]control.AgentDeploymentState, 0, len(plan.Instances)+1)
@@ -140,10 +103,6 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 			return agentUpgradeProjection{}, err
 		}
 		acks := observe.ForInstance(fwCtx.acks, instance.Name)
-		failureReason, err := observe.AgentImagePullFailure(ctx, r.Client, byName[name])
-		if err != nil {
-			return agentUpgradeProjection{}, err
-		}
 		states = append(states, observedAgentDeployment(
 			name,
 			instance.Name,
@@ -153,14 +112,10 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 			acks,
 			published.Generation,
 			render.AgentConfigurationHash(resource, targetImage, name),
-			failureReason,
+			observe.AgentFailureForInstance(acks),
 		))
 	}
 
-	writerFailureReason, err := observe.AgentImagePullFailure(ctx, r.Client, byName[writerName])
-	if err != nil {
-		return agentUpgradeProjection{}, err
-	}
 	writerState := observedAgentDeployment(
 		writerName,
 		render.WriterInstanceName,
@@ -170,10 +125,10 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 		writerAcks,
 		fwCtx.published.Generation,
 		render.AgentConfigurationHash(resource, targetImage, writerName),
-		writerFailureReason,
+		observe.AgentFailureForInstance(writerAcks),
 	)
 	states = append(states, writerState)
-	// An obsolete reader remains a live Deployment throughout retention. Keep it
+	// A detached reader remains a live Deployment throughout retention. Keep it
 	// in Smart's reader-first sequence until it is due for deletion; otherwise a
 	// reader left behind by a writer promotion can never receive the agent update.
 	for _, name := range retiredReaders.ObsoleteDeployments {
@@ -192,20 +147,17 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 		if err != nil {
 			return agentUpgradeProjection{}, err
 		}
-		failureReason, err := observe.AgentImagePullFailure(ctx, r.Client, deployment)
-		if err != nil {
-			return agentUpgradeProjection{}, err
-		}
+		acks := observe.ForInstance(fwCtx.acks, instanceName)
 		states = append(states, observedAgentDeployment(
 			name,
 			instanceName,
 			false,
 			deployment,
 			retiredReaderHealthy(plan, instanceName),
-			observe.ForInstance(fwCtx.acks, instanceName),
+			acks,
 			published.Generation,
 			render.AgentConfigurationHash(resource, targetImage, name),
-			failureReason,
+			observe.AgentFailureForInstance(acks),
 		))
 	}
 
@@ -218,19 +170,16 @@ func (r *PgBouncerAuroraReconciler) planAgentUpgrade(
 		RolloutActive:        inProgressDeployment != "",
 		InProgressDeployment: inProgressDeployment,
 		Deployments:          states,
-		RetainedDeployments:  retiredReaders.RetainedDeployments,
-		ObsoleteDeployments:  retiredReaders.ObsoleteDeployments,
-		CleanupDeployment:    retiredReaders.CleanupDeployment,
+		DetachedDeployments:  retiredReaders.ObsoleteDeployments,
 	})
 	if window.Err != nil {
 		upgradePlan.Reasons = []string{"invalid maintenance window: " + window.Err.Error()}
+		upgradePlan.FailureReason = window.Err.Error()
 	}
 	status := agentUpgradeStatus(upgradePlan, targetImage, window)
 	return agentUpgradeProjection{
-		Plan:           upgradePlan,
-		Status:         status,
-		RetiredReaders: retiredReaders,
-		RequeueAfter:   agentUpgradeRequeueAfter(upgradePlan, window, now.Time),
+		Plan:   upgradePlan,
+		Status: status,
 	}, nil
 }
 
@@ -256,55 +205,6 @@ func agentDeploymentStateExists(states []control.AgentDeploymentState, name stri
 		}
 	}
 	return false
-}
-
-func plannedReaderInstances(plan control.Output) []string {
-	out := make([]string, 0, len(plan.Instances))
-	for _, instance := range activePlanInstances(plan.Instances) {
-		if instance.Role == v1alpha1.RoleReader {
-			out = append(out, instance.Name)
-		}
-	}
-	return out
-}
-
-func missingReaderInstances(missing []v1alpha1.MissingInstanceStatus) []string {
-	out := make([]string, 0, len(missing))
-	for _, instance := range missing {
-		if instance.Role == v1alpha1.RoleReader {
-			out = append(out, instance.InstanceName)
-		}
-	}
-	return out
-}
-
-func plannedWriterInstance(plan control.Output) string {
-	for _, instance := range activePlanInstances(plan.Instances) {
-		if instance.Role == v1alpha1.RoleWriter {
-			return instance.Name
-		}
-	}
-	return ""
-}
-
-func observedReaderWorkloads(resource *v1alpha1.PgBouncerAurora, deployments *appsv1.DeploymentList) []control.ReaderWorkloadObservation {
-	out := make([]control.ReaderWorkloadObservation, 0, len(deployments.Items))
-	for i := range deployments.Items {
-		deployment := &deployments.Items[i]
-		instanceName := deployment.Labels[render.LabelInstance]
-		if instanceName == "" || render.IsWriterInstance(instanceName) {
-			continue
-		}
-		if deployment.Name != render.InstanceResourceName(resource.Name, instanceName) {
-			continue
-		}
-		out = append(out, control.ReaderWorkloadObservation{
-			Name:         deployment.Name,
-			InstanceName: instanceName,
-			TrafficNone:  deployment.Spec.Template.Labels[render.LabelTraffic] == render.TrafficNoneValue,
-		})
-	}
-	return out
 }
 
 func observedAgentDeployment(
@@ -344,29 +244,6 @@ func agentConfigurationHash(deployment *appsv1.Deployment) string {
 	return hash
 }
 
-func deploymentRolloutHealthy(deployment *appsv1.Deployment) bool {
-	if deployment == nil || deployment.Status.ObservedGeneration < deployment.Generation {
-		return false
-	}
-	desired := int32(1)
-	if deployment.Spec.Replicas != nil {
-		desired = *deployment.Spec.Replicas
-	}
-	return deployment.Status.UpdatedReplicas >= desired &&
-		deployment.Status.ReadyReplicas >= desired &&
-		deployment.Status.AvailableReplicas >= desired &&
-		deployment.Status.UnavailableReplicas == 0
-}
-
-func plannedWriterHealthy(plan control.Output) bool {
-	for _, instance := range activePlanInstances(plan.Instances) {
-		if instance.Role == v1alpha1.RoleWriter {
-			return instance.Healthy
-		}
-	}
-	return false
-}
-
 func retiredReaderHealthy(plan control.Output, instanceName string) bool {
 	for _, instance := range activePlanInstances(plan.Instances) {
 		if instance.Name == instanceName {
@@ -383,8 +260,6 @@ func agentUpgradeStatus(plan control.AgentUpgradePlan, targetImage string, windo
 		CurrentDeployment:    plan.InProgressDeployment,
 		PendingDeployments:   domain.CloneStrings(plan.PendingDeployments),
 		CompletedDeployments: domain.CloneStrings(plan.CompletedDeployments),
-		RetainedDeployments:  domain.CloneStrings(plan.RetainedDeployments),
-		ObsoleteDeployments:  domain.CloneStrings(plan.ObsoleteDeployments),
 		WindowOpen:           plan.Policy == v1alpha1.AgentUpgradeSmart && window.Open && window.Err == nil,
 		Message:              plan.BlockedReason,
 	}
@@ -429,15 +304,12 @@ func agentUpgradeLogStateChanged(previous, current v1alpha1.AgentUpgradeStatus) 
 		previous.WindowOpen != current.WindowOpen ||
 		previous.Message != current.Message ||
 		domain.HashObject(previous.PendingDeployments) != domain.HashObject(current.PendingDeployments) ||
-		domain.HashObject(previous.CompletedDeployments) != domain.HashObject(current.CompletedDeployments) ||
-		domain.HashObject(previous.RetainedDeployments) != domain.HashObject(current.RetainedDeployments) ||
-		domain.HashObject(previous.ObsoleteDeployments) != domain.HashObject(current.ObsoleteDeployments)
+		domain.HashObject(previous.CompletedDeployments) != domain.HashObject(current.CompletedDeployments)
 }
 
 func agentUpgradeLogFields(status v1alpha1.AgentUpgradeStatus) []any {
-	// Always-present context; the member lists and window fields are added only
-	// when they carry signal, so a routine state change is not buried under
-	// four mostly-empty lists.
+	// Always-present context; member and window fields are added only when they
+	// carry signal.
 	fields := []any{
 		"phase", status.Phase,
 		"policy", string(status.Policy),
@@ -452,34 +324,11 @@ func agentUpgradeLogFields(status v1alpha1.AgentUpgradeStatus) []any {
 	if len(status.CompletedDeployments) > 0 {
 		fields = append(fields, "completed", formatMemberList(status.CompletedDeployments))
 	}
-	if len(status.ObsoleteDeployments) > 0 {
-		fields = append(fields, "obsolete", formatMemberList(status.ObsoleteDeployments))
-	}
-	if status.WindowOpen {
-		fields = append(fields, "windowOpen", true)
-	}
 	if status.NextWindowTime != nil {
+		fields = append(fields, "windowOpen", status.WindowOpen)
 		fields = append(fields, "nextWindow", status.NextWindowTime.UTC().Format(time.RFC3339))
 	}
 	return fields
-}
-
-func agentUpgradeRequeueAfter(plan control.AgentUpgradePlan, window agentUpgradeWindowState, now time.Time) time.Duration {
-	if plan.Policy != v1alpha1.AgentUpgradeSmart || !plan.WaitingForWindow || window.Next.IsZero() {
-		return 0
-	}
-	delay := window.Next.Sub(now)
-	if delay <= 0 {
-		return time.Second
-	}
-	return delay
-}
-
-func soonerRequeueAfter(current, candidate time.Duration) time.Duration {
-	if candidate <= 0 || current > 0 && current <= candidate {
-		return current
-	}
-	return candidate
 }
 
 // persistAgentUpgradeIntent makes Smart selection durable before the selected

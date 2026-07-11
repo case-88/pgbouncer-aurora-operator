@@ -35,9 +35,10 @@ type AgentUpgradeInput struct {
 	RolloutActive        bool
 	InProgressDeployment string
 	Deployments          []AgentDeploymentState
-	RetainedDeployments  []string
-	ObsoleteDeployments  []string
-	CleanupDeployment    string
+	// DetachedDeployments are live traffic=none reader Deployments that still
+	// participate in an active Smart rollout before normal retention deletes
+	// them. Their lifecycle is decided outside the upgrade subsystem.
+	DetachedDeployments []string
 }
 
 // AgentUpgradePlan fixes the image each deployment may receive in this pass.
@@ -51,13 +52,12 @@ type AgentUpgradePlan struct {
 	InProgressDeployment string
 	PendingDeployments   []string
 	CompletedDeployments []string
-	RetainedDeployments  []string
-	ObsoleteDeployments  []string
-	CleanupDeployment    string
+	DetachedDeployments  []string
 	Complete             bool
 	WaitingForWindow     bool
 	Held                 bool
 	BlockedReason        string
+	FailureReason        string
 	// Reasons explains the selected action or hold for the reconcile pump's
 	// transition-only INFO log; control itself never writes logs.
 	Reasons []string
@@ -108,8 +108,7 @@ func DecideAgentUpgrade(in AgentUpgradeInput) AgentUpgradePlan {
 		Images:              make(map[string]string, len(states)),
 		ConfigHashes:        make(map[string]string, len(states)),
 		ApplyConfig:         make(map[string]bool, len(states)),
-		RetainedDeployments: sortedDeploymentNames(in.RetainedDeployments),
-		ObsoleteDeployments: sortedDeploymentNames(in.ObsoleteDeployments),
+		DetachedDeployments: sortedDeploymentNames(in.DetachedDeployments),
 	}
 	switch plan.Policy {
 	case v1alpha1.AgentUpgradeNone:
@@ -135,8 +134,6 @@ func DecideAgentUpgrade(in AgentUpgradeInput) AgentUpgradePlan {
 		plan.Complete = true
 		return plan
 	}
-	plan.CleanupDeployment = in.CleanupDeployment
-
 	for _, state := range states {
 		plan.Images[state.Name] = imageForExisting(state, in.DesiredImage)
 		plan.ConfigHashes[state.Name] = configHashForExisting(state)
@@ -176,9 +173,13 @@ func DecideAgentUpgrade(in AgentUpgradeInput) AgentUpgradePlan {
 				return plan
 			case active.FailureReason != "" || !active.Healthy || !active.Converged || !active.ContractCompatible:
 				plan.BlockedReason = agentUpgradeBlockedReason(active)
+				if active.FailureReason != "" {
+					plan.FailureReason = active.FailureReason
+				}
 				plan.Reasons = append(plan.Reasons, "waiting for "+active.Name+": "+plan.BlockedReason)
 				return plan
 			}
+			plan.InProgressDeployment = ""
 		}
 	}
 

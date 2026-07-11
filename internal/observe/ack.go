@@ -45,6 +45,8 @@ type PodAck struct {
 	// "none", or empty). It is the routing switch the role Services select
 	// on, and lets pure policy tell a serving Pod from a detached one.
 	TrafficLabel string
+	// AgentFailure is a current init/sidecar image-pull failure, if any.
+	AgentFailure string
 }
 
 // ClusterAgentAcks lists every agent-carrying Pod of the CR (writer and
@@ -64,8 +66,13 @@ func ClusterAgentAcks(ctx context.Context, reader client.Reader, owner *v1alpha1
 			Instance:     pod.Labels[render.LabelInstance],
 			StartedAt:    pod.CreationTimestamp.Time,
 			Deleting:     pod.DeletionTimestamp != nil,
-			Ready:        podConditionReady(pod),
+			Ready:        isPodReady(&pod),
 			TrafficLabel: pod.Labels[render.LabelTraffic],
+		}
+		if reason := agentImagePullFailureReason(pod.Status.InitContainerStatuses); reason != "" {
+			item.AgentFailure = fmt.Sprintf("%s: %s", pod.Name, reason)
+		} else if reason := agentImagePullFailureReason(pod.Status.ContainerStatuses); reason != "" {
+			item.AgentFailure = fmt.Sprintf("%s: %s", pod.Name, reason)
 		}
 		if raw, ok := pod.Annotations[contract.AckAnnotationKey]; ok {
 			if parsed, err := contract.ParseAgentAck([]byte(raw)); err == nil {
@@ -78,15 +85,6 @@ func ClusterAgentAcks(ctx context.Context, reader client.Reader, owner *v1alpha1
 	return acks, nil
 }
 
-func podConditionReady(pod corev1.Pod) bool {
-	for _, condition := range pod.Status.Conditions {
-		if condition.Type == corev1.PodReady {
-			return condition.Status == corev1.ConditionTrue
-		}
-	}
-	return false
-}
-
 // ForInstance filters acks down to one deployment's pods.
 func ForInstance(acks []PodAck, instance string) []PodAck {
 	filtered := make([]PodAck, 0, len(acks))
@@ -96,6 +94,34 @@ func ForInstance(acks []PodAck, instance string) []PodAck {
 		}
 	}
 	return filtered
+}
+
+// AgentFailureForInstance returns the first observed agent init/sidecar pull
+// failure from an already grouped cluster-wide Pod observation.
+func AgentFailureForInstance(acks []PodAck) string {
+	for _, item := range acks {
+		if item.AgentFailure != "" {
+			return item.AgentFailure
+		}
+	}
+	return ""
+}
+
+func agentImagePullFailureReason(statuses []corev1.ContainerStatus) string {
+	for _, status := range statuses {
+		if status.Name != "agent" && status.Name != "agent-init" {
+			continue
+		}
+		waiting := status.State.Waiting
+		if waiting == nil || (waiting.Reason != "ErrImagePull" && waiting.Reason != "ImagePullBackOff") {
+			continue
+		}
+		if waiting.Message != "" {
+			return fmt.Sprintf("%s: %s: %s", status.Name, waiting.Reason, waiting.Message)
+		}
+		return fmt.Sprintf("%s: %s", status.Name, waiting.Reason)
+	}
+	return ""
 }
 
 // MinSupportedContractVersion returns the lowest contract version any of the

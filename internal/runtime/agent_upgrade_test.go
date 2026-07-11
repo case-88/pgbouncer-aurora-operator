@@ -16,6 +16,7 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/apply"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/render"
 )
 
@@ -119,22 +120,6 @@ func TestPersistAgentUpgradeIntentBeforeWorkloadMutation(t *testing.T) {
 	}
 }
 
-func TestAgentUpgradeRequeueAfterUsesNextClosedWindow(t *testing.T) {
-	now := time.Date(2026, time.July, 10, 2, 31, 0, 0, time.UTC)
-	next := now.Add(23*time.Hour + 59*time.Minute)
-	plan := control.AgentUpgradePlan{
-		Policy:           v1alpha1.AgentUpgradeSmart,
-		WaitingForWindow: true,
-	}
-
-	if got := agentUpgradeRequeueAfter(plan, agentUpgradeWindowState{Next: next}, now); got != 23*time.Hour+59*time.Minute {
-		t.Fatalf("requeue = %s", got)
-	}
-	if got := soonerRequeueAfter(48*time.Hour, 23*time.Hour+59*time.Minute); got != 23*time.Hour+59*time.Minute {
-		t.Fatalf("sooner requeue = %s", got)
-	}
-}
-
 func TestPlannedWriterHealthyDoesNotRequirePerInstanceWriterPods(t *testing.T) {
 	plan := control.Output{Instances: []domain.InstancePlan{{
 		InstanceObservation: domain.InstanceObservation{Name: "db-writer", Role: v1alpha1.RoleWriter},
@@ -148,31 +133,12 @@ func TestPlannedWriterHealthyDoesNotRequirePerInstanceWriterPods(t *testing.T) {
 	}
 }
 
-func TestAgentUpgradeStatusKeepsRetiredReaderCleanupOutOfUpgradePhase(t *testing.T) {
+func TestAgentUpgradeStatusReportsClosedWindow(t *testing.T) {
 	plan := control.AgentUpgradePlan{
-		Policy:              v1alpha1.AgentUpgradeSmart,
-		ObsoleteDeployments: []string{"sample-reader-db-writer"},
-		Complete:            true,
-	}
-	status := agentUpgradeStatus(plan, "agent:new", agentUpgradeWindowState{Open: true})
-	if status.Phase != v1alpha1.AgentUpgradePhaseComplete || status.CurrentDeployment != "" {
-		t.Fatalf("retention must not block upgrade status = %#v", status)
-	}
-
-	plan.CleanupDeployment = "sample-reader-db-writer"
-	status = agentUpgradeStatus(plan, "agent:new", agentUpgradeWindowState{Open: true})
-	if status.Phase != v1alpha1.AgentUpgradePhaseComplete || status.CurrentDeployment != "" {
-		t.Fatalf("cleanup must remain outside upgrade status = %#v", status)
-	}
-}
-
-func TestAgentUpgradeStatusPrioritizesWindowOverRetiredReader(t *testing.T) {
-	plan := control.AgentUpgradePlan{
-		Policy:              v1alpha1.AgentUpgradeSmart,
-		ObsoleteDeployments: []string{"sample-reader-db-writer"},
-		WaitingForWindow:    true,
-		BlockedReason:       "maintenance window is closed",
-		PendingDeployments:  []string{"sample-writer"},
+		Policy:             v1alpha1.AgentUpgradeSmart,
+		WaitingForWindow:   true,
+		BlockedReason:      "maintenance window is closed",
+		PendingDeployments: []string{"sample-writer"},
 	}
 	status := agentUpgradeStatus(plan, "agent:new", agentUpgradeWindowState{Configured: true, Next: time.Now().Add(time.Minute)})
 	if status.Phase != v1alpha1.AgentUpgradePhaseWaitingForWindow {
@@ -180,7 +146,7 @@ func TestAgentUpgradeStatusPrioritizesWindowOverRetiredReader(t *testing.T) {
 	}
 }
 
-func TestApplyObsoleteReaderAgentUpgradesUpdatesOnlyAgentConfiguration(t *testing.T) {
+func TestApplyDetachedAgentUpgradesUpdatesOnlyAgentConfiguration(t *testing.T) {
 	ctx := context.Background()
 	resource := sampleResource()
 	resource.Spec.Agent.Image = "agent:new"
@@ -199,14 +165,14 @@ func TestApplyObsoleteReaderAgentUpgradesUpdatesOnlyAgentConfiguration(t *testin
 	}
 	configHash := render.AgentConfigurationHash(resource, "agent:new", name)
 	upgrade := control.AgentUpgradePlan{
-		ObsoleteDeployments: []string{name},
+		DetachedDeployments: []string{name},
 		Images:              map[string]string{name: "agent:new"},
 		ConfigHashes:        map[string]string{name: configHash},
 		ApplyConfig:         map[string]bool{name: true},
 	}
 
-	if err := reconciler.applyObsoleteReaderAgentUpgrades(ctx, resource, upgrade); err != nil {
-		t.Fatalf("apply obsolete reader agent upgrade: %v", err)
+	if err := reconciler.applyDetachedAgentUpgrades(ctx, resource, upgrade); err != nil {
+		t.Fatalf("apply detached reader agent upgrade: %v", err)
 	}
 	updated := assertExists[*appsv1.Deployment](t, ctx, client, name)
 	if got := render.AgentContainerImage(updated); got != "agent:new" {
@@ -300,25 +266,6 @@ func TestShouldApplyPlanRunsSelectedAgentUpgrade(t *testing.T) {
 	}
 }
 
-func TestPlanAgentUpgradePreservesRetirementWithoutWriterPath(t *testing.T) {
-	now := metav1.Now()
-	resource := sampleResource()
-	resource.Status.RetiredReaderResources = []v1alpha1.RetiredReaderStatus{{
-		InstanceName: "db-writer",
-		RetiredAt:    &now,
-	}}
-
-	projection, err := (&PgBouncerAuroraReconciler{}).planAgentUpgrade(
-		context.Background(), resource, control.Output{}, nil, control.AgentCompatibilityDecision{}, false, now,
-	)
-	if err != nil {
-		t.Fatalf("plan agent upgrade: %v", err)
-	}
-	if len(projection.RetiredReaders.Statuses) != 1 || projection.RetiredReaders.Statuses[0].InstanceName != "db-writer" {
-		t.Fatalf("retirement status was cleared without writer path: %#v", projection.RetiredReaders)
-	}
-}
-
 type podListCountingClient struct {
 	client.Client
 	podLists int
@@ -331,7 +278,7 @@ func (c *podListCountingClient) List(ctx context.Context, list client.ObjectList
 	return c.Client.List(ctx, list, opts...)
 }
 
-func TestPlanAgentUpgradeSkipsPerDeploymentPodListsWhenIdle(t *testing.T) {
+func TestPlanAgentUpgradeReusesClusterWidePodObservation(t *testing.T) {
 	ctx := context.Background()
 	resource := sampleResource()
 	resource.Spec.Agent.Image = "agent:new"
@@ -365,22 +312,16 @@ func TestPlanAgentUpgradeSkipsPerDeploymentPodListsWhenIdle(t *testing.T) {
 		Client: counting,
 		Writer: &apply.WriterApplier{Client: counting, AgentImage: "agent:new"},
 	}
-	compatibility := control.AgentCompatibilityDecision{Phase: v1alpha1.AgentCompatibilityPhaseMismatch, Freeze: true}
 	plan := control.Output{Instances: []domain.InstancePlan{reader, writer}}
 	fwCtx := &writerContext{}
+	deployments := &appsv1.DeploymentList{Items: []appsv1.Deployment{*readerDeployment, *writerDeployment}}
 
-	if _, err := reconciler.planAgentUpgrade(ctx, resource, plan, fwCtx, compatibility, false, metav1.Now()); err != nil {
-		t.Fatalf("idle agent projection: %v", err)
+	projection, err := reconciler.planAgentUpgrade(ctx, resource, plan, fwCtx, deployments, control.RetiredReaderPlan{}, metav1.Now())
+	if err != nil {
+		t.Fatalf("scheduled agent projection: %v", err)
 	}
 	if counting.podLists != 0 {
-		t.Fatalf("idle projection listed Pods %d times, want 0", counting.podLists)
-	}
-	projection, err := reconciler.planAgentUpgrade(ctx, resource, plan, fwCtx, compatibility, true, metav1.Now())
-	if err != nil {
-		t.Fatalf("triggered agent projection: %v", err)
-	}
-	if counting.podLists != 2 {
-		t.Fatalf("triggered projection listed Pods %d times, want reader+writer=2", counting.podLists)
+		t.Fatalf("scheduled projection listed Pods %d times, want 0", counting.podLists)
 	}
 	if projection.Plan.SelectedDeployment != readerName {
 		t.Fatalf("compatibility remediation selected %q, want reader first %q", projection.Plan.SelectedDeployment, readerName)
@@ -415,9 +356,24 @@ func TestAgentUpgradeLogStateChanged(t *testing.T) {
 		t.Fatal("phase transition must log")
 	}
 
-	next = base
-	next.ObsoleteDeployments = []string{"sample-reader-db-writer"}
-	if !agentUpgradeLogStateChanged(base, next) {
-		t.Fatal("obsolete lifecycle transition must log")
+}
+
+func TestObservedAgentCompatibilityDoesNotTreatNotReadyPodAsServing(t *testing.T) {
+	ack := observe.PodAck{
+		Pod:          "sample-writer-new",
+		Instance:     render.WriterInstanceName,
+		Ready:        false,
+		TrafficLabel: render.TrafficTrueValue,
+	}
+
+	decision := observedAgentCompatibility([]observe.PodAck{ack})
+	if decision.Freeze || decision.Phase != v1alpha1.AgentCompatibilityPhasePendingAck {
+		t.Fatalf("not-ready rollout pod = %#v, want non-freezing PendingAck", decision)
+	}
+
+	ack.Ready = true
+	decision = observedAgentCompatibility([]observe.PodAck{ack})
+	if !decision.Freeze || decision.Phase != v1alpha1.AgentCompatibilityPhaseServingUnknown {
+		t.Fatalf("ready serving pod without ack = %#v, want freezing ServingUnknown", decision)
 	}
 }

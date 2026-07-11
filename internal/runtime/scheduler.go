@@ -16,6 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/domain"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
@@ -34,10 +35,84 @@ type Scheduler struct {
 	Log                 logr.Logger
 	Ownership           *OwnershipManager
 	MetadataCompletions *observe.RDSMetadataCompletions
+	AgentImage          string
+	AgentUpgradeRuns    *AgentUpgradeRuns
 
 	FastModeWindows         *FastModeWindowRegistry
 	claimIntervalWarningMu  sync.Mutex
 	claimIntervalWarningKey map[types.NamespacedName]string
+}
+
+// AgentUpgradeRuns transfers startup/schedule decisions from Scheduler to the
+// reconcile pump. Kubernetes object events never mark this registry, so normal
+// topology, health, and contract reconciles cannot start or advance a rollout.
+type AgentUpgradeRuns struct {
+	mu  sync.Mutex
+	due map[types.NamespacedName]time.Time
+}
+
+func NewAgentUpgradeRuns() *AgentUpgradeRuns {
+	return &AgentUpgradeRuns{due: map[types.NamespacedName]time.Time{}}
+}
+
+func (r *AgentUpgradeRuns) Mark(key types.NamespacedName) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.due == nil {
+		r.due = map[types.NamespacedName]time.Time{}
+	}
+	r.due[key] = time.Time{}
+}
+
+func (r *AgentUpgradeRuns) ScheduleAfter(key types.NamespacedName, delay time.Duration) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.due == nil {
+		r.due = map[types.NamespacedName]time.Time{}
+	}
+	dueAt := time.Now().Add(delay)
+	if current, ok := r.due[key]; !ok || current.IsZero() || dueAt.Before(current) {
+		r.due[key] = dueAt
+	}
+}
+
+func (r *AgentUpgradeRuns) Consume(key types.NamespacedName, now time.Time) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	dueAt, ok := r.due[key]
+	if !ok || !dueAt.IsZero() && now.Before(dueAt) {
+		return false
+	}
+	delete(r.due, key)
+	return true
+}
+
+func (r *AgentUpgradeRuns) Pending(key types.NamespacedName) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	dueAt, ok := r.due[key]
+	return ok && (dueAt.IsZero() || !time.Now().Before(dueAt))
+}
+
+func (r *AgentUpgradeRuns) Forget(key types.NamespacedName) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.due, key)
 }
 
 func (s *Scheduler) Start(ctx context.Context) error {
@@ -58,7 +133,7 @@ func (s *Scheduler) Start(ctx context.Context) error {
 		},
 	})
 	s.logManagedResources(ctx)
-	s.enqueueDueReconciles(ctx)
+	s.enqueueScheduledReconciles(ctx, true)
 	for {
 		select {
 		case <-ctx.Done():
@@ -120,6 +195,10 @@ func (s *Scheduler) logManagedResources(ctx context.Context) {
 }
 
 func (s *Scheduler) enqueueDueReconciles(ctx context.Context) {
+	s.enqueueScheduledReconciles(ctx, false)
+}
+
+func (s *Scheduler) enqueueScheduledReconciles(ctx context.Context, startup bool) {
 	if s.Client == nil || strings.TrimSpace(s.Namespace) == "" {
 		return
 	}
@@ -140,6 +219,9 @@ func (s *Scheduler) enqueueDueReconciles(ctx context.Context) {
 		}
 		s.warnIfClaimIntervalExceedsTTL(resource)
 		key := types.NamespacedName{Name: resource.Name, Namespace: resource.Namespace}
+		if startup {
+			s.AgentUpgradeRuns.Mark(key)
+		}
 		if domain.FastModeWindowActive(resource, now) {
 			s.activateFastModeWindow(key, fastModeWindowExpiry(resource))
 			continue
@@ -151,13 +233,64 @@ func (s *Scheduler) enqueueDueReconciles(ctx context.Context) {
 			continue
 		}
 		s.deactivateFastModeWindow(key)
+		if agentUpgradeScheduleDue(resource, s.effectiveAgentImage(resource), now.Time) {
+			s.AgentUpgradeRuns.Mark(key)
+		}
+		upgradeDue := s.AgentUpgradeRuns.Pending(key)
 		// One reconcile covers both discovery and monitor: the pump re-gates each
 		// internally (DiscoveryFor by DiscoveryMetadataDue, healthFor by MonitorDue).
-		if observe.DiscoveryMetadataDue(resource, s.MetadataCompletions, now) ||
+		if upgradeDue || observe.DiscoveryMetadataDue(resource, s.MetadataCompletions, now) ||
 			(observe.MonitorDue(resource, now) && len(resource.Status.LastKnownTopology.Instances) > 0) {
 			s.enqueueReconcile(ctx, key)
 		}
 	}
+}
+
+func (s *Scheduler) effectiveAgentImage(resource *v1alpha1.PgBouncerAurora) string {
+	if resource != nil && strings.TrimSpace(resource.Spec.Agent.Image) != "" {
+		return strings.TrimSpace(resource.Spec.Agent.Image)
+	}
+	return strings.TrimSpace(s.AgentImage)
+}
+
+// agentUpgradeScheduleDue is evaluated only by Scheduler. Agent upgrades start
+// at process startup or at an explicitly configured Smart cron occurrence.
+// Spec image/policy changes alone do not create an immediate rollout.
+func agentUpgradeScheduleDue(resource *v1alpha1.PgBouncerAurora, targetImage string, now time.Time) bool {
+	if resource == nil {
+		return false
+	}
+	policy := control.EffectiveAgentUpgradePolicy(resource.Spec.Agent.UpgradePolicy)
+	status := resource.Status.AgentUpgrade
+	if policy != v1alpha1.AgentUpgradeSmart {
+		return false
+	}
+
+	window := evaluateAgentUpgradeWindow(policy, resource.Spec.Agent.UpgradeWindow, now)
+	if status.Phase == v1alpha1.AgentUpgradePhaseInvalidWindow {
+		return window.Err == nil || window.Err.Error() != status.Message
+	}
+	if window.Configured && window.Open &&
+		(status.NextWindowTime == nil || !now.Before(status.NextWindowTime.Time)) {
+		return true
+	}
+	switch status.Phase {
+	case v1alpha1.AgentUpgradePhasePending:
+		return window.Err != nil
+	case v1alpha1.AgentUpgradePhaseWaitingForWindow:
+		if window.Err != nil || status.NextWindowTime == nil {
+			return true
+		}
+		return !status.NextWindowTime.Time.Equal(window.Next)
+	default:
+		return false
+	}
+}
+
+func agentUpgradeTopologyIdle(resource *v1alpha1.PgBouncerAurora, decision control.Decision, now time.Time) bool {
+	return !domain.FastModeWindowActive(resource, metav1.NewTime(now)) &&
+		!decision.BlueGreen.Suspected &&
+		!decision.BlueGreen.Confirmed
 }
 
 func (s *Scheduler) enqueueFailoverWindow(ctx context.Context) {

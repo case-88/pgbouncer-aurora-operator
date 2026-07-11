@@ -3,7 +3,6 @@ package runtime
 import (
 	"errors"
 	"fmt"
-	"reflect"
 	"sort"
 	"strings"
 
@@ -26,7 +25,7 @@ func observedAgentCompatibility(acks []observe.PodAck) control.AgentCompatibilit
 			HasAck:                   ack.HasAck,
 			SupportedContractVersion: ack.Ack.SupportedContractVersion,
 			Deleting:                 ack.Deleting,
-			Serving:                  ack.TrafficLabel == render.TrafficTrueValue,
+			Serving:                  ack.Ready && ack.TrafficLabel == render.TrafficTrueValue,
 			Detached:                 ack.TrafficLabel == render.TrafficNoneValue,
 		})
 	}
@@ -99,32 +98,31 @@ func logAgentCompatibilityTransition(log logr.Logger, previous, current v1alpha1
 			Attrs:   attrs,
 			Err:     errors.New(current.Message),
 		})
-	case v1alpha1.AgentCompatibilityPhasePendingAck:
-		logging.Info(log, logging.Event{
-			Summary: "agent contract ack pending",
-			Detail:  current.Message + "; normal CR mutation continues",
-			Attrs:   attrs,
-		})
-	case v1alpha1.AgentCompatibilityPhaseCompatible:
-		logging.Info(log, logging.Event{
-			Summary: "agent contract compatible",
-			Detail:  current.Message + "; normal CR mutation is enabled",
-			Attrs:   attrs,
-		})
-	case v1alpha1.AgentCompatibilityPhaseBootstrap:
-		logging.Info(log, logging.Event{
-			Summary: "agent contract bootstrap",
-			Detail:  current.Message,
-			Attrs:   attrs,
-		})
+	case v1alpha1.AgentCompatibilityPhasePendingAck,
+		v1alpha1.AgentCompatibilityPhaseCompatible,
+		v1alpha1.AgentCompatibilityPhaseBootstrap:
+		return
 	}
 }
 
 func agentCompatibilityLogStateChanged(previous, current v1alpha1.AgentCompatibilityStatus) bool {
-	return previous.Phase != current.Phase ||
-		previous.OperatorContractVersion != current.OperatorContractVersion ||
-		!reflect.DeepEqual(previous.IncompatiblePods, current.IncompatiblePods) ||
-		!reflect.DeepEqual(previous.UnacknowledgedPods, current.UnacknowledgedPods)
+	return contractProblemFingerprint(previous) != contractProblemFingerprint(current)
+}
+
+func contractProblemFingerprint(status v1alpha1.AgentCompatibilityStatus) string {
+	switch status.Phase {
+	case v1alpha1.AgentCompatibilityPhaseMismatch,
+		v1alpha1.AgentCompatibilityPhaseServingUnknown,
+		v1alpha1.AgentCompatibilityPhaseUnknown:
+		versions := make([]string, 0, len(status.IncompatiblePods))
+		for _, pod := range status.IncompatiblePods {
+			versions = append(versions, fmt.Sprintf("%d", pod.SupportedContractVersion))
+		}
+		sort.Strings(versions)
+		return fmt.Sprintf("%s|%d|%d|%d|%s", status.Phase, status.OperatorContractVersion, status.ObservedPods, status.AcknowledgedPods, strings.Join(versions, ","))
+	default:
+		return ""
+	}
 }
 
 func formatIncompatibleAgentPods(pods []v1alpha1.AgentContractPodStatus) string {

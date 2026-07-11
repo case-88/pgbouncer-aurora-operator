@@ -40,13 +40,14 @@ func TestDecideAgentUpgradeSmartOrdersReadersBeforeWriter(t *testing.T) {
 
 func TestDecideAgentUpgradeSmartWaitsForPreviousDeployment(t *testing.T) {
 	tests := []struct {
-		name   string
-		mutate func(*AgentDeploymentState)
+		name        string
+		mutate      func(*AgentDeploymentState)
+		wantFailure bool
 	}{
 		{name: "health", mutate: func(state *AgentDeploymentState) { state.Healthy = false }},
 		{name: "ack", mutate: func(state *AgentDeploymentState) { state.Converged = false }},
 		{name: "contract", mutate: func(state *AgentDeploymentState) { state.ContractCompatible = false }},
-		{name: "image pull", mutate: func(state *AgentDeploymentState) { state.FailureReason = "pod-1: agent-init: ImagePullBackOff" }},
+		{name: "image pull", mutate: func(state *AgentDeploymentState) { state.FailureReason = "pod-1: agent-init: ImagePullBackOff" }, wantFailure: true},
 	}
 
 	for _, tt := range tests {
@@ -72,6 +73,9 @@ func TestDecideAgentUpgradeSmartWaitsForPreviousDeployment(t *testing.T) {
 			}
 			if got := plan.Images["sample-reader-db-b"]; got != "agent:old" {
 				t.Fatalf("next reader image = %q, want agent:old", got)
+			}
+			if (plan.FailureReason != "") != tt.wantFailure {
+				t.Fatalf("failure reason = %q, want failure=%v", plan.FailureReason, tt.wantFailure)
 			}
 		})
 	}
@@ -116,6 +120,20 @@ func TestDecideAgentUpgradeSmartWaitsForPersistedWriterBeforeNewReader(t *testin
 	}
 }
 
+func TestDecideAgentUpgradeSmartClearsCurrentDeploymentOnCompletion(t *testing.T) {
+	input := smartUpgradeInput()
+	input.RolloutActive = true
+	input.InProgressDeployment = "sample-writer"
+	input.Deployments = []AgentDeploymentState{
+		readyAgentDeployment("sample-writer", "writer", true, "agent:new"),
+	}
+
+	plan := DecideAgentUpgrade(input)
+	if !plan.Complete || plan.InProgressDeployment != "" {
+		t.Fatalf("completed rollout retained current deployment: %#v", plan)
+	}
+}
+
 func TestDecideAgentUpgradeSmartSelectsWriterLast(t *testing.T) {
 	input := smartUpgradeInput()
 	input.Deployments = []AgentDeploymentState{
@@ -157,9 +175,9 @@ func TestDecideAgentUpgradeSmartSelectsMissingAgentConfigurationRecord(t *testin
 	}
 }
 
-func TestDecideAgentUpgradeSmartSelectsObsoleteReaderBeforeActiveReaderAndWriter(t *testing.T) {
+func TestDecideAgentUpgradeSmartSelectsDetachedReaderBeforeActiveReaderAndWriter(t *testing.T) {
 	input := smartUpgradeInput()
-	input.ObsoleteDeployments = []string{"sample-reader-db-old"}
+	input.DetachedDeployments = []string{"sample-reader-db-old"}
 	input.Deployments = []AgentDeploymentState{
 		readyAgentDeployment("sample-writer", "writer", true, "agent:new"),
 		readyAgentDeployment("sample-reader-db-active", "db-active", false, "agent:new"),
@@ -168,7 +186,7 @@ func TestDecideAgentUpgradeSmartSelectsObsoleteReaderBeforeActiveReaderAndWriter
 
 	plan := DecideAgentUpgrade(input)
 	if plan.SelectedDeployment != "sample-reader-db-old" {
-		t.Fatalf("selected deployment = %q, want obsolete reader first", plan.SelectedDeployment)
+		t.Fatalf("selected deployment = %q, want detached reader first", plan.SelectedDeployment)
 	}
 	if !reflect.DeepEqual(plan.PendingDeployments, []string{"sample-reader-db-old"}) {
 		t.Fatalf("pending deployments = %#v", plan.PendingDeployments)
@@ -220,41 +238,23 @@ func TestDecideAgentUpgradeSmartHonorsSafetyHold(t *testing.T) {
 	}
 }
 
-func TestDecideAgentUpgradeSmartDoesNotWaitForRetiredReaderCleanup(t *testing.T) {
+func TestDecideAgentUpgradeSmartDetachedInventoryDoesNotCreateWork(t *testing.T) {
 	input := smartUpgradeInput()
 	input.Deployments = []AgentDeploymentState{
 		readyAgentDeployment("sample-reader-db-a", "db-a", false, "agent:new"),
 		readyAgentDeployment("sample-writer", "writer", true, "agent:new"),
 	}
-	input.ObsoleteDeployments = []string{"sample-reader-db-old"}
-	input.CleanupDeployment = "sample-reader-db-old"
+	input.DetachedDeployments = []string{"sample-reader-db-old"}
 
 	plan := DecideAgentUpgrade(input)
-	if !plan.Complete || plan.CleanupDeployment != "sample-reader-db-old" {
-		t.Fatalf("retired reader cleanup must not block agent completion: %#v", plan)
+	if !plan.Complete {
+		t.Fatalf("detached inventory must not block agent completion: %#v", plan)
 	}
 	if !reflect.DeepEqual(plan.CompletedDeployments, []string{"sample-reader-db-a", "sample-writer"}) {
 		t.Fatalf("active deployments should still complete first: %#v", plan.CompletedDeployments)
 	}
 	if len(plan.Reasons) != 0 {
-		t.Fatalf("retired reader cleanup must not create an upgrade reason: %#v", plan.Reasons)
-	}
-}
-
-func TestDecideAgentUpgradeSmartDoesNotHoldRetiredReaderCleanup(t *testing.T) {
-	input := smartUpgradeInput()
-	input.Hold = true
-	input.HoldReason = "topology plan is frozen"
-	input.Deployments = []AgentDeploymentState{
-		readyAgentDeployment("sample-reader-db-a", "db-a", false, "agent:new"),
-		readyAgentDeployment("sample-writer", "writer", true, "agent:new"),
-	}
-	input.ObsoleteDeployments = []string{"sample-reader-db-old"}
-	input.CleanupDeployment = "sample-reader-db-old"
-
-	plan := DecideAgentUpgrade(input)
-	if plan.Held || plan.CleanupDeployment != input.CleanupDeployment || !plan.Complete {
-		t.Fatalf("frozen topology must not change agent completion: %#v", plan)
+		t.Fatalf("detached inventory must not create an upgrade reason: %#v", plan.Reasons)
 	}
 }
 
@@ -319,9 +319,7 @@ func TestDecideAgentUpgradePreservesNoneAndRollout(t *testing.T) {
 		DesiredImage:        "agent:new",
 		WindowOpen:          true,
 		Deployments:         states,
-		RetainedDeployments: []string{"sample-reader-db-missing"},
-		ObsoleteDeployments: []string{"sample-reader-db-writer"},
-		CleanupDeployment:   "sample-reader-db-writer",
+		DetachedDeployments: []string{"sample-reader-db-writer"},
 	})
 	if none.Images["existing"] != "agent:old" || none.Images["new"] != "agent:new" {
 		t.Fatalf("None images = %#v", none.Images)
@@ -329,7 +327,7 @@ func TestDecideAgentUpgradePreservesNoneAndRollout(t *testing.T) {
 	if none.ShouldApplyConfig("existing") || !none.ShouldApplyConfig("new") {
 		t.Fatalf("None apply config = %#v", none.ApplyConfig)
 	}
-	if !none.Complete || none.CleanupDeployment != "" {
+	if !none.Complete {
 		t.Fatalf("None policy changed by lifecycle metadata: %#v", none)
 	}
 
@@ -339,8 +337,7 @@ func TestDecideAgentUpgradePreservesNoneAndRollout(t *testing.T) {
 			DesiredImage:        "agent:new",
 			WindowOpen:          false,
 			Deployments:         states,
-			ObsoleteDeployments: []string{"sample-reader-db-writer"},
-			CleanupDeployment:   "sample-reader-db-writer",
+			DetachedDeployments: []string{"sample-reader-db-writer"},
 		})
 		if rollout.Images["existing"] != "agent:new" || rollout.Images["new"] != "agent:new" {
 			t.Fatalf("Rollout images for policy %q = %#v", policy, rollout.Images)
@@ -348,7 +345,7 @@ func TestDecideAgentUpgradePreservesNoneAndRollout(t *testing.T) {
 		if !rollout.ShouldApplyConfig("existing") || !rollout.ShouldApplyConfig("new") {
 			t.Fatalf("Rollout apply config for policy %q = %#v", policy, rollout.ApplyConfig)
 		}
-		if !rollout.Complete || rollout.CleanupDeployment != "" {
+		if !rollout.Complete {
 			t.Fatalf("Rollout policy %q changed by lifecycle metadata: %#v", policy, rollout)
 		}
 	}
@@ -424,6 +421,31 @@ func TestDecideAgentUpgradeImageChangePolicyMatrix(t *testing.T) {
 			}
 			if got := plan.ShouldApplyConfig("sample-writer"); got != tt.wantWriterApply {
 				t.Fatalf("writer apply = %v, want %v", got, tt.wantWriterApply)
+			}
+		})
+	}
+}
+
+func TestDecideAgentUpgradeNoDriftIsQuietForEveryPolicy(t *testing.T) {
+	for _, policy := range []v1alpha1.AgentUpgradePolicy{
+		v1alpha1.AgentUpgradeNone,
+		v1alpha1.AgentUpgradeRollout,
+		v1alpha1.AgentUpgradeSmart,
+	} {
+		t.Run(string(policy), func(t *testing.T) {
+			reader := readyAgentDeployment("sample-reader-db-a", "db-a", false, "agent:new")
+			reader.Healthy = false
+			plan := DecideAgentUpgrade(AgentUpgradeInput{
+				Policy:       policy,
+				DesiredImage: "agent:new",
+				WindowOpen:   true,
+				Deployments: []AgentDeploymentState{
+					reader,
+					readyAgentDeployment("sample-writer", "writer", true, "agent:new"),
+				},
+			})
+			if plan.SelectedDeployment != "" || len(plan.Reasons) != 0 || !plan.Complete {
+				t.Fatalf("matching target created upgrade work: %#v", plan)
 			}
 		})
 	}

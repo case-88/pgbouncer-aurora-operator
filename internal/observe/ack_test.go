@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 )
 
@@ -79,5 +81,26 @@ func TestMinSupportedContractVersionUsesLowestAck(t *testing.T) {
 	}
 	if got := MinSupportedContractVersion(acks); got != 1 {
 		t.Fatalf("minimum supported contract version = %d, want 1", got)
+	}
+}
+
+func TestAgentFailureForInstanceReportsAgentContainer(t *testing.T) {
+	reason := agentImagePullFailureReason([]corev1.ContainerStatus{{
+		Name:  "agent-init",
+		State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}},
+	}})
+	got := AgentFailureForInstance([]PodAck{{Pod: "reader-pod", AgentFailure: "reader-pod: " + reason}})
+	if got != "reader-pod: agent-init: ImagePullBackOff" {
+		t.Fatalf("failure reason = %q", got)
+	}
+}
+
+func TestAgentImagePullFailureIgnoresPgBouncerContainer(t *testing.T) {
+	got := agentImagePullFailureReason([]corev1.ContainerStatus{{
+		Name:  "pgbouncer",
+		State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}},
+	}})
+	if got != "" {
+		t.Fatalf("failure reason = %q, want empty", got)
 	}
 }

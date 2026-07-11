@@ -454,8 +454,8 @@ const (
 	AgentUpgradePhaseInvalidWindow         AgentUpgradePhase = "InvalidWindow"
 )
 
-// AgentUpgradeStatus exposes rollout progress rebuilt only when an explicit
-// upgrade trigger is active. Quiet topology reconciles retain this projection.
+// AgentUpgradeStatus exposes rollout progress rebuilt only by the startup or
+// scheduled upgrade runner. Topology reconciles retain this projection.
 type AgentUpgradeStatus struct {
 	Policy      AgentUpgradePolicy `json:"policy,omitempty"`
 	TargetImage string             `json:"targetImage,omitempty"`
@@ -464,8 +464,6 @@ type AgentUpgradeStatus struct {
 	CurrentDeployment    string            `json:"currentDeployment,omitempty"`
 	PendingDeployments   []string          `json:"pendingDeployments,omitempty"`
 	CompletedDeployments []string          `json:"completedDeployments,omitempty"`
-	RetainedDeployments  []string          `json:"retainedDeployments,omitempty"`
-	ObsoleteDeployments  []string          `json:"obsoleteDeployments,omitempty"`
 	WindowOpen           bool              `json:"windowOpen,omitempty"`
 	NextWindowTime       *metav1.Time      `json:"nextWindowTime,omitempty"`
 	Message              string            `json:"message,omitempty"`
@@ -809,8 +807,6 @@ func cloneAgentUpgradeStatus(in AgentUpgradeStatus) AgentUpgradeStatus {
 	out := in
 	out.PendingDeployments = cloneStringSlice(in.PendingDeployments)
 	out.CompletedDeployments = cloneStringSlice(in.CompletedDeployments)
-	out.RetainedDeployments = cloneStringSlice(in.RetainedDeployments)
-	out.ObsoleteDeployments = cloneStringSlice(in.ObsoleteDeployments)
 	if in.NextWindowTime != nil {
 		out.NextWindowTime = in.NextWindowTime.DeepCopy()
 	}

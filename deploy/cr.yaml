@@ -79,10 +79,21 @@ spec:
     # Unset = follow the operator's own image (rolls with the operator upgrade).
     # image: registry.example.com/pgbouncer-aurora-operator:v0.3.0
     # How to update the agent image on EXISTING pods when the target changes:
-    #   None    - keep existing pods on their current image (only new
-    #             deployments get the target); upgrade the agent yourself.
-    #   Rollout - (default) let Kubernetes roll every deployment immediately.
+    #   None    - keep existing deployments on their current image. Only newly
+    #             created deployments use the target image; CR management
+    #             continues normally.
+    #   Rollout - roll every existing deployment immediately (default).
+    #   Smart   - roll one reader deployment at a time in instance-name order,
+    #             then roll the fixed writer after the previous deployment is
+    #             healthy, converged, and contract-compatible.
     # upgradePolicy: Rollout
+
+    # Optional cron maintenance window for Smart. The expression is evaluated
+    # in the operator process timezone and opens the matching one-minute
+    # occurrence. Empty means no cron window; Smart may start at startup or
+    # when the scheduler observes a configured occurrence. This is not the
+    # discovery/monitor reconcile interval.
+    # upgradeWindow: ""
     # Natural-drain grace between PAUSE and the first kill sweep. Default 1500ms.
     drain: 1500ms
     # Longer natural-drain grace used only for a blue/green host switch (writer's
