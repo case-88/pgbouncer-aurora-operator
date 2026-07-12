@@ -5,6 +5,7 @@ package agent
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 )
@@ -61,5 +62,114 @@ func TestRenderINIIsDeterministic(t *testing.T) {
 	}
 	if !strings.Contains(first, "a = 1\nb = 2\nc = 3\n") {
 		t.Fatalf("settings must render sorted by key:\n%s", first)
+	}
+}
+
+// fakePgBouncer records every admin command and config write in order —
+// the Phase 0 fake PgBouncer harness.
+type fakePgBouncer struct {
+	calls   []string
+	failOn  string
+	written string
+}
+
+func (f *fakePgBouncer) step(name string) error {
+	f.calls = append(f.calls, name)
+	if f.failOn == name {
+		return errTest
+	}
+	return nil
+}
+
+var errTest = &testError{}
+
+type testError struct{}
+
+func (*testError) Error() string { return "boom" }
+
+func (f *fakePgBouncer) Reload() error { return f.step("RELOAD") }
+func (f *fakePgBouncer) Pause() error  { return f.step("PAUSE") }
+func (f *fakePgBouncer) Kill() error   { return f.step("KILL") }
+func (f *fakePgBouncer) Resume() error { return f.step("RESUME") }
+
+func (f *fakePgBouncer) applier() (Applier, *[]string, *[]time.Duration) {
+	var sleeps []time.Duration
+	applier := Applier{
+		Console: f,
+		WriteConfig: func(ini string) error {
+			f.calls = append(f.calls, "WRITE")
+			f.written = ini
+			if f.failOn == "WRITE" {
+				return errTest
+			}
+			return nil
+		},
+		Sleep: func(d time.Duration) { sleeps = append(sleeps, d) },
+	}
+	return applier, &f.calls, &sleeps
+}
+
+func joined(calls []string) string { return strings.Join(calls, ">") }
+
+// The reload path must never touch PAUSE/KILL/RESUME: that is the unit
+// form of "host list reload keeps client connections" (plan 12 Phase 0-5).
+func TestApplyReloadNeverTouchesClientConnections(t *testing.T) {
+	fake := &fakePgBouncer{}
+	applier, calls, _ := fake.applier()
+	ack := applier.Apply(contract.Desired{
+		DesiredGeneration: 4,
+		Role:              contract.RoleReader,
+		BackendHosts:      []string{"db-0.example", "db-2.example"},
+		BackendPort:       5432,
+		ApplyMode:         contract.ApplyModeReload,
+	})
+	if got := joined(*calls); got != "WRITE>RELOAD" {
+		t.Fatalf("reload path = %s, want WRITE>RELOAD only", got)
+	}
+	if ack.State != contract.AckStateReady || ack.AppliedGeneration != 4 {
+		t.Fatalf("ack = %#v", ack)
+	}
+}
+
+func TestApplySwitchRunsTheExactSequenceWithDrain(t *testing.T) {
+	fake := &fakePgBouncer{}
+	applier, calls, sleeps := fake.applier()
+	ack := applier.Apply(contract.Desired{
+		DesiredGeneration: 9,
+		Role:              contract.RoleWriter,
+		BackendHosts:      []string{"db-1.example"},
+		BackendPort:       5432,
+		ApplyMode:         contract.ApplyModeSwitch,
+		DrainMillis:       1500,
+	})
+	if got := joined(*calls); got != "PAUSE>KILL>WRITE>RELOAD>RESUME" {
+		t.Fatalf("switch path = %s", got)
+	}
+	if len(*sleeps) != 1 || (*sleeps)[0] != 1500*time.Millisecond {
+		t.Fatalf("drain sleeps = %v", *sleeps)
+	}
+	if ack.AppliedGeneration != 9 || len(ack.CurrentBackendHosts) != 1 {
+		t.Fatalf("ack = %#v", ack)
+	}
+}
+
+func TestApplyMidSwitchFailureResumesAndReportsError(t *testing.T) {
+	fake := &fakePgBouncer{failOn: "KILL"}
+	applier, calls, _ := fake.applier()
+	ack := applier.Apply(contract.Desired{
+		DesiredGeneration: 9,
+		Role:              contract.RoleWriter,
+		BackendHosts:      []string{"db-1.example"},
+		BackendPort:       5432,
+		ApplyMode:         contract.ApplyModeSwitch,
+	})
+	if got := joined(*calls); got != "PAUSE>KILL>RESUME" {
+		t.Fatalf("failed switch must best-effort resume: %s", got)
+	}
+	if ack.State != contract.AckStateError || ack.AppliedGeneration != 0 {
+		t.Fatalf("error ack must not claim the new generation: %#v", ack)
+	}
+	if !strings.Contains(ack.LastError, "kill") {
+		t.Fatalf("error ack must name the failed step: %#v", ack)
 	}
 }

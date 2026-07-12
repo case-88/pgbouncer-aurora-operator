@@ -7,9 +7,91 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 )
+
+// Applier executes one desired payload. WriteConfig persists the rendered
+// ini where PgBouncer reads it; Sleep is injected so the drain wait is
+// testable. Both are wired by cmd/agent.
+type Applier struct {
+	Console     Console
+	WriteConfig func(ini string) error
+	Sleep       func(d time.Duration)
+}
+
+// Apply runs one desired payload to completion and returns the ack to
+// post. It follows plan section 5.5 exactly:
+//
+//	reload:                   write config -> RELOAD
+//	pause-kill-reload-resume: PAUSE -> drain -> KILL -> write -> RELOAD -> RESUME
+//
+// The reload path never touches PAUSE/KILL/RESUME — client connections
+// stay untouched by contract. Any failure after a successful PAUSE gets a
+// best-effort RESUME so PgBouncer is never left paused, and the ack
+// reports the error instead of the new generation.
+func (a Applier) Apply(d contract.Desired) contract.Ack {
+	ini := RenderINI(d)
+
+	fail := func(step string, err error) contract.Ack {
+		return contract.Ack{
+			SupportedContractVersion: contract.Version,
+			State:                    contract.AckStateError,
+			LastError:                fmt.Sprintf("%s: %v", step, err),
+		}
+	}
+
+	switch d.ApplyMode {
+	case contract.ApplyModeReload:
+		if err := a.WriteConfig(ini); err != nil {
+			return fail("write config", err)
+		}
+		if err := a.Console.Reload(); err != nil {
+			return fail("reload", err)
+		}
+
+	case contract.ApplyModeSwitch:
+		if err := a.Console.Pause(); err != nil {
+			return fail("pause", err)
+		}
+		if d.DrainMillis > 0 {
+			a.Sleep(time.Duration(d.DrainMillis) * time.Millisecond)
+		}
+		if err := a.Console.Kill(); err != nil {
+			a.bestEffortResume()
+			return fail("kill", err)
+		}
+		if err := a.WriteConfig(ini); err != nil {
+			a.bestEffortResume()
+			return fail("write config", err)
+		}
+		if err := a.Console.Reload(); err != nil {
+			a.bestEffortResume()
+			return fail("reload", err)
+		}
+		if err := a.Console.Resume(); err != nil {
+			return fail("resume", err)
+		}
+
+	default:
+		return fail("apply mode", fmt.Errorf("unknown apply mode %q", d.ApplyMode))
+	}
+
+	return contract.Ack{
+		SupportedContractVersion: contract.Version,
+		AppliedGeneration:        d.DesiredGeneration,
+		CurrentBackendHosts:      d.BackendHosts,
+		State:                    contract.AckStateReady,
+	}
+}
+
+// bestEffortResume unfreezes PgBouncer after a mid-switch failure. The
+// error path already reports the real failure; a resume failure here has
+// nothing better to add.
+func (a Applier) bestEffortResume() {
+	_ = a.Console.Resume()
+}
 
 // RenderINI builds the complete pgbouncer.ini for one Desired payload.
 // It is pure and deterministic: map sections render sorted by key, and
