@@ -236,12 +236,16 @@ type FailoverStatus struct {
 	SwitchedAt *metav1.Time `json:"switchedAt,omitempty"`
 }
 
-// BlueGreenStatus projects the blue/green scenario.
+// BlueGreenStatus projects the blue/green scenario. Source, PhysicalTarget,
+// CommittedCoordinate, and SwitchedAt double as the durable window record
+// (the status exception the streaks use — phase stays display-only):
+// SwitchedAt clocks the 30s RESUME give-up (plan 7.6).
 type BlueGreenStatus struct {
-	Phase               string `json:"phase,omitempty"`
-	Source              string `json:"source,omitempty"`
-	PhysicalTarget      string `json:"physicalTarget,omitempty"`
-	CommittedCoordinate string `json:"committedCoordinate,omitempty"`
+	Phase               string       `json:"phase,omitempty"`
+	Source              string       `json:"source,omitempty"`
+	PhysicalTarget      string       `json:"physicalTarget,omitempty"`
+	CommittedCoordinate string       `json:"committedCoordinate,omitempty"`
+	SwitchedAt          *metav1.Time `json:"switchedAt,omitempty"`
 }
 
 // ReaderSetStatus projects reader add/delete progress.

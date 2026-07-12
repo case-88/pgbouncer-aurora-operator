@@ -70,11 +70,14 @@ func Decide(s observe.Snapshot) Decision {
 		d.Writer = writer.Target
 	}
 	readers := DecideReaders(s, d.Evidence, d.Writer, writer)
-	// Reader payload owner: the failover window's one combined edit (old
-	// writer in, new writer out) outranks the machine (plan 7.2/7.7).
-	if writer.Reader.Publish {
+	// Reader payload owner (plan 7.7): the blue/green jump outranks the
+	// failover window's swap, which outranks the reader machine.
+	switch {
+	case blueGreen.OwnsReader && blueGreen.Reader.Publish:
+		d.Reader = blueGreen.Reader
+	case writer.Reader.Publish:
 		d.Reader = writer.Reader
-	} else {
+	default:
 		d.Reader = readers.Target
 	}
 	d.Status = projectStatus(s, d, writer, readers, blueGreen)
@@ -167,16 +170,8 @@ func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers
 			Conflicts:  append([]string(nil), d.Evidence.Conflicts...),
 			Streaks:    streaks,
 		},
-		Failover: failoverStatus(writer),
-		// The blue/green fields double as the durable window record —
-		// coordinates and physical identity, the same status exception the
-		// streaks use (never the phase, which stays display-only).
-		BlueGreen: v1alpha1.BlueGreenStatus{
-			Phase:               blueGreen.Phase,
-			Source:              blueGreen.Source,
-			PhysicalTarget:      blueGreen.PhysicalTarget,
-			CommittedCoordinate: blueGreen.Committed,
-		},
+		Failover:  failoverStatus(writer),
+		BlueGreen: blueGreenStatus(blueGreen),
 		ReaderSet: v1alpha1.ReaderSetStatus{
 			Phase:   readers.Phase,
 			Added:   readers.Added,
@@ -204,6 +199,22 @@ func failoverStatus(writer WriterVerdict) v1alpha1.FailoverStatus {
 	}
 	if !writer.SwitchedAt.IsZero() {
 		switchedAt := metav1.NewTime(writer.SwitchedAt)
+		status.SwitchedAt = &switchedAt
+	}
+	return status
+}
+
+// blueGreenStatus projects the blue/green verdict; the coordinate fields
+// and SwitchedAt double as the durable window record (plan 7.6).
+func blueGreenStatus(bg BlueGreenVerdict) v1alpha1.BlueGreenStatus {
+	status := v1alpha1.BlueGreenStatus{
+		Phase:               bg.Phase,
+		Source:              bg.Source,
+		PhysicalTarget:      bg.PhysicalTarget,
+		CommittedCoordinate: bg.Committed,
+	}
+	if !bg.SwitchedAt.IsZero() {
+		switchedAt := metav1.NewTime(bg.SwitchedAt)
 		status.SwitchedAt = &switchedAt
 	}
 	return status

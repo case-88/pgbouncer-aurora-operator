@@ -22,6 +22,7 @@ import (
 	"regexp"
 	"time"
 
+	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
@@ -32,6 +33,12 @@ const (
 	blueGreenFailed     = "SWITCHOVER_FAILED"
 )
 
+// resumeGiveUp is how long the hold waits for the green writer to open
+// before releasing anyway — matched to the AWS wrapper's switchover
+// timeout. Waiting clients past this get errors, which beats an unbounded
+// hold (plan 7.6).
+const resumeGiveUp = 30 * time.Second
+
 // BlueGreenVerdict is the blue/green scenario's complete outcome.
 type BlueGreenVerdict struct {
 	// OwnsWriter claims the writer payload for this pass (plan 7.7:
@@ -39,13 +46,19 @@ type BlueGreenVerdict struct {
 	// scenario treats writer movement as switchover shake, not a failover.
 	OwnsWriter bool
 	Target     RoleTarget
+	// OwnsReader claims the reader payload too: on the jump the readers
+	// follow the writer to their green pair coordinates (plan 7.6).
+	OwnsReader bool
+	Reader     RoleTarget
 	Phase      string
 	// Window record to persist: Source is the coordinate we came from and
 	// return to, PhysicalTarget the green writer's DBI, Committed the
-	// coordinate on the wire. All empty = no window.
+	// coordinate on the wire, SwitchedAt clocks the 30s give-up. All
+	// empty = no window.
 	Source         string
 	PhysicalTarget string
 	Committed      string
+	SwitchedAt     time.Time
 	// Tick is the pace this scenario asks for (zero = no opinion).
 	Tick time.Duration
 }
@@ -117,31 +130,14 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 		Committed:      prior.CommittedCoordinate,
 		Tick:           tickWindow,
 	}
+	if prior.SwitchedAt != nil {
+		verdict.SwitchedAt = prior.SwitchedAt.Time
+	}
 
 	// FAILED from either source: the window owns the failure to the end
 	// (plan 7.6, new design — ownership never returns to failover).
 	if sawFailed {
 		return failedWindow(s, verdict)
-	}
-
-	// Return is blocked by OR: while EITHER source still claims the
-	// switch runs, nothing goes back (plan 7.6 — the 2026-07-11 live
-	// incident was exactly a too-early return). Only past that gate does
-	// the AND side run: the RDS view confirming completion — or, after a
-	// commit, the deployment having vanished (once the deployment is
-	// deleted, and the original name already points at the new writer).
-	// Source 0 stays queryable and reports COMPLETED until the deployment
-	// is deleted (operator-verified across many live switchovers); its
-	// absence simply abstains.
-	if !claimed {
-		if fresh && ((view.Exists && view.Status == blueGreenCompleted) || (!view.Exists && verdict.Committed != "")) {
-			return returnToSource(s, verdict)
-		}
-		// A vanished deployment before any commit means nothing ever
-		// moved: close the window without touching the wire.
-		if fresh && !view.Exists && verdict.Committed == "" {
-			return BlueGreenVerdict{Phase: "Completed"}
-		}
 	}
 
 	// Not committed yet: the entering pass could not resolve the green
@@ -154,40 +150,163 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 		return verdict
 	}
 
-	// Committed: the coordinate is sacred while the switch runs. Any
-	// discovery/monitor shake during IN_PROGRESS is a wobble by rule
-	// (plan 7.6) — the committed coordinate stays. The pass right after
-	// the switch republishes the same host as a plain reload ON PURPOSE:
-	// it normalizes the wire so a pod restarting later re-applies a
-	// reload, never a replayed kill sequence.
-	if publishedWriterHost(s) == verdict.Committed {
-		verdict.Target = reloadWriterTarget(s, verdict.Committed)
+	// Readers stay steady on their published green list through the whole
+	// window; the reader jump was published on the switch pass.
+	verdict.OwnsReader = true
+	verdict.Reader = republishReader(s)
+
+	// The pause ladder runs BEFORE the return gate: a paused writer must
+	// be resumed before its coordinate can be cleaned up, or the return
+	// reload would land on a still-paused pod.
+	switch s.Published.Writer.Desired.ApplyMode {
+	case contract.ApplyModeHold:
+		// Holding. Release when the green writer opens for writes (source
+		// 2 — the pattern detector, or the named green writer when the RDS
+		// view is fresh), or give up at 30s (waiting clients then error,
+		// which beats an unbounded pause).
+		greenWritable := source2Open || source2WriterOpen(s, view.GreenWriter)
+		heldFor := s.Now.Sub(verdict.SwitchedAt)
+		if greenWritable || (!verdict.SwitchedAt.IsZero() && heldFor >= resumeGiveUp) {
+			verdict.Target = resumeWriterTarget(s, verdict.Committed)
+			verdict.Phase = "Resuming"
+			return verdict
+		}
+		verdict.Phase = "Holding"
+		return verdict
+	case contract.ApplyModeResume:
+		// Resume published: once every writer pod acked it, normalize the
+		// wire to a plain reload so a restart never replays the sequence.
+		if writerAcked(s) {
+			verdict.Target = reloadWriterTarget(s, verdict.Committed)
+			verdict.Phase = "Settling"
+		} else {
+			verdict.Phase = "Resuming"
+		}
+		return verdict
 	}
+
+	// Serving green normally (wire is reload/switch). Now the return gate.
+	// Blocked by OR: while EITHER source still claims the switch runs,
+	// nothing goes back (plan 7.6 — the 2026-07-11 live incident was
+	// exactly a too-early return). Past that gate the AND side runs: RDS
+	// COMPLETED, or (after a commit) the deployment having vanished. Source
+	// 0 stays queryable reporting COMPLETED until the deployment is deleted.
+	if !claimed {
+		if fresh && (view.Exists && view.Status == blueGreenCompleted || !view.Exists) {
+			return returnToSource(s, verdict)
+		}
+	}
+
+	// Committed and serving green: the coordinate is sacred while the
+	// switch runs (any shake during IN_PROGRESS is a wobble by rule). The
+	// reload republish normalizes the wire ON PURPOSE so a restarting pod
+	// re-applies a reload, never a replayed kill sequence.
+	verdict.Target = reloadWriterTarget(s, verdict.Committed)
+	verdict.Phase = "Settling"
 	return verdict
 }
 
 // switchToGreen resolves the green writer coordinate and publishes the
-// one switch. Until the coordinate resolves, the window stays Confirmed —
-// open (suppressing failover) but not moving.
+// one jump — writer and readers together (plan 7.6). Until the coordinate
+// resolves, the window stays Confirmed: open (suppressing failover) but
+// not moving.
 func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.BlueGreenObservation) BlueGreenVerdict {
 	green, ok := view.GreenInstances[view.GreenWriter]
 	if view.GreenWriter == "" || !ok || green.Endpoint == "" {
 		verdict.Phase = "Confirmed"
 		return verdict
 	}
-	// The coordinate is the direct IP first — the one address the
-	// switchover window never kills (measured) — but ONLY when the
-	// two-step monitor verified a direct dial to it. Otherwise the green
-	// DNS name carries the jump (plan 7.6 coordinate rules).
-	coordinate := green.Endpoint
-	if check, ok := s.Monitor.Hosts[view.GreenWriter]; ok && check.AddressVerified && check.Address != "" {
-		coordinate = check.Address
+	coordinate := greenCoordinate(s, view.GreenWriter, green.Endpoint)
+
+	// The writer jumps with a hold — waiting clients keep their TCP while
+	// the green side opens for writes. The one exception: if source 2
+	// already shows the green writer WRITABLE at this very moment, the
+	// hold's whole reason (waiting for that) is already satisfied, so we
+	// skip Holding/Resuming and resume immediately (plan 7.6).
+	if source2WriterOpen(s, view.GreenWriter) {
+		verdict.Target = switchWriterTarget(s, coordinate)
+	} else {
+		verdict.Target = holdWriterTarget(s, coordinate)
 	}
-	verdict.Target = switchWriterTarget(s, coordinate)
+	// The readers follow to their green pair coordinates. They need no
+	// hold — green readers are healthy from the start — so they take the
+	// plain pause-kill-reload-resume.
+	verdict.OwnsReader = true
+	verdict.Reader = greenReaderTarget(s, view)
+
 	verdict.Phase = "Switching"
 	verdict.PhysicalTarget = green.DBI
 	verdict.Committed = coordinate
+	verdict.SwitchedAt = s.Now
 	return verdict
+}
+
+// greenCoordinate is the direct IP first — the one address the switchover
+// window never kills (measured) — but only a two-step verified one.
+// Otherwise the green DNS name carries the jump (plan 7.6).
+func greenCoordinate(s observe.Snapshot, name, endpoint string) string {
+	if check, ok := s.Monitor.Hosts[name]; ok && check.AddressVerified && check.Address != "" {
+		return check.Address
+	}
+	return endpoint
+}
+
+// greenReaderTarget builds the reader jump: every green instance except
+// the green writer, at its verified-IP-or-DNS coordinate, sorted. Empty
+// green reader set falls back to the writer coordinate (never an empty
+// reader list — the rule shared with reader fallback).
+func greenReaderTarget(s observe.Snapshot, view observe.BlueGreenObservation) RoleTarget {
+	byName := map[string]string{}
+	for name, instance := range view.GreenInstances {
+		if name == view.GreenWriter || instance.Endpoint == "" {
+			continue
+		}
+		byName[instanceNameOf(name)] = greenCoordinate(s, name, instance.Endpoint)
+	}
+	hosts := sortedHosts(byName)
+	if len(hosts) == 0 {
+		return RoleTarget{}
+	}
+	target := readerTargetFromHosts(s, hosts, RoleTarget{})
+	target.Desired.ApplyMode = contract.ApplyModeSwitch
+	target.Desired.DrainMillis = drainMillis(s)
+	return target
+}
+
+// republishReader keeps the published green reader list steady through the
+// window — the jump was published once; every later pass re-derives the
+// same payload and apply's dedup drops it.
+func republishReader(s observe.Snapshot) RoleTarget {
+	if !s.Published.Reader.Exists {
+		return RoleTarget{}
+	}
+	return RoleTarget{Publish: true, Desired: s.Published.Reader.Desired}
+}
+
+// source2WriterOpen reports the specific green WRITER answering writable.
+func source2WriterOpen(s observe.Snapshot, greenWriter string) bool {
+	if !s.Monitor.Ran {
+		return false
+	}
+	check, ok := s.Monitor.Hosts[greenWriter]
+	return ok && check.Reachable && !check.ReadOnly && !check.InRecovery
+}
+
+// writerAcked reports every serving writer pod acked the published gen.
+func writerAcked(s observe.Snapshot) bool {
+	if !s.Published.Writer.Exists {
+		return false
+	}
+	generation := s.Published.Writer.Desired.DesiredGeneration
+	for _, pod := range s.Workloads.Writer.Pods {
+		if pod.Deleting {
+			continue
+		}
+		if !pod.HasAck || pod.Ack.AppliedGeneration != generation {
+			return false
+		}
+	}
+	return true
 }
 
 // returnToSource is the name cleanup after a completed switchover: the

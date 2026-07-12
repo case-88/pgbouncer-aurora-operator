@@ -410,67 +410,86 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 	h := newHarness(t, world)
 	h.reconcile("bootstrap")
 
-	// The RDS control plane reports a switchover in progress.
-	world.rds.BlueGreen = observe.BlueGreenObservation{
-		Exists:      true,
-		Status:      "SWITCHOVER_IN_PROGRESS",
-		PairsByBlue: map[string]string{"db-1": "db-1-green"},
-		GreenWriter: "db-1-green",
-		GreenInstances: map[string]observe.RDSInstance{
-			"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN"},
-		},
+	greenView := func() observe.BlueGreenObservation {
+		return observe.BlueGreenObservation{
+			Exists:      true,
+			Status:      "SWITCHOVER_IN_PROGRESS",
+			PairsByBlue: map[string]string{"db-1": "db-1-green"},
+			GreenWriter: "db-1-green",
+			GreenInstances: map[string]observe.RDSInstance{
+				"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN"},
+			},
+		}
 	}
-	h.reconcile("confirm-and-switch")
+
+	// The switch confirms and the writer JUMPS with a hold (green not yet
+	// open for writes): waiting clients keep their TCP.
+	world.rds.BlueGreen = greenView()
+	h.reconcile("confirm-and-hold")
 	writer, _ := h.publishedDesired("writer")
 	if writer.DesiredGeneration != 2 || writer.BackendHosts[0] != "db-1-green.example" {
-		t.Fatalf("the confirm pass must switch to green: %+v", writer)
+		t.Fatalf("the confirm pass must jump to green: %+v", writer)
 	}
-	if writer.ApplyMode != contract.ApplyModeSwitch {
-		t.Fatalf("the jump to green is physical: %+v", writer)
+	if writer.ApplyMode != contract.ApplyModeHold {
+		t.Fatalf("the jump holds the pause until green opens: %+v", writer)
 	}
 	status := h.status()
 	if status.BlueGreen.CommittedCoordinate != "db-1-green.example" ||
 		status.BlueGreen.PhysicalTarget != "db-GRN" ||
-		status.BlueGreen.Source != "db-1.example" {
+		status.BlueGreen.Source != "db-1.example" || status.BlueGreen.SwitchedAt == nil {
 		t.Fatalf("window record = %+v", status.BlueGreen)
 	}
 
-	// RDS goes quiet (ticket denied) and discovery shakes mid-switchover.
+	// RDS goes quiet and discovery shakes: the hold stays, no republish,
+	// and the failover streak is never spent.
 	world.rds = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
 	world.discovery.Writer = "db-2"
-	h.reconcile("normalize-under-shake")
+	h.reconcile("hold-under-shake")
 	writer, _ = h.publishedDesired("writer")
-	if writer.DesiredGeneration != 3 || writer.BackendHosts[0] != "db-1-green.example" || writer.ApplyMode != contract.ApplyModeReload {
-		t.Fatalf("the pass after the switch normalizes the wire, never repoints: %+v", writer)
+	if writer.DesiredGeneration != 2 || writer.ApplyMode != contract.ApplyModeHold {
+		t.Fatalf("a skipped pass must hold untouched: %+v", writer)
 	}
 	if h.status().Topology.Streaks.WriterChange != 0 {
 		t.Fatalf("switchover shake must not spend the failover streak: %+v", h.status().Topology.Streaks)
 	}
 
-	// Operator restart: empty memory, only cluster state and status.
+	// Operator restart a few seconds in: the hold survives on the durable
+	// record alone (still inside the 30s give-up).
 	h.reconciler = &Reconciler{
 		Client: h.reconciler.Client,
 		Observer: observe.Observer{
-			Client: h.reconciler.Client,
-			SQL:    world,
-			Hosts:  world,
-			RDS:    world,
-			Now:    func() time.Time { return time.Unix(1752300600, 0) },
+			Client: h.reconciler.Client, SQL: world, Hosts: world, RDS: world,
+			Now: func() time.Time { return time.Unix(1752300005, 0) },
 		},
 	}
 	h.reconcile("hold-after-restart")
 	writer, _ = h.publishedDesired("writer")
-	if writer.DesiredGeneration != 3 || writer.BackendHosts[0] != "db-1-green.example" {
+	if writer.DesiredGeneration != 2 || writer.ApplyMode != contract.ApplyModeHold {
 		t.Fatalf("the hold must survive a restart untouched: %+v", writer)
+	}
+
+	// The green writer opens for writes (source 2): the hold releases with
+	// a resume generation, then the next pass normalizes the wire.
+	world.rds = observe.RDSObservation{Outcome: observe.RDSOutcomeSuccess, Writer: "db-1", BlueGreen: greenView()}
+	world.monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
+	h.reconcile("release")
+	writer, _ = h.publishedDesired("writer")
+	if writer.DesiredGeneration != 3 || writer.ApplyMode != contract.ApplyModeResume {
+		t.Fatalf("an open green writer must release the hold with a resume: %+v", writer)
+	}
+	h.reconcile("normalize")
+	writer, _ = h.publishedDesired("writer")
+	if writer.DesiredGeneration != 4 || writer.ApplyMode != contract.ApplyModeReload || writer.BackendHosts[0] != "db-1-green.example" {
+		t.Fatalf("the resumed writer normalizes to a reload on green: %+v", writer)
 	}
 
 	// Completion: the renamed green answers under the original name now.
 	world.discovery.Writer = "db-1"
-	world.rds = observe.RDSObservation{Outcome: observe.RDSOutcomeSuccess, Writer: "db-1"}
-	world.rds.BlueGreen = observe.BlueGreenObservation{Exists: true, Status: "SWITCHOVER_COMPLETED"}
+	world.rds = observe.RDSObservation{Outcome: observe.RDSOutcomeSuccess, Writer: "db-1",
+		BlueGreen: observe.BlueGreenObservation{Exists: true, Status: "SWITCHOVER_COMPLETED"}}
 	h.reconcile("complete-and-return")
 	writer, _ = h.publishedDesired("writer")
-	if writer.DesiredGeneration != 4 || writer.BackendHosts[0] != "db-1.example" || writer.ApplyMode != contract.ApplyModeReload {
+	if writer.DesiredGeneration != 5 || writer.BackendHosts[0] != "db-1.example" || writer.ApplyMode != contract.ApplyModeReload {
 		t.Fatalf("the return is a plain reload to the original name: %+v", writer)
 	}
 	status = h.status()
@@ -482,7 +501,7 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 	world.rds.BlueGreen = observe.BlueGreenObservation{}
 	h.reconcile("steady-after")
 	writer, _ = h.publishedDesired("writer")
-	if writer.DesiredGeneration != 4 {
+	if writer.DesiredGeneration != 5 {
 		t.Fatalf("steady state after the window must not republish: %+v", writer)
 	}
 }

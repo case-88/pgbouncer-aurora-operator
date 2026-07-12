@@ -114,6 +114,15 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 		if _, listed := current[name]; listed {
 			continue
 		}
+		// Transient blue/green clone names (`*-green-xxxxxx`) appear in
+		// discovery for a moment mid-switchover. They are never reader
+		// candidates — the blue/green scenario jumps to green coordinates
+		// deliberately; letting one ride in as an add would route reads at
+		// it before the switch (plan 7.3/7.6). Regex-based, so it holds
+		// even when the RDS pair view is unavailable.
+		if greenClonePattern.MatchString(name) {
+			continue
+		}
 		// The open failover window owns its old writer's return (it joins
 		// the moment it answers healthy, no threshold) — counting it here
 		// would race the window's own combined edit.

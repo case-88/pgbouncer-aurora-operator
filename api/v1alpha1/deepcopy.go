@@ -100,6 +100,9 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 	if in.Failover.SwitchedAt != nil {
 		out.Failover.SwitchedAt = in.Failover.SwitchedAt.DeepCopy()
 	}
+	if in.BlueGreen.SwitchedAt != nil {
+		out.BlueGreen.SwitchedAt = in.BlueGreen.SwitchedAt.DeepCopy()
+	}
 	out.ReaderSet.Added = copyStringSlice(in.ReaderSet.Added)
 	out.ReaderSet.Removed = copyStringSlice(in.ReaderSet.Removed)
 	if in.RDSObservation.ObservedAt != nil {

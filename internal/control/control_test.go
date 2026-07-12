@@ -6,6 +6,9 @@ import (
 	"reflect"
 	"sort"
 	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
@@ -14,6 +17,7 @@ import (
 
 func snapshotWith(mutate func(*observe.Snapshot)) observe.Snapshot {
 	s := observe.Snapshot{
+		Now: time.Unix(1752300000, 0),
 		Discovery: observe.DiscoveryObservation{
 			Ran:     true,
 			Writer:  "db-1",
@@ -373,7 +377,10 @@ func openWindow(s *observe.Snapshot, committed string) {
 		CommittedCoordinate: committed,
 	}
 	if committed != "" {
+		// The normalized serving-green state: the wire is a plain reload
+		// on the committed coordinate (the hold already resumed).
 		s.Published.Writer.Desired.BackendHosts = []string{committed}
+		s.Published.Writer.Desired.ApplyMode = contract.ApplyModeReload
 	}
 }
 
@@ -386,10 +393,14 @@ func TestBlueGreenEntersOnInProgressAlone(t *testing.T) {
 		t.Fatalf("IN_PROGRESS alone must confirm and switch: %+v", verdict)
 	}
 	desired := verdict.Target.Desired
-	if !verdict.Target.Publish || desired.ApplyMode != contract.ApplyModeSwitch || desired.BackendHosts[0] != "db-1-green.abc.example" {
-		t.Fatalf("switch payload = %+v", desired)
+	// The writer jumps with a HOLD (green not yet open for writes here).
+	if !verdict.Target.Publish || desired.ApplyMode != contract.ApplyModeHold || desired.BackendHosts[0] != "db-1-green.abc.example" {
+		t.Fatalf("jump payload = %+v", desired)
 	}
-	if verdict.Source != "db-1.abc.example" || verdict.PhysicalTarget != "db-GRN1" || verdict.Committed != "db-1-green.abc.example" {
+	if !verdict.OwnsReader {
+		t.Fatalf("the readers must jump with the writer: %+v", verdict.Reader)
+	}
+	if verdict.Source != "db-1.abc.example" || verdict.PhysicalTarget != "db-GRN1" || verdict.Committed != "db-1-green.abc.example" || verdict.SwitchedAt.IsZero() {
 		t.Fatalf("window record = %+v", verdict)
 	}
 }
@@ -428,8 +439,8 @@ func TestBlueGreenHoldsCommittedThroughSkippedPasses(t *testing.T) {
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s))
-	if !verdict.OwnsWriter || verdict.Phase != "Holding" {
-		t.Fatalf("skipped pass must hold the window: %+v", verdict)
+	if !verdict.OwnsWriter || verdict.Phase != "Settling" {
+		t.Fatalf("skipped pass must hold the committed window: %+v", verdict)
 	}
 	desired := verdict.Target.Desired
 	if !verdict.Target.Publish || desired.ApplyMode != contract.ApplyModeReload || desired.BackendHosts[0] != "db-1-green.abc.example" {
@@ -540,7 +551,7 @@ func TestBlueGreenReturnBlockedWhileSource0InProgress(t *testing.T) {
 		s.Discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s))
-	if verdict.Phase != "Holding" || verdict.Committed != "db-1-green.abc.example" {
+	if verdict.Phase != "Settling" || verdict.Committed != "db-1-green.abc.example" {
 		t.Fatalf("a disagreeing source 0 must block the return: %+v", verdict)
 	}
 	if verdict.Target.Publish && verdict.Target.Desired.BackendHosts[0] != "db-1-green.abc.example" {
@@ -595,5 +606,94 @@ func TestBlueGreenSwitchPrefersVerifiedIP(t *testing.T) {
 	unverified := DecideBlueGreen(base(false), DecideEvidence(base(false)))
 	if unverified.Committed != "db-1-green.abc.example" {
 		t.Fatalf("an unverified IP must fall back to the green name: %+v", unverified)
+	}
+}
+
+// The hold releases when the green writer opens for writes (source 2):
+// the committed hold becomes a resume generation, config untouched.
+func TestBlueGreenHoldReleasesWhenGreenOpens(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		openWindow(s, "db-1-green.abc.example")
+		s.Published.Writer.Desired.ApplyMode = contract.ApplyModeHold
+		at := metav1.NewTime(s.Now.Add(-2 * time.Second))
+		s.Resource.Status.BlueGreen.SwitchedAt = &at
+		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
+		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true} // writable
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if verdict.Phase != "Resuming" || verdict.Target.Desired.ApplyMode != contract.ApplyModeResume {
+		t.Fatalf("an open green writer must release the hold with a resume: %+v", verdict.Target.Desired)
+	}
+}
+
+// The hold gives up at 30 seconds even if green never opened: releasing
+// (waiters then error) beats an unbounded pause.
+func TestBlueGreenHoldGivesUpAtThirtySeconds(t *testing.T) {
+	base := func(heldFor time.Duration) observe.Snapshot {
+		return writerSnapshot(func(s *observe.Snapshot) {
+			openWindow(s, "db-1-green.abc.example")
+			s.Published.Writer.Desired.ApplyMode = contract.ApplyModeHold
+			at := metav1.NewTime(s.Now.Add(-heldFor))
+			s.Resource.Status.BlueGreen.SwitchedAt = &at
+			s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
+			// green writer NOT writable (still read-only).
+			s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+		})
+	}
+	held := DecideBlueGreen(base(10*time.Second), DecideEvidence(base(10*time.Second)))
+	if held.Phase != "Holding" || held.Target.Publish {
+		t.Fatalf("inside 30s the hold must keep holding: %+v", held)
+	}
+	gaveUp := DecideBlueGreen(base(31*time.Second), DecideEvidence(base(31*time.Second)))
+	if gaveUp.Phase != "Resuming" || gaveUp.Target.Desired.ApplyMode != contract.ApplyModeResume {
+		t.Fatalf("past 30s the hold must give up with a resume: %+v", gaveUp)
+	}
+}
+
+// If source 2 already shows the green writer writable at the jump, the
+// hold's reason is already met: jump straight with pause-kill-reload-
+// resume, skipping Holding/Resuming.
+func TestBlueGreenSkipsHoldWhenGreenAlreadyOpen(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
+		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true} // already writable
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if verdict.Target.Desired.ApplyMode != contract.ApplyModeSwitch {
+		t.Fatalf("an already-open green writer must skip the hold: %+v", verdict.Target.Desired)
+	}
+}
+
+// The readers jump to their green pair coordinates on the switch pass.
+func TestBlueGreenReadersJumpToGreenCoordinates(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		view := blueGreenView("SWITCHOVER_IN_PROGRESS")
+		view.PairsByBlue = map[string]string{"db-1": "db-1-green", "db-0": "db-0-green"}
+		view.GreenInstances["db-0-green"] = observe.RDSInstance{Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0"}
+		s.RDS.BlueGreen = view
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if !verdict.OwnsReader || !verdict.Reader.Publish {
+		t.Fatalf("the readers must jump: %+v", verdict.Reader)
+	}
+	desired := verdict.Reader.Desired
+	if len(desired.BackendHosts) != 1 || desired.BackendHosts[0] != "db-0-green.abc.example" {
+		t.Fatalf("the reader jump must target the green reader: %v", desired.BackendHosts)
+	}
+	if desired.ApplyMode != contract.ApplyModeSwitch {
+		t.Fatalf("readers take the pause-kill-reload-resume jump (no hold): %+v", desired)
+	}
+}
+
+// A transient green clone name in the reader topology must never be added.
+func TestReadersRejectTransientGreenName(t *testing.T) {
+	s := readerSnapshot(func(s *observe.Snapshot) {
+		s.Discovery.Readers = []string{"db-0", "db-2", "db-2-green-a1b2c3"}
+		s.Discovery.Endpoints["db-2-green-a1b2c3"] = "db-2-green-a1b2c3.abc.example"
+		s.Monitor.Hosts["db-2-green-a1b2c3"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	})
+	first := decideReadersOn(s)
+	if first.Streaks.ReaderJoining["db-2-green-a1b2c3"] != 0 {
+		t.Fatalf("a transient green clone must never count toward an add: %+v", first.Streaks)
 	}
 }

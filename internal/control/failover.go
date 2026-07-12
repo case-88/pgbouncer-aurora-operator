@@ -303,18 +303,40 @@ func reloadWriterTarget(s observe.Snapshot, host string) RoleTarget {
 }
 
 func switchWriterTarget(s observe.Snapshot, host string) RoleTarget {
-	drain := s.Resource.Spec.Agent.Drain.Duration
-	if drain <= 0 {
-		drain = 1500 * time.Millisecond
-	}
+	return pausedWriterTarget(s, host, contract.ApplyModeSwitch)
+}
+
+// holdWriterTarget is the blue/green jump: same as the switch but the
+// agent holds the pause (no RESUME) until a resume generation releases it.
+func holdWriterTarget(s observe.Snapshot, host string) RoleTarget {
+	return pausedWriterTarget(s, host, contract.ApplyModeHold)
+}
+
+func pausedWriterTarget(s observe.Snapshot, host, mode string) RoleTarget {
 	pause := s.Resource.Spec.Agent.PausePhaseTimeout.Duration
 	if pause <= 0 {
 		pause = 15 * time.Second
 	}
 	target := reloadWriterTarget(s, host)
-	target.Desired.ApplyMode = contract.ApplyModeSwitch
-	target.Desired.DrainMillis = int(drain.Milliseconds())
+	target.Desired.ApplyMode = mode
+	target.Desired.DrainMillis = drainMillis(s)
 	target.Desired.PausePhaseTimeoutMillis = int(pause.Milliseconds())
 	target.Desired.TimeoutSeconds = 30
 	return target
+}
+
+// resumeWriterTarget releases a hold: RESUME only, config untouched. The
+// host rides along so the payload validates; the agent ignores it.
+func resumeWriterTarget(s observe.Snapshot, host string) RoleTarget {
+	target := reloadWriterTarget(s, host)
+	target.Desired.ApplyMode = contract.ApplyModeResume
+	return target
+}
+
+func drainMillis(s observe.Snapshot) int {
+	drain := s.Resource.Spec.Agent.Drain.Duration
+	if drain <= 0 {
+		drain = 1500 * time.Millisecond
+	}
+	return int(drain.Milliseconds())
 }
