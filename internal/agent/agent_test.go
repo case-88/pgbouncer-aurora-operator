@@ -1096,3 +1096,75 @@ func TestKubeIOPostAck(t *testing.T) {
 		t.Fatalf("posted ack = %+v; want generation 5 ready", got)
 	}
 }
+
+// AdminUsername returns the trimmed admin account name from the mounted manager
+// Secret, and "" when the key is absent so the caller keeps its flag default
+// (codex re-review P0-1).
+func TestMountedSecretsAdminUsername(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, contract.SecretKeyAdminUsername), []byte("  pgb_admin \n"), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if got := (MountedSecrets{ManagerDir: dir}).AdminUsername(); got != "pgb_admin" {
+		t.Fatalf("AdminUsername() = %q, want trimmed %q", got, "pgb_admin")
+	}
+	if got := (MountedSecrets{ManagerDir: t.TempDir()}).AdminUsername(); got != "" {
+		t.Fatalf("absent admin_username must yield empty, got %q", got)
+	}
+}
+
+// A failed ack PATCH is logged once per fresh failure (log-on-change): the
+// first failure logs, its retries do not re-log (the retry bypasses deliver
+// and surfaces the error), and a later fresh failure logs again (codex P1).
+func TestRunnerLogsAckFailureOnce(t *testing.T) {
+	fake := &fakePgBouncer{}
+	applier, _, _ := fake.applier()
+	postFails := true
+	gen := int64(5)
+	var logs []error
+	r := &Runner{
+		Applier: applier,
+		ReadDesired: func(context.Context) (contract.Desired, bool, error) {
+			return contract.Desired{DesiredGeneration: gen, Role: contract.RoleWriter,
+				BackendHosts: []string{"10.0.0.7"}, BackendPort: 5432,
+				ApplyMode: contract.ApplyModeReload}, true, nil
+		},
+		PostAck: func(_ context.Context, _ contract.Ack) error {
+			if postFails {
+				return errTest
+			}
+			return nil
+		},
+		LogError: func(err error) { logs = append(logs, err) },
+	}
+
+	// Gen 5: apply + ack fails -> deliver stashes and logs once (step returns nil).
+	if err := r.Step(context.Background()); err != nil {
+		t.Fatalf("a failed ack must not fail the apply step: %v", err)
+	}
+	if len(logs) != 1 {
+		t.Fatalf("a fresh ack failure must log once, got %d", len(logs))
+	}
+	// Retry still failing: the pending-ack path surfaces the error and does NOT
+	// re-log via LogError.
+	if err := r.Step(context.Background()); err == nil {
+		t.Fatalf("a still-failing retry must surface the error")
+	}
+	if len(logs) != 1 {
+		t.Fatalf("a retry must not re-log via LogError, got %d", len(logs))
+	}
+	// Recover: the pending ack delivers, clearing pendingAck.
+	postFails = false
+	if err := r.Step(context.Background()); err != nil {
+		t.Fatalf("recovered retry: %v", err)
+	}
+	// A NEW generation whose ack fails afresh logs again.
+	postFails = true
+	gen = 6
+	if err := r.Step(context.Background()); err != nil {
+		t.Fatalf("gen 6 apply: %v", err)
+	}
+	if len(logs) != 2 {
+		t.Fatalf("a later fresh failure must log again, got %d", len(logs))
+	}
+}

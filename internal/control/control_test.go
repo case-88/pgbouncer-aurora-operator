@@ -1420,3 +1420,30 @@ func TestDecideReclaimRequeuesBeforeDeadline(t *testing.T) {
 		t.Fatalf("requeue must fire around the ~10s remaining until T2, got %v", requeue)
 	}
 }
+
+// The reclaim deadline is a control output: an unconverged Pod still within T2
+// makes Decide requeue right after its deadline, even when the discovery
+// interval is much longer (codex re-review P0-2).
+func TestDecideRequeuesAtReclaimDeadline(t *testing.T) {
+	s := snapshotWith(func(s *observe.Snapshot) {
+		s.Resource = &v1alpha1.PgBouncerAurora{Spec: v1alpha1.PgBouncerAuroraSpec{
+			Discovery: v1alpha1.DiscoverySpec{Interval: metav1.Duration{Duration: 5 * time.Minute}},
+		}}
+		// Published 20s ago; default T2 is 30s, so ~10s of grace remains.
+		publishedAt := s.Now.Add(-20 * time.Second)
+		s.Published = observe.PublishedObservation{
+			Writer: observe.RolePublished{Exists: true, PublishedAt: publishedAt,
+				Desired: contract.Desired{DesiredGeneration: 2}},
+		}
+		s.Workloads = observe.WorkloadObservation{Writer: observe.RoleWorkload{Pods: []observe.PodFact{
+			{Name: "lagging", CreatedAt: publishedAt, HasAck: false},
+		}}}
+	})
+	d := Decide(s)
+	if len(d.ReclaimPods) != 0 {
+		t.Fatalf("a Pod still within T2 must not be reclaimed yet: %v", d.ReclaimPods)
+	}
+	if d.RequeueAfter <= 0 || d.RequeueAfter > 10*time.Second {
+		t.Fatalf("RequeueAfter must fire near the ~10s T2 deadline, not the 5m discovery interval: %v", d.RequeueAfter)
+	}
+}
