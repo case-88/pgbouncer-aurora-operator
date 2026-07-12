@@ -200,3 +200,34 @@ func TestWriteStatusSkipsUnchangedProjection(t *testing.T) {
 		t.Fatalf("projection lost: %+v", stored.Status)
 	}
 }
+
+// P1-6: an unparsable existing payload must not send the generation
+// backward — it is recovered from the durable annotation so an agent that
+// already applied a higher generation does not see the new one as stale.
+func TestPublishRecoversGenerationFromAnnotation(t *testing.T) {
+	scheme := testScheme(t)
+	cr := sampleCR()
+	cr.Spec.Secrets.Manager = "m"
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(cr).Build()
+
+	// A corrupt ConfigMap whose payload cannot be parsed, but whose
+	// generation annotation records that generation 7 was published.
+	corrupt := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: cr.Namespace, Name: RoleName(cr, contract.RoleReader),
+			Annotations: map[string]string{GenerationAnnotation: "7"},
+		},
+		Data: map[string]string{contract.DesiredKey: "{ not json"},
+	}
+	if err := c.Create(context.Background(), corrupt); err != nil {
+		t.Fatalf("create corrupt cm: %v", err)
+	}
+	report, err := PublishDesired(context.Background(), c, cr, readerDesired())
+	if err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	if report.Generation != 8 {
+		t.Fatalf("generation must advance past the annotation (7 -> 8), got %d", report.Generation)
+	}
+}

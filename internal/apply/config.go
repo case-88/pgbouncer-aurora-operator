@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -18,6 +19,11 @@ import (
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 )
+
+// GenerationAnnotation carries the published generation independently of
+// the payload JSON, so generation recovery survives an unparsable payload
+// (codex P1-6).
+const GenerationAnnotation = "pgbouncer-aurora.io/generation"
 
 // RoleName is the fixed resource name for one role: <cr>-writer/<cr>-reader.
 func RoleName(cr *v1alpha1.PgBouncerAurora, role string) string {
@@ -46,16 +52,22 @@ func PublishDesired(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncer
 		return PublishReport{}, fmt.Errorf("read desired configmap %s: %w", name, err)
 	}
 
-	previousGeneration := int64(0)
+	// The generation must be monotonic even if the payload cannot be parsed
+	// (a corrupt ConfigMap or a contract-version bump) — a generation that
+	// goes backward looks stale to an agent that already applied a higher
+	// one. It is recovered from a parse-independent annotation, and the max
+	// of the annotation and any parsable payload generation is the floor
+	// (codex P1-6).
+	previousGeneration := generationFromAnnotation(current)
 	if exists {
 		if previous, perr := contract.ParseDesired([]byte(current.Data[contract.DesiredKey])); perr == nil {
-			previousGeneration = previous.DesiredGeneration
+			if previous.DesiredGeneration > previousGeneration {
+				previousGeneration = previous.DesiredGeneration
+			}
 			if samePayload(previous, desired) {
 				return PublishReport{Generation: previousGeneration, Published: false}, nil
 			}
 		}
-		// An unparsable existing payload is replaced; the generation still
-		// advances past whatever number may be lost in it via the annotation.
 	}
 
 	desired.DesiredGeneration = previousGeneration + 1
@@ -66,9 +78,10 @@ func PublishDesired(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncer
 
 	next := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: cr.Namespace,
-			Name:      name,
-			Labels:    roleLabels(cr, desired.Role),
+			Namespace:   cr.Namespace,
+			Name:        name,
+			Labels:      roleLabels(cr, desired.Role),
+			Annotations: map[string]string{GenerationAnnotation: strconv.FormatInt(desired.DesiredGeneration, 10)},
 		},
 		Data: map[string]string{contract.DesiredKey: string(data)},
 	}
@@ -94,4 +107,21 @@ func samePayload(previous, next contract.Desired) bool {
 	previous.ContractVersion = contract.Version
 	next.ContractVersion = contract.Version
 	return reflect.DeepEqual(previous, next)
+}
+
+// generationFromAnnotation reads the durable generation annotation, or 0
+// when absent/unparsable.
+func generationFromAnnotation(cm *corev1.ConfigMap) int64 {
+	if cm == nil {
+		return 0
+	}
+	raw, ok := cm.Annotations[GenerationAnnotation]
+	if !ok {
+		return 0
+	}
+	generation, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return generation
 }

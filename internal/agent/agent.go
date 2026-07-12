@@ -136,7 +136,11 @@ func withRetry(command func() error) error {
 //     pause is the whole point. On poolers without KILL_CLIENT (<1.24)
 //     the sweep is skipped and the natural drain runs out the clock;
 //   - at the T1 deadline a bare KILL (admin excluded) forces PAUSE to
-//     finish — sacrificing the waiting clients beats an unbounded pause.
+//     finish — sacrificing the waiting clients beats an unbounded pause;
+//   - and TimeoutSeconds is a HARD bound: if even the bare KILL cannot
+//     make PAUSE return (a hung admin transport), the phase gives up with
+//     an error rather than looping forever (codex P1-7). The error ack
+//     leaves the generation unapplied for the operator's T2 Pod reclaim.
 func (a Applier) pausePhase(d contract.Desired) error {
 	pauseDone := make(chan error, 1)
 	go func() { pauseDone <- a.Console.Pause() }()
@@ -146,6 +150,11 @@ func (a Applier) pausePhase(d contract.Desired) error {
 		t1 = defaultPausePhaseTimeout
 	}
 	deadline := a.Now().Add(t1)
+	hard := time.Duration(d.TimeoutSeconds) * time.Second
+	if hard <= t1 {
+		hard = t1 + defaultPausePhaseTimeout
+	}
+	hardDeadline := a.Now().Add(hard)
 
 	if drain := time.Duration(d.DrainMillis) * time.Millisecond; drain > 0 {
 		if until := deadline.Sub(a.Now()); drain > until {
@@ -176,6 +185,9 @@ func (a Applier) pausePhase(d contract.Desired) error {
 		if !forced && !a.Now().Before(deadline) {
 			_ = a.Console.Kill()
 			forced = true
+		}
+		if !a.Now().Before(hardDeadline) {
+			return fmt.Errorf("pause did not complete within %s", hard)
 		}
 		a.Sleep(sweepInterval)
 	}

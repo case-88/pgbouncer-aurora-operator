@@ -408,3 +408,44 @@ func TestApplyPausePhaseForcesBareKillAtT1(t *testing.T) {
 		}
 	}
 }
+
+// P1-7: if even the bare KILL cannot make PAUSE return (a hung admin
+// transport), the pause phase gives up at the hard deadline with an error
+// instead of looping forever.
+func TestApplyPausePhaseHardDeadline(t *testing.T) {
+	stuck := &stuckPgBouncer{fakePgBouncer: &fakePgBouncer{actives: []int64{7}}}
+	applier, calls, _ := stuck.applier()
+	applier.Console = stuck
+	ack := applier.Apply(contract.Desired{
+		DesiredGeneration:       5,
+		Role:                    contract.RoleWriter,
+		BackendHosts:            []string{"10.0.0.42"},
+		BackendPort:             5432,
+		ApplyMode:               contract.ApplyModeHold,
+		DrainMillis:             10,
+		PausePhaseTimeoutMillis: 100,
+		TimeoutSeconds:          1,
+	})
+	if ack.State != contract.AckStateError {
+		t.Fatalf("a pause that never completes must error at the hard deadline: %#v (calls %s)", ack, joined(*calls))
+	}
+	if !hasCall(*calls, "KILL") {
+		t.Fatalf("the bare KILL must still be attempted at T1: %s", joined(*calls))
+	}
+}
+
+// stuckPgBouncer never releases the pause — not on KILL_CLIENT, not on the
+// bare KILL. PAUSE blocks forever, so only the hard deadline ends it.
+type stuckPgBouncer struct{ *fakePgBouncer }
+
+func (s *stuckPgBouncer) Kill() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stepLocked("KILL")
+}
+func (s *stuckPgBouncer) KillClient(id int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stepLocked(fmt.Sprintf("KILL_CLIENT %d", id))
+}
+func (s *stuckPgBouncer) ActiveClients() ([]int64, error) { return []int64{7}, nil }
