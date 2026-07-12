@@ -42,6 +42,7 @@ var fixed = []string{
 	"internal/observe/rds.go",
 	"internal/observe/sql.go",
 	"internal/runtime/acceptance_test.go",
+	"internal/runtime/manager.go",
 	"internal/runtime/reconcile.go",
 	"internal/runtime/reconcile_test.go",
 	"internal/runtime/schedule.go",

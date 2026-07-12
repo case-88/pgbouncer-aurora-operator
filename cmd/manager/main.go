@@ -7,8 +7,6 @@ import (
 	"os"
 	"time"
 
-	appsv1 "k8s.io/api/apps/v1"
-	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -70,12 +68,8 @@ func main() {
 			Now: time.Now,
 		},
 	}
-	if err := ctrl.NewControllerManagedBy(manager).
-		For(&v1alpha1.PgBouncerAurora{}).
-		Owns(&appsv1.Deployment{}).
-		Owns(&corev1.Service{}).
-		Owns(&corev1.ConfigMap{}).
-		Complete(reconciler); err != nil {
+	// Registration lives in runtime (plan 3.5): main wires and calls.
+	if err := reconciler.SetupWithManager(manager); err != nil {
 		setupLog.Error(err, "controller")
 		os.Exit(1)
 	}
