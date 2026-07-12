@@ -126,12 +126,16 @@ const (
 	RDSOutcomeFailed  = "Failed"
 )
 
-// RDSObservation is the RDS API view of the cluster. Outcome is always
-// set; the data fields are only meaningful on Success.
+// RDSObservation is the RDS API view of the cluster. Outcome tells what
+// this pass's call did (empty means the source is absent); the data
+// fields are only meaningful on Success — there is no cache, so a pass
+// without a Success simply has no RDS facts.
 type RDSObservation struct {
 	Outcome    string
 	ObservedAt time.Time
 	Duration   time.Duration
+	// Err carries the failure text on Timeout/Failed — a fact, not an error.
+	Err string
 
 	Writer    string
 	Instances map[string]RDSInstance

@@ -3,9 +3,18 @@
 package observe
 
 import (
+	"context"
+	"errors"
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/rds"
+	rdstypes "github.com/aws/aws-sdk-go-v2/service/rds/types"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 )
 
 func TestInstanceDomainDerivation(t *testing.T) {
@@ -69,5 +78,225 @@ func TestParseReplicaRowsWithoutFreshTimestampKeepsRow(t *testing.T) {
 	}, "abc.example", 5432, time.Unix(1752300000, 0))
 	if got.Writer != "db-1" {
 		t.Fatalf("a row without a timestamp must be kept: %+v", got)
+	}
+}
+
+// fakeRDSAPI answers the three describe calls from canned outputs. It
+// counts calls so denial tests can prove the API was never touched.
+type fakeRDSAPI struct {
+	clusters        map[string]rdstypes.DBCluster
+	instances       []rdstypes.DBInstance
+	blueGreenBySide map[string][]rdstypes.BlueGreenDeployment
+	err             error
+	block           bool
+	calls           int
+}
+
+func (f *fakeRDSAPI) DescribeDBClusters(ctx context.Context, params *rds.DescribeDBClustersInput, _ ...func(*rds.Options)) (*rds.DescribeDBClustersOutput, error) {
+	f.calls++
+	if f.block {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if f.err != nil {
+		return nil, f.err
+	}
+	cluster, ok := f.clusters[aws.ToString(params.DBClusterIdentifier)]
+	if !ok {
+		return &rds.DescribeDBClustersOutput{}, nil
+	}
+	return &rds.DescribeDBClustersOutput{DBClusters: []rdstypes.DBCluster{cluster}}, nil
+}
+
+func (f *fakeRDSAPI) DescribeDBInstances(context.Context, *rds.DescribeDBInstancesInput, ...func(*rds.Options)) (*rds.DescribeDBInstancesOutput, error) {
+	f.calls++
+	if f.err != nil {
+		return nil, f.err
+	}
+	return &rds.DescribeDBInstancesOutput{DBInstances: f.instances}, nil
+}
+
+func (f *fakeRDSAPI) DescribeBlueGreenDeployments(_ context.Context, params *rds.DescribeBlueGreenDeploymentsInput, _ ...func(*rds.Options)) (*rds.DescribeBlueGreenDeploymentsOutput, error) {
+	f.calls++
+	if f.err != nil {
+		return nil, f.err
+	}
+	side := aws.ToString(params.Filters[0].Name)
+	return &rds.DescribeBlueGreenDeploymentsOutput{BlueGreenDeployments: f.blueGreenBySide[side]}, nil
+}
+
+func rdsTestResource(timeout time.Duration) *v1alpha1.PgBouncerAurora {
+	cr := &v1alpha1.PgBouncerAurora{}
+	cr.Spec.Discovery.ClusterName = "pg-poc"
+	cr.Spec.RDS.Enabled = true
+	cr.Spec.RDS.Timeout = metav1.Duration{Duration: timeout}
+	return cr
+}
+
+func rdsTestDiscovery(api RDSAPI, now func() time.Time) *RDSDiscovery {
+	return &RDSDiscovery{
+		Tickets: &RDSTickets{Now: now},
+		Now:     now,
+		NewAPI:  func(context.Context, string) (RDSAPI, error) { return api, nil },
+	}
+}
+
+// The ticket authority in one walk: grant, Busy while in flight, Skipped
+// inside the per-cluster interval, Skipped inside the global gap across
+// clusters, and grants again once both have elapsed.
+func TestRDSTicketsGrantBusySkip(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	tickets := &RDSTickets{Now: func() time.Time { return now }}
+
+	release, outcome := tickets.TryAcquire("c1", time.Minute)
+	if outcome != "" || release == nil {
+		t.Fatalf("first ask must be granted, got %q", outcome)
+	}
+	if _, outcome = tickets.TryAcquire("c1", time.Minute); outcome != RDSOutcomeBusy {
+		t.Fatalf("in-flight ask must be Busy, got %q", outcome)
+	}
+	release()
+	if _, outcome = tickets.TryAcquire("c1", time.Minute); outcome != RDSOutcomeSkipped {
+		t.Fatalf("ask inside the minimum interval must be Skipped, got %q", outcome)
+	}
+
+	now = now.Add(100 * time.Millisecond)
+	if _, outcome = tickets.TryAcquire("c2", time.Minute); outcome != RDSOutcomeSkipped {
+		t.Fatalf("another cluster inside the global gap must be Skipped, got %q", outcome)
+	}
+	now = now.Add(rdsGlobalGap)
+	release, outcome = tickets.TryAcquire("c2", time.Minute)
+	if outcome != "" {
+		t.Fatalf("another cluster past the global gap must be granted, got %q", outcome)
+	}
+	release()
+
+	now = now.Add(time.Minute)
+	if release, outcome = tickets.TryAcquire("c1", time.Minute); outcome != "" {
+		t.Fatalf("ask past the minimum interval must be granted, got %q", outcome)
+	} else {
+		release()
+	}
+}
+
+func TestRDSObserveMapsControlPlaneFacts(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	api := &fakeRDSAPI{
+		clusters: map[string]rdstypes.DBCluster{
+			"pg-poc": {
+				DBClusterArn: aws.String("arn:aws:rds:r:1:cluster:pg-poc"),
+				DBClusterMembers: []rdstypes.DBClusterMember{
+					{DBInstanceIdentifier: aws.String("db-0"), IsClusterWriter: aws.Bool(false)},
+					{DBInstanceIdentifier: aws.String("db-1"), IsClusterWriter: aws.Bool(true)},
+				},
+			},
+			"pg-poc-green": {
+				DBClusterMembers: []rdstypes.DBClusterMember{
+					{DBInstanceIdentifier: aws.String("db-1-green"), IsClusterWriter: aws.Bool(true)},
+				},
+			},
+		},
+		instances: []rdstypes.DBInstance{
+			{
+				DBInstanceIdentifier: aws.String("db-1"),
+				DBInstanceStatus:     aws.String("available"),
+				AvailabilityZone:     aws.String("ap-northeast-2a"),
+				DbiResourceId:        aws.String("db-RES1"),
+				Endpoint:             &rdstypes.Endpoint{Address: aws.String("db-1.x.rds"), Port: aws.Int32(5432)},
+			},
+			{
+				DBInstanceIdentifier: aws.String("db-0"),
+				DBInstanceStatus:     aws.String("deleting"),
+				DbiResourceId:        aws.String("db-RES0"),
+			},
+		},
+		blueGreenBySide: map[string][]rdstypes.BlueGreenDeployment{
+			"blue-green-deployment-source": {{
+				Status: aws.String("SWITCHOVER_IN_PROGRESS"),
+				Target: aws.String("arn:aws:rds:r:1:cluster:pg-poc-green"),
+				SwitchoverDetails: []rdstypes.SwitchoverDetail{
+					{SourceMember: aws.String("arn:aws:rds:r:1:cluster:pg-poc"), TargetMember: aws.String("arn:aws:rds:r:1:cluster:pg-poc-green")},
+					{SourceMember: aws.String("arn:aws:rds:r:1:db:db-1"), TargetMember: aws.String("arn:aws:rds:r:1:db:db-1-green")},
+				},
+			}},
+		},
+	}
+	observation := rdsTestDiscovery(api, func() time.Time { return now }).Observe(context.Background(), rdsTestResource(time.Second))
+
+	if observation.Outcome != RDSOutcomeSuccess || observation.Err != "" {
+		t.Fatalf("outcome = %q err = %q", observation.Outcome, observation.Err)
+	}
+	if observation.Writer != "db-1" {
+		t.Fatalf("writer = %q", observation.Writer)
+	}
+	if got := observation.Instances["db-1"]; got.DBI != "db-RES1" || got.Endpoint != "db-1.x.rds" || got.Port != 5432 || got.AZ != "ap-northeast-2a" || got.Status != "available" {
+		t.Fatalf("db-1 facts = %+v", got)
+	}
+	if got := observation.Instances["db-0"]; got.Status != "deleting" || got.DBI != "db-RES0" {
+		t.Fatalf("db-0 facts = %+v", got)
+	}
+	bg := observation.BlueGreen
+	if !bg.Exists || bg.Status != "SWITCHOVER_IN_PROGRESS" {
+		t.Fatalf("blue/green view = %+v", bg)
+	}
+	if !reflect.DeepEqual(bg.PairsByBlue, map[string]string{"db-1": "db-1-green"}) {
+		t.Fatalf("pairs = %v (the cluster-level pair row must be skipped)", bg.PairsByBlue)
+	}
+	if bg.GreenWriter != "db-1-green" {
+		t.Fatalf("green writer = %q", bg.GreenWriter)
+	}
+	if observation.ObservedAt.IsZero() {
+		t.Fatalf("a granted observation must stamp its time")
+	}
+}
+
+// A denied ticket is a fact, never an API call: Skipped inside the
+// minimum interval, Busy while another call for the cluster is in flight.
+func TestRDSObserveDeniedTicketIsAFact(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	api := &fakeRDSAPI{}
+	discovery := rdsTestDiscovery(api, func() time.Time { return now })
+
+	release, _ := discovery.Tickets.TryAcquire("pg-poc", time.Minute)
+	if got := discovery.Observe(context.Background(), rdsTestResource(time.Second)); got.Outcome != RDSOutcomeBusy {
+		t.Fatalf("in-flight cluster must observe Busy, got %q", got.Outcome)
+	}
+	release()
+	if got := discovery.Observe(context.Background(), rdsTestResource(time.Second)); got.Outcome != RDSOutcomeSkipped {
+		t.Fatalf("inside the minimum interval must observe Skipped, got %q", got.Outcome)
+	}
+	if api.calls != 0 {
+		t.Fatalf("a denied ticket must never reach the API, saw %d calls", api.calls)
+	}
+}
+
+func TestRDSObserveAPIErrorIsAFact(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	api := &fakeRDSAPI{err: errors.New("throttled")}
+	got := rdsTestDiscovery(api, func() time.Time { return now }).Observe(context.Background(), rdsTestResource(time.Second))
+	if got.Outcome != RDSOutcomeFailed || got.Err == "" {
+		t.Fatalf("an API error must land as Failed with its text, got %+v", got)
+	}
+	if got.Writer != "" || len(got.Instances) != 0 {
+		t.Fatalf("a failed observation must carry no facts: %+v", got)
+	}
+}
+
+func TestRDSObserveTimeoutIsAFact(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	api := &fakeRDSAPI{block: true}
+	got := rdsTestDiscovery(api, func() time.Time { return now }).Observe(context.Background(), rdsTestResource(30*time.Millisecond))
+	if got.Outcome != RDSOutcomeTimeout {
+		t.Fatalf("a deadline hit must land as Timeout, got %+v", got)
+	}
+}
+
+func TestRDSObserveDisabledIsAbsent(t *testing.T) {
+	api := &fakeRDSAPI{}
+	cr := rdsTestResource(time.Second)
+	cr.Spec.RDS.Enabled = false
+	got := rdsTestDiscovery(api, time.Now).Observe(context.Background(), cr)
+	if got.Outcome != "" || api.calls != 0 {
+		t.Fatalf("a disabled source is absent, not an outcome: %+v (%d calls)", got, api.calls)
 	}
 }

@@ -1,4 +1,329 @@
 // Synchronous, bounded RDS API observation: TryAcquire -> call -> outcome
 // (Success/Busy/Skipped/Timeout/Failed). Never waits on a lock, never
-// holds a reconcile, never passes stale cache off as a fresh observation.
+// holds a reconcile past its timeout, and never passes a stale result off
+// as a fresh observation — there is no cache: a pass either observed the
+// control plane just now or carries the plain fact that it did not.
+//
+// The plan's periodic loop is realized here without a second data path:
+// every reconcile pass asks for a ticket, and the minimum interval turns
+// that stream of asks into a steady observation cadence.
 package observe
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/rds"
+	rdstypes "github.com/aws/aws-sdk-go-v2/service/rds/types"
+
+	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+)
+
+const (
+	// DefaultRDSMinInterval is the per-cluster floor between two granted
+	// observations when the spec does not set one.
+	DefaultRDSMinInterval = time.Minute
+	// DefaultRDSTimeout bounds one whole observation (all describe calls
+	// share the deadline) so a slow control plane cannot hold a reconcile.
+	DefaultRDSTimeout = 3 * time.Second
+	// rdsGlobalGap is the operator-wide floor between any two granted
+	// observations — the per-second rate ceiling of plan section 5.1.
+	rdsGlobalGap = 500 * time.Millisecond
+)
+
+// RDSAPI is the narrow slice of the RDS control plane this operator reads.
+// The real client satisfies it; tests inject fakes.
+type RDSAPI interface {
+	DescribeDBClusters(ctx context.Context, params *rds.DescribeDBClustersInput, optFns ...func(*rds.Options)) (*rds.DescribeDBClustersOutput, error)
+	DescribeDBInstances(ctx context.Context, params *rds.DescribeDBInstancesInput, optFns ...func(*rds.Options)) (*rds.DescribeDBInstancesOutput, error)
+	DescribeBlueGreenDeployments(ctx context.Context, params *rds.DescribeBlueGreenDeploymentsInput, optFns ...func(*rds.Options)) (*rds.DescribeBlueGreenDeploymentsOutput, error)
+}
+
+// RDSTickets is the operator-global rate authority for synchronous RDS
+// calls. A CR worker never calls the API on its own judgment — it asks for
+// a ticket and takes the denial as a fact when refused (plan section 5.1).
+type RDSTickets struct {
+	Now func() time.Time
+
+	mu        sync.Mutex
+	lastGrant time.Time
+	clusters  map[string]*rdsClusterSlot
+}
+
+type rdsClusterSlot struct {
+	inFlight  bool
+	lastGrant time.Time
+}
+
+// TryAcquire asks for permission to observe one cluster right now. It
+// never blocks: the answer is a granted ticket (empty outcome plus a
+// release func) or a denial outcome — Busy while another call for the
+// same cluster is in flight, Skipped while the per-cluster minimum
+// interval or the global gap has not elapsed.
+func (t *RDSTickets) TryAcquire(cluster string, minInterval time.Duration) (release func(), outcome string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.clusters == nil {
+		t.clusters = map[string]*rdsClusterSlot{}
+	}
+	slot, ok := t.clusters[cluster]
+	if !ok {
+		slot = &rdsClusterSlot{}
+		t.clusters[cluster] = slot
+	}
+	if slot.inFlight {
+		return nil, RDSOutcomeBusy
+	}
+	now := t.Now()
+	if !slot.lastGrant.IsZero() && now.Sub(slot.lastGrant) < minInterval {
+		return nil, RDSOutcomeSkipped
+	}
+	if !t.lastGrant.IsZero() && now.Sub(t.lastGrant) < rdsGlobalGap {
+		return nil, RDSOutcomeSkipped
+	}
+	slot.inFlight = true
+	slot.lastGrant = now
+	t.lastGrant = now
+	return func() {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		slot.inFlight = false
+	}, ""
+}
+
+// RDSDiscovery reads the RDS control plane once per granted ticket and
+// returns everything as facts — a denial, a timeout, and an API error are
+// observations too, never plumbing errors (invariant 9).
+type RDSDiscovery struct {
+	Tickets *RDSTickets
+	Now     func() time.Time
+	// NewAPI builds a region-bound client. Tests inject it; nil means the
+	// real AWS SDK with its default credential chain.
+	NewAPI func(ctx context.Context, region string) (RDSAPI, error)
+
+	mu   sync.Mutex
+	apis map[string]RDSAPI
+}
+
+// Observe performs one ticketed, bounded observation of the CR's cluster.
+func (d *RDSDiscovery) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) RDSObservation {
+	if cr == nil || !cr.Spec.RDS.Enabled {
+		return RDSObservation{}
+	}
+	cluster := cr.Spec.Discovery.ClusterName
+	minInterval := cr.Spec.RDS.MinInterval.Duration
+	if minInterval <= 0 {
+		minInterval = DefaultRDSMinInterval
+	}
+	timeout := cr.Spec.RDS.Timeout.Duration
+	if timeout <= 0 {
+		timeout = DefaultRDSTimeout
+	}
+
+	release, denied := d.Tickets.TryAcquire(cluster, minInterval)
+	if denied != "" {
+		return RDSObservation{Outcome: denied}
+	}
+	defer release()
+
+	start := d.Now()
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	observation := d.describe(ctx, cluster, cr.Spec.RDS.Region)
+	observation.ObservedAt = start
+	observation.Duration = d.Now().Sub(start)
+	return observation
+}
+
+func (d *RDSDiscovery) describe(ctx context.Context, cluster, region string) RDSObservation {
+	api, err := d.api(ctx, region)
+	if err != nil {
+		return rdsFailure(ctx, err)
+	}
+
+	clusterOut, err := api.DescribeDBClusters(ctx, &rds.DescribeDBClustersInput{
+		DBClusterIdentifier: aws.String(cluster),
+	})
+	if err != nil {
+		return rdsFailure(ctx, err)
+	}
+	if len(clusterOut.DBClusters) == 0 {
+		return RDSObservation{Outcome: RDSOutcomeFailed, Err: "cluster not found: " + cluster}
+	}
+	blue := clusterOut.DBClusters[0]
+
+	instancesOut, err := api.DescribeDBInstances(ctx, &rds.DescribeDBInstancesInput{
+		Filters: []rdstypes.Filter{{Name: aws.String("db-cluster-id"), Values: []string{cluster}}},
+	})
+	if err != nil {
+		return rdsFailure(ctx, err)
+	}
+
+	observation := RDSObservation{
+		Outcome:   RDSOutcomeSuccess,
+		Writer:    rdsWriterOf(blue.DBClusterMembers),
+		Instances: rdsInstancesOf(instancesOut.DBInstances),
+	}
+
+	// Blue/green enrichment: the deployment is looked up by this cluster's
+	// ARN on both sides of the pair, because AWS renames the clusters when
+	// the switchover completes. A missing green view is a fact, not a
+	// failed observation — the core topology above already succeeded.
+	deployment, found := d.findBlueGreen(ctx, api, aws.ToString(blue.DBClusterArn))
+	if found {
+		observation.BlueGreen = blueGreenOf(deployment)
+		observation.BlueGreen.GreenWriter = d.greenWriter(ctx, api, aws.ToString(deployment.Target))
+	}
+	return observation
+}
+
+// findBlueGreen looks the deployment up as source first, then as target.
+func (d *RDSDiscovery) findBlueGreen(ctx context.Context, api RDSAPI, clusterARN string) (rdstypes.BlueGreenDeployment, bool) {
+	if clusterARN == "" {
+		return rdstypes.BlueGreenDeployment{}, false
+	}
+	for _, side := range []string{"source", "target"} {
+		out, err := api.DescribeBlueGreenDeployments(ctx, &rds.DescribeBlueGreenDeploymentsInput{
+			Filters: []rdstypes.Filter{{Name: aws.String("blue-green-deployment-" + side), Values: []string{clusterARN}}},
+		})
+		if err != nil {
+			continue
+		}
+		if len(out.BlueGreenDeployments) > 0 {
+			return out.BlueGreenDeployments[0], true
+		}
+	}
+	return rdstypes.BlueGreenDeployment{}, false
+}
+
+// greenWriter resolves the green cluster's current writer. Best effort:
+// after a completed switchover the green cluster may already be renamed
+// or deleted, and an empty answer is the honest fact for that.
+func (d *RDSDiscovery) greenWriter(ctx context.Context, api RDSAPI, targetARN string) string {
+	name := arnName(targetARN)
+	if name == "" {
+		return ""
+	}
+	out, err := api.DescribeDBClusters(ctx, &rds.DescribeDBClustersInput{
+		DBClusterIdentifier: aws.String(name),
+	})
+	if err != nil || len(out.DBClusters) == 0 {
+		return ""
+	}
+	return rdsWriterOf(out.DBClusters[0].DBClusterMembers)
+}
+
+func (d *RDSDiscovery) api(ctx context.Context, region string) (RDSAPI, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if api, ok := d.apis[region]; ok {
+		return api, nil
+	}
+	build := d.NewAPI
+	if build == nil {
+		build = newRDSClient
+	}
+	api, err := build(ctx, region)
+	if err != nil {
+		return nil, err
+	}
+	if d.apis == nil {
+		d.apis = map[string]RDSAPI{}
+	}
+	d.apis[region] = api
+	return api, nil
+}
+
+func newRDSClient(ctx context.Context, region string) (RDSAPI, error) {
+	var opts []func(*awsconfig.LoadOptions) error
+	if region != "" {
+		opts = append(opts, awsconfig.WithRegion(region))
+	}
+	cfg, err := awsconfig.LoadDefaultConfig(ctx, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return rds.NewFromConfig(cfg), nil
+}
+
+// rdsFailure classifies one failed call: a deadline hit is Timeout,
+// everything else is Failed. Both carry the error text as a fact.
+func rdsFailure(ctx context.Context, err error) RDSObservation {
+	outcome := RDSOutcomeFailed
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		outcome = RDSOutcomeTimeout
+	}
+	return RDSObservation{Outcome: outcome, Err: err.Error()}
+}
+
+// rdsWriterOf reads the writer from the cluster membership list.
+func rdsWriterOf(members []rdstypes.DBClusterMember) string {
+	for _, member := range members {
+		if aws.ToBool(member.IsClusterWriter) {
+			return strings.TrimSpace(aws.ToString(member.DBInstanceIdentifier))
+		}
+	}
+	return ""
+}
+
+// rdsInstancesOf maps the instance list to facts, keyed by instance name.
+// DbiResourceId is the immutable physical identity the blue/green and
+// reader-reappearance scenarios compare with (never the host string).
+func rdsInstancesOf(instances []rdstypes.DBInstance) map[string]RDSInstance {
+	out := map[string]RDSInstance{}
+	for _, instance := range instances {
+		name := strings.TrimSpace(aws.ToString(instance.DBInstanceIdentifier))
+		if name == "" {
+			continue
+		}
+		fact := RDSInstance{
+			Status: aws.ToString(instance.DBInstanceStatus),
+			AZ:     aws.ToString(instance.AvailabilityZone),
+			DBI:    aws.ToString(instance.DbiResourceId),
+		}
+		if instance.Endpoint != nil {
+			fact.Endpoint = aws.ToString(instance.Endpoint.Address)
+			fact.Port = aws.ToInt32(instance.Endpoint.Port)
+		}
+		out[name] = fact
+	}
+	return out
+}
+
+// blueGreenOf maps one deployment to facts. Instance pairs come from the
+// switchover details whose members are instance ARNs; the cluster-level
+// pair row is skipped.
+func blueGreenOf(deployment rdstypes.BlueGreenDeployment) BlueGreenObservation {
+	observation := BlueGreenObservation{
+		Exists: true,
+		Status: aws.ToString(deployment.Status),
+	}
+	for _, detail := range deployment.SwitchoverDetails {
+		source := aws.ToString(detail.SourceMember)
+		target := aws.ToString(detail.TargetMember)
+		if !strings.Contains(source, ":db:") || !strings.Contains(target, ":db:") {
+			continue
+		}
+		if observation.PairsByBlue == nil {
+			observation.PairsByBlue = map[string]string{}
+		}
+		observation.PairsByBlue[arnName(source)] = arnName(target)
+	}
+	return observation
+}
+
+// arnName returns the resource name of an ARN — the segment after the
+// last colon.
+func arnName(arn string) string {
+	if arn == "" {
+		return ""
+	}
+	parts := strings.Split(arn, ":")
+	return parts[len(parts)-1]
+}

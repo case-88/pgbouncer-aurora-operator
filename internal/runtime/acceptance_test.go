@@ -209,6 +209,10 @@ func TestAcceptanceSteadyStatePublishesBothRoles(t *testing.T) {
 	if status.Desired.Writer.Generation != 1 || status.Desired.Reader.Generation != 1 {
 		t.Fatalf("status generations = %+v", status.Desired)
 	}
+	// The RDS outcome stays distinguishable on the CR (plan section 8.2).
+	if status.RDSObservation.Outcome != observe.RDSOutcomeSuccess {
+		t.Fatalf("status rds outcome = %+v", status.RDSObservation)
+	}
 
 	// A second identical pass is a no-op: same generations, no republish.
 	h.reconcile("steady-again")

@@ -14,6 +14,8 @@ package control
 import (
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
@@ -156,8 +158,23 @@ func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers
 			Writer: appliedFor(s.Workloads.Writer, s.Published.Writer),
 			Reader: appliedFor(s.Workloads.Reader, s.Published.Reader),
 		},
-		RDSObservation: v1alpha1.RDSOutcomeStatus{Outcome: s.RDS.Outcome},
+		RDSObservation: rdsOutcomeStatus(s),
 	}
+}
+
+// rdsOutcomeStatus projects the RDS observation outcome — Success, Busy,
+// Skipped, Timeout, and Failed stay distinguishable on the CR (plan
+// section 8.2).
+func rdsOutcomeStatus(s observe.Snapshot) v1alpha1.RDSOutcomeStatus {
+	status := v1alpha1.RDSOutcomeStatus{
+		Outcome:  s.RDS.Outcome,
+		Duration: metav1.Duration{Duration: s.RDS.Duration},
+	}
+	if !s.RDS.ObservedAt.IsZero() {
+		observedAt := metav1.NewTime(s.RDS.ObservedAt)
+		status.ObservedAt = &observedAt
+	}
+	return status
 }
 
 func appliedFor(workload observe.RoleWorkload, published observe.RolePublished) v1alpha1.RoleAppliedStatus {

@@ -61,8 +61,12 @@ func main() {
 			Client: manager.GetClient(),
 			SQL:    observe.SQLDiscovery{Client: manager.GetClient()},
 			Hosts:  observe.HostChecks{Client: manager.GetClient()},
-			// RDS observation arrives in Phase 4; the observer treats a
-			// nil source as an absent fact, never as an error.
+			// One ticket authority for the whole operator: the per-second
+			// rate ceiling holds across every CR worker (plan section 5.1).
+			RDS: &observe.RDSDiscovery{
+				Tickets: &observe.RDSTickets{Now: time.Now},
+				Now:     time.Now,
+			},
 			Now: time.Now,
 		},
 	}
