@@ -151,6 +151,19 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 		return verdict
 	}
 
+	// A physical writer SWITCH is disruptive, so the new writer must be
+	// corroborated by a primary source: SQL discovery reporting it, or the
+	// monitor confirming it reachable and WRITABLE. RDS alone is auxiliary
+	// (plan 7.1, codex re-review High 2) — an RDS-only writer with no direct
+	// confirmation (e.g. SQL discovery failed) holds the last-known-good
+	// rather than switching the backend to an unverified host.
+	if !writerCorroborated(s, newName) {
+		if prior > 0 || verdict.WindowOpen {
+			verdict.Phase = "Held"
+		}
+		return verdict
+	}
+
 	// Writer change: count consecutive agreeing passes before moving —
 	// the streak lives in status so a restart mid-count keeps counting.
 	verdict.OldWriter = currentName
@@ -348,6 +361,21 @@ func drainMillis(s observe.Snapshot) int {
 		drain = 1500 * time.Millisecond
 	}
 	return int(drain.Milliseconds())
+}
+
+// writerCorroborated reports the proposed new writer is backed by a primary
+// source: SQL discovery named it, or the monitor confirmed it reachable and
+// writable. RDS is auxiliary and cannot drive a switch alone (plan 7.1).
+func writerCorroborated(s observe.Snapshot, name string) bool {
+	if s.Discovery.Ran && s.Discovery.Err == "" && s.Discovery.Writer == name {
+		return true
+	}
+	if s.Monitor.Ran {
+		if check, ok := s.Monitor.Hosts[name]; ok && check.Reachable && !check.ReadOnly && !check.InRecovery {
+			return true
+		}
+	}
+	return false
 }
 
 // isOneShot reports the pause-phase apply modes that must not be skipped

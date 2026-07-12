@@ -104,17 +104,16 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 	// catches it without any RDS view; the named green writer (fresh or
 	// from the durable record) catches it precisely, even on a Skipped pass.
 	source2Writable := greenWriteOpen(s) || source2WriterOpen(s, view.GreenWriter)
-	// A green writer stays writable forever after the switchover (it IS the
-	// new writer), so source 2 alone would re-open the window post-completion.
-	// It counts as an ENTRY signal only while the current writer is itself
-	// write-locked — the mid-switchover state where blue is read-only and
-	// green is opening. It NEVER blocks the return (return OR is source 0 and
-	// RDS alone, plan 7.6).
-	source2Entry := source2Writable && !publishedWriterWritable(s)
-	// claimed = a switch-STATE source says IN_PROGRESS.
+	// claimed = a switch-STATE source (source 0 or RDS) says IN_PROGRESS.
+	// Only a switch-STATE source COLD-opens a window: source 2 (green
+	// writable) alone must not, because a green writer stays writable
+	// forever after completion, so a stale durable green record plus an
+	// unrelated writer outage would otherwise re-open the window and switch
+	// to stale coordinates (codex re-review High 1). Source 2 instead
+	// PROMOTES an already-open (source-1 suspected) window to the jump.
 	claimed := (fresh && view.Exists && view.Status == blueGreenInProgress) ||
 		source0 == blueGreenInProgress
-	entry := claimed || source2Entry
+	entry := claimed || source2Writable
 	sawFailed := (fresh && view.Exists && view.Status == blueGreenFailed) ||
 		source0 == blueGreenFailed
 
@@ -124,8 +123,8 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 	if !windowOpen {
 		source := publishedWriterHost(s)
 		switch {
-		case entry && source != "":
-			// Entry OR: either source confirms alone. The window anchors
+		case claimed && source != "":
+			// Cold entry: a switch-STATE source confirms alone. The window anchors
 			// on the currently published writer — with nothing published
 			// yet there is nothing to protect or return to, so the
 			// degenerate bootstrap case stays out on purpose.
@@ -503,18 +502,6 @@ func returnToSource(s observe.Snapshot, verdict BlueGreenVerdict) BlueGreenVerdi
 		Phase:      "Completed",
 		Target:     reloadWriterTarget(s, verdict.Source),
 	}
-}
-
-// publishedWriterWritable reports the writer we currently route to answers
-// writable — used to tell a mid-switchover (blue locked) from a completed
-// switchover (canonical writer writable) when weighing source 2 for entry.
-func publishedWriterWritable(s observe.Snapshot) bool {
-	name := instanceNameOf(publishedWriterHost(s))
-	if name == "" || !s.Monitor.Ran {
-		return false
-	}
-	check, ok := s.Monitor.Hosts[name]
-	return ok && check.Reachable && !check.ReadOnly && !check.InRecovery
 }
 
 // source1WriteLock is source 1: the writer we currently route to answers

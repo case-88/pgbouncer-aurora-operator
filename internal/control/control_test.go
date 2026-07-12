@@ -562,18 +562,44 @@ func TestBlueGreenReturnBlockedWhileSource0InProgress(t *testing.T) {
 	}
 }
 
-// Source 2: a green writer answering WRITABLE on a direct check confirms
-// entry alone — no RDS view, no source 0 needed (measured +11.2s).
-func TestBlueGreenEntersOnGreenWriteOpenAlone(t *testing.T) {
+// Source 2 (a writable green writer) PROMOTES a source-1 suspected window
+// to the jump — it does not cold-open a window on its own (codex re-review
+// High 1: a green writer stays writable post-completion).
+func TestBlueGreenSource2PromotesSuspectedWindow(t *testing.T) {
+	// A suspected window is already open (source 1 opened it), and a green
+	// clone answers writable this pass.
 	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
+			Source: "db-1.abc.example",
+			Green: []v1alpha1.GreenInstanceStatus{
+				{Name: "db-1-green", Endpoint: "db-1-green.abc.example", Port: 5432, DBI: "db-GRN1", Writer: true},
+			},
+		}
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
-		// mid-switchover: the blue writer is write-locked, a green clone open.
-		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
-		s.Monitor.Hosts["db-1-green-j595v4"] = observe.HostCheck{Reachable: true}
+		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true} // writable green writer
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s))
-	if !verdict.OwnsWriter || verdict.Phase != "Confirmed" {
-		t.Fatalf("an open green writer must confirm entry alone: %+v", verdict)
+	if !verdict.OwnsWriter || verdict.Committed != "db-1-green.abc.example" {
+		t.Fatalf("source 2 must promote the open window to the jump: %+v", verdict)
+	}
+}
+
+// Source 2 alone does NOT cold-open a window: a writable green writer with
+// no open window and no switch-state source is treated as steady, not a
+// re-entry (codex re-review High 1).
+func TestBlueGreenSource2DoesNotColdOpen(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
+		s.Resource.Status.BlueGreen.Green = []v1alpha1.GreenInstanceStatus{
+			{Name: "db-1-green", Endpoint: "db-1-green.abc.example", Port: 5432, DBI: "db-GRN1", Writer: true},
+		}
+		// green writer writable, but the current writer is fine and no
+		// switch-state source claims anything (post-completion shape).
+		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if verdict.OwnsWriter && verdict.Committed != "" {
+		t.Fatalf("source 2 alone must not cold-open a window: %+v", verdict)
 	}
 }
 
@@ -972,9 +998,17 @@ func TestBlueGreenJumpsFromDurableGreenOnSkippedPass(t *testing.T) {
 		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
 	})
+	// First pass: source 1 (blue write-lock) opens a suspected window.
+	suspected := DecideBlueGreen(s, DecideEvidence(s))
+	if !suspected.Suspected {
+		t.Fatalf("blue write-lock must open a suspected window: %+v", suspected)
+	}
+	// Second pass: the window is open and source 2 promotes it to the jump
+	// on the durable green coordinate — no fresh RDS view this pass.
+	s.Resource.Status.BlueGreen.Source = suspected.Source
 	verdict := DecideBlueGreen(s, DecideEvidence(s))
 	if !verdict.OwnsWriter || verdict.Committed != "db-1-green.abc.example" {
-		t.Fatalf("source 2 on a Skipped pass must jump from the durable green record: %+v", verdict)
+		t.Fatalf("source 2 must promote the open window from the durable green record: %+v", verdict)
 	}
 }
 
@@ -1138,5 +1172,34 @@ func TestBlueGreenReaderWobbleDoesNotReissue(t *testing.T) {
 	verdict := DecideBlueGreen(s, DecideEvidence(s))
 	if verdict.Reader.Desired.ApplyMode == contract.ApplyModeSwitch {
 		t.Fatalf("a coordinate wobble must not re-issue a pause-kill reader jump: %+v", verdict.Reader.Desired)
+	}
+}
+
+// High 2: SQL discovery failed and RDS alone reports a new writer. Without
+// a direct monitor confirmation of that writer, the switch must NOT fire —
+// the last-known-good writer stays on the wire (RDS is auxiliary).
+func TestWriterRDSAloneDoesNotSwitchWithoutMonitor(t *testing.T) {
+	build := func(monitorConfirms bool) observe.Snapshot {
+		return writerSnapshot(func(s *observe.Snapshot) {
+			// SQL discovery failed; RDS stands in with a new writer db-2.
+			s.Discovery = observe.DiscoveryObservation{Ran: true, Err: "connect timeout",
+				Endpoints: map[string]string{"db-2": "db-2.abc.example"}, Port: 5432}
+			s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSuccess, Writer: "db-2",
+				Instances: map[string]observe.RDSInstance{"db-2": {Endpoint: "db-2.abc.example", Port: 5432, Status: "available"}}}
+			if monitorConfirms {
+				s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{"db-2": {Reachable: true}}}
+			} else {
+				s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{}}
+			}
+			s.Resource.Status.Topology.Streaks.WriterChange = 1 // one prior change pass
+		})
+	}
+	held := DecideWriter(build(false), DecideEvidence(build(false)), BlueGreenVerdict{})
+	if held.Target.Publish {
+		t.Fatalf("an unconfirmed RDS-only writer must not switch: %+v", held)
+	}
+	confirmed := DecideWriter(build(true), DecideEvidence(build(true)), BlueGreenVerdict{})
+	if confirmed.Phase != "Switching" || confirmed.Target.Desired.BackendHosts[0] != "db-2.abc.example" {
+		t.Fatalf("a monitor-confirmed writer switches: %+v", confirmed)
 	}
 }
