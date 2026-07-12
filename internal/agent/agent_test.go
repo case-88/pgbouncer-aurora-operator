@@ -85,6 +85,9 @@ type fakePgBouncer struct {
 	noKillClient bool
 	released     bool
 	release      chan struct{}
+	// dbs / dbErr back the SHOW DATABASES telemetry sample.
+	dbs   []Database
+	dbErr error
 }
 
 func (f *fakePgBouncer) step(name string) error {
@@ -171,6 +174,15 @@ func (f *fakePgBouncer) KillClient(_ context.Context, id int64) error {
 }
 
 func (f *fakePgBouncer) SupportsKillClient() bool { return !f.noKillClient }
+
+func (f *fakePgBouncer) Databases(context.Context) ([]Database, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.dbErr != nil {
+		return nil, f.dbErr
+	}
+	return append([]Database(nil), f.dbs...), nil
+}
 
 func (f *fakePgBouncer) applier() (Applier, *[]string, *[]time.Duration) {
 	f.release = make(chan struct{})
@@ -627,5 +639,107 @@ func TestRunnerErrorAckLeavesGenerationUnapplied(t *testing.T) {
 	}
 	if len(posted) != 1 || posted[0].State != contract.AckStateError {
 		t.Fatalf("the error ack must be posted: %+v", posted)
+	}
+}
+
+// hostConnStats sums SHOW DATABASES rows per backend host (across that host's
+// [databases] entries), drops the admin/virtual rows with no host, and orders
+// the result by host then port for a stable ack payload.
+func TestHostConnStatsRollsUpPerHost(t *testing.T) {
+	stats := hostConnStats([]Database{
+		{Name: "app", Host: "db-1.example", Port: 5432, CurrentConnections: 3, CurrentClientConnections: 10},
+		{Name: "reports", Host: "db-1.example", Port: 5432, CurrentConnections: 2, CurrentClientConnections: 4},
+		{Name: "pgbouncer", Host: "", Port: 0, CurrentConnections: 0, CurrentClientConnections: 0},
+		{Name: "app", Host: "db-0.example", Port: 5432, CurrentConnections: 1, CurrentClientConnections: 6},
+	})
+	want := []contract.HostConnStat{
+		{Host: "db-0.example", Port: 5432, CurrentConnections: 1, CurrentClientConnections: 6},
+		{Host: "db-1.example", Port: 5432, CurrentConnections: 5, CurrentClientConnections: 14},
+	}
+	if len(stats) != len(want) {
+		t.Fatalf("stats = %+v, want %+v", stats, want)
+	}
+	for i := range want {
+		if stats[i] != want[i] {
+			t.Fatalf("stats[%d] = %+v, want %+v", i, stats[i], want[i])
+		}
+	}
+}
+
+// AdminConsole.Databases parses SHOW DATABASES rows by column name, tolerating
+// an absent or empty numeric cell (a virtual database has no host/port).
+func TestAdminConsoleDatabasesParsesByColumn(t *testing.T) {
+	pool := NewPool(Session{
+		Query: func(_ context.Context, cmd string) ([]map[string]string, error) {
+			if cmd != "SHOW DATABASES" {
+				t.Fatalf("unexpected query %q", cmd)
+			}
+			return []map[string]string{
+				{"name": "app", "host": "db-1.example", "port": "5432", "current_connections": "3", "current_client_connections": "12"},
+				{"name": "pgbouncer", "host": "", "port": "", "current_connections": "0"},
+			}, nil
+		},
+	})
+	got, err := AdminConsole{Pool: pool}.Databases(context.Background())
+	if err != nil {
+		t.Fatalf("Databases: %v", err)
+	}
+	want := []Database{
+		{Name: "app", Host: "db-1.example", Port: 5432, CurrentConnections: 3, CurrentClientConnections: 12},
+		{Name: "pgbouncer", Host: "", Port: 0, CurrentConnections: 0, CurrentClientConnections: 0},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("databases = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("database[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+// ReportStats re-posts the last ack augmented with a fresh per-host load
+// sample; a sampling error skips the tick without posting anything.
+func TestRunnerReportStatsAugmentsLastAck(t *testing.T) {
+	fake := &fakePgBouncer{dbs: []Database{
+		{Name: "app", Host: "db-1.example", Port: 5432, CurrentConnections: 4, CurrentClientConnections: 20},
+	}}
+	applier, _, _ := fake.applier()
+	var acks []contract.Ack
+	r := &Runner{
+		Applier: applier,
+		ReadDesired: func(context.Context) (contract.Desired, bool, error) {
+			return contract.Desired{DesiredGeneration: 4, Role: contract.RoleWriter,
+				BackendHosts: []string{"db-1.example"}, BackendPort: 5432, ApplyMode: contract.ApplyModeReload}, true, nil
+		},
+		PostAck: func(_ context.Context, a contract.Ack) error { acks = append(acks, a); return nil },
+	}
+	if err := r.Step(context.Background()); err != nil {
+		t.Fatalf("step: %v", err)
+	}
+	if err := r.ReportStats(context.Background()); err != nil {
+		t.Fatalf("report stats: %v", err)
+	}
+	if len(acks) != 2 {
+		t.Fatalf("expected an apply ack and a stats ack, got %d", len(acks))
+	}
+	stats := acks[1]
+	// The stats ack carries the applied state (ready, gen 4) plus the sample.
+	if stats.State != contract.AckStateReady || stats.AppliedGeneration != 4 {
+		t.Fatalf("stats ack must ride the applied state: %#v", stats)
+	}
+	if len(stats.HostConnections) != 1 || stats.HostConnections[0] != (contract.HostConnStat{
+		Host: "db-1.example", Port: 5432, CurrentConnections: 4, CurrentClientConnections: 20}) {
+		t.Fatalf("stats ack host load = %+v", stats.HostConnections)
+	}
+
+	// A sampling error skips the tick: no ack is posted.
+	fake.dbErr = errTest
+	before := len(acks)
+	if err := r.ReportStats(context.Background()); err == nil {
+		t.Fatalf("a sampling error must be returned so the caller skips the tick")
+	}
+	if len(acks) != before {
+		t.Fatalf("a skipped tick must not post an ack: %+v", acks[before:])
 	}
 }

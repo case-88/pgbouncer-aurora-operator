@@ -226,6 +226,57 @@ func (a Applier) bestEffortResume(ctx context.Context) {
 	_ = a.Console.Resume(ctx)
 }
 
+// Stats samples SHOW DATABASES and rolls it up to per-host connection load.
+// It is best-effort telemetry: the caller skips the tick on error and keeps
+// the previously published ack, so a flaky admin query never overwrites a
+// good ack with noise.
+func (a Applier) Stats(ctx context.Context) ([]contract.HostConnStat, error) {
+	databases, err := a.Console.Databases(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return hostConnStats(databases), nil
+}
+
+// hostConnStats rolls SHOW DATABASES rows up to one entry per backend host,
+// summing the server- and client-side connection counts across that host's
+// [databases] entries. Rows without a backend host (the admin/virtual
+// entries) are skipped, and the result is ordered by host then port so the
+// ack payload is stable.
+func hostConnStats(databases []Database) []contract.HostConnStat {
+	type key struct {
+		host string
+		port int
+	}
+	order := make([]key, 0, len(databases))
+	byHost := make(map[key]*contract.HostConnStat, len(databases))
+	for _, db := range databases {
+		if db.Host == "" {
+			continue
+		}
+		k := key{host: db.Host, port: db.Port}
+		stat, ok := byHost[k]
+		if !ok {
+			stat = &contract.HostConnStat{Host: db.Host, Port: db.Port}
+			byHost[k] = stat
+			order = append(order, k)
+		}
+		stat.CurrentConnections += db.CurrentConnections
+		stat.CurrentClientConnections += db.CurrentClientConnections
+	}
+	sort.Slice(order, func(i, j int) bool {
+		if order[i].host != order[j].host {
+			return order[i].host < order[j].host
+		}
+		return order[i].port < order[j].port
+	})
+	stats := make([]contract.HostConnStat, 0, len(order))
+	for _, k := range order {
+		stats = append(stats, *byHost[k])
+	}
+	return stats
+}
+
 // Runner is the sidecar loop: it applies each desired generation exactly
 // once and posts the resulting ack. It never judges topology — the
 // operator decides, the agent executes and reports.
@@ -246,6 +297,11 @@ type Runner struct {
 	PostAck func(ctx context.Context, ack contract.Ack) error
 
 	applied int64
+	// lastAck is the most recent ack this Runner produced. ReportStats
+	// re-posts it augmented with a fresh SHOW DATABASES sample, so the load
+	// telemetry rides the real applied state (ready/holding/error) instead of
+	// a synthesized one.
+	lastAck contract.Ack
 }
 
 // SeedApplied sets the applied generation from the init container's marker
@@ -268,6 +324,7 @@ func (r *Runner) Step(ctx context.Context) error {
 		return nil
 	}
 	ack := r.Applier.Apply(ctx, desired)
+	r.lastAck = ack
 	if postErr := r.PostAck(ctx, ack); postErr != nil {
 		return postErr
 	}
@@ -278,6 +335,32 @@ func (r *Runner) Step(ctx context.Context) error {
 		r.applied = desired.DesiredGeneration
 	}
 	return nil
+}
+
+// ReportStats re-posts the last ack augmented with a fresh SHOW DATABASES
+// per-host connection-load sample, so the operator sees live load between
+// generation changes. A sampling error skips the tick, leaving the last ack
+// (and its stats) intact — telemetry never overwrites a good ack with noise.
+// cmd/agent (Phase 6-3) drives this on its own cadence, separate from the
+// desired watch.
+func (r *Runner) ReportStats(ctx context.Context) error {
+	stats, err := r.Applier.Stats(ctx)
+	if err != nil {
+		return err
+	}
+	ack := r.lastAck
+	if ack.State == "" {
+		// No generation applied yet (a fresh pod idling before the first
+		// desired lands): report a minimal ready ack carrying the seeded
+		// applied generation plus the load sample.
+		ack = contract.Ack{
+			SupportedContractVersion: contract.Version,
+			AppliedGeneration:        r.applied,
+			State:                    contract.AckStateReady,
+		}
+	}
+	ack.HostConnections = stats
+	return r.PostAck(ctx, ack)
 }
 
 // RenderINI builds the complete pgbouncer.ini for one Desired payload.

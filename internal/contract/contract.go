@@ -94,6 +94,23 @@ type Ack struct {
 	CurrentBackendHosts      []string `json:"currentBackendHosts,omitempty"`
 	State                    string   `json:"state,omitempty"`
 	LastError                string   `json:"lastError,omitempty"`
+
+	// HostConnections is the agent's periodic SHOW DATABASES roll-up, one
+	// entry per distinct backend host, summed across that host's [databases]
+	// entries. It lets the operator surface live per-host connection load
+	// without connecting to PgBouncer itself. It is telemetry, never routing
+	// input — the operator reads it for the status page, not for decisions.
+	HostConnections []HostConnStat `json:"hostConnections,omitempty"`
+}
+
+// HostConnStat is the summed connection counts for one backend host, rolled
+// up from SHOW DATABASES: CurrentConnections is the server side,
+// CurrentClientConnections the client side.
+type HostConnStat struct {
+	Host                     string `json:"host"`
+	Port                     int    `json:"port,omitempty"`
+	CurrentConnections       int    `json:"currentConnections"`
+	CurrentClientConnections int    `json:"currentClientConnections"`
 }
 
 // Validate reports the first contract violation in a Desired payload.

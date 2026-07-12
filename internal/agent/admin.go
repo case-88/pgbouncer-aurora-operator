@@ -46,6 +46,21 @@ type Console interface {
 	// SupportsKillClient is the capability check. Unknown reads true:
 	// trying costs per-client errors and the T1 force cleans up after.
 	SupportsKillClient() bool
+	// Databases lists the configured databases with their live connection
+	// counts (SHOW DATABASES). The agent rolls these up into per-host load
+	// for the ack; it is telemetry, never a routing input.
+	Databases(ctx context.Context) ([]Database, error)
+}
+
+// Database is one SHOW DATABASES row reduced to the connection-load fields the
+// agent reports. Columns are read by name because the SHOW DATABASES layout
+// varies across PgBouncer versions.
+type Database struct {
+	Name                     string
+	Host                     string
+	Port                     int
+	CurrentConnections       int
+	CurrentClientConnections int
 }
 
 // Session is one admin connection: a statement runner and a query runner.
@@ -152,4 +167,35 @@ func (c AdminConsole) SupportsKillClient() bool {
 		return true
 	}
 	return c.KillClientSupported()
+}
+
+// Databases reads SHOW DATABASES over a free pool connection. Columns are
+// resolved by name (the layout differs across PgBouncer versions); an absent
+// or non-numeric numeric cell reads as zero.
+func (c AdminConsole) Databases(ctx context.Context) ([]Database, error) {
+	rows, err := c.Pool.query(ctx, "SHOW DATABASES")
+	if err != nil {
+		return nil, err
+	}
+	databases := make([]Database, 0, len(rows))
+	for _, row := range rows {
+		databases = append(databases, Database{
+			Name:                     row["name"],
+			Host:                     row["host"],
+			Port:                     atoiField(row["port"]),
+			CurrentConnections:       atoiField(row["current_connections"]),
+			CurrentClientConnections: atoiField(row["current_client_connections"]),
+		})
+	}
+	return databases, nil
+}
+
+// atoiField parses a SHOW output cell as an int, returning 0 for an absent or
+// non-numeric value (a virtual entry's empty port, say).
+func atoiField(s string) int {
+	n, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil {
+		return 0
+	}
+	return n
 }
