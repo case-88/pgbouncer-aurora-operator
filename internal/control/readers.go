@@ -77,7 +77,18 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	// exist to slow membership CHANGES down, not to delay the first
 	// list of a fresh CR by N passes.
 	if !s.Published.Reader.Exists {
-		verdict.Target = readerTargetFromHosts(s, evidenceHosts(s, evidence.Readers), writer)
+		// Even the first list requires monitor confirmation (codex P1-4):
+		// publishing an unchecked host — e.g. an RDS-reported reader when
+		// SQL discovery failed — routes reads at a server we never probed.
+		// Unconfirmed candidates simply wait; the empty list falls back to
+		// the writer until they are confirmed.
+		confirmed := make([]string, 0, len(evidence.Readers))
+		for _, name := range evidence.Readers {
+			if readerConfirmed(s, name) {
+				confirmed = append(confirmed, name)
+			}
+		}
+		verdict.Target = readerTargetFromHosts(s, evidenceHosts(s, confirmed), writer)
 		verdict.Phase = "Publishing"
 		return verdict
 	}

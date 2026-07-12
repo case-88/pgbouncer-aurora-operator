@@ -56,11 +56,17 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	if o.SQL != nil {
 		s.Discovery = o.SQL.Discover(ctx, cr)
 	}
-	if o.Hosts != nil {
-		s.Monitor = o.Hosts.Check(ctx, cr, s.Discovery.Endpoints, s.Discovery.Port)
-	}
+	// RDS is awaited BEFORE the monitor so its instance endpoints can
+	// supplement the probe set: when SQL discovery failed, the RDS-reported
+	// writer and readers would otherwise never be directly checked, and
+	// control would publish them unconfirmed (codex P1-4). The RDS call
+	// still overlapped the SQL dial, so the pass pays max, not sum.
 	if o.RDS != nil {
 		s.RDS = <-rdsDone
+	}
+	if o.Hosts != nil {
+		endpoints, port := monitorEndpoints(&s)
+		s.Monitor = o.Hosts.Check(ctx, cr, endpoints, port)
 	}
 	// Green probing is gated by a fact (green coordinates are known — from
 	// this pass's fresh RDS view or the durable record in status), never by
@@ -81,6 +87,32 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 		}
 	}
 	return s, nil
+}
+
+// monitorEndpoints is the set of instances to probe directly: SQL
+// discovery's endpoints, supplemented with any RDS instance endpoints SQL
+// did not report (so an SQL failure does not leave the RDS-reported
+// topology unchecked — codex P1-4).
+func monitorEndpoints(s *Snapshot) (map[string]string, int32) {
+	endpoints := map[string]string{}
+	for name, endpoint := range s.Discovery.Endpoints {
+		endpoints[name] = endpoint
+	}
+	port := s.Discovery.Port
+	if s.RDS.Outcome == RDSOutcomeSuccess {
+		for name, instance := range s.RDS.Instances {
+			if instance.Endpoint == "" {
+				continue
+			}
+			if _, ok := endpoints[name]; !ok {
+				endpoints[name] = instance.Endpoint
+				if port == 0 && instance.Port > 0 {
+					port = instance.Port
+				}
+			}
+		}
+	}
+	return endpoints, port
 }
 
 // greenEndpoints resolves the green instances to probe: the fresh RDS view

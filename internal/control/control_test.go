@@ -1042,3 +1042,39 @@ func TestBlueGreenReaderFallsBackToGreenWriterWhenNoGreenReader(t *testing.T) {
 		t.Fatalf("reads must fall back to the green writer coordinate: %+v", verdict.Reader.Desired)
 	}
 }
+
+// P1-4: when SQL discovery failed, the RDS-reported readers are only
+// published after monitor confirmation, and a deleting RDS instance is
+// never a reader candidate.
+func TestReadersFromRDSRequireConfirmationAndSkipDeleting(t *testing.T) {
+	s := snapshotWith(func(s *observe.Snapshot) {
+		s.Resource = &v1alpha1.PgBouncerAurora{}
+		s.Resource.Spec.Discovery.Port = 5432
+		// SQL discovery failed: no discovery writer/readers/endpoints.
+		s.Discovery = observe.DiscoveryObservation{Ran: true, Err: "connect timeout"}
+		// RDS stands in with a writer, a healthy reader, and a deleting one.
+		s.RDS = observe.RDSObservation{
+			Outcome: observe.RDSOutcomeSuccess, Writer: "db-1",
+			Instances: map[string]observe.RDSInstance{
+				"db-1": {Status: "available", Endpoint: "db-1.rds", Port: 5432},
+				"db-2": {Status: "available", Endpoint: "db-2.rds", Port: 5432},
+				"db-9": {Status: "deleting", Endpoint: "db-9.rds", Port: 5432},
+			},
+		}
+		s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
+			"db-1": {Reachable: true},
+			"db-2": {Reachable: true, ReadOnly: true}, // confirmed reader
+		}}
+		// no published reader yet: bootstrap.
+	})
+	ev := DecideEvidence(s)
+	for _, r := range ev.Readers {
+		if r == "db-9" {
+			t.Fatalf("a deleting RDS instance must not be a reader candidate: %v", ev.Readers)
+		}
+	}
+	verdict := DecideReaders(s, ev, RoleTarget{Publish: true, Desired: contract.Desired{BackendHosts: []string{"db-1.rds"}}}, WriterVerdict{})
+	if len(verdict.Target.Desired.BackendHosts) != 1 || verdict.Target.Desired.BackendHosts[0] != "db-2.rds" {
+		t.Fatalf("bootstrap must publish only the monitor-confirmed reader: %v", verdict.Target.Desired.BackendHosts)
+	}
+}

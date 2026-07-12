@@ -11,6 +11,7 @@ package control
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
@@ -134,10 +135,14 @@ func agreedReaders(s observe.Snapshot, writer string) []string {
 	case s.Discovery.Ran && s.Discovery.Err == "":
 		candidates = s.Discovery.Readers
 	case s.RDS.Outcome == observe.RDSOutcomeSuccess:
-		for name := range s.RDS.Instances {
-			if name != writer {
-				candidates = append(candidates, name)
+		for name, instance := range s.RDS.Instances {
+			// A deleting/deleted instance is not a reader candidate (codex
+			// P1-4): the RDS list carries instances on their way out, and
+			// adding one to the backend routes reads at a dying server.
+			if name == writer || rdsInstanceLeaving(instance.Status) {
+				continue
 			}
+			candidates = append(candidates, name)
 		}
 	}
 	readers := make([]string, 0, len(candidates))
@@ -153,4 +158,10 @@ func agreedReaders(s observe.Snapshot, writer string) []string {
 // evidence may move desired state (plan section 7.1).
 func proceedable(evidence EvidenceVerdict) bool {
 	return evidence.Confidence == ConfidenceConfirmed || evidence.Confidence == ConfidenceProbable
+}
+
+// rdsInstanceLeaving reports an RDS instance status that means the
+// instance is going away — never a reader candidate.
+func rdsInstanceLeaving(status string) bool {
+	return strings.Contains(strings.ToLower(status), "delet")
 }

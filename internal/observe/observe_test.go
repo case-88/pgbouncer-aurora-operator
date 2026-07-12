@@ -458,3 +458,23 @@ func TestRDSObserveBlueGreenConclusivelyAbsent(t *testing.T) {
 		t.Fatalf("both sides empty must be conclusively absent: %+v", got.BlueGreen)
 	}
 }
+
+// P1-4: monitorEndpoints supplements the SQL discovery set with RDS
+// instance endpoints SQL did not report, so an SQL failure does not leave
+// the RDS-reported topology unprobed.
+func TestMonitorEndpointsSupplementsRDS(t *testing.T) {
+	s := &Snapshot{
+		Discovery: DiscoveryObservation{Endpoints: map[string]string{"db-1": "db-1.sql"}, Port: 5432},
+		RDS: RDSObservation{Outcome: RDSOutcomeSuccess, Instances: map[string]RDSInstance{
+			"db-1": {Endpoint: "db-1.rds", Port: 5432},
+			"db-2": {Endpoint: "db-2.rds", Port: 5432},
+		}},
+	}
+	endpoints, _ := monitorEndpoints(s)
+	if endpoints["db-1"] != "db-1.sql" {
+		t.Fatalf("SQL endpoint must win when present: %v", endpoints)
+	}
+	if endpoints["db-2"] != "db-2.rds" {
+		t.Fatalf("an RDS-only instance must be supplemented for probing: %v", endpoints)
+	}
+}
