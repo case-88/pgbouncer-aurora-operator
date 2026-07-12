@@ -59,8 +59,9 @@ func Decide(s observe.Snapshot) Decision {
 	// but never interpreted by this function.
 	d.Evidence = DecideEvidence(s)
 	d.Writer = DecideWriter(s, d.Evidence)
-	d.Reader = DecideReaders(s, d.Evidence, d.Writer)
-	d.Status = projectStatus(s, d)
+	readers := DecideReaders(s, d.Evidence, d.Writer)
+	d.Reader = readers.Target
+	d.Status = projectStatus(s, d, readers)
 	return d
 }
 
@@ -124,7 +125,7 @@ func mergeMaps(common, override map[string]string) map[string]string {
 
 // projectStatus composes the status projection from the snapshot and the
 // scenario verdicts. Copy-only downstream: apply stamps the generations.
-func projectStatus(s observe.Snapshot, d Decision) v1alpha1.PgBouncerAuroraStatus {
+func projectStatus(s observe.Snapshot, d Decision, readers ReaderVerdict) v1alpha1.PgBouncerAuroraStatus {
 	return v1alpha1.PgBouncerAuroraStatus{
 		ObservedGeneration: s.Resource.Generation,
 		Topology: v1alpha1.TopologyStatus{
@@ -132,6 +133,12 @@ func projectStatus(s observe.Snapshot, d Decision) v1alpha1.PgBouncerAuroraStatu
 			Writer:     d.Evidence.Writer,
 			Readers:    append([]string(nil), d.Evidence.Readers...),
 			Conflicts:  append([]string(nil), d.Evidence.Conflicts...),
+			Streaks:    readers.Streaks,
+		},
+		ReaderSet: v1alpha1.ReaderSetStatus{
+			Phase:   readers.Phase,
+			Added:   readers.Added,
+			Removed: readers.Removed,
 		},
 		Desired: v1alpha1.RolePairStatus{
 			Writer: v1alpha1.RoleDesiredStatus{Hosts: append([]string(nil), d.Writer.Desired.BackendHosts...)},

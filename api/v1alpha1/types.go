@@ -186,7 +186,11 @@ type TopologyStatus struct {
 // restart does not reset debounce progress — the one explicit exception
 // to "phase is never a decision input" (a counter is a durable fact).
 type StreaksStatus struct {
-	WriterChange  int32            `json:"writerChange,omitempty"`
+	WriterChange int32 `json:"writerChange,omitempty"`
+	// ReaderJoining counts consecutive passes a new reader was observed;
+	// ReaderMissing counts consecutive passes a current reader was gone
+	// or unreachable.
+	ReaderJoining map[string]int32 `json:"readerJoining,omitempty"`
 	ReaderMissing map[string]int32 `json:"readerMissing,omitempty"`
 }
 

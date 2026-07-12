@@ -249,3 +249,58 @@ func TestAcceptanceConflictKeepsLastKnownGood(t *testing.T) {
 		t.Fatalf("recovery must not republish an unchanged payload: %+v", writerAfter)
 	}
 }
+
+// Reader delete end to end with a restart mid-count (plan sections 7.4,
+// 8.6): a reader that goes missing is removed only after the remove
+// threshold of consecutive passes, and because the streak counters
+// persist in status, an operator restart in the middle continues the
+// count instead of starting over.
+func TestAcceptanceReaderDeleteSurvivesRestartMidCount(t *testing.T) {
+	world := steadyWorld()
+	h := newHarness(t, world)
+	h.reconcile("bootstrap")
+
+	reader, _ := h.publishedDesired("reader")
+	if len(reader.BackendHosts) != 2 || reader.DesiredGeneration != 1 {
+		t.Fatalf("bootstrap reader payload = %+v", reader)
+	}
+
+	// db-2 disappears from topology and stops answering direct checks.
+	world.discovery.Readers = []string{"db-0"}
+	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: false, Err: "timeout"}
+
+	h.reconcile("missing-1")
+	h.reconcile("missing-2")
+	reader, _ = h.publishedDesired("reader")
+	if len(reader.BackendHosts) != 2 {
+		t.Fatalf("two passes must not remove yet: %v", reader.BackendHosts)
+	}
+
+	// Operator restart: a brand-new reconciler with empty memory shares
+	// only the cluster state. The streaks in status carry the count.
+	restarted := &Reconciler{
+		Client: h.reconciler.Client,
+		Observer: observe.Observer{
+			Client: h.reconciler.Client,
+			SQL:    world,
+			Hosts:  world,
+			RDS:    world,
+			Now:    func() time.Time { return time.Unix(1752300300, 0) },
+		},
+	}
+	h.reconciler = restarted
+
+	h.reconcile("missing-3-after-restart")
+	reader, _ = h.publishedDesired("reader")
+	if len(reader.BackendHosts) != 1 || reader.BackendHosts[0] != "db-0.example" {
+		t.Fatalf("third consecutive miss must remove db-2: %v", reader.BackendHosts)
+	}
+	if reader.DesiredGeneration != 2 {
+		t.Fatalf("removal is exactly one republish: generation = %d", reader.DesiredGeneration)
+	}
+
+	status := h.status()
+	if status.ReaderSet.Phase != "Removed" || len(status.ReaderSet.Removed) != 1 {
+		t.Fatalf("status must project the removal: %+v", status.ReaderSet)
+	}
+}

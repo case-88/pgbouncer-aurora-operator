@@ -7,6 +7,8 @@ import (
 	"sort"
 	"testing"
 
+	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
@@ -127,5 +129,148 @@ func TestDecideEvidenceReadersExcludeWriterAndKeepUnreachable(t *testing.T) {
 	sort.Strings(got.Readers)
 	if !reflect.DeepEqual(got.Readers, []string{"db-0", "db-2"}) {
 		t.Fatalf("readers = %v", got.Readers)
+	}
+}
+
+func readerSnapshot(mutate func(*observe.Snapshot)) observe.Snapshot {
+	s := snapshotWith(nil)
+	s.Resource = &v1alpha1.PgBouncerAurora{}
+	s.Published = observe.PublishedObservation{
+		Reader: observe.RolePublished{
+			Exists: true,
+			Desired: contract.Desired{
+				ContractVersion:   1,
+				DesiredGeneration: 1,
+				Role:              contract.RoleReader,
+				BackendHosts:      []string{"db-0.abc.example", "db-2.abc.example"},
+				BackendPort:       5432,
+				ApplyMode:         contract.ApplyModeReload,
+			},
+		},
+	}
+	s.Discovery.Endpoints = map[string]string{
+		"db-0": "db-0.abc.example",
+		"db-1": "db-1.abc.example",
+		"db-2": "db-2.abc.example",
+		"db-3": "db-3.abc.example",
+	}
+	s.Discovery.Port = 5432
+	if mutate != nil {
+		mutate(&s)
+	}
+	return s
+}
+
+func decideReadersOn(s observe.Snapshot) ReaderVerdict {
+	evidence := DecideEvidence(s)
+	writer := DecideWriter(s, evidence)
+	return DecideReaders(s, evidence, writer)
+}
+
+func TestReadersNewReaderJoinsOnlyAfterThreshold(t *testing.T) {
+	s := readerSnapshot(func(s *observe.Snapshot) {
+		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
+		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	})
+
+	first := decideReadersOn(s)
+	if len(first.Added) != 0 {
+		t.Fatalf("first sighting must not add: %+v", first)
+	}
+	if first.Streaks.ReaderJoining["db-3"] != 1 {
+		t.Fatalf("joining streak = %+v", first.Streaks)
+	}
+
+	s.Resource.Status.Topology.Streaks = first.Streaks
+	second := decideReadersOn(s)
+	if len(second.Added) != 1 || second.Added[0] != "db-3" {
+		t.Fatalf("second consecutive sighting must add: %+v", second)
+	}
+	want := []string{"db-0.abc.example", "db-2.abc.example", "db-3.abc.example"}
+	if !reflect.DeepEqual(second.Target.Desired.BackendHosts, want) {
+		t.Fatalf("hosts = %v", second.Target.Desired.BackendHosts)
+	}
+}
+
+func TestReadersUnconfirmedCandidateNeverCounts(t *testing.T) {
+	s := readerSnapshot(func(s *observe.Snapshot) {
+		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
+		// db-3 shows in topology but the monitor cannot reach it.
+		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: false}
+	})
+	verdict := decideReadersOn(s)
+	if verdict.Streaks.ReaderJoining["db-3"] != 0 {
+		t.Fatalf("unconfirmed candidate must not count: %+v", verdict.Streaks)
+	}
+}
+
+func TestReadersMissingRemovedAfterThresholdAndResetOnReturn(t *testing.T) {
+	gone := func(s *observe.Snapshot) {
+		s.Discovery.Readers = []string{"db-0"}
+		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: false}
+	}
+
+	s := readerSnapshot(gone)
+	verdict := decideReadersOn(s)
+	for pass := 2; pass <= 2; pass++ {
+		s.Resource.Status.Topology.Streaks = verdict.Streaks
+		verdict = decideReadersOn(s)
+	}
+	if len(verdict.Removed) != 0 || verdict.Streaks.ReaderMissing["db-2"] != 2 {
+		t.Fatalf("two passes must not remove yet: %+v", verdict)
+	}
+
+	// The reader reappears: the counter resets.
+	s.Resource.Status.Topology.Streaks = verdict.Streaks
+	back := readerSnapshot(nil)
+	back.Resource.Status.Topology.Streaks = verdict.Streaks
+	returned := decideReadersOn(back)
+	if returned.Streaks.ReaderMissing["db-2"] != 0 {
+		t.Fatalf("reappearance must reset the counter: %+v", returned.Streaks)
+	}
+
+	// Gone again for three consecutive passes: removed.
+	s = readerSnapshot(gone)
+	verdict = decideReadersOn(s)
+	for pass := 2; pass <= 3; pass++ {
+		s.Resource.Status.Topology.Streaks = verdict.Streaks
+		verdict = decideReadersOn(s)
+	}
+	if len(verdict.Removed) != 1 || verdict.Removed[0] != "db-2" {
+		t.Fatalf("third pass must remove: %+v", verdict)
+	}
+	if !reflect.DeepEqual(verdict.Target.Desired.BackendHosts, []string{"db-0.abc.example"}) {
+		t.Fatalf("hosts = %v", verdict.Target.Desired.BackendHosts)
+	}
+}
+
+func TestReadersUnreachableListedReaderCountsEvenIfInTopology(t *testing.T) {
+	s := readerSnapshot(func(s *observe.Snapshot) {
+		// Still in the topology view, but the direct check fails:
+		// PgBouncer cannot skip it, so it must count toward removal.
+		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: false, Err: "timeout"}
+	})
+	verdict := decideReadersOn(s)
+	if verdict.Streaks.ReaderMissing["db-2"] != 1 {
+		t.Fatalf("unreachable listed reader must count: %+v", verdict.Streaks)
+	}
+}
+
+func TestReadersLastRemovalFallsBackToWriter(t *testing.T) {
+	s := readerSnapshot(func(s *observe.Snapshot) {
+		s.Published.Reader.Desired.BackendHosts = []string{"db-0.abc.example"}
+		s.Discovery.Readers = nil
+		s.Monitor.Hosts["db-0"] = observe.HostCheck{Reachable: false}
+	})
+	verdict := decideReadersOn(s)
+	for pass := 2; pass <= 3; pass++ {
+		s.Resource.Status.Topology.Streaks = verdict.Streaks
+		verdict = decideReadersOn(s)
+	}
+	if len(verdict.Removed) != 1 {
+		t.Fatalf("the last reader must still be removable: %+v", verdict)
+	}
+	if !reflect.DeepEqual(verdict.Target.Desired.BackendHosts, []string{"db-1.abc.example"}) {
+		t.Fatalf("empty list must fall back to the writer: %v", verdict.Target.Desired.BackendHosts)
 	}
 }
