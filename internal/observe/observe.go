@@ -4,11 +4,69 @@
 package observe
 
 import (
+	"context"
 	"time"
+
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 )
+
+// SQLDiscoverer, HostMonitor, and RDSObserver are the injected external
+// observation sources. Fakes satisfy them in tests; the real
+// implementations live in sql.go, monitor.go, and rds.go.
+type SQLDiscoverer interface {
+	Discover(ctx context.Context, cr *v1alpha1.PgBouncerAurora) DiscoveryObservation
+}
+
+// HostMonitor checks the given instance endpoints directly.
+type HostMonitor interface {
+	Check(ctx context.Context, cr *v1alpha1.PgBouncerAurora, endpoints map[string]string, port int32) MonitorObservation
+}
+
+// RDSObserver reads the RDS control-plane view.
+type RDSObserver interface {
+	Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) RDSObservation
+}
+
+// Observer is the one assembler of Snapshot. Every source it needs is a
+// field here — adding a Snapshot field means wiring its producer here in
+// the same batch (invariant 10 of the plan).
+type Observer struct {
+	Client client.Client
+	SQL    SQLDiscoverer
+	Hosts  HostMonitor
+	RDS    RDSObserver
+	Now    func() time.Time
+}
+
+// Observe collects every fact for one pass. Reads only; failures land in
+// the snapshot as facts (invariant 9), never abort the pass.
+func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Snapshot, error) {
+	s := Snapshot{Now: o.Now(), Resource: cr}
+	if o.SQL != nil {
+		s.Discovery = o.SQL.Discover(ctx, cr)
+	}
+	if o.Hosts != nil {
+		s.Monitor = o.Hosts.Check(ctx, cr, s.Discovery.Endpoints, s.Discovery.Port)
+	}
+	if o.RDS != nil {
+		s.RDS = o.RDS.Observe(ctx, cr)
+	}
+	if o.Client != nil {
+		var err error
+		s.Workloads, err = o.readWorkloads(ctx, cr)
+		if err != nil {
+			return s, err
+		}
+		s.Published, err = o.readPublished(ctx, cr)
+		if err != nil {
+			return s, err
+		}
+	}
+	return s, nil
+}
 
 // Snapshot is everything one pass observed. Facts only — no judgment.
 // Failures are facts too: a failed source arrives as its zero value plus
@@ -36,6 +94,11 @@ type DiscoveryObservation struct {
 	ServerIdentity string
 	Writer         string
 	Readers        []string
+	// Endpoints maps instance names to their connectable endpoints, and
+	// Port is the backend port — control builds desired hosts from these,
+	// never from bare instance names.
+	Endpoints map[string]string
+	Port      int32
 }
 
 // MonitorObservation is the per-host direct check result.

@@ -4,3 +4,248 @@
 // observations against the full observe -> control -> apply pipeline.
 // A bug fix lands here as a red test before the fix.
 package runtime
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
+)
+
+// fakeWorld scripts the three external observation sources. Tests rewrite
+// its fields between passes to replay a scenario.
+type fakeWorld struct {
+	discovery observe.DiscoveryObservation
+	monitor   observe.MonitorObservation
+	rds       observe.RDSObservation
+}
+
+func (w *fakeWorld) Discover(context.Context, *v1alpha1.PgBouncerAurora) observe.DiscoveryObservation {
+	return w.discovery
+}
+func (w *fakeWorld) Check(context.Context, *v1alpha1.PgBouncerAurora, map[string]string, int32) observe.MonitorObservation {
+	return w.monitor
+}
+func (w *fakeWorld) Observe(context.Context, *v1alpha1.PgBouncerAurora) observe.RDSObservation {
+	return w.rds
+}
+
+func acceptanceScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		t.Fatalf("core scheme: %v", err)
+	}
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("crd scheme: %v", err)
+	}
+	return scheme
+}
+
+func acceptanceCR() *v1alpha1.PgBouncerAurora {
+	return &v1alpha1.PgBouncerAurora{
+		ObjectMeta: metav1.ObjectMeta{Name: "sample", Namespace: "default"},
+		Spec: v1alpha1.PgBouncerAuroraSpec{
+			Discovery: v1alpha1.DiscoverySpec{ClusterName: "sample-cluster", Port: 5432},
+			Agent:     v1alpha1.AgentSpec{Image: "agent:test"},
+			PgBouncer: v1alpha1.PgBouncerSpec{
+				Image:  "pgbouncer:test",
+				Config: v1alpha1.PgBouncerConfigSpec{PgBouncer: map[string]string{"pool_mode": "transaction"}},
+				Reader: v1alpha1.RoleOverrideSpec{Config: v1alpha1.PgBouncerConfigSpec{
+					Database: map[string]string{"load_balance_hosts": "round-robin"},
+				}},
+			},
+		},
+	}
+}
+
+func steadyWorld() *fakeWorld {
+	return &fakeWorld{
+		discovery: observe.DiscoveryObservation{
+			Ran:     true,
+			Writer:  "db-1",
+			Readers: []string{"db-0", "db-2"},
+			Endpoints: map[string]string{
+				"db-0": "db-0.example",
+				"db-1": "db-1.example",
+				"db-2": "db-2.example",
+			},
+			Port: 5432,
+		},
+		monitor: observe.MonitorObservation{
+			Ran: true,
+			Hosts: map[string]observe.HostCheck{
+				"db-1": {Reachable: true},
+				"db-0": {Reachable: true, ReadOnly: true},
+				"db-2": {Reachable: true, ReadOnly: true},
+			},
+		},
+		rds: observe.RDSObservation{Outcome: observe.RDSOutcomeSuccess, Writer: "db-1"},
+	}
+}
+
+type harness struct {
+	t          *testing.T
+	world      *fakeWorld
+	reconciler *Reconciler
+	request    ctrl.Request
+}
+
+func newHarness(t *testing.T, world *fakeWorld) *harness {
+	t.Helper()
+	scheme := acceptanceScheme(t)
+	cr := acceptanceCR()
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(cr).
+		Build()
+	return &harness{
+		t:     t,
+		world: world,
+		reconciler: &Reconciler{
+			Client: c,
+			Observer: observe.Observer{
+				Client: c,
+				SQL:    world,
+				Hosts:  world,
+				RDS:    world,
+				Now:    func() time.Time { return time.Unix(1752300000, 0) },
+			},
+		},
+		request: ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "sample"}},
+	}
+}
+
+func (h *harness) reconcile(step string) {
+	h.t.Helper()
+	if _, err := h.reconciler.Reconcile(context.Background(), h.request); err != nil {
+		h.t.Fatalf("%s reconcile failed: %v", step, err)
+	}
+}
+
+func (h *harness) publishedDesired(role string) (contract.Desired, bool) {
+	h.t.Helper()
+	cm := &corev1.ConfigMap{}
+	err := h.reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sample-" + role}, cm)
+	if err != nil {
+		return contract.Desired{}, false
+	}
+	desired, perr := contract.ParseDesired([]byte(cm.Data[contract.DesiredKey]))
+	if perr != nil {
+		h.t.Fatalf("published %s payload unparsable: %v", role, perr)
+	}
+	return desired, true
+}
+
+func (h *harness) status() v1alpha1.PgBouncerAuroraStatus {
+	h.t.Helper()
+	cr := &v1alpha1.PgBouncerAurora{}
+	if err := h.reconciler.Get(context.Background(), h.request.NamespacedName, cr); err != nil {
+		h.t.Fatalf("read cr: %v", err)
+	}
+	return cr.Status
+}
+
+// The steady state end to end (plan section 12, Phase 1): confirmed
+// topology creates the two fixed workloads and publishes both role
+// payloads; a second identical pass changes nothing.
+func TestAcceptanceSteadyStatePublishesBothRoles(t *testing.T) {
+	h := newHarness(t, steadyWorld())
+	h.reconcile("steady")
+
+	for _, role := range []string{"writer", "reader"} {
+		deployment := &appsv1.Deployment{}
+		if err := h.reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sample-" + role}, deployment); err != nil {
+			t.Fatalf("%s deployment missing: %v", role, err)
+		}
+		service := &corev1.Service{}
+		if err := h.reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sample-" + role}, service); err != nil {
+			t.Fatalf("%s service missing: %v", role, err)
+		}
+	}
+
+	writer, ok := h.publishedDesired("writer")
+	if !ok {
+		t.Fatalf("writer payload not published")
+	}
+	if len(writer.BackendHosts) != 1 || writer.BackendHosts[0] != "db-1.example" {
+		t.Fatalf("writer hosts = %v", writer.BackendHosts)
+	}
+	if writer.ApplyMode != contract.ApplyModeReload || writer.DesiredGeneration != 1 {
+		t.Fatalf("writer payload = %+v", writer)
+	}
+	if writer.Settings["pool_mode"] != "transaction" {
+		t.Fatalf("writer settings lost the common config: %+v", writer.Settings)
+	}
+
+	reader, ok := h.publishedDesired("reader")
+	if !ok {
+		t.Fatalf("reader payload not published")
+	}
+	if len(reader.BackendHosts) != 2 || reader.BackendHosts[0] != "db-0.example" || reader.BackendHosts[1] != "db-2.example" {
+		t.Fatalf("reader hosts = %v", reader.BackendHosts)
+	}
+	if reader.Database["load_balance_hosts"] != "round-robin" {
+		t.Fatalf("reader database options = %+v", reader.Database)
+	}
+
+	status := h.status()
+	if status.Topology.Confidence != "Confirmed" || status.Topology.Writer != "db-1" {
+		t.Fatalf("status topology = %+v", status.Topology)
+	}
+	if status.Desired.Writer.Generation != 1 || status.Desired.Reader.Generation != 1 {
+		t.Fatalf("status generations = %+v", status.Desired)
+	}
+
+	// A second identical pass is a no-op: same generations, no republish.
+	h.reconcile("steady-again")
+	writerAgain, _ := h.publishedDesired("writer")
+	readerAgain, _ := h.publishedDesired("reader")
+	if writerAgain.DesiredGeneration != 1 || readerAgain.DesiredGeneration != 1 {
+		t.Fatalf("identical pass must not bump generations: writer=%d reader=%d",
+			writerAgain.DesiredGeneration, readerAgain.DesiredGeneration)
+	}
+}
+
+// Conflicting evidence keeps the last known good: nothing publishes, the
+// workloads still converge, and status names the conflict.
+func TestAcceptanceConflictKeepsLastKnownGood(t *testing.T) {
+	world := steadyWorld()
+	h := newHarness(t, world)
+	h.reconcile("steady")
+
+	// The topology sources split: SQL claims db-1, RDS claims db-2.
+	world.rds.Writer = "db-2"
+	h.reconcile("conflict")
+
+	writer, _ := h.publishedDesired("writer")
+	if writer.BackendHosts[0] != "db-1.example" || writer.DesiredGeneration != 1 {
+		t.Fatalf("conflict must keep the last known good writer: %+v", writer)
+	}
+	status := h.status()
+	if status.Topology.Confidence != "Conflict" || len(status.Topology.Conflicts) == 0 {
+		t.Fatalf("status must name the conflict: %+v", status.Topology)
+	}
+
+	// The conflict clears: publishing resumes without a generation bump
+	// (the payload never changed).
+	world.rds.Writer = "db-1"
+	h.reconcile("recovered")
+	writerAfter, _ := h.publishedDesired("writer")
+	if writerAfter.DesiredGeneration != 1 {
+		t.Fatalf("recovery must not republish an unchanged payload: %+v", writerAfter)
+	}
+}
