@@ -1,17 +1,267 @@
 // CRD types: PgBouncerAurora spec and status. Status is a projection —
-// every phase written here must be recomputable from durable facts.
+// every phase written here must be recomputable from durable facts
+// (plan sections 4.2 and 4.4 own the field meanings).
 package v1alpha1
 
-// PgBouncerAuroraSpec is the desired state: discovery targets, the two
-// PgBouncer roles (writer/reader), agent policy, and topology thresholds.
-type PgBouncerAuroraSpec struct {
-	// TODO: secrets, discovery, rds, monitor, agent, pgbouncer, services,
-	// topologyPolicy — see the planning document, section 4.
+import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/scheme"
+)
+
+// GroupVersion identifies the CRD group. Same Kind and group as the old
+// operator on purpose: the old schema is deleted at cutover, never run
+// side by side.
+var GroupVersion = schema.GroupVersion{Group: "pgbouncer-aurora.io", Version: "v1alpha1"}
+
+var (
+	// SchemeBuilder registers the CRD types with a scheme.
+	SchemeBuilder = &scheme.Builder{GroupVersion: GroupVersion}
+	// AddToScheme adds the types in this group-version to the given scheme.
+	AddToScheme = SchemeBuilder.AddToScheme
+)
+
+func init() {
+	SchemeBuilder.Register(&PgBouncerAurora{}, &PgBouncerAuroraList{})
 }
 
-// PgBouncerAuroraStatus is the observation-only projection: topology
-// confidence, desired/applied per role, and transition states.
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+
+// PgBouncerAurora manages exactly two PgBouncer data planes (writer and
+// reader) in front of one Aurora PostgreSQL cluster. Topology changes move
+// PgBouncer backend hosts, never Kubernetes routing.
+type PgBouncerAurora struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+
+	Spec   PgBouncerAuroraSpec   `json:"spec,omitempty"`
+	Status PgBouncerAuroraStatus `json:"status,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+
+// PgBouncerAuroraList is the list type for PgBouncerAurora.
+type PgBouncerAuroraList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+	Items           []PgBouncerAurora `json:"items"`
+}
+
+// PgBouncerAuroraSpec is the desired state (plan section 4.2).
+type PgBouncerAuroraSpec struct {
+	Secrets        SecretsSpec        `json:"secrets"`
+	Discovery      DiscoverySpec      `json:"discovery"`
+	RDS            RDSSpec            `json:"rds,omitempty"`
+	Monitor        MonitorSpec        `json:"monitor,omitempty"`
+	Agent          AgentSpec          `json:"agent"`
+	PgBouncer      PgBouncerSpec      `json:"pgbouncer"`
+	Services       ServicesSpec       `json:"services,omitempty"`
+	TopologyPolicy TopologyPolicySpec `json:"topologyPolicy,omitempty"`
+}
+
+// SecretsSpec names the two input Secrets.
+type SecretsSpec struct {
+	// Manager carries the machine accounts (discovery/monitor DB login and
+	// the PgBouncer admin/stats accounts).
+	Manager string `json:"manager"`
+	// User carries the PgBouncer userlist.
+	User string `json:"user"`
+}
+
+// DiscoverySpec configures SQL discovery against the Aurora cluster.
+type DiscoverySpec struct {
+	ClusterName    string          `json:"clusterName"`
+	WriterEndpoint string          `json:"writerEndpoint"`
+	ReaderEndpoint string          `json:"readerEndpoint,omitempty"`
+	Port           int32           `json:"port,omitempty"`
+	Database       string          `json:"database,omitempty"`
+	SSLMode        string          `json:"sslMode,omitempty"`
+	Interval       metav1.Duration `json:"interval,omitempty"`
+	Timeout        metav1.Duration `json:"timeout,omitempty"`
+}
+
+// RDSSpec configures the RDS API observation (periodic loop + ticketed
+// synchronous calls; plan section 5.1).
+type RDSSpec struct {
+	Enabled     bool            `json:"enabled,omitempty"`
+	Region      string          `json:"region,omitempty"`
+	Timeout     metav1.Duration `json:"timeout,omitempty"`
+	MinInterval metav1.Duration `json:"minInterval,omitempty"`
+}
+
+// MonitorSpec configures the direct backend checks.
+type MonitorSpec struct {
+	Interval          metav1.Duration `json:"interval,omitempty"`
+	Timeout           metav1.Duration `json:"timeout,omitempty"`
+	FailureThreshold  int32           `json:"failureThreshold,omitempty"`
+	RecoveryThreshold int32           `json:"recoveryThreshold,omitempty"`
+}
+
+// AgentSpec configures the config-agent and its upgrade policy.
+type AgentSpec struct {
+	Image             string          `json:"image,omitempty"`
+	UpgradePolicy     string          `json:"upgradePolicy,omitempty"`
+	UpgradeWindow     string          `json:"upgradeWindow,omitempty"`
+	Drain             metav1.Duration `json:"drain,omitempty"`
+	PausePhaseTimeout metav1.Duration `json:"pausePhaseTimeout,omitempty"`
+	PodReclaimTimeout metav1.Duration `json:"podReclaimTimeout,omitempty"`
+}
+
+// PgBouncerSpec is the common PgBouncer workload config with per-role
+// overrides (merge order: common -> writer/reader; plan section 4.3).
+type PgBouncerSpec struct {
+	Image                         string              `json:"image"`
+	Replicas                      *int32              `json:"replicas,omitempty"`
+	TerminationGracePeriodSeconds *int64              `json:"terminationGracePeriodSeconds,omitempty"`
+	ServiceAccountName            string              `json:"serviceAccountName,omitempty"`
+	Config                        PgBouncerConfigSpec `json:"config,omitempty"`
+	Writer                        RoleOverrideSpec    `json:"writer,omitempty"`
+	Reader                        RoleOverrideSpec    `json:"reader,omitempty"`
+}
+
+// PgBouncerConfigSpec is the structured pgbouncer configuration.
+type PgBouncerConfigSpec struct {
+	// PgBouncer is the [pgbouncer] section.
+	PgBouncer map[string]string `json:"pgbouncer,omitempty"`
+	// Database is the option set for the wildcard [databases] entry.
+	Database map[string]string `json:"database,omitempty"`
+}
+
+// RoleOverrideSpec overrides the common workload/config for one role.
+type RoleOverrideSpec struct {
+	Replicas *int32              `json:"replicas,omitempty"`
+	Config   PgBouncerConfigSpec `json:"config,omitempty"`
+}
+
+// ServicesSpec configures the two fixed Services.
+type ServicesSpec struct {
+	Writer ServiceSpec `json:"writer,omitempty"`
+	Reader ServiceSpec `json:"reader,omitempty"`
+}
+
+// ServiceSpec is one fixed Service's shape.
+type ServiceSpec struct {
+	Type string `json:"type,omitempty"`
+}
+
+// TopologyPolicySpec holds the debounce thresholds and fallback switch.
+type TopologyPolicySpec struct {
+	WriterChangeThreshold  int32 `json:"writerChangeThreshold,omitempty"`
+	ReaderAddThreshold     int32 `json:"readerAddThreshold,omitempty"`
+	ReaderRemoveThreshold  int32 `json:"readerRemoveThreshold,omitempty"`
+	ReaderFallbackToWriter *bool `json:"readerFallbackToWriter,omitempty"`
+}
+
+// PgBouncerAuroraStatus is the observation-only projection (plan section
+// 4.4). Restart rule: wiping every phase here must not change the next
+// decision — the streaks counters are the one durable exception.
 type PgBouncerAuroraStatus struct {
-	// TODO: topology, desired, applied, transition, failover, blueGreen,
-	// readerSet, fallback, conditions — see the planning document, section 4.
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	Topology       TopologyStatus     `json:"topology,omitempty"`
+	Desired        RolePairStatus     `json:"desired,omitempty"`
+	Applied        AppliedPairStatus  `json:"applied,omitempty"`
+	Transition     TransitionStatus   `json:"transition,omitempty"`
+	Failover       FailoverStatus     `json:"failover,omitempty"`
+	BlueGreen      BlueGreenStatus    `json:"blueGreen,omitempty"`
+	ReaderSet      ReaderSetStatus    `json:"readerSet,omitempty"`
+	Fallback       FallbackStatus     `json:"fallback,omitempty"`
+	RDSObservation RDSOutcomeStatus   `json:"rdsObservation,omitempty"`
+	AgentUpgrade   AgentUpgradeStatus `json:"agentUpgrade,omitempty"`
+
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// TopologyStatus is the arbitrated topology view.
+type TopologyStatus struct {
+	Confidence string        `json:"confidence,omitempty"`
+	Writer     string        `json:"writer,omitempty"`
+	Readers    []string      `json:"readers,omitempty"`
+	Conflicts  []string      `json:"conflicts,omitempty"`
+	Streaks    StreaksStatus `json:"streaks,omitempty"`
+}
+
+// StreaksStatus holds the threshold counters. They persist here so a
+// restart does not reset debounce progress — the one explicit exception
+// to "phase is never a decision input" (a counter is a durable fact).
+type StreaksStatus struct {
+	WriterChange  int32            `json:"writerChange,omitempty"`
+	ReaderMissing map[string]int32 `json:"readerMissing,omitempty"`
+}
+
+// RolePairStatus is the published desired state per role.
+type RolePairStatus struct {
+	Writer RoleDesiredStatus `json:"writer,omitempty"`
+	Reader RoleDesiredStatus `json:"reader,omitempty"`
+}
+
+// RoleDesiredStatus mirrors one role's published generation and hosts.
+type RoleDesiredStatus struct {
+	Generation int64    `json:"generation,omitempty"`
+	Hosts      []string `json:"hosts,omitempty"`
+}
+
+// AppliedPairStatus is the ack/readiness convergence per role.
+type AppliedPairStatus struct {
+	Writer RoleAppliedStatus `json:"writer,omitempty"`
+	Reader RoleAppliedStatus `json:"reader,omitempty"`
+}
+
+// RoleAppliedStatus counts one role's pods against the desired state.
+type RoleAppliedStatus struct {
+	ReadyPods        int32 `json:"readyPods,omitempty"`
+	AcknowledgedPods int32 `json:"acknowledgedPods,omitempty"`
+}
+
+// TransitionStatus is the one-line headline of the current scenario.
+type TransitionStatus struct {
+	Scenario string       `json:"scenario,omitempty"`
+	Phase    string       `json:"phase,omitempty"`
+	Since    *metav1.Time `json:"since,omitempty"`
+	Reason   string       `json:"reason,omitempty"`
+}
+
+// FailoverStatus projects the failover scenario.
+type FailoverStatus struct {
+	Phase     string `json:"phase,omitempty"`
+	OldWriter string `json:"oldWriter,omitempty"`
+	NewWriter string `json:"newWriter,omitempty"`
+}
+
+// BlueGreenStatus projects the blue/green scenario.
+type BlueGreenStatus struct {
+	Phase               string `json:"phase,omitempty"`
+	Source              string `json:"source,omitempty"`
+	PhysicalTarget      string `json:"physicalTarget,omitempty"`
+	CommittedCoordinate string `json:"committedCoordinate,omitempty"`
+}
+
+// ReaderSetStatus projects reader add/delete progress.
+type ReaderSetStatus struct {
+	Phase   string   `json:"phase,omitempty"`
+	Added   []string `json:"added,omitempty"`
+	Removed []string `json:"removed,omitempty"`
+}
+
+// FallbackStatus projects the reader-to-writer fallback.
+type FallbackStatus struct {
+	Phase        string `json:"phase,omitempty"`
+	TargetWriter string `json:"targetWriter,omitempty"`
+}
+
+// RDSOutcomeStatus records the last RDS observation outcome
+// (Success/Busy/Skipped/Timeout/Failed) with its timing.
+type RDSOutcomeStatus struct {
+	Outcome    string          `json:"outcome,omitempty"`
+	ObservedAt *metav1.Time    `json:"observedAt,omitempty"`
+	Duration   metav1.Duration `json:"duration,omitempty"`
+}
+
+// AgentUpgradeStatus projects the upgrade scenario.
+type AgentUpgradeStatus struct {
+	Policy        string `json:"policy,omitempty"`
+	Phase         string `json:"phase,omitempty"`
+	Current       string `json:"current,omitempty"`
+	BlockedReason string `json:"blockedReason,omitempty"`
 }
