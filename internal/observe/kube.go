@@ -37,6 +37,7 @@ func (o Observer) readWorkloads(ctx context.Context, cr *v1alpha1.PgBouncerAuror
 	for _, pod := range pods.Items {
 		fact := PodFact{
 			Name:      pod.Name,
+			UID:       string(pod.UID),
 			Ready:     podReady(&pod),
 			Deleting:  pod.DeletionTimestamp != nil,
 			CreatedAt: pod.CreationTimestamp.Time,

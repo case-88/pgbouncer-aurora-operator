@@ -15,9 +15,11 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 )
 
 // publishedAt reads the reader ConfigMap's generation-published-at annotation.
@@ -407,5 +409,49 @@ func TestPublishBackfillsGenerationAnnotation(t *testing.T) {
 	}
 	if report.Generation != 6 {
 		t.Fatalf("corrupt recovery must advance past the backfilled annotation (5 -> 6), got %d", report.Generation)
+	}
+}
+
+// ReclaimPods must guard each delete with a UID precondition so the real API
+// server refuses to delete a same-name Pod that was already replaced (codex
+// re-review P0-2). The fake client does not enforce preconditions, so this
+// asserts our code passes the right option; the enforcement is the API's.
+func TestReclaimPodsUIDPrecondition(t *testing.T) {
+	cr := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sample"}}
+	var captured *types.UID
+	deletes := 0
+	base := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		Delete: func(_ context.Context, _ client.WithWatch, _ client.Object, opts ...client.DeleteOption) error {
+			deletes++
+			do := &client.DeleteOptions{}
+			do.ApplyOptions(opts)
+			captured = nil
+			if do.Preconditions != nil {
+				captured = do.Preconditions.UID
+			}
+			return nil // assert the option only; do not actually delete
+		},
+	})
+
+	// A target with a UID must delete with a matching UID precondition.
+	if err := ReclaimPods(context.Background(), c, cr,
+		[]control.ReclaimTarget{{Name: "sample-writer-0", UID: "live-uid"}}); err != nil {
+		t.Fatalf("reclaim: %v", err)
+	}
+	if deletes != 1 {
+		t.Fatalf("expected exactly one delete, got %d", deletes)
+	}
+	if captured == nil || *captured != types.UID("live-uid") {
+		t.Fatalf("delete must carry a UID precondition matching the target, got %v", captured)
+	}
+
+	// A target without a UID sets no precondition (nothing to guard against).
+	if err := ReclaimPods(context.Background(), c, cr,
+		[]control.ReclaimTarget{{Name: "no-uid"}}); err != nil {
+		t.Fatalf("reclaim no-uid: %v", err)
+	}
+	if captured != nil {
+		t.Fatalf("a target without a UID must not set a precondition, got %v", captured)
 	}
 }

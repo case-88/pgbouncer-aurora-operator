@@ -1280,7 +1280,7 @@ func TestDecideReclaimTargetsOnlyStuckPods(t *testing.T) {
 		Now:      now,
 		Resource: &v1alpha1.PgBouncerAurora{},
 		Published: observe.PublishedObservation{
-			Writer: observe.RolePublished{Exists: true, Desired: contract.Desired{DesiredGeneration: 5}},
+			Writer: observe.RolePublished{Exists: true, PublishedAt: old, Desired: contract.Desired{DesiredGeneration: 5}},
 		},
 		Workloads: observe.WorkloadObservation{Writer: observe.RoleWorkload{Pods: []observe.PodFact{
 			{Name: "stuck-old", CreatedAt: old, HasAck: true, Ack: contract.Ack{AppliedGeneration: 4}},                                // old gen -> reclaim
@@ -1292,14 +1292,14 @@ func TestDecideReclaimTargetsOnlyStuckPods(t *testing.T) {
 			{Name: "deleting", CreatedAt: old, Deleting: true},                                                                        // already going -> keep
 		}}},
 	}
-	got := decideReclaim(s)
+	got, _ := decideReclaim(s)
 	want := map[string]bool{"stuck-old": true, "no-ack-old": true, "error-old": true}
 	if len(got) != len(want) {
 		t.Fatalf("reclaim set = %v, want %v", got, want)
 	}
-	for _, name := range got {
-		if !want[name] {
-			t.Fatalf("reclaimed a Pod that should be kept: %s (all: %v)", name, got)
+	for _, target := range got {
+		if !want[target.Name] {
+			t.Fatalf("reclaimed a Pod that should be kept: %s (all: %v)", target.Name, got)
 		}
 	}
 }
@@ -1327,11 +1327,96 @@ func TestDecideReclaimGivesGraceFromPublishTime(t *testing.T) {
 	}
 
 	// Generation 6 published just now: the old Pod gets its grace — not reclaimed.
-	if got := decideReclaim(base(now)); len(got) != 0 {
+	if got, _ := decideReclaim(base(now)); len(got) != 0 {
 		t.Fatalf("a just-published generation must grace the lagging Pod: %v", got)
 	}
 	// Published more than T2 ago and still lagging: reclaimed.
-	if got := decideReclaim(base(now.Add(-time.Minute))); len(got) != 1 || got[0] != "old-lagging" {
+	if got, _ := decideReclaim(base(now.Add(-time.Minute))); len(got) != 1 || got[0].Name != "old-lagging" {
 		t.Fatalf("past T2 from publish a lagging Pod must be reclaimed: %v", got)
+	}
+}
+
+// Fail-closed (codex re-review P0-2): a role with no known publish time is not
+// reclaimed at all — the destructive T2 clock cannot be trusted without it,
+// even for a Pod whose age is well past T2.
+func TestDecideReclaimFailClosedWithoutPublishTime(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	old := metav1.NewTime(now.Add(-time.Hour)).Time
+	s := observe.Snapshot{
+		Now:      now,
+		Resource: &v1alpha1.PgBouncerAurora{},
+		Published: observe.PublishedObservation{
+			// Exists but PublishedAt is the zero time (annotation missing/unparsable).
+			Writer: observe.RolePublished{Exists: true, Desired: contract.Desired{DesiredGeneration: 5}},
+		},
+		Workloads: observe.WorkloadObservation{Writer: observe.RoleWorkload{Pods: []observe.PodFact{
+			{Name: "ancient-stuck", CreatedAt: old, HasAck: false},
+		}}},
+	}
+	if got, _ := decideReclaim(s); len(got) != 0 {
+		t.Fatalf("without a publish time nothing must be reclaimed (fail-closed): %v", got)
+	}
+}
+
+// Availability (codex re-review P0-2): when every Pod in a role is stuck past
+// T2, the last Ready Pod is kept so a common failure never drops the role to
+// zero Ready. A not-Ready stuck Pod is still reclaimed.
+func TestDecideReclaimKeepsLastReadyPod(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	old := metav1.NewTime(now.Add(-time.Hour)).Time
+	s := observe.Snapshot{
+		Now:      now,
+		Resource: &v1alpha1.PgBouncerAurora{},
+		Published: observe.PublishedObservation{
+			Writer: observe.RolePublished{Exists: true, PublishedAt: old, Desired: contract.Desired{DesiredGeneration: 9}},
+		},
+		Workloads: observe.WorkloadObservation{Writer: observe.RoleWorkload{Pods: []observe.PodFact{
+			// Two Ready-but-stuck Pods (serving old config, never acked gen 9)
+			// and one not-Ready stuck Pod.
+			{Name: "ready-a", UID: "ua", Ready: true, CreatedAt: old, HasAck: true, Ack: contract.Ack{AppliedGeneration: 8, State: contract.AckStateReady}},
+			{Name: "ready-b", UID: "ub", Ready: true, CreatedAt: old, HasAck: true, Ack: contract.Ack{AppliedGeneration: 8, State: contract.AckStateReady}},
+			{Name: "down-c", UID: "uc", Ready: false, CreatedAt: old, HasAck: false},
+		}}},
+	}
+	got, _ := decideReclaim(s)
+	names := map[string]bool{}
+	for _, target := range got {
+		names[target.Name] = true
+		if target.UID == "" {
+			t.Fatalf("reclaim target must carry a UID: %+v", target)
+		}
+	}
+	// One Ready Pod is kept; the other Ready Pod and the down Pod are reclaimed.
+	if len(got) != 2 || !names["down-c"] {
+		t.Fatalf("expected the down Pod and exactly one Ready Pod reclaimed, keeping one Ready: %v", got)
+	}
+	if names["ready-a"] == names["ready-b"] {
+		t.Fatalf("exactly one of the two Ready Pods must be kept: %v", got)
+	}
+}
+
+// Deadline requeue (codex re-review P0-2): an unconverged Pod that has not yet
+// crossed T2 makes control requeue right after its deadline, even when the
+// discovery interval is much longer.
+func TestDecideReclaimRequeuesBeforeDeadline(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	// Published 20s ago; T2 default is 30s, so ~10s of grace remains.
+	publishedAt := now.Add(-20 * time.Second)
+	s := observe.Snapshot{
+		Now:      now,
+		Resource: &v1alpha1.PgBouncerAurora{},
+		Published: observe.PublishedObservation{
+			Writer: observe.RolePublished{Exists: true, PublishedAt: publishedAt, Desired: contract.Desired{DesiredGeneration: 3}},
+		},
+		Workloads: observe.WorkloadObservation{Writer: observe.RoleWorkload{Pods: []observe.PodFact{
+			{Name: "lagging", CreatedAt: publishedAt, HasAck: false},
+		}}},
+	}
+	got, requeue := decideReclaim(s)
+	if len(got) != 0 {
+		t.Fatalf("Pod still within T2 must not be reclaimed yet: %v", got)
+	}
+	if requeue <= 0 || requeue > 10*time.Second {
+		t.Fatalf("requeue must fire around the ~10s remaining until T2, got %v", requeue)
 	}
 }

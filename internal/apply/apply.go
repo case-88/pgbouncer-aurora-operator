@@ -20,6 +20,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
@@ -67,13 +68,22 @@ func Apply(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, d
 	return WriteStatus(ctx, c, cr, decision.Status, writerReport, readerReport)
 }
 
-// ReclaimPods deletes the named Pods (T2 reclaim). An already-gone Pod is
-// not an error; the reconcile continues.
-func ReclaimPods(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, names []string) error {
-	for _, name := range names {
-		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: cr.Namespace, Name: name}}
-		if err := c.Delete(ctx, pod); err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("reclaim pod %s: %w", name, err)
+// ReclaimPods deletes the target Pods (T2 reclaim), each guarded by a UID
+// precondition so a Pod already replaced by a same-name Pod is never
+// mistakenly deleted (codex re-review P0-2). An already-gone Pod (NotFound)
+// or a UID that no longer matches (Conflict) is the safe outcome, not an
+// error; the reconcile continues.
+func ReclaimPods(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, targets []control.ReclaimTarget) error {
+	for _, target := range targets {
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: cr.Namespace, Name: target.Name}}
+		var opts []client.DeleteOption
+		if target.UID != "" {
+			uid := types.UID(target.UID)
+			opts = append(opts, client.Preconditions{UID: &uid})
+		}
+		if err := c.Delete(ctx, pod, opts...); err != nil &&
+			!apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+			return fmt.Errorf("reclaim pod %s: %w", target.Name, err)
 		}
 	}
 	return nil

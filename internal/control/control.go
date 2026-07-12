@@ -78,9 +78,10 @@ type Decision struct {
 	// Status is the full projection to copy onto the CR. apply stamps the
 	// published generations on top (they are apply's bookkeeping facts).
 	Status v1alpha1.PgBouncerAuroraStatus
-	// ReclaimPods names the Pods to delete this pass — agents that have not
+	// ReclaimPods lists the Pods to delete this pass — agents that have not
 	// converged on the published generation within the reclaim timeout (T2).
-	ReclaimPods []string
+	// Each carries a UID so apply can delete safely (codex re-review P0-2).
+	ReclaimPods []ReclaimTarget
 	// Now is the reconcile clock reading (the snapshot's time). apply stamps
 	// it on a newly published generation so the operator's T2 reclaim can
 	// measure from publish time, not Pod age (codex re-review P0).
@@ -132,7 +133,8 @@ func Decide(s observe.Snapshot) Decision {
 	// reclaimed (plan Phase 6-2). Computed from the same observed facts, then
 	// suppressed below when the Kubernetes read is incomplete — an unread Pod
 	// list must not be mistaken for a stuck agent.
-	d.ReclaimPods = decideReclaim(s)
+	reclaim, reclaimTick := decideReclaim(s)
+	d.ReclaimPods = reclaim
 	// Kubernetes facts incomplete (a Pod/Deployment/ConfigMap read failed):
 	// publish nothing this pass (codex P2-2). Without the published payload
 	// the generation bookkeeping could regress, and without the Pod acks the
@@ -145,11 +147,12 @@ func Decide(s observe.Snapshot) Decision {
 		d.Writer.Publish = false
 		d.Reader.Publish = false
 		d.ReclaimPods = nil
+		reclaimTick = 0
 	}
 	d.Status = projectStatus(s, d, writer, readers, blueGreen)
 	// Pace is a control output too: the fastest scenario tick wins over
 	// the steady cadence.
-	d.RequeueAfter = fastestTick(d.RequeueAfter, writer.Tick, blueGreen.Tick)
+	d.RequeueAfter = fastestTick(d.RequeueAfter, writer.Tick, blueGreen.Tick, reclaimTick)
 	return d
 }
 
@@ -349,43 +352,90 @@ const defaultPodReclaim = 30 * time.Second
 // converge on a freshly published generation; the creation-time gate still
 // gives a just-replaced Pod its boot grace. A missing publish timestamp (a
 // ConfigMap predating the annotation) falls back to Pod age alone.
-func decideReclaim(s observe.Snapshot) []string {
+// ReclaimTarget identifies a Pod to delete for T2 reclaim. The UID makes the
+// delete safe against a same-name replacement: apply deletes only if the UID
+// still matches, so a Pod already replaced is never mistakenly torn down
+// (codex re-review P0-2).
+type ReclaimTarget struct {
+	Name string
+	UID  string
+	Role string
+}
+
+// decideReclaim returns the Pods to delete this pass and the soonest time
+// until an unconverged Pod crosses T2 (0 = none pending), so control can
+// requeue right after the deadline even when the discovery interval is longer.
+//
+// T2 reclaim is a destructive action, so it is deliberately conservative:
+//   - fail-closed: a role with no known publish time is skipped entirely — the
+//     T2 clock cannot be trusted, so nothing is reclaimed.
+//   - availability: at least one Ready Pod is kept serving per role, so a
+//     common failure (every agent stuck) never tears the whole role down.
+func decideReclaim(s observe.Snapshot) ([]ReclaimTarget, time.Duration) {
 	t2 := s.Resource.Spec.Agent.PodReclaimTimeout.Duration
 	if t2 <= 0 {
 		t2 = defaultPodReclaim
 	}
-	var reclaim []string
+	var reclaim []ReclaimTarget
+	var nextDeadline time.Duration
 	roles := []struct {
+		name      string
 		published observe.RolePublished
 		workload  observe.RoleWorkload
 	}{
-		{s.Published.Writer, s.Workloads.Writer},
-		{s.Published.Reader, s.Workloads.Reader},
+		{contract.RoleWriter, s.Published.Writer, s.Workloads.Writer},
+		{contract.RoleReader, s.Published.Reader, s.Workloads.Reader},
 	}
 	for _, role := range roles {
 		if !role.published.Exists {
 			continue
 		}
+		// Fail-closed: without a publish time the destructive T2 gate cannot be
+		// trusted, so nothing in this role is reclaimed (codex P0-2).
+		if role.published.PublishedAt.IsZero() {
+			continue
+		}
 		generation := role.published.Desired.DesiredGeneration
+		// Count the Ready, non-deleting Pods so removing a stuck one never
+		// drops the role to zero Ready (codex P0-2 availability rule).
+		readyRemaining := 0
+		for _, pod := range role.workload.Pods {
+			if pod.Ready && !pod.Deleting {
+				readyRemaining++
+			}
+		}
 		for _, pod := range role.workload.Pods {
 			if pod.Deleting {
-				continue
-			}
-			// Grace runs from the later of creation and publish. A zero grace
-			// (no facts at all) is not aged.
-			grace := laterOf(pod.CreatedAt, role.published.PublishedAt)
-			if grace.IsZero() || s.Now.Sub(grace) < t2 {
 				continue
 			}
 			converged := pod.HasAck &&
 				pod.Ack.AppliedGeneration == generation &&
 				pod.Ack.State != contract.AckStateError
-			if !converged {
-				reclaim = append(reclaim, pod.Name)
+			if converged {
+				continue
 			}
+			// Grace runs from the later of creation and publish.
+			grace := laterOf(pod.CreatedAt, role.published.PublishedAt)
+			if elapsed := s.Now.Sub(grace); elapsed < t2 {
+				// Not yet expired: remember when it will, so control requeues
+				// right after the deadline (codex P0-2).
+				if remaining := t2 - elapsed; nextDeadline == 0 || remaining < nextDeadline {
+					nextDeadline = remaining
+				}
+				continue
+			}
+			// Expired and stuck. Keep the last Ready Pod: deleting a serving
+			// Pod with no healthy sibling would drop the role to zero Ready.
+			if pod.Ready && readyRemaining <= 1 {
+				continue
+			}
+			if pod.Ready {
+				readyRemaining--
+			}
+			reclaim = append(reclaim, ReclaimTarget{Name: pod.Name, UID: pod.UID, Role: role.name})
 		}
 	}
-	return reclaim
+	return reclaim, nextDeadline
 }
 
 // laterOf returns the later of two times; a zero time loses to any set time.

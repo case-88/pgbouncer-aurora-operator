@@ -330,6 +330,11 @@ type Runner struct {
 	ReadDesired func(ctx context.Context) (contract.Desired, bool, error)
 	// PostAck publishes the ack on the Pod annotation.
 	PostAck func(ctx context.Context, ack contract.Ack) error
+	// LogError, when set, reports a non-fatal operational error — currently an
+	// ack PATCH failure that is being retried — so a flaky ack write is at
+	// least observable instead of silently stashed (codex re-review P1). Called
+	// once per fresh failure (log-on-change), not on every retry. Optional.
+	LogError func(error)
 
 	applied int64
 	// ackedGen is the highest applied generation whose ack was actually
@@ -415,6 +420,10 @@ func (r *Runner) Step(ctx context.Context) error {
 func (r *Runner) deliver(ctx context.Context, ack contract.Ack) {
 	r.lastAck = ack
 	if err := r.PostAck(ctx, ack); err != nil {
+		// Log on change: a fresh failure (nothing pending yet), not every retry.
+		if r.pendingAck == nil && r.LogError != nil {
+			r.LogError(fmt.Errorf("ack post failed (generation %d, will retry): %w", ack.AppliedGeneration, err))
+		}
 		stash := ack
 		r.pendingAck = &stash
 		return
@@ -692,6 +701,14 @@ func (m MountedSecrets) ReadManagerAccounts(context.Context) (ManagerAccounts, e
 
 // AdminPassword is the mounted admin password for the pgx admin login.
 func (m MountedSecrets) AdminPassword() string { return m.file(contract.SecretKeyAdminPassword) }
+
+// AdminUsername returns the admin account name from the mounted manager
+// Secret, or "" when the key is absent so the caller keeps its default. The
+// admin console must log in as whatever account the manager Secret defines,
+// not a hardcoded name (codex re-review P0-1).
+func (m MountedSecrets) AdminUsername() string {
+	return strings.TrimSpace(m.file(contract.SecretKeyAdminUsername))
+}
 
 // file reads one flat-key file verbatim (a missing key is ""). Passwords are
 // returned as stored; usernames are trimmed by the caller.

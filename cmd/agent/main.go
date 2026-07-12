@@ -50,8 +50,8 @@ func main() {
 	flag.DurationVar(&resyncInterval, "resync-interval", 30*time.Second,
 		"backstop re-apply cadence in case a desired ConfigMap watch event is missed (the watch does the fast path)")
 	flag.DurationVar(&statsInterval, "stats-interval", 30*time.Second, "SHOW DATABASES load-report cadence (published to the Pod ack annotation)")
-	flag.DurationVar(&statsTimeout, "stats-timeout", 5*time.Second,
-		"per-sample deadline for SHOW DATABASES so a hung query never stalls the desired poll")
+	flag.DurationVar(&statsTimeout, "stats-timeout", 2*time.Second,
+		"per-sample deadline for SHOW DATABASES; a stats sample delays a concurrent desired apply by at most this budget (kept well under a failover's tolerance), never indefinitely")
 	flag.Parse()
 
 	cfg.Namespace = os.Getenv("POD_NAMESPACE")
@@ -66,6 +66,11 @@ func main() {
 	// the userlist and the admin password from the mounted directories.
 	secrets := agent.MountedSecrets{ManagerDir: cfg.ManagerSecretDir, UserDir: cfg.UserSecretDir}
 	cfg.AdminPassword = secrets.AdminPassword()
+	// The admin account name comes from the manager Secret too — the console
+	// must log in as whatever account it defines, not a hardcoded default.
+	if u := secrets.AdminUsername(); u != "" {
+		cfg.AdminUser = u
+	}
 
 	clientset, err := newClientset()
 	if err != nil {
@@ -119,6 +124,7 @@ func run(ctx context.Context, cfg agent.Config, io agent.KubeIO, secrets agent.M
 		},
 		ReadDesired: io.ReadDesired,
 		PostAck:     io.PostAck,
+		LogError:    func(err error) { log.Printf("agent: %v", err) },
 	}
 	seed, err := agent.ReadMarker(cfg.MarkerPath)
 	if err != nil {
@@ -187,8 +193,9 @@ func step(ctx context.Context, runner *agent.Runner) {
 	}
 }
 
-// reportStats samples under a bounded, independent deadline so a hung
-// SHOW DATABASES never stalls the watch/apply loop.
+// reportStats samples under a bounded, independent deadline. It runs in the
+// same select loop as apply, so a sample delays a concurrent ConfigMap event's
+// apply by at most statsTimeout — bounded, never indefinite (codex P1).
 func reportStats(ctx context.Context, runner *agent.Runner, statsTimeout time.Duration) {
 	statsCtx, cancel := context.WithTimeout(ctx, statsTimeout)
 	err := runner.ReportStats(statsCtx)

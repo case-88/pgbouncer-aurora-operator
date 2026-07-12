@@ -327,7 +327,11 @@ type RoleWorkload struct {
 
 // PodFact is one Pod's readiness and ack.
 type PodFact struct {
-	Name     string
+	Name string
+	// UID is the Pod's unique identity. T2 reclaim deletes with a UID
+	// precondition so a Pod already replaced by a same-name Pod is never
+	// mistakenly torn down (codex re-review P0-2).
+	UID      string
 	Ready    bool
 	Deleting bool
 	// CreatedAt is the Pod's creation time — control excludes a Pod younger
