@@ -171,7 +171,7 @@ func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers
 			Streaks:    streaks,
 		},
 		Failover:  failoverStatus(writer),
-		BlueGreen: blueGreenStatus(blueGreen),
+		BlueGreen: blueGreenStatus(s, blueGreen),
 		ReaderSet: v1alpha1.ReaderSetStatus{
 			Phase:   readers.Phase,
 			Added:   readers.Added,
@@ -206,12 +206,13 @@ func failoverStatus(writer WriterVerdict) v1alpha1.FailoverStatus {
 
 // blueGreenStatus projects the blue/green verdict; the coordinate fields
 // and SwitchedAt double as the durable window record (plan 7.6).
-func blueGreenStatus(bg BlueGreenVerdict) v1alpha1.BlueGreenStatus {
+func blueGreenStatus(s observe.Snapshot, bg BlueGreenVerdict) v1alpha1.BlueGreenStatus {
 	status := v1alpha1.BlueGreenStatus{
 		Phase:               bg.Phase,
 		Source:              bg.Source,
 		PhysicalTarget:      bg.PhysicalTarget,
 		CommittedCoordinate: bg.Committed,
+		Green:               projectGreen(s),
 	}
 	if !bg.SwitchedAt.IsZero() {
 		switchedAt := metav1.NewTime(bg.SwitchedAt)

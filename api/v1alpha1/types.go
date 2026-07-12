@@ -246,6 +246,22 @@ type BlueGreenStatus struct {
 	PhysicalTarget      string       `json:"physicalTarget,omitempty"`
 	CommittedCoordinate string       `json:"committedCoordinate,omitempty"`
 	SwitchedAt          *metav1.Time `json:"switchedAt,omitempty"`
+	// Green is the durable green-coordinate record: the endpoints, ports,
+	// and physical identities of the green instances, recorded on a fresh
+	// RDS pass so the monitor can re-probe them EVERY pass (source 2 at the
+	// fast tick, not only when a fresh describe lands) and a restart can
+	// recover them without waiting for the next refresh (plan 5.1 no-cache
+	// stays: these are durable observation facts, not a stale topology).
+	Green []GreenInstanceStatus `json:"green,omitempty"`
+}
+
+// GreenInstanceStatus is one green instance's durable coordinate.
+type GreenInstanceStatus struct {
+	Name     string `json:"name"`
+	Endpoint string `json:"endpoint,omitempty"`
+	Port     int32  `json:"port,omitempty"`
+	DBI      string `json:"dbi,omitempty"`
+	Writer   bool   `json:"writer,omitempty"`
 }
 
 // ReaderSetStatus projects reader add/delete progress.

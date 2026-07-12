@@ -567,6 +567,8 @@ func TestBlueGreenReturnBlockedWhileSource0InProgress(t *testing.T) {
 func TestBlueGreenEntersOnGreenWriteOpenAlone(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
+		// mid-switchover: the blue writer is write-locked, a green clone open.
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 		s.Monitor.Hosts["db-1-green-j595v4"] = observe.HostCheck{Reachable: true}
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s))
@@ -925,5 +927,64 @@ func TestBlueGreenSource0CompletedAllowsReturnAlone(t *testing.T) {
 	verdict := DecideBlueGreen(s, DecideEvidence(s))
 	if verdict.Phase != "Completed" || verdict.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
 		t.Fatalf("source 0 COMPLETED alone must allow the return: %+v", verdict)
+	}
+}
+
+// P1-2: the durable green record lets Prepared and its fast tick survive a
+// Skipped RDS pass. A deployment seen once keeps 1s ticks and keeps the
+// window able to jump — no waiting for the next 60s refresh.
+func TestBlueGreenPreparedSurvivesSkippedPass(t *testing.T) {
+	// Fresh pass sees the deployment: Prepared, and the green record projects.
+	fresh := writerSnapshot(func(s *observe.Snapshot) {
+		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
+	})
+	fv := DecideBlueGreen(fresh, DecideEvidence(fresh))
+	if fv.Phase != "Prepared" || fv.Tick != tickCounting {
+		t.Fatalf("a fresh deployment must be Prepared at the fast tick: %+v", fv)
+	}
+	green := projectGreen(fresh)
+	if len(green) == 0 {
+		t.Fatalf("the green record must project on a fresh pass")
+	}
+
+	// Next pass RDS is Skipped, but the durable green record is on status:
+	// still Prepared, still 1s.
+	skipped := writerSnapshot(func(s *observe.Snapshot) {
+		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
+		s.Resource.Status.BlueGreen.Green = green
+	})
+	sv := DecideBlueGreen(skipped, DecideEvidence(skipped))
+	if sv.Phase != "Prepared" || sv.Tick != tickCounting {
+		t.Fatalf("the durable record must keep Prepared alive on a Skipped pass: %+v", sv)
+	}
+}
+
+// P1-2: source 2 confirms entry on a Skipped RDS pass, because the green
+// writer is probed every pass from the durable coordinates. The jump lands
+// on the persisted green coordinate with no fresh RDS view this pass.
+func TestBlueGreenJumpsFromDurableGreenOnSkippedPass(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
+		s.Resource.Status.BlueGreen.Green = []v1alpha1.GreenInstanceStatus{
+			{Name: "db-1-green", Endpoint: "db-1-green.abc.example", Port: 5432, DBI: "db-GRN1", Writer: true},
+		}
+		// mid-switchover: blue writer write-locked, green writer open.
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if !verdict.OwnsWriter || verdict.Committed != "db-1-green.abc.example" {
+		t.Fatalf("source 2 on a Skipped pass must jump from the durable green record: %+v", verdict)
+	}
+}
+
+// P1-2: a conclusive absence clears the durable green record.
+func TestBlueGreenDurableGreenClearsOnConclusiveAbsence(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Resource.Status.BlueGreen.Green = []v1alpha1.GreenInstanceStatus{{Name: "db-1-green"}}
+		s.RDS.BlueGreen = observe.BlueGreenObservation{Checked: true} // conclusively absent
+	})
+	if green := projectGreen(s); green != nil {
+		t.Fatalf("a conclusive absence must clear the durable green record: %+v", green)
 	}
 }

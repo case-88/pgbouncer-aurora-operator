@@ -62,11 +62,11 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	if o.RDS != nil {
 		s.RDS = <-rdsDone
 	}
-	// Green probing is gated by a fact (a blue/green deployment exists),
-	// never by a phase. It runs after the RDS join because the green
-	// endpoints are control-plane facts; the two-step keeps the IP honest:
-	// the name dial discovers the IP, a direct IP dial verifies it.
-	if o.Hosts != nil && len(s.RDS.BlueGreen.GreenInstances) > 0 {
+	// Green probing is gated by a fact (green coordinates are known — from
+	// this pass's fresh RDS view or the durable record in status), never by
+	// a phase. The two-step keeps the IP honest: the name dial discovers
+	// the IP, a direct IP dial verifies it.
+	if o.Hosts != nil {
 		o.probeGreen(ctx, cr, &s)
 	}
 	if o.Client != nil {
@@ -83,10 +83,12 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	return s, nil
 }
 
-// probeGreen checks the green instances by name, then re-dials each
-// discovered IP directly to verify it as a coordinate, and merges the
-// results into the monitor facts.
-func (o Observer) probeGreen(ctx context.Context, cr *v1alpha1.PgBouncerAurora, s *Snapshot) {
+// greenEndpoints resolves the green instances to probe: the fresh RDS view
+// when this pass has one, otherwise the durable green coordinates recorded
+// in status. The latter is what lets source 2 be probed EVERY pass (at the
+// fast tick) and survive a restart, without caching an RDS result as the
+// current topology (codex P1-2).
+func greenEndpoints(cr *v1alpha1.PgBouncerAurora, s *Snapshot) (map[string]string, int32) {
 	endpoints := map[string]string{}
 	port := int32(0)
 	for name, instance := range s.RDS.BlueGreen.GreenInstances {
@@ -98,6 +100,26 @@ func (o Observer) probeGreen(ctx context.Context, cr *v1alpha1.PgBouncerAurora, 
 			port = instance.Port
 		}
 	}
+	if len(endpoints) > 0 {
+		return endpoints, port
+	}
+	for _, instance := range cr.Status.BlueGreen.Green {
+		if instance.Endpoint == "" {
+			continue
+		}
+		endpoints[instance.Name] = instance.Endpoint
+		if instance.Port > 0 {
+			port = instance.Port
+		}
+	}
+	return endpoints, port
+}
+
+// probeGreen checks the green instances by name, then re-dials each
+// discovered IP directly to verify it as a coordinate, and merges the
+// results into the monitor facts.
+func (o Observer) probeGreen(ctx context.Context, cr *v1alpha1.PgBouncerAurora, s *Snapshot) {
+	endpoints, port := greenEndpoints(cr, s)
 	if len(endpoints) == 0 {
 		return
 	}
