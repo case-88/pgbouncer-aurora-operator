@@ -44,29 +44,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 
-	// The one judgment call. Everything below executes the decision
-	// verbatim; nothing below is allowed to look at the snapshot.
+	// The one judgment call, then the one execution call. apply.Apply runs
+	// the Decision's ordered, durable steps; nothing here looks at the
+	// snapshot or assembles scenario order (invariant 10).
 	decision := control.Decide(snapshot)
-
-	if decision.ManageWorkloads {
-		if err := apply.EnsureWorkloads(ctx, r.Client, cr); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
-	var writerReport, readerReport apply.PublishReport
-	if decision.Writer.Publish {
-		if writerReport, err = apply.PublishDesired(ctx, r.Client, cr, decision.Writer.Desired); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
-	if decision.Reader.Publish {
-		if readerReport, err = apply.PublishDesired(ctx, r.Client, cr, decision.Reader.Desired); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
-	if err := apply.WriteStatus(ctx, r.Client, cr, decision.Status, writerReport, readerReport); err != nil {
+	if err := apply.Apply(ctx, r.Client, cr, decision); err != nil {
 		return ctrl.Result{}, err
 	}
-
 	return ctrl.Result{RequeueAfter: decision.RequeueAfter}, nil
 }

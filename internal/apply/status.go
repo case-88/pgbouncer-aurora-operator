@@ -13,6 +13,33 @@ import (
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 )
 
+// WriteCheckpoint durably records the window facts — topology streaks and
+// the failover and blue/green coordinate records — before apply touches
+// any ConfigMap (plan invariant 8). Only these fields are written: the
+// generation-dependent parts are not known until the publishes run. A
+// crash after this and before the publish leaves the next pass able to
+// re-derive the open window; a crash after the publish and before the
+// final status write is harmless because the window is already on disk.
+// Deduped against the live status, so steady passes write nothing.
+func WriteCheckpoint(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, projected v1alpha1.PgBouncerAuroraStatus) error {
+	fresh := &v1alpha1.PgBouncerAurora{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}, fresh); err != nil {
+		return fmt.Errorf("read cr for checkpoint: %w", err)
+	}
+	next := fresh.Status
+	next.Topology.Streaks = projected.Topology.Streaks
+	next.Failover = projected.Failover
+	next.BlueGreen = projected.BlueGreen
+	if equality.Semantic.DeepEqual(fresh.Status, next) {
+		return nil
+	}
+	fresh.Status = next
+	if err := c.Status().Update(ctx, fresh); err != nil {
+		return fmt.Errorf("write checkpoint: %w", err)
+	}
+	return nil
+}
+
 // WriteStatus copies the projected status onto a fresh read of the CR and
 // stamps the published generations reported by this pass's publishes —
 // generations are apply's bookkeeping facts, everything else is the

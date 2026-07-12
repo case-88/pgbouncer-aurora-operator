@@ -177,6 +177,25 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 		}
 	}
 
+	// Crash recovery (plan invariant 8): the window record is checkpointed
+	// before the ConfigMap publish, so if the process died between the two,
+	// the durable committed coordinate is set but the wire still shows the
+	// old writer. Re-issue the exact jump from the committed coordinate —
+	// a plain reload here would move the backend without the pause.
+	if publishedWriterHost(s) != verdict.Committed {
+		if source2Open {
+			verdict.Target = switchWriterTarget(s, verdict.Committed)
+		} else {
+			verdict.Target = holdWriterTarget(s, verdict.Committed)
+		}
+		verdict.Phase = "Switching"
+		if fresh && view.Exists {
+			verdict.OwnsReader = true
+			verdict.Reader = greenReaderTarget(s, view)
+		}
+		return verdict
+	}
+
 	// Readers stay steady on their published green list through the whole
 	// window; the reader jump was published on the switch pass.
 	verdict.OwnsReader = true

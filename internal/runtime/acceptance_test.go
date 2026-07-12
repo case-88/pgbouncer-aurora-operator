@@ -703,3 +703,95 @@ func TestAcceptanceSourceReturnRequiresBothSourcesComplete(t *testing.T) {
 		t.Fatalf("the return closes the window: %+v", h.status().BlueGreen)
 	}
 }
+
+// setWriterConfigMap forces the published writer payload to a specific
+// host+mode — used to model a crash where the checkpoint landed but the
+// ConfigMap publish did (or did not) run.
+func (h *harness) setWriterConfigMap(host, mode string, generation int64) {
+	h.t.Helper()
+	desired := contract.Desired{
+		ContractVersion: contract.Version, DesiredGeneration: generation,
+		Role: contract.RoleWriter, BackendHosts: []string{host}, BackendPort: 5432,
+		ApplyMode: mode,
+	}
+	raw, err := contract.EncodeDesired(desired)
+	if err != nil {
+		h.t.Fatalf("encode: %v", err)
+	}
+	cm := &corev1.ConfigMap{}
+	if err := h.reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sample-writer"}, cm); err != nil {
+		h.t.Fatalf("get writer cm: %v", err)
+	}
+	cm.Data[contract.DesiredKey] = string(raw)
+	if err := h.reconciler.Update(context.Background(), cm); err != nil {
+		h.t.Fatalf("update writer cm: %v", err)
+	}
+}
+
+// P0-1 crash recovery: the window record is checkpointed BEFORE the
+// ConfigMap publish. A crash between the two leaves the durable committed
+// coordinate set but the wire still on the old writer — the next pass
+// must re-issue the exact hold, never a plain reload (which would move the
+// backend without the pause).
+func TestAcceptanceCheckpointBeforePublishReissuesHold(t *testing.T) {
+	world := steadyWorld()
+	h := newHarness(t, world)
+	h.reconcile("bootstrap")
+
+	// A blue/green switch is in progress and its window was checkpointed.
+	world.rds.BlueGreen = observe.BlueGreenObservation{
+		Exists: true, Status: "SWITCHOVER_IN_PROGRESS",
+		PairsByBlue: map[string]string{"db-1": "db-1-green"}, GreenWriter: "db-1-green",
+		GreenInstances: map[string]observe.RDSInstance{
+			"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN"},
+		},
+	}
+	h.reconcile("jump-and-checkpoint")
+	if h.status().BlueGreen.CommittedCoordinate != "db-1-green.example" {
+		t.Fatalf("the window must be checkpointed: %+v", h.status().BlueGreen)
+	}
+	writer, _ := h.publishedDesired("writer")
+	if writer.ApplyMode != contract.ApplyModeHold {
+		t.Fatalf("the jump publishes a hold: %+v", writer)
+	}
+
+	// Model the crash: the checkpoint (status.blueGreen) is on disk, but
+	// roll the published ConfigMap back to the old writer as if the publish
+	// never ran.
+	h.setWriterConfigMap("db-1.example", contract.ApplyModeReload, 1)
+
+	// The next pass must re-issue the hold on the committed green
+	// coordinate — not a reload to it.
+	h.reconcile("recover")
+	writer, _ = h.publishedDesired("writer")
+	if writer.BackendHosts[0] != "db-1-green.example" || writer.ApplyMode != contract.ApplyModeHold {
+		t.Fatalf("recovery must re-issue the exact hold, never a bare reload: %+v", writer)
+	}
+}
+
+// P0-1 the harmless case: checkpoint + publish both landed, only the final
+// status write was lost. The window is already durable, so the next pass
+// just keeps holding — no spurious re-jump, no lost pause.
+func TestAcceptanceCheckpointAfterPublishKeepsHolding(t *testing.T) {
+	world := steadyWorld()
+	h := newHarness(t, world)
+	h.reconcile("bootstrap")
+	world.rds.BlueGreen = observe.BlueGreenObservation{
+		Exists: true, Status: "SWITCHOVER_IN_PROGRESS",
+		PairsByBlue: map[string]string{"db-1": "db-1-green"}, GreenWriter: "db-1-green",
+		GreenInstances: map[string]observe.RDSInstance{
+			"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN"},
+		},
+	}
+	h.reconcile("jump")
+	gen := func() int64 { w, _ := h.publishedDesired("writer"); return w.DesiredGeneration }
+	held := gen()
+
+	// Final status may be stale, but the window record and the hold
+	// ConfigMap are both durable: the next pass keeps holding untouched.
+	h.reconcile("recover")
+	writer, _ := h.publishedDesired("writer")
+	if writer.ApplyMode != contract.ApplyModeHold || writer.DesiredGeneration != held {
+		t.Fatalf("a durable window must keep holding, no re-publish: %+v", writer)
+	}
+}
