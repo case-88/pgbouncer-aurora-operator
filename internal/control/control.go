@@ -58,10 +58,11 @@ func Decide(s observe.Snapshot) Decision {
 	// file, and cross-scenario facts travel as verdict fields, carried
 	// but never interpreted by this function.
 	d.Evidence = DecideEvidence(s)
-	d.Writer = DecideWriter(s, d.Evidence)
+	writer := DecideWriter(s, d.Evidence)
+	d.Writer = writer.Target
 	readers := DecideReaders(s, d.Evidence, d.Writer)
 	d.Reader = readers.Target
-	d.Status = projectStatus(s, d, readers)
+	d.Status = projectStatus(s, d, writer, readers)
 	return d
 }
 
@@ -125,7 +126,9 @@ func mergeMaps(common, override map[string]string) map[string]string {
 
 // projectStatus composes the status projection from the snapshot and the
 // scenario verdicts. Copy-only downstream: apply stamps the generations.
-func projectStatus(s observe.Snapshot, d Decision, readers ReaderVerdict) v1alpha1.PgBouncerAuroraStatus {
+func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers ReaderVerdict) v1alpha1.PgBouncerAuroraStatus {
+	streaks := readers.Streaks
+	streaks.WriterChange = writer.ChangeStreak
 	return v1alpha1.PgBouncerAuroraStatus{
 		ObservedGeneration: s.Resource.Generation,
 		Topology: v1alpha1.TopologyStatus{
@@ -133,7 +136,12 @@ func projectStatus(s observe.Snapshot, d Decision, readers ReaderVerdict) v1alph
 			Writer:     d.Evidence.Writer,
 			Readers:    append([]string(nil), d.Evidence.Readers...),
 			Conflicts:  append([]string(nil), d.Evidence.Conflicts...),
-			Streaks:    readers.Streaks,
+			Streaks:    streaks,
+		},
+		Failover: v1alpha1.FailoverStatus{
+			Phase:     writer.Phase,
+			OldWriter: writer.OldWriter,
+			NewWriter: writer.NewWriter,
 		},
 		ReaderSet: v1alpha1.ReaderSetStatus{
 			Phase:   readers.Phase,

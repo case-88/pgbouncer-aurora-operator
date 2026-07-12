@@ -304,3 +304,78 @@ func TestAcceptanceReaderDeleteSurvivesRestartMidCount(t *testing.T) {
 		t.Fatalf("status must project the removal: %+v", status.ReaderSet)
 	}
 }
+
+// The failover chain end to end (plan sections 7.2, 6.1): a writer flip
+// must hold for the change threshold, then switch EXACTLY once with
+// pause-kill-reload-resume, then normalize the wire back to a plain
+// reload; the promoted instance leaves the reader list through the
+// missing counter, and the recovered old writer re-enters it through
+// the reader machine's normal confirmed-join path — no special case.
+func TestAcceptanceFailoverSwitchesOnceAndOldWriterReturnsAsReader(t *testing.T) {
+	world := steadyWorld()
+	h := newHarness(t, world)
+	h.reconcile("bootstrap")
+
+	// db-1 dies; db-2 is promoted. Topology and the direct checks agree.
+	world.discovery.Writer = "db-2"
+	world.discovery.Readers = []string{"db-0"}
+	world.rds.Writer = "db-2"
+	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false, Err: "down"}
+	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+
+	h.reconcile("flip-1")
+	writer, _ := h.publishedDesired("writer")
+	if writer.DesiredGeneration != 1 || writer.BackendHosts[0] != "db-1.example" {
+		t.Fatalf("one differing pass must not move the writer: %+v", writer)
+	}
+	if h.status().Failover.Phase != "Detected" {
+		t.Fatalf("status = %+v", h.status().Failover)
+	}
+
+	h.reconcile("flip-2-switch")
+	writer, _ = h.publishedDesired("writer")
+	if writer.DesiredGeneration != 2 || writer.BackendHosts[0] != "db-2.example" {
+		t.Fatalf("second agreeing pass must switch: %+v", writer)
+	}
+	if writer.ApplyMode != contract.ApplyModeSwitch || writer.DrainMillis != 1500 {
+		t.Fatalf("the switch must pause-kill-reload-resume with the drain: %+v", writer)
+	}
+
+	// The next pass normalizes the wire back to reload (a restarting pod
+	// must never replay the kill), bumping exactly once more.
+	h.reconcile("normalize")
+	writer, _ = h.publishedDesired("writer")
+	if writer.DesiredGeneration != 3 || writer.ApplyMode != contract.ApplyModeReload {
+		t.Fatalf("post-switch normalization = %+v", writer)
+	}
+	if writer.BackendHosts[0] != "db-2.example" {
+		t.Fatalf("normalization must not move the writer: %+v", writer)
+	}
+
+	// Meanwhile the promoted db-2 leaves the reader list via the missing
+	// counter (it is no longer an evidence reader).
+	h.reconcile("reader-prune")
+	reader, _ := h.publishedDesired("reader")
+	if len(reader.BackendHosts) != 1 || reader.BackendHosts[0] != "db-0.example" {
+		t.Fatalf("promoted instance must leave the reader list: %v", reader.BackendHosts)
+	}
+
+	// db-1 recovers as a reader: the reader machine admits it through
+	// its normal confirmed-join path after the add threshold.
+	world.discovery.Readers = []string{"db-0", "db-1"}
+	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+
+	h.reconcile("return-1")
+	h.reconcile("return-2")
+	reader, _ = h.publishedDesired("reader")
+	want := []string{"db-0.example", "db-1.example"}
+	if len(reader.BackendHosts) != 2 || reader.BackendHosts[0] != want[0] || reader.BackendHosts[1] != want[1] {
+		t.Fatalf("old writer must return as a reader: %v", reader.BackendHosts)
+	}
+
+	// The writer never moved again through all of it.
+	writer, _ = h.publishedDesired("writer")
+	if writer.BackendHosts[0] != "db-2.example" || writer.DesiredGeneration != 3 {
+		t.Fatalf("writer must stay settled: %+v", writer)
+	}
+}

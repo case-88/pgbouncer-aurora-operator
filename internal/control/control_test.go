@@ -164,7 +164,7 @@ func readerSnapshot(mutate func(*observe.Snapshot)) observe.Snapshot {
 func decideReadersOn(s observe.Snapshot) ReaderVerdict {
 	evidence := DecideEvidence(s)
 	writer := DecideWriter(s, evidence)
-	return DecideReaders(s, evidence, writer)
+	return DecideReaders(s, evidence, writer.Target)
 }
 
 func TestReadersNewReaderJoinsOnlyAfterThreshold(t *testing.T) {
@@ -272,5 +272,84 @@ func TestReadersLastRemovalFallsBackToWriter(t *testing.T) {
 	}
 	if !reflect.DeepEqual(verdict.Target.Desired.BackendHosts, []string{"db-1.abc.example"}) {
 		t.Fatalf("empty list must fall back to the writer: %v", verdict.Target.Desired.BackendHosts)
+	}
+}
+
+func writerSnapshot(mutate func(*observe.Snapshot)) observe.Snapshot {
+	s := readerSnapshot(nil)
+	s.Published.Writer = observe.RolePublished{
+		Exists: true,
+		Desired: contract.Desired{
+			ContractVersion:   1,
+			DesiredGeneration: 1,
+			Role:              contract.RoleWriter,
+			BackendHosts:      []string{"db-1.abc.example"},
+			BackendPort:       5432,
+			ApplyMode:         contract.ApplyModeReload,
+		},
+	}
+	if mutate != nil {
+		mutate(&s)
+	}
+	return s
+}
+
+func decideWriterOn(s observe.Snapshot) WriterVerdict {
+	return DecideWriter(s, DecideEvidence(s))
+}
+
+func TestWriterChangeFiresOnlyAfterThreshold(t *testing.T) {
+	flip := func(s *observe.Snapshot) {
+		s.Discovery.Writer = "db-2"
+		s.Discovery.Readers = []string{"db-0"}
+		s.RDS.Writer = "db-2"
+		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false}
+	}
+
+	s := writerSnapshot(flip)
+	first := decideWriterOn(s)
+	if first.Target.Publish || first.Phase != "Detected" || first.ChangeStreak != 1 {
+		t.Fatalf("first differing pass = %+v", first)
+	}
+
+	s.Resource.Status.Topology.Streaks.WriterChange = first.ChangeStreak
+	second := decideWriterOn(s)
+	if !second.Target.Publish || second.Phase != "Switching" {
+		t.Fatalf("second differing pass must switch: %+v", second)
+	}
+	desired := second.Target.Desired
+	if desired.ApplyMode != contract.ApplyModeSwitch {
+		t.Fatalf("a writer move must pause-kill-reload-resume: %+v", desired)
+	}
+	if desired.BackendHosts[0] != "db-2.abc.example" || desired.DrainMillis != 1500 {
+		t.Fatalf("switch payload = %+v", desired)
+	}
+	if second.OldWriter != "db-1" || second.NewWriter != "db-2" {
+		t.Fatalf("old/new = %q/%q", second.OldWriter, second.NewWriter)
+	}
+}
+
+func TestWriterSteadyResetsTheStreak(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Resource.Status.Topology.Streaks.WriterChange = 1
+	})
+	verdict := decideWriterOn(s)
+	if verdict.ChangeStreak != 0 {
+		t.Fatalf("agreeing evidence must reset the streak: %+v", verdict)
+	}
+	if !verdict.Target.Publish || verdict.Target.Desired.ApplyMode != contract.ApplyModeReload {
+		t.Fatalf("steady writer republishes a plain reload (deduped by apply): %+v", verdict.Target)
+	}
+}
+
+func TestWriterConflictHoldsMidChange(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Resource.Status.Topology.Streaks.WriterChange = 1
+		s.RDS.Writer = "db-2" // sql still says db-1: conflict
+	})
+	verdict := decideWriterOn(s)
+	if verdict.Target.Publish || verdict.Phase != "Held" || verdict.ChangeStreak != 1 {
+		t.Fatalf("conflict mid-change must hold and freeze the streak: %+v", verdict)
 	}
 }

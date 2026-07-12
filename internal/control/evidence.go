@@ -148,3 +148,9 @@ func agreedReaders(s observe.Snapshot, writer string) []string {
 	}
 	return readers
 }
+
+// proceedable is the shared safety line: only Confirmed and Probable
+// evidence may move desired state (plan section 7.1).
+func proceedable(evidence EvidenceVerdict) bool {
+	return evidence.Confidence == ConfidenceConfirmed || evidence.Confidence == ConfidenceProbable
+}
