@@ -19,6 +19,7 @@
 package control
 
 import (
+	"regexp"
 	"time"
 
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
@@ -60,12 +61,20 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 	fresh := s.RDS.Outcome == observe.RDSOutcomeSuccess
 	view := s.RDS.BlueGreen
 
-	// The two switch-state sources. Source 0 rides the discovery
-	// connection (free every pass); the RDS view only exists on a granted
-	// Success pass. Either one saying IN_PROGRESS is a strong truth.
+	// The switch-state sources. Source 0 rides the discovery connection
+	// (free every pass); the RDS view only exists on a granted Success
+	// pass; source 2 is the monitor seeing a green writer open for writes
+	// (measured +11.2s — the switch is undeniably underway). Any one of
+	// them is a strong truth for entry (entry OR, three sources).
 	source0 := s.Discovery.Switchover.Status
-	inProgress := (fresh && view.Exists && view.Status == blueGreenInProgress) ||
+	source2Open := greenWriteOpen(s)
+	// claimed = a switch-STATE source says IN_PROGRESS. Source 2 joins the
+	// ENTRY OR only: a green writer stays writable forever after the
+	// switchover (it IS the new writer), so it must never block the
+	// return — the return OR is over source 0 and RDS alone (plan 7.6).
+	claimed := (fresh && view.Exists && view.Status == blueGreenInProgress) ||
 		source0 == blueGreenInProgress
+	entry := claimed || source2Open
 	sawFailed := (fresh && view.Exists && view.Status == blueGreenFailed) ||
 		source0 == blueGreenFailed
 
@@ -74,7 +83,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 	// --- Entry ---------------------------------------------------------
 	if !windowOpen {
 		switch {
-		case inProgress:
+		case entry:
 			// Entry OR: either source confirms alone. The window anchors
 			// on the currently published writer — with nothing published
 			// yet there is nothing to protect or return to, so the
@@ -124,7 +133,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 	// Source 0 stays queryable and reports COMPLETED until the deployment
 	// is deleted (operator-verified across many live switchovers); its
 	// absence simply abstains.
-	if !inProgress {
+	if !claimed {
 		if fresh && ((view.Exists && view.Status == blueGreenCompleted) || (!view.Exists && verdict.Committed != "")) {
 			return returnToSource(s, verdict)
 		}
@@ -166,13 +175,18 @@ func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.Bl
 		verdict.Phase = "Confirmed"
 		return verdict
 	}
-	// Direct IP arrives with the monitor's green probe (next slice); the
-	// green DNS endpoint is the coordinate until then (plan 7.6: IP
-	// first, DNS as the fallback).
-	verdict.Target = switchWriterTarget(s, green.Endpoint)
+	// The coordinate is the direct IP first — the one address the
+	// switchover window never kills (measured) — but ONLY when the
+	// two-step monitor verified a direct dial to it. Otherwise the green
+	// DNS name carries the jump (plan 7.6 coordinate rules).
+	coordinate := green.Endpoint
+	if check, ok := s.Monitor.Hosts[view.GreenWriter]; ok && check.AddressVerified && check.Address != "" {
+		coordinate = check.Address
+	}
+	verdict.Target = switchWriterTarget(s, coordinate)
 	verdict.Phase = "Switching"
 	verdict.PhysicalTarget = green.DBI
-	verdict.Committed = green.Endpoint
+	verdict.Committed = coordinate
 	return verdict
 }
 
@@ -221,4 +235,28 @@ func sourceHealthy(s observe.Snapshot, sourceHost string) bool {
 	}
 	check, ok := s.Monitor.Hosts[instanceNameOf(sourceHost)]
 	return ok && check.Reachable && !check.ReadOnly && !check.InRecovery
+}
+
+// greenClonePattern names the auto-generated green clones. It doubles as
+// the source-2 detector's green test and (in the reader machine) the
+// transient-name shield — it needs no RDS view, so it covers the RDS-down
+// case too (the AWS wrapper uses the same rule).
+var greenClonePattern = regexp.MustCompile(`^(.+)-green-[a-z0-9]{6}$`)
+
+// greenWriteOpen is source 2: some green instance answers reachable and
+// WRITABLE on a direct check. Before the switchover flips, every green
+// member is read-only — one opening for writes means the switch is on.
+func greenWriteOpen(s observe.Snapshot) bool {
+	if !s.Monitor.Ran {
+		return false
+	}
+	for name, check := range s.Monitor.Hosts {
+		if !greenClonePattern.MatchString(name) {
+			continue
+		}
+		if check.Reachable && !check.ReadOnly && !check.InRecovery {
+			return true
+		}
+	}
+	return false
 }

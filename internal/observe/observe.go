@@ -62,6 +62,13 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	if o.RDS != nil {
 		s.RDS = <-rdsDone
 	}
+	// Green probing is gated by a fact (a blue/green deployment exists),
+	// never by a phase. It runs after the RDS join because the green
+	// endpoints are control-plane facts; the two-step keeps the IP honest:
+	// the name dial discovers the IP, a direct IP dial verifies it.
+	if o.Hosts != nil && len(s.RDS.BlueGreen.GreenInstances) > 0 {
+		o.probeGreen(ctx, cr, &s)
+	}
 	if o.Client != nil {
 		var err error
 		s.Workloads, err = o.readWorkloads(ctx, cr)
@@ -74,6 +81,52 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 		}
 	}
 	return s, nil
+}
+
+// probeGreen checks the green instances by name, then re-dials each
+// discovered IP directly to verify it as a coordinate, and merges the
+// results into the monitor facts.
+func (o Observer) probeGreen(ctx context.Context, cr *v1alpha1.PgBouncerAurora, s *Snapshot) {
+	endpoints := map[string]string{}
+	port := int32(0)
+	for name, instance := range s.RDS.BlueGreen.GreenInstances {
+		if instance.Endpoint == "" {
+			continue
+		}
+		endpoints[name] = instance.Endpoint
+		if instance.Port > 0 {
+			port = instance.Port
+		}
+	}
+	if len(endpoints) == 0 {
+		return
+	}
+	byName := o.Hosts.Check(ctx, cr, endpoints, port)
+
+	verify := map[string]string{}
+	for name := range endpoints {
+		if check, ok := byName.Hosts[name]; ok && check.Address != "" {
+			verify[name] = check.Address
+		}
+	}
+	var byIP MonitorObservation
+	if len(verify) > 0 {
+		byIP = o.Hosts.Check(ctx, cr, verify, port)
+	}
+
+	if s.Monitor.Hosts == nil {
+		s.Monitor.Hosts = map[string]HostCheck{}
+	}
+	for name := range endpoints {
+		check, ok := byName.Hosts[name]
+		if !ok {
+			continue
+		}
+		if ip, ok := byIP.Hosts[name]; ok {
+			check.AddressVerified = ip.Reachable
+		}
+		s.Monitor.Hosts[name] = check
+	}
 }
 
 // Snapshot is everything one pass observed. Facts only — no judgment.
@@ -137,6 +190,12 @@ type HostCheck struct {
 	Identity      string
 	LatencyMillis int64
 	Err           string
+	// Address is the server's own IP (host(inet_server_addr())) — the
+	// green switch coordinate. AddressVerified means a second dial went
+	// straight to that IP and answered: only then is the IP trusted as a
+	// coordinate (two-step monitor, plan 7.6).
+	Address         string
+	AddressVerified bool
 }
 
 // RDS observation outcomes (plan section 5.1).

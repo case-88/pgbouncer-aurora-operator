@@ -547,3 +547,53 @@ func TestBlueGreenReturnBlockedWhileSource0InProgress(t *testing.T) {
 		t.Fatalf("nothing may point back at the source yet: %+v", verdict.Target.Desired)
 	}
 }
+
+// Source 2: a green writer answering WRITABLE on a direct check confirms
+// entry alone — no RDS view, no source 0 needed (measured +11.2s).
+func TestBlueGreenEntersOnGreenWriteOpenAlone(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
+		s.Monitor.Hosts["db-1-green-j595v4"] = observe.HostCheck{Reachable: true}
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if !verdict.OwnsWriter || verdict.Phase != "Confirmed" {
+		t.Fatalf("an open green writer must confirm entry alone: %+v", verdict)
+	}
+}
+
+// Source 2 must NEVER block the return: the green writer stays writable
+// forever after the switchover (it IS the new writer). The return OR is
+// over source 0 and RDS alone.
+func TestBlueGreenGreenWriteOpenDoesNotBlockReturn(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		openWindow(s, "db-1-green.abc.example")
+		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_COMPLETED")
+		s.Monitor.Hosts["db-1-green-j595v4"] = observe.HostCheck{Reachable: true}
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if verdict.Phase != "Completed" || !verdict.Target.Publish || verdict.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
+		t.Fatalf("a writable green writer must not hold the completed window open: %+v", verdict)
+	}
+}
+
+// The jump coordinate is the direct IP first — but only a two-step
+// verified one. Unverified addresses fall back to the green DNS name.
+func TestBlueGreenSwitchPrefersVerifiedIP(t *testing.T) {
+	base := func(verified bool) observe.Snapshot {
+		return writerSnapshot(func(s *observe.Snapshot) {
+			s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
+			s.Monitor.Hosts["db-1-green"] = observe.HostCheck{
+				Reachable: true, ReadOnly: true, InRecovery: true,
+				Address: "10.0.0.42", AddressVerified: verified,
+			}
+		})
+	}
+	verified := DecideBlueGreen(base(true), DecideEvidence(base(true)))
+	if verified.Committed != "10.0.0.42" || verified.Target.Desired.BackendHosts[0] != "10.0.0.42" {
+		t.Fatalf("a verified IP must be the coordinate: %+v", verified)
+	}
+	unverified := DecideBlueGreen(base(false), DecideEvidence(base(false)))
+	if unverified.Committed != "db-1-green.abc.example" {
+		t.Fatalf("an unverified IP must fall back to the green name: %+v", unverified)
+	}
+}

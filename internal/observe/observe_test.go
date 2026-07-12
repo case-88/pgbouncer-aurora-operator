@@ -331,3 +331,77 @@ func TestRDSObserveUrgentFloorWhileWindowOpen(t *testing.T) {
 		t.Fatalf("an open window must apply the urgent floor: %+v", got)
 	}
 }
+
+// scriptedMonitor answers Check from a canned table and records what it
+// was asked to dial — the two-step green probe harness.
+type scriptedMonitor struct {
+	answers map[string]HostCheck // keyed by dialed endpoint
+	dialed  [][]string
+}
+
+func (m *scriptedMonitor) Check(_ context.Context, _ *v1alpha1.PgBouncerAurora, endpoints map[string]string, _ int32) MonitorObservation {
+	var asked []string
+	out := MonitorObservation{Ran: true, Hosts: map[string]HostCheck{}}
+	for name, endpoint := range endpoints {
+		asked = append(asked, endpoint)
+		if check, ok := m.answers[endpoint]; ok {
+			out.Hosts[name] = check
+		} else {
+			out.Hosts[name] = HostCheck{Err: "no route"}
+		}
+	}
+	m.dialed = append(m.dialed, asked)
+	return out
+}
+
+// The two-step green probe: the name dial discovers the IP, a second dial
+// straight to that IP verifies it as a coordinate. An IP that answers by
+// name but not directly stays unverified (the coordinate falls back to
+// the name in control).
+func TestObserveGreenProbeTwoStepVerifiesIP(t *testing.T) {
+	monitor := &scriptedMonitor{answers: map[string]HostCheck{
+		"g-1.example": {Reachable: true, ReadOnly: true, InRecovery: true, Address: "10.0.0.42"},
+		"10.0.0.42":   {Reachable: true, ReadOnly: true, InRecovery: true, Address: "10.0.0.42"},
+		"g-2.example": {Reachable: true, ReadOnly: true, InRecovery: true, Address: "10.0.0.99"},
+		// 10.0.0.99 unanswered: reachable by name, not by direct IP.
+	}}
+	rds := &fakeRDSAPI{}
+	observer := Observer{
+		Hosts: monitor,
+		RDS:   rdsGreenView(rds),
+		Now:   func() time.Time { return time.Unix(1752300000, 0) },
+	}
+	s, err := observer.Observe(context.Background(), rdsTestResource(time.Second))
+	if err != nil {
+		t.Fatalf("observe: %v", err)
+	}
+	one := s.Monitor.Hosts["g-1"]
+	if one.Address != "10.0.0.42" || !one.AddressVerified {
+		t.Fatalf("a directly-answering IP must verify: %+v", one)
+	}
+	two := s.Monitor.Hosts["g-2"]
+	if two.Address != "10.0.0.99" || two.AddressVerified {
+		t.Fatalf("an IP that never answered directly must stay unverified: %+v", two)
+	}
+}
+
+// rdsGreenView wraps a static green view as an RDSObserver.
+type staticRDS struct{ observation RDSObservation }
+
+func (s staticRDS) Observe(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
+	return s.observation
+}
+
+func rdsGreenView(*fakeRDSAPI) RDSObserver {
+	return staticRDS{observation: RDSObservation{
+		Outcome: RDSOutcomeSuccess,
+		BlueGreen: BlueGreenObservation{
+			Exists: true, Status: "SWITCHOVER_IN_PROGRESS",
+			GreenWriter: "g-1",
+			GreenInstances: map[string]RDSInstance{
+				"g-1": {Endpoint: "g-1.example", Port: 5432},
+				"g-2": {Endpoint: "g-2.example", Port: 5432},
+			},
+		},
+	}}
+}

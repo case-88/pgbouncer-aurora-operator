@@ -75,9 +75,10 @@ func (m HostChecks) checkOne(ctx context.Context, cr *v1alpha1.PgBouncerAurora, 
 	var inRecovery bool
 	var readOnly string
 	var identity string
+	var address string
 	err = conn.QueryRow(dialCtx,
-		"SELECT pg_is_in_recovery(), current_setting('transaction_read_only'), aurora_db_instance_identifier()",
-	).Scan(&inRecovery, &readOnly, &identity)
+		"SELECT pg_is_in_recovery(), current_setting('transaction_read_only'), aurora_db_instance_identifier(), coalesce(host(inet_server_addr()), '')",
+	).Scan(&inRecovery, &readOnly, &identity, &address)
 	if err != nil {
 		return HostCheck{Reachable: true, Err: fmt.Sprintf("probe query: %v", err)}
 	}
@@ -86,6 +87,7 @@ func (m HostChecks) checkOne(ctx context.Context, cr *v1alpha1.PgBouncerAurora, 
 		InRecovery:    inRecovery,
 		ReadOnly:      strings.EqualFold(readOnly, "on"),
 		Identity:      identity,
+		Address:       address,
 		LatencyMillis: time.Since(started).Milliseconds(),
 	}
 }
