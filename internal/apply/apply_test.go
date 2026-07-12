@@ -163,3 +163,40 @@ func TestEnsureWorkloadsIsIdempotent(t *testing.T) {
 		t.Fatalf("an unchanged spec must not update the deployment")
 	}
 }
+
+// A fast tick (100ms inside a window) re-derives the same projection over
+// and over: an unchanged status must not turn into an API write storm.
+func TestWriteStatusSkipsUnchangedProjection(t *testing.T) {
+	scheme := testScheme(t)
+	cr := sampleCR()
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(cr).
+		Build()
+
+	projected := v1alpha1.PgBouncerAuroraStatus{
+		Topology: v1alpha1.TopologyStatus{Confidence: "Confirmed", Writer: "db-1"},
+	}
+	if err := WriteStatus(context.Background(), c, cr, projected, PublishReport{Generation: 1}, PublishReport{Generation: 1}); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+	stored := &v1alpha1.PgBouncerAurora{}
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sample"}, stored); err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	version := stored.ResourceVersion
+
+	if err := WriteStatus(context.Background(), c, cr, projected, PublishReport{Generation: 1}, PublishReport{Generation: 1}); err != nil {
+		t.Fatalf("second write: %v", err)
+	}
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sample"}, stored); err != nil {
+		t.Fatalf("get again: %v", err)
+	}
+	if stored.ResourceVersion != version {
+		t.Fatalf("an identical projection must not write: %s -> %s", version, stored.ResourceVersion)
+	}
+	if stored.Status.Topology.Writer != "db-1" {
+		t.Fatalf("projection lost: %+v", stored.Status)
+	}
+}
