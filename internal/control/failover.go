@@ -46,7 +46,7 @@ type WriterVerdict struct {
 	Reader RoleTarget
 	// ChangeStreak is the advanced consecutive-change counter to persist.
 	ChangeStreak int32
-	Phase        string
+	Phase        FailoverPhase
 	// Window record to persist: both are durable facts (a coordinate and
 	// a clock), empty when no window is open.
 	OldWriter  string
@@ -74,7 +74,7 @@ type WriterVerdict struct {
 //     an unreadable pass is not a writer change.
 func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGreenVerdict) WriterVerdict {
 	prior := s.Resource.Status.Topology.Streaks.WriterChange
-	verdict := WriterVerdict{Phase: "Stable", ChangeStreak: prior}
+	verdict := WriterVerdict{Phase: FailoverStable, ChangeStreak: prior}
 
 	// Re-derive the window from its durable record. An expired window is
 	// simply not carried forward — the record clears through projection.
@@ -95,14 +95,14 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	// by the streak not reaching threshold, but a confirmed failover (a
 	// real blue-internal writer change past threshold) still fires (P1-3).
 	if blueGreen.OwnsWriter && !blueGreen.Suspected {
-		verdict.Phase = "Held"
+		verdict.Phase = FailoverHeld
 		return verdict
 	}
 
 	if !proceedable(evidence) {
 		if prior > 0 || verdict.WindowOpen {
 			// Mid-change and suddenly unreadable: hold everything as-is.
-			verdict.Phase = "Held"
+			verdict.Phase = FailoverHeld
 		}
 		return verdict
 	}
@@ -110,7 +110,7 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	newName := evidence.Writer
 	newHost, ok := endpointOf(s, newName)
 	if !ok {
-		verdict.Phase = "Held"
+		verdict.Phase = FailoverHeld
 		return verdict
 	}
 
@@ -118,7 +118,7 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	// reload; there is no old backend to drain or kill.
 	if !s.Published.Writer.Exists {
 		verdict.Target = reloadWriterTarget(s, newHost)
-		verdict.Phase = "Publishing"
+		verdict.Phase = FailoverPublishing
 		verdict.NewWriter = newName
 		verdict.ChangeStreak = 0
 		return verdict
@@ -137,7 +137,7 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 		// the reload and never run the pause-kill sequence.
 		if oneShotPending(s.Published.Writer, s.Workloads.Writer) {
 			verdict.Target = keepPublished(s.Published.Writer)
-			verdict.Phase = "Switching"
+			verdict.Phase = FailoverSwitching
 			return verdict
 		}
 		// Acked (or already a reload): normalize the wire to a plain
@@ -159,7 +159,7 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	// rather than switching the backend to an unverified host.
 	if !writerCorroborated(s, newName) {
 		if prior > 0 || verdict.WindowOpen {
-			verdict.Phase = "Held"
+			verdict.Phase = FailoverHeld
 		}
 		return verdict
 	}
@@ -179,9 +179,9 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 		verdict.SwitchedAt = time.Time{}
 		verdict.WindowOpen = false
 		if verdict.ChangeStreak == 1 {
-			verdict.Phase = "Detected"
+			verdict.Phase = FailoverDetected
 		} else {
-			verdict.Phase = "Verifying"
+			verdict.Phase = FailoverVerifying
 		}
 		return verdict
 	}
@@ -191,7 +191,7 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	// writer + clock) persists in status so a restart mid-window keeps
 	// commanding the same aftermath.
 	verdict.Target = switchWriterTarget(s, newHost)
-	verdict.Phase = "Switching"
+	verdict.Phase = FailoverSwitching
 	verdict.ChangeStreak = 0
 	verdict.SwitchedAt = s.Now
 	verdict.WindowOpen = true
@@ -213,13 +213,13 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 //	           re-derives plain Stable.
 func settleWindow(s observe.Snapshot, verdict WriterVerdict) WriterVerdict {
 	if !readerConfirmed(s, verdict.OldWriter) {
-		verdict.Phase = "Waiting"
+		verdict.Phase = FailoverWaiting
 		return verdict
 	}
 
 	verdict.Reader = swappedReaderTarget(s, verdict)
 	if readerSwapLanded(s, verdict) {
-		verdict.Phase = "Settled"
+		verdict.Phase = FailoverSettled
 		verdict.OldWriter = ""
 		verdict.NewWriter = ""
 		verdict.SwitchedAt = time.Time{}
@@ -227,7 +227,7 @@ func settleWindow(s observe.Snapshot, verdict WriterVerdict) WriterVerdict {
 		verdict.Tick = 0
 		return verdict
 	}
-	verdict.Phase = "Settling"
+	verdict.Phase = FailoverSettling
 	return verdict
 }
 
@@ -286,9 +286,9 @@ func readerSwapLanded(s observe.Snapshot, verdict WriterVerdict) bool {
 
 // writerConvergencePhase is display only: Waiting while some writer pod
 // still runs an older generation, Stable once everything acked.
-func writerConvergencePhase(s observe.Snapshot) string {
+func writerConvergencePhase(s observe.Snapshot) FailoverPhase {
 	if !s.Published.Writer.Exists {
-		return "Stable"
+		return FailoverStable
 	}
 	generation := s.Published.Writer.Desired.DesiredGeneration
 	for _, pod := range s.Workloads.Writer.Pods {
@@ -296,10 +296,10 @@ func writerConvergencePhase(s observe.Snapshot) string {
 			continue
 		}
 		if !pod.HasAck || pod.Ack.AppliedGeneration != generation {
-			return "Waiting"
+			return FailoverWaiting
 		}
 	}
-	return "Stable"
+	return FailoverStable
 }
 
 func publishedWriterHost(s observe.Snapshot) string {

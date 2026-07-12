@@ -225,15 +225,65 @@ type TransitionStatus struct {
 	Reason   string       `json:"reason,omitempty"`
 }
 
+// Scenario phases are named string enums, one vocabulary per scenario
+// (never a single generic Phase): the control verdict and the CR status
+// share the type, so a phase is a first-class value, not a loose literal.
+// Each is display-only — invariant 6 forbids reading a phase back as a
+// decision input.
+
+// FailoverPhase is the failover scenario's display vocabulary (plan 7.2).
+// +kubebuilder:validation:Enum=Stable;Detected;Verifying;Switching;Waiting;Settling;Settled;Held;Publishing
+type FailoverPhase string
+
+const (
+	FailoverStable     FailoverPhase = "Stable"
+	FailoverDetected   FailoverPhase = "Detected"
+	FailoverVerifying  FailoverPhase = "Verifying"
+	FailoverSwitching  FailoverPhase = "Switching"
+	FailoverWaiting    FailoverPhase = "Waiting"
+	FailoverSettling   FailoverPhase = "Settling"
+	FailoverSettled    FailoverPhase = "Settled"
+	FailoverHeld       FailoverPhase = "Held"
+	FailoverPublishing FailoverPhase = "Publishing"
+)
+
+// BlueGreenPhase is the blue/green scenario's display vocabulary (plan 7.6).
+// +kubebuilder:validation:Enum=Prepared;Suspected;Confirmed;Switching;Holding;Resuming;Waiting;Settling;Completed
+type BlueGreenPhase string
+
+const (
+	BlueGreenPrepared  BlueGreenPhase = "Prepared"
+	BlueGreenSuspected BlueGreenPhase = "Suspected"
+	BlueGreenConfirmed BlueGreenPhase = "Confirmed"
+	BlueGreenSwitching BlueGreenPhase = "Switching"
+	BlueGreenHolding   BlueGreenPhase = "Holding"
+	BlueGreenResuming  BlueGreenPhase = "Resuming"
+	BlueGreenWaiting   BlueGreenPhase = "Waiting"
+	BlueGreenSettling  BlueGreenPhase = "Settling"
+	BlueGreenCompleted BlueGreenPhase = "Completed"
+)
+
+// ReaderSetPhase is the reader-set scenario's display vocabulary (plan 7.3/7.4).
+// +kubebuilder:validation:Enum=Stable;Verifying;Publishing;Active;Removed
+type ReaderSetPhase string
+
+const (
+	ReaderSetStable     ReaderSetPhase = "Stable"
+	ReaderSetVerifying  ReaderSetPhase = "Verifying"
+	ReaderSetPublishing ReaderSetPhase = "Publishing"
+	ReaderSetActive     ReaderSetPhase = "Active"
+	ReaderSetRemoved    ReaderSetPhase = "Removed"
+)
+
 // FailoverStatus projects the failover scenario. OldWriter and SwitchedAt
 // double as the durable window record (coordinate and time facts, the
 // same status exception the streaks use — the phase stays display-only):
 // the window is 30 seconds from SwitchedAt and expires naturally.
 type FailoverStatus struct {
-	Phase      string       `json:"phase,omitempty"`
-	OldWriter  string       `json:"oldWriter,omitempty"`
-	NewWriter  string       `json:"newWriter,omitempty"`
-	SwitchedAt *metav1.Time `json:"switchedAt,omitempty"`
+	Phase      FailoverPhase `json:"phase,omitempty"`
+	OldWriter  string        `json:"oldWriter,omitempty"`
+	NewWriter  string        `json:"newWriter,omitempty"`
+	SwitchedAt *metav1.Time  `json:"switchedAt,omitempty"`
 }
 
 // BlueGreenStatus projects the blue/green scenario. Source, PhysicalTarget,
@@ -241,11 +291,11 @@ type FailoverStatus struct {
 // (the status exception the streaks use — phase stays display-only):
 // SwitchedAt clocks the 30s RESUME give-up (plan 7.6).
 type BlueGreenStatus struct {
-	Phase               string       `json:"phase,omitempty"`
-	Source              string       `json:"source,omitempty"`
-	PhysicalTarget      string       `json:"physicalTarget,omitempty"`
-	CommittedCoordinate string       `json:"committedCoordinate,omitempty"`
-	SwitchedAt          *metav1.Time `json:"switchedAt,omitempty"`
+	Phase               BlueGreenPhase `json:"phase,omitempty"`
+	Source              string         `json:"source,omitempty"`
+	PhysicalTarget      string         `json:"physicalTarget,omitempty"`
+	CommittedCoordinate string         `json:"committedCoordinate,omitempty"`
+	SwitchedAt          *metav1.Time   `json:"switchedAt,omitempty"`
 	// Green is the durable green-coordinate record: the endpoints, ports,
 	// and physical identities of the green instances, recorded on a fresh
 	// RDS pass so the monitor can re-probe them EVERY pass (source 2 at the
@@ -266,9 +316,9 @@ type GreenInstanceStatus struct {
 
 // ReaderSetStatus projects reader add/delete progress.
 type ReaderSetStatus struct {
-	Phase   string   `json:"phase,omitempty"`
-	Added   []string `json:"added,omitempty"`
-	Removed []string `json:"removed,omitempty"`
+	Phase   ReaderSetPhase `json:"phase,omitempty"`
+	Added   []string       `json:"added,omitempty"`
+	Removed []string       `json:"removed,omitempty"`
 }
 
 // FallbackStatus projects the reader-to-writer fallback.

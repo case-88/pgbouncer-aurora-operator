@@ -21,6 +21,43 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
+// Phase vocabularies are defined in the API package (the persisted source
+// of truth, codex phase-enum promotion). Control aliases them so a scenario
+// verdict and the CR status share exactly one type per scenario.
+type (
+	FailoverPhase  = v1alpha1.FailoverPhase
+	BlueGreenPhase = v1alpha1.BlueGreenPhase
+	ReaderSetPhase = v1alpha1.ReaderSetPhase
+)
+
+const (
+	FailoverStable     = v1alpha1.FailoverStable
+	FailoverDetected   = v1alpha1.FailoverDetected
+	FailoverVerifying  = v1alpha1.FailoverVerifying
+	FailoverSwitching  = v1alpha1.FailoverSwitching
+	FailoverWaiting    = v1alpha1.FailoverWaiting
+	FailoverSettling   = v1alpha1.FailoverSettling
+	FailoverSettled    = v1alpha1.FailoverSettled
+	FailoverHeld       = v1alpha1.FailoverHeld
+	FailoverPublishing = v1alpha1.FailoverPublishing
+
+	BlueGreenPrepared  = v1alpha1.BlueGreenPrepared
+	BlueGreenSuspected = v1alpha1.BlueGreenSuspected
+	BlueGreenConfirmed = v1alpha1.BlueGreenConfirmed
+	BlueGreenSwitching = v1alpha1.BlueGreenSwitching
+	BlueGreenHolding   = v1alpha1.BlueGreenHolding
+	BlueGreenResuming  = v1alpha1.BlueGreenResuming
+	BlueGreenWaiting   = v1alpha1.BlueGreenWaiting
+	BlueGreenSettling  = v1alpha1.BlueGreenSettling
+	BlueGreenCompleted = v1alpha1.BlueGreenCompleted
+
+	ReaderSetStable     = v1alpha1.ReaderSetStable
+	ReaderSetVerifying  = v1alpha1.ReaderSetVerifying
+	ReaderSetPublishing = v1alpha1.ReaderSetPublishing
+	ReaderSetActive     = v1alpha1.ReaderSetActive
+	ReaderSetRemoved    = v1alpha1.ReaderSetRemoved
+)
+
 // RoleTarget is one role's complete outcome: whether to publish and the
 // full payload (without a generation — apply owns that bookkeeping).
 type RoleTarget struct {

@@ -30,7 +30,7 @@ const (
 type ReaderVerdict struct {
 	Target  RoleTarget
 	Streaks v1alpha1.StreaksStatus
-	Phase   string
+	Phase   ReaderSetPhase
 	Added   []string
 	Removed []string
 }
@@ -50,7 +50,7 @@ type ReaderVerdict struct {
 // published yet, the evidence list bootstraps immediately (thresholds
 // exist to debounce changes, not to delay the first list).
 func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarget, failover WriterVerdict) ReaderVerdict {
-	verdict := ReaderVerdict{Phase: "Stable"}
+	verdict := ReaderVerdict{Phase: ReaderSetStable}
 
 	// Gate: only Confirmed/Probable evidence may move desired state.
 	// On Conflict/Unknown the pass returns no target (apply publishes
@@ -89,7 +89,7 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 			}
 		}
 		verdict.Target = readerTargetFromHosts(s, evidenceHosts(s, confirmed), writer)
-		verdict.Phase = "Publishing"
+		verdict.Phase = ReaderSetPublishing
 		return verdict
 	}
 
@@ -224,11 +224,11 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	// never read back as an input.
 	switch {
 	case len(removed) > 0:
-		verdict.Phase = "Removed"
+		verdict.Phase = ReaderSetRemoved
 	case len(added) > 0:
-		verdict.Phase = "Active"
+		verdict.Phase = ReaderSetActive
 	case len(joining) > 0 || len(missing) > 0:
-		verdict.Phase = "Verifying"
+		verdict.Phase = ReaderSetVerifying
 	}
 	return verdict
 }
