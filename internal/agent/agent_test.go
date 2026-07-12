@@ -115,8 +115,9 @@ type testError struct{}
 
 func (*testError) Error() string { return "boom" }
 
-func (f *fakePgBouncer) Reload(context.Context) error { return f.step("RELOAD") }
-func (f *fakePgBouncer) Resume(context.Context) error { return f.step("RESUME") }
+func (f *fakePgBouncer) Reload(context.Context) error      { return f.step("RELOAD") }
+func (f *fakePgBouncer) Resume(context.Context) error      { return f.step("RESUME") }
+func (f *fakePgBouncer) ForceResume(context.Context) error { return f.step("RESUME") }
 
 func (f *fakePgBouncer) Pause(ctx context.Context) error {
 	f.mu.Lock()
@@ -454,3 +455,54 @@ func (s *stuckPgBouncer) KillClient(_ context.Context, id int64) error {
 	return s.stepLocked(fmt.Sprintf("KILL_CLIENT %d", id))
 }
 func (s *stuckPgBouncer) ActiveClients(context.Context) ([]int64, error) { return []int64{7}, nil }
+
+// Two-session routing: a mid-switch failure force-resumes on the OBSERVE
+// session so it never queues behind a PAUSE holding the control session.
+func TestApplyMidSwitchFailureUsesObserveSessionResume(t *testing.T) {
+	c := &sessionRecorder{}
+	applier := Applier{
+		Console: AdminConsole{
+			Control: Session{Exec: c.control},
+			Observe: Session{Exec: c.observe, Query: c.query},
+		},
+		WriteConfig: func(string) error { return errTest }, // fail after PAUSE
+		Sleep:       func(time.Duration) {},
+		Now:         time.Now,
+	}
+	ack := applier.Apply(context.Background(), contract.Desired{
+		DesiredGeneration: 9, Role: contract.RoleWriter,
+		BackendHosts: []string{"db-1.example"}, BackendPort: 5432,
+		ApplyMode: contract.ApplyModeSwitch, PausePhaseTimeoutMillis: 200, TimeoutSeconds: 1,
+	})
+	if ack.State != contract.AckStateError {
+		t.Fatalf("a mid-switch write failure must error: %#v", ack)
+	}
+	if !c.observeSawResume {
+		t.Fatalf("the emergency resume must run on the OBSERVE session, not the blocked control")
+	}
+	if c.controlSawResume {
+		t.Fatalf("the emergency resume must NOT run on the control session (it holds the PAUSE)")
+	}
+}
+
+// sessionRecorder records which session each command ran on.
+type sessionRecorder struct {
+	controlSawResume bool
+	observeSawResume bool
+}
+
+func (r *sessionRecorder) control(_ context.Context, cmd string) error {
+	if cmd == "RESUME" {
+		r.controlSawResume = true
+	}
+	return nil // PAUSE returns cleanly (no active clients to block)
+}
+func (r *sessionRecorder) observe(_ context.Context, cmd string) error {
+	if cmd == "RESUME" {
+		r.observeSawResume = true
+	}
+	return nil
+}
+func (r *sessionRecorder) query(context.Context, string) ([]map[string]string, error) {
+	return nil, nil
+}
