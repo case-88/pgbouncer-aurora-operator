@@ -163,7 +163,7 @@ func readerSnapshot(mutate func(*observe.Snapshot)) observe.Snapshot {
 
 func decideReadersOn(s observe.Snapshot) ReaderVerdict {
 	evidence := DecideEvidence(s)
-	writer := DecideWriter(s, evidence)
+	writer := DecideWriter(s, evidence, BlueGreenVerdict{})
 	return DecideReaders(s, evidence, writer.Target)
 }
 
@@ -295,7 +295,7 @@ func writerSnapshot(mutate func(*observe.Snapshot)) observe.Snapshot {
 }
 
 func decideWriterOn(s observe.Snapshot) WriterVerdict {
-	return DecideWriter(s, DecideEvidence(s))
+	return DecideWriter(s, DecideEvidence(s), BlueGreenVerdict{})
 }
 
 func TestWriterChangeFiresOnlyAfterThreshold(t *testing.T) {
@@ -351,5 +351,166 @@ func TestWriterConflictHoldsMidChange(t *testing.T) {
 	verdict := decideWriterOn(s)
 	if verdict.Target.Publish || verdict.Phase != "Held" || verdict.ChangeStreak != 1 {
 		t.Fatalf("conflict mid-change must hold and freeze the streak: %+v", verdict)
+	}
+}
+
+func blueGreenView(status string) observe.BlueGreenObservation {
+	return observe.BlueGreenObservation{
+		Exists:      true,
+		Status:      status,
+		PairsByBlue: map[string]string{"db-1": "db-1-green"},
+		GreenWriter: "db-1-green",
+		GreenInstances: map[string]observe.RDSInstance{
+			"db-1-green": {Endpoint: "db-1-green.abc.example", Port: 5432, DBI: "db-GRN1", Status: "available"},
+		},
+	}
+}
+
+func openWindow(s *observe.Snapshot, committed string) {
+	s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
+		Source:              "db-1.abc.example",
+		PhysicalTarget:      "db-GRN1",
+		CommittedCoordinate: committed,
+	}
+	if committed != "" {
+		s.Published.Writer.Desired.BackendHosts = []string{committed}
+	}
+}
+
+func TestBlueGreenEntersOnInProgressAlone(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if !verdict.OwnsWriter || verdict.Phase != "Switching" {
+		t.Fatalf("IN_PROGRESS alone must confirm and switch: %+v", verdict)
+	}
+	desired := verdict.Target.Desired
+	if !verdict.Target.Publish || desired.ApplyMode != contract.ApplyModeSwitch || desired.BackendHosts[0] != "db-1-green.abc.example" {
+		t.Fatalf("switch payload = %+v", desired)
+	}
+	if verdict.Source != "db-1.abc.example" || verdict.PhysicalTarget != "db-GRN1" || verdict.Committed != "db-1-green.abc.example" {
+		t.Fatalf("window record = %+v", verdict)
+	}
+}
+
+func TestBlueGreenPreparedDeploymentDoesNotOwn(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if verdict.OwnsWriter || verdict.Target.Publish || verdict.Phase != "Prepared" {
+		t.Fatalf("a deployment at rest must only surface: %+v", verdict)
+	}
+}
+
+func TestBlueGreenUnresolvedCoordinateConfirmsWithoutMoving(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		view := blueGreenView("SWITCHOVER_IN_PROGRESS")
+		view.GreenInstances = nil
+		s.RDS.BlueGreen = view
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if !verdict.OwnsWriter || verdict.Target.Publish || verdict.Phase != "Confirmed" {
+		t.Fatalf("no coordinate yet must hold, still owning the writer: %+v", verdict)
+	}
+	if verdict.Source != "db-1.abc.example" || verdict.Committed != "" {
+		t.Fatalf("window record = %+v", verdict)
+	}
+}
+
+// The committed coordinate is sacred through Skipped passes: the window
+// re-derives from status and the published payload, publishes only the
+// wire-normalizing reload, and keeps owning the writer.
+func TestBlueGreenHoldsCommittedThroughSkippedPasses(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		openWindow(s, "db-1-green.abc.example")
+		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if !verdict.OwnsWriter || verdict.Phase != "Holding" {
+		t.Fatalf("skipped pass must hold the window: %+v", verdict)
+	}
+	desired := verdict.Target.Desired
+	if !verdict.Target.Publish || desired.ApplyMode != contract.ApplyModeReload || desired.BackendHosts[0] != "db-1-green.abc.example" {
+		t.Fatalf("hold republishes the committed host as a plain reload: %+v", desired)
+	}
+}
+
+func TestWriterHeldWhileBlueGreenOwns(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Resource.Status.Topology.Streaks.WriterChange = 1
+		s.Discovery.Writer = "db-2" // switchover shake, not a failover
+		s.RDS.Writer = "db-2"
+	})
+	verdict := DecideWriter(s, DecideEvidence(s), BlueGreenVerdict{OwnsWriter: true})
+	if verdict.Target.Publish || verdict.Phase != "Held" || verdict.ChangeStreak != 1 {
+		t.Fatalf("an open window must hold the writer and freeze the streak: %+v", verdict)
+	}
+}
+
+func TestBlueGreenCompletionReturnsToSourceAsReload(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		openWindow(s, "db-1-green.abc.example")
+		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_COMPLETED")
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if verdict.Phase != "Completed" || !verdict.Target.Publish {
+		t.Fatalf("completion must return to the source: %+v", verdict)
+	}
+	desired := verdict.Target.Desired
+	if desired.ApplyMode != contract.ApplyModeReload || desired.BackendHosts[0] != "db-1.abc.example" {
+		t.Fatalf("the return is a plain reload to the original name: %+v", desired)
+	}
+	if verdict.Source != "" || verdict.Committed != "" {
+		t.Fatalf("the return closes the window: %+v", verdict)
+	}
+}
+
+func TestBlueGreenVanishedDeploymentAfterCommitCompletes(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		openWindow(s, "db-1-green.abc.example")
+		// Fresh RDS pass, deployment gone: AWS removes it post-switchover.
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if verdict.Phase != "Completed" || !verdict.Target.Publish || verdict.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
+		t.Fatalf("a vanished deployment after the commit is completion: %+v", verdict)
+	}
+}
+
+func TestBlueGreenFailedBeforeCommitStops(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		openWindow(s, "")
+		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_FAILED")
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if verdict.OwnsWriter || verdict.Target.Publish || verdict.Phase != "Completed" {
+		t.Fatalf("FAILED before any commit stops without touching the wire: %+v", verdict)
+	}
+}
+
+func TestBlueGreenFailedAfterCommitWaitsForHealthySourceThenReturns(t *testing.T) {
+	failed := func(s *observe.Snapshot) {
+		openWindow(s, "db-1-green.abc.example")
+		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_FAILED")
+	}
+
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		failed(s)
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false}
+	})
+	waiting := DecideBlueGreen(s, DecideEvidence(s))
+	if !waiting.OwnsWriter || waiting.Target.Publish || waiting.Phase != "Waiting" {
+		t.Fatalf("FAILED with an unhealthy source must wait on green: %+v", waiting)
+	}
+
+	s = writerSnapshot(failed) // monitor sees db-1 reachable and writable
+	returned := DecideBlueGreen(s, DecideEvidence(s))
+	if returned.Phase != "Completed" || !returned.Target.Publish {
+		t.Fatalf("a healthy source ends the failed window: %+v", returned)
+	}
+	desired := returned.Target.Desired
+	if desired.ApplyMode != contract.ApplyModeSwitch || desired.BackendHosts[0] != "db-1.abc.example" {
+		t.Fatalf("the failed-path return is physical - pause-kill-reload-resume: %+v", desired)
 	}
 }

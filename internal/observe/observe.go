@@ -159,6 +159,10 @@ type BlueGreenObservation struct {
 	// PairsByBlue maps blue instance names to their green counterparts.
 	PairsByBlue map[string]string
 	GreenWriter string
+	// GreenInstances carries the green-side control-plane facts (endpoint,
+	// port, DBI physical identity) keyed by green instance name — the
+	// coordinates the blue/green scenario switches to.
+	GreenInstances map[string]RDSInstance
 }
 
 // WorkloadObservation is the two Deployments and their Pods.

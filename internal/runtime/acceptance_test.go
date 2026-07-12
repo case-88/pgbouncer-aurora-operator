@@ -383,3 +383,92 @@ func TestAcceptanceFailoverSwitchesOnceAndOldWriterReturnsAsReader(t *testing.T)
 		t.Fatalf("writer must stay settled: %+v", writer)
 	}
 }
+
+// The blue/green chain end to end (plan section 7.6): IN_PROGRESS alone
+// opens the window and switches EXACTLY once to the green coordinate with
+// pause-kill-reload-resume; the wire normalizes back to a plain reload; a
+// Skipped RDS pass, a discovery writer shake, and an operator restart all
+// leave the committed coordinate untouched (and spend no failover streak);
+// completion returns to the original name as a plain reload and closes
+// the window.
+func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
+	world := steadyWorld()
+	h := newHarness(t, world)
+	h.reconcile("bootstrap")
+
+	// The RDS control plane reports a switchover in progress.
+	world.rds.BlueGreen = observe.BlueGreenObservation{
+		Exists:      true,
+		Status:      "SWITCHOVER_IN_PROGRESS",
+		PairsByBlue: map[string]string{"db-1": "db-1-green"},
+		GreenWriter: "db-1-green",
+		GreenInstances: map[string]observe.RDSInstance{
+			"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN"},
+		},
+	}
+	h.reconcile("confirm-and-switch")
+	writer, _ := h.publishedDesired("writer")
+	if writer.DesiredGeneration != 2 || writer.BackendHosts[0] != "db-1-green.example" {
+		t.Fatalf("the confirm pass must switch to green: %+v", writer)
+	}
+	if writer.ApplyMode != contract.ApplyModeSwitch {
+		t.Fatalf("the jump to green is physical: %+v", writer)
+	}
+	status := h.status()
+	if status.BlueGreen.CommittedCoordinate != "db-1-green.example" ||
+		status.BlueGreen.PhysicalTarget != "db-GRN" ||
+		status.BlueGreen.Source != "db-1.example" {
+		t.Fatalf("window record = %+v", status.BlueGreen)
+	}
+
+	// RDS goes quiet (ticket denied) and discovery shakes mid-switchover.
+	world.rds = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
+	world.discovery.Writer = "db-2"
+	h.reconcile("normalize-under-shake")
+	writer, _ = h.publishedDesired("writer")
+	if writer.DesiredGeneration != 3 || writer.BackendHosts[0] != "db-1-green.example" || writer.ApplyMode != contract.ApplyModeReload {
+		t.Fatalf("the pass after the switch normalizes the wire, never repoints: %+v", writer)
+	}
+	if h.status().Topology.Streaks.WriterChange != 0 {
+		t.Fatalf("switchover shake must not spend the failover streak: %+v", h.status().Topology.Streaks)
+	}
+
+	// Operator restart: empty memory, only cluster state and status.
+	h.reconciler = &Reconciler{
+		Client: h.reconciler.Client,
+		Observer: observe.Observer{
+			Client: h.reconciler.Client,
+			SQL:    world,
+			Hosts:  world,
+			RDS:    world,
+			Now:    func() time.Time { return time.Unix(1752300600, 0) },
+		},
+	}
+	h.reconcile("hold-after-restart")
+	writer, _ = h.publishedDesired("writer")
+	if writer.DesiredGeneration != 3 || writer.BackendHosts[0] != "db-1-green.example" {
+		t.Fatalf("the hold must survive a restart untouched: %+v", writer)
+	}
+
+	// Completion: the renamed green answers under the original name now.
+	world.discovery.Writer = "db-1"
+	world.rds = observe.RDSObservation{Outcome: observe.RDSOutcomeSuccess, Writer: "db-1"}
+	world.rds.BlueGreen = observe.BlueGreenObservation{Exists: true, Status: "SWITCHOVER_COMPLETED"}
+	h.reconcile("complete-and-return")
+	writer, _ = h.publishedDesired("writer")
+	if writer.DesiredGeneration != 4 || writer.BackendHosts[0] != "db-1.example" || writer.ApplyMode != contract.ApplyModeReload {
+		t.Fatalf("the return is a plain reload to the original name: %+v", writer)
+	}
+	status = h.status()
+	if status.BlueGreen.Source != "" || status.BlueGreen.CommittedCoordinate != "" {
+		t.Fatalf("the return closes the window: %+v", status.BlueGreen)
+	}
+
+	// The deployment disappears; steady state resumes with no republish.
+	world.rds.BlueGreen = observe.BlueGreenObservation{}
+	h.reconcile("steady-after")
+	writer, _ = h.publishedDesired("writer")
+	if writer.DesiredGeneration != 4 {
+		t.Fatalf("steady state after the window must not republish: %+v", writer)
+	}
+}

@@ -43,9 +43,18 @@ type WriterVerdict struct {
 //     is killed unconditionally after the drain (plan 6.1);
 //   - conflict/unknown evidence: nothing moves and the streak freezes —
 //     an unreadable pass is not a writer change.
-func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict) WriterVerdict {
+func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGreenVerdict) WriterVerdict {
 	prior := s.Resource.Status.Topology.Streaks.WriterChange
 	verdict := WriterVerdict{Phase: "Stable", ChangeStreak: prior}
+
+	// An open blue/green window owns the writer (plan 7.7): discovery
+	// writer movement during a switchover is switchover shake, not a
+	// failover. The streak freezes — those passes are not evidence of a
+	// writer change, and they must not spend it either.
+	if blueGreen.OwnsWriter {
+		verdict.Phase = "Held"
+		return verdict
+	}
 
 	if !proceedable(evidence) {
 		if prior > 0 {

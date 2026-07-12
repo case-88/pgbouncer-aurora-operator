@@ -179,8 +179,29 @@ func (d *RDSDiscovery) describe(ctx context.Context, cluster, region string) RDS
 	if found {
 		observation.BlueGreen = blueGreenOf(deployment)
 		observation.BlueGreen.GreenWriter = d.greenWriter(ctx, api, aws.ToString(deployment.Target))
+		observation.BlueGreen.GreenInstances = d.greenInstances(ctx, api, observation.BlueGreen.PairsByBlue)
 	}
 	return observation
+}
+
+// greenInstances reads the green-side instances by name — their endpoints
+// and DBI identities are the switch coordinates. Best effort like the
+// rest of the green view.
+func (d *RDSDiscovery) greenInstances(ctx context.Context, api RDSAPI, pairsByBlue map[string]string) map[string]RDSInstance {
+	if len(pairsByBlue) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(pairsByBlue))
+	for _, green := range pairsByBlue {
+		names = append(names, green)
+	}
+	out, err := api.DescribeDBInstances(ctx, &rds.DescribeDBInstancesInput{
+		Filters: []rdstypes.Filter{{Name: aws.String("db-instance-id"), Values: names}},
+	})
+	if err != nil {
+		return nil
+	}
+	return rdsInstancesOf(out.DBInstances)
 }
 
 // findBlueGreen looks the deployment up as source first, then as target.

@@ -60,11 +60,18 @@ func Decide(s observe.Snapshot) Decision {
 	// file, and cross-scenario facts travel as verdict fields, carried
 	// but never interpreted by this function.
 	d.Evidence = DecideEvidence(s)
-	writer := DecideWriter(s, d.Evidence)
-	d.Writer = writer.Target
+	blueGreen := DecideBlueGreen(s, d.Evidence)
+	writer := DecideWriter(s, d.Evidence, blueGreen)
+	// Writer payload owner, one per pass: blue/green confirmed > failover
+	// > steady (plan 7.7). The merge reads verdict fields only.
+	if blueGreen.OwnsWriter {
+		d.Writer = blueGreen.Target
+	} else {
+		d.Writer = writer.Target
+	}
 	readers := DecideReaders(s, d.Evidence, d.Writer)
 	d.Reader = readers.Target
-	d.Status = projectStatus(s, d, writer, readers)
+	d.Status = projectStatus(s, d, writer, readers, blueGreen)
 	return d
 }
 
@@ -128,7 +135,7 @@ func mergeMaps(common, override map[string]string) map[string]string {
 
 // projectStatus composes the status projection from the snapshot and the
 // scenario verdicts. Copy-only downstream: apply stamps the generations.
-func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers ReaderVerdict) v1alpha1.PgBouncerAuroraStatus {
+func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers ReaderVerdict, blueGreen BlueGreenVerdict) v1alpha1.PgBouncerAuroraStatus {
 	streaks := readers.Streaks
 	streaks.WriterChange = writer.ChangeStreak
 	return v1alpha1.PgBouncerAuroraStatus{
@@ -144,6 +151,15 @@ func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers
 			Phase:     writer.Phase,
 			OldWriter: writer.OldWriter,
 			NewWriter: writer.NewWriter,
+		},
+		// The blue/green fields double as the durable window record —
+		// coordinates and physical identity, the same status exception the
+		// streaks use (never the phase, which stays display-only).
+		BlueGreen: v1alpha1.BlueGreenStatus{
+			Phase:               blueGreen.Phase,
+			Source:              blueGreen.Source,
+			PhysicalTarget:      blueGreen.PhysicalTarget,
+			CommittedCoordinate: blueGreen.Committed,
 		},
 		ReaderSet: v1alpha1.ReaderSetStatus{
 			Phase:   readers.Phase,
