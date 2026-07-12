@@ -535,3 +535,54 @@ func TestAcceptanceFailoverWithoutSurvivingReaderFallsBack(t *testing.T) {
 		t.Fatalf("with no surviving reader the list must fall back to the writer: %v", reader.BackendHosts)
 	}
 }
+
+// Deleting the writer instance is a failover whose old writer never
+// returns: Aurora promotes a reader and the deleted instance is gone for
+// good. The window holds the promoted writer in the reader list while it
+// lives, then expires naturally — and the ORDINARY machine inherits the
+// cleanup: the missing counter walks the promoted instance out and the
+// remaining readers carry on (plan 7.2 — the window commands only its
+// two members; everything else stays the machines' overlap-and-converge).
+func TestAcceptanceWriterDeletionExpiresWindowAndCleansUp(t *testing.T) {
+	world := steadyWorld()
+	h := newHarness(t, world)
+	h.reconcile("bootstrap")
+
+	// db-1 is deleted: db-2 is promoted, db-1 never answers again.
+	world.discovery.Writer = "db-2"
+	world.discovery.Readers = []string{"db-0"}
+	world.rds.Writer = "db-2"
+	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false, Err: "deleted"}
+	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+
+	h.reconcile("flip-1")
+	h.reconcile("flip-2-switch")
+	h.reconcile("window-waiting")
+	reader, _ := h.publishedDesired("reader")
+	if len(reader.BackendHosts) != 2 {
+		t.Fatalf("the open window must keep the promoted writer listed: %v", reader.BackendHosts)
+	}
+
+	// 31 seconds later the window has expired (a restarted reconciler
+	// models the clock move — expiry must not depend on memory either).
+	h.reconciler = &Reconciler{
+		Client: h.reconciler.Client,
+		Observer: observe.Observer{
+			Client: h.reconciler.Client,
+			SQL:    world,
+			Hosts:  world,
+			RDS:    world,
+			Now:    func() time.Time { return time.Unix(1752300031, 0) },
+		},
+	}
+	h.reconcile("expired-1")
+	if got := h.status().Failover; got.OldWriter != "" || got.SwitchedAt != nil {
+		t.Fatalf("an expired window must clear its record: %+v", got)
+	}
+	h.reconcile("expired-2")
+	h.reconcile("expired-3")
+	reader, _ = h.publishedDesired("reader")
+	if len(reader.BackendHosts) != 1 || reader.BackendHosts[0] != "db-0.example" {
+		t.Fatalf("after expiry the machine must walk the promoted writer out: %v", reader.BackendHosts)
+	}
+}
