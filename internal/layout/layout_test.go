@@ -45,6 +45,8 @@ var fixed = []string{
 	"internal/runtime/reconcile.go",
 	"internal/runtime/reconcile_test.go",
 	"internal/runtime/schedule.go",
+	"internal/web/web.go",
+	"internal/web/web_test.go",
 }
 
 func TestLayoutIsFixed(t *testing.T) {
