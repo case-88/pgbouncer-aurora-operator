@@ -605,3 +605,101 @@ func TestAcceptanceWriterDeletionExpiresWindowAndCleansUp(t *testing.T) {
 		t.Fatalf("after expiry the machine must walk the promoted writer out: %v", reader.BackendHosts)
 	}
 }
+
+// greenSwitchingWorld drives the harness to a committed, serving-green
+// window: the green writer is already writable so the jump skips the hold
+// and reaches serving-green in two passes.
+func greenSwitchingWorld() *fakeWorld {
+	world := steadyWorld()
+	world.discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+	world.rds.BlueGreen = observe.BlueGreenObservation{
+		Exists:      true,
+		Status:      "SWITCHOVER_IN_PROGRESS",
+		PairsByBlue: map[string]string{"db-1": "db-1-green"},
+		GreenWriter: "db-1-green",
+		GreenInstances: map[string]observe.RDSInstance{
+			"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN"},
+		},
+	}
+	world.monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true} // already writable
+	return world
+}
+
+// Arbitration (plan 7.7): an open blue/green window OWNS the writer. A
+// discovery writer flip mid-switchover is switchover shake, never a
+// failover — the committed green coordinate stays and no failover streak
+// is ever spent.
+func TestAcceptanceBlueGreenWindowBeatsConcurrentFailover(t *testing.T) {
+	world := greenSwitchingWorld()
+	h := newHarness(t, world)
+	h.reconcile("bootstrap")
+	h.reconcile("jump")      // source 2 open -> switch to green, committed
+	h.reconcile("normalize") // serving green
+	writer, _ := h.publishedDesired("writer")
+	if writer.BackendHosts[0] != "db-1-green.example" {
+		t.Fatalf("must be serving green: %+v", writer)
+	}
+	gen := writer.DesiredGeneration
+
+	// Discovery flips the writer to db-2 while the switch still runs.
+	world.discovery.Writer = "db-2"
+	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+	h.reconcile("concurrent-flip-1")
+	h.reconcile("concurrent-flip-2")
+	h.reconcile("concurrent-flip-3")
+
+	writer, _ = h.publishedDesired("writer")
+	if writer.BackendHosts[0] != "db-1-green.example" || writer.DesiredGeneration != gen {
+		t.Fatalf("a mid-switchover discovery flip must not repoint the writer: %+v", writer)
+	}
+	if h.status().Topology.Streaks.WriterChange != 0 {
+		t.Fatalf("switchover shake must never spend the failover streak: %+v", h.status().Topology.Streaks)
+	}
+	if h.status().Failover.Phase == "Switching" {
+		t.Fatalf("failover must stay held under an open window: %+v", h.status().Failover)
+	}
+}
+
+// AND-release (plan 7.6): the return is blocked while EITHER switch-state
+// source still claims IN_PROGRESS, and proceeds only once both agree the
+// switch is done — as a plain reload to the original name.
+func TestAcceptanceSourceReturnRequiresBothSourcesComplete(t *testing.T) {
+	world := greenSwitchingWorld()
+	h := newHarness(t, world)
+	h.reconcile("bootstrap")
+	h.reconcile("jump")
+	h.reconcile("normalize")
+	committedGen := func() int64 {
+		w, _ := h.publishedDesired("writer")
+		return w.DesiredGeneration
+	}
+	servingGen := committedGen()
+
+	// RDS reports COMPLETED but source 0 still says IN_PROGRESS: blocked.
+	world.rds.BlueGreen.Status = "SWITCHOVER_COMPLETED"
+	world.discovery.Switchover.Status = "SWITCHOVER_IN_PROGRESS"
+	h.reconcile("return-blocked")
+	writer, _ := h.publishedDesired("writer")
+	if writer.BackendHosts[0] != "db-1-green.example" {
+		t.Fatalf("a disagreeing source 0 must block the return: %+v", writer)
+	}
+	if h.status().BlueGreen.Source == "" {
+		t.Fatalf("the window must stay open while blocked: %+v", h.status().BlueGreen)
+	}
+
+	// Source 0 now agrees COMPLETED and the source name answers writable:
+	// the return runs as a plain reload to the original name.
+	world.discovery.Switchover.Status = "SWITCHOVER_COMPLETED"
+	world.discovery.Writer = "db-1"
+	h.reconcile("return-allowed")
+	writer, _ = h.publishedDesired("writer")
+	if writer.BackendHosts[0] != "db-1.example" || writer.ApplyMode != contract.ApplyModeReload {
+		t.Fatalf("both complete must return to the source as a reload: %+v", writer)
+	}
+	if writer.DesiredGeneration <= servingGen {
+		t.Fatalf("the return is a fresh publish: %d <= %d", writer.DesiredGeneration, servingGen)
+	}
+	if h.status().BlueGreen.Source != "" {
+		t.Fatalf("the return closes the window: %+v", h.status().BlueGreen)
+	}
+}
