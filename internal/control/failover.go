@@ -125,16 +125,23 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	currentHost := publishedWriterHost(s)
 	currentName := instanceNameOf(currentHost)
 
-	// Same writer: steady state. The streak resets by assignment; the
-	// reload payload goes out and apply's dedup drops it unless the
-	// settings actually changed. Note the pass right after a switch lands
-	// here and republishes ON PURPOSE: the reload payload differs from
-	// the switch payload (mode, drain timings), which normalizes the wire
-	// back to reload — a pod that restarts later must re-apply a plain
-	// reload, never replay a pause-kill sequence.
+	// Same writer: steady state. The streak resets by assignment.
 	if currentName == newName {
-		verdict.Target = reloadWriterTarget(s, currentHost)
 		verdict.ChangeStreak = 0
+		// Keep a one-shot switch on the wire until every serving writer
+		// Pod has acked it (coalescing-safe, codex P0-2): a ConfigMap
+		// watch can skip intermediate generations, so normalizing to a
+		// reload before the switch is applied would let the agent see only
+		// the reload and never run the pause-kill sequence.
+		if oneShotPending(s.Published.Writer, s.Workloads.Writer) {
+			verdict.Target = keepPublished(s.Published.Writer)
+			verdict.Phase = "Switching"
+			return verdict
+		}
+		// Acked (or already a reload): normalize the wire to a plain
+		// reload ON PURPOSE so a pod that restarts later re-applies a
+		// reload, never replays a pause-kill sequence.
+		verdict.Target = reloadWriterTarget(s, currentHost)
 		if verdict.WindowOpen {
 			return settleWindow(s, verdict)
 		}
@@ -339,4 +346,48 @@ func drainMillis(s observe.Snapshot) int {
 		drain = 1500 * time.Millisecond
 	}
 	return int(drain.Milliseconds())
+}
+
+// isOneShot reports the pause-phase apply modes that must not be skipped
+// by a coalescing ConfigMap watch — they must stay on the wire until acked
+// before the next generation supersedes them (codex P0-2).
+func isOneShot(mode string) bool {
+	return mode == contract.ApplyModeSwitch ||
+		mode == contract.ApplyModeHold ||
+		mode == contract.ApplyModeResume
+}
+
+// allAcked reports every serving (non-deleting) Pod of a role acked the
+// published generation.
+func allAcked(published observe.RolePublished, workload observe.RoleWorkload) bool {
+	if !published.Exists {
+		return false
+	}
+	generation := published.Desired.DesiredGeneration
+	for _, pod := range workload.Pods {
+		if pod.Deleting {
+			continue
+		}
+		if !pod.HasAck || pod.Ack.AppliedGeneration != generation {
+			return false
+		}
+	}
+	return true
+}
+
+// oneShotPending is true while a one-shot payload is on the wire but not
+// yet acked by every serving Pod — the window in which normalizing it away
+// would drop the pause-phase action.
+func oneShotPending(published observe.RolePublished, workload observe.RoleWorkload) bool {
+	return isOneShot(published.Desired.ApplyMode) && !allAcked(published, workload)
+}
+
+// keepPublished republishes the payload already on the wire verbatim
+// (apply's dedup keeps the generation), holding a one-shot in place until
+// it is acked.
+func keepPublished(published observe.RolePublished) RoleTarget {
+	if !published.Exists {
+		return RoleTarget{}
+	}
+	return RoleTarget{Publish: true, Desired: published.Desired}
 }

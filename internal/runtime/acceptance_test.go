@@ -795,3 +795,92 @@ func TestAcceptanceCheckpointAfterPublishKeepsHolding(t *testing.T) {
 		t.Fatalf("a durable window must keep holding, no re-publish: %+v", writer)
 	}
 }
+
+// setWriterPodAck creates or updates a serving writer Pod whose ack
+// reports the given applied generation — used to drive the one-shot
+// ack-gating (codex P0-2).
+func (h *harness) setWriterPodAck(appliedGen int64) {
+	h.t.Helper()
+	ack := contract.Ack{
+		SupportedContractVersion: contract.Version,
+		AppliedGeneration:        appliedGen,
+		State:                    contract.AckStateReady,
+	}
+	raw, err := contract.EncodeAck(ack)
+	if err != nil {
+		h.t.Fatalf("encode ack: %v", err)
+	}
+	pod := &corev1.Pod{}
+	key := types.NamespacedName{Namespace: "default", Name: "sample-writer-0"}
+	err = h.reconciler.Get(context.Background(), key, pod)
+	create := err != nil
+	if create {
+		pod = &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "default", Name: "sample-writer-0",
+				Labels: map[string]string{
+					"pgbouncer-aurora.io/cluster": "sample",
+					"pgbouncer-aurora.io/role":    contract.RoleWriter,
+				},
+			},
+		}
+	}
+	if pod.Annotations == nil {
+		pod.Annotations = map[string]string{}
+	}
+	pod.Annotations[contract.AckKey] = string(raw)
+	if create {
+		if err := h.reconciler.Create(context.Background(), pod); err != nil {
+			h.t.Fatalf("create writer pod: %v", err)
+		}
+	} else if err := h.reconciler.Update(context.Background(), pod); err != nil {
+		h.t.Fatalf("update writer pod: %v", err)
+	}
+}
+
+// P0-2: a one-shot switch stays on the wire until every serving writer Pod
+// acks it. Normalizing to a reload before the switch is applied would let
+// a coalescing ConfigMap watch see only the reload and never pause-kill.
+func TestAcceptanceSwitchStaysOnWireUntilAcked(t *testing.T) {
+	world := steadyWorld()
+	h := newHarness(t, world)
+	h.reconcile("bootstrap")
+	// A serving writer pod that has acked the steady generation (1).
+	h.setWriterPodAck(1)
+
+	// Failover: db-1 dies, db-2 promoted.
+	world.discovery.Writer = "db-2"
+	world.discovery.Readers = []string{"db-0"}
+	world.rds.Writer = "db-2"
+	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false, Err: "down"}
+	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+
+	h.reconcile("flip-1")
+	h.reconcile("flip-2-switch")
+	writer, _ := h.publishedDesired("writer")
+	if writer.ApplyMode != contract.ApplyModeSwitch {
+		t.Fatalf("the threshold pass must publish a switch: %+v", writer)
+	}
+	switchGen := writer.DesiredGeneration
+
+	// The pod has NOT acked the switch generation yet. Every pass must keep
+	// the switch on the wire — never normalize it away.
+	for _, step := range []string{"pending-1", "pending-2", "pending-3"} {
+		h.reconcile(step)
+		writer, _ = h.publishedDesired("writer")
+		if writer.ApplyMode != contract.ApplyModeSwitch || writer.DesiredGeneration != switchGen {
+			t.Fatalf("%s: an unacked switch must stay on the wire: %+v", step, writer)
+		}
+	}
+
+	// The pod acks the switch generation: now the wire normalizes to reload.
+	h.setWriterPodAck(switchGen)
+	h.reconcile("acked-normalize")
+	writer, _ = h.publishedDesired("writer")
+	if writer.ApplyMode != contract.ApplyModeReload || writer.DesiredGeneration != switchGen+1 {
+		t.Fatalf("an acked switch must normalize to a reload: %+v", writer)
+	}
+	if writer.BackendHosts[0] != "db-2.example" {
+		t.Fatalf("normalization must not move the writer: %+v", writer)
+	}
+}

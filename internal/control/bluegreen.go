@@ -196,20 +196,29 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 		return verdict
 	}
 
-	// Readers stay steady on their published green list through the whole
-	// window; the reader jump was published on the switch pass.
+	// Readers stay steady on their published green list through the window,
+	// normalizing their one-shot jump to a reload once acked (codex P0-2).
 	verdict.OwnsReader = true
-	verdict.Reader = republishReader(s)
+	verdict.Reader = normalizeReader(s)
 
 	// The pause ladder runs BEFORE the return gate: a paused writer must
 	// be resumed before its coordinate can be cleaned up, or the return
-	// reload would land on a still-paused pod.
+	// reload would land on a still-paused pod. Every one-shot stays on the
+	// wire until acked so a coalescing watch cannot skip it (P0-2).
+	acked := allAcked(s.Published.Writer, s.Workloads.Writer)
 	switch s.Published.Writer.Desired.ApplyMode {
 	case contract.ApplyModeHold:
-		// Holding. Release when the green writer opens for writes (source
-		// 2 — the pattern detector, or the named green writer when the RDS
-		// view is fresh), or give up at 30s (waiting clients then error,
-		// which beats an unbounded pause).
+		// The hold must be applied (acked) before it can be released —
+		// publishing the resume first would let a coalescing watch skip
+		// the hold and no-op the resume on a still-blue config.
+		if !acked {
+			verdict.Target = keepPublished(s.Published.Writer)
+			verdict.Phase = "Holding"
+			return verdict
+		}
+		// Release when the green writer opens for writes (source 2), or
+		// give up at 30s (waiting clients then error, which beats an
+		// unbounded pause).
 		greenWritable := source2Open || source2WriterOpen(s, view.GreenWriter)
 		heldFor := s.Now.Sub(verdict.SwitchedAt)
 		if greenWritable || (!verdict.SwitchedAt.IsZero() && heldFor >= resumeGiveUp) {
@@ -219,15 +228,27 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 		}
 		verdict.Phase = "Holding"
 		return verdict
+	case contract.ApplyModeSwitch:
+		// A hold-skipping switch (source 2 already open at the jump): keep
+		// it until acked, then normalize.
+		if !acked {
+			verdict.Target = keepPublished(s.Published.Writer)
+			verdict.Phase = "Switching"
+			return verdict
+		}
+		verdict.Target = reloadWriterTarget(s, verdict.Committed)
+		verdict.Phase = "Settling"
+		return verdict
 	case contract.ApplyModeResume:
 		// Resume published: once every writer pod acked it, normalize the
 		// wire to a plain reload so a restart never replays the sequence.
-		if writerAcked(s) {
-			verdict.Target = reloadWriterTarget(s, verdict.Committed)
-			verdict.Phase = "Settling"
-		} else {
+		if !acked {
+			verdict.Target = keepPublished(s.Published.Writer)
 			verdict.Phase = "Resuming"
+			return verdict
 		}
+		verdict.Target = reloadWriterTarget(s, verdict.Committed)
+		verdict.Phase = "Settling"
 		return verdict
 	}
 
@@ -319,14 +340,24 @@ func greenReaderTarget(s observe.Snapshot, view observe.BlueGreenObservation) Ro
 	return target
 }
 
-// republishReader keeps the published green reader list steady through the
-// window — the jump was published once; every later pass re-derives the
-// same payload and apply's dedup drops it.
-func republishReader(s observe.Snapshot) RoleTarget {
-	if !s.Published.Reader.Exists {
+// normalizeReader keeps the published green reader list steady through the
+// window: the one-shot jump stays on the wire until every reader Pod acks
+// it, then normalizes to a plain reload on the same green hosts so a
+// restart never replays the reader pause-kill (codex P0-2).
+func normalizeReader(s observe.Snapshot) RoleTarget {
+	published := s.Published.Reader
+	if !published.Exists {
 		return RoleTarget{}
 	}
-	return RoleTarget{Publish: true, Desired: s.Published.Reader.Desired}
+	if !isOneShot(published.Desired.ApplyMode) || !allAcked(published, s.Workloads.Reader) {
+		return RoleTarget{Publish: true, Desired: published.Desired}
+	}
+	normalized := published.Desired
+	normalized.ApplyMode = contract.ApplyModeReload
+	normalized.DrainMillis = 0
+	normalized.PausePhaseTimeoutMillis = 0
+	normalized.TimeoutSeconds = 0
+	return RoleTarget{Publish: true, Desired: normalized}
 }
 
 // source2WriterOpen reports the specific green WRITER answering writable.
@@ -336,23 +367,6 @@ func source2WriterOpen(s observe.Snapshot, greenWriter string) bool {
 	}
 	check, ok := s.Monitor.Hosts[greenWriter]
 	return ok && check.Reachable && !check.ReadOnly && !check.InRecovery
-}
-
-// writerAcked reports every serving writer pod acked the published gen.
-func writerAcked(s observe.Snapshot) bool {
-	if !s.Published.Writer.Exists {
-		return false
-	}
-	generation := s.Published.Writer.Desired.DesiredGeneration
-	for _, pod := range s.Workloads.Writer.Pods {
-		if pod.Deleting {
-			continue
-		}
-		if !pod.HasAck || pod.Ack.AppliedGeneration != generation {
-			return false
-		}
-	}
-	return true
 }
 
 // returnToSource is the name cleanup after a completed switchover: the
