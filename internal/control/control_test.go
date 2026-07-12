@@ -360,6 +360,7 @@ func TestWriterConflictHoldsMidChange(t *testing.T) {
 
 func blueGreenView(status string) observe.BlueGreenObservation {
 	return observe.BlueGreenObservation{
+		Checked:     true,
 		Exists:      true,
 		Status:      status,
 		PairsByBlue: map[string]string{"db-1": "db-1-green"},
@@ -481,7 +482,9 @@ func TestBlueGreenCompletionReturnsToSourceAsReload(t *testing.T) {
 func TestBlueGreenVanishedDeploymentAfterCommitCompletes(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		openWindow(s, "db-1-green.abc.example")
-		// Fresh RDS pass, deployment gone: AWS removes it post-switchover.
+		// Fresh, CONCLUSIVE pass (both describe sides answered), deployment
+		// gone: AWS removes it post-switchover.
+		s.RDS.BlueGreen = observe.BlueGreenObservation{Checked: true}
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s))
 	if verdict.Phase != "Completed" || !verdict.Target.Publish || verdict.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
@@ -703,7 +706,7 @@ func TestReadersRejectTransientGreenName(t *testing.T) {
 // real switch-state confirmation.
 func TestBlueGreenSuspectsOnBlueWriteLock(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
-		s.RDS.BlueGreen = observe.BlueGreenObservation{Exists: true, Status: "AVAILABLE"}
+		s.RDS.BlueGreen = observe.BlueGreenObservation{Checked: true, Exists: true, Status: "AVAILABLE"}
 		// the current writer went read-only but is not in recovery.
 		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 	})
@@ -724,7 +727,7 @@ func TestBlueGreenSuspectsOnBlueWriteLock(t *testing.T) {
 func TestBlueGreenSuspicionClearsWhenWriteLockLifts(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{Source: "db-1.abc.example"}
-		s.RDS.BlueGreen = observe.BlueGreenObservation{Exists: true, Status: "AVAILABLE"}
+		s.RDS.BlueGreen = observe.BlueGreenObservation{Checked: true, Exists: true, Status: "AVAILABLE"}
 		// writer writable again, no switch-state source claiming anything.
 		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true}
 	})
@@ -888,5 +891,39 @@ func TestBlueGreenReaderJumpReissuedOnPartialPublish(t *testing.T) {
 	}
 	if verdict.Reader.Desired.BackendHosts[0] != "db-0-green.abc.example" || verdict.Reader.Desired.ApplyMode != contract.ApplyModeSwitch {
 		t.Fatalf("the re-issue must be the green reader jump: %+v", verdict.Reader.Desired)
+	}
+}
+
+// P0-3: an inconclusive blue/green view (describe failed → Checked=false)
+// during an open window must NOT be read as a vanished deployment. With
+// source 0 still silent (no COMPLETED), the window keeps serving green
+// instead of a premature return to the source.
+func TestBlueGreenInconclusiveViewDoesNotReturn(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		openWindow(s, "db-1-green.abc.example")
+		// Fresh RDS Success, but the blue/green describe errored: absent
+		// but NOT conclusive.
+		s.RDS.BlueGreen = observe.BlueGreenObservation{Err: "throttled"}
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if verdict.Phase == "Completed" {
+		t.Fatalf("an inconclusive describe must not trigger a return: %+v", verdict)
+	}
+	if verdict.Target.Desired.BackendHosts[0] != "db-1-green.abc.example" {
+		t.Fatalf("the window must keep serving green: %+v", verdict.Target.Desired)
+	}
+}
+
+// P1-5a (folded into the return gate): source 0's explicit COMPLETED
+// allows the return on its own, even with the RDS view absent this pass.
+func TestBlueGreenSource0CompletedAllowsReturnAlone(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		openWindow(s, "db-1-green.abc.example")
+		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
+		s.Discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_COMPLETED"}
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if verdict.Phase != "Completed" || verdict.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
+		t.Fatalf("source 0 COMPLETED alone must allow the return: %+v", verdict)
 	}
 }

@@ -203,13 +203,22 @@ func (d *RDSDiscovery) describe(ctx context.Context, cluster, region string) RDS
 
 	// Blue/green enrichment: the deployment is looked up by this cluster's
 	// ARN on both sides of the pair, because AWS renames the clusters when
-	// the switchover completes. A missing green view is a fact, not a
-	// failed observation — the core topology above already succeeded.
-	deployment, found := d.findBlueGreen(ctx, api, aws.ToString(blue.DBClusterArn))
-	if found {
+	// the switchover completes. The core topology above already succeeded,
+	// so a describe error here is NOT a failed observation — but it also is
+	// NOT "no deployment": Checked stays false so control abstains from
+	// treating absence as a vanished switchover (codex P0-3).
+	deployment, found, bgErr := d.findBlueGreen(ctx, api, aws.ToString(blue.DBClusterArn))
+	switch {
+	case bgErr != nil:
+		observation.BlueGreen = BlueGreenObservation{Err: bgErr.Error()}
+	case found:
 		observation.BlueGreen = blueGreenOf(deployment)
+		observation.BlueGreen.Checked = true
 		observation.BlueGreen.GreenWriter = d.greenWriter(ctx, api, aws.ToString(deployment.Target))
 		observation.BlueGreen.GreenInstances = d.greenInstances(ctx, api, observation.BlueGreen.PairsByBlue)
+	default:
+		// Both sides answered and none matched: conclusively absent.
+		observation.BlueGreen = BlueGreenObservation{Checked: true}
 	}
 	return observation
 }
@@ -235,22 +244,25 @@ func (d *RDSDiscovery) greenInstances(ctx context.Context, api RDSAPI, pairsByBl
 }
 
 // findBlueGreen looks the deployment up as source first, then as target.
-func (d *RDSDiscovery) findBlueGreen(ctx context.Context, api RDSAPI, clusterARN string) (rdstypes.BlueGreenDeployment, bool) {
+// It is conclusive only when BOTH describe calls succeed: any error is
+// returned so the caller abstains rather than reading a transient failure
+// as "no deployment" (codex P0-3).
+func (d *RDSDiscovery) findBlueGreen(ctx context.Context, api RDSAPI, clusterARN string) (rdstypes.BlueGreenDeployment, bool, error) {
 	if clusterARN == "" {
-		return rdstypes.BlueGreenDeployment{}, false
+		return rdstypes.BlueGreenDeployment{}, false, nil
 	}
 	for _, side := range []string{"source", "target"} {
 		out, err := api.DescribeBlueGreenDeployments(ctx, &rds.DescribeBlueGreenDeploymentsInput{
 			Filters: []rdstypes.Filter{{Name: aws.String("blue-green-deployment-" + side), Values: []string{clusterARN}}},
 		})
 		if err != nil {
-			continue
+			return rdstypes.BlueGreenDeployment{}, false, err
 		}
 		if len(out.BlueGreenDeployments) > 0 {
-			return out.BlueGreenDeployments[0], true
+			return out.BlueGreenDeployments[0], true, nil
 		}
 	}
-	return rdstypes.BlueGreenDeployment{}, false
+	return rdstypes.BlueGreenDeployment{}, false, nil
 }
 
 // greenWriter resolves the green cluster's current writer. Best effort:

@@ -260,12 +260,16 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 	// Blocked by OR: while EITHER source still claims the switch runs,
 	// nothing goes back (plan 7.6 — the 2026-07-11 live incident was
 	// exactly a too-early return). Past that gate the AND side runs: RDS
-	// COMPLETED, or (after a commit) the deployment having vanished. Source
-	// 0 stays queryable reporting COMPLETED until the deployment is deleted.
-	if !claimed {
-		if fresh && (view.Exists && view.Status == blueGreenCompleted || !view.Exists) {
-			return returnToSource(s, verdict)
-		}
+	// COMPLETED, or (after a commit) the deployment having CONCLUSIVELY
+	// vanished — view.Checked distinguishes a real deletion from a transient
+	// describe failure (codex P0-3). A partial describe error abstains: a
+	// too-early return on a flaky describe is the exact 7/11 regression.
+	// Source 0 stays queryable reporting COMPLETED until the deployment is
+	// deleted, so its explicit COMPLETED alone also allows the return.
+	source0Completed := source0 == blueGreenCompleted
+	rdsVanished := fresh && view.Checked && (view.Exists && view.Status == blueGreenCompleted || !view.Exists)
+	if !claimed && (rdsVanished || source0Completed) {
+		return returnToSource(s, verdict)
 	}
 
 	// Committed and serving green: the coordinate is sacred while the

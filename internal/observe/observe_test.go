@@ -88,6 +88,7 @@ type fakeRDSAPI struct {
 	instances       []rdstypes.DBInstance
 	blueGreenBySide map[string][]rdstypes.BlueGreenDeployment
 	err             error
+	blueGreenErr    error
 	block           bool
 	calls           int
 }
@@ -120,6 +121,9 @@ func (f *fakeRDSAPI) DescribeBlueGreenDeployments(_ context.Context, params *rds
 	f.calls++
 	if f.err != nil {
 		return nil, f.err
+	}
+	if f.blueGreenErr != nil {
+		return nil, f.blueGreenErr
 	}
 	side := aws.ToString(params.Filters[0].Name)
 	return &rds.DescribeBlueGreenDeploymentsOutput{BlueGreenDeployments: f.blueGreenBySide[side]}, nil
@@ -396,7 +400,7 @@ func rdsGreenView(*fakeRDSAPI) RDSObserver {
 	return staticRDS{observation: RDSObservation{
 		Outcome: RDSOutcomeSuccess,
 		BlueGreen: BlueGreenObservation{
-			Exists: true, Status: "SWITCHOVER_IN_PROGRESS",
+			Checked: true, Exists: true, Status: "SWITCHOVER_IN_PROGRESS",
 			GreenWriter: "g-1",
 			GreenInstances: map[string]RDSInstance{
 				"g-1": {Endpoint: "g-1.example", Port: 5432},
@@ -404,4 +408,53 @@ func rdsGreenView(*fakeRDSAPI) RDSObserver {
 			},
 		},
 	}}
+}
+
+// P0-3: a DescribeBlueGreenDeployments failure while the core topology
+// succeeds is NOT "no deployment". The observation stays Success (core
+// facts are real) but the blue/green view is inconclusive: Checked=false,
+// Err set, so control abstains from reading absence as a vanished switch.
+func TestRDSObserveBlueGreenDescribeErrorIsInconclusive(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	api := &fakeRDSAPI{
+		clusters: map[string]rdstypes.DBCluster{"pg-poc": {
+			DBClusterArn: aws.String("arn:aws:rds:r:1:cluster:pg-poc"),
+			DBClusterMembers: []rdstypes.DBClusterMember{
+				{DBInstanceIdentifier: aws.String("db-1"), IsClusterWriter: aws.Bool(true)},
+			},
+		}},
+		blueGreenErr: errors.New("throttled"),
+	}
+	got := rdsTestDiscovery(api, func() time.Time { return now }).Observe(context.Background(), rdsTestResource(time.Second))
+	if got.Outcome != RDSOutcomeSuccess {
+		t.Fatalf("core topology success must stand: %+v", got)
+	}
+	if got.BlueGreen.Checked {
+		t.Fatalf("a describe error must leave the blue/green view inconclusive: %+v", got.BlueGreen)
+	}
+	if got.BlueGreen.Err == "" {
+		t.Fatalf("the describe error must be carried as a fact: %+v", got.BlueGreen)
+	}
+	if got.BlueGreen.Exists {
+		t.Fatalf("an inconclusive view must not claim a deployment exists: %+v", got.BlueGreen)
+	}
+}
+
+// The conclusive-absent case: both describe sides answered and none
+// matched — Checked=true, Exists=false, no error.
+func TestRDSObserveBlueGreenConclusivelyAbsent(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	api := &fakeRDSAPI{
+		clusters: map[string]rdstypes.DBCluster{"pg-poc": {
+			DBClusterArn: aws.String("arn:aws:rds:r:1:cluster:pg-poc"),
+			DBClusterMembers: []rdstypes.DBClusterMember{
+				{DBInstanceIdentifier: aws.String("db-1"), IsClusterWriter: aws.Bool(true)},
+			},
+		}},
+		// no blueGreenBySide entries: both sides answer empty.
+	}
+	got := rdsTestDiscovery(api, func() time.Time { return now }).Observe(context.Background(), rdsTestResource(time.Second))
+	if !got.BlueGreen.Checked || got.BlueGreen.Exists {
+		t.Fatalf("both sides empty must be conclusively absent: %+v", got.BlueGreen)
+	}
 }

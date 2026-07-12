@@ -234,9 +234,17 @@ type RDSInstance struct {
 }
 
 // BlueGreenObservation is the blue/green deployment view.
+//
+// Checked separates "the deployment lookup ran conclusively" from "a
+// deployment exists" (codex P0-3): a transient DescribeBlueGreenDeployments
+// error leaves Checked=false with Err set, and Exists=false then means
+// "unknown", NOT "vanished". Exists=false is only a fact — the switchover
+// is truly gone — when Checked=true (both source and target sides answered).
 type BlueGreenObservation struct {
-	Exists bool
-	Status string
+	Checked bool
+	Err     string
+	Exists  bool
+	Status  string
 	// PairsByBlue maps blue instance names to their green counterparts.
 	PairsByBlue map[string]string
 	GreenWriter string

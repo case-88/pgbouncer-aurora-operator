@@ -486,7 +486,7 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 	// Completion: the renamed green answers under the original name now.
 	world.discovery.Writer = "db-1"
 	world.rds = observe.RDSObservation{Outcome: observe.RDSOutcomeSuccess, Writer: "db-1",
-		BlueGreen: observe.BlueGreenObservation{Exists: true, Status: "SWITCHOVER_COMPLETED"}}
+		BlueGreen: observe.BlueGreenObservation{Checked: true, Exists: true, Status: "SWITCHOVER_COMPLETED"}}
 	h.reconcile("complete-and-return")
 	writer, _ = h.publishedDesired("writer")
 	if writer.DesiredGeneration != 5 || writer.BackendHosts[0] != "db-1.example" || writer.ApplyMode != contract.ApplyModeReload {
@@ -740,7 +740,7 @@ func TestAcceptanceCheckpointBeforePublishReissuesHold(t *testing.T) {
 
 	// A blue/green switch is in progress and its window was checkpointed.
 	world.rds.BlueGreen = observe.BlueGreenObservation{
-		Exists: true, Status: "SWITCHOVER_IN_PROGRESS",
+		Checked: true, Exists: true, Status: "SWITCHOVER_IN_PROGRESS",
 		PairsByBlue: map[string]string{"db-1": "db-1-green"}, GreenWriter: "db-1-green",
 		GreenInstances: map[string]observe.RDSInstance{
 			"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN"},
@@ -777,7 +777,7 @@ func TestAcceptanceCheckpointAfterPublishKeepsHolding(t *testing.T) {
 	h := newHarness(t, world)
 	h.reconcile("bootstrap")
 	world.rds.BlueGreen = observe.BlueGreenObservation{
-		Exists: true, Status: "SWITCHOVER_IN_PROGRESS",
+		Checked: true, Exists: true, Status: "SWITCHOVER_IN_PROGRESS",
 		PairsByBlue: map[string]string{"db-1": "db-1-green"}, GreenWriter: "db-1-green",
 		GreenInstances: map[string]observe.RDSInstance{
 			"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN"},
@@ -915,7 +915,7 @@ func TestAcceptanceReaderPartialPublishReissued(t *testing.T) {
 	world := steadyWorld()
 	world.discovery.Readers = []string{"db-0"}
 	world.rds.BlueGreen = observe.BlueGreenObservation{
-		Exists: true, Status: "SWITCHOVER_IN_PROGRESS",
+		Checked: true, Exists: true, Status: "SWITCHOVER_IN_PROGRESS",
 		PairsByBlue: map[string]string{"db-1": "db-1-green", "db-0": "db-0-green"},
 		GreenWriter: "db-1-green",
 		GreenInstances: map[string]observe.RDSInstance{
