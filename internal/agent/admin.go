@@ -19,6 +19,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // adminDatabase is PgBouncer's own admin pseudo-database: its clients are
@@ -198,4 +200,151 @@ func atoiField(s string) int {
 		return 0
 	}
 	return n
+}
+
+// minAdminConnections is the hard floor: PAUSE holds one connection for its
+// whole blocking duration while the sweep and the T1 force must run on
+// another. A single-connection pool would deadlock the pause phase behind
+// the very PAUSE the sweep exists to unblock, so startup opens at least two.
+const minAdminConnections = 2
+
+// DialPool opens the admin connection pool over pgx and probes the
+// KILL_CLIENT capability once from SHOW VERSION. It returns the pool, the
+// capability, and a close function for the owned connections. Opening fewer
+// than minAdminConnections is a startup failure — the pause phase needs two.
+// cmd/agent calls this to build the sidecar's Console.
+func DialPool(ctx context.Context, cfg Config) (*Pool, bool, func(), error) {
+	want := cfg.AdminConnections
+	if want < minAdminConnections {
+		want = minAdminConnections
+	}
+	database := cfg.AdminDatabase
+	if database == "" {
+		database = adminDatabase
+	}
+	// The admin connection is same-pod localhost (the sidecar talks to its
+	// own PgBouncer), so TLS is off by design.
+	dsn := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s sslmode=disable",
+		cfg.AdminHost, cfg.AdminPort, cfg.AdminUser, cfg.AdminPassword, database)
+
+	var conns []*pgx.Conn
+	closeAll := func() {
+		for _, conn := range conns {
+			_ = conn.Close(context.Background())
+		}
+	}
+	for i := 0; i < want; i++ {
+		conn, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			closeAll()
+			return nil, false, nil, fmt.Errorf("admin connection %d/%d: %w", i+1, want, err)
+		}
+		conns = append(conns, conn)
+	}
+
+	sessions := make([]Session, 0, len(conns))
+	for _, conn := range conns {
+		sessions = append(sessions, pgxSession(conn))
+	}
+	supported, err := detectKillClient(ctx, sessions[0])
+	if err != nil {
+		closeAll()
+		return nil, false, nil, fmt.Errorf("detect KILL_CLIENT support: %w", err)
+	}
+	return NewPool(sessions...), supported, closeAll, nil
+}
+
+// pgxSession adapts one pgx connection to the pool's Session shape. Exec runs
+// a statement; Query returns rows as string maps — PgBouncer's admin SHOW
+// output is all text, and ActiveClients/Databases read columns by name.
+func pgxSession(conn *pgx.Conn) Session {
+	return Session{
+		Exec: func(ctx context.Context, command string) error {
+			_, err := conn.Exec(ctx, command)
+			return err
+		},
+		Query: func(ctx context.Context, command string) ([]map[string]string, error) {
+			rows, err := conn.Query(ctx, command)
+			if err != nil {
+				return nil, err
+			}
+			defer rows.Close()
+			fields := rows.FieldDescriptions()
+			var out []map[string]string
+			for rows.Next() {
+				values, err := rows.Values()
+				if err != nil {
+					return nil, err
+				}
+				row := make(map[string]string, len(fields))
+				for i, field := range fields {
+					if i < len(values) && values[i] != nil {
+						row[string(field.Name)] = fmt.Sprintf("%v", values[i])
+					} else {
+						row[string(field.Name)] = ""
+					}
+				}
+				out = append(out, row)
+			}
+			return out, rows.Err()
+		},
+	}
+}
+
+// detectKillClient reads SHOW VERSION once and decides whether KILL_CLIENT is
+// available (PgBouncer >= 1.24). An unparsable version reads true: the T1
+// bare KILL cleans up if the per-client kills error, so optimism costs only a
+// few failed commands.
+func detectKillClient(ctx context.Context, s Session) (bool, error) {
+	rows, err := s.Query(ctx, "SHOW VERSION")
+	if err != nil {
+		return false, err
+	}
+	return killClientFromVersion(versionText(rows)), nil
+}
+
+// versionText pulls the version string out of SHOW VERSION output. The admin
+// command returns a single row whose column name has varied across PgBouncer
+// versions, so the first non-empty cell is taken.
+func versionText(rows []map[string]string) string {
+	for _, row := range rows {
+		for _, value := range row {
+			if strings.TrimSpace(value) != "" {
+				return value
+			}
+		}
+	}
+	return ""
+}
+
+// killClientFromVersion reports whether a PgBouncer version string is at least
+// 1.24 — the release that added KILL_CLIENT. "PgBouncer 1.24.0" and a bare
+// "1.24.1" both parse; anything unrecognized reads true.
+func killClientFromVersion(version string) bool {
+	major, minor, ok := parseVersion(version)
+	if !ok {
+		return true
+	}
+	if major != 1 {
+		return major > 1
+	}
+	return minor >= 24
+}
+
+// parseVersion finds the first dotted-number token, e.g. "1.24.0" inside
+// "PgBouncer 1.24.0".
+func parseVersion(version string) (int, int, bool) {
+	for _, field := range strings.Fields(version) {
+		field = strings.TrimLeft(field, "vV")
+		parts := strings.SplitN(field, ".", 3)
+		if len(parts) < 2 {
+			continue
+		}
+		major, err1 := strconv.Atoi(parts[0])
+		minor, err2 := strconv.Atoi(parts[1])
+		if err1 == nil && err2 == nil {
+			return major, minor, true
+		}
+	}
+	return 0, 0, false
 }

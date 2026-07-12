@@ -5,10 +5,16 @@ package agent
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 )
@@ -741,5 +747,172 @@ func TestRunnerReportStatsAugmentsLastAck(t *testing.T) {
 	}
 	if len(acks) != before {
 		t.Fatalf("a skipped tick must not post an ack: %+v", acks[before:])
+	}
+}
+
+func TestKillClientFromVersion(t *testing.T) {
+	cases := []struct {
+		version string
+		want    bool
+	}{
+		{"PgBouncer 1.24.0", true},
+		{"PgBouncer 1.24.1", true},
+		{"PgBouncer 1.23.1", false},
+		{"PgBouncer 1.21.0", false},
+		{"1.24", true},
+		{"v1.24.0", true},
+		{"PgBouncer 2.0.1", true},
+		{"PgBouncer 0.9.9", false},
+		{"unparsable garbage", true}, // unknown reads true; T1 force cleans up
+		{"", true},
+	}
+	for _, tc := range cases {
+		if got := killClientFromVersion(tc.version); got != tc.want {
+			t.Errorf("killClientFromVersion(%q) = %v, want %v", tc.version, got, tc.want)
+		}
+	}
+}
+
+func TestVersionTextTakesFirstNonEmptyCell(t *testing.T) {
+	rows := []map[string]string{{"blank": "", "version": "PgBouncer 1.24.0"}}
+	if got := versionText(rows); got != "PgBouncer 1.24.0" {
+		t.Fatalf("versionText = %q, want the version cell", got)
+	}
+	if got := versionText(nil); got != "" {
+		t.Fatalf("versionText(nil) = %q, want empty", got)
+	}
+}
+
+func TestMarkerRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "generation")
+
+	// A missing marker reads as 0, not an error.
+	if got, err := ReadMarker(path); err != nil || got != 0 {
+		t.Fatalf("ReadMarker(missing) = %d, %v; want 0, nil", got, err)
+	}
+
+	if err := WriteMarker(path, 42); err != nil {
+		t.Fatalf("WriteMarker: %v", err)
+	}
+	if got, err := ReadMarker(path); err != nil || got != 42 {
+		t.Fatalf("ReadMarker = %d, %v; want 42, nil", got, err)
+	}
+}
+
+// fakeReader stands in for the ConfigMap desired source.
+type fakeReader struct {
+	desired contract.Desired
+	ok      bool
+	err     error
+}
+
+func (f fakeReader) ReadDesired(context.Context) (contract.Desired, bool, error) {
+	return f.desired, f.ok, f.err
+}
+
+// The init container renders the first ini and records its generation.
+func TestRenderInitConfigWritesConfigAndMarker(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "pgbouncer.ini")
+	markerPath := filepath.Join(dir, "generation")
+	desired := contract.Desired{
+		ContractVersion:   contract.Version,
+		DesiredGeneration: 7,
+		Role:              contract.RoleWriter,
+		BackendHosts:      []string{"writer.example.com"},
+		BackendPort:       5432,
+		ApplyMode:         contract.ApplyModeReload,
+	}
+
+	if err := RenderInitConfig(context.Background(), fakeReader{desired: desired, ok: true}, configPath, markerPath); err != nil {
+		t.Fatalf("RenderInitConfig: %v", err)
+	}
+	if got, err := ReadMarker(markerPath); err != nil || got != 7 {
+		t.Fatalf("marker = %d, %v; want 7, nil", got, err)
+	}
+	// The rendered ini must be exactly what the sidecar would produce.
+	ini, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("read ini: %v", err)
+	}
+	if string(ini) != RenderINI(desired) {
+		t.Fatalf("rendered ini mismatch:\n%s", ini)
+	}
+}
+
+func TestRenderInitConfigWithNoDesiredWritesZeroMarker(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "pgbouncer.ini")
+	markerPath := filepath.Join(dir, "generation")
+
+	if err := RenderInitConfig(context.Background(), fakeReader{ok: false}, configPath, markerPath); err != nil {
+		t.Fatalf("RenderInitConfig: %v", err)
+	}
+	if got, err := ReadMarker(markerPath); err != nil || got != 0 {
+		t.Fatalf("marker = %d, %v; want 0, nil", got, err)
+	}
+	// No payload: the baked-in config is left in place (no ini written).
+	if _, err := os.ReadFile(configPath); !os.IsNotExist(err) {
+		t.Fatalf("expected no ini written when nothing is published, got err %v", err)
+	}
+}
+
+func TestKubeIOReadDesired(t *testing.T) {
+	valid, err := contract.EncodeDesired(contract.Desired{
+		DesiredGeneration: 3,
+		Role:              contract.RoleReader,
+		BackendHosts:      []string{"r1.example.com", "r2.example.com"},
+		BackendPort:       5432,
+		ApplyMode:         contract.ApplyModeReload,
+	})
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	client := fake.NewSimpleClientset(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sample-reader"},
+		Data:       map[string]string{contract.DesiredKey: string(valid)},
+	})
+	io := KubeIO{Client: client, Namespace: "default", ConfigMapName: "sample-reader"}
+
+	desired, ok, err := io.ReadDesired(context.Background())
+	if err != nil || !ok {
+		t.Fatalf("ReadDesired = ok %v, err %v; want ok, nil", ok, err)
+	}
+	if desired.DesiredGeneration != 3 || desired.Role != contract.RoleReader {
+		t.Fatalf("desired = %+v; want generation 3 reader", desired)
+	}
+
+	// A missing ConfigMap is ok=false, not an error.
+	missing := KubeIO{Client: client, Namespace: "default", ConfigMapName: "absent"}
+	if _, ok, err := missing.ReadDesired(context.Background()); ok || err != nil {
+		t.Fatalf("ReadDesired(absent) = ok %v, err %v; want false, nil", ok, err)
+	}
+}
+
+func TestKubeIOPostAck(t *testing.T) {
+	client := fake.NewSimpleClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sample-writer-abc"},
+	})
+	io := KubeIO{Client: client, Namespace: "default", PodName: "sample-writer-abc"}
+
+	ack := contract.Ack{AppliedGeneration: 5, State: contract.AckStateReady}
+	if err := io.PostAck(context.Background(), ack); err != nil {
+		t.Fatalf("PostAck: %v", err)
+	}
+
+	pod, err := client.CoreV1().Pods("default").Get(context.Background(), "sample-writer-abc", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get pod: %v", err)
+	}
+	raw, ok := pod.Annotations[contract.AckKey]
+	if !ok {
+		t.Fatalf("ack annotation not set; annotations=%v", pod.Annotations)
+	}
+	got, err := contract.ParseAck([]byte(raw))
+	if err != nil {
+		t.Fatalf("parse posted ack: %v", err)
+	}
+	if got.AppliedGeneration != 5 || got.State != contract.AckStateReady {
+		t.Fatalf("posted ack = %+v; want generation 5 ready", got)
 	}
 }

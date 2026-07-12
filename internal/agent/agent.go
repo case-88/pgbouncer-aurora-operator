@@ -5,10 +5,19 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
 
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 )
@@ -392,4 +401,137 @@ func sortedKeys(m map[string]string) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// Config is the in-pod agent's runtime configuration, assembled by cmd/agent
+// from flags and the downward API. It is transport-facing only — no topology
+// judgment lives here.
+type Config struct {
+	Namespace     string // POD_NAMESPACE: the ConfigMap and Pod live here.
+	PodName       string // POD_NAME: the sidecar patches its ack onto this Pod.
+	ConfigMapName string // the role ConfigMap: <cr>-writer / <cr>-reader.
+	ConfigPath    string // where the rendered ini is written for PgBouncer.
+	MarkerPath    string // generation marker the init container writes.
+
+	AdminHost        string
+	AdminPort        int
+	AdminUser        string
+	AdminPassword    string
+	AdminDatabase    string // PgBouncer's admin pseudo-database.
+	AdminConnections int    // pool size; DialPool forces it up to two.
+}
+
+// DesiredReader is the desired-payload source (the role ConfigMap). KubeIO
+// implements it against a live cluster; tests fake it.
+type DesiredReader interface {
+	ReadDesired(ctx context.Context) (contract.Desired, bool, error)
+}
+
+// WriteMarker records the generation the init container rendered so the
+// sidecar can seed its applied generation and skip a redundant startup
+// RELOAD. It is the durable trace of what config is already on disk.
+func WriteMarker(path string, generation int64) error {
+	return os.WriteFile(path, []byte(strconv.FormatInt(generation, 10)), 0o644)
+}
+
+// ReadMarker reads the generation the init container recorded. A missing or
+// empty marker reads as 0 (nothing applied yet), not an error: a Pod whose
+// init wrote no config simply starts from zero.
+func ReadMarker(path string) (int64, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	text := strings.TrimSpace(string(data))
+	if text == "" {
+		return 0, nil
+	}
+	return strconv.ParseInt(text, 10, 64)
+}
+
+// WriteConfigFile persists the rendered ini where PgBouncer reads it, for the
+// sidecar Applier. It is a local file write, deliberately outside the admin
+// deadline (see Applier.Apply).
+func WriteConfigFile(path string) func(string) error {
+	return func(ini string) error {
+		return os.WriteFile(path, []byte(ini), 0o644)
+	}
+}
+
+// RenderInitConfig is the init container's whole job: render the first
+// pgbouncer.ini from the current published payload and record its generation,
+// then exit so PgBouncer boots on it. The sidecar seeds its applied
+// generation from the marker and skips a redundant startup RELOAD. A
+// ConfigMap with no desired payload yet writes marker 0 and leaves the
+// baked-in config in place — the sidecar applies the first generation when it
+// appears. It is a few lines over RenderINI; the init container is the same
+// binary run with --init, not a separate file.
+func RenderInitConfig(ctx context.Context, reader DesiredReader, configPath, markerPath string) error {
+	desired, ok, err := reader.ReadDesired(ctx)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return WriteMarker(markerPath, 0)
+	}
+	if err := os.WriteFile(configPath, []byte(RenderINI(desired)), 0o644); err != nil {
+		return err
+	}
+	return WriteMarker(markerPath, desired.DesiredGeneration)
+}
+
+// KubeIO is the operator<->agent wire over a Kubernetes clientset: it reads
+// the role ConfigMap for the desired payload and patches the ack onto the
+// agent's own Pod. Nothing here judges topology.
+type KubeIO struct {
+	Client        kubernetes.Interface
+	Namespace     string
+	ConfigMapName string
+	PodName       string
+}
+
+// ReadDesired returns the current desired payload from the role ConfigMap. A
+// missing ConfigMap or a missing desired key is ok=false (nothing to apply
+// yet), not an error; a present-but-invalid payload is an error.
+func (k KubeIO) ReadDesired(ctx context.Context) (contract.Desired, bool, error) {
+	cm, err := k.Client.CoreV1().ConfigMaps(k.Namespace).Get(ctx, k.ConfigMapName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return contract.Desired{}, false, nil
+	}
+	if err != nil {
+		return contract.Desired{}, false, err
+	}
+	raw, ok := cm.Data[contract.DesiredKey]
+	if !ok || raw == "" {
+		return contract.Desired{}, false, nil
+	}
+	desired, err := contract.ParseDesired([]byte(raw))
+	if err != nil {
+		return contract.Desired{}, false, err
+	}
+	return desired, true, nil
+}
+
+// PostAck patches the ack JSON onto the Pod's own annotation. The Pod owns
+// this state: a strategic-merge patch touches only the one annotation, so a
+// replaced Pod starts with no ack and a deleted Pod takes its stale ack.
+func (k KubeIO) PostAck(ctx context.Context, ack contract.Ack) error {
+	data, err := contract.EncodeAck(ack)
+	if err != nil {
+		return err
+	}
+	patch, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"annotations": map[string]string{contract.AckKey: string(data)},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	_, err = k.Client.CoreV1().Pods(k.Namespace).Patch(
+		ctx, k.PodName, types.StrategicMergePatchType, patch, metav1.PatchOptions{})
+	return err
 }
