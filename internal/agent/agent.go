@@ -306,6 +306,15 @@ type Runner struct {
 	PostAck func(ctx context.Context, ack contract.Ack) error
 
 	applied int64
+	// ackedGen is the highest applied generation whose ack was actually
+	// delivered. It lags `applied` when a PostAck fails or when a seeded
+	// generation has not been acked yet.
+	ackedGen int64
+	// pendingAck holds an ack whose delivery failed; the next Step retries it
+	// FIRST and never re-runs Apply, so a generation's disruptive admin work
+	// (PAUSE/KILL/RELOAD) executes exactly once even when the ack PATCH is
+	// flaky (codex re-review P0).
+	pendingAck *contract.Ack
 	// lastAck is the most recent ack this Runner produced. ReportStats
 	// re-posts it augmented with a fresh SHOW DATABASES sample, so the load
 	// telemetry rides the real applied state (ready/holding/error) instead of
@@ -325,25 +334,68 @@ func (r *Runner) Applied() int64 { return r.applied }
 // generation on success. A no-op pass (nothing published, or already
 // applied) returns nil without touching PgBouncer.
 func (r *Runner) Step(ctx context.Context) error {
+	// Deliver a pending ack before any new work: a failed ack PATCH is retried
+	// on its own and never by re-applying the generation, so the disruptive
+	// admin work runs exactly once (codex re-review P0).
+	if r.pendingAck != nil {
+		if err := r.PostAck(ctx, *r.pendingAck); err != nil {
+			return err
+		}
+		if s := r.pendingAck.State; s == contract.AckStateReady || s == contract.AckStateHolding {
+			r.ackedGen = r.pendingAck.AppliedGeneration
+		}
+		r.pendingAck = nil
+	}
+
 	desired, ok, err := r.ReadDesired(ctx)
 	if err != nil {
 		return err
 	}
-	if !ok || desired.DesiredGeneration <= r.applied {
+	if !ok {
 		return nil
 	}
-	ack := r.Applier.Apply(ctx, desired)
-	r.lastAck = ack
-	if postErr := r.PostAck(ctx, ack); postErr != nil {
-		return postErr
+
+	if desired.DesiredGeneration <= r.applied {
+		// Already applied — including the generation the init container
+		// rendered and seeded from the marker. Post one ready ack so the
+		// operator sees the Pod converged without waiting for the stats tick
+		// (codex re-review P0); no admin reload runs, the config is on disk.
+		if r.ackedGen < r.applied {
+			r.deliver(ctx, contract.Ack{
+				SupportedContractVersion: contract.Version,
+				AppliedGeneration:        r.applied,
+				CurrentBackendHosts:      desired.BackendHosts,
+				State:                    contract.AckStateReady,
+			})
+		}
+		return nil
 	}
-	// A ready or holding ack means the generation is on the wire (holding
-	// is paused ON PURPOSE, awaiting a later resume generation). Only an
-	// error leaves the generation unapplied for the operator's T2 reclaim.
+
+	ack := r.Applier.Apply(ctx, desired)
+	// A ready or holding apply commits the generation IMMEDIATELY — its
+	// disruptive admin work has run and must not run again even if the ack
+	// PATCH below fails. Holding is paused ON PURPOSE, awaiting a later resume
+	// generation. Only an error leaves the generation unapplied for the
+	// operator's T2 reclaim.
 	if ack.State == contract.AckStateReady || ack.State == contract.AckStateHolding {
 		r.applied = desired.DesiredGeneration
 	}
+	r.deliver(ctx, ack)
 	return nil
+}
+
+// deliver posts an ack, stashing it for retry if the PATCH fails so the caller
+// never re-runs Apply just to redeliver.
+func (r *Runner) deliver(ctx context.Context, ack contract.Ack) {
+	r.lastAck = ack
+	if err := r.PostAck(ctx, ack); err != nil {
+		stash := ack
+		r.pendingAck = &stash
+		return
+	}
+	if ack.State == contract.AckStateReady || ack.State == contract.AckStateHolding {
+		r.ackedGen = ack.AppliedGeneration
+	}
 }
 
 // ReportStats re-posts the last ack augmented with a fresh SHOW DATABASES

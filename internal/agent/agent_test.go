@@ -602,6 +602,12 @@ func TestRunnerAppliesEachGenerationOnce(t *testing.T) {
 	if len(*calls) != 0 {
 		t.Fatalf("a seeded generation must not re-apply: %s", joined(*calls))
 	}
+	// But the seeded generation posts one ready ack immediately (no admin), so
+	// the operator sees the Pod converged without waiting for the stats tick.
+	if len(acks) != 1 || acks[0].AppliedGeneration != 3 || acks[0].State != contract.AckStateReady ||
+		len(acks[0].CurrentBackendHosts) != 1 {
+		t.Fatalf("seeded generation must post one ready ack with hosts: %+v", acks)
+	}
 
 	// Generation 4 (a reader host change): applied once, acked.
 	desired.DesiredGeneration = 4
@@ -611,15 +617,61 @@ func TestRunnerAppliesEachGenerationOnce(t *testing.T) {
 	if r.Applied() != 4 || joined(*calls) != "WRITE>RELOAD" {
 		t.Fatalf("gen 4 must apply once: applied=%d calls=%s", r.Applied(), joined(*calls))
 	}
-	// The same generation again is a no-op.
+	// The same generation again is a no-op (already applied AND already acked).
 	if err := r.Step(context.Background()); err != nil {
 		t.Fatalf("step: %v", err)
 	}
 	if joined(*calls) != "WRITE>RELOAD" {
 		t.Fatalf("an already-applied generation must not re-apply: %s", joined(*calls))
 	}
-	if len(acks) != 1 || acks[0].AppliedGeneration != 4 {
-		t.Fatalf("exactly one ack for gen 4: %+v", acks)
+	if len(acks) != 2 || acks[1].AppliedGeneration != 4 {
+		t.Fatalf("seeded ack (gen 3) then one ack for gen 4: %+v", acks)
+	}
+}
+
+// A failed ack PATCH must be retried on its own, never by re-applying the
+// generation — the disruptive PAUSE/KILL/RELOAD runs exactly once (codex
+// re-review P0).
+func TestRunnerRetriesAckWithoutReapplying(t *testing.T) {
+	fake := &fakePgBouncer{}
+	applier, calls, _ := fake.applier()
+	postFails := true
+	var posted []contract.Ack
+	r := &Runner{
+		Applier: applier,
+		ReadDesired: func(context.Context) (contract.Desired, bool, error) {
+			return contract.Desired{DesiredGeneration: 5, Role: contract.RoleWriter,
+				BackendHosts: []string{"10.0.0.42"}, BackendPort: 5432,
+				ApplyMode: contract.ApplyModeSwitch, DrainMillis: 1}, true, nil
+		},
+		PostAck: func(_ context.Context, a contract.Ack) error {
+			if postFails {
+				return errTest
+			}
+			posted = append(posted, a)
+			return nil
+		},
+	}
+
+	// First Step: the switch applies (PAUSE...RESUME) but the ack PATCH fails.
+	if err := r.Step(context.Background()); err != nil {
+		t.Fatalf("a failed ack must not fail the step: %v", err)
+	}
+	firstCalls := joined(*calls)
+	if !strings.Contains(firstCalls, "PAUSE") || r.Applied() != 5 {
+		t.Fatalf("the switch must apply and commit despite the ack failure: applied=%d calls=%s", r.Applied(), firstCalls)
+	}
+
+	// Second Step: the ack retries and succeeds — with NO further admin work.
+	postFails = false
+	if err := r.Step(context.Background()); err != nil {
+		t.Fatalf("step: %v", err)
+	}
+	if joined(*calls) != firstCalls {
+		t.Fatalf("a redelivered ack must not re-run the pause phase: before=%s after=%s", firstCalls, joined(*calls))
+	}
+	if len(posted) != 1 || posted[0].AppliedGeneration != 5 {
+		t.Fatalf("the ack must eventually post exactly once: %+v", posted)
 	}
 }
 
