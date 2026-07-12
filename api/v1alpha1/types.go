@@ -275,6 +275,26 @@ const (
 	ReaderSetRemoved    ReaderSetPhase = "Removed"
 )
 
+// FallbackPhase is the reader-fallback display vocabulary (plan 7.5).
+// +kubebuilder:validation:Enum=Inactive;Entering;Active;Exiting
+type FallbackPhase string
+
+const (
+	FallbackInactive FallbackPhase = "Inactive"
+	FallbackEntering FallbackPhase = "Entering"
+	FallbackActive   FallbackPhase = "Active"
+	FallbackExiting  FallbackPhase = "Exiting"
+)
+
+// AgentUpgradePhase and TransitionStatus.Phase stay raw string for now, on
+// purpose (codex phase-enum scope decision, 2026-07-12):
+//   - AgentUpgradePhase: the agent-upgrade scenario is built in Phase 6/7;
+//     its phase vocabulary (lifecycle + the contract-safety ladder) is
+//     finalized then, so the enum lands with the machine.
+//   - TransitionStatus.Phase: a CROSS-scenario one-line headline that holds
+//     whichever active scenario's phase, so it cannot be one scenario's
+//     enum — a permanent, documented exception.
+
 // FailoverStatus projects the failover scenario. OldWriter and SwitchedAt
 // double as the durable window record (coordinate and time facts, the
 // same status exception the streaks use — the phase stays display-only):
@@ -323,8 +343,8 @@ type ReaderSetStatus struct {
 
 // FallbackStatus projects the reader-to-writer fallback.
 type FallbackStatus struct {
-	Phase        string `json:"phase,omitempty"`
-	TargetWriter string `json:"targetWriter,omitempty"`
+	Phase        FallbackPhase `json:"phase,omitempty"`
+	TargetWriter string        `json:"targetWriter,omitempty"`
 }
 
 // RDSOutcomeStatus records the last RDS observation outcome
