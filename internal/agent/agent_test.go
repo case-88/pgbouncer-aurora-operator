@@ -115,9 +115,8 @@ type testError struct{}
 
 func (*testError) Error() string { return "boom" }
 
-func (f *fakePgBouncer) Reload(context.Context) error      { return f.step("RELOAD") }
-func (f *fakePgBouncer) Resume(context.Context) error      { return f.step("RESUME") }
-func (f *fakePgBouncer) ForceResume(context.Context) error { return f.step("RESUME") }
+func (f *fakePgBouncer) Reload(context.Context) error { return f.step("RELOAD") }
+func (f *fakePgBouncer) Resume(context.Context) error { return f.step("RESUME") }
 
 func (f *fakePgBouncer) Pause(ctx context.Context) error {
 	f.mu.Lock()
@@ -456,53 +455,66 @@ func (s *stuckPgBouncer) KillClient(_ context.Context, id int64) error {
 }
 func (s *stuckPgBouncer) ActiveClients(context.Context) ([]int64, error) { return []int64{7}, nil }
 
-// Two-session routing: a mid-switch failure force-resumes on the OBSERVE
-// session so it never queues behind a PAUSE holding the control session.
-func TestApplyMidSwitchFailureUsesObserveSessionResume(t *testing.T) {
-	c := &sessionRecorder{}
+// The connection pool is load-bearing: PAUSE blocks holding ONE
+// connection, and the KILL_CLIENT sweep that unblocks it MUST run on
+// another free connection. With two lanes the switch completes; a single
+// lane would deadlock the sweep behind the very PAUSE it is meant to
+// unblock (codex re-review; the two-session / pool design).
+func TestApplyPoolLetsTheSweepRunWhilePauseBlocks(t *testing.T) {
+	shared := &poolAdmin{actives: []int64{7}, release: make(chan struct{})}
+	sess := func() Session { return Session{Exec: shared.exec, Query: shared.query} }
 	applier := Applier{
-		Console: AdminConsole{
-			Control: Session{Exec: c.control},
-			Observe: Session{Exec: c.observe, Query: c.query},
-		},
-		WriteConfig: func(string) error { return errTest }, // fail after PAUSE
+		Console:     AdminConsole{Pool: NewPool(sess(), sess())},
+		WriteConfig: func(string) error { return nil },
 		Sleep:       func(time.Duration) {},
 		Now:         time.Now,
 	}
 	ack := applier.Apply(context.Background(), contract.Desired{
-		DesiredGeneration: 9, Role: contract.RoleWriter,
+		DesiredGeneration: 5, Role: contract.RoleWriter,
 		BackendHosts: []string{"db-1.example"}, BackendPort: 5432,
-		ApplyMode: contract.ApplyModeSwitch, PausePhaseTimeoutMillis: 200, TimeoutSeconds: 1,
+		ApplyMode: contract.ApplyModeSwitch, DrainMillis: 1, PausePhaseTimeoutMillis: 2000, TimeoutSeconds: 5,
 	})
-	if ack.State != contract.AckStateError {
-		t.Fatalf("a mid-switch write failure must error: %#v", ack)
-	}
-	if !c.observeSawResume {
-		t.Fatalf("the emergency resume must run on the OBSERVE session, not the blocked control")
-	}
-	if c.controlSawResume {
-		t.Fatalf("the emergency resume must NOT run on the control session (it holds the PAUSE)")
+	if ack.State != contract.AckStateReady {
+		t.Fatalf("the sweep on a free lane must unblock PAUSE and complete the switch: %#v", ack)
 	}
 }
 
-// sessionRecorder records which session each command ran on.
-type sessionRecorder struct {
-	controlSawResume bool
-	observeSawResume bool
+// poolAdmin is a shared admin state behind every pool connection: PAUSE
+// blocks until the active clients are swept away.
+type poolAdmin struct {
+	mu       sync.Mutex
+	actives  []int64
+	released bool
+	release  chan struct{}
 }
 
-func (r *sessionRecorder) control(_ context.Context, cmd string) error {
-	if cmd == "RESUME" {
-		r.controlSawResume = true
+func (a *poolAdmin) exec(ctx context.Context, cmd string) error {
+	if cmd == "PAUSE" {
+		select {
+		case <-a.release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
-	return nil // PAUSE returns cleanly (no active clients to block)
-}
-func (r *sessionRecorder) observe(_ context.Context, cmd string) error {
-	if cmd == "RESUME" {
-		r.observeSawResume = true
+	if strings.HasPrefix(cmd, "KILL_CLIENT") {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.actives = nil
+		if !a.released {
+			a.released = true
+			close(a.release)
+		}
 	}
 	return nil
 }
-func (r *sessionRecorder) query(context.Context, string) ([]map[string]string, error) {
-	return nil, nil
+
+func (a *poolAdmin) query(context.Context, string) ([]map[string]string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var rows []map[string]string
+	for _, id := range a.actives {
+		rows = append(rows, map[string]string{"id": fmt.Sprintf("%d", id), "state": "active", "database": "app"})
+	}
+	return rows, nil
 }

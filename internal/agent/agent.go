@@ -203,12 +203,12 @@ func (a Applier) pausePhase(ctx context.Context, d contract.Desired) error {
 	}
 }
 
-// bestEffortResume unfreezes PgBouncer after a mid-switch failure via the
-// OBSERVE session (ForceResume), because a PAUSE may still be holding the
-// control session — a plain Resume there would queue behind it. The error
-// path already reports the real failure; a resume failure here adds nothing.
+// bestEffortResume unfreezes PgBouncer after a mid-switch failure. Resume
+// draws a FREE pool connection, so it never queues behind a PAUSE still
+// holding another one. The error path already reports the real failure; a
+// resume failure here adds nothing.
 func (a Applier) bestEffortResume(ctx context.Context) {
-	_ = a.Console.ForceResume(ctx)
+	_ = a.Console.Resume(ctx)
 }
 
 // RenderINI builds the complete pgbouncer.ini for one Desired payload.
