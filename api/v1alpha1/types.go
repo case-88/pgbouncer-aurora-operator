@@ -81,13 +81,12 @@ type DiscoverySpec struct {
 	Timeout        metav1.Duration `json:"timeout,omitempty"`
 }
 
-// RDSSpec configures the RDS API observation (periodic loop + ticketed
-// synchronous calls; plan section 5.1).
+// RDSSpec configures the RDS API observation (plan section 5.1). The
+// refresh and urgent intervals are operator-wide flags, not CR fields.
 type RDSSpec struct {
-	Enabled     bool            `json:"enabled,omitempty"`
-	Region      string          `json:"region,omitempty"`
-	Timeout     metav1.Duration `json:"timeout,omitempty"`
-	MinInterval metav1.Duration `json:"minInterval,omitempty"`
+	Enabled bool            `json:"enabled,omitempty"`
+	Region  string          `json:"region,omitempty"`
+	Timeout metav1.Duration `json:"timeout,omitempty"`
 }
 
 // MonitorSpec configures the direct backend checks.

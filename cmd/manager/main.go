@@ -22,11 +22,16 @@ func main() {
 	var metricsAddr, probeAddr string
 	var enableLeaderElection bool
 	var rdsRatePerSecond int
+	var rdsRefreshInterval, rdsUrgentInterval time.Duration
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "metrics endpoint address")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "health probe endpoint address")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", true, "enable leader election")
 	flag.IntVar(&rdsRatePerSecond, "rds-rate-per-second", observe.DefaultRDSRatePerSecond,
 		"operator-wide ceiling on synchronous RDS API observations per second")
+	flag.DurationVar(&rdsRefreshInterval, "rds-refresh-interval", observe.DefaultRDSRefreshInterval,
+		"steady per-cluster RDS observation cadence")
+	flag.DurationVar(&rdsUrgentInterval, "rds-urgent-interval", observe.DefaultRDSUrgentInterval,
+		"per-cluster floor between RDS observations while a blue/green window is open")
 	opts := zap.Options{}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -69,7 +74,9 @@ func main() {
 					Now:    time.Now,
 					MinGap: time.Second / time.Duration(max(rdsRatePerSecond, 1)),
 				},
-				Now: time.Now,
+				Now:             time.Now,
+				RefreshInterval: rdsRefreshInterval,
+				UrgentInterval:  rdsUrgentInterval,
 			},
 			Now: time.Now,
 		},

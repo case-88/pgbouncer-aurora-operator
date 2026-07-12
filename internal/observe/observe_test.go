@@ -300,3 +300,34 @@ func TestRDSObserveDisabledIsAbsent(t *testing.T) {
 		t.Fatalf("a disabled source is absent, not an outcome: %+v (%d calls)", got, api.calls)
 	}
 }
+
+// The two per-cluster floors: the steady refresh interval gates normal
+// passes, and an open blue/green window (a durable coordinate fact on
+// status) switches the ask to the shorter urgent floor — the immediate
+// path of plan 5.1, on the same ticket authority.
+func TestRDSObserveUrgentFloorWhileWindowOpen(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	api := &fakeRDSAPI{
+		clusters: map[string]rdstypes.DBCluster{"pg-poc": {
+			DBClusterMembers: []rdstypes.DBClusterMember{
+				{DBInstanceIdentifier: aws.String("db-1"), IsClusterWriter: aws.Bool(true)},
+			},
+		}},
+	}
+	discovery := rdsTestDiscovery(api, func() time.Time { return now })
+	cr := rdsTestResource(time.Second)
+
+	if got := discovery.Observe(context.Background(), cr); got.Outcome != RDSOutcomeSuccess {
+		t.Fatalf("first observation must be granted: %+v", got)
+	}
+
+	now = now.Add(5 * time.Second)
+	if got := discovery.Observe(context.Background(), cr); got.Outcome != RDSOutcomeSkipped {
+		t.Fatalf("five seconds is inside the steady refresh interval: %q", got.Outcome)
+	}
+
+	cr.Status.BlueGreen.Source = "db-1.example"
+	if got := discovery.Observe(context.Background(), cr); got.Outcome != RDSOutcomeSuccess {
+		t.Fatalf("an open window must apply the urgent floor: %+v", got)
+	}
+}

@@ -25,11 +25,15 @@ import (
 )
 
 const (
-	// DefaultRDSMinInterval is the per-cluster floor between two granted
-	// observations when the spec does not set one. This axis is NOT the
-	// global rate: it stops one fast-requeuing cluster from wasting calls
-	// (and from eating every other cluster's share of the global budget).
-	DefaultRDSMinInterval = 5 * time.Second
+	// DefaultRDSRefreshInterval is the steady per-cluster observation
+	// cadence — the periodic loop's period, an operator flag. This axis
+	// is NOT the global rate: it stops one fast-requeuing cluster from
+	// wasting calls (and from eating other clusters' global budget).
+	DefaultRDSRefreshInterval = time.Minute
+	// DefaultRDSUrgentInterval is the per-cluster floor while a scenario
+	// needs fresh control-plane answers NOW (an open blue/green window) —
+	// the immediate path's minimum spacing, an operator flag.
+	DefaultRDSUrgentInterval = 5 * time.Second
 	// DefaultRDSTimeout bounds one whole observation (all describe calls
 	// share the deadline) so a slow control plane cannot hold a reconcile.
 	DefaultRDSTimeout = 3 * time.Second
@@ -112,6 +116,11 @@ func (t *RDSTickets) TryAcquire(cluster string, minInterval time.Duration) (rele
 type RDSDiscovery struct {
 	Tickets *RDSTickets
 	Now     func() time.Time
+	// RefreshInterval is the steady per-cluster cadence and
+	// UrgentInterval the floor while a scenario needs fresh answers now.
+	// Both come from operator flags; zero means the default.
+	RefreshInterval time.Duration
+	UrgentInterval  time.Duration
 	// NewAPI builds a region-bound client. Tests inject it; nil means the
 	// real AWS SDK with its default credential chain.
 	NewAPI func(ctx context.Context, region string) (RDSAPI, error)
@@ -126,16 +135,27 @@ func (d *RDSDiscovery) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 		return RDSObservation{}
 	}
 	cluster := cr.Spec.Discovery.ClusterName
-	minInterval := cr.Spec.RDS.MinInterval.Duration
-	if minInterval <= 0 {
-		minInterval = DefaultRDSMinInterval
+	// The periodic path: the steady refresh interval floors every ask.
+	// The immediate path: while the blue/green window record (a durable
+	// coordinate fact in status, never a phase) says a switch is on, the
+	// shorter urgent floor applies — this IS the scenario-driven
+	// synchronous call of plan 5.1, on the same ticket authority.
+	floor := d.RefreshInterval
+	if floor <= 0 {
+		floor = DefaultRDSRefreshInterval
+	}
+	if cr.Status.BlueGreen.Source != "" {
+		floor = d.UrgentInterval
+		if floor <= 0 {
+			floor = DefaultRDSUrgentInterval
+		}
 	}
 	timeout := cr.Spec.RDS.Timeout.Duration
 	if timeout <= 0 {
 		timeout = DefaultRDSTimeout
 	}
 
-	release, denied := d.Tickets.TryAcquire(cluster, minInterval)
+	release, denied := d.Tickets.TryAcquire(cluster, floor)
 	if denied != "" {
 		return RDSObservation{Outcome: denied}
 	}
