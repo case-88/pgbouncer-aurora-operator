@@ -64,9 +64,12 @@ func Decide(s observe.Snapshot) Decision {
 	writer := DecideWriter(s, d.Evidence, blueGreen)
 	// Writer payload owner, one per pass: blue/green confirmed > failover
 	// > steady (plan 7.7). The merge reads verdict fields only.
-	if blueGreen.OwnsWriter {
+	if blueGreen.OwnsWriter && !blueGreen.Suspected {
 		d.Writer = blueGreen.Target
 	} else {
+		// A suspected window yields the writer to the failover verdict: an
+		// unconfirmed failover holds the last-known-good (empty target), a
+		// confirmed one fires the switch (plan 7.7, codex P1-3).
 		d.Writer = writer.Target
 	}
 	readers := DecideReaders(s, d.Evidence, d.Writer, writer)
@@ -178,8 +181,8 @@ func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers
 			Removed: readers.Removed,
 		},
 		Desired: v1alpha1.RolePairStatus{
-			Writer: v1alpha1.RoleDesiredStatus{Hosts: append([]string(nil), d.Writer.Desired.BackendHosts...)},
-			Reader: v1alpha1.RoleDesiredStatus{Hosts: append([]string(nil), d.Reader.Desired.BackendHosts...)},
+			Writer: v1alpha1.RoleDesiredStatus{Hosts: desiredHosts(d.Writer, s.Published.Writer)},
+			Reader: v1alpha1.RoleDesiredStatus{Hosts: desiredHosts(d.Reader, s.Published.Reader)},
 		},
 		Applied: v1alpha1.AppliedPairStatus{
 			Writer: appliedFor(s.Workloads.Writer, s.Published.Writer),
@@ -187,6 +190,20 @@ func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers
 		},
 		RDSObservation: rdsOutcomeStatus(s),
 	}
+}
+
+// desiredHosts is the status view of a role's desired hosts: this pass's
+// target when it publishes, otherwise the last-known-good published payload
+// so a no-publish pass (Conflict/Unknown) does not blank the status while
+// the ConfigMap keeps serving (codex P2-1).
+func desiredHosts(target RoleTarget, published observe.RolePublished) []string {
+	if target.Publish {
+		return append([]string(nil), target.Desired.BackendHosts...)
+	}
+	if published.Exists {
+		return append([]string(nil), published.Desired.BackendHosts...)
+	}
+	return nil
 }
 
 // failoverStatus projects the failover verdict; OldWriter/SwitchedAt

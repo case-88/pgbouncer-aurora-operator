@@ -988,3 +988,57 @@ func TestBlueGreenDurableGreenClearsOnConclusiveAbsence(t *testing.T) {
 		t.Fatalf("a conclusive absence must clear the durable green record: %+v", green)
 	}
 }
+
+// P1-3: a suspected window (source 1 only) yields the writer to a
+// CONFIRMED failover — a real blue-internal writer change past threshold
+// wins — while a confirmed window (source 0/RDS/source 2) holds it.
+func TestBlueGreenSuspicionYieldsToConfirmedFailover(t *testing.T) {
+	// Suspected: deployment present, blue writer write-locked, no switch
+	// evidence. The failover streak is armed and past threshold.
+	s := snapshotWith(func(s *observe.Snapshot) {
+		s.Resource = &v1alpha1.PgBouncerAurora{}
+		s.Resource.Spec.Discovery.Port = 5432
+		s.Published.Writer = observe.RolePublished{Exists: true, Desired: contract.Desired{
+			ContractVersion: 1, DesiredGeneration: 1, Role: contract.RoleWriter,
+			BackendHosts: []string{"db-1.abc.example"}, BackendPort: 5432, ApplyMode: contract.ApplyModeReload,
+		}}
+		s.Discovery.Endpoints = map[string]string{"db-1": "db-1.abc.example", "db-3": "db-3.abc.example"}
+		s.Discovery.Port = 5432
+		s.RDS.BlueGreen = observe.BlueGreenObservation{Checked: true, Exists: true, Status: "AVAILABLE"}
+		// A real blue-internal failover: the writer moved to db-3, confirmed.
+		s.Discovery.Writer = "db-3"
+		s.RDS.Writer = "db-3"
+		s.Monitor.Hosts = map[string]observe.HostCheck{
+			"db-1": {Reachable: true, ReadOnly: true}, // old writer write-locked (source 1)
+			"db-3": {Reachable: true},                 // new writer
+		}
+		s.Resource.Status.Topology.Streaks.WriterChange = 1 // one prior change pass
+	})
+	bg := DecideBlueGreen(s, DecideEvidence(s))
+	if !bg.Suspected {
+		t.Fatalf("source 1 with a deployment must suspect: %+v", bg)
+	}
+	writer := DecideWriter(s, DecideEvidence(s), bg)
+	if writer.Phase != "Switching" || !writer.Target.Publish {
+		t.Fatalf("a confirmed failover must beat a mere suspicion: %+v", writer)
+	}
+	if writer.Target.Desired.BackendHosts[0] != "db-3.abc.example" {
+		t.Fatalf("failover must switch to the new writer: %+v", writer.Target.Desired)
+	}
+}
+
+// P1-5c: an asymmetric deployment with no green reader falls the reader
+// list back to the green writer coordinate — never an empty list.
+func TestBlueGreenReaderFallsBackToGreenWriterWhenNoGreenReader(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		view := blueGreenView("SWITCHOVER_IN_PROGRESS") // only db-1-green (the writer)
+		s.RDS.BlueGreen = view
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if !verdict.OwnsReader || !verdict.Reader.Publish {
+		t.Fatalf("no green reader must still route reads, not blank them: %+v", verdict.Reader)
+	}
+	if verdict.Reader.Desired.BackendHosts[0] != "db-1-green.abc.example" {
+		t.Fatalf("reads must fall back to the green writer coordinate: %+v", verdict.Reader.Desired)
+	}
+}

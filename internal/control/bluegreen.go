@@ -47,7 +47,11 @@ type BlueGreenVerdict struct {
 	// blue/green confirmed outranks failover). While true, the failover
 	// scenario treats writer movement as switchover shake, not a failover.
 	OwnsWriter bool
-	Target     RoleTarget
+	// Suspected marks a source-1-only window (no switch-state confirmation
+	// yet): it suppresses a LOW-confidence failover but yields to a
+	// CONFIRMED one (plan 7.7, codex P1-3).
+	Suspected bool
+	Target    RoleTarget
 	// OwnsReader claims the reader payload too: on the jump the readers
 	// follow the writer to their green pair coordinates (plan 7.6).
 	OwnsReader bool
@@ -140,6 +144,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 			// only on real confirmation (entry OR).
 			return BlueGreenVerdict{
 				OwnsWriter: true,
+				Suspected:  true,
 				Phase:      "Suspected",
 				Source:     source,
 				Tick:       tickWindow,
@@ -183,16 +188,18 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 			// the jump, a blue-internal failover repoints the source (pair
 			// realignment, plan 7.6): the window keeps command, but the
 			// coordinate it will return to must track the live blue writer.
-			verdict.Source = reanchorSource(s, verdict.Source)
+			verdict.Source = reanchorSource(s, evidence, verdict.Source)
 			if len(view.GreenInstances) > 0 {
 				return switchToGreen(s, verdict, view)
 			}
 			verdict.Phase = "Confirmed"
 			return verdict
 		case source1WriteLock(s):
-			// Still only suspected — keep suppressing failover, keep the
-			// source anchored to the live blue writer, do not jump.
-			verdict.Source = reanchorSource(s, verdict.Source)
+			// Still only suspected — keep suppressing a low-confidence
+			// failover, keep the source anchored to the live blue writer,
+			// do not jump.
+			verdict.Source = reanchorSource(s, evidence, verdict.Source)
+			verdict.Suspected = true
 			verdict.Phase = "Suspected"
 			return verdict
 		default:
@@ -371,7 +378,15 @@ func greenReaderHosts(s observe.Snapshot, view observe.BlueGreenObservation) []s
 func greenReaderTarget(s observe.Snapshot, view observe.BlueGreenObservation) RoleTarget {
 	hosts := greenReaderHosts(s, view)
 	if len(hosts) == 0 {
-		return RoleTarget{}
+		// No green reader (an asymmetric deployment with readers only on
+		// blue): fall back to the green WRITER coordinate so reads route to
+		// it — never an empty reader list (the rule shared with reader
+		// fallback, plan 7.5, codex P1-5c).
+		if writer, ok := view.GreenInstances[view.GreenWriter]; ok && writer.Endpoint != "" {
+			hosts = []string{greenCoordinate(s, view.GreenWriter, writer.Endpoint)}
+		} else {
+			return RoleTarget{}
+		}
 	}
 	target := readerTargetFromHosts(s, hosts, RoleTarget{})
 	target.Desired.ApplyMode = contract.ApplyModeSwitch
@@ -490,9 +505,15 @@ func source1WriteLock(s observe.Snapshot) bool {
 // live blue writer when a blue-internal failover moved it (plan 7.6, pair
 // realignment). Only a confirmed, writable, reachable new writer wins;
 // anything less keeps the current anchor.
-func reanchorSource(s observe.Snapshot, current string) string {
+func reanchorSource(s observe.Snapshot, evidence EvidenceVerdict, current string) string {
 	writer := s.Discovery.Writer
 	if writer == "" || writer == instanceNameOf(current) {
+		return current
+	}
+	// Two-source confirmation, not a single-pass flicker (plan 7.6): only a
+	// Confirmed evidence writer — two independent observations agreeing —
+	// re-anchors the source. A raw discovery blip does not move it.
+	if evidence.Confidence != ConfidenceConfirmed || evidence.Writer != writer {
 		return current
 	}
 	check, ok := s.Monitor.Hosts[writer]

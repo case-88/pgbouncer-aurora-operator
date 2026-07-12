@@ -88,11 +88,13 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 		verdict.Tick = tickWindow
 	}
 
-	// An open blue/green window owns the writer (plan 7.7): discovery
+	// A CONFIRMED blue/green window owns the writer (plan 7.7): discovery
 	// writer movement during a switchover is switchover shake, not a
-	// failover. The streak freezes — those passes are not evidence of a
-	// writer change, and they must not spend it either.
-	if blueGreen.OwnsWriter {
+	// failover. The streak freezes. A merely SUSPECTED window (source 1
+	// only) does NOT hold — it suppresses a low-confidence failover simply
+	// by the streak not reaching threshold, but a confirmed failover (a
+	// real blue-internal writer change past threshold) still fires (P1-3).
+	if blueGreen.OwnsWriter && !blueGreen.Suspected {
 		verdict.Phase = "Held"
 		return verdict
 	}

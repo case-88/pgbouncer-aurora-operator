@@ -51,8 +51,10 @@ func WriteStatus(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAur
 	if err := c.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}, fresh); err != nil {
 		return fmt.Errorf("read cr for status: %w", err)
 	}
-	projected.Desired.Writer.Generation = writer.Generation
-	projected.Desired.Reader.Generation = reader.Generation
+	// Stamp the generation this pass published; on a no-publish pass keep
+	// the last-known-good generation already on status (codex P2-1).
+	projected.Desired.Writer.Generation = stampGeneration(writer, fresh.Status.Desired.Writer.Generation)
+	projected.Desired.Reader.Generation = stampGeneration(reader, fresh.Status.Desired.Reader.Generation)
 	if equality.Semantic.DeepEqual(fresh.Status, projected) {
 		return nil
 	}
@@ -61,4 +63,13 @@ func WriteStatus(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAur
 		return fmt.Errorf("write status: %w", err)
 	}
 	return nil
+}
+
+// stampGeneration reports the generation to record: the one this pass
+// published, or the last-known-good when nothing published.
+func stampGeneration(report PublishReport, lastKnownGood int64) int64 {
+	if report.Generation > 0 {
+		return report.Generation
+	}
+	return lastKnownGood
 }
