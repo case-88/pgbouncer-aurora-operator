@@ -3,6 +3,7 @@
 package agent
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -114,10 +115,10 @@ type testError struct{}
 
 func (*testError) Error() string { return "boom" }
 
-func (f *fakePgBouncer) Reload() error { return f.step("RELOAD") }
-func (f *fakePgBouncer) Resume() error { return f.step("RESUME") }
+func (f *fakePgBouncer) Reload(context.Context) error { return f.step("RELOAD") }
+func (f *fakePgBouncer) Resume(context.Context) error { return f.step("RESUME") }
 
-func (f *fakePgBouncer) Pause() error {
+func (f *fakePgBouncer) Pause(ctx context.Context) error {
 	f.mu.Lock()
 	err := f.stepLocked("PAUSE")
 	blocked := len(f.actives) > 0 && !f.released
@@ -126,12 +127,16 @@ func (f *fakePgBouncer) Pause() error {
 		return err
 	}
 	if blocked {
-		<-f.release
+		select {
+		case <-f.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	return nil
 }
 
-func (f *fakePgBouncer) Kill() error {
+func (f *fakePgBouncer) Kill(context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	err := f.stepLocked("KILL")
@@ -140,13 +145,13 @@ func (f *fakePgBouncer) Kill() error {
 	return err
 }
 
-func (f *fakePgBouncer) ActiveClients() ([]int64, error) {
+func (f *fakePgBouncer) ActiveClients(context.Context) ([]int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]int64(nil), f.actives...), nil
 }
 
-func (f *fakePgBouncer) KillClient(id int64) error {
+func (f *fakePgBouncer) KillClient(_ context.Context, id int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.stepLocked(fmt.Sprintf("KILL_CLIENT %d", id)); err != nil {
@@ -214,7 +219,7 @@ func hasCall(calls []string, want string) bool {
 func TestApplyReloadNeverTouchesClientConnections(t *testing.T) {
 	fake := &fakePgBouncer{}
 	applier, calls, _ := fake.applier()
-	ack := applier.Apply(contract.Desired{
+	ack := applier.Apply(context.Background(), contract.Desired{
 		DesiredGeneration: 4,
 		Role:              contract.RoleReader,
 		BackendHosts:      []string{"db-0.example", "db-2.example"},
@@ -232,7 +237,7 @@ func TestApplyReloadNeverTouchesClientConnections(t *testing.T) {
 func TestApplySwitchRunsTheExactSequenceWithDrain(t *testing.T) {
 	fake := &fakePgBouncer{}
 	applier, calls, sleeps := fake.applier()
-	ack := applier.Apply(contract.Desired{
+	ack := applier.Apply(context.Background(), contract.Desired{
 		DesiredGeneration: 9,
 		Role:              contract.RoleWriter,
 		BackendHosts:      []string{"db-1.example"},
@@ -254,7 +259,7 @@ func TestApplySwitchRunsTheExactSequenceWithDrain(t *testing.T) {
 func TestApplyMidSwitchFailureResumesAndReportsError(t *testing.T) {
 	fake := &fakePgBouncer{failOn: "WRITE"}
 	applier, calls, _ := fake.applier()
-	ack := applier.Apply(contract.Desired{
+	ack := applier.Apply(context.Background(), contract.Desired{
 		DesiredGeneration: 9,
 		Role:              contract.RoleWriter,
 		BackendHosts:      []string{"db-1.example"},
@@ -278,7 +283,7 @@ func TestApplyMidSwitchFailureResumesAndReportsError(t *testing.T) {
 func TestApplyHoldStopsBeforeResume(t *testing.T) {
 	fake := &fakePgBouncer{}
 	applier, calls, sleeps := fake.applier()
-	ack := applier.Apply(contract.Desired{
+	ack := applier.Apply(context.Background(), contract.Desired{
 		DesiredGeneration: 5,
 		Role:              contract.RoleWriter,
 		BackendHosts:      []string{"10.0.0.42"},
@@ -300,7 +305,7 @@ func TestApplyHoldStopsBeforeResume(t *testing.T) {
 func TestApplyResumeOnlyReleases(t *testing.T) {
 	fake := &fakePgBouncer{}
 	applier, calls, _ := fake.applier()
-	ack := applier.Apply(contract.Desired{
+	ack := applier.Apply(context.Background(), contract.Desired{
 		DesiredGeneration: 6,
 		Role:              contract.RoleWriter,
 		BackendHosts:      []string{"10.0.0.42"},
@@ -320,7 +325,7 @@ func TestApplyResumeOnlyReleases(t *testing.T) {
 func TestApplyResumeRetriesBeforeGivingUp(t *testing.T) {
 	flaky := &fakePgBouncer{failOn: "RESUME", failLimit: 1}
 	applier, calls, _ := flaky.applier()
-	ack := applier.Apply(contract.Desired{
+	ack := applier.Apply(context.Background(), contract.Desired{
 		DesiredGeneration: 6,
 		Role:              contract.RoleWriter,
 		BackendHosts:      []string{"10.0.0.42"},
@@ -336,7 +341,7 @@ func TestApplyResumeRetriesBeforeGivingUp(t *testing.T) {
 
 	dead := &fakePgBouncer{failOn: "RESUME"}
 	applier, calls, _ = dead.applier()
-	ack = applier.Apply(contract.Desired{
+	ack = applier.Apply(context.Background(), contract.Desired{
 		DesiredGeneration: 6,
 		Role:              contract.RoleWriter,
 		BackendHosts:      []string{"10.0.0.42"},
@@ -357,7 +362,7 @@ func TestApplyResumeRetriesBeforeGivingUp(t *testing.T) {
 func TestApplyPausePhaseSweepsOnlyActiveClients(t *testing.T) {
 	fake := &fakePgBouncer{actives: []int64{7, 9}}
 	applier, calls, _ := fake.applier()
-	ack := applier.Apply(contract.Desired{
+	ack := applier.Apply(context.Background(), contract.Desired{
 		DesiredGeneration:       5,
 		Role:                    contract.RoleWriter,
 		BackendHosts:            []string{"10.0.0.42"},
@@ -386,7 +391,7 @@ func TestApplyPausePhaseSweepsOnlyActiveClients(t *testing.T) {
 func TestApplyPausePhaseForcesBareKillAtT1(t *testing.T) {
 	fake := &fakePgBouncer{actives: []int64{7}, noKillClient: true}
 	applier, calls, _ := fake.applier()
-	ack := applier.Apply(contract.Desired{
+	ack := applier.Apply(context.Background(), contract.Desired{
 		DesiredGeneration:       5,
 		Role:                    contract.RoleWriter,
 		BackendHosts:            []string{"10.0.0.42"},
@@ -416,7 +421,7 @@ func TestApplyPausePhaseHardDeadline(t *testing.T) {
 	stuck := &stuckPgBouncer{fakePgBouncer: &fakePgBouncer{actives: []int64{7}}}
 	applier, calls, _ := stuck.applier()
 	applier.Console = stuck
-	ack := applier.Apply(contract.Desired{
+	ack := applier.Apply(context.Background(), contract.Desired{
 		DesiredGeneration:       5,
 		Role:                    contract.RoleWriter,
 		BackendHosts:            []string{"10.0.0.42"},
@@ -438,14 +443,14 @@ func TestApplyPausePhaseHardDeadline(t *testing.T) {
 // bare KILL. PAUSE blocks forever, so only the hard deadline ends it.
 type stuckPgBouncer struct{ *fakePgBouncer }
 
-func (s *stuckPgBouncer) Kill() error {
+func (s *stuckPgBouncer) Kill(context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.stepLocked("KILL")
 }
-func (s *stuckPgBouncer) KillClient(id int64) error {
+func (s *stuckPgBouncer) KillClient(_ context.Context, id int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.stepLocked(fmt.Sprintf("KILL_CLIENT %d", id))
 }
-func (s *stuckPgBouncer) ActiveClients() ([]int64, error) { return []int64{7}, nil }
+func (s *stuckPgBouncer) ActiveClients(context.Context) ([]int64, error) { return []int64{7}, nil }

@@ -4,6 +4,7 @@
 package agent
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
@@ -52,7 +53,7 @@ const pausePhaseAttempts = 3
 // the ack reports the error instead of the new generation. Being paused
 // ON PURPOSE is the holding ack — the durable trace that a resume
 // generation is owed.
-func (a Applier) Apply(d contract.Desired) contract.Ack {
+func (a Applier) Apply(ctx context.Context, d contract.Desired) contract.Ack {
 	ini := RenderINI(d)
 
 	fail := func(step string, err error) contract.Ack {
@@ -69,20 +70,20 @@ func (a Applier) Apply(d contract.Desired) contract.Ack {
 		if err := a.WriteConfig(ini); err != nil {
 			return fail("write config", err)
 		}
-		if err := a.Console.Reload(); err != nil {
+		if err := a.Console.Reload(ctx); err != nil {
 			return fail("reload", err)
 		}
 
 	case contract.ApplyModeSwitch, contract.ApplyModeHold:
-		if err := a.pausePhase(d); err != nil {
+		if err := a.pausePhase(ctx, d); err != nil {
 			return fail("pause phase", err)
 		}
 		if err := a.WriteConfig(ini); err != nil {
-			a.bestEffortResume()
+			a.bestEffortResume(ctx)
 			return fail("write config", err)
 		}
-		if err := withRetry(a.Console.Reload); err != nil {
-			a.bestEffortResume()
+		if err := withRetry(ctx, a.Console.Reload); err != nil {
+			a.bestEffortResume(ctx)
 			return fail("reload", err)
 		}
 		if d.ApplyMode == contract.ApplyModeHold {
@@ -91,7 +92,7 @@ func (a Applier) Apply(d contract.Desired) contract.Ack {
 			state = contract.AckStateHolding
 			break
 		}
-		if err := withRetry(a.Console.Resume); err != nil {
+		if err := withRetry(ctx, a.Console.Resume); err != nil {
 			return fail("resume", err)
 		}
 
@@ -99,7 +100,7 @@ func (a Applier) Apply(d contract.Desired) contract.Ack {
 		// Config untouched: this generation only releases the hold. A pod
 		// that restarted mid-hold boots unpaused, so its watch loop acks
 		// resume generations without calling in here.
-		if err := withRetry(a.Console.Resume); err != nil {
+		if err := withRetry(ctx, a.Console.Resume); err != nil {
 			return fail("resume", err)
 		}
 
@@ -115,10 +116,10 @@ func (a Applier) Apply(d contract.Desired) contract.Ack {
 	}
 }
 
-func withRetry(command func() error) error {
+func withRetry(ctx context.Context, command func(context.Context) error) error {
 	var err error
 	for attempt := 0; attempt < pausePhaseAttempts; attempt++ {
-		if err = command(); err == nil {
+		if err = command(ctx); err == nil {
 			return nil
 		}
 	}
@@ -141,19 +142,26 @@ func withRetry(command func() error) error {
 //     make PAUSE return (a hung admin transport), the phase gives up with
 //     an error rather than looping forever (codex P1-7). The error ack
 //     leaves the generation unapplied for the operator's T2 Pod reclaim.
-func (a Applier) pausePhase(d contract.Desired) error {
-	pauseDone := make(chan error, 1)
-	go func() { pauseDone <- a.Console.Pause() }()
-
+func (a Applier) pausePhase(ctx context.Context, d contract.Desired) error {
 	t1 := time.Duration(d.PausePhaseTimeoutMillis) * time.Millisecond
 	if t1 <= 0 {
 		t1 = defaultPausePhaseTimeout
 	}
-	deadline := a.Now().Add(t1)
 	hard := time.Duration(d.TimeoutSeconds) * time.Second
 	if hard <= t1 {
 		hard = t1 + defaultPausePhaseTimeout
 	}
+	// A real hard deadline bounds every admin command: a hung transport is
+	// cancelled by this context rather than blocking the loop forever (codex
+	// re-review High 3). The virtual clock still paces the T1 KILL
+	// escalation so tests stay fast.
+	phaseCtx, cancel := context.WithTimeout(ctx, hard)
+	defer cancel()
+
+	pauseDone := make(chan error, 1)
+	go func() { pauseDone <- a.Console.Pause(phaseCtx) }()
+
+	deadline := a.Now().Add(t1)
 	hardDeadline := a.Now().Add(hard)
 
 	if drain := time.Duration(d.DrainMillis) * time.Millisecond; drain > 0 {
@@ -171,19 +179,21 @@ func (a Applier) pausePhase(d contract.Desired) error {
 		select {
 		case err := <-pauseDone:
 			return err
+		case <-phaseCtx.Done():
+			return fmt.Errorf("pause did not complete within %s: %w", hard, phaseCtx.Err())
 		default:
 		}
 		if canKillClient && !forced {
 			// Errors keep the sweep going: a client may already be gone,
 			// and the next round retries anything genuinely stuck.
-			if ids, err := a.Console.ActiveClients(); err == nil {
+			if ids, err := a.Console.ActiveClients(phaseCtx); err == nil {
 				for _, id := range ids {
-					_ = a.Console.KillClient(id)
+					_ = a.Console.KillClient(phaseCtx, id)
 				}
 			}
 		}
 		if !forced && !a.Now().Before(deadline) {
-			_ = a.Console.Kill()
+			_ = a.Console.Kill(phaseCtx)
 			forced = true
 		}
 		if !a.Now().Before(hardDeadline) {
@@ -197,8 +207,8 @@ func (a Applier) pausePhase(d contract.Desired) error {
 // error path already reports the real failure; a resume failure here has
 // nothing better to add. The real transport sends it on the session the
 // blocking PAUSE does not hold.
-func (a Applier) bestEffortResume() {
-	_ = a.Console.Resume()
+func (a Applier) bestEffortResume(ctx context.Context) {
+	_ = a.Console.Resume(ctx)
 }
 
 // RenderINI builds the complete pgbouncer.ini for one Desired payload.
