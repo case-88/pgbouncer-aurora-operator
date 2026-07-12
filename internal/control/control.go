@@ -84,6 +84,15 @@ func Decide(s observe.Snapshot) Decision {
 		d.Reader = readers.Target
 	}
 	d.Status = projectStatus(s, d, writer, readers, blueGreen)
+	// Kubernetes facts incomplete (a Pod/Deployment/ConfigMap read failed):
+	// publish nothing this pass (codex P2-2). Without the published payload
+	// the generation bookkeeping could regress, and without the Pod acks the
+	// one-shot ack-gating cannot be trusted — so the last-known-good stays
+	// on the wire while the topology observation is still projected to status.
+	if s.Published.Err != "" || s.Workloads.Err != "" {
+		d.Writer.Publish = false
+		d.Reader.Publish = false
+	}
 	// Pace is a control output too: the fastest scenario tick wins over
 	// the steady cadence.
 	d.RequeueAfter = fastestTick(d.RequeueAfter, writer.Tick, blueGreen.Tick)

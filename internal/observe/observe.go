@@ -76,14 +76,14 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 		o.probeGreen(ctx, cr, &s)
 	}
 	if o.Client != nil {
+		// Kubernetes read failures are facts, not aborts (invariant 9): the
+		// error lands on the observation and control holds unsafe mutations.
 		var err error
-		s.Workloads, err = o.readWorkloads(ctx, cr)
-		if err != nil {
-			return s, err
+		if s.Workloads, err = o.readWorkloads(ctx, cr); err != nil {
+			s.Workloads.Err = err.Error()
 		}
-		s.Published, err = o.readPublished(ctx, cr)
-		if err != nil {
-			return s, err
+		if s.Published, err = o.readPublished(ctx, cr); err != nil {
+			s.Published.Err = err.Error()
 		}
 	}
 	return s, nil
@@ -308,8 +308,11 @@ type BlueGreenObservation struct {
 	GreenInstances map[string]RDSInstance
 }
 
-// WorkloadObservation is the two Deployments and their Pods.
+// WorkloadObservation is the two Deployments and their Pods. Err carries a
+// Kubernetes read failure as a fact (invariant 9, codex P2-2): the pass
+// still reaches control, which holds unsafe mutations rather than aborting.
 type WorkloadObservation struct {
+	Err    string
 	Writer RoleWorkload
 	Reader RoleWorkload
 }
@@ -332,8 +335,10 @@ type PodFact struct {
 }
 
 // PublishedObservation is the currently published desired state per role,
-// read back from the role ConfigMaps (durable, restart-safe).
+// read back from the role ConfigMaps (durable, restart-safe). Err carries
+// a Kubernetes read failure as a fact (invariant 9, codex P2-2).
 type PublishedObservation struct {
+	Err    string
 	Writer RolePublished
 	Reader RolePublished
 }

@@ -7,6 +7,7 @@ package runtime
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
@@ -941,4 +943,40 @@ func TestAcceptanceReaderPartialPublishReissued(t *testing.T) {
 	if reader.BackendHosts[0] != "db-0-green.example" || reader.ApplyMode != contract.ApplyModeSwitch {
 		t.Fatalf("a fresh pass must re-issue the green reader jump: %+v", reader)
 	}
+}
+
+// P2-2: a Kubernetes read failure is a fact, not a reconcile abort. The
+// pass still runs, but with the published state unknown it publishes
+// nothing — the last-known-good ConfigMap keeps serving.
+func TestAcceptanceKubeReadFailureHoldsLastKnownGood(t *testing.T) {
+	world := steadyWorld()
+	h := newHarness(t, world)
+	h.reconcile("bootstrap")
+	before, _ := h.publishedDesired("writer")
+
+	// A client that fails to read ConfigMaps models the API read failure.
+	h.reconciler.Observer.Client = readErrorClient{Client: h.reconciler.Client}
+	if _, err := h.reconciler.Reconcile(context.Background(), h.request); err != nil {
+		t.Fatalf("a kube read failure must not abort the reconcile: %v", err)
+	}
+
+	// The published writer payload is untouched (last-known-good).
+	h.reconciler.Observer.Client = h.reconciler.Client // restore for the read
+	after, _ := h.publishedDesired("writer")
+	if after.DesiredGeneration != before.DesiredGeneration {
+		t.Fatalf("an incomplete kube read must not republish: %d -> %d", before.DesiredGeneration, after.DesiredGeneration)
+	}
+}
+
+// readErrorClient fails ConfigMap gets (the published-state read), passing
+// everything else through.
+type readErrorClient struct {
+	client.Client
+}
+
+func (c readErrorClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*corev1.ConfigMap); ok {
+		return fmt.Errorf("api server unavailable")
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
 }
