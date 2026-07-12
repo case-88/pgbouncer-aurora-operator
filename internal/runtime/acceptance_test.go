@@ -472,3 +472,52 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 		t.Fatalf("steady state after the window must not republish: %+v", writer)
 	}
 }
+
+// A two-instance cluster failing over has no surviving reader: the
+// promoted reader leaves the reader list through the missing counter and
+// the SAME pass falls back to the writer (manager memo 3 — the fallback
+// lives in the reader machine, plan 7.5). Reads never see an empty list.
+func TestAcceptanceFailoverWithoutSurvivingReaderFallsBack(t *testing.T) {
+	world := &fakeWorld{
+		discovery: observe.DiscoveryObservation{
+			Ran:     true,
+			Writer:  "db-1",
+			Readers: []string{"db-2"},
+			Endpoints: map[string]string{
+				"db-1": "db-1.example",
+				"db-2": "db-2.example",
+			},
+			Port: 5432,
+		},
+		monitor: observe.MonitorObservation{
+			Ran: true,
+			Hosts: map[string]observe.HostCheck{
+				"db-1": {Reachable: true},
+				"db-2": {Reachable: true, ReadOnly: true},
+			},
+		},
+		rds: observe.RDSObservation{Outcome: observe.RDSOutcomeSuccess, Writer: "db-1"},
+	}
+	h := newHarness(t, world)
+	h.reconcile("bootstrap")
+
+	// db-1 dies; db-2 is promoted; nothing else exists to read from.
+	world.discovery.Writer = "db-2"
+	world.discovery.Readers = nil
+	world.rds.Writer = "db-2"
+	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false, Err: "down"}
+	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+
+	for pass := 1; pass <= 3; pass++ {
+		h.reconcile("failover")
+	}
+
+	writer, _ := h.publishedDesired("writer")
+	if writer.BackendHosts[0] != "db-2.example" {
+		t.Fatalf("the writer must have switched: %+v", writer)
+	}
+	reader, _ := h.publishedDesired("reader")
+	if len(reader.BackendHosts) != 1 || reader.BackendHosts[0] != "db-2.example" {
+		t.Fatalf("with no surviving reader the list must fall back to the writer: %v", reader.BackendHosts)
+	}
+}

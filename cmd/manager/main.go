@@ -21,9 +21,12 @@ import (
 func main() {
 	var metricsAddr, probeAddr string
 	var enableLeaderElection bool
+	var rdsRatePerSecond int
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "metrics endpoint address")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "health probe endpoint address")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", true, "enable leader election")
+	flag.IntVar(&rdsRatePerSecond, "rds-rate-per-second", observe.DefaultRDSRatePerSecond,
+		"operator-wide ceiling on synchronous RDS API observations per second")
 	opts := zap.Options{}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -62,8 +65,11 @@ func main() {
 			// One ticket authority for the whole operator: the per-second
 			// rate ceiling holds across every CR worker (plan section 5.1).
 			RDS: &observe.RDSDiscovery{
-				Tickets: &observe.RDSTickets{Now: time.Now},
-				Now:     time.Now,
+				Tickets: &observe.RDSTickets{
+					Now:    time.Now,
+					MinGap: time.Second / time.Duration(max(rdsRatePerSecond, 1)),
+				},
+				Now: time.Now,
 			},
 			Now: time.Now,
 		},

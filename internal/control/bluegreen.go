@@ -5,11 +5,12 @@
 // coordinate choice, exit — lives in this file (plan 7.6). Coordinates
 // compare by physical identity (DBI), never by raw host strings.
 //
-// Entry is OR: either switch-state source (RDS metadata today, the SQL
-// source-0 function when it lands) reporting SWITCHOVER_IN_PROGRESS alone
-// confirms the window. Return is AND: every available source must report
-// completion — and the return is a plain reload, never another kill,
-// because the original name then points at the same physical writer.
+// Entry is OR: either switch-state source — the SQL source-0 function
+// riding the discovery connection, or the RDS metadata view — reporting
+// SWITCHOVER_IN_PROGRESS alone confirms the window. Return is blocked by
+// OR and allowed by AND over the available sources — and the return is a
+// plain reload, never another kill, because the original name then
+// points at the same physical writer.
 //
 // The window is durable (status.blueGreen: source, physical target,
 // committed coordinate — the same status exception streaks use), so a
@@ -55,31 +56,41 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 	fresh := s.RDS.Outcome == observe.RDSOutcomeSuccess
 	view := s.RDS.BlueGreen
 
+	// The two switch-state sources. Source 0 rides the discovery
+	// connection (free every pass); the RDS view only exists on a granted
+	// Success pass. Either one saying IN_PROGRESS is a strong truth.
+	source0 := s.Discovery.Switchover.Status
+	inProgress := (fresh && view.Exists && view.Status == blueGreenInProgress) ||
+		source0 == blueGreenInProgress
+	sawFailed := (fresh && view.Exists && view.Status == blueGreenFailed) ||
+		source0 == blueGreenFailed
+
 	windowOpen := prior.Source != ""
 
 	// --- Entry ---------------------------------------------------------
 	if !windowOpen {
-		if !fresh || !view.Exists {
-			return BlueGreenVerdict{}
-		}
-		if view.Status != blueGreenInProgress {
+		switch {
+		case inProgress:
+			// Entry OR: either source confirms alone. The window anchors
+			// on the currently published writer — with nothing published
+			// yet there is nothing to protect or return to, so the
+			// degenerate bootstrap case stays out on purpose.
+			source := publishedWriterHost(s)
+			if source == "" {
+				return BlueGreenVerdict{}
+			}
+			verdict := BlueGreenVerdict{
+				OwnsWriter: true,
+				Phase:      "Confirmed",
+				Source:     source,
+			}
+			return switchToGreen(s, verdict, view)
+		case fresh && view.Exists:
 			// A deployment at rest is worth surfacing, not acting on.
 			return BlueGreenVerdict{Phase: "Prepared"}
-		}
-		// IN_PROGRESS is a strong truth: it confirms alone (entry OR).
-		// The window anchors on the currently published writer — with
-		// nothing published yet there is nothing to protect or return to,
-		// so the degenerate bootstrap case stays out on purpose.
-		source := publishedWriterHost(s)
-		if source == "" {
+		default:
 			return BlueGreenVerdict{}
 		}
-		verdict := BlueGreenVerdict{
-			OwnsWriter: true,
-			Phase:      "Confirmed",
-			Source:     source,
-		}
-		return switchToGreen(s, verdict, view)
 	}
 
 	// --- Window open: the writer is ours until this pass says otherwise.
@@ -91,25 +102,29 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 		Committed:      prior.CommittedCoordinate,
 	}
 
-	// FAILED: the window owns the failure to the end (plan 7.6, new
-	// design — ownership never returns to failover).
-	if fresh && view.Exists && view.Status == blueGreenFailed {
+	// FAILED from either source: the window owns the failure to the end
+	// (plan 7.6, new design — ownership never returns to failover).
+	if sawFailed {
 		return failedWindow(s, verdict)
 	}
 
-	// Completion: every available switch-state source must agree (AND).
-	// Today RDS metadata is the one available source; the SQL source-0
-	// probe joins this conjunction when it lands. A Success pass where the
-	// deployment vanished after we committed counts as completion too —
-	// AWS removes the deployment after a finished switchover, and the
-	// original name already points at the new writer.
-	if fresh && ((view.Exists && view.Status == blueGreenCompleted) || (!view.Exists && verdict.Committed != "")) {
-		return returnToSource(s, verdict)
-	}
-	// A vanished deployment before any commit means nothing ever moved:
-	// close the window without touching the wire.
-	if fresh && !view.Exists && verdict.Committed == "" {
-		return BlueGreenVerdict{Phase: "Completed"}
+	// Return is blocked by OR: while EITHER source still claims the
+	// switch runs, nothing goes back (plan 7.6 — the 2026-07-11 live
+	// incident was exactly a too-early return). Only past that gate does
+	// the AND side run: the RDS view confirming completion — or, after a
+	// commit, the deployment having vanished (AWS removes it once the
+	// switchover finishes, and the original name already points at the
+	// new writer). Source 0 abstains on absence by measurement: the
+	// function goes invalid once the switchover completes.
+	if !inProgress {
+		if fresh && ((view.Exists && view.Status == blueGreenCompleted) || (!view.Exists && verdict.Committed != "")) {
+			return returnToSource(s, verdict)
+		}
+		// A vanished deployment before any commit means nothing ever
+		// moved: close the window without touching the wire.
+		if fresh && !view.Exists && verdict.Committed == "" {
+			return BlueGreenVerdict{Phase: "Completed"}
+		}
 	}
 
 	// Not committed yet: the entering pass could not resolve the green

@@ -26,14 +26,17 @@ import (
 
 const (
 	// DefaultRDSMinInterval is the per-cluster floor between two granted
-	// observations when the spec does not set one.
-	DefaultRDSMinInterval = time.Minute
+	// observations when the spec does not set one. This axis is NOT the
+	// global rate: it stops one fast-requeuing cluster from wasting calls
+	// (and from eating every other cluster's share of the global budget).
+	DefaultRDSMinInterval = 5 * time.Second
 	// DefaultRDSTimeout bounds one whole observation (all describe calls
 	// share the deadline) so a slow control plane cannot hold a reconcile.
 	DefaultRDSTimeout = 3 * time.Second
-	// rdsGlobalGap is the operator-wide floor between any two granted
-	// observations — the per-second rate ceiling of plan section 5.1.
-	rdsGlobalGap = 500 * time.Millisecond
+	// DefaultRDSRatePerSecond is the operator-wide ceiling on granted
+	// observations — the total-volume protection of plan section 5.1,
+	// exposed as an operator flag.
+	DefaultRDSRatePerSecond = 10
 )
 
 // RDSAPI is the narrow slice of the RDS control plane this operator reads.
@@ -49,6 +52,9 @@ type RDSAPI interface {
 // a ticket and takes the denial as a fact when refused (plan section 5.1).
 type RDSTickets struct {
 	Now func() time.Time
+	// MinGap is the operator-wide floor between any two grants; zero means
+	// the default rate (DefaultRDSRatePerSecond).
+	MinGap time.Duration
 
 	mu        sync.Mutex
 	lastGrant time.Time
@@ -83,7 +89,11 @@ func (t *RDSTickets) TryAcquire(cluster string, minInterval time.Duration) (rele
 	if !slot.lastGrant.IsZero() && now.Sub(slot.lastGrant) < minInterval {
 		return nil, RDSOutcomeSkipped
 	}
-	if !t.lastGrant.IsZero() && now.Sub(t.lastGrant) < rdsGlobalGap {
+	gap := t.MinGap
+	if gap <= 0 {
+		gap = time.Second / DefaultRDSRatePerSecond
+	}
+	if !t.lastGrant.IsZero() && now.Sub(t.lastGrant) < gap {
 		return nil, RDSOutcomeSkipped
 	}
 	slot.inFlight = true

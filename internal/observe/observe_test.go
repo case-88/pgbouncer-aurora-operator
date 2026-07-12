@@ -160,11 +160,11 @@ func TestRDSTicketsGrantBusySkip(t *testing.T) {
 		t.Fatalf("ask inside the minimum interval must be Skipped, got %q", outcome)
 	}
 
-	now = now.Add(100 * time.Millisecond)
+	now = now.Add(50 * time.Millisecond)
 	if _, outcome = tickets.TryAcquire("c2", time.Minute); outcome != RDSOutcomeSkipped {
 		t.Fatalf("another cluster inside the global gap must be Skipped, got %q", outcome)
 	}
-	now = now.Add(rdsGlobalGap)
+	now = now.Add(time.Second / DefaultRDSRatePerSecond)
 	release, outcome = tickets.TryAcquire("c2", time.Minute)
 	if outcome != "" {
 		t.Fatalf("another cluster past the global gap must be granted, got %q", outcome)

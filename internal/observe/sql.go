@@ -26,6 +26,14 @@ const (
 // masterSessionID marks the writer row in aurora_replica_status().
 const masterSessionID = "MASTER_SESSION_ID"
 
+// Source 0: the fast-switchover metadata function. Its presence is a
+// capability — some Aurora PG minors ship it and AWS can add it in a
+// patch, so the code checks existence instead of hard-coding versions.
+const (
+	switchoverFunction   = "pg_catalog.get_blue_green_fast_switchover_metadata"
+	switchoverRoleTarget = "BLUE_GREEN_DEPLOYMENT_TARGET"
+)
+
 // staleReplicaRow drops rows aurora_replica_status keeps for instances
 // that stopped reporting (a failed-over old writer lingers for a while).
 const staleReplicaRow = 30 * time.Second
@@ -70,7 +78,7 @@ func (d SQLDiscovery) Discover(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 
 	var lastErr error
 	for _, endpoint := range endpoints {
-		rows, identity, err := d.query(ctx, cr, endpoint, port, username, password, timeout)
+		rows, identity, switchover, err := d.query(ctx, cr, endpoint, port, username, password, timeout)
 		if err != nil {
 			lastErr = fmt.Errorf("%s: %w", endpoint, err)
 			continue
@@ -78,6 +86,7 @@ func (d SQLDiscovery) Discover(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 		parsed := parseReplicaRows(rows, instanceDomain(cr.Spec.Discovery.WriterEndpoint), port, time.Now())
 		parsed.Endpoint = endpoint
 		parsed.ServerIdentity = identity
+		parsed.Switchover = switchover
 		return parsed
 	}
 	if lastErr != nil {
@@ -102,25 +111,25 @@ func (d SQLDiscovery) credentials(ctx context.Context, cr *v1alpha1.PgBouncerAur
 	return username, password, nil
 }
 
-func (d SQLDiscovery) query(ctx context.Context, cr *v1alpha1.PgBouncerAurora, endpoint string, port int32, username, password string, timeout time.Duration) ([]replicaRow, string, error) {
+func (d SQLDiscovery) query(ctx context.Context, cr *v1alpha1.PgBouncerAurora, endpoint string, port int32, username, password string, timeout time.Duration) ([]replicaRow, string, SwitchoverCheck, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	conn, err := pgx.Connect(dialCtx, discoveryDSN(cr, endpoint, port, username, password, timeout))
 	if err != nil {
-		return nil, "", err
+		return nil, "", SwitchoverCheck{}, err
 	}
 	defer conn.Close(context.Background())
 
 	var identity string
 	if err := conn.QueryRow(dialCtx, "SELECT aurora_db_instance_identifier()").Scan(&identity); err != nil {
-		return nil, "", fmt.Errorf("identity: %w", err)
+		return nil, "", SwitchoverCheck{}, fmt.Errorf("identity: %w", err)
 	}
 
 	rows, err := conn.Query(dialCtx,
 		"SELECT server_id, session_id, last_update_timestamp FROM aurora_replica_status()")
 	if err != nil {
-		return nil, "", fmt.Errorf("replica status: %w", err)
+		return nil, "", SwitchoverCheck{}, fmt.Errorf("replica status: %w", err)
 	}
 	defer rows.Close()
 
@@ -128,11 +137,50 @@ func (d SQLDiscovery) query(ctx context.Context, cr *v1alpha1.PgBouncerAurora, e
 	for rows.Next() {
 		var row replicaRow
 		if err := rows.Scan(&row.ServerID, &row.SessionID, &row.LastUpdate); err != nil {
-			return nil, "", fmt.Errorf("scan replica row: %w", err)
+			return nil, "", SwitchoverCheck{}, fmt.Errorf("scan replica row: %w", err)
 		}
 		parsed = append(parsed, row)
 	}
-	return parsed, identity, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, "", SwitchoverCheck{}, err
+	}
+	return parsed, identity, d.checkSwitchover(dialCtx, conn), nil
+}
+
+// checkSwitchover runs source 0 on the discovery connection. Failures are
+// facts on the check, never discovery errors: the topology answer above
+// stands on its own, and an abstaining source 0 simply claims nothing.
+func (d SQLDiscovery) checkSwitchover(ctx context.Context, conn *pgx.Conn) SwitchoverCheck {
+	out := SwitchoverCheck{Checked: true}
+	if err := conn.QueryRow(ctx,
+		"SELECT to_regproc($1) IS NOT NULL", switchoverFunction).Scan(&out.Capable); err != nil {
+		out.Err = fmt.Sprintf("capability: %v", err)
+		return out
+	}
+	if !out.Capable {
+		return out
+	}
+	rows, err := conn.Query(ctx, "SELECT role, status FROM "+switchoverFunction+"(null)")
+	if err != nil {
+		out.Err = fmt.Sprintf("metadata: %v", err)
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var role, status string
+		if err := rows.Scan(&role, &status); err != nil {
+			out.Err = fmt.Sprintf("scan: %v", err)
+			return out
+		}
+		// The TARGET (green) row carries the switchover state.
+		if role == switchoverRoleTarget {
+			out.Status = status
+		}
+	}
+	if err := rows.Err(); err != nil {
+		out.Err = err.Error()
+	}
+	return out
 }
 
 func discoveryDSN(cr *v1alpha1.PgBouncerAurora, endpoint string, port int32, username, password string, timeout time.Duration) string {

@@ -514,3 +514,36 @@ func TestBlueGreenFailedAfterCommitWaitsForHealthySourceThenReturns(t *testing.T
 		t.Fatalf("the failed-path return is physical - pause-kill-reload-resume: %+v", desired)
 	}
 }
+
+// Source 0 rides the discovery connection, so it can confirm entry alone
+// while the ticketed RDS view is still Skipped (entry OR).
+func TestBlueGreenEntersOnSource0Alone(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
+		s.Discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if !verdict.OwnsWriter || verdict.Phase != "Confirmed" || verdict.Target.Publish {
+		t.Fatalf("source 0 alone must open the window (no coordinates yet): %+v", verdict)
+	}
+	if verdict.Source != "db-1.abc.example" {
+		t.Fatalf("window record = %+v", verdict)
+	}
+}
+
+// Return is blocked by OR: RDS may already say COMPLETED, but while
+// source 0 still claims IN_PROGRESS nothing goes back.
+func TestBlueGreenReturnBlockedWhileSource0InProgress(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		openWindow(s, "db-1-green.abc.example")
+		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_COMPLETED")
+		s.Discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if verdict.Phase != "Holding" || verdict.Committed != "db-1-green.abc.example" {
+		t.Fatalf("a disagreeing source 0 must block the return: %+v", verdict)
+	}
+	if verdict.Target.Publish && verdict.Target.Desired.BackendHosts[0] != "db-1-green.abc.example" {
+		t.Fatalf("nothing may point back at the source yet: %+v", verdict.Target.Desired)
+	}
+}

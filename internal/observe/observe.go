@@ -45,6 +45,14 @@ type Observer struct {
 // the snapshot as facts (invariant 9), never abort the pass.
 func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Snapshot, error) {
 	s := Snapshot{Now: o.Now(), Resource: cr}
+	// The RDS control plane is independent of the SQL->monitor chain, so
+	// it observes concurrently: a granted (bounded, seconds-long) describe
+	// batch overlaps the SQL dial instead of extending the pass by its
+	// full duration.
+	rdsDone := make(chan RDSObservation, 1)
+	if o.RDS != nil {
+		go func() { rdsDone <- o.RDS.Observe(ctx, cr) }()
+	}
 	if o.SQL != nil {
 		s.Discovery = o.SQL.Discover(ctx, cr)
 	}
@@ -52,7 +60,7 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 		s.Monitor = o.Hosts.Check(ctx, cr, s.Discovery.Endpoints, s.Discovery.Port)
 	}
 	if o.RDS != nil {
-		s.RDS = o.RDS.Observe(ctx, cr)
+		s.RDS = <-rdsDone
 	}
 	if o.Client != nil {
 		var err error
@@ -99,6 +107,20 @@ type DiscoveryObservation struct {
 	// never from bare instance names.
 	Endpoints map[string]string
 	Port      int32
+	// Switchover is the source-0 read from the same answering server.
+	Switchover SwitchoverCheck
+}
+
+// SwitchoverCheck is source 0: the blue/green fast-switchover metadata
+// function. Capable is false when the function does not exist on this
+// Aurora version (a to_regproc existence check, never a version branch).
+// Status carries the role=TARGET record's status; empty means no row,
+// not capable, or not checked — an abstaining source, never a claim.
+type SwitchoverCheck struct {
+	Checked bool
+	Capable bool
+	Status  string
+	Err     string
 }
 
 // MonitorObservation is the per-host direct check result.
