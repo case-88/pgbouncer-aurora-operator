@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -42,10 +43,14 @@ type Applier struct {
 	WriteConfig func(ini string) error
 	Sleep       func(d time.Duration)
 	Now         func() time.Time
-	// Accounts are the manager console accounts folded into admin_users on
-	// every render, so a reload never drops the sidecar's admin access. The
-	// sidecar reads them once at startup.
-	Accounts ManagerAccounts
+	// Secrets re-renders the userlist from the mounted Secrets on every apply,
+	// so a RELOAD picks up userlist/credential rotations, and supplies the
+	// manager accounts for the ini's admin_users. nil skips the refresh (the
+	// ini then renders with empty accounts) — used by tests.
+	Secrets SecretReader
+	// UserlistPath is where the refreshed userlist is written when the desired
+	// payload sets no auth_file.
+	UserlistPath string
 }
 
 // pausePhaseAttempts is the idempotent retry budget for RELOAD/RESUME
@@ -70,8 +75,6 @@ const pausePhaseAttempts = 3
 // ON PURPOSE is the holding ack — the durable trace that a resume
 // generation is owed.
 func (a Applier) Apply(ctx context.Context, d contract.Desired) contract.Ack {
-	ini := RenderINI(d, a.Accounts)
-
 	// One deadline bounds the WHOLE attempt (codex High re-review P0): every
 	// admin command below — the pause phase AND the RELOAD/RESUME after it —
 	// runs under it, so a hung transport at any step ends in an error ack
@@ -91,6 +94,24 @@ func (a Applier) Apply(ctx context.Context, d contract.Desired) contract.Ack {
 			LastError:                fmt.Sprintf("%s: %v", step, err),
 		}
 	}
+
+	// Refresh the userlist from the mounted Secrets (a RELOAD re-reads
+	// auth_file, so rotations take effect) and get the manager accounts for the
+	// ini's admin_users. Like WriteConfig, these are local file operations. A
+	// nil Secrets (tests) skips the refresh and renders with empty accounts.
+	var accounts ManagerAccounts
+	if a.Secrets != nil {
+		path := a.UserlistPath
+		if p := d.Settings["auth_file"]; p != "" {
+			path = p
+		}
+		refreshed, err := WriteUserlist(ctx, a.Secrets, path)
+		if err != nil {
+			return fail("userlist", err)
+		}
+		accounts = refreshed
+	}
+	ini := RenderINI(d, accounts)
 	state := contract.AckStateReady
 
 	switch d.ApplyMode {
@@ -460,8 +481,9 @@ func RenderINI(d contract.Desired, accounts ManagerAccounts) string {
 // deduped). This mirrors the old render/config.go.
 func pgbouncerSettings(user map[string]string, accounts ManagerAccounts) map[string]string {
 	settings := map[string]string{
-		"auth_type": defaultAuthType,
-		"auth_file": defaultUserlistPath,
+		"auth_type":       defaultAuthType,
+		"auth_file":       defaultUserlistPath,
+		"unix_socket_dir": contract.SocketDir,
 	}
 	for key, value := range user {
 		settings[key] = value
@@ -602,15 +624,16 @@ type Config struct {
 	MarkerPath    string // generation marker the init container writes.
 	UserlistPath  string // fallback userlist path when no desired auth_file yet.
 
-	AdminHost        string
+	AdminSocketDir   string // PgBouncer Unix admin socket dir (preferred).
+	AdminHost        string // TCP host, local-run fallback when no socket dir.
 	AdminPort        int
 	AdminUser        string
 	AdminPassword    string
 	AdminDatabase    string // PgBouncer's admin pseudo-database.
-	AdminConnections int    // pool size; DialPool forces it up to two.
+	AdminConnections int    // pool size; DialPool forces it up to three.
 
-	ManagerSecret string // spec.secrets.manager: admin/stats accounts.
-	UserSecret    string // spec.secrets.user: the app userlist.txt.
+	ManagerSecretDir string // mounted manager Secret (admin/stats flat keys).
+	UserSecretDir    string // mounted user Secret (userlist.txt).
 }
 
 // DesiredReader is the desired-payload source (the role ConfigMap). KubeIO
@@ -627,13 +650,56 @@ type ManagerAccounts struct {
 	Stats UserlistAccount
 }
 
-// InitSource is everything the init container reads to render: the desired
-// payload (role ConfigMap) and the two Secrets (via the Kubernetes API).
-// KubeIO implements it; tests fake it.
-type InitSource interface {
-	ReadDesired(ctx context.Context) (contract.Desired, bool, error)
+// SecretReader reads the mounted Secrets (files) for the init render and the
+// sidecar's per-apply userlist refresh. MountedSecrets implements it against
+// the mounted directories; tests fake it.
+type SecretReader interface {
 	ReadUserlist(ctx context.Context) (string, error)
 	ReadManagerAccounts(ctx context.Context) (ManagerAccounts, error)
+}
+
+// MountedSecrets reads the manager and user Secrets from their mounted
+// directories — Kubernetes projects each Secret key as a file. Reading
+// locally means no per-Pod Secret API load; kubelet syncs rotations, and the
+// sidecar re-reads on every apply so a RELOAD picks them up (plan §5.5).
+type MountedSecrets struct {
+	ManagerDir string
+	UserDir    string
+}
+
+// ReadUserlist returns the app userlist.txt from the mounted user Secret.
+// A missing file is an empty list (the manager accounts still render).
+func (m MountedSecrets) ReadUserlist(context.Context) (string, error) {
+	data, err := os.ReadFile(filepath.Join(m.UserDir, "userlist.txt"))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+// ReadManagerAccounts returns the admin (required) and stats (optional)
+// console accounts from the mounted manager Secret.
+func (m MountedSecrets) ReadManagerAccounts(context.Context) (ManagerAccounts, error) {
+	return ManagerAccounts{
+		Admin: UserlistAccount{Username: strings.TrimSpace(m.file(contract.SecretKeyAdminUsername)), Password: m.file(contract.SecretKeyAdminPassword)},
+		Stats: UserlistAccount{Username: strings.TrimSpace(m.file(contract.SecretKeyStatsUsername)), Password: m.file(contract.SecretKeyStatsPassword)},
+	}, nil
+}
+
+// AdminPassword is the mounted admin password for the pgx admin login.
+func (m MountedSecrets) AdminPassword() string { return m.file(contract.SecretKeyAdminPassword) }
+
+// file reads one flat-key file verbatim (a missing key is ""). Passwords are
+// returned as stored; usernames are trimmed by the caller.
+func (m MountedSecrets) file(key string) string {
+	data, err := os.ReadFile(filepath.Join(m.ManagerDir, key))
+	if err != nil {
+		return ""
+	}
+	return string(data)
 }
 
 // WriteMarker records the generation the init container rendered so the
@@ -678,47 +744,58 @@ func WriteConfigFile(path string) func(string) error {
 // baked-in config in place — the sidecar applies the first generation when it
 // appears. It is a few lines over RenderINI; the init container is the same
 // binary run with --init, not a separate file.
-func RenderInitConfig(ctx context.Context, src InitSource, configPath, markerPath, userlistFallback string) error {
-	// 1. Render the userlist from the two Secrets, independent of the desired
-	//    payload — PgBouncer must accept the sidecar's admin login even before
-	//    a generation is published.
-	userlist, err := src.ReadUserlist(ctx)
+func RenderInitConfig(ctx context.Context, desired DesiredReader, secrets SecretReader, configPath, markerPath, userlistFallback string) error {
+	d, ok, err := desired.ReadDesired(ctx)
 	if err != nil {
 		return err
 	}
-	accounts, err := src.ReadManagerAccounts(ctx)
-	if err != nil {
-		return err
-	}
-	rendered, err := RenderUserlist(userlist, accounts.Admin, accounts.Stats)
-	if err != nil {
-		return err
-	}
-
-	desired, ok, err := src.ReadDesired(ctx)
-	if err != nil {
-		return err
-	}
-	// The userlist goes where auth_file points (the operator sets it in the
-	// config); before any payload lands, the caller's fallback path.
+	// The userlist goes where auth_file points (RenderINI defaults it to the
+	// same path); before any payload lands, the caller's fallback path.
 	userlistPath := userlistFallback
 	if ok {
-		if path := desired.Settings["auth_file"]; path != "" {
+		if path := d.Settings["auth_file"]; path != "" {
 			userlistPath = path
 		}
 	}
-	if err := os.WriteFile(userlistPath, []byte(rendered), 0o600); err != nil {
+	// Render the userlist from the two Secrets, independent of the desired
+	// payload — PgBouncer must accept the sidecar's admin login even before a
+	// generation is published. Returns the manager accounts for the ini too.
+	accounts, err := WriteUserlist(ctx, secrets, userlistPath)
+	if err != nil {
 		return err
 	}
 
-	// 2. The ini + marker come from the desired payload (empty until published).
 	if !ok {
 		return WriteMarker(markerPath, 0)
 	}
-	if err := os.WriteFile(configPath, []byte(RenderINI(desired, accounts)), 0o644); err != nil {
+	if err := os.WriteFile(configPath, []byte(RenderINI(d, accounts)), 0o644); err != nil {
 		return err
 	}
-	return WriteMarker(markerPath, desired.DesiredGeneration)
+	return WriteMarker(markerPath, d.DesiredGeneration)
+}
+
+// WriteUserlist renders the final userlist from the mounted Secrets (app
+// userlist.txt + manager admin/stats) and writes it (0600) to path. Shared by
+// the init render and the sidecar's per-apply refresh (a RELOAD re-reads
+// auth_file, so a rotation takes effect without a Pod restart). Returns the
+// manager accounts so the caller can fold them into the ini's admin_users.
+func WriteUserlist(ctx context.Context, secrets SecretReader, path string) (ManagerAccounts, error) {
+	userlist, err := secrets.ReadUserlist(ctx)
+	if err != nil {
+		return ManagerAccounts{}, err
+	}
+	accounts, err := secrets.ReadManagerAccounts(ctx)
+	if err != nil {
+		return ManagerAccounts{}, err
+	}
+	content, err := RenderUserlist(userlist, accounts.Admin, accounts.Stats)
+	if err != nil {
+		return ManagerAccounts{}, err
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		return ManagerAccounts{}, err
+	}
+	return accounts, nil
 }
 
 // KubeIO is the operator<->agent wire over a Kubernetes clientset: it reads
@@ -729,35 +806,6 @@ type KubeIO struct {
 	Namespace     string
 	ConfigMapName string
 	PodName       string
-	ManagerSecret string
-	UserSecret    string
-}
-
-// ReadUserlist returns the app userlist.txt from the user Secret. A missing
-// Secret or key is an empty list (the manager accounts still get rendered).
-func (k KubeIO) ReadUserlist(ctx context.Context) (string, error) {
-	secret, err := k.Client.CoreV1().Secrets(k.Namespace).Get(ctx, k.UserSecret, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	return string(secret.Data["userlist.txt"]), nil
-}
-
-// ReadManagerAccounts returns the admin (required) and stats (optional)
-// console accounts from the manager Secret.
-func (k KubeIO) ReadManagerAccounts(ctx context.Context) (ManagerAccounts, error) {
-	secret, err := k.Client.CoreV1().Secrets(k.Namespace).Get(ctx, k.ManagerSecret, metav1.GetOptions{})
-	if err != nil {
-		return ManagerAccounts{}, err
-	}
-	field := func(key string) string { return strings.TrimSpace(string(secret.Data[key])) }
-	return ManagerAccounts{
-		Admin: UserlistAccount{Username: field(contract.SecretKeyAdminUsername), Password: string(secret.Data[contract.SecretKeyAdminPassword])},
-		Stats: UserlistAccount{Username: field(contract.SecretKeyStatsUsername), Password: string(secret.Data[contract.SecretKeyStatsPassword])},
-	}, nil
 }
 
 // ReadDesired returns the current desired payload from the role ConfigMap. A

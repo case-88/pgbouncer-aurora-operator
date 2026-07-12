@@ -203,10 +203,11 @@ func atoiField(s string) int {
 }
 
 // minAdminConnections is the hard floor: PAUSE holds one connection for its
-// whole blocking duration while the sweep and the T1 force must run on
-// another. A single-connection pool would deadlock the pause phase behind
-// the very PAUSE the sweep exists to unblock, so startup opens at least two.
-const minAdminConnections = 2
+// whole blocking duration, the SHOW CLIENTS / KILL_CLIENT sweep runs on a
+// second, and a third serves the periodic checks (SHOW DATABASES) so stats
+// never compete with a switch in progress. Fewer would deadlock or starve, so
+// startup opens at least three.
+const minAdminConnections = 3
 
 // DialPool opens the admin connection pool over pgx and probes the
 // KILL_CLIENT capability once from SHOW VERSION. It returns the pool, the
@@ -222,10 +223,15 @@ func DialPool(ctx context.Context, cfg Config) (*Pool, bool, func(), error) {
 	if database == "" {
 		database = adminDatabase
 	}
-	// The admin connection is same-pod localhost (the sidecar talks to its
-	// own PgBouncer), so TLS is off by design.
+	// The agent connects over PgBouncer's Unix admin socket (host = the shared
+	// socket directory; pgx opens <dir>/.s.PGSQL.<port>), never TCP — the
+	// AdminHost is only a local-run fallback. TLS is off (local socket).
+	host := cfg.AdminSocketDir
+	if host == "" {
+		host = cfg.AdminHost
+	}
 	dsn := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s sslmode=disable",
-		cfg.AdminHost, cfg.AdminPort, cfg.AdminUser, cfg.AdminPassword, database)
+		host, cfg.AdminPort, cfg.AdminUser, cfg.AdminPassword, database)
 
 	var conns []*pgx.Conn
 	closeAll := func() {

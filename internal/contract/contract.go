@@ -45,6 +45,21 @@ const (
 	SecretKeyStatsPassword = "stats_password"
 )
 
+// Secret mount paths: the operator mounts the two Secrets at these paths and
+// the agent reads the flat-key files from them (kubelet syncs rotations, so
+// there is no per-Pod Secret API load). The user Secret's userlist.txt is a
+// file at SecretMountUser/userlist.txt.
+const (
+	SecretMountManager = "/etc/secrets/manager"
+	SecretMountUser    = "/etc/secrets/user"
+)
+
+// SocketDir is the shared emptyDir where PgBouncer opens its Unix admin socket
+// (unix_socket_dir) and the agent connects through it — no TCP. The operator
+// mounts the volume here on the pgbouncer and agent containers, and the agent
+// renders unix_socket_dir to this path.
+const SocketDir = "/var/run/pgbouncer"
+
 // The two PgBouncer roles. Fixed: there is exactly one Deployment per role.
 const (
 	RoleWriter = "writer"

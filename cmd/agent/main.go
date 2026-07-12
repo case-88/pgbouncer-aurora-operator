@@ -17,6 +17,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	"github.com/case-88/pgbouncer-aurora-operator/internal/agent"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 )
 
 func main() {
@@ -36,11 +37,15 @@ func main() {
 	// read the generation the init wrote; a dotfile so PgBouncer ignores it.
 	flag.StringVar(&cfg.MarkerPath, "marker-path", "/etc/pgbouncer/.generation",
 		"generation marker the init container writes and the sidecar seeds from")
-	flag.StringVar(&cfg.AdminHost, "admin-host", "127.0.0.1", "PgBouncer admin host (same-pod localhost)")
+	flag.StringVar(&cfg.AdminSocketDir, "admin-socket-dir", contract.SocketDir,
+		"PgBouncer Unix admin socket directory (the agent connects here; no TCP)")
+	flag.StringVar(&cfg.AdminHost, "admin-host", "127.0.0.1", "TCP admin host (local-run fallback when no socket dir)")
 	flag.IntVar(&cfg.AdminPort, "admin-port", 6432, "PgBouncer admin port")
 	flag.StringVar(&cfg.AdminUser, "admin-user", "pgbouncer", "PgBouncer admin user")
 	flag.StringVar(&cfg.AdminDatabase, "admin-database", "pgbouncer", "PgBouncer admin pseudo-database")
-	flag.IntVar(&cfg.AdminConnections, "admin-connections", 2, "admin pool size (forced up to 2)")
+	flag.IntVar(&cfg.AdminConnections, "admin-connections", 3, "admin pool size (forced up to 3: PAUSE + sweep + checks)")
+	flag.StringVar(&cfg.ManagerSecretDir, "manager-secret-dir", contract.SecretMountManager, "mounted manager Secret directory")
+	flag.StringVar(&cfg.UserSecretDir, "user-secret-dir", contract.SecretMountUser, "mounted user Secret directory")
 	flag.DurationVar(&pollInterval, "poll-interval", 2*time.Second, "desired ConfigMap poll cadence")
 	flag.DurationVar(&statsInterval, "stats-interval", 15*time.Second, "SHOW DATABASES load-report cadence")
 	flag.DurationVar(&statsTimeout, "stats-timeout", 5*time.Second,
@@ -49,14 +54,16 @@ func main() {
 
 	cfg.Namespace = os.Getenv("POD_NAMESPACE")
 	cfg.PodName = os.Getenv("POD_NAME")
-	cfg.AdminPassword = os.Getenv("PGBOUNCER_ADMIN_PASSWORD")
 	// The operator's renderer sets DESIRED_CONFIGMAP on both containers; it is
 	// the in-cluster source of truth for which role ConfigMap to read.
 	if name := os.Getenv("DESIRED_CONFIGMAP"); name != "" {
 		cfg.ConfigMapName = name
 	}
-	cfg.ManagerSecret = os.Getenv("MANAGER_SECRET")
-	cfg.UserSecret = os.Getenv("USER_SECRET")
+
+	// The Secrets are MOUNTED (files), not read via the API: the agent reads
+	// the userlist and the admin password from the mounted directories.
+	secrets := agent.MountedSecrets{ManagerDir: cfg.ManagerSecretDir, UserDir: cfg.UserSecretDir}
+	cfg.AdminPassword = secrets.AdminPassword()
 
 	clientset, err := newClientset()
 	if err != nil {
@@ -67,53 +74,45 @@ func main() {
 		Namespace:     cfg.Namespace,
 		ConfigMapName: cfg.ConfigMapName,
 		PodName:       cfg.PodName,
-		ManagerSecret: cfg.ManagerSecret,
-		UserSecret:    cfg.UserSecret,
 	}
 
 	ctx := ctrl.SetupSignalHandler()
 
-	// Init container: render the first config from the current published
-	// payload and record its generation, then exit so PgBouncer boots on it.
+	// Init container: render the first config + userlist from the current
+	// state and record the generation, then exit so PgBouncer boots on it.
 	if initMode {
-		if err := agent.RenderInitConfig(ctx, io, cfg.ConfigPath, cfg.MarkerPath, cfg.UserlistPath); err != nil {
+		if err := agent.RenderInitConfig(ctx, io, secrets, cfg.ConfigPath, cfg.MarkerPath, cfg.UserlistPath); err != nil {
 			log.Fatalf("init render: %v", err)
 		}
 		return
 	}
 
-	if err := run(ctx, cfg, io, pollInterval, statsInterval, statsTimeout); err != nil {
+	if err := run(ctx, cfg, io, secrets, pollInterval, statsInterval, statsTimeout); err != nil {
 		log.Fatalf("agent: %v", err)
 	}
 }
 
-// run is the sidecar loop: dial the admin pool, seed the applied generation
-// from the init marker (so a fresh Pod does not re-apply what init wrote),
-// then apply each newer generation the operator publishes and periodically
-// report per-host connection load, until signalled. A per-pass apply error
-// is logged and retried on the next tick — the operator's T2 reclaim catches
-// a Pod that never converges.
-func run(ctx context.Context, cfg agent.Config, io agent.KubeIO, poll, stats, statsTimeout time.Duration) error {
+// run is the sidecar loop: dial the admin pool over the Unix socket, seed the
+// applied generation from the init marker (so a fresh Pod does not re-apply
+// what init wrote), then apply each newer generation the operator publishes
+// and periodically report per-host connection load, until signalled. Each
+// apply re-renders the userlist from the mounted Secrets so a RELOAD picks up
+// rotations. A per-pass apply error is logged and retried on the next tick.
+func run(ctx context.Context, cfg agent.Config, io agent.KubeIO, secrets agent.MountedSecrets, poll, stats, statsTimeout time.Duration) error {
 	pool, killClient, closePool, err := agent.DialPool(ctx, cfg)
 	if err != nil {
 		return err
 	}
 	defer closePool()
 
-	// The manager console accounts are folded into admin_users on every render;
-	// read them once so a reload never drops the sidecar's admin access.
-	accounts, err := io.ReadManagerAccounts(ctx)
-	if err != nil {
-		return fmt.Errorf("read manager accounts: %w", err)
-	}
-
 	runner := &agent.Runner{
 		Applier: agent.Applier{
-			Console:     agent.AdminConsole{Pool: pool, KillClientSupported: func() bool { return killClient }},
-			WriteConfig: agent.WriteConfigFile(cfg.ConfigPath),
-			Sleep:       time.Sleep,
-			Now:         time.Now,
-			Accounts:    accounts,
+			Console:      agent.AdminConsole{Pool: pool, KillClientSupported: func() bool { return killClient }},
+			WriteConfig:  agent.WriteConfigFile(cfg.ConfigPath),
+			Sleep:        time.Sleep,
+			Now:          time.Now,
+			Secrets:      secrets,
+			UserlistPath: cfg.UserlistPath,
 		},
 		ReadDesired: io.ReadDesired,
 		PostAck:     io.PostAck,

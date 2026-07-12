@@ -175,14 +175,15 @@ func TestEnsureWorkloadsCreatesFixedShape(t *testing.T) {
 	}
 }
 
-// The rendered sidecar must actually be able to run: it needs the ConfigMap
-// name (DESIRED_CONFIGMAP env, which main.go reads) and the admin password
-// from the manager Secret. The init container renders config and must NOT
-// carry the admin password (codex re-review P0 wiring contract).
+// The rendered Pod must actually be able to run: the ConfigMap name is passed
+// (DESIRED_CONFIGMAP env), the two Secrets are MOUNTED (not env, so the agent
+// reads them as files with no per-Pod API load), and the sidecar + pgbouncer
+// share the Unix admin socket volume. No admin password env (mounted instead).
 func TestRenderedSidecarWiring(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
 	cr.Spec.Secrets.Manager = "sample-manager"
+	cr.Spec.Secrets.User = "sample-userlist"
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
 	if err := EnsureWorkloads(ctx, c, cr); err != nil {
 		t.Fatalf("ensure: %v", err)
@@ -191,43 +192,81 @@ func TestRenderedSidecarWiring(t *testing.T) {
 	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "sample-reader"}, dep); err != nil {
 		t.Fatalf("reader deployment: %v", err)
 	}
+	spec := dep.Spec.Template.Spec
 
-	var sidecar *corev1.Container
-	for i := range dep.Spec.Template.Spec.Containers {
-		if dep.Spec.Template.Spec.Containers[i].Name == "agent" {
-			sidecar = &dep.Spec.Template.Spec.Containers[i]
+	container := func(name string) corev1.Container {
+		for _, c := range append(append([]corev1.Container{}, spec.InitContainers...), spec.Containers...) {
+			if c.Name == name {
+				return c
+			}
 		}
+		t.Fatalf("no %s container", name)
+		return corev1.Container{}
 	}
-	if sidecar == nil {
-		t.Fatalf("no agent sidecar container")
+	mountPath := func(c corev1.Container, name string) string {
+		for _, m := range c.VolumeMounts {
+			if m.Name == name {
+				return m.MountPath
+			}
+		}
+		return ""
+	}
+	hasEnv := func(c corev1.Container, name string) bool {
+		for _, e := range c.Env {
+			if e.Name == name {
+				return true
+			}
+		}
+		return false
 	}
 
-	var password *corev1.EnvVar
+	sidecar := container("agent")
+	// DESIRED_CONFIGMAP is the ConfigMap name; the admin password is NOT an env
+	// (read from the mounted Secret file instead).
 	var configMap string
-	for i := range sidecar.Env {
-		switch sidecar.Env[i].Name {
-		case "PGBOUNCER_ADMIN_PASSWORD":
-			password = &sidecar.Env[i]
-		case "DESIRED_CONFIGMAP":
-			configMap = sidecar.Env[i].Value
+	for _, e := range sidecar.Env {
+		if e.Name == "DESIRED_CONFIGMAP" {
+			configMap = e.Value
 		}
 	}
 	if configMap != "sample-reader" {
 		t.Fatalf("DESIRED_CONFIGMAP = %q, want sample-reader", configMap)
 	}
-	if password == nil || password.ValueFrom == nil || password.ValueFrom.SecretKeyRef == nil {
-		t.Fatalf("sidecar must source PGBOUNCER_ADMIN_PASSWORD from a Secret: %+v", sidecar.Env)
-	}
-	if ref := password.ValueFrom.SecretKeyRef; ref.Name != "sample-manager" || ref.Key != contract.SecretKeyAdminPassword {
-		t.Fatalf("admin password ref = %s/%s, want sample-manager/%s", ref.Name, ref.Key, contract.SecretKeyAdminPassword)
+	if hasEnv(sidecar, "PGBOUNCER_ADMIN_PASSWORD") {
+		t.Fatalf("admin password must come from the mounted Secret, not an env")
 	}
 
-	for _, ic := range dep.Spec.Template.Spec.InitContainers {
-		for _, e := range ic.Env {
-			if e.Name == "PGBOUNCER_ADMIN_PASSWORD" {
-				t.Fatalf("the init container renders config and must not carry the admin password")
+	// Both Secrets are mounted (init + sidecar), and the socket is shared with
+	// pgbouncer.
+	for _, c := range []string{"agent-init", "agent"} {
+		if got := mountPath(container(c), "manager-secret"); got != contract.SecretMountManager {
+			t.Fatalf("%s manager secret mount = %q, want %q", c, got, contract.SecretMountManager)
+		}
+		if got := mountPath(container(c), "user-secret"); got != contract.SecretMountUser {
+			t.Fatalf("%s user secret mount = %q, want %q", c, got, contract.SecretMountUser)
+		}
+	}
+	if got := mountPath(sidecar, "socket"); got != contract.SocketDir {
+		t.Fatalf("sidecar socket mount = %q, want %q", got, contract.SocketDir)
+	}
+	if got := mountPath(container("pgbouncer"), "socket"); got != contract.SocketDir {
+		t.Fatalf("pgbouncer socket mount = %q, want %q", got, contract.SocketDir)
+	}
+
+	// The Secret volumes point at the CR's named Secrets.
+	secretVol := func(name string) string {
+		for _, v := range spec.Volumes {
+			if v.Name == name && v.Secret != nil {
+				return v.Secret.SecretName
 			}
 		}
+		return ""
+	}
+	if secretVol("manager-secret") != "sample-manager" {
+		t.Fatalf("manager volume = %q, want sample-manager", secretVol("manager-secret"))
+	}
+	if secretVol("user-secret") != "sample-userlist" {
+		t.Fatalf("user volume = %q, want sample-userlist", secretVol("user-secret"))
 	}
 }
 

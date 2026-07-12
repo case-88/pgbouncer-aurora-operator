@@ -74,7 +74,33 @@ func renderDeployment(cr *v1alpha1.PgBouncerAurora, role string) *appsv1.Deploym
 		Name:         "config",
 		VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
 	}
+	// The two Secrets are MOUNTED, not read via the API: kubelet syncs
+	// rotations to the files, so there is no per-Pod Secret API load at scale
+	// and the agent reads local flat-key files (plan §5.5 Agent I/O).
+	managerVolume := corev1.Volume{
+		Name:         "manager-secret",
+		VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: cr.Spec.Secrets.Manager}},
+	}
+	userVolume := corev1.Volume{
+		Name:         "user-secret",
+		VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: cr.Spec.Secrets.User}},
+	}
+	// The Unix admin socket lives on a shared emptyDir: PgBouncer opens it and
+	// the sidecar connects through it (no TCP admin).
+	socketVolume := corev1.Volume{
+		Name:         "socket",
+		VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+	}
 	configMount := corev1.VolumeMount{Name: "config", MountPath: "/etc/pgbouncer"}
+	managerMount := corev1.VolumeMount{Name: "manager-secret", MountPath: contract.SecretMountManager, ReadOnly: true}
+	userMount := corev1.VolumeMount{Name: "user-secret", MountPath: contract.SecretMountUser, ReadOnly: true}
+	socketMount := corev1.VolumeMount{Name: "socket", MountPath: contract.SocketDir}
+	// init renders config/userlist (config + both Secrets). The sidecar also
+	// connects over the admin socket. PgBouncer reads config and opens the
+	// socket.
+	initMounts := []corev1.VolumeMount{configMount, managerMount, userMount}
+	sidecarMounts := []corev1.VolumeMount{configMount, managerMount, userMount, socketMount}
+	pgbouncerMounts := []corev1.VolumeMount{configMount, socketMount}
 	podEnv := []corev1.EnvVar{
 		{Name: "POD_NAME", ValueFrom: &corev1.EnvVarSource{
 			FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"},
@@ -84,19 +110,7 @@ func renderDeployment(cr *v1alpha1.PgBouncerAurora, role string) *appsv1.Deploym
 		}},
 		{Name: "ROLE", Value: role},
 		{Name: "DESIRED_CONFIGMAP", Value: RoleName(cr, role)},
-		{Name: "MANAGER_SECRET", Value: cr.Spec.Secrets.Manager},
-		{Name: "USER_SECRET", Value: cr.Spec.Secrets.User},
 	}
-	// The sidecar logs in to PgBouncer's admin database; the init container
-	// only renders config and needs no admin password. The password comes
-	// from the manager Secret (which already carries the machine accounts).
-	agentEnv := append(append([]corev1.EnvVar{}, podEnv...), corev1.EnvVar{
-		Name: "PGBOUNCER_ADMIN_PASSWORD",
-		ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
-			LocalObjectReference: corev1.LocalObjectReference{Name: cr.Spec.Secrets.Manager},
-			Key:                  contract.SecretKeyAdminPassword,
-		}},
-	})
 
 	return &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
@@ -112,25 +126,25 @@ func renderDeployment(cr *v1alpha1.PgBouncerAurora, role string) *appsv1.Deploym
 				Spec: corev1.PodSpec{
 					ServiceAccountName:            cr.Spec.PgBouncer.ServiceAccountName,
 					TerminationGracePeriodSeconds: cr.Spec.PgBouncer.TerminationGracePeriodSeconds,
-					Volumes:                       []corev1.Volume{configVolume},
+					Volumes:                       []corev1.Volume{configVolume, managerVolume, userVolume, socketVolume},
 					InitContainers: []corev1.Container{{
 						Name:         "agent-init",
 						Image:        agentImage,
 						Args:         []string{"--init"},
 						Env:          podEnv,
-						VolumeMounts: []corev1.VolumeMount{configMount},
+						VolumeMounts: initMounts,
 					}},
 					Containers: []corev1.Container{
 						{
 							Name:         "pgbouncer",
 							Image:        cr.Spec.PgBouncer.Image,
-							VolumeMounts: []corev1.VolumeMount{configMount},
+							VolumeMounts: pgbouncerMounts,
 						},
 						{
 							Name:         "agent",
 							Image:        agentImage,
-							Env:          agentEnv,
-							VolumeMounts: []corev1.VolumeMount{configMount},
+							Env:          podEnv,
+							VolumeMounts: sidecarMounts,
 						},
 					},
 				},

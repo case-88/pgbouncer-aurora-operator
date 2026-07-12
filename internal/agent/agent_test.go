@@ -38,7 +38,8 @@ func TestRenderINIWriterSingleHost(t *testing.T) {
 		"auth_file = /etc/pgbouncer/userlist.txt\n" +
 		"auth_type = scram-sha-256\n" +
 		"listen_port = 6432\n" +
-		"pool_mode = transaction\n"
+		"pool_mode = transaction\n" +
+		"unix_socket_dir = /var/run/pgbouncer\n"
 	if got != want {
 		t.Fatalf("writer ini mismatch:\n got: %q\nwant: %q", got, want)
 	}
@@ -925,7 +926,7 @@ func TestRenderInitConfigWritesConfigMarkerAndUserlist(t *testing.T) {
 		},
 	}
 
-	if err := RenderInitConfig(context.Background(), src, configPath, markerPath, "/unused"); err != nil {
+	if err := RenderInitConfig(context.Background(), src, src, configPath, markerPath, "/unused"); err != nil {
 		t.Fatalf("RenderInitConfig: %v", err)
 	}
 	if got, err := ReadMarker(markerPath); err != nil || got != 7 {
@@ -961,7 +962,7 @@ func TestRenderInitConfigWithNoDesiredWritesUserlistAndZeroMarker(t *testing.T) 
 		accounts: ManagerAccounts{Admin: UserlistAccount{Username: "pgb_admin", Password: "admin_pw"}},
 	}
 
-	if err := RenderInitConfig(context.Background(), src, configPath, markerPath, userlistFallback); err != nil {
+	if err := RenderInitConfig(context.Background(), src, src, configPath, markerPath, userlistFallback); err != nil {
 		t.Fatalf("RenderInitConfig: %v", err)
 	}
 	if got, err := ReadMarker(markerPath); err != nil || got != 0 {
