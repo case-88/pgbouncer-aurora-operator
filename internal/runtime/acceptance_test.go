@@ -356,25 +356,39 @@ func TestAcceptanceFailoverSwitchesOnceAndOldWriterReturnsAsReader(t *testing.T)
 		t.Fatalf("normalization must not move the writer: %+v", writer)
 	}
 
-	// Meanwhile the promoted db-2 leaves the reader list via the missing
-	// counter (it is no longer an evidence reader).
-	h.reconcile("reader-prune")
+	// The failover window commands the aftermath (plan 7.2): while it
+	// waits for the old writer, the promoted db-2 STAYS in the reader
+	// list — reads keep flowing, no counter walks it out.
+	status := h.status()
+	if status.Failover.OldWriter != "db-1" || status.Failover.SwitchedAt == nil {
+		t.Fatalf("the switch must record the window: %+v", status.Failover)
+	}
+	h.reconcile("window-waiting")
 	reader, _ := h.publishedDesired("reader")
-	if len(reader.BackendHosts) != 1 || reader.BackendHosts[0] != "db-0.example" {
-		t.Fatalf("promoted instance must leave the reader list: %v", reader.BackendHosts)
+	if len(reader.BackendHosts) != 2 || reader.BackendHosts[1] != "db-2.example" {
+		t.Fatalf("the window must keep the promoted writer in the reader list: %v", reader.BackendHosts)
 	}
 
-	// db-1 recovers as a reader: the reader machine admits it through
-	// its normal confirmed-join path after the add threshold.
+	// db-1 answers healthy: the window swaps in ONE combined reader edit
+	// (old writer in, new writer out — a single reload), no add threshold.
 	world.discovery.Readers = []string{"db-0", "db-1"}
 	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 
-	h.reconcile("return-1")
-	h.reconcile("return-2")
+	h.reconcile("settle")
 	reader, _ = h.publishedDesired("reader")
 	want := []string{"db-0.example", "db-1.example"}
 	if len(reader.BackendHosts) != 2 || reader.BackendHosts[0] != want[0] || reader.BackendHosts[1] != want[1] {
-		t.Fatalf("old writer must return as a reader: %v", reader.BackendHosts)
+		t.Fatalf("the settle pass must swap old in and new out at once: %v", reader.BackendHosts)
+	}
+	if reader.DesiredGeneration != 2 {
+		t.Fatalf("the swap is exactly one republish: %+v", reader)
+	}
+
+	// The swap landed: the window closes and the record clears.
+	h.reconcile("settled")
+	status = h.status()
+	if status.Failover.OldWriter != "" || status.Failover.SwitchedAt != nil {
+		t.Fatalf("a landed swap must close the window: %+v", status.Failover)
 	}
 
 	// The writer never moved again through all of it.

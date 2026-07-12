@@ -19,6 +19,8 @@
 package control
 
 import (
+	"time"
+
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
@@ -43,6 +45,8 @@ type BlueGreenVerdict struct {
 	Source         string
 	PhysicalTarget string
 	Committed      string
+	// Tick is the pace this scenario asks for (zero = no opinion).
+	Tick time.Duration
 }
 
 // DecideBlueGreen evaluates the blue/green scenario for one pass.
@@ -83,11 +87,13 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 				OwnsWriter: true,
 				Phase:      "Confirmed",
 				Source:     source,
+				Tick:       tickWindow,
 			}
 			return switchToGreen(s, verdict, view)
 		case fresh && view.Exists:
-			// A deployment at rest is worth surfacing, not acting on.
-			return BlueGreenVerdict{Phase: "Prepared"}
+			// A deployment at rest is worth surfacing, not acting on —
+			// but it is the prepared mode: watch faster.
+			return BlueGreenVerdict{Phase: "Prepared", Tick: tickCounting}
 		default:
 			return BlueGreenVerdict{}
 		}
@@ -100,6 +106,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 		Source:         prior.Source,
 		PhysicalTarget: prior.PhysicalTarget,
 		Committed:      prior.CommittedCoordinate,
+		Tick:           tickWindow,
 	}
 
 	// FAILED from either source: the window owns the failure to the end

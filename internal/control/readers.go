@@ -49,7 +49,7 @@ type ReaderVerdict struct {
 // A reader present and reachable resets its counters. With nothing
 // published yet, the evidence list bootstraps immediately (thresholds
 // exist to debounce changes, not to delay the first list).
-func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarget) ReaderVerdict {
+func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarget, failover WriterVerdict) ReaderVerdict {
 	verdict := ReaderVerdict{Phase: "Stable"}
 
 	// Gate: only Confirmed/Probable evidence may move desired state.
@@ -114,6 +114,12 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 		if _, listed := current[name]; listed {
 			continue
 		}
+		// The open failover window owns its old writer's return (it joins
+		// the moment it answers healthy, no threshold) — counting it here
+		// would race the window's own combined edit.
+		if failover.WindowOpen && name == failover.OldWriter {
+			continue
+		}
 		if !readerConfirmed(s, name) {
 			continue
 		}
@@ -127,6 +133,14 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	// host stays listed is real client pain. That is why removal runs on
 	// a short threshold and never waits for any retention.
 	for name := range current {
+		// The promoted new writer STAYS in the list while the failover
+		// window runs (plan 7.2): it is gone from the evidence readers by
+		// definition (it is the writer now), but reads must keep flowing
+		// to it until the old writer's return swaps it out — or until the
+		// window expires and this counter resumes.
+		if failover.WindowOpen && name == failover.NewWriter {
+			continue
+		}
 		gone := !evidenceSet[name]
 		unreachable := false
 		if check, ok := s.Monitor.Hosts[name]; s.Monitor.Ran && ok {
@@ -170,15 +184,7 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 
 	// Deterministic order (sorted by instance name) so the same set can
 	// never appear as a "changed" payload and trigger a republish.
-	hosts := make([]string, 0, len(next))
-	names := make([]string, 0, len(next))
-	for name := range next {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		hosts = append(hosts, next[name])
-	}
+	hosts := sortedHosts(next)
 	sort.Strings(added)
 	sort.Strings(removed)
 
@@ -205,6 +211,22 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 		verdict.Phase = "Verifying"
 	}
 	return verdict
+}
+
+// sortedHosts flattens a name->host map ordered by instance name — the
+// deterministic order both the reader machine and the failover window's
+// combined edit publish in.
+func sortedHosts(byName map[string]string) []string {
+	names := make([]string, 0, len(byName))
+	for name := range byName {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	hosts := make([]string, 0, len(byName))
+	for _, name := range names {
+		hosts = append(hosts, byName[name])
+	}
+	return hosts
 }
 
 // readerTargetFromHosts wraps a final host list as the reader target,

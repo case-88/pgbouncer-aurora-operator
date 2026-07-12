@@ -225,11 +225,15 @@ type TransitionStatus struct {
 	Reason   string       `json:"reason,omitempty"`
 }
 
-// FailoverStatus projects the failover scenario.
+// FailoverStatus projects the failover scenario. OldWriter and SwitchedAt
+// double as the durable window record (coordinate and time facts, the
+// same status exception the streaks use — the phase stays display-only):
+// the window is 30 seconds from SwitchedAt and expires naturally.
 type FailoverStatus struct {
-	Phase     string `json:"phase,omitempty"`
-	OldWriter string `json:"oldWriter,omitempty"`
-	NewWriter string `json:"newWriter,omitempty"`
+	Phase      string       `json:"phase,omitempty"`
+	OldWriter  string       `json:"oldWriter,omitempty"`
+	NewWriter  string       `json:"newWriter,omitempty"`
+	SwitchedAt *metav1.Time `json:"switchedAt,omitempty"`
 }
 
 // BlueGreenStatus projects the blue/green scenario.

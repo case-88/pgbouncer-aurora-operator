@@ -164,7 +164,7 @@ func readerSnapshot(mutate func(*observe.Snapshot)) observe.Snapshot {
 func decideReadersOn(s observe.Snapshot) ReaderVerdict {
 	evidence := DecideEvidence(s)
 	writer := DecideWriter(s, evidence, BlueGreenVerdict{})
-	return DecideReaders(s, evidence, writer.Target)
+	return DecideReaders(s, evidence, writer.Target, writer)
 }
 
 func TestReadersNewReaderJoinsOnlyAfterThreshold(t *testing.T) {

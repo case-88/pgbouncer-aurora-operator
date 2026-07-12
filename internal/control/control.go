@@ -69,10 +69,30 @@ func Decide(s observe.Snapshot) Decision {
 	} else {
 		d.Writer = writer.Target
 	}
-	readers := DecideReaders(s, d.Evidence, d.Writer)
-	d.Reader = readers.Target
+	readers := DecideReaders(s, d.Evidence, d.Writer, writer)
+	// Reader payload owner: the failover window's one combined edit (old
+	// writer in, new writer out) outranks the machine (plan 7.2/7.7).
+	if writer.Reader.Publish {
+		d.Reader = writer.Reader
+	} else {
+		d.Reader = readers.Target
+	}
 	d.Status = projectStatus(s, d, writer, readers, blueGreen)
+	// Pace is a control output too: the fastest scenario tick wins over
+	// the steady cadence.
+	d.RequeueAfter = fastestTick(d.RequeueAfter, writer.Tick, blueGreen.Tick)
 	return d
+}
+
+// fastestTick picks the shortest positive duration.
+func fastestTick(base time.Duration, ticks ...time.Duration) time.Duration {
+	fastest := base
+	for _, tick := range ticks {
+		if tick > 0 && tick < fastest {
+			fastest = tick
+		}
+	}
+	return fastest
 }
 
 // endpointOf resolves an instance name to its connectable endpoint —
@@ -147,11 +167,7 @@ func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers
 			Conflicts:  append([]string(nil), d.Evidence.Conflicts...),
 			Streaks:    streaks,
 		},
-		Failover: v1alpha1.FailoverStatus{
-			Phase:     writer.Phase,
-			OldWriter: writer.OldWriter,
-			NewWriter: writer.NewWriter,
-		},
+		Failover: failoverStatus(writer),
 		// The blue/green fields double as the durable window record —
 		// coordinates and physical identity, the same status exception the
 		// streaks use (never the phase, which stays display-only).
@@ -176,6 +192,21 @@ func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers
 		},
 		RDSObservation: rdsOutcomeStatus(s),
 	}
+}
+
+// failoverStatus projects the failover verdict; OldWriter/SwitchedAt
+// double as the durable window record (plan 7.2).
+func failoverStatus(writer WriterVerdict) v1alpha1.FailoverStatus {
+	status := v1alpha1.FailoverStatus{
+		Phase:     writer.Phase,
+		OldWriter: writer.OldWriter,
+		NewWriter: writer.NewWriter,
+	}
+	if !writer.SwitchedAt.IsZero() {
+		switchedAt := metav1.NewTime(writer.SwitchedAt)
+		status.SwitchedAt = &switchedAt
+	}
+	return status
 }
 
 // rdsOutcomeStatus projects the RDS observation outcome — Success, Busy,

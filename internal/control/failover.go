@@ -1,10 +1,17 @@
 // The failover scenario, readable top to bottom: writer-change signal,
-// the change streak, new writer selection, apply mode, and completion.
+// the change streak, the switch, and the window that owns the aftermath —
+// Stable -> Detected -> Verifying -> Switching -> Waiting -> Settling ->
+// Settled -> Stable (plan 7.2).
 //
-// The old writer's re-entry as a reader needs NO code here on purpose:
-// once the old writer recovers, discovery observes it as a reader and
-// the reader machine admits it through its normal confirmed-join path.
-// Per-pass re-derivation makes the handoff free.
+// The window (fixed 30 seconds, expires naturally) commands the reader
+// list for its two members: the promoted new writer STAYS in the reader
+// list (a fallback-like effect kept on purpose — the list must never be
+// left without a healthy member), and the recovered old writer joins the
+// moment the monitor sees it healthy — no add threshold, because the
+// window expects this exact instance back. Both edits land as ONE reader
+// publish (one RELOAD), which is the reason the window exists. If the old
+// writer never returns, the window just expires and the ordinary reader
+// machine inherits the cleanup.
 package control
 
 import (
@@ -20,14 +27,36 @@ import (
 // an observation, two are a topology.
 const defaultWriterChangeThreshold = 2
 
+// failoverWindow is fixed and never extended: the old writer returns
+// within it (live-measured 10-20s) or the window closes on its own.
+const failoverWindow = 30 * time.Second
+
+// Fast ticks, live-verified in the old model. Pace is a control output
+// (invariant 10): verdicts request a tick and Decide takes the fastest.
+const (
+	tickCounting = time.Second
+	tickWindow   = 100 * time.Millisecond
+)
+
 // WriterVerdict is the failover scenario's complete outcome.
 type WriterVerdict struct {
 	Target RoleTarget
+	// Reader is the window's one combined edit (old writer in, new writer
+	// out) — published while settling; the reader machine yields to it.
+	Reader RoleTarget
 	// ChangeStreak is the advanced consecutive-change counter to persist.
 	ChangeStreak int32
 	Phase        string
-	OldWriter    string
-	NewWriter    string
+	// Window record to persist: both are durable facts (a coordinate and
+	// a clock), empty when no window is open.
+	OldWriter  string
+	NewWriter  string
+	SwitchedAt time.Time
+	// WindowOpen tells the reader machine to leave the two window members
+	// to this scenario's judgment for the window's lifetime.
+	WindowOpen bool
+	// Tick is the pace this scenario asks for (zero = no opinion).
+	Tick time.Duration
 }
 
 // DecideWriter evaluates the writer scenario for one pass.
@@ -47,6 +76,18 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	prior := s.Resource.Status.Topology.Streaks.WriterChange
 	verdict := WriterVerdict{Phase: "Stable", ChangeStreak: prior}
 
+	// Re-derive the window from its durable record. An expired window is
+	// simply not carried forward — the record clears through projection.
+	record := s.Resource.Status.Failover
+	if record.OldWriter != "" && record.SwitchedAt != nil &&
+		s.Now.Sub(record.SwitchedAt.Time) < failoverWindow {
+		verdict.OldWriter = record.OldWriter
+		verdict.NewWriter = record.NewWriter
+		verdict.SwitchedAt = record.SwitchedAt.Time
+		verdict.WindowOpen = true
+		verdict.Tick = tickWindow
+	}
+
 	// An open blue/green window owns the writer (plan 7.7): discovery
 	// writer movement during a switchover is switchover shake, not a
 	// failover. The streak freezes — those passes are not evidence of a
@@ -57,7 +98,7 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	}
 
 	if !proceedable(evidence) {
-		if prior > 0 {
+		if prior > 0 || verdict.WindowOpen {
 			// Mid-change and suddenly unreadable: hold everything as-is.
 			verdict.Phase = "Held"
 		}
@@ -94,6 +135,9 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	if currentName == newName {
 		verdict.Target = reloadWriterTarget(s, currentHost)
 		verdict.ChangeStreak = 0
+		if verdict.WindowOpen {
+			return settleWindow(s, verdict)
+		}
 		verdict.Phase = writerConvergencePhase(s)
 		return verdict
 	}
@@ -103,10 +147,15 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	verdict.OldWriter = currentName
 	verdict.NewWriter = newName
 	verdict.ChangeStreak = prior + 1
+	verdict.Tick = tickCounting
 	threshold := thresholdOr(s.Resource.Spec.TopologyPolicy.WriterChangeThreshold, defaultWriterChangeThreshold)
 	if verdict.ChangeStreak < threshold {
 		// Not yet: publish nothing, keep the last known good on the
 		// wire. Detected on the first pass, Verifying while counting.
+		// The counting verdict does NOT carry a window — only the switch
+		// opens one.
+		verdict.SwitchedAt = time.Time{}
+		verdict.WindowOpen = false
 		if verdict.ChangeStreak == 1 {
 			verdict.Phase = "Detected"
 		} else {
@@ -116,12 +165,101 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	}
 
 	// The switch: one payload, pause-kill-reload-resume, unconditional
-	// kill after the drain. The streak resets — the next pass sees the
-	// new writer as the published baseline.
+	// kill after the drain. The window opens here — its record (old
+	// writer + clock) persists in status so a restart mid-window keeps
+	// commanding the same aftermath.
 	verdict.Target = switchWriterTarget(s, newHost)
 	verdict.Phase = "Switching"
 	verdict.ChangeStreak = 0
+	verdict.SwitchedAt = s.Now
+	verdict.WindowOpen = true
+	verdict.Tick = tickWindow
 	return verdict
+}
+
+// settleWindow runs the open window's aftermath on a steady-writer pass:
+//
+//	Waiting  — the old writer is not back yet; the reader list stays
+//	           untouched (the promoted writer deliberately kept in it);
+//	Settling — the old writer answers healthy: publish the ONE combined
+//	           reader edit (old in, new out). Idempotent by construction:
+//	           the target re-derives from the published list every pass
+//	           and apply's dedup drops it once it landed, so a crash
+//	           between publish and status write just re-runs harmlessly;
+//	Settled  — the swapped payload is published and every reader pod
+//	           acked it: the window record clears and the pass after
+//	           re-derives plain Stable.
+func settleWindow(s observe.Snapshot, verdict WriterVerdict) WriterVerdict {
+	if !readerConfirmed(s, verdict.OldWriter) {
+		verdict.Phase = "Waiting"
+		return verdict
+	}
+
+	verdict.Reader = swappedReaderTarget(s, verdict)
+	if readerSwapLanded(s, verdict) {
+		verdict.Phase = "Settled"
+		verdict.OldWriter = ""
+		verdict.NewWriter = ""
+		verdict.SwitchedAt = time.Time{}
+		verdict.WindowOpen = false
+		verdict.Tick = 0
+		return verdict
+	}
+	verdict.Phase = "Settling"
+	return verdict
+}
+
+// swappedReaderTarget builds the window's combined reader edit from the
+// published list: the old writer joins, the promoted new writer leaves —
+// unless it is the only healthy member left, because the reader list is
+// never left without one (the rule shared with reader fallback).
+func swappedReaderTarget(s observe.Snapshot, verdict WriterVerdict) RoleTarget {
+	next := map[string]string{}
+	for _, host := range s.Published.Reader.Desired.BackendHosts {
+		name := instanceNameOf(host)
+		if name == verdict.NewWriter {
+			continue
+		}
+		next[name] = host
+	}
+	if endpoint, ok := endpointOf(s, verdict.OldWriter); ok {
+		next[verdict.OldWriter] = endpoint
+	}
+	if len(next) == 0 {
+		// No other member: keep the promoted writer in the list.
+		return readerTargetFromHosts(s, s.Published.Reader.Desired.BackendHosts, verdict.Target)
+	}
+	return readerTargetFromHosts(s, sortedHosts(next), verdict.Target)
+}
+
+// readerSwapLanded reports that the swap is on the wire and every
+// serving reader pod acked it — the window's exit condition.
+func readerSwapLanded(s observe.Snapshot, verdict WriterVerdict) bool {
+	published := s.Published.Reader
+	if !published.Exists {
+		return false
+	}
+	hasOld, hasNew := false, false
+	for _, host := range published.Desired.BackendHosts {
+		switch instanceNameOf(host) {
+		case verdict.OldWriter:
+			hasOld = true
+		case verdict.NewWriter:
+			hasNew = true
+		}
+	}
+	if !hasOld || hasNew {
+		return false
+	}
+	for _, pod := range s.Workloads.Reader.Pods {
+		if pod.Deleting {
+			continue
+		}
+		if !pod.HasAck || pod.Ack.AppliedGeneration != published.Desired.DesiredGeneration {
+			return false
+		}
+	}
+	return true
 }
 
 // writerConvergencePhase is display only: Waiting while some writer pod
