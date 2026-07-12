@@ -167,6 +167,7 @@ type PgBouncerAuroraStatus struct {
 	ReaderSet      ReaderSetStatus    `json:"readerSet,omitempty"`
 	Fallback       FallbackStatus     `json:"fallback,omitempty"`
 	RDSObservation RDSOutcomeStatus   `json:"rdsObservation,omitempty"`
+	RDS            RDSCacheStatus     `json:"rds,omitempty"`
 	AgentUpgrade   AgentUpgradeStatus `json:"agentUpgrade,omitempty"`
 
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
@@ -353,6 +354,42 @@ type RDSOutcomeStatus struct {
 	Outcome    string          `json:"outcome,omitempty"`
 	ObservedAt *metav1.Time    `json:"observedAt,omitempty"`
 	Duration   metav1.Duration `json:"duration,omitempty"`
+}
+
+// RDSCacheStatus is the durable RDS cache the central worker fills (plan
+// §5.1/§4.4). It is a status fact of the same tier as the streak counters and
+// window coordinates — NOT an in-memory registry. A per-CR reconcile reads it
+// and judges freshness by RefreshedAt (Blue/Green by BluegreenRefreshedAt);
+// data older than the refresh interval is not trusted as a current fact.
+type RDSCacheStatus struct {
+	ClusterWriter string `json:"clusterWriter,omitempty"`
+	// RefreshedAt is when the cluster/instance describe last landed — the
+	// freshness window for the cluster writer and the instance facts.
+	RefreshedAt *metav1.Time `json:"refreshedAt,omitempty"`
+	// BluegreenRefreshedAt is the separate, typically longer, freshness window
+	// for the Blue/Green describe.
+	BluegreenRefreshedAt *metav1.Time                 `json:"bluegreenRefreshedAt,omitempty"`
+	Instances            map[string]RDSInstanceStatus `json:"instances,omitempty"`
+	BlueGreen            RDSCacheBlueGreenStatus      `json:"blueGreen,omitempty"`
+}
+
+// RDSInstanceStatus is one instance's durable RDS coordinate. DBI is the
+// physical resource id: a same-named instance with a different DBI is a
+// replacement (plan §7.3 reader re-appearance identity), which the reader
+// machine detects to force a RELOAD onto the new instance.
+type RDSInstanceStatus struct {
+	Status   string `json:"status,omitempty"`
+	Endpoint string `json:"endpoint,omitempty"`
+	Port     int32  `json:"port,omitempty"`
+	AZ       string `json:"az,omitempty"`
+	DBI      string `json:"dbi,omitempty"`
+}
+
+// RDSCacheBlueGreenStatus carries only Blue/Green existence and status; the
+// green instance coordinates stay in BlueGreenStatus.Green (plan §7.6).
+type RDSCacheBlueGreenStatus struct {
+	Exists bool   `json:"exists,omitempty"`
+	Status string `json:"status,omitempty"`
 }
 
 // AgentUpgradeStatus projects the upgrade scenario.

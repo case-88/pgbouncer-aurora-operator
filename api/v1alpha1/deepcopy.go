@@ -112,6 +112,18 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 	if in.RDSObservation.ObservedAt != nil {
 		out.RDSObservation.ObservedAt = in.RDSObservation.ObservedAt.DeepCopy()
 	}
+	if in.RDS.RefreshedAt != nil {
+		out.RDS.RefreshedAt = in.RDS.RefreshedAt.DeepCopy()
+	}
+	if in.RDS.BluegreenRefreshedAt != nil {
+		out.RDS.BluegreenRefreshedAt = in.RDS.BluegreenRefreshedAt.DeepCopy()
+	}
+	if in.RDS.Instances != nil {
+		out.RDS.Instances = make(map[string]RDSInstanceStatus, len(in.RDS.Instances))
+		for k, v := range in.RDS.Instances {
+			out.RDS.Instances[k] = v
+		}
+	}
 	if in.Conditions != nil {
 		out.Conditions = make([]metav1.Condition, len(in.Conditions))
 		for i := range in.Conditions {
