@@ -31,6 +31,16 @@ const (
 	GenerationPublishedAtAnnotation = "pgbouncer-aurora.io/generation-published-at"
 )
 
+// PgBouncer admin-login keys in the manager Secret (spec.secrets.manager,
+// which already carries the machine accounts). The sidecar reads the admin
+// password from it to log in to PgBouncer's admin database. These live here,
+// not in observe, so apply/workload can render the Secret env var without
+// importing observe.
+const (
+	SecretKeyAdminUsername = "admin_username"
+	SecretKeyAdminPassword = "admin_password"
+)
+
 // The two PgBouncer roles. Fixed: there is exactly one Deployment per role.
 const (
 	RoleWriter = "writer"

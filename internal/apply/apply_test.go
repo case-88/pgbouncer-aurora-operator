@@ -175,6 +175,62 @@ func TestEnsureWorkloadsCreatesFixedShape(t *testing.T) {
 	}
 }
 
+// The rendered sidecar must actually be able to run: it needs the ConfigMap
+// name (DESIRED_CONFIGMAP env, which main.go reads) and the admin password
+// from the manager Secret. The init container renders config and must NOT
+// carry the admin password (codex re-review P0 wiring contract).
+func TestRenderedSidecarWiring(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	cr.Spec.Secrets.Manager = "sample-manager"
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+	if err := EnsureWorkloads(ctx, c, cr); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	dep := &appsv1.Deployment{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "sample-reader"}, dep); err != nil {
+		t.Fatalf("reader deployment: %v", err)
+	}
+
+	var sidecar *corev1.Container
+	for i := range dep.Spec.Template.Spec.Containers {
+		if dep.Spec.Template.Spec.Containers[i].Name == "agent" {
+			sidecar = &dep.Spec.Template.Spec.Containers[i]
+		}
+	}
+	if sidecar == nil {
+		t.Fatalf("no agent sidecar container")
+	}
+
+	var password *corev1.EnvVar
+	var configMap string
+	for i := range sidecar.Env {
+		switch sidecar.Env[i].Name {
+		case "PGBOUNCER_ADMIN_PASSWORD":
+			password = &sidecar.Env[i]
+		case "DESIRED_CONFIGMAP":
+			configMap = sidecar.Env[i].Value
+		}
+	}
+	if configMap != "sample-reader" {
+		t.Fatalf("DESIRED_CONFIGMAP = %q, want sample-reader", configMap)
+	}
+	if password == nil || password.ValueFrom == nil || password.ValueFrom.SecretKeyRef == nil {
+		t.Fatalf("sidecar must source PGBOUNCER_ADMIN_PASSWORD from a Secret: %+v", sidecar.Env)
+	}
+	if ref := password.ValueFrom.SecretKeyRef; ref.Name != "sample-manager" || ref.Key != contract.SecretKeyAdminPassword {
+		t.Fatalf("admin password ref = %s/%s, want sample-manager/%s", ref.Name, ref.Key, contract.SecretKeyAdminPassword)
+	}
+
+	for _, ic := range dep.Spec.Template.Spec.InitContainers {
+		for _, e := range ic.Env {
+			if e.Name == "PGBOUNCER_ADMIN_PASSWORD" {
+				t.Fatalf("the init container renders config and must not carry the admin password")
+			}
+		}
+	}
+}
+
 func TestEnsureWorkloadsIsIdempotent(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()

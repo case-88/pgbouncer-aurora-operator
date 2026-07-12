@@ -22,14 +22,17 @@ import (
 func main() {
 	var cfg agent.Config
 	var initMode bool
-	var pollInterval, statsInterval time.Duration
+	var pollInterval, statsInterval, statsTimeout time.Duration
 	flag.BoolVar(&initMode, "init", false,
 		"render the first config and generation marker, then exit (init container)")
 	flag.StringVar(&cfg.ConfigMapName, "configmap", "",
-		"role ConfigMap carrying the desired payload (<cr>-writer / <cr>-reader)")
+		"role ConfigMap (local-run fallback; in-cluster the DESIRED_CONFIGMAP env wins)")
 	flag.StringVar(&cfg.ConfigPath, "config-path", "/etc/pgbouncer/pgbouncer.ini",
 		"where the rendered ini is written for PgBouncer")
-	flag.StringVar(&cfg.MarkerPath, "marker-path", "/var/run/pgbouncer-aurora/generation",
+	// The marker must live on the volume shared by the init and sidecar
+	// containers (the config emptyDir at /etc/pgbouncer) so the sidecar can
+	// read the generation the init wrote; a dotfile so PgBouncer ignores it.
+	flag.StringVar(&cfg.MarkerPath, "marker-path", "/etc/pgbouncer/.generation",
 		"generation marker the init container writes and the sidecar seeds from")
 	flag.StringVar(&cfg.AdminHost, "admin-host", "127.0.0.1", "PgBouncer admin host (same-pod localhost)")
 	flag.IntVar(&cfg.AdminPort, "admin-port", 6432, "PgBouncer admin port")
@@ -38,11 +41,18 @@ func main() {
 	flag.IntVar(&cfg.AdminConnections, "admin-connections", 2, "admin pool size (forced up to 2)")
 	flag.DurationVar(&pollInterval, "poll-interval", 2*time.Second, "desired ConfigMap poll cadence")
 	flag.DurationVar(&statsInterval, "stats-interval", 15*time.Second, "SHOW DATABASES load-report cadence")
+	flag.DurationVar(&statsTimeout, "stats-timeout", 5*time.Second,
+		"per-sample deadline for SHOW DATABASES so a hung query never stalls the desired poll")
 	flag.Parse()
 
 	cfg.Namespace = os.Getenv("POD_NAMESPACE")
 	cfg.PodName = os.Getenv("POD_NAME")
 	cfg.AdminPassword = os.Getenv("PGBOUNCER_ADMIN_PASSWORD")
+	// The operator's renderer sets DESIRED_CONFIGMAP on both containers; it is
+	// the in-cluster source of truth for which role ConfigMap to read.
+	if name := os.Getenv("DESIRED_CONFIGMAP"); name != "" {
+		cfg.ConfigMapName = name
+	}
 
 	clientset, err := newClientset()
 	if err != nil {
@@ -66,7 +76,7 @@ func main() {
 		return
 	}
 
-	if err := run(ctx, cfg, io, pollInterval, statsInterval); err != nil {
+	if err := run(ctx, cfg, io, pollInterval, statsInterval, statsTimeout); err != nil {
 		log.Fatalf("agent: %v", err)
 	}
 }
@@ -77,7 +87,7 @@ func main() {
 // report per-host connection load, until signalled. A per-pass apply error
 // is logged and retried on the next tick — the operator's T2 reclaim catches
 // a Pod that never converges.
-func run(ctx context.Context, cfg agent.Config, io agent.KubeIO, poll, stats time.Duration) error {
+func run(ctx context.Context, cfg agent.Config, io agent.KubeIO, poll, stats, statsTimeout time.Duration) error {
 	pool, killClient, closePool, err := agent.DialPool(ctx, cfg)
 	if err != nil {
 		return err
@@ -113,7 +123,12 @@ func run(ctx context.Context, cfg agent.Config, io agent.KubeIO, poll, stats tim
 			return nil
 		case <-pollTick.C:
 		case <-statsTick.C:
-			if err := runner.ReportStats(ctx); err != nil {
+			// A bounded, independent deadline: a hung SHOW DATABASES must not
+			// stall the desired poll (and thus a pending switch/reload).
+			statsCtx, cancel := context.WithTimeout(ctx, statsTimeout)
+			err := runner.ReportStats(statsCtx)
+			cancel()
+			if err != nil {
 				log.Printf("stats sample: %v", err)
 			}
 		}

@@ -85,6 +85,16 @@ func renderDeployment(cr *v1alpha1.PgBouncerAurora, role string) *appsv1.Deploym
 		{Name: "ROLE", Value: role},
 		{Name: "DESIRED_CONFIGMAP", Value: RoleName(cr, role)},
 	}
+	// The sidecar logs in to PgBouncer's admin database; the init container
+	// only renders config and needs no admin password. The password comes
+	// from the manager Secret (which already carries the machine accounts).
+	agentEnv := append(append([]corev1.EnvVar{}, podEnv...), corev1.EnvVar{
+		Name: "PGBOUNCER_ADMIN_PASSWORD",
+		ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+			LocalObjectReference: corev1.LocalObjectReference{Name: cr.Spec.Secrets.Manager},
+			Key:                  contract.SecretKeyAdminPassword,
+		}},
+	})
 
 	return &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
@@ -117,7 +127,7 @@ func renderDeployment(cr *v1alpha1.PgBouncerAurora, role string) *appsv1.Deploym
 						{
 							Name:         "agent",
 							Image:        agentImage,
-							Env:          podEnv,
+							Env:          agentEnv,
 							VolumeMounts: []corev1.VolumeMount{configMount},
 						},
 					},
