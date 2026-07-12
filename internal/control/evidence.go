@@ -1,6 +1,12 @@
 // Evidence arbitration: classify one pass's observations as Confirmed,
 // Probable, Conflict, or Unknown. Conflict and Unknown keep the last
 // known good configuration — no source is ever trusted alone.
+//
+// BOUNDARY RULE: evidence rates trust in observations and nothing else.
+// It never opens a scenario, never picks hosts or targets, and never
+// reads scenario state (windows, phases, published payloads). Scenario
+// entry conditions live in each scenario file — if a change here starts
+// mentioning failover, blue/green, or fallback, it belongs elsewhere.
 package control
 
 import (

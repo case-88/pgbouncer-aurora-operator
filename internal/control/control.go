@@ -53,6 +53,10 @@ func Decide(s observe.Snapshot) Decision {
 		return d
 	}
 
+	// One call per scenario, in priority order. A new scenario adds ONE
+	// call here and nothing else — its entry conditions live in its own
+	// file, and cross-scenario facts travel as verdict fields, carried
+	// but never interpreted by this function.
 	d.Evidence = DecideEvidence(s)
 	d.Writer = DecideWriter(s, d.Evidence)
 	d.Reader = DecideReaders(s, d.Evidence, d.Writer)

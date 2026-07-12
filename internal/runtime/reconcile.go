@@ -1,6 +1,11 @@
 // The reconcile pump: load -> observe -> decide -> apply -> requeue.
 // The body stays a call sequence — no scenario conditionals, no host
 // comparison, no state transitions, no retry policy.
+//
+// BOUNDARY RULE (invariant 10): this file never grows with the project.
+// When a pass needs something new, it becomes a Decision field that apply
+// executes — never a new branch here. If a diff adds an if-statement to
+// Reconcile that mentions a scenario, host, phase, or ack, it is wrong.
 package runtime
 
 import (
@@ -39,6 +44,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 
+	// The one judgment call. Everything below executes the decision
+	// verbatim; nothing below is allowed to look at the snapshot.
 	decision := control.Decide(snapshot)
 
 	if decision.ManageWorkloads {
