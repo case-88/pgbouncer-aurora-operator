@@ -28,15 +28,42 @@ func TestRenderINIWriterSingleHost(t *testing.T) {
 			"pool_mode":   "transaction",
 			"listen_port": "6432",
 		},
-	})
+	}, ManagerAccounts{})
+	// The [pgbouncer] section gets the agent-owned auth defaults; no manager
+	// accounts here, so no admin_users.
 	want := "[databases]\n" +
 		"* = host=db-1.example port=5432\n" +
 		"\n" +
 		"[pgbouncer]\n" +
+		"auth_file = /etc/pgbouncer/userlist.txt\n" +
+		"auth_type = scram-sha-256\n" +
 		"listen_port = 6432\n" +
 		"pool_mode = transaction\n"
 	if got != want {
 		t.Fatalf("writer ini mismatch:\n got: %q\nwant: %q", got, want)
+	}
+}
+
+// The manager admin/stats usernames are folded into admin_users/stats_users
+// (after any user value, deduped), and a user override of auth_type wins.
+func TestRenderINIMergesConsoleUsersAndHonorsAuthOverride(t *testing.T) {
+	got := RenderINI(contract.Desired{
+		Role:         contract.RoleWriter,
+		BackendHosts: []string{"db-1.example"},
+		BackendPort:  5432,
+		Settings:     map[string]string{"auth_type": "md5", "admin_users": "ops"},
+	}, ManagerAccounts{
+		Admin: UserlistAccount{Username: "pgb_admin"},
+		Stats: UserlistAccount{Username: "pgb_stats"},
+	})
+	if !strings.Contains(got, "auth_type = md5\n") {
+		t.Fatalf("a user auth_type override must win:\n%s", got)
+	}
+	if !strings.Contains(got, "admin_users = ops,pgb_admin\n") {
+		t.Fatalf("admin_users must append the manager account after the user value:\n%s", got)
+	}
+	if !strings.Contains(got, "stats_users = pgb_stats\n") {
+		t.Fatalf("stats_users must carry the manager stats account:\n%s", got)
 	}
 }
 
@@ -49,7 +76,7 @@ func TestRenderINIReaderJoinsHostsInDecidedOrder(t *testing.T) {
 			"server_login_retry": "1",
 			"load_balance_hosts": "round-robin",
 		},
-	})
+	}, ManagerAccounts{})
 	if !strings.Contains(got, "* = host=db-0.example,db-2.example port=5432 load_balance_hosts=round-robin server_login_retry=1\n") {
 		t.Fatalf("reader databases line mismatch:\n%s", got)
 	}
@@ -63,13 +90,15 @@ func TestRenderINIIsDeterministic(t *testing.T) {
 		Settings:     map[string]string{"b": "2", "a": "1", "c": "3"},
 		Database:     map[string]string{"y": "2", "x": "1"},
 	}
-	first := RenderINI(d)
+	first := RenderINI(d, ManagerAccounts{})
 	for i := 0; i < 32; i++ {
-		if RenderINI(d) != first {
+		if RenderINI(d, ManagerAccounts{}) != first {
 			t.Fatalf("render is not deterministic")
 		}
 	}
-	if !strings.Contains(first, "a = 1\nb = 2\nc = 3\n") {
+	// Keys render sorted, with the injected auth defaults in place: the sorted
+	// order is a, auth_file, auth_type, b, c.
+	if !strings.Contains(first, "a = 1\nauth_file = /etc/pgbouncer/userlist.txt\nauth_type = scram-sha-256\nb = 2\nc = 3\n") {
 		t.Fatalf("settings must render sorted by key:\n%s", first)
 	}
 }
@@ -906,7 +935,7 @@ func TestRenderInitConfigWritesConfigMarkerAndUserlist(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read ini: %v", err)
 	}
-	if string(ini) != RenderINI(desired) {
+	if string(ini) != RenderINI(desired, src.accounts) {
 		t.Fatalf("rendered ini mismatch:\n%s", ini)
 	}
 	// The userlist must land at auth_file with all three accounts.

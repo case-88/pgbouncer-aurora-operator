@@ -42,6 +42,10 @@ type Applier struct {
 	WriteConfig func(ini string) error
 	Sleep       func(d time.Duration)
 	Now         func() time.Time
+	// Accounts are the manager console accounts folded into admin_users on
+	// every render, so a reload never drops the sidecar's admin access. The
+	// sidecar reads them once at startup.
+	Accounts ManagerAccounts
 }
 
 // pausePhaseAttempts is the idempotent retry budget for RELOAD/RESUME
@@ -66,7 +70,7 @@ const pausePhaseAttempts = 3
 // ON PURPOSE is the holding ack — the durable trace that a resume
 // generation is owed.
 func (a Applier) Apply(ctx context.Context, d contract.Desired) contract.Ack {
-	ini := RenderINI(d)
+	ini := RenderINI(d, a.Accounts)
 
 	// One deadline bounds the WHOLE attempt (codex High re-review P0): every
 	// admin command below — the pause phase AND the RELOAD/RESUME after it —
@@ -424,13 +428,15 @@ func (r *Runner) ReportStats(ctx context.Context) error {
 	return r.PostAck(ctx, ack)
 }
 
-// RenderINI builds the complete pgbouncer.ini for one Desired payload.
-// It is pure and deterministic: map sections render sorted by key, and
-// the backend hosts keep the exact order control decided (the list is
-// already identity-sorted on the wire). This is the only place an ini
-// is ever rendered.
-func RenderINI(d contract.Desired) string {
+// RenderINI builds the complete pgbouncer.ini for one Desired payload. It is
+// pure and deterministic: map sections render sorted by key, and the backend
+// hosts keep the exact order control decided. The [pgbouncer] section applies
+// the agent-owned auth defaults and folds the manager console usernames into
+// admin_users/stats_users (accounts). This is the only place an ini is
+// rendered — init and sidecar both call it with the same accounts.
+func RenderINI(d contract.Desired, accounts ManagerAccounts) string {
 	var b strings.Builder
+	settings := pgbouncerSettings(d.Settings, accounts)
 
 	b.WriteString("[databases]\n")
 	b.WriteString("* = host=")
@@ -440,12 +446,61 @@ func RenderINI(d contract.Desired) string {
 		fmt.Fprintf(&b, " %s=%s", key, d.Database[key])
 	}
 	b.WriteString("\n\n[pgbouncer]\n")
-	// Rendered verbatim: auth_type/auth_file (and their defaults) are config
-	// the operator assembles into Settings — the agent never hardcodes them.
-	for _, key := range sortedKeys(d.Settings) {
-		fmt.Fprintf(&b, "%s = %s\n", key, d.Settings[key])
+	for _, key := range sortedKeys(settings) {
+		fmt.Fprintf(&b, "%s = %s\n", key, settings[key])
 	}
 	return b.String()
+}
+
+// pgbouncerSettings applies the [pgbouncer] auth config the agent owns because
+// it — not the operator — reads the manager Secret: the auth_type/auth_file
+// defaults (user config wins), and the manager console usernames folded into
+// admin_users/stats_users. Without admin_users the sidecar cannot run admin
+// commands, so the accounts are always appended (after any user value,
+// deduped). This mirrors the old render/config.go.
+func pgbouncerSettings(user map[string]string, accounts ManagerAccounts) map[string]string {
+	settings := map[string]string{
+		"auth_type": defaultAuthType,
+		"auth_file": defaultUserlistPath,
+	}
+	for key, value := range user {
+		settings[key] = value
+	}
+	settings["admin_users"] = appendCSV(settings["admin_users"], accounts.Admin.Username)
+	settings["stats_users"] = appendCSV(settings["stats_users"], accounts.Stats.Username)
+	if settings["admin_users"] == "" {
+		delete(settings, "admin_users")
+	}
+	if settings["stats_users"] == "" {
+		delete(settings, "stats_users")
+	}
+	return settings
+}
+
+const (
+	// defaultAuthType: a plaintext userlist authenticates under it (PgBouncer
+	// docs), so it is safe when spec.pgbouncer.config sets none.
+	defaultAuthType = "scram-sha-256"
+	// defaultUserlistPath is the auth_file default and where the init writes
+	// the userlist when the config sets none.
+	defaultUserlistPath = "/etc/pgbouncer/userlist.txt"
+)
+
+// appendCSV appends account to a comma-separated value, skipping an empty
+// account and dropping duplicates; the user's entries keep their order first.
+func appendCSV(value, account string) string {
+	if account == "" {
+		return value
+	}
+	for _, existing := range strings.Split(value, ",") {
+		if strings.TrimSpace(existing) == account {
+			return value
+		}
+	}
+	if strings.TrimSpace(value) == "" {
+		return account
+	}
+	return value + "," + account
 }
 
 // UserlistAccount is one "user" "password" entry for the rendered userlist.
@@ -660,7 +715,7 @@ func RenderInitConfig(ctx context.Context, src InitSource, configPath, markerPat
 	if !ok {
 		return WriteMarker(markerPath, 0)
 	}
-	if err := os.WriteFile(configPath, []byte(RenderINI(desired)), 0o644); err != nil {
+	if err := os.WriteFile(configPath, []byte(RenderINI(desired, accounts)), 0o644); err != nil {
 		return err
 	}
 	return WriteMarker(markerPath, desired.DesiredGeneration)

@@ -100,12 +100,20 @@ func run(ctx context.Context, cfg agent.Config, io agent.KubeIO, poll, stats, st
 	}
 	defer closePool()
 
+	// The manager console accounts are folded into admin_users on every render;
+	// read them once so a reload never drops the sidecar's admin access.
+	accounts, err := io.ReadManagerAccounts(ctx)
+	if err != nil {
+		return fmt.Errorf("read manager accounts: %w", err)
+	}
+
 	runner := &agent.Runner{
 		Applier: agent.Applier{
 			Console:     agent.AdminConsole{Pool: pool, KillClientSupported: func() bool { return killClient }},
 			WriteConfig: agent.WriteConfigFile(cfg.ConfigPath),
 			Sleep:       time.Sleep,
 			Now:         time.Now,
+			Accounts:    accounts,
 		},
 		ReadDesired: io.ReadDesired,
 		PostAck:     io.PostAck,

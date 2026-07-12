@@ -190,7 +190,8 @@ func backendPort(s observe.Snapshot) int32 {
 }
 
 // mergedSettings merges the [pgbouncer] section common -> role override
-// (plan section 4.3).
+// (plan section 4.3). Auth defaults and the admin_users/stats_users merge are
+// the agent's render concern (it reads the manager Secret), not the operator's.
 func mergedSettings(cr *v1alpha1.PgBouncerAurora, role string) map[string]string {
 	override := cr.Spec.PgBouncer.Writer.Config.PgBouncer
 	if role == contract.RoleReader {
