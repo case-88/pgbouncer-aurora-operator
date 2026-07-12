@@ -226,6 +226,60 @@ func (a Applier) bestEffortResume(ctx context.Context) {
 	_ = a.Console.Resume(ctx)
 }
 
+// Runner is the sidecar loop: it applies each desired generation exactly
+// once and posts the resulting ack. It never judges topology — the
+// operator decides, the agent executes and reports.
+//
+// The applied generation seeds from the init container's marker so a fresh
+// Pod does not re-apply the generation its init already wrote (no redundant
+// startup RELOAD). A generation older-or-equal to the applied one is
+// skipped; when several land during a hold, only the latest is applied
+// (generation-chain absorption). A resume generation releases a hold; a
+// Pod that restarted mid-hold booted unpaused, so applying resume is a
+// harmless no-op that still advances the applied generation and acks.
+type Runner struct {
+	Applier Applier
+	// ReadDesired returns the current desired payload, or ok=false when the
+	// ConfigMap is absent. A read error holds the pass (returned to caller).
+	ReadDesired func(ctx context.Context) (contract.Desired, bool, error)
+	// PostAck publishes the ack on the Pod annotation.
+	PostAck func(ctx context.Context, ack contract.Ack) error
+
+	applied int64
+}
+
+// SeedApplied sets the applied generation from the init container's marker
+// so the sidecar skips re-applying what init already wrote.
+func (r *Runner) SeedApplied(generation int64) { r.applied = generation }
+
+// Applied is the highest generation the Runner has applied.
+func (r *Runner) Applied() int64 { return r.applied }
+
+// Step runs one watch iteration: read the desired payload, apply it if it
+// advances the applied generation, post the ack, and record the applied
+// generation on success. A no-op pass (nothing published, or already
+// applied) returns nil without touching PgBouncer.
+func (r *Runner) Step(ctx context.Context) error {
+	desired, ok, err := r.ReadDesired(ctx)
+	if err != nil {
+		return err
+	}
+	if !ok || desired.DesiredGeneration <= r.applied {
+		return nil
+	}
+	ack := r.Applier.Apply(ctx, desired)
+	if postErr := r.PostAck(ctx, ack); postErr != nil {
+		return postErr
+	}
+	// A ready or holding ack means the generation is on the wire (holding
+	// is paused ON PURPOSE, awaiting a later resume generation). Only an
+	// error leaves the generation unapplied for the operator's T2 reclaim.
+	if ack.State == contract.AckStateReady || ack.State == contract.AckStateHolding {
+		r.applied = desired.DesiredGeneration
+	}
+	return nil
+}
+
 // RenderINI builds the complete pgbouncer.ini for one Desired payload.
 // It is pure and deterministic: map sections render sorted by key, and
 // the backend hosts keep the exact order control decided (the list is

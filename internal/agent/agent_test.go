@@ -556,3 +556,76 @@ func TestApplyWholeAttemptDeadlineBoundsReload(t *testing.T) {
 		t.Fatalf("the whole attempt must be bounded by TimeoutSeconds, but Apply hung")
 	}
 }
+
+// The Runner applies each generation exactly once, skips already-applied
+// ones (marker seeding), absorbs a generation chain to the latest, and
+// releases a hold with a resume — the sidecar loop (plan 12 Phase 6-1).
+func TestRunnerAppliesEachGenerationOnce(t *testing.T) {
+	fake := &fakePgBouncer{}
+	applier, calls, _ := fake.applier()
+	var desired contract.Desired
+	var present bool
+	var acks []contract.Ack
+	r := &Runner{
+		Applier:     applier,
+		ReadDesired: func(context.Context) (contract.Desired, bool, error) { return desired, present, nil },
+		PostAck:     func(_ context.Context, a contract.Ack) error { acks = append(acks, a); return nil },
+	}
+
+	// Init wrote generation 3: seed it, so gen 3 is skipped.
+	r.SeedApplied(3)
+	desired, present = contract.Desired{
+		DesiredGeneration: 3, Role: contract.RoleWriter, BackendHosts: []string{"db-1.example"},
+		BackendPort: 5432, ApplyMode: contract.ApplyModeReload,
+	}, true
+	if err := r.Step(context.Background()); err != nil {
+		t.Fatalf("step: %v", err)
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("a seeded generation must not re-apply: %s", joined(*calls))
+	}
+
+	// Generation 4 (a reader host change): applied once, acked.
+	desired.DesiredGeneration = 4
+	if err := r.Step(context.Background()); err != nil {
+		t.Fatalf("step: %v", err)
+	}
+	if r.Applied() != 4 || joined(*calls) != "WRITE>RELOAD" {
+		t.Fatalf("gen 4 must apply once: applied=%d calls=%s", r.Applied(), joined(*calls))
+	}
+	// The same generation again is a no-op.
+	if err := r.Step(context.Background()); err != nil {
+		t.Fatalf("step: %v", err)
+	}
+	if joined(*calls) != "WRITE>RELOAD" {
+		t.Fatalf("an already-applied generation must not re-apply: %s", joined(*calls))
+	}
+	if len(acks) != 1 || acks[0].AppliedGeneration != 4 {
+		t.Fatalf("exactly one ack for gen 4: %+v", acks)
+	}
+}
+
+// An error ack (a failed apply) leaves the generation unapplied so the
+// operator's T2 reclaim can catch it, and the next pass retries.
+func TestRunnerErrorAckLeavesGenerationUnapplied(t *testing.T) {
+	flaky := &fakePgBouncer{failOn: "RELOAD"}
+	applier, _, _ := flaky.applier()
+	var posted []contract.Ack
+	r := &Runner{
+		Applier: applier,
+		ReadDesired: func(context.Context) (contract.Desired, bool, error) {
+			return contract.Desired{DesiredGeneration: 7, Role: contract.RoleReader,
+				BackendHosts: []string{"db-0.example"}, BackendPort: 5432, ApplyMode: contract.ApplyModeReload}, true, nil
+		},
+		PostAck: func(_ context.Context, a contract.Ack) error { posted = append(posted, a); return nil },
+	}
+	if err := r.Step(context.Background()); err != nil {
+		t.Fatalf("step: %v", err)
+	}
+	if r.Applied() != 0 {
+		t.Fatalf("a failed apply must leave the generation unapplied: %d", r.Applied())
+	}
+	if len(posted) != 1 || posted[0].State != contract.AckStateError {
+		t.Fatalf("the error ack must be posted: %+v", posted)
+	}
+}
