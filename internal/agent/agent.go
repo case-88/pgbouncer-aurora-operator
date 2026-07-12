@@ -20,6 +20,9 @@ const (
 	defaultPausePhaseTimeout = 15 * time.Second
 	// sweepInterval paces the KILL_CLIENT rounds while PAUSE drains.
 	sweepInterval = 100 * time.Millisecond
+	// defaultApplyTimeout bounds one WHOLE apply attempt when the payload
+	// leaves TimeoutSeconds unset.
+	defaultApplyTimeout = 60 * time.Second
 )
 
 // Applier executes one desired payload. WriteConfig persists the rendered
@@ -55,6 +58,18 @@ const pausePhaseAttempts = 3
 // generation is owed.
 func (a Applier) Apply(ctx context.Context, d contract.Desired) contract.Ack {
 	ini := RenderINI(d)
+
+	// One deadline bounds the WHOLE attempt (codex High re-review P0): every
+	// admin command below — the pause phase AND the RELOAD/RESUME after it —
+	// runs under it, so a hung transport at any step ends in an error ack
+	// within TimeoutSeconds, not a stuck agent. WriteConfig is a local file
+	// write, not a network call, so it is intentionally outside this bound.
+	attempt := time.Duration(d.TimeoutSeconds) * time.Second
+	if attempt <= 0 {
+		attempt = defaultApplyTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, attempt)
+	defer cancel()
 
 	fail := func(step string, err error) contract.Ack {
 		return contract.Ack{

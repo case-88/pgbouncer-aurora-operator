@@ -518,3 +518,41 @@ func (a *poolAdmin) query(context.Context, string) ([]map[string]string, error) 
 	}
 	return rows, nil
 }
+
+// High re-review P0: TimeoutSeconds bounds the WHOLE attempt. A RELOAD that
+// hangs after PAUSE already completed must still end in an error ack within
+// the deadline, not a stuck agent.
+func TestApplyWholeAttemptDeadlineBoundsReload(t *testing.T) {
+	pool := NewPool(
+		Session{Query: func(context.Context, string) ([]map[string]string, error) { return nil, nil },
+			Exec: func(ctx context.Context, cmd string) error {
+				if cmd == "RELOAD" {
+					<-ctx.Done() // hang until the attempt deadline cancels us
+					return ctx.Err()
+				}
+				return nil // PAUSE completes cleanly (no active clients)
+			}},
+	)
+	applier := Applier{
+		Console:     AdminConsole{Pool: pool},
+		WriteConfig: func(string) error { return nil },
+		Sleep:       func(time.Duration) {},
+		Now:         time.Now,
+	}
+	done := make(chan contract.Ack, 1)
+	go func() {
+		done <- applier.Apply(context.Background(), contract.Desired{
+			DesiredGeneration: 5, Role: contract.RoleWriter,
+			BackendHosts: []string{"db-1.example"}, BackendPort: 5432,
+			ApplyMode: contract.ApplyModeSwitch, PausePhaseTimeoutMillis: 50, TimeoutSeconds: 1,
+		})
+	}()
+	select {
+	case ack := <-done:
+		if ack.State != contract.AckStateError {
+			t.Fatalf("a hung RELOAD must end in an error ack: %#v", ack)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the whole attempt must be bounded by TimeoutSeconds, but Apply hung")
+	}
+}

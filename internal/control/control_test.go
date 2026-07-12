@@ -1242,3 +1242,29 @@ func TestBlueGreenZeroGreenReaderPartialPublishReissuesFallback(t *testing.T) {
 		t.Fatalf("a zero-green-reader partial publish must re-issue the writer fallback jump: %+v", verdict.Reader.Desired)
 	}
 }
+
+// High re-review P1: after a zero-green-reader writer fallback lands, a
+// later-appearing green reader must upgrade the reader list — the writer
+// fallback must not read as "landed" once a real green reader exists.
+func TestBlueGreenReaderFallbackUpgradesWhenGreenReaderAppears(t *testing.T) {
+	// State: readers currently on the green WRITER fallback (a prior pass
+	// with no green reader), reloaded (acked one-shot already normalized).
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		openWindow(s, "db-1-green.abc.example")
+		s.Published.Reader = observe.RolePublished{Exists: true, Desired: contract.Desired{
+			ContractVersion: 1, DesiredGeneration: 2, Role: contract.RoleReader,
+			BackendHosts: []string{"db-1-green.abc.example"}, BackendPort: 5432, ApplyMode: contract.ApplyModeReload,
+		}}
+		// Now a green reader appears in the view.
+		view := blueGreenView("SWITCHOVER_IN_PROGRESS")
+		view.GreenInstances["db-0-green"] = observe.RDSInstance{Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0"}
+		s.RDS.BlueGreen = view
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if verdict.Reader.Desired.BackendHosts[0] != "db-0-green.abc.example" {
+		t.Fatalf("a newly-appeared green reader must upgrade the fallback to the reader list: %+v", verdict.Reader.Desired)
+	}
+	if verdict.Reader.Desired.ApplyMode != contract.ApplyModeSwitch {
+		t.Fatalf("the upgrade is a physical jump to the green reader: %+v", verdict.Reader.Desired)
+	}
+}

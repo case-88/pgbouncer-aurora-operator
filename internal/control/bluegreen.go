@@ -427,14 +427,32 @@ func reconcileReader(s observe.Snapshot, view observe.BlueGreenObservation) Role
 // green WRITER coordinate counts too, for the zero-green-reader fallback.
 // The jump has landed; a differing string is a wobble, not a miss.
 func readerOnGreen(s observe.Snapshot, view observe.BlueGreenObservation) bool {
+	// Accept the green READER coordinates. The green WRITER coordinate is
+	// accepted ONLY when there is no green reader (the writer-fallback
+	// state) — otherwise a fallback published on the writer would read as
+	// "landed" and never upgrade to the reader list once a green reader
+	// appears (codex High re-review P1).
 	accept := map[string]bool{}
-	for name, instance := range view.GreenInstances {
+	greenReaders := 0
+	addCoord := func(name string, instance observe.RDSInstance) {
 		if instance.Endpoint == "" {
-			continue
+			return
 		}
 		accept[instance.Endpoint] = true
 		if check, ok := s.Monitor.Hosts[name]; ok && check.Address != "" {
 			accept[check.Address] = true
+		}
+	}
+	for name, instance := range view.GreenInstances {
+		if name == view.GreenWriter {
+			continue
+		}
+		greenReaders++
+		addCoord(name, instance)
+	}
+	if greenReaders == 0 {
+		if writer, ok := view.GreenInstances[view.GreenWriter]; ok {
+			addCoord(view.GreenWriter, writer)
 		}
 	}
 	hosts := s.Published.Reader.Desired.BackendHosts
