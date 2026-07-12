@@ -3,7 +3,9 @@
 package agent
 
 import (
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -65,24 +67,45 @@ func TestRenderINIIsDeterministic(t *testing.T) {
 	}
 }
 
-// fakePgBouncer records every admin command and config write in order —
-// the Phase 0 fake PgBouncer harness.
+// fakePgBouncer is the stateful fake harness: it records every admin
+// command and config write, and models the real PAUSE semantics — PAUSE
+// blocks until the active clients are gone (killed selectively, or all
+// at once by a bare KILL).
 type fakePgBouncer struct {
+	mu      sync.Mutex
 	calls   []string
 	failOn  string
 	written string
 	// failLimit bounds how many times failOn fails; 0 means every time.
 	failLimit int
 	failed    int
+	// actives are the cl_active client ids blocking PAUSE completion.
+	actives      []int64
+	noKillClient bool
+	released     bool
+	release      chan struct{}
 }
 
 func (f *fakePgBouncer) step(name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.stepLocked(name)
+}
+
+func (f *fakePgBouncer) stepLocked(name string) error {
 	f.calls = append(f.calls, name)
 	if f.failOn == name && (f.failLimit == 0 || f.failed < f.failLimit) {
 		f.failed++
 		return errTest
 	}
 	return nil
+}
+
+func (f *fakePgBouncer) releaseLocked() {
+	if !f.released {
+		f.released = true
+		close(f.release)
+	}
 }
 
 var errTest = &testError{}
@@ -92,28 +115,99 @@ type testError struct{}
 func (*testError) Error() string { return "boom" }
 
 func (f *fakePgBouncer) Reload() error { return f.step("RELOAD") }
-func (f *fakePgBouncer) Pause() error  { return f.step("PAUSE") }
-func (f *fakePgBouncer) Kill() error   { return f.step("KILL") }
 func (f *fakePgBouncer) Resume() error { return f.step("RESUME") }
 
+func (f *fakePgBouncer) Pause() error {
+	f.mu.Lock()
+	err := f.stepLocked("PAUSE")
+	blocked := len(f.actives) > 0 && !f.released
+	f.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if blocked {
+		<-f.release
+	}
+	return nil
+}
+
+func (f *fakePgBouncer) Kill() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	err := f.stepLocked("KILL")
+	f.actives = nil
+	f.releaseLocked()
+	return err
+}
+
+func (f *fakePgBouncer) ActiveClients() ([]int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]int64(nil), f.actives...), nil
+}
+
+func (f *fakePgBouncer) KillClient(id int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.stepLocked(fmt.Sprintf("KILL_CLIENT %d", id)); err != nil {
+		return err
+	}
+	kept := f.actives[:0]
+	for _, active := range f.actives {
+		if active != id {
+			kept = append(kept, active)
+		}
+	}
+	f.actives = kept
+	if len(f.actives) == 0 {
+		f.releaseLocked()
+	}
+	return nil
+}
+
+func (f *fakePgBouncer) SupportsKillClient() bool { return !f.noKillClient }
+
 func (f *fakePgBouncer) applier() (Applier, *[]string, *[]time.Duration) {
+	f.release = make(chan struct{})
 	var sleeps []time.Duration
+	now := time.Unix(1752300000, 0)
+	var clockMu sync.Mutex
 	applier := Applier{
 		Console: f,
 		WriteConfig: func(ini string) error {
-			f.calls = append(f.calls, "WRITE")
+			f.mu.Lock()
+			defer f.mu.Unlock()
 			f.written = ini
-			if f.failOn == "WRITE" {
-				return errTest
-			}
-			return nil
+			return f.stepLocked("WRITE")
 		},
-		Sleep: func(d time.Duration) { sleeps = append(sleeps, d) },
+		Sleep: func(d time.Duration) {
+			clockMu.Lock()
+			now = now.Add(d)
+			sleeps = append(sleeps, d)
+			clockMu.Unlock()
+			// A real sleep is a scheduling point; the fake must be one too,
+			// or the pause goroutine starves behind the virtual clock.
+			time.Sleep(50 * time.Microsecond)
+		},
+		Now: func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		},
 	}
 	return applier, &f.calls, &sleeps
 }
 
 func joined(calls []string) string { return strings.Join(calls, ">") }
+
+func hasCall(calls []string, want string) bool {
+	for _, call := range calls {
+		if call == want {
+			return true
+		}
+	}
+	return false
+}
 
 // The reload path must never touch PAUSE/KILL/RESUME: that is the unit
 // form of "host list reload keeps client connections" (plan 12 Phase 0-5).
@@ -146,11 +240,11 @@ func TestApplySwitchRunsTheExactSequenceWithDrain(t *testing.T) {
 		ApplyMode:         contract.ApplyModeSwitch,
 		DrainMillis:       1500,
 	})
-	if got := joined(*calls); got != "PAUSE>KILL>WRITE>RELOAD>RESUME" {
-		t.Fatalf("switch path = %s", got)
+	if got := joined(*calls); got != "PAUSE>WRITE>RELOAD>RESUME" {
+		t.Fatalf("a clean drain kills nothing: %s", got)
 	}
-	if len(*sleeps) != 1 || (*sleeps)[0] != 1500*time.Millisecond {
-		t.Fatalf("drain sleeps = %v", *sleeps)
+	if len(*sleeps) == 0 || (*sleeps)[0] != 1500*time.Millisecond {
+		t.Fatalf("the first sleep must be the drain grace: %v", *sleeps)
 	}
 	if ack.AppliedGeneration != 9 || len(ack.CurrentBackendHosts) != 1 {
 		t.Fatalf("ack = %#v", ack)
@@ -158,7 +252,7 @@ func TestApplySwitchRunsTheExactSequenceWithDrain(t *testing.T) {
 }
 
 func TestApplyMidSwitchFailureResumesAndReportsError(t *testing.T) {
-	fake := &fakePgBouncer{failOn: "KILL"}
+	fake := &fakePgBouncer{failOn: "WRITE"}
 	applier, calls, _ := fake.applier()
 	ack := applier.Apply(contract.Desired{
 		DesiredGeneration: 9,
@@ -167,13 +261,13 @@ func TestApplyMidSwitchFailureResumesAndReportsError(t *testing.T) {
 		BackendPort:       5432,
 		ApplyMode:         contract.ApplyModeSwitch,
 	})
-	if got := joined(*calls); got != "PAUSE>KILL>RESUME" {
+	if got := joined(*calls); got != "PAUSE>WRITE>RESUME" {
 		t.Fatalf("failed switch must best-effort resume: %s", got)
 	}
 	if ack.State != contract.AckStateError || ack.AppliedGeneration != 0 {
 		t.Fatalf("error ack must not claim the new generation: %#v", ack)
 	}
-	if !strings.Contains(ack.LastError, "kill") {
+	if !strings.Contains(ack.LastError, "write config") {
 		t.Fatalf("error ack must name the failed step: %#v", ack)
 	}
 }
@@ -192,11 +286,11 @@ func TestApplyHoldStopsBeforeResume(t *testing.T) {
 		ApplyMode:         contract.ApplyModeHold,
 		DrainMillis:       1500,
 	})
-	if got := joined(*calls); got != "PAUSE>KILL>WRITE>RELOAD" {
-		t.Fatalf("hold path = %s, want PAUSE>KILL>WRITE>RELOAD and no RESUME", got)
+	if got := joined(*calls); got != "PAUSE>WRITE>RELOAD" {
+		t.Fatalf("hold path = %s, want PAUSE>WRITE>RELOAD and no RESUME", got)
 	}
-	if len(*sleeps) != 1 || (*sleeps)[0] != 1500*time.Millisecond {
-		t.Fatalf("drain sleeps = %v", *sleeps)
+	if len(*sleeps) == 0 || (*sleeps)[0] != 1500*time.Millisecond {
+		t.Fatalf("the first sleep must be the drain grace: %v", *sleeps)
 	}
 	if ack.State != contract.AckStateHolding || ack.AppliedGeneration != 5 {
 		t.Fatalf("a hold acks holding with the generation claimed: %#v", ack)
@@ -254,5 +348,63 @@ func TestApplyResumeRetriesBeforeGivingUp(t *testing.T) {
 	}
 	if ack.State != contract.AckStateError || ack.AppliedGeneration != 0 {
 		t.Fatalf("exhausted retries leave the generation unapplied: %#v", ack)
+	}
+}
+
+// The pause phase sweeps ONLY the active clients (plan 7.6, Switch 실행
+// 규율): stuck work dies by KILL_CLIENT, waiting clients keep their TCP —
+// the bare KILL never runs when the sweep can finish the drain.
+func TestApplyPausePhaseSweepsOnlyActiveClients(t *testing.T) {
+	fake := &fakePgBouncer{actives: []int64{7, 9}}
+	applier, calls, _ := fake.applier()
+	ack := applier.Apply(contract.Desired{
+		DesiredGeneration:       5,
+		Role:                    contract.RoleWriter,
+		BackendHosts:            []string{"10.0.0.42"},
+		BackendPort:             5432,
+		ApplyMode:               contract.ApplyModeHold,
+		DrainMillis:             100,
+		PausePhaseTimeoutMillis: 5000,
+	})
+	if ack.State != contract.AckStateHolding || ack.AppliedGeneration != 5 {
+		t.Fatalf("ack = %#v", ack)
+	}
+	got := *calls
+	if !hasCall(got, "KILL_CLIENT 7") || !hasCall(got, "KILL_CLIENT 9") {
+		t.Fatalf("the sweep must kill each active client: %s", joined(got))
+	}
+	if hasCall(got, "KILL") {
+		t.Fatalf("a successful sweep must never escalate to the bare KILL: %s", joined(got))
+	}
+	if got[len(got)-1] != "RELOAD" || got[len(got)-2] != "WRITE" {
+		t.Fatalf("the phase must end write-then-reload: %s", joined(got))
+	}
+}
+
+// Without KILL_CLIENT (pre-1.24 pooler) the sweep is skipped: the natural
+// drain runs out the T1 budget and the bare KILL forces PAUSE to finish.
+func TestApplyPausePhaseForcesBareKillAtT1(t *testing.T) {
+	fake := &fakePgBouncer{actives: []int64{7}, noKillClient: true}
+	applier, calls, _ := fake.applier()
+	ack := applier.Apply(contract.Desired{
+		DesiredGeneration:       5,
+		Role:                    contract.RoleWriter,
+		BackendHosts:            []string{"10.0.0.42"},
+		BackendPort:             5432,
+		ApplyMode:               contract.ApplyModeHold,
+		DrainMillis:             100,
+		PausePhaseTimeoutMillis: 300,
+	})
+	if ack.State != contract.AckStateHolding || ack.AppliedGeneration != 5 {
+		t.Fatalf("ack = %#v", ack)
+	}
+	got := *calls
+	if !hasCall(got, "KILL") {
+		t.Fatalf("T1 must force completion with the bare KILL: %s", joined(got))
+	}
+	for _, call := range got {
+		if strings.HasPrefix(call, "KILL_CLIENT") {
+			t.Fatalf("a legacy pooler must not run a KILL_CLIENT sweep: %s", joined(got))
+		}
 	}
 }

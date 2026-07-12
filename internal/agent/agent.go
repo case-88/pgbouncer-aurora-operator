@@ -12,13 +12,23 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 )
 
+// Pause-phase constants (plan 7.6, Switch 실행 규율).
+const (
+	// defaultPausePhaseTimeout is T1: the whole pause phase (drain + kill
+	// sweep) must finish inside it, or a bare KILL forces completion.
+	defaultPausePhaseTimeout = 15 * time.Second
+	// sweepInterval paces the KILL_CLIENT rounds while PAUSE drains.
+	sweepInterval = 100 * time.Millisecond
+)
+
 // Applier executes one desired payload. WriteConfig persists the rendered
-// ini where PgBouncer reads it; Sleep is injected so the drain wait is
-// testable. Both are wired by cmd/agent.
+// ini where PgBouncer reads it; Sleep and Now are injected so the drain
+// wait and the T1 deadline are testable. All wired by cmd/agent.
 type Applier struct {
 	Console     Console
 	WriteConfig func(ini string) error
 	Sleep       func(d time.Duration)
+	Now         func() time.Time
 }
 
 // pausePhaseAttempts is the idempotent retry budget for RELOAD/RESUME
@@ -64,15 +74,8 @@ func (a Applier) Apply(d contract.Desired) contract.Ack {
 		}
 
 	case contract.ApplyModeSwitch, contract.ApplyModeHold:
-		if err := a.Console.Pause(); err != nil {
-			return fail("pause", err)
-		}
-		if d.DrainMillis > 0 {
-			a.Sleep(time.Duration(d.DrainMillis) * time.Millisecond)
-		}
-		if err := a.Console.Kill(); err != nil {
-			a.bestEffortResume()
-			return fail("kill", err)
+		if err := a.pausePhase(d); err != nil {
+			return fail("pause phase", err)
 		}
 		if err := a.WriteConfig(ini); err != nil {
 			a.bestEffortResume()
@@ -122,9 +125,66 @@ func withRetry(command func() error) error {
 	return err
 }
 
+// pausePhase runs PAUSE to completion (plan 7.6, Switch 실행 규율).
+// PAUSE blocks until every server connection is released, so it runs in
+// its own goroutine while this side sweeps the work that blocks it:
+//
+//   - the drain grace (clamped to T1) lets in-flight transactions finish
+//     on their own — a clean drain kills nothing;
+//   - then the sweep repeatedly KILL_CLIENTs the remaining ACTIVE clients
+//     only. Waiting clients keep their TCP: preserving them through the
+//     pause is the whole point. On poolers without KILL_CLIENT (<1.24)
+//     the sweep is skipped and the natural drain runs out the clock;
+//   - at the T1 deadline a bare KILL (admin excluded) forces PAUSE to
+//     finish — sacrificing the waiting clients beats an unbounded pause.
+func (a Applier) pausePhase(d contract.Desired) error {
+	pauseDone := make(chan error, 1)
+	go func() { pauseDone <- a.Console.Pause() }()
+
+	t1 := time.Duration(d.PausePhaseTimeoutMillis) * time.Millisecond
+	if t1 <= 0 {
+		t1 = defaultPausePhaseTimeout
+	}
+	deadline := a.Now().Add(t1)
+
+	if drain := time.Duration(d.DrainMillis) * time.Millisecond; drain > 0 {
+		if until := deadline.Sub(a.Now()); drain > until {
+			drain = until
+		}
+		if drain > 0 {
+			a.Sleep(drain)
+		}
+	}
+
+	canKillClient := a.Console.SupportsKillClient()
+	forced := false
+	for {
+		select {
+		case err := <-pauseDone:
+			return err
+		default:
+		}
+		if canKillClient && !forced {
+			// Errors keep the sweep going: a client may already be gone,
+			// and the next round retries anything genuinely stuck.
+			if ids, err := a.Console.ActiveClients(); err == nil {
+				for _, id := range ids {
+					_ = a.Console.KillClient(id)
+				}
+			}
+		}
+		if !forced && !a.Now().Before(deadline) {
+			_ = a.Console.Kill()
+			forced = true
+		}
+		a.Sleep(sweepInterval)
+	}
+}
+
 // bestEffortResume unfreezes PgBouncer after a mid-switch failure. The
 // error path already reports the real failure; a resume failure here has
-// nothing better to add.
+// nothing better to add. The real transport sends it on the session the
+// blocking PAUSE does not hold.
 func (a Applier) bestEffortResume() {
 	_ = a.Console.Resume()
 }
