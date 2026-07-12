@@ -1,3 +1,165 @@
 // Fake-client tests for publish idempotency, generation stability, and
 // workload drift convergence.
 package apply
+
+import (
+	"context"
+	"testing"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
+)
+
+func testScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		t.Fatalf("core scheme: %v", err)
+	}
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("crd scheme: %v", err)
+	}
+	return scheme
+}
+
+func sampleCR() *v1alpha1.PgBouncerAurora {
+	common := int32(2)
+	readers := int32(3)
+	return &v1alpha1.PgBouncerAurora{
+		ObjectMeta: metav1.ObjectMeta{Name: "sample", Namespace: "default"},
+		Spec: v1alpha1.PgBouncerAuroraSpec{
+			Agent: v1alpha1.AgentSpec{Image: "agent:test"},
+			PgBouncer: v1alpha1.PgBouncerSpec{
+				Image:    "pgbouncer:test",
+				Replicas: &common,
+				Reader:   v1alpha1.RoleOverrideSpec{Replicas: &readers},
+			},
+		},
+	}
+}
+
+func readerDesired() contract.Desired {
+	return contract.Desired{
+		Role:         contract.RoleReader,
+		BackendHosts: []string{"db-0.example", "db-2.example"},
+		BackendPort:  5432,
+		ApplyMode:    contract.ApplyModeReload,
+	}
+}
+
+func TestPublishDesiredBumpsOnlyOnRealChange(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+
+	first, err := PublishDesired(ctx, c, cr, readerDesired())
+	if err != nil {
+		t.Fatalf("first publish: %v", err)
+	}
+	if !first.Published || first.Generation != 1 {
+		t.Fatalf("first publish = %+v, want generation 1", first)
+	}
+
+	again, err := PublishDesired(ctx, c, cr, readerDesired())
+	if err != nil {
+		t.Fatalf("identical publish: %v", err)
+	}
+	if again.Published || again.Generation != 1 {
+		t.Fatalf("identical payload must not republish: %+v", again)
+	}
+
+	changed := readerDesired()
+	changed.BackendHosts = []string{"db-0.example"}
+	third, err := PublishDesired(ctx, c, cr, changed)
+	if err != nil {
+		t.Fatalf("changed publish: %v", err)
+	}
+	if !third.Published || third.Generation != 2 {
+		t.Fatalf("changed payload must bump to 2: %+v", third)
+	}
+
+	cm := &corev1.ConfigMap{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "sample-reader"}, cm); err != nil {
+		t.Fatalf("read configmap: %v", err)
+	}
+	parsed, err := contract.ParseDesired([]byte(cm.Data[contract.DesiredKey]))
+	if err != nil {
+		t.Fatalf("parse published: %v", err)
+	}
+	if parsed.DesiredGeneration != 2 || len(parsed.BackendHosts) != 1 {
+		t.Fatalf("published payload = %+v", parsed)
+	}
+	if len(cm.OwnerReferences) != 1 || cm.OwnerReferences[0].Name != "sample" {
+		t.Fatalf("configmap must be owned by the CR: %#v", cm.OwnerReferences)
+	}
+}
+
+func TestEnsureWorkloadsCreatesFixedShape(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+
+	if err := EnsureWorkloads(ctx, c, cr); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+
+	writer := &appsv1.Deployment{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "sample-writer"}, writer); err != nil {
+		t.Fatalf("writer deployment: %v", err)
+	}
+	if *writer.Spec.Replicas != 2 {
+		t.Fatalf("writer replicas = %d, want the common count 2", *writer.Spec.Replicas)
+	}
+	reader := &appsv1.Deployment{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "sample-reader"}, reader); err != nil {
+		t.Fatalf("reader deployment: %v", err)
+	}
+	if *reader.Spec.Replicas != 3 {
+		t.Fatalf("reader replicas = %d, want the role override 3", *reader.Spec.Replicas)
+	}
+
+	service := &corev1.Service{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "sample-writer"}, service); err != nil {
+		t.Fatalf("writer service: %v", err)
+	}
+	wantSelector := map[string]string{LabelCluster: "sample", LabelRole: "writer"}
+	for key, value := range wantSelector {
+		if service.Spec.Selector[key] != value {
+			t.Fatalf("selector = %#v, want fixed role labels", service.Spec.Selector)
+		}
+	}
+	if len(service.Spec.Selector) != len(wantSelector) {
+		t.Fatalf("selector must contain only the fixed role labels: %#v", service.Spec.Selector)
+	}
+}
+
+func TestEnsureWorkloadsIsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+	if err := EnsureWorkloads(ctx, c, cr); err != nil {
+		t.Fatalf("first ensure: %v", err)
+	}
+	before := &appsv1.Deployment{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "sample-writer"}, before); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if err := EnsureWorkloads(ctx, c, cr); err != nil {
+		t.Fatalf("second ensure: %v", err)
+	}
+	after := &appsv1.Deployment{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "sample-writer"}, after); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if before.ResourceVersion != after.ResourceVersion {
+		t.Fatalf("an unchanged spec must not update the deployment")
+	}
+}
