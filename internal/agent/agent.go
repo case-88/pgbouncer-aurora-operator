@@ -18,6 +18,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
@@ -806,6 +807,16 @@ type KubeIO struct {
 	Namespace     string
 	ConfigMapName string
 	PodName       string
+}
+
+// Watch opens a watch on just the role ConfigMap (field-selected by name), so
+// the sidecar reacts to a published generation immediately instead of polling
+// — at scale the whole role's Pods share one ConfigMap, so this is far lighter
+// than a per-Pod poll (plan §5.5). The caller re-establishes on close.
+func (k KubeIO) Watch(ctx context.Context) (watch.Interface, error) {
+	return k.Client.CoreV1().ConfigMaps(k.Namespace).Watch(ctx, metav1.ListOptions{
+		FieldSelector: "metadata.name=" + k.ConfigMapName,
+	})
 }
 
 // ReadDesired returns the current desired payload from the role ConfigMap. A

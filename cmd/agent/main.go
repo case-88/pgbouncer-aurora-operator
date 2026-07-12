@@ -12,6 +12,7 @@ import (
 	"os"
 	"time"
 
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -23,7 +24,7 @@ import (
 func main() {
 	var cfg agent.Config
 	var initMode bool
-	var pollInterval, statsInterval, statsTimeout time.Duration
+	var resyncInterval, statsInterval, statsTimeout time.Duration
 	flag.BoolVar(&initMode, "init", false,
 		"render the first config and generation marker, then exit (init container)")
 	flag.StringVar(&cfg.ConfigMapName, "configmap", "",
@@ -46,8 +47,9 @@ func main() {
 	flag.IntVar(&cfg.AdminConnections, "admin-connections", 3, "admin pool size (forced up to 3: PAUSE + sweep + checks)")
 	flag.StringVar(&cfg.ManagerSecretDir, "manager-secret-dir", contract.SecretMountManager, "mounted manager Secret directory")
 	flag.StringVar(&cfg.UserSecretDir, "user-secret-dir", contract.SecretMountUser, "mounted user Secret directory")
-	flag.DurationVar(&pollInterval, "poll-interval", 2*time.Second, "desired ConfigMap poll cadence")
-	flag.DurationVar(&statsInterval, "stats-interval", 15*time.Second, "SHOW DATABASES load-report cadence")
+	flag.DurationVar(&resyncInterval, "resync-interval", 30*time.Second,
+		"backstop re-apply cadence in case a desired ConfigMap watch event is missed (the watch does the fast path)")
+	flag.DurationVar(&statsInterval, "stats-interval", 30*time.Second, "SHOW DATABASES load-report cadence (published to the Pod ack annotation)")
 	flag.DurationVar(&statsTimeout, "stats-timeout", 5*time.Second,
 		"per-sample deadline for SHOW DATABASES so a hung query never stalls the desired poll")
 	flag.Parse()
@@ -87,18 +89,19 @@ func main() {
 		return
 	}
 
-	if err := run(ctx, cfg, io, secrets, pollInterval, statsInterval, statsTimeout); err != nil {
+	if err := run(ctx, cfg, io, secrets, resyncInterval, statsInterval, statsTimeout); err != nil {
 		log.Fatalf("agent: %v", err)
 	}
 }
 
 // run is the sidecar loop: dial the admin pool over the Unix socket, seed the
 // applied generation from the init marker (so a fresh Pod does not re-apply
-// what init wrote), then apply each newer generation the operator publishes
-// and periodically report per-host connection load, until signalled. Each
+// what init wrote), apply the current desired state once, then react to a
+// WATCH on the role ConfigMap (a resync ticker re-applies as a backstop for a
+// missed event). It also periodically reports per-host connection load. Each
 // apply re-renders the userlist from the mounted Secrets so a RELOAD picks up
-// rotations. A per-pass apply error is logged and retried on the next tick.
-func run(ctx context.Context, cfg agent.Config, io agent.KubeIO, secrets agent.MountedSecrets, poll, stats, statsTimeout time.Duration) error {
+// rotations. A per-pass apply error is logged and retried.
+func run(ctx context.Context, cfg agent.Config, io agent.KubeIO, secrets agent.MountedSecrets, resync, stats, statsTimeout time.Duration) error {
 	pool, killClient, closePool, err := agent.DialPool(ctx, cfg)
 	if err != nil {
 		return err
@@ -123,28 +126,75 @@ func run(ctx context.Context, cfg agent.Config, io agent.KubeIO, secrets agent.M
 	}
 	runner.SeedApplied(seed)
 
-	pollTick := time.NewTicker(poll)
-	defer pollTick.Stop()
+	// Apply the current published state once (the watch only delivers changes).
+	step(ctx, runner)
+
 	statsTick := time.NewTicker(stats)
 	defer statsTick.Stop()
+	resyncTick := time.NewTicker(resync)
+	defer resyncTick.Stop()
+
 	for {
-		if err := runner.Step(ctx); err != nil {
-			log.Printf("apply step: %v", err)
+		w, werr := io.Watch(ctx)
+		if werr != nil {
+			// Watch could not be established: fall back to the resync cadence
+			// until it recovers.
+			log.Printf("watch desired: %v", werr)
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-resyncTick.C:
+				step(ctx, runner)
+			case <-statsTick.C:
+				reportStats(ctx, runner, statsTimeout)
+			}
+			continue
 		}
+		if consumeWatch(ctx, w, runner, statsTick, resyncTick, statsTimeout) {
+			return nil
+		}
+		// The watch channel closed (server timeout, etc.): re-establish.
+	}
+}
+
+// consumeWatch applies on each ConfigMap change and services the stats/resync
+// tickers until the watch channel closes (returns false, re-establish) or the
+// context ends (returns true).
+func consumeWatch(ctx context.Context, w watch.Interface, runner *agent.Runner, statsTick, resyncTick *time.Ticker, statsTimeout time.Duration) bool {
+	defer w.Stop()
+	for {
 		select {
 		case <-ctx.Done():
-			return nil
-		case <-pollTick.C:
-		case <-statsTick.C:
-			// A bounded, independent deadline: a hung SHOW DATABASES must not
-			// stall the desired poll (and thus a pending switch/reload).
-			statsCtx, cancel := context.WithTimeout(ctx, statsTimeout)
-			err := runner.ReportStats(statsCtx)
-			cancel()
-			if err != nil {
-				log.Printf("stats sample: %v", err)
+			return true
+		case ev, ok := <-w.ResultChan():
+			if !ok {
+				return false
 			}
+			if ev.Type == watch.Added || ev.Type == watch.Modified {
+				step(ctx, runner)
+			}
+		case <-resyncTick.C:
+			step(ctx, runner)
+		case <-statsTick.C:
+			reportStats(ctx, runner, statsTimeout)
 		}
+	}
+}
+
+func step(ctx context.Context, runner *agent.Runner) {
+	if err := runner.Step(ctx); err != nil {
+		log.Printf("apply step: %v", err)
+	}
+}
+
+// reportStats samples under a bounded, independent deadline so a hung
+// SHOW DATABASES never stalls the watch/apply loop.
+func reportStats(ctx context.Context, runner *agent.Runner, statsTimeout time.Duration) {
+	statsCtx, cancel := context.WithTimeout(ctx, statsTimeout)
+	err := runner.ReportStats(statsCtx)
+	cancel()
+	if err != nil {
+		log.Printf("stats sample: %v", err)
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
@@ -1038,6 +1039,33 @@ func TestKubeIOReadDesired(t *testing.T) {
 	missing := KubeIO{Client: client, Namespace: "default", ConfigMapName: "absent"}
 	if _, ok, err := missing.ReadDesired(context.Background()); ok || err != nil {
 		t.Fatalf("ReadDesired(absent) = ok %v, err %v; want false, nil", ok, err)
+	}
+}
+
+// Watch opens a live watch on the role ConfigMap so the sidecar reacts to a
+// published generation instead of polling.
+func TestKubeIOWatchDeliversConfigMapEvents(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	io := KubeIO{Client: client, Namespace: "default", ConfigMapName: "sample-writer"}
+	w, err := io.Watch(context.Background())
+	if err != nil {
+		t.Fatalf("watch: %v", err)
+	}
+	defer w.Stop()
+
+	_, err = client.CoreV1().ConfigMaps("default").Create(context.Background(),
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sample-writer"}},
+		metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	select {
+	case ev := <-w.ResultChan():
+		if ev.Type != watch.Added {
+			t.Fatalf("event = %v, want Added", ev.Type)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("watch delivered no event")
 	}
 }
 
