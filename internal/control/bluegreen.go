@@ -112,10 +112,11 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 	// switch runs, nothing goes back (plan 7.6 — the 2026-07-11 live
 	// incident was exactly a too-early return). Only past that gate does
 	// the AND side run: the RDS view confirming completion — or, after a
-	// commit, the deployment having vanished (AWS removes it once the
-	// switchover finishes, and the original name already points at the
-	// new writer). Source 0 abstains on absence by measurement: the
-	// function goes invalid once the switchover completes.
+	// commit, the deployment having vanished (once the deployment is
+	// deleted, and the original name already points at the new writer).
+	// Source 0 stays queryable and reports COMPLETED until the deployment
+	// is deleted (operator-verified across many live switchovers); its
+	// absence simply abstains.
 	if !inProgress {
 		if fresh && ((view.Exists && view.Status == blueGreenCompleted) || (!view.Exists && verdict.Committed != "")) {
 			return returnToSource(s, verdict)
