@@ -1,10 +1,56 @@
 // The operator<->agent wire contract: the desired payload the operator
 // publishes per role and the ack the agent posts on its own Pod. Both
 // binaries import only this package to speak to each other.
+//
+// The wire format is JSON on both sides (standard library only). The agent
+// renders pgbouncer.ini from the structured fields; the operator never
+// ships a pre-rendered ini, so rendering stays one pure, testable place.
 package contract
 
+import (
+	"encoding/json"
+	"fmt"
+)
+
+// Version is the current contract version. It increments whenever the
+// Desired/Ack shape or the apply-mode semantics change. A missing version
+// on the wire reads as version 1.
+const Version = 1
+
+const (
+	// DesiredKey is the ConfigMap data key carrying the JSON Desired payload.
+	DesiredKey = "desired.json"
+	// AckKey is the Pod annotation where the agent posts its JSON Ack.
+	AckKey = "pgbouncer-aurora.io/ack"
+)
+
+// The two PgBouncer roles. Fixed: there is exactly one Deployment per role.
+const (
+	RoleWriter = "writer"
+	RoleReader = "reader"
+)
+
+// The two apply modes (plan section 5.5).
+const (
+	// ApplyModeReload swaps the config file and RELOADs. Client connections
+	// are untouched: reader host list changes, blue/green name cleanup.
+	ApplyModeReload = "reload"
+	// ApplyModeSwitch physically moves the backend: PAUSE, drain, KILL the
+	// remaining work unconditionally, swap, RELOAD, RESUME.
+	ApplyModeSwitch = "pause-kill-reload-resume"
+)
+
+// Agent-reported states in the ack.
+const (
+	AckStateReady    = "ready"
+	AckStateApplying = "applying"
+	AckStateError    = "error"
+)
+
 // Desired is one role's complete desired state, JSON-encoded into the role
-// ConfigMap. Backend hosts are an ordered list; the agent joins them.
+// ConfigMap under DesiredKey. BackendHosts is an ordered list the control
+// layer already normalized (trimmed, deduplicated, identity-sorted); the
+// agent joins it with commas when rendering the ini.
 type Desired struct {
 	ContractVersion   int      `json:"contractVersion"`
 	DesiredGeneration int64    `json:"desiredGeneration"`
@@ -12,15 +58,113 @@ type Desired struct {
 	BackendHosts      []string `json:"backendHosts"`
 	BackendPort       int32    `json:"backendPort"`
 	ApplyMode         string   `json:"applyMode"`
-	// TODO: ini payload, drain/timeout/kill settings.
+
+	// Settings is the [pgbouncer] section, already merged by the operator
+	// (common -> role override). Rendered sorted by key.
+	Settings map[string]string `json:"settings,omitempty"`
+	// Database is the option set for the wildcard [databases] entry
+	// (load_balance_hosts, server_login_retry, ...). Host and port come
+	// from BackendHosts/BackendPort, never from here.
+	Database map[string]string `json:"database,omitempty"`
+
+	// Switch timings, used only by ApplyModeSwitch.
+	DrainMillis             int `json:"drainMillis,omitempty"`
+	PausePhaseTimeoutMillis int `json:"pausePhaseTimeoutMillis,omitempty"`
+	// TimeoutSeconds bounds one whole apply attempt in the agent.
+	TimeoutSeconds int `json:"timeoutSeconds,omitempty"`
 }
 
-// Ack is the agent's applied-state report, JSON-encoded on its Pod
-// annotation. A missing version on the wire reads as version 1.
+// Ack is the agent's applied-state report, JSON-encoded on its own Pod
+// annotation under AckKey. The Pod owns this state: a replaced Pod starts
+// with no ack and a deleted Pod takes its stale ack with it.
 type Ack struct {
 	SupportedContractVersion int      `json:"supportedContractVersion,omitempty"`
 	AppliedGeneration        int64    `json:"appliedGeneration,omitempty"`
 	CurrentBackendHosts      []string `json:"currentBackendHosts,omitempty"`
 	State                    string   `json:"state,omitempty"`
 	LastError                string   `json:"lastError,omitempty"`
+}
+
+// Validate reports the first contract violation in a Desired payload.
+func (d Desired) Validate() error {
+	if d.ContractVersion != Version {
+		return fmt.Errorf("unsupported contract version %d", d.ContractVersion)
+	}
+	if d.DesiredGeneration <= 0 {
+		return fmt.Errorf("desired generation must be positive, got %d", d.DesiredGeneration)
+	}
+	switch d.Role {
+	case RoleWriter:
+		if len(d.BackendHosts) != 1 {
+			return fmt.Errorf("writer takes exactly one backend host, got %d", len(d.BackendHosts))
+		}
+	case RoleReader:
+		if len(d.BackendHosts) == 0 {
+			return fmt.Errorf("reader takes at least one backend host")
+		}
+	default:
+		return fmt.Errorf("unknown role %q", d.Role)
+	}
+	for _, host := range d.BackendHosts {
+		if host == "" {
+			return fmt.Errorf("empty backend host")
+		}
+	}
+	if d.BackendPort <= 0 {
+		return fmt.Errorf("backend port must be positive, got %d", d.BackendPort)
+	}
+	if d.ApplyMode != ApplyModeReload && d.ApplyMode != ApplyModeSwitch {
+		return fmt.Errorf("unknown apply mode %q", d.ApplyMode)
+	}
+	return nil
+}
+
+// EncodeDesired validates and serializes a Desired payload. A zero
+// ContractVersion is stamped with the current version first.
+func EncodeDesired(d Desired) ([]byte, error) {
+	if d.ContractVersion == 0 {
+		d.ContractVersion = Version
+	}
+	if err := d.Validate(); err != nil {
+		return nil, err
+	}
+	return json.Marshal(d)
+}
+
+// ParseDesired reads a Desired payload. A missing version reads as
+// version 1; the result is validated before being returned.
+func ParseDesired(data []byte) (Desired, error) {
+	var d Desired
+	if err := json.Unmarshal(data, &d); err != nil {
+		return Desired{}, fmt.Errorf("parse desired: %w", err)
+	}
+	if d.ContractVersion == 0 {
+		d.ContractVersion = 1
+	}
+	if err := d.Validate(); err != nil {
+		return Desired{}, err
+	}
+	return d, nil
+}
+
+// EncodeAck serializes an Ack. A zero SupportedContractVersion is stamped
+// with the current version first.
+func EncodeAck(a Ack) ([]byte, error) {
+	if a.SupportedContractVersion == 0 {
+		a.SupportedContractVersion = Version
+	}
+	return json.Marshal(a)
+}
+
+// ParseAck reads an Ack. A missing version reads as version 1. An
+// unparsable ack is an error — the caller treats the Pod as not acked.
+func ParseAck(data []byte) (Ack, error) {
+	var a Ack
+	if err := json.Unmarshal(data, &a); err != nil {
+		return Ack{}, fmt.Errorf("parse ack: %w", err)
+	}
+	if a.SupportedContractVersion == 0 {
+		a.SupportedContractVersion = 1
+	}
+	return a, nil
 }
