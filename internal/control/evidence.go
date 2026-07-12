@@ -2,3 +2,143 @@
 // Probable, Conflict, or Unknown. Conflict and Unknown keep the last
 // known good configuration — no source is ever trusted alone.
 package control
+
+import (
+	"fmt"
+
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
+)
+
+// Topology confidence levels (plan section 7.1).
+const (
+	// ConfidenceConfirmed: two or more independent observations support the
+	// same topology.
+	ConfidenceConfirmed = "Confirmed"
+	// ConfidenceProbable: one observation is clear and the others are
+	// absent or failed.
+	ConfidenceProbable = "Probable"
+	// ConfidenceConflict: observations claim different writers or the
+	// claimed writer contradicts its own direct check.
+	ConfidenceConflict = "Conflict"
+	// ConfidenceUnknown: not enough evidence for a safe decision.
+	ConfidenceUnknown = "Unknown"
+)
+
+// EvidenceVerdict is the arbitrated topology view of one pass.
+type EvidenceVerdict struct {
+	Confidence string
+	Writer     string
+	Readers    []string
+	// Conflicts lists every disagreement found, for status and logs.
+	Conflicts []string
+}
+
+// DecideEvidence arbitrates SQL discovery, the direct monitor, and the
+// RDS observation into one confidence-rated topology view.
+//
+// The sources are weighed, never trusted alone:
+//   - SQL discovery is the primary view but shakes during failover and
+//     blue/green switches.
+//   - The monitor can veto a claimed writer (a writer that answers
+//     read-only or in recovery is not a writer).
+//   - RDS is the control-plane view; agreement with SQL confirms, direct
+//     disagreement conflicts, absence (Busy/Skipped/...) abstains.
+func DecideEvidence(s observe.Snapshot) EvidenceVerdict {
+	verdict := EvidenceVerdict{Confidence: ConfidenceUnknown}
+
+	sqlWriter := ""
+	if s.Discovery.Ran && s.Discovery.Err == "" {
+		sqlWriter = s.Discovery.Writer
+	}
+	rdsWriter := ""
+	if s.RDS.Outcome == observe.RDSOutcomeSuccess {
+		rdsWriter = s.RDS.Writer
+	}
+
+	// The monitor's veto: a claimed writer whose direct check answered
+	// read-only or in recovery contradicts the claim.
+	writerVeto := func(writer string) (string, bool) {
+		if !s.Monitor.Ran || writer == "" {
+			return "", false
+		}
+		check, ok := s.Monitor.Hosts[writer]
+		if !ok || !check.Reachable {
+			return "", false
+		}
+		if check.ReadOnly || check.InRecovery {
+			return fmt.Sprintf("monitor sees claimed writer %s as read-only", writer), true
+		}
+		return "", false
+	}
+
+	switch {
+	case sqlWriter == "" && rdsWriter == "":
+		return verdict
+
+	case sqlWriter != "" && rdsWriter != "" && sqlWriter != rdsWriter:
+		verdict.Confidence = ConfidenceConflict
+		verdict.Conflicts = append(verdict.Conflicts,
+			fmt.Sprintf("sql claims writer %s, rds claims writer %s", sqlWriter, rdsWriter))
+		return verdict
+	}
+
+	writer := sqlWriter
+	if writer == "" {
+		writer = rdsWriter
+	}
+	if reason, vetoed := writerVeto(writer); vetoed {
+		verdict.Confidence = ConfidenceConflict
+		verdict.Conflicts = append(verdict.Conflicts, reason)
+		return verdict
+	}
+
+	verdict.Writer = writer
+	verdict.Readers = agreedReaders(s, writer)
+
+	supports := 0
+	if sqlWriter != "" {
+		supports++
+	}
+	if rdsWriter != "" {
+		supports++
+	}
+	// A reachable, writable direct check on the writer is a supporting
+	// observation of its own.
+	if s.Monitor.Ran {
+		if check, ok := s.Monitor.Hosts[writer]; ok && check.Reachable && !check.ReadOnly && !check.InRecovery {
+			supports++
+		}
+	}
+	if supports >= 2 {
+		verdict.Confidence = ConfidenceConfirmed
+	} else {
+		verdict.Confidence = ConfidenceProbable
+	}
+	return verdict
+}
+
+// agreedReaders lists the reader candidates from the available sources,
+// excluding the writer. SQL discovery's list leads; on SQL absence the
+// RDS instance list stands in. A reader the monitor saw unreachable stays
+// in the list here — removal timing is the reader scenario's call, with
+// its own streaks and thresholds.
+func agreedReaders(s observe.Snapshot, writer string) []string {
+	var candidates []string
+	switch {
+	case s.Discovery.Ran && s.Discovery.Err == "":
+		candidates = s.Discovery.Readers
+	case s.RDS.Outcome == observe.RDSOutcomeSuccess:
+		for name := range s.RDS.Instances {
+			if name != writer {
+				candidates = append(candidates, name)
+			}
+		}
+	}
+	readers := make([]string, 0, len(candidates))
+	for _, name := range candidates {
+		if name != writer && name != "" {
+			readers = append(readers, name)
+		}
+	}
+	return readers
+}
