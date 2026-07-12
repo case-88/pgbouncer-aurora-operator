@@ -851,22 +851,32 @@ func TestMarkerRoundTrip(t *testing.T) {
 	}
 }
 
-// fakeReader stands in for the ConfigMap desired source.
+// fakeReader stands in for the init source (ConfigMap + both Secrets).
 type fakeReader struct {
-	desired contract.Desired
-	ok      bool
-	err     error
+	desired  contract.Desired
+	ok       bool
+	err      error
+	userlist string
+	accounts ManagerAccounts
 }
 
 func (f fakeReader) ReadDesired(context.Context) (contract.Desired, bool, error) {
 	return f.desired, f.ok, f.err
 }
+func (f fakeReader) ReadUserlist(context.Context) (string, error) { return f.userlist, nil }
+func (f fakeReader) ReadManagerAccounts(context.Context) (ManagerAccounts, error) {
+	return f.accounts, nil
+}
 
-// The init container renders the first ini and records its generation.
-func TestRenderInitConfigWritesConfigAndMarker(t *testing.T) {
+// The init container renders the ini, the generation marker, AND the userlist
+// (app users from the user Secret + admin/stats from the manager Secret) so
+// PgBouncer can accept the sidecar's admin login. The userlist goes where
+// auth_file points.
+func TestRenderInitConfigWritesConfigMarkerAndUserlist(t *testing.T) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "pgbouncer.ini")
 	markerPath := filepath.Join(dir, "generation")
+	userlistPath := filepath.Join(dir, "userlist.txt")
 	desired := contract.Desired{
 		ContractVersion:   contract.Version,
 		DesiredGeneration: 7,
@@ -874,15 +884,24 @@ func TestRenderInitConfigWritesConfigAndMarker(t *testing.T) {
 		BackendHosts:      []string{"writer.example.com"},
 		BackendPort:       5432,
 		ApplyMode:         contract.ApplyModeReload,
+		Settings:          map[string]string{"auth_file": userlistPath, "auth_type": "scram-sha-256"},
+	}
+	src := fakeReader{
+		desired:  desired,
+		ok:       true,
+		userlist: "\"app_user\" \"app_pw\"\n",
+		accounts: ManagerAccounts{
+			Admin: UserlistAccount{Username: "pgb_admin", Password: "admin_pw"},
+			Stats: UserlistAccount{Username: "pgb_stats", Password: "stats_pw"},
+		},
 	}
 
-	if err := RenderInitConfig(context.Background(), fakeReader{desired: desired, ok: true}, configPath, markerPath); err != nil {
+	if err := RenderInitConfig(context.Background(), src, configPath, markerPath, "/unused"); err != nil {
 		t.Fatalf("RenderInitConfig: %v", err)
 	}
 	if got, err := ReadMarker(markerPath); err != nil || got != 7 {
 		t.Fatalf("marker = %d, %v; want 7, nil", got, err)
 	}
-	// The rendered ini must be exactly what the sidecar would produce.
 	ini, err := os.ReadFile(configPath)
 	if err != nil {
 		t.Fatalf("read ini: %v", err)
@@ -890,22 +909,73 @@ func TestRenderInitConfigWritesConfigAndMarker(t *testing.T) {
 	if string(ini) != RenderINI(desired) {
 		t.Fatalf("rendered ini mismatch:\n%s", ini)
 	}
+	// The userlist must land at auth_file with all three accounts.
+	list, err := os.ReadFile(userlistPath)
+	if err != nil {
+		t.Fatalf("read userlist: %v", err)
+	}
+	want := "\"app_user\" \"app_pw\"\n\"pgb_admin\" \"admin_pw\"\n\"pgb_stats\" \"stats_pw\"\n"
+	if string(list) != want {
+		t.Fatalf("userlist =\n%q\nwant\n%q", list, want)
+	}
 }
 
-func TestRenderInitConfigWithNoDesiredWritesZeroMarker(t *testing.T) {
+// With no desired payload yet, the init still writes the userlist (so admin
+// login works) to the fallback path, and records generation 0.
+func TestRenderInitConfigWithNoDesiredWritesUserlistAndZeroMarker(t *testing.T) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "pgbouncer.ini")
 	markerPath := filepath.Join(dir, "generation")
+	userlistFallback := filepath.Join(dir, "userlist.txt")
+	src := fakeReader{
+		ok:       false,
+		accounts: ManagerAccounts{Admin: UserlistAccount{Username: "pgb_admin", Password: "admin_pw"}},
+	}
 
-	if err := RenderInitConfig(context.Background(), fakeReader{ok: false}, configPath, markerPath); err != nil {
+	if err := RenderInitConfig(context.Background(), src, configPath, markerPath, userlistFallback); err != nil {
 		t.Fatalf("RenderInitConfig: %v", err)
 	}
 	if got, err := ReadMarker(markerPath); err != nil || got != 0 {
 		t.Fatalf("marker = %d, %v; want 0, nil", got, err)
 	}
-	// No payload: the baked-in config is left in place (no ini written).
 	if _, err := os.ReadFile(configPath); !os.IsNotExist(err) {
 		t.Fatalf("expected no ini written when nothing is published, got err %v", err)
+	}
+	list, err := os.ReadFile(userlistFallback)
+	if err != nil {
+		t.Fatalf("read userlist fallback: %v", err)
+	}
+	if string(list) != "\"pgb_admin\" \"admin_pw\"\n" {
+		t.Fatalf("userlist = %q, want the admin account", list)
+	}
+}
+
+// RenderUserlist folds the manager admin/stats into the user's userlist,
+// dedups, and fails on a username that carries two different passwords.
+func TestRenderUserlist(t *testing.T) {
+	admin := UserlistAccount{Username: "pgb_admin", Password: "admin_pw"}
+	stats := UserlistAccount{Username: "pgb_stats", Password: "stats_pw"}
+
+	got, err := RenderUserlist("\"app\" \"app_pw\"\n# comment\n\n", admin, stats)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	want := "\"app\" \"app_pw\"\n\"pgb_admin\" \"admin_pw\"\n\"pgb_stats\" \"stats_pw\"\n"
+	if got != want {
+		t.Fatalf("userlist =\n%q\nwant\n%q", got, want)
+	}
+
+	// An identical duplicate is dropped (no error).
+	if got, err := RenderUserlist("\"pgb_admin\" \"admin_pw\"\n", admin); err != nil || got != "\"pgb_admin\" \"admin_pw\"\n" {
+		t.Fatalf("identical dup = %q, %v; want single line", got, err)
+	}
+	// A conflicting duplicate is a hard error.
+	if _, err := RenderUserlist("\"pgb_admin\" \"different\"\n", admin); err == nil {
+		t.Fatalf("a username with two different passwords must fail")
+	}
+	// An empty (absent) stats account is skipped.
+	if got, err := RenderUserlist("", admin, UserlistAccount{}); err != nil || got != "\"pgb_admin\" \"admin_pw\"\n" {
+		t.Fatalf("empty account = %q, %v; want just admin", got, err)
 	}
 }
 

@@ -84,6 +84,8 @@ func renderDeployment(cr *v1alpha1.PgBouncerAurora, role string) *appsv1.Deploym
 		}},
 		{Name: "ROLE", Value: role},
 		{Name: "DESIRED_CONFIGMAP", Value: RoleName(cr, role)},
+		{Name: "MANAGER_SECRET", Value: cr.Spec.Secrets.Manager},
+		{Name: "USER_SECRET", Value: cr.Spec.Secrets.User},
 	}
 	// The sidecar logs in to PgBouncer's admin database; the init container
 	// only renders config and needs no admin password. The password comes

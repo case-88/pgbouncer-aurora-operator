@@ -29,6 +29,8 @@ func main() {
 		"role ConfigMap (local-run fallback; in-cluster the DESIRED_CONFIGMAP env wins)")
 	flag.StringVar(&cfg.ConfigPath, "config-path", "/etc/pgbouncer/pgbouncer.ini",
 		"where the rendered ini is written for PgBouncer")
+	flag.StringVar(&cfg.UserlistPath, "userlist-path", "/etc/pgbouncer/userlist.txt",
+		"fallback userlist path (used until the desired payload sets auth_file)")
 	// The marker must live on the volume shared by the init and sidecar
 	// containers (the config emptyDir at /etc/pgbouncer) so the sidecar can
 	// read the generation the init wrote; a dotfile so PgBouncer ignores it.
@@ -53,6 +55,8 @@ func main() {
 	if name := os.Getenv("DESIRED_CONFIGMAP"); name != "" {
 		cfg.ConfigMapName = name
 	}
+	cfg.ManagerSecret = os.Getenv("MANAGER_SECRET")
+	cfg.UserSecret = os.Getenv("USER_SECRET")
 
 	clientset, err := newClientset()
 	if err != nil {
@@ -63,6 +67,8 @@ func main() {
 		Namespace:     cfg.Namespace,
 		ConfigMapName: cfg.ConfigMapName,
 		PodName:       cfg.PodName,
+		ManagerSecret: cfg.ManagerSecret,
+		UserSecret:    cfg.UserSecret,
 	}
 
 	ctx := ctrl.SetupSignalHandler()
@@ -70,7 +76,7 @@ func main() {
 	// Init container: render the first config from the current published
 	// payload and record its generation, then exit so PgBouncer boots on it.
 	if initMode {
-		if err := agent.RenderInitConfig(ctx, io, cfg.ConfigPath, cfg.MarkerPath); err != nil {
+		if err := agent.RenderInitConfig(ctx, io, cfg.ConfigPath, cfg.MarkerPath, cfg.UserlistPath); err != nil {
 			log.Fatalf("init render: %v", err)
 		}
 		return

@@ -31,14 +31,18 @@ const (
 	GenerationPublishedAtAnnotation = "pgbouncer-aurora.io/generation-published-at"
 )
 
-// PgBouncer admin-login keys in the manager Secret (spec.secrets.manager,
-// which already carries the machine accounts). The sidecar reads the admin
-// password from it to log in to PgBouncer's admin database. These live here,
-// not in observe, so apply/workload can render the Secret env var without
-// importing observe.
+// Manager Secret (spec.secrets.manager) keys for the PgBouncer admin/stats
+// accounts (the discovery/monitor keys live in observe). The sidecar logs in
+// to the admin database with admin_*, and the agent folds admin_* and stats_*
+// into the rendered userlist; the operator merges the usernames into
+// admin_users/stats_users. admin_* is required, stats_* optional (plan
+// "Secret 계약"). These live here so apply/workload and the agent can both
+// reference them without importing observe.
 const (
 	SecretKeyAdminUsername = "admin_username"
 	SecretKeyAdminPassword = "admin_password"
+	SecretKeyStatsUsername = "stats_username"
+	SecretKeyStatsPassword = "stats_password"
 )
 
 // The two PgBouncer roles. Fixed: there is exactly one Deployment per role.
