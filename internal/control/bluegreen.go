@@ -95,16 +95,13 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 
 	// --- Entry ---------------------------------------------------------
 	if !windowOpen {
+		source := publishedWriterHost(s)
 		switch {
-		case entry:
+		case entry && source != "":
 			// Entry OR: either source confirms alone. The window anchors
 			// on the currently published writer — with nothing published
 			// yet there is nothing to protect or return to, so the
 			// degenerate bootstrap case stays out on purpose.
-			source := publishedWriterHost(s)
-			if source == "" {
-				return BlueGreenVerdict{}
-			}
 			verdict := BlueGreenVerdict{
 				OwnsWriter: true,
 				Phase:      "Confirmed",
@@ -112,6 +109,18 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 				Tick:       tickWindow,
 			}
 			return switchToGreen(s, verdict, view)
+		case fresh && view.Exists && source1WriteLock(s) && source != "":
+			// Source 1 (blue writer write-lock) fires ~8.6s before the
+			// switch-state sources confirm. With a deployment present,
+			// that is a strong enough suspicion to open the window early
+			// and suppress failover — but NOT to jump. The window commits
+			// only on real confirmation (entry OR).
+			return BlueGreenVerdict{
+				OwnsWriter: true,
+				Phase:      "Suspected",
+				Source:     source,
+				Tick:       tickWindow,
+			}
 		case fresh && view.Exists:
 			// A deployment at rest is worth surfacing, not acting on —
 			// but it is the prepared mode: watch faster.
@@ -140,14 +149,32 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 		return failedWindow(s, verdict)
 	}
 
-	// Not committed yet: the entering pass could not resolve the green
-	// coordinate. Keep trying on fresh passes; hold quietly on the rest.
+	// Not committed yet — the window is open on suspicion or confirmation
+	// but has not jumped. Three ways forward:
 	if verdict.Committed == "" {
-		if fresh && view.Exists {
-			return switchToGreen(s, verdict, view)
+		switch {
+		case entry:
+			// Confirmed. Jump when the green coordinate resolves; before
+			// the jump, a blue-internal failover repoints the source (pair
+			// realignment, plan 7.6): the window keeps command, but the
+			// coordinate it will return to must track the live blue writer.
+			verdict.Source = reanchorSource(s, verdict.Source)
+			if fresh && view.Exists {
+				return switchToGreen(s, verdict, view)
+			}
+			verdict.Phase = "Confirmed"
+			return verdict
+		case source1WriteLock(s):
+			// Still only suspected — keep suppressing failover, keep the
+			// source anchored to the live blue writer, do not jump.
+			verdict.Source = reanchorSource(s, verdict.Source)
+			verdict.Phase = "Suspected"
+			return verdict
+		default:
+			// Suspicion cleared with no confirmation: close the window and
+			// hand ownership back (natural re-derivation, no bound timer).
+			return BlueGreenVerdict{Phase: "Prepared", Tick: tickCounting}
 		}
-		verdict.Phase = "Confirmed"
-		return verdict
 	}
 
 	// Readers stay steady on their published green list through the whole
@@ -313,16 +340,60 @@ func writerAcked(s observe.Snapshot) bool {
 // original endpoint name now points at the same physical writer the green
 // coordinate reached, so the return is a reload — no drain, no kill, no
 // client interruption. The window closes with it.
+//
+// Settling verification (plan 7.6): the return waits until the source
+// name physically resolves to a writable server. Post-switchover the
+// canonical name points at the new (green) physical, but DNS propagation
+// lags — reloading to a name that still resolves to the write-locked old
+// blue is the 2026-07-11 incident. Until the source answers writable, the
+// window keeps serving the committed green coordinate.
 func returnToSource(s observe.Snapshot, verdict BlueGreenVerdict) BlueGreenVerdict {
 	if verdict.Committed == "" {
 		// Completed without us ever moving: nothing to clean up.
 		return BlueGreenVerdict{Phase: "Completed"}
+	}
+	if !sourceHealthy(s, verdict.Source) {
+		verdict.Phase = "Settling"
+		verdict.Target = reloadWriterTarget(s, verdict.Committed)
+		return verdict
 	}
 	return BlueGreenVerdict{
 		OwnsWriter: true,
 		Phase:      "Completed",
 		Target:     reloadWriterTarget(s, verdict.Source),
 	}
+}
+
+// source1WriteLock is source 1: the writer we currently route to answers
+// read-only while still NOT in recovery — the blue write-lock that leads
+// a switchover (measured +8.6s). It is read straight from the monitor,
+// independent of evidence (which vetoes a read-only writer to Conflict).
+func source1WriteLock(s observe.Snapshot) bool {
+	name := instanceNameOf(publishedWriterHost(s))
+	if name == "" || !s.Monitor.Ran {
+		return false
+	}
+	check, ok := s.Monitor.Hosts[name]
+	return ok && check.Reachable && check.ReadOnly && !check.InRecovery
+}
+
+// reanchorSource repoints an open-but-uncommitted window's source to the
+// live blue writer when a blue-internal failover moved it (plan 7.6, pair
+// realignment). Only a confirmed, writable, reachable new writer wins;
+// anything less keeps the current anchor.
+func reanchorSource(s observe.Snapshot, current string) string {
+	writer := s.Discovery.Writer
+	if writer == "" || writer == instanceNameOf(current) {
+		return current
+	}
+	check, ok := s.Monitor.Hosts[writer]
+	if !ok || !check.Reachable || check.ReadOnly || check.InRecovery {
+		return current
+	}
+	if endpoint, resolved := endpointOf(s, writer); resolved {
+		return endpoint
+	}
+	return current
 }
 
 // failedWindow implements plan 7.6's FAILED rules:

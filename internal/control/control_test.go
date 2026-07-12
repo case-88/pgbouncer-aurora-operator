@@ -697,3 +697,82 @@ func TestReadersRejectTransientGreenName(t *testing.T) {
 		t.Fatalf("a transient green clone must never count toward an add: %+v", first.Streaks)
 	}
 }
+
+// Source 1 (blue write-lock) opens the window early as Suspected: it
+// suppresses failover but does NOT jump — the window commits only on a
+// real switch-state confirmation.
+func TestBlueGreenSuspectsOnBlueWriteLock(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.RDS.BlueGreen = observe.BlueGreenObservation{Exists: true, Status: "AVAILABLE"}
+		// the current writer went read-only but is not in recovery.
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if verdict.Phase != "Suspected" || !verdict.OwnsWriter {
+		t.Fatalf("a blue write-lock with a deployment present must suspect: %+v", verdict)
+	}
+	if verdict.Target.Publish || verdict.Committed != "" {
+		t.Fatalf("suspicion must not jump or commit: %+v", verdict)
+	}
+	if verdict.Source != "db-1.abc.example" {
+		t.Fatalf("suspicion anchors the source: %+v", verdict)
+	}
+}
+
+// A suspected window whose suspicion clears without confirmation closes:
+// ownership returns (failover no longer suppressed).
+func TestBlueGreenSuspicionClearsWhenWriteLockLifts(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{Source: "db-1.abc.example"}
+		s.RDS.BlueGreen = observe.BlueGreenObservation{Exists: true, Status: "AVAILABLE"}
+		// writer writable again, no switch-state source claiming anything.
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true}
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if verdict.Source != "" || verdict.Phase != "Prepared" {
+		t.Fatalf("a cleared suspicion must close the window: %+v", verdict)
+	}
+}
+
+// The return waits until the source name resolves to a WRITABLE server:
+// while it still reads read-only (old blue, DNS not propagated), the
+// window keeps serving the committed green coordinate.
+func TestBlueGreenReturnWaitsForWritableSource(t *testing.T) {
+	base := func(sourceWritable bool) observe.Snapshot {
+		return writerSnapshot(func(s *observe.Snapshot) {
+			openWindow(s, "db-1-green.abc.example")
+			s.RDS.BlueGreen = blueGreenView("SWITCHOVER_COMPLETED")
+			if sourceWritable {
+				s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true}
+			} else {
+				s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+			}
+		})
+	}
+	waiting := DecideBlueGreen(base(false), DecideEvidence(base(false)))
+	if waiting.Phase != "Settling" || waiting.Target.Desired.BackendHosts[0] != "db-1-green.abc.example" {
+		t.Fatalf("an unwritable source must keep serving green: %+v", waiting)
+	}
+	done := DecideBlueGreen(base(true), DecideEvidence(base(true)))
+	if done.Phase != "Completed" || done.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
+		t.Fatalf("a writable source completes the return: %+v", done)
+	}
+}
+
+// Pair realignment: while the window is confirmed but not yet committed,
+// a blue-internal failover repoints the source to the live blue writer.
+func TestBlueGreenReanchorsSourceOnBlueInternalFailover(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{Source: "db-1.abc.example"}
+		s.Discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped} // no green coord yet
+		// blue-internal failover: the live blue writer is now db-3.
+		s.Discovery.Writer = "db-3"
+		s.Discovery.Endpoints["db-3"] = "db-3.abc.example"
+		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: true}
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if verdict.Phase != "Confirmed" || verdict.Source != "db-3.abc.example" {
+		t.Fatalf("a blue-internal failover must reanchor the source: %+v", verdict)
+	}
+}
