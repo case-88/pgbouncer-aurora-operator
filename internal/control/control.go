@@ -1,6 +1,10 @@
 // The single decision entrypoint and the only place scenario priority
-// lives. Decide takes one Snapshot and returns one complete Decision;
-// scenario files never read or override each other's results.
+// lives. Decide takes one Snapshot and returns one complete Decision.
+//
+// Decide is an arbiter, not a scenario (invariant 10): every scenario
+// file evaluates its own entry conditions and returns a verdict; Decide
+// reads verdict fields only, merges by priority, and composes the
+// Decision. Scenario conditions and target assembly never live here.
 //
 // Priority: blue/green confirmed > failover > reader fallback >
 // reader delete > reader add > steady state. A lower-priority scenario is
@@ -8,7 +12,6 @@
 package control
 
 import (
-	"sort"
 	"time"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
@@ -39,16 +42,10 @@ type Decision struct {
 	RequeueAfter time.Duration
 }
 
-// Decide runs every topology decision against one snapshot. Pure: no
-// clients, no clock reads, no side effects.
-//
-// Phase 1 scope: the steady state. Confirmed or Probable evidence
-// publishes both role payloads as plain reloads; Conflict and Unknown
-// keep the last known good (nothing publishes). The failover, blue/green,
-// reader, and upgrade scenarios take this over in later phases.
+// Decide calls each scenario and merges. Pure: no clients, no clock
+// reads, no side effects — and no scenario logic of its own.
 func Decide(s observe.Snapshot) Decision {
 	d := Decision{
-		Evidence:        DecideEvidence(s),
 		ManageWorkloads: s.Resource != nil,
 		RequeueAfter:    requeueAfter(s),
 	}
@@ -56,58 +53,15 @@ func Decide(s observe.Snapshot) Decision {
 		return d
 	}
 
-	if d.Evidence.Confidence == ConfidenceConfirmed || d.Evidence.Confidence == ConfidenceProbable {
-		if writerHost, ok := endpointOf(s, d.Evidence.Writer); ok {
-			d.Writer = RoleTarget{
-				Publish: true,
-				Desired: contract.Desired{
-					Role:         contract.RoleWriter,
-					BackendHosts: []string{writerHost},
-					BackendPort:  backendPort(s),
-					ApplyMode:    contract.ApplyModeReload,
-					Settings:     mergedSettings(s.Resource, contract.RoleWriter),
-					Database:     mergedDatabase(s.Resource, contract.RoleWriter),
-				},
-			}
-			d.Reader = readerTarget(s, d.Evidence, writerHost)
-		}
-	}
-
+	d.Evidence = DecideEvidence(s)
+	d.Writer = DecideWriter(s, d.Evidence)
+	d.Reader = DecideReaders(s, d.Evidence, d.Writer)
 	d.Status = projectStatus(s, d)
 	return d
 }
 
-// readerTarget builds the reader payload: the evidence readers' endpoints
-// in name order, or the writer itself when no reader remains and fallback
-// is enabled (default on).
-func readerTarget(s observe.Snapshot, evidence EvidenceVerdict, writerHost string) RoleTarget {
-	names := append([]string(nil), evidence.Readers...)
-	sort.Strings(names)
-	hosts := make([]string, 0, len(names))
-	for _, name := range names {
-		if endpoint, ok := endpointOf(s, name); ok {
-			hosts = append(hosts, endpoint)
-		}
-	}
-	if len(hosts) == 0 {
-		if !fallbackEnabled(s.Resource) {
-			return RoleTarget{}
-		}
-		hosts = []string{writerHost}
-	}
-	return RoleTarget{
-		Publish: true,
-		Desired: contract.Desired{
-			Role:         contract.RoleReader,
-			BackendHosts: hosts,
-			BackendPort:  backendPort(s),
-			ApplyMode:    contract.ApplyModeReload,
-			Settings:     mergedSettings(s.Resource, contract.RoleReader),
-			Database:     mergedDatabase(s.Resource, contract.RoleReader),
-		},
-	}
-}
-
+// endpointOf resolves an instance name to its connectable endpoint —
+// shared payload-assembly lookup for the scenario files, not judgment.
 func endpointOf(s observe.Snapshot, name string) (string, bool) {
 	if name == "" {
 		return "", false
@@ -129,13 +83,6 @@ func backendPort(s observe.Snapshot) int32 {
 		return s.Resource.Spec.Discovery.Port
 	}
 	return 5432
-}
-
-func fallbackEnabled(cr *v1alpha1.PgBouncerAurora) bool {
-	if cr.Spec.TopologyPolicy.ReaderFallbackToWriter == nil {
-		return true
-	}
-	return *cr.Spec.TopologyPolicy.ReaderFallbackToWriter
 }
 
 // mergedSettings merges the [pgbouncer] section common -> role override
@@ -171,10 +118,10 @@ func mergeMaps(common, override map[string]string) map[string]string {
 	return out
 }
 
-// projectStatus builds the status projection from the snapshot and this
-// pass's decision. Copy-only downstream: apply stamps the generations.
+// projectStatus composes the status projection from the snapshot and the
+// scenario verdicts. Copy-only downstream: apply stamps the generations.
 func projectStatus(s observe.Snapshot, d Decision) v1alpha1.PgBouncerAuroraStatus {
-	status := v1alpha1.PgBouncerAuroraStatus{
+	return v1alpha1.PgBouncerAuroraStatus{
 		ObservedGeneration: s.Resource.Generation,
 		Topology: v1alpha1.TopologyStatus{
 			Confidence: d.Evidence.Confidence,
@@ -192,7 +139,6 @@ func projectStatus(s observe.Snapshot, d Decision) v1alpha1.PgBouncerAuroraStatu
 		},
 		RDSObservation: v1alpha1.RDSOutcomeStatus{Outcome: s.RDS.Outcome},
 	}
-	return status
 }
 
 func appliedFor(workload observe.RoleWorkload, published observe.RolePublished) v1alpha1.RoleAppliedStatus {
