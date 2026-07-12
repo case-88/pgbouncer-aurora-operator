@@ -15,7 +15,11 @@ package apply
 
 import (
 	"context"
+	"fmt"
 
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
@@ -53,6 +57,24 @@ func Apply(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, d
 		}
 	}
 
-	// 4. Write the full projection with the published generations stamped.
+	// 4. Reclaim stuck Pods: delete the agents that did not converge within
+	//    T2 (their replacements boot from init on the current generation).
+	if err := ReclaimPods(ctx, c, cr, decision.ReclaimPods); err != nil {
+		return err
+	}
+
+	// 5. Write the full projection with the published generations stamped.
 	return WriteStatus(ctx, c, cr, decision.Status, writerReport, readerReport)
+}
+
+// ReclaimPods deletes the named Pods (T2 reclaim). An already-gone Pod is
+// not an error; the reconcile continues.
+func ReclaimPods(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, names []string) error {
+	for _, name := range names {
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: cr.Namespace, Name: name}}
+		if err := c.Delete(ctx, pod); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("reclaim pod %s: %w", name, err)
+		}
+	}
+	return nil
 }

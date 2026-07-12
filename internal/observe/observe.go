@@ -330,8 +330,11 @@ type PodFact struct {
 	Name     string
 	Ready    bool
 	Deleting bool
-	HasAck   bool
-	Ack      contract.Ack
+	// CreatedAt is the Pod's creation time — control excludes a Pod younger
+	// than the reclaim timeout so a just-replaced Pod is not deleted again.
+	CreatedAt time.Time
+	HasAck    bool
+	Ack       contract.Ack
 }
 
 // PublishedObservation is the currently published desired state per role,

@@ -35,9 +35,10 @@ func (o Observer) readWorkloads(ctx context.Context, cr *v1alpha1.PgBouncerAuror
 	byRole := map[string][]PodFact{}
 	for _, pod := range pods.Items {
 		fact := PodFact{
-			Name:     pod.Name,
-			Ready:    podReady(&pod),
-			Deleting: pod.DeletionTimestamp != nil,
+			Name:      pod.Name,
+			Ready:     podReady(&pod),
+			Deleting:  pod.DeletionTimestamp != nil,
+			CreatedAt: pod.CreationTimestamp.Time,
 		}
 		if raw, ok := pod.Annotations[contract.AckKey]; ok {
 			if ack, err := contract.ParseAck([]byte(raw)); err == nil {

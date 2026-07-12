@@ -989,3 +989,32 @@ func (c readErrorClient) Get(ctx context.Context, key client.ObjectKey, obj clie
 	}
 	return c.Client.Get(ctx, key, obj, opts...)
 }
+
+// Phase 6-2 end to end: a serving writer Pod that never acked the published
+// generation is deleted by the reconcile once it passes T2.
+func TestAcceptanceReclaimsStuckPod(t *testing.T) {
+	world := steadyWorld()
+	h := newHarness(t, world)
+	h.reconcile("bootstrap")
+
+	// A writer Pod that is old but stuck on no ack.
+	stuck := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default", Name: "sample-writer-stuck",
+			CreationTimestamp: metav1.NewTime(time.Unix(1752200000, 0)), // long before the harness clock
+			Labels: map[string]string{
+				"pgbouncer-aurora.io/cluster": "sample",
+				"pgbouncer-aurora.io/role":    contract.RoleWriter,
+			},
+		},
+	}
+	if err := h.reconciler.Create(context.Background(), stuck); err != nil {
+		t.Fatalf("create stuck pod: %v", err)
+	}
+	h.reconcile("reclaim")
+	got := &corev1.Pod{}
+	err := h.reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sample-writer-stuck"}, got)
+	if err == nil && got.DeletionTimestamp == nil {
+		t.Fatalf("a stuck unacked Pod past T2 must be reclaimed")
+	}
+}

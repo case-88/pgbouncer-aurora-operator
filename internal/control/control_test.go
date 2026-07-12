@@ -1268,3 +1268,38 @@ func TestBlueGreenReaderFallbackUpgradesWhenGreenReaderAppears(t *testing.T) {
 		t.Fatalf("the upgrade is a physical jump to the green reader: %+v", verdict.Reader.Desired)
 	}
 }
+
+// Phase 6-2 (T2 reclaim): a serving Pod that has not acked the published
+// generation within T2 is reclaimed; a converged Pod, a holding Pod, and a
+// Pod younger than T2 are all left alone.
+func TestDecideReclaimTargetsOnlyStuckPods(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	old := metav1.NewTime(now.Add(-time.Minute)).Time   // older than T2
+	young := metav1.NewTime(now.Add(-time.Second)).Time // younger than T2
+	s := observe.Snapshot{
+		Now:      now,
+		Resource: &v1alpha1.PgBouncerAurora{},
+		Published: observe.PublishedObservation{
+			Writer: observe.RolePublished{Exists: true, Desired: contract.Desired{DesiredGeneration: 5}},
+		},
+		Workloads: observe.WorkloadObservation{Writer: observe.RoleWorkload{Pods: []observe.PodFact{
+			{Name: "stuck-old", CreatedAt: old, HasAck: true, Ack: contract.Ack{AppliedGeneration: 4}},                                // old gen -> reclaim
+			{Name: "no-ack-old", CreatedAt: old, HasAck: false},                                                                       // no ack -> reclaim
+			{Name: "error-old", CreatedAt: old, HasAck: true, Ack: contract.Ack{AppliedGeneration: 5, State: contract.AckStateError}}, // error -> reclaim
+			{Name: "converged", CreatedAt: old, HasAck: true, Ack: contract.Ack{AppliedGeneration: 5, State: contract.AckStateReady}}, // keep
+			{Name: "holding", CreatedAt: old, HasAck: true, Ack: contract.Ack{AppliedGeneration: 5, State: contract.AckStateHolding}}, // keep
+			{Name: "young-stuck", CreatedAt: young, HasAck: false},                                                                    // too young -> keep
+			{Name: "deleting", CreatedAt: old, Deleting: true},                                                                        // already going -> keep
+		}}},
+	}
+	got := decideReclaim(s)
+	want := map[string]bool{"stuck-old": true, "no-ack-old": true, "error-old": true}
+	if len(got) != len(want) {
+		t.Fatalf("reclaim set = %v, want %v", got, want)
+	}
+	for _, name := range got {
+		if !want[name] {
+			t.Fatalf("reclaimed a Pod that should be kept: %s (all: %v)", name, got)
+		}
+	}
+}

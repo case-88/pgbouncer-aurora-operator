@@ -77,7 +77,10 @@ type Decision struct {
 	ManageWorkloads bool
 	// Status is the full projection to copy onto the CR. apply stamps the
 	// published generations on top (they are apply's bookkeeping facts).
-	Status       v1alpha1.PgBouncerAuroraStatus
+	Status v1alpha1.PgBouncerAuroraStatus
+	// ReclaimPods names the Pods to delete this pass — agents that have not
+	// converged on the published generation within the reclaim timeout (T2).
+	ReclaimPods  []string
 	RequeueAfter time.Duration
 }
 
@@ -120,6 +123,11 @@ func Decide(s observe.Snapshot) Decision {
 	default:
 		d.Reader = readers.Target
 	}
+	// Serving Pods that never acked the published generation past T2 are
+	// reclaimed (plan Phase 6-2). Computed from the same observed facts, then
+	// suppressed below when the Kubernetes read is incomplete — an unread Pod
+	// list must not be mistaken for a stuck agent.
+	d.ReclaimPods = decideReclaim(s)
 	// Kubernetes facts incomplete (a Pod/Deployment/ConfigMap read failed):
 	// publish nothing this pass (codex P2-2). Without the published payload
 	// the generation bookkeeping could regress, and without the Pod acks the
@@ -131,6 +139,7 @@ func Decide(s observe.Snapshot) Decision {
 	if s.Published.Err != "" || s.Workloads.Err != "" {
 		d.Writer.Publish = false
 		d.Reader.Publish = false
+		d.ReclaimPods = nil
 	}
 	d.Status = projectStatus(s, d, writer, readers, blueGreen)
 	// Pace is a control output too: the fastest scenario tick wins over
@@ -315,6 +324,49 @@ func appliedFor(workload observe.RoleWorkload, published observe.RolePublished) 
 		}
 	}
 	return applied
+}
+
+// defaultPodReclaim is T2: how long after a publish a serving Pod has to
+// converge before the operator deletes it (spec.agent.podReclaimTimeout).
+const defaultPodReclaim = 30 * time.Second
+
+// decideReclaim names the Pods to delete: a serving (non-deleting) Pod that
+// is older than T2 and has NOT acked the published generation for its role
+// (no ack, an older generation, or an error ack). A stuck pause phase shows
+// up here as non-convergence; a holding ack IS convergence and is left
+// alone. A Pod younger than T2 is excluded so a just-replaced Pod is not
+// deleted in a loop (plan 8.4).
+func decideReclaim(s observe.Snapshot) []string {
+	t2 := s.Resource.Spec.Agent.PodReclaimTimeout.Duration
+	if t2 <= 0 {
+		t2 = defaultPodReclaim
+	}
+	var reclaim []string
+	roles := []struct {
+		published observe.RolePublished
+		workload  observe.RoleWorkload
+	}{
+		{s.Published.Writer, s.Workloads.Writer},
+		{s.Published.Reader, s.Workloads.Reader},
+	}
+	for _, role := range roles {
+		if !role.published.Exists {
+			continue
+		}
+		generation := role.published.Desired.DesiredGeneration
+		for _, pod := range role.workload.Pods {
+			if pod.Deleting || pod.CreatedAt.IsZero() || s.Now.Sub(pod.CreatedAt) < t2 {
+				continue
+			}
+			converged := pod.HasAck &&
+				pod.Ack.AppliedGeneration == generation &&
+				pod.Ack.State != contract.AckStateError
+			if !converged {
+				reclaim = append(reclaim, pod.Name)
+			}
+		}
+	}
+	return reclaim
 }
 
 func requeueAfter(s observe.Snapshot) time.Duration {
