@@ -395,16 +395,45 @@ func greenReaderTarget(s observe.Snapshot, view observe.BlueGreenObservation) Ro
 }
 
 // reconcileReader keeps the reader payload on its green coordinates
-// through the window. On a fresh pass it re-derives the green coordinate
-// set: if the published reader list does not match it — the jump never
-// landed (partial publish) — it re-issues the jump; otherwise it normalizes
-// the acked one-shot to a reload (codex P0-2, Finding 1 follow-up).
+// through the window. It re-issues the jump ONLY when the published reader
+// list is not yet on green at all — a genuine partial publish where the
+// readers are still on the old blue coordinates. It deliberately does NOT
+// re-jump on a coordinate WOBBLE (a verified IP lapsing to the green DNS
+// name, a mapping shake): those are the same physical green reader in a
+// different representation, and re-issuing would pause-kill the readers for
+// nothing (codex Finding 1·2 follow-up, 잔여 1). Once landed, it normalizes
+// the acked one-shot to a reload.
 func reconcileReader(s observe.Snapshot, view observe.BlueGreenObservation) RoleTarget {
-	green := greenReaderHosts(s, view)
-	if len(green) > 0 && !sameHosts(green, s.Published.Reader.Desired.BackendHosts) {
+	if len(greenReaderHosts(s, view)) > 0 && !readerOnGreen(s, view) {
 		return greenReaderTarget(s, view)
 	}
 	return normalizeReader(s)
+}
+
+// readerOnGreen reports every published reader host is one of the green
+// reader coordinates, in ANY representation (endpoint name or verified IP).
+// The jump has landed; a differing string is a wobble, not a miss.
+func readerOnGreen(s observe.Snapshot, view observe.BlueGreenObservation) bool {
+	accept := map[string]bool{}
+	for name, instance := range view.GreenInstances {
+		if name == view.GreenWriter || instance.Endpoint == "" {
+			continue
+		}
+		accept[instance.Endpoint] = true
+		if check, ok := s.Monitor.Hosts[name]; ok && check.Address != "" {
+			accept[check.Address] = true
+		}
+	}
+	hosts := s.Published.Reader.Desired.BackendHosts
+	if len(hosts) == 0 {
+		return false
+	}
+	for _, host := range hosts {
+		if !accept[host] {
+			return false
+		}
+	}
+	return true
 }
 
 func sameHosts(a, b []string) bool {

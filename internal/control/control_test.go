@@ -1078,3 +1078,65 @@ func TestReadersFromRDSRequireConfirmationAndSkipDeleting(t *testing.T) {
 		t.Fatalf("bootstrap must publish only the monitor-confirmed reader: %v", verdict.Target.Desired.BackendHosts)
 	}
 }
+
+// 잔여 2 (codex Finding 1·2 follow-up): the reader jump's one-shot stays
+// on the wire until every reader Pod acks it, then normalizes to a reload
+// — the reader mirror of the writer ack-gating.
+func TestBlueGreenReaderJumpNormalizesOnlyAfterAllPodsAck(t *testing.T) {
+	build := func(readerGens ...int64) observe.Snapshot {
+		return writerSnapshot(func(s *observe.Snapshot) {
+			openWindow(s, "db-1-green.abc.example")
+			// The readers already jumped: published on green, switch mode.
+			s.Published.Reader = observe.RolePublished{Exists: true, Desired: contract.Desired{
+				ContractVersion: 1, DesiredGeneration: 4, Role: contract.RoleReader,
+				BackendHosts: []string{"db-0-green.abc.example"}, BackendPort: 5432,
+				ApplyMode: contract.ApplyModeSwitch,
+			}}
+			view := blueGreenView("SWITCHOVER_IN_PROGRESS")
+			view.GreenInstances["db-0-green"] = observe.RDSInstance{Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0"}
+			s.RDS.BlueGreen = view
+			pods := make([]observe.PodFact, len(readerGens))
+			for i, g := range readerGens {
+				pods[i] = observe.PodFact{Name: "r" + string(rune('0'+i)), HasAck: true, Ack: contract.Ack{AppliedGeneration: g}}
+			}
+			s.Workloads.Reader = observe.RoleWorkload{Pods: pods}
+		})
+	}
+	// One of two reader Pods still on the old generation: keep the switch.
+	partial := DecideBlueGreen(build(4, 3), DecideEvidence(build(4, 3)))
+	if partial.Reader.Desired.ApplyMode != contract.ApplyModeSwitch {
+		t.Fatalf("an unacked reader jump must stay on the wire: %+v", partial.Reader.Desired)
+	}
+	// Every reader Pod acked: normalize to a reload on the same green hosts.
+	all := DecideBlueGreen(build(4, 4), DecideEvidence(build(4, 4)))
+	if all.Reader.Desired.ApplyMode != contract.ApplyModeReload || all.Reader.Desired.BackendHosts[0] != "db-0-green.abc.example" {
+		t.Fatalf("an acked reader jump must normalize to a reload on green: %+v", all.Reader.Desired)
+	}
+}
+
+// 잔여 1: a coordinate WOBBLE (published on the green IP, this pass resolves
+// the green DNS name) must NOT re-issue the reader jump — same physical
+// green reader, different representation.
+func TestBlueGreenReaderWobbleDoesNotReissue(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		openWindow(s, "db-1-green.abc.example")
+		// Published on the verified IP.
+		s.Published.Reader = observe.RolePublished{Exists: true, Desired: contract.Desired{
+			ContractVersion: 1, DesiredGeneration: 4, Role: contract.RoleReader,
+			BackendHosts: []string{"10.0.0.50"}, BackendPort: 5432, ApplyMode: contract.ApplyModeReload,
+		}}
+		view := blueGreenView("SWITCHOVER_IN_PROGRESS")
+		view.GreenInstances = map[string]observe.RDSInstance{
+			"db-1-green": {Endpoint: "db-1-green.abc.example", Port: 5432, DBI: "db-GRN1"},
+			"db-0-green": {Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0"},
+		}
+		view.GreenWriter = "db-1-green"
+		s.RDS.BlueGreen = view
+		// The monitor knows the green reader's IP is 10.0.0.50 (what we published).
+		s.Monitor.Hosts["db-0-green"] = observe.HostCheck{Reachable: true, ReadOnly: true, Address: "10.0.0.50"}
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if verdict.Reader.Desired.ApplyMode == contract.ApplyModeSwitch {
+		t.Fatalf("a coordinate wobble must not re-issue a pause-kill reader jump: %+v", verdict.Reader.Desired)
+	}
+}
