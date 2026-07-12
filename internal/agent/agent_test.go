@@ -71,11 +71,15 @@ type fakePgBouncer struct {
 	calls   []string
 	failOn  string
 	written string
+	// failLimit bounds how many times failOn fails; 0 means every time.
+	failLimit int
+	failed    int
 }
 
 func (f *fakePgBouncer) step(name string) error {
 	f.calls = append(f.calls, name)
-	if f.failOn == name {
+	if f.failOn == name && (f.failLimit == 0 || f.failed < f.failLimit) {
+		f.failed++
 		return errTest
 	}
 	return nil
@@ -171,5 +175,84 @@ func TestApplyMidSwitchFailureResumesAndReportsError(t *testing.T) {
 	}
 	if !strings.Contains(ack.LastError, "kill") {
 		t.Fatalf("error ack must name the failed step: %#v", ack)
+	}
+}
+
+// The hold is the switch without its release: waiting clients keep their
+// TCP connections while the green side opens. RESUME never runs here —
+// only a later resume generation releases it (plan 5.5).
+func TestApplyHoldStopsBeforeResume(t *testing.T) {
+	fake := &fakePgBouncer{}
+	applier, calls, sleeps := fake.applier()
+	ack := applier.Apply(contract.Desired{
+		DesiredGeneration: 5,
+		Role:              contract.RoleWriter,
+		BackendHosts:      []string{"10.0.0.42"},
+		BackendPort:       5432,
+		ApplyMode:         contract.ApplyModeHold,
+		DrainMillis:       1500,
+	})
+	if got := joined(*calls); got != "PAUSE>KILL>WRITE>RELOAD" {
+		t.Fatalf("hold path = %s, want PAUSE>KILL>WRITE>RELOAD and no RESUME", got)
+	}
+	if len(*sleeps) != 1 || (*sleeps)[0] != 1500*time.Millisecond {
+		t.Fatalf("drain sleeps = %v", *sleeps)
+	}
+	if ack.State != contract.AckStateHolding || ack.AppliedGeneration != 5 {
+		t.Fatalf("a hold acks holding with the generation claimed: %#v", ack)
+	}
+}
+
+func TestApplyResumeOnlyReleases(t *testing.T) {
+	fake := &fakePgBouncer{}
+	applier, calls, _ := fake.applier()
+	ack := applier.Apply(contract.Desired{
+		DesiredGeneration: 6,
+		Role:              contract.RoleWriter,
+		BackendHosts:      []string{"10.0.0.42"},
+		BackendPort:       5432,
+		ApplyMode:         contract.ApplyModeResume,
+	})
+	if got := joined(*calls); got != "RESUME" {
+		t.Fatalf("resume path = %s, want RESUME only (config untouched)", got)
+	}
+	if ack.State != contract.AckStateReady || ack.AppliedGeneration != 6 {
+		t.Fatalf("ack = %#v", ack)
+	}
+}
+
+// RESUME failures inside a pause phase retry idempotently before giving
+// up: a paused pooler with a failed release is the worst state to leave.
+func TestApplyResumeRetriesBeforeGivingUp(t *testing.T) {
+	flaky := &fakePgBouncer{failOn: "RESUME", failLimit: 1}
+	applier, calls, _ := flaky.applier()
+	ack := applier.Apply(contract.Desired{
+		DesiredGeneration: 6,
+		Role:              contract.RoleWriter,
+		BackendHosts:      []string{"10.0.0.42"},
+		BackendPort:       5432,
+		ApplyMode:         contract.ApplyModeResume,
+	})
+	if got := joined(*calls); got != "RESUME>RESUME" {
+		t.Fatalf("one flake must retry once: %s", got)
+	}
+	if ack.State != contract.AckStateReady || ack.AppliedGeneration != 6 {
+		t.Fatalf("ack = %#v", ack)
+	}
+
+	dead := &fakePgBouncer{failOn: "RESUME"}
+	applier, calls, _ = dead.applier()
+	ack = applier.Apply(contract.Desired{
+		DesiredGeneration: 6,
+		Role:              contract.RoleWriter,
+		BackendHosts:      []string{"10.0.0.42"},
+		BackendPort:       5432,
+		ApplyMode:         contract.ApplyModeResume,
+	})
+	if got := joined(*calls); got != "RESUME>RESUME>RESUME" {
+		t.Fatalf("the retry budget is three attempts: %s", got)
+	}
+	if ack.State != contract.AckStateError || ack.AppliedGeneration != 0 {
+		t.Fatalf("exhausted retries leave the generation unapplied: %#v", ack)
 	}
 }

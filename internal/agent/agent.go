@@ -21,16 +21,27 @@ type Applier struct {
 	Sleep       func(d time.Duration)
 }
 
+// pausePhaseAttempts is the idempotent retry budget for RELOAD/RESUME
+// inside a pause phase (plan 5.5, inherited rule): a paused pooler with a
+// failed release is the worst state, so these commands get three tries
+// before the generation is left unapplied for the pod reclaim to catch.
+const pausePhaseAttempts = 3
+
 // Apply runs one desired payload to completion and returns the ack to
 // post. It follows plan section 5.5 exactly:
 //
 //	reload:                   write config -> RELOAD
 //	pause-kill-reload-resume: PAUSE -> drain -> KILL -> write -> RELOAD -> RESUME
+//	pause-kill-reload-hold:   the same, WITHOUT the RESUME — waiting clients
+//	                          keep their TCP while the green side opens
+//	resume:                   RESUME only, config untouched
 //
 // The reload path never touches PAUSE/KILL/RESUME — client connections
 // stay untouched by contract. Any failure after a successful PAUSE gets a
-// best-effort RESUME so PgBouncer is never left paused, and the ack
-// reports the error instead of the new generation.
+// best-effort RESUME so PgBouncer is never left paused by accident, and
+// the ack reports the error instead of the new generation. Being paused
+// ON PURPOSE is the holding ack — the durable trace that a resume
+// generation is owed.
 func (a Applier) Apply(d contract.Desired) contract.Ack {
 	ini := RenderINI(d)
 
@@ -41,6 +52,7 @@ func (a Applier) Apply(d contract.Desired) contract.Ack {
 			LastError:                fmt.Sprintf("%s: %v", step, err),
 		}
 	}
+	state := contract.AckStateReady
 
 	switch d.ApplyMode {
 	case contract.ApplyModeReload:
@@ -51,7 +63,7 @@ func (a Applier) Apply(d contract.Desired) contract.Ack {
 			return fail("reload", err)
 		}
 
-	case contract.ApplyModeSwitch:
+	case contract.ApplyModeSwitch, contract.ApplyModeHold:
 		if err := a.Console.Pause(); err != nil {
 			return fail("pause", err)
 		}
@@ -66,11 +78,25 @@ func (a Applier) Apply(d contract.Desired) contract.Ack {
 			a.bestEffortResume()
 			return fail("write config", err)
 		}
-		if err := a.Console.Reload(); err != nil {
+		if err := withRetry(a.Console.Reload); err != nil {
 			a.bestEffortResume()
 			return fail("reload", err)
 		}
-		if err := a.Console.Resume(); err != nil {
+		if d.ApplyMode == contract.ApplyModeHold {
+			// No RESUME on purpose: the operator releases the hold with a
+			// later resume generation once green opens for writes.
+			state = contract.AckStateHolding
+			break
+		}
+		if err := withRetry(a.Console.Resume); err != nil {
+			return fail("resume", err)
+		}
+
+	case contract.ApplyModeResume:
+		// Config untouched: this generation only releases the hold. A pod
+		// that restarted mid-hold boots unpaused, so its watch loop acks
+		// resume generations without calling in here.
+		if err := withRetry(a.Console.Resume); err != nil {
 			return fail("resume", err)
 		}
 
@@ -82,8 +108,18 @@ func (a Applier) Apply(d contract.Desired) contract.Ack {
 		SupportedContractVersion: contract.Version,
 		AppliedGeneration:        d.DesiredGeneration,
 		CurrentBackendHosts:      d.BackendHosts,
-		State:                    contract.AckStateReady,
+		State:                    state,
 	}
+}
+
+func withRetry(command func() error) error {
+	var err error
+	for attempt := 0; attempt < pausePhaseAttempts; attempt++ {
+		if err = command(); err == nil {
+			return nil
+		}
+	}
+	return err
 }
 
 // bestEffortResume unfreezes PgBouncer after a mid-switch failure. The

@@ -30,7 +30,7 @@ const (
 	RoleReader = "reader"
 )
 
-// The two apply modes (plan section 5.5).
+// The four apply modes (plan section 5.5).
 const (
 	// ApplyModeReload swaps the config file and RELOADs. Client connections
 	// are untouched: reader host list changes, blue/green name cleanup.
@@ -38,13 +38,24 @@ const (
 	// ApplyModeSwitch physically moves the backend: PAUSE, drain, KILL the
 	// remaining work unconditionally, swap, RELOAD, RESUME.
 	ApplyModeSwitch = "pause-kill-reload-resume"
+	// ApplyModeHold is the blue/green jump: like the switch but WITHOUT the
+	// final RESUME — waiting clients keep their TCP connections while the
+	// green side opens for writes. Only a later resume generation releases it.
+	ApplyModeHold = "pause-kill-reload-hold"
+	// ApplyModeResume releases a hold: RESUME only, config untouched. The
+	// operator publishes it once its monitor observes the green writer
+	// accepting writes (the resume gate belongs to the operator).
+	ApplyModeResume = "resume"
 )
 
 // Agent-reported states in the ack.
 const (
 	AckStateReady    = "ready"
 	AckStateApplying = "applying"
-	AckStateError    = "error"
+	// AckStateHolding: the hold applied and PgBouncer is intentionally
+	// paused — the durable trace that a resume generation is owed.
+	AckStateHolding = "holding"
+	AckStateError   = "error"
 )
 
 // Desired is one role's complete desired state, JSON-encoded into the role
@@ -113,7 +124,9 @@ func (d Desired) Validate() error {
 	if d.BackendPort <= 0 {
 		return fmt.Errorf("backend port must be positive, got %d", d.BackendPort)
 	}
-	if d.ApplyMode != ApplyModeReload && d.ApplyMode != ApplyModeSwitch {
+	switch d.ApplyMode {
+	case ApplyModeReload, ApplyModeSwitch, ApplyModeHold, ApplyModeResume:
+	default:
 		return fmt.Errorf("unknown apply mode %q", d.ApplyMode)
 	}
 	return nil
