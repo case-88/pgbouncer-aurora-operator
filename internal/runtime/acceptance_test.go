@@ -1011,8 +1011,19 @@ func TestAcceptanceReclaimsStuckPod(t *testing.T) {
 	if err := h.reconciler.Create(context.Background(), stuck); err != nil {
 		t.Fatalf("create stuck pod: %v", err)
 	}
-	h.reconcile("reclaim")
+
+	// At the publish instant the Pod is NOT reclaimed — T2 runs from publish
+	// time, so a just-published generation gives every Pod its grace (codex
+	// re-review P0). The bootstrap published gen 1 at the harness clock.
+	h.reconcile("just-published")
 	got := &corev1.Pod{}
+	if err := h.reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sample-writer-stuck"}, got); err != nil || got.DeletionTimestamp != nil {
+		t.Fatalf("a Pod must not be reclaimed within T2 of the publish: err=%v deleting=%v", err, got.DeletionTimestamp)
+	}
+
+	// Advance past T2 from the publish: now the stuck, unacked Pod is reclaimed.
+	h.reconciler.Observer.Now = func() time.Time { return time.Unix(1752300031, 0) }
+	h.reconcile("reclaim")
 	err := h.reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sample-writer-stuck"}, got)
 	if err == nil && got.DeletionTimestamp == nil {
 		t.Fatalf("a stuck unacked Pod past T2 must be reclaimed")

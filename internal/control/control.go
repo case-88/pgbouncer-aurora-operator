@@ -80,7 +80,11 @@ type Decision struct {
 	Status v1alpha1.PgBouncerAuroraStatus
 	// ReclaimPods names the Pods to delete this pass — agents that have not
 	// converged on the published generation within the reclaim timeout (T2).
-	ReclaimPods  []string
+	ReclaimPods []string
+	// Now is the reconcile clock reading (the snapshot's time). apply stamps
+	// it on a newly published generation so the operator's T2 reclaim can
+	// measure from publish time, not Pod age (codex re-review P0).
+	Now          time.Time
 	RequeueAfter time.Duration
 }
 
@@ -89,6 +93,7 @@ type Decision struct {
 func Decide(s observe.Snapshot) Decision {
 	d := Decision{
 		ManageWorkloads: s.Resource != nil,
+		Now:             s.Now,
 		RequeueAfter:    requeueAfter(s),
 	}
 	if s.Resource == nil {
@@ -331,11 +336,18 @@ func appliedFor(workload observe.RoleWorkload, published observe.RolePublished) 
 const defaultPodReclaim = 30 * time.Second
 
 // decideReclaim names the Pods to delete: a serving (non-deleting) Pod that
-// is older than T2 and has NOT acked the published generation for its role
-// (no ack, an older generation, or an error ack). A stuck pause phase shows
-// up here as non-convergence; a holding ack IS convergence and is left
-// alone. A Pod younger than T2 is excluded so a just-replaced Pod is not
-// deleted in a loop (plan 8.4).
+// has NOT acked the published generation for its role (no ack, an older
+// generation, or an error ack), once T2 has elapsed since BOTH the Pod was
+// created AND the generation was published. A stuck pause phase shows up here
+// as non-convergence; a holding ack IS convergence and is left alone.
+//
+// T2 runs from the LATER of Pod creation and generation-publish time (codex
+// re-review P0): measuring from Pod age alone would reclaim an hour-old,
+// still-serving Pod the instant a new generation is published — before the
+// agent could poll and apply it. The publish-time gate gives every Pod T2 to
+// converge on a freshly published generation; the creation-time gate still
+// gives a just-replaced Pod its boot grace. A missing publish timestamp (a
+// ConfigMap predating the annotation) falls back to Pod age alone.
 func decideReclaim(s observe.Snapshot) []string {
 	t2 := s.Resource.Spec.Agent.PodReclaimTimeout.Duration
 	if t2 <= 0 {
@@ -355,7 +367,13 @@ func decideReclaim(s observe.Snapshot) []string {
 		}
 		generation := role.published.Desired.DesiredGeneration
 		for _, pod := range role.workload.Pods {
-			if pod.Deleting || pod.CreatedAt.IsZero() || s.Now.Sub(pod.CreatedAt) < t2 {
+			if pod.Deleting {
+				continue
+			}
+			// Grace runs from the later of creation and publish. A zero grace
+			// (no facts at all) is not aged.
+			grace := laterOf(pod.CreatedAt, role.published.PublishedAt)
+			if grace.IsZero() || s.Now.Sub(grace) < t2 {
 				continue
 			}
 			converged := pod.HasAck &&
@@ -367,6 +385,14 @@ func decideReclaim(s observe.Snapshot) []string {
 		}
 	}
 	return reclaim
+}
+
+// laterOf returns the later of two times; a zero time loses to any set time.
+func laterOf(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
 }
 
 func requeueAfter(s observe.Snapshot) time.Duration {

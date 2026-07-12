@@ -5,6 +5,7 @@ package observe
 import (
 	"context"
 	"fmt"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -97,6 +98,11 @@ func (o Observer) readPublished(ctx context.Context, cr *v1alpha1.PgBouncerAuror
 			continue
 		}
 		published := RolePublished{Exists: true, Desired: desired}
+		if stamp := cm.Annotations[contract.GenerationPublishedAtAnnotation]; stamp != "" {
+			if publishedAt, terr := time.Parse(time.RFC3339Nano, stamp); terr == nil {
+				published.PublishedAt = publishedAt
+			}
+		}
 		if role == contract.RoleWriter {
 			out.Writer = published
 		} else {

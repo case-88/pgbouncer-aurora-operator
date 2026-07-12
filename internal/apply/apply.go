@@ -47,12 +47,12 @@ func Apply(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, d
 	var writerReport, readerReport PublishReport
 	var err error
 	if decision.Writer.Publish {
-		if writerReport, err = PublishDesired(ctx, c, cr, decision.Writer.Desired); err != nil {
+		if writerReport, err = PublishDesired(ctx, c, cr, decision.Writer.Desired, decision.Now); err != nil {
 			return err
 		}
 	}
 	if decision.Reader.Publish {
-		if readerReport, err = PublishDesired(ctx, c, cr, decision.Reader.Desired); err != nil {
+		if readerReport, err = PublishDesired(ctx, c, cr, decision.Reader.Desired, decision.Now); err != nil {
 			return err
 		}
 	}

@@ -1303,3 +1303,35 @@ func TestDecideReclaimTargetsOnlyStuckPods(t *testing.T) {
 		}
 	}
 }
+
+// T2 runs from the LATER of Pod creation and generation-publish time: a
+// long-serving Pod that acked the previous generation is NOT reclaimed the
+// instant a new generation is published (codex re-review P0).
+func TestDecideReclaimGivesGraceFromPublishTime(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	old := metav1.NewTime(now.Add(-time.Hour)).Time // long-serving, age >> T2
+	base := func(publishedAt time.Time) observe.Snapshot {
+		return observe.Snapshot{
+			Now:      now,
+			Resource: &v1alpha1.PgBouncerAurora{},
+			Published: observe.PublishedObservation{
+				Writer: observe.RolePublished{Exists: true, PublishedAt: publishedAt,
+					Desired: contract.Desired{DesiredGeneration: 6}},
+			},
+			Workloads: observe.WorkloadObservation{Writer: observe.RoleWorkload{Pods: []observe.PodFact{
+				// old Pod, still on the previous generation (5), not yet 6.
+				{Name: "old-lagging", CreatedAt: old, HasAck: true,
+					Ack: contract.Ack{AppliedGeneration: 5, State: contract.AckStateReady}},
+			}}},
+		}
+	}
+
+	// Generation 6 published just now: the old Pod gets its grace — not reclaimed.
+	if got := decideReclaim(base(now)); len(got) != 0 {
+		t.Fatalf("a just-published generation must grace the lagging Pod: %v", got)
+	}
+	// Published more than T2 ago and still lagging: reclaimed.
+	if got := decideReclaim(base(now.Add(-time.Minute))); len(got) != 1 || got[0] != "old-lagging" {
+		t.Fatalf("past T2 from publish a lagging Pod must be reclaimed: %v", got)
+	}
+}

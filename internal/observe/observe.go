@@ -350,4 +350,8 @@ type PublishedObservation struct {
 type RolePublished struct {
 	Exists  bool
 	Desired contract.Desired
+	// PublishedAt is when the current generation was published (from the
+	// ConfigMap annotation). Zero when the ConfigMap predates the annotation;
+	// the T2 reclaim then falls back to Pod age (codex re-review P0).
+	PublishedAt time.Time
 }

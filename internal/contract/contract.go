@@ -22,6 +22,13 @@ const (
 	DesiredKey = "desired.json"
 	// AckKey is the Pod annotation where the agent posts its JSON Ack.
 	AckKey = "pgbouncer-aurora.io/ack"
+	// GenerationPublishedAtAnnotation records when the current generation was
+	// published (RFC3339Nano), on the role ConfigMap. The operator's T2
+	// reclaim measures from this, not from Pod age, so publishing a new
+	// generation does not instantly delete the still-serving Pods that acked
+	// the previous one (codex re-review P0). apply stamps it only on a real
+	// bump; observe reads it back.
+	GenerationPublishedAtAnnotation = "pgbouncer-aurora.io/generation-published-at"
 )
 
 // The two PgBouncer roles. Fixed: there is exactly one Deployment per role.

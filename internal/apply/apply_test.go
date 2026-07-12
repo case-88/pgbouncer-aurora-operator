@@ -5,6 +5,7 @@ package apply
 import (
 	"context"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -12,11 +13,30 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 )
+
+// publishedAt reads the reader ConfigMap's generation-published-at annotation.
+func publishedAt(t *testing.T, c client.Client) time.Time {
+	t.Helper()
+	cm := &corev1.ConfigMap{}
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sample-reader"}, cm); err != nil {
+		t.Fatalf("read configmap for publishedAt: %v", err)
+	}
+	stamp := cm.Annotations[contract.GenerationPublishedAtAnnotation]
+	parsed, err := time.Parse(time.RFC3339Nano, stamp)
+	if err != nil {
+		t.Fatalf("parse publishedAt %q: %v", stamp, err)
+	}
+	return parsed
+}
+
+// testNow is a fixed publish clock for tests that do not exercise the T2 timer.
+var testNow = time.Unix(1000, 0)
 
 func testScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
@@ -60,30 +80,44 @@ func TestPublishDesiredBumpsOnlyOnRealChange(t *testing.T) {
 	cr := sampleCR()
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
 
-	first, err := PublishDesired(ctx, c, cr, readerDesired())
+	t1 := time.Unix(1000, 0)
+	t2 := time.Unix(2000, 0)
+	t3 := time.Unix(3000, 0)
+
+	first, err := PublishDesired(ctx, c, cr, readerDesired(), t1)
 	if err != nil {
 		t.Fatalf("first publish: %v", err)
 	}
 	if !first.Published || first.Generation != 1 {
 		t.Fatalf("first publish = %+v, want generation 1", first)
 	}
+	if got := publishedAt(t, c); !got.Equal(t1) {
+		t.Fatalf("first publish must stamp publishedAt=%v, got %v", t1, got)
+	}
 
-	again, err := PublishDesired(ctx, c, cr, readerDesired())
+	again, err := PublishDesired(ctx, c, cr, readerDesired(), t2)
 	if err != nil {
 		t.Fatalf("identical publish: %v", err)
 	}
 	if again.Published || again.Generation != 1 {
 		t.Fatalf("identical payload must not republish: %+v", again)
 	}
+	// A same-payload pass must NOT reset the publish time (the T2 clock).
+	if got := publishedAt(t, c); !got.Equal(t1) {
+		t.Fatalf("same-payload pass must keep publishedAt=%v, got %v", t1, got)
+	}
 
 	changed := readerDesired()
 	changed.BackendHosts = []string{"db-0.example"}
-	third, err := PublishDesired(ctx, c, cr, changed)
+	third, err := PublishDesired(ctx, c, cr, changed, t3)
 	if err != nil {
 		t.Fatalf("changed publish: %v", err)
 	}
 	if !third.Published || third.Generation != 2 {
 		t.Fatalf("changed payload must bump to 2: %+v", third)
+	}
+	if got := publishedAt(t, c); !got.Equal(t3) {
+		t.Fatalf("a real bump must restamp publishedAt=%v, got %v", t3, got)
 	}
 
 	cm := &corev1.ConfigMap{}
@@ -223,7 +257,7 @@ func TestPublishRecoversGenerationFromAnnotation(t *testing.T) {
 	if err := c.Create(context.Background(), corrupt); err != nil {
 		t.Fatalf("create corrupt cm: %v", err)
 	}
-	report, err := PublishDesired(context.Background(), c, cr, readerDesired())
+	report, err := PublishDesired(context.Background(), c, cr, readerDesired(), testNow)
 	if err != nil {
 		t.Fatalf("publish: %v", err)
 	}
@@ -255,7 +289,7 @@ func TestPublishBackfillsGenerationAnnotation(t *testing.T) {
 		t.Fatalf("create: %v", err)
 	}
 	// Unchanged publish: backfills the annotation, generation unchanged.
-	report, err := PublishDesired(context.Background(), c, cr, readerDesired())
+	report, err := PublishDesired(context.Background(), c, cr, readerDesired(), testNow)
 	if err != nil || report.Published {
 		t.Fatalf("unchanged publish: report=%+v err=%v", report, err)
 	}
@@ -272,7 +306,7 @@ func TestPublishBackfillsGenerationAnnotation(t *testing.T) {
 	if err := c.Update(context.Background(), stored); err != nil {
 		t.Fatalf("corrupt: %v", err)
 	}
-	report, err = PublishDesired(context.Background(), c, cr, readerDesired())
+	report, err = PublishDesired(context.Background(), c, cr, readerDesired(), testNow)
 	if err != nil {
 		t.Fatalf("recovery publish: %v", err)
 	}

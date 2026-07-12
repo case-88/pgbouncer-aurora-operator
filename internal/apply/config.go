@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"reflect"
 	"strconv"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -43,7 +44,7 @@ type PublishReport struct {
 // The generation is bookkeeping owned here: an identical payload keeps
 // the current generation untouched (idempotent), any difference bumps it
 // by one. The caller passes Desired without a generation.
-func PublishDesired(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, desired contract.Desired) (PublishReport, error) {
+func PublishDesired(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, desired contract.Desired, now time.Time) (PublishReport, error) {
 	name := RoleName(cr, desired.Role)
 	current := &corev1.ConfigMap{}
 	err := c.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: name}, current)
@@ -86,12 +87,20 @@ func PublishDesired(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncer
 		return PublishReport{}, fmt.Errorf("encode desired for %s: %w", name, err)
 	}
 
+	annotations := map[string]string{GenerationAnnotation: strconv.FormatInt(desired.DesiredGeneration, 10)}
+	// Stamp the publish time only on the real bump (here), never on the
+	// same-payload early return above — so republishing an unchanged payload
+	// does not reset the T2 clock. A zero time (no reconcile clock) is omitted
+	// so reclaim falls back to Pod age.
+	if !now.IsZero() {
+		annotations[contract.GenerationPublishedAtAnnotation] = now.UTC().Format(time.RFC3339Nano)
+	}
 	next := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace:   cr.Namespace,
 			Name:        name,
 			Labels:      roleLabels(cr, desired.Role),
-			Annotations: map[string]string{GenerationAnnotation: strconv.FormatInt(desired.DesiredGeneration, 10)},
+			Annotations: annotations,
 		},
 		Data: map[string]string{contract.DesiredKey: string(data)},
 	}
