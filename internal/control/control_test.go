@@ -776,3 +776,117 @@ func TestBlueGreenReanchorsSourceOnBlueInternalFailover(t *testing.T) {
 		t.Fatalf("a blue-internal failover must reanchor the source: %+v", verdict)
 	}
 }
+
+// writerPods sets a serving writer workload with the given per-pod applied
+// generations.
+func writerPods(s *observe.Snapshot, gens ...int64) {
+	pods := make([]observe.PodFact, len(gens))
+	for i, g := range gens {
+		pods[i] = observe.PodFact{
+			Name:   "w" + string(rune('0'+i)),
+			HasAck: true,
+			Ack:    contract.Ack{AppliedGeneration: g},
+		}
+	}
+	s.Workloads.Writer = observe.RoleWorkload{Pods: pods}
+}
+
+// P0-2 ladder: a hold waits for its OWN ack before releasing to a resume,
+// even when the green writer is already open — publishing the resume first
+// would let a coalescing watch skip the hold and no-op the resume on a
+// still-blue config.
+func TestBlueGreenHoldWaitsForItsOwnAck(t *testing.T) {
+	build := func(ackGen int64) observe.Snapshot {
+		return writerSnapshot(func(s *observe.Snapshot) {
+			openWindow(s, "db-1-green.abc.example")
+			s.Published.Writer.Desired.ApplyMode = contract.ApplyModeHold
+			s.Published.Writer.Desired.DesiredGeneration = 2
+			at := metav1.NewTime(s.Now.Add(-2 * time.Second))
+			s.Resource.Status.BlueGreen.SwitchedAt = &at
+			s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
+			s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true} // writable
+			writerPods(s, ackGen)
+		})
+	}
+	pending := DecideBlueGreen(build(1), DecideEvidence(build(1)))
+	if pending.Phase != "Holding" || pending.Target.Desired.ApplyMode != contract.ApplyModeHold {
+		t.Fatalf("an unacked hold must keep holding even with green open: %+v", pending)
+	}
+	released := DecideBlueGreen(build(2), DecideEvidence(build(2)))
+	if released.Phase != "Resuming" || released.Target.Desired.ApplyMode != contract.ApplyModeResume {
+		t.Fatalf("an acked hold with green open must release to a resume: %+v", released)
+	}
+}
+
+// P0-2 ladder: a published resume stays on the wire until acked, then
+// normalizes to a plain reload on the committed coordinate.
+func TestBlueGreenResumeNormalizesOnlyAfterAck(t *testing.T) {
+	build := func(ackGen int64) observe.Snapshot {
+		return writerSnapshot(func(s *observe.Snapshot) {
+			openWindow(s, "db-1-green.abc.example")
+			s.Published.Writer.Desired.ApplyMode = contract.ApplyModeResume
+			s.Published.Writer.Desired.DesiredGeneration = 3
+			s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
+			writerPods(s, ackGen)
+		})
+	}
+	pending := DecideBlueGreen(build(2), DecideEvidence(build(2)))
+	if pending.Phase != "Resuming" || pending.Target.Desired.ApplyMode != contract.ApplyModeResume {
+		t.Fatalf("an unacked resume must stay on the wire: %+v", pending)
+	}
+	normalized := DecideBlueGreen(build(3), DecideEvidence(build(3)))
+	if normalized.Phase != "Settling" || normalized.Target.Desired.ApplyMode != contract.ApplyModeReload {
+		t.Fatalf("an acked resume must normalize to a reload: %+v", normalized)
+	}
+	if normalized.Target.Desired.BackendHosts[0] != "db-1-green.abc.example" {
+		t.Fatalf("normalization must keep the committed coordinate: %+v", normalized.Target.Desired)
+	}
+}
+
+// P0-2 ladder: multiple serving Pods — the one-shot stays until the LAST
+// Pod acks, not the first.
+func TestBlueGreenResumeWaitsForEveryPod(t *testing.T) {
+	build := func(a, b int64) observe.Snapshot {
+		return writerSnapshot(func(s *observe.Snapshot) {
+			openWindow(s, "db-1-green.abc.example")
+			s.Published.Writer.Desired.ApplyMode = contract.ApplyModeResume
+			s.Published.Writer.Desired.DesiredGeneration = 3
+			s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
+			writerPods(s, a, b)
+		})
+	}
+	partial := DecideBlueGreen(build(3, 2), DecideEvidence(build(3, 2)))
+	if partial.Target.Desired.ApplyMode != contract.ApplyModeResume {
+		t.Fatalf("one Pod short of acking must keep the resume on the wire: %+v", partial.Target.Desired)
+	}
+	all := DecideBlueGreen(build(3, 3), DecideEvidence(build(3, 3)))
+	if all.Target.Desired.ApplyMode != contract.ApplyModeReload {
+		t.Fatalf("every Pod acked must normalize: %+v", all.Target.Desired)
+	}
+}
+
+// Finding 1 follow-up: if the reader jump never landed (writer ConfigMap
+// published, reader ConfigMap did not), a fresh pass re-issues the green
+// reader jump instead of stranding the readers on the old blue list.
+func TestBlueGreenReaderJumpReissuedOnPartialPublish(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		openWindow(s, "db-1-green.abc.example")
+		// The writer landed on green, but the reader payload is still the
+		// old blue list (its publish never ran).
+		s.Published.Reader = observe.RolePublished{Exists: true, Desired: contract.Desired{
+			ContractVersion: 1, DesiredGeneration: 1, Role: contract.RoleReader,
+			BackendHosts: []string{"db-0.abc.example"}, BackendPort: 5432, ApplyMode: contract.ApplyModeReload,
+		}}
+		view := blueGreenView("SWITCHOVER_IN_PROGRESS")
+		view.PairsByBlue = map[string]string{"db-1": "db-1-green", "db-0": "db-0-green"}
+		view.GreenInstances["db-0-green"] = observe.RDSInstance{Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0"}
+		s.RDS.BlueGreen = view
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if !verdict.OwnsReader || !verdict.Reader.Publish {
+		t.Fatalf("a partial-publish reader must be re-issued: %+v", verdict.Reader)
+	}
+	if verdict.Reader.Desired.BackendHosts[0] != "db-0-green.abc.example" || verdict.Reader.Desired.ApplyMode != contract.ApplyModeSwitch {
+		t.Fatalf("the re-issue must be the green reader jump: %+v", verdict.Reader.Desired)
+	}
+}

@@ -198,8 +198,12 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 
 	// Readers stay steady on their published green list through the window,
 	// normalizing their one-shot jump to a reload once acked (codex P0-2).
+	// But if the reader jump never landed — a partial publish where the
+	// writer ConfigMap went out and the reader ConfigMap did not (codex
+	// Finding 1 follow-up) — a fresh pass re-issues it from the green view,
+	// so the readers cannot be stranded on the old blue coordinates.
 	verdict.OwnsReader = true
-	verdict.Reader = normalizeReader(s)
+	verdict.Reader = reconcileReader(s, view, fresh)
 
 	// The pause ladder runs BEFORE the return gate: a paused writer must
 	// be resumed before its coordinate can be cleaned up, or the return
@@ -318,11 +322,10 @@ func greenCoordinate(s observe.Snapshot, name, endpoint string) string {
 	return endpoint
 }
 
-// greenReaderTarget builds the reader jump: every green instance except
-// the green writer, at its verified-IP-or-DNS coordinate, sorted. Empty
-// green reader set falls back to the writer coordinate (never an empty
-// reader list — the rule shared with reader fallback).
-func greenReaderTarget(s observe.Snapshot, view observe.BlueGreenObservation) RoleTarget {
+// greenReaderHosts is the reader jump's coordinate set: every green
+// instance except the green writer, at its verified-IP-or-DNS coordinate,
+// sorted.
+func greenReaderHosts(s observe.Snapshot, view observe.BlueGreenObservation) []string {
 	byName := map[string]string{}
 	for name, instance := range view.GreenInstances {
 		if name == view.GreenWriter || instance.Endpoint == "" {
@@ -330,7 +333,14 @@ func greenReaderTarget(s observe.Snapshot, view observe.BlueGreenObservation) Ro
 		}
 		byName[instanceNameOf(name)] = greenCoordinate(s, name, instance.Endpoint)
 	}
-	hosts := sortedHosts(byName)
+	return sortedHosts(byName)
+}
+
+// greenReaderTarget builds the reader jump on the green coordinates as a
+// one-shot pause-kill-reload-resume. Empty green reader set returns no
+// target (the ordinary machine keeps the last-known-good reader list).
+func greenReaderTarget(s observe.Snapshot, view observe.BlueGreenObservation) RoleTarget {
+	hosts := greenReaderHosts(s, view)
 	if len(hosts) == 0 {
 		return RoleTarget{}
 	}
@@ -338,6 +348,33 @@ func greenReaderTarget(s observe.Snapshot, view observe.BlueGreenObservation) Ro
 	target.Desired.ApplyMode = contract.ApplyModeSwitch
 	target.Desired.DrainMillis = drainMillis(s)
 	return target
+}
+
+// reconcileReader keeps the reader payload on its green coordinates
+// through the window. On a fresh pass it re-derives the green coordinate
+// set: if the published reader list does not match it — the jump never
+// landed (partial publish) — it re-issues the jump; otherwise it normalizes
+// the acked one-shot to a reload (codex P0-2, Finding 1 follow-up).
+func reconcileReader(s observe.Snapshot, view observe.BlueGreenObservation, fresh bool) RoleTarget {
+	if fresh && view.Exists {
+		green := greenReaderHosts(s, view)
+		if len(green) > 0 && !sameHosts(green, s.Published.Reader.Desired.BackendHosts) {
+			return greenReaderTarget(s, view)
+		}
+	}
+	return normalizeReader(s)
+}
+
+func sameHosts(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // normalizeReader keeps the published green reader list steady through the

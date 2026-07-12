@@ -884,3 +884,61 @@ func TestAcceptanceSwitchStaysOnWireUntilAcked(t *testing.T) {
 		t.Fatalf("normalization must not move the writer: %+v", writer)
 	}
 }
+
+// setReaderConfigMap forces the published reader payload — used to model a
+// partial publish where the writer landed but the reader ConfigMap did not.
+func (h *harness) setReaderConfigMap(hosts []string, mode string, generation int64) {
+	h.t.Helper()
+	desired := contract.Desired{
+		ContractVersion: contract.Version, DesiredGeneration: generation,
+		Role: contract.RoleReader, BackendHosts: hosts, BackendPort: 5432, ApplyMode: mode,
+	}
+	raw, err := contract.EncodeDesired(desired)
+	if err != nil {
+		h.t.Fatalf("encode: %v", err)
+	}
+	cm := &corev1.ConfigMap{}
+	if err := h.reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sample-reader"}, cm); err != nil {
+		h.t.Fatalf("get reader cm: %v", err)
+	}
+	cm.Data[contract.DesiredKey] = string(raw)
+	if err := h.reconciler.Update(context.Background(), cm); err != nil {
+		h.t.Fatalf("update reader cm: %v", err)
+	}
+}
+
+// Finding 1 follow-up, end to end: a partial publish where the writer
+// ConfigMap jumped to green but the reader ConfigMap did not must NOT
+// strand the readers on the old blue list — the next fresh pass re-issues
+// the green reader jump.
+func TestAcceptanceReaderPartialPublishReissued(t *testing.T) {
+	world := steadyWorld()
+	world.discovery.Readers = []string{"db-0"}
+	world.rds.BlueGreen = observe.BlueGreenObservation{
+		Exists: true, Status: "SWITCHOVER_IN_PROGRESS",
+		PairsByBlue: map[string]string{"db-1": "db-1-green", "db-0": "db-0-green"},
+		GreenWriter: "db-1-green",
+		GreenInstances: map[string]observe.RDSInstance{
+			"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN1"},
+			"db-0-green": {Endpoint: "db-0-green.example", Port: 5432, DBI: "db-GRN0"},
+		},
+	}
+	world.monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true} // skip hold
+	h := newHarness(t, world)
+	h.reconcile("bootstrap")
+	h.reconcile("jump")
+	reader, _ := h.publishedDesired("reader")
+	if reader.BackendHosts[0] != "db-0-green.example" {
+		t.Fatalf("the jump must move readers to green: %v", reader.BackendHosts)
+	}
+
+	// Model the partial publish: roll the reader ConfigMap back to old blue
+	// as if its publish never ran, while the writer stayed on green.
+	h.setReaderConfigMap([]string{"db-0.example"}, contract.ApplyModeReload, 1)
+
+	h.reconcile("heal")
+	reader, _ = h.publishedDesired("reader")
+	if reader.BackendHosts[0] != "db-0-green.example" || reader.ApplyMode != contract.ApplyModeSwitch {
+		t.Fatalf("a fresh pass must re-issue the green reader jump: %+v", reader)
+	}
+}
