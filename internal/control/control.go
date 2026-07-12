@@ -83,16 +83,19 @@ func Decide(s observe.Snapshot) Decision {
 	default:
 		d.Reader = readers.Target
 	}
-	d.Status = projectStatus(s, d, writer, readers, blueGreen)
 	// Kubernetes facts incomplete (a Pod/Deployment/ConfigMap read failed):
 	// publish nothing this pass (codex P2-2). Without the published payload
 	// the generation bookkeeping could regress, and without the Pod acks the
 	// one-shot ack-gating cannot be trusted — so the last-known-good stays
-	// on the wire while the topology observation is still projected to status.
+	// on the wire while the topology observation is still projected to
+	// status. This runs BEFORE projectStatus so the status desired hosts and
+	// generation reflect the suppressed (last-known-good) state, never a host
+	// that was decided but never published (codex re-review High 4).
 	if s.Published.Err != "" || s.Workloads.Err != "" {
 		d.Writer.Publish = false
 		d.Reader.Publish = false
 	}
+	d.Status = projectStatus(s, d, writer, readers, blueGreen)
 	// Pace is a control output too: the fastest scenario tick wins over
 	// the steady cadence.
 	d.RequeueAfter = fastestTick(d.RequeueAfter, writer.Tick, blueGreen.Tick)
@@ -190,8 +193,8 @@ func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers
 			Removed: readers.Removed,
 		},
 		Desired: v1alpha1.RolePairStatus{
-			Writer: v1alpha1.RoleDesiredStatus{Hosts: desiredHosts(d.Writer, s.Published.Writer)},
-			Reader: v1alpha1.RoleDesiredStatus{Hosts: desiredHosts(d.Reader, s.Published.Reader)},
+			Writer: v1alpha1.RoleDesiredStatus{Hosts: desiredHosts(d.Writer, s.Published.Writer, s.Resource.Status.Desired.Writer.Hosts)},
+			Reader: v1alpha1.RoleDesiredStatus{Hosts: desiredHosts(d.Reader, s.Published.Reader, s.Resource.Status.Desired.Reader.Hosts)},
 		},
 		Applied: v1alpha1.AppliedPairStatus{
 			Writer: appliedFor(s.Workloads.Writer, s.Published.Writer),
@@ -205,14 +208,16 @@ func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers
 // target when it publishes, otherwise the last-known-good published payload
 // so a no-publish pass (Conflict/Unknown) does not blank the status while
 // the ConfigMap keeps serving (codex P2-1).
-func desiredHosts(target RoleTarget, published observe.RolePublished) []string {
+func desiredHosts(target RoleTarget, published observe.RolePublished, priorStatus []string) []string {
 	if target.Publish {
 		return append([]string(nil), target.Desired.BackendHosts...)
 	}
 	if published.Exists {
 		return append([]string(nil), published.Desired.BackendHosts...)
 	}
-	return nil
+	// Published state unreadable (a kube read failure): keep the
+	// last-known-good already on status rather than blanking it.
+	return append([]string(nil), priorStatus...)
 }
 
 // failoverStatus projects the failover verdict; OldWriter/SwitchedAt

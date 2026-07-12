@@ -231,3 +231,52 @@ func TestPublishRecoversGenerationFromAnnotation(t *testing.T) {
 		t.Fatalf("generation must advance past the annotation (7 -> 8), got %d", report.Generation)
 	}
 }
+
+// High 5: an old ConfigMap at generation N with NO annotation gets the
+// annotation backfilled on an unchanged publish, so a later corrupt-payload
+// recovery advances to N+1 rather than resetting to 1.
+func TestPublishBackfillsGenerationAnnotation(t *testing.T) {
+	scheme := testScheme(t)
+	cr := sampleCR()
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(cr).Build()
+
+	// An annotation-less ConfigMap already at generation 5 with the payload
+	// we are about to publish (so this is an unchanged pass).
+	desired := readerDesired()
+	desired.ContractVersion = contract.Version
+	desired.DesiredGeneration = 5
+	raw, _ := contract.EncodeDesired(desired)
+	old := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: cr.Namespace, Name: RoleName(cr, contract.RoleReader)},
+		Data:       map[string]string{contract.DesiredKey: string(raw)},
+	}
+	if err := c.Create(context.Background(), old); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	// Unchanged publish: backfills the annotation, generation unchanged.
+	report, err := PublishDesired(context.Background(), c, cr, readerDesired())
+	if err != nil || report.Published {
+		t.Fatalf("unchanged publish: report=%+v err=%v", report, err)
+	}
+	stored := &corev1.ConfigMap{}
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: cr.Namespace, Name: RoleName(cr, contract.RoleReader)}, stored); err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if stored.Annotations[GenerationAnnotation] != "5" {
+		t.Fatalf("the annotation must be backfilled to 5: %q", stored.Annotations[GenerationAnnotation])
+	}
+
+	// Now the payload corrupts: recovery advances from the annotation (5 -> 6).
+	stored.Data[contract.DesiredKey] = "{ not json"
+	if err := c.Update(context.Background(), stored); err != nil {
+		t.Fatalf("corrupt: %v", err)
+	}
+	report, err = PublishDesired(context.Background(), c, cr, readerDesired())
+	if err != nil {
+		t.Fatalf("recovery publish: %v", err)
+	}
+	if report.Generation != 6 {
+		t.Fatalf("corrupt recovery must advance past the backfilled annotation (5 -> 6), got %d", report.Generation)
+	}
+}

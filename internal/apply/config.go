@@ -65,6 +65,16 @@ func PublishDesired(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncer
 				previousGeneration = previous.DesiredGeneration
 			}
 			if samePayload(previous, desired) {
+				// Backfill the generation annotation on an unchanged pass if it
+				// is missing or stale (an old ConfigMap predating the
+				// annotation): otherwise a later corrupt/parse failure would
+				// recover from annotation 0 and send the generation backward
+				// (codex re-review High 5).
+				if generationFromAnnotation(current) != previousGeneration {
+					if err := backfillGenerationAnnotation(ctx, c, current, previousGeneration); err != nil {
+						return PublishReport{}, err
+					}
+				}
 				return PublishReport{Generation: previousGeneration, Published: false}, nil
 			}
 		}
@@ -124,4 +134,17 @@ func generationFromAnnotation(cm *corev1.ConfigMap) int64 {
 		return 0
 	}
 	return generation
+}
+
+// backfillGenerationAnnotation writes the generation annotation onto an
+// existing ConfigMap without touching its payload.
+func backfillGenerationAnnotation(ctx context.Context, c client.Client, cm *corev1.ConfigMap, generation int64) error {
+	if cm.Annotations == nil {
+		cm.Annotations = map[string]string{}
+	}
+	cm.Annotations[GenerationAnnotation] = strconv.FormatInt(generation, 10)
+	if err := c.Update(ctx, cm); err != nil {
+		return fmt.Errorf("backfill generation annotation on %s: %w", cm.Name, err)
+	}
+	return nil
 }

@@ -960,7 +960,16 @@ func TestAcceptanceKubeReadFailureHoldsLastKnownGood(t *testing.T) {
 		t.Fatalf("a kube read failure must not abort the reconcile: %v", err)
 	}
 
-	// The published writer payload is untouched (last-known-good).
+	// The published writer payload is untouched (last-known-good), AND the
+	// status desired reflects the last-known-good — never a host that was
+	// decided this pass but suppressed from publishing (codex re-review High 4).
+	status := h.status()
+	if len(status.Desired.Writer.Hosts) == 0 || status.Desired.Writer.Hosts[0] != "db-1.example" {
+		t.Fatalf("status desired must stay last-known-good on a kube read failure: %+v", status.Desired.Writer)
+	}
+	if status.Desired.Writer.Generation != before.DesiredGeneration {
+		t.Fatalf("status generation must stay last-known-good: %d vs %d", status.Desired.Writer.Generation, before.DesiredGeneration)
+	}
 	h.reconciler.Observer.Client = h.reconciler.Client // restore for the read
 	after, _ := h.publishedDesired("writer")
 	if after.DesiredGeneration != before.DesiredGeneration {
