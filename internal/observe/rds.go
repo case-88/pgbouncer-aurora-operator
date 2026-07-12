@@ -207,8 +207,13 @@ func (d *RDSDiscovery) describe(ctx context.Context, cluster, region string) RDS
 	// so a describe error here is NOT a failed observation — but it also is
 	// NOT "no deployment": Checked stays false so control abstains from
 	// treating absence as a vanished switchover (codex P0-3).
-	deployment, found, bgErr := d.findBlueGreen(ctx, api, aws.ToString(blue.DBClusterArn))
+	clusterARN := aws.ToString(blue.DBClusterArn)
+	deployment, found, bgErr := d.findBlueGreen(ctx, api, clusterARN)
 	switch {
+	case clusterARN == "":
+		// Without the cluster ARN neither side was queried — inconclusive,
+		// never a conclusive absence (codex re-review Medium).
+		observation.BlueGreen = BlueGreenObservation{Err: "cluster ARN unavailable"}
 	case bgErr != nil:
 		observation.BlueGreen = BlueGreenObservation{Err: bgErr.Error()}
 	case found:

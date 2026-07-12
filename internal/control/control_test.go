@@ -1203,3 +1203,42 @@ func TestWriterRDSAloneDoesNotSwitchWithoutMonitor(t *testing.T) {
 		t.Fatalf("a monitor-confirmed writer switches: %+v", confirmed)
 	}
 }
+
+// High 6b: an unacked reader one-shot must not be overwritten by a NEW
+// switch generation when the coordinate is momentarily unknown.
+func TestBlueGreenReaderUnackedOneShotSurvivesCoordinateBlip(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		openWindow(s, "db-1-green.abc.example")
+		// A reader jump is on the wire (switch mode, gen 4) but not acked.
+		s.Published.Reader = observe.RolePublished{Exists: true, Desired: contract.Desired{
+			ContractVersion: 1, DesiredGeneration: 4, Role: contract.RoleReader,
+			BackendHosts: []string{"db-0-green.abc.example"}, BackendPort: 5432, ApplyMode: contract.ApplyModeSwitch,
+		}}
+		s.Workloads.Reader = observe.RoleWorkload{Pods: []observe.PodFact{{Name: "r0", HasAck: true, Ack: contract.Ack{AppliedGeneration: 3}}}}
+		// Coordinate momentarily unknown: RDS Skipped, no durable green.
+		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if verdict.Reader.Desired.ApplyMode != contract.ApplyModeSwitch || verdict.Reader.Desired.DesiredGeneration != 4 {
+		t.Fatalf("an unacked one-shot must survive a coordinate blip, not be re-issued: %+v", verdict.Reader.Desired)
+	}
+}
+
+// High 6a: with no green reader, a partial publish (readers still on old
+// blue) re-issues the green WRITER fallback rather than normalizing blue.
+func TestBlueGreenZeroGreenReaderPartialPublishReissuesFallback(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		openWindow(s, "db-1-green.abc.example")
+		// Readers still on old blue (partial publish); only the green writer
+		// exists (no green reader).
+		s.Published.Reader = observe.RolePublished{Exists: true, Desired: contract.Desired{
+			ContractVersion: 1, DesiredGeneration: 1, Role: contract.RoleReader,
+			BackendHosts: []string{"db-0.abc.example"}, BackendPort: 5432, ApplyMode: contract.ApplyModeReload,
+		}}
+		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS") // only db-1-green (writer)
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if verdict.Reader.Desired.BackendHosts[0] != "db-1-green.abc.example" || verdict.Reader.Desired.ApplyMode != contract.ApplyModeSwitch {
+		t.Fatalf("a zero-green-reader partial publish must re-issue the writer fallback jump: %+v", verdict.Reader.Desired)
+	}
+}

@@ -403,19 +403,33 @@ func greenReaderTarget(s observe.Snapshot, view observe.BlueGreenObservation) Ro
 // nothing (codex Finding 1·2 follow-up, 잔여 1). Once landed, it normalizes
 // the acked one-shot to a reload.
 func reconcileReader(s observe.Snapshot, view observe.BlueGreenObservation) RoleTarget {
-	if len(greenReaderHosts(s, view)) > 0 && !readerOnGreen(s, view) {
-		return greenReaderTarget(s, view)
+	// 1. An unacked one-shot on the wire stays put, above everything else:
+	//    a coordinate blip must never overwrite an in-flight pause-kill with
+	//    a NEW switch generation before the agent acked the old one (codex
+	//    re-review High 6b).
+	if oneShotPending(s.Published.Reader, s.Workloads.Reader) {
+		return keepPublished(s.Published.Reader)
 	}
+	// 2. Partial publish: the readers are not on green at all (still old
+	//    blue) — re-issue the jump. greenReaderTarget carries the
+	//    zero-green-reader writer fallback, so that case re-issues too
+	//    instead of normalizing an old blue payload (High 6a).
+	want := greenReaderTarget(s, view)
+	if want.Publish && !readerOnGreen(s, view) {
+		return want
+	}
+	// 3. Landed: normalize the acked one-shot to a reload.
 	return normalizeReader(s)
 }
 
 // readerOnGreen reports every published reader host is one of the green
-// reader coordinates, in ANY representation (endpoint name or verified IP).
+// coordinates, in ANY representation (endpoint name or verified IP). The
+// green WRITER coordinate counts too, for the zero-green-reader fallback.
 // The jump has landed; a differing string is a wobble, not a miss.
 func readerOnGreen(s observe.Snapshot, view observe.BlueGreenObservation) bool {
 	accept := map[string]bool{}
 	for name, instance := range view.GreenInstances {
-		if name == view.GreenWriter || instance.Endpoint == "" {
+		if instance.Endpoint == "" {
 			continue
 		}
 		accept[instance.Endpoint] = true

@@ -478,3 +478,20 @@ func TestMonitorEndpointsSupplementsRDS(t *testing.T) {
 		t.Fatalf("an RDS-only instance must be supplemented for probing: %v", endpoints)
 	}
 }
+
+// Medium: a cluster with no ARN cannot conclude the blue/green lookup —
+// the view is inconclusive, never a conclusive absence.
+func TestRDSObserveEmptyClusterARNIsInconclusive(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	api := &fakeRDSAPI{clusters: map[string]rdstypes.DBCluster{"pg-poc": {
+		// no DBClusterArn set.
+		DBClusterMembers: []rdstypes.DBClusterMember{{DBInstanceIdentifier: aws.String("db-1"), IsClusterWriter: aws.Bool(true)}},
+	}}}
+	got := rdsTestDiscovery(api, func() time.Time { return now }).Observe(context.Background(), rdsTestResource(time.Second))
+	if got.Outcome != RDSOutcomeSuccess {
+		t.Fatalf("core topology must still succeed: %+v", got)
+	}
+	if got.BlueGreen.Checked {
+		t.Fatalf("an empty cluster ARN must leave the blue/green view inconclusive: %+v", got.BlueGreen)
+	}
+}
