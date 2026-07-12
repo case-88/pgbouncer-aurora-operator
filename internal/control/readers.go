@@ -51,9 +51,14 @@ type ReaderVerdict struct {
 // exist to debounce changes, not to delay the first list).
 func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarget) ReaderVerdict {
 	verdict := ReaderVerdict{Phase: "Stable"}
+
+	// Gate: only Confirmed/Probable evidence may move desired state.
+	// On Conflict/Unknown the pass returns no target (apply publishes
+	// nothing, the last known good stays on the wire) AND the counters
+	// come back untouched — a pass that cannot tell what the topology is
+	// has no business claiming a reader went missing. Counting here would
+	// let one flaky discovery outage walk readers toward removal.
 	if !proceedable(evidence) {
-		// Keep the last known good; the counters do not advance on
-		// untrusted passes (a conflict is not a missing reader).
 		verdict.Streaks = s.Resource.Status.Topology.Streaks
 		return verdict
 	}
@@ -62,15 +67,26 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	for _, name := range evidence.Readers {
 		evidenceSet[name] = true
 	}
+	// prior is last pass's counters, read back from status — the one
+	// durable exception (plan 4.4): a counter is a fact about how many
+	// consecutive passes agreed, so a restart must not reset it.
 	prior := s.Resource.Status.Topology.Streaks
 
-	// Bootstrap: nothing published yet — take the evidence list as-is.
+	// Bootstrap: nothing published yet, so there is no membership to
+	// debounce against. The evidence list goes out as-is — thresholds
+	// exist to slow membership CHANGES down, not to delay the first
+	// list of a fresh CR by N passes.
 	if !s.Published.Reader.Exists {
 		verdict.Target = readerTargetFromHosts(s, evidenceHosts(s, evidence.Readers), writer)
 		verdict.Phase = "Publishing"
 		return verdict
 	}
 
+	// The membership baseline is the PUBLISHED payload, not status and
+	// not memory: it is what PgBouncer actually routes to right now, it
+	// survives restarts, and diffing against it makes this whole pass
+	// idempotent (same facts -> same diff -> same list -> no republish).
+	// Names are recovered from the endpoints' first DNS label.
 	current := map[string]string{} // name -> published endpoint
 	for _, host := range s.Published.Reader.Desired.BackendHosts {
 		current[instanceNameOf(host)] = host
@@ -79,12 +95,21 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	addThreshold := thresholdOr(s.Resource.Spec.TopologyPolicy.ReaderAddThreshold, defaultReaderAddThreshold)
 	removeThreshold := thresholdOr(s.Resource.Spec.TopologyPolicy.ReaderRemoveThreshold, defaultReaderRemoveThreshold)
 
+	// The next counters are rebuilt from scratch every pass: a name only
+	// carries a count while its condition is CURRENTLY true, so anything
+	// that recovered (reappeared, became reachable) resets to zero by
+	// simply not being counted again. No explicit reset code needed.
 	joining := map[string]int32{}
 	missing := map[string]int32{}
 
-	// Candidates: evidence readers not in the current list, confirmed by
-	// the monitor (reachable and read-only — a writable "reader" is the
-	// failover scenario's business, never a silent reader add).
+	// Joining side. A candidate must clear two bars before it even
+	// counts: (1) evidence lists it as a reader, and (2) the monitor saw
+	// it reachable AND read-only this pass. The second bar is why a
+	// candidate cannot ride in on topology alone — PgBouncer would start
+	// opening connections to it the moment it lands in the list, so an
+	// unverified host in the list is an outage we created ourselves.
+	// A writable "reader" is deliberately excluded too: that is a writer
+	// identity question and belongs to the failover scenario.
 	for _, name := range evidence.Readers {
 		if _, listed := current[name]; listed {
 			continue
@@ -95,7 +120,12 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 		joining[name] = prior.ReaderJoining[name] + 1
 	}
 
-	// Missing: listed readers gone from evidence or directly unreachable.
+	// Missing side. Two different signals feed one counter (plan 7.4):
+	// gone from the topology view, OR still listed by topology but
+	// failing its direct check. The second matters most: PgBouncer never
+	// skips an unreachable host in a comma list, so every pass a dead
+	// host stays listed is real client pain. That is why removal runs on
+	// a short threshold and never waits for any retention.
 	for name := range current {
 		gone := !evidenceSet[name]
 		unreachable := false
@@ -107,14 +137,23 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 		}
 	}
 
+	// Build the next membership. Removal first, then joins, so a pass
+	// that both removes the last old reader and admits a new one lands
+	// as a single publish of the final list — never an intermediate
+	// empty list.
 	var added, removed []string
 	next := map[string]string{}
 	for name, host := range current {
 		if missing[name] >= removeThreshold {
 			removed = append(removed, name)
+			// The counter's job is done; dropping it keeps a removed
+			// name from being "pre-counted" if it ever comes back.
 			delete(missing, name)
 			continue
 		}
+		// Kept members keep their PUBLISHED endpoint string verbatim:
+		// re-resolving names on every pass could flap the payload on a
+		// transient endpoint-map hiccup and republish for nothing.
 		next[name] = host
 	}
 	for name, count := range joining {
@@ -124,9 +163,13 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 				added = append(added, name)
 				delete(joining, name)
 			}
+			// No endpoint resolvable yet: the streak stays, the join
+			// simply waits for a pass that can name the host.
 		}
 	}
 
+	// Deterministic order (sorted by instance name) so the same set can
+	// never appear as a "changed" payload and trigger a republish.
 	hosts := make([]string, 0, len(next))
 	names := make([]string, 0, len(next))
 	for name := range next {
@@ -140,6 +183,10 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	sort.Strings(removed)
 
 	verdict.Target = readerTargetFromHosts(s, hosts, writer)
+	// The advanced counters ride back on the verdict; Decide projects
+	// them into status where the next pass (or the next process) reads
+	// them as prior. WriterChange passes through untouched — it belongs
+	// to the failover scenario.
 	verdict.Streaks = v1alpha1.StreaksStatus{
 		WriterChange:  prior.WriterChange,
 		ReaderJoining: emptyAsNil(joining),
@@ -147,6 +194,8 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	}
 	verdict.Added = added
 	verdict.Removed = removed
+	// The phase is display only (plan 1.5): recomputed here every pass,
+	// never read back as an input.
 	switch {
 	case len(removed) > 0:
 		verdict.Phase = "Removed"
