@@ -307,14 +307,24 @@ type ExternalDNSSpec struct {
 	TTL       *int64   `json:"ttl,omitempty"`
 }
 
-// TopologyPolicySpec holds the normal reader-removal debounce. Both fields
-// must be satisfied before a missing reader leaves the host list. RDS
-// deleting is a separate immediate-removal path. The writer-change debounce
-// is an internal constant (one confirmed pass), reader add joins immediately
-// on a monitor-healthy confirmation, and the reader-to-writer fallback is
-// always on — none of those are tunable.
+// TopologyPolicySpec holds the reader health and disappearance thresholds.
+// Failure and recovery count direct monitor observations; the missing gates
+// apply only when discovery no longer lists a current reader. RDS deleting is
+// a separate immediate-removal path. Writer change and reader fallback remain
+// internal behavior rather than user-tunable policy.
 type TopologyPolicySpec struct {
-	RemoveAfterMissingCount   int32 `json:"removeAfterMissingCount,omitempty"`
+	// FailureThreshold is the number of consecutive failed direct checks before
+	// a host becomes Unhealthy. Zero keeps the operator default of three.
+	// +kubebuilder:validation:Minimum=1
+	FailureThreshold int32 `json:"failureThreshold,omitempty"`
+	// RecoveryThreshold is the number of consecutive successful direct checks
+	// before an Unknown or Unhealthy host becomes Healthy. Zero keeps the
+	// operator default of two.
+	// +kubebuilder:validation:Minimum=1
+	RecoveryThreshold int32 `json:"recoveryThreshold,omitempty"`
+	// RemoveAfterMissingCount is the discovery-only disappearance gate.
+	RemoveAfterMissingCount int32 `json:"removeAfterMissingCount,omitempty"`
+	// RemoveAfterMissingSeconds is the discovery-only disappearance gate.
 	RemoveAfterMissingSeconds int32 `json:"removeAfterMissingSeconds,omitempty"`
 }
 
@@ -341,22 +351,48 @@ type PgBouncerAuroraStatus struct {
 
 // TopologyStatus is the arbitrated topology view.
 type TopologyStatus struct {
-	Confidence string        `json:"confidence,omitempty"`
-	Writer     string        `json:"writer,omitempty"`
-	Readers    []string      `json:"readers,omitempty"`
-	Conflicts  []string      `json:"conflicts,omitempty"`
-	Streaks    StreaksStatus `json:"streaks,omitempty"`
+	Confidence string   `json:"confidence,omitempty"`
+	Writer     string   `json:"writer,omitempty"`
+	Readers    []string `json:"readers,omitempty"`
+	Conflicts  []string `json:"conflicts,omitempty"`
+	// Health contains the durable direct-monitor state for each observed
+	// instance. Its counters are the explicit decision-input exception to the
+	// status projection rule, so a restart does not reset a threshold.
+	Health  map[string]InstanceHealthStatus `json:"health,omitempty"`
+	Streaks StreaksStatus                   `json:"streaks,omitempty"`
+}
+
+// HealthPhase is the direct-monitor health vocabulary. It is projected for
+// observability; failure/recovery counters and last observation are the
+// durable facts control uses to re-derive the phase.
+// +kubebuilder:validation:Enum=Unknown;Healthy;Unhealthy
+type HealthPhase string
+
+const (
+	HealthUnknown   HealthPhase = "Unknown"
+	HealthHealthy   HealthPhase = "Healthy"
+	HealthUnhealthy HealthPhase = "Unhealthy"
+)
+
+// InstanceHealthStatus is one host's bounded, durable monitor state. The
+// timestamp records the latest persisted direct observation; fast probes only
+// refresh it when the state changes or the normal monitor interval elapsed,
+// so a 100ms transition window cannot create status-write churn.
+type InstanceHealthStatus struct {
+	Phase          HealthPhase  `json:"phase,omitempty"`
+	FailureStreak  int32        `json:"failureStreak,omitempty"`
+	RecoveryStreak int32        `json:"recoveryStreak,omitempty"`
+	LastObservedAt *metav1.Time `json:"lastObservedAt,omitempty"`
 }
 
 // StreaksStatus holds the threshold counters. They persist here so a
 // restart does not reset debounce progress — the one explicit exception
 // to "phase is never a decision input" (a counter is a durable fact).
-// (Reader ADD and writer change have no counters: a monitor-confirmed
-// reader joins immediately and a corroborated writer change switches on
-// its first pass.)
+// (Reader disappearance uses a separate counter. Reader admission uses the
+// health state above; writer change switches on its first corroborated pass.)
 type StreaksStatus struct {
-	// ReaderMissing counts consecutive passes a current reader was gone
-	// or unreachable.
+	// ReaderMissing counts consecutive discovery passes a current reader was
+	// absent. Direct monitor failures use TopologyStatus.Health instead.
 	ReaderMissing map[string]int32 `json:"readerMissing,omitempty"`
 	// ReaderMissingSince records the first missing observation for each
 	// reader. Together with ReaderMissing it makes the normal removal gate

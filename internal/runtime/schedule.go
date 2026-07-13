@@ -26,11 +26,10 @@ import (
 // Scheduler owns the operator's two clock-driven loops:
 //
 //   - the observation tick: a fixed --base-interval ticker that enqueues
-//     a reconcile for every owned CR whose steady due (--discovery-
-//     interval) has elapsed. Unlike RequeueAfter it never drifts with a
-//     slow pass and never stops under error backoff — the tick fires on
-//     schedule no matter what the last pass did. RequeueAfter stays as
-//     the fast-window assist (100ms scenario ticks, T2 deadlines).
+//     a reconcile for every owned CR whose discovery or monitor due elapsed.
+//     Unlike RequeueAfter it never drifts with a slow pass and never stops
+//     under error backoff — the tick fires on schedule no matter what the
+//     last pass did. RequeueAfter stays the generic fast-window assist.
 //   - the central RDS worker: on the same fixed tick it offers every
 //     owned CR one ticketed RDS observation (the tickets keep the real
 //     cadence at --rds-api-interval / urgent) and folds a live Success
@@ -46,9 +45,11 @@ type Scheduler struct {
 	ManagerSelf observe.ManagerSelfReader
 	Now         func() time.Time
 	// BaseInterval is the fixed tick (--base-interval, default 1s);
-	// DiscoveryInterval the per-CR steady due (--discovery-interval).
+	// DiscoveryInterval and MonitorInterval are independent per-CR due
+	// cadences for SQL discovery and direct health probes.
 	BaseInterval      time.Duration
 	DiscoveryInterval time.Duration
+	MonitorInterval   time.Duration
 	// WatchNames mirrors the reconciler scope (--watch-names): the tick
 	// never enqueues, and the worker never spends an RDS call on, a CR
 	// outside the set.
@@ -56,8 +57,11 @@ type Scheduler struct {
 
 	events chan event.GenericEvent
 
-	mu          sync.Mutex
-	lastEnqueue map[types.NamespacedName]time.Time
+	mu                  sync.Mutex
+	lastEnqueue         map[types.NamespacedName]time.Time
+	lastDiscovery       map[types.NamespacedName]time.Time
+	lastMonitor         map[types.NamespacedName]time.Time
+	observationTriggers map[types.NamespacedName]observe.ObservationTrigger
 	// lifecycle is process-local by design. Initializing waits for the current
 	// leader manager Pod to be Ready on the newest Deployment revision before
 	// authorizing eligible CRs exactly once; Running never turns a Kubernetes
@@ -312,6 +316,42 @@ func (s *Scheduler) TakeUpgradeTrigger(key types.NamespacedName) observe.Upgrade
 	return trigger
 }
 
+// TakeObservationTrigger transfers the one-shot discovery/monitor cadence
+// facts to observe. Consuming them before observe is safe: a failed pass
+// cannot turn a later watch into an unbounded probe loop, and the next due
+// tick will offer them again.
+func (s *Scheduler) TakeObservationTrigger(key types.NamespacedName) observe.ObservationTrigger {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	trigger := s.observationTriggers[key]
+	delete(s.observationTriggers, key)
+	return trigger
+}
+
+// ArmMonitor records control's generic request for a direct monitor on the
+// next RequeueAfter pass. Runtime never names a scenario here; control has
+// already collapsed all scenario pace requests into one data-only request.
+func (s *Scheduler) ArmMonitor(key types.NamespacedName, targets map[string]string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.observationTriggers == nil {
+		s.observationTriggers = map[types.NamespacedName]observe.ObservationTrigger{}
+	}
+	trigger := s.observationTriggers[key]
+	trigger.MonitorDue = true
+	if len(targets) > 0 {
+		if trigger.MonitorTargets == nil {
+			trigger.MonitorTargets = make(map[string]string, len(targets))
+		}
+		for name, endpoint := range targets {
+			if name != "" && endpoint != "" {
+				trigger.MonitorTargets[name] = endpoint
+			}
+		}
+	}
+	s.observationTriggers[key] = trigger
+}
+
 func (s *Scheduler) putUpgradeTriggerLocked(key types.NamespacedName, trigger observe.UpgradeTrigger) {
 	if _, exists := s.upgradeTriggers[key]; !exists {
 		s.upgradeTriggers[key] = trigger
@@ -338,12 +378,19 @@ func (s *Scheduler) list(ctx context.Context) ([]v1alpha1.PgBouncerAurora, error
 	return scoped, nil
 }
 
-// enqueueDue offers a reconcile to every CR whose steady due elapsed.
-// The workqueue dedups against watch-driven and RequeueAfter enqueues.
+// enqueueDue offers a reconcile when either independent steady cadence is
+// due. The trigger preserves which lane is due: a monitor fast pass does not
+// spend a second SQL discovery, and a discovery-only pass does not spend a
+// direct host probe. The workqueue dedups against watch-driven and
+// RequeueAfter enqueues.
 func (s *Scheduler) enqueueDue(crs []v1alpha1.PgBouncerAurora, now time.Time) {
-	due := s.DiscoveryInterval
-	if due <= 0 {
-		due = 3 * time.Second
+	discoveryDue := s.DiscoveryInterval
+	if discoveryDue <= 0 {
+		discoveryDue = 3 * time.Second
+	}
+	monitorDue := s.MonitorInterval
+	if monitorDue <= 0 {
+		monitorDue = 10 * time.Second
 	}
 	events := s.channel()
 	s.mu.Lock()
@@ -351,19 +398,65 @@ func (s *Scheduler) enqueueDue(crs []v1alpha1.PgBouncerAurora, now time.Time) {
 	if s.lastEnqueue == nil {
 		s.lastEnqueue = map[types.NamespacedName]time.Time{}
 	}
+	if s.lastDiscovery == nil {
+		s.lastDiscovery = map[types.NamespacedName]time.Time{}
+	}
+	if s.lastMonitor == nil {
+		s.lastMonitor = map[types.NamespacedName]time.Time{}
+	}
+	if s.observationTriggers == nil {
+		s.observationTriggers = map[types.NamespacedName]observe.ObservationTrigger{}
+	}
 	for i := range crs {
 		cr := &crs[i]
 		key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
-		if last, ok := s.lastEnqueue[key]; ok && now.Sub(last) < due {
+		discoveryReady := dueAt(s.lastDiscovery[key], now, discoveryDue)
+		monitorReady := dueAt(s.lastMonitor[key], now, monitorDue) || monitorNeedsObservation(cr)
+		if !discoveryReady && !monitorReady {
 			continue
 		}
 		select {
 		case events <- event.GenericEvent{Object: cr}:
 			s.lastEnqueue[key] = now
+			trigger := s.observationTriggers[key]
+			if discoveryReady {
+				s.lastDiscovery[key] = now
+				trigger.DiscoveryDue = true
+			}
+			if monitorReady {
+				trigger.MonitorDue = true
+				s.lastMonitor[key] = now
+			}
+			s.observationTriggers[key] = trigger
 		default:
 			// Full buffer: skip — the next tick re-offers.
 		}
 	}
+}
+
+func dueAt(last, now time.Time, interval time.Duration) bool {
+	return last.IsZero() || now.Sub(last) >= interval
+}
+
+// monitorNeedsObservation makes a newly discovered durable member probe on
+// the next base tick instead of waiting for the full normal monitor interval.
+// It reads only observation cache completeness, never a scenario phase or
+// routing decision.
+func monitorNeedsObservation(cr *v1alpha1.PgBouncerAurora) bool {
+	names := append([]string(nil), cr.Status.Topology.Readers...)
+	if cr.Status.Topology.Writer != "" {
+		names = append(names, cr.Status.Topology.Writer)
+	}
+	if len(names) == 0 {
+		return false
+	}
+	for _, name := range names {
+		health, ok := cr.Status.Topology.Health[name]
+		if !ok || health.LastObservedAt == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // refreshRDS offers each CR one ticketed RDS observation and folds a live

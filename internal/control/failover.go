@@ -59,6 +59,11 @@ type WriterVerdict struct {
 	WindowOpen bool
 	// Tick is the pace this scenario asks for (zero = no opinion).
 	Tick time.Duration
+	// MonitorTargets are transient direct-probe coordinates for an
+	// uncorroborated writer candidate. They are not a topology cache and do
+	// not survive restart; the next steady discovery/RDS pass remains the
+	// correctness path if the fast observation is missed.
+	MonitorTargets map[string]string
 }
 
 // DecideWriter evaluates the writer scenario for one pass.
@@ -75,6 +80,10 @@ type WriterVerdict struct {
 //   - conflict/unknown evidence: nothing moves — an unreadable pass is
 //     not a writer change.
 func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGreenVerdict) WriterVerdict {
+	return decideWriter(s, evidence, blueGreen, DecideHealth(s))
+}
+
+func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGreenVerdict, health HealthVerdict) WriterVerdict {
 	verdict := WriterVerdict{Phase: FailoverStable}
 
 	// Re-derive the window from its durable record. An expired window is
@@ -144,7 +153,7 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 		// reload, never replays a pause-kill sequence.
 		verdict.Target = reloadWriterTarget(s, currentHost)
 		if verdict.WindowOpen {
-			return settleWindow(s, verdict)
+			return settleWindow(s, verdict, health)
 		}
 		verdict.Phase = writerConvergencePhase(s)
 		return verdict
@@ -168,6 +177,12 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	// confirmation (e.g. SQL discovery failed) holds the last-known-good
 	// rather than switching the backend to an unverified host.
 	if !writerCorroborated(s, newName) {
+		// RDS may name the new writer before SQL discovery can connect through
+		// the changing cluster endpoint. Ask the next fast monitor pass to
+		// probe that exact observed coordinate; only a writable result or a
+		// later SQL result can corroborate the switch.
+		verdict.Tick = tickWindow
+		verdict.MonitorTargets = map[string]string{newName: newHost}
 		if verdict.WindowOpen {
 			verdict.Phase = FailoverHeld
 		} else {
@@ -205,8 +220,8 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 //	Settled  — the swapped payload is published and every reader pod
 //	           acked it: the window record clears and the pass after
 //	           re-derives plain Stable.
-func settleWindow(s observe.Snapshot, verdict WriterVerdict) WriterVerdict {
-	if !readerConfirmed(s, verdict.OldWriter) {
+func settleWindow(s observe.Snapshot, verdict WriterVerdict, health HealthVerdict) WriterVerdict {
+	if !readerConfirmed(s, verdict.OldWriter, health) {
 		verdict.Phase = FailoverWaiting
 		return verdict
 	}

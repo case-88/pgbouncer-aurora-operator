@@ -51,7 +51,11 @@ spec:
             - --base-interval=1s
             - --discovery-interval=3s
             - --discovery-timeout=3s
+            - --monitor-interval=10s
             - --monitor-timeout=3s
+            # Bounds one CR's direct-monitor fan-out. Total concurrent direct
+            # checks are this value times the active reconcile worker count.
+            - --monitor-workers-per-cr=10
             # Operator-wide, synchronous RDS API rate and cache cadences.
             - --rds-api-per-second=10
             # Empty uses the AWS SDK default region chain. Set this only

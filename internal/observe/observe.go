@@ -82,6 +82,23 @@ type UpgradeTriggerSource interface {
 	TakeUpgradeTrigger(types.NamespacedName) UpgradeTrigger
 }
 
+// ObservationTrigger is the scheduler-owned permission to spend one direct
+// monitor pass. MonitorTargets are transient observed coordinates forwarded
+// by a pure control request for corroboration; no topology phase or scenario
+// name crosses the runtime/observe boundary.
+type ObservationTrigger struct {
+	DiscoveryDue   bool
+	MonitorDue     bool
+	MonitorTargets map[string]string
+}
+
+// ObservationTriggerSource transfers the scheduler's one-shot monitor due
+// fact to the snapshot assembled for a reconcile. A nil source keeps direct
+// observer tests self-contained by monitoring every call.
+type ObservationTriggerSource interface {
+	TakeObservationTrigger(types.NamespacedName) ObservationTrigger
+}
+
 // ManagerSelfReader observes the leader manager Pod's own runtime identity.
 // It is separate from per-CR workload observation because it belongs to the
 // operator process, not the managed data plane.
@@ -102,12 +119,19 @@ type Observer struct {
 	// authorizations. It is absent in unit tests and ordinary reconciles,
 	// which then carry no trigger.
 	UpgradeTriggers UpgradeTriggerSource
+	// ObservationTriggers supplies the normal or control-requested monitor
+	// cadence. It is absent in direct unit tests, where each Observe call is a
+	// deliberate monitor pass.
+	ObservationTriggers ObservationTriggerSource
 	// ManagerSelf supplies the actual leader Pod image and revision facts.
 	// Observe calls it only when a campaign may start/continue or a missing
 	// role needs the default agent image, never on ordinary steady passes.
 	ManagerSelf ManagerSelfReader
 	// DiscoveryInterval is stamped onto every Snapshot (see the field there).
 	DiscoveryInterval time.Duration
+	// MonitorInterval is the normal direct-probe cadence. Control uses it to
+	// decide whether a durable health fact is still Fresh on a watch-only pass.
+	MonitorInterval time.Duration
 	// RDSRefreshInterval / RDSBlueGreenInterval are the status.rds cache
 	// freshness windows (same flags as the RDS worker's cadence): cache
 	// data older than its window is not trusted as a current fact — the
@@ -119,7 +143,13 @@ type Observer struct {
 // Observe collects every fact for one pass. Reads only; failures land in
 // the snapshot as facts, never abort the pass.
 func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Snapshot, error) {
-	s := Snapshot{Now: o.Now(), Resource: cr, DiscoveryInterval: o.DiscoveryInterval}
+	s := Snapshot{
+		Now:               o.Now(),
+		Resource:          cr,
+		DiscoveryInterval: o.DiscoveryInterval,
+		MonitorInterval:   o.MonitorInterval,
+	}
+	trigger := o.observationTrigger(cr)
 	if o.UpgradeTriggers != nil {
 		s.UpgradeTrigger = o.UpgradeTriggers.TakeUpgradeTrigger(types.NamespacedName{
 			Namespace: cr.Namespace,
@@ -129,22 +159,25 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 			s.Manager = s.UpgradeTrigger.Manager
 		}
 	}
-	// The RDS control plane is independent of the SQL->monitor chain, so
-	// it observes concurrently: a granted (bounded, seconds-long) describe
-	// batch overlaps the SQL dial instead of extending the pass by its
-	// full duration.
+	// SQL discovery, direct monitoring, and the RDS control-plane view are
+	// independent read lanes. Monitor consumes the durable member cache from
+	// status, never this pass's discovery result, so a slow cluster endpoint
+	// cannot delay direct checks of every known instance.
+	discoveryDone := make(chan DiscoveryObservation, 1)
+	if o.SQL != nil && trigger.DiscoveryDue {
+		go func() { discoveryDone <- o.SQL.Discover(ctx, cr) }()
+	}
+	monitorDone := make(chan MonitorObservation, 1)
+	if o.Hosts != nil && trigger.MonitorDue {
+		go func() { monitorDone <- o.monitor(ctx, cr, trigger.MonitorTargets) }()
+	}
 	rdsDone := make(chan RDSObservation, 1)
 	if o.RDS != nil {
 		go func() { rdsDone <- o.RDS.Observe(ctx, cr) }()
 	}
-	if o.SQL != nil {
-		s.Discovery = o.SQL.Discover(ctx, cr)
+	if o.SQL != nil && trigger.DiscoveryDue {
+		s.Discovery = <-discoveryDone
 	}
-	// RDS is awaited BEFORE the monitor so its instance endpoints can
-	// supplement the probe set: when SQL discovery failed, the RDS-reported
-	// writer and readers would otherwise never be directly checked, and
-	// control would publish them unconfirmed. The RDS call
-	// still overlapped the SQL dial, so the pass pays max, not sum.
 	// A pass whose live call did not run (Busy/Skipped — the ticket
 	// cadence, kept warm by the central worker) reads the durable
 	// status.rds cache instead, Fresh-gated by refreshedAt;
@@ -153,15 +186,11 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	if o.RDS != nil {
 		s.RDS = o.mergeRDSCache(cr, <-rdsDone, s.Now)
 	}
-	if o.Hosts != nil {
-		endpoints, port := monitorEndpoints(&s)
-		s.Monitor = o.Hosts.Check(ctx, cr, endpoints, port)
-	}
-	// Green probing is gated by a fact (green coordinates are known — from
-	// this pass's fresh RDS view or the durable record in status), never by
-	// a phase. The two-step keeps the IP honest: the name dial discovers
-	// the IP, a direct IP dial verifies it.
-	if o.Hosts != nil {
+	if o.Hosts != nil && trigger.MonitorDue {
+		s.Monitor = <-monitorDone
+		// Green coordinates can be learned from this pass's RDS observation.
+		// The regular member monitor already ran independently; only this
+		// blue/green-specific probe waits for the merged coordinate fact.
 		o.probeGreen(ctx, cr, &s)
 	}
 	if o.Client != nil {
@@ -188,6 +217,16 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 		s.Manager = o.ManagerSelf.ObserveSelf(ctx)
 	}
 	return s, nil
+}
+
+func (o Observer) observationTrigger(cr *v1alpha1.PgBouncerAurora) ObservationTrigger {
+	if o.ObservationTriggers == nil {
+		return ObservationTrigger{DiscoveryDue: true, MonitorDue: true}
+	}
+	return o.ObservationTriggers.TakeObservationTrigger(types.NamespacedName{
+		Namespace: cr.Namespace,
+		Name:      cr.Name,
+	})
 }
 
 // observeReaderAdmissionRDS asks for one urgent control-plane view only after
@@ -395,30 +434,65 @@ func instancesFromCache(cached map[string]v1alpha1.RDSInstanceStatus) map[string
 	return out
 }
 
-// monitorEndpoints is the set of instances to probe directly: SQL
-// discovery's endpoints, supplemented with any RDS instance endpoints SQL
-// did not report, so an SQL failure does not leave the RDS-reported
-// topology unchecked.
-func monitorEndpoints(s *Snapshot) (map[string]string, int32) {
+// monitorEndpoints is the durable member cache to probe directly. Discovery
+// projects status.topology; this function deliberately does not read the
+// current discovery result, so the monitor lane can run independently. RDS
+// may replace a cache member's DNS endpoint, but never introduces an
+// RDS-only member into the monitor set.
+func monitorEndpoints(cr *v1alpha1.PgBouncerAurora) (map[string]string, int32) {
+	return monitorEndpointsWithTargets(cr, nil)
+}
+
+// monitorEndpointsWithTargets overlays one control-requested direct probe
+// coordinate on the durable cache. The extra target is deliberately
+// process-local: it accelerates verification but never promotes a member.
+func monitorEndpointsWithTargets(cr *v1alpha1.PgBouncerAurora, targets map[string]string) (map[string]string, int32) {
 	endpoints := map[string]string{}
-	for name, endpoint := range s.Discovery.Endpoints {
-		endpoints[name] = endpoint
+	port := cr.Spec.Discovery.Port
+	if port <= 0 {
+		port = 5432
 	}
-	port := s.Discovery.Port
-	if s.RDS.Outcome == RDSOutcomeSuccess {
-		for name, instance := range s.RDS.Instances {
-			if instance.Endpoint == "" {
-				continue
-			}
-			if _, ok := endpoints[name]; !ok {
-				endpoints[name] = instance.Endpoint
-				if port == 0 && instance.Port > 0 {
-					port = instance.Port
-				}
-			}
+	addComposed := func(name string) {
+		if name == "" {
+			return
+		}
+		endpoints[name] = instanceEndpoint(name, cr.Spec.Discovery.EndpointDomain)
+	}
+	addComposed(cr.Status.Topology.Writer)
+	for _, name := range cr.Status.Topology.Readers {
+		addComposed(name)
+	}
+	// A failover window retains its former writer as an explicit monitor
+	// target until the window settles. It was a discovered member before the
+	// role change, even if the current SQL result no longer lists it.
+	addComposed(cr.Status.Failover.OldWriter)
+	addComposed(cr.Status.Failover.NewWriter)
+	// RDS is a durable coordinate cache. It wins only for a known monitor
+	// target when AWS supplied a concrete endpoint for that same member.
+	for name, instance := range cr.Status.RDS.Instances {
+		if _, known := endpoints[name]; !known || instance.Endpoint == "" {
+			continue
+		}
+		endpoints[name] = instance.Endpoint
+		if instance.Port > 0 {
+			port = instance.Port
+		}
+	}
+	for name, endpoint := range targets {
+		if name != "" && endpoint != "" {
+			endpoints[name] = endpoint
 		}
 	}
 	return endpoints, port
+}
+
+// monitor runs the independent direct-probe lane over the durable member
+// cache. HostChecks itself probes each endpoint concurrently. Blue/green
+// probing follows the RDS merge in Observe because a fresh RDS call may have
+// supplied its coordinates for the first time in this pass.
+func (o Observer) monitor(ctx context.Context, cr *v1alpha1.PgBouncerAurora, targets map[string]string) MonitorObservation {
+	endpoints, port := monitorEndpointsWithTargets(cr, targets)
+	return o.Hosts.Check(ctx, cr, endpoints, port)
 }
 
 // greenEndpoints resolves the green instances to probe: the fresh RDS view
@@ -499,6 +573,10 @@ type Snapshot struct {
 	// (--discovery-interval, common to every CR) — carried as a fact so
 	// control stays a pure function of the snapshot. Zero means default.
 	DiscoveryInterval time.Duration
+	// MonitorInterval is the normal direct-probe cadence. When Monitor.Ran is
+	// false, control compares durable health timestamps to this value instead
+	// of treating an old monitor result as current.
+	MonitorInterval time.Duration
 	// UpgradeTrigger is set only by the runtime scheduler's startup or cron
 	// path. It is a fact, not a topology verdict.
 	UpgradeTrigger UpgradeTrigger

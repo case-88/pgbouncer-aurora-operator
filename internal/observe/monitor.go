@@ -18,6 +18,10 @@ import (
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 )
 
+// DefaultMonitorWorkersPerCR bounds one CR's direct-monitor lane. The global
+// reconcile worker limit bounds how many such lanes run at once.
+const DefaultMonitorWorkersPerCR = 10
+
 // HostChecks is the real HostMonitor: it dials every given endpoint
 // concurrently and records per-host facts.
 type HostChecks struct {
@@ -25,6 +29,10 @@ type HostChecks struct {
 	// Timeout bounds one per-host check — an operator flag
 	// (--monitor-timeout), common to every CR; zero means the default.
 	Timeout time.Duration
+	// Workers bounds direct checks inside one CR's monitor lane. Zero keeps
+	// DefaultMonitorWorkersPerCR; the manager's --workers separately bounds
+	// the number of CR lanes that can run together.
+	Workers int
 }
 
 // Check dials each instance endpoint once. A failed dial is a fact
@@ -48,20 +56,46 @@ func (m HostChecks) Check(ctx context.Context, cr *v1alpha1.PgBouncerAurora, end
 		timeout = 3 * time.Second
 	}
 
+	workers := monitorWorkerCount(m.Workers, len(endpoints))
+	tasks := make(chan monitorTask)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	for name, endpoint := range endpoints {
+	for range workers {
 		wg.Add(1)
-		go func(name, endpoint string) {
+		go func() {
 			defer wg.Done()
-			check := m.checkOne(ctx, cr, endpoint, port, username, password, timeout)
-			mu.Lock()
-			out.Hosts[name] = check
-			mu.Unlock()
-		}(name, endpoint)
+			for task := range tasks {
+				check := m.checkOne(ctx, cr, task.endpoint, port, username, password, timeout)
+				mu.Lock()
+				out.Hosts[task.name] = check
+				mu.Unlock()
+			}
+		}()
 	}
+	for name, endpoint := range endpoints {
+		tasks <- monitorTask{name: name, endpoint: endpoint}
+	}
+	close(tasks)
 	wg.Wait()
 	return out
+}
+
+type monitorTask struct {
+	name     string
+	endpoint string
+}
+
+func monitorWorkerCount(configured, targets int) int {
+	if targets <= 0 {
+		return 0
+	}
+	if configured <= 0 {
+		configured = DefaultMonitorWorkersPerCR
+	}
+	if configured > targets {
+		return targets
+	}
+	return configured
 }
 
 func (m HostChecks) checkOne(ctx context.Context, cr *v1alpha1.PgBouncerAurora, endpoint string, port int32, username, password string, timeout time.Duration) HostCheck {

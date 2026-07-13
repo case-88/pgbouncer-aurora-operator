@@ -22,13 +22,129 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
-// Default normal-removal gate (spec.topologyPolicy overrides both values).
-// Reader ADD has no threshold: a monitor-confirmed reader joins immediately —
-// the monitor's healthy verdict IS the gate.
+// Default normal-removal and direct-monitor health gates. The CR may override
+// them, while zero keeps these stable defaults for older resources.
 const (
 	defaultRemoveAfterMissingCount   = 3
 	defaultRemoveAfterMissingSeconds = 30
+	defaultFailureThreshold          = 3
+	defaultRecoveryThreshold         = 2
 )
+
+// HealthVerdict is the direct-monitor state machine shared by the writer and
+// reader scenarios in one Decide pass. It is pure: raw HostCheck facts enter,
+// durable counters/timestamps leave for status checkpointing.
+type HealthVerdict struct {
+	Status map[string]v1alpha1.InstanceHealthStatus
+}
+
+// DecideHealth advances only hosts that this pass directly checked. An absent
+// raw check is not a failed check: watch-only passes keep the durable fact and
+// freshness expires naturally. Counters cap at their threshold, which prevents
+// a long outage or 100ms fast window from creating status-write churn.
+func DecideHealth(s observe.Snapshot) HealthVerdict {
+	prior := map[string]v1alpha1.InstanceHealthStatus{}
+	if s.Resource != nil {
+		for name, status := range s.Resource.Status.Topology.Health {
+			prior[name] = status
+		}
+	}
+	verdict := HealthVerdict{Status: prior}
+	if !s.Monitor.Ran {
+		return verdict
+	}
+
+	failureThreshold, recoveryThreshold := healthPolicy(s)
+	for name, check := range s.Monitor.Hosts {
+		previous := prior[name]
+		next := advanceHealth(previous, check.Reachable, failureThreshold, recoveryThreshold)
+		if healthStateChanged(previous, next) || shouldRefreshHealthTimestamp(previous.LastObservedAt, s.Now, s.MonitorInterval) {
+			observedAt := metav1.NewTime(s.Now)
+			next.LastObservedAt = &observedAt
+		}
+		verdict.Status[name] = next
+	}
+	return verdict
+}
+
+func healthPolicy(s observe.Snapshot) (int32, int32) {
+	failureThreshold, recoveryThreshold := int32(defaultFailureThreshold), int32(defaultRecoveryThreshold)
+	if s.Resource == nil {
+		return failureThreshold, recoveryThreshold
+	}
+	if configured := s.Resource.Spec.TopologyPolicy.FailureThreshold; configured > 0 {
+		failureThreshold = configured
+	}
+	if configured := s.Resource.Spec.TopologyPolicy.RecoveryThreshold; configured > 0 {
+		recoveryThreshold = configured
+	}
+	return failureThreshold, recoveryThreshold
+}
+
+func advanceHealth(previous v1alpha1.InstanceHealthStatus, reachable bool, failureThreshold, recoveryThreshold int32) v1alpha1.InstanceHealthStatus {
+	next := previous
+	if next.Phase == "" {
+		next.Phase = v1alpha1.HealthUnknown
+	}
+	if reachable {
+		next.FailureStreak = 0
+		next.RecoveryStreak = cappedIncrement(next.RecoveryStreak, recoveryThreshold)
+		if next.RecoveryStreak >= recoveryThreshold {
+			next.Phase = v1alpha1.HealthHealthy
+		}
+		return next
+	}
+	next.RecoveryStreak = 0
+	next.FailureStreak = cappedIncrement(next.FailureStreak, failureThreshold)
+	if next.FailureStreak >= failureThreshold {
+		next.Phase = v1alpha1.HealthUnhealthy
+	}
+	return next
+}
+
+func cappedIncrement(value, limit int32) int32 {
+	if value >= limit {
+		return limit
+	}
+	return value + 1
+}
+
+func healthStateChanged(previous, next v1alpha1.InstanceHealthStatus) bool {
+	return previous.Phase != next.Phase ||
+		previous.FailureStreak != next.FailureStreak ||
+		previous.RecoveryStreak != next.RecoveryStreak
+}
+
+func shouldRefreshHealthTimestamp(previous *metav1.Time, now time.Time, interval time.Duration) bool {
+	if previous == nil {
+		return true
+	}
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+	return !now.Before(previous.Time) && now.Sub(previous.Time) >= interval
+}
+
+func (v HealthVerdict) Healthy(s observe.Snapshot, name string) bool {
+	status, ok := v.Status[name]
+	return ok && status.Phase == v1alpha1.HealthHealthy && healthFresh(s, status.LastObservedAt)
+}
+
+func (v HealthVerdict) Unhealthy(s observe.Snapshot, name string) bool {
+	status, ok := v.Status[name]
+	return ok && status.Phase == v1alpha1.HealthUnhealthy && healthFresh(s, status.LastObservedAt)
+}
+
+func healthFresh(s observe.Snapshot, observedAt *metav1.Time) bool {
+	if observedAt == nil || observedAt.Time.IsZero() {
+		return false
+	}
+	interval := s.MonitorInterval
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+	return !s.Now.Before(observedAt.Time) && s.Now.Sub(observedAt.Time) <= interval
+}
 
 // ReaderVerdict is the reader scenario's complete outcome: the role
 // target, the advanced streak counters to persist, and the add/remove
@@ -45,17 +161,20 @@ type ReaderVerdict struct {
 //
 // Membership baseline is the published reader payload (durable). Against
 // it, the pass judges:
-//   - joining: an evidence reader not yet in the list, confirmed
-//     reachable and read-only by the monitor, joins IMMEDIATELY — the
-//     monitor confirmation is the gate, not a pass count;
-//   - missing: a listed reader that is gone from evidence or directly
-//     unreachable leaves only after both count and duration gates pass;
-//     an RDS-confirmed deleting instance leaves immediately.
+//   - joining: an evidence reader not yet in the list joins after its durable
+//     health verdict is Healthy and this pass still sees reader role facts;
+//   - missing: a listed reader absent from discovery leaves only after both
+//     count and duration gates pass; a fresh Unhealthy verdict or RDS deleting
+//     fact removes it immediately.
 //
 // A reader present and reachable resets its missing facts. With nothing
 // published yet, the evidence list bootstraps immediately (the gates
 // exists to debounce removals, not to delay the first list).
 func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarget, failover WriterVerdict) ReaderVerdict {
+	return decideReaders(s, evidence, writer, failover, DecideHealth(s))
+}
+
+func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarget, failover WriterVerdict, health HealthVerdict) ReaderVerdict {
 	verdict := ReaderVerdict{Phase: ReaderSetStable}
 	// Prior streaks are durable facts. The first missing time is just as
 	// material to the debounce as the count, so both survive a restart.
@@ -75,23 +194,24 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	// nothing, the last known good stays on the wire) AND the normal
 	// debounce facts come back untouched — a pass that cannot tell what the
 	// topology is has no business claiming a reader went missing. The one
-	// exception is a fresh/cache RDS deleting fact: AWS has confirmed the
-	// current member is leaving, so it can bypass the normal gate. If it was
-	// the last reader and no safe writer fallback is available, keep the
+	// exception is a fresh/cache RDS deleting fact or a fresh direct
+	// Unhealthy verdict. Both are precise enough to bypass the normal gate. If
+	// it was the last reader and no safe writer fallback is available, keep the
 	// last known-good payload instead of publishing an empty host list.
 	if !proceedable(evidence) {
-		if len(deleting) == 0 {
+		immediate := immediateReaderRemoval(s, current, deleting, failover, health)
+		if len(immediate) == 0 {
 			verdict.Streaks = prior
 			return verdict
 		}
-		next, removed := withoutDeletedReaders(current, deleting)
+		next, removed := withoutRemovedReaders(current, immediate)
 		target := readerTargetFromHosts(s, sortedHosts(next), writer)
 		if !target.Publish {
 			verdict.Streaks = prior
 			return verdict
 		}
 		verdict.Target = target
-		verdict.Streaks = streaksWithoutReaders(prior, deleting)
+		verdict.Streaks = streaksWithoutReaders(prior, immediate)
 		verdict.Phase = ReaderSetRemoved
 		verdict.Removed = removed
 		return verdict
@@ -113,7 +233,7 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 		// the writer until they are confirmed.
 		confirmed := make([]string, 0, len(evidence.Readers))
 		for _, name := range evidence.Readers {
-			if readerAdmissionAllowed(s, name, failover) {
+			if readerAdmissionAllowed(s, name, failover, health) {
 				confirmed = append(confirmed, name)
 			}
 		}
@@ -125,17 +245,16 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	removeCount, removeAfter := readerRemovalPolicy(s.Resource.Spec.TopologyPolicy)
 
 	// The missing counter is rebuilt from scratch every pass: a name only
-	// carries a count while its condition is CURRENTLY true, so anything
-	// that recovered (reappeared, became reachable) resets to zero by
-	// simply not being counted again. No explicit reset code needed.
+	// carries a count while discovery CURRENTLY omits it, so a reappearance
+	// resets it by simply not being counted again. Direct health failures use
+	// their own counters and never advance this one.
 	joining := map[string]bool{}
 	missing := map[string]int32{}
 	missingSince := map[string]metav1.Time{}
 
 	// Joining side. A candidate must clear two bars: (1) evidence lists
-	// it as a reader, and (2) the monitor saw it reachable AND read-only
-	// this pass. The second bar is the WHOLE gate — a confirmed reader
-	// joins this same pass, no consecutive-pass count.
+	// it as a reader, and (2) the durable health verdict is Healthy while the
+	// current monitor still saw it reachable AND read-only this pass.
 	// It is also why a candidate cannot ride in on topology alone —
 	// PgBouncer would start opening connections to it the moment it lands
 	// in the list, so an unverified host in the list is an outage we
@@ -146,18 +265,15 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 		if _, listed := current[name]; listed {
 			continue
 		}
-		if !readerAdmissionAllowed(s, name, failover) {
+		if !readerAdmissionAllowed(s, name, failover, health) {
 			continue
 		}
 		joining[name] = true
 	}
 
-	// Missing side. Two different signals feed one counter:
-	// gone from the topology view, OR still listed by topology but
-	// failing its direct check. The second matters most: PgBouncer never
-	// skips an unreachable host in a comma list, so every pass a dead
-	// host stays listed is real client pain. That is why removal runs on
-	// a short threshold and never waits for any retention.
+	// Missing side is discovery-only. Direct monitor failure is a separate
+	// health state machine: after its own threshold reaches Unhealthy the
+	// reader leaves immediately, so one outage never advances two counters.
 	for name := range current {
 		// A fresh/cache RDS deleting fact is definitive enough to bypass the
 		// normal count+duration gate, including during a failover window.
@@ -172,12 +288,7 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 		if failover.WindowOpen && name == failover.NewWriter {
 			continue
 		}
-		gone := !evidenceSet[name]
-		unreachable := false
-		if check, ok := s.Monitor.Hosts[name]; s.Monitor.Ran && ok {
-			unreachable = !check.Reachable
-		}
-		if gone || unreachable {
+		if !evidenceSet[name] {
 			missing[name] = prior.ReaderMissing[name] + 1
 			missingSince[name] = firstMissingAt(prior, name, s.Now)
 		}
@@ -190,7 +301,8 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	var added, removed []string
 	next := map[string]string{}
 	for name, host := range current {
-		if deleting[name] || (missing[name] >= removeCount && missingLongEnough(missingSince[name], s.Now, removeAfter)) {
+		protectedByFailover := failover.WindowOpen && name == failover.NewWriter
+		if deleting[name] || (!protectedByFailover && (health.Unhealthy(s, name) || (missing[name] >= removeCount && missingLongEnough(missingSince[name], s.Now, removeAfter)))) {
 			removed = append(removed, name)
 			// The debounce facts' job is done; dropping them keeps a removed
 			// name from being pre-counted if it ever comes back.
@@ -281,7 +393,7 @@ func rdsInstanceDeleting(s observe.Snapshot, name string) bool {
 // predicate. Prefer is deliberate: unavailable RDS metadata never blocks a
 // healthy reader admission. A future zone/tag Require policy belongs here;
 // observe only obtains the metadata fact.
-func readerAdmissionAllowed(s observe.Snapshot, name string, failover WriterVerdict) bool {
+func readerAdmissionAllowed(s observe.Snapshot, name string, failover WriterVerdict, health HealthVerdict) bool {
 	if rdsInstanceDeleting(s, name) {
 		return false
 	}
@@ -295,7 +407,7 @@ func readerAdmissionAllowed(s observe.Snapshot, name string, failover WriterVerd
 	if failover.WindowOpen && name == failover.OldWriter {
 		return false
 	}
-	return readerConfirmed(s, name)
+	return readerConfirmed(s, name, health)
 }
 
 // readerAdmissionEvents records the result of the one bounded urgent metadata
@@ -333,14 +445,31 @@ func readerAdmissionEvents(s observe.Snapshot, verdict ReaderVerdict) []logging.
 	}}
 }
 
-// withoutDeletedReaders builds immediate-deletion membership without
-// mutating the published baseline. It is used on non-proceedable evidence
-// too, where normal missing counters must stay frozen.
-func withoutDeletedReaders(current map[string]string, deleting map[string]bool) (map[string]string, []string) {
+// immediateReaderRemoval identifies facts that remain decisive even when
+// discovery/RDS cannot produce a proceedable topology. It never treats a
+// missing raw check as a failure: only a fresh thresholded health verdict or
+// an explicit RDS deleting record belongs here.
+func immediateReaderRemoval(s observe.Snapshot, current map[string]string, deleting map[string]bool, failover WriterVerdict, health HealthVerdict) map[string]bool {
+	removed := make(map[string]bool, len(deleting))
+	for name := range deleting {
+		removed[name] = true
+	}
+	for name := range current {
+		if !(failover.WindowOpen && name == failover.NewWriter) && health.Unhealthy(s, name) {
+			removed[name] = true
+		}
+	}
+	return removed
+}
+
+// withoutRemovedReaders builds immediate-removal membership without mutating
+// the published baseline. It is used on non-proceedable evidence too, where
+// normal discovery-missing counters must stay frozen.
+func withoutRemovedReaders(current map[string]string, removedByName map[string]bool) (map[string]string, []string) {
 	next := make(map[string]string, len(current))
-	removed := make([]string, 0, len(deleting))
+	removed := make([]string, 0, len(removedByName))
 	for name, host := range current {
-		if deleting[name] {
+		if removedByName[name] {
 			removed = append(removed, name)
 			continue
 		}
@@ -466,15 +595,16 @@ func readerFallbackStatus(s observe.Snapshot, reader, writer RoleTarget, failove
 	return status
 }
 
-// readerConfirmed is the add safety check: the monitor saw the candidate
-// reachable and read-only (or in recovery — an Aurora reader reports
-// both). Without a monitor pass nothing joins; adds can wait.
-func readerConfirmed(s observe.Snapshot, name string) bool {
+// readerConfirmed is the add safety check: durable health reached Healthy and
+// this monitor pass saw the candidate reachable and read-only (or in recovery
+// — an Aurora reader reports both). Without a current monitor pass nothing
+// joins; adds can wait.
+func readerConfirmed(s observe.Snapshot, name string, health HealthVerdict) bool {
 	if !s.Monitor.Ran {
 		return false
 	}
 	check, ok := s.Monitor.Hosts[name]
-	return ok && check.Reachable && (check.ReadOnly || check.InRecovery)
+	return health.Healthy(s, name) && ok && check.Reachable && (check.ReadOnly || check.InRecovery)
 }
 
 func evidenceHosts(s observe.Snapshot, names []string) []string {

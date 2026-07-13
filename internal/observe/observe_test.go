@@ -16,6 +16,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
@@ -94,6 +95,156 @@ func TestAuroraEndpointComposition(t *testing.T) {
 	}
 	if got, want := instanceEndpoint("pg-poc-1", spec.EndpointDomain), "pg-poc-1.cozyhlufqrb3.ap-northeast-2.rds.amazonaws.com"; got != want {
 		t.Fatalf("instance endpoint = %q, want %q", got, want)
+	}
+}
+
+func TestMonitorWorkerCountBoundsOneCRLane(t *testing.T) {
+	tests := []struct {
+		name       string
+		configured int
+		targets    int
+		want       int
+	}{
+		{name: "empty", targets: 0, want: 0},
+		{name: "default", targets: 16, want: DefaultMonitorWorkersPerCR},
+		{name: "configured", configured: 4, targets: 16, want: 4},
+		{name: "never exceeds targets", configured: 32, targets: 2, want: 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := monitorWorkerCount(tt.configured, tt.targets); got != tt.want {
+				t.Fatalf("monitorWorkerCount(%d, %d) = %d, want %d", tt.configured, tt.targets, got, tt.want)
+			}
+		})
+	}
+}
+
+type oneShotObservationTrigger struct {
+	trigger ObservationTrigger
+}
+
+func (s *oneShotObservationTrigger) TakeObservationTrigger(types.NamespacedName) ObservationTrigger {
+	trigger := s.trigger
+	s.trigger = ObservationTrigger{}
+	return trigger
+}
+
+type blockingDiscoverer struct {
+	started chan struct{}
+	release <-chan struct{}
+}
+
+func (d blockingDiscoverer) Discover(context.Context, *v1alpha1.PgBouncerAurora) DiscoveryObservation {
+	close(d.started)
+	<-d.release
+	return DiscoveryObservation{
+		Ran:       true,
+		Writer:    "db-new",
+		Endpoints: map[string]string{"db-new": "db-new.example"},
+	}
+}
+
+type recordingMonitor struct {
+	started   chan struct{}
+	endpoints map[string]string
+}
+
+func (m *recordingMonitor) Check(_ context.Context, _ *v1alpha1.PgBouncerAurora, endpoints map[string]string, _ int32) MonitorObservation {
+	m.endpoints = map[string]string{}
+	for name, endpoint := range endpoints {
+		m.endpoints[name] = endpoint
+	}
+	if m.started != nil {
+		close(m.started)
+	}
+	return MonitorObservation{Ran: true, Hosts: map[string]HostCheck{"db-old": {Reachable: true}}}
+}
+
+type countingDiscoverer struct{ calls int }
+
+func (d *countingDiscoverer) Discover(context.Context, *v1alpha1.PgBouncerAurora) DiscoveryObservation {
+	d.calls++
+	return DiscoveryObservation{Ran: true}
+}
+
+func cachedMonitorResource() *v1alpha1.PgBouncerAurora {
+	return &v1alpha1.PgBouncerAurora{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sample"},
+		Spec: v1alpha1.PgBouncerAuroraSpec{Discovery: v1alpha1.DiscoverySpec{
+			EndpointDomain: "example",
+			Port:           5432,
+		}},
+		Status: v1alpha1.PgBouncerAuroraStatus{
+			Topology: v1alpha1.TopologyStatus{Writer: "db-old"},
+		},
+	}
+}
+
+func TestObserveStartsCachedMonitorBeforeSlowDiscoveryCompletes(t *testing.T) {
+	releaseDiscovery := make(chan struct{})
+	monitor := &recordingMonitor{started: make(chan struct{})}
+	observer := Observer{
+		SQL:                 blockingDiscoverer{started: make(chan struct{}), release: releaseDiscovery},
+		Hosts:               monitor,
+		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{DiscoveryDue: true, MonitorDue: true}},
+		Now:                 func() time.Time { return time.Unix(1752300000, 0) },
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := observer.Observe(context.Background(), cachedMonitorResource())
+		done <- err
+	}()
+
+	select {
+	case <-monitor.started:
+		if got := monitor.endpoints["db-old"]; got != "db-old.example" {
+			t.Fatalf("monitor must use durable cache endpoint, got %q", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("monitor waited for slow SQL discovery")
+	}
+	close(releaseDiscovery)
+	if err := <-done; err != nil {
+		t.Fatalf("observe: %v", err)
+	}
+}
+
+func TestObserveMonitorOnlyTriggerSkipsDiscovery(t *testing.T) {
+	discovery := &countingDiscoverer{}
+	monitor := &recordingMonitor{}
+	observer := Observer{
+		SQL:                 discovery,
+		Hosts:               monitor,
+		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{MonitorDue: true}},
+		Now:                 func() time.Time { return time.Unix(1752300000, 0) },
+	}
+	snapshot, err := observer.Observe(context.Background(), cachedMonitorResource())
+	if err != nil {
+		t.Fatalf("observe: %v", err)
+	}
+	if discovery.calls != 0 || snapshot.Discovery.Ran == true {
+		t.Fatalf("monitor-only trigger must skip SQL discovery: calls=%d snapshot=%+v", discovery.calls, snapshot.Discovery)
+	}
+	if !snapshot.Monitor.Ran || monitor.endpoints["db-old"] != "db-old.example" {
+		t.Fatalf("monitor-only trigger must probe cache: monitor=%+v endpoints=%v", snapshot.Monitor, monitor.endpoints)
+	}
+}
+
+func TestObserveFastMonitorIncludesControlCandidate(t *testing.T) {
+	monitor := &recordingMonitor{}
+	observer := Observer{
+		Hosts: monitor,
+		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{
+			MonitorDue:     true,
+			MonitorTargets: map[string]string{"db-new": "db-new.example"},
+		}},
+		Now: func() time.Time { return time.Unix(1752300000, 0) },
+	}
+	if _, err := observer.Observe(context.Background(), cachedMonitorResource()); err != nil {
+		t.Fatalf("observe: %v", err)
+	}
+	if monitor.endpoints["db-old"] != "db-old.example" || monitor.endpoints["db-new"] != "db-new.example" {
+		t.Fatalf("fast monitor targets = %v", monitor.endpoints)
 	}
 }
 
@@ -702,23 +853,29 @@ func TestRDSObserveBlueGreenConclusivelyAbsent(t *testing.T) {
 	}
 }
 
-// monitorEndpoints supplements the SQL discovery set with RDS
-// instance endpoints SQL did not report, so an SQL failure does not leave
-// the RDS-reported topology unprobed.
-func TestMonitorEndpointsSupplementsRDS(t *testing.T) {
-	s := &Snapshot{
-		Discovery: DiscoveryObservation{Endpoints: map[string]string{"db-1": "db-1.sql"}, Port: 5432},
-		RDS: RDSObservation{Outcome: RDSOutcomeSuccess, Instances: map[string]RDSInstance{
-			"db-1": {Endpoint: "db-1.rds", Port: 5432},
-			"db-2": {Endpoint: "db-2.rds", Port: 5432},
+// monitorEndpoints reads only the durable topology member cache. RDS may
+// override a known member's endpoint but cannot introduce a new monitor
+// target before discovery has projected it into status.topology.
+func TestMonitorEndpointsUseTopologyCacheAndRDSOverride(t *testing.T) {
+	cr := &v1alpha1.PgBouncerAurora{
+		Spec: v1alpha1.PgBouncerAuroraSpec{Discovery: v1alpha1.DiscoverySpec{
+			EndpointDomain: "example",
+			Port:           5432,
 		}},
+		Status: v1alpha1.PgBouncerAuroraStatus{
+			Topology: v1alpha1.TopologyStatus{Writer: "db-1", Readers: []string{"db-2"}},
+			RDS: v1alpha1.RDSCacheStatus{Instances: map[string]v1alpha1.RDSInstanceStatus{
+				"db-1": {Endpoint: "db-1.rds", Port: 5432},
+				"db-3": {Endpoint: "db-3.rds", Port: 5432},
+			}},
+		},
 	}
-	endpoints, _ := monitorEndpoints(s)
-	if endpoints["db-1"] != "db-1.sql" {
-		t.Fatalf("SQL endpoint must win when present: %v", endpoints)
+	endpoints, _ := monitorEndpoints(cr)
+	if endpoints["db-1"] != "db-1.rds" || endpoints["db-2"] != "db-2.example" {
+		t.Fatalf("cache/RDS endpoints = %v", endpoints)
 	}
-	if endpoints["db-2"] != "db-2.rds" {
-		t.Fatalf("an RDS-only instance must be supplemented for probing: %v", endpoints)
+	if _, found := endpoints["db-3"]; found {
+		t.Fatalf("RDS-only member must not enter monitor cache: %v", endpoints)
 	}
 }
 

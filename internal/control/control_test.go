@@ -555,7 +555,15 @@ func TestAgentUpgradeEventsAreQuietOutsideMeaningfulChanges(t *testing.T) {
 
 func readerSnapshot(mutate func(*observe.Snapshot)) observe.Snapshot {
 	s := snapshotWith(nil)
-	s.Resource = &v1alpha1.PgBouncerAurora{}
+	// Most pre-existing scenario fixtures exercise their own flow rather than
+	// health hysteresis. Pin one-pass recovery here; dedicated tests below cover
+	// the production defaults (failure=3, recovery=2). Failure remains the
+	// default three-pass threshold so existing missing-flow fixtures stay real.
+	s.Resource = &v1alpha1.PgBouncerAurora{Spec: v1alpha1.PgBouncerAuroraSpec{
+		TopologyPolicy: v1alpha1.TopologyPolicySpec{
+			RecoveryThreshold: 1,
+		},
+	}}
 	s.Published = observe.PublishedObservation{
 		Reader: observe.RolePublished{
 			Exists: true,
@@ -588,8 +596,235 @@ func decideReadersOn(s observe.Snapshot) ReaderVerdict {
 	return DecideReaders(s, evidence, writer.Target, writer)
 }
 
-// A monitor-confirmed reader joins IMMEDIATELY — the monitor's healthy
-// verdict is the gate, not a consecutive-pass count.
+func TestHealthDefaultsRequireTwoRecoveriesAndThreeFailuresAcrossRestart(t *testing.T) {
+	s := snapshotWith(nil)
+	s.Resource = &v1alpha1.PgBouncerAurora{}
+	s.MonitorInterval = 10 * time.Second
+	s.Monitor.Hosts = map[string]observe.HostCheck{"db-2": {Reachable: true, ReadOnly: true}}
+
+	first := DecideHealth(s)
+	firstStatus := first.Status["db-2"]
+	if firstStatus.Phase != v1alpha1.HealthUnknown || firstStatus.RecoveryStreak != 1 || firstStatus.LastObservedAt == nil {
+		t.Fatalf("first recovery = %+v, want Unknown/1", firstStatus)
+	}
+	s.Resource.Status.Topology.Health = first.Status
+	s.Now = s.Now.Add(time.Second)
+	second := DecideHealth(s)
+	if status := second.Status["db-2"]; status.Phase != v1alpha1.HealthHealthy || status.RecoveryStreak != 2 {
+		t.Fatalf("second recovery = %+v, want Healthy/2", status)
+	}
+
+	s.Resource.Status.Topology.Health = second.Status
+	s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: false, Err: "timeout"}
+	for failure := int32(1); failure <= 3; failure++ {
+		s.Now = s.Now.Add(time.Second)
+		verdict := DecideHealth(s)
+		status := verdict.Status["db-2"]
+		if status.FailureStreak != failure {
+			t.Fatalf("failure %d streak = %+v", failure, status)
+		}
+		if failure < 3 && status.Phase != v1alpha1.HealthHealthy {
+			t.Fatalf("failure %d must remain Healthy: %+v", failure, status)
+		}
+		if failure == 3 && status.Phase != v1alpha1.HealthUnhealthy {
+			t.Fatalf("third failure must become Unhealthy: %+v", status)
+		}
+		s.Resource.Status.Topology.Health = verdict.Status
+	}
+
+	// A restarted process has only durable status; its next two successes must
+	// retain the same recovery threshold rather than treating the host as new.
+	restarted := snapshotWith(nil)
+	restarted.Now = s.Now.Add(time.Second)
+	restarted.MonitorInterval = 10 * time.Second
+	restarted.Resource = &v1alpha1.PgBouncerAurora{Status: v1alpha1.PgBouncerAuroraStatus{
+		Topology: v1alpha1.TopologyStatus{Health: s.Resource.Status.Topology.Health},
+	}}
+	restarted.Monitor.Hosts = map[string]observe.HostCheck{"db-2": {Reachable: true, ReadOnly: true}}
+	firstAfterRestart := DecideHealth(restarted)
+	if status := firstAfterRestart.Status["db-2"]; status.Phase != v1alpha1.HealthUnhealthy || status.RecoveryStreak != 1 {
+		t.Fatalf("first recovery after restart = %+v", status)
+	}
+	restarted.Resource.Status.Topology.Health = firstAfterRestart.Status
+	restarted.Now = restarted.Now.Add(time.Second)
+	secondAfterRestart := DecideHealth(restarted)
+	if status := secondAfterRestart.Status["db-2"]; status.Phase != v1alpha1.HealthHealthy || status.RecoveryStreak != 2 {
+		t.Fatalf("second recovery after restart = %+v", status)
+	}
+}
+
+func TestHealthTimestampDoesNotChurnOnFastProbe(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	observedAt := metav1.NewTime(now)
+	s := snapshotWith(nil)
+	s.Now = now.Add(100 * time.Millisecond)
+	s.MonitorInterval = 10 * time.Second
+	s.Resource = &v1alpha1.PgBouncerAurora{Status: v1alpha1.PgBouncerAuroraStatus{
+		Topology: v1alpha1.TopologyStatus{Health: map[string]v1alpha1.InstanceHealthStatus{
+			"db-2": {Phase: v1alpha1.HealthHealthy, RecoveryStreak: 2, LastObservedAt: &observedAt},
+		}},
+	}}
+	s.Monitor.Hosts = map[string]observe.HostCheck{"db-2": {Reachable: true, ReadOnly: true}}
+
+	fast := DecideHealth(s)
+	if got := fast.Status["db-2"].LastObservedAt; got == nil || !got.Time.Equal(now) {
+		t.Fatalf("fast unchanged health must retain timestamp: %+v", fast.Status["db-2"])
+	}
+	s.Resource.Status.Topology.Health = fast.Status
+	s.Now = now.Add(10 * time.Second)
+	normal := DecideHealth(s)
+	if got := normal.Status["db-2"].LastObservedAt; got == nil || !got.Time.Equal(s.Now) {
+		t.Fatalf("normal cadence must refresh timestamp: %+v", normal.Status["db-2"])
+	}
+}
+
+func TestReaderAdmissionWaitsForDefaultHealthRecovery(t *testing.T) {
+	s := readerSnapshot(func(s *observe.Snapshot) {
+		s.Resource.Spec.TopologyPolicy = v1alpha1.TopologyPolicySpec{}
+		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
+		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	})
+	evidence := DecideEvidence(s)
+	firstHealth := DecideHealth(s)
+	writer := decideWriter(s, evidence, BlueGreenVerdict{}, firstHealth)
+	first := decideReaders(s, evidence, writer.Target, writer, firstHealth)
+	if len(first.Added) != 0 {
+		t.Fatalf("first default recovery must not admit: %+v", first)
+	}
+
+	s.Resource.Status.Topology.Health = firstHealth.Status
+	s.Now = s.Now.Add(time.Second)
+	secondHealth := DecideHealth(s)
+	writer = decideWriter(s, evidence, BlueGreenVerdict{}, secondHealth)
+	second := decideReaders(s, evidence, writer.Target, writer, secondHealth)
+	if !reflect.DeepEqual(second.Added, []string{"db-3"}) {
+		t.Fatalf("second default recovery must admit: %+v", second)
+	}
+}
+
+func TestReaderRemovalUsesFreshUnhealthyWithoutDiscoveryCounter(t *testing.T) {
+	s := readerSnapshot(func(s *observe.Snapshot) {
+		s.Resource.Spec.TopologyPolicy = v1alpha1.TopologyPolicySpec{RecoveryThreshold: 1}
+		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: false, Err: "timeout"}
+	})
+	evidence := DecideEvidence(s)
+	for failure := 1; failure <= 3; failure++ {
+		health := DecideHealth(s)
+		writer := decideWriter(s, evidence, BlueGreenVerdict{}, health)
+		verdict := decideReaders(s, evidence, writer.Target, writer, health)
+		if failure < 3 && len(verdict.Removed) != 0 {
+			t.Fatalf("failure %d removed before threshold: %+v", failure, verdict)
+		}
+		if len(verdict.Streaks.ReaderMissing) != 0 {
+			t.Fatalf("health failure must not advance discovery counter: %+v", verdict.Streaks)
+		}
+		if failure == 3 && !reflect.DeepEqual(verdict.Removed, []string{"db-2"}) {
+			t.Fatalf("third failure must remove reader: %+v", verdict)
+		}
+		s.Resource.Status.Topology.Health = health.Status
+		s.Now = s.Now.Add(time.Second)
+	}
+}
+
+func TestMonitorOnlyPassPreservesTopologyCache(t *testing.T) {
+	s := snapshotWith(nil)
+	observedAt := metav1.NewTime(s.Now)
+	s.Resource = &v1alpha1.PgBouncerAurora{Status: v1alpha1.PgBouncerAuroraStatus{
+		Topology: v1alpha1.TopologyStatus{
+			Writer:  "db-1",
+			Readers: []string{"db-0"},
+			Health: map[string]v1alpha1.InstanceHealthStatus{
+				"db-1": {Phase: v1alpha1.HealthHealthy, RecoveryStreak: 2, LastObservedAt: &observedAt},
+				"db-0": {Phase: v1alpha1.HealthHealthy, RecoveryStreak: 2, LastObservedAt: &observedAt},
+			},
+		},
+	}}
+	s.Discovery = observe.DiscoveryObservation{}
+	s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
+	s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
+		"db-1": {Reachable: true},
+		"db-0": {Reachable: true, ReadOnly: true},
+	}}
+
+	decision := Decide(s)
+	if decision.Status.Topology.Writer != "db-1" || !reflect.DeepEqual(decision.Status.Topology.Readers, []string{"db-0"}) {
+		t.Fatalf("monitor-only pass erased topology cache: %+v", decision.Status.Topology)
+	}
+}
+
+func TestOpenTransitionRequestsGenericFastMonitor(t *testing.T) {
+	s := writerSnapshot(nil)
+	s.Published.Reader.Desired.BackendHosts = []string{"db-1.abc.example", "db-2.abc.example"}
+	switchedAt := metav1.NewTime(s.Now.Add(-time.Second))
+	s.Resource.Status.Failover = v1alpha1.FailoverStatus{
+		OldWriter:  "db-0",
+		NewWriter:  "db-1",
+		SwitchedAt: &switchedAt,
+	}
+	if decision := Decide(s); !decision.Monitor.Next {
+		t.Fatalf("open transition must request a generic next monitor fact: %+v", decision)
+	}
+}
+
+func TestRDSWriterCandidateRequestsFastDirectMonitor(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Discovery = observe.DiscoveryObservation{
+			Ran:       true,
+			Err:       "cluster endpoint is changing",
+			Endpoints: map[string]string{"db-2": "db-2.abc.example"},
+			Port:      5432,
+		}
+		s.RDS = observe.RDSObservation{
+			Outcome: observe.RDSOutcomeSuccess,
+			Writer:  "db-2",
+			Instances: map[string]observe.RDSInstance{
+				"db-2": {Endpoint: "db-2.abc.example", Port: 5432},
+			},
+		}
+		s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{}}
+	})
+
+	decision := Decide(s)
+	if decision.Status.Failover.Phase != FailoverDetected || !decision.Monitor.Next {
+		t.Fatalf("uncorroborated RDS writer must hold and request a fast monitor: %+v", decision)
+	}
+	if got := decision.Monitor.Targets["db-2"]; got != "db-2.abc.example" {
+		t.Fatalf("fast monitor target = %q, want observed candidate endpoint", got)
+	}
+}
+
+func TestFailoverWindowRetainsPromotedWriterDespiteUnhealthyHealth(t *testing.T) {
+	s := readerSnapshot(func(s *observe.Snapshot) {
+		s.Published.Reader.Desired.BackendHosts = []string{"db-1.abc.example"}
+		observedAt := metav1.NewTime(s.Now)
+		s.Resource.Status.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{
+			"db-1": {
+				Phase:          v1alpha1.HealthUnhealthy,
+				FailureStreak:  3,
+				LastObservedAt: &observedAt,
+			},
+		}
+		// This is a monitor-free pass; the durable threshold verdict is the
+		// input being protected, not a new raw failure.
+		s.Monitor = observe.MonitorObservation{}
+		s.Discovery = observe.DiscoveryObservation{Ran: true, Err: "temporary discovery failure"}
+		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeFailed}
+	})
+
+	verdict := DecideReaders(
+		s,
+		EvidenceVerdict{Confidence: ConfidenceUnknown},
+		RoleTarget{Publish: true, Desired: contract.Desired{BackendHosts: []string{"db-1.abc.example"}}},
+		WriterVerdict{WindowOpen: true, NewWriter: "db-1"},
+	)
+	if len(verdict.Removed) != 0 || verdict.Target.Publish {
+		t.Fatalf("open failover window must retain promoted writer reader membership: %+v", verdict)
+	}
+}
+
+// An explicitly one-pass health policy admits a monitor-confirmed reader on
+// its first sighting. The production default recovery threshold is covered by
+// the dedicated health state-machine tests.
 func TestReadersConfirmedReaderJoinsImmediately(t *testing.T) {
 	s := readerSnapshot(func(s *observe.Snapshot) {
 		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
@@ -786,18 +1021,19 @@ func TestReadersMissingDurationSurvivesRestart(t *testing.T) {
 	}
 }
 
-func TestReadersUnreachableListedReaderCountsEvenIfInTopology(t *testing.T) {
+func TestReadersUnhealthyListedReaderDoesNotAdvanceDiscoveryMissingCounter(t *testing.T) {
 	s := readerSnapshot(func(s *observe.Snapshot) {
-		// Still in the topology view, but the direct check fails:
-		// PgBouncer cannot skip it, so it must count toward removal.
+		// Still in the topology view, but the one-pass direct health policy
+		// makes it immediately Unhealthy.
+		s.Resource.Spec.TopologyPolicy.FailureThreshold = 1
 		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: false, Err: "timeout"}
 	})
 	verdict := decideReadersOn(s)
-	if verdict.Streaks.ReaderMissing["db-2"] != 1 {
-		t.Fatalf("unreachable listed reader must count: %+v", verdict.Streaks)
+	if len(verdict.Removed) != 1 || verdict.Removed[0] != "db-2" {
+		t.Fatalf("fresh Unhealthy reader must be removed: %+v", verdict)
 	}
-	if !verdict.Streaks.ReaderMissingSince["db-2"].Time.Equal(s.Now) {
-		t.Fatalf("unreachable reader must record first missing time: %+v", verdict.Streaks)
+	if len(verdict.Streaks.ReaderMissing) != 0 || len(verdict.Streaks.ReaderMissingSince) != 0 {
+		t.Fatalf("direct health failure must not advance discovery-missing streaks: %+v", verdict.Streaks)
 	}
 }
 
@@ -1887,7 +2123,9 @@ func TestBlueGreenReaderFallsBackToGreenWriterWhenNoGreenReader(t *testing.T) {
 // never a reader candidate.
 func TestReadersFromRDSRequireConfirmationAndSkipDeleting(t *testing.T) {
 	s := snapshotWith(func(s *observe.Snapshot) {
-		s.Resource = &v1alpha1.PgBouncerAurora{}
+		s.Resource = &v1alpha1.PgBouncerAurora{Spec: v1alpha1.PgBouncerAuroraSpec{
+			TopologyPolicy: v1alpha1.TopologyPolicySpec{RecoveryThreshold: 1},
+		}}
 		s.Resource.Spec.Discovery.Port = 5432
 		// SQL discovery failed: no discovery writer/readers/endpoints.
 		s.Discovery = observe.DiscoveryObservation{Ran: true, Err: "connect timeout"}

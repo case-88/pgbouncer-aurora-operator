@@ -66,6 +66,15 @@ type RoleTarget struct {
 	Desired contract.Desired
 }
 
+// MonitorRequest is control's complete request for one direct-probe pass.
+// Next asks runtime to arm the next requeue; Targets are transient candidate
+// coordinates that are not members of the durable topology cache yet. They
+// accelerate corroboration only and never become desired routing by themselves.
+type MonitorRequest struct {
+	Next    bool
+	Targets map[string]string
+}
+
 // Decision is the complete verdict of one pass: role targets, the status
 // projection, and the requeue pace. apply and runtime execute it without
 // recomputing any of it.
@@ -95,7 +104,11 @@ type Decision struct {
 	// Now is the reconcile clock reading (the snapshot's time). apply stamps
 	// it on a newly published generation so the operator's T2 reclaim can
 	// measure from publish time, not Pod age.
-	Now          time.Time
+	Now time.Time
+	// Monitor requests one direct monitor fact on the next generic fast
+	// requeue. It is already collapsed from scenario verdicts, so runtime does
+	// not inspect topology state or name a scenario.
+	Monitor      MonitorRequest
 	RequeueAfter time.Duration
 }
 
@@ -109,6 +122,7 @@ func Decide(s observe.Snapshot) Decision {
 	if s.Resource == nil {
 		return d
 	}
+	health := DecideHealth(s)
 	d.Contract = DecideAgentContract(s)
 	d.Upgrade = DecideAgentUpgrade(s, d.Contract)
 	d.Workloads = d.Upgrade.Workloads
@@ -120,7 +134,7 @@ func Decide(s observe.Snapshot) Decision {
 	// but never interpreted by this function.
 	d.Evidence = DecideEvidence(s)
 	blueGreen := DecideBlueGreen(s, d.Evidence)
-	writer := DecideWriter(s, d.Evidence, blueGreen)
+	writer := decideWriter(s, d.Evidence, blueGreen, health)
 	// Writer payload owner, one per pass: blue/green confirmed > failover
 	// > steady. The merge reads verdict fields only.
 	if blueGreen.OwnsWriter && !blueGreen.Suspected {
@@ -131,7 +145,7 @@ func Decide(s observe.Snapshot) Decision {
 		// confirmed one fires the switch.
 		d.Writer = writer.Target
 	}
-	readers := DecideReaders(s, d.Evidence, d.Writer, writer)
+	readers := decideReaders(s, d.Evidence, d.Writer, writer, health)
 	var readerEvents []logging.Event
 	// Reader payload owner: the blue/green jump outranks the
 	// failover window's swap, which outranks the reader machine.
@@ -193,11 +207,26 @@ func Decide(s observe.Snapshot) Decision {
 	if d.Reader.Publish {
 		d.Events = append(d.Events, readerEvents...)
 	}
-	d.Status = projectStatus(s, d, writer, readers, blueGreen)
+	d.Status = projectStatus(s, d, writer, readers, blueGreen, health)
+	d.Monitor = MonitorRequest{
+		Next:    writer.Tick > 0 || blueGreen.Tick > 0,
+		Targets: copyMonitorTargets(writer.MonitorTargets),
+	}
 	// Pace is a control output too: the fastest scenario tick wins over
 	// the steady cadence.
 	d.RequeueAfter = fastestTick(d.RequeueAfter, writer.Tick, blueGreen.Tick, reclaimTick)
 	return d
+}
+
+func copyMonitorTargets(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for name, endpoint := range in {
+		out[name] = endpoint
+	}
+	return out
 }
 
 // fastestTick picks the shortest positive duration.
@@ -250,15 +279,17 @@ func mergedDatabase(cr *v1alpha1.PgBouncerAurora, role string) map[string]string
 
 // projectStatus composes the status projection from the snapshot and the
 // scenario verdicts. Copy-only downstream: apply stamps the generations.
-func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers ReaderVerdict, blueGreen BlueGreenVerdict) v1alpha1.PgBouncerAuroraStatus {
+func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers ReaderVerdict, blueGreen BlueGreenVerdict, health HealthVerdict) v1alpha1.PgBouncerAuroraStatus {
 	fallback := readerFallbackStatus(s, d.Reader, d.Writer, writer, blueGreen)
+	cachedWriter, cachedReaders := projectedTopologyCache(s, d.Evidence)
 	return v1alpha1.PgBouncerAuroraStatus{
 		ObservedGeneration: s.Resource.Generation,
 		Topology: v1alpha1.TopologyStatus{
 			Confidence: d.Evidence.Confidence,
-			Writer:     d.Evidence.Writer,
-			Readers:    append([]string(nil), d.Evidence.Readers...),
+			Writer:     cachedWriter,
+			Readers:    cachedReaders,
 			Conflicts:  append([]string(nil), d.Evidence.Conflicts...),
+			Health:     healthForTopology(health, cachedWriter, cachedReaders, writer),
 			Streaks:    readers.Streaks,
 		},
 		Failover:  failoverStatus(writer),
@@ -283,6 +314,59 @@ func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers
 		AgentUpgrade:   projectAgentUpgrade(s, d.Upgrade),
 		Conditions:     statusConditions(s, d.Evidence, fallback, d.Contract),
 	}
+}
+
+// projectedTopologyCache updates the durable monitor input only with a safe
+// topology verdict. A monitor-only or untrusted pass still reports its current
+// confidence/conflicts, but it must never erase the last member set that the
+// independent monitor worker needs on its next due tick.
+func projectedTopologyCache(s observe.Snapshot, evidence EvidenceVerdict) (string, []string) {
+	if proceedable(evidence) {
+		return evidence.Writer, append([]string(nil), evidence.Readers...)
+	}
+	return s.Resource.Status.Topology.Writer, append([]string(nil), s.Resource.Status.Topology.Readers...)
+}
+
+// healthForTopology keeps direct-monitor facts only for durable monitor
+// targets. An active failover window additionally retains its old/new writer
+// coordinates until settlement, so monitor can verify the old writer's return
+// even while discovery has not listed it as a reader yet.
+func healthForTopology(health HealthVerdict, writer string, readers []string, failover WriterVerdict) map[string]v1alpha1.InstanceHealthStatus {
+	names := map[string]bool{}
+	if writer != "" {
+		names[writer] = true
+	}
+	for _, name := range readers {
+		if name != "" {
+			names[name] = true
+		}
+	}
+	if failover.WindowOpen {
+		if failover.OldWriter != "" {
+			names[failover.OldWriter] = true
+		}
+		if failover.NewWriter != "" {
+			names[failover.NewWriter] = true
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	result := map[string]v1alpha1.InstanceHealthStatus{}
+	for name := range names {
+		status, ok := health.Status[name]
+		if !ok {
+			continue
+		}
+		if status.LastObservedAt != nil {
+			status.LastObservedAt = status.LastObservedAt.DeepCopy()
+		}
+		result[name] = status
+	}
+	if len(result) == 0 {
+		return nil
+	}
+	return result
 }
 
 func projectAgentUpgrade(s observe.Snapshot, verdict AgentUpgradeVerdict) v1alpha1.AgentUpgradeStatus {

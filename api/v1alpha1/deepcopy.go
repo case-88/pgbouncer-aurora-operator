@@ -335,6 +335,7 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 	*out = *in
 	out.Topology.Readers = copyStringSlice(in.Topology.Readers)
 	out.Topology.Conflicts = copyStringSlice(in.Topology.Conflicts)
+	out.Topology.Health = copyHealthMap(in.Topology.Health)
 	out.Topology.Streaks.ReaderMissing = copyInt32Map(in.Topology.Streaks.ReaderMissing)
 	out.Topology.Streaks.ReaderMissingSince = copyTimeMap(in.Topology.Streaks.ReaderMissingSince)
 	out.Desired.Writer.Hosts = copyStringSlice(in.Desired.Writer.Hosts)
@@ -406,6 +407,20 @@ func copyTimeMap(in map[string]metav1.Time) map[string]metav1.Time {
 	out := make(map[string]metav1.Time, len(in))
 	for k, v := range in {
 		out[k] = v
+	}
+	return out
+}
+
+func copyHealthMap(in map[string]InstanceHealthStatus) map[string]InstanceHealthStatus {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]InstanceHealthStatus, len(in))
+	for key, value := range in {
+		if value.LastObservedAt != nil {
+			value.LastObservedAt = value.LastObservedAt.DeepCopy()
+		}
+		out[key] = value
 	}
 	return out
 }

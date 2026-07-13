@@ -192,6 +192,7 @@ spec:
       volumes: []
       # Optional per-role PDB. Set exactly one of minAvailable/maxUnavailable.
       podDisruptionBudget:
+        # minAvailable: 1 # Use this instead of maxUnavailable, never both.
         maxUnavailable: 1
         unhealthyPodEvictionPolicy: IfHealthyBudget
 
@@ -252,14 +253,29 @@ spec:
       appProtocol: postgresql
       # nodePort: 30433
       sessionAffinity: None
+      # sessionAffinityConfig:
+      #   clientIP:
+      #     timeoutSeconds: 10800 # Requires sessionAffinity: ClientIP.
       internalTrafficPolicy: Cluster
       externalTrafficPolicy: Cluster
+      # loadBalancerClass: example.internal/lb # LoadBalancer only; immutable.
       loadBalancerSourceRanges: []
+      # allocateLoadBalancerNodePorts: false # LoadBalancer only.
+      # healthCheckNodePort: 30556 # LoadBalancer + externalTrafficPolicy: Local only.
       externalIPs: []
       ipFamilyPolicy: SingleStack
       ipFamilies: [IPv4]
+      # externalDNS:
+      #   hostnames: ["reader.example.test"]
+      #   target: "lb.example.test"
+      #   ttl: 60
 
   topologyPolicy:
+    # Consecutive direct-monitor failures/successes required to move one
+    # backend through Unknown -> Healthy -> Unhealthy. These counters persist
+    # in status so an operator restart does not reset the threshold.
+    failureThreshold: 3
+    recoveryThreshold: 2
     # A normal missing reader must satisfy both gates before removal. An RDS
     # `deleting` fact removes it immediately.
     removeAfterMissingCount: 3

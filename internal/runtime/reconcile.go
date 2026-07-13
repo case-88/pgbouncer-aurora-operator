@@ -61,6 +61,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// the Decision's ordered, durable steps; nothing here looks at the
 	// snapshot or assembles scenario order.
 	decision := control.Decide(snapshot)
+	if r.Scheduler != nil && decision.Monitor.Next {
+		// A generic control output arms the next RequeueAfter pass with a
+		// monitor fact. This pump does not know which scenario asked for it.
+		r.Scheduler.ArmMonitor(req.NamespacedName, decision.Monitor.Targets)
+	}
 	if err := apply.Apply(ctx, r.Client, cr, decision); err != nil {
 		return ctrl.Result{}, err
 	}

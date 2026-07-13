@@ -63,6 +63,10 @@ func acceptanceCR() *v1alpha1.PgBouncerAurora {
 		Spec: v1alpha1.PgBouncerAuroraSpec{
 			Discovery: v1alpha1.DiscoverySpec{ClusterName: "sample-cluster", Port: 5432},
 			Agent:     v1alpha1.AgentSpec{Image: "agent:test"},
+			// Acceptance scenarios focus on topology transitions. Health default
+			// hysteresis is verified by control tests, so these fixtures request
+			// one-pass confirmation explicitly.
+			TopologyPolicy: v1alpha1.TopologyPolicySpec{RecoveryThreshold: 1},
 			PgBouncer: v1alpha1.PgBouncerSpec{
 				Image:  "pgbouncer:test",
 				Config: v1alpha1.PgBouncerConfigSpec{PgBouncer: map[string]string{"pool_mode": "transaction"}},

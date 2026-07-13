@@ -38,16 +38,14 @@ func splitNames(raw string) []string {
 func main() {
 	var metricsAddr, probeAddr string
 	var enableLeaderElection bool
-	var rdsRatePerSecond, workers int
+	var rdsRatePerSecond, workers, monitorWorkersPerCR int
 	var rdsRefreshInterval, rdsBlueGreenInterval, rdsUrgentInterval, rdsAPITimeout time.Duration
-	var baseInterval, discoveryInterval, discoveryTimeout, monitorTimeout time.Duration
+	var baseInterval, discoveryInterval, discoveryTimeout, monitorInterval, monitorTimeout time.Duration
 	var watchNamespace, watchNames, rdsAPIRegion string
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "metrics endpoint address")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "health probe endpoint address")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", true, "enable leader election")
-	// Cadences/timeouts common to every CR are operator flags, never CR
-	// fields. Monitor interval/threshold flags have no consumer: the reader
-	// missing counter carries that meaning, so no unused flag is exposed.
+	// Cadences/timeouts common to every CR are operator flags, never CR fields.
 	flag.DurationVar(&baseInterval, "base-interval", time.Second,
 		"central scheduler tick: the fixed rate at which due CRs are enqueued and the RDS cache worker runs")
 	flag.DurationVar(&discoveryInterval, "discovery-interval", 3*time.Second,
@@ -56,6 +54,10 @@ func main() {
 		"per-attempt SQL discovery timeout")
 	flag.DurationVar(&monitorTimeout, "monitor-timeout", 3*time.Second,
 		"per-host direct check timeout")
+	flag.DurationVar(&monitorInterval, "monitor-interval", 10*time.Second,
+		"steady per-CR direct monitor cadence; fast control windows request extra probes")
+	flag.IntVar(&monitorWorkersPerCR, "monitor-workers-per-cr", observe.DefaultMonitorWorkersPerCR,
+		"maximum concurrent direct monitor checks within one CR lane")
 	flag.IntVar(&workers, "workers", 4,
 		"per-CR reconcile concurrency (MaxConcurrentReconciles)")
 	flag.StringVar(&watchNamespace, "watch-namespace", "",
@@ -139,6 +141,7 @@ func main() {
 		Now:               time.Now,
 		BaseInterval:      baseInterval,
 		DiscoveryInterval: discoveryInterval,
+		MonitorInterval:   monitorInterval,
 		WatchNames:        managedNames,
 	}
 	reconciler := &appruntime.Reconciler{
@@ -146,15 +149,21 @@ func main() {
 		Workers:    workers,
 		WatchNames: managedNames,
 		Observer: observe.Observer{
-			Client:               manager.GetClient(),
-			SQL:                  observe.SQLDiscovery{Client: manager.GetClient(), Timeout: discoveryTimeout},
-			Hosts:                observe.HostChecks{Client: manager.GetClient(), Timeout: monitorTimeout},
+			Client: manager.GetClient(),
+			SQL:    observe.SQLDiscovery{Client: manager.GetClient(), Timeout: discoveryTimeout},
+			Hosts: observe.HostChecks{
+				Client:  manager.GetClient(),
+				Timeout: monitorTimeout,
+				Workers: monitorWorkersPerCR,
+			},
 			RDS:                  rdsDiscovery,
 			Now:                  time.Now,
 			DiscoveryInterval:    discoveryInterval,
+			MonitorInterval:      monitorInterval,
 			RDSRefreshInterval:   rdsRefreshInterval,
 			RDSBlueGreenInterval: rdsBlueGreenInterval,
 			UpgradeTriggers:      scheduler,
+			ObservationTriggers:  scheduler,
 			ManagerSelf:          managerSelf,
 		},
 		Scheduler: scheduler,

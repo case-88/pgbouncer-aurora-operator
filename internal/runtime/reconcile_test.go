@@ -147,6 +147,80 @@ func TestSchedulerEnqueuesDueCRsOnce(t *testing.T) {
 	}
 }
 
+func TestSchedulerSeparatesDiscoveryAndMonitorCadence(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	cr := v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sample"}}
+	key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
+	s := &Scheduler{DiscoveryInterval: 3 * time.Second, MonitorInterval: 10 * time.Second}
+
+	drainOne := func() {
+		t.Helper()
+		select {
+		case event := <-s.channel():
+			if event.Object.GetNamespace() != cr.Namespace || event.Object.GetName() != cr.Name {
+				t.Fatalf("scheduled %s/%s, want %s/%s", event.Object.GetNamespace(), event.Object.GetName(), cr.Namespace, cr.Name)
+			}
+		default:
+			t.Fatal("expected a scheduled reconcile")
+		}
+	}
+
+	s.enqueueDue([]v1alpha1.PgBouncerAurora{cr}, now)
+	drainOne()
+	if trigger := s.TakeObservationTrigger(key); !trigger.DiscoveryDue || !trigger.MonitorDue {
+		t.Fatalf("first due trigger = %#v, want both lanes", trigger)
+	}
+
+	s.enqueueDue([]v1alpha1.PgBouncerAurora{cr}, now.Add(3*time.Second))
+	drainOne()
+	if trigger := s.TakeObservationTrigger(key); !trigger.DiscoveryDue || trigger.MonitorDue {
+		t.Fatalf("discovery-only trigger = %#v", trigger)
+	}
+
+	s.enqueueDue([]v1alpha1.PgBouncerAurora{cr}, now.Add(10*time.Second))
+	drainOne()
+	if trigger := s.TakeObservationTrigger(key); !trigger.DiscoveryDue || !trigger.MonitorDue {
+		t.Fatalf("overlapping due trigger = %#v, want both lanes", trigger)
+	}
+}
+
+func TestSchedulerPromptsFirstMonitorForUnobservedCachedMember(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	cr := v1alpha1.PgBouncerAurora{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sample"},
+		Status:     v1alpha1.PgBouncerAuroraStatus{Topology: v1alpha1.TopologyStatus{Writer: "db-1"}},
+	}
+	key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
+	s := &Scheduler{
+		DiscoveryInterval: time.Hour,
+		MonitorInterval:   time.Hour,
+		lastDiscovery:     map[types.NamespacedName]time.Time{key: now},
+		lastMonitor:       map[types.NamespacedName]time.Time{key: now},
+	}
+
+	s.enqueueDue([]v1alpha1.PgBouncerAurora{cr}, now.Add(time.Second))
+	select {
+	case <-s.channel():
+	default:
+		t.Fatal("a cache member without health must request its first monitor")
+	}
+	if trigger := s.TakeObservationTrigger(key); trigger.DiscoveryDue || !trigger.MonitorDue {
+		t.Fatalf("first health trigger = %#v, want monitor only", trigger)
+	}
+}
+
+func TestSchedulerArmedMonitorIsOneShot(t *testing.T) {
+	key := types.NamespacedName{Namespace: "default", Name: "sample"}
+	s := &Scheduler{}
+	s.ArmMonitor(key, map[string]string{"db-2": "db-2.example"})
+	if trigger := s.TakeObservationTrigger(key); !trigger.MonitorDue || trigger.DiscoveryDue || trigger.MonitorTargets["db-2"] != "db-2.example" {
+		t.Fatalf("armed trigger = %#v", trigger)
+	}
+	if trigger := s.TakeObservationTrigger(key); trigger.DiscoveryDue || trigger.MonitorDue || len(trigger.MonitorTargets) != 0 {
+		t.Fatalf("armed monitor must be consumed once, got %#v", trigger)
+	}
+}
+
 func TestSchedulerIssuesStartupUpgradeTriggerExactlyOnce(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	cr := v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sample"}}

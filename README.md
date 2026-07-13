@@ -1,0 +1,127 @@
+# pgbouncer-aurora-operator
+
+Aurora PostgreSQL의 writer/reader 토폴로지를 감시하고, 두 개의 고정
+PgBouncer data plane에 backend host 목록만 반영하는 Kubernetes operator입니다.
+
+```text
+application
+  |-- <cr>-writer Service -> <cr>-writer Deployment -> current Aurora writer
+  `-- <cr>-reader Service -> <cr>-reader Deployment -> Aurora reader host list
+```
+
+Topology change는 Service selector, Pod label, Deployment replica를 바꾸지
+않습니다. operator가 Desired ConfigMap generation을 발행하면 in-pod
+config-agent가 PgBouncer의 backend 설정을 적용합니다.
+
+## 구조
+
+코드는 다음 네 계층을 지킵니다.
+
+```text
+observe -> control -> apply -> runtime
+facts      pure plan   writes   pump/schedule
+```
+
+- `observe`는 Kubernetes, SQL discovery, direct monitor, RDS API의 사실만
+  모읍니다.
+- `control`은 순수 함수로 하나의 Decision을 만들고, failover, reader set,
+  fallback, blue/green의 우선순위를 결정합니다.
+- `apply`는 ConfigMap, fixed Deployment/Service/PDB, status만 반영합니다.
+- `runtime`은 `load -> observe -> control -> apply` 순서와 scheduler를
+  실행할 뿐 topology를 다시 판단하지 않습니다.
+
+## 관측과 health
+
+SQL discovery와 direct monitor는 독립 lane입니다.
+
+- discovery는 `spec.discovery.clusterName`과 `endpointDomain`에서 writer
+  cluster endpoint를 만들고, 실패하면 reader cluster endpoint로
+  `aurora_replica_status()`를 재시도합니다. 기본 cadence는 `3s`입니다.
+- monitor는 durable `status.topology.writer/readers` cache의 instance를
+  직접 probe합니다. 기본 cadence는 `10s`입니다.
+- `spec.topologyPolicy.failureThreshold`과 `recoveryThreshold`는 한 backend가
+  `Unknown -> Healthy -> Unhealthy`로 이동하는 연속 probe 횟수입니다.
+  기본값은 `3`과 `2`이며 counters는 status에 저장됩니다.
+- failover/blue-green window는 control이 100ms fast direct-monitor 요청을
+  낼 수 있습니다. RDS가 먼저 발견한 writer 후보 endpoint는 probe를
+  가속할 뿐, probe 또는 SQL corroboration 전에는 routing target이 아닙니다.
+
+`--workers`는 동시에 reconcile하는 CR 수입니다. 한 CR의 direct monitor
+fan-out은 `--monitor-workers-per-cr`으로 제한하며 기본값은 `10`입니다.
+따라서 최대 direct probe 동시성은 대략 두 값의 곱입니다.
+
+RDS API는 모든 CR에 대해 operator가 관리합니다. 중앙 scheduler가
+`status.rds` cache를 채우고, urgent reader admission/window 확인도 같은
+operator-wide ticket와 timeout 아래 수행합니다. API timeout, rate-limit,
+실패는 관측 결과이지 topology를 자동 freeze하라는 명령이 아닙니다.
+
+## 설치
+
+`deploy/`는 namespace-scoped 예시입니다. 실제 image와 Secret placeholder를
+바꾼 뒤 다음 순서로 적용합니다.
+
+```bash
+kubectl apply -f deploy/crd.yaml
+kubectl apply -f deploy/serviceaccount.yaml
+kubectl apply -f deploy/role.yaml
+kubectl apply -f deploy/rolebinding.yaml
+kubectl apply -f deploy/agent-rbac.yaml
+kubectl apply -f deploy/secrets.yaml
+kubectl apply -f deploy/operator.yaml
+kubectl apply -f deploy/cr.yaml
+```
+
+`deploy/cr.yaml`은 모든 현재 CR field를 기본값 또는 주석 예시로 담습니다.
+사용자 template의 workload/service 옵션은 common -> writer/reader 순서로
+merge됩니다. operator-owned selector, role label, required container/mount,
+ConfigMap/Secret/socket volume은 덮어쓸 수 없습니다. 충돌은 부분 적용 없이
+reconcile error로 끝납니다.
+
+## Agent와 contract
+
+agent image와 contract dialect는 별개입니다.
+
+- `spec.agent.image`가 비어 있으면 leader manager Pod의 실제 image를 target으로
+  사용합니다.
+- `None`은 기존 Deployment image를 바꾸지 않습니다. image drift는 Warning으로
+  보이지만 공통 contract가 있으면 topology control은 계속합니다.
+- `Rollout`은 승인된 campaign에서 writer와 reader를 함께 Kubernetes rollout합니다.
+- `Smart`은 reader가 image, latest revision, Pod readiness, Desired ack에
+  수렴한 뒤 writer를 rollout합니다.
+- campaign 시작은 process startup 한 번 또는 `upgradeWindow` cron occurrence뿐입니다.
+  topology event, Pod watch, health 변화는 새 campaign을 시작하지 못합니다.
+- live agent와 operator가 공통 contract dialect를 찾지 못하면 Desired publish와
+  일반 mutation은 freeze합니다. observe와 status는 계속합니다.
+
+지원 contract window, versioning, upgrade 의미의 정본은
+[CONTRACT.md](CONTRACT.md)입니다.
+
+## 상태와 로그
+
+operator는 `/status`, `/status/`, `/status.json`을 제공합니다. `status`에는
+arbitrated topology, per-instance health counter, active transition, RDS cache,
+Desired generation, agent convergence가 투영됩니다. phase는 관측용이며,
+health/missing counter와 active window coordinate만 restart-safe decision fact입니다.
+
+로그는 JSON zap 형식이 기본입니다. 정상 steady pass는 로그를 만들지 않고,
+state change, published generation, hold/freeze, observation failure처럼 운영자가
+행동할 사건만 구조화 field와 함께 기록합니다.
+
+## 개발
+
+```bash
+go test ./...
+go test -race ./...
+go vet ./...
+go build ./...
+```
+
+CRD는 `api/v1alpha1`의 kubebuilder marker에서 생성합니다. 다음 고정 버전의
+출력이 `deploy/crd.yaml`과 같아야 합니다.
+
+```bash
+go run sigs.k8s.io/controller-tools/cmd/controller-gen@v0.19.0 \
+  crd:crdVersions=v1 paths=./api/v1alpha1 output:stdout > deploy/crd.yaml
+```
+
+이 프로젝트의 상세 설계와 코드 경계는 planning 문서를 기준으로 유지합니다.

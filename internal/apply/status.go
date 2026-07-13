@@ -13,8 +13,8 @@ import (
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 )
 
-// WriteCheckpoint durably records the window facts — topology streaks and
-// the failover and blue/green coordinate records — before apply touches
+// WriteCheckpoint durably records the window facts — topology health/streaks
+// and the failover and blue/green coordinate records — before apply touches
 // any ConfigMap. Only these fields are written: the
 // generation-dependent parts are not known until the publishes run. A
 // crash after this and before the publish leaves the next pass able to
@@ -27,6 +27,7 @@ func WriteCheckpoint(ctx context.Context, c client.Client, cr *v1alpha1.PgBounce
 		return fmt.Errorf("read cr for checkpoint: %w", err)
 	}
 	next := fresh.Status
+	next.Topology.Health = projected.Topology.Health
 	next.Topology.Streaks = projected.Topology.Streaks
 	next.Failover = projected.Failover
 	next.BlueGreen = projected.BlueGreen
