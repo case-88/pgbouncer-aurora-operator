@@ -79,7 +79,7 @@ type BlueGreenVerdict struct {
 // published, because per-pass re-derivation needs no memory.
 func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerdict {
 	prior := s.Resource.Status.BlueGreen
-	fresh := s.RDS.Outcome == observe.RDSOutcomeSuccess
+	fresh := liveRDS(s)
 	view := effectiveGreenView(s)
 
 	// The switch-state sources. Source 0 rides the discovery connection
@@ -651,8 +651,16 @@ func greenWriteOpen(s observe.Snapshot) bool {
 // coordinates (so Prepared/Suspected and the fast tick survive Skipped
 // passes and restarts).
 func deploymentKnown(s observe.Snapshot, view observe.BlueGreenObservation) bool {
-	fresh := s.RDS.Outcome == observe.RDSOutcomeSuccess
+	fresh := liveRDS(s)
 	return (fresh && s.RDS.BlueGreen.Exists) || len(view.GreenInstances) > 0
+}
+
+// liveRDS is deliberately narrower than a Fresh status.rds cache. Cached RDS
+// metadata can support ordinary topology evidence, but it cannot confirm or
+// complete an active Blue/Green window whose state may have changed since the
+// periodic describe. Those transitions require the window's urgent call.
+func liveRDS(s observe.Snapshot) bool {
+	return s.RDS.Outcome == observe.RDSOutcomeSuccess && !s.RDS.FromCache
 }
 
 // effectiveGreenView overlays durable coordinates onto an incomplete RDS
@@ -678,7 +686,7 @@ func effectiveGreenView(s observe.Snapshot) observe.BlueGreenObservation {
 // It is not a topology cache: it retains only coordinates to re-probe.
 func projectGreen(s observe.Snapshot) []v1alpha1.GreenInstanceStatus {
 	view := s.RDS.BlueGreen
-	fresh := s.RDS.Outcome == observe.RDSOutcomeSuccess
+	fresh := liveRDS(s)
 	if fresh && view.Exists && len(view.GreenInstances) > 0 {
 		names := make([]string, 0, len(view.GreenInstances))
 		for name := range view.GreenInstances {
@@ -710,7 +718,7 @@ func projectWritableGreenWriter(s observe.Snapshot, bg BlueGreenVerdict) *v1alph
 	if s.Resource == nil || bg.Phase == BlueGreenCompleted {
 		return nil
 	}
-	fresh := s.RDS.Outcome == observe.RDSOutcomeSuccess
+	fresh := liveRDS(s)
 	rawView := s.RDS.BlueGreen
 	if fresh && rawView.Checked && (!rawView.Exists || rawView.Status == blueGreenCompleted || rawView.Status == blueGreenFailed) {
 		return nil

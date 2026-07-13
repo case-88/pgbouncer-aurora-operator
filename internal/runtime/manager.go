@@ -69,11 +69,17 @@ func (r *Reconciler) SetupWithManager(manager ctrl.Manager) error {
 		}
 	}
 	if r.Scheduler != nil {
-		// The central tick feeds the same workqueue as the watches; the
-		// scheduler loops run leader-only via mgr.Add.
+		// The central tick feeds the same workqueue as the watches. The
+		// periodic RDS worker is a separate leader-only runnable so a slow AWS
+		// call cannot delay scheduler cadence.
 		b = b.WatchesRawSource(r.Scheduler.Source())
 		if err := manager.Add(r.Scheduler); err != nil {
 			return err
+		}
+		if r.Scheduler.RDSWorker != nil {
+			if err := manager.Add(r.Scheduler.RDSWorker); err != nil {
+				return err
+			}
 		}
 	}
 	return b.Complete(scopedReconciler(r.WatchNames, r))

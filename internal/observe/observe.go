@@ -18,7 +18,7 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 )
 
-// SQLDiscoverer, HostMonitor, and RDSObserver are the injected external
+// SQLDiscoverer, HostMonitor, and RDS observers are the injected external
 // observation sources. Fakes satisfy them in tests; the real
 // implementations live in sql.go, monitor.go, and rds.go.
 type SQLDiscoverer interface {
@@ -30,14 +30,22 @@ type HostMonitor interface {
 	Check(ctx context.Context, cr *v1alpha1.PgBouncerAurora, endpoints map[string]string, port int32) MonitorObservation
 }
 
-// RDSObserver reads the RDS control-plane view.
-type RDSObserver interface {
-	Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) RDSObservation
+// RDSWindowObserver supplies the one bounded RDS observation allowed inline
+// during reconcile: an already-open failover or Blue/Green window. Ordinary
+// periodic RDS reads belong to runtime's central worker.
+type RDSWindowObserver interface {
+	ObserveWindowUrgent(ctx context.Context, cr *v1alpha1.PgBouncerAurora) RDSObservation
 }
 
-// ReaderAdmissionRDSObserver is an optional urgent-read capability. The
-// regular RDSObserver remains sufficient for tests and for any future source
-// that cannot make an inline admission read.
+// RDSPeriodicObserver is the central worker's dependency. Splitting the two
+// interfaces makes an ordinary reconcile unable to start a periodic AWS call.
+type RDSPeriodicObserver interface {
+	ObservePeriodic(ctx context.Context, cr *v1alpha1.PgBouncerAurora) RDSObservation
+}
+
+// ReaderAdmissionRDSObserver is an optional urgent-read capability. The window
+// observer remains sufficient for tests and for any future source that cannot
+// make an inline admission read.
 type ReaderAdmissionRDSObserver interface {
 	ObserveReaderAdmission(ctx context.Context, cr *v1alpha1.PgBouncerAurora) RDSObservation
 }
@@ -115,7 +123,7 @@ type Observer struct {
 	Client client.Client
 	SQL    SQLDiscoverer
 	Hosts  HostMonitor
-	RDS    RDSObserver
+	RDS    RDSWindowObserver
 	Now    func() time.Time
 	// UpgradeTriggers supplies startup checks and startup/cron campaign
 	// authorizations. It is absent in unit tests and ordinary reconciles,
@@ -161,10 +169,11 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 			s.Manager = s.UpgradeTrigger.Manager
 		}
 	}
-	// SQL discovery, direct monitoring, and the RDS control-plane view are
-	// independent read lanes. Monitor consumes the durable member cache from
-	// status, never this pass's discovery result, so a slow cluster endpoint
-	// cannot delay direct checks of every known instance.
+	// SQL discovery and direct monitoring are independent read lanes. Monitor
+	// consumes the durable member cache from status, never this pass's discovery
+	// result, so a slow cluster endpoint cannot delay direct checks of every
+	// known instance. Ordinary RDS data is also read from that durable cache;
+	// only an already-open window can add one inline urgent observation.
 	discoveryDone := make(chan DiscoveryObservation, 1)
 	if o.SQL != nil && trigger.DiscoveryDue {
 		go func() { discoveryDone <- o.SQL.Discover(ctx, cr) }()
@@ -173,20 +182,15 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	if o.Hosts != nil && trigger.MonitorDue {
 		go func() { monitorDone <- o.monitor(ctx, cr, trigger.MonitorTargets) }()
 	}
-	rdsDone := make(chan RDSObservation, 1)
-	if o.RDS != nil {
-		go func() { rdsDone <- o.RDS.Observe(ctx, cr) }()
-	}
 	if o.SQL != nil && trigger.DiscoveryDue {
 		s.Discovery = <-discoveryDone
 	}
-	// A pass whose live call did not run (Busy/Skipped — the ticket
-	// cadence, kept warm by the central worker) reads the durable
-	// status.rds cache instead, Fresh-gated by refreshedAt;
-	// a stale cache is NOT promoted — the denial outcome stands and the
-	// consumers abstain.
-	if o.RDS != nil {
-		s.RDS = o.mergeRDSCache(cr, <-rdsDone, s.Now)
+	// Ordinary passes read status.rds only. An open window receives a current
+	// supplemental observation, but a Busy/Skipped urgent request must not
+	// promote the periodic cache into current switch evidence.
+	s.RDS = o.mergeRDSCache(cr, RDSObservation{Outcome: RDSOutcomeSkipped}, s.Now)
+	if o.RDS != nil && rdsWindowOpen(cr) {
+		s.RDS = o.mergeWindowRDS(cr, o.RDS.ObserveWindowUrgent(ctx, cr), s.Now)
 	}
 	if o.Hosts != nil && trigger.MonitorDue {
 		s.Monitor = <-monitorDone
@@ -243,6 +247,13 @@ func (o Observer) observeReaderAdmissionRDS(ctx context.Context, cr *v1alpha1.Pg
 		return
 	}
 	s.RDS = o.mergeRDSCache(cr, admission.ObserveReaderAdmission(ctx, cr), s.Now)
+}
+
+// rdsWindowOpen is a scheduling fact from durable coordinates, not a
+// scenario verdict. The current pass may supplement only a window that a
+// preceding control decision checkpointed.
+func rdsWindowOpen(cr *v1alpha1.PgBouncerAurora) bool {
+	return cr != nil && (cr.Status.BlueGreen.Source != "" || cr.Status.Failover.OldWriter != "")
 }
 
 // readerAdmissionNeedsUrgent is an observation scheduling fact, deliberately
@@ -306,6 +317,17 @@ func activeAgentUpgrade(status v1alpha1.AgentUpgradeStatus) bool {
 // while the cache is Fresh — a stale cache abstains, and a Timeout or
 // Failed live call keeps its failure fact rather than being papered over.
 func (o Observer) mergeRDSCache(cr *v1alpha1.PgBouncerAurora, live RDSObservation, now time.Time) RDSObservation {
+	return o.mergeRDS(cr, live, now, true)
+}
+
+// mergeWindowRDS deliberately refuses periodic-cache fallback. An open
+// transition needs a current RDS answer or an explicit abstention; a five
+// minute cache may describe a finished or different switch.
+func (o Observer) mergeWindowRDS(cr *v1alpha1.PgBouncerAurora, live RDSObservation, now time.Time) RDSObservation {
+	return o.mergeRDS(cr, live, now, false)
+}
+
+func (o Observer) mergeRDS(cr *v1alpha1.PgBouncerAurora, live RDSObservation, now time.Time, allowCache bool) RDSObservation {
 	if live.Outcome == RDSOutcomeSuccess {
 		// A steady refresh skips the B/G lookup between its longer cadence
 		// (Checked=false means "not looked") — a fresh
@@ -318,18 +340,11 @@ func (o Observer) mergeRDSCache(cr *v1alpha1.PgBouncerAurora, live RDSObservatio
 		}
 		return live
 	}
-	if live.Outcome != RDSOutcomeBusy && live.Outcome != RDSOutcomeSkipped {
+	if !allowCache || (live.Outcome != RDSOutcomeBusy && live.Outcome != RDSOutcomeSkipped) {
 		return live
 	}
 	cache := cr.Status.RDS
-	if cache.RefreshedAt == nil {
-		return live
-	}
-	window := o.RDSRefreshInterval
-	if window <= 0 {
-		window = DefaultRDSRefreshInterval
-	}
-	if now.Sub(cache.RefreshedAt.Time) >= window {
+	if !o.rdsCacheFresh(cr, now) {
 		return live
 	}
 	out := RDSObservation{
@@ -344,6 +359,20 @@ func (o Observer) mergeRDSCache(cr *v1alpha1.PgBouncerAurora, live RDSObservatio
 		out.BlueGreen = bg
 	}
 	return out
+}
+
+// rdsCacheFresh is the sole freshness rule for core RDS cache facts. It is
+// shared by snapshot composition and monitor target rendering so an expired
+// endpoint can neither influence control nor replace composed instance DNS.
+func (o Observer) rdsCacheFresh(cr *v1alpha1.PgBouncerAurora, now time.Time) bool {
+	if cr == nil || cr.Status.RDS.RefreshedAt == nil {
+		return false
+	}
+	window := o.RDSRefreshInterval
+	if window <= 0 {
+		window = DefaultRDSRefreshInterval
+	}
+	return now.Sub(cr.Status.RDS.RefreshedAt.Time) < window
 }
 
 // cachedBlueGreen answers exists/status from the durable B/G cache while
@@ -545,13 +574,13 @@ func instancesFromCache(cached map[string]v1alpha1.RDSInstanceStatus) map[string
 // may replace a cache member's DNS endpoint, but never introduces an
 // RDS-only member into the monitor set.
 func monitorEndpoints(cr *v1alpha1.PgBouncerAurora) (map[string]string, int32) {
-	return monitorEndpointsWithTargets(cr, nil)
+	return monitorEndpointsWithTargets(cr, nil, true)
 }
 
 // monitorEndpointsWithTargets overlays one control-requested direct probe
 // coordinate on the durable cache. The extra target is deliberately
 // process-local: it accelerates verification but never promotes a member.
-func monitorEndpointsWithTargets(cr *v1alpha1.PgBouncerAurora, targets map[string]string) (map[string]string, int32) {
+func monitorEndpointsWithTargets(cr *v1alpha1.PgBouncerAurora, targets map[string]string, rdsFresh bool) (map[string]string, int32) {
 	endpoints := map[string]string{}
 	port := cr.Spec.Discovery.Port
 	if port <= 0 {
@@ -572,15 +601,17 @@ func monitorEndpointsWithTargets(cr *v1alpha1.PgBouncerAurora, targets map[strin
 	// role change, even if the current SQL result no longer lists it.
 	addComposed(cr.Status.Failover.OldWriter)
 	addComposed(cr.Status.Failover.NewWriter)
-	// RDS is a durable coordinate cache. It wins only for a known monitor
-	// target when AWS supplied a concrete endpoint for that same member.
-	for name, instance := range cr.Status.RDS.Instances {
-		if _, known := endpoints[name]; !known || instance.Endpoint == "" {
-			continue
-		}
-		endpoints[name] = instance.Endpoint
-		if instance.Port > 0 {
-			port = instance.Port
+	// RDS may enhance a known monitor target only while its core cache is
+	// Fresh. Once stale, composed instance DNS is safer than an old endpoint.
+	if rdsFresh {
+		for name, instance := range cr.Status.RDS.Instances {
+			if _, known := endpoints[name]; !known || instance.Endpoint == "" {
+				continue
+			}
+			endpoints[name] = instance.Endpoint
+			if instance.Port > 0 {
+				port = instance.Port
+			}
 		}
 	}
 	for name, endpoint := range targets {
@@ -596,7 +627,7 @@ func monitorEndpointsWithTargets(cr *v1alpha1.PgBouncerAurora, targets map[strin
 // probing follows the RDS merge in Observe because a fresh RDS call may have
 // supplied its coordinates for the first time in this pass.
 func (o Observer) monitor(ctx context.Context, cr *v1alpha1.PgBouncerAurora, targets map[string]string) MonitorObservation {
-	endpoints, port := monitorEndpointsWithTargets(cr, targets)
+	endpoints, port := monitorEndpointsWithTargets(cr, targets, o.rdsCacheFresh(cr, o.Now()))
 	return o.Hosts.Check(ctx, cr, endpoints, port)
 }
 

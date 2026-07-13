@@ -4,9 +4,9 @@
 // as a fresh observation. Durable-cache composition lives in observe.go;
 // this file reports only the live call or its denial/failure fact.
 //
-// The plan's periodic loop is realized here without a second data path:
-// every reconcile pass asks for a ticket, and the minimum interval turns
-// that stream of asks into a steady observation cadence.
+// The caller chooses an explicit lane. Periodic observation belongs to the
+// leader-only runtime worker; only an already-open topology window or reader
+// admission may make an inline urgent observation during reconcile.
 package observe
 
 import (
@@ -143,37 +143,44 @@ type RDSDiscovery struct {
 	apis map[string]RDSAPI
 }
 
-// Observe performs one ticketed, bounded observation of the CR's cluster.
-func (d *RDSDiscovery) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) RDSObservation {
+// ObservePeriodic performs the central worker's ticketed, bounded steady
+// observation. It never inspects topology-window state: normal refresh stays
+// a cache producer even while another reconcile is handling a transition.
+func (d *RDSDiscovery) ObservePeriodic(ctx context.Context, cr *v1alpha1.PgBouncerAurora) RDSObservation {
 	if cr == nil {
 		return RDSObservation{}
 	}
-	// The periodic path: the steady refresh interval floors every ask.
-	// The immediate path: while a window record (blue/green or failover —
-	// a durable coordinate fact in status, never a phase) says a switch is
-	// on, the shorter urgent floor applies on the same ticket authority.
-	urgent := cr.Status.BlueGreen.Source != "" || cr.Status.Failover.OldWriter != ""
 	floor := d.RefreshInterval
 	if floor <= 0 {
 		floor = DefaultRDSRefreshInterval
 	}
-	if urgent {
-		floor = d.UrgentInterval
-		if floor <= 0 {
-			floor = DefaultRDSUrgentInterval
-		}
-	}
 	// The Blue/Green lookup rides its own longer cadence: a
 	// steady refresh includes it only when the durable bluegreenRefreshedAt
-	// window has elapsed; an urgent pass (open window) always includes it.
+	// window has elapsed.
 	bgInterval := d.BlueGreenInterval
 	if bgInterval <= 0 {
 		bgInterval = DefaultRDSBlueGreenInterval
 	}
-	includeBG := urgent ||
+	includeBG :=
 		cr.Status.RDS.BluegreenRefreshedAt == nil ||
-		d.Now().Sub(cr.Status.RDS.BluegreenRefreshedAt.Time) >= bgInterval
-	return d.observe(ctx, cr, floor, includeBG, false, urgent)
+			d.Now().Sub(cr.Status.RDS.BluegreenRefreshedAt.Time) >= bgInterval
+	return d.observe(ctx, cr, floor, includeBG, false, false)
+}
+
+// ObserveWindowUrgent performs the current-pass supplemental observation for
+// an already-open failover or Blue/Green window. It uses the same ticket
+// authority as the periodic worker but the shorter urgent floor, and always
+// includes the Blue/Green describe because stale periodic state must not
+// decide an active switch.
+func (d *RDSDiscovery) ObserveWindowUrgent(ctx context.Context, cr *v1alpha1.PgBouncerAurora) RDSObservation {
+	if cr == nil {
+		return RDSObservation{}
+	}
+	floor := d.UrgentInterval
+	if floor <= 0 {
+		floor = DefaultRDSUrgentInterval
+	}
+	return d.observe(ctx, cr, floor, true, false, true)
 }
 
 // ObserveReaderAdmission makes the bounded metadata attempt for a healthy new

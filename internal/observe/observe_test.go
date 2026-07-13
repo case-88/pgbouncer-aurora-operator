@@ -458,7 +458,7 @@ func TestRDSObserveMapsControlPlaneFacts(t *testing.T) {
 			}},
 		},
 	}
-	observation := rdsTestDiscovery(api, func() time.Time { return now }).Observe(context.Background(), rdsTestResource())
+	observation := rdsTestDiscovery(api, func() time.Time { return now }).ObservePeriodic(context.Background(), rdsTestResource())
 
 	if observation.Outcome != RDSOutcomeSuccess || observation.Err != "" {
 		t.Fatalf("outcome = %q err = %q", observation.Outcome, observation.Err)
@@ -495,11 +495,11 @@ func TestRDSObserveDeniedTicketIsAFact(t *testing.T) {
 	discovery := rdsTestDiscovery(api, func() time.Time { return now })
 
 	release, _ := discovery.Tickets.TryAcquire("pg-poc", time.Minute)
-	if got := discovery.Observe(context.Background(), rdsTestResource()); got.Outcome != RDSOutcomeBusy {
+	if got := discovery.ObservePeriodic(context.Background(), rdsTestResource()); got.Outcome != RDSOutcomeBusy {
 		t.Fatalf("in-flight cluster must observe Busy, got %q", got.Outcome)
 	}
 	release()
-	if got := discovery.Observe(context.Background(), rdsTestResource()); got.Outcome != RDSOutcomeSkipped {
+	if got := discovery.ObservePeriodic(context.Background(), rdsTestResource()); got.Outcome != RDSOutcomeSkipped {
 		t.Fatalf("inside the minimum interval must observe Skipped, got %q", got.Outcome)
 	}
 	if api.calls != 0 {
@@ -510,7 +510,7 @@ func TestRDSObserveDeniedTicketIsAFact(t *testing.T) {
 func TestRDSObserveAPIErrorIsAFact(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	api := &fakeRDSAPI{err: errors.New("throttled")}
-	got := rdsTestDiscovery(api, func() time.Time { return now }).Observe(context.Background(), rdsTestResource())
+	got := rdsTestDiscovery(api, func() time.Time { return now }).ObservePeriodic(context.Background(), rdsTestResource())
 	if got.Outcome != RDSOutcomeFailed || got.Err == "" {
 		t.Fatalf("an API error must land as Failed with its text, got %+v", got)
 	}
@@ -524,7 +524,7 @@ func TestRDSObserveTimeoutIsAFact(t *testing.T) {
 	api := &fakeRDSAPI{block: true}
 	discovery := rdsTestDiscovery(api, func() time.Time { return now })
 	discovery.Timeout = 30 * time.Millisecond
-	got := discovery.Observe(context.Background(), rdsTestResource())
+	got := discovery.ObservePeriodic(context.Background(), rdsTestResource())
 	if got.Outcome != RDSOutcomeTimeout {
 		t.Fatalf("a deadline hit must land as Timeout, got %+v", got)
 	}
@@ -541,7 +541,7 @@ func TestRDSObserveUsesOperatorRegion(t *testing.T) {
 		return api, nil
 	}
 
-	if got := discovery.Observe(context.Background(), rdsTestResource()); got.Outcome != RDSOutcomeSuccess {
+	if got := discovery.ObservePeriodic(context.Background(), rdsTestResource()); got.Outcome != RDSOutcomeSuccess {
 		t.Fatalf("operator-configured observation = %+v", got)
 	}
 	if gotRegion != "ap-northeast-2" {
@@ -565,17 +565,17 @@ func TestRDSObserveUrgentFloorWhileWindowOpen(t *testing.T) {
 	discovery := rdsTestDiscovery(api, func() time.Time { return now })
 	cr := rdsTestResource()
 
-	if got := discovery.Observe(context.Background(), cr); got.Outcome != RDSOutcomeSuccess {
+	if got := discovery.ObservePeriodic(context.Background(), cr); got.Outcome != RDSOutcomeSuccess {
 		t.Fatalf("first observation must be granted: %+v", got)
 	}
 
 	now = now.Add(5 * time.Second)
-	if got := discovery.Observe(context.Background(), cr); got.Outcome != RDSOutcomeSkipped {
+	if got := discovery.ObservePeriodic(context.Background(), cr); got.Outcome != RDSOutcomeSkipped {
 		t.Fatalf("five seconds is inside the steady refresh interval: %q", got.Outcome)
 	}
 
 	cr.Status.BlueGreen.Source = "db-1.example"
-	if got := discovery.Observe(context.Background(), cr); got.Outcome != RDSOutcomeSuccess {
+	if got := discovery.ObserveWindowUrgent(context.Background(), cr); got.Outcome != RDSOutcomeSuccess {
 		t.Fatalf("an open window must apply the urgent floor: %+v", got)
 	}
 }
@@ -592,7 +592,7 @@ func TestRDSObserveReaderAdmissionUsesUrgentFloor(t *testing.T) {
 	discovery.UrgentInterval = 5 * time.Second
 	cr := rdsTestResource()
 
-	if got := discovery.Observe(context.Background(), cr); got.Outcome != RDSOutcomeSuccess {
+	if got := discovery.ObservePeriodic(context.Background(), cr); got.Outcome != RDSOutcomeSuccess {
 		t.Fatalf("first observation must be granted: %+v", got)
 	}
 	now = now.Add(5 * time.Second)
@@ -644,7 +644,9 @@ func TestObserveGreenProbeTwoStepVerifiesIP(t *testing.T) {
 		RDS:   rdsGreenView(rds),
 		Now:   func() time.Time { return time.Unix(1752300000, 0) },
 	}
-	s, err := observer.Observe(context.Background(), rdsTestResource())
+	cr := rdsTestResource()
+	cr.Status.BlueGreen.Source = "db-1.example"
+	s, err := observer.Observe(context.Background(), cr)
 	if err != nil {
 		t.Fatalf("observe: %v", err)
 	}
@@ -658,14 +660,88 @@ func TestObserveGreenProbeTwoStepVerifiesIP(t *testing.T) {
 	}
 }
 
-// rdsGreenView wraps a static green view as an RDSObserver.
+// rdsGreenView wraps a static green view as a window RDS observer.
 type staticRDS struct{ observation RDSObservation }
 
-func (s staticRDS) Observe(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
+func (s staticRDS) ObserveWindowUrgent(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
 	return s.observation
 }
 
-func rdsGreenView(*fakeRDSAPI) RDSObserver {
+type countingWindowRDS struct {
+	observation RDSObservation
+	calls       int
+}
+
+func (r *countingWindowRDS) ObserveWindowUrgent(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
+	r.calls++
+	return r.observation
+}
+
+func TestObserveRDSWindowBoundary(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	fresh := metav1.NewTime(now.Add(-time.Minute))
+	base := func() *v1alpha1.PgBouncerAurora {
+		cr := rdsTestResource()
+		cr.Status.RDS = v1alpha1.RDSCacheStatus{
+			ClusterWriter: "db-cache",
+			RefreshedAt:   &fresh,
+			Instances: map[string]v1alpha1.RDSInstanceStatus{
+				"db-cache": {Endpoint: "db-cache.periodic", Port: 5432},
+			},
+			BlueGreen: v1alpha1.RDSCacheBlueGreenStatus{Exists: true, Status: "SWITCHOVER_IN_PROGRESS"},
+		}
+		return cr
+	}
+
+	t.Run("ordinary pass reads cache without window call", func(t *testing.T) {
+		rds := &countingWindowRDS{observation: RDSObservation{Outcome: RDSOutcomeSuccess, Writer: "db-live", Urgent: true}}
+		observer := Observer{RDS: rds, Now: func() time.Time { return now }}
+		snapshot, err := observer.Observe(context.Background(), base())
+		if err != nil {
+			t.Fatalf("observe: %v", err)
+		}
+		if rds.calls != 0 || !snapshot.RDS.FromCache || snapshot.RDS.Writer != "db-cache" {
+			t.Fatalf("ordinary pass must use only status.rds: calls=%d rds=%+v", rds.calls, snapshot.RDS)
+		}
+	})
+
+	t.Run("open window uses live urgent observation", func(t *testing.T) {
+		cr := base()
+		cr.Status.BlueGreen.Source = "db-blue.example"
+		rds := &countingWindowRDS{observation: RDSObservation{
+			Outcome: RDSOutcomeSuccess,
+			Urgent:  true,
+			Writer:  "db-live",
+			BlueGreen: BlueGreenObservation{
+				Checked: true, Exists: true, Status: "SWITCHOVER_IN_PROGRESS",
+			},
+		}}
+		observer := Observer{RDS: rds, Now: func() time.Time { return now }}
+		snapshot, err := observer.Observe(context.Background(), cr)
+		if err != nil {
+			t.Fatalf("observe: %v", err)
+		}
+		if rds.calls != 1 || snapshot.RDS.FromCache || !snapshot.RDS.Urgent || snapshot.RDS.Writer != "db-live" {
+			t.Fatalf("open window must use the live urgent fact: calls=%d rds=%+v", rds.calls, snapshot.RDS)
+		}
+	})
+
+	t.Run("denied window call never reuses periodic cache", func(t *testing.T) {
+		cr := base()
+		cr.Status.Failover.OldWriter = "db-old"
+		rds := &countingWindowRDS{observation: RDSObservation{Outcome: RDSOutcomeSkipped, Urgent: true}}
+		observer := Observer{RDS: rds, Now: func() time.Time { return now }}
+		snapshot, err := observer.Observe(context.Background(), cr)
+		if err != nil {
+			t.Fatalf("observe: %v", err)
+		}
+		if rds.calls != 1 || snapshot.RDS.FromCache || snapshot.RDS.Outcome != RDSOutcomeSkipped {
+			t.Fatalf("a denied urgent call must abstain, not use periodic cache: calls=%d rds=%+v", rds.calls, snapshot.RDS)
+		}
+	})
+}
+
+func rdsGreenView(*fakeRDSAPI) RDSWindowObserver {
 	return staticRDS{observation: RDSObservation{
 		Outcome: RDSOutcomeSuccess,
 		BlueGreen: BlueGreenObservation{
@@ -680,13 +756,13 @@ func rdsGreenView(*fakeRDSAPI) RDSObserver {
 }
 
 type readerAdmissionRDS struct {
-	regular        RDSObservation
+	window         RDSObservation
 	admission      RDSObservation
 	admissionCalls int
 }
 
-func (r *readerAdmissionRDS) Observe(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
-	return r.regular
+func (r *readerAdmissionRDS) ObserveWindowUrgent(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
+	return r.window
 }
 
 func (r *readerAdmissionRDS) ObserveReaderAdmission(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
@@ -717,7 +793,7 @@ func (readerAdmissionMonitor) Check(context.Context, *v1alpha1.PgBouncerAurora, 
 	}}
 }
 
-func newReaderAdmissionObserver(t *testing.T, rds RDSObserver, now time.Time) (Observer, *v1alpha1.PgBouncerAurora) {
+func newReaderAdmissionObserver(t *testing.T, rds RDSWindowObserver, now time.Time) (Observer, *v1alpha1.PgBouncerAurora) {
 	t.Helper()
 	cr := rdsTestResource()
 	cr.Name = "sample"
@@ -752,7 +828,6 @@ func newReaderAdmissionObserver(t *testing.T, rds RDSObserver, now time.Time) (O
 func TestObserveReaderAdmissionRefreshesMissingMetadata(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	rds := &readerAdmissionRDS{
-		regular: RDSObservation{Outcome: RDSOutcomeSkipped},
 		admission: RDSObservation{Outcome: RDSOutcomeSuccess, Instances: map[string]RDSInstance{
 			"db-2": {Status: "deleting"},
 		}},
@@ -773,7 +848,7 @@ func TestObserveReaderAdmissionRefreshesMissingMetadata(t *testing.T) {
 func TestObserveReaderAdmissionSkipsUrgentWhenFreshOrFailed(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	t.Run("fresh cache", func(t *testing.T) {
-		rds := &readerAdmissionRDS{regular: RDSObservation{Outcome: RDSOutcomeSkipped}}
+		rds := &readerAdmissionRDS{}
 		observer, cr := newReaderAdmissionObserver(t, rds, now)
 		fresh := metav1.NewTime(now.Add(-time.Minute))
 		cr.Status.RDS = v1alpha1.RDSCacheStatus{
@@ -791,16 +866,15 @@ func TestObserveReaderAdmissionSkipsUrgentWhenFreshOrFailed(t *testing.T) {
 
 	t.Run("initial failure", func(t *testing.T) {
 		rds := &readerAdmissionRDS{
-			regular:   RDSObservation{Outcome: RDSOutcomeTimeout, Err: "deadline"},
-			admission: RDSObservation{Outcome: RDSOutcomeSuccess},
+			admission: RDSObservation{Outcome: RDSOutcomeTimeout, Err: "deadline"},
 		}
 		observer, cr := newReaderAdmissionObserver(t, rds, now)
 		s, err := observer.Observe(context.Background(), cr)
 		if err != nil {
 			t.Fatalf("observe: %v", err)
 		}
-		if rds.admissionCalls != 0 || s.RDS.Outcome != RDSOutcomeTimeout {
-			t.Fatalf("a failed initial RDS call must not retry in the same pass: calls=%d rds=%+v", rds.admissionCalls, s.RDS)
+		if rds.admissionCalls != 1 || s.RDS.Outcome != RDSOutcomeTimeout {
+			t.Fatalf("a failed admission RDS call must not retry in the same pass: calls=%d rds=%+v", rds.admissionCalls, s.RDS)
 		}
 	})
 }
@@ -820,7 +894,7 @@ func TestRDSObserveBlueGreenDescribeErrorIsInconclusive(t *testing.T) {
 		}},
 		blueGreenErr: errors.New("throttled"),
 	}
-	got := rdsTestDiscovery(api, func() time.Time { return now }).Observe(context.Background(), rdsTestResource())
+	got := rdsTestDiscovery(api, func() time.Time { return now }).ObservePeriodic(context.Background(), rdsTestResource())
 	if got.Outcome != RDSOutcomeSuccess {
 		t.Fatalf("core topology success must stand: %+v", got)
 	}
@@ -848,7 +922,7 @@ func TestRDSObserveBlueGreenConclusivelyAbsent(t *testing.T) {
 		}},
 		// no blueGreenBySide entries: both sides answer empty.
 	}
-	got := rdsTestDiscovery(api, func() time.Time { return now }).Observe(context.Background(), rdsTestResource())
+	got := rdsTestDiscovery(api, func() time.Time { return now }).ObservePeriodic(context.Background(), rdsTestResource())
 	if !got.BlueGreen.Checked || got.BlueGreen.Exists {
 		t.Fatalf("both sides empty must be conclusively absent: %+v", got.BlueGreen)
 	}
@@ -880,6 +954,24 @@ func TestMonitorEndpointsUseTopologyCacheAndRDSOverride(t *testing.T) {
 	}
 }
 
+func TestObserveMonitorUsesComposedEndpointWhenRDSCacheStale(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	stale := metav1.NewTime(now.Add(-DefaultRDSRefreshInterval - time.Second))
+	cr := cachedMonitorResource()
+	cr.Status.RDS = v1alpha1.RDSCacheStatus{
+		RefreshedAt: &stale,
+		Instances: map[string]v1alpha1.RDSInstanceStatus{
+			"db-old": {Endpoint: "db-old.stale.rds", Port: 5432},
+		},
+	}
+	monitor := &recordingMonitor{}
+	observer := Observer{Hosts: monitor, Now: func() time.Time { return now }}
+	observer.monitor(context.Background(), cr, nil)
+	if got := monitor.endpoints["db-old"]; got != "db-old.example" {
+		t.Fatalf("stale RDS endpoint must fall back to composed DNS, got %q", got)
+	}
+}
+
 // Medium: a cluster with no ARN cannot conclude the blue/green lookup —
 // the view is inconclusive, never a conclusive absence.
 func TestRDSObserveEmptyClusterARNIsInconclusive(t *testing.T) {
@@ -888,7 +980,7 @@ func TestRDSObserveEmptyClusterARNIsInconclusive(t *testing.T) {
 		// no DBClusterArn set.
 		DBClusterMembers: []rdstypes.DBClusterMember{{DBInstanceIdentifier: aws.String("db-1"), IsClusterWriter: aws.Bool(true)}},
 	}}}
-	got := rdsTestDiscovery(api, func() time.Time { return now }).Observe(context.Background(), rdsTestResource())
+	got := rdsTestDiscovery(api, func() time.Time { return now }).ObservePeriodic(context.Background(), rdsTestResource())
 	if got.Outcome != RDSOutcomeSuccess {
 		t.Fatalf("core topology must still succeed: %+v", got)
 	}

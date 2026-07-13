@@ -1,7 +1,6 @@
-// Time and trigger delivery only: the central fixed-rate observation
-// tick and the central RDS worker. The scheduler decides
-// nothing — it hands enqueues and cache refreshes to the pump and the
-// durable status; every judgment stays in control.
+// Time and trigger delivery only: the central fixed-rate observation tick.
+// The scheduler decides nothing — it hands reconcile events and periodic RDS
+// work keys to dedicated consumers; every judgment stays in control.
 package runtime
 
 import (
@@ -11,7 +10,6 @@ import (
 	"time"
 
 	"github.com/robfig/cron/v3"
-	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -31,23 +29,21 @@ import (
 //     Unlike RequeueAfter it never drifts with a slow pass and never stops
 //     under error backoff — the tick fires on schedule no matter what the
 //     last pass did. RequeueAfter stays the generic fast-window assist.
-//   - the central RDS worker: on the same fixed tick it offers every
-//     owned CR one ticketed RDS observation (the tickets keep the real
-//     cadence at --rds-api-interval / urgent) and folds a live Success
-//     into the durable status.rds cache, so reconcile passes read the
-//     cache instead of carrying describes.
+//   - periodic RDS work: on the same fixed tick it offers every owned CR key
+//     to the dedicated RDS worker. That worker alone calls the RDS API and
+//     writes status.rds; reconcile passes only read its cache.
 //
 // The in-memory lastEnqueue map is pacing bookkeeping only — never an
 // observation or a decision input; a restart simply enqueues everything
 // once immediately.
 type Scheduler struct {
 	Client      client.Client
-	RDS         observe.RDSObserver
+	RDSWorker   *RDSWorker
 	ManagerSelf observe.ManagerSelfReader
 	// Claims, when set, is the same runtime ownership permit the pump uses
 	// (plan 7-10): the tick renews/acquires claims on its own cadence and
-	// runs discovery/monitor enqueue, RDS refresh, and status.rds writes
-	// only for CRs this operator holds.
+	// runs discovery/monitor enqueue and periodic-RDS work offers only for CRs
+	// this operator holds.
 	Claims *OperatorClaims
 	Now    func() time.Time
 	// BaseInterval is the fixed tick (--base-interval, default 1s);
@@ -110,9 +106,8 @@ func (s *Scheduler) channel() chan event.GenericEvent {
 	return s.events
 }
 
-// Start runs both loops until the context ends. Registered via mgr.Add,
-// so it runs on the leader only (a non-leader must neither enqueue nor
-// spend RDS budget).
+// Start runs the clock loop until the context ends. Registered via mgr.Add,
+// so it runs on the leader only (a non-leader must not enqueue work).
 func (s *Scheduler) Start(ctx context.Context) error {
 	interval := s.BaseInterval
 	if interval <= 0 {
@@ -132,8 +127,8 @@ func (s *Scheduler) Start(ctx context.Context) error {
 }
 
 // tick is the one clock-owned pass. It first establishes process lifecycle,
-// then offers scheduled upgrade authorization, and finally runs the ordinary
-// observation/RDS work. The latter never creates an upgrade trigger.
+// then offers scheduled upgrade authorization, ordinary observation work,
+// and periodic RDS work. None of them creates an upgrade trigger.
 func (s *Scheduler) tick(ctx context.Context) {
 	now := s.now()
 	crs, err := s.list(ctx)
@@ -149,7 +144,9 @@ func (s *Scheduler) tick(ctx context.Context) {
 	s.initializeUpgradeLifecycle(ctx, crs, now)
 	s.enqueueCronUpgradeTriggers(ctx, crs, now)
 	s.enqueueDue(crs, now)
-	s.refreshRDS(ctx, crs, now)
+	if s.RDSWorker != nil {
+		s.RDSWorker.Offer(crs)
+	}
 }
 
 // claimedOnly synchronizes the ownership claims — at most one Lease round per
@@ -523,33 +520,4 @@ func monitorNeedsObservation(cr *v1alpha1.PgBouncerAurora) bool {
 		}
 	}
 	return false
-}
-
-// refreshRDS offers each CR one ticketed RDS observation and folds a live
-// Success into the durable status.rds cache. The tickets — shared with
-// the reconcile's urgent inline path — keep the real call cadence, so
-// most offers return Busy/Skipped without touching the API. Each live call
-// logs exactly one line through the shared event shape (plan 7-12).
-func (s *Scheduler) refreshRDS(ctx context.Context, crs []v1alpha1.PgBouncerAurora, now time.Time) {
-	if s.RDS == nil {
-		return
-	}
-	for i := range crs {
-		cr := &crs[i]
-		obs := s.RDS.Observe(ctx, cr)
-		next := observe.CacheFromObservation(cr.Status.RDS, obs, now)
-		logging.Emit(log.FromContext(ctx).WithValues("cr", cr.Name, "worker", "rds"),
-			observe.RDSCallEvents(cr.Status.RDS, obs, next))
-		if equality.Semantic.DeepEqual(cr.Status.RDS, next) {
-			continue
-		}
-		base := cr.DeepCopy()
-		cr.Status.RDS = next
-		// A merge patch touching only status.rds: the reconcile's own
-		// full-status writes go through optimistic Updates, so a
-		// concurrent pass conflicts and retries instead of clobbering.
-		if err := s.Client.Status().Patch(ctx, cr, client.MergeFrom(base)); err != nil {
-			log.FromContext(ctx).Error(err, "schedule: write status.rds", "cr", cr.Name)
-		}
-	}
 }

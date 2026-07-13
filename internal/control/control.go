@@ -214,7 +214,6 @@ func Decide(s observe.Snapshot) Decision {
 	// change logs exactly once — after apply commits it, the next pass sees
 	// no delta (plan 7-12, §3.8).
 	d.Events = append(d.Events, statusChangeEvents(s, d.Status)...)
-	d.Events = append(d.Events, rdsCallEvents(s, d.Status.RDS)...)
 	d.Events = append(d.Events, passDebugEvents(s, d)...)
 	d.Monitor = MonitorRequest{
 		Next:    writer.Tick > 0 || blueGreen.Tick > 0,
@@ -388,13 +387,6 @@ func statusChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus)
 	return events
 }
 
-// rdsCallEvents reports this pass's LIVE inline RDS call, one line per call
-// (plan 7-12). The shared observe.RDSCallEvents shapes the line; the central
-// worker logs its own calls the same way in schedule.go.
-func rdsCallEvents(s observe.Snapshot, nextCache v1alpha1.RDSCacheStatus) []logging.Event {
-	return observe.RDSCallEvents(s.Resource.Status.RDS, s.RDS, nextCache)
-}
-
 // passDebugEvents is the dense issue-tracing trail (plan 7-12): one verbose
 // line per pass summarizing what each read lane produced and what the pass
 // decided. Debug level, so the change-only INFO discipline stays intact.
@@ -482,7 +474,6 @@ func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers
 		},
 		Failover:  failoverStatus(writer),
 		BlueGreen: blueGreenStatus(s, blueGreen),
-		RDS:       projectRDSCache(s),
 		ReaderSet: v1alpha1.ReaderSetStatus{
 			Phase:   readers.Phase,
 			Added:   readers.Added,
@@ -830,15 +821,6 @@ func desiredHosts(target RoleTarget, published observe.RolePublished, priorStatu
 	// Published state unreadable (a kube read failure): keep the
 	// last-known-good already on status rather than blanking it.
 	return append([]string(nil), priorStatus...)
-}
-
-// projectRDSCache records a LIVE RDS Success into the durable status.rds
-// cache and carries the existing cache forward on every other pass — so
-// the reconcile's full-status write never wipes what the central worker
-// filled. The fold itself is observe.CacheFromObservation, shared with
-// the worker so the two writers can never disagree.
-func projectRDSCache(s observe.Snapshot) v1alpha1.RDSCacheStatus {
-	return observe.CacheFromObservation(s.Resource.Status.RDS, s.RDS, s.Now)
 }
 
 // failoverStatus projects the failover verdict; OldWriter/SwitchedAt

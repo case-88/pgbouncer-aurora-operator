@@ -41,7 +41,10 @@ func (w *fakeWorld) Discover(context.Context, *v1alpha1.PgBouncerAurora) observe
 func (w *fakeWorld) Check(context.Context, *v1alpha1.PgBouncerAurora, map[string]string, int32) observe.MonitorObservation {
 	return w.monitor
 }
-func (w *fakeWorld) Observe(context.Context, *v1alpha1.PgBouncerAurora) observe.RDSObservation {
+func (w *fakeWorld) ObservePeriodic(context.Context, *v1alpha1.PgBouncerAurora) observe.RDSObservation {
+	return w.rds
+}
+func (w *fakeWorld) ObserveWindowUrgent(context.Context, *v1alpha1.PgBouncerAurora) observe.RDSObservation {
 	return w.rds
 }
 
@@ -107,6 +110,7 @@ type harness struct {
 	t          *testing.T
 	world      *fakeWorld
 	reconciler *Reconciler
+	rdsWorker  *RDSWorker
 	request    ctrl.Request
 }
 
@@ -132,7 +136,7 @@ func newHarness(t *testing.T, world *fakeWorld) *harness {
 		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
 		WithObjects(cr).
 		Build()
-	return &harness{
+	h := &harness{
 		t:     t,
 		world: world,
 		reconciler: &Reconciler{
@@ -147,6 +151,8 @@ func newHarness(t *testing.T, world *fakeWorld) *harness {
 		},
 		request: ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "sample"}},
 	}
+	h.rdsWorker = &RDSWorker{Client: c, RDS: world}
+	return h
 }
 
 func (h *harness) reconcile(step string) {
@@ -154,6 +160,14 @@ func (h *harness) reconcile(step string) {
 	if _, err := h.reconciler.Reconcile(context.Background(), h.request); err != nil {
 		h.t.Fatalf("%s reconcile failed: %v", step, err)
 	}
+}
+
+// refreshPeriodicRDS models one independent periodic cache-worker pass. Tests
+// call it only when their scenario needs a fresh RDS fact; reconcile itself
+// never reaches this producer.
+func (h *harness) refreshPeriodicRDS(step string) {
+	h.t.Helper()
+	h.rdsWorker.refresh(context.Background(), h.request.NamespacedName)
 }
 
 func (h *harness) publishedDesired(role string) (contract.Desired, bool) {
@@ -195,6 +209,7 @@ func acceptanceCondition(t *testing.T, status v1alpha1.PgBouncerAuroraStatus, co
 // payloads; a second identical pass changes nothing.
 func TestAcceptanceSteadyStatePublishesBothRoles(t *testing.T) {
 	h := newHarness(t, steadyWorld())
+	h.refreshPeriodicRDS("initial-rds-cache")
 	h.reconcile("steady")
 
 	for _, role := range []string{"writer", "reader"} {
@@ -318,10 +333,12 @@ func TestAcceptanceAgentUpgradeStartsOnlyFromSchedulerAuthorization(t *testing.T
 func TestAcceptanceConflictKeepsLastKnownGood(t *testing.T) {
 	world := steadyWorld()
 	h := newHarness(t, world)
+	h.refreshPeriodicRDS("initial-rds-cache")
 	h.reconcile("steady")
 
 	// The topology sources split: SQL claims db-1, RDS claims db-2.
 	world.rds.Writer = "db-2"
+	h.refreshPeriodicRDS("rds-conflict")
 	h.reconcile("conflict")
 
 	writer, _ := h.publishedDesired("writer")
@@ -336,6 +353,7 @@ func TestAcceptanceConflictKeepsLastKnownGood(t *testing.T) {
 	// The conflict clears: publishing resumes without a generation bump
 	// (the payload never changed).
 	world.rds.Writer = "db-1"
+	h.refreshPeriodicRDS("rds-recovered")
 	h.reconcile("recovered")
 	writerAfter, _ := h.publishedDesired("writer")
 	if writerAfter.DesiredGeneration != 1 {
@@ -408,6 +426,7 @@ func TestAcceptanceReaderDBIChangeDoesNotRepublish(t *testing.T) {
 		"db-2": {DBI: "db-OLD"},
 	}
 	h := newHarness(t, world)
+	h.refreshPeriodicRDS("initial-rds-cache")
 	h.reconcile("bootstrap")
 
 	reader, _ := h.publishedDesired("reader")
@@ -418,6 +437,7 @@ func TestAcceptanceReaderDBIChangeDoesNotRepublish(t *testing.T) {
 	// Only the physical DBI changes; discovery name, endpoint, monitor, and
 	// reader host list remain exactly the same.
 	world.rds.Instances["db-2"] = observe.RDSInstance{DBI: "db-NEW"}
+	h.refreshPeriodicRDS("rds-dbi-replaced")
 	h.reconcile("dbi-replaced")
 	unchanged, _ := h.publishedDesired("reader")
 	if unchanged.DesiredGeneration != 1 || !reflect.DeepEqual(unchanged.BackendHosts, reader.BackendHosts) {
@@ -534,9 +554,12 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 		}
 	}
 
-	// The switch confirms and the writer JUMPS with a hold (green not yet
-	// open for writes): waiting clients keep their TCP.
+	// Source 0 first opens the durable window. The following fast pass pays
+	// for the urgent RDS read and jumps with a hold (green not yet open for
+	// writes): waiting clients keep their TCP.
 	world.rds.BlueGreen = greenView()
+	world.discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+	h.reconcile("open-window")
 	h.reconcile("confirm-and-hold")
 	writer, _ := h.publishedDesired("writer")
 	if writer.DesiredGeneration != 2 || writer.BackendHosts[0] != "db-1-green.example" {
@@ -594,6 +617,7 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 
 	// Completion: the renamed green answers under the original name now.
 	world.discovery.Writer = "db-1"
+	world.discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_COMPLETED"}
 	world.rds = observe.RDSObservation{Outcome: observe.RDSOutcomeSuccess, Writer: "db-1",
 		BlueGreen: observe.BlueGreenObservation{Checked: true, Exists: true, Status: "SWITCHOVER_COMPLETED"}}
 	h.reconcile("complete-and-return")
@@ -821,6 +845,7 @@ func TestAcceptanceBlueGreenWindowBeatsConcurrentFailover(t *testing.T) {
 	world := greenSwitchingWorld()
 	h := newHarness(t, world)
 	h.reconcile("bootstrap")
+	h.reconcile("open-window")
 	h.reconcile("jump")      // source 2 open -> switch to green, committed
 	h.reconcile("normalize") // serving green
 	writer, _ := h.publishedDesired("writer")
@@ -852,6 +877,7 @@ func TestAcceptanceSourceReturnRequiresBothSourcesComplete(t *testing.T) {
 	world := greenSwitchingWorld()
 	h := newHarness(t, world)
 	h.reconcile("bootstrap")
+	h.reconcile("open-window")
 	h.reconcile("jump")
 	h.reconcile("normalize")
 	committedGen := func() int64 {
@@ -931,6 +957,8 @@ func TestAcceptanceCheckpointBeforePublishReissuesHold(t *testing.T) {
 			"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN"},
 		},
 	}
+	world.discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+	h.reconcile("open-window")
 	h.reconcile("jump-and-checkpoint")
 	if h.status().BlueGreen.CommittedCoordinate != "db-1-green.example" {
 		t.Fatalf("the window must be checkpointed: %+v", h.status().BlueGreen)
@@ -968,6 +996,8 @@ func TestAcceptanceCheckpointAfterPublishKeepsHolding(t *testing.T) {
 			"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN"},
 		},
 	}
+	world.discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+	h.reconcile("open-window")
 	h.reconcile("jump")
 	gen := func() int64 { w, _ := h.publishedDesired("writer"); return w.DesiredGeneration }
 	held := gen()
@@ -1111,6 +1141,8 @@ func TestAcceptanceReaderPartialPublishReissued(t *testing.T) {
 	world.monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true} // skip hold
 	h := newHarness(t, world)
 	h.reconcile("bootstrap")
+	world.discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+	h.reconcile("open-window")
 	h.reconcile("jump")
 	reader, _ := h.publishedDesired("reader")
 	if reader.BackendHosts[0] != "db-0-green.example" {

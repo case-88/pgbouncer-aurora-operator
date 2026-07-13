@@ -25,6 +25,7 @@ import (
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
 // publishedAt reads the reader ConfigMap's generation-published-at annotation.
@@ -416,6 +417,62 @@ func TestWriteStatusSkipsUnchangedProjection(t *testing.T) {
 	}
 	if stored.Status.Topology.Writer != "db-1" {
 		t.Fatalf("projection lost: %+v", stored.Status)
+	}
+}
+
+func TestRDSCacheAndStatusWritesPreserveEachOther(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	c := fake.NewClientBuilder().
+		WithScheme(testScheme(t)).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(cr).
+		Build()
+
+	first := observe.RDSObservation{
+		Outcome: observe.RDSOutcomeSuccess,
+		Writer:  "db-1",
+		Instances: map[string]observe.RDSInstance{
+			"db-1": {DBI: "db-ONE", Endpoint: "db-1.rds", Port: 5432},
+		},
+	}
+	if _, err := WriteRDSCache(ctx, c, cr, first); err != nil {
+		t.Fatalf("write first rds cache: %v", err)
+	}
+
+	projected := v1alpha1.PgBouncerAuroraStatus{
+		Topology: v1alpha1.TopologyStatus{Confidence: "Confirmed", Writer: "db-1"},
+	}
+	if err := WriteStatus(ctx, c, cr, projected, PublishReport{}, PublishReport{}); err != nil {
+		t.Fatalf("write full status after cache: %v", err)
+	}
+
+	stored := &v1alpha1.PgBouncerAurora{}
+	key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
+	if err := c.Get(ctx, key, stored); err != nil {
+		t.Fatalf("read after full status: %v", err)
+	}
+	if stored.Status.Topology.Writer != "db-1" || stored.Status.RDS.ClusterWriter != "db-1" ||
+		stored.Status.RDS.Instances["db-1"].DBI != "db-ONE" {
+		t.Fatalf("full status write erased rds cache: %+v", stored.Status)
+	}
+
+	second := observe.RDSObservation{
+		Outcome: observe.RDSOutcomeSuccess,
+		Writer:  "db-2",
+		Instances: map[string]observe.RDSInstance{
+			"db-2": {DBI: "db-TWO", Endpoint: "db-2.rds", Port: 5432},
+		},
+	}
+	if _, err := WriteRDSCache(ctx, c, stored, second); err != nil {
+		t.Fatalf("write second rds cache: %v", err)
+	}
+	if err := c.Get(ctx, key, stored); err != nil {
+		t.Fatalf("read after cache patch: %v", err)
+	}
+	if stored.Status.Topology.Writer != "db-1" || stored.Status.RDS.ClusterWriter != "db-2" ||
+		stored.Status.RDS.Instances["db-2"].DBI != "db-TWO" {
+		t.Fatalf("cache patch erased full status: %+v", stored.Status)
 	}
 }
 

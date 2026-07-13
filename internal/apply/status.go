@@ -5,13 +5,55 @@ package apply
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
+
+// RDSCacheWrite is the narrow status.rds write result. Callers use the exact
+// before/after values for the one RDS observation log line; no decision or
+// full-status projection owns this cache.
+type RDSCacheWrite struct {
+	Prior   v1alpha1.RDSCacheStatus
+	Next    v1alpha1.RDSCacheStatus
+	Changed bool
+}
+
+// WriteRDSCache is the sole status.rds writer. Only a live successful RDS
+// observation can advance the cache; cache-synthesized values, ticket denials,
+// and failed calls are facts for control but never status mutations here.
+//
+// The fresh read and merge patch are intentional: this cache producer may run
+// beside a reconcile's full status update, so it must touch only status.rds.
+func WriteRDSCache(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, observation observe.RDSObservation) (RDSCacheWrite, error) {
+	if observation.Outcome != observe.RDSOutcomeSuccess || observation.FromCache {
+		return RDSCacheWrite{Prior: cr.Status.RDS, Next: cr.Status.RDS}, nil
+	}
+
+	fresh := &v1alpha1.PgBouncerAurora{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}, fresh); err != nil {
+		return RDSCacheWrite{}, fmt.Errorf("read cr for rds cache: %w", err)
+	}
+	prior := fresh.Status.RDS
+	next := observe.CacheFromObservation(prior, observation, time.Now())
+	result := RDSCacheWrite{Prior: prior, Next: next}
+	if equality.Semantic.DeepEqual(prior, next) {
+		return result, nil
+	}
+
+	base := fresh.DeepCopy()
+	fresh.Status.RDS = next
+	if err := c.Status().Patch(ctx, fresh, client.MergeFrom(base)); err != nil {
+		return RDSCacheWrite{}, fmt.Errorf("write rds cache: %w", err)
+	}
+	result.Changed = true
+	return result, nil
+}
 
 // WriteCheckpoint durably records the window facts — topology health/streaks
 // and the failover and blue/green coordinate records — before apply touches
@@ -60,6 +102,10 @@ func WriteStatus(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAur
 	// the last-known-good generation already on status.
 	projected.Desired.Writer.Generation = stampGeneration(writer, fresh.Status.Desired.Writer.Generation)
 	projected.Desired.Reader.Generation = stampGeneration(reader, fresh.Status.Desired.Reader.Generation)
+	// status.rds belongs to WriteRDSCache, including the periodic worker's
+	// concurrent narrow patch. A full projection is never allowed to carry an
+	// older cache read into an Update and erase that fact.
+	projected.RDS = fresh.Status.RDS
 	if equality.Semantic.DeepEqual(fresh.Status, projected) {
 		return nil
 	}

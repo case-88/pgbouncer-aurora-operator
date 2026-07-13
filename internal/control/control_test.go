@@ -1456,6 +1456,19 @@ func TestBlueGreenEntersOnInProgressAlone(t *testing.T) {
 	}
 }
 
+// A periodic cache may describe a deployment that was switching minutes ago,
+// but only this scenario's urgent RDS call may open the durable window.
+func TestBlueGreenCachedInProgressDoesNotOpenWindow(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.RDS.FromCache = true
+		s.RDS.BlueGreen = blueGreenView(blueGreenInProgress)
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if verdict.OwnsWriter || verdict.Target.Publish || verdict.Committed != "" {
+		t.Fatalf("cached IN_PROGRESS must not open or move a blue/green window: %+v", verdict)
+	}
+}
+
 func TestBlueGreenPreparedDeploymentDoesNotOwn(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
@@ -1525,6 +1538,24 @@ func TestBlueGreenCompletionReturnsToSourceAsReload(t *testing.T) {
 	}
 	if verdict.Source != "" || verdict.Committed != "" {
 		t.Fatalf("the return closes the window: %+v", verdict)
+	}
+}
+
+// A cached COMPLETED value is not live evidence for returning from an open
+// window. The current committed coordinate remains authoritative until the
+// urgent RDS result or source-0 confirms the return gate.
+func TestBlueGreenCachedCompletionDoesNotCloseWindow(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		openWindow(s, "db-1-green.abc.example")
+		s.RDS.FromCache = true
+		s.RDS.BlueGreen = blueGreenView(blueGreenCompleted)
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	if !verdict.OwnsWriter || verdict.Phase != BlueGreenSettling || !verdict.Target.Publish {
+		t.Fatalf("cached COMPLETED must keep the open blue/green window settling: %+v", verdict)
+	}
+	if got := verdict.Target.Desired.BackendHosts; len(got) != 1 || got[0] != "db-1-green.abc.example" {
+		t.Fatalf("cached COMPLETED must retain the committed coordinate, got %v", got)
 	}
 }
 

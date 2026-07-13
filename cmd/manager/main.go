@@ -188,9 +188,14 @@ func main() {
 		TTL:        claimTTL,
 		Renew:      claimRenew,
 	}
+	rdsWorker := &appruntime.RDSWorker{
+		Client: directClient,
+		RDS:    rdsDiscovery,
+		Claims: claims,
+	}
 	scheduler := &appruntime.Scheduler{
 		Client:            manager.GetClient(),
-		RDS:               rdsDiscovery,
+		RDSWorker:         rdsWorker,
 		ManagerSelf:       managerSelf,
 		Claims:            claims,
 		Now:               time.Now,
@@ -200,10 +205,11 @@ func main() {
 		WatchNames:        managedNames,
 	}
 	reconciler := &appruntime.Reconciler{
-		Client:     manager.GetClient(),
-		Workers:    workers,
-		WatchNames: managedNames,
-		Claims:     claims,
+		Client:      manager.GetClient(),
+		ApplyClient: directClient,
+		Workers:     workers,
+		WatchNames:  managedNames,
+		Claims:      claims,
 		Observer: observe.Observer{
 			Client: manager.GetClient(),
 			SQL:    observe.SQLDiscovery{Client: manager.GetClient(), Timeout: discoveryTimeout},
