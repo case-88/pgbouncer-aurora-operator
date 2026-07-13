@@ -12,6 +12,7 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
@@ -482,20 +483,33 @@ func TestAgentContractFreezesWhenLiveRangesDoNotOverlap(t *testing.T) {
 	}
 }
 
+// infoEvents filters the change-only INFO/Error events out of a decision's
+// event list: the always-on debug trail is not part of the quietness
+// discipline the tests below assert.
+func infoEvents(events []logging.Event) []logging.Event {
+	var out []logging.Event
+	for _, event := range events {
+		if !event.Debug {
+			out = append(out, event)
+		}
+	}
+	return out
+}
+
 func TestAgentUpgradeEventsAreQuietOutsideMeaningfulChanges(t *testing.T) {
 	t.Run("None warns once for startup image drift", func(t *testing.T) {
 		s := upgradeSnapshot(v1alpha1.AgentUpgradeNone, observe.UpgradeTriggerStartup)
 		first := Decide(s)
-		if len(first.Events) != 1 || first.Events[0].Summary != "agent image drift observed" || first.Events[0].Err != nil {
-			t.Fatalf("None drift event = %#v", first.Events)
+		if events := infoEvents(first.Events); len(events) != 1 || events[0].Summary != "agent image drift observed" || events[0].Err != nil {
+			t.Fatalf("None drift event = %#v", events)
 		}
 
 		s.Resource.Status = first.Status
 		s.UpgradeTrigger = observe.UpgradeTrigger{}
 		s.Now = s.Now.Add(time.Second)
 		second := Decide(s)
-		if len(second.Events) != 0 {
-			t.Fatalf("ordinary None reconcile must not repeat drift warning: %#v", second.Events)
+		if events := infoEvents(second.Events); len(events) != 0 {
+			t.Fatalf("ordinary None reconcile must not repeat drift warning: %#v", events)
 		}
 	})
 
@@ -508,8 +522,8 @@ func TestAgentUpgradeEventsAreQuietOutsideMeaningfulChanges(t *testing.T) {
 		if first.Workloads.Writer.AgentSidecarImage != "agent:old" || first.Workloads.Reader.AgentSidecarImage != "agent:old" {
 			t.Fatalf("startup check changed None deployment images: %#v", first.Workloads)
 		}
-		if len(first.Events) != 1 || first.Events[0].Summary != "agent image drift observed" || first.Events[0].Err != nil {
-			t.Fatalf("windowed None drift event = %#v", first.Events)
+		if events := infoEvents(first.Events); len(events) != 1 || events[0].Summary != "agent image drift observed" || events[0].Err != nil {
+			t.Fatalf("windowed None drift event = %#v", events)
 		}
 	})
 
@@ -522,23 +536,23 @@ func TestAgentUpgradeEventsAreQuietOutsideMeaningfulChanges(t *testing.T) {
 		ack.AppliedContractVersion = contract.Version + 1
 
 		first := Decide(s)
-		if len(first.Events) != 1 || first.Events[0].Summary != "agent contract incompatible" || first.Events[0].Err == nil {
-			t.Fatalf("contract freeze event = %#v", first.Events)
+		if events := infoEvents(first.Events); len(events) != 1 || events[0].Summary != "agent contract incompatible" || events[0].Err == nil {
+			t.Fatalf("contract freeze event = %#v", events)
 		}
 
 		s.Resource.Status = first.Status
 		s.Now = s.Now.Add(time.Second)
 		second := Decide(s)
-		if len(second.Events) != 0 {
-			t.Fatalf("unchanged contract freeze must not repeat its error: %#v", second.Events)
+		if events := infoEvents(second.Events); len(events) != 0 {
+			t.Fatalf("unchanged contract freeze must not repeat its error: %#v", events)
 		}
 	})
 
 	t.Run("Smart continuation does not create another start event", func(t *testing.T) {
 		s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, observe.UpgradeTriggerStartup)
 		first := Decide(s)
-		if len(first.Events) != 1 || first.Events[0].Summary != "agent upgrade started" {
-			t.Fatalf("Smart start event = %#v", first.Events)
+		if events := infoEvents(first.Events); len(events) != 1 || events[0].Summary != "agent upgrade started" {
+			t.Fatalf("Smart start event = %#v", events)
 		}
 
 		s.Resource.Status = first.Status
@@ -547,8 +561,8 @@ func TestAgentUpgradeEventsAreQuietOutsideMeaningfulChanges(t *testing.T) {
 		s.Workloads.Reader.AgentSidecarImage = "agent:new"
 		s.Now = s.Now.Add(time.Second)
 		second := Decide(s)
-		if second.Upgrade.Current != contract.RoleWriter || len(second.Events) != 0 {
-			t.Fatalf("Smart continuation must be quiet while selecting writer: upgrade=%#v events=%#v", second.Upgrade, second.Events)
+		if events := infoEvents(second.Events); second.Upgrade.Current != contract.RoleWriter || len(events) != 0 {
+			t.Fatalf("Smart continuation must be quiet while selecting writer: upgrade=%#v events=%#v", second.Upgrade, events)
 		}
 	})
 }
@@ -2493,5 +2507,94 @@ func TestDecideRequeuesAtReclaimDeadline(t *testing.T) {
 	}
 	if d.RequeueAfter <= 0 || d.RequeueAfter > 10*time.Second {
 		t.Fatalf("RequeueAfter must fire near the ~10s T2 deadline, not the 5m discovery interval: %v", d.RequeueAfter)
+	}
+}
+
+// statusChangeEvents fires exactly once per durable state change: comparing
+// the projection against what the pass read means an unchanged projection is
+// silent, and empty prior phases normalize (""=Stable/Inactive) so a fresh CR
+// never logs a fake transition.
+func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
+	s := snapshotWith(func(s *observe.Snapshot) {
+		s.Resource = &v1alpha1.PgBouncerAurora{}
+	})
+
+	// Identical prior and next: silent.
+	same := s.Resource.Status
+	if events := statusChangeEvents(s, same); len(events) != 0 {
+		t.Fatalf("an unchanged projection must be silent: %#v", events)
+	}
+
+	// A fresh CR whose projection lands on the normalized defaults: silent.
+	next := v1alpha1.PgBouncerAuroraStatus{
+		Failover: v1alpha1.FailoverStatus{Phase: v1alpha1.FailoverStable},
+		Fallback: v1alpha1.FallbackStatus{Phase: v1alpha1.FallbackInactive},
+	}
+	if events := statusChangeEvents(s, next); len(events) != 0 {
+		t.Fatalf("normalized default phases must not log a transition: %#v", events)
+	}
+
+	// First topology, a health flip, and three phase movements: one each.
+	healthy := v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthHealthy, RecoveryStreak: 2}
+	next = v1alpha1.PgBouncerAuroraStatus{
+		Topology: v1alpha1.TopologyStatus{
+			Writer:  "db-1",
+			Readers: []string{"db-0", "db-2"},
+			Health:  map[string]v1alpha1.InstanceHealthStatus{"db-0": healthy},
+		},
+		Failover:  v1alpha1.FailoverStatus{Phase: v1alpha1.FailoverSwitching, OldWriter: "db-1", NewWriter: "db-2"},
+		BlueGreen: v1alpha1.BlueGreenStatus{Phase: "Switching"},
+		Fallback:  v1alpha1.FallbackStatus{Phase: v1alpha1.FallbackActive, TargetWriter: "db-1"},
+	}
+	events := statusChangeEvents(s, next)
+	summaries := map[string]int{}
+	for _, event := range events {
+		summaries[event.Summary]++
+	}
+	for _, want := range []string{
+		"topology established",
+		"instance health changed",
+		"failover phase changed",
+		"blue/green phase changed",
+		"reader fallback phase changed",
+	} {
+		if summaries[want] != 1 {
+			t.Fatalf("expected exactly one %q, got %v (events=%#v)", want, summaries, events)
+		}
+	}
+
+	// The change committed (prior = next): the same projection is silent.
+	s.Resource.Status = next
+	if events := statusChangeEvents(s, next); len(events) != 0 {
+		t.Fatalf("a committed change must not log again: %#v", events)
+	}
+
+	// Observed topology moves after establishment: writer + readers events.
+	moved := next
+	moved.Topology.Writer = "db-2"
+	moved.Topology.Readers = []string{"db-0"}
+	events = statusChangeEvents(s, moved)
+	summaries = map[string]int{}
+	for _, event := range events {
+		summaries[event.Summary]++
+	}
+	if summaries["observed writer changed"] != 1 || summaries["observed readers changed"] != 1 {
+		t.Fatalf("topology movement events = %v", summaries)
+	}
+}
+
+// Reader membership edits log one event per direction, silent when nothing
+// changed.
+func TestReaderMembershipEventsPerDirection(t *testing.T) {
+	if events := readerMembershipEvents(ReaderVerdict{}); len(events) != 0 {
+		t.Fatalf("an unchanged membership must be silent: %#v", events)
+	}
+	events := readerMembershipEvents(ReaderVerdict{
+		Added:   []string{"db-3"},
+		Removed: []string{"db-2"},
+		Phase:   ReaderSetRemoved,
+	})
+	if len(events) != 2 || events[0].Summary != "readers added" || events[1].Summary != "readers removed" {
+		t.Fatalf("membership events = %#v", events)
 	}
 }

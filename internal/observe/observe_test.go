@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -999,5 +1000,87 @@ func TestCacheFromObservationStampsLiveOnly(t *testing.T) {
 	got = CacheFromObservation(prior, live, now)
 	if !got.BluegreenRefreshedAt.Time.Equal(now) || got.BlueGreen.Exists {
 		t.Fatalf("a live B/G lookup must re-stamp the B/G cache: %+v", got)
+	}
+}
+
+// One LIVE RDS call produces exactly one log line: urgent calls always log,
+// steady refreshes log INFO only when they established new facts (otherwise a
+// debug confirmation), failures carry their error, and denials / cache
+// syntheses / reader-admission calls produce nothing here.
+func TestRDSCallEventsOneLinePerLiveCall(t *testing.T) {
+	started := time.Unix(1752300000, 0)
+	prior := v1alpha1.RDSCacheStatus{ClusterWriter: "db-1"}
+
+	urgent := RDSObservation{Outcome: RDSOutcomeSuccess, Urgent: true, ObservedAt: started, Duration: 120 * time.Millisecond}
+	events := RDSCallEvents(prior, urgent, prior)
+	if len(events) != 1 || events[0].Summary != "rds urgent observation completed" || events[0].Debug {
+		t.Fatalf("urgent call = %#v", events)
+	}
+
+	refreshSame := RDSObservation{Outcome: RDSOutcomeSuccess, ObservedAt: started}
+	events = RDSCallEvents(prior, refreshSame, prior)
+	if len(events) != 1 || !events[0].Debug || events[0].Summary != "rds refresh confirmed cache" {
+		t.Fatalf("no-change refresh must be a debug confirmation: %#v", events)
+	}
+
+	next := v1alpha1.RDSCacheStatus{ClusterWriter: "db-2"}
+	events = RDSCallEvents(prior, refreshSame, next)
+	if len(events) != 1 || events[0].Debug || events[0].Summary != "rds refresh found changes" {
+		t.Fatalf("a refresh with new facts must log INFO: %#v", events)
+	}
+
+	failed := RDSObservation{Outcome: RDSOutcomeTimeout, Urgent: true, Err: "deadline", ObservedAt: started}
+	events = RDSCallEvents(prior, failed, prior)
+	if len(events) != 1 || events[0].Err == nil || events[0].Summary != "rds urgent observation failed" {
+		t.Fatalf("a failed urgent call must log its error: %#v", events)
+	}
+
+	for _, quiet := range []RDSObservation{
+		{Outcome: RDSOutcomeSkipped},
+		{Outcome: RDSOutcomeBusy},
+		{Outcome: RDSOutcomeSuccess, FromCache: true},
+		{Outcome: RDSOutcomeSuccess, ReaderAdmission: true},
+	} {
+		if events := RDSCallEvents(prior, quiet, prior); len(events) != 0 {
+			t.Fatalf("denials/synthesis/admission must be silent here (%+v): %#v", quiet, events)
+		}
+	}
+}
+
+// CacheChanges names exactly the facts a refresh newly established.
+func TestCacheChangesNamesNewFacts(t *testing.T) {
+	prior := v1alpha1.RDSCacheStatus{
+		ClusterWriter: "db-1",
+		Instances: map[string]v1alpha1.RDSInstanceStatus{
+			"db-1": {Status: "available", DBI: "db-A"},
+			"db-2": {Status: "available", DBI: "db-B"},
+			"db-3": {Status: "available", DBI: "db-C"},
+		},
+	}
+	next := v1alpha1.RDSCacheStatus{
+		ClusterWriter: "db-2",
+		Instances: map[string]v1alpha1.RDSInstanceStatus{
+			"db-1": {Status: "available", DBI: "db-A2"}, // replaced (same name, new DBI)
+			"db-2": {Status: "deleting", DBI: "db-B"},   // status moved
+			"db-4": {Status: "creating", DBI: "db-D"},   // appeared
+		},
+		BlueGreen: v1alpha1.RDSCacheBlueGreenStatus{Exists: true, Status: "AVAILABLE"},
+	}
+	changes := CacheChanges(prior, next)
+	joined := strings.Join(changes, "\n")
+	for _, want := range []string{
+		"cluster writer db-1 -> db-2",
+		"instance db-1 replaced (dbi db-A -> db-A2)",
+		"instance db-2 status available -> deleting",
+		"instance db-4 appeared (creating)",
+		"instance db-3 gone",
+		"blue/green exists=true status=AVAILABLE",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("changes missing %q:\n%s", want, joined)
+		}
+	}
+	if got := CacheChanges(prior, prior); len(got) != 0 {
+		t.Fatalf("an identical cache must report no changes: %v", got)
 	}
 }

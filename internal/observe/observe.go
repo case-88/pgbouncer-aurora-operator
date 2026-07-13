@@ -5,6 +5,7 @@ package observe
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 )
 
 // SQLDiscoverer, HostMonitor, and RDSObserver are the injected external
@@ -400,6 +402,109 @@ func CacheFromObservation(prior v1alpha1.RDSCacheStatus, obs RDSObservation, now
 	return next
 }
 
+// RDSCallEvents reports one LIVE RDS call as exactly one log line (plan
+// 7-12): an urgent call always logs its start and duration; a steady refresh
+// logs only what it newly established (a refresh that merely confirms the
+// cache is a debug line); a failed call logs its error. Denials, cache
+// syntheses, and reader-admission calls produce nothing here — the admission
+// path owns its own line. Shared by the reconcile's inline path (via control)
+// and the central worker so both describe a call identically.
+func RDSCallEvents(prior v1alpha1.RDSCacheStatus, obs RDSObservation, next v1alpha1.RDSCacheStatus) []logging.Event {
+	if obs.FromCache || obs.ReaderAdmission {
+		return nil
+	}
+	live := obs.Outcome == RDSOutcomeSuccess ||
+		obs.Outcome == RDSOutcomeTimeout ||
+		obs.Outcome == RDSOutcomeFailed
+	if !live {
+		return nil
+	}
+	attrs := []any{
+		"outcome", obs.Outcome,
+		"startedAt", obs.ObservedAt.Format(time.RFC3339),
+		"duration", obs.Duration.String(),
+	}
+	if obs.Err != "" {
+		summary := "rds observation failed"
+		if obs.Urgent {
+			summary = "rds urgent observation failed"
+		}
+		return []logging.Event{{
+			Summary: summary,
+			Detail:  "The bounded RDS describe did not complete.",
+			Attrs:   attrs,
+			Err:     errors.New(obs.Err),
+		}}
+	}
+	if obs.Urgent {
+		return []logging.Event{{
+			Summary: "rds urgent observation completed",
+			Detail:  "An open window paid for one urgent control-plane read.",
+			Attrs:   attrs,
+		}}
+	}
+	changes := CacheChanges(prior, next)
+	if len(changes) == 0 {
+		return []logging.Event{{
+			Summary: "rds refresh confirmed cache",
+			Detail:  "The steady refresh found nothing new.",
+			Attrs:   attrs,
+			Debug:   true,
+		}}
+	}
+	return []logging.Event{{
+		Summary: "rds refresh found changes",
+		Detail:  "The steady refresh established new control-plane facts.",
+		Attrs:   append(attrs, "changes", strings.Join(changes, "; ")),
+	}}
+}
+
+// CacheChanges lists what a folded RDS refresh newly established compared to
+// the prior durable cache — the "new facts" a refresh log reports (plan 7-12).
+// Each entry is one plain factual sentence fragment; an empty result means
+// the refresh confirmed what the cache already said. Shared by the central
+// worker and control so both describe a refresh identically.
+func CacheChanges(prior, next v1alpha1.RDSCacheStatus) []string {
+	var changes []string
+	if prior.ClusterWriter != next.ClusterWriter {
+		changes = append(changes, "cluster writer "+valueOrNone(prior.ClusterWriter)+" -> "+valueOrNone(next.ClusterWriter))
+	}
+	for name, instance := range next.Instances {
+		before, existed := prior.Instances[name]
+		switch {
+		case !existed:
+			changes = append(changes, "instance "+name+" appeared ("+instance.Status+")")
+		case before.Status != instance.Status:
+			changes = append(changes, "instance "+name+" status "+valueOrNone(before.Status)+" -> "+valueOrNone(instance.Status))
+		case before.DBI != instance.DBI && before.DBI != "" && instance.DBI != "":
+			changes = append(changes, "instance "+name+" replaced (dbi "+before.DBI+" -> "+instance.DBI+")")
+		}
+	}
+	for name := range prior.Instances {
+		if _, still := next.Instances[name]; !still {
+			changes = append(changes, "instance "+name+" gone")
+		}
+	}
+	if prior.BlueGreen != next.BlueGreen {
+		changes = append(changes, "blue/green exists="+boolWord(next.BlueGreen.Exists)+" status="+valueOrNone(next.BlueGreen.Status))
+	}
+	return changes
+}
+
+func valueOrNone(value string) string {
+	if value == "" {
+		return "(none)"
+	}
+	return value
+}
+
+func boolWord(value bool) string {
+	if value {
+		return "true"
+	}
+	return "false"
+}
+
 func cacheInstances(instances map[string]RDSInstance) map[string]v1alpha1.RDSInstanceStatus {
 	if len(instances) == 0 {
 		return nil
@@ -685,6 +790,9 @@ type RDSObservation struct {
 	// healthy new reader was observed without Fresh metadata. It is a pass fact
 	// used for its one admission log, never a retry/state-machine input.
 	ReaderAdmission bool
+	// Urgent marks a call paced by the urgent floor (an open blue/green or
+	// failover window said fresh answers are needed now). A log fact only.
+	Urgent bool
 	// Err carries the failure text on Timeout/Failed — a fact, not an error.
 	Err string
 	// FromCache marks a Success synthesized from the durable status.rds

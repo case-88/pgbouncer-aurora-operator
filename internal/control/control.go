@@ -12,6 +12,7 @@
 package control
 
 import (
+	"sort"
 	"strings"
 	"time"
 
@@ -156,7 +157,7 @@ func Decide(s observe.Snapshot) Decision {
 		d.Reader = writer.Reader
 	default:
 		d.Reader = readers.Target
-		readerEvents = readerAdmissionEvents(s, readers)
+		readerEvents = append(readerMembershipEvents(readers), readerAdmissionEvents(s, readers)...)
 	}
 	// Contract selection is one CR-global control verdict. Writer and reader
 	// always publish the same dialect; apply only serializes this chosen fact.
@@ -208,6 +209,13 @@ func Decide(s observe.Snapshot) Decision {
 		d.Events = append(d.Events, readerEvents...)
 	}
 	d.Status = projectStatus(s, d, writer, readers, blueGreen, health)
+	// Every durable state change this pass produced becomes one log-on-change
+	// event; the projection is compared against what the pass read, so a
+	// change logs exactly once — after apply commits it, the next pass sees
+	// no delta (plan 7-12, §3.8).
+	d.Events = append(d.Events, statusChangeEvents(s, d.Status)...)
+	d.Events = append(d.Events, rdsCallEvents(s, d.Status.RDS)...)
+	d.Events = append(d.Events, passDebugEvents(s, d)...)
 	d.Monitor = MonitorRequest{
 		Next:    writer.Tick > 0 || blueGreen.Tick > 0,
 		Targets: copyMonitorTargets(writer.MonitorTargets),
@@ -279,6 +287,186 @@ func mergedDatabase(cr *v1alpha1.PgBouncerAurora, role string) map[string]string
 
 // projectStatus composes the status projection from the snapshot and the
 // scenario verdicts. Copy-only downstream: apply stamps the generations.
+// statusChangeEvents compares the durable status this pass read with the
+// status it projects and reports every state change as one log-on-change
+// event (plan 7-12, §3.8): topology established/changed, per-instance health
+// verdict flips (with the streak/threshold that produced them), and the
+// failover, blue/green, and reader-fallback phase movements. It reads
+// projections only — every judgment already happened in the verdicts.
+func statusChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus) []logging.Event {
+	prior := s.Resource.Status
+	var events []logging.Event
+
+	if prior.Topology.Writer == "" && next.Topology.Writer != "" {
+		events = append(events, logging.Event{
+			Summary: "topology established",
+			Detail:  "SQL discovery produced the first arbitrated topology for this cluster.",
+			Attrs: []any{
+				"writer", next.Topology.Writer,
+				"readers", strings.Join(next.Topology.Readers, ","),
+				"confidence", next.Topology.Confidence,
+			},
+		})
+	} else {
+		if prior.Topology.Writer != next.Topology.Writer && next.Topology.Writer != "" {
+			events = append(events, logging.Event{
+				Summary: "observed writer changed",
+				Detail:  "The arbitrated topology reports a different writer than the durable member cache held.",
+				Attrs:   []any{"from", prior.Topology.Writer, "to", next.Topology.Writer, "confidence", next.Topology.Confidence},
+			})
+		}
+		if !equalStringSlices(prior.Topology.Readers, next.Topology.Readers) {
+			events = append(events, logging.Event{
+				Summary: "observed readers changed",
+				Detail:  "The arbitrated reader membership differs from the durable member cache.",
+				Attrs: []any{
+					"from", strings.Join(prior.Topology.Readers, ","),
+					"to", strings.Join(next.Topology.Readers, ","),
+				},
+			})
+		}
+	}
+
+	failureThreshold, recoveryThreshold := healthPolicy(s)
+	for _, name := range sortedHealthNames(next.Topology.Health) {
+		instance := next.Topology.Health[name]
+		before := prior.Topology.Health[name]
+		if before.Phase == instance.Phase {
+			continue
+		}
+		events = append(events, logging.Event{
+			Summary: "instance health changed",
+			Detail:  "The direct-monitor streak crossed its threshold and the durable health verdict moved.",
+			Attrs: []any{
+				"instance", name,
+				"from", string(healthPhaseOrUnknown(before.Phase)),
+				"to", string(healthPhaseOrUnknown(instance.Phase)),
+				"failureStreak", instance.FailureStreak,
+				"recoveryStreak", instance.RecoveryStreak,
+				"failureThreshold", failureThreshold,
+				"recoveryThreshold", recoveryThreshold,
+			},
+		})
+	}
+
+	if phaseOrStable(prior.Failover.Phase) != phaseOrStable(next.Failover.Phase) {
+		events = append(events, logging.Event{
+			Summary: "failover phase changed",
+			Detail:  "The failover scenario moved to a new phase.",
+			Attrs: []any{
+				"from", string(phaseOrStable(prior.Failover.Phase)),
+				"to", string(phaseOrStable(next.Failover.Phase)),
+				"oldWriter", next.Failover.OldWriter,
+				"newWriter", next.Failover.NewWriter,
+			},
+		})
+	}
+	if prior.BlueGreen.Phase != next.BlueGreen.Phase {
+		events = append(events, logging.Event{
+			Summary: "blue/green phase changed",
+			Detail:  "The blue/green scenario moved to a new phase.",
+			Attrs: []any{
+				"from", string(prior.BlueGreen.Phase),
+				"to", string(next.BlueGreen.Phase),
+				"source", next.BlueGreen.Source,
+				"target", next.BlueGreen.PhysicalTarget,
+				"committed", next.BlueGreen.CommittedCoordinate,
+			},
+		})
+	}
+	if fallbackPhaseOrInactive(prior.Fallback.Phase) != fallbackPhaseOrInactive(next.Fallback.Phase) {
+		events = append(events, logging.Event{
+			Summary: "reader fallback phase changed",
+			Detail:  "The reader list's writer-fallback state moved.",
+			Attrs: []any{
+				"from", string(fallbackPhaseOrInactive(prior.Fallback.Phase)),
+				"to", string(fallbackPhaseOrInactive(next.Fallback.Phase)),
+				"targetWriter", next.Fallback.TargetWriter,
+			},
+		})
+	}
+	return events
+}
+
+// rdsCallEvents reports this pass's LIVE inline RDS call, one line per call
+// (plan 7-12). The shared observe.RDSCallEvents shapes the line; the central
+// worker logs its own calls the same way in schedule.go.
+func rdsCallEvents(s observe.Snapshot, nextCache v1alpha1.RDSCacheStatus) []logging.Event {
+	return observe.RDSCallEvents(s.Resource.Status.RDS, s.RDS, nextCache)
+}
+
+// passDebugEvents is the dense issue-tracing trail (plan 7-12): one verbose
+// line per pass summarizing what each read lane produced and what the pass
+// decided. Debug level, so the change-only INFO discipline stays intact.
+func passDebugEvents(s observe.Snapshot, d Decision) []logging.Event {
+	attrs := []any{
+		"confidence", d.Evidence.Confidence,
+		"writer", d.Evidence.Writer,
+		"readers", strings.Join(d.Evidence.Readers, ","),
+		"discoveryRan", s.Discovery.Ran,
+		"monitorRan", s.Monitor.Ran,
+		"rdsOutcome", s.RDS.Outcome,
+		"rdsFromCache", s.RDS.FromCache,
+		"publishWriter", d.Writer.Publish,
+		"publishReader", d.Reader.Publish,
+		"requeueAfter", d.RequeueAfter.String(),
+	}
+	if s.Discovery.Err != "" {
+		attrs = append(attrs, "discoveryErr", s.Discovery.Err)
+	}
+	if len(d.Evidence.Conflicts) > 0 {
+		attrs = append(attrs, "conflicts", strings.Join(d.Evidence.Conflicts, ","))
+	}
+	return []logging.Event{{
+		Summary: "pass evaluated",
+		Detail:  "One reconcile pass finished its judgment.",
+		Attrs:   attrs,
+		Debug:   true,
+	}}
+}
+
+func equalStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func sortedHealthNames(health map[string]v1alpha1.InstanceHealthStatus) []string {
+	names := make([]string, 0, len(health))
+	for name := range health {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func healthPhaseOrUnknown(phase v1alpha1.HealthPhase) v1alpha1.HealthPhase {
+	if phase == "" {
+		return v1alpha1.HealthUnknown
+	}
+	return phase
+}
+
+func phaseOrStable(phase v1alpha1.FailoverPhase) v1alpha1.FailoverPhase {
+	if phase == "" {
+		return v1alpha1.FailoverStable
+	}
+	return phase
+}
+
+func fallbackPhaseOrInactive(phase v1alpha1.FallbackPhase) v1alpha1.FallbackPhase {
+	if phase == "" {
+		return v1alpha1.FallbackInactive
+	}
+	return phase
+}
+
 func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers ReaderVerdict, blueGreen BlueGreenVerdict, health HealthVerdict) v1alpha1.PgBouncerAuroraStatus {
 	fallback := readerFallbackStatus(s, d.Reader, d.Writer, writer, blueGreen)
 	cachedWriter, cachedReaders := projectedTopologyCache(s, d.Evidence)

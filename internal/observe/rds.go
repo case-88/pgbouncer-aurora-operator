@@ -173,7 +173,7 @@ func (d *RDSDiscovery) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 	includeBG := urgent ||
 		cr.Status.RDS.BluegreenRefreshedAt == nil ||
 		d.Now().Sub(cr.Status.RDS.BluegreenRefreshedAt.Time) >= bgInterval
-	return d.observe(ctx, cr, floor, includeBG, false)
+	return d.observe(ctx, cr, floor, includeBG, false, urgent)
 }
 
 // ObserveReaderAdmission makes the bounded metadata attempt for a healthy new
@@ -190,10 +190,10 @@ func (d *RDSDiscovery) ObserveReaderAdmission(ctx context.Context, cr *v1alpha1.
 	}
 	// Admission needs instance metadata only. The normal window path remains
 	// the sole source that pays for a Blue/Green deployment describe.
-	return d.observe(ctx, cr, floor, false, true)
+	return d.observe(ctx, cr, floor, false, true, false)
 }
 
-func (d *RDSDiscovery) observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora, floor time.Duration, includeBG, readerAdmission bool) RDSObservation {
+func (d *RDSDiscovery) observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora, floor time.Duration, includeBG, readerAdmission, urgent bool) RDSObservation {
 	cluster := cr.Spec.Discovery.ClusterName
 	timeout := d.Timeout
 	if timeout <= 0 {
@@ -202,7 +202,7 @@ func (d *RDSDiscovery) observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 
 	release, denied := d.Tickets.TryAcquire(cluster, floor)
 	if denied != "" {
-		return RDSObservation{Outcome: denied, ReaderAdmission: readerAdmission}
+		return RDSObservation{Outcome: denied, ReaderAdmission: readerAdmission, Urgent: urgent}
 	}
 	defer release()
 
@@ -214,6 +214,7 @@ func (d *RDSDiscovery) observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 	observation.ObservedAt = start
 	observation.Duration = d.Now().Sub(start)
 	observation.ReaderAdmission = readerAdmission
+	observation.Urgent = urgent
 	return observation
 }
 

@@ -20,6 +20,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
@@ -192,8 +193,19 @@ func (s *Scheduler) initializeUpgradeLifecycle(ctx context.Context, crs []v1alph
 			Kind:    kind,
 			Manager: manager,
 		})
+		logging.Emit(log.FromContext(ctx).WithValues("cr", cr.Name), []logging.Event{{
+			Summary: "upgrade startup authorization recorded",
+			Detail:  "The leader granted this CR its one startup authorization; a windowed CR gets a check only and waits for cron.",
+			Attrs:   []any{"kind", string(kind)},
+			Debug:   true,
+		}})
 	}
 	s.lifecycle = upgradeLifecycleRunning
+	logging.Emit(log.FromContext(ctx), []logging.Event{{
+		Summary: "upgrade lifecycle running",
+		Detail:  "Every initial CR received its startup authorization; only cron occurrences authorize campaigns from here.",
+		Attrs:   []any{"initialCRs", len(crs)},
+	}})
 }
 
 func (s *Scheduler) observeManagerSelf(ctx context.Context) observe.ManagerSelfObservation {
@@ -240,13 +252,25 @@ func (s *Scheduler) enqueueCronUpgradeTriggers(ctx context.Context, crs []v1alph
 				// turn into an implicit rollout. Cache the failure until spec
 				// changes instead of doing work every tick.
 				s.upgradeSchedules[key] = upgradeSchedule{expression: expression}
+				logging.Emit(log.FromContext(ctx).WithValues("cr", cr.Name), []logging.Event{{
+					Summary: "upgrade schedule invalid",
+					Detail:  "The upgradeWindow expression did not parse; no cron authorization will fire until the spec changes.",
+					Attrs:   []any{"window", expression},
+					Err:     err,
+				}})
 				continue
 			}
+			nextFire := schedule.Next(now)
 			s.upgradeSchedules[key] = upgradeSchedule{
 				expression: expression,
 				schedule:   schedule,
-				next:       schedule.Next(now),
+				next:       nextFire,
 			}
+			logging.Emit(log.FromContext(ctx).WithValues("cr", cr.Name), []logging.Event{{
+				Summary: "upgrade schedule registered",
+				Detail:  "The upgradeWindow cron parsed; campaign authorizations fire on its occurrences.",
+				Attrs:   []any{"window", expression, "nextFire", nextFire.Format(time.RFC3339)},
+			}})
 			continue
 		}
 		if entry.schedule == nil || now.Before(entry.next) {
@@ -292,6 +316,11 @@ func (s *Scheduler) enqueueCronUpgradeTriggers(ctx context.Context, crs []v1alph
 			Kind:    observe.UpgradeTriggerCron,
 			Manager: manager,
 		})
+		logging.Emit(log.FromContext(ctx).WithValues("cr", cr.Name), []logging.Event{{
+			Summary: "upgrade cron authorized",
+			Detail:  "An upgradeWindow occurrence elapsed; one campaign authorization was recorded for the next reconcile.",
+			Attrs:   []any{"window", strings.TrimSpace(cr.Spec.Agent.UpgradeWindow)},
+		}})
 		// A cron occurrence is an explicit campaign authority, so it must
 		// wake reconcile now rather than waiting for the unrelated discovery
 		// due window. Record the enqueue to suppress the same tick's normal
@@ -462,7 +491,8 @@ func monitorNeedsObservation(cr *v1alpha1.PgBouncerAurora) bool {
 // refreshRDS offers each CR one ticketed RDS observation and folds a live
 // Success into the durable status.rds cache. The tickets — shared with
 // the reconcile's urgent inline path — keep the real call cadence, so
-// most offers return Busy/Skipped without touching the API.
+// most offers return Busy/Skipped without touching the API. Each live call
+// logs exactly one line through the shared event shape (plan 7-12).
 func (s *Scheduler) refreshRDS(ctx context.Context, crs []v1alpha1.PgBouncerAurora, now time.Time) {
 	if s.RDS == nil {
 		return
@@ -471,6 +501,8 @@ func (s *Scheduler) refreshRDS(ctx context.Context, crs []v1alpha1.PgBouncerAuro
 		cr := &crs[i]
 		obs := s.RDS.Observe(ctx, cr)
 		next := observe.CacheFromObservation(cr.Status.RDS, obs, now)
+		logging.Emit(log.FromContext(ctx).WithValues("cr", cr.Name, "worker", "rds"),
+			observe.RDSCallEvents(cr.Status.RDS, obs, next))
 		if equality.Semantic.DeepEqual(cr.Status.RDS, next) {
 			continue
 		}

@@ -410,6 +410,29 @@ func readerAdmissionAllowed(s observe.Snapshot, name string, failover WriterVerd
 	return readerConfirmed(s, name, health)
 }
 
+// readerMembershipEvents reports the reader list edits this pass decided —
+// one event per direction, only when membership actually changed (plan 7-12).
+// Emitted only when the reader payload publishes, so the log always describes
+// an edit that went to the wire.
+func readerMembershipEvents(verdict ReaderVerdict) []logging.Event {
+	var events []logging.Event
+	if len(verdict.Added) > 0 {
+		events = append(events, logging.Event{
+			Summary: "readers added",
+			Detail:  "Monitor-confirmed readers joined the published list.",
+			Attrs:   []any{"readers", strings.Join(verdict.Added, ","), "phase", string(verdict.Phase)},
+		})
+	}
+	if len(verdict.Removed) > 0 {
+		events = append(events, logging.Event{
+			Summary: "readers removed",
+			Detail:  "Readers left the published list after their removal gates were met.",
+			Attrs:   []any{"readers", strings.Join(verdict.Removed, ","), "phase", string(verdict.Phase)},
+		})
+	}
+	return events
+}
+
 // readerAdmissionEvents records the result of the one bounded urgent metadata
 // observation only when that reader was actually selected for publication.
 // A request event would be duplicate noise because request and result occur in
