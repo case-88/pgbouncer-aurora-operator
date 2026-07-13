@@ -865,6 +865,7 @@ func blueGreenStatus(s observe.Snapshot, bg BlueGreenVerdict) v1alpha1.BlueGreen
 		PhysicalTarget:      bg.PhysicalTarget,
 		CommittedCoordinate: bg.Committed,
 		Green:               projectGreen(s),
+		WritableGreenWriter: projectWritableGreenWriter(s, bg),
 	}
 	if !bg.SwitchedAt.IsZero() {
 		switchedAt := metav1.NewTime(bg.SwitchedAt)

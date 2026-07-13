@@ -1744,6 +1744,115 @@ func TestBlueGreenSkipsHoldWhenGreenAlreadyOpen(t *testing.T) {
 	}
 }
 
+// A writable probe can arrive one pass before source 0/RDS confirms the
+// switch. Its durable coordinate proof must preserve the one-shot jump when
+// the confirmation pass does not spend another monitor probe.
+func TestBlueGreenSkipsHoldWithFreshDurableWritableGreenWriter(t *testing.T) {
+	first := writerSnapshot(func(s *observe.Snapshot) {
+		s.MonitorInterval = 10 * time.Second
+		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
+		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
+	})
+	firstStatus := blueGreenStatus(first, DecideBlueGreen(first, DecideEvidence(first)))
+	if firstStatus.WritableGreenWriter == nil {
+		t.Fatal("a writable green probe must be checkpointed")
+	}
+
+	next := writerSnapshot(func(s *observe.Snapshot) {
+		s.MonitorInterval = 10 * time.Second
+		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
+		s.Monitor = observe.MonitorObservation{} // source 0/RDS arrived between monitor passes
+		s.Resource.Status.BlueGreen = firstStatus
+	})
+	verdict := DecideBlueGreen(next, DecideEvidence(next))
+	if verdict.Target.Desired.ApplyMode != contract.ApplyModeSwitch {
+		t.Fatalf("fresh matching writable proof must keep the one-shot jump: %+v", verdict.Target.Desired)
+	}
+}
+
+func TestBlueGreenRejectsInvalidDurableWritableGreenWriter(t *testing.T) {
+	base := func(mutate func(*observe.Snapshot)) observe.Snapshot {
+		return writerSnapshot(func(s *observe.Snapshot) {
+			s.MonitorInterval = 10 * time.Second
+			s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
+			s.Monitor = observe.MonitorObservation{}
+			observedAt := metav1.NewTime(s.Now.Add(-time.Second))
+			s.Resource.Status.BlueGreen.WritableGreenWriter = &v1alpha1.GreenWriterWritableStatus{
+				Name: "db-1-green", Endpoint: "db-1-green.abc.example", Port: 5432, DBI: "db-GRN1", ObservedAt: observedAt,
+			}
+			mutate(s)
+		})
+	}
+	cases := []struct {
+		name   string
+		mutate func(*observe.Snapshot)
+	}{
+		{
+			name: "expired",
+			mutate: func(s *observe.Snapshot) {
+				s.Resource.Status.BlueGreen.WritableGreenWriter.ObservedAt = metav1.NewTime(s.Now.Add(-11 * time.Second))
+			},
+		},
+		{
+			name: "endpoint changed",
+			mutate: func(s *observe.Snapshot) {
+				s.RDS.BlueGreen.GreenInstances["db-1-green"] = observe.RDSInstance{Endpoint: "db-1-green-new.abc.example", Port: 5432, DBI: "db-GRN1"}
+			},
+		},
+		{
+			name: "port changed",
+			mutate: func(s *observe.Snapshot) {
+				s.RDS.BlueGreen.GreenInstances["db-1-green"] = observe.RDSInstance{Endpoint: "db-1-green.abc.example", Port: 6432, DBI: "db-GRN1"}
+			},
+		},
+		{
+			name: "dbi changed",
+			mutate: func(s *observe.Snapshot) {
+				s.RDS.BlueGreen.GreenInstances["db-1-green"] = observe.RDSInstance{Endpoint: "db-1-green.abc.example", Port: 5432, DBI: "db-GRN2"}
+			},
+		},
+		{
+			name: "writer name changed",
+			mutate: func(s *observe.Snapshot) {
+				s.RDS.BlueGreen.GreenWriter = "db-2-green"
+				s.RDS.BlueGreen.GreenInstances["db-2-green"] = observe.RDSInstance{Endpoint: "db-2-green.abc.example", Port: 5432, DBI: "db-GRN2"}
+			},
+		},
+		{
+			name: "current probe says read-only",
+			mutate: func(s *observe.Snapshot) {
+				s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
+					"db-1-green": {Reachable: true, ReadOnly: true},
+				}}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := base(tc.mutate)
+			verdict := DecideBlueGreen(s, DecideEvidence(s))
+			if verdict.Target.Desired.ApplyMode != contract.ApplyModeHold {
+				t.Fatalf("invalid writable proof must retain hold: %+v", verdict.Target.Desired)
+			}
+		})
+	}
+}
+
+func TestBlueGreenStatusClearsWritableGreenWriterOnNegativeProbe(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
+		observedAt := metav1.NewTime(s.Now.Add(-time.Second))
+		s.Resource.Status.BlueGreen.WritableGreenWriter = &v1alpha1.GreenWriterWritableStatus{
+			Name: "db-1-green", Endpoint: "db-1-green.abc.example", Port: 5432, DBI: "db-GRN1", ObservedAt: observedAt,
+		}
+		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	})
+	status := blueGreenStatus(s, DecideBlueGreen(s, DecideEvidence(s)))
+	if status.WritableGreenWriter != nil {
+		t.Fatalf("a negative current probe must clear remembered writable evidence: %+v", status.WritableGreenWriter)
+	}
+}
+
 // The readers jump to their green pair coordinates on the switch pass.
 func TestBlueGreenReadersJumpToGreenCoordinates(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {

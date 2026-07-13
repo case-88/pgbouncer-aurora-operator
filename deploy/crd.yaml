@@ -24102,6 +24102,30 @@ spec:
                   switchedAt:
                     format: date-time
                     type: string
+                  writableGreenWriter:
+                    description: |-
+                      WritableGreenWriter is the most recent direct-monitor proof that the
+                      named green writer accepted writes. It is reused only while fresh and
+                      while every coordinate identity field still matches Green. This lets a
+                      confirmed switch use one pause-kill-reload-resume generation when the
+                      proof arrived on the immediately preceding monitor pass.
+                    properties:
+                      dbi:
+                        type: string
+                      endpoint:
+                        type: string
+                      name:
+                        type: string
+                      observedAt:
+                        format: date-time
+                        type: string
+                      port:
+                        format: int32
+                        type: integer
+                    required:
+                    - name
+                    - observedAt
+                    type: object
                 type: object
               conditions:
                 items:

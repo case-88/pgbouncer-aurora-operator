@@ -23,6 +23,8 @@ import (
 	"sort"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
@@ -78,21 +80,7 @@ type BlueGreenVerdict struct {
 func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerdict {
 	prior := s.Resource.Status.BlueGreen
 	fresh := s.RDS.Outcome == observe.RDSOutcomeSuccess
-	// The effective green view: the fresh RDS coordinates when this pass has
-	// them, otherwise the durable green record from status, so
-	// the jump, the reader coordinates, and the source-2 writer check all
-	// work on Skipped passes and after a restart. Only the COORDINATES are
-	// overlaid — view.Status/Exists/Checked stay from the actual RDS pass.
-	view := s.RDS.BlueGreen
-	if len(view.GreenInstances) == 0 && len(prior.Green) > 0 {
-		view.GreenInstances = map[string]observe.RDSInstance{}
-		for _, green := range prior.Green {
-			view.GreenInstances[green.Name] = observe.RDSInstance{Endpoint: green.Endpoint, Port: green.Port, DBI: green.DBI}
-			if green.Writer {
-				view.GreenWriter = green.Name
-			}
-		}
-	}
+	view := effectiveGreenView(s)
 
 	// The switch-state sources. Source 0 rides the discovery connection
 	// (free every pass); the RDS view only exists on a granted Success
@@ -103,7 +91,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 	// Source 2: a green writer answering writable. The clone-name pattern
 	// catches it without any RDS view; the named green writer (fresh or
 	// from the durable record) catches it precisely, even on a Skipped pass.
-	source2Writable := greenWriteOpen(s) || source2WriterOpen(s, view.GreenWriter)
+	source2Writable := greenWriteOpen(s) || greenWriterWritable(s, view)
 	// claimed = a switch-STATE source (source 0 or RDS) says IN_PROGRESS.
 	// Only a switch-STATE source COLD-opens a window: source 2 (green
 	// writable) alone must not, because a green writer stays writable
@@ -327,7 +315,7 @@ func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.Bl
 	// already shows the green writer WRITABLE at this very moment, the
 	// hold's whole reason (waiting for that) is already satisfied, so we
 	// skip Holding/Resuming and resume immediately.
-	if source2WriterOpen(s, view.GreenWriter) {
+	if greenWriterWritable(s, view) {
 		verdict.Target = switchWriterTarget(s, coordinate)
 	} else {
 		verdict.Target = holdWriterTarget(s, coordinate)
@@ -495,13 +483,46 @@ func normalizeReader(s observe.Snapshot) RoleTarget {
 	return RoleTarget{Publish: true, Desired: normalized}
 }
 
-// source2WriterOpen reports the specific green WRITER answering writable.
+// source2WriterOpen reports the specific green WRITER answering writable in
+// this pass's direct monitor result.
 func source2WriterOpen(s observe.Snapshot, greenWriter string) bool {
 	if !s.Monitor.Ran {
 		return false
 	}
 	check, ok := s.Monitor.Hosts[greenWriter]
 	return ok && check.Reachable && !check.ReadOnly && !check.InRecovery
+}
+
+// greenWriterWritable is source 2 for the selected green writer. A current
+// direct probe wins. When a source-0/RDS confirmation arrives one reconcile
+// after that probe, the bounded durable proof preserves the one-shot path
+// without treating generic Healthy state as a write-capability signal.
+func greenWriterWritable(s observe.Snapshot, view observe.BlueGreenObservation) bool {
+	if s.Monitor.Ran {
+		if _, checked := s.Monitor.Hosts[view.GreenWriter]; checked {
+			return source2WriterOpen(s, view.GreenWriter)
+		}
+	}
+	return rememberedGreenWriterWritable(s, view)
+}
+
+func rememberedGreenWriterWritable(s observe.Snapshot, view observe.BlueGreenObservation) bool {
+	if s.Resource == nil {
+		return false
+	}
+	remembered := s.Resource.Status.BlueGreen.WritableGreenWriter
+	green, ok := view.GreenInstances[view.GreenWriter]
+	if remembered == nil || !ok || !healthFresh(s, &remembered.ObservedAt) {
+		return false
+	}
+	return sameGreenWriterCoordinate(*remembered, view.GreenWriter, green)
+}
+
+func sameGreenWriterCoordinate(remembered v1alpha1.GreenWriterWritableStatus, name string, green observe.RDSInstance) bool {
+	return remembered.Name == name &&
+		remembered.Endpoint == green.Endpoint &&
+		remembered.Port == green.Port &&
+		remembered.DBI == green.DBI
 }
 
 // returnToSource is the name cleanup after a completed switchover: the
@@ -634,6 +655,24 @@ func deploymentKnown(s observe.Snapshot, view observe.BlueGreenObservation) bool
 	return (fresh && s.RDS.BlueGreen.Exists) || len(view.GreenInstances) > 0
 }
 
+// effectiveGreenView overlays durable coordinates onto an incomplete RDS
+// pass. The status record lets source 2 continue probing the same green
+// members through a skipped RDS call and after an operator restart.
+func effectiveGreenView(s observe.Snapshot) observe.BlueGreenObservation {
+	view := s.RDS.BlueGreen
+	if s.Resource == nil || len(view.GreenInstances) > 0 || len(s.Resource.Status.BlueGreen.Green) == 0 {
+		return view
+	}
+	view.GreenInstances = map[string]observe.RDSInstance{}
+	for _, green := range s.Resource.Status.BlueGreen.Green {
+		view.GreenInstances[green.Name] = observe.RDSInstance{Endpoint: green.Endpoint, Port: green.Port, DBI: green.DBI}
+		if green.Writer {
+			view.GreenWriter = green.Name
+		}
+	}
+	return view
+}
+
 // projectGreen is the durable green-coordinate record for status: refreshed
 // from a fresh RDS view, cleared on a conclusive absence, kept otherwise.
 // It is not a topology cache: it retains only coordinates to re-probe.
@@ -660,4 +699,56 @@ func projectGreen(s observe.Snapshot) []v1alpha1.GreenInstanceStatus {
 		return nil
 	}
 	return s.Resource.Status.BlueGreen.Green
+}
+
+// projectWritableGreenWriter keeps one recent source-2 proof only when it
+// still names the current green writer coordinate. A negative probe or a
+// conclusive RDS completion/failure clears it immediately; unchanged fast
+// probes retain the timestamp until the normal monitor interval to avoid
+// status-write churn.
+func projectWritableGreenWriter(s observe.Snapshot, bg BlueGreenVerdict) *v1alpha1.GreenWriterWritableStatus {
+	if s.Resource == nil || bg.Phase == BlueGreenCompleted {
+		return nil
+	}
+	fresh := s.RDS.Outcome == observe.RDSOutcomeSuccess
+	rawView := s.RDS.BlueGreen
+	if fresh && rawView.Checked && (!rawView.Exists || rawView.Status == blueGreenCompleted || rawView.Status == blueGreenFailed) {
+		return nil
+	}
+	view := effectiveGreenView(s)
+	green, ok := view.GreenInstances[view.GreenWriter]
+	if view.GreenWriter == "" || !ok || green.Endpoint == "" {
+		return nil
+	}
+	prior := s.Resource.Status.BlueGreen.WritableGreenWriter
+	if s.Monitor.Ran {
+		if check, checked := s.Monitor.Hosts[view.GreenWriter]; checked {
+			if !check.Reachable || check.ReadOnly || check.InRecovery {
+				return nil
+			}
+			if prior != nil && sameGreenWriterCoordinate(*prior, view.GreenWriter, green) &&
+				!shouldRefreshHealthTimestamp(&prior.ObservedAt, s.Now, s.MonitorInterval) {
+				return copyWritableGreenWriter(prior)
+			}
+			return &v1alpha1.GreenWriterWritableStatus{
+				Name:       view.GreenWriter,
+				Endpoint:   green.Endpoint,
+				Port:       green.Port,
+				DBI:        green.DBI,
+				ObservedAt: metav1.NewTime(s.Now),
+			}
+		}
+	}
+	if prior == nil || !healthFresh(s, &prior.ObservedAt) || !sameGreenWriterCoordinate(*prior, view.GreenWriter, green) {
+		return nil
+	}
+	return copyWritableGreenWriter(prior)
+}
+
+func copyWritableGreenWriter(in *v1alpha1.GreenWriterWritableStatus) *v1alpha1.GreenWriterWritableStatus {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	return &out
 }

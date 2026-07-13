@@ -575,6 +575,12 @@ type BlueGreenStatus struct {
 	// recover them without waiting for the next refresh. These are durable
 	// observation facts, not a stale topology cache.
 	Green []GreenInstanceStatus `json:"green,omitempty"`
+	// WritableGreenWriter is the most recent direct-monitor proof that the
+	// named green writer accepted writes. It is reused only while fresh and
+	// while every coordinate identity field still matches Green. This lets a
+	// confirmed switch use one pause-kill-reload-resume generation when the
+	// proof arrived on the immediately preceding monitor pass.
+	WritableGreenWriter *GreenWriterWritableStatus `json:"writableGreenWriter,omitempty"`
 }
 
 // GreenInstanceStatus is one green instance's durable coordinate.
@@ -584,6 +590,17 @@ type GreenInstanceStatus struct {
 	Port     int32  `json:"port,omitempty"`
 	DBI      string `json:"dbi,omitempty"`
 	Writer   bool   `json:"writer,omitempty"`
+}
+
+// GreenWriterWritableStatus ties one writable probe to the exact green
+// writer coordinate observed by RDS. It is a bounded decision input for the
+// Blue/Green one-shot fast path, not a general health record.
+type GreenWriterWritableStatus struct {
+	Name       string      `json:"name"`
+	Endpoint   string      `json:"endpoint,omitempty"`
+	Port       int32       `json:"port,omitempty"`
+	DBI        string      `json:"dbi,omitempty"`
+	ObservedAt metav1.Time `json:"observedAt"`
 }
 
 // ReaderSetStatus projects reader add/delete progress.
