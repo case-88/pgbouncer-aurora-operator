@@ -12,16 +12,22 @@ package control
 import (
 	"sort"
 	"strings"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
-// Default removal threshold (spec.topologyPolicy overrides it). Reader
-// ADD has no threshold: a monitor-confirmed reader joins immediately —
+// Default normal-removal gate (spec.topologyPolicy overrides both values).
+// Reader ADD has no threshold: a monitor-confirmed reader joins immediately —
 // the monitor's healthy verdict IS the gate (plan §4.2/§7.3).
-const defaultReaderRemoveThreshold = 3
+const (
+	defaultRemoveAfterMissingCount   = 3
+	defaultRemoveAfterMissingSeconds = 30
+)
 
 // ReaderVerdict is the reader scenario's complete outcome: the role
 // target, the advanced streak counters to persist, and the add/remove
@@ -42,23 +48,51 @@ type ReaderVerdict struct {
 //     reachable and read-only by the monitor, joins IMMEDIATELY — the
 //     monitor confirmation is the gate, not a pass count (plan §7.3);
 //   - missing: a listed reader that is gone from evidence or directly
-//     unreachable leaves after the remove threshold — PgBouncer cannot
-//     skip a dead host on its own, so removal never waits on retention.
+//     unreachable leaves only after both count and duration gates pass;
+//     an RDS-confirmed deleting instance leaves immediately.
 //
-// A reader present and reachable resets its missing counter. With nothing
-// published yet, the evidence list bootstraps immediately (the threshold
+// A reader present and reachable resets its missing facts. With nothing
+// published yet, the evidence list bootstraps immediately (the gates
 // exists to debounce removals, not to delay the first list).
 func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarget, failover WriterVerdict) ReaderVerdict {
 	verdict := ReaderVerdict{Phase: ReaderSetStable}
+	// Prior streaks are durable facts. The first missing time is just as
+	// material to the debounce as the count, so both survive a restart.
+	prior := s.Resource.Status.Topology.Streaks
+	// Membership is always based on the published payload: it is the reader
+	// host list PgBouncer actually serves and survives an operator restart.
+	current := map[string]string{} // name -> published endpoint
+	if s.Published.Reader.Exists {
+		for _, host := range s.Published.Reader.Desired.BackendHosts {
+			current[instanceNameOf(host)] = host
+		}
+	}
+	deleting := rdsDeletingCurrentReaders(s, current)
 
 	// Gate: only Confirmed/Probable evidence may move desired state.
 	// On Conflict/Unknown the pass returns no target (apply publishes
-	// nothing, the last known good stays on the wire) AND the counters
-	// come back untouched — a pass that cannot tell what the topology is
-	// has no business claiming a reader went missing. Counting here would
-	// let one flaky discovery outage walk readers toward removal.
+	// nothing, the last known good stays on the wire) AND the normal
+	// debounce facts come back untouched — a pass that cannot tell what the
+	// topology is has no business claiming a reader went missing. The one
+	// exception is a fresh/cache RDS deleting fact: AWS has confirmed the
+	// current member is leaving, so it can bypass the normal gate. If it was
+	// the last reader and no safe writer fallback is available, keep the
+	// last known-good payload instead of publishing an empty host list.
 	if !proceedable(evidence) {
-		verdict.Streaks = s.Resource.Status.Topology.Streaks
+		if len(deleting) == 0 {
+			verdict.Streaks = prior
+			return verdict
+		}
+		next, removed := withoutDeletedReaders(current, deleting)
+		target := normalReaderTargetFromHosts(s, sortedHosts(next), writer)
+		if !target.Publish {
+			verdict.Streaks = prior
+			return verdict
+		}
+		verdict.Target = target
+		verdict.Streaks = streaksWithoutReaders(prior, deleting)
+		verdict.Phase = ReaderSetRemoved
+		verdict.Removed = removed
 		return verdict
 	}
 
@@ -66,11 +100,6 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	for _, name := range evidence.Readers {
 		evidenceSet[name] = true
 	}
-	// prior is last pass's counters, read back from status — the one
-	// durable exception (plan 4.4): a counter is a fact about how many
-	// consecutive passes agreed, so a restart must not reset it.
-	prior := s.Resource.Status.Topology.Streaks
-
 	// Bootstrap: nothing published yet, so there is no membership to
 	// debounce against. The evidence list goes out as-is — thresholds
 	// exist to slow membership CHANGES down, not to delay the first
@@ -83,26 +112,19 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 		// the writer until they are confirmed.
 		confirmed := make([]string, 0, len(evidence.Readers))
 		for _, name := range evidence.Readers {
+			if rdsInstanceDeleting(s, name) {
+				continue
+			}
 			if readerConfirmed(s, name) {
 				confirmed = append(confirmed, name)
 			}
 		}
-		verdict.Target = readerTargetFromHosts(s, evidenceHosts(s, confirmed), writer)
+		verdict.Target = normalReaderTargetFromHosts(s, evidenceHosts(s, confirmed), writer)
 		verdict.Phase = ReaderSetPublishing
 		return verdict
 	}
 
-	// The membership baseline is the PUBLISHED payload, not status and
-	// not memory: it is what PgBouncer actually routes to right now, it
-	// survives restarts, and diffing against it makes this whole pass
-	// idempotent (same facts -> same diff -> same list -> no republish).
-	// Names are recovered from the endpoints' first DNS label.
-	current := map[string]string{} // name -> published endpoint
-	for _, host := range s.Published.Reader.Desired.BackendHosts {
-		current[instanceNameOf(host)] = host
-	}
-
-	removeThreshold := thresholdOr(s.Resource.Spec.TopologyPolicy.ReaderRemoveThreshold, defaultReaderRemoveThreshold)
+	removeCount, removeAfter := readerRemovalPolicy(s.Resource.Spec.TopologyPolicy)
 
 	// The missing counter is rebuilt from scratch every pass: a name only
 	// carries a count while its condition is CURRENTLY true, so anything
@@ -110,6 +132,7 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	// simply not being counted again. No explicit reset code needed.
 	joining := map[string]bool{}
 	missing := map[string]int32{}
+	missingSince := map[string]metav1.Time{}
 
 	// Joining side. A candidate must clear two bars: (1) evidence lists
 	// it as a reader, and (2) the monitor saw it reachable AND read-only
@@ -123,6 +146,9 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	// failover scenario.
 	for _, name := range evidence.Readers {
 		if _, listed := current[name]; listed {
+			continue
+		}
+		if rdsInstanceDeleting(s, name) {
 			continue
 		}
 		// Transient blue/green clone names (`*-green-xxxxxx`) appear in
@@ -153,6 +179,11 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	// host stays listed is real client pain. That is why removal runs on
 	// a short threshold and never waits for any retention.
 	for name := range current {
+		// A fresh/cache RDS deleting fact is definitive enough to bypass the
+		// normal count+duration gate, including during a failover window.
+		if deleting[name] {
+			continue
+		}
 		// The promoted new writer STAYS in the list while the failover
 		// window runs (plan 7.2): it is gone from the evidence readers by
 		// definition (it is the writer now), but reads must keep flowing
@@ -168,6 +199,7 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 		}
 		if gone || unreachable {
 			missing[name] = prior.ReaderMissing[name] + 1
+			missingSince[name] = firstMissingAt(prior, name, s.Now)
 		}
 	}
 
@@ -178,11 +210,12 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	var added, removed []string
 	next := map[string]string{}
 	for name, host := range current {
-		if missing[name] >= removeThreshold {
+		if deleting[name] || (missing[name] >= removeCount && missingLongEnough(missingSince[name], s.Now, removeAfter)) {
 			removed = append(removed, name)
-			// The counter's job is done; dropping it keeps a removed
-			// name from being "pre-counted" if it ever comes back.
+			// The debounce facts' job is done; dropping them keeps a removed
+			// name from being pre-counted if it ever comes back.
 			delete(missing, name)
+			delete(missingSince, name)
 			continue
 		}
 		// Kept members keep their PUBLISHED endpoint string verbatim:
@@ -205,12 +238,13 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	sort.Strings(added)
 	sort.Strings(removed)
 
-	verdict.Target = readerTargetFromHosts(s, hosts, writer)
+	verdict.Target = normalReaderTargetFromHosts(s, hosts, writer)
 	// The advanced counter rides back on the verdict; Decide projects it
 	// into status where the next pass (or the next process) reads it as
 	// prior.
 	verdict.Streaks = v1alpha1.StreaksStatus{
-		ReaderMissing: emptyAsNil(missing),
+		ReaderMissing:      emptyAsNil(missing),
+		ReaderMissingSince: emptyTimeAsNil(missingSince),
 	}
 	verdict.Added = added
 	verdict.Removed = removed
@@ -225,6 +259,91 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 		verdict.Phase = ReaderSetVerifying
 	}
 	return verdict
+}
+
+// readerRemovalPolicy returns the two normal-removal gates. Zero values are
+// defaults, so an older CR without the new fields keeps the safe
+// three-pass/30-second behavior.
+func readerRemovalPolicy(policy v1alpha1.TopologyPolicySpec) (int32, time.Duration) {
+	count := policy.RemoveAfterMissingCount
+	if count <= 0 {
+		count = defaultRemoveAfterMissingCount
+	}
+	seconds := policy.RemoveAfterMissingSeconds
+	if seconds <= 0 {
+		seconds = defaultRemoveAfterMissingSeconds
+	}
+	return count, time.Duration(seconds) * time.Second
+}
+
+// rdsDeletingCurrentReaders returns only published members that fresh RDS
+// metadata says are leaving. RDS Success includes a fresh status.rds cache;
+// stale, failed, or skipped metadata never takes this immediate path.
+func rdsDeletingCurrentReaders(s observe.Snapshot, current map[string]string) map[string]bool {
+	deleting := map[string]bool{}
+	for name := range current {
+		if rdsInstanceDeleting(s, name) {
+			deleting[name] = true
+		}
+	}
+	return deleting
+}
+
+func rdsInstanceDeleting(s observe.Snapshot, name string) bool {
+	if s.RDS.Outcome != observe.RDSOutcomeSuccess {
+		return false
+	}
+	instance, ok := s.RDS.Instances[name]
+	return ok && rdsInstanceLeaving(instance.Status)
+}
+
+// withoutDeletedReaders builds immediate-deletion membership without
+// mutating the published baseline. It is used on non-proceedable evidence
+// too, where normal missing counters must stay frozen.
+func withoutDeletedReaders(current map[string]string, deleting map[string]bool) (map[string]string, []string) {
+	next := make(map[string]string, len(current))
+	removed := make([]string, 0, len(deleting))
+	for name, host := range current {
+		if deleting[name] {
+			removed = append(removed, name)
+			continue
+		}
+		next[name] = host
+	}
+	sort.Strings(removed)
+	return next, removed
+}
+
+// streaksWithoutReaders removes only the members definitely leaving while
+// preserving every other normal debounce fact during an untrusted pass.
+func streaksWithoutReaders(prior v1alpha1.StreaksStatus, deleting map[string]bool) v1alpha1.StreaksStatus {
+	missing := map[string]int32{}
+	for name, count := range prior.ReaderMissing {
+		if !deleting[name] {
+			missing[name] = count
+		}
+	}
+	missingSince := map[string]metav1.Time{}
+	for name, since := range prior.ReaderMissingSince {
+		if !deleting[name] {
+			missingSince[name] = since
+		}
+	}
+	return v1alpha1.StreaksStatus{
+		ReaderMissing:      emptyAsNil(missing),
+		ReaderMissingSince: emptyTimeAsNil(missingSince),
+	}
+}
+
+func firstMissingAt(prior v1alpha1.StreaksStatus, name string, now time.Time) metav1.Time {
+	if since, ok := prior.ReaderMissingSince[name]; ok && !since.Time.IsZero() {
+		return since
+	}
+	return metav1.NewTime(now)
+}
+
+func missingLongEnough(since metav1.Time, now time.Time, required time.Duration) bool {
+	return !since.Time.IsZero() && !now.Before(since.Time) && now.Sub(since.Time) >= required
 }
 
 // sortedHosts flattens a name->host map ordered by instance name — the
@@ -267,6 +386,85 @@ func readerTargetFromHosts(s observe.Snapshot, hosts []string, writer RoleTarget
 	}
 }
 
+// normalReaderTargetFromHosts adds physical identity only to the ordinary
+// reader machine. Blue/green and failover own their own coordinates and use
+// readerTargetFromHosts directly, so this metadata cannot reclassify a
+// transition target.
+func normalReaderTargetFromHosts(s observe.Snapshot, hosts []string, writer RoleTarget) RoleTarget {
+	target := readerTargetFromHosts(s, hosts, writer)
+	if !target.Publish || len(hosts) == 0 {
+		return target
+	}
+	target.Desired.BackendIdentities = readerBackendIdentities(s, hosts)
+	return target
+}
+
+// readerFallbackStatus projects only the ordinary reader machine's fallback.
+// A failover window deliberately retains its promoted writer in the reader
+// list, and a blue/green jump can use its green writer when no green reader
+// exists; neither is the normal reader-to-writer fallback described by
+// FallbackStatus. The selected role targets are facts from this Decide pass,
+// so this helper never re-runs membership or topology judgment.
+func readerFallbackStatus(s observe.Snapshot, reader, writer RoleTarget, failover WriterVerdict, blueGreen BlueGreenVerdict) v1alpha1.FallbackStatus {
+	if failover.WindowOpen || blueGreen.OwnsReader {
+		return v1alpha1.FallbackStatus{Phase: v1alpha1.FallbackInactive}
+	}
+
+	writerHost := ""
+	if writer.Publish && len(writer.Desired.BackendHosts) == 1 {
+		writerHost = writer.Desired.BackendHosts[0]
+	}
+	if writerHost == "" {
+		writerHost = publishedWriterHost(s)
+	}
+	if writerHost == "" {
+		return v1alpha1.FallbackStatus{Phase: v1alpha1.FallbackInactive}
+	}
+
+	targetFallback := reader.Publish && len(reader.Desired.BackendHosts) == 1 && reader.Desired.BackendHosts[0] == writerHost
+	publishedFallback := s.Published.Reader.Exists && len(s.Published.Reader.Desired.BackendHosts) == 1 && s.Published.Reader.Desired.BackendHosts[0] == writerHost
+
+	status := v1alpha1.FallbackStatus{}
+	switch {
+	case targetFallback && !publishedFallback:
+		status.Phase = v1alpha1.FallbackEntering
+	case targetFallback:
+		status.Phase = v1alpha1.FallbackActive
+	case publishedFallback && reader.Publish:
+		status.Phase = v1alpha1.FallbackExiting
+	case publishedFallback:
+		status.Phase = v1alpha1.FallbackActive
+	default:
+		status.Phase = v1alpha1.FallbackInactive
+	}
+	if status.Phase != v1alpha1.FallbackInactive {
+		status.TargetWriter = instanceNameOf(writerHost)
+	}
+	return status
+}
+
+// readerBackendIdentities carries RDS DBI facts through the desired payload
+// so a same-name physical replacement creates one reload generation. When
+// RDS is unavailable, retain the published identity for still-listed hosts:
+// loss of auxiliary metadata must not manufacture a reload.
+func readerBackendIdentities(s observe.Snapshot, hosts []string) map[string]string {
+	identities := map[string]string{}
+	published := s.Published.Reader.Desired.BackendIdentities
+	for _, host := range hosts {
+		name := instanceNameOf(host)
+		if s.RDS.Outcome == observe.RDSOutcomeSuccess {
+			if instance, ok := s.RDS.Instances[name]; ok && instance.DBI != "" {
+				identities[name] = instance.DBI
+				continue
+			}
+		}
+		if identity := published[name]; identity != "" {
+			identities[name] = identity
+		}
+	}
+	return emptyStringAsNil(identities)
+}
+
 // readerConfirmed is the add safety check: the monitor saw the candidate
 // reachable and read-only (or in recovery — an Aurora reader reports
 // both). Without a monitor pass nothing joins; adds can wait.
@@ -300,14 +498,21 @@ func instanceNameOf(host string) string {
 	return host
 }
 
-func thresholdOr(value int32, fallback int32) int32 {
-	if value > 0 {
-		return value
+func emptyAsNil(m map[string]int32) map[string]int32 {
+	if len(m) == 0 {
+		return nil
 	}
-	return fallback
+	return m
 }
 
-func emptyAsNil(m map[string]int32) map[string]int32 {
+func emptyTimeAsNil(m map[string]metav1.Time) map[string]metav1.Time {
+	if len(m) == 0 {
+		return nil
+	}
+	return m
+}
+
+func emptyStringAsNil(m map[string]string) map[string]string {
 	if len(m) == 0 {
 		return nil
 	}

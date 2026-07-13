@@ -22,6 +22,7 @@ func validReaderDesired() Desired {
 		DesiredGeneration: 3,
 		Role:              RoleReader,
 		BackendHosts:      []string{"db-0.example", "db-2.example"},
+		BackendIdentities: map[string]string{"db-0": "db-OLD0", "db-2": "db-2"},
 		BackendPort:       5432,
 		ApplyMode:         ApplyModeReload,
 		Database:          map[string]string{"load_balance_hosts": "round-robin"},
@@ -46,6 +47,9 @@ func TestDesiredRoundTripStampsVersion(t *testing.T) {
 	if parsed.Database["load_balance_hosts"] != "round-robin" {
 		t.Fatalf("database options lost: %#v", parsed.Database)
 	}
+	if parsed.BackendIdentities["db-0"] != "db-OLD0" {
+		t.Fatalf("backend identities lost: %#v", parsed.BackendIdentities)
+	}
 }
 
 func TestParseDesiredDefaultsMissingVersionToOne(t *testing.T) {
@@ -69,6 +73,8 @@ func TestDesiredValidateRejections(t *testing.T) {
 		{"writer with two hosts", func(d *Desired) { d.Role = RoleWriter; d.BackendHosts = []string{"a", "b"} }, "exactly one"},
 		{"reader with no hosts", func(d *Desired) { d.Role = RoleReader; d.BackendHosts = nil }, "at least one"},
 		{"empty host", func(d *Desired) { d.BackendHosts = []string{""} }, "empty backend host"},
+		{"empty backend identity name", func(d *Desired) { d.BackendIdentities = map[string]string{"": "dbi"} }, "identity name"},
+		{"empty backend identity", func(d *Desired) { d.BackendIdentities = map[string]string{"db-0": ""} }, "identity for"},
 		{"zero port", func(d *Desired) { d.BackendPort = 0 }, "port"},
 		{"bad mode", func(d *Desired) { d.ApplyMode = "restart" }, "apply mode"},
 		{"zero generation", func(d *Desired) { d.DesiredGeneration = 0 }, "generation"},

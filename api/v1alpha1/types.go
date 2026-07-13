@@ -138,12 +138,15 @@ type ServiceSpec struct {
 	Type string `json:"type,omitempty"`
 }
 
-// TopologyPolicySpec holds the reader-removal debounce. The writer-change
-// debounce is an internal constant (one confirmed pass), reader add joins
-// immediately on a monitor-healthy confirmation, and the reader-to-writer
-// fallback is always on — none of those are tunable (plan §4.2).
+// TopologyPolicySpec holds the normal reader-removal debounce. Both fields
+// must be satisfied before a missing reader leaves the host list. RDS
+// deleting is a separate immediate-removal path. The writer-change debounce
+// is an internal constant (one confirmed pass), reader add joins immediately
+// on a monitor-healthy confirmation, and the reader-to-writer fallback is
+// always on — none of those are tunable (plan §4.2/§7.4).
 type TopologyPolicySpec struct {
-	ReaderRemoveThreshold int32 `json:"readerRemoveThreshold,omitempty"`
+	RemoveAfterMissingCount   int32 `json:"removeAfterMissingCount,omitempty"`
+	RemoveAfterMissingSeconds int32 `json:"removeAfterMissingSeconds,omitempty"`
 }
 
 // PgBouncerAuroraStatus is the observation-only projection (plan section
@@ -186,6 +189,10 @@ type StreaksStatus struct {
 	// ReaderMissing counts consecutive passes a current reader was gone
 	// or unreachable.
 	ReaderMissing map[string]int32 `json:"readerMissing,omitempty"`
+	// ReaderMissingSince records the first missing observation for each
+	// reader. Together with ReaderMissing it makes the normal removal gate
+	// durable across an operator restart.
+	ReaderMissingSince map[string]metav1.Time `json:"readerMissingSince,omitempty"`
 }
 
 // RolePairStatus is the published desired state per role.
@@ -212,12 +219,34 @@ type RoleAppliedStatus struct {
 	AcknowledgedPods int32 `json:"acknowledgedPods,omitempty"`
 }
 
+// TransitionScenario is the cross-scenario headline vocabulary. Unlike a
+// scenario phase it can name exactly one winner of control priority.
+// +kubebuilder:validation:Enum=None;BlueGreen;Failover;ReaderFallback;ReaderSet
+type TransitionScenario string
+
+const (
+	TransitionNone           TransitionScenario = "None"
+	TransitionBlueGreen      TransitionScenario = "BlueGreen"
+	TransitionFailover       TransitionScenario = "Failover"
+	TransitionReaderFallback TransitionScenario = "ReaderFallback"
+	TransitionReaderSet      TransitionScenario = "ReaderSet"
+)
+
+// StatusConditionType names the condition checkpoints that control projects.
+// They are observability output only; no decision reads them back.
+type StatusConditionType string
+
+const (
+	ConditionEvidenceConflict StatusConditionType = "EvidenceConflict"
+	ConditionReaderFallback   StatusConditionType = "ReaderFallback"
+)
+
 // TransitionStatus is the one-line headline of the current scenario.
 type TransitionStatus struct {
-	Scenario string       `json:"scenario,omitempty"`
-	Phase    string       `json:"phase,omitempty"`
-	Since    *metav1.Time `json:"since,omitempty"`
-	Reason   string       `json:"reason,omitempty"`
+	Scenario TransitionScenario `json:"scenario,omitempty"`
+	Phase    string             `json:"phase,omitempty"`
+	Since    *metav1.Time       `json:"since,omitempty"`
+	Reason   string             `json:"reason,omitempty"`
 }
 
 // Scenario phases are named string enums, one vocabulary per scenario
@@ -289,8 +318,9 @@ const (
 //     its phase vocabulary (lifecycle + the contract-safety ladder) is
 //     finalized then, so the enum lands with the machine.
 //   - TransitionStatus.Phase: a CROSS-scenario one-line headline that holds
-//     whichever active scenario's phase, so it cannot be one scenario's
-//     enum — a permanent, documented exception.
+//     whichever active scenario's phase, so it cannot be one scenario's enum.
+//     TransitionStatus.Scenario is typed above; only the selected phase stays
+//     a permanent, documented raw-string exception.
 
 // FailoverStatus projects the failover scenario. OldWriter and SwitchedAt
 // double as the durable window record (coordinate and time facts, the

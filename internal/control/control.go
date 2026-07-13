@@ -12,6 +12,7 @@
 package control
 
 import (
+	"strings"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -228,6 +229,7 @@ func mergeMaps(common, override map[string]string) map[string]string {
 // projectStatus composes the status projection from the snapshot and the
 // scenario verdicts. Copy-only downstream: apply stamps the generations.
 func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers ReaderVerdict, blueGreen BlueGreenVerdict) v1alpha1.PgBouncerAuroraStatus {
+	fallback := readerFallbackStatus(s, d.Reader, d.Writer, writer, blueGreen)
 	return v1alpha1.PgBouncerAuroraStatus{
 		ObservedGeneration: s.Resource.Generation,
 		Topology: v1alpha1.TopologyStatus{
@@ -245,6 +247,8 @@ func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers
 			Added:   readers.Added,
 			Removed: readers.Removed,
 		},
+		Transition: transitionStatus(s, writer, readers, blueGreen, fallback),
+		Fallback:   fallback,
 		Desired: v1alpha1.RolePairStatus{
 			Writer: v1alpha1.RoleDesiredStatus{Hosts: desiredHosts(d.Writer, s.Published.Writer, s.Resource.Status.Desired.Writer.Hosts)},
 			Reader: v1alpha1.RoleDesiredStatus{Hosts: desiredHosts(d.Reader, s.Published.Reader, s.Resource.Status.Desired.Reader.Hosts)},
@@ -254,7 +258,226 @@ func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers
 			Reader: appliedFor(s.Workloads.Reader, s.Published.Reader),
 		},
 		RDSObservation: rdsOutcomeStatus(s),
+		Conditions:     statusConditions(s, d.Evidence, fallback),
 	}
+}
+
+// transitionStatus turns the scenario verdicts into exactly one headline.
+// It repeats Decide's documented priority for display only: no caller reads
+// this status back to choose a target. A durable window timestamp wins for
+// failover and blue/green; reader verification uses its durable missing-since
+// fact. Other display-only phases retain their prior timestamp when unchanged
+// solely to avoid a status write on every reconcile. At-rest BlueGreenPrepared
+// remains visible in status.blueGreen but does not hide an actual failover.
+func transitionStatus(s observe.Snapshot, writer WriterVerdict, readers ReaderVerdict, blueGreen BlueGreenVerdict, fallback v1alpha1.FallbackStatus) v1alpha1.TransitionStatus {
+	var (
+		scenario v1alpha1.TransitionScenario
+		phase    string
+		reason   string
+		since    time.Time
+	)
+
+	switch {
+	case blueGreen.OwnsWriter && !blueGreen.Suspected:
+		scenario = v1alpha1.TransitionBlueGreen
+		phase = string(blueGreen.Phase)
+		reason = blueGreenTransitionReason(blueGreen.Phase)
+		since = blueGreen.SwitchedAt
+	case writer.Phase != FailoverStable:
+		scenario = v1alpha1.TransitionFailover
+		phase = string(writer.Phase)
+		reason = failoverTransitionReason(writer.Phase)
+		since = writer.SwitchedAt
+	case blueGreen.Suspected:
+		scenario = v1alpha1.TransitionBlueGreen
+		phase = string(blueGreen.Phase)
+		reason = blueGreenTransitionReason(blueGreen.Phase)
+		since = blueGreen.SwitchedAt
+	case fallback.Phase != v1alpha1.FallbackInactive:
+		scenario = v1alpha1.TransitionReaderFallback
+		phase = string(fallback.Phase)
+		reason = fallbackTransitionReason(fallback.Phase)
+	case readers.Phase != ReaderSetStable:
+		scenario = v1alpha1.TransitionReaderSet
+		phase = string(readers.Phase)
+		reason = readerSetTransitionReason(readers.Phase)
+		if readers.Phase == ReaderSetVerifying {
+			since = earliestMissingSince(readers.Streaks.ReaderMissingSince)
+		}
+	default:
+		return v1alpha1.TransitionStatus{
+			Scenario: v1alpha1.TransitionNone,
+			Phase:    string(v1alpha1.ReaderSetStable),
+		}
+	}
+
+	if since.IsZero() {
+		prior := s.Resource.Status.Transition
+		if prior.Scenario == scenario && prior.Phase == phase && prior.Reason == reason && prior.Since != nil {
+			// The old timestamp is display/dedup bookkeeping only. Control did
+			// not consult it to select this scenario or target.
+			since = prior.Since.Time
+		} else {
+			since = s.Now
+		}
+	}
+	status := v1alpha1.TransitionStatus{Scenario: scenario, Phase: phase, Reason: reason}
+	if !since.IsZero() {
+		at := metav1.NewTime(since)
+		status.Since = &at
+	}
+	return status
+}
+
+func earliestMissingSince(missing map[string]metav1.Time) time.Time {
+	var earliest time.Time
+	for _, since := range missing {
+		if since.Time.IsZero() || (!earliest.IsZero() && !since.Time.Before(earliest)) {
+			continue
+		}
+		earliest = since.Time
+	}
+	return earliest
+}
+
+func blueGreenTransitionReason(phase BlueGreenPhase) string {
+	switch phase {
+	case BlueGreenPrepared:
+		return "blue/green deployment is prepared"
+	case BlueGreenSuspected:
+		return "blue/green switch is suspected"
+	case BlueGreenConfirmed:
+		return "blue/green switch is confirmed"
+	case BlueGreenSwitching:
+		return "blue/green backends are switching"
+	case BlueGreenHolding:
+		return "blue/green writer is held"
+	case BlueGreenResuming:
+		return "blue/green writer is resuming"
+	case BlueGreenWaiting:
+		return "blue/green waits for the source writer"
+	case BlueGreenSettling:
+		return "blue/green coordinates are settling"
+	case BlueGreenCompleted:
+		return "blue/green switch completed"
+	default:
+		return "blue/green transition is active"
+	}
+}
+
+func failoverTransitionReason(phase FailoverPhase) string {
+	switch phase {
+	case FailoverDetected:
+		return "writer change awaits corroboration"
+	case FailoverSwitching:
+		return "writer failover is switching"
+	case FailoverWaiting:
+		return "writer failover waits for recovery"
+	case FailoverSettling:
+		return "writer failover is settling"
+	case FailoverSettled:
+		return "writer failover is settled"
+	case FailoverHeld:
+		return "writer routing is held"
+	case FailoverPublishing:
+		return "writer backend is publishing"
+	default:
+		return "writer failover is active"
+	}
+}
+
+func fallbackTransitionReason(phase v1alpha1.FallbackPhase) string {
+	switch phase {
+	case v1alpha1.FallbackEntering:
+		return "reader fallback is entering"
+	case v1alpha1.FallbackActive:
+		return "reader fallback routes to the writer"
+	case v1alpha1.FallbackExiting:
+		return "reader fallback is exiting"
+	default:
+		return "reader fallback is active"
+	}
+}
+
+func readerSetTransitionReason(phase ReaderSetPhase) string {
+	switch phase {
+	case ReaderSetVerifying:
+		return "reader removal debounce is in progress"
+	case ReaderSetPublishing:
+		return "reader backend list is publishing"
+	case ReaderSetActive:
+		return "reader backend list changed"
+	case ReaderSetRemoved:
+		return "reader backend was removed"
+	default:
+		return "reader set transition is active"
+	}
+}
+
+// statusConditions exposes only explicit safety checkpoints. The conditions
+// mirror verdict facts; they are never read by control as decision input.
+func statusConditions(s observe.Snapshot, evidence EvidenceVerdict, fallback v1alpha1.FallbackStatus) []metav1.Condition {
+	evidenceStatus := metav1.ConditionFalse
+	evidenceReason := "EvidenceConfirmed"
+	evidenceMessage := "topology evidence is usable"
+	switch evidence.Confidence {
+	case ConfidenceConflict:
+		evidenceStatus = metav1.ConditionTrue
+		evidenceReason = "EvidenceConflict"
+		evidenceMessage = strings.Join(evidence.Conflicts, "; ")
+		if evidenceMessage == "" {
+			evidenceMessage = "topology evidence conflicts"
+		}
+	case ConfidenceUnknown:
+		evidenceStatus = metav1.ConditionUnknown
+		evidenceReason = "EvidenceUnknown"
+		evidenceMessage = "topology evidence is insufficient; last known-good routing is retained"
+	case ConfidenceProbable:
+		evidenceReason = "EvidenceProbable"
+	}
+
+	fallbackStatus := metav1.ConditionFalse
+	fallbackReason := "FallbackInactive"
+	fallbackMessage := "reader fallback is inactive"
+	switch fallback.Phase {
+	case v1alpha1.FallbackEntering:
+		fallbackStatus = metav1.ConditionTrue
+		fallbackReason = "FallbackEntering"
+		fallbackMessage = "reader fallback is publishing the writer backend"
+	case v1alpha1.FallbackActive:
+		fallbackStatus = metav1.ConditionTrue
+		fallbackReason = "FallbackActive"
+		fallbackMessage = "reader fallback routes to the writer backend"
+	case v1alpha1.FallbackExiting:
+		fallbackReason = "FallbackExiting"
+		fallbackMessage = "reader fallback is restoring reader backends"
+	}
+
+	return []metav1.Condition{
+		projectedCondition(s, v1alpha1.ConditionEvidenceConflict, evidenceStatus, evidenceReason, evidenceMessage),
+		projectedCondition(s, v1alpha1.ConditionReaderFallback, fallbackStatus, fallbackReason, fallbackMessage),
+	}
+}
+
+// projectedCondition preserves LastTransitionTime only for an identical
+// display value. The previous condition is not a control input; reusing its
+// timestamp prevents a pure steady pass from causing a status-only write.
+func projectedCondition(s observe.Snapshot, conditionType v1alpha1.StatusConditionType, status metav1.ConditionStatus, reason, message string) metav1.Condition {
+	condition := metav1.Condition{
+		Type:               string(conditionType),
+		Status:             status,
+		ObservedGeneration: s.Resource.Generation,
+		LastTransitionTime: metav1.NewTime(s.Now),
+		Reason:             reason,
+		Message:            message,
+	}
+	for _, prior := range s.Resource.Status.Conditions {
+		if prior.Type == condition.Type && prior.Status == condition.Status && prior.Reason == condition.Reason && prior.Message == condition.Message {
+			condition.LastTransitionTime = prior.LastTransitionTime
+			break
+		}
+	}
+	return condition
 }
 
 // desiredHosts is the status view of a role's desired hosts: this pass's

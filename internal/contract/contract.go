@@ -12,9 +12,10 @@ import (
 	"fmt"
 )
 
-// Version is the current contract version. It increments whenever the
-// Desired/Ack shape or the apply-mode semantics change. A missing version
-// on the wire reads as version 1.
+// Version is the current contract version. It increments whenever wire
+// compatibility or the apply-mode semantics change. Optional operator-owned
+// Desired metadata that old agents safely ignore does not require a bump. A
+// missing version on the wire reads as version 1.
 const Version = 1
 
 const (
@@ -103,8 +104,13 @@ type Desired struct {
 	DesiredGeneration int64    `json:"desiredGeneration"`
 	Role              string   `json:"role"`
 	BackendHosts      []string `json:"backendHosts"`
-	BackendPort       int32    `json:"backendPort"`
-	ApplyMode         string   `json:"applyMode"`
+	// BackendIdentities maps a reader instance name to its immutable RDS DBI.
+	// It is operator-owned diff metadata: the agent deliberately ignores it
+	// when rendering, while a physical replacement under the same hostname
+	// still produces one Reload generation.
+	BackendIdentities map[string]string `json:"backendIdentities,omitempty"`
+	BackendPort       int32             `json:"backendPort"`
+	ApplyMode         string            `json:"applyMode"`
 
 	// Settings is the [pgbouncer] section, already merged by the operator
 	// (common -> role override). Rendered sorted by key.
@@ -172,6 +178,14 @@ func (d Desired) Validate() error {
 	for _, host := range d.BackendHosts {
 		if host == "" {
 			return fmt.Errorf("empty backend host")
+		}
+	}
+	for name, identity := range d.BackendIdentities {
+		if name == "" {
+			return fmt.Errorf("empty backend identity name")
+		}
+		if identity == "" {
+			return fmt.Errorf("empty backend identity for %q", name)
 		}
 	}
 	if d.BackendPort <= 0 {

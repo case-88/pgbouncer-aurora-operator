@@ -12,6 +12,7 @@ import (
 func TestDeepCopySharesNoReferences(t *testing.T) {
 	replicas := int32(2)
 	refreshedAt := metav1.Now()
+	missingSince := metav1.Now()
 	original := &PgBouncerAurora{
 		ObjectMeta: metav1.ObjectMeta{Name: "sample", Labels: map[string]string{"a": "1"}},
 		Spec: PgBouncerAuroraSpec{
@@ -27,7 +28,10 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 		Status: PgBouncerAuroraStatus{
 			Topology: TopologyStatus{
 				Readers: []string{"db-0"},
-				Streaks: StreaksStatus{ReaderMissing: map[string]int32{"db-2": 1}},
+				Streaks: StreaksStatus{
+					ReaderMissing:      map[string]int32{"db-2": 1},
+					ReaderMissingSince: map[string]metav1.Time{"db-2": missingSince},
+				},
 			},
 			Desired: RolePairStatus{Reader: RoleDesiredStatus{Hosts: []string{"db-0.example"}}},
 			RDS: RDSCacheStatus{
@@ -45,6 +49,7 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 	*original.Spec.PgBouncer.Replicas = 9
 	original.Status.Topology.Readers[0] = "mutated"
 	original.Status.Topology.Streaks.ReaderMissing["db-2"] = 9
+	original.Status.Topology.Streaks.ReaderMissingSince["db-2"] = metav1.Now()
 	original.Status.Desired.Reader.Hosts[0] = "mutated"
 	original.Status.RDS.Instances["db-2"] = RDSInstanceStatus{DBI: "db-NEW"}
 	original.Status.Conditions[0].Status = metav1.ConditionFalse
@@ -63,6 +68,9 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 	}
 	if copied.Status.Topology.Streaks.ReaderMissing["db-2"] != 1 {
 		t.Fatalf("streaks map leaked")
+	}
+	if got := copied.Status.Topology.Streaks.ReaderMissingSince["db-2"]; !got.Time.Equal(missingSince.Time) {
+		t.Fatalf("reader missing-since map leaked: %v", got)
 	}
 	if copied.Status.Desired.Reader.Hosts[0] != "db-0.example" {
 		t.Fatalf("hosts slice leaked")

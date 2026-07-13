@@ -206,43 +206,87 @@ func TestReadersUnconfirmedCandidateNeverJoins(t *testing.T) {
 	}
 }
 
-func TestReadersMissingRemovedAfterThresholdAndResetOnReturn(t *testing.T) {
+func TestReadersMissingRequiresCountAndDurationAndResetsOnReturn(t *testing.T) {
 	gone := func(s *observe.Snapshot) {
 		s.Discovery.Readers = []string{"db-0"}
 		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: false}
 	}
 
 	s := readerSnapshot(gone)
-	verdict := decideReadersOn(s)
-	for pass := 2; pass <= 2; pass++ {
-		s.Resource.Status.Topology.Streaks = verdict.Streaks
-		verdict = decideReadersOn(s)
+	s.Resource.Spec.TopologyPolicy = v1alpha1.TopologyPolicySpec{
+		RemoveAfterMissingCount:   3,
+		RemoveAfterMissingSeconds: 30,
 	}
-	if len(verdict.Removed) != 0 || verdict.Streaks.ReaderMissing["db-2"] != 2 {
-		t.Fatalf("two passes must not remove yet: %+v", verdict)
+	start := s.Now
+	first := decideReadersOn(s)
+	if first.Streaks.ReaderMissing["db-2"] != 1 || !first.Streaks.ReaderMissingSince["db-2"].Time.Equal(start) {
+		t.Fatalf("first missing fact = %+v", first.Streaks)
 	}
 
-	// The reader reappears: the counter resets.
-	s.Resource.Status.Topology.Streaks = verdict.Streaks
+	// Count reaches three before the duration: it must still stay listed.
+	s.Resource.Status.Topology.Streaks = first.Streaks
+	s.Now = start.Add(time.Second)
+	second := decideReadersOn(s)
+	s.Resource.Status.Topology.Streaks = second.Streaks
+	s.Now = start.Add(2 * time.Second)
+	third := decideReadersOn(s)
+	if len(third.Removed) != 0 || third.Streaks.ReaderMissing["db-2"] != 3 {
+		t.Fatalf("count without duration must not remove: %+v", third)
+	}
+
+	// The reader reappears: both durable debounce facts reset.
 	back := readerSnapshot(nil)
-	back.Resource.Status.Topology.Streaks = verdict.Streaks
+	back.Resource.Spec.TopologyPolicy = s.Resource.Spec.TopologyPolicy
+	back.Resource.Status.Topology.Streaks = third.Streaks
+	back.Now = start.Add(3 * time.Second)
 	returned := decideReadersOn(back)
-	if returned.Streaks.ReaderMissing["db-2"] != 0 {
-		t.Fatalf("reappearance must reset the counter: %+v", returned.Streaks)
+	if len(returned.Streaks.ReaderMissing) != 0 || len(returned.Streaks.ReaderMissingSince) != 0 {
+		t.Fatalf("reappearance must reset count and time: %+v", returned.Streaks)
 	}
 
-	// Gone again for three consecutive passes: removed.
-	s = readerSnapshot(gone)
-	verdict = decideReadersOn(s)
-	for pass := 2; pass <= 3; pass++ {
-		s.Resource.Status.Topology.Streaks = verdict.Streaks
-		verdict = decideReadersOn(s)
+	// Duration reaches 30 seconds only after a fourth observed miss. The
+	// time gate now passes, so this is the first removal pass.
+	s.Resource.Status.Topology.Streaks = third.Streaks
+	s.Now = start.Add(30 * time.Second)
+	fourth := decideReadersOn(s)
+	if len(fourth.Removed) != 1 || fourth.Removed[0] != "db-2" {
+		t.Fatalf("count and duration together must remove: %+v", fourth)
 	}
-	if len(verdict.Removed) != 1 || verdict.Removed[0] != "db-2" {
-		t.Fatalf("third pass must remove: %+v", verdict)
+	if !reflect.DeepEqual(fourth.Target.Desired.BackendHosts, []string{"db-0.abc.example"}) {
+		t.Fatalf("hosts = %v", fourth.Target.Desired.BackendHosts)
 	}
-	if !reflect.DeepEqual(verdict.Target.Desired.BackendHosts, []string{"db-0.abc.example"}) {
-		t.Fatalf("hosts = %v", verdict.Target.Desired.BackendHosts)
+}
+
+func TestReadersMissingDurationSurvivesRestart(t *testing.T) {
+	missing := func(s *observe.Snapshot) {
+		s.Discovery.Readers = []string{"db-0"}
+		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: false}
+	}
+	firstPass := readerSnapshot(missing)
+	firstPass.Resource.Spec.TopologyPolicy = v1alpha1.TopologyPolicySpec{
+		RemoveAfterMissingCount:   3,
+		RemoveAfterMissingSeconds: 30,
+	}
+	start := firstPass.Now
+	first := decideReadersOn(firstPass)
+
+	// A new process has only the CR status. Time alone is insufficient on
+	// its first post-restart pass, but the original timestamp survives.
+	restarted := readerSnapshot(missing)
+	restarted.Resource.Spec.TopologyPolicy = firstPass.Resource.Spec.TopologyPolicy
+	restarted.Resource.Status.Topology.Streaks = first.Streaks
+	restarted.Now = start.Add(31 * time.Second)
+	second := decideReadersOn(restarted)
+	if len(second.Removed) != 0 || second.Streaks.ReaderMissing["db-2"] != 2 ||
+		!second.Streaks.ReaderMissingSince["db-2"].Time.Equal(start) {
+		t.Fatalf("restart must retain the first missing time: %+v", second)
+	}
+
+	restarted.Resource.Status.Topology.Streaks = second.Streaks
+	restarted.Now = start.Add(32 * time.Second)
+	third := decideReadersOn(restarted)
+	if len(third.Removed) != 1 || third.Removed[0] != "db-2" {
+		t.Fatalf("third persisted missing observation must remove: %+v", third)
 	}
 }
 
@@ -256,6 +300,9 @@ func TestReadersUnreachableListedReaderCountsEvenIfInTopology(t *testing.T) {
 	if verdict.Streaks.ReaderMissing["db-2"] != 1 {
 		t.Fatalf("unreachable listed reader must count: %+v", verdict.Streaks)
 	}
+	if !verdict.Streaks.ReaderMissingSince["db-2"].Time.Equal(s.Now) {
+		t.Fatalf("unreachable reader must record first missing time: %+v", verdict.Streaks)
+	}
 }
 
 func TestReadersLastRemovalFallsBackToWriter(t *testing.T) {
@@ -264,9 +311,11 @@ func TestReadersLastRemovalFallsBackToWriter(t *testing.T) {
 		s.Discovery.Readers = nil
 		s.Monitor.Hosts["db-0"] = observe.HostCheck{Reachable: false}
 	})
+	start := s.Now
 	verdict := decideReadersOn(s)
 	for pass := 2; pass <= 3; pass++ {
 		s.Resource.Status.Topology.Streaks = verdict.Streaks
+		s.Now = start.Add(time.Duration(pass-1) * 15 * time.Second)
 		verdict = decideReadersOn(s)
 	}
 	if len(verdict.Removed) != 1 {
@@ -274,6 +323,73 @@ func TestReadersLastRemovalFallsBackToWriter(t *testing.T) {
 	}
 	if !reflect.DeepEqual(verdict.Target.Desired.BackendHosts, []string{"db-1.abc.example"}) {
 		t.Fatalf("empty list must fall back to the writer: %v", verdict.Target.Desired.BackendHosts)
+	}
+}
+
+func TestReadersRDSDeletingRemovesImmediately(t *testing.T) {
+	s := readerSnapshot(func(s *observe.Snapshot) {
+		s.RDS = observe.RDSObservation{
+			Outcome:   observe.RDSOutcomeSuccess,
+			FromCache: true,
+			Writer:    "db-1",
+			Instances: map[string]observe.RDSInstance{
+				"db-2": {Status: "deleting", DBI: "db-DELETING"},
+			},
+		}
+	})
+	verdict := decideReadersOn(s)
+	if len(verdict.Removed) != 1 || verdict.Removed[0] != "db-2" || verdict.Phase != ReaderSetRemoved {
+		t.Fatalf("RDS deleting must bypass the normal gate: %+v", verdict)
+	}
+	if !reflect.DeepEqual(verdict.Target.Desired.BackendHosts, []string{"db-0.abc.example"}) {
+		t.Fatalf("deleting reader must leave the host list: %v", verdict.Target.Desired.BackendHosts)
+	}
+}
+
+func TestReadersRDSDeletingRemovesDuringConflictWhenAnotherReaderRemains(t *testing.T) {
+	s := readerSnapshot(func(s *observe.Snapshot) {
+		// RDS disagrees on the writer, so normal topology movement is held.
+		// Its deleting fact for an already-published reader remains decisive.
+		s.RDS.Writer = "db-3"
+		s.RDS.Instances = map[string]observe.RDSInstance{
+			"db-2": {Status: "deleting", DBI: "db-DELETING"},
+		}
+	})
+	verdict := decideReadersOn(s)
+	if len(verdict.Removed) != 1 || verdict.Removed[0] != "db-2" || !verdict.Target.Publish {
+		t.Fatalf("deleting reader must leave even while normal evidence is held: %+v", verdict)
+	}
+	if !reflect.DeepEqual(verdict.Target.Desired.BackendHosts, []string{"db-0.abc.example"}) {
+		t.Fatalf("remaining reader host list = %v", verdict.Target.Desired.BackendHosts)
+	}
+}
+
+func TestReadersChangedDBIChangesOnlyNormalReaderDesiredMetadata(t *testing.T) {
+	s := readerSnapshot(func(s *observe.Snapshot) {
+		s.Published.Reader.Desired.BackendIdentities = map[string]string{"db-0": "db-0", "db-2": "db-OLD"}
+		s.RDS = observe.RDSObservation{
+			Outcome:   observe.RDSOutcomeSuccess,
+			FromCache: true,
+			Writer:    "db-1",
+			Instances: map[string]observe.RDSInstance{
+				"db-0": {DBI: "db-0"},
+				"db-2": {DBI: "db-NEW"},
+			},
+		}
+	})
+	changed := decideReadersOn(s)
+	if changed.Target.Desired.ApplyMode != contract.ApplyModeReload ||
+		!reflect.DeepEqual(changed.Target.Desired.BackendHosts, []string{"db-0.abc.example", "db-2.abc.example"}) ||
+		changed.Target.Desired.BackendIdentities["db-2"] != "db-NEW" {
+		t.Fatalf("same-name DBI replacement must produce a reload diff: %+v", changed.Target.Desired)
+	}
+
+	// Once the replacement metadata is on the published payload, fresh
+	// cached RDS facts produce an identical desired state: no repeat reload.
+	s.Published.Reader.Desired = changed.Target.Desired
+	again := decideReadersOn(s)
+	if !reflect.DeepEqual(again.Target.Desired, changed.Target.Desired) {
+		t.Fatalf("unchanged DBI must keep the desired payload stable: %+v", again.Target.Desired)
 	}
 }
 
@@ -294,6 +410,183 @@ func writerSnapshot(mutate func(*observe.Snapshot)) observe.Snapshot {
 		mutate(&s)
 	}
 	return s
+}
+
+func statusCondition(t *testing.T, status v1alpha1.PgBouncerAuroraStatus, conditionType v1alpha1.StatusConditionType) metav1.Condition {
+	t.Helper()
+	for _, condition := range status.Conditions {
+		if condition.Type == string(conditionType) {
+			return condition
+		}
+	}
+	t.Fatalf("condition %q missing from %+v", conditionType, status.Conditions)
+	return metav1.Condition{}
+}
+
+func TestTransitionStatusPrioritizesBlueGreen(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.RDS.BlueGreen = blueGreenView(blueGreenInProgress)
+	})
+
+	d := Decide(s)
+	if d.Status.Transition.Scenario != v1alpha1.TransitionBlueGreen || d.Status.Transition.Phase != string(BlueGreenSwitching) {
+		t.Fatalf("blue/green must own the headline: %+v", d.Status.Transition)
+	}
+	if d.Status.Transition.Since == nil || !d.Status.Transition.Since.Time.Equal(s.Now) {
+		t.Fatalf("blue/green headline must start from its switch time: %+v", d.Status.Transition)
+	}
+}
+
+func TestPreparedBlueGreenDoesNotHideConfirmedFailoverHeadline(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		// An available deployment is Prepared only; it does not own the
+		// writer. A real corroborated failover must remain the headline.
+		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
+		s.Discovery.Writer = "db-2"
+		s.Discovery.Readers = []string{"db-0"}
+		s.RDS.Writer = "db-2"
+		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false}
+	})
+
+	d := Decide(s)
+	if d.Status.BlueGreen.Phase != BlueGreenPrepared {
+		t.Fatalf("available deployment must remain prepared: %+v", d.Status.BlueGreen)
+	}
+	if d.Status.Transition.Scenario != v1alpha1.TransitionFailover || d.Status.Transition.Phase != string(FailoverSwitching) {
+		t.Fatalf("prepared blue/green hid failover headline: %+v", d.Status.Transition)
+	}
+}
+
+func TestReaderFallbackStatusTransitions(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		// A fresh CR with no confirmed readers starts from the normal
+		// reader-machine fallback, not a failover or blue/green path.
+		s.Published.Reader = observe.RolePublished{}
+		s.Discovery.Readers = nil
+	})
+
+	entering := Decide(s)
+	if entering.Status.Fallback.Phase != v1alpha1.FallbackEntering || entering.Status.Fallback.TargetWriter != "db-1" {
+		t.Fatalf("fallback entering = %+v", entering.Status.Fallback)
+	}
+	if entering.Status.Transition.Scenario != v1alpha1.TransitionReaderFallback || entering.Status.Transition.Phase != string(v1alpha1.FallbackEntering) {
+		t.Fatalf("fallback headline = %+v", entering.Status.Transition)
+	}
+	if got := statusCondition(t, entering.Status, v1alpha1.ConditionReaderFallback); got.Status != metav1.ConditionTrue || got.Reason != "FallbackEntering" {
+		t.Fatalf("fallback entering condition = %+v", got)
+	}
+
+	// Once apply publishes the fallback payload, an otherwise unchanged
+	// pass is Active. The status phase itself must not create a new desired
+	// payload or rerun reader membership.
+	s.Published.Reader = observe.RolePublished{Exists: true, Desired: entering.Reader.Desired}
+	s.Resource.Status = entering.Status
+	s.Now = s.Now.Add(time.Second)
+	active := Decide(s)
+	if active.Status.Fallback.Phase != v1alpha1.FallbackActive {
+		t.Fatalf("fallback active = %+v", active.Status.Fallback)
+	}
+	if active.Status.Transition.Since == nil || !active.Status.Transition.Since.Time.Equal(s.Now) {
+		t.Fatalf("active phase must have its own start time: %+v", active.Status.Transition)
+	}
+
+	// A monitor-confirmed reader joins through the normal reader machine.
+	// The payload is no longer writer-only, so fallback exits even though
+	// the old writer remains until the normal removal debounce completes.
+	s.Discovery.Readers = []string{"db-0"}
+	s.Monitor.Hosts["db-0"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	s.Now = s.Now.Add(time.Second)
+	exiting := Decide(s)
+	if exiting.Status.Fallback.Phase != v1alpha1.FallbackExiting {
+		t.Fatalf("fallback exiting = %+v", exiting.Status.Fallback)
+	}
+	if got := statusCondition(t, exiting.Status, v1alpha1.ConditionReaderFallback); got.Status != metav1.ConditionFalse || got.Reason != "FallbackExiting" {
+		t.Fatalf("fallback exiting condition = %+v", got)
+	}
+
+	// After the reader list is published, fallback is fully inactive.
+	s.Published.Reader = observe.RolePublished{Exists: true, Desired: exiting.Reader.Desired}
+	s.Resource.Status = exiting.Status
+	s.Now = s.Now.Add(time.Second)
+	inactive := Decide(s)
+	if inactive.Status.Fallback.Phase != v1alpha1.FallbackInactive {
+		t.Fatalf("fallback inactive = %+v", inactive.Status.Fallback)
+	}
+	if inactive.Status.Transition.Scenario != v1alpha1.TransitionReaderSet && inactive.Status.Transition.Scenario != v1alpha1.TransitionNone {
+		t.Fatalf("normal reader removal may continue, but fallback must be gone: %+v", inactive.Status.Transition)
+	}
+}
+
+func TestReaderFallbackStatusUsesPublishedWriterWhenPublishIsSuppressed(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Published.Reader.Desired.BackendHosts = []string{"db-1.abc.example"}
+	})
+	status := readerFallbackStatus(
+		s,
+		RoleTarget{},
+		RoleTarget{Desired: contract.Desired{BackendHosts: []string{"db-2.abc.example"}}},
+		WriterVerdict{},
+		BlueGreenVerdict{},
+	)
+	if status.Phase != v1alpha1.FallbackActive || status.TargetWriter != "db-1" {
+		t.Fatalf("suppressed publish must retain the wire fallback: %+v", status)
+	}
+}
+
+func TestEvidenceConflictConditionIsStableAcrossUnchangedPasses(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.RDS.Writer = "db-2" // SQL still reports db-1.
+	})
+	first := Decide(s)
+	if first.Status.Transition.Scenario != v1alpha1.TransitionNone {
+		t.Fatalf("evidence conflict alone must not invent a transition: %+v", first.Status.Transition)
+	}
+	conflict := statusCondition(t, first.Status, v1alpha1.ConditionEvidenceConflict)
+	if conflict.Status != metav1.ConditionTrue || conflict.Reason != "EvidenceConflict" || conflict.Message == "" {
+		t.Fatalf("conflict condition = %+v", conflict)
+	}
+
+	// The condition remains observable, but preserving its display timestamp
+	// prevents an unchanged conflict pass from writing status forever.
+	s.Resource.Status = first.Status
+	s.Now = s.Now.Add(time.Second)
+	second := Decide(s)
+	again := statusCondition(t, second.Status, v1alpha1.ConditionEvidenceConflict)
+	if !again.LastTransitionTime.Time.Equal(conflict.LastTransitionTime.Time) {
+		t.Fatalf("identical conflict changed LastTransitionTime: first=%s second=%s", conflict.LastTransitionTime, again.LastTransitionTime)
+	}
+}
+
+func TestReaderVerificationTransitionUsesDurableMissingSince(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Discovery.Readers = []string{"db-0"}
+		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: false, Err: "timeout"}
+	})
+
+	d := Decide(s)
+	if d.Status.ReaderSet.Phase != ReaderSetVerifying || d.Status.Transition.Scenario != v1alpha1.TransitionReaderSet {
+		t.Fatalf("reader verification projection = readerSet=%+v transition=%+v", d.Status.ReaderSet, d.Status.Transition)
+	}
+	since := d.Status.Topology.Streaks.ReaderMissingSince["db-2"]
+	if d.Status.Transition.Since == nil || !d.Status.Transition.Since.Time.Equal(since.Time) {
+		t.Fatalf("reader verification must expose first missing fact: transition=%+v streaks=%+v", d.Status.Transition, d.Status.Topology.Streaks)
+	}
+}
+
+func TestFailoverWindowIsNotNormalReaderFallback(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Discovery.Writer = "db-2"
+		s.Discovery.Readers = []string{"db-0"}
+		s.RDS.Writer = "db-2"
+		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false}
+	})
+
+	d := Decide(s)
+	if d.Status.Failover.Phase != FailoverSwitching || d.Status.Fallback.Phase != v1alpha1.FallbackInactive {
+		t.Fatalf("failover must not be reported as reader fallback: failover=%+v fallback=%+v", d.Status.Failover, d.Status.Fallback)
+	}
 }
 
 func decideWriterOn(s observe.Snapshot) WriterVerdict {

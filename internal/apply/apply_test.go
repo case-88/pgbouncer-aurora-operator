@@ -138,6 +138,31 @@ func TestPublishDesiredBumpsOnlyOnRealChange(t *testing.T) {
 	}
 }
 
+func TestPublishDesiredBumpsOnBackendIdentityChange(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+
+	old := readerDesired()
+	old.BackendIdentities = map[string]string{"db-0": "db-OLD", "db-2": "db-2"}
+	first, err := PublishDesired(ctx, c, cr, old, testNow)
+	if err != nil || !first.Published || first.Generation != 1 {
+		t.Fatalf("first identity publish = %+v, %v", first, err)
+	}
+
+	replaced := old
+	replaced.BackendIdentities = map[string]string{"db-0": "db-NEW", "db-2": "db-2"}
+	second, err := PublishDesired(ctx, c, cr, replaced, testNow.Add(time.Second))
+	if err != nil || !second.Published || second.Generation != 2 {
+		t.Fatalf("identity-only replacement must republish once: %+v, %v", second, err)
+	}
+
+	again, err := PublishDesired(ctx, c, cr, replaced, testNow.Add(2*time.Second))
+	if err != nil || again.Published || again.Generation != 2 {
+		t.Fatalf("unchanged identity must not republish: %+v, %v", again, err)
+	}
+}
+
 func TestEnsureWorkloadsCreatesFixedShape(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()

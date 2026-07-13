@@ -161,6 +161,17 @@ func (h *harness) status() v1alpha1.PgBouncerAuroraStatus {
 	return cr.Status
 }
 
+func acceptanceCondition(t *testing.T, status v1alpha1.PgBouncerAuroraStatus, conditionType v1alpha1.StatusConditionType) metav1.Condition {
+	t.Helper()
+	for _, condition := range status.Conditions {
+		if condition.Type == string(conditionType) {
+			return condition
+		}
+	}
+	t.Fatalf("condition %q missing from %+v", conditionType, status.Conditions)
+	return metav1.Condition{}
+}
+
 // The steady state end to end (plan section 12, Phase 1): confirmed
 // topology creates the two fixed workloads and publishes both role
 // payloads; a second identical pass changes nothing.
@@ -308,6 +319,42 @@ func TestAcceptanceReaderDeleteSurvivesRestartMidCount(t *testing.T) {
 	status := h.status()
 	if status.ReaderSet.Phase != "Removed" || len(status.ReaderSet.Removed) != 1 {
 		t.Fatalf("status must project the removal: %+v", status.ReaderSet)
+	}
+}
+
+// A replacement can keep the Aurora instance name and endpoint while its
+// immutable DBI changes. The normal reader machine carries that identity in
+// the desired payload, so apply emits one Reload generation even though the
+// host list itself is byte-for-byte unchanged.
+func TestAcceptanceReaderDBIReplacementPublishesOneReload(t *testing.T) {
+	world := steadyWorld()
+	world.rds.Instances = map[string]observe.RDSInstance{
+		"db-0": {DBI: "db-0"},
+		"db-2": {DBI: "db-OLD"},
+	}
+	h := newHarness(t, world)
+	h.reconcile("bootstrap")
+
+	reader, _ := h.publishedDesired("reader")
+	if reader.DesiredGeneration != 1 || reader.BackendIdentities["db-2"] != "db-OLD" {
+		t.Fatalf("bootstrap reader identity = %+v", reader)
+	}
+
+	// Only the physical DBI changes; discovery name, endpoint, monitor, and
+	// reader host list remain exactly the same.
+	world.rds.Instances["db-2"] = observe.RDSInstance{DBI: "db-NEW"}
+	h.reconcile("dbi-replaced")
+	replaced, _ := h.publishedDesired("reader")
+	if replaced.DesiredGeneration != 2 || replaced.ApplyMode != contract.ApplyModeReload ||
+		replaced.BackendIdentities["db-2"] != "db-NEW" ||
+		len(replaced.BackendHosts) != 2 || replaced.BackendHosts[1] != "db-2.example" {
+		t.Fatalf("same-name DBI replacement must issue one reload: %+v", replaced)
+	}
+
+	h.reconcile("dbi-stable")
+	again, _ := h.publishedDesired("reader")
+	if again.DesiredGeneration != 2 {
+		t.Fatalf("unchanged DBI must not repeat reload: %+v", again)
 	}
 }
 
@@ -524,6 +571,8 @@ func TestAcceptanceFailoverWithoutSurvivingReaderFallsBack(t *testing.T) {
 		rds: observe.RDSObservation{Outcome: observe.RDSOutcomeSuccess, Writer: "db-1"},
 	}
 	h := newHarness(t, world)
+	now := time.Unix(1752300000, 0)
+	h.reconciler.Observer.Now = func() time.Time { return now }
 	h.reconcile("bootstrap")
 
 	// db-1 dies; db-2 is promoted; nothing else exists to read from.
@@ -534,6 +583,7 @@ func TestAcceptanceFailoverWithoutSurvivingReaderFallsBack(t *testing.T) {
 	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
 
 	for pass := 1; pass <= 3; pass++ {
+		now = now.Add(15 * time.Second)
 		h.reconcile("failover")
 	}
 
@@ -544,6 +594,79 @@ func TestAcceptanceFailoverWithoutSurvivingReaderFallsBack(t *testing.T) {
 	reader, _ := h.publishedDesired("reader")
 	if len(reader.BackendHosts) != 1 || reader.BackendHosts[0] != "db-2.example" {
 		t.Fatalf("with no surviving reader the list must fall back to the writer: %v", reader.BackendHosts)
+	}
+}
+
+// Fallback is a status state machine layered on the normal reader machine.
+// Publishing the backend list changes a generation; Entering/Active/Exiting/
+// Inactive status progression itself must not create another ConfigMap reload.
+func TestAcceptanceReaderFallbackStatusTransitionsWithoutExtraGeneration(t *testing.T) {
+	world := steadyWorld()
+	h := newHarness(t, world)
+	now := time.Unix(1752300000, 0)
+	h.reconciler.Observer.Now = func() time.Time { return now }
+	h.reconcile("bootstrap")
+
+	// Both normal readers disappear. The default gate is three observed
+	// misses AND 30 seconds, so the third 15-second pass publishes the one
+	// writer fallback payload.
+	world.discovery.Readers = nil
+	world.monitor.Hosts["db-0"] = observe.HostCheck{Reachable: false, Err: "down"}
+	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: false, Err: "down"}
+	for pass := 1; pass <= 3; pass++ {
+		now = now.Add(15 * time.Second)
+		h.reconcile(fmt.Sprintf("reader-missing-%d", pass))
+	}
+	reader, _ := h.publishedDesired("reader")
+	if reader.DesiredGeneration != 2 || len(reader.BackendHosts) != 1 || reader.BackendHosts[0] != "db-1.example" {
+		t.Fatalf("fallback publish = %+v", reader)
+	}
+	status := h.status()
+	if status.Fallback.Phase != v1alpha1.FallbackEntering || status.Transition.Scenario != v1alpha1.TransitionReaderFallback {
+		t.Fatalf("fallback entering status = transition=%+v fallback=%+v", status.Transition, status.Fallback)
+	}
+	if got := acceptanceCondition(t, status, v1alpha1.ConditionReaderFallback); got.Status != metav1.ConditionTrue || got.Reason != "FallbackEntering" {
+		t.Fatalf("fallback entering condition = %+v", got)
+	}
+
+	// Nothing in the desired payload changed. Only the status machine moves
+	// to Active, so reader generation remains two.
+	now = now.Add(time.Second)
+	h.reconcile("fallback-active")
+	reader, _ = h.publishedDesired("reader")
+	status = h.status()
+	if reader.DesiredGeneration != 2 || status.Fallback.Phase != v1alpha1.FallbackActive {
+		t.Fatalf("fallback active must not republish: reader=%+v fallback=%+v", reader, status.Fallback)
+	}
+	if got := acceptanceCondition(t, status, v1alpha1.ConditionReaderFallback); got.Status != metav1.ConditionTrue || got.Reason != "FallbackActive" {
+		t.Fatalf("fallback active condition = %+v", got)
+	}
+
+	// One confirmed reader returns. The reader list publishes once, then the
+	// old writer remains only under normal removal debounce; fallback exits.
+	world.discovery.Readers = []string{"db-0"}
+	world.monitor.Hosts["db-0"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	now = now.Add(time.Second)
+	h.reconcile("reader-returned")
+	reader, _ = h.publishedDesired("reader")
+	status = h.status()
+	if reader.DesiredGeneration != 3 || status.Fallback.Phase != v1alpha1.FallbackExiting {
+		t.Fatalf("fallback exit publish = reader=%+v fallback=%+v", reader, status.Fallback)
+	}
+	if got := acceptanceCondition(t, status, v1alpha1.ConditionReaderFallback); got.Status != metav1.ConditionFalse || got.Reason != "FallbackExiting" {
+		t.Fatalf("fallback exiting condition = %+v", got)
+	}
+
+	// The status returns to Inactive without another ConfigMap generation.
+	now = now.Add(time.Second)
+	h.reconcile("fallback-inactive")
+	reader, _ = h.publishedDesired("reader")
+	status = h.status()
+	if reader.DesiredGeneration != 3 || status.Fallback.Phase != v1alpha1.FallbackInactive {
+		t.Fatalf("fallback inactive must not republish: reader=%+v fallback=%+v", reader, status.Fallback)
+	}
+	if got := acceptanceCondition(t, status, v1alpha1.ConditionReaderFallback); got.Status != metav1.ConditionFalse || got.Reason != "FallbackInactive" {
+		t.Fatalf("fallback inactive condition = %+v", got)
 	}
 }
 
@@ -576,6 +699,7 @@ func TestAcceptanceWriterDeletionExpiresWindowAndCleansUp(t *testing.T) {
 
 	// 31 seconds later the window has expired (a restarted reconciler
 	// models the clock move — expiry must not depend on memory either).
+	now := time.Unix(1752300031, 0)
 	h.reconciler = &Reconciler{
 		Client: h.reconciler.Client,
 		Observer: observe.Observer{
@@ -583,14 +707,16 @@ func TestAcceptanceWriterDeletionExpiresWindowAndCleansUp(t *testing.T) {
 			SQL:    world,
 			Hosts:  world,
 			RDS:    world,
-			Now:    func() time.Time { return time.Unix(1752300031, 0) },
+			Now:    func() time.Time { return now },
 		},
 	}
 	h.reconcile("expired-1")
 	if got := h.status().Failover; got.OldWriter != "" || got.SwitchedAt != nil {
 		t.Fatalf("an expired window must clear its record: %+v", got)
 	}
+	now = now.Add(15 * time.Second)
 	h.reconcile("expired-2")
+	now = now.Add(15 * time.Second)
 	h.reconcile("expired-3")
 	reader, _ = h.publishedDesired("reader")
 	if len(reader.BackendHosts) != 1 || reader.BackendHosts[0] != "db-0.example" {
