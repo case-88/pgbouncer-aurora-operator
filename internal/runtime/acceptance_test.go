@@ -8,6 +8,7 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
@@ -103,6 +104,19 @@ type harness struct {
 	world      *fakeWorld
 	reconciler *Reconciler
 	request    ctrl.Request
+}
+
+// oneShotUpgradeTrigger is the scheduler seam used by the acceptance
+// harness. Production supplies the same fact through Scheduler; ordinary
+// reconcile events leave this source empty.
+type oneShotUpgradeTrigger struct {
+	triggers map[types.NamespacedName]observe.UpgradeTrigger
+}
+
+func (s *oneShotUpgradeTrigger) TakeUpgradeTrigger(key types.NamespacedName) observe.UpgradeTrigger {
+	trigger := s.triggers[key]
+	delete(s.triggers, key)
+	return trigger
 }
 
 func newHarness(t *testing.T, world *fakeWorld) *harness {
@@ -237,6 +251,64 @@ func TestAcceptanceSteadyStatePublishesBothRoles(t *testing.T) {
 	}
 }
 
+func TestAcceptanceAgentUpgradeStartsOnlyFromSchedulerAuthorization(t *testing.T) {
+	h := newHarness(t, steadyWorld())
+	h.reconcile("create-old-agent-workloads")
+
+	cr := &v1alpha1.PgBouncerAurora{}
+	if err := h.reconciler.Get(context.Background(), h.request.NamespacedName, cr); err != nil {
+		t.Fatalf("read CR: %v", err)
+	}
+	cr.Spec.Agent.Image = "agent:new"
+	cr.Spec.Agent.UpgradePolicy = v1alpha1.AgentUpgradeSmart
+	if err := h.reconciler.Update(context.Background(), cr); err != nil {
+		t.Fatalf("change desired image: %v", err)
+	}
+
+	image := func(role, container string) string {
+		h.t.Helper()
+		deployment := &appsv1.Deployment{}
+		if err := h.reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sample-" + role}, deployment); err != nil {
+			h.t.Fatalf("read %s deployment: %v", role, err)
+		}
+		for _, candidate := range append(deployment.Spec.Template.Spec.InitContainers, deployment.Spec.Template.Spec.Containers...) {
+			if candidate.Name == container {
+				return candidate.Image
+			}
+		}
+		h.t.Fatalf("%s container %q missing", role, container)
+		return ""
+	}
+
+	// A CR update/reconcile is not an upgrade authorization. Both existing
+	// templates must retain the observed image even though spec changed.
+	h.reconcile("ordinary-spec-update")
+	if image("reader", "agent") != "agent:test" || image("writer", "agent") != "agent:test" {
+		t.Fatalf("ordinary reconcile changed an existing agent image")
+	}
+
+	// The scheduler's one-shot Startup/Cron fact is the only start authority.
+	h.reconciler.Observer.UpgradeTriggers = &oneShotUpgradeTrigger{triggers: map[types.NamespacedName]observe.UpgradeTrigger{
+		h.request.NamespacedName: {
+			Kind: observe.UpgradeTriggerStartup,
+			Manager: observe.ManagerSelfObservation{
+				Observed:       true,
+				Ready:          true,
+				LatestRevision: true,
+				Image:          "agent:operator",
+			},
+		},
+	}}
+	h.reconcile("startup-authorized-smart-upgrade")
+	if image("reader", "agent") != "agent:new" || image("writer", "agent") != "agent:test" {
+		t.Fatalf("Smart must update reader only on its first authorized step")
+	}
+	status := h.status().AgentUpgrade
+	if status.TargetImage != "agent:new" || status.Current != contract.RoleReader || status.Phase != v1alpha1.AgentUpgradePhaseUpgrading {
+		t.Fatalf("durable Smart campaign status = %#v", status)
+	}
+}
+
 // Conflicting evidence keeps the last known good: nothing publishes, the
 // workloads still converge, and status names the conflict.
 func TestAcceptanceConflictKeepsLastKnownGood(t *testing.T) {
@@ -322,11 +394,10 @@ func TestAcceptanceReaderDeleteSurvivesRestartMidCount(t *testing.T) {
 	}
 }
 
-// A replacement can keep the Aurora instance name and endpoint while its
-// immutable DBI changes. The normal reader machine carries that identity in
-// the desired payload, so apply emits one Reload generation even though the
-// host list itself is byte-for-byte unchanged.
-func TestAcceptanceReaderDBIReplacementPublishesOneReload(t *testing.T) {
+// A same-name reader replacement appears after the old database is already
+// gone. Its host string is unchanged, so DBI metadata remains in status but
+// does not force an otherwise no-op ConfigMap generation or RELOAD.
+func TestAcceptanceReaderDBIChangeDoesNotRepublish(t *testing.T) {
 	world := steadyWorld()
 	world.rds.Instances = map[string]observe.RDSInstance{
 		"db-0": {DBI: "db-0"},
@@ -336,25 +407,20 @@ func TestAcceptanceReaderDBIReplacementPublishesOneReload(t *testing.T) {
 	h.reconcile("bootstrap")
 
 	reader, _ := h.publishedDesired("reader")
-	if reader.DesiredGeneration != 1 || reader.BackendIdentities["db-2"] != "db-OLD" {
-		t.Fatalf("bootstrap reader identity = %+v", reader)
+	if reader.DesiredGeneration != 1 {
+		t.Fatalf("bootstrap reader generation = %+v", reader)
 	}
 
 	// Only the physical DBI changes; discovery name, endpoint, monitor, and
 	// reader host list remain exactly the same.
 	world.rds.Instances["db-2"] = observe.RDSInstance{DBI: "db-NEW"}
 	h.reconcile("dbi-replaced")
-	replaced, _ := h.publishedDesired("reader")
-	if replaced.DesiredGeneration != 2 || replaced.ApplyMode != contract.ApplyModeReload ||
-		replaced.BackendIdentities["db-2"] != "db-NEW" ||
-		len(replaced.BackendHosts) != 2 || replaced.BackendHosts[1] != "db-2.example" {
-		t.Fatalf("same-name DBI replacement must issue one reload: %+v", replaced)
+	unchanged, _ := h.publishedDesired("reader")
+	if unchanged.DesiredGeneration != 1 || !reflect.DeepEqual(unchanged.BackendHosts, reader.BackendHosts) {
+		t.Fatalf("same-name DBI change must not republish: %+v", unchanged)
 	}
-
-	h.reconcile("dbi-stable")
-	again, _ := h.publishedDesired("reader")
-	if again.DesiredGeneration != 2 {
-		t.Fatalf("unchanged DBI must not repeat reload: %+v", again)
+	if got := h.status().RDS.Instances["db-2"].DBI; got != "db-NEW" {
+		t.Fatalf("new physical identity must remain observable in status.rds: %q", got)
 	}
 }
 

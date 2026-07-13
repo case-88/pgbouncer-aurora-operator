@@ -37,9 +37,13 @@ func Apply(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, d
 		return err
 	}
 
-	// 2. Converge the fixed workloads (their shape depends only on the spec).
-	if decision.ManageWorkloads {
-		if err := EnsureWorkloads(ctx, c, cr); err != nil {
+	// 2. Converge the fixed workloads using control's selected agent images.
+	if decision.Workloads.Manage {
+		if err := EnsureWorkloads(ctx, c, cr, decision.Workloads); err != nil {
+			return err
+		}
+	} else if decision.Workloads.AgentOnly {
+		if err := EnsureAgentImages(ctx, c, cr, decision.Workloads); err != nil {
 			return err
 		}
 	}

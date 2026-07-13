@@ -30,6 +30,10 @@ func WriteCheckpoint(ctx context.Context, c client.Client, cr *v1alpha1.PgBounce
 	next.Topology.Streaks = projected.Topology.Streaks
 	next.Failover = projected.Failover
 	next.BlueGreen = projected.BlueGreen
+	// AgentUpgrade is another durable command record: persist its target and
+	// current Smart stage before changing a Deployment, so a restart resumes
+	// only the campaign a startup/cron trigger already authorized.
+	next.AgentUpgrade = projected.AgentUpgrade
 	if equality.Semantic.DeepEqual(fresh.Status, next) {
 		return nil
 	}

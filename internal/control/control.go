@@ -19,6 +19,7 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
@@ -72,12 +73,21 @@ type Decision struct {
 	Evidence EvidenceVerdict
 	Writer   RoleTarget
 	Reader   RoleTarget
-	// ManageWorkloads asks apply to converge the two fixed Deployments
-	// and Services (their shape depends only on the spec).
-	ManageWorkloads bool
+	// Contract is the safety gate for wire mutations. It is a pure judgment
+	// over observed Pod lifecycle/ack facts, never a Kubernetes read here.
+	Contract AgentContractVerdict
+	// Upgrade owns agent image policy and its durable campaign state.
+	Upgrade AgentUpgradeVerdict
+	// Workloads is apply's exact render input for the two fixed Deployments
+	// and Services. No apply code re-interprets upgrade policy or topology.
+	Workloads WorkloadPlan
 	// Status is the full projection to copy onto the CR. apply stamps the
 	// published generations on top (they are apply's bookkeeping facts).
 	Status v1alpha1.PgBouncerAuroraStatus
+	// Events is the log-on-change data control derived from the same snapshot.
+	// runtime emits it only after apply succeeds; no control code imports a
+	// logger or performs a side effect.
+	Events []logging.Event
 	// ReclaimPods lists the Pods to delete this pass — agents that have not
 	// converged on the published generation within the reclaim timeout (T2).
 	// Each carries a UID so apply can delete safely (codex re-review P0-2).
@@ -93,13 +103,16 @@ type Decision struct {
 // reads, no side effects — and no scenario logic of its own.
 func Decide(s observe.Snapshot) Decision {
 	d := Decision{
-		ManageWorkloads: s.Resource != nil,
-		Now:             s.Now,
-		RequeueAfter:    requeueAfter(s),
+		Now:          s.Now,
+		RequeueAfter: requeueAfter(s),
 	}
 	if s.Resource == nil {
 		return d
 	}
+	d.Contract = DecideAgentContract(s)
+	d.Upgrade = DecideAgentUpgrade(s, d.Contract)
+	d.Workloads = d.Upgrade.Workloads
+	d.Events = agentUpgradeEvents(s, d.Contract, d.Upgrade)
 
 	// One call per scenario, in priority order. A new scenario adds ONE
 	// call here and nothing else — its entry conditions live in its own
@@ -119,6 +132,7 @@ func Decide(s observe.Snapshot) Decision {
 		d.Writer = writer.Target
 	}
 	readers := DecideReaders(s, d.Evidence, d.Writer, writer)
+	var readerEvents []logging.Event
 	// Reader payload owner (plan 7.7): the blue/green jump outranks the
 	// failover window's swap, which outranks the reader machine.
 	switch {
@@ -128,6 +142,13 @@ func Decide(s observe.Snapshot) Decision {
 		d.Reader = writer.Reader
 	default:
 		d.Reader = readers.Target
+		readerEvents = readerAdmissionEvents(s, readers)
+	}
+	// Contract selection is one CR-global control verdict. Writer and reader
+	// always publish the same dialect; apply only serializes this chosen fact.
+	if d.Contract.ActiveVersion > 0 {
+		d.Writer.Desired.ContractVersion = d.Contract.ActiveVersion
+		d.Reader.Desired.ContractVersion = d.Contract.ActiveVersion
 	}
 	// Serving Pods that never acked the published generation past T2 are
 	// reclaimed (plan Phase 6-2). Computed from the same observed facts, then
@@ -147,7 +168,30 @@ func Decide(s observe.Snapshot) Decision {
 		d.Writer.Publish = false
 		d.Reader.Publish = false
 		d.ReclaimPods = nil
+		d.Workloads.Manage = false
+		d.Workloads.AgentOnly = false
 		reclaimTick = 0
+	}
+	// An incompatible or unknown serving agent cannot safely understand a new
+	// wire payload. Observe/status continue, but normal mutation waits for an
+	// explicit later upgrade trigger rather than self-starting one here.
+	if d.Contract.Freeze {
+		d.Writer.Publish = false
+		d.Reader.Publish = false
+		d.ReclaimPods = nil
+		d.Workloads.Manage = false
+		// A scheduled image campaign is the only mutation that may proceed
+		// during a contract freeze, and only as a narrow patch of the two
+		// agent image fields on already observed Deployments. This lets an
+		// authorized Rollout/Smart campaign repair a bad agent without
+		// letting an ordinary reconcile mutate topology/configuration.
+		if s.Workloads.Err == "" {
+			d.Workloads.AgentOnly = workloadPlanChangesAgentImages(s.Workloads, d.Workloads)
+		}
+		reclaimTick = 0
+	}
+	if d.Reader.Publish {
+		d.Events = append(d.Events, readerEvents...)
 	}
 	d.Status = projectStatus(s, d, writer, readers, blueGreen)
 	// Pace is a control output too: the fastest scenario tick wins over
@@ -258,7 +302,30 @@ func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers
 			Reader: appliedFor(s.Workloads.Reader, s.Published.Reader),
 		},
 		RDSObservation: rdsOutcomeStatus(s),
-		Conditions:     statusConditions(s, d.Evidence, fallback),
+		AgentUpgrade:   projectAgentUpgrade(s, d.Upgrade),
+		Conditions:     statusConditions(s, d.Evidence, fallback, d.Contract),
+	}
+}
+
+func projectAgentUpgrade(s observe.Snapshot, verdict AgentUpgradeVerdict) v1alpha1.AgentUpgradeStatus {
+	prior := s.Resource.Status.AgentUpgrade
+	if verdict.Started || activeAgentUpgrade(prior) {
+		return v1alpha1.AgentUpgradeStatus{
+			Policy:        verdict.Policy,
+			TargetImage:   verdict.TargetImage,
+			Phase:         verdict.Phase,
+			Current:       verdict.Current,
+			BlockedReason: verdict.BlockedReason,
+		}
+	}
+	if prior.TargetImage != "" {
+		// A completed/None campaign remains an audit record. Crucially, a
+		// later spec image change cannot rewrite its target outside a trigger.
+		return prior
+	}
+	return v1alpha1.AgentUpgradeStatus{
+		Policy: effectiveAgentUpgradePolicy(s.Resource.Spec.Agent.UpgradePolicy),
+		Phase:  v1alpha1.AgentUpgradePhaseNone,
 	}
 }
 
@@ -416,7 +483,7 @@ func readerSetTransitionReason(phase ReaderSetPhase) string {
 
 // statusConditions exposes only explicit safety checkpoints. The conditions
 // mirror verdict facts; they are never read by control as decision input.
-func statusConditions(s observe.Snapshot, evidence EvidenceVerdict, fallback v1alpha1.FallbackStatus) []metav1.Condition {
+func statusConditions(s observe.Snapshot, evidence EvidenceVerdict, fallback v1alpha1.FallbackStatus, contractVerdict AgentContractVerdict) []metav1.Condition {
 	evidenceStatus := metav1.ConditionFalse
 	evidenceReason := "EvidenceConfirmed"
 	evidenceMessage := "topology evidence is usable"
@@ -453,9 +520,28 @@ func statusConditions(s observe.Snapshot, evidence EvidenceVerdict, fallback v1a
 		fallbackMessage = "reader fallback is restoring reader backends"
 	}
 
+	contractStatus := metav1.ConditionTrue
+	contractReason := "Compatible"
+	contractMessage := contractVerdict.Message
+	switch contractVerdict.Phase {
+	case AgentContractBootstrap:
+		contractStatus = metav1.ConditionUnknown
+		contractReason = "Bootstrap"
+	case AgentContractPendingAck:
+		contractStatus = metav1.ConditionUnknown
+		contractReason = "PendingAck"
+	case AgentContractServingUnknown:
+		contractStatus = metav1.ConditionFalse
+		contractReason = "ServingUnknown"
+	case AgentContractNoCommon:
+		contractStatus = metav1.ConditionFalse
+		contractReason = "NoCommonContract"
+	}
+
 	return []metav1.Condition{
 		projectedCondition(s, v1alpha1.ConditionEvidenceConflict, evidenceStatus, evidenceReason, evidenceMessage),
 		projectedCondition(s, v1alpha1.ConditionReaderFallback, fallbackStatus, fallbackReason, fallbackMessage),
+		projectedCondition(s, v1alpha1.ConditionAgentContract, contractStatus, contractReason, contractMessage),
 	}
 }
 

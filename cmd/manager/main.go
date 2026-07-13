@@ -121,10 +121,25 @@ func main() {
 		BlueGreenInterval: rdsBlueGreenInterval,
 		UrgentInterval:    rdsUrgentInterval,
 	}
+	managedNames := splitNames(watchNames)
+	managerSelf := observe.KubeManagerSelf{
+		Client:    manager.GetClient(),
+		Namespace: os.Getenv("POD_NAMESPACE"),
+		PodName:   os.Getenv("POD_NAME"),
+	}
+	scheduler := &appruntime.Scheduler{
+		Client:            manager.GetClient(),
+		RDS:               rdsDiscovery,
+		ManagerSelf:       managerSelf,
+		Now:               time.Now,
+		BaseInterval:      baseInterval,
+		DiscoveryInterval: discoveryInterval,
+		WatchNames:        managedNames,
+	}
 	reconciler := &appruntime.Reconciler{
 		Client:     manager.GetClient(),
 		Workers:    workers,
-		WatchNames: splitNames(watchNames),
+		WatchNames: managedNames,
 		Observer: observe.Observer{
 			Client:               manager.GetClient(),
 			SQL:                  observe.SQLDiscovery{Client: manager.GetClient(), Timeout: discoveryTimeout},
@@ -134,15 +149,10 @@ func main() {
 			DiscoveryInterval:    discoveryInterval,
 			RDSRefreshInterval:   rdsRefreshInterval,
 			RDSBlueGreenInterval: rdsBlueGreenInterval,
+			UpgradeTriggers:      scheduler,
+			ManagerSelf:          managerSelf,
 		},
-		Scheduler: &appruntime.Scheduler{
-			Client:            manager.GetClient(),
-			RDS:               rdsDiscovery,
-			Now:               time.Now,
-			BaseInterval:      baseInterval,
-			DiscoveryInterval: discoveryInterval,
-			WatchNames:        splitNames(watchNames),
-		},
+		Scheduler: scheduler,
 	}
 	// Registration lives in runtime (plan 3.5): main wires and calls.
 	if err := reconciler.SetupWithManager(manager); err != nil {

@@ -123,8 +123,15 @@ func PublishDesired(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncer
 func samePayload(previous, next contract.Desired) bool {
 	previous.DesiredGeneration = 0
 	next.DesiredGeneration = 0
-	previous.ContractVersion = contract.Version
-	next.ContractVersion = contract.Version
+	// A zero version means the current dialect at the public Desired boundary.
+	// Normalize only that shorthand; an explicit 1 -> 2 transition is a wire
+	// semantic change and must publish a new generation.
+	if previous.ContractVersion == 0 {
+		previous.ContractVersion = contract.Version
+	}
+	if next.ContractVersion == 0 {
+		next.ContractVersion = contract.Version
+	}
 	return reflect.DeepEqual(previous, next)
 }
 

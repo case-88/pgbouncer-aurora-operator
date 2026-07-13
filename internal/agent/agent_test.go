@@ -278,7 +278,8 @@ func TestApplyReloadNeverTouchesClientConnections(t *testing.T) {
 	if got := joined(*calls); got != "WRITE>RELOAD" {
 		t.Fatalf("reload path = %s, want WRITE>RELOAD only", got)
 	}
-	if ack.State != contract.AckStateReady || ack.AppliedGeneration != 4 {
+	if ack.State != contract.AckStateReady || ack.AppliedGeneration != 4 ||
+		ack.AppliedContractVersion != contract.Version || ack.SupportedRange() != contract.CurrentVersionRange() {
 		t.Fatalf("ack = %#v", ack)
 	}
 }
@@ -635,7 +636,8 @@ func TestRunnerAppliesEachGenerationOnce(t *testing.T) {
 	}
 	// But the seeded generation posts one ready ack immediately (no admin), so
 	// the operator sees the Pod converged without waiting for the stats tick.
-	if len(acks) != 1 || acks[0].AppliedGeneration != 3 || acks[0].State != contract.AckStateReady ||
+	if len(acks) != 1 || acks[0].AppliedGeneration != 3 || acks[0].AppliedContractVersion != contract.Version ||
+		acks[0].State != contract.AckStateReady ||
 		len(acks[0].CurrentBackendHosts) != 1 {
 		t.Fatalf("seeded generation must post one ready ack with hosts: %+v", acks)
 	}

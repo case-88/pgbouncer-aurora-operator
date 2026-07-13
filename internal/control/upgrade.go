@@ -1,7 +1,557 @@
-// The agent upgrade scenario: None/Rollout/Smart over exactly two
-// Deployments. Smart starts only from process startup or an explicit cron
-// occurrence; topology, health, and pod events never start an upgrade.
-// A live acked contract mismatch freezes mutation; a serving pod without
-// any ack freezes too; a new pod's missing first ack only holds its own
-// Deployment's progress.
+// The agent-upgrade scenario and its contract-safety gate. Both are pure:
+// runtime supplies only startup/cron trigger facts, control chooses the two
+// role image intents, and apply executes them without policy interpretation.
 package control
+
+import (
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+
+	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
+)
+
+// AgentContractPhase is control's safety judgment. It is projected through
+// AgentContractCompatible condition rather than persisted as a decision input.
+type AgentContractPhase string
+
+const (
+	AgentContractBootstrap      AgentContractPhase = "Bootstrap"
+	AgentContractCompatible     AgentContractPhase = "Compatible"
+	AgentContractPendingAck     AgentContractPhase = "PendingAck"
+	AgentContractServingUnknown AgentContractPhase = "ServingUnknown"
+	AgentContractNoCommon       AgentContractPhase = "NoCommonContract"
+)
+
+// AgentContractVerdict separates an unsafe, global mutation freeze from an
+// expected new-Pod ack wait. Pending is role-scoped so Smart can hold only the
+// active role while normal topology control continues.
+type AgentContractVerdict struct {
+	Phase         AgentContractPhase
+	Freeze        bool
+	ActiveVersion int
+	Pending       map[string]bool
+	// Unsafe marks a serving role whose acknowledgement is missing or has an
+	// incompatible contract. Freeze remains global for normal wire mutation,
+	// while Smart uses this role fact to advance from a healthy reader to a
+	// writer that is the remaining repair target.
+	Unsafe  map[string]bool
+	Message string
+}
+
+// RoleWorkloadIntent is the exact agent image pair apply renders for one role.
+// Existing pairs are copied from observation unless control authorizes an
+// upgrade; this is what prevents spec image drift from causing a rollout.
+type RoleWorkloadIntent struct {
+	AgentInitImage    string
+	AgentSidecarImage string
+}
+
+// WorkloadPlan is apply's complete render input for the fixed writer/reader
+// Deployments. The boolean gates ordinary workload convergence only; image
+// selection remains a pure control result.
+type WorkloadPlan struct {
+	// Manage permits normal full Deployment/Service convergence.
+	Manage bool
+	// AgentOnly permits only the two agent image fields to change on an
+	// existing Deployment. It is the narrow recovery path for a startup/cron
+	// authorized upgrade while contract safety freezes normal mutation.
+	AgentOnly bool
+	Writer    RoleWorkloadIntent
+	Reader    RoleWorkloadIntent
+}
+
+// AgentUpgradeVerdict is the complete pure campaign decision. Started means a
+// startup/cron authorization was consumed to establish a new durable campaign;
+// continuation never sets it, even when it advances Smart from reader to
+// writer.
+type AgentUpgradeVerdict struct {
+	Policy        v1alpha1.AgentUpgradePolicy
+	TargetImage   string
+	Phase         v1alpha1.AgentUpgradePhase
+	Current       string
+	Started       bool
+	BlockedReason string
+	Workloads     WorkloadPlan
+}
+
+// DecideAgentContract classifies only live non-deleting Pods. A Ready Pod is
+// service-eligible under the fixed role Service selector, so a missing ack or
+// mismatched contract there freezes wire mutation. A non-ready new Pod is only
+// a scoped PendingAck gate for its own role.
+func DecideAgentContract(s observe.Snapshot) AgentContractVerdict {
+	verdict := AgentContractVerdict{Pending: map[string]bool{}, Unsafe: map[string]bool{}}
+	common := contract.CurrentVersionRange()
+	var (
+		observed        bool
+		commonAvailable = true
+		ackRanges       []string
+		servingUnknown  []string
+		pending         []string
+	)
+	for _, role := range []string{contract.RoleWriter, contract.RoleReader} {
+		workload := workloadForRole(s.Workloads, role)
+		for _, pod := range workload.Pods {
+			if pod.Deleting {
+				continue
+			}
+			observed = true
+			if !pod.HasAck {
+				if pod.Ready {
+					verdict.Unsafe[role] = true
+					servingUnknown = append(servingUnknown, pod.Name)
+				} else {
+					verdict.Pending[role] = true
+					pending = append(pending, pod.Name)
+				}
+				continue
+			}
+
+			supported := pod.Ack.SupportedRange()
+			ackRanges = append(ackRanges, fmt.Sprintf("%s=%d..%d", pod.Name, supported.Min, supported.Max))
+			if commonAvailable {
+				candidate := contract.VersionRange{Min: common.Min, Max: common.Max}
+				if supported.Min > candidate.Min {
+					candidate.Min = supported.Min
+				}
+				if supported.Max < candidate.Max {
+					candidate.Max = supported.Max
+				}
+				if !candidate.Valid() {
+					commonAvailable = false
+					verdict.Unsafe[role] = true
+					continue
+				}
+				common = candidate
+			}
+		}
+	}
+	sort.Strings(ackRanges)
+	sort.Strings(servingUnknown)
+	sort.Strings(pending)
+	switch {
+	case !commonAvailable:
+		verdict.Phase = AgentContractNoCommon
+		verdict.Freeze = true
+		verdict.Message = "live agent contract ranges have no common version: " + strings.Join(ackRanges, ",")
+	case len(servingUnknown) > 0:
+		verdict.Phase = AgentContractServingUnknown
+		verdict.Freeze = true
+		verdict.Message = "serving pods have no valid agent acknowledgement: " + strings.Join(servingUnknown, ",")
+	case len(pending) > 0:
+		verdict.Phase = AgentContractPendingAck
+		verdict.ActiveVersion = common.Max
+		verdict.Message = "new pods are waiting for their first compatible agent acknowledgement: " + strings.Join(pending, ",")
+	case observed:
+		verdict.Phase = AgentContractCompatible
+		verdict.ActiveVersion = common.Max
+		verdict.Message = fmt.Sprintf("all observed agents share contract version %d", common.Max)
+	default:
+		verdict.Phase = AgentContractBootstrap
+		verdict.ActiveVersion = common.Max
+		verdict.Message = "no agent pods are observed yet"
+	}
+	return verdict
+}
+
+// DecideAgentUpgrade returns the only agent image changes apply may make this
+// pass. No trigger means no new campaign: existing image pairs remain exactly
+// as observed. An active campaign is durable in status and may continue on a
+// normal reconcile once its current role converges.
+func DecideAgentUpgrade(s observe.Snapshot, compatibility AgentContractVerdict) AgentUpgradeVerdict {
+	if s.Resource == nil {
+		return AgentUpgradeVerdict{Phase: v1alpha1.AgentUpgradePhaseNone}
+	}
+	target := agentTargetImage(s)
+	baseline := observedWorkloadPlan(s, target)
+	prior := s.Resource.Status.AgentUpgrade
+	if activeAgentUpgrade(prior) && !(restartableBlockedUpgrade(prior) && upgradeTriggerAllowsStart(s.UpgradeTrigger)) {
+		if !s.Manager.CanAuthorizeUpgrade() {
+			return pausedAgentUpgrade(prior, baseline, managerUpgradeBlockReason(s.Manager))
+		}
+		return continueAgentUpgrade(s, prior, compatibility, baseline)
+	}
+
+	policy := effectiveAgentUpgradePolicy(s.Resource.Spec.Agent.UpgradePolicy)
+	verdict := AgentUpgradeVerdict{
+		Policy:      policy,
+		Phase:       v1alpha1.AgentUpgradePhaseNone,
+		Workloads:   baseline,
+		TargetImage: prior.TargetImage,
+	}
+	// A windowed None CR receives StartupCheck so it can report a pinned or
+	// implicit target-image mismatch at process start. The check never becomes
+	// a campaign authority, so existing Deployment images remain unchanged.
+	if s.UpgradeTrigger.AllowsCheck() && policy == v1alpha1.AgentUpgradeNone && target != "" {
+		verdict.TargetImage = target
+	}
+	if !upgradeTriggerAllowsStart(s.UpgradeTrigger) || target == "" {
+		return verdict
+	}
+	if !s.Manager.CanAuthorizeUpgrade() {
+		verdict.BlockedReason = managerUpgradeBlockReason(s.Manager)
+		return verdict
+	}
+
+	verdict.Started = true
+	verdict.TargetImage = target
+	switch policy {
+	case v1alpha1.AgentUpgradeNone:
+		// Existing templates stay verbatim. Missing roles were already assigned
+		// target in observedWorkloadPlan, which is creation rather than rollout.
+		return verdict
+	case v1alpha1.AgentUpgradeRollout:
+		if roleUsesImage(s.Workloads.Writer, target) && roleUsesImage(s.Workloads.Reader, target) {
+			verdict.Phase = v1alpha1.AgentUpgradePhaseComplete
+			return verdict
+		}
+		setRoleTarget(&verdict.Workloads, contract.RoleWriter, target)
+		setRoleTarget(&verdict.Workloads, contract.RoleReader, target)
+		verdict.Phase = v1alpha1.AgentUpgradePhaseRollout
+		return verdict
+	case v1alpha1.AgentUpgradeSmart:
+		if !roleUsesImage(s.Workloads.Reader, target) {
+			return startSmartRole(verdict, contract.RoleReader)
+		}
+		if !roleUsesImage(s.Workloads.Writer, target) {
+			return startSmartRole(verdict, contract.RoleWriter)
+		}
+		verdict.Phase = v1alpha1.AgentUpgradePhaseComplete
+		return verdict
+	default:
+		return verdict
+	}
+}
+
+func agentTargetImage(s observe.Snapshot) string {
+	if explicit := strings.TrimSpace(s.Resource.Spec.Agent.Image); explicit != "" {
+		return explicit
+	}
+	if s.Manager.CanAuthorizeUpgrade() {
+		return strings.TrimSpace(s.Manager.Image)
+	}
+	return ""
+}
+
+func pausedAgentUpgrade(prior v1alpha1.AgentUpgradeStatus, baseline WorkloadPlan, reason string) AgentUpgradeVerdict {
+	return AgentUpgradeVerdict{
+		Policy:        effectiveAgentUpgradePolicy(prior.Policy),
+		TargetImage:   prior.TargetImage,
+		Phase:         prior.Phase,
+		Current:       prior.Current,
+		BlockedReason: reason,
+		Workloads:     baseline,
+	}
+}
+
+func managerUpgradeBlockReason(manager observe.ManagerSelfObservation) string {
+	if manager.Err != "" {
+		return "manager self-readiness is unavailable: " + manager.Err
+	}
+	if !manager.Observed {
+		return "manager self-readiness was not observed"
+	}
+	if !manager.Ready {
+		return "manager Pod is not Ready"
+	}
+	if !manager.LatestRevision {
+		return "manager Pod is not on the latest Deployment revision"
+	}
+	if strings.TrimSpace(manager.Image) == "" {
+		return "manager Pod has no manager container image"
+	}
+	return "manager self-readiness is unavailable"
+}
+
+func continueAgentUpgrade(s observe.Snapshot, prior v1alpha1.AgentUpgradeStatus, compatibility AgentContractVerdict, baseline WorkloadPlan) AgentUpgradeVerdict {
+	policy := effectiveAgentUpgradePolicy(prior.Policy)
+	verdict := AgentUpgradeVerdict{
+		Policy:      policy,
+		TargetImage: prior.TargetImage,
+		Phase:       prior.Phase,
+		Current:     prior.Current,
+		Workloads:   baseline,
+	}
+	switch policy {
+	case v1alpha1.AgentUpgradeRollout:
+		setRoleTarget(&verdict.Workloads, contract.RoleWriter, prior.TargetImage)
+		setRoleTarget(&verdict.Workloads, contract.RoleReader, prior.TargetImage)
+		if compatibility.Freeze {
+			verdict.BlockedReason = compatibility.Message
+			return verdict
+		}
+		if roleUpgradeComplete(s, contract.RoleWriter, prior.TargetImage, compatibility) &&
+			roleUpgradeComplete(s, contract.RoleReader, prior.TargetImage, compatibility) {
+			verdict.Phase = v1alpha1.AgentUpgradePhaseComplete
+		}
+		return verdict
+	case v1alpha1.AgentUpgradeSmart:
+		return continueSmartUpgrade(s, verdict, compatibility)
+	default:
+		return verdict
+	}
+}
+
+func startSmartRole(verdict AgentUpgradeVerdict, role string) AgentUpgradeVerdict {
+	setRoleTarget(&verdict.Workloads, role, verdict.TargetImage)
+	verdict.Current = role
+	verdict.Phase = v1alpha1.AgentUpgradePhaseUpgrading
+	return verdict
+}
+
+func continueSmartUpgrade(s observe.Snapshot, verdict AgentUpgradeVerdict, compatibility AgentContractVerdict) AgentUpgradeVerdict {
+	if verdict.Current == "" {
+		// A malformed old status must not create a new campaign from a normal
+		// reconcile. It remains visible and awaits a later authorized trigger.
+		verdict.Phase = v1alpha1.AgentUpgradePhaseBlocked
+		verdict.BlockedReason = "active Smart upgrade has no current role"
+		return verdict
+	}
+	setRoleTarget(&verdict.Workloads, verdict.Current, verdict.TargetImage)
+	if compatibility.Unsafe[verdict.Current] {
+		// The campaign was already authorized by startup/cron. Keep selecting
+		// only its current role so apply can replace an incompatible agent,
+		// while control still freezes every normal wire/config mutation.
+		verdict.BlockedReason = compatibility.Message
+		return verdict
+	}
+	if compatibility.Pending[verdict.Current] {
+		verdict.Phase = v1alpha1.AgentUpgradePhaseWaitingForConvergence
+		verdict.BlockedReason = verdict.Current + " is waiting for the first compatible agent acknowledgement"
+		return verdict
+	}
+	if !roleUpgradeComplete(s, verdict.Current, verdict.TargetImage, compatibility) {
+		if roleUsesImage(workloadForRole(s.Workloads, verdict.Current), verdict.TargetImage) {
+			verdict.Phase = v1alpha1.AgentUpgradePhaseWaitingForConvergence
+			verdict.BlockedReason = verdict.Current + " deployment is not healthy and converged"
+		} else {
+			verdict.Phase = v1alpha1.AgentUpgradePhaseUpgrading
+		}
+		return verdict
+	}
+	if verdict.Current == contract.RoleReader {
+		verdict.Current = contract.RoleWriter
+		setRoleTarget(&verdict.Workloads, contract.RoleWriter, verdict.TargetImage)
+		verdict.Phase = v1alpha1.AgentUpgradePhaseUpgrading
+		verdict.BlockedReason = ""
+		return verdict
+	}
+	verdict.Current = ""
+	verdict.Phase = v1alpha1.AgentUpgradePhaseComplete
+	verdict.BlockedReason = ""
+	return verdict
+}
+
+func observedWorkloadPlan(s observe.Snapshot, target string) WorkloadPlan {
+	plan := WorkloadPlan{
+		Manage: true,
+		Writer: observedRoleIntent(s.Workloads.Writer, target),
+		Reader: observedRoleIntent(s.Workloads.Reader, target),
+	}
+	if target == "" && (!s.Workloads.Writer.DeploymentExists || !s.Workloads.Reader.DeploymentExists) {
+		// Do not create a Pod template with an empty agent image while the
+		// implicit manager-image source is unverified. A later scheduler tick
+		// or ordinary reconcile with a healthy manager will supply the target.
+		plan.Manage = false
+	}
+	return plan
+}
+
+func observedRoleIntent(workload observe.RoleWorkload, target string) RoleWorkloadIntent {
+	if !workload.DeploymentExists {
+		return RoleWorkloadIntent{AgentInitImage: target, AgentSidecarImage: target}
+	}
+	return RoleWorkloadIntent{
+		AgentInitImage:    workload.AgentInitImage,
+		AgentSidecarImage: workload.AgentSidecarImage,
+	}
+}
+
+func workloadPlanChangesAgentImages(workloads observe.WorkloadObservation, plan WorkloadPlan) bool {
+	return roleAgentImagesDiffer(workloads.Writer, plan.Writer) ||
+		roleAgentImagesDiffer(workloads.Reader, plan.Reader)
+}
+
+func roleAgentImagesDiffer(workload observe.RoleWorkload, intent RoleWorkloadIntent) bool {
+	return workload.DeploymentExists &&
+		(workload.AgentInitImage != intent.AgentInitImage || workload.AgentSidecarImage != intent.AgentSidecarImage)
+}
+
+func setRoleTarget(plan *WorkloadPlan, role, image string) {
+	intent := RoleWorkloadIntent{AgentInitImage: image, AgentSidecarImage: image}
+	if role == contract.RoleWriter {
+		plan.Writer = intent
+		return
+	}
+	plan.Reader = intent
+}
+
+func workloadForRole(workloads observe.WorkloadObservation, role string) observe.RoleWorkload {
+	if role == contract.RoleWriter {
+		return workloads.Writer
+	}
+	return workloads.Reader
+}
+
+func roleUsesImage(workload observe.RoleWorkload, target string) bool {
+	return workload.DeploymentExists && workload.AgentInitImage == target && workload.AgentSidecarImage == target
+}
+
+func roleUpgradeComplete(s observe.Snapshot, role, target string, compatibility AgentContractVerdict) bool {
+	if compatibility.Unsafe[role] || compatibility.Pending[role] {
+		return false
+	}
+	workload := workloadForRole(s.Workloads, role)
+	if !roleUsesImage(workload, target) || !workloadHealthy(workload) {
+		return false
+	}
+	published := s.Published.Reader
+	if role == contract.RoleWriter {
+		published = s.Published.Writer
+	}
+	if !published.Exists {
+		return false
+	}
+	for _, pod := range workload.Pods {
+		if pod.Deleting {
+			continue
+		}
+		if !pod.HasAck || !pod.Ack.ConvergedFor(published.Desired) {
+			return false
+		}
+	}
+	return true
+}
+
+func workloadHealthy(workload observe.RoleWorkload) bool {
+	if !workload.DeploymentExists || workload.ObservedGeneration < workload.DeploymentGeneration {
+		return false
+	}
+	if workload.DesiredReplicas == 0 {
+		return true
+	}
+	return workload.UpdatedReplicas >= workload.DesiredReplicas &&
+		workload.ReadyReplicas >= workload.DesiredReplicas &&
+		workload.AvailableReplicas >= workload.DesiredReplicas
+}
+
+func activeAgentUpgrade(status v1alpha1.AgentUpgradeStatus) bool {
+	if status.TargetImage == "" {
+		return false
+	}
+	switch status.Phase {
+	case v1alpha1.AgentUpgradePhaseRollout,
+		v1alpha1.AgentUpgradePhaseUpgrading,
+		v1alpha1.AgentUpgradePhaseWaitingForConvergence,
+		v1alpha1.AgentUpgradePhaseBlocked:
+		return true
+	default:
+		return false
+	}
+}
+
+// agentUpgradeEvents turns pure contract and upgrade verdicts into the small
+// operator event stream. The previous status is consulted only to suppress
+// repeats; it never participates in the control decision itself.
+func agentUpgradeEvents(s observe.Snapshot, compatibility AgentContractVerdict, upgrade AgentUpgradeVerdict) []logging.Event {
+	if s.Resource == nil {
+		return nil
+	}
+	attrs := []any{"policy", string(upgrade.Policy), "targetImage", upgrade.TargetImage}
+	var events []logging.Event
+	if compatibility.Freeze && contractProblemChanged(s, compatibility.Phase) {
+		events = append(events, logging.Event{
+			Summary: "agent contract incompatible",
+			Detail:  "No safe contract dialect is available, so normal control mutation is frozen.",
+			Attrs:   append([]any{"phase", string(compatibility.Phase)}, attrs...),
+			Err:     errors.New(compatibility.Message),
+		})
+	}
+
+	prior := s.Resource.Status.AgentUpgrade
+	switch {
+	case s.UpgradeTrigger.AllowsCheck() && upgrade.Policy == v1alpha1.AgentUpgradeNone:
+		if roles := agentImageDriftRoles(s.Workloads, upgrade.TargetImage); len(roles) > 0 {
+			events = append(events, logging.Event{
+				Summary: "agent image drift observed",
+				Detail:  "The None policy keeps existing deployment images unchanged.",
+				Attrs: append(attrs,
+					"severity", "warning",
+					"deployments", strings.Join(roles, ","),
+				),
+			})
+		}
+	case upgrade.Started && upgrade.Phase != v1alpha1.AgentUpgradePhaseComplete:
+		deployments := "writer,reader"
+		if upgrade.Policy == v1alpha1.AgentUpgradeSmart {
+			deployments = upgrade.Current
+		}
+		events = append(events, logging.Event{
+			Summary: "agent upgrade started",
+			Detail:  "An authorized image campaign selected its first deployment change.",
+			Attrs: append(attrs,
+				"phase", string(upgrade.Phase),
+				"deployments", deployments,
+			),
+		})
+	case activeAgentUpgrade(prior) && prior.Phase != v1alpha1.AgentUpgradePhaseComplete &&
+		upgrade.Phase == v1alpha1.AgentUpgradePhaseComplete:
+		events = append(events, logging.Event{
+			Summary: "agent upgrade completed",
+			Detail:  "The authorized image campaign converged on both fixed deployments.",
+			Attrs:   attrs,
+		})
+	}
+	return events
+}
+
+func contractProblemChanged(s observe.Snapshot, phase AgentContractPhase) bool {
+	for _, condition := range s.Resource.Status.Conditions {
+		if condition.Type == string(v1alpha1.ConditionAgentContract) {
+			return condition.Reason != string(phase)
+		}
+	}
+	return true
+}
+
+func agentImageDriftRoles(workloads observe.WorkloadObservation, target string) []string {
+	if target == "" {
+		return nil
+	}
+	var roles []string
+	for _, role := range []string{contract.RoleReader, contract.RoleWriter} {
+		workload := workloadForRole(workloads, role)
+		if workload.DeploymentExists && !roleUsesImage(workload, target) {
+			roles = append(roles, role)
+		}
+	}
+	return roles
+}
+
+// restartableBlockedUpgrade identifies only a malformed campaign with no role
+// to continue. A valid active campaign keeps its durable target even when a
+// later cron occurs; a new authorization may repair this otherwise-stuck form.
+func restartableBlockedUpgrade(status v1alpha1.AgentUpgradeStatus) bool {
+	return status.Phase == v1alpha1.AgentUpgradePhaseBlocked && status.Current == ""
+}
+
+func effectiveAgentUpgradePolicy(policy v1alpha1.AgentUpgradePolicy) v1alpha1.AgentUpgradePolicy {
+	switch policy {
+	case v1alpha1.AgentUpgradeNone, v1alpha1.AgentUpgradeSmart:
+		return policy
+	case v1alpha1.AgentUpgradeRollout, "":
+		return v1alpha1.AgentUpgradeRollout
+	default:
+		// API validation rejects this at admission. Keep the pure function
+		// fail-safe for tests/old objects: do not invent a new rollout mode.
+		return v1alpha1.AgentUpgradeNone
+	}
+}
+
+func upgradeTriggerAllowsStart(trigger observe.UpgradeTrigger) bool {
+	return trigger.AllowsStart()
+}

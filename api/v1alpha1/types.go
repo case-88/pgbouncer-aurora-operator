@@ -93,13 +93,31 @@ type RDSSpec struct {
 
 // AgentSpec configures the config-agent and its upgrade policy.
 type AgentSpec struct {
-	Image             string          `json:"image,omitempty"`
-	UpgradePolicy     string          `json:"upgradePolicy,omitempty"`
+	Image string `json:"image,omitempty"`
+	// +kubebuilder:default=Rollout
+	// +kubebuilder:validation:Enum=None;Rollout;Smart
+	UpgradePolicy AgentUpgradePolicy `json:"upgradePolicy,omitempty"`
+	// UpgradeWindow is an optional standard cron expression (including an
+	// optional CRON_TZ IANA prefix). Each occurrence authorizes a new image
+	// campaign; it does not interrupt an already authorized campaign that is
+	// waiting for role convergence. Empty means process-start authorization
+	// only.
 	UpgradeWindow     string          `json:"upgradeWindow,omitempty"`
 	Drain             metav1.Duration `json:"drain,omitempty"`
 	PausePhaseTimeout metav1.Duration `json:"pausePhaseTimeout,omitempty"`
 	PodReclaimTimeout metav1.Duration `json:"podReclaimTimeout,omitempty"`
 }
+
+// AgentUpgradePolicy controls how an authorized agent-image campaign changes
+// the two fixed Deployments. The authorization itself is a runtime trigger
+// (startup once or cron occurrence), never a topology event.
+type AgentUpgradePolicy string
+
+const (
+	AgentUpgradeNone    AgentUpgradePolicy = "None"
+	AgentUpgradeRollout AgentUpgradePolicy = "Rollout"
+	AgentUpgradeSmart   AgentUpgradePolicy = "Smart"
+)
 
 // PgBouncerSpec is the common PgBouncer workload config with per-role
 // overrides (merge order: common -> writer/reader; plan section 4.3).
@@ -239,6 +257,7 @@ type StatusConditionType string
 const (
 	ConditionEvidenceConflict StatusConditionType = "EvidenceConflict"
 	ConditionReaderFallback   StatusConditionType = "ReaderFallback"
+	ConditionAgentContract    StatusConditionType = "AgentContractCompatible"
 )
 
 // TransitionStatus is the one-line headline of the current scenario.
@@ -312,15 +331,24 @@ const (
 	FallbackExiting  FallbackPhase = "Exiting"
 )
 
-// AgentUpgradePhase and TransitionStatus.Phase stay raw string for now, on
-// purpose (codex phase-enum scope decision, 2026-07-12):
-//   - AgentUpgradePhase: the agent-upgrade scenario is built in Phase 6/7;
-//     its phase vocabulary (lifecycle + the contract-safety ladder) is
-//     finalized then, so the enum lands with the machine.
-//   - TransitionStatus.Phase: a CROSS-scenario one-line headline that holds
-//     whichever active scenario's phase, so it cannot be one scenario's enum.
-//     TransitionStatus.Scenario is typed above; only the selected phase stays
-//     a permanent, documented raw-string exception.
+// AgentUpgradePhase is the durable vocabulary of a campaign over the two
+// fixed role Deployments. Contract safety is projected separately as a
+// condition; it can block a campaign but is not itself an image policy.
+// +kubebuilder:validation:Enum=None;Rollout;Upgrading;WaitingForConvergence;Complete;Blocked
+type AgentUpgradePhase string
+
+const (
+	AgentUpgradePhaseNone                  AgentUpgradePhase = "None"
+	AgentUpgradePhaseRollout               AgentUpgradePhase = "Rollout"
+	AgentUpgradePhaseUpgrading             AgentUpgradePhase = "Upgrading"
+	AgentUpgradePhaseWaitingForConvergence AgentUpgradePhase = "WaitingForConvergence"
+	AgentUpgradePhaseComplete              AgentUpgradePhase = "Complete"
+	AgentUpgradePhaseBlocked               AgentUpgradePhase = "Blocked"
+)
+
+// TransitionStatus.Phase stays raw by design: it is a CROSS-scenario
+// headline that holds the active scenario's own typed phase. Its Scenario is
+// typed above; no generic phase enum can describe all scenarios honestly.
 
 // FailoverStatus projects the failover scenario. OldWriter and SwitchedAt
 // double as the durable window record (coordinate and time facts, the
@@ -400,9 +428,9 @@ type RDSCacheStatus struct {
 }
 
 // RDSInstanceStatus is one instance's durable RDS coordinate. DBI is the
-// physical resource id: a same-named instance with a different DBI is a
-// replacement (plan §7.3 reader re-appearance identity), which the reader
-// machine detects to force a RELOAD onto the new instance.
+// physical resource id retained for observability and Blue/Green mapping. A
+// same-named replacement does not by itself change a reader host list or
+// force a ConfigMap generation when its hostname is unchanged.
 type RDSInstanceStatus struct {
 	Status   string `json:"status,omitempty"`
 	Endpoint string `json:"endpoint,omitempty"`
@@ -420,8 +448,12 @@ type RDSCacheBlueGreenStatus struct {
 
 // AgentUpgradeStatus projects the upgrade scenario.
 type AgentUpgradeStatus struct {
-	Policy        string `json:"policy,omitempty"`
-	Phase         string `json:"phase,omitempty"`
-	Current       string `json:"current,omitempty"`
-	BlockedReason string `json:"blockedReason,omitempty"`
+	Policy AgentUpgradePolicy `json:"policy,omitempty"`
+	// TargetImage is the image of the authorized campaign. It is deliberately
+	// not updated merely because spec.agent.image changed: a new campaign can
+	// begin only at process startup or a scheduler cron occurrence.
+	TargetImage   string            `json:"targetImage,omitempty"`
+	Phase         AgentUpgradePhase `json:"phase,omitempty"`
+	Current       string            `json:"current,omitempty"`
+	BlockedReason string            `json:"blockedReason,omitempty"`
 }

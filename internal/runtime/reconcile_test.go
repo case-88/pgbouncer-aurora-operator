@@ -85,6 +85,23 @@ func (f *fakeRDSObserver) Observe(context.Context, *v1alpha1.PgBouncerAurora) ob
 	return f.observation
 }
 
+type fakeManagerSelf struct {
+	observation observe.ManagerSelfObservation
+}
+
+func (f *fakeManagerSelf) ObserveSelf(context.Context) observe.ManagerSelfObservation {
+	return f.observation
+}
+
+func readyManagerSelf() *fakeManagerSelf {
+	return &fakeManagerSelf{observation: observe.ManagerSelfObservation{
+		Observed:       true,
+		Ready:          true,
+		LatestRevision: true,
+		Image:          "agent:operator",
+	}}
+}
+
 func schedulerScheme(t *testing.T) *k8sruntime.Scheme {
 	t.Helper()
 	scheme := k8sruntime.NewScheme()
@@ -127,6 +144,128 @@ func TestSchedulerEnqueuesDueCRsOnce(t *testing.T) {
 	s.enqueueDue([]v1alpha1.PgBouncerAurora{*a, *b}, now.Add(4*time.Second))
 	if got := drain(); len(got) != 2 {
 		t.Fatalf("a tick past the due must re-enqueue: %v", got)
+	}
+}
+
+func TestSchedulerIssuesStartupUpgradeTriggerExactlyOnce(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	cr := v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sample"}}
+	s := &Scheduler{ManagerSelf: readyManagerSelf()}
+
+	s.initializeUpgradeLifecycle(context.Background(), []v1alpha1.PgBouncerAurora{cr}, now)
+	key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
+	if got := s.TakeUpgradeTrigger(key); got.Kind != observe.UpgradeTriggerStartup {
+		t.Fatalf("startup trigger = %q, want Startup", got.Kind)
+	}
+
+	// A second tick in the same process never recreates the startup trigger.
+	s.initializeUpgradeLifecycle(context.Background(), []v1alpha1.PgBouncerAurora{cr}, now.Add(time.Second))
+	if got := s.TakeUpgradeTrigger(key); got.Kind != observe.UpgradeTriggerNone {
+		t.Fatalf("startup trigger repeated: %q", got.Kind)
+	}
+}
+
+func TestSchedulerStartupChecksButDoesNotAuthorizeCRWithUpgradeWindow(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	cr := v1alpha1.PgBouncerAurora{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sample"},
+		Spec: v1alpha1.PgBouncerAuroraSpec{Agent: v1alpha1.AgentSpec{
+			UpgradePolicy: v1alpha1.AgentUpgradeSmart,
+			UpgradeWindow: "0 3 * * *",
+		}},
+	}
+	s := &Scheduler{ManagerSelf: readyManagerSelf()}
+	key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
+
+	s.initializeUpgradeLifecycle(context.Background(), []v1alpha1.PgBouncerAurora{cr}, now)
+	if got := s.TakeUpgradeTrigger(key); got.Kind != observe.UpgradeTriggerStartupCheck || got.AllowsStart() || !got.AllowsCheck() || !got.Manager.CanAuthorizeUpgrade() {
+		t.Fatalf("windowed startup must check without campaign authority: %#v", got)
+	}
+}
+
+func TestSchedulerStartupWaitsForReadyLatestManager(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	cr := v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sample"}}
+	manager := readyManagerSelf()
+	manager.observation.Ready = false
+	s := &Scheduler{ManagerSelf: manager}
+	key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
+
+	s.initializeUpgradeLifecycle(context.Background(), []v1alpha1.PgBouncerAurora{cr}, now)
+	if got := s.TakeUpgradeTrigger(key); got.Kind != observe.UpgradeTriggerNone {
+		t.Fatalf("unready manager must not authorize startup: %q", got.Kind)
+	}
+
+	manager.observation.Ready = true
+	s.initializeUpgradeLifecycle(context.Background(), []v1alpha1.PgBouncerAurora{cr}, now.Add(time.Second))
+	if got := s.TakeUpgradeTrigger(key); got.Kind != observe.UpgradeTriggerStartup || !got.Manager.CanAuthorizeUpgrade() {
+		t.Fatalf("ready latest manager must authorize startup exactly once: %#v", got)
+	}
+}
+
+func TestSchedulerCronUpgradeTriggerDoesNotReplayAtRegistration(t *testing.T) {
+	now := time.Date(2026, time.July, 13, 1, 0, 10, 0, time.UTC)
+	cr := v1alpha1.PgBouncerAurora{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sample"},
+		Spec: v1alpha1.PgBouncerAuroraSpec{
+			Agent: v1alpha1.AgentSpec{
+				UpgradePolicy: v1alpha1.AgentUpgradeSmart,
+				UpgradeWindow: "* * * * *",
+			},
+		},
+	}
+	s := &Scheduler{ManagerSelf: readyManagerSelf()}
+	key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
+
+	// Registering a schedule after the process is already running waits for
+	// its next occurrence; it must not reinterpret the current minute as cron.
+	s.initializeUpgradeLifecycle(context.Background(), nil, now)
+	s.enqueueCronUpgradeTriggers(context.Background(), []v1alpha1.PgBouncerAurora{cr}, now)
+	if got := s.TakeUpgradeTrigger(key); got.Kind != observe.UpgradeTriggerNone {
+		t.Fatalf("registration replayed cron: %q", got.Kind)
+	}
+	s.enqueueCronUpgradeTriggers(context.Background(), []v1alpha1.PgBouncerAurora{cr}, now.Add(50*time.Second))
+	if got := s.TakeUpgradeTrigger(key); got.Kind != observe.UpgradeTriggerCron {
+		t.Fatalf("cron trigger = %q, want Cron", got.Kind)
+	}
+	select {
+	case event := <-s.channel():
+		if event.Object.GetNamespace() != cr.Namespace || event.Object.GetName() != cr.Name {
+			t.Fatalf("cron enqueue = %s/%s, want %s/%s", event.Object.GetNamespace(), event.Object.GetName(), cr.Namespace, cr.Name)
+		}
+	default:
+		t.Fatal("cron trigger must enqueue an immediate reconcile")
+	}
+}
+
+func TestSchedulerCronUpgradeTriggerHonorsIanaTimeZone(t *testing.T) {
+	// 23:59:30 UTC is 08:59:30 in Asia/Seoul on the following local day.
+	now := time.Date(2026, time.July, 13, 23, 59, 30, 0, time.UTC)
+	cr := v1alpha1.PgBouncerAurora{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sample"},
+		Spec: v1alpha1.PgBouncerAuroraSpec{Agent: v1alpha1.AgentSpec{
+			UpgradePolicy: v1alpha1.AgentUpgradeSmart,
+			UpgradeWindow: "CRON_TZ=Asia/Seoul 0 9 * * *",
+		}},
+	}
+	s := &Scheduler{ManagerSelf: readyManagerSelf()}
+	key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
+	s.initializeUpgradeLifecycle(context.Background(), nil, now)
+	s.enqueueCronUpgradeTriggers(context.Background(), []v1alpha1.PgBouncerAurora{cr}, now)
+	s.enqueueCronUpgradeTriggers(context.Background(), []v1alpha1.PgBouncerAurora{cr}, now.Add(30*time.Second))
+	if got := s.TakeUpgradeTrigger(key); got.Kind != observe.UpgradeTriggerCron {
+		t.Fatalf("IANA-zone cron trigger = %q, want Cron", got.Kind)
+	}
+}
+
+func TestSchedulerOrdinaryDueEnqueueNeverCreatesUpgradeTrigger(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	cr := v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sample"}}
+	s := &Scheduler{DiscoveryInterval: time.Second}
+	s.enqueueDue([]v1alpha1.PgBouncerAurora{cr}, now)
+	key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
+	if got := s.TakeUpgradeTrigger(key); got.Kind != observe.UpgradeTriggerNone {
+		t.Fatalf("ordinary due enqueue created upgrade trigger: %q", got.Kind)
 	}
 }
 

@@ -136,6 +136,423 @@ func TestDecideEvidenceReadersExcludeWriterAndKeepUnreachable(t *testing.T) {
 	}
 }
 
+func upgradeDesired(role string, hosts ...string) contract.Desired {
+	return contract.Desired{
+		ContractVersion:   contract.Version,
+		DesiredGeneration: 7,
+		Role:              role,
+		BackendHosts:      append([]string(nil), hosts...),
+		BackendPort:       5432,
+		ApplyMode:         contract.ApplyModeReload,
+	}
+}
+
+func upgradeReadyRole(image string, desired contract.Desired) observe.RoleWorkload {
+	ack := contract.NewAck()
+	ack.AppliedContractVersion = desired.ContractVersion
+	ack.AppliedGeneration = desired.DesiredGeneration
+	ack.CurrentBackendHosts = append([]string(nil), desired.BackendHosts...)
+	ack.State = contract.AckStateReady
+	return observe.RoleWorkload{
+		DeploymentExists:     true,
+		DesiredReplicas:      1,
+		ReadyReplicas:        1,
+		UpdatedReplicas:      1,
+		AvailableReplicas:    1,
+		DeploymentGeneration: 1,
+		ObservedGeneration:   1,
+		AgentInitImage:       image,
+		AgentSidecarImage:    image,
+		Pods: []observe.PodFact{{
+			Name:   "pod",
+			Ready:  true,
+			HasAck: true,
+			Ack:    ack,
+		}},
+	}
+}
+
+func readyManagerSelf() observe.ManagerSelfObservation {
+	return observe.ManagerSelfObservation{
+		Observed:       true,
+		Ready:          true,
+		LatestRevision: true,
+		Image:          "agent:operator",
+	}
+}
+
+func upgradeSnapshot(policy v1alpha1.AgentUpgradePolicy, trigger observe.UpgradeTriggerKind) observe.Snapshot {
+	writer := upgradeDesired(contract.RoleWriter, "db-1.example")
+	reader := upgradeDesired(contract.RoleReader, "db-0.example")
+	return observe.Snapshot{
+		Now: time.Unix(1752300000, 0),
+		Resource: &v1alpha1.PgBouncerAurora{
+			Spec: v1alpha1.PgBouncerAuroraSpec{
+				Agent: v1alpha1.AgentSpec{Image: "agent:new", UpgradePolicy: policy},
+			},
+		},
+		UpgradeTrigger: observe.UpgradeTrigger{Kind: trigger},
+		Manager:        readyManagerSelf(),
+		Published: observe.PublishedObservation{
+			Writer: observe.RolePublished{Exists: true, Desired: writer},
+			Reader: observe.RolePublished{Exists: true, Desired: reader},
+		},
+		Workloads: observe.WorkloadObservation{
+			Writer: upgradeReadyRole("agent:old", writer),
+			Reader: upgradeReadyRole("agent:old", reader),
+		},
+	}
+}
+
+func TestAgentUpgradeNeverStartsFromOrdinaryReconcile(t *testing.T) {
+	s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, observe.UpgradeTriggerNone)
+	got := DecideAgentUpgrade(s, DecideAgentContract(s))
+
+	if got.Started || got.Current != "" || got.Phase != v1alpha1.AgentUpgradePhaseNone {
+		t.Fatalf("ordinary reconcile started an upgrade: %#v", got)
+	}
+	if got.Workloads.Reader.AgentSidecarImage != "agent:old" || got.Workloads.Writer.AgentSidecarImage != "agent:old" {
+		t.Fatalf("ordinary reconcile changed agent images: %#v", got.Workloads)
+	}
+}
+
+func TestAgentUpgradeStartsOnlyFromStartupOrCron(t *testing.T) {
+	for _, trigger := range []observe.UpgradeTriggerKind{observe.UpgradeTriggerStartup, observe.UpgradeTriggerCron} {
+		t.Run(string(trigger), func(t *testing.T) {
+			s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, trigger)
+			got := DecideAgentUpgrade(s, DecideAgentContract(s))
+			if !got.Started || got.Current != contract.RoleReader || got.Phase != v1alpha1.AgentUpgradePhaseUpgrading {
+				t.Fatalf("trigger %q must start the reader stage: %#v", trigger, got)
+			}
+			if got.Workloads.Reader.AgentInitImage != "agent:new" || got.Workloads.Writer.AgentInitImage != "agent:old" {
+				t.Fatalf("Smart must change only reader first: %#v", got.Workloads)
+			}
+		})
+	}
+}
+
+func TestAgentUpgradeStartupCheckDoesNotStartCampaign(t *testing.T) {
+	s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, observe.UpgradeTriggerStartupCheck)
+	got := DecideAgentUpgrade(s, DecideAgentContract(s))
+
+	if got.Started || got.Current != "" || got.Phase != v1alpha1.AgentUpgradePhaseNone {
+		t.Fatalf("startup check started an upgrade: %#v", got)
+	}
+	if got.Workloads.Reader.AgentSidecarImage != "agent:old" || got.Workloads.Writer.AgentSidecarImage != "agent:old" {
+		t.Fatalf("startup check changed agent images: %#v", got.Workloads)
+	}
+}
+
+func TestAgentUpgradeUsesActualManagerImageWhenSpecImageIsEmpty(t *testing.T) {
+	s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, observe.UpgradeTriggerStartup)
+	s.Resource.Spec.Agent.Image = ""
+	s.Manager.Image = "agent:manager-current"
+
+	got := DecideAgentUpgrade(s, DecideAgentContract(s))
+	if !got.Started || got.TargetImage != "agent:manager-current" || got.Current != contract.RoleReader {
+		t.Fatalf("implicit target must be the ready manager Pod image: %#v", got)
+	}
+	if got.Workloads.Reader.AgentInitImage != "agent:manager-current" ||
+		got.Workloads.Writer.AgentInitImage != "agent:old" {
+		t.Fatalf("Smart must start only the reader with the manager image: %#v", got.Workloads)
+	}
+}
+
+func TestAgentUpgradeRequiresReadyLatestManagerForNewCampaign(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*observe.ManagerSelfObservation)
+	}{
+		{"not-ready", func(manager *observe.ManagerSelfObservation) { manager.Ready = false }},
+		{"old-revision", func(manager *observe.ManagerSelfObservation) { manager.LatestRevision = false }},
+		{"observation-error", func(manager *observe.ManagerSelfObservation) { manager.Err = "read manager pod" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := upgradeSnapshot(v1alpha1.AgentUpgradeRollout, observe.UpgradeTriggerStartup)
+			tc.mutate(&s.Manager)
+
+			got := DecideAgentUpgrade(s, DecideAgentContract(s))
+			if got.Started || got.BlockedReason == "" {
+				t.Fatalf("unsafe manager must reject a new campaign: %#v", got)
+			}
+			if got.Workloads.Reader.AgentInitImage != "agent:old" || got.Workloads.Writer.AgentInitImage != "agent:old" {
+				t.Fatalf("unsafe manager must not change existing images: %#v", got.Workloads)
+			}
+		})
+	}
+}
+
+func TestAgentUpgradeSmartContinuesAfterReaderConverges(t *testing.T) {
+	s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, observe.UpgradeTriggerNone)
+	s.Resource.Status.AgentUpgrade = v1alpha1.AgentUpgradeStatus{
+		Policy:      v1alpha1.AgentUpgradeSmart,
+		Phase:       v1alpha1.AgentUpgradePhaseUpgrading,
+		TargetImage: "agent:new",
+		Current:     contract.RoleReader,
+	}
+	s.Workloads.Reader.AgentInitImage = "agent:new"
+	s.Workloads.Reader.AgentSidecarImage = "agent:new"
+
+	got := DecideAgentUpgrade(s, DecideAgentContract(s))
+	if got.Started || got.Current != contract.RoleWriter || got.Phase != v1alpha1.AgentUpgradePhaseUpgrading {
+		t.Fatalf("reader convergence must continue at writer without a new trigger: %#v", got)
+	}
+	if got.Workloads.Reader.AgentSidecarImage != "agent:new" || got.Workloads.Writer.AgentSidecarImage != "agent:new" {
+		t.Fatalf("writer continuation selected the wrong images: %#v", got.Workloads)
+	}
+}
+
+func TestAgentUpgradeKeepsAuthorizedTargetWhenSpecChangesMidCampaign(t *testing.T) {
+	s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, observe.UpgradeTriggerNone)
+	s.Resource.Status.AgentUpgrade = v1alpha1.AgentUpgradeStatus{
+		Policy:      v1alpha1.AgentUpgradeSmart,
+		Phase:       v1alpha1.AgentUpgradePhaseUpgrading,
+		TargetImage: "agent:new",
+		Current:     contract.RoleReader,
+	}
+	s.Resource.Spec.Agent.Image = "agent:later"
+
+	got := DecideAgentUpgrade(s, DecideAgentContract(s))
+	if got.TargetImage != "agent:new" || got.Workloads.Reader.AgentSidecarImage != "agent:new" {
+		t.Fatalf("active campaign must keep its durable target: %#v", got)
+	}
+}
+
+func TestAgentUpgradeSmartWaitsForCurrentRolePendingAck(t *testing.T) {
+	s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, observe.UpgradeTriggerNone)
+	s.Resource.Status.AgentUpgrade = v1alpha1.AgentUpgradeStatus{
+		Policy:      v1alpha1.AgentUpgradeSmart,
+		Phase:       v1alpha1.AgentUpgradePhaseUpgrading,
+		TargetImage: "agent:new",
+		Current:     contract.RoleReader,
+	}
+	s.Workloads.Reader.AgentInitImage = "agent:new"
+	s.Workloads.Reader.AgentSidecarImage = "agent:new"
+	s.Workloads.Reader.Pods[0].Ready = false
+	s.Workloads.Reader.Pods[0].HasAck = false
+
+	compatibility := DecideAgentContract(s)
+	got := DecideAgentUpgrade(s, compatibility)
+	if got.Phase != v1alpha1.AgentUpgradePhaseWaitingForConvergence || got.Current != contract.RoleReader {
+		t.Fatalf("reader pending ack must hold the current Smart role: %#v", got)
+	}
+	if got.Workloads.Writer.AgentSidecarImage != "agent:old" {
+		t.Fatalf("writer must not start before reader convergence: %#v", got.Workloads)
+	}
+}
+
+func TestAgentUpgradeCronRestartsMalformedBlockedCampaign(t *testing.T) {
+	s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, observe.UpgradeTriggerNone)
+	s.Resource.Status.AgentUpgrade = v1alpha1.AgentUpgradeStatus{
+		Policy:      v1alpha1.AgentUpgradeSmart,
+		TargetImage: "agent:old-target",
+		Phase:       v1alpha1.AgentUpgradePhaseBlocked,
+	}
+	blocked := DecideAgentUpgrade(s, DecideAgentContract(s))
+	if blocked.Started || blocked.TargetImage != "agent:old-target" || blocked.Phase != v1alpha1.AgentUpgradePhaseBlocked {
+		t.Fatalf("ordinary reconcile must preserve malformed blocked campaign: %#v", blocked)
+	}
+
+	s.UpgradeTrigger = observe.UpgradeTrigger{Kind: observe.UpgradeTriggerCron}
+	restarted := DecideAgentUpgrade(s, DecideAgentContract(s))
+	if !restarted.Started || restarted.TargetImage != "agent:new" ||
+		restarted.Current != contract.RoleReader || restarted.Phase != v1alpha1.AgentUpgradePhaseUpgrading {
+		t.Fatalf("cron must restart malformed blocked campaign: %#v", restarted)
+	}
+}
+
+func TestAgentUpgradePolicyMatrix(t *testing.T) {
+	t.Run("none preserves existing and creates missing with target", func(t *testing.T) {
+		s := upgradeSnapshot(v1alpha1.AgentUpgradeNone, observe.UpgradeTriggerStartup)
+		s.Workloads.Reader = observe.RoleWorkload{}
+		got := DecideAgentUpgrade(s, DecideAgentContract(s))
+		if got.Workloads.Writer.AgentSidecarImage != "agent:old" || got.Workloads.Reader.AgentSidecarImage != "agent:new" {
+			t.Fatalf("None image plan = %#v", got.Workloads)
+		}
+	})
+
+	t.Run("rollout changes both only when authorized", func(t *testing.T) {
+		s := upgradeSnapshot(v1alpha1.AgentUpgradeRollout, observe.UpgradeTriggerCron)
+		got := DecideAgentUpgrade(s, DecideAgentContract(s))
+		if !got.Started || got.Phase != v1alpha1.AgentUpgradePhaseRollout ||
+			got.Workloads.Reader.AgentSidecarImage != "agent:new" || got.Workloads.Writer.AgentSidecarImage != "agent:new" {
+			t.Fatalf("Rollout plan = %#v", got)
+		}
+	})
+}
+
+func TestAgentContractSafetyScopesPendingAckAndFreezesServingUnknown(t *testing.T) {
+	s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, observe.UpgradeTriggerNone)
+	s.Workloads.Reader.Pods[0].Ready = false
+	s.Workloads.Reader.Pods[0].HasAck = false
+	pending := DecideAgentContract(s)
+	if pending.Freeze || pending.Phase != AgentContractPendingAck || !pending.Pending[contract.RoleReader] {
+		t.Fatalf("new unready pod must be a scoped pending ack: %#v", pending)
+	}
+
+	s.Workloads.Reader.Pods[0].Ready = true
+	servingUnknown := DecideAgentContract(s)
+	if !servingUnknown.Freeze || servingUnknown.Phase != AgentContractServingUnknown {
+		t.Fatalf("serving pod without ack must freeze: %#v", servingUnknown)
+	}
+}
+
+func TestAuthorizedAgentUpgradeRepairsFrozenContractWithoutOpeningNormalMutation(t *testing.T) {
+	s := upgradeSnapshot(v1alpha1.AgentUpgradeRollout, observe.UpgradeTriggerStartup)
+	s.Workloads.Writer.Pods[0].Ack.SupportedContractVersion = contract.Version + 1
+	s.Workloads.Writer.Pods[0].Ack.MinSupportedContract = contract.Version + 1
+	s.Workloads.Writer.Pods[0].Ack.MaxSupportedContract = contract.Version + 1
+	s.Workloads.Writer.Pods[0].Ack.AppliedContractVersion = contract.Version + 1
+
+	got := Decide(s)
+	if !got.Contract.Freeze || got.Contract.Phase != AgentContractNoCommon {
+		t.Fatalf("acked incompatible serving pod must freeze normal mutation: %#v", got.Contract)
+	}
+	if got.Workloads.Manage || !got.Workloads.AgentOnly {
+		t.Fatalf("only the authorized agent image patch may proceed: %#v", got.Workloads)
+	}
+	if got.Writer.Publish || got.Reader.Publish || len(got.ReclaimPods) != 0 {
+		t.Fatalf("contract freeze must still block wire mutation: %#v", got)
+	}
+	if got.Workloads.Writer.AgentSidecarImage != "agent:new" || got.Workloads.Reader.AgentSidecarImage != "agent:new" {
+		t.Fatalf("authorized Rollout must select both target images: %#v", got.Workloads)
+	}
+}
+
+func TestSmartUpgradeAdvancesToTheOtherRoleDuringScopedContractRepair(t *testing.T) {
+	s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, observe.UpgradeTriggerNone)
+	s.Resource.Status.AgentUpgrade = v1alpha1.AgentUpgradeStatus{
+		Policy:      v1alpha1.AgentUpgradeSmart,
+		Phase:       v1alpha1.AgentUpgradePhaseUpgrading,
+		TargetImage: "agent:new",
+		Current:     contract.RoleReader,
+	}
+	s.Workloads.Reader.AgentInitImage = "agent:new"
+	s.Workloads.Reader.AgentSidecarImage = "agent:new"
+	// Only the writer still reports an incompatible contract. Reader is fully
+	// converged, so Smart must advance to repair writer instead of stalling on
+	// the global normal-mutation freeze.
+	s.Workloads.Writer.Pods[0].Ack.SupportedContractVersion = contract.Version + 1
+	s.Workloads.Writer.Pods[0].Ack.MinSupportedContract = contract.Version + 1
+	s.Workloads.Writer.Pods[0].Ack.MaxSupportedContract = contract.Version + 1
+	s.Workloads.Writer.Pods[0].Ack.AppliedContractVersion = contract.Version + 1
+
+	got := Decide(s)
+	if !got.Contract.Freeze || !got.Contract.Unsafe[contract.RoleWriter] || got.Contract.Unsafe[contract.RoleReader] {
+		t.Fatalf("writer-only mismatch classification = %#v", got.Contract)
+	}
+	if got.Upgrade.Current != contract.RoleWriter || got.Upgrade.Phase != v1alpha1.AgentUpgradePhaseUpgrading {
+		t.Fatalf("Smart must advance to writer repair: %#v", got.Upgrade)
+	}
+	if got.Workloads.Manage || !got.Workloads.AgentOnly || got.Workloads.Writer.AgentSidecarImage != "agent:new" {
+		t.Fatalf("only writer agent repair may execute during freeze: %#v", got.Workloads)
+	}
+}
+
+func TestAgentContractNegotiatesTheHighestCommonVersion(t *testing.T) {
+	s := upgradeSnapshot(v1alpha1.AgentUpgradeNone, observe.UpgradeTriggerNone)
+	for _, role := range []*observe.RoleWorkload{&s.Workloads.Writer, &s.Workloads.Reader} {
+		role.Pods[0].Ack.SupportedContractVersion = 1
+		role.Pods[0].Ack.MinSupportedContract = 1
+		role.Pods[0].Ack.MaxSupportedContract = 2
+		role.Pods[0].Ack.AppliedContractVersion = 1
+	}
+
+	got := DecideAgentContract(s)
+	if got.Freeze || got.Phase != AgentContractCompatible || got.ActiveVersion != contract.Version {
+		t.Fatalf("overlapping ranges must choose the newest common dialect: %#v", got)
+	}
+}
+
+func TestAgentContractFreezesWhenLiveRangesDoNotOverlap(t *testing.T) {
+	s := upgradeSnapshot(v1alpha1.AgentUpgradeNone, observe.UpgradeTriggerNone)
+	ack := &s.Workloads.Writer.Pods[0].Ack
+	ack.SupportedContractVersion = contract.Version + 1
+	ack.MinSupportedContract = contract.Version + 1
+	ack.MaxSupportedContract = contract.Version + 1
+	ack.AppliedContractVersion = contract.Version + 1
+
+	decision := Decide(s)
+	got := decision.Contract
+	if !got.Freeze || got.Phase != AgentContractNoCommon || !got.Unsafe[contract.RoleWriter] {
+		t.Fatalf("disjoint live contract ranges must freeze wire mutation: %#v", got)
+	}
+	if condition := statusCondition(t, decision.Status, v1alpha1.ConditionAgentContract); condition.Reason != "NoCommonContract" {
+		t.Fatalf("no-common contract condition = %+v", condition)
+	}
+}
+
+func TestAgentUpgradeEventsAreQuietOutsideMeaningfulChanges(t *testing.T) {
+	t.Run("None warns once for startup image drift", func(t *testing.T) {
+		s := upgradeSnapshot(v1alpha1.AgentUpgradeNone, observe.UpgradeTriggerStartup)
+		first := Decide(s)
+		if len(first.Events) != 1 || first.Events[0].Summary != "agent image drift observed" || first.Events[0].Err != nil {
+			t.Fatalf("None drift event = %#v", first.Events)
+		}
+
+		s.Resource.Status = first.Status
+		s.UpgradeTrigger = observe.UpgradeTrigger{}
+		s.Now = s.Now.Add(time.Second)
+		second := Decide(s)
+		if len(second.Events) != 0 {
+			t.Fatalf("ordinary None reconcile must not repeat drift warning: %#v", second.Events)
+		}
+	})
+
+	t.Run("None warns from a windowed startup check without rollout", func(t *testing.T) {
+		s := upgradeSnapshot(v1alpha1.AgentUpgradeNone, observe.UpgradeTriggerStartupCheck)
+		first := Decide(s)
+		if first.Upgrade.Started || first.Upgrade.TargetImage != "agent:new" {
+			t.Fatalf("startup check must not authorize None rollout: %#v", first.Upgrade)
+		}
+		if first.Workloads.Writer.AgentSidecarImage != "agent:old" || first.Workloads.Reader.AgentSidecarImage != "agent:old" {
+			t.Fatalf("startup check changed None deployment images: %#v", first.Workloads)
+		}
+		if len(first.Events) != 1 || first.Events[0].Summary != "agent image drift observed" || first.Events[0].Err != nil {
+			t.Fatalf("windowed None drift event = %#v", first.Events)
+		}
+	})
+
+	t.Run("contract error logs only on freeze entry", func(t *testing.T) {
+		s := upgradeSnapshot(v1alpha1.AgentUpgradeNone, observe.UpgradeTriggerNone)
+		ack := &s.Workloads.Writer.Pods[0].Ack
+		ack.SupportedContractVersion = contract.Version + 1
+		ack.MinSupportedContract = contract.Version + 1
+		ack.MaxSupportedContract = contract.Version + 1
+		ack.AppliedContractVersion = contract.Version + 1
+
+		first := Decide(s)
+		if len(first.Events) != 1 || first.Events[0].Summary != "agent contract incompatible" || first.Events[0].Err == nil {
+			t.Fatalf("contract freeze event = %#v", first.Events)
+		}
+
+		s.Resource.Status = first.Status
+		s.Now = s.Now.Add(time.Second)
+		second := Decide(s)
+		if len(second.Events) != 0 {
+			t.Fatalf("unchanged contract freeze must not repeat its error: %#v", second.Events)
+		}
+	})
+
+	t.Run("Smart continuation does not create another start event", func(t *testing.T) {
+		s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, observe.UpgradeTriggerStartup)
+		first := Decide(s)
+		if len(first.Events) != 1 || first.Events[0].Summary != "agent upgrade started" {
+			t.Fatalf("Smart start event = %#v", first.Events)
+		}
+
+		s.Resource.Status = first.Status
+		s.UpgradeTrigger = observe.UpgradeTrigger{}
+		s.Workloads.Reader.AgentInitImage = "agent:new"
+		s.Workloads.Reader.AgentSidecarImage = "agent:new"
+		s.Now = s.Now.Add(time.Second)
+		second := Decide(s)
+		if second.Upgrade.Current != contract.RoleWriter || len(second.Events) != 0 {
+			t.Fatalf("Smart continuation must be quiet while selecting writer: upgrade=%#v events=%#v", second.Upgrade, second.Events)
+		}
+	})
+}
+
 func readerSnapshot(mutate func(*observe.Snapshot)) observe.Snapshot {
 	s := snapshotWith(nil)
 	s.Resource = &v1alpha1.PgBouncerAurora{}
@@ -186,6 +603,85 @@ func TestReadersConfirmedReaderJoinsImmediately(t *testing.T) {
 	want := []string{"db-0.abc.example", "db-2.abc.example", "db-3.abc.example"}
 	if !reflect.DeepEqual(first.Target.Desired.BackendHosts, want) {
 		t.Fatalf("hosts = %v", first.Target.Desired.BackendHosts)
+	}
+}
+
+func TestReadersBootstrapExcludesGreenClone(t *testing.T) {
+	s := readerSnapshot(func(s *observe.Snapshot) {
+		s.Published.Reader = observe.RolePublished{}
+		s.Discovery.Readers = []string{"db-0", "db-2", "db-2-green-abc123"}
+		s.Discovery.Endpoints["db-2-green-abc123"] = "db-2-green-abc123.abc.example"
+		s.Monitor.Hosts["db-2-green-abc123"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	})
+
+	verdict := decideReadersOn(s)
+	if !reflect.DeepEqual(verdict.Target.Desired.BackendHosts, []string{"db-0.abc.example", "db-2.abc.example"}) {
+		t.Fatalf("bootstrap must exclude a transient green clone: %#v", verdict.Target.Desired.BackendHosts)
+	}
+}
+
+func TestReadersAdmissionPrefersHealthyReaderWithoutFreshRDS(t *testing.T) {
+	s := readerSnapshot(func(s *observe.Snapshot) {
+		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
+		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+		s.RDS = observe.RDSObservation{
+			Outcome:         observe.RDSOutcomeSkipped,
+			ReaderAdmission: true,
+		}
+	})
+
+	verdict := decideReadersOn(s)
+	if !reflect.DeepEqual(verdict.Added, []string{"db-3"}) {
+		t.Fatalf("Prefer must admit the healthy reader without fresh RDS metadata: %+v", verdict)
+	}
+	events := readerAdmissionEvents(s, verdict)
+	if len(events) != 1 || events[0].Summary != "reader admitted with RDS metadata unavailable" {
+		t.Fatalf("Prefer admission event = %#v", events)
+	}
+}
+
+func TestReadersAdmissionRejectsFreshDeletingReader(t *testing.T) {
+	s := readerSnapshot(func(s *observe.Snapshot) {
+		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
+		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+		s.RDS = observe.RDSObservation{
+			Outcome:         observe.RDSOutcomeSuccess,
+			ReaderAdmission: true,
+			Writer:          "db-1",
+			Instances: map[string]observe.RDSInstance{
+				"db-3": {Status: "deleting"},
+			},
+		}
+	})
+
+	verdict := decideReadersOn(s)
+	if len(verdict.Added) != 0 {
+		t.Fatalf("fresh deleting metadata must reject the candidate: %+v", verdict)
+	}
+	if events := readerAdmissionEvents(s, verdict); len(events) != 0 {
+		t.Fatalf("a reader that was not admitted must not emit an admission event: %#v", events)
+	}
+}
+
+func TestDecideSuppressesReaderAdmissionEventWhenPublishIsHeld(t *testing.T) {
+	s := readerSnapshot(func(s *observe.Snapshot) {
+		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
+		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+		s.RDS = observe.RDSObservation{
+			Outcome:         observe.RDSOutcomeSkipped,
+			ReaderAdmission: true,
+		}
+		s.Workloads.Err = "list deployments"
+	})
+
+	decision := Decide(s)
+	if decision.Reader.Publish {
+		t.Fatalf("incomplete Kubernetes facts must hold reader publication: %#v", decision.Reader)
+	}
+	for _, event := range decision.Events {
+		if event.Summary == "reader admitted with RDS metadata unavailable" {
+			t.Fatalf("held reader publication must not emit an admission event: %#v", decision.Events)
+		}
 	}
 }
 
@@ -364,32 +860,23 @@ func TestReadersRDSDeletingRemovesDuringConflictWhenAnotherReaderRemains(t *test
 	}
 }
 
-func TestReadersChangedDBIChangesOnlyNormalReaderDesiredMetadata(t *testing.T) {
+func TestReadersSameNameDBIChangeDoesNotChangeDesired(t *testing.T) {
 	s := readerSnapshot(func(s *observe.Snapshot) {
-		s.Published.Reader.Desired.BackendIdentities = map[string]string{"db-0": "db-0", "db-2": "db-OLD"}
 		s.RDS = observe.RDSObservation{
 			Outcome:   observe.RDSOutcomeSuccess,
 			FromCache: true,
 			Writer:    "db-1",
 			Instances: map[string]observe.RDSInstance{
 				"db-0": {DBI: "db-0"},
-				"db-2": {DBI: "db-NEW"},
+				"db-2": {DBI: "db-OLD"},
 			},
 		}
 	})
-	changed := decideReadersOn(s)
-	if changed.Target.Desired.ApplyMode != contract.ApplyModeReload ||
-		!reflect.DeepEqual(changed.Target.Desired.BackendHosts, []string{"db-0.abc.example", "db-2.abc.example"}) ||
-		changed.Target.Desired.BackendIdentities["db-2"] != "db-NEW" {
-		t.Fatalf("same-name DBI replacement must produce a reload diff: %+v", changed.Target.Desired)
-	}
-
-	// Once the replacement metadata is on the published payload, fresh
-	// cached RDS facts produce an identical desired state: no repeat reload.
-	s.Published.Reader.Desired = changed.Target.Desired
-	again := decideReadersOn(s)
-	if !reflect.DeepEqual(again.Target.Desired, changed.Target.Desired) {
-		t.Fatalf("unchanged DBI must keep the desired payload stable: %+v", again.Target.Desired)
+	before := decideReadersOn(s)
+	s.RDS.Instances["db-2"] = observe.RDSInstance{DBI: "db-NEW"}
+	after := decideReadersOn(s)
+	if !reflect.DeepEqual(after.Target.Desired, before.Target.Desired) {
+		t.Fatalf("same-name DBI change must not alter the reader desired payload: before=%+v after=%+v", before.Target.Desired, after.Target.Desired)
 	}
 }
 
@@ -630,6 +1117,29 @@ func TestWriterSteadyRepublishesReload(t *testing.T) {
 	verdict := decideWriterOn(s)
 	if !verdict.Target.Publish || verdict.Target.Desired.ApplyMode != contract.ApplyModeReload {
 		t.Fatalf("steady writer republishes a plain reload (deduped by apply): %+v", verdict.Target)
+	}
+}
+
+func TestWriterChangeKeepsUnackedOneShotPayload(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Published.Writer.Desired.ApplyMode = contract.ApplyModeSwitch
+		s.Published.Writer.Desired.DesiredGeneration = 7
+		s.Workloads.Writer.Pods = []observe.PodFact{{Name: "writer-0", Ready: true}}
+		// A second writer signal arrives before the prior one-shot is acked.
+		s.Discovery.Writer = "db-2"
+		s.Discovery.Readers = []string{"db-0"}
+		s.RDS.Writer = "db-2"
+		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false}
+	})
+
+	got := decideWriterOn(s)
+	if !got.Target.Publish || got.Target.Desired.ApplyMode != contract.ApplyModeSwitch ||
+		len(got.Target.Desired.BackendHosts) != 1 || got.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
+		t.Fatalf("unacked writer one-shot must stay on the wire: %+v", got)
+	}
+	if got.Phase != FailoverSwitching {
+		t.Fatalf("unacked writer one-shot phase = %q, want Switching", got.Phase)
 	}
 }
 

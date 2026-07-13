@@ -1,8 +1,8 @@
 // Synchronous, bounded RDS API observation: TryAcquire -> call -> outcome
 // (Success/Busy/Skipped/Timeout/Failed). Never waits on a lock, never
-// holds a reconcile past its timeout, and never passes a stale result off
-// as a fresh observation — there is no cache: a pass either observed the
-// control plane just now or carries the plain fact that it did not.
+// holds a reconcile past its timeout, and never passes stale cache data off
+// as a fresh observation. Durable-cache composition lives in observe.go;
+// this file reports only the live call or its denial/failure fact.
 //
 // The plan's periodic loop is realized here without a second data path:
 // every reconcile pass asks for a ticket, and the minimum interval turns
@@ -39,9 +39,9 @@ const (
 	// window) always include it.
 	DefaultRDSBlueGreenInterval = 15 * time.Minute
 	// DefaultRDSUrgentInterval is the per-cluster floor while a scenario
-	// needs fresh control-plane answers NOW (an open blue/green or
-	// failover window) — the immediate path's minimum spacing, an
-	// operator flag.
+	// needs fresh control-plane answers NOW (an open blue/green or failover
+	// window, or healthy reader admission without Fresh metadata) — the
+	// immediate path's minimum spacing, an operator flag.
 	DefaultRDSUrgentInterval = 5 * time.Second
 	// DefaultRDSTimeout bounds one whole observation (all describe calls
 	// share the deadline) so a slow control plane cannot hold a reconcile.
@@ -145,7 +145,6 @@ func (d *RDSDiscovery) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 	if cr == nil || !cr.Spec.RDS.Enabled {
 		return RDSObservation{}
 	}
-	cluster := cr.Spec.Discovery.ClusterName
 	// The periodic path: the steady refresh interval floors every ask.
 	// The immediate path: while a window record (blue/green or failover —
 	// a durable coordinate fact in status, never a phase) says a switch is
@@ -162,10 +161,6 @@ func (d *RDSDiscovery) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 			floor = DefaultRDSUrgentInterval
 		}
 	}
-	timeout := cr.Spec.RDS.Timeout.Duration
-	if timeout <= 0 {
-		timeout = DefaultRDSTimeout
-	}
 	// The Blue/Green lookup rides its own longer cadence (plan §5.1): a
 	// steady refresh includes it only when the durable bluegreenRefreshedAt
 	// window has elapsed; an urgent pass (open window) always includes it.
@@ -176,10 +171,36 @@ func (d *RDSDiscovery) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 	includeBG := urgent ||
 		cr.Status.RDS.BluegreenRefreshedAt == nil ||
 		d.Now().Sub(cr.Status.RDS.BluegreenRefreshedAt.Time) >= bgInterval
+	return d.observe(ctx, cr, floor, includeBG, false)
+}
+
+// ObserveReaderAdmission makes the bounded metadata attempt for a healthy new
+// reader candidate. Reader admission is the only non-window path allowed to
+// request an urgent RDS read. Ticket denial is a fact, never a retry loop or
+// topology freeze.
+func (d *RDSDiscovery) ObserveReaderAdmission(ctx context.Context, cr *v1alpha1.PgBouncerAurora) RDSObservation {
+	if cr == nil || !cr.Spec.RDS.Enabled {
+		return RDSObservation{}
+	}
+	floor := d.UrgentInterval
+	if floor <= 0 {
+		floor = DefaultRDSUrgentInterval
+	}
+	// Admission needs instance metadata only. The normal window path remains
+	// the sole source that pays for a Blue/Green deployment describe.
+	return d.observe(ctx, cr, floor, false, true)
+}
+
+func (d *RDSDiscovery) observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora, floor time.Duration, includeBG, readerAdmission bool) RDSObservation {
+	cluster := cr.Spec.Discovery.ClusterName
+	timeout := cr.Spec.RDS.Timeout.Duration
+	if timeout <= 0 {
+		timeout = DefaultRDSTimeout
+	}
 
 	release, denied := d.Tickets.TryAcquire(cluster, floor)
 	if denied != "" {
-		return RDSObservation{Outcome: denied}
+		return RDSObservation{Outcome: denied, ReaderAdmission: readerAdmission}
 	}
 	defer release()
 
@@ -190,6 +211,7 @@ func (d *RDSDiscovery) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 	observation := d.describe(ctx, cluster, cr.Spec.RDS.Region, includeBG)
 	observation.ObservedAt = start
 	observation.Duration = d.Now().Sub(start)
+	observation.ReaderAdmission = readerAdmission
 	return observation
 }
 
@@ -368,8 +390,9 @@ func rdsWriterOf(members []rdstypes.DBClusterMember) string {
 }
 
 // rdsInstancesOf maps the instance list to facts, keyed by instance name.
-// DbiResourceId is the immutable physical identity the blue/green and
-// reader-reappearance scenarios compare with (never the host string).
+// DbiResourceId is the immutable physical identity retained for status and
+// Blue/Green mapping. Reader admission does not turn a DBI-only change into
+// a ConfigMap generation when its hostname is unchanged.
 func rdsInstancesOf(instances []rdstypes.DBInstance) map[string]RDSInstance {
 	out := map[string]RDSInstance{}
 	for _, instance := range instances {

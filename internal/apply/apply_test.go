@@ -68,6 +68,14 @@ func sampleCR() *v1alpha1.PgBouncerAurora {
 	}
 }
 
+func targetWorkloadPlan(cr *v1alpha1.PgBouncerAurora) control.WorkloadPlan {
+	intent := control.RoleWorkloadIntent{
+		AgentInitImage:    cr.Spec.Agent.Image,
+		AgentSidecarImage: cr.Spec.Agent.Image,
+	}
+	return control.WorkloadPlan{Manage: true, Writer: intent, Reader: intent}
+}
+
 func readerDesired() contract.Desired {
 	return contract.Desired{
 		Role:         contract.RoleReader,
@@ -138,28 +146,22 @@ func TestPublishDesiredBumpsOnlyOnRealChange(t *testing.T) {
 	}
 }
 
-func TestPublishDesiredBumpsOnBackendIdentityChange(t *testing.T) {
+func TestPublishDesiredKeepsLegacyIdentityPayloadWhenHostsMatch(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
-	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
-
-	old := readerDesired()
-	old.BackendIdentities = map[string]string{"db-0": "db-OLD", "db-2": "db-2"}
-	first, err := PublishDesired(ctx, c, cr, old, testNow)
-	if err != nil || !first.Published || first.Generation != 1 {
-		t.Fatalf("first identity publish = %+v, %v", first, err)
+	legacy := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   cr.Namespace,
+			Name:        RoleName(cr, contract.RoleReader),
+			Annotations: map[string]string{GenerationAnnotation: "1"},
+		},
+		Data: map[string]string{contract.DesiredKey: `{"contractVersion":1,"desiredGeneration":1,"role":"reader","backendHosts":["db-0.example","db-2.example"],"backendIdentities":{"db-2":"db-OLD"},"backendPort":5432,"applyMode":"reload"}`},
 	}
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr, legacy).Build()
 
-	replaced := old
-	replaced.BackendIdentities = map[string]string{"db-0": "db-NEW", "db-2": "db-2"}
-	second, err := PublishDesired(ctx, c, cr, replaced, testNow.Add(time.Second))
-	if err != nil || !second.Published || second.Generation != 2 {
-		t.Fatalf("identity-only replacement must republish once: %+v, %v", second, err)
-	}
-
-	again, err := PublishDesired(ctx, c, cr, replaced, testNow.Add(2*time.Second))
-	if err != nil || again.Published || again.Generation != 2 {
-		t.Fatalf("unchanged identity must not republish: %+v, %v", again, err)
+	report, err := PublishDesired(ctx, c, cr, readerDesired(), testNow)
+	if err != nil || report.Published || report.Generation != 1 {
+		t.Fatalf("legacy identity metadata alone must not republish: %+v, %v", report, err)
 	}
 }
 
@@ -168,7 +170,7 @@ func TestEnsureWorkloadsCreatesFixedShape(t *testing.T) {
 	cr := sampleCR()
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
 
-	if err := EnsureWorkloads(ctx, c, cr); err != nil {
+	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
 		t.Fatalf("ensure: %v", err)
 	}
 
@@ -212,7 +214,7 @@ func TestRenderedSidecarWiring(t *testing.T) {
 	cr.Spec.Secrets.Manager = "sample-manager"
 	cr.Spec.Secrets.User = "sample-userlist"
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
-	if err := EnsureWorkloads(ctx, c, cr); err != nil {
+	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
 		t.Fatalf("ensure: %v", err)
 	}
 	dep := &appsv1.Deployment{}
@@ -301,14 +303,14 @@ func TestEnsureWorkloadsIsIdempotent(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
-	if err := EnsureWorkloads(ctx, c, cr); err != nil {
+	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
 		t.Fatalf("first ensure: %v", err)
 	}
 	before := &appsv1.Deployment{}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "sample-writer"}, before); err != nil {
 		t.Fatalf("read: %v", err)
 	}
-	if err := EnsureWorkloads(ctx, c, cr); err != nil {
+	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
 		t.Fatalf("second ensure: %v", err)
 	}
 	after := &appsv1.Deployment{}
@@ -317,6 +319,50 @@ func TestEnsureWorkloadsIsIdempotent(t *testing.T) {
 	}
 	if before.ResourceVersion != after.ResourceVersion {
 		t.Fatalf("an unchanged spec must not update the deployment")
+	}
+}
+
+func TestEnsureAgentImagesOnlyPatchesAgentContainers(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
+		t.Fatalf("create workloads: %v", err)
+	}
+
+	reader := &appsv1.Deployment{}
+	key := types.NamespacedName{Namespace: "default", Name: "sample-reader"}
+	if err := c.Get(ctx, key, reader); err != nil {
+		t.Fatalf("read reader: %v", err)
+	}
+	for i := range reader.Spec.Template.Spec.Containers {
+		if reader.Spec.Template.Spec.Containers[i].Name == "pgbouncer" {
+			reader.Spec.Template.Spec.Containers[i].Image = "pgbouncer:unrelated-drift"
+		}
+	}
+	if err := c.Update(ctx, reader); err != nil {
+		t.Fatalf("seed unrelated drift: %v", err)
+	}
+
+	upgrade := targetWorkloadPlan(cr)
+	upgrade.Writer = control.RoleWorkloadIntent{AgentInitImage: "agent:new", AgentSidecarImage: "agent:new"}
+	upgrade.Reader = control.RoleWorkloadIntent{AgentInitImage: "agent:new", AgentSidecarImage: "agent:new"}
+	if err := EnsureAgentImages(ctx, c, cr, upgrade); err != nil {
+		t.Fatalf("agent-only update: %v", err)
+	}
+	if err := c.Get(ctx, key, reader); err != nil {
+		t.Fatalf("read updated reader: %v", err)
+	}
+
+	images := map[string]string{}
+	for _, container := range append(reader.Spec.Template.Spec.InitContainers, reader.Spec.Template.Spec.Containers...) {
+		images[container.Name] = container.Image
+	}
+	if images["agent-init"] != "agent:new" || images["agent"] != "agent:new" {
+		t.Fatalf("agent images = %#v", images)
+	}
+	if images["pgbouncer"] != "pgbouncer:unrelated-drift" {
+		t.Fatalf("agent-only path rewrote unrelated container: %#v", images)
 	}
 }
 
@@ -434,6 +480,17 @@ func TestPublishBackfillsGenerationAnnotation(t *testing.T) {
 	}
 	if report.Generation != 6 {
 		t.Fatalf("corrupt recovery must advance past the backfilled annotation (5 -> 6), got %d", report.Generation)
+	}
+}
+
+func TestSamePayloadTreatsContractVersionAsWireMeaning(t *testing.T) {
+	previous := readerDesired()
+	previous.ContractVersion = 1
+	next := previous
+	next.ContractVersion = 2
+
+	if samePayload(previous, next) {
+		t.Fatal("a contract dialect change must publish a new generation")
 	}
 }
 

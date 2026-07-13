@@ -150,6 +150,17 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 		return verdict
 	}
 
+	// A prior writer switch is still a one-shot command until every serving
+	// writer agent acknowledges it. Do not replace it with a second switch
+	// payload here: ConfigMap watch coalescing could otherwise skip the first
+	// PAUSE/KILL sequence entirely. This mirrors the reader High-6b guard in
+	// the blue/green path.
+	if oneShotPending(s.Published.Writer, s.Workloads.Writer) {
+		verdict.Target = keepPublished(s.Published.Writer)
+		verdict.Phase = FailoverSwitching
+		return verdict
+	}
+
 	// A physical writer SWITCH is disruptive, so the new writer must be
 	// corroborated by a primary source: SQL discovery reporting it, or the
 	// monitor confirming it reachable and WRITABLE. RDS alone is auxiliary

@@ -18,6 +18,7 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
@@ -84,7 +85,7 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 			return verdict
 		}
 		next, removed := withoutDeletedReaders(current, deleting)
-		target := normalReaderTargetFromHosts(s, sortedHosts(next), writer)
+		target := readerTargetFromHosts(s, sortedHosts(next), writer)
 		if !target.Publish {
 			verdict.Streaks = prior
 			return verdict
@@ -112,14 +113,11 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 		// the writer until they are confirmed.
 		confirmed := make([]string, 0, len(evidence.Readers))
 		for _, name := range evidence.Readers {
-			if rdsInstanceDeleting(s, name) {
-				continue
-			}
-			if readerConfirmed(s, name) {
+			if readerAdmissionAllowed(s, name, failover) {
 				confirmed = append(confirmed, name)
 			}
 		}
-		verdict.Target = normalReaderTargetFromHosts(s, evidenceHosts(s, confirmed), writer)
+		verdict.Target = readerTargetFromHosts(s, evidenceHosts(s, confirmed), writer)
 		verdict.Phase = ReaderSetPublishing
 		return verdict
 	}
@@ -148,25 +146,7 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 		if _, listed := current[name]; listed {
 			continue
 		}
-		if rdsInstanceDeleting(s, name) {
-			continue
-		}
-		// Transient blue/green clone names (`*-green-xxxxxx`) appear in
-		// discovery for a moment mid-switchover. They are never reader
-		// candidates — the blue/green scenario jumps to green coordinates
-		// deliberately; letting one ride in as an add would route reads at
-		// it before the switch (plan 7.3/7.6). Regex-based, so it holds
-		// even when the RDS pair view is unavailable.
-		if greenClonePattern.MatchString(name) {
-			continue
-		}
-		// The open failover window owns its old writer's return (it joins
-		// the moment it answers healthy, no threshold) — counting it here
-		// would race the window's own combined edit.
-		if failover.WindowOpen && name == failover.OldWriter {
-			continue
-		}
-		if !readerConfirmed(s, name) {
+		if !readerAdmissionAllowed(s, name, failover) {
 			continue
 		}
 		joining[name] = true
@@ -238,7 +218,7 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	sort.Strings(added)
 	sort.Strings(removed)
 
-	verdict.Target = normalReaderTargetFromHosts(s, hosts, writer)
+	verdict.Target = readerTargetFromHosts(s, hosts, writer)
 	// The advanced counter rides back on the verdict; Decide projects it
 	// into status where the next pass (or the next process) reads it as
 	// prior.
@@ -295,6 +275,62 @@ func rdsInstanceDeleting(s observe.Snapshot, name string) bool {
 	}
 	instance, ok := s.RDS.Instances[name]
 	return ok && rdsInstanceLeaving(instance.Status)
+}
+
+// readerAdmissionAllowed is the reader machine's one pure admission
+// predicate. Prefer is deliberate: unavailable RDS metadata never blocks a
+// healthy reader admission. A future zone/tag Require policy belongs here;
+// observe only obtains the metadata fact.
+func readerAdmissionAllowed(s observe.Snapshot, name string, failover WriterVerdict) bool {
+	if rdsInstanceDeleting(s, name) {
+		return false
+	}
+	// Transient blue/green clone names (`*-green-xxxxxx`) appear in discovery
+	// mid-switchover. Blue/green owns their deliberate coordinates.
+	if greenClonePattern.MatchString(name) {
+		return false
+	}
+	// The open failover window owns its old writer's return, so the general
+	// reader machine must not race the window's combined edit.
+	if failover.WindowOpen && name == failover.OldWriter {
+		return false
+	}
+	return readerConfirmed(s, name)
+}
+
+// readerAdmissionEvents records the result of the one bounded urgent metadata
+// observation only when that reader was actually selected for publication.
+// A request event would be duplicate noise because request and result occur in
+// the same pass; Dispatch identifies the urgent path on the result instead.
+func readerAdmissionEvents(s observe.Snapshot, verdict ReaderVerdict) []logging.Event {
+	if len(verdict.Added) == 0 || !s.RDS.ReaderAdmission {
+		return nil
+	}
+	attrs := []any{
+		"dispatch", "reader-admission-urgent",
+		"outcome", s.RDS.Outcome,
+		"fromCache", s.RDS.FromCache,
+		"readers", strings.Join(verdict.Added, ","),
+	}
+	if s.RDS.Outcome == observe.RDSOutcomeSuccess && !s.RDS.FromCache {
+		return []logging.Event{{
+			Summary: "reader admission metadata refreshed",
+			Detail:  "A bounded RDS observation completed before the healthy reader was admitted.",
+			Attrs:   attrs,
+		}}
+	}
+	if s.RDS.Outcome == observe.RDSOutcomeSuccess {
+		return []logging.Event{{
+			Summary: "reader admission used fresh metadata",
+			Detail:  "A Fresh durable RDS observation was available before the healthy reader was admitted.",
+			Attrs:   attrs,
+		}}
+	}
+	return []logging.Event{{
+		Summary: "reader admitted with RDS metadata unavailable",
+		Detail:  "Prefer admitted the healthy reader after its bounded RDS observation produced no fresh metadata.",
+		Attrs:   attrs,
+	}}
 }
 
 // withoutDeletedReaders builds immediate-deletion membership without
@@ -386,19 +422,6 @@ func readerTargetFromHosts(s observe.Snapshot, hosts []string, writer RoleTarget
 	}
 }
 
-// normalReaderTargetFromHosts adds physical identity only to the ordinary
-// reader machine. Blue/green and failover own their own coordinates and use
-// readerTargetFromHosts directly, so this metadata cannot reclassify a
-// transition target.
-func normalReaderTargetFromHosts(s observe.Snapshot, hosts []string, writer RoleTarget) RoleTarget {
-	target := readerTargetFromHosts(s, hosts, writer)
-	if !target.Publish || len(hosts) == 0 {
-		return target
-	}
-	target.Desired.BackendIdentities = readerBackendIdentities(s, hosts)
-	return target
-}
-
 // readerFallbackStatus projects only the ordinary reader machine's fallback.
 // A failover window deliberately retains its promoted writer in the reader
 // list, and a blue/green jump can use its green writer when no green reader
@@ -443,28 +466,6 @@ func readerFallbackStatus(s observe.Snapshot, reader, writer RoleTarget, failove
 	return status
 }
 
-// readerBackendIdentities carries RDS DBI facts through the desired payload
-// so a same-name physical replacement creates one reload generation. When
-// RDS is unavailable, retain the published identity for still-listed hosts:
-// loss of auxiliary metadata must not manufacture a reload.
-func readerBackendIdentities(s observe.Snapshot, hosts []string) map[string]string {
-	identities := map[string]string{}
-	published := s.Published.Reader.Desired.BackendIdentities
-	for _, host := range hosts {
-		name := instanceNameOf(host)
-		if s.RDS.Outcome == observe.RDSOutcomeSuccess {
-			if instance, ok := s.RDS.Instances[name]; ok && instance.DBI != "" {
-				identities[name] = instance.DBI
-				continue
-			}
-		}
-		if identity := published[name]; identity != "" {
-			identities[name] = identity
-		}
-	}
-	return emptyStringAsNil(identities)
-}
-
 // readerConfirmed is the add safety check: the monitor saw the candidate
 // reachable and read-only (or in recovery — an Aurora reader reports
 // both). Without a monitor pass nothing joins; adds can wait.
@@ -506,13 +507,6 @@ func emptyAsNil(m map[string]int32) map[string]int32 {
 }
 
 func emptyTimeAsNil(m map[string]metav1.Time) map[string]metav1.Time {
-	if len(m) == 0 {
-		return nil
-	}
-	return m
-}
-
-func emptyStringAsNil(m map[string]string) map[string]string {
 	if len(m) == 0 {
 		return nil
 	}

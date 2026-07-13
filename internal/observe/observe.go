@@ -5,9 +5,11 @@ package observe
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
@@ -31,6 +33,62 @@ type RDSObserver interface {
 	Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) RDSObservation
 }
 
+// ReaderAdmissionRDSObserver is an optional urgent-read capability. The
+// regular RDSObserver remains sufficient for tests and for any future source
+// that cannot make an inline admission read.
+type ReaderAdmissionRDSObserver interface {
+	ObserveReaderAdmission(ctx context.Context, cr *v1alpha1.PgBouncerAurora) RDSObservation
+}
+
+// UpgradeTriggerKind is the scheduler-owned authorization kind for a new
+// agent-image campaign. Ordinary Kubernetes watches and topology ticks never
+// create one.
+type UpgradeTriggerKind string
+
+const (
+	UpgradeTriggerNone         UpgradeTriggerKind = ""
+	UpgradeTriggerStartupCheck UpgradeTriggerKind = "StartupCheck"
+	UpgradeTriggerStartup      UpgradeTriggerKind = "Startup"
+	UpgradeTriggerCron         UpgradeTriggerKind = "Cron"
+)
+
+// UpgradeTrigger is an authorization fact, not merely an event label. The
+// scheduler captures manager self-readiness once on the leader and attaches it
+// to the authorization so control never reads Kubernetes or reinterprets the
+// manager lifecycle.
+type UpgradeTrigger struct {
+	Kind    UpgradeTriggerKind
+	Manager ManagerSelfObservation
+}
+
+// AllowsStart reports whether this is one of the two explicit campaign start
+// authorities.
+func (t UpgradeTrigger) AllowsStart() bool {
+	return t.Kind == UpgradeTriggerStartup || t.Kind == UpgradeTriggerCron
+}
+
+// AllowsCheck reports whether the scheduler explicitly authorized an agent
+// compatibility/image-drift check. StartupCheck deliberately does not permit
+// a campaign: a CR with upgradeWindow waits for cron before changing an
+// existing Deployment.
+func (t UpgradeTrigger) AllowsCheck() bool {
+	return t.Kind == UpgradeTriggerStartupCheck || t.AllowsStart()
+}
+
+// UpgradeTriggerSource transfers the scheduler's process-local trigger to the
+// one Snapshot assembled for a reconcile. The source owns clock/cron state;
+// observe only stamps the resulting fact.
+type UpgradeTriggerSource interface {
+	TakeUpgradeTrigger(types.NamespacedName) UpgradeTrigger
+}
+
+// ManagerSelfReader observes the leader manager Pod's own runtime identity.
+// It is separate from per-CR workload observation because it belongs to the
+// operator process, not the managed data plane.
+type ManagerSelfReader interface {
+	ObserveSelf(context.Context) ManagerSelfObservation
+}
+
 // Observer is the one assembler of Snapshot. Every source it needs is a
 // field here — adding a Snapshot field means wiring its producer here in
 // the same batch (invariant 10 of the plan).
@@ -40,6 +98,14 @@ type Observer struct {
 	Hosts  HostMonitor
 	RDS    RDSObserver
 	Now    func() time.Time
+	// UpgradeTriggers supplies startup checks and startup/cron campaign
+	// authorizations. It is absent in unit tests and ordinary reconciles,
+	// which then carry no trigger.
+	UpgradeTriggers UpgradeTriggerSource
+	// ManagerSelf supplies the actual leader Pod image and revision facts.
+	// Observe calls it only when a campaign may start/continue or a missing
+	// role needs the default agent image, never on ordinary steady passes.
+	ManagerSelf ManagerSelfReader
 	// DiscoveryInterval is stamped onto every Snapshot (see the field there).
 	DiscoveryInterval time.Duration
 	// RDSRefreshInterval / RDSBlueGreenInterval are the status.rds cache
@@ -54,6 +120,15 @@ type Observer struct {
 // the snapshot as facts (invariant 9), never abort the pass.
 func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Snapshot, error) {
 	s := Snapshot{Now: o.Now(), Resource: cr, DiscoveryInterval: o.DiscoveryInterval}
+	if o.UpgradeTriggers != nil {
+		s.UpgradeTrigger = o.UpgradeTriggers.TakeUpgradeTrigger(types.NamespacedName{
+			Namespace: cr.Namespace,
+			Name:      cr.Name,
+		})
+		if s.UpgradeTrigger.Manager.Observed {
+			s.Manager = s.UpgradeTrigger.Manager
+		}
+	}
 	// The RDS control plane is independent of the SQL->monitor chain, so
 	// it observes concurrently: a granted (bounded, seconds-long) describe
 	// batch overlaps the SQL dial instead of extending the pass by its
@@ -90,17 +165,98 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 		o.probeGreen(ctx, cr, &s)
 	}
 	if o.Client != nil {
-		// Kubernetes read failures are facts, not aborts (invariant 9): the
-		// error lands on the observation and control holds unsafe mutations.
-		var err error
-		if s.Workloads, err = o.readWorkloads(ctx, cr); err != nil {
-			s.Workloads.Err = err.Error()
-		}
-		if s.Published, err = o.readPublished(ctx, cr); err != nil {
+		// Reader admission compares a candidate with the published host list,
+		// so this read precedes its optional RDS observation. A read error is a
+		// fact: it suppresses the urgency request rather than guessing.
+		if published, err := o.readPublished(ctx, cr); err != nil {
 			s.Published.Err = err.Error()
+		} else {
+			s.Published = published
 		}
 	}
+	o.observeReaderAdmissionRDS(ctx, cr, &s)
+	if o.Client != nil {
+		// Kubernetes read failures are facts, not aborts (invariant 9): the
+		// error lands on the observation and control holds unsafe mutations.
+		if workloads, err := o.readWorkloads(ctx, cr); err != nil {
+			s.Workloads.Err = err.Error()
+		} else {
+			s.Workloads = workloads
+		}
+	}
+	if shouldObserveManagerSelf(&s) && !s.Manager.Observed && o.ManagerSelf != nil {
+		s.Manager = o.ManagerSelf.ObserveSelf(ctx)
+	}
 	return s, nil
+}
+
+// observeReaderAdmissionRDS asks for one urgent control-plane view only after
+// discovery and monitor observed a healthy, not-yet-published reader. Observe
+// owns this bounded read; control receives only the resulting fact.
+func (o Observer) observeReaderAdmissionRDS(ctx context.Context, cr *v1alpha1.PgBouncerAurora, s *Snapshot) {
+	if o.Client == nil || !readerAdmissionNeedsUrgent(*s) {
+		return
+	}
+	admission, ok := o.RDS.(ReaderAdmissionRDSObserver)
+	if !ok {
+		return
+	}
+	s.RDS = o.mergeRDSCache(cr, admission.ObserveReaderAdmission(ctx, cr), s.Now)
+}
+
+// readerAdmissionNeedsUrgent is an observation scheduling fact, deliberately
+// narrower than control's membership predicate. It identifies a new healthy
+// discovery member only; control still decides whether it may join.
+func readerAdmissionNeedsUrgent(s Snapshot) bool {
+	if s.Published.Err != "" || !s.Discovery.Ran || s.Discovery.Err != "" || !s.Monitor.Ran {
+		return false
+	}
+	if s.RDS.Outcome != RDSOutcomeBusy && s.RDS.Outcome != RDSOutcomeSkipped {
+		// Success is fresh already. Timeout/Failed deliberately do not get a
+		// second same-pass call; the failed fact reaches control unchanged.
+		return false
+	}
+	published := make(map[string]bool, len(s.Published.Reader.Desired.BackendHosts))
+	for _, host := range s.Published.Reader.Desired.BackendHosts {
+		name, _, _ := strings.Cut(host, ".")
+		published[name] = true
+	}
+	for _, name := range s.Discovery.Readers {
+		if published[name] || s.Discovery.Endpoints[name] == "" {
+			continue
+		}
+		check, ok := s.Monitor.Hosts[name]
+		if ok && check.Reachable && (check.ReadOnly || check.InRecovery) {
+			return true
+		}
+	}
+	return false
+}
+
+func shouldObserveManagerSelf(s *Snapshot) bool {
+	if s.Resource == nil {
+		return false
+	}
+	if s.UpgradeTrigger.AllowsCheck() || activeAgentUpgrade(s.Resource.Status.AgentUpgrade) {
+		return true
+	}
+	return strings.TrimSpace(s.Resource.Spec.Agent.Image) == "" &&
+		(!s.Workloads.Writer.DeploymentExists || !s.Workloads.Reader.DeploymentExists)
+}
+
+func activeAgentUpgrade(status v1alpha1.AgentUpgradeStatus) bool {
+	if status.TargetImage == "" {
+		return false
+	}
+	switch status.Phase {
+	case v1alpha1.AgentUpgradePhaseRollout,
+		v1alpha1.AgentUpgradePhaseUpgrading,
+		v1alpha1.AgentUpgradePhaseWaitingForConvergence,
+		v1alpha1.AgentUpgradePhaseBlocked:
+		return true
+	default:
+		return false
+	}
 }
 
 // mergeRDSCache fills the pass's RDS view from the durable status.rds
@@ -136,11 +292,12 @@ func (o Observer) mergeRDSCache(cr *v1alpha1.PgBouncerAurora, live RDSObservatio
 		return live
 	}
 	out := RDSObservation{
-		Outcome:    RDSOutcomeSuccess,
-		FromCache:  true,
-		ObservedAt: cache.RefreshedAt.Time,
-		Writer:     cache.ClusterWriter,
-		Instances:  instancesFromCache(cache.Instances),
+		Outcome:         RDSOutcomeSuccess,
+		FromCache:       true,
+		ReaderAdmission: live.ReaderAdmission,
+		ObservedAt:      cache.RefreshedAt.Time,
+		Writer:          cache.ClusterWriter,
+		Instances:       instancesFromCache(cache.Instances),
 	}
 	if bg, ok := o.cachedBlueGreen(cr, now); ok {
 		out.BlueGreen = bg
@@ -342,12 +499,36 @@ type Snapshot struct {
 	// (--discovery-interval, common to every CR) — carried as a fact so
 	// control stays a pure function of the snapshot. Zero means default.
 	DiscoveryInterval time.Duration
+	// UpgradeTrigger is set only by the runtime scheduler's startup or cron
+	// path. It is a fact, not a topology verdict.
+	UpgradeTrigger UpgradeTrigger
+	// Manager is the leader manager Pod fact used only for agent-image
+	// defaulting and campaign safety. It is never a topology input.
+	Manager ManagerSelfObservation
 
 	Discovery DiscoveryObservation
 	Monitor   MonitorObservation
 	RDS       RDSObservation
 	Workloads WorkloadObservation
 	Published PublishedObservation
+}
+
+// ManagerSelfObservation describes the leader manager Pod that currently owns
+// this process. Image is the image reference from the actual running Pod's
+// manager container, not the Deployment template desired value.
+type ManagerSelfObservation struct {
+	Observed       bool
+	Ready          bool
+	LatestRevision bool
+	Image          string
+	Err            string
+}
+
+// CanAuthorizeUpgrade is the pure gate used by control. An old or unready
+// leader may still observe and project status, but cannot begin or advance an
+// agent-image campaign.
+func (m ManagerSelfObservation) CanAuthorizeUpgrade() bool {
+	return m.Observed && m.Err == "" && m.Ready && m.LatestRevision && m.Image != ""
 }
 
 // DiscoveryObservation is the SQL discovery result: what one server said
@@ -415,13 +596,17 @@ const (
 )
 
 // RDSObservation is the RDS API view of the cluster. Outcome tells what
-// this pass's call did (empty means the source is absent); the data
-// fields are only meaningful on Success — there is no cache, so a pass
-// without a Success simply has no RDS facts.
+// this pass's call did (empty means the source is absent); data fields are
+// meaningful only on Success, whether from a live describe or a Fresh durable
+// status.rds cache (FromCache=true). A stale cache is never promoted.
 type RDSObservation struct {
 	Outcome    string
 	ObservedAt time.Time
 	Duration   time.Duration
+	// ReaderAdmission marks the one bounded urgent RDS attempt made after a
+	// healthy new reader was observed without Fresh metadata. It is a pass fact
+	// used for its one admission log, never a retry/state-machine input.
+	ReaderAdmission bool
 	// Err carries the failure text on Timeout/Failed — a fact, not an error.
 	Err string
 	// FromCache marks a Success synthesized from the durable status.rds
@@ -483,10 +668,19 @@ type WorkloadObservation struct {
 
 // RoleWorkload is one role's workload facts.
 type RoleWorkload struct {
-	DeploymentExists bool
-	DesiredReplicas  int32
-	ReadyReplicas    int32
-	Pods             []PodFact
+	DeploymentExists     bool
+	DesiredReplicas      int32
+	ReadyReplicas        int32
+	UpdatedReplicas      int32
+	AvailableReplicas    int32
+	DeploymentGeneration int64
+	ObservedGeneration   int64
+	// AgentInitImage and AgentSidecarImage come from the current Deployment
+	// template. Control preserves these exact values without a trigger, so a
+	// spec image change alone cannot roll an existing role.
+	AgentInitImage    string
+	AgentSidecarImage string
+	Pods              []PodFact
 }
 
 // PodFact is one Pod's readiness and ack.

@@ -76,6 +76,11 @@ const pausePhaseAttempts = 3
 // ON PURPOSE is the holding ack — the durable trace that a resume
 // generation is owed.
 func (a Applier) Apply(ctx context.Context, d contract.Desired) contract.Ack {
+	if d.ContractVersion == 0 {
+		// ParseDesired already normalizes wire payloads. Keep the direct Applier
+		// boundary equally safe for init/tests and any future embedded caller.
+		d.ContractVersion = contract.Version
+	}
 	// One deadline bounds the WHOLE attempt (codex High re-review P0): every
 	// admin command below — the pause phase AND the RELOAD/RESUME after it —
 	// runs under it, so a hung transport at any step ends in an error ack
@@ -89,11 +94,10 @@ func (a Applier) Apply(ctx context.Context, d contract.Desired) contract.Ack {
 	defer cancel()
 
 	fail := func(step string, err error) contract.Ack {
-		return contract.Ack{
-			SupportedContractVersion: contract.Version,
-			State:                    contract.AckStateError,
-			LastError:                fmt.Sprintf("%s: %v", step, err),
-		}
+		ack := contract.NewAck()
+		ack.State = contract.AckStateError
+		ack.LastError = fmt.Sprintf("%s: %v", step, err)
+		return ack
 	}
 
 	// Refresh the userlist from the mounted Secrets (a RELOAD re-reads
@@ -158,12 +162,12 @@ func (a Applier) Apply(ctx context.Context, d contract.Desired) contract.Ack {
 		return fail("apply mode", fmt.Errorf("unknown apply mode %q", d.ApplyMode))
 	}
 
-	return contract.Ack{
-		SupportedContractVersion: contract.Version,
-		AppliedGeneration:        d.DesiredGeneration,
-		CurrentBackendHosts:      d.BackendHosts,
-		State:                    state,
-	}
+	ack := contract.NewAck()
+	ack.AppliedContractVersion = d.ContractVersion
+	ack.AppliedGeneration = d.DesiredGeneration
+	ack.CurrentBackendHosts = d.BackendHosts
+	ack.State = state
+	return ack
 }
 
 func withRetry(ctx context.Context, command func(context.Context) error) error {
@@ -385,6 +389,9 @@ func (r *Runner) Step(ctx context.Context) error {
 	if !ok {
 		return nil
 	}
+	if desired.ContractVersion == 0 {
+		desired.ContractVersion = contract.Version
+	}
 
 	if desired.DesiredGeneration <= r.applied {
 		// Already applied — including the generation the init container
@@ -392,12 +399,12 @@ func (r *Runner) Step(ctx context.Context) error {
 		// operator sees the Pod converged without waiting for the stats tick
 		// (codex re-review P0); no admin reload runs, the config is on disk.
 		if r.ackedGen < r.applied {
-			r.deliver(ctx, contract.Ack{
-				SupportedContractVersion: contract.Version,
-				AppliedGeneration:        r.applied,
-				CurrentBackendHosts:      desired.BackendHosts,
-				State:                    contract.AckStateReady,
-			})
+			ack := contract.NewAck()
+			ack.AppliedContractVersion = desired.ContractVersion
+			ack.AppliedGeneration = r.applied
+			ack.CurrentBackendHosts = desired.BackendHosts
+			ack.State = contract.AckStateReady
+			r.deliver(ctx, ack)
 		}
 		return nil
 	}
@@ -449,11 +456,10 @@ func (r *Runner) ReportStats(ctx context.Context) error {
 		// No generation applied yet (a fresh pod idling before the first
 		// desired lands): report a minimal ready ack carrying the seeded
 		// applied generation plus the load sample.
-		ack = contract.Ack{
-			SupportedContractVersion: contract.Version,
-			AppliedGeneration:        r.applied,
-			State:                    contract.AckStateReady,
-		}
+		ack = contract.NewAck()
+		ack.AppliedContractVersion = contract.MaxSupportedVersion
+		ack.AppliedGeneration = r.applied
+		ack.State = contract.AckStateReady
 	}
 	ack.HostConnections = stats
 	return r.PostAck(ctx, ack)

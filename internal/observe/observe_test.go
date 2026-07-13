@@ -12,10 +12,74 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/rds"
 	rdstypes "github.com/aws/aws-sdk-go-v2/service/rds/types"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 )
+
+func TestKubeManagerSelfUsesActualLatestManagerPod(t *testing.T) {
+	controller := true
+	deploymentOwner := metav1.OwnerReference{
+		APIVersion: "apps/v1",
+		Kind:       "Deployment",
+		Name:       "operator",
+		Controller: &controller,
+	}
+	newReplicaSet := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{
+		Namespace:       "system",
+		Name:            "operator-new",
+		Annotations:     map[string]string{"deployment.kubernetes.io/revision": "9"},
+		OwnerReferences: []metav1.OwnerReference{deploymentOwner},
+	}}
+	oldReplicaSet := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{
+		Namespace:       "system",
+		Name:            "operator-old",
+		Annotations:     map[string]string{"deployment.kubernetes.io/revision": "8"},
+		OwnerReferences: []metav1.OwnerReference{deploymentOwner},
+	}}
+	managerPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "system",
+			Name:      "operator-new-pod",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       "ReplicaSet",
+				Name:       newReplicaSet.Name,
+				Controller: &controller,
+			}},
+		},
+		Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "manager", Image: "registry/operator:1.2.3"}}},
+		Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
+	}
+	scheme := k8sruntime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("core scheme: %v", err)
+	}
+	if err := appsv1.AddToScheme(scheme); err != nil {
+		t.Fatalf("apps scheme: %v", err)
+	}
+	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(managerPod, oldReplicaSet, newReplicaSet).Build()
+	reader := KubeManagerSelf{Client: client, Namespace: "system", PodName: managerPod.Name}
+
+	latest := reader.ObserveSelf(context.Background())
+	if !latest.CanAuthorizeUpgrade() || latest.Image != "registry/operator:1.2.3" {
+		t.Fatalf("latest ready manager fact = %#v", latest)
+	}
+
+	managerPod.OwnerReferences[0].Name = oldReplicaSet.Name
+	if err := client.Update(context.Background(), managerPod); err != nil {
+		t.Fatalf("replace owner: %v", err)
+	}
+	old := reader.ObserveSelf(context.Background())
+	if old.CanAuthorizeUpgrade() || old.LatestRevision {
+		t.Fatalf("old manager revision must not authorize an upgrade: %#v", old)
+	}
+}
 
 func TestInstanceDomainDerivation(t *testing.T) {
 	cases := []struct {
@@ -78,6 +142,24 @@ func TestParseReplicaRowsWithoutFreshTimestampKeepsRow(t *testing.T) {
 	}, "abc.example", 5432, time.Unix(1752300000, 0))
 	if got.Writer != "db-1" {
 		t.Fatalf("a row without a timestamp must be kept: %+v", got)
+	}
+}
+
+func TestParseReplicaRowsChoosesNewestDuplicateMasterDeterministically(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	rows := []replicaRow{
+		{ServerID: "db-old", SessionID: masterSessionID, LastUpdate: now.Add(-5 * time.Second)},
+		{ServerID: "db-reader", SessionID: "reader-session", LastUpdate: now},
+		{ServerID: "db-new", SessionID: masterSessionID, LastUpdate: now},
+	}
+	forward := parseReplicaRows(rows, "abc.example", 5432, now)
+	reversed := parseReplicaRows([]replicaRow{rows[2], rows[1], rows[0]}, "abc.example", 5432, now)
+
+	if forward.Writer != "db-new" || reversed.Writer != "db-new" {
+		t.Fatalf("newest MASTER_SESSION_ID row must win: forward=%q reversed=%q", forward.Writer, reversed.Writer)
+	}
+	if !reflect.DeepEqual(forward.Readers, []string{"db-reader"}) || !reflect.DeepEqual(forward, reversed) {
+		t.Fatalf("duplicate master parsing must be order-independent: forward=%+v reversed=%+v", forward, reversed)
 	}
 }
 
@@ -336,6 +418,31 @@ func TestRDSObserveUrgentFloorWhileWindowOpen(t *testing.T) {
 	}
 }
 
+func TestRDSObserveReaderAdmissionUsesUrgentFloor(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	api := &fakeRDSAPI{clusters: map[string]rdstypes.DBCluster{"pg-poc": {
+		DBClusterMembers: []rdstypes.DBClusterMember{{
+			DBInstanceIdentifier: aws.String("db-1"),
+			IsClusterWriter:      aws.Bool(true),
+		}},
+	}}}
+	discovery := rdsTestDiscovery(api, func() time.Time { return now })
+	discovery.UrgentInterval = 5 * time.Second
+	cr := rdsTestResource(time.Second)
+
+	if got := discovery.Observe(context.Background(), cr); got.Outcome != RDSOutcomeSuccess {
+		t.Fatalf("first observation must be granted: %+v", got)
+	}
+	now = now.Add(5 * time.Second)
+	got := discovery.ObserveReaderAdmission(context.Background(), cr)
+	if got.Outcome != RDSOutcomeSuccess || !got.ReaderAdmission {
+		t.Fatalf("reader admission must use the urgent floor: %+v", got)
+	}
+	if got.BlueGreen.Checked {
+		t.Fatalf("reader admission must not run a Blue/Green describe: %+v", got.BlueGreen)
+	}
+}
+
 // scriptedMonitor answers Check from a canned table and records what it
 // was asked to dial — the two-step green probe harness.
 type scriptedMonitor struct {
@@ -408,6 +515,132 @@ func rdsGreenView(*fakeRDSAPI) RDSObserver {
 			},
 		},
 	}}
+}
+
+type readerAdmissionRDS struct {
+	regular        RDSObservation
+	admission      RDSObservation
+	admissionCalls int
+}
+
+func (r *readerAdmissionRDS) Observe(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
+	return r.regular
+}
+
+func (r *readerAdmissionRDS) ObserveReaderAdmission(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
+	r.admissionCalls++
+	out := r.admission
+	out.ReaderAdmission = true
+	return out
+}
+
+type readerAdmissionSQL struct{}
+
+func (readerAdmissionSQL) Discover(context.Context, *v1alpha1.PgBouncerAurora) DiscoveryObservation {
+	return DiscoveryObservation{
+		Ran:       true,
+		Writer:    "db-1",
+		Readers:   []string{"db-0", "db-2"},
+		Endpoints: map[string]string{"db-0": "db-0.example", "db-2": "db-2.example"},
+		Port:      5432,
+	}
+}
+
+type readerAdmissionMonitor struct{}
+
+func (readerAdmissionMonitor) Check(context.Context, *v1alpha1.PgBouncerAurora, map[string]string, int32) MonitorObservation {
+	return MonitorObservation{Ran: true, Hosts: map[string]HostCheck{
+		"db-0": {Reachable: true, ReadOnly: true},
+		"db-2": {Reachable: true, ReadOnly: true},
+	}}
+}
+
+func newReaderAdmissionObserver(t *testing.T, rds RDSObserver, now time.Time) (Observer, *v1alpha1.PgBouncerAurora) {
+	t.Helper()
+	cr := rdsTestResource(time.Second)
+	cr.Name = "sample"
+	cr.Namespace = "default"
+	desired, err := contract.EncodeDesired(contract.Desired{
+		DesiredGeneration: 1,
+		Role:              contract.RoleReader,
+		BackendHosts:      []string{"db-0.example"},
+		BackendPort:       5432,
+		ApplyMode:         contract.ApplyModeReload,
+	})
+	if err != nil {
+		t.Fatalf("encode published reader: %v", err)
+	}
+	scheme := k8sruntime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add core scheme: %v", err)
+	}
+	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: cr.Namespace, Name: cr.Name + "-reader"},
+		Data:       map[string]string{contract.DesiredKey: string(desired)},
+	}).Build()
+	return Observer{
+		Client: client,
+		SQL:    readerAdmissionSQL{},
+		Hosts:  readerAdmissionMonitor{},
+		RDS:    rds,
+		Now:    func() time.Time { return now },
+	}, cr
+}
+
+func TestObserveReaderAdmissionRefreshesMissingMetadata(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	rds := &readerAdmissionRDS{
+		regular: RDSObservation{Outcome: RDSOutcomeSkipped},
+		admission: RDSObservation{Outcome: RDSOutcomeSuccess, Instances: map[string]RDSInstance{
+			"db-2": {Status: "deleting"},
+		}},
+	}
+	observer, cr := newReaderAdmissionObserver(t, rds, now)
+	s, err := observer.Observe(context.Background(), cr)
+	if err != nil {
+		t.Fatalf("observe: %v", err)
+	}
+	if rds.admissionCalls != 1 || !s.RDS.ReaderAdmission || s.RDS.Outcome != RDSOutcomeSuccess {
+		t.Fatalf("healthy new reader must trigger one urgent metadata observation: calls=%d rds=%+v", rds.admissionCalls, s.RDS)
+	}
+	if s.RDS.Instances["db-2"].Status != "deleting" {
+		t.Fatalf("urgent metadata must replace the stale RDS fact: %+v", s.RDS)
+	}
+}
+
+func TestObserveReaderAdmissionSkipsUrgentWhenFreshOrFailed(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	t.Run("fresh cache", func(t *testing.T) {
+		rds := &readerAdmissionRDS{regular: RDSObservation{Outcome: RDSOutcomeSkipped}}
+		observer, cr := newReaderAdmissionObserver(t, rds, now)
+		fresh := metav1.NewTime(now.Add(-time.Minute))
+		cr.Status.RDS = v1alpha1.RDSCacheStatus{
+			RefreshedAt: &fresh,
+			Instances:   map[string]v1alpha1.RDSInstanceStatus{"db-2": {Status: "available"}},
+		}
+		s, err := observer.Observe(context.Background(), cr)
+		if err != nil {
+			t.Fatalf("observe: %v", err)
+		}
+		if rds.admissionCalls != 0 || !s.RDS.FromCache {
+			t.Fatalf("fresh cache must avoid reader-admission urgent call: calls=%d rds=%+v", rds.admissionCalls, s.RDS)
+		}
+	})
+
+	t.Run("initial failure", func(t *testing.T) {
+		rds := &readerAdmissionRDS{
+			regular:   RDSObservation{Outcome: RDSOutcomeTimeout, Err: "deadline"},
+			admission: RDSObservation{Outcome: RDSOutcomeSuccess},
+		}
+		observer, cr := newReaderAdmissionObserver(t, rds, now)
+		s, err := observer.Observe(context.Background(), cr)
+		if err != nil {
+			t.Fatalf("observe: %v", err)
+		}
+		if rds.admissionCalls != 0 || s.RDS.Outcome != RDSOutcomeTimeout {
+			t.Fatalf("a failed initial RDS call must not retry in the same pass: calls=%d rds=%+v", rds.admissionCalls, s.RDS)
+		}
+	})
 }
 
 // P0-3: a DescribeBlueGreenDeployments failure while the core topology

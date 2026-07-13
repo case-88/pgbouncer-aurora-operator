@@ -18,6 +18,7 @@ import (
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 )
 
 // Fixed label keys. Service selectors use exactly these two labels and
@@ -34,12 +35,12 @@ func roleLabels(cr *v1alpha1.PgBouncerAurora, role string) map[string]string {
 	}
 }
 
-// EnsureWorkloads converges the two Deployments and two Services to their
-// rendered shape. It is pure drift correction: the rendered shape depends
-// only on the CR spec, never on topology.
-func EnsureWorkloads(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora) error {
+// EnsureWorkloads converges the two Deployments and two Services to control's
+// rendered shape. Topology never chooses an image: the plan carries the exact
+// observed-or-authorized agent image pair for each fixed role.
+func EnsureWorkloads(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, plan control.WorkloadPlan) error {
 	for _, role := range []string{contract.RoleWriter, contract.RoleReader} {
-		if err := ensureDeployment(ctx, c, cr, role); err != nil {
+		if err := ensureDeployment(ctx, c, cr, role, workloadIntent(plan, role)); err != nil {
 			return err
 		}
 		if err := ensureService(ctx, c, cr, role); err != nil {
@@ -47,6 +48,45 @@ func EnsureWorkloads(ctx context.Context, c client.Client, cr *v1alpha1.PgBounce
 		}
 	}
 	return nil
+}
+
+// EnsureAgentImages is the contract-freeze recovery path for an already
+// authorized agent upgrade. Unlike EnsureWorkloads it never renders the full
+// template, creates a missing Deployment, or touches a Service: it patches
+// only the existing agent-init and agent container image fields.
+func EnsureAgentImages(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, plan control.WorkloadPlan) error {
+	for _, role := range []string{contract.RoleWriter, contract.RoleReader} {
+		current := &appsv1.Deployment{}
+		err := c.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: RoleName(cr, role)}, current)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("read deployment %s: %w", RoleName(cr, role), err)
+		}
+		intent := workloadIntent(plan, role)
+		changed := setContainerImage(current.Spec.Template.Spec.InitContainers, "agent-init", intent.AgentInitImage)
+		changed = setContainerImage(current.Spec.Template.Spec.Containers, "agent", intent.AgentSidecarImage) || changed
+		if changed {
+			if err := c.Update(ctx, current); err != nil {
+				return fmt.Errorf("update agent images for deployment %s: %w", current.Name, err)
+			}
+		}
+	}
+	return nil
+}
+
+func setContainerImage(containers []corev1.Container, name, image string) bool {
+	if image == "" {
+		return false
+	}
+	for i := range containers {
+		if containers[i].Name == name && containers[i].Image != image {
+			containers[i].Image = image
+			return true
+		}
+	}
+	return false
 }
 
 // RoleReplicas resolves one role's replica count: role override first,
@@ -65,10 +105,9 @@ func RoleReplicas(cr *v1alpha1.PgBouncerAurora, role string) int32 {
 	return 1
 }
 
-func renderDeployment(cr *v1alpha1.PgBouncerAurora, role string) *appsv1.Deployment {
+func renderDeployment(cr *v1alpha1.PgBouncerAurora, role string, intent control.RoleWorkloadIntent) *appsv1.Deployment {
 	labels := roleLabels(cr, role)
 	replicas := RoleReplicas(cr, role)
-	agentImage := cr.Spec.Agent.Image
 
 	configVolume := corev1.Volume{
 		Name:         "config",
@@ -129,7 +168,7 @@ func renderDeployment(cr *v1alpha1.PgBouncerAurora, role string) *appsv1.Deploym
 					Volumes:                       []corev1.Volume{configVolume, managerVolume, userVolume, socketVolume},
 					InitContainers: []corev1.Container{{
 						Name:         "agent-init",
-						Image:        agentImage,
+						Image:        intent.AgentInitImage,
 						Args:         []string{"--init"},
 						Env:          podEnv,
 						VolumeMounts: initMounts,
@@ -142,7 +181,7 @@ func renderDeployment(cr *v1alpha1.PgBouncerAurora, role string) *appsv1.Deploym
 						},
 						{
 							Name:         "agent",
-							Image:        agentImage,
+							Image:        intent.AgentSidecarImage,
 							Env:          podEnv,
 							VolumeMounts: sidecarMounts,
 						},
@@ -180,8 +219,8 @@ func renderService(cr *v1alpha1.PgBouncerAurora, role string) *corev1.Service {
 	}
 }
 
-func ensureDeployment(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, role string) error {
-	desired := renderDeployment(cr, role)
+func ensureDeployment(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, role string, intent control.RoleWorkloadIntent) error {
+	desired := renderDeployment(cr, role, intent)
 	if err := controllerutil.SetControllerReference(cr, desired, c.Scheme()); err != nil {
 		return fmt.Errorf("own deployment %s: %w", desired.Name, err)
 	}
@@ -199,6 +238,13 @@ func ensureDeployment(ctx context.Context, c client.Client, cr *v1alpha1.PgBounc
 	current.Spec = desired.Spec
 	current.Labels = desired.Labels
 	return c.Update(ctx, current)
+}
+
+func workloadIntent(plan control.WorkloadPlan, role string) control.RoleWorkloadIntent {
+	if role == contract.RoleWriter {
+		return plan.Writer
+	}
+	return plan.Reader
 }
 
 func ensureService(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, role string) error {
