@@ -57,25 +57,15 @@ func (in *PgBouncerAuroraSpec) DeepCopyInto(out *PgBouncerAuroraSpec) {
 func (in *PgBouncerSpec) DeepCopyInto(out *PgBouncerSpec) {
 	*out = *in
 	in.Config.DeepCopyInto(&out.Config)
-	in.Workload.DeepCopyInto(&out.Workload)
+	in.WorkloadSpec.DeepCopyInto(&out.WorkloadSpec)
 	in.Writer.DeepCopyInto(&out.Writer)
 	in.Reader.DeepCopyInto(&out.Reader)
-}
-
-// DeepCopyInto copies the agent container tuning into out.
-func (in *AgentContainerSpec) DeepCopyInto(out *AgentContainerSpec) {
-	*out = *in
-	in.Resources.DeepCopyInto(&out.Resources)
-	if in.SecurityContext != nil {
-		out.SecurityContext = in.SecurityContext.DeepCopy()
-	}
 }
 
 // DeepCopyInto copies the agent spec into out.
 func (in *AgentSpec) DeepCopyInto(out *AgentSpec) {
 	*out = *in
-	in.Init.DeepCopyInto(&out.Init)
-	in.Sidecar.DeepCopyInto(&out.Sidecar)
+	in.Resources.DeepCopyInto(&out.Resources)
 }
 
 // DeepCopyInto copies the config into out.
@@ -88,7 +78,7 @@ func (in *PgBouncerConfigSpec) DeepCopyInto(out *PgBouncerConfigSpec) {
 func (in *RoleOverrideSpec) DeepCopyInto(out *RoleOverrideSpec) {
 	*out = *in
 	in.Config.DeepCopyInto(&out.Config)
-	in.Workload.DeepCopyInto(&out.Workload)
+	in.WorkloadSpec.DeepCopyInto(&out.WorkloadSpec)
 }
 
 // DeepCopyInto copies workload configuration into out.
@@ -165,7 +155,42 @@ func (in *WorkloadSpec) DeepCopyInto(out *WorkloadSpec) {
 	if in.PodSecurityContext != nil {
 		out.PodSecurityContext = in.PodSecurityContext.DeepCopy()
 	}
-	in.PgBouncer.DeepCopyInto(&out.PgBouncer)
+	out.Command = copyStringSlice(in.Command)
+	out.Args = copyStringSlice(in.Args)
+	if in.Env != nil {
+		out.Env = make([]corev1.EnvVar, len(in.Env))
+		for i := range in.Env {
+			in.Env[i].DeepCopyInto(&out.Env[i])
+		}
+	}
+	if in.EnvFrom != nil {
+		out.EnvFrom = make([]corev1.EnvFromSource, len(in.EnvFrom))
+		for i := range in.EnvFrom {
+			in.EnvFrom[i].DeepCopyInto(&out.EnvFrom[i])
+		}
+	}
+	in.Resources.DeepCopyInto(&out.Resources)
+	if in.ContainerSecurityContext != nil {
+		out.ContainerSecurityContext = in.ContainerSecurityContext.DeepCopy()
+	}
+	if in.Lifecycle != nil {
+		out.Lifecycle = in.Lifecycle.DeepCopy()
+	}
+	if in.LivenessProbe != nil {
+		out.LivenessProbe = in.LivenessProbe.DeepCopy()
+	}
+	if in.ReadinessProbe != nil {
+		out.ReadinessProbe = in.ReadinessProbe.DeepCopy()
+	}
+	if in.StartupProbe != nil {
+		out.StartupProbe = in.StartupProbe.DeepCopy()
+	}
+	if in.VolumeMounts != nil {
+		out.VolumeMounts = make([]corev1.VolumeMount, len(in.VolumeMounts))
+		for i := range in.VolumeMounts {
+			in.VolumeMounts[i].DeepCopyInto(&out.VolumeMounts[i])
+		}
+	}
 	if in.ExtraInitContainers != nil {
 		out.ExtraInitContainers = copyContainers(in.ExtraInitContainers)
 	}
@@ -186,47 +211,6 @@ func (in *TemplateMetadataSpec) DeepCopyInto(out *TemplateMetadataSpec) {
 	*out = *in
 	out.Labels = copyStringMap(in.Labels)
 	out.Annotations = copyStringMap(in.Annotations)
-}
-
-// DeepCopyInto copies the PgBouncer container template into out.
-func (in *PgBouncerContainerSpec) DeepCopyInto(out *PgBouncerContainerSpec) {
-	*out = *in
-	out.Command = copyStringSlice(in.Command)
-	out.Args = copyStringSlice(in.Args)
-	if in.Env != nil {
-		out.Env = make([]corev1.EnvVar, len(in.Env))
-		for i := range in.Env {
-			in.Env[i].DeepCopyInto(&out.Env[i])
-		}
-	}
-	if in.EnvFrom != nil {
-		out.EnvFrom = make([]corev1.EnvFromSource, len(in.EnvFrom))
-		for i := range in.EnvFrom {
-			in.EnvFrom[i].DeepCopyInto(&out.EnvFrom[i])
-		}
-	}
-	in.Resources.DeepCopyInto(&out.Resources)
-	if in.SecurityContext != nil {
-		out.SecurityContext = in.SecurityContext.DeepCopy()
-	}
-	if in.Lifecycle != nil {
-		out.Lifecycle = in.Lifecycle.DeepCopy()
-	}
-	if in.LivenessProbe != nil {
-		out.LivenessProbe = in.LivenessProbe.DeepCopy()
-	}
-	if in.ReadinessProbe != nil {
-		out.ReadinessProbe = in.ReadinessProbe.DeepCopy()
-	}
-	if in.StartupProbe != nil {
-		out.StartupProbe = in.StartupProbe.DeepCopy()
-	}
-	if in.VolumeMounts != nil {
-		out.VolumeMounts = make([]corev1.VolumeMount, len(in.VolumeMounts))
-		for i := range in.VolumeMounts {
-			in.VolumeMounts[i].DeepCopyInto(&out.VolumeMounts[i])
-		}
-	}
 }
 
 // DeepCopyInto copies the PDB template into out.

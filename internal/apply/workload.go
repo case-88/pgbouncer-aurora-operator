@@ -201,11 +201,11 @@ func RoleReplicas(cr *v1alpha1.PgBouncerAurora, role string) int32 {
 }
 
 func effectiveWorkload(cr *v1alpha1.PgBouncerAurora, role string) v1alpha1.WorkloadSpec {
-	override := cr.Spec.PgBouncer.Writer.Workload
+	override := cr.Spec.PgBouncer.Writer.WorkloadSpec
 	if role == contract.RoleReader {
-		override = cr.Spec.PgBouncer.Reader.Workload
+		override = cr.Spec.PgBouncer.Reader.WorkloadSpec
 	}
-	return mergeWorkloads(cr.Spec.PgBouncer.Workload, override)
+	return mergeWorkloads(cr.Spec.PgBouncer.WorkloadSpec, override)
 }
 
 func mergeWorkloads(common, override v1alpha1.WorkloadSpec) v1alpha1.WorkloadSpec {
@@ -281,26 +281,6 @@ func mergeWorkloads(common, override v1alpha1.WorkloadSpec) v1alpha1.WorkloadSpe
 	if override.PodSecurityContext != nil {
 		out.PodSecurityContext = override.PodSecurityContext.DeepCopy()
 	}
-	out.PgBouncer = mergePgBouncerContainer(out.PgBouncer, override.PgBouncer)
-	out.ExtraInitContainers = mergeContainers(out.ExtraInitContainers, override.ExtraInitContainers)
-	out.Sidecars = mergeContainers(out.Sidecars, override.Sidecars)
-	out.Volumes = mergeVolumes(out.Volumes, override.Volumes)
-	if override.PodDisruptionBudget != nil {
-		out.PodDisruptionBudget = copyPDBSpec(override.PodDisruptionBudget)
-	}
-	return out
-}
-
-func mergeTemplateMetadata(common, override v1alpha1.TemplateMetadataSpec) v1alpha1.TemplateMetadataSpec {
-	return v1alpha1.TemplateMetadataSpec{
-		Labels:      mergeStringMap(common.Labels, override.Labels),
-		Annotations: mergeStringMap(common.Annotations, override.Annotations),
-	}
-}
-
-func mergePgBouncerContainer(common, override v1alpha1.PgBouncerContainerSpec) v1alpha1.PgBouncerContainerSpec {
-	var out v1alpha1.PgBouncerContainerSpec
-	common.DeepCopyInto(&out)
 	if override.ImagePullPolicy != "" {
 		out.ImagePullPolicy = override.ImagePullPolicy
 	}
@@ -322,8 +302,8 @@ func mergePgBouncerContainer(common, override v1alpha1.PgBouncerContainerSpec) v
 	if resourceRequirementsSet(override.Resources) {
 		override.Resources.DeepCopyInto(&out.Resources)
 	}
-	if override.SecurityContext != nil {
-		out.SecurityContext = override.SecurityContext.DeepCopy()
+	if override.ContainerSecurityContext != nil {
+		out.ContainerSecurityContext = override.ContainerSecurityContext.DeepCopy()
 	}
 	if override.Lifecycle != nil {
 		out.Lifecycle = override.Lifecycle.DeepCopy()
@@ -340,7 +320,20 @@ func mergePgBouncerContainer(common, override v1alpha1.PgBouncerContainerSpec) v
 	if len(override.VolumeMounts) > 0 {
 		out.VolumeMounts = copyVolumeMounts(override.VolumeMounts)
 	}
+	out.ExtraInitContainers = mergeContainers(out.ExtraInitContainers, override.ExtraInitContainers)
+	out.Sidecars = mergeContainers(out.Sidecars, override.Sidecars)
+	out.Volumes = mergeVolumes(out.Volumes, override.Volumes)
+	if override.PodDisruptionBudget != nil {
+		out.PodDisruptionBudget = copyPDBSpec(override.PodDisruptionBudget)
+	}
 	return out
+}
+
+func mergeTemplateMetadata(common, override v1alpha1.TemplateMetadataSpec) v1alpha1.TemplateMetadataSpec {
+	return v1alpha1.TemplateMetadataSpec{
+		Labels:      mergeStringMap(common.Labels, override.Labels),
+		Annotations: mergeStringMap(common.Annotations, override.Annotations),
+	}
 }
 
 func resourceRequirementsSet(resources corev1.ResourceRequirements) bool {
@@ -431,7 +424,7 @@ func validateWorkload(workload v1alpha1.WorkloadSpec, role string) error {
 	if err := validateExtensionContainers(workload.ExtraInitContainers, workload.Sidecars, workload.Volumes); err != nil {
 		return err
 	}
-	if err := validatePgBouncerMounts(workload.PgBouncer.VolumeMounts, workload.Volumes); err != nil {
+	if err := validatePgBouncerMounts(workload.VolumeMounts, workload.Volumes); err != nil {
 		return err
 	}
 	if err := validatePDB(workload.PodDisruptionBudget); err != nil {
@@ -603,25 +596,25 @@ func renderDeployment(cr *v1alpha1.PgBouncerAurora, role string, intent control.
 	init := corev1.Container{
 		Name:            "agent-init",
 		Image:           intent.AgentInitImage,
-		ImagePullPolicy: cr.Spec.Agent.Init.ImagePullPolicy,
+		ImagePullPolicy: cr.Spec.Agent.ImagePullPolicy,
 		Args:            []string{"--init"},
 		Env:             copyEnv(podEnv),
-		Resources:       copyResources(cr.Spec.Agent.Init.Resources),
-		SecurityContext: copySecurityContext(cr.Spec.Agent.Init.SecurityContext),
+		Resources:       copyResources(cr.Spec.Agent.Resources),
+		SecurityContext: operatorAgentSecurityContext(),
 		VolumeMounts:    []corev1.VolumeMount{configMount, managerMount, userMount},
 	}
 	agent := corev1.Container{
 		Name:            "agent",
 		Image:           intent.AgentSidecarImage,
-		ImagePullPolicy: cr.Spec.Agent.Sidecar.ImagePullPolicy,
+		ImagePullPolicy: cr.Spec.Agent.ImagePullPolicy,
 		Env:             copyEnv(podEnv),
-		Resources:       copyResources(cr.Spec.Agent.Sidecar.Resources),
-		SecurityContext: copySecurityContext(cr.Spec.Agent.Sidecar.SecurityContext),
+		Resources:       copyResources(cr.Spec.Agent.Resources),
+		SecurityContext: operatorAgentSecurityContext(),
 		VolumeMounts:    []corev1.VolumeMount{configMount, managerMount, userMount, socketMount},
 	}
 
 	initContainers := mergeContainers(workload.ExtraInitContainers, []corev1.Container{init})
-	containers := []corev1.Container{renderPgBouncerContainer(cr, workload.PgBouncer, listenPort, configMount, socketMount), agent}
+	containers := []corev1.Container{renderPgBouncerContainer(cr, workload, listenPort, configMount, socketMount), agent}
 	containers = append(containers, copyContainers(workload.Sidecars)...)
 	volumes := append(copyVolumes(workload.Volumes), configVolume, managerVolume, userVolume, socketVolume)
 	strategy := deploymentStrategy(workload.Strategy)
@@ -687,7 +680,7 @@ func deploymentStrategy(spec *appsv1.DeploymentStrategy) appsv1.DeploymentStrate
 	return out
 }
 
-func renderPgBouncerContainer(cr *v1alpha1.PgBouncerAurora, spec v1alpha1.PgBouncerContainerSpec, listenPort int32, configMount, socketMount corev1.VolumeMount) corev1.Container {
+func renderPgBouncerContainer(cr *v1alpha1.PgBouncerAurora, spec v1alpha1.WorkloadSpec, listenPort int32, configMount, socketMount corev1.VolumeMount) corev1.Container {
 	readiness := tcpProbe(listenPort)
 	if spec.ReadinessProbe != nil {
 		readiness = spec.ReadinessProbe.DeepCopy()
@@ -712,7 +705,7 @@ func renderPgBouncerContainer(cr *v1alpha1.PgBouncerAurora, spec v1alpha1.PgBoun
 			Protocol:      corev1.ProtocolTCP,
 		}},
 		Resources:       copyResources(spec.Resources),
-		SecurityContext: copySecurityContext(spec.SecurityContext),
+		SecurityContext: copySecurityContext(spec.ContainerSecurityContext),
 		Lifecycle:       copyLifecycle(spec.Lifecycle),
 		LivenessProbe:   liveness,
 		ReadinessProbe:  readiness,
@@ -1231,6 +1224,18 @@ func copySecurityContext(in *corev1.SecurityContext) *corev1.SecurityContext {
 		return nil
 	}
 	return in.DeepCopy()
+}
+
+// operatorAgentSecurityContext is fixed because the two agent containers are
+// implementation details of the operator, not caller-provided workloads.
+func operatorAgentSecurityContext() *corev1.SecurityContext {
+	no := false
+	return &corev1.SecurityContext{
+		AllowPrivilegeEscalation: &no,
+		Capabilities: &corev1.Capabilities{
+			Drop: []corev1.Capability{corev1.Capability("ALL")},
+		},
+	}
 }
 
 func copyPodSecurityContext(in *corev1.PodSecurityContext) *corev1.PodSecurityContext {

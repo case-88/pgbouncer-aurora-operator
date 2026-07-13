@@ -72,10 +72,11 @@ kubectl apply -f deploy/cr.yaml
 ```
 
 `deploy/cr.yaml`은 모든 현재 CR field를 기본값 또는 주석 예시로 담습니다.
-사용자 template의 workload/service 옵션은 common -> writer/reader 순서로
-merge됩니다. operator-owned selector, role label, required container/mount,
-ConfigMap/Secret/socket volume은 덮어쓸 수 없습니다. 충돌은 부분 적용 없이
-reconcile error로 끝납니다.
+Deployment/Pod/PgBouncer container 옵션은 `spec.pgbouncer` 바로 아래에 두고,
+같은 field를 `writer`/`reader`에서 role override로 씁니다. `workload` 중첩
+block은 없습니다. common -> writer/reader 순서로 merge하며, operator-owned
+selector, role label, required container/mount, ConfigMap/Secret/socket volume은
+덮어쓸 수 없습니다. 충돌은 부분 적용 없이 reconcile error로 끝납니다.
 
 ## Agent와 contract
 
@@ -83,6 +84,9 @@ agent image와 contract dialect는 별개입니다.
 
 - `spec.agent.image`가 비어 있으면 leader manager Pod의 실제 image를 target으로
   사용합니다.
+- `spec.agent.imagePullPolicy`와 `spec.agent.resources`는 고정된 agent-init와
+  agent 컨테이너에 공통 적용됩니다. 두 컨테이너의 command, env, mount,
+  security policy는 operator가 소유합니다.
 - `None`은 기존 Deployment image를 바꾸지 않습니다. image drift는 Warning으로
   보이지만 공통 contract가 있으면 topology control은 계속합니다.
 - `Rollout`은 승인된 campaign에서 writer와 reader를 함께 Kubernetes rollout합니다.

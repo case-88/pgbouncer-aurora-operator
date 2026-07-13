@@ -97,6 +97,12 @@ type DiscoverySpec struct {
 // AgentSpec configures the config-agent and its upgrade policy.
 type AgentSpec struct {
 	Image string `json:"image,omitempty"`
+	// ImagePullPolicy applies to both operator-owned agent containers. The
+	// init and running containers are an implementation detail, not separate
+	// user workloads.
+	ImagePullPolicy corev1.PullPolicy `json:"imagePullPolicy,omitempty"`
+	// Resources applies to both operator-owned agent containers.
+	Resources corev1.ResourceRequirements `json:"resources,omitempty"`
 	// +kubebuilder:default=Rollout
 	// +kubebuilder:validation:Enum=None;Rollout;Smart
 	UpgradePolicy AgentUpgradePolicy `json:"upgradePolicy,omitempty"`
@@ -109,21 +115,6 @@ type AgentSpec struct {
 	Drain             metav1.Duration `json:"drain,omitempty"`
 	PausePhaseTimeout metav1.Duration `json:"pausePhaseTimeout,omitempty"`
 	PodReclaimTimeout metav1.Duration `json:"podReclaimTimeout,omitempty"`
-	// Init configures the operator-owned init agent container. Image and
-	// required arguments, environment, and mounts remain operator-owned.
-	Init AgentContainerSpec `json:"init,omitempty"`
-	// Sidecar configures the operator-owned watch/apply agent container. Image
-	// and required environment and mounts remain operator-owned.
-	Sidecar AgentContainerSpec `json:"sidecar,omitempty"`
-}
-
-// AgentContainerSpec exposes the safe scheduling fields for one
-// operator-owned agent container. It deliberately has no arbitrary command,
-// environment, volume mount, or image field: those are the agent contract.
-type AgentContainerSpec struct {
-	ImagePullPolicy corev1.PullPolicy           `json:"imagePullPolicy,omitempty"`
-	Resources       corev1.ResourceRequirements `json:"resources,omitempty"`
-	SecurityContext *corev1.SecurityContext     `json:"securityContext,omitempty"`
 }
 
 // AgentUpgradePolicy controls how an authorized agent-image campaign changes
@@ -137,14 +128,16 @@ const (
 	AgentUpgradeSmart   AgentUpgradePolicy = "Smart"
 )
 
-// PgBouncerSpec is the common PgBouncer workload config with per-role
-// overrides. The merge order is common -> writer/reader.
+// PgBouncerSpec is the common PgBouncer Deployment config with per-role
+// overrides. Workload fields are inline so the public CR matches Kubernetes'
+// usual flat Deployment template shape. The merge order is common ->
+// writer/reader.
 type PgBouncerSpec struct {
-	Image    string              `json:"image"`
-	Config   PgBouncerConfigSpec `json:"config,omitempty"`
-	Workload WorkloadSpec        `json:"workload,omitempty"`
-	Writer   RoleOverrideSpec    `json:"writer,omitempty"`
-	Reader   RoleOverrideSpec    `json:"reader,omitempty"`
+	Image        string              `json:"image"`
+	Config       PgBouncerConfigSpec `json:"config,omitempty"`
+	WorkloadSpec `json:",inline"`
+	Writer       RoleOverrideSpec `json:"writer,omitempty"`
+	Reader       RoleOverrideSpec `json:"reader,omitempty"`
 }
 
 // PgBouncerConfigSpec is the structured pgbouncer configuration.
@@ -183,17 +176,21 @@ func mergeConfigMap(common, override map[string]string) map[string]string {
 	return out
 }
 
-// RoleOverrideSpec overrides the common workload/config for one fixed role.
+// RoleOverrideSpec overrides the common deployment/config fields for one fixed
+// role. Its workload fields are inline for the same public shape as the
+// common PgBouncer fields.
 type RoleOverrideSpec struct {
-	Config   PgBouncerConfigSpec `json:"config,omitempty"`
-	Workload WorkloadSpec        `json:"workload,omitempty"`
+	Config       PgBouncerConfigSpec `json:"config,omitempty"`
+	WorkloadSpec `json:",inline"`
 }
 
-// WorkloadSpec is the safe Deployment and Pod template surface. The operator
-// always owns the selector, role labels, restart policy, PgBouncer/agent
-// containers, agent environment, and the config/secret/socket volumes.
-// Common and role fields merge as documented in apply: maps merge by key,
-// named extension lists merge by name, and order-sensitive lists replace.
+// WorkloadSpec is the internal reusable representation of the safe Deployment
+// and Pod template surface. It is embedded inline in PgBouncerSpec and
+// RoleOverrideSpec, so it never creates a public "workload" JSON level. The
+// operator always owns the selector, role labels, restart policy,
+// PgBouncer/agent containers, agent environment, and the config/secret/socket
+// volumes. Common and role fields merge as documented in apply: maps merge by
+// key, named extension lists merge by name, and order-sensitive lists replace.
 type WorkloadSpec struct {
 	// Replicas defaults to one when neither the common nor role field is set.
 	Replicas *int32 `json:"replicas,omitempty"`
@@ -228,7 +225,23 @@ type WorkloadSpec struct {
 	EnableServiceLinks            *bool                             `json:"enableServiceLinks,omitempty"`
 	PodSecurityContext            *corev1.PodSecurityContext        `json:"podSecurityContext,omitempty"`
 
-	PgBouncer           PgBouncerContainerSpec   `json:"pgbouncer,omitempty"`
+	// The following standard container fields apply to the operator-owned
+	// PgBouncer container. Its image and required config/socket mounts remain
+	// operator-owned.
+	ImagePullPolicy          corev1.PullPolicy           `json:"imagePullPolicy,omitempty"`
+	Command                  []string                    `json:"command,omitempty"`
+	Args                     []string                    `json:"args,omitempty"`
+	WorkingDir               string                      `json:"workingDir,omitempty"`
+	Env                      []corev1.EnvVar             `json:"env,omitempty"`
+	EnvFrom                  []corev1.EnvFromSource      `json:"envFrom,omitempty"`
+	Resources                corev1.ResourceRequirements `json:"resources,omitempty"`
+	ContainerSecurityContext *corev1.SecurityContext     `json:"containerSecurityContext,omitempty"`
+	Lifecycle                *corev1.Lifecycle           `json:"lifecycle,omitempty"`
+	LivenessProbe            *corev1.Probe               `json:"livenessProbe,omitempty"`
+	ReadinessProbe           *corev1.Probe               `json:"readinessProbe,omitempty"`
+	StartupProbe             *corev1.Probe               `json:"startupProbe,omitempty"`
+	VolumeMounts             []corev1.VolumeMount        `json:"volumeMounts,omitempty"`
+
 	ExtraInitContainers []corev1.Container       `json:"extraInitContainers,omitempty"`
 	Sidecars            []corev1.Container       `json:"sidecars,omitempty"`
 	Volumes             []corev1.Volume          `json:"volumes,omitempty"`
@@ -240,25 +253,6 @@ type WorkloadSpec struct {
 type TemplateMetadataSpec struct {
 	Labels      map[string]string `json:"labels,omitempty"`
 	Annotations map[string]string `json:"annotations,omitempty"`
-}
-
-// PgBouncerContainerSpec is the safe tuning surface for the operator-owned
-// PgBouncer container. Image and its required config/socket mounts remain
-// operator-owned, while the listed standard container settings are applied.
-type PgBouncerContainerSpec struct {
-	ImagePullPolicy corev1.PullPolicy           `json:"imagePullPolicy,omitempty"`
-	Command         []string                    `json:"command,omitempty"`
-	Args            []string                    `json:"args,omitempty"`
-	WorkingDir      string                      `json:"workingDir,omitempty"`
-	Env             []corev1.EnvVar             `json:"env,omitempty"`
-	EnvFrom         []corev1.EnvFromSource      `json:"envFrom,omitempty"`
-	Resources       corev1.ResourceRequirements `json:"resources,omitempty"`
-	SecurityContext *corev1.SecurityContext     `json:"securityContext,omitempty"`
-	Lifecycle       *corev1.Lifecycle           `json:"lifecycle,omitempty"`
-	LivenessProbe   *corev1.Probe               `json:"livenessProbe,omitempty"`
-	ReadinessProbe  *corev1.Probe               `json:"readinessProbe,omitempty"`
-	StartupProbe    *corev1.Probe               `json:"startupProbe,omitempty"`
-	VolumeMounts    []corev1.VolumeMount        `json:"volumeMounts,omitempty"`
 }
 
 // PodDisruptionBudgetSpec protects one fixed role Deployment. Exactly one of

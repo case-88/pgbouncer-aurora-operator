@@ -45,34 +45,15 @@ spec:
     pausePhaseTimeout: 15s
     # Recreate a serving Pod that does not acknowledge a published generation.
     podReclaimTimeout: 30s
-    # Resource/security settings for the operator-owned agent init container.
-    # Image, command, required env, and required Secret/config mounts remain
-    # owned by the operator so the agent contract cannot be bypassed.
-    init:
-      imagePullPolicy: IfNotPresent
-      resources:
-        requests:
-          cpu: 50m
-          memory: 64Mi
-        limits:
-          memory: 128Mi
-      securityContext:
-        allowPrivilegeEscalation: false
-        capabilities:
-          drop: ["ALL"]
-    # Resource/security settings for the long-running config-agent sidecar.
-    sidecar:
-      imagePullPolicy: IfNotPresent
-      resources:
-        requests:
-          cpu: 50m
-          memory: 64Mi
-        limits:
-          memory: 128Mi
-      securityContext:
-        allowPrivilegeEscalation: false
-        capabilities:
-          drop: ["ALL"]
+    # Shared by the operator-owned agent-init and agent containers. Their
+    # command, env, mounts, and security policy remain operator-owned.
+    imagePullPolicy: IfNotPresent
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        memory: 128Mi
 
   pgbouncer:
     # This project does not publish PgBouncer itself. Use the image approved
@@ -94,123 +75,119 @@ spec:
         pool_size: "50"
         load_balance_hosts: round-robin
 
-    # Common Deployment and Pod template. The writer/reader workload blocks
-    # below use this as a base: maps merge by key, named extension lists merge
-    # by name, and order-sensitive lists replace when set on a role.
-    workload:
-      # Defaults to one when omitted. Role replicas below override this value.
-      replicas: 2
-      deploymentMetadata:
-        # These labels/annotations go on the Deployment object itself.
-        # pgbouncer-aurora.io/cluster and pgbouncer-aurora.io/role are reserved.
-        labels:
-          app.kubernetes.io/part-of: example-pg
-        annotations: {}
-      podMetadata:
-        # These labels/annotations go on the Pod template. The fixed Service
-        # selector still uses only the two operator-owned role labels.
-        labels:
-          app.kubernetes.io/name: pgbouncer
-        annotations: {}
-      # Recreate is rejected: the fixed PgBouncer data plane requires a
-      # RollingUpdate so agent convergence and availability remain observable.
-      strategy:
-        type: RollingUpdate
-        rollingUpdate:
-          maxUnavailable: 0
-          maxSurge: 1
-      minReadySeconds: 5
-      revisionHistoryLimit: 5
-      progressDeadlineSeconds: 600
-      terminationGracePeriodSeconds: 30
-      # The config-agent ServiceAccount reads the desired ConfigMap and patches
-      # only its own Pod ack.
-      serviceAccountName: pgbouncer-agent
-      imagePullSecrets: []
-      nodeSelector: {}
-      affinity: {}
-      tolerations: []
-      topologySpreadConstraints: []
-      priorityClassName: ""
-      # Standard Kubernetes values include PreemptLowerPriority and Never.
-      preemptionPolicy: PreemptLowerPriority
-      # runtimeClassName, schedulerName, hostAliases, hostname, subdomain,
-      # dnsConfig, and readinessGates are optional standard Pod fields.
-      # runtimeClassName: gvisor
-      # schedulerName: custom-scheduler
-      hostAliases: []
-      dnsPolicy: ClusterFirst
-      # dnsConfig:
-      #   nameservers: ["10.100.0.10"]
-      #   searches: ["example.test"]
-      #   options:
-      #     - name: ndots
-      #       value: "2"
-      # hostname: ""
-      # subdomain: ""
-      readinessGates: []
-      enableServiceLinks: false
-      podSecurityContext:
-        runAsNonRoot: true
-        runAsUser: 65532
-        runAsGroup: 65532
-        seccompProfile:
-          type: RuntimeDefault
-      # Safe template fields for the operator-owned PgBouncer container.
-      # image and the config/socket mounts remain operator-owned.
-      pgbouncer:
-        imagePullPolicy: IfNotPresent
-        command: []
-        args: []
-        workingDir: ""
-        env: []
-        envFrom: []
-        resources:
-          requests:
-            cpu: 100m
-            memory: 128Mi
-          limits:
-            memory: 256Mi
-        securityContext:
-          allowPrivilegeEscalation: false
-          capabilities:
-            drop: ["ALL"]
-        # The defaults are TCP probes on the effective listen_port. Set a
-        # standard Probe here only when the environment needs another check.
-        # livenessProbe: {}
-        # readinessProbe: {}
-        # startupProbe: {}
-        # lifecycle: {}
-        # Extra mounts may use only volumes in workload.volumes. The operator's
-        # config, manager-secret, user-secret, and socket names/paths are reserved.
-        volumeMounts: []
-      # Extra init containers run before agent-init. Sidecars run after the
-      # operator-owned agent. Their names and volume mounts cannot collide with
-      # pgbouncer, agent, agent-init, or any operator-owned volume.
-      extraInitContainers: []
-      sidecars: []
-      volumes: []
-      # Optional per-role PDB. Set exactly one of minAvailable/maxUnavailable.
-      podDisruptionBudget:
-        # minAvailable: 1 # Use this instead of maxUnavailable, never both.
-        maxUnavailable: 1
-        unhealthyPodEvictionPolicy: IfHealthyBudget
+    # Common Deployment and Pod template. writer/reader override these fields:
+    # maps merge by key, named extension lists merge by name, and order-sensitive
+    # lists replace when set on a role.
+    # Defaults to one when omitted. Role replicas below override this value.
+    replicas: 2
+    deploymentMetadata:
+      # These labels/annotations go on the Deployment object itself.
+      # pgbouncer-aurora.io/cluster and pgbouncer-aurora.io/role are reserved.
+      labels:
+        app.kubernetes.io/part-of: example-pg
+      annotations: {}
+    podMetadata:
+      # These labels/annotations go on the Pod template. The fixed Service
+      # selector still uses only the two operator-owned role labels.
+      labels:
+        app.kubernetes.io/name: pgbouncer
+      annotations: {}
+    # Recreate is rejected: the fixed PgBouncer data plane requires a
+    # RollingUpdate so agent convergence and availability remain observable.
+    strategy:
+      type: RollingUpdate
+      rollingUpdate:
+        maxUnavailable: 0
+        maxSurge: 1
+    minReadySeconds: 5
+    revisionHistoryLimit: 5
+    progressDeadlineSeconds: 600
+    terminationGracePeriodSeconds: 30
+    # The config-agent ServiceAccount reads the desired ConfigMap and patches
+    # only its own Pod ack.
+    serviceAccountName: pgbouncer-agent
+    imagePullSecrets: []
+    nodeSelector: {}
+    affinity: {}
+    tolerations: []
+    topologySpreadConstraints: []
+    priorityClassName: ""
+    # Standard Kubernetes values include PreemptLowerPriority and Never.
+    preemptionPolicy: PreemptLowerPriority
+    # runtimeClassName, schedulerName, hostAliases, hostname, subdomain,
+    # dnsConfig, and readinessGates are optional standard Pod fields.
+    # runtimeClassName: gvisor
+    # schedulerName: custom-scheduler
+    hostAliases: []
+    dnsPolicy: ClusterFirst
+    # dnsConfig:
+    #   nameservers: ["10.100.0.10"]
+    #   searches: ["example.test"]
+    #   options:
+    #     - name: ndots
+    #       value: "2"
+    # hostname: ""
+    # subdomain: ""
+    readinessGates: []
+    enableServiceLinks: false
+    podSecurityContext:
+      runAsNonRoot: true
+      runAsUser: 65532
+      runAsGroup: 65532
+      seccompProfile:
+        type: RuntimeDefault
+    # Standard settings for the operator-owned PgBouncer container. Its image
+    # and required config/socket mounts remain operator-owned.
+    imagePullPolicy: IfNotPresent
+    command: []
+    args: []
+    workingDir: ""
+    env: []
+    envFrom: []
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        memory: 256Mi
+    containerSecurityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: ["ALL"]
+    # The defaults are TCP probes on the effective listen_port. Set a standard
+    # Probe here only when the environment needs another check.
+    # livenessProbe: {}
+    # readinessProbe: {}
+    # startupProbe: {}
+    # lifecycle: {}
+    # Extra mounts may use only pgbouncer.volumes. The operator's config,
+    # manager-secret, user-secret, and socket names/paths are reserved.
+    volumeMounts: []
+    # Extra init containers run before agent-init. Sidecars run after the
+    # operator-owned agent. Their names and volume mounts cannot collide with
+    # pgbouncer, agent, agent-init, or any operator-owned volume.
+    extraInitContainers: []
+    sidecars: []
+    volumes: []
+    # Optional per-role PDB. Set exactly one of minAvailable/maxUnavailable.
+    podDisruptionBudget:
+      # minAvailable: 1 # Use this instead of maxUnavailable, never both.
+      maxUnavailable: 1
+      unhealthyPodEvictionPolicy: IfHealthyBudget
 
-    # Role config deep-merges on top of the common config above. Each role can
-    # also provide a workload block with the same fields as common workload.
+    # Role config deep-merges on top of the common config above. The same
+    # Deployment/Pod/PgBouncer fields may appear directly in each role.
     writer:
       config:
         pgbouncer:
           default_pool_size: "50"
-      workload:
-        # Role-specific Deployment/Pod overrides go here.
-        replicas: 2
+      # Role-specific Deployment/Pod overrides go here.
+      replicas: 2
     reader:
       config:
         pgbouncer:
           default_pool_size: "100"
-      workload:
-        replicas: 2
+      replicas: 2
 
   services:
     # These are fixed Services. Their selectors and targetPort are always the

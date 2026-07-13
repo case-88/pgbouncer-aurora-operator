@@ -65,9 +65,9 @@ func sampleCR() *v1alpha1.PgBouncerAurora {
 		Spec: v1alpha1.PgBouncerAuroraSpec{
 			Agent: v1alpha1.AgentSpec{Image: "agent:test"},
 			PgBouncer: v1alpha1.PgBouncerSpec{
-				Image:    "pgbouncer:test",
-				Workload: v1alpha1.WorkloadSpec{Replicas: &common},
-				Reader:   v1alpha1.RoleOverrideSpec{Workload: v1alpha1.WorkloadSpec{Replicas: &readers}},
+				Image:        "pgbouncer:test",
+				WorkloadSpec: v1alpha1.WorkloadSpec{Replicas: &common},
+				Reader:       v1alpha1.RoleOverrideSpec{WorkloadSpec: v1alpha1.WorkloadSpec{Replicas: &readers}},
 			},
 		},
 	}
@@ -218,6 +218,10 @@ func TestRenderedSidecarWiring(t *testing.T) {
 	cr := sampleCR()
 	cr.Spec.Secrets.Manager = "sample-manager"
 	cr.Spec.Secrets.User = "sample-userlist"
+	cr.Spec.Agent.ImagePullPolicy = corev1.PullAlways
+	cr.Spec.Agent.Resources = corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("50m")},
+	}
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
 	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
 		t.Fatalf("ensure: %v", err)
@@ -273,10 +277,17 @@ func TestRenderedSidecarWiring(t *testing.T) {
 	// Both Secrets are mounted (init + sidecar), and the socket is shared with
 	// pgbouncer.
 	for _, c := range []string{"agent-init", "agent"} {
-		if got := mountPath(container(c), "manager-secret"); got != contract.SecretMountManager {
+		agentContainer := container(c)
+		if agentContainer.ImagePullPolicy != corev1.PullAlways || agentContainer.Resources.Requests.Cpu().String() != "50m" {
+			t.Fatalf("%s must use the shared agent image settings: %#v", c, agentContainer)
+		}
+		if agentContainer.SecurityContext == nil || agentContainer.SecurityContext.AllowPrivilegeEscalation == nil || *agentContainer.SecurityContext.AllowPrivilegeEscalation {
+			t.Fatalf("%s must retain operator-owned security defaults: %#v", c, agentContainer.SecurityContext)
+		}
+		if got := mountPath(agentContainer, "manager-secret"); got != contract.SecretMountManager {
 			t.Fatalf("%s manager secret mount = %q, want %q", c, got, contract.SecretMountManager)
 		}
-		if got := mountPath(container(c), "user-secret"); got != contract.SecretMountUser {
+		if got := mountPath(agentContainer, "user-secret"); got != contract.SecretMountUser {
 			t.Fatalf("%s user secret mount = %q, want %q", c, got, contract.SecretMountUser)
 		}
 	}
@@ -550,7 +561,7 @@ func TestEnsureWorkloadsMergesRoleTemplatesAndPDB(t *testing.T) {
 	revisionHistory := int32(4)
 	minAvailable := intstr.FromInt(1)
 	cr.Spec.PgBouncer.Config.PgBouncer = map[string]string{"listen_port": "6432"}
-	cr.Spec.PgBouncer.Workload = v1alpha1.WorkloadSpec{
+	cr.Spec.PgBouncer.WorkloadSpec = v1alpha1.WorkloadSpec{
 		Replicas:             int32Ptr(2),
 		MinReadySeconds:      &minReady,
 		RevisionHistoryLimit: &revisionHistory,
@@ -573,19 +584,17 @@ func TestEnsureWorkloadsMergesRoleTemplatesAndPDB(t *testing.T) {
 			Image:        "metrics:test",
 			VolumeMounts: []corev1.VolumeMount{{Name: "scratch", MountPath: "/scratch"}},
 		}},
-		PgBouncer: v1alpha1.PgBouncerContainerSpec{
-			Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}},
-			Env:       []corev1.EnvVar{{Name: "LOG_LEVEL", Value: "info"}},
-			VolumeMounts: []corev1.VolumeMount{{
-				Name: "scratch", MountPath: "/var/lib/pgbouncer-scratch",
-			}},
-		},
+		Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}},
+		Env:       []corev1.EnvVar{{Name: "LOG_LEVEL", Value: "info"}},
+		VolumeMounts: []corev1.VolumeMount{{
+			Name: "scratch", MountPath: "/var/lib/pgbouncer-scratch",
+		}},
 		PodDisruptionBudget: &v1alpha1.PodDisruptionBudgetSpec{MinAvailable: &minAvailable},
 	}
 	readerReplicas := int32(4)
 	cr.Spec.PgBouncer.Reader = v1alpha1.RoleOverrideSpec{
 		Config: v1alpha1.PgBouncerConfigSpec{PgBouncer: map[string]string{"listen_port": "7432"}},
-		Workload: v1alpha1.WorkloadSpec{
+		WorkloadSpec: v1alpha1.WorkloadSpec{
 			Replicas: &readerReplicas,
 			PodMetadata: v1alpha1.TemplateMetadataSpec{
 				Labels: map[string]string{"traffic": "read"},
@@ -706,7 +715,7 @@ func TestEnsureWorkloadsRendersFullServiceTemplate(t *testing.T) {
 func TestEnsureWorkloadsPreflightRejectsConflictsWithoutWrites(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
-	cr.Spec.PgBouncer.Reader.Workload.Volumes = []corev1.Volume{{Name: "config"}}
+	cr.Spec.PgBouncer.Reader.Volumes = []corev1.Volume{{Name: "config"}}
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
 
 	err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr))
@@ -730,7 +739,7 @@ func TestEnsureWorkloadsRejectsUnsafeDeploymentAndServiceTemplates(t *testing.T)
 		{
 			name: "recreate strategy",
 			mutate: func(cr *v1alpha1.PgBouncerAurora) {
-				cr.Spec.PgBouncer.Workload.Strategy = &appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType}
+				cr.Spec.PgBouncer.Strategy = &appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType}
 			},
 		},
 		{

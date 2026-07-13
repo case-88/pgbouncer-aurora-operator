@@ -2,11 +2,60 @@
 package v1alpha1
 
 import (
+	"encoding/json"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+func TestPgBouncerSpecInlinesWorkloadFields(t *testing.T) {
+	commonReplicas := int32(2)
+	readerReplicas := int32(3)
+	spec := PgBouncerSpec{
+		Image: "pgbouncer:test",
+		WorkloadSpec: WorkloadSpec{
+			Replicas: &commonReplicas,
+			Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")},
+			},
+		},
+		Reader: RoleOverrideSpec{WorkloadSpec: WorkloadSpec{Replicas: &readerReplicas}},
+	}
+
+	encoded, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatalf("marshal pgbouncer spec: %v", err)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &raw); err != nil {
+		t.Fatalf("unmarshal pgbouncer spec: %v", err)
+	}
+	if _, found := raw["workload"]; found {
+		t.Fatalf("workload must not be a public JSON level: %s", encoded)
+	}
+	if _, found := raw["replicas"]; !found {
+		t.Fatalf("common replicas must be inline: %s", encoded)
+	}
+	if _, found := raw["resources"]; !found {
+		t.Fatalf("common resources must be inline: %s", encoded)
+	}
+	if _, found := raw["pgbouncer"]; found {
+		t.Fatalf("container settings must not create a nested pgbouncer block: %s", encoded)
+	}
+
+	var reader map[string]json.RawMessage
+	if err := json.Unmarshal(raw["reader"], &reader); err != nil {
+		t.Fatalf("unmarshal reader override: %v", err)
+	}
+	if _, found := reader["workload"]; found {
+		t.Fatalf("reader workload must not be a public JSON level: %s", raw["reader"])
+	}
+	if _, found := reader["replicas"]; !found {
+		t.Fatalf("reader replicas must be inline: %s", raw["reader"])
+	}
+}
 
 // A DeepCopy must share no reference fields with its original: mutating
 // the original after the copy must never leak into the copy.
@@ -18,24 +67,27 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 	original := &PgBouncerAurora{
 		ObjectMeta: metav1.ObjectMeta{Name: "sample", Labels: map[string]string{"a": "1"}},
 		Spec: PgBouncerAuroraSpec{
+			Agent: AgentSpec{Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("50m")},
+			}},
 			PgBouncer: PgBouncerSpec{
 				Config: PgBouncerConfigSpec{
 					PgBouncer: map[string]string{"pool_mode": "transaction"},
 					Database:  map[string]string{"load_balance_hosts": "round-robin"},
 				},
-				Workload: WorkloadSpec{
+				WorkloadSpec: WorkloadSpec{
 					Replicas:            &replicas,
 					NodeSelector:        map[string]string{"topology.kubernetes.io/zone": "a"},
 					ImagePullSecrets:    []corev1.LocalObjectReference{{Name: "registry"}},
 					DeploymentMetadata:  TemplateMetadataSpec{Labels: map[string]string{"team": "db"}},
-					PgBouncer:           PgBouncerContainerSpec{Env: []corev1.EnvVar{{Name: "LOG_LEVEL", Value: "info"}}},
+					Env:                 []corev1.EnvVar{{Name: "LOG_LEVEL", Value: "info"}},
 					Volumes:             []corev1.Volume{{Name: "scratch"}},
 					ExtraInitContainers: []corev1.Container{{Name: "prepare", Image: "tool:test"}},
 					Sidecars:            []corev1.Container{{Name: "metrics", Image: "metrics:test"}},
 				},
 				Reader: RoleOverrideSpec{
-					Config:   PgBouncerConfigSpec{Database: map[string]string{"server_login_retry": "1"}},
-					Workload: WorkloadSpec{PodMetadata: TemplateMetadataSpec{Annotations: map[string]string{"role": "reader"}}},
+					Config:       PgBouncerConfigSpec{Database: map[string]string{"server_login_retry": "1"}},
+					WorkloadSpec: WorkloadSpec{PodMetadata: TemplateMetadataSpec{Annotations: map[string]string{"role": "reader"}}},
 				},
 			},
 		},
@@ -68,12 +120,13 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 
 	original.Spec.PgBouncer.Config.PgBouncer["pool_mode"] = "session"
 	original.Spec.PgBouncer.Reader.Config.Database["server_login_retry"] = "9"
-	*original.Spec.PgBouncer.Workload.Replicas = 9
-	original.Spec.PgBouncer.Workload.NodeSelector["topology.kubernetes.io/zone"] = "b"
-	original.Spec.PgBouncer.Workload.DeploymentMetadata.Labels["team"] = "platform"
-	original.Spec.PgBouncer.Workload.PgBouncer.Env[0].Value = "debug"
-	original.Spec.PgBouncer.Workload.ExtraInitContainers[0].Image = "changed:test"
-	original.Spec.PgBouncer.Reader.Workload.PodMetadata.Annotations["role"] = "changed"
+	*original.Spec.PgBouncer.Replicas = 9
+	original.Spec.PgBouncer.NodeSelector["topology.kubernetes.io/zone"] = "b"
+	original.Spec.PgBouncer.DeploymentMetadata.Labels["team"] = "platform"
+	original.Spec.PgBouncer.Env[0].Value = "debug"
+	original.Spec.PgBouncer.ExtraInitContainers[0].Image = "changed:test"
+	original.Spec.PgBouncer.Reader.PodMetadata.Annotations["role"] = "changed"
+	original.Spec.Agent.Resources.Requests[corev1.ResourceCPU] = resource.MustParse("100m")
 	original.Status.Topology.Readers[0] = "mutated"
 	original.Status.Topology.Health["db-0"] = InstanceHealthStatus{Phase: HealthUnhealthy}
 	original.Status.Topology.Streaks.ReaderMissing["db-2"] = 9
@@ -88,23 +141,26 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 	if copied.Spec.PgBouncer.Reader.Config.Database["server_login_retry"] != "1" {
 		t.Fatalf("role override map leaked")
 	}
-	if *copied.Spec.PgBouncer.Workload.Replicas != 2 {
+	if *copied.Spec.PgBouncer.Replicas != 2 {
 		t.Fatalf("replicas pointer leaked")
 	}
-	if copied.Spec.PgBouncer.Workload.NodeSelector["topology.kubernetes.io/zone"] != "a" {
+	if copied.Spec.PgBouncer.NodeSelector["topology.kubernetes.io/zone"] != "a" {
 		t.Fatalf("workload node selector leaked")
 	}
-	if copied.Spec.PgBouncer.Workload.DeploymentMetadata.Labels["team"] != "db" {
+	if copied.Spec.PgBouncer.DeploymentMetadata.Labels["team"] != "db" {
 		t.Fatalf("workload deployment labels leaked")
 	}
-	if copied.Spec.PgBouncer.Workload.PgBouncer.Env[0].Value != "info" {
+	if copied.Spec.PgBouncer.Env[0].Value != "info" {
 		t.Fatalf("container environment leaked")
 	}
-	if copied.Spec.PgBouncer.Workload.ExtraInitContainers[0].Image != "tool:test" {
+	if copied.Spec.PgBouncer.ExtraInitContainers[0].Image != "tool:test" {
 		t.Fatalf("extra init container leaked")
 	}
-	if copied.Spec.PgBouncer.Reader.Workload.PodMetadata.Annotations["role"] != "reader" {
+	if copied.Spec.PgBouncer.Reader.PodMetadata.Annotations["role"] != "reader" {
 		t.Fatalf("role workload metadata leaked")
+	}
+	if got := copied.Spec.Agent.Resources.Requests.Cpu().String(); got != "50m" {
+		t.Fatalf("agent resources leaked: %s", got)
 	}
 	if copied.Status.Topology.Readers[0] != "db-0" {
 		t.Fatalf("readers slice leaked")
