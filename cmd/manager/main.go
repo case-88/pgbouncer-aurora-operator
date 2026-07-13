@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"os"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
+	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -42,6 +44,8 @@ func main() {
 	var rdsRefreshInterval, rdsBlueGreenInterval, rdsUrgentInterval, rdsAPITimeout time.Duration
 	var baseInterval, discoveryInterval, discoveryTimeout, monitorInterval, monitorTimeout time.Duration
 	var watchNamespace, watchNames, rdsAPIRegion string
+	var operatorID, leaderElectionID string
+	var claimTTL, claimRenew time.Duration
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "metrics endpoint address")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "health probe endpoint address")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", true, "enable leader election")
@@ -64,6 +68,17 @@ func main() {
 		"restrict the operator to one namespace (empty = all namespaces)")
 	flag.StringVar(&watchNames, "watch-names", "",
 		"comma-separated CR names to manage (empty = every PgBouncerAurora)")
+	// Runtime ownership (plan 7-10): identity auto-derives from the Pod ->
+	// ReplicaSet -> Deployment owner chain; both overrides are required
+	// together only when that chain is unreadable (e.g. running off-cluster).
+	flag.StringVar(&operatorID, "operator-id", "",
+		"explicit operator Deployment identity (<namespace>/<deployment>); required together with --leader-election-id when the owner chain is unreadable")
+	flag.StringVar(&leaderElectionID, "leader-election-id", "",
+		"explicit leader-election Lease name; required together with --operator-id when the owner chain is unreadable")
+	flag.DurationVar(&claimTTL, "claim-ttl", appruntime.DefaultClaimTTL,
+		"per-CR runtime ownership claim Lease TTL (minimum 10s)")
+	flag.DurationVar(&claimRenew, "claim-renew", appruntime.DefaultClaimRenew,
+		"claim heartbeat cadence (minimum 1s, clamped to half the TTL)")
 	flag.IntVar(&rdsRatePerSecond, "rds-api-per-second", observe.DefaultRDSRatePerSecond,
 		"operator-wide ceiling on synchronous RDS API observations per second")
 	flag.StringVar(&rdsAPIRegion, "rds-api-region", "",
@@ -93,11 +108,41 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Runtime ownership identity (plan 7-10): the operator is its Deployment,
+	// not its Pod — rolling-update Pods share one identity so claims survive
+	// updates without handoff. Different Deployments get different
+	// leader-election Leases (each boots normally); the per-CR claim Lease
+	// then picks the actual manager. An unreadable owner chain never falls
+	// back to a shared identity: both overrides or exit.
+	if !enableLeaderElection {
+		setupLog.Error(nil, "--leader-elect=false is incompatible with runtime ownership claims")
+		os.Exit(1)
+	}
+	restConfig := ctrl.GetConfigOrDie()
+	directClient, err := crclient.New(restConfig, crclient.Options{Scheme: scheme})
+	if err != nil {
+		setupLog.Error(err, "direct client")
+		os.Exit(1)
+	}
+	resolvedOperatorID, resolvedElectionID, identityErr := appruntime.ResolveOperatorIdentity(
+		context.Background(), directClient, os.Getenv("POD_NAMESPACE"), os.Getenv("POD_NAME"))
+	if operatorID != "" {
+		resolvedOperatorID = operatorID
+	}
+	if leaderElectionID != "" {
+		resolvedElectionID = leaderElectionID
+	}
+	if resolvedOperatorID == "" || resolvedElectionID == "" {
+		setupLog.Error(identityErr, "operator identity unresolved: set both --operator-id and --leader-election-id")
+		os.Exit(1)
+	}
+	setupLog.Info("operator identity resolved", "operatorID", resolvedOperatorID, "leaderElectionID", resolvedElectionID)
+
 	managerOptions := ctrl.Options{
 		Scheme:                  scheme,
 		Metrics:                 metricsserver.Options{BindAddress: metricsAddr},
 		LeaderElection:          enableLeaderElection,
-		LeaderElectionID:        "pgbouncer-aurora-operator",
+		LeaderElectionID:        resolvedElectionID,
 		HealthProbeBindAddress:  probeAddr,
 		LeaderElectionNamespace: os.Getenv("POD_NAMESPACE"),
 	}
@@ -108,7 +153,7 @@ func main() {
 			DefaultNamespaces: map[string]cache.Config{watchNamespace: {}},
 		}
 	}
-	manager, err := ctrl.NewManager(ctrl.GetConfigOrDie(), managerOptions)
+	manager, err := ctrl.NewManager(restConfig, managerOptions)
 	if err != nil {
 		setupLog.Error(err, "manager")
 		os.Exit(1)
@@ -134,10 +179,20 @@ func main() {
 		Namespace: os.Getenv("POD_NAMESPACE"),
 		PodName:   os.Getenv("POD_NAME"),
 	}
+	// The claim manager reads Leases with the uncached client — holder and
+	// expiry judgments on a stale read could run two writers concurrently.
+	claims := &appruntime.OperatorClaims{
+		Client:     directClient,
+		OperatorID: resolvedOperatorID,
+		Now:        time.Now,
+		TTL:        claimTTL,
+		Renew:      claimRenew,
+	}
 	scheduler := &appruntime.Scheduler{
 		Client:            manager.GetClient(),
 		RDS:               rdsDiscovery,
 		ManagerSelf:       managerSelf,
+		Claims:            claims,
 		Now:               time.Now,
 		BaseInterval:      baseInterval,
 		DiscoveryInterval: discoveryInterval,
@@ -148,6 +203,7 @@ func main() {
 		Client:     manager.GetClient(),
 		Workers:    workers,
 		WatchNames: managedNames,
+		Claims:     claims,
 		Observer: observe.Observer{
 			Client: manager.GetClient(),
 			SQL:    observe.SQLDiscovery{Client: manager.GetClient(), Timeout: discoveryTimeout},

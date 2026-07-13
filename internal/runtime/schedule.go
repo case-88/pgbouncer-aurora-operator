@@ -44,7 +44,12 @@ type Scheduler struct {
 	Client      client.Client
 	RDS         observe.RDSObserver
 	ManagerSelf observe.ManagerSelfReader
-	Now         func() time.Time
+	// Claims, when set, is the same runtime ownership permit the pump uses
+	// (plan 7-10): the tick renews/acquires claims on its own cadence and
+	// runs discovery/monitor enqueue, RDS refresh, and status.rds writes
+	// only for CRs this operator holds.
+	Claims *OperatorClaims
+	Now    func() time.Time
 	// BaseInterval is the fixed tick (--base-interval, default 1s);
 	// DiscoveryInterval and MonitorInterval are independent per-CR due
 	// cadences for SQL discovery and direct health probes.
@@ -136,10 +141,42 @@ func (s *Scheduler) tick(ctx context.Context) {
 		log.FromContext(ctx).Error(err, "schedule: list CRs")
 		return
 	}
+	// Runtime ownership gate (plan 7-10): renew/acquire claims on their own
+	// cadence, then run every scheduled worker only for the CRs this
+	// operator holds. A foreign or unclaimable CR gets no enqueue, no RDS
+	// spend, and no status write from this Deployment.
+	crs = s.claimedOnly(ctx, crs, now)
 	s.initializeUpgradeLifecycle(ctx, crs, now)
 	s.enqueueCronUpgradeTriggers(ctx, crs, now)
 	s.enqueueDue(crs, now)
 	s.refreshRDS(ctx, crs, now)
+}
+
+// claimedOnly synchronizes the ownership claims — at most one Lease round per
+// CR per renew interval — and filters to the CRs this operator holds. Without
+// a claim manager every CR passes through (single-operator deployment).
+func (s *Scheduler) claimedOnly(ctx context.Context, crs []v1alpha1.PgBouncerAurora, now time.Time) []v1alpha1.PgBouncerAurora {
+	if s.Claims == nil {
+		return crs
+	}
+	held := make([]v1alpha1.PgBouncerAurora, 0, len(crs))
+	for i := range crs {
+		cr := &crs[i]
+		key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
+		if s.Claims.SyncDue(key, now) {
+			if ok, err := s.Claims.Permit(ctx, cr); err != nil {
+				// Fail-closed: an unreadable Lease stops this CR's workers.
+				log.FromContext(ctx).Error(err, "schedule: claim sync", "cr", cr.Name)
+				continue
+			} else if !ok {
+				continue
+			}
+		} else if !s.Claims.StillHeld(key) {
+			continue
+		}
+		held = append(held, *cr)
+	}
+	return held
 }
 
 func (s *Scheduler) now() time.Time {

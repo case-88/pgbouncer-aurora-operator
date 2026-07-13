@@ -111,11 +111,17 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 				RefreshedAt: &refreshedAt,
 				Instances:   map[string]RDSInstanceStatus{"db-2": {DBI: "db-OLD", Status: "available"}},
 			},
+			OperatorClaim: OperatorClaimStatus{
+				OperatorID: "default/op-a",
+				LeaseName:  "sample-claim",
+				ClaimedAt:  &refreshedAt,
+			},
 			Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}},
 		},
 	}
 
 	originalHealthObservedAt := original.Status.Topology.Health["db-0"].LastObservedAt
+	originalClaimedAt := original.Status.OperatorClaim.ClaimedAt
 	copied := original.DeepCopy()
 
 	original.Spec.PgBouncer.Config.PgBouncer["pool_mode"] = "session"
@@ -185,6 +191,9 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 	}
 	if copied.Status.RDS.RefreshedAt == original.Status.RDS.RefreshedAt {
 		t.Fatalf("rds cache refreshedAt pointer must be deep-copied, not shared")
+	}
+	if copied.Status.OperatorClaim.ClaimedAt == originalClaimedAt {
+		t.Fatalf("operator claim claimedAt pointer must be deep-copied, not shared")
 	}
 	if copied.Status.Conditions[0].Status != metav1.ConditionTrue {
 		t.Fatalf("conditions leaked")

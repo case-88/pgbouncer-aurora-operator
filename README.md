@@ -111,6 +111,32 @@ health/missing counter와 active window coordinate만 restart-safe decision fact
 state change, published generation, hold/freeze, observation failure처럼 운영자가
 행동할 사건만 구조화 field와 함께 기록합니다.
 
+## 운영 오너십 (multi-operator)
+
+같은 namespace에 shared operator와 dedicated operator를 섞어 배포할 수 있습니다.
+Kubernetes ownerReference는 CR과 자식 리소스의 관계이고, 그 위에 CR별
+**runtime ownership claim**(Lease)이 어느 operator Deployment가 그 CR의 observe
+워커·RDS 호출·status/child write를 실행하는지 정합니다.
+
+- 같은 Deployment의 replica들은 Deployment별 leader-election Lease를 공유해
+  leader 하나만 scheduler/reconcile을 실행합니다. 서로 다른 Deployment는 서로
+  다른 leader-election Lease로 각각 정상 기동합니다.
+- operator identity는 Pod가 아니라 Deployment입니다
+  (`<pod namespace>/<deployment name>`, Pod→ReplicaSet→Deployment owner chain에서
+  자동 유도). rolling update의 old/new Pod는 같은 identity라 claim handoff가
+  없습니다. chain을 읽지 못하면 `--operator-id`와 `--leader-election-id`를 둘 다
+  명시해야 하며, 아니면 startup error입니다(`--leader-elect=false`도 거부).
+- CR claim Lease는 `<cr>-claim`(TTL 60s, renew 10s)이고 CR의 controller
+  ownerReference와 `pgbouncer-aurora.io/claim=true` label을 가집니다. holder가
+  아닌 operator는 그 CR에 대해 enqueue도 RDS 호출도 write도 하지 않습니다.
+  `status.operatorClaim`은 마지막 acquire/takeover 기록일 뿐 판단 입력이
+  아니고, heartbeat renew는 status를 건드리지 않습니다.
+- **handoff**: watch 범위가 겹치면 먼저 유효 claim을 가진 Deployment가 계속
+  관리합니다. 즉시 인계는 기존 Deployment를 중지하거나 해당 CR을 watch 범위에서
+  뺀 뒤 `kubectl -n <cr-namespace> delete lease <cr>-claim`을 실행합니다. 비정상
+  종료 시 최대 인계 지연은 TTL + scheduler tick입니다. `--watch-names`가 의도한
+  관리 범위의 1차 경계이고 Lease는 중복 write를 막는 최종 안전장치입니다.
+
 ## 개발
 
 ```bash

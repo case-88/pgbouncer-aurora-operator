@@ -46,6 +46,21 @@ spec:
             - --watch-namespace=$(POD_NAMESPACE)
             # Empty means manage every PgBouncerAurora in watch-namespace.
             - --watch-names=
+            # Runtime ownership (plan 7-10). The operator identity auto-derives
+            # from the Pod -> ReplicaSet -> Deployment owner chain via POD_NAME/
+            # POD_NAMESPACE, so these two stay empty in-cluster. Set BOTH only
+            # when that chain is unreadable (off-cluster runs); the operator
+            # exits rather than falling back to a shared identity, and
+            # --leader-elect=false is likewise a startup error. Each Deployment
+            # gets its own leader-election Lease; the per-CR claim Lease
+            # (<cr>-claim, TTL 60s / renew 10s) then picks the one Deployment
+            # that runs a CR's workers when watch scopes overlap. Planned
+            # handoff: stop (or unscope) the old Deployment, then
+            # `kubectl -n <cr-namespace> delete lease <cr>-claim`.
+            - --operator-id=
+            - --leader-election-id=
+            - --claim-ttl=60s
+            - --claim-renew=10s
             - --workers=4
             # Central scheduling and direct Aurora SQL checks.
             - --base-interval=1s

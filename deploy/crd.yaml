@@ -24235,6 +24235,27 @@ spec:
               observedGeneration:
                 format: int64
                 type: integer
+              operatorClaim:
+                description: |-
+                  OperatorClaim is the human-visible record of the last runtime
+                  ownership acquire/takeover. The claim Lease is the source of truth;
+                  this field is never a decision input, and heartbeat renewals do not
+                  touch it (plan 7-10).
+                properties:
+                  claimedAt:
+                    description: ClaimedAt is when this operator acquired or took
+                      over the claim.
+                    format: date-time
+                    type: string
+                  leaseName:
+                    description: LeaseName is the claim Lease in the CR's namespace.
+                    type: string
+                  operatorID:
+                    description: |-
+                      OperatorID is the claiming Deployment's identity
+                      (<pod namespace>/<deployment name>).
+                    type: string
+                type: object
               rds:
                 description: |-
                   RDSCacheStatus is the durable RDS cache the central worker fills. It is a

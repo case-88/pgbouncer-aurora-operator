@@ -339,8 +339,25 @@ type PgBouncerAuroraStatus struct {
 	RDSObservation RDSOutcomeStatus   `json:"rdsObservation,omitempty"`
 	RDS            RDSCacheStatus     `json:"rds,omitempty"`
 	AgentUpgrade   AgentUpgradeStatus `json:"agentUpgrade,omitempty"`
+	// OperatorClaim is the human-visible record of the last runtime
+	// ownership acquire/takeover. The claim Lease is the source of truth;
+	// this field is never a decision input, and heartbeat renewals do not
+	// touch it (plan 7-10).
+	OperatorClaim OperatorClaimStatus `json:"operatorClaim,omitempty"`
 
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// OperatorClaimStatus records which operator Deployment last acquired or
+// took over this CR's runtime ownership claim.
+type OperatorClaimStatus struct {
+	// OperatorID is the claiming Deployment's identity
+	// (<pod namespace>/<deployment name>).
+	OperatorID string `json:"operatorID,omitempty"`
+	// LeaseName is the claim Lease in the CR's namespace.
+	LeaseName string `json:"leaseName,omitempty"`
+	// ClaimedAt is when this operator acquired or took over the claim.
+	ClaimedAt *metav1.Time `json:"claimedAt,omitempty"`
 }
 
 // TopologyStatus is the arbitrated topology view.

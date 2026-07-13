@@ -4,14 +4,23 @@ package runtime
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
+	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	apitypes "k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
@@ -386,5 +395,289 @@ func TestSchedulerWorkerFillsStatusRDS(t *testing.T) {
 	}
 	if cache.BluegreenRefreshedAt == nil {
 		t.Fatalf("a live B/G lookup must stamp its own window: %+v", cache)
+	}
+}
+
+// ---- Runtime ownership claim acceptance (plan 7-10) ----
+
+func claimScheme(t *testing.T) *k8sruntime.Scheme {
+	t.Helper()
+	scheme := schedulerScheme(t)
+	if err := coordinationv1.AddToScheme(scheme); err != nil {
+		t.Fatalf("coordination scheme: %v", err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("core scheme: %v", err)
+	}
+	if err := appsv1.AddToScheme(scheme); err != nil {
+		t.Fatalf("apps scheme: %v", err)
+	}
+	return scheme
+}
+
+func claimCR(uid string) *v1alpha1.PgBouncerAurora {
+	return &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "default", Name: "sample", UID: apitypes.UID(uid),
+	}}
+}
+
+func newClaims(c client.Client, operatorID string, now *time.Time) *OperatorClaims {
+	return &OperatorClaims{
+		Client:     c,
+		OperatorID: operatorID,
+		Now:        func() time.Time { return *now },
+	}
+}
+
+// (2) Two operator Deployment identities over one CR: exactly one performs
+// the CR's work; the other skips — both in the pump permit and in the
+// scheduler's claim gate.
+func TestClaimTwoIdentitiesOneHolder(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	cr := claimCR("uid-1")
+	c := fake.NewClientBuilder().WithScheme(claimScheme(t)).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(cr).Build()
+
+	a := newClaims(c, "default/op-a", &now)
+	b := newClaims(c, "default/op-b", &now)
+
+	if held, err := a.Permit(context.Background(), cr); err != nil || !held {
+		t.Fatalf("first operator must claim an absent lease: held=%v err=%v", held, err)
+	}
+	if held, err := b.Permit(context.Background(), cr); err != nil || held {
+		t.Fatalf("a foreign valid claim must be skipped without error: held=%v err=%v", held, err)
+	}
+
+	// The scheduler gate mirrors the permit: only the holder keeps the CR.
+	sa := &Scheduler{Claims: a, Now: func() time.Time { return now }}
+	sb := &Scheduler{Claims: b, Now: func() time.Time { return now }}
+	if got := sa.claimedOnly(context.Background(), []v1alpha1.PgBouncerAurora{*cr}, now); len(got) != 1 {
+		t.Fatalf("the holder's scheduler must keep the CR: %d", len(got))
+	}
+	if got := sb.claimedOnly(context.Background(), []v1alpha1.PgBouncerAurora{*cr}, now); len(got) != 0 {
+		t.Fatalf("a non-holder's scheduler must drop the CR: %d", len(got))
+	}
+
+	// status.operatorClaim records the holder, not the skipper.
+	got := &v1alpha1.PgBouncerAurora{}
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sample"}, got); err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.Status.OperatorClaim.OperatorID != "default/op-a" {
+		t.Fatalf("claim record = %+v", got.Status.OperatorClaim)
+	}
+}
+
+// (3) An expired lease (or a deleted one) hands over without generation
+// regression: the new Deployment takes over and records itself.
+func TestClaimExpiredLeaseTakenOver(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	cr := claimCR("uid-1")
+	c := fake.NewClientBuilder().WithScheme(claimScheme(t)).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(cr).Build()
+
+	a := newClaims(c, "default/op-a", &now)
+	if held, _ := a.Permit(context.Background(), cr); !held {
+		t.Fatal("initial claim")
+	}
+
+	// Beyond the TTL with no renew: a second Deployment takes over.
+	later := now.Add(DefaultClaimTTL + time.Second)
+	b := newClaims(c, "default/op-b", &later)
+	if held, err := b.Permit(context.Background(), cr); err != nil || !held {
+		t.Fatalf("an expired claim must be taken over: held=%v err=%v", held, err)
+	}
+	got := &v1alpha1.PgBouncerAurora{}
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sample"}, got); err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.Status.OperatorClaim.OperatorID != "default/op-b" {
+		t.Fatalf("takeover must record the new holder: %+v", got.Status.OperatorClaim)
+	}
+
+	// Manual lease delete: the next permit re-creates (planned handoff).
+	lease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: ClaimLeaseName("sample")}}
+	if err := c.Delete(context.Background(), lease); err != nil {
+		t.Fatalf("delete lease: %v", err)
+	}
+	evenLater := later.Add(DefaultClaimRenew + time.Second)
+	cNow := evenLater
+	aAgain := newClaims(c, "default/op-a", &cNow)
+	if held, err := aAgain.Permit(context.Background(), cr); err != nil || !held {
+		t.Fatalf("a deleted lease must be claimable immediately: held=%v err=%v", held, err)
+	}
+}
+
+// (4) A same-name CR recreated with a new UID: the old CR's lease is stale
+// regardless of its renew time — the new CR replaces it immediately.
+func TestClaimStaleUIDReplacedImmediately(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	old := claimCR("uid-old")
+	c := fake.NewClientBuilder().WithScheme(claimScheme(t)).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(old).Build()
+
+	a := newClaims(c, "default/op-a", &now)
+	if held, _ := a.Permit(context.Background(), old); !held {
+		t.Fatal("initial claim")
+	}
+
+	// The CR is recreated (new UID) while the old lease is still VALID.
+	recreated := claimCR("uid-new")
+	b := newClaims(c, "default/op-b", &now)
+	if held, err := b.Permit(context.Background(), recreated); err != nil || !held {
+		t.Fatalf("a stale-UID lease must be replaced immediately: held=%v err=%v", held, err)
+	}
+}
+
+// (6) Heartbeat renewals touch the Lease only — no status churn.
+func TestClaimRenewMakesNoStatusWrite(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	cr := claimCR("uid-1")
+	c := fake.NewClientBuilder().WithScheme(claimScheme(t)).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(cr).Build()
+
+	a := newClaims(c, "default/op-a", &now)
+	if held, _ := a.Permit(context.Background(), cr); !held {
+		t.Fatal("initial claim")
+	}
+	first := &v1alpha1.PgBouncerAurora{}
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sample"}, first); err != nil {
+		t.Fatalf("get: %v", err)
+	}
+
+	// Past the renew interval: Permit renews the lease, not the status.
+	now = now.Add(DefaultClaimRenew + time.Second)
+	if held, err := a.Permit(context.Background(), cr); err != nil || !held {
+		t.Fatalf("renew: held=%v err=%v", held, err)
+	}
+	second := &v1alpha1.PgBouncerAurora{}
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sample"}, second); err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if !second.Status.OperatorClaim.ClaimedAt.Time.Equal(first.Status.OperatorClaim.ClaimedAt.Time) {
+		t.Fatalf("a heartbeat renew must not rewrite status.operatorClaim: %v -> %v",
+			first.Status.OperatorClaim.ClaimedAt, second.Status.OperatorClaim.ClaimedAt)
+	}
+	if second.ResourceVersion != first.ResourceVersion {
+		t.Fatalf("a heartbeat renew must not write the CR at all: rv %s -> %s", first.ResourceVersion, second.ResourceVersion)
+	}
+	lease := &coordinationv1.Lease{}
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: ClaimLeaseName("sample")}, lease); err != nil {
+		t.Fatalf("lease: %v", err)
+	}
+	if !lease.Spec.RenewTime.Time.Equal(now) {
+		t.Fatalf("the renew must advance the lease heartbeat: %v", lease.Spec.RenewTime)
+	}
+}
+
+// Fail-closed: a Lease API failure stops this CR's work (permit error) and
+// the scheduler gate drops the CR rather than guessing.
+func TestClaimAPIErrorFailsClosed(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	cr := claimCR("uid-1")
+	base := fake.NewClientBuilder().WithScheme(claimScheme(t)).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(cr).Build()
+	broken := interceptor.NewClient(base, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, isLease := obj.(*coordinationv1.Lease); isLease {
+				return errors.New("lease api unavailable")
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+
+	a := newClaims(broken, "default/op-a", &now)
+	if held, err := a.Permit(context.Background(), cr); err == nil || held {
+		t.Fatalf("an unreadable lease must fail closed: held=%v err=%v", held, err)
+	}
+	s := &Scheduler{Claims: a, Now: func() time.Time { return now.Add(DefaultClaimRenew + time.Second) }}
+	if got := s.claimedOnly(context.Background(), []v1alpha1.PgBouncerAurora{*cr}, now.Add(DefaultClaimRenew+time.Second)); len(got) != 0 {
+		t.Fatalf("the scheduler must drop a CR whose claim cannot be read: %d", len(got))
+	}
+}
+
+// (1)+identity: two Pods of one Deployment resolve to the same identity (a
+// rolling update keeps the claim without handoff); a broken owner chain is an
+// error, never a shared fallback identity.
+func TestResolveOperatorIdentity(t *testing.T) {
+	controller := true
+	deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: "ops", Name: "op-a", UID: "d1"}}
+	rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "ops", Name: "op-a-abc", UID: "rs1",
+		OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: "op-a", UID: "d1", Controller: &controller}},
+	}}
+	podA := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "ops", Name: "op-a-abc-111",
+		OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "op-a-abc", UID: "rs1", Controller: &controller}},
+	}}
+	podB := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "ops", Name: "op-a-abc-222",
+		OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "op-a-abc", UID: "rs1", Controller: &controller}},
+	}}
+	orphan := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ops", Name: "loner"}}
+	c := fake.NewClientBuilder().WithScheme(claimScheme(t)).
+		WithObjects(deployment, rs, podA, podB, orphan).Build()
+
+	idA, electionA, err := ResolveOperatorIdentity(context.Background(), c, "ops", "op-a-abc-111")
+	if err != nil {
+		t.Fatalf("pod A: %v", err)
+	}
+	idB, electionB, err := ResolveOperatorIdentity(context.Background(), c, "ops", "op-a-abc-222")
+	if err != nil {
+		t.Fatalf("pod B: %v", err)
+	}
+	if idA != "ops/op-a" || idA != idB || electionA != electionB {
+		t.Fatalf("one Deployment must be one identity: %q/%q %q/%q", idA, idB, electionA, electionB)
+	}
+
+	if _, _, err := ResolveOperatorIdentity(context.Background(), c, "ops", "loner"); err == nil {
+		t.Fatal("a pod without an owner chain must be an error, never a fallback identity")
+	}
+	if _, _, err := ResolveOperatorIdentity(context.Background(), c, "", ""); err == nil {
+		t.Fatal("missing POD_NAMESPACE/POD_NAME must be an error")
+	}
+}
+
+// ClaimLeaseName stays a DNS label for any CR name.
+func TestClaimLeaseNameBounded(t *testing.T) {
+	if got := ClaimLeaseName("sample"); got != "sample-claim" {
+		t.Fatalf("short name = %q", got)
+	}
+	long := strings.Repeat("x", 80)
+	got := ClaimLeaseName(long)
+	if len(got) > 63 || !strings.HasSuffix(got, "-claim") {
+		t.Fatalf("long name must stay a hashed DNS label: %q (len %d)", got, len(got))
+	}
+	if again := ClaimLeaseName(long); again != got {
+		t.Fatalf("hashing must be deterministic: %q vs %q", got, again)
+	}
+}
+
+// (5) A CR outside --watch-names gets neither a claim attempt nor any
+// scheduled work: the scope filter runs before the claim gate.
+func TestClaimSkipsCRsOutsideWatchScope(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	inScope := claimCR("uid-a")
+	outScope := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "default", Name: "other", UID: apitypes.UID("uid-b"),
+	}}
+	c := fake.NewClientBuilder().WithScheme(claimScheme(t)).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(inScope, outScope).Build()
+
+	claims := newClaims(c, "default/op-a", &now)
+	s := &Scheduler{Client: c, Claims: claims, WatchNames: []string{"sample"}, Now: func() time.Time { return now }}
+	crs, err := s.list(context.Background())
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	held := s.claimedOnly(context.Background(), crs, now)
+	if len(held) != 1 || held[0].Name != "sample" {
+		t.Fatalf("only the in-scope CR may be claimed: %+v", held)
+	}
+	// No claim Lease may exist for the out-of-scope CR.
+	lease := &coordinationv1.Lease{}
+	err = c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: ClaimLeaseName("other")}, lease)
+	if !apierrors.IsNotFound(err) {
+		t.Fatalf("an out-of-scope CR must never be claimed: err=%v", err)
 	}
 }

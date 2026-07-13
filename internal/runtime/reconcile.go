@@ -1,6 +1,8 @@
-// The reconcile pump: load -> observe -> decide -> apply -> requeue.
-// The body stays a call sequence — no scenario conditionals, no host
-// comparison, no state transitions, no retry policy.
+// The reconcile pump: load -> claim permit -> observe -> decide -> permit
+// recheck -> apply -> log -> requeue. The body stays a call sequence — no
+// scenario conditionals, no host comparison, no state transitions, no retry
+// policy. The claim permit is lifecycle coordination, not judgment: a CR
+// another operator Deployment holds is skipped whole, never re-decided.
 //
 // Boundary rule: this file never grows with scenario logic.
 // When a pass needs something new, it becomes a Decision field that apply
@@ -38,6 +40,10 @@ type Reconciler struct {
 	// Scheduler, when set, is registered by SetupWithManager: its tick
 	// source feeds the controller and its Runnable runs under the leader.
 	Scheduler *Scheduler
+	// Claims, when set, is the per-CR runtime ownership permit (plan 7-10):
+	// the pump starts no observe/RDS/apply work for a CR whose claim Lease
+	// another operator Deployment holds.
+	Claims *OperatorClaims
 }
 
 // Reconcile runs one pass: observe -> decide -> apply. Judgment lives in
@@ -50,6 +56,20 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
+	}
+
+	// Claim permit: fail-closed lifecycle coordination, before any observe
+	// worker, RDS call, or write starts. A CR held by another operator
+	// Deployment is a normal skip — the scheduler keeps watching the Lease
+	// for expiry, so no requeue is owed here.
+	if r.Claims != nil {
+		held, err := r.Claims.Permit(ctx, cr)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if !held {
+			return ctrl.Result{}, nil
+		}
 	}
 
 	snapshot, err := r.Observer.Observe(ctx, cr)
@@ -65,6 +85,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// A generic control output arms the next RequeueAfter pass with a
 		// monitor fact. This pump does not know which scenario asked for it.
 		r.Scheduler.ArmMonitor(req.NamespacedName, decision.Monitor.Targets)
+	}
+	// Permit recheck: the decision took time — apply starts only while the
+	// local renew is still inside the TTL, so two operators never write the
+	// same CR's children concurrently.
+	if r.Claims != nil && !r.Claims.StillHeld(req.NamespacedName) {
+		return ctrl.Result{}, nil
 	}
 	if err := apply.Apply(ctx, r.Client, cr, decision); err != nil {
 		return ctrl.Result{}, err
