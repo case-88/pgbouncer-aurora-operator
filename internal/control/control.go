@@ -239,6 +239,7 @@ func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers
 		},
 		Failover:  failoverStatus(writer),
 		BlueGreen: blueGreenStatus(s, blueGreen),
+		RDS:       projectRDSCache(s),
 		ReaderSet: v1alpha1.ReaderSetStatus{
 			Phase:   readers.Phase,
 			Added:   readers.Added,
@@ -270,6 +271,15 @@ func desiredHosts(target RoleTarget, published observe.RolePublished, priorStatu
 	// Published state unreadable (a kube read failure): keep the
 	// last-known-good already on status rather than blanking it.
 	return append([]string(nil), priorStatus...)
+}
+
+// projectRDSCache records a LIVE RDS Success into the durable status.rds
+// cache and carries the existing cache forward on every other pass — so
+// the reconcile's full-status write never wipes what the central worker
+// filled. The fold itself is observe.CacheFromObservation, shared with
+// the worker so the two writers can never disagree (plan §5.1).
+func projectRDSCache(s observe.Snapshot) v1alpha1.RDSCacheStatus {
+	return observe.CacheFromObservation(s.Resource.Status.RDS, s.RDS, s.Now)
 }
 
 // failoverStatus projects the failover verdict; OldWriter/SwitchedAt

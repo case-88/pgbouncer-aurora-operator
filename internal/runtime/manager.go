@@ -20,14 +20,15 @@ import (
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 )
 
-// SetupWithManager registers the reconciler and its watches. A new owned
-// type or runnable is one line here, never a line in main.go.
+// SetupWithManager registers the reconciler, its watches, and the
+// scheduler runnable. A new owned type or runnable is one line here,
+// never a line in main.go.
 func (r *Reconciler) SetupWithManager(manager ctrl.Manager) error {
 	workers := r.Workers
 	if workers <= 0 {
 		workers = 4
 	}
-	return ctrl.NewControllerManagedBy(manager).
+	b := ctrl.NewControllerManagedBy(manager).
 		// --watch-names: the For predicate trims CR events early, but the
 		// real boundary is scopedReconciler below — Owns events (an
 		// excluded CR's pre-existing workloads replayed on cache sync) and
@@ -37,8 +38,16 @@ func (r *Reconciler) SetupWithManager(manager ctrl.Manager) error {
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
 		Owns(&corev1.ConfigMap{}).
-		WithOptions(controller.Options{MaxConcurrentReconciles: workers}).
-		Complete(scopedReconciler(r.WatchNames, r))
+		WithOptions(controller.Options{MaxConcurrentReconciles: workers})
+	if r.Scheduler != nil {
+		// The central tick feeds the same workqueue as the watches; the
+		// scheduler loops run leader-only via mgr.Add (plan §5.4).
+		b = b.WatchesRawSource(r.Scheduler.Source())
+		if err := manager.Add(r.Scheduler); err != nil {
+			return err
+		}
+	}
+	return b.Complete(scopedReconciler(r.WatchNames, r))
 }
 
 // scopedReconciler drops any request whose CR name is outside

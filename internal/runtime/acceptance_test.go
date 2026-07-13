@@ -1016,3 +1016,45 @@ func TestAcceptanceReclaimsStuckPod(t *testing.T) {
 		t.Fatalf("a stuck unacked Pod past T2 must be reclaimed")
 	}
 }
+
+// The reconcile's full-status write must never wipe the status.rds cache
+// the central worker filled: a pass whose live RDS call was denied
+// (Skipped) carries the cache forward — AND reads it as facts (the
+// cached deleting instance and writer are visible to control even though
+// no live call ran this pass).
+func TestAcceptanceStatusRDSCacheSurvivesReconcile(t *testing.T) {
+	world := steadyWorld()
+	h := newHarness(t, world)
+	h.reconcile("bootstrap")
+
+	// The central worker filled the cache (simulated directly), stamped
+	// fresh relative to the harness clock.
+	now := time.Unix(1752300000, 0)
+	cr := &v1alpha1.PgBouncerAurora{}
+	if err := h.reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sample"}, cr); err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	refreshedAt := metav1.NewTime(now.Add(-time.Minute))
+	cr.Status.RDS = v1alpha1.RDSCacheStatus{
+		ClusterWriter: "db-1",
+		RefreshedAt:   &refreshedAt,
+		Instances: map[string]v1alpha1.RDSInstanceStatus{
+			"db-1": {Status: "available", DBI: "db-RES1"},
+		},
+	}
+	if err := h.reconciler.Status().Update(context.Background(), cr); err != nil {
+		t.Fatalf("seed cache: %v", err)
+	}
+
+	// The next pass's live RDS call is denied by cadence.
+	world.rds = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
+	h.reconcile("cache-pass")
+
+	got := h.status()
+	if got.RDS.RefreshedAt == nil || !got.RDS.RefreshedAt.Time.Equal(refreshedAt.Time) {
+		t.Fatalf("the reconcile status write must carry the worker's cache forward: %+v", got.RDS)
+	}
+	if got.RDS.ClusterWriter != "db-1" || got.RDS.Instances["db-1"].DBI != "db-RES1" {
+		t.Fatalf("cache facts must survive the pass: %+v", got.RDS)
+	}
+}

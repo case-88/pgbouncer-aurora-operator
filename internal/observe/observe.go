@@ -7,6 +7,7 @@ import (
 	"context"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
@@ -41,6 +42,12 @@ type Observer struct {
 	Now    func() time.Time
 	// DiscoveryInterval is stamped onto every Snapshot (see the field there).
 	DiscoveryInterval time.Duration
+	// RDSRefreshInterval / RDSBlueGreenInterval are the status.rds cache
+	// freshness windows (same flags as the RDS worker's cadence): cache
+	// data older than its window is not trusted as a current fact — the
+	// pass abstains instead (plan §5.1). Zero means the default.
+	RDSRefreshInterval   time.Duration
+	RDSBlueGreenInterval time.Duration
 }
 
 // Observe collects every fact for one pass. Reads only; failures land in
@@ -63,8 +70,13 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	// writer and readers would otherwise never be directly checked, and
 	// control would publish them unconfirmed (codex P1-4). The RDS call
 	// still overlapped the SQL dial, so the pass pays max, not sum.
+	// A pass whose live call did not run (Busy/Skipped — the ticket
+	// cadence, kept warm by the central worker) reads the durable
+	// status.rds cache instead, Fresh-gated by refreshedAt (plan §5.1);
+	// a stale cache is NOT promoted — the denial outcome stands and the
+	// consumers abstain.
 	if o.RDS != nil {
-		s.RDS = <-rdsDone
+		s.RDS = o.mergeRDSCache(cr, <-rdsDone, s.Now)
 	}
 	if o.Hosts != nil {
 		endpoints, port := monitorEndpoints(&s)
@@ -89,6 +101,141 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 		}
 	}
 	return s, nil
+}
+
+// mergeRDSCache fills the pass's RDS view from the durable status.rds
+// cache when the live call did not run this pass (plan §5.1). Only a
+// cadence denial (Busy/Skipped) is answered from the cache, and only
+// while the cache is Fresh — a stale cache abstains, and a Timeout or
+// Failed live call keeps its failure fact rather than being papered over.
+func (o Observer) mergeRDSCache(cr *v1alpha1.PgBouncerAurora, live RDSObservation, now time.Time) RDSObservation {
+	if live.Outcome == RDSOutcomeSuccess {
+		// A steady refresh skips the B/G lookup between its longer cadence
+		// (Checked=false there means "not looked", codex P0-3) — a Fresh
+		// B/G cache still answers exists/status. A B/G describe ERROR is
+		// not backfilled: the inconclusive fact stands.
+		if !live.BlueGreen.Checked && live.BlueGreen.Err == "" {
+			if bg, ok := o.cachedBlueGreen(cr, now); ok {
+				live.BlueGreen = bg
+			}
+		}
+		return live
+	}
+	if live.Outcome != RDSOutcomeBusy && live.Outcome != RDSOutcomeSkipped {
+		return live
+	}
+	cache := cr.Status.RDS
+	if cache.RefreshedAt == nil {
+		return live
+	}
+	window := o.RDSRefreshInterval
+	if window <= 0 {
+		window = DefaultRDSRefreshInterval
+	}
+	if now.Sub(cache.RefreshedAt.Time) >= window {
+		return live
+	}
+	out := RDSObservation{
+		Outcome:    RDSOutcomeSuccess,
+		FromCache:  true,
+		ObservedAt: cache.RefreshedAt.Time,
+		Writer:     cache.ClusterWriter,
+		Instances:  instancesFromCache(cache.Instances),
+	}
+	if bg, ok := o.cachedBlueGreen(cr, now); ok {
+		out.BlueGreen = bg
+	}
+	return out
+}
+
+// cachedBlueGreen answers exists/status from the durable B/G cache while
+// it is Fresh. The pair/green coordinates are deliberately absent — they
+// are live-describe facts, and the scenarios that need them run under an
+// open window where the urgent live path supplies them.
+func (o Observer) cachedBlueGreen(cr *v1alpha1.PgBouncerAurora, now time.Time) (BlueGreenObservation, bool) {
+	cache := cr.Status.RDS
+	if cache.BluegreenRefreshedAt == nil {
+		return BlueGreenObservation{}, false
+	}
+	window := o.RDSBlueGreenInterval
+	if window <= 0 {
+		window = DefaultRDSBlueGreenInterval
+	}
+	if now.Sub(cache.BluegreenRefreshedAt.Time) >= window {
+		return BlueGreenObservation{}, false
+	}
+	return BlueGreenObservation{
+		Checked:   true,
+		FromCache: true,
+		Exists:    cache.BlueGreen.Exists,
+		Status:    cache.BlueGreen.Status,
+	}, true
+}
+
+// CacheFromObservation folds one RDS observation into the durable
+// status.rds cache: a LIVE Success re-stamps the cache (refreshedAt = the
+// observation time; the B/G side only when the B/G lookup actually ran),
+// everything else — denials, failures, and cache-synthesized results —
+// carries the prior cache forward unchanged. Shared by the central RDS
+// worker and the reconcile's status projection so the two writers can
+// never disagree about what the cache means (plan §5.1).
+func CacheFromObservation(prior v1alpha1.RDSCacheStatus, obs RDSObservation, now time.Time) v1alpha1.RDSCacheStatus {
+	if obs.Outcome != RDSOutcomeSuccess || obs.FromCache {
+		return prior
+	}
+	observedAt := obs.ObservedAt
+	if observedAt.IsZero() {
+		observedAt = now
+	}
+	next := v1alpha1.RDSCacheStatus{
+		ClusterWriter:        obs.Writer,
+		RefreshedAt:          &metav1.Time{Time: observedAt},
+		Instances:            cacheInstances(obs.Instances),
+		BlueGreen:            prior.BlueGreen,
+		BluegreenRefreshedAt: prior.BluegreenRefreshedAt,
+	}
+	if obs.BlueGreen.Checked && !obs.BlueGreen.FromCache {
+		next.BlueGreen = v1alpha1.RDSCacheBlueGreenStatus{
+			Exists: obs.BlueGreen.Exists,
+			Status: obs.BlueGreen.Status,
+		}
+		next.BluegreenRefreshedAt = &metav1.Time{Time: observedAt}
+	}
+	return next
+}
+
+func cacheInstances(instances map[string]RDSInstance) map[string]v1alpha1.RDSInstanceStatus {
+	if len(instances) == 0 {
+		return nil
+	}
+	out := make(map[string]v1alpha1.RDSInstanceStatus, len(instances))
+	for name, instance := range instances {
+		out[name] = v1alpha1.RDSInstanceStatus{
+			Status:   instance.Status,
+			Endpoint: instance.Endpoint,
+			Port:     instance.Port,
+			AZ:       instance.AZ,
+			DBI:      instance.DBI,
+		}
+	}
+	return out
+}
+
+func instancesFromCache(cached map[string]v1alpha1.RDSInstanceStatus) map[string]RDSInstance {
+	if len(cached) == 0 {
+		return nil
+	}
+	out := make(map[string]RDSInstance, len(cached))
+	for name, instance := range cached {
+		out[name] = RDSInstance{
+			Status:   instance.Status,
+			Endpoint: instance.Endpoint,
+			Port:     instance.Port,
+			AZ:       instance.AZ,
+			DBI:      instance.DBI,
+		}
+	}
+	return out
 }
 
 // monitorEndpoints is the set of instances to probe directly: SQL
@@ -277,6 +424,12 @@ type RDSObservation struct {
 	Duration   time.Duration
 	// Err carries the failure text on Timeout/Failed — a fact, not an error.
 	Err string
+	// FromCache marks a Success synthesized from the durable status.rds
+	// cache (a live call did not run this pass but the cache is Fresh).
+	// Consumers treat it like any Success; projectStatus must NOT re-stamp
+	// refreshedAt from it — only a live observation advances the clock,
+	// else a stale cache would keep itself fresh forever.
+	FromCache bool
 
 	Writer    string
 	Instances map[string]RDSInstance
@@ -302,9 +455,14 @@ type RDSInstance struct {
 // is truly gone — when Checked=true (both source and target sides answered).
 type BlueGreenObservation struct {
 	Checked bool
-	Err     string
-	Exists  bool
-	Status  string
+	// FromCache marks a view answered by the durable status.rds cache
+	// rather than a live describe — consumers treat it like any Checked
+	// view, but projectStatus must not re-stamp bluegreenRefreshedAt from
+	// it (only a live lookup advances the freshness clock).
+	FromCache bool
+	Err       string
+	Exists    bool
+	Status    string
 	// PairsByBlue maps blue instance names to their green counterparts.
 	PairsByBlue map[string]string
 	GreenWriter string

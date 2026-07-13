@@ -33,6 +33,9 @@ type Reconciler struct {
 	// WatchNames, when non-empty, restricts the controller to these CR
 	// names (--watch-names).
 	WatchNames []string
+	// Scheduler, when set, is registered by SetupWithManager: its tick
+	// source feeds the controller and its Runnable runs under the leader.
+	Scheduler *Scheduler
 }
 
 // Reconcile runs one pass: observe -> decide -> apply. Judgment lives in

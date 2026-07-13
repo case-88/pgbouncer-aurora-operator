@@ -38,17 +38,18 @@ func main() {
 	var metricsAddr, probeAddr string
 	var enableLeaderElection bool
 	var rdsRatePerSecond, workers int
-	var rdsRefreshInterval, rdsUrgentInterval time.Duration
-	var discoveryInterval, discoveryTimeout, monitorTimeout time.Duration
+	var rdsRefreshInterval, rdsBlueGreenInterval, rdsUrgentInterval time.Duration
+	var baseInterval, discoveryInterval, discoveryTimeout, monitorTimeout time.Duration
 	var watchNamespace, watchNames string
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "metrics endpoint address")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "health probe endpoint address")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", true, "enable leader election")
 	// Cadences/timeouts common to every CR are operator flags, never CR
-	// fields (plan §4.2). Flags whose consumers arrive with the central
-	// scheduler (--base-interval, --monitor-interval, the monitor
-	// thresholds, --rds-api-bluegreen-interval) land with it — no flag
-	// exists here without a consumer.
+	// fields (plan §4.2). The monitor interval/threshold flags still have
+	// no consumer (the reader missing-counter carries that meaning) and
+	// so still do not exist — no flag ships without a consumer.
+	flag.DurationVar(&baseInterval, "base-interval", time.Second,
+		"central scheduler tick: the fixed rate at which due CRs are enqueued and the RDS cache worker runs")
 	flag.DurationVar(&discoveryInterval, "discovery-interval", 3*time.Second,
 		"steady SQL discovery cadence (per-CR reconcile pace)")
 	flag.DurationVar(&discoveryTimeout, "discovery-timeout", 3*time.Second,
@@ -64,9 +65,11 @@ func main() {
 	flag.IntVar(&rdsRatePerSecond, "rds-api-per-second", observe.DefaultRDSRatePerSecond,
 		"operator-wide ceiling on synchronous RDS API observations per second")
 	flag.DurationVar(&rdsRefreshInterval, "rds-api-interval", observe.DefaultRDSRefreshInterval,
-		"steady per-cluster RDS observation cadence")
+		"steady per-cluster RDS observation cadence (also the status.rds cache freshness window)")
+	flag.DurationVar(&rdsBlueGreenInterval, "rds-api-bluegreen-interval", observe.DefaultRDSBlueGreenInterval,
+		"separate blue/green describe cadence (and its cache freshness window)")
 	flag.DurationVar(&rdsUrgentInterval, "rds-api-urgent-interval", observe.DefaultRDSUrgentInterval,
-		"per-cluster floor between RDS observations while a blue/green window is open")
+		"per-cluster floor between RDS observations while a blue/green or failover window is open")
 	opts := zap.Options{}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -104,27 +107,41 @@ func main() {
 		os.Exit(1)
 	}
 
+	// One ticket authority and ONE RDSDiscovery for the whole operator:
+	// the per-second rate ceiling and the per-cluster cadence hold across
+	// the central worker and every reconcile's urgent inline call alike
+	// (plan section 5.1).
+	rdsDiscovery := &observe.RDSDiscovery{
+		Tickets: &observe.RDSTickets{
+			Now:    time.Now,
+			MinGap: time.Second / time.Duration(max(rdsRatePerSecond, 1)),
+		},
+		Now:               time.Now,
+		RefreshInterval:   rdsRefreshInterval,
+		BlueGreenInterval: rdsBlueGreenInterval,
+		UrgentInterval:    rdsUrgentInterval,
+	}
 	reconciler := &appruntime.Reconciler{
 		Client:     manager.GetClient(),
 		Workers:    workers,
 		WatchNames: splitNames(watchNames),
 		Observer: observe.Observer{
-			Client: manager.GetClient(),
-			SQL:    observe.SQLDiscovery{Client: manager.GetClient(), Timeout: discoveryTimeout},
-			Hosts:  observe.HostChecks{Client: manager.GetClient(), Timeout: monitorTimeout},
-			// One ticket authority for the whole operator: the per-second
-			// rate ceiling holds across every CR worker (plan section 5.1).
-			RDS: &observe.RDSDiscovery{
-				Tickets: &observe.RDSTickets{
-					Now:    time.Now,
-					MinGap: time.Second / time.Duration(max(rdsRatePerSecond, 1)),
-				},
-				Now:             time.Now,
-				RefreshInterval: rdsRefreshInterval,
-				UrgentInterval:  rdsUrgentInterval,
-			},
+			Client:               manager.GetClient(),
+			SQL:                  observe.SQLDiscovery{Client: manager.GetClient(), Timeout: discoveryTimeout},
+			Hosts:                observe.HostChecks{Client: manager.GetClient(), Timeout: monitorTimeout},
+			RDS:                  rdsDiscovery,
+			Now:                  time.Now,
+			DiscoveryInterval:    discoveryInterval,
+			RDSRefreshInterval:   rdsRefreshInterval,
+			RDSBlueGreenInterval: rdsBlueGreenInterval,
+		},
+		Scheduler: &appruntime.Scheduler{
+			Client:            manager.GetClient(),
+			RDS:               rdsDiscovery,
 			Now:               time.Now,
+			BaseInterval:      baseInterval,
 			DiscoveryInterval: discoveryInterval,
+			WatchNames:        splitNames(watchNames),
 		},
 	}
 	// Registration lives in runtime (plan 3.5): main wires and calls.

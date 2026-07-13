@@ -495,3 +495,109 @@ func TestRDSObserveEmptyClusterARNIsInconclusive(t *testing.T) {
 		t.Fatalf("an empty cluster ARN must leave the blue/green view inconclusive: %+v", got.BlueGreen)
 	}
 }
+
+// A pass whose live RDS call was denied by cadence (Skipped/Busy) reads
+// the Fresh status.rds cache as a Success (FromCache); a stale cache
+// abstains, and a real failure (Timeout) is never papered over.
+func TestMergeRDSCacheFreshServesStaleAbstains(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	o := Observer{} // default windows: 5m refresh, 15m blue/green
+	cr := &v1alpha1.PgBouncerAurora{}
+	freshAt := metav1.NewTime(now.Add(-time.Minute))
+	bgAt := metav1.NewTime(now.Add(-10 * time.Minute))
+	cr.Status.RDS = v1alpha1.RDSCacheStatus{
+		ClusterWriter:        "db-1",
+		RefreshedAt:          &freshAt,
+		BluegreenRefreshedAt: &bgAt,
+		Instances: map[string]v1alpha1.RDSInstanceStatus{
+			"db-1": {Status: "available", Endpoint: "db-1.x.rds", Port: 5432, DBI: "db-RES1"},
+		},
+		BlueGreen: v1alpha1.RDSCacheBlueGreenStatus{Exists: true, Status: "AVAILABLE"},
+	}
+
+	got := o.mergeRDSCache(cr, RDSObservation{Outcome: RDSOutcomeSkipped}, now)
+	if got.Outcome != RDSOutcomeSuccess || !got.FromCache {
+		t.Fatalf("a fresh cache must answer a cadence denial: %+v", got)
+	}
+	if got.Writer != "db-1" || got.Instances["db-1"].DBI != "db-RES1" {
+		t.Fatalf("cache facts must carry over: %+v", got)
+	}
+	if !got.BlueGreen.Checked || !got.BlueGreen.Exists || !got.BlueGreen.FromCache {
+		t.Fatalf("a fresh B/G cache must answer exists/status: %+v", got.BlueGreen)
+	}
+
+	// Stale cache: the denial stands, consumers abstain.
+	staleAt := metav1.NewTime(now.Add(-10 * time.Minute))
+	cr.Status.RDS.RefreshedAt = &staleAt
+	if got := o.mergeRDSCache(cr, RDSObservation{Outcome: RDSOutcomeSkipped}, now); got.Outcome != RDSOutcomeSkipped {
+		t.Fatalf("a stale cache must not be promoted: %+v", got)
+	}
+
+	// A real failure keeps its fact even with a fresh cache.
+	cr.Status.RDS.RefreshedAt = &freshAt
+	if got := o.mergeRDSCache(cr, RDSObservation{Outcome: RDSOutcomeTimeout, Err: "deadline"}, now); got.Outcome != RDSOutcomeTimeout {
+		t.Fatalf("a live failure must not be papered over by the cache: %+v", got)
+	}
+}
+
+// A live Success whose pass skipped the B/G lookup (its longer cadence)
+// is backfilled from the Fresh B/G cache; a B/G describe error is not.
+func TestMergeRDSCacheBackfillsBlueGreen(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	o := Observer{}
+	cr := &v1alpha1.PgBouncerAurora{}
+	bgAt := metav1.NewTime(now.Add(-5 * time.Minute))
+	cr.Status.RDS = v1alpha1.RDSCacheStatus{
+		BluegreenRefreshedAt: &bgAt,
+		BlueGreen:            v1alpha1.RDSCacheBlueGreenStatus{Exists: true, Status: "AVAILABLE"},
+	}
+
+	live := RDSObservation{Outcome: RDSOutcomeSuccess, Writer: "db-1"}
+	got := o.mergeRDSCache(cr, live, now)
+	if !got.BlueGreen.Checked || !got.BlueGreen.Exists || !got.BlueGreen.FromCache {
+		t.Fatalf("a not-looked B/G must backfill from the fresh cache: %+v", got.BlueGreen)
+	}
+
+	withErr := RDSObservation{Outcome: RDSOutcomeSuccess, BlueGreen: BlueGreenObservation{Err: "throttled"}}
+	if got := o.mergeRDSCache(cr, withErr, now); got.BlueGreen.Checked {
+		t.Fatalf("a B/G describe error must stay inconclusive, not cache-covered: %+v", got.BlueGreen)
+	}
+}
+
+// CacheFromObservation: only a LIVE Success advances the freshness clock
+// (FromCache never re-stamps), and the B/G stamp advances only when the
+// B/G lookup actually ran live.
+func TestCacheFromObservationStampsLiveOnly(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	priorAt := metav1.NewTime(now.Add(-4 * time.Minute))
+	prior := v1alpha1.RDSCacheStatus{
+		ClusterWriter:        "db-old",
+		RefreshedAt:          &priorAt,
+		BluegreenRefreshedAt: &priorAt,
+		BlueGreen:            v1alpha1.RDSCacheBlueGreenStatus{Exists: true, Status: "AVAILABLE"},
+	}
+
+	// A cache-synthesized Success must carry the prior forward untouched.
+	synth := RDSObservation{Outcome: RDSOutcomeSuccess, FromCache: true, Writer: "db-new"}
+	if got := CacheFromObservation(prior, synth, now); got.ClusterWriter != "db-old" || !got.RefreshedAt.Time.Equal(priorAt.Time) {
+		t.Fatalf("a synthesized Success must never re-stamp the cache: %+v", got)
+	}
+
+	// A live Success without the B/G lookup stamps the core, keeps the B/G stamp.
+	live := RDSObservation{Outcome: RDSOutcomeSuccess, ObservedAt: now, Writer: "db-new",
+		Instances: map[string]RDSInstance{"db-new": {DBI: "db-NEW"}}}
+	got := CacheFromObservation(prior, live, now)
+	if got.ClusterWriter != "db-new" || !got.RefreshedAt.Time.Equal(now) {
+		t.Fatalf("a live Success must re-stamp the core cache: %+v", got)
+	}
+	if !got.BluegreenRefreshedAt.Time.Equal(priorAt.Time) || !got.BlueGreen.Exists {
+		t.Fatalf("a pass without the B/G lookup must keep the prior B/G stamp: %+v", got)
+	}
+
+	// A live Success WITH the B/G lookup stamps both.
+	live.BlueGreen = BlueGreenObservation{Checked: true, Exists: false}
+	got = CacheFromObservation(prior, live, now)
+	if !got.BluegreenRefreshedAt.Time.Equal(now) || got.BlueGreen.Exists {
+		t.Fatalf("a live B/G lookup must re-stamp the B/G cache: %+v", got)
+	}
+}

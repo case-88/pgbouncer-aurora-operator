@@ -26,13 +26,22 @@ import (
 
 const (
 	// DefaultRDSRefreshInterval is the steady per-cluster observation
-	// cadence — the periodic loop's period, an operator flag. This axis
-	// is NOT the global rate: it stops one fast-requeuing cluster from
-	// wasting calls (and from eating other clusters' global budget).
-	DefaultRDSRefreshInterval = time.Minute
+	// cadence — the periodic loop's period, an operator flag
+	// (--rds-api-interval). This axis is NOT the global rate: it stops one
+	// fast-requeuing cluster from wasting calls (and from eating other
+	// clusters' global budget). 5m per plan §5.1: the central worker keeps
+	// status.rds warm, and passes between refreshes read that cache.
+	DefaultRDSRefreshInterval = 5 * time.Minute
+	// DefaultRDSBlueGreenInterval is the separate, longer Blue/Green
+	// describe cadence (--rds-api-bluegreen-interval, plan §5.1): a
+	// deployment appears rarely, so a steady refresh carries the B/G
+	// lookup only when this window has elapsed. Urgent passes (an open
+	// window) always include it.
+	DefaultRDSBlueGreenInterval = 15 * time.Minute
 	// DefaultRDSUrgentInterval is the per-cluster floor while a scenario
-	// needs fresh control-plane answers NOW (an open blue/green window) —
-	// the immediate path's minimum spacing, an operator flag.
+	// needs fresh control-plane answers NOW (an open blue/green or
+	// failover window) — the immediate path's minimum spacing, an
+	// operator flag.
 	DefaultRDSUrgentInterval = 5 * time.Second
 	// DefaultRDSTimeout bounds one whole observation (all describe calls
 	// share the deadline) so a slow control plane cannot hold a reconcile.
@@ -116,11 +125,13 @@ func (t *RDSTickets) TryAcquire(cluster string, minInterval time.Duration) (rele
 type RDSDiscovery struct {
 	Tickets *RDSTickets
 	Now     func() time.Time
-	// RefreshInterval is the steady per-cluster cadence and
-	// UrgentInterval the floor while a scenario needs fresh answers now.
-	// Both come from operator flags; zero means the default.
-	RefreshInterval time.Duration
-	UrgentInterval  time.Duration
+	// RefreshInterval is the steady per-cluster cadence,
+	// BlueGreenInterval the separate (longer) Blue/Green describe cadence,
+	// and UrgentInterval the floor while a scenario needs fresh answers
+	// now. All come from operator flags; zero means the default.
+	RefreshInterval   time.Duration
+	BlueGreenInterval time.Duration
+	UrgentInterval    time.Duration
 	// NewAPI builds a region-bound client. Tests inject it; nil means the
 	// real AWS SDK with its default credential chain.
 	NewAPI func(ctx context.Context, region string) (RDSAPI, error)
@@ -136,15 +147,16 @@ func (d *RDSDiscovery) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 	}
 	cluster := cr.Spec.Discovery.ClusterName
 	// The periodic path: the steady refresh interval floors every ask.
-	// The immediate path: while the blue/green window record (a durable
-	// coordinate fact in status, never a phase) says a switch is on, the
-	// shorter urgent floor applies — this IS the scenario-driven
+	// The immediate path: while a window record (blue/green or failover —
+	// a durable coordinate fact in status, never a phase) says a switch is
+	// on, the shorter urgent floor applies — this IS the scenario-driven
 	// synchronous call of plan 5.1, on the same ticket authority.
+	urgent := cr.Status.BlueGreen.Source != "" || cr.Status.Failover.OldWriter != ""
 	floor := d.RefreshInterval
 	if floor <= 0 {
 		floor = DefaultRDSRefreshInterval
 	}
-	if cr.Status.BlueGreen.Source != "" {
+	if urgent {
 		floor = d.UrgentInterval
 		if floor <= 0 {
 			floor = DefaultRDSUrgentInterval
@@ -154,6 +166,16 @@ func (d *RDSDiscovery) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 	if timeout <= 0 {
 		timeout = DefaultRDSTimeout
 	}
+	// The Blue/Green lookup rides its own longer cadence (plan §5.1): a
+	// steady refresh includes it only when the durable bluegreenRefreshedAt
+	// window has elapsed; an urgent pass (open window) always includes it.
+	bgInterval := d.BlueGreenInterval
+	if bgInterval <= 0 {
+		bgInterval = DefaultRDSBlueGreenInterval
+	}
+	includeBG := urgent ||
+		cr.Status.RDS.BluegreenRefreshedAt == nil ||
+		d.Now().Sub(cr.Status.RDS.BluegreenRefreshedAt.Time) >= bgInterval
 
 	release, denied := d.Tickets.TryAcquire(cluster, floor)
 	if denied != "" {
@@ -165,13 +187,13 @@ func (d *RDSDiscovery) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	observation := d.describe(ctx, cluster, cr.Spec.RDS.Region)
+	observation := d.describe(ctx, cluster, cr.Spec.RDS.Region, includeBG)
 	observation.ObservedAt = start
 	observation.Duration = d.Now().Sub(start)
 	return observation
 }
 
-func (d *RDSDiscovery) describe(ctx context.Context, cluster, region string) RDSObservation {
+func (d *RDSDiscovery) describe(ctx context.Context, cluster, region string, includeBG bool) RDSObservation {
 	api, err := d.api(ctx, region)
 	if err != nil {
 		return rdsFailure(ctx, err)
@@ -206,7 +228,12 @@ func (d *RDSDiscovery) describe(ctx context.Context, cluster, region string) RDS
 	// the switchover completes. The core topology above already succeeded,
 	// so a describe error here is NOT a failed observation — but it also is
 	// NOT "no deployment": Checked stays false so control abstains from
-	// treating absence as a vanished switchover (codex P0-3).
+	// treating absence as a vanished switchover (codex P0-3). A refresh
+	// whose B/G cadence has not elapsed skips the lookup the same honest
+	// way: Checked=false (not looked), never a conclusive absence.
+	if !includeBG {
+		return observation
+	}
 	clusterARN := aws.ToString(blue.DBClusterArn)
 	deployment, found, bgErr := d.findBlueGreen(ctx, api, clusterARN)
 	switch {
