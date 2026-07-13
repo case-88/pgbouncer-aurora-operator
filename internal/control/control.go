@@ -447,8 +447,8 @@ func laterOf(a, b time.Time) time.Time {
 }
 
 func requeueAfter(s observe.Snapshot) time.Duration {
-	if s.Resource != nil && s.Resource.Spec.Discovery.Interval.Duration > 0 {
-		return s.Resource.Spec.Discovery.Interval.Duration
+	if s.DiscoveryInterval > 0 {
+		return s.DiscoveryInterval
 	}
 	return 3 * time.Second
 }

@@ -18,11 +18,10 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
-// Default thresholds (spec.topologyPolicy overrides them).
-const (
-	defaultReaderAddThreshold    = 2
-	defaultReaderRemoveThreshold = 3
-)
+// Default removal threshold (spec.topologyPolicy overrides it). Reader
+// ADD has no threshold: a monitor-confirmed reader joins immediately —
+// the monitor's healthy verdict IS the gate (plan §4.2/§7.3).
+const defaultReaderRemoveThreshold = 3
 
 // ReaderVerdict is the reader scenario's complete outcome: the role
 // target, the advanced streak counters to persist, and the add/remove
@@ -38,17 +37,17 @@ type ReaderVerdict struct {
 // DecideReaders evaluates the reader scenario for one pass.
 //
 // Membership baseline is the published reader payload (durable). Against
-// it, the pass counts:
+// it, the pass judges:
 //   - joining: an evidence reader not yet in the list, confirmed
-//     reachable and read-only by the monitor, joins after the add
-//     threshold of consecutive passes;
+//     reachable and read-only by the monitor, joins IMMEDIATELY — the
+//     monitor confirmation is the gate, not a pass count (plan §7.3);
 //   - missing: a listed reader that is gone from evidence or directly
 //     unreachable leaves after the remove threshold — PgBouncer cannot
 //     skip a dead host on its own, so removal never waits on retention.
 //
-// A reader present and reachable resets its counters. With nothing
-// published yet, the evidence list bootstraps immediately (thresholds
-// exist to debounce changes, not to delay the first list).
+// A reader present and reachable resets its missing counter. With nothing
+// published yet, the evidence list bootstraps immediately (the threshold
+// exists to debounce removals, not to delay the first list).
 func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarget, failover WriterVerdict) ReaderVerdict {
 	verdict := ReaderVerdict{Phase: ReaderSetStable}
 
@@ -103,24 +102,25 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 		current[instanceNameOf(host)] = host
 	}
 
-	addThreshold := thresholdOr(s.Resource.Spec.TopologyPolicy.ReaderAddThreshold, defaultReaderAddThreshold)
 	removeThreshold := thresholdOr(s.Resource.Spec.TopologyPolicy.ReaderRemoveThreshold, defaultReaderRemoveThreshold)
 
-	// The next counters are rebuilt from scratch every pass: a name only
+	// The missing counter is rebuilt from scratch every pass: a name only
 	// carries a count while its condition is CURRENTLY true, so anything
 	// that recovered (reappeared, became reachable) resets to zero by
 	// simply not being counted again. No explicit reset code needed.
-	joining := map[string]int32{}
+	joining := map[string]bool{}
 	missing := map[string]int32{}
 
-	// Joining side. A candidate must clear two bars before it even
-	// counts: (1) evidence lists it as a reader, and (2) the monitor saw
-	// it reachable AND read-only this pass. The second bar is why a
-	// candidate cannot ride in on topology alone — PgBouncer would start
-	// opening connections to it the moment it lands in the list, so an
-	// unverified host in the list is an outage we created ourselves.
-	// A writable "reader" is deliberately excluded too: that is a writer
-	// identity question and belongs to the failover scenario.
+	// Joining side. A candidate must clear two bars: (1) evidence lists
+	// it as a reader, and (2) the monitor saw it reachable AND read-only
+	// this pass. The second bar is the WHOLE gate — a confirmed reader
+	// joins this same pass, no consecutive-pass count (plan §4.2/§7.3).
+	// It is also why a candidate cannot ride in on topology alone —
+	// PgBouncer would start opening connections to it the moment it lands
+	// in the list, so an unverified host in the list is an outage we
+	// created ourselves. A writable "reader" is deliberately excluded
+	// too: that is a writer identity question and belongs to the
+	// failover scenario.
 	for _, name := range evidence.Readers {
 		if _, listed := current[name]; listed {
 			continue
@@ -143,7 +143,7 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 		if !readerConfirmed(s, name) {
 			continue
 		}
-		joining[name] = prior.ReaderJoining[name] + 1
+		joining[name] = true
 	}
 
 	// Missing side. Two different signals feed one counter (plan 7.4):
@@ -190,16 +190,13 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 		// transient endpoint-map hiccup and republish for nothing.
 		next[name] = host
 	}
-	for name, count := range joining {
-		if count >= addThreshold {
-			if endpoint, ok := endpointOf(s, name); ok {
-				next[name] = endpoint
-				added = append(added, name)
-				delete(joining, name)
-			}
-			// No endpoint resolvable yet: the streak stays, the join
-			// simply waits for a pass that can name the host.
+	for name := range joining {
+		if endpoint, ok := endpointOf(s, name); ok {
+			next[name] = endpoint
+			added = append(added, name)
 		}
+		// No endpoint resolvable yet: nothing to remember — the candidate
+		// re-qualifies on any later pass that can name the host.
 	}
 
 	// Deterministic order (sorted by instance name) so the same set can
@@ -215,7 +212,6 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	// to the failover scenario.
 	verdict.Streaks = v1alpha1.StreaksStatus{
 		WriterChange:  prior.WriterChange,
-		ReaderJoining: emptyAsNil(joining),
 		ReaderMissing: emptyAsNil(missing),
 	}
 	verdict.Added = added
@@ -227,7 +223,7 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 		verdict.Phase = ReaderSetRemoved
 	case len(added) > 0:
 		verdict.Phase = ReaderSetActive
-	case len(joining) > 0 || len(missing) > 0:
+	case len(missing) > 0:
 		verdict.Phase = ReaderSetVerifying
 	}
 	return verdict
@@ -250,10 +246,12 @@ func sortedHosts(byName map[string]string) []string {
 }
 
 // readerTargetFromHosts wraps a final host list as the reader target,
-// falling back to the writer when the list is empty and fallback is on.
+// falling back to the writer when the list is empty. The fallback is
+// always on (plan §4.2): an empty reader list with a known writer must
+// route reads at the writer, never at nothing.
 func readerTargetFromHosts(s observe.Snapshot, hosts []string, writer RoleTarget) RoleTarget {
 	if len(hosts) == 0 {
-		if !fallbackEnabled(s.Resource) || !writer.Publish {
+		if !writer.Publish {
 			return RoleTarget{}
 		}
 		hosts = append(hosts, writer.Desired.BackendHosts...)
@@ -302,13 +300,6 @@ func instanceNameOf(host string) string {
 		return host[:i]
 	}
 	return host
-}
-
-func fallbackEnabled(cr *v1alpha1.PgBouncerAurora) bool {
-	if cr.Spec.TopologyPolicy.ReaderFallbackToWriter == nil {
-		return true
-	}
-	return *cr.Spec.TopologyPolicy.ReaderFallbackToWriter
 }
 
 func thresholdOr(value int32, fallback int32) int32 {

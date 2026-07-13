@@ -311,37 +311,30 @@ func TestAcceptanceReaderDeleteSurvivesRestartMidCount(t *testing.T) {
 	}
 }
 
-// The failover chain end to end (plan sections 7.2, 6.1): a writer flip
-// must hold for the change threshold, then switch EXACTLY once with
-// pause-kill-reload-resume, then normalize the wire back to a plain
-// reload; the promoted instance leaves the reader list through the
-// missing counter, and the recovered old writer re-enters it through
-// the reader machine's normal confirmed-join path — no special case.
+// The failover chain end to end (plan sections 7.2, 6.1): a corroborated
+// writer flip switches on its FIRST pass (writerChangeThreshold is the
+// internal constant 1 — the debounce lives in the evidence machine's
+// corroboration gate, plan §4.2) with pause-kill-reload-resume, then the
+// wire normalizes back to a plain reload; the promoted instance stays in
+// the reader list under the window, and the recovered old writer
+// re-enters through the window's single combined swap.
 func TestAcceptanceFailoverSwitchesOnceAndOldWriterReturnsAsReader(t *testing.T) {
 	world := steadyWorld()
 	h := newHarness(t, world)
 	h.reconcile("bootstrap")
 
-	// db-1 dies; db-2 is promoted. Topology and the direct checks agree.
+	// db-1 dies; db-2 is promoted. Topology and the direct checks agree —
+	// a corroborated flip, so the switch fires on this very pass.
 	world.discovery.Writer = "db-2"
 	world.discovery.Readers = []string{"db-0"}
 	world.rds.Writer = "db-2"
 	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false, Err: "down"}
 	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
 
-	h.reconcile("flip-1")
+	h.reconcile("flip-switch")
 	writer, _ := h.publishedDesired("writer")
-	if writer.DesiredGeneration != 1 || writer.BackendHosts[0] != "db-1.example" {
-		t.Fatalf("one differing pass must not move the writer: %+v", writer)
-	}
-	if h.status().Failover.Phase != "Detected" {
-		t.Fatalf("status = %+v", h.status().Failover)
-	}
-
-	h.reconcile("flip-2-switch")
-	writer, _ = h.publishedDesired("writer")
 	if writer.DesiredGeneration != 2 || writer.BackendHosts[0] != "db-2.example" {
-		t.Fatalf("second agreeing pass must switch: %+v", writer)
+		t.Fatalf("a corroborated flip must switch on its first pass: %+v", writer)
 	}
 	if writer.ApplyMode != contract.ApplyModeSwitch || writer.DrainMillis != 1500 {
 		t.Fatalf("the switch must pause-kill-reload-resume with the drain: %+v", writer)

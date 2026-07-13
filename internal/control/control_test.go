@@ -171,40 +171,38 @@ func decideReadersOn(s observe.Snapshot) ReaderVerdict {
 	return DecideReaders(s, evidence, writer.Target, writer)
 }
 
-func TestReadersNewReaderJoinsOnlyAfterThreshold(t *testing.T) {
+// A monitor-confirmed reader joins IMMEDIATELY — the monitor's healthy
+// verdict is the gate, not a consecutive-pass count (plan §4.2/§7.3).
+func TestReadersConfirmedReaderJoinsImmediately(t *testing.T) {
 	s := readerSnapshot(func(s *observe.Snapshot) {
 		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
 		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 	})
 
 	first := decideReadersOn(s)
-	if len(first.Added) != 0 {
-		t.Fatalf("first sighting must not add: %+v", first)
-	}
-	if first.Streaks.ReaderJoining["db-3"] != 1 {
-		t.Fatalf("joining streak = %+v", first.Streaks)
-	}
-
-	s.Resource.Status.Topology.Streaks = first.Streaks
-	second := decideReadersOn(s)
-	if len(second.Added) != 1 || second.Added[0] != "db-3" {
-		t.Fatalf("second consecutive sighting must add: %+v", second)
+	if len(first.Added) != 1 || first.Added[0] != "db-3" {
+		t.Fatalf("a monitor-confirmed reader must join on its first sighting: %+v", first)
 	}
 	want := []string{"db-0.abc.example", "db-2.abc.example", "db-3.abc.example"}
-	if !reflect.DeepEqual(second.Target.Desired.BackendHosts, want) {
-		t.Fatalf("hosts = %v", second.Target.Desired.BackendHosts)
+	if !reflect.DeepEqual(first.Target.Desired.BackendHosts, want) {
+		t.Fatalf("hosts = %v", first.Target.Desired.BackendHosts)
 	}
 }
 
-func TestReadersUnconfirmedCandidateNeverCounts(t *testing.T) {
+func TestReadersUnconfirmedCandidateNeverJoins(t *testing.T) {
 	s := readerSnapshot(func(s *observe.Snapshot) {
 		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
 		// db-3 shows in topology but the monitor cannot reach it.
 		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: false}
 	})
 	verdict := decideReadersOn(s)
-	if verdict.Streaks.ReaderJoining["db-3"] != 0 {
-		t.Fatalf("unconfirmed candidate must not count: %+v", verdict.Streaks)
+	if len(verdict.Added) != 0 {
+		t.Fatalf("unconfirmed candidate must not join: %+v", verdict)
+	}
+	for _, host := range verdict.Target.Desired.BackendHosts {
+		if host == "db-3.abc.example" {
+			t.Fatalf("unconfirmed candidate leaked into the hosts: %v", verdict.Target.Desired.BackendHosts)
+		}
 	}
 }
 
@@ -302,7 +300,10 @@ func decideWriterOn(s observe.Snapshot) WriterVerdict {
 	return DecideWriter(s, DecideEvidence(s), BlueGreenVerdict{})
 }
 
-func TestWriterChangeFiresOnlyAfterThreshold(t *testing.T) {
+// A corroborated writer flip switches on its FIRST pass: the change
+// threshold is the internal constant 1 (plan §4.2) — the debounce lives
+// in the evidence machine's corroboration gate, not in a pass count.
+func TestWriterCorroboratedChangeSwitchesFirstPass(t *testing.T) {
 	flip := func(s *observe.Snapshot) {
 		s.Discovery.Writer = "db-2"
 		s.Discovery.Readers = []string{"db-0"}
@@ -313,24 +314,21 @@ func TestWriterChangeFiresOnlyAfterThreshold(t *testing.T) {
 
 	s := writerSnapshot(flip)
 	first := decideWriterOn(s)
-	if first.Target.Publish || first.Phase != "Detected" || first.ChangeStreak != 1 {
-		t.Fatalf("first differing pass = %+v", first)
+	if !first.Target.Publish || first.Phase != "Switching" {
+		t.Fatalf("a corroborated flip must switch on its first pass: %+v", first)
 	}
-
-	s.Resource.Status.Topology.Streaks.WriterChange = first.ChangeStreak
-	second := decideWriterOn(s)
-	if !second.Target.Publish || second.Phase != "Switching" {
-		t.Fatalf("second differing pass must switch: %+v", second)
-	}
-	desired := second.Target.Desired
+	desired := first.Target.Desired
 	if desired.ApplyMode != contract.ApplyModeSwitch {
 		t.Fatalf("a writer move must pause-kill-reload-resume: %+v", desired)
 	}
 	if desired.BackendHosts[0] != "db-2.abc.example" || desired.DrainMillis != 1500 {
 		t.Fatalf("switch payload = %+v", desired)
 	}
-	if second.OldWriter != "db-1" || second.NewWriter != "db-2" {
-		t.Fatalf("old/new = %q/%q", second.OldWriter, second.NewWriter)
+	if first.OldWriter != "db-1" || first.NewWriter != "db-2" {
+		t.Fatalf("old/new = %q/%q", first.OldWriter, first.NewWriter)
+	}
+	if !first.WindowOpen || first.SwitchedAt.IsZero() {
+		t.Fatalf("the switch must open the failover window: %+v", first)
 	}
 }
 
@@ -724,8 +722,15 @@ func TestReadersRejectTransientGreenName(t *testing.T) {
 		s.Monitor.Hosts["db-2-green-a1b2c3"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 	})
 	first := decideReadersOn(s)
-	if first.Streaks.ReaderJoining["db-2-green-a1b2c3"] != 0 {
-		t.Fatalf("a transient green clone must never count toward an add: %+v", first.Streaks)
+	for _, name := range first.Added {
+		if name == "db-2-green-a1b2c3" {
+			t.Fatalf("a transient green clone must never be added: %+v", first)
+		}
+	}
+	for _, host := range first.Target.Desired.BackendHosts {
+		if host == "db-2-green-a1b2c3.abc.example" {
+			t.Fatalf("a transient green clone leaked into the hosts: %v", first.Target.Desired.BackendHosts)
+		}
 	}
 }
 
@@ -1426,9 +1431,9 @@ func TestDecideReclaimRequeuesBeforeDeadline(t *testing.T) {
 // interval is much longer (codex re-review P0-2).
 func TestDecideRequeuesAtReclaimDeadline(t *testing.T) {
 	s := snapshotWith(func(s *observe.Snapshot) {
-		s.Resource = &v1alpha1.PgBouncerAurora{Spec: v1alpha1.PgBouncerAuroraSpec{
-			Discovery: v1alpha1.DiscoverySpec{Interval: metav1.Duration{Duration: 5 * time.Minute}},
-		}}
+		s.Resource = &v1alpha1.PgBouncerAurora{}
+		// A discovery interval much longer than the T2 deadline.
+		s.DiscoveryInterval = 5 * time.Minute
 		// Published 20s ago; default T2 is 30s, so ~10s of grace remains.
 		publishedAt := s.Now.Add(-20 * time.Second)
 		s.Published = observe.PublishedObservation{

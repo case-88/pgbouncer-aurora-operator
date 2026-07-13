@@ -39,12 +39,14 @@ type Observer struct {
 	Hosts  HostMonitor
 	RDS    RDSObserver
 	Now    func() time.Time
+	// DiscoveryInterval is stamped onto every Snapshot (see the field there).
+	DiscoveryInterval time.Duration
 }
 
 // Observe collects every fact for one pass. Reads only; failures land in
 // the snapshot as facts (invariant 9), never abort the pass.
 func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Snapshot, error) {
-	s := Snapshot{Now: o.Now(), Resource: cr}
+	s := Snapshot{Now: o.Now(), Resource: cr, DiscoveryInterval: o.DiscoveryInterval}
 	// The RDS control plane is independent of the SQL->monitor chain, so
 	// it observes concurrently: a granted (bounded, seconds-long) describe
 	// batch overlaps the SQL dial instead of extending the pass by its
@@ -189,6 +191,10 @@ func (o Observer) probeGreen(ctx context.Context, cr *v1alpha1.PgBouncerAurora, 
 type Snapshot struct {
 	Now      time.Time
 	Resource *v1alpha1.PgBouncerAurora
+	// DiscoveryInterval is the operator's steady observation cadence
+	// (--discovery-interval, common to every CR) — carried as a fact so
+	// control stays a pure function of the snapshot. Zero means default.
+	DiscoveryInterval time.Duration
 
 	Discovery DiscoveryObservation
 	Monitor   MonitorObservation

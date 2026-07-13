@@ -22,10 +22,12 @@ import (
 )
 
 // defaultWriterChangeThreshold is how many consecutive passes must agree
-// on a NEW writer before the switch fires (spec.topologyPolicy overrides).
-// Discovery shakes during failovers and blue/green switches — one pass is
-// an observation, two are a topology.
-const defaultWriterChangeThreshold = 2
+// on a NEW writer before the switch fires. An internal constant — not a
+// spec field or flag (plan §4.2): one corroborated pass moves the writer.
+// The debounce that used to need a second pass lives in the evidence
+// machine's corroboration gate (writerCorroborated) instead, and a real
+// failover must not wait an extra discovery interval.
+const defaultWriterChangeThreshold = 1
 
 // failoverWindow is fixed and never extended: the old writer returns
 // within it (live-measured 10-20s) or the window closes on its own.
@@ -170,8 +172,7 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	verdict.NewWriter = newName
 	verdict.ChangeStreak = prior + 1
 	verdict.Tick = tickCounting
-	threshold := thresholdOr(s.Resource.Spec.TopologyPolicy.WriterChangeThreshold, defaultWriterChangeThreshold)
-	if verdict.ChangeStreak < threshold {
+	if verdict.ChangeStreak < defaultWriterChangeThreshold {
 		// Not yet: publish nothing, keep the last known good on the
 		// wire. Detected on the first pass, Verifying while counting.
 		// The counting verdict does NOT carry a window — only the switch

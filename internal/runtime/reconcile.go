@@ -21,10 +21,18 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
-// Reconciler is the pump. It owns call order and nothing else.
+// Reconciler is the pump. It owns call order and nothing else. Workers
+// and WatchNames are registration wiring consumed by SetupWithManager
+// (manager.go), not by the reconcile pass.
 type Reconciler struct {
 	client.Client
 	Observer observe.Observer
+	// Workers is the per-CR reconcile concurrency (--workers,
+	// MaxConcurrentReconciles); zero or less means the default of 4.
+	Workers int
+	// WatchNames, when non-empty, restricts the controller to these CR
+	// names (--watch-names).
+	WatchNames []string
 }
 
 // Reconcile runs one pass: observe -> decide -> apply. Judgment lives in

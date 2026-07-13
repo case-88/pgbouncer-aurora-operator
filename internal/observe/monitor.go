@@ -22,6 +22,9 @@ import (
 // concurrently and records per-host facts.
 type HostChecks struct {
 	Client client.Client
+	// Timeout bounds one per-host check — an operator flag
+	// (--monitor-timeout), common to every CR; zero means the default.
+	Timeout time.Duration
 }
 
 // Check dials each instance endpoint once. A failed dial is a fact
@@ -40,7 +43,7 @@ func (m HostChecks) Check(ctx context.Context, cr *v1alpha1.PgBouncerAurora, end
 		return out
 	}
 
-	timeout := cr.Spec.Monitor.Timeout.Duration
+	timeout := m.Timeout
 	if timeout <= 0 {
 		timeout = 3 * time.Second
 	}

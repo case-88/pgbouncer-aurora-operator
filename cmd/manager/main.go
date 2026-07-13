@@ -5,11 +5,13 @@ package main
 import (
 	"flag"
 	"os"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
@@ -18,19 +20,52 @@ import (
 	appruntime "github.com/case-88/pgbouncer-aurora-operator/internal/runtime"
 )
 
+// splitNames parses the comma-separated --watch-names value.
+func splitNames(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	var names []string
+	for _, name := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(name); trimmed != "" {
+			names = append(names, trimmed)
+		}
+	}
+	return names
+}
+
 func main() {
 	var metricsAddr, probeAddr string
 	var enableLeaderElection bool
-	var rdsRatePerSecond int
+	var rdsRatePerSecond, workers int
 	var rdsRefreshInterval, rdsUrgentInterval time.Duration
+	var discoveryInterval, discoveryTimeout, monitorTimeout time.Duration
+	var watchNamespace, watchNames string
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "metrics endpoint address")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "health probe endpoint address")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", true, "enable leader election")
-	flag.IntVar(&rdsRatePerSecond, "rds-rate-per-second", observe.DefaultRDSRatePerSecond,
+	// Cadences/timeouts common to every CR are operator flags, never CR
+	// fields (plan §4.2). Flags whose consumers arrive with the central
+	// scheduler (--base-interval, --monitor-interval, the monitor
+	// thresholds, --rds-api-bluegreen-interval) land with it — no flag
+	// exists here without a consumer.
+	flag.DurationVar(&discoveryInterval, "discovery-interval", 3*time.Second,
+		"steady SQL discovery cadence (per-CR reconcile pace)")
+	flag.DurationVar(&discoveryTimeout, "discovery-timeout", 3*time.Second,
+		"per-attempt SQL discovery timeout")
+	flag.DurationVar(&monitorTimeout, "monitor-timeout", 3*time.Second,
+		"per-host direct check timeout")
+	flag.IntVar(&workers, "workers", 4,
+		"per-CR reconcile concurrency (MaxConcurrentReconciles)")
+	flag.StringVar(&watchNamespace, "watch-namespace", "",
+		"restrict the operator to one namespace (empty = all namespaces)")
+	flag.StringVar(&watchNames, "watch-names", "",
+		"comma-separated CR names to manage (empty = every PgBouncerAurora)")
+	flag.IntVar(&rdsRatePerSecond, "rds-api-per-second", observe.DefaultRDSRatePerSecond,
 		"operator-wide ceiling on synchronous RDS API observations per second")
-	flag.DurationVar(&rdsRefreshInterval, "rds-refresh-interval", observe.DefaultRDSRefreshInterval,
+	flag.DurationVar(&rdsRefreshInterval, "rds-api-interval", observe.DefaultRDSRefreshInterval,
 		"steady per-cluster RDS observation cadence")
-	flag.DurationVar(&rdsUrgentInterval, "rds-urgent-interval", observe.DefaultRDSUrgentInterval,
+	flag.DurationVar(&rdsUrgentInterval, "rds-api-urgent-interval", observe.DefaultRDSUrgentInterval,
 		"per-cluster floor between RDS observations while a blue/green window is open")
 	opts := zap.Options{}
 	opts.BindFlags(flag.CommandLine)
@@ -49,24 +84,34 @@ func main() {
 		os.Exit(1)
 	}
 
-	manager, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+	managerOptions := ctrl.Options{
 		Scheme:                  scheme,
 		LeaderElection:          enableLeaderElection,
 		LeaderElectionID:        "pgbouncer-aurora-operator",
 		HealthProbeBindAddress:  probeAddr,
 		LeaderElectionNamespace: os.Getenv("POD_NAMESPACE"),
-	})
+	}
+	// --watch-namespace scopes the cache (and thus every watch/list) to one
+	// namespace; empty keeps the cluster-wide default.
+	if watchNamespace != "" {
+		managerOptions.Cache = cache.Options{
+			DefaultNamespaces: map[string]cache.Config{watchNamespace: {}},
+		}
+	}
+	manager, err := ctrl.NewManager(ctrl.GetConfigOrDie(), managerOptions)
 	if err != nil {
 		setupLog.Error(err, "manager")
 		os.Exit(1)
 	}
 
 	reconciler := &appruntime.Reconciler{
-		Client: manager.GetClient(),
+		Client:     manager.GetClient(),
+		Workers:    workers,
+		WatchNames: splitNames(watchNames),
 		Observer: observe.Observer{
 			Client: manager.GetClient(),
-			SQL:    observe.SQLDiscovery{Client: manager.GetClient()},
-			Hosts:  observe.HostChecks{Client: manager.GetClient()},
+			SQL:    observe.SQLDiscovery{Client: manager.GetClient(), Timeout: discoveryTimeout},
+			Hosts:  observe.HostChecks{Client: manager.GetClient(), Timeout: monitorTimeout},
 			// One ticket authority for the whole operator: the per-second
 			// rate ceiling holds across every CR worker (plan section 5.1).
 			RDS: &observe.RDSDiscovery{
@@ -78,7 +123,8 @@ func main() {
 				RefreshInterval: rdsRefreshInterval,
 				UrgentInterval:  rdsUrgentInterval,
 			},
-			Now: time.Now,
+			Now:               time.Now,
+			DiscoveryInterval: discoveryInterval,
 		},
 	}
 	// Registration lives in runtime (plan 3.5): main wires and calls.

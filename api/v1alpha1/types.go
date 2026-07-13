@@ -48,12 +48,14 @@ type PgBouncerAuroraList struct {
 	Items           []PgBouncerAurora `json:"items"`
 }
 
-// PgBouncerAuroraSpec is the desired state (plan section 4.2).
+// PgBouncerAuroraSpec is the desired state (plan section 4.2). Cadences,
+// timeouts, and debounce thresholds that apply to every CR alike are
+// operator flags, not CR fields — the spec keeps only what genuinely
+// differs per cluster.
 type PgBouncerAuroraSpec struct {
 	Secrets        SecretsSpec        `json:"secrets"`
 	Discovery      DiscoverySpec      `json:"discovery"`
 	RDS            RDSSpec            `json:"rds,omitempty"`
-	Monitor        MonitorSpec        `json:"monitor,omitempty"`
 	Agent          AgentSpec          `json:"agent"`
 	PgBouncer      PgBouncerSpec      `json:"pgbouncer"`
 	Services       ServicesSpec       `json:"services,omitempty"`
@@ -70,15 +72,15 @@ type SecretsSpec struct {
 }
 
 // DiscoverySpec configures SQL discovery against the Aurora cluster.
+// The discovery cadence and timeout are operator flags (--discovery-interval,
+// --discovery-timeout), common to every CR.
 type DiscoverySpec struct {
-	ClusterName    string          `json:"clusterName"`
-	WriterEndpoint string          `json:"writerEndpoint"`
-	ReaderEndpoint string          `json:"readerEndpoint,omitempty"`
-	Port           int32           `json:"port,omitempty"`
-	Database       string          `json:"database,omitempty"`
-	SSLMode        string          `json:"sslMode,omitempty"`
-	Interval       metav1.Duration `json:"interval,omitempty"`
-	Timeout        metav1.Duration `json:"timeout,omitempty"`
+	ClusterName    string `json:"clusterName"`
+	WriterEndpoint string `json:"writerEndpoint"`
+	ReaderEndpoint string `json:"readerEndpoint,omitempty"`
+	Port           int32  `json:"port,omitempty"`
+	Database       string `json:"database,omitempty"`
+	SSLMode        string `json:"sslMode,omitempty"`
 }
 
 // RDSSpec configures the RDS API observation (plan section 5.1). The
@@ -87,14 +89,6 @@ type RDSSpec struct {
 	Enabled bool            `json:"enabled,omitempty"`
 	Region  string          `json:"region,omitempty"`
 	Timeout metav1.Duration `json:"timeout,omitempty"`
-}
-
-// MonitorSpec configures the direct backend checks.
-type MonitorSpec struct {
-	Interval          metav1.Duration `json:"interval,omitempty"`
-	Timeout           metav1.Duration `json:"timeout,omitempty"`
-	FailureThreshold  int32           `json:"failureThreshold,omitempty"`
-	RecoveryThreshold int32           `json:"recoveryThreshold,omitempty"`
 }
 
 // AgentSpec configures the config-agent and its upgrade policy.
@@ -144,12 +138,12 @@ type ServiceSpec struct {
 	Type string `json:"type,omitempty"`
 }
 
-// TopologyPolicySpec holds the debounce thresholds and fallback switch.
+// TopologyPolicySpec holds the reader-removal debounce. The writer-change
+// debounce is an internal constant (one confirmed pass), reader add joins
+// immediately on a monitor-healthy confirmation, and the reader-to-writer
+// fallback is always on — none of those are tunable (plan §4.2).
 type TopologyPolicySpec struct {
-	WriterChangeThreshold  int32 `json:"writerChangeThreshold,omitempty"`
-	ReaderAddThreshold     int32 `json:"readerAddThreshold,omitempty"`
-	ReaderRemoveThreshold  int32 `json:"readerRemoveThreshold,omitempty"`
-	ReaderFallbackToWriter *bool `json:"readerFallbackToWriter,omitempty"`
+	ReaderRemoveThreshold int32 `json:"readerRemoveThreshold,omitempty"`
 }
 
 // PgBouncerAuroraStatus is the observation-only projection (plan section
@@ -185,12 +179,12 @@ type TopologyStatus struct {
 // StreaksStatus holds the threshold counters. They persist here so a
 // restart does not reset debounce progress — the one explicit exception
 // to "phase is never a decision input" (a counter is a durable fact).
+// (Reader ADD has no counter: a monitor-confirmed reader joins
+// immediately, plan §4.2/§7.3.)
 type StreaksStatus struct {
 	WriterChange int32 `json:"writerChange,omitempty"`
-	// ReaderJoining counts consecutive passes a new reader was observed;
 	// ReaderMissing counts consecutive passes a current reader was gone
 	// or unreachable.
-	ReaderJoining map[string]int32 `json:"readerJoining,omitempty"`
 	ReaderMissing map[string]int32 `json:"readerMissing,omitempty"`
 }
 

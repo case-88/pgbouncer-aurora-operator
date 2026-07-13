@@ -11,7 +11,6 @@ import (
 // the original after the copy must never leak into the copy.
 func TestDeepCopySharesNoReferences(t *testing.T) {
 	replicas := int32(2)
-	fallback := true
 	refreshedAt := metav1.Now()
 	original := &PgBouncerAurora{
 		ObjectMeta: metav1.ObjectMeta{Name: "sample", Labels: map[string]string{"a": "1"}},
@@ -24,7 +23,6 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 				},
 				Reader: RoleOverrideSpec{Config: PgBouncerConfigSpec{Database: map[string]string{"server_login_retry": "1"}}},
 			},
-			TopologyPolicy: TopologyPolicySpec{ReaderFallbackToWriter: &fallback},
 		},
 		Status: PgBouncerAuroraStatus{
 			Topology: TopologyStatus{
@@ -45,7 +43,6 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 	original.Spec.PgBouncer.Config.PgBouncer["pool_mode"] = "session"
 	original.Spec.PgBouncer.Reader.Config.Database["server_login_retry"] = "9"
 	*original.Spec.PgBouncer.Replicas = 9
-	*original.Spec.TopologyPolicy.ReaderFallbackToWriter = false
 	original.Status.Topology.Readers[0] = "mutated"
 	original.Status.Topology.Streaks.ReaderMissing["db-2"] = 9
 	original.Status.Desired.Reader.Hosts[0] = "mutated"
@@ -60,9 +57,6 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 	}
 	if *copied.Spec.PgBouncer.Replicas != 2 {
 		t.Fatalf("replicas pointer leaked")
-	}
-	if !*copied.Spec.TopologyPolicy.ReaderFallbackToWriter {
-		t.Fatalf("fallback pointer leaked")
 	}
 	if copied.Status.Topology.Readers[0] != "db-0" {
 		t.Fatalf("readers slice leaked")

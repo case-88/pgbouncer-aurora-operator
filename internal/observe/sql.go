@@ -42,6 +42,9 @@ const staleReplicaRow = 30 * time.Second
 // dials the configured endpoints in order, and parses the replica status.
 type SQLDiscovery struct {
 	Client client.Client
+	// Timeout bounds one discovery attempt — an operator flag
+	// (--discovery-timeout), common to every CR; zero means the default.
+	Timeout time.Duration
 }
 
 // replicaRow is one aurora_replica_status() row.
@@ -62,7 +65,7 @@ func (d SQLDiscovery) Discover(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 		return out
 	}
 
-	timeout := cr.Spec.Discovery.Timeout.Duration
+	timeout := d.Timeout
 	if timeout <= 0 {
 		timeout = 3 * time.Second
 	}

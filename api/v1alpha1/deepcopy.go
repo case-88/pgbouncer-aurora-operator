@@ -48,10 +48,6 @@ func (in *PgBouncerAuroraList) DeepCopyObject() runtime.Object {
 func (in *PgBouncerAuroraSpec) DeepCopyInto(out *PgBouncerAuroraSpec) {
 	*out = *in
 	in.PgBouncer.DeepCopyInto(&out.PgBouncer)
-	if in.TopologyPolicy.ReaderFallbackToWriter != nil {
-		v := *in.TopologyPolicy.ReaderFallbackToWriter
-		out.TopologyPolicy.ReaderFallbackToWriter = &v
-	}
 }
 
 // DeepCopyInto copies the pgbouncer spec into out.
@@ -90,7 +86,6 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 	*out = *in
 	out.Topology.Readers = copyStringSlice(in.Topology.Readers)
 	out.Topology.Conflicts = copyStringSlice(in.Topology.Conflicts)
-	out.Topology.Streaks.ReaderJoining = copyInt32Map(in.Topology.Streaks.ReaderJoining)
 	out.Topology.Streaks.ReaderMissing = copyInt32Map(in.Topology.Streaks.ReaderMissing)
 	out.Desired.Writer.Hosts = copyStringSlice(in.Desired.Writer.Hosts)
 	out.Desired.Reader.Hosts = copyStringSlice(in.Desired.Reader.Hosts)
