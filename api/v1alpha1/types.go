@@ -227,13 +227,15 @@ type TransitionStatus struct {
 // decision input.
 
 // FailoverPhase is the failover scenario's display vocabulary (plan 7.2).
-// (No Detected/Verifying: a corroborated change switches on its first
-// pass — there is no counting stage, plan §4.2.)
-// +kubebuilder:validation:Enum=Stable;Switching;Waiting;Settling;Settled;Held;Publishing
+// Detected = a writer-change signal is visible but the corroboration gate
+// has not passed, so nothing moved. (No Verifying: a corroborated change
+// switches on its first pass — there is no counting stage, plan §4.2.)
+// +kubebuilder:validation:Enum=Stable;Detected;Switching;Waiting;Settling;Settled;Held;Publishing
 type FailoverPhase string
 
 const (
 	FailoverStable     FailoverPhase = "Stable"
+	FailoverDetected   FailoverPhase = "Detected"
 	FailoverSwitching  FailoverPhase = "Switching"
 	FailoverWaiting    FailoverPhase = "Waiting"
 	FailoverSettling   FailoverPhase = "Settling"

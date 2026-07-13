@@ -32,6 +32,7 @@ type (
 
 const (
 	FailoverStable     = v1alpha1.FailoverStable
+	FailoverDetected   = v1alpha1.FailoverDetected
 	FailoverSwitching  = v1alpha1.FailoverSwitching
 	FailoverWaiting    = v1alpha1.FailoverWaiting
 	FailoverSettling   = v1alpha1.FailoverSettling

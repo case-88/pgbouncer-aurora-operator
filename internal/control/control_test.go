@@ -1199,6 +1199,12 @@ func TestWriterRDSAloneDoesNotSwitchWithoutMonitor(t *testing.T) {
 	if held.Target.Publish {
 		t.Fatalf("an unconfirmed RDS-only writer must not switch: %+v", held)
 	}
+	// The held signal is still VISIBLE: the change was seen, the
+	// corroboration gate is what holds it — the display says Detected,
+	// never a misleading Stable.
+	if held.Phase != "Detected" {
+		t.Fatalf("an uncorroborated writer change must display Detected: %+v", held.Phase)
+	}
 	confirmed := DecideWriter(build(true), DecideEvidence(build(true)), BlueGreenVerdict{})
 	if confirmed.Phase != "Switching" || confirmed.Target.Desired.BackendHosts[0] != "db-2.abc.example" {
 		t.Fatalf("a monitor-confirmed writer switches: %+v", confirmed)

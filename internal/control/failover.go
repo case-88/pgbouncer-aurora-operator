@@ -1,8 +1,9 @@
 // The failover scenario, readable top to bottom: writer-change signal,
 // the corroboration gate, the switch, and the window that owns the
-// aftermath — Stable -> Switching -> Waiting -> Settling -> Settled ->
-// Stable (plan 7.2). A corroborated change switches on its first pass
-// (threshold constant 1, plan §4.2) — there is no counting stage.
+// aftermath — Stable -> (Detected while uncorroborated) -> Switching ->
+// Waiting -> Settling -> Settled -> Stable (plan 7.2). A corroborated
+// change switches on its first pass (threshold constant 1, plan §4.2) —
+// there is no counting stage; Detected is the visible-but-held display.
 //
 // The window (fixed 30 seconds, expires naturally) commands the reader
 // list for its two members: the promoted new writer STAYS in the reader
@@ -158,6 +159,11 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	if !writerCorroborated(s, newName) {
 		if verdict.WindowOpen {
 			verdict.Phase = FailoverHeld
+		} else {
+			// Seen but not acted on: the change signal is visible while the
+			// corroboration gate holds the switch — display it honestly
+			// instead of pretending the topology is Stable.
+			verdict.Phase = FailoverDetected
 		}
 		return verdict
 	}
