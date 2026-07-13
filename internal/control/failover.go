@@ -1,8 +1,8 @@
 // The failover scenario, readable top to bottom: writer-change signal,
 // the corroboration gate, the switch, and the window that owns the
 // aftermath — Stable -> (Detected while uncorroborated) -> Switching ->
-// Waiting -> Settling -> Settled -> Stable (plan 7.2). A corroborated
-// change switches on its first pass (threshold constant 1, plan §4.2) —
+// Waiting -> Settling -> Settled -> Stable. A corroborated
+// change switches on its first pass (threshold constant 1.2) —
 // there is no counting stage; Detected is the visible-but-held display.
 //
 // The window (fixed 30 seconds, expires naturally) commands the reader
@@ -23,7 +23,7 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
-// The writer-change threshold is the constant 1 (plan §4.2) — one
+// The writer-change threshold is the constant 1 — one
 // corroborated pass moves the writer, so there is no counting stage and
 // no persisted change streak. The debounce lives in the evidence
 // machine's corroboration gate (writerCorroborated): a real failover
@@ -34,7 +34,7 @@ import (
 const failoverWindow = 30 * time.Second
 
 // Fast ticks, live-verified in the old model. Pace is a control output
-// (invariant 10): verdicts request a tick and Decide takes the fastest.
+// : verdicts request a tick and Decide takes the fastest.
 const (
 	// tickCounting paces a watch-closely-but-don't-act state (used by the
 	// blue/green Prepared phase).
@@ -71,7 +71,7 @@ type WriterVerdict struct {
 //     check — RDS alone never suffices) switches THIS pass, publishing
 //     ONE pause-kill-reload-resume payload — the writer must never keep
 //     working against the old backend, so remaining work is killed
-//     unconditionally after the drain (plan 6.1);
+//     unconditionally after the drain;
 //   - conflict/unknown evidence: nothing moves — an unreadable pass is
 //     not a writer change.
 func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGreenVerdict) WriterVerdict {
@@ -89,12 +89,12 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 		verdict.Tick = tickWindow
 	}
 
-	// A CONFIRMED blue/green window owns the writer (plan 7.7): discovery
+	// A CONFIRMED blue/green window owns the writer: discovery
 	// writer movement during a switchover is switchover shake, not a
 	// failover. A merely SUSPECTED window (source 1 only) does NOT hold —
 	// a corroborated blue-internal writer change (a real failover inside
 	// blue) still fires; the corroboration gate below is what keeps a
-	// low-confidence shake from switching (P1-3).
+	// low-confidence shake from switching.
 	if blueGreen.OwnsWriter && !blueGreen.Suspected {
 		verdict.Phase = FailoverHeld
 		return verdict
@@ -130,7 +130,7 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	// Same writer: steady state.
 	if currentName == newName {
 		// Keep a one-shot switch on the wire until every serving writer
-		// Pod has acked it (coalescing-safe, codex P0-2): a ConfigMap
+		// Pod has acked it: a ConfigMap
 		// watch can skip intermediate generations, so normalizing to a
 		// reload before the switch is applied would let the agent see only
 		// the reload and never run the pause-kill sequence.
@@ -164,7 +164,7 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	// A physical writer SWITCH is disruptive, so the new writer must be
 	// corroborated by a primary source: SQL discovery reporting it, or the
 	// monitor confirming it reachable and WRITABLE. RDS alone is auxiliary
-	// (plan 7.1, codex re-review High 2) — an RDS-only writer with no direct
+	// — an RDS-only writer with no direct
 	// confirmation (e.g. SQL discovery failed) holds the last-known-good
 	// rather than switching the backend to an unverified host.
 	if !writerCorroborated(s, newName) {
@@ -359,7 +359,7 @@ func drainMillis(s observe.Snapshot) int {
 
 // writerCorroborated reports the proposed new writer is backed by a primary
 // source: SQL discovery named it, or the monitor confirmed it reachable and
-// writable. RDS is auxiliary and cannot drive a switch alone (plan 7.1).
+// writable. RDS is auxiliary and cannot drive a switch alone.
 func writerCorroborated(s observe.Snapshot, name string) bool {
 	if s.Discovery.Ran && s.Discovery.Err == "" && s.Discovery.Writer == name {
 		return true
@@ -374,7 +374,7 @@ func writerCorroborated(s observe.Snapshot, name string) bool {
 
 // isOneShot reports the pause-phase apply modes that must not be skipped
 // by a coalescing ConfigMap watch — they must stay on the wire until acked
-// before the next generation supersedes them (codex P0-2).
+// before the next generation supersedes them.
 func isOneShot(mode string) bool {
 	return mode == contract.ApplyModeSwitch ||
 		mode == contract.ApplyModeHold ||

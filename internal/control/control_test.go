@@ -589,7 +589,7 @@ func decideReadersOn(s observe.Snapshot) ReaderVerdict {
 }
 
 // A monitor-confirmed reader joins IMMEDIATELY — the monitor's healthy
-// verdict is the gate, not a consecutive-pass count (plan §4.2/§7.3).
+// verdict is the gate, not a consecutive-pass count.
 func TestReadersConfirmedReaderJoinsImmediately(t *testing.T) {
 	s := readerSnapshot(func(s *observe.Snapshot) {
 		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
@@ -1081,7 +1081,7 @@ func decideWriterOn(s observe.Snapshot) WriterVerdict {
 }
 
 // A corroborated writer flip switches on its FIRST pass: the change
-// threshold is the internal constant 1 (plan §4.2) — the debounce lives
+// threshold is the internal constant 1 — the debounce lives
 // in the evidence machine's corroboration gate, not in a pass count.
 func TestWriterCorroboratedChangeSwitchesFirstPass(t *testing.T) {
 	flip := func(s *observe.Snapshot) {
@@ -1361,9 +1361,9 @@ func TestBlueGreenReturnBlockedWhileSource0InProgress(t *testing.T) {
 	}
 }
 
-// Source 2 (a writable green writer) PROMOTES a source-1 suspected window
-// to the jump — it does not cold-open a window on its own (codex re-review
-// High 1: a green writer stays writable post-completion).
+// Source 2 (a writable green writer) promotes a source-1 suspected window
+// to the jump. It does not cold-open a window on its own because a green
+// writer remains writable after a completed switch.
 func TestBlueGreenSource2PromotesSuspectedWindow(t *testing.T) {
 	// A suspected window is already open (source 1 opened it), and a green
 	// clone answers writable this pass.
@@ -1385,7 +1385,7 @@ func TestBlueGreenSource2PromotesSuspectedWindow(t *testing.T) {
 
 // Source 2 alone does NOT cold-open a window: a writable green writer with
 // no open window and no switch-state source is treated as steady, not a
-// re-entry (codex re-review High 1).
+// re-entry.
 func TestBlueGreenSource2DoesNotColdOpen(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
@@ -1628,7 +1628,7 @@ func writerPods(s *observe.Snapshot, gens ...int64) {
 	s.Workloads.Writer = observe.RoleWorkload{Pods: pods}
 }
 
-// P0-2 ladder: a hold waits for its OWN ack before releasing to a resume,
+// A hold waits for its own ack before releasing to a resume,
 // even when the green writer is already open — publishing the resume first
 // would let a coalescing watch skip the hold and no-op the resume on a
 // still-blue config.
@@ -1655,7 +1655,7 @@ func TestBlueGreenHoldWaitsForItsOwnAck(t *testing.T) {
 	}
 }
 
-// P0-2 ladder: a published resume stays on the wire until acked, then
+// A published resume stays on the wire until acked, then
 // normalizes to a plain reload on the committed coordinate.
 func TestBlueGreenResumeNormalizesOnlyAfterAck(t *testing.T) {
 	build := func(ackGen int64) observe.Snapshot {
@@ -1680,7 +1680,7 @@ func TestBlueGreenResumeNormalizesOnlyAfterAck(t *testing.T) {
 	}
 }
 
-// P0-2 ladder: multiple serving Pods — the one-shot stays until the LAST
+// With multiple serving Pods, the one-shot stays until the last
 // Pod acks, not the first.
 func TestBlueGreenResumeWaitsForEveryPod(t *testing.T) {
 	build := func(a, b int64) observe.Snapshot {
@@ -1702,7 +1702,7 @@ func TestBlueGreenResumeWaitsForEveryPod(t *testing.T) {
 	}
 }
 
-// Finding 1 follow-up: if the reader jump never landed (writer ConfigMap
+// If the reader jump never landed (writer ConfigMap
 // published, reader ConfigMap did not), a fresh pass re-issues the green
 // reader jump instead of stranding the readers on the old blue list.
 func TestBlueGreenReaderJumpReissuedOnPartialPublish(t *testing.T) {
@@ -1728,7 +1728,7 @@ func TestBlueGreenReaderJumpReissuedOnPartialPublish(t *testing.T) {
 	}
 }
 
-// P0-3: an inconclusive blue/green view (describe failed → Checked=false)
+// An inconclusive blue/green view (describe failed → Checked=false)
 // during an open window must NOT be read as a vanished deployment. With
 // source 0 still silent (no COMPLETED), the window keeps serving green
 // instead of a premature return to the source.
@@ -1748,7 +1748,7 @@ func TestBlueGreenInconclusiveViewDoesNotReturn(t *testing.T) {
 	}
 }
 
-// P1-5a (folded into the return gate): source 0's explicit COMPLETED
+// Source 0's explicit COMPLETED
 // allows the return on its own, even with the RDS view absent this pass.
 func TestBlueGreenSource0CompletedAllowsReturnAlone(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
@@ -1762,7 +1762,7 @@ func TestBlueGreenSource0CompletedAllowsReturnAlone(t *testing.T) {
 	}
 }
 
-// P1-2: the durable green record lets Prepared and its fast tick survive a
+// The durable green record lets Prepared and its fast tick survive a
 // Skipped RDS pass. A deployment seen once keeps 1s ticks and keeps the
 // window able to jump — no waiting for the next 60s refresh.
 func TestBlueGreenPreparedSurvivesSkippedPass(t *testing.T) {
@@ -1791,7 +1791,7 @@ func TestBlueGreenPreparedSurvivesSkippedPass(t *testing.T) {
 	}
 }
 
-// P1-2: source 2 confirms entry on a Skipped RDS pass, because the green
+// Source 2 confirms entry on a Skipped RDS pass because the green
 // writer is probed every pass from the durable coordinates. The jump lands
 // on the persisted green coordinate with no fresh RDS view this pass.
 func TestBlueGreenJumpsFromDurableGreenOnSkippedPass(t *testing.T) {
@@ -1818,7 +1818,7 @@ func TestBlueGreenJumpsFromDurableGreenOnSkippedPass(t *testing.T) {
 	}
 }
 
-// P1-2: a conclusive absence clears the durable green record.
+// A conclusive absence clears the durable green record.
 func TestBlueGreenDurableGreenClearsOnConclusiveAbsence(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.Resource.Status.BlueGreen.Green = []v1alpha1.GreenInstanceStatus{{Name: "db-1-green"}}
@@ -1829,7 +1829,7 @@ func TestBlueGreenDurableGreenClearsOnConclusiveAbsence(t *testing.T) {
 	}
 }
 
-// P1-3: a suspected window (source 1 only) yields the writer to a
+// A suspected window (source 1 only) yields the writer to a
 // CONFIRMED failover — a real blue-internal writer change past threshold
 // wins — while a confirmed window (source 0/RDS/source 2) holds it.
 func TestBlueGreenSuspicionYieldsToConfirmedFailover(t *testing.T) {
@@ -1866,7 +1866,7 @@ func TestBlueGreenSuspicionYieldsToConfirmedFailover(t *testing.T) {
 	}
 }
 
-// P1-5c: an asymmetric deployment with no green reader falls the reader
+// An asymmetric deployment with no green reader falls the reader
 // list back to the green writer coordinate — never an empty list.
 func TestBlueGreenReaderFallsBackToGreenWriterWhenNoGreenReader(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
@@ -1882,7 +1882,7 @@ func TestBlueGreenReaderFallsBackToGreenWriterWhenNoGreenReader(t *testing.T) {
 	}
 }
 
-// P1-4: when SQL discovery failed, the RDS-reported readers are only
+// When SQL discovery failed, the RDS-reported readers are only
 // published after monitor confirmation, and a deleting RDS instance is
 // never a reader candidate.
 func TestReadersFromRDSRequireConfirmationAndSkipDeleting(t *testing.T) {
@@ -1918,7 +1918,7 @@ func TestReadersFromRDSRequireConfirmationAndSkipDeleting(t *testing.T) {
 	}
 }
 
-// 잔여 2 (codex Finding 1·2 follow-up): the reader jump's one-shot stays
+// 잔여 2: the reader jump's one-shot stays
 // on the wire until every reader Pod acks it, then normalizes to a reload
 // — the reader mirror of the writer ack-gating.
 func TestBlueGreenReaderJumpNormalizesOnlyAfterAllPodsAck(t *testing.T) {
@@ -1980,7 +1980,7 @@ func TestBlueGreenReaderWobbleDoesNotReissue(t *testing.T) {
 	}
 }
 
-// High 2: SQL discovery failed and RDS alone reports a new writer. Without
+// SQL discovery can fail while RDS alone reports a new writer. Without
 // a direct monitor confirmation of that writer, the switch must NOT fire —
 // the last-known-good writer stays on the wire (RDS is auxiliary).
 func TestWriterRDSAloneDoesNotSwitchWithoutMonitor(t *testing.T) {
@@ -2014,7 +2014,7 @@ func TestWriterRDSAloneDoesNotSwitchWithoutMonitor(t *testing.T) {
 	}
 }
 
-// High 6b: an unacked reader one-shot must not be overwritten by a NEW
+// An unacked reader one-shot must not be overwritten by a new
 // switch generation when the coordinate is momentarily unknown.
 func TestBlueGreenReaderUnackedOneShotSurvivesCoordinateBlip(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
@@ -2034,7 +2034,7 @@ func TestBlueGreenReaderUnackedOneShotSurvivesCoordinateBlip(t *testing.T) {
 	}
 }
 
-// High 6a: with no green reader, a partial publish (readers still on old
+// With no green reader, a partial publish (readers still on old
 // blue) re-issues the green WRITER fallback rather than normalizing blue.
 func TestBlueGreenZeroGreenReaderPartialPublishReissuesFallback(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
@@ -2053,7 +2053,7 @@ func TestBlueGreenZeroGreenReaderPartialPublishReissuesFallback(t *testing.T) {
 	}
 }
 
-// High re-review P1: after a zero-green-reader writer fallback lands, a
+// After a zero-green-reader writer fallback lands, a
 // later-appearing green reader must upgrade the reader list — the writer
 // fallback must not read as "landed" once a real green reader exists.
 func TestBlueGreenReaderFallbackUpgradesWhenGreenReaderAppears(t *testing.T) {
@@ -2079,7 +2079,7 @@ func TestBlueGreenReaderFallbackUpgradesWhenGreenReaderAppears(t *testing.T) {
 	}
 }
 
-// Phase 6-2 (T2 reclaim): a serving Pod that has not acked the published
+// (T2 reclaim): a serving Pod that has not acked the published
 // generation within T2 is reclaimed; a converged Pod, a holding Pod, and a
 // Pod younger than T2 are all left alone.
 func TestDecideReclaimTargetsOnlyStuckPods(t *testing.T) {
@@ -2116,7 +2116,7 @@ func TestDecideReclaimTargetsOnlyStuckPods(t *testing.T) {
 
 // T2 runs from the LATER of Pod creation and generation-publish time: a
 // long-serving Pod that acked the previous generation is NOT reclaimed the
-// instant a new generation is published (codex re-review P0).
+// instant a new generation is published.
 func TestDecideReclaimGivesGraceFromPublishTime(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	old := metav1.NewTime(now.Add(-time.Hour)).Time // long-serving, age >> T2
@@ -2146,7 +2146,7 @@ func TestDecideReclaimGivesGraceFromPublishTime(t *testing.T) {
 	}
 }
 
-// Fail-closed (codex re-review P0-2): a role with no known publish time is not
+// Fail-closed: a role with no known publish time is not
 // reclaimed at all — the destructive T2 clock cannot be trusted without it,
 // even for a Pod whose age is well past T2.
 func TestDecideReclaimFailClosedWithoutPublishTime(t *testing.T) {
@@ -2168,7 +2168,7 @@ func TestDecideReclaimFailClosedWithoutPublishTime(t *testing.T) {
 	}
 }
 
-// Availability (codex re-review P0-2): when every Pod in a role is stuck past
+// Availability: when every Pod in a role is stuck past
 // T2, the last Ready Pod is kept so a common failure never drops the role to
 // zero Ready. A not-Ready stuck Pod is still reclaimed.
 func TestDecideReclaimKeepsLastReadyPod(t *testing.T) {
@@ -2205,7 +2205,7 @@ func TestDecideReclaimKeepsLastReadyPod(t *testing.T) {
 	}
 }
 
-// Deadline requeue (codex re-review P0-2): an unconverged Pod that has not yet
+// Deadline requeue: an unconverged Pod that has not yet
 // crossed T2 makes control requeue right after its deadline, even when the
 // discovery interval is much longer.
 func TestDecideReclaimRequeuesBeforeDeadline(t *testing.T) {
@@ -2233,7 +2233,7 @@ func TestDecideReclaimRequeuesBeforeDeadline(t *testing.T) {
 
 // The reclaim deadline is a control output: an unconverged Pod still within T2
 // makes Decide requeue right after its deadline, even when the discovery
-// interval is much longer (codex re-review P0-2).
+// interval is much longer.
 func TestDecideRequeuesAtReclaimDeadline(t *testing.T) {
 	s := snapshotWith(func(s *observe.Snapshot) {
 		s.Resource = &v1alpha1.PgBouncerAurora{}

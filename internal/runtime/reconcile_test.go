@@ -49,7 +49,7 @@ func (r *recordingReconciler) Reconcile(_ context.Context, req ctrl.Request) (ct
 // scopedReconciler is the real --watch-names boundary: Owns events and
 // RequeueAfter re-enqueues bypass watch predicates, so a request for an
 // excluded CR must be dropped by name BEFORE it reaches the pump — else a
-// single leaked event self-perpetuates via RequeueAfter (batch-A review).
+// single leaked event self-perpetuates via RequeueAfter.
 func TestScopedReconcilerDropsExcludedRequests(t *testing.T) {
 	inner := &recordingReconciler{}
 	scoped := scopedReconciler([]string{"a"}, inner)

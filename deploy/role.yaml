@@ -1,0 +1,43 @@
+# Namespace-scoped permissions for the operator manager.
+#
+# The cached controller client needs list/watch in addition to direct get for
+# every observed Kubernetes type. The operator never reads workload Secrets
+# into a PgBouncer Pod: it mounts them, but it reads their existence and data
+# while building the desired configuration.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pgbouncer-aurora-operator
+  namespace: pgbouncer-aurora
+rules:
+  - apiGroups: ["pgbouncer-aurora.io"]
+    resources: ["pgbouncerauroras"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["pgbouncer-aurora.io"]
+    resources: ["pgbouncerauroras/status"]
+    verbs: ["get", "update", "patch"]
+
+  # The operator owns exactly two Deployments, Services, and ConfigMaps per
+  # CR: <cr>-writer and <cr>-reader.
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch", "create", "update"]
+  # ReplicaSets are read only to verify that the leader manager Pod belongs
+  # to the newest manager Deployment revision before an image campaign starts.
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["services", "configmaps"]
+    verbs: ["get", "list", "watch", "create", "update"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "delete"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch"]
+
+  # controller-runtime leader election stores its Lease in this namespace.
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update", "patch"]

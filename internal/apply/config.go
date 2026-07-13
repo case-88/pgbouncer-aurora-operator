@@ -22,8 +22,7 @@ import (
 )
 
 // GenerationAnnotation carries the published generation independently of
-// the payload JSON, so generation recovery survives an unparsable payload
-// (codex P1-6).
+// the payload JSON, so generation recovery survives an unparsable payload.
 const GenerationAnnotation = "pgbouncer-aurora.io/generation"
 
 // RoleName is the fixed resource name for one role: <cr>-writer/<cr>-reader.
@@ -57,8 +56,7 @@ func PublishDesired(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncer
 	// (a corrupt ConfigMap or a contract-version bump) — a generation that
 	// goes backward looks stale to an agent that already applied a higher
 	// one. It is recovered from a parse-independent annotation, and the max
-	// of the annotation and any parsable payload generation is the floor
-	// (codex P1-6).
+	// of the annotation and any parsable payload generation is the floor.
 	previousGeneration := generationFromAnnotation(current)
 	if exists {
 		if previous, perr := contract.ParseDesired([]byte(current.Data[contract.DesiredKey])); perr == nil {
@@ -69,8 +67,7 @@ func PublishDesired(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncer
 				// Backfill the generation annotation on an unchanged pass if it
 				// is missing or stale (an old ConfigMap predating the
 				// annotation): otherwise a later corrupt/parse failure would
-				// recover from annotation 0 and send the generation backward
-				// (codex re-review High 5).
+				// recover from annotation 0 and send the generation backward.
 				if generationFromAnnotation(current) != previousGeneration {
 					if err := backfillGenerationAnnotation(ctx, c, current, previousGeneration); err != nil {
 						return PublishReport{}, err
@@ -119,7 +116,7 @@ func PublishDesired(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncer
 }
 
 // samePayload compares everything except the generation: an identical
-// desired state must not republish (plan section 5.3).
+// desired state must not republish.
 func samePayload(previous, next contract.Desired) bool {
 	previous.DesiredGeneration = 0
 	next.DesiredGeneration = 0

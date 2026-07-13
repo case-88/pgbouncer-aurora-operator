@@ -16,7 +16,7 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
-// Topology confidence levels (plan section 7.1).
+// Topology confidence levels.
 const (
 	// ConfidenceConfirmed: two or more independent observations support the
 	// same topology.
@@ -136,8 +136,8 @@ func agreedReaders(s observe.Snapshot, writer string) []string {
 		candidates = s.Discovery.Readers
 	case s.RDS.Outcome == observe.RDSOutcomeSuccess:
 		for name, instance := range s.RDS.Instances {
-			// A deleting/deleted instance is not a reader candidate (codex
-			// P1-4): the RDS list carries instances on their way out, and
+			// A deleting/deleted instance is not a reader candidate: the RDS
+			// list carries instances on their way out, and
 			// adding one to the backend routes reads at a dying server.
 			if name == writer || rdsInstanceLeaving(instance.Status) {
 				continue
@@ -155,7 +155,7 @@ func agreedReaders(s observe.Snapshot, writer string) []string {
 }
 
 // proceedable is the shared safety line: only Confirmed and Probable
-// evidence may move desired state (plan section 7.1).
+// evidence may move desired state.
 func proceedable(evidence EvidenceVerdict) bool {
 	return evidence.Confidence == ConfidenceConfirmed || evidence.Confidence == ConfidenceProbable
 }

@@ -1,0 +1,103 @@
+# Full-configuration example for one Aurora PostgreSQL cluster.
+#
+# This CR owns two fixed PgBouncer Deployments and Services:
+#   example-pg-writer
+#   example-pg-reader
+# Aurora topology changes publish a new desired ConfigMap generation; they do
+# not change the Service selectors or roll either PgBouncer Deployment.
+apiVersion: pgbouncer-aurora.io/v1alpha1
+kind: PgBouncerAurora
+metadata:
+  name: example-pg
+  namespace: pgbouncer-aurora
+spec:
+  # Names of the two Secret objects in deploy/secrets.yaml.
+  secrets:
+    manager: pgbouncer-manager
+    user: pgbouncer-userlist
+
+  discovery:
+    # RDS DB cluster identifier used by the RDS API and status projection.
+    clusterName: example-pg
+    # Required Aurora cluster writer endpoint. SQL discovery runs here.
+    writerEndpoint: example-pg.cluster-xxxxxxxx.ap-northeast-2.rds.amazonaws.com
+    # Optional reader endpoint reserved for reader discovery/fallback use.
+    readerEndpoint: example-pg.cluster-ro-xxxxxxxx.ap-northeast-2.rds.amazonaws.com
+    port: 5432
+    database: postgres
+    sslMode: require
+
+  # RDS API adds instance lifecycle, DBI, AZ, and Blue/Green facts. SQL
+  # discovery and direct monitor results still carry normal topology changes
+  # when this API is unavailable or its ticket is not granted.
+  rds:
+    enabled: true
+    region: ap-northeast-2
+    timeout: 3s
+
+  agent:
+    # Empty follows the image of the leader manager Pod. Set a concrete image
+    # only when this CR must intentionally use another agent image.
+    image: ""
+    # None keeps existing agent images, Rollout updates both role Deployments,
+    # Smart updates reader first and writer after reader convergence.
+    upgradePolicy: Rollout
+    # Optional standard cron expression for Smart. Empty authorizes the
+    # startup check only; a non-empty window defers a new image campaign to a
+    # matching cron occurrence. CRON_TZ=Asia/Seoul is supported.
+    upgradeWindow: ""
+    # Natural drain before a writer switch kills remaining client sessions.
+    drain: 1500ms
+    # Bounds PAUSE/KILL/RELOAD/RESUME as one attempt.
+    pausePhaseTimeout: 15s
+    # Recreate a serving Pod that does not acknowledge a published generation.
+    podReclaimTimeout: 30s
+
+  pgbouncer:
+    # This project does not publish PgBouncer itself. Use the image approved
+    # for the environment.
+    image: db/pgbouncer:1.25.2
+    # Common replica count. Per-role values below override this field.
+    replicas: 2
+    terminationGracePeriodSeconds: 30
+    # The config-agent needs this ServiceAccount to read its desired ConfigMap
+    # and patch its own Pod ack.
+    serviceAccountName: pgbouncer-agent
+    # `pgbouncer` maps to [pgbouncer]; `database` maps to wildcard [databases].
+    # Values are strings because PgBouncer parses its own setting types.
+    config:
+      pgbouncer:
+        listen_addr: 0.0.0.0
+        listen_port: "6432"
+        auth_type: scram-sha-256
+        auth_file: /etc/pgbouncer/userlist.txt
+        pool_mode: transaction
+        max_client_conn: "1000"
+        default_pool_size: "50"
+        server_login_retry: "2"
+      database:
+        pool_size: "50"
+        load_balance_hosts: round-robin
+    # Role config deep-merges on top of the common config above.
+    writer:
+      replicas: 2
+      config:
+        pgbouncer:
+          default_pool_size: "50"
+    reader:
+      replicas: 2
+      config:
+        pgbouncer:
+          default_pool_size: "100"
+
+  services:
+    writer:
+      type: ClusterIP
+    reader:
+      type: ClusterIP
+
+  topologyPolicy:
+    # A normal missing reader must satisfy both gates before removal. An RDS
+    # `deleting` fact removes it immediately.
+    removeAfterMissingCount: 3
+    removeAfterMissingSeconds: 30

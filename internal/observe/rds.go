@@ -28,12 +28,12 @@ const (
 	// DefaultRDSRefreshInterval is the steady per-cluster observation
 	// cadence — the periodic loop's period, an operator flag
 	// (--rds-api-interval). This axis is NOT the global rate: it stops one
-	// fast-requeuing cluster from wasting calls (and from eating other
-	// clusters' global budget). 5m per plan §5.1: the central worker keeps
-	// status.rds warm, and passes between refreshes read that cache.
+	// fast-requeuing cluster from wasting calls and eating other clusters'
+	// global budget. The central worker keeps status.rds warm, and passes
+	// between refreshes read that cache.
 	DefaultRDSRefreshInterval = 5 * time.Minute
 	// DefaultRDSBlueGreenInterval is the separate, longer Blue/Green
-	// describe cadence (--rds-api-bluegreen-interval, plan §5.1): a
+	// describe cadence (--rds-api-bluegreen-interval.1): a
 	// deployment appears rarely, so a steady refresh carries the B/G
 	// lookup only when this window has elapsed. Urgent passes (an open
 	// window) always include it.
@@ -47,8 +47,7 @@ const (
 	// share the deadline) so a slow control plane cannot hold a reconcile.
 	DefaultRDSTimeout = 3 * time.Second
 	// DefaultRDSRatePerSecond is the operator-wide ceiling on granted
-	// observations — the total-volume protection of plan section 5.1,
-	// exposed as an operator flag.
+	// observations, exposed as an operator flag.
 	DefaultRDSRatePerSecond = 10
 )
 
@@ -62,7 +61,7 @@ type RDSAPI interface {
 
 // RDSTickets is the operator-global rate authority for synchronous RDS
 // calls. A CR worker never calls the API on its own judgment — it asks for
-// a ticket and takes the denial as a fact when refused (plan section 5.1).
+// a ticket and takes the denial as a fact when refused.
 type RDSTickets struct {
 	Now func() time.Time
 	// MinGap is the operator-wide floor between any two grants; zero means
@@ -121,7 +120,7 @@ func (t *RDSTickets) TryAcquire(cluster string, minInterval time.Duration) (rele
 
 // RDSDiscovery reads the RDS control plane once per granted ticket and
 // returns everything as facts — a denial, a timeout, and an API error are
-// observations too, never plumbing errors (invariant 9).
+// observations too, never plumbing errors.
 type RDSDiscovery struct {
 	Tickets *RDSTickets
 	Now     func() time.Time
@@ -148,8 +147,7 @@ func (d *RDSDiscovery) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 	// The periodic path: the steady refresh interval floors every ask.
 	// The immediate path: while a window record (blue/green or failover —
 	// a durable coordinate fact in status, never a phase) says a switch is
-	// on, the shorter urgent floor applies — this IS the scenario-driven
-	// synchronous call of plan 5.1, on the same ticket authority.
+	// on, the shorter urgent floor applies on the same ticket authority.
 	urgent := cr.Status.BlueGreen.Source != "" || cr.Status.Failover.OldWriter != ""
 	floor := d.RefreshInterval
 	if floor <= 0 {
@@ -161,7 +159,7 @@ func (d *RDSDiscovery) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 			floor = DefaultRDSUrgentInterval
 		}
 	}
-	// The Blue/Green lookup rides its own longer cadence (plan §5.1): a
+	// The Blue/Green lookup rides its own longer cadence: a
 	// steady refresh includes it only when the durable bluegreenRefreshedAt
 	// window has elapsed; an urgent pass (open window) always includes it.
 	bgInterval := d.BlueGreenInterval
@@ -250,7 +248,7 @@ func (d *RDSDiscovery) describe(ctx context.Context, cluster, region string, inc
 	// the switchover completes. The core topology above already succeeded,
 	// so a describe error here is NOT a failed observation — but it also is
 	// NOT "no deployment": Checked stays false so control abstains from
-	// treating absence as a vanished switchover (codex P0-3). A refresh
+	// treating absence as a vanished switchover. A refresh
 	// whose B/G cadence has not elapsed skips the lookup the same honest
 	// way: Checked=false (not looked), never a conclusive absence.
 	if !includeBG {
@@ -261,7 +259,7 @@ func (d *RDSDiscovery) describe(ctx context.Context, cluster, region string, inc
 	switch {
 	case clusterARN == "":
 		// Without the cluster ARN neither side was queried — inconclusive,
-		// never a conclusive absence (codex re-review Medium).
+		// never a conclusive absence.
 		observation.BlueGreen = BlueGreenObservation{Err: "cluster ARN unavailable"}
 	case bgErr != nil:
 		observation.BlueGreen = BlueGreenObservation{Err: bgErr.Error()}
@@ -300,7 +298,7 @@ func (d *RDSDiscovery) greenInstances(ctx context.Context, api RDSAPI, pairsByBl
 // findBlueGreen looks the deployment up as source first, then as target.
 // It is conclusive only when BOTH describe calls succeed: any error is
 // returned so the caller abstains rather than reading a transient failure
-// as "no deployment" (codex P0-3).
+// as "no deployment".
 func (d *RDSDiscovery) findBlueGreen(ctx context.Context, api RDSAPI, clusterARN string) (rdstypes.BlueGreenDeployment, bool, error) {
 	if clusterARN == "" {
 		return rdstypes.BlueGreenDeployment{}, false, nil

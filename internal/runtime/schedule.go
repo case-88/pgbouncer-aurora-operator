@@ -1,5 +1,5 @@
 // Time and trigger delivery only: the central fixed-rate observation
-// tick and the central RDS worker (plan §5.4). The scheduler decides
+// tick and the central RDS worker. The scheduler decides
 // nothing — it hands enqueues and cache refreshes to the pump and the
 // durable status; every judgment stays in control.
 package runtime
@@ -23,7 +23,7 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
-// Scheduler owns the operator's two clock-driven loops (plan §5.4):
+// Scheduler owns the operator's two clock-driven loops:
 //
 //   - the observation tick: a fixed --base-interval ticker that enqueues
 //     a reconcile for every owned CR whose steady due (--discovery-

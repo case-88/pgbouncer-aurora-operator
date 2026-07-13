@@ -24,7 +24,7 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 )
 
-// Pause-phase constants (plan 7.6, Switch 실행 규율).
+// Pause-phase constants.
 const (
 	// defaultPausePhaseTimeout is T1: the whole pause phase (drain + kill
 	// sweep) must finish inside it, or a bare KILL forces completion.
@@ -55,13 +55,13 @@ type Applier struct {
 }
 
 // pausePhaseAttempts is the idempotent retry budget for RELOAD/RESUME
-// inside a pause phase (plan 5.5, inherited rule): a paused pooler with a
+// inside a pause phase: a paused pooler with a
 // failed release is the worst state, so these commands get three tries
 // before the generation is left unapplied for the pod reclaim to catch.
 const pausePhaseAttempts = 3
 
-// Apply runs one desired payload to completion and returns the ack to
-// post. It follows plan section 5.5 exactly:
+// Apply runs one desired payload to completion and returns the ack to post.
+// It performs these apply sequences:
 //
 //	reload:                   write config -> RELOAD
 //	pause-kill-reload-resume: PAUSE -> drain -> KILL -> write -> RELOAD -> RESUME
@@ -81,7 +81,7 @@ func (a Applier) Apply(ctx context.Context, d contract.Desired) contract.Ack {
 		// boundary equally safe for init/tests and any future embedded caller.
 		d.ContractVersion = contract.Version
 	}
-	// One deadline bounds the WHOLE attempt (codex High re-review P0): every
+	// One deadline bounds the WHOLE attempt: every
 	// admin command below — the pause phase AND the RELOAD/RESUME after it —
 	// runs under it, so a hung transport at any step ends in an error ack
 	// within TimeoutSeconds, not a stuck agent. WriteConfig is a local file
@@ -180,7 +180,7 @@ func withRetry(ctx context.Context, command func(context.Context) error) error {
 	return err
 }
 
-// pausePhase runs PAUSE to completion (plan 7.6, Switch 실행 규율).
+// pausePhase runs PAUSE to completion.
 // PAUSE blocks until every server connection is released, so it runs in
 // its own goroutine while this side sweeps the work that blocks it:
 //
@@ -194,7 +194,7 @@ func withRetry(ctx context.Context, command func(context.Context) error) error {
 //     finish — sacrificing the waiting clients beats an unbounded pause;
 //   - and TimeoutSeconds is a HARD bound: if even the bare KILL cannot
 //     make PAUSE return (a hung admin transport), the phase gives up with
-//     an error rather than looping forever (codex P1-7). The error ack
+//     an error rather than looping forever. The error ack
 //     leaves the generation unapplied for the operator's T2 Pod reclaim.
 func (a Applier) pausePhase(ctx context.Context, d contract.Desired) error {
 	t1 := time.Duration(d.PausePhaseTimeoutMillis) * time.Millisecond
@@ -206,8 +206,8 @@ func (a Applier) pausePhase(ctx context.Context, d contract.Desired) error {
 		hard = t1 + defaultPausePhaseTimeout
 	}
 	// A real hard deadline bounds every admin command: a hung transport is
-	// cancelled by this context rather than blocking the loop forever (codex
-	// re-review High 3). The virtual clock still paces the T1 KILL
+	// cancelled by this context rather than blocking the loop forever. The
+	// virtual clock still paces the T1 KILL
 	// escalation so tests stay fast.
 	phaseCtx, cancel := context.WithTimeout(ctx, hard)
 	defer cancel()
@@ -336,7 +336,7 @@ type Runner struct {
 	PostAck func(ctx context.Context, ack contract.Ack) error
 	// LogError, when set, reports a non-fatal operational error — currently an
 	// ack PATCH failure that is being retried — so a flaky ack write is at
-	// least observable instead of silently stashed (codex re-review P1). Called
+	// least observable instead of silently stashed. Called
 	// once per fresh failure (log-on-change), not on every retry. Optional.
 	LogError func(error)
 
@@ -348,7 +348,7 @@ type Runner struct {
 	// pendingAck holds an ack whose delivery failed; the next Step retries it
 	// FIRST and never re-runs Apply, so a generation's disruptive admin work
 	// (PAUSE/KILL/RELOAD) executes exactly once even when the ack PATCH is
-	// flaky (codex re-review P0).
+	// flaky.
 	pendingAck *contract.Ack
 	// lastAck is the most recent ack this Runner produced. ReportStats
 	// re-posts it augmented with a fresh SHOW DATABASES sample, so the load
@@ -371,7 +371,7 @@ func (r *Runner) Applied() int64 { return r.applied }
 func (r *Runner) Step(ctx context.Context) error {
 	// Deliver a pending ack before any new work: a failed ack PATCH is retried
 	// on its own and never by re-applying the generation, so the disruptive
-	// admin work runs exactly once (codex re-review P0).
+	// admin work runs exactly once.
 	if r.pendingAck != nil {
 		if err := r.PostAck(ctx, *r.pendingAck); err != nil {
 			return err
@@ -397,7 +397,7 @@ func (r *Runner) Step(ctx context.Context) error {
 		// Already applied — including the generation the init container
 		// rendered and seeded from the marker. Post one ready ack so the
 		// operator sees the Pod converged without waiting for the stats tick
-		// (codex re-review P0); no admin reload runs, the config is on disk.
+		//; no admin reload runs, the config is on disk.
 		if r.ackedGen < r.applied {
 			ack := contract.NewAck()
 			ack.AppliedContractVersion = desired.ContractVersion
@@ -444,7 +444,7 @@ func (r *Runner) deliver(ctx context.Context, ack contract.Ack) {
 // per-host connection-load sample, so the operator sees live load between
 // generation changes. A sampling error skips the tick, leaving the last ack
 // (and its stats) intact — telemetry never overwrites a good ack with noise.
-// cmd/agent (Phase 6-3) drives this on its own cadence, separate from the
+// cmd/agent drives this on its own cadence, separate from the
 // desired watch.
 func (r *Runner) ReportStats(ctx context.Context) error {
 	stats, err := r.Applier.Stats(ctx)
@@ -549,7 +549,7 @@ type UserlistAccount struct {
 
 // RenderUserlist builds the final PgBouncer userlist from the user Secret's
 // userlist.txt plus the manager Secret's admin/stats accounts, so the sidecar
-// can actually log in to the admin console (plan "Secret 계약"). Entries are
+// can actually log in to the admin console. Entries are
 // deduplicated by username; the same username with two different passwords is
 // a hard error (the operator/user must not collide). The result keeps the
 // user's lines first, then the appended accounts, each as `"user" "password"`.
@@ -677,7 +677,7 @@ type SecretReader interface {
 // MountedSecrets reads the manager and user Secrets from their mounted
 // directories — Kubernetes projects each Secret key as a file. Reading
 // locally means no per-Pod Secret API load; kubelet syncs rotations, and the
-// sidecar re-reads on every apply so a RELOAD picks them up (plan §5.5).
+// sidecar re-reads on every apply so a RELOAD picks them up.
 type MountedSecrets struct {
 	ManagerDir string
 	UserDir    string
@@ -711,7 +711,7 @@ func (m MountedSecrets) AdminPassword() string { return m.file(contract.SecretKe
 // AdminUsername returns the admin account name from the mounted manager
 // Secret, or "" when the key is absent so the caller keeps its default. The
 // admin console must log in as whatever account the manager Secret defines,
-// not a hardcoded name (codex re-review P0-1).
+// not a hardcoded name.
 func (m MountedSecrets) AdminUsername() string {
 	return strings.TrimSpace(m.file(contract.SecretKeyAdminUsername))
 }
@@ -835,7 +835,7 @@ type KubeIO struct {
 // Watch opens a watch on just the role ConfigMap (field-selected by name), so
 // the sidecar reacts to a published generation immediately instead of polling
 // — at scale the whole role's Pods share one ConfigMap, so this is far lighter
-// than a per-Pod poll (plan §5.5). The caller re-establishes on close.
+// than a per-Pod poll. The caller re-establishes on close.
 func (k KubeIO) Watch(ctx context.Context) (watch.Interface, error) {
 	return k.Client.CoreV1().ConfigMaps(k.Namespace).Watch(ctx, metav1.ListOptions{
 		FieldSelector: "metadata.name=" + k.ConfigMapName,

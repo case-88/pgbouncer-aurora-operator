@@ -2,7 +2,7 @@
 // green physical target, the hold against flapping observations, the
 // name-cleanup return to the source, and the FAILED path. Every blue/green
 // feature — judgment, state transitions, execution order, apply mode,
-// coordinate choice, exit — lives in this file (plan 7.6). Coordinates
+// coordinate choice, exit — lives in this file. Coordinates
 // compare by physical identity (DBI), never by raw host strings.
 //
 // Entry is OR: either switch-state source — the SQL source-0 function
@@ -38,22 +38,22 @@ const (
 // resumeGiveUp is how long the hold waits for the green writer to open
 // before releasing anyway — matched to the AWS wrapper's switchover
 // timeout. Waiting clients past this get errors, which beats an unbounded
-// hold (plan 7.6).
+// hold.
 const resumeGiveUp = 30 * time.Second
 
 // BlueGreenVerdict is the blue/green scenario's complete outcome.
 type BlueGreenVerdict struct {
-	// OwnsWriter claims the writer payload for this pass (plan 7.7:
-	// blue/green confirmed outranks failover). While true, the failover
+	// OwnsWriter claims the writer payload for this pass. A confirmed
+	// blue/green switch outranks failover. While true, the failover
 	// scenario treats writer movement as switchover shake, not a failover.
 	OwnsWriter bool
 	// Suspected marks a source-1-only window (no switch-state confirmation
 	// yet): it suppresses a LOW-confidence failover but yields to a
-	// CONFIRMED one (plan 7.7, codex P1-3).
+	// CONFIRMED one.
 	Suspected bool
 	Target    RoleTarget
 	// OwnsReader claims the reader payload too: on the jump the readers
-	// follow the writer to their green pair coordinates (plan 7.6).
+	// follow the writer to their green pair coordinates.
 	OwnsReader bool
 	Reader     RoleTarget
 	Phase      BlueGreenPhase
@@ -79,7 +79,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 	prior := s.Resource.Status.BlueGreen
 	fresh := s.RDS.Outcome == observe.RDSOutcomeSuccess
 	// The effective green view: the fresh RDS coordinates when this pass has
-	// them, otherwise the durable green record from status (codex P1-2), so
+	// them, otherwise the durable green record from status, so
 	// the jump, the reader coordinates, and the source-2 writer check all
 	// work on Skipped passes and after a restart. Only the COORDINATES are
 	// overlaid — view.Status/Exists/Checked stay from the actual RDS pass.
@@ -109,7 +109,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 	// writable) alone must not, because a green writer stays writable
 	// forever after completion, so a stale durable green record plus an
 	// unrelated writer outage would otherwise re-open the window and switch
-	// to stale coordinates (codex re-review High 1). Source 2 instead
+	// to stale coordinates. Source 2 instead
 	// PROMOTES an already-open (source-1 suspected) window to the jump.
 	claimed := (fresh && view.Exists && view.Status == blueGreenInProgress) ||
 		source0 == blueGreenInProgress
@@ -152,7 +152,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 			// A deployment at rest is worth surfacing, not acting on —
 			// but it is the prepared mode: watch faster. The durable green
 			// record persists so the fast tick and the green probe survive
-			// Skipped passes and restarts (codex P1-2).
+			// Skipped passes and restarts.
 			return BlueGreenVerdict{Phase: BlueGreenPrepared, Tick: tickCounting}
 		default:
 			return BlueGreenVerdict{}
@@ -172,8 +172,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 		verdict.SwitchedAt = prior.SwitchedAt.Time
 	}
 
-	// FAILED from either source: the window owns the failure to the end
-	// (plan 7.6, new design — ownership never returns to failover).
+	// FAILED from either source: the window owns the failure to the end.
 	if sawFailed {
 		return failedWindow(s, verdict)
 	}
@@ -185,7 +184,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 		case entry:
 			// Confirmed. Jump when the green coordinate resolves; before
 			// the jump, a blue-internal failover repoints the source (pair
-			// realignment, plan 7.6): the window keeps command, but the
+			// realignment): the window keeps command, but the
 			// coordinate it will return to must track the live blue writer.
 			verdict.Source = reanchorSource(s, evidence, verdict.Source)
 			if len(view.GreenInstances) > 0 {
@@ -208,7 +207,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 		}
 	}
 
-	// Crash recovery (plan invariant 8): the window record is checkpointed
+	// Crash recovery: the window record is checkpointed
 	// before the ConfigMap publish, so if the process died between the two,
 	// the durable committed coordinate is set but the wire still shows the
 	// old writer. Re-issue the exact jump from the committed coordinate —
@@ -228,10 +227,10 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 	}
 
 	// Readers stay steady on their published green list through the window,
-	// normalizing their one-shot jump to a reload once acked (codex P0-2).
+	// normalizing their one-shot jump to a reload once acked.
 	// But if the reader jump never landed — a partial publish where the
-	// writer ConfigMap went out and the reader ConfigMap did not (codex
-	// Finding 1 follow-up) — a fresh pass re-issues it from the green view,
+	// writer ConfigMap went out and the reader ConfigMap did not — a fresh
+	// pass re-issues it from the green view,
 	// so the readers cannot be stranded on the old blue coordinates.
 	verdict.OwnsReader = true
 	verdict.Reader = reconcileReader(s, view)
@@ -239,7 +238,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 	// The pause ladder runs BEFORE the return gate: a paused writer must
 	// be resumed before its coordinate can be cleaned up, or the return
 	// reload would land on a still-paused pod. Every one-shot stays on the
-	// wire until acked so a coalescing watch cannot skip it (P0-2).
+	// wire until acked so a coalescing watch cannot skip it.
 	acked := allAcked(s.Published.Writer, s.Workloads.Writer)
 	switch s.Published.Writer.Desired.ApplyMode {
 	case contract.ApplyModeHold:
@@ -289,12 +288,11 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 
 	// Serving green normally (wire is reload/switch). Now the return gate.
 	// Blocked by OR: while EITHER source still claims the switch runs,
-	// nothing goes back (plan 7.6 — the 2026-07-11 live incident was
-	// exactly a too-early return). Past that gate the AND side runs: RDS
+	// nothing goes back. Past that gate the AND side runs: RDS
 	// COMPLETED, or (after a commit) the deployment having CONCLUSIVELY
 	// vanished — view.Checked distinguishes a real deletion from a transient
-	// describe failure (codex P0-3). A partial describe error abstains: a
-	// too-early return on a flaky describe is the exact 7/11 regression.
+	// describe failure. A partial describe error abstains so it cannot
+	// return to the source too early.
 	// Source 0 stays queryable reporting COMPLETED until the deployment is
 	// deleted, so its explicit COMPLETED alone also allows the return.
 	source0Completed := source0 == blueGreenCompleted
@@ -313,7 +311,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 }
 
 // switchToGreen resolves the green writer coordinate and publishes the
-// one jump — writer and readers together (plan 7.6). Until the coordinate
+// one jump — writer and readers together. Until the coordinate
 // resolves, the window stays Confirmed: open (suppressing failover) but
 // not moving.
 func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.BlueGreenObservation) BlueGreenVerdict {
@@ -328,7 +326,7 @@ func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.Bl
 	// the green side opens for writes. The one exception: if source 2
 	// already shows the green writer WRITABLE at this very moment, the
 	// hold's whole reason (waiting for that) is already satisfied, so we
-	// skip Holding/Resuming and resume immediately (plan 7.6).
+	// skip Holding/Resuming and resume immediately.
 	if source2WriterOpen(s, view.GreenWriter) {
 		verdict.Target = switchWriterTarget(s, coordinate)
 	} else {
@@ -349,7 +347,7 @@ func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.Bl
 
 // greenCoordinate is the direct IP first — the one address the switchover
 // window never kills (measured) — but only a two-step verified one.
-// Otherwise the green DNS name carries the jump (plan 7.6).
+// Otherwise the green DNS name carries the jump.
 func greenCoordinate(s observe.Snapshot, name, endpoint string) string {
 	if check, ok := s.Monitor.Hosts[name]; ok && check.AddressVerified && check.Address != "" {
 		return check.Address
@@ -379,8 +377,7 @@ func greenReaderTarget(s observe.Snapshot, view observe.BlueGreenObservation) Ro
 	if len(hosts) == 0 {
 		// No green reader (an asymmetric deployment with readers only on
 		// blue): fall back to the green WRITER coordinate so reads route to
-		// it — never an empty reader list (the rule shared with reader
-		// fallback, plan 7.5, codex P1-5c).
+		// it — never an empty reader list.
 		if writer, ok := view.GreenInstances[view.GreenWriter]; ok && writer.Endpoint != "" {
 			hosts = []string{greenCoordinate(s, view.GreenWriter, writer.Endpoint)}
 		} else {
@@ -400,20 +397,19 @@ func greenReaderTarget(s observe.Snapshot, view observe.BlueGreenObservation) Ro
 // re-jump on a coordinate WOBBLE (a verified IP lapsing to the green DNS
 // name, a mapping shake): those are the same physical green reader in a
 // different representation, and re-issuing would pause-kill the readers for
-// nothing (codex Finding 1·2 follow-up, 잔여 1). Once landed, it normalizes
+// nothing. Once landed, it normalizes
 // the acked one-shot to a reload.
 func reconcileReader(s observe.Snapshot, view observe.BlueGreenObservation) RoleTarget {
 	// 1. An unacked one-shot on the wire stays put, above everything else:
 	//    a coordinate blip must never overwrite an in-flight pause-kill with
-	//    a NEW switch generation before the agent acked the old one (codex
-	//    re-review High 6b).
+	//    a new switch generation before the agent acked the old one.
 	if oneShotPending(s.Published.Reader, s.Workloads.Reader) {
 		return keepPublished(s.Published.Reader)
 	}
 	// 2. Partial publish: the readers are not on green at all (still old
 	//    blue) — re-issue the jump. greenReaderTarget carries the
 	//    zero-green-reader writer fallback, so that case re-issues too
-	//    instead of normalizing an old blue payload (High 6a).
+	//    instead of normalizing an old blue payload.
 	want := greenReaderTarget(s, view)
 	if want.Publish && !readerOnGreen(s, view) {
 		return want
@@ -431,7 +427,7 @@ func readerOnGreen(s observe.Snapshot, view observe.BlueGreenObservation) bool {
 	// accepted ONLY when there is no green reader (the writer-fallback
 	// state) — otherwise a fallback published on the writer would read as
 	// "landed" and never upgrade to the reader list once a green reader
-	// appears (codex High re-review P1).
+	// appears.
 	accept := map[string]bool{}
 	greenReaders := 0
 	addCoord := func(name string, instance observe.RDSInstance) {
@@ -482,7 +478,7 @@ func sameHosts(a, b []string) bool {
 // normalizeReader keeps the published green reader list steady through the
 // window: the one-shot jump stays on the wire until every reader Pod acks
 // it, then normalizes to a plain reload on the same green hosts so a
-// restart never replays the reader pause-kill (codex P0-2).
+// restart never replays the reader pause-kill.
 func normalizeReader(s observe.Snapshot) RoleTarget {
 	published := s.Published.Reader
 	if !published.Exists {
@@ -513,7 +509,7 @@ func source2WriterOpen(s observe.Snapshot, greenWriter string) bool {
 // coordinate reached, so the return is a reload — no drain, no kill, no
 // client interruption. The window closes with it.
 //
-// Settling verification (plan 7.6): the return waits until the source
+// Settling verification: the return waits until the source
 // name physically resolves to a writable server. Post-switchover the
 // canonical name points at the new (green) physical, but DNS propagation
 // lags — reloading to a name that still resolves to the write-locked old
@@ -550,15 +546,15 @@ func source1WriteLock(s observe.Snapshot) bool {
 }
 
 // reanchorSource repoints an open-but-uncommitted window's source to the
-// live blue writer when a blue-internal failover moved it (plan 7.6, pair
-// realignment). Only a confirmed, writable, reachable new writer wins;
+// live blue writer when a blue-internal failover moved it. Only a confirmed,
+// writable, reachable new writer wins;
 // anything less keeps the current anchor.
 func reanchorSource(s observe.Snapshot, evidence EvidenceVerdict, current string) string {
 	writer := s.Discovery.Writer
 	if writer == "" || writer == instanceNameOf(current) {
 		return current
 	}
-	// Two-source confirmation, not a single-pass flicker (plan 7.6): only a
+	// Two-source confirmation, not a single-pass flicker: only a
 	// Confirmed evidence writer — two independent observations agreeing —
 	// re-anchors the source. A raw discovery blip does not move it.
 	if evidence.Confidence != ConfidenceConfirmed || evidence.Writer != writer {
@@ -574,7 +570,7 @@ func reanchorSource(s observe.Snapshot, evidence EvidenceVerdict, current string
 	return current
 }
 
-// failedWindow implements plan 7.6's FAILED rules:
+// failedWindow implements the FAILED transition:
 //   - before any commit: stop — nothing moved, close the window;
 //   - after the commit: wait until the source observes healthy, then go
 //     back to it physically (pause-kill-reload-resume, unlike the
@@ -639,8 +635,8 @@ func deploymentKnown(s observe.Snapshot, view observe.BlueGreenObservation) bool
 }
 
 // projectGreen is the durable green-coordinate record for status: refreshed
-// from a fresh RDS view, cleared on a conclusive absence, kept otherwise
-// (codex P1-2). No cache of topology — only the coordinates to re-probe.
+// from a fresh RDS view, cleared on a conclusive absence, kept otherwise.
+// It is not a topology cache: it retains only coordinates to re-probe.
 func projectGreen(s observe.Snapshot) []v1alpha1.GreenInstanceStatus {
 	view := s.RDS.BlueGreen
 	fresh := s.RDS.Outcome == observe.RDSOutcomeSuccess

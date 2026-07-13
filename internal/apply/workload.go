@@ -115,7 +115,7 @@ func renderDeployment(cr *v1alpha1.PgBouncerAurora, role string, intent control.
 	}
 	// The two Secrets are MOUNTED, not read via the API: kubelet syncs
 	// rotations to the files, so there is no per-Pod Secret API load at scale
-	// and the agent reads local flat-key files (plan §5.5 Agent I/O).
+	// and the agent reads local flat-key files.
 	managerVolume := corev1.Volume{
 		Name:         "manager-secret",
 		VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: cr.Spec.Secrets.Manager}},

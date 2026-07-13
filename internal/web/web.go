@@ -1,3 +1,610 @@
-// The status page: a read-only HTML view over the CR status for operators.
-// It renders what status already says — it never observes or decides.
+// Package web serves a read-only view over the durable CR status. It never
+// reads workloads, calls Aurora, or reconstructs a control decision.
 package web
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"sort"
+	"sync"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+)
+
+const (
+	// StatusPath is the human-readable status page on the metrics listener.
+	StatusPath = "/status"
+	// StatusJSONPath is the machine-readable snapshot consumed by StatusPath.
+	StatusJSONPath = "/status.json"
+
+	// DefaultRefreshInterval keeps the page current without competing with the
+	// controller's watches. The only Kubernetes read is one CR list per tick.
+	DefaultRefreshInterval = 5 * time.Second
+)
+
+// Options configures the read-only status snapshotter.
+type Options struct {
+	Reader          client.Reader
+	WatchNames      []string
+	RefreshInterval time.Duration
+	Now             func() time.Time
+}
+
+// Server is a manager runnable and the HTTP handler source. It runs on every
+// manager Pod: serving an observed status snapshot does not require leadership.
+type Server struct {
+	reader          client.Reader
+	allowedNames    map[string]struct{}
+	refreshInterval time.Duration
+	now             func() time.Time
+
+	mu       sync.RWMutex
+	snapshot Snapshot
+}
+
+// Snapshot is the complete payload returned by /status.json.
+type Snapshot struct {
+	GeneratedAt            time.Time        `json:"generatedAt"`
+	RefreshedAt            time.Time        `json:"refreshedAt,omitempty"`
+	RefreshIntervalSeconds int64            `json:"refreshIntervalSeconds"`
+	Error                  string           `json:"error,omitempty"`
+	Summary                Summary          `json:"summary"`
+	Resources              []ResourceStatus `json:"resources"`
+}
+
+// Summary is presentation-only aggregation of the status records below.
+type Summary struct {
+	Clusters    int `json:"clusters"`
+	Transitions int `json:"transitions"`
+	Fallbacks   int `json:"fallbacks"`
+	Attention   int `json:"attention"`
+}
+
+// ResourceStatus deliberately exposes only metadata plus the CR status. The
+// page is an observer of the projection, not a second status calculator.
+type ResourceStatus struct {
+	Namespace          string                         `json:"namespace"`
+	Name               string                         `json:"name"`
+	Generation         int64                          `json:"generation"`
+	ObservedGeneration int64                          `json:"observedGeneration"`
+	Status             v1alpha1.PgBouncerAuroraStatus `json:"status"`
+}
+
+// NewServer constructs a snapshotter. A nil Reader is represented as an HTTP
+// snapshot error rather than allowing the optional diagnostics page to crash
+// the manager.
+func NewServer(options Options) *Server {
+	interval := options.RefreshInterval
+	if interval <= 0 {
+		interval = DefaultRefreshInterval
+	}
+	now := options.Now
+	if now == nil {
+		now = time.Now
+	}
+	allowed := make(map[string]struct{}, len(options.WatchNames))
+	for _, name := range options.WatchNames {
+		if name != "" {
+			allowed[name] = struct{}{}
+		}
+	}
+	return &Server{
+		reader:          options.Reader,
+		allowedNames:    allowed,
+		refreshInterval: interval,
+		now:             now,
+		snapshot: Snapshot{
+			RefreshIntervalSeconds: int64(interval.Seconds()),
+			Resources:              []ResourceStatus{},
+		},
+	}
+}
+
+// NeedLeaderElection keeps the page available from every manager replica.
+func (*Server) NeedLeaderElection() bool {
+	return false
+}
+
+// Start refreshes immediately, then maintains an immutable last-known-good
+// snapshot. A page refresh failure must never stop reconciliation.
+func (s *Server) Start(ctx context.Context) error {
+	_ = s.Refresh(ctx)
+	ticker := time.NewTicker(s.refreshInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			_ = s.Refresh(ctx)
+		}
+	}
+}
+
+// ExtraHandlers returns the routes registered on controller-runtime's metrics
+// server. The status page shares its existing listener; web owns only handler
+// bodies and never binds a second port.
+func (s *Server) ExtraHandlers() map[string]http.Handler {
+	html := s.HTMLHandler()
+	return map[string]http.Handler{
+		StatusPath:       html,
+		StatusPath + "/": html,
+		StatusJSONPath:   s.JSONHandler(),
+	}
+}
+
+// Snapshot returns the most recently completed snapshot. Refresh replaces the
+// whole value, so callers never observe a partially rebuilt status page.
+func (s *Server) Snapshot() Snapshot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.snapshot
+}
+
+// Refresh lists PgBouncerAurora objects once and copies their existing status.
+// It intentionally does not list Deployments, Pods, Services, or EndpointSlices.
+func (s *Server) Refresh(ctx context.Context) error {
+	now := s.now().UTC()
+	if s.reader == nil {
+		err := errors.New("status reader is not configured")
+		s.recordError(now, err)
+		return err
+	}
+
+	list := &v1alpha1.PgBouncerAuroraList{}
+	if err := s.reader.List(ctx, list); err != nil {
+		s.recordError(now, err)
+		return err
+	}
+
+	snapshot := Snapshot{
+		GeneratedAt:            now,
+		RefreshedAt:            now,
+		RefreshIntervalSeconds: int64(s.refreshInterval.Seconds()),
+		Resources:              make([]ResourceStatus, 0, len(list.Items)),
+	}
+	for i := range list.Items {
+		resource := &list.Items[i]
+		if !s.includesName(resource.Name) {
+			continue
+		}
+		copy := resource.DeepCopy()
+		item := ResourceStatus{
+			Namespace:          copy.Namespace,
+			Name:               copy.Name,
+			Generation:         copy.Generation,
+			ObservedGeneration: copy.Status.ObservedGeneration,
+			Status:             copy.Status,
+		}
+		snapshot.Resources = append(snapshot.Resources, item)
+		addSummary(&snapshot.Summary, item.Status)
+	}
+	sort.Slice(snapshot.Resources, func(i, j int) bool {
+		left := snapshot.Resources[i].Namespace + "/" + snapshot.Resources[i].Name
+		right := snapshot.Resources[j].Namespace + "/" + snapshot.Resources[j].Name
+		return left < right
+	})
+	snapshot.Summary.Clusters = len(snapshot.Resources)
+
+	s.mu.Lock()
+	s.snapshot = snapshot
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *Server) includesName(name string) bool {
+	if len(s.allowedNames) == 0 {
+		return true
+	}
+	_, ok := s.allowedNames[name]
+	return ok
+}
+
+func (s *Server) recordError(now time.Time, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.snapshot
+	next.GeneratedAt = now
+	next.RefreshIntervalSeconds = int64(s.refreshInterval.Seconds())
+	next.Error = err.Error()
+	s.snapshot = next
+}
+
+func addSummary(summary *Summary, status v1alpha1.PgBouncerAuroraStatus) {
+	if status.Transition.Scenario != "" && status.Transition.Scenario != v1alpha1.TransitionNone {
+		summary.Transitions++
+	}
+	if status.Fallback.Phase != "" && status.Fallback.Phase != v1alpha1.FallbackInactive {
+		summary.Fallbacks++
+	}
+	if needsAttention(status.Conditions) {
+		summary.Attention++
+	}
+}
+
+func needsAttention(conditions []metav1.Condition) bool {
+	for _, condition := range conditions {
+		switch v1alpha1.StatusConditionType(condition.Type) {
+		case v1alpha1.ConditionEvidenceConflict:
+			if condition.Status == metav1.ConditionTrue {
+				return true
+			}
+		case v1alpha1.ConditionAgentContract:
+			if condition.Status != metav1.ConditionTrue {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// HTMLHandler serves the static dashboard shell. Dynamic values are fetched
+// from /status.json and escaped in the browser before rendering.
+func (s *Server) HTMLHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write([]byte(statusHTML))
+	})
+}
+
+// JSONHandler serves the immutable snapshot used by the dashboard and by
+// lightweight external diagnostics.
+func (s *Server) JSONHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(s.Snapshot())
+	})
+}
+
+const statusHTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PgBouncer Aurora Operator Status</title>
+  <script>
+    (function () {
+      var saved = localStorage.getItem("pgbouncer-status-theme");
+      var dark = saved ? saved === "dark" : window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      document.documentElement.dataset.theme = dark ? "dark" : "light";
+    }());
+  </script>
+  <style>
+    :root {
+      color-scheme: light;
+      --canvas: #eef4f2;
+      --paper: #fbfcfa;
+      --panel: #ffffff;
+      --ink: #17241f;
+      --muted: #68766f;
+      --line: #d7e2dc;
+      --accent: #0b7662;
+      --accent-soft: #dff5ec;
+      --good: #19734e;
+      --good-soft: #e4f5eb;
+      --warn: #9a6200;
+      --warn-soft: #fff1cf;
+      --bad: #b8362a;
+      --bad-soft: #fee9e7;
+      --info: #2768a8;
+      --info-soft: #e6f0fb;
+      --shadow: 0 14px 36px rgba(26, 58, 44, .08);
+    }
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --canvas: #10201a;
+      --paper: #13271f;
+      --panel: #182e25;
+      --ink: #e4f1e9;
+      --muted: #9eb2a7;
+      --line: #2c493d;
+      --accent: #5ed5b4;
+      --accent-soft: #173d32;
+      --good: #71e1a6;
+      --good-soft: #153b29;
+      --warn: #f3c365;
+      --warn-soft: #463512;
+      --bad: #ffaaa3;
+      --bad-soft: #4a2020;
+      --info: #9bc7ff;
+      --info-soft: #183b63;
+      --shadow: none;
+    }
+    * { box-sizing: border-box; }
+    body {
+      min-width: 320px;
+      margin: 0;
+      color: var(--ink);
+      background: radial-gradient(circle at 84% -12%, #c8ebe0 0, transparent 30rem), var(--canvas);
+      font-family: "Avenir Next", "SF Pro Text", "Segoe UI", sans-serif;
+      line-height: 1.45;
+    }
+    :root[data-theme="dark"] body { background: radial-gradient(circle at 84% -12%, #164b3c 0, transparent 30rem), var(--canvas); }
+    .shell { width: min(1440px, 100%); margin: 0 auto; padding: 28px 22px 44px; }
+    header { display: flex; gap: 18px; align-items: flex-start; justify-content: space-between; margin-bottom: 22px; }
+    h1, h2, h3, p { margin: 0; }
+    h1 { font-size: clamp(25px, 4vw, 34px); letter-spacing: -.045em; line-height: 1.04; }
+    h2 { font-size: 17px; letter-spacing: -.015em; }
+    h3 { margin-bottom: 10px; color: var(--muted); font-size: 11px; font-weight: 760; letter-spacing: .09em; text-transform: uppercase; }
+    .subtitle { margin-top: 8px; color: var(--muted); font-size: 13px; }
+    .toolbar { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; justify-content: flex-end; }
+    button { border: 1px solid var(--line); border-radius: 999px; padding: 8px 12px; background: var(--panel); color: var(--ink); cursor: pointer; font: 700 12px inherit; }
+    button:hover { border-color: var(--accent); color: var(--accent); }
+    .connection { display: inline-flex; gap: 8px; align-items: center; padding: 8px 11px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel); color: var(--muted); font-size: 12px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+    .connection.ok { color: var(--good); }
+    .connection.bad { color: var(--bad); }
+    .summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 11px; margin-bottom: 14px; }
+    .metric, .panel { border: 1px solid var(--line); background: var(--panel); box-shadow: var(--shadow); }
+    .metric { min-height: 93px; padding: 15px; border-radius: 14px; }
+    .metric .label { color: var(--muted); font-size: 11px; font-weight: 720; letter-spacing: .07em; text-transform: uppercase; }
+    .metric .value { margin-top: 8px; font-size: 29px; font-weight: 750; letter-spacing: -.05em; }
+    .metric .hint { margin-top: 2px; color: var(--muted); font-size: 11px; }
+    .layout { display: grid; grid-template-columns: minmax(230px, 300px) minmax(0, 1fr); gap: 14px; }
+    .panel { border-radius: 16px; overflow: hidden; }
+    .cluster-list { padding: 8px; }
+    .cluster { width: 100%; margin: 0 0 4px; border: 1px solid transparent; border-radius: 11px; padding: 11px; background: transparent; color: var(--ink); text-align: left; }
+    .cluster:hover, .cluster.selected { border-color: var(--line); background: var(--paper); color: var(--ink); }
+    .cluster.selected { box-shadow: inset 3px 0 0 var(--accent); }
+    .cluster-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .cluster-name { overflow: hidden; font-size: 13px; font-weight: 760; text-overflow: ellipsis; white-space: nowrap; }
+    .cluster-namespace { margin-top: 3px; color: var(--muted); font-size: 11px; }
+    .cluster-subline { margin-top: 8px; color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .pill { display: inline-flex; align-items: center; min-height: 23px; border: 1px solid transparent; border-radius: 999px; padding: 4px 8px; font-size: 11px; font-weight: 740; line-height: 1; white-space: nowrap; }
+    .good { color: var(--good); background: var(--good-soft); border-color: color-mix(in srgb, var(--good) 28%, transparent); }
+    .warn { color: var(--warn); background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 28%, transparent); }
+    .bad { color: var(--bad); background: var(--bad-soft); border-color: color-mix(in srgb, var(--bad) 28%, transparent); }
+    .info { color: var(--info); background: var(--info-soft); border-color: color-mix(in srgb, var(--info) 28%, transparent); }
+    .muted { color: var(--muted); background: color-mix(in srgb, var(--line) 36%, var(--panel)); border-color: var(--line); }
+    .detail { min-width: 0; padding: 20px; }
+    .detail-head { display: flex; justify-content: space-between; gap: 14px; align-items: flex-start; margin-bottom: 20px; }
+    .detail-meta { margin-top: 5px; color: var(--muted); font-size: 12px; }
+    .section { margin-top: 20px; padding-top: 18px; border-top: 1px solid var(--line); }
+    .section:first-of-type { margin-top: 0; padding-top: 0; border-top: 0; }
+    .cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; }
+    .card { min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: 11px; background: var(--paper); }
+    .card-label { color: var(--muted); font-size: 11px; font-weight: 720; }
+    .card-value { margin-top: 5px; overflow-wrap: anywhere; font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 12px; font-weight: 650; }
+    .card-value.large { font-family: inherit; font-size: 15px; }
+    .role-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .role { padding: 13px; border: 1px solid var(--line); border-radius: 12px; background: var(--paper); }
+    .role-top { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
+    .role-title { font-size: 14px; font-weight: 760; }
+    .hosts { margin-top: 10px; color: var(--muted); font: 12px/1.6 ui-monospace, "SFMono-Regular", Menlo, monospace; overflow-wrap: anywhere; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { padding: 9px 8px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+    th { color: var(--muted); font-size: 10px; letter-spacing: .06em; text-transform: uppercase; }
+    td { overflow-wrap: anywhere; }
+    .conditions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
+    .condition { padding: 12px; border: 1px solid var(--line); border-radius: 11px; background: var(--paper); }
+    .condition-top { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
+    .condition-type { font-size: 12px; font-weight: 760; }
+    .condition-reason, .condition-message { margin-top: 5px; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+    .empty { padding: 30px 16px; color: var(--muted); text-align: center; }
+    .error-banner { margin-bottom: 14px; padding: 11px 13px; border: 1px solid color-mix(in srgb, var(--bad) 32%, transparent); border-radius: 11px; color: var(--bad); background: var(--bad-soft); font-size: 12px; }
+    @media (max-width: 900px) { .summary, .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } .layout { grid-template-columns: 1fr; } .cluster-list { display: flex; gap: 6px; overflow-x: auto; } .cluster { min-width: 215px; margin: 0; } }
+    @media (max-width: 620px) { .shell { padding: 19px 13px 32px; } header { display: block; } .toolbar { justify-content: flex-start; margin-top: 14px; } .summary, .cards, .role-grid, .conditions { grid-template-columns: 1fr; } .detail { padding: 15px; } .detail-head { display: block; } .detail-head > .pill { margin-top: 10px; } table { display: block; overflow-x: auto; white-space: nowrap; } }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header>
+      <div>
+        <h1>PgBouncer Aurora Status</h1>
+        <p class="subtitle">Read-only view of the operator's durable CR status.</p>
+      </div>
+      <div class="toolbar">
+        <span id="connection" class="connection"><span class="dot"></span><span>loading status</span></span>
+        <button id="refresh" type="button">Refresh now</button>
+        <button id="theme" type="button">Theme</button>
+      </div>
+    </header>
+    <div id="error"></div>
+    <section id="summary" class="summary"></section>
+    <section class="layout">
+      <aside class="panel"><div id="resources" class="cluster-list"></div></aside>
+      <article class="panel detail" id="detail"></article>
+    </section>
+  </main>
+  <script>
+    (function () {
+      var state = { snapshot: null, selected: "", timer: null };
+      var connection = document.getElementById("connection");
+
+      function value(input, fallback) { return input === undefined || input === null || input === "" ? (fallback || "-") : String(input); }
+      function array(input) { return Array.isArray(input) ? input : []; }
+      function object(input) { return input && typeof input === "object" ? input : {}; }
+      function escapeHTML(input) { return value(input).replace(/[&<>'"]/g, function (char) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" }[char]; }); }
+      function formatTime(input) { if (!input) return "-"; var date = new Date(input); return isNaN(date.getTime()) ? value(input) : date.toLocaleString(); }
+      function hosts(input) { var values = array(input); return values.length ? values.map(escapeHTML).join("<br>") : "-"; }
+      function classFor(kind) { return kind || "muted"; }
+      function statusPath() { var path = window.location.pathname.replace(/\/+$/, ""); return path.endsWith("/status") ? path + ".json" : "/status.json"; }
+
+      function conditionByType(status, name) { return array(status.conditions).find(function (condition) { return condition.type === name; }); }
+      function attention(status) {
+        var evidence = conditionByType(status, "EvidenceConflict");
+        var contract = conditionByType(status, "AgentContractCompatible");
+        return Boolean((evidence && evidence.status === "True") || (contract && contract.status !== "True"));
+      }
+      function isFallback(status) { var phase = value(object(status.fallback).phase, ""); return phase && phase !== "Inactive" && phase !== "-"; }
+      function isTransition(status) { var scenario = value(object(status.transition).scenario, ""); return scenario && scenario !== "None" && scenario !== "-"; }
+      function resourceState(status) {
+        if (attention(status)) return { label: "attention", kind: "bad" };
+        if (isTransition(status) || isFallback(status)) return { label: "changing", kind: "warn" };
+        return { label: "stable", kind: "good" };
+      }
+      function conditionKind(condition) {
+        if (condition.type === "EvidenceConflict") return condition.status === "True" ? "bad" : "good";
+        if (condition.type === "AgentContractCompatible") return condition.status === "True" ? "good" : "bad";
+        if (condition.type === "ReaderFallback") return condition.status === "True" ? "warn" : "good";
+        if (condition.status === "True") return "good";
+        if (condition.status === "Unknown") return "warn";
+        return "muted";
+      }
+      function card(label, content, extraClass) {
+        return '<div class="card"><div class="card-label">' + escapeHTML(label) + '</div><div class="card-value ' + (extraClass || "") + '">' + content + '</div></div>';
+      }
+      function summaryMetric(label, valueText, hint, kind) {
+        return '<div class="metric"><div class="label">' + escapeHTML(label) + '</div><div class="value ' + classFor(kind) + '">' + escapeHTML(valueText) + '</div><div class="hint">' + escapeHTML(hint) + '</div></div>';
+      }
+
+      function renderSummary() {
+        var summary = object(state.snapshot.summary);
+        document.getElementById("summary").innerHTML =
+          summaryMetric("Managed clusters", value(summary.clusters, "0"), "CR status snapshots", "info") +
+          summaryMetric("Active transitions", value(summary.transitions, "0"), "control scenario in progress", summary.transitions ? "warn" : "good") +
+          summaryMetric("Reader fallback", value(summary.fallbacks, "0"), "reader route currently uses writer", summary.fallbacks ? "warn" : "good") +
+          summaryMetric("Needs attention", value(summary.attention, "0"), "evidence or agent contract condition", summary.attention ? "bad" : "good");
+      }
+
+      function resourceKey(item) { return item.namespace + "/" + item.name; }
+      function renderResources() {
+        var resources = array(state.snapshot.resources);
+        if (!resources.length) {
+          document.getElementById("resources").innerHTML = '<div class="empty">No managed PgBouncerAurora status is visible.</div>';
+          return;
+        }
+        if (!resources.some(function (item) { return resourceKey(item) === state.selected; })) state.selected = resourceKey(resources[0]);
+        document.getElementById("resources").innerHTML = resources.map(function (item) {
+          var status = object(item.status);
+          var stateInfo = resourceState(status);
+          var transition = object(status.transition);
+          var subline = isTransition(status) ? value(transition.scenario) + " / " + value(transition.phase) : "writer " + value(object(status.topology).writer);
+          return '<button type="button" class="cluster ' + (resourceKey(item) === state.selected ? "selected" : "") + '" data-key="' + escapeHTML(resourceKey(item)) + '">' +
+            '<div class="cluster-top"><span class="cluster-name">' + escapeHTML(item.name) + '</span><span class="pill ' + stateInfo.kind + '">' + escapeHTML(stateInfo.label) + '</span></div>' +
+            '<div class="cluster-namespace">' + escapeHTML(item.namespace) + '</div><div class="cluster-subline">' + escapeHTML(subline) + '</div></button>';
+        }).join("");
+        Array.prototype.forEach.call(document.querySelectorAll(".cluster[data-key]"), function (button) {
+          button.addEventListener("click", function () { state.selected = button.dataset.key; renderResources(); renderDetail(); });
+        });
+      }
+
+      function renderRole(role, desired, applied) {
+        desired = object(desired); applied = object(applied);
+        return '<div class="role"><div class="role-top"><span class="role-title">' + escapeHTML(role) + '</span><span class="pill info">generation ' + escapeHTML(value(desired.generation, "0")) + '</span></div>' +
+          '<div class="hosts">' + hosts(desired.hosts) + '</div>' +
+          '<div class="detail-meta">ready ' + escapeHTML(value(applied.readyPods, "0")) + ' / acknowledged ' + escapeHTML(value(applied.acknowledgedPods, "0")) + '</div></div>';
+      }
+
+      function renderConditions(conditions) {
+        conditions = array(conditions);
+        if (!conditions.length) return '<div class="empty">No projected conditions.</div>';
+        return '<div class="conditions">' + conditions.map(function (condition) {
+          return '<div class="condition"><div class="condition-top"><span class="condition-type">' + escapeHTML(condition.type) + '</span><span class="pill ' + conditionKind(condition) + '">' + escapeHTML(value(condition.status)) + '</span></div>' +
+            '<div class="condition-reason">' + escapeHTML(value(condition.reason)) + '</div><div class="condition-message">' + escapeHTML(value(condition.message, formatTime(condition.lastTransitionTime))) + '</div></div>';
+        }).join("") + '</div>';
+      }
+
+      function renderRDS(rds, observation) {
+        rds = object(rds); observation = object(observation);
+        var instances = object(rds.instances);
+        var names = Object.keys(instances).sort();
+        var rows = names.length ? names.map(function (name) {
+          var instance = object(instances[name]);
+          return '<tr><td>' + escapeHTML(name) + '</td><td>' + escapeHTML(value(instance.status)) + '</td><td>' + escapeHTML(value(instance.endpoint)) + '</td><td>' + escapeHTML(value(instance.port)) + '</td><td>' + escapeHTML(value(instance.az)) + '</td><td>' + escapeHTML(value(instance.dbi)) + '</td></tr>';
+        }).join("") : '<tr><td colspan="6" class="detail-meta">No RDS instance cache is available.</td></tr>';
+        return '<section class="section"><h3>RDS observation and cache</h3><div class="cards">' +
+          card("Last outcome", escapeHTML(value(observation.outcome)), "large") +
+          card("Observed", escapeHTML(formatTime(observation.observedAt))) +
+          card("Cluster writer", escapeHTML(value(rds.clusterWriter)), "large") +
+          card("Cache refreshed", escapeHTML(formatTime(rds.refreshedAt))) +
+          card("Blue/green refreshed", escapeHTML(formatTime(rds.bluegreenRefreshedAt))) +
+          card("Blue/green", escapeHTML(value(object(rds.blueGreen).status, object(rds.blueGreen).exists ? "present" : "none")), "large") +
+          '</div><div class="section"><table><thead><tr><th>Instance</th><th>Status</th><th>Endpoint</th><th>Port</th><th>AZ</th><th>DBI</th></tr></thead><tbody>' + rows + '</tbody></table></div></section>';
+      }
+
+      function renderDetail() {
+        var item = array(state.snapshot.resources).find(function (candidate) { return resourceKey(candidate) === state.selected; });
+        var target = document.getElementById("detail");
+        if (!item) { target.innerHTML = '<div class="empty">Select a cluster to inspect its projected status.</div>'; return; }
+        var status = object(item.status);
+        var topology = object(status.topology);
+        var desired = object(status.desired);
+        var applied = object(status.applied);
+        var transition = object(status.transition);
+        var failover = object(status.failover);
+        var blueGreen = object(status.blueGreen);
+        var readerSet = object(status.readerSet);
+        var fallback = object(status.fallback);
+        var upgrade = object(status.agentUpgrade);
+        var stateInfo = resourceState(status);
+        var conflicts = array(topology.conflicts);
+        target.innerHTML = '<div class="detail-head"><div><h2>' + escapeHTML(item.name) + '</h2><div class="detail-meta">' + escapeHTML(item.namespace) + ' / spec generation ' + escapeHTML(value(item.generation, "0")) + ' / observed ' + escapeHTML(value(item.observedGeneration, "0")) + '</div></div><span class="pill ' + stateInfo.kind + '">' + escapeHTML(stateInfo.label) + '</span></div>' +
+          '<section class="section"><h3>Topology and active transition</h3><div class="cards">' +
+            card("Confidence", escapeHTML(value(topology.confidence)), "large") +
+            card("Writer", escapeHTML(value(topology.writer)), "large") +
+            card("Readers", hosts(topology.readers)) +
+            card("Scenario", escapeHTML(value(transition.scenario)), "large") +
+            card("Phase", escapeHTML(value(transition.phase)), "large") +
+            card("Since", escapeHTML(formatTime(transition.since))) +
+            card("Reason", escapeHTML(value(transition.reason))) +
+            card("Evidence conflicts", conflicts.length ? conflicts.map(escapeHTML).join("<br>") : "-") +
+            card("Reader fallback", escapeHTML(value(fallback.phase)) + (fallback.targetWriter ? " to " + escapeHTML(fallback.targetWriter) : ""), "large") +
+          '</div></section>' +
+          '<section class="section"><h3>Published desired state and convergence</h3><div class="role-grid">' +
+            renderRole("Writer", desired.writer, applied.writer) + renderRole("Reader", desired.reader, applied.reader) +
+          '</div></section>' +
+          '<section class="section"><h3>Scenario records</h3><div class="cards">' +
+            card("Failover", escapeHTML(value(failover.phase)) + '<br><span class="detail-meta">' + escapeHTML(value(failover.oldWriter)) + ' to ' + escapeHTML(value(failover.newWriter)) + '</span>', "large") +
+            card("Blue/green", escapeHTML(value(blueGreen.phase)) + '<br><span class="detail-meta">' + escapeHTML(value(blueGreen.source)) + ' to ' + escapeHTML(value(blueGreen.physicalTarget)) + '</span>', "large") +
+            card("Reader set", escapeHTML(value(readerSet.phase)) + '<br><span class="detail-meta">added ' + hosts(readerSet.added) + '<br>removed ' + hosts(readerSet.removed) + '</span>', "large") +
+            card("Agent upgrade", escapeHTML(value(upgrade.phase)) + '<br><span class="detail-meta">' + escapeHTML(value(upgrade.policy)) + '</span>', "large") +
+            card("Upgrade target", escapeHTML(value(upgrade.targetImage))) +
+            card("Upgrade block", escapeHTML(value(upgrade.blockedReason))) +
+          '</div></section>' +
+          renderRDS(status.rds, status.rdsObservation) +
+          '<section class="section"><h3>Conditions</h3>' + renderConditions(status.conditions) + '</section>';
+      }
+
+      function render() {
+        var error = document.getElementById("error");
+        error.innerHTML = state.snapshot.error ? '<div class="error-banner">Status refresh failed. Showing the last successful snapshot when available: ' + escapeHTML(state.snapshot.error) + '</div>' : "";
+        renderSummary(); renderResources(); renderDetail();
+        connection.className = "connection " + (state.snapshot.error ? "bad" : "ok");
+        connection.innerHTML = '<span class="dot"></span><span>' + (state.snapshot.error ? "refresh error" : "updated " + escapeHTML(formatTime(state.snapshot.refreshedAt || state.snapshot.generatedAt))) + '</span>';
+      }
+
+      function scheduleNext() {
+        window.clearTimeout(state.timer);
+        var seconds = Number(object(state.snapshot).refreshIntervalSeconds || 5);
+        state.timer = window.setTimeout(load, Math.max(1000, seconds * 1000));
+      }
+      function load() {
+        fetch(statusPath(), { cache: "no-store" }).then(function (response) {
+          if (!response.ok) throw new Error("HTTP " + response.status);
+          return response.json();
+        }).then(function (snapshot) {
+          state.snapshot = snapshot; render(); scheduleNext();
+        }).catch(function (error) {
+          connection.className = "connection bad";
+          connection.innerHTML = '<span class="dot"></span><span>status endpoint unavailable: ' + escapeHTML(error.message) + '</span>';
+          state.timer = window.setTimeout(load, 5000);
+        });
+      }
+      document.getElementById("refresh").addEventListener("click", load);
+      document.getElementById("theme").addEventListener("click", function () {
+        var next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+        document.documentElement.dataset.theme = next;
+        localStorage.setItem("pgbouncer-status-theme", next);
+      });
+      load();
+    }());
+  </script>
+</body>
+</html>`

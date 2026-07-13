@@ -186,7 +186,7 @@ func acceptanceCondition(t *testing.T, status v1alpha1.PgBouncerAuroraStatus, co
 	return metav1.Condition{}
 }
 
-// The steady state end to end (plan section 12, Phase 1): confirmed
+// The steady state end to end: confirmed
 // topology creates the two fixed workloads and publishes both role
 // payloads; a second identical pass changes nothing.
 func TestAcceptanceSteadyStatePublishesBothRoles(t *testing.T) {
@@ -236,7 +236,7 @@ func TestAcceptanceSteadyStatePublishesBothRoles(t *testing.T) {
 	if status.Desired.Writer.Generation != 1 || status.Desired.Reader.Generation != 1 {
 		t.Fatalf("status generations = %+v", status.Desired)
 	}
-	// The RDS outcome stays distinguishable on the CR (plan section 8.2).
+	// The RDS outcome stays distinguishable on the CR.
 	if status.RDSObservation.Outcome != observe.RDSOutcomeSuccess {
 		t.Fatalf("status rds outcome = %+v", status.RDSObservation)
 	}
@@ -339,8 +339,8 @@ func TestAcceptanceConflictKeepsLastKnownGood(t *testing.T) {
 	}
 }
 
-// Reader delete end to end with a restart mid-count (plan sections 7.4,
-// 8.6): a reader that goes missing is removed only after the remove
+// Reader delete end to end with a restart mid-count: a reader that goes
+// missing is removed only after the remove
 // threshold of consecutive passes, and because the streak counters
 // persist in status, an operator restart in the middle continues the
 // count instead of starting over.
@@ -424,10 +424,10 @@ func TestAcceptanceReaderDBIChangeDoesNotRepublish(t *testing.T) {
 	}
 }
 
-// The failover chain end to end (plan sections 7.2, 6.1): a corroborated
+// The failover chain end to end: a corroborated
 // writer flip switches on its FIRST pass (writerChangeThreshold is the
 // internal constant 1 — the debounce lives in the evidence machine's
-// corroboration gate, plan §4.2) with pause-kill-reload-resume, then the
+// corroboration gate.2) with pause-kill-reload-resume, then the
 // wire normalizes back to a plain reload; the promoted instance stays in
 // the reader list under the window, and the recovered old writer
 // re-enters through the window's single combined swap.
@@ -464,7 +464,7 @@ func TestAcceptanceFailoverSwitchesOnceAndOldWriterReturnsAsReader(t *testing.T)
 		t.Fatalf("normalization must not move the writer: %+v", writer)
 	}
 
-	// The failover window commands the aftermath (plan 7.2): while it
+	// The failover window commands the aftermath: while it
 	// waits for the old writer, the promoted db-2 STAYS in the reader
 	// list — reads keep flowing, no counter walks it out.
 	status := h.status()
@@ -506,7 +506,7 @@ func TestAcceptanceFailoverSwitchesOnceAndOldWriterReturnsAsReader(t *testing.T)
 	}
 }
 
-// The blue/green chain end to end (plan section 7.6): IN_PROGRESS alone
+// The blue/green chain end to end: IN_PROGRESS alone
 // opens the window and switches EXACTLY once to the green coordinate with
 // pause-kill-reload-resume; the wire normalizes back to a plain reload; a
 // Skipped RDS pass, a discovery writer shake, and an operator restart all
@@ -614,7 +614,7 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 // A two-instance cluster failing over has no surviving reader: the
 // promoted reader leaves the reader list through the missing counter and
 // the SAME pass falls back to the writer (manager memo 3 — the fallback
-// lives in the reader machine, plan 7.5). Reads never see an empty list.
+// lives in the reader machine.5). Reads never see an empty list.
 func TestAcceptanceFailoverWithoutSurvivingReaderFallsBack(t *testing.T) {
 	world := &fakeWorld{
 		discovery: observe.DiscoveryObservation{
@@ -741,8 +741,8 @@ func TestAcceptanceReaderFallbackStatusTransitionsWithoutExtraGeneration(t *test
 // good. The window holds the promoted writer in the reader list while it
 // lives, then expires naturally — and the ORDINARY machine inherits the
 // cleanup: the missing counter walks the promoted instance out and the
-// remaining readers carry on (plan 7.2 — the window commands only its
-// two members; everything else stays the machines' overlap-and-converge).
+// remaining readers carry on. The window commands only its two members;
+// everything else stays the ordinary machine's overlap-and-converge path.
 func TestAcceptanceWriterDeletionExpiresWindowAndCleansUp(t *testing.T) {
 	world := steadyWorld()
 	h := newHarness(t, world)
@@ -809,7 +809,7 @@ func greenSwitchingWorld() *fakeWorld {
 	return world
 }
 
-// Arbitration (plan 7.7): an open blue/green window OWNS the writer. A
+// Arbitration: an open blue/green window OWNS the writer. A
 // discovery writer flip mid-switchover is switchover shake, never a
 // failover — the committed green coordinate stays and no failover streak
 // is ever spent.
@@ -841,7 +841,7 @@ func TestAcceptanceBlueGreenWindowBeatsConcurrentFailover(t *testing.T) {
 	}
 }
 
-// AND-release (plan 7.6): the return is blocked while EITHER switch-state
+// AND-release: the return is blocked while EITHER switch-state
 // source still claims IN_PROGRESS, and proceeds only once both agree the
 // switch is done — as a plain reload to the original name.
 func TestAcceptanceSourceReturnRequiresBothSourcesComplete(t *testing.T) {
@@ -909,7 +909,7 @@ func (h *harness) setWriterConfigMap(host, mode string, generation int64) {
 	}
 }
 
-// P0-1 crash recovery: the window record is checkpointed BEFORE the
+// The window record is checkpointed before the
 // ConfigMap publish. A crash between the two leaves the durable committed
 // coordinate set but the wire still on the old writer — the next pass
 // must re-issue the exact hold, never a plain reload (which would move the
@@ -950,7 +950,7 @@ func TestAcceptanceCheckpointBeforePublishReissuesHold(t *testing.T) {
 	}
 }
 
-// P0-1 the harmless case: checkpoint + publish both landed, only the final
+// The harmless case: checkpoint + publish both landed, only the final
 // status write was lost. The window is already durable, so the next pass
 // just keeps holding — no spurious re-jump, no lost pause.
 func TestAcceptanceCheckpointAfterPublishKeepsHolding(t *testing.T) {
@@ -979,7 +979,7 @@ func TestAcceptanceCheckpointAfterPublishKeepsHolding(t *testing.T) {
 
 // setWriterPodAck creates or updates a serving writer Pod whose ack
 // reports the given applied generation — used to drive the one-shot
-// ack-gating (codex P0-2).
+// ack-gating.
 func (h *harness) setWriterPodAck(appliedGen int64) {
 	h.t.Helper()
 	ack := contract.Ack{
@@ -1019,7 +1019,7 @@ func (h *harness) setWriterPodAck(appliedGen int64) {
 	}
 }
 
-// P0-2: a one-shot switch stays on the wire until every serving writer Pod
+// A one-shot switch stays on the wire until every serving writer Pod
 // acks it. Normalizing to a reload before the switch is applied would let
 // a coalescing ConfigMap watch see only the reload and never pause-kill.
 func TestAcceptanceSwitchStaysOnWireUntilAcked(t *testing.T) {
@@ -1088,7 +1088,7 @@ func (h *harness) setReaderConfigMap(hosts []string, mode string, generation int
 	}
 }
 
-// Finding 1 follow-up, end to end: a partial publish where the writer
+// End to end, a partial publish where the writer
 // ConfigMap jumped to green but the reader ConfigMap did not must NOT
 // strand the readers on the old blue list — the next fresh pass re-issues
 // the green reader jump.
@@ -1124,7 +1124,7 @@ func TestAcceptanceReaderPartialPublishReissued(t *testing.T) {
 	}
 }
 
-// P2-2: a Kubernetes read failure is a fact, not a reconcile abort. The
+// A Kubernetes read failure is a fact, not a reconcile abort. The
 // pass still runs, but with the published state unknown it publishes
 // nothing — the last-known-good ConfigMap keeps serving.
 func TestAcceptanceKubeReadFailureHoldsLastKnownGood(t *testing.T) {
@@ -1141,7 +1141,7 @@ func TestAcceptanceKubeReadFailureHoldsLastKnownGood(t *testing.T) {
 
 	// The published writer payload is untouched (last-known-good), AND the
 	// status desired reflects the last-known-good — never a host that was
-	// decided this pass but suppressed from publishing (codex re-review High 4).
+	// decided this pass but suppressed from publishing.
 	status := h.status()
 	if len(status.Desired.Writer.Hosts) == 0 || status.Desired.Writer.Hosts[0] != "db-1.example" {
 		t.Fatalf("status desired must stay last-known-good on a kube read failure: %+v", status.Desired.Writer)
@@ -1169,7 +1169,7 @@ func (c readErrorClient) Get(ctx context.Context, key client.ObjectKey, obj clie
 	return c.Client.Get(ctx, key, obj, opts...)
 }
 
-// Phase 6-2 end to end: a serving writer Pod that never acked the published
+// end to end: a serving writer Pod that never acked the published
 // generation is deleted by the reconcile once it passes T2.
 func TestAcceptanceReclaimsStuckPod(t *testing.T) {
 	world := steadyWorld()
@@ -1191,9 +1191,9 @@ func TestAcceptanceReclaimsStuckPod(t *testing.T) {
 		t.Fatalf("create stuck pod: %v", err)
 	}
 
-	// At the publish instant the Pod is NOT reclaimed — T2 runs from publish
-	// time, so a just-published generation gives every Pod its grace (codex
-	// re-review P0). The bootstrap published gen 1 at the harness clock.
+	// At the publish instant the Pod is not reclaimed. T2 runs from publish
+	// time, so a just-published generation gives every Pod its grace. The
+	// bootstrap published gen 1 at the harness clock.
 	h.reconcile("just-published")
 	got := &corev1.Pod{}
 	if err := h.reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sample-writer-stuck"}, got); err != nil || got.DeletionTimestamp != nil {

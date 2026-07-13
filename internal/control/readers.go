@@ -3,7 +3,7 @@
 // host on its own, so confirmed-unreachable removal outranks retention.
 // Fallback points the reader backend at the writer when no reader remains.
 //
-// The whole flow lives here, top to bottom (invariant 10): entry
+// The whole flow lives here, top to bottom: entry
 // conditions, the streak counters, add/remove thresholds, fallback, and
 // the final host list. The streaks persist in status — the one durable
 // exception — so a restart continues counting instead of starting over.
@@ -24,7 +24,7 @@ import (
 
 // Default normal-removal gate (spec.topologyPolicy overrides both values).
 // Reader ADD has no threshold: a monitor-confirmed reader joins immediately —
-// the monitor's healthy verdict IS the gate (plan §4.2/§7.3).
+// the monitor's healthy verdict IS the gate.
 const (
 	defaultRemoveAfterMissingCount   = 3
 	defaultRemoveAfterMissingSeconds = 30
@@ -47,7 +47,7 @@ type ReaderVerdict struct {
 // it, the pass judges:
 //   - joining: an evidence reader not yet in the list, confirmed
 //     reachable and read-only by the monitor, joins IMMEDIATELY — the
-//     monitor confirmation is the gate, not a pass count (plan §7.3);
+//     monitor confirmation is the gate, not a pass count;
 //   - missing: a listed reader that is gone from evidence or directly
 //     unreachable leaves only after both count and duration gates pass;
 //     an RDS-confirmed deleting instance leaves immediately.
@@ -106,7 +106,7 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	// exist to slow membership CHANGES down, not to delay the first
 	// list of a fresh CR by N passes.
 	if !s.Published.Reader.Exists {
-		// Even the first list requires monitor confirmation (codex P1-4):
+		// Even the first list requires monitor confirmation:
 		// publishing an unchecked host — e.g. an RDS-reported reader when
 		// SQL discovery failed — routes reads at a server we never probed.
 		// Unconfirmed candidates simply wait; the empty list falls back to
@@ -135,7 +135,7 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	// Joining side. A candidate must clear two bars: (1) evidence lists
 	// it as a reader, and (2) the monitor saw it reachable AND read-only
 	// this pass. The second bar is the WHOLE gate — a confirmed reader
-	// joins this same pass, no consecutive-pass count (plan §4.2/§7.3).
+	// joins this same pass, no consecutive-pass count.
 	// It is also why a candidate cannot ride in on topology alone —
 	// PgBouncer would start opening connections to it the moment it lands
 	// in the list, so an unverified host in the list is an outage we
@@ -152,7 +152,7 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 		joining[name] = true
 	}
 
-	// Missing side. Two different signals feed one counter (plan 7.4):
+	// Missing side. Two different signals feed one counter:
 	// gone from the topology view, OR still listed by topology but
 	// failing its direct check. The second matters most: PgBouncer never
 	// skips an unreachable host in a comma list, so every pass a dead
@@ -165,7 +165,7 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 			continue
 		}
 		// The promoted new writer STAYS in the list while the failover
-		// window runs (plan 7.2): it is gone from the evidence readers by
+		// window runs: it is gone from the evidence readers by
 		// definition (it is the writer now), but reads must keep flowing
 		// to it until the old writer's return swaps it out — or until the
 		// window expires and this counter resumes.
@@ -228,7 +228,7 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	}
 	verdict.Added = added
 	verdict.Removed = removed
-	// The phase is display only (plan 1.5): recomputed here every pass,
+	// The phase is display only: recomputed here every pass,
 	// never read back as an input.
 	switch {
 	case len(removed) > 0:
@@ -400,7 +400,7 @@ func sortedHosts(byName map[string]string) []string {
 
 // readerTargetFromHosts wraps a final host list as the reader target,
 // falling back to the writer when the list is empty. The fallback is
-// always on (plan §4.2): an empty reader list with a known writer must
+// always on: an empty reader list with a known writer must
 // route reads at the writer, never at nothing.
 func readerTargetFromHosts(s observe.Snapshot, hosts []string, writer RoleTarget) RoleTarget {
 	if len(hosts) == 0 {

@@ -1,0 +1,40 @@
+# Each PgBouncer Pod uses this ServiceAccount for both its init container and
+# config-agent sidecar. The desired ConfigMap names are dynamic (<cr>-writer
+# and <cr>-reader), so namespace RBAC cannot narrow this permission further.
+# The agent reads Secrets through mounted files, not the Kubernetes API.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pgbouncer-agent
+  namespace: pgbouncer-aurora
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pgbouncer-agent
+  namespace: pgbouncer-aurora
+rules:
+  # The sidecar reads and watches its one desired ConfigMap. The watch uses a
+  # metadata.name field selector, but Kubernetes RBAC still grants the verb at
+  # the resource level because the name is created dynamically by the CR.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "watch"]
+  # The agent publishes its ack with a strategic-merge patch to its own Pod.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pgbouncer-agent
+  namespace: pgbouncer-aurora
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pgbouncer-agent
+subjects:
+  - kind: ServiceAccount
+    name: pgbouncer-agent
+    namespace: pgbouncer-aurora

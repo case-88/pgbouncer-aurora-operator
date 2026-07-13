@@ -1,6 +1,7 @@
-// CRD types: PgBouncerAurora spec and status. Status is a projection —
-// every phase written here must be recomputable from durable facts
-// (plan sections 4.2 and 4.4 own the field meanings).
+// CRD types: PgBouncerAurora spec and status. Status is a projection: every
+// phase written here must be recomputable from durable facts.
+// +groupName=pgbouncer-aurora.io
+// +versionName=v1alpha1
 package v1alpha1
 
 import (
@@ -48,7 +49,7 @@ type PgBouncerAuroraList struct {
 	Items           []PgBouncerAurora `json:"items"`
 }
 
-// PgBouncerAuroraSpec is the desired state (plan section 4.2). Cadences,
+// PgBouncerAuroraSpec is the desired state. Cadences,
 // timeouts, and debounce thresholds that apply to every CR alike are
 // operator flags, not CR fields — the spec keeps only what genuinely
 // differs per cluster.
@@ -83,7 +84,7 @@ type DiscoverySpec struct {
 	SSLMode        string `json:"sslMode,omitempty"`
 }
 
-// RDSSpec configures the RDS API observation (plan section 5.1). The
+// RDSSpec configures the RDS API observation. The
 // refresh and urgent intervals are operator-wide flags, not CR fields.
 type RDSSpec struct {
 	Enabled bool            `json:"enabled,omitempty"`
@@ -120,7 +121,7 @@ const (
 )
 
 // PgBouncerSpec is the common PgBouncer workload config with per-role
-// overrides (merge order: common -> writer/reader; plan section 4.3).
+// overrides. The merge order is common -> writer/reader.
 type PgBouncerSpec struct {
 	Image                         string              `json:"image"`
 	Replicas                      *int32              `json:"replicas,omitempty"`
@@ -161,15 +162,15 @@ type ServiceSpec struct {
 // deleting is a separate immediate-removal path. The writer-change debounce
 // is an internal constant (one confirmed pass), reader add joins immediately
 // on a monitor-healthy confirmation, and the reader-to-writer fallback is
-// always on — none of those are tunable (plan §4.2/§7.4).
+// always on — none of those are tunable.
 type TopologyPolicySpec struct {
 	RemoveAfterMissingCount   int32 `json:"removeAfterMissingCount,omitempty"`
 	RemoveAfterMissingSeconds int32 `json:"removeAfterMissingSeconds,omitempty"`
 }
 
-// PgBouncerAuroraStatus is the observation-only projection (plan section
-// 4.4). Restart rule: wiping every phase here must not change the next
-// decision — the streaks counters are the one durable exception.
+// PgBouncerAuroraStatus is the observation-only projection. Restart rule:
+// wiping every phase here must not change the next decision — the streaks
+// counters are the one durable exception.
 type PgBouncerAuroraStatus struct {
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
@@ -202,7 +203,7 @@ type TopologyStatus struct {
 // to "phase is never a decision input" (a counter is a durable fact).
 // (Reader ADD and writer change have no counters: a monitor-confirmed
 // reader joins immediately and a corroborated writer change switches on
-// its first pass, plan §4.2/§7.3.)
+// its first pass.)
 type StreaksStatus struct {
 	// ReaderMissing counts consecutive passes a current reader was gone
 	// or unreachable.
@@ -271,13 +272,12 @@ type TransitionStatus struct {
 // Scenario phases are named string enums, one vocabulary per scenario
 // (never a single generic Phase): the control verdict and the CR status
 // share the type, so a phase is a first-class value, not a loose literal.
-// Each is display-only — invariant 6 forbids reading a phase back as a
-// decision input.
+// Each is display-only — control never reads a phase back as a decision input.
 
-// FailoverPhase is the failover scenario's display vocabulary (plan 7.2).
+// FailoverPhase is the failover scenario's display vocabulary.
 // Detected = a writer-change signal is visible but the corroboration gate
 // has not passed, so nothing moved. (No Verifying: a corroborated change
-// switches on its first pass — there is no counting stage, plan §4.2.)
+// switches on its first pass — there is no counting stage.)
 // +kubebuilder:validation:Enum=Stable;Detected;Switching;Waiting;Settling;Settled;Held;Publishing
 type FailoverPhase string
 
@@ -292,7 +292,7 @@ const (
 	FailoverPublishing FailoverPhase = "Publishing"
 )
 
-// BlueGreenPhase is the blue/green scenario's display vocabulary (plan 7.6).
+// BlueGreenPhase is the blue/green scenario's display vocabulary.
 // +kubebuilder:validation:Enum=Prepared;Suspected;Confirmed;Switching;Holding;Resuming;Waiting;Settling;Completed
 type BlueGreenPhase string
 
@@ -308,7 +308,7 @@ const (
 	BlueGreenCompleted BlueGreenPhase = "Completed"
 )
 
-// ReaderSetPhase is the reader-set scenario's display vocabulary (plan 7.3/7.4).
+// ReaderSetPhase is the reader-set scenario's display vocabulary.
 // +kubebuilder:validation:Enum=Stable;Verifying;Publishing;Active;Removed
 type ReaderSetPhase string
 
@@ -320,7 +320,7 @@ const (
 	ReaderSetRemoved    ReaderSetPhase = "Removed"
 )
 
-// FallbackPhase is the reader-fallback display vocabulary (plan 7.5).
+// FallbackPhase is the reader-fallback display vocabulary.
 // +kubebuilder:validation:Enum=Inactive;Entering;Active;Exiting
 type FallbackPhase string
 
@@ -364,7 +364,7 @@ type FailoverStatus struct {
 // BlueGreenStatus projects the blue/green scenario. Source, PhysicalTarget,
 // CommittedCoordinate, and SwitchedAt double as the durable window record
 // (the status exception the streaks use — phase stays display-only):
-// SwitchedAt clocks the 30s RESUME give-up (plan 7.6).
+// SwitchedAt clocks the 30s RESUME give-up.
 type BlueGreenStatus struct {
 	Phase               BlueGreenPhase `json:"phase,omitempty"`
 	Source              string         `json:"source,omitempty"`
@@ -375,8 +375,8 @@ type BlueGreenStatus struct {
 	// and physical identities of the green instances, recorded on a fresh
 	// RDS pass so the monitor can re-probe them EVERY pass (source 2 at the
 	// fast tick, not only when a fresh describe lands) and a restart can
-	// recover them without waiting for the next refresh (plan 5.1 no-cache
-	// stays: these are durable observation facts, not a stale topology).
+	// recover them without waiting for the next refresh. These are durable
+	// observation facts, not a stale topology cache.
 	Green []GreenInstanceStatus `json:"green,omitempty"`
 }
 
@@ -410,11 +410,10 @@ type RDSOutcomeStatus struct {
 	Duration   metav1.Duration `json:"duration,omitempty"`
 }
 
-// RDSCacheStatus is the durable RDS cache the central worker fills (plan
-// §5.1/§4.4). It is a status fact of the same tier as the streak counters and
-// window coordinates — NOT an in-memory registry. A per-CR reconcile reads it
-// and judges freshness by RefreshedAt (Blue/Green by BluegreenRefreshedAt);
-// data older than the refresh interval is not trusted as a current fact.
+// RDSCacheStatus is the durable RDS cache the central worker fills. It is a
+// status fact of the same tier as streak counters and window coordinates — not
+// an in-memory registry. A per-CR reconcile judges freshness by RefreshedAt
+// (Blue/Green by BluegreenRefreshedAt); older data is not a current fact.
 type RDSCacheStatus struct {
 	ClusterWriter string `json:"clusterWriter,omitempty"`
 	// RefreshedAt is when the cluster/instance describe last landed — the
@@ -440,7 +439,7 @@ type RDSInstanceStatus struct {
 }
 
 // RDSCacheBlueGreenStatus carries only Blue/Green existence and status; the
-// green instance coordinates stay in BlueGreenStatus.Green (plan §7.6).
+// green instance coordinates stay in BlueGreenStatus.Green.
 type RDSCacheBlueGreenStatus struct {
 	Exists bool   `json:"exists,omitempty"`
 	Status string `json:"status,omitempty"`

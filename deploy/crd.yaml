@@ -1,0 +1,665 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.19.0
+  name: pgbouncerauroras.pgbouncer-aurora.io
+spec:
+  group: pgbouncer-aurora.io
+  names:
+    kind: PgBouncerAurora
+    listKind: PgBouncerAuroraList
+    plural: pgbouncerauroras
+    singular: pgbounceraurora
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          PgBouncerAurora manages exactly two PgBouncer data planes (writer and
+          reader) in front of one Aurora PostgreSQL cluster. Topology changes move
+          PgBouncer backend hosts, never Kubernetes routing.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              PgBouncerAuroraSpec is the desired state. Cadences,
+              timeouts, and debounce thresholds that apply to every CR alike are
+              operator flags, not CR fields — the spec keeps only what genuinely
+              differs per cluster.
+            properties:
+              agent:
+                description: AgentSpec configures the config-agent and its upgrade
+                  policy.
+                properties:
+                  drain:
+                    type: string
+                  image:
+                    type: string
+                  pausePhaseTimeout:
+                    type: string
+                  podReclaimTimeout:
+                    type: string
+                  upgradePolicy:
+                    default: Rollout
+                    description: |-
+                      AgentUpgradePolicy controls how an authorized agent-image campaign changes
+                      the two fixed Deployments. The authorization itself is a runtime trigger
+                      (startup once or cron occurrence), never a topology event.
+                    enum:
+                    - None
+                    - Rollout
+                    - Smart
+                    type: string
+                  upgradeWindow:
+                    description: |-
+                      UpgradeWindow is an optional standard cron expression (including an
+                      optional CRON_TZ IANA prefix). Each occurrence authorizes a new image
+                      campaign; it does not interrupt an already authorized campaign that is
+                      waiting for role convergence. Empty means process-start authorization
+                      only.
+                    type: string
+                type: object
+              discovery:
+                description: |-
+                  DiscoverySpec configures SQL discovery against the Aurora cluster.
+                  The discovery cadence and timeout are operator flags (--discovery-interval,
+                  --discovery-timeout), common to every CR.
+                properties:
+                  clusterName:
+                    type: string
+                  database:
+                    type: string
+                  port:
+                    format: int32
+                    type: integer
+                  readerEndpoint:
+                    type: string
+                  sslMode:
+                    type: string
+                  writerEndpoint:
+                    type: string
+                required:
+                - clusterName
+                - writerEndpoint
+                type: object
+              pgbouncer:
+                description: |-
+                  PgBouncerSpec is the common PgBouncer workload config with per-role
+                  overrides. The merge order is common -> writer/reader.
+                properties:
+                  config:
+                    description: PgBouncerConfigSpec is the structured pgbouncer configuration.
+                    properties:
+                      database:
+                        additionalProperties:
+                          type: string
+                        description: Database is the option set for the wildcard [databases]
+                          entry.
+                        type: object
+                      pgbouncer:
+                        additionalProperties:
+                          type: string
+                        description: PgBouncer is the [pgbouncer] section.
+                        type: object
+                    type: object
+                  image:
+                    type: string
+                  reader:
+                    description: RoleOverrideSpec overrides the common workload/config
+                      for one role.
+                    properties:
+                      config:
+                        description: PgBouncerConfigSpec is the structured pgbouncer
+                          configuration.
+                        properties:
+                          database:
+                            additionalProperties:
+                              type: string
+                            description: Database is the option set for the wildcard
+                              [databases] entry.
+                            type: object
+                          pgbouncer:
+                            additionalProperties:
+                              type: string
+                            description: PgBouncer is the [pgbouncer] section.
+                            type: object
+                        type: object
+                      replicas:
+                        format: int32
+                        type: integer
+                    type: object
+                  replicas:
+                    format: int32
+                    type: integer
+                  serviceAccountName:
+                    type: string
+                  terminationGracePeriodSeconds:
+                    format: int64
+                    type: integer
+                  writer:
+                    description: RoleOverrideSpec overrides the common workload/config
+                      for one role.
+                    properties:
+                      config:
+                        description: PgBouncerConfigSpec is the structured pgbouncer
+                          configuration.
+                        properties:
+                          database:
+                            additionalProperties:
+                              type: string
+                            description: Database is the option set for the wildcard
+                              [databases] entry.
+                            type: object
+                          pgbouncer:
+                            additionalProperties:
+                              type: string
+                            description: PgBouncer is the [pgbouncer] section.
+                            type: object
+                        type: object
+                      replicas:
+                        format: int32
+                        type: integer
+                    type: object
+                required:
+                - image
+                type: object
+              rds:
+                description: |-
+                  RDSSpec configures the RDS API observation. The
+                  refresh and urgent intervals are operator-wide flags, not CR fields.
+                properties:
+                  enabled:
+                    type: boolean
+                  region:
+                    type: string
+                  timeout:
+                    type: string
+                type: object
+              secrets:
+                description: SecretsSpec names the two input Secrets.
+                properties:
+                  manager:
+                    description: |-
+                      Manager carries the machine accounts (discovery/monitor DB login and
+                      the PgBouncer admin/stats accounts).
+                    type: string
+                  user:
+                    description: User carries the PgBouncer userlist.
+                    type: string
+                required:
+                - manager
+                - user
+                type: object
+              services:
+                description: ServicesSpec configures the two fixed Services.
+                properties:
+                  reader:
+                    description: ServiceSpec is one fixed Service's shape.
+                    properties:
+                      type:
+                        type: string
+                    type: object
+                  writer:
+                    description: ServiceSpec is one fixed Service's shape.
+                    properties:
+                      type:
+                        type: string
+                    type: object
+                type: object
+              topologyPolicy:
+                description: |-
+                  TopologyPolicySpec holds the normal reader-removal debounce. Both fields
+                  must be satisfied before a missing reader leaves the host list. RDS
+                  deleting is a separate immediate-removal path. The writer-change debounce
+                  is an internal constant (one confirmed pass), reader add joins immediately
+                  on a monitor-healthy confirmation, and the reader-to-writer fallback is
+                  always on — none of those are tunable.
+                properties:
+                  removeAfterMissingCount:
+                    format: int32
+                    type: integer
+                  removeAfterMissingSeconds:
+                    format: int32
+                    type: integer
+                type: object
+            required:
+            - agent
+            - discovery
+            - pgbouncer
+            - secrets
+            type: object
+          status:
+            description: |-
+              PgBouncerAuroraStatus is the observation-only projection. Restart rule:
+              wiping every phase here must not change the next decision — the streaks
+              counters are the one durable exception.
+            properties:
+              agentUpgrade:
+                description: AgentUpgradeStatus projects the upgrade scenario.
+                properties:
+                  blockedReason:
+                    type: string
+                  current:
+                    type: string
+                  phase:
+                    description: |-
+                      AgentUpgradePhase is the durable vocabulary of a campaign over the two
+                      fixed role Deployments. Contract safety is projected separately as a
+                      condition; it can block a campaign but is not itself an image policy.
+                    enum:
+                    - None
+                    - Rollout
+                    - Upgrading
+                    - WaitingForConvergence
+                    - Complete
+                    - Blocked
+                    type: string
+                  policy:
+                    description: |-
+                      AgentUpgradePolicy controls how an authorized agent-image campaign changes
+                      the two fixed Deployments. The authorization itself is a runtime trigger
+                      (startup once or cron occurrence), never a topology event.
+                    type: string
+                  targetImage:
+                    description: |-
+                      TargetImage is the image of the authorized campaign. It is deliberately
+                      not updated merely because spec.agent.image changed: a new campaign can
+                      begin only at process startup or a scheduler cron occurrence.
+                    type: string
+                type: object
+              applied:
+                description: AppliedPairStatus is the ack/readiness convergence per
+                  role.
+                properties:
+                  reader:
+                    description: RoleAppliedStatus counts one role's pods against
+                      the desired state.
+                    properties:
+                      acknowledgedPods:
+                        format: int32
+                        type: integer
+                      readyPods:
+                        format: int32
+                        type: integer
+                    type: object
+                  writer:
+                    description: RoleAppliedStatus counts one role's pods against
+                      the desired state.
+                    properties:
+                      acknowledgedPods:
+                        format: int32
+                        type: integer
+                      readyPods:
+                        format: int32
+                        type: integer
+                    type: object
+                type: object
+              blueGreen:
+                description: |-
+                  BlueGreenStatus projects the blue/green scenario. Source, PhysicalTarget,
+                  CommittedCoordinate, and SwitchedAt double as the durable window record
+                  (the status exception the streaks use — phase stays display-only):
+                  SwitchedAt clocks the 30s RESUME give-up.
+                properties:
+                  committedCoordinate:
+                    type: string
+                  green:
+                    description: |-
+                      Green is the durable green-coordinate record: the endpoints, ports,
+                      and physical identities of the green instances, recorded on a fresh
+                      RDS pass so the monitor can re-probe them EVERY pass (source 2 at the
+                      fast tick, not only when a fresh describe lands) and a restart can
+                      recover them without waiting for the next refresh. These are durable
+                      observation facts, not a stale topology cache.
+                    items:
+                      description: GreenInstanceStatus is one green instance's durable
+                        coordinate.
+                      properties:
+                        dbi:
+                          type: string
+                        endpoint:
+                          type: string
+                        name:
+                          type: string
+                        port:
+                          format: int32
+                          type: integer
+                        writer:
+                          type: boolean
+                      required:
+                      - name
+                      type: object
+                    type: array
+                  phase:
+                    description: BlueGreenPhase is the blue/green scenario's display
+                      vocabulary.
+                    enum:
+                    - Prepared
+                    - Suspected
+                    - Confirmed
+                    - Switching
+                    - Holding
+                    - Resuming
+                    - Waiting
+                    - Settling
+                    - Completed
+                    type: string
+                  physicalTarget:
+                    type: string
+                  source:
+                    type: string
+                  switchedAt:
+                    format: date-time
+                    type: string
+                type: object
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              desired:
+                description: RolePairStatus is the published desired state per role.
+                properties:
+                  reader:
+                    description: RoleDesiredStatus mirrors one role's published generation
+                      and hosts.
+                    properties:
+                      generation:
+                        format: int64
+                        type: integer
+                      hosts:
+                        items:
+                          type: string
+                        type: array
+                    type: object
+                  writer:
+                    description: RoleDesiredStatus mirrors one role's published generation
+                      and hosts.
+                    properties:
+                      generation:
+                        format: int64
+                        type: integer
+                      hosts:
+                        items:
+                          type: string
+                        type: array
+                    type: object
+                type: object
+              failover:
+                description: |-
+                  FailoverStatus projects the failover scenario. OldWriter and SwitchedAt
+                  double as the durable window record (coordinate and time facts, the
+                  same status exception the streaks use — the phase stays display-only):
+                  the window is 30 seconds from SwitchedAt and expires naturally.
+                properties:
+                  newWriter:
+                    type: string
+                  oldWriter:
+                    type: string
+                  phase:
+                    description: |-
+                      FailoverPhase is the failover scenario's display vocabulary.
+                      Detected = a writer-change signal is visible but the corroboration gate
+                      has not passed, so nothing moved. (No Verifying: a corroborated change
+                      switches on its first pass — there is no counting stage.)
+                    enum:
+                    - Stable
+                    - Detected
+                    - Switching
+                    - Waiting
+                    - Settling
+                    - Settled
+                    - Held
+                    - Publishing
+                    type: string
+                  switchedAt:
+                    format: date-time
+                    type: string
+                type: object
+              fallback:
+                description: FallbackStatus projects the reader-to-writer fallback.
+                properties:
+                  phase:
+                    description: FallbackPhase is the reader-fallback display vocabulary.
+                    enum:
+                    - Inactive
+                    - Entering
+                    - Active
+                    - Exiting
+                    type: string
+                  targetWriter:
+                    type: string
+                type: object
+              observedGeneration:
+                format: int64
+                type: integer
+              rds:
+                description: |-
+                  RDSCacheStatus is the durable RDS cache the central worker fills. It is a
+                  status fact of the same tier as streak counters and window coordinates — not
+                  an in-memory registry. A per-CR reconcile judges freshness by RefreshedAt
+                  (Blue/Green by BluegreenRefreshedAt); older data is not a current fact.
+                properties:
+                  blueGreen:
+                    description: |-
+                      RDSCacheBlueGreenStatus carries only Blue/Green existence and status; the
+                      green instance coordinates stay in BlueGreenStatus.Green.
+                    properties:
+                      exists:
+                        type: boolean
+                      status:
+                        type: string
+                    type: object
+                  bluegreenRefreshedAt:
+                    description: |-
+                      BluegreenRefreshedAt is the separate, typically longer, freshness window
+                      for the Blue/Green describe.
+                    format: date-time
+                    type: string
+                  clusterWriter:
+                    type: string
+                  instances:
+                    additionalProperties:
+                      description: |-
+                        RDSInstanceStatus is one instance's durable RDS coordinate. DBI is the
+                        physical resource id retained for observability and Blue/Green mapping. A
+                        same-named replacement does not by itself change a reader host list or
+                        force a ConfigMap generation when its hostname is unchanged.
+                      properties:
+                        az:
+                          type: string
+                        dbi:
+                          type: string
+                        endpoint:
+                          type: string
+                        port:
+                          format: int32
+                          type: integer
+                        status:
+                          type: string
+                      type: object
+                    type: object
+                  refreshedAt:
+                    description: |-
+                      RefreshedAt is when the cluster/instance describe last landed — the
+                      freshness window for the cluster writer and the instance facts.
+                    format: date-time
+                    type: string
+                type: object
+              rdsObservation:
+                description: |-
+                  RDSOutcomeStatus records the last RDS observation outcome
+                  (Success/Busy/Skipped/Timeout/Failed) with its timing.
+                properties:
+                  duration:
+                    type: string
+                  observedAt:
+                    format: date-time
+                    type: string
+                  outcome:
+                    type: string
+                type: object
+              readerSet:
+                description: ReaderSetStatus projects reader add/delete progress.
+                properties:
+                  added:
+                    items:
+                      type: string
+                    type: array
+                  phase:
+                    description: ReaderSetPhase is the reader-set scenario's display
+                      vocabulary.
+                    enum:
+                    - Stable
+                    - Verifying
+                    - Publishing
+                    - Active
+                    - Removed
+                    type: string
+                  removed:
+                    items:
+                      type: string
+                    type: array
+                type: object
+              topology:
+                description: TopologyStatus is the arbitrated topology view.
+                properties:
+                  confidence:
+                    type: string
+                  conflicts:
+                    items:
+                      type: string
+                    type: array
+                  readers:
+                    items:
+                      type: string
+                    type: array
+                  streaks:
+                    description: |-
+                      StreaksStatus holds the threshold counters. They persist here so a
+                      restart does not reset debounce progress — the one explicit exception
+                      to "phase is never a decision input" (a counter is a durable fact).
+                      (Reader ADD and writer change have no counters: a monitor-confirmed
+                      reader joins immediately and a corroborated writer change switches on
+                      its first pass.)
+                    properties:
+                      readerMissing:
+                        additionalProperties:
+                          format: int32
+                          type: integer
+                        description: |-
+                          ReaderMissing counts consecutive passes a current reader was gone
+                          or unreachable.
+                        type: object
+                      readerMissingSince:
+                        additionalProperties:
+                          format: date-time
+                          type: string
+                        description: |-
+                          ReaderMissingSince records the first missing observation for each
+                          reader. Together with ReaderMissing it makes the normal removal gate
+                          durable across an operator restart.
+                        type: object
+                    type: object
+                  writer:
+                    type: string
+                type: object
+              transition:
+                description: TransitionStatus is the one-line headline of the current
+                  scenario.
+                properties:
+                  phase:
+                    type: string
+                  reason:
+                    type: string
+                  scenario:
+                    description: |-
+                      TransitionScenario is the cross-scenario headline vocabulary. Unlike a
+                      scenario phase it can name exactly one winner of control priority.
+                    enum:
+                    - None
+                    - BlueGreen
+                    - Failover
+                    - ReaderFallback
+                    - ReaderSet
+                    type: string
+                  since:
+                    format: date-time
+                    type: string
+                type: object
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

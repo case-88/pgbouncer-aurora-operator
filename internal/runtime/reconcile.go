@@ -2,7 +2,7 @@
 // The body stays a call sequence — no scenario conditionals, no host
 // comparison, no state transitions, no retry policy.
 //
-// BOUNDARY RULE (invariant 10): this file never grows with the project.
+// Boundary rule: this file never grows with scenario logic.
 // When a pass needs something new, it becomes a Decision field that apply
 // executes — never a new branch here. If a diff adds an if-statement to
 // Reconcile that mentions a scenario, host, phase, or ack, it is wrong.
@@ -41,8 +41,8 @@ type Reconciler struct {
 }
 
 // Reconcile runs one pass: observe -> decide -> apply. Judgment lives in
-// control.Decide alone (invariant 10); observation failures are facts
-// inside the snapshot (invariant 9), so the pass always reaches Decide.
+// control.Decide alone; observation failures are facts inside the snapshot,
+// so the pass always reaches Decide.
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	cr := &v1alpha1.PgBouncerAurora{}
 	if err := r.Get(ctx, req.NamespacedName, cr); err != nil {
@@ -59,7 +59,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	// The one judgment call, then the one execution call. apply.Apply runs
 	// the Decision's ordered, durable steps; nothing here looks at the
-	// snapshot or assembles scenario order (invariant 10).
+	// snapshot or assembles scenario order.
 	decision := control.Decide(snapshot)
 	if err := apply.Apply(ctx, r.Client, cr, decision); err != nil {
 		return ctrl.Result{}, err

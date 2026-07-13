@@ -403,7 +403,7 @@ func TestWriteStatusSkipsUnchangedProjection(t *testing.T) {
 	}
 }
 
-// P1-6: an unparsable existing payload must not send the generation
+// An unparsable existing payload must not send the generation
 // backward — it is recovered from the durable annotation so an agent that
 // already applied a higher generation does not see the new one as stale.
 func TestPublishRecoversGenerationFromAnnotation(t *testing.T) {
@@ -434,7 +434,7 @@ func TestPublishRecoversGenerationFromAnnotation(t *testing.T) {
 	}
 }
 
-// High 5: an old ConfigMap at generation N with NO annotation gets the
+// An old ConfigMap at generation N with no annotation gets the
 // annotation backfilled on an unchanged publish, so a later corrupt-payload
 // recovery advances to N+1 rather than resetting to 1.
 func TestPublishBackfillsGenerationAnnotation(t *testing.T) {
@@ -495,8 +495,8 @@ func TestSamePayloadTreatsContractVersionAsWireMeaning(t *testing.T) {
 }
 
 // ReclaimPods must guard each delete with a UID precondition so the real API
-// server refuses to delete a same-name Pod that was already replaced (codex
-// re-review P0-2). The fake client does not enforce preconditions, so this
+// server refuses to delete a same-name Pod that was already replaced. The
+// fake client does not enforce preconditions, so this
 // asserts our code passes the right option; the enforcement is the API's.
 func TestReclaimPodsUIDPrecondition(t *testing.T) {
 	cr := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sample"}}

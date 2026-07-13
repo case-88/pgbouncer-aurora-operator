@@ -1,4 +1,4 @@
-// The apply entrypoint and its fixed durable order (plan 5.3, invariant 8):
+// The apply entrypoint and its fixed durable order:
 //
 //  1. checkpoint — the durable window facts (topology streaks, failover
 //     and blue/green coordinate records) hit the CR status BEFORE any side
@@ -74,7 +74,7 @@ func Apply(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, d
 
 // ReclaimPods deletes the target Pods (T2 reclaim), each guarded by a UID
 // precondition so a Pod already replaced by a same-name Pod is never
-// mistakenly deleted (codex re-review P0-2). An already-gone Pod (NotFound)
+// mistakenly deleted. An already-gone Pod (NotFound)
 // or a UID that no longer matches (Conflict) is the safe outcome, not an
 // error; the reconcile continues.
 func ReclaimPods(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, targets []control.ReclaimTarget) error {

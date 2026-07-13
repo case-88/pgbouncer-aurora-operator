@@ -15,7 +15,7 @@ import (
 
 // WriteCheckpoint durably records the window facts — topology streaks and
 // the failover and blue/green coordinate records — before apply touches
-// any ConfigMap (plan invariant 8). Only these fields are written: the
+// any ConfigMap. Only these fields are written: the
 // generation-dependent parts are not known until the publishes run. A
 // crash after this and before the publish leaves the next pass able to
 // re-derive the open window; a crash after the publish and before the
@@ -56,7 +56,7 @@ func WriteStatus(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAur
 		return fmt.Errorf("read cr for status: %w", err)
 	}
 	// Stamp the generation this pass published; on a no-publish pass keep
-	// the last-known-good generation already on status (codex P2-1).
+	// the last-known-good generation already on status.
 	projected.Desired.Writer.Generation = stampGeneration(writer, fresh.Status.Desired.Writer.Generation)
 	projected.Desired.Reader.Generation = stampGeneration(reader, fresh.Status.Desired.Reader.Generation)
 	if equality.Semantic.DeepEqual(fresh.Status, projected) {

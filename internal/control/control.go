@@ -1,7 +1,7 @@
 // The single decision entrypoint and the only place scenario priority
 // lives. Decide takes one Snapshot and returns one complete Decision.
 //
-// Decide is an arbiter, not a scenario (invariant 10): every scenario
+// Decide is an arbiter, not a scenario: every scenario
 // file evaluates its own entry conditions and returns a verdict; Decide
 // reads verdict fields only, merges by priority, and composes the
 // Decision. Scenario conditions and target assembly never live here.
@@ -23,8 +23,8 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
-// Phase vocabularies are defined in the API package (the persisted source
-// of truth, codex phase-enum promotion). Control aliases them so a scenario
+// Phase vocabularies are defined in the API package, the persisted source
+// of truth. Control aliases them so a scenario
 // verdict and the CR status share exactly one type per scenario.
 type (
 	FailoverPhase  = v1alpha1.FailoverPhase
@@ -68,7 +68,7 @@ type RoleTarget struct {
 
 // Decision is the complete verdict of one pass: role targets, the status
 // projection, and the requeue pace. apply and runtime execute it without
-// recomputing any of it (invariant 10).
+// recomputing any of it.
 type Decision struct {
 	Evidence EvidenceVerdict
 	Writer   RoleTarget
@@ -90,11 +90,11 @@ type Decision struct {
 	Events []logging.Event
 	// ReclaimPods lists the Pods to delete this pass — agents that have not
 	// converged on the published generation within the reclaim timeout (T2).
-	// Each carries a UID so apply can delete safely (codex re-review P0-2).
+	// Each carries a UID so apply can delete safely.
 	ReclaimPods []ReclaimTarget
 	// Now is the reconcile clock reading (the snapshot's time). apply stamps
 	// it on a newly published generation so the operator's T2 reclaim can
-	// measure from publish time, not Pod age (codex re-review P0).
+	// measure from publish time, not Pod age.
 	Now          time.Time
 	RequeueAfter time.Duration
 }
@@ -122,18 +122,18 @@ func Decide(s observe.Snapshot) Decision {
 	blueGreen := DecideBlueGreen(s, d.Evidence)
 	writer := DecideWriter(s, d.Evidence, blueGreen)
 	// Writer payload owner, one per pass: blue/green confirmed > failover
-	// > steady (plan 7.7). The merge reads verdict fields only.
+	// > steady. The merge reads verdict fields only.
 	if blueGreen.OwnsWriter && !blueGreen.Suspected {
 		d.Writer = blueGreen.Target
 	} else {
 		// A suspected window yields the writer to the failover verdict: an
 		// unconfirmed failover holds the last-known-good (empty target), a
-		// confirmed one fires the switch (plan 7.7, codex P1-3).
+		// confirmed one fires the switch.
 		d.Writer = writer.Target
 	}
 	readers := DecideReaders(s, d.Evidence, d.Writer, writer)
 	var readerEvents []logging.Event
-	// Reader payload owner (plan 7.7): the blue/green jump outranks the
+	// Reader payload owner: the blue/green jump outranks the
 	// failover window's swap, which outranks the reader machine.
 	switch {
 	case blueGreen.OwnsReader && blueGreen.Reader.Publish:
@@ -151,19 +151,19 @@ func Decide(s observe.Snapshot) Decision {
 		d.Reader.Desired.ContractVersion = d.Contract.ActiveVersion
 	}
 	// Serving Pods that never acked the published generation past T2 are
-	// reclaimed (plan Phase 6-2). Computed from the same observed facts, then
+	// reclaimed. Computed from the same observed facts, then
 	// suppressed below when the Kubernetes read is incomplete — an unread Pod
 	// list must not be mistaken for a stuck agent.
 	reclaim, reclaimTick := decideReclaim(s)
 	d.ReclaimPods = reclaim
 	// Kubernetes facts incomplete (a Pod/Deployment/ConfigMap read failed):
-	// publish nothing this pass (codex P2-2). Without the published payload
+	// publish nothing this pass. Without the published payload
 	// the generation bookkeeping could regress, and without the Pod acks the
 	// one-shot ack-gating cannot be trusted — so the last-known-good stays
 	// on the wire while the topology observation is still projected to
 	// status. This runs BEFORE projectStatus so the status desired hosts and
 	// generation reflect the suppressed (last-known-good) state, never a host
-	// that was decided but never published (codex re-review High 4).
+	// that was decided but never published.
 	if s.Published.Err != "" || s.Workloads.Err != "" {
 		d.Writer.Publish = false
 		d.Reader.Publish = false
@@ -237,7 +237,7 @@ func backendPort(s observe.Snapshot) int32 {
 }
 
 // mergedSettings merges the [pgbouncer] section common -> role override
-// (plan section 4.3). Auth defaults and the admin_users/stats_users merge are
+// . Auth defaults and the admin_users/stats_users merge are
 // the agent's render concern (it reads the manager Secret), not the operator's.
 func mergedSettings(cr *v1alpha1.PgBouncerAurora, role string) map[string]string {
 	override := cr.Spec.PgBouncer.Writer.Config.PgBouncer
@@ -569,7 +569,7 @@ func projectedCondition(s observe.Snapshot, conditionType v1alpha1.StatusConditi
 // desiredHosts is the status view of a role's desired hosts: this pass's
 // target when it publishes, otherwise the last-known-good published payload
 // so a no-publish pass (Conflict/Unknown) does not blank the status while
-// the ConfigMap keeps serving (codex P2-1).
+// the ConfigMap keeps serving.
 func desiredHosts(target RoleTarget, published observe.RolePublished, priorStatus []string) []string {
 	if target.Publish {
 		return append([]string(nil), target.Desired.BackendHosts...)
@@ -586,13 +586,13 @@ func desiredHosts(target RoleTarget, published observe.RolePublished, priorStatu
 // cache and carries the existing cache forward on every other pass — so
 // the reconcile's full-status write never wipes what the central worker
 // filled. The fold itself is observe.CacheFromObservation, shared with
-// the worker so the two writers can never disagree (plan §5.1).
+// the worker so the two writers can never disagree.
 func projectRDSCache(s observe.Snapshot) v1alpha1.RDSCacheStatus {
 	return observe.CacheFromObservation(s.Resource.Status.RDS, s.RDS, s.Now)
 }
 
 // failoverStatus projects the failover verdict; OldWriter/SwitchedAt
-// double as the durable window record (plan 7.2).
+// double as the durable window record.
 func failoverStatus(writer WriterVerdict) v1alpha1.FailoverStatus {
 	status := v1alpha1.FailoverStatus{
 		Phase:     writer.Phase,
@@ -607,7 +607,7 @@ func failoverStatus(writer WriterVerdict) v1alpha1.FailoverStatus {
 }
 
 // blueGreenStatus projects the blue/green verdict; the coordinate fields
-// and SwitchedAt double as the durable window record (plan 7.6).
+// and SwitchedAt double as the durable window record.
 func blueGreenStatus(s observe.Snapshot, bg BlueGreenVerdict) v1alpha1.BlueGreenStatus {
 	status := v1alpha1.BlueGreenStatus{
 		Phase:               bg.Phase,
@@ -624,8 +624,7 @@ func blueGreenStatus(s observe.Snapshot, bg BlueGreenVerdict) v1alpha1.BlueGreen
 }
 
 // rdsOutcomeStatus projects the RDS observation outcome — Success, Busy,
-// Skipped, Timeout, and Failed stay distinguishable on the CR (plan
-// section 8.2).
+// Skipped, Timeout, and Failed stay distinguishable on the CR.
 func rdsOutcomeStatus(s observe.Snapshot) v1alpha1.RDSOutcomeStatus {
 	status := v1alpha1.RDSOutcomeStatus{
 		Outcome:  s.RDS.Outcome,
@@ -661,17 +660,17 @@ const defaultPodReclaim = 30 * time.Second
 // created AND the generation was published. A stuck pause phase shows up here
 // as non-convergence; a holding ack IS convergence and is left alone.
 //
-// T2 runs from the LATER of Pod creation and generation-publish time (codex
-// re-review P0): measuring from Pod age alone would reclaim an hour-old,
+// T2 runs from the later of Pod creation and generation-publish time:
+// measuring from Pod age alone would reclaim an hour-old,
 // still-serving Pod the instant a new generation is published — before the
 // agent could poll and apply it. The publish-time gate gives every Pod T2 to
 // converge on a freshly published generation; the creation-time gate still
 // gives a just-replaced Pod its boot grace. A missing publish timestamp (a
 // ConfigMap predating the annotation) falls back to Pod age alone.
+//
 // ReclaimTarget identifies a Pod to delete for T2 reclaim. The UID makes the
 // delete safe against a same-name replacement: apply deletes only if the UID
-// still matches, so a Pod already replaced is never mistakenly torn down
-// (codex re-review P0-2).
+// still matches, so a Pod already replaced is never mistakenly torn down.
 type ReclaimTarget struct {
 	Name string
 	UID  string
@@ -707,13 +706,13 @@ func decideReclaim(s observe.Snapshot) ([]ReclaimTarget, time.Duration) {
 			continue
 		}
 		// Fail-closed: without a publish time the destructive T2 gate cannot be
-		// trusted, so nothing in this role is reclaimed (codex P0-2).
+		// trusted, so nothing in this role is reclaimed.
 		if role.published.PublishedAt.IsZero() {
 			continue
 		}
 		generation := role.published.Desired.DesiredGeneration
 		// Count the Ready, non-deleting Pods so removing a stuck one never
-		// drops the role to zero Ready (codex P0-2 availability rule).
+		// drops the role to zero Ready.
 		readyRemaining := 0
 		for _, pod := range role.workload.Pods {
 			if pod.Ready && !pod.Deleting {
@@ -734,7 +733,7 @@ func decideReclaim(s observe.Snapshot) ([]ReclaimTarget, time.Duration) {
 			grace := laterOf(pod.CreatedAt, role.published.PublishedAt)
 			if elapsed := s.Now.Sub(grace); elapsed < t2 {
 				// Not yet expired: remember when it will, so control requeues
-				// right after the deadline (codex P0-2).
+				// right after the deadline.
 				if remaining := t2 - elapsed; nextDeadline == 0 || remaining < nextDeadline {
 					nextDeadline = remaining
 				}

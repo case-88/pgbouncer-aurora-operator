@@ -6,11 +6,11 @@
 // is free. That is the point of the pool: the sweep and the force must run
 // WHILE PAUSE holds a connection, so they cannot share it or they would
 // deadlock behind the very PAUSE they exist to unblock. The pool needs at
-// least two connections; cmd/agent (Phase 6) opens them.
+// least two connections; cmd/agent opens them.
 //
 // Every command takes a context so a hung admin transport is bounded by
-// the caller's deadline instead of blocking the agent forever (codex
-// re-review High 3). The real pgx transport honors it; the fake in tests
+// the caller's deadline instead of blocking the agent forever. The real pgx
+// transport honors it; the fake in tests
 // selects on it.
 package agent
 
@@ -79,8 +79,8 @@ type Pool struct {
 	free chan Session
 }
 
-// NewPool builds a pool over the given connections (open at least two in
-// Phase 6, or PAUSE will starve the sweep).
+// NewPool builds a pool over the given connections. Open at least two, or
+// PAUSE will starve the sweep.
 func NewPool(sessions ...Session) *Pool {
 	free := make(chan Session, len(sessions))
 	for _, s := range sessions {

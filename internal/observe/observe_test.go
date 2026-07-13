@@ -389,8 +389,8 @@ func TestRDSObserveDisabledIsAbsent(t *testing.T) {
 
 // The two per-cluster floors: the steady refresh interval gates normal
 // passes, and an open blue/green window (a durable coordinate fact on
-// status) switches the ask to the shorter urgent floor — the immediate
-// path of plan 5.1, on the same ticket authority.
+// status) switches the ask to the shorter urgent floor on the same ticket
+// authority.
 func TestRDSObserveUrgentFloorWhileWindowOpen(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	api := &fakeRDSAPI{
@@ -643,7 +643,7 @@ func TestObserveReaderAdmissionSkipsUrgentWhenFreshOrFailed(t *testing.T) {
 	})
 }
 
-// P0-3: a DescribeBlueGreenDeployments failure while the core topology
+// A DescribeBlueGreenDeployments failure while the core topology
 // succeeds is NOT "no deployment". The observation stays Success (core
 // facts are real) but the blue/green view is inconclusive: Checked=false,
 // Err set, so control abstains from reading absence as a vanished switch.
@@ -692,7 +692,7 @@ func TestRDSObserveBlueGreenConclusivelyAbsent(t *testing.T) {
 	}
 }
 
-// P1-4: monitorEndpoints supplements the SQL discovery set with RDS
+// monitorEndpoints supplements the SQL discovery set with RDS
 // instance endpoints SQL did not report, so an SQL failure does not leave
 // the RDS-reported topology unprobed.
 func TestMonitorEndpointsSupplementsRDS(t *testing.T) {

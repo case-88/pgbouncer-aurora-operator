@@ -91,7 +91,7 @@ type ManagerSelfReader interface {
 
 // Observer is the one assembler of Snapshot. Every source it needs is a
 // field here — adding a Snapshot field means wiring its producer here in
-// the same batch (invariant 10 of the plan).
+// the same change.
 type Observer struct {
 	Client client.Client
 	SQL    SQLDiscoverer
@@ -111,13 +111,13 @@ type Observer struct {
 	// RDSRefreshInterval / RDSBlueGreenInterval are the status.rds cache
 	// freshness windows (same flags as the RDS worker's cadence): cache
 	// data older than its window is not trusted as a current fact — the
-	// pass abstains instead (plan §5.1). Zero means the default.
+	// pass abstains instead. Zero means the default.
 	RDSRefreshInterval   time.Duration
 	RDSBlueGreenInterval time.Duration
 }
 
 // Observe collects every fact for one pass. Reads only; failures land in
-// the snapshot as facts (invariant 9), never abort the pass.
+// the snapshot as facts, never abort the pass.
 func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Snapshot, error) {
 	s := Snapshot{Now: o.Now(), Resource: cr, DiscoveryInterval: o.DiscoveryInterval}
 	if o.UpgradeTriggers != nil {
@@ -143,11 +143,11 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	// RDS is awaited BEFORE the monitor so its instance endpoints can
 	// supplement the probe set: when SQL discovery failed, the RDS-reported
 	// writer and readers would otherwise never be directly checked, and
-	// control would publish them unconfirmed (codex P1-4). The RDS call
+	// control would publish them unconfirmed. The RDS call
 	// still overlapped the SQL dial, so the pass pays max, not sum.
 	// A pass whose live call did not run (Busy/Skipped — the ticket
 	// cadence, kept warm by the central worker) reads the durable
-	// status.rds cache instead, Fresh-gated by refreshedAt (plan §5.1);
+	// status.rds cache instead, Fresh-gated by refreshedAt;
 	// a stale cache is NOT promoted — the denial outcome stands and the
 	// consumers abstain.
 	if o.RDS != nil {
@@ -176,7 +176,7 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	}
 	o.observeReaderAdmissionRDS(ctx, cr, &s)
 	if o.Client != nil {
-		// Kubernetes read failures are facts, not aborts (invariant 9): the
+		// Kubernetes read failures are facts, not aborts: the
 		// error lands on the observation and control holds unsafe mutations.
 		if workloads, err := o.readWorkloads(ctx, cr); err != nil {
 			s.Workloads.Err = err.Error()
@@ -260,14 +260,14 @@ func activeAgentUpgrade(status v1alpha1.AgentUpgradeStatus) bool {
 }
 
 // mergeRDSCache fills the pass's RDS view from the durable status.rds
-// cache when the live call did not run this pass (plan §5.1). Only a
+// cache when the live call did not run this pass. Only a
 // cadence denial (Busy/Skipped) is answered from the cache, and only
 // while the cache is Fresh — a stale cache abstains, and a Timeout or
 // Failed live call keeps its failure fact rather than being papered over.
 func (o Observer) mergeRDSCache(cr *v1alpha1.PgBouncerAurora, live RDSObservation, now time.Time) RDSObservation {
 	if live.Outcome == RDSOutcomeSuccess {
 		// A steady refresh skips the B/G lookup between its longer cadence
-		// (Checked=false there means "not looked", codex P0-3) — a Fresh
+		// (Checked=false means "not looked") — a fresh
 		// B/G cache still answers exists/status. A B/G describe ERROR is
 		// not backfilled: the inconclusive fact stands.
 		if !live.BlueGreen.Checked && live.BlueGreen.Err == "" {
@@ -335,7 +335,7 @@ func (o Observer) cachedBlueGreen(cr *v1alpha1.PgBouncerAurora, now time.Time) (
 // everything else — denials, failures, and cache-synthesized results —
 // carries the prior cache forward unchanged. Shared by the central RDS
 // worker and the reconcile's status projection so the two writers can
-// never disagree about what the cache means (plan §5.1).
+// never disagree about what the cache means.
 func CacheFromObservation(prior v1alpha1.RDSCacheStatus, obs RDSObservation, now time.Time) v1alpha1.RDSCacheStatus {
 	if obs.Outcome != RDSOutcomeSuccess || obs.FromCache {
 		return prior
@@ -397,8 +397,8 @@ func instancesFromCache(cached map[string]v1alpha1.RDSInstanceStatus) map[string
 
 // monitorEndpoints is the set of instances to probe directly: SQL
 // discovery's endpoints, supplemented with any RDS instance endpoints SQL
-// did not report (so an SQL failure does not leave the RDS-reported
-// topology unchecked — codex P1-4).
+// did not report, so an SQL failure does not leave the RDS-reported
+// topology unchecked.
 func monitorEndpoints(s *Snapshot) (map[string]string, int32) {
 	endpoints := map[string]string{}
 	for name, endpoint := range s.Discovery.Endpoints {
@@ -425,7 +425,7 @@ func monitorEndpoints(s *Snapshot) (map[string]string, int32) {
 // when this pass has one, otherwise the durable green coordinates recorded
 // in status. The latter is what lets source 2 be probed EVERY pass (at the
 // fast tick) and survive a restart, without caching an RDS result as the
-// current topology (codex P1-2).
+// current topology.
 func greenEndpoints(cr *v1alpha1.PgBouncerAurora, s *Snapshot) (map[string]string, int32) {
 	endpoints := map[string]string{}
 	port := int32(0)
@@ -581,12 +581,12 @@ type HostCheck struct {
 	// Address is the server's own IP (host(inet_server_addr())) — the
 	// green switch coordinate. AddressVerified means a second dial went
 	// straight to that IP and answered: only then is the IP trusted as a
-	// coordinate (two-step monitor, plan 7.6).
+	// coordinate (two-step monitor.6).
 	Address         string
 	AddressVerified bool
 }
 
-// RDS observation outcomes (plan section 5.1).
+// RDS observation outcomes.
 const (
 	RDSOutcomeSuccess = "Success"
 	RDSOutcomeBusy    = "Busy"
@@ -634,7 +634,7 @@ type RDSInstance struct {
 // BlueGreenObservation is the blue/green deployment view.
 //
 // Checked separates "the deployment lookup ran conclusively" from "a
-// deployment exists" (codex P0-3): a transient DescribeBlueGreenDeployments
+// deployment exists": a transient DescribeBlueGreenDeployments
 // error leaves Checked=false with Err set, and Exists=false then means
 // "unknown", NOT "vanished". Exists=false is only a fact — the switchover
 // is truly gone — when Checked=true (both source and target sides answered).
@@ -658,7 +658,7 @@ type BlueGreenObservation struct {
 }
 
 // WorkloadObservation is the two Deployments and their Pods. Err carries a
-// Kubernetes read failure as a fact (invariant 9, codex P2-2): the pass
+// Kubernetes read failure as a fact: the pass
 // still reaches control, which holds unsafe mutations rather than aborting.
 type WorkloadObservation struct {
 	Err    string
@@ -688,7 +688,7 @@ type PodFact struct {
 	Name string
 	// UID is the Pod's unique identity. T2 reclaim deletes with a UID
 	// precondition so a Pod already replaced by a same-name Pod is never
-	// mistakenly torn down (codex re-review P0-2).
+	// mistakenly torn down.
 	UID      string
 	Ready    bool
 	Deleting bool
@@ -701,7 +701,7 @@ type PodFact struct {
 
 // PublishedObservation is the currently published desired state per role,
 // read back from the role ConfigMaps (durable, restart-safe). Err carries
-// a Kubernetes read failure as a fact (invariant 9, codex P2-2).
+// a Kubernetes read failure as a fact.
 type PublishedObservation struct {
 	Err    string
 	Writer RolePublished
@@ -714,6 +714,6 @@ type RolePublished struct {
 	Desired contract.Desired
 	// PublishedAt is when the current generation was published (from the
 	// ConfigMap annotation). Zero when the ConfigMap predates the annotation;
-	// the T2 reclaim then falls back to Pod age (codex re-review P0).
+	// the T2 reclaim then falls back to Pod age.
 	PublishedAt time.Time
 }

@@ -1,6 +1,6 @@
 // The layout lock: this repository's Go files are fixed to the list
-// below. Adding, renaming, or removing a Go file fails go test until the
-// planning document and this list are changed together, on purpose.
+// below. Adding, renaming, or removing a Go file fails go test until this
+// list is deliberately updated too.
 package layout
 
 import (

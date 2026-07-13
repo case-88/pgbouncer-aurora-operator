@@ -195,7 +195,7 @@ func step(ctx context.Context, runner *agent.Runner) {
 
 // reportStats samples under a bounded, independent deadline. It runs in the
 // same select loop as apply, so a sample delays a concurrent ConfigMap event's
-// apply by at most statsTimeout — bounded, never indefinite (codex P1).
+// apply by at most statsTimeout — bounded, never indefinite.
 func reportStats(ctx context.Context, runner *agent.Runner, statsTimeout time.Duration) {
 	statsCtx, cancel := context.WithTimeout(ctx, statsTimeout)
 	err := runner.ReportStats(statsCtx)

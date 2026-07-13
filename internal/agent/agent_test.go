@@ -264,7 +264,7 @@ func hasCall(calls []string, want string) bool {
 }
 
 // The reload path must never touch PAUSE/KILL/RESUME: that is the unit
-// form of "host list reload keeps client connections" (plan 12 Phase 0-5).
+// form of "host list reload keeps client connections".
 func TestApplyReloadNeverTouchesClientConnections(t *testing.T) {
 	fake := &fakePgBouncer{}
 	applier, calls, _ := fake.applier()
@@ -329,7 +329,7 @@ func TestApplyMidSwitchFailureResumesAndReportsError(t *testing.T) {
 
 // The hold is the switch without its release: waiting clients keep their
 // TCP connections while the green side opens. RESUME never runs here —
-// only a later resume generation releases it (plan 5.5).
+// only a later resume generation releases it.
 func TestApplyHoldStopsBeforeResume(t *testing.T) {
 	fake := &fakePgBouncer{}
 	applier, calls, sleeps := fake.applier()
@@ -406,8 +406,8 @@ func TestApplyResumeRetriesBeforeGivingUp(t *testing.T) {
 	}
 }
 
-// The pause phase sweeps ONLY the active clients (plan 7.6, Switch 실행
-// 규율): stuck work dies by KILL_CLIENT, waiting clients keep their TCP —
+// The pause phase sweeps only active clients: stuck work dies by KILL_CLIENT,
+// waiting clients keep their TCP —
 // the bare KILL never runs when the sweep can finish the drain.
 func TestApplyPausePhaseSweepsOnlyActiveClients(t *testing.T) {
 	fake := &fakePgBouncer{actives: []int64{7, 9}}
@@ -464,7 +464,7 @@ func TestApplyPausePhaseForcesBareKillAtT1(t *testing.T) {
 	}
 }
 
-// P1-7: if even the bare KILL cannot make PAUSE return (a hung admin
+// If even the bare KILL cannot make PAUSE return (a hung admin
 // transport), the pause phase gives up at the hard deadline with an error
 // instead of looping forever.
 func TestApplyPausePhaseHardDeadline(t *testing.T) {
@@ -509,7 +509,7 @@ func (s *stuckPgBouncer) ActiveClients(context.Context) ([]int64, error) { retur
 // connection, and the KILL_CLIENT sweep that unblocks it MUST run on
 // another free connection. With two lanes the switch completes; a single
 // lane would deadlock the sweep behind the very PAUSE it is meant to
-// unblock (codex re-review; the two-session / pool design).
+// unblock.
 func TestApplyPoolLetsTheSweepRunWhilePauseBlocks(t *testing.T) {
 	shared := &poolAdmin{actives: []int64{7}, release: make(chan struct{})}
 	sess := func() Session { return Session{Exec: shared.exec, Query: shared.query} }
@@ -569,7 +569,7 @@ func (a *poolAdmin) query(context.Context, string) ([]map[string]string, error) 
 	return rows, nil
 }
 
-// High re-review P0: TimeoutSeconds bounds the WHOLE attempt. A RELOAD that
+// TimeoutSeconds bounds the whole attempt. A RELOAD that
 // hangs after PAUSE already completed must still end in an error ack within
 // the deadline, not a stuck agent.
 func TestApplyWholeAttemptDeadlineBoundsReload(t *testing.T) {
@@ -609,7 +609,7 @@ func TestApplyWholeAttemptDeadlineBoundsReload(t *testing.T) {
 
 // The Runner applies each generation exactly once, skips already-applied
 // ones (marker seeding), absorbs a generation chain to the latest, and
-// releases a hold with a resume — the sidecar loop (plan 12 Phase 6-1).
+// releases a hold with a resume — the sidecar loop.
 func TestRunnerAppliesEachGenerationOnce(t *testing.T) {
 	fake := &fakePgBouncer{}
 	applier, calls, _ := fake.applier()
@@ -663,8 +663,7 @@ func TestRunnerAppliesEachGenerationOnce(t *testing.T) {
 }
 
 // A failed ack PATCH must be retried on its own, never by re-applying the
-// generation — the disruptive PAUSE/KILL/RELOAD runs exactly once (codex
-// re-review P0).
+// generation — the disruptive PAUSE/KILL/RELOAD runs exactly once.
 func TestRunnerRetriesAckWithoutReapplying(t *testing.T) {
 	fake := &fakePgBouncer{}
 	applier, calls, _ := fake.applier()
@@ -1100,8 +1099,7 @@ func TestKubeIOPostAck(t *testing.T) {
 }
 
 // AdminUsername returns the trimmed admin account name from the mounted manager
-// Secret, and "" when the key is absent so the caller keeps its flag default
-// (codex re-review P0-1).
+// Secret, and "" when the key is absent so the caller keeps its flag default.
 func TestMountedSecretsAdminUsername(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, contract.SecretKeyAdminUsername), []byte("  pgb_admin \n"), 0o600); err != nil {
@@ -1117,7 +1115,7 @@ func TestMountedSecretsAdminUsername(t *testing.T) {
 
 // A failed ack PATCH is logged once per fresh failure (log-on-change): the
 // first failure logs, its retries do not re-log (the retry bypasses deliver
-// and surfaces the error), and a later fresh failure logs again (codex P1).
+// and surfaces the error), and a later fresh failure logs again.
 func TestRunnerLogsAckFailureOnce(t *testing.T) {
 	fake := &fakePgBouncer{}
 	applier, _, _ := fake.applier()

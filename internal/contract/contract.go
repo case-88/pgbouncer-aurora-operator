@@ -77,7 +77,7 @@ const (
 	// published (RFC3339Nano), on the role ConfigMap. The operator's T2
 	// reclaim measures from this, not from Pod age, so publishing a new
 	// generation does not instantly delete the still-serving Pods that acked
-	// the previous one (codex re-review P0). apply stamps it only on a real
+	// the previous one. apply stamps it only on a real
 	// bump; observe reads it back.
 	GenerationPublishedAtAnnotation = "pgbouncer-aurora.io/generation-published-at"
 )
@@ -86,8 +86,8 @@ const (
 // accounts (the discovery/monitor keys live in observe). The sidecar logs in
 // to the admin database with admin_*, and the agent folds admin_* and stats_*
 // into the rendered userlist; the operator merges the usernames into
-// admin_users/stats_users. admin_* is required, stats_* optional (plan
-// "Secret 계약"). These live here so apply/workload and the agent can both
+// admin_users/stats_users. admin_* is required and stats_* is optional.
+// These live here so apply/workload and the agent can both
 // reference them without importing observe.
 const (
 	SecretKeyAdminUsername = "admin_username"
@@ -117,7 +117,7 @@ const (
 	RoleReader = "reader"
 )
 
-// The four apply modes (plan section 5.5).
+// The four apply modes.
 const (
 	// ApplyModeReload swaps the config file and RELOADs. Client connections
 	// are untouched: reader host list changes, blue/green name cleanup.

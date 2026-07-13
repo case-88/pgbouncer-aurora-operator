@@ -14,6 +14,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
@@ -45,9 +46,8 @@ func main() {
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "health probe endpoint address")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", true, "enable leader election")
 	// Cadences/timeouts common to every CR are operator flags, never CR
-	// fields (plan §4.2). The monitor interval/threshold flags still have
-	// no consumer (the reader missing-counter carries that meaning) and
-	// so still do not exist — no flag ships without a consumer.
+	// fields. Monitor interval/threshold flags have no consumer: the reader
+	// missing counter carries that meaning, so no unused flag is exposed.
 	flag.DurationVar(&baseInterval, "base-interval", time.Second,
 		"central scheduler tick: the fixed rate at which due CRs are enqueued and the RDS cache worker runs")
 	flag.DurationVar(&discoveryInterval, "discovery-interval", 3*time.Second,
@@ -89,6 +89,7 @@ func main() {
 
 	managerOptions := ctrl.Options{
 		Scheme:                  scheme,
+		Metrics:                 metricsserver.Options{BindAddress: metricsAddr},
 		LeaderElection:          enableLeaderElection,
 		LeaderElectionID:        "pgbouncer-aurora-operator",
 		HealthProbeBindAddress:  probeAddr,
@@ -107,10 +108,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	// One ticket authority and ONE RDSDiscovery for the whole operator:
-	// the per-second rate ceiling and the per-cluster cadence hold across
-	// the central worker and every reconcile's urgent inline call alike
-	// (plan section 5.1).
+	// One ticket authority and one RDSDiscovery serve the whole operator. The
+	// per-second ceiling and per-cluster cadence cover central and urgent calls.
 	rdsDiscovery := &observe.RDSDiscovery{
 		Tickets: &observe.RDSTickets{
 			Now:    time.Now,
@@ -154,7 +153,7 @@ func main() {
 		},
 		Scheduler: scheduler,
 	}
-	// Registration lives in runtime (plan 3.5): main wires and calls.
+	// Registration lives in runtime; main only wires dependencies and calls it.
 	if err := reconciler.SetupWithManager(manager); err != nil {
 		setupLog.Error(err, "controller")
 		os.Exit(1)
