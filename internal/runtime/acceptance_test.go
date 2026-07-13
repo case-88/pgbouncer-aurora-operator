@@ -270,6 +270,54 @@ func TestAcceptanceSteadyStatePublishesBothRoles(t *testing.T) {
 	}
 }
 
+func TestAcceptanceReaderCandidateSurvivesFirstRecoveryUntilAdmission(t *testing.T) {
+	world := steadyWorld()
+	h := newHarness(t, world)
+	h.refreshPeriodicRDS("initial-rds-cache")
+	h.reconcile("steady")
+
+	cr := &v1alpha1.PgBouncerAurora{}
+	if err := h.reconciler.Get(context.Background(), h.request.NamespacedName, cr); err != nil {
+		t.Fatalf("read cr: %v", err)
+	}
+	cr.Spec.TopologyPolicy.RecoveryThreshold = 2
+	if err := h.reconciler.Update(context.Background(), cr); err != nil {
+		t.Fatalf("set recovery threshold: %v", err)
+	}
+
+	world.discovery.Readers = []string{"db-0", "db-2", "db-3"}
+	world.discovery.Endpoints["db-3"] = "db-3.example"
+	world.monitor.Hosts["db-3"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	// The still-fresh periodic cache has no db-3 entry. Prefer must preserve
+	// discovery and direct-monitor facts rather than waiting for another RDS call.
+	h.reconcile("reader-first-recovery")
+	first := h.status()
+	if got, want := first.Topology.Readers, []string{"db-0", "db-2", "db-3"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("first recovery durable cache = %v, want %v", got, want)
+	}
+	reader, _ := h.publishedDesired("reader")
+	if got, want := reader.BackendHosts, []string{"db-0.example", "db-2.example"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("first recovery must not publish db-3 yet: %v", got)
+	}
+
+	// Discovery can transiently omit a member while its independent direct
+	// monitor keeps succeeding. The durable cache must retain the candidate
+	// through this first missing pass, including its recovery streak.
+	world.discovery.Readers = []string{"db-0", "db-2"}
+	h.reconcile("reader-transient-discovery-miss")
+	missing := h.status()
+	if got, want := missing.Topology.Readers, []string{"db-0", "db-2", "db-3"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("first discovery miss must retain the durable candidate: got %v, want %v", got, want)
+	}
+
+	world.discovery.Readers = []string{"db-0", "db-2", "db-3"}
+	h.reconcile("reader-returned-after-second-recovery")
+	reader, _ = h.publishedDesired("reader")
+	if got, want := reader.BackendHosts, []string{"db-0.example", "db-2.example", "db-3.example"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("durable second recovery must admit db-3 after discovery returns: %v", got)
+	}
+}
+
 func TestAcceptanceAgentUpgradeStartsOnlyFromSchedulerAuthorization(t *testing.T) {
 	h := newHarness(t, steadyWorld())
 	h.reconcile("create-old-agent-workloads")

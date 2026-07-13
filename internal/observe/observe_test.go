@@ -231,6 +231,23 @@ func TestObserveMonitorOnlyTriggerSkipsDiscovery(t *testing.T) {
 	}
 }
 
+func TestObserveMonitorTargetsDurableReaderCandidate(t *testing.T) {
+	monitor := &recordingMonitor{}
+	cr := cachedMonitorResource()
+	cr.Status.Topology.Readers = []string{"db-candidate"}
+	observer := Observer{
+		Hosts:               monitor,
+		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{MonitorDue: true}},
+		Now:                 func() time.Time { return time.Unix(1752300000, 0) },
+	}
+	if _, err := observer.Observe(context.Background(), cr); err != nil {
+		t.Fatalf("observe: %v", err)
+	}
+	if got, want := monitor.endpoints["db-candidate"], "db-candidate.example"; got != want {
+		t.Fatalf("durable candidate monitor endpoint = %q, want %q", got, want)
+	}
+}
+
 func TestObserveFastMonitorIncludesControlCandidate(t *testing.T) {
 	monitor := &recordingMonitor{}
 	observer := Observer{

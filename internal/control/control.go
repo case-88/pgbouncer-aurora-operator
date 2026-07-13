@@ -316,8 +316,8 @@ func statusChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus)
 		}
 		if !equalStringSlices(prior.Topology.Readers, next.Topology.Readers) {
 			events = append(events, logging.Event{
-				Summary: "observed readers changed",
-				Detail:  "The arbitrated reader membership differs from the durable member cache.",
+				Summary: "durable reader members changed",
+				Detail:  "SQL discovery or an explicit removal gate changed the direct-monitor reader member cache.",
 				Attrs: []any{
 					"from", strings.Join(prior.Topology.Readers, ","),
 					"to", strings.Join(next.Topology.Readers, ","),
@@ -461,7 +461,7 @@ func fallbackPhaseOrInactive(phase v1alpha1.FallbackPhase) v1alpha1.FallbackPhas
 
 func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers ReaderVerdict, blueGreen BlueGreenVerdict, health HealthVerdict) v1alpha1.PgBouncerAuroraStatus {
 	fallback := readerFallbackStatus(s, d.Reader, d.Writer, writer, blueGreen)
-	cachedWriter, cachedReaders := projectedTopologyCache(s, d.Evidence)
+	cachedWriter, cachedReaders := projectedTopologyCache(s, d.Evidence, readers)
 	return v1alpha1.PgBouncerAuroraStatus{
 		ObservedGeneration: s.Resource.Generation,
 		Topology: v1alpha1.TopologyStatus{
@@ -499,11 +499,12 @@ func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers
 // topology verdict. A monitor-only or untrusted pass still reports its current
 // confidence/conflicts, but it must never erase the last member set that the
 // independent monitor worker needs on its next due tick.
-func projectedTopologyCache(s observe.Snapshot, evidence EvidenceVerdict) (string, []string) {
+func projectedTopologyCache(s observe.Snapshot, evidence EvidenceVerdict, readers ReaderVerdict) (string, []string) {
+	writer := s.Resource.Status.Topology.Writer
 	if proceedable(evidence) {
-		return evidence.Writer, append([]string(nil), evidence.Readers...)
+		writer = evidence.Writer
 	}
-	return s.Resource.Status.Topology.Writer, append([]string(nil), s.Resource.Status.Topology.Readers...)
+	return writer, append([]string(nil), readers.Members...)
 }
 
 // healthForTopology keeps direct-monitor facts only for durable monitor

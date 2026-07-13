@@ -360,7 +360,10 @@ type OperatorClaimStatus struct {
 	ClaimedAt *metav1.Time `json:"claimedAt,omitempty"`
 }
 
-// TopologyStatus is the arbitrated topology view.
+// TopologyStatus combines the arbitrated writer view with durable monitor
+// membership. Readers are SQL-discovered reader names retained until an
+// explicit removal gate wins; they are not the published PgBouncer reader
+// backend list, which lives in status.desired.reader.hosts.
 type TopologyStatus struct {
 	Confidence string   `json:"confidence,omitempty"`
 	Writer     string   `json:"writer,omitempty"`

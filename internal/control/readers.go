@@ -150,7 +150,11 @@ func healthFresh(s observe.Snapshot, observedAt *metav1.Time) bool {
 // target, the advanced streak counters to persist, and the add/remove
 // progress for status.
 type ReaderVerdict struct {
-	Target  RoleTarget
+	Target RoleTarget
+	// Members is the durable direct-monitor set. It is intentionally separate
+	// from Target: a discovered reader stays probeable while health recovery or
+	// metadata policy keeps it out of PgBouncer's published backend list.
+	Members []string
 	Streaks v1alpha1.StreaksStatus
 	Phase   ReaderSetPhase
 	Added   []string
@@ -159,8 +163,9 @@ type ReaderVerdict struct {
 
 // DecideReaders evaluates the reader scenario for one pass.
 //
-// Membership baseline is the published reader payload (durable). Against
-// it, the pass judges:
+// Traffic membership baseline is the published reader payload. Separately,
+// the pass keeps durable monitor members from SQL discovery. Against the
+// published list, the pass judges:
 //   - joining: an evidence reader not yet in the list joins after its durable
 //     health verdict is Healthy and this pass still sees reader role facts;
 //   - missing: a listed reader absent from discovery leaves only after both
@@ -176,9 +181,6 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 
 func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarget, failover WriterVerdict, health HealthVerdict) ReaderVerdict {
 	verdict := ReaderVerdict{Phase: ReaderSetStable}
-	// Prior streaks are durable facts. The first missing time is just as
-	// material to the debounce as the count, so both survive a restart.
-	prior := s.Resource.Status.Topology.Streaks
 	// Membership is always based on the published payload: it is the reader
 	// host list PgBouncer actually serves and survives an operator restart.
 	current := map[string]string{} // name -> published endpoint
@@ -187,6 +189,9 @@ func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 			current[instanceNameOf(host)] = host
 		}
 	}
+	members := decideReaderMembers(s, current, failover, health)
+	verdict.Members = members.Members
+	verdict.Streaks = members.Streaks
 	deleting := rdsDeletingCurrentReaders(s, current)
 
 	// Gate: only Confirmed/Probable evidence may move desired state.
@@ -201,26 +206,19 @@ func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	if !proceedable(evidence) {
 		immediate := immediateReaderRemoval(s, current, deleting, failover, health)
 		if len(immediate) == 0 {
-			verdict.Streaks = prior
 			return verdict
 		}
 		next, removed := withoutRemovedReaders(current, immediate)
 		target := readerTargetFromHosts(s, sortedHosts(next), writer)
 		if !target.Publish {
-			verdict.Streaks = prior
 			return verdict
 		}
 		verdict.Target = target
-		verdict.Streaks = streaksWithoutReaders(prior, immediate)
 		verdict.Phase = ReaderSetRemoved
 		verdict.Removed = removed
 		return verdict
 	}
 
-	evidenceSet := map[string]bool{}
-	for _, name := range evidence.Readers {
-		evidenceSet[name] = true
-	}
 	// Bootstrap: nothing published yet, so there is no membership to
 	// debounce against. The evidence list goes out as-is — thresholds
 	// exist to slow membership CHANGES down, not to delay the first
@@ -242,15 +240,7 @@ func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 		return verdict
 	}
 
-	removeCount, removeAfter := readerRemovalPolicy(s.Resource.Spec.TopologyPolicy)
-
-	// The missing counter is rebuilt from scratch every pass: a name only
-	// carries a count while discovery CURRENTLY omits it, so a reappearance
-	// resets it by simply not being counted again. Direct health failures use
-	// their own counters and never advance this one.
 	joining := map[string]bool{}
-	missing := map[string]int32{}
-	missingSince := map[string]metav1.Time{}
 
 	// Joining side. A candidate must clear two bars: (1) evidence lists
 	// it as a reader, and (2) the durable health verdict is Healthy while the
@@ -271,29 +261,6 @@ func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 		joining[name] = true
 	}
 
-	// Missing side is discovery-only. Direct monitor failure is a separate
-	// health state machine: after its own threshold reaches Unhealthy the
-	// reader leaves immediately, so one outage never advances two counters.
-	for name := range current {
-		// A fresh/cache RDS deleting fact is definitive enough to bypass the
-		// normal count+duration gate, including during a failover window.
-		if deleting[name] {
-			continue
-		}
-		// The promoted new writer STAYS in the list while the failover
-		// window runs: it is gone from the evidence readers by
-		// definition (it is the writer now), but reads must keep flowing
-		// to it until the old writer's return swaps it out — or until the
-		// window expires and this counter resumes.
-		if failover.WindowOpen && name == failover.NewWriter {
-			continue
-		}
-		if !evidenceSet[name] {
-			missing[name] = prior.ReaderMissing[name] + 1
-			missingSince[name] = firstMissingAt(prior, name, s.Now)
-		}
-	}
-
 	// Build the next membership. Removal first, then joins, so a pass
 	// that both removes the last old reader and admits a new one lands
 	// as a single publish of the final list — never an intermediate
@@ -302,12 +269,8 @@ func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	next := map[string]string{}
 	for name, host := range current {
 		protectedByFailover := failover.WindowOpen && name == failover.NewWriter
-		if deleting[name] || (!protectedByFailover && (health.Unhealthy(s, name) || (missing[name] >= removeCount && missingLongEnough(missingSince[name], s.Now, removeAfter)))) {
+		if deleting[name] || members.Removed[name] || (!protectedByFailover && health.Unhealthy(s, name)) {
 			removed = append(removed, name)
-			// The debounce facts' job is done; dropping them keeps a removed
-			// name from being pre-counted if it ever comes back.
-			delete(missing, name)
-			delete(missingSince, name)
 			continue
 		}
 		// Kept members keep their PUBLISHED endpoint string verbatim:
@@ -331,13 +294,6 @@ func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	sort.Strings(removed)
 
 	verdict.Target = readerTargetFromHosts(s, hosts, writer)
-	// The advanced counter rides back on the verdict; Decide projects it
-	// into status where the next pass (or the next process) reads it as
-	// prior.
-	verdict.Streaks = v1alpha1.StreaksStatus{
-		ReaderMissing:      emptyAsNil(missing),
-		ReaderMissingSince: emptyTimeAsNil(missingSince),
-	}
 	verdict.Added = added
 	verdict.Removed = removed
 	// The phase is display only: recomputed here every pass,
@@ -347,10 +303,139 @@ func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 		verdict.Phase = ReaderSetRemoved
 	case len(added) > 0:
 		verdict.Phase = ReaderSetActive
-	case len(missing) > 0:
+	case len(verdict.Streaks.ReaderMissing) > 0:
 		verdict.Phase = ReaderSetVerifying
 	}
 	return verdict
+}
+
+// readerMemberVerdict is the durable reader monitor-cache outcome. It does
+// not choose PgBouncer backends: the published list remains the reader
+// scenario's separate traffic decision.
+type readerMemberVerdict struct {
+	Members []string
+	// Removed preserves an explicit durable-cache removal for the separate
+	// traffic decision below. The cache must drop the stale member and the
+	// published backend in the same pass when that member was serving.
+	Removed map[string]bool
+	Streaks v1alpha1.StreaksStatus
+}
+
+// decideReaderMembers keeps every SQL-discovered reader probeable until one
+// of the explicit removal gates wins. A monitor-only pass, an RDS cache that
+// does not list the candidate, or a below-threshold first health observation
+// must never erase that member before the next direct probe can decide it.
+func decideReaderMembers(s observe.Snapshot, current map[string]string, failover WriterVerdict, health HealthVerdict) readerMemberVerdict {
+	prior := s.Resource.Status.Topology.Streaks
+	discoveryCurrent := s.Discovery.Ran && s.Discovery.Err == ""
+	members := map[string]bool{}
+	for _, name := range s.Resource.Status.Topology.Readers {
+		if name != "" {
+			members[name] = true
+		}
+	}
+	if discoveryCurrent {
+		// A published reader may predate this status field. Fold it in only
+		// while a successful SQL discovery is available: an agent-only or
+		// monitor-only pass must not manufacture durable members from the
+		// wire payload and create unrelated status churn.
+		writer := currentTopologyWriter(s)
+		for name := range current {
+			if name != "" && name != writer {
+				members[name] = true
+			}
+		}
+	}
+
+	discovered := map[string]bool{}
+	if discoveryCurrent {
+		for _, name := range s.Discovery.Readers {
+			if name == "" || name == s.Discovery.Writer || greenClonePattern.MatchString(name) {
+				continue
+			}
+			discovered[name] = true
+			members[name] = true
+		}
+	}
+
+	removeCount, removeAfter := readerRemovalPolicy(s.Resource.Spec.TopologyPolicy)
+	removed := map[string]bool{}
+	missing := map[string]int32{}
+	missingSince := map[string]metav1.Time{}
+	for name := range members {
+		// A fresh RDS deleting fact outranks every ordinary retention rule,
+		// including an unpublished candidate and a failover window.
+		if rdsInstanceDeleting(s, name) {
+			delete(members, name)
+			removed[name] = true
+			continue
+		}
+		protectedByFailover := failover.WindowOpen && name == failover.NewWriter
+		if !protectedByFailover && health.Unhealthy(s, name) {
+			delete(members, name)
+			removed[name] = true
+			continue
+		}
+		if !discoveryCurrent || protectedByFailover {
+			if count := prior.ReaderMissing[name]; count > 0 {
+				missing[name] = count
+			}
+			if since, ok := prior.ReaderMissingSince[name]; ok {
+				missingSince[name] = since
+			}
+			continue
+		}
+		if discovered[name] {
+			continue
+		}
+		count := prior.ReaderMissing[name] + 1
+		since := firstMissingAt(prior, name, s.Now)
+		if count >= removeCount && missingLongEnough(since, s.Now, removeAfter) {
+			delete(members, name)
+			removed[name] = true
+			continue
+		}
+		missing[name] = count
+		missingSince[name] = since
+	}
+
+	return readerMemberVerdict{
+		Members: sortedMemberNames(members),
+		Removed: emptyBoolAsNil(removed),
+		Streaks: v1alpha1.StreaksStatus{
+			ReaderMissing:      emptyAsNil(missing),
+			ReaderMissingSince: emptyTimeAsNil(missingSince),
+		},
+	}
+}
+
+func currentTopologyWriter(s observe.Snapshot) string {
+	if s.Discovery.Ran && s.Discovery.Err == "" && s.Discovery.Writer != "" {
+		return s.Discovery.Writer
+	}
+	if s.Resource != nil && s.Resource.Status.Topology.Writer != "" {
+		return s.Resource.Status.Topology.Writer
+	}
+	if s.RDS.Outcome == observe.RDSOutcomeSuccess {
+		return s.RDS.Writer
+	}
+	return ""
+}
+
+func sortedMemberNames(members map[string]bool) []string {
+	names := make([]string, 0, len(members))
+	for name := range members {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func emptyBoolAsNil(values map[string]bool) map[string]bool {
+	if len(values) == 0 {
+		return nil
+	}
+	return values
 }
 
 // readerRemovalPolicy returns the two normal-removal gates. Zero values are
@@ -500,27 +585,6 @@ func withoutRemovedReaders(current map[string]string, removedByName map[string]b
 	}
 	sort.Strings(removed)
 	return next, removed
-}
-
-// streaksWithoutReaders removes only the members definitely leaving while
-// preserving every other normal debounce fact during an untrusted pass.
-func streaksWithoutReaders(prior v1alpha1.StreaksStatus, deleting map[string]bool) v1alpha1.StreaksStatus {
-	missing := map[string]int32{}
-	for name, count := range prior.ReaderMissing {
-		if !deleting[name] {
-			missing[name] = count
-		}
-	}
-	missingSince := map[string]metav1.Time{}
-	for name, since := range prior.ReaderMissingSince {
-		if !deleting[name] {
-			missingSince[name] = since
-		}
-	}
-	return v1alpha1.StreaksStatus{
-		ReaderMissing:      emptyAsNil(missing),
-		ReaderMissingSince: emptyTimeAsNil(missingSince),
-	}
 }
 
 func firstMissingAt(prior v1alpha1.StreaksStatus, name string, now time.Time) metav1.Time {

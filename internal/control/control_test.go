@@ -766,6 +766,141 @@ func TestMonitorOnlyPassPreservesTopologyCache(t *testing.T) {
 	}
 }
 
+func TestReaderDurableCacheRetainsDiscoveredCandidateUntilHealthAdmission(t *testing.T) {
+	s := readerSnapshot(func(s *observe.Snapshot) {
+		s.Resource.Spec.TopologyPolicy = v1alpha1.TopologyPolicySpec{RecoveryThreshold: 2}
+		s.Resource.Status.Topology.Readers = []string{"db-0", "db-2"}
+		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
+		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+		// The periodic RDS cache is still the old view and does not list db-3.
+		s.RDS = observe.RDSObservation{
+			Outcome:   observe.RDSOutcomeSuccess,
+			FromCache: true,
+			Writer:    "db-1",
+			Instances: map[string]observe.RDSInstance{
+				"db-0": {Status: "available"},
+				"db-2": {Status: "available"},
+			},
+		}
+	})
+
+	first := Decide(s)
+	if got, want := first.Status.Topology.Readers, []string{"db-0", "db-2", "db-3"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("first discovery must retain the new monitor member: got %v, want %v", got, want)
+	}
+	if got := first.Status.Topology.Health["db-3"]; got.RecoveryStreak != 1 || got.Phase != v1alpha1.HealthUnknown {
+		t.Fatalf("first direct monitor fact must persist with the candidate: %+v", got)
+	}
+	if hosts := first.Reader.Desired.BackendHosts; reflect.DeepEqual(hosts, []string{"db-0.abc.example", "db-2.abc.example", "db-3.abc.example"}) {
+		t.Fatalf("the first recovery observation must not publish db-3 yet: %v", hosts)
+	}
+
+	s.Resource.Status = first.Status
+	s.Now = s.Now.Add(time.Second)
+	second := Decide(s)
+	if got, want := second.Reader.Desired.BackendHosts, []string{"db-0.abc.example", "db-2.abc.example", "db-3.abc.example"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("second direct monitor fact must admit db-3: got %v, want %v", got, want)
+	}
+}
+
+func TestReaderDurableCacheDoesNotAdvanceMissingOnRDSOnlyPass(t *testing.T) {
+	s := readerSnapshot(func(s *observe.Snapshot) {
+		firstMissing := metav1.NewTime(s.Now.Add(-time.Second))
+		s.Resource.Status.Topology.Readers = []string{"db-0", "db-2", "db-3"}
+		s.Resource.Status.Topology.Streaks = v1alpha1.StreaksStatus{
+			ReaderMissing:      map[string]int32{"db-3": 1},
+			ReaderMissingSince: map[string]metav1.Time{"db-3": firstMissing},
+		}
+		// The periodic RDS cache predates db-3 and no SQL discovery completed
+		// on this pass. Metadata omission is not a SQL removal observation.
+		s.Discovery = observe.DiscoveryObservation{}
+		s.RDS = observe.RDSObservation{
+			Outcome:   observe.RDSOutcomeSuccess,
+			FromCache: true,
+			Writer:    "db-1",
+			Instances: map[string]observe.RDSInstance{
+				"db-0": {Status: "available"},
+				"db-2": {Status: "available"},
+			},
+		}
+	})
+
+	decision := Decide(s)
+	if got, want := decision.Status.Topology.Readers, []string{"db-0", "db-2", "db-3"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("RDS-only pass must retain the durable member: got %v, want %v", got, want)
+	}
+	if got := decision.Status.Topology.Streaks.ReaderMissing["db-3"]; got != 1 {
+		t.Fatalf("RDS-only pass advanced missing count to %d, want 1", got)
+	}
+}
+
+func TestReaderDurableCacheRemovesUnpublishedCandidateOnFreshDeleting(t *testing.T) {
+	s := readerSnapshot(func(s *observe.Snapshot) {
+		s.Resource.Status.Topology.Readers = []string{"db-0", "db-2", "db-3"}
+		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
+		s.RDS = observe.RDSObservation{
+			Outcome:   observe.RDSOutcomeSuccess,
+			FromCache: true,
+			Writer:    "db-1",
+			Instances: map[string]observe.RDSInstance{
+				"db-3": {Status: "deleting"},
+			},
+		}
+	})
+
+	decision := Decide(s)
+	if got, want := decision.Status.Topology.Readers, []string{"db-0", "db-2"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("fresh deleting metadata must remove an unpublished durable member: got %v, want %v", got, want)
+	}
+	if hosts := decision.Reader.Desired.BackendHosts; !reflect.DeepEqual(hosts, []string{"db-0.abc.example", "db-2.abc.example"}) {
+		t.Fatalf("removing an unpublished member must not rewrite the reader payload: %v", hosts)
+	}
+}
+
+func TestReaderDurableCacheRemovesUnpublishedCandidateWhenUnhealthy(t *testing.T) {
+	s := readerSnapshot(func(s *observe.Snapshot) {
+		s.Resource.Spec.TopologyPolicy.FailureThreshold = 1
+		s.Resource.Status.Topology.Readers = []string{"db-0", "db-2", "db-3"}
+		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
+		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: false, Err: "timeout"}
+	})
+
+	decision := Decide(s)
+	if got, want := decision.Status.Topology.Readers, []string{"db-0", "db-2"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("thresholded unhealthy monitor fact must remove an unpublished durable member: got %v, want %v", got, want)
+	}
+}
+
+func TestReaderDurableCacheMissingGateRemovesUnpublishedCandidate(t *testing.T) {
+	s := readerSnapshot(func(s *observe.Snapshot) {
+		s.Resource.Spec.TopologyPolicy = v1alpha1.TopologyPolicySpec{
+			RemoveAfterMissingCount:   3,
+			RemoveAfterMissingSeconds: 30,
+		}
+		s.Resource.Status.Topology.Readers = []string{"db-0", "db-2", "db-3"}
+		s.Discovery.Readers = []string{"db-0", "db-2"}
+	})
+
+	start := s.Now
+	first := Decide(s)
+	if got, want := first.Status.Topology.Readers, []string{"db-0", "db-2", "db-3"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("first discovery miss must retain the durable member: got %v, want %v", got, want)
+	}
+	if got := first.Status.Topology.Streaks.ReaderMissing["db-3"]; got != 1 {
+		t.Fatalf("first missing count = %d, want 1", got)
+	}
+
+	s.Resource.Status = first.Status
+	s.Now = start.Add(time.Second)
+	second := Decide(s)
+	s.Resource.Status = second.Status
+	s.Now = start.Add(30 * time.Second)
+	third := Decide(s)
+	if got, want := third.Status.Topology.Readers, []string{"db-0", "db-2"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("count and duration gate must remove the unpublished member: got %v, want %v", got, want)
+	}
+}
+
 func TestOpenTransitionRequestsGenericFastMonitor(t *testing.T) {
 	s := writerSnapshot(nil)
 	s.Published.Reader.Desired.BackendHosts = []string{"db-1.abc.example", "db-2.abc.example"}
@@ -2718,7 +2853,7 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 	for _, event := range events {
 		summaries[event.Summary]++
 	}
-	if summaries["observed writer changed"] != 1 || summaries["observed readers changed"] != 1 {
+	if summaries["observed writer changed"] != 1 || summaries["durable reader members changed"] != 1 {
 		t.Fatalf("topology movement events = %v", summaries)
 	}
 }
