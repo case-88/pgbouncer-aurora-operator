@@ -206,12 +206,10 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	sort.Strings(removed)
 
 	verdict.Target = readerTargetFromHosts(s, hosts, writer)
-	// The advanced counters ride back on the verdict; Decide projects
-	// them into status where the next pass (or the next process) reads
-	// them as prior. WriterChange passes through untouched — it belongs
-	// to the failover scenario.
+	// The advanced counter rides back on the verdict; Decide projects it
+	// into status where the next pass (or the next process) reads it as
+	// prior.
 	verdict.Streaks = v1alpha1.StreaksStatus{
-		WriterChange:  prior.WriterChange,
 		ReaderMissing: emptyAsNil(missing),
 	}
 	verdict.Added = added

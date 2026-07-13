@@ -332,27 +332,26 @@ func TestWriterCorroboratedChangeSwitchesFirstPass(t *testing.T) {
 	}
 }
 
-func TestWriterSteadyResetsTheStreak(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
-		s.Resource.Status.Topology.Streaks.WriterChange = 1
-	})
+func TestWriterSteadyRepublishesReload(t *testing.T) {
+	s := writerSnapshot(nil)
 	verdict := decideWriterOn(s)
-	if verdict.ChangeStreak != 0 {
-		t.Fatalf("agreeing evidence must reset the streak: %+v", verdict)
-	}
 	if !verdict.Target.Publish || verdict.Target.Desired.ApplyMode != contract.ApplyModeReload {
 		t.Fatalf("steady writer republishes a plain reload (deduped by apply): %+v", verdict.Target)
 	}
 }
 
-func TestWriterConflictHoldsMidChange(t *testing.T) {
+// Conflicting evidence never moves the writer: sources disagree, so the
+// pass publishes nothing and the last known good stays on the wire.
+func TestWriterConflictNeverSwitches(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
-		s.Resource.Status.Topology.Streaks.WriterChange = 1
 		s.RDS.Writer = "db-2" // sql still says db-1: conflict
 	})
 	verdict := decideWriterOn(s)
-	if verdict.Target.Publish || verdict.Phase != "Held" || verdict.ChangeStreak != 1 {
-		t.Fatalf("conflict mid-change must hold and freeze the streak: %+v", verdict)
+	if verdict.Target.Publish {
+		t.Fatalf("conflicting evidence must not publish: %+v", verdict)
+	}
+	if verdict.Phase == "Switching" {
+		t.Fatalf("conflicting evidence must never switch: %+v", verdict)
 	}
 }
 
@@ -449,13 +448,12 @@ func TestBlueGreenHoldsCommittedThroughSkippedPasses(t *testing.T) {
 
 func TestWriterHeldWhileBlueGreenOwns(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
-		s.Resource.Status.Topology.Streaks.WriterChange = 1
 		s.Discovery.Writer = "db-2" // switchover shake, not a failover
 		s.RDS.Writer = "db-2"
 	})
 	verdict := DecideWriter(s, DecideEvidence(s), BlueGreenVerdict{OwnsWriter: true})
-	if verdict.Target.Publish || verdict.Phase != "Held" || verdict.ChangeStreak != 1 {
-		t.Fatalf("an open window must hold the writer and freeze the streak: %+v", verdict)
+	if verdict.Target.Publish || verdict.Phase != "Held" {
+		t.Fatalf("a confirmed blue/green window must hold the writer: %+v", verdict)
 	}
 }
 
@@ -1051,7 +1049,6 @@ func TestBlueGreenSuspicionYieldsToConfirmedFailover(t *testing.T) {
 			"db-1": {Reachable: true, ReadOnly: true}, // old writer write-locked (source 1)
 			"db-3": {Reachable: true},                 // new writer
 		}
-		s.Resource.Status.Topology.Streaks.WriterChange = 1 // one prior change pass
 	})
 	bg := DecideBlueGreen(s, DecideEvidence(s))
 	if !bg.Suspected {
@@ -1196,7 +1193,6 @@ func TestWriterRDSAloneDoesNotSwitchWithoutMonitor(t *testing.T) {
 			} else {
 				s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{}}
 			}
-			s.Resource.Status.Topology.Streaks.WriterChange = 1 // one prior change pass
 		})
 	}
 	held := DecideWriter(build(false), DecideEvidence(build(false)), BlueGreenVerdict{})

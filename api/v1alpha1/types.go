@@ -179,10 +179,10 @@ type TopologyStatus struct {
 // StreaksStatus holds the threshold counters. They persist here so a
 // restart does not reset debounce progress — the one explicit exception
 // to "phase is never a decision input" (a counter is a durable fact).
-// (Reader ADD has no counter: a monitor-confirmed reader joins
-// immediately, plan §4.2/§7.3.)
+// (Reader ADD and writer change have no counters: a monitor-confirmed
+// reader joins immediately and a corroborated writer change switches on
+// its first pass, plan §4.2/§7.3.)
 type StreaksStatus struct {
-	WriterChange int32 `json:"writerChange,omitempty"`
 	// ReaderMissing counts consecutive passes a current reader was gone
 	// or unreachable.
 	ReaderMissing map[string]int32 `json:"readerMissing,omitempty"`
@@ -227,13 +227,13 @@ type TransitionStatus struct {
 // decision input.
 
 // FailoverPhase is the failover scenario's display vocabulary (plan 7.2).
-// +kubebuilder:validation:Enum=Stable;Detected;Verifying;Switching;Waiting;Settling;Settled;Held;Publishing
+// (No Detected/Verifying: a corroborated change switches on its first
+// pass — there is no counting stage, plan §4.2.)
+// +kubebuilder:validation:Enum=Stable;Switching;Waiting;Settling;Settled;Held;Publishing
 type FailoverPhase string
 
 const (
 	FailoverStable     FailoverPhase = "Stable"
-	FailoverDetected   FailoverPhase = "Detected"
-	FailoverVerifying  FailoverPhase = "Verifying"
 	FailoverSwitching  FailoverPhase = "Switching"
 	FailoverWaiting    FailoverPhase = "Waiting"
 	FailoverSettling   FailoverPhase = "Settling"

@@ -32,8 +32,6 @@ type (
 
 const (
 	FailoverStable     = v1alpha1.FailoverStable
-	FailoverDetected   = v1alpha1.FailoverDetected
-	FailoverVerifying  = v1alpha1.FailoverVerifying
 	FailoverSwitching  = v1alpha1.FailoverSwitching
 	FailoverWaiting    = v1alpha1.FailoverWaiting
 	FailoverSettling   = v1alpha1.FailoverSettling
@@ -229,8 +227,6 @@ func mergeMaps(common, override map[string]string) map[string]string {
 // projectStatus composes the status projection from the snapshot and the
 // scenario verdicts. Copy-only downstream: apply stamps the generations.
 func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers ReaderVerdict, blueGreen BlueGreenVerdict) v1alpha1.PgBouncerAuroraStatus {
-	streaks := readers.Streaks
-	streaks.WriterChange = writer.ChangeStreak
 	return v1alpha1.PgBouncerAuroraStatus{
 		ObservedGeneration: s.Resource.Generation,
 		Topology: v1alpha1.TopologyStatus{
@@ -238,7 +234,7 @@ func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers
 			Writer:     d.Evidence.Writer,
 			Readers:    append([]string(nil), d.Evidence.Readers...),
 			Conflicts:  append([]string(nil), d.Evidence.Conflicts...),
-			Streaks:    streaks,
+			Streaks:    readers.Streaks,
 		},
 		Failover:  failoverStatus(writer),
 		BlueGreen: blueGreenStatus(s, blueGreen),

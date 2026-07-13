@@ -6,6 +6,8 @@
 package runtime
 
 import (
+	"context"
+
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -13,6 +15,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 )
@@ -25,15 +28,33 @@ func (r *Reconciler) SetupWithManager(manager ctrl.Manager) error {
 		workers = 4
 	}
 	return ctrl.NewControllerManagedBy(manager).
-		// --watch-names filters the CR watch only; owned resources map back
-		// to their owner, so a CR outside the set never gets workloads from
-		// this operator in the first place.
+		// --watch-names: the For predicate trims CR events early, but the
+		// real boundary is scopedReconciler below — Owns events (an
+		// excluded CR's pre-existing workloads replayed on cache sync) and
+		// RequeueAfter re-enqueues bypass watch predicates entirely, so
+		// only a request-name gate holds the line (batch-A review).
 		For(&v1alpha1.PgBouncerAurora{}, builder.WithPredicates(watchNamesPredicate(r.WatchNames))).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
 		Owns(&corev1.ConfigMap{}).
 		WithOptions(controller.Options{MaxConcurrentReconciles: workers}).
-		Complete(r)
+		Complete(scopedReconciler(r.WatchNames, r))
+}
+
+// scopedReconciler drops any request whose CR name is outside
+// --watch-names. The judgment-free boundary check lives here in
+// registration, keeping Reconcile itself branch-free (invariant 10).
+func scopedReconciler(names []string, inner reconcile.Reconciler) reconcile.Reconciler {
+	if len(names) == 0 {
+		return inner
+	}
+	allowed := allowedNames(names)
+	return reconcile.Func(func(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+		if !allowed[req.Name] {
+			return ctrl.Result{}, nil
+		}
+		return inner.Reconcile(ctx, req)
+	})
 }
 
 // watchNamesPredicate admits every CR when names is empty, else only the
@@ -42,11 +63,16 @@ func watchNamesPredicate(names []string) predicate.Predicate {
 	if len(names) == 0 {
 		return predicate.NewPredicateFuncs(func(client.Object) bool { return true })
 	}
+	allowed := allowedNames(names)
+	return predicate.NewPredicateFuncs(func(obj client.Object) bool {
+		return allowed[obj.GetName()]
+	})
+}
+
+func allowedNames(names []string) map[string]bool {
 	allowed := make(map[string]bool, len(names))
 	for _, name := range names {
 		allowed[name] = true
 	}
-	return predicate.NewPredicateFuncs(func(obj client.Object) bool {
-		return allowed[obj.GetName()]
-	})
+	return allowed
 }

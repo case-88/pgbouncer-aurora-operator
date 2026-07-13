@@ -444,9 +444,6 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 	if writer.DesiredGeneration != 2 || writer.ApplyMode != contract.ApplyModeHold {
 		t.Fatalf("a skipped pass must hold untouched: %+v", writer)
 	}
-	if h.status().Topology.Streaks.WriterChange != 0 {
-		t.Fatalf("switchover shake must not spend the failover streak: %+v", h.status().Topology.Streaks)
-	}
 
 	// Operator restart a few seconds in: the hold survives on the durable
 	// record alone (still inside the 30s give-up).
@@ -646,9 +643,6 @@ func TestAcceptanceBlueGreenWindowBeatsConcurrentFailover(t *testing.T) {
 	writer, _ = h.publishedDesired("writer")
 	if writer.BackendHosts[0] != "db-1-green.example" || writer.DesiredGeneration != gen {
 		t.Fatalf("a mid-switchover discovery flip must not repoint the writer: %+v", writer)
-	}
-	if h.status().Topology.Streaks.WriterChange != 0 {
-		t.Fatalf("switchover shake must never spend the failover streak: %+v", h.status().Topology.Streaks)
 	}
 	if h.status().Failover.Phase == "Switching" {
 		t.Fatalf("failover must stay held under an open window: %+v", h.status().Failover)

@@ -1,7 +1,8 @@
 // The failover scenario, readable top to bottom: writer-change signal,
-// the change streak, the switch, and the window that owns the aftermath —
-// Stable -> Detected -> Verifying -> Switching -> Waiting -> Settling ->
-// Settled -> Stable (plan 7.2).
+// the corroboration gate, the switch, and the window that owns the
+// aftermath — Stable -> Switching -> Waiting -> Settling -> Settled ->
+// Stable (plan 7.2). A corroborated change switches on its first pass
+// (threshold constant 1, plan §4.2) — there is no counting stage.
 //
 // The window (fixed 30 seconds, expires naturally) commands the reader
 // list for its two members: the promoted new writer STAYS in the reader
@@ -21,13 +22,11 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
-// defaultWriterChangeThreshold is how many consecutive passes must agree
-// on a NEW writer before the switch fires. An internal constant — not a
-// spec field or flag (plan §4.2): one corroborated pass moves the writer.
-// The debounce that used to need a second pass lives in the evidence
-// machine's corroboration gate (writerCorroborated) instead, and a real
-// failover must not wait an extra discovery interval.
-const defaultWriterChangeThreshold = 1
+// The writer-change threshold is the constant 1 (plan §4.2) — one
+// corroborated pass moves the writer, so there is no counting stage and
+// no persisted change streak. The debounce lives in the evidence
+// machine's corroboration gate (writerCorroborated): a real failover
+// must not wait an extra discovery interval.
 
 // failoverWindow is fixed and never extended: the old writer returns
 // within it (live-measured 10-20s) or the window closes on its own.
@@ -36,6 +35,8 @@ const failoverWindow = 30 * time.Second
 // Fast ticks, live-verified in the old model. Pace is a control output
 // (invariant 10): verdicts request a tick and Decide takes the fastest.
 const (
+	// tickCounting paces a watch-closely-but-don't-act state (used by the
+	// blue/green Prepared phase).
 	tickCounting = time.Second
 	tickWindow   = 100 * time.Millisecond
 )
@@ -46,9 +47,7 @@ type WriterVerdict struct {
 	// Reader is the window's one combined edit (old writer in, new writer
 	// out) — published while settling; the reader machine yields to it.
 	Reader RoleTarget
-	// ChangeStreak is the advanced consecutive-change counter to persist.
-	ChangeStreak int32
-	Phase        FailoverPhase
+	Phase  FailoverPhase
 	// Window record to persist: both are durable facts (a coordinate and
 	// a clock), empty when no window is open.
 	OldWriter  string
@@ -67,16 +66,15 @@ type WriterVerdict struct {
 // Against it:
 //   - same writer: plain reload payload (settings drift republishes via
 //     apply's own dedup; an identical payload never republishes);
-//   - different writer: the change must hold for the threshold of
-//     consecutive passes (the streak persists in status), then the
-//     switch publishes ONE pause-kill-reload-resume payload — the writer
-//     must never keep working against the old backend, so remaining work
-//     is killed unconditionally after the drain (plan 6.1);
-//   - conflict/unknown evidence: nothing moves and the streak freezes —
-//     an unreadable pass is not a writer change.
+//   - different writer: a corroborated change (SQL or a direct writable
+//     check — RDS alone never suffices) switches THIS pass, publishing
+//     ONE pause-kill-reload-resume payload — the writer must never keep
+//     working against the old backend, so remaining work is killed
+//     unconditionally after the drain (plan 6.1);
+//   - conflict/unknown evidence: nothing moves — an unreadable pass is
+//     not a writer change.
 func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGreenVerdict) WriterVerdict {
-	prior := s.Resource.Status.Topology.Streaks.WriterChange
-	verdict := WriterVerdict{Phase: FailoverStable, ChangeStreak: prior}
+	verdict := WriterVerdict{Phase: FailoverStable}
 
 	// Re-derive the window from its durable record. An expired window is
 	// simply not carried forward — the record clears through projection.
@@ -92,18 +90,18 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 
 	// A CONFIRMED blue/green window owns the writer (plan 7.7): discovery
 	// writer movement during a switchover is switchover shake, not a
-	// failover. The streak freezes. A merely SUSPECTED window (source 1
-	// only) does NOT hold — it suppresses a low-confidence failover simply
-	// by the streak not reaching threshold, but a confirmed failover (a
-	// real blue-internal writer change past threshold) still fires (P1-3).
+	// failover. A merely SUSPECTED window (source 1 only) does NOT hold —
+	// a corroborated blue-internal writer change (a real failover inside
+	// blue) still fires; the corroboration gate below is what keeps a
+	// low-confidence shake from switching (P1-3).
 	if blueGreen.OwnsWriter && !blueGreen.Suspected {
 		verdict.Phase = FailoverHeld
 		return verdict
 	}
 
 	if !proceedable(evidence) {
-		if prior > 0 || verdict.WindowOpen {
-			// Mid-change and suddenly unreadable: hold everything as-is.
+		if verdict.WindowOpen {
+			// Mid-window and suddenly unreadable: hold everything as-is.
 			verdict.Phase = FailoverHeld
 		}
 		return verdict
@@ -122,16 +120,14 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 		verdict.Target = reloadWriterTarget(s, newHost)
 		verdict.Phase = FailoverPublishing
 		verdict.NewWriter = newName
-		verdict.ChangeStreak = 0
 		return verdict
 	}
 
 	currentHost := publishedWriterHost(s)
 	currentName := instanceNameOf(currentHost)
 
-	// Same writer: steady state. The streak resets by assignment.
+	// Same writer: steady state.
 	if currentName == newName {
-		verdict.ChangeStreak = 0
 		// Keep a one-shot switch on the wire until every serving writer
 		// Pod has acked it (coalescing-safe, codex P0-2): a ConfigMap
 		// watch can skip intermediate generations, so normalizing to a
@@ -160,40 +156,20 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	// confirmation (e.g. SQL discovery failed) holds the last-known-good
 	// rather than switching the backend to an unverified host.
 	if !writerCorroborated(s, newName) {
-		if prior > 0 || verdict.WindowOpen {
+		if verdict.WindowOpen {
 			verdict.Phase = FailoverHeld
 		}
 		return verdict
 	}
 
-	// Writer change: count consecutive agreeing passes before moving —
-	// the streak lives in status so a restart mid-count keeps counting.
+	// The switch, on this very pass (threshold constant 1): one payload,
+	// pause-kill-reload-resume, unconditional kill after the drain. The
+	// window opens here — its record (old writer + clock) persists in
+	// status so a restart mid-window keeps commanding the same aftermath.
 	verdict.OldWriter = currentName
 	verdict.NewWriter = newName
-	verdict.ChangeStreak = prior + 1
-	verdict.Tick = tickCounting
-	if verdict.ChangeStreak < defaultWriterChangeThreshold {
-		// Not yet: publish nothing, keep the last known good on the
-		// wire. Detected on the first pass, Verifying while counting.
-		// The counting verdict does NOT carry a window — only the switch
-		// opens one.
-		verdict.SwitchedAt = time.Time{}
-		verdict.WindowOpen = false
-		if verdict.ChangeStreak == 1 {
-			verdict.Phase = FailoverDetected
-		} else {
-			verdict.Phase = FailoverVerifying
-		}
-		return verdict
-	}
-
-	// The switch: one payload, pause-kill-reload-resume, unconditional
-	// kill after the drain. The window opens here — its record (old
-	// writer + clock) persists in status so a restart mid-window keeps
-	// commanding the same aftermath.
 	verdict.Target = switchWriterTarget(s, newHost)
 	verdict.Phase = FailoverSwitching
-	verdict.ChangeStreak = 0
 	verdict.SwitchedAt = s.Now
 	verdict.WindowOpen = true
 	verdict.Tick = tickWindow
