@@ -3,6 +3,7 @@
 package v1alpha1
 
 import (
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
@@ -47,23 +48,34 @@ func (in *PgBouncerAuroraList) DeepCopyObject() runtime.Object {
 // DeepCopyInto copies the spec into out.
 func (in *PgBouncerAuroraSpec) DeepCopyInto(out *PgBouncerAuroraSpec) {
 	*out = *in
+	in.Agent.DeepCopyInto(&out.Agent)
 	in.PgBouncer.DeepCopyInto(&out.PgBouncer)
+	in.Services.DeepCopyInto(&out.Services)
 }
 
 // DeepCopyInto copies the pgbouncer spec into out.
 func (in *PgBouncerSpec) DeepCopyInto(out *PgBouncerSpec) {
 	*out = *in
-	if in.Replicas != nil {
-		v := *in.Replicas
-		out.Replicas = &v
-	}
-	if in.TerminationGracePeriodSeconds != nil {
-		v := *in.TerminationGracePeriodSeconds
-		out.TerminationGracePeriodSeconds = &v
-	}
 	in.Config.DeepCopyInto(&out.Config)
+	in.Workload.DeepCopyInto(&out.Workload)
 	in.Writer.DeepCopyInto(&out.Writer)
 	in.Reader.DeepCopyInto(&out.Reader)
+}
+
+// DeepCopyInto copies the agent container tuning into out.
+func (in *AgentContainerSpec) DeepCopyInto(out *AgentContainerSpec) {
+	*out = *in
+	in.Resources.DeepCopyInto(&out.Resources)
+	if in.SecurityContext != nil {
+		out.SecurityContext = in.SecurityContext.DeepCopy()
+	}
+}
+
+// DeepCopyInto copies the agent spec into out.
+func (in *AgentSpec) DeepCopyInto(out *AgentSpec) {
+	*out = *in
+	in.Init.DeepCopyInto(&out.Init)
+	in.Sidecar.DeepCopyInto(&out.Sidecar)
 }
 
 // DeepCopyInto copies the config into out.
@@ -74,11 +86,248 @@ func (in *PgBouncerConfigSpec) DeepCopyInto(out *PgBouncerConfigSpec) {
 
 // DeepCopyInto copies the role override into out.
 func (in *RoleOverrideSpec) DeepCopyInto(out *RoleOverrideSpec) {
-	if in.Replicas != nil {
-		v := *in.Replicas
-		out.Replicas = &v
-	}
+	*out = *in
 	in.Config.DeepCopyInto(&out.Config)
+	in.Workload.DeepCopyInto(&out.Workload)
+}
+
+// DeepCopyInto copies workload configuration into out.
+func (in *WorkloadSpec) DeepCopyInto(out *WorkloadSpec) {
+	*out = *in
+	if in.Replicas != nil {
+		value := *in.Replicas
+		out.Replicas = &value
+	}
+	in.DeploymentMetadata.DeepCopyInto(&out.DeploymentMetadata)
+	in.PodMetadata.DeepCopyInto(&out.PodMetadata)
+	if in.Strategy != nil {
+		out.Strategy = in.Strategy.DeepCopy()
+	}
+	if in.MinReadySeconds != nil {
+		value := *in.MinReadySeconds
+		out.MinReadySeconds = &value
+	}
+	if in.RevisionHistoryLimit != nil {
+		value := *in.RevisionHistoryLimit
+		out.RevisionHistoryLimit = &value
+	}
+	if in.ProgressDeadlineSeconds != nil {
+		value := *in.ProgressDeadlineSeconds
+		out.ProgressDeadlineSeconds = &value
+	}
+	if in.TerminationGracePeriodSeconds != nil {
+		value := *in.TerminationGracePeriodSeconds
+		out.TerminationGracePeriodSeconds = &value
+	}
+	if in.ImagePullSecrets != nil {
+		out.ImagePullSecrets = append([]corev1.LocalObjectReference(nil), in.ImagePullSecrets...)
+	}
+	out.NodeSelector = copyStringMap(in.NodeSelector)
+	if in.Affinity != nil {
+		out.Affinity = in.Affinity.DeepCopy()
+	}
+	if in.Tolerations != nil {
+		out.Tolerations = make([]corev1.Toleration, len(in.Tolerations))
+		for i := range in.Tolerations {
+			in.Tolerations[i].DeepCopyInto(&out.Tolerations[i])
+		}
+	}
+	if in.TopologySpreadConstraints != nil {
+		out.TopologySpreadConstraints = make([]corev1.TopologySpreadConstraint, len(in.TopologySpreadConstraints))
+		for i := range in.TopologySpreadConstraints {
+			in.TopologySpreadConstraints[i].DeepCopyInto(&out.TopologySpreadConstraints[i])
+		}
+	}
+	if in.PreemptionPolicy != nil {
+		value := *in.PreemptionPolicy
+		out.PreemptionPolicy = &value
+	}
+	if in.RuntimeClassName != nil {
+		value := *in.RuntimeClassName
+		out.RuntimeClassName = &value
+	}
+	if in.HostAliases != nil {
+		out.HostAliases = make([]corev1.HostAlias, len(in.HostAliases))
+		for i := range in.HostAliases {
+			in.HostAliases[i].DeepCopyInto(&out.HostAliases[i])
+		}
+	}
+	if in.DNSConfig != nil {
+		out.DNSConfig = in.DNSConfig.DeepCopy()
+	}
+	if in.ReadinessGates != nil {
+		out.ReadinessGates = append([]corev1.PodReadinessGate(nil), in.ReadinessGates...)
+	}
+	if in.EnableServiceLinks != nil {
+		value := *in.EnableServiceLinks
+		out.EnableServiceLinks = &value
+	}
+	if in.PodSecurityContext != nil {
+		out.PodSecurityContext = in.PodSecurityContext.DeepCopy()
+	}
+	in.PgBouncer.DeepCopyInto(&out.PgBouncer)
+	if in.ExtraInitContainers != nil {
+		out.ExtraInitContainers = copyContainers(in.ExtraInitContainers)
+	}
+	if in.Sidecars != nil {
+		out.Sidecars = copyContainers(in.Sidecars)
+	}
+	if in.Volumes != nil {
+		out.Volumes = copyVolumes(in.Volumes)
+	}
+	if in.PodDisruptionBudget != nil {
+		out.PodDisruptionBudget = new(PodDisruptionBudgetSpec)
+		in.PodDisruptionBudget.DeepCopyInto(out.PodDisruptionBudget)
+	}
+}
+
+// DeepCopyInto copies caller-owned template metadata into out.
+func (in *TemplateMetadataSpec) DeepCopyInto(out *TemplateMetadataSpec) {
+	*out = *in
+	out.Labels = copyStringMap(in.Labels)
+	out.Annotations = copyStringMap(in.Annotations)
+}
+
+// DeepCopyInto copies the PgBouncer container template into out.
+func (in *PgBouncerContainerSpec) DeepCopyInto(out *PgBouncerContainerSpec) {
+	*out = *in
+	out.Command = copyStringSlice(in.Command)
+	out.Args = copyStringSlice(in.Args)
+	if in.Env != nil {
+		out.Env = make([]corev1.EnvVar, len(in.Env))
+		for i := range in.Env {
+			in.Env[i].DeepCopyInto(&out.Env[i])
+		}
+	}
+	if in.EnvFrom != nil {
+		out.EnvFrom = make([]corev1.EnvFromSource, len(in.EnvFrom))
+		for i := range in.EnvFrom {
+			in.EnvFrom[i].DeepCopyInto(&out.EnvFrom[i])
+		}
+	}
+	in.Resources.DeepCopyInto(&out.Resources)
+	if in.SecurityContext != nil {
+		out.SecurityContext = in.SecurityContext.DeepCopy()
+	}
+	if in.Lifecycle != nil {
+		out.Lifecycle = in.Lifecycle.DeepCopy()
+	}
+	if in.LivenessProbe != nil {
+		out.LivenessProbe = in.LivenessProbe.DeepCopy()
+	}
+	if in.ReadinessProbe != nil {
+		out.ReadinessProbe = in.ReadinessProbe.DeepCopy()
+	}
+	if in.StartupProbe != nil {
+		out.StartupProbe = in.StartupProbe.DeepCopy()
+	}
+	if in.VolumeMounts != nil {
+		out.VolumeMounts = make([]corev1.VolumeMount, len(in.VolumeMounts))
+		for i := range in.VolumeMounts {
+			in.VolumeMounts[i].DeepCopyInto(&out.VolumeMounts[i])
+		}
+	}
+}
+
+// DeepCopyInto copies the PDB template into out.
+func (in *PodDisruptionBudgetSpec) DeepCopyInto(out *PodDisruptionBudgetSpec) {
+	*out = *in
+	if in.MinAvailable != nil {
+		value := *in.MinAvailable
+		out.MinAvailable = &value
+	}
+	if in.MaxUnavailable != nil {
+		value := *in.MaxUnavailable
+		out.MaxUnavailable = &value
+	}
+	if in.UnhealthyPodEvictionPolicy != nil {
+		value := *in.UnhealthyPodEvictionPolicy
+		out.UnhealthyPodEvictionPolicy = &value
+	}
+}
+
+// DeepCopyInto copies service templates into out.
+func (in *ServicesSpec) DeepCopyInto(out *ServicesSpec) {
+	*out = *in
+	in.Writer.DeepCopyInto(&out.Writer)
+	in.Reader.DeepCopyInto(&out.Reader)
+}
+
+// DeepCopyInto copies one service template into out.
+func (in *ServiceSpec) DeepCopyInto(out *ServiceSpec) {
+	*out = *in
+	out.Labels = copyStringMap(in.Labels)
+	out.Annotations = copyStringMap(in.Annotations)
+	if in.Port != nil {
+		value := *in.Port
+		out.Port = &value
+	}
+	if in.AppProtocol != nil {
+		value := *in.AppProtocol
+		out.AppProtocol = &value
+	}
+	if in.NodePort != nil {
+		value := *in.NodePort
+		out.NodePort = &value
+	}
+	if in.SessionAffinityConfig != nil {
+		out.SessionAffinityConfig = in.SessionAffinityConfig.DeepCopy()
+	}
+	if in.InternalTrafficPolicy != nil {
+		value := *in.InternalTrafficPolicy
+		out.InternalTrafficPolicy = &value
+	}
+	if in.LoadBalancerClass != nil {
+		value := *in.LoadBalancerClass
+		out.LoadBalancerClass = &value
+	}
+	out.LoadBalancerSourceRanges = copyStringSlice(in.LoadBalancerSourceRanges)
+	if in.AllocateLoadBalancerNodePorts != nil {
+		value := *in.AllocateLoadBalancerNodePorts
+		out.AllocateLoadBalancerNodePorts = &value
+	}
+	if in.HealthCheckNodePort != nil {
+		value := *in.HealthCheckNodePort
+		out.HealthCheckNodePort = &value
+	}
+	out.ExternalIPs = copyStringSlice(in.ExternalIPs)
+	if in.IPFamilyPolicy != nil {
+		value := *in.IPFamilyPolicy
+		out.IPFamilyPolicy = &value
+	}
+	if in.IPFamilies != nil {
+		out.IPFamilies = append([]corev1.IPFamily(nil), in.IPFamilies...)
+	}
+	if in.ExternalDNS != nil {
+		out.ExternalDNS = new(ExternalDNSSpec)
+		in.ExternalDNS.DeepCopyInto(out.ExternalDNS)
+	}
+}
+
+// DeepCopyInto copies the external-dns template into out.
+func (in *ExternalDNSSpec) DeepCopyInto(out *ExternalDNSSpec) {
+	*out = *in
+	out.Hostnames = copyStringSlice(in.Hostnames)
+	if in.TTL != nil {
+		value := *in.TTL
+		out.TTL = &value
+	}
+}
+
+func copyContainers(in []corev1.Container) []corev1.Container {
+	out := make([]corev1.Container, len(in))
+	for i := range in {
+		in[i].DeepCopyInto(&out[i])
+	}
+	return out
+}
+
+func copyVolumes(in []corev1.Volume) []corev1.Volume {
+	out := make([]corev1.Volume, len(in))
+	for i := range in {
+		in[i].DeepCopyInto(&out[i])
+	}
+	return out
 }
 
 // DeepCopyInto copies the status into out.

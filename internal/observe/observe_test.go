@@ -81,19 +81,19 @@ func TestKubeManagerSelfUsesActualLatestManagerPod(t *testing.T) {
 	}
 }
 
-func TestInstanceDomainDerivation(t *testing.T) {
-	cases := []struct {
-		endpoint string
-		want     string
-	}{
-		{"mycluster.cluster-abc123.ap-northeast-2.rds.amazonaws.com", "abc123.ap-northeast-2.rds.amazonaws.com"},
-		{"pg-poc.cluster-xyz.eu-west-1.rds.amazonaws.com", "xyz.eu-west-1.rds.amazonaws.com"},
-		{"plainhost", ""},
+func TestAuroraEndpointComposition(t *testing.T) {
+	spec := v1alpha1.DiscoverySpec{
+		ClusterName:    "pg-poc",
+		EndpointDomain: "cozyhlufqrb3.ap-northeast-2.rds.amazonaws.com",
 	}
-	for _, tc := range cases {
-		if got := instanceDomain(tc.endpoint); got != tc.want {
-			t.Fatalf("instanceDomain(%q) = %q, want %q", tc.endpoint, got, tc.want)
-		}
+	if got, want := discoveryEndpoints(spec), []string{
+		"pg-poc.cluster-cozyhlufqrb3.ap-northeast-2.rds.amazonaws.com",
+		"pg-poc.cluster-ro-cozyhlufqrb3.ap-northeast-2.rds.amazonaws.com",
+	}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("cluster endpoints = %v, want %v", got, want)
+	}
+	if got, want := instanceEndpoint("pg-poc-1", spec.EndpointDomain), "pg-poc-1.cozyhlufqrb3.ap-northeast-2.rds.amazonaws.com"; got != want {
+		t.Fatalf("instance endpoint = %q, want %q", got, want)
 	}
 }
 
@@ -211,11 +211,9 @@ func (f *fakeRDSAPI) DescribeBlueGreenDeployments(_ context.Context, params *rds
 	return &rds.DescribeBlueGreenDeploymentsOutput{BlueGreenDeployments: f.blueGreenBySide[side]}, nil
 }
 
-func rdsTestResource(timeout time.Duration) *v1alpha1.PgBouncerAurora {
+func rdsTestResource() *v1alpha1.PgBouncerAurora {
 	cr := &v1alpha1.PgBouncerAurora{}
 	cr.Spec.Discovery.ClusterName = "pg-poc"
-	cr.Spec.RDS.Enabled = true
-	cr.Spec.RDS.Timeout = metav1.Duration{Duration: timeout}
 	return cr
 }
 
@@ -223,6 +221,7 @@ func rdsTestDiscovery(api RDSAPI, now func() time.Time) *RDSDiscovery {
 	return &RDSDiscovery{
 		Tickets: &RDSTickets{Now: now},
 		Now:     now,
+		Timeout: time.Second,
 		NewAPI:  func(context.Context, string) (RDSAPI, error) { return api, nil },
 	}
 }
@@ -307,7 +306,7 @@ func TestRDSObserveMapsControlPlaneFacts(t *testing.T) {
 			}},
 		},
 	}
-	observation := rdsTestDiscovery(api, func() time.Time { return now }).Observe(context.Background(), rdsTestResource(time.Second))
+	observation := rdsTestDiscovery(api, func() time.Time { return now }).Observe(context.Background(), rdsTestResource())
 
 	if observation.Outcome != RDSOutcomeSuccess || observation.Err != "" {
 		t.Fatalf("outcome = %q err = %q", observation.Outcome, observation.Err)
@@ -344,11 +343,11 @@ func TestRDSObserveDeniedTicketIsAFact(t *testing.T) {
 	discovery := rdsTestDiscovery(api, func() time.Time { return now })
 
 	release, _ := discovery.Tickets.TryAcquire("pg-poc", time.Minute)
-	if got := discovery.Observe(context.Background(), rdsTestResource(time.Second)); got.Outcome != RDSOutcomeBusy {
+	if got := discovery.Observe(context.Background(), rdsTestResource()); got.Outcome != RDSOutcomeBusy {
 		t.Fatalf("in-flight cluster must observe Busy, got %q", got.Outcome)
 	}
 	release()
-	if got := discovery.Observe(context.Background(), rdsTestResource(time.Second)); got.Outcome != RDSOutcomeSkipped {
+	if got := discovery.Observe(context.Background(), rdsTestResource()); got.Outcome != RDSOutcomeSkipped {
 		t.Fatalf("inside the minimum interval must observe Skipped, got %q", got.Outcome)
 	}
 	if api.calls != 0 {
@@ -359,7 +358,7 @@ func TestRDSObserveDeniedTicketIsAFact(t *testing.T) {
 func TestRDSObserveAPIErrorIsAFact(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	api := &fakeRDSAPI{err: errors.New("throttled")}
-	got := rdsTestDiscovery(api, func() time.Time { return now }).Observe(context.Background(), rdsTestResource(time.Second))
+	got := rdsTestDiscovery(api, func() time.Time { return now }).Observe(context.Background(), rdsTestResource())
 	if got.Outcome != RDSOutcomeFailed || got.Err == "" {
 		t.Fatalf("an API error must land as Failed with its text, got %+v", got)
 	}
@@ -371,19 +370,30 @@ func TestRDSObserveAPIErrorIsAFact(t *testing.T) {
 func TestRDSObserveTimeoutIsAFact(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	api := &fakeRDSAPI{block: true}
-	got := rdsTestDiscovery(api, func() time.Time { return now }).Observe(context.Background(), rdsTestResource(30*time.Millisecond))
+	discovery := rdsTestDiscovery(api, func() time.Time { return now })
+	discovery.Timeout = 30 * time.Millisecond
+	got := discovery.Observe(context.Background(), rdsTestResource())
 	if got.Outcome != RDSOutcomeTimeout {
 		t.Fatalf("a deadline hit must land as Timeout, got %+v", got)
 	}
 }
 
-func TestRDSObserveDisabledIsAbsent(t *testing.T) {
-	api := &fakeRDSAPI{}
-	cr := rdsTestResource(time.Second)
-	cr.Spec.RDS.Enabled = false
-	got := rdsTestDiscovery(api, time.Now).Observe(context.Background(), cr)
-	if got.Outcome != "" || api.calls != 0 {
-		t.Fatalf("a disabled source is absent, not an outcome: %+v (%d calls)", got, api.calls)
+func TestRDSObserveUsesOperatorRegion(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	api := &fakeRDSAPI{clusters: map[string]rdstypes.DBCluster{"pg-poc": {}}}
+	discovery := rdsTestDiscovery(api, func() time.Time { return now })
+	discovery.Region = "ap-northeast-2"
+	var gotRegion string
+	discovery.NewAPI = func(_ context.Context, region string) (RDSAPI, error) {
+		gotRegion = region
+		return api, nil
+	}
+
+	if got := discovery.Observe(context.Background(), rdsTestResource()); got.Outcome != RDSOutcomeSuccess {
+		t.Fatalf("operator-configured observation = %+v", got)
+	}
+	if gotRegion != "ap-northeast-2" {
+		t.Fatalf("RDS client region = %q, want operator region", gotRegion)
 	}
 }
 
@@ -401,7 +411,7 @@ func TestRDSObserveUrgentFloorWhileWindowOpen(t *testing.T) {
 		}},
 	}
 	discovery := rdsTestDiscovery(api, func() time.Time { return now })
-	cr := rdsTestResource(time.Second)
+	cr := rdsTestResource()
 
 	if got := discovery.Observe(context.Background(), cr); got.Outcome != RDSOutcomeSuccess {
 		t.Fatalf("first observation must be granted: %+v", got)
@@ -428,7 +438,7 @@ func TestRDSObserveReaderAdmissionUsesUrgentFloor(t *testing.T) {
 	}}}
 	discovery := rdsTestDiscovery(api, func() time.Time { return now })
 	discovery.UrgentInterval = 5 * time.Second
-	cr := rdsTestResource(time.Second)
+	cr := rdsTestResource()
 
 	if got := discovery.Observe(context.Background(), cr); got.Outcome != RDSOutcomeSuccess {
 		t.Fatalf("first observation must be granted: %+v", got)
@@ -482,7 +492,7 @@ func TestObserveGreenProbeTwoStepVerifiesIP(t *testing.T) {
 		RDS:   rdsGreenView(rds),
 		Now:   func() time.Time { return time.Unix(1752300000, 0) },
 	}
-	s, err := observer.Observe(context.Background(), rdsTestResource(time.Second))
+	s, err := observer.Observe(context.Background(), rdsTestResource())
 	if err != nil {
 		t.Fatalf("observe: %v", err)
 	}
@@ -557,7 +567,7 @@ func (readerAdmissionMonitor) Check(context.Context, *v1alpha1.PgBouncerAurora, 
 
 func newReaderAdmissionObserver(t *testing.T, rds RDSObserver, now time.Time) (Observer, *v1alpha1.PgBouncerAurora) {
 	t.Helper()
-	cr := rdsTestResource(time.Second)
+	cr := rdsTestResource()
 	cr.Name = "sample"
 	cr.Namespace = "default"
 	desired, err := contract.EncodeDesired(contract.Desired{
@@ -658,7 +668,7 @@ func TestRDSObserveBlueGreenDescribeErrorIsInconclusive(t *testing.T) {
 		}},
 		blueGreenErr: errors.New("throttled"),
 	}
-	got := rdsTestDiscovery(api, func() time.Time { return now }).Observe(context.Background(), rdsTestResource(time.Second))
+	got := rdsTestDiscovery(api, func() time.Time { return now }).Observe(context.Background(), rdsTestResource())
 	if got.Outcome != RDSOutcomeSuccess {
 		t.Fatalf("core topology success must stand: %+v", got)
 	}
@@ -686,7 +696,7 @@ func TestRDSObserveBlueGreenConclusivelyAbsent(t *testing.T) {
 		}},
 		// no blueGreenBySide entries: both sides answer empty.
 	}
-	got := rdsTestDiscovery(api, func() time.Time { return now }).Observe(context.Background(), rdsTestResource(time.Second))
+	got := rdsTestDiscovery(api, func() time.Time { return now }).Observe(context.Background(), rdsTestResource())
 	if !got.BlueGreen.Checked || got.BlueGreen.Exists {
 		t.Fatalf("both sides empty must be conclusively absent: %+v", got.BlueGreen)
 	}
@@ -720,7 +730,7 @@ func TestRDSObserveEmptyClusterARNIsInconclusive(t *testing.T) {
 		// no DBClusterArn set.
 		DBClusterMembers: []rdstypes.DBClusterMember{{DBInstanceIdentifier: aws.String("db-1"), IsClusterWriter: aws.Bool(true)}},
 	}}}
-	got := rdsTestDiscovery(api, func() time.Time { return now }).Observe(context.Background(), rdsTestResource(time.Second))
+	got := rdsTestDiscovery(api, func() time.Time { return now }).Observe(context.Background(), rdsTestResource())
 	if got.Outcome != RDSOutcomeSuccess {
 		t.Fatalf("core topology must still succeed: %+v", got)
 	}

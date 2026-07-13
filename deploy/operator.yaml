@@ -54,6 +54,11 @@ spec:
             - --monitor-timeout=3s
             # Operator-wide, synchronous RDS API rate and cache cadences.
             - --rds-api-per-second=10
+            # Empty uses the AWS SDK default region chain. Set this only
+            # when the operator must observe a cluster in another region.
+            - --rds-api-region=ap-northeast-2
+            # One bounded deadline covers every Describe call in an RDS pass.
+            - --rds-api-timeout=3s
             - --rds-api-interval=5m
             - --rds-api-bluegreen-interval=15m
             - --rds-api-urgent-interval=5s

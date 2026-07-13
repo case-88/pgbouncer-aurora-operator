@@ -39,9 +39,9 @@ func main() {
 	var metricsAddr, probeAddr string
 	var enableLeaderElection bool
 	var rdsRatePerSecond, workers int
-	var rdsRefreshInterval, rdsBlueGreenInterval, rdsUrgentInterval time.Duration
+	var rdsRefreshInterval, rdsBlueGreenInterval, rdsUrgentInterval, rdsAPITimeout time.Duration
 	var baseInterval, discoveryInterval, discoveryTimeout, monitorTimeout time.Duration
-	var watchNamespace, watchNames string
+	var watchNamespace, watchNames, rdsAPIRegion string
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "metrics endpoint address")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "health probe endpoint address")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", true, "enable leader election")
@@ -64,6 +64,10 @@ func main() {
 		"comma-separated CR names to manage (empty = every PgBouncerAurora)")
 	flag.IntVar(&rdsRatePerSecond, "rds-api-per-second", observe.DefaultRDSRatePerSecond,
 		"operator-wide ceiling on synchronous RDS API observations per second")
+	flag.StringVar(&rdsAPIRegion, "rds-api-region", "",
+		"AWS region for all RDS API calls (empty uses the AWS SDK default region chain)")
+	flag.DurationVar(&rdsAPITimeout, "rds-api-timeout", observe.DefaultRDSTimeout,
+		"per-attempt timeout for all RDS API observations")
 	flag.DurationVar(&rdsRefreshInterval, "rds-api-interval", observe.DefaultRDSRefreshInterval,
 		"steady per-cluster RDS observation cadence (also the status.rds cache freshness window)")
 	flag.DurationVar(&rdsBlueGreenInterval, "rds-api-bluegreen-interval", observe.DefaultRDSBlueGreenInterval,
@@ -116,6 +120,8 @@ func main() {
 			MinGap: time.Second / time.Duration(max(rdsRatePerSecond, 1)),
 		},
 		Now:               time.Now,
+		Region:            rdsAPIRegion,
+		Timeout:           rdsAPITimeout,
 		RefreshInterval:   rdsRefreshInterval,
 		BlueGreenInterval: rdsBlueGreenInterval,
 		UrgentInterval:    rdsUrgentInterval,

@@ -124,6 +124,10 @@ func (t *RDSTickets) TryAcquire(cluster string, minInterval time.Duration) (rele
 type RDSDiscovery struct {
 	Tickets *RDSTickets
 	Now     func() time.Time
+	// Region and Timeout are operator-wide configuration. An empty Region
+	// deliberately delegates selection to the AWS SDK default chain.
+	Region  string
+	Timeout time.Duration
 	// RefreshInterval is the steady per-cluster cadence,
 	// BlueGreenInterval the separate (longer) Blue/Green describe cadence,
 	// and UrgentInterval the floor while a scenario needs fresh answers
@@ -141,7 +145,7 @@ type RDSDiscovery struct {
 
 // Observe performs one ticketed, bounded observation of the CR's cluster.
 func (d *RDSDiscovery) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) RDSObservation {
-	if cr == nil || !cr.Spec.RDS.Enabled {
+	if cr == nil {
 		return RDSObservation{}
 	}
 	// The periodic path: the steady refresh interval floors every ask.
@@ -177,7 +181,7 @@ func (d *RDSDiscovery) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 // request an urgent RDS read. Ticket denial is a fact, never a retry loop or
 // topology freeze.
 func (d *RDSDiscovery) ObserveReaderAdmission(ctx context.Context, cr *v1alpha1.PgBouncerAurora) RDSObservation {
-	if cr == nil || !cr.Spec.RDS.Enabled {
+	if cr == nil {
 		return RDSObservation{}
 	}
 	floor := d.UrgentInterval
@@ -191,7 +195,7 @@ func (d *RDSDiscovery) ObserveReaderAdmission(ctx context.Context, cr *v1alpha1.
 
 func (d *RDSDiscovery) observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora, floor time.Duration, includeBG, readerAdmission bool) RDSObservation {
 	cluster := cr.Spec.Discovery.ClusterName
-	timeout := cr.Spec.RDS.Timeout.Duration
+	timeout := d.Timeout
 	if timeout <= 0 {
 		timeout = DefaultRDSTimeout
 	}
@@ -206,7 +210,7 @@ func (d *RDSDiscovery) observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	observation := d.describe(ctx, cluster, cr.Spec.RDS.Region, includeBG)
+	observation := d.describe(ctx, cluster, d.Region, includeBG)
 	observation.ObservedAt = start
 	observation.Duration = d.Now().Sub(start)
 	observation.ReaderAdmission = readerAdmission

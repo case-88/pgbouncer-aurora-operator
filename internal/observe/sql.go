@@ -40,7 +40,8 @@ const (
 const staleReplicaRow = 30 * time.Second
 
 // SQLDiscovery is the real SQLDiscoverer: it reads the manager secret,
-// dials the configured endpoints in order, and parses the replica status.
+// composes Aurora's cluster endpoints, dials them in order, and parses the
+// replica status.
 type SQLDiscovery struct {
 	Client client.Client
 	// Timeout bounds one discovery attempt — an operator flag
@@ -75,10 +76,7 @@ func (d SQLDiscovery) Discover(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 		port = 5432
 	}
 
-	endpoints := []string{cr.Spec.Discovery.WriterEndpoint}
-	if cr.Spec.Discovery.ReaderEndpoint != "" {
-		endpoints = append(endpoints, cr.Spec.Discovery.ReaderEndpoint)
-	}
+	endpoints := discoveryEndpoints(cr.Spec.Discovery)
 
 	var lastErr error
 	for _, endpoint := range endpoints {
@@ -87,7 +85,7 @@ func (d SQLDiscovery) Discover(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 			lastErr = fmt.Errorf("%s: %w", endpoint, err)
 			continue
 		}
-		parsed := parseReplicaRows(rows, instanceDomain(cr.Spec.Discovery.WriterEndpoint), port, time.Now())
+		parsed := parseReplicaRows(rows, cr.Spec.Discovery.EndpointDomain, port, time.Now())
 		parsed.Endpoint = endpoint
 		parsed.ServerIdentity = identity
 		parsed.Switchover = switchover
@@ -246,22 +244,30 @@ func parseReplicaRows(rows []replicaRow, domain string, port int32, now time.Tim
 	return out
 }
 
-// instanceDomain derives the instance endpoint domain from the cluster
-// endpoint: the first label is dropped and the "cluster-" prefix comes
-// off the next label. mycluster.cluster-abc.region.rds.amazonaws.com ->
-// abc.region.rds.amazonaws.com.
-func instanceDomain(clusterEndpoint string) string {
-	labels := strings.Split(clusterEndpoint, ".")
-	if len(labels) < 2 {
+// discoveryEndpoints constructs Aurora's two cluster DNS names from the
+// cluster identifier and its endpoint suffix. Their order deliberately keeps
+// the writer endpoint first, then tries the reader endpoint after a writer
+// endpoint failure.
+func discoveryEndpoints(spec v1alpha1.DiscoverySpec) []string {
+	return []string{
+		clusterEndpoint(spec.ClusterName, "cluster", spec.EndpointDomain),
+		clusterEndpoint(spec.ClusterName, "cluster-ro", spec.EndpointDomain),
+	}
+}
+
+func clusterEndpoint(clusterName, kind, endpointDomain string) string {
+	clusterName = strings.TrimSpace(clusterName)
+	endpointDomain = strings.TrimSpace(endpointDomain)
+	if clusterName == "" || endpointDomain == "" {
 		return ""
 	}
-	rest := labels[1:]
-	rest[0] = strings.TrimPrefix(rest[0], "cluster-")
-	return strings.Join(rest, ".")
+	return clusterName + "." + kind + "-" + endpointDomain
 }
 
 func instanceEndpoint(name, domain string) string {
-	if domain == "" {
+	name = strings.TrimSpace(name)
+	domain = strings.TrimSpace(domain)
+	if name == "" || domain == "" {
 		return name
 	}
 	return name + "." + domain

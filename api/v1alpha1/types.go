@@ -5,8 +5,12 @@
 package v1alpha1
 
 import (
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/scheme"
 )
 
@@ -56,7 +60,6 @@ type PgBouncerAuroraList struct {
 type PgBouncerAuroraSpec struct {
 	Secrets        SecretsSpec        `json:"secrets"`
 	Discovery      DiscoverySpec      `json:"discovery"`
-	RDS            RDSSpec            `json:"rds,omitempty"`
 	Agent          AgentSpec          `json:"agent"`
 	PgBouncer      PgBouncerSpec      `json:"pgbouncer"`
 	Services       ServicesSpec       `json:"services,omitempty"`
@@ -76,20 +79,19 @@ type SecretsSpec struct {
 // The discovery cadence and timeout are operator flags (--discovery-interval,
 // --discovery-timeout), common to every CR.
 type DiscoverySpec struct {
-	ClusterName    string `json:"clusterName"`
-	WriterEndpoint string `json:"writerEndpoint"`
-	ReaderEndpoint string `json:"readerEndpoint,omitempty"`
+	// ClusterName is both the Aurora DB cluster identifier used by the RDS
+	// API and the first DNS label of its cluster endpoints.
+	// +kubebuilder:validation:MinLength=1
+	ClusterName string `json:"clusterName"`
+	// EndpointDomain is the Aurora endpoint suffix without the cluster
+	// prefix, for example "abcdefghijk.ap-northeast-2.rds.amazonaws.com".
+	// The operator composes writer, reader, and instance endpoint names from
+	// this stable suffix instead of accepting independently drifting URLs.
+	// +kubebuilder:validation:MinLength=1
+	EndpointDomain string `json:"endpointDomain"`
 	Port           int32  `json:"port,omitempty"`
 	Database       string `json:"database,omitempty"`
 	SSLMode        string `json:"sslMode,omitempty"`
-}
-
-// RDSSpec configures the RDS API observation. The
-// refresh and urgent intervals are operator-wide flags, not CR fields.
-type RDSSpec struct {
-	Enabled bool            `json:"enabled,omitempty"`
-	Region  string          `json:"region,omitempty"`
-	Timeout metav1.Duration `json:"timeout,omitempty"`
 }
 
 // AgentSpec configures the config-agent and its upgrade policy.
@@ -107,6 +109,21 @@ type AgentSpec struct {
 	Drain             metav1.Duration `json:"drain,omitempty"`
 	PausePhaseTimeout metav1.Duration `json:"pausePhaseTimeout,omitempty"`
 	PodReclaimTimeout metav1.Duration `json:"podReclaimTimeout,omitempty"`
+	// Init configures the operator-owned init agent container. Image and
+	// required arguments, environment, and mounts remain operator-owned.
+	Init AgentContainerSpec `json:"init,omitempty"`
+	// Sidecar configures the operator-owned watch/apply agent container. Image
+	// and required environment and mounts remain operator-owned.
+	Sidecar AgentContainerSpec `json:"sidecar,omitempty"`
+}
+
+// AgentContainerSpec exposes the safe scheduling fields for one
+// operator-owned agent container. It deliberately has no arbitrary command,
+// environment, volume mount, or image field: those are the agent contract.
+type AgentContainerSpec struct {
+	ImagePullPolicy corev1.PullPolicy           `json:"imagePullPolicy,omitempty"`
+	Resources       corev1.ResourceRequirements `json:"resources,omitempty"`
+	SecurityContext *corev1.SecurityContext     `json:"securityContext,omitempty"`
 }
 
 // AgentUpgradePolicy controls how an authorized agent-image campaign changes
@@ -123,13 +140,11 @@ const (
 // PgBouncerSpec is the common PgBouncer workload config with per-role
 // overrides. The merge order is common -> writer/reader.
 type PgBouncerSpec struct {
-	Image                         string              `json:"image"`
-	Replicas                      *int32              `json:"replicas,omitempty"`
-	TerminationGracePeriodSeconds *int64              `json:"terminationGracePeriodSeconds,omitempty"`
-	ServiceAccountName            string              `json:"serviceAccountName,omitempty"`
-	Config                        PgBouncerConfigSpec `json:"config,omitempty"`
-	Writer                        RoleOverrideSpec    `json:"writer,omitempty"`
-	Reader                        RoleOverrideSpec    `json:"reader,omitempty"`
+	Image    string              `json:"image"`
+	Config   PgBouncerConfigSpec `json:"config,omitempty"`
+	Workload WorkloadSpec        `json:"workload,omitempty"`
+	Writer   RoleOverrideSpec    `json:"writer,omitempty"`
+	Reader   RoleOverrideSpec    `json:"reader,omitempty"`
 }
 
 // PgBouncerConfigSpec is the structured pgbouncer configuration.
@@ -140,10 +155,118 @@ type PgBouncerConfigSpec struct {
 	Database map[string]string `json:"database,omitempty"`
 }
 
-// RoleOverrideSpec overrides the common workload/config for one role.
+// ConfigForRole returns the common config overlaid by one fixed role's
+// override. It is a value-only helper shared by control's desired payload and
+// apply's Service target-port rendering, so the two cannot drift.
+func (in PgBouncerSpec) ConfigForRole(role string) PgBouncerConfigSpec {
+	override := in.Writer.Config
+	if role == "reader" {
+		override = in.Reader.Config
+	}
+	return PgBouncerConfigSpec{
+		PgBouncer: mergeConfigMap(in.Config.PgBouncer, override.PgBouncer),
+		Database:  mergeConfigMap(in.Config.Database, override.Database),
+	}
+}
+
+func mergeConfigMap(common, override map[string]string) map[string]string {
+	if len(common) == 0 && len(override) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(common)+len(override))
+	for key, value := range common {
+		out[key] = value
+	}
+	for key, value := range override {
+		out[key] = value
+	}
+	return out
+}
+
+// RoleOverrideSpec overrides the common workload/config for one fixed role.
 type RoleOverrideSpec struct {
-	Replicas *int32              `json:"replicas,omitempty"`
 	Config   PgBouncerConfigSpec `json:"config,omitempty"`
+	Workload WorkloadSpec        `json:"workload,omitempty"`
+}
+
+// WorkloadSpec is the safe Deployment and Pod template surface. The operator
+// always owns the selector, role labels, restart policy, PgBouncer/agent
+// containers, agent environment, and the config/secret/socket volumes.
+// Common and role fields merge as documented in apply: maps merge by key,
+// named extension lists merge by name, and order-sensitive lists replace.
+type WorkloadSpec struct {
+	// Replicas defaults to one when neither the common nor role field is set.
+	Replicas *int32 `json:"replicas,omitempty"`
+
+	DeploymentMetadata TemplateMetadataSpec `json:"deploymentMetadata,omitempty"`
+	PodMetadata        TemplateMetadataSpec `json:"podMetadata,omitempty"`
+
+	// Strategy accepts only RollingUpdate. Recreate is rejected because it
+	// breaks the fixed data plane and agent convergence guarantee.
+	Strategy                *appsv1.DeploymentStrategy `json:"strategy,omitempty"`
+	MinReadySeconds         *int32                     `json:"minReadySeconds,omitempty"`
+	RevisionHistoryLimit    *int32                     `json:"revisionHistoryLimit,omitempty"`
+	ProgressDeadlineSeconds *int32                     `json:"progressDeadlineSeconds,omitempty"`
+
+	TerminationGracePeriodSeconds *int64                            `json:"terminationGracePeriodSeconds,omitempty"`
+	ServiceAccountName            string                            `json:"serviceAccountName,omitempty"`
+	ImagePullSecrets              []corev1.LocalObjectReference     `json:"imagePullSecrets,omitempty"`
+	NodeSelector                  map[string]string                 `json:"nodeSelector,omitempty"`
+	Affinity                      *corev1.Affinity                  `json:"affinity,omitempty"`
+	Tolerations                   []corev1.Toleration               `json:"tolerations,omitempty"`
+	TopologySpreadConstraints     []corev1.TopologySpreadConstraint `json:"topologySpreadConstraints,omitempty"`
+	PriorityClassName             string                            `json:"priorityClassName,omitempty"`
+	PreemptionPolicy              *corev1.PreemptionPolicy          `json:"preemptionPolicy,omitempty"`
+	RuntimeClassName              *string                           `json:"runtimeClassName,omitempty"`
+	SchedulerName                 string                            `json:"schedulerName,omitempty"`
+	HostAliases                   []corev1.HostAlias                `json:"hostAliases,omitempty"`
+	DNSPolicy                     corev1.DNSPolicy                  `json:"dnsPolicy,omitempty"`
+	DNSConfig                     *corev1.PodDNSConfig              `json:"dnsConfig,omitempty"`
+	Hostname                      string                            `json:"hostname,omitempty"`
+	Subdomain                     string                            `json:"subdomain,omitempty"`
+	ReadinessGates                []corev1.PodReadinessGate         `json:"readinessGates,omitempty"`
+	EnableServiceLinks            *bool                             `json:"enableServiceLinks,omitempty"`
+	PodSecurityContext            *corev1.PodSecurityContext        `json:"podSecurityContext,omitempty"`
+
+	PgBouncer           PgBouncerContainerSpec   `json:"pgbouncer,omitempty"`
+	ExtraInitContainers []corev1.Container       `json:"extraInitContainers,omitempty"`
+	Sidecars            []corev1.Container       `json:"sidecars,omitempty"`
+	Volumes             []corev1.Volume          `json:"volumes,omitempty"`
+	PodDisruptionBudget *PodDisruptionBudgetSpec `json:"podDisruptionBudget,omitempty"`
+}
+
+// TemplateMetadataSpec holds caller-owned labels and annotations. The
+// operator's cluster/role labels are added separately and cannot be replaced.
+type TemplateMetadataSpec struct {
+	Labels      map[string]string `json:"labels,omitempty"`
+	Annotations map[string]string `json:"annotations,omitempty"`
+}
+
+// PgBouncerContainerSpec is the safe tuning surface for the operator-owned
+// PgBouncer container. Image and its required config/socket mounts remain
+// operator-owned, while the listed standard container settings are applied.
+type PgBouncerContainerSpec struct {
+	ImagePullPolicy corev1.PullPolicy           `json:"imagePullPolicy,omitempty"`
+	Command         []string                    `json:"command,omitempty"`
+	Args            []string                    `json:"args,omitempty"`
+	WorkingDir      string                      `json:"workingDir,omitempty"`
+	Env             []corev1.EnvVar             `json:"env,omitempty"`
+	EnvFrom         []corev1.EnvFromSource      `json:"envFrom,omitempty"`
+	Resources       corev1.ResourceRequirements `json:"resources,omitempty"`
+	SecurityContext *corev1.SecurityContext     `json:"securityContext,omitempty"`
+	Lifecycle       *corev1.Lifecycle           `json:"lifecycle,omitempty"`
+	LivenessProbe   *corev1.Probe               `json:"livenessProbe,omitempty"`
+	ReadinessProbe  *corev1.Probe               `json:"readinessProbe,omitempty"`
+	StartupProbe    *corev1.Probe               `json:"startupProbe,omitempty"`
+	VolumeMounts    []corev1.VolumeMount        `json:"volumeMounts,omitempty"`
+}
+
+// PodDisruptionBudgetSpec protects one fixed role Deployment. Exactly one of
+// MinAvailable or MaxUnavailable must be set when this block is present.
+type PodDisruptionBudgetSpec struct {
+	MinAvailable               *intstr.IntOrString                      `json:"minAvailable,omitempty"`
+	MaxUnavailable             *intstr.IntOrString                      `json:"maxUnavailable,omitempty"`
+	UnhealthyPodEvictionPolicy *policyv1.UnhealthyPodEvictionPolicyType `json:"unhealthyPodEvictionPolicy,omitempty"`
 }
 
 // ServicesSpec configures the two fixed Services.
@@ -152,9 +275,36 @@ type ServicesSpec struct {
 	Reader ServiceSpec `json:"reader,omitempty"`
 }
 
-// ServiceSpec is one fixed Service's shape.
+// ServiceSpec is one fixed Service's caller-owned surface. The role selector,
+// cluster IP allocation, and target port stay operator-owned.
 type ServiceSpec struct {
-	Type string `json:"type,omitempty"`
+	Labels                        map[string]string                    `json:"labels,omitempty"`
+	Annotations                   map[string]string                    `json:"annotations,omitempty"`
+	Type                          corev1.ServiceType                   `json:"type,omitempty"`
+	Port                          *int32                               `json:"port,omitempty"`
+	Protocol                      corev1.Protocol                      `json:"protocol,omitempty"`
+	AppProtocol                   *string                              `json:"appProtocol,omitempty"`
+	NodePort                      *int32                               `json:"nodePort,omitempty"`
+	SessionAffinity               corev1.ServiceAffinity               `json:"sessionAffinity,omitempty"`
+	SessionAffinityConfig         *corev1.SessionAffinityConfig        `json:"sessionAffinityConfig,omitempty"`
+	InternalTrafficPolicy         *corev1.ServiceInternalTrafficPolicy `json:"internalTrafficPolicy,omitempty"`
+	ExternalTrafficPolicy         corev1.ServiceExternalTrafficPolicy  `json:"externalTrafficPolicy,omitempty"`
+	LoadBalancerClass             *string                              `json:"loadBalancerClass,omitempty"`
+	LoadBalancerSourceRanges      []string                             `json:"loadBalancerSourceRanges,omitempty"`
+	AllocateLoadBalancerNodePorts *bool                                `json:"allocateLoadBalancerNodePorts,omitempty"`
+	HealthCheckNodePort           *int32                               `json:"healthCheckNodePort,omitempty"`
+	ExternalIPs                   []string                             `json:"externalIPs,omitempty"`
+	IPFamilyPolicy                *corev1.IPFamilyPolicy               `json:"ipFamilyPolicy,omitempty"`
+	IPFamilies                    []corev1.IPFamily                    `json:"ipFamilies,omitempty"`
+	ExternalDNS                   *ExternalDNSSpec                     `json:"externalDNS,omitempty"`
+}
+
+// ExternalDNSSpec renders the provider-neutral external-dns annotations.
+// Provider-specific annotations remain available through ServiceSpec.Annotations.
+type ExternalDNSSpec struct {
+	Hostnames []string `json:"hostnames,omitempty"`
+	Target    string   `json:"target,omitempty"`
+	TTL       *int64   `json:"ttl,omitempty"`
 }
 
 // TopologyPolicySpec holds the normal reader-removal debounce. Both fields

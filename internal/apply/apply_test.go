@@ -4,14 +4,19 @@ package apply
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -61,8 +66,8 @@ func sampleCR() *v1alpha1.PgBouncerAurora {
 			Agent: v1alpha1.AgentSpec{Image: "agent:test"},
 			PgBouncer: v1alpha1.PgBouncerSpec{
 				Image:    "pgbouncer:test",
-				Replicas: &common,
-				Reader:   v1alpha1.RoleOverrideSpec{Replicas: &readers},
+				Workload: v1alpha1.WorkloadSpec{Replicas: &common},
+				Reader:   v1alpha1.RoleOverrideSpec{Workload: v1alpha1.WorkloadSpec{Replicas: &readers}},
 			},
 		},
 	}
@@ -536,4 +541,277 @@ func TestReclaimPodsUIDPrecondition(t *testing.T) {
 	if captured != nil {
 		t.Fatalf("a target without a UID must not set a precondition, got %v", captured)
 	}
+}
+
+func TestEnsureWorkloadsMergesRoleTemplatesAndPDB(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	minReady := int32(7)
+	revisionHistory := int32(4)
+	minAvailable := intstr.FromInt(1)
+	cr.Spec.PgBouncer.Config.PgBouncer = map[string]string{"listen_port": "6432"}
+	cr.Spec.PgBouncer.Workload = v1alpha1.WorkloadSpec{
+		Replicas:             int32Ptr(2),
+		MinReadySeconds:      &minReady,
+		RevisionHistoryLimit: &revisionHistory,
+		DeploymentMetadata: v1alpha1.TemplateMetadataSpec{
+			Labels: map[string]string{"team": "database"},
+		},
+		PodMetadata: v1alpha1.TemplateMetadataSpec{
+			Annotations: map[string]string{"example.com/common": "true"},
+		},
+		NodeSelector:     map[string]string{"topology.kubernetes.io/zone": "ap-northeast-2a"},
+		ImagePullSecrets: []corev1.LocalObjectReference{{Name: "private-registry"}},
+		Volumes:          []corev1.Volume{{Name: "scratch", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}},
+		ExtraInitContainers: []corev1.Container{{
+			Name:         "prepare",
+			Image:        "tool:test",
+			VolumeMounts: []corev1.VolumeMount{{Name: "scratch", MountPath: "/scratch"}},
+		}},
+		Sidecars: []corev1.Container{{
+			Name:         "metrics",
+			Image:        "metrics:test",
+			VolumeMounts: []corev1.VolumeMount{{Name: "scratch", MountPath: "/scratch"}},
+		}},
+		PgBouncer: v1alpha1.PgBouncerContainerSpec{
+			Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}},
+			Env:       []corev1.EnvVar{{Name: "LOG_LEVEL", Value: "info"}},
+			VolumeMounts: []corev1.VolumeMount{{
+				Name: "scratch", MountPath: "/var/lib/pgbouncer-scratch",
+			}},
+		},
+		PodDisruptionBudget: &v1alpha1.PodDisruptionBudgetSpec{MinAvailable: &minAvailable},
+	}
+	readerReplicas := int32(4)
+	cr.Spec.PgBouncer.Reader = v1alpha1.RoleOverrideSpec{
+		Config: v1alpha1.PgBouncerConfigSpec{PgBouncer: map[string]string{"listen_port": "7432"}},
+		Workload: v1alpha1.WorkloadSpec{
+			Replicas: &readerReplicas,
+			PodMetadata: v1alpha1.TemplateMetadataSpec{
+				Labels: map[string]string{"traffic": "read"},
+			},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+
+	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
+		t.Fatalf("ensure workloads: %v", err)
+	}
+
+	writer := deploymentForTest(t, ctx, c, "sample-writer")
+	reader := deploymentForTest(t, ctx, c, "sample-reader")
+	if *writer.Spec.Replicas != 2 || *reader.Spec.Replicas != 4 {
+		t.Fatalf("role replicas = writer:%d reader:%d", *writer.Spec.Replicas, *reader.Spec.Replicas)
+	}
+	if writer.Spec.MinReadySeconds != 7 || writer.Spec.RevisionHistoryLimit == nil || *writer.Spec.RevisionHistoryLimit != 4 {
+		t.Fatalf("deployment rollout fields not rendered: %+v", writer.Spec)
+	}
+	if writer.Labels["team"] != "database" || reader.Spec.Template.Labels["traffic"] != "read" {
+		t.Fatalf("role template metadata did not merge: writer=%#v reader=%#v", writer.Labels, reader.Spec.Template.Labels)
+	}
+	if writer.Spec.Template.Spec.NodeSelector["topology.kubernetes.io/zone"] != "ap-northeast-2a" {
+		t.Fatalf("common pod scheduling fields missing: %#v", writer.Spec.Template.Spec.NodeSelector)
+	}
+	if len(writer.Spec.Template.Spec.InitContainers) != 2 || writer.Spec.Template.Spec.InitContainers[0].Name != "prepare" || writer.Spec.Template.Spec.InitContainers[1].Name != "agent-init" {
+		t.Fatalf("extra init container ordering = %#v", writer.Spec.Template.Spec.InitContainers)
+	}
+	if got := containerForTest(t, reader, "pgbouncer"); got.Ports[0].ContainerPort != 7432 || got.Resources.Requests.Cpu().String() != "100m" {
+		t.Fatalf("reader PgBouncer template = %#v", got)
+	}
+	if len(reader.Spec.Template.Spec.Containers) != 3 || reader.Spec.Template.Spec.Containers[2].Name != "metrics" {
+		t.Fatalf("sidecar ordering = %#v", reader.Spec.Template.Spec.Containers)
+	}
+
+	readerService := &corev1.Service{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "sample-reader"}, readerService); err != nil {
+		t.Fatalf("reader service: %v", err)
+	}
+	if readerService.Spec.Ports[0].Port != 7432 || readerService.Spec.Ports[0].TargetPort.String() != "pgbouncer" {
+		t.Fatalf("reader service must follow the role listen port: %#v", readerService.Spec.Ports[0])
+	}
+
+	for _, name := range []string{"sample-writer-pdb", "sample-reader-pdb"} {
+		pdb := &policyv1.PodDisruptionBudget{}
+		if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: name}, pdb); err != nil {
+			t.Fatalf("pdb %s: %v", name, err)
+		}
+		if pdb.Spec.MinAvailable == nil || pdb.Spec.MinAvailable.IntValue() != 1 {
+			t.Fatalf("pdb %s = %#v", name, pdb.Spec)
+		}
+	}
+}
+
+func TestEnsureWorkloadsRendersFullServiceTemplate(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	port := int32(15432)
+	nodePort := int32(30432)
+	healthCheckNodePort := int32(30555)
+	timeout := int32(120)
+	loadBalancerClass := "example.internal/lb"
+	ttl := int64(60)
+	allocateNodePorts := false
+	internalPolicy := corev1.ServiceInternalTrafficPolicyCluster
+	ipFamilyPolicy := corev1.IPFamilyPolicySingleStack
+	cr.Spec.Services.Writer = v1alpha1.ServiceSpec{
+		Labels:                        map[string]string{"networking": "managed"},
+		Annotations:                   map[string]string{"service.beta.kubernetes.io/example": "enabled"},
+		Type:                          corev1.ServiceTypeLoadBalancer,
+		Port:                          &port,
+		AppProtocol:                   stringPtr("postgresql"),
+		NodePort:                      &nodePort,
+		SessionAffinity:               corev1.ServiceAffinityClientIP,
+		SessionAffinityConfig:         &corev1.SessionAffinityConfig{ClientIP: &corev1.ClientIPConfig{TimeoutSeconds: &timeout}},
+		InternalTrafficPolicy:         &internalPolicy,
+		ExternalTrafficPolicy:         corev1.ServiceExternalTrafficPolicyLocal,
+		LoadBalancerClass:             &loadBalancerClass,
+		LoadBalancerSourceRanges:      []string{"10.0.0.0/8"},
+		AllocateLoadBalancerNodePorts: &allocateNodePorts,
+		HealthCheckNodePort:           &healthCheckNodePort,
+		ExternalIPs:                   []string{"192.0.2.10"},
+		IPFamilyPolicy:                &ipFamilyPolicy,
+		IPFamilies:                    []corev1.IPFamily{corev1.IPv4Protocol},
+		ExternalDNS: &v1alpha1.ExternalDNSSpec{
+			Hostnames: []string{"writer.example.test", "writer-alt.example.test"},
+			Target:    "lb.example.test",
+			TTL:       &ttl,
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+
+	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
+		t.Fatalf("ensure workloads: %v", err)
+	}
+	service := &corev1.Service{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "sample-writer"}, service); err != nil {
+		t.Fatalf("writer service: %v", err)
+	}
+	if service.Spec.Type != corev1.ServiceTypeLoadBalancer || service.Spec.Ports[0].Port != 15432 || service.Spec.Ports[0].NodePort != 30432 {
+		t.Fatalf("service type/port template = %#v", service.Spec)
+	}
+	if service.Spec.Ports[0].AppProtocol == nil || *service.Spec.Ports[0].AppProtocol != "postgresql" {
+		t.Fatalf("app protocol = %#v", service.Spec.Ports[0])
+	}
+	if service.Spec.LoadBalancerClass == nil || *service.Spec.LoadBalancerClass != loadBalancerClass || service.Spec.HealthCheckNodePort != healthCheckNodePort {
+		t.Fatalf("load balancer settings = %#v", service.Spec)
+	}
+	if service.Labels["networking"] != "managed" || service.Annotations[externalDNSHostnameAnnotation] != "writer-alt.example.test,writer.example.test" || service.Annotations[externalDNSTTLAnnotation] != "60" {
+		t.Fatalf("service metadata = labels:%#v annotations:%#v", service.Labels, service.Annotations)
+	}
+	if service.Spec.Selector[LabelCluster] != "sample" || service.Spec.Selector[LabelRole] != contract.RoleWriter || len(service.Spec.Selector) != 2 {
+		t.Fatalf("service selector must stay fixed: %#v", service.Spec.Selector)
+	}
+}
+
+func TestEnsureWorkloadsPreflightRejectsConflictsWithoutWrites(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	cr.Spec.PgBouncer.Reader.Workload.Volumes = []corev1.Volume{{Name: "config"}}
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+
+	err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr))
+	if err == nil || !strings.Contains(err.Error(), "operator-owned") {
+		t.Fatalf("reserved volume error = %v", err)
+	}
+	for _, name := range []string{"sample-writer", "sample-reader"} {
+		for _, object := range []client.Object{&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"}}, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"}}} {
+			if err := c.Get(ctx, client.ObjectKeyFromObject(object), object); !apierrors.IsNotFound(err) {
+				t.Fatalf("invalid bundle must not write %T/%s: %v", object, name, err)
+			}
+		}
+	}
+}
+
+func TestEnsureWorkloadsRejectsUnsafeDeploymentAndServiceTemplates(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*v1alpha1.PgBouncerAurora)
+	}{
+		{
+			name: "recreate strategy",
+			mutate: func(cr *v1alpha1.PgBouncerAurora) {
+				cr.Spec.PgBouncer.Workload.Strategy = &appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType}
+			},
+		},
+		{
+			name: "external name service",
+			mutate: func(cr *v1alpha1.PgBouncerAurora) {
+				cr.Spec.Services.Writer.Type = corev1.ServiceTypeExternalName
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cr := sampleCR()
+			tc.mutate(cr)
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+			if err := EnsureWorkloads(context.Background(), c, cr, targetWorkloadPlan(cr)); err == nil {
+				t.Fatal("invalid template must fail before writes")
+			}
+			writer := &appsv1.Deployment{}
+			err := c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sample-writer"}, writer)
+			if !apierrors.IsNotFound(err) {
+				t.Fatalf("invalid template wrote a deployment: %v", err)
+			}
+		})
+	}
+}
+
+func TestEnsureWorkloadsPreservesAllocatedServiceFields(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	cr.Spec.Services.Writer.Type = corev1.ServiceTypeNodePort
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
+		t.Fatalf("first ensure: %v", err)
+	}
+	service := &corev1.Service{}
+	key := types.NamespacedName{Namespace: "default", Name: "sample-writer"}
+	if err := c.Get(ctx, key, service); err != nil {
+		t.Fatalf("get service: %v", err)
+	}
+	service.Spec.ClusterIP = "10.96.1.12"
+	service.Spec.ClusterIPs = []string{"10.96.1.12"}
+	service.Spec.Ports[0].NodePort = 30432
+	if err := c.Update(ctx, service); err != nil {
+		t.Fatalf("seed allocated fields: %v", err)
+	}
+
+	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
+		t.Fatalf("second ensure: %v", err)
+	}
+	if err := c.Get(ctx, key, service); err != nil {
+		t.Fatalf("get updated service: %v", err)
+	}
+	if service.Spec.ClusterIP != "10.96.1.12" || service.Spec.Ports[0].NodePort != 30432 {
+		t.Fatalf("allocated service fields were lost: %#v", service.Spec)
+	}
+}
+
+func deploymentForTest(t *testing.T, ctx context.Context, c client.Client, name string) *appsv1.Deployment {
+	t.Helper()
+	deployment := &appsv1.Deployment{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: name}, deployment); err != nil {
+		t.Fatalf("get deployment %s: %v", name, err)
+	}
+	return deployment
+}
+
+func containerForTest(t *testing.T, deployment *appsv1.Deployment, name string) corev1.Container {
+	t.Helper()
+	for _, container := range deployment.Spec.Template.Spec.Containers {
+		if container.Name == name {
+			return container
+		}
+	}
+	t.Fatalf("container %s not found", name)
+	return corev1.Container{}
+}
+
+func int32Ptr(value int32) *int32 {
+	return &value
+}
+
+func stringPtr(value string) *string {
+	return &value
 }

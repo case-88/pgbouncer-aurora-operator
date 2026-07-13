@@ -240,34 +240,12 @@ func backendPort(s observe.Snapshot) int32 {
 // . Auth defaults and the admin_users/stats_users merge are
 // the agent's render concern (it reads the manager Secret), not the operator's.
 func mergedSettings(cr *v1alpha1.PgBouncerAurora, role string) map[string]string {
-	override := cr.Spec.PgBouncer.Writer.Config.PgBouncer
-	if role == contract.RoleReader {
-		override = cr.Spec.PgBouncer.Reader.Config.PgBouncer
-	}
-	return mergeMaps(cr.Spec.PgBouncer.Config.PgBouncer, override)
+	return cr.Spec.PgBouncer.ConfigForRole(role).PgBouncer
 }
 
 // mergedDatabase merges the wildcard database options common -> role.
 func mergedDatabase(cr *v1alpha1.PgBouncerAurora, role string) map[string]string {
-	override := cr.Spec.PgBouncer.Writer.Config.Database
-	if role == contract.RoleReader {
-		override = cr.Spec.PgBouncer.Reader.Config.Database
-	}
-	return mergeMaps(cr.Spec.PgBouncer.Config.Database, override)
-}
-
-func mergeMaps(common, override map[string]string) map[string]string {
-	if len(common) == 0 && len(override) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(common)+len(override))
-	for k, v := range common {
-		out[k] = v
-	}
-	for k, v := range override {
-		out[k] = v
-	}
-	return out
+	return cr.Spec.PgBouncer.ConfigForRole(role).Database
 }
 
 // projectStatus composes the status projection from the snapshot and the

@@ -17,8 +17,8 @@ rules:
     resources: ["pgbouncerauroras/status"]
     verbs: ["get", "update", "patch"]
 
-  # The operator owns exactly two Deployments, Services, and ConfigMaps per
-  # CR: <cr>-writer and <cr>-reader.
+  # The operator owns exactly two Deployments, Services, ConfigMaps, and
+  # optional PodDisruptionBudgets per CR: <cr>-writer and <cr>-reader.
   - apiGroups: ["apps"]
     resources: ["deployments"]
     verbs: ["get", "list", "watch", "create", "update"]
@@ -30,6 +30,9 @@ rules:
   - apiGroups: [""]
     resources: ["services", "configmaps"]
     verbs: ["get", "list", "watch", "create", "update"]
+  - apiGroups: ["policy"]
+    resources: ["poddisruptionbudgets"]
+    verbs: ["get", "list", "watch", "create", "update", "delete"]
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "watch", "delete"]
