@@ -2852,10 +2852,10 @@ func TestBlueGreenReaderFallsBackToGreenWriterWhenNoGreenReader(t *testing.T) {
 	}
 }
 
-// When SQL discovery failed, the RDS-reported readers are only
-// published after monitor confirmation, and a deleting RDS instance is
-// never a reader candidate.
-func TestReadersFromRDSRequireConfirmationAndSkipDeleting(t *testing.T) {
+// RDS instance metadata is not a reader-membership source. If SQL discovery
+// did not provide a live reader list, even a reachable RDS instance must not
+// be admitted or published as a reader.
+func TestReadersDoNotUseRDSInstanceListAsMembershipSource(t *testing.T) {
 	s := snapshotWith(func(s *observe.Snapshot) {
 		s.Resource = &v1alpha1.PgBouncerAurora{Spec: v1alpha1.PgBouncerAuroraSpec{
 			TopologyPolicy: v1alpha1.TopologyPolicySpec{RecoveryThreshold: 1},
@@ -2863,7 +2863,8 @@ func TestReadersFromRDSRequireConfirmationAndSkipDeleting(t *testing.T) {
 		s.Resource.Spec.Discovery.Port = 5432
 		// SQL discovery failed: no discovery writer/readers/endpoints.
 		s.Discovery = observe.DiscoveryObservation{Ran: true, Err: "connect timeout"}
-		// RDS stands in with a writer, a healthy reader, and a deleting one.
+		// RDS has a writer, a healthy reader, and a deleting instance, but it
+		// cannot stand in for the missing live SQL membership result.
 		s.RDS = observe.RDSObservation{
 			Outcome: observe.RDSOutcomeSuccess, Writer: "db-1",
 			Instances: map[string]observe.RDSInstance{
@@ -2876,8 +2877,8 @@ func TestReadersFromRDSRequireConfirmationAndSkipDeleting(t *testing.T) {
 			"db-1": {Reachable: true},
 			"db-2": {Reachable: true, ReadOnly: true}, // confirmed reader
 		}}
-		// db-2's recovery streak already spans the recovery time floor, so
-		// this pass's one confirmation (threshold 1) promotes it.
+		// db-2 is reachable, but that is insufficient without live SQL
+		// membership evidence.
 		recovering := metav1.NewTime(s.Now.Add(-6 * time.Second))
 		s.Resource.Status.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{
 			"db-2": {Phase: v1alpha1.HealthUnknown, RecoveringSince: &recovering},
@@ -2886,13 +2887,15 @@ func TestReadersFromRDSRequireConfirmationAndSkipDeleting(t *testing.T) {
 	})
 	ev := DecideEvidence(s)
 	for _, r := range ev.Readers {
-		if r == "db-9" {
-			t.Fatalf("a deleting RDS instance must not be a reader candidate: %v", ev.Readers)
+		if r == "db-2" || r == "db-9" {
+			t.Fatalf("RDS instances must not become reader candidates: %v", ev.Readers)
 		}
 	}
 	verdict := DecideReaders(s, ev, RoleTarget{Publish: true, Desired: contract.Desired{BackendHosts: []string{"db-1.rds"}}}, WriterVerdict{})
-	if len(verdict.Target.Desired.BackendHosts) != 1 || verdict.Target.Desired.BackendHosts[0] != "db-2.rds" {
-		t.Fatalf("bootstrap must publish only the monitor-confirmed reader: %v", verdict.Target.Desired.BackendHosts)
+	for _, host := range verdict.Target.Desired.BackendHosts {
+		if host == "db-2.rds" || host == "db-9.rds" {
+			t.Fatalf("RDS instances must not be published as readers: %v", verdict.Target.Desired.BackendHosts)
+		}
 	}
 }
 

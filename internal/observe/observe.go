@@ -103,6 +103,17 @@ type ObservationTrigger struct {
 	MonitorTargets map[string]string
 }
 
+// DiscoverySource identifies how the SQL topology facts in a Snapshot were
+// obtained. Cached facts can preserve an already accepted topology, but they
+// cannot create a new source-0 or reader-admission fact.
+type DiscoverySource string
+
+const (
+	DiscoverySourceNone   DiscoverySource = "None"
+	DiscoverySourceLive   DiscoverySource = "Live"
+	DiscoverySourceCached DiscoverySource = "Cached"
+)
+
 // ObservationTriggerSource transfers the scheduler's one-shot monitor due
 // fact to the snapshot assembled for a reconcile. A nil source keeps direct
 // observer tests self-contained by monitoring every call.
@@ -185,6 +196,13 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	}
 	if o.SQL != nil && trigger.DiscoveryDue {
 		s.Discovery = <-discoveryDone
+		s.Discovery.Source = DiscoverySourceLive
+		if s.Discovery.Err == "" {
+			s.Discovery.ObservedAt = s.Now
+		}
+	}
+	if o.SQL == nil || !trigger.DiscoveryDue {
+		s.Discovery = o.mergeDiscoveryCache(cr, s.Discovery, s.Now)
 	}
 	// Ordinary passes read status.rds only. An open Blue/Green window receives
 	// a current supplemental observation, but a Busy/Skipped urgent request must not
@@ -236,6 +254,45 @@ func (o Observer) observationTrigger(cr *v1alpha1.PgBouncerAurora) ObservationTr
 	})
 }
 
+// mergeDiscoveryCache carries the last accepted SQL topology across a pass
+// that did not run discovery. A live failure remains a failure fact and is
+// never papered over with the checkpoint.
+func (o Observer) mergeDiscoveryCache(cr *v1alpha1.PgBouncerAurora, live DiscoveryObservation, now time.Time) DiscoveryObservation {
+	if live.Source == DiscoverySourceLive || live.Ran {
+		return live
+	}
+	if cr == nil || cr.Status.Topology.LastDiscovery.ObservedAt == nil {
+		return live
+	}
+	interval := o.DiscoveryInterval
+	if interval <= 0 {
+		interval = 3 * time.Second
+	}
+	if now.Sub(cr.Status.Topology.LastDiscovery.ObservedAt.Time) >= 3*interval {
+		return live
+	}
+	checkpoint := cr.Status.Topology.LastDiscovery
+	return DiscoveryObservation{
+		Ran:       true,
+		Source:    DiscoverySourceCached,
+		Writer:    checkpoint.Writer,
+		Readers:   append([]string(nil), checkpoint.Readers...),
+		Endpoints: copyStringMap(checkpoint.Endpoints),
+		Port:      checkpoint.Port,
+	}
+}
+
+func copyStringMap(in map[string]string) map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for key, value := range in {
+		out[key] = value
+	}
+	return out
+}
+
 // observeReaderAdmissionRDS asks for one urgent control-plane view only after
 // discovery and monitor observed a healthy, not-yet-published reader. Observe
 // owns this bounded read; control receives only the resulting fact.
@@ -261,7 +318,7 @@ func blueGreenWindowOpen(cr *v1alpha1.PgBouncerAurora) bool {
 // narrower than control's membership predicate. It identifies a new healthy
 // discovery member only; control still decides whether it may join.
 func readerAdmissionNeedsUrgent(s Snapshot) bool {
-	if s.Published.Err != "" || !s.Discovery.Ran || s.Discovery.Err != "" || !s.Monitor.Ran {
+	if s.Published.Err != "" || !s.Discovery.DiscoveryLive() || !s.Monitor.Ran {
 		return false
 	}
 	if s.RDS.Outcome != RDSOutcomeBusy && s.RDS.Outcome != RDSOutcomeSkipped {
@@ -750,8 +807,10 @@ func (m ManagerSelfObservation) CanAuthorizeUpgrade() bool {
 // the topology is, plus who answered (a first success is never promoted
 // to absolute truth without the answering identity).
 type DiscoveryObservation struct {
-	Ran bool
-	Err string
+	Ran        bool
+	Err        string
+	Source     DiscoverySource
+	ObservedAt time.Time
 	// Endpoint is the address discovery connected to; ServerIdentity is
 	// the answering server's self-reported identity.
 	Endpoint       string
@@ -765,6 +824,28 @@ type DiscoveryObservation struct {
 	Port      int32
 	// Switchover is the source-0 read from the same answering server.
 	Switchover SwitchoverCheck
+}
+
+// DiscoveryAvailable reports whether this pass has an accepted SQL topology
+// fact, whether from live discovery or a fresh durable checkpoint.
+func (d DiscoveryObservation) DiscoveryAvailable() bool {
+	if d.Err != "" || d.Writer == "" {
+		return false
+	}
+	return d.Source == DiscoverySourceLive || d.Source == DiscoverySourceCached || (d.Source == "" && d.Ran)
+}
+
+// DiscoveryLive reports whether this pass actually ran SQL successfully.
+// Cached discovery must not be used for source-0 or new-membership facts.
+func (d DiscoveryObservation) DiscoveryLive() bool {
+	return d.Err == "" && d.Writer != "" && (d.Source == DiscoverySourceLive || (d.Source == "" && d.Ran))
+}
+
+// DiscoveryAttemptedLive reports that the SQL lane ran, even when its result
+// was empty or failed. Blue/Green source 0 uses this to distinguish a live
+// source check from a cached or unscheduled pass.
+func (d DiscoveryObservation) DiscoveryAttemptedLive() bool {
+	return d.Source == DiscoverySourceLive || (d.Source == "" && d.Ran)
 }
 
 // SwitchoverCheck is source 0: the blue/green fast-switchover metadata

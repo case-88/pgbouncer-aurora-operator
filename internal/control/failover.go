@@ -110,7 +110,7 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	// window and no observed writer change, this scenario remains Stable.
 	if blueGreen.OwnsWriter && !blueGreen.Suspected {
 		writerChanged := s.Published.Writer.Exists &&
-			(s.Discovery.Writer != "" && currentName != s.Discovery.Writer ||
+			(s.Discovery.DiscoveryAvailable() && s.Discovery.Writer != "" && currentName != s.Discovery.Writer ||
 				s.RDS.Writer != "" && currentName != s.RDS.Writer)
 		if verdict.WindowOpen || writerChanged {
 			verdict.Phase = v1alpha1.FailoverHeld
@@ -124,7 +124,7 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	// instead of letting an older status.rds cache re-arbitrate the writer.
 	// A current successful SQL pass, or an actionable RDS+direct-monitor
 	// verdict for another writer, still follows the normal path below.
-	discoveryCurrent := s.Discovery.Ran && s.Discovery.Err == ""
+	discoveryCurrent := s.Discovery.DiscoveryAvailable()
 	if verdict.WindowOpen && !discoveryCurrent && !proceedable(evidence) {
 		switch currentName {
 		case verdict.NewWriter:
@@ -409,7 +409,7 @@ func drainMillis(s observe.Snapshot) int {
 // source: SQL discovery named it, or the monitor confirmed it reachable and
 // writable. RDS is auxiliary and cannot drive a switch alone.
 func writerCorroborated(s observe.Snapshot, name string) bool {
-	if s.Discovery.Ran && s.Discovery.Err == "" && s.Discovery.Writer == name {
+	if s.Discovery.DiscoveryAvailable() && s.Discovery.Writer == name {
 		return true
 	}
 	if s.Monitor.Ran {

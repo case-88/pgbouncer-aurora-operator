@@ -5459,6 +5459,25 @@ spec:
                           type: integer
                       type: object
                     type: object
+                  lastDiscovery:
+                    properties:
+                      endpoints:
+                        additionalProperties:
+                          type: string
+                        type: object
+                      observedAt:
+                        format: date-time
+                        type: string
+                      port:
+                        format: int32
+                        type: integer
+                      readers:
+                        items:
+                          type: string
+                        type: array
+                      writer:
+                        type: string
+                    type: object
                   readers:
                     items:
                       type: string

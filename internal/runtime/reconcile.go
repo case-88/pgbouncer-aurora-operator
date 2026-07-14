@@ -82,6 +82,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	if _, cacheErr := apply.WriteDiscoveryCache(ctx, r.applyClient(), cr, snapshot.Discovery); cacheErr != nil {
+		log.FromContext(ctx).Error(cacheErr, "write discovery cache")
+	}
 
 	// The one judgment call, then the one execution call. apply.Apply runs
 	// the Decision's ordered, durable steps; nothing here looks at the

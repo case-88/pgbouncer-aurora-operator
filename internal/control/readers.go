@@ -297,14 +297,16 @@ func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	// created ourselves. A writable "reader" is deliberately excluded
 	// too: that is a writer identity question and belongs to the
 	// failover scenario.
-	for _, name := range evidence.Readers {
-		if _, listed := current[name]; listed {
-			continue
+	if s.Discovery.DiscoveryLive() {
+		for _, name := range evidence.Readers {
+			if _, listed := current[name]; listed {
+				continue
+			}
+			if !readerAdmissionAllowed(s, name, failover, health) {
+				continue
+			}
+			joining[name] = true
 		}
-		if !readerAdmissionAllowed(s, name, failover, health) {
-			continue
-		}
-		joining[name] = true
 	}
 
 	// Build the next membership. Removal first, then joins, so a pass
@@ -381,14 +383,14 @@ type readerMemberVerdict struct {
 // must never erase that member before the next direct probe can decide it.
 func decideReaderMembers(s observe.Snapshot, current map[string]string, failover WriterVerdict, health HealthVerdict) readerMemberVerdict {
 	prior := s.Resource.Status.Topology.Streaks
-	discoveryCurrent := s.Discovery.Ran && s.Discovery.Err == ""
+	discoveryLive := s.Discovery.DiscoveryLive()
 	members := map[string]bool{}
 	for _, name := range s.Resource.Status.Topology.Readers {
 		if name != "" {
 			members[name] = true
 		}
 	}
-	if discoveryCurrent {
+	if discoveryLive {
 		// A published reader may predate this status field. Fold it in only
 		// while a successful SQL discovery is available: an agent-only or
 		// monitor-only pass must not manufacture durable members from the
@@ -402,7 +404,7 @@ func decideReaderMembers(s observe.Snapshot, current map[string]string, failover
 	}
 
 	discovered := map[string]bool{}
-	if discoveryCurrent {
+	if discoveryLive {
 		for _, name := range s.Discovery.Readers {
 			if name == "" || name == s.Discovery.Writer || greenClonePattern.MatchString(name) {
 				continue
@@ -430,7 +432,7 @@ func decideReaderMembers(s observe.Snapshot, current map[string]string, failover
 			removed[name] = true
 			continue
 		}
-		if !discoveryCurrent || protectedByFailover {
+		if !discoveryLive || protectedByFailover {
 			if count := prior.ReaderMissing[name]; count > 0 {
 				missing[name] = count
 			}
@@ -464,14 +466,11 @@ func decideReaderMembers(s observe.Snapshot, current map[string]string, failover
 }
 
 func currentTopologyWriter(s observe.Snapshot) string {
-	if s.Discovery.Ran && s.Discovery.Err == "" && s.Discovery.Writer != "" {
+	if s.Discovery.DiscoveryAvailable() && s.Discovery.Writer != "" {
 		return s.Discovery.Writer
 	}
 	if s.Resource != nil && s.Resource.Status.Topology.Writer != "" {
 		return s.Resource.Status.Topology.Writer
-	}
-	if s.RDS.Outcome == observe.RDSOutcomeSuccess {
-		return s.RDS.Writer
 	}
 	return ""
 }

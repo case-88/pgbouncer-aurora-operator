@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -56,6 +57,42 @@ func WriteRDSCache(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerA
 	}
 	result.Changed = true
 	return result, nil
+}
+
+// WriteDiscoveryCache persists only a successful live SQL topology result.
+// Cached, skipped, and failed observations must never refresh this checkpoint
+// or turn a partial pass into a new SQL truth.
+func WriteDiscoveryCache(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, observation observe.DiscoveryObservation) (bool, error) {
+	if observation.Source != observe.DiscoverySourceLive || observation.Err != "" || observation.Writer == "" {
+		return false, nil
+	}
+	if observation.ObservedAt.IsZero() {
+		return false, fmt.Errorf("live discovery has no observation timestamp")
+	}
+	fresh := &v1alpha1.PgBouncerAurora{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}, fresh); err != nil {
+		return false, fmt.Errorf("read cr for discovery cache: %w", err)
+	}
+	if err := ensureSameResource(cr, fresh); err != nil {
+		return false, err
+	}
+	observedAt := metav1.NewTime(observation.ObservedAt)
+	next := v1alpha1.DiscoveryStatus{
+		Writer:     observation.Writer,
+		Readers:    append([]string(nil), observation.Readers...),
+		Endpoints:  copyStringMap(observation.Endpoints),
+		Port:       observation.Port,
+		ObservedAt: &observedAt,
+	}
+	if equality.Semantic.DeepEqual(fresh.Status.Topology.LastDiscovery, next) {
+		return false, nil
+	}
+	base := fresh.DeepCopy()
+	fresh.Status.Topology.LastDiscovery = next
+	if err := c.Status().Patch(ctx, fresh, client.MergeFrom(base)); err != nil {
+		return false, fmt.Errorf("write discovery cache: %w", err)
+	}
+	return true, nil
 }
 
 // WriteCheckpoint durably records the window facts — topology health/streaks
@@ -121,6 +158,9 @@ func WriteStatus(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAur
 	// concurrent narrow patch. A full projection is never allowed to carry an
 	// older cache read into an Update and erase that fact.
 	projected.RDS = fresh.Status.RDS
+	// lastDiscovery belongs to the narrow SQL cache writer. Preserve the latest
+	// checkpoint across the full projection for the same reason as status.rds.
+	projected.Topology.LastDiscovery = fresh.Status.Topology.LastDiscovery
 	// status.operatorClaim belongs to the runtime ownership subsystem. It is
 	// observation-only and never part of control's projection, so preserve the
 	// live acquire/takeover record across every full status write.

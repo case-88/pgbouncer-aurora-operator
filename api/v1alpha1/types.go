@@ -436,11 +436,26 @@ type TopologyStatus struct {
 	Writer     string   `json:"writer,omitempty"`
 	Readers    []string `json:"readers,omitempty"`
 	Conflicts  []string `json:"conflicts,omitempty"`
+	// LastDiscovery is the most recent successful SQL topology observation.
+	// It is the only durable source for carrying SQL truth across a pass that
+	// did not run discovery; RDS metadata never populates or refreshes it.
+	LastDiscovery DiscoveryStatus `json:"lastDiscovery,omitempty"`
 	// Health contains the durable direct-monitor state for each observed
 	// instance. Its counters are the explicit decision-input exception to the
 	// status projection rule, so a restart does not reset a threshold.
 	Health  map[string]InstanceHealthStatus `json:"health,omitempty"`
 	Streaks StreaksStatus                   `json:"streaks,omitempty"`
+}
+
+// DiscoveryStatus is the durable checkpoint of a successful SQL discovery.
+// ObservedAt is the live SQL observation time and is never restamped when
+// this value is reused from status.
+type DiscoveryStatus struct {
+	Writer     string            `json:"writer,omitempty"`
+	Readers    []string          `json:"readers,omitempty"`
+	Endpoints  map[string]string `json:"endpoints,omitempty"`
+	Port       int32             `json:"port,omitempty"`
+	ObservedAt *metav1.Time      `json:"observedAt,omitempty"`
 }
 
 // HealthPhase is the direct-monitor health vocabulary. It is projected for

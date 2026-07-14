@@ -62,7 +62,7 @@ func DecideEvidence(s observe.Snapshot) EvidenceVerdict {
 	verdict := EvidenceVerdict{Confidence: ConfidenceUnknown}
 
 	sqlWriter := ""
-	if s.Discovery.Ran && s.Discovery.Err == "" {
+	if s.Discovery.DiscoveryAvailable() {
 		sqlWriter = s.Discovery.Writer
 	}
 	rdsWriter := ""
@@ -158,18 +158,8 @@ func DecideEvidence(s observe.Snapshot) EvidenceVerdict {
 func agreedReaders(s observe.Snapshot, writer string) []string {
 	var candidates []string
 	switch {
-	case s.Discovery.Ran && s.Discovery.Err == "":
+	case s.Discovery.DiscoveryAvailable():
 		candidates = s.Discovery.Readers
-	case s.RDS.Outcome == observe.RDSOutcomeSuccess:
-		for name, instance := range s.RDS.Instances {
-			// A deleting/deleted instance is not a reader candidate: the RDS
-			// list carries instances on their way out, and
-			// adding one to the backend routes reads at a dying server.
-			if name == writer || rdsInstanceLeaving(instance.Status) {
-				continue
-			}
-			candidates = append(candidates, name)
-		}
 	}
 	readers := make([]string, 0, len(candidates))
 	for _, name := range candidates {

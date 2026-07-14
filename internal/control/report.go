@@ -243,6 +243,7 @@ func reportDebugEvents(s observe.Snapshot, d Decision) []logging.Event {
 		"candidateWriter", d.Evidence.CandidateWriter,
 		"readers", strings.Join(d.Evidence.Readers, ","),
 		"discoveryRan", s.Discovery.Ran,
+		"discoverySource", s.Discovery.Source,
 		"monitorRan", s.Monitor.Ran,
 		"rdsOutcome", s.RDS.Outcome,
 		"rdsFromCache", s.RDS.FromCache,

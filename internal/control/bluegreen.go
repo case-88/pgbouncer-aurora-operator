@@ -88,7 +88,10 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	// pass; source 2 is the monitor seeing a green writer open for writes
 	// (measured +11.2s — the switch is undeniably underway). Any one of
 	// them is a strong truth for entry (entry OR, three sources).
-	source0 := s.Discovery.Switchover.Status
+	source0 := ""
+	if s.Discovery.DiscoveryAttemptedLive() {
+		source0 = s.Discovery.Switchover.Status
+	}
 	// Source 2: a green writer answering writable. The clone-name pattern
 	// catches it without any RDS view; the named green writer (fresh or
 	// from the durable record) catches it precisely, even on a Skipped pass.
@@ -709,7 +712,10 @@ func source1WriteLock(s observe.Snapshot) bool {
 // writable, reachable new writer wins;
 // anything less keeps the current anchor.
 func reanchorSource(s observe.Snapshot, evidence EvidenceVerdict, current string) string {
-	writer := s.Discovery.Writer
+	writer := s.Resource.Status.Topology.Writer
+	if s.Discovery.DiscoveryAvailable() && s.Discovery.Writer != "" {
+		writer = s.Discovery.Writer
+	}
 	if writer == "" || writer == instanceNameOf(current) {
 		return current
 	}
