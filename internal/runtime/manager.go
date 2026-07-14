@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -52,9 +53,9 @@ func (r *Reconciler) SetupWithManager(manager ctrl.Manager) error {
 		Owns(&corev1.Service{}).
 		Owns(&policyv1.PodDisruptionBudget{}).
 		Owns(&corev1.ConfigMap{}).
+		WithLogConstructor(reconcileLogConstructor(ctrl.Log)).
 		WithOptions(controller.Options{
 			MaxConcurrentReconciles: workers,
-			Logger:                  ctrl.Log.WithName("runtime.reconcile"),
 		})
 	// The status page is a read-only cache view, so every manager Pod serves
 	// it. Its runnable owns the one CR-list refresh; registration belongs here
@@ -86,6 +87,19 @@ func (r *Reconciler) SetupWithManager(manager ctrl.Manager) error {
 		}
 	}
 	return b.Complete(scopedReconciler(r.WatchNames, r))
+}
+
+// reconcileLogConstructor is the single source of reconcile log identity.
+// The builder installs this logger into the request context before calling the
+// reconciler, so every downstream log.FromContext call inherits both fields.
+func reconcileLogConstructor(base logr.Logger) func(*reconcile.Request) logr.Logger {
+	return func(request *reconcile.Request) logr.Logger {
+		logger := base.WithName("runtime.reconcile")
+		if request != nil {
+			logger = logger.WithValues("cr", request.Name)
+		}
+		return logger
+	}
 }
 
 // scopedReconciler drops any request whose CR name is outside

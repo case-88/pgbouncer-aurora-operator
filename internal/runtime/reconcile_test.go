@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
@@ -47,6 +48,50 @@ func TestSharedLogFormatsExposeSourceAndCapHighLevels(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestReconcileLogConstructorExposesSourceAndCR(t *testing.T) {
+	for _, format := range []logging.Format{logging.FormatPlain, logging.FormatJSON} {
+		output := encodeReconcileLogEntry(t, format, "pg-poc")
+		if format == logging.FormatPlain {
+			if !strings.Contains(output, "  INFO   runtime.reconcile  [pg-poc]  test event") {
+				t.Fatalf("plain output = %q", output)
+			}
+			continue
+		}
+		if !strings.Contains(output, `"source":"runtime.reconcile"`) ||
+			!strings.Contains(output, `"cr":"pg-poc"`) {
+			t.Fatalf("json output = %q", output)
+		}
+	}
+}
+
+func encodeReconcileLogEntry(t *testing.T, format logging.Format, crName string) string {
+	t.Helper()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("create log pipe: %v", err)
+	}
+	previous := os.Stderr
+	os.Stderr = writer
+	defer func() { os.Stderr = previous }()
+
+	logger := reconcileLogConstructor(logging.New(format, false))(&reconcile.Request{
+		NamespacedName: types.NamespacedName{Name: crName},
+	})
+	logger.Info("test event")
+	os.Stderr = previous
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close log writer: %v", err)
+	}
+	raw, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatalf("read log output: %v", err)
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatalf("close log reader: %v", err)
+	}
+	return string(raw)
 }
 
 func encodeSyntheticLogEntry(t *testing.T, format logging.Format, source string, level zapcore.Level) string {

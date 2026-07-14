@@ -85,7 +85,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// the Decision's ordered, durable steps; nothing here looks at the
 	// snapshot or assembles scenario order.
 	decision := control.Decide(snapshot)
-	reconcileLogger := log.FromContext(ctx).WithValues("cr", cr.Name)
+	reconcileLogger := log.FromContext(ctx)
 	rdsLogger := log.Log.WithName("observe.rds").WithValues("cr", cr.Name)
 	cacheWrite, cacheErr := apply.WriteRDSCache(ctx, r.applyClient(), cr, snapshot.RDS)
 	if cacheErr != nil {
