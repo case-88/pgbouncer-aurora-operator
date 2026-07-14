@@ -5321,7 +5321,6 @@ spec:
                     - Settling
                     - Settled
                     - Held
-                    - Publishing
                     type: string
                   switchedAt:
                     format: date-time

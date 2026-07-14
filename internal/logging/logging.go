@@ -122,19 +122,43 @@ func (e *plainEncoder) EncodeEntry(entry zapcore.Entry, fields []zapcore.Field) 
 		}
 	}
 
-	delete(merged, "namespace")
+	resourceContext := valueString(merged["controllerKind"]) == "PgBouncerAurora"
+	if _, ok := merged["PgBouncerAurora"]; ok {
+		resourceContext = true
+	}
 	subjectKey := ""
 	if _, ok := merged["cr"]; ok {
 		subjectKey = "cr"
 	} else if _, ok := merged["cluster"]; ok {
 		subjectKey = "cluster"
+	} else if resourceContext {
+		if _, ok := merged["name"]; ok {
+			subjectKey = "name"
+		}
 	}
+	subject := ""
 	if subjectKey != "" {
-		line.AppendString("[")
-		line.AppendString(valueString(merged[subjectKey]))
-		line.AppendString("]  ")
-		delete(merged, subjectKey)
+		subject = valueString(merged[subjectKey])
 	}
+	for _, key := range []string{
+		"namespace",
+		"controller",
+		"controllerGroup",
+		"controllerKind",
+		"PgBouncerAurora",
+		"reconcileID",
+	} {
+		delete(merged, key)
+	}
+	if resourceContext {
+		delete(merged, "name")
+	}
+	if subject != "" {
+		line.AppendString("[")
+		line.AppendString(subject)
+		line.AppendString("]  ")
+	}
+	delete(merged, subjectKey)
 
 	line.AppendString(entry.Message)
 	if detail, ok := merged["detail"]; ok {

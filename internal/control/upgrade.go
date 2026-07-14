@@ -466,16 +466,15 @@ func agentUpgradeEvents(s observe.Snapshot, compatibility AgentContractVerdict, 
 	var events []logging.Event
 	if compatibility.Freeze && contractProblemChanged(s, compatibility.Phase) {
 		events = append(events, logging.Event{
-			Summary: "agent contract incompatible",
+			Summary: "agent contract incompatible: " + string(compatibility.Phase),
 			Detail:  "No safe contract dialect is available, so normal control mutation is frozen.",
-			Attrs:   append([]any{"phase", string(compatibility.Phase)}, attrs...),
+			Attrs:   attrs,
 			Err:     errors.New(compatibility.Message),
 		})
 	}
 
 	prior := s.Resource.Status.AgentUpgrade
-	switch {
-	case s.UpgradeTrigger.AllowsCheck() && upgrade.Policy == v1alpha1.AgentUpgradeNone:
+	if s.UpgradeTrigger.AllowsCheck() && upgrade.Policy == v1alpha1.AgentUpgradeNone {
 		if roles := agentImageDriftRoles(s.Workloads, upgrade.TargetImage); len(roles) > 0 {
 			events = append(events, logging.Event{
 				Summary: "agent image drift observed",
@@ -486,28 +485,38 @@ func agentUpgradeEvents(s observe.Snapshot, compatibility AgentContractVerdict, 
 				),
 			})
 		}
-	case upgrade.Started && upgrade.Phase != v1alpha1.AgentUpgradePhaseComplete:
-		deployments := "writer,reader"
-		if upgrade.Policy == v1alpha1.AgentUpgradeSmart {
-			deployments = upgrade.Current
+	}
+
+	next := projectAgentUpgrade(s, upgrade)
+	from := upgradePhaseOrNone(prior.Phase)
+	to := upgradePhaseOrNone(next.Phase)
+	if from != to && (upgrade.Started || activeAgentUpgrade(prior) || activeAgentUpgrade(next)) {
+		detail := "The authorized image campaign moved to a new phase."
+		switch to {
+		case v1alpha1.AgentUpgradePhaseComplete:
+			detail = "The authorized image campaign converged on both fixed deployments."
+		case v1alpha1.AgentUpgradePhaseWaitingForConvergence:
+			detail = "The selected deployment is waiting for Ready Pods and compatible generation acknowledgements."
+		case v1alpha1.AgentUpgradePhaseBlocked:
+			detail = "The authorized image campaign cannot advance safely."
 		}
 		events = append(events, logging.Event{
-			Summary: "agent upgrade started",
-			Detail:  "An authorized image campaign selected its first deployment change.",
+			Summary: "agent upgrade phase changed: " + string(from) + " -> " + string(to),
+			Detail:  detail,
 			Attrs: append(attrs,
-				"phase", string(upgrade.Phase),
-				"deployments", deployments,
+				"current", next.Current,
+				"blockedReason", next.BlockedReason,
 			),
-		})
-	case activeAgentUpgrade(prior) && prior.Phase != v1alpha1.AgentUpgradePhaseComplete &&
-		upgrade.Phase == v1alpha1.AgentUpgradePhaseComplete:
-		events = append(events, logging.Event{
-			Summary: "agent upgrade completed",
-			Detail:  "The authorized image campaign converged on both fixed deployments.",
-			Attrs:   attrs,
 		})
 	}
 	return events
+}
+
+func upgradePhaseOrNone(phase v1alpha1.AgentUpgradePhase) v1alpha1.AgentUpgradePhase {
+	if phase == "" {
+		return v1alpha1.AgentUpgradePhaseNone
+	}
+	return phase
 }
 
 func contractProblemChanged(s observe.Snapshot, phase AgentContractPhase) bool {

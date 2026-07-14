@@ -540,18 +540,17 @@ type TransitionStatus struct {
 // Detected = a writer-change signal is visible but the corroboration gate
 // has not passed, so nothing moved. (No Verifying: a corroborated change
 // switches on its first pass — there is no counting stage.)
-// +kubebuilder:validation:Enum=Stable;Detected;Switching;Waiting;Settling;Settled;Held;Publishing
+// +kubebuilder:validation:Enum=Stable;Detected;Switching;Waiting;Settling;Settled;Held
 type FailoverPhase string
 
 const (
-	FailoverStable     FailoverPhase = "Stable"
-	FailoverDetected   FailoverPhase = "Detected"
-	FailoverSwitching  FailoverPhase = "Switching"
-	FailoverWaiting    FailoverPhase = "Waiting"
-	FailoverSettling   FailoverPhase = "Settling"
-	FailoverSettled    FailoverPhase = "Settled"
-	FailoverHeld       FailoverPhase = "Held"
-	FailoverPublishing FailoverPhase = "Publishing"
+	FailoverStable    FailoverPhase = "Stable"
+	FailoverDetected  FailoverPhase = "Detected"
+	FailoverSwitching FailoverPhase = "Switching"
+	FailoverWaiting   FailoverPhase = "Waiting"
+	FailoverSettling  FailoverPhase = "Settling"
+	FailoverSettled   FailoverPhase = "Settled"
+	FailoverHeld      FailoverPhase = "Held"
 )
 
 // BlueGreenPhase is the blue/green scenario's display vocabulary.

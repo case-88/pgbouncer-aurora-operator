@@ -34,14 +34,13 @@ type (
 )
 
 const (
-	FailoverStable     = v1alpha1.FailoverStable
-	FailoverDetected   = v1alpha1.FailoverDetected
-	FailoverSwitching  = v1alpha1.FailoverSwitching
-	FailoverWaiting    = v1alpha1.FailoverWaiting
-	FailoverSettling   = v1alpha1.FailoverSettling
-	FailoverSettled    = v1alpha1.FailoverSettled
-	FailoverHeld       = v1alpha1.FailoverHeld
-	FailoverPublishing = v1alpha1.FailoverPublishing
+	FailoverStable    = v1alpha1.FailoverStable
+	FailoverDetected  = v1alpha1.FailoverDetected
+	FailoverSwitching = v1alpha1.FailoverSwitching
+	FailoverWaiting   = v1alpha1.FailoverWaiting
+	FailoverSettling  = v1alpha1.FailoverSettling
+	FailoverSettled   = v1alpha1.FailoverSettled
+	FailoverHeld      = v1alpha1.FailoverHeld
 
 	BlueGreenPrepared  = v1alpha1.BlueGreenPrepared
 	BlueGreenSuspected = v1alpha1.BlueGreenSuspected
@@ -377,13 +376,12 @@ func statusChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus)
 		if before.Phase == instance.Phase {
 			continue
 		}
+		from := string(healthPhaseOrUnknown(before.Phase))
+		to := string(healthPhaseOrUnknown(instance.Phase))
 		events = append(events, logging.Event{
-			Summary: "instance health changed",
+			Summary: "instance health changed: " + name + " " + from + " -> " + to,
 			Detail:  "The direct-monitor streak crossed its threshold and the durable health verdict moved.",
 			Attrs: []any{
-				"instance", name,
-				"from", string(healthPhaseOrUnknown(before.Phase)),
-				"to", string(healthPhaseOrUnknown(instance.Phase)),
 				"failureStreak", instance.FailureStreak,
 				"recoveryStreak", instance.RecoveryStreak,
 				"failureThreshold", failureThreshold,
@@ -393,24 +391,24 @@ func statusChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus)
 	}
 
 	if phaseOrStable(prior.Failover.Phase) != phaseOrStable(next.Failover.Phase) {
+		from := string(phaseOrStable(prior.Failover.Phase))
+		to := string(phaseOrStable(next.Failover.Phase))
 		events = append(events, logging.Event{
-			Summary: "failover phase changed",
+			Summary: "failover phase changed: " + from + " -> " + to,
 			Detail:  "The failover scenario moved to a new phase.",
 			Attrs: []any{
-				"from", string(phaseOrStable(prior.Failover.Phase)),
-				"to", string(phaseOrStable(next.Failover.Phase)),
 				"oldWriter", next.Failover.OldWriter,
 				"newWriter", next.Failover.NewWriter,
 			},
 		})
 	}
 	if prior.BlueGreen.Phase != next.BlueGreen.Phase {
+		from := phaseLabel(string(prior.BlueGreen.Phase), "None")
+		to := phaseLabel(string(next.BlueGreen.Phase), "None")
 		events = append(events, logging.Event{
-			Summary: "blue/green phase changed",
+			Summary: "blue/green phase changed: " + from + " -> " + to,
 			Detail:  "The blue/green scenario moved to a new phase.",
 			Attrs: []any{
-				"from", string(prior.BlueGreen.Phase),
-				"to", string(next.BlueGreen.Phase),
 				"source", next.BlueGreen.Source,
 				"target", next.BlueGreen.PhysicalTarget,
 				"committed", next.BlueGreen.CommittedCoordinate,
@@ -418,14 +416,23 @@ func statusChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus)
 		})
 	}
 	if fallbackPhaseOrInactive(prior.Fallback.Phase) != fallbackPhaseOrInactive(next.Fallback.Phase) {
+		from := string(fallbackPhaseOrInactive(prior.Fallback.Phase))
+		to := string(fallbackPhaseOrInactive(next.Fallback.Phase))
 		events = append(events, logging.Event{
-			Summary: "reader fallback phase changed",
+			Summary: "reader fallback phase changed: " + from + " -> " + to,
 			Detail:  "The reader list's writer-fallback state moved.",
 			Attrs: []any{
-				"from", string(fallbackPhaseOrInactive(prior.Fallback.Phase)),
-				"to", string(fallbackPhaseOrInactive(next.Fallback.Phase)),
 				"targetWriter", next.Fallback.TargetWriter,
 			},
+		})
+	}
+	if readerSetPhaseOrStable(prior.ReaderSet.Phase) != readerSetPhaseOrStable(next.ReaderSet.Phase) &&
+		len(next.ReaderSet.Added) == 0 && len(next.ReaderSet.Removed) == 0 {
+		from := string(readerSetPhaseOrStable(prior.ReaderSet.Phase))
+		to := string(readerSetPhaseOrStable(next.ReaderSet.Phase))
+		events = append(events, logging.Event{
+			Summary: "reader set phase changed: " + from + " -> " + to,
+			Detail:  "The reader membership scenario moved without publishing an add or removal in this pass.",
 		})
 	}
 	return events
@@ -499,6 +506,20 @@ func phaseOrStable(phase v1alpha1.FailoverPhase) v1alpha1.FailoverPhase {
 func fallbackPhaseOrInactive(phase v1alpha1.FallbackPhase) v1alpha1.FallbackPhase {
 	if phase == "" {
 		return v1alpha1.FallbackInactive
+	}
+	return phase
+}
+
+func readerSetPhaseOrStable(phase v1alpha1.ReaderSetPhase) v1alpha1.ReaderSetPhase {
+	if phase == "" {
+		return v1alpha1.ReaderSetStable
+	}
+	return phase
+}
+
+func phaseLabel(phase, fallback string) string {
+	if phase == "" {
+		return fallback
 	}
 	return phase
 }

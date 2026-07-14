@@ -548,16 +548,16 @@ func readerMembershipEvents(verdict ReaderVerdict) []logging.Event {
 	var events []logging.Event
 	if len(verdict.Added) > 0 {
 		events = append(events, logging.Event{
-			Summary: "readers added",
+			Summary: "reader set " + string(verdict.Phase) + ": readers added",
 			Detail:  "Monitor-confirmed readers joined the published list.",
-			Attrs:   []any{"readers", strings.Join(verdict.Added, ","), "phase", string(verdict.Phase)},
+			Attrs:   []any{"readers", strings.Join(verdict.Added, ",")},
 		})
 	}
 	if len(verdict.Removed) > 0 {
 		events = append(events, logging.Event{
-			Summary: "readers removed",
+			Summary: "reader set " + string(verdict.Phase) + ": readers removed",
 			Detail:  "Readers left the published list after their removal gates were met.",
-			Attrs:   []any{"readers", strings.Join(verdict.Removed, ","), "phase", string(verdict.Phase)},
+			Attrs:   []any{"readers", strings.Join(verdict.Removed, ",")},
 		})
 	}
 	return events

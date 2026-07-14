@@ -101,14 +101,20 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 		verdict.Tick = tickWindow
 	}
 
-	// A CONFIRMED blue/green window owns the writer: discovery
-	// writer movement during a switchover is switchover shake, not a
-	// failover. A merely SUSPECTED window (source 1 only) does NOT hold —
-	// a corroborated blue-internal writer change (a real failover inside
-	// blue) still fires; the corroboration gate below is what keeps a
-	// low-confidence shake from switching.
+	currentHost := publishedWriterHost(s)
+	currentName := instanceNameOf(currentHost)
+
+	// A CONFIRMED blue/green window owns the writer: a visible writer
+	// movement during switchover is held as shake, not executed as failover.
+	// Ownership alone is not a failover event, however. With no open failover
+	// window and no observed writer change, this scenario remains Stable.
 	if blueGreen.OwnsWriter && !blueGreen.Suspected {
-		verdict.Phase = FailoverHeld
+		writerChanged := s.Published.Writer.Exists &&
+			(s.Discovery.Writer != "" && currentName != s.Discovery.Writer ||
+				s.RDS.Writer != "" && currentName != s.RDS.Writer)
+		if verdict.WindowOpen || writerChanged {
+			verdict.Phase = FailoverHeld
+		}
 		return verdict
 	}
 
@@ -120,26 +126,20 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 		return verdict
 	}
 
-	newName := evidence.Writer
-	newHost, ok := endpointOf(s, newName)
-	if !ok {
-		verdict.Phase = FailoverHeld
-		return verdict
-	}
-
 	// Bootstrap: nothing published yet — the first payload is a plain
-	// reload; there is no old backend to drain or kill.
+	// reload; there is no old backend to drain or kill, and therefore no
+	// failover phase to report.
 	if !s.Published.Writer.Exists {
+		newHost, ok := endpointOf(s, evidence.Writer)
+		if !ok {
+			return verdict
+		}
 		verdict.Target = reloadWriterTarget(s, newHost)
-		verdict.Phase = FailoverPublishing
-		verdict.NewWriter = newName
 		return verdict
 	}
-
-	currentHost := publishedWriterHost(s)
-	currentName := instanceNameOf(currentHost)
 
 	// Same writer: steady state.
+	newName := evidence.Writer
 	if currentName == newName {
 		// Keep a one-shot switch on the wire until every serving writer
 		// Pod has acked it: a ConfigMap
@@ -158,7 +158,15 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 		if verdict.WindowOpen {
 			return settleWindow(s, verdict, health)
 		}
-		verdict.Phase = writerConvergencePhase(s)
+		return verdict
+	}
+
+	// Endpoint resolution is relevant only after an actual writer-name
+	// change. A transient endpoint-map gap for the already-published writer
+	// must not manufacture a Held failover phase.
+	newHost, ok := endpointOf(s, newName)
+	if !ok {
+		verdict.Phase = FailoverHeld
 		return verdict
 	}
 
@@ -294,24 +302,6 @@ func readerSwapLanded(s observe.Snapshot, verdict WriterVerdict) bool {
 		}
 	}
 	return true
-}
-
-// writerConvergencePhase is display only: Waiting while some writer pod
-// still runs an older generation, Stable once everything acked.
-func writerConvergencePhase(s observe.Snapshot) FailoverPhase {
-	if !s.Published.Writer.Exists {
-		return FailoverStable
-	}
-	generation := s.Published.Writer.Desired.DesiredGeneration
-	for _, pod := range s.Workloads.Writer.Pods {
-		if pod.Deleting {
-			continue
-		}
-		if !pod.HasAck || pod.Ack.AppliedGeneration != generation {
-			return FailoverWaiting
-		}
-	}
-	return FailoverStable
 }
 
 func publishedWriterHost(s observe.Snapshot) string {
@@ -456,8 +446,6 @@ func failoverTransitionReason(phase FailoverPhase) string {
 		return "writer failover is settled"
 	case FailoverHeld:
 		return "writer routing is held"
-	case FailoverPublishing:
-		return "writer backend is publishing"
 	default:
 		return "writer failover is active"
 	}

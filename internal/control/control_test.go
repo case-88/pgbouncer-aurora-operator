@@ -586,7 +586,7 @@ func TestAgentUpgradeEventsAreQuietOutsideMeaningfulChanges(t *testing.T) {
 		ack.AppliedContractVersion = contract.Version + 1
 
 		first := Decide(s)
-		if events := infoEvents(first.Events); len(events) != 1 || events[0].Summary != "agent contract incompatible" || events[0].Err == nil {
+		if events := infoEvents(first.Events); len(events) != 1 || events[0].Summary != "agent contract incompatible: NoCommonContract" || events[0].Err == nil {
 			t.Fatalf("contract freeze event = %#v", events)
 		}
 
@@ -601,7 +601,7 @@ func TestAgentUpgradeEventsAreQuietOutsideMeaningfulChanges(t *testing.T) {
 	t.Run("Smart continuation does not create another start event", func(t *testing.T) {
 		s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, observe.UpgradeTriggerStartup)
 		first := Decide(s)
-		if events := infoEvents(first.Events); len(events) != 1 || events[0].Summary != "agent upgrade started" {
+		if events := infoEvents(first.Events); len(events) != 1 || events[0].Summary != "agent upgrade phase changed: None -> Upgrading" {
 			t.Fatalf("Smart start event = %#v", events)
 		}
 
@@ -1626,6 +1626,64 @@ func TestWriterSteadyRepublishesReload(t *testing.T) {
 	verdict := decideWriterOn(s)
 	if !verdict.Target.Publish || verdict.Target.Desired.ApplyMode != contract.ApplyModeReload {
 		t.Fatalf("steady writer republishes a plain reload (deduped by apply): %+v", verdict.Target)
+	}
+}
+
+func TestWriterBootstrapIsNotFailover(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Published.Writer = observe.RolePublished{}
+	})
+
+	verdict := decideWriterOn(s)
+	if !verdict.Target.Publish || verdict.Target.Desired.ApplyMode != contract.ApplyModeReload {
+		t.Fatalf("bootstrap must publish a plain reload: %+v", verdict.Target)
+	}
+	if verdict.Phase != FailoverStable || verdict.NewWriter != "" {
+		t.Fatalf("bootstrap must not create failover state: %+v", verdict)
+	}
+}
+
+func TestWriterMissingEndpointForSameWriterIsNotFailover(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		delete(s.Discovery.Endpoints, "db-1")
+		delete(s.RDS.Instances, "db-1")
+	})
+
+	verdict := decideWriterOn(s)
+	if verdict.Phase != FailoverStable || !verdict.Target.Publish {
+		t.Fatalf("published same-writer coordinate must remain stable: %+v", verdict)
+	}
+}
+
+func TestBlueGreenOwnershipWithoutWriterChangeDoesNotStartFailover(t *testing.T) {
+	s := writerSnapshot(nil)
+	verdict := DecideWriter(s, DecideEvidence(s), BlueGreenVerdict{OwnsWriter: true})
+	if verdict.Phase != FailoverStable || verdict.Target.Publish {
+		t.Fatalf("blue/green ownership alone must not create failover state: %+v", verdict)
+	}
+}
+
+func TestWriterRolloutConvergenceDoesNotStartFailover(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Workloads.Writer.Pods = []observe.PodFact{
+			{
+				Name:   "writer-old",
+				Ready:  true,
+				HasAck: true,
+				Ack: contract.Ack{
+					AppliedGeneration: s.Published.Writer.Desired.DesiredGeneration,
+				},
+			},
+			{Name: "writer-new"},
+		}
+	})
+
+	verdict := decideWriterOn(s)
+	if verdict.Phase != FailoverStable {
+		t.Fatalf("same writer with a rolling Pod must remain Stable, got %+v", verdict)
+	}
+	if verdict.OldWriter != "" || verdict.NewWriter != "" || verdict.WindowOpen {
+		t.Fatalf("workload convergence must not create failover state: %+v", verdict)
 	}
 }
 
@@ -2961,10 +3019,10 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 	}
 	for _, want := range []string{
 		"topology established",
-		"instance health changed",
-		"failover phase changed",
-		"blue/green phase changed",
-		"reader fallback phase changed",
+		"instance health changed: db-0 Unknown -> Healthy",
+		"failover phase changed: Stable -> Switching",
+		"blue/green phase changed: None -> Switching",
+		"reader fallback phase changed: Inactive -> Active",
 	} {
 		if summaries[want] != 1 {
 			t.Fatalf("expected exactly one %q, got %v (events=%#v)", want, summaries, events)
@@ -3002,8 +3060,29 @@ func TestReaderMembershipEventsPerDirection(t *testing.T) {
 		Removed: []string{"db-2"},
 		Phase:   ReaderSetRemoved,
 	})
-	if len(events) != 2 || events[0].Summary != "readers added" || events[1].Summary != "readers removed" {
+	if len(events) != 2 || events[0].Summary != "reader set Removed: readers added" || events[1].Summary != "reader set Removed: readers removed" {
 		t.Fatalf("membership events = %#v", events)
+	}
+}
+
+func TestReaderSetPhaseEventsIncludeTransitionInSummary(t *testing.T) {
+	s := snapshotWith(func(s *observe.Snapshot) {
+		s.Resource = &v1alpha1.PgBouncerAurora{}
+		s.Resource.Status.ReaderSet.Phase = v1alpha1.ReaderSetStable
+	})
+	next := s.Resource.Status
+	next.ReaderSet.Phase = v1alpha1.ReaderSetVerifying
+
+	events := statusChangeEvents(s, next)
+	if len(events) != 1 || events[0].Summary != "reader set phase changed: Stable -> Verifying" {
+		t.Fatalf("reader-set phase event = %#v", events)
+	}
+
+	s.Resource.Status = next
+	next.ReaderSet.Phase = v1alpha1.ReaderSetStable
+	events = statusChangeEvents(s, next)
+	if len(events) != 1 || events[0].Summary != "reader set phase changed: Verifying -> Stable" {
+		t.Fatalf("reader-set completion event = %#v", events)
 	}
 }
 
