@@ -84,7 +84,7 @@ spec:
             # Current controller-runtime zap options. Keep them explicit so
             # the deployed log format is visible in this manifest.
             - --zap-devel=false
-            - --zap-encoder=json
+            - --zap-encoder=console
             - --zap-log-level=info
             - --zap-stacktrace-level=error
             - --zap-time-encoding=rfc3339
