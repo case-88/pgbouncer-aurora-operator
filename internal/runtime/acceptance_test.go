@@ -835,7 +835,9 @@ func TestAcceptanceReaderFallbackStatusTransitionsWithoutExtraGeneration(t *test
 	h.reconcile("reader-returned")
 	reader, _ = h.publishedDesired("reader")
 	status = h.status()
-	if reader.DesiredGeneration != 3 || status.Fallback.Phase != v1alpha1.FallbackExiting {
+	if reader.DesiredGeneration != 3 ||
+		!reflect.DeepEqual(reader.BackendHosts, []string{"db-0.example"}) ||
+		status.Fallback.Phase != v1alpha1.FallbackExiting {
 		t.Fatalf("fallback exit publish = reader=%+v fallback=%+v", reader, status.Fallback)
 	}
 	if got := acceptanceCondition(t, status, v1alpha1.ConditionReaderFallback); got.Status != metav1.ConditionFalse || got.Reason != "FallbackExiting" {
@@ -847,7 +849,9 @@ func TestAcceptanceReaderFallbackStatusTransitionsWithoutExtraGeneration(t *test
 	h.reconcile("fallback-inactive")
 	reader, _ = h.publishedDesired("reader")
 	status = h.status()
-	if reader.DesiredGeneration != 3 || status.Fallback.Phase != v1alpha1.FallbackInactive {
+	if reader.DesiredGeneration != 3 ||
+		!reflect.DeepEqual(reader.BackendHosts, []string{"db-0.example"}) ||
+		status.Fallback.Phase != v1alpha1.FallbackInactive {
 		t.Fatalf("fallback inactive must not republish: reader=%+v fallback=%+v", reader, status.Fallback)
 	}
 	if got := acceptanceCondition(t, status, v1alpha1.ConditionReaderFallback); got.Status != metav1.ConditionFalse || got.Reason != "FallbackInactive" {

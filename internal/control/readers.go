@@ -315,6 +315,14 @@ func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	next := map[string]string{}
 	for name, host := range current {
 		protectedByFailover := failover.WindowOpen && name == failover.NewWriter
+		// A writer carried by ordinary fallback is not reader membership.
+		// Drop it from the normal reader target as soon as real readers are
+		// available; readerTargetFromHosts restores the same writer when the
+		// resulting list is empty. An open failover window owns its promoted
+		// writer explicitly and therefore keeps it until the combined swap.
+		if !protectedByFailover && name == evidence.Writer {
+			continue
+		}
 		if deleting[name] || members.Removed[name] || (!protectedByFailover && health.Unhealthy(s, name)) {
 			removed = append(removed, name)
 			continue
@@ -698,8 +706,22 @@ func readerFallbackStatus(s observe.Snapshot, reader, writer RoleTarget, failove
 		return v1alpha1.FallbackStatus{Phase: v1alpha1.FallbackInactive}
 	}
 
-	targetFallback := reader.Publish && len(reader.Desired.BackendHosts) == 1 && reader.Desired.BackendHosts[0] == writerHost
-	publishedFallback := s.Published.Reader.Exists && len(s.Published.Reader.Desired.BackendHosts) == 1 && s.Published.Reader.Desired.BackendHosts[0] == writerHost
+	targetHasWriter := false
+	for _, host := range reader.Desired.BackendHosts {
+		if host == writerHost {
+			targetHasWriter = true
+			break
+		}
+	}
+	publishedHasWriter := false
+	for _, host := range s.Published.Reader.Desired.BackendHosts {
+		if host == writerHost {
+			publishedHasWriter = true
+			break
+		}
+	}
+	targetFallback := reader.Publish && len(reader.Desired.BackendHosts) == 1 && targetHasWriter
+	publishedFallback := s.Published.Reader.Exists && len(s.Published.Reader.Desired.BackendHosts) == 1 && publishedHasWriter
 
 	status := v1alpha1.FallbackStatus{}
 	switch {
@@ -707,9 +729,9 @@ func readerFallbackStatus(s observe.Snapshot, reader, writer RoleTarget, failove
 		status.Phase = v1alpha1.FallbackEntering
 	case targetFallback:
 		status.Phase = v1alpha1.FallbackActive
-	case publishedFallback && reader.Publish:
+	case publishedHasWriter && reader.Publish && !targetHasWriter:
 		status.Phase = v1alpha1.FallbackExiting
-	case publishedFallback:
+	case publishedHasWriter:
 		status.Phase = v1alpha1.FallbackActive
 	default:
 		status.Phase = v1alpha1.FallbackInactive

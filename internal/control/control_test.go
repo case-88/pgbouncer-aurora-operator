@@ -1656,8 +1656,8 @@ func TestReaderFallbackStatusTransitions(t *testing.T) {
 	}
 
 	// A monitor-confirmed reader joins through the normal reader machine.
-	// The payload is no longer writer-only, so fallback exits even though
-	// the old writer remains until the normal removal debounce completes.
+	// The fallback writer leaves in the same publication: it is not reader
+	// membership and must not linger behind the recovered reader.
 	s.Discovery.Readers = []string{"db-0"}
 	s.Monitor.Hosts["db-0"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 	// The rejoin gates are not under test here; give db-0 its established
@@ -1667,6 +1667,9 @@ func TestReaderFallbackStatusTransitions(t *testing.T) {
 	exiting := Decide(s)
 	if exiting.Report.Fallback.Phase != v1alpha1.FallbackExiting {
 		t.Fatalf("fallback exiting = %+v", exiting.Report.Fallback)
+	}
+	if got := exiting.Reader.Desired.BackendHosts; !reflect.DeepEqual(got, []string{"db-0.abc.example"}) {
+		t.Fatalf("fallback exit retained writer in reader hosts: %v", got)
 	}
 	if got := statusCondition(t, exiting.Report, v1alpha1.ConditionReaderFallback); got.Status != metav1.ConditionFalse || got.Reason != "FallbackExiting" {
 		t.Fatalf("fallback exiting condition = %+v", got)
@@ -1682,6 +1685,31 @@ func TestReaderFallbackStatusTransitions(t *testing.T) {
 	}
 	if inactive.Report.Transition.Scenario != v1alpha1.TransitionReaderSet && inactive.Report.Transition.Scenario != v1alpha1.TransitionNone {
 		t.Fatalf("normal reader removal may continue, but fallback must be gone: %+v", inactive.Report.Transition)
+	}
+}
+
+func TestReaderFallbackRepairsMixedWriterAndReaderPayload(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Published.Reader.Desired.BackendHosts = []string{"db-0.abc.example", "db-1.abc.example"}
+		s.Discovery.Writer = "db-1"
+		s.Discovery.Readers = []string{"db-0"}
+		s.Monitor.Hosts["db-0"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+		s.RDS.Instances = map[string]observe.RDSInstance{
+			"db-1": {Status: "deleting"},
+		}
+		s.Resource.Status.Topology.Writer = "db-1"
+		s.Resource.Status.Topology.Readers = []string{"db-0"}
+	})
+
+	d := Decide(s)
+	if got := d.Reader.Desired.BackendHosts; !reflect.DeepEqual(got, []string{"db-0.abc.example"}) {
+		t.Fatalf("mixed fallback payload was not repaired: %v", got)
+	}
+	if d.Report.Fallback.Phase != v1alpha1.FallbackExiting {
+		t.Fatalf("mixed fallback cleanup phase = %s, want Exiting", d.Report.Fallback.Phase)
+	}
+	if len(d.Report.ReaderSet.Removed) != 0 {
+		t.Fatalf("fallback writer is not reader membership: %+v", d.Report.ReaderSet)
 	}
 }
 
@@ -3203,6 +3231,25 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 	if events := reportChangeEvents(s, next); len(events) != 0 {
 		t.Fatalf("normalized default phases must not log a transition: %#v", events)
 	}
+
+	// An absent health phase and explicit Unknown are the same semantic
+	// state. Streak persistence may change, but INFO remains phase-change only.
+	explicitUnknown := next
+	explicitUnknown.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{
+		"db-0": {Phase: v1alpha1.HealthUnknown, FailureStreak: 1},
+	}
+	if events := reportChangeEvents(s, explicitUnknown); len(events) != 0 {
+		t.Fatalf("empty -> explicit Unknown must not log a health transition: %#v", events)
+	}
+	s.Resource.Status = explicitUnknown
+	nextUnknown := explicitUnknown
+	nextUnknown.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{
+		"db-0": {Phase: v1alpha1.HealthUnknown, FailureStreak: 2},
+	}
+	if events := reportChangeEvents(s, nextUnknown); len(events) != 0 {
+		t.Fatalf("Unknown streak changes must not log a health transition: %#v", events)
+	}
+	s.Resource.Status = v1alpha1.PgBouncerAuroraStatus{}
 
 	// First topology, a health flip, and three phase movements: one each.
 	healthy := v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthHealthy, RecoveryStreak: 2}

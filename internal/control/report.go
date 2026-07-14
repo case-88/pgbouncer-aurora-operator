@@ -128,13 +128,13 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus)
 	for _, name := range sortedHealthNames(next.Topology.Health) {
 		instance := next.Topology.Health[name]
 		before := prior.Topology.Health[name]
-		if before.Phase == instance.Phase {
+		beforePhase := healthPhaseOrUnknown(before.Phase)
+		nextPhase := healthPhaseOrUnknown(instance.Phase)
+		if beforePhase == nextPhase {
 			continue
 		}
-		from := string(healthPhaseOrUnknown(before.Phase))
-		to := string(healthPhaseOrUnknown(instance.Phase))
 		events = append(events, logging.Event{
-			Summary: "instance health changed: " + name + " " + from + " -> " + to,
+			Summary: "instance health changed: " + name + " " + string(beforePhase) + " -> " + string(nextPhase),
 			Detail:  "The direct-monitor streak crossed its threshold and the durable health verdict moved.",
 			Attrs: []any{
 				"failureStreak", instance.FailureStreak,
