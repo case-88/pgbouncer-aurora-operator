@@ -82,11 +82,12 @@ func EnsureAgentImages(ctx context.Context, c client.Client, cr *v1alpha1.PgBoun
 		if err != nil {
 			return fmt.Errorf("read deployment %s: %w", RoleName(cr, role), err)
 		}
+		base := current.DeepCopy()
 		intent := workloadIntent(plan, role)
 		changed := setContainerImage(current.Spec.Template.Spec.InitContainers, "agent-init", intent.AgentInitImage)
 		changed = setContainerImage(current.Spec.Template.Spec.Containers, "agent", intent.AgentSidecarImage) || changed
 		if changed {
-			if err := c.Update(ctx, current); err != nil {
+			if err := c.Patch(ctx, current, client.MergeFrom(base)); err != nil {
 				return fmt.Errorf("update agent images for deployment %s: %w", current.Name, err)
 			}
 		}
@@ -119,6 +120,7 @@ func ensureDeployment(ctx context.Context, c client.Client, cr *v1alpha1.PgBounc
 	if err != nil {
 		return fmt.Errorf("read deployment %s: %w", desired.Name, err)
 	}
+	base := current.DeepCopy()
 	ownerChanged, err := reconcileControllerReference(cr, c.Scheme(), current)
 	if err != nil {
 		return fmt.Errorf("own deployment %s: %w", desired.Name, err)
@@ -130,7 +132,7 @@ func ensureDeployment(ctx context.Context, c client.Client, cr *v1alpha1.PgBounc
 	current.Labels = copyStringMap(desired.Labels)
 	current.Annotations = deploymentAnnotations(desired.Annotations, current.Annotations)
 	current.OwnerReferences = append([]metav1.OwnerReference(nil), desired.OwnerReferences...)
-	if err := c.Update(ctx, current); err != nil {
+	if err := c.Patch(ctx, current, client.MergeFrom(base)); err != nil {
 		return fmt.Errorf("update deployment %s: %w", desired.Name, err)
 	}
 	return nil

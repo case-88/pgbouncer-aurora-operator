@@ -4,6 +4,7 @@ package apply
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -439,6 +440,47 @@ func TestEnsureWorkloadsIsIdempotent(t *testing.T) {
 	}
 	if before.ResourceVersion != after.ResourceVersion {
 		t.Fatalf("an unchanged spec must not update the deployment")
+	}
+}
+
+func TestEnsureWorkloadsPatchesDeploymentSpec(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	base := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+	if err := EnsureWorkloads(ctx, base, cr, targetWorkloadPlan(cr)); err != nil {
+		t.Fatalf("first ensure: %v", err)
+	}
+
+	updates := 0
+	patches := 0
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		Update: func(ctx context.Context, inner client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if _, ok := obj.(*appsv1.Deployment); ok {
+				updates++
+				return apierrors.NewConflict(appsv1.Resource("deployments"), obj.GetName(), errors.New("status advanced"))
+			}
+			return inner.Update(ctx, obj, opts...)
+		},
+		Patch: func(ctx context.Context, inner client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*appsv1.Deployment); ok {
+				patches++
+			}
+			return inner.Patch(ctx, obj, patch, opts...)
+		},
+	})
+
+	cr.Spec.Agent.Image = "agent:next"
+	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
+		t.Fatalf("second ensure: %v", err)
+	}
+	if updates != 0 || patches != 2 {
+		t.Fatalf("deployment writes: updates=%d patches=%d, want updates=0 patches=2", updates, patches)
+	}
+	for _, name := range []string{"sample-writer", "sample-reader"} {
+		deployment := deploymentForTest(t, ctx, c, name)
+		if got := containerForTest(t, deployment, "agent").Image; got != "agent:next" {
+			t.Fatalf("%s agent image = %q, want agent:next", name, got)
+		}
 	}
 }
 
