@@ -252,7 +252,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	// be resumed before its coordinate can be cleaned up, or the return
 	// reload would land on a still-paused pod. Every one-shot stays on the
 	// wire until acked so a coalescing watch cannot skip it.
-	acked := allAcked(s.Published.Writer, s.Workloads.Writer)
+	acked := roleWorkloadConverged(s.Published.Writer, s.Workloads.Writer)
 	switch s.Published.Writer.Desired.ApplyMode {
 	case contract.ApplyModeHold:
 		// The hold must be applied (acked) before it can be released —
@@ -583,7 +583,7 @@ func normalizeReader(s observe.Snapshot) RoleTarget {
 	if !published.Exists {
 		return RoleTarget{}
 	}
-	if !isOneShot(published.Desired.ApplyMode) || !allAcked(published, s.Workloads.Reader) {
+	if !isOneShot(published.Desired.ApplyMode) || !roleWorkloadConverged(published, s.Workloads.Reader) {
 		return RoleTarget{Publish: true, Desired: published.Desired}
 	}
 	normalized := published.Desired
@@ -683,7 +683,7 @@ func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict) BlueGree
 		verdict.Phase = BlueGreenSettling
 		return verdict
 	}
-	if !allAcked(published, s.Workloads.Writer) {
+	if !roleWorkloadConverged(published, s.Workloads.Writer) {
 		verdict.Target = keepPublished(published)
 		verdict.Phase = BlueGreenSettling
 		return verdict

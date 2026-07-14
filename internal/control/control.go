@@ -95,11 +95,23 @@ type MutationVerdict struct {
 	ContractFreeze          bool
 }
 
+// TopologyControlVerdict is the single cross-scenario topology headline.
+// Status is projected to the CR; InProgress is the same judgment expressed as
+// a control fact for other control machines. No consumer re-parses phase text.
+type TopologyControlVerdict struct {
+	Status     v1alpha1.TransitionStatus
+	InProgress bool
+}
+
 // Decision is the complete verdict of one pass: role targets, the status
 // projection, and the requeue pace. apply and runtime execute it without
 // recomputing any of it.
 type Decision struct {
 	Evidence EvidenceVerdict
+	// Topology is the single cross-scenario transition verdict. Status and
+	// other control machines consume this object rather than reconstructing
+	// activity from scenario phases.
+	Topology TopologyControlVerdict
 	Writer   RoleTarget
 	Reader   RoleTarget
 	// ReaderSetSelected records that the ordinary reader state machine, rather
@@ -153,9 +165,6 @@ func Decide(s observe.Snapshot) Decision {
 	}
 	health := DecideHealth(s)
 	d.Contract = DecideAgentContract(s)
-	d.Upgrade = DecideAgentUpgrade(s, d.Contract)
-	d.Workloads = d.Upgrade.Workloads
-	d.Events = agentUpgradeEvents(s, d.Contract, d.Upgrade)
 
 	// One call per scenario, in priority order. A new scenario adds ONE
 	// call here and nothing else — its entry conditions live in its own
@@ -191,6 +200,19 @@ func Decide(s observe.Snapshot) Decision {
 		d.ReaderSetSelected = true
 		readerEvents = append(readerMembershipEvents(readers), readerAdmissionEvents(s, readers)...)
 	}
+	// Upgrade receives only one composed fact from topology control. It never
+	// inspects failover/BlueGreen/reader phases itself, and topology mutation is
+	// never blocked by an image campaign. An authorized campaign remains
+	// durable but defers its next unstarted image change until this transition
+	// settles.
+	fallback := readerFallbackStatus(s, d.Reader, d.Writer, writer, blueGreen)
+	projectedReaderSet := readerSetStatus(readers, d.ReaderSetSelected && d.Reader.Publish)
+	d.Topology = decideTopologyControl(s, writer, readers, projectedReaderSet, blueGreen, fallback)
+	d.Upgrade = decideAgentUpgrade(s, d.Contract, AgentUpgradeGate{
+		TopologyTransitionInProgress: d.Topology.InProgress,
+	})
+	d.Workloads = d.Upgrade.Workloads
+	d.Events = agentUpgradeEvents(s, d.Contract, d.Upgrade)
 	// Contract selection is one CR-global control verdict. Writer and reader
 	// always publish the same dialect; apply only serializes this chosen fact.
 	if d.Contract.ActiveVersion > 0 {
@@ -209,11 +231,17 @@ func Decide(s observe.Snapshot) Decision {
 	d.Mutation = decideMutation(s, d.Contract, d.Workloads)
 	if applyMutationVerdict(&d, d.Mutation) {
 		reclaimTick = 0
+		// The status projection describes executed intent. Suppression clears
+		// role publishes, so only this exceptional path needs a new fallback
+		// projection after the gate calculation above.
+		fallback = readerFallbackStatus(s, d.Reader, d.Writer, writer, blueGreen)
+		projectedReaderSet = readerSetStatus(readers, false)
+		d.Topology = decideTopologyControl(s, writer, readers, projectedReaderSet, blueGreen, fallback)
 	}
 	if d.Reader.Publish {
 		d.Events = append(d.Events, readerEvents...)
 	}
-	d.Status = projectStatus(s, d, writer, readers, blueGreen, health)
+	d.Status = projectStatus(s, d, writer, readers, blueGreen, health, fallback, projectedReaderSet)
 	// Every durable state change this pass produced becomes one log-on-change
 	// event; the projection is compared against what the pass read, so a
 	// change logs exactly once — after apply commits it, the next pass sees
@@ -530,11 +558,9 @@ func phaseLabel(phase, fallback string) string {
 	return phase
 }
 
-func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers ReaderVerdict, blueGreen BlueGreenVerdict, health HealthVerdict) v1alpha1.PgBouncerAuroraStatus {
-	fallback := readerFallbackStatus(s, d.Reader, d.Writer, writer, blueGreen)
+func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers ReaderVerdict, blueGreen BlueGreenVerdict, health HealthVerdict, fallback v1alpha1.FallbackStatus, projectedReaderSet v1alpha1.ReaderSetStatus) v1alpha1.PgBouncerAuroraStatus {
 	cachedWriter, cachedReaders := projectedTopologyCache(s, d.Evidence, readers)
 	projectedBlueGreen := blueGreenStatus(s, blueGreen)
-	projectedReaderSet := readerSetStatus(d, readers)
 	return v1alpha1.PgBouncerAuroraStatus{
 		ObservedGeneration: s.Resource.Generation,
 		Topology: v1alpha1.TopologyStatus{
@@ -548,7 +574,7 @@ func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers
 		Failover:   failoverStatus(writer),
 		BlueGreen:  projectedBlueGreen,
 		ReaderSet:  projectedReaderSet,
-		Transition: transitionStatus(s, writer, readers, projectedReaderSet, blueGreen, fallback),
+		Transition: d.Topology.Status,
 		Fallback:   fallback,
 		Desired: v1alpha1.RolePairStatus{
 			Writer: v1alpha1.RoleDesiredStatus{Hosts: desiredHosts(d.Writer, s.Published.Writer, s.Resource.Status.Desired.Writer.Hosts)},
@@ -564,14 +590,14 @@ func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers
 	}
 }
 
-func readerSetStatus(d Decision, readers ReaderVerdict) v1alpha1.ReaderSetStatus {
+func readerSetStatus(readers ReaderVerdict, executed bool) v1alpha1.ReaderSetStatus {
 	// Verifying is an observation state backed by durable missing streaks. It
 	// remains visible even while another scenario owns the reader payload.
 	if readers.Phase == ReaderSetVerifying {
 		return v1alpha1.ReaderSetStatus{Phase: ReaderSetVerifying}
 	}
 	// Action phases describe a selected write, not a discarded raw verdict.
-	if !d.ReaderSetSelected || d.Mutation.Mode != MutationFull || !d.Reader.Publish {
+	if !executed {
 		return v1alpha1.ReaderSetStatus{Phase: ReaderSetStable}
 	}
 	return v1alpha1.ReaderSetStatus{
@@ -653,19 +679,22 @@ func copyHealthStatus(status v1alpha1.InstanceHealthStatus) v1alpha1.InstanceHea
 	return status
 }
 
-// transitionStatus turns the scenario verdicts into exactly one headline.
-// It repeats Decide's documented priority for display only: no caller reads
-// this status back to choose a target. A durable window timestamp wins for
-// failover and blue/green; reader verification uses its durable missing-since
-// fact. Other display-only phases retain their prior timestamp when unchanged
-// solely to avoid a status write on every reconcile. At-rest BlueGreenPrepared
-// remains visible in status.blueGreen but does not hide an actual failover.
-func transitionStatus(s observe.Snapshot, writer WriterVerdict, readers ReaderVerdict, readerSet v1alpha1.ReaderSetStatus, blueGreen BlueGreenVerdict, fallback v1alpha1.FallbackStatus) v1alpha1.TransitionStatus {
+// decideTopologyControl turns the scenario verdicts into exactly one
+// first-class headline and one in-progress fact.
+// It applies Decide's documented priority once. Status remains display-only
+// and is never read back to choose a target; InProgress is the typed fact other
+// control machines may consume. A durable window timestamp wins for failover
+// and blue/green; reader verification uses its durable missing-since fact.
+// Other display-only phases retain their prior timestamp when unchanged solely
+// to avoid a status write on every reconcile. At-rest BlueGreenPrepared remains
+// visible in status.blueGreen but does not hide an actual failover.
+func decideTopologyControl(s observe.Snapshot, writer WriterVerdict, readers ReaderVerdict, readerSet v1alpha1.ReaderSetStatus, blueGreen BlueGreenVerdict, fallback v1alpha1.FallbackStatus) TopologyControlVerdict {
 	var (
 		scenario v1alpha1.TransitionScenario
 		phase    string
 		reason   string
 		since    time.Time
+		active   bool
 	)
 
 	switch {
@@ -674,20 +703,24 @@ func transitionStatus(s observe.Snapshot, writer WriterVerdict, readers ReaderVe
 		phase = string(blueGreen.Phase)
 		reason = blueGreenTransitionReason(blueGreen.Phase)
 		since = blueGreen.SwitchedAt
+		active = true
 	case writer.Phase != FailoverStable:
 		scenario = v1alpha1.TransitionFailover
 		phase = string(writer.Phase)
 		reason = failoverTransitionReason(writer.Phase)
 		since = writer.SwitchedAt
+		active = true
 	case blueGreen.Suspected:
 		scenario = v1alpha1.TransitionBlueGreen
 		phase = string(blueGreen.Phase)
 		reason = blueGreenTransitionReason(blueGreen.Phase)
 		since = blueGreen.SwitchedAt
+		active = true
 	case fallback.Phase != v1alpha1.FallbackInactive:
 		scenario = v1alpha1.TransitionReaderFallback
 		phase = string(fallback.Phase)
 		reason = fallbackTransitionReason(fallback.Phase)
+		active = fallback.Phase == v1alpha1.FallbackEntering || fallback.Phase == v1alpha1.FallbackExiting
 	case readerSet.Phase != ReaderSetStable:
 		scenario = v1alpha1.TransitionReaderSet
 		phase = string(readerSet.Phase)
@@ -695,10 +728,13 @@ func transitionStatus(s observe.Snapshot, writer WriterVerdict, readers ReaderVe
 		if readerSet.Phase == ReaderSetVerifying {
 			since = earliestMissingSince(readers.Streaks.ReaderMissingSince)
 		}
+		active = true
 	default:
-		return v1alpha1.TransitionStatus{
-			Scenario: v1alpha1.TransitionNone,
-			Phase:    string(v1alpha1.ReaderSetStable),
+		return TopologyControlVerdict{
+			Status: v1alpha1.TransitionStatus{
+				Scenario: v1alpha1.TransitionNone,
+				Phase:    string(v1alpha1.ReaderSetStable),
+			},
 		}
 	}
 
@@ -717,7 +753,7 @@ func transitionStatus(s observe.Snapshot, writer WriterVerdict, readers ReaderVe
 		at := metav1.NewTime(since)
 		status.Since = &at
 	}
-	return status
+	return TopologyControlVerdict{Status: status, InProgress: active}
 }
 
 // statusConditions exposes only explicit safety checkpoints. The conditions

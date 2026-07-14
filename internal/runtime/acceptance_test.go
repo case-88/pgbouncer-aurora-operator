@@ -552,6 +552,7 @@ func TestAcceptanceFailoverSwitchesOnceAndOldWriterReturnsAsReader(t *testing.T)
 	if writer.ApplyMode != contract.ApplyModeSwitch || writer.DrainMillis != 1500 {
 		t.Fatalf("the switch must pause-kill-reload-resume with the drain: %+v", writer)
 	}
+	h.setWriterPodAck(writer.DesiredGeneration)
 
 	// The next pass normalizes the wire back to reload (a restarting pod
 	// must never replay the kill), bumping exactly once more.
@@ -675,6 +676,7 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 	if writer.DesiredGeneration != 2 || writer.ApplyMode != contract.ApplyModeHold {
 		t.Fatalf("the hold must survive a restart untouched: %+v", writer)
 	}
+	h.setWriterPodAck(writer.DesiredGeneration)
 
 	// The green writer opens for writes (source 2): the hold releases with
 	// a resume generation, then the next pass normalizes the wire.
@@ -685,6 +687,7 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 	if writer.DesiredGeneration != 3 || writer.ApplyMode != contract.ApplyModeResume {
 		t.Fatalf("an open green writer must release the hold with a resume: %+v", writer)
 	}
+	h.setWriterPodAck(writer.DesiredGeneration)
 	h.reconcile("normalize")
 	writer, _ = h.publishedDesired("writer")
 	if writer.DesiredGeneration != 4 || writer.ApplyMode != contract.ApplyModeReload || writer.BackendHosts[0] != "db-1-green.example" {
@@ -934,7 +937,9 @@ func TestAcceptanceBlueGreenWindowBeatsConcurrentFailover(t *testing.T) {
 	h := newHarness(t, world)
 	h.reconcile("bootstrap")
 	h.reconcile("open-window")
-	h.reconcile("jump")      // source 2 open -> switch to green, committed
+	h.reconcile("jump") // source 2 open -> switch to green, committed
+	jumped, _ := h.publishedDesired("writer")
+	h.setWriterPodAck(jumped.DesiredGeneration)
 	h.reconcile("normalize") // serving green
 	writer, _ := h.publishedDesired("writer")
 	if writer.BackendHosts[0] != "db-1-green.example" {
@@ -967,6 +972,8 @@ func TestAcceptanceSourceReturnRequiresBothSourcesComplete(t *testing.T) {
 	h.reconcile("bootstrap")
 	h.reconcile("open-window")
 	h.reconcile("jump")
+	jumped, _ := h.publishedDesired("writer")
+	h.setWriterPodAck(jumped.DesiredGeneration)
 	h.reconcile("normalize")
 	committedGen := func() int64 {
 		w, _ := h.publishedDesired("writer")
@@ -1109,10 +1116,17 @@ func TestAcceptanceCheckpointAfterPublishKeepsHolding(t *testing.T) {
 // ack-gating.
 func (h *harness) setWriterPodAck(appliedGen int64) {
 	h.t.Helper()
-	ack := contract.Ack{
-		SupportedContractVersion: contract.Version,
-		AppliedGeneration:        appliedGen,
-		State:                    contract.AckStateReady,
+	desired, exists := h.publishedDesired(contract.RoleWriter)
+	if !exists {
+		h.t.Fatal("writer desired ConfigMap does not exist")
+	}
+	ack := contract.NewAck()
+	ack.AppliedContractVersion = desired.ContractVersion
+	ack.AppliedGeneration = appliedGen
+	ack.CurrentBackendHosts = append([]string(nil), desired.BackendHosts...)
+	ack.State = contract.AckStateReady
+	if desired.ApplyMode == contract.ApplyModeHold {
+		ack.State = contract.AckStateHolding
 	}
 	raw, err := contract.EncodeAck(ack)
 	if err != nil {
@@ -1137,12 +1151,32 @@ func (h *harness) setWriterPodAck(appliedGen int64) {
 		pod.Annotations = map[string]string{}
 	}
 	pod.Annotations[contract.AckKey] = string(raw)
+	pod.Status.Conditions = []corev1.PodCondition{{
+		Type: corev1.PodReady, Status: corev1.ConditionTrue,
+	}}
 	if create {
 		if err := h.reconciler.Create(context.Background(), pod); err != nil {
 			h.t.Fatalf("create writer pod: %v", err)
 		}
 	} else if err := h.reconciler.Update(context.Background(), pod); err != nil {
 		h.t.Fatalf("update writer pod: %v", err)
+	}
+
+	deployment := &appsv1.Deployment{}
+	deploymentKey := types.NamespacedName{Namespace: "default", Name: "sample-writer"}
+	if err := h.reconciler.Get(context.Background(), deploymentKey, deployment); err != nil {
+		h.t.Fatalf("get writer deployment: %v", err)
+	}
+	replicas := int32(1)
+	if deployment.Spec.Replicas != nil {
+		replicas = *deployment.Spec.Replicas
+	}
+	deployment.Status.ObservedGeneration = deployment.Generation
+	deployment.Status.UpdatedReplicas = replicas
+	deployment.Status.ReadyReplicas = replicas
+	deployment.Status.AvailableReplicas = replicas
+	if err := h.reconciler.Status().Update(context.Background(), deployment); err != nil {
+		h.t.Fatalf("update writer deployment status: %v", err)
 	}
 }
 

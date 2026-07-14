@@ -3,6 +3,7 @@
 package control
 
 import (
+	"fmt"
 	"reflect"
 	"sort"
 	"testing"
@@ -149,27 +150,39 @@ func upgradeDesired(role string, hosts ...string) contract.Desired {
 }
 
 func upgradeReadyRole(image string, desired contract.Desired) observe.RoleWorkload {
-	ack := contract.NewAck()
-	ack.AppliedContractVersion = desired.ContractVersion
-	ack.AppliedGeneration = desired.DesiredGeneration
-	ack.CurrentBackendHosts = append([]string(nil), desired.BackendHosts...)
-	ack.State = contract.AckStateReady
+	return roleWorkloadForGenerations(image, desired, desired.DesiredGeneration)
+}
+
+func roleWorkloadForGenerations(image string, desired contract.Desired, generations ...int64) observe.RoleWorkload {
+	pods := make([]observe.PodFact, len(generations))
+	for i, generation := range generations {
+		ack := contract.NewAck()
+		ack.AppliedContractVersion = desired.ContractVersion
+		ack.AppliedGeneration = generation
+		ack.CurrentBackendHosts = append([]string(nil), desired.BackendHosts...)
+		ack.State = contract.AckStateReady
+		if desired.ApplyMode == contract.ApplyModeHold {
+			ack.State = contract.AckStateHolding
+		}
+		pods[i] = observe.PodFact{
+			Name:   fmt.Sprintf("pod-%d", i),
+			Ready:  true,
+			HasAck: true,
+			Ack:    ack,
+		}
+	}
+	replicas := int32(len(generations))
 	return observe.RoleWorkload{
 		DeploymentExists:     true,
-		DesiredReplicas:      1,
-		ReadyReplicas:        1,
-		UpdatedReplicas:      1,
-		AvailableReplicas:    1,
+		DesiredReplicas:      replicas,
+		ReadyReplicas:        replicas,
+		UpdatedReplicas:      replicas,
+		AvailableReplicas:    replicas,
 		DeploymentGeneration: 1,
 		ObservedGeneration:   1,
 		AgentInitImage:       image,
 		AgentSidecarImage:    image,
-		Pods: []observe.PodFact{{
-			Name:   "pod",
-			Ready:  true,
-			HasAck: true,
-			Ack:    ack,
-		}},
+		Pods:                 pods,
 	}
 }
 
@@ -229,6 +242,19 @@ func TestAgentUpgradeStartsOnlyFromStartupOrCron(t *testing.T) {
 				t.Fatalf("Smart must change only reader first: %#v", got.Workloads)
 			}
 		})
+	}
+}
+
+func TestAgentUpgradeDoesNotStartFromIncompleteWorkloadObservation(t *testing.T) {
+	s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, observe.UpgradeTriggerStartup)
+	s.Workloads.Err = "list deployments and pods"
+
+	got := DecideAgentUpgrade(s, DecideAgentContract(s))
+	if got.Started || got.Current != "" || got.Phase != v1alpha1.AgentUpgradePhaseNone {
+		t.Fatalf("incomplete workload observation started a campaign: %#v", got)
+	}
+	if got.Workloads.Reader.AgentSidecarImage != "agent:old" || got.Workloads.Writer.AgentSidecarImage != "agent:old" {
+		t.Fatalf("incomplete workload observation changed agent images: %#v", got.Workloads)
 	}
 }
 
@@ -300,6 +326,114 @@ func TestAgentUpgradeSmartContinuesAfterReaderConverges(t *testing.T) {
 	}
 	if got.Workloads.Reader.AgentSidecarImage != "agent:new" || got.Workloads.Writer.AgentSidecarImage != "agent:new" {
 		t.Fatalf("writer continuation selected the wrong images: %#v", got.Workloads)
+	}
+}
+
+func TestAgentUpgradeDefersImageStageDuringTopologyTransition(t *testing.T) {
+	t.Run("new campaign is recorded without starting a rollout", func(t *testing.T) {
+		s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, observe.UpgradeTriggerStartup)
+		got := decideAgentUpgrade(s, DecideAgentContract(s), AgentUpgradeGate{TopologyTransitionInProgress: true})
+
+		if !got.Started || got.Current != contract.RoleReader || got.Phase != v1alpha1.AgentUpgradePhaseUpgrading {
+			t.Fatalf("authorized campaign must remain durable while deferred: %#v", got)
+		}
+		if got.BlockedReason == "" || got.Workloads.Reader.AgentSidecarImage != "agent:old" ||
+			got.Workloads.Writer.AgentSidecarImage != "agent:old" {
+			t.Fatalf("topology transition must defer the first image change: %#v", got)
+		}
+	})
+
+	t.Run("converged reader does not advance to writer", func(t *testing.T) {
+		s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, observe.UpgradeTriggerNone)
+		s.Resource.Status.AgentUpgrade = v1alpha1.AgentUpgradeStatus{
+			Policy:      v1alpha1.AgentUpgradeSmart,
+			Phase:       v1alpha1.AgentUpgradePhaseUpgrading,
+			TargetImage: "agent:new",
+			Current:     contract.RoleReader,
+		}
+		s.Workloads.Reader.AgentInitImage = "agent:new"
+		s.Workloads.Reader.AgentSidecarImage = "agent:new"
+
+		got := decideAgentUpgrade(s, DecideAgentContract(s), AgentUpgradeGate{TopologyTransitionInProgress: true})
+		if got.Current != contract.RoleReader || got.Workloads.Writer.AgentSidecarImage != "agent:old" {
+			t.Fatalf("topology transition advanced Smart to writer: %#v", got)
+		}
+		if got.BlockedReason == "" {
+			t.Fatalf("deferred Smart stage must explain why it is waiting: %#v", got)
+		}
+	})
+}
+
+func TestFailoverContinuesWhileSmartNextStageIsDeferred(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Resource.Spec.Agent = v1alpha1.AgentSpec{Image: "agent:new", UpgradePolicy: v1alpha1.AgentUpgradeSmart}
+		s.Resource.Status.AgentUpgrade = v1alpha1.AgentUpgradeStatus{
+			Policy:      v1alpha1.AgentUpgradeSmart,
+			Phase:       v1alpha1.AgentUpgradePhaseUpgrading,
+			TargetImage: "agent:new",
+			Current:     contract.RoleReader,
+		}
+		s.Manager = readyManagerSelf()
+		s.Workloads.Writer = upgradeReadyRole("agent:old", s.Published.Writer.Desired)
+		s.Workloads.Reader = upgradeReadyRole("agent:new", s.Published.Reader.Desired)
+		s.Discovery.Writer = "db-2"
+		s.Discovery.Readers = []string{"db-0"}
+		s.RDS.Writer = "db-2"
+		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false}
+	})
+
+	got := Decide(s)
+	if !got.Topology.InProgress || got.Topology.Status.Scenario != v1alpha1.TransitionFailover {
+		t.Fatalf("failover must be the first-class topology transition: %#v", got.Topology)
+	}
+	if !got.Writer.Publish || got.Writer.Desired.ApplyMode != contract.ApplyModeSwitch ||
+		!reflect.DeepEqual(got.Writer.Desired.BackendHosts, []string{"db-2.abc.example"}) {
+		t.Fatalf("agent upgrade must not block the failover switch: %#v", got.Writer)
+	}
+	if got.Upgrade.Current != contract.RoleReader || got.Workloads.Writer.AgentSidecarImage != "agent:old" {
+		t.Fatalf("Smart advanced to writer during failover: upgrade=%#v workloads=%#v", got.Upgrade, got.Workloads)
+	}
+}
+
+func TestRoleWorkloadConvergedRequiresExactReadyPodSet(t *testing.T) {
+	s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, observe.UpgradeTriggerNone)
+	published := s.Published.Writer
+	base := s.Workloads.Writer
+	if !roleWorkloadConverged(published, base) {
+		t.Fatal("exact ready workload must converge")
+	}
+
+	tests := []struct {
+		name   string
+		mutate func(*observe.RoleWorkload)
+	}{
+		{name: "zero pods", mutate: func(workload *observe.RoleWorkload) {
+			workload.Pods = nil
+		}},
+		{name: "surge pod", mutate: func(workload *observe.RoleWorkload) {
+			workload.Pods = append(workload.Pods, workload.Pods[0])
+			workload.Pods[1].Name = "surge"
+			workload.UpdatedReplicas = 2
+			workload.ReadyReplicas = 2
+			workload.AvailableReplicas = 2
+		}},
+		{name: "not ready", mutate: func(workload *observe.RoleWorkload) {
+			workload.Pods[0].Ready = false
+		}},
+		{name: "stale ack", mutate: func(workload *observe.RoleWorkload) {
+			workload.Pods[0].Ack.AppliedGeneration--
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			workload := base
+			workload.Pods = append([]observe.PodFact(nil), base.Pods...)
+			tt.mutate(&workload)
+			if roleWorkloadConverged(published, workload) {
+				t.Fatalf("incomplete workload converged: %#v", workload)
+			}
+		})
 	}
 }
 
@@ -1430,6 +1564,44 @@ func TestTransitionStatusPrioritizesBlueGreen(t *testing.T) {
 	}
 }
 
+func TestTopologyControlVerdictDistinguishesTransitionFromSteadyVisibleState(t *testing.T) {
+	s := writerSnapshot(nil)
+	tests := []struct {
+		name       string
+		writer     WriterVerdict
+		readers    ReaderVerdict
+		readerSet  v1alpha1.ReaderSetStatus
+		blueGreen  BlueGreenVerdict
+		fallback   v1alpha1.FallbackStatus
+		inProgress bool
+	}{
+		{name: "steady"},
+		{name: "prepared blue green is observational", blueGreen: BlueGreenVerdict{Phase: BlueGreenPrepared}},
+		{name: "active fallback is steady routing", fallback: v1alpha1.FallbackStatus{Phase: v1alpha1.FallbackActive}},
+		{name: "fallback entering", fallback: v1alpha1.FallbackStatus{Phase: v1alpha1.FallbackEntering}, inProgress: true},
+		{name: "reader verification", readers: ReaderVerdict{Phase: ReaderSetVerifying}, readerSet: v1alpha1.ReaderSetStatus{Phase: ReaderSetVerifying}, inProgress: true},
+		{name: "failover switching", writer: WriterVerdict{Phase: FailoverSwitching}, inProgress: true},
+		{name: "blue green holding", blueGreen: BlueGreenVerdict{OwnsWriter: true, Phase: BlueGreenHolding}, inProgress: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.writer.Phase == "" {
+				tt.writer.Phase = FailoverStable
+			}
+			if tt.readerSet.Phase == "" {
+				tt.readerSet.Phase = ReaderSetStable
+			}
+			if tt.fallback.Phase == "" {
+				tt.fallback.Phase = v1alpha1.FallbackInactive
+			}
+			got := decideTopologyControl(s, tt.writer, tt.readers, tt.readerSet, tt.blueGreen, tt.fallback)
+			if got.InProgress != tt.inProgress {
+				t.Fatalf("topology control = %#v, want inProgress=%v", got, tt.inProgress)
+			}
+		})
+	}
+}
+
 func TestPreparedBlueGreenDoesNotHideConfirmedFailoverHeadline(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		// An available deployment is Prepared only; it does not own the
@@ -2047,6 +2219,7 @@ func TestBlueGreenHoldReleasesWhenGreenOpens(t *testing.T) {
 		s.Resource.Status.BlueGreen.SwitchedAt = &at
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true} // writable
+		writerPods(s, s.Published.Writer.Desired.DesiredGeneration)
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Phase != "Resuming" || verdict.Target.Desired.ApplyMode != contract.ApplyModeResume {
@@ -2066,6 +2239,7 @@ func TestBlueGreenHoldGivesUpAtThirtySeconds(t *testing.T) {
 			s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
 			// green writer NOT writable (still read-only).
 			s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+			writerPods(s, s.Published.Writer.Desired.DesiredGeneration)
 		})
 	}
 	held := DecideBlueGreen(base(10*time.Second), DecideEvidence(base(10*time.Second)), DecideHealth(base(10*time.Second)))
@@ -2367,15 +2541,7 @@ func TestBlueGreenReanchorsSourceOnBlueInternalFailover(t *testing.T) {
 // writerPods sets a serving writer workload with the given per-pod applied
 // generations.
 func writerPods(s *observe.Snapshot, gens ...int64) {
-	pods := make([]observe.PodFact, len(gens))
-	for i, g := range gens {
-		pods[i] = observe.PodFact{
-			Name:   "w" + string(rune('0'+i)),
-			HasAck: true,
-			Ack:    contract.Ack{AppliedGeneration: g},
-		}
-	}
-	s.Workloads.Writer = observe.RoleWorkload{Pods: pods}
+	s.Workloads.Writer = roleWorkloadForGenerations("agent:test", s.Published.Writer.Desired, gens...)
 }
 
 // A hold waits for its own ack before releasing to a resume,
@@ -2692,11 +2858,7 @@ func TestBlueGreenReaderJumpNormalizesOnlyAfterAllPodsAck(t *testing.T) {
 			view := blueGreenView("SWITCHOVER_IN_PROGRESS")
 			view.GreenInstances["db-0-green"] = observe.RDSInstance{Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0"}
 			s.RDS.BlueGreen = view
-			pods := make([]observe.PodFact, len(readerGens))
-			for i, g := range readerGens {
-				pods[i] = observe.PodFact{Name: "r" + string(rune('0'+i)), HasAck: true, Ack: contract.Ack{AppliedGeneration: g}}
-			}
-			s.Workloads.Reader = observe.RoleWorkload{Pods: pods}
+			s.Workloads.Reader = roleWorkloadForGenerations("agent:test", s.Published.Reader.Desired, readerGens...)
 		})
 	}
 	// One of two reader Pods still on the old generation: keep the switch.

@@ -80,6 +80,15 @@ type AgentUpgradeVerdict struct {
 	Workloads     WorkloadPlan
 }
 
+// AgentUpgradeGate is the one cross-scenario fact the upgrade machine needs.
+// Topology scenarios keep full ownership of their own phases; upgrade only
+// learns whether starting another image rollout would overlap one of them.
+type AgentUpgradeGate struct {
+	TopologyTransitionInProgress bool
+}
+
+const topologyTransitionUpgradeBlockReason = "topology transition is active; the next agent image stage is deferred"
+
 // DecideAgentContract classifies only live non-deleting Pods. A Ready Pod is
 // service-eligible under the fixed role Service selector, so a missing ack or
 // mismatched contract there freezes wire mutation. A non-ready new Pod is only
@@ -164,6 +173,10 @@ func DecideAgentContract(s observe.Snapshot) AgentContractVerdict {
 // as observed. An active campaign is durable in status and may continue on a
 // normal reconcile once its current role converges.
 func DecideAgentUpgrade(s observe.Snapshot, compatibility AgentContractVerdict) AgentUpgradeVerdict {
+	return decideAgentUpgrade(s, compatibility, AgentUpgradeGate{})
+}
+
+func decideAgentUpgrade(s observe.Snapshot, compatibility AgentContractVerdict, gate AgentUpgradeGate) AgentUpgradeVerdict {
 	if s.Resource == nil {
 		return AgentUpgradeVerdict{Phase: v1alpha1.AgentUpgradePhaseNone}
 	}
@@ -171,10 +184,13 @@ func DecideAgentUpgrade(s observe.Snapshot, compatibility AgentContractVerdict) 
 	baseline := observedWorkloadPlan(s, target)
 	prior := s.Resource.Status.AgentUpgrade
 	if activeAgentUpgrade(prior) && !(restartableBlockedUpgrade(prior) && upgradeTriggerAllowsStart(s.UpgradeTrigger)) {
+		if s.Workloads.Err != "" {
+			return pausedAgentUpgrade(prior, baseline, "workload observation is incomplete: "+s.Workloads.Err)
+		}
 		if !s.Manager.CanAuthorizeUpgrade() {
 			return pausedAgentUpgrade(prior, baseline, managerUpgradeBlockReason(s.Manager))
 		}
-		return continueAgentUpgrade(s, prior, compatibility, baseline)
+		return continueAgentUpgrade(s, prior, compatibility, baseline, gate)
 	}
 
 	policy := effectiveAgentUpgradePolicy(s.Resource.Spec.Agent.UpgradePolicy)
@@ -191,6 +207,10 @@ func DecideAgentUpgrade(s observe.Snapshot, compatibility AgentContractVerdict) 
 		verdict.TargetImage = target
 	}
 	if !upgradeTriggerAllowsStart(s.UpgradeTrigger) || target == "" {
+		return verdict
+	}
+	if s.Workloads.Err != "" {
+		verdict.BlockedReason = "workload observation is incomplete: " + s.Workloads.Err
 		return verdict
 	}
 	if !s.Manager.CanAuthorizeUpgrade() {
@@ -210,16 +230,20 @@ func DecideAgentUpgrade(s observe.Snapshot, compatibility AgentContractVerdict) 
 			verdict.Phase = v1alpha1.AgentUpgradePhaseComplete
 			return verdict
 		}
+		verdict.Phase = v1alpha1.AgentUpgradePhaseRollout
+		if !agentImageChangeAllowed(gate, compatibility) {
+			verdict.BlockedReason = topologyTransitionUpgradeBlockReason
+			return verdict
+		}
 		setRoleTarget(&verdict.Workloads, contract.RoleWriter, target)
 		setRoleTarget(&verdict.Workloads, contract.RoleReader, target)
-		verdict.Phase = v1alpha1.AgentUpgradePhaseRollout
 		return verdict
 	case v1alpha1.AgentUpgradeSmart:
 		if !roleUsesImage(s.Workloads.Reader, target) {
-			return startSmartRole(verdict, contract.RoleReader)
+			return startSmartRole(verdict, contract.RoleReader, agentImageChangeAllowed(gate, compatibility))
 		}
 		if !roleUsesImage(s.Workloads.Writer, target) {
-			return startSmartRole(verdict, contract.RoleWriter)
+			return startSmartRole(verdict, contract.RoleWriter, agentImageChangeAllowed(gate, compatibility))
 		}
 		verdict.Phase = v1alpha1.AgentUpgradePhaseComplete
 		return verdict
@@ -268,7 +292,7 @@ func managerUpgradeBlockReason(manager observe.ManagerSelfObservation) string {
 	return "manager self-readiness is unavailable"
 }
 
-func continueAgentUpgrade(s observe.Snapshot, prior v1alpha1.AgentUpgradeStatus, compatibility AgentContractVerdict, baseline WorkloadPlan) AgentUpgradeVerdict {
+func continueAgentUpgrade(s observe.Snapshot, prior v1alpha1.AgentUpgradeStatus, compatibility AgentContractVerdict, baseline WorkloadPlan, gate AgentUpgradeGate) AgentUpgradeVerdict {
 	policy := effectiveAgentUpgradePolicy(prior.Policy)
 	verdict := AgentUpgradeVerdict{
 		Policy:      policy,
@@ -279,6 +303,10 @@ func continueAgentUpgrade(s observe.Snapshot, prior v1alpha1.AgentUpgradeStatus,
 	}
 	switch policy {
 	case v1alpha1.AgentUpgradeRollout:
+		if !agentImageChangeAllowed(gate, compatibility) {
+			verdict.BlockedReason = topologyTransitionUpgradeBlockReason
+			return verdict
+		}
 		setRoleTarget(&verdict.Workloads, contract.RoleWriter, prior.TargetImage)
 		setRoleTarget(&verdict.Workloads, contract.RoleReader, prior.TargetImage)
 		if compatibility.Freeze {
@@ -291,20 +319,24 @@ func continueAgentUpgrade(s observe.Snapshot, prior v1alpha1.AgentUpgradeStatus,
 		}
 		return verdict
 	case v1alpha1.AgentUpgradeSmart:
-		return continueSmartUpgrade(s, verdict, compatibility)
+		return continueSmartUpgrade(s, verdict, compatibility, gate)
 	default:
 		return verdict
 	}
 }
 
-func startSmartRole(verdict AgentUpgradeVerdict, role string) AgentUpgradeVerdict {
-	setRoleTarget(&verdict.Workloads, role, verdict.TargetImage)
+func startSmartRole(verdict AgentUpgradeVerdict, role string, allowImageChange bool) AgentUpgradeVerdict {
 	verdict.Current = role
 	verdict.Phase = v1alpha1.AgentUpgradePhaseUpgrading
+	if !allowImageChange {
+		verdict.BlockedReason = topologyTransitionUpgradeBlockReason
+		return verdict
+	}
+	setRoleTarget(&verdict.Workloads, role, verdict.TargetImage)
 	return verdict
 }
 
-func continueSmartUpgrade(s observe.Snapshot, verdict AgentUpgradeVerdict, compatibility AgentContractVerdict) AgentUpgradeVerdict {
+func continueSmartUpgrade(s observe.Snapshot, verdict AgentUpgradeVerdict, compatibility AgentContractVerdict, gate AgentUpgradeGate) AgentUpgradeVerdict {
 	if verdict.Current == "" {
 		// A malformed old status must not create a new campaign from a normal
 		// reconcile. It remains visible and awaits a later authorized trigger.
@@ -312,7 +344,15 @@ func continueSmartUpgrade(s observe.Snapshot, verdict AgentUpgradeVerdict, compa
 		verdict.BlockedReason = "active Smart upgrade has no current role"
 		return verdict
 	}
-	setRoleTarget(&verdict.Workloads, verdict.Current, verdict.TargetImage)
+	currentWorkload := workloadForRole(s.Workloads, verdict.Current)
+	if !roleUsesImage(currentWorkload, verdict.TargetImage) {
+		if !agentImageChangeAllowed(gate, compatibility) {
+			verdict.Phase = v1alpha1.AgentUpgradePhaseUpgrading
+			verdict.BlockedReason = topologyTransitionUpgradeBlockReason
+			return verdict
+		}
+		setRoleTarget(&verdict.Workloads, verdict.Current, verdict.TargetImage)
+	}
 	if compatibility.Unsafe[verdict.Current] {
 		// The campaign was already authorized by startup/cron. Keep selecting
 		// only its current role so apply can replace an incompatible agent,
@@ -326,7 +366,7 @@ func continueSmartUpgrade(s observe.Snapshot, verdict AgentUpgradeVerdict, compa
 		return verdict
 	}
 	if !roleUpgradeComplete(s, verdict.Current, verdict.TargetImage, compatibility) {
-		if roleUsesImage(workloadForRole(s.Workloads, verdict.Current), verdict.TargetImage) {
+		if roleUsesImage(currentWorkload, verdict.TargetImage) {
 			verdict.Phase = v1alpha1.AgentUpgradePhaseWaitingForConvergence
 			verdict.BlockedReason = verdict.Current + " deployment is not healthy and converged"
 		} else {
@@ -335,6 +375,11 @@ func continueSmartUpgrade(s observe.Snapshot, verdict AgentUpgradeVerdict, compa
 		return verdict
 	}
 	if verdict.Current == contract.RoleReader {
+		if gate.TopologyTransitionInProgress && !compatibility.Freeze {
+			verdict.Phase = v1alpha1.AgentUpgradePhaseWaitingForConvergence
+			verdict.BlockedReason = topologyTransitionUpgradeBlockReason
+			return verdict
+		}
 		verdict.Current = contract.RoleWriter
 		setRoleTarget(&verdict.Workloads, contract.RoleWriter, verdict.TargetImage)
 		verdict.Phase = v1alpha1.AgentUpgradePhaseUpgrading
@@ -345,6 +390,13 @@ func continueSmartUpgrade(s observe.Snapshot, verdict AgentUpgradeVerdict, compa
 	verdict.Phase = v1alpha1.AgentUpgradePhaseComplete
 	verdict.BlockedReason = ""
 	return verdict
+}
+
+func agentImageChangeAllowed(gate AgentUpgradeGate, compatibility AgentContractVerdict) bool {
+	// Contract repair is the deliberate exception: normal topology mutation is
+	// already frozen, so withholding the authorized image change would deadlock
+	// the only recovery path.
+	return !gate.TopologyTransitionInProgress || compatibility.Freeze
 }
 
 func observedWorkloadPlan(s observe.Snapshot, target string) WorkloadPlan {
@@ -407,37 +459,40 @@ func roleUpgradeComplete(s observe.Snapshot, role, target string, compatibility 
 		return false
 	}
 	workload := workloadForRole(s.Workloads, role)
-	if !roleUsesImage(workload, target) || !workloadHealthy(workload) {
+	if !roleUsesImage(workload, target) {
 		return false
 	}
 	published := s.Published.Reader
 	if role == contract.RoleWriter {
 		published = s.Published.Writer
 	}
-	if !published.Exists {
+	return roleWorkloadConverged(published, workload)
+}
+
+// roleWorkloadConverged is the shared completion contract for one-shot config
+// commands and staged image rollouts. Exact replica and Pod counts reject the
+// transient maxSurge state; every live Pod must be Ready and acknowledge the
+// complete published payload, not merely its generation number.
+func roleWorkloadConverged(published observe.RolePublished, workload observe.RoleWorkload) bool {
+	if !published.Exists || !workload.DeploymentExists || workload.ObservedGeneration < workload.DeploymentGeneration {
 		return false
 	}
+	desired := workload.DesiredReplicas
+	if desired <= 0 || workload.UpdatedReplicas != desired ||
+		workload.ReadyReplicas != desired || workload.AvailableReplicas != desired {
+		return false
+	}
+	live := int32(0)
 	for _, pod := range workload.Pods {
 		if pod.Deleting {
 			continue
 		}
-		if !pod.HasAck || !pod.Ack.ConvergedFor(published.Desired) {
+		live++
+		if !pod.Ready || !pod.HasAck || !pod.Ack.ConvergedFor(published.Desired) {
 			return false
 		}
 	}
-	return true
-}
-
-func workloadHealthy(workload observe.RoleWorkload) bool {
-	if !workload.DeploymentExists || workload.ObservedGeneration < workload.DeploymentGeneration {
-		return false
-	}
-	if workload.DesiredReplicas == 0 {
-		return true
-	}
-	return workload.UpdatedReplicas >= workload.DesiredReplicas &&
-		workload.ReadyReplicas >= workload.DesiredReplicas &&
-		workload.AvailableReplicas >= workload.DesiredReplicas
+	return live == desired
 }
 
 func activeAgentUpgrade(status v1alpha1.AgentUpgradeStatus) bool {

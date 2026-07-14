@@ -382,29 +382,11 @@ func isOneShot(mode string) bool {
 		mode == contract.ApplyModeResume
 }
 
-// allAcked reports every serving (non-deleting) Pod of a role acked the
-// published generation.
-func allAcked(published observe.RolePublished, workload observe.RoleWorkload) bool {
-	if !published.Exists {
-		return false
-	}
-	generation := published.Desired.DesiredGeneration
-	for _, pod := range workload.Pods {
-		if pod.Deleting {
-			continue
-		}
-		if !pod.HasAck || pod.Ack.AppliedGeneration != generation {
-			return false
-		}
-	}
-	return true
-}
-
 // oneShotPending is true while a one-shot payload is on the wire but not
 // yet acked by every serving Pod — the window in which normalizing it away
 // would drop the pause-phase action.
 func oneShotPending(published observe.RolePublished, workload observe.RoleWorkload) bool {
-	return isOneShot(published.Desired.ApplyMode) && !allAcked(published, workload)
+	return isOneShot(published.Desired.ApplyMode) && !roleWorkloadConverged(published, workload)
 }
 
 // keepPublished republishes the payload already on the wire verbatim
