@@ -104,7 +104,7 @@ func (d SQLDiscovery) Discover(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 			lastErr = fmt.Errorf("%s: %w", endpoint, err)
 			continue
 		}
-		parsed := parseReplicaRows(rows, identity, cr.Spec.Discovery.EndpointDomain, port, time.Now())
+		parsed := parseReplicaRows(rows, cr.Spec.Discovery.EndpointDomain, port, time.Now())
 		parsed.Endpoint = endpoint
 		parsed.ServerIdentity = identity
 		parsed.Switchover = switchover
@@ -223,10 +223,9 @@ func discoveryDSN(cr *v1alpha1.PgBouncerAurora, endpoint string, port int32, use
 // freshest MASTER_SESSION_ID row is the writer, every other fresh non-master
 // row is a reader, and rows past the staleness cutoff are dropped (a
 // failed-over old writer lingers in the function output for a while). Aurora
-// can transiently return two master rows. The instance that answered this
-// query wins when it reports MASTER_SESSION_ID because Aurora leaves that
-// local row's timestamp NULL; remaining ties use timestamp then lexical order.
-func parseReplicaRows(rows []replicaRow, answeringInstance, domain string, port int32, now time.Time) DiscoveryObservation {
+// can transiently return two master rows, so a lexical tie-break keeps the
+// result deterministic even when their timestamps match.
+func parseReplicaRows(rows []replicaRow, domain string, port int32, now time.Time) DiscoveryObservation {
 	out := DiscoveryObservation{
 		Ran:       true,
 		Endpoints: map[string]string{},
@@ -244,7 +243,8 @@ func parseReplicaRows(rows []replicaRow, answeringInstance, domain string, port 
 		}
 		out.Endpoints[row.ServerID] = instanceEndpoint(row.ServerID, domain)
 		if row.SessionID == masterSessionID {
-			if !hasWriter || writerRowPrecedes(row, writer, answeringInstance) {
+			if !hasWriter || row.LastUpdate.After(writer.LastUpdate) ||
+				(row.LastUpdate.Equal(writer.LastUpdate) && row.ServerID < writer.ServerID) {
 				writer = row
 				hasWriter = true
 			}
@@ -261,18 +261,6 @@ func parseReplicaRows(rows []replicaRow, answeringInstance, domain string, port 
 	}
 	sort.Strings(out.Readers)
 	return out
-}
-
-func writerRowPrecedes(candidate, current replicaRow, answeringInstance string) bool {
-	candidateAnswered := candidate.ServerID == answeringInstance
-	currentAnswered := current.ServerID == answeringInstance
-	if candidateAnswered != currentAnswered {
-		return candidateAnswered
-	}
-	if !candidate.LastUpdate.Equal(current.LastUpdate) {
-		return candidate.LastUpdate.After(current.LastUpdate)
-	}
-	return candidate.ServerID < current.ServerID
 }
 
 // discoveryEndpoints constructs Aurora's two cluster DNS names from the
