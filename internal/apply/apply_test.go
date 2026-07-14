@@ -122,6 +122,50 @@ func TestRenderAgentLogFormat(t *testing.T) {
 	}
 }
 
+func TestWriteDiscoveryCacheGuardsAndIdempotency(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(cr).Build()
+	observedAt := time.Unix(2000, 0)
+	live := observe.DiscoveryObservation{
+		Source:     observe.DiscoverySourceLive,
+		Writer:     "db-1",
+		Readers:    []string{"db-2"},
+		Endpoints:  map[string]string{"db-1": "db-1.example", "db-2": "db-2.example"},
+		Port:       5432,
+		ObservedAt: observedAt,
+	}
+	changed, err := WriteDiscoveryCache(ctx, c, cr, live)
+	if err != nil || !changed {
+		t.Fatalf("live discovery cache write = changed %v, err %v", changed, err)
+	}
+
+	changed, err = WriteDiscoveryCache(ctx, c, cr, live)
+	if err != nil || changed {
+		t.Fatalf("identical discovery cache write = changed %v, err %v", changed, err)
+	}
+
+	for _, blocked := range []observe.DiscoveryObservation{
+		{Source: observe.DiscoverySourceCached, Writer: "db-new", ObservedAt: observedAt.Add(time.Second)},
+		{Source: observe.DiscoverySourceLive, Writer: "db-failed", Err: "timeout", ObservedAt: observedAt.Add(time.Second)},
+		{Source: observe.DiscoverySourceLive, Readers: []string{"db-reader"}, ObservedAt: observedAt.Add(time.Second)},
+	} {
+		changed, err = WriteDiscoveryCache(ctx, c, cr, blocked)
+		if err != nil || changed {
+			t.Fatalf("blocked discovery cache write = changed %v, err %v for %+v", changed, err, blocked)
+		}
+	}
+
+	got := &v1alpha1.PgBouncerAurora{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(cr), got); err != nil {
+		t.Fatalf("read discovery cache: %v", err)
+	}
+	if got.Status.Topology.LastDiscovery.Writer != "db-1" || got.Status.Topology.LastDiscovery.ObservedAt == nil {
+		t.Fatalf("blocked write changed durable checkpoint: %+v", got.Status.Topology.LastDiscovery)
+	}
+}
+
 func readerDesired() contract.Desired {
 	return contract.Desired{
 		Role:         contract.RoleReader,

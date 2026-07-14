@@ -249,6 +249,36 @@ func TestObserveMonitorTargetsDurableReaderCandidate(t *testing.T) {
 	}
 }
 
+func TestMergeDiscoveryCacheFreshnessAndLiveFailure(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	observedAt := metav1.NewTime(now.Add(-8 * time.Second))
+	cr := cachedMonitorResource()
+	cr.Status.Topology.LastDiscovery = v1alpha1.DiscoveryStatus{
+		Writer:     "db-old",
+		Readers:    []string{"db-reader"},
+		Endpoints:  map[string]string{"db-old": "db-old.example"},
+		Port:       5432,
+		ObservedAt: &observedAt,
+	}
+	observer := Observer{DiscoveryInterval: 3 * time.Second}
+
+	cached := observer.mergeDiscoveryCache(cr, DiscoveryObservation{}, now)
+	if cached.Source != DiscoverySourceCached || cached.Writer != "db-old" {
+		t.Fatalf("fresh checkpoint was not restored: %+v", cached)
+	}
+
+	expired := observer.mergeDiscoveryCache(cr, DiscoveryObservation{}, now.Add(1*time.Second))
+	if expired.Source == DiscoverySourceCached || expired.Writer != "" {
+		t.Fatalf("expired checkpoint must be rejected: %+v", expired)
+	}
+
+	liveFailure := DiscoveryObservation{Source: DiscoverySourceLive, Ran: true, Err: "connection refused"}
+	keptFailure := observer.mergeDiscoveryCache(cr, liveFailure, now)
+	if keptFailure.Source != DiscoverySourceLive || keptFailure.Err == "" || keptFailure.Writer != "" {
+		t.Fatalf("live failure must not be replaced by cache: %+v", keptFailure)
+	}
+}
+
 func TestObserveFastMonitorIncludesControlCandidate(t *testing.T) {
 	monitor := &recordingMonitor{}
 	observer := Observer{
