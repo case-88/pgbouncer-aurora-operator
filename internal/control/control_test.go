@@ -2012,6 +2012,22 @@ func TestBlueGreenCachedInProgressDoesNotOpenWindow(t *testing.T) {
 	}
 }
 
+// A cached SQL checkpoint preserves topology continuity but cannot replay the
+// source-0 switchover signal and open a new Blue/Green window.
+func TestBlueGreenCachedDiscoveryDoesNotOpenWindow(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Discovery.Source = observe.DiscoverySourceCached
+		s.Discovery.Switchover = observe.SwitchoverCheck{
+			Checked: true, Capable: true, Status: blueGreenInProgress,
+		}
+		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.OwnsWriter || verdict.Target.Publish || verdict.Committed != "" {
+		t.Fatalf("cached SQL source 0 must not open or move a blue/green window: %+v", verdict)
+	}
+}
+
 func TestBlueGreenPreparedDeploymentDoesNotOwn(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
