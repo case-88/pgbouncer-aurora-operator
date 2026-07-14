@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"os"
 	"strings"
 	"time"
@@ -15,10 +16,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
-	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 	appruntime "github.com/case-88/pgbouncer-aurora-operator/internal/runtime"
 )
@@ -43,8 +44,9 @@ func main() {
 	var rdsRatePerSecond, workers, monitorWorkersPerCR int
 	var rdsRefreshInterval, rdsBlueGreenInterval, rdsUrgentInterval, rdsAPITimeout time.Duration
 	var baseInterval, discoveryInterval, discoveryTimeout, monitorInterval, monitorTimeout time.Duration
-	var watchNamespace, watchNames, rdsAPIRegion string
+	var watchNamespace, watchNames, rdsAPIRegion, logFormat string
 	var operatorID, leaderElectionID string
+	var logDevelopment bool
 	var claimTTL, claimRenew time.Duration
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "metrics endpoint address")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "health probe endpoint address")
@@ -91,11 +93,18 @@ func main() {
 		"separate blue/green describe cadence (and its cache freshness window)")
 	flag.DurationVar(&rdsUrgentInterval, "rds-api-urgent-interval", observe.DefaultRDSUrgentInterval,
 		"per-cluster floor between RDS observations while a blue/green or failover window is open")
-	opts := zap.Options{}
-	opts.BindFlags(flag.CommandLine)
+	flag.StringVar(&logFormat, "log-format", string(logging.FormatPlain),
+		"log output format: plain or json")
+	flag.BoolVar(&logDevelopment, "log-development", false,
+		"enable V(1) diagnostic logs")
 	flag.Parse()
 
-	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+	format, err := logging.ParseFormat(logFormat)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid --log-format: %v\n", err)
+		os.Exit(2)
+	}
+	ctrl.SetLogger(logging.New(format, logDevelopment))
 	setupLog := ctrl.Log.WithName("setup")
 
 	scheme := runtime.NewScheme()

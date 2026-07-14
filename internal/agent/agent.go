@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -44,6 +45,7 @@ type Applier struct {
 	WriteConfig func(ini string) error
 	Sleep       func(d time.Duration)
 	Now         func() time.Time
+	Log         logr.Logger
 	// Secrets re-renders the userlist from the mounted Secrets on every apply,
 	// so a RELOAD picks up userlist/credential rotations, and supplies the
 	// manager accounts for the ini's admin_users. nil skips the refresh (the
@@ -76,17 +78,30 @@ const pausePhaseAttempts = 3
 // ON PURPOSE is the holding ack — the durable trace that a resume
 // generation is owed.
 func (a Applier) Apply(ctx context.Context, d contract.Desired) contract.Ack {
+	log := a.Log.WithName("apply")
 	if d.ContractVersion == 0 {
 		// ParseDesired already normalizes wire payloads. Keep the direct Applier
 		// boundary equally safe for init/tests and any future embedded caller.
 		d.ContractVersion = contract.Version
 	}
 	if err := d.Validate(); err != nil {
+		log.Error(err, "apply rejected",
+			"generation", d.DesiredGeneration,
+			"role", d.Role,
+			"mode", d.ApplyMode,
+			"backendHosts", d.BackendHosts,
+		)
 		ack := contract.NewAck()
 		ack.State = contract.AckStateError
 		ack.LastError = fmt.Sprintf("validate desired: %v", err)
 		return ack
 	}
+	log.Info("apply started",
+		"generation", d.DesiredGeneration,
+		"role", d.Role,
+		"mode", d.ApplyMode,
+		"backendHosts", d.BackendHosts,
+	)
 	// One deadline bounds the WHOLE attempt: every
 	// admin command below — the pause phase AND the RELOAD/RESUME after it —
 	// runs under it, so a hung transport at any step ends in an error ack
@@ -100,6 +115,13 @@ func (a Applier) Apply(ctx context.Context, d contract.Desired) contract.Ack {
 	defer cancel()
 
 	fail := func(step string, err error) contract.Ack {
+		log.Error(err, "apply failed",
+			"generation", d.DesiredGeneration,
+			"role", d.Role,
+			"mode", d.ApplyMode,
+			"backendHosts", d.BackendHosts,
+			"step", step,
+		)
 		ack := contract.NewAck()
 		ack.State = contract.AckStateError
 		ack.LastError = fmt.Sprintf("%s: %v", step, err)
@@ -180,6 +202,13 @@ func (a Applier) Apply(ctx context.Context, d contract.Desired) contract.Ack {
 	ack.AppliedGeneration = d.DesiredGeneration
 	ack.CurrentBackendHosts = d.BackendHosts
 	ack.State = state
+	log.Info("apply completed",
+		"generation", d.DesiredGeneration,
+		"role", d.Role,
+		"mode", d.ApplyMode,
+		"backendHosts", d.BackendHosts,
+		"state", state,
+	)
 	return ack
 }
 

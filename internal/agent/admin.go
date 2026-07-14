@@ -19,7 +19,9 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -121,20 +123,46 @@ func (p *Pool) with(ctx context.Context, fn func(Session) error) error {
 type AdminConsole struct {
 	Pool                *Pool
 	KillClientSupported func() bool
+	Log                 logr.Logger
 }
 
-func (c AdminConsole) Reload(ctx context.Context) error { return c.Pool.exec(ctx, "RELOAD") }
-func (c AdminConsole) Pause(ctx context.Context) error  { return c.Pool.exec(ctx, "PAUSE") }
-func (c AdminConsole) Kill(ctx context.Context) error   { return c.Pool.exec(ctx, "KILL") }
+func (c AdminConsole) Reload(ctx context.Context) error { return c.exec(ctx, "RELOAD", "RELOAD") }
+func (c AdminConsole) Pause(ctx context.Context) error  { return c.exec(ctx, "PAUSE", "PAUSE") }
+func (c AdminConsole) Kill(ctx context.Context) error   { return c.exec(ctx, "KILL", "KILL") }
+
+func (c AdminConsole) exec(ctx context.Context, statement, command string, attrs ...any) error {
+	log := c.Log.WithName("admin")
+	fields := append([]any{"command", command}, attrs...)
+	log.Info("admin command started", fields...)
+	started := time.Now()
+	err := c.Pool.exec(ctx, statement)
+	duration := time.Since(started).String()
+	if err != nil {
+		log.Error(err, "admin command failed", append(fields, "duration", duration)...)
+		return err
+	}
+	log.Info("admin command completed", append(fields, "duration", duration)...)
+	return nil
+}
 
 // Resume treats "not paused" as success: the desired end state holds
 // either way, and a freshly booted pod is already serving.
 func (c AdminConsole) Resume(ctx context.Context) error {
+	log := c.Log.WithName("admin")
+	fields := []any{"command", "RESUME"}
+	log.Info("admin command started", fields...)
+	started := time.Now()
 	err := c.Pool.exec(ctx, "RESUME")
 	if err != nil && strings.Contains(strings.ToLower(err.Error()), "not paused") {
+		log.Info("admin command completed", "command", "RESUME", "duration", time.Since(started).String(), "result", "already-resumed")
 		return nil
 	}
-	return err
+	if err != nil {
+		log.Error(err, "admin command failed", "command", "RESUME", "duration", time.Since(started).String())
+		return err
+	}
+	log.Info("admin command completed", "command", "RESUME", "duration", time.Since(started).String())
+	return nil
 }
 
 func (c AdminConsole) ActiveClients(ctx context.Context) ([]int64, error) {
@@ -161,7 +189,7 @@ func (c AdminConsole) ActiveClients(ctx context.Context) ([]int64, error) {
 }
 
 func (c AdminConsole) KillClient(ctx context.Context, id int64) error {
-	return c.Pool.exec(ctx, fmt.Sprintf("KILL_CLIENT %d", id))
+	return c.exec(ctx, fmt.Sprintf("KILL_CLIENT %d", id), "KILL_CLIENT", "clientID", id)
 }
 
 func (c AdminConsole) SupportsKillClient() bool {

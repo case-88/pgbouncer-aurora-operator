@@ -1,16 +1,237 @@
-// Package logging owns the one structured event contract shared by operator
-// layers. Control constructs facts only; runtime invokes Emit after apply has
-// succeeded, so logs describe committed work rather than a speculative plan.
+// Package logging owns the structured event contract and the two supported
+// output formats shared by the manager and in-pod agent.
 package logging
 
-import "github.com/go-logr/logr"
+import (
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+
+	"github.com/go-logr/logr"
+	"github.com/go-logr/zapr"
+	"go.uber.org/zap"
+	"go.uber.org/zap/buffer"
+	"go.uber.org/zap/zapcore"
+)
+
+// Format is a supported process log format.
+type Format string
+
+const (
+	// FormatPlain is the human-facing single-line format.
+	FormatPlain Format = "plain"
+	// FormatJSON emits one complete JSON object per event.
+	FormatJSON Format = "json"
+)
+
+// ParseFormat accepts only the public log formats. Zap's hybrid console
+// encoder is deliberately not exposed: plain is for people, JSON is for log
+// pipelines, and a third in-between representation has no stable use here.
+func ParseFormat(value string) (Format, error) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "", string(FormatPlain):
+		return FormatPlain, nil
+	case string(FormatJSON):
+		return FormatJSON, nil
+	default:
+		return "", fmt.Errorf("unsupported log format %q (want plain or json)", value)
+	}
+}
+
+// New builds a logr logger with the same format contract for manager and
+// agent. Development mode enables V(1) diagnostics; production keeps INFO as
+// the lowest visible level.
+func New(format Format, development bool) logr.Logger {
+	level := zapcore.InfoLevel
+	if development {
+		level = zapcore.DebugLevel
+	}
+
+	var encoder zapcore.Encoder
+	if format == FormatJSON {
+		encoder = zapcore.NewJSONEncoder(jsonEncoderConfig())
+	} else {
+		encoder = newPlainEncoder()
+	}
+
+	sink := zapcore.Lock(zapcore.AddSync(os.Stderr))
+	core := zapcore.NewCore(encoder, sink, level)
+	options := []zap.Option{zap.ErrorOutput(sink)}
+	if development {
+		options = append(options, zap.Development())
+	}
+	return zapr.NewLogger(zap.New(core, options...))
+}
+
+func jsonEncoderConfig() zapcore.EncoderConfig {
+	cfg := zap.NewProductionEncoderConfig()
+	cfg.TimeKey = "ts"
+	cfg.LevelKey = "level"
+	cfg.NameKey = "source"
+	cfg.MessageKey = "summary"
+	cfg.EncodeTime = zapcore.ISO8601TimeEncoder
+	cfg.EncodeDuration = zapcore.StringDurationEncoder
+	cfg.EncodeLevel = zapcore.LowercaseLevelEncoder
+	return cfg
+}
+
+var bufferPool = buffer.NewPool()
+
+// plainEncoder renders an event-centric single line:
+//
+//	15:04:05.000  INFO   reconcile  [cr]  message  key=value
+type plainEncoder struct {
+	*zapcore.MapObjectEncoder
+}
+
+func newPlainEncoder() *plainEncoder {
+	return &plainEncoder{MapObjectEncoder: zapcore.NewMapObjectEncoder()}
+}
+
+func (e *plainEncoder) Clone() zapcore.Encoder {
+	clone := zapcore.NewMapObjectEncoder()
+	for key, value := range e.Fields {
+		clone.Fields[key] = value
+	}
+	return &plainEncoder{MapObjectEncoder: clone}
+}
+
+func (e *plainEncoder) EncodeEntry(entry zapcore.Entry, fields []zapcore.Field) (*buffer.Buffer, error) {
+	line := bufferPool.Get()
+	line.AppendString(entry.Time.Format("15:04:05.000"))
+	line.AppendString("  ")
+	line.AppendString(padRight(levelLabel(entry.Level), 5))
+	line.AppendString("  ")
+	if entry.LoggerName != "" {
+		line.AppendString(entry.LoggerName)
+		line.AppendString("  ")
+	}
+
+	merged := make(map[string]any, len(e.Fields)+len(fields))
+	for key, value := range e.Fields {
+		merged[key] = value
+	}
+	if len(fields) > 0 {
+		encoded := zapcore.NewMapObjectEncoder()
+		for i := range fields {
+			fields[i].AddTo(encoded)
+		}
+		for key, value := range encoded.Fields {
+			merged[key] = value
+		}
+	}
+
+	delete(merged, "namespace")
+	subjectKey := ""
+	if _, ok := merged["cr"]; ok {
+		subjectKey = "cr"
+	} else if _, ok := merged["cluster"]; ok {
+		subjectKey = "cluster"
+	}
+	if subjectKey != "" {
+		line.AppendString("[")
+		line.AppendString(valueString(merged[subjectKey]))
+		line.AppendString("]  ")
+		delete(merged, subjectKey)
+	}
+
+	line.AppendString(entry.Message)
+	if detail, ok := merged["detail"]; ok {
+		delete(merged, "detail")
+		if value := valueString(detail); value != "" {
+			line.AppendString(" - ")
+			line.AppendString(value)
+		}
+	}
+
+	keys := make([]string, 0, len(merged))
+	for key := range merged {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		value := merged[key]
+		if emptyValue(value) {
+			continue
+		}
+		line.AppendString("  ")
+		line.AppendString(key)
+		line.AppendByte('=')
+		line.AppendString(valueString(value))
+	}
+
+	if entry.Stack != "" {
+		line.AppendByte('\n')
+		line.AppendString(entry.Stack)
+	}
+	line.AppendByte('\n')
+	return line, nil
+}
+
+func levelLabel(level zapcore.Level) string {
+	switch {
+	case level >= zapcore.FatalLevel:
+		return "FATAL"
+	case level >= zapcore.PanicLevel:
+		return "PANIC"
+	case level >= zapcore.DPanicLevel:
+		return "DPANIC"
+	case level >= zapcore.ErrorLevel:
+		return "ERROR"
+	case level == zapcore.WarnLevel:
+		return "WARN"
+	case level == zapcore.InfoLevel:
+		return "INFO"
+	default:
+		return "DEBUG"
+	}
+}
+
+func padRight(value string, width int) string {
+	if len(value) >= width {
+		return value
+	}
+	return value + strings.Repeat(" ", width-len(value))
+}
+
+func valueString(value any) string {
+	switch typed := value.(type) {
+	case string:
+		return typed
+	case error:
+		return typed.Error()
+	case []string:
+		return strings.Join(typed, ",")
+	case []any:
+		parts := make([]string, 0, len(typed))
+		for _, item := range typed {
+			parts = append(parts, valueString(item))
+		}
+		return strings.Join(parts, ",")
+	default:
+		return fmt.Sprint(value)
+	}
+}
+
+func emptyValue(value any) bool {
+	switch typed := value.(type) {
+	case nil:
+		return true
+	case string:
+		return typed == ""
+	case []any:
+		return len(typed) == 0
+	case []string:
+		return len(typed) == 0
+	default:
+		return false
+	}
+}
 
 // Event is a log-on-change record. Summary is a stable short action, Detail
 // explains the observed fact, Attrs carries structured values, and Err marks
-// an error-level event. Debug routes the event to verbosity 1 — the dense
-// issue-tracing trail that may repeat every pass, unlike INFO which fires
-// only when state changes. The type deliberately has no Kubernetes
-// dependency.
+// an error-level event. Debug routes the event to verbosity 1.
 type Event struct {
 	Summary string
 	Detail  string
@@ -19,9 +240,7 @@ type Event struct {
 	Debug   bool
 }
 
-// Emit writes events through the caller's configured structured logger. It is
-// generic execution plumbing: control decides which events exist, while a
-// runtime or agent caller emits only after its corresponding work succeeds.
+// Emit writes events through the caller's configured logger.
 func Emit(logger logr.Logger, events []Event) {
 	for _, event := range events {
 		attrs := make([]any, 0, len(event.Attrs)+2)

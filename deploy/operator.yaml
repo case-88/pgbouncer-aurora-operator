@@ -81,13 +81,9 @@ spec:
             - --rds-api-interval=5m
             - --rds-api-bluegreen-interval=15m
             - --rds-api-urgent-interval=5s
-            # Current controller-runtime zap options. Keep them explicit so
-            # the deployed log format is visible in this manifest.
-            - --zap-devel=false
-            - --zap-encoder=console
-            - --zap-log-level=info
-            - --zap-stacktrace-level=error
-            - --zap-time-encoding=rfc3339
+            # Human-readable single-line logs. Use json for log pipelines.
+            - --log-format=plain
+            - --log-development=false
           env:
             # Required for leader-election Lease placement, manager self
             # readiness, and the default agent-image observation.

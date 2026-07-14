@@ -341,6 +341,9 @@ func TestRenderedSidecarWiring(t *testing.T) {
 		if !slices.Contains(agentContainer.Args, "--admin-socket-dir=/run/pgbouncer-admin") {
 			t.Fatalf("%s args = %v, want effective PgBouncer admin socket dir", c, agentContainer.Args)
 		}
+		if !slices.Contains(agentContainer.Args, "--log-format=plain") {
+			t.Fatalf("%s args = %v, want the shared plain log format", c, agentContainer.Args)
+		}
 		if agentContainer.ImagePullPolicy != corev1.PullAlways || agentContainer.Resources.Requests.Cpu().String() != "50m" {
 			t.Fatalf("%s must use the shared agent image settings: %#v", c, agentContainer)
 		}

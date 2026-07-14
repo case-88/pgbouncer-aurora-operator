@@ -471,13 +471,14 @@ func renderDeployment(cr *v1alpha1.PgBouncerAurora, role string, intent control.
 	}
 	adminPortArg := fmt.Sprintf("--admin-port=%d", listenPort)
 	adminSocketArg := "--admin-socket-dir=" + runtimeSettings.SocketDir
+	logFormatArg := "--log-format=plain"
 
 	init := corev1.Container{
 		Name:            "agent-init",
 		Image:           intent.AgentInitImage,
 		ImagePullPolicy: cr.Spec.Agent.ImagePullPolicy,
 		Command:         []string{"/agent"},
-		Args:            []string{"--init", adminPortArg, adminSocketArg},
+		Args:            []string{"--init", adminPortArg, adminSocketArg, logFormatArg},
 		Env:             copyEnv(podEnv),
 		Resources:       copyResources(cr.Spec.Agent.Resources),
 		SecurityContext: operatorAgentSecurityContext(),
@@ -488,7 +489,7 @@ func renderDeployment(cr *v1alpha1.PgBouncerAurora, role string, intent control.
 		Image:           intent.AgentSidecarImage,
 		ImagePullPolicy: cr.Spec.Agent.ImagePullPolicy,
 		Command:         []string{"/agent"},
-		Args:            []string{adminPortArg, adminSocketArg},
+		Args:            []string{adminPortArg, adminSocketArg, logFormatArg},
 		Env:             copyEnv(podEnv),
 		Resources:       copyResources(cr.Spec.Agent.Resources),
 		SecurityContext: operatorAgentSecurityContext(),

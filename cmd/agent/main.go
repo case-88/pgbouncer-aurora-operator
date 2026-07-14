@@ -8,10 +8,10 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"log"
 	"os"
 	"time"
 
+	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -19,11 +19,13 @@ import (
 
 	"github.com/case-88/pgbouncer-aurora-operator/internal/agent"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 )
 
 func main() {
 	var cfg agent.Config
 	var initMode bool
+	var logFormat string
 	var resyncInterval, statsInterval, statsTimeout time.Duration
 	cfg.UserlistPath = contract.AuthFilePath
 	flag.BoolVar(&initMode, "init", false,
@@ -51,7 +53,14 @@ func main() {
 	flag.DurationVar(&statsInterval, "stats-interval", 30*time.Second, "SHOW DATABASES load-report cadence (published to the Pod ack annotation)")
 	flag.DurationVar(&statsTimeout, "stats-timeout", 2*time.Second,
 		"per-sample deadline for SHOW DATABASES; a stats sample delays a concurrent desired apply by at most this budget (kept well under a failover's tolerance), never indefinitely")
+	flag.StringVar(&logFormat, "log-format", string(logging.FormatPlain),
+		"log output format: plain or json")
 	flag.Parse()
+	format, err := logging.ParseFormat(logFormat)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid --log-format: %v\n", err)
+		os.Exit(2)
+	}
 
 	cfg.Namespace = os.Getenv("POD_NAMESPACE")
 	cfg.PodName = os.Getenv("POD_NAME")
@@ -60,6 +69,10 @@ func main() {
 	if name := os.Getenv("DESIRED_CONFIGMAP"); name != "" {
 		cfg.ConfigMapName = name
 	}
+	logger := logging.New(format, false).WithName("agent").WithValues(
+		"namespace", cfg.Namespace,
+		"pod", cfg.PodName,
+	)
 
 	// The Secrets are MOUNTED (files), not read via the API: the agent reads
 	// the userlist and the admin password from the mounted directories.
@@ -73,7 +86,8 @@ func main() {
 
 	clientset, err := newClientset()
 	if err != nil {
-		log.Fatalf("kubernetes client: %v", err)
+		logger.Error(err, "kubernetes client initialization failed")
+		os.Exit(1)
 	}
 	io := agent.KubeIO{
 		Client:        clientset,
@@ -87,14 +101,34 @@ func main() {
 	// Init container: render the first config + userlist from the current
 	// state and record the generation, then exit so PgBouncer boots on it.
 	if initMode {
+		initLog := logger.WithName("init")
+		initLog.Info("initial config render started",
+			"configMap", cfg.ConfigMapName,
+			"configPath", cfg.ConfigPath,
+			"markerPath", cfg.MarkerPath,
+			"userlistPath", cfg.UserlistPath,
+		)
 		if err := agent.RenderInitConfig(ctx, io, secrets, cfg.ConfigPath, cfg.MarkerPath, cfg.UserlistPath); err != nil {
-			log.Fatalf("init render: %v", err)
+			initLog.Error(err, "initial config render failed")
+			os.Exit(1)
 		}
+		generation, err := agent.ReadMarker(cfg.MarkerPath)
+		if err != nil {
+			initLog.Error(err, "initial generation marker read failed")
+			os.Exit(1)
+		}
+		initLog.Info("initial config render completed", "generation", generation)
 		return
 	}
 
-	if err := run(ctx, cfg, io, secrets, resyncInterval, statsInterval, statsTimeout); err != nil {
-		log.Fatalf("agent: %v", err)
+	logger.Info("sidecar starting",
+		"configMap", cfg.ConfigMapName,
+		"resyncInterval", resyncInterval,
+		"statsInterval", statsInterval,
+	)
+	if err := run(ctx, cfg, io, secrets, resyncInterval, statsInterval, statsTimeout, logger); err != nil {
+		logger.Error(err, "sidecar stopped")
+		os.Exit(1)
 	}
 }
 
@@ -105,34 +139,50 @@ func main() {
 // missed event). It also periodically reports per-host connection load. Each
 // apply re-renders the userlist from the mounted Secrets so a RELOAD picks up
 // rotations. A per-pass apply error is logged and retried.
-func run(ctx context.Context, cfg agent.Config, io agent.KubeIO, secrets agent.MountedSecrets, resync, stats, statsTimeout time.Duration) error {
+func run(ctx context.Context, cfg agent.Config, io agent.KubeIO, secrets agent.MountedSecrets, resync, stats, statsTimeout time.Duration, logger logr.Logger) error {
 	pool, killClient, closePool, err := agent.DialPool(ctx, cfg)
 	if err != nil {
 		return err
 	}
 	defer closePool()
+	logger.WithName("admin").Info("admin connection pool ready",
+		"socketDir", cfg.AdminSocketDir,
+		"port", cfg.AdminPort,
+		"connections", cfg.AdminConnections,
+		"killClientSupported", killClient,
+	)
 
 	runner := &agent.Runner{
 		Applier: agent.Applier{
-			Console:      agent.AdminConsole{Pool: pool, KillClientSupported: func() bool { return killClient }},
+			Console: agent.AdminConsole{
+				Pool:                pool,
+				KillClientSupported: func() bool { return killClient },
+				Log:                 logger,
+			},
 			WriteConfig:  agent.WriteConfigFile(cfg.ConfigPath),
 			Sleep:        time.Sleep,
 			Now:          time.Now,
+			Log:          logger,
 			Secrets:      secrets,
 			UserlistPath: cfg.UserlistPath,
 		},
 		ReadDesired: io.ReadDesired,
 		PostAck:     io.PostAck,
-		LogError:    func(err error) { log.Printf("agent: %v", err) },
+		LogError:    func(err error) { logger.Error(err, "ack delivery failed") },
 	}
 	seed, err := agent.ReadMarker(cfg.MarkerPath)
 	if err != nil {
 		return fmt.Errorf("read generation marker: %w", err)
 	}
 	runner.SeedApplied(seed)
+	logger.Info("applied generation seeded", "generation", seed)
 
 	// Apply the current published state once (the watch only delivers changes).
-	step(ctx, runner)
+	if err := step(ctx, runner); err != nil {
+		logger.Error(err, "initial desired reconcile failed")
+	} else {
+		logger.Info("initial desired reconcile completed", "generation", runner.Applied())
+	}
 
 	statsTick := time.NewTicker(stats)
 	defer statsTick.Stop()
@@ -144,18 +194,18 @@ func run(ctx context.Context, cfg agent.Config, io agent.KubeIO, secrets agent.M
 		if werr != nil {
 			// Watch could not be established: fall back to the resync cadence
 			// until it recovers.
-			log.Printf("watch desired: %v", werr)
+			logger.Error(werr, "desired ConfigMap watch failed")
 			select {
 			case <-ctx.Done():
 				return nil
 			case <-resyncTick.C:
-				step(ctx, runner)
+				logStepError(logger, step(ctx, runner))
 			case <-statsTick.C:
-				reportStats(ctx, runner, statsTimeout)
+				reportStats(ctx, runner, statsTimeout, logger)
 			}
 			continue
 		}
-		if consumeWatch(ctx, w, runner, statsTick, resyncTick, statsTimeout) {
+		if consumeWatch(ctx, w, runner, statsTick, resyncTick, statsTimeout, logger) {
 			return nil
 		}
 		// The watch channel closed (server timeout, etc.): re-establish.
@@ -165,7 +215,7 @@ func run(ctx context.Context, cfg agent.Config, io agent.KubeIO, secrets agent.M
 // consumeWatch applies on each ConfigMap change and services the stats/resync
 // tickers until the watch channel closes (returns false, re-establish) or the
 // context ends (returns true).
-func consumeWatch(ctx context.Context, w watch.Interface, runner *agent.Runner, statsTick, resyncTick *time.Ticker, statsTimeout time.Duration) bool {
+func consumeWatch(ctx context.Context, w watch.Interface, runner *agent.Runner, statsTick, resyncTick *time.Ticker, statsTimeout time.Duration, logger logr.Logger) bool {
 	defer w.Stop()
 	for {
 		select {
@@ -176,31 +226,35 @@ func consumeWatch(ctx context.Context, w watch.Interface, runner *agent.Runner, 
 				return false
 			}
 			if ev.Type == watch.Added || ev.Type == watch.Modified {
-				step(ctx, runner)
+				logStepError(logger, step(ctx, runner))
 			}
 		case <-resyncTick.C:
-			step(ctx, runner)
+			logStepError(logger, step(ctx, runner))
 		case <-statsTick.C:
-			reportStats(ctx, runner, statsTimeout)
+			reportStats(ctx, runner, statsTimeout, logger)
 		}
 	}
 }
 
-func step(ctx context.Context, runner *agent.Runner) {
-	if err := runner.Step(ctx); err != nil {
-		log.Printf("apply step: %v", err)
+func step(ctx context.Context, runner *agent.Runner) error {
+	return runner.Step(ctx)
+}
+
+func logStepError(logger logr.Logger, err error) {
+	if err != nil {
+		logger.Error(err, "desired apply step failed")
 	}
 }
 
 // reportStats samples under a bounded, independent deadline. It runs in the
 // same select loop as apply, so a sample delays a concurrent ConfigMap event's
 // apply by at most statsTimeout — bounded, never indefinite.
-func reportStats(ctx context.Context, runner *agent.Runner, statsTimeout time.Duration) {
+func reportStats(ctx context.Context, runner *agent.Runner, statsTimeout time.Duration, logger logr.Logger) {
 	statsCtx, cancel := context.WithTimeout(ctx, statsTimeout)
 	err := runner.ReportStats(statsCtx)
 	cancel()
 	if err != nil {
-		log.Printf("stats sample: %v", err)
+		logger.Error(err, "stats sample failed")
 	}
 }
 
