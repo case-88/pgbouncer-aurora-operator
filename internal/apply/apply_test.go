@@ -1115,9 +1115,9 @@ func TestApplyRejectsInvalidConfigBeforeCheckpoint(t *testing.T) {
 	cr.Spec.PgBouncer.Config.PgBouncer = map[string]string{"auth_file": "/tmp/users"}
 	decision := control.Decision{
 		Reader: control.RoleTarget{Publish: true, Desired: readerDesired()},
-		Status: cr.Status,
+		Report: cr.Status,
 	}
-	decision.Status.Failover.Phase = v1alpha1.FailoverDetected
+	decision.Report.Failover.Phase = v1alpha1.FailoverDetected
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithStatusSubresource(cr).WithObjects(cr).Build()
 
 	err := Apply(context.Background(), c, cr, decision)

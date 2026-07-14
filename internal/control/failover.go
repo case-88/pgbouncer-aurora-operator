@@ -51,7 +51,7 @@ type WriterVerdict struct {
 	// Reader is the window's one combined edit (old writer in, new writer
 	// out) — published while settling; the reader machine yields to it.
 	Reader RoleTarget
-	Phase  FailoverPhase
+	Phase  v1alpha1.FailoverPhase
 	// Window record to persist: both are durable facts (a coordinate and
 	// a clock), empty when no window is open.
 	OldWriter  string
@@ -87,7 +87,7 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 }
 
 func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGreenVerdict, health HealthVerdict) WriterVerdict {
-	verdict := WriterVerdict{Phase: FailoverStable}
+	verdict := WriterVerdict{Phase: v1alpha1.FailoverStable}
 
 	// Re-derive the window from its durable record. An expired window is
 	// simply not carried forward — the record clears through projection.
@@ -113,7 +113,7 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 			(s.Discovery.Writer != "" && currentName != s.Discovery.Writer ||
 				s.RDS.Writer != "" && currentName != s.RDS.Writer)
 		if verdict.WindowOpen || writerChanged {
-			verdict.Phase = FailoverHeld
+			verdict.Phase = v1alpha1.FailoverHeld
 		}
 		return verdict
 	}
@@ -121,7 +121,7 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	if !proceedable(evidence) {
 		if verdict.WindowOpen {
 			// Mid-window and suddenly unreadable: hold everything as-is.
-			verdict.Phase = FailoverHeld
+			verdict.Phase = v1alpha1.FailoverHeld
 		}
 		return verdict
 	}
@@ -148,7 +148,7 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 		// the reload and never run the pause-kill sequence.
 		if oneShotPending(s.Published.Writer, s.Workloads.Writer) {
 			verdict.Target = keepPublished(s.Published.Writer)
-			verdict.Phase = FailoverSwitching
+			verdict.Phase = v1alpha1.FailoverSwitching
 			return verdict
 		}
 		// Acked (or already a reload): normalize the wire to a plain
@@ -166,7 +166,7 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	// must not manufacture a Held failover phase.
 	newHost, ok := endpointOf(s, newName)
 	if !ok {
-		verdict.Phase = FailoverHeld
+		verdict.Phase = v1alpha1.FailoverHeld
 		return verdict
 	}
 
@@ -177,7 +177,7 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	// the blue/green path.
 	if oneShotPending(s.Published.Writer, s.Workloads.Writer) {
 		verdict.Target = keepPublished(s.Published.Writer)
-		verdict.Phase = FailoverSwitching
+		verdict.Phase = v1alpha1.FailoverSwitching
 		return verdict
 	}
 
@@ -195,12 +195,12 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 		verdict.Tick = tickWindow
 		verdict.MonitorTargets = map[string]string{newName: newHost}
 		if verdict.WindowOpen {
-			verdict.Phase = FailoverHeld
+			verdict.Phase = v1alpha1.FailoverHeld
 		} else {
 			// Seen but not acted on: the change signal is visible while the
 			// corroboration gate holds the switch — display it honestly
 			// instead of pretending the topology is Stable.
-			verdict.Phase = FailoverDetected
+			verdict.Phase = v1alpha1.FailoverDetected
 		}
 		return verdict
 	}
@@ -212,7 +212,7 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	verdict.OldWriter = currentName
 	verdict.NewWriter = newName
 	verdict.Target = switchWriterTarget(s, newHost)
-	verdict.Phase = FailoverSwitching
+	verdict.Phase = v1alpha1.FailoverSwitching
 	verdict.SwitchedAt = s.Now
 	verdict.WindowOpen = true
 	verdict.Tick = tickWindow
@@ -233,13 +233,13 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 //	           re-derives plain Stable.
 func settleWindow(s observe.Snapshot, verdict WriterVerdict, health HealthVerdict) WriterVerdict {
 	if !readerConfirmed(s, verdict.OldWriter, health) {
-		verdict.Phase = FailoverWaiting
+		verdict.Phase = v1alpha1.FailoverWaiting
 		return verdict
 	}
 
 	verdict.Reader = swappedReaderTarget(s, verdict)
 	if readerSwapLanded(s, verdict) {
-		verdict.Phase = FailoverSettled
+		verdict.Phase = v1alpha1.FailoverSettled
 		verdict.OldWriter = ""
 		verdict.NewWriter = ""
 		verdict.SwitchedAt = time.Time{}
@@ -247,7 +247,7 @@ func settleWindow(s observe.Snapshot, verdict WriterVerdict, health HealthVerdic
 		verdict.Tick = 0
 		return verdict
 	}
-	verdict.Phase = FailoverSettling
+	verdict.Phase = v1alpha1.FailoverSettling
 	return verdict
 }
 
@@ -414,19 +414,19 @@ func failoverStatus(writer WriterVerdict) v1alpha1.FailoverStatus {
 	return status
 }
 
-func failoverTransitionReason(phase FailoverPhase) string {
+func failoverTransitionReason(phase v1alpha1.FailoverPhase) string {
 	switch phase {
-	case FailoverDetected:
+	case v1alpha1.FailoverDetected:
 		return "writer change awaits corroboration"
-	case FailoverSwitching:
+	case v1alpha1.FailoverSwitching:
 		return "writer failover is switching"
-	case FailoverWaiting:
+	case v1alpha1.FailoverWaiting:
 		return "writer failover waits for recovery"
-	case FailoverSettling:
+	case v1alpha1.FailoverSettling:
 		return "writer failover is settling"
-	case FailoverSettled:
+	case v1alpha1.FailoverSettled:
 		return "writer failover is settled"
-	case FailoverHeld:
+	case v1alpha1.FailoverHeld:
 		return "writer routing is held"
 	default:
 		return "writer failover is active"

@@ -58,7 +58,7 @@ type BlueGreenVerdict struct {
 	// follow the writer to their green pair coordinates.
 	OwnsReader bool
 	Reader     RoleTarget
-	Phase      BlueGreenPhase
+	Phase      v1alpha1.BlueGreenPhase
 	// Window record to persist: Source is the coordinate we came from and
 	// return to, PhysicalTarget the green writer's DBI, Committed the
 	// coordinate on the wire, SwitchedAt clocks the 30s give-up. All
@@ -125,7 +125,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 				// under an open window.
 				OwnsReader: true,
 				Reader:     keepPublished(s.Published.Reader),
-				Phase:      BlueGreenConfirmed,
+				Phase:      v1alpha1.BlueGreenConfirmed,
 				Source:     source,
 				Tick:       tickWindow,
 			}
@@ -141,7 +141,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 				OwnsReader: true,
 				Reader:     keepPublished(s.Published.Reader),
 				Suspected:  true,
-				Phase:      BlueGreenSuspected,
+				Phase:      v1alpha1.BlueGreenSuspected,
 				Source:     source,
 				Tick:       tickWindow,
 			}
@@ -150,7 +150,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 			// but it is the prepared mode: watch faster. The durable green
 			// record persists so the fast tick and the green probe survive
 			// Skipped passes and restarts.
-			return BlueGreenVerdict{Phase: BlueGreenPrepared, Tick: tickCounting}
+			return BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared, Tick: tickCounting}
 		default:
 			return BlueGreenVerdict{}
 		}
@@ -163,7 +163,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 		OwnsWriter:     true,
 		OwnsReader:     true,
 		Reader:         keepPublished(s.Published.Reader),
-		Phase:          BlueGreenHolding,
+		Phase:          v1alpha1.BlueGreenHolding,
 		Source:         prior.Source,
 		PhysicalTarget: prior.PhysicalTarget,
 		Committed:      prior.CommittedCoordinate,
@@ -198,7 +198,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 			if len(view.GreenInstances) > 0 {
 				return switchToGreen(s, verdict, view, health)
 			}
-			verdict.Phase = BlueGreenConfirmed
+			verdict.Phase = v1alpha1.BlueGreenConfirmed
 			return verdict
 		case source1WriteLock(s):
 			// Still only suspected — keep suppressing a low-confidence
@@ -206,12 +206,12 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 			// do not jump.
 			verdict.Source = reanchorSource(s, evidence, verdict.Source)
 			verdict.Suspected = true
-			verdict.Phase = BlueGreenSuspected
+			verdict.Phase = v1alpha1.BlueGreenSuspected
 			return verdict
 		default:
 			// Suspicion cleared with no confirmation: close the window and
 			// hand ownership back (natural re-derivation, no bound timer).
-			return BlueGreenVerdict{Phase: BlueGreenPrepared, Tick: tickCounting}
+			return BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared, Tick: tickCounting}
 		}
 	}
 
@@ -226,7 +226,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 		} else {
 			verdict.Target = holdWriterTarget(s, verdict.Committed)
 		}
-		verdict.Phase = BlueGreenSwitching
+		verdict.Phase = v1alpha1.BlueGreenSwitching
 		// The window owns the readers unconditionally here (batch F): with
 		// no resolvable green target the published payload is FROZEN — an
 		// open window must never fall through to the ordinary reader
@@ -260,7 +260,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 		// the hold and no-op the resume on a still-blue config.
 		if !acked {
 			verdict.Target = keepPublished(s.Published.Writer)
-			verdict.Phase = BlueGreenHolding
+			verdict.Phase = v1alpha1.BlueGreenHolding
 			return verdict
 		}
 		// Release when the green writer opens for writes (source 2), or
@@ -270,32 +270,32 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 		heldFor := s.Now.Sub(verdict.SwitchedAt)
 		if greenWritable || (!verdict.SwitchedAt.IsZero() && heldFor >= resumeGiveUp) {
 			verdict.Target = resumeWriterTarget(s, verdict.Committed)
-			verdict.Phase = BlueGreenResuming
+			verdict.Phase = v1alpha1.BlueGreenResuming
 			return verdict
 		}
-		verdict.Phase = BlueGreenHolding
+		verdict.Phase = v1alpha1.BlueGreenHolding
 		return verdict
 	case contract.ApplyModeSwitch:
 		// A hold-skipping switch (source 2 already open at the jump): keep
 		// it until acked, then normalize.
 		if !acked {
 			verdict.Target = keepPublished(s.Published.Writer)
-			verdict.Phase = BlueGreenSwitching
+			verdict.Phase = v1alpha1.BlueGreenSwitching
 			return verdict
 		}
 		verdict.Target = reloadWriterTarget(s, verdict.Committed)
-		verdict.Phase = BlueGreenSettling
+		verdict.Phase = v1alpha1.BlueGreenSettling
 		return verdict
 	case contract.ApplyModeResume:
 		// Resume published: once every writer pod acked it, normalize the
 		// wire to a plain reload so a restart never replays the sequence.
 		if !acked {
 			verdict.Target = keepPublished(s.Published.Writer)
-			verdict.Phase = BlueGreenResuming
+			verdict.Phase = v1alpha1.BlueGreenResuming
 			return verdict
 		}
 		verdict.Target = reloadWriterTarget(s, verdict.Committed)
-		verdict.Phase = BlueGreenSettling
+		verdict.Phase = v1alpha1.BlueGreenSettling
 		return verdict
 	}
 
@@ -319,7 +319,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	// reload republish normalizes the wire ON PURPOSE so a restarting pod
 	// re-applies a reload, never a replayed kill sequence.
 	verdict.Target = reloadWriterTarget(s, verdict.Committed)
-	verdict.Phase = BlueGreenSettling
+	verdict.Phase = v1alpha1.BlueGreenSettling
 	return verdict
 }
 
@@ -330,7 +330,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.BlueGreenObservation, health HealthVerdict) BlueGreenVerdict {
 	green, ok := view.GreenInstances[view.GreenWriter]
 	if view.GreenWriter == "" || !ok || green.Endpoint == "" {
-		verdict.Phase = BlueGreenConfirmed
+		verdict.Phase = v1alpha1.BlueGreenConfirmed
 		return verdict
 	}
 	coordinate := greenCoordinate(s, view.GreenWriter, green.Endpoint)
@@ -356,7 +356,7 @@ func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.Bl
 		verdict.Reader = keepPublished(s.Published.Reader)
 	}
 
-	verdict.Phase = BlueGreenSwitching
+	verdict.Phase = v1alpha1.BlueGreenSwitching
 	verdict.PhysicalTarget = green.DBI
 	verdict.Committed = coordinate
 	verdict.SwitchedAt = s.Now
@@ -650,14 +650,14 @@ func sameGreenWriterCoordinate(remembered v1alpha1.GreenWriterWritableStatus, na
 func returnToSource(s observe.Snapshot, verdict BlueGreenVerdict, health HealthVerdict) BlueGreenVerdict {
 	if verdict.Committed == "" {
 		// Completed without us ever moving: nothing to clean up.
-		return BlueGreenVerdict{Phase: BlueGreenCompleted}
+		return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted}
 	}
 	if !sourceHealthy(s, verdict.Source, health) {
-		verdict.Phase = BlueGreenSettling
+		verdict.Phase = v1alpha1.BlueGreenSettling
 		verdict.Target = reloadWriterTarget(s, verdict.Committed)
 		return verdict
 	}
-	verdict.Phase = BlueGreenSettling
+	verdict.Phase = v1alpha1.BlueGreenSettling
 	verdict.ReturnMode = v1alpha1.BlueGreenReturnReload
 	verdict.Target = reloadWriterTarget(s, verdict.Source)
 	return verdict
@@ -673,22 +673,22 @@ func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict) BlueGree
 	default:
 		// Unknown durable commands fail closed: keep ownership and the current
 		// wire rather than guessing which connection semantics were intended.
-		verdict.Phase = BlueGreenWaiting
+		verdict.Phase = v1alpha1.BlueGreenWaiting
 		return verdict
 	}
 
 	published := s.Published.Writer
 	if publishedWriterHost(s) != verdict.Source || published.Desired.ApplyMode != target.Desired.ApplyMode {
 		verdict.Target = target
-		verdict.Phase = BlueGreenSettling
+		verdict.Phase = v1alpha1.BlueGreenSettling
 		return verdict
 	}
 	if !roleWorkloadConverged(published, s.Workloads.Writer) {
 		verdict.Target = keepPublished(published)
-		verdict.Phase = BlueGreenSettling
+		verdict.Phase = v1alpha1.BlueGreenSettling
 		return verdict
 	}
-	return BlueGreenVerdict{Phase: BlueGreenCompleted}
+	return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted}
 }
 
 // source1WriteLock is source 1: the writer we currently route to answers
@@ -738,13 +738,13 @@ func reanchorSource(s observe.Snapshot, evidence EvidenceVerdict, current string
 //     never reaches this code — the window is already gone.
 func failedWindow(s observe.Snapshot, verdict BlueGreenVerdict, health HealthVerdict) BlueGreenVerdict {
 	if verdict.Committed == "" {
-		return BlueGreenVerdict{Phase: BlueGreenCompleted}
+		return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted}
 	}
 	if !sourceHealthy(s, verdict.Source, health) {
-		verdict.Phase = BlueGreenWaiting
+		verdict.Phase = v1alpha1.BlueGreenWaiting
 		return verdict
 	}
-	verdict.Phase = BlueGreenSettling
+	verdict.Phase = v1alpha1.BlueGreenSettling
 	verdict.ReturnMode = v1alpha1.BlueGreenReturnSwitch
 	verdict.Target = switchWriterTarget(s, verdict.Source)
 	return verdict
@@ -859,7 +859,7 @@ func projectGreen(s observe.Snapshot) []v1alpha1.GreenInstanceStatus {
 // probes retain the timestamp until the normal monitor interval to avoid
 // status-write churn.
 func projectWritableGreenWriter(s observe.Snapshot, bg BlueGreenVerdict) *v1alpha1.GreenWriterWritableStatus {
-	if s.Resource == nil || bg.Phase == BlueGreenCompleted {
+	if s.Resource == nil || bg.Phase == v1alpha1.BlueGreenCompleted {
 		return nil
 	}
 	fresh := liveRDS(s)
@@ -924,25 +924,25 @@ func blueGreenStatus(s observe.Snapshot, bg BlueGreenVerdict) v1alpha1.BlueGreen
 	return status
 }
 
-func blueGreenTransitionReason(phase BlueGreenPhase) string {
+func blueGreenTransitionReason(phase v1alpha1.BlueGreenPhase) string {
 	switch phase {
-	case BlueGreenPrepared:
+	case v1alpha1.BlueGreenPrepared:
 		return "blue/green deployment is prepared"
-	case BlueGreenSuspected:
+	case v1alpha1.BlueGreenSuspected:
 		return "blue/green switch is suspected"
-	case BlueGreenConfirmed:
+	case v1alpha1.BlueGreenConfirmed:
 		return "blue/green switch is confirmed"
-	case BlueGreenSwitching:
+	case v1alpha1.BlueGreenSwitching:
 		return "blue/green backends are switching"
-	case BlueGreenHolding:
+	case v1alpha1.BlueGreenHolding:
 		return "blue/green writer is held"
-	case BlueGreenResuming:
+	case v1alpha1.BlueGreenResuming:
 		return "blue/green writer is resuming"
-	case BlueGreenWaiting:
+	case v1alpha1.BlueGreenWaiting:
 		return "blue/green waits for the source writer"
-	case BlueGreenSettling:
+	case v1alpha1.BlueGreenSettling:
 		return "blue/green coordinates are settling"
-	case BlueGreenCompleted:
+	case v1alpha1.BlueGreenCompleted:
 		return "blue/green switch completed"
 	default:
 		return "blue/green transition is active"

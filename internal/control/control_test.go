@@ -384,7 +384,7 @@ func TestFailoverContinuesWhileSmartNextStageIsDeferred(t *testing.T) {
 	})
 
 	got := Decide(s)
-	if !got.Topology.InProgress || got.Topology.Status.Scenario != v1alpha1.TransitionFailover {
+	if !got.Topology.InProgress || got.Topology.Scenario != v1alpha1.TransitionFailover {
 		t.Fatalf("failover must be the first-class topology transition: %#v", got.Topology)
 	}
 	if !got.Writer.Publish || got.Writer.Desired.ApplyMode != contract.ApplyModeSwitch ||
@@ -532,7 +532,7 @@ func TestAgentContractSafetyScopesPendingAckAndFreezesServingUnknown(t *testing.
 	}
 }
 
-func TestMutationVerdictCombinesCrossScenarioSafetyGates(t *testing.T) {
+func TestGateVerdictCombinesCrossScenarioSafety(t *testing.T) {
 	imageChange := WorkloadPlan{
 		Manage: true,
 		Writer: RoleWorkloadIntent{AgentInitImage: "agent:new", AgentSidecarImage: "agent:new"},
@@ -553,18 +553,18 @@ func TestMutationVerdictCombinesCrossScenarioSafetyGates(t *testing.T) {
 		workloads  string
 		freeze     bool
 		plan       WorkloadPlan
-		wantMode   MutationMode
+		wantMode   GateMode
 		wantConfig bool
 		wantWork   bool
 		wantFreeze bool
 	}{
-		{name: "full mutation", wantMode: MutationFull},
-		{name: "published read incomplete", published: "get configmaps", wantMode: MutationSuppressed, wantConfig: true},
-		{name: "workload read incomplete", workloads: "list deployments", wantMode: MutationSuppressed, wantWork: true},
-		{name: "contract freeze without repair", freeze: true, plan: noImageChange, wantMode: MutationSuppressed, wantFreeze: true},
-		{name: "contract freeze with authorized repair", freeze: true, plan: imageChange, wantMode: MutationAgentOnly, wantFreeze: true},
-		{name: "config read incomplete still permits independent repair", published: "get configmaps", freeze: true, plan: imageChange, wantMode: MutationAgentOnly, wantConfig: true, wantFreeze: true},
-		{name: "workload read failure blocks repair", workloads: "list deployments", freeze: true, plan: imageChange, wantMode: MutationSuppressed, wantWork: true, wantFreeze: true},
+		{name: "gate open", wantMode: GateOpen},
+		{name: "published read incomplete", published: "get configmaps", wantMode: GateClosed, wantConfig: true},
+		{name: "workload read incomplete", workloads: "list deployments", wantMode: GateClosed, wantWork: true},
+		{name: "contract freeze without repair", freeze: true, plan: noImageChange, wantMode: GateClosed, wantFreeze: true},
+		{name: "contract freeze with authorized repair", freeze: true, plan: imageChange, wantMode: GateAgentOnly, wantFreeze: true},
+		{name: "config read incomplete still permits independent repair", published: "get configmaps", freeze: true, plan: imageChange, wantMode: GateAgentOnly, wantConfig: true, wantFreeze: true},
+		{name: "workload read failure blocks repair", workloads: "list deployments", freeze: true, plan: imageChange, wantMode: GateClosed, wantWork: true, wantFreeze: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -573,10 +573,10 @@ func TestMutationVerdictCombinesCrossScenarioSafetyGates(t *testing.T) {
 				Workloads: observed,
 			}
 			s.Workloads.Err = tt.workloads
-			got := decideMutation(s, AgentContractVerdict{Freeze: tt.freeze}, tt.plan)
+			got := decideGate(s, AgentContractVerdict{Freeze: tt.freeze}, tt.plan)
 			if got.Mode != tt.wantMode || got.PublishedReadIncomplete != tt.wantConfig ||
 				got.WorkloadReadIncomplete != tt.wantWork || got.ContractFreeze != tt.wantFreeze {
-				t.Fatalf("mutation verdict = %#v", got)
+				t.Fatalf("gate verdict = %#v", got)
 			}
 		})
 	}
@@ -662,7 +662,7 @@ func TestAgentContractFreezesWhenLiveRangesDoNotOverlap(t *testing.T) {
 	if !got.Freeze || got.Phase != AgentContractNoCommon || !got.Unsafe[contract.RoleWriter] {
 		t.Fatalf("disjoint live contract ranges must freeze wire mutation: %#v", got)
 	}
-	if condition := statusCondition(t, decision.Status, v1alpha1.ConditionAgentContract); condition.Reason != "NoCommonContract" {
+	if condition := statusCondition(t, decision.Report, v1alpha1.ConditionAgentContract); condition.Reason != "NoCommonContract" {
 		t.Fatalf("no-common contract condition = %+v", condition)
 	}
 }
@@ -688,7 +688,7 @@ func TestAgentUpgradeEventsAreQuietOutsideMeaningfulChanges(t *testing.T) {
 			t.Fatalf("None drift event = %#v", events)
 		}
 
-		s.Resource.Status = first.Status
+		s.Resource.Status = first.Report
 		s.UpgradeTrigger = observe.UpgradeTrigger{}
 		s.Now = s.Now.Add(time.Second)
 		second := Decide(s)
@@ -724,7 +724,7 @@ func TestAgentUpgradeEventsAreQuietOutsideMeaningfulChanges(t *testing.T) {
 			t.Fatalf("contract freeze event = %#v", events)
 		}
 
-		s.Resource.Status = first.Status
+		s.Resource.Status = first.Report
 		s.Now = s.Now.Add(time.Second)
 		second := Decide(s)
 		if events := infoEvents(second.Events); len(events) != 0 {
@@ -739,7 +739,7 @@ func TestAgentUpgradeEventsAreQuietOutsideMeaningfulChanges(t *testing.T) {
 			t.Fatalf("Smart start event = %#v", events)
 		}
 
-		s.Resource.Status = first.Status
+		s.Resource.Status = first.Report
 		s.UpgradeTrigger = observe.UpgradeTrigger{}
 		s.Workloads.Reader.AgentInitImage = "agent:new"
 		s.Workloads.Reader.AgentSidecarImage = "agent:new"
@@ -983,8 +983,8 @@ func TestMonitorOnlyPassPreservesTopologyCache(t *testing.T) {
 	}}
 
 	decision := Decide(s)
-	if decision.Status.Topology.Writer != "db-1" || !reflect.DeepEqual(decision.Status.Topology.Readers, []string{"db-0"}) {
-		t.Fatalf("monitor-only pass erased topology cache: %+v", decision.Status.Topology)
+	if decision.Report.Topology.Writer != "db-1" || !reflect.DeepEqual(decision.Report.Topology.Readers, []string{"db-0"}) {
+		t.Fatalf("monitor-only pass erased topology cache: %+v", decision.Report.Topology)
 	}
 }
 
@@ -1009,17 +1009,17 @@ func TestReaderDurableCacheRetainsDiscoveredCandidateUntilHealthAdmission(t *tes
 	// db-3 is the NEW candidate whose promotion gates this test verifies.
 	delete(s.Resource.Status.Topology.Health, "db-3")
 	first := Decide(s)
-	if got, want := first.Status.Topology.Readers, []string{"db-0", "db-2", "db-3"}; !reflect.DeepEqual(got, want) {
+	if got, want := first.Report.Topology.Readers, []string{"db-0", "db-2", "db-3"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("first discovery must retain the new monitor member: got %v, want %v", got, want)
 	}
-	if got := first.Status.Topology.Health["db-3"]; got.RecoveryStreak != 1 || got.Phase != v1alpha1.HealthUnknown {
+	if got := first.Report.Topology.Health["db-3"]; got.RecoveryStreak != 1 || got.Phase != v1alpha1.HealthUnknown {
 		t.Fatalf("first direct monitor fact must persist with the candidate: %+v", got)
 	}
 	if hosts := first.Reader.Desired.BackendHosts; reflect.DeepEqual(hosts, []string{"db-0.abc.example", "db-2.abc.example", "db-3.abc.example"}) {
 		t.Fatalf("the first recovery observation must not publish db-3 yet: %v", hosts)
 	}
 
-	s.Resource.Status = first.Status
+	s.Resource.Status = first.Report
 	// Past the count AND the recovery time floor together.
 	s.Now = s.Now.Add(6 * time.Second)
 	second := Decide(s)
@@ -1051,10 +1051,10 @@ func TestReaderDurableCacheDoesNotAdvanceMissingOnRDSOnlyPass(t *testing.T) {
 	})
 
 	decision := Decide(s)
-	if got, want := decision.Status.Topology.Readers, []string{"db-0", "db-2", "db-3"}; !reflect.DeepEqual(got, want) {
+	if got, want := decision.Report.Topology.Readers, []string{"db-0", "db-2", "db-3"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("RDS-only pass must retain the durable member: got %v, want %v", got, want)
 	}
-	if got := decision.Status.Topology.Streaks.ReaderMissing["db-3"]; got != 1 {
+	if got := decision.Report.Topology.Streaks.ReaderMissing["db-3"]; got != 1 {
 		t.Fatalf("RDS-only pass advanced missing count to %d, want 1", got)
 	}
 }
@@ -1074,7 +1074,7 @@ func TestReaderDurableCacheRemovesUnpublishedCandidateOnFreshDeleting(t *testing
 	})
 
 	decision := Decide(s)
-	if got, want := decision.Status.Topology.Readers, []string{"db-0", "db-2"}; !reflect.DeepEqual(got, want) {
+	if got, want := decision.Report.Topology.Readers, []string{"db-0", "db-2"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("fresh deleting metadata must remove an unpublished durable member: got %v, want %v", got, want)
 	}
 	if hosts := decision.Reader.Desired.BackendHosts; !reflect.DeepEqual(hosts, []string{"db-0.abc.example", "db-2.abc.example"}) {
@@ -1097,7 +1097,7 @@ func TestReaderDurableCacheRemovesUnpublishedCandidateWhenUnhealthy(t *testing.T
 	})
 
 	decision := Decide(s)
-	if got, want := decision.Status.Topology.Readers, []string{"db-0", "db-2"}; !reflect.DeepEqual(got, want) {
+	if got, want := decision.Report.Topology.Readers, []string{"db-0", "db-2"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("thresholded unhealthy monitor fact must remove an unpublished durable member: got %v, want %v", got, want)
 	}
 }
@@ -1114,20 +1114,20 @@ func TestReaderDurableCacheMissingGateRemovesUnpublishedCandidate(t *testing.T) 
 
 	start := s.Now
 	first := Decide(s)
-	if got, want := first.Status.Topology.Readers, []string{"db-0", "db-2", "db-3"}; !reflect.DeepEqual(got, want) {
+	if got, want := first.Report.Topology.Readers, []string{"db-0", "db-2", "db-3"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("first discovery miss must retain the durable member: got %v, want %v", got, want)
 	}
-	if got := first.Status.Topology.Streaks.ReaderMissing["db-3"]; got != 1 {
+	if got := first.Report.Topology.Streaks.ReaderMissing["db-3"]; got != 1 {
 		t.Fatalf("first missing count = %d, want 1", got)
 	}
 
-	s.Resource.Status = first.Status
+	s.Resource.Status = first.Report
 	s.Now = start.Add(time.Second)
 	second := Decide(s)
-	s.Resource.Status = second.Status
+	s.Resource.Status = second.Report
 	s.Now = start.Add(30 * time.Second)
 	third := Decide(s)
-	if got, want := third.Status.Topology.Readers, []string{"db-0", "db-2"}; !reflect.DeepEqual(got, want) {
+	if got, want := third.Report.Topology.Readers, []string{"db-0", "db-2"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("count and duration gate must remove the unpublished member: got %v, want %v", got, want)
 	}
 }
@@ -1185,7 +1185,7 @@ func TestRDSWriterCandidateRequestsFastDirectMonitor(t *testing.T) {
 	})
 
 	decision := Decide(s)
-	if decision.Status.Failover.Phase != FailoverDetected || !decision.Monitor.Next {
+	if decision.Report.Failover.Phase != v1alpha1.FailoverDetected || !decision.Monitor.Next {
 		t.Fatalf("uncorroborated RDS writer must hold and request a fast monitor: %+v", decision)
 	}
 	if got := decision.Monitor.Targets["db-2"]; got != "db-2.abc.example" {
@@ -1473,7 +1473,7 @@ func TestReadersRDSDeletingRemovesImmediately(t *testing.T) {
 		}
 	})
 	verdict := decideReadersOn(s)
-	if len(verdict.Removed) != 1 || verdict.Removed[0] != "db-2" || verdict.Phase != ReaderSetRemoved {
+	if len(verdict.Removed) != 1 || verdict.Removed[0] != "db-2" || verdict.Phase != v1alpha1.ReaderSetRemoved {
 		t.Fatalf("RDS deleting must bypass the normal gate: %+v", verdict)
 	}
 	if !reflect.DeepEqual(verdict.Target.Desired.BackendHosts, []string{"db-0.abc.example"}) {
@@ -1556,16 +1556,15 @@ func TestTransitionStatusPrioritizesBlueGreen(t *testing.T) {
 	})
 
 	d := Decide(s)
-	if d.Status.Transition.Scenario != v1alpha1.TransitionBlueGreen || d.Status.Transition.Phase != string(BlueGreenSwitching) {
-		t.Fatalf("blue/green must own the headline: %+v", d.Status.Transition)
+	if d.Report.Transition.Scenario != v1alpha1.TransitionBlueGreen || d.Report.Transition.Phase != string(v1alpha1.BlueGreenSwitching) {
+		t.Fatalf("blue/green must own the headline: %+v", d.Report.Transition)
 	}
-	if d.Status.Transition.Since == nil || !d.Status.Transition.Since.Time.Equal(s.Now) {
-		t.Fatalf("blue/green headline must start from its switch time: %+v", d.Status.Transition)
+	if d.Report.Transition.Since == nil || !d.Report.Transition.Since.Time.Equal(s.Now) {
+		t.Fatalf("blue/green headline must start from its switch time: %+v", d.Report.Transition)
 	}
 }
 
 func TestTopologyControlVerdictDistinguishesTransitionFromSteadyVisibleState(t *testing.T) {
-	s := writerSnapshot(nil)
 	tests := []struct {
 		name       string
 		writer     WriterVerdict
@@ -1576,25 +1575,25 @@ func TestTopologyControlVerdictDistinguishesTransitionFromSteadyVisibleState(t *
 		inProgress bool
 	}{
 		{name: "steady"},
-		{name: "prepared blue green is observational", blueGreen: BlueGreenVerdict{Phase: BlueGreenPrepared}},
+		{name: "prepared blue green is observational", blueGreen: BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared}},
 		{name: "active fallback is steady routing", fallback: v1alpha1.FallbackStatus{Phase: v1alpha1.FallbackActive}},
 		{name: "fallback entering", fallback: v1alpha1.FallbackStatus{Phase: v1alpha1.FallbackEntering}, inProgress: true},
-		{name: "reader verification", readers: ReaderVerdict{Phase: ReaderSetVerifying}, readerSet: v1alpha1.ReaderSetStatus{Phase: ReaderSetVerifying}, inProgress: true},
-		{name: "failover switching", writer: WriterVerdict{Phase: FailoverSwitching}, inProgress: true},
-		{name: "blue green holding", blueGreen: BlueGreenVerdict{OwnsWriter: true, Phase: BlueGreenHolding}, inProgress: true},
+		{name: "reader verification", readers: ReaderVerdict{Phase: v1alpha1.ReaderSetVerifying}, readerSet: v1alpha1.ReaderSetStatus{Phase: v1alpha1.ReaderSetVerifying}, inProgress: true},
+		{name: "failover switching", writer: WriterVerdict{Phase: v1alpha1.FailoverSwitching}, inProgress: true},
+		{name: "blue green holding", blueGreen: BlueGreenVerdict{OwnsWriter: true, Phase: v1alpha1.BlueGreenHolding}, inProgress: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			if tt.writer.Phase == "" {
-				tt.writer.Phase = FailoverStable
+				tt.writer.Phase = v1alpha1.FailoverStable
 			}
 			if tt.readerSet.Phase == "" {
-				tt.readerSet.Phase = ReaderSetStable
+				tt.readerSet.Phase = v1alpha1.ReaderSetStable
 			}
 			if tt.fallback.Phase == "" {
 				tt.fallback.Phase = v1alpha1.FallbackInactive
 			}
-			got := decideTopologyControl(s, tt.writer, tt.readers, tt.readerSet, tt.blueGreen, tt.fallback)
+			got := selectTopologyTransition(tt.writer, tt.readers, tt.readerSet, tt.blueGreen, tt.fallback)
 			if got.InProgress != tt.inProgress {
 				t.Fatalf("topology control = %#v, want inProgress=%v", got, tt.inProgress)
 			}
@@ -1615,11 +1614,11 @@ func TestPreparedBlueGreenDoesNotHideConfirmedFailoverHeadline(t *testing.T) {
 	})
 
 	d := Decide(s)
-	if d.Status.BlueGreen.Phase != BlueGreenPrepared {
-		t.Fatalf("available deployment must remain prepared: %+v", d.Status.BlueGreen)
+	if d.Report.BlueGreen.Phase != v1alpha1.BlueGreenPrepared {
+		t.Fatalf("available deployment must remain prepared: %+v", d.Report.BlueGreen)
 	}
-	if d.Status.Transition.Scenario != v1alpha1.TransitionFailover || d.Status.Transition.Phase != string(FailoverSwitching) {
-		t.Fatalf("prepared blue/green hid failover headline: %+v", d.Status.Transition)
+	if d.Report.Transition.Scenario != v1alpha1.TransitionFailover || d.Report.Transition.Phase != string(v1alpha1.FailoverSwitching) {
+		t.Fatalf("prepared blue/green hid failover headline: %+v", d.Report.Transition)
 	}
 }
 
@@ -1632,13 +1631,13 @@ func TestReaderFallbackStatusTransitions(t *testing.T) {
 	})
 
 	entering := Decide(s)
-	if entering.Status.Fallback.Phase != v1alpha1.FallbackEntering || entering.Status.Fallback.TargetWriter != "db-1" {
-		t.Fatalf("fallback entering = %+v", entering.Status.Fallback)
+	if entering.Report.Fallback.Phase != v1alpha1.FallbackEntering || entering.Report.Fallback.TargetWriter != "db-1" {
+		t.Fatalf("fallback entering = %+v", entering.Report.Fallback)
 	}
-	if entering.Status.Transition.Scenario != v1alpha1.TransitionReaderFallback || entering.Status.Transition.Phase != string(v1alpha1.FallbackEntering) {
-		t.Fatalf("fallback headline = %+v", entering.Status.Transition)
+	if entering.Report.Transition.Scenario != v1alpha1.TransitionReaderFallback || entering.Report.Transition.Phase != string(v1alpha1.FallbackEntering) {
+		t.Fatalf("fallback headline = %+v", entering.Report.Transition)
 	}
-	if got := statusCondition(t, entering.Status, v1alpha1.ConditionReaderFallback); got.Status != metav1.ConditionTrue || got.Reason != "FallbackEntering" {
+	if got := statusCondition(t, entering.Report, v1alpha1.ConditionReaderFallback); got.Status != metav1.ConditionTrue || got.Reason != "FallbackEntering" {
 		t.Fatalf("fallback entering condition = %+v", got)
 	}
 
@@ -1646,14 +1645,14 @@ func TestReaderFallbackStatusTransitions(t *testing.T) {
 	// pass is Active. The status phase itself must not create a new desired
 	// payload or rerun reader membership.
 	s.Published.Reader = observe.RolePublished{Exists: true, Desired: entering.Reader.Desired}
-	s.Resource.Status = entering.Status
+	s.Resource.Status = entering.Report
 	s.Now = s.Now.Add(time.Second)
 	active := Decide(s)
-	if active.Status.Fallback.Phase != v1alpha1.FallbackActive {
-		t.Fatalf("fallback active = %+v", active.Status.Fallback)
+	if active.Report.Fallback.Phase != v1alpha1.FallbackActive {
+		t.Fatalf("fallback active = %+v", active.Report.Fallback)
 	}
-	if active.Status.Transition.Since == nil || !active.Status.Transition.Since.Time.Equal(s.Now) {
-		t.Fatalf("active phase must have its own start time: %+v", active.Status.Transition)
+	if active.Report.Transition.Since == nil || !active.Report.Transition.Since.Time.Equal(s.Now) {
+		t.Fatalf("active phase must have its own start time: %+v", active.Report.Transition)
 	}
 
 	// A monitor-confirmed reader joins through the normal reader machine.
@@ -1666,23 +1665,23 @@ func TestReaderFallbackStatusTransitions(t *testing.T) {
 	seedEstablishedHealth(&s)
 	s.Now = s.Now.Add(time.Second)
 	exiting := Decide(s)
-	if exiting.Status.Fallback.Phase != v1alpha1.FallbackExiting {
-		t.Fatalf("fallback exiting = %+v", exiting.Status.Fallback)
+	if exiting.Report.Fallback.Phase != v1alpha1.FallbackExiting {
+		t.Fatalf("fallback exiting = %+v", exiting.Report.Fallback)
 	}
-	if got := statusCondition(t, exiting.Status, v1alpha1.ConditionReaderFallback); got.Status != metav1.ConditionFalse || got.Reason != "FallbackExiting" {
+	if got := statusCondition(t, exiting.Report, v1alpha1.ConditionReaderFallback); got.Status != metav1.ConditionFalse || got.Reason != "FallbackExiting" {
 		t.Fatalf("fallback exiting condition = %+v", got)
 	}
 
 	// After the reader list is published, fallback is fully inactive.
 	s.Published.Reader = observe.RolePublished{Exists: true, Desired: exiting.Reader.Desired}
-	s.Resource.Status = exiting.Status
+	s.Resource.Status = exiting.Report
 	s.Now = s.Now.Add(time.Second)
 	inactive := Decide(s)
-	if inactive.Status.Fallback.Phase != v1alpha1.FallbackInactive {
-		t.Fatalf("fallback inactive = %+v", inactive.Status.Fallback)
+	if inactive.Report.Fallback.Phase != v1alpha1.FallbackInactive {
+		t.Fatalf("fallback inactive = %+v", inactive.Report.Fallback)
 	}
-	if inactive.Status.Transition.Scenario != v1alpha1.TransitionReaderSet && inactive.Status.Transition.Scenario != v1alpha1.TransitionNone {
-		t.Fatalf("normal reader removal may continue, but fallback must be gone: %+v", inactive.Status.Transition)
+	if inactive.Report.Transition.Scenario != v1alpha1.TransitionReaderSet && inactive.Report.Transition.Scenario != v1alpha1.TransitionNone {
+		t.Fatalf("normal reader removal may continue, but fallback must be gone: %+v", inactive.Report.Transition)
 	}
 }
 
@@ -1707,20 +1706,20 @@ func TestEvidenceConflictConditionIsStableAcrossUnchangedPasses(t *testing.T) {
 		s.RDS.Writer = "db-2" // SQL still reports db-1.
 	})
 	first := Decide(s)
-	if first.Status.Transition.Scenario != v1alpha1.TransitionNone {
-		t.Fatalf("evidence conflict alone must not invent a transition: %+v", first.Status.Transition)
+	if first.Report.Transition.Scenario != v1alpha1.TransitionNone {
+		t.Fatalf("evidence conflict alone must not invent a transition: %+v", first.Report.Transition)
 	}
-	conflict := statusCondition(t, first.Status, v1alpha1.ConditionEvidenceConflict)
+	conflict := statusCondition(t, first.Report, v1alpha1.ConditionEvidenceConflict)
 	if conflict.Status != metav1.ConditionTrue || conflict.Reason != "EvidenceConflict" || conflict.Message == "" {
 		t.Fatalf("conflict condition = %+v", conflict)
 	}
 
 	// The condition remains observable, but preserving its display timestamp
 	// prevents an unchanged conflict pass from writing status forever.
-	s.Resource.Status = first.Status
+	s.Resource.Status = first.Report
 	s.Now = s.Now.Add(time.Second)
 	second := Decide(s)
-	again := statusCondition(t, second.Status, v1alpha1.ConditionEvidenceConflict)
+	again := statusCondition(t, second.Report, v1alpha1.ConditionEvidenceConflict)
 	if !again.LastTransitionTime.Time.Equal(conflict.LastTransitionTime.Time) {
 		t.Fatalf("identical conflict changed LastTransitionTime: first=%s second=%s", conflict.LastTransitionTime, again.LastTransitionTime)
 	}
@@ -1733,12 +1732,12 @@ func TestReaderVerificationTransitionUsesDurableMissingSince(t *testing.T) {
 	})
 
 	d := Decide(s)
-	if d.Status.ReaderSet.Phase != ReaderSetVerifying || d.Status.Transition.Scenario != v1alpha1.TransitionReaderSet {
-		t.Fatalf("reader verification projection = readerSet=%+v transition=%+v", d.Status.ReaderSet, d.Status.Transition)
+	if d.Report.ReaderSet.Phase != v1alpha1.ReaderSetVerifying || d.Report.Transition.Scenario != v1alpha1.TransitionReaderSet {
+		t.Fatalf("reader verification projection = readerSet=%+v transition=%+v", d.Report.ReaderSet, d.Report.Transition)
 	}
-	since := d.Status.Topology.Streaks.ReaderMissingSince["db-2"]
-	if d.Status.Transition.Since == nil || !d.Status.Transition.Since.Time.Equal(since.Time) {
-		t.Fatalf("reader verification must expose first missing fact: transition=%+v streaks=%+v", d.Status.Transition, d.Status.Topology.Streaks)
+	since := d.Report.Topology.Streaks.ReaderMissingSince["db-2"]
+	if d.Report.Transition.Since == nil || !d.Report.Transition.Since.Time.Equal(since.Time) {
+		t.Fatalf("reader verification must expose first missing fact: transition=%+v streaks=%+v", d.Report.Transition, d.Report.Topology.Streaks)
 	}
 }
 
@@ -1752,8 +1751,8 @@ func TestFailoverWindowIsNotNormalReaderFallback(t *testing.T) {
 	})
 
 	d := Decide(s)
-	if d.Status.Failover.Phase != FailoverSwitching || d.Status.Fallback.Phase != v1alpha1.FallbackInactive {
-		t.Fatalf("failover must not be reported as reader fallback: failover=%+v fallback=%+v", d.Status.Failover, d.Status.Fallback)
+	if d.Report.Failover.Phase != v1alpha1.FailoverSwitching || d.Report.Fallback.Phase != v1alpha1.FallbackInactive {
+		t.Fatalf("failover must not be reported as reader fallback: failover=%+v fallback=%+v", d.Report.Failover, d.Report.Fallback)
 	}
 }
 
@@ -1810,7 +1809,7 @@ func TestWriterBootstrapIsNotFailover(t *testing.T) {
 	if !verdict.Target.Publish || verdict.Target.Desired.ApplyMode != contract.ApplyModeReload {
 		t.Fatalf("bootstrap must publish a plain reload: %+v", verdict.Target)
 	}
-	if verdict.Phase != FailoverStable || verdict.NewWriter != "" {
+	if verdict.Phase != v1alpha1.FailoverStable || verdict.NewWriter != "" {
 		t.Fatalf("bootstrap must not create failover state: %+v", verdict)
 	}
 }
@@ -1822,7 +1821,7 @@ func TestWriterMissingEndpointForSameWriterIsNotFailover(t *testing.T) {
 	})
 
 	verdict := decideWriterOn(s)
-	if verdict.Phase != FailoverStable || !verdict.Target.Publish {
+	if verdict.Phase != v1alpha1.FailoverStable || !verdict.Target.Publish {
 		t.Fatalf("published same-writer coordinate must remain stable: %+v", verdict)
 	}
 }
@@ -1830,7 +1829,7 @@ func TestWriterMissingEndpointForSameWriterIsNotFailover(t *testing.T) {
 func TestBlueGreenOwnershipWithoutWriterChangeDoesNotStartFailover(t *testing.T) {
 	s := writerSnapshot(nil)
 	verdict := DecideWriter(s, DecideEvidence(s), BlueGreenVerdict{OwnsWriter: true})
-	if verdict.Phase != FailoverStable || verdict.Target.Publish {
+	if verdict.Phase != v1alpha1.FailoverStable || verdict.Target.Publish {
 		t.Fatalf("blue/green ownership alone must not create failover state: %+v", verdict)
 	}
 }
@@ -1851,7 +1850,7 @@ func TestWriterRolloutConvergenceDoesNotStartFailover(t *testing.T) {
 	})
 
 	verdict := decideWriterOn(s)
-	if verdict.Phase != FailoverStable {
+	if verdict.Phase != v1alpha1.FailoverStable {
 		t.Fatalf("same writer with a rolling Pod must remain Stable, got %+v", verdict)
 	}
 	if verdict.OldWriter != "" || verdict.NewWriter != "" || verdict.WindowOpen {
@@ -1877,7 +1876,7 @@ func TestWriterChangeKeepsUnackedOneShotPayload(t *testing.T) {
 		len(got.Target.Desired.BackendHosts) != 1 || got.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
 		t.Fatalf("unacked writer one-shot must stay on the wire: %+v", got)
 	}
-	if got.Phase != FailoverSwitching {
+	if got.Phase != v1alpha1.FailoverSwitching {
 		t.Fatalf("unacked writer one-shot phase = %q, want Switching", got.Phase)
 	}
 }
@@ -2018,7 +2017,7 @@ func TestBlueGreenCompletionReturnsToSourceAsReload(t *testing.T) {
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_COMPLETED")
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Phase != BlueGreenSettling || !verdict.Target.Publish {
+	if verdict.Phase != v1alpha1.BlueGreenSettling || !verdict.Target.Publish {
 		t.Fatalf("completion must begin a durable return to the source: %+v", verdict)
 	}
 	desired := verdict.Target.Desired
@@ -2040,7 +2039,7 @@ func TestBlueGreenCachedCompletionDoesNotCloseWindow(t *testing.T) {
 		s.RDS.BlueGreen = blueGreenView(blueGreenCompleted)
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if !verdict.OwnsWriter || verdict.Phase != BlueGreenSettling || !verdict.Target.Publish {
+	if !verdict.OwnsWriter || verdict.Phase != v1alpha1.BlueGreenSettling || !verdict.Target.Publish {
 		t.Fatalf("cached COMPLETED must keep the open blue/green window settling: %+v", verdict)
 	}
 	if got := verdict.Target.Desired.BackendHosts; len(got) != 1 || got[0] != "db-1-green.abc.example" {
@@ -2056,7 +2055,7 @@ func TestBlueGreenVanishedDeploymentAfterCommitCompletes(t *testing.T) {
 		s.RDS.BlueGreen = observe.BlueGreenObservation{Checked: true}
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Phase != BlueGreenSettling || !verdict.Target.Publish || verdict.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
+	if verdict.Phase != v1alpha1.BlueGreenSettling || !verdict.Target.Publish || verdict.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
 		t.Fatalf("a vanished deployment after the commit must begin the source return: %+v", verdict)
 	}
 }
@@ -2089,7 +2088,7 @@ func TestBlueGreenFailedAfterCommitWaitsForHealthySourceThenReturns(t *testing.T
 
 	s = writerSnapshot(failed) // monitor sees db-1 reachable and writable
 	returned := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if returned.Phase != BlueGreenSettling || !returned.Target.Publish {
+	if returned.Phase != v1alpha1.BlueGreenSettling || !returned.Target.Publish {
 		t.Fatalf("a healthy source begins the durable failed-path return: %+v", returned)
 	}
 	desired := returned.Target.Desired
@@ -2182,7 +2181,7 @@ func TestBlueGreenGreenWriteOpenDoesNotBlockReturn(t *testing.T) {
 		s.Monitor.Hosts["db-1-green-j595v4"] = observe.HostCheck{Reachable: true}
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Phase != BlueGreenSettling || !verdict.Target.Publish || verdict.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
+	if verdict.Phase != v1alpha1.BlueGreenSettling || !verdict.Target.Publish || verdict.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
 		t.Fatalf("a writable green writer must not hold the completed window open: %+v", verdict)
 	}
 }
@@ -2472,7 +2471,7 @@ func TestBlueGreenReturnWaitsForWritableSource(t *testing.T) {
 		t.Fatalf("an unwritable source must keep serving green: %+v", waiting)
 	}
 	done := DecideBlueGreen(base(true), DecideEvidence(base(true)), DecideHealth(base(true)))
-	if done.Phase != BlueGreenSettling || done.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
+	if done.Phase != v1alpha1.BlueGreenSettling || done.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
 		t.Fatalf("a writable source begins the durable return: %+v", done)
 	}
 }
@@ -2509,11 +2508,11 @@ func TestBlueGreenSourceReturnCompletesOnlyAfterExactAck(t *testing.T) {
 			}
 
 			pending := DecideBlueGreen(build(false), DecideEvidence(build(false)), DecideHealth(build(false)))
-			if pending.Phase != BlueGreenSettling || pending.ReturnMode != tc.mode || !pending.Target.Publish {
+			if pending.Phase != v1alpha1.BlueGreenSettling || pending.ReturnMode != tc.mode || !pending.Target.Publish {
 				t.Fatalf("unacked source return must remain durable: %+v", pending)
 			}
 			done := DecideBlueGreen(build(true), DecideEvidence(build(true)), DecideHealth(build(true)))
-			if done.Phase != BlueGreenCompleted || done.ReturnMode != "" || done.Source != "" || done.Target.Publish {
+			if done.Phase != v1alpha1.BlueGreenCompleted || done.ReturnMode != "" || done.Source != "" || done.Target.Publish {
 				t.Fatalf("exact source ack must close the durable return: %+v", done)
 			}
 		})
@@ -2673,7 +2672,7 @@ func TestBlueGreenSource0CompletedAllowsReturnAlone(t *testing.T) {
 		s.Discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_COMPLETED"}
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Phase != BlueGreenSettling || verdict.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
+	if verdict.Phase != v1alpha1.BlueGreenSettling || verdict.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
 		t.Fatalf("source 0 COMPLETED alone must allow the return: %+v", verdict)
 	}
 }
@@ -3181,7 +3180,7 @@ func TestDecideRequeuesAtReclaimDeadline(t *testing.T) {
 	}
 }
 
-// statusChangeEvents fires exactly once per durable state change: comparing
+// reportChangeEvents fires exactly once per durable state change: comparing
 // the projection against what the pass read means an unchanged projection is
 // silent, and empty prior phases normalize (""=Stable/Inactive) so a fresh CR
 // never logs a fake transition.
@@ -3192,7 +3191,7 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 
 	// Identical prior and next: silent.
 	same := s.Resource.Status
-	if events := statusChangeEvents(s, same); len(events) != 0 {
+	if events := reportChangeEvents(s, same); len(events) != 0 {
 		t.Fatalf("an unchanged projection must be silent: %#v", events)
 	}
 
@@ -3201,7 +3200,7 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 		Failover: v1alpha1.FailoverStatus{Phase: v1alpha1.FailoverStable},
 		Fallback: v1alpha1.FallbackStatus{Phase: v1alpha1.FallbackInactive},
 	}
-	if events := statusChangeEvents(s, next); len(events) != 0 {
+	if events := reportChangeEvents(s, next); len(events) != 0 {
 		t.Fatalf("normalized default phases must not log a transition: %#v", events)
 	}
 
@@ -3217,7 +3216,7 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 		BlueGreen: v1alpha1.BlueGreenStatus{Phase: "Switching"},
 		Fallback:  v1alpha1.FallbackStatus{Phase: v1alpha1.FallbackActive, TargetWriter: "db-1"},
 	}
-	events := statusChangeEvents(s, next)
+	events := reportChangeEvents(s, next)
 	summaries := map[string]int{}
 	for _, event := range events {
 		summaries[event.Summary]++
@@ -3236,7 +3235,7 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 
 	// The change committed (prior = next): the same projection is silent.
 	s.Resource.Status = next
-	if events := statusChangeEvents(s, next); len(events) != 0 {
+	if events := reportChangeEvents(s, next); len(events) != 0 {
 		t.Fatalf("a committed change must not log again: %#v", events)
 	}
 
@@ -3244,7 +3243,7 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 	moved := next
 	moved.Topology.Writer = "db-2"
 	moved.Topology.Readers = []string{"db-0"}
-	events = statusChangeEvents(s, moved)
+	events = reportChangeEvents(s, moved)
 	summaries = map[string]int{}
 	for _, event := range events {
 		summaries[event.Summary]++
@@ -3263,7 +3262,7 @@ func TestReaderMembershipEventsPerDirection(t *testing.T) {
 	events := readerMembershipEvents(ReaderVerdict{
 		Added:   []string{"db-3"},
 		Removed: []string{"db-2"},
-		Phase:   ReaderSetRemoved,
+		Phase:   v1alpha1.ReaderSetRemoved,
 	})
 	if len(events) != 2 || events[0].Summary != "reader set Removed: readers added" || events[1].Summary != "reader set Removed: readers removed" {
 		t.Fatalf("membership events = %#v", events)
@@ -3278,14 +3277,14 @@ func TestReaderSetPhaseEventsIncludeTransitionInSummary(t *testing.T) {
 	next := s.Resource.Status
 	next.ReaderSet.Phase = v1alpha1.ReaderSetVerifying
 
-	events := statusChangeEvents(s, next)
+	events := reportChangeEvents(s, next)
 	if len(events) != 1 || events[0].Summary != "reader set phase changed: Stable -> Verifying" {
 		t.Fatalf("reader-set phase event = %#v", events)
 	}
 
 	s.Resource.Status = next
 	next.ReaderSet.Phase = v1alpha1.ReaderSetStable
-	events = statusChangeEvents(s, next)
+	events = reportChangeEvents(s, next)
 	if len(events) != 1 || events[0].Summary != "reader set phase changed: Verifying -> Stable" {
 		t.Fatalf("reader-set completion event = %#v", events)
 	}
@@ -3458,20 +3457,20 @@ func TestBlueGreenGreenHealthPersistsAcrossDecisionPasses(t *testing.T) {
 
 	for pass := int32(1); pass <= defaultFailureThreshold; pass++ {
 		decision := Decide(s)
-		status, ok := decision.Status.Topology.Health["db-0-green"]
+		status, ok := decision.Report.Topology.Health["db-0-green"]
 		if !ok {
 			t.Fatalf("pass %d dropped green reader health from durable status", pass)
 		}
 		if status.FailureStreak != pass {
 			t.Fatalf("pass %d failure streak = %d, want %d", pass, status.FailureStreak, pass)
 		}
-		s.Resource.Status = decision.Status
+		s.Resource.Status = decision.Report
 		s.Now = s.Now.Add(100 * time.Millisecond)
 	}
 
 	s.Now = s.Now.Add(defaultUnhealthyAfter)
 	decision := Decide(s)
-	if status := decision.Status.Topology.Health["db-0-green"]; status.Phase != v1alpha1.HealthUnhealthy {
+	if status := decision.Report.Topology.Health["db-0-green"]; status.Phase != v1alpha1.HealthUnhealthy {
 		t.Fatalf("count+duration must demote the persisted green reader: %+v", status)
 	}
 	if hosts := decision.Reader.Desired.BackendHosts; !reflect.DeepEqual(hosts, []string{"db-2-green.abc.example"}) {
@@ -3483,11 +3482,11 @@ func TestBlueGreenGreenHealthPersistsAcrossDecisionPasses(t *testing.T) {
 
 	// Model apply and the next fast pass. The excluded member must retain its
 	// Unhealthy verdict instead of returning as Unknown and being re-admitted.
-	s.Resource.Status = decision.Status
+	s.Resource.Status = decision.Report
 	s.Published.Reader.Desired = decision.Reader.Desired
 	s.Now = s.Now.Add(100 * time.Millisecond)
 	next := Decide(s)
-	if status := next.Status.Topology.Health["db-0-green"]; status.Phase != v1alpha1.HealthUnhealthy {
+	if status := next.Report.Topology.Health["db-0-green"]; status.Phase != v1alpha1.HealthUnhealthy {
 		t.Fatalf("the next pass must retain excluded green health: %+v", status)
 	}
 	if hosts := next.Reader.Desired.BackendHosts; !reflect.DeepEqual(hosts, []string{"db-2-green.abc.example"}) {
@@ -3508,8 +3507,8 @@ func TestBlueGreenSuspectedWindowFreezesReaderPayload(t *testing.T) {
 		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 	})
 	d := Decide(s)
-	if d.Status.BlueGreen.Phase != BlueGreenSuspected {
-		t.Fatalf("fixture must open a suspected window: %+v", d.Status.BlueGreen)
+	if d.Report.BlueGreen.Phase != v1alpha1.BlueGreenSuspected {
+		t.Fatalf("fixture must open a suspected window: %+v", d.Report.BlueGreen)
 	}
 	if !reflect.DeepEqual(d.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts) {
 		t.Fatalf("a suspected window must freeze the reader payload: %v", d.Reader.Desired.BackendHosts)
@@ -3538,12 +3537,12 @@ func TestBlueGreenReturnGatedByDurableHealth(t *testing.T) {
 		})
 	}
 	notReady := DecideBlueGreen(base(false), DecideEvidence(base(false)), DecideHealth(base(false)))
-	if notReady.Phase != BlueGreenSettling {
+	if notReady.Phase != v1alpha1.BlueGreenSettling {
 		t.Fatalf("a source without durable Healthy must keep settling: %+v", notReady.Phase)
 	}
 	ready := base(true)
 	readyVerdict := DecideBlueGreen(ready, DecideEvidence(ready), DecideHealth(ready))
-	if readyVerdict.Phase != BlueGreenSettling || !readyVerdict.Target.Publish {
+	if readyVerdict.Phase != v1alpha1.BlueGreenSettling || !readyVerdict.Target.Publish {
 		t.Fatalf("durable Healthy + writable must begin the durable return: %+v", readyVerdict)
 	}
 }
@@ -3575,8 +3574,8 @@ func TestReaderSetActionProjectsOnlyWhenOrdinaryReaderOwnsMutation(t *testing.T)
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			decision := Decide(tc.s)
-			if decision.Status.ReaderSet.Phase == ReaderSetRemoved || len(decision.Status.ReaderSet.Removed) != 0 {
-				t.Fatalf("an unexecuted ordinary reader removal leaked into status: %+v", decision.Status.ReaderSet)
+			if decision.Report.ReaderSet.Phase == v1alpha1.ReaderSetRemoved || len(decision.Report.ReaderSet.Removed) != 0 {
+				t.Fatalf("an unexecuted ordinary reader removal leaked into status: %+v", decision.Report.ReaderSet)
 			}
 		})
 	}

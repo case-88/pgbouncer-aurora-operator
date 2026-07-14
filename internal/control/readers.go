@@ -202,7 +202,7 @@ type ReaderVerdict struct {
 	// metadata policy keeps it out of PgBouncer's published backend list.
 	Members []string
 	Streaks v1alpha1.StreaksStatus
-	Phase   ReaderSetPhase
+	Phase   v1alpha1.ReaderSetPhase
 	Added   []string
 	Removed []string
 }
@@ -226,7 +226,7 @@ func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 }
 
 func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarget, failover WriterVerdict, health HealthVerdict) ReaderVerdict {
-	verdict := ReaderVerdict{Phase: ReaderSetStable}
+	verdict := ReaderVerdict{Phase: v1alpha1.ReaderSetStable}
 	// Membership is always based on the published payload: it is the reader
 	// host list PgBouncer actually serves and survives an operator restart.
 	current := map[string]string{} // name -> published endpoint
@@ -260,7 +260,7 @@ func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 			return verdict
 		}
 		verdict.Target = target
-		verdict.Phase = ReaderSetRemoved
+		verdict.Phase = v1alpha1.ReaderSetRemoved
 		verdict.Removed = removed
 		return verdict
 	}
@@ -282,7 +282,7 @@ func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 			}
 		}
 		verdict.Target = readerTargetFromHosts(s, evidenceHosts(s, confirmed), writer)
-		verdict.Phase = ReaderSetPublishing
+		verdict.Phase = v1alpha1.ReaderSetPublishing
 		return verdict
 	}
 
@@ -346,11 +346,11 @@ func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	// never read back as an input.
 	switch {
 	case len(removed) > 0:
-		verdict.Phase = ReaderSetRemoved
+		verdict.Phase = v1alpha1.ReaderSetRemoved
 	case len(added) > 0:
-		verdict.Phase = ReaderSetActive
+		verdict.Phase = v1alpha1.ReaderSetActive
 	case len(verdict.Streaks.ReaderMissing) > 0:
-		verdict.Phase = ReaderSetVerifying
+		verdict.Phase = v1alpha1.ReaderSetVerifying
 	}
 	return verdict
 }
@@ -792,15 +792,15 @@ func fallbackTransitionReason(phase v1alpha1.FallbackPhase) string {
 	}
 }
 
-func readerSetTransitionReason(phase ReaderSetPhase) string {
+func readerSetTransitionReason(phase v1alpha1.ReaderSetPhase) string {
 	switch phase {
-	case ReaderSetVerifying:
+	case v1alpha1.ReaderSetVerifying:
 		return "reader removal debounce is in progress"
-	case ReaderSetPublishing:
+	case v1alpha1.ReaderSetPublishing:
 		return "reader backend list is publishing"
-	case ReaderSetActive:
+	case v1alpha1.ReaderSetActive:
 		return "reader backend list changed"
-	case ReaderSetRemoved:
+	case v1alpha1.ReaderSetRemoved:
 		return "reader backend was removed"
 	default:
 		return "reader set transition is active"

@@ -828,7 +828,7 @@ type RDSObservation struct {
 	Err string
 	// FromCache marks a Success synthesized from the durable status.rds
 	// cache (a live call did not run this pass but the cache is Fresh).
-	// Consumers treat it like any Success; projectStatus must NOT re-stamp
+	// Consumers treat it like any Success; buildReport must NOT re-stamp
 	// refreshedAt from it — only a live observation advances the clock,
 	// else a stale cache would keep itself fresh forever.
 	FromCache bool
@@ -859,7 +859,7 @@ type BlueGreenObservation struct {
 	Checked bool
 	// FromCache marks a view answered by the durable status.rds cache
 	// rather than a live describe — consumers treat it like any Checked
-	// view, but projectStatus must not re-stamp bluegreenRefreshedAt from
+	// view, but buildReport must not re-stamp bluegreenRefreshedAt from
 	// it (only a live lookup advances the freshness clock).
 	FromCache bool
 	Err       string
