@@ -100,9 +100,11 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 				Readers: []string{"db-0"},
 				Health: map[string]InstanceHealthStatus{
 					"db-0": {
-						Phase:          HealthHealthy,
-						RecoveryStreak: 2,
-						LastObservedAt: &healthObservedAt,
+						Phase:           HealthHealthy,
+						RecoveryStreak:  2,
+						FailingSince:    &healthObservedAt,
+						RecoveringSince: &healthObservedAt,
+						LastObservedAt:  &healthObservedAt,
 					},
 				},
 				Streaks: StreaksStatus{

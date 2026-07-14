@@ -131,6 +131,31 @@ func newHarness(t *testing.T, world *fakeWorld) *harness {
 	t.Helper()
 	scheme := acceptanceScheme(t)
 	cr := acceptanceCR()
+	// Model steady operation: every host the world's monitor already sees
+	// reachable carries an ESTABLISHED durable health record, so the
+	// recovery count+floor gates (verified by control tests) do not delay
+	// the topology transitions these scenarios exercise. Hosts a scenario
+	// introduces later still walk the real promotion gates.
+	now := time.Unix(1752300000, 0)
+	if world != nil && world.monitor.Ran {
+		health := map[string]v1alpha1.InstanceHealthStatus{}
+		for name, check := range world.monitor.Hosts {
+			if !check.Reachable {
+				continue
+			}
+			observedAt := metav1.NewTime(now)
+			since := metav1.NewTime(now.Add(-time.Minute))
+			health[name] = v1alpha1.InstanceHealthStatus{
+				Phase:           v1alpha1.HealthHealthy,
+				RecoveryStreak:  1,
+				RecoveringSince: &since,
+				LastObservedAt:  &observedAt,
+			}
+		}
+		if len(health) > 0 {
+			cr.Status.Topology.Health = health
+		}
+	}
 	c := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
@@ -311,6 +336,9 @@ func TestAcceptanceReaderCandidateSurvivesFirstRecoveryUntilAdmission(t *testing
 	}
 
 	world.discovery.Readers = []string{"db-0", "db-2", "db-3"}
+	// Past the recovery floor: the durable streak (kept through the miss)
+	// and the elapsed time now admit together.
+	h.reconciler.Observer.Now = func() time.Time { return time.Unix(1752300006, 0) }
 	h.reconcile("reader-returned-after-second-recovery")
 	reader, _ = h.publishedDesired("reader")
 	if got, want := reader.BackendHosts, []string{"db-0.example", "db-2.example", "db-3.example"}; !reflect.DeepEqual(got, want) {
@@ -784,11 +812,17 @@ func TestAcceptanceReaderFallbackStatusTransitionsWithoutExtraGeneration(t *test
 		t.Fatalf("fallback active condition = %+v", got)
 	}
 
-	// One confirmed reader returns. The reader list publishes once, then the
-	// old writer remains only under normal removal debounce; fallback exits.
+	// One confirmed reader returns. Its recovery walks the count AND floor
+	// gate first (no premature publish), then the reader list publishes
+	// once and fallback exits.
 	world.discovery.Readers = []string{"db-0"}
 	world.monitor.Hosts["db-0"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 	now = now.Add(time.Second)
+	h.reconcile("reader-recovering")
+	if reader, _ := h.publishedDesired("reader"); reader.DesiredGeneration != 2 {
+		t.Fatalf("a recovery inside the floor must not publish yet: %+v", reader)
+	}
+	now = now.Add(6 * time.Second)
 	h.reconcile("reader-returned")
 	reader, _ = h.publishedDesired("reader")
 	status = h.status()

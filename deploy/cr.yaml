@@ -253,6 +253,13 @@ spec:
     # in status so an operator restart does not reset the threshold.
     failureThreshold: 3
     recoveryThreshold: 2
+    # Time floors paired with the counters (batch F): a phase moves only when
+    # its count AND duration hold together. On the normal 10s monitor cadence
+    # the counts are already slower (unchanged behavior); inside a 100ms fast
+    # window these floors absorb Aurora's brief probe dips (demotion) and a
+    # deleting instance that briefly keeps answering (recovery).
+    unhealthyAfterSeconds: 5
+    healthyAfterSeconds: 5
     # A normal missing reader must satisfy both gates before removal. An RDS
     # `deleting` fact removes it immediately.
     removeAfterMissingCount: 3

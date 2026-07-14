@@ -311,6 +311,24 @@ type TopologyPolicySpec struct {
 	// a host becomes Unhealthy. Zero keeps the operator default of three.
 	// +kubebuilder:validation:Minimum=1
 	FailureThreshold int32 `json:"failureThreshold,omitempty"`
+	// UnhealthyAfterSeconds is the demotion time floor: an instance becomes
+	// Unhealthy only when the failure streak reached FailureThreshold AND the
+	// first failure of that streak is at least this many seconds old. On the
+	// normal monitor cadence the count alone is already slower, so behavior
+	// is unchanged; inside a 100ms fast window this floor absorbs the brief
+	// probe dips Aurora shows during switches. Recovery has no time floor on
+	// purpose — a wrong recovery is re-demoted by the next failures, so the
+	// risk asymmetry favors fast returns. Zero means the default (5).
+	// +kubebuilder:validation:Minimum=0
+	UnhealthyAfterSeconds int32 `json:"unhealthyAfterSeconds,omitempty"`
+	// HealthyAfterSeconds is the recovery time floor, symmetric to
+	// UnhealthyAfterSeconds: an instance returns to Healthy only when the
+	// recovery streak reached RecoveryThreshold AND the first success of
+	// that streak is at least this many seconds old. A deleting Aurora
+	// instance can briefly answer probes while terminating; the floor keeps
+	// that flicker from re-admitting it. Zero means the default (5).
+	// +kubebuilder:validation:Minimum=0
+	HealthyAfterSeconds int32 `json:"healthyAfterSeconds,omitempty"`
 	// RecoveryThreshold is the number of consecutive successful direct checks
 	// before an Unknown or Unhealthy host becomes Healthy. Zero keeps the
 	// operator default of two.
@@ -393,10 +411,18 @@ const (
 // refresh it when the state changes or the normal monitor interval elapsed,
 // so a 100ms transition window cannot create status-write churn.
 type InstanceHealthStatus struct {
-	Phase          HealthPhase  `json:"phase,omitempty"`
-	FailureStreak  int32        `json:"failureStreak,omitempty"`
-	RecoveryStreak int32        `json:"recoveryStreak,omitempty"`
-	LastObservedAt *metav1.Time `json:"lastObservedAt,omitempty"`
+	Phase          HealthPhase `json:"phase,omitempty"`
+	FailureStreak  int32       `json:"failureStreak,omitempty"`
+	RecoveryStreak int32       `json:"recoveryStreak,omitempty"`
+	// FailingSince is when the current failure streak began — the durable
+	// input of the demotion time floor (unhealthyAfterSeconds). Cleared on
+	// any successful check.
+	FailingSince *metav1.Time `json:"failingSince,omitempty"`
+	// RecoveringSince is when the current recovery streak began — the
+	// durable input of the recovery time floor (healthyAfterSeconds).
+	// Cleared on any failed check.
+	RecoveringSince *metav1.Time `json:"recoveringSince,omitempty"`
+	LastObservedAt  *metav1.Time `json:"lastObservedAt,omitempty"`
 }
 
 // StreaksStatus holds the threshold counters. They persist here so a

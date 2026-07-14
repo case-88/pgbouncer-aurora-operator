@@ -134,7 +134,7 @@ func Decide(s observe.Snapshot) Decision {
 	// file, and cross-scenario facts travel as verdict fields, carried
 	// but never interpreted by this function.
 	d.Evidence = DecideEvidence(s)
-	blueGreen := DecideBlueGreen(s, d.Evidence)
+	blueGreen := DecideBlueGreen(s, d.Evidence, health)
 	writer := decideWriter(s, d.Evidence, blueGreen, health)
 	// Writer payload owner, one per pass: blue/green confirmed > failover
 	// > steady. The merge reads verdict fields only.
@@ -151,7 +151,10 @@ func Decide(s observe.Snapshot) Decision {
 	// Reader payload owner: the blue/green jump outranks the
 	// failover window's swap, which outranks the reader machine.
 	switch {
-	case blueGreen.OwnsReader && blueGreen.Reader.Publish:
+	case blueGreen.OwnsReader:
+		// The window owns the readers for its whole life (batch F): even a
+		// non-publishing verdict is a deliberate FREEZE, never a fall-through
+		// to the ordinary reader machine.
 		d.Reader = blueGreen.Reader
 	case writer.Reader.Publish:
 		d.Reader = writer.Reader

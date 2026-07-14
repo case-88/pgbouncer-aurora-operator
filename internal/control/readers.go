@@ -29,6 +29,14 @@ const (
 	defaultRemoveAfterMissingSeconds = 30
 	defaultFailureThreshold          = 3
 	defaultRecoveryThreshold         = 2
+	// defaultUnhealthyAfter / defaultHealthyAfter are the demotion and
+	// recovery time floors: each phase transition needs its count AND this
+	// duration together. Under the normal 10s monitor cadence the counts
+	// are already slower (unchanged behavior); only a 100ms fast window
+	// feels these floors. The recovery floor also keeps a deleting
+	// instance that briefly answers probes from being re-admitted.
+	defaultUnhealthyAfter = 5 * time.Second
+	defaultHealthyAfter   = 5 * time.Second
 )
 
 // HealthVerdict is the direct-monitor state machine shared by the writer and
@@ -55,9 +63,11 @@ func DecideHealth(s observe.Snapshot) HealthVerdict {
 	}
 
 	failureThreshold, recoveryThreshold := healthPolicy(s)
+	demotionFloor := unhealthyAfter(s)
+	recoveryFloor := healthyAfter(s)
 	for name, check := range s.Monitor.Hosts {
 		previous := prior[name]
-		next := advanceHealth(previous, check.Reachable, failureThreshold, recoveryThreshold)
+		next := advanceHealth(previous, check.Reachable, failureThreshold, recoveryThreshold, demotionFloor, recoveryFloor, s.Now)
 		if healthStateChanged(previous, next) || shouldRefreshHealthTimestamp(previous.LastObservedAt, s.Now, s.MonitorInterval) {
 			observedAt := metav1.NewTime(s.Now)
 			next.LastObservedAt = &observedAt
@@ -81,25 +91,61 @@ func healthPolicy(s observe.Snapshot) (int32, int32) {
 	return failureThreshold, recoveryThreshold
 }
 
-func advanceHealth(previous v1alpha1.InstanceHealthStatus, reachable bool, failureThreshold, recoveryThreshold int32) v1alpha1.InstanceHealthStatus {
+// advanceHealth moves one instance's durable monitor state. BOTH phase
+// transitions need their COUNT and a DURATION floor together: on the normal
+// cadence the count is already the slower gate (unchanged behavior), but
+// inside a 100ms fast window the count alone would confirm in ~300ms.
+// Demotion needs the floor because Aurora shows brief probe dips during
+// switches; recovery needs it because a DELETING instance can briefly keep
+// answering probes while terminating — a count-only recovery would re-admit
+// that flicker.
+func advanceHealth(previous v1alpha1.InstanceHealthStatus, reachable bool, failureThreshold, recoveryThreshold int32, demotionFloor, recoveryFloor time.Duration, now time.Time) v1alpha1.InstanceHealthStatus {
 	next := previous
 	if next.Phase == "" {
 		next.Phase = v1alpha1.HealthUnknown
 	}
 	if reachable {
 		next.FailureStreak = 0
+		next.FailingSince = nil
+		if next.RecoveringSince == nil {
+			recoveringSince := metav1.NewTime(now)
+			next.RecoveringSince = &recoveringSince
+		}
 		next.RecoveryStreak = cappedIncrement(next.RecoveryStreak, recoveryThreshold)
-		if next.RecoveryStreak >= recoveryThreshold {
+		if next.RecoveryStreak >= recoveryThreshold && now.Sub(next.RecoveringSince.Time) >= recoveryFloor {
 			next.Phase = v1alpha1.HealthHealthy
 		}
 		return next
 	}
 	next.RecoveryStreak = 0
+	next.RecoveringSince = nil
+	if next.FailingSince == nil {
+		failingSince := metav1.NewTime(now)
+		next.FailingSince = &failingSince
+	}
 	next.FailureStreak = cappedIncrement(next.FailureStreak, failureThreshold)
-	if next.FailureStreak >= failureThreshold {
+	if next.FailureStreak >= failureThreshold && now.Sub(next.FailingSince.Time) >= demotionFloor {
 		next.Phase = v1alpha1.HealthUnhealthy
 	}
 	return next
+}
+
+// unhealthyAfter is the demotion time floor (spec.topologyPolicy
+// .unhealthyAfterSeconds; zero means the 5s default).
+func unhealthyAfter(s observe.Snapshot) time.Duration {
+	if s.Resource != nil && s.Resource.Spec.TopologyPolicy.UnhealthyAfterSeconds > 0 {
+		return time.Duration(s.Resource.Spec.TopologyPolicy.UnhealthyAfterSeconds) * time.Second
+	}
+	return defaultUnhealthyAfter
+}
+
+// healthyAfter is the recovery time floor (spec.topologyPolicy
+// .healthyAfterSeconds; zero means the 5s default).
+func healthyAfter(s observe.Snapshot) time.Duration {
+	if s.Resource != nil && s.Resource.Spec.TopologyPolicy.HealthyAfterSeconds > 0 {
+		return time.Duration(s.Resource.Spec.TopologyPolicy.HealthyAfterSeconds) * time.Second
+	}
+	return defaultHealthyAfter
 }
 
 func cappedIncrement(value, limit int32) int32 {

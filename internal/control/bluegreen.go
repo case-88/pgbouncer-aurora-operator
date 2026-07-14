@@ -77,7 +77,7 @@ type BlueGreenVerdict struct {
 // (present only on Success passes) advance it. In between — Skipped,
 // Busy, failed passes, operator restarts — the window holds exactly as
 // published, because per-pass re-derivation needs no memory.
-func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerdict {
+func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health HealthVerdict) BlueGreenVerdict {
 	prior := s.Resource.Status.BlueGreen
 	fresh := liveRDS(s)
 	view := effectiveGreenView(s)
@@ -118,11 +118,17 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 			// degenerate bootstrap case stays out on purpose.
 			verdict := BlueGreenVerdict{
 				OwnsWriter: true,
+				// The window owns the readers for its WHOLE life (batch F):
+				// until a jump target resolves, the published payload is
+				// frozen — the ordinary reader machine never publishes
+				// under an open window.
+				OwnsReader: true,
+				Reader:     keepPublished(s.Published.Reader),
 				Phase:      BlueGreenConfirmed,
 				Source:     source,
 				Tick:       tickWindow,
 			}
-			return switchToGreen(s, verdict, view)
+			return switchToGreen(s, verdict, view, health)
 		case deploymentKnown(s, view) && source1WriteLock(s) && source != "":
 			// Source 1 (blue writer write-lock) fires ~8.6s before the
 			// switch-state sources confirm. With a deployment present,
@@ -131,6 +137,8 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 			// only on real confirmation (entry OR).
 			return BlueGreenVerdict{
 				OwnsWriter: true,
+				OwnsReader: true,
+				Reader:     keepPublished(s.Published.Reader),
 				Suspected:  true,
 				Phase:      BlueGreenSuspected,
 				Source:     source,
@@ -147,9 +155,13 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 		}
 	}
 
-	// --- Window open: the writer is ours until this pass says otherwise.
+	// --- Window open: the writer AND the readers are ours until this pass
+	// says otherwise (batch F). The default reader stance is a freeze of
+	// the published payload; the jump/reconcile paths below replace it.
 	verdict := BlueGreenVerdict{
 		OwnsWriter:     true,
+		OwnsReader:     true,
+		Reader:         keepPublished(s.Published.Reader),
 		Phase:          BlueGreenHolding,
 		Source:         prior.Source,
 		PhysicalTarget: prior.PhysicalTarget,
@@ -162,7 +174,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 
 	// FAILED from either source: the window owns the failure to the end.
 	if sawFailed {
-		return failedWindow(s, verdict)
+		return failedWindow(s, verdict, health)
 	}
 
 	// Not committed yet — the window is open on suspicion or confirmation
@@ -176,7 +188,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 			// coordinate it will return to must track the live blue writer.
 			verdict.Source = reanchorSource(s, evidence, verdict.Source)
 			if len(view.GreenInstances) > 0 {
-				return switchToGreen(s, verdict, view)
+				return switchToGreen(s, verdict, view, health)
 			}
 			verdict.Phase = BlueGreenConfirmed
 			return verdict
@@ -207,9 +219,14 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 			verdict.Target = holdWriterTarget(s, verdict.Committed)
 		}
 		verdict.Phase = BlueGreenSwitching
-		if len(view.GreenInstances) > 0 {
-			verdict.OwnsReader = true
-			verdict.Reader = greenReaderTarget(s, view)
+		// The window owns the readers unconditionally here (batch F): with
+		// no resolvable green target the published payload is FROZEN — an
+		// open window must never fall through to the ordinary reader
+		// machine.
+		verdict.OwnsReader = true
+		verdict.Reader = greenReaderTarget(s, view, health)
+		if !verdict.Reader.Publish {
+			verdict.Reader = keepPublished(s.Published.Reader)
 		}
 		return verdict
 	}
@@ -221,7 +238,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 	// pass re-issues it from the green view,
 	// so the readers cannot be stranded on the old blue coordinates.
 	verdict.OwnsReader = true
-	verdict.Reader = reconcileReader(s, view)
+	verdict.Reader = reconcileReader(s, view, health)
 
 	// The pause ladder runs BEFORE the return gate: a paused writer must
 	// be resumed before its coordinate can be cleaned up, or the return
@@ -286,7 +303,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 	source0Completed := source0 == blueGreenCompleted
 	rdsVanished := fresh && view.Checked && (view.Exists && view.Status == blueGreenCompleted || !view.Exists)
 	if !claimed && (rdsVanished || source0Completed) {
-		return returnToSource(s, verdict)
+		return returnToSource(s, verdict, health)
 	}
 
 	// Committed and serving green: the coordinate is sacred while the
@@ -302,7 +319,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict) BlueGreenVerd
 // one jump — writer and readers together. Until the coordinate
 // resolves, the window stays Confirmed: open (suppressing failover) but
 // not moving.
-func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.BlueGreenObservation) BlueGreenVerdict {
+func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.BlueGreenObservation, health HealthVerdict) BlueGreenVerdict {
 	green, ok := view.GreenInstances[view.GreenWriter]
 	if view.GreenWriter == "" || !ok || green.Endpoint == "" {
 		verdict.Phase = BlueGreenConfirmed
@@ -320,11 +337,16 @@ func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.Bl
 	} else {
 		verdict.Target = holdWriterTarget(s, coordinate)
 	}
-	// The readers follow to their green pair coordinates. They need no
-	// hold — green readers are healthy from the start — so they take the
-	// plain pause-kill-reload-resume.
+	// The readers follow to their green pair coordinates (health-gated:
+	// a confirmed-Unhealthy green reader never enters the list) with the
+	// plain pause-kill-reload-resume — no hold. With no resolvable green
+	// reader target at all, the published payload is FROZEN rather than
+	// falling through to the ordinary reader machine (batch F).
 	verdict.OwnsReader = true
-	verdict.Reader = greenReaderTarget(s, view)
+	verdict.Reader = greenReaderTarget(s, view, health)
+	if !verdict.Reader.Publish {
+		verdict.Reader = keepPublished(s.Published.Reader)
+	}
 
 	verdict.Phase = BlueGreenSwitching
 	verdict.PhysicalTarget = green.DBI
@@ -346,10 +368,18 @@ func greenCoordinate(s observe.Snapshot, name, endpoint string) string {
 // greenReaderHosts is the reader jump's coordinate set: every green
 // instance except the green writer, at its verified-IP-or-DNS coordinate,
 // sorted.
-func greenReaderHosts(s observe.Snapshot, view observe.BlueGreenObservation) []string {
+func greenReaderHosts(s observe.Snapshot, view observe.BlueGreenObservation, health HealthVerdict) []string {
 	byName := map[string]string{}
 	for name, instance := range view.GreenInstances {
 		if name == view.GreenWriter || instance.Endpoint == "" {
+			continue
+		}
+		// Health gate (batch F): a green reader the direct monitor has
+		// CONFIRMED Unhealthy never enters the list. Unknown is not a
+		// disqualifier — the pair mapping is the membership truth and a
+		// just-created green may not be judged yet; only a thresholded
+		// negative verdict excludes.
+		if health.Unhealthy(s, name) {
 			continue
 		}
 		byName[instanceNameOf(name)] = greenCoordinate(s, name, instance.Endpoint)
@@ -360,8 +390,8 @@ func greenReaderHosts(s observe.Snapshot, view observe.BlueGreenObservation) []s
 // greenReaderTarget builds the reader jump on the green coordinates as a
 // one-shot pause-kill-reload-resume. Empty green reader set returns no
 // target (the ordinary machine keeps the last-known-good reader list).
-func greenReaderTarget(s observe.Snapshot, view observe.BlueGreenObservation) RoleTarget {
-	hosts := greenReaderHosts(s, view)
+func greenReaderTarget(s observe.Snapshot, view observe.BlueGreenObservation, health HealthVerdict) RoleTarget {
+	hosts := greenReaderHosts(s, view, health)
 	if len(hosts) == 0 {
 		// No green reader (an asymmetric deployment with readers only on
 		// blue): fall back to the green WRITER coordinate so reads route to
@@ -379,45 +409,114 @@ func greenReaderTarget(s observe.Snapshot, view observe.BlueGreenObservation) Ro
 }
 
 // reconcileReader keeps the reader payload on its green coordinates
-// through the window. It re-issues the jump ONLY when the published reader
-// list is not yet on green at all — a genuine partial publish where the
-// readers are still on the old blue coordinates. It deliberately does NOT
-// re-jump on a coordinate WOBBLE (a verified IP lapsing to the green DNS
-// name, a mapping shake): those are the same physical green reader in a
-// different representation, and re-issuing would pause-kill the readers for
-// nothing. Once landed, it normalizes
-// the acked one-shot to a reload.
-func reconcileReader(s observe.Snapshot, view observe.BlueGreenObservation) RoleTarget {
+// through the window. It re-issues the JUMP only when the published reader
+// list is not on green at all — a genuine partial publish. It deliberately
+// does NOT re-jump on a coordinate WOBBLE (a verified IP lapsing to the
+// green DNS name, a mapping shake): those are the same physical green
+// reader in a different representation. Once landed, the window keeps
+// tracking green reader HEALTH (batch F): a member the monitor confirms
+// Unhealthy leaves the list, a recovered member rejoins, and with no
+// healthy green reader left the list falls back to the green writer — all
+// as plain reloads, never another pause-kill. An unacked one-shot always
+// stays put above everything else.
+func reconcileReader(s observe.Snapshot, view observe.BlueGreenObservation, health HealthVerdict) RoleTarget {
 	// 1. An unacked one-shot on the wire stays put, above everything else:
 	//    a coordinate blip must never overwrite an in-flight pause-kill with
 	//    a new switch generation before the agent acked the old one.
 	if oneShotPending(s.Published.Reader, s.Workloads.Reader) {
 		return keepPublished(s.Published.Reader)
 	}
+	want := greenReaderTarget(s, view, health)
+	if !want.Publish {
+		// No resolvable green target this pass: freeze the published
+		// payload — an open window never yields to the ordinary machine.
+		return normalizeReader(s)
+	}
 	// 2. Partial publish: the readers are not on green at all (still old
 	//    blue) — re-issue the jump. greenReaderTarget carries the
-	//    zero-green-reader writer fallback, so that case re-issues too
+	//    zero-healthy-reader writer fallback, so that case re-issues too
 	//    instead of normalizing an old blue payload.
-	want := greenReaderTarget(s, view)
-	if want.Publish && !readerOnGreen(s, view) {
+	if !readerOnGreen(s, view, health) {
 		return want
 	}
-	// 3. Landed: normalize the acked one-shot to a reload.
+	// 3. Landed. Health tracking: compare MEMBERSHIP by green identity, not
+	//    by host string (representation wobbles are not membership changes).
+	//    A changed set — an Unhealthy member dropped, a recovered member
+	//    rejoining, or the writer-fallback engaging/releasing — republishes
+	//    the health-gated list as a plain reload.
+	if published, ok := greenMemberNames(s, view, s.Published.Reader.Desired.BackendHosts); ok {
+		if !sameNameSet(published, greenMemberSet(s, view, want.Desired.BackendHosts)) {
+			retuned := want.Desired
+			retuned.ApplyMode = contract.ApplyModeReload
+			retuned.DrainMillis = 0
+			retuned.PausePhaseTimeoutMillis = 0
+			retuned.TimeoutSeconds = 0
+			return RoleTarget{Publish: true, Desired: retuned}
+		}
+	}
+	// 4. Unchanged: normalize the acked one-shot to a reload.
 	return normalizeReader(s)
+}
+
+// greenMemberNames maps published reader hosts back to green instance names,
+// accepting every representation of a coordinate (endpoint name or verified
+// IP). ok=false when any host maps to no known green coordinate — the caller
+// then leaves the payload to the jump/normalize paths rather than guessing.
+func greenMemberNames(s observe.Snapshot, view observe.BlueGreenObservation, hosts []string) (map[string]bool, bool) {
+	coords := map[string]string{} // representation -> green instance name
+	add := func(name string, instance observe.RDSInstance) {
+		if instance.Endpoint == "" {
+			return
+		}
+		coords[instance.Endpoint] = name
+		if check, ok := s.Monitor.Hosts[name]; ok && check.Address != "" {
+			coords[check.Address] = name
+		}
+	}
+	for name, instance := range view.GreenInstances {
+		add(name, instance)
+	}
+	members := map[string]bool{}
+	for _, host := range hosts {
+		name, ok := coords[host]
+		if !ok {
+			return nil, false
+		}
+		members[name] = true
+	}
+	return members, len(hosts) > 0
+}
+
+// greenMemberSet is greenMemberNames for a list the window itself just
+// built — every host maps by construction.
+func greenMemberSet(s observe.Snapshot, view observe.BlueGreenObservation, hosts []string) map[string]bool {
+	members, _ := greenMemberNames(s, view, hosts)
+	return members
+}
+
+func sameNameSet(a, b map[string]bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for name := range a {
+		if !b[name] {
+			return false
+		}
+	}
+	return true
 }
 
 // readerOnGreen reports every published reader host is one of the green
 // coordinates, in ANY representation (endpoint name or verified IP). The
 // green WRITER coordinate counts too, for the zero-green-reader fallback.
 // The jump has landed; a differing string is a wobble, not a miss.
-func readerOnGreen(s observe.Snapshot, view observe.BlueGreenObservation) bool {
+func readerOnGreen(s observe.Snapshot, view observe.BlueGreenObservation, health HealthVerdict) bool {
 	// Accept the green READER coordinates. The green WRITER coordinate is
-	// accepted ONLY when there is no green reader (the writer-fallback
-	// state) — otherwise a fallback published on the writer would read as
-	// "landed" and never upgrade to the reader list once a green reader
-	// appears.
+	// accepted ONLY when no ADMISSIBLE (non-Unhealthy, batch F) green
+	// reader exists — the writer-fallback state — otherwise a fallback
+	// published on the writer would read as "landed" and never upgrade to
+	// the reader list once a green reader appears or recovers.
 	accept := map[string]bool{}
-	greenReaders := 0
 	addCoord := func(name string, instance observe.RDSInstance) {
 		if instance.Endpoint == "" {
 			return
@@ -431,13 +530,18 @@ func readerOnGreen(s observe.Snapshot, view observe.BlueGreenObservation) bool {
 		if name == view.GreenWriter {
 			continue
 		}
-		greenReaders++
+		// EVERY green reader coordinate counts as "on green" — a published
+		// member that later went Unhealthy is still landed (the health
+		// reshape is step 3's job, not a re-jump). Only the writer-fallback
+		// acceptance below is health-gated.
 		addCoord(name, instance)
 	}
-	if greenReaders == 0 {
-		if writer, ok := view.GreenInstances[view.GreenWriter]; ok {
-			addCoord(view.GreenWriter, writer)
-		}
+	// The green WRITER coordinate is always an accepted representation: a
+	// published writer-fallback (no healthy green reader at the time) is
+	// LANDED — upgrading it back to the reader list when a member recovers
+	// is the health-reshape step's job (a plain reload), never a re-jump.
+	if writer, ok := view.GreenInstances[view.GreenWriter]; ok {
+		addCoord(view.GreenWriter, writer)
 	}
 	hosts := s.Published.Reader.Desired.BackendHosts
 	if len(hosts) == 0 {
@@ -536,12 +640,12 @@ func sameGreenWriterCoordinate(remembered v1alpha1.GreenWriterWritableStatus, na
 // lags — reloading to a name that still resolves to the write-locked old
 // blue is the 2026-07-11 incident. Until the source answers writable, the
 // window keeps serving the committed green coordinate.
-func returnToSource(s observe.Snapshot, verdict BlueGreenVerdict) BlueGreenVerdict {
+func returnToSource(s observe.Snapshot, verdict BlueGreenVerdict, health HealthVerdict) BlueGreenVerdict {
 	if verdict.Committed == "" {
 		// Completed without us ever moving: nothing to clean up.
 		return BlueGreenVerdict{Phase: BlueGreenCompleted}
 	}
-	if !sourceHealthy(s, verdict.Source) {
+	if !sourceHealthy(s, verdict.Source, health) {
 		verdict.Phase = BlueGreenSettling
 		verdict.Target = reloadWriterTarget(s, verdict.Committed)
 		return verdict
@@ -598,11 +702,11 @@ func reanchorSource(s observe.Snapshot, evidence EvidenceVerdict, current string
 //     completed-path name cleanup) and finish;
 //   - the return itself closes the window, so a FAILED echo afterwards
 //     never reaches this code — the window is already gone.
-func failedWindow(s observe.Snapshot, verdict BlueGreenVerdict) BlueGreenVerdict {
+func failedWindow(s observe.Snapshot, verdict BlueGreenVerdict, health HealthVerdict) BlueGreenVerdict {
 	if verdict.Committed == "" {
 		return BlueGreenVerdict{Phase: BlueGreenCompleted}
 	}
-	if !sourceHealthy(s, verdict.Source) {
+	if !sourceHealthy(s, verdict.Source, health) {
 		verdict.Phase = BlueGreenWaiting
 		return verdict
 	}
@@ -614,12 +718,19 @@ func failedWindow(s observe.Snapshot, verdict BlueGreenVerdict) BlueGreenVerdict
 }
 
 // sourceHealthy is the direct check: the source answers and takes writes.
-func sourceHealthy(s observe.Snapshot, sourceHost string) bool {
+// sourceHealthy gates the return to the canonical coordinate on BOTH the
+// durable health state machine (the demotion/recovery thresholds absorb the
+// probe dips Aurora shows right after a switchover — batch F, §13-3) and a
+// CURRENT direct writable check. Healthy alone is only a reachability
+// debounce, never a write-capability signal, so the live read-write answer
+// is still required this pass.
+func sourceHealthy(s observe.Snapshot, sourceHost string, health HealthVerdict) bool {
 	if !s.Monitor.Ran {
 		return false
 	}
-	check, ok := s.Monitor.Hosts[instanceNameOf(sourceHost)]
-	return ok && check.Reachable && !check.ReadOnly && !check.InRecovery
+	name := instanceNameOf(sourceHost)
+	check, ok := s.Monitor.Hosts[name]
+	return health.Healthy(s, name) && ok && check.Reachable && !check.ReadOnly && !check.InRecovery
 }
 
 // greenClonePattern names the auto-generated green clones. It doubles as

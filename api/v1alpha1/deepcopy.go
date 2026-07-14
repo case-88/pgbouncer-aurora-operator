@@ -408,6 +408,12 @@ func copyHealthMap(in map[string]InstanceHealthStatus) map[string]InstanceHealth
 	}
 	out := make(map[string]InstanceHealthStatus, len(in))
 	for key, value := range in {
+		if value.FailingSince != nil {
+			value.FailingSince = value.FailingSince.DeepCopy()
+		}
+		if value.RecoveringSince != nil {
+			value.RecoveringSince = value.RecoveringSince.DeepCopy()
+		}
 		if value.LastObservedAt != nil {
 			value.LastObservedAt = value.LastObservedAt.DeepCopy()
 		}

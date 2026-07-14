@@ -23954,6 +23954,17 @@ spec:
                     format: int32
                     minimum: 1
                     type: integer
+                  healthyAfterSeconds:
+                    description: |-
+                      HealthyAfterSeconds is the recovery time floor, symmetric to
+                      UnhealthyAfterSeconds: an instance returns to Healthy only when the
+                      recovery streak reached RecoveryThreshold AND the first success of
+                      that streak is at least this many seconds old. A deleting Aurora
+                      instance can briefly answer probes while terminating; the floor keeps
+                      that flicker from re-admitting it. Zero means the default (5).
+                    format: int32
+                    minimum: 0
+                    type: integer
                   recoveryThreshold:
                     description: |-
                       RecoveryThreshold is the number of consecutive successful direct checks
@@ -23971,6 +23982,19 @@ spec:
                     description: RemoveAfterMissingSeconds is the discovery-only disappearance
                       gate.
                     format: int32
+                    type: integer
+                  unhealthyAfterSeconds:
+                    description: |-
+                      UnhealthyAfterSeconds is the demotion time floor: an instance becomes
+                      Unhealthy only when the failure streak reached FailureThreshold AND the
+                      first failure of that streak is at least this many seconds old. On the
+                      normal monitor cadence the count alone is already slower, so behavior
+                      is unchanged; inside a 100ms fast window this floor absorbs the brief
+                      probe dips Aurora shows during switches. Recovery has no time floor on
+                      purpose — a wrong recovery is re-demoted by the next failures, so the
+                      risk asymmetry favors fast returns. Zero means the default (5).
+                    format: int32
+                    minimum: 0
                     type: integer
                 type: object
             required:
@@ -24389,6 +24413,13 @@ spec:
                         refresh it when the state changes or the normal monitor interval elapsed,
                         so a 100ms transition window cannot create status-write churn.
                       properties:
+                        failingSince:
+                          description: |-
+                            FailingSince is when the current failure streak began — the durable
+                            input of the demotion time floor (unhealthyAfterSeconds). Cleared on
+                            any successful check.
+                          format: date-time
+                          type: string
                         failureStreak:
                           format: int32
                           type: integer
@@ -24404,6 +24435,13 @@ spec:
                           - Unknown
                           - Healthy
                           - Unhealthy
+                          type: string
+                        recoveringSince:
+                          description: |-
+                            RecoveringSince is when the current recovery streak began — the
+                            durable input of the recovery time floor (healthyAfterSeconds).
+                            Cleared on any failed check.
+                          format: date-time
                           type: string
                         recoveryStreak:
                           format: int32

@@ -567,6 +567,37 @@ func TestAgentUpgradeEventsAreQuietOutsideMeaningfulChanges(t *testing.T) {
 	})
 }
 
+// seedEstablishedHealth models steady operation for fixtures: every host the
+// monitor sees reachable this pass gets an ESTABLISHED durable Healthy record
+// (streak at cap, recovery floor long since satisfied, fresh timestamp) unless
+// the fixture already seeded that name. Tests that verify the promotion gates
+// delete their candidate's record after building the snapshot.
+func seedEstablishedHealth(s *observe.Snapshot) {
+	if s.Resource == nil || !s.Monitor.Ran {
+		return
+	}
+	if s.Resource.Status.Topology.Health == nil {
+		s.Resource.Status.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{}
+	}
+	health := s.Resource.Status.Topology.Health
+	for name, check := range s.Monitor.Hosts {
+		if !check.Reachable {
+			continue
+		}
+		if _, exists := health[name]; exists {
+			continue
+		}
+		observedAt := metav1.NewTime(s.Now)
+		since := metav1.NewTime(s.Now.Add(-time.Minute))
+		health[name] = v1alpha1.InstanceHealthStatus{
+			Phase:           v1alpha1.HealthHealthy,
+			RecoveryStreak:  defaultRecoveryThreshold,
+			RecoveringSince: &since,
+			LastObservedAt:  &observedAt,
+		}
+	}
+}
+
 func readerSnapshot(mutate func(*observe.Snapshot)) observe.Snapshot {
 	s := snapshotWith(nil)
 	// Most pre-existing scenario fixtures exercise their own flow rather than
@@ -601,6 +632,7 @@ func readerSnapshot(mutate func(*observe.Snapshot)) observe.Snapshot {
 	if mutate != nil {
 		mutate(&s)
 	}
+	seedEstablishedHealth(&s)
 	return s
 }
 
@@ -622,7 +654,8 @@ func TestHealthDefaultsRequireTwoRecoveriesAndThreeFailuresAcrossRestart(t *test
 		t.Fatalf("first recovery = %+v, want Unknown/1", firstStatus)
 	}
 	s.Resource.Status.Topology.Health = first.Status
-	s.Now = s.Now.Add(time.Second)
+	// Recovery needs its count AND the 5s recovery floor together.
+	s.Now = s.Now.Add(6 * time.Second)
 	second := DecideHealth(s)
 	if status := second.Status["db-2"]; status.Phase != v1alpha1.HealthHealthy || status.RecoveryStreak != 2 {
 		t.Fatalf("second recovery = %+v, want Healthy/2", status)
@@ -630,8 +663,10 @@ func TestHealthDefaultsRequireTwoRecoveriesAndThreeFailuresAcrossRestart(t *test
 
 	s.Resource.Status.Topology.Health = second.Status
 	s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: false, Err: "timeout"}
+	// Failures advance on the normal cadence: the demotion gate needs the
+	// count AND the 5s duration floor together.
 	for failure := int32(1); failure <= 3; failure++ {
-		s.Now = s.Now.Add(time.Second)
+		s.Now = s.Now.Add(10 * time.Second)
 		verdict := DecideHealth(s)
 		status := verdict.Status["db-2"]
 		if status.FailureStreak != failure {
@@ -660,7 +695,7 @@ func TestHealthDefaultsRequireTwoRecoveriesAndThreeFailuresAcrossRestart(t *test
 		t.Fatalf("first recovery after restart = %+v", status)
 	}
 	restarted.Resource.Status.Topology.Health = firstAfterRestart.Status
-	restarted.Now = restarted.Now.Add(time.Second)
+	restarted.Now = restarted.Now.Add(6 * time.Second)
 	secondAfterRestart := DecideHealth(restarted)
 	if status := secondAfterRestart.Status["db-2"]; status.Phase != v1alpha1.HealthHealthy || status.RecoveryStreak != 2 {
 		t.Fatalf("second recovery after restart = %+v", status)
@@ -698,6 +733,8 @@ func TestReaderAdmissionWaitsForDefaultHealthRecovery(t *testing.T) {
 		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
 		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 	})
+	// db-3 is the NEW candidate whose promotion gates this test verifies.
+	delete(s.Resource.Status.Topology.Health, "db-3")
 	evidence := DecideEvidence(s)
 	firstHealth := DecideHealth(s)
 	writer := decideWriter(s, evidence, BlueGreenVerdict{}, firstHealth)
@@ -707,7 +744,8 @@ func TestReaderAdmissionWaitsForDefaultHealthRecovery(t *testing.T) {
 	}
 
 	s.Resource.Status.Topology.Health = firstHealth.Status
-	s.Now = s.Now.Add(time.Second)
+	// Past the count AND the recovery time floor together.
+	s.Now = s.Now.Add(6 * time.Second)
 	secondHealth := DecideHealth(s)
 	writer = decideWriter(s, evidence, BlueGreenVerdict{}, secondHealth)
 	second := decideReaders(s, evidence, writer.Target, writer, secondHealth)
@@ -736,7 +774,7 @@ func TestReaderRemovalUsesFreshUnhealthyWithoutDiscoveryCounter(t *testing.T) {
 			t.Fatalf("third failure must remove reader: %+v", verdict)
 		}
 		s.Resource.Status.Topology.Health = health.Status
-		s.Now = s.Now.Add(time.Second)
+		s.Now = s.Now.Add(10 * time.Second)
 	}
 }
 
@@ -784,6 +822,8 @@ func TestReaderDurableCacheRetainsDiscoveredCandidateUntilHealthAdmission(t *tes
 		}
 	})
 
+	// db-3 is the NEW candidate whose promotion gates this test verifies.
+	delete(s.Resource.Status.Topology.Health, "db-3")
 	first := Decide(s)
 	if got, want := first.Status.Topology.Readers, []string{"db-0", "db-2", "db-3"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("first discovery must retain the new monitor member: got %v, want %v", got, want)
@@ -796,7 +836,8 @@ func TestReaderDurableCacheRetainsDiscoveredCandidateUntilHealthAdmission(t *tes
 	}
 
 	s.Resource.Status = first.Status
-	s.Now = s.Now.Add(time.Second)
+	// Past the count AND the recovery time floor together.
+	s.Now = s.Now.Add(6 * time.Second)
 	second := Decide(s)
 	if got, want := second.Reader.Desired.BackendHosts, []string{"db-0.abc.example", "db-2.abc.example", "db-3.abc.example"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("second direct monitor fact must admit db-3: got %v, want %v", got, want)
@@ -863,6 +904,12 @@ func TestReaderDurableCacheRemovesUnpublishedCandidateWhenUnhealthy(t *testing.T
 		s.Resource.Status.Topology.Readers = []string{"db-0", "db-2", "db-3"}
 		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
 		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: false, Err: "timeout"}
+		// The demotion gate is count AND duration: this streak began past
+		// the 5s floor, so the one-pass count policy demotes this pass.
+		failingSince := metav1.NewTime(s.Now.Add(-6 * time.Second))
+		s.Resource.Status.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{
+			"db-3": {Phase: v1alpha1.HealthUnknown, FailureStreak: 1, FailingSince: &failingSince},
+		}
 	})
 
 	decision := Decide(s)
@@ -1173,9 +1220,14 @@ func TestReadersMissingDurationSurvivesRestart(t *testing.T) {
 func TestReadersUnhealthyListedReaderDoesNotAdvanceDiscoveryMissingCounter(t *testing.T) {
 	s := readerSnapshot(func(s *observe.Snapshot) {
 		// Still in the topology view, but the one-pass direct health policy
-		// makes it immediately Unhealthy.
+		// makes it immediately Unhealthy (its failing streak already spans
+		// the demotion duration floor).
 		s.Resource.Spec.TopologyPolicy.FailureThreshold = 1
 		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: false, Err: "timeout"}
+		failingSince := metav1.NewTime(s.Now.Add(-6 * time.Second))
+		s.Resource.Status.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{
+			"db-2": {Phase: v1alpha1.HealthUnknown, FailureStreak: 1, FailingSince: &failingSince},
+		}
 	})
 	verdict := decideReadersOn(s)
 	if len(verdict.Removed) != 1 || verdict.Removed[0] != "db-2" {
@@ -1281,6 +1333,7 @@ func writerSnapshot(mutate func(*observe.Snapshot)) observe.Snapshot {
 	if mutate != nil {
 		mutate(&s)
 	}
+	seedEstablishedHealth(&s)
 	return s
 }
 
@@ -1368,6 +1421,9 @@ func TestReaderFallbackStatusTransitions(t *testing.T) {
 	// the old writer remains until the normal removal debounce completes.
 	s.Discovery.Readers = []string{"db-0"}
 	s.Monitor.Hosts["db-0"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	// The rejoin gates are not under test here; give db-0 its established
+	// history so the fallback phase transition is what this pass shows.
+	seedEstablishedHealth(&s)
 	s.Now = s.Now.Add(time.Second)
 	exiting := Decide(s)
 	if exiting.Status.Fallback.Phase != v1alpha1.FallbackExiting {
@@ -1574,7 +1630,7 @@ func TestBlueGreenEntersOnInProgressAlone(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
 	})
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if !verdict.OwnsWriter || verdict.Phase != "Switching" {
 		t.Fatalf("IN_PROGRESS alone must confirm and switch: %+v", verdict)
 	}
@@ -1598,7 +1654,7 @@ func TestBlueGreenCachedInProgressDoesNotOpenWindow(t *testing.T) {
 		s.RDS.FromCache = true
 		s.RDS.BlueGreen = blueGreenView(blueGreenInProgress)
 	})
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.OwnsWriter || verdict.Target.Publish || verdict.Committed != "" {
 		t.Fatalf("cached IN_PROGRESS must not open or move a blue/green window: %+v", verdict)
 	}
@@ -1608,7 +1664,7 @@ func TestBlueGreenPreparedDeploymentDoesNotOwn(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
 	})
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.OwnsWriter || verdict.Target.Publish || verdict.Phase != "Prepared" {
 		t.Fatalf("a deployment at rest must only surface: %+v", verdict)
 	}
@@ -1620,7 +1676,7 @@ func TestBlueGreenUnresolvedCoordinateConfirmsWithoutMoving(t *testing.T) {
 		view.GreenInstances = nil
 		s.RDS.BlueGreen = view
 	})
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if !verdict.OwnsWriter || verdict.Target.Publish || verdict.Phase != "Confirmed" {
 		t.Fatalf("no coordinate yet must hold, still owning the writer: %+v", verdict)
 	}
@@ -1637,7 +1693,7 @@ func TestBlueGreenHoldsCommittedThroughSkippedPasses(t *testing.T) {
 		openWindow(s, "db-1-green.abc.example")
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
 	})
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if !verdict.OwnsWriter || verdict.Phase != "Settling" {
 		t.Fatalf("skipped pass must hold the committed window: %+v", verdict)
 	}
@@ -1663,7 +1719,7 @@ func TestBlueGreenCompletionReturnsToSourceAsReload(t *testing.T) {
 		openWindow(s, "db-1-green.abc.example")
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_COMPLETED")
 	})
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Phase != "Completed" || !verdict.Target.Publish {
 		t.Fatalf("completion must return to the source: %+v", verdict)
 	}
@@ -1685,7 +1741,7 @@ func TestBlueGreenCachedCompletionDoesNotCloseWindow(t *testing.T) {
 		s.RDS.FromCache = true
 		s.RDS.BlueGreen = blueGreenView(blueGreenCompleted)
 	})
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if !verdict.OwnsWriter || verdict.Phase != BlueGreenSettling || !verdict.Target.Publish {
 		t.Fatalf("cached COMPLETED must keep the open blue/green window settling: %+v", verdict)
 	}
@@ -1701,7 +1757,7 @@ func TestBlueGreenVanishedDeploymentAfterCommitCompletes(t *testing.T) {
 		// gone: AWS removes it post-switchover.
 		s.RDS.BlueGreen = observe.BlueGreenObservation{Checked: true}
 	})
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Phase != "Completed" || !verdict.Target.Publish || verdict.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
 		t.Fatalf("a vanished deployment after the commit is completion: %+v", verdict)
 	}
@@ -1712,7 +1768,7 @@ func TestBlueGreenFailedBeforeCommitStops(t *testing.T) {
 		openWindow(s, "")
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_FAILED")
 	})
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.OwnsWriter || verdict.Target.Publish || verdict.Phase != "Completed" {
 		t.Fatalf("FAILED before any commit stops without touching the wire: %+v", verdict)
 	}
@@ -1728,13 +1784,13 @@ func TestBlueGreenFailedAfterCommitWaitsForHealthySourceThenReturns(t *testing.T
 		failed(s)
 		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false}
 	})
-	waiting := DecideBlueGreen(s, DecideEvidence(s))
+	waiting := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if !waiting.OwnsWriter || waiting.Target.Publish || waiting.Phase != "Waiting" {
 		t.Fatalf("FAILED with an unhealthy source must wait on green: %+v", waiting)
 	}
 
 	s = writerSnapshot(failed) // monitor sees db-1 reachable and writable
-	returned := DecideBlueGreen(s, DecideEvidence(s))
+	returned := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if returned.Phase != "Completed" || !returned.Target.Publish {
 		t.Fatalf("a healthy source ends the failed window: %+v", returned)
 	}
@@ -1751,7 +1807,7 @@ func TestBlueGreenEntersOnSource0Alone(t *testing.T) {
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
 		s.Discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	})
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if !verdict.OwnsWriter || verdict.Phase != "Confirmed" || verdict.Target.Publish {
 		t.Fatalf("source 0 alone must open the window (no coordinates yet): %+v", verdict)
 	}
@@ -1768,7 +1824,7 @@ func TestBlueGreenReturnBlockedWhileSource0InProgress(t *testing.T) {
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_COMPLETED")
 		s.Discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	})
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Phase != "Settling" || verdict.Committed != "db-1-green.abc.example" {
 		t.Fatalf("a disagreeing source 0 must block the return: %+v", verdict)
 	}
@@ -1793,7 +1849,7 @@ func TestBlueGreenSource2PromotesSuspectedWindow(t *testing.T) {
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true} // writable green writer
 	})
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if !verdict.OwnsWriter || verdict.Committed != "db-1-green.abc.example" {
 		t.Fatalf("source 2 must promote the open window to the jump: %+v", verdict)
 	}
@@ -1812,7 +1868,7 @@ func TestBlueGreenSource2DoesNotColdOpen(t *testing.T) {
 		// switch-state source claims anything (post-completion shape).
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
 	})
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.OwnsWriter && verdict.Committed != "" {
 		t.Fatalf("source 2 alone must not cold-open a window: %+v", verdict)
 	}
@@ -1827,7 +1883,7 @@ func TestBlueGreenGreenWriteOpenDoesNotBlockReturn(t *testing.T) {
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_COMPLETED")
 		s.Monitor.Hosts["db-1-green-j595v4"] = observe.HostCheck{Reachable: true}
 	})
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Phase != "Completed" || !verdict.Target.Publish || verdict.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
 		t.Fatalf("a writable green writer must not hold the completed window open: %+v", verdict)
 	}
@@ -1845,11 +1901,11 @@ func TestBlueGreenSwitchPrefersVerifiedIP(t *testing.T) {
 			}
 		})
 	}
-	verified := DecideBlueGreen(base(true), DecideEvidence(base(true)))
+	verified := DecideBlueGreen(base(true), DecideEvidence(base(true)), DecideHealth(base(true)))
 	if verified.Committed != "10.0.0.42" || verified.Target.Desired.BackendHosts[0] != "10.0.0.42" {
 		t.Fatalf("a verified IP must be the coordinate: %+v", verified)
 	}
-	unverified := DecideBlueGreen(base(false), DecideEvidence(base(false)))
+	unverified := DecideBlueGreen(base(false), DecideEvidence(base(false)), DecideHealth(base(false)))
 	if unverified.Committed != "db-1-green.abc.example" {
 		t.Fatalf("an unverified IP must fall back to the green name: %+v", unverified)
 	}
@@ -1866,7 +1922,7 @@ func TestBlueGreenHoldReleasesWhenGreenOpens(t *testing.T) {
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true} // writable
 	})
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Phase != "Resuming" || verdict.Target.Desired.ApplyMode != contract.ApplyModeResume {
 		t.Fatalf("an open green writer must release the hold with a resume: %+v", verdict.Target.Desired)
 	}
@@ -1886,11 +1942,11 @@ func TestBlueGreenHoldGivesUpAtThirtySeconds(t *testing.T) {
 			s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 		})
 	}
-	held := DecideBlueGreen(base(10*time.Second), DecideEvidence(base(10*time.Second)))
+	held := DecideBlueGreen(base(10*time.Second), DecideEvidence(base(10*time.Second)), DecideHealth(base(10*time.Second)))
 	if held.Phase != "Holding" || held.Target.Publish {
 		t.Fatalf("inside 30s the hold must keep holding: %+v", held)
 	}
-	gaveUp := DecideBlueGreen(base(31*time.Second), DecideEvidence(base(31*time.Second)))
+	gaveUp := DecideBlueGreen(base(31*time.Second), DecideEvidence(base(31*time.Second)), DecideHealth(base(31*time.Second)))
 	if gaveUp.Phase != "Resuming" || gaveUp.Target.Desired.ApplyMode != contract.ApplyModeResume {
 		t.Fatalf("past 30s the hold must give up with a resume: %+v", gaveUp)
 	}
@@ -1904,7 +1960,7 @@ func TestBlueGreenSkipsHoldWhenGreenAlreadyOpen(t *testing.T) {
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true} // already writable
 	})
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Target.Desired.ApplyMode != contract.ApplyModeSwitch {
 		t.Fatalf("an already-open green writer must skip the hold: %+v", verdict.Target.Desired)
 	}
@@ -1919,7 +1975,7 @@ func TestBlueGreenSkipsHoldWithFreshDurableWritableGreenWriter(t *testing.T) {
 		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
 	})
-	firstStatus := blueGreenStatus(first, DecideBlueGreen(first, DecideEvidence(first)))
+	firstStatus := blueGreenStatus(first, DecideBlueGreen(first, DecideEvidence(first), DecideHealth(first)))
 	if firstStatus.WritableGreenWriter == nil {
 		t.Fatal("a writable green probe must be checkpointed")
 	}
@@ -1930,7 +1986,7 @@ func TestBlueGreenSkipsHoldWithFreshDurableWritableGreenWriter(t *testing.T) {
 		s.Monitor = observe.MonitorObservation{} // source 0/RDS arrived between monitor passes
 		s.Resource.Status.BlueGreen = firstStatus
 	})
-	verdict := DecideBlueGreen(next, DecideEvidence(next))
+	verdict := DecideBlueGreen(next, DecideEvidence(next), DecideHealth(next))
 	if verdict.Target.Desired.ApplyMode != contract.ApplyModeSwitch {
 		t.Fatalf("fresh matching writable proof must keep the one-shot jump: %+v", verdict.Target.Desired)
 	}
@@ -1996,7 +2052,7 @@ func TestBlueGreenRejectsInvalidDurableWritableGreenWriter(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s := base(tc.mutate)
-			verdict := DecideBlueGreen(s, DecideEvidence(s))
+			verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 			if verdict.Target.Desired.ApplyMode != contract.ApplyModeHold {
 				t.Fatalf("invalid writable proof must retain hold: %+v", verdict.Target.Desired)
 			}
@@ -2013,7 +2069,7 @@ func TestBlueGreenStatusClearsWritableGreenWriterOnNegativeProbe(t *testing.T) {
 		}
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 	})
-	status := blueGreenStatus(s, DecideBlueGreen(s, DecideEvidence(s)))
+	status := blueGreenStatus(s, DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s)))
 	if status.WritableGreenWriter != nil {
 		t.Fatalf("a negative current probe must clear remembered writable evidence: %+v", status.WritableGreenWriter)
 	}
@@ -2027,7 +2083,7 @@ func TestBlueGreenReadersJumpToGreenCoordinates(t *testing.T) {
 		view.GreenInstances["db-0-green"] = observe.RDSInstance{Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0"}
 		s.RDS.BlueGreen = view
 	})
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if !verdict.OwnsReader || !verdict.Reader.Publish {
 		t.Fatalf("the readers must jump: %+v", verdict.Reader)
 	}
@@ -2069,7 +2125,7 @@ func TestBlueGreenSuspectsOnBlueWriteLock(t *testing.T) {
 		// the current writer went read-only but is not in recovery.
 		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 	})
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Phase != "Suspected" || !verdict.OwnsWriter {
 		t.Fatalf("a blue write-lock with a deployment present must suspect: %+v", verdict)
 	}
@@ -2090,7 +2146,7 @@ func TestBlueGreenSuspicionClearsWhenWriteLockLifts(t *testing.T) {
 		// writer writable again, no switch-state source claiming anything.
 		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true}
 	})
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Source != "" || verdict.Phase != "Prepared" {
 		t.Fatalf("a cleared suspicion must close the window: %+v", verdict)
 	}
@@ -2111,11 +2167,11 @@ func TestBlueGreenReturnWaitsForWritableSource(t *testing.T) {
 			}
 		})
 	}
-	waiting := DecideBlueGreen(base(false), DecideEvidence(base(false)))
+	waiting := DecideBlueGreen(base(false), DecideEvidence(base(false)), DecideHealth(base(false)))
 	if waiting.Phase != "Settling" || waiting.Target.Desired.BackendHosts[0] != "db-1-green.abc.example" {
 		t.Fatalf("an unwritable source must keep serving green: %+v", waiting)
 	}
-	done := DecideBlueGreen(base(true), DecideEvidence(base(true)))
+	done := DecideBlueGreen(base(true), DecideEvidence(base(true)), DecideHealth(base(true)))
 	if done.Phase != "Completed" || done.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
 		t.Fatalf("a writable source completes the return: %+v", done)
 	}
@@ -2133,7 +2189,7 @@ func TestBlueGreenReanchorsSourceOnBlueInternalFailover(t *testing.T) {
 		s.Discovery.Endpoints["db-3"] = "db-3.abc.example"
 		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: true}
 	})
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Phase != "Confirmed" || verdict.Source != "db-3.abc.example" {
 		t.Fatalf("a blue-internal failover must reanchor the source: %+v", verdict)
 	}
@@ -2170,11 +2226,11 @@ func TestBlueGreenHoldWaitsForItsOwnAck(t *testing.T) {
 			writerPods(s, ackGen)
 		})
 	}
-	pending := DecideBlueGreen(build(1), DecideEvidence(build(1)))
+	pending := DecideBlueGreen(build(1), DecideEvidence(build(1)), DecideHealth(build(1)))
 	if pending.Phase != "Holding" || pending.Target.Desired.ApplyMode != contract.ApplyModeHold {
 		t.Fatalf("an unacked hold must keep holding even with green open: %+v", pending)
 	}
-	released := DecideBlueGreen(build(2), DecideEvidence(build(2)))
+	released := DecideBlueGreen(build(2), DecideEvidence(build(2)), DecideHealth(build(2)))
 	if released.Phase != "Resuming" || released.Target.Desired.ApplyMode != contract.ApplyModeResume {
 		t.Fatalf("an acked hold with green open must release to a resume: %+v", released)
 	}
@@ -2192,11 +2248,11 @@ func TestBlueGreenResumeNormalizesOnlyAfterAck(t *testing.T) {
 			writerPods(s, ackGen)
 		})
 	}
-	pending := DecideBlueGreen(build(2), DecideEvidence(build(2)))
+	pending := DecideBlueGreen(build(2), DecideEvidence(build(2)), DecideHealth(build(2)))
 	if pending.Phase != "Resuming" || pending.Target.Desired.ApplyMode != contract.ApplyModeResume {
 		t.Fatalf("an unacked resume must stay on the wire: %+v", pending)
 	}
-	normalized := DecideBlueGreen(build(3), DecideEvidence(build(3)))
+	normalized := DecideBlueGreen(build(3), DecideEvidence(build(3)), DecideHealth(build(3)))
 	if normalized.Phase != "Settling" || normalized.Target.Desired.ApplyMode != contract.ApplyModeReload {
 		t.Fatalf("an acked resume must normalize to a reload: %+v", normalized)
 	}
@@ -2217,11 +2273,11 @@ func TestBlueGreenResumeWaitsForEveryPod(t *testing.T) {
 			writerPods(s, a, b)
 		})
 	}
-	partial := DecideBlueGreen(build(3, 2), DecideEvidence(build(3, 2)))
+	partial := DecideBlueGreen(build(3, 2), DecideEvidence(build(3, 2)), DecideHealth(build(3, 2)))
 	if partial.Target.Desired.ApplyMode != contract.ApplyModeResume {
 		t.Fatalf("one Pod short of acking must keep the resume on the wire: %+v", partial.Target.Desired)
 	}
-	all := DecideBlueGreen(build(3, 3), DecideEvidence(build(3, 3)))
+	all := DecideBlueGreen(build(3, 3), DecideEvidence(build(3, 3)), DecideHealth(build(3, 3)))
 	if all.Target.Desired.ApplyMode != contract.ApplyModeReload {
 		t.Fatalf("every Pod acked must normalize: %+v", all.Target.Desired)
 	}
@@ -2244,7 +2300,7 @@ func TestBlueGreenReaderJumpReissuedOnPartialPublish(t *testing.T) {
 		view.GreenInstances["db-0-green"] = observe.RDSInstance{Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0"}
 		s.RDS.BlueGreen = view
 	})
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if !verdict.OwnsReader || !verdict.Reader.Publish {
 		t.Fatalf("a partial-publish reader must be re-issued: %+v", verdict.Reader)
 	}
@@ -2264,7 +2320,7 @@ func TestBlueGreenInconclusiveViewDoesNotReturn(t *testing.T) {
 		// but NOT conclusive.
 		s.RDS.BlueGreen = observe.BlueGreenObservation{Err: "throttled"}
 	})
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Phase == "Completed" {
 		t.Fatalf("an inconclusive describe must not trigger a return: %+v", verdict)
 	}
@@ -2281,7 +2337,7 @@ func TestBlueGreenSource0CompletedAllowsReturnAlone(t *testing.T) {
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
 		s.Discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_COMPLETED"}
 	})
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Phase != "Completed" || verdict.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
 		t.Fatalf("source 0 COMPLETED alone must allow the return: %+v", verdict)
 	}
@@ -2295,7 +2351,7 @@ func TestBlueGreenPreparedSurvivesSkippedPass(t *testing.T) {
 	fresh := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
 	})
-	fv := DecideBlueGreen(fresh, DecideEvidence(fresh))
+	fv := DecideBlueGreen(fresh, DecideEvidence(fresh), DecideHealth(fresh))
 	if fv.Phase != "Prepared" || fv.Tick != tickCounting {
 		t.Fatalf("a fresh deployment must be Prepared at the fast tick: %+v", fv)
 	}
@@ -2310,7 +2366,7 @@ func TestBlueGreenPreparedSurvivesSkippedPass(t *testing.T) {
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
 		s.Resource.Status.BlueGreen.Green = green
 	})
-	sv := DecideBlueGreen(skipped, DecideEvidence(skipped))
+	sv := DecideBlueGreen(skipped, DecideEvidence(skipped), DecideHealth(skipped))
 	if sv.Phase != "Prepared" || sv.Tick != tickCounting {
 		t.Fatalf("the durable record must keep Prepared alive on a Skipped pass: %+v", sv)
 	}
@@ -2330,14 +2386,14 @@ func TestBlueGreenJumpsFromDurableGreenOnSkippedPass(t *testing.T) {
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
 	})
 	// First pass: source 1 (blue write-lock) opens a suspected window.
-	suspected := DecideBlueGreen(s, DecideEvidence(s))
+	suspected := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if !suspected.Suspected {
 		t.Fatalf("blue write-lock must open a suspected window: %+v", suspected)
 	}
 	// Second pass: the window is open and source 2 promotes it to the jump
 	// on the durable green coordinate — no fresh RDS view this pass.
 	s.Resource.Status.BlueGreen.Source = suspected.Source
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if !verdict.OwnsWriter || verdict.Committed != "db-1-green.abc.example" {
 		t.Fatalf("source 2 must promote the open window from the durable green record: %+v", verdict)
 	}
@@ -2378,7 +2434,7 @@ func TestBlueGreenSuspicionYieldsToConfirmedFailover(t *testing.T) {
 			"db-3": {Reachable: true},                 // new writer
 		}
 	})
-	bg := DecideBlueGreen(s, DecideEvidence(s))
+	bg := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if !bg.Suspected {
 		t.Fatalf("source 1 with a deployment must suspect: %+v", bg)
 	}
@@ -2398,7 +2454,7 @@ func TestBlueGreenReaderFallsBackToGreenWriterWhenNoGreenReader(t *testing.T) {
 		view := blueGreenView("SWITCHOVER_IN_PROGRESS") // only db-1-green (the writer)
 		s.RDS.BlueGreen = view
 	})
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if !verdict.OwnsReader || !verdict.Reader.Publish {
 		t.Fatalf("no green reader must still route reads, not blank them: %+v", verdict.Reader)
 	}
@@ -2431,6 +2487,12 @@ func TestReadersFromRDSRequireConfirmationAndSkipDeleting(t *testing.T) {
 			"db-1": {Reachable: true},
 			"db-2": {Reachable: true, ReadOnly: true}, // confirmed reader
 		}}
+		// db-2's recovery streak already spans the recovery time floor, so
+		// this pass's one confirmation (threshold 1) promotes it.
+		recovering := metav1.NewTime(s.Now.Add(-6 * time.Second))
+		s.Resource.Status.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{
+			"db-2": {Phase: v1alpha1.HealthUnknown, RecoveringSince: &recovering},
+		}
 		// no published reader yet: bootstrap.
 	})
 	ev := DecideEvidence(s)
@@ -2469,12 +2531,12 @@ func TestBlueGreenReaderJumpNormalizesOnlyAfterAllPodsAck(t *testing.T) {
 		})
 	}
 	// One of two reader Pods still on the old generation: keep the switch.
-	partial := DecideBlueGreen(build(4, 3), DecideEvidence(build(4, 3)))
+	partial := DecideBlueGreen(build(4, 3), DecideEvidence(build(4, 3)), DecideHealth(build(4, 3)))
 	if partial.Reader.Desired.ApplyMode != contract.ApplyModeSwitch {
 		t.Fatalf("an unacked reader jump must stay on the wire: %+v", partial.Reader.Desired)
 	}
 	// Every reader Pod acked: normalize to a reload on the same green hosts.
-	all := DecideBlueGreen(build(4, 4), DecideEvidence(build(4, 4)))
+	all := DecideBlueGreen(build(4, 4), DecideEvidence(build(4, 4)), DecideHealth(build(4, 4)))
 	if all.Reader.Desired.ApplyMode != contract.ApplyModeReload || all.Reader.Desired.BackendHosts[0] != "db-0-green.abc.example" {
 		t.Fatalf("an acked reader jump must normalize to a reload on green: %+v", all.Reader.Desired)
 	}
@@ -2501,7 +2563,7 @@ func TestBlueGreenReaderWobbleDoesNotReissue(t *testing.T) {
 		// The monitor knows the green reader's IP is 10.0.0.50 (what we published).
 		s.Monitor.Hosts["db-0-green"] = observe.HostCheck{Reachable: true, ReadOnly: true, Address: "10.0.0.50"}
 	})
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Reader.Desired.ApplyMode == contract.ApplyModeSwitch {
 		t.Fatalf("a coordinate wobble must not re-issue a pause-kill reader jump: %+v", verdict.Reader.Desired)
 	}
@@ -2555,7 +2617,7 @@ func TestBlueGreenReaderUnackedOneShotSurvivesCoordinateBlip(t *testing.T) {
 		// Coordinate momentarily unknown: RDS Skipped, no durable green.
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
 	})
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Reader.Desired.ApplyMode != contract.ApplyModeSwitch || verdict.Reader.Desired.DesiredGeneration != 4 {
 		t.Fatalf("an unacked one-shot must survive a coordinate blip, not be re-issued: %+v", verdict.Reader.Desired)
 	}
@@ -2574,7 +2636,7 @@ func TestBlueGreenZeroGreenReaderPartialPublishReissuesFallback(t *testing.T) {
 		}}
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS") // only db-1-green (writer)
 	})
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Reader.Desired.BackendHosts[0] != "db-1-green.abc.example" || verdict.Reader.Desired.ApplyMode != contract.ApplyModeSwitch {
 		t.Fatalf("a zero-green-reader partial publish must re-issue the writer fallback jump: %+v", verdict.Reader.Desired)
 	}
@@ -2597,12 +2659,15 @@ func TestBlueGreenReaderFallbackUpgradesWhenGreenReaderAppears(t *testing.T) {
 		view.GreenInstances["db-0-green"] = observe.RDSInstance{Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0"}
 		s.RDS.BlueGreen = view
 	})
-	verdict := DecideBlueGreen(s, DecideEvidence(s))
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Reader.Desired.BackendHosts[0] != "db-0-green.abc.example" {
 		t.Fatalf("a newly-appeared green reader must upgrade the fallback to the reader list: %+v", verdict.Reader.Desired)
 	}
-	if verdict.Reader.Desired.ApplyMode != contract.ApplyModeSwitch {
-		t.Fatalf("the upgrade is a physical jump to the green reader: %+v", verdict.Reader.Desired)
+	// Already landed on green (the writer fallback): every in-green reshape
+	// is a PLAIN RELOAD (batch F) — only the original blue->green jump is a
+	// pause-kill one-shot.
+	if verdict.Reader.Desired.ApplyMode != contract.ApplyModeReload {
+		t.Fatalf("an in-green upgrade must be a plain reload: %+v", verdict.Reader.Desired)
 	}
 }
 
@@ -2871,5 +2936,209 @@ func TestReaderMembershipEventsPerDirection(t *testing.T) {
 	})
 	if len(events) != 2 || events[0].Summary != "readers added" || events[1].Summary != "readers removed" {
 		t.Fatalf("membership events = %#v", events)
+	}
+}
+
+// Demotion is count AND duration (batch F): three failures inside a 100ms
+// fast window must NOT demote — Aurora shows brief probe dips during
+// switches — while the same streak past the 5s floor does. Recovery has no
+// time floor: two successes return the instance immediately.
+func TestHealthDemotionNeedsCountAndDurationTogether(t *testing.T) {
+	s := snapshotWith(nil)
+	s.Resource = &v1alpha1.PgBouncerAurora{}
+	s.MonitorInterval = 10 * time.Second
+	s.Monitor.Hosts = map[string]observe.HostCheck{"db-2": {Reachable: false, Err: "dip"}}
+
+	// Three failures 100ms apart (a fast window): count satisfied, duration
+	// not — the phase must stay Unknown.
+	for pass := 0; pass < 3; pass++ {
+		verdict := DecideHealth(s)
+		s.Resource.Status.Topology.Health = verdict.Status
+		s.Now = s.Now.Add(100 * time.Millisecond)
+	}
+	if got := s.Resource.Status.Topology.Health["db-2"]; got.Phase != v1alpha1.HealthUnknown || got.FailureStreak != 3 {
+		t.Fatalf("300ms of failures must not demote: %+v", got)
+	}
+
+	// One more failure past the 5s floor: now count AND duration hold.
+	s.Now = s.Now.Add(5 * time.Second)
+	verdict := DecideHealth(s)
+	if got := verdict.Status["db-2"]; got.Phase != v1alpha1.HealthUnhealthy {
+		t.Fatalf("count+duration satisfied must demote: %+v", got)
+	}
+	s.Resource.Status.Topology.Health = verdict.Status
+
+	// Recovery is symmetric — count AND floor: two successes 100ms apart
+	// must NOT promote (a deleting instance can briefly answer probes),
+	// but the same streak past the 5s floor returns it.
+	s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	for pass := 0; pass < 2; pass++ {
+		s.Now = s.Now.Add(100 * time.Millisecond)
+		verdict = DecideHealth(s)
+		s.Resource.Status.Topology.Health = verdict.Status
+	}
+	if got := s.Resource.Status.Topology.Health["db-2"]; got.Phase != v1alpha1.HealthUnhealthy || got.FailingSince != nil {
+		t.Fatalf("200ms of successes must not promote yet (and must clear failingSince): %+v", got)
+	}
+	s.Now = s.Now.Add(5 * time.Second)
+	verdict = DecideHealth(s)
+	if got := verdict.Status["db-2"]; got.Phase != v1alpha1.HealthHealthy {
+		t.Fatalf("count+floor satisfied must promote: %+v", got)
+	}
+}
+
+// blueGreenViewWithReaders is blueGreenView plus two green readers, for the
+// batch-F health-tracking scenarios.
+func blueGreenViewWithReaders(status string) observe.BlueGreenObservation {
+	view := blueGreenView(status)
+	view.PairsByBlue["db-0"] = "db-0-green"
+	view.PairsByBlue["db-2"] = "db-2-green"
+	view.GreenInstances["db-0-green"] = observe.RDSInstance{Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0", Status: "available"}
+	view.GreenInstances["db-2-green"] = observe.RDSInstance{Endpoint: "db-2-green.abc.example", Port: 5432, DBI: "db-GRN2", Status: "available"}
+	return view
+}
+
+// F-1: the jump list is health-gated — a green reader the monitor has
+// CONFIRMED Unhealthy never enters; Unknown (not judged yet) still does.
+func TestBlueGreenJumpExcludesConfirmedUnhealthyGreenReader(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.RDS.BlueGreen = blueGreenViewWithReaders("SWITCHOVER_IN_PROGRESS")
+		s.Discovery.Switchover.Status = "SWITCHOVER_IN_PROGRESS"
+		// db-0-green is confirmed Unhealthy; db-2-green has no judgment yet.
+		observedAt := metav1.NewTime(s.Now)
+		s.Resource.Status.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{
+			"db-0-green": {Phase: v1alpha1.HealthUnhealthy, FailureStreak: 3, LastObservedAt: &observedAt},
+		}
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if !verdict.OwnsReader || !verdict.Reader.Publish {
+		t.Fatalf("the jump must own and publish the readers: %+v", verdict.Reader)
+	}
+	hosts := verdict.Reader.Desired.BackendHosts
+	if len(hosts) != 1 || hosts[0] != "db-2-green.abc.example" {
+		t.Fatalf("a confirmed-Unhealthy green reader must be excluded (Unknown included): %v", hosts)
+	}
+}
+
+// F-2: through the window, green reader health keeps steering the list —
+// an Unhealthy member leaves as a PLAIN RELOAD, its recovery re-admits it,
+// and with no healthy green reader the list falls back to the green writer.
+func TestBlueGreenWindowTracksGreenReaderHealth(t *testing.T) {
+	serving := func(mutate func(s *observe.Snapshot)) observe.Snapshot {
+		return writerSnapshot(func(s *observe.Snapshot) {
+			view := blueGreenViewWithReaders("SWITCHOVER_IN_PROGRESS")
+			s.RDS.BlueGreen = view
+			openWindow(s, "db-1-green.abc.example")
+			// The reader jump has landed and normalized: both green readers
+			// are the published (acked) reload payload.
+			s.Published.Reader.Desired.BackendHosts = []string{"db-0-green.abc.example", "db-2-green.abc.example"}
+			s.Published.Reader.Desired.ApplyMode = contract.ApplyModeReload
+			if mutate != nil {
+				mutate(s)
+			}
+		})
+	}
+
+	// One member confirmed Unhealthy: republished without it, plain reload.
+	s := serving(func(s *observe.Snapshot) {
+		observedAt := metav1.NewTime(s.Now)
+		s.Resource.Status.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{
+			"db-0-green": {Phase: v1alpha1.HealthUnhealthy, FailureStreak: 3, LastObservedAt: &observedAt},
+		}
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if !verdict.OwnsReader || !verdict.Reader.Publish {
+		t.Fatalf("window must keep owning the readers: %+v", verdict.Reader)
+	}
+	desired := verdict.Reader.Desired
+	if len(desired.BackendHosts) != 1 || desired.BackendHosts[0] != "db-2-green.abc.example" {
+		t.Fatalf("an Unhealthy green reader must leave the list: %v", desired.BackendHosts)
+	}
+	if desired.ApplyMode != contract.ApplyModeReload || desired.DrainMillis != 0 {
+		t.Fatalf("health reshapes must be a plain reload, never another pause-kill: %+v", desired)
+	}
+
+	// Both members confirmed Unhealthy: fall back to the green writer.
+	s = serving(func(s *observe.Snapshot) {
+		observedAt := metav1.NewTime(s.Now)
+		s.Resource.Status.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{
+			"db-0-green": {Phase: v1alpha1.HealthUnhealthy, FailureStreak: 3, LastObservedAt: &observedAt},
+			"db-2-green": {Phase: v1alpha1.HealthUnhealthy, FailureStreak: 3, LastObservedAt: &observedAt},
+		}
+	})
+	verdict = DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if hosts := verdict.Reader.Desired.BackendHosts; len(hosts) != 1 || hosts[0] != "db-1-green.abc.example" {
+		t.Fatalf("no healthy green reader must fall back to the green writer: %v", hosts)
+	}
+
+	// Recovery: with the fallback published, a recovered member re-admits.
+	s = serving(func(s *observe.Snapshot) {
+		s.Published.Reader.Desired.BackendHosts = []string{"db-1-green.abc.example"}
+		observedAt := metav1.NewTime(s.Now)
+		since := metav1.NewTime(s.Now.Add(-time.Minute))
+		s.Resource.Status.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{
+			"db-0-green": {Phase: v1alpha1.HealthHealthy, RecoveryStreak: 2, RecoveringSince: &since, LastObservedAt: &observedAt},
+			"db-2-green": {Phase: v1alpha1.HealthUnhealthy, FailureStreak: 3, LastObservedAt: &observedAt},
+		}
+	})
+	verdict = DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if hosts := verdict.Reader.Desired.BackendHosts; len(hosts) != 1 || hosts[0] != "db-0-green.abc.example" {
+		t.Fatalf("a recovered green reader must be re-admitted off the fallback: %v", hosts)
+	}
+	if verdict.Reader.Desired.ApplyMode != contract.ApplyModeReload {
+		t.Fatalf("re-admission must be a plain reload: %+v", verdict.Reader.Desired)
+	}
+}
+
+// F-4: the window owns the readers for its WHOLE life. Before any jump
+// target resolves (a suspected window here), the published payload is
+// frozen — the ordinary reader machine's add/remove never publishes.
+func TestBlueGreenSuspectedWindowFreezesReaderPayload(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		// Source 1 only: blue writer write-locked, deployment present.
+		s.RDS.BlueGreen = blueGreenViewWithReaders("AVAILABLE")
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+		// The ordinary machine would ADD db-3 this pass (confirmed reader).
+		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
+		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	})
+	d := Decide(s)
+	if d.Status.BlueGreen.Phase != BlueGreenSuspected {
+		t.Fatalf("fixture must open a suspected window: %+v", d.Status.BlueGreen)
+	}
+	if !reflect.DeepEqual(d.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts) {
+		t.Fatalf("a suspected window must freeze the reader payload: %v", d.Reader.Desired.BackendHosts)
+	}
+}
+
+// F-3: the return to the canonical coordinate needs the durable health
+// state machine, not one writable probe — a single good check on a source
+// that has not re-earned Healthy keeps settling.
+func TestBlueGreenReturnGatedByDurableHealth(t *testing.T) {
+	base := func(healthy bool) observe.Snapshot {
+		return writerSnapshot(func(s *observe.Snapshot) {
+			openWindow(s, "db-1-green.abc.example")
+			s.RDS.BlueGreen = blueGreenView("SWITCHOVER_COMPLETED")
+			// The source answers writable THIS pass either way.
+			s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true}
+			if !healthy {
+				// No durable Healthy yet: the probe dips right after a
+				// switchover mean one good answer is not enough.
+				delete(s.Resource.Status.Topology.Health, "db-1")
+				observedAt := metav1.NewTime(s.Now)
+				s.Resource.Status.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{
+					"db-1": {Phase: v1alpha1.HealthUnknown, RecoveryStreak: 1, LastObservedAt: &observedAt},
+				}
+			}
+		})
+	}
+	notReady := DecideBlueGreen(base(false), DecideEvidence(base(false)), DecideHealth(base(false)))
+	if notReady.Phase != BlueGreenSettling {
+		t.Fatalf("a source without durable Healthy must keep settling: %+v", notReady.Phase)
+	}
+	ready := base(true)
+	readyVerdict := DecideBlueGreen(ready, DecideEvidence(ready), DecideHealth(ready))
+	if readyVerdict.Phase != BlueGreenCompleted {
+		t.Fatalf("durable Healthy + writable must complete the return: %+v", readyVerdict.Phase)
 	}
 }
