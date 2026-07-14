@@ -100,24 +100,27 @@ func (a Applier) Apply(ctx context.Context, d contract.Desired) contract.Ack {
 		return ack
 	}
 
-	// Refresh the userlist from the mounted Secrets (a RELOAD re-reads
-	// auth_file, so rotations take effect) and get the manager accounts for the
-	// ini's admin_users. Like WriteConfig, these are local file operations. A
-	// nil Secrets (tests) skips the refresh and renders with empty accounts.
-	var accounts ManagerAccounts
-	if a.Secrets != nil {
-		path := a.UserlistPath
-		if p := d.Settings["auth_file"]; p != "" {
-			path = p
-		}
-		refreshed, err := WriteUserlist(ctx, a.Secrets, path)
-		if err != nil {
-			return fail("userlist", err)
-		}
-		accounts = refreshed
-	}
-	ini := RenderINI(d, accounts)
 	state := contract.AckStateReady
+	var ini string
+	if d.ApplyMode != contract.ApplyModeResume {
+		// Refresh the userlist from the mounted Secrets (a RELOAD re-reads
+		// auth_file, so rotations take effect) and get the manager accounts
+		// for the ini's admin_users. Resume is deliberately release-only: it
+		// must not depend on a Secret read or rewrite local config files.
+		var accounts ManagerAccounts
+		if a.Secrets != nil {
+			path := a.UserlistPath
+			if p := d.Settings["auth_file"]; p != "" {
+				path = p
+			}
+			refreshed, err := WriteUserlist(ctx, a.Secrets, path)
+			if err != nil {
+				return fail("userlist", err)
+			}
+			accounts = refreshed
+		}
+		ini = RenderINI(d, accounts)
+	}
 
 	switch d.ApplyMode {
 	case contract.ApplyModeReload:

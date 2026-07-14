@@ -254,6 +254,20 @@ func (f *fakePgBouncer) applier() (Applier, *[]string, *[]time.Duration) {
 
 func joined(calls []string) string { return strings.Join(calls, ">") }
 
+type failingSecretReader struct {
+	reads int
+}
+
+func (f *failingSecretReader) ReadUserlist(context.Context) (string, error) {
+	f.reads++
+	return "", fmt.Errorf("secret read must not run for resume")
+}
+
+func (f *failingSecretReader) ReadManagerAccounts(context.Context) (ManagerAccounts, error) {
+	f.reads++
+	return ManagerAccounts{}, fmt.Errorf("secret read must not run for resume")
+}
+
 func hasCall(calls []string, want string) bool {
 	for _, call := range calls {
 		if call == want {
@@ -355,6 +369,8 @@ func TestApplyHoldStopsBeforeResume(t *testing.T) {
 func TestApplyResumeOnlyReleases(t *testing.T) {
 	fake := &fakePgBouncer{}
 	applier, calls, _ := fake.applier()
+	secrets := &failingSecretReader{}
+	applier.Secrets = secrets
 	ack := applier.Apply(context.Background(), contract.Desired{
 		DesiredGeneration: 6,
 		Role:              contract.RoleWriter,
@@ -364,6 +380,9 @@ func TestApplyResumeOnlyReleases(t *testing.T) {
 	})
 	if got := joined(*calls); got != "RESUME" {
 		t.Fatalf("resume path = %s, want RESUME only (config untouched)", got)
+	}
+	if secrets.reads != 0 || fake.written != "" {
+		t.Fatalf("resume must skip Secret and config I/O: reads=%d written=%q", secrets.reads, fake.written)
 	}
 	if ack.State != contract.AckStateReady || ack.AppliedGeneration != 6 {
 		t.Fatalf("ack = %#v", ack)
