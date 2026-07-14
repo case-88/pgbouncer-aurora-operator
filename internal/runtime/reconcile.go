@@ -44,7 +44,7 @@ type Reconciler struct {
 	// Scheduler, when set, is registered by SetupWithManager: its tick
 	// source feeds the controller and its Runnable runs under the leader.
 	Scheduler *Scheduler
-	// Claims, when set, is the per-CR runtime ownership permit (plan 7-10):
+	// Claims, when set, is the per-CR runtime ownership permit:
 	// the pump starts no observe/RDS/apply work for a CR whose claim Lease
 	// another operator Deployment holds.
 	Claims *OperatorClaims
@@ -100,7 +100,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// Permit recheck: the decision took time — apply starts only while the
 	// local renew is still inside the TTL, so two operators never write the
 	// same CR's children concurrently.
-	if r.Claims != nil && !r.Claims.StillHeld(req.NamespacedName) {
+	if r.Claims != nil && !r.Claims.StillHeld(req.NamespacedName, cr.UID) {
 		return ctrl.Result{}, nil
 	}
 	if err := apply.Apply(ctx, r.applyClient(), cr, decision); err != nil {

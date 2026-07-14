@@ -58,19 +58,30 @@ func PublishDesired(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncer
 	// one. It is recovered from a parse-independent annotation, and the max
 	// of the annotation and any parsable payload generation is the floor.
 	previousGeneration := generationFromAnnotation(current)
+	ownerChanged := false
 	if exists {
+		ownerChanged, err = reconcileControllerReference(cr, c.Scheme(), current)
+		if err != nil {
+			return PublishReport{}, fmt.Errorf("own desired configmap %s: %w", name, err)
+		}
 		if previous, perr := contract.ParseDesired([]byte(current.Data[contract.DesiredKey])); perr == nil {
 			if previous.DesiredGeneration > previousGeneration {
 				previousGeneration = previous.DesiredGeneration
 			}
 			if samePayload(previous, desired) {
-				// Backfill the generation annotation on an unchanged pass if it
-				// is missing or stale (an old ConfigMap predating the
-				// annotation): otherwise a later corrupt/parse failure would
-				// recover from annotation 0 and send the generation backward.
-				if generationFromAnnotation(current) != previousGeneration {
-					if err := backfillGenerationAnnotation(ctx, c, current, previousGeneration); err != nil {
-						return PublishReport{}, err
+				// Backfill the generation annotation and repair a controller
+				// reference in one metadata-only update. Neither action changes
+				// the payload or its generation.
+				annotationChanged := generationFromAnnotation(current) != previousGeneration
+				if annotationChanged {
+					if current.Annotations == nil {
+						current.Annotations = map[string]string{}
+					}
+					current.Annotations[GenerationAnnotation] = strconv.FormatInt(previousGeneration, 10)
+				}
+				if ownerChanged || annotationChanged {
+					if err := c.Update(ctx, current); err != nil {
+						return PublishReport{}, fmt.Errorf("repair desired configmap %s metadata: %w", name, err)
 					}
 				}
 				return PublishReport{Generation: previousGeneration, Published: false}, nil
@@ -147,17 +158,4 @@ func generationFromAnnotation(cm *corev1.ConfigMap) int64 {
 		return 0
 	}
 	return generation
-}
-
-// backfillGenerationAnnotation writes the generation annotation onto an
-// existing ConfigMap without touching its payload.
-func backfillGenerationAnnotation(ctx context.Context, c client.Client, cm *corev1.ConfigMap, generation int64) error {
-	if cm.Annotations == nil {
-		cm.Annotations = map[string]string{}
-	}
-	cm.Annotations[GenerationAnnotation] = strconv.FormatInt(generation, 10)
-	if err := c.Update(ctx, cm); err != nil {
-		return fmt.Errorf("backfill generation annotation on %s: %w", cm.Name, err)
-	}
-	return nil
 }

@@ -489,7 +489,7 @@ func RDSCallEvents(prior v1alpha1.RDSCacheStatus, obs RDSObservation, next v1alp
 }
 
 // CacheChanges lists what a folded RDS refresh newly established compared to
-// the prior durable cache — the "new facts" a refresh log reports (plan 7-12).
+// the prior durable cache — the "new facts" a refresh log reports.
 // Each entry is one plain factual sentence fragment; an empty result means
 // the refresh confirmed what the cache already said. Shared by the central
 // worker and control so both describe a refresh identically.

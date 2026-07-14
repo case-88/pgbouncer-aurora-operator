@@ -24264,7 +24264,7 @@ spec:
                   OperatorClaim is the human-visible record of the last runtime
                   ownership acquire/takeover. The claim Lease is the source of truth;
                   this field is never a decision input, and heartbeat renewals do not
-                  touch it (plan 7-10).
+                  touch it.
                 properties:
                   claimedAt:
                     description: ClaimedAt is when this operator acquired or took
@@ -24369,7 +24369,11 @@ spec:
                     type: array
                 type: object
               topology:
-                description: TopologyStatus is the arbitrated topology view.
+                description: |-
+                  TopologyStatus combines the arbitrated writer view with durable monitor
+                  membership. Readers are SQL-discovered reader names retained until an
+                  explicit removal gate wins; they are not the published PgBouncer reader
+                  backend list, which lives in status.desired.reader.hosts.
                 properties:
                   confidence:
                     type: string

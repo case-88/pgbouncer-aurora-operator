@@ -85,10 +85,10 @@ func EnsureWorkloads(ctx context.Context, c client.Client, cr *v1alpha1.PgBounce
 	}
 
 	for _, role := range bundle.roles {
-		if err := ensureDeployment(ctx, c, role.deployment); err != nil {
+		if err := ensureDeployment(ctx, c, cr, role.deployment); err != nil {
 			return err
 		}
-		if err := ensureService(ctx, c, role.service); err != nil {
+		if err := ensureService(ctx, c, cr, role.service); err != nil {
 			return err
 		}
 		if err := ensurePDB(ctx, c, cr, role.role, role.pdb); err != nil {
@@ -921,7 +921,7 @@ func pdbName(cr *v1alpha1.PgBouncerAurora, role string) string {
 	return RoleName(cr, role) + pdbNameSuffix
 }
 
-func ensureDeployment(ctx context.Context, c client.Client, desired *appsv1.Deployment) error {
+func ensureDeployment(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, desired *appsv1.Deployment) error {
 	current := &appsv1.Deployment{}
 	err := c.Get(ctx, types.NamespacedName{Namespace: desired.Namespace, Name: desired.Name}, current)
 	if apierrors.IsNotFound(err) {
@@ -933,7 +933,11 @@ func ensureDeployment(ctx context.Context, c client.Client, desired *appsv1.Depl
 	if err != nil {
 		return fmt.Errorf("read deployment %s: %w", desired.Name, err)
 	}
-	if equality.Semantic.DeepDerivative(desired.Spec, current.Spec) && metadataEqual(current.ObjectMeta, desired.ObjectMeta) {
+	ownerChanged, err := reconcileControllerReference(cr, c.Scheme(), current)
+	if err != nil {
+		return fmt.Errorf("own deployment %s: %w", desired.Name, err)
+	}
+	if equality.Semantic.DeepDerivative(desired.Spec, current.Spec) && metadataEqual(current.ObjectMeta, desired.ObjectMeta) && !ownerChanged {
 		return nil
 	}
 	current.Spec = desired.Spec
@@ -946,7 +950,7 @@ func ensureDeployment(ctx context.Context, c client.Client, desired *appsv1.Depl
 	return nil
 }
 
-func ensureService(ctx context.Context, c client.Client, desired *corev1.Service) error {
+func ensureService(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, desired *corev1.Service) error {
 	current := &corev1.Service{}
 	err := c.Get(ctx, types.NamespacedName{Namespace: desired.Namespace, Name: desired.Name}, current)
 	if apierrors.IsNotFound(err) {
@@ -961,7 +965,11 @@ func ensureService(ctx context.Context, c client.Client, desired *corev1.Service
 	if err := preserveServiceAllocatedFields(&desired.Spec, &current.Spec); err != nil {
 		return fmt.Errorf("preserve immutable service fields for %s: %w", desired.Name, err)
 	}
-	if equality.Semantic.DeepDerivative(desired.Spec, current.Spec) && metadataEqual(current.ObjectMeta, desired.ObjectMeta) {
+	ownerChanged, err := reconcileControllerReference(cr, c.Scheme(), current)
+	if err != nil {
+		return fmt.Errorf("own service %s: %w", desired.Name, err)
+	}
+	if equality.Semantic.DeepDerivative(desired.Spec, current.Spec) && metadataEqual(current.ObjectMeta, desired.ObjectMeta) && !ownerChanged {
 		return nil
 	}
 	current.Spec = desired.Spec
@@ -999,7 +1007,11 @@ func ensurePDB(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAuror
 	if err != nil {
 		return fmt.Errorf("read pod disruption budget %s: %w", desired.Name, err)
 	}
-	if equality.Semantic.DeepDerivative(desired.Spec, current.Spec) && metadataEqual(current.ObjectMeta, desired.ObjectMeta) {
+	ownerChanged, err := reconcileControllerReference(cr, c.Scheme(), current)
+	if err != nil {
+		return fmt.Errorf("own pod disruption budget %s: %w", name, err)
+	}
+	if equality.Semantic.DeepDerivative(desired.Spec, current.Spec) && metadataEqual(current.ObjectMeta, desired.ObjectMeta) && !ownerChanged {
 		return nil
 	}
 	current.Spec = desired.Spec
@@ -1014,7 +1026,20 @@ func ensurePDB(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAuror
 
 func metadataEqual(current, desired metav1.ObjectMeta) bool {
 	return equality.Semantic.DeepEqual(current.Labels, desired.Labels) &&
-		equality.Semantic.DeepEqual(current.Annotations, desired.Annotations)
+		equality.Semantic.DeepEqual(current.Annotations, desired.Annotations) &&
+		equality.Semantic.DeepEqual(metav1.GetControllerOf(&current), metav1.GetControllerOf(&desired))
+}
+
+// reconcileControllerReference validates the existing controller owner before
+// an update and normalizes a missing or stale reference for this CR. The
+// controller-runtime helper refuses a child controlled by another object, so
+// deterministic child names cannot silently adopt foreign resources.
+func reconcileControllerReference(cr *v1alpha1.PgBouncerAurora, scheme *runtime.Scheme, object client.Object) (bool, error) {
+	before := append([]metav1.OwnerReference(nil), object.GetOwnerReferences()...)
+	if err := controllerutil.SetControllerReference(cr, object, scheme); err != nil {
+		return false, err
+	}
+	return !equality.Semantic.DeepEqual(before, object.GetOwnerReferences()), nil
 }
 
 // preserveServiceAllocatedFields carries over API-assigned fields. Fields that

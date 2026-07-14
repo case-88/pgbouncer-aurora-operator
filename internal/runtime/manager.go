@@ -121,7 +121,7 @@ func allowedNames(names []string) map[string]bool {
 	return allowed
 }
 
-// ---- Runtime ownership claim (plan 7-10) ----
+// ---- Runtime ownership claim ----
 //
 // Kubernetes resource ownership (ownerReferences) says which CR owns a child;
 // the runtime ownership claim says which operator DEPLOYMENT runs a CR's
@@ -154,10 +154,16 @@ type OperatorClaims struct {
 	Renew      time.Duration
 
 	mu sync.Mutex
-	// held records the local clock of the last successful acquire/renew per
-	// CR; lastAttempt paces the API traffic for held and foreign CRs alike.
-	held        map[types.NamespacedName]time.Time
-	lastAttempt map[types.NamespacedName]time.Time
+	// Every local claim fact carries the CR UID. A same-name CR recreation
+	// must never inherit a held or foreign result from the deleted object.
+	held        map[types.NamespacedName]claimRecord
+	denied      map[types.NamespacedName]claimRecord
+	lastAttempt map[types.NamespacedName]claimRecord
+}
+
+type claimRecord struct {
+	uid types.UID
+	at  time.Time
 }
 
 func (c *OperatorClaims) ttl() time.Duration {
@@ -207,30 +213,38 @@ func (c *OperatorClaims) Permit(ctx context.Context, cr *v1alpha1.PgBouncerAuror
 	key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
 	now := c.Now()
 	c.mu.Lock()
-	renewedAt, isHeld := c.held[key]
+	held, isHeld := c.held[key]
+	denied, isDenied := c.denied[key]
 	c.mu.Unlock()
-	if isHeld && now.Sub(renewedAt) < c.renewInterval() {
+	if isHeld && held.uid == cr.UID && now.Sub(held.at) < c.renewInterval() {
 		return true, nil
+	}
+	// A valid foreign holder cannot change before its lease expires. Remember
+	// that negative result for one renew interval so watch-driven reconciles do
+	// not turn into an uncached Lease GET storm. Errors are deliberately not
+	// cached: an unreadable Lease remains a fail-closed error to the caller.
+	if isDenied && denied.uid == cr.UID && now.Sub(denied.at) < c.renewInterval() {
+		return false, nil
 	}
 	return c.claim(ctx, cr, now)
 }
 
 // StillHeld is the pre-apply recheck: the last successful renew is younger
 // than the TTL, so no other operator can have taken the Lease yet.
-func (c *OperatorClaims) StillHeld(key types.NamespacedName) bool {
+func (c *OperatorClaims) StillHeld(key types.NamespacedName, uid types.UID) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	renewedAt, isHeld := c.held[key]
-	return isHeld && c.Now().Sub(renewedAt) < c.ttl()
+	held, isHeld := c.held[key]
+	return isHeld && held.uid == uid && c.Now().Sub(held.at) < c.ttl()
 }
 
 // SyncDue reports whether the scheduler should spend an API round on this
 // CR's claim this tick — at most once per renew interval, held or not.
-func (c *OperatorClaims) SyncDue(key types.NamespacedName, now time.Time) bool {
+func (c *OperatorClaims) SyncDue(key types.NamespacedName, uid types.UID, now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	last, ok := c.lastAttempt[key]
-	return !ok || now.Sub(last) >= c.renewInterval()
+	return !ok || last.uid != uid || now.Sub(last.at) >= c.renewInterval()
 }
 
 // claim is the one Lease round: read, then create/renew/take over per the
@@ -240,9 +254,9 @@ func (c *OperatorClaims) claim(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 	key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
 	c.mu.Lock()
 	if c.lastAttempt == nil {
-		c.lastAttempt = map[types.NamespacedName]time.Time{}
+		c.lastAttempt = map[types.NamespacedName]claimRecord{}
 	}
-	c.lastAttempt[key] = now
+	c.lastAttempt[key] = claimRecord{uid: cr.UID, at: now}
 	c.mu.Unlock()
 
 	held, err := c.claimOnce(ctx, cr, now)
@@ -250,13 +264,21 @@ func (c *OperatorClaims) claim(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 		held, err = c.claimOnce(ctx, cr, now)
 	}
 	c.mu.Lock()
-	if err != nil || !held {
+	if err != nil {
 		delete(c.held, key)
+		delete(c.denied, key)
+	} else if !held {
+		delete(c.held, key)
+		if c.denied == nil {
+			c.denied = map[types.NamespacedName]claimRecord{}
+		}
+		c.denied[key] = claimRecord{uid: cr.UID, at: now}
 	} else {
 		if c.held == nil {
-			c.held = map[types.NamespacedName]time.Time{}
+			c.held = map[types.NamespacedName]claimRecord{}
 		}
-		c.held[key] = now
+		c.held[key] = claimRecord{uid: cr.UID, at: now}
+		delete(c.denied, key)
 	}
 	c.mu.Unlock()
 	return held, err

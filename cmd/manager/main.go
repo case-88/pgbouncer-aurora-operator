@@ -68,7 +68,7 @@ func main() {
 		"restrict the operator to one namespace (empty = all namespaces)")
 	flag.StringVar(&watchNames, "watch-names", "",
 		"comma-separated CR names to manage (empty = every PgBouncerAurora)")
-	// Runtime ownership (plan 7-10): identity auto-derives from the Pod ->
+	// Runtime ownership: identity auto-derives from the Pod ->
 	// ReplicaSet -> Deployment owner chain; both overrides are required
 	// together only when that chain is unreadable (e.g. running off-cluster).
 	flag.StringVar(&operatorID, "operator-id", "",
@@ -108,7 +108,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Runtime ownership identity (plan 7-10): the operator is its Deployment,
+	// Runtime ownership identity: the operator is its Deployment,
 	// not its Pod — rolling-update Pods share one identity so claims survive
 	// updates without handoff. Different Deployments get different
 	// leader-election Leases (each boots normally); the per-CR claim Lease

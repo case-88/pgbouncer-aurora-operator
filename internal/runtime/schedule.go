@@ -41,7 +41,7 @@ type Scheduler struct {
 	RDSWorker   *RDSWorker
 	ManagerSelf observe.ManagerSelfReader
 	// Claims, when set, is the same runtime ownership permit the pump uses
-	// (plan 7-10): the tick renews/acquires claims on its own cadence and
+	// the tick renews/acquires claims on its own cadence and
 	// runs discovery/monitor enqueue and periodic-RDS work offers only for CRs
 	// this operator holds.
 	Claims *OperatorClaims
@@ -136,7 +136,7 @@ func (s *Scheduler) tick(ctx context.Context) {
 		log.FromContext(ctx).Error(err, "schedule: list CRs")
 		return
 	}
-	// Runtime ownership gate (plan 7-10): renew/acquire claims on their own
+	// Runtime ownership gate: renew/acquire claims on their own
 	// cadence, then run every scheduled worker only for the CRs this
 	// operator holds. A foreign or unclaimable CR gets no enqueue, no RDS
 	// spend, and no status write from this Deployment.
@@ -160,7 +160,7 @@ func (s *Scheduler) claimedOnly(ctx context.Context, crs []v1alpha1.PgBouncerAur
 	for i := range crs {
 		cr := &crs[i]
 		key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
-		if s.Claims.SyncDue(key, now) {
+		if s.Claims.SyncDue(key, cr.UID, now) {
 			if ok, err := s.Claims.Permit(ctx, cr); err != nil {
 				// Fail-closed: an unreadable Lease stops this CR's workers.
 				log.FromContext(ctx).Error(err, "schedule: claim sync", "cr", cr.Name)
@@ -168,7 +168,7 @@ func (s *Scheduler) claimedOnly(ctx context.Context, crs []v1alpha1.PgBouncerAur
 			} else if !ok {
 				continue
 			}
-		} else if !s.Claims.StillHeld(key) {
+		} else if !s.Claims.StillHeld(key, cr.UID) {
 			continue
 		}
 		held = append(held, *cr)

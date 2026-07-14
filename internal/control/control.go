@@ -212,7 +212,7 @@ func Decide(s observe.Snapshot) Decision {
 	// Every durable state change this pass produced becomes one log-on-change
 	// event; the projection is compared against what the pass read, so a
 	// change logs exactly once — after apply commits it, the next pass sees
-	// no delta (plan 7-12, §3.8).
+	// no delta.
 	d.Events = append(d.Events, statusChangeEvents(s, d.Status)...)
 	d.Events = append(d.Events, passDebugEvents(s, d)...)
 	d.Monitor = MonitorRequest{
@@ -288,7 +288,7 @@ func mergedDatabase(cr *v1alpha1.PgBouncerAurora, role string) map[string]string
 // scenario verdicts. Copy-only downstream: apply stamps the generations.
 // statusChangeEvents compares the durable status this pass read with the
 // status it projects and reports every state change as one log-on-change
-// event (plan 7-12, §3.8): topology established/changed, per-instance health
+// event: topology established/changed, per-instance health
 // verdict flips (with the streak/threshold that produced them), and the
 // failover, blue/green, and reader-fallback phase movements. It reads
 // projections only — every judgment already happened in the verdicts.
@@ -387,7 +387,7 @@ func statusChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus)
 	return events
 }
 
-// passDebugEvents is the dense issue-tracing trail (plan 7-12): one verbose
+// passDebugEvents is the dense issue-tracing trail: one verbose
 // line per pass summarizing what each read lane produced and what the pass
 // decided. Debug level, so the change-only INFO discipline stays intact.
 func passDebugEvents(s observe.Snapshot, d Decision) []logging.Event {

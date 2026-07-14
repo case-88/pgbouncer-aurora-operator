@@ -132,10 +132,12 @@ Kubernetes ownerReference는 CR과 자식 리소스의 관계이고, 그 위에 
   `status.operatorClaim`은 마지막 acquire/takeover 기록일 뿐 판단 입력이
   아니고, heartbeat renew는 status를 건드리지 않습니다.
 - **handoff**: watch 범위가 겹치면 먼저 유효 claim을 가진 Deployment가 계속
-  관리합니다. 즉시 인계는 기존 Deployment를 중지하거나 해당 CR을 watch 범위에서
-  뺀 뒤 `kubectl -n <cr-namespace> delete lease <cr>-claim`을 실행합니다. 비정상
-  종료 시 최대 인계 지연은 TTL + scheduler tick입니다. `--watch-names`가 의도한
-  관리 범위의 1차 경계이고 Lease는 중복 write를 막는 최종 안전장치입니다.
+  관리합니다. 수동 인계는 기존 Deployment를 중지하거나 해당 CR을 watch 범위에서
+  뺀 뒤 `kubectl -n <cr-namespace> delete lease <cr>-claim`을 실행합니다. 다른
+  operator는 다음 `--claim-renew` tick(기본 10초)에서 삭제를 다시 확인해 claim을
+  가져옵니다. 비정상 종료 시 최대 인계 지연은 TTL + scheduler tick입니다.
+  `--watch-names`가 의도한 관리 범위의 1차 경계이고 Lease는 중복 write를 막는
+  최종 안전장치입니다.
 
 ## 개발
 
@@ -154,4 +156,5 @@ go run sigs.k8s.io/controller-tools/cmd/controller-gen@v0.19.0 \
   crd:crdVersions=v1 paths=./api/v1alpha1 output:stdout > deploy/crd.yaml
 ```
 
-이 프로젝트의 상세 설계와 코드 경계는 planning 문서를 기준으로 유지합니다.
+상세 동작과 코드 경계는 이 README, [CONTRACT.md](CONTRACT.md), 공개 API 주석,
+그리고 회귀 테스트에 함께 기록합니다.

@@ -342,7 +342,7 @@ type PgBouncerAuroraStatus struct {
 	// OperatorClaim is the human-visible record of the last runtime
 	// ownership acquire/takeover. The claim Lease is the source of truth;
 	// this field is never a decision input, and heartbeat renewals do not
-	// touch it (plan 7-10).
+	// touch it.
 	OperatorClaim OperatorClaimStatus `json:"operatorClaim,omitempty"`
 
 	Conditions []metav1.Condition `json:"conditions,omitempty"`

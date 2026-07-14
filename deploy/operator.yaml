@@ -46,7 +46,7 @@ spec:
             - --watch-namespace=$(POD_NAMESPACE)
             # Empty means manage every PgBouncerAurora in watch-namespace.
             - --watch-names=
-            # Runtime ownership (plan 7-10). The operator identity auto-derives
+            # Runtime ownership. The operator identity auto-derives
             # from the Pod -> ReplicaSet -> Deployment owner chain via POD_NAME/
             # POD_NAMESPACE, so these two stay empty in-cluster. Set BOTH only
             # when that chain is unreadable (off-cluster runs); the operator

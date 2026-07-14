@@ -484,7 +484,7 @@ func TestSchedulerTickDoesNotWaitForBlockedPeriodicRDS(t *testing.T) {
 	}
 }
 
-// ---- Runtime ownership claim acceptance (plan 7-10) ----
+// ---- Runtime ownership claim acceptance ----
 
 func claimScheme(t *testing.T) *k8sruntime.Scheme {
 	t.Helper()
@@ -551,6 +551,63 @@ func TestClaimTwoIdentitiesOneHolder(t *testing.T) {
 	}
 	if got.Status.OperatorClaim.OperatorID != "default/op-a" {
 		t.Fatalf("claim record = %+v", got.Status.OperatorClaim)
+	}
+}
+
+func TestForeignClaimIsCachedUntilRenewAndInvalidatedByCRUID(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	cr := claimCR("uid-1")
+	base := fake.NewClientBuilder().WithScheme(claimScheme(t)).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(cr).Build()
+
+	holder := newClaims(base, "default/op-a", &now)
+	if held, err := holder.Permit(context.Background(), cr); err != nil || !held {
+		t.Fatalf("initial holder claim: held=%v err=%v", held, err)
+	}
+
+	leaseGets := 0
+	observed := interceptor.NewClient(base, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*coordinationv1.Lease); ok {
+				leaseGets++
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	contender := newClaims(observed, "default/op-b", &now)
+	if held, err := contender.Permit(context.Background(), cr); err != nil || held {
+		t.Fatalf("first foreign permit: held=%v err=%v", held, err)
+	}
+	if held, err := contender.Permit(context.Background(), cr); err != nil || held {
+		t.Fatalf("cached foreign permit: held=%v err=%v", held, err)
+	}
+	if leaseGets != 1 {
+		t.Fatalf("foreign result must suppress repeated Lease GETs before renew, got %d", leaseGets)
+	}
+
+	now = now.Add(DefaultClaimRenew + time.Second)
+	if held, err := contender.Permit(context.Background(), cr); err != nil || held {
+		t.Fatalf("renew foreign permit: held=%v err=%v", held, err)
+	}
+	if leaseGets != 2 {
+		t.Fatalf("foreign cache must expire at claim renew, got %d Lease GETs", leaseGets)
+	}
+
+	if err := base.Delete(context.Background(), cr); err != nil {
+		t.Fatalf("delete old CR: %v", err)
+	}
+	recreated := claimCR("uid-2")
+	if err := base.Create(context.Background(), recreated); err != nil {
+		t.Fatalf("create replacement CR: %v", err)
+	}
+	if err := base.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sample"}, recreated); err != nil {
+		t.Fatalf("read replacement CR: %v", err)
+	}
+	if held, err := contender.Permit(context.Background(), recreated); err != nil || !held {
+		t.Fatalf("new CR UID must bypass the foreign cache: held=%v err=%v", held, err)
+	}
+	if leaseGets != 3 {
+		t.Fatalf("new CR UID must force one Lease GET, got %d", leaseGets)
 	}
 }
 

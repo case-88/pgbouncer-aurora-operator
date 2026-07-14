@@ -92,7 +92,7 @@ func TestLayoutIsFixed(t *testing.T) {
 	}
 	for _, f := range got {
 		if !wantSet[f] {
-			t.Errorf("unexpected go file (the layout is fixed; change the planning document first): %s", f)
+			t.Errorf("unexpected go file (the layout is fixed; update the layout contract first): %s", f)
 		}
 	}
 }

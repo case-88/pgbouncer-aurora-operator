@@ -128,14 +128,14 @@ func (w *RDSWorker) refresh(ctx context.Context, key types.NamespacedName) {
 		}
 		return
 	}
-	if !w.claimHeld(key) {
+	if !w.claimHeld(key, cr.UID) {
 		return
 	}
 
 	observation := w.RDS.ObservePeriodic(ctx, cr)
 	// The RDS call is bounded but may take long enough for ownership to be
 	// handed off. Never let a former holder publish its cached result.
-	if !w.claimHeld(key) {
+	if !w.claimHeld(key, cr.UID) {
 		return
 	}
 	cacheWrite, err := apply.WriteRDSCache(ctx, w.Client, cr, observation)
@@ -146,6 +146,6 @@ func (w *RDSWorker) refresh(ctx context.Context, key types.NamespacedName) {
 	logging.Emit(logger, observe.RDSCallEvents(cacheWrite.Prior, observation, cacheWrite.Next))
 }
 
-func (w *RDSWorker) claimHeld(key types.NamespacedName) bool {
-	return w.Claims == nil || w.Claims.StillHeld(key)
+func (w *RDSWorker) claimHeld(key types.NamespacedName, uid types.UID) bool {
+	return w.Claims == nil || w.Claims.StillHeld(key, uid)
 }

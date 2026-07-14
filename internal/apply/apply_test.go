@@ -171,6 +171,53 @@ func TestPublishDesiredKeepsLegacyIdentityPayloadWhenHostsMatch(t *testing.T) {
 	}
 }
 
+func TestPublishDesiredRepairsControllerReferenceWithoutGenerationBump(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	cr.UID = types.UID("current-uid")
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+
+	first, err := PublishDesired(ctx, c, cr, readerDesired(), testNow)
+	if err != nil || !first.Published || first.Generation != 1 {
+		t.Fatalf("first publish: report=%+v err=%v", first, err)
+	}
+	cm := &corev1.ConfigMap{}
+	key := types.NamespacedName{Namespace: cr.Namespace, Name: RoleName(cr, contract.RoleReader)}
+	if err := c.Get(ctx, key, cm); err != nil {
+		t.Fatalf("read configmap: %v", err)
+	}
+	controller := true
+	cm.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: v1alpha1.GroupVersion.String(),
+		Kind:       "PgBouncerAurora",
+		Name:       cr.Name,
+		UID:        types.UID("stale-uid"),
+		Controller: &controller,
+	}}
+	if err := c.Update(ctx, cm); err != nil {
+		t.Fatalf("seed stale owner reference: %v", err)
+	}
+
+	repaired, err := PublishDesired(ctx, c, cr, readerDesired(), testNow.Add(time.Minute))
+	if err != nil || repaired.Published || repaired.Generation != 1 {
+		t.Fatalf("owner repair must not republish: report=%+v err=%v", repaired, err)
+	}
+	if err := c.Get(ctx, key, cm); err != nil {
+		t.Fatalf("read repaired configmap: %v", err)
+	}
+	owner := metav1.GetControllerOf(cm)
+	if owner == nil || owner.UID != cr.UID {
+		t.Fatalf("configmap controller owner = %#v, want CR UID %q", owner, cr.UID)
+	}
+	parsed, err := contract.ParseDesired([]byte(cm.Data[contract.DesiredKey]))
+	if err != nil || parsed.DesiredGeneration != 1 {
+		t.Fatalf("owner repair changed desired generation: desired=%+v err=%v", parsed, err)
+	}
+	if got := publishedAt(t, c); !got.Equal(testNow) {
+		t.Fatalf("owner repair reset publishedAt: got %v, want %v", got, testNow)
+	}
+}
+
 func TestEnsureWorkloadsCreatesFixedShape(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
@@ -336,6 +383,106 @@ func TestEnsureWorkloadsIsIdempotent(t *testing.T) {
 	}
 	if before.ResourceVersion != after.ResourceVersion {
 		t.Fatalf("an unchanged spec must not update the deployment")
+	}
+}
+
+func TestEnsureWorkloadsRepairsControllerOwnerReferences(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	cr.UID = types.UID("current-uid")
+	minAvailable := intstr.FromInt(1)
+	cr.Spec.PgBouncer.PodDisruptionBudget = &v1alpha1.PodDisruptionBudgetSpec{MinAvailable: &minAvailable}
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+	plan := targetWorkloadPlan(cr)
+	if err := EnsureWorkloads(ctx, c, cr, plan); err != nil {
+		t.Fatalf("create workloads: %v", err)
+	}
+
+	deployment := &appsv1.Deployment{}
+	service := &corev1.Service{}
+	pdb := &policyv1.PodDisruptionBudget{}
+	workloadKey := types.NamespacedName{Namespace: cr.Namespace, Name: RoleName(cr, contract.RoleWriter)}
+	pdbKey := types.NamespacedName{Namespace: cr.Namespace, Name: pdbName(cr, contract.RoleWriter)}
+	for _, target := range []struct {
+		key    types.NamespacedName
+		object client.Object
+	}{
+		{workloadKey, deployment},
+		{workloadKey, service},
+		{pdbKey, pdb},
+	} {
+		if err := c.Get(ctx, target.key, target.object); err != nil {
+			t.Fatalf("read %T: %v", target.object, err)
+		}
+	}
+	deployment.OwnerReferences = nil
+	if err := c.Update(ctx, deployment); err != nil {
+		t.Fatalf("clear deployment owner: %v", err)
+	}
+	controller := true
+	service.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: v1alpha1.GroupVersion.String(),
+		Kind:       "PgBouncerAurora",
+		Name:       cr.Name,
+		UID:        types.UID("stale-uid"),
+		Controller: &controller,
+	}}
+	if err := c.Update(ctx, service); err != nil {
+		t.Fatalf("seed stale service owner: %v", err)
+	}
+	pdb.OwnerReferences = nil
+	if err := c.Update(ctx, pdb); err != nil {
+		t.Fatalf("clear PDB owner: %v", err)
+	}
+
+	if err := EnsureWorkloads(ctx, c, cr, plan); err != nil {
+		t.Fatalf("repair workload owners: %v", err)
+	}
+	for _, target := range []struct {
+		key    types.NamespacedName
+		object client.Object
+	}{
+		{workloadKey, &appsv1.Deployment{}},
+		{workloadKey, &corev1.Service{}},
+		{pdbKey, &policyv1.PodDisruptionBudget{}},
+	} {
+		if err := c.Get(ctx, target.key, target.object); err != nil {
+			t.Fatalf("read repaired %T: %v", target.object, err)
+		}
+		owner := metav1.GetControllerOf(target.object)
+		if owner == nil || owner.UID != cr.UID {
+			t.Fatalf("%T controller owner = %#v, want CR UID %q", target.object, owner, cr.UID)
+		}
+	}
+}
+
+func TestEnsureWorkloadsRejectsForeignControllerOwner(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+	plan := targetWorkloadPlan(cr)
+	if err := EnsureWorkloads(ctx, c, cr, plan); err != nil {
+		t.Fatalf("create workloads: %v", err)
+	}
+
+	deployment := &appsv1.Deployment{}
+	key := types.NamespacedName{Namespace: cr.Namespace, Name: RoleName(cr, contract.RoleWriter)}
+	if err := c.Get(ctx, key, deployment); err != nil {
+		t.Fatalf("read deployment: %v", err)
+	}
+	controller := true
+	deployment.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: "other.example/v1",
+		Kind:       "OtherController",
+		Name:       "foreign",
+		UID:        types.UID("foreign-uid"),
+		Controller: &controller,
+	}}
+	if err := c.Update(ctx, deployment); err != nil {
+		t.Fatalf("seed foreign owner: %v", err)
+	}
+	if err := EnsureWorkloads(ctx, c, cr, plan); err == nil {
+		t.Fatal("foreign controller owner must not be overwritten")
 	}
 }
 

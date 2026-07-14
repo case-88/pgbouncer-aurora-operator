@@ -496,7 +496,7 @@ func readerAdmissionAllowed(s observe.Snapshot, name string, failover WriterVerd
 }
 
 // readerMembershipEvents reports the reader list edits this pass decided —
-// one event per direction, only when membership actually changed (plan 7-12).
+// one event per direction, only when membership actually changed.
 // Emitted only when the reader payload publishes, so the log always describes
 // an edit that went to the wire.
 func readerMembershipEvents(verdict ReaderVerdict) []logging.Event {
