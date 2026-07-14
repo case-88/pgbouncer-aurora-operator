@@ -172,6 +172,7 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 		MonitorInterval:   o.MonitorInterval,
 	}
 	trigger := o.observationTrigger(cr)
+	s.Trigger = trigger
 	if o.UpgradeTriggers != nil {
 		s.UpgradeTrigger = o.UpgradeTriggers.TakeUpgradeTrigger(types.NamespacedName{
 			Namespace: cr.Namespace,
@@ -774,6 +775,10 @@ type Snapshot struct {
 	// UpgradeTrigger is set only by the runtime scheduler's startup or cron
 	// path. It is a fact, not a topology verdict.
 	UpgradeTrigger UpgradeTrigger
+	// Trigger preserves which observation lanes this pass was authorized to
+	// spend. Control does not interpret it; reports use it to explain the
+	// provenance of a topology change.
+	Trigger ObservationTrigger
 	// Manager is the leader manager Pod fact used only for agent-image
 	// defaulting and campaign safety. It is never a topology input.
 	Manager ManagerSelfObservation

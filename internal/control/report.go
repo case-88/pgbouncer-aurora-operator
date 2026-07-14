@@ -120,6 +120,10 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus)
 				Attrs: []any{
 					"from", strings.Join(prior.Topology.Readers, ","),
 					"to", strings.Join(next.Topology.Readers, ","),
+					"discoverySource", s.Discovery.Source,
+					"discoveryDue", s.Trigger.DiscoveryDue,
+					"monitorDue", s.Trigger.MonitorDue,
+					"discoveryObservedAt", s.Discovery.ObservedAt,
 				},
 			})
 		}
