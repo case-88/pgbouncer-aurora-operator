@@ -13,6 +13,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/rds"
 	rdstypes "github.com/aws/aws-sdk-go-v2/service/rds/types"
+	"github.com/jackc/pgx/v5/pgtype"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -311,6 +312,27 @@ func TestParseReplicaRowsWithoutFreshTimestampKeepsRow(t *testing.T) {
 	}, "abc.example", 5432, time.Unix(1752300000, 0))
 	if got.Writer != "db-1" {
 		t.Fatalf("a row without a timestamp must be kept: %+v", got)
+	}
+}
+
+type replicaRowScannerFunc func(dest ...any) error
+
+func (f replicaRowScannerFunc) Scan(dest ...any) error {
+	return f(dest...)
+}
+
+func TestScanReplicaRowAllowsNullTimestamp(t *testing.T) {
+	row, err := scanReplicaRow(replicaRowScannerFunc(func(dest ...any) error {
+		*(dest[0].(*string)) = "db-reader"
+		*(dest[1].(*string)) = "reader-session"
+		*(dest[2].(*pgtype.Timestamptz)) = pgtype.Timestamptz{Valid: false}
+		return nil
+	}))
+	if err != nil {
+		t.Fatalf("scan replica row: %v", err)
+	}
+	if row.ServerID != "db-reader" || row.SessionID != "reader-session" || !row.LastUpdate.IsZero() {
+		t.Fatalf("nullable timestamp row = %+v", row)
 	}
 }
 

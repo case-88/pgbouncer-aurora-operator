@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -54,6 +55,24 @@ type replicaRow struct {
 	ServerID   string
 	SessionID  string
 	LastUpdate time.Time
+}
+
+type replicaRowScanner interface {
+	Scan(dest ...any) error
+}
+
+// REVIEWED: Aurora reports NULL for the row local to the answering instance.
+// Preserve that row as an observation without a freshness timestamp.
+func scanReplicaRow(scanner replicaRowScanner) (replicaRow, error) {
+	var row replicaRow
+	var lastUpdate pgtype.Timestamptz
+	if err := scanner.Scan(&row.ServerID, &row.SessionID, &lastUpdate); err != nil {
+		return replicaRow{}, err
+	}
+	if lastUpdate.Valid {
+		row.LastUpdate = lastUpdate.Time
+	}
+	return row, nil
 }
 
 // Discover connects to the first answering endpoint and returns the
@@ -137,8 +156,8 @@ func (d SQLDiscovery) query(ctx context.Context, cr *v1alpha1.PgBouncerAurora, e
 
 	var parsed []replicaRow
 	for rows.Next() {
-		var row replicaRow
-		if err := rows.Scan(&row.ServerID, &row.SessionID, &row.LastUpdate); err != nil {
+		row, err := scanReplicaRow(rows)
+		if err != nil {
 			return nil, "", SwitchoverCheck{}, fmt.Errorf("scan replica row: %w", err)
 		}
 		parsed = append(parsed, row)
