@@ -21,7 +21,7 @@ rules:
   # optional PodDisruptionBudgets per CR: <cr>-writer and <cr>-reader.
   - apiGroups: ["apps"]
     resources: ["deployments"]
-    verbs: ["get", "list", "watch", "create", "update"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
   # ReplicaSets are read only to verify that the leader manager Pod belongs
   # to the newest manager Deployment revision before an image campaign starts.
   - apiGroups: ["apps"]
