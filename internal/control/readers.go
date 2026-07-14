@@ -317,6 +317,15 @@ func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	next := map[string]string{}
 	for name, host := range current {
 		protectedByFailover := failover.WindowOpen && name == failover.NewWriter
+		waitingForOldWriter := failover.WindowOpen && name == failover.OldWriter &&
+			!readerConfirmed(s, failover.OldWriter, health)
+		if waitingForOldWriter {
+			// The old writer is not a reader fallback until its direct
+			// monitor evidence is Healthy. The failover window owns this
+			// temporary routing decision; discovery still reports it as the
+			// writer it observed.
+			continue
+		}
 		// A writer carried by ordinary fallback is not reader membership.
 		// Drop it from the normal reader target as soon as real readers are
 		// available; readerTargetFromHosts restores the same writer when the
@@ -333,6 +342,14 @@ func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 		// re-resolving names on every pass could flap the payload on a
 		// transient endpoint-map hiccup and republish for nothing.
 		next[name] = host
+	}
+	if failover.WindowOpen && !readerConfirmed(s, failover.OldWriter, health) {
+		// Keep the promoted writer available for reads while the former
+		// writer is recovering. This is a routing-only exception owned by
+		// the failover window, not a topology reader admission.
+		if endpoint, ok := endpointOf(s, failover.NewWriter); ok {
+			next[failover.NewWriter] = endpoint
+		}
 	}
 	for name := range joining {
 		if endpoint, ok := endpointOf(s, name); ok {

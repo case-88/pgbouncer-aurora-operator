@@ -3099,6 +3099,31 @@ func TestMonitorOnlyPassContinuesOpenFailoverWithoutRDSRearbitration(t *testing.
 	}
 }
 
+func TestFailoverWindowKeepsPromotedWriterAsReaderFallbackUntilOldWriterHealthy(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Discovery.Writer = "db-2"
+		s.Discovery.Readers = nil
+		s.Published.Writer.Desired.BackendHosts = []string{"db-2.abc.example"}
+		s.Published.Reader.Desired.BackendHosts = []string{"db-1.abc.example"}
+		switchedAt := metav1.NewTime(s.Now.Add(-time.Second))
+		s.Resource.Status.Failover = v1alpha1.FailoverStatus{
+			Phase:      v1alpha1.FailoverWaiting,
+			OldWriter:  "db-1",
+			NewWriter:  "db-2",
+			SwitchedAt: &switchedAt,
+		}
+		s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
+			"db-1": {Reachable: false},
+			"db-2": {Reachable: true},
+		}}
+	})
+
+	d := Decide(s)
+	if got := d.Reader.Desired.BackendHosts; !d.Reader.Publish || !reflect.DeepEqual(got, []string{"db-2.abc.example"}) {
+		t.Fatalf("failover window must route reads through the promoted writer while old writer recovers: %+v", d.Reader)
+	}
+}
+
 func TestMonitorOnlyPassReissuesCheckpointedFailoverBeforePublish(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.Discovery = observe.DiscoveryObservation{}
