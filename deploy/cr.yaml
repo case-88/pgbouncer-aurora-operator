@@ -262,5 +262,5 @@ spec:
     healthyAfterSeconds: 5
     # A normal missing reader must satisfy both gates before removal. An RDS
     # `deleting` fact removes it immediately.
-    removeAfterMissingCount: 3
-    removeAfterMissingSeconds: 30
+    removeAfterMissingCount: 2
+    removeAfterMissingSeconds: 3

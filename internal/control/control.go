@@ -76,6 +76,26 @@ type MonitorRequest struct {
 	Targets map[string]string
 }
 
+// MutationMode is the one cross-scenario write permission for a pass.
+// Scenario verdicts stay intact; this gate only decides which classes of
+// mutation may leave control after all facts have been judged.
+type MutationMode string
+
+const (
+	MutationFull       MutationMode = "Full"
+	MutationAgentOnly  MutationMode = "AgentOnly"
+	MutationSuppressed MutationMode = "Suppressed"
+)
+
+// MutationVerdict combines the two cross-scenario safety gates once. The
+// fact fields make the reason inspectable without free-text parsing.
+type MutationVerdict struct {
+	Mode                    MutationMode
+	PublishedReadIncomplete bool
+	WorkloadReadIncomplete  bool
+	ContractFreeze          bool
+}
+
 // Decision is the complete verdict of one pass: role targets, the status
 // projection, and the requeue pace. apply and runtime execute it without
 // recomputing any of it.
@@ -91,6 +111,9 @@ type Decision struct {
 	// Workloads is apply's exact render input for the two fixed Deployments
 	// and Services. No apply code re-interprets upgrade policy or topology.
 	Workloads WorkloadPlan
+	// Mutation is the common permission applied to wire publication, reclaim,
+	// and workload writes after every scenario has produced its verdict.
+	Mutation MutationVerdict
 	// Status is the full projection to copy onto the CR. apply stamps the
 	// published generations on top (they are apply's bookkeeping facts).
 	Status v1alpha1.PgBouncerAuroraStatus
@@ -118,6 +141,7 @@ type Decision struct {
 func Decide(s observe.Snapshot) Decision {
 	d := Decision{
 		Now:          s.Now,
+		Mutation:     MutationVerdict{Mode: MutationSuppressed},
 		RequeueAfter: requeueAfter(s),
 	}
 	if s.Resource == nil {
@@ -174,38 +198,11 @@ func Decide(s observe.Snapshot) Decision {
 	// list must not be mistaken for a stuck agent.
 	reclaim, reclaimTick := decideReclaim(s)
 	d.ReclaimPods = reclaim
-	// Kubernetes facts incomplete (a Pod/Deployment/ConfigMap read failed):
-	// publish nothing this pass. Without the published payload
-	// the generation bookkeeping could regress, and without the Pod acks the
-	// one-shot ack-gating cannot be trusted — so the last-known-good stays
-	// on the wire while the topology observation is still projected to
-	// status. This runs BEFORE projectStatus so the status desired hosts and
-	// generation reflect the suppressed (last-known-good) state, never a host
-	// that was decided but never published.
-	if s.Published.Err != "" || s.Workloads.Err != "" {
-		d.Writer.Publish = false
-		d.Reader.Publish = false
-		d.ReclaimPods = nil
-		d.Workloads.Manage = false
-		d.Workloads.AgentOnly = false
-		reclaimTick = 0
-	}
-	// An incompatible or unknown serving agent cannot safely understand a new
-	// wire payload. Observe/status continue, but normal mutation waits for an
-	// explicit later upgrade trigger rather than self-starting one here.
-	if d.Contract.Freeze {
-		d.Writer.Publish = false
-		d.Reader.Publish = false
-		d.ReclaimPods = nil
-		d.Workloads.Manage = false
-		// A scheduled image campaign is the only mutation that may proceed
-		// during a contract freeze, and only as a narrow patch of the two
-		// agent image fields on already observed Deployments. This lets an
-		// authorized Rollout/Smart campaign repair a bad agent without
-		// letting an ordinary reconcile mutate topology/configuration.
-		if s.Workloads.Err == "" {
-			d.Workloads.AgentOnly = workloadPlanChangesAgentImages(s.Workloads, d.Workloads)
-		}
+	// Kubernetes-read safety and contract safety are cross-scenario gates, not
+	// scenarios. Judge them once and apply the resulting permission once before
+	// status projection, so status never advertises a target that was suppressed.
+	d.Mutation = decideMutation(s, d.Contract, d.Workloads)
+	if applyMutationVerdict(&d, d.Mutation) {
 		reclaimTick = 0
 	}
 	if d.Reader.Publish {
@@ -226,6 +223,42 @@ func Decide(s observe.Snapshot) Decision {
 	// the steady cadence.
 	d.RequeueAfter = fastestTick(d.RequeueAfter, writer.Tick, blueGreen.Tick, reclaimTick)
 	return d
+}
+
+func decideMutation(s observe.Snapshot, contractVerdict AgentContractVerdict, workloads WorkloadPlan) MutationVerdict {
+	verdict := MutationVerdict{
+		Mode:                    MutationFull,
+		PublishedReadIncomplete: s.Published.Err != "",
+		WorkloadReadIncomplete:  s.Workloads.Err != "",
+		ContractFreeze:          contractVerdict.Freeze,
+	}
+	switch {
+	case verdict.WorkloadReadIncomplete:
+		// Agent image repair also needs a complete Deployment/Pod observation.
+		verdict.Mode = MutationSuppressed
+	case verdict.ContractFreeze && workloadPlanChangesAgentImages(s.Workloads, workloads):
+		// A startup/cron-authorized campaign may repair only agent image fields.
+		// A failed ConfigMap read does not invalidate the complete workload facts
+		// this narrow patch uses.
+		verdict.Mode = MutationAgentOnly
+	case verdict.PublishedReadIncomplete || verdict.ContractFreeze:
+		verdict.Mode = MutationSuppressed
+	}
+	return verdict
+}
+
+// applyMutationVerdict is the single suppression point. It returns whether
+// reclaim pacing must be disabled with the suppressed reclaim targets.
+func applyMutationVerdict(d *Decision, verdict MutationVerdict) bool {
+	if verdict.Mode == MutationFull {
+		return false
+	}
+	d.Writer.Publish = false
+	d.Reader.Publish = false
+	d.ReclaimPods = nil
+	d.Workloads.Manage = false
+	d.Workloads.AgentOnly = verdict.Mode == MutationAgentOnly
+	return true
 }
 
 func copyMonitorTargets(in map[string]string) map[string]string {
@@ -465,6 +498,7 @@ func fallbackPhaseOrInactive(phase v1alpha1.FallbackPhase) v1alpha1.FallbackPhas
 func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers ReaderVerdict, blueGreen BlueGreenVerdict, health HealthVerdict) v1alpha1.PgBouncerAuroraStatus {
 	fallback := readerFallbackStatus(s, d.Reader, d.Writer, writer, blueGreen)
 	cachedWriter, cachedReaders := projectedTopologyCache(s, d.Evidence, readers)
+	projectedBlueGreen := blueGreenStatus(s, blueGreen)
 	return v1alpha1.PgBouncerAuroraStatus{
 		ObservedGeneration: s.Resource.Generation,
 		Topology: v1alpha1.TopologyStatus{
@@ -472,11 +506,11 @@ func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers
 			Writer:     cachedWriter,
 			Readers:    cachedReaders,
 			Conflicts:  append([]string(nil), d.Evidence.Conflicts...),
-			Health:     healthForTopology(health, cachedWriter, cachedReaders, writer),
+			Health:     healthForTopology(health, cachedWriter, cachedReaders, writer, projectedBlueGreen),
 			Streaks:    readers.Streaks,
 		},
 		Failover:  failoverStatus(writer),
-		BlueGreen: blueGreenStatus(s, blueGreen),
+		BlueGreen: projectedBlueGreen,
 		ReaderSet: v1alpha1.ReaderSetStatus{
 			Phase:   readers.Phase,
 			Added:   readers.Added,
@@ -511,10 +545,12 @@ func projectedTopologyCache(s observe.Snapshot, evidence EvidenceVerdict, reader
 }
 
 // healthForTopology keeps direct-monitor facts only for durable monitor
-// targets. An active failover window additionally retains its old/new writer
-// coordinates until settlement, so monitor can verify the old writer's return
-// even while discovery has not listed it as a reader yet.
-func healthForTopology(health HealthVerdict, writer string, readers []string, failover WriterVerdict) map[string]v1alpha1.InstanceHealthStatus {
+// targets. Active transition coordinates remain durable until their owning
+// scenario settles: failover keeps both writers, while Blue/Green keeps every
+// projected green instance. Without the latter, removing an Unhealthy green
+// reader from the backend list would also erase its health verdict and let the
+// next pass admit it again as Unknown.
+func healthForTopology(health HealthVerdict, writer string, readers []string, failover WriterVerdict, blueGreen v1alpha1.BlueGreenStatus) map[string]v1alpha1.InstanceHealthStatus {
 	names := map[string]bool{}
 	if writer != "" {
 		names[writer] = true
@@ -532,6 +568,11 @@ func healthForTopology(health HealthVerdict, writer string, readers []string, fa
 			names[failover.NewWriter] = true
 		}
 	}
+	for _, green := range blueGreen.Green {
+		if green.Name != "" {
+			names[green.Name] = true
+		}
+	}
 	if len(names) == 0 {
 		return nil
 	}
@@ -541,15 +582,26 @@ func healthForTopology(health HealthVerdict, writer string, readers []string, fa
 		if !ok {
 			continue
 		}
-		if status.LastObservedAt != nil {
-			status.LastObservedAt = status.LastObservedAt.DeepCopy()
-		}
+		status = copyHealthStatus(status)
 		result[name] = status
 	}
 	if len(result) == 0 {
 		return nil
 	}
 	return result
+}
+
+func copyHealthStatus(status v1alpha1.InstanceHealthStatus) v1alpha1.InstanceHealthStatus {
+	if status.FailingSince != nil {
+		status.FailingSince = status.FailingSince.DeepCopy()
+	}
+	if status.RecoveringSince != nil {
+		status.RecoveringSince = status.RecoveringSince.DeepCopy()
+	}
+	if status.LastObservedAt != nil {
+		status.LastObservedAt = status.LastObservedAt.DeepCopy()
+	}
+	return status
 }
 
 // transitionStatus turns the scenario verdicts into exactly one headline.

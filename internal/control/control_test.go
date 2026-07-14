@@ -398,6 +398,56 @@ func TestAgentContractSafetyScopesPendingAckAndFreezesServingUnknown(t *testing.
 	}
 }
 
+func TestMutationVerdictCombinesCrossScenarioSafetyGates(t *testing.T) {
+	imageChange := WorkloadPlan{
+		Manage: true,
+		Writer: RoleWorkloadIntent{AgentInitImage: "agent:new", AgentSidecarImage: "agent:new"},
+		Reader: RoleWorkloadIntent{AgentInitImage: "agent:new", AgentSidecarImage: "agent:new"},
+	}
+	noImageChange := WorkloadPlan{
+		Manage: true,
+		Writer: RoleWorkloadIntent{AgentInitImage: "agent:old", AgentSidecarImage: "agent:old"},
+		Reader: RoleWorkloadIntent{AgentInitImage: "agent:old", AgentSidecarImage: "agent:old"},
+	}
+	observed := observe.WorkloadObservation{
+		Writer: observe.RoleWorkload{DeploymentExists: true, AgentInitImage: "agent:old", AgentSidecarImage: "agent:old"},
+		Reader: observe.RoleWorkload{DeploymentExists: true, AgentInitImage: "agent:old", AgentSidecarImage: "agent:old"},
+	}
+	tests := []struct {
+		name       string
+		published  string
+		workloads  string
+		freeze     bool
+		plan       WorkloadPlan
+		wantMode   MutationMode
+		wantConfig bool
+		wantWork   bool
+		wantFreeze bool
+	}{
+		{name: "full mutation", wantMode: MutationFull},
+		{name: "published read incomplete", published: "get configmaps", wantMode: MutationSuppressed, wantConfig: true},
+		{name: "workload read incomplete", workloads: "list deployments", wantMode: MutationSuppressed, wantWork: true},
+		{name: "contract freeze without repair", freeze: true, plan: noImageChange, wantMode: MutationSuppressed, wantFreeze: true},
+		{name: "contract freeze with authorized repair", freeze: true, plan: imageChange, wantMode: MutationAgentOnly, wantFreeze: true},
+		{name: "config read incomplete still permits independent repair", published: "get configmaps", freeze: true, plan: imageChange, wantMode: MutationAgentOnly, wantConfig: true, wantFreeze: true},
+		{name: "workload read failure blocks repair", workloads: "list deployments", freeze: true, plan: imageChange, wantMode: MutationSuppressed, wantWork: true, wantFreeze: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := observe.Snapshot{
+				Published: observe.PublishedObservation{Err: tt.published},
+				Workloads: observed,
+			}
+			s.Workloads.Err = tt.workloads
+			got := decideMutation(s, AgentContractVerdict{Freeze: tt.freeze}, tt.plan)
+			if got.Mode != tt.wantMode || got.PublishedReadIncomplete != tt.wantConfig ||
+				got.WorkloadReadIncomplete != tt.wantWork || got.ContractFreeze != tt.wantFreeze {
+				t.Fatalf("mutation verdict = %#v", got)
+			}
+		})
+	}
+}
+
 func TestAuthorizedAgentUpgradeRepairsFrozenContractWithoutOpeningNormalMutation(t *testing.T) {
 	s := upgradeSnapshot(v1alpha1.AgentUpgradeRollout, observe.UpgradeTriggerStartup)
 	s.Workloads.Writer.Pods[0].Ack.SupportedContractVersion = contract.Version + 1
@@ -948,6 +998,26 @@ func TestReaderDurableCacheMissingGateRemovesUnpublishedCandidate(t *testing.T) 
 	}
 }
 
+func TestReaderRemovalDefaultsAtThreeSecondDiscoveryCadence(t *testing.T) {
+	s := readerSnapshot(func(s *observe.Snapshot) {
+		s.Discovery.Readers = []string{"db-0"}
+		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	})
+	start := s.Now
+
+	first := decideReadersOn(s)
+	if first.Streaks.ReaderMissing["db-2"] != 1 || len(first.Removed) != 0 {
+		t.Fatalf("first missing observation must retain the reader: %+v", first)
+	}
+
+	s.Resource.Status.Topology.Streaks = first.Streaks
+	s.Now = start.Add(3 * time.Second)
+	second := decideReadersOn(s)
+	if !reflect.DeepEqual(second.Removed, []string{"db-2"}) {
+		t.Fatalf("the second observation at three seconds must remove the reader: %+v", second)
+	}
+}
+
 func TestOpenTransitionRequestsGenericFastMonitor(t *testing.T) {
 	s := writerSnapshot(nil)
 	s.Published.Reader.Desired.BackendHosts = []string{"db-1.abc.example", "db-2.abc.example"}
@@ -1246,11 +1316,9 @@ func TestReadersLastRemovalFallsBackToWriter(t *testing.T) {
 	})
 	start := s.Now
 	verdict := decideReadersOn(s)
-	for pass := 2; pass <= 3; pass++ {
-		s.Resource.Status.Topology.Streaks = verdict.Streaks
-		s.Now = start.Add(time.Duration(pass-1) * 15 * time.Second)
-		verdict = decideReadersOn(s)
-	}
+	s.Resource.Status.Topology.Streaks = verdict.Streaks
+	s.Now = start.Add(3 * time.Second)
+	verdict = decideReadersOn(s)
 	if len(verdict.Removed) != 1 {
 		t.Fatalf("the last reader must still be removable: %+v", verdict)
 	}
@@ -2941,8 +3009,8 @@ func TestReaderMembershipEventsPerDirection(t *testing.T) {
 
 // Demotion is count AND duration (batch F): three failures inside a 100ms
 // fast window must NOT demote — Aurora shows brief probe dips during
-// switches — while the same streak past the 5s floor does. Recovery has no
-// time floor: two successes return the instance immediately.
+// switches — while the same streak past the 5s floor does. Recovery uses the
+// same count-and-duration rule.
 func TestHealthDemotionNeedsCountAndDurationTogether(t *testing.T) {
 	s := snapshotWith(nil)
 	s.Resource = &v1alpha1.PgBouncerAurora{}
@@ -3087,6 +3155,59 @@ func TestBlueGreenWindowTracksGreenReaderHealth(t *testing.T) {
 	}
 	if verdict.Reader.Desired.ApplyMode != contract.ApplyModeReload {
 		t.Fatalf("re-admission must be a plain reload: %+v", verdict.Reader.Desired)
+	}
+}
+
+// Green instances are transient Blue/Green monitor targets rather than
+// canonical topology members. Their health streaks still have to survive the
+// status projection; otherwise every fast pass restarts at streak one and the
+// window can never confirm an Unhealthy reader.
+func TestBlueGreenGreenHealthPersistsAcrossDecisionPasses(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.RDS.BlueGreen = blueGreenViewWithReaders("SWITCHOVER_IN_PROGRESS")
+		openWindow(s, "db-1-green.abc.example")
+		s.Published.Reader.Desired.BackendHosts = []string{"db-0-green.abc.example", "db-2-green.abc.example"}
+		s.Published.Reader.Desired.ApplyMode = contract.ApplyModeReload
+		s.Monitor.Hosts["db-0-green"] = observe.HostCheck{Err: "probe failed"}
+		s.Monitor.Hosts["db-2-green"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	})
+
+	for pass := int32(1); pass <= defaultFailureThreshold; pass++ {
+		decision := Decide(s)
+		status, ok := decision.Status.Topology.Health["db-0-green"]
+		if !ok {
+			t.Fatalf("pass %d dropped green reader health from durable status", pass)
+		}
+		if status.FailureStreak != pass {
+			t.Fatalf("pass %d failure streak = %d, want %d", pass, status.FailureStreak, pass)
+		}
+		s.Resource.Status = decision.Status
+		s.Now = s.Now.Add(100 * time.Millisecond)
+	}
+
+	s.Now = s.Now.Add(defaultUnhealthyAfter)
+	decision := Decide(s)
+	if status := decision.Status.Topology.Health["db-0-green"]; status.Phase != v1alpha1.HealthUnhealthy {
+		t.Fatalf("count+duration must demote the persisted green reader: %+v", status)
+	}
+	if hosts := decision.Reader.Desired.BackendHosts; !reflect.DeepEqual(hosts, []string{"db-2-green.abc.example"}) {
+		t.Fatalf("the window must remove the Unhealthy green reader: %v", hosts)
+	}
+	if decision.Reader.Desired.ApplyMode != contract.ApplyModeReload {
+		t.Fatalf("green health reshaping must stay a plain reload: %+v", decision.Reader.Desired)
+	}
+
+	// Model apply and the next fast pass. The excluded member must retain its
+	// Unhealthy verdict instead of returning as Unknown and being re-admitted.
+	s.Resource.Status = decision.Status
+	s.Published.Reader.Desired = decision.Reader.Desired
+	s.Now = s.Now.Add(100 * time.Millisecond)
+	next := Decide(s)
+	if status := next.Status.Topology.Health["db-0-green"]; status.Phase != v1alpha1.HealthUnhealthy {
+		t.Fatalf("the next pass must retain excluded green health: %+v", status)
+	}
+	if hosts := next.Reader.Desired.BackendHosts; !reflect.DeepEqual(hosts, []string{"db-2-green.abc.example"}) {
+		t.Fatalf("the next pass must not re-admit the excluded green reader: %v", hosts)
 	}
 }
 

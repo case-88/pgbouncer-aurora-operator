@@ -23974,13 +23974,17 @@ spec:
                     minimum: 1
                     type: integer
                   removeAfterMissingCount:
-                    description: RemoveAfterMissingCount is the discovery-only disappearance
-                      gate.
+                    description: |-
+                      RemoveAfterMissingCount is the number of consecutive successful discovery
+                      passes that must omit a reader before removal. It is combined with
+                      RemoveAfterMissingSeconds; zero means the operator default (2).
                     format: int32
                     type: integer
                   removeAfterMissingSeconds:
-                    description: RemoveAfterMissingSeconds is the discovery-only disappearance
-                      gate.
+                    description: |-
+                      RemoveAfterMissingSeconds is the minimum time since the first missing
+                      discovery observation before removal. It is combined with
+                      RemoveAfterMissingCount; zero means the operator default (3).
                     format: int32
                     type: integer
                   unhealthyAfterSeconds:
@@ -23989,10 +23993,9 @@ spec:
                       Unhealthy only when the failure streak reached FailureThreshold AND the
                       first failure of that streak is at least this many seconds old. On the
                       normal monitor cadence the count alone is already slower, so behavior
-                      is unchanged; inside a 100ms fast window this floor absorbs the brief
-                      probe dips Aurora shows during switches. Recovery has no time floor on
-                      purpose — a wrong recovery is re-demoted by the next failures, so the
-                      risk asymmetry favors fast returns. Zero means the default (5).
+                      is unchanged for the default threshold; inside a 100ms fast window this
+                      floor absorbs the brief probe dips Aurora shows during switches. Recovery
+                      has its own symmetric floor below. Zero means the default (5).
                     format: int32
                     minimum: 0
                     type: integer

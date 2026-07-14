@@ -777,13 +777,13 @@ func TestAcceptanceReaderFallbackStatusTransitionsWithoutExtraGeneration(t *test
 	h.reconciler.Observer.Now = func() time.Time { return now }
 	h.reconcile("bootstrap")
 
-	// Both normal readers disappear. The default gate is three observed
-	// misses AND 30 seconds, so the third 15-second pass publishes the one
-	// writer fallback payload.
+	// Both normal readers disappear. The default gate is two observed misses
+	// spanning at least three seconds, so the second 15-second pass publishes
+	// the one writer fallback payload.
 	world.discovery.Readers = nil
 	world.monitor.Hosts["db-0"] = observe.HostCheck{Reachable: false, Err: "down"}
 	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: false, Err: "down"}
-	for pass := 1; pass <= 3; pass++ {
+	for pass := 1; pass <= 2; pass++ {
 		now = now.Add(15 * time.Second)
 		h.reconcile(fmt.Sprintf("reader-missing-%d", pass))
 	}

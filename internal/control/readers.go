@@ -25,8 +25,8 @@ import (
 // Default normal-removal and direct-monitor health gates. The CR may override
 // them, while zero keeps these stable defaults for older resources.
 const (
-	defaultRemoveAfterMissingCount   = 3
-	defaultRemoveAfterMissingSeconds = 30
+	defaultRemoveAfterMissingCount   = 2
+	defaultRemoveAfterMissingSeconds = 3
 	defaultFailureThreshold          = 3
 	defaultRecoveryThreshold         = 2
 	// defaultUnhealthyAfter / defaultHealthyAfter are the demotion and
@@ -484,9 +484,8 @@ func emptyBoolAsNil(values map[string]bool) map[string]bool {
 	return values
 }
 
-// readerRemovalPolicy returns the two normal-removal gates. Zero values are
-// defaults, so an older CR without the new fields keeps the safe
-// three-pass/30-second behavior.
+// readerRemovalPolicy returns the two normal-removal gates. Zero values use
+// the defaults: two missing observations spanning at least three seconds.
 func readerRemovalPolicy(policy v1alpha1.TopologyPolicySpec) (int32, time.Duration) {
 	count := policy.RemoveAfterMissingCount
 	if count <= 0 {

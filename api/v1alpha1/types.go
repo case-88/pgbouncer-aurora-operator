@@ -315,10 +315,9 @@ type TopologyPolicySpec struct {
 	// Unhealthy only when the failure streak reached FailureThreshold AND the
 	// first failure of that streak is at least this many seconds old. On the
 	// normal monitor cadence the count alone is already slower, so behavior
-	// is unchanged; inside a 100ms fast window this floor absorbs the brief
-	// probe dips Aurora shows during switches. Recovery has no time floor on
-	// purpose — a wrong recovery is re-demoted by the next failures, so the
-	// risk asymmetry favors fast returns. Zero means the default (5).
+	// is unchanged for the default threshold; inside a 100ms fast window this
+	// floor absorbs the brief probe dips Aurora shows during switches. Recovery
+	// has its own symmetric floor below. Zero means the default (5).
 	// +kubebuilder:validation:Minimum=0
 	UnhealthyAfterSeconds int32 `json:"unhealthyAfterSeconds,omitempty"`
 	// HealthyAfterSeconds is the recovery time floor, symmetric to
@@ -334,9 +333,13 @@ type TopologyPolicySpec struct {
 	// operator default of two.
 	// +kubebuilder:validation:Minimum=1
 	RecoveryThreshold int32 `json:"recoveryThreshold,omitempty"`
-	// RemoveAfterMissingCount is the discovery-only disappearance gate.
+	// RemoveAfterMissingCount is the number of consecutive successful discovery
+	// passes that must omit a reader before removal. It is combined with
+	// RemoveAfterMissingSeconds; zero means the operator default (2).
 	RemoveAfterMissingCount int32 `json:"removeAfterMissingCount,omitempty"`
-	// RemoveAfterMissingSeconds is the discovery-only disappearance gate.
+	// RemoveAfterMissingSeconds is the minimum time since the first missing
+	// discovery observation before removal. It is combined with
+	// RemoveAfterMissingCount; zero means the operator default (3).
 	RemoveAfterMissingSeconds int32 `json:"removeAfterMissingSeconds,omitempty"`
 }
 

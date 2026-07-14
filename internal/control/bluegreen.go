@@ -388,8 +388,9 @@ func greenReaderHosts(s observe.Snapshot, view observe.BlueGreenObservation, hea
 }
 
 // greenReaderTarget builds the reader jump on the green coordinates as a
-// one-shot pause-kill-reload-resume. Empty green reader set returns no
-// target (the ordinary machine keeps the last-known-good reader list).
+// one-shot pause-kill-reload-resume. An empty admissible reader set falls back
+// to the green writer; an unresolved writer returns no target so the window
+// freezes the last published payload.
 func greenReaderTarget(s observe.Snapshot, view observe.BlueGreenObservation, health HealthVerdict) RoleTarget {
 	hosts := greenReaderHosts(s, view, health)
 	if len(hosts) == 0 {
@@ -436,7 +437,7 @@ func reconcileReader(s observe.Snapshot, view observe.BlueGreenObservation, heal
 	//    blue) — re-issue the jump. greenReaderTarget carries the
 	//    zero-healthy-reader writer fallback, so that case re-issues too
 	//    instead of normalizing an old blue payload.
-	if !readerOnGreen(s, view, health) {
+	if !readerOnGreen(s, view) {
 		return want
 	}
 	// 3. Landed. Health tracking: compare MEMBERSHIP by green identity, not
@@ -510,12 +511,10 @@ func sameNameSet(a, b map[string]bool) bool {
 // coordinates, in ANY representation (endpoint name or verified IP). The
 // green WRITER coordinate counts too, for the zero-green-reader fallback.
 // The jump has landed; a differing string is a wobble, not a miss.
-func readerOnGreen(s observe.Snapshot, view observe.BlueGreenObservation, health HealthVerdict) bool {
-	// Accept the green READER coordinates. The green WRITER coordinate is
-	// accepted ONLY when no ADMISSIBLE (non-Unhealthy, batch F) green
-	// reader exists — the writer-fallback state — otherwise a fallback
-	// published on the writer would read as "landed" and never upgrade to
-	// the reader list once a green reader appears or recovers.
+func readerOnGreen(s observe.Snapshot, view observe.BlueGreenObservation) bool {
+	// Accept every green reader coordinate plus the green writer fallback.
+	// Membership differences are handled below by the identity-set comparison,
+	// which turns fallback entry/exit and health changes into plain reloads.
 	accept := map[string]bool{}
 	addCoord := func(name string, instance observe.RDSInstance) {
 		if instance.Endpoint == "" {
