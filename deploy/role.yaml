@@ -8,7 +8,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: pgbouncer-aurora-operator
-  namespace: pgbouncer-aurora
+  namespace: db-pgbouncer
 rules:
   - apiGroups: ["pgbouncer-aurora.io"]
     resources: ["pgbouncerauroras"]

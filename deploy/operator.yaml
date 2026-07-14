@@ -5,7 +5,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: pgbouncer-aurora-operator
-  namespace: pgbouncer-aurora
+  namespace: db-pgbouncer
   labels:
     app.kubernetes.io/name: pgbouncer-aurora-operator
 spec:
@@ -29,7 +29,7 @@ spec:
         - name: manager
           # Replace with the image tag being deployed. Agent images default to
           # this running manager image when spec.agent.image is empty.
-          image: pgbouncer-aurora-operator:latest
+          image: 997633627506.dkr.ecr.ap-northeast-2.amazonaws.com/db/pgbouncer-aurora-operator:v0.3.0-alpha-test.28
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
@@ -118,7 +118,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: pgbouncer-aurora-operator
-  namespace: pgbouncer-aurora
+  namespace: db-pgbouncer
   labels:
     app.kubernetes.io/name: pgbouncer-aurora-operator
 spec:
@@ -137,7 +137,7 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: pgbouncer-aurora-operator-observability
-  namespace: pgbouncer-aurora
+  namespace: db-pgbouncer
 spec:
   podSelector:
     matchLabels:
