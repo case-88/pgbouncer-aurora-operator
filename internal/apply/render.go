@@ -18,6 +18,7 @@ import (
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 )
 
 // Fixed label keys. Service selectors use exactly these two labels and never
@@ -69,6 +70,10 @@ func renderWorkloadBundle(cr *v1alpha1.PgBouncerAurora, plan control.WorkloadPla
 	if err != nil {
 		return workloadBundle{}, err
 	}
+	agentLogFormat, err := logging.ParseFormat(string(cr.Spec.Agent.LogFormat))
+	if err != nil {
+		return workloadBundle{}, fmt.Errorf("invalid agent log format: %w", err)
+	}
 	bundle := workloadBundle{roles: make([]roleWorkload, 0, 2)}
 	for _, role := range []string{contract.RoleWriter, contract.RoleReader} {
 		workload := effectiveWorkload(cr, role)
@@ -81,7 +86,7 @@ func renderWorkloadBundle(cr *v1alpha1.PgBouncerAurora, plan control.WorkloadPla
 		}
 
 		intent := workloadIntent(plan, role)
-		deployment, err := renderDeployment(cr, role, intent, workload, runtimeSettings)
+		deployment, err := renderDeployment(cr, role, intent, workload, runtimeSettings, agentLogFormat)
 		if err != nil {
 			return workloadBundle{}, err
 		}
@@ -433,7 +438,7 @@ func validateSocketMode(settings contract.RuntimeSettings, workload v1alpha1.Wor
 	return fmt.Errorf("unix_socket_mode=%s must allow other write or the Pod must declare a shared writable runAsUser/runAsGroup for PgBouncer and agent", settings.SocketMode)
 }
 
-func renderDeployment(cr *v1alpha1.PgBouncerAurora, role string, intent control.RoleWorkloadIntent, workload v1alpha1.WorkloadSpec, runtimeSettings contract.RuntimeSettings) (*appsv1.Deployment, error) {
+func renderDeployment(cr *v1alpha1.PgBouncerAurora, role string, intent control.RoleWorkloadIntent, workload v1alpha1.WorkloadSpec, runtimeSettings contract.RuntimeSettings, agentLogFormat logging.Format) (*appsv1.Deployment, error) {
 	listenPort := runtimeSettings.ListenPort
 	labels := roleLabels(cr, role)
 	podLabels := mergeStringMap(labels, workload.PodMetadata.Labels)
@@ -471,7 +476,7 @@ func renderDeployment(cr *v1alpha1.PgBouncerAurora, role string, intent control.
 	}
 	adminPortArg := fmt.Sprintf("--admin-port=%d", listenPort)
 	adminSocketArg := "--admin-socket-dir=" + runtimeSettings.SocketDir
-	logFormatArg := "--log-format=plain"
+	logFormatArg := "--log-format=" + string(agentLogFormat)
 
 	init := corev1.Container{
 		Name:            "agent-init",

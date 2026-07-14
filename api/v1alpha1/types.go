@@ -103,6 +103,11 @@ type AgentSpec struct {
 	ImagePullPolicy corev1.PullPolicy `json:"imagePullPolicy,omitempty"`
 	// Resources applies to both operator-owned agent containers.
 	Resources corev1.ResourceRequirements `json:"resources,omitempty"`
+	// LogFormat controls both agent-init and sidecar output. Plain is the
+	// human-facing single-line format; json emits one structured object.
+	// +kubebuilder:default=plain
+	// +kubebuilder:validation:Enum=plain;json
+	LogFormat AgentLogFormat `json:"logFormat,omitempty"`
 	// +kubebuilder:default=Rollout
 	// +kubebuilder:validation:Enum=None;Rollout;Smart
 	UpgradePolicy AgentUpgradePolicy `json:"upgradePolicy,omitempty"`
@@ -116,6 +121,14 @@ type AgentSpec struct {
 	PausePhaseTimeout metav1.Duration `json:"pausePhaseTimeout,omitempty"`
 	PodReclaimTimeout metav1.Duration `json:"podReclaimTimeout,omitempty"`
 }
+
+// AgentLogFormat is the public agent process log format.
+type AgentLogFormat string
+
+const (
+	AgentLogFormatPlain AgentLogFormat = "plain"
+	AgentLogFormatJSON  AgentLogFormat = "json"
+)
 
 // AgentUpgradePolicy controls how an authorized agent-image campaign changes
 // the two fixed Deployments. The authorization itself is a runtime trigger

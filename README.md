@@ -96,6 +96,9 @@ agent image와 contract dialect는 별개입니다.
 - `spec.agent.imagePullPolicy`와 `spec.agent.resources`는 고정된 agent-init와
   agent 컨테이너에 공통 적용됩니다. 두 컨테이너의 command, env, mount,
   security policy는 operator가 소유합니다.
+- `spec.agent.logFormat`은 agent-init와 sidecar 로그를 함께 `plain` 또는
+  `json`으로 설정합니다. 기본값은 `plain`이며, 변경하면 두 role
+  Deployment의 Pod template이 바뀌어 rollout됩니다.
 - `None`은 기존 Deployment image를 바꾸지 않습니다. image drift는 Warning으로
   보이지만 공통 contract가 있으면 topology control은 계속합니다.
 - `Rollout`은 승인된 campaign에서 writer와 reader를 함께 Kubernetes rollout합니다.
@@ -116,9 +119,11 @@ arbitrated topology, per-instance health counter, active transition, RDS cache,
 Desired generation, agent convergence가 투영됩니다. phase는 관측용이며,
 health/missing counter와 active window coordinate만 restart-safe decision fact입니다.
 
-로그는 JSON zap 형식이 기본입니다. 정상 steady pass는 로그를 만들지 않고,
-state change, published generation, hold/freeze, observation failure처럼 운영자가
-행동할 사건만 구조화 field와 함께 기록합니다.
+manager와 agent 로그는 `plain`이 기본이며 수집기용 `json`을 선택할 수 있습니다.
+정상 steady pass는 로그를 만들지 않고, state change, published generation,
+hold/freeze, observation failure처럼 운영자가 행동할 사건만 구조화 field와 함께
+기록합니다. `plain`은 `source`와 `[cr-name]`을 앞에 두며, Error보다 높은 zap
+level도 운영 출력에서는 모두 `ERROR`로 표시합니다.
 
 ## 운영 오너십 (multi-operator)
 

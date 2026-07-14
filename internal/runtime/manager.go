@@ -52,7 +52,10 @@ func (r *Reconciler) SetupWithManager(manager ctrl.Manager) error {
 		Owns(&corev1.Service{}).
 		Owns(&policyv1.PodDisruptionBudget{}).
 		Owns(&corev1.ConfigMap{}).
-		WithOptions(controller.Options{MaxConcurrentReconciles: workers})
+		WithOptions(controller.Options{
+			MaxConcurrentReconciles: workers,
+			Logger:                  ctrl.Log.WithName("runtime.reconcile"),
+		})
 	// The status page is a read-only cache view, so every manager Pod serves
 	// it. Its runnable owns the one CR-list refresh; registration belongs here
 	// with the other manager plumbing, never in the reconcile pump.
@@ -260,7 +263,7 @@ func (c *OperatorClaims) FilterHeld(ctx context.Context, crs []v1alpha1.PgBounce
 			ok, err := c.Permit(ctx, cr)
 			if err != nil {
 				// Fail-closed: an unreadable Lease stops this CR's workers.
-				log.FromContext(ctx).Error(err, "schedule: claim sync", "cr", cr.Name)
+				log.Log.WithName("runtime.ownership").Error(err, "schedule: claim sync", "cr", cr.Name)
 				continue
 			}
 			if !ok {
@@ -432,9 +435,9 @@ func (c *OperatorClaims) recordClaim(ctx context.Context, cr *v1alpha1.PgBouncer
 		ClaimedAt:  &metav1.Time{Time: now},
 	}
 	if err := c.Client.Status().Patch(ctx, fresh, client.MergeFrom(base)); err != nil {
-		log.FromContext(ctx).Error(err, "claim: record status.operatorClaim", "cr", cr.Name)
+		log.Log.WithName("runtime.ownership").Error(err, "claim: record status.operatorClaim", "cr", cr.Name)
 	}
-	logging.Emit(log.FromContext(ctx).WithValues("cr", cr.Name), []logging.Event{{
+	logging.Emit(log.Log.WithName("runtime.ownership").WithValues("cr", cr.Name), []logging.Event{{
 		Summary: "operator claim acquired",
 		Detail:  "This operator Deployment now runs the CR's workers and writes.",
 		Attrs:   []any{"operatorID", c.OperatorID, "lease", leaseName},

@@ -34,6 +34,12 @@ spec:
                     type: string
                   imagePullPolicy:
                     type: string
+                  logFormat:
+                    default: plain
+                    enum:
+                    - plain
+                    - json
+                    type: string
                   pausePhaseTimeout:
                     type: string
                   podReclaimTimeout:

@@ -33,6 +33,9 @@ spec:
     # only when this CR must intentionally use another agent image.
     image: ""
     imagePullPolicy: IfNotPresent
+    # Agent init/sidecar output: plain for people, json for log pipelines.
+    # Changing this updates both role Pod templates and causes a rollout.
+    logFormat: plain
     # None keeps existing agent images, Rollout updates both role Deployments,
     # Smart updates reader first and writer after reader convergence.
     upgradePolicy: Rollout

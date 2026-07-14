@@ -83,6 +83,44 @@ func targetWorkloadPlan(cr *v1alpha1.PgBouncerAurora) control.WorkloadPlan {
 	return control.WorkloadPlan{Manage: true, Writer: intent, Reader: intent}
 }
 
+func TestRenderAgentLogFormat(t *testing.T) {
+	tests := []struct {
+		name   string
+		format v1alpha1.AgentLogFormat
+		want   string
+	}{
+		{name: "default", want: "--log-format=plain"},
+		{name: "plain", format: v1alpha1.AgentLogFormatPlain, want: "--log-format=plain"},
+		{name: "json", format: v1alpha1.AgentLogFormatJSON, want: "--log-format=json"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cr := sampleCR()
+			cr.Spec.Agent.LogFormat = tt.format
+			bundle, err := renderWorkloadBundle(cr, targetWorkloadPlan(cr))
+			if err != nil {
+				t.Fatalf("render workload bundle: %v", err)
+			}
+			for _, role := range bundle.roles {
+				containers := append(append([]corev1.Container(nil), role.deployment.Spec.Template.Spec.InitContainers...), role.deployment.Spec.Template.Spec.Containers...)
+				for _, name := range []string{"agent-init", "agent"} {
+					for _, container := range containers {
+						if container.Name == name && !slices.Contains(container.Args, tt.want) {
+							t.Fatalf("%s %s args = %v, want %s", role.role, name, container.Args, tt.want)
+						}
+					}
+				}
+			}
+		})
+	}
+
+	cr := sampleCR()
+	cr.Spec.Agent.LogFormat = "console"
+	if _, err := renderWorkloadBundle(cr, targetWorkloadPlan(cr)); err == nil {
+		t.Fatal("unsupported agent log format must fail before workload apply")
+	}
+}
+
 func readerDesired() contract.Desired {
 	return contract.Desired{
 		Role:         contract.RoleReader,

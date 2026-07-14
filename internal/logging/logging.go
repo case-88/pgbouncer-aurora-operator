@@ -72,8 +72,19 @@ func jsonEncoderConfig() zapcore.EncoderConfig {
 	cfg.MessageKey = "summary"
 	cfg.EncodeTime = zapcore.ISO8601TimeEncoder
 	cfg.EncodeDuration = zapcore.StringDurationEncoder
-	cfg.EncodeLevel = zapcore.LowercaseLevelEncoder
+	cfg.EncodeLevel = cappedJSONLevelEncoder
 	return cfg
+}
+
+func cappedJSONLevelEncoder(level zapcore.Level, encoder zapcore.PrimitiveArrayEncoder) {
+	zapcore.LowercaseLevelEncoder(cappedLevel(level), encoder)
+}
+
+func cappedLevel(level zapcore.Level) zapcore.Level {
+	if level >= zapcore.ErrorLevel {
+		return zapcore.ErrorLevel
+	}
+	return level
 }
 
 var bufferPool = buffer.NewPool()
@@ -194,14 +205,8 @@ func (e *plainEncoder) EncodeEntry(entry zapcore.Entry, fields []zapcore.Field) 
 }
 
 func levelLabel(level zapcore.Level) string {
-	switch {
-	case level >= zapcore.FatalLevel:
-		return "FATAL"
-	case level >= zapcore.PanicLevel:
-		return "PANIC"
-	case level >= zapcore.DPanicLevel:
-		return "DPANIC"
-	case level >= zapcore.ErrorLevel:
+	switch level = cappedLevel(level); {
+	case level == zapcore.ErrorLevel:
 		return "ERROR"
 	case level == zapcore.WarnLevel:
 		return "WARN"

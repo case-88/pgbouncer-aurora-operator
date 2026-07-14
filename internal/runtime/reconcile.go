@@ -85,12 +85,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// the Decision's ordered, durable steps; nothing here looks at the
 	// snapshot or assembles scenario order.
 	decision := control.Decide(snapshot)
+	reconcileLogger := log.FromContext(ctx).WithValues("cr", cr.Name)
+	rdsLogger := log.Log.WithName("observe.rds").WithValues("cr", cr.Name)
 	cacheWrite, cacheErr := apply.WriteRDSCache(ctx, r.applyClient(), cr, snapshot.RDS)
 	if cacheErr != nil {
 		// RDS cache persistence is supplementary. The current observation still
 		// reaches pure control, and a failure to cache it must not stall a
 		// failover or Blue/Green transition.
-		log.FromContext(ctx).Error(cacheErr, "write rds cache", "cr", cr.Name)
+		rdsLogger.Error(cacheErr, "write rds cache")
 	}
 	if r.Scheduler != nil && decision.Monitor.Next {
 		// A generic control output arms the next RequeueAfter pass with a
@@ -107,9 +109,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 	if cacheErr == nil {
-		logging.Emit(log.FromContext(ctx).WithValues("cr", cr.Name), observe.RDSCallEvents(cacheWrite.Prior, snapshot.RDS, cacheWrite.Next))
+		logging.Emit(rdsLogger, observe.RDSCallEvents(cacheWrite.Prior, snapshot.RDS, cacheWrite.Next))
 	}
-	logging.Emit(log.FromContext(ctx), decision.Events)
+	logging.Emit(reconcileLogger, decision.Events)
 	return ctrl.Result{RequeueAfter: decision.RequeueAfter}, nil
 }
 

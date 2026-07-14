@@ -120,7 +120,7 @@ func (w *RDSWorker) refresh(ctx context.Context, key types.NamespacedName) {
 	if w.Client == nil || w.RDS == nil {
 		return
 	}
-	logger := log.FromContext(ctx).WithValues("worker", "rds", "cr", key.Name)
+	logger := log.Log.WithName("observe.rds").WithValues("cr", key.Name)
 	cr := &v1alpha1.PgBouncerAurora{}
 	if err := w.Client.Get(ctx, key, cr); err != nil {
 		if !apierrors.IsNotFound(err) {

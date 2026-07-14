@@ -5,10 +5,14 @@ package runtime
 import (
 	"context"
 	"errors"
+	"io"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-logr/zapr"
+	"go.uber.org/zap/zapcore"
 	appsv1 "k8s.io/api/apps/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -24,8 +28,59 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
+
+func TestSharedLogFormatsExposeSourceAndCapHighLevels(t *testing.T) {
+	for _, format := range []logging.Format{logging.FormatPlain, logging.FormatJSON} {
+		for _, level := range []zapcore.Level{zapcore.DPanicLevel, zapcore.PanicLevel, zapcore.FatalLevel} {
+			output := encodeSyntheticLogEntry(t, format, "runtime.reconcile", level)
+			if format == logging.FormatPlain {
+				if !strings.Contains(output, "  ERROR  runtime.reconcile  ") {
+					t.Fatalf("plain %s output = %q", level, output)
+				}
+				continue
+			}
+			if !strings.Contains(output, `"level":"error"`) || !strings.Contains(output, `"source":"runtime.reconcile"`) {
+				t.Fatalf("json %s output = %q", level, output)
+			}
+		}
+	}
+}
+
+func encodeSyntheticLogEntry(t *testing.T, format logging.Format, source string, level zapcore.Level) string {
+	t.Helper()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("create log pipe: %v", err)
+	}
+	previous := os.Stderr
+	os.Stderr = writer
+	logger := logging.New(format, false).WithName(source)
+	os.Stderr = previous
+
+	underlier, ok := logger.GetSink().(zapr.Underlier)
+	if !ok {
+		t.Fatal("shared logger does not expose its zap underlier")
+	}
+	underlying := underlier.GetUnderlying()
+	entry := zapcore.Entry{Time: time.Unix(1752300000, 0), Level: level, LoggerName: underlying.Name(), Message: "test event"}
+	if err := underlying.Core().Write(entry, nil); err != nil {
+		t.Fatalf("write synthetic log entry: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close log writer: %v", err)
+	}
+	raw, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatalf("read log output: %v", err)
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatalf("close log reader: %v", err)
+	}
+	return string(raw)
+}
 
 // --watch-names: an empty list admits every CR; a non-empty list admits
 // exactly the named ones (the CR watch filter in SetupWithManager).

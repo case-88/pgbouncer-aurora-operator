@@ -134,6 +134,7 @@ func (s *Scheduler) Start(ctx context.Context) error {
 // then offers scheduled upgrade authorization, ordinary observation work,
 // and periodic RDS work. None of them creates an upgrade trigger.
 func (s *Scheduler) tick(ctx context.Context) {
+	ctx = log.IntoContext(ctx, log.Log.WithName("runtime.schedule"))
 	now := s.now()
 	crs, err := s.list(ctx)
 	if err != nil {
