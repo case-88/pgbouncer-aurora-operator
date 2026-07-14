@@ -150,11 +150,10 @@ func DecideEvidence(s observe.Snapshot) EvidenceVerdict {
 	return verdict
 }
 
-// agreedReaders lists the reader candidates from the available sources,
-// excluding the writer. SQL discovery's list leads; on SQL absence the
-// RDS instance list stands in. A reader the monitor saw unreachable stays
-// in the list here — removal timing is the reader scenario's call, with
-// its own streaks and thresholds.
+// agreedReaders lists reader candidates from SQL discovery, excluding the
+// writer. RDS instance metadata never stands in for SQL membership. A reader
+// the monitor saw unreachable stays in the list here; removal timing belongs
+// to the reader scenario's explicit gates and thresholds.
 func agreedReaders(s observe.Snapshot, writer string) []string {
 	var candidates []string
 	switch {

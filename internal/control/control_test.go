@@ -3078,8 +3078,8 @@ func TestMonitorOnlyPassContinuesOpenFailoverWithoutRDSRearbitration(t *testing.
 	if got := d.Reader.Desired.BackendHosts; !d.Reader.Publish || !reflect.DeepEqual(got, []string{"db-0.abc.example", "db-1.abc.example"}) {
 		t.Fatalf("the window's one reader swap was not preserved: %+v", d.Reader)
 	}
-	if d.Report.Topology.Writer != "db-2" || d.Report.Topology.Confidence != ConfidenceConfirmed {
-		t.Fatalf("monitor-only RDS cache rewrote durable topology: %+v", d.Report.Topology)
+	if d.Report.Topology.Writer != "db-2" || d.Report.Topology.Confidence != ConfidenceUnknown {
+		t.Fatalf("monitor-only pass must preserve routing but report missing evidence: %+v", d.Report.Topology)
 	}
 }
 

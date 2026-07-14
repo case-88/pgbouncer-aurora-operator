@@ -15,7 +15,7 @@ import (
 // apply only stamps published generations on top of this projection.
 func buildReport(s observe.Snapshot, d Decision, writer WriterVerdict, readers ReaderVerdict, blueGreen BlueGreenVerdict, health HealthVerdict, fallback v1alpha1.FallbackStatus, readerSet v1alpha1.ReaderSetStatus) v1alpha1.PgBouncerAuroraStatus {
 	cachedWriter, cachedReaders := reportTopologyCache(s, d.Evidence, readers)
-	reportedEvidence := reportTopologyEvidence(s, d.Evidence)
+	reportedEvidence := d.Evidence
 	projectedBlueGreen := blueGreenStatus(s, blueGreen)
 	return v1alpha1.PgBouncerAuroraStatus{
 		ObservedGeneration: s.Resource.Generation,
@@ -44,22 +44,6 @@ func buildReport(s observe.Snapshot, d Decision, writer WriterVerdict, readers R
 		AgentUpgrade:   projectAgentUpgrade(s, d.Upgrade),
 		Conditions:     reportConditions(s, reportedEvidence, fallback, d.Contract),
 	}
-}
-
-// reportTopologyEvidence preserves the last committed topology assessment on
-// a pass where SQL discovery did not run and auxiliary RDS evidence was not
-// accepted. "Not scheduled" is not a failed discovery and must not turn a
-// monitor/watch pass into Unknown or replace a prior disagreement record.
-func reportTopologyEvidence(s observe.Snapshot, evidence EvidenceVerdict) EvidenceVerdict {
-	if s.Discovery.Ran || proceedable(evidence) || s.Resource == nil {
-		return evidence
-	}
-	reported := evidence
-	if prior := s.Resource.Status.Topology.Confidence; prior != "" {
-		reported.Confidence = prior
-	}
-	reported.Conflicts = append([]string(nil), s.Resource.Status.Topology.Conflicts...)
-	return reported
 }
 
 func reportTransition(s observe.Snapshot, transition TopologyTransition) v1alpha1.TransitionStatus {
