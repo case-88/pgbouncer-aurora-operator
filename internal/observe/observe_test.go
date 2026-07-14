@@ -274,7 +274,7 @@ func TestParseReplicaRowsSplitsWriterAndReaders(t *testing.T) {
 		{ServerID: "db-0", SessionID: "session-a", LastUpdate: now},
 		{ServerID: "db-2", SessionID: "session-b", LastUpdate: now},
 	}
-	got := parseReplicaRows(rows, "abc.region.rds.amazonaws.com", 5432, now)
+	got := parseReplicaRows(rows, "db-1", "abc.region.rds.amazonaws.com", 5432, now)
 	if got.Writer != "db-1" {
 		t.Fatalf("writer = %q", got.Writer)
 	}
@@ -297,7 +297,7 @@ func TestParseReplicaRowsDropsStaleRows(t *testing.T) {
 		{ServerID: "db-1", SessionID: masterSessionID, LastUpdate: now},
 		{ServerID: "db-old", SessionID: "session-x", LastUpdate: now.Add(-2 * time.Minute)},
 	}
-	got := parseReplicaRows(rows, "abc.example", 5432, now)
+	got := parseReplicaRows(rows, "db-1", "abc.example", 5432, now)
 	if len(got.Readers) != 0 {
 		t.Fatalf("stale row must be dropped: %v", got.Readers)
 	}
@@ -309,7 +309,7 @@ func TestParseReplicaRowsDropsStaleRows(t *testing.T) {
 func TestParseReplicaRowsWithoutFreshTimestampKeepsRow(t *testing.T) {
 	got := parseReplicaRows([]replicaRow{
 		{ServerID: "db-1", SessionID: masterSessionID},
-	}, "abc.example", 5432, time.Unix(1752300000, 0))
+	}, "db-1", "abc.example", 5432, time.Unix(1752300000, 0))
 	if got.Writer != "db-1" {
 		t.Fatalf("a row without a timestamp must be kept: %+v", got)
 	}
@@ -343,14 +343,27 @@ func TestParseReplicaRowsChoosesNewestDuplicateMasterDeterministically(t *testin
 		{ServerID: "db-reader", SessionID: "reader-session", LastUpdate: now},
 		{ServerID: "db-new", SessionID: masterSessionID, LastUpdate: now},
 	}
-	forward := parseReplicaRows(rows, "abc.example", 5432, now)
-	reversed := parseReplicaRows([]replicaRow{rows[2], rows[1], rows[0]}, "abc.example", 5432, now)
+	forward := parseReplicaRows(rows, "db-new", "abc.example", 5432, now)
+	reversed := parseReplicaRows([]replicaRow{rows[2], rows[1], rows[0]}, "db-new", "abc.example", 5432, now)
 
 	if forward.Writer != "db-new" || reversed.Writer != "db-new" {
 		t.Fatalf("newest MASTER_SESSION_ID row must win: forward=%q reversed=%q", forward.Writer, reversed.Writer)
 	}
 	if !reflect.DeepEqual(forward.Readers, []string{"db-reader"}) || !reflect.DeepEqual(forward, reversed) {
 		t.Fatalf("duplicate master parsing must be order-independent: forward=%+v reversed=%+v", forward, reversed)
+	}
+}
+
+func TestParseReplicaRowsPrefersAnsweringMasterWithNullTimestamp(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	rows := []replicaRow{
+		{ServerID: "db-old", SessionID: masterSessionID, LastUpdate: now},
+		{ServerID: "db-new", SessionID: masterSessionID},
+	}
+
+	got := parseReplicaRows(rows, "db-new", "abc.example", 5432, now)
+	if got.Writer != "db-new" {
+		t.Fatalf("the answering master must win despite its NULL timestamp: %q", got.Writer)
 	}
 }
 
