@@ -515,6 +515,118 @@ func newClaims(c client.Client, operatorID string, now *time.Time) *OperatorClai
 	}
 }
 
+func TestOperatorClaimsForgetUnseenRemovesDeletedAndRecreatedEntries(t *testing.T) {
+	key := types.NamespacedName{Namespace: "default", Name: "sample"}
+	claims := &OperatorClaims{
+		held:        map[types.NamespacedName]claimRecord{key: {uid: "old", at: time.Now()}},
+		denied:      map[types.NamespacedName]claimRecord{key: {uid: "old", at: time.Now()}},
+		lastAttempt: map[types.NamespacedName]claimRecord{key: {uid: "old", at: time.Now()}},
+	}
+
+	claims.ForgetUnseen([]v1alpha1.PgBouncerAurora{{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "default", Name: "sample", UID: "new",
+	}}})
+	if len(claims.held) != 0 || len(claims.denied) != 0 || len(claims.lastAttempt) != 0 {
+		t.Fatalf("same-name replacement must clear all old claim records: held=%v denied=%v attempts=%v", claims.held, claims.denied, claims.lastAttempt)
+	}
+
+	claims.held[key] = claimRecord{uid: "new", at: time.Now()}
+	claims.denied[key] = claimRecord{uid: "new", at: time.Now()}
+	claims.lastAttempt[key] = claimRecord{uid: "new", at: time.Now()}
+	claims.ForgetUnseen(nil)
+	if len(claims.held) != 0 || len(claims.denied) != 0 || len(claims.lastAttempt) != 0 {
+		t.Fatalf("deleted CR must clear all claim records: held=%v denied=%v attempts=%v", claims.held, claims.denied, claims.lastAttempt)
+	}
+}
+
+func TestSchedulerForgetUnseenClearsEveryKeyedMap(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	key := types.NamespacedName{Namespace: "default", Name: "sample"}
+	oldUID := apitypes.UID("old")
+	s := &Scheduler{
+		lastEnqueue:         map[types.NamespacedName]time.Time{key: now},
+		lastDiscovery:       map[types.NamespacedName]time.Time{key: now},
+		lastMonitor:         map[types.NamespacedName]time.Time{key: now},
+		observationTriggers: map[types.NamespacedName]observe.ObservationTrigger{key: {MonitorDue: true}},
+		upgradeTriggers:     map[types.NamespacedName]observe.UpgradeTrigger{key: {Kind: observe.UpgradeTriggerCron}},
+		upgradeSchedules:    map[types.NamespacedName]upgradeSchedule{key: {expression: "* * * * *"}},
+		trackedUIDs:         map[types.NamespacedName]types.UID{key: oldUID},
+	}
+
+	s.forgetUnseen([]v1alpha1.PgBouncerAurora{{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "default", Name: "sample", UID: "new",
+	}}})
+	if _, ok := s.lastEnqueue[key]; ok {
+		t.Fatal("lastEnqueue survived a UID replacement")
+	}
+	if _, ok := s.lastDiscovery[key]; ok {
+		t.Fatal("lastDiscovery survived a UID replacement")
+	}
+	if _, ok := s.lastMonitor[key]; ok {
+		t.Fatal("lastMonitor survived a UID replacement")
+	}
+	if _, ok := s.observationTriggers[key]; ok {
+		t.Fatal("observation trigger survived a UID replacement")
+	}
+	if _, ok := s.upgradeTriggers[key]; ok {
+		t.Fatal("upgrade trigger survived a UID replacement")
+	}
+	if _, ok := s.upgradeSchedules[key]; ok {
+		t.Fatal("upgrade schedule survived a UID replacement")
+	}
+	if got := s.trackedUIDs[key]; got != "new" {
+		t.Fatalf("replacement UID was not tracked: %q", got)
+	}
+
+	s.forgetUnseen(nil)
+	if len(s.trackedUIDs) != 0 {
+		t.Fatalf("deleted CR remained tracked: %v", s.trackedUIDs)
+	}
+}
+
+func TestSchedulerCronCalculationAndAuthorizationAreSeparate(t *testing.T) {
+	now := time.Date(2026, time.July, 14, 1, 0, 10, 0, time.UTC)
+	cr := v1alpha1.PgBouncerAurora{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sample"},
+		Spec: v1alpha1.PgBouncerAuroraSpec{Agent: v1alpha1.AgentSpec{
+			UpgradePolicy: v1alpha1.AgentUpgradeSmart,
+			UpgradeWindow: "* * * * *",
+		}},
+	}
+	key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
+	s := &Scheduler{ManagerSelf: readyManagerSelf()}
+	s.initializeUpgradeLifecycle(context.Background(), nil, now)
+
+	if due := s.calculateCronUpgradeTriggers(context.Background(), []v1alpha1.PgBouncerAurora{cr}, now); len(due) != 0 {
+		t.Fatalf("schedule registration must not be due: %d", len(due))
+	}
+	due := s.calculateCronUpgradeTriggers(context.Background(), []v1alpha1.PgBouncerAurora{cr}, now.Add(50*time.Second))
+	if len(due) != 1 {
+		t.Fatalf("one elapsed occurrence must be calculated: %d", len(due))
+	}
+	if got := s.TakeUpgradeTrigger(key); got.Kind != observe.UpgradeTriggerNone {
+		t.Fatalf("calculation must not create an upgrade trigger: %q", got.Kind)
+	}
+	select {
+	case <-s.channel():
+		t.Fatal("calculation must not enqueue a reconcile")
+	default:
+	}
+
+	s.authorizeCronUpgradeTriggers(context.Background(), due, now.Add(50*time.Second))
+	if got := s.TakeUpgradeTrigger(key); got.Kind != observe.UpgradeTriggerCron {
+		t.Fatalf("authorization trigger = %q, want Cron", got.Kind)
+	}
+	select {
+	case event := <-s.channel():
+		if event.Object.GetName() != cr.Name {
+			t.Fatalf("authorization enqueued %q, want %q", event.Object.GetName(), cr.Name)
+		}
+	default:
+		t.Fatal("authorization must enqueue a reconcile")
+	}
+}
+
 // (2) Two operator Deployment identities over one CR: exactly one performs
 // the CR's work; the other skips — both in the pump permit and in the
 // scheduler's claim gate.
@@ -534,14 +646,13 @@ func TestClaimTwoIdentitiesOneHolder(t *testing.T) {
 		t.Fatalf("a foreign valid claim must be skipped without error: held=%v err=%v", held, err)
 	}
 
-	// The scheduler gate mirrors the permit: only the holder keeps the CR.
-	sa := &Scheduler{Claims: a, Now: func() time.Time { return now }}
-	sb := &Scheduler{Claims: b, Now: func() time.Time { return now }}
-	if got := sa.claimedOnly(context.Background(), []v1alpha1.PgBouncerAurora{*cr}, now); len(got) != 1 {
-		t.Fatalf("the holder's scheduler must keep the CR: %d", len(got))
+	// The scheduler uses the ownership subsystem's filter: only the holder
+	// keeps the CR.
+	if got := a.FilterHeld(context.Background(), []v1alpha1.PgBouncerAurora{*cr}, now); len(got) != 1 {
+		t.Fatalf("the holder's claim filter must keep the CR: %d", len(got))
 	}
-	if got := sb.claimedOnly(context.Background(), []v1alpha1.PgBouncerAurora{*cr}, now); len(got) != 0 {
-		t.Fatalf("a non-holder's scheduler must drop the CR: %d", len(got))
+	if got := b.FilterHeld(context.Background(), []v1alpha1.PgBouncerAurora{*cr}, now); len(got) != 0 {
+		t.Fatalf("a non-holder's claim filter must drop the CR: %d", len(got))
 	}
 
 	// status.operatorClaim records the holder, not the skipper.
@@ -733,9 +844,8 @@ func TestClaimAPIErrorFailsClosed(t *testing.T) {
 	if held, err := a.Permit(context.Background(), cr); err == nil || held {
 		t.Fatalf("an unreadable lease must fail closed: held=%v err=%v", held, err)
 	}
-	s := &Scheduler{Claims: a, Now: func() time.Time { return now.Add(DefaultClaimRenew + time.Second) }}
-	if got := s.claimedOnly(context.Background(), []v1alpha1.PgBouncerAurora{*cr}, now.Add(DefaultClaimRenew+time.Second)); len(got) != 0 {
-		t.Fatalf("the scheduler must drop a CR whose claim cannot be read: %d", len(got))
+	if got := a.FilterHeld(context.Background(), []v1alpha1.PgBouncerAurora{*cr}, now.Add(DefaultClaimRenew+time.Second)); len(got) != 0 {
+		t.Fatalf("the claim filter must drop a CR whose claim cannot be read: %d", len(got))
 	}
 }
 
@@ -813,7 +923,7 @@ func TestClaimSkipsCRsOutsideWatchScope(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
-	held := s.claimedOnly(context.Background(), crs, now)
+	held := claims.FilterHeld(context.Background(), crs, now)
 	if len(held) != 1 || held[0].Name != "sample" {
 		t.Fatalf("only the in-scope CR may be claimed: %+v", held)
 	}

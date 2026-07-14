@@ -23,6 +23,7 @@ var fixed = []string{
 	"internal/apply/apply.go",
 	"internal/apply/apply_test.go",
 	"internal/apply/config.go",
+	"internal/apply/render.go",
 	"internal/apply/status.go",
 	"internal/apply/workload.go",
 	"internal/contract/contract.go",

@@ -729,3 +729,42 @@ func emptyTimeAsNil(m map[string]metav1.Time) map[string]metav1.Time {
 	}
 	return m
 }
+
+func earliestMissingSince(missing map[string]metav1.Time) time.Time {
+	var earliest time.Time
+	for _, since := range missing {
+		if since.Time.IsZero() || (!earliest.IsZero() && !since.Time.Before(earliest)) {
+			continue
+		}
+		earliest = since.Time
+	}
+	return earliest
+}
+
+func fallbackTransitionReason(phase v1alpha1.FallbackPhase) string {
+	switch phase {
+	case v1alpha1.FallbackEntering:
+		return "reader fallback is entering"
+	case v1alpha1.FallbackActive:
+		return "reader fallback routes to the writer"
+	case v1alpha1.FallbackExiting:
+		return "reader fallback is exiting"
+	default:
+		return "reader fallback is active"
+	}
+}
+
+func readerSetTransitionReason(phase ReaderSetPhase) string {
+	switch phase {
+	case ReaderSetVerifying:
+		return "reader removal debounce is in progress"
+	case ReaderSetPublishing:
+		return "reader backend list is publishing"
+	case ReaderSetActive:
+		return "reader backend list changed"
+	case ReaderSetRemoved:
+		return "reader backend was removed"
+	default:
+		return "reader set transition is active"
+	}
+}

@@ -247,6 +247,61 @@ func (c *OperatorClaims) SyncDue(key types.NamespacedName, uid types.UID, now ti
 	return !ok || last.uid != uid || now.Sub(last.at) >= c.renewInterval()
 }
 
+// FilterHeld is the scheduler-facing claim boundary. It keeps Lease
+// synchronization, fail-closed handling, and the local claim cache in the
+// ownership subsystem so scheduler only works with the CRs it may schedule.
+func (c *OperatorClaims) FilterHeld(ctx context.Context, crs []v1alpha1.PgBouncerAurora, now time.Time) []v1alpha1.PgBouncerAurora {
+	c.ForgetUnseen(crs)
+	held := make([]v1alpha1.PgBouncerAurora, 0, len(crs))
+	for i := range crs {
+		cr := &crs[i]
+		key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
+		if c.SyncDue(key, cr.UID, now) {
+			ok, err := c.Permit(ctx, cr)
+			if err != nil {
+				// Fail-closed: an unreadable Lease stops this CR's workers.
+				log.FromContext(ctx).Error(err, "schedule: claim sync", "cr", cr.Name)
+				continue
+			}
+			if !ok {
+				continue
+			}
+		} else if !c.StillHeld(key, cr.UID) {
+			continue
+		}
+		held = append(held, *cr)
+	}
+	return held
+}
+
+// ForgetUnseen removes local claim facts for deleted CRs and for a same-name
+// replacement with a new UID. The Lease remains the source of truth; this
+// only prevents process memory from retaining a dead object's cache entry.
+func (c *OperatorClaims) ForgetUnseen(crs []v1alpha1.PgBouncerAurora) {
+	seen := make(map[types.NamespacedName]types.UID, len(crs))
+	for i := range crs {
+		cr := &crs[i]
+		seen[types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}] = cr.UID
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key, record := range c.held {
+		if uid, exists := seen[key]; !exists || uid != record.uid {
+			delete(c.held, key)
+		}
+	}
+	for key, record := range c.denied {
+		if uid, exists := seen[key]; !exists || uid != record.uid {
+			delete(c.denied, key)
+		}
+	}
+	for key, record := range c.lastAttempt {
+		if uid, exists := seen[key]; !exists || uid != record.uid {
+			delete(c.lastAttempt, key)
+		}
+	}
+}
+
 // claim is the one Lease round: read, then create/renew/take over per the
 // allowed transitions. Update conflicts get one bounded retry; any remaining
 // API error is fail-closed.

@@ -760,3 +760,46 @@ func copyWritableGreenWriter(in *v1alpha1.GreenWriterWritableStatus) *v1alpha1.G
 	out := *in
 	return &out
 }
+
+// blueGreenStatus projects the blue/green verdict; the coordinate fields
+// and SwitchedAt double as the durable window record.
+func blueGreenStatus(s observe.Snapshot, bg BlueGreenVerdict) v1alpha1.BlueGreenStatus {
+	status := v1alpha1.BlueGreenStatus{
+		Phase:               bg.Phase,
+		Source:              bg.Source,
+		PhysicalTarget:      bg.PhysicalTarget,
+		CommittedCoordinate: bg.Committed,
+		Green:               projectGreen(s),
+		WritableGreenWriter: projectWritableGreenWriter(s, bg),
+	}
+	if !bg.SwitchedAt.IsZero() {
+		switchedAt := metav1.NewTime(bg.SwitchedAt)
+		status.SwitchedAt = &switchedAt
+	}
+	return status
+}
+
+func blueGreenTransitionReason(phase BlueGreenPhase) string {
+	switch phase {
+	case BlueGreenPrepared:
+		return "blue/green deployment is prepared"
+	case BlueGreenSuspected:
+		return "blue/green switch is suspected"
+	case BlueGreenConfirmed:
+		return "blue/green switch is confirmed"
+	case BlueGreenSwitching:
+		return "blue/green backends are switching"
+	case BlueGreenHolding:
+		return "blue/green writer is held"
+	case BlueGreenResuming:
+		return "blue/green writer is resuming"
+	case BlueGreenWaiting:
+		return "blue/green waits for the source writer"
+	case BlueGreenSettling:
+		return "blue/green coordinates are settling"
+	case BlueGreenCompleted:
+		return "blue/green switch completed"
+	default:
+		return "blue/green transition is active"
+	}
+}

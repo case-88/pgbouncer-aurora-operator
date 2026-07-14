@@ -19,6 +19,9 @@ package control
 import (
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
@@ -429,4 +432,40 @@ func keepPublished(published observe.RolePublished) RoleTarget {
 		return RoleTarget{}
 	}
 	return RoleTarget{Publish: true, Desired: published.Desired}
+}
+
+// failoverStatus projects the failover verdict; OldWriter/SwitchedAt
+// double as the durable window record.
+func failoverStatus(writer WriterVerdict) v1alpha1.FailoverStatus {
+	status := v1alpha1.FailoverStatus{
+		Phase:     writer.Phase,
+		OldWriter: writer.OldWriter,
+		NewWriter: writer.NewWriter,
+	}
+	if !writer.SwitchedAt.IsZero() {
+		switchedAt := metav1.NewTime(writer.SwitchedAt)
+		status.SwitchedAt = &switchedAt
+	}
+	return status
+}
+
+func failoverTransitionReason(phase FailoverPhase) string {
+	switch phase {
+	case FailoverDetected:
+		return "writer change awaits corroboration"
+	case FailoverSwitching:
+		return "writer failover is switching"
+	case FailoverWaiting:
+		return "writer failover waits for recovery"
+	case FailoverSettling:
+		return "writer failover is settling"
+	case FailoverSettled:
+		return "writer failover is settled"
+	case FailoverHeld:
+		return "writer routing is held"
+	case FailoverPublishing:
+		return "writer backend is publishing"
+	default:
+		return "writer failover is active"
+	}
 }

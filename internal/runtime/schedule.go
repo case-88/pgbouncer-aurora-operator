@@ -71,6 +71,10 @@ type Scheduler struct {
 	lifecycle        upgradeLifecycle
 	upgradeTriggers  map[types.NamespacedName]observe.UpgradeTrigger
 	upgradeSchedules map[types.NamespacedName]upgradeSchedule
+	// trackedUIDs lets cleanup distinguish a deleted CR from a same-name
+	// replacement. Every other map above is process-local pacing only and
+	// must not leak either object's state into the replacement.
+	trackedUIDs map[types.NamespacedName]types.UID
 }
 
 type upgradeLifecycle uint8
@@ -136,44 +140,22 @@ func (s *Scheduler) tick(ctx context.Context) {
 		log.FromContext(ctx).Error(err, "schedule: list CRs")
 		return
 	}
-	// Runtime ownership gate: renew/acquire claims on their own
-	// cadence, then run every scheduled worker only for the CRs this
-	// operator holds. A foreign or unclaimable CR gets no enqueue, no RDS
-	// spend, and no status write from this Deployment.
-	crs = s.claimedOnly(ctx, crs, now)
+	// Clear process-local pacing state before filtering foreign CRs: a CR that
+	// is merely held elsewhere is still present and keeps its schedule state;
+	// only deletion or a replacement UID resets it.
+	s.forgetUnseen(crs)
+	// Runtime ownership gate: renew/acquire claims on their own cadence, then
+	// run every scheduled worker only for CRs this operator holds. A foreign
+	// or unclaimable CR gets no enqueue, no RDS spend, and no status write.
+	if s.Claims != nil {
+		crs = s.Claims.FilterHeld(ctx, crs, now)
+	}
 	s.initializeUpgradeLifecycle(ctx, crs, now)
 	s.enqueueCronUpgradeTriggers(ctx, crs, now)
 	s.enqueueDue(crs, now)
 	if s.RDSWorker != nil {
 		s.RDSWorker.Offer(crs)
 	}
-}
-
-// claimedOnly synchronizes the ownership claims — at most one Lease round per
-// CR per renew interval — and filters to the CRs this operator holds. Without
-// a claim manager every CR passes through (single-operator deployment).
-func (s *Scheduler) claimedOnly(ctx context.Context, crs []v1alpha1.PgBouncerAurora, now time.Time) []v1alpha1.PgBouncerAurora {
-	if s.Claims == nil {
-		return crs
-	}
-	held := make([]v1alpha1.PgBouncerAurora, 0, len(crs))
-	for i := range crs {
-		cr := &crs[i]
-		key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
-		if s.Claims.SyncDue(key, cr.UID, now) {
-			if ok, err := s.Claims.Permit(ctx, cr); err != nil {
-				// Fail-closed: an unreadable Lease stops this CR's workers.
-				log.FromContext(ctx).Error(err, "schedule: claim sync", "cr", cr.Name)
-				continue
-			} else if !ok {
-				continue
-			}
-		} else if !s.Claims.StillHeld(key, cr.UID) {
-			continue
-		}
-		held = append(held, *cr)
-	}
-	return held
 }
 
 func (s *Scheduler) now() time.Time {
@@ -254,10 +236,20 @@ func (s *Scheduler) observeManagerSelf(ctx context.Context) observe.ManagerSelfO
 // newly seen CR never replays the current cron minute. A late tick coalesces
 // missed occurrences into one authorization rather than replaying a burst.
 func (s *Scheduler) enqueueCronUpgradeTriggers(ctx context.Context, crs []v1alpha1.PgBouncerAurora, now time.Time) {
+	due := s.calculateCronUpgradeTriggers(ctx, crs, now)
+	if len(due) == 0 {
+		return
+	}
+	s.authorizeCronUpgradeTriggers(ctx, due, now)
+}
+
+// calculateCronUpgradeTriggers parses and advances the per-CR cron cursor.
+// It returns due CRs without creating a runtime trigger or enqueue event.
+func (s *Scheduler) calculateCronUpgradeTriggers(ctx context.Context, crs []v1alpha1.PgBouncerAurora, now time.Time) []v1alpha1.PgBouncerAurora {
 	s.mu.Lock()
 	if s.lifecycle != upgradeLifecycleRunning {
 		s.mu.Unlock()
-		return
+		return nil
 	}
 	if s.upgradeSchedules == nil {
 		s.upgradeSchedules = map[types.NamespacedName]upgradeSchedule{}
@@ -321,10 +313,12 @@ func (s *Scheduler) enqueueCronUpgradeTriggers(ctx context.Context, crs []v1alph
 		}
 	}
 	s.mu.Unlock()
-	if len(due) == 0 {
-		return
-	}
+	return due
+}
 
+// authorizeCronUpgradeTriggers turns due occurrences into one-shot runtime
+// authority after the leader self-readiness gate passes.
+func (s *Scheduler) authorizeCronUpgradeTriggers(ctx context.Context, due []v1alpha1.PgBouncerAurora, now time.Time) {
 	manager := s.observeManagerSelf(ctx)
 	if !manager.CanAuthorizeUpgrade() {
 		// The occurrence is deliberately not replayed later from an ordinary
@@ -439,6 +433,39 @@ func (s *Scheduler) list(ctx context.Context) ([]v1alpha1.PgBouncerAurora, error
 		}
 	}
 	return scoped, nil
+}
+
+// forgetUnseen drops process-local scheduler state only when a scoped CR
+// disappears or is recreated with a different UID. It deliberately runs
+// before claim filtering: a foreign-but-existing CR is not deleted state.
+func (s *Scheduler) forgetUnseen(crs []v1alpha1.PgBouncerAurora) {
+	seen := make(map[types.NamespacedName]types.UID, len(crs))
+	for i := range crs {
+		cr := &crs[i]
+		seen[types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}] = cr.UID
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.trackedUIDs == nil {
+		s.trackedUIDs = map[types.NamespacedName]types.UID{}
+	}
+	forget := func(key types.NamespacedName) {
+		delete(s.lastEnqueue, key)
+		delete(s.lastDiscovery, key)
+		delete(s.lastMonitor, key)
+		delete(s.observationTriggers, key)
+		delete(s.upgradeTriggers, key)
+		delete(s.upgradeSchedules, key)
+	}
+	for key, uid := range s.trackedUIDs {
+		if currentUID, exists := seen[key]; !exists || currentUID != uid {
+			forget(key)
+			delete(s.trackedUIDs, key)
+		}
+	}
+	for key, uid := range seen {
+		s.trackedUIDs[key] = uid
+	}
 }
 
 // enqueueDue offers a reconcile when either independent steady cadence is
