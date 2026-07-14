@@ -672,14 +672,7 @@ func readerTargetFromHosts(s observe.Snapshot, hosts []string, writer RoleTarget
 	}
 	return RoleTarget{
 		Publish: true,
-		Desired: contract.Desired{
-			Role:         contract.RoleReader,
-			BackendHosts: hosts,
-			BackendPort:  backendPort(s),
-			ApplyMode:    contract.ApplyModeReload,
-			Settings:     mergedSettings(s.Resource, contract.RoleReader),
-			Database:     mergedDatabase(s.Resource, contract.RoleReader),
-		},
+		Desired: desiredForRole(s, contract.RoleReader, hosts, contract.ApplyModeReload),
 	}
 }
 

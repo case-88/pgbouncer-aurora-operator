@@ -25,14 +25,13 @@ func main() {
 	var cfg agent.Config
 	var initMode bool
 	var resyncInterval, statsInterval, statsTimeout time.Duration
+	cfg.UserlistPath = contract.AuthFilePath
 	flag.BoolVar(&initMode, "init", false,
 		"render the first config and generation marker, then exit (init container)")
 	flag.StringVar(&cfg.ConfigMapName, "configmap", "",
 		"role ConfigMap (local-run fallback; in-cluster the DESIRED_CONFIGMAP env wins)")
 	flag.StringVar(&cfg.ConfigPath, "config-path", "/etc/pgbouncer/pgbouncer.ini",
 		"where the rendered ini is written for PgBouncer")
-	flag.StringVar(&cfg.UserlistPath, "userlist-path", "/etc/pgbouncer/userlist.txt",
-		"fallback userlist path (used until the desired payload sets auth_file)")
 	// The marker must live on the volume shared by the init and sidecar
 	// containers (the config emptyDir at /etc/pgbouncer) so the sidecar can
 	// read the generation the init wrote; a dotfile so PgBouncer ignores it.
@@ -41,7 +40,7 @@ func main() {
 	flag.StringVar(&cfg.AdminSocketDir, "admin-socket-dir", contract.SocketDir,
 		"PgBouncer Unix admin socket directory (the agent connects here; no TCP)")
 	flag.StringVar(&cfg.AdminHost, "admin-host", "127.0.0.1", "TCP admin host (local-run fallback when no socket dir)")
-	flag.IntVar(&cfg.AdminPort, "admin-port", 6432, "PgBouncer admin port")
+	flag.IntVar(&cfg.AdminPort, "admin-port", int(contract.DefaultListenPort), "PgBouncer admin port")
 	flag.StringVar(&cfg.AdminUser, "admin-user", "pgbouncer", "PgBouncer admin user")
 	flag.StringVar(&cfg.AdminDatabase, "admin-database", "pgbouncer", "PgBouncer admin pseudo-database")
 	flag.IntVar(&cfg.AdminConnections, "admin-connections", 3, "admin pool size (forced up to 3: PAUSE + sweep + checks)")

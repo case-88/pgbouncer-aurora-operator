@@ -308,16 +308,24 @@ func backendPort(s observe.Snapshot) int32 {
 	return 5432
 }
 
-// mergedSettings merges the [pgbouncer] section common -> role override
-// . Auth defaults and the admin_users/stats_users merge are
-// the agent's render concern (it reads the manager Secret), not the operator's.
-func mergedSettings(cr *v1alpha1.PgBouncerAurora, role string) map[string]string {
-	return cr.Spec.PgBouncer.ConfigForRole(role).PgBouncer
-}
-
-// mergedDatabase merges the wildcard database options common -> role.
-func mergedDatabase(cr *v1alpha1.PgBouncerAurora, role string) map[string]string {
-	return cr.Spec.PgBouncer.ConfigForRole(role).Database
+// desiredForRole wraps a control-selected role target with the CR's pure
+// common -> role config merge. Runtime defaults and protected-key validation
+// belong to contract/apply; control only assembles the complete desired fact.
+func desiredForRole(s observe.Snapshot, role string, hosts []string, mode string) contract.Desired {
+	config := s.Resource.Spec.PgBouncer.ConfigForRole(role)
+	if len(config.Databases) == 0 {
+		config.Databases = map[string]map[string]string{"*": {}}
+	}
+	return contract.Desired{
+		Role:         role,
+		BackendHosts: append([]string(nil), hosts...),
+		BackendPort:  backendPort(s),
+		ApplyMode:    mode,
+		Settings:     config.PgBouncer,
+		Databases:    config.Databases,
+		Users:        config.Users,
+		Peers:        config.Peers,
+	}
 }
 
 // projectStatus composes the status projection from the snapshot and the

@@ -4,6 +4,7 @@ package apply
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -68,7 +69,7 @@ func sampleCR() *v1alpha1.PgBouncerAurora {
 			PgBouncer: v1alpha1.PgBouncerSpec{
 				Image:        "pgbouncer:test",
 				WorkloadSpec: v1alpha1.WorkloadSpec{Replicas: &common},
-				Reader:       v1alpha1.RoleOverrideSpec{WorkloadSpec: v1alpha1.WorkloadSpec{Replicas: &readers}},
+				Reader:       v1alpha1.RoleOverrideSpec{Replicas: &readers},
 			},
 		},
 	}
@@ -266,6 +267,11 @@ func TestRenderedSidecarWiring(t *testing.T) {
 	cr := sampleCR()
 	cr.Spec.Secrets.Manager = "sample-manager"
 	cr.Spec.Secrets.User = "sample-userlist"
+	cr.Spec.PgBouncer.Config.PgBouncer = map[string]string{
+		"listen_port":      "32133",
+		"unix_socket_dir":  "/run/pgbouncer-admin",
+		"unix_socket_mode": "0777",
+	}
 	cr.Spec.Agent.ImagePullPolicy = corev1.PullAlways
 	cr.Spec.Agent.Resources = corev1.ResourceRequirements{
 		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("50m")},
@@ -326,6 +332,15 @@ func TestRenderedSidecarWiring(t *testing.T) {
 	// pgbouncer.
 	for _, c := range []string{"agent-init", "agent"} {
 		agentContainer := container(c)
+		if len(agentContainer.Command) != 1 || agentContainer.Command[0] != "/agent" {
+			t.Fatalf("%s command = %v, want /agent", c, agentContainer.Command)
+		}
+		if !slices.Contains(agentContainer.Args, "--admin-port=32133") {
+			t.Fatalf("%s args = %v, want effective PgBouncer admin port", c, agentContainer.Args)
+		}
+		if !slices.Contains(agentContainer.Args, "--admin-socket-dir=/run/pgbouncer-admin") {
+			t.Fatalf("%s args = %v, want effective PgBouncer admin socket dir", c, agentContainer.Args)
+		}
 		if agentContainer.ImagePullPolicy != corev1.PullAlways || agentContainer.Resources.Requests.Cpu().String() != "50m" {
 			t.Fatalf("%s must use the shared agent image settings: %#v", c, agentContainer)
 		}
@@ -339,11 +354,11 @@ func TestRenderedSidecarWiring(t *testing.T) {
 			t.Fatalf("%s user secret mount = %q, want %q", c, got, contract.SecretMountUser)
 		}
 	}
-	if got := mountPath(sidecar, "socket"); got != contract.SocketDir {
-		t.Fatalf("sidecar socket mount = %q, want %q", got, contract.SocketDir)
+	if got := mountPath(sidecar, "socket"); got != "/run/pgbouncer-admin" {
+		t.Fatalf("sidecar socket mount = %q, want /run/pgbouncer-admin", got)
 	}
-	if got := mountPath(container("pgbouncer"), "socket"); got != contract.SocketDir {
-		t.Fatalf("pgbouncer socket mount = %q, want %q", got, contract.SocketDir)
+	if got := mountPath(container("pgbouncer"), "socket"); got != "/run/pgbouncer-admin" {
+		t.Fatalf("pgbouncer socket mount = %q, want /run/pgbouncer-admin", got)
 	}
 
 	// The Secret volumes point at the CR's named Secrets.
@@ -383,6 +398,42 @@ func TestEnsureWorkloadsIsIdempotent(t *testing.T) {
 	}
 	if before.ResourceVersion != after.ResourceVersion {
 		t.Fatalf("an unchanged spec must not update the deployment")
+	}
+}
+
+func TestEnsureWorkloadsIgnoresDeploymentRevisionAnnotation(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
+		t.Fatalf("first ensure: %v", err)
+	}
+
+	deployment := &appsv1.Deployment{}
+	key := types.NamespacedName{Namespace: "default", Name: "sample-writer"}
+	if err := c.Get(ctx, key, deployment); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if deployment.Annotations == nil {
+		deployment.Annotations = map[string]string{}
+	}
+	deployment.Annotations[deploymentRevisionAnnotation] = "1"
+	if err := c.Update(ctx, deployment); err != nil {
+		t.Fatalf("simulate deployment controller annotation: %v", err)
+	}
+	before := deployment.ResourceVersion
+
+	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
+		t.Fatalf("second ensure: %v", err)
+	}
+	if err := c.Get(ctx, key, deployment); err != nil {
+		t.Fatalf("read after ensure: %v", err)
+	}
+	if deployment.ResourceVersion != before {
+		t.Fatalf("controller-owned revision annotation must not trigger an update")
+	}
+	if deployment.Annotations[deploymentRevisionAnnotation] != "1" {
+		t.Fatalf("controller-owned revision annotation was not preserved")
 	}
 }
 
@@ -764,7 +815,7 @@ func TestEnsureWorkloadsMergesRoleTemplatesAndPDB(t *testing.T) {
 	minReady := int32(7)
 	revisionHistory := int32(4)
 	minAvailable := intstr.FromInt(1)
-	cr.Spec.PgBouncer.Config.PgBouncer = map[string]string{"listen_port": "6432"}
+	cr.Spec.PgBouncer.Config.PgBouncer = map[string]string{"listen_port": "7432"}
 	cr.Spec.PgBouncer.WorkloadSpec = v1alpha1.WorkloadSpec{
 		Replicas:             int32Ptr(2),
 		MinReadySeconds:      &minReady,
@@ -796,15 +847,20 @@ func TestEnsureWorkloadsMergesRoleTemplatesAndPDB(t *testing.T) {
 		PodDisruptionBudget: &v1alpha1.PodDisruptionBudgetSpec{MinAvailable: &minAvailable},
 	}
 	readerReplicas := int32(4)
+	readerServicePort := int32(15432)
+	maxUnavailable := intstr.FromInt(1)
 	cr.Spec.PgBouncer.Reader = v1alpha1.RoleOverrideSpec{
-		Config: v1alpha1.PgBouncerConfigSpec{PgBouncer: map[string]string{"listen_port": "7432"}},
-		WorkloadSpec: v1alpha1.WorkloadSpec{
-			Replicas: &readerReplicas,
-			PodMetadata: v1alpha1.TemplateMetadataSpec{
-				Labels: map[string]string{"traffic": "read"},
-			},
+		Replicas: &readerReplicas,
+		PodMetadata: v1alpha1.TemplateMetadataSpec{
+			Labels: map[string]string{"traffic": "read"},
 		},
+		NodeSelector: map[string]string{"workload": "reader"},
+		Resources: corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("250m")},
+		},
+		PodDisruptionBudget: &v1alpha1.PodDisruptionBudgetSpec{MaxUnavailable: &maxUnavailable},
 	}
+	cr.Spec.Services.Reader.Port = &readerServicePort
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
 
 	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
@@ -825,10 +881,13 @@ func TestEnsureWorkloadsMergesRoleTemplatesAndPDB(t *testing.T) {
 	if writer.Spec.Template.Spec.NodeSelector["topology.kubernetes.io/zone"] != "ap-northeast-2a" {
 		t.Fatalf("common pod scheduling fields missing: %#v", writer.Spec.Template.Spec.NodeSelector)
 	}
+	if reader.Spec.Template.Spec.NodeSelector["topology.kubernetes.io/zone"] != "ap-northeast-2a" || reader.Spec.Template.Spec.NodeSelector["workload"] != "reader" {
+		t.Fatalf("reader placement override did not merge: %#v", reader.Spec.Template.Spec.NodeSelector)
+	}
 	if len(writer.Spec.Template.Spec.InitContainers) != 2 || writer.Spec.Template.Spec.InitContainers[0].Name != "prepare" || writer.Spec.Template.Spec.InitContainers[1].Name != "agent-init" {
 		t.Fatalf("extra init container ordering = %#v", writer.Spec.Template.Spec.InitContainers)
 	}
-	if got := containerForTest(t, reader, "pgbouncer"); got.Ports[0].ContainerPort != 7432 || got.Resources.Requests.Cpu().String() != "100m" {
+	if got := containerForTest(t, reader, "pgbouncer"); got.Ports[0].ContainerPort != 7432 || got.Resources.Requests.Cpu().String() != "250m" {
 		t.Fatalf("reader PgBouncer template = %#v", got)
 	}
 	if len(reader.Spec.Template.Spec.Containers) != 3 || reader.Spec.Template.Spec.Containers[2].Name != "metrics" {
@@ -839,8 +898,8 @@ func TestEnsureWorkloadsMergesRoleTemplatesAndPDB(t *testing.T) {
 	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "sample-reader"}, readerService); err != nil {
 		t.Fatalf("reader service: %v", err)
 	}
-	if readerService.Spec.Ports[0].Port != 7432 || readerService.Spec.Ports[0].TargetPort.String() != "pgbouncer" {
-		t.Fatalf("reader service must follow the role listen port: %#v", readerService.Spec.Ports[0])
+	if readerService.Spec.Ports[0].Port != 15432 || readerService.Spec.Ports[0].TargetPort.String() != "pgbouncer" {
+		t.Fatalf("reader service port must remain independent from listen_port: %#v", readerService.Spec.Ports[0])
 	}
 
 	for _, name := range []string{"sample-writer-pdb", "sample-reader-pdb"} {
@@ -848,8 +907,11 @@ func TestEnsureWorkloadsMergesRoleTemplatesAndPDB(t *testing.T) {
 		if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: name}, pdb); err != nil {
 			t.Fatalf("pdb %s: %v", name, err)
 		}
-		if pdb.Spec.MinAvailable == nil || pdb.Spec.MinAvailable.IntValue() != 1 {
-			t.Fatalf("pdb %s = %#v", name, pdb.Spec)
+		if name == "sample-writer-pdb" && (pdb.Spec.MinAvailable == nil || pdb.Spec.MinAvailable.IntValue() != 1) {
+			t.Fatalf("writer pdb = %#v", pdb.Spec)
+		}
+		if name == "sample-reader-pdb" && (pdb.Spec.MaxUnavailable == nil || pdb.Spec.MaxUnavailable.IntValue() != 1 || pdb.Spec.MinAvailable != nil) {
+			t.Fatalf("reader pdb override = %#v", pdb.Spec)
 		}
 	}
 }
@@ -919,7 +981,7 @@ func TestEnsureWorkloadsRendersFullServiceTemplate(t *testing.T) {
 func TestEnsureWorkloadsPreflightRejectsConflictsWithoutWrites(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
-	cr.Spec.PgBouncer.Reader.Volumes = []corev1.Volume{{Name: "config"}}
+	cr.Spec.PgBouncer.Volumes = []corev1.Volume{{Name: "config"}}
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
 
 	err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr))
@@ -932,6 +994,105 @@ func TestEnsureWorkloadsPreflightRejectsConflictsWithoutWrites(t *testing.T) {
 				t.Fatalf("invalid bundle must not write %T/%s: %v", object, name, err)
 			}
 		}
+	}
+}
+
+func TestEnsureWorkloadsRejectsInvalidPgBouncerConfigBeforeWrites(t *testing.T) {
+	cases := []struct {
+		name    string
+		mutate  func(*v1alpha1.PgBouncerAurora)
+		wantErr string
+	}{
+		{
+			name: "operator-owned auth file",
+			mutate: func(cr *v1alpha1.PgBouncerAurora) {
+				cr.Spec.PgBouncer.Config.PgBouncer = map[string]string{"auth_file": "/tmp/users"}
+			},
+			wantErr: "operator-owned",
+		},
+		{
+			name: "operator-owned database host",
+			mutate: func(cr *v1alpha1.PgBouncerAurora) {
+				cr.Spec.PgBouncer.Config.Databases = map[string]map[string]string{"*": {"host": "other.example"}}
+			},
+			wantErr: "operator-owned",
+		},
+		{
+			name: "role runtime override",
+			mutate: func(cr *v1alpha1.PgBouncerAurora) {
+				cr.Spec.PgBouncer.Reader.Config.PgBouncer = map[string]string{"listen_port": "7432"}
+			},
+			wantErr: "common-only",
+		},
+		{
+			name: "socket overlaps config mount",
+			mutate: func(cr *v1alpha1.PgBouncerAurora) {
+				cr.Spec.PgBouncer.Config.PgBouncer = map[string]string{"unix_socket_dir": "/etc/pgbouncer/socket"}
+			},
+			wantErr: "overlaps operator-owned path",
+		},
+		{
+			name: "restrictive socket with unknown identities",
+			mutate: func(cr *v1alpha1.PgBouncerAurora) {
+				cr.Spec.PgBouncer.Config.PgBouncer = map[string]string{"unix_socket_mode": "0770"}
+			},
+			wantErr: "shared writable runAsUser/runAsGroup",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cr := sampleCR()
+			tc.mutate(cr)
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+			err := EnsureWorkloads(context.Background(), c, cr, targetWorkloadPlan(cr))
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("want error containing %q, got %v", tc.wantErr, err)
+			}
+			writer := &appsv1.Deployment{}
+			err = c.Get(context.Background(), types.NamespacedName{Namespace: cr.Namespace, Name: "sample-writer"}, writer)
+			if !apierrors.IsNotFound(err) {
+				t.Fatalf("invalid config wrote a deployment: %v", err)
+			}
+		})
+	}
+}
+
+func TestEnsureWorkloadsAllowsRestrictiveSocketForSharedUID(t *testing.T) {
+	cr := sampleCR()
+	uid := int64(1000)
+	cr.Spec.PgBouncer.Config.PgBouncer = map[string]string{"unix_socket_mode": "0700"}
+	cr.Spec.PgBouncer.PodSecurityContext = &corev1.PodSecurityContext{RunAsUser: &uid}
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+	if err := EnsureWorkloads(context.Background(), c, cr, targetWorkloadPlan(cr)); err != nil {
+		t.Fatalf("shared UID should satisfy restrictive socket mode: %v", err)
+	}
+}
+
+func TestApplyRejectsInvalidConfigBeforeCheckpoint(t *testing.T) {
+	cr := sampleCR()
+	cr.Spec.PgBouncer.Config.PgBouncer = map[string]string{"auth_file": "/tmp/users"}
+	decision := control.Decision{
+		Reader: control.RoleTarget{Publish: true, Desired: readerDesired()},
+		Status: cr.Status,
+	}
+	decision.Status.Failover.Phase = v1alpha1.FailoverDetected
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithStatusSubresource(cr).WithObjects(cr).Build()
+
+	err := Apply(context.Background(), c, cr, decision)
+	if err == nil || !strings.Contains(err.Error(), "operator-owned") {
+		t.Fatalf("invalid config error = %v", err)
+	}
+	stored := &v1alpha1.PgBouncerAurora{}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(cr), stored); err != nil {
+		t.Fatalf("read CR: %v", err)
+	}
+	if stored.Status.Failover.Phase != "" {
+		t.Fatalf("preflight failure wrote checkpoint status: %+v", stored.Status.Failover)
+	}
+	cm := &corev1.ConfigMap{}
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: cr.Namespace, Name: "sample-writer"}, cm); !apierrors.IsNotFound(err) {
+		t.Fatalf("preflight failure wrote desired ConfigMap: %v", err)
 	}
 }
 

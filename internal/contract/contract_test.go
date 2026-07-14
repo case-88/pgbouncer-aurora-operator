@@ -24,7 +24,11 @@ func validReaderDesired() Desired {
 		BackendHosts:      []string{"db-0.example", "db-2.example"},
 		BackendPort:       5432,
 		ApplyMode:         ApplyModeReload,
-		Database:          map[string]string{"load_balance_hosts": "round-robin"},
+		Databases: map[string]map[string]string{
+			"*": {"load_balance_hosts": "round-robin"},
+		},
+		Users: map[string]map[string]string{"app": {"pool_mode": "session"}},
+		Peers: map[string]map[string]string{"1": {"host": "peer.example", "port": "6432"}},
 	}
 }
 
@@ -43,8 +47,11 @@ func TestDesiredRoundTripStampsVersion(t *testing.T) {
 	if len(parsed.BackendHosts) != 2 || parsed.BackendHosts[0] != "db-0.example" {
 		t.Fatalf("hosts = %#v", parsed.BackendHosts)
 	}
-	if parsed.Database["load_balance_hosts"] != "round-robin" {
-		t.Fatalf("database options lost: %#v", parsed.Database)
+	if parsed.Databases["*"]["load_balance_hosts"] != "round-robin" {
+		t.Fatalf("database options lost: %#v", parsed.Databases)
+	}
+	if parsed.Users["app"]["pool_mode"] != "session" || parsed.Peers["1"]["host"] != "peer.example" {
+		t.Fatalf("structured sections lost: users=%#v peers=%#v", parsed.Users, parsed.Peers)
 	}
 }
 
@@ -83,6 +90,13 @@ func TestDesiredValidateRejections(t *testing.T) {
 		{"zero port", func(d *Desired) { d.BackendPort = 0 }, "port"},
 		{"bad mode", func(d *Desired) { d.ApplyMode = "restart" }, "apply mode"},
 		{"zero generation", func(d *Desired) { d.DesiredGeneration = 0 }, "generation"},
+		{"managed auth file", func(d *Desired) { d.Settings = map[string]string{"AUTH_FILE": "/tmp/users"} }, "operator-owned"},
+		{"managed database host", func(d *Desired) { d.Databases = map[string]map[string]string{"*": {"Host": "other"}} }, "operator-owned"},
+		{"invalid listen port", func(d *Desired) { d.Settings = map[string]string{"listen_port": "70000"} }, "listen_port"},
+		{"relative socket dir", func(d *Desired) { d.Settings = map[string]string{"unix_socket_dir": "run/pgbouncer"} }, "absolute"},
+		{"invalid socket mode", func(d *Desired) { d.Settings = map[string]string{"unix_socket_mode": "0999"} }, "octal"},
+		{"empty auth type", func(d *Desired) { d.Settings = map[string]string{"auth_type": ""} }, "must not be empty"},
+		{"control character", func(d *Desired) { d.Settings = map[string]string{"pool_mode": "transaction\nlisten_port=1"} }, "control character"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -93,6 +107,29 @@ func TestDesiredValidateRejections(t *testing.T) {
 				t.Fatalf("want error containing %q, got %v", tc.wantErr, err)
 			}
 		})
+	}
+}
+
+func TestResolveRuntimeSettingsDefaultsAndOverrides(t *testing.T) {
+	defaults, err := ResolveRuntimeSettings(nil)
+	if err != nil {
+		t.Fatalf("resolve defaults: %v", err)
+	}
+	if defaults.ListenAddress != "0.0.0.0" || defaults.ListenPort != 6432 || defaults.SocketDir != "/var/run/pgbouncer" || defaults.SocketMode != "0777" {
+		t.Fatalf("runtime defaults = %#v", defaults)
+	}
+
+	overrides, err := ResolveRuntimeSettings(map[string]string{
+		"listen_addr":      "127.0.0.1",
+		"listen_port":      "7432",
+		"unix_socket_dir":  "/run/custom/",
+		"unix_socket_mode": "0770",
+	})
+	if err != nil {
+		t.Fatalf("resolve overrides: %v", err)
+	}
+	if overrides.ListenAddress != "127.0.0.1" || overrides.ListenPort != 7432 || overrides.SocketDir != "/run/custom" || overrides.SocketMode != "0770" {
+		t.Fatalf("runtime overrides = %#v", overrides)
 	}
 }
 

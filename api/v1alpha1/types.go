@@ -144,8 +144,12 @@ type PgBouncerSpec struct {
 type PgBouncerConfigSpec struct {
 	// PgBouncer is the [pgbouncer] section.
 	PgBouncer map[string]string `json:"pgbouncer,omitempty"`
-	// Database is the option set for the wildcard [databases] entry.
-	Database map[string]string `json:"database,omitempty"`
+	// Databases is the [databases] section keyed by database entry name.
+	Databases map[string]map[string]string `json:"databases,omitempty"`
+	// Users is the optional [users] section keyed by user name.
+	Users map[string]map[string]string `json:"users,omitempty"`
+	// Peers is the optional [peers] section keyed by peer ID.
+	Peers map[string]map[string]string `json:"peers,omitempty"`
 }
 
 // ConfigForRole returns the common config overlaid by one fixed role's
@@ -158,7 +162,9 @@ func (in PgBouncerSpec) ConfigForRole(role string) PgBouncerConfigSpec {
 	}
 	return PgBouncerConfigSpec{
 		PgBouncer: mergeConfigMap(in.Config.PgBouncer, override.PgBouncer),
-		Database:  mergeConfigMap(in.Config.Database, override.Database),
+		Databases: mergeConfigSection(in.Config.Databases, override.Databases),
+		Users:     mergeConfigSection(in.Config.Users, override.Users),
+		Peers:     mergeConfigSection(in.Config.Peers, override.Peers),
 	}
 }
 
@@ -176,21 +182,48 @@ func mergeConfigMap(common, override map[string]string) map[string]string {
 	return out
 }
 
-// RoleOverrideSpec overrides the common deployment/config fields for one fixed
-// role. Its workload fields are inline for the same public shape as the
-// common PgBouncer fields.
-type RoleOverrideSpec struct {
-	Config       PgBouncerConfigSpec `json:"config,omitempty"`
-	WorkloadSpec `json:",inline"`
+func mergeConfigSection(common, override map[string]map[string]string) map[string]map[string]string {
+	if len(common) == 0 && len(override) == 0 {
+		return nil
+	}
+	out := make(map[string]map[string]string, len(common)+len(override))
+	for name, options := range common {
+		out[name] = mergeConfigMap(options, nil)
+	}
+	for name, options := range override {
+		out[name] = mergeConfigMap(out[name], options)
+	}
+	return out
 }
 
-// WorkloadSpec is the internal reusable representation of the safe Deployment
-// and Pod template surface. It is embedded inline in PgBouncerSpec and
-// RoleOverrideSpec, so it never creates a public "workload" JSON level. The
-// operator always owns the selector, role labels, restart policy,
+// RoleOverrideSpec contains only fields that commonly need to differ between
+// the fixed writer and reader Deployments. The complete workload surface stays
+// on PgBouncerSpec so Kubernetes' large Pod schema is emitted only once in the
+// CRD.
+type RoleOverrideSpec struct {
+	Config PgBouncerConfigSpec `json:"config,omitempty"`
+
+	Replicas           *int32               `json:"replicas,omitempty"`
+	DeploymentMetadata TemplateMetadataSpec `json:"deploymentMetadata,omitempty"`
+	PodMetadata        TemplateMetadataSpec `json:"podMetadata,omitempty"`
+
+	NodeSelector              map[string]string                 `json:"nodeSelector,omitempty"`
+	Affinity                  *corev1.Affinity                  `json:"affinity,omitempty"`
+	Tolerations               []corev1.Toleration               `json:"tolerations,omitempty"`
+	TopologySpreadConstraints []corev1.TopologySpreadConstraint `json:"topologySpreadConstraints,omitempty"`
+	Resources                 corev1.ResourceRequirements       `json:"resources,omitempty"`
+	PodDisruptionBudget       *PodDisruptionBudgetSpec          `json:"podDisruptionBudget,omitempty"`
+}
+
+// WorkloadSpec is the complete safe Deployment and Pod template surface shared
+// by both roles. It is embedded inline in PgBouncerSpec, so it never creates a
+// public "workload" JSON level. RoleOverrideSpec intentionally exposes only
+// the small subset that reasonably differs by role. The operator always owns
+// the selector, role labels, restart policy,
 // PgBouncer/agent containers, agent environment, and the config/secret/socket
-// volumes. Common and role fields merge as documented in apply: maps merge by
-// key, named extension lists merge by name, and order-sensitive lists replace.
+// volumes. Common and role fields merge as documented in apply: metadata and
+// node selector maps merge by key, while resources and ordered placement lists
+// replace when a role value is present.
 type WorkloadSpec struct {
 	// Replicas defaults to one when neither the common nor role field is set.
 	Replicas *int32 `json:"replicas,omitempty"`

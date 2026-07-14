@@ -32,6 +32,7 @@ spec:
     # Empty follows the image of the leader manager Pod. Set a concrete image
     # only when this CR must intentionally use another agent image.
     image: ""
+    imagePullPolicy: IfNotPresent
     # None keeps existing agent images, Rollout updates both role Deployments,
     # Smart updates reader first and writer after reader convergence.
     upgradePolicy: Rollout
@@ -47,7 +48,6 @@ spec:
     podReclaimTimeout: 30s
     # Shared by the operator-owned agent-init and agent containers. Their
     # command, env, mounts, and security policy remain operator-owned.
-    imagePullPolicy: IfNotPresent
     resources:
       requests:
         cpu: 50m
@@ -56,70 +56,83 @@ spec:
         memory: 128Mi
 
   pgbouncer:
-    # This project does not publish PgBouncer itself. Use the image approved
-    # for the environment.
+    # Image
+    # This project does not publish PgBouncer. Use an image approved for the
+    # environment.
     image: db/pgbouncer:1.25.2
-    # `pgbouncer` maps to [pgbouncer]; `database` maps to wildcard [databases].
-    # Values are strings because PgBouncer parses its own setting types.
+    imagePullPolicy: IfNotPresent
+
+    # PgBouncer configuration
+    # The four maps render [pgbouncer], [databases], [users], and [peers].
+    # Every option value is a string, including numeric and octal settings.
+    # auth_file and each database entry's host/port are operator-owned.
+    # listen_addr, listen_port, unix_socket_dir, unix_socket_mode, and pidfile
+    # may be overridden here only; role config cannot override them.
     config:
       pgbouncer:
         listen_addr: 0.0.0.0
         listen_port: "6432"
+        unix_socket_dir: /var/run/pgbouncer
+        unix_socket_mode: "0777"
         auth_type: scram-sha-256
-        auth_file: /etc/pgbouncer/userlist.txt
         pool_mode: transaction
-        max_client_conn: "1000"
-        default_pool_size: "50"
+        max_client_conn: "8000"
         server_login_retry: "2"
-      database:
-        pool_size: "50"
-        load_balance_hosts: round-robin
+        server_lifetime: "900"
+        server_idle_timeout: "600"
+        server_round_robin: "1"
+      databases:
+        "*":
+          load_balance_hosts: round-robin
+      # users:
+      #   app_user:
+      #     pool_mode: session
+      # peers:
+      #   "1":
+      #     host: peer.example.internal
+      #     port: "6432"
 
-    # Common Deployment and Pod template. writer/reader override these fields:
-    # maps merge by key, named extension lists merge by name, and order-sensitive
-    # lists replace when set on a role.
-    # Defaults to one when omitted. Role replicas below override this value.
+    # Common workload
+    # These settings apply to both fixed Deployments. Role blocks may override
+    # only config, replicas, metadata, resources, placement, and PDB.
     replicas: 2
-    deploymentMetadata:
-      # These labels/annotations go on the Deployment object itself.
-      # pgbouncer-aurora.io/cluster and pgbouncer-aurora.io/role are reserved.
-      labels:
-        app.kubernetes.io/part-of: example-pg
-      annotations: {}
-    podMetadata:
-      # These labels/annotations go on the Pod template. The fixed Service
-      # selector still uses only the two operator-owned role labels.
-      labels:
-        app.kubernetes.io/name: pgbouncer
-      annotations: {}
-    # Recreate is rejected: the fixed PgBouncer data plane requires a
-    # RollingUpdate so agent convergence and availability remain observable.
-    strategy:
-      type: RollingUpdate
-      rollingUpdate:
-        maxUnavailable: 0
-        maxSurge: 1
-    minReadySeconds: 5
-    revisionHistoryLimit: 5
-    progressDeadlineSeconds: 600
-    terminationGracePeriodSeconds: 30
-    # The config-agent ServiceAccount reads the desired ConfigMap and patches
-    # only its own Pod ack.
-    serviceAccountName: pgbouncer-agent
-    imagePullSecrets: []
-    nodeSelector: {}
-    affinity: {}
-    tolerations: []
-    topologySpreadConstraints: []
-    priorityClassName: ""
-    # Standard Kubernetes values include PreemptLowerPriority and Never.
-    preemptionPolicy: PreemptLowerPriority
-    # runtimeClassName, schedulerName, hostAliases, hostname, subdomain,
-    # dnsConfig, and readinessGates are optional standard Pod fields.
+
+    # Deployment metadata and rollout
+    # The cluster/role labels and Deployment selector are operator-owned.
+    # deploymentMetadata:
+    #   labels:
+    #     app.kubernetes.io/part-of: example-pg
+    #   annotations: {}
+    # podMetadata:
+    #   labels:
+    #     app.kubernetes.io/name: pgbouncer
+    #   annotations: {}
+    # Recreate is rejected; only RollingUpdate is supported.
+    # strategy:
+    #   type: RollingUpdate
+    #   rollingUpdate:
+    #     maxUnavailable: 0
+    #     maxSurge: 1
+    # minReadySeconds: 5
+    # revisionHistoryLimit: 5
+    # progressDeadlineSeconds: 600
+    # terminationGracePeriodSeconds: 30
+
+    # Pod placement
+    # serviceAccountName: pgbouncer-agent
+    # imagePullSecrets: []
+    # nodeSelector: {}
+    # affinity: {}
+    # tolerations: []
+    # topologySpreadConstraints: []
+    # priorityClassName: ""
+    # preemptionPolicy: PreemptLowerPriority
     # runtimeClassName: gvisor
     # schedulerName: custom-scheduler
-    hostAliases: []
-    dnsPolicy: ClusterFirst
+    # hostAliases: []
+
+    # Pod networking and security
+    # dnsPolicy: ClusterFirst
     # dnsConfig:
     #   nameservers: ["10.100.0.10"]
     #   searches: ["example.test"]
@@ -128,124 +141,118 @@ spec:
     #       value: "2"
     # hostname: ""
     # subdomain: ""
-    readinessGates: []
-    enableServiceLinks: false
-    podSecurityContext:
-      runAsNonRoot: true
-      runAsUser: 65532
-      runAsGroup: 65532
-      seccompProfile:
-        type: RuntimeDefault
-    # Standard settings for the operator-owned PgBouncer container. Its image
-    # and required config/socket mounts remain operator-owned.
-    imagePullPolicy: IfNotPresent
-    command: []
-    args: []
-    workingDir: ""
-    env: []
-    envFrom: []
+    # readinessGates: []
+    # enableServiceLinks: false
+    # podSecurityContext:
+    #   runAsNonRoot: true
+    #   runAsUser: 65532
+    #   runAsGroup: 65532
+    #   seccompProfile:
+    #     type: RuntimeDefault
+
+    # PgBouncer container
+    # The image and required config/socket mounts remain operator-owned.
+    # command: []
+    # args: []
+    # workingDir: ""
+    # env: []
+    # envFrom: []
     resources:
       requests:
-        cpu: 100m
-        memory: 128Mi
+        cpu: 1000m
+        memory: 1Gi
       limits:
-        memory: 256Mi
-    containerSecurityContext:
-      allowPrivilegeEscalation: false
-      capabilities:
-        drop: ["ALL"]
-    # The defaults are TCP probes on the effective listen_port. Set a standard
-    # Probe here only when the environment needs another check.
+        memory: 2Gi
+    # containerSecurityContext:
+    #   allowPrivilegeEscalation: false
+    #   capabilities:
+    #     drop: ["ALL"]
+    # TCP probes on the effective listen_port are used by default.
     # livenessProbe: {}
     # readinessProbe: {}
     # startupProbe: {}
     # lifecycle: {}
-    # Extra mounts may use only pgbouncer.volumes. The operator's config,
-    # manager-secret, user-secret, and socket names/paths are reserved.
-    volumeMounts: []
-    # Extra init containers run before agent-init. Sidecars run after the
-    # operator-owned agent. Their names and volume mounts cannot collide with
-    # pgbouncer, agent, agent-init, or any operator-owned volume.
-    extraInitContainers: []
-    sidecars: []
-    volumes: []
-    # Optional per-role PDB. Set exactly one of minAvailable/maxUnavailable.
+
+    # Workload extensions
+    # Operator-owned container, volume, and mount names cannot be reused.
+    # volumeMounts: []
+    # extraInitContainers: []
+    # sidecars: []
+    # volumes: []
+    # Set exactly one of minAvailable or maxUnavailable.
     podDisruptionBudget:
-      # minAvailable: 1 # Use this instead of maxUnavailable, never both.
+      # minAvailable: 1
       maxUnavailable: 1
       unhealthyPodEvictionPolicy: IfHealthyBudget
 
-    # Role config deep-merges on top of the common config above. The same
-    # Deployment/Pod/PgBouncer fields may appear directly in each role.
+    # Role overrides
+    # Config sections merge by entry and option key. Runtime process settings
+    # listed above remain common-only. Metadata and nodeSelector maps also
+    # merge; resources and ordered placement lists replace the common value.
     writer:
       config:
         pgbouncer:
-          default_pool_size: "50"
-      # Role-specific Deployment/Pod overrides go here.
+          default_pool_size: "600"
+          min_pool_size: "20"
       replicas: 2
+      # Optional role-only fields:
+      # deploymentMetadata: {}
+      # podMetadata: {}
+      # resources: {}
+      # nodeSelector: {}
+      # affinity: {}
+      # tolerations: []
+      # topologySpreadConstraints: []
+      # podDisruptionBudget: {}
     reader:
       config:
         pgbouncer:
-          default_pool_size: "100"
-      replicas: 2
+          default_pool_size: "6000"
+          min_pool_size: "20"
+      replicas: 4
 
   services:
-    # These are fixed Services. Their selectors and targetPort are always the
-    # operator-owned role labels and the named PgBouncer container port.
+    # Fixed Services
+    # Selectors and targetPort are operator-owned. The writer block below shows
+    # the complete optional surface; reader accepts the same fields.
     writer:
       labels: {}
       annotations: {}
       type: ClusterIP
-      # Defaults to the effective writer config pgbouncer.listen_port.
-      port: 6432
-      protocol: TCP
-      appProtocol: postgresql
-      # nodePort: 30432 # NodePort or LoadBalancer only.
-      sessionAffinity: None
+      # port: 6432
+      # protocol: TCP
+      # appProtocol: postgresql
+      # nodePort: 30432
+      # sessionAffinity: None
       # sessionAffinityConfig:
       #   clientIP:
-      #     timeoutSeconds: 10800 # Requires sessionAffinity: ClientIP.
-      internalTrafficPolicy: Cluster
-      externalTrafficPolicy: Cluster
-      # loadBalancerClass: example.internal/lb # LoadBalancer only; immutable.
-      loadBalancerSourceRanges: []
-      # allocateLoadBalancerNodePorts: false # LoadBalancer only.
-      # healthCheckNodePort: 30555 # LoadBalancer + externalTrafficPolicy: Local only.
-      externalIPs: []
-      ipFamilyPolicy: SingleStack
-      ipFamilies: [IPv4]
-      # externalDNS maps to provider-neutral external-dns annotations. Other
-      # provider annotations stay in annotations above.
+      #     timeoutSeconds: 10800
+      # internalTrafficPolicy: Cluster
+      # externalTrafficPolicy: Cluster
+      # loadBalancerClass: example.internal/lb
+      # loadBalancerSourceRanges: []
+      # allocateLoadBalancerNodePorts: false
+      # healthCheckNodePort: 30555
+      # externalIPs: []
+      # ipFamilyPolicy: SingleStack
+      # ipFamilies: [IPv4]
       # externalDNS:
-      #   hostnames: ["writer.example.test"]
-      #   target: "lb.example.test"
+      #   hostnames: ["writer.example.com"]
+      #   target: "lb.example.com"
       #   ttl: 60
+
+      # LoadBalancer example: change `type` above and replace `annotations`.
+      # type: LoadBalancer
+      # annotations:
+      #   service.beta.kubernetes.io/aws-load-balancer-type: external
+      #   service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
+      #   service.beta.kubernetes.io/aws-load-balancer-scheme: internal
+      #   service.beta.kubernetes.io/aws-load-balancer-target-group-attributes: deregistration_delay.timeout_seconds=10,deregistration_delay.connection_termination.enabled=true,load_balancing.cross_zone.enabled=true
+      #   service.beta.kubernetes.io/aws-load-balancer-attributes: load_balancing.cross_zone.enabled=true
     reader:
       labels: {}
       annotations: {}
       type: ClusterIP
-      # Defaults to the effective reader config pgbouncer.listen_port.
-      port: 6432
-      protocol: TCP
-      appProtocol: postgresql
-      # nodePort: 30433
-      sessionAffinity: None
-      # sessionAffinityConfig:
-      #   clientIP:
-      #     timeoutSeconds: 10800 # Requires sessionAffinity: ClientIP.
-      internalTrafficPolicy: Cluster
-      externalTrafficPolicy: Cluster
-      # loadBalancerClass: example.internal/lb # LoadBalancer only; immutable.
-      loadBalancerSourceRanges: []
-      # allocateLoadBalancerNodePorts: false # LoadBalancer only.
-      # healthCheckNodePort: 30556 # LoadBalancer + externalTrafficPolicy: Local only.
-      externalIPs: []
-      ipFamilyPolicy: SingleStack
-      ipFamilies: [IPv4]
-      # externalDNS:
-      #   hostnames: ["reader.example.test"]
-      #   target: "lb.example.test"
-      #   ttl: 60
 
   topologyPolicy:
     # Consecutive direct-monitor failures/successes required to move one
@@ -253,13 +260,11 @@ spec:
     # in status so an operator restart does not reset the threshold.
     failureThreshold: 3
     recoveryThreshold: 2
-    # Time floors paired with the counters (batch F): a phase moves only when
-    # its count AND duration hold together. On the normal 10s monitor cadence
-    # the counts are already slower (unchanged behavior); inside a 100ms fast
-    # window these floors absorb Aurora's brief probe dips (demotion) and a
-    # deleting instance that briefly keeps answering (recovery).
-    unhealthyAfterSeconds: 5
-    healthyAfterSeconds: 5
+    # Count and duration must both pass. The time floors absorb short probe
+    # dips during fast-mode checks without slowing the normal monitor cadence.
+    # unhealthyAfterSeconds: 5
+    # healthyAfterSeconds: 5
+
     # A normal missing reader must satisfy both gates before removal. An RDS
     # `deleting` fact removes it immediately.
     removeAfterMissingCount: 2

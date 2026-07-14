@@ -72,11 +72,20 @@ kubectl apply -f deploy/cr.yaml
 ```
 
 `deploy/cr.yaml`은 모든 현재 CR field를 기본값 또는 주석 예시로 담습니다.
-Deployment/Pod/PgBouncer container 옵션은 `spec.pgbouncer` 바로 아래에 두고,
-같은 field를 `writer`/`reader`에서 role override로 씁니다. `workload` 중첩
-block은 없습니다. common -> writer/reader 순서로 merge하며, operator-owned
-selector, role label, required container/mount, ConfigMap/Secret/socket volume은
-덮어쓸 수 없습니다. 충돌은 부분 적용 없이 reconcile error로 끝납니다.
+Deployment/Pod/PgBouncer container 옵션은 `spec.pgbouncer` 바로 아래에 두며
+`workload` 중첩 block은 없습니다. `writer`/`reader`는 `config`, `replicas`,
+Deployment/Pod metadata, resources, placement(node selector, affinity,
+tolerations, topology spread), PDB만 role override로 지원합니다. 나머지
+workload field는 공통 설정입니다. operator-owned selector, role label,
+required container/mount, ConfigMap/Secret/socket volume은 덮어쓸 수 없습니다.
+충돌은 부분 적용 없이 reconcile error로 끝납니다.
+
+`spec.pgbouncer.config`는 `pgbouncer`, `databases`, `users`, `peers` 네 section을
+구조화해 받습니다. 모든 option 값은 문자열입니다. `auth_file`과 database
+entry의 `host`/`port`는 operator가 소유하며 사용자 설정을 거절합니다.
+`listen_addr`, `listen_port`, `unix_socket_dir`, `unix_socket_mode`, `pidfile`은
+common config에서만 바꿀 수 있습니다. effective `listen_port`는 container,
+probe, agent admin 연결에 함께 적용되고, Service의 공개 `port`는 별도입니다.
 
 ## Agent와 contract
 
@@ -153,8 +162,12 @@ CRD는 `api/v1alpha1`의 kubebuilder marker에서 생성합니다. 다음 고정
 
 ```bash
 go run sigs.k8s.io/controller-tools/cmd/controller-gen@v0.19.0 \
-  crd:crdVersions=v1 paths=./api/v1alpha1 output:stdout > deploy/crd.yaml
+  crd:crdVersions=v1,maxDescLen=0 paths=./api/v1alpha1 output:stdout > deploy/crd.yaml
 ```
+
+`maxDescLen=0`은 CRD의 중복 설명문만 생략합니다. schema validation은 그대로
+유지하며 상세 설명은 API 주석과 full configuration인 `deploy/cr.yaml`에서
+관리합니다. 생성 CRD는 256KiB, 6,000줄 예산을 넘으면 테스트가 실패합니다.
 
 상세 동작과 코드 경계는 이 README, [CONTRACT.md](CONTRACT.md), 공개 API 주석,
 그리고 회귀 테스트에 함께 기록합니다.

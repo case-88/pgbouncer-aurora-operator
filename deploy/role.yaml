@@ -40,6 +40,11 @@ rules:
     resources: ["secrets"]
     verbs: ["get", "list", "watch"]
 
+  # controller-runtime records leader-election and controller Events.
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch", "update"]
+
   # controller-runtime leader election stores its Lease in this namespace.
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]

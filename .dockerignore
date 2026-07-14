@@ -1,0 +1,8 @@
+.git
+.DS_Store
+example
+bin
+dist
+tmp
+*.test
+coverage.out

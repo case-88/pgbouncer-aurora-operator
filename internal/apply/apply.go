@@ -29,6 +29,11 @@ import (
 
 // Apply runs the Decision's ordered steps and returns any plumbing error.
 func Apply(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, decision control.Decision) error {
+	if decision.Workloads.Manage || decision.Writer.Publish || decision.Reader.Publish {
+		if _, err := validatePgBouncerConfig(cr); err != nil {
+			return err
+		}
+	}
 	// 1. Checkpoint the durable window facts before any side effect. If the
 	//    process dies after this and before the publish, the next pass sees
 	//    the open window and re-issues the payload it owes (never a reload

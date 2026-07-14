@@ -74,7 +74,7 @@ func acceptanceCR() *v1alpha1.PgBouncerAurora {
 				Image:  "pgbouncer:test",
 				Config: v1alpha1.PgBouncerConfigSpec{PgBouncer: map[string]string{"pool_mode": "transaction"}},
 				Reader: v1alpha1.RoleOverrideSpec{Config: v1alpha1.PgBouncerConfigSpec{
-					Database: map[string]string{"load_balance_hosts": "round-robin"},
+					Databases: map[string]map[string]string{"*": {"load_balance_hosts": "round-robin"}},
 				}},
 			},
 		},
@@ -269,8 +269,8 @@ func TestAcceptanceSteadyStatePublishesBothRoles(t *testing.T) {
 	if len(reader.BackendHosts) != 2 || reader.BackendHosts[0] != "db-0.example" || reader.BackendHosts[1] != "db-2.example" {
 		t.Fatalf("reader hosts = %v", reader.BackendHosts)
 	}
-	if reader.Database["load_balance_hosts"] != "round-robin" {
-		t.Fatalf("reader database options = %+v", reader.Database)
+	if reader.Databases["*"]["load_balance_hosts"] != "round-robin" {
+		t.Fatalf("reader database options = %+v", reader.Databases)
 	}
 
 	status := h.status()

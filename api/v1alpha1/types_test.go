@@ -21,7 +21,7 @@ func TestPgBouncerSpecInlinesWorkloadFields(t *testing.T) {
 				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")},
 			},
 		},
-		Reader: RoleOverrideSpec{WorkloadSpec: WorkloadSpec{Replicas: &readerReplicas}},
+		Reader: RoleOverrideSpec{Replicas: &readerReplicas},
 	}
 
 	encoded, err := json.Marshal(spec)
@@ -57,6 +57,46 @@ func TestPgBouncerSpecInlinesWorkloadFields(t *testing.T) {
 	}
 }
 
+func TestConfigForRoleDeepMergesStructuredSections(t *testing.T) {
+	spec := PgBouncerSpec{
+		Config: PgBouncerConfigSpec{
+			PgBouncer: map[string]string{"pool_mode": "transaction", "auth_type": "scram-sha-256"},
+			Databases: map[string]map[string]string{
+				"*": {"load_balance_hosts": "round-robin", "server_login_retry": "2"},
+			},
+			Users: map[string]map[string]string{"app": {"pool_mode": "session"}},
+			Peers: map[string]map[string]string{"1": {"host": "peer-a", "port": "6432"}},
+		},
+		Reader: RoleOverrideSpec{Config: PgBouncerConfigSpec{
+			PgBouncer: map[string]string{"pool_mode": "session"},
+			Databases: map[string]map[string]string{
+				"*":   {"server_login_retry": "1"},
+				"app": {"pool_size": "20"},
+			},
+			Users: map[string]map[string]string{"app": {"max_user_connections": "10"}},
+		}},
+	}
+
+	got := spec.ConfigForRole("reader")
+	if got.PgBouncer["pool_mode"] != "session" || got.PgBouncer["auth_type"] != "scram-sha-256" {
+		t.Fatalf("pgbouncer merge = %#v", got.PgBouncer)
+	}
+	if got.Databases["*"]["load_balance_hosts"] != "round-robin" || got.Databases["*"]["server_login_retry"] != "1" {
+		t.Fatalf("database option merge = %#v", got.Databases)
+	}
+	if got.Databases["app"]["pool_size"] != "20" || got.Users["app"]["pool_mode"] != "session" || got.Users["app"]["max_user_connections"] != "10" {
+		t.Fatalf("nested section merge = databases %#v users %#v", got.Databases, got.Users)
+	}
+	if got.Peers["1"]["host"] != "peer-a" {
+		t.Fatalf("peer merge = %#v", got.Peers)
+	}
+
+	got.Databases["*"]["server_login_retry"] = "99"
+	if spec.Config.Databases["*"]["server_login_retry"] != "2" {
+		t.Fatalf("ConfigForRole returned shared nested maps")
+	}
+}
+
 // A DeepCopy must share no reference fields with its original: mutating
 // the original after the copy must never leak into the copy.
 func TestDeepCopySharesNoReferences(t *testing.T) {
@@ -74,7 +114,8 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 			PgBouncer: PgBouncerSpec{
 				Config: PgBouncerConfigSpec{
 					PgBouncer: map[string]string{"pool_mode": "transaction"},
-					Database:  map[string]string{"load_balance_hosts": "round-robin"},
+					Databases: map[string]map[string]string{"*": {"load_balance_hosts": "round-robin"}},
+					Users:     map[string]map[string]string{"app": {"pool_mode": "session"}},
 				},
 				WorkloadSpec: WorkloadSpec{
 					Replicas:            &replicas,
@@ -87,8 +128,10 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 					Sidecars:            []corev1.Container{{Name: "metrics", Image: "metrics:test"}},
 				},
 				Reader: RoleOverrideSpec{
-					Config:       PgBouncerConfigSpec{Database: map[string]string{"server_login_retry": "1"}},
-					WorkloadSpec: WorkloadSpec{PodMetadata: TemplateMetadataSpec{Annotations: map[string]string{"role": "reader"}}},
+					Config: PgBouncerConfigSpec{Databases: map[string]map[string]string{
+						"*": {"server_login_retry": "1"},
+					}},
+					PodMetadata: TemplateMetadataSpec{Annotations: map[string]string{"role": "reader"}},
 				},
 			},
 		},
@@ -132,7 +175,8 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 	copied := original.DeepCopy()
 
 	original.Spec.PgBouncer.Config.PgBouncer["pool_mode"] = "session"
-	original.Spec.PgBouncer.Reader.Config.Database["server_login_retry"] = "9"
+	original.Spec.PgBouncer.Reader.Config.Databases["*"]["server_login_retry"] = "9"
+	original.Spec.PgBouncer.Config.Users["app"]["pool_mode"] = "transaction"
 	*original.Spec.PgBouncer.Replicas = 9
 	original.Spec.PgBouncer.NodeSelector["topology.kubernetes.io/zone"] = "b"
 	original.Spec.PgBouncer.DeploymentMetadata.Labels["team"] = "platform"
@@ -152,8 +196,11 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 	if copied.Spec.PgBouncer.Config.PgBouncer["pool_mode"] != "transaction" {
 		t.Fatalf("config map leaked")
 	}
-	if copied.Spec.PgBouncer.Reader.Config.Database["server_login_retry"] != "1" {
+	if copied.Spec.PgBouncer.Reader.Config.Databases["*"]["server_login_retry"] != "1" {
 		t.Fatalf("role override map leaked")
+	}
+	if copied.Spec.PgBouncer.Config.Users["app"]["pool_mode"] != "session" {
+		t.Fatalf("nested users map leaked")
 	}
 	if *copied.Spec.PgBouncer.Replicas != 2 {
 		t.Fatalf("replicas pointer leaked")

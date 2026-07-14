@@ -23,6 +23,8 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 )
 
+const deploymentRevisionAnnotation = "deployment.kubernetes.io/revision"
+
 // EnsureWorkloads renders and validates every owned workload before the first
 // Kubernetes write. Invalid template combinations therefore leave the current
 // writer and reader data planes untouched.
@@ -121,12 +123,12 @@ func ensureDeployment(ctx context.Context, c client.Client, cr *v1alpha1.PgBounc
 	if err != nil {
 		return fmt.Errorf("own deployment %s: %w", desired.Name, err)
 	}
-	if equality.Semantic.DeepDerivative(desired.Spec, current.Spec) && metadataEqual(current.ObjectMeta, desired.ObjectMeta) && !ownerChanged {
+	if equality.Semantic.DeepDerivative(desired.Spec, current.Spec) && deploymentMetadataEqual(current.ObjectMeta, desired.ObjectMeta) && !ownerChanged {
 		return nil
 	}
 	current.Spec = desired.Spec
 	current.Labels = copyStringMap(desired.Labels)
-	current.Annotations = copyStringMap(desired.Annotations)
+	current.Annotations = deploymentAnnotations(desired.Annotations, current.Annotations)
 	current.OwnerReferences = append([]metav1.OwnerReference(nil), desired.OwnerReferences...)
 	if err := c.Update(ctx, current); err != nil {
 		return fmt.Errorf("update deployment %s: %w", desired.Name, err)
@@ -212,6 +214,23 @@ func metadataEqual(current, desired metav1.ObjectMeta) bool {
 	return equality.Semantic.DeepEqual(current.Labels, desired.Labels) &&
 		equality.Semantic.DeepEqual(current.Annotations, desired.Annotations) &&
 		equality.Semantic.DeepEqual(metav1.GetControllerOf(&current), metav1.GetControllerOf(&desired))
+}
+
+func deploymentMetadataEqual(current, desired metav1.ObjectMeta) bool {
+	current.Annotations = copyStringMap(current.Annotations)
+	delete(current.Annotations, deploymentRevisionAnnotation)
+	return metadataEqual(current, desired)
+}
+
+func deploymentAnnotations(desired, current map[string]string) map[string]string {
+	out := copyStringMap(desired)
+	if revision, ok := current[deploymentRevisionAnnotation]; ok {
+		if out == nil {
+			out = map[string]string{}
+		}
+		out[deploymentRevisionAnnotation] = revision
+	}
+	return out
 }
 
 // reconcileControllerReference validates the existing controller owner before

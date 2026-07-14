@@ -10,7 +10,11 @@ package contract
 import (
 	"encoding/json"
 	"fmt"
+	"path"
 	"slices"
+	"strconv"
+	"strings"
+	"unicode"
 )
 
 // Contract versions are wire dialects, not release versions. A binary keeps a
@@ -105,11 +109,85 @@ const (
 	SecretMountUser    = "/etc/secrets/user"
 )
 
-// SocketDir is the shared emptyDir where PgBouncer opens its Unix admin socket
-// (unix_socket_dir) and the agent connects through it — no TCP. The operator
-// mounts the volume here on the pgbouncer and agent containers, and the agent
-// renders unix_socket_dir to this path.
-const SocketDir = "/var/run/pgbouncer"
+// PgBouncer runtime defaults and operator-owned file paths. These are contract
+// values because the operator-rendered Pod and the in-Pod agent must resolve
+// exactly the same port, socket, and auth-file locations.
+const (
+	DefaultListenAddress = "0.0.0.0"
+	DefaultListenPort    = int32(6432)
+	DefaultSocketDir     = "/var/run/pgbouncer"
+	DefaultSocketMode    = "0777"
+	DefaultAuthType      = "scram-sha-256"
+	AuthFilePath         = "/etc/pgbouncer/userlist.txt"
+
+	// SocketDir remains the standalone agent default. Workload rendering uses
+	// ResolveRuntimeSettings so a user override changes the mount and agent
+	// connection together.
+	SocketDir = DefaultSocketDir
+)
+
+// RuntimeSettings is the effective PgBouncer process surface shared by the
+// rendered ini, container port/probes, socket volume, and agent admin client.
+type RuntimeSettings struct {
+	ListenAddress string
+	ListenPort    int32
+	SocketDir     string
+	SocketMode    string
+}
+
+// ResolveRuntimeSettings applies the v1 defaults and validates the settings
+// that must be understood identically by the operator and agent.
+func ResolveRuntimeSettings(settings map[string]string) (RuntimeSettings, error) {
+	if err := validateOptions("pgbouncer", settings); err != nil {
+		return RuntimeSettings{}, err
+	}
+	if _, found := optionValue(settings, "auth_file"); found {
+		return RuntimeSettings{}, fmt.Errorf("pgbouncer.auth_file is operator-owned and cannot be configured")
+	}
+	if value, found := optionValue(settings, "auth_type"); found && strings.TrimSpace(value) == "" {
+		return RuntimeSettings{}, fmt.Errorf("pgbouncer.auth_type must not be empty")
+	}
+
+	out := RuntimeSettings{
+		ListenAddress: DefaultListenAddress,
+		ListenPort:    DefaultListenPort,
+		SocketDir:     DefaultSocketDir,
+		SocketMode:    DefaultSocketMode,
+	}
+	if value, found := optionValue(settings, "listen_addr"); found {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return RuntimeSettings{}, fmt.Errorf("pgbouncer.listen_addr must not be empty")
+		}
+		out.ListenAddress = value
+	}
+	if value, found := optionValue(settings, "listen_port"); found {
+		value = strings.TrimSpace(value)
+		port, err := strconv.ParseInt(value, 10, 32)
+		if err != nil || port < 1 || port > 65535 {
+			return RuntimeSettings{}, fmt.Errorf("pgbouncer.listen_port=%q must be an integer from 1 to 65535", value)
+		}
+		out.ListenPort = int32(port)
+	}
+	if value, found := optionValue(settings, "unix_socket_dir"); found {
+		value = strings.TrimSpace(value)
+		if !path.IsAbs(value) || value == "/" {
+			return RuntimeSettings{}, fmt.Errorf("pgbouncer.unix_socket_dir=%q must be an absolute non-root path", value)
+		}
+		out.SocketDir = path.Clean(value)
+	}
+	if value, found := optionValue(settings, "unix_socket_mode"); found {
+		value = strings.TrimSpace(value)
+		if len(value) != 4 || value[0] != '0' {
+			return RuntimeSettings{}, fmt.Errorf("pgbouncer.unix_socket_mode=%q must be four octal digits such as 0777", value)
+		}
+		if _, err := strconv.ParseUint(value, 8, 12); err != nil {
+			return RuntimeSettings{}, fmt.Errorf("pgbouncer.unix_socket_mode=%q must be four octal digits such as 0777", value)
+		}
+		out.SocketMode = value
+	}
+	return out, nil
+}
 
 // The two PgBouncer roles. Fixed: there is exactly one Deployment per role.
 const (
@@ -160,10 +238,13 @@ type Desired struct {
 	// Settings is the [pgbouncer] section, already merged by the operator
 	// (common -> role override). Rendered sorted by key.
 	Settings map[string]string `json:"settings,omitempty"`
-	// Database is the option set for the wildcard [databases] entry
-	// (load_balance_hosts, server_login_retry, ...). Host and port come
-	// from BackendHosts/BackendPort, never from here.
-	Database map[string]string `json:"database,omitempty"`
+	// Databases is the complete [databases] section. Every entry receives the
+	// same control-selected BackendHosts and BackendPort; host and port are
+	// therefore forbidden in these user options.
+	Databases map[string]map[string]string `json:"databases,omitempty"`
+	// Users and Peers are optional pass-through sections rendered by the agent.
+	Users map[string]map[string]string `json:"users,omitempty"`
+	Peers map[string]map[string]string `json:"peers,omitempty"`
 
 	// Switch timings, used only by ApplyModeSwitch.
 	DrainMillis             int `json:"drainMillis,omitempty"`
@@ -267,15 +348,88 @@ func (d Desired) Validate() error {
 			return fmt.Errorf("empty backend host")
 		}
 	}
-	if d.BackendPort <= 0 {
-		return fmt.Errorf("backend port must be positive, got %d", d.BackendPort)
+	if d.BackendPort <= 0 || d.BackendPort > 65535 {
+		return fmt.Errorf("backend port must be from 1 to 65535, got %d", d.BackendPort)
 	}
 	switch d.ApplyMode {
 	case ApplyModeReload, ApplyModeSwitch, ApplyModeHold, ApplyModeResume:
 	default:
 		return fmt.Errorf("unknown apply mode %q", d.ApplyMode)
 	}
+	return d.ValidateConfig()
+}
+
+// ValidateConfig checks only the structured PgBouncer configuration. It is
+// separate from Validate so the pure renderer can be tested without inventing
+// a generation or apply mode.
+func (d Desired) ValidateConfig() error {
+	if _, err := ResolveRuntimeSettings(d.Settings); err != nil {
+		return err
+	}
+	if err := validateSection("databases", d.Databases, map[string]bool{"host": true, "port": true}); err != nil {
+		return err
+	}
+	if err := validateSection("users", d.Users, nil); err != nil {
+		return err
+	}
+	return validateSection("peers", d.Peers, nil)
+}
+
+func validateSection(section string, entries map[string]map[string]string, forbidden map[string]bool) error {
+	seen := make(map[string]string, len(entries))
+	for entry, options := range entries {
+		if err := validateToken(section+" entry", entry); err != nil {
+			return err
+		}
+		folded := strings.ToLower(entry)
+		if prior, found := seen[folded]; found {
+			return fmt.Errorf("%s entries %q and %q differ only by case", section, prior, entry)
+		}
+		seen[folded] = entry
+		if err := validateOptions(section+"."+entry, options); err != nil {
+			return err
+		}
+		for key := range options {
+			if forbidden[strings.ToLower(key)] {
+				return fmt.Errorf("%s.%s is operator-owned and cannot be configured", section, key)
+			}
+		}
+	}
 	return nil
+}
+
+func validateOptions(scope string, options map[string]string) error {
+	seen := make(map[string]string, len(options))
+	for key, value := range options {
+		if err := validateToken(scope+" option", key); err != nil {
+			return err
+		}
+		folded := strings.ToLower(key)
+		if prior, found := seen[folded]; found {
+			return fmt.Errorf("%s options %q and %q differ only by case", scope, prior, key)
+		}
+		seen[folded] = key
+		if strings.IndexFunc(value, unicode.IsControl) >= 0 {
+			return fmt.Errorf("%s.%s contains a control character", scope, key)
+		}
+	}
+	return nil
+}
+
+func validateToken(kind, value string) error {
+	if value == "" || strings.TrimSpace(value) != value || strings.IndexFunc(value, unicode.IsSpace) >= 0 || strings.ContainsAny(value, "=[];#") {
+		return fmt.Errorf("invalid %s %q", kind, value)
+	}
+	return nil
+}
+
+func optionValue(options map[string]string, wanted string) (string, bool) {
+	for key, value := range options {
+		if strings.EqualFold(key, wanted) {
+			return value, true
+		}
+	}
+	return "", false
 }
 
 // EncodeDesired validates and serializes a Desired payload. A zero

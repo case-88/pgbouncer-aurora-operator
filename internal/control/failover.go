@@ -325,14 +325,7 @@ func publishedWriterHost(s observe.Snapshot) string {
 func reloadWriterTarget(s observe.Snapshot, host string) RoleTarget {
 	return RoleTarget{
 		Publish: true,
-		Desired: contract.Desired{
-			Role:         contract.RoleWriter,
-			BackendHosts: []string{host},
-			BackendPort:  backendPort(s),
-			ApplyMode:    contract.ApplyModeReload,
-			Settings:     mergedSettings(s.Resource, contract.RoleWriter),
-			Database:     mergedDatabase(s.Resource, contract.RoleWriter),
-		},
+		Desired: desiredForRole(s, contract.RoleWriter, []string{host}, contract.ApplyModeReload),
 	}
 }
 

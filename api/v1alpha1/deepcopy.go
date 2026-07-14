@@ -71,14 +71,42 @@ func (in *AgentSpec) DeepCopyInto(out *AgentSpec) {
 // DeepCopyInto copies the config into out.
 func (in *PgBouncerConfigSpec) DeepCopyInto(out *PgBouncerConfigSpec) {
 	out.PgBouncer = copyStringMap(in.PgBouncer)
-	out.Database = copyStringMap(in.Database)
+	out.Databases = copyStringMapMap(in.Databases)
+	out.Users = copyStringMapMap(in.Users)
+	out.Peers = copyStringMapMap(in.Peers)
 }
 
 // DeepCopyInto copies the role override into out.
 func (in *RoleOverrideSpec) DeepCopyInto(out *RoleOverrideSpec) {
 	*out = *in
 	in.Config.DeepCopyInto(&out.Config)
-	in.WorkloadSpec.DeepCopyInto(&out.WorkloadSpec)
+	if in.Replicas != nil {
+		value := *in.Replicas
+		out.Replicas = &value
+	}
+	in.DeploymentMetadata.DeepCopyInto(&out.DeploymentMetadata)
+	in.PodMetadata.DeepCopyInto(&out.PodMetadata)
+	out.NodeSelector = copyStringMap(in.NodeSelector)
+	if in.Affinity != nil {
+		out.Affinity = in.Affinity.DeepCopy()
+	}
+	if in.Tolerations != nil {
+		out.Tolerations = make([]corev1.Toleration, len(in.Tolerations))
+		for i := range in.Tolerations {
+			in.Tolerations[i].DeepCopyInto(&out.Tolerations[i])
+		}
+	}
+	if in.TopologySpreadConstraints != nil {
+		out.TopologySpreadConstraints = make([]corev1.TopologySpreadConstraint, len(in.TopologySpreadConstraints))
+		for i := range in.TopologySpreadConstraints {
+			in.TopologySpreadConstraints[i].DeepCopyInto(&out.TopologySpreadConstraints[i])
+		}
+	}
+	in.Resources.DeepCopyInto(&out.Resources)
+	if in.PodDisruptionBudget != nil {
+		out.PodDisruptionBudget = new(PodDisruptionBudgetSpec)
+		in.PodDisruptionBudget.DeepCopyInto(out.PodDisruptionBudget)
+	}
 }
 
 // DeepCopyInto copies workload configuration into out.
@@ -376,6 +404,17 @@ func copyStringMap(in map[string]string) map[string]string {
 	out := make(map[string]string, len(in))
 	for k, v := range in {
 		out[k] = v
+	}
+	return out
+}
+
+func copyStringMapMap(in map[string]map[string]string) map[string]map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]map[string]string, len(in))
+	for key, value := range in {
+		out[key] = copyStringMap(value)
 	}
 	return out
 }

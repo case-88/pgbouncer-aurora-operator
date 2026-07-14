@@ -26,8 +26,7 @@ const (
 	LabelCluster = "pgbouncer-aurora.io/cluster"
 	LabelRole    = "pgbouncer-aurora.io/role"
 
-	defaultPgBouncerListenPort int32 = 6432
-	pdbNameSuffix                    = "-pdb"
+	pdbNameSuffix = "-pdb"
 
 	externalDNSHostnameAnnotation = "external-dns.alpha.kubernetes.io/hostname"
 	externalDNSTargetAnnotation   = "external-dns.alpha.kubernetes.io/target"
@@ -66,27 +65,27 @@ type roleWorkload struct {
 }
 
 func renderWorkloadBundle(cr *v1alpha1.PgBouncerAurora, plan control.WorkloadPlan) (workloadBundle, error) {
+	runtimeSettings, err := validatePgBouncerConfig(cr)
+	if err != nil {
+		return workloadBundle{}, err
+	}
 	bundle := workloadBundle{roles: make([]roleWorkload, 0, 2)}
 	for _, role := range []string{contract.RoleWriter, contract.RoleReader} {
 		workload := effectiveWorkload(cr, role)
-		if err := validateWorkload(workload, role); err != nil {
+		if err := validateWorkload(workload, role, runtimeSettings.SocketDir); err != nil {
 			return workloadBundle{}, fmt.Errorf("invalid %s workload template: %w", role, err)
 		}
-		listenPort, err := listenPortForRole(cr, role)
-		if err != nil {
-			return workloadBundle{}, fmt.Errorf("invalid %s PgBouncer listen port: %w", role, err)
-		}
 		serviceSpec := serviceSpecForRole(cr, role)
-		if err := validateServiceSpec(serviceSpec, listenPort, role); err != nil {
+		if err := validateServiceSpec(serviceSpec, runtimeSettings.ListenPort, role); err != nil {
 			return workloadBundle{}, err
 		}
 
 		intent := workloadIntent(plan, role)
-		deployment, err := renderDeployment(cr, role, intent, workload, listenPort)
+		deployment, err := renderDeployment(cr, role, intent, workload, runtimeSettings)
 		if err != nil {
 			return workloadBundle{}, err
 		}
-		service, err := renderService(cr, role, serviceSpec, listenPort)
+		service, err := renderService(cr, role, serviceSpec, runtimeSettings.ListenPort)
 		if err != nil {
 			return workloadBundle{}, err
 		}
@@ -112,14 +111,14 @@ func RoleReplicas(cr *v1alpha1.PgBouncerAurora, role string) int32 {
 }
 
 func effectiveWorkload(cr *v1alpha1.PgBouncerAurora, role string) v1alpha1.WorkloadSpec {
-	override := cr.Spec.PgBouncer.Writer.WorkloadSpec
+	override := cr.Spec.PgBouncer.Writer
 	if role == contract.RoleReader {
-		override = cr.Spec.PgBouncer.Reader.WorkloadSpec
+		override = cr.Spec.PgBouncer.Reader
 	}
 	return mergeWorkloads(cr.Spec.PgBouncer.WorkloadSpec, override)
 }
 
-func mergeWorkloads(common, override v1alpha1.WorkloadSpec) v1alpha1.WorkloadSpec {
+func mergeWorkloads(common v1alpha1.WorkloadSpec, override v1alpha1.RoleOverrideSpec) v1alpha1.WorkloadSpec {
 	var out v1alpha1.WorkloadSpec
 	common.DeepCopyInto(&out)
 	if override.Replicas != nil {
@@ -127,25 +126,6 @@ func mergeWorkloads(common, override v1alpha1.WorkloadSpec) v1alpha1.WorkloadSpe
 	}
 	out.DeploymentMetadata = mergeTemplateMetadata(out.DeploymentMetadata, override.DeploymentMetadata)
 	out.PodMetadata = mergeTemplateMetadata(out.PodMetadata, override.PodMetadata)
-	if override.Strategy != nil {
-		out.Strategy = override.Strategy.DeepCopy()
-	}
-	if override.MinReadySeconds != nil {
-		out.MinReadySeconds = copyInt32(override.MinReadySeconds)
-	}
-	if override.RevisionHistoryLimit != nil {
-		out.RevisionHistoryLimit = copyInt32(override.RevisionHistoryLimit)
-	}
-	if override.ProgressDeadlineSeconds != nil {
-		out.ProgressDeadlineSeconds = copyInt32(override.ProgressDeadlineSeconds)
-	}
-	if override.TerminationGracePeriodSeconds != nil {
-		out.TerminationGracePeriodSeconds = copyInt64(override.TerminationGracePeriodSeconds)
-	}
-	if override.ServiceAccountName != "" {
-		out.ServiceAccountName = override.ServiceAccountName
-	}
-	out.ImagePullSecrets = mergeImagePullSecrets(out.ImagePullSecrets, override.ImagePullSecrets)
 	out.NodeSelector = mergeStringMap(out.NodeSelector, override.NodeSelector)
 	if override.Affinity != nil {
 		out.Affinity = override.Affinity.DeepCopy()
@@ -156,84 +136,9 @@ func mergeWorkloads(common, override v1alpha1.WorkloadSpec) v1alpha1.WorkloadSpe
 	if len(override.TopologySpreadConstraints) > 0 {
 		out.TopologySpreadConstraints = copyTopologySpreadConstraints(override.TopologySpreadConstraints)
 	}
-	if override.PriorityClassName != "" {
-		out.PriorityClassName = override.PriorityClassName
-	}
-	if override.PreemptionPolicy != nil {
-		out.PreemptionPolicy = copyPreemptionPolicy(override.PreemptionPolicy)
-	}
-	if override.RuntimeClassName != nil {
-		out.RuntimeClassName = copyString(override.RuntimeClassName)
-	}
-	if override.SchedulerName != "" {
-		out.SchedulerName = override.SchedulerName
-	}
-	if len(override.HostAliases) > 0 {
-		out.HostAliases = copyHostAliases(override.HostAliases)
-	}
-	if override.DNSPolicy != "" {
-		out.DNSPolicy = override.DNSPolicy
-	}
-	if override.DNSConfig != nil {
-		out.DNSConfig = override.DNSConfig.DeepCopy()
-	}
-	if override.Hostname != "" {
-		out.Hostname = override.Hostname
-	}
-	if override.Subdomain != "" {
-		out.Subdomain = override.Subdomain
-	}
-	if len(override.ReadinessGates) > 0 {
-		out.ReadinessGates = append([]corev1.PodReadinessGate(nil), override.ReadinessGates...)
-	}
-	if override.EnableServiceLinks != nil {
-		out.EnableServiceLinks = copyBool(override.EnableServiceLinks)
-	}
-	if override.PodSecurityContext != nil {
-		out.PodSecurityContext = override.PodSecurityContext.DeepCopy()
-	}
-	if override.ImagePullPolicy != "" {
-		out.ImagePullPolicy = override.ImagePullPolicy
-	}
-	if len(override.Command) > 0 {
-		out.Command = append([]string(nil), override.Command...)
-	}
-	if len(override.Args) > 0 {
-		out.Args = append([]string(nil), override.Args...)
-	}
-	if override.WorkingDir != "" {
-		out.WorkingDir = override.WorkingDir
-	}
-	if len(override.Env) > 0 {
-		out.Env = copyEnv(override.Env)
-	}
-	if len(override.EnvFrom) > 0 {
-		out.EnvFrom = copyEnvFrom(override.EnvFrom)
-	}
 	if resourceRequirementsSet(override.Resources) {
 		override.Resources.DeepCopyInto(&out.Resources)
 	}
-	if override.ContainerSecurityContext != nil {
-		out.ContainerSecurityContext = override.ContainerSecurityContext.DeepCopy()
-	}
-	if override.Lifecycle != nil {
-		out.Lifecycle = override.Lifecycle.DeepCopy()
-	}
-	if override.LivenessProbe != nil {
-		out.LivenessProbe = override.LivenessProbe.DeepCopy()
-	}
-	if override.ReadinessProbe != nil {
-		out.ReadinessProbe = override.ReadinessProbe.DeepCopy()
-	}
-	if override.StartupProbe != nil {
-		out.StartupProbe = override.StartupProbe.DeepCopy()
-	}
-	if len(override.VolumeMounts) > 0 {
-		out.VolumeMounts = copyVolumeMounts(override.VolumeMounts)
-	}
-	out.ExtraInitContainers = mergeContainers(out.ExtraInitContainers, override.ExtraInitContainers)
-	out.Sidecars = mergeContainers(out.Sidecars, override.Sidecars)
-	out.Volumes = mergeVolumes(out.Volumes, override.Volumes)
 	if override.PodDisruptionBudget != nil {
 		out.PodDisruptionBudget = copyPDBSpec(override.PodDisruptionBudget)
 	}
@@ -313,7 +218,7 @@ func mergeVolumes(common, override []corev1.Volume) []corev1.Volume {
 	return out
 }
 
-func validateWorkload(workload v1alpha1.WorkloadSpec, role string) error {
+func validateWorkload(workload v1alpha1.WorkloadSpec, role, socketDir string) error {
 	if workload.Replicas != nil && *workload.Replicas < 1 {
 		return fmt.Errorf("replicas must be at least one")
 	}
@@ -335,7 +240,7 @@ func validateWorkload(workload v1alpha1.WorkloadSpec, role string) error {
 	if err := validateExtensionContainers(workload.ExtraInitContainers, workload.Sidecars, workload.Volumes); err != nil {
 		return err
 	}
-	if err := validatePgBouncerMounts(workload.VolumeMounts, workload.Volumes); err != nil {
+	if err := validatePgBouncerMounts(workload.VolumeMounts, workload.Volumes, socketDir); err != nil {
 		return err
 	}
 	if err := validatePDB(workload.PodDisruptionBudget); err != nil {
@@ -401,8 +306,8 @@ func validateExtensionContainers(extraInit, sidecars []corev1.Container, volumes
 	return nil
 }
 
-func validatePgBouncerMounts(mounts []corev1.VolumeMount, volumes []corev1.Volume) error {
-	protected := []string{"/etc/pgbouncer", contract.SecretMountManager, contract.SecretMountUser, contract.SocketDir}
+func validatePgBouncerMounts(mounts []corev1.VolumeMount, volumes []corev1.Volume, socketDir string) error {
+	protected := []string{"/etc/pgbouncer", contract.SecretMountManager, contract.SecretMountUser, socketDir}
 	availableVolumes := userVolumeSet(volumes)
 	for _, mount := range mounts {
 		if strings.TrimSpace(mount.Name) == "" || strings.TrimSpace(mount.MountPath) == "" {
@@ -456,19 +361,80 @@ func validatePDB(pdb *v1alpha1.PodDisruptionBudgetSpec) error {
 	return nil
 }
 
-func listenPortForRole(cr *v1alpha1.PgBouncerAurora, role string) (int32, error) {
-	value := strings.TrimSpace(cr.Spec.PgBouncer.ConfigForRole(role).PgBouncer["listen_port"])
-	if value == "" {
-		return defaultPgBouncerListenPort, nil
+func validatePgBouncerConfig(cr *v1alpha1.PgBouncerAurora) (contract.RuntimeSettings, error) {
+	runtimeSettings, err := contract.ResolveRuntimeSettings(cr.Spec.PgBouncer.Config.PgBouncer)
+	if err != nil {
+		return contract.RuntimeSettings{}, fmt.Errorf("invalid common PgBouncer config: %w", err)
 	}
-	port, err := strconv.ParseInt(value, 10, 32)
-	if err != nil || port < 1 || port > 65535 {
-		return 0, fmt.Errorf("listen_port=%q must be an integer from 1 to 65535", value)
+	for _, fixed := range []string{"/etc/pgbouncer", contract.SecretMountManager, contract.SecretMountUser} {
+		if mountPathOverlaps(runtimeSettings.SocketDir, fixed) {
+			return contract.RuntimeSettings{}, fmt.Errorf("invalid common PgBouncer config: unix_socket_dir %q overlaps operator-owned path %q", runtimeSettings.SocketDir, fixed)
+		}
 	}
-	return int32(port), nil
+
+	for _, role := range []string{contract.RoleWriter, contract.RoleReader} {
+		override := cr.Spec.PgBouncer.Writer.Config
+		if role == contract.RoleReader {
+			override = cr.Spec.PgBouncer.Reader.Config
+		}
+		for _, key := range []string{"listen_addr", "listen_port", "unix_socket_dir", "unix_socket_mode", "pidfile"} {
+			if configHasKey(override.PgBouncer, key) {
+				return contract.RuntimeSettings{}, fmt.Errorf("invalid %s PgBouncer config: %s is common-only", role, key)
+			}
+		}
+
+		config := cr.Spec.PgBouncer.ConfigForRole(role)
+		desired := contract.Desired{
+			Settings:  config.PgBouncer,
+			Databases: config.Databases,
+			Users:     config.Users,
+			Peers:     config.Peers,
+		}
+		if err := desired.ValidateConfig(); err != nil {
+			return contract.RuntimeSettings{}, fmt.Errorf("invalid %s PgBouncer config: %w", role, err)
+		}
+		if err := validateSocketMode(runtimeSettings, effectiveWorkload(cr, role)); err != nil {
+			return contract.RuntimeSettings{}, fmt.Errorf("invalid %s PgBouncer config: %w", role, err)
+		}
+	}
+	return runtimeSettings, nil
 }
 
-func renderDeployment(cr *v1alpha1.PgBouncerAurora, role string, intent control.RoleWorkloadIntent, workload v1alpha1.WorkloadSpec, listenPort int32) (*appsv1.Deployment, error) {
+func configHasKey(options map[string]string, wanted string) bool {
+	for key := range options {
+		if strings.EqualFold(key, wanted) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateSocketMode(settings contract.RuntimeSettings, workload v1alpha1.WorkloadSpec) error {
+	mode, err := strconv.ParseUint(settings.SocketMode, 8, 12)
+	if err != nil {
+		return fmt.Errorf("unix_socket_mode=%q is invalid", settings.SocketMode)
+	}
+	if mode&0o002 != 0 {
+		return nil
+	}
+
+	podSecurity := workload.PodSecurityContext
+	containerSecurity := workload.ContainerSecurityContext
+	if podSecurity != nil && podSecurity.RunAsUser != nil && mode&0o200 != 0 {
+		if containerSecurity == nil || containerSecurity.RunAsUser == nil || *containerSecurity.RunAsUser == *podSecurity.RunAsUser {
+			return nil
+		}
+	}
+	if podSecurity != nil && podSecurity.RunAsGroup != nil && mode&0o020 != 0 {
+		if containerSecurity == nil || containerSecurity.RunAsGroup == nil || *containerSecurity.RunAsGroup == *podSecurity.RunAsGroup {
+			return nil
+		}
+	}
+	return fmt.Errorf("unix_socket_mode=%s must allow other write or the Pod must declare a shared writable runAsUser/runAsGroup for PgBouncer and agent", settings.SocketMode)
+}
+
+func renderDeployment(cr *v1alpha1.PgBouncerAurora, role string, intent control.RoleWorkloadIntent, workload v1alpha1.WorkloadSpec, runtimeSettings contract.RuntimeSettings) (*appsv1.Deployment, error) {
+	listenPort := runtimeSettings.ListenPort
 	labels := roleLabels(cr, role)
 	podLabels := mergeStringMap(labels, workload.PodMetadata.Labels)
 	deploymentLabels := mergeStringMap(labels, workload.DeploymentMetadata.Labels)
@@ -496,19 +462,22 @@ func renderDeployment(cr *v1alpha1.PgBouncerAurora, role string, intent control.
 	configMount := corev1.VolumeMount{Name: "config", MountPath: "/etc/pgbouncer"}
 	managerMount := corev1.VolumeMount{Name: "manager-secret", MountPath: contract.SecretMountManager, ReadOnly: true}
 	userMount := corev1.VolumeMount{Name: "user-secret", MountPath: contract.SecretMountUser, ReadOnly: true}
-	socketMount := corev1.VolumeMount{Name: "socket", MountPath: contract.SocketDir}
+	socketMount := corev1.VolumeMount{Name: "socket", MountPath: runtimeSettings.SocketDir}
 	podEnv := []corev1.EnvVar{
 		{Name: "POD_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
 		{Name: "POD_NAMESPACE", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}}},
 		{Name: "ROLE", Value: role},
 		{Name: "DESIRED_CONFIGMAP", Value: RoleName(cr, role)},
 	}
+	adminPortArg := fmt.Sprintf("--admin-port=%d", listenPort)
+	adminSocketArg := "--admin-socket-dir=" + runtimeSettings.SocketDir
 
 	init := corev1.Container{
 		Name:            "agent-init",
 		Image:           intent.AgentInitImage,
 		ImagePullPolicy: cr.Spec.Agent.ImagePullPolicy,
-		Args:            []string{"--init"},
+		Command:         []string{"/agent"},
+		Args:            []string{"--init", adminPortArg, adminSocketArg},
 		Env:             copyEnv(podEnv),
 		Resources:       copyResources(cr.Spec.Agent.Resources),
 		SecurityContext: operatorAgentSecurityContext(),
@@ -518,6 +487,8 @@ func renderDeployment(cr *v1alpha1.PgBouncerAurora, role string, intent control.
 		Name:            "agent",
 		Image:           intent.AgentSidecarImage,
 		ImagePullPolicy: cr.Spec.Agent.ImagePullPolicy,
+		Command:         []string{"/agent"},
+		Args:            []string{adminPortArg, adminSocketArg},
 		Env:             copyEnv(podEnv),
 		Resources:       copyResources(cr.Spec.Agent.Resources),
 		SecurityContext: operatorAgentSecurityContext(),

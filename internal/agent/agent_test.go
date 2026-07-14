@@ -20,8 +20,17 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 )
 
+func mustRenderINI(t *testing.T, desired contract.Desired, accounts ManagerAccounts) string {
+	t.Helper()
+	ini, err := RenderINI(desired, accounts)
+	if err != nil {
+		t.Fatalf("render ini: %v", err)
+	}
+	return ini
+}
+
 func TestRenderINIWriterSingleHost(t *testing.T) {
-	got := RenderINI(contract.Desired{
+	got := mustRenderINI(t, contract.Desired{
 		Role:         contract.RoleWriter,
 		BackendHosts: []string{"db-1.example"},
 		BackendPort:  5432,
@@ -38,9 +47,11 @@ func TestRenderINIWriterSingleHost(t *testing.T) {
 		"[pgbouncer]\n" +
 		"auth_file = /etc/pgbouncer/userlist.txt\n" +
 		"auth_type = scram-sha-256\n" +
+		"listen_addr = 0.0.0.0\n" +
 		"listen_port = 6432\n" +
 		"pool_mode = transaction\n" +
-		"unix_socket_dir = /var/run/pgbouncer\n"
+		"unix_socket_dir = /var/run/pgbouncer\n" +
+		"unix_socket_mode = 0777\n"
 	if got != want {
 		t.Fatalf("writer ini mismatch:\n got: %q\nwant: %q", got, want)
 	}
@@ -49,7 +60,7 @@ func TestRenderINIWriterSingleHost(t *testing.T) {
 // The manager admin/stats usernames are folded into admin_users/stats_users
 // (after any user value, deduped), and a user override of auth_type wins.
 func TestRenderINIMergesConsoleUsersAndHonorsAuthOverride(t *testing.T) {
-	got := RenderINI(contract.Desired{
+	got := mustRenderINI(t, contract.Desired{
 		Role:         contract.RoleWriter,
 		BackendHosts: []string{"db-1.example"},
 		BackendPort:  5432,
@@ -70,13 +81,15 @@ func TestRenderINIMergesConsoleUsersAndHonorsAuthOverride(t *testing.T) {
 }
 
 func TestRenderINIReaderJoinsHostsInDecidedOrder(t *testing.T) {
-	got := RenderINI(contract.Desired{
+	got := mustRenderINI(t, contract.Desired{
 		Role:         contract.RoleReader,
 		BackendHosts: []string{"db-0.example", "db-2.example"},
 		BackendPort:  5432,
-		Database: map[string]string{
-			"server_login_retry": "1",
-			"load_balance_hosts": "round-robin",
+		Databases: map[string]map[string]string{
+			"*": {
+				"server_login_retry": "1",
+				"load_balance_hosts": "round-robin",
+			},
 		},
 	}, ManagerAccounts{})
 	if !strings.Contains(got, "* = host=db-0.example,db-2.example port=5432 load_balance_hosts=round-robin server_login_retry=1\n") {
@@ -90,11 +103,11 @@ func TestRenderINIIsDeterministic(t *testing.T) {
 		BackendHosts: []string{"a.example", "b.example"},
 		BackendPort:  5432,
 		Settings:     map[string]string{"b": "2", "a": "1", "c": "3"},
-		Database:     map[string]string{"y": "2", "x": "1"},
+		Databases:    map[string]map[string]string{"*": {"y": "2", "x": "1"}},
 	}
-	first := RenderINI(d, ManagerAccounts{})
+	first := mustRenderINI(t, d, ManagerAccounts{})
 	for i := 0; i < 32; i++ {
-		if RenderINI(d, ManagerAccounts{}) != first {
+		if mustRenderINI(t, d, ManagerAccounts{}) != first {
 			t.Fatalf("render is not deterministic")
 		}
 	}
@@ -102,6 +115,31 @@ func TestRenderINIIsDeterministic(t *testing.T) {
 	// order is a, auth_file, auth_type, b, c.
 	if !strings.Contains(first, "a = 1\nauth_file = /etc/pgbouncer/userlist.txt\nauth_type = scram-sha-256\nb = 2\nc = 3\n") {
 		t.Fatalf("settings must render sorted by key:\n%s", first)
+	}
+}
+
+func TestRenderINIRendersAllStructuredSections(t *testing.T) {
+	got := mustRenderINI(t, contract.Desired{
+		Role:         contract.RoleReader,
+		BackendHosts: []string{"db-a.example", "db-b.example"},
+		BackendPort:  5432,
+		Databases: map[string]map[string]string{
+			"*":   {"load_balance_hosts": "round-robin"},
+			"app": {"pool_size": "20"},
+		},
+		Users: map[string]map[string]string{"app": {"Application_Name": "reader", "pool_mode": "session"}},
+		Peers: map[string]map[string]string{"1": {"host": "peer.example", "port": "6432"}},
+	}, ManagerAccounts{})
+
+	for _, line := range []string{
+		"* = host=db-a.example,db-b.example port=5432 load_balance_hosts=round-robin",
+		"app = host=db-a.example,db-b.example port=5432 pool_size=20",
+		"[users]\napp = Application_Name=reader pool_mode=session",
+		"[peers]\n1 = host=peer.example port=6432",
+	} {
+		if !strings.Contains(got, line) {
+			t.Fatalf("rendered ini missing %q:\n%s", line, got)
+		}
 	}
 }
 
@@ -921,8 +959,8 @@ func (f fakeReader) ReadManagerAccounts(context.Context) (ManagerAccounts, error
 
 // The init container renders the ini, the generation marker, AND the userlist
 // (app users from the user Secret + admin/stats from the manager Secret) so
-// PgBouncer can accept the sidecar's admin login. The userlist goes where
-// auth_file points.
+// PgBouncer can accept the sidecar's admin login. The explicit userlist path
+// is a test injection for the operator-owned auth_file location.
 func TestRenderInitConfigWritesConfigMarkerAndUserlist(t *testing.T) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "pgbouncer.ini")
@@ -935,7 +973,7 @@ func TestRenderInitConfigWritesConfigMarkerAndUserlist(t *testing.T) {
 		BackendHosts:      []string{"writer.example.com"},
 		BackendPort:       5432,
 		ApplyMode:         contract.ApplyModeReload,
-		Settings:          map[string]string{"auth_file": userlistPath, "auth_type": "scram-sha-256"},
+		Settings:          map[string]string{"auth_type": "scram-sha-256"},
 	}
 	src := fakeReader{
 		desired:  desired,
@@ -947,7 +985,7 @@ func TestRenderInitConfigWritesConfigMarkerAndUserlist(t *testing.T) {
 		},
 	}
 
-	if err := RenderInitConfig(context.Background(), src, src, configPath, markerPath, "/unused"); err != nil {
+	if err := RenderInitConfig(context.Background(), src, src, configPath, markerPath, userlistPath); err != nil {
 		t.Fatalf("RenderInitConfig: %v", err)
 	}
 	if got, err := ReadMarker(markerPath); err != nil || got != 7 {
@@ -957,10 +995,10 @@ func TestRenderInitConfigWritesConfigMarkerAndUserlist(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read ini: %v", err)
 	}
-	if string(ini) != RenderINI(desired, src.accounts) {
+	if string(ini) != mustRenderINI(t, desired, src.accounts) {
 		t.Fatalf("rendered ini mismatch:\n%s", ini)
 	}
-	// The userlist must land at auth_file with all three accounts.
+	// The userlist must land at the operator-owned auth_file with all accounts.
 	list, err := os.ReadFile(userlistPath)
 	if err != nil {
 		t.Fatalf("read userlist: %v", err)

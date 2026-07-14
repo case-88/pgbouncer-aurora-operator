@@ -4,11 +4,18 @@
 package layout
 
 import (
+	"bytes"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
+)
+
+const (
+	crdByteBudget = 256 * 1024
+	crdLineBudget = 6000
 )
 
 var fixed = []string{
@@ -95,5 +102,22 @@ func TestLayoutIsFixed(t *testing.T) {
 		if !wantSet[f] {
 			t.Errorf("unexpected go file (the layout is fixed; update the layout contract first): %s", f)
 		}
+	}
+}
+
+func TestCRDSizeBudget(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("../..", "deploy", "crd.yaml"))
+	if err != nil {
+		t.Fatalf("read generated CRD: %v", err)
+	}
+	if len(data) > crdByteBudget {
+		t.Fatalf("generated CRD is %d bytes; budget is %d bytes", len(data), crdByteBudget)
+	}
+	lines := bytes.Count(data, []byte{'\n'})
+	if len(data) > 0 && data[len(data)-1] != '\n' {
+		lines++
+	}
+	if lines > crdLineBudget {
+		t.Fatalf("generated CRD is %d lines; budget is %d lines", lines, crdLineBudget)
 	}
 }

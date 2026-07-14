@@ -49,8 +49,8 @@ type Applier struct {
 	// manager accounts for the ini's admin_users. nil skips the refresh (the
 	// ini then renders with empty accounts) — used by tests.
 	Secrets SecretReader
-	// UserlistPath is where the refreshed userlist is written when the desired
-	// payload sets no auth_file.
+	// UserlistPath is the operator-owned auth_file path. It remains injectable
+	// for standalone tests but is never read from the Desired payload.
 	UserlistPath string
 }
 
@@ -81,6 +81,12 @@ func (a Applier) Apply(ctx context.Context, d contract.Desired) contract.Ack {
 		// boundary equally safe for init/tests and any future embedded caller.
 		d.ContractVersion = contract.Version
 	}
+	if err := d.Validate(); err != nil {
+		ack := contract.NewAck()
+		ack.State = contract.AckStateError
+		ack.LastError = fmt.Sprintf("validate desired: %v", err)
+		return ack
+	}
 	// One deadline bounds the WHOLE attempt: every
 	// admin command below — the pause phase AND the RELOAD/RESUME after it —
 	// runs under it, so a hung transport at any step ends in an error ack
@@ -110,8 +116,8 @@ func (a Applier) Apply(ctx context.Context, d contract.Desired) contract.Ack {
 		var accounts ManagerAccounts
 		if a.Secrets != nil {
 			path := a.UserlistPath
-			if p := d.Settings["auth_file"]; p != "" {
-				path = p
+			if path == "" {
+				path = contract.AuthFilePath
 			}
 			refreshed, err := WriteUserlist(ctx, a.Secrets, path)
 			if err != nil {
@@ -119,7 +125,11 @@ func (a Applier) Apply(ctx context.Context, d contract.Desired) contract.Ack {
 			}
 			accounts = refreshed
 		}
-		ini = RenderINI(d, accounts)
+		var err error
+		ini, err = RenderINI(d, accounts)
+		if err != nil {
+			return fail("render config", err)
+		}
 	}
 
 	switch d.ApplyMode {
@@ -474,22 +484,38 @@ func (r *Runner) ReportStats(ctx context.Context) error {
 // the agent-owned auth defaults and folds the manager console usernames into
 // admin_users/stats_users (accounts). This is the only place an ini is
 // rendered — init and sidecar both call it with the same accounts.
-func RenderINI(d contract.Desired, accounts ManagerAccounts) string {
+func RenderINI(d contract.Desired, accounts ManagerAccounts) (string, error) {
+	if err := d.ValidateConfig(); err != nil {
+		return "", err
+	}
+	runtime, err := contract.ResolveRuntimeSettings(d.Settings)
+	if err != nil {
+		return "", err
+	}
+
 	var b strings.Builder
-	settings := pgbouncerSettings(d.Settings, accounts)
+	settings := pgbouncerSettings(d.Settings, accounts, runtime)
+	databases := d.Databases
+	if len(databases) == 0 {
+		databases = map[string]map[string]string{"*": {}}
+	}
 
 	b.WriteString("[databases]\n")
-	b.WriteString("* = host=")
-	b.WriteString(strings.Join(d.BackendHosts, ","))
-	fmt.Fprintf(&b, " port=%d", d.BackendPort)
-	for _, key := range sortedKeys(d.Database) {
-		fmt.Fprintf(&b, " %s=%s", key, d.Database[key])
+	for _, name := range sortedKeys(databases) {
+		fmt.Fprintf(&b, "%s = host=%s port=%d", name, strings.Join(d.BackendHosts, ","), d.BackendPort)
+		options := databases[name]
+		for _, key := range sortedKeys(options) {
+			fmt.Fprintf(&b, " %s=%s", key, options[key])
+		}
+		b.WriteByte('\n')
 	}
-	b.WriteString("\n\n[pgbouncer]\n")
+	b.WriteString("\n[pgbouncer]\n")
 	for _, key := range sortedKeys(settings) {
 		fmt.Fprintf(&b, "%s = %s\n", key, settings[key])
 	}
-	return b.String()
+	renderOptionSection(&b, "users", d.Users)
+	renderOptionSection(&b, "peers", d.Peers)
+	return b.String(), nil
 }
 
 // pgbouncerSettings applies the [pgbouncer] auth config the agent owns because
@@ -498,15 +524,16 @@ func RenderINI(d contract.Desired, accounts ManagerAccounts) string {
 // admin_users/stats_users. Without admin_users the sidecar cannot run admin
 // commands, so the accounts are always appended (after any user value,
 // deduped). This mirrors the old render/config.go.
-func pgbouncerSettings(user map[string]string, accounts ManagerAccounts) map[string]string {
-	settings := map[string]string{
-		"auth_type":       defaultAuthType,
-		"auth_file":       defaultUserlistPath,
-		"unix_socket_dir": contract.SocketDir,
+func pgbouncerSettings(user map[string]string, accounts ManagerAccounts, runtime contract.RuntimeSettings) map[string]string {
+	settings := canonicalManagedSettings(user)
+	if _, found := settings["auth_type"]; !found {
+		settings["auth_type"] = contract.DefaultAuthType
 	}
-	for key, value := range user {
-		settings[key] = value
-	}
+	settings["auth_file"] = contract.AuthFilePath
+	settings["listen_addr"] = runtime.ListenAddress
+	settings["listen_port"] = strconv.FormatInt(int64(runtime.ListenPort), 10)
+	settings["unix_socket_dir"] = runtime.SocketDir
+	settings["unix_socket_mode"] = runtime.SocketMode
 	settings["admin_users"] = appendCSV(settings["admin_users"], accounts.Admin.Username)
 	settings["stats_users"] = appendCSV(settings["stats_users"], accounts.Stats.Username)
 	if settings["admin_users"] == "" {
@@ -518,14 +545,34 @@ func pgbouncerSettings(user map[string]string, accounts ManagerAccounts) map[str
 	return settings
 }
 
-const (
-	// defaultAuthType: a plaintext userlist authenticates under it (PgBouncer
-	// docs), so it is safe when spec.pgbouncer.config sets none.
-	defaultAuthType = "scram-sha-256"
-	// defaultUserlistPath is the auth_file default and where the init writes
-	// the userlist when the config sets none.
-	defaultUserlistPath = "/etc/pgbouncer/userlist.txt"
-)
+func renderOptionSection(b *strings.Builder, name string, entries map[string]map[string]string) {
+	if len(entries) == 0 {
+		return
+	}
+	fmt.Fprintf(b, "\n[%s]\n", name)
+	for _, entry := range sortedKeys(entries) {
+		fmt.Fprintf(b, "%s =", entry)
+		options := entries[entry]
+		for _, key := range sortedKeys(options) {
+			fmt.Fprintf(b, " %s=%s", key, options[key])
+		}
+		b.WriteByte('\n')
+	}
+}
+
+func canonicalManagedSettings(options map[string]string) map[string]string {
+	out := make(map[string]string, len(options))
+	for key, value := range options {
+		canonical := strings.ToLower(key)
+		switch canonical {
+		case "auth_type", "admin_users", "stats_users", "listen_addr", "listen_port", "unix_socket_dir", "unix_socket_mode":
+			out[canonical] = value
+		default:
+			out[key] = value
+		}
+	}
+	return out
+}
 
 // appendCSV appends account to a comma-separated value, skipping an empty
 // account and dropping duplicates; the user's entries keep their order first.
@@ -623,7 +670,7 @@ func userlistFields(line string) (user, password string, ok bool) {
 	return fields[0], fields[1], true
 }
 
-func sortedKeys(m map[string]string) []string {
+func sortedKeys[V any](m map[string]V) []string {
 	keys := make([]string, 0, len(m))
 	for key := range m {
 		keys = append(keys, key)
@@ -641,7 +688,7 @@ type Config struct {
 	ConfigMapName string // the role ConfigMap: <cr>-writer / <cr>-reader.
 	ConfigPath    string // where the rendered ini is written for PgBouncer.
 	MarkerPath    string // generation marker the init container writes.
-	UserlistPath  string // fallback userlist path when no desired auth_file yet.
+	UserlistPath  string // operator-owned auth_file path.
 
 	AdminSocketDir   string // PgBouncer Unix admin socket dir (preferred).
 	AdminHost        string // TCP host, local-run fallback when no socket dir.
@@ -776,13 +823,11 @@ func RenderInitConfig(ctx context.Context, desired DesiredReader, secrets Secret
 	if err != nil {
 		return err
 	}
-	// The userlist goes where auth_file points (RenderINI defaults it to the
-	// same path); before any payload lands, the caller's fallback path.
+	// auth_file is operator-owned. The explicit path remains an injection point
+	// for tests and standalone agent use, not a Desired payload override.
 	userlistPath := userlistFallback
-	if ok {
-		if path := d.Settings["auth_file"]; path != "" {
-			userlistPath = path
-		}
+	if userlistPath == "" {
+		userlistPath = contract.AuthFilePath
 	}
 	// Render the userlist from the two Secrets, independent of the desired
 	// payload — PgBouncer must accept the sidecar's admin login even before a
@@ -795,7 +840,11 @@ func RenderInitConfig(ctx context.Context, desired DesiredReader, secrets Secret
 	if !ok {
 		return WriteMarker(markerPath, 0)
 	}
-	if err := os.WriteFile(configPath, []byte(RenderINI(d, accounts)), 0o644); err != nil {
+	ini, err := RenderINI(d, accounts)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(configPath, []byte(ini), 0o644); err != nil {
 		return err
 	}
 	return WriteMarker(markerPath, d.DesiredGeneration)

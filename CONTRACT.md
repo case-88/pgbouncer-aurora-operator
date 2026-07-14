@@ -57,11 +57,27 @@ desiredGeneration: 8
 role: reader
 backendHosts:
   - db-0.example
+backendPort: 5432
 applyMode: reload
+settings:
+  pool_mode: transaction
+  listen_port: "6432"
+databases:
+  "*":
+    load_balance_hosts: round-robin
+users: {}
+peers: {}
 ~~~
 
 입력에 version이 없는 과거 payload는 v1로 읽을 수 있다. 새 operator는
 항상 version을 명시해 발행한다.
+
+v1의 config section은 `settings`(`[pgbouncer]`), `databases`, `users`,
+`peers`다. `databases`의 각 entry에는 control이 결정한 동일 role host list와
+backend port가 주입된다. 따라서 `settings.auth_file`과 database option의
+`host`/`port`는 wire validation에서 거절한다. listen port와 Unix socket
+설정은 operator workload render와 agent INI render가 같은 contract helper로
+해석한다.
 
 ### Pod Ack
 
