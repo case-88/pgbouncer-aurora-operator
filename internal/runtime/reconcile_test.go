@@ -50,7 +50,7 @@ func TestSharedLogFormatsExposeSourceAndCapHighLevels(t *testing.T) {
 	}
 }
 
-func TestReconcileLogConstructorExposesSourceAndCR(t *testing.T) {
+func TestReconcileControllerOptionsExposeSourceAndCR(t *testing.T) {
 	for _, format := range []logging.Format{logging.FormatPlain, logging.FormatJSON} {
 		output := encodeReconcileLogEntry(t, format, "pg-poc")
 		if format == logging.FormatPlain {
@@ -76,7 +76,11 @@ func encodeReconcileLogEntry(t *testing.T, format logging.Format, crName string)
 	os.Stderr = writer
 	defer func() { os.Stderr = previous }()
 
-	logger := reconcileLogConstructor(logging.New(format, false))(&reconcile.Request{
+	options := reconcileControllerOptions(logging.New(format, false), 4)
+	if options.MaxConcurrentReconciles != 4 || options.LogConstructor == nil {
+		t.Fatalf("reconcile controller options = %+v", options)
+	}
+	logger := options.LogConstructor(&reconcile.Request{
 		NamespacedName: types.NamespacedName{Name: crName},
 	})
 	logger.Info("test event")

@@ -53,10 +53,7 @@ func (r *Reconciler) SetupWithManager(manager ctrl.Manager) error {
 		Owns(&corev1.Service{}).
 		Owns(&policyv1.PodDisruptionBudget{}).
 		Owns(&corev1.ConfigMap{}).
-		WithLogConstructor(reconcileLogConstructor(ctrl.Log)).
-		WithOptions(controller.Options{
-			MaxConcurrentReconciles: workers,
-		})
+		WithOptions(reconcileControllerOptions(ctrl.Log, workers))
 	// The status page is a read-only cache view, so every manager Pod serves
 	// it. Its runnable owns the one CR-list refresh; registration belongs here
 	// with the other manager plumbing, never in the reconcile pump.
@@ -87,6 +84,13 @@ func (r *Reconciler) SetupWithManager(manager ctrl.Manager) error {
 		}
 	}
 	return b.Complete(scopedReconciler(r.WatchNames, r))
+}
+
+func reconcileControllerOptions(base logr.Logger, workers int) controller.Options {
+	return controller.Options{
+		MaxConcurrentReconciles: workers,
+		LogConstructor:          reconcileLogConstructor(base),
+	}
 }
 
 // reconcileLogConstructor is the single source of reconcile log identity.
