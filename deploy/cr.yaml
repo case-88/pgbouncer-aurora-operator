@@ -9,7 +9,7 @@ apiVersion: pgbouncer-aurora.io/v1alpha1
 kind: PgBouncerAurora
 metadata:
   name: example-pg
-  namespace: db-pgbouncer
+  namespace: pgbouncer-aurora
 spec:
   # Names of the two Secret objects in deploy/secrets.yaml.
   secrets:
