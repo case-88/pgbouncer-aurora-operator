@@ -71,8 +71,14 @@ func WriteCheckpoint(ctx context.Context, c client.Client, cr *v1alpha1.PgBounce
 	next := fresh.Status
 	next.Topology.Health = projected.Topology.Health
 	next.Topology.Streaks = projected.Topology.Streaks
+	// Display phases describe successfully applied state. Preserve them in the
+	// pre-apply checkpoint while copying the durable command/window facts.
+	failoverPhase := next.Failover.Phase
 	next.Failover = projected.Failover
+	next.Failover.Phase = failoverPhase
+	blueGreenPhase := next.BlueGreen.Phase
 	next.BlueGreen = projected.BlueGreen
+	next.BlueGreen.Phase = blueGreenPhase
 	// AgentUpgrade is another durable command record: persist its target and
 	// current Smart stage before changing a Deployment, so a restart resumes
 	// only the campaign a startup/cron trigger already authorized.

@@ -1846,15 +1846,15 @@ func TestBlueGreenCompletionReturnsToSourceAsReload(t *testing.T) {
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_COMPLETED")
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Phase != "Completed" || !verdict.Target.Publish {
-		t.Fatalf("completion must return to the source: %+v", verdict)
+	if verdict.Phase != BlueGreenSettling || !verdict.Target.Publish {
+		t.Fatalf("completion must begin a durable return to the source: %+v", verdict)
 	}
 	desired := verdict.Target.Desired
 	if desired.ApplyMode != contract.ApplyModeReload || desired.BackendHosts[0] != "db-1.abc.example" {
 		t.Fatalf("the return is a plain reload to the original name: %+v", desired)
 	}
-	if verdict.Source != "" || verdict.Committed != "" {
-		t.Fatalf("the return closes the window: %+v", verdict)
+	if verdict.Source == "" || verdict.Committed == "" {
+		t.Fatalf("the window must remain durable until the source payload lands: %+v", verdict)
 	}
 }
 
@@ -1884,8 +1884,8 @@ func TestBlueGreenVanishedDeploymentAfterCommitCompletes(t *testing.T) {
 		s.RDS.BlueGreen = observe.BlueGreenObservation{Checked: true}
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Phase != "Completed" || !verdict.Target.Publish || verdict.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
-		t.Fatalf("a vanished deployment after the commit is completion: %+v", verdict)
+	if verdict.Phase != BlueGreenSettling || !verdict.Target.Publish || verdict.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
+		t.Fatalf("a vanished deployment after the commit must begin the source return: %+v", verdict)
 	}
 }
 
@@ -1917,8 +1917,8 @@ func TestBlueGreenFailedAfterCommitWaitsForHealthySourceThenReturns(t *testing.T
 
 	s = writerSnapshot(failed) // monitor sees db-1 reachable and writable
 	returned := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if returned.Phase != "Completed" || !returned.Target.Publish {
-		t.Fatalf("a healthy source ends the failed window: %+v", returned)
+	if returned.Phase != BlueGreenSettling || !returned.Target.Publish {
+		t.Fatalf("a healthy source begins the durable failed-path return: %+v", returned)
 	}
 	desired := returned.Target.Desired
 	if desired.ApplyMode != contract.ApplyModeSwitch || desired.BackendHosts[0] != "db-1.abc.example" {
@@ -2010,7 +2010,7 @@ func TestBlueGreenGreenWriteOpenDoesNotBlockReturn(t *testing.T) {
 		s.Monitor.Hosts["db-1-green-j595v4"] = observe.HostCheck{Reachable: true}
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Phase != "Completed" || !verdict.Target.Publish || verdict.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
+	if verdict.Phase != BlueGreenSettling || !verdict.Target.Publish || verdict.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
 		t.Fatalf("a writable green writer must not hold the completed window open: %+v", verdict)
 	}
 }
@@ -2298,8 +2298,51 @@ func TestBlueGreenReturnWaitsForWritableSource(t *testing.T) {
 		t.Fatalf("an unwritable source must keep serving green: %+v", waiting)
 	}
 	done := DecideBlueGreen(base(true), DecideEvidence(base(true)), DecideHealth(base(true)))
-	if done.Phase != "Completed" || done.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
-		t.Fatalf("a writable source completes the return: %+v", done)
+	if done.Phase != BlueGreenSettling || done.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
+		t.Fatalf("a writable source begins the durable return: %+v", done)
+	}
+}
+
+func TestBlueGreenSourceReturnCompletesOnlyAfterExactAck(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode v1alpha1.BlueGreenReturnMode
+	}{
+		{name: "completed cleanup", mode: v1alpha1.BlueGreenReturnReload},
+		{name: "failed physical return", mode: v1alpha1.BlueGreenReturnSwitch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			build := func(converged bool) observe.Snapshot {
+				return writerSnapshot(func(s *observe.Snapshot) {
+					openWindow(s, "db-1-green.abc.example")
+					s.Resource.Status.BlueGreen.ReturnMode = tc.mode
+					target := reloadWriterTarget(*s, "db-1.abc.example")
+					if tc.mode == v1alpha1.BlueGreenReturnSwitch {
+						target = switchWriterTarget(*s, "db-1.abc.example")
+					}
+					target.Desired.ContractVersion = contract.Version
+					target.Desired.DesiredGeneration = 8
+					s.Published.Writer = observe.RolePublished{Exists: true, Desired: target.Desired}
+					if converged {
+						s.Workloads.Writer = upgradeReadyRole("agent:test", target.Desired)
+					} else {
+						stale := target.Desired
+						stale.DesiredGeneration--
+						s.Workloads.Writer = upgradeReadyRole("agent:test", stale)
+					}
+					s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
+				})
+			}
+
+			pending := DecideBlueGreen(build(false), DecideEvidence(build(false)), DecideHealth(build(false)))
+			if pending.Phase != BlueGreenSettling || pending.ReturnMode != tc.mode || !pending.Target.Publish {
+				t.Fatalf("unacked source return must remain durable: %+v", pending)
+			}
+			done := DecideBlueGreen(build(true), DecideEvidence(build(true)), DecideHealth(build(true)))
+			if done.Phase != BlueGreenCompleted || done.ReturnMode != "" || done.Source != "" || done.Target.Publish {
+				t.Fatalf("exact source ack must close the durable return: %+v", done)
+			}
+		})
 	}
 }
 
@@ -2464,7 +2507,7 @@ func TestBlueGreenSource0CompletedAllowsReturnAlone(t *testing.T) {
 		s.Discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_COMPLETED"}
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Phase != "Completed" || verdict.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
+	if verdict.Phase != BlueGreenSettling || verdict.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
 		t.Fatalf("source 0 COMPLETED alone must allow the return: %+v", verdict)
 	}
 }
@@ -3338,7 +3381,41 @@ func TestBlueGreenReturnGatedByDurableHealth(t *testing.T) {
 	}
 	ready := base(true)
 	readyVerdict := DecideBlueGreen(ready, DecideEvidence(ready), DecideHealth(ready))
-	if readyVerdict.Phase != BlueGreenCompleted {
-		t.Fatalf("durable Healthy + writable must complete the return: %+v", readyVerdict.Phase)
+	if readyVerdict.Phase != BlueGreenSettling || !readyVerdict.Target.Publish {
+		t.Fatalf("durable Healthy + writable must begin the durable return: %+v", readyVerdict)
+	}
+}
+
+func TestReaderSetActionProjectsOnlyWhenOrdinaryReaderOwnsMutation(t *testing.T) {
+	build := func(blueGreenOwns, suppress bool) observe.Snapshot {
+		return writerSnapshot(func(s *observe.Snapshot) {
+			s.Discovery.Readers = []string{"db-0"}
+			s.Resource.Status.Topology.Streaks.ReaderMissing = map[string]int32{"db-2": 1}
+			s.Resource.Status.Topology.Streaks.ReaderMissingSince = map[string]metav1.Time{
+				"db-2": metav1.NewTime(s.Now.Add(-4 * time.Second)),
+			}
+			if blueGreenOwns {
+				openWindow(s, "db-1-green.abc.example")
+				s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
+			}
+			if suppress {
+				s.Published.Err = "configmap read failed"
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		s    observe.Snapshot
+	}{
+		{name: "blue green owns reader", s: build(true, false)},
+		{name: "mutation suppressed", s: build(false, true)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			decision := Decide(tc.s)
+			if decision.Status.ReaderSet.Phase == ReaderSetRemoved || len(decision.Status.ReaderSet.Removed) != 0 {
+				t.Fatalf("an unexecuted ordinary reader removal leaked into status: %+v", decision.Status.ReaderSet)
+			}
+		})
 	}
 }

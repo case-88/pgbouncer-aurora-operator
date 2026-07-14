@@ -1099,6 +1099,38 @@ func TestApplyRejectsInvalidConfigBeforeCheckpoint(t *testing.T) {
 	}
 }
 
+func TestWriteCheckpointPreservesDisplayPhases(t *testing.T) {
+	cr := sampleCR()
+	cr.Status.Failover.Phase = v1alpha1.FailoverStable
+	cr.Status.BlueGreen.Phase = v1alpha1.BlueGreenSettling
+	projected := cr.Status
+	projected.Failover = v1alpha1.FailoverStatus{
+		Phase:     v1alpha1.FailoverSwitching,
+		OldWriter: "db-0",
+		NewWriter: "db-1",
+	}
+	projected.BlueGreen = v1alpha1.BlueGreenStatus{
+		Phase:               v1alpha1.BlueGreenCompleted,
+		Source:              "db-0.example",
+		CommittedCoordinate: "db-0-green.example",
+	}
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithStatusSubresource(cr).WithObjects(cr).Build()
+
+	if err := WriteCheckpoint(context.Background(), c, cr, projected); err != nil {
+		t.Fatalf("write checkpoint: %v", err)
+	}
+	stored := &v1alpha1.PgBouncerAurora{}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(cr), stored); err != nil {
+		t.Fatalf("read CR: %v", err)
+	}
+	if stored.Status.Failover.Phase != v1alpha1.FailoverStable || stored.Status.BlueGreen.Phase != v1alpha1.BlueGreenSettling {
+		t.Fatalf("checkpoint advanced display phases before apply: failover=%s blueGreen=%s", stored.Status.Failover.Phase, stored.Status.BlueGreen.Phase)
+	}
+	if stored.Status.Failover.NewWriter != "db-1" || stored.Status.BlueGreen.CommittedCoordinate != "db-0-green.example" {
+		t.Fatalf("checkpoint dropped durable command facts: failover=%+v blueGreen=%+v", stored.Status.Failover, stored.Status.BlueGreen)
+	}
+}
+
 func TestEnsureWorkloadsRejectsUnsafeDeploymentAndServiceTemplates(t *testing.T) {
 	cases := []struct {
 		name   string

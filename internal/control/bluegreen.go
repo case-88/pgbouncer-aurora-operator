@@ -66,6 +66,7 @@ type BlueGreenVerdict struct {
 	Source         string
 	PhysicalTarget string
 	Committed      string
+	ReturnMode     v1alpha1.BlueGreenReturnMode
 	SwitchedAt     time.Time
 	// Tick is the pace this scenario asks for (zero = no opinion).
 	Tick time.Duration
@@ -166,10 +167,17 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 		Source:         prior.Source,
 		PhysicalTarget: prior.PhysicalTarget,
 		Committed:      prior.CommittedCoordinate,
+		ReturnMode:     prior.ReturnMode,
 		Tick:           tickWindow,
 	}
 	if prior.SwitchedAt != nil {
 		verdict.SwitchedAt = prior.SwitchedAt.Time
+	}
+	// A return command is checkpointed before its ConfigMap publish. Resume it
+	// before interpreting fresh switch-state echoes; otherwise a restart could
+	// mistake the still-green wire for a failed jump and bounce back to green.
+	if verdict.ReturnMode != "" {
+		return continueSourceReturn(s, verdict)
 	}
 
 	// FAILED from either source: the window owns the failure to the end.
@@ -649,11 +657,38 @@ func returnToSource(s observe.Snapshot, verdict BlueGreenVerdict, health HealthV
 		verdict.Target = reloadWriterTarget(s, verdict.Committed)
 		return verdict
 	}
-	return BlueGreenVerdict{
-		OwnsWriter: true,
-		Phase:      BlueGreenCompleted,
-		Target:     reloadWriterTarget(s, verdict.Source),
+	verdict.Phase = BlueGreenSettling
+	verdict.ReturnMode = v1alpha1.BlueGreenReturnReload
+	verdict.Target = reloadWriterTarget(s, verdict.Source)
+	return verdict
+}
+
+func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict) BlueGreenVerdict {
+	var target RoleTarget
+	switch verdict.ReturnMode {
+	case v1alpha1.BlueGreenReturnReload:
+		target = reloadWriterTarget(s, verdict.Source)
+	case v1alpha1.BlueGreenReturnSwitch:
+		target = switchWriterTarget(s, verdict.Source)
+	default:
+		// Unknown durable commands fail closed: keep ownership and the current
+		// wire rather than guessing which connection semantics were intended.
+		verdict.Phase = BlueGreenWaiting
+		return verdict
 	}
+
+	published := s.Published.Writer
+	if publishedWriterHost(s) != verdict.Source || published.Desired.ApplyMode != target.Desired.ApplyMode {
+		verdict.Target = target
+		verdict.Phase = BlueGreenSettling
+		return verdict
+	}
+	if !allAcked(published, s.Workloads.Writer) {
+		verdict.Target = keepPublished(published)
+		verdict.Phase = BlueGreenSettling
+		return verdict
+	}
+	return BlueGreenVerdict{Phase: BlueGreenCompleted}
 }
 
 // source1WriteLock is source 1: the writer we currently route to answers
@@ -709,11 +744,10 @@ func failedWindow(s observe.Snapshot, verdict BlueGreenVerdict, health HealthVer
 		verdict.Phase = BlueGreenWaiting
 		return verdict
 	}
-	return BlueGreenVerdict{
-		OwnsWriter: true,
-		Phase:      BlueGreenCompleted,
-		Target:     switchWriterTarget(s, verdict.Source),
-	}
+	verdict.Phase = BlueGreenSettling
+	verdict.ReturnMode = v1alpha1.BlueGreenReturnSwitch
+	verdict.Target = switchWriterTarget(s, verdict.Source)
+	return verdict
 }
 
 // sourceHealthy is the direct check: the source answers and takes writes.
@@ -879,6 +913,7 @@ func blueGreenStatus(s observe.Snapshot, bg BlueGreenVerdict) v1alpha1.BlueGreen
 		Source:              bg.Source,
 		PhysicalTarget:      bg.PhysicalTarget,
 		CommittedCoordinate: bg.Committed,
+		ReturnMode:          bg.ReturnMode,
 		Green:               projectGreen(s),
 		WritableGreenWriter: projectWritableGreenWriter(s, bg),
 	}

@@ -5223,6 +5223,11 @@ spec:
                     type: string
                   physicalTarget:
                     type: string
+                  returnMode:
+                    enum:
+                    - Reload
+                    - Switch
+                    type: string
                   source:
                     type: string
                   switchedAt:

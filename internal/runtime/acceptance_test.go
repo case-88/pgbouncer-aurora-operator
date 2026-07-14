@@ -702,8 +702,14 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 		t.Fatalf("the return is a plain reload to the original name: %+v", writer)
 	}
 	status = h.status()
-	if status.BlueGreen.Source != "" || status.BlueGreen.CommittedCoordinate != "" {
-		t.Fatalf("the return closes the window: %+v", status.BlueGreen)
+	if status.BlueGreen.ReturnMode != v1alpha1.BlueGreenReturnReload || status.BlueGreen.Source == "" {
+		t.Fatalf("the return command must remain durable until writer ack: %+v", status.BlueGreen)
+	}
+	h.setWriterPodAck(writer.DesiredGeneration)
+	h.reconcile("return-acked")
+	status = h.status()
+	if status.BlueGreen.Source != "" || status.BlueGreen.CommittedCoordinate != "" || status.BlueGreen.ReturnMode != "" {
+		t.Fatalf("the acked return closes the window: %+v", status.BlueGreen)
 	}
 
 	// The deployment disappears; steady state resumes with no republish.
@@ -992,8 +998,13 @@ func TestAcceptanceSourceReturnRequiresBothSourcesComplete(t *testing.T) {
 	if writer.DesiredGeneration <= servingGen {
 		t.Fatalf("the return is a fresh publish: %d <= %d", writer.DesiredGeneration, servingGen)
 	}
-	if h.status().BlueGreen.Source != "" {
-		t.Fatalf("the return closes the window: %+v", h.status().BlueGreen)
+	if h.status().BlueGreen.ReturnMode != v1alpha1.BlueGreenReturnReload {
+		t.Fatalf("the return command must remain durable until writer ack: %+v", h.status().BlueGreen)
+	}
+	h.setWriterPodAck(writer.DesiredGeneration)
+	h.reconcile("return-acked")
+	if h.status().BlueGreen.Source != "" || h.status().BlueGreen.ReturnMode != "" {
+		t.Fatalf("the acked return closes the window: %+v", h.status().BlueGreen)
 	}
 }
 

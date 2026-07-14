@@ -102,6 +102,11 @@ type Decision struct {
 	Evidence EvidenceVerdict
 	Writer   RoleTarget
 	Reader   RoleTarget
+	// ReaderSetSelected records that the ordinary reader state machine, rather
+	// than failover or Blue/Green, owns the final reader payload for this pass.
+	// Status projection uses it to avoid reporting an add/remove that was never
+	// selected for execution.
+	ReaderSetSelected bool
 	// Contract is the safety gate for wire mutations. It is a pure judgment
 	// over observed Pod lifecycle/ack facts, never a Kubernetes read here.
 	Contract AgentContractVerdict
@@ -183,6 +188,7 @@ func Decide(s observe.Snapshot) Decision {
 		d.Reader = writer.Reader
 	default:
 		d.Reader = readers.Target
+		d.ReaderSetSelected = true
 		readerEvents = append(readerMembershipEvents(readers), readerAdmissionEvents(s, readers)...)
 	}
 	// Contract selection is one CR-global control verdict. Writer and reader
@@ -528,6 +534,7 @@ func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers
 	fallback := readerFallbackStatus(s, d.Reader, d.Writer, writer, blueGreen)
 	cachedWriter, cachedReaders := projectedTopologyCache(s, d.Evidence, readers)
 	projectedBlueGreen := blueGreenStatus(s, blueGreen)
+	projectedReaderSet := readerSetStatus(d, readers)
 	return v1alpha1.PgBouncerAuroraStatus{
 		ObservedGeneration: s.Resource.Generation,
 		Topology: v1alpha1.TopologyStatus{
@@ -538,14 +545,10 @@ func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers
 			Health:     healthForTopology(health, cachedWriter, cachedReaders, writer, projectedBlueGreen),
 			Streaks:    readers.Streaks,
 		},
-		Failover:  failoverStatus(writer),
-		BlueGreen: projectedBlueGreen,
-		ReaderSet: v1alpha1.ReaderSetStatus{
-			Phase:   readers.Phase,
-			Added:   readers.Added,
-			Removed: readers.Removed,
-		},
-		Transition: transitionStatus(s, writer, readers, blueGreen, fallback),
+		Failover:   failoverStatus(writer),
+		BlueGreen:  projectedBlueGreen,
+		ReaderSet:  projectedReaderSet,
+		Transition: transitionStatus(s, writer, readers, projectedReaderSet, blueGreen, fallback),
 		Fallback:   fallback,
 		Desired: v1alpha1.RolePairStatus{
 			Writer: v1alpha1.RoleDesiredStatus{Hosts: desiredHosts(d.Writer, s.Published.Writer, s.Resource.Status.Desired.Writer.Hosts)},
@@ -558,6 +561,23 @@ func projectStatus(s observe.Snapshot, d Decision, writer WriterVerdict, readers
 		RDSObservation: rdsOutcomeStatus(s),
 		AgentUpgrade:   projectAgentUpgrade(s, d.Upgrade),
 		Conditions:     statusConditions(s, d.Evidence, fallback, d.Contract),
+	}
+}
+
+func readerSetStatus(d Decision, readers ReaderVerdict) v1alpha1.ReaderSetStatus {
+	// Verifying is an observation state backed by durable missing streaks. It
+	// remains visible even while another scenario owns the reader payload.
+	if readers.Phase == ReaderSetVerifying {
+		return v1alpha1.ReaderSetStatus{Phase: ReaderSetVerifying}
+	}
+	// Action phases describe a selected write, not a discarded raw verdict.
+	if !d.ReaderSetSelected || d.Mutation.Mode != MutationFull || !d.Reader.Publish {
+		return v1alpha1.ReaderSetStatus{Phase: ReaderSetStable}
+	}
+	return v1alpha1.ReaderSetStatus{
+		Phase:   readers.Phase,
+		Added:   append([]string(nil), readers.Added...),
+		Removed: append([]string(nil), readers.Removed...),
 	}
 }
 
@@ -640,7 +660,7 @@ func copyHealthStatus(status v1alpha1.InstanceHealthStatus) v1alpha1.InstanceHea
 // fact. Other display-only phases retain their prior timestamp when unchanged
 // solely to avoid a status write on every reconcile. At-rest BlueGreenPrepared
 // remains visible in status.blueGreen but does not hide an actual failover.
-func transitionStatus(s observe.Snapshot, writer WriterVerdict, readers ReaderVerdict, blueGreen BlueGreenVerdict, fallback v1alpha1.FallbackStatus) v1alpha1.TransitionStatus {
+func transitionStatus(s observe.Snapshot, writer WriterVerdict, readers ReaderVerdict, readerSet v1alpha1.ReaderSetStatus, blueGreen BlueGreenVerdict, fallback v1alpha1.FallbackStatus) v1alpha1.TransitionStatus {
 	var (
 		scenario v1alpha1.TransitionScenario
 		phase    string
@@ -668,11 +688,11 @@ func transitionStatus(s observe.Snapshot, writer WriterVerdict, readers ReaderVe
 		scenario = v1alpha1.TransitionReaderFallback
 		phase = string(fallback.Phase)
 		reason = fallbackTransitionReason(fallback.Phase)
-	case readers.Phase != ReaderSetStable:
+	case readerSet.Phase != ReaderSetStable:
 		scenario = v1alpha1.TransitionReaderSet
-		phase = string(readers.Phase)
-		reason = readerSetTransitionReason(readers.Phase)
-		if readers.Phase == ReaderSetVerifying {
+		phase = string(readerSet.Phase)
+		reason = readerSetTransitionReason(readerSet.Phase)
+		if readerSet.Phase == ReaderSetVerifying {
 			since = earliestMissingSince(readers.Streaks.ReaderMissingSince)
 		}
 	default:

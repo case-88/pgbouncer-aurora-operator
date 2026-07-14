@@ -569,6 +569,18 @@ const (
 	BlueGreenCompleted BlueGreenPhase = "Completed"
 )
 
+// BlueGreenReturnMode is the durable command that survives between deciding
+// to return to the canonical source coordinate and every writer Pod acking
+// that return. Reload is the post-completion name cleanup; Switch is the
+// physical FAILED-path return that must drain and replace connections.
+// +kubebuilder:validation:Enum=Reload;Switch
+type BlueGreenReturnMode string
+
+const (
+	BlueGreenReturnReload BlueGreenReturnMode = "Reload"
+	BlueGreenReturnSwitch BlueGreenReturnMode = "Switch"
+)
+
 // ReaderSetPhase is the reader-set scenario's display vocabulary.
 // +kubebuilder:validation:Enum=Stable;Verifying;Publishing;Active;Removed
 type ReaderSetPhase string
@@ -623,15 +635,16 @@ type FailoverStatus struct {
 }
 
 // BlueGreenStatus projects the blue/green scenario. Source, PhysicalTarget,
-// CommittedCoordinate, and SwitchedAt double as the durable window record
+// CommittedCoordinate, ReturnMode, and SwitchedAt double as the durable window record
 // (the status exception the streaks use — phase stays display-only):
 // SwitchedAt clocks the 30s RESUME give-up.
 type BlueGreenStatus struct {
-	Phase               BlueGreenPhase `json:"phase,omitempty"`
-	Source              string         `json:"source,omitempty"`
-	PhysicalTarget      string         `json:"physicalTarget,omitempty"`
-	CommittedCoordinate string         `json:"committedCoordinate,omitempty"`
-	SwitchedAt          *metav1.Time   `json:"switchedAt,omitempty"`
+	Phase               BlueGreenPhase      `json:"phase,omitempty"`
+	Source              string              `json:"source,omitempty"`
+	PhysicalTarget      string              `json:"physicalTarget,omitempty"`
+	CommittedCoordinate string              `json:"committedCoordinate,omitempty"`
+	ReturnMode          BlueGreenReturnMode `json:"returnMode,omitempty"`
+	SwitchedAt          *metav1.Time        `json:"switchedAt,omitempty"`
 	// Green is the durable green-coordinate record: the endpoints, ports,
 	// and physical identities of the green instances, recorded on a fresh
 	// RDS pass so the monitor can re-probe them EVERY pass (source 2 at the
