@@ -230,8 +230,7 @@ func DialPool(ctx context.Context, cfg Config) (*Pool, bool, func(), error) {
 	if host == "" {
 		host = cfg.AdminHost
 	}
-	dsn := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s sslmode=disable",
-		host, cfg.AdminPort, cfg.AdminUser, cfg.AdminPassword, database)
+	dsn := adminDSN(cfg, host, database)
 
 	var conns []*pgx.Conn
 	closeAll := func() {
@@ -258,6 +257,13 @@ func DialPool(ctx context.Context, cfg Config) (*Pool, bool, func(), error) {
 		return nil, false, nil, fmt.Errorf("detect KILL_CLIENT support: %w", err)
 	}
 	return NewPool(sessions...), supported, closeAll, nil
+}
+
+// adminDSN forces pgx's simple query protocol because PgBouncer's virtual
+// admin database rejects the extended protocol.
+func adminDSN(cfg Config, host, database string) string {
+	return fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s sslmode=disable default_query_exec_mode=simple_protocol",
+		host, cfg.AdminPort, cfg.AdminUser, cfg.AdminPassword, database)
 }
 
 // pgxSession adapts one pgx connection to the pool's Session shape. Exec runs

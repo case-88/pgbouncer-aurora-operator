@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/watch"
@@ -27,6 +28,20 @@ func mustRenderINI(t *testing.T, desired contract.Desired, accounts ManagerAccou
 		t.Fatalf("render ini: %v", err)
 	}
 	return ini
+}
+
+func TestAdminDSNUsesSimpleProtocol(t *testing.T) {
+	parsed, err := pgx.ParseConfig(adminDSN(Config{
+		AdminPort:     6432,
+		AdminUser:     "admin",
+		AdminPassword: "secret",
+	}, "/var/run/pgbouncer", adminDatabase))
+	if err != nil {
+		t.Fatalf("parse admin DSN: %v", err)
+	}
+	if got := parsed.DefaultQueryExecMode; got != pgx.QueryExecModeSimpleProtocol {
+		t.Fatalf("query exec mode = %s, want %s", got, pgx.QueryExecModeSimpleProtocol)
+	}
 }
 
 func TestRenderINIWriterSingleHost(t *testing.T) {
