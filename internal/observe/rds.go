@@ -167,12 +167,12 @@ func (d *RDSDiscovery) ObservePeriodic(ctx context.Context, cr *v1alpha1.PgBounc
 	return d.observe(ctx, cr, floor, includeBG, false, false)
 }
 
-// ObserveWindowUrgent performs the current-pass supplemental observation for
-// an already-open failover or Blue/Green window. It uses the same ticket
-// authority as the periodic worker but the shorter urgent floor, and always
-// includes the Blue/Green describe because stale periodic state must not
-// decide an active switch.
-func (d *RDSDiscovery) ObserveWindowUrgent(ctx context.Context, cr *v1alpha1.PgBouncerAurora) RDSObservation {
+// ObserveBlueGreenUrgent performs the current-pass supplemental observation
+// for an already-open Blue/Green window. It uses the same ticket authority as
+// the periodic worker but the shorter urgent floor, and always includes the
+// Blue/Green describe because stale periodic state must not decide an active
+// switch.
+func (d *RDSDiscovery) ObserveBlueGreenUrgent(ctx context.Context, cr *v1alpha1.PgBouncerAurora) RDSObservation {
 	if cr == nil {
 		return RDSObservation{}
 	}

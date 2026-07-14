@@ -274,7 +274,7 @@ func TestParseReplicaRowsSplitsWriterAndReaders(t *testing.T) {
 		{ServerID: "db-0", SessionID: "session-a", LastUpdate: now},
 		{ServerID: "db-2", SessionID: "session-b", LastUpdate: now},
 	}
-	got := parseReplicaRows(rows, "abc.region.rds.amazonaws.com", 5432, now)
+	got := parseReplicaRows(rows, "db-1", "abc.region.rds.amazonaws.com", 5432, now)
 	if got.Writer != "db-1" {
 		t.Fatalf("writer = %q", got.Writer)
 	}
@@ -297,7 +297,7 @@ func TestParseReplicaRowsDropsStaleRows(t *testing.T) {
 		{ServerID: "db-1", SessionID: masterSessionID, LastUpdate: now},
 		{ServerID: "db-old", SessionID: "session-x", LastUpdate: now.Add(-2 * time.Minute)},
 	}
-	got := parseReplicaRows(rows, "abc.example", 5432, now)
+	got := parseReplicaRows(rows, "db-1", "abc.example", 5432, now)
 	if len(got.Readers) != 0 {
 		t.Fatalf("stale row must be dropped: %v", got.Readers)
 	}
@@ -309,7 +309,7 @@ func TestParseReplicaRowsDropsStaleRows(t *testing.T) {
 func TestParseReplicaRowsWithoutFreshTimestampKeepsRow(t *testing.T) {
 	got := parseReplicaRows([]replicaRow{
 		{ServerID: "db-1", SessionID: masterSessionID},
-	}, "abc.example", 5432, time.Unix(1752300000, 0))
+	}, "db-1", "abc.example", 5432, time.Unix(1752300000, 0))
 	if got.Writer != "db-1" {
 		t.Fatalf("a row without a timestamp must be kept: %+v", got)
 	}
@@ -343,14 +343,48 @@ func TestParseReplicaRowsChoosesNewestDuplicateMasterDeterministically(t *testin
 		{ServerID: "db-reader", SessionID: "reader-session", LastUpdate: now},
 		{ServerID: "db-new", SessionID: masterSessionID, LastUpdate: now},
 	}
-	forward := parseReplicaRows(rows, "abc.example", 5432, now)
-	reversed := parseReplicaRows([]replicaRow{rows[2], rows[1], rows[0]}, "abc.example", 5432, now)
+	forward := parseReplicaRows(rows, "", "abc.example", 5432, now)
+	reversed := parseReplicaRows([]replicaRow{rows[2], rows[1], rows[0]}, "", "abc.example", 5432, now)
 
 	if forward.Writer != "db-new" || reversed.Writer != "db-new" {
 		t.Fatalf("newest MASTER_SESSION_ID row must win: forward=%q reversed=%q", forward.Writer, reversed.Writer)
 	}
 	if !reflect.DeepEqual(forward.Readers, []string{"db-reader"}) || !reflect.DeepEqual(forward, reversed) {
 		t.Fatalf("duplicate master parsing must be order-independent: forward=%+v reversed=%+v", forward, reversed)
+	}
+}
+
+func TestParseReplicaRowsPrefersAnsweringMasterOverLingeringMaster(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	rows := []replicaRow{
+		{ServerID: "db-old", SessionID: masterSessionID, LastUpdate: now.Add(-time.Second)},
+		// Aurora reports NULL last_update_timestamp for the local row. During
+		// failover, the old writer's MASTER_SESSION_ID row can linger with a
+		// non-NULL timestamp and must not outrank the instance that answered.
+		{ServerID: "db-new", SessionID: masterSessionID},
+		{ServerID: "db-reader", SessionID: "reader-session", LastUpdate: now},
+	}
+	forward := parseReplicaRows(rows, "db-new", "abc.example", 5432, now)
+	reversed := parseReplicaRows([]replicaRow{rows[2], rows[1], rows[0]}, "db-new", "abc.example", 5432, now)
+
+	if forward.Writer != "db-new" || reversed.Writer != "db-new" {
+		t.Fatalf("the answering MASTER_SESSION_ID row must win: forward=%q reversed=%q", forward.Writer, reversed.Writer)
+	}
+	if !reflect.DeepEqual(forward, reversed) {
+		t.Fatalf("answering-master selection must be order-independent: forward=%+v reversed=%+v", forward, reversed)
+	}
+}
+
+func TestParseReplicaRowsDoesNotPreferAnsweringReader(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	rows := []replicaRow{
+		{ServerID: "db-old", SessionID: masterSessionID, LastUpdate: now.Add(-time.Second)},
+		{ServerID: "db-new", SessionID: masterSessionID, LastUpdate: now},
+		{ServerID: "db-reader", SessionID: "reader-session"},
+	}
+	got := parseReplicaRows(rows, "db-reader", "abc.example", 5432, now)
+	if got.Writer != "db-new" {
+		t.Fatalf("an answering reader must not outrank the newest master row: %+v", got)
 	}
 }
 
@@ -614,7 +648,7 @@ func TestRDSObserveUrgentFloorWhileWindowOpen(t *testing.T) {
 	}
 
 	cr.Status.BlueGreen.Source = "db-1.example"
-	if got := discovery.ObserveWindowUrgent(context.Background(), cr); got.Outcome != RDSOutcomeSuccess {
+	if got := discovery.ObserveBlueGreenUrgent(context.Background(), cr); got.Outcome != RDSOutcomeSuccess {
 		t.Fatalf("an open window must apply the urgent floor: %+v", got)
 	}
 }
@@ -702,7 +736,7 @@ func TestObserveGreenProbeTwoStepVerifiesIP(t *testing.T) {
 // rdsGreenView wraps a static green view as a window RDS observer.
 type staticRDS struct{ observation RDSObservation }
 
-func (s staticRDS) ObserveWindowUrgent(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
+func (s staticRDS) ObserveBlueGreenUrgent(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
 	return s.observation
 }
 
@@ -711,7 +745,7 @@ type countingWindowRDS struct {
 	calls       int
 }
 
-func (r *countingWindowRDS) ObserveWindowUrgent(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
+func (r *countingWindowRDS) ObserveBlueGreenUrgent(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
 	r.calls++
 	return r.observation
 }
@@ -765,7 +799,7 @@ func TestObserveRDSWindowBoundary(t *testing.T) {
 		}
 	})
 
-	t.Run("denied window call never reuses periodic cache", func(t *testing.T) {
+	t.Run("open failover window does not request urgent rds", func(t *testing.T) {
 		cr := base()
 		cr.Status.Failover.OldWriter = "db-old"
 		rds := &countingWindowRDS{observation: RDSObservation{Outcome: RDSOutcomeSkipped, Urgent: true}}
@@ -774,13 +808,13 @@ func TestObserveRDSWindowBoundary(t *testing.T) {
 		if err != nil {
 			t.Fatalf("observe: %v", err)
 		}
-		if rds.calls != 1 || snapshot.RDS.FromCache || snapshot.RDS.Outcome != RDSOutcomeSkipped {
-			t.Fatalf("a denied urgent call must abstain, not use periodic cache: calls=%d rds=%+v", rds.calls, snapshot.RDS)
+		if rds.calls != 0 || !snapshot.RDS.FromCache || snapshot.RDS.Writer != "db-cache" {
+			t.Fatalf("failover must use SQL/monitor plus the ordinary RDS cache without an urgent call: calls=%d rds=%+v", rds.calls, snapshot.RDS)
 		}
 	})
 }
 
-func rdsGreenView(*fakeRDSAPI) RDSWindowObserver {
+func rdsGreenView(*fakeRDSAPI) BlueGreenRDSObserver {
 	return staticRDS{observation: RDSObservation{
 		Outcome: RDSOutcomeSuccess,
 		BlueGreen: BlueGreenObservation{
@@ -800,7 +834,7 @@ type readerAdmissionRDS struct {
 	admissionCalls int
 }
 
-func (r *readerAdmissionRDS) ObserveWindowUrgent(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
+func (r *readerAdmissionRDS) ObserveBlueGreenUrgent(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
 	return r.window
 }
 
@@ -832,7 +866,7 @@ func (readerAdmissionMonitor) Check(context.Context, *v1alpha1.PgBouncerAurora, 
 	}}
 }
 
-func newReaderAdmissionObserver(t *testing.T, rds RDSWindowObserver, now time.Time) (Observer, *v1alpha1.PgBouncerAurora) {
+func newReaderAdmissionObserver(t *testing.T, rds BlueGreenRDSObserver, now time.Time) (Observer, *v1alpha1.PgBouncerAurora) {
 	t.Helper()
 	cr := rdsTestResource()
 	cr.Name = "sample"

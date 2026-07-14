@@ -21,6 +21,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
@@ -44,7 +45,7 @@ func (w *fakeWorld) Check(context.Context, *v1alpha1.PgBouncerAurora, map[string
 func (w *fakeWorld) ObservePeriodic(context.Context, *v1alpha1.PgBouncerAurora) observe.RDSObservation {
 	return w.rds
 }
-func (w *fakeWorld) ObserveWindowUrgent(context.Context, *v1alpha1.PgBouncerAurora) observe.RDSObservation {
+func (w *fakeWorld) ObserveBlueGreenUrgent(context.Context, *v1alpha1.PgBouncerAurora) observe.RDSObservation {
 	return w.rds
 }
 
@@ -404,9 +405,10 @@ func TestAcceptanceAgentUpgradeStartsOnlyFromSchedulerAuthorization(t *testing.T
 	}
 }
 
-// Conflicting evidence keeps the last known good: nothing publishes, the
-// workloads still converge, and status names the conflict.
-func TestAcceptanceConflictKeepsLastKnownGood(t *testing.T) {
+// Auxiliary RDS disagreement remains observable but cannot override current
+// SQL discovery. The existing payload stays unchanged while SQL and its direct
+// writable monitor check remain authoritative.
+func TestAcceptanceAuxiliaryRDSDisagreementDoesNotBlockSQL(t *testing.T) {
 	world := steadyWorld()
 	h := newHarness(t, world)
 	h.refreshPeriodicRDS("initial-rds-cache")
@@ -422,8 +424,8 @@ func TestAcceptanceConflictKeepsLastKnownGood(t *testing.T) {
 		t.Fatalf("conflict must keep the last known good writer: %+v", writer)
 	}
 	status := h.status()
-	if status.Topology.Confidence != "Conflict" || len(status.Topology.Conflicts) == 0 {
-		t.Fatalf("status must name the conflict: %+v", status.Topology)
+	if status.Topology.Confidence != "Confirmed" || status.Topology.Writer != "db-1" || len(status.Topology.Conflicts) == 0 {
+		t.Fatalf("status must retain SQL and expose the auxiliary disagreement: %+v", status.Topology)
 	}
 
 	// The conflict clears: publishing resumes without a generation bump
@@ -604,6 +606,164 @@ func TestAcceptanceFailoverSwitchesOnceAndOldWriterReturnsAsReader(t *testing.T)
 	writer, _ = h.publishedDesired("writer")
 	if writer.BackendHosts[0] != "db-2.example" || writer.DesiredGeneration != 3 {
 		t.Fatalf("writer must stay settled: %+v", writer)
+	}
+}
+
+func TestAcceptanceFailoverDoesNotWaitForStaleRDSCache(t *testing.T) {
+	world := steadyWorld()
+	h := newHarness(t, world)
+	h.refreshPeriodicRDS("initial-rds-cache")
+	h.reconcile("bootstrap")
+
+	// SQL and the direct monitor see db-2 immediately, while the periodic RDS
+	// cache still names db-1. RDS is auxiliary on failover and must not delay
+	// the first switch payload until its next refresh.
+	world.discovery.Writer = "db-2"
+	world.discovery.Readers = []string{"db-0"}
+	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false, Err: "down"}
+	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+	h.reconcile("sql-writer-changed-rds-stale")
+
+	writer, _ := h.publishedDesired("writer")
+	if writer.DesiredGeneration != 2 || writer.BackendHosts[0] != "db-2.example" ||
+		writer.ApplyMode != contract.ApplyModeSwitch {
+		t.Fatalf("stale RDS cache delayed the SQL failover: %+v", writer)
+	}
+	status := h.status()
+	if status.Topology.Writer != "db-2" || status.Topology.Confidence != "Confirmed" ||
+		len(status.Topology.Conflicts) == 0 {
+		t.Fatalf("stale RDS disagreement must be visible without blocking SQL: %+v", status.Topology)
+	}
+}
+
+func TestAcceptanceFailoverMonitorOnlyPassesDoNotRearbitrateStaleRDS(t *testing.T) {
+	world := steadyWorld()
+	world.rds.Instances = map[string]observe.RDSInstance{
+		"db-0": {Endpoint: "db-0.example", Port: 5432, Status: "available"},
+		"db-1": {Endpoint: "db-1.example", Port: 5432, Status: "available"},
+		"db-2": {Endpoint: "db-2.example", Port: 5432, Status: "available"},
+	}
+	h := newHarness(t, world)
+	h.refreshPeriodicRDS("initial-rds-cache")
+	h.reconcile("bootstrap")
+
+	// SQL and the direct monitor establish db-2 as writer while the durable
+	// RDS cache still names db-1. The first pass publishes the one-shot switch.
+	world.discovery.Writer = "db-2"
+	world.discovery.Readers = []string{"db-0"}
+	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false, Err: "down"}
+	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+	h.reconcile("switch")
+	writer, _ := h.publishedDesired("writer")
+	if writer.DesiredGeneration != 2 || writer.ApplyMode != contract.ApplyModeSwitch {
+		t.Fatalf("switch payload = %+v", writer)
+	}
+	h.setWriterPodAck(writer.DesiredGeneration)
+
+	// Fast passes run only the monitor lane. The stale RDS writer is a probe
+	// candidate, not a replacement topology; the durable failover window owns
+	// continuation and normalizes the writer exactly once.
+	world.discovery = observe.DiscoveryObservation{}
+	h.reconcile("monitor-only-normalize")
+	writer, _ = h.publishedDesired("writer")
+	if writer.DesiredGeneration != 3 || writer.ApplyMode != contract.ApplyModeReload || writer.BackendHosts[0] != "db-2.example" {
+		t.Fatalf("monitor-only normalization = %+v", writer)
+	}
+
+	// The old writer returns read-only. The same durable window performs one
+	// combined reader swap without allowing stale RDS to remove it again.
+	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	h.reconcile("monitor-only-settle")
+	reader, _ := h.publishedDesired("reader")
+	if reader.DesiredGeneration != 2 || !reflect.DeepEqual(reader.BackendHosts, []string{"db-0.example", "db-1.example"}) {
+		t.Fatalf("monitor-only reader swap = %+v", reader)
+	}
+	h.reconcile("monitor-only-close")
+	h.reconcile("monitor-only-after-close")
+
+	writer, _ = h.publishedDesired("writer")
+	reader, _ = h.publishedDesired("reader")
+	if writer.DesiredGeneration != 3 || writer.BackendHosts[0] != "db-2.example" {
+		t.Fatalf("stale RDS republished writer after settle: %+v", writer)
+	}
+	if reader.DesiredGeneration != 2 || !reflect.DeepEqual(reader.BackendHosts, []string{"db-0.example", "db-1.example"}) {
+		t.Fatalf("stale RDS republished reader after settle: %+v", reader)
+	}
+
+	// The next SQL pass agrees with the committed topology and remains a no-op.
+	world.discovery = observe.DiscoveryObservation{
+		Ran: true, Writer: "db-2", Readers: []string{"db-0", "db-1"},
+		Endpoints: map[string]string{
+			"db-0": "db-0.example",
+			"db-1": "db-1.example",
+			"db-2": "db-2.example",
+		},
+		Port: 5432,
+	}
+	h.reconcile("next-sql")
+	writer, _ = h.publishedDesired("writer")
+	reader, _ = h.publishedDesired("reader")
+	if writer.DesiredGeneration != 3 || reader.DesiredGeneration != 2 {
+		t.Fatalf("next SQL pass republished settled payloads: writer=%+v reader=%+v", writer, reader)
+	}
+}
+
+func TestAcceptanceFastPassUsesCommittedFailoverStatusNotStaleInformer(t *testing.T) {
+	world := steadyWorld()
+	world.rds.Instances = map[string]observe.RDSInstance{
+		"db-0": {Endpoint: "db-0.example", Port: 5432, Status: "available"},
+		"db-1": {Endpoint: "db-1.example", Port: 5432, Status: "available"},
+		"db-2": {Endpoint: "db-2.example", Port: 5432, Status: "available"},
+	}
+	h := newHarness(t, world)
+	h.refreshPeriodicRDS("initial-rds-cache")
+	h.reconcile("bootstrap")
+
+	// Freeze the manager-cache view at pre-failover Stable while keeping the
+	// direct client live. Child reads still delegate to the live store.
+	live := h.reconciler.Client
+	liveWatch, ok := live.(client.WithWatch)
+	if !ok {
+		t.Fatal("acceptance live client does not implement watch")
+	}
+	staleCR := &v1alpha1.PgBouncerAurora{}
+	if err := live.Get(context.Background(), h.request.NamespacedName, staleCR); err != nil {
+		t.Fatalf("read stale fixture: %v", err)
+	}
+	stale := interceptor.NewClient(liveWatch, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if cr, ok := obj.(*v1alpha1.PgBouncerAurora); ok {
+				staleCR.DeepCopyInto(cr)
+				return nil
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	h.reconciler.Client = stale
+	h.reconciler.ApplyClient = live
+	h.reconciler.Observer.Client = stale
+
+	world.discovery.Writer = "db-2"
+	world.discovery.Readers = []string{"db-0"}
+	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false, Err: "down"}
+	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+	h.reconcile("switch-with-stale-informer")
+	writer, _ := h.publishedDesired("writer")
+	h.setWriterPodAck(writer.DesiredGeneration)
+
+	world.discovery = observe.DiscoveryObservation{}
+	h.reconcile("fast-pass-with-stale-informer")
+	writer, _ = h.publishedDesired("writer")
+	if writer.DesiredGeneration != 3 || writer.ApplyMode != contract.ApplyModeReload || writer.BackendHosts[0] != "db-2.example" {
+		t.Fatalf("stale informer replayed pre-window state: %+v", writer)
+	}
+	liveCR := &v1alpha1.PgBouncerAurora{}
+	if err := live.Get(context.Background(), h.request.NamespacedName, liveCR); err != nil {
+		t.Fatalf("read committed status: %v", err)
+	}
+	if liveCR.Status.Failover.OldWriter != "db-1" || liveCR.Status.Failover.NewWriter != "db-2" ||
+		liveCR.Status.Failover.Phase != v1alpha1.FailoverWaiting {
+		t.Fatalf("fast pass lost the committed failover window: %+v", liveCR.Status.Failover)
 	}
 }
 

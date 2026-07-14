@@ -50,6 +50,7 @@ func TestDecideEvidence(t *testing.T) {
 		mutate         func(*observe.Snapshot)
 		wantConfidence string
 		wantWriter     string
+		wantConflict   bool
 	}{
 		{
 			name:           "sql rds and monitor agree",
@@ -75,21 +76,32 @@ func TestDecideEvidence(t *testing.T) {
 			wantWriter:     "db-1",
 		},
 		{
-			name: "rds stands in when sql failed",
+			name: "rds remains a candidate when sql failed without direct proof",
 			mutate: func(s *observe.Snapshot) {
 				s.Discovery = observe.DiscoveryObservation{Ran: true, Err: "connect timeout"}
 				s.Monitor = observe.MonitorObservation{}
 			},
-			wantConfidence: ConfidenceProbable,
-			wantWriter:     "db-1",
+			wantConfidence: ConfidenceUnknown,
+			wantWriter:     "",
 		},
 		{
-			name: "sql and rds disagree is a conflict",
+			name: "stale rds disagreement does not override sql",
 			mutate: func(s *observe.Snapshot) {
 				s.RDS.Writer = "db-2"
 			},
-			wantConfidence: ConfidenceConflict,
-			wantWriter:     "",
+			wantConfidence: ConfidenceConfirmed,
+			wantWriter:     "db-1",
+			wantConflict:   true,
+		},
+		{
+			name: "sql remains probable when stale rds disagrees and monitor abstains",
+			mutate: func(s *observe.Snapshot) {
+				s.RDS.Writer = "db-2"
+				s.Monitor = observe.MonitorObservation{}
+			},
+			wantConfidence: ConfidenceProbable,
+			wantWriter:     "db-1",
+			wantConflict:   true,
 		},
 		{
 			name: "monitor vetoes a read-only claimed writer",
@@ -98,6 +110,16 @@ func TestDecideEvidence(t *testing.T) {
 			},
 			wantConfidence: ConfidenceConflict,
 			wantWriter:     "",
+			wantConflict:   true,
+		},
+		{
+			name: "monitor vetoes a claimed writer in recovery",
+			mutate: func(s *observe.Snapshot) {
+				s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, InRecovery: true}
+			},
+			wantConfidence: ConfidenceConflict,
+			wantWriter:     "",
+			wantConflict:   true,
 		},
 		{
 			name: "nothing answered is unknown",
@@ -118,6 +140,9 @@ func TestDecideEvidence(t *testing.T) {
 			}
 			if got.Writer != tc.wantWriter {
 				t.Fatalf("writer = %q, want %q", got.Writer, tc.wantWriter)
+			}
+			if (len(got.Conflicts) > 0) != tc.wantConflict {
+				t.Fatalf("conflicts = %v, wantConflict=%t", got.Conflicts, tc.wantConflict)
 			}
 			if got.Confidence == ConfidenceConflict && len(got.Conflicts) == 0 {
 				t.Fatalf("a conflict verdict must name its conflicts")
@@ -1731,7 +1756,7 @@ func TestReaderFallbackStatusUsesPublishedWriterWhenPublishIsSuppressed(t *testi
 
 func TestEvidenceConflictConditionIsStableAcrossUnchangedPasses(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
-		s.RDS.Writer = "db-2" // SQL still reports db-1.
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 	})
 	first := Decide(s)
 	if first.Report.Transition.Scenario != v1alpha1.TransitionNone {
@@ -1909,18 +1934,20 @@ func TestWriterChangeKeepsUnackedOneShotPayload(t *testing.T) {
 	}
 }
 
-// Conflicting evidence never moves the writer: sources disagree, so the
-// pass publishes nothing and the last known good stays on the wire.
-func TestWriterConflictNeverSwitches(t *testing.T) {
+// A stale RDS writer is auxiliary evidence: current SQL plus a direct writable
+// check must switch immediately instead of waiting for the periodic RDS cache.
+func TestStaleRDSWriterDoesNotBlockSQLFailover(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
-		s.RDS.Writer = "db-2" // sql still says db-1: conflict
+		s.Discovery.Writer = "db-2"
+		s.Discovery.Readers = []string{"db-0"}
+		s.RDS.Writer = "db-1"
+		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false}
 	})
 	verdict := decideWriterOn(s)
-	if verdict.Target.Publish {
-		t.Fatalf("conflicting evidence must not publish: %+v", verdict)
-	}
-	if verdict.Phase == "Switching" {
-		t.Fatalf("conflicting evidence must never switch: %+v", verdict)
+	if !verdict.Target.Publish || verdict.Phase != v1alpha1.FailoverSwitching ||
+		verdict.Target.Desired.ApplyMode != contract.ApplyModeSwitch {
+		t.Fatalf("stale RDS must not block the SQL+monitor failover: %+v", verdict)
 	}
 }
 
@@ -2961,6 +2988,134 @@ func TestWriterRDSAloneDoesNotSwitchWithoutMonitor(t *testing.T) {
 	}
 }
 
+func TestEvidenceRDSOnlyRequiresCurrentWritableMonitor(t *testing.T) {
+	build := func(check *observe.HostCheck) observe.Snapshot {
+		return writerSnapshot(func(s *observe.Snapshot) {
+			s.Discovery = observe.DiscoveryObservation{}
+			s.RDS = observe.RDSObservation{
+				Outcome: observe.RDSOutcomeSuccess,
+				Writer:  "db-2",
+				Instances: map[string]observe.RDSInstance{
+					"db-0": {Endpoint: "db-0.abc.example", Port: 5432, Status: "available"},
+					"db-2": {Endpoint: "db-2.abc.example", Port: 5432, Status: "available"},
+				},
+			}
+			s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{}}
+			if check != nil {
+				s.Monitor.Hosts["db-2"] = *check
+			}
+		})
+	}
+
+	for _, snapshot := range []observe.Snapshot{
+		build(nil),
+		build(&observe.HostCheck{Reachable: false, Err: "timeout"}),
+		build(&observe.HostCheck{Reachable: true, ReadOnly: true}),
+	} {
+		verdict := DecideEvidence(snapshot)
+		if proceedable(verdict) {
+			t.Fatalf("an unconfirmed RDS-only writer must not become actionable topology: %+v", verdict)
+		}
+		if len(verdict.Readers) != 0 {
+			t.Fatalf("an unconfirmed RDS-only writer must not contribute reader membership: %+v", verdict)
+		}
+	}
+
+	confirmed := DecideEvidence(build(&observe.HostCheck{Reachable: true}))
+	if !proceedable(confirmed) || confirmed.Writer != "db-2" {
+		t.Fatalf("a directly writable RDS candidate must become actionable: %+v", confirmed)
+	}
+}
+
+func TestMonitorOnlyPassContinuesOpenFailoverWithoutRDSRearbitration(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Discovery = observe.DiscoveryObservation{}
+		s.Published.Writer.Desired.BackendHosts = []string{"db-2.abc.example"}
+		s.Published.Writer.Desired.ApplyMode = contract.ApplyModeReload
+		s.Published.Reader.Desired.BackendHosts = []string{"db-0.abc.example", "db-2.abc.example"}
+		s.Resource.Status.Topology = v1alpha1.TopologyStatus{
+			Confidence: ConfidenceConfirmed,
+			Writer:     "db-2",
+			Readers:    []string{"db-0", "db-2"},
+		}
+		switchedAt := metav1.NewTime(s.Now.Add(-time.Second))
+		s.Resource.Status.Failover = v1alpha1.FailoverStatus{
+			Phase:      v1alpha1.FailoverWaiting,
+			OldWriter:  "db-1",
+			NewWriter:  "db-2",
+			SwitchedAt: &switchedAt,
+		}
+		// The periodic RDS cache still carries the pre-failover writer. This
+		// monitor-only pass must use it only as auxiliary metadata, never as a
+		// replacement topology observation.
+		s.RDS = observe.RDSObservation{
+			Outcome:   observe.RDSOutcomeSuccess,
+			FromCache: true,
+			Writer:    "db-1",
+			Instances: map[string]observe.RDSInstance{
+				"db-0": {Endpoint: "db-0.abc.example", Port: 5432, Status: "available"},
+				"db-1": {Endpoint: "db-1.abc.example", Port: 5432, Status: "available"},
+				"db-2": {Endpoint: "db-2.abc.example", Port: 5432, Status: "available"},
+			},
+		}
+		s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
+			"db-0": {Reachable: true, ReadOnly: true},
+			"db-1": {Reachable: true, ReadOnly: true},
+			"db-2": {Reachable: true},
+		}}
+	})
+
+	d := Decide(s)
+	if got := d.Writer.Desired.BackendHosts; !d.Writer.Publish || !reflect.DeepEqual(got, []string{"db-2.abc.example"}) {
+		t.Fatalf("monitor-only continuation moved the established writer: %+v", d.Writer)
+	}
+	if d.Report.Failover.Phase != v1alpha1.FailoverSettling {
+		t.Fatalf("the durable window must settle from direct monitor facts: %+v", d.Report.Failover)
+	}
+	if got := d.Reader.Desired.BackendHosts; !d.Reader.Publish || !reflect.DeepEqual(got, []string{"db-0.abc.example", "db-1.abc.example"}) {
+		t.Fatalf("the window's one reader swap was not preserved: %+v", d.Reader)
+	}
+	if d.Report.Topology.Writer != "db-2" || d.Report.Topology.Confidence != ConfidenceConfirmed {
+		t.Fatalf("monitor-only RDS cache rewrote durable topology: %+v", d.Report.Topology)
+	}
+}
+
+func TestMonitorOnlyPassReissuesCheckpointedFailoverBeforePublish(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Discovery = observe.DiscoveryObservation{}
+		switchedAt := metav1.NewTime(s.Now.Add(-time.Second))
+		s.Resource.Status.Failover = v1alpha1.FailoverStatus{
+			Phase:      v1alpha1.FailoverSwitching,
+			OldWriter:  "db-1",
+			NewWriter:  "db-2",
+			SwitchedAt: &switchedAt,
+		}
+		// The checkpoint is durable but the ConfigMap still names db-1.
+		s.Published.Writer.Desired.BackendHosts = []string{"db-1.abc.example"}
+		s.RDS = observe.RDSObservation{
+			Outcome:   observe.RDSOutcomeSuccess,
+			FromCache: true,
+			Writer:    "db-1",
+			Instances: map[string]observe.RDSInstance{
+				"db-1": {Endpoint: "db-1.abc.example", Port: 5432, Status: "available"},
+				"db-2": {Endpoint: "db-2.abc.example", Port: 5432, Status: "available"},
+			},
+		}
+		s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
+			"db-1": {Reachable: true, ReadOnly: true},
+		}}
+	})
+
+	d := Decide(s)
+	if !d.Writer.Publish || d.Writer.Desired.ApplyMode != contract.ApplyModeSwitch ||
+		!reflect.DeepEqual(d.Writer.Desired.BackendHosts, []string{"db-2.abc.example"}) {
+		t.Fatalf("checkpointed failover command was not reissued: %+v", d.Writer)
+	}
+	if d.Report.Failover.Phase != v1alpha1.FailoverSwitching || d.Report.Failover.NewWriter != "db-2" {
+		t.Fatalf("checkpointed failover record was not preserved: %+v", d.Report.Failover)
+	}
+}
+
 // An unacked reader one-shot must not be overwritten by a new
 // switch generation when the coordinate is momentarily unknown.
 func TestBlueGreenReaderUnackedOneShotSurvivesCoordinateBlip(t *testing.T) {
@@ -3297,6 +3452,36 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 	}
 	if summaries["observed writer changed"] != 1 || summaries["durable reader members changed"] != 1 {
 		t.Fatalf("topology movement events = %v", summaries)
+	}
+}
+
+func TestTopologySourceDisagreementEventsFireOnChangeOnly(t *testing.T) {
+	s := snapshotWith(func(s *observe.Snapshot) {
+		s.Resource = &v1alpha1.PgBouncerAurora{}
+		s.RDS.Writer = "db-stale"
+	})
+	next := s.Resource.Status
+	next.Topology = v1alpha1.TopologyStatus{
+		Writer:     "db-1",
+		Confidence: ConfidenceConfirmed,
+		Conflicts:  []string{"sql writer db-1 differs from auxiliary rds writer db-stale"},
+	}
+
+	events := reportChangeEvents(s, next)
+	if len(events) != 2 || events[0].Summary != "topology established" ||
+		events[1].Summary != "topology source disagreement detected" {
+		t.Fatalf("disagreement entry events = %#v", events)
+	}
+	s.Resource.Status = next
+	if events := reportChangeEvents(s, next); len(events) != 0 {
+		t.Fatalf("unchanged disagreement must be silent: %#v", events)
+	}
+
+	resolved := next
+	resolved.Topology.Conflicts = nil
+	events = reportChangeEvents(s, resolved)
+	if len(events) != 1 || events[0].Summary != "topology source disagreement resolved" {
+		t.Fatalf("disagreement resolution events = %#v", events)
 	}
 }
 

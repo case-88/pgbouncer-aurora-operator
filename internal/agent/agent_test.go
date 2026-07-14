@@ -281,11 +281,11 @@ func (f *fakePgBouncer) applier() (Applier, *[]string, *[]time.Duration) {
 	var clockMu sync.Mutex
 	applier := Applier{
 		Console: f,
-		WriteConfig: func(ini string) error {
+		WriteConfig: func(ini string) (bool, error) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			f.written = ini
-			return f.stepLocked("WRITE")
+			return true, f.stepLocked("WRITE")
 		},
 		Sleep: func(d time.Duration) {
 			clockMu.Lock()
@@ -348,6 +348,135 @@ func TestApplyReloadNeverTouchesClientConnections(t *testing.T) {
 	if ack.State != contract.AckStateReady || ack.AppliedGeneration != 4 ||
 		ack.AppliedContractVersion != contract.Version || ack.SupportedRange() != contract.CurrentVersionRange() {
 		t.Fatalf("ack = %#v", ack)
+	}
+}
+
+func TestApplyReloadSkipsAdminForProvenUnchangedNormalization(t *testing.T) {
+	desired := contract.Desired{
+		DesiredGeneration:         5,
+		Role:                      contract.RoleWriter,
+		BackendHosts:              []string{"db-1.example"},
+		BackendPort:               5432,
+		ApplyMode:                 contract.ApplyModeReload,
+		SkipReloadAfterGeneration: 4,
+	}
+	configPath := filepath.Join(t.TempDir(), "pgbouncer.ini")
+	if err := os.WriteFile(configPath, []byte(mustRenderINI(t, desired, ManagerAccounts{})), 0o644); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+
+	fake := &fakePgBouncer{}
+	applier, calls, _ := fake.applier()
+	applier.WriteConfig = WriteConfigFile(configPath)
+	ack := applier.Apply(context.Background(), desired)
+
+	if got := joined(*calls); got != "" {
+		t.Fatalf("an unchanged reload generation must only ack, not run admin commands: %s", got)
+	}
+	if ack.State != contract.AckStateReady || ack.AppliedGeneration != 5 {
+		t.Fatalf("unchanged generation ack = %#v", ack)
+	}
+}
+
+func TestApplyReloadRunsAdminWithoutNormalizationHint(t *testing.T) {
+	desired := contract.Desired{
+		DesiredGeneration: 5,
+		Role:              contract.RoleWriter,
+		BackendHosts:      []string{"db-1.example"},
+		BackendPort:       5432,
+		ApplyMode:         contract.ApplyModeReload,
+	}
+	configPath := filepath.Join(t.TempDir(), "pgbouncer.ini")
+	if err := os.WriteFile(configPath, []byte(mustRenderINI(t, desired, ManagerAccounts{})), 0o644); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+
+	fake := &fakePgBouncer{}
+	applier, calls, _ := fake.applier()
+	applier.WriteConfig = WriteConfigFile(configPath)
+	ack := applier.Apply(context.Background(), desired)
+
+	if got := joined(*calls); got != "RELOAD" {
+		t.Fatalf("an ordinary reload must run even when files match: %s", got)
+	}
+	if ack.State != contract.AckStateReady || ack.AppliedGeneration != 5 {
+		t.Fatalf("ordinary reload ack = %#v", ack)
+	}
+}
+
+func TestApplyReloadRunsForUserlistOnlyChange(t *testing.T) {
+	desired := contract.Desired{
+		DesiredGeneration:         6,
+		Role:                      contract.RoleWriter,
+		BackendHosts:              []string{"db-1.example"},
+		BackendPort:               5432,
+		ApplyMode:                 contract.ApplyModeReload,
+		SkipReloadAfterGeneration: 5,
+	}
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "pgbouncer.ini")
+	userlistPath := filepath.Join(dir, "userlist.txt")
+	secrets := fakeReader{userlist: "\"app\" \"new\"\n"}
+	if err := os.WriteFile(configPath, []byte(mustRenderINI(t, desired, ManagerAccounts{})), 0o644); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+	if err := os.WriteFile(userlistPath, []byte("\"app\" \"old\"\n"), 0o644); err != nil {
+		t.Fatalf("seed userlist: %v", err)
+	}
+
+	fake := &fakePgBouncer{}
+	applier, calls, _ := fake.applier()
+	applier.WriteConfig = WriteConfigFile(configPath)
+	applier.Secrets = secrets
+	applier.UserlistPath = userlistPath
+	ack := applier.Apply(context.Background(), desired)
+
+	if got := joined(*calls); got != "RELOAD" {
+		t.Fatalf("a userlist-only change must reload once: %s", got)
+	}
+	if ack.State != contract.AckStateReady || ack.AppliedGeneration != 6 {
+		t.Fatalf("userlist-only generation ack = %#v", ack)
+	}
+}
+
+func TestRunnerAcceptsNormalizationHintOnlyAfterApplyingItsPredecessor(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		applied   int64
+		wantCalls string
+	}{
+		{name: "exact predecessor", applied: 4, wantCalls: ""},
+		{name: "missed predecessor", applied: 3, wantCalls: "RELOAD"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			desired := contract.Desired{
+				DesiredGeneration:         5,
+				Role:                      contract.RoleWriter,
+				BackendHosts:              []string{"db-1.example"},
+				BackendPort:               5432,
+				ApplyMode:                 contract.ApplyModeReload,
+				SkipReloadAfterGeneration: 4,
+			}
+			configPath := filepath.Join(t.TempDir(), "pgbouncer.ini")
+			if err := os.WriteFile(configPath, []byte(mustRenderINI(t, desired, ManagerAccounts{})), 0o644); err != nil {
+				t.Fatalf("seed config: %v", err)
+			}
+			fake := &fakePgBouncer{}
+			applier, calls, _ := fake.applier()
+			applier.WriteConfig = WriteConfigFile(configPath)
+			runner := Runner{
+				Applier:     applier,
+				ReadDesired: func(context.Context) (contract.Desired, bool, error) { return desired, true, nil },
+				PostAck:     func(context.Context, contract.Ack) error { return nil },
+			}
+			runner.SeedApplied(tc.applied)
+			if err := runner.Step(context.Background()); err != nil {
+				t.Fatalf("step: %v", err)
+			}
+			if got := joined(*calls); got != tc.wantCalls {
+				t.Fatalf("calls = %q, want %q", got, tc.wantCalls)
+			}
+		})
 	}
 }
 
@@ -587,7 +716,7 @@ func TestApplyPoolLetsTheSweepRunWhilePauseBlocks(t *testing.T) {
 	sess := func() Session { return Session{Exec: shared.exec, Query: shared.query} }
 	applier := Applier{
 		Console:     AdminConsole{Pool: NewPool(sess(), sess())},
-		WriteConfig: func(string) error { return nil },
+		WriteConfig: func(string) (bool, error) { return true, nil },
 		Sleep:       func(time.Duration) {},
 		Now:         time.Now,
 	}
@@ -657,7 +786,7 @@ func TestApplyWholeAttemptDeadlineBoundsReload(t *testing.T) {
 	)
 	applier := Applier{
 		Console:     AdminConsole{Pool: pool},
-		WriteConfig: func(string) error { return nil },
+		WriteConfig: func(string) (bool, error) { return true, nil },
 		Sleep:       func(time.Duration) {},
 		Now:         time.Now,
 	}

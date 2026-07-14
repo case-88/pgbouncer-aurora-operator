@@ -44,6 +44,9 @@ type PublishReport struct {
 // the current generation untouched (idempotent), any difference bumps it
 // by one. The caller passes Desired without a generation.
 func PublishDesired(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, desired contract.Desired, now time.Time) (PublishReport, error) {
+	// The apply layer alone classifies wire transitions. Control describes the
+	// target state and never authors this predecessor proof.
+	desired.SkipReloadAfterGeneration = 0
 	name := RoleName(cr, desired.Role)
 	current := &corev1.ConfigMap{}
 	err := c.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: name}, current)
@@ -67,6 +70,9 @@ func PublishDesired(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncer
 		if previous, perr := contract.ParseDesired([]byte(current.Data[contract.DesiredKey])); perr == nil {
 			if previous.DesiredGeneration > previousGeneration {
 				previousGeneration = previous.DesiredGeneration
+			}
+			if previous.DesiredGeneration == previousGeneration && isOneShotNormalization(previous, desired) {
+				desired.SkipReloadAfterGeneration = previous.DesiredGeneration
 			}
 			if samePayload(previous, desired) {
 				// Backfill the generation annotation and repair a controller
@@ -131,6 +137,11 @@ func PublishDesired(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncer
 func samePayload(previous, next contract.Desired) bool {
 	previous.DesiredGeneration = 0
 	next.DesiredGeneration = 0
+	// The predecessor proof describes how to execute this generation, not a
+	// lasting desired-state difference. Ignoring it prevents an N+2 publish
+	// whose only purpose would be to erase the one-use hint.
+	previous.SkipReloadAfterGeneration = 0
+	next.SkipReloadAfterGeneration = 0
 	// A zero version means the current dialect at the public Desired boundary.
 	// Normalize only that shorthand; an explicit 1 -> 2 transition is a wire
 	// semantic change and must publish a new generation.
@@ -141,6 +152,22 @@ func samePayload(previous, next contract.Desired) bool {
 		next.ContractVersion = contract.Version
 	}
 	return reflect.DeepEqual(previous, next)
+}
+
+// isOneShotNormalization recognizes only a semantically identical
+// switch/resume -> reload transition. Real host/config/contract changes must
+// execute a normal RELOAD even when they happen in the same reconcile.
+func isOneShotNormalization(previous, next contract.Desired) bool {
+	if next.ApplyMode != contract.ApplyModeReload ||
+		(previous.ApplyMode != contract.ApplyModeSwitch && previous.ApplyMode != contract.ApplyModeResume) {
+		return false
+	}
+	normalized := previous
+	normalized.ApplyMode = contract.ApplyModeReload
+	normalized.DrainMillis = 0
+	normalized.PausePhaseTimeoutMillis = 0
+	normalized.TimeoutSeconds = 0
+	return samePayload(normalized, next)
 }
 
 // generationFromAnnotation reads the durable generation annotation, or 0

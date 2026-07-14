@@ -131,6 +131,19 @@ func readerDesired() contract.Desired {
 	}
 }
 
+func readPublishedDesired(t *testing.T, ctx context.Context, c client.Client, role string) contract.Desired {
+	t.Helper()
+	cm := &corev1.ConfigMap{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "sample-" + role}, cm); err != nil {
+		t.Fatalf("read %s desired: %v", role, err)
+	}
+	desired, err := contract.ParseDesired([]byte(cm.Data[contract.DesiredKey]))
+	if err != nil {
+		t.Fatalf("parse %s desired: %v", role, err)
+	}
+	return desired
+}
+
 func TestPublishDesiredBumpsOnlyOnRealChange(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
@@ -189,6 +202,58 @@ func TestPublishDesiredBumpsOnlyOnRealChange(t *testing.T) {
 	}
 	if len(cm.OwnerReferences) != 1 || cm.OwnerReferences[0].Name != "sample" {
 		t.Fatalf("configmap must be owned by the CR: %#v", cm.OwnerReferences)
+	}
+}
+
+func TestPublishDesiredMarksOnlyOneShotNormalizationForReloadSkip(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+
+	switchDesired := contract.Desired{
+		Role:                    contract.RoleWriter,
+		BackendHosts:            []string{"db-1.example"},
+		BackendPort:             5432,
+		ApplyMode:               contract.ApplyModeSwitch,
+		DrainMillis:             1500,
+		PausePhaseTimeoutMillis: 15000,
+		TimeoutSeconds:          30,
+	}
+	first, err := PublishDesired(ctx, c, cr, switchDesired, time.Unix(1000, 0))
+	if err != nil || !first.Published || first.Generation != 1 {
+		t.Fatalf("publish switch = %+v, %v", first, err)
+	}
+
+	normalized := switchDesired
+	normalized.ApplyMode = contract.ApplyModeReload
+	normalized.DrainMillis = 0
+	normalized.PausePhaseTimeoutMillis = 0
+	normalized.TimeoutSeconds = 0
+	second, err := PublishDesired(ctx, c, cr, normalized, time.Unix(2000, 0))
+	if err != nil || !second.Published || second.Generation != 2 {
+		t.Fatalf("publish normalization = %+v, %v", second, err)
+	}
+	published := readPublishedDesired(t, ctx, c, contract.RoleWriter)
+	if published.SkipReloadAfterGeneration != 1 {
+		t.Fatalf("normalization predecessor = %d, want 1", published.SkipReloadAfterGeneration)
+	}
+
+	// The hint is one-use execution metadata. Its omission from the control
+	// target must not create a third generation just to erase it.
+	again, err := PublishDesired(ctx, c, cr, normalized, time.Unix(3000, 0))
+	if err != nil || again.Published || again.Generation != 2 {
+		t.Fatalf("steady normalized payload = %+v, %v", again, err)
+	}
+
+	changed := normalized
+	changed.Settings = map[string]string{"server_idle_timeout": "120"}
+	third, err := PublishDesired(ctx, c, cr, changed, time.Unix(4000, 0))
+	if err != nil || !third.Published || third.Generation != 3 {
+		t.Fatalf("publish real config change = %+v, %v", third, err)
+	}
+	published = readPublishedDesired(t, ctx, c, contract.RoleWriter)
+	if published.SkipReloadAfterGeneration != 0 {
+		t.Fatalf("real config change inherited normalization hint: %+v", published)
 	}
 }
 
@@ -699,6 +764,77 @@ func TestWriteStatusSkipsUnchangedProjection(t *testing.T) {
 	if stored.Status.Topology.Writer != "db-1" {
 		t.Fatalf("projection lost: %+v", stored.Status)
 	}
+}
+
+func TestWriteStatusPreservesOperatorClaim(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	claimedAt := metav1.NewTime(time.Unix(1752300000, 0))
+	cr.Status.OperatorClaim = v1alpha1.OperatorClaimStatus{
+		OperatorID: "default/operator-a",
+		LeaseName:  "pgba-claim-sample",
+		ClaimedAt:  &claimedAt,
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(testScheme(t)).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(cr).
+		Build()
+
+	projected := v1alpha1.PgBouncerAuroraStatus{
+		Topology: v1alpha1.TopologyStatus{Confidence: "Confirmed", Writer: "db-1"},
+	}
+	if err := WriteStatus(ctx, c, cr, projected, PublishReport{}, PublishReport{}); err != nil {
+		t.Fatalf("write status: %v", err)
+	}
+	stored := &v1alpha1.PgBouncerAurora{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}, stored); err != nil {
+		t.Fatalf("read status: %v", err)
+	}
+	if stored.Status.OperatorClaim.OperatorID != "default/operator-a" ||
+		stored.Status.OperatorClaim.LeaseName != "pgba-claim-sample" ||
+		stored.Status.OperatorClaim.ClaimedAt == nil ||
+		!stored.Status.OperatorClaim.ClaimedAt.Time.Equal(claimedAt.Time) {
+		t.Fatalf("full status write erased operator claim: %+v", stored.Status.OperatorClaim)
+	}
+}
+
+func TestStatusWritersRejectSameNameReplacement(t *testing.T) {
+	ctx := context.Background()
+	observed := sampleCR()
+	observed.UID = types.UID("old-uid")
+
+	newClient := func() client.Client {
+		current := sampleCR()
+		current.UID = types.UID("new-uid")
+		return fake.NewClientBuilder().
+			WithScheme(testScheme(t)).
+			WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+			WithObjects(current).
+			Build()
+	}
+	wantReplacementError := func(t *testing.T, err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), "replaced during reconcile") {
+			t.Fatalf("replacement must be rejected, got %v", err)
+		}
+	}
+
+	t.Run("rds cache", func(t *testing.T) {
+		_, err := WriteRDSCache(ctx, newClient(), observed, observe.RDSObservation{
+			Outcome: observe.RDSOutcomeSuccess,
+			Writer:  "db-1",
+		})
+		wantReplacementError(t, err)
+	})
+	t.Run("checkpoint", func(t *testing.T) {
+		err := WriteCheckpoint(ctx, newClient(), observed, v1alpha1.PgBouncerAuroraStatus{})
+		wantReplacementError(t, err)
+	})
+	t.Run("final status", func(t *testing.T) {
+		err := WriteStatus(ctx, newClient(), observed, v1alpha1.PgBouncerAuroraStatus{}, PublishReport{}, PublishReport{})
+		wantReplacementError(t, err)
+	})
 }
 
 func TestRDSCacheAndStatusWritesPreserveEachOther(t *testing.T) {

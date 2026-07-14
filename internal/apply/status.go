@@ -39,6 +39,9 @@ func WriteRDSCache(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerA
 	if err := c.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}, fresh); err != nil {
 		return RDSCacheWrite{}, fmt.Errorf("read cr for rds cache: %w", err)
 	}
+	if err := ensureSameResource(cr, fresh); err != nil {
+		return RDSCacheWrite{}, err
+	}
 	prior := fresh.Status.RDS
 	next := observe.CacheFromObservation(prior, observation, time.Now())
 	result := RDSCacheWrite{Prior: prior, Next: next}
@@ -67,6 +70,9 @@ func WriteCheckpoint(ctx context.Context, c client.Client, cr *v1alpha1.PgBounce
 	fresh := &v1alpha1.PgBouncerAurora{}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}, fresh); err != nil {
 		return fmt.Errorf("read cr for checkpoint: %w", err)
+	}
+	if err := ensureSameResource(cr, fresh); err != nil {
+		return err
 	}
 	next := fresh.Status
 	next.Topology.Health = projected.Topology.Health
@@ -104,6 +110,9 @@ func WriteStatus(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAur
 	if err := c.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}, fresh); err != nil {
 		return fmt.Errorf("read cr for status: %w", err)
 	}
+	if err := ensureSameResource(cr, fresh); err != nil {
+		return err
+	}
 	// Stamp the generation this pass published; on a no-publish pass keep
 	// the last-known-good generation already on status.
 	projected.Desired.Writer.Generation = stampGeneration(writer, fresh.Status.Desired.Writer.Generation)
@@ -112,6 +121,10 @@ func WriteStatus(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAur
 	// concurrent narrow patch. A full projection is never allowed to carry an
 	// older cache read into an Update and erase that fact.
 	projected.RDS = fresh.Status.RDS
+	// status.operatorClaim belongs to the runtime ownership subsystem. It is
+	// observation-only and never part of control's projection, so preserve the
+	// live acquire/takeover record across every full status write.
+	projected.OperatorClaim = fresh.Status.OperatorClaim
 	if equality.Semantic.DeepEqual(fresh.Status, projected) {
 		return nil
 	}
@@ -120,6 +133,16 @@ func WriteStatus(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAur
 		return fmt.Errorf("write status: %w", err)
 	}
 	return nil
+}
+
+// ensureSameResource fences a decision to the exact CR incarnation it
+// observed. A delete-and-recreate with the same namespace/name must not receive
+// the old object's status or child mutations.
+func ensureSameResource(observed, fresh *v1alpha1.PgBouncerAurora) error {
+	if observed.UID == fresh.UID {
+		return nil
+	}
+	return fmt.Errorf("pgbounceraurora replaced during reconcile: observed uid %q, current uid %q", observed.UID, fresh.UID)
 }
 
 // stampGeneration reports the generation to record: the one this pass

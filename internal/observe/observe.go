@@ -30,11 +30,12 @@ type HostMonitor interface {
 	Check(ctx context.Context, cr *v1alpha1.PgBouncerAurora, endpoints map[string]string, port int32) MonitorObservation
 }
 
-// RDSWindowObserver supplies the one bounded RDS observation allowed inline
-// during reconcile: an already-open failover or Blue/Green window. Ordinary
-// periodic RDS reads belong to runtime's central worker.
-type RDSWindowObserver interface {
-	ObserveWindowUrgent(ctx context.Context, cr *v1alpha1.PgBouncerAurora) RDSObservation
+// BlueGreenRDSObserver supplies the one bounded RDS observation allowed inline
+// during reconcile for an already-open Blue/Green window. Failover relies on
+// SQL discovery and direct monitor facts; periodic RDS reads belong to
+// runtime's central worker.
+type BlueGreenRDSObserver interface {
+	ObserveBlueGreenUrgent(ctx context.Context, cr *v1alpha1.PgBouncerAurora) RDSObservation
 }
 
 // RDSPeriodicObserver is the central worker's dependency. Splitting the two
@@ -123,7 +124,7 @@ type Observer struct {
 	Client client.Client
 	SQL    SQLDiscoverer
 	Hosts  HostMonitor
-	RDS    RDSWindowObserver
+	RDS    BlueGreenRDSObserver
 	Now    func() time.Time
 	// UpgradeTriggers supplies startup checks and startup/cron campaign
 	// authorizations. It is absent in unit tests and ordinary reconciles,
@@ -185,12 +186,12 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	if o.SQL != nil && trigger.DiscoveryDue {
 		s.Discovery = <-discoveryDone
 	}
-	// Ordinary passes read status.rds only. An open window receives a current
-	// supplemental observation, but a Busy/Skipped urgent request must not
+	// Ordinary passes read status.rds only. An open Blue/Green window receives
+	// a current supplemental observation, but a Busy/Skipped urgent request must not
 	// promote the periodic cache into current switch evidence.
 	s.RDS = o.mergeRDSCache(cr, RDSObservation{Outcome: RDSOutcomeSkipped}, s.Now)
-	if o.RDS != nil && rdsWindowOpen(cr) {
-		s.RDS = o.mergeWindowRDS(cr, o.RDS.ObserveWindowUrgent(ctx, cr), s.Now)
+	if o.RDS != nil && blueGreenWindowOpen(cr) {
+		s.RDS = o.mergeWindowRDS(cr, o.RDS.ObserveBlueGreenUrgent(ctx, cr), s.Now)
 	}
 	if o.Hosts != nil && trigger.MonitorDue {
 		s.Monitor = <-monitorDone
@@ -249,11 +250,11 @@ func (o Observer) observeReaderAdmissionRDS(ctx context.Context, cr *v1alpha1.Pg
 	s.RDS = o.mergeRDSCache(cr, admission.ObserveReaderAdmission(ctx, cr), s.Now)
 }
 
-// rdsWindowOpen is a scheduling fact from durable coordinates, not a
-// scenario verdict. The current pass may supplement only a window that a
-// preceding control decision checkpointed.
-func rdsWindowOpen(cr *v1alpha1.PgBouncerAurora) bool {
-	return cr != nil && (cr.Status.BlueGreen.Source != "" || cr.Status.Failover.OldWriter != "")
+// blueGreenWindowOpen is a scheduling fact from the durable Blue/Green
+// coordinate, not a re-decision of the scenario. Failover never opens this
+// AWS lane; it proceeds from SQL discovery and direct monitor evidence.
+func blueGreenWindowOpen(cr *v1alpha1.PgBouncerAurora) bool {
+	return cr != nil && cr.Status.BlueGreen.Source != ""
 }
 
 // readerAdmissionNeedsUrgent is an observation scheduling fact, deliberately

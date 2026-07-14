@@ -30,9 +30,11 @@ import (
 // (manager.go), not by the reconcile pass.
 type Reconciler struct {
 	client.Client
-	// ApplyClient is the uncached client used by all writes. In particular,
-	// status writes must read the latest status.rds cache before updating a
-	// full projection. Tests may omit it and reuse Client.
+	// ApplyClient is the uncached client used by the initial CR read and every
+	// write. Control must start from the latest durable scenario/status record:
+	// a fast requeue can otherwise read informer state older than the preceding
+	// direct status write and replay a transition. Tests may omit it and reuse
+	// Client.
 	ApplyClient client.Client
 	Observer    observe.Observer
 	// Workers is this controller's total reconcile concurrency
@@ -55,7 +57,7 @@ type Reconciler struct {
 // so the pass always reaches Decide.
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	cr := &v1alpha1.PgBouncerAurora{}
-	if err := r.Get(ctx, req.NamespacedName, cr); err != nil {
+	if err := r.applyClient().Get(ctx, req.NamespacedName, cr); err != nil {
 		if apierrors.IsNotFound(err) {
 			return ctrl.Result{}, nil
 		}

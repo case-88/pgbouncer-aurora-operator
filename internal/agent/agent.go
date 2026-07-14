@@ -42,7 +42,7 @@ const (
 // wait and the T1 deadline are testable. All wired by cmd/agent.
 type Applier struct {
 	Console     Console
-	WriteConfig func(ini string) error
+	WriteConfig func(ini string) (changed bool, err error)
 	Sleep       func(d time.Duration)
 	Now         func() time.Time
 	Log         logr.Logger
@@ -65,7 +65,7 @@ const pausePhaseAttempts = 3
 // Apply runs one desired payload to completion and returns the ack to post.
 // It performs these apply sequences:
 //
-//	reload:                   write config -> RELOAD
+//	reload:                   write config -> RELOAD (except a proven, unchanged one-shot normalization)
 //	pause-kill-reload-resume: PAUSE -> drain -> KILL -> write -> RELOAD -> RESUME
 //	pause-kill-reload-hold:   the same, WITHOUT the RESUME — waiting clients
 //	                          keep their TCP while the green side opens
@@ -130,6 +130,7 @@ func (a Applier) Apply(ctx context.Context, d contract.Desired) contract.Ack {
 
 	state := contract.AckStateReady
 	var ini string
+	var configChanged, userlistChanged, reloaded bool
 	if d.ApplyMode != contract.ApplyModeResume {
 		// Refresh the userlist from the mounted Secrets (a RELOAD re-reads
 		// auth_file, so rotations take effect) and get the manager accounts
@@ -141,11 +142,12 @@ func (a Applier) Apply(ctx context.Context, d contract.Desired) contract.Ack {
 			if path == "" {
 				path = contract.AuthFilePath
 			}
-			refreshed, err := WriteUserlist(ctx, a.Secrets, path)
+			refreshed, changed, err := WriteUserlist(ctx, a.Secrets, path)
 			if err != nil {
 				return fail("userlist", err)
 			}
 			accounts = refreshed
+			userlistChanged = changed
 		}
 		var err error
 		ini, err = RenderINI(d, accounts)
@@ -156,18 +158,26 @@ func (a Applier) Apply(ctx context.Context, d contract.Desired) contract.Ack {
 
 	switch d.ApplyMode {
 	case contract.ApplyModeReload:
-		if err := a.WriteConfig(ini); err != nil {
+		var err error
+		configChanged, err = a.WriteConfig(ini)
+		if err != nil {
 			return fail("write config", err)
 		}
-		if err := a.Console.Reload(ctx); err != nil {
-			return fail("reload", err)
+		canSkipReload := d.SkipReloadAfterGeneration != 0 && !configChanged && !userlistChanged
+		if !canSkipReload {
+			if err := a.Console.Reload(ctx); err != nil {
+				return fail("reload", err)
+			}
+			reloaded = true
 		}
 
 	case contract.ApplyModeSwitch, contract.ApplyModeHold:
 		if err := a.pausePhase(ctx, d); err != nil {
 			return fail("pause phase", err)
 		}
-		if err := a.WriteConfig(ini); err != nil {
+		var err error
+		configChanged, err = a.WriteConfig(ini)
+		if err != nil {
 			a.bestEffortResume(ctx)
 			return fail("write config", err)
 		}
@@ -175,6 +185,7 @@ func (a Applier) Apply(ctx context.Context, d contract.Desired) contract.Ack {
 			a.bestEffortResume(ctx)
 			return fail("reload", err)
 		}
+		reloaded = true
 		if d.ApplyMode == contract.ApplyModeHold {
 			// No RESUME on purpose: the operator releases the hold with a
 			// later resume generation once green opens for writes.
@@ -208,6 +219,9 @@ func (a Applier) Apply(ctx context.Context, d contract.Desired) contract.Ack {
 		"mode", d.ApplyMode,
 		"backendHosts", d.BackendHosts,
 		"state", state,
+		"configChanged", configChanged,
+		"userlistChanged", userlistChanged,
+		"reloaded", reloaded,
 	)
 	return ack
 }
@@ -451,6 +465,12 @@ func (r *Runner) Step(ctx context.Context) error {
 		return nil
 	}
 
+	// A normalization hint is valid only for a Pod that actually applied its
+	// named predecessor. A restarted or lagging Pod executes the normal RELOAD
+	// even when the on-disk files happen to match.
+	if desired.SkipReloadAfterGeneration != r.applied {
+		desired.SkipReloadAfterGeneration = 0
+	}
 	ack := r.Applier.Apply(ctx, desired)
 	// A ready or holding apply commits the generation IMMEDIATELY — its
 	// disruptive admin work has run and must not run again even if the ack
@@ -833,9 +853,9 @@ func ReadMarker(path string) (int64, error) {
 // WriteConfigFile persists the rendered ini where PgBouncer reads it, for the
 // sidecar Applier. It is a local file write, deliberately outside the admin
 // deadline (see Applier.Apply).
-func WriteConfigFile(path string) func(string) error {
-	return func(ini string) error {
-		return writeFileAtomic(path, ini)
+func WriteConfigFile(path string) func(string) (bool, error) {
+	return func(ini string) (bool, error) {
+		return writeFileAtomicIfChanged(path, ini)
 	}
 }
 
@@ -861,7 +881,7 @@ func RenderInitConfig(ctx context.Context, desired DesiredReader, secrets Secret
 	// Render the userlist from the two Secrets, independent of the desired
 	// payload — PgBouncer must accept the sidecar's admin login even before a
 	// generation is published. Returns the manager accounts for the ini too.
-	accounts, err := WriteUserlist(ctx, secrets, userlistPath)
+	accounts, _, err := WriteUserlist(ctx, secrets, userlistPath)
 	if err != nil {
 		return err
 	}
@@ -883,23 +903,46 @@ func RenderInitConfig(ctx context.Context, desired DesiredReader, secrets Secret
 // userlist.txt + manager admin/stats) and atomically writes it (0644) to path.
 // PgBouncer runs as a different UID from the agent and must be able to read the
 // file. Shared by init and sidecar apply paths.
-func WriteUserlist(ctx context.Context, secrets SecretReader, path string) (ManagerAccounts, error) {
+func WriteUserlist(ctx context.Context, secrets SecretReader, path string) (ManagerAccounts, bool, error) {
 	userlist, err := secrets.ReadUserlist(ctx)
 	if err != nil {
-		return ManagerAccounts{}, err
+		return ManagerAccounts{}, false, err
 	}
 	accounts, err := secrets.ReadManagerAccounts(ctx)
 	if err != nil {
-		return ManagerAccounts{}, err
+		return ManagerAccounts{}, false, err
 	}
 	content, err := RenderUserlist(userlist, accounts.Admin, accounts.Stats)
 	if err != nil {
-		return ManagerAccounts{}, err
+		return ManagerAccounts{}, false, err
+	}
+	changed, err := writeFileAtomicIfChanged(path, content)
+	if err != nil {
+		return ManagerAccounts{}, false, err
+	}
+	return accounts, changed, nil
+}
+
+// writeFileAtomicIfChanged avoids a filesystem write and lets the reload path
+// skip its admin command when both rendered files already match. A wrong mode
+// still counts as a change because PgBouncer must be able to read the file.
+func writeFileAtomicIfChanged(path, content string) (bool, error) {
+	data, err := os.ReadFile(path)
+	if err == nil && string(data) == content {
+		info, statErr := os.Stat(path)
+		if statErr != nil {
+			return false, statErr
+		}
+		if info.Mode().Perm() == 0o644 {
+			return false, nil
+		}
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
 	}
 	if err := writeFileAtomic(path, content); err != nil {
-		return ManagerAccounts{}, err
+		return false, err
 	}
-	return accounts, nil
+	return true, nil
 }
 
 // writeFileAtomic publishes a complete 0644 file through a same-directory

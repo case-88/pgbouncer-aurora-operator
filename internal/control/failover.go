@@ -118,7 +118,54 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 		return verdict
 	}
 
+	// A monitor-only fast pass has no new topology observation. If the
+	// published writer still matches the durable window's promoted writer,
+	// continue that already-committed transition from direct health facts
+	// instead of letting an older status.rds cache re-arbitrate the writer.
+	// A current successful SQL pass, or an actionable RDS+direct-monitor
+	// verdict for another writer, still follows the normal path below.
+	discoveryCurrent := s.Discovery.Ran && s.Discovery.Err == ""
+	if verdict.WindowOpen && !discoveryCurrent && !proceedable(evidence) {
+		switch currentName {
+		case verdict.NewWriter:
+			if oneShotPending(s.Published.Writer, s.Workloads.Writer) {
+				verdict.Target = keepPublished(s.Published.Writer)
+				verdict.Phase = v1alpha1.FailoverSwitching
+				return verdict
+			}
+			verdict.Target = reloadWriterTarget(s, currentHost)
+			return settleWindow(s, verdict, health)
+		case verdict.OldWriter:
+			// Checkpoint landed but the switch payload did not. Reissue the
+			// durable command; if its coordinate is temporarily unavailable,
+			// hold rather than falling back to an auxiliary RDS topology.
+			if newHost, ok := endpointOf(s, verdict.NewWriter); ok {
+				verdict.Target = switchWriterTarget(s, newHost)
+				verdict.Phase = v1alpha1.FailoverSwitching
+				return verdict
+			}
+			verdict.Phase = v1alpha1.FailoverHeld
+			return verdict
+		}
+	}
+
 	if !proceedable(evidence) {
+		// An uncorroborated RDS writer is only a direct-probe request. It must
+		// never enter the normal topology/readers path until that probe reports
+		// writable (or SQL discovery names it).
+		candidate := evidence.CandidateWriter
+		if candidate != "" && candidate != currentName {
+			if candidateHost, ok := endpointOf(s, candidate); ok {
+				verdict.Tick = tickWindow
+				verdict.MonitorTargets = map[string]string{candidate: candidateHost}
+				if verdict.WindowOpen {
+					verdict.Phase = v1alpha1.FailoverHeld
+				} else {
+					verdict.Phase = v1alpha1.FailoverDetected
+				}
+				return verdict
+			}
+		}
 		if verdict.WindowOpen {
 			// Mid-window and suddenly unreadable: hold everything as-is.
 			verdict.Phase = v1alpha1.FailoverHeld

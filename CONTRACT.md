@@ -79,6 +79,12 @@ backend port가 주입된다. 따라서 `settings.auth_file`과 database option�
 설정은 operator workload render와 agent INI render가 같은 contract helper로
 해석한다.
 
+`skipReloadAfterGeneration`은 optional v1 필드다. 직전 one-shot
+(`pause-kill-reload-resume` 또는 `resume`)을 plain `reload`로 정규화할 때만
+operator가 그 직전 generation을 기록한다. agent는 같은 Pod가 그 generation을
+실제로 적용했고 INI와 userlist가 모두 동일할 때만 admin `RELOAD`를 생략한다.
+구 agent는 이 필드를 무시하고 한 번 더 `RELOAD`하므로 정확성은 유지된다.
+
 ### Pod Ack
 
 Ack는 capability와 실제 적용값을 분리한다.

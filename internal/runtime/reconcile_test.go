@@ -66,6 +66,54 @@ func TestReconcileControllerOptionsExposeSourceAndCR(t *testing.T) {
 	}
 }
 
+func TestReconcileLoadsCRFromDirectClient(t *testing.T) {
+	scheme := acceptanceScheme(t)
+	cachedBase := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		Build()
+	liveBase := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(acceptanceCR()).
+		Build()
+
+	cachedGets := 0
+	cached := interceptor.NewClient(cachedBase, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*v1alpha1.PgBouncerAurora); ok {
+				cachedGets++
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	liveGets := 0
+	live := interceptor.NewClient(liveBase, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*v1alpha1.PgBouncerAurora); ok {
+				liveGets++
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+
+	r := &Reconciler{
+		Client:      cached,
+		ApplyClient: live,
+		Observer: observe.Observer{
+			Now: func() time.Time { return time.Unix(1752300000, 0) },
+		},
+	}
+	request := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "sample"}}
+	if _, err := r.Reconcile(context.Background(), request); err != nil {
+		t.Fatalf("reconcile from direct state: %v", err)
+	}
+	if cachedGets != 0 {
+		t.Fatalf("reconcile loaded CR status from the informer cache %d times", cachedGets)
+	}
+	if liveGets == 0 {
+		t.Fatal("reconcile never loaded the current CR from the direct client")
+	}
+}
+
 func encodeReconcileLogEntry(t *testing.T, format logging.Format, crName string) string {
 	t.Helper()
 	reader, writer, err := os.Pipe()

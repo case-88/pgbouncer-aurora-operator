@@ -198,7 +198,9 @@ const (
 // The four apply modes.
 const (
 	// ApplyModeReload swaps the config file and RELOADs. Client connections
-	// are untouched: reader host list changes, blue/green name cleanup.
+	// are untouched: reader host list changes, blue/green name cleanup. The
+	// optional predecessor hint permits only an already-applied one-shot
+	// normalization with byte-identical files to skip the admin command.
 	ApplyModeReload = "reload"
 	// ApplyModeSwitch physically moves the backend: PAUSE, drain, KILL the
 	// remaining work unconditionally, swap, RELOAD, RESUME.
@@ -234,6 +236,11 @@ type Desired struct {
 	BackendHosts      []string `json:"backendHosts"`
 	BackendPort       int32    `json:"backendPort"`
 	ApplyMode         string   `json:"applyMode"`
+	// SkipReloadAfterGeneration is an optional v1-compatible optimization
+	// hint. It is set only on the plain-reload generation that normalizes an
+	// acked one-shot. An agent may skip the admin RELOAD only when this Pod
+	// applied that exact predecessor and both rendered files are unchanged.
+	SkipReloadAfterGeneration int64 `json:"skipReloadAfterGeneration,omitempty"`
 
 	// Settings is the [pgbouncer] section, already merged by the operator
 	// (common -> role override). Rendered sorted by key.
@@ -355,6 +362,15 @@ func (d Desired) Validate() error {
 	case ApplyModeReload, ApplyModeSwitch, ApplyModeHold, ApplyModeResume:
 	default:
 		return fmt.Errorf("unknown apply mode %q", d.ApplyMode)
+	}
+	if d.SkipReloadAfterGeneration != 0 {
+		if d.ApplyMode != ApplyModeReload {
+			return fmt.Errorf("skip reload hint requires reload apply mode")
+		}
+		if d.SkipReloadAfterGeneration != d.DesiredGeneration-1 {
+			return fmt.Errorf("skip reload predecessor must be generation %d, got %d",
+				d.DesiredGeneration-1, d.SkipReloadAfterGeneration)
+		}
 	}
 	return d.ValidateConfig()
 }

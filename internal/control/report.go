@@ -15,14 +15,15 @@ import (
 // apply only stamps published generations on top of this projection.
 func buildReport(s observe.Snapshot, d Decision, writer WriterVerdict, readers ReaderVerdict, blueGreen BlueGreenVerdict, health HealthVerdict, fallback v1alpha1.FallbackStatus, readerSet v1alpha1.ReaderSetStatus) v1alpha1.PgBouncerAuroraStatus {
 	cachedWriter, cachedReaders := reportTopologyCache(s, d.Evidence, readers)
+	reportedEvidence := reportTopologyEvidence(s, d.Evidence)
 	projectedBlueGreen := blueGreenStatus(s, blueGreen)
 	return v1alpha1.PgBouncerAuroraStatus{
 		ObservedGeneration: s.Resource.Generation,
 		Topology: v1alpha1.TopologyStatus{
-			Confidence: d.Evidence.Confidence,
+			Confidence: reportedEvidence.Confidence,
 			Writer:     cachedWriter,
 			Readers:    cachedReaders,
-			Conflicts:  append([]string(nil), d.Evidence.Conflicts...),
+			Conflicts:  append([]string(nil), reportedEvidence.Conflicts...),
 			Health:     reportTopologyHealth(health, cachedWriter, cachedReaders, writer, projectedBlueGreen),
 			Streaks:    readers.Streaks,
 		},
@@ -41,8 +42,24 @@ func buildReport(s observe.Snapshot, d Decision, writer WriterVerdict, readers R
 		},
 		RDSObservation: reportRDSOutcome(s),
 		AgentUpgrade:   projectAgentUpgrade(s, d.Upgrade),
-		Conditions:     reportConditions(s, d.Evidence, fallback, d.Contract),
+		Conditions:     reportConditions(s, reportedEvidence, fallback, d.Contract),
 	}
+}
+
+// reportTopologyEvidence preserves the last committed topology assessment on
+// a pass where SQL discovery did not run and auxiliary RDS evidence was not
+// accepted. "Not scheduled" is not a failed discovery and must not turn a
+// monitor/watch pass into Unknown or replace a prior disagreement record.
+func reportTopologyEvidence(s observe.Snapshot, evidence EvidenceVerdict) EvidenceVerdict {
+	if s.Discovery.Ran || proceedable(evidence) || s.Resource == nil {
+		return evidence
+	}
+	reported := evidence
+	if prior := s.Resource.Status.Topology.Confidence; prior != "" {
+		reported.Confidence = prior
+	}
+	reported.Conflicts = append([]string(nil), s.Resource.Status.Topology.Conflicts...)
+	return reported
 }
 
 func reportTransition(s observe.Snapshot, transition TopologyTransition) v1alpha1.TransitionStatus {
@@ -124,6 +141,30 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus)
 		}
 	}
 
+	if !equalStringSlices(prior.Topology.Conflicts, next.Topology.Conflicts) {
+		if len(next.Topology.Conflicts) > 0 {
+			events = append(events, logging.Event{
+				Summary: "topology source disagreement detected",
+				Detail:  "Topology observations disagree; control applied the explicit source precedence and safety veto rules.",
+				Attrs: []any{
+					"sqlWriter", s.Discovery.Writer,
+					"rdsWriter", s.RDS.Writer,
+					"confidence", next.Topology.Confidence,
+					"conflicts", strings.Join(next.Topology.Conflicts, "; "),
+				},
+			})
+		} else {
+			events = append(events, logging.Event{
+				Summary: "topology source disagreement resolved",
+				Detail:  "Topology observations no longer disagree.",
+				Attrs: []any{
+					"writer", next.Topology.Writer,
+					"previousConflicts", strings.Join(prior.Topology.Conflicts, "; "),
+				},
+			})
+		}
+	}
+
 	failureThreshold, recoveryThreshold := healthPolicy(s)
 	for _, name := range sortedHealthNames(next.Topology.Health) {
 		instance := next.Topology.Health[name]
@@ -199,6 +240,7 @@ func reportDebugEvents(s observe.Snapshot, d Decision) []logging.Event {
 	attrs := []any{
 		"confidence", d.Evidence.Confidence,
 		"writer", d.Evidence.Writer,
+		"candidateWriter", d.Evidence.CandidateWriter,
 		"readers", strings.Join(d.Evidence.Readers, ","),
 		"discoveryRan", s.Discovery.Ran,
 		"monitorRan", s.Monitor.Ran,

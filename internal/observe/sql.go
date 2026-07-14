@@ -104,7 +104,7 @@ func (d SQLDiscovery) Discover(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 			lastErr = fmt.Errorf("%s: %w", endpoint, err)
 			continue
 		}
-		parsed := parseReplicaRows(rows, cr.Spec.Discovery.EndpointDomain, port, time.Now())
+		parsed := parseReplicaRows(rows, identity, cr.Spec.Discovery.EndpointDomain, port, time.Now())
 		parsed.Endpoint = endpoint
 		parsed.ServerIdentity = identity
 		parsed.Switchover = switchover
@@ -220,12 +220,12 @@ func discoveryDSN(cr *v1alpha1.PgBouncerAurora, endpoint string, port int32, use
 }
 
 // parseReplicaRows turns the raw rows into a topology observation: the
-// freshest MASTER_SESSION_ID row is the writer, every other fresh non-master
-// row is a reader, and rows past the staleness cutoff are dropped (a
-// failed-over old writer lingers in the function output for a while). Aurora
-// can transiently return two master rows, so a lexical tie-break keeps the
-// result deterministic even when their timestamps match.
-func parseReplicaRows(rows []replicaRow, domain string, port int32, now time.Time) DiscoveryObservation {
+// answering instance's MASTER_SESSION_ID row is the writer, every other fresh
+// non-master row is a reader, and rows past the staleness cutoff are dropped.
+// Aurora can transiently return two master rows while the old writer lingers.
+// The local row has a NULL timestamp, so timestamp ordering is only a fallback
+// when the endpoint answered from an instance that is not a master.
+func parseReplicaRows(rows []replicaRow, answeringIdentity, domain string, port int32, now time.Time) DiscoveryObservation {
 	out := DiscoveryObservation{
 		Ran:       true,
 		Endpoints: map[string]string{},
@@ -243,6 +243,17 @@ func parseReplicaRows(rows []replicaRow, domain string, port int32, now time.Tim
 		}
 		out.Endpoints[row.ServerID] = instanceEndpoint(row.ServerID, domain)
 		if row.SessionID == masterSessionID {
+			// REVIEWED: query identity is collected on the same connection as
+			// aurora_replica_status(). A local master row is stronger than a
+			// lingering remote master row with a non-NULL timestamp.
+			if row.ServerID == answeringIdentity {
+				writer = row
+				hasWriter = true
+				continue
+			}
+			if hasWriter && writer.ServerID == answeringIdentity {
+				continue
+			}
 			if !hasWriter || row.LastUpdate.After(writer.LastUpdate) ||
 				(row.LastUpdate.Equal(writer.LastUpdate) && row.ServerID < writer.ServerID) {
 				writer = row

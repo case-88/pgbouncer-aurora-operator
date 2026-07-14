@@ -1,6 +1,7 @@
 // Evidence arbitration: classify one pass's observations as Confirmed,
-// Probable, Conflict, or Unknown. Conflict and Unknown keep the last
-// known good configuration — no source is ever trusted alone.
+// Probable, Conflict, or Unknown. A direct-monitor veto and Unknown keep the
+// last known good configuration. RDS disagreement is recorded but does not
+// override SQL discovery, the topology source of truth.
 //
 // BOUNDARY RULE: evidence rates trust in observations and nothing else.
 // It never opens a scenario, never picks hosts or targets, and never
@@ -36,20 +37,27 @@ type EvidenceVerdict struct {
 	Confidence string
 	Writer     string
 	Readers    []string
-	// Conflicts lists every disagreement found, for status and logs.
+	// CandidateWriter is an auxiliary RDS writer that is not yet safe topology.
+	// Only the failover scenario may use it to request a direct monitor pass;
+	// readers, reports, and routing consume Writer only after SQL discovery or
+	// a same-pass writable monitor check accepted the candidate.
+	CandidateWriter string
+	// Conflicts lists every disagreement found for status and logs. An
+	// auxiliary RDS disagreement can coexist with a proceedable SQL verdict;
+	// a direct-monitor veto sets ConfidenceConflict and blocks mutation.
 	Conflicts []string
 }
 
 // DecideEvidence arbitrates SQL discovery, the direct monitor, and the
 // RDS observation into one confidence-rated topology view.
 //
-// The sources are weighed, never trusted alone:
-//   - SQL discovery is the primary view but shakes during failover and
-//     blue/green switches.
+// The sources are weighed with explicit precedence:
+//   - SQL discovery is the primary topology view.
 //   - The monitor can veto a claimed writer (a writer that answers
 //     read-only or in recovery is not a writer).
-//   - RDS is the control-plane view; agreement with SQL confirms, direct
-//     disagreement conflicts, absence (Busy/Skipped/...) abstains.
+//   - RDS is auxiliary control-plane evidence; agreement confirms, direct
+//     disagreement is observable but does not block SQL, and absence
+//     (Busy/Skipped/...) abstains.
 func DecideEvidence(s observe.Snapshot) EvidenceVerdict {
 	verdict := EvidenceVerdict{Confidence: ConfidenceUnknown}
 
@@ -78,20 +86,38 @@ func DecideEvidence(s observe.Snapshot) EvidenceVerdict {
 		return "", false
 	}
 
-	switch {
-	case sqlWriter == "" && rdsWriter == "":
+	if sqlWriter == "" && rdsWriter == "" {
 		return verdict
+	}
 
-	case sqlWriter != "" && rdsWriter != "" && sqlWriter != rdsWriter:
-		verdict.Confidence = ConfidenceConflict
+	if sqlWriter != "" && rdsWriter != "" && sqlWriter != rdsWriter {
 		verdict.Conflicts = append(verdict.Conflicts,
-			fmt.Sprintf("sql claims writer %s, rds claims writer %s", sqlWriter, rdsWriter))
-		return verdict
+			fmt.Sprintf("sql writer %s differs from auxiliary rds writer %s", sqlWriter, rdsWriter))
 	}
 
 	writer := sqlWriter
 	if writer == "" {
+		// RDS is auxiliary. Keep its writer as a probe candidate until this
+		// exact pass directly confirms the same instance reachable and writable.
+		// Without this split, a monitor-only pass can replace the last SQL truth
+		// with an older-but-Fresh status.rds cache and mutate reader membership.
+		verdict.CandidateWriter = rdsWriter
+		if !s.Monitor.Ran {
+			return verdict
+		}
+		check, ok := s.Monitor.Hosts[rdsWriter]
+		if !ok || !check.Reachable {
+			return verdict
+		}
+		if check.ReadOnly || check.InRecovery {
+			// The direct check rejected an auxiliary candidate; it did not
+			// contradict a primary SQL topology claim. Abstain without turning
+			// the rejected cache entry into durable topology conflict noise.
+			verdict.CandidateWriter = ""
+			return verdict
+		}
 		writer = rdsWriter
+		verdict.CandidateWriter = ""
 	}
 	if reason, vetoed := writerVeto(writer); vetoed {
 		verdict.Confidence = ConfidenceConflict
@@ -106,7 +132,7 @@ func DecideEvidence(s observe.Snapshot) EvidenceVerdict {
 	if sqlWriter != "" {
 		supports++
 	}
-	if rdsWriter != "" {
+	if rdsWriter != "" && rdsWriter == writer {
 		supports++
 	}
 	// A reachable, writable direct check on the writer is a supporting
