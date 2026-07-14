@@ -984,6 +984,9 @@ func TestRenderInitConfigWritesConfigMarkerAndUserlist(t *testing.T) {
 			Stats: UserlistAccount{Username: "pgb_stats", Password: "stats_pw"},
 		},
 	}
+	if err := os.WriteFile(userlistPath, []byte("stale"), 0o600); err != nil {
+		t.Fatalf("seed restricted userlist: %v", err)
+	}
 
 	if err := RenderInitConfig(context.Background(), src, src, configPath, markerPath, userlistPath); err != nil {
 		t.Fatalf("RenderInitConfig: %v", err)
@@ -1006,6 +1009,13 @@ func TestRenderInitConfigWritesConfigMarkerAndUserlist(t *testing.T) {
 	want := "\"app_user\" \"app_pw\"\n\"pgb_admin\" \"admin_pw\"\n\"pgb_stats\" \"stats_pw\"\n"
 	if string(list) != want {
 		t.Fatalf("userlist =\n%q\nwant\n%q", list, want)
+	}
+	info, err := os.Stat(userlistPath)
+	if err != nil {
+		t.Fatalf("stat userlist: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o644 {
+		t.Fatalf("userlist mode = %o, want 644", got)
 	}
 }
 

@@ -780,7 +780,7 @@ func (m MountedSecrets) file(key string) string {
 // sidecar can seed its applied generation and skip a redundant startup
 // RELOAD. It is the durable trace of what config is already on disk.
 func WriteMarker(path string, generation int64) error {
-	return os.WriteFile(path, []byte(strconv.FormatInt(generation, 10)), 0o644)
+	return writeFileAtomic(path, strconv.FormatInt(generation, 10))
 }
 
 // ReadMarker reads the generation the init container recorded. A missing or
@@ -806,7 +806,7 @@ func ReadMarker(path string) (int64, error) {
 // deadline (see Applier.Apply).
 func WriteConfigFile(path string) func(string) error {
 	return func(ini string) error {
-		return os.WriteFile(path, []byte(ini), 0o644)
+		return writeFileAtomic(path, ini)
 	}
 }
 
@@ -844,17 +844,16 @@ func RenderInitConfig(ctx context.Context, desired DesiredReader, secrets Secret
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(configPath, []byte(ini), 0o644); err != nil {
+	if err := writeFileAtomic(configPath, ini); err != nil {
 		return err
 	}
 	return WriteMarker(markerPath, d.DesiredGeneration)
 }
 
 // WriteUserlist renders the final userlist from the mounted Secrets (app
-// userlist.txt + manager admin/stats) and writes it (0600) to path. Shared by
-// the init render and the sidecar's per-apply refresh (a RELOAD re-reads
-// auth_file, so a rotation takes effect without a Pod restart). Returns the
-// manager accounts so the caller can fold them into the ini's admin_users.
+// userlist.txt + manager admin/stats) and atomically writes it (0644) to path.
+// PgBouncer runs as a different UID from the agent and must be able to read the
+// file. Shared by init and sidecar apply paths.
 func WriteUserlist(ctx context.Context, secrets SecretReader, path string) (ManagerAccounts, error) {
 	userlist, err := secrets.ReadUserlist(ctx)
 	if err != nil {
@@ -868,10 +867,37 @@ func WriteUserlist(ctx context.Context, secrets SecretReader, path string) (Mana
 	if err != nil {
 		return ManagerAccounts{}, err
 	}
-	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+	if err := writeFileAtomic(path, content); err != nil {
 		return ManagerAccounts{}, err
 	}
 	return accounts, nil
+}
+
+// writeFileAtomic publishes a complete 0644 file through a same-directory
+// rename. PgBouncer never observes a partial config or userlist during RELOAD.
+func writeFileAtomic(path, content string) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.WriteString(content); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
 }
 
 // KubeIO is the operator<->agent wire over a Kubernetes clientset: it reads
