@@ -747,6 +747,9 @@ type BlueGreenStatus struct {
 	// Mappings is the human-readable blue-to-green coordinate table. It is
 	// projected from the RDS pair map and the latest direct monitor result.
 	Mappings []BlueGreenMappingStatus `json:"mappings,omitempty"`
+	// TargetCoordinates is the target-member keyed active-coordinate state.
+	// Its identity is DBI+endpoint+port and never includes an AWS source pair.
+	TargetCoordinates []BlueGreenTargetCoordinateStatus `json:"targetCoordinates,omitempty"`
 	// WritableGreenWriter is the most recent direct-monitor proof that the
 	// named green writer accepted writes. It is reused only while fresh and
 	// while every coordinate identity field still matches Green. This lets a
@@ -794,6 +797,24 @@ type BlueGreenMappingStatus struct {
 	// Role is retained for compatibility with the first mapping projection.
 	// Consumers should use BlueRole and GreenRole because the two sides can
 	// legitimately have different roles during a switchover.
+	Role             string                   `json:"role,omitempty"`
+	ActiveCoordinate string                   `json:"activeCoordinate,omitempty"`
+	CoordinatePhase  BlueGreenCoordinatePhase `json:"coordinatePhase,omitempty"`
+	CoordinateSource string                   `json:"coordinateSource,omitempty"`
+	Reachable        bool                     `json:"reachable,omitempty"`
+	AddressVerified  bool                     `json:"addressVerified,omitempty"`
+	ObservedAt       *metav1.Time             `json:"observedAt,omitempty"`
+}
+
+// BlueGreenTargetCoordinateStatus is one target member's durable connection
+// coordinate. Address is the SQL-observed server IP; ActiveCoordinate is the
+// single IP or DNS coordinate currently selected for probing and routing.
+type BlueGreenTargetCoordinateStatus struct {
+	Name             string                   `json:"name"`
+	Endpoint         string                   `json:"endpoint,omitempty"`
+	Address          string                   `json:"address,omitempty"`
+	Port             int32                    `json:"port,omitempty"`
+	DBI              string                   `json:"dbi,omitempty"`
 	Role             string                   `json:"role,omitempty"`
 	ActiveCoordinate string                   `json:"activeCoordinate,omitempty"`
 	CoordinatePhase  BlueGreenCoordinatePhase `json:"coordinatePhase,omitempty"`

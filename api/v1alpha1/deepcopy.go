@@ -385,6 +385,16 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 			}
 		}
 	}
+	if in.BlueGreen.TargetCoordinates != nil {
+		out.BlueGreen.TargetCoordinates = make([]BlueGreenTargetCoordinateStatus, len(in.BlueGreen.TargetCoordinates))
+		copy(out.BlueGreen.TargetCoordinates, in.BlueGreen.TargetCoordinates)
+		for i := range out.BlueGreen.TargetCoordinates {
+			if in.BlueGreen.TargetCoordinates[i].ObservedAt != nil {
+				value := *in.BlueGreen.TargetCoordinates[i].ObservedAt
+				out.BlueGreen.TargetCoordinates[i].ObservedAt = &value
+			}
+		}
+	}
 	if in.BlueGreen.WritableGreenWriter != nil {
 		value := *in.BlueGreen.WritableGreenWriter
 		out.BlueGreen.WritableGreenWriter = &value

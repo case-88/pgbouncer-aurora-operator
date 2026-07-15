@@ -1105,7 +1105,7 @@ func TestObserveGreenProbeUsesDurableDirectIPOnly(t *testing.T) {
 		CoordinateSource: "direct-ip", AddressVerified: true,
 	}}
 
-	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, RDSObservation{})
+	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, RDSObservation{}, MonitorScopeFull)
 	if check := got.Hosts["g-1"]; !check.Reachable || !check.AddressVerified {
 		t.Fatalf("the durable direct IP must remain the verified active coordinate: %+v", check)
 	}
@@ -1128,7 +1128,7 @@ func TestObserveGreenProbeUsesDurableDNSFallbackOnly(t *testing.T) {
 		CoordinateSource: "dns-fallback",
 	}}
 
-	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, RDSObservation{})
+	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, RDSObservation{}, MonitorScopeFull)
 	if check := got.Hosts["g-1"]; !check.Reachable || check.AddressVerified {
 		t.Fatalf("DNS fallback must stay reachable without promoting the observed IP: %+v", check)
 	}
@@ -1143,24 +1143,66 @@ func TestObserveGreenProbeReverifiesChangedDBI(t *testing.T) {
 		"10.0.0.99":   {Reachable: true, ReadOnly: true, InRecovery: true, Address: "10.0.0.99"},
 	}}
 	cr := rdsTestResource()
-	cr.Status.BlueGreen.Mappings = []v1alpha1.BlueGreenMappingStatus{{
-		BlueInstance: "db-1", GreenInstance: "g-1", GreenEndpoint: "g-1.example",
-		GreenPort: 5432, GreenDBI: "db-OLD", GreenAddress: "10.0.0.42",
+	cr.Status.BlueGreen.TargetCoordinates = []v1alpha1.BlueGreenTargetCoordinateStatus{{
+		Name: "g-1", Endpoint: "g-1.example",
+		Port: 5432, DBI: "db-OLD", Address: "10.0.0.42",
 		ActiveCoordinate: "10.0.0.42", CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
 	}}
 	rds := RDSObservation{BlueGreen: BlueGreenObservation{
-		PairsByBlue: map[string]string{"db-1": "g-1"},
-		GreenInstances: map[string]RDSInstance{
+		TargetWriter: "g-1",
+		TargetMembers: map[string]RDSInstance{
 			"g-1": {Endpoint: "g-1.example", Port: 5432, DBI: "db-NEW"},
 		},
 	}}
 
-	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, rds)
+	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, rds, MonitorScopeFull)
 	if check := got.Hosts["g-1"]; !check.AddressVerified || check.Address != "10.0.0.99" {
 		t.Fatalf("a changed physical identity must be verified from DNS again: %+v", check)
 	}
 	if len(monitor.dialed) != 2 || len(monitor.dialed[0]) != 1 || len(monitor.dialed[1]) != 1 {
 		t.Fatalf("a changed DBI must perform exactly one DNS and one direct-IP dial: %v", monitor.dialed)
+	}
+}
+
+func TestPlanGreenProbesIgnoresRelationChangesForSameTargetIdentity(t *testing.T) {
+	cr := rdsTestResource()
+	cr.Status.BlueGreen.TargetCoordinates = []v1alpha1.BlueGreenTargetCoordinateStatus{{
+		Name: "g-writer", Endpoint: "g-writer.example", Port: 5432, DBI: "db-GREEN",
+		Address: "10.0.0.42", ActiveCoordinate: "10.0.0.42",
+		CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
+	}}
+	rds := RDSObservation{BlueGreen: BlueGreenObservation{
+		TargetWriter: "g-writer",
+		TargetMembers: map[string]RDSInstance{
+			"g-writer": {Endpoint: "g-writer.example", Port: 5432, DBI: "db-GREEN"},
+		},
+		Relations: []BlueGreenRelation{{TargetMember: "arn:aws:rds:region:acct:db:g-writer", Status: "MISSING_SOURCE"}},
+	}}
+
+	plan := planGreenProbes(cr, rds, MonitorScopeFull)
+	if plan.endpoints["g-writer"] != "10.0.0.42" || plan.modes["g-writer"] != greenProbeDirectIP {
+		t.Fatalf("relation-only change must preserve the verified coordinate: %+v", plan)
+	}
+}
+
+func TestPlanGreenProbesScopesFastPassToTargetWriter(t *testing.T) {
+	cr := rdsTestResource()
+	cr.Status.BlueGreen.Phase = v1alpha1.BlueGreenConfirmed
+	rds := RDSObservation{BlueGreen: BlueGreenObservation{
+		TargetWriter: "g-writer",
+		TargetMembers: map[string]RDSInstance{
+			"g-writer": {Endpoint: "g-writer.example", Port: 5432, DBI: "db-W"},
+			"g-reader": {Endpoint: "g-reader.example", Port: 5432, DBI: "db-R"},
+		},
+	}}
+
+	fast := planGreenProbes(cr, rds, MonitorScopeTargetsOnly)
+	if len(fast.endpoints) != 1 || fast.endpoints["g-writer"] != "g-writer.example" {
+		t.Fatalf("fast pass must probe only the target writer: %+v", fast.endpoints)
+	}
+	normal := planGreenProbes(cr, rds, MonitorScopeFull)
+	if len(normal.endpoints) != 2 || normal.endpoints["g-reader"] != "g-reader.example" {
+		t.Fatalf("normal pass must retain target reader health cadence: %+v", normal.endpoints)
 	}
 }
 

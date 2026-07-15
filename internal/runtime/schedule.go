@@ -520,6 +520,7 @@ func (s *Scheduler) enqueueDue(crs []v1alpha1.PgBouncerAurora, now time.Time) {
 			}
 			if monitorReady {
 				trigger.MonitorDue = true
+				trigger.MonitorScope = observe.MonitorScopeFull
 				s.lastMonitor[key] = now
 			}
 			s.observationTriggers[key] = trigger

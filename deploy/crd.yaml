@@ -5345,6 +5345,43 @@ spec:
                   switchedAt:
                     format: date-time
                     type: string
+                  targetCoordinates:
+                    items:
+                      properties:
+                        activeCoordinate:
+                          type: string
+                        address:
+                          type: string
+                        addressVerified:
+                          type: boolean
+                        coordinatePhase:
+                          enum:
+                          - DNSUnverified
+                          - IPVerified
+                          - DNSFallback
+                          type: string
+                        coordinateSource:
+                          type: string
+                        dbi:
+                          type: string
+                        endpoint:
+                          type: string
+                        name:
+                          type: string
+                        observedAt:
+                          format: date-time
+                          type: string
+                        port:
+                          format: int32
+                          type: integer
+                        reachable:
+                          type: boolean
+                        role:
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    type: array
                   unmappedGreen:
                     items:
                       properties:

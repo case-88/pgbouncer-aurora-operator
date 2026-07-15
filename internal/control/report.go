@@ -137,6 +137,7 @@ func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict, health HealthVerdi
 		Green:                             reportGreen(s),
 		UnmappedGreen:                     reportUnmappedGreen(s),
 		Mappings:                          reportGreenMappings(s, health),
+		TargetCoordinates:                 reportTargetCoordinates(s, health),
 		WritableGreenWriter:               reportWritableGreenWriter(s, bg),
 		ImmediateAttempt:                  bg.ImmediateAttempt,
 		MetadataFunc:                      reportMetadataFunc(s),
@@ -295,6 +296,179 @@ func reportGreenMappings(s observe.Snapshot, health HealthVerdict) []v1alpha1.Bl
 		out = append(out, mapping)
 	}
 	return out
+}
+
+// reportTargetCoordinates projects the durable active coordinate for every
+// target member. AWS source relations are intentionally absent from both the
+// identity and the state transition.
+func reportTargetCoordinates(s observe.Snapshot, health HealthVerdict) []v1alpha1.BlueGreenTargetCoordinateStatus {
+	view := s.RDS.BlueGreen
+	members := view.TargetMembers
+	targetWriter := view.TargetWriter
+	if len(members) == 0 {
+		members = make(map[string]observe.RDSInstance, len(view.GreenInstances)+len(view.UnmappedGreenInstances))
+		for name, instance := range view.GreenInstances {
+			members[name] = instance
+		}
+		for name, instance := range view.UnmappedGreenInstances {
+			members[name] = instance
+		}
+		if targetWriter == "" {
+			targetWriter = view.GreenWriter
+		}
+	}
+	prior := targetCoordinateByName(nil)
+	if s.Resource != nil {
+		prior = targetCoordinateByName(s.Resource.Status.BlueGreen.TargetCoordinates)
+		if len(prior) == 0 {
+			prior = targetCoordinatesFromLegacyMappings(s.Resource.Status.BlueGreen.Mappings)
+		}
+	}
+	if len(members) == 0 {
+		fresh := liveRDS(s)
+		if fresh && view.Checked && (!view.Exists || view.Status == blueGreenCompleted) {
+			return nil
+		}
+		return copyTargetCoordinates(prior)
+	}
+
+	names := make([]string, 0, len(members))
+	for name := range members {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]v1alpha1.BlueGreenTargetCoordinateStatus, 0, len(names))
+	for _, name := range names {
+		instance := members[name]
+		role := "reader"
+		if name == targetWriter {
+			role = "writer"
+		}
+		coordinate := v1alpha1.BlueGreenTargetCoordinateStatus{
+			Name: name, Endpoint: instance.Endpoint, Port: instance.Port, DBI: instance.DBI, Role: role,
+		}
+		previous, hasPrevious := prior[name]
+		sameIdentity := hasPrevious && sameTargetCoordinateIdentity(previous, coordinate)
+		if sameIdentity {
+			copyTargetCoordinateObservation(&coordinate, previous)
+		} else {
+			coordinate.ActiveCoordinate = coordinate.Endpoint
+			coordinate.CoordinatePhase = v1alpha1.BlueGreenCoordinateDNSUnverified
+			coordinate.CoordinateSource = coordinateSource(coordinate.CoordinatePhase)
+		}
+		if check, ok := s.Monitor.Hosts[name]; ok {
+			advanceTargetCoordinate(s, health, name, &coordinate, check)
+			if (!sameIdentity || !sameTargetCoordinateObservation(previous, coordinate)) && !s.Now.IsZero() {
+				observed := metav1.NewTime(s.Now)
+				coordinate.ObservedAt = &observed
+			} else if sameIdentity {
+				coordinate.ObservedAt = previous.ObservedAt
+			}
+		}
+		out = append(out, coordinate)
+	}
+	return out
+}
+
+func targetCoordinateByName(coordinates []v1alpha1.BlueGreenTargetCoordinateStatus) map[string]v1alpha1.BlueGreenTargetCoordinateStatus {
+	if len(coordinates) == 0 {
+		return nil
+	}
+	out := make(map[string]v1alpha1.BlueGreenTargetCoordinateStatus, len(coordinates))
+	for _, coordinate := range coordinates {
+		out[coordinate.Name] = coordinate
+	}
+	return out
+}
+
+func targetCoordinatesFromLegacyMappings(mappings []v1alpha1.BlueGreenMappingStatus) map[string]v1alpha1.BlueGreenTargetCoordinateStatus {
+	if len(mappings) == 0 {
+		return nil
+	}
+	out := make(map[string]v1alpha1.BlueGreenTargetCoordinateStatus, len(mappings))
+	for _, mapping := range mappings {
+		out[mapping.GreenInstance] = v1alpha1.BlueGreenTargetCoordinateStatus{
+			Name: mapping.GreenInstance, Endpoint: mapping.GreenEndpoint, Address: mapping.GreenAddress,
+			Port: mapping.GreenPort, DBI: mapping.GreenDBI, Role: mapping.GreenRole,
+			ActiveCoordinate: mapping.ActiveCoordinate, CoordinatePhase: mapping.CoordinatePhase,
+			CoordinateSource: mapping.CoordinateSource, Reachable: mapping.Reachable,
+			AddressVerified: mapping.AddressVerified, ObservedAt: mapping.ObservedAt,
+		}
+	}
+	return out
+}
+
+func copyTargetCoordinates(coordinates map[string]v1alpha1.BlueGreenTargetCoordinateStatus) []v1alpha1.BlueGreenTargetCoordinateStatus {
+	out := make([]v1alpha1.BlueGreenTargetCoordinateStatus, 0, len(coordinates))
+	for _, coordinate := range coordinates {
+		if coordinate.ObservedAt != nil {
+			observed := *coordinate.ObservedAt
+			coordinate.ObservedAt = &observed
+		}
+		out = append(out, coordinate)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+func sameTargetCoordinateIdentity(a, b v1alpha1.BlueGreenTargetCoordinateStatus) bool {
+	return a.Name == b.Name && a.Endpoint == b.Endpoint && a.Port == b.Port && a.DBI == b.DBI
+}
+
+func copyTargetCoordinateObservation(dst *v1alpha1.BlueGreenTargetCoordinateStatus, src v1alpha1.BlueGreenTargetCoordinateStatus) {
+	dst.Address = src.Address
+	dst.ActiveCoordinate = src.ActiveCoordinate
+	dst.CoordinatePhase = src.CoordinatePhase
+	dst.CoordinateSource = src.CoordinateSource
+	dst.Reachable = src.Reachable
+	dst.AddressVerified = src.AddressVerified
+	dst.ObservedAt = src.ObservedAt
+}
+
+func advanceTargetCoordinate(s observe.Snapshot, health HealthVerdict, name string, coordinate *v1alpha1.BlueGreenTargetCoordinateStatus, check observe.HostCheck) {
+	phase := coordinate.CoordinatePhase
+	if phase == "" {
+		switch coordinate.CoordinateSource {
+		case "direct-ip":
+			phase = v1alpha1.BlueGreenCoordinateIPVerified
+		case "dns-fallback":
+			phase = v1alpha1.BlueGreenCoordinateDNSFallback
+		default:
+			phase = v1alpha1.BlueGreenCoordinateDNSUnverified
+		}
+	}
+	if check.Address != "" {
+		coordinate.Address = check.Address
+	}
+	coordinate.Reachable = check.Reachable
+	switch phase {
+	case v1alpha1.BlueGreenCoordinateIPVerified:
+		if health.Unhealthy(s, name) {
+			phase = v1alpha1.BlueGreenCoordinateDNSFallback
+			coordinate.ActiveCoordinate = coordinate.Endpoint
+		} else if coordinate.ActiveCoordinate == "" {
+			coordinate.ActiveCoordinate = coordinate.Address
+		}
+	case v1alpha1.BlueGreenCoordinateDNSFallback:
+		coordinate.ActiveCoordinate = coordinate.Endpoint
+	case v1alpha1.BlueGreenCoordinateDNSUnverified:
+		coordinate.ActiveCoordinate = coordinate.Endpoint
+		if check.Reachable && check.AddressVerified && check.Address != "" {
+			phase = v1alpha1.BlueGreenCoordinateIPVerified
+			coordinate.ActiveCoordinate = check.Address
+		} else if check.Reachable && check.Address != "" {
+			phase = v1alpha1.BlueGreenCoordinateDNSFallback
+		}
+	}
+	coordinate.CoordinatePhase = phase
+	coordinate.CoordinateSource = coordinateSource(phase)
+	coordinate.AddressVerified = phase == v1alpha1.BlueGreenCoordinateIPVerified && check.Reachable
+}
+
+func sameTargetCoordinateObservation(a, b v1alpha1.BlueGreenTargetCoordinateStatus) bool {
+	return a.Address == b.Address && a.ActiveCoordinate == b.ActiveCoordinate &&
+		a.CoordinatePhase == b.CoordinatePhase && a.CoordinateSource == b.CoordinateSource &&
+		a.Reachable == b.Reachable && a.AddressVerified == b.AddressVerified
 }
 
 func mappingKey(blue, green string) string { return blue + "\x00" + green }

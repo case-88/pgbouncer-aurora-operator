@@ -458,7 +458,7 @@ func TestSchedulerSeparatesDiscoveryAndMonitorCadence(t *testing.T) {
 
 	s.enqueueDue([]v1alpha1.PgBouncerAurora{cr}, now)
 	drainOne()
-	if trigger := s.TakeObservationTrigger(key); !trigger.DiscoveryDue || !trigger.MonitorDue {
+	if trigger := s.TakeObservationTrigger(key); !trigger.DiscoveryDue || !trigger.MonitorDue || trigger.MonitorScope != observe.MonitorScopeFull {
 		t.Fatalf("first due trigger = %#v, want both lanes", trigger)
 	}
 
@@ -470,7 +470,7 @@ func TestSchedulerSeparatesDiscoveryAndMonitorCadence(t *testing.T) {
 
 	s.enqueueDue([]v1alpha1.PgBouncerAurora{cr}, now.Add(10*time.Second))
 	drainOne()
-	if trigger := s.TakeObservationTrigger(key); !trigger.DiscoveryDue || !trigger.MonitorDue {
+	if trigger := s.TakeObservationTrigger(key); !trigger.DiscoveryDue || !trigger.MonitorDue || trigger.MonitorScope != observe.MonitorScopeFull {
 		t.Fatalf("overlapping due trigger = %#v, want both lanes", trigger)
 	}
 }
@@ -495,7 +495,7 @@ func TestSchedulerPromptsFirstMonitorForUnobservedCachedMember(t *testing.T) {
 	default:
 		t.Fatal("a cache member without health must request its first monitor")
 	}
-	if trigger := s.TakeObservationTrigger(key); trigger.DiscoveryDue || !trigger.MonitorDue {
+	if trigger := s.TakeObservationTrigger(key); trigger.DiscoveryDue || !trigger.MonitorDue || trigger.MonitorScope != observe.MonitorScopeFull {
 		t.Fatalf("first health trigger = %#v, want monitor only", trigger)
 	}
 }
