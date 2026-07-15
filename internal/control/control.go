@@ -25,11 +25,11 @@ type RoleTarget struct {
 // ObservationRequest asks runtime for one scenario-neutral observation pass.
 // Targets are transient coordinates and never become desired routing facts.
 type ObservationRequest struct {
-	DiscoveryNext  bool
-	MonitorNext    bool
-	RDSUrgentNext  bool
-	MonitorScope   observe.MonitorScope
-	MonitorTargets map[string]string
+	DiscoveryNext    bool
+	MonitorNext      bool
+	RDSImmediateNext bool
+	MonitorScope     observe.MonitorScope
+	MonitorTargets   map[string]string
 }
 
 // TopologyTransition is the one cross-scenario control verdict. StartedAt is
@@ -208,6 +208,8 @@ func copyMonitorTargets(in map[string]string) map[string]string {
 	return out
 }
 
+// writerObservationRequest converts an active failover tick into a full
+// monitor request while preserving any transient candidate coordinates.
 func writerObservationRequest(writer WriterVerdict) ObservationRequest {
 	if writer.Tick <= 0 {
 		return ObservationRequest{}
@@ -219,11 +221,13 @@ func writerObservationRequest(writer WriterVerdict) ObservationRequest {
 	}
 }
 
+// mergeObservationRequests applies the observation precedence once: full
+// monitor dominates target-only, and all explicit targets are unioned.
 func mergeObservationRequests(requests ...ObservationRequest) ObservationRequest {
 	merged := ObservationRequest{}
 	for _, request := range requests {
 		merged.DiscoveryNext = merged.DiscoveryNext || request.DiscoveryNext
-		merged.RDSUrgentNext = merged.RDSUrgentNext || request.RDSUrgentNext
+		merged.RDSImmediateNext = merged.RDSImmediateNext || request.RDSImmediateNext
 		if request.MonitorNext {
 			if !merged.MonitorNext {
 				merged.MonitorScope = request.MonitorScope

@@ -90,7 +90,7 @@ type AgentUpgradeGate struct {
 const topologyTransitionUpgradeBlockReason = "topology transition is active; the next agent image stage is deferred"
 
 // DecideAgentContract classifies only live non-deleting Pods. A Ready Pod is
-// service-eligible under the fixed role Service selector, so a missing ack or
+// service-permitted under the fixed role Service selector, so a missing ack or
 // mismatched contract there freezes wire mutation. A non-ready new Pod is only
 // a scoped PendingAck gate for its own role.
 func DecideAgentContract(s observe.Snapshot) AgentContractVerdict {

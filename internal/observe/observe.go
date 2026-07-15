@@ -37,7 +37,7 @@ type HostMonitor interface {
 // SQL discovery and direct monitor facts; periodic RDS reads belong to
 // runtime's central worker.
 type BlueGreenRDSObserver interface {
-	ObserveBlueGreenUrgent(ctx context.Context, cr *v1alpha1.PgBouncerAurora) RDSObservation
+	ObserveBlueGreenImmediate(ctx context.Context, cr *v1alpha1.PgBouncerAurora) RDSObservation
 }
 
 // RDSPeriodicObserver is the central worker's dependency. Splitting the two
@@ -61,7 +61,7 @@ type RDSPeriodicDueChecker interface {
 	PeriodicDue(cr *v1alpha1.PgBouncerAurora) bool
 }
 
-// ReaderAdmissionRDSObserver is an optional urgent-read capability. The window
+// ReaderAdmissionRDSObserver is an optional immediate-read capability. The window
 // observer remains sufficient for tests and for any future source that cannot
 // make an inline admission read.
 type ReaderAdmissionRDSObserver interface {
@@ -124,11 +124,11 @@ const (
 // coordinates forwarded by a pure control request for corroboration; no
 // topology phase or scenario name crosses the runtime/observe boundary.
 type ObservationTrigger struct {
-	DiscoveryDue   bool
-	MonitorDue     bool
-	RDSUrgentDue   bool
-	MonitorScope   MonitorScope
-	MonitorTargets map[string]string
+	DiscoveryDue    bool
+	MonitorDue      bool
+	RDSImmediateDue bool
+	MonitorScope    MonitorScope
+	MonitorTargets  map[string]string
 }
 
 // DiscoverySource identifies how the SQL topology facts in a Snapshot were
@@ -212,13 +212,13 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	}
 	// The durable RDS cache is available before any network lane starts. This
 	// lets an already-known green target begin its direct probe in parallel
-	// with SQL discovery and a bounded urgent RDS call.
+	// with SQL discovery and a bounded immediate RDS call.
 	s.RDS = o.mergeRDSCache(cr, RDSObservation{Outcome: RDSOutcomeSkipped}, s.Now)
 	// SQL discovery and direct monitoring are independent read lanes. Monitor
 	// consumes the durable member cache from status, never this pass's discovery
 	// result, so a slow cluster endpoint cannot delay direct checks of every
 	// known instance. Ordinary RDS data is also read from that durable cache;
-	// only an already-open window can add one inline urgent observation.
+	// only an already-open window can add one inline immediate observation.
 	discoveryDone := make(chan DiscoveryObservation, 1)
 	if o.SQL != nil && trigger.DiscoveryDue {
 		go func() { discoveryDone <- o.SQL.Discover(ctx, cr) }()
@@ -248,15 +248,15 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	}
 	// The synchronous Blue/Green RDS lane runs only from control's durable,
 	// one-shot request. Merely having an open window never spends AWS calls.
-	if o.RDS != nil && trigger.RDSUrgentDue {
-		s.RDS = o.mergeWindowRDS(cr, o.RDS.ObserveBlueGreenUrgent(ctx, cr), s.Now)
+	if o.RDS != nil && trigger.RDSImmediateDue {
+		s.RDS = o.mergeWindowRDS(cr, o.RDS.ObserveBlueGreenImmediate(ctx, cr), s.Now)
 	}
 	if o.Hosts != nil && trigger.MonitorDue {
 		s.Monitor = <-monitorDone
 		if greenStarted {
 			mergeMonitorObservation(&s.Monitor, <-greenDone)
 		} else {
-			// A first urgent observation may supply green coordinates that did
+			// A first immediate observation may supply green coordinates that did
 			// not exist when the parallel lanes started.
 			mergeMonitorObservation(&s.Monitor, o.probeGreen(ctx, cr, s.RDS))
 		}
@@ -336,11 +336,11 @@ func copyStringMap(in map[string]string) map[string]string {
 	return out
 }
 
-// observeReaderAdmissionRDS asks for one urgent control-plane view only after
+// observeReaderAdmissionRDS asks for one immediate control-plane view only after
 // discovery and monitor observed a healthy, not-yet-published reader. Observe
 // owns this bounded read; control receives only the resulting fact.
 func (o Observer) observeReaderAdmissionRDS(ctx context.Context, cr *v1alpha1.PgBouncerAurora, s *Snapshot) {
-	if o.Client == nil || !readerAdmissionNeedsUrgent(*s) {
+	if o.Client == nil || !readerAdmissionNeedsImmediate(*s) {
 		return
 	}
 	admission, ok := o.RDS.(ReaderAdmissionRDSObserver)
@@ -353,10 +353,10 @@ func (o Observer) observeReaderAdmissionRDS(ctx context.Context, cr *v1alpha1.Pg
 // blueGreenWindowOpen is a scheduling fact from the durable Blue/Green
 // coordinate, not a re-decision of the scenario. Failover never opens this
 // AWS lane; it proceeds from SQL discovery and direct monitor evidence.
-// readerAdmissionNeedsUrgent is an observation scheduling fact, deliberately
+// readerAdmissionNeedsImmediate is an observation scheduling fact, deliberately
 // narrower than control's membership predicate. It identifies a new healthy
 // discovery member only; control still decides whether it may join.
-func readerAdmissionNeedsUrgent(s Snapshot) bool {
+func readerAdmissionNeedsImmediate(s Snapshot) bool {
 	if s.Published.Err != "" || !s.Discovery.DiscoveryLive() || !s.Monitor.Ran {
 		return false
 	}
@@ -495,7 +495,7 @@ func (o Observer) cachedBlueGreen(cr *v1alpha1.PgBouncerAurora, now time.Time) (
 		Checked:              true,
 		DeploymentIdentifier: cache.BlueGreen.DeploymentIdentifier,
 		FromCache:            true,
-		FromUrgentCache:      cache.BlueGreen.Urgent,
+		FromImmediateCache:   cache.BlueGreen.Immediate,
 		Exists:               cache.BlueGreen.Exists,
 		Status:               cache.BlueGreen.Status,
 		Partial:              cache.BlueGreen.Partial,
@@ -552,7 +552,7 @@ func CacheFromObservation(prior v1alpha1.RDSCacheStatus, obs RDSObservation, now
 	if obs.BlueGreen.Checked && !obs.BlueGreen.FromCache {
 		next.BlueGreen = v1alpha1.RDSCacheBlueGreenStatus{
 			DeploymentIdentifier: obs.BlueGreen.DeploymentIdentifier,
-			Urgent:               obs.Urgent,
+			Immediate:            obs.Immediate,
 			Exists:               obs.BlueGreen.Exists,
 			Status:               obs.BlueGreen.Status,
 			Partial:              obs.BlueGreen.Partial,
@@ -565,7 +565,7 @@ func CacheFromObservation(prior v1alpha1.RDSCacheStatus, obs RDSObservation, now
 }
 
 // RDSCallEvents reports one LIVE RDS call as exactly one log line (plan
-// 7-12): an urgent call always logs its start and duration; a steady refresh
+// 7-12): an immediate call always logs its start and duration; a steady refresh
 // logs only what it newly established (a refresh that merely confirms the
 // cache is a debug line); a failed call logs its error. Denials, cache
 // syntheses, and reader-admission calls produce nothing here — the admission
@@ -588,8 +588,8 @@ func RDSCallEvents(prior v1alpha1.RDSCacheStatus, obs RDSObservation, next v1alp
 	}
 	if obs.Err != "" {
 		summary := "rds observation failed"
-		if obs.Urgent {
-			summary = "rds urgent observation failed"
+		if obs.Immediate {
+			summary = "rds immediate observation failed"
 		}
 		return []logging.Event{{
 			Summary: summary,
@@ -598,10 +598,10 @@ func RDSCallEvents(prior v1alpha1.RDSCacheStatus, obs RDSObservation, next v1alp
 			Err:     errors.New(obs.Err),
 		}}
 	}
-	if obs.Urgent {
+	if obs.Immediate {
 		return []logging.Event{{
-			Summary: "rds urgent observation completed",
-			Detail:  "An open window paid for one urgent control-plane read.",
+			Summary: "rds immediate observation completed",
+			Detail:  "An open window paid for one immediate control-plane read.",
 			Attrs:   attrs,
 		}}
 	}
@@ -908,6 +908,8 @@ func planGreenProbes(cr *v1alpha1.PgBouncerAurora, rds RDSObservation) greenProb
 	return plan
 }
 
+// sameGreenProbeIdentity requires the blue pair plus green endpoint, port, and
+// DBI to remain unchanged before reusing a durable active coordinate.
 func sameGreenProbeIdentity(mapping v1alpha1.BlueGreenMappingStatus, blue string, instance RDSInstance) bool {
 	if blue != "" && mapping.BlueInstance != blue {
 		return false
@@ -963,6 +965,8 @@ func (o Observer) probeGreen(ctx context.Context, cr *v1alpha1.PgBouncerAurora, 
 	return out
 }
 
+// mergeMonitorObservation overlays the independent Green lane onto the base
+// monitor result without changing either lane's scheduling decision.
 func mergeMonitorObservation(base *MonitorObservation, extra MonitorObservation) {
 	if !extra.Ran {
 		return
@@ -1123,13 +1127,13 @@ type RDSObservation struct {
 	Outcome    string
 	ObservedAt time.Time
 	Duration   time.Duration
-	// ReaderAdmission marks the one bounded urgent RDS attempt made after a
+	// ReaderAdmission marks the one bounded immediate RDS attempt made after a
 	// healthy new reader was observed without Fresh metadata. It is a pass fact
 	// used for its one admission log, never a retry/state-machine input.
 	ReaderAdmission bool
-	// Urgent marks a call paced by the urgent floor (an open blue/green or
+	// Immediate marks a call paced by the immediate floor (an open blue/green or
 	// failover window said fresh answers are needed now). A log fact only.
-	Urgent bool
+	Immediate bool
 	// Err carries the failure text on Timeout/Failed — a fact, not an error.
 	Err string
 	// FromCache marks a Success synthesized from the durable status.rds
@@ -1169,13 +1173,13 @@ type BlueGreenObservation struct {
 	// view, but buildReport must not re-stamp bluegreenRefreshedAt from
 	// it (only a live lookup advances the freshness clock).
 	FromCache bool
-	// FromUrgentCache marks a Fresh durable view written by this deployment's
-	// one-shot urgent observation. Control may use only a same-identifier view
+	// FromImmediateCache marks a Fresh durable view written by this deployment's
+	// one-shot immediate observation. Control may use only a same-identifier view
 	// to continue an already-open switch.
-	FromUrgentCache bool
-	Err             string
-	Exists          bool
-	Status          string
+	FromImmediateCache bool
+	Err                string
+	Exists             bool
+	Status             string
 	// Partial means the deployment was found but one or more target cluster
 	// or target instance facts were missing from the same response set. The
 	// pair metadata remains intact for status, but control must not switch on

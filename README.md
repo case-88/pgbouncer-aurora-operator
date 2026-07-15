@@ -50,10 +50,10 @@ SQL discovery와 direct monitor는 독립 lane입니다.
 fan-out은 `--monitor-workers-per-cr`으로 제한하며 기본값은 `10`입니다.
 따라서 최대 direct probe 동시성은 대략 두 값의 곱입니다.
 
-RDS API는 모든 CR에 대해 operator가 관리합니다. 중앙 scheduler가
-`status.rds` cache를 채우고, urgent reader admission/window 확인도 같은
-operator-wide ticket와 timeout 아래 수행합니다. API timeout, rate-limit,
-실패는 관측 결과이지 topology를 자동 freeze하라는 명령이 아닙니다.
+RDS API는 모든 CR에 대해 operator가 관리합니다. 중앙 RDS worker가
+`status.rds` cache를 채우고, immediate reader admission/Blue/Green 확인도
+같은 operator-wide ticket와 timeout 아래 수행합니다. API timeout,
+rate-limit, 실패는 관측 결과이지 topology를 자동 freeze하라는 명령이 아닙니다.
 
 ## 설치
 

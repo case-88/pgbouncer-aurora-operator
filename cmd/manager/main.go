@@ -44,7 +44,7 @@ func main() {
 	var metricsAddr, probeAddr string
 	var enableLeaderElection bool
 	var rdsRatePerSecond, workers, monitorWorkersPerCR int
-	var rdsRefreshInterval, rdsBlueGreenInterval, rdsUrgentInterval, rdsAPITimeout time.Duration
+	var rdsRefreshInterval, rdsBlueGreenInterval, rdsImmediateInterval, rdsAPITimeout time.Duration
 	var baseInterval, discoveryInterval, discoveryTimeout, monitorInterval, monitorTimeout time.Duration
 	var statusRefreshInterval time.Duration
 	var watchNamespace, watchNames, rdsAPIRegion, logFormat string
@@ -96,8 +96,8 @@ func main() {
 		"steady per-cluster RDS observation cadence (also the status.rds cache freshness window)")
 	flag.DurationVar(&rdsBlueGreenInterval, "rds-api-bluegreen-interval", observe.DefaultRDSBlueGreenInterval,
 		"separate blue/green describe cadence (and its cache freshness window)")
-	flag.DurationVar(&rdsUrgentInterval, "rds-api-urgent-interval", observe.DefaultRDSUrgentInterval,
-		"per-cluster floor between RDS observations while a blue/green or failover window is open")
+	flag.DurationVar(&rdsImmediateInterval, "rds-api-immediate-interval", observe.DefaultRDSImmediateInterval,
+		"per-cluster floor for bounded reader-admission or blue/green RDS observations")
 	flag.StringVar(&logFormat, "log-format", string(logging.FormatPlain),
 		"log output format: plain or json")
 	flag.BoolVar(&logDevelopment, "log-development", false,
@@ -175,7 +175,7 @@ func main() {
 	}
 
 	// One ticket authority and one RDSDiscovery serve the whole operator. The
-	// per-second ceiling and per-cluster cadence cover central and urgent calls.
+	// per-second ceiling and per-cluster cadence cover central and immediate calls.
 	rdsDiscovery := &observe.RDSDiscovery{
 		Tickets: &observe.RDSTickets{
 			Now:    time.Now,
@@ -186,7 +186,7 @@ func main() {
 		Timeout:           rdsAPITimeout,
 		RefreshInterval:   rdsRefreshInterval,
 		BlueGreenInterval: rdsBlueGreenInterval,
-		UrgentInterval:    rdsUrgentInterval,
+		ImmediateInterval: rdsImmediateInterval,
 	}
 	managedNames := splitNames(watchNames)
 	managerSelf := observe.KubeManagerSelf{

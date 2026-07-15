@@ -45,7 +45,7 @@ func (w *fakeWorld) Check(context.Context, *v1alpha1.PgBouncerAurora, map[string
 func (w *fakeWorld) ObservePeriodic(context.Context, *v1alpha1.PgBouncerAurora) observe.RDSObservation {
 	return w.rds
 }
-func (w *fakeWorld) ObserveBlueGreenUrgent(context.Context, *v1alpha1.PgBouncerAurora) observe.RDSObservation {
+func (w *fakeWorld) ObserveBlueGreenImmediate(context.Context, *v1alpha1.PgBouncerAurora) observe.RDSObservation {
 	return w.rds
 }
 
@@ -797,7 +797,7 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 	}
 
 	// metadataFunc first opens the durable window. The following fast pass pays
-	// for the urgent RDS read and jumps with a hold (green not yet open for
+	// for the immediate RDS read and jumps with a hold (green not yet open for
 	// writes): waiting clients keep their TCP.
 	world.rds.BlueGreen = greenView()
 	h.refreshPeriodicRDS("prepared-rds")

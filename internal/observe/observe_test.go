@@ -961,9 +961,9 @@ func TestRDSObserveUsesOperatorRegion(t *testing.T) {
 
 // The two per-cluster floors: the steady refresh interval gates normal
 // passes, and an open blue/green window (a durable coordinate fact on
-// status) switches the ask to the shorter urgent floor on the same ticket
+// status) switches the ask to the shorter immediate floor on the same ticket
 // authority.
-func TestRDSObserveUrgentFloorWhileWindowOpen(t *testing.T) {
+func TestRDSObserveImmediateFloorWhileWindowOpen(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	api := &fakeRDSAPI{
 		clusters: map[string]rdstypes.DBCluster{"pg-poc": {
@@ -985,12 +985,12 @@ func TestRDSObserveUrgentFloorWhileWindowOpen(t *testing.T) {
 	}
 
 	cr.Status.BlueGreen.Source = "db-1.example"
-	if got := discovery.ObserveBlueGreenUrgent(context.Background(), cr); got.Outcome != RDSOutcomeSuccess {
-		t.Fatalf("an open window must apply the urgent floor: %+v", got)
+	if got := discovery.ObserveBlueGreenImmediate(context.Background(), cr); got.Outcome != RDSOutcomeSuccess {
+		t.Fatalf("an open window must apply the immediate floor: %+v", got)
 	}
 }
 
-func TestRDSObserveReaderAdmissionUsesUrgentFloor(t *testing.T) {
+func TestRDSObserveReaderAdmissionUsesImmediateFloor(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	api := &fakeRDSAPI{clusters: map[string]rdstypes.DBCluster{"pg-poc": {
 		DBClusterMembers: []rdstypes.DBClusterMember{{
@@ -999,7 +999,7 @@ func TestRDSObserveReaderAdmissionUsesUrgentFloor(t *testing.T) {
 		}},
 	}}}
 	discovery := rdsTestDiscovery(api, func() time.Time { return now })
-	discovery.UrgentInterval = 5 * time.Second
+	discovery.ImmediateInterval = 5 * time.Second
 	cr := rdsTestResource()
 
 	if got := discovery.ObservePeriodic(context.Background(), cr); got.Outcome != RDSOutcomeSuccess {
@@ -1008,7 +1008,7 @@ func TestRDSObserveReaderAdmissionUsesUrgentFloor(t *testing.T) {
 	now = now.Add(5 * time.Second)
 	got := discovery.ObserveReaderAdmission(context.Background(), cr)
 	if got.Outcome != RDSOutcomeSuccess || !got.ReaderAdmission {
-		t.Fatalf("reader admission must use the urgent floor: %+v", got)
+		t.Fatalf("reader admission must use the immediate floor: %+v", got)
 	}
 	if got.BlueGreen.Checked {
 		t.Fatalf("reader admission must not run a Blue/Green describe: %+v", got.BlueGreen)
@@ -1053,7 +1053,7 @@ func TestObserveGreenProbeTwoStepVerifiesIP(t *testing.T) {
 		Hosts: monitor,
 		RDS:   rdsGreenView(rds),
 		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{
-			MonitorDue: true, RDSUrgentDue: true,
+			MonitorDue: true, RDSImmediateDue: true,
 		}},
 		Now: func() time.Time { return time.Unix(1752300000, 0) },
 	}
@@ -1158,7 +1158,7 @@ func TestObserveGreenProbeReverifiesChangedDBI(t *testing.T) {
 // rdsGreenView wraps a static green view as a window RDS observer.
 type staticRDS struct{ observation RDSObservation }
 
-func (s staticRDS) ObserveBlueGreenUrgent(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
+func (s staticRDS) ObserveBlueGreenImmediate(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
 	return s.observation
 }
 
@@ -1167,7 +1167,7 @@ type countingWindowRDS struct {
 	calls       int
 }
 
-func (r *countingWindowRDS) ObserveBlueGreenUrgent(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
+func (r *countingWindowRDS) ObserveBlueGreenImmediate(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
 	r.calls++
 	return r.observation
 }
@@ -1177,10 +1177,10 @@ type blockingWindowRDS struct {
 	release <-chan struct{}
 }
 
-func (r blockingWindowRDS) ObserveBlueGreenUrgent(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
+func (r blockingWindowRDS) ObserveBlueGreenImmediate(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
 	close(r.started)
 	<-r.release
-	return RDSObservation{Outcome: RDSOutcomeTimeout, Urgent: true}
+	return RDSObservation{Outcome: RDSOutcomeTimeout, Immediate: true}
 }
 
 type signalingGreenMonitor struct {
@@ -1204,7 +1204,7 @@ func (m *signalingGreenMonitor) Check(_ context.Context, _ *v1alpha1.PgBouncerAu
 	return out
 }
 
-func TestObserveStartsGreenProbeBeforeUrgentReturns(t *testing.T) {
+func TestObserveStartsGreenProbeBeforeImmediateReturns(t *testing.T) {
 	release := make(chan struct{})
 	rds := blockingWindowRDS{started: make(chan struct{}), release: release}
 	monitor := &signalingGreenMonitor{started: make(chan struct{})}
@@ -1217,10 +1217,10 @@ func TestObserveStartsGreenProbeBeforeUrgentReturns(t *testing.T) {
 		Hosts: monitor,
 		RDS:   rds,
 		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{
-			MonitorDue:     true,
-			RDSUrgentDue:   true,
-			MonitorScope:   MonitorScopeTargetsOnly,
-			MonitorTargets: map[string]string{"db-blue": "db-blue.example"},
+			MonitorDue:      true,
+			RDSImmediateDue: true,
+			MonitorScope:    MonitorScopeTargetsOnly,
+			MonitorTargets:  map[string]string{"db-blue": "db-blue.example"},
 		}},
 		Now: func() time.Time { return time.Unix(1752300000, 0) },
 	}
@@ -1233,13 +1233,13 @@ func TestObserveStartsGreenProbeBeforeUrgentReturns(t *testing.T) {
 	select {
 	case <-rds.started:
 	case <-time.After(time.Second):
-		t.Fatal("urgent RDS call did not start")
+		t.Fatal("immediate RDS call did not start")
 	}
 	select {
 	case <-monitor.started:
-		// Green observation completed while the synchronous urgent call waited.
+		// Green observation completed while the synchronous immediate call waited.
 	case <-time.After(time.Second):
-		t.Fatal("green probe waited for urgent RDS completion")
+		t.Fatal("green probe waited for immediate RDS completion")
 	}
 	close(release)
 	snapshot := <-done
@@ -1265,7 +1265,7 @@ func TestObserveRDSWindowBoundary(t *testing.T) {
 	}
 
 	t.Run("ordinary pass reads cache without window call", func(t *testing.T) {
-		rds := &countingWindowRDS{observation: RDSObservation{Outcome: RDSOutcomeSuccess, Writer: "db-live", Urgent: true}}
+		rds := &countingWindowRDS{observation: RDSObservation{Outcome: RDSOutcomeSuccess, Writer: "db-live", Immediate: true}}
 		observer := Observer{RDS: rds, Now: func() time.Time { return now }}
 		snapshot, err := observer.Observe(context.Background(), base())
 		if err != nil {
@@ -1279,7 +1279,7 @@ func TestObserveRDSWindowBoundary(t *testing.T) {
 	t.Run("open window without one-shot trigger does not call rds", func(t *testing.T) {
 		cr := base()
 		cr.Status.BlueGreen.Source = "db-blue.example"
-		rds := &countingWindowRDS{observation: RDSObservation{Outcome: RDSOutcomeSuccess, Urgent: true}}
+		rds := &countingWindowRDS{observation: RDSObservation{Outcome: RDSOutcomeSuccess, Immediate: true}}
 		observer := Observer{
 			RDS:                 rds,
 			ObservationTriggers: &oneShotObservationTrigger{},
@@ -1289,46 +1289,46 @@ func TestObserveRDSWindowBoundary(t *testing.T) {
 			t.Fatalf("observe: %v", err)
 		}
 		if rds.calls != 0 {
-			t.Fatalf("an open window alone must not call urgent RDS: calls=%d", rds.calls)
+			t.Fatalf("an open window alone must not call immediate RDS: calls=%d", rds.calls)
 		}
 	})
 
-	t.Run("one-shot trigger uses live urgent observation", func(t *testing.T) {
+	t.Run("one-shot trigger uses live immediate observation", func(t *testing.T) {
 		cr := base()
 		cr.Status.BlueGreen.Source = "db-blue.example"
 		rds := &countingWindowRDS{observation: RDSObservation{
-			Outcome: RDSOutcomeSuccess,
-			Urgent:  true,
-			Writer:  "db-live",
+			Outcome:   RDSOutcomeSuccess,
+			Immediate: true,
+			Writer:    "db-live",
 			BlueGreen: BlueGreenObservation{
 				Checked: true, Exists: true, Status: "SWITCHOVER_IN_PROGRESS",
 			},
 		}}
 		observer := Observer{
 			RDS:                 rds,
-			ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{RDSUrgentDue: true}},
+			ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{RDSImmediateDue: true}},
 			Now:                 func() time.Time { return now },
 		}
 		snapshot, err := observer.Observe(context.Background(), cr)
 		if err != nil {
 			t.Fatalf("observe: %v", err)
 		}
-		if rds.calls != 1 || snapshot.RDS.FromCache || !snapshot.RDS.Urgent || snapshot.RDS.Writer != "db-live" {
-			t.Fatalf("the one-shot trigger must use the live urgent fact: calls=%d rds=%+v", rds.calls, snapshot.RDS)
+		if rds.calls != 1 || snapshot.RDS.FromCache || !snapshot.RDS.Immediate || snapshot.RDS.Writer != "db-live" {
+			t.Fatalf("the one-shot trigger must use the live immediate fact: calls=%d rds=%+v", rds.calls, snapshot.RDS)
 		}
 	})
 
-	t.Run("open failover window does not request urgent rds", func(t *testing.T) {
+	t.Run("open failover window does not request immediate rds", func(t *testing.T) {
 		cr := base()
 		cr.Status.Failover.OldWriter = "db-old"
-		rds := &countingWindowRDS{observation: RDSObservation{Outcome: RDSOutcomeSkipped, Urgent: true}}
+		rds := &countingWindowRDS{observation: RDSObservation{Outcome: RDSOutcomeSkipped, Immediate: true}}
 		observer := Observer{RDS: rds, Now: func() time.Time { return now }}
 		snapshot, err := observer.Observe(context.Background(), cr)
 		if err != nil {
 			t.Fatalf("observe: %v", err)
 		}
 		if rds.calls != 0 || !snapshot.RDS.FromCache || snapshot.RDS.Writer != "db-cache" {
-			t.Fatalf("failover must use SQL/monitor plus the ordinary RDS cache without an urgent call: calls=%d rds=%+v", rds.calls, snapshot.RDS)
+			t.Fatalf("failover must use SQL/monitor plus the ordinary RDS cache without an immediate call: calls=%d rds=%+v", rds.calls, snapshot.RDS)
 		}
 	})
 }
@@ -1353,7 +1353,7 @@ type readerAdmissionRDS struct {
 	admissionCalls int
 }
 
-func (r *readerAdmissionRDS) ObserveBlueGreenUrgent(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
+func (r *readerAdmissionRDS) ObserveBlueGreenImmediate(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
 	return r.window
 }
 
@@ -1430,14 +1430,14 @@ func TestObserveReaderAdmissionRefreshesMissingMetadata(t *testing.T) {
 		t.Fatalf("observe: %v", err)
 	}
 	if rds.admissionCalls != 1 || !s.RDS.ReaderAdmission || s.RDS.Outcome != RDSOutcomeSuccess {
-		t.Fatalf("healthy new reader must trigger one urgent metadata observation: calls=%d rds=%+v", rds.admissionCalls, s.RDS)
+		t.Fatalf("healthy new reader must trigger one immediate metadata observation: calls=%d rds=%+v", rds.admissionCalls, s.RDS)
 	}
 	if s.RDS.Instances["db-2"].Status != "deleting" {
-		t.Fatalf("urgent metadata must replace the stale RDS fact: %+v", s.RDS)
+		t.Fatalf("immediate metadata must replace the stale RDS fact: %+v", s.RDS)
 	}
 }
 
-func TestObserveReaderAdmissionSkipsUrgentWhenFreshOrFailed(t *testing.T) {
+func TestObserveReaderAdmissionSkipsImmediateWhenFreshOrFailed(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	t.Run("fresh cache", func(t *testing.T) {
 		rds := &readerAdmissionRDS{}
@@ -1452,7 +1452,7 @@ func TestObserveReaderAdmissionSkipsUrgentWhenFreshOrFailed(t *testing.T) {
 			t.Fatalf("observe: %v", err)
 		}
 		if rds.admissionCalls != 0 || !s.RDS.FromCache {
-			t.Fatalf("fresh cache must avoid reader-admission urgent call: calls=%d rds=%+v", rds.admissionCalls, s.RDS)
+			t.Fatalf("fresh cache must avoid reader-admission immediate call: calls=%d rds=%+v", rds.admissionCalls, s.RDS)
 		}
 	})
 
@@ -1703,7 +1703,7 @@ func TestBlueGreenMappingSurvivesRDSCacheRoundTrip(t *testing.T) {
 				"db-0-green": {Endpoint: "db-0-green.example", Port: 5432, DBI: "green-id"},
 			},
 		},
-		Urgent: true,
+		Immediate: true,
 	}
 	cache := CacheFromObservation(v1alpha1.RDSCacheStatus{}, obs, now)
 	if len(cache.BlueGreen.Mappings) != 1 {
@@ -1716,9 +1716,9 @@ func TestBlueGreenMappingSurvivesRDSCacheRoundTrip(t *testing.T) {
 	if !ok || view.PairsByBlue["db-0"] != "db-0-green" || view.GreenWriter != "db-0-green" {
 		t.Fatalf("cached B/G view lost pair or writer: ok=%v view=%+v", ok, view)
 	}
-	if view.DeploymentIdentifier != "bgd-test-1" || !view.FromUrgentCache ||
-		cache.BlueGreen.DeploymentIdentifier != "bgd-test-1" || !cache.BlueGreen.Urgent {
-		t.Fatalf("cached B/G view lost deployment identity or urgent provenance: cache=%+v view=%+v", cache.BlueGreen, view)
+	if view.DeploymentIdentifier != "bgd-test-1" || !view.FromImmediateCache ||
+		cache.BlueGreen.DeploymentIdentifier != "bgd-test-1" || !cache.BlueGreen.Immediate {
+		t.Fatalf("cached B/G view lost deployment identity or immediate provenance: cache=%+v view=%+v", cache.BlueGreen, view)
 	}
 	if got := view.GreenInstances["db-0-green"]; got.Endpoint != "db-0-green.example" || got.DBI != "green-id" {
 		t.Fatalf("cached green coordinate lost: %+v", got)
@@ -1735,7 +1735,7 @@ func TestBlueGreenOfPreservesDeploymentIdentifier(t *testing.T) {
 	}
 }
 
-// One LIVE RDS call produces exactly one log line: urgent calls always log,
+// One LIVE RDS call produces exactly one log line: immediate calls always log,
 // steady refreshes log INFO only when they established new facts (otherwise a
 // debug confirmation), failures carry their error, and denials / cache
 // syntheses / reader-admission calls produce nothing here.
@@ -1743,10 +1743,10 @@ func TestRDSCallEventsOneLinePerLiveCall(t *testing.T) {
 	started := time.Unix(1752300000, 0)
 	prior := v1alpha1.RDSCacheStatus{ClusterWriter: "db-1"}
 
-	urgent := RDSObservation{Outcome: RDSOutcomeSuccess, Urgent: true, ObservedAt: started, Duration: 120 * time.Millisecond}
-	events := RDSCallEvents(prior, urgent, prior)
-	if len(events) != 1 || events[0].Summary != "rds urgent observation completed" || events[0].Debug {
-		t.Fatalf("urgent call = %#v", events)
+	immediate := RDSObservation{Outcome: RDSOutcomeSuccess, Immediate: true, ObservedAt: started, Duration: 120 * time.Millisecond}
+	events := RDSCallEvents(prior, immediate, prior)
+	if len(events) != 1 || events[0].Summary != "rds immediate observation completed" || events[0].Debug {
+		t.Fatalf("immediate call = %#v", events)
 	}
 
 	refreshSame := RDSObservation{Outcome: RDSOutcomeSuccess, ObservedAt: started}
@@ -1761,10 +1761,10 @@ func TestRDSCallEventsOneLinePerLiveCall(t *testing.T) {
 		t.Fatalf("a refresh with new facts must log INFO: %#v", events)
 	}
 
-	failed := RDSObservation{Outcome: RDSOutcomeTimeout, Urgent: true, Err: "deadline", ObservedAt: started}
+	failed := RDSObservation{Outcome: RDSOutcomeTimeout, Immediate: true, Err: "deadline", ObservedAt: started}
 	events = RDSCallEvents(prior, failed, prior)
-	if len(events) != 1 || events[0].Err == nil || events[0].Summary != "rds urgent observation failed" {
-		t.Fatalf("a failed urgent call must log its error: %#v", events)
+	if len(events) != 1 || events[0].Err == nil || events[0].Summary != "rds immediate observation failed" {
+		t.Fatalf("a failed immediate call must log its error: %#v", events)
 	}
 
 	for _, quiet := range []RDSObservation{

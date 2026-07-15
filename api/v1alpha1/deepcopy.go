@@ -389,9 +389,9 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 		value := *in.BlueGreen.WritableGreenWriter
 		out.BlueGreen.WritableGreenWriter = &value
 	}
-	if in.BlueGreen.UrgentAttempt != nil {
-		value := *in.BlueGreen.UrgentAttempt
-		out.BlueGreen.UrgentAttempt = &value
+	if in.BlueGreen.ImmediateAttempt != nil {
+		value := *in.BlueGreen.ImmediateAttempt
+		out.BlueGreen.ImmediateAttempt = &value
 	}
 	if in.BlueGreen.MetadataFunc != nil {
 		value := *in.BlueGreen.MetadataFunc

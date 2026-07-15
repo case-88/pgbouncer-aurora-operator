@@ -59,7 +59,7 @@ type Scheduler struct {
 	observationTriggers map[types.NamespacedName]observe.ObservationTrigger
 	// lifecycle is process-local by design. Initializing waits for the current
 	// leader manager Pod to be Ready on the newest Deployment revision before
-	// authorizing eligible CRs exactly once; Running never turns a Kubernetes
+	// authorizing permitted CRs exactly once; Running never turns a Kubernetes
 	// watch or topology event into an image-upgrade trigger.
 	lifecycle        upgradeLifecycle
 	upgradeTriggers  map[types.NamespacedName]observe.UpgradeTrigger
@@ -387,7 +387,7 @@ func (s *Scheduler) ArmObservation(key types.NamespacedName, request observe.Obs
 	}
 	trigger := s.observationTriggers[key]
 	trigger.DiscoveryDue = trigger.DiscoveryDue || request.DiscoveryDue
-	trigger.RDSUrgentDue = trigger.RDSUrgentDue || request.RDSUrgentDue
+	trigger.RDSImmediateDue = trigger.RDSImmediateDue || request.RDSImmediateDue
 	if request.MonitorDue {
 		if !trigger.MonitorDue {
 			trigger.MonitorScope = request.MonitorScope

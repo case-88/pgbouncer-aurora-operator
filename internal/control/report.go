@@ -138,7 +138,7 @@ func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict, health HealthVerdi
 		UnmappedGreen:                     reportUnmappedGreen(s),
 		Mappings:                          reportGreenMappings(s, health),
 		WritableGreenWriter:               reportWritableGreenWriter(s, bg),
-		UrgentAttempt:                     bg.UrgentAttempt,
+		ImmediateAttempt:                  bg.ImmediateAttempt,
 		MetadataFunc:                      reportMetadataFunc(s),
 	}
 	if !bg.SwitchedAt.IsZero() {
@@ -148,6 +148,8 @@ func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict, health HealthVerdi
 	return status
 }
 
+// reportMetadataFunc advances the durable metadata function state only from a
+// successful live SQL attempt and preserves the prior state on every other pass.
 func reportMetadataFunc(s observe.Snapshot) *v1alpha1.BlueGreenMetadataFuncStatus {
 	var prior *v1alpha1.BlueGreenMetadataFuncStatus
 	if s.Resource != nil && s.Resource.Status.BlueGreen.MetadataFunc != nil {
@@ -188,6 +190,8 @@ func reportMetadataFunc(s observe.Snapshot) *v1alpha1.BlueGreenMetadataFuncStatu
 	return next
 }
 
+// sameMetadataFuncStatus compares semantic metadata function output while
+// deliberately ignoring its observation timestamp.
 func sameMetadataFuncStatus(a, b v1alpha1.BlueGreenMetadataFuncStatus) bool {
 	return a.State == b.State && a.RawStatus == b.RawStatus && a.Error == b.Error
 }
@@ -220,6 +224,8 @@ func reportUnmappedGreen(s observe.Snapshot) []v1alpha1.GreenInstanceStatus {
 	return out
 }
 
+// reportGreenMappings merges fresh pair identities with durable coordinate
+// state so partial observation passes cannot erase verified mappings.
 func reportGreenMappings(s observe.Snapshot, health HealthVerdict) []v1alpha1.BlueGreenMappingStatus {
 	view := effectiveGreenView(s)
 	prior := mappingByPair(nil)
@@ -332,6 +338,8 @@ func copyMappingObservation(dst *v1alpha1.BlueGreenMappingStatus, src v1alpha1.B
 	dst.ObservedAt = src.ObservedAt
 }
 
+// advanceGreenCoordinate applies the DNS-unverified, IP-verified, and
+// DNS-fallback transition rules to one durable mapping.
 func advanceGreenCoordinate(s observe.Snapshot, health HealthVerdict, name string, mapping *v1alpha1.BlueGreenMappingStatus, check observe.HostCheck) {
 	phase := mapping.CoordinatePhase
 	if phase == "" {
@@ -374,12 +382,15 @@ func advanceGreenCoordinate(s observe.Snapshot, health HealthVerdict, name strin
 	mapping.AddressVerified = phase == v1alpha1.BlueGreenCoordinateIPVerified && check.Reachable
 }
 
+// sameMappingObservation compares only monitor-derived coordinate facts so an
+// unchanged pass can retain the prior ObservedAt timestamp.
 func sameMappingObservation(a, b v1alpha1.BlueGreenMappingStatus) bool {
 	return a.GreenAddress == b.GreenAddress && a.ActiveCoordinate == b.ActiveCoordinate &&
 		a.CoordinatePhase == b.CoordinatePhase && a.CoordinateSource == b.CoordinateSource &&
 		a.Reachable == b.Reachable && a.AddressVerified == b.AddressVerified
 }
 
+// coordinateSource exposes the stable display label for a typed coordinate phase.
 func coordinateSource(phase v1alpha1.BlueGreenCoordinatePhase) string {
 	if phase == v1alpha1.BlueGreenCoordinateIPVerified {
 		return "direct-ip"
@@ -458,17 +469,20 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 			})
 		}
 		if !equalStringSlices(prior.Topology.Readers, next.Topology.Readers) {
+			attrs := []any{
+				"from", strings.Join(prior.Topology.Readers, ","),
+				"to", strings.Join(next.Topology.Readers, ","),
+				"discoverySource", s.Discovery.Source,
+				"discoveryDue", s.Trigger.DiscoveryDue,
+				"monitorDue", s.Trigger.MonitorDue,
+			}
+			if !s.Discovery.ObservedAt.IsZero() {
+				attrs = append(attrs, "discoveryObservedAt", s.Discovery.ObservedAt)
+			}
 			events = append(events, logging.Event{
 				Summary: "durable reader members changed",
 				Detail:  "SQL discovery or an explicit removal gate changed the direct-monitor reader member cache.",
-				Attrs: []any{
-					"from", strings.Join(prior.Topology.Readers, ","),
-					"to", strings.Join(next.Topology.Readers, ","),
-					"discoverySource", s.Discovery.Source,
-					"discoveryDue", s.Trigger.DiscoveryDue,
-					"monitorDue", s.Trigger.MonitorDue,
-					"discoveryObservedAt", s.Discovery.ObservedAt,
-				},
+				Attrs:   attrs,
 			})
 		}
 	}
@@ -579,6 +593,8 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 	return events
 }
 
+// metadataFuncStatusEqual compares optional durable status values without
+// treating timestamp-only differences as a new state.
 func metadataFuncStatusEqual(a, b *v1alpha1.BlueGreenMetadataFuncStatus) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
@@ -586,6 +602,7 @@ func metadataFuncStatusEqual(a, b *v1alpha1.BlueGreenMetadataFuncStatus) bool {
 	return sameMetadataFuncStatus(*a, *b)
 }
 
+// metadataFuncStateLabel supplies the change-event label for an absent or typed state.
 func metadataFuncStateLabel(status *v1alpha1.BlueGreenMetadataFuncStatus) string {
 	if status == nil || status.State == "" {
 		return "Unobserved"

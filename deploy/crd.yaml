@@ -5219,6 +5219,33 @@ spec:
                       - name
                       type: object
                     type: array
+                  immediateAttempt:
+                    properties:
+                      deploymentIdentifier:
+                        type: string
+                      outcome:
+                        enum:
+                        - Requested
+                        - Success
+                        - Busy
+                        - Skipped
+                        - Timeout
+                        - Failed
+                        type: string
+                      reason:
+                        enum:
+                        - MetadataFuncAbstained
+                        - CoordinatesMissing
+                        type: string
+                      requestedAt:
+                        format: date-time
+                        type: string
+                    required:
+                    - deploymentIdentifier
+                    - outcome
+                    - reason
+                    - requestedAt
+                    type: object
                   lastCompletedDeploymentIdentifier:
                     type: string
                   mappings:
@@ -5336,33 +5363,6 @@ spec:
                       - name
                       type: object
                     type: array
-                  urgentAttempt:
-                    properties:
-                      deploymentIdentifier:
-                        type: string
-                      outcome:
-                        enum:
-                        - Requested
-                        - Success
-                        - Busy
-                        - Skipped
-                        - Timeout
-                        - Failed
-                        type: string
-                      reason:
-                        enum:
-                        - MetadataFuncAbstained
-                        - CoordinatesMissing
-                        type: string
-                      requestedAt:
-                        format: date-time
-                        type: string
-                    required:
-                    - deploymentIdentifier
-                    - outcome
-                    - reason
-                    - requestedAt
-                    type: object
                   writableGreenWriter:
                     properties:
                       dbi:
@@ -5494,6 +5494,8 @@ spec:
                         type: string
                       exists:
                         type: boolean
+                      immediate:
+                        type: boolean
                       mappings:
                         items:
                           properties:
@@ -5567,8 +5569,6 @@ spec:
                               type: string
                           type: object
                         type: array
-                      urgent:
-                        type: boolean
                     type: object
                   bluegreenRefreshedAt:
                     format: date-time

@@ -2020,7 +2020,7 @@ func TestBlueGreenTerminalDeploymentDoesNotOpenPrepared(t *testing.T) {
 	}
 }
 
-func TestBlueGreenUrgentRequestedOnceForWriteLockAndMetadataAbstention(t *testing.T) {
+func TestBlueGreenImmediateRequestedOnceForWriteLockAndMetadataAbstention(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
 		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: false}
@@ -2028,23 +2028,23 @@ func TestBlueGreenUrgentRequestedOnceForWriteLockAndMetadataAbstention(t *testin
 	})
 
 	first := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if !first.Suspected || !first.Observation.RDSUrgentNext {
-		t.Fatalf("write-lock plus metadata abstention must request one urgent observation: %+v", first)
+	if !first.Suspected || !first.Observation.RDSImmediateNext {
+		t.Fatalf("write-lock plus metadata abstention must request one immediate observation: %+v", first)
 	}
 
-	s.Resource.Status.BlueGreen.UrgentAttempt = &v1alpha1.BlueGreenUrgentAttemptStatus{
+	s.Resource.Status.BlueGreen.ImmediateAttempt = &v1alpha1.BlueGreenImmediateAttemptStatus{
 		DeploymentIdentifier: "bgd-test-1",
-		Reason:               v1alpha1.BlueGreenUrgentMetadataFuncAbstained,
-		Outcome:              v1alpha1.BlueGreenUrgentRequested,
+		Reason:               v1alpha1.BlueGreenImmediateMetadataFuncAbstained,
+		Outcome:              v1alpha1.BlueGreenImmediateRequested,
 		RequestedAt:          metav1.NewTime(s.Now),
 	}
 	second := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if second.Observation.RDSUrgentNext {
-		t.Fatalf("the same deployment must not spend a second urgent observation: %+v", second)
+	if second.Observation.RDSImmediateNext {
+		t.Fatalf("the same deployment must not spend a second immediate observation: %+v", second)
 	}
 }
 
-func TestBlueGreenMetadataFuncDecisionDoesNotRequestUrgent(t *testing.T) {
+func TestBlueGreenMetadataFuncDecisionDoesNotRequestImmediate(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		view := blueGreenView("AVAILABLE")
 		view.GreenInstances = nil
@@ -2053,18 +2053,18 @@ func TestBlueGreenMetadataFuncDecisionDoesNotRequestUrgent(t *testing.T) {
 	})
 
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Observation.RDSUrgentNext {
-		t.Fatalf("a decisive metadataFunc result must not request urgent RDS: %+v", verdict)
+	if verdict.Observation.RDSImmediateNext {
+		t.Fatalf("a decisive metadataFunc result must not request immediate RDS: %+v", verdict)
 	}
 }
 
-func TestBlueGreenUrgentOutcomeAlwaysConsumesAttempt(t *testing.T) {
-	cases := map[string]v1alpha1.BlueGreenUrgentOutcome{
-		observe.RDSOutcomeSuccess: v1alpha1.BlueGreenUrgentSuccess,
-		observe.RDSOutcomeBusy:    v1alpha1.BlueGreenUrgentBusy,
-		observe.RDSOutcomeSkipped: v1alpha1.BlueGreenUrgentSkipped,
-		observe.RDSOutcomeTimeout: v1alpha1.BlueGreenUrgentTimeout,
-		observe.RDSOutcomeFailed:  v1alpha1.BlueGreenUrgentFailed,
+func TestBlueGreenImmediateOutcomeAlwaysConsumesAttempt(t *testing.T) {
+	cases := map[string]v1alpha1.BlueGreenImmediateOutcome{
+		observe.RDSOutcomeSuccess: v1alpha1.BlueGreenImmediateSuccess,
+		observe.RDSOutcomeBusy:    v1alpha1.BlueGreenImmediateBusy,
+		observe.RDSOutcomeSkipped: v1alpha1.BlueGreenImmediateSkipped,
+		observe.RDSOutcomeTimeout: v1alpha1.BlueGreenImmediateTimeout,
+		observe.RDSOutcomeFailed:  v1alpha1.BlueGreenImmediateFailed,
 	}
 	for outcome, want := range cases {
 		t.Run(outcome, func(t *testing.T) {
@@ -2072,26 +2072,26 @@ func TestBlueGreenUrgentOutcomeAlwaysConsumesAttempt(t *testing.T) {
 				s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
 					DeploymentIdentifier: "bgd-test-1",
 					Source:               "db-1.abc.example",
-					UrgentAttempt: &v1alpha1.BlueGreenUrgentAttemptStatus{
+					ImmediateAttempt: &v1alpha1.BlueGreenImmediateAttemptStatus{
 						DeploymentIdentifier: "bgd-test-1",
-						Reason:               v1alpha1.BlueGreenUrgentMetadataFuncAbstained,
-						Outcome:              v1alpha1.BlueGreenUrgentRequested,
+						Reason:               v1alpha1.BlueGreenImmediateMetadataFuncAbstained,
+						Outcome:              v1alpha1.BlueGreenImmediateRequested,
 						RequestedAt:          metav1.NewTime(s.Now),
 					},
 				}
-				s.Trigger.RDSUrgentDue = true
-				s.RDS = observe.RDSObservation{Outcome: outcome, Urgent: true}
+				s.Trigger.RDSImmediateDue = true
+				s.RDS = observe.RDSObservation{Outcome: outcome, Immediate: true}
 			})
 			verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-			if verdict.UrgentAttempt == nil || verdict.UrgentAttempt.Outcome != want || verdict.Observation.RDSUrgentNext {
-				t.Fatalf("urgent outcome must consume the attempt: %+v", verdict)
+			if verdict.ImmediateAttempt == nil || verdict.ImmediateAttempt.Outcome != want || verdict.Observation.RDSImmediateNext {
+				t.Fatalf("immediate outcome must consume the attempt: %+v", verdict)
 			}
 		})
 	}
 }
 
-func TestBlueGreenActiveWindowAcceptsOnlySameIdentifierUrgentCache(t *testing.T) {
-	build := func(id string, urgent bool) observe.Snapshot {
+func TestBlueGreenActiveWindowAcceptsOnlySameIdentifierImmediateCache(t *testing.T) {
+	build := func(id string, immediate bool) observe.Snapshot {
 		return writerSnapshot(func(s *observe.Snapshot) {
 			s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
 				DeploymentIdentifier: "bgd-test-1",
@@ -2100,26 +2100,26 @@ func TestBlueGreenActiveWindowAcceptsOnlySameIdentifierUrgentCache(t *testing.T)
 			view := blueGreenView(blueGreenInProgress)
 			view.DeploymentIdentifier = id
 			view.FromCache = true
-			view.FromUrgentCache = urgent
+			view.FromImmediateCache = immediate
 			s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSuccess, FromCache: true, BlueGreen: view}
 		})
 	}
 
 	same := build("bgd-test-1", true)
 	if verdict := DecideBlueGreen(same, DecideEvidence(same), DecideHealth(same)); verdict.Committed == "" {
-		t.Fatalf("same-ID urgent cache must continue the active window: %+v", verdict)
+		t.Fatalf("same-ID immediate cache must continue the active window: %+v", verdict)
 	}
 	for _, tc := range []struct {
-		name   string
-		id     string
-		urgent bool
+		name      string
+		id        string
+		immediate bool
 	}{
-		{name: "different ID", id: "bgd-other", urgent: true},
-		{name: "periodic cache", id: "bgd-test-1", urgent: false},
-		{name: "unknown ID", urgent: true},
+		{name: "different ID", id: "bgd-other", immediate: true},
+		{name: "periodic cache", id: "bgd-test-1", immediate: false},
+		{name: "unknown ID", immediate: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := build(tc.id, tc.urgent)
+			s := build(tc.id, tc.immediate)
 			if verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s)); verdict.Committed != "" {
 				t.Fatalf("foreign cache must not advance the active window: %+v", verdict)
 			}
@@ -2247,7 +2247,7 @@ func TestBlueGreenEntersOnInProgressAlone(t *testing.T) {
 }
 
 // A periodic cache may describe a deployment that was switching minutes ago,
-// but only this scenario's urgent RDS call may open the durable window.
+// but only this scenario's immediate RDS call may open the durable window.
 func TestBlueGreenCachedInProgressDoesNotOpenWindow(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS.FromCache = true
@@ -2375,7 +2375,7 @@ func TestBlueGreenCompletionReturnsToSourceAsReload(t *testing.T) {
 
 // A cached COMPLETED value is not live evidence for returning from an open
 // window. The current committed coordinate remains authoritative until the
-// urgent RDS result or metadataFunc confirms the return gate.
+// immediate RDS result or metadataFunc confirms the return gate.
 func TestBlueGreenCachedCompletionDoesNotCloseWindow(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		openWindow(s, "db-1-green.abc.example")
@@ -3979,6 +3979,44 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 	}
 	if summaries["observed writer changed"] != 1 || summaries["durable reader members changed"] != 1 {
 		t.Fatalf("topology movement events = %v", summaries)
+	}
+}
+
+func TestDurableReaderMembersEventOmitsZeroDiscoveryTime(t *testing.T) {
+	s := snapshotWith(func(s *observe.Snapshot) {
+		s.Resource = &v1alpha1.PgBouncerAurora{}
+		s.Resource.Status.Topology.Readers = []string{"db-0", "db-1"}
+	})
+	next := s.Resource.Status
+	next.Topology.Readers = []string{"db-0"}
+
+	findEvent := func(events []logging.Event) logging.Event {
+		t.Helper()
+		for _, event := range events {
+			if event.Summary == "durable reader members changed" {
+				return event
+			}
+		}
+		t.Fatalf("durable reader event missing: %#v", events)
+		return logging.Event{}
+	}
+	hasAttr := func(event logging.Event, key string) bool {
+		for i := 0; i+1 < len(event.Attrs); i += 2 {
+			if event.Attrs[i] == key {
+				return true
+			}
+		}
+		return false
+	}
+
+	event := findEvent(reportChangeEvents(s, next, false))
+	if hasAttr(event, "discoveryObservedAt") {
+		t.Fatalf("zero discovery time must be omitted: %#v", event.Attrs)
+	}
+	s.Discovery.ObservedAt = s.Now
+	event = findEvent(reportChangeEvents(s, next, false))
+	if !hasAttr(event, "discoveryObservedAt") {
+		t.Fatalf("valid discovery time must be retained: %#v", event.Attrs)
 	}
 }
 

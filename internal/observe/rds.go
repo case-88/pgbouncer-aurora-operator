@@ -6,7 +6,7 @@
 //
 // The caller chooses an explicit lane. Periodic observation belongs to the
 // leader-only runtime worker; only an already-open topology window or reader
-// admission may make an inline urgent observation during reconcile.
+// admission may make an inline immediate observation during reconcile.
 package observe
 
 import (
@@ -36,14 +36,14 @@ const (
 	// DefaultRDSBlueGreenInterval is the separate, longer Blue/Green
 	// describe cadence (--rds-api-bluegreen-interval.1): a
 	// deployment appears rarely, so a steady refresh carries the B/G
-	// lookup only when this window has elapsed. Urgent passes (an open
+	// lookup only when this window has elapsed. Immediate passes (an open
 	// window) always include it.
 	DefaultRDSBlueGreenInterval = 15 * time.Minute
-	// DefaultRDSUrgentInterval is the per-cluster floor while a scenario
+	// DefaultRDSImmediateInterval is the per-cluster floor while a scenario
 	// needs fresh control-plane answers NOW (an open blue/green or failover
 	// window, or healthy reader admission without Fresh metadata) — the
 	// immediate path's minimum spacing, an operator flag.
-	DefaultRDSUrgentInterval = 5 * time.Second
+	DefaultRDSImmediateInterval = 5 * time.Second
 	// DefaultRDSTimeout bounds one whole observation (all describe calls
 	// share the deadline) so a slow control plane cannot hold a reconcile.
 	DefaultRDSTimeout = 3 * time.Second
@@ -126,10 +126,10 @@ func (t *RDSTickets) tryAcquireCost(cluster string, minInterval time.Duration, c
 }
 
 // TryAcquireBatch reserves one operator-wide grant for a deduplicated set of
-// clusters. Busy clusters are denied individually so one urgent observation
+// clusters. Busy clusters are denied individually so one immediate observation
 // cannot starve unrelated CRs. cost is the maximum number of AWS API calls
 // the batch may issue and is charged against the same global rate budget as
-// an urgent observation.
+// an immediate observation.
 func (t *RDSTickets) TryAcquireBatch(clusters []string, cost int) (release func(), granted []string, denied map[string]string) {
 	if t == nil {
 		return func() {}, uniqueStrings(clusters), nil
@@ -229,11 +229,11 @@ type RDSDiscovery struct {
 	Timeout time.Duration
 	// RefreshInterval is the steady per-cluster cadence,
 	// BlueGreenInterval the separate (longer) Blue/Green describe cadence,
-	// and UrgentInterval the floor while a scenario needs fresh answers
+	// and ImmediateInterval the floor while a scenario needs fresh answers
 	// now. All come from operator flags; zero means the default.
 	RefreshInterval   time.Duration
 	BlueGreenInterval time.Duration
-	UrgentInterval    time.Duration
+	ImmediateInterval time.Duration
 	// NewAPI builds a region-bound client. Tests inject it; nil means the
 	// real AWS SDK with its default credential chain.
 	NewAPI func(ctx context.Context, region string) (RDSAPI, error)
@@ -339,7 +339,7 @@ func (d *RDSDiscovery) ObservePeriodicBatch(ctx context.Context, crs []v1alpha1.
 	for _, cluster := range granted {
 		grantedSet[cluster] = struct{}{}
 	}
-	eligible := make([]dueCR, 0, len(due))
+	permitted := make([]dueCR, 0, len(due))
 	for _, item := range due {
 		cluster := item.cr.Spec.Discovery.ClusterName
 		if outcome, blocked := denied[cluster]; blocked {
@@ -347,10 +347,10 @@ func (d *RDSDiscovery) ObservePeriodicBatch(ctx context.Context, crs []v1alpha1.
 			continue
 		}
 		if _, ok := grantedSet[cluster]; ok {
-			eligible = append(eligible, item)
+			permitted = append(permitted, item)
 		}
 	}
-	if len(eligible) == 0 {
+	if len(permitted) == 0 {
 		return results
 	}
 	defer release()
@@ -364,34 +364,34 @@ func (d *RDSDiscovery) ObservePeriodicBatch(ctx context.Context, crs []v1alpha1.
 	defer cancel()
 	api, err := d.api(callCtx, d.Region)
 	if err != nil {
-		for _, item := range eligible {
+		for _, item := range permitted {
 			results[item.key] = batchFailure(callCtx, err, start, d.discoveryNow())
 		}
 		return results
 	}
 
-	eligibleClusters := make([]string, 0, len(eligible))
-	for _, item := range eligible {
-		eligibleClusters = append(eligibleClusters, item.cr.Spec.Discovery.ClusterName)
+	permittedClusters := make([]string, 0, len(permitted))
+	for _, item := range permitted {
+		permittedClusters = append(permittedClusters, item.cr.Spec.Discovery.ClusterName)
 	}
-	clusterIDs := uniqueStrings(eligibleClusters)
+	clusterIDs := uniqueStrings(permittedClusters)
 	sourceClusters, err := describeClustersBatch(callCtx, api, clusterIDs)
 	if err != nil {
-		for _, item := range eligible {
+		for _, item := range permitted {
 			results[item.key] = batchFailure(callCtx, err, start, d.discoveryNow())
 		}
 		return results
 	}
 	sourceInstances, err := describeInstancesBatch(callCtx, api, clusterIDs)
 	if err != nil {
-		for _, item := range eligible {
+		for _, item := range permitted {
 			results[item.key] = batchFailure(callCtx, err, start, d.discoveryNow())
 		}
 		return results
 	}
 
 	needsBG := false
-	for _, item := range eligible {
+	for _, item := range permitted {
 		needsBG = needsBG || item.includeBG
 	}
 	var deployments []rdstypes.BlueGreenDeployment
@@ -401,7 +401,7 @@ func (d *RDSDiscovery) ObservePeriodicBatch(ctx context.Context, crs []v1alpha1.
 	}
 	targetARNs := make([]string, 0)
 	deploymentBySource := map[string]rdstypes.BlueGreenDeployment{}
-	for _, item := range eligible {
+	for _, item := range permitted {
 		if !item.includeBG {
 			continue
 		}
@@ -424,7 +424,7 @@ func (d *RDSDiscovery) ObservePeriodicBatch(ctx context.Context, crs []v1alpha1.
 		}
 	}
 
-	for _, item := range eligible {
+	for _, item := range permitted {
 		clusterName := item.cr.Spec.Discovery.ClusterName
 		blue, sourceFound := sourceClusters[clusterName]
 		if !sourceFound {
@@ -486,40 +486,40 @@ func (d *RDSDiscovery) ObservePeriodicBatch(ctx context.Context, crs []v1alpha1.
 	return results
 }
 
-// ObserveBlueGreenUrgent performs the current-pass supplemental observation
+// ObserveBlueGreenImmediate performs the current-pass supplemental observation
 // for an already-open Blue/Green window. It uses the same ticket authority as
-// the periodic worker but the shorter urgent floor, and always includes the
+// the periodic worker but the shorter immediate floor, and always includes the
 // Blue/Green describe because stale periodic state must not decide an active
 // switch.
-func (d *RDSDiscovery) ObserveBlueGreenUrgent(ctx context.Context, cr *v1alpha1.PgBouncerAurora) RDSObservation {
+func (d *RDSDiscovery) ObserveBlueGreenImmediate(ctx context.Context, cr *v1alpha1.PgBouncerAurora) RDSObservation {
 	if cr == nil {
 		return RDSObservation{}
 	}
-	floor := d.UrgentInterval
+	floor := d.ImmediateInterval
 	if floor <= 0 {
-		floor = DefaultRDSUrgentInterval
+		floor = DefaultRDSImmediateInterval
 	}
 	return d.observe(ctx, cr, floor, true, false, true)
 }
 
 // ObserveReaderAdmission makes the bounded metadata attempt for a healthy new
 // reader candidate. Reader admission is the only non-window path allowed to
-// request an urgent RDS read. Ticket denial is a fact, never a retry loop or
+// request an immediate RDS read. Ticket denial is a fact, never a retry loop or
 // topology freeze.
 func (d *RDSDiscovery) ObserveReaderAdmission(ctx context.Context, cr *v1alpha1.PgBouncerAurora) RDSObservation {
 	if cr == nil {
 		return RDSObservation{}
 	}
-	floor := d.UrgentInterval
+	floor := d.ImmediateInterval
 	if floor <= 0 {
-		floor = DefaultRDSUrgentInterval
+		floor = DefaultRDSImmediateInterval
 	}
 	// Admission needs instance metadata only. The normal window path remains
 	// the sole source that pays for a Blue/Green deployment describe.
 	return d.observe(ctx, cr, floor, false, true, false)
 }
 
-func (d *RDSDiscovery) observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora, floor time.Duration, includeBG, readerAdmission, urgent bool) RDSObservation {
+func (d *RDSDiscovery) observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora, floor time.Duration, includeBG, readerAdmission, immediate bool) RDSObservation {
 	cluster := cr.Spec.Discovery.ClusterName
 	timeout := d.Timeout
 	if timeout <= 0 {
@@ -532,7 +532,7 @@ func (d *RDSDiscovery) observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 	}
 	release, denied := d.Tickets.tryAcquireCost(cluster, floor, cost)
 	if denied != "" {
-		return RDSObservation{Outcome: denied, ReaderAdmission: readerAdmission, Urgent: urgent}
+		return RDSObservation{Outcome: denied, ReaderAdmission: readerAdmission, Immediate: immediate}
 	}
 	defer release()
 
@@ -544,7 +544,7 @@ func (d *RDSDiscovery) observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 	observation.ObservedAt = start
 	observation.Duration = d.Now().Sub(start)
 	observation.ReaderAdmission = readerAdmission
-	observation.Urgent = urgent
+	observation.Immediate = immediate
 	return observation
 }
 

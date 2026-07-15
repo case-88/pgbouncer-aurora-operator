@@ -60,7 +60,7 @@ type BlueGreenVerdict struct {
 	Phase                             v1alpha1.BlueGreenPhase
 	DeploymentIdentifier              string
 	LastCompletedDeploymentIdentifier string
-	UrgentAttempt                     *v1alpha1.BlueGreenUrgentAttemptStatus
+	ImmediateAttempt                  *v1alpha1.BlueGreenImmediateAttemptStatus
 	// Window record to persist: Source is the coordinate we came from and
 	// return to, PhysicalTarget the green writer's DBI, Committed the
 	// coordinate on the wire, SwitchedAt clocks the 30s give-up. All
@@ -86,14 +86,16 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	verdict := decideBlueGreen(s, evidence, health)
 	finalizeBlueGreenIdentity(s, &verdict)
 	verdict.Observation = blueGreenObservationRequest(s, verdict)
-	requestBlueGreenUrgent(s, &verdict)
+	requestBlueGreenImmediate(s, &verdict)
 	return verdict
 }
 
+// decideBlueGreen advances the durable Blue/Green window from the current
+// SQL, RDS, and direct-monitor facts without performing observation or I/O.
 func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health HealthVerdict) BlueGreenVerdict {
 	prior := s.Resource.Status.BlueGreen
 	view := effectiveGreenView(s)
-	fresh := liveRDS(s) || sameDeploymentUrgentCache(s, view, prior)
+	fresh := liveRDS(s) || sameDeploymentImmediateCache(s, view, prior)
 	deploymentID := view.DeploymentIdentifier
 	if deploymentID == "" {
 		deploymentID = prior.DeploymentIdentifier
@@ -157,7 +159,7 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 				Tick:       tickWindow,
 			}
 			return switchToGreen(s, verdict, view, health)
-		case deploymentEligible(s, view, prior.LastCompletedDeploymentIdentifier) && blueWriteLocked(s) && source != "":
+		case deploymentPermitted(s, view, prior.LastCompletedDeploymentIdentifier) && blueWriteLocked(s) && source != "":
 			// The blue writer write-lock fires ~8.6s before the
 			// switch-state sources confirm. With a deployment present,
 			// that is a strong enough suspicion to open the window early
@@ -172,7 +174,7 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 				Source:     source,
 				Tick:       tickWindow,
 			}
-		case deploymentEligible(s, view, prior.LastCompletedDeploymentIdentifier):
+		case deploymentPermitted(s, view, prior.LastCompletedDeploymentIdentifier):
 			// A deployment at rest is worth surfacing, not acting on —
 			// but it is the prepared mode: watch faster. The durable green
 			// record persists so the fast tick and the green probe survive
@@ -372,6 +374,8 @@ func blueGreenObservationRequest(s observe.Snapshot, verdict BlueGreenVerdict) O
 	return request
 }
 
+// finalizeBlueGreenIdentity carries the deployment-scoped one-shot budget and
+// records completion against the same durable deployment identifier.
 func finalizeBlueGreenIdentity(s observe.Snapshot, verdict *BlueGreenVerdict) {
 	if s.Resource == nil || verdict == nil {
 		return
@@ -383,15 +387,15 @@ func finalizeBlueGreenIdentity(s observe.Snapshot, verdict *BlueGreenVerdict) {
 		verdict.DeploymentIdentifier = prior.DeploymentIdentifier
 	}
 	verdict.LastCompletedDeploymentIdentifier = prior.LastCompletedDeploymentIdentifier
-	if prior.UrgentAttempt != nil && prior.UrgentAttempt.DeploymentIdentifier == verdict.DeploymentIdentifier {
-		attempt := *prior.UrgentAttempt
-		verdict.UrgentAttempt = &attempt
+	if prior.ImmediateAttempt != nil && prior.ImmediateAttempt.DeploymentIdentifier == verdict.DeploymentIdentifier {
+		attempt := *prior.ImmediateAttempt
+		verdict.ImmediateAttempt = &attempt
 	}
-	if s.Trigger.RDSUrgentDue && verdict.UrgentAttempt != nil {
-		if s.RDS.Urgent {
-			verdict.UrgentAttempt.Outcome = urgentOutcome(s.RDS.Outcome)
+	if s.Trigger.RDSImmediateDue && verdict.ImmediateAttempt != nil {
+		if s.RDS.Immediate {
+			verdict.ImmediateAttempt.Outcome = immediateOutcome(s.RDS.Outcome)
 		} else {
-			verdict.UrgentAttempt.Outcome = v1alpha1.BlueGreenUrgentFailed
+			verdict.ImmediateAttempt.Outcome = v1alpha1.BlueGreenImmediateFailed
 		}
 	}
 	if verdict.Phase == v1alpha1.BlueGreenCompleted && verdict.DeploymentIdentifier != "" &&
@@ -400,9 +404,11 @@ func finalizeBlueGreenIdentity(s observe.Snapshot, verdict *BlueGreenVerdict) {
 	}
 }
 
-func requestBlueGreenUrgent(s observe.Snapshot, verdict *BlueGreenVerdict) {
+// requestBlueGreenImmediate spends one deployment-scoped RDS observation only
+// when a write lock opened suspicion and metadataFunc abstained.
+func requestBlueGreenImmediate(s observe.Snapshot, verdict *BlueGreenVerdict) {
 	if verdict == nil || !verdict.Suspected || verdict.DeploymentIdentifier == "" ||
-		verdict.UrgentAttempt != nil || s.Trigger.RDSUrgentDue || greenWriteOpen(s) {
+		verdict.ImmediateAttempt != nil || s.Trigger.RDSImmediateDue || greenWriteOpen(s) {
 		return
 	}
 	if !s.Discovery.DiscoveryAttemptedLive() {
@@ -412,32 +418,33 @@ func requestBlueGreenUrgent(s observe.Snapshot, verdict *BlueGreenVerdict) {
 	if metadata.Err == "" && metadata.Capable && metadata.Status != "" {
 		return
 	}
-	reason := v1alpha1.BlueGreenUrgentMetadataFuncAbstained
+	reason := v1alpha1.BlueGreenImmediateMetadataFuncAbstained
 	if len(effectiveGreenView(s).GreenInstances) == 0 {
-		reason = v1alpha1.BlueGreenUrgentCoordinatesMissing
+		reason = v1alpha1.BlueGreenImmediateCoordinatesMissing
 	}
 	requestedAt := metav1.NewTime(s.Now)
-	verdict.UrgentAttempt = &v1alpha1.BlueGreenUrgentAttemptStatus{
+	verdict.ImmediateAttempt = &v1alpha1.BlueGreenImmediateAttemptStatus{
 		DeploymentIdentifier: verdict.DeploymentIdentifier,
 		Reason:               reason,
-		Outcome:              v1alpha1.BlueGreenUrgentRequested,
+		Outcome:              v1alpha1.BlueGreenImmediateRequested,
 		RequestedAt:          requestedAt,
 	}
-	verdict.Observation.RDSUrgentNext = true
+	verdict.Observation.RDSImmediateNext = true
 }
 
-func urgentOutcome(outcome string) v1alpha1.BlueGreenUrgentOutcome {
+// immediateOutcome maps an RDS worker outcome to the durable one-shot result.
+func immediateOutcome(outcome string) v1alpha1.BlueGreenImmediateOutcome {
 	switch outcome {
 	case observe.RDSOutcomeSuccess:
-		return v1alpha1.BlueGreenUrgentSuccess
+		return v1alpha1.BlueGreenImmediateSuccess
 	case observe.RDSOutcomeBusy:
-		return v1alpha1.BlueGreenUrgentBusy
+		return v1alpha1.BlueGreenImmediateBusy
 	case observe.RDSOutcomeSkipped:
-		return v1alpha1.BlueGreenUrgentSkipped
+		return v1alpha1.BlueGreenImmediateSkipped
 	case observe.RDSOutcomeTimeout:
-		return v1alpha1.BlueGreenUrgentTimeout
+		return v1alpha1.BlueGreenImmediateTimeout
 	default:
-		return v1alpha1.BlueGreenUrgentFailed
+		return v1alpha1.BlueGreenImmediateFailed
 	}
 }
 
@@ -517,6 +524,8 @@ func greenCoordinate(s observe.Snapshot, health HealthVerdict, name string, inst
 	return instance.Endpoint
 }
 
+// durableGreenMapping returns a mapping only when endpoint, port, and DBI
+// still identify the same physical green instance.
 func durableGreenMapping(s observe.Snapshot, name string, instance observe.RDSInstance) (v1alpha1.BlueGreenMappingStatus, bool) {
 	if s.Resource == nil {
 		return v1alpha1.BlueGreenMappingStatus{}, false
@@ -629,6 +638,8 @@ func reconcileReader(s observe.Snapshot, view observe.BlueGreenObservation, heal
 	return normalizeReader(s)
 }
 
+// reloadReaderTarget converts an already-resolved reader target into a
+// non-destructive reload and clears one-shot timing fields.
 func reloadReaderTarget(target RoleTarget) RoleTarget {
 	retuned := target.Desired
 	retuned.ApplyMode = contract.ApplyModeReload
@@ -683,6 +694,8 @@ func greenPhysicalDBIs(s observe.Snapshot, view observe.BlueGreenObservation, ho
 	return identities, len(hosts) > 0
 }
 
+// greenDBIsOnly confirms that every translated physical identity belongs to
+// the current or durably mapped green member set.
 func greenDBIsOnly(s observe.Snapshot, view observe.BlueGreenObservation, identities map[string]bool) bool {
 	green := map[string]bool{}
 	for _, instance := range view.GreenInstances {
@@ -1052,7 +1065,9 @@ func deploymentKnown(s observe.Snapshot, view observe.BlueGreenObservation) bool
 	return (fresh || view.FromCache) && view.Exists || len(view.GreenInstances) > 0
 }
 
-func deploymentEligible(s observe.Snapshot, view observe.BlueGreenObservation, completedID string) bool {
+// deploymentPermitted allows only a known, non-terminal deployment that has
+// not already completed under the same identifier.
+func deploymentPermitted(s observe.Snapshot, view observe.BlueGreenObservation, completedID string) bool {
 	if view.DeploymentIdentifier == "" || view.DeploymentIdentifier == completedID || !deploymentKnown(s, view) {
 		return false
 	}
@@ -1067,14 +1082,16 @@ func deploymentEligible(s observe.Snapshot, view observe.BlueGreenObservation, c
 // liveRDS is deliberately narrower than a Fresh status.rds cache. Cached RDS
 // metadata can support ordinary topology evidence, but it cannot confirm or
 // complete an active Blue/Green window whose state may have changed since the
-// periodic describe. Those transitions require the window's urgent call.
+// periodic describe. Those transitions require the window's immediate call.
 func liveRDS(s observe.Snapshot) bool {
 	return s.RDS.Outcome == observe.RDSOutcomeSuccess && !s.RDS.FromCache
 }
 
-func sameDeploymentUrgentCache(s observe.Snapshot, view observe.BlueGreenObservation, prior v1alpha1.BlueGreenStatus) bool {
+// sameDeploymentImmediateCache accepts cached switch evidence only when it was
+// produced by this open window's one-shot observation.
+func sameDeploymentImmediateCache(s observe.Snapshot, view observe.BlueGreenObservation, prior v1alpha1.BlueGreenStatus) bool {
 	return prior.Source != "" && s.RDS.Outcome == observe.RDSOutcomeSuccess && s.RDS.FromCache &&
-		view.FromUrgentCache && view.DeploymentIdentifier != "" &&
+		view.FromImmediateCache && view.DeploymentIdentifier != "" &&
 		view.DeploymentIdentifier == prior.DeploymentIdentifier
 }
 

@@ -642,30 +642,30 @@ const (
 	BlueGreenMetadataFuncOther       BlueGreenMetadataFuncState = "Other"
 )
 
-// BlueGreenUrgentReason identifies why control spent the scenario's single
+// BlueGreenImmediateReason identifies why control spent the scenario's single
 // synchronous RDS observation. The attempt belongs to one deployment and is
 // never reset by a reconcile or process restart.
 // +kubebuilder:validation:Enum=MetadataFuncAbstained;CoordinatesMissing
-type BlueGreenUrgentReason string
+type BlueGreenImmediateReason string
 
 const (
-	BlueGreenUrgentMetadataFuncAbstained BlueGreenUrgentReason = "MetadataFuncAbstained"
-	BlueGreenUrgentCoordinatesMissing    BlueGreenUrgentReason = "CoordinatesMissing"
+	BlueGreenImmediateMetadataFuncAbstained BlueGreenImmediateReason = "MetadataFuncAbstained"
+	BlueGreenImmediateCoordinatesMissing    BlueGreenImmediateReason = "CoordinatesMissing"
 )
 
-// BlueGreenUrgentOutcome is the durable outcome of the one-shot RDS attempt.
+// BlueGreenImmediateOutcome is the durable outcome of the one-shot RDS attempt.
 // Requested is checkpointed before runtime may dispatch the call; every
 // terminal result consumes the same budget.
 // +kubebuilder:validation:Enum=Requested;Success;Busy;Skipped;Timeout;Failed
-type BlueGreenUrgentOutcome string
+type BlueGreenImmediateOutcome string
 
 const (
-	BlueGreenUrgentRequested BlueGreenUrgentOutcome = "Requested"
-	BlueGreenUrgentSuccess   BlueGreenUrgentOutcome = "Success"
-	BlueGreenUrgentBusy      BlueGreenUrgentOutcome = "Busy"
-	BlueGreenUrgentSkipped   BlueGreenUrgentOutcome = "Skipped"
-	BlueGreenUrgentTimeout   BlueGreenUrgentOutcome = "Timeout"
-	BlueGreenUrgentFailed    BlueGreenUrgentOutcome = "Failed"
+	BlueGreenImmediateRequested BlueGreenImmediateOutcome = "Requested"
+	BlueGreenImmediateSuccess   BlueGreenImmediateOutcome = "Success"
+	BlueGreenImmediateBusy      BlueGreenImmediateOutcome = "Busy"
+	BlueGreenImmediateSkipped   BlueGreenImmediateOutcome = "Skipped"
+	BlueGreenImmediateTimeout   BlueGreenImmediateOutcome = "Timeout"
+	BlueGreenImmediateFailed    BlueGreenImmediateOutcome = "Failed"
 )
 
 // ReaderSetPhase is the reader-set scenario's display vocabulary.
@@ -752,9 +752,9 @@ type BlueGreenStatus struct {
 	// while every coordinate identity field still matches Green. This lets a
 	// confirmed switch use one pause-kill-reload-resume generation when the
 	// proof arrived on the immediately preceding monitor pass.
-	WritableGreenWriter *GreenWriterWritableStatus    `json:"writableGreenWriter,omitempty"`
-	UrgentAttempt       *BlueGreenUrgentAttemptStatus `json:"urgentAttempt,omitempty"`
-	MetadataFunc        *BlueGreenMetadataFuncStatus  `json:"metadataFunc,omitempty"`
+	WritableGreenWriter *GreenWriterWritableStatus       `json:"writableGreenWriter,omitempty"`
+	ImmediateAttempt    *BlueGreenImmediateAttemptStatus `json:"immediateAttempt,omitempty"`
+	MetadataFunc        *BlueGreenMetadataFuncStatus     `json:"metadataFunc,omitempty"`
 }
 
 // BlueGreenMetadataFuncStatus is the durable, change-only projection of the
@@ -767,14 +767,14 @@ type BlueGreenMetadataFuncStatus struct {
 	ObservedAt *metav1.Time               `json:"observedAt,omitempty"`
 }
 
-// BlueGreenUrgentAttemptStatus is the durable one-shot budget record for one
+// BlueGreenImmediateAttemptStatus is the durable one-shot budget record for one
 // Blue/Green deployment. RequestedAt is set before runtime receives the
 // trigger, so a process crash can skip an observation but cannot repeat it.
-type BlueGreenUrgentAttemptStatus struct {
-	DeploymentIdentifier string                 `json:"deploymentIdentifier"`
-	Reason               BlueGreenUrgentReason  `json:"reason"`
-	Outcome              BlueGreenUrgentOutcome `json:"outcome"`
-	RequestedAt          metav1.Time            `json:"requestedAt"`
+type BlueGreenImmediateAttemptStatus struct {
+	DeploymentIdentifier string                    `json:"deploymentIdentifier"`
+	Reason               BlueGreenImmediateReason  `json:"reason"`
+	Outcome              BlueGreenImmediateOutcome `json:"outcome"`
+	RequestedAt          metav1.Time               `json:"requestedAt"`
 }
 
 // BlueGreenMappingStatus describes one blue instance and its green pair.
@@ -878,7 +878,7 @@ type RDSInstanceStatus struct {
 // belong to BlueGreenStatus.Mappings.
 type RDSCacheBlueGreenStatus struct {
 	DeploymentIdentifier string                   `json:"deploymentIdentifier,omitempty"`
-	Urgent               bool                     `json:"urgent,omitempty"`
+	Immediate            bool                     `json:"immediate,omitempty"`
 	Exists               bool                     `json:"exists,omitempty"`
 	Status               string                   `json:"status,omitempty"`
 	Partial              bool                     `json:"partial,omitempty"`

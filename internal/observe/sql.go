@@ -132,6 +132,8 @@ func (d SQLDiscovery) credentials(ctx context.Context, cr *v1alpha1.PgBouncerAur
 	return username, password, nil
 }
 
+// query collects topology identity, replica rows, and metadataFunc from one
+// connection so all SQL facts describe the same answering Aurora instance.
 func (d SQLDiscovery) query(ctx context.Context, cr *v1alpha1.PgBouncerAurora, endpoint string, port int32, username, password string, timeout time.Duration) ([]replicaRow, string, MetadataFuncCheck, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

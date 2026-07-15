@@ -209,6 +209,8 @@ type ReaderVerdict struct {
 	Removed []string
 }
 
+// holdOrdinaryReaders copies the durable ordinary reader state without
+// advancing membership while Blue/Green owns the reader payload.
 func holdOrdinaryReaders(s observe.Snapshot) ReaderVerdict {
 	verdict := ReaderVerdict{Phase: v1alpha1.ReaderSetStable}
 	if s.Resource == nil {
@@ -236,6 +238,8 @@ func holdOrdinaryReaders(s observe.Snapshot) ReaderVerdict {
 	return verdict
 }
 
+// freezeOrdinaryReaderHealth preserves ordinary reader health checkpoints but
+// leaves non-ordinary targets, including Green probes, free to advance.
 func freezeOrdinaryReaderHealth(s observe.Snapshot, health HealthVerdict) HealthVerdict {
 	if s.Resource == nil {
 		return health
@@ -686,7 +690,7 @@ func readerAdmissionAllowed(s observe.Snapshot, name string, failover WriterVerd
 }
 
 // greenCloneAdmissionAllowed is the handoff from the Blue/Green owner to the
-// ordinary reader scenario. A target-only Green member is never eligible
+// ordinary reader scenario. A target-only Green member is never permitted
 // before the switch window closes. After completion, it must still be present
 // in the durable unmapped-member facts; SQL discovery and monitor health then
 // provide the normal reader admission proof.
@@ -728,16 +732,16 @@ func readerMembershipEvents(verdict ReaderVerdict) []logging.Event {
 	return events
 }
 
-// readerAdmissionEvents records the result of the one bounded urgent metadata
+// readerAdmissionEvents records the result of the one bounded immediate metadata
 // observation only when that reader was actually selected for publication.
 // A request event would be duplicate noise because request and result occur in
-// the same pass; Dispatch identifies the urgent path on the result instead.
+// the same pass; Dispatch identifies the immediate path on the result instead.
 func readerAdmissionEvents(s observe.Snapshot, verdict ReaderVerdict) []logging.Event {
 	if len(verdict.Added) == 0 || !s.RDS.ReaderAdmission {
 		return nil
 	}
 	attrs := []any{
-		"dispatch", "reader-admission-urgent",
+		"dispatch", "reader-admission-immediate",
 		"outcome", s.RDS.Outcome,
 		"fromCache", s.RDS.FromCache,
 		"readers", strings.Join(verdict.Added, ","),
