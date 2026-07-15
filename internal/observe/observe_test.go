@@ -1052,7 +1052,10 @@ func TestObserveGreenProbeTwoStepVerifiesIP(t *testing.T) {
 	observer := Observer{
 		Hosts: monitor,
 		RDS:   rdsGreenView(rds),
-		Now:   func() time.Time { return time.Unix(1752300000, 0) },
+		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{
+			MonitorDue: true, RDSUrgentDue: true,
+		}},
+		Now: func() time.Time { return time.Unix(1752300000, 0) },
 	}
 	cr := rdsTestResource()
 	cr.Status.BlueGreen.Source = "db-1.example"
@@ -1133,6 +1136,7 @@ func TestObserveStartsGreenProbeBeforeUrgentReturns(t *testing.T) {
 		RDS:   rds,
 		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{
 			MonitorDue:     true,
+			RDSUrgentDue:   true,
 			MonitorScope:   MonitorScopeTargetsOnly,
 			MonitorTargets: map[string]string{"db-blue": "db-blue.example"},
 		}},
@@ -1190,7 +1194,24 @@ func TestObserveRDSWindowBoundary(t *testing.T) {
 		}
 	})
 
-	t.Run("open window uses live urgent observation", func(t *testing.T) {
+	t.Run("open window without one-shot trigger does not call rds", func(t *testing.T) {
+		cr := base()
+		cr.Status.BlueGreen.Source = "db-blue.example"
+		rds := &countingWindowRDS{observation: RDSObservation{Outcome: RDSOutcomeSuccess, Urgent: true}}
+		observer := Observer{
+			RDS:                 rds,
+			ObservationTriggers: &oneShotObservationTrigger{},
+			Now:                 func() time.Time { return now },
+		}
+		if _, err := observer.Observe(context.Background(), cr); err != nil {
+			t.Fatalf("observe: %v", err)
+		}
+		if rds.calls != 0 {
+			t.Fatalf("an open window alone must not call urgent RDS: calls=%d", rds.calls)
+		}
+	})
+
+	t.Run("one-shot trigger uses live urgent observation", func(t *testing.T) {
 		cr := base()
 		cr.Status.BlueGreen.Source = "db-blue.example"
 		rds := &countingWindowRDS{observation: RDSObservation{
@@ -1201,13 +1222,17 @@ func TestObserveRDSWindowBoundary(t *testing.T) {
 				Checked: true, Exists: true, Status: "SWITCHOVER_IN_PROGRESS",
 			},
 		}}
-		observer := Observer{RDS: rds, Now: func() time.Time { return now }}
+		observer := Observer{
+			RDS:                 rds,
+			ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{RDSUrgentDue: true}},
+			Now:                 func() time.Time { return now },
+		}
 		snapshot, err := observer.Observe(context.Background(), cr)
 		if err != nil {
 			t.Fatalf("observe: %v", err)
 		}
 		if rds.calls != 1 || snapshot.RDS.FromCache || !snapshot.RDS.Urgent || snapshot.RDS.Writer != "db-live" {
-			t.Fatalf("open window must use the live urgent fact: calls=%d rds=%+v", rds.calls, snapshot.RDS)
+			t.Fatalf("the one-shot trigger must use the live urgent fact: calls=%d rds=%+v", rds.calls, snapshot.RDS)
 		}
 	})
 
@@ -1589,13 +1614,14 @@ func TestBlueGreenMappingSurvivesRDSCacheRoundTrip(t *testing.T) {
 		Writer:     "db-0",
 		Instances:  map[string]RDSInstance{"db-0": {Endpoint: "db-0.example", Port: 5432, DBI: "db-0-id"}},
 		BlueGreen: BlueGreenObservation{
-			Checked: true, Exists: true, Status: "AVAILABLE",
+			Checked: true, DeploymentIdentifier: "bgd-test-1", Exists: true, Status: "AVAILABLE",
 			PairsByBlue: map[string]string{"db-0": "db-0-green"},
 			GreenWriter: "db-0-green",
 			GreenInstances: map[string]RDSInstance{
 				"db-0-green": {Endpoint: "db-0-green.example", Port: 5432, DBI: "green-id"},
 			},
 		},
+		Urgent: true,
 	}
 	cache := CacheFromObservation(v1alpha1.RDSCacheStatus{}, obs, now)
 	if len(cache.BlueGreen.Mappings) != 1 {
@@ -1608,8 +1634,22 @@ func TestBlueGreenMappingSurvivesRDSCacheRoundTrip(t *testing.T) {
 	if !ok || view.PairsByBlue["db-0"] != "db-0-green" || view.GreenWriter != "db-0-green" {
 		t.Fatalf("cached B/G view lost pair or writer: ok=%v view=%+v", ok, view)
 	}
+	if view.DeploymentIdentifier != "bgd-test-1" || !view.FromUrgentCache ||
+		cache.BlueGreen.DeploymentIdentifier != "bgd-test-1" || !cache.BlueGreen.Urgent {
+		t.Fatalf("cached B/G view lost deployment identity or urgent provenance: cache=%+v view=%+v", cache.BlueGreen, view)
+	}
 	if got := view.GreenInstances["db-0-green"]; got.Endpoint != "db-0-green.example" || got.DBI != "green-id" {
 		t.Fatalf("cached green coordinate lost: %+v", got)
+	}
+}
+
+func TestBlueGreenOfPreservesDeploymentIdentifier(t *testing.T) {
+	view := blueGreenOf(rdstypes.BlueGreenDeployment{
+		BlueGreenDeploymentIdentifier: aws.String("bgd-identity-1"),
+		Status:                        aws.String("AVAILABLE"),
+	})
+	if view.DeploymentIdentifier != "bgd-identity-1" {
+		t.Fatalf("deployment identifier was dropped: %+v", view)
 	}
 }
 

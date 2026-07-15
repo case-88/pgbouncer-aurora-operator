@@ -126,15 +126,18 @@ func copyReportedGreenWriter(in *v1alpha1.GreenWriterWritableStatus) *v1alpha1.G
 // table. The projection never invents an absent live RDS view.
 func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict) v1alpha1.BlueGreenStatus {
 	status := v1alpha1.BlueGreenStatus{
-		Phase:               bg.Phase,
-		Source:              bg.Source,
-		PhysicalTarget:      bg.PhysicalTarget,
-		CommittedCoordinate: bg.Committed,
-		ReturnMode:          bg.ReturnMode,
-		Green:               reportGreen(s),
-		UnmappedGreen:       reportUnmappedGreen(s),
-		Mappings:            reportGreenMappings(s),
-		WritableGreenWriter: reportWritableGreenWriter(s, bg),
+		Phase:                             bg.Phase,
+		DeploymentIdentifier:              bg.DeploymentIdentifier,
+		LastCompletedDeploymentIdentifier: bg.LastCompletedDeploymentIdentifier,
+		Source:                            bg.Source,
+		PhysicalTarget:                    bg.PhysicalTarget,
+		CommittedCoordinate:               bg.Committed,
+		ReturnMode:                        bg.ReturnMode,
+		Green:                             reportGreen(s),
+		UnmappedGreen:                     reportUnmappedGreen(s),
+		Mappings:                          reportGreenMappings(s),
+		WritableGreenWriter:               reportWritableGreenWriter(s, bg),
+		UrgentAttempt:                     bg.UrgentAttempt,
 	}
 	if !bg.SwitchedAt.IsZero() {
 		switchedAt := metav1.NewTime(bg.SwitchedAt)

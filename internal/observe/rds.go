@@ -908,8 +908,9 @@ func rdsInstancesOf(instances []rdstypes.DBInstance) map[string]RDSInstance {
 // pair row is skipped.
 func blueGreenOf(deployment rdstypes.BlueGreenDeployment) BlueGreenObservation {
 	observation := BlueGreenObservation{
-		Exists: true,
-		Status: aws.ToString(deployment.Status),
+		DeploymentIdentifier: strings.TrimSpace(aws.ToString(deployment.BlueGreenDeploymentIdentifier)),
+		Exists:               true,
+		Status:               aws.ToString(deployment.Status),
 	}
 	for _, detail := range deployment.SwitchoverDetails {
 		source := aws.ToString(detail.SourceMember)

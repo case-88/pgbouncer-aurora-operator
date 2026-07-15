@@ -27,6 +27,7 @@ type RoleTarget struct {
 type ObservationRequest struct {
 	DiscoveryNext  bool
 	MonitorNext    bool
+	RDSUrgentNext  bool
 	MonitorScope   observe.MonitorScope
 	MonitorTargets map[string]string
 }
@@ -216,6 +217,7 @@ func mergeObservationRequests(requests ...ObservationRequest) ObservationRequest
 	merged := ObservationRequest{}
 	for _, request := range requests {
 		merged.DiscoveryNext = merged.DiscoveryNext || request.DiscoveryNext
+		merged.RDSUrgentNext = merged.RDSUrgentNext || request.RDSUrgentNext
 		if request.MonitorNext {
 			if !merged.MonitorNext {
 				merged.MonitorScope = request.MonitorScope

@@ -5199,6 +5199,8 @@ spec:
                 properties:
                   committedCoordinate:
                     type: string
+                  deploymentIdentifier:
+                    type: string
                   green:
                     items:
                       properties:
@@ -5217,24 +5219,8 @@ spec:
                       - name
                       type: object
                     type: array
-                  unmappedGreen:
-                    items:
-                      properties:
-                        dbi:
-                          type: string
-                        endpoint:
-                          type: string
-                        name:
-                          type: string
-                        port:
-                          format: int32
-                          type: integer
-                        writer:
-                          type: boolean
-                      required:
-                      - name
-                      type: object
-                    type: array
+                  lastCompletedDeploymentIdentifier:
+                    type: string
                   mappings:
                     items:
                       properties:
@@ -5302,6 +5288,51 @@ spec:
                   switchedAt:
                     format: date-time
                     type: string
+                  unmappedGreen:
+                    items:
+                      properties:
+                        dbi:
+                          type: string
+                        endpoint:
+                          type: string
+                        name:
+                          type: string
+                        port:
+                          format: int32
+                          type: integer
+                        writer:
+                          type: boolean
+                      required:
+                      - name
+                      type: object
+                    type: array
+                  urgentAttempt:
+                    properties:
+                      deploymentIdentifier:
+                        type: string
+                      outcome:
+                        enum:
+                        - Requested
+                        - Success
+                        - Busy
+                        - Skipped
+                        - Timeout
+                        - Failed
+                        type: string
+                      reason:
+                        enum:
+                        - MetadataFuncAbstained
+                        - CoordinatesMissing
+                        type: string
+                      requestedAt:
+                        format: date-time
+                        type: string
+                    required:
+                    - deploymentIdentifier
+                    - outcome
+                    - reason
+                    - requestedAt
+                    type: object
                   writableGreenWriter:
                     properties:
                       dbi:
@@ -5429,13 +5460,15 @@ spec:
                 properties:
                   blueGreen:
                     properties:
+                      deploymentIdentifier:
+                        type: string
                       exists:
-                        type: boolean
-                      partial:
                         type: boolean
                       mappings:
                         items:
                           properties:
+                            addressVerified:
+                              type: boolean
                             blueDBI:
                               type: string
                             blueEndpoint:
@@ -5446,6 +5479,10 @@ spec:
                               format: int32
                               type: integer
                             blueRole:
+                              type: string
+                            coordinateSource:
+                              type: string
+                            greenAddress:
                               type: string
                             greenDBI:
                               type: string
@@ -5458,6 +5495,11 @@ spec:
                               type: integer
                             greenRole:
                               type: string
+                            observedAt:
+                              format: date-time
+                              type: string
+                            reachable:
+                              type: boolean
                             role:
                               type: string
                           required:
@@ -5465,6 +5507,10 @@ spec:
                           - greenInstance
                           type: object
                         type: array
+                      partial:
+                        type: boolean
+                      status:
+                        type: string
                       unmappedGreen:
                         items:
                           properties:
@@ -5481,12 +5527,10 @@ spec:
                               type: integer
                             status:
                               type: string
-                          required:
-                          - name
                           type: object
                         type: array
-                      status:
-                        type: string
+                      urgent:
+                        type: boolean
                     type: object
                   bluegreenRefreshedAt:
                     format: date-time
@@ -5597,15 +5641,15 @@ spec:
                       writer:
                         type: string
                     type: object
+                  pendingReaders:
+                    additionalProperties:
+                      format: date-time
+                      type: string
+                    type: object
                   readers:
                     items:
                       type: string
                     type: array
-                  pendingReaders:
-                    additionalProperties:
-                      type: string
-                      format: date-time
-                    type: object
                   streaks:
                     properties:
                       readerMissing:

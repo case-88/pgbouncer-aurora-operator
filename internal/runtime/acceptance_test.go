@@ -178,6 +178,9 @@ func newHarness(t *testing.T, world *fakeWorld) *harness {
 		request: ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "sample"}},
 	}
 	h.rdsWorker = &RDSWorker{Client: c, RDS: world}
+	// Production's leader-only worker performs one startup refresh before its
+	// normal cadence. Keep the acceptance world on the same observation model.
+	h.rdsWorker.refresh(context.Background(), h.request.NamespacedName)
 	return h
 }
 
@@ -781,10 +784,12 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 
 	greenView := func() observe.BlueGreenObservation {
 		return observe.BlueGreenObservation{
-			Exists:      true,
-			Status:      "SWITCHOVER_IN_PROGRESS",
-			PairsByBlue: map[string]string{"db-1": "db-1-green"},
-			GreenWriter: "db-1-green",
+			Checked:              true,
+			DeploymentIdentifier: "bgd-test-1",
+			Exists:               true,
+			Status:               "SWITCHOVER_IN_PROGRESS",
+			PairsByBlue:          map[string]string{"db-1": "db-1-green"},
+			GreenWriter:          "db-1-green",
 			GreenInstances: map[string]observe.RDSInstance{
 				"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN"},
 			},
@@ -795,7 +800,9 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 	// for the urgent RDS read and jumps with a hold (green not yet open for
 	// writes): waiting clients keep their TCP.
 	world.rds.BlueGreen = greenView()
+	h.refreshPeriodicRDS("prepared-rds")
 	world.discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+	h.refreshPeriodicRDS("prepared-rds")
 	h.reconcile("open-window")
 	h.reconcile("confirm-and-hold")
 	writer, _ := h.publishedDesired("writer")
@@ -858,7 +865,7 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 	world.discovery.Writer = "db-1"
 	world.discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_COMPLETED"}
 	world.rds = observe.RDSObservation{Outcome: observe.RDSOutcomeSuccess, Writer: "db-1",
-		BlueGreen: observe.BlueGreenObservation{Checked: true, Exists: true, Status: "SWITCHOVER_COMPLETED"}}
+		BlueGreen: observe.BlueGreenObservation{Checked: true, DeploymentIdentifier: "bgd-test-1", Exists: true, Status: "SWITCHOVER_COMPLETED"}}
 	h.reconcile("complete-and-return")
 	writer, _ = h.publishedDesired("writer")
 	if writer.DesiredGeneration != 5 || writer.BackendHosts[0] != "db-1.example" || writer.ApplyMode != contract.ApplyModeReload {
@@ -1080,10 +1087,12 @@ func greenSwitchingWorld() *fakeWorld {
 	world := steadyWorld()
 	world.discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	world.rds.BlueGreen = observe.BlueGreenObservation{
-		Exists:      true,
-		Status:      "SWITCHOVER_IN_PROGRESS",
-		PairsByBlue: map[string]string{"db-1": "db-1-green"},
-		GreenWriter: "db-1-green",
+		Checked:              true,
+		DeploymentIdentifier: "bgd-test-1",
+		Exists:               true,
+		Status:               "SWITCHOVER_IN_PROGRESS",
+		PairsByBlue:          map[string]string{"db-1": "db-1-green"},
+		GreenWriter:          "db-1-green",
 		GreenInstances: map[string]observe.RDSInstance{
 			"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN"},
 		},
@@ -1215,13 +1224,14 @@ func TestAcceptanceCheckpointBeforePublishReissuesHold(t *testing.T) {
 
 	// A blue/green switch is in progress and its window was checkpointed.
 	world.rds.BlueGreen = observe.BlueGreenObservation{
-		Checked: true, Exists: true, Status: "SWITCHOVER_IN_PROGRESS",
+		Checked: true, DeploymentIdentifier: "bgd-test-1", Exists: true, Status: "SWITCHOVER_IN_PROGRESS",
 		PairsByBlue: map[string]string{"db-1": "db-1-green"}, GreenWriter: "db-1-green",
 		GreenInstances: map[string]observe.RDSInstance{
 			"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN"},
 		},
 	}
 	world.discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+	h.refreshPeriodicRDS("prepared-rds")
 	h.reconcile("open-window")
 	h.reconcile("jump-and-checkpoint")
 	if h.status().BlueGreen.CommittedCoordinate != "db-1-green.example" {
@@ -1254,13 +1264,14 @@ func TestAcceptanceCheckpointAfterPublishKeepsHolding(t *testing.T) {
 	h := newHarness(t, world)
 	h.reconcile("bootstrap")
 	world.rds.BlueGreen = observe.BlueGreenObservation{
-		Checked: true, Exists: true, Status: "SWITCHOVER_IN_PROGRESS",
+		Checked: true, DeploymentIdentifier: "bgd-test-1", Exists: true, Status: "SWITCHOVER_IN_PROGRESS",
 		PairsByBlue: map[string]string{"db-1": "db-1-green"}, GreenWriter: "db-1-green",
 		GreenInstances: map[string]observe.RDSInstance{
 			"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN"},
 		},
 	}
 	world.discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+	h.refreshPeriodicRDS("prepared-rds")
 	h.reconcile("open-window")
 	h.reconcile("jump")
 	gen := func() int64 { w, _ := h.publishedDesired("writer"); return w.DesiredGeneration }
@@ -1421,7 +1432,7 @@ func TestAcceptanceReaderPartialPublishReissued(t *testing.T) {
 	world := steadyWorld()
 	world.discovery.Readers = []string{"db-0"}
 	world.rds.BlueGreen = observe.BlueGreenObservation{
-		Checked: true, Exists: true, Status: "SWITCHOVER_IN_PROGRESS",
+		Checked: true, DeploymentIdentifier: "bgd-test-1", Exists: true, Status: "SWITCHOVER_IN_PROGRESS",
 		PairsByBlue: map[string]string{"db-1": "db-1-green", "db-0": "db-0-green"},
 		GreenWriter: "db-1-green",
 		GreenInstances: map[string]observe.RDSInstance{

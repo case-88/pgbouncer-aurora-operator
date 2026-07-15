@@ -106,16 +106,6 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// failover or Blue/Green transition.
 		rdsLogger.Error(cacheErr, "write rds cache")
 	}
-	if r.Scheduler != nil && (decision.Observation.DiscoveryNext || decision.Observation.MonitorNext) {
-		// A generic control output arms the next RequeueAfter pass. This pump
-		// transfers facts and does not know which scenario requested them.
-		r.Scheduler.ArmObservation(req.NamespacedName, observe.ObservationTrigger{
-			DiscoveryDue:   decision.Observation.DiscoveryNext,
-			MonitorDue:     decision.Observation.MonitorNext,
-			MonitorScope:   decision.Observation.MonitorScope,
-			MonitorTargets: decision.Observation.MonitorTargets,
-		})
-	}
 	// Permit recheck: the decision took time — apply starts only while the
 	// local renew is still inside the TTL, so two operators never write the
 	// same CR's children concurrently.
@@ -124,6 +114,17 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	if err := apply.Apply(ctx, r.applyClient(), cr, decision); err != nil {
 		return ctrl.Result{}, err
+	}
+	if r.Scheduler != nil && (decision.Observation.DiscoveryNext || decision.Observation.MonitorNext || decision.Observation.RDSUrgentNext) {
+		// Arm only after the report checkpoint succeeds. In particular, the
+		// urgent AWS permission cannot exist without its durable Requested record.
+		r.Scheduler.ArmObservation(req.NamespacedName, observe.ObservationTrigger{
+			DiscoveryDue:   decision.Observation.DiscoveryNext,
+			MonitorDue:     decision.Observation.MonitorNext,
+			RDSUrgentDue:   decision.Observation.RDSUrgentNext,
+			MonitorScope:   decision.Observation.MonitorScope,
+			MonitorTargets: decision.Observation.MonitorTargets,
+		})
 	}
 	if cacheErr == nil {
 		logging.Emit(rdsLogger, observe.RDSCallEvents(cacheWrite.Prior, snapshot.RDS, cacheWrite.Next))

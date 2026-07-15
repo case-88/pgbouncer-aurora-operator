@@ -387,6 +387,7 @@ func (s *Scheduler) ArmObservation(key types.NamespacedName, request observe.Obs
 	}
 	trigger := s.observationTriggers[key]
 	trigger.DiscoveryDue = trigger.DiscoveryDue || request.DiscoveryDue
+	trigger.RDSUrgentDue = trigger.RDSUrgentDue || request.RDSUrgentDue
 	if request.MonitorDue {
 		if !trigger.MonitorDue {
 			trigger.MonitorScope = request.MonitorScope

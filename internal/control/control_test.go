@@ -1960,14 +1960,170 @@ func TestStaleRDSWriterDoesNotBlockSQLFailover(t *testing.T) {
 
 func blueGreenView(status string) observe.BlueGreenObservation {
 	return observe.BlueGreenObservation{
-		Checked:     true,
-		Exists:      true,
-		Status:      status,
-		PairsByBlue: map[string]string{"db-1": "db-1-green"},
-		GreenWriter: "db-1-green",
+		DeploymentIdentifier: "bgd-test-1",
+		Checked:              true,
+		Exists:               true,
+		Status:               status,
+		PairsByBlue:          map[string]string{"db-1": "db-1-green"},
+		GreenWriter:          "db-1-green",
 		GreenInstances: map[string]observe.RDSInstance{
 			"db-1-green": {Endpoint: "db-1-green.abc.example", Port: 5432, DBI: "db-GRN1", Status: "available"},
 		},
+	}
+}
+
+func TestBlueGreenCompletedDeploymentIdentifierDoesNotReopen(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
+			Phase:                             v1alpha1.BlueGreenCompleted,
+			DeploymentIdentifier:              "bgd-test-1",
+			LastCompletedDeploymentIdentifier: "bgd-test-1",
+		}
+		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
+	})
+
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.Phase != v1alpha1.BlueGreenCompleted || verdict.Tick != 0 || verdict.OwnsWriter {
+		t.Fatalf("the completed deployment must stay latched: %+v", verdict)
+	}
+}
+
+func TestBlueGreenDifferentDeploymentIdentifierOpensPrepared(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
+			Phase:                             v1alpha1.BlueGreenCompleted,
+			DeploymentIdentifier:              "bgd-old",
+			LastCompletedDeploymentIdentifier: "bgd-old",
+		}
+		view := blueGreenView("AVAILABLE")
+		view.DeploymentIdentifier = "bgd-new"
+		s.RDS.BlueGreen = view
+	})
+
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.Phase != v1alpha1.BlueGreenPrepared || verdict.DeploymentIdentifier != "bgd-new" {
+		t.Fatalf("a different deployment must open Prepared: %+v", verdict)
+	}
+}
+
+func TestBlueGreenTerminalDeploymentDoesNotOpenPrepared(t *testing.T) {
+	for _, status := range []string{blueGreenCompleted, blueGreenFailed} {
+		t.Run(status, func(t *testing.T) {
+			s := writerSnapshot(func(s *observe.Snapshot) {
+				s.RDS.BlueGreen = blueGreenView(status)
+			})
+			verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+			if verdict.Phase == v1alpha1.BlueGreenPrepared {
+				t.Fatalf("terminal deployment must not open Prepared: %+v", verdict)
+			}
+		})
+	}
+}
+
+func TestBlueGreenUrgentRequestedOnceForWriteLockAndMetadataAbstention(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
+		s.Discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: false}
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	})
+
+	first := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if !first.Suspected || !first.Observation.RDSUrgentNext {
+		t.Fatalf("write-lock plus metadata abstention must request one urgent observation: %+v", first)
+	}
+
+	s.Resource.Status.BlueGreen.UrgentAttempt = &v1alpha1.BlueGreenUrgentAttemptStatus{
+		DeploymentIdentifier: "bgd-test-1",
+		Reason:               v1alpha1.BlueGreenUrgentMetadataFuncAbstained,
+		Outcome:              v1alpha1.BlueGreenUrgentRequested,
+		RequestedAt:          metav1.NewTime(s.Now),
+	}
+	second := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if second.Observation.RDSUrgentNext {
+		t.Fatalf("the same deployment must not spend a second urgent observation: %+v", second)
+	}
+}
+
+func TestBlueGreenMetadataFuncDecisionDoesNotRequestUrgent(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		view := blueGreenView("AVAILABLE")
+		view.GreenInstances = nil
+		s.RDS.BlueGreen = view
+		s.Discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: blueGreenInProgress}
+	})
+
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.Observation.RDSUrgentNext {
+		t.Fatalf("a decisive metadataFunc result must not request urgent RDS: %+v", verdict)
+	}
+}
+
+func TestBlueGreenUrgentOutcomeAlwaysConsumesAttempt(t *testing.T) {
+	cases := map[string]v1alpha1.BlueGreenUrgentOutcome{
+		observe.RDSOutcomeSuccess: v1alpha1.BlueGreenUrgentSuccess,
+		observe.RDSOutcomeBusy:    v1alpha1.BlueGreenUrgentBusy,
+		observe.RDSOutcomeSkipped: v1alpha1.BlueGreenUrgentSkipped,
+		observe.RDSOutcomeTimeout: v1alpha1.BlueGreenUrgentTimeout,
+		observe.RDSOutcomeFailed:  v1alpha1.BlueGreenUrgentFailed,
+	}
+	for outcome, want := range cases {
+		t.Run(outcome, func(t *testing.T) {
+			s := writerSnapshot(func(s *observe.Snapshot) {
+				s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
+					DeploymentIdentifier: "bgd-test-1",
+					Source:               "db-1.abc.example",
+					UrgentAttempt: &v1alpha1.BlueGreenUrgentAttemptStatus{
+						DeploymentIdentifier: "bgd-test-1",
+						Reason:               v1alpha1.BlueGreenUrgentMetadataFuncAbstained,
+						Outcome:              v1alpha1.BlueGreenUrgentRequested,
+						RequestedAt:          metav1.NewTime(s.Now),
+					},
+				}
+				s.Trigger.RDSUrgentDue = true
+				s.RDS = observe.RDSObservation{Outcome: outcome, Urgent: true}
+			})
+			verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+			if verdict.UrgentAttempt == nil || verdict.UrgentAttempt.Outcome != want || verdict.Observation.RDSUrgentNext {
+				t.Fatalf("urgent outcome must consume the attempt: %+v", verdict)
+			}
+		})
+	}
+}
+
+func TestBlueGreenActiveWindowAcceptsOnlySameIdentifierUrgentCache(t *testing.T) {
+	build := func(id string, urgent bool) observe.Snapshot {
+		return writerSnapshot(func(s *observe.Snapshot) {
+			s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
+				DeploymentIdentifier: "bgd-test-1",
+				Source:               "db-1.abc.example",
+			}
+			view := blueGreenView(blueGreenInProgress)
+			view.DeploymentIdentifier = id
+			view.FromCache = true
+			view.FromUrgentCache = urgent
+			s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSuccess, FromCache: true, BlueGreen: view}
+		})
+	}
+
+	same := build("bgd-test-1", true)
+	if verdict := DecideBlueGreen(same, DecideEvidence(same), DecideHealth(same)); verdict.Committed == "" {
+		t.Fatalf("same-ID urgent cache must continue the active window: %+v", verdict)
+	}
+	for _, tc := range []struct {
+		name   string
+		id     string
+		urgent bool
+	}{
+		{name: "different ID", id: "bgd-other", urgent: true},
+		{name: "periodic cache", id: "bgd-test-1", urgent: false},
+		{name: "unknown ID", urgent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := build(tc.id, tc.urgent)
+			if verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s)); verdict.Committed != "" {
+				t.Fatalf("foreign cache must not advance the active window: %+v", verdict)
+			}
+		})
 	}
 }
 
@@ -2094,10 +2250,11 @@ func TestBlueGreenFreshCacheProjectsPreparedPhase(t *testing.T) {
 			Outcome:   observe.RDSOutcomeSuccess,
 			FromCache: true,
 			BlueGreen: observe.BlueGreenObservation{
-				Checked:   true,
-				FromCache: true,
-				Exists:    true,
-				Status:    "AVAILABLE",
+				Checked:              true,
+				DeploymentIdentifier: "bgd-test-1",
+				FromCache:            true,
+				Exists:               true,
+				Status:               "AVAILABLE",
 			},
 		}
 	})
@@ -2592,7 +2749,7 @@ func TestReadersRejectTransientGreenName(t *testing.T) {
 // real switch-state confirmation.
 func TestBlueGreenSuspectsOnBlueWriteLock(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
-		s.RDS.BlueGreen = observe.BlueGreenObservation{Checked: true, Exists: true, Status: "AVAILABLE"}
+		s.RDS.BlueGreen = observe.BlueGreenObservation{Checked: true, DeploymentIdentifier: "bgd-test-1", Exists: true, Status: "AVAILABLE"}
 		// the current writer went read-only but is not in recovery.
 		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 	})
@@ -2873,6 +3030,7 @@ func TestBlueGreenPreparedSurvivesSkippedPass(t *testing.T) {
 	// still Prepared, still 1s.
 	skipped := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
+		s.Resource.Status.BlueGreen.DeploymentIdentifier = "bgd-test-1"
 		s.Resource.Status.BlueGreen.Green = green
 	})
 	sv := DecideBlueGreen(skipped, DecideEvidence(skipped), DecideHealth(skipped))
@@ -2887,6 +3045,7 @@ func TestBlueGreenPreparedSurvivesSkippedPass(t *testing.T) {
 func TestBlueGreenJumpsFromDurableGreenOnSkippedPass(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
+		s.Resource.Status.BlueGreen.DeploymentIdentifier = "bgd-test-1"
 		s.Resource.Status.BlueGreen.Green = []v1alpha1.GreenInstanceStatus{
 			{Name: "db-1-green", Endpoint: "db-1-green.abc.example", Port: 5432, DBI: "db-GRN1", Writer: true},
 		}
@@ -2934,7 +3093,7 @@ func TestBlueGreenSuspicionYieldsToConfirmedFailover(t *testing.T) {
 		}}
 		s.Discovery.Endpoints = map[string]string{"db-1": "db-1.abc.example", "db-3": "db-3.abc.example"}
 		s.Discovery.Port = 5432
-		s.RDS.BlueGreen = observe.BlueGreenObservation{Checked: true, Exists: true, Status: "AVAILABLE"}
+		s.RDS.BlueGreen = observe.BlueGreenObservation{Checked: true, DeploymentIdentifier: "bgd-test-1", Exists: true, Status: "AVAILABLE"}
 		// A real blue-internal failover: the writer moved to db-3, confirmed.
 		s.Discovery.Writer = "db-3"
 		s.RDS.Writer = "db-3"

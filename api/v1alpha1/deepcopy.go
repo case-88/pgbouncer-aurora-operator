@@ -389,6 +389,10 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 		value := *in.BlueGreen.WritableGreenWriter
 		out.BlueGreen.WritableGreenWriter = &value
 	}
+	if in.BlueGreen.UrgentAttempt != nil {
+		value := *in.BlueGreen.UrgentAttempt
+		out.BlueGreen.UrgentAttempt = &value
+	}
 	out.ReaderSet.Added = copyStringSlice(in.ReaderSet.Added)
 	out.ReaderSet.Removed = copyStringSlice(in.ReaderSet.Removed)
 	if in.RDSObservation.ObservedAt != nil {

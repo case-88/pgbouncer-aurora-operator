@@ -126,6 +126,7 @@ const (
 type ObservationTrigger struct {
 	DiscoveryDue   bool
 	MonitorDue     bool
+	RDSUrgentDue   bool
 	MonitorScope   MonitorScope
 	MonitorTargets map[string]string
 }
@@ -245,10 +246,9 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	if o.SQL == nil || !trigger.DiscoveryDue {
 		s.Discovery = o.mergeDiscoveryCache(cr, s.Discovery, s.Now)
 	}
-	// Ordinary passes read status.rds only. An open Blue/Green window receives
-	// a current supplemental observation, but a Busy/Skipped urgent request must not
-	// promote the periodic cache into current switch evidence.
-	if o.RDS != nil && blueGreenWindowOpen(cr) {
+	// The synchronous Blue/Green RDS lane runs only from control's durable,
+	// one-shot request. Merely having an open window never spends AWS calls.
+	if o.RDS != nil && trigger.RDSUrgentDue {
 		s.RDS = o.mergeWindowRDS(cr, o.RDS.ObserveBlueGreenUrgent(ctx, cr), s.Now)
 	}
 	if o.Hosts != nil && trigger.MonitorDue {
@@ -353,10 +353,6 @@ func (o Observer) observeReaderAdmissionRDS(ctx context.Context, cr *v1alpha1.Pg
 // blueGreenWindowOpen is a scheduling fact from the durable Blue/Green
 // coordinate, not a re-decision of the scenario. Failover never opens this
 // AWS lane; it proceeds from SQL discovery and direct monitor evidence.
-func blueGreenWindowOpen(cr *v1alpha1.PgBouncerAurora) bool {
-	return cr != nil && cr.Status.BlueGreen.Source != ""
-}
-
 // readerAdmissionNeedsUrgent is an observation scheduling fact, deliberately
 // narrower than control's membership predicate. It identifies a new healthy
 // discovery member only; control still decides whether it may join.
@@ -496,11 +492,13 @@ func (o Observer) cachedBlueGreen(cr *v1alpha1.PgBouncerAurora, now time.Time) (
 		return BlueGreenObservation{}, false
 	}
 	view := BlueGreenObservation{
-		Checked:   true,
-		FromCache: true,
-		Exists:    cache.BlueGreen.Exists,
-		Status:    cache.BlueGreen.Status,
-		Partial:   cache.BlueGreen.Partial,
+		Checked:              true,
+		DeploymentIdentifier: cache.BlueGreen.DeploymentIdentifier,
+		FromCache:            true,
+		FromUrgentCache:      cache.BlueGreen.Urgent,
+		Exists:               cache.BlueGreen.Exists,
+		Status:               cache.BlueGreen.Status,
+		Partial:              cache.BlueGreen.Partial,
 	}
 	if len(cache.BlueGreen.Mappings) > 0 {
 		view.PairsByBlue = make(map[string]string, len(cache.BlueGreen.Mappings))
@@ -553,11 +551,13 @@ func CacheFromObservation(prior v1alpha1.RDSCacheStatus, obs RDSObservation, now
 	}
 	if obs.BlueGreen.Checked && !obs.BlueGreen.FromCache {
 		next.BlueGreen = v1alpha1.RDSCacheBlueGreenStatus{
-			Exists:        obs.BlueGreen.Exists,
-			Status:        obs.BlueGreen.Status,
-			Partial:       obs.BlueGreen.Partial,
-			Mappings:      cacheBlueGreenMappings(obs),
-			UnmappedGreen: cacheUnmappedGreen(obs),
+			DeploymentIdentifier: obs.BlueGreen.DeploymentIdentifier,
+			Urgent:               obs.Urgent,
+			Exists:               obs.BlueGreen.Exists,
+			Status:               obs.BlueGreen.Status,
+			Partial:              obs.BlueGreen.Partial,
+			Mappings:             cacheBlueGreenMappings(obs),
+			UnmappedGreen:        cacheUnmappedGreen(obs),
 		}
 		next.BluegreenRefreshedAt = &metav1.Time{Time: observedAt}
 	}
@@ -1092,15 +1092,20 @@ type RDSInstance struct {
 // "unknown", NOT "vanished". Exists=false is only a fact — the switchover
 // is truly gone — when Checked=true (both source and target sides answered).
 type BlueGreenObservation struct {
-	Checked bool
+	Checked              bool
+	DeploymentIdentifier string
 	// FromCache marks a view answered by the durable status.rds cache
 	// rather than a live describe — consumers treat it like any Checked
 	// view, but buildReport must not re-stamp bluegreenRefreshedAt from
 	// it (only a live lookup advances the freshness clock).
 	FromCache bool
-	Err       string
-	Exists    bool
-	Status    string
+	// FromUrgentCache marks a Fresh durable view written by this deployment's
+	// one-shot urgent observation. Control may use only a same-identifier view
+	// to continue an already-open switch.
+	FromUrgentCache bool
+	Err             string
+	Exists          bool
+	Status          string
 	// Partial means the deployment was found but one or more target cluster
 	// or target instance facts were missing from the same response set. The
 	// pair metadata remains intact for status, but control must not switch on

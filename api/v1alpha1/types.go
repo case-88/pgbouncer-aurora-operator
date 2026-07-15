@@ -613,6 +613,32 @@ const (
 	BlueGreenReturnSwitch BlueGreenReturnMode = "Switch"
 )
 
+// BlueGreenUrgentReason identifies why control spent the scenario's single
+// synchronous RDS observation. The attempt belongs to one deployment and is
+// never reset by a reconcile or process restart.
+// +kubebuilder:validation:Enum=MetadataFuncAbstained;CoordinatesMissing
+type BlueGreenUrgentReason string
+
+const (
+	BlueGreenUrgentMetadataFuncAbstained BlueGreenUrgentReason = "MetadataFuncAbstained"
+	BlueGreenUrgentCoordinatesMissing    BlueGreenUrgentReason = "CoordinatesMissing"
+)
+
+// BlueGreenUrgentOutcome is the durable outcome of the one-shot RDS attempt.
+// Requested is checkpointed before runtime may dispatch the call; every
+// terminal result consumes the same budget.
+// +kubebuilder:validation:Enum=Requested;Success;Busy;Skipped;Timeout;Failed
+type BlueGreenUrgentOutcome string
+
+const (
+	BlueGreenUrgentRequested BlueGreenUrgentOutcome = "Requested"
+	BlueGreenUrgentSuccess   BlueGreenUrgentOutcome = "Success"
+	BlueGreenUrgentBusy      BlueGreenUrgentOutcome = "Busy"
+	BlueGreenUrgentSkipped   BlueGreenUrgentOutcome = "Skipped"
+	BlueGreenUrgentTimeout   BlueGreenUrgentOutcome = "Timeout"
+	BlueGreenUrgentFailed    BlueGreenUrgentOutcome = "Failed"
+)
+
 // ReaderSetPhase is the reader-set scenario's display vocabulary.
 // +kubebuilder:validation:Enum=Stable;Verifying;Publishing;Active;Removed
 type ReaderSetPhase string
@@ -671,12 +697,14 @@ type FailoverStatus struct {
 // (the status exception the streaks use — phase stays display-only):
 // SwitchedAt clocks the 30s RESUME give-up.
 type BlueGreenStatus struct {
-	Phase               BlueGreenPhase      `json:"phase,omitempty"`
-	Source              string              `json:"source,omitempty"`
-	PhysicalTarget      string              `json:"physicalTarget,omitempty"`
-	CommittedCoordinate string              `json:"committedCoordinate,omitempty"`
-	ReturnMode          BlueGreenReturnMode `json:"returnMode,omitempty"`
-	SwitchedAt          *metav1.Time        `json:"switchedAt,omitempty"`
+	Phase                             BlueGreenPhase      `json:"phase,omitempty"`
+	DeploymentIdentifier              string              `json:"deploymentIdentifier,omitempty"`
+	LastCompletedDeploymentIdentifier string              `json:"lastCompletedDeploymentIdentifier,omitempty"`
+	Source                            string              `json:"source,omitempty"`
+	PhysicalTarget                    string              `json:"physicalTarget,omitempty"`
+	CommittedCoordinate               string              `json:"committedCoordinate,omitempty"`
+	ReturnMode                        BlueGreenReturnMode `json:"returnMode,omitempty"`
+	SwitchedAt                        *metav1.Time        `json:"switchedAt,omitempty"`
 	// Green is the durable green-coordinate record: the endpoints, ports,
 	// and physical identities of the green instances, recorded on a fresh
 	// RDS pass so the monitor can re-probe them EVERY pass (source 2 at the
@@ -695,7 +723,18 @@ type BlueGreenStatus struct {
 	// while every coordinate identity field still matches Green. This lets a
 	// confirmed switch use one pause-kill-reload-resume generation when the
 	// proof arrived on the immediately preceding monitor pass.
-	WritableGreenWriter *GreenWriterWritableStatus `json:"writableGreenWriter,omitempty"`
+	WritableGreenWriter *GreenWriterWritableStatus    `json:"writableGreenWriter,omitempty"`
+	UrgentAttempt       *BlueGreenUrgentAttemptStatus `json:"urgentAttempt,omitempty"`
+}
+
+// BlueGreenUrgentAttemptStatus is the durable one-shot budget record for one
+// Blue/Green deployment. RequestedAt is set before runtime receives the
+// trigger, so a process crash can skip an observation but cannot repeat it.
+type BlueGreenUrgentAttemptStatus struct {
+	DeploymentIdentifier string                 `json:"deploymentIdentifier"`
+	Reason               BlueGreenUrgentReason  `json:"reason"`
+	Outcome              BlueGreenUrgentOutcome `json:"outcome"`
+	RequestedAt          metav1.Time            `json:"requestedAt"`
 }
 
 // BlueGreenMappingStatus describes one blue instance and its green pair.
@@ -796,11 +835,13 @@ type RDSInstanceStatus struct {
 // contain only RDS coordinates; monitor-derived address and reachability facts
 // belong to BlueGreenStatus.Mappings.
 type RDSCacheBlueGreenStatus struct {
-	Exists        bool                     `json:"exists,omitempty"`
-	Status        string                   `json:"status,omitempty"`
-	Partial       bool                     `json:"partial,omitempty"`
-	Mappings      []BlueGreenMappingStatus `json:"mappings,omitempty"`
-	UnmappedGreen []RDSInstanceStatus      `json:"unmappedGreen,omitempty"`
+	DeploymentIdentifier string                   `json:"deploymentIdentifier,omitempty"`
+	Urgent               bool                     `json:"urgent,omitempty"`
+	Exists               bool                     `json:"exists,omitempty"`
+	Status               string                   `json:"status,omitempty"`
+	Partial              bool                     `json:"partial,omitempty"`
+	Mappings             []BlueGreenMappingStatus `json:"mappings,omitempty"`
+	UnmappedGreen        []RDSInstanceStatus      `json:"unmappedGreen,omitempty"`
 }
 
 // AgentUpgradeStatus projects the upgrade scenario.
