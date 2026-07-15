@@ -1122,11 +1122,12 @@ func TestMergeRDSCacheFreshServesStaleAbstains(t *testing.T) {
 		t.Fatalf("a fresh B/G cache must answer exists/status: %+v", got.BlueGreen)
 	}
 
-	// Stale cache: the denial stands, consumers abstain.
+	// Core cache may be stale while the independent Blue/Green cache remains
+	// fresh; preserve only the latter as a Prepared observation.
 	staleAt := metav1.NewTime(now.Add(-10 * time.Minute))
 	cr.Status.RDS.RefreshedAt = &staleAt
-	if got := o.mergeRDSCache(cr, RDSObservation{Outcome: RDSOutcomeSkipped}, now); got.Outcome != RDSOutcomeSkipped {
-		t.Fatalf("a stale cache must not be promoted: %+v", got)
+	if got := o.mergeRDSCache(cr, RDSObservation{Outcome: RDSOutcomeSkipped}, now); got.Outcome != RDSOutcomeSuccess || !got.FromCache || !got.BlueGreen.Exists || got.Writer != "" {
+		t.Fatalf("a fresh B/G cache must survive a stale core cache without promoting core facts: %+v", got)
 	}
 
 	// A real failure keeps its fact even with a fresh cache.

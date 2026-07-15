@@ -403,18 +403,22 @@ func (o Observer) mergeRDS(cr *v1alpha1.PgBouncerAurora, live RDSObservation, no
 		return live
 	}
 	cache := cr.Status.RDS
-	if !o.rdsCacheFresh(cr, now) {
+	coreFresh := o.rdsCacheFresh(cr, now)
+	bg, bgFresh := o.cachedBlueGreen(cr, now)
+	if !coreFresh && !bgFresh {
 		return live
 	}
 	out := RDSObservation{
 		Outcome:         RDSOutcomeSuccess,
 		FromCache:       true,
 		ReaderAdmission: live.ReaderAdmission,
-		ObservedAt:      cache.RefreshedAt.Time,
-		Writer:          cache.ClusterWriter,
-		Instances:       instancesFromCache(cache.Instances),
 	}
-	if bg, ok := o.cachedBlueGreen(cr, now); ok {
+	if coreFresh {
+		out.ObservedAt = cache.RefreshedAt.Time
+		out.Writer = cache.ClusterWriter
+		out.Instances = instancesFromCache(cache.Instances)
+	}
+	if bgFresh {
 		out.BlueGreen = bg
 	}
 	return out
