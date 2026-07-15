@@ -20,6 +20,7 @@ package control
 
 import (
 	"regexp"
+	"sort"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -74,6 +75,31 @@ type BlueGreenVerdict struct {
 	// scenario asks runtime to execute next (zero = no opinion).
 	Tick        time.Duration
 	Observation ObservationRequest
+	// RoleGroups is the one execution projection for this pass. Raw AWS
+	// relations never participate in routing; report only displays them.
+	RoleGroups BlueGreenRoleGroups
+	// RolesCertain is false when a fresh target probe cannot identify exactly
+	// one current writer. A destructive publish is blocked in that case.
+	RolesCertain bool
+}
+
+// BlueGreenRoleGroup holds the current members on each side of one PgBouncer
+// role. Blue and Green cardinalities are independent.
+type BlueGreenRoleGroup struct {
+	Blue  []string
+	Green []string
+}
+
+// BlueGreenRoleGroups is the complete writer/reader execution projection.
+type BlueGreenRoleGroups struct {
+	Writer BlueGreenRoleGroup
+	Reader BlueGreenRoleGroup
+}
+
+type blueGreenRoleProjection struct {
+	Groups       BlueGreenRoleGroups
+	TargetWriter string
+	Certain      bool
 }
 
 // DecideBlueGreen evaluates the blue/green scenario for one pass.
@@ -83,18 +109,102 @@ type BlueGreenVerdict struct {
 // Busy, failed passes, operator restarts — the window holds exactly as
 // published, because per-pass re-derivation needs no memory.
 func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health HealthVerdict) BlueGreenVerdict {
-	verdict := decideBlueGreen(s, evidence, health)
+	view := effectiveGreenView(s)
+	roles := projectBlueGreenRoles(s, evidence, health, view)
+	verdict := decideBlueGreen(s, evidence, health, view, roles)
+	verdict.RoleGroups = roles.Groups
+	verdict.RolesCertain = roles.Certain
 	finalizeBlueGreenIdentity(s, &verdict)
 	verdict.Observation = blueGreenObservationRequest(s, verdict)
 	requestBlueGreenImmediate(s, &verdict)
 	return verdict
 }
 
+// projectBlueGreenRoles converts current cluster role facts into the only
+// writer/reader grouping used by the Blue/Green state machine. AWS identity
+// relations are deliberately absent: source and target member counts and
+// roles are independent.
+func projectBlueGreenRoles(s observe.Snapshot, evidence EvidenceVerdict, health HealthVerdict, view observe.BlueGreenObservation) blueGreenRoleProjection {
+	blueWriter := evidence.Writer
+	blueReaders := append([]string(nil), evidence.Readers...)
+	if blueWriter == "" && s.Resource != nil {
+		blueWriter = s.Resource.Status.Topology.Writer
+		blueReaders = append([]string(nil), s.Resource.Status.Topology.Readers...)
+	}
+
+	targetWriter := view.TargetWriter
+	_, baselinePresent := view.TargetMembers[targetWriter]
+	certain := targetWriter != "" && baselinePresent
+	if s.Monitor.Ran {
+		checked := 0
+		baselineChecked := false
+		candidates := make([]string, 0, 1)
+		for name := range view.TargetMembers {
+			check, ok := s.Monitor.Hosts[name]
+			if !ok {
+				continue
+			}
+			checked++
+			if name == view.TargetWriter {
+				baselineChecked = true
+			}
+			if check.Reachable && !check.InRecovery {
+				candidates = append(candidates, name)
+			}
+		}
+		if checked > 0 && (baselineChecked || checked == len(view.TargetMembers)) {
+			sort.Strings(candidates)
+			if len(candidates) == 1 {
+				targetWriter = candidates[0]
+				certain = true
+			} else {
+				// Keep the durable RDS writer for display and continued probing,
+				// but do not authorize a new destructive publication.
+				certain = false
+			}
+		}
+	}
+
+	greenReaders := make([]string, 0, len(view.TargetMembers))
+	for name := range view.TargetMembers {
+		if name != targetWriter && health.Healthy(s, name) {
+			greenReaders = append(greenReaders, name)
+		}
+	}
+	blueReaders = uniqueSortedNamesExcluding(blueReaders, blueWriter)
+	sort.Strings(greenReaders)
+
+	groups := BlueGreenRoleGroups{
+		Reader: BlueGreenRoleGroup{Blue: blueReaders, Green: greenReaders},
+	}
+	if blueWriter != "" {
+		groups.Writer.Blue = []string{blueWriter}
+	}
+	if targetWriter != "" {
+		groups.Writer.Green = []string{targetWriter}
+	}
+	return blueGreenRoleProjection{Groups: groups, TargetWriter: targetWriter, Certain: certain}
+}
+
+func uniqueSortedNamesExcluding(names []string, excluded string) []string {
+	set := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		if name != "" && name != excluded {
+			set[name] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(set))
+	for name := range set {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // decideBlueGreen advances the durable Blue/Green window from the current
 // SQL, RDS, and direct-monitor facts without performing observation or I/O.
-func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health HealthVerdict) BlueGreenVerdict {
+func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health HealthVerdict, view observe.BlueGreenObservation, roles blueGreenRoleProjection) BlueGreenVerdict {
 	prior := s.Resource.Status.BlueGreen
-	view := effectiveGreenView(s)
 	fresh := liveRDS(s) || sameDeploymentImmediateCache(s, view, prior)
 	deploymentID := view.DeploymentIdentifier
 	if deploymentID == "" {
@@ -111,7 +221,7 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	// A green writer answering writable. The clone-name pattern
 	// catches it without any RDS view; the named green writer (fresh or
 	// from the durable record) catches it precisely, even on a Skipped pass.
-	greenOpen := greenWriteOpen(s) || greenWriterWritable(s, view)
+	greenOpen := greenWriteOpen(s) || greenWriterWritable(s, view, roles.TargetWriter)
 	// claimed means metadataFunc or RDS says IN_PROGRESS. Only switch-state
 	// evidence cold-opens a window: green write-open alone must not, because a
 	// green writer stays writable forever after completion.
@@ -158,7 +268,7 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 				Source:     source,
 				Tick:       tickWindow,
 			}
-			return switchToGreen(s, verdict, view, health)
+			return switchToGreen(s, verdict, view, health, roles)
 		case deploymentPermitted(s, view, prior.LastCompletedDeploymentIdentifier) && blueWriteLocked(s) && source != "":
 			// The blue writer write-lock fires ~8.6s before the
 			// switch-state sources confirm. With a deployment present,
@@ -224,8 +334,8 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 			// realignment): the window keeps command, but the
 			// coordinate it will return to must track the live blue writer.
 			verdict.Source = reanchorSource(s, evidence, verdict.Source)
-			if len(view.GreenInstances) > 0 {
-				return switchToGreen(s, verdict, view, health)
+			if len(view.TargetMembers) > 0 {
+				return switchToGreen(s, verdict, view, health, roles)
 			}
 			verdict.Phase = v1alpha1.BlueGreenConfirmed
 			return verdict
@@ -261,7 +371,9 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 		// open window must never fall through to the ordinary reader
 		// machine.
 		verdict.OwnsReader = true
-		verdict.Reader = greenReaderTarget(s, view, health)
+		if roles.Certain {
+			verdict.Reader = greenReaderTarget(s, view, health, roles)
+		}
 		if !verdict.Reader.Publish {
 			verdict.Reader = keepPublished(s.Published.Reader)
 		}
@@ -275,7 +387,7 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	// pass re-issues it from the green view,
 	// so the readers cannot be stranded on the old blue coordinates.
 	verdict.OwnsReader = true
-	verdict.Reader = reconcileReader(s, view, health)
+	verdict.Reader = reconcileReader(s, view, health, roles)
 
 	// The pause ladder runs BEFORE the return gate: a paused writer must
 	// be resumed before its coordinate can be cleaned up, or the return
@@ -419,7 +531,7 @@ func requestBlueGreenImmediate(s observe.Snapshot, verdict *BlueGreenVerdict) {
 		return
 	}
 	reason := v1alpha1.BlueGreenImmediateMetadataFuncAbstained
-	if len(effectiveGreenView(s).GreenInstances) == 0 {
+	if len(effectiveGreenView(s).TargetMembers) == 0 {
 		reason = v1alpha1.BlueGreenImmediateCoordinatesMissing
 	}
 	requestedAt := metav1.NewTime(s.Now)
@@ -452,26 +564,27 @@ func immediateOutcome(outcome string) v1alpha1.BlueGreenImmediateOutcome {
 // one jump — writer and readers together. Until the coordinate
 // resolves, the window stays Confirmed: open (suppressing failover) but
 // not moving.
-func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.BlueGreenObservation, health HealthVerdict) BlueGreenVerdict {
-	if view.Partial {
+func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.BlueGreenObservation, health HealthVerdict, roles blueGreenRoleProjection) BlueGreenVerdict {
+	if view.Partial || !roles.Certain {
 		// A live deployment with missing target facts is evidence of an
-		// incomplete read, not permission to switch to the subset we received.
+		// incomplete read. An ambiguous direct role observation likewise cannot
+		// authorize a destructive switch.
 		verdict.Phase = v1alpha1.BlueGreenConfirmed
 		return verdict
 	}
-	green, ok := view.GreenInstances[view.GreenWriter]
-	if view.GreenWriter == "" || !ok || green.Endpoint == "" {
+	green, ok := view.TargetMembers[roles.TargetWriter]
+	if roles.TargetWriter == "" || !ok || green.Endpoint == "" {
 		verdict.Phase = v1alpha1.BlueGreenConfirmed
 		return verdict
 	}
-	coordinate := greenCoordinate(s, health, view.GreenWriter, green)
+	coordinate := greenCoordinate(s, health, roles.TargetWriter, green)
 
 	// The writer jumps with a hold — waiting clients keep their TCP while
 	// the green side opens for writes. The one exception: if source 2
 	// already shows the green writer WRITABLE at this very moment, the
 	// hold's whole reason (waiting for that) is already satisfied, so we
 	// skip Holding/Resuming and resume immediately.
-	if greenWriterWritable(s, view) {
+	if greenWriterWritable(s, view, roles.TargetWriter) {
 		verdict.Target = switchWriterTarget(s, coordinate)
 	} else {
 		verdict.Target = holdWriterTarget(s, coordinate)
@@ -482,7 +595,7 @@ func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.Bl
 	// reader target at all, the published payload is FROZEN rather than
 	// falling through to the ordinary reader machine (batch F).
 	verdict.OwnsReader = true
-	verdict.Reader = greenReaderTarget(s, view, health)
+	verdict.Reader = greenReaderTarget(s, view, health, roles)
 	if !verdict.Reader.Publish {
 		verdict.Reader = keepPublished(s.Published.Reader)
 	}
@@ -498,9 +611,9 @@ func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.Bl
 // window never kills (measured) — but only a two-step verified one.
 // Otherwise the green DNS name carries the jump.
 func greenCoordinate(s observe.Snapshot, health HealthVerdict, name string, instance observe.RDSInstance) string {
-	if mapping, ok := durableGreenMapping(s, name, instance); ok {
-		phase := mapping.CoordinatePhase
-		if phase == "" && mapping.CoordinateSource == "direct-ip" {
+	if coordinate, ok := durableTargetCoordinate(s, name, instance); ok {
+		phase := coordinate.CoordinatePhase
+		if phase == "" && coordinate.CoordinateSource == "direct-ip" {
 			phase = v1alpha1.BlueGreenCoordinateIPVerified
 		}
 		switch phase {
@@ -510,11 +623,11 @@ func greenCoordinate(s observe.Snapshot, health HealthVerdict, name string, inst
 			if health.Unhealthy(s, name) {
 				return instance.Endpoint
 			}
-			if mapping.ActiveCoordinate != "" {
-				return mapping.ActiveCoordinate
+			if coordinate.ActiveCoordinate != "" {
+				return coordinate.ActiveCoordinate
 			}
-			if mapping.GreenAddress != "" {
-				return mapping.GreenAddress
+			if coordinate.Address != "" {
+				return coordinate.Address
 			}
 		}
 	}
@@ -524,36 +637,30 @@ func greenCoordinate(s observe.Snapshot, health HealthVerdict, name string, inst
 	return instance.Endpoint
 }
 
-// durableGreenMapping returns a mapping only when endpoint, port, and DBI
-// still identify the same physical green instance.
-func durableGreenMapping(s observe.Snapshot, name string, instance observe.RDSInstance) (v1alpha1.BlueGreenMappingStatus, bool) {
+// durableTargetCoordinate returns a coordinate only while endpoint, port, and
+// DBI still identify the same target member. AWS source relations are not part
+// of coordinate identity.
+func durableTargetCoordinate(s observe.Snapshot, name string, instance observe.RDSInstance) (v1alpha1.BlueGreenTargetCoordinateStatus, bool) {
 	if s.Resource == nil {
-		return v1alpha1.BlueGreenMappingStatus{}, false
+		return v1alpha1.BlueGreenTargetCoordinateStatus{}, false
 	}
-	for _, mapping := range s.Resource.Status.BlueGreen.Mappings {
-		if mapping.GreenInstance == name && mapping.GreenEndpoint == instance.Endpoint &&
-			mapping.GreenPort == instance.Port && mapping.GreenDBI == instance.DBI {
-			return mapping, true
+	for _, coordinate := range s.Resource.Status.BlueGreen.TargetCoordinates {
+		if coordinate.Name == name && coordinate.Endpoint == instance.Endpoint &&
+			coordinate.Port == instance.Port && coordinate.DBI == instance.DBI {
+			return coordinate, true
 		}
 	}
-	return v1alpha1.BlueGreenMappingStatus{}, false
+	return v1alpha1.BlueGreenTargetCoordinateStatus{}, false
 }
 
 // greenReaderHosts is the reader jump's coordinate set: every green
 // instance except the green writer, at its verified-IP-or-DNS coordinate,
 // sorted.
-func greenReaderHosts(s observe.Snapshot, view observe.BlueGreenObservation, health HealthVerdict) []string {
+func greenReaderHosts(s observe.Snapshot, view observe.BlueGreenObservation, health HealthVerdict, roles blueGreenRoleProjection) []string {
 	byName := map[string]string{}
-	for name, instance := range view.GreenInstances {
-		if name == view.GreenWriter || instance.Endpoint == "" {
-			continue
-		}
-		// Health gate (batch F): a green reader the direct monitor has
-		// CONFIRMED Unhealthy never enters the list. Unknown is not a
-		// disqualifier — the pair mapping is the membership truth and a
-		// just-created green may not be judged yet; only a thresholded
-		// negative verdict excludes.
-		if health.Unhealthy(s, name) {
+	for _, name := range roles.Groups.Reader.Green {
+		instance, ok := view.TargetMembers[name]
+		if !ok || instance.Endpoint == "" || !health.Healthy(s, name) {
 			continue
 		}
 		byName[instanceNameOf(name)] = greenCoordinate(s, health, name, instance)
@@ -565,14 +672,14 @@ func greenReaderHosts(s observe.Snapshot, view observe.BlueGreenObservation, hea
 // one-shot pause-kill-reload-resume. An empty admissible reader set falls back
 // to the green writer; an unresolved writer returns no target so the window
 // freezes the last published payload.
-func greenReaderTarget(s observe.Snapshot, view observe.BlueGreenObservation, health HealthVerdict) RoleTarget {
-	hosts := greenReaderHosts(s, view, health)
+func greenReaderTarget(s observe.Snapshot, view observe.BlueGreenObservation, health HealthVerdict, roles blueGreenRoleProjection) RoleTarget {
+	hosts := greenReaderHosts(s, view, health, roles)
 	if len(hosts) == 0 {
 		// No green reader (an asymmetric deployment with readers only on
 		// blue): fall back to the green WRITER coordinate so reads route to
 		// it — never an empty reader list.
-		if writer, ok := view.GreenInstances[view.GreenWriter]; ok && writer.Endpoint != "" {
-			hosts = []string{greenCoordinate(s, health, view.GreenWriter, writer)}
+		if writer, ok := view.TargetMembers[roles.TargetWriter]; ok && writer.Endpoint != "" {
+			hosts = []string{greenCoordinate(s, health, roles.TargetWriter, writer)}
 		} else {
 			return RoleTarget{}
 		}
@@ -594,14 +701,17 @@ func greenReaderTarget(s observe.Snapshot, view observe.BlueGreenObservation, he
 // healthy green reader left the list falls back to the green writer — all
 // as plain reloads, never another pause-kill. An unacked one-shot always
 // stays put above everything else.
-func reconcileReader(s observe.Snapshot, view observe.BlueGreenObservation, health HealthVerdict) RoleTarget {
+func reconcileReader(s observe.Snapshot, view observe.BlueGreenObservation, health HealthVerdict, roles blueGreenRoleProjection) RoleTarget {
 	// 1. An unacked one-shot on the wire stays put, above everything else:
 	//    a coordinate blip must never overwrite an in-flight pause-kill with
 	//    a new switch generation before the agent acked the old one.
 	if oneShotPending(s.Published.Reader, s.Workloads.Reader) {
 		return keepPublished(s.Published.Reader)
 	}
-	want := greenReaderTarget(s, view, health)
+	if !roles.Certain {
+		return normalizeReader(s)
+	}
+	want := greenReaderTarget(s, view, health, roles)
 	if !want.Publish {
 		// No resolvable green target this pass: freeze the published
 		// payload — an open window never yields to the ordinary machine.
@@ -655,7 +765,7 @@ func reloadReaderTarget(target RoleTarget) RoleTarget {
 // that already point at the same physical instance after completion.
 func greenPhysicalDBIs(s observe.Snapshot, view observe.BlueGreenObservation, hosts []string) (map[string]bool, bool) {
 	aliases := map[string]string{}
-	for name, instance := range view.GreenInstances {
+	for name, instance := range view.TargetMembers {
 		if instance.DBI == "" {
 			continue
 		}
@@ -667,13 +777,13 @@ func greenPhysicalDBIs(s observe.Snapshot, view observe.BlueGreenObservation, ho
 		}
 	}
 	if s.Resource != nil {
-		for _, mapping := range s.Resource.Status.BlueGreen.Mappings {
-			if mapping.GreenDBI == "" {
+		for _, coordinate := range s.Resource.Status.BlueGreen.TargetCoordinates {
+			if coordinate.DBI == "" {
 				continue
 			}
-			for _, coordinate := range []string{mapping.GreenEndpoint, mapping.GreenAddress, mapping.ActiveCoordinate} {
-				if coordinate != "" {
-					aliases[coordinate] = mapping.GreenDBI
+			for _, representation := range []string{coordinate.Endpoint, coordinate.Address, coordinate.ActiveCoordinate} {
+				if representation != "" {
+					aliases[representation] = coordinate.DBI
 				}
 			}
 		}
@@ -698,15 +808,15 @@ func greenPhysicalDBIs(s observe.Snapshot, view observe.BlueGreenObservation, ho
 // the current or durably mapped green member set.
 func greenDBIsOnly(s observe.Snapshot, view observe.BlueGreenObservation, identities map[string]bool) bool {
 	green := map[string]bool{}
-	for _, instance := range view.GreenInstances {
+	for _, instance := range view.TargetMembers {
 		if instance.DBI != "" {
 			green[instance.DBI] = true
 		}
 	}
 	if s.Resource != nil {
-		for _, mapping := range s.Resource.Status.BlueGreen.Mappings {
-			if mapping.GreenDBI != "" {
-				green[mapping.GreenDBI] = true
+		for _, coordinate := range s.Resource.Status.BlueGreen.TargetCoordinates {
+			if coordinate.DBI != "" {
+				green[coordinate.DBI] = true
 			}
 		}
 	}
@@ -733,14 +843,14 @@ func greenMemberNames(s observe.Snapshot, view observe.BlueGreenObservation, hos
 			coords[check.Address] = name
 		}
 	}
-	for name, instance := range view.GreenInstances {
+	for name, instance := range view.TargetMembers {
 		add(name, instance)
 	}
 	if s.Resource != nil {
-		for _, mapping := range s.Resource.Status.BlueGreen.Mappings {
-			for _, coordinate := range []string{mapping.GreenEndpoint, mapping.GreenAddress, mapping.ActiveCoordinate} {
-				if coordinate != "" {
-					coords[coordinate] = mapping.GreenInstance
+		for _, coordinate := range s.Resource.Status.BlueGreen.TargetCoordinates {
+			for _, representation := range []string{coordinate.Endpoint, coordinate.Address, coordinate.ActiveCoordinate} {
+				if representation != "" {
+					coords[representation] = coordinate.Name
 				}
 			}
 		}
@@ -793,8 +903,8 @@ func readerOnGreen(s observe.Snapshot, view observe.BlueGreenObservation) bool {
 			accept[check.Address] = true
 		}
 	}
-	for name, instance := range view.GreenInstances {
-		if name == view.GreenWriter {
+	for name, instance := range view.TargetMembers {
+		if name == view.TargetWriter {
 			continue
 		}
 		// EVERY green reader coordinate counts as "on green" — a published
@@ -807,8 +917,8 @@ func readerOnGreen(s observe.Snapshot, view observe.BlueGreenObservation) bool {
 	// published writer-fallback (no healthy green reader at the time) is
 	// LANDED — upgrading it back to the reader list when a member recovers
 	// is the health-reshape step's job (a plain reload), never a re-jump.
-	if writer, ok := view.GreenInstances[view.GreenWriter]; ok {
-		addCoord(view.GreenWriter, writer)
+	if writer, ok := view.TargetMembers[view.TargetWriter]; ok {
+		addCoord(view.TargetWriter, writer)
 	}
 	hosts := s.Published.Reader.Desired.BackendHosts
 	if len(hosts) == 0 {
@@ -868,25 +978,25 @@ func greenWriterOpenNow(s observe.Snapshot, greenWriter string) bool {
 // A current direct probe wins. When metadataFunc/RDS confirmation arrives one
 // reconcile after that probe, the bounded durable proof preserves the one-shot path
 // without treating generic Healthy state as a write-capability signal.
-func greenWriterWritable(s observe.Snapshot, view observe.BlueGreenObservation) bool {
+func greenWriterWritable(s observe.Snapshot, view observe.BlueGreenObservation, targetWriter string) bool {
 	if s.Monitor.Ran {
-		if _, checked := s.Monitor.Hosts[view.GreenWriter]; checked {
-			return greenWriterOpenNow(s, view.GreenWriter)
+		if _, checked := s.Monitor.Hosts[targetWriter]; checked {
+			return greenWriterOpenNow(s, targetWriter)
 		}
 	}
-	return rememberedGreenWriterWritable(s, view)
+	return rememberedGreenWriterWritable(s, view, targetWriter)
 }
 
-func rememberedGreenWriterWritable(s observe.Snapshot, view observe.BlueGreenObservation) bool {
+func rememberedGreenWriterWritable(s observe.Snapshot, view observe.BlueGreenObservation, targetWriter string) bool {
 	if s.Resource == nil {
 		return false
 	}
 	remembered := s.Resource.Status.BlueGreen.WritableGreenWriter
-	green, ok := view.GreenInstances[view.GreenWriter]
+	green, ok := view.TargetMembers[targetWriter]
 	if remembered == nil || !ok || !healthFresh(s, &remembered.ObservedAt) {
 		return false
 	}
-	return sameGreenWriterCoordinate(*remembered, view.GreenWriter, green)
+	return sameGreenWriterCoordinate(*remembered, targetWriter, green)
 }
 
 func sameGreenWriterCoordinate(remembered v1alpha1.GreenWriterWritableStatus, name string, green observe.RDSInstance) bool {
@@ -1062,7 +1172,7 @@ func deploymentKnown(s observe.Snapshot, view observe.BlueGreenObservation) bool
 	// A Fresh durable cache is sufficient to expose an existing deployment as
 	// Prepared. It is not sufficient to claim an active switch: claimed and
 	// switching states still require live RDS/SQL/monitor evidence above.
-	return (fresh || view.FromCache) && view.Exists || len(view.GreenInstances) > 0
+	return (fresh || view.FromCache) && view.Exists || len(view.TargetMembers) > 0
 }
 
 // deploymentPermitted allows only a known, non-terminal deployment that has
@@ -1106,14 +1216,36 @@ func effectiveGreenView(s observe.Snapshot) observe.BlueGreenObservation {
 	if view.DeploymentIdentifier == "" && !view.Checked && !view.FromCache {
 		view.DeploymentIdentifier = s.Resource.Status.BlueGreen.DeploymentIdentifier
 	}
-	if len(view.GreenInstances) > 0 || len(s.Resource.Status.BlueGreen.Green) == 0 {
+	if len(view.TargetMembers) > 0 {
 		return view
 	}
-	view.GreenInstances = map[string]observe.RDSInstance{}
+	view.TargetMembers = map[string]observe.RDSInstance{}
+	for _, target := range s.Resource.Status.RDS.BlueGreen.TargetMembers {
+		view.TargetMembers[target.Name] = observe.RDSInstance{
+			Status: target.Status, Endpoint: target.Endpoint, Port: target.Port,
+			AZ: target.AZ, DBI: target.DBI,
+		}
+	}
+	view.TargetWriter = s.Resource.Status.RDS.BlueGreen.TargetWriter
+	if len(view.TargetMembers) > 0 {
+		return view
+	}
+	for _, coordinate := range s.Resource.Status.BlueGreen.TargetCoordinates {
+		view.TargetMembers[coordinate.Name] = observe.RDSInstance{
+			Endpoint: coordinate.Endpoint, Port: coordinate.Port, DBI: coordinate.DBI,
+		}
+		if coordinate.Role == "writer" {
+			view.TargetWriter = coordinate.Name
+		}
+	}
+	if len(view.TargetMembers) > 0 {
+		return view
+	}
+	// Read compatibility for CRs written before the target-centric status.
 	for _, green := range s.Resource.Status.BlueGreen.Green {
-		view.GreenInstances[green.Name] = observe.RDSInstance{Endpoint: green.Endpoint, Port: green.Port, DBI: green.DBI}
+		view.TargetMembers[green.Name] = observe.RDSInstance{Endpoint: green.Endpoint, Port: green.Port, DBI: green.DBI}
 		if green.Writer {
-			view.GreenWriter = green.Name
+			view.TargetWriter = green.Name
 		}
 	}
 	return view

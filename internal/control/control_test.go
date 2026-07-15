@@ -1959,16 +1959,155 @@ func TestStaleRDSWriterDoesNotBlockSQLFailover(t *testing.T) {
 }
 
 func blueGreenView(status string) observe.BlueGreenObservation {
+	targets := map[string]observe.RDSInstance{
+		"db-1-green": {Endpoint: "db-1-green.abc.example", Port: 5432, DBI: "db-GRN1", Status: "available"},
+	}
 	return observe.BlueGreenObservation{
 		DeploymentIdentifier: "bgd-test-1",
 		Checked:              true,
 		Exists:               true,
 		Status:               status,
-		PairsByBlue:          map[string]string{"db-1": "db-1-green"},
-		GreenWriter:          "db-1-green",
-		GreenInstances: map[string]observe.RDSInstance{
-			"db-1-green": {Endpoint: "db-1-green.abc.example", Port: 5432, DBI: "db-GRN1", Status: "available"},
-		},
+		Relations: []observe.BlueGreenRelation{{
+			SourceMember: "db-1", TargetMember: "db-1-green", Status: "AVAILABLE",
+		}},
+		TargetWriter:  "db-1-green",
+		TargetMembers: targets,
+		// Compatibility aliases keep older test mutations readable while
+		// control consumes only the canonical target facts.
+		PairsByBlue:    map[string]string{"db-1": "db-1-green"},
+		GreenWriter:    "db-1-green",
+		GreenInstances: targets,
+	}
+}
+
+func TestBlueGreenRoleGroupsUseCurrentRolesNotRelations(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Discovery.Writer = "db-2"
+		s.Discovery.Readers = []string{"db-0", "db-1"}
+		s.Discovery.Endpoints = map[string]string{
+			"db-0": "db-0.abc.example",
+			"db-1": "db-1.abc.example",
+			"db-2": "db-2.abc.example",
+		}
+		s.RDS.Writer = "db-2"
+		s.Published.Writer.Desired.BackendHosts = []string{"db-2.abc.example"}
+		s.Published.Reader.Desired.BackendHosts = []string{"db-0.abc.example", "db-1.abc.example"}
+
+		s.RDS.BlueGreen = observe.BlueGreenObservation{
+			DeploymentIdentifier: "bgd-live-shape",
+			Checked:              true,
+			Exists:               true,
+			Status:               blueGreenInProgress,
+			Relations: []observe.BlueGreenRelation{
+				{SourceMember: "db-0", TargetMember: "g-0", Status: "AVAILABLE"},
+				{SourceMember: "db-1", TargetMember: "g-1", Status: "AVAILABLE"},
+				// The Blue writer's AWS counterpart is a Green reader.
+				{SourceMember: "db-2", TargetMember: "g-2", Status: "AVAILABLE"},
+				// The actual Green writer has no source counterpart.
+				{TargetMember: "g-3", Status: "MISSING_SOURCE"},
+			},
+			TargetWriter: "g-3",
+			TargetMembers: map[string]observe.RDSInstance{
+				"g-0": {Endpoint: "g-0.example", Port: 5432, DBI: "g-0-dbi"},
+				"g-1": {Endpoint: "g-1.example", Port: 5432, DBI: "g-1-dbi"},
+				"g-2": {Endpoint: "g-2.example", Port: 5432, DBI: "g-2-dbi"},
+				"g-3": {Endpoint: "g-3.example", Port: 5432, DBI: "g-3-dbi"},
+			},
+		}
+		s.Monitor.Hosts = map[string]observe.HostCheck{
+			"db-2": {Reachable: true},
+			"g-0":  {Reachable: true, ReadOnly: true, InRecovery: true},
+			"g-1":  {Reachable: true, ReadOnly: true, InRecovery: true},
+			"g-2":  {Reachable: true, ReadOnly: true, InRecovery: true},
+			"g-3":  {Reachable: true, ReadOnly: true},
+		}
+	})
+
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if !reflect.DeepEqual(verdict.RoleGroups.Writer.Blue, []string{"db-2"}) ||
+		!reflect.DeepEqual(verdict.RoleGroups.Writer.Green, []string{"g-3"}) {
+		t.Fatalf("writer group must follow current roles, not AWS relations: %+v", verdict.RoleGroups.Writer)
+	}
+	if !reflect.DeepEqual(verdict.RoleGroups.Reader.Blue, []string{"db-0", "db-1"}) ||
+		!reflect.DeepEqual(verdict.RoleGroups.Reader.Green, []string{"g-0", "g-1", "g-2"}) {
+		t.Fatalf("reader group must include every healthy target reader: %+v", verdict.RoleGroups.Reader)
+	}
+	if !verdict.Target.Publish || !reflect.DeepEqual(verdict.Target.Desired.BackendHosts, []string{"g-3.example"}) {
+		t.Fatalf("target-only Green writer must receive the writer jump: %+v", verdict.Target)
+	}
+	if !verdict.Reader.Publish || !reflect.DeepEqual(verdict.Reader.Desired.BackendHosts, []string{"g-0.example", "g-1.example", "g-2.example"}) {
+		t.Fatalf("unequal-cardinality Green reader group must receive one reader jump: %+v", verdict.Reader)
+	}
+}
+
+func TestBlueGreenRoleGroupsIncludeTargetOnlyHealthyReader(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		view := blueGreenView(blueGreenInProgress)
+		view.TargetMembers["target-only-reader"] = observe.RDSInstance{
+			Endpoint: "target-only-reader.example", Port: 5432, DBI: "target-only-reader-dbi",
+		}
+		s.RDS.BlueGreen = view
+		s.Monitor.Hosts["target-only-reader"] = observe.HostCheck{
+			Reachable: true, ReadOnly: true, InRecovery: true,
+		}
+	})
+
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if !reflect.DeepEqual(verdict.RoleGroups.Reader.Green, []string{"target-only-reader"}) {
+		t.Fatalf("a healthy target-only member must join the Green reader group: %+v", verdict.RoleGroups.Reader)
+	}
+	if !reflect.DeepEqual(verdict.Reader.Desired.BackendHosts, []string{"target-only-reader.example"}) {
+		t.Fatalf("the target-only reader must receive traffic on the initial jump: %+v", verdict.Reader.Desired)
+	}
+}
+
+func TestBlueGreenFreshMonitorCanOverrideTargetWriterRole(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		view := blueGreenView(blueGreenInProgress)
+		view.TargetMembers["db-2-green"] = observe.RDSInstance{
+			Endpoint: "db-2-green.example", Port: 5432, DBI: "db-GRN2",
+		}
+		s.RDS.BlueGreen = view
+		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
+		s.Monitor.Hosts["db-2-green"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	})
+
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if !verdict.RolesCertain || !reflect.DeepEqual(verdict.RoleGroups.Writer.Green, []string{"db-2-green"}) {
+		t.Fatalf("one fresh non-recovery target must override the durable RDS role: %+v", verdict)
+	}
+	if !verdict.Target.Publish || !reflect.DeepEqual(verdict.Target.Desired.BackendHosts, []string{"db-2-green.example"}) {
+		t.Fatalf("the current monitor-selected target writer must receive the jump: %+v", verdict.Target)
+	}
+}
+
+func TestBlueGreenAmbiguousTargetRoleBlocksDestructivePublish(t *testing.T) {
+	build := func(committed bool) observe.Snapshot {
+		return writerSnapshot(func(s *observe.Snapshot) {
+			view := blueGreenView(blueGreenInProgress)
+			view.TargetMembers["db-2-green"] = observe.RDSInstance{
+				Endpoint: "db-2-green.example", Port: 5432, DBI: "db-GRN2",
+			}
+			s.RDS.BlueGreen = view
+			s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+			s.Monitor.Hosts["db-2-green"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+			if committed {
+				openWindow(s, "db-1-green.abc.example")
+			}
+		})
+	}
+
+	before := build(false)
+	blocked := DecideBlueGreen(before, DecideEvidence(before), DecideHealth(before))
+	if blocked.RolesCertain || blocked.Target.Publish || blocked.Phase != v1alpha1.BlueGreenConfirmed {
+		t.Fatalf("two non-recovery targets must hold before commit: %+v", blocked)
+	}
+
+	after := build(true)
+	held := DecideBlueGreen(after, DecideEvidence(after), DecideHealth(after))
+	if held.RolesCertain || held.Target.Desired.ApplyMode != contract.ApplyModeReload ||
+		!reflect.DeepEqual(held.Target.Desired.BackendHosts, []string{"db-1-green.abc.example"}) {
+		t.Fatalf("a post-commit role wobble must keep the committed coordinate without another destructive publish: %+v", held)
 	}
 }
 
@@ -2048,6 +2187,7 @@ func TestBlueGreenMetadataFuncDecisionDoesNotRequestImmediate(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		view := blueGreenView("AVAILABLE")
 		view.GreenInstances = nil
+		view.TargetMembers = nil
 		s.RDS.BlueGreen = view
 		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenInProgress}
 	})
@@ -2315,6 +2455,7 @@ func TestBlueGreenUnresolvedCoordinateConfirmsWithoutMoving(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		view := blueGreenView("SWITCHOVER_IN_PROGRESS")
 		view.GreenInstances = nil
+		view.TargetMembers = nil
 		s.RDS.BlueGreen = view
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
@@ -2537,7 +2678,7 @@ func TestBlueGreenSwitchPrefersVerifiedIP(t *testing.T) {
 		return writerSnapshot(func(s *observe.Snapshot) {
 			s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
 			s.Monitor.Hosts["db-1-green"] = observe.HostCheck{
-				Reachable: true, ReadOnly: true, InRecovery: true,
+				Reachable: true, ReadOnly: true,
 				Address: "10.0.0.42", AddressVerified: verified,
 			}
 		})
@@ -2693,26 +2834,26 @@ func TestBlueGreenRejectsInvalidDurableWritableGreenWriter(t *testing.T) {
 		{
 			name: "endpoint changed",
 			mutate: func(s *observe.Snapshot) {
-				s.RDS.BlueGreen.GreenInstances["db-1-green"] = observe.RDSInstance{Endpoint: "db-1-green-new.abc.example", Port: 5432, DBI: "db-GRN1"}
+				s.RDS.BlueGreen.TargetMembers["db-1-green"] = observe.RDSInstance{Endpoint: "db-1-green-new.abc.example", Port: 5432, DBI: "db-GRN1"}
 			},
 		},
 		{
 			name: "port changed",
 			mutate: func(s *observe.Snapshot) {
-				s.RDS.BlueGreen.GreenInstances["db-1-green"] = observe.RDSInstance{Endpoint: "db-1-green.abc.example", Port: 6432, DBI: "db-GRN1"}
+				s.RDS.BlueGreen.TargetMembers["db-1-green"] = observe.RDSInstance{Endpoint: "db-1-green.abc.example", Port: 6432, DBI: "db-GRN1"}
 			},
 		},
 		{
 			name: "dbi changed",
 			mutate: func(s *observe.Snapshot) {
-				s.RDS.BlueGreen.GreenInstances["db-1-green"] = observe.RDSInstance{Endpoint: "db-1-green.abc.example", Port: 5432, DBI: "db-GRN2"}
+				s.RDS.BlueGreen.TargetMembers["db-1-green"] = observe.RDSInstance{Endpoint: "db-1-green.abc.example", Port: 5432, DBI: "db-GRN2"}
 			},
 		},
 		{
 			name: "writer name changed",
 			mutate: func(s *observe.Snapshot) {
-				s.RDS.BlueGreen.GreenWriter = "db-2-green"
-				s.RDS.BlueGreen.GreenInstances["db-2-green"] = observe.RDSInstance{Endpoint: "db-2-green.abc.example", Port: 5432, DBI: "db-GRN2"}
+				s.RDS.BlueGreen.TargetWriter = "db-2-green"
+				s.RDS.BlueGreen.TargetMembers["db-2-green"] = observe.RDSInstance{Endpoint: "db-2-green.abc.example", Port: 5432, DBI: "db-GRN2"}
 			},
 		},
 		{
@@ -2757,6 +2898,7 @@ func TestBlueGreenReadersJumpToGreenCoordinates(t *testing.T) {
 		view.PairsByBlue = map[string]string{"db-1": "db-1-green", "db-0": "db-0-green"}
 		view.GreenInstances["db-0-green"] = observe.RDSInstance{Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0"}
 		s.RDS.BlueGreen = view
+		s.Monitor.Hosts["db-0-green"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if !verdict.OwnsReader || !verdict.Reader.Publish {
@@ -3012,6 +3154,7 @@ func TestBlueGreenReaderJumpReissuedOnPartialPublish(t *testing.T) {
 		view.PairsByBlue = map[string]string{"db-1": "db-1-green", "db-0": "db-0-green"}
 		view.GreenInstances["db-0-green"] = observe.RDSInstance{Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0"}
 		s.RDS.BlueGreen = view
+		s.Monitor.Hosts["db-0-green"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if !verdict.OwnsReader || !verdict.Reader.Publish {
@@ -3241,6 +3384,7 @@ func TestBlueGreenReaderJumpNormalizesOnlyAfterAllPodsAck(t *testing.T) {
 			view := blueGreenView("SWITCHOVER_IN_PROGRESS")
 			view.GreenInstances["db-0-green"] = observe.RDSInstance{Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0"}
 			s.RDS.BlueGreen = view
+			s.Monitor.Hosts["db-0-green"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
 			s.Workloads.Reader = roleWorkloadForGenerations("agent:test", s.Published.Reader.Desired, readerGens...)
 		})
 	}
@@ -3268,11 +3412,11 @@ func TestBlueGreenReaderWobbleDoesNotReissue(t *testing.T) {
 			BackendHosts: []string{"10.0.0.50"}, BackendPort: 5432, ApplyMode: contract.ApplyModeReload,
 		}}
 		view := blueGreenView("SWITCHOVER_IN_PROGRESS")
-		view.GreenInstances = map[string]observe.RDSInstance{
+		view.TargetMembers = map[string]observe.RDSInstance{
 			"db-1-green": {Endpoint: "db-1-green.abc.example", Port: 5432, DBI: "db-GRN1"},
 			"db-0-green": {Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0"},
 		}
-		view.GreenWriter = "db-1-green"
+		view.TargetWriter = "db-1-green"
 		s.RDS.BlueGreen = view
 		// The monitor knows the green reader's IP is 10.0.0.50 (what we published).
 		s.Monitor.Hosts["db-0-green"] = observe.HostCheck{Reachable: true, ReadOnly: true, Address: "10.0.0.50"}
@@ -3295,10 +3439,10 @@ func TestBlueGreenReaderSameDBICoordinateChangeUsesReload(t *testing.T) {
 			Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0",
 		}
 		s.RDS.BlueGreen = view
-		s.Resource.Status.BlueGreen.Mappings = []v1alpha1.BlueGreenMappingStatus{{
-			BlueInstance: "db-0", GreenInstance: "db-0-green",
-			GreenEndpoint: "db-0-green.abc.example", GreenPort: 5432, GreenDBI: "db-GRN0",
-			GreenAddress: "10.0.0.50", ActiveCoordinate: "db-0-green.abc.example",
+		s.Monitor.Hosts["db-0-green"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
+		s.Resource.Status.BlueGreen.TargetCoordinates = []v1alpha1.BlueGreenTargetCoordinateStatus{{
+			Name: "db-0-green", Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0",
+			Address: "10.0.0.50", ActiveCoordinate: "db-0-green.abc.example",
 			CoordinatePhase: v1alpha1.BlueGreenCoordinateDNSFallback, CoordinateSource: "dns-fallback",
 		}}
 	})
@@ -3698,6 +3842,7 @@ func TestBlueGreenReaderFallbackUpgradesWhenGreenReaderAppears(t *testing.T) {
 		view := blueGreenView("SWITCHOVER_IN_PROGRESS")
 		view.GreenInstances["db-0-green"] = observe.RDSInstance{Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0"}
 		s.RDS.BlueGreen = view
+		s.Monitor.Hosts["db-0-green"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Reader.Desired.BackendHosts[0] != "db-0-green.abc.example" {
@@ -4146,13 +4291,15 @@ func blueGreenViewWithReaders(status string) observe.BlueGreenObservation {
 	return view
 }
 
-// F-1: the jump list is health-gated — a green reader the monitor has
-// CONFIRMED Unhealthy never enters; Unknown (not judged yet) still does.
+// F-1: the jump list is health-gated — only a monitor-confirmed Healthy
+// target reader enters. Unhealthy and Unknown targets stay out.
 func TestBlueGreenJumpExcludesConfirmedUnhealthyGreenReader(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS.BlueGreen = blueGreenViewWithReaders("SWITCHOVER_IN_PROGRESS")
 		s.Discovery.MetadataFunc.Status = "SWITCHOVER_IN_PROGRESS"
-		// db-0-green is confirmed Unhealthy; db-2-green has no judgment yet.
+		s.Monitor.Hosts["db-0-green"] = observe.HostCheck{Reachable: false}
+		s.Monitor.Hosts["db-2-green"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
+		// db-0-green is confirmed Unhealthy; db-2-green is established Healthy.
 		observedAt := metav1.NewTime(s.Now)
 		s.Resource.Status.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{
 			"db-0-green": {Phase: v1alpha1.HealthUnhealthy, FailureStreak: 3, LastObservedAt: &observedAt},
@@ -4164,7 +4311,7 @@ func TestBlueGreenJumpExcludesConfirmedUnhealthyGreenReader(t *testing.T) {
 	}
 	hosts := verdict.Reader.Desired.BackendHosts
 	if len(hosts) != 1 || hosts[0] != "db-2-green.abc.example" {
-		t.Fatalf("a confirmed-Unhealthy green reader must be excluded (Unknown included): %v", hosts)
+		t.Fatalf("only the confirmed-Healthy green reader may enter: %v", hosts)
 	}
 }
 
@@ -4176,6 +4323,8 @@ func TestBlueGreenWindowTracksGreenReaderHealth(t *testing.T) {
 		return writerSnapshot(func(s *observe.Snapshot) {
 			view := blueGreenViewWithReaders("SWITCHOVER_IN_PROGRESS")
 			s.RDS.BlueGreen = view
+			s.Monitor.Hosts["db-0-green"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
+			s.Monitor.Hosts["db-2-green"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
 			openWindow(s, "db-1-green.abc.example")
 			// The reader jump has landed and normalized: both green readers
 			// are the published (acked) reload payload.

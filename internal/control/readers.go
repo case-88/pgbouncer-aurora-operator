@@ -690,23 +690,14 @@ func readerAdmissionAllowed(s observe.Snapshot, name string, failover WriterVerd
 }
 
 // greenCloneAdmissionAllowed is the handoff from the Blue/Green owner to the
-// ordinary reader scenario. A target-only Green member is never permitted
-// before the switch window closes. After completion, it must still be present
-// in the durable unmapped-member facts; SQL discovery and monitor health then
-// provide the normal reader admission proof.
+// ordinary reader scenario. While the window is open, Blue/Green owns every
+// target member. After a deployment completes, current SQL discovery and
+// monitor health are sufficient; an AWS source counterpart is irrelevant.
 func greenCloneAdmissionAllowed(s observe.Snapshot, name string) bool {
 	if s.Resource == nil || s.Resource.Status.BlueGreen.Source != "" {
 		return false
 	}
-	if _, ok := s.RDS.BlueGreen.UnmappedGreenInstances[name]; ok {
-		return true
-	}
-	for _, instance := range s.Resource.Status.BlueGreen.UnmappedGreen {
-		if instance.Name == name {
-			return true
-		}
-	}
-	return false
+	return s.Resource.Status.BlueGreen.LastCompletedDeploymentIdentifier != ""
 }
 
 // readerMembershipEvents reports the reader list edits this pass decided —

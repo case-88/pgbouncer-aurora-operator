@@ -1562,6 +1562,16 @@ func TestAcceptanceReaderPartialPublishReissued(t *testing.T) {
 	world.discovery.Readers = []string{"db-0"}
 	world.rds.BlueGreen = observe.BlueGreenObservation{
 		Checked: true, DeploymentIdentifier: "bgd-test-1", Exists: true, Status: "SWITCHOVER_IN_PROGRESS",
+		Relations: []observe.BlueGreenRelation{
+			{SourceMember: "db-1", TargetMember: "db-1-green", Status: "AVAILABLE"},
+			{SourceMember: "db-0", TargetMember: "db-0-green", Status: "AVAILABLE"},
+		},
+		TargetWriter: "db-1-green",
+		TargetMembers: map[string]observe.RDSInstance{
+			"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN1"},
+			"db-0-green": {Endpoint: "db-0-green.example", Port: 5432, DBI: "db-GRN0"},
+		},
+		// Compatibility fields remain only for older fixture consumers.
 		PairsByBlue: map[string]string{"db-1": "db-1-green", "db-0": "db-0-green"},
 		GreenWriter: "db-1-green",
 		GreenInstances: map[string]observe.RDSInstance{
@@ -1570,6 +1580,7 @@ func TestAcceptanceReaderPartialPublishReissued(t *testing.T) {
 		},
 	}
 	world.monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true} // skip hold
+	world.monitor.Hosts["db-0-green"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
 	h := newHarness(t, world)
 	h.reconcile("bootstrap")
 	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}

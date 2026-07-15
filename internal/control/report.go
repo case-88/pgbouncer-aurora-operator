@@ -51,18 +51,18 @@ func buildReport(s observe.Snapshot, d Decision, writer WriterVerdict, readers R
 func reportGreen(s observe.Snapshot) []v1alpha1.GreenInstanceStatus {
 	view := s.RDS.BlueGreen
 	fresh := liveRDS(s)
-	if (fresh || view.FromCache) && view.Exists && len(view.GreenInstances) > 0 {
-		names := make([]string, 0, len(view.GreenInstances))
-		for name := range view.GreenInstances {
+	if (fresh || view.FromCache) && view.Exists && len(view.TargetMembers) > 0 {
+		names := make([]string, 0, len(view.TargetMembers))
+		for name := range view.TargetMembers {
 			names = append(names, name)
 		}
 		sort.Strings(names)
 		out := make([]v1alpha1.GreenInstanceStatus, 0, len(names))
 		for _, name := range names {
-			inst := view.GreenInstances[name]
+			inst := view.TargetMembers[name]
 			out = append(out, v1alpha1.GreenInstanceStatus{
 				Name: name, Endpoint: inst.Endpoint, Port: inst.Port, DBI: inst.DBI,
-				Writer: name == view.GreenWriter,
+				Writer: name == view.TargetWriter,
 			})
 		}
 		return out
@@ -86,22 +86,22 @@ func reportWritableGreenWriter(s observe.Snapshot, bg BlueGreenVerdict) *v1alpha
 		return nil
 	}
 	view := effectiveGreenView(s)
-	green, ok := view.GreenInstances[view.GreenWriter]
-	if view.GreenWriter == "" || !ok || green.Endpoint == "" {
+	green, ok := view.TargetMembers[view.TargetWriter]
+	if view.TargetWriter == "" || !ok || green.Endpoint == "" {
 		return nil
 	}
 	prior := s.Resource.Status.BlueGreen.WritableGreenWriter
 	if s.Monitor.Ran {
-		if check, checked := s.Monitor.Hosts[view.GreenWriter]; checked {
+		if check, checked := s.Monitor.Hosts[view.TargetWriter]; checked {
 			if !check.Reachable || check.ReadOnly || check.InRecovery {
 				return nil
 			}
-			if prior != nil && sameGreenWriterCoordinate(*prior, view.GreenWriter, green) &&
+			if prior != nil && sameGreenWriterCoordinate(*prior, view.TargetWriter, green) &&
 				!shouldRefreshHealthTimestamp(&prior.ObservedAt, s.Now, s.MonitorInterval) {
 				return copyReportedGreenWriter(prior)
 			}
 			return &v1alpha1.GreenWriterWritableStatus{
-				Name:       view.GreenWriter,
+				Name:       view.TargetWriter,
 				Endpoint:   green.Endpoint,
 				Port:       green.Port,
 				DBI:        green.DBI,
@@ -109,7 +109,7 @@ func reportWritableGreenWriter(s observe.Snapshot, bg BlueGreenVerdict) *v1alpha
 			}
 		}
 	}
-	if prior == nil || !healthFresh(s, &prior.ObservedAt) || !sameGreenWriterCoordinate(*prior, view.GreenWriter, green) {
+	if prior == nil || !healthFresh(s, &prior.ObservedAt) || !sameGreenWriterCoordinate(*prior, view.TargetWriter, green) {
 		return nil
 	}
 	return copyReportedGreenWriter(prior)
@@ -219,7 +219,7 @@ func reportUnmappedGreen(s observe.Snapshot) []v1alpha1.GreenInstanceStatus {
 		instance := view.UnmappedGreenInstances[name]
 		out = append(out, v1alpha1.GreenInstanceStatus{
 			Name: name, Endpoint: instance.Endpoint, Port: instance.Port,
-			DBI: instance.DBI, Writer: name == view.GreenWriter,
+			DBI: instance.DBI, Writer: name == view.TargetWriter,
 		})
 	}
 	return out
@@ -251,14 +251,14 @@ func reportGreenMappings(s observe.Snapshot, health HealthVerdict) []v1alpha1.Bl
 	out := make([]v1alpha1.BlueGreenMappingStatus, 0, len(blueNames))
 	for _, blueName := range blueNames {
 		greenName := view.PairsByBlue[blueName]
-		green := view.GreenInstances[greenName]
+		green := view.TargetMembers[greenName]
 		blue := s.RDS.Instances[blueName]
 		blueRole := "reader"
 		if blueName == s.RDS.Writer {
 			blueRole = "writer"
 		}
 		greenRole := "reader"
-		if greenName == view.GreenWriter {
+		if greenName == view.TargetWriter {
 			greenRole = "writer"
 		}
 		mapping := v1alpha1.BlueGreenMappingStatus{
@@ -306,15 +306,15 @@ func reportTargetCoordinates(s observe.Snapshot, health HealthVerdict) []v1alpha
 	members := view.TargetMembers
 	targetWriter := view.TargetWriter
 	if len(members) == 0 {
-		members = make(map[string]observe.RDSInstance, len(view.GreenInstances)+len(view.UnmappedGreenInstances))
-		for name, instance := range view.GreenInstances {
+		members = make(map[string]observe.RDSInstance, len(view.TargetMembers)+len(view.UnmappedGreenInstances))
+		for name, instance := range view.TargetMembers {
 			members[name] = instance
 		}
 		for name, instance := range view.UnmappedGreenInstances {
 			members[name] = instance
 		}
 		if targetWriter == "" {
-			targetWriter = view.GreenWriter
+			targetWriter = view.TargetWriter
 		}
 	}
 	prior := targetCoordinateByName(nil)
