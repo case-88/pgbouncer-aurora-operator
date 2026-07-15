@@ -5549,7 +5549,42 @@ spec:
                         type: array
                       partial:
                         type: boolean
+                      relations:
+                        items:
+                          properties:
+                            sourceMember:
+                              type: string
+                            status:
+                              type: string
+                            targetMember:
+                              type: string
+                          type: object
+                        type: array
                       status:
+                        type: string
+                      targetMembers:
+                        items:
+                          properties:
+                            az:
+                              type: string
+                            dbi:
+                              type: string
+                            endpoint:
+                              type: string
+                            name:
+                              type: string
+                            port:
+                              format: int32
+                              type: integer
+                            status:
+                              type: string
+                            writer:
+                              type: boolean
+                          required:
+                          - name
+                          type: object
+                        type: array
+                      targetWriter:
                         type: string
                       unmappedGreen:
                         items:

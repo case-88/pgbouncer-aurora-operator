@@ -873,17 +873,45 @@ type RDSInstanceStatus struct {
 	DBI      string `json:"dbi,omitempty"`
 }
 
-// RDSCacheBlueGreenStatus carries the raw Blue/Green describe facts. Mappings
-// contain only RDS coordinates; monitor-derived address and reachability facts
-// belong to BlueGreenStatus.Mappings.
+// RDSCacheBlueGreenStatus carries the raw Blue/Green describe facts. Relations
+// preserve AWS identity rows for audit only; control derives routing from the
+// complete target membership and current target writer instead of instance
+// pairs.
 type RDSCacheBlueGreenStatus struct {
-	DeploymentIdentifier string                   `json:"deploymentIdentifier,omitempty"`
-	Immediate            bool                     `json:"immediate,omitempty"`
-	Exists               bool                     `json:"exists,omitempty"`
-	Status               string                   `json:"status,omitempty"`
-	Partial              bool                     `json:"partial,omitempty"`
-	Mappings             []BlueGreenMappingStatus `json:"mappings,omitempty"`
-	UnmappedGreen        []RDSInstanceStatus      `json:"unmappedGreen,omitempty"`
+	DeploymentIdentifier string                     `json:"deploymentIdentifier,omitempty"`
+	Immediate            bool                       `json:"immediate,omitempty"`
+	Exists               bool                       `json:"exists,omitempty"`
+	Status               string                     `json:"status,omitempty"`
+	Partial              bool                       `json:"partial,omitempty"`
+	Relations            []BlueGreenRelationStatus  `json:"relations,omitempty"`
+	TargetMembers        []RDSBlueGreenTargetMember `json:"targetMembers,omitempty"`
+	TargetWriter         string                     `json:"targetWriter,omitempty"`
+	// Mappings and UnmappedGreen are read-compatibility fields for CRs written
+	// by builds before the target-centric model. New observations never write
+	// them; they are removed after the control migration completes.
+	Mappings      []BlueGreenMappingStatus `json:"mappings,omitempty"`
+	UnmappedGreen []RDSInstanceStatus      `json:"unmappedGreen,omitempty"`
+}
+
+// BlueGreenRelationStatus is one unmodified AWS SwitchoverDetails row. Empty
+// source or target members are meaningful MISSING_SOURCE/MISSING_TARGET facts.
+type BlueGreenRelationStatus struct {
+	SourceMember string `json:"sourceMember,omitempty"`
+	TargetMember string `json:"targetMember,omitempty"`
+	Status       string `json:"status,omitempty"`
+}
+
+// RDSBlueGreenTargetMember is one member of the target cluster. Writer is the
+// current target-cluster role reported by DescribeDBClusters, independent of
+// any SwitchoverDetails relation.
+type RDSBlueGreenTargetMember struct {
+	Name     string `json:"name"`
+	Status   string `json:"status,omitempty"`
+	Endpoint string `json:"endpoint,omitempty"`
+	Port     int32  `json:"port,omitempty"`
+	AZ       string `json:"az,omitempty"`
+	DBI      string `json:"dbi,omitempty"`
+	Writer   bool   `json:"writer,omitempty"`
 }
 
 // AgentUpgradeStatus projects the upgrade scenario.

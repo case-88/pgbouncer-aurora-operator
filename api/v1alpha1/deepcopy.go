@@ -431,6 +431,14 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 		out.RDS.BlueGreen.UnmappedGreen = make([]RDSInstanceStatus, len(in.RDS.BlueGreen.UnmappedGreen))
 		copy(out.RDS.BlueGreen.UnmappedGreen, in.RDS.BlueGreen.UnmappedGreen)
 	}
+	if in.RDS.BlueGreen.Relations != nil {
+		out.RDS.BlueGreen.Relations = make([]BlueGreenRelationStatus, len(in.RDS.BlueGreen.Relations))
+		copy(out.RDS.BlueGreen.Relations, in.RDS.BlueGreen.Relations)
+	}
+	if in.RDS.BlueGreen.TargetMembers != nil {
+		out.RDS.BlueGreen.TargetMembers = make([]RDSBlueGreenTargetMember, len(in.RDS.BlueGreen.TargetMembers))
+		copy(out.RDS.BlueGreen.TargetMembers, in.RDS.BlueGreen.TargetMembers)
+	}
 	if in.OperatorClaim.ClaimedAt != nil {
 		out.OperatorClaim.ClaimedAt = in.OperatorClaim.ClaimedAt.DeepCopy()
 	}

@@ -499,31 +499,28 @@ func (o Observer) cachedBlueGreen(cr *v1alpha1.PgBouncerAurora, now time.Time) (
 		Exists:               cache.BlueGreen.Exists,
 		Status:               cache.BlueGreen.Status,
 		Partial:              cache.BlueGreen.Partial,
+		TargetWriter:         cache.BlueGreen.TargetWriter,
 	}
-	if len(cache.BlueGreen.Mappings) > 0 {
-		view.PairsByBlue = make(map[string]string, len(cache.BlueGreen.Mappings))
-		view.GreenInstances = make(map[string]RDSInstance, len(cache.BlueGreen.Mappings))
-		for _, mapping := range cache.BlueGreen.Mappings {
-			view.PairsByBlue[mapping.BlueInstance] = mapping.GreenInstance
-			view.GreenInstances[mapping.GreenInstance] = RDSInstance{
-				Endpoint: mapping.GreenEndpoint,
-				Port:     mapping.GreenPort,
-				DBI:      mapping.GreenDBI,
-			}
-			if mapping.GreenRole == "writer" || (mapping.GreenRole == "" && mapping.Role == "writer") {
-				view.GreenWriter = mapping.GreenInstance
-			}
-		}
+	for _, relation := range cache.BlueGreen.Relations {
+		view.Relations = append(view.Relations, BlueGreenRelation{
+			SourceMember: relation.SourceMember,
+			TargetMember: relation.TargetMember,
+			Status:       relation.Status,
+		})
 	}
-	for _, instance := range cache.BlueGreen.UnmappedGreen {
-		if view.UnmappedGreenInstances == nil {
-			view.UnmappedGreenInstances = map[string]RDSInstance{}
+	for _, instance := range cache.BlueGreen.TargetMembers {
+		if view.TargetMembers == nil {
+			view.TargetMembers = map[string]RDSInstance{}
 		}
-		view.UnmappedGreenInstances[instance.Name] = RDSInstance{
+		view.TargetMembers[instance.Name] = RDSInstance{
 			Status: instance.Status, Endpoint: instance.Endpoint, Port: instance.Port,
 			AZ: instance.AZ, DBI: instance.DBI,
 		}
 	}
+	if len(view.Relations) == 0 && len(view.TargetMembers) == 0 {
+		restoreLegacyBlueGreenCache(&view, cache.BlueGreen)
+	}
+	populatePairCompatibility(&view)
 	return view, true
 }
 
@@ -550,14 +547,16 @@ func CacheFromObservation(prior v1alpha1.RDSCacheStatus, obs RDSObservation, now
 		BluegreenRefreshedAt: prior.BluegreenRefreshedAt,
 	}
 	if obs.BlueGreen.Checked && !obs.BlueGreen.FromCache {
+		blueGreen := canonicalBlueGreenObservation(obs.BlueGreen)
 		next.BlueGreen = v1alpha1.RDSCacheBlueGreenStatus{
-			DeploymentIdentifier: obs.BlueGreen.DeploymentIdentifier,
+			DeploymentIdentifier: blueGreen.DeploymentIdentifier,
 			Immediate:            obs.Immediate,
-			Exists:               obs.BlueGreen.Exists,
-			Status:               obs.BlueGreen.Status,
-			Partial:              obs.BlueGreen.Partial,
-			Mappings:             cacheBlueGreenMappings(obs),
-			UnmappedGreen:        cacheUnmappedGreen(obs),
+			Exists:               blueGreen.Exists,
+			Status:               blueGreen.Status,
+			Partial:              blueGreen.Partial,
+			Relations:            cacheBlueGreenRelations(blueGreen.Relations),
+			TargetMembers:        cacheBlueGreenTargetMembers(blueGreen),
+			TargetWriter:         blueGreen.TargetWriter,
 		}
 		next.BluegreenRefreshedAt = &metav1.Time{Time: observedAt}
 	}
@@ -686,6 +685,104 @@ func cacheInstances(instances map[string]RDSInstance) map[string]v1alpha1.RDSIns
 		}
 	}
 	return out
+}
+
+func cacheBlueGreenRelations(relations []BlueGreenRelation) []v1alpha1.BlueGreenRelationStatus {
+	if len(relations) == 0 {
+		return nil
+	}
+	out := make([]v1alpha1.BlueGreenRelationStatus, 0, len(relations))
+	for _, relation := range relations {
+		out = append(out, v1alpha1.BlueGreenRelationStatus{
+			SourceMember: relation.SourceMember,
+			TargetMember: relation.TargetMember,
+			Status:       relation.Status,
+		})
+	}
+	return out
+}
+
+func cacheBlueGreenTargetMembers(view BlueGreenObservation) []v1alpha1.RDSBlueGreenTargetMember {
+	if len(view.TargetMembers) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(view.TargetMembers))
+	for name := range view.TargetMembers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]v1alpha1.RDSBlueGreenTargetMember, 0, len(names))
+	for _, name := range names {
+		instance := view.TargetMembers[name]
+		out = append(out, v1alpha1.RDSBlueGreenTargetMember{
+			Name: name, Status: instance.Status, Endpoint: instance.Endpoint, Port: instance.Port,
+			AZ: instance.AZ, DBI: instance.DBI, Writer: name == view.TargetWriter,
+		})
+	}
+	return out
+}
+
+func canonicalBlueGreenObservation(view BlueGreenObservation) BlueGreenObservation {
+	if view.TargetWriter == "" {
+		view.TargetWriter = view.GreenWriter
+	}
+	if len(view.TargetMembers) == 0 && (len(view.GreenInstances) > 0 || len(view.UnmappedGreenInstances) > 0) {
+		view.TargetMembers = make(map[string]RDSInstance, len(view.GreenInstances)+len(view.UnmappedGreenInstances))
+		for name, instance := range view.GreenInstances {
+			view.TargetMembers[name] = instance
+		}
+		for name, instance := range view.UnmappedGreenInstances {
+			view.TargetMembers[name] = instance
+		}
+	}
+	if len(view.Relations) == 0 && len(view.PairsByBlue) > 0 {
+		blueNames := make([]string, 0, len(view.PairsByBlue))
+		for blue := range view.PairsByBlue {
+			blueNames = append(blueNames, blue)
+		}
+		sort.Strings(blueNames)
+		for _, blue := range blueNames {
+			view.Relations = append(view.Relations, BlueGreenRelation{
+				SourceMember: blue,
+				TargetMember: view.PairsByBlue[blue],
+			})
+		}
+	}
+	return view
+}
+
+// restoreLegacyBlueGreenCache is the single migration boundary for CRs written
+// before target-centric status existed. New cache writes never use these fields.
+func restoreLegacyBlueGreenCache(view *BlueGreenObservation, cache v1alpha1.RDSCacheBlueGreenStatus) {
+	if view == nil {
+		return
+	}
+	for _, mapping := range cache.Mappings {
+		view.Relations = append(view.Relations, BlueGreenRelation{
+			SourceMember: mapping.BlueInstance,
+			TargetMember: mapping.GreenInstance,
+		})
+		if view.TargetMembers == nil {
+			view.TargetMembers = map[string]RDSInstance{}
+		}
+		view.TargetMembers[mapping.GreenInstance] = RDSInstance{
+			Endpoint: mapping.GreenEndpoint,
+			Port:     mapping.GreenPort,
+			DBI:      mapping.GreenDBI,
+		}
+		if mapping.GreenRole == "writer" || (mapping.GreenRole == "" && mapping.Role == "writer") {
+			view.TargetWriter = mapping.GreenInstance
+		}
+	}
+	for _, instance := range cache.UnmappedGreen {
+		if view.TargetMembers == nil {
+			view.TargetMembers = map[string]RDSInstance{}
+		}
+		view.TargetMembers[instance.Name] = RDSInstance{
+			Status: instance.Status, Endpoint: instance.Endpoint, Port: instance.Port,
+			AZ: instance.AZ, DBI: instance.DBI,
+		}
+	}
 }
 
 func cacheBlueGreenMappings(obs RDSObservation) []v1alpha1.BlueGreenMappingStatus {
@@ -1189,18 +1286,26 @@ type BlueGreenObservation struct {
 	// pair metadata remains intact for status, but control must not switch on
 	// an incomplete coordinate set.
 	Partial bool
-	// PairsByBlue maps blue instance names to their green counterparts.
-	PairsByBlue map[string]string
-	GreenWriter string
-	// GreenInstances carries the green-side control-plane facts (endpoint,
-	// port, DBI physical identity) keyed by green instance name — the
-	// coordinates the blue/green scenario switches to. It contains only
-	// members with an explicit SwitchoverDetails pair.
-	GreenInstances map[string]RDSInstance
-	// UnmappedGreenInstances contains target-cluster members that AWS returned
-	// but did not pair with a blue source member. They are durable evidence for
-	// status and later SQL/monitor admission, never direct switch coordinates.
+	// Relations preserves every AWS SwitchoverDetails row. It is an audit fact,
+	// never a routing input; empty source/target values remain meaningful.
+	Relations []BlueGreenRelation
+	// TargetMembers is the complete target-cluster membership keyed by name.
+	// TargetWriter is the independent current role from DBClusterMembers.
+	TargetMembers map[string]RDSInstance
+	TargetWriter  string
+	// Deprecated compatibility projections. Observation and cache writers build
+	// these only from the canonical fields until control migrates to role groups.
+	PairsByBlue            map[string]string
+	GreenWriter            string
+	GreenInstances         map[string]RDSInstance
 	UnmappedGreenInstances map[string]RDSInstance
+}
+
+// BlueGreenRelation is one raw AWS SwitchoverDetails row.
+type BlueGreenRelation struct {
+	SourceMember string
+	TargetMember string
+	Status       string
 }
 
 // WorkloadObservation is the two Deployments and their Pods. Err carries a

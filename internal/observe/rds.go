@@ -452,30 +452,14 @@ func (d *RDSDiscovery) ObservePeriodicBatch(ctx context.Context, crs []v1alpha1.
 				observation.BlueGreen.Checked = true
 				targetARN := aws.ToString(deployment.Target)
 				target, targetFound := targetClusters[targetARN]
-				observation.BlueGreen.GreenWriter = rdsWriterOf(target.DBClusterMembers)
+				observation.BlueGreen.TargetWriter = rdsWriterOf(target.DBClusterMembers)
 				targetIdentifier := aws.ToString(target.DBClusterIdentifier)
 				if !targetFound || targetIdentifier == "" {
 					observation.BlueGreen.Partial = true
 				}
-				mapped := rdsInstancesOf(targetInstances[targetIdentifier])
-				for _, greenName := range observation.BlueGreen.PairsByBlue {
-					if green, ok := mapped[greenName]; ok {
-						if observation.BlueGreen.GreenInstances == nil {
-							observation.BlueGreen.GreenInstances = map[string]RDSInstance{}
-						}
-						observation.BlueGreen.GreenInstances[greenName] = green
-					} else {
-						observation.BlueGreen.Partial = true
-					}
-				}
-				for name, green := range mapped {
-					if !containsValue(observation.BlueGreen.PairsByBlue, name) {
-						if observation.BlueGreen.UnmappedGreenInstances == nil {
-							observation.BlueGreen.UnmappedGreenInstances = map[string]RDSInstance{}
-						}
-						observation.BlueGreen.UnmappedGreenInstances[name] = green
-					}
-				}
+				observation.BlueGreen.TargetMembers = rdsInstancesOf(targetInstances[targetIdentifier])
+				markMissingTargetFacts(&observation.BlueGreen)
+				populatePairCompatibility(&observation.BlueGreen)
 			} else {
 				observation.BlueGreen = BlueGreenObservation{Checked: true}
 			}
@@ -757,8 +741,10 @@ func (d *RDSDiscovery) describe(ctx context.Context, cluster, region string, inc
 	case found:
 		observation.BlueGreen = blueGreenOf(deployment)
 		observation.BlueGreen.Checked = true
-		observation.BlueGreen.GreenWriter = d.greenWriter(ctx, api, aws.ToString(deployment.Target))
-		observation.BlueGreen.GreenInstances = d.greenInstances(ctx, api, observation.BlueGreen.PairsByBlue)
+		observation.BlueGreen.TargetWriter, observation.BlueGreen.TargetMembers, observation.BlueGreen.Partial =
+			d.greenTarget(ctx, api, aws.ToString(deployment.Target))
+		markMissingTargetFacts(&observation.BlueGreen)
+		populatePairCompatibility(&observation.BlueGreen)
 	default:
 		// Both sides answered and none matched: conclusively absent.
 		observation.BlueGreen = BlueGreenObservation{Checked: true}
@@ -766,24 +752,27 @@ func (d *RDSDiscovery) describe(ctx context.Context, cluster, region string, inc
 	return observation
 }
 
-// greenInstances reads the green-side instances by name — their endpoints
-// and DBI identities are the switch coordinates. Best effort like the
-// rest of the green view.
-func (d *RDSDiscovery) greenInstances(ctx context.Context, api RDSAPI, pairsByBlue map[string]string) map[string]RDSInstance {
-	if len(pairsByBlue) == 0 {
-		return nil
+// greenTarget reads the target cluster role and every target member as one
+// observation. A partial response is retained for status but cannot authorize
+// a destructive switch.
+func (d *RDSDiscovery) greenTarget(ctx context.Context, api RDSAPI, targetARN string) (string, map[string]RDSInstance, bool) {
+	name := arnName(targetARN)
+	if name == "" {
+		return "", nil, true
 	}
-	names := make([]string, 0, len(pairsByBlue))
-	for _, green := range pairsByBlue {
-		names = append(names, green)
+	clusters, err := api.DescribeDBClusters(ctx, &rds.DescribeDBClustersInput{
+		DBClusterIdentifier: aws.String(name),
+	})
+	if err != nil || len(clusters.DBClusters) == 0 {
+		return "", nil, true
 	}
-	out, err := api.DescribeDBInstances(ctx, &rds.DescribeDBInstancesInput{
-		Filters: []rdstypes.Filter{{Name: aws.String("db-instance-id"), Values: names}},
+	instances, err := api.DescribeDBInstances(ctx, &rds.DescribeDBInstancesInput{
+		Filters: []rdstypes.Filter{{Name: aws.String("db-cluster-id"), Values: []string{name}}},
 	})
 	if err != nil {
-		return nil
+		return rdsWriterOf(clusters.DBClusters[0].DBClusterMembers), nil, true
 	}
-	return rdsInstancesOf(out.DBInstances)
+	return rdsWriterOf(clusters.DBClusters[0].DBClusterMembers), rdsInstancesOf(instances.DBInstances), false
 }
 
 // findBlueGreen looks the deployment up as source first, then as target.
@@ -806,23 +795,6 @@ func (d *RDSDiscovery) findBlueGreen(ctx context.Context, api RDSAPI, clusterARN
 		}
 	}
 	return rdstypes.BlueGreenDeployment{}, false, nil
-}
-
-// greenWriter resolves the green cluster's current writer. Best effort:
-// after a completed switchover the green cluster may already be renamed
-// or deleted, and an empty answer is the honest fact for that.
-func (d *RDSDiscovery) greenWriter(ctx context.Context, api RDSAPI, targetARN string) string {
-	name := arnName(targetARN)
-	if name == "" {
-		return ""
-	}
-	out, err := api.DescribeDBClusters(ctx, &rds.DescribeDBClustersInput{
-		DBClusterIdentifier: aws.String(name),
-	})
-	if err != nil || len(out.DBClusters) == 0 {
-		return ""
-	}
-	return rdsWriterOf(out.DBClusters[0].DBClusterMembers)
 }
 
 func (d *RDSDiscovery) api(ctx context.Context, region string) (RDSAPI, error) {
@@ -903,9 +875,9 @@ func rdsInstancesOf(instances []rdstypes.DBInstance) map[string]RDSInstance {
 	return out
 }
 
-// blueGreenOf maps one deployment to facts. Instance pairs come from the
-// switchover details whose members are instance ARNs; the cluster-level
-// pair row is skipped.
+// blueGreenOf preserves the deployment and every raw SwitchoverDetails row.
+// Relations are audit facts only; current target roles come from the target
+// cluster describe and direct monitor.
 func blueGreenOf(deployment rdstypes.BlueGreenDeployment) BlueGreenObservation {
 	observation := BlueGreenObservation{
 		DeploymentIdentifier: strings.TrimSpace(aws.ToString(deployment.BlueGreenDeploymentIdentifier)),
@@ -913,17 +885,77 @@ func blueGreenOf(deployment rdstypes.BlueGreenDeployment) BlueGreenObservation {
 		Status:               aws.ToString(deployment.Status),
 	}
 	for _, detail := range deployment.SwitchoverDetails {
-		source := aws.ToString(detail.SourceMember)
-		target := aws.ToString(detail.TargetMember)
-		if !strings.Contains(source, ":db:") || !strings.Contains(target, ":db:") {
+		observation.Relations = append(observation.Relations, BlueGreenRelation{
+			SourceMember: strings.TrimSpace(aws.ToString(detail.SourceMember)),
+			TargetMember: strings.TrimSpace(aws.ToString(detail.TargetMember)),
+			Status:       strings.TrimSpace(aws.ToString(detail.Status)),
+		})
+	}
+	return observation
+}
+
+func markMissingTargetFacts(observation *BlueGreenObservation) {
+	if observation == nil {
+		return
+	}
+	if observation.TargetWriter != "" {
+		if _, ok := observation.TargetMembers[observation.TargetWriter]; !ok {
+			observation.Partial = true
+		}
+	}
+	for _, relation := range observation.Relations {
+		if !strings.Contains(relation.TargetMember, ":db:") {
+			continue
+		}
+		if _, ok := observation.TargetMembers[arnName(relation.TargetMember)]; !ok {
+			observation.Partial = true
+		}
+	}
+}
+
+// populatePairCompatibility derives the pre-role-group observation fields from
+// canonical relations and target members. It is removed when control no longer
+// consumes instance pairs.
+func populatePairCompatibility(observation *BlueGreenObservation) {
+	if observation == nil {
+		return
+	}
+	observation.GreenWriter = observation.TargetWriter
+	for _, relation := range observation.Relations {
+		source, sourceOK := relationInstanceName(relation.SourceMember)
+		target, targetOK := relationInstanceName(relation.TargetMember)
+		if !sourceOK || !targetOK {
 			continue
 		}
 		if observation.PairsByBlue == nil {
 			observation.PairsByBlue = map[string]string{}
 		}
-		observation.PairsByBlue[arnName(source)] = arnName(target)
+		observation.PairsByBlue[source] = target
 	}
-	return observation
+	for name, target := range observation.TargetMembers {
+		if containsValue(observation.PairsByBlue, name) {
+			if observation.GreenInstances == nil {
+				observation.GreenInstances = map[string]RDSInstance{}
+			}
+			observation.GreenInstances[name] = target
+			continue
+		}
+		if observation.UnmappedGreenInstances == nil {
+			observation.UnmappedGreenInstances = map[string]RDSInstance{}
+		}
+		observation.UnmappedGreenInstances[name] = target
+	}
+}
+
+func relationInstanceName(member string) (string, bool) {
+	member = strings.TrimSpace(member)
+	if member == "" || strings.Contains(member, ":cluster:") {
+		return "", false
+	}
+	if strings.Contains(member, ":db:") {
+		return arnName(member), true
+	}
+	return member, true
 }
 
 // arnName returns the resource name of an ARN — the segment after the

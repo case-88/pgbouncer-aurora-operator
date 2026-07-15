@@ -652,7 +652,7 @@ func TestObservePeriodicBatchCoalescesSourceDescribes(t *testing.T) {
 	}
 }
 
-func TestObservePeriodicBatchSeparatesUnmappedGreenMembers(t *testing.T) {
+func TestObservePeriodicBatchPreservesTargetOnlyWriter(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	old := metav1.NewTime(now.Add(-DefaultRDSBlueGreenInterval - time.Second))
 	blueARN := "arn:aws:rds:region:acct:cluster:pg-poc"
@@ -671,10 +671,17 @@ func TestObservePeriodicBatchSeparatesUnmappedGreenMembers(t *testing.T) {
 	}
 	api.deployments = []rdstypes.BlueGreenDeployment{{
 		Source: aws.String(blueARN), Target: aws.String(greenARN), Status: aws.String("AVAILABLE"),
-		SwitchoverDetails: []rdstypes.SwitchoverDetail{{
-			SourceMember: aws.String("arn:aws:rds:region:acct:db:db-1"),
-			TargetMember: aws.String("arn:aws:rds:region:acct:db:db-1-green"),
-		}},
+		SwitchoverDetails: []rdstypes.SwitchoverDetail{
+			{
+				SourceMember: aws.String("arn:aws:rds:region:acct:db:db-1"),
+				TargetMember: aws.String("arn:aws:rds:region:acct:db:db-1-green"),
+				Status:       aws.String("AVAILABLE"),
+			},
+			{
+				TargetMember: aws.String("arn:aws:rds:region:acct:db:db-extra-green"),
+				Status:       aws.String("MISSING_SOURCE"),
+			},
+		},
 	}}
 	discovery := rdsTestDiscovery(api, func() time.Time { return now })
 	cr := *rdsTestResource()
@@ -685,11 +692,13 @@ func TestObservePeriodicBatchSeparatesUnmappedGreenMembers(t *testing.T) {
 	if got.Outcome != RDSOutcomeSuccess || !got.BlueGreen.Checked || !got.BlueGreen.Exists {
 		t.Fatalf("batch B/G observation = %+v", got)
 	}
-	if got.BlueGreen.PairsByBlue["db-1"] != "db-1-green" || len(got.BlueGreen.GreenInstances) != 1 {
-		t.Fatalf("mapped green facts = %+v", got.BlueGreen)
+	if got.BlueGreen.TargetWriter != "db-extra-green" || len(got.BlueGreen.TargetMembers) != 2 {
+		t.Fatalf("target role facts = %+v", got.BlueGreen)
 	}
-	if _, ok := got.BlueGreen.UnmappedGreenInstances["db-extra-green"]; !ok {
-		t.Fatalf("unmapped green member was lost: %+v", got.BlueGreen.UnmappedGreenInstances)
+	if len(got.BlueGreen.Relations) != 2 || got.BlueGreen.Relations[1].SourceMember != "" ||
+		got.BlueGreen.Relations[1].TargetMember != "arn:aws:rds:region:acct:db:db-extra-green" ||
+		got.BlueGreen.Relations[1].Status != "MISSING_SOURCE" {
+		t.Fatalf("target-only relation was lost: %+v", got.BlueGreen.Relations)
 	}
 	if api.clusterCalls != 2 || api.instanceCalls != 2 || api.blueGreenCalls != 1 {
 		t.Fatalf("A->B->C call counts = clusters=%d instances=%d bluegreen=%d", api.clusterCalls, api.instanceCalls, api.blueGreenCalls)
@@ -748,8 +757,8 @@ func TestObservePeriodicBatchPreservesPartialGreenPair(t *testing.T) {
 	cr.Status.RDS.RefreshedAt = &old
 	cr.Status.RDS.BluegreenRefreshedAt = &old
 	got := discovery.ObservePeriodicBatch(context.Background(), []v1alpha1.PgBouncerAurora{cr})[types.NamespacedName{Namespace: "ns", Name: "pg-poc"}]
-	if !got.BlueGreen.Partial || got.BlueGreen.PairsByBlue["db-1"] != "db-1-green" || len(got.BlueGreen.GreenInstances) != 0 {
-		t.Fatalf("partial pair must remain without an incomplete coordinate: %+v", got.BlueGreen)
+	if !got.BlueGreen.Partial || len(got.BlueGreen.Relations) != 1 || len(got.BlueGreen.TargetMembers) != 0 || got.BlueGreen.TargetWriter != "db-1-green" {
+		t.Fatalf("partial target must preserve relation and role without an incomplete coordinate: %+v", got.BlueGreen)
 	}
 }
 
@@ -1688,7 +1697,7 @@ func TestCacheFromObservationStampsLiveOnly(t *testing.T) {
 	}
 }
 
-func TestBlueGreenMappingSurvivesRDSCacheRoundTrip(t *testing.T) {
+func TestBlueGreenTargetFactsSurviveRDSCacheRoundTrip(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	obs := RDSObservation{
 		Outcome:    RDSOutcomeSuccess,
@@ -1697,30 +1706,34 @@ func TestBlueGreenMappingSurvivesRDSCacheRoundTrip(t *testing.T) {
 		Instances:  map[string]RDSInstance{"db-0": {Endpoint: "db-0.example", Port: 5432, DBI: "db-0-id"}},
 		BlueGreen: BlueGreenObservation{
 			Checked: true, DeploymentIdentifier: "bgd-test-1", Exists: true, Status: "AVAILABLE",
-			PairsByBlue: map[string]string{"db-0": "db-0-green"},
-			GreenWriter: "db-0-green",
-			GreenInstances: map[string]RDSInstance{
-				"db-0-green": {Endpoint: "db-0-green.example", Port: 5432, DBI: "green-id"},
+			Relations: []BlueGreenRelation{
+				{SourceMember: "arn:aws:rds:region:acct:db:db-0", TargetMember: "arn:aws:rds:region:acct:db:db-0-green", Status: "AVAILABLE"},
+				{TargetMember: "arn:aws:rds:region:acct:db:db-extra-green", Status: "MISSING_SOURCE"},
+			},
+			TargetWriter: "db-extra-green",
+			TargetMembers: map[string]RDSInstance{
+				"db-0-green":     {Endpoint: "db-0-green.example", Port: 5432, DBI: "green-id"},
+				"db-extra-green": {Endpoint: "db-extra-green.example", Port: 5432, DBI: "extra-id"},
 			},
 		},
 		Immediate: true,
 	}
 	cache := CacheFromObservation(v1alpha1.RDSCacheStatus{}, obs, now)
-	if len(cache.BlueGreen.Mappings) != 1 {
-		t.Fatalf("live B/G refresh must persist one raw mapping: %+v", cache.BlueGreen)
+	if len(cache.BlueGreen.Relations) != 2 || len(cache.BlueGreen.TargetMembers) != 2 || cache.BlueGreen.TargetWriter != "db-extra-green" {
+		t.Fatalf("live B/G refresh must persist raw relations and target role facts: %+v", cache.BlueGreen)
 	}
 	observer := Observer{RDSBlueGreenInterval: time.Minute}
 	cr := &v1alpha1.PgBouncerAurora{}
 	cr.Status.RDS = cache
 	view, ok := observer.cachedBlueGreen(cr, now.Add(time.Second))
-	if !ok || view.PairsByBlue["db-0"] != "db-0-green" || view.GreenWriter != "db-0-green" {
-		t.Fatalf("cached B/G view lost pair or writer: ok=%v view=%+v", ok, view)
+	if !ok || len(view.Relations) != 2 || len(view.TargetMembers) != 2 || view.TargetWriter != "db-extra-green" {
+		t.Fatalf("cached B/G view lost relation, target member, or writer: ok=%v view=%+v", ok, view)
 	}
 	if view.DeploymentIdentifier != "bgd-test-1" || !view.FromImmediateCache ||
 		cache.BlueGreen.DeploymentIdentifier != "bgd-test-1" || !cache.BlueGreen.Immediate {
 		t.Fatalf("cached B/G view lost deployment identity or immediate provenance: cache=%+v view=%+v", cache.BlueGreen, view)
 	}
-	if got := view.GreenInstances["db-0-green"]; got.Endpoint != "db-0-green.example" || got.DBI != "green-id" {
+	if got := view.TargetMembers["db-extra-green"]; got.Endpoint != "db-extra-green.example" || got.DBI != "extra-id" {
 		t.Fatalf("cached green coordinate lost: %+v", got)
 	}
 }
