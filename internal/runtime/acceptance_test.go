@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,12 +32,14 @@ import (
 // fakeWorld scripts the three external observation sources. Tests rewrite
 // its fields between passes to replay a scenario.
 type fakeWorld struct {
-	discovery observe.DiscoveryObservation
-	monitor   observe.MonitorObservation
-	rds       observe.RDSObservation
+	discovery   observe.DiscoveryObservation
+	monitor     observe.MonitorObservation
+	rds         observe.RDSObservation
+	discoveries int
 }
 
 func (w *fakeWorld) Discover(context.Context, *v1alpha1.PgBouncerAurora) observe.DiscoveryObservation {
+	w.discoveries++
 	return w.discovery
 }
 func (w *fakeWorld) Check(context.Context, *v1alpha1.PgBouncerAurora, map[string]string, int32) observe.MonitorObservation {
@@ -47,6 +50,49 @@ func (w *fakeWorld) ObservePeriodic(context.Context, *v1alpha1.PgBouncerAurora) 
 }
 func (w *fakeWorld) ObserveBlueGreenImmediate(context.Context, *v1alpha1.PgBouncerAurora) observe.RDSObservation {
 	return w.rds
+}
+
+// endpointRecordingMonitor models the real monitor boundary for cadence
+// acceptance: only requested endpoints produce facts, and concurrent blue and
+// green lanes are retained separately for scope assertions.
+type endpointRecordingMonitor struct {
+	mu     sync.Mutex
+	source *fakeWorld
+	calls  []map[string]string
+}
+
+func (m *endpointRecordingMonitor) Check(_ context.Context, _ *v1alpha1.PgBouncerAurora, endpoints map[string]string, _ int32) observe.MonitorObservation {
+	call := make(map[string]string, len(endpoints))
+	hosts := make(map[string]observe.HostCheck, len(endpoints))
+	for name, endpoint := range endpoints {
+		call[name] = endpoint
+		if check, ok := m.source.monitor.Hosts[name]; ok {
+			hosts[name] = check
+		}
+	}
+	m.mu.Lock()
+	m.calls = append(m.calls, call)
+	m.mu.Unlock()
+	return observe.MonitorObservation{Ran: true, Hosts: hosts}
+}
+
+func (m *endpointRecordingMonitor) reset() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls = nil
+}
+
+func (m *endpointRecordingMonitor) snapshot() []map[string]string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	result := make([]map[string]string, len(m.calls))
+	for i, call := range m.calls {
+		result[i] = make(map[string]string, len(call))
+		for name, endpoint := range call {
+			result[i][name] = endpoint
+		}
+	}
+	return result
 }
 
 func acceptanceScheme(t *testing.T) *runtime.Scheme {
@@ -770,6 +816,80 @@ func TestAcceptanceFastPassUsesCommittedFailoverStatusNotStaleInformer(t *testin
 	}
 }
 
+// Prepared owns a one-second observation cadence, not a one-second global
+// health cadence. The control request must survive runtime's scheduler seam as
+// one SQL discovery plus two isolated monitor lanes: the current blue writer
+// and the green coordinates. Ordinary readers retain their normal cadence and
+// therefore their durable health timestamps.
+func TestAcceptanceBlueGreenPreparedScopesFastObservation(t *testing.T) {
+	world := steadyWorld()
+	h := newHarness(t, world)
+	h.reconcile("bootstrap")
+
+	world.rds.BlueGreen = observe.BlueGreenObservation{
+		Checked:              true,
+		DeploymentIdentifier: "bgd-prepared",
+		Exists:               true,
+		Status:               "AVAILABLE",
+		PairsByBlue:          map[string]string{"db-1": "db-1-green"},
+		GreenWriter:          "db-1-green",
+		GreenInstances: map[string]observe.RDSInstance{
+			"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN"},
+		},
+	}
+	world.monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	h.refreshPeriodicRDS("prepared-rds")
+
+	key := h.request.NamespacedName
+	scheduler := &Scheduler{}
+	recorder := &endpointRecordingMonitor{source: world}
+	h.reconciler.Scheduler = scheduler
+	h.reconciler.Observer.ObservationTriggers = scheduler
+	h.reconciler.Observer.Hosts = recorder
+	scheduler.ArmObservation(key, observe.ObservationTrigger{
+		DiscoveryDue: true,
+		MonitorDue:   true,
+		MonitorScope: observe.MonitorScopeFull,
+	})
+	h.reconcile("enter-prepared")
+	if phase := h.status().BlueGreen.Phase; phase != v1alpha1.BlueGreenPrepared {
+		t.Fatalf("blue/green phase = %q, want Prepared", phase)
+	}
+
+	before := h.status().Topology.Health
+	recorder.reset()
+	world.discoveries = 0
+	h.reconcile("prepared-fast-observation")
+	if world.discoveries != 1 {
+		t.Fatalf("prepared fast pass discovery calls = %d, want 1", world.discoveries)
+	}
+
+	var blueWriterSeen, greenWriterSeen bool
+	for _, endpoints := range recorder.snapshot() {
+		if _, ok := endpoints["db-0"]; ok {
+			t.Fatalf("ordinary reader db-0 leaked into prepared fast monitor: %v", endpoints)
+		}
+		if _, ok := endpoints["db-2"]; ok {
+			t.Fatalf("ordinary reader db-2 leaked into prepared fast monitor: %v", endpoints)
+		}
+		if _, ok := endpoints["db-1"]; ok {
+			blueWriterSeen = true
+		}
+		if _, ok := endpoints["db-1-green"]; ok {
+			greenWriterSeen = true
+		}
+	}
+	if !blueWriterSeen || !greenWriterSeen {
+		t.Fatalf("prepared fast monitor calls = %v, want isolated blue and green writer lanes", recorder.snapshot())
+	}
+	after := h.status().Topology.Health
+	for _, name := range []string{"db-0", "db-2"} {
+		if !reflect.DeepEqual(before[name], after[name]) {
+			t.Fatalf("ordinary reader %s health changed on prepared fast pass: before=%+v after=%+v", name, before[name], after[name])
+		}
+	}
+}
+
 // The blue/green chain end to end: IN_PROGRESS alone
 // opens the window and switches EXACTLY once to the green coordinate with
 // pause-kill-reload-resume; the wire normalizes back to a plain reload; a
@@ -796,9 +916,9 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 		}
 	}
 
-	// metadataFunc first opens the durable window. The following fast pass pays
-	// for the immediate RDS read and jumps with a hold (green not yet open for
-	// writes): waiting clients keep their TCP.
+	// metadataFunc first opens the durable window without spending the one-shot
+	// immediate RDS budget. The following pass jumps with a hold (green not yet
+	// open for writes): waiting clients keep their TCP.
 	world.rds.BlueGreen = greenView()
 	h.refreshPeriodicRDS("prepared-rds")
 	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
@@ -881,13 +1001,22 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 	if status.BlueGreen.Source != "" || status.BlueGreen.CommittedCoordinate != "" || status.BlueGreen.ReturnMode != "" {
 		t.Fatalf("the acked return closes the window: %+v", status.BlueGreen)
 	}
+	if status.BlueGreen.LastCompletedDeploymentIdentifier != "bgd-test-1" {
+		t.Fatalf("the completed deployment identity must remain latched: %+v", status.BlueGreen)
+	}
 
-	// The deployment disappears; steady state resumes with no republish.
-	world.rds.BlueGreen = observe.BlueGreenObservation{}
+	// AWS can keep reporting the same completed deployment for multiple RDS
+	// cadences. Its durable identity must not reopen Prepared or republish.
+	world.rds = observe.RDSObservation{Outcome: observe.RDSOutcomeSuccess, Writer: "db-1",
+		BlueGreen: observe.BlueGreenObservation{Checked: true, DeploymentIdentifier: "bgd-test-1", Exists: true, Status: "SWITCHOVER_COMPLETED"}}
+	h.refreshPeriodicRDS("same-completed-deployment")
 	h.reconcile("steady-after")
 	writer, _ = h.publishedDesired("writer")
 	if writer.DesiredGeneration != 5 {
 		t.Fatalf("steady state after the window must not republish: %+v", writer)
+	}
+	if status = h.status(); status.BlueGreen.Phase == v1alpha1.BlueGreenPrepared || status.BlueGreen.Source != "" {
+		t.Fatalf("the completed deployment must not reopen a window: %+v", status.BlueGreen)
 	}
 }
 
