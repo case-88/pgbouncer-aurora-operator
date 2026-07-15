@@ -5204,24 +5204,6 @@ spec:
                     type: string
                   deploymentIdentifier:
                     type: string
-                  green:
-                    items:
-                      properties:
-                        dbi:
-                          type: string
-                        endpoint:
-                          type: string
-                        name:
-                          type: string
-                        port:
-                          format: int32
-                          type: integer
-                        writer:
-                          type: boolean
-                      required:
-                      - name
-                      type: object
-                    type: array
                   immediateAttempt:
                     properties:
                       deploymentIdentifier:
@@ -5251,57 +5233,6 @@ spec:
                     type: object
                   lastCompletedDeploymentIdentifier:
                     type: string
-                  mappings:
-                    items:
-                      properties:
-                        activeCoordinate:
-                          type: string
-                        addressVerified:
-                          type: boolean
-                        blueDBI:
-                          type: string
-                        blueEndpoint:
-                          type: string
-                        blueInstance:
-                          type: string
-                        bluePort:
-                          format: int32
-                          type: integer
-                        blueRole:
-                          type: string
-                        coordinatePhase:
-                          enum:
-                          - DNSUnverified
-                          - IPVerified
-                          - DNSFallback
-                          type: string
-                        coordinateSource:
-                          type: string
-                        greenAddress:
-                          type: string
-                        greenDBI:
-                          type: string
-                        greenEndpoint:
-                          type: string
-                        greenInstance:
-                          type: string
-                        greenPort:
-                          format: int32
-                          type: integer
-                        greenRole:
-                          type: string
-                        observedAt:
-                          format: date-time
-                          type: string
-                        reachable:
-                          type: boolean
-                        role:
-                          type: string
-                      required:
-                      - blueInstance
-                      - greenInstance
-                      type: object
-                    type: array
                   metadataFunc:
                     properties:
                       error:
@@ -5343,6 +5274,33 @@ spec:
                     - Reload
                     - Switch
                     type: string
+                  roleGroups:
+                    properties:
+                      certain:
+                        type: boolean
+                      reader:
+                        properties:
+                          blue:
+                            items:
+                              type: string
+                            type: array
+                          green:
+                            items:
+                              type: string
+                            type: array
+                        type: object
+                      writer:
+                        properties:
+                          blue:
+                            items:
+                              type: string
+                            type: array
+                          green:
+                            items:
+                              type: string
+                            type: array
+                        type: object
+                    type: object
                   source:
                     type: string
                   switchedAt:
@@ -5406,24 +5364,6 @@ spec:
                       writer:
                         type: string
                     type: object
-                  unmappedGreen:
-                    items:
-                      properties:
-                        dbi:
-                          type: string
-                        endpoint:
-                          type: string
-                        name:
-                          type: string
-                        port:
-                          format: int32
-                          type: integer
-                        writer:
-                          type: boolean
-                      required:
-                      - name
-                      type: object
-                    type: array
                 type: object
               conditions:
                 items:
@@ -5539,57 +5479,6 @@ spec:
                         type: boolean
                       immediate:
                         type: boolean
-                      mappings:
-                        items:
-                          properties:
-                            activeCoordinate:
-                              type: string
-                            addressVerified:
-                              type: boolean
-                            blueDBI:
-                              type: string
-                            blueEndpoint:
-                              type: string
-                            blueInstance:
-                              type: string
-                            bluePort:
-                              format: int32
-                              type: integer
-                            blueRole:
-                              type: string
-                            coordinatePhase:
-                              enum:
-                              - DNSUnverified
-                              - IPVerified
-                              - DNSFallback
-                              type: string
-                            coordinateSource:
-                              type: string
-                            greenAddress:
-                              type: string
-                            greenDBI:
-                              type: string
-                            greenEndpoint:
-                              type: string
-                            greenInstance:
-                              type: string
-                            greenPort:
-                              format: int32
-                              type: integer
-                            greenRole:
-                              type: string
-                            observedAt:
-                              format: date-time
-                              type: string
-                            reachable:
-                              type: boolean
-                            role:
-                              type: string
-                          required:
-                          - blueInstance
-                          - greenInstance
-                          type: object
-                        type: array
                       partial:
                         type: boolean
                       relations:
@@ -5638,24 +5527,6 @@ spec:
                         type: string
                       targetWriterEndpoint:
                         type: string
-                      unmappedGreen:
-                        items:
-                          properties:
-                            az:
-                              type: string
-                            dbi:
-                              type: string
-                            endpoint:
-                              type: string
-                            name:
-                              type: string
-                            port:
-                              format: int32
-                              type: integer
-                            status:
-                              type: string
-                          type: object
-                        type: array
                     type: object
                   bluegreenRefreshedAt:
                     format: date-time

@@ -2519,7 +2519,7 @@ func TestBlueGreenActiveWindowAcceptsOnlySameIdentifierImmediateCache(t *testing
 	}
 }
 
-func TestBlueGreenMappingProjectionKeepsCoordinatesAndObservation(t *testing.T) {
+func TestBlueGreenTargetCoordinateProjectionKeepsObservation(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS = observe.RDSObservation{
 			Outcome: observe.RDSOutcomeSuccess,
@@ -2533,32 +2533,40 @@ func TestBlueGreenMappingProjectionKeepsCoordinatesAndObservation(t *testing.T) 
 			Reachable: true, Address: "192.0.2.10", AddressVerified: true,
 		}
 	})
-	first := reportBlueGreen(s, BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared}, DecideHealth(s))
-	if len(first.Mappings) != 1 || first.Mappings[0].BlueRole != "writer" || first.Mappings[0].GreenRole != "writer" {
-		t.Fatalf("mapping must expose independent roles: %+v", first.Mappings)
+	setTargetDiscoveryFromView(&s, s.RDS.BlueGreen)
+	s.Resource.Status.BlueGreen.DeploymentIdentifier = "bgd-test-1"
+	first := reportBlueGreen(s, BlueGreenVerdict{
+		Phase: v1alpha1.BlueGreenPrepared, DeploymentIdentifier: "bgd-test-1",
+	}, DecideHealth(s))
+	if len(first.TargetCoordinates) != 1 || first.TargetCoordinates[0].Role != "writer" {
+		t.Fatalf("target coordinate must expose the SQL role: %+v", first.TargetCoordinates)
 	}
-	if first.Mappings[0].ObservedAt == nil {
+	if first.TargetCoordinates[0].ObservedAt == nil {
 		t.Fatalf("a monitor result must have an observation time")
 	}
-	if first.Mappings[0].CoordinatePhase != v1alpha1.BlueGreenCoordinateIPVerified || first.Mappings[0].ActiveCoordinate != "192.0.2.10" {
-		t.Fatalf("a verified address must become the sole active coordinate: %+v", first.Mappings[0])
+	if first.TargetCoordinates[0].CoordinatePhase != v1alpha1.BlueGreenCoordinateIPVerified || first.TargetCoordinates[0].ActiveCoordinate != "192.0.2.10" {
+		t.Fatalf("a verified address must become the sole active coordinate: %+v", first.TargetCoordinates[0])
 	}
 
+	targetDiscovery := s.Resource.Status.BlueGreen.TargetDiscovery
 	s.Resource.Status.BlueGreen = first
+	s.Resource.Status.BlueGreen.TargetDiscovery = targetDiscovery
 	s.Now = s.Now.Add(100 * time.Millisecond)
 	s.Monitor.Hosts = nil
-	second := reportBlueGreen(s, BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared}, DecideHealth(s))
-	if len(second.Mappings) != 1 {
-		t.Fatalf("mapping must survive a pass without monitor results: %+v", second.Mappings)
+	second := reportBlueGreen(s, BlueGreenVerdict{
+		Phase: v1alpha1.BlueGreenPrepared, DeploymentIdentifier: "bgd-test-1",
+	}, DecideHealth(s))
+	if len(second.TargetCoordinates) != 1 {
+		t.Fatalf("coordinate must survive a pass without monitor results: %+v", second.TargetCoordinates)
 	}
-	if second.Mappings[0].GreenAddress != "192.0.2.10" || !second.Mappings[0].AddressVerified {
-		t.Fatalf("monitor facts must not be cleared by a non-monitor pass: %+v", second.Mappings[0])
+	if second.TargetCoordinates[0].Address != "192.0.2.10" || !second.TargetCoordinates[0].AddressVerified {
+		t.Fatalf("monitor facts must not be cleared by a non-monitor pass: %+v", second.TargetCoordinates[0])
 	}
-	if !second.Mappings[0].ObservedAt.Equal(first.Mappings[0].ObservedAt) {
-		t.Fatalf("unchanged mapping must retain ObservedAt: first=%v second=%v", first.Mappings[0].ObservedAt, second.Mappings[0].ObservedAt)
+	if !second.TargetCoordinates[0].ObservedAt.Equal(first.TargetCoordinates[0].ObservedAt) {
+		t.Fatalf("unchanged coordinate must retain ObservedAt: first=%v second=%v", first.TargetCoordinates[0].ObservedAt, second.TargetCoordinates[0].ObservedAt)
 	}
-	if !reflect.DeepEqual(second.Mappings, first.Mappings) {
-		t.Fatalf("an unchanged fast pass must preserve the complete mapping status: first=%+v second=%+v", first.Mappings, second.Mappings)
+	if !reflect.DeepEqual(second.TargetCoordinates, first.TargetCoordinates) {
+		t.Fatalf("an unchanged fast pass must preserve the complete coordinate status: first=%+v second=%+v", first.TargetCoordinates, second.TargetCoordinates)
 	}
 }
 
@@ -2574,10 +2582,9 @@ func TestBlueGreenDirectIPFallsBackOnlyAfterHealthGate(t *testing.T) {
 			},
 			BlueGreen: blueGreenView("AVAILABLE"),
 		}
-		s.Resource.Status.BlueGreen.Mappings = []v1alpha1.BlueGreenMappingStatus{{
-			BlueInstance: "db-1", BlueEndpoint: "db-1.example", BluePort: 5432, BlueDBI: "db-BLUE",
-			GreenInstance: "db-1-green", GreenEndpoint: "db-1-green.abc.example", GreenPort: 5432, GreenDBI: "db-GRN1",
-			GreenAddress: "192.0.2.10", ActiveCoordinate: "192.0.2.10",
+		s.Resource.Status.BlueGreen.TargetCoordinates = []v1alpha1.BlueGreenTargetCoordinateStatus{{
+			Name: "db-1-green", Endpoint: "db-1-green.abc.example", Port: 5432, DBI: "db-GRN1",
+			Address: "192.0.2.10", ActiveCoordinate: "192.0.2.10",
 			CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified, CoordinateSource: "direct-ip",
 			Reachable: true, AddressVerified: true,
 		}}
@@ -2586,19 +2593,27 @@ func TestBlueGreenDirectIPFallsBackOnlyAfterHealthGate(t *testing.T) {
 			"db-1-green": {Err: "direct IP unavailable"},
 		}}
 	})
+	setTargetDiscoveryFromView(&s, s.RDS.BlueGreen)
+	s.Resource.Status.BlueGreen.DeploymentIdentifier = "bgd-test-1"
 
 	firstHealth := DecideHealth(s)
-	first := reportBlueGreen(s, BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared}, firstHealth)
-	if got := first.Mappings[0]; got.CoordinatePhase != v1alpha1.BlueGreenCoordinateIPVerified || got.ActiveCoordinate != "192.0.2.10" {
+	first := reportBlueGreen(s, BlueGreenVerdict{
+		Phase: v1alpha1.BlueGreenPrepared, DeploymentIdentifier: "bgd-test-1",
+	}, firstHealth)
+	if got := first.TargetCoordinates[0]; got.CoordinatePhase != v1alpha1.BlueGreenCoordinateIPVerified || got.ActiveCoordinate != "192.0.2.10" {
 		t.Fatalf("one failed direct check must hold the verified IP: %+v", got)
 	}
 
+	targetDiscovery := s.Resource.Status.BlueGreen.TargetDiscovery
 	s.Resource.Status.BlueGreen = first
+	s.Resource.Status.BlueGreen.TargetDiscovery = targetDiscovery
 	s.Resource.Status.Topology.Health = firstHealth.Status
 	s.Now = s.Now.Add(6 * time.Second)
 	secondHealth := DecideHealth(s)
-	second := reportBlueGreen(s, BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared}, secondHealth)
-	if got := second.Mappings[0]; got.CoordinatePhase != v1alpha1.BlueGreenCoordinateDNSFallback || got.ActiveCoordinate != "db-1-green.abc.example" {
+	second := reportBlueGreen(s, BlueGreenVerdict{
+		Phase: v1alpha1.BlueGreenPrepared, DeploymentIdentifier: "bgd-test-1",
+	}, secondHealth)
+	if got := second.TargetCoordinates[0]; got.CoordinatePhase != v1alpha1.BlueGreenCoordinateDNSFallback || got.ActiveCoordinate != "db-1-green.abc.example" {
 		t.Fatalf("count and duration together must select DNS fallback: %+v", got)
 	}
 }
@@ -2902,9 +2917,6 @@ func TestBlueGreenGreenWriteOpenPromotesSuspectedWindow(t *testing.T) {
 func TestBlueGreenGreenWriteOpenDoesNotColdOpen(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
-		s.Resource.Status.BlueGreen.Green = []v1alpha1.GreenInstanceStatus{
-			{Name: "db-1-green", Endpoint: "db-1-green.abc.example", Port: 5432, DBI: "db-GRN1", Writer: true},
-		}
 		// green writer writable, but the current writer is fine and no
 		// switch-state source claims anything (post-completion shape).
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
@@ -3503,14 +3515,19 @@ func TestBlueGreenJumpsFromDurableGreenOnSkippedPass(t *testing.T) {
 	}
 }
 
-// A conclusive absence clears the durable green record.
-func TestBlueGreenDurableGreenClearsOnConclusiveAbsence(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
-		s.Resource.Status.BlueGreen.Green = []v1alpha1.GreenInstanceStatus{{Name: "db-1-green"}}
-		s.RDS.BlueGreen = observe.BlueGreenObservation{Checked: true} // conclusively absent
-	})
-	if green := reportGreen(s); green != nil {
-		t.Fatalf("a conclusive absence must clear the durable green record: %+v", green)
+func TestBlueGreenReportProjectsSQLRoleGroups(t *testing.T) {
+	s := writerSnapshot(nil)
+	verdict := BlueGreenVerdict{
+		RoleGroups: BlueGreenRoleGroups{
+			Writer: BlueGreenRoleGroup{Blue: []string{"db-1"}, Green: []string{"g-3"}},
+			Reader: BlueGreenRoleGroup{Blue: []string{"db-0", "db-2"}, Green: []string{"g-0", "g-1", "g-2"}},
+		},
+		RolesCertain: true,
+	}
+	report := reportBlueGreen(s, verdict, DecideHealth(s))
+	if !reflect.DeepEqual(report.RoleGroups.Writer.Green, []string{"g-3"}) ||
+		!reflect.DeepEqual(report.RoleGroups.Reader.Green, []string{"g-0", "g-1", "g-2"}) || !report.RoleGroups.Certain {
+		t.Fatalf("report must copy the SQL-derived verdict without recomputing roles: %+v", report.RoleGroups)
 	}
 }
 

@@ -370,24 +370,6 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 	if in.BlueGreen.ConfirmedAt != nil {
 		out.BlueGreen.ConfirmedAt = in.BlueGreen.ConfirmedAt.DeepCopy()
 	}
-	if in.BlueGreen.Green != nil {
-		out.BlueGreen.Green = make([]GreenInstanceStatus, len(in.BlueGreen.Green))
-		copy(out.BlueGreen.Green, in.BlueGreen.Green)
-	}
-	if in.BlueGreen.UnmappedGreen != nil {
-		out.BlueGreen.UnmappedGreen = make([]GreenInstanceStatus, len(in.BlueGreen.UnmappedGreen))
-		copy(out.BlueGreen.UnmappedGreen, in.BlueGreen.UnmappedGreen)
-	}
-	if in.BlueGreen.Mappings != nil {
-		out.BlueGreen.Mappings = make([]BlueGreenMappingStatus, len(in.BlueGreen.Mappings))
-		copy(out.BlueGreen.Mappings, in.BlueGreen.Mappings)
-		for i := range out.BlueGreen.Mappings {
-			if in.BlueGreen.Mappings[i].ObservedAt != nil {
-				value := *in.BlueGreen.Mappings[i].ObservedAt
-				out.BlueGreen.Mappings[i].ObservedAt = &value
-			}
-		}
-	}
 	if in.BlueGreen.TargetCoordinates != nil {
 		out.BlueGreen.TargetCoordinates = make([]BlueGreenTargetCoordinateStatus, len(in.BlueGreen.TargetCoordinates))
 		copy(out.BlueGreen.TargetCoordinates, in.BlueGreen.TargetCoordinates)
@@ -418,6 +400,10 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 			out.BlueGreen.TargetDiscovery.ObservedAt = in.BlueGreen.TargetDiscovery.ObservedAt.DeepCopy()
 		}
 	}
+	out.BlueGreen.RoleGroups.Writer.Blue = copyStringSlice(in.BlueGreen.RoleGroups.Writer.Blue)
+	out.BlueGreen.RoleGroups.Writer.Green = copyStringSlice(in.BlueGreen.RoleGroups.Writer.Green)
+	out.BlueGreen.RoleGroups.Reader.Blue = copyStringSlice(in.BlueGreen.RoleGroups.Reader.Blue)
+	out.BlueGreen.RoleGroups.Reader.Green = copyStringSlice(in.BlueGreen.RoleGroups.Reader.Green)
 	out.ReaderSet.Added = copyStringSlice(in.ReaderSet.Added)
 	out.ReaderSet.Removed = copyStringSlice(in.ReaderSet.Removed)
 	if in.RDSObservation.ObservedAt != nil {
@@ -434,20 +420,6 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 		for k, v := range in.RDS.Instances {
 			out.RDS.Instances[k] = v
 		}
-	}
-	if in.RDS.BlueGreen.Mappings != nil {
-		out.RDS.BlueGreen.Mappings = make([]BlueGreenMappingStatus, len(in.RDS.BlueGreen.Mappings))
-		copy(out.RDS.BlueGreen.Mappings, in.RDS.BlueGreen.Mappings)
-		for i := range out.RDS.BlueGreen.Mappings {
-			if in.RDS.BlueGreen.Mappings[i].ObservedAt != nil {
-				value := *in.RDS.BlueGreen.Mappings[i].ObservedAt
-				out.RDS.BlueGreen.Mappings[i].ObservedAt = &value
-			}
-		}
-	}
-	if in.RDS.BlueGreen.UnmappedGreen != nil {
-		out.RDS.BlueGreen.UnmappedGreen = make([]RDSInstanceStatus, len(in.RDS.BlueGreen.UnmappedGreen))
-		copy(out.RDS.BlueGreen.UnmappedGreen, in.RDS.BlueGreen.UnmappedGreen)
 	}
 	if in.RDS.BlueGreen.Relations != nil {
 		out.RDS.BlueGreen.Relations = make([]BlueGreenRelationStatus, len(in.RDS.BlueGreen.Relations))

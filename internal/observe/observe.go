@@ -697,9 +697,6 @@ func (o Observer) cachedBlueGreen(cr *v1alpha1.PgBouncerAurora, now time.Time) (
 			AZ: instance.AZ, DBI: instance.DBI,
 		}
 	}
-	if len(view.Relations) == 0 && len(view.TargetMembers) == 0 {
-		restoreLegacyBlueGreenCache(&view, cache.BlueGreen)
-	}
 	populatePairCompatibility(&view)
 	return view, true
 }
@@ -935,99 +932,6 @@ func canonicalBlueGreenObservation(view BlueGreenObservation) BlueGreenObservati
 	return view
 }
 
-// restoreLegacyBlueGreenCache is the single migration boundary for CRs written
-// before target-centric status existed. New cache writes never use these fields.
-func restoreLegacyBlueGreenCache(view *BlueGreenObservation, cache v1alpha1.RDSCacheBlueGreenStatus) {
-	if view == nil {
-		return
-	}
-	for _, mapping := range cache.Mappings {
-		view.Relations = append(view.Relations, BlueGreenRelation{
-			SourceMember: mapping.BlueInstance,
-			TargetMember: mapping.GreenInstance,
-		})
-		if view.TargetMembers == nil {
-			view.TargetMembers = map[string]RDSInstance{}
-		}
-		view.TargetMembers[mapping.GreenInstance] = RDSInstance{
-			Endpoint: mapping.GreenEndpoint,
-			Port:     mapping.GreenPort,
-			DBI:      mapping.GreenDBI,
-		}
-		if mapping.GreenRole == "writer" || (mapping.GreenRole == "" && mapping.Role == "writer") {
-			view.TargetWriter = mapping.GreenInstance
-		}
-	}
-	for _, instance := range cache.UnmappedGreen {
-		if view.TargetMembers == nil {
-			view.TargetMembers = map[string]RDSInstance{}
-		}
-		view.TargetMembers[instance.Name] = RDSInstance{
-			Status: instance.Status, Endpoint: instance.Endpoint, Port: instance.Port,
-			AZ: instance.AZ, DBI: instance.DBI,
-		}
-	}
-}
-
-func cacheBlueGreenMappings(obs RDSObservation) []v1alpha1.BlueGreenMappingStatus {
-	if !obs.BlueGreen.Exists || len(obs.BlueGreen.PairsByBlue) == 0 {
-		return nil
-	}
-	blueNames := make([]string, 0, len(obs.BlueGreen.PairsByBlue))
-	for blueName := range obs.BlueGreen.PairsByBlue {
-		blueNames = append(blueNames, blueName)
-	}
-	sort.Strings(blueNames)
-	mappings := make([]v1alpha1.BlueGreenMappingStatus, 0, len(blueNames))
-	for _, blueName := range blueNames {
-		greenName := obs.BlueGreen.PairsByBlue[blueName]
-		blue := obs.Instances[blueName]
-		green := obs.BlueGreen.GreenInstances[greenName]
-		blueRole := "reader"
-		if blueName == obs.Writer {
-			blueRole = "writer"
-		}
-		greenRole := "reader"
-		if greenName == obs.BlueGreen.GreenWriter {
-			greenRole = "writer"
-		}
-		mappings = append(mappings, v1alpha1.BlueGreenMappingStatus{
-			BlueInstance:  blueName,
-			BlueEndpoint:  blue.Endpoint,
-			BluePort:      blue.Port,
-			BlueDBI:       blue.DBI,
-			GreenInstance: greenName,
-			GreenEndpoint: green.Endpoint,
-			GreenPort:     green.Port,
-			GreenDBI:      green.DBI,
-			BlueRole:      blueRole,
-			GreenRole:     greenRole,
-			Role:          greenRole,
-		})
-	}
-	return mappings
-}
-
-func cacheUnmappedGreen(obs RDSObservation) []v1alpha1.RDSInstanceStatus {
-	if len(obs.BlueGreen.UnmappedGreenInstances) == 0 {
-		return nil
-	}
-	names := make([]string, 0, len(obs.BlueGreen.UnmappedGreenInstances))
-	for name := range obs.BlueGreen.UnmappedGreenInstances {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	out := make([]v1alpha1.RDSInstanceStatus, 0, len(names))
-	for _, name := range names {
-		instance := obs.BlueGreen.UnmappedGreenInstances[name]
-		out = append(out, v1alpha1.RDSInstanceStatus{
-			Name: name, Status: instance.Status, Endpoint: instance.Endpoint, Port: instance.Port,
-			AZ: instance.AZ, DBI: instance.DBI,
-		})
-	}
-	return out
-}
-
 func instancesFromCache(cached map[string]v1alpha1.RDSInstanceStatus) map[string]RDSInstance {
 	if len(cached) == 0 {
 		return nil
@@ -1147,11 +1051,6 @@ func planGreenProbes(cr *v1alpha1.PgBouncerAurora, scope MonitorScope) greenProb
 	for _, coordinate := range cr.Status.BlueGreen.TargetCoordinates {
 		prior[coordinate.Name] = coordinate
 	}
-	if len(prior) == 0 {
-		for _, mapping := range cr.Status.BlueGreen.Mappings {
-			prior[mapping.GreenInstance] = targetCoordinateFromLegacyMapping(mapping)
-		}
-	}
 	probeAll := scope != MonitorScopeTargetsOnly || cr.Status.BlueGreen.Phase == v1alpha1.BlueGreenPrepared
 	plan.port = instances[writer].Port
 	for name, instance := range instances {
@@ -1240,16 +1139,6 @@ func targetDiscoveryMembers(cr *v1alpha1.PgBouncerAurora) (map[string]RDSInstanc
 // member keeps its active coordinate while DBI, endpoint, and port are stable.
 func sameGreenProbeIdentity(coordinate v1alpha1.BlueGreenTargetCoordinateStatus, instance RDSInstance) bool {
 	return coordinate.Name != "" && coordinate.Endpoint == instance.Endpoint && coordinate.Port == instance.Port
-}
-
-func targetCoordinateFromLegacyMapping(mapping v1alpha1.BlueGreenMappingStatus) v1alpha1.BlueGreenTargetCoordinateStatus {
-	return v1alpha1.BlueGreenTargetCoordinateStatus{
-		Name: mapping.GreenInstance, Endpoint: mapping.GreenEndpoint, Address: mapping.GreenAddress,
-		Port: mapping.GreenPort, DBI: mapping.GreenDBI, Role: mapping.GreenRole,
-		ActiveCoordinate: mapping.ActiveCoordinate, CoordinatePhase: mapping.CoordinatePhase,
-		CoordinateSource: mapping.CoordinateSource, Reachable: mapping.Reachable,
-		AddressVerified: mapping.AddressVerified, ObservedAt: mapping.ObservedAt,
-	}
 }
 
 // probeGreen executes the selected coordinate once. A DNSUnverified mapping

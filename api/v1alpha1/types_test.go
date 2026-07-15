@@ -151,13 +151,15 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 					ReaderMissingSince: map[string]metav1.Time{"db-2": missingSince},
 				},
 			},
+			BlueGreen: BlueGreenStatus{RoleGroups: BlueGreenRoleGroupsStatus{
+				Writer:  BlueGreenRoleGroupStatus{Blue: []string{"db-1"}, Green: []string{"db-1-green"}},
+				Reader:  BlueGreenRoleGroupStatus{Blue: []string{"db-0"}, Green: []string{"db-0-green"}},
+				Certain: true,
+			}},
 			Desired: RolePairStatus{Reader: RoleDesiredStatus{Hosts: []string{"db-0.example"}}},
 			RDS: RDSCacheStatus{
 				RefreshedAt: &refreshedAt,
 				Instances:   map[string]RDSInstanceStatus{"db-2": {DBI: "db-OLD", Status: "available"}},
-				BlueGreen: RDSCacheBlueGreenStatus{Mappings: []BlueGreenMappingStatus{{
-					BlueInstance: "db-1", GreenInstance: "db-1-green", GreenRole: "writer",
-				}}},
 			},
 			OperatorClaim: OperatorClaimStatus{
 				OperatorID: "default/op-a",
@@ -188,7 +190,8 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 	original.Status.Topology.Streaks.ReaderMissingSince["db-2"] = metav1.Now()
 	original.Status.Desired.Reader.Hosts[0] = "mutated"
 	original.Status.RDS.Instances["db-2"] = RDSInstanceStatus{DBI: "db-NEW"}
-	original.Status.RDS.BlueGreen.Mappings[0].GreenInstance = "mutated-green"
+	original.Status.BlueGreen.RoleGroups.Writer.Green[0] = "mutated-green"
+	original.Status.BlueGreen.RoleGroups.Reader.Blue[0] = "mutated-blue"
 	original.Status.Conditions[0].Status = metav1.ConditionFalse
 
 	if copied.Spec.PgBouncer.Config.PgBouncer["pool_mode"] != "transaction" {
@@ -242,8 +245,9 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 	if copied.Status.RDS.Instances["db-2"].DBI != "db-OLD" {
 		t.Fatalf("rds cache instances map leaked")
 	}
-	if copied.Status.RDS.BlueGreen.Mappings[0].GreenInstance != "db-1-green" {
-		t.Fatalf("rds blue/green mappings leaked")
+	if copied.Status.BlueGreen.RoleGroups.Writer.Green[0] != "db-1-green" ||
+		copied.Status.BlueGreen.RoleGroups.Reader.Blue[0] != "db-0" {
+		t.Fatalf("blue/green role groups leaked")
 	}
 	if copied.Status.RDS.RefreshedAt == original.Status.RDS.RefreshedAt {
 		t.Fatalf("rds cache refreshedAt pointer must be deep-copied, not shared")

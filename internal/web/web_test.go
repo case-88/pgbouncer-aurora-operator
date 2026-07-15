@@ -51,6 +51,12 @@ func TestRefreshReadsOnlyCRStatusAndHonorsWatchNames(t *testing.T) {
 	if resource.Status.RDS.Instances["db-1"].DBI != "dbi-writer" {
 		t.Fatalf("RDS cache projection lost: %#v", resource.Status.RDS)
 	}
+	if len(resource.Status.RDS.BlueGreen.TargetMembers) != 2 ||
+		resource.Status.BlueGreen.TargetDiscovery == nil ||
+		len(resource.Status.BlueGreen.TargetCoordinates) != 2 ||
+		len(resource.Status.BlueGreen.RoleGroups.Reader.Green) != 1 {
+		t.Fatalf("Blue/Green source separation was not preserved: %#v", resource.Status.BlueGreen)
+	}
 	if snapshot.Summary != (Summary{Clusters: 1, Transitions: 1, Fallbacks: 1, Attention: 1}) {
 		t.Fatalf("summary = %#v", snapshot.Summary)
 	}
@@ -102,6 +108,20 @@ func TestHandlersServeStaticHTMLAndSnapshotJSON(t *testing.T) {
 	server.HTMLHandler().ServeHTTP(html, httptest.NewRequest(http.MethodGet, StatusPath, nil))
 	if html.Code != http.StatusOK || !strings.Contains(html.Body.String(), "PgBouncer Aurora Status") {
 		t.Fatalf("HTML response = code %d body %q", html.Code, html.Body.String())
+	}
+	for _, label := range []string{
+		"RDS Blue/Green inventory (AWS, slow)",
+		"Target SQL topology (fast)",
+		"Monitor coordinates",
+		"Control role groups (SQL-derived)",
+		"Confirmed at",
+		"Target SQL observed",
+		"Completion observed",
+		"Canonical SQL observed",
+	} {
+		if !strings.Contains(html.Body.String(), label) {
+			t.Fatalf("status page must expose %q as a distinct source or checkpoint", label)
+		}
 	}
 
 	jsonResponse := httptest.NewRecorder()
@@ -165,6 +185,9 @@ func statusResource(name string) *v1alpha1.PgBouncerAurora {
 				Confidence: "Confirmed",
 				Writer:     "db-1",
 				Readers:    []string{"db-0", "db-2"},
+				LastDiscovery: v1alpha1.DiscoveryStatus{
+					Writer: "db-1", Readers: []string{"db-0", "db-2"}, ObservedAt: &now,
+				},
 			},
 			Desired: v1alpha1.RolePairStatus{
 				Writer: v1alpha1.RoleDesiredStatus{Generation: 9, Hosts: []string{"db-1.example:5432"}},
@@ -180,13 +203,44 @@ func statusResource(name string) *v1alpha1.PgBouncerAurora {
 				Since:    &now,
 				Reason:   "writer changed",
 			},
-			Fallback:       v1alpha1.FallbackStatus{Phase: v1alpha1.FallbackActive, TargetWriter: "db-1"},
+			Fallback: v1alpha1.FallbackStatus{Phase: v1alpha1.FallbackActive, TargetWriter: "db-1"},
+			BlueGreen: v1alpha1.BlueGreenStatus{
+				Phase:                v1alpha1.BlueGreenCompleted,
+				DeploymentIdentifier: "bgd-test-1",
+				ConfirmedAt:          &now,
+				MetadataFunc: &v1alpha1.BlueGreenMetadataFuncStatus{
+					State: v1alpha1.BlueGreenMetadataFuncCompleted, RawStatus: "SWITCHOVER_COMPLETED", ObservedAt: &now,
+				},
+				TargetDiscovery: &v1alpha1.BlueGreenTargetDiscoveryStatus{
+					DeploymentIdentifier: "bgd-test-1", Writer: "g-1", Readers: []string{"g-0"},
+					Endpoints: map[string]string{"g-0": "g-0.example", "g-1": "g-1.example"}, Port: 5432, ObservedAt: &now,
+				},
+				TargetCoordinates: []v1alpha1.BlueGreenTargetCoordinateStatus{
+					{Name: "g-0", Endpoint: "g-0.example", Address: "192.0.2.10", Port: 5432, Role: "reader", ActiveCoordinate: "192.0.2.10", CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified, Reachable: true, ObservedAt: &now},
+					{Name: "g-1", Endpoint: "g-1.example", Address: "192.0.2.11", Port: 5432, Role: "writer", ActiveCoordinate: "192.0.2.11", CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified, Reachable: true, ObservedAt: &now},
+				},
+				RoleGroups: v1alpha1.BlueGreenRoleGroupsStatus{
+					Writer:  v1alpha1.BlueGreenRoleGroupStatus{Blue: []string{"db-1"}, Green: []string{"g-1"}},
+					Reader:  v1alpha1.BlueGreenRoleGroupStatus{Blue: []string{"db-0", "db-2"}, Green: []string{"g-0"}},
+					Certain: true,
+				},
+			},
 			RDSObservation: v1alpha1.RDSOutcomeStatus{Outcome: "Success", ObservedAt: &now},
 			RDS: v1alpha1.RDSCacheStatus{
 				ClusterWriter: "db-1",
 				RefreshedAt:   &now,
 				Instances: map[string]v1alpha1.RDSInstanceStatus{
 					"db-1": {Status: "available", Endpoint: "db-1.example", Port: 5432, AZ: "ap-northeast-2a", DBI: "dbi-writer"},
+				},
+				BlueGreen: v1alpha1.RDSCacheBlueGreenStatus{
+					DeploymentIdentifier: "bgd-test-1", TargetClusterIdentifier: "green-cluster",
+					TargetWriterEndpoint: "green-cluster.cluster.example", TargetReaderEndpoint: "green-cluster.cluster-ro.example",
+					TargetPort: 5432, Exists: true, Status: "SWITCHOVER_COMPLETED", TargetWriter: "g-1",
+					Relations: []v1alpha1.BlueGreenRelationStatus{{SourceMember: "db-1", TargetMember: "g-1", Status: "AVAILABLE"}},
+					TargetMembers: []v1alpha1.RDSBlueGreenTargetMember{
+						{Name: "g-0", Status: "available", Endpoint: "g-0.example", Port: 5432, AZ: "ap-northeast-2a", DBI: "dbi-g0"},
+						{Name: "g-1", Status: "available", Endpoint: "g-1.example", Port: 5432, AZ: "ap-northeast-2c", DBI: "dbi-g1", Writer: true},
+					},
 				},
 			},
 			AgentUpgrade: v1alpha1.AgentUpgradeStatus{

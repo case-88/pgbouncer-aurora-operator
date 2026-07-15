@@ -736,19 +736,6 @@ type BlueGreenStatus struct {
 	CommittedCoordinate               string              `json:"committedCoordinate,omitempty"`
 	ReturnMode                        BlueGreenReturnMode `json:"returnMode,omitempty"`
 	SwitchedAt                        *metav1.Time        `json:"switchedAt,omitempty"`
-	// Green is the durable green-coordinate record: the endpoints, ports,
-	// and physical identities of the green instances, recorded on a fresh
-	// RDS pass so the monitor can re-probe them EVERY pass (source 2 at the
-	// fast tick, not only when a fresh describe lands) and a restart can
-	// recover them without waiting for the next refresh. These are durable
-	// observation facts, not a stale topology cache.
-	Green []GreenInstanceStatus `json:"green,omitempty"`
-	// UnmappedGreen contains target members that have no blue source pair.
-	// They are observable but are admitted only after the B/G window closes.
-	UnmappedGreen []GreenInstanceStatus `json:"unmappedGreen,omitempty"`
-	// Mappings is the human-readable blue-to-green coordinate table. It is
-	// projected from the RDS pair map and the latest direct monitor result.
-	Mappings []BlueGreenMappingStatus `json:"mappings,omitempty"`
 	// TargetCoordinates is the target-member keyed active-coordinate state.
 	// Its identity is DBI+endpoint+port and never includes an AWS source pair.
 	TargetCoordinates []BlueGreenTargetCoordinateStatus `json:"targetCoordinates,omitempty"`
@@ -758,6 +745,22 @@ type BlueGreenStatus struct {
 	// the target cluster. Unlike status.rds, its writer and readers come only
 	// from aurora_replica_status().
 	TargetDiscovery *BlueGreenTargetDiscoveryStatus `json:"targetDiscovery,omitempty"`
+	// RoleGroups is the SQL-derived control projection. RDS inventory and
+	// monitor observations may annotate or veto it but never choose its roles.
+	RoleGroups BlueGreenRoleGroupsStatus `json:"roleGroups,omitempty"`
+}
+
+// BlueGreenRoleGroupsStatus exposes the role groups control actually used.
+type BlueGreenRoleGroupsStatus struct {
+	Writer  BlueGreenRoleGroupStatus `json:"writer,omitempty"`
+	Reader  BlueGreenRoleGroupStatus `json:"reader,omitempty"`
+	Certain bool                     `json:"certain,omitempty"`
+}
+
+// BlueGreenRoleGroupStatus keeps the source and target members of one role.
+type BlueGreenRoleGroupStatus struct {
+	Blue  []string `json:"blue,omitempty"`
+	Green []string `json:"green,omitempty"`
 }
 
 // BlueGreenTargetDiscoveryStatus is the last successful target-cluster SQL
@@ -792,32 +795,6 @@ type BlueGreenImmediateAttemptStatus struct {
 	RequestedAt          metav1.Time               `json:"requestedAt"`
 }
 
-// BlueGreenMappingStatus describes one blue instance and its green pair.
-// Address is the latest monitor-observed server IP; it is not a new probe.
-type BlueGreenMappingStatus struct {
-	BlueInstance  string `json:"blueInstance"`
-	BlueEndpoint  string `json:"blueEndpoint,omitempty"`
-	BluePort      int32  `json:"bluePort,omitempty"`
-	BlueDBI       string `json:"blueDBI,omitempty"`
-	GreenInstance string `json:"greenInstance"`
-	GreenEndpoint string `json:"greenEndpoint,omitempty"`
-	GreenAddress  string `json:"greenAddress,omitempty"`
-	GreenPort     int32  `json:"greenPort,omitempty"`
-	GreenDBI      string `json:"greenDBI,omitempty"`
-	BlueRole      string `json:"blueRole,omitempty"`
-	GreenRole     string `json:"greenRole,omitempty"`
-	// Role is retained for compatibility with the first mapping projection.
-	// Consumers should use BlueRole and GreenRole because the two sides can
-	// legitimately have different roles during a switchover.
-	Role             string                   `json:"role,omitempty"`
-	ActiveCoordinate string                   `json:"activeCoordinate,omitempty"`
-	CoordinatePhase  BlueGreenCoordinatePhase `json:"coordinatePhase,omitempty"`
-	CoordinateSource string                   `json:"coordinateSource,omitempty"`
-	Reachable        bool                     `json:"reachable,omitempty"`
-	AddressVerified  bool                     `json:"addressVerified,omitempty"`
-	ObservedAt       *metav1.Time             `json:"observedAt,omitempty"`
-}
-
 // BlueGreenTargetCoordinateStatus is one target member's durable connection
 // coordinate. Address is the SQL-observed server IP; ActiveCoordinate is the
 // single IP or DNS coordinate currently selected for probing and routing.
@@ -834,15 +811,6 @@ type BlueGreenTargetCoordinateStatus struct {
 	Reachable        bool                     `json:"reachable,omitempty"`
 	AddressVerified  bool                     `json:"addressVerified,omitempty"`
 	ObservedAt       *metav1.Time             `json:"observedAt,omitempty"`
-}
-
-// GreenInstanceStatus is one green instance's durable coordinate.
-type GreenInstanceStatus struct {
-	Name     string `json:"name"`
-	Endpoint string `json:"endpoint,omitempty"`
-	Port     int32  `json:"port,omitempty"`
-	DBI      string `json:"dbi,omitempty"`
-	Writer   bool   `json:"writer,omitempty"`
 }
 
 // ReaderSetStatus projects reader add/delete progress.
@@ -912,11 +880,6 @@ type RDSCacheBlueGreenStatus struct {
 	Relations               []BlueGreenRelationStatus  `json:"relations,omitempty"`
 	TargetMembers           []RDSBlueGreenTargetMember `json:"targetMembers,omitempty"`
 	TargetWriter            string                     `json:"targetWriter,omitempty"`
-	// Mappings and UnmappedGreen are read-compatibility fields for CRs written
-	// by builds before the target-centric model. New observations never write
-	// them; they are removed after the control migration completes.
-	Mappings      []BlueGreenMappingStatus `json:"mappings,omitempty"`
-	UnmappedGreen []RDSInstanceStatus      `json:"unmappedGreen,omitempty"`
 }
 
 // BlueGreenRelationStatus is one unmodified AWS SwitchoverDetails row. Empty

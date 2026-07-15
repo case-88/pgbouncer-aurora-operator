@@ -563,8 +563,6 @@ const statusHTML = `<!doctype html>
           if (isTransition(status)) parts.push(value(transition.scenario) + " " + value(transition.phase));
           if (isFallback(status)) parts.push("fallback " + value(fallback.phase));
           if (blueGreen.phase && blueGreen.phase !== "Completed") parts.push("b/g " + value(blueGreen.phase));
-          var unmappedCount = array(blueGreen.unmappedGreen).length;
-          if (unmappedCount) parts.push("unmapped green " + unmappedCount);
           parts.push("gen W" + value(object(desired.writer).generation, "0") + " / R" + value(object(desired.reader).generation, "0"));
           return '<button type="button" class="cluster ' + (resourceKey(item) === state.selected ? "selected" : "") + '" data-key="' + escapeHTML(resourceKey(item)) + '">' +
             '<div class="cluster-top"><span class="cluster-name">' + escapeHTML(item.name) + '</span><span class="pill ' + stateInfo.kind + '">' + escapeHTML(stateInfo.label) + '</span></div>' +
@@ -615,6 +613,65 @@ const statusHTML = `<!doctype html>
           '</div><div class="section"><table><thead><tr><th>Instance</th><th>Status</th><th>Endpoint</th><th>Port</th><th>AZ</th><th>DBI</th></tr></thead><tbody>' + rows + '</tbody></table></div></section>';
       }
 
+      function renderBlueGreenInventory(rdsBlueGreen) {
+        rdsBlueGreen = object(rdsBlueGreen);
+        var members = array(rdsBlueGreen.targetMembers);
+        var memberRows = members.length ? members.map(function (member) {
+          return '<tr><td>' + escapeHTML(value(member.name)) + '</td><td>' + escapeHTML(member.writer ? 'writer' : 'reader') + '</td><td>' + escapeHTML(value(member.status)) + '</td><td>' + escapeHTML(value(member.endpoint)) + ':' + escapeHTML(value(member.port)) + '</td><td>' + escapeHTML(value(member.az)) + '</td><td>' + escapeHTML(value(member.dbi)) + '</td></tr>';
+        }).join('') : '<tr><td colspan="6" class="detail-meta">No AWS target inventory is available.</td></tr>';
+        var relations = array(rdsBlueGreen.relations);
+        var relationRows = relations.length ? relations.map(function (relation) {
+          return '<tr><td>' + escapeHTML(value(relation.sourceMember)) + '</td><td>' + escapeHTML(value(relation.targetMember)) + '</td><td>' + escapeHTML(value(relation.status)) + '</td></tr>';
+        }).join('') : '<tr><td colspan="3" class="detail-meta">No AWS switchover relation is available.</td></tr>';
+        return '<div class="section"><h3>RDS Blue/Green inventory (AWS, slow)</h3><div class="detail-meta">Deployment: ' + escapeHTML(value(rdsBlueGreen.deploymentIdentifier)) + ' / target cluster: ' + escapeHTML(value(rdsBlueGreen.targetClusterIdentifier)) + ' / status: ' + escapeHTML(value(rdsBlueGreen.status)) + '</div>' +
+          '<table><thead><tr><th>Target member</th><th>AWS role</th><th>Status</th><th>Endpoint</th><th>AZ</th><th>DBI</th></tr></thead><tbody>' + memberRows + '</tbody></table>' +
+          '<h4>AWS switchover relations</h4><table><thead><tr><th>Source</th><th>Target</th><th>Status</th></tr></thead><tbody>' + relationRows + '</tbody></table></div>';
+      }
+
+      function renderTargetSQLTopology(discovery) {
+        discovery = object(discovery);
+        var rows = [];
+        if (discovery.writer) rows.push({ role: 'writer', name: discovery.writer });
+        array(discovery.readers).forEach(function (name) { rows.push({ role: 'reader', name: name }); });
+        var endpoints = object(discovery.endpoints);
+        var body = rows.length ? rows.map(function (row) {
+          return '<tr><td>' + escapeHTML(row.role) + '</td><td>' + escapeHTML(row.name) + '</td><td>' + escapeHTML(value(endpoints[row.name])) + '</td><td>' + escapeHTML(value(discovery.port)) + '</td></tr>';
+        }).join('') : '<tr><td colspan="4" class="detail-meta">No target SQL checkpoint is available.</td></tr>';
+        return '<div class="section"><h3>Target SQL topology (fast)</h3><div class="detail-meta">Deployment: ' + escapeHTML(value(discovery.deploymentIdentifier)) + '</div><table><thead><tr><th>SQL role</th><th>Member</th><th>Endpoint</th><th>Port</th></tr></thead><tbody>' + body + '</tbody></table></div>';
+      }
+
+      function renderMonitorCoordinates(coordinates) {
+        coordinates = array(coordinates);
+        var rows = coordinates.length ? coordinates.map(function (coordinate) {
+          return '<tr><td>' + escapeHTML(value(coordinate.name)) + '</td><td>' + escapeHTML(value(coordinate.role)) + '</td><td>' + escapeHTML(value(coordinate.endpoint)) + ':' + escapeHTML(value(coordinate.port)) + '</td><td>' + escapeHTML(value(coordinate.address)) + '</td><td>' + escapeHTML(value(coordinate.activeCoordinate)) + '</td><td>' + escapeHTML(value(coordinate.coordinatePhase, coordinate.coordinateSource)) + '</td><td>' + escapeHTML(coordinate.reachable ? 'yes' : 'no') + '</td><td>' + escapeHTML(formatTime(coordinate.observedAt)) + '</td></tr>';
+        }).join('') : '<tr><td colspan="8" class="detail-meta">No target monitor coordinate is available.</td></tr>';
+        return '<div class="section"><h3>Monitor coordinates</h3><table><thead><tr><th>Member</th><th>Observed role</th><th>DNS coordinate</th><th>Observed address</th><th>Active coordinate</th><th>Phase</th><th>Reachable</th><th>Observed</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+      }
+
+      function renderControlRoleGroups(roleGroups) {
+        roleGroups = object(roleGroups);
+        var writer = object(roleGroups.writer);
+        var reader = object(roleGroups.reader);
+        return '<div class="section"><h3>Control role groups (SQL-derived)</h3><div class="detail-meta">Certain: ' + escapeHTML(roleGroups.certain ? 'yes' : 'no') + '</div><table><thead><tr><th>Role</th><th>Blue/core SQL members</th><th>Green target SQL members</th></tr></thead><tbody>' +
+          '<tr><td>writer</td><td>' + hosts(writer.blue) + '</td><td>' + hosts(writer.green) + '</td></tr>' +
+          '<tr><td>reader</td><td>' + hosts(reader.blue) + '</td><td>' + hosts(reader.green) + '</td></tr>' +
+          '</tbody></table></div>';
+      }
+
+      function renderBlueGreenSources(status) {
+        status = object(status);
+        var topology = object(status.topology);
+        var blueGreen = object(status.blueGreen);
+        var rdsBlueGreen = object(object(status.rds).blueGreen);
+        var metadataFunc = object(blueGreen.metadataFunc);
+        return '<section class="section"><h3>Blue/Green evidence and control</h3><div class="detail-meta">metadataFunc: ' + escapeHTML(value(metadataFunc.state)) + ' (' + escapeHTML(value(metadataFunc.rawStatus)) + ')</div><div class="cards">' +
+          card("Confirmed at", escapeHTML(formatTime(blueGreen.confirmedAt))) +
+          card("Target SQL observed", escapeHTML(formatTime(object(blueGreen.targetDiscovery).observedAt))) +
+          card("Completion observed", escapeHTML(formatTime(metadataFunc.observedAt))) +
+          card("Canonical SQL observed", escapeHTML(formatTime(object(topology.lastDiscovery).observedAt))) +
+          '</div>' + renderBlueGreenInventory(rdsBlueGreen) + renderTargetSQLTopology(blueGreen.targetDiscovery) + renderMonitorCoordinates(blueGreen.targetCoordinates) + renderControlRoleGroups(blueGreen.roleGroups) + '</section>';
+      }
+
       function renderDetail() {
         var item = array(state.snapshot.resources).find(function (candidate) { return resourceKey(candidate) === state.selected; });
         var target = document.getElementById("detail");
@@ -631,14 +688,6 @@ const statusHTML = `<!doctype html>
         var upgrade = object(status.agentUpgrade);
         var stateInfo = resourceState(status);
         var conflicts = array(topology.conflicts);
-        var blueGreenMappings = array(blueGreen.mappings);
-        var blueGreenTable = blueGreenMappings.length ? '<table><thead><tr><th>Blue</th><th>Blue endpoint</th><th>Blue role</th><th>Green</th><th>Observed address</th><th>Active coordinate</th><th>Green role</th><th>Phase</th><th>Reachable</th></tr></thead><tbody>' + blueGreenMappings.map(function (mapping) {
-          return '<tr><td>' + escapeHTML(value(mapping.blueInstance)) + '</td><td>' + escapeHTML(value(mapping.blueEndpoint)) + ':' + escapeHTML(value(mapping.bluePort)) + '</td><td>' + escapeHTML(value(mapping.blueRole, mapping.role)) + '</td><td>' + escapeHTML(value(mapping.greenInstance)) + '</td><td>' + escapeHTML(value(mapping.greenAddress, mapping.greenEndpoint) + ':' + value(mapping.greenPort)) + '</td><td>' + escapeHTML(value(mapping.activeCoordinate, mapping.greenEndpoint) + ':' + value(mapping.greenPort)) + '</td><td>' + escapeHTML(value(mapping.greenRole, mapping.role)) + '</td><td>' + escapeHTML(value(mapping.coordinatePhase, mapping.coordinateSource)) + '</td><td>' + escapeHTML(mapping.reachable ? 'yes' : 'no') + '</td></tr>';
-        }).join('') + '</tbody></table>' : '<div class="empty">No Blue/Green mapping is available.</div>';
-        var unmappedGreen = array(blueGreen.unmappedGreen);
-        var unmappedGreenSection = unmappedGreen.length ? '<h4>Unmapped Green members (' + unmappedGreen.length + ')</h4><table><thead><tr><th>Green member</th><th>Endpoint</th><th>Port</th><th>DBI</th></tr></thead><tbody>' + unmappedGreen.map(function (member) {
-          return '<tr><td>' + escapeHTML(value(member.name)) + '</td><td>' + escapeHTML(value(member.endpoint)) + '</td><td>' + escapeHTML(value(member.port)) + '</td><td>' + escapeHTML(value(member.dbi)) + '</td></tr>';
-        }).join('') + '</tbody></table>' : '';
         target.innerHTML = '<div class="detail-head"><div><h2>' + escapeHTML(item.name) + '</h2><div class="detail-meta">' + escapeHTML(item.namespace) + ' / spec generation ' + escapeHTML(value(item.generation, "0")) + ' / observed ' + escapeHTML(value(item.observedGeneration, "0")) + '</div></div><span class="pill ' + stateInfo.kind + '">' + escapeHTML(stateInfo.label) + '</span></div>' +
           '<section class="section"><h3>Topology and active transition</h3><div class="cards">' +
             card("Confidence", escapeHTML(value(topology.confidence)), "large") +
@@ -661,7 +710,8 @@ const statusHTML = `<!doctype html>
             card("Agent upgrade", escapeHTML(value(upgrade.phase)) + '<br><span class="detail-meta">' + escapeHTML(value(upgrade.policy)) + '</span>', "large") +
             card("Upgrade target", escapeHTML(value(upgrade.targetImage))) +
             card("Upgrade block", escapeHTML(value(upgrade.blockedReason))) +
-          '</div><div class="section"><h3>Blue/Green coordinate mapping</h3><div class="detail-meta">Green writer: ' + escapeHTML(value(object(blueGreen.targetDiscovery).writer)) + ' / RDS status: ' + escapeHTML(value(object(status.rds).blueGreen && object(status.rds).blueGreen.status)) + ' / metadataFunc: ' + escapeHTML(value(object(blueGreen.metadataFunc).state)) + ' (' + escapeHTML(value(object(blueGreen.metadataFunc).rawStatus)) + ')</div>' + blueGreenTable + unmappedGreenSection + '</div></section>' +
+          '</div></section>' +
+          renderBlueGreenSources(status) +
           renderRDS(status.rds, status.rdsObservation) +
           '<section class="section"><h3>Conditions</h3>' + renderConditions(status.conditions) + '</section>';
       }

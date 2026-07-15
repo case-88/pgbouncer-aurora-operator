@@ -1313,9 +1313,9 @@ func TestObserveGreenProbeUsesDurableDirectIPOnly(t *testing.T) {
 	}}
 	cr := rdsTestResource()
 	setTargetDiscoveryCheckpoint(cr, "g-1", nil, map[string]string{"g-1": "g-1.example"})
-	cr.Status.BlueGreen.Mappings = []v1alpha1.BlueGreenMappingStatus{{
-		BlueInstance: "db-1", GreenInstance: "g-1", GreenEndpoint: "g-1.example",
-		GreenPort: 5432, GreenDBI: "db-GRN1", GreenAddress: "10.0.0.42",
+	cr.Status.BlueGreen.TargetCoordinates = []v1alpha1.BlueGreenTargetCoordinateStatus{{
+		Name: "g-1", Endpoint: "g-1.example", Port: 5432, DBI: "db-GRN1", Address: "10.0.0.42",
+		ActiveCoordinate: "10.0.0.42", CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
 		CoordinateSource: "direct-ip", AddressVerified: true,
 	}}
 
@@ -1334,9 +1334,9 @@ func TestObserveGreenProbeUsesDurableDNSFallbackOnly(t *testing.T) {
 	}}
 	cr := rdsTestResource()
 	setTargetDiscoveryCheckpoint(cr, "g-1", nil, map[string]string{"g-1": "g-1.example"})
-	cr.Status.BlueGreen.Mappings = []v1alpha1.BlueGreenMappingStatus{{
-		BlueInstance: "db-1", GreenInstance: "g-1", GreenEndpoint: "g-1.example",
-		GreenPort: 5432, GreenDBI: "db-GRN1", GreenAddress: "10.0.0.42",
+	cr.Status.BlueGreen.TargetCoordinates = []v1alpha1.BlueGreenTargetCoordinateStatus{{
+		Name: "g-1", Endpoint: "g-1.example", Port: 5432, DBI: "db-GRN1", Address: "10.0.0.42",
+		ActiveCoordinate: "g-1.example", CoordinatePhase: v1alpha1.BlueGreenCoordinateDNSFallback,
 		CoordinateSource: "dns-fallback",
 	}}
 

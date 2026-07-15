@@ -1076,6 +1076,224 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 	}
 }
 
+func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletionError(t *testing.T) {
+	world := steadyWorld()
+	for name, check := range map[string]observe.HostCheck{
+		"g-0": {Reachable: true, ReadOnly: true, InRecovery: true, Address: "192.0.2.10", Port: 5432, AddressVerified: true},
+		"g-1": {Reachable: true, ReadOnly: true, InRecovery: true, Address: "192.0.2.11", Port: 5432, AddressVerified: true},
+		"g-2": {Reachable: true, ReadOnly: true, InRecovery: true, Address: "192.0.2.12", Port: 5432, AddressVerified: true},
+		"g-3": {Reachable: true, Address: "192.0.2.13", Port: 5432, AddressVerified: true},
+	} {
+		world.monitor.Hosts[name] = check
+	}
+	h := newHarness(t, world)
+	h.reconcile("bootstrap")
+
+	type generationCounts struct {
+		destructive int
+		reload      int
+		other       int
+	}
+	counts := map[string]*generationCounts{"writer": {}, "reader": {}}
+	last := map[string]int64{}
+	for role := range counts {
+		desired, _ := h.publishedDesired(role)
+		last[role] = desired.DesiredGeneration
+	}
+	record := func(step string) {
+		t.Helper()
+		for role, count := range counts {
+			desired, ok := h.publishedDesired(role)
+			if !ok || desired.DesiredGeneration == last[role] {
+				continue
+			}
+			if desired.DesiredGeneration != last[role]+1 {
+				t.Fatalf("%s %s generation skipped: %d -> %d", step, role, last[role], desired.DesiredGeneration)
+			}
+			switch desired.ApplyMode {
+			case contract.ApplyModeSwitch, contract.ApplyModeHold:
+				count.destructive++
+			case contract.ApplyModeReload:
+				count.reload++
+			default:
+				count.other++
+			}
+			last[role] = desired.DesiredGeneration
+		}
+	}
+	assertOrdinarySuppressed := func(step string) {
+		t.Helper()
+		status := h.status()
+		if status.BlueGreen.Source == "" {
+			return
+		}
+		if status.Failover.Phase != v1alpha1.FailoverStable || status.ReaderSet.Phase != v1alpha1.ReaderSetStable {
+			t.Fatalf("%s leaked an ordinary scenario phase: failover=%+v readers=%+v", step, status.Failover, status.ReaderSet)
+		}
+	}
+
+	// AWS inventories four target members but deliberately reports g-0 as its
+	// writer. SQL starts with only three members and selects g-3; RDS may
+	// bootstrap the target connection but cannot choose either role group.
+	world.rds.BlueGreen = observe.BlueGreenObservation{
+		Checked: true, DeploymentIdentifier: "bgd-asymmetric", TargetClusterIdentifier: "green-cluster",
+		TargetWriterEndpoint: "green-cluster.cluster.example", TargetReaderEndpoint: "green-cluster.cluster-ro.example", TargetPort: 5432,
+		Exists: true, Status: "AVAILABLE", TargetWriter: "g-0",
+		Relations: []observe.BlueGreenRelation{
+			{SourceMember: "db-0", TargetMember: "g-0", Status: "AVAILABLE"},
+			{SourceMember: "db-1", TargetMember: "g-1", Status: "AVAILABLE"},
+			{SourceMember: "db-2", TargetMember: "g-2", Status: "AVAILABLE"},
+			{TargetMember: "g-3", Status: "MISSING_SOURCE"},
+		},
+		TargetMembers: map[string]observe.RDSInstance{
+			"g-0": {Endpoint: "g-0.example", Port: 5432, DBI: "dbi-g0"},
+			"g-1": {Endpoint: "g-1.example", Port: 5432, DBI: "dbi-g1"},
+			"g-2": {Endpoint: "g-2.example", Port: 5432, DBI: "dbi-g2"},
+			"g-3": {Endpoint: "g-3.example", Port: 5432, DBI: "dbi-g3"},
+		},
+	}
+	h.refreshPeriodicRDS("target-inventory")
+	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_INITIATED"}
+	h.reconcile("initiated-prepared")
+	if status := h.status(); status.BlueGreen.Phase != v1alpha1.BlueGreenPrepared || status.BlueGreen.Source != "" {
+		t.Fatalf("INITIATED must prepare without owning traffic: %+v", status.BlueGreen)
+	}
+
+	world.discovery.MetadataFunc.Status = "SWITCHOVER_IN_PROGRESS"
+	h.reconcile("confirmed-window")
+	if status := h.status(); status.BlueGreen.Source == "" || status.BlueGreen.ConfirmedAt == nil {
+		t.Fatalf("IN_PROGRESS must open the confirmed window: %+v", status.BlueGreen)
+	}
+	assertOrdinarySuppressed("confirmed-window")
+
+	h.setNow(time.Unix(1752300002, 0))
+	h.setTargetDiscoveryCheckpointAt("bgd-asymmetric", "g-3", []string{"g-0", "g-1"}, map[string]string{
+		"g-0": "g-0.example", "g-1": "g-1.example", "g-3": "g-3.example",
+	}, time.Unix(1752300001, 0))
+	h.reconcile("target-readers-pending")
+	record("target-readers-pending")
+	if groups := h.status().BlueGreen.RoleGroups; len(groups.Reader.Green) != 0 {
+		t.Fatalf("new target readers must remain pending until the monitor recovery floor: %+v", groups)
+	}
+	h.setNow(time.Unix(1752300012, 0))
+	h.reconcile("initial-sql-jump")
+	record("initial-sql-jump")
+	status := h.status()
+	if !reflect.DeepEqual(status.BlueGreen.RoleGroups.Writer.Green, []string{"g-3"}) ||
+		!reflect.DeepEqual(status.BlueGreen.RoleGroups.Reader.Green, []string{"g-0", "g-1"}) {
+		t.Fatalf("role groups must follow target SQL rather than the four-member RDS inventory: %+v", status.BlueGreen.RoleGroups)
+	}
+	assertOrdinarySuppressed("initial-sql-jump")
+	writer, _ := h.publishedDesired("writer")
+	reader, _ := h.publishedDesired("reader")
+	h.setWriterPodAck(writer.DesiredGeneration)
+	h.setReaderPodAck(reader.DesiredGeneration)
+	h.reconcile("initial-normalize")
+	record("initial-normalize")
+	assertOrdinarySuppressed("initial-normalize")
+
+	// Restart while the window owns both roles. The committed wire and SQL
+	// role groups must come back from durable status without a new generation.
+	client := h.reconciler.Client
+	h.reconciler = &Reconciler{Client: client, Observer: observe.Observer{
+		Client: client, SQL: world, Hosts: world, RDS: world,
+		Now: func() time.Time { return time.Unix(1752300013, 0) },
+	}}
+	h.reconcile("restart-open-window")
+	record("restart-open-window")
+	assertOrdinarySuppressed("restart-open-window")
+
+	// SQL discovers the fourth Green member before another RDS refresh, then
+	// removes g-1. Both are reader reloads; neither changes the writer.
+	h.setTargetDiscoveryCheckpointAt("bgd-asymmetric", "g-3", []string{"g-0", "g-1", "g-2"}, map[string]string{
+		"g-0": "g-0.example", "g-1": "g-1.example", "g-2": "g-2.example", "g-3": "g-3.example",
+	}, time.Unix(1752300014, 0))
+	h.setNow(time.Unix(1752300015, 0))
+	h.reconcile("target-reader-add-pending")
+	record("target-reader-add-pending")
+	assertOrdinarySuppressed("target-reader-add-pending")
+	h.setNow(time.Unix(1752300021, 0))
+	h.reconcile("target-reader-added")
+	record("target-reader-added")
+	assertOrdinarySuppressed("target-reader-added")
+	if got := h.status().BlueGreen.RoleGroups.Reader.Green; !reflect.DeepEqual(got, []string{"g-0", "g-1", "g-2"}) {
+		t.Fatalf("the fourth Green member must join after SQL discovery and monitor recovery: %v", got)
+	}
+	h.setTargetDiscoveryCheckpointAt("bgd-asymmetric", "g-3", []string{"g-0", "g-2"}, map[string]string{
+		"g-0": "g-0.example", "g-2": "g-2.example", "g-3": "g-3.example",
+	}, time.Unix(1752300022, 0))
+	h.setNow(time.Unix(1752300023, 0))
+	h.reconcile("target-reader-removed")
+	record("target-reader-removed")
+	assertOrdinarySuppressed("target-reader-removed")
+	if got := h.status().BlueGreen.RoleGroups.Reader.Green; !reflect.DeepEqual(got, []string{"g-0", "g-2"}) {
+		t.Fatalf("target SQL removal must leave the current Green reader group: %v", got)
+	}
+
+	// Green fails over from g-3 to g-2. The old target writer must cross its
+	// health threshold before Blue/Green emits one new destructive writer
+	// generation; ordinary failover remains silent throughout.
+	world.monitor.Hosts["g-3"] = observe.HostCheck{Err: "target writer unavailable"}
+	world.monitor.Hosts["g-2"] = observe.HostCheck{Reachable: true, Address: "192.0.2.12", Port: 5432, AddressVerified: true}
+	h.setTargetDiscoveryCheckpointAt("bgd-asymmetric", "g-2", []string{"g-0", "g-3"}, map[string]string{
+		"g-0": "g-0.example", "g-2": "g-2.example", "g-3": "g-3.example",
+	}, time.Unix(1752300024, 0))
+	for i := 0; i < 3; i++ {
+		h.setNow(time.Unix(1752300025+int64(i*3), 0))
+		step := fmt.Sprintf("target-writer-failover-%d", i+1)
+		h.reconcile(step)
+		record(step)
+		assertOrdinarySuppressed(step)
+	}
+	writer, _ = h.publishedDesired("writer")
+	if writer.BackendHosts[0] != "192.0.2.12" || writer.ApplyMode != contract.ApplyModeSwitch {
+		t.Fatalf("confirmed Green writer failure must retarget once to the SQL writer: %+v", writer)
+	}
+	h.setWriterPodAck(writer.DesiredGeneration)
+	h.reconcile("target-writer-normalize")
+	record("target-writer-normalize")
+	assertOrdinarySuppressed("target-writer-normalize")
+
+	// The metadata function is terminal authority. After COMPLETED, its normal
+	// post-switch error cannot reopen or hold the window; only a later canonical
+	// SQL checkpoint plus matching monitor IP:port may return the wire.
+	world.discovery.Writer = "db-2"
+	world.discovery.Readers = []string{"db-0", "db-1"}
+	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_COMPLETED"}
+	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true, Address: "192.0.2.12", Port: 5432}
+	world.monitor.Hosts["db-0"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
+	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
+	h.setNow(time.Unix(1752300040, 0))
+	h.reconcile("completion-observed")
+	record("completion-observed")
+	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Err: "metadata no longer available"}
+	h.setNow(time.Unix(1752300041, 0))
+	h.reconcile("completion-error-canonical-checkpoint")
+	record("completion-error-canonical-checkpoint")
+	h.setNow(time.Unix(1752300047, 0))
+	h.reconcile("canonical-return")
+	record("canonical-return")
+	assertOrdinarySuppressed("canonical-return")
+	writer, _ = h.publishedDesired("writer")
+	reader, _ = h.publishedDesired("reader")
+	if writer.BackendHosts[0] != "db-2.example" || writer.ApplyMode != contract.ApplyModeReload {
+		current := h.status()
+		t.Fatalf("canonical return must be reload-only after the metadata error: writer=%+v bluegreen=%+v discovery=%+v health=%+v", writer, current.BlueGreen, current.Topology.LastDiscovery, current.Topology.Health)
+	}
+	h.setWriterPodAck(writer.DesiredGeneration)
+	h.setReaderPodAck(reader.DesiredGeneration)
+	h.reconcile("canonical-return-acked")
+	record("canonical-return-acked")
+	status = h.status()
+	if status.BlueGreen.Source != "" || status.BlueGreen.LastCompletedDeploymentIdentifier != "bgd-asymmetric" {
+		t.Fatalf("the acked canonical return must close and latch the deployment: %+v", status.BlueGreen)
+	}
+	if counts["writer"].destructive != 2 || counts["writer"].reload != 3 || counts["writer"].other != 0 ||
+		counts["reader"].destructive != 1 || counts["reader"].reload != 5 || counts["reader"].other != 0 {
+		t.Fatalf("unexpected Blue/Green generation counts: writer=%+v reader=%+v", counts["writer"], counts["reader"])
+	}
+}
+
 // A two-instance cluster failing over has no surviving reader: the
 // promoted reader leaves the reader list through the missing counter and
 // the SAME pass falls back to the writer (manager memo 3 — the fallback
