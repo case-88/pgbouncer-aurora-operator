@@ -540,6 +540,33 @@ func rdsTestDiscovery(api RDSAPI, now func() time.Time) *RDSDiscovery {
 	}
 }
 
+func TestRDSPeriodicDueUsesCoreAndBlueGreenCadences(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	fresh := metav1.NewTime(now)
+	cr := rdsTestResource()
+	cr.Status.RDS.RefreshedAt = &fresh
+	cr.Status.RDS.BluegreenRefreshedAt = &fresh
+	discovery := &RDSDiscovery{
+		Now:               func() time.Time { return now },
+		RefreshInterval:   5 * time.Minute,
+		BlueGreenInterval: 15 * time.Minute,
+	}
+	if discovery.PeriodicDue(cr) {
+		t.Fatal("fresh core and Blue/Green timestamps must not be due")
+	}
+	coreOld := metav1.NewTime(now.Add(-5 * time.Minute))
+	cr.Status.RDS.RefreshedAt = &coreOld
+	if !discovery.PeriodicDue(cr) {
+		t.Fatal("elapsed core cadence must be due")
+	}
+	cr.Status.RDS.RefreshedAt = &fresh
+	blueGreenOld := metav1.NewTime(now.Add(-15 * time.Minute))
+	cr.Status.RDS.BluegreenRefreshedAt = &blueGreenOld
+	if !discovery.PeriodicDue(cr) {
+		t.Fatal("elapsed Blue/Green cadence must be due")
+	}
+}
+
 func TestObservePeriodicBatchCoalescesSourceDescribes(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	old := metav1.NewTime(now.Add(-DefaultRDSBlueGreenInterval - time.Second))

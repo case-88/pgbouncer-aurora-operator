@@ -246,6 +246,48 @@ type batchRDSObserver struct {
 	startupSawFreshRDS bool
 }
 
+type dueBatchRDSObserver struct {
+	batchRDSObserver
+	due bool
+}
+
+func (f *dueBatchRDSObserver) PeriodicDue(*v1alpha1.PgBouncerAurora) bool {
+	return f.due
+}
+
+type startupRetryRDSObserver struct {
+	calls     int
+	succeeded chan struct{}
+}
+
+func (f *startupRetryRDSObserver) ObservePeriodic(context.Context, *v1alpha1.PgBouncerAurora) observe.RDSObservation {
+	return observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
+}
+
+func (f *startupRetryRDSObserver) ObservePeriodicBatch(_ context.Context, crs []v1alpha1.PgBouncerAurora) map[types.NamespacedName]observe.RDSObservation {
+	f.calls++
+	result := make(map[types.NamespacedName]observe.RDSObservation, len(crs))
+	for i := range crs {
+		cr := &crs[i]
+		key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
+		if f.calls == 1 {
+			result[key] = observe.RDSObservation{Outcome: observe.RDSOutcomeFailed, Err: "startup failure"}
+			continue
+		}
+		result[key] = observe.RDSObservation{
+			Outcome: observe.RDSOutcomeSuccess, ObservedAt: time.Unix(1752300000, 0), Writer: "db-writer",
+		}
+	}
+	if f.calls == 2 {
+		close(f.succeeded)
+	}
+	return result
+}
+
+func (*startupRetryRDSObserver) PeriodicDue(*v1alpha1.PgBouncerAurora) bool {
+	return false
+}
+
 func (f *batchRDSObserver) ObservePeriodic(context.Context, *v1alpha1.PgBouncerAurora) observe.RDSObservation {
 	return observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
 }
@@ -615,6 +657,97 @@ func TestRDSWorkerPassesCRsToOneBatchObserver(t *testing.T) {
 		if cr.Status.RDS.ClusterWriter != "db-writer" {
 			t.Fatalf("%s cache = %+v", key.Name, cr.Status.RDS)
 		}
+	}
+}
+
+func TestRDSWorkerCachedPrefilterSkipsUncachedGet(t *testing.T) {
+	refreshed := metav1.NewTime(time.Unix(1752300000, 0))
+	cr := &v1alpha1.PgBouncerAurora{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sample"},
+		Status: v1alpha1.PgBouncerAuroraStatus{RDS: v1alpha1.RDSCacheStatus{
+			RefreshedAt:          &refreshed,
+			BluegreenRefreshedAt: &refreshed,
+		}},
+	}
+	base := fake.NewClientBuilder().WithScheme(schedulerScheme(t)).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(cr).Build()
+	directGets := 0
+	direct := interceptor.NewClient(base, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*v1alpha1.PgBouncerAurora); ok {
+				directGets++
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	observer := &dueBatchRDSObserver{due: false}
+	worker := &RDSWorker{Client: direct, Reader: base, RDS: observer}
+	failed, listed := worker.refreshAll(context.Background(), false, nil)
+	if !listed || len(failed) != 0 {
+		t.Fatalf("refresh result listed=%v failed=%v", listed, failed)
+	}
+	if directGets != 0 {
+		t.Fatalf("fresh cached CR caused %d uncached GETs, want 0", directGets)
+	}
+	if observer.batches != 0 {
+		t.Fatalf("fresh cached CR reached observer %d times, want 0", observer.batches)
+	}
+}
+
+func TestRDSWorkerRefreshBatchReadsSkippedCROnce(t *testing.T) {
+	cr := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sample"}}
+	base := fake.NewClientBuilder().WithScheme(schedulerScheme(t)).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(cr).Build()
+	gets := 0
+	direct := interceptor.NewClient(base, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*v1alpha1.PgBouncerAurora); ok {
+				gets++
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	worker := &RDSWorker{
+		Client: direct,
+		RDS:    &fakeRDSObserver{observation: observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}},
+	}
+	worker.refreshBatch(context.Background(), []types.NamespacedName{{Namespace: "default", Name: "sample"}})
+	if gets != 1 {
+		t.Fatalf("refreshBatch CR GETs = %d, want 1", gets)
+	}
+}
+
+func TestRDSWorkerRetriesFailedStartupObservation(t *testing.T) {
+	refreshed := metav1.NewTime(time.Unix(1752300000, 0))
+	cr := &v1alpha1.PgBouncerAurora{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sample"},
+		Status: v1alpha1.PgBouncerAuroraStatus{RDS: v1alpha1.RDSCacheStatus{
+			RefreshedAt:          &refreshed,
+			BluegreenRefreshedAt: &refreshed,
+		}},
+	}
+	c := fake.NewClientBuilder().WithScheme(schedulerScheme(t)).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(cr).Build()
+	observer := &startupRetryRDSObserver{succeeded: make(chan struct{})}
+	worker := &RDSWorker{Client: c, Reader: c, RDS: observer, Interval: 10 * time.Millisecond}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- worker.Start(ctx) }()
+	select {
+	case <-observer.succeeded:
+		cancel()
+	case <-time.After(time.Second):
+		cancel()
+		t.Fatal("startup observation was not retried")
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("worker exit: %v", err)
+	}
+	if observer.calls != 2 {
+		t.Fatalf("startup calls = %d, want failed attempt plus one retry", observer.calls)
 	}
 }
 

@@ -266,6 +266,31 @@ func (d *RDSDiscovery) ObservePeriodic(ctx context.Context, cr *v1alpha1.PgBounc
 	return d.observe(ctx, cr, floor, includeBG, false, false)
 }
 
+// PeriodicDue is the single public cadence predicate used by the central
+// worker's cached prefilter. ObservePeriodicBatch calls the same calculation
+// again on uncached CRs before spending an API ticket.
+func (d *RDSDiscovery) PeriodicDue(cr *v1alpha1.PgBouncerAurora) bool {
+	coreDue, blueGreenDue := d.periodicDue(cr, d.discoveryNow())
+	return coreDue || blueGreenDue
+}
+
+func (d *RDSDiscovery) periodicDue(cr *v1alpha1.PgBouncerAurora, now time.Time) (bool, bool) {
+	if cr == nil {
+		return false, false
+	}
+	refreshInterval := d.RefreshInterval
+	if refreshInterval <= 0 {
+		refreshInterval = DefaultRDSRefreshInterval
+	}
+	blueGreenInterval := d.BlueGreenInterval
+	if blueGreenInterval <= 0 {
+		blueGreenInterval = DefaultRDSBlueGreenInterval
+	}
+	coreDue := cr.Status.RDS.RefreshedAt == nil || now.Sub(cr.Status.RDS.RefreshedAt.Time) >= refreshInterval
+	blueGreenDue := cr.Status.RDS.BluegreenRefreshedAt == nil || now.Sub(cr.Status.RDS.BluegreenRefreshedAt.Time) >= blueGreenInterval
+	return coreDue, blueGreenDue
+}
+
 // ObservePeriodicBatch performs one central periodic observation for all due
 // CRs in this operator's region. Source cluster and instance facts are
 // collected in bulk; when any CR needs its Blue/Green cadence, one deployment
@@ -278,14 +303,6 @@ func (d *RDSDiscovery) ObservePeriodicBatch(ctx context.Context, crs []v1alpha1.
 		return results
 	}
 	now := d.discoveryNow()
-	refreshInterval := d.RefreshInterval
-	if refreshInterval <= 0 {
-		refreshInterval = DefaultRDSRefreshInterval
-	}
-	blueGreenInterval := d.BlueGreenInterval
-	if blueGreenInterval <= 0 {
-		blueGreenInterval = DefaultRDSBlueGreenInterval
-	}
 	type dueCR struct {
 		cr        *v1alpha1.PgBouncerAurora
 		key       types.NamespacedName
@@ -296,8 +313,7 @@ func (d *RDSDiscovery) ObservePeriodicBatch(ctx context.Context, crs []v1alpha1.
 	for i := range crs {
 		cr := &crs[i]
 		key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
-		coreDue := cr.Status.RDS.RefreshedAt == nil || now.Sub(cr.Status.RDS.RefreshedAt.Time) >= refreshInterval
-		bgDue := cr.Status.RDS.BluegreenRefreshedAt == nil || now.Sub(cr.Status.RDS.BluegreenRefreshedAt.Time) >= blueGreenInterval
+		coreDue, bgDue := d.periodicDue(cr, now)
 		if !coreDue && !bgDue {
 			results[key] = RDSObservation{Outcome: RDSOutcomeSkipped, ObservedAt: now}
 			continue

@@ -54,6 +54,13 @@ type RDSBatchPeriodicObserver interface {
 	ObservePeriodicBatch(ctx context.Context, crs []v1alpha1.PgBouncerAurora) map[types.NamespacedName]RDSObservation
 }
 
+// RDSPeriodicDueChecker lets the central worker cheaply prefilter its cached
+// CR list without duplicating cadence rules outside observe. The observer
+// still rechecks due state after the worker's uncached read before any API call.
+type RDSPeriodicDueChecker interface {
+	PeriodicDue(cr *v1alpha1.PgBouncerAurora) bool
+}
+
 // ReaderAdmissionRDSObserver is an optional urgent-read capability. The window
 // observer remains sufficient for tests and for any future source that cannot
 // make an inline admission read.

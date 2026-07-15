@@ -17,6 +17,8 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
+const rdsStartupMaxAttempts = 3
+
 // RDSWorker serializes normal RDS refreshes for every managed CR. The worker
 // lists the managed set on the manager cache, while the uncached client is
 // reserved for fresh status reads and narrow status patches.
@@ -44,7 +46,26 @@ func (w *RDSWorker) Start(ctx context.Context) error {
 	if interval <= 0 {
 		interval = time.Second
 	}
-	w.refreshAll(ctx, true)
+	var pending map[types.NamespacedName]struct{}
+	for attempt := 0; attempt < rdsStartupMaxAttempts; attempt++ {
+		failed, listed := w.refreshAll(ctx, true, pending)
+		if listed && len(failed) == 0 {
+			break
+		}
+		if listed {
+			pending = failed
+		}
+		if attempt+1 == rdsStartupMaxAttempts {
+			break
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		}
+	}
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -53,18 +74,18 @@ func (w *RDSWorker) Start(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
-			w.refreshAll(ctx, false)
+			w.refreshAll(ctx, false, nil)
 		}
 	}
 }
 
-func (w *RDSWorker) refreshAll(ctx context.Context, forceStartup bool) {
+func (w *RDSWorker) refreshAll(ctx context.Context, forceStartup bool, only map[types.NamespacedName]struct{}) (map[types.NamespacedName]struct{}, bool) {
 	reader := w.Reader
 	if reader == nil {
 		reader = w.Client
 	}
 	if reader == nil || w.RDS == nil {
-		return
+		return nil, true
 	}
 	list := &v1alpha1.PgBouncerAuroraList{}
 	var opts []client.ListOption
@@ -73,14 +94,24 @@ func (w *RDSWorker) refreshAll(ctx context.Context, forceStartup bool) {
 	}
 	if err := reader.List(ctx, list, opts...); err != nil {
 		log.Log.WithName("observe.rds").Error(err, "rds worker: list managed CRs")
-		return
+		return nil, false
 	}
 
 	allowed := allowedNames(w.WatchNames)
+	dueChecker, canPrefilter := w.RDS.(observe.RDSPeriodicDueChecker)
 	crs := make([]v1alpha1.PgBouncerAurora, 0, len(list.Items))
 	for i := range list.Items {
 		cr := list.Items[i]
+		key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
 		if len(allowed) > 0 && !allowed[cr.Name] {
+			continue
+		}
+		if only != nil {
+			if _, ok := only[key]; !ok {
+				continue
+			}
+		}
+		if !forceStartup && canPrefilter && !dueChecker.PeriodicDue(&cr) {
 			continue
 		}
 		crs = append(crs, cr)
@@ -89,9 +120,21 @@ func (w *RDSWorker) refreshAll(ctx context.Context, forceStartup bool) {
 		crs = w.Claims.FilterHeld(ctx, crs, time.Now())
 	}
 	if len(crs) == 0 {
-		return
+		return map[types.NamespacedName]struct{}{}, true
 	}
-	w.refreshLoadedBatch(ctx, crs, forceStartup)
+	observations := w.refreshLoadedBatch(ctx, crs, forceStartup)
+	failed := make(map[types.NamespacedName]struct{})
+	if forceStartup {
+		for i := range crs {
+			cr := &crs[i]
+			key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
+			observation, ok := observations[key]
+			if !ok || observation.Outcome != observe.RDSOutcomeSuccess {
+				failed[key] = struct{}{}
+			}
+		}
+	}
+	return failed, true
 }
 
 // refresh is retained for scenario tests and explicit one-CR helpers. Normal
@@ -104,7 +147,7 @@ func (w *RDSWorker) refreshBatch(ctx context.Context, keys []types.NamespacedNam
 	if w.Client == nil || w.RDS == nil || len(keys) == 0 {
 		return
 	}
-	crs := make([]v1alpha1.PgBouncerAurora, 0, len(keys))
+	current := make([]*v1alpha1.PgBouncerAurora, 0, len(keys))
 	for _, key := range keys {
 		cr := &v1alpha1.PgBouncerAurora{}
 		if err := w.Client.Get(ctx, key, cr); err != nil {
@@ -113,21 +156,23 @@ func (w *RDSWorker) refreshBatch(ctx context.Context, keys []types.NamespacedNam
 			}
 			continue
 		}
-		crs = append(crs, *cr)
+		if !w.claimHeld(key, cr.UID) {
+			continue
+		}
+		current = append(current, cr)
 	}
-	w.refreshLoadedBatch(ctx, crs, false)
+	w.observeAndWriteBatch(ctx, current, false)
 }
 
 // refreshLoadedBatch reloads each CR before writing, but keeps the original
 // CR as the status-write base. Startup forcing only clears timestamps in the
 // observer input copy, so it cannot manufacture a durable refresh timestamp.
-func (w *RDSWorker) refreshLoadedBatch(ctx context.Context, crs []v1alpha1.PgBouncerAurora, forceStartup bool) {
+func (w *RDSWorker) refreshLoadedBatch(ctx context.Context, crs []v1alpha1.PgBouncerAurora, forceStartup bool) map[types.NamespacedName]observe.RDSObservation {
 	if w.Client == nil || w.RDS == nil || len(crs) == 0 {
-		return
+		return nil
 	}
 
-	inputs := make([]v1alpha1.PgBouncerAurora, 0, len(crs))
-	loaded := make(map[types.NamespacedName]*v1alpha1.PgBouncerAurora, len(crs))
+	currentCRs := make([]*v1alpha1.PgBouncerAurora, 0, len(crs))
 	for i := range crs {
 		requested := &crs[i]
 		key := types.NamespacedName{Namespace: requested.Namespace, Name: requested.Name}
@@ -141,16 +186,26 @@ func (w *RDSWorker) refreshLoadedBatch(ctx context.Context, crs []v1alpha1.PgBou
 		if !w.claimHeld(key, current.UID) {
 			continue
 		}
-		input := *current
+		currentCRs = append(currentCRs, current)
+	}
+	return w.observeAndWriteBatch(ctx, currentCRs, forceStartup)
+}
+
+func (w *RDSWorker) observeAndWriteBatch(ctx context.Context, current []*v1alpha1.PgBouncerAurora, forceStartup bool) map[types.NamespacedName]observe.RDSObservation {
+	if len(current) == 0 {
+		return nil
+	}
+	inputs := make([]v1alpha1.PgBouncerAurora, 0, len(current))
+	loaded := make(map[types.NamespacedName]*v1alpha1.PgBouncerAurora, len(current))
+	for _, cr := range current {
+		key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
+		input := *cr
 		if forceStartup {
 			input.Status.RDS.RefreshedAt = nil
 			input.Status.RDS.BluegreenRefreshedAt = nil
 		}
 		inputs = append(inputs, input)
-		loaded[key] = current
-	}
-	if len(inputs) == 0 {
-		return
+		loaded[key] = cr
 	}
 
 	observations := make(map[types.NamespacedName]observe.RDSObservation, len(inputs))
@@ -176,6 +231,7 @@ func (w *RDSWorker) refreshLoadedBatch(ctx context.Context, crs []v1alpha1.PgBou
 		}
 		logging.Emit(logger, observe.RDSCallEvents(cacheWrite.Prior, observation, cacheWrite.Next))
 	}
+	return observations
 }
 
 func (w *RDSWorker) claimHeld(key types.NamespacedName, uid types.UID) bool {
