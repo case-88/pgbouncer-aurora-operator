@@ -37,11 +37,6 @@ type EvidenceVerdict struct {
 	Confidence string
 	Writer     string
 	Readers    []string
-	// CandidateWriter is an auxiliary RDS writer that is not yet safe topology.
-	// Only the failover scenario may use it to request a direct monitor pass;
-	// readers, reports, and routing consume Writer only after SQL discovery or
-	// a same-pass writable monitor check accepted the candidate.
-	CandidateWriter string
 	// Conflicts lists every disagreement found for status and logs. An
 	// auxiliary RDS disagreement can coexist with a proceedable SQL verdict;
 	// a direct-monitor veto sets ConfidenceConflict and blocks mutation.
@@ -86,7 +81,10 @@ func DecideEvidence(s observe.Snapshot) EvidenceVerdict {
 		return "", false
 	}
 
-	if sqlWriter == "" && rdsWriter == "" {
+	// SQL discovery is the topology truth. RDS and monitor can support or veto
+	// a SQL claim, but neither can manufacture writer identity or membership
+	// when the current SQL topology is unavailable.
+	if sqlWriter == "" {
 		return verdict
 	}
 
@@ -96,29 +94,6 @@ func DecideEvidence(s observe.Snapshot) EvidenceVerdict {
 	}
 
 	writer := sqlWriter
-	if writer == "" {
-		// RDS is auxiliary. Keep its writer as a probe candidate until this
-		// exact pass directly confirms the same instance reachable and writable.
-		// Without this split, a monitor-only pass can replace the last SQL truth
-		// with an older-but-Fresh status.rds cache and mutate reader membership.
-		verdict.CandidateWriter = rdsWriter
-		if !s.Monitor.Ran {
-			return verdict
-		}
-		check, ok := s.Monitor.Hosts[rdsWriter]
-		if !ok || !check.Reachable {
-			return verdict
-		}
-		if check.ReadOnly || check.InRecovery {
-			// The direct check rejected an auxiliary candidate; it did not
-			// contradict a primary SQL topology claim. Abstain without turning
-			// the rejected cache entry into durable topology conflict noise.
-			verdict.CandidateWriter = ""
-			return verdict
-		}
-		writer = rdsWriter
-		verdict.CandidateWriter = ""
-	}
 	if reason, vetoed := writerVeto(writer); vetoed {
 		verdict.Confidence = ConfidenceConflict
 		verdict.Conflicts = append(verdict.Conflicts, reason)

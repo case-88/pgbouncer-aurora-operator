@@ -76,10 +76,22 @@ func TestDecideEvidence(t *testing.T) {
 			wantWriter:     "db-1",
 		},
 		{
-			name: "rds remains a candidate when sql failed without direct proof",
+			name: "rds abstains when sql failed without direct proof",
 			mutate: func(s *observe.Snapshot) {
 				s.Discovery = observe.DiscoveryObservation{Ran: true, Err: "connect timeout"}
 				s.Monitor = observe.MonitorObservation{}
+			},
+			wantConfidence: ConfidenceUnknown,
+			wantWriter:     "",
+		},
+		{
+			name: "rds and writable monitor cannot replace missing sql truth",
+			mutate: func(s *observe.Snapshot) {
+				s.Discovery = observe.DiscoveryObservation{Ran: true, Err: "connect timeout"}
+				s.RDS.Writer = "db-2"
+				s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
+					"db-2": {Reachable: true},
+				}}
 			},
 			wantConfidence: ConfidenceUnknown,
 			wantWriter:     "",
@@ -1198,7 +1210,7 @@ func TestOpenTransitionRequestsGenericFastMonitor(t *testing.T) {
 	}
 }
 
-func TestRDSWriterCandidateRequestsFastDirectMonitor(t *testing.T) {
+func TestRDSWriterWithoutSQLDoesNotRequestFastDirectMonitor(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.Discovery = observe.DiscoveryObservation{
 			Ran:       true,
@@ -1217,11 +1229,11 @@ func TestRDSWriterCandidateRequestsFastDirectMonitor(t *testing.T) {
 	})
 
 	decision := Decide(s)
-	if decision.Report.Failover.Phase != v1alpha1.FailoverDetected || !decision.Observation.MonitorNext || decision.Observation.DiscoveryNext {
-		t.Fatalf("uncorroborated RDS writer must hold and request a fast monitor: %+v", decision)
+	if decision.Report.Failover.Phase != v1alpha1.FailoverStable || decision.Observation.MonitorNext || decision.Observation.DiscoveryNext || decision.Writer.Publish {
+		t.Fatalf("RDS-only writer must not open failover or request a fast monitor: %+v", decision)
 	}
-	if got := decision.Observation.MonitorTargets["db-2"]; got != "db-2.abc.example" {
-		t.Fatalf("fast monitor target = %q, want observed candidate endpoint", got)
+	if len(decision.Observation.MonitorTargets) != 0 {
+		t.Fatalf("RDS-only writer leaked a monitor target: %v", decision.Observation.MonitorTargets)
 	}
 }
 
@@ -3670,10 +3682,9 @@ func TestBlueGreenOwnershipFreezesOrdinaryReaderState(t *testing.T) {
 	}
 }
 
-// SQL discovery can fail while RDS alone reports a new writer. Without
-// a direct monitor confirmation of that writer, the switch must NOT fire —
-// the last-known-good writer stays on the wire (RDS is auxiliary).
-func TestWriterRDSAloneDoesNotSwitchWithoutMonitor(t *testing.T) {
+// SQL discovery can fail while RDS and monitor report a new writable writer.
+// Neither auxiliary source may replace the missing SQL topology truth.
+func TestWriterRDSAndMonitorNeverSwitchWithoutSQL(t *testing.T) {
 	build := func(monitorConfirms bool) observe.Snapshot {
 		return writerSnapshot(func(s *observe.Snapshot) {
 			// SQL discovery failed; RDS stands in with a new writer db-2.
@@ -3688,23 +3699,15 @@ func TestWriterRDSAloneDoesNotSwitchWithoutMonitor(t *testing.T) {
 			}
 		})
 	}
-	held := DecideWriter(build(false), DecideEvidence(build(false)), BlueGreenVerdict{})
-	if held.Target.Publish {
-		t.Fatalf("an unconfirmed RDS-only writer must not switch: %+v", held)
-	}
-	// The held signal is still VISIBLE: the change was seen, the
-	// corroboration gate is what holds it — the display says Detected,
-	// never a misleading Stable.
-	if held.Phase != "Detected" {
-		t.Fatalf("an uncorroborated writer change must display Detected: %+v", held.Phase)
-	}
-	confirmed := DecideWriter(build(true), DecideEvidence(build(true)), BlueGreenVerdict{})
-	if confirmed.Phase != "Switching" || confirmed.Target.Desired.BackendHosts[0] != "db-2.abc.example" {
-		t.Fatalf("a monitor-confirmed writer switches: %+v", confirmed)
+	for _, snapshot := range []observe.Snapshot{build(false), build(true)} {
+		verdict := DecideWriter(snapshot, DecideEvidence(snapshot), BlueGreenVerdict{})
+		if verdict.Target.Publish || verdict.Phase != v1alpha1.FailoverStable || verdict.Tick != 0 {
+			t.Fatalf("RDS-only writer must remain invisible to failover: %+v", verdict)
+		}
 	}
 }
 
-func TestEvidenceRDSOnlyRequiresCurrentWritableMonitor(t *testing.T) {
+func TestEvidenceRDSOnlyAlwaysAbstains(t *testing.T) {
 	build := func(check *observe.HostCheck) observe.Snapshot {
 		return writerSnapshot(func(s *observe.Snapshot) {
 			s.Discovery = observe.DiscoveryObservation{}
@@ -3727,19 +3730,15 @@ func TestEvidenceRDSOnlyRequiresCurrentWritableMonitor(t *testing.T) {
 		build(nil),
 		build(&observe.HostCheck{Reachable: false, Err: "timeout"}),
 		build(&observe.HostCheck{Reachable: true, ReadOnly: true}),
+		build(&observe.HostCheck{Reachable: true}),
 	} {
 		verdict := DecideEvidence(snapshot)
 		if proceedable(verdict) {
 			t.Fatalf("an unconfirmed RDS-only writer must not become actionable topology: %+v", verdict)
 		}
 		if len(verdict.Readers) != 0 {
-			t.Fatalf("an unconfirmed RDS-only writer must not contribute reader membership: %+v", verdict)
+			t.Fatalf("an RDS-only writer must not contribute reader membership: %+v", verdict)
 		}
-	}
-
-	confirmed := DecideEvidence(build(&observe.HostCheck{Reachable: true}))
-	if !proceedable(confirmed) || confirmed.Writer != "db-2" {
-		t.Fatalf("a directly writable RDS candidate must become actionable: %+v", confirmed)
 	}
 }
 

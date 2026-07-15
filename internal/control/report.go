@@ -855,7 +855,6 @@ func reportDebugEvents(s observe.Snapshot, d Decision) []logging.Event {
 	attrs := []any{
 		"confidence", d.Evidence.Confidence,
 		"writer", d.Evidence.Writer,
-		"candidateWriter", d.Evidence.CandidateWriter,
 		"readers", strings.Join(d.Evidence.Readers, ","),
 		"discoveryRan", s.Discovery.Ran,
 		"discoverySource", s.Discovery.Source,

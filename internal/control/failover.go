@@ -1,9 +1,9 @@
 // The failover scenario, readable top to bottom: writer-change signal,
 // the corroboration gate, the switch, and the window that owns the
-// aftermath — Stable -> (Detected while uncorroborated) -> Switching ->
-// Waiting -> Settling -> Settled -> Stable. A corroborated
+// aftermath — Stable -> Switching -> Waiting -> Settling -> Settled ->
+// Stable. A corroborated
 // change switches on its first pass (threshold constant 1.2) —
-// there is no counting stage; Detected is the visible-but-held display.
+// there is no counting stage.
 //
 // The window (fixed 30 seconds, expires naturally) commands the reader
 // list for its two members: the promoted new writer STAYS in the reader
@@ -29,7 +29,7 @@ import (
 // The writer-change threshold is the constant 1 — one
 // corroborated pass moves the writer, so there is no counting stage and
 // no persisted change streak. The debounce lives in the evidence
-// machine's corroboration gate (writerCorroborated): a real failover
+// machine's direct-monitor veto: a real failover
 // must not wait an extra discovery interval.
 
 // failoverWindow is fixed and never extended: the old writer returns
@@ -66,11 +66,6 @@ type WriterVerdict struct {
 	Suppressed bool
 	// Tick is the pace this scenario asks for (zero = no opinion).
 	Tick time.Duration
-	// MonitorTargets are transient direct-probe coordinates for an
-	// uncorroborated writer candidate. They are not a topology cache and do
-	// not survive restart; the next steady discovery/RDS pass remains the
-	// correctness path if the fast observation is missed.
-	MonitorTargets map[string]string
 }
 
 // DecideWriter evaluates the writer scenario for one pass.
@@ -79,8 +74,8 @@ type WriterVerdict struct {
 // Against it:
 //   - same writer: plain reload payload (settings drift republishes via
 //     apply's own dedup; an identical payload never republishes);
-//   - different writer: a corroborated change (SQL or a direct writable
-//     check — RDS alone never suffices) switches THIS pass, publishing
+//   - different writer: a SQL-discovered change that direct monitor does not
+//     veto switches THIS pass, publishing
 //     ONE pause-kill-reload-resume payload — the writer must never keep
 //     working against the old backend, so remaining work is killed
 //     unconditionally after the drain;
@@ -122,8 +117,7 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	// published writer still matches the durable window's promoted writer,
 	// continue that already-committed transition from direct health facts
 	// instead of letting an older status.rds cache re-arbitrate the writer.
-	// A current successful SQL pass, or an actionable RDS+direct-monitor
-	// verdict for another writer, still follows the normal path below.
+	// A current successful SQL pass still follows the normal path below.
 	discoveryCurrent := s.Discovery.DiscoveryAvailable()
 	if verdict.WindowOpen && !discoveryCurrent && !proceedable(evidence) {
 		switch currentName {
@@ -150,22 +144,6 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	}
 
 	if !proceedable(evidence) {
-		// An uncorroborated RDS writer is only a direct-probe request. It must
-		// never enter the normal topology/readers path until that probe reports
-		// writable (or SQL discovery names it).
-		candidate := evidence.CandidateWriter
-		if candidate != "" && candidate != currentName {
-			if candidateHost, ok := endpointOf(s, candidate); ok {
-				verdict.Tick = tickWindow
-				verdict.MonitorTargets = map[string]string{candidate: candidateHost}
-				if verdict.WindowOpen {
-					verdict.Phase = v1alpha1.FailoverHeld
-				} else {
-					verdict.Phase = v1alpha1.FailoverDetected
-				}
-				return verdict
-			}
-		}
 		if verdict.WindowOpen {
 			// Mid-window and suddenly unreadable: hold everything as-is.
 			verdict.Phase = v1alpha1.FailoverHeld
@@ -225,30 +203,6 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	if oneShotPending(s.Published.Writer, s.Workloads.Writer) {
 		verdict.Target = keepPublished(s.Published.Writer)
 		verdict.Phase = v1alpha1.FailoverSwitching
-		return verdict
-	}
-
-	// A physical writer SWITCH is disruptive, so the new writer must be
-	// corroborated by a primary source: SQL discovery reporting it, or the
-	// monitor confirming it reachable and WRITABLE. RDS alone is auxiliary
-	// — an RDS-only writer with no direct
-	// confirmation (e.g. SQL discovery failed) holds the last-known-good
-	// rather than switching the backend to an unverified host.
-	if !writerCorroborated(s, newName) {
-		// RDS may name the new writer before SQL discovery can connect through
-		// the changing cluster endpoint. Ask the next fast monitor pass to
-		// probe that exact observed coordinate; only a writable result or a
-		// later SQL result can corroborate the switch.
-		verdict.Tick = tickWindow
-		verdict.MonitorTargets = map[string]string{newName: newHost}
-		if verdict.WindowOpen {
-			verdict.Phase = v1alpha1.FailoverHeld
-		} else {
-			// Seen but not acted on: the change signal is visible while the
-			// corroboration gate holds the switch — display it honestly
-			// instead of pretending the topology is Stable.
-			verdict.Phase = v1alpha1.FailoverDetected
-		}
 		return verdict
 	}
 
@@ -403,21 +357,6 @@ func drainMillis(s observe.Snapshot) int {
 		drain = 1500 * time.Millisecond
 	}
 	return int(drain.Milliseconds())
-}
-
-// writerCorroborated reports the proposed new writer is backed by a primary
-// source: SQL discovery named it, or the monitor confirmed it reachable and
-// writable. RDS is auxiliary and cannot drive a switch alone.
-func writerCorroborated(s observe.Snapshot, name string) bool {
-	if s.Discovery.DiscoveryAvailable() && s.Discovery.Writer == name {
-		return true
-	}
-	if s.Monitor.Ran {
-		if check, ok := s.Monitor.Hosts[name]; ok && check.Reachable && !check.ReadOnly && !check.InRecovery {
-			return true
-		}
-	}
-	return false
 }
 
 // isOneShot reports the pause-phase apply modes that must not be skipped

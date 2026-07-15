@@ -734,9 +734,9 @@ func TestAcceptanceFailoverMonitorOnlyPassesDoNotRearbitrateStaleRDS(t *testing.
 	}
 	h.setWriterPodAck(writer.DesiredGeneration)
 
-	// Fast passes run only the monitor lane. The stale RDS writer is a probe
-	// candidate, not a replacement topology; the durable failover window owns
-	// continuation and normalizes the writer exactly once.
+	// Fast passes run only the monitor lane. The stale RDS writer cannot replace
+	// SQL topology; the durable failover window owns continuation and normalizes
+	// the writer exactly once.
 	world.discovery = observe.DiscoveryObservation{}
 	h.reconcile("monitor-only-normalize")
 	writer, _ = h.publishedDesired("writer")

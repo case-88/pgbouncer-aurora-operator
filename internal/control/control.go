@@ -198,27 +198,15 @@ func selectTopologyTransition(writer WriterVerdict, readers ReaderVerdict, reade
 	return transition
 }
 
-func copyMonitorTargets(in map[string]string) map[string]string {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(in))
-	for name, endpoint := range in {
-		out[name] = endpoint
-	}
-	return out
-}
-
 // writerObservationRequest converts an active failover tick into a full
-// monitor request while preserving any transient candidate coordinates.
+// monitor request.
 func writerObservationRequest(writer WriterVerdict) ObservationRequest {
 	if writer.Tick <= 0 {
 		return ObservationRequest{}
 	}
 	return ObservationRequest{
-		MonitorNext:    true,
-		MonitorScope:   observe.MonitorScopeFull,
-		MonitorTargets: copyMonitorTargets(writer.MonitorTargets),
+		MonitorNext:  true,
+		MonitorScope: observe.MonitorScopeFull,
 	}
 }
 
