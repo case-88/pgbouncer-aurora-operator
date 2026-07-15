@@ -17,10 +17,12 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 )
 
 const deploymentRevisionAnnotation = "deployment.kubernetes.io/revision"
@@ -125,7 +127,13 @@ func ensureDeployment(ctx context.Context, c client.Client, cr *v1alpha1.PgBounc
 	if err != nil {
 		return fmt.Errorf("own deployment %s: %w", desired.Name, err)
 	}
-	if equality.Semantic.DeepDerivative(desired.Spec, current.Spec) && deploymentMetadataEqual(current.ObjectMeta, desired.ObjectMeta) && !ownerChanged {
+	renderChanged := !equality.Semantic.DeepDerivative(desired.Spec, current.Spec) ||
+		!deploymentRenderedMetadataEqual(current.ObjectMeta, desired.ObjectMeta)
+	agentImageOnly := renderChanged && deploymentChangeIsAgentImageOnly(current, desired)
+	previousReplicas := deploymentReplicas(current.Spec.Replicas)
+	nextReplicas := deploymentReplicas(desired.Spec.Replicas)
+	podTemplateChanged := !equality.Semantic.DeepDerivative(desired.Spec.Template, current.Spec.Template)
+	if !renderChanged && deploymentMetadataEqual(current.ObjectMeta, desired.ObjectMeta) && !ownerChanged {
 		return nil
 	}
 	current.Spec = desired.Spec
@@ -135,7 +143,53 @@ func ensureDeployment(ctx context.Context, c client.Client, cr *v1alpha1.PgBounc
 	if err := c.Patch(ctx, current, client.MergeFrom(base)); err != nil {
 		return fmt.Errorf("update deployment %s: %w", desired.Name, err)
 	}
+	if renderChanged && !agentImageOnly {
+		logging.Emit(log.FromContext(ctx).WithValues("cr", cr.Name), []logging.Event{{
+			Source:  logging.SourceApplyWorkload,
+			Summary: "deployment render applied",
+			Detail:  "The current CR render changed this fixed PgBouncer Deployment; this is normal workload reconciliation, not an agent upgrade campaign.",
+			Attrs: []any{
+				"deployment", desired.Name,
+				"role", desired.Labels[LabelRole],
+				"replicas", fmt.Sprintf("%d->%d", previousReplicas, nextReplicas),
+				"podTemplateChanged", podTemplateChanged,
+				"rolloutExpected", podTemplateChanged,
+				"specGeneration", cr.Generation,
+			},
+		}})
+	}
 	return nil
+}
+
+// deploymentChangeIsAgentImageOnly recognizes the image fields owned by the
+// authorized upgrade machine. Those patches already have upgrade phase logs;
+// ordinary CR-render logs must not duplicate them.
+func deploymentChangeIsAgentImageOnly(current, desired *appsv1.Deployment) bool {
+	if !deploymentRenderedMetadataEqual(current.ObjectMeta, desired.ObjectMeta) {
+		return false
+	}
+	normalized := current.Spec.DeepCopy()
+	changed := setContainerImage(normalized.Template.Spec.InitContainers, "agent-init", containerImage(desired.Spec.Template.Spec.InitContainers, "agent-init"))
+	changed = setContainerImage(normalized.Template.Spec.Containers, "agent", containerImage(desired.Spec.Template.Spec.Containers, "agent")) || changed
+	return changed && equality.Semantic.DeepDerivative(desired.Spec, *normalized)
+}
+
+// containerImage returns one named container's rendered image.
+func containerImage(containers []corev1.Container, name string) string {
+	for i := range containers {
+		if containers[i].Name == name {
+			return containers[i].Image
+		}
+	}
+	return ""
+}
+
+// deploymentReplicas resolves Kubernetes' nil default to one for log output.
+func deploymentReplicas(replicas *int32) int32 {
+	if replicas == nil {
+		return 1
+	}
+	return *replicas
 }
 
 func ensureService(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, desired *corev1.Service) error {
@@ -222,6 +276,15 @@ func deploymentMetadataEqual(current, desired metav1.ObjectMeta) bool {
 	current.Annotations = copyStringMap(current.Annotations)
 	delete(current.Annotations, deploymentRevisionAnnotation)
 	return metadataEqual(current, desired)
+}
+
+// deploymentRenderedMetadataEqual compares only operator-rendered metadata;
+// the controller owner is repaired separately and must not produce this log.
+func deploymentRenderedMetadataEqual(current, desired metav1.ObjectMeta) bool {
+	current.Annotations = copyStringMap(current.Annotations)
+	delete(current.Annotations, deploymentRevisionAnnotation)
+	return equality.Semantic.DeepEqual(current.Labels, desired.Labels) &&
+		equality.Semantic.DeepEqual(current.Annotations, desired.Annotations)
 }
 
 func deploymentAnnotations(desired, current map[string]string) map[string]string {

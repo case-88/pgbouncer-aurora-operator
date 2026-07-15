@@ -5,6 +5,8 @@ package apply
 import (
 	"context"
 	"errors"
+	"io"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -23,10 +25,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
@@ -591,6 +595,82 @@ func TestEnsureWorkloadsPatchesDeploymentSpec(t *testing.T) {
 			t.Fatalf("%s agent image = %q, want agent:next", name, got)
 		}
 	}
+}
+
+func TestEnsureWorkloadsLogsCRRenderedDeploymentChangeOnly(t *testing.T) {
+	cr := sampleCR()
+	cr.Generation = 7
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+	if err := EnsureWorkloads(context.Background(), c, cr, targetWorkloadPlan(cr)); err != nil {
+		t.Fatalf("first ensure: %v", err)
+	}
+
+	readerReplicas := int32(4)
+	cr.Spec.PgBouncer.Reader.Replicas = &readerReplicas
+	output := captureApplyLogs(t, func(ctx context.Context) error {
+		return EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr))
+	})
+	for _, want := range []string{
+		"apply.workload",
+		"[sample]",
+		"deployment render applied",
+		"deployment=sample-reader",
+		"role=reader",
+		"replicas=3->4",
+		"podTemplateChanged=false",
+		"rolloutExpected=false",
+		"specGeneration=7",
+	} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("workload log missing %q: %s", want, output)
+		}
+	}
+	if strings.Contains(output, "deployment=sample-writer") {
+		t.Fatalf("reader scale log must not report an unchanged writer: %s", output)
+	}
+
+	output = captureApplyLogs(t, func(ctx context.Context) error {
+		return EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr))
+	})
+	if output != "" {
+		t.Fatalf("unchanged render must stay silent: %s", output)
+	}
+
+	cr.Spec.Agent.Image = "agent:next"
+	output = captureApplyLogs(t, func(ctx context.Context) error {
+		return EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr))
+	})
+	if strings.Contains(output, "deployment render applied") {
+		t.Fatalf("agent image-only patches already belong to upgrade logs: %s", output)
+	}
+}
+
+func captureApplyLogs(t *testing.T, run func(context.Context) error) string {
+	t.Helper()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("create log pipe: %v", err)
+	}
+	previous := os.Stderr
+	os.Stderr = writer
+	logger := logging.New(logging.FormatPlain, false).WithName("runtime.reconcile").WithValues("cr", "sample")
+	os.Stderr = previous
+
+	runErr := run(log.IntoContext(context.Background(), logger))
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close log writer: %v", err)
+	}
+	raw, readErr := io.ReadAll(reader)
+	if err := reader.Close(); err != nil {
+		t.Fatalf("close log reader: %v", err)
+	}
+	if runErr != nil {
+		t.Fatalf("run with captured logs: %v", runErr)
+	}
+	if readErr != nil {
+		t.Fatalf("read captured logs: %v", readErr)
+	}
+	return string(raw)
 }
 
 func TestEnsureWorkloadsIgnoresDeploymentRevisionAnnotation(t *testing.T) {

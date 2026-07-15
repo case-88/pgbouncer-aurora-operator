@@ -30,22 +30,23 @@ const (
 // prints the source as a fixed-width column; JSON carries it as "source".
 // Every name must fit SourceColumnWidth — the runtime test locks the list.
 const (
-	SourceFailover     = "failover"
-	SourceBlueGreen    = "bluegreen"
-	SourceReaders      = "readers"
-	SourceFallback     = "fallback"
-	SourceHealth       = "health"
-	SourceTopology     = "topology"
-	SourceUpgrade      = "upgrade"
-	SourceContract     = "contract"
-	SourceRDSPeriodic  = "rds.periodic"
-	SourceRDSImmediate = "rds.immediate"
-	SourceReconcile    = "runtime.reconcile"
-	SourceSchedule     = "runtime.schedule"
-	SourceOwnership    = "runtime.ownership"
-	SourceAgentInit    = "agent.init"
-	SourceAgentApply   = "agent.apply"
-	SourceAgentAdmin   = "agent.admin"
+	SourceFailover      = "failover"
+	SourceBlueGreen     = "bluegreen"
+	SourceReaders       = "readers"
+	SourceFallback      = "fallback"
+	SourceHealth        = "health"
+	SourceTopology      = "topology"
+	SourceUpgrade       = "upgrade"
+	SourceContract      = "contract"
+	SourceRDSPeriodic   = "rds.periodic"
+	SourceRDSImmediate  = "rds.immediate"
+	SourceApplyWorkload = "apply.workload"
+	SourceReconcile     = "runtime.reconcile"
+	SourceSchedule      = "runtime.schedule"
+	SourceOwnership     = "runtime.ownership"
+	SourceAgentInit     = "agent.init"
+	SourceAgentApply    = "agent.apply"
+	SourceAgentAdmin    = "agent.admin"
 
 	// SourceColumnWidth is the plain encoder's fixed source column width.
 	SourceColumnWidth = 19
@@ -61,6 +62,7 @@ var Sources = []string{
 	SourceFailover, SourceBlueGreen, SourceReaders, SourceFallback,
 	SourceHealth, SourceTopology, SourceUpgrade, SourceContract,
 	SourceRDSPeriodic, SourceRDSImmediate,
+	SourceApplyWorkload,
 	SourceReconcile, SourceSchedule, SourceOwnership,
 	SourceAgentInit, SourceAgentApply, SourceAgentAdmin,
 }
