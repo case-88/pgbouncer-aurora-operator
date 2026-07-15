@@ -54,7 +54,7 @@ func TestReconcileControllerOptionsExposeSourceAndCR(t *testing.T) {
 	for _, format := range []logging.Format{logging.FormatPlain, logging.FormatJSON} {
 		output := encodeReconcileLogEntry(t, format, "pg-poc")
 		if format == logging.FormatPlain {
-			if !strings.Contains(output, "  INFO   runtime.reconcile  [pg-poc]  test event") {
+			if !strings.Contains(output, "  INFO   runtime.reconcile    [pg-poc]  test event") {
 				t.Fatalf("plain output = %q", output)
 			}
 			continue
@@ -64,6 +64,57 @@ func TestReconcileControllerOptionsExposeSourceAndCR(t *testing.T) {
 			t.Fatalf("json output = %q", output)
 		}
 	}
+}
+
+func TestLogEventSourceVocabularyAndOverride(t *testing.T) {
+	for _, source := range logging.Sources {
+		if len(source) > logging.SourceColumnWidth {
+			t.Fatalf("source %q exceeds the plain column width %d", source, logging.SourceColumnWidth)
+		}
+	}
+	paddedFailover := logging.SourceFailover + strings.Repeat(" ", logging.SourceColumnWidth-len(logging.SourceFailover))
+	for _, format := range []logging.Format{logging.FormatPlain, logging.FormatJSON} {
+		output := emitSourcedLogEvent(t, format)
+		if strings.Contains(output, "logging.source") {
+			t.Fatalf("reserved source key leaked into %s output: %q", format, output)
+		}
+		if format == logging.FormatPlain {
+			if !strings.Contains(output, "  INFO   "+paddedFailover+"  [pg-poc]  test event") {
+				t.Fatalf("plain output = %q", output)
+			}
+			continue
+		}
+		if !strings.Contains(output, `"source":"failover"`) || !strings.Contains(output, `"cr":"pg-poc"`) {
+			t.Fatalf("json output = %q", output)
+		}
+	}
+}
+
+// emitSourcedLogEvent runs the real Emit path: the pump logger carries its own
+// name, and the event's Source must replace it in the rendered line.
+func emitSourcedLogEvent(t *testing.T, format logging.Format) string {
+	t.Helper()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("create log pipe: %v", err)
+	}
+	previous := os.Stderr
+	os.Stderr = writer
+	logger := logging.New(format, false).WithName("runtime.reconcile").WithValues("cr", "pg-poc")
+	os.Stderr = previous
+
+	logging.Emit(logger, []logging.Event{{Source: logging.SourceFailover, Summary: "test event"}})
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close log writer: %v", err)
+	}
+	raw, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatalf("read log output: %v", err)
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatalf("close log reader: %v", err)
+	}
+	return string(raw)
 }
 
 func TestReconcileLoadsCRFromDirectClient(t *testing.T) {

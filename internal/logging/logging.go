@@ -25,6 +25,46 @@ const (
 	FormatJSON Format = "json"
 )
 
+// Event sources are the meaning-level origin vocabulary: the scenario or
+// subsystem that produced an event, not the pump that emitted it. Plain output
+// prints the source as a fixed-width column; JSON carries it as "source".
+// Every name must fit SourceColumnWidth — the runtime test locks the list.
+const (
+	SourceFailover     = "failover"
+	SourceBlueGreen    = "bluegreen"
+	SourceReaders      = "readers"
+	SourceFallback     = "fallback"
+	SourceHealth       = "health"
+	SourceTopology     = "topology"
+	SourceUpgrade      = "upgrade"
+	SourceContract     = "contract"
+	SourceRDSPeriodic  = "rds.periodic"
+	SourceRDSImmediate = "rds.immediate"
+	SourceReconcile    = "runtime.reconcile"
+	SourceSchedule     = "runtime.schedule"
+	SourceOwnership    = "runtime.ownership"
+	SourceAgentInit    = "agent.init"
+	SourceAgentApply   = "agent.apply"
+	SourceAgentAdmin   = "agent.admin"
+
+	// SourceColumnWidth is the plain encoder's fixed source column width.
+	SourceColumnWidth = 19
+
+	// sourceFieldKey carries Event.Source to the core. It is deliberately not
+	// "source": events legitimately use that key as a data attribute (e.g. the
+	// blue/green source cluster), and the reserved dotted key cannot collide.
+	sourceFieldKey = "logging.source"
+)
+
+// Sources lists the canonical vocabulary for the width lock test.
+var Sources = []string{
+	SourceFailover, SourceBlueGreen, SourceReaders, SourceFallback,
+	SourceHealth, SourceTopology, SourceUpgrade, SourceContract,
+	SourceRDSPeriodic, SourceRDSImmediate,
+	SourceReconcile, SourceSchedule, SourceOwnership,
+	SourceAgentInit, SourceAgentApply, SourceAgentAdmin,
+}
+
 // ParseFormat accepts only the public log formats. Zap's hybrid console
 // encoder is deliberately not exposed: plain is for people, JSON is for log
 // pipelines, and a third in-between representation has no stable use here.
@@ -56,7 +96,7 @@ func New(format Format, development bool) logr.Logger {
 	}
 
 	sink := zapcore.Lock(zapcore.AddSync(os.Stderr))
-	core := zapcore.NewCore(encoder, sink, level)
+	var core zapcore.Core = sourceCore{zapcore.NewCore(encoder, sink, level)}
 	options := []zap.Option{zap.ErrorOutput(sink)}
 	if development {
 		options = append(options, zap.Development())
@@ -87,6 +127,37 @@ func cappedLevel(level zapcore.Level) zapcore.Level {
 	return level
 }
 
+// sourceCore promotes an event's reserved source field into the entry's
+// logger name, so both encoders render the meaning-level source through the
+// one name channel (plain's fixed column, JSON's "source") and the reserved
+// field never leaks as a data attribute.
+type sourceCore struct{ zapcore.Core }
+
+func (c sourceCore) With(fields []zapcore.Field) zapcore.Core {
+	return sourceCore{c.Core.With(fields)}
+}
+
+func (c sourceCore) Check(entry zapcore.Entry, checked *zapcore.CheckedEntry) *zapcore.CheckedEntry {
+	if c.Enabled(entry.Level) {
+		return checked.AddCore(entry, c)
+	}
+	return checked
+}
+
+func (c sourceCore) Write(entry zapcore.Entry, fields []zapcore.Field) error {
+	kept := fields
+	for i := range fields {
+		if fields[i].Key == sourceFieldKey {
+			if fields[i].Type == zapcore.StringType && fields[i].String != "" {
+				entry.LoggerName = fields[i].String
+			}
+			kept = append(append([]zapcore.Field(nil), fields[:i]...), fields[i+1:]...)
+			break
+		}
+	}
+	return c.Core.Write(entry, kept)
+}
+
 var bufferPool = buffer.NewPool()
 
 // plainEncoder renders an event-centric single line:
@@ -114,10 +185,10 @@ func (e *plainEncoder) EncodeEntry(entry zapcore.Entry, fields []zapcore.Field) 
 	line.AppendString("  ")
 	line.AppendString(padRight(levelLabel(entry.Level), 5))
 	line.AppendString("  ")
-	if entry.LoggerName != "" {
-		line.AppendString(entry.LoggerName)
-		line.AppendString("  ")
-	}
+	// The source column is fixed-width so scanning many lines stays columnar;
+	// an overlong name shifts only its own line rather than being truncated.
+	line.AppendString(padRight(entry.LoggerName, SourceColumnWidth))
+	line.AppendString("  ")
 
 	merged := make(map[string]any, len(e.Fields)+len(fields))
 	for key, value := range e.Fields {
@@ -260,8 +331,12 @@ func emptyValue(value any) bool {
 
 // Event is a log-on-change record. Summary is a stable short action, Detail
 // explains the observed fact, Attrs carries structured values, and Err marks
-// an error-level event. Debug routes the event to verbosity 1.
+// an error-level event. Debug routes the event to verbosity 1. Source names
+// the meaning-level origin (a Source* constant); when set it replaces the
+// emitting pump's logger name in the output, so the line says which scenario
+// or subsystem the fact belongs to. Empty keeps the emitter's name.
 type Event struct {
+	Source  string
 	Summary string
 	Detail  string
 	Attrs   []any
@@ -272,7 +347,10 @@ type Event struct {
 // Emit writes events through the caller's configured logger.
 func Emit(logger logr.Logger, events []Event) {
 	for _, event := range events {
-		attrs := make([]any, 0, len(event.Attrs)+2)
+		attrs := make([]any, 0, len(event.Attrs)+4)
+		if event.Source != "" {
+			attrs = append(attrs, sourceFieldKey, event.Source)
+		}
 		if event.Detail != "" {
 			attrs = append(attrs, "detail", event.Detail)
 		}
