@@ -347,6 +347,7 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 	*out = *in
 	out.Topology.Readers = copyStringSlice(in.Topology.Readers)
 	out.Topology.Conflicts = copyStringSlice(in.Topology.Conflicts)
+	out.Topology.PendingReaders = copyTimeMap(in.Topology.PendingReaders)
 	out.Topology.LastDiscovery.Readers = copyStringSlice(in.Topology.LastDiscovery.Readers)
 	out.Topology.LastDiscovery.Endpoints = copyStringMap(in.Topology.LastDiscovery.Endpoints)
 	if in.Topology.LastDiscovery.ObservedAt != nil {

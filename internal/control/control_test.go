@@ -1034,6 +1034,9 @@ func TestReaderDurableCacheRetainsDiscoveredCandidateUntilHealthAdmission(t *tes
 	// db-3 is the NEW candidate whose promotion gates this test verifies.
 	delete(s.Resource.Status.Topology.Health, "db-3")
 	first := Decide(s)
+	if _, ok := first.Report.Topology.PendingReaders["db-3"]; !ok {
+		t.Fatalf("new reader must remain pending until health admission: %+v", first.Report.Topology.PendingReaders)
+	}
 	if got, want := first.Report.Topology.Readers, []string{"db-0", "db-2", "db-3"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("first discovery must retain the new monitor member: got %v, want %v", got, want)
 	}
@@ -1048,6 +1051,9 @@ func TestReaderDurableCacheRetainsDiscoveredCandidateUntilHealthAdmission(t *tes
 	// Past the count AND the recovery time floor together.
 	s.Now = s.Now.Add(6 * time.Second)
 	second := Decide(s)
+	if _, ok := second.Report.Topology.PendingReaders["db-3"]; ok {
+		t.Fatalf("healthy reader must leave pending state: %+v", second.Report.Topology.PendingReaders)
+	}
 	if got, want := second.Reader.Desired.BackendHosts, []string{"db-0.abc.example", "db-2.abc.example", "db-3.abc.example"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("second direct monitor fact must admit db-3: got %v, want %v", got, want)
 	}

@@ -317,7 +317,7 @@ func (d *RDSDiscovery) findBlueGreen(ctx context.Context, api RDSAPI, clusterARN
 	}
 	for _, side := range []string{"source", "target"} {
 		out, err := api.DescribeBlueGreenDeployments(ctx, &rds.DescribeBlueGreenDeploymentsInput{
-			Filters: []rdstypes.Filter{{Name: aws.String("blue-green-deployment-" + side), Values: []string{clusterARN}}},
+			Filters: []rdstypes.Filter{{Name: aws.String(side), Values: []string{clusterARN}}},
 		})
 		if err != nil {
 			return rdstypes.BlueGreenDeployment{}, false, err

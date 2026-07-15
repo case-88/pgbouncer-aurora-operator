@@ -655,6 +655,9 @@ func monitorEndpointsWithTargets(cr *v1alpha1.PgBouncerAurora, targets map[strin
 	for _, name := range cr.Status.Topology.Readers {
 		addComposed(name)
 	}
+	for name := range cr.Status.Topology.PendingReaders {
+		addComposed(name)
+	}
 	// A failover window retains its former writer as an explicit monitor
 	// target until the window settles. It was a discovered member before the
 	// role change, even if the current SQL result no longer lists it.

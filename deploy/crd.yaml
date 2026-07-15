@@ -11,6 +11,8 @@ spec:
     kind: PgBouncerAurora
     listKind: PgBouncerAuroraList
     plural: pgbouncerauroras
+    shortNames:
+    - pgba
     singular: pgbounceraurora
   scope: Namespaced
   versions:
@@ -5482,6 +5484,11 @@ spec:
                     items:
                       type: string
                     type: array
+                  pendingReaders:
+                    additionalProperties:
+                      type: string
+                      format: date-time
+                    type: object
                   streaks:
                     properties:
                       readerMissing:

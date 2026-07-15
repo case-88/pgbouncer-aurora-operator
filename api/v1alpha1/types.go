@@ -32,6 +32,7 @@ func init() {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:resource:shortName=pgba
 
 // PgBouncerAurora manages exactly two PgBouncer data planes (writer and
 // reader) in front of one Aurora PostgreSQL cluster. Topology changes move
@@ -435,7 +436,10 @@ type TopologyStatus struct {
 	Confidence string   `json:"confidence,omitempty"`
 	Writer     string   `json:"writer,omitempty"`
 	Readers    []string `json:"readers,omitempty"`
-	Conflicts  []string `json:"conflicts,omitempty"`
+	// PendingReaders are SQL-discovered candidates being directly monitored.
+	// They are not serving members until the health state reaches Healthy.
+	PendingReaders map[string]metav1.Time `json:"pendingReaders,omitempty"`
+	Conflicts      []string               `json:"conflicts,omitempty"`
 	// LastDiscovery is the most recent successful SQL topology observation.
 	// It is the only durable source for carrying SQL truth across a pass that
 	// did not run discovery; RDS metadata never populates or refreshes it.

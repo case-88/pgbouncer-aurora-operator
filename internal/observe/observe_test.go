@@ -551,7 +551,7 @@ func TestRDSObserveMapsControlPlaneFacts(t *testing.T) {
 			},
 		},
 		blueGreenBySide: map[string][]rdstypes.BlueGreenDeployment{
-			"blue-green-deployment-source": {{
+			"source": {{
 				Status: aws.String("SWITCHOVER_IN_PROGRESS"),
 				Target: aws.String("arn:aws:rds:r:1:cluster:pg-poc-green"),
 				SwitchoverDetails: []rdstypes.SwitchoverDetail{

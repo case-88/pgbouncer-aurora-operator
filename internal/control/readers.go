@@ -35,8 +35,9 @@ const (
 	// are already slower (unchanged behavior); only a 100ms fast window
 	// feels these floors. The recovery floor also keeps a deleting
 	// instance that briefly answers probes from being re-admitted.
-	defaultUnhealthyAfter = 5 * time.Second
-	defaultHealthyAfter   = 5 * time.Second
+	defaultUnhealthyAfter       = 5 * time.Second
+	defaultHealthyAfter         = 5 * time.Second
+	defaultPendingReaderTimeout = 2 * time.Minute
 )
 
 // HealthVerdict is the direct-monitor state machine shared by the writer and
@@ -203,6 +204,7 @@ type ReaderVerdict struct {
 	Members []string
 	Streaks v1alpha1.StreaksStatus
 	Phase   v1alpha1.ReaderSetPhase
+	Pending map[string]metav1.Time
 	Added   []string
 	Removed []string
 }
@@ -237,6 +239,7 @@ func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	}
 	members := decideReaderMembers(s, current, failover, health)
 	verdict.Members = members.Members
+	verdict.Pending = members.Pending
 	verdict.Streaks = members.Streaks
 	deleting := rdsDeletingCurrentReaders(s, current)
 
@@ -392,6 +395,7 @@ type readerMemberVerdict struct {
 	// published backend in the same pass when that member was serving.
 	Removed map[string]bool
 	Streaks v1alpha1.StreaksStatus
+	Pending map[string]metav1.Time
 }
 
 // decideReaderMembers keeps every SQL-discovered reader probeable until one
@@ -402,6 +406,10 @@ func decideReaderMembers(s observe.Snapshot, current map[string]string, failover
 	prior := s.Resource.Status.Topology.Streaks
 	discoveryLive := s.Discovery.DiscoveryLive()
 	members := map[string]bool{}
+	pending := map[string]metav1.Time{}
+	for name, since := range s.Resource.Status.Topology.PendingReaders {
+		pending[name] = since
+	}
 	for _, name := range s.Resource.Status.Topology.Readers {
 		if name != "" {
 			members[name] = true
@@ -421,6 +429,7 @@ func decideReaderMembers(s observe.Snapshot, current map[string]string, failover
 	}
 
 	discovered := map[string]bool{}
+	pendingExpired := map[string]bool{}
 	if discoveryLive {
 		for _, name := range s.Discovery.Readers {
 			if name == "" || name == s.Discovery.Writer || greenClonePattern.MatchString(name) {
@@ -428,6 +437,25 @@ func decideReaderMembers(s observe.Snapshot, current map[string]string, failover
 			}
 			discovered[name] = true
 			members[name] = true
+			if _, serving := current[name]; !serving && !containsString(s.Resource.Status.Topology.Readers, name) {
+				if _, ok := pending[name]; !ok {
+					pending[name] = metav1.NewTime(s.Now)
+				}
+			}
+		}
+	}
+	for name, since := range pending {
+		if _, serving := current[name]; serving {
+			delete(pending, name)
+			continue
+		}
+		if discoveryLive && !discovered[name] {
+			delete(pending, name)
+			continue
+		}
+		if s.Now.Sub(since.Time) >= pendingReaderTimeout(s) {
+			delete(pending, name)
+			pendingExpired[name] = true
 		}
 	}
 
@@ -436,6 +464,10 @@ func decideReaderMembers(s observe.Snapshot, current map[string]string, failover
 	missing := map[string]int32{}
 	missingSince := map[string]metav1.Time{}
 	for name := range members {
+		if pendingExpired[name] {
+			delete(members, name)
+			continue
+		}
 		// A fresh RDS deleting fact outranks every ordinary retention rule,
 		// including an unpublished candidate and a failover window.
 		if rdsInstanceDeleting(s, name) {
@@ -444,7 +476,8 @@ func decideReaderMembers(s observe.Snapshot, current map[string]string, failover
 			continue
 		}
 		protectedByFailover := failover.WindowOpen && name == failover.NewWriter
-		if !protectedByFailover && health.Unhealthy(s, name) {
+		_, isPending := pending[name]
+		if !protectedByFailover && health.Unhealthy(s, name) && !isPending {
 			delete(members, name)
 			removed[name] = true
 			continue
@@ -471,6 +504,11 @@ func decideReaderMembers(s observe.Snapshot, current map[string]string, failover
 		missing[name] = count
 		missingSince[name] = since
 	}
+	for name := range pending {
+		if readerAdmissionAllowed(s, name, failover, health) {
+			delete(pending, name)
+		}
+	}
 
 	return readerMemberVerdict{
 		Members: sortedMemberNames(members),
@@ -479,7 +517,28 @@ func decideReaderMembers(s observe.Snapshot, current map[string]string, failover
 			ReaderMissing:      emptyAsNil(missing),
 			ReaderMissingSince: emptyTimeAsNil(missingSince),
 		},
+		Pending: emptyTimeAsNil(pending),
 	}
+}
+
+// pendingReaderTimeout is derived from the active monitor policy rather than
+// exposed as another tuning knob. It leaves enough time for the configured
+// recovery streak plus one discovery interval and the recovery floor.
+func pendingReaderTimeout(s observe.Snapshot) time.Duration {
+	_, recovery := healthPolicy(s)
+	monitor := s.MonitorInterval
+	if monitor <= 0 {
+		monitor = 10 * time.Second
+	}
+	discovery := s.DiscoveryInterval
+	if discovery <= 0 {
+		discovery = 3 * time.Second
+	}
+	timeout := time.Duration(recovery)*monitor + discovery + healthyAfter(s) + monitor
+	if timeout < defaultPendingReaderTimeout {
+		return defaultPendingReaderTimeout
+	}
+	return timeout
 }
 
 func currentTopologyWriter(s observe.Snapshot) string {
@@ -490,6 +549,15 @@ func currentTopologyWriter(s observe.Snapshot) string {
 		return s.Resource.Status.Topology.Writer
 	}
 	return ""
+}
+
+func containsString(values []string, wanted string) bool {
+	for _, value := range values {
+		if value == wanted {
+			return true
+		}
+	}
+	return false
 }
 
 func sortedMemberNames(members map[string]bool) []string {
