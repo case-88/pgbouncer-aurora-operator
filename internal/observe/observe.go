@@ -6,6 +6,8 @@ package observe
 import (
 	"context"
 	"errors"
+	"reflect"
+	"sort"
 	"strings"
 	"time"
 
@@ -438,10 +440,9 @@ func (o Observer) rdsCacheFresh(cr *v1alpha1.PgBouncerAurora, now time.Time) boo
 	return now.Sub(cr.Status.RDS.RefreshedAt.Time) < window
 }
 
-// cachedBlueGreen answers exists/status from the durable B/G cache while
-// it is Fresh. The pair/green coordinates are deliberately absent — they
-// are live-describe facts, and the scenarios that need them run under an
-// open window where the urgent live path supplies them.
+// cachedBlueGreen answers the complete raw B/G view from the durable cache
+// while it is Fresh. This keeps Prepared mappings available between periodic
+// describes without promoting monitor-derived facts into RDS evidence.
 func (o Observer) cachedBlueGreen(cr *v1alpha1.PgBouncerAurora, now time.Time) (BlueGreenObservation, bool) {
 	cache := cr.Status.RDS
 	if cache.BluegreenRefreshedAt == nil {
@@ -454,12 +455,29 @@ func (o Observer) cachedBlueGreen(cr *v1alpha1.PgBouncerAurora, now time.Time) (
 	if now.Sub(cache.BluegreenRefreshedAt.Time) >= window {
 		return BlueGreenObservation{}, false
 	}
-	return BlueGreenObservation{
+	view := BlueGreenObservation{
 		Checked:   true,
 		FromCache: true,
 		Exists:    cache.BlueGreen.Exists,
 		Status:    cache.BlueGreen.Status,
-	}, true
+	}
+	if len(cache.BlueGreen.Mappings) == 0 {
+		return view, true
+	}
+	view.PairsByBlue = make(map[string]string, len(cache.BlueGreen.Mappings))
+	view.GreenInstances = make(map[string]RDSInstance, len(cache.BlueGreen.Mappings))
+	for _, mapping := range cache.BlueGreen.Mappings {
+		view.PairsByBlue[mapping.BlueInstance] = mapping.GreenInstance
+		view.GreenInstances[mapping.GreenInstance] = RDSInstance{
+			Endpoint: mapping.GreenEndpoint,
+			Port:     mapping.GreenPort,
+			DBI:      mapping.GreenDBI,
+		}
+		if mapping.GreenRole == "writer" || (mapping.GreenRole == "" && mapping.Role == "writer") {
+			view.GreenWriter = mapping.GreenInstance
+		}
+	}
+	return view, true
 }
 
 // CacheFromObservation folds one RDS observation into the durable
@@ -486,8 +504,9 @@ func CacheFromObservation(prior v1alpha1.RDSCacheStatus, obs RDSObservation, now
 	}
 	if obs.BlueGreen.Checked && !obs.BlueGreen.FromCache {
 		next.BlueGreen = v1alpha1.RDSCacheBlueGreenStatus{
-			Exists: obs.BlueGreen.Exists,
-			Status: obs.BlueGreen.Status,
+			Exists:   obs.BlueGreen.Exists,
+			Status:   obs.BlueGreen.Status,
+			Mappings: cacheBlueGreenMappings(obs),
 		}
 		next.BluegreenRefreshedAt = &metav1.Time{Time: observedAt}
 	}
@@ -577,7 +596,7 @@ func CacheChanges(prior, next v1alpha1.RDSCacheStatus) []string {
 			changes = append(changes, "instance "+name+" gone")
 		}
 	}
-	if prior.BlueGreen != next.BlueGreen {
+	if !reflect.DeepEqual(prior.BlueGreen, next.BlueGreen) {
 		changes = append(changes, "blue/green exists="+boolWord(next.BlueGreen.Exists)+" status="+valueOrNone(next.BlueGreen.Status))
 	}
 	return changes
@@ -612,6 +631,45 @@ func cacheInstances(instances map[string]RDSInstance) map[string]v1alpha1.RDSIns
 		}
 	}
 	return out
+}
+
+func cacheBlueGreenMappings(obs RDSObservation) []v1alpha1.BlueGreenMappingStatus {
+	if !obs.BlueGreen.Exists || len(obs.BlueGreen.PairsByBlue) == 0 {
+		return nil
+	}
+	blueNames := make([]string, 0, len(obs.BlueGreen.PairsByBlue))
+	for blueName := range obs.BlueGreen.PairsByBlue {
+		blueNames = append(blueNames, blueName)
+	}
+	sort.Strings(blueNames)
+	mappings := make([]v1alpha1.BlueGreenMappingStatus, 0, len(blueNames))
+	for _, blueName := range blueNames {
+		greenName := obs.BlueGreen.PairsByBlue[blueName]
+		blue := obs.Instances[blueName]
+		green := obs.BlueGreen.GreenInstances[greenName]
+		blueRole := "reader"
+		if blueName == obs.Writer {
+			blueRole = "writer"
+		}
+		greenRole := "reader"
+		if greenName == obs.BlueGreen.GreenWriter {
+			greenRole = "writer"
+		}
+		mappings = append(mappings, v1alpha1.BlueGreenMappingStatus{
+			BlueInstance:  blueName,
+			BlueEndpoint:  blue.Endpoint,
+			BluePort:      blue.Port,
+			BlueDBI:       blue.DBI,
+			GreenInstance: greenName,
+			GreenEndpoint: green.Endpoint,
+			GreenPort:     green.Port,
+			GreenDBI:      green.DBI,
+			BlueRole:      blueRole,
+			GreenRole:     greenRole,
+			Role:          greenRole,
+		})
+	}
+	return mappings
 }
 
 func instancesFromCache(cached map[string]v1alpha1.RDSInstanceStatus) map[string]RDSInstance {

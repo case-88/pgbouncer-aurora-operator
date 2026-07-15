@@ -1970,6 +1970,43 @@ func blueGreenView(status string) observe.BlueGreenObservation {
 	}
 }
 
+func TestBlueGreenMappingProjectionKeepsCoordinatesAndObservation(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.RDS = observe.RDSObservation{
+			Outcome: observe.RDSOutcomeSuccess,
+			Writer:  "db-1",
+			Instances: map[string]observe.RDSInstance{
+				"db-1": {Endpoint: "db-1.example", Port: 5432, DBI: "db-BLUE"},
+			},
+			BlueGreen: blueGreenView("AVAILABLE"),
+		}
+		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{
+			Reachable: true, Address: "192.0.2.10", AddressVerified: true,
+		}
+	})
+	first := reportBlueGreen(s, BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared})
+	if len(first.Mappings) != 1 || first.Mappings[0].BlueRole != "writer" || first.Mappings[0].GreenRole != "writer" {
+		t.Fatalf("mapping must expose independent roles: %+v", first.Mappings)
+	}
+	if first.Mappings[0].ObservedAt == nil {
+		t.Fatalf("a monitor result must have an observation time")
+	}
+
+	s.Resource.Status.BlueGreen = first
+	s.Now = s.Now.Add(100 * time.Millisecond)
+	s.Monitor.Hosts = nil
+	second := reportBlueGreen(s, BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared})
+	if len(second.Mappings) != 1 {
+		t.Fatalf("mapping must survive a pass without monitor results: %+v", second.Mappings)
+	}
+	if second.Mappings[0].GreenAddress != "192.0.2.10" || !second.Mappings[0].AddressVerified {
+		t.Fatalf("monitor facts must not be cleared by a non-monitor pass: %+v", second.Mappings[0])
+	}
+	if !second.Mappings[0].ObservedAt.Equal(first.Mappings[0].ObservedAt) {
+		t.Fatalf("unchanged mapping must retain ObservedAt: first=%v second=%v", first.Mappings[0].ObservedAt, second.Mappings[0].ObservedAt)
+	}
+}
+
 func openWindow(s *observe.Snapshot, committed string) {
 	s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
 		Source:              "db-1.abc.example",

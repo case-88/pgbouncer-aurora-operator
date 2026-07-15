@@ -280,40 +280,44 @@ const statusHTML = `<!doctype html>
   <title>PgBouncer Aurora Operator Status</title>
   <script>
     (function () {
+      var themes = ["light", "dark", "blue", "black"];
       var saved = localStorage.getItem("pgbouncer-status-theme");
-      var dark = saved ? saved === "dark" : window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-      document.documentElement.dataset.theme = dark ? "dark" : "light";
+      var initial = themes.indexOf(saved) >= 0 ? saved :
+        (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+      document.documentElement.dataset.theme = initial;
     }());
   </script>
   <style>
     :root {
       color-scheme: light;
-      --canvas: #eef4f2;
-      --paper: #fbfcfa;
+      --canvas: #edf3f0;
+      --glow: #c7eadf;
+      --paper: #f7faf8;
       --panel: #ffffff;
       --ink: #17241f;
-      --muted: #68766f;
-      --line: #d7e2dc;
+      --muted: #66756d;
+      --line: #d8e3dd;
       --accent: #0b7662;
-      --accent-soft: #dff5ec;
-      --good: #19734e;
-      --good-soft: #e4f5eb;
-      --warn: #9a6200;
-      --warn-soft: #fff1cf;
-      --bad: #b8362a;
-      --bad-soft: #fee9e7;
-      --info: #2768a8;
-      --info-soft: #e6f0fb;
+      --accent-soft: #ddf3ea;
+      --good: #177a4f;
+      --good-soft: #e3f6eb;
+      --warn: #96650a;
+      --warn-soft: #fdf0d1;
+      --bad: #b93a2e;
+      --bad-soft: #fdeae7;
+      --info: #2b6cb0;
+      --info-soft: #e8f1fb;
       --shadow: 0 14px 36px rgba(26, 58, 44, .08);
     }
     :root[data-theme="dark"] {
       color-scheme: dark;
-      --canvas: #10201a;
-      --paper: #13271f;
-      --panel: #182e25;
+      --canvas: #0e1d17;
+      --glow: #175243;
+      --paper: #122820;
+      --panel: #163026;
       --ink: #e4f1e9;
-      --muted: #9eb2a7;
-      --line: #2c493d;
+      --muted: #9db3a8;
+      --line: #28483b;
       --accent: #5ed5b4;
       --accent-soft: #173d32;
       --good: #71e1a6;
@@ -326,26 +330,72 @@ const statusHTML = `<!doctype html>
       --info-soft: #183b63;
       --shadow: none;
     }
+    :root[data-theme="blue"] {
+      color-scheme: dark;
+      --canvas: #0c1424;
+      --glow: #1c3f70;
+      --paper: #101c31;
+      --panel: #152238;
+      --ink: #e4ecf8;
+      --muted: #94a6c3;
+      --line: #263a5e;
+      --accent: #7fb1ff;
+      --accent-soft: #182c50;
+      --good: #6fe0a8;
+      --good-soft: #123527;
+      --warn: #f2c469;
+      --warn-soft: #3d3113;
+      --bad: #ff9f96;
+      --bad-soft: #46201d;
+      --info: #8ec2ff;
+      --info-soft: #17335c;
+      --shadow: none;
+    }
+    :root[data-theme="black"] {
+      color-scheme: dark;
+      --canvas: #09090b;
+      --glow: #1f2023;
+      --paper: #0f0f11;
+      --panel: #141416;
+      --ink: #e9ebee;
+      --muted: #9aa1a9;
+      --line: #242529;
+      --accent: #6fdfb2;
+      --accent-soft: #14261f;
+      --good: #6fdfb2;
+      --good-soft: #122a20;
+      --warn: #f0c26a;
+      --warn-soft: #2f2712;
+      --bad: #ff9d94;
+      --bad-soft: #331b18;
+      --info: #92bfff;
+      --info-soft: #182839;
+      --shadow: none;
+    }
     * { box-sizing: border-box; }
     body {
       min-width: 320px;
       margin: 0;
       color: var(--ink);
-      background: radial-gradient(circle at 84% -12%, #c8ebe0 0, transparent 30rem), var(--canvas);
+      background: radial-gradient(circle at 84% -12%, var(--glow) 0, transparent 30rem), var(--canvas);
       font-family: "Avenir Next", "SF Pro Text", "Segoe UI", sans-serif;
       line-height: 1.45;
     }
-    :root[data-theme="dark"] body { background: radial-gradient(circle at 84% -12%, #164b3c 0, transparent 30rem), var(--canvas); }
+    body, .panel, .metric, .card, .role, .condition, .cluster, button { transition: background-color .2s ease, border-color .2s ease, color .2s ease; }
+    @media (prefers-reduced-motion: reduce) { body, .panel, .metric, .card, .role, .condition, .cluster, button { transition: none; } }
     .shell { width: min(1440px, 100%); margin: 0 auto; padding: 28px 22px 44px; }
     header { display: flex; gap: 18px; align-items: flex-start; justify-content: space-between; margin-bottom: 22px; }
     h1, h2, h3, p { margin: 0; }
     h1 { font-size: clamp(25px, 4vw, 34px); letter-spacing: -.045em; line-height: 1.04; }
     h2 { font-size: 17px; letter-spacing: -.015em; }
-    h3 { margin-bottom: 10px; color: var(--muted); font-size: 11px; font-weight: 760; letter-spacing: .09em; text-transform: uppercase; }
+    h3 { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; color: var(--muted); font-size: 11px; font-weight: 760; letter-spacing: .09em; text-transform: uppercase; }
+    h3::before { content: ""; width: 14px; height: 2px; border-radius: 1px; background: var(--accent); }
     .subtitle { margin-top: 8px; color: var(--muted); font-size: 13px; }
     .toolbar { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; justify-content: flex-end; }
     button { border: 1px solid var(--line); border-radius: 999px; padding: 8px 12px; background: var(--panel); color: var(--ink); cursor: pointer; font: 700 12px inherit; }
     button:hover { border-color: var(--accent); color: var(--accent); }
+    button:active { transform: translateY(1px); }
+    button:focus-visible, .cluster:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     .connection { display: inline-flex; gap: 8px; align-items: center; padding: 8px 11px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel); color: var(--muted); font-size: 12px; }
     .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
     .connection.ok { color: var(--good); }
@@ -354,7 +404,11 @@ const statusHTML = `<!doctype html>
     .metric, .panel { border: 1px solid var(--line); background: var(--panel); box-shadow: var(--shadow); }
     .metric { min-height: 93px; padding: 15px; border-radius: 14px; }
     .metric .label { color: var(--muted); font-size: 11px; font-weight: 720; letter-spacing: .07em; text-transform: uppercase; }
-    .metric .value { margin-top: 8px; font-size: 29px; font-weight: 750; letter-spacing: -.05em; }
+    .metric .value { margin-top: 8px; font-size: 30px; font-weight: 760; letter-spacing: -.04em; font-variant-numeric: tabular-nums; color: var(--ink); }
+    .metric .value.v-info { color: var(--accent); }
+    .metric .value.v-good { color: var(--good); }
+    .metric .value.v-warn { color: var(--warn); }
+    .metric .value.v-bad { color: var(--bad); }
     .metric .hint { margin-top: 2px; color: var(--muted); font-size: 11px; }
     .layout { display: grid; grid-template-columns: minmax(230px, 300px) minmax(0, 1fr); gap: 14px; }
     .panel { border-radius: 16px; overflow: hidden; }
@@ -387,10 +441,11 @@ const statusHTML = `<!doctype html>
     .role-top { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
     .role-title { font-size: 14px; font-weight: 760; }
     .hosts { margin-top: 10px; color: var(--muted); font: 12px/1.6 ui-monospace, "SFMono-Regular", Menlo, monospace; overflow-wrap: anywhere; }
-    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
     th, td { padding: 9px 8px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
     th { color: var(--muted); font-size: 10px; letter-spacing: .06em; text-transform: uppercase; }
     td { overflow-wrap: anywhere; }
+    tbody tr:hover td { background: color-mix(in srgb, var(--accent) 6%, transparent); }
     .conditions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
     .condition { padding: 12px; border: 1px solid var(--line); border-radius: 11px; background: var(--paper); }
     .condition-top { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
@@ -433,7 +488,6 @@ const statusHTML = `<!doctype html>
       function escapeHTML(input) { return value(input).replace(/[&<>'"]/g, function (char) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" }[char]; }); }
       function formatTime(input) { if (!input) return "-"; var date = new Date(input); return isNaN(date.getTime()) ? value(input) : date.toLocaleString(); }
       function hosts(input) { var values = array(input); return values.length ? values.map(escapeHTML).join("<br>") : "-"; }
-      function classFor(kind) { return kind || "muted"; }
       function statusPath() { var path = window.location.pathname.replace(/\/+$/, ""); return path.endsWith("/status") ? path + ".json" : "/status.json"; }
 
       function conditionByType(status, name) { return array(status.conditions).find(function (condition) { return condition.type === name; }); }
@@ -461,7 +515,7 @@ const statusHTML = `<!doctype html>
         return '<div class="card"><div class="card-label">' + escapeHTML(label) + '</div><div class="card-value ' + (extraClass || "") + '">' + content + '</div></div>';
       }
       function summaryMetric(label, valueText, hint, kind) {
-        return '<div class="metric"><div class="label">' + escapeHTML(label) + '</div><div class="value ' + classFor(kind) + '">' + escapeHTML(valueText) + '</div><div class="hint">' + escapeHTML(hint) + '</div></div>';
+        return '<div class="metric"><div class="label">' + escapeHTML(label) + '</div><div class="value v-' + escapeHTML(kind || "info") + '">' + escapeHTML(valueText) + '</div><div class="hint">' + escapeHTML(hint) + '</div></div>';
       }
 
       function renderSummary() {
@@ -546,8 +600,8 @@ const statusHTML = `<!doctype html>
         var stateInfo = resourceState(status);
         var conflicts = array(topology.conflicts);
         var blueGreenMappings = array(blueGreen.mappings);
-        var blueGreenTable = blueGreenMappings.length ? '<table><thead><tr><th>Blue</th><th>Blue endpoint</th><th>Green</th><th>Green address</th><th>Role</th><th>Source</th><th>Reachable</th></tr></thead><tbody>' + blueGreenMappings.map(function (mapping) {
-          return '<tr><td>' + escapeHTML(value(mapping.blueInstance)) + '</td><td>' + escapeHTML(value(mapping.blueEndpoint)) + ':' + escapeHTML(value(mapping.bluePort)) + '</td><td>' + escapeHTML(value(mapping.greenInstance)) + '</td><td>' + escapeHTML(value(mapping.greenAddress, mapping.greenEndpoint) + ':' + value(mapping.greenPort)) + '</td><td>' + escapeHTML(value(mapping.role)) + '</td><td>' + escapeHTML(value(mapping.coordinateSource)) + '</td><td>' + escapeHTML(mapping.reachable ? 'yes' : 'no') + '</td></tr>';
+        var blueGreenTable = blueGreenMappings.length ? '<table><thead><tr><th>Blue</th><th>Blue endpoint</th><th>Blue role</th><th>Green</th><th>Green address</th><th>Green role</th><th>Source</th><th>Reachable</th></tr></thead><tbody>' + blueGreenMappings.map(function (mapping) {
+          return '<tr><td>' + escapeHTML(value(mapping.blueInstance)) + '</td><td>' + escapeHTML(value(mapping.blueEndpoint)) + ':' + escapeHTML(value(mapping.bluePort)) + '</td><td>' + escapeHTML(value(mapping.blueRole, mapping.role)) + '</td><td>' + escapeHTML(value(mapping.greenInstance)) + '</td><td>' + escapeHTML(value(mapping.greenAddress, mapping.greenEndpoint) + ':' + value(mapping.greenPort)) + '</td><td>' + escapeHTML(value(mapping.greenRole, mapping.role)) + '</td><td>' + escapeHTML(value(mapping.coordinateSource)) + '</td><td>' + escapeHTML(mapping.reachable ? 'yes' : 'no') + '</td></tr>';
         }).join('') + '</tbody></table>' : '<div class="empty">No Blue/Green mapping is available.</div>';
         target.innerHTML = '<div class="detail-head"><div><h2>' + escapeHTML(item.name) + '</h2><div class="detail-meta">' + escapeHTML(item.namespace) + ' / spec generation ' + escapeHTML(value(item.generation, "0")) + ' / observed ' + escapeHTML(value(item.observedGeneration, "0")) + '</div></div><span class="pill ' + stateInfo.kind + '">' + escapeHTML(stateInfo.label) + '</span></div>' +
           '<section class="section"><h3>Topology and active transition</h3><div class="cards">' +
@@ -602,11 +656,18 @@ const statusHTML = `<!doctype html>
         });
       }
       document.getElementById("refresh").addEventListener("click", load);
+      var themes = ["light", "dark", "blue", "black"];
+      function applyTheme(name) {
+        if (themes.indexOf(name) < 0) name = themes[0];
+        document.documentElement.dataset.theme = name;
+        document.getElementById("theme").textContent = "Theme · " + name.charAt(0).toUpperCase() + name.slice(1);
+      }
       document.getElementById("theme").addEventListener("click", function () {
-        var next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-        document.documentElement.dataset.theme = next;
+        var next = themes[(themes.indexOf(document.documentElement.dataset.theme) + 1) % themes.length];
+        applyTheme(next);
         localStorage.setItem("pgbouncer-status-theme", next);
       });
+      applyTheme(document.documentElement.dataset.theme);
       load();
     }());
   </script>

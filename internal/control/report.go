@@ -47,6 +47,219 @@ func buildReport(s observe.Snapshot, d Decision, writer WriterVerdict, readers R
 	}
 }
 
+func reportGreen(s observe.Snapshot) []v1alpha1.GreenInstanceStatus {
+	view := s.RDS.BlueGreen
+	fresh := liveRDS(s)
+	if (fresh || view.FromCache) && view.Exists && len(view.GreenInstances) > 0 {
+		names := make([]string, 0, len(view.GreenInstances))
+		for name := range view.GreenInstances {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		out := make([]v1alpha1.GreenInstanceStatus, 0, len(names))
+		for _, name := range names {
+			inst := view.GreenInstances[name]
+			out = append(out, v1alpha1.GreenInstanceStatus{
+				Name: name, Endpoint: inst.Endpoint, Port: inst.Port, DBI: inst.DBI,
+				Writer: name == view.GreenWriter,
+			})
+		}
+		return out
+	}
+	if fresh && view.Checked && (!view.Exists || view.Status == blueGreenCompleted) {
+		return nil
+	}
+	return s.Resource.Status.BlueGreen.Green
+}
+
+// reportWritableGreenWriter keeps one recent source-2 proof only when it
+// still names the current green writer coordinate. A negative probe or a
+// conclusive RDS completion/failure clears it immediately.
+func reportWritableGreenWriter(s observe.Snapshot, bg BlueGreenVerdict) *v1alpha1.GreenWriterWritableStatus {
+	if s.Resource == nil || bg.Phase == v1alpha1.BlueGreenCompleted {
+		return nil
+	}
+	fresh := liveRDS(s)
+	rawView := s.RDS.BlueGreen
+	if fresh && rawView.Checked && (!rawView.Exists || rawView.Status == blueGreenCompleted || rawView.Status == blueGreenFailed) {
+		return nil
+	}
+	view := effectiveGreenView(s)
+	green, ok := view.GreenInstances[view.GreenWriter]
+	if view.GreenWriter == "" || !ok || green.Endpoint == "" {
+		return nil
+	}
+	prior := s.Resource.Status.BlueGreen.WritableGreenWriter
+	if s.Monitor.Ran {
+		if check, checked := s.Monitor.Hosts[view.GreenWriter]; checked {
+			if !check.Reachable || check.ReadOnly || check.InRecovery {
+				return nil
+			}
+			if prior != nil && sameGreenWriterCoordinate(*prior, view.GreenWriter, green) &&
+				!shouldRefreshHealthTimestamp(&prior.ObservedAt, s.Now, s.MonitorInterval) {
+				return copyReportedGreenWriter(prior)
+			}
+			return &v1alpha1.GreenWriterWritableStatus{
+				Name:       view.GreenWriter,
+				Endpoint:   green.Endpoint,
+				Port:       green.Port,
+				DBI:        green.DBI,
+				ObservedAt: metav1.NewTime(s.Now),
+			}
+		}
+	}
+	if prior == nil || !healthFresh(s, &prior.ObservedAt) || !sameGreenWriterCoordinate(*prior, view.GreenWriter, green) {
+		return nil
+	}
+	return copyReportedGreenWriter(prior)
+}
+
+func copyReportedGreenWriter(in *v1alpha1.GreenWriterWritableStatus) *v1alpha1.GreenWriterWritableStatus {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	return &out
+}
+
+// reportBlueGreen projects the decided scenario and its durable coordinate
+// table. The projection never invents an absent live RDS view.
+func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict) v1alpha1.BlueGreenStatus {
+	status := v1alpha1.BlueGreenStatus{
+		Phase:               bg.Phase,
+		Source:              bg.Source,
+		PhysicalTarget:      bg.PhysicalTarget,
+		CommittedCoordinate: bg.Committed,
+		ReturnMode:          bg.ReturnMode,
+		Green:               reportGreen(s),
+		Mappings:            reportGreenMappings(s),
+		WritableGreenWriter: reportWritableGreenWriter(s, bg),
+	}
+	if !bg.SwitchedAt.IsZero() {
+		switchedAt := metav1.NewTime(bg.SwitchedAt)
+		status.SwitchedAt = &switchedAt
+	}
+	return status
+}
+
+func reportGreenMappings(s observe.Snapshot) []v1alpha1.BlueGreenMappingStatus {
+	view := effectiveGreenView(s)
+	prior := mappingByPair(nil)
+	if s.Resource != nil {
+		prior = mappingByPair(s.Resource.Status.BlueGreen.Mappings)
+		if len(prior) == 0 {
+			prior = mappingByPair(s.Resource.Status.RDS.BlueGreen.Mappings)
+		}
+	}
+	if len(view.PairsByBlue) == 0 {
+		if len(prior) == 0 {
+			return nil
+		}
+		return copyMappings(prior)
+	}
+
+	blueNames := make([]string, 0, len(view.PairsByBlue))
+	for blue := range view.PairsByBlue {
+		blueNames = append(blueNames, blue)
+	}
+	sort.Strings(blueNames)
+	out := make([]v1alpha1.BlueGreenMappingStatus, 0, len(blueNames))
+	for _, blueName := range blueNames {
+		greenName := view.PairsByBlue[blueName]
+		green := view.GreenInstances[greenName]
+		blue := s.RDS.Instances[blueName]
+		blueRole := "reader"
+		if blueName == s.RDS.Writer {
+			blueRole = "writer"
+		}
+		greenRole := "reader"
+		if greenName == view.GreenWriter {
+			greenRole = "writer"
+		}
+		mapping := v1alpha1.BlueGreenMappingStatus{
+			BlueInstance:  blueName,
+			BlueEndpoint:  blue.Endpoint,
+			BluePort:      blue.Port,
+			BlueDBI:       blue.DBI,
+			GreenInstance: greenName,
+			GreenEndpoint: green.Endpoint,
+			GreenPort:     green.Port,
+			GreenDBI:      green.DBI,
+			BlueRole:      blueRole,
+			GreenRole:     greenRole,
+			Role:          greenRole,
+		}
+		key := mappingKey(blueName, greenName)
+		previous, hasPrevious := prior[key]
+		if hasPrevious && sameMappingCoordinates(previous, mapping) {
+			copyMappingObservation(&mapping, previous)
+		}
+		if check, ok := s.Monitor.Hosts[greenName]; ok {
+			changed := !hasPrevious || previous.GreenAddress != check.Address ||
+				previous.Reachable != check.Reachable || previous.AddressVerified != check.AddressVerified ||
+				previous.CoordinateSource != coordinateSource(check.AddressVerified)
+			mapping.GreenAddress = check.Address
+			mapping.Reachable = check.Reachable
+			mapping.AddressVerified = check.AddressVerified
+			mapping.CoordinateSource = coordinateSource(check.AddressVerified)
+			if changed && !s.Now.IsZero() {
+				observed := metav1.NewTime(s.Now)
+				mapping.ObservedAt = &observed
+			} else if hasPrevious {
+				mapping.ObservedAt = previous.ObservedAt
+			}
+		}
+		out = append(out, mapping)
+	}
+	return out
+}
+
+func mappingKey(blue, green string) string { return blue + "\x00" + green }
+
+func mappingByPair(mappings []v1alpha1.BlueGreenMappingStatus) map[string]v1alpha1.BlueGreenMappingStatus {
+	if len(mappings) == 0 {
+		return nil
+	}
+	out := make(map[string]v1alpha1.BlueGreenMappingStatus, len(mappings))
+	for _, mapping := range mappings {
+		out[mappingKey(mapping.BlueInstance, mapping.GreenInstance)] = mapping
+	}
+	return out
+}
+
+func copyMappings(mappings map[string]v1alpha1.BlueGreenMappingStatus) []v1alpha1.BlueGreenMappingStatus {
+	out := make([]v1alpha1.BlueGreenMappingStatus, 0, len(mappings))
+	for _, mapping := range mappings {
+		if mapping.ObservedAt != nil {
+			observed := *mapping.ObservedAt
+			mapping.ObservedAt = &observed
+		}
+		out = append(out, mapping)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].BlueInstance < out[j].BlueInstance })
+	return out
+}
+
+func sameMappingCoordinates(a, b v1alpha1.BlueGreenMappingStatus) bool {
+	return a.BlueInstance == b.BlueInstance && a.BlueEndpoint == b.BlueEndpoint && a.BluePort == b.BluePort && a.BlueDBI == b.BlueDBI &&
+		a.GreenInstance == b.GreenInstance && a.GreenEndpoint == b.GreenEndpoint && a.GreenPort == b.GreenPort && a.GreenDBI == b.GreenDBI
+}
+
+func copyMappingObservation(dst *v1alpha1.BlueGreenMappingStatus, src v1alpha1.BlueGreenMappingStatus) {
+	dst.GreenAddress = src.GreenAddress
+	dst.CoordinateSource = src.CoordinateSource
+	dst.Reachable = src.Reachable
+	dst.AddressVerified = src.AddressVerified
+	dst.ObservedAt = src.ObservedAt
+}
+
+func coordinateSource(verified bool) string {
+	if verified {
+		return "direct-ip"
+	}
+	return "dns-fallback"
+}
+
 func reportTransition(s observe.Snapshot, transition TopologyTransition) v1alpha1.TransitionStatus {
 	status := v1alpha1.TransitionStatus{
 		Scenario: transition.Scenario,

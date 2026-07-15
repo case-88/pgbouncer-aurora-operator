@@ -1199,6 +1199,38 @@ func TestCacheFromObservationStampsLiveOnly(t *testing.T) {
 	}
 }
 
+func TestBlueGreenMappingSurvivesRDSCacheRoundTrip(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	obs := RDSObservation{
+		Outcome:    RDSOutcomeSuccess,
+		ObservedAt: now,
+		Writer:     "db-0",
+		Instances:  map[string]RDSInstance{"db-0": {Endpoint: "db-0.example", Port: 5432, DBI: "db-0-id"}},
+		BlueGreen: BlueGreenObservation{
+			Checked: true, Exists: true, Status: "AVAILABLE",
+			PairsByBlue: map[string]string{"db-0": "db-0-green"},
+			GreenWriter: "db-0-green",
+			GreenInstances: map[string]RDSInstance{
+				"db-0-green": {Endpoint: "db-0-green.example", Port: 5432, DBI: "green-id"},
+			},
+		},
+	}
+	cache := CacheFromObservation(v1alpha1.RDSCacheStatus{}, obs, now)
+	if len(cache.BlueGreen.Mappings) != 1 {
+		t.Fatalf("live B/G refresh must persist one raw mapping: %+v", cache.BlueGreen)
+	}
+	observer := Observer{RDSBlueGreenInterval: time.Minute}
+	cr := &v1alpha1.PgBouncerAurora{}
+	cr.Status.RDS = cache
+	view, ok := observer.cachedBlueGreen(cr, now.Add(time.Second))
+	if !ok || view.PairsByBlue["db-0"] != "db-0-green" || view.GreenWriter != "db-0-green" {
+		t.Fatalf("cached B/G view lost pair or writer: ok=%v view=%+v", ok, view)
+	}
+	if got := view.GreenInstances["db-0-green"]; got.Endpoint != "db-0-green.example" || got.DBI != "green-id" {
+		t.Fatalf("cached green coordinate lost: %+v", got)
+	}
+}
+
 // One LIVE RDS call produces exactly one log line: urgent calls always log,
 // steady refreshes log INFO only when they established new facts (otherwise a
 // debug confirmation), failures carry their error, and denials / cache

@@ -698,15 +698,20 @@ type BlueGreenStatus struct {
 // BlueGreenMappingStatus describes one blue instance and its green pair.
 // Address is the latest monitor-observed server IP; it is not a new probe.
 type BlueGreenMappingStatus struct {
-	BlueInstance     string       `json:"blueInstance"`
-	BlueEndpoint     string       `json:"blueEndpoint,omitempty"`
-	BluePort         int32        `json:"bluePort,omitempty"`
-	BlueDBI          string       `json:"blueDBI,omitempty"`
-	GreenInstance    string       `json:"greenInstance"`
-	GreenEndpoint    string       `json:"greenEndpoint,omitempty"`
-	GreenAddress     string       `json:"greenAddress,omitempty"`
-	GreenPort        int32        `json:"greenPort,omitempty"`
-	GreenDBI         string       `json:"greenDBI,omitempty"`
+	BlueInstance  string `json:"blueInstance"`
+	BlueEndpoint  string `json:"blueEndpoint,omitempty"`
+	BluePort      int32  `json:"bluePort,omitempty"`
+	BlueDBI       string `json:"blueDBI,omitempty"`
+	GreenInstance string `json:"greenInstance"`
+	GreenEndpoint string `json:"greenEndpoint,omitempty"`
+	GreenAddress  string `json:"greenAddress,omitempty"`
+	GreenPort     int32  `json:"greenPort,omitempty"`
+	GreenDBI      string `json:"greenDBI,omitempty"`
+	BlueRole      string `json:"blueRole,omitempty"`
+	GreenRole     string `json:"greenRole,omitempty"`
+	// Role is retained for compatibility with the first mapping projection.
+	// Consumers should use BlueRole and GreenRole because the two sides can
+	// legitimately have different roles during a switchover.
 	Role             string       `json:"role,omitempty"`
 	CoordinateSource string       `json:"coordinateSource,omitempty"`
 	Reachable        bool         `json:"reachable,omitempty"`
@@ -783,11 +788,13 @@ type RDSInstanceStatus struct {
 	DBI      string `json:"dbi,omitempty"`
 }
 
-// RDSCacheBlueGreenStatus carries only Blue/Green existence and status; the
-// green instance coordinates stay in BlueGreenStatus.Green.
+// RDSCacheBlueGreenStatus carries the raw Blue/Green describe facts. Mappings
+// contain only RDS coordinates; monitor-derived address and reachability facts
+// belong to BlueGreenStatus.Mappings.
 type RDSCacheBlueGreenStatus struct {
-	Exists bool   `json:"exists,omitempty"`
-	Status string `json:"status,omitempty"`
+	Exists   bool                     `json:"exists,omitempty"`
+	Status   string                   `json:"status,omitempty"`
+	Mappings []BlueGreenMappingStatus `json:"mappings,omitempty"`
 }
 
 // AgentUpgradeStatus projects the upgrade scenario.

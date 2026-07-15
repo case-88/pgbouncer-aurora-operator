@@ -159,6 +159,9 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 			RDS: RDSCacheStatus{
 				RefreshedAt: &refreshedAt,
 				Instances:   map[string]RDSInstanceStatus{"db-2": {DBI: "db-OLD", Status: "available"}},
+				BlueGreen: RDSCacheBlueGreenStatus{Mappings: []BlueGreenMappingStatus{{
+					BlueInstance: "db-1", GreenInstance: "db-1-green", GreenRole: "writer",
+				}}},
 			},
 			OperatorClaim: OperatorClaimStatus{
 				OperatorID: "default/op-a",
@@ -191,6 +194,7 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 	original.Status.Desired.Reader.Hosts[0] = "mutated"
 	original.Status.BlueGreen.WritableGreenWriter.Name = "mutated"
 	original.Status.RDS.Instances["db-2"] = RDSInstanceStatus{DBI: "db-NEW"}
+	original.Status.RDS.BlueGreen.Mappings[0].GreenInstance = "mutated-green"
 	original.Status.Conditions[0].Status = metav1.ConditionFalse
 
 	if copied.Spec.PgBouncer.Config.PgBouncer["pool_mode"] != "transaction" {
@@ -246,6 +250,9 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 	}
 	if copied.Status.RDS.Instances["db-2"].DBI != "db-OLD" {
 		t.Fatalf("rds cache instances map leaked")
+	}
+	if copied.Status.RDS.BlueGreen.Mappings[0].GreenInstance != "db-1-green" {
+		t.Fatalf("rds blue/green mappings leaked")
 	}
 	if copied.Status.RDS.RefreshedAt == original.Status.RDS.RefreshedAt {
 		t.Fatalf("rds cache refreshedAt pointer must be deep-copied, not shared")

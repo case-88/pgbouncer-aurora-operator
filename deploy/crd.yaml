@@ -5231,6 +5231,8 @@ spec:
                         bluePort:
                           format: int32
                           type: integer
+                        blueRole:
+                          type: string
                         coordinateSource:
                           type: string
                         greenAddress:
@@ -5244,6 +5246,8 @@ spec:
                         greenPort:
                           format: int32
                           type: integer
+                        greenRole:
+                          type: string
                         observedAt:
                           format: date-time
                           type: string
@@ -5409,6 +5413,38 @@ spec:
                     properties:
                       exists:
                         type: boolean
+                      mappings:
+                        items:
+                          properties:
+                            blueDBI:
+                              type: string
+                            blueEndpoint:
+                              type: string
+                            blueInstance:
+                              type: string
+                            bluePort:
+                              format: int32
+                              type: integer
+                            blueRole:
+                              type: string
+                            greenDBI:
+                              type: string
+                            greenEndpoint:
+                              type: string
+                            greenInstance:
+                              type: string
+                            greenPort:
+                              format: int32
+                              type: integer
+                            greenRole:
+                              type: string
+                            role:
+                              type: string
+                          required:
+                          - blueInstance
+                          - greenInstance
+                          type: object
+                        type: array
                       status:
                         type: string
                     type: object
