@@ -613,6 +613,19 @@ const (
 	BlueGreenReturnSwitch BlueGreenReturnMode = "Switch"
 )
 
+// BlueGreenCoordinatePhase is the durable active-coordinate state for one
+// green instance. DNSUnverified performs the one-time DNS -> direct-IP
+// verification, IPVerified probes only the verified address, and DNSFallback
+// stays on the endpoint until RDS changes the pair's physical identity.
+// +kubebuilder:validation:Enum=DNSUnverified;IPVerified;DNSFallback
+type BlueGreenCoordinatePhase string
+
+const (
+	BlueGreenCoordinateDNSUnverified BlueGreenCoordinatePhase = "DNSUnverified"
+	BlueGreenCoordinateIPVerified    BlueGreenCoordinatePhase = "IPVerified"
+	BlueGreenCoordinateDNSFallback   BlueGreenCoordinatePhase = "DNSFallback"
+)
+
 // BlueGreenUrgentReason identifies why control spent the scenario's single
 // synchronous RDS observation. The attempt belongs to one deployment and is
 // never reset by a reconcile or process restart.
@@ -754,11 +767,13 @@ type BlueGreenMappingStatus struct {
 	// Role is retained for compatibility with the first mapping projection.
 	// Consumers should use BlueRole and GreenRole because the two sides can
 	// legitimately have different roles during a switchover.
-	Role             string       `json:"role,omitempty"`
-	CoordinateSource string       `json:"coordinateSource,omitempty"`
-	Reachable        bool         `json:"reachable,omitempty"`
-	AddressVerified  bool         `json:"addressVerified,omitempty"`
-	ObservedAt       *metav1.Time `json:"observedAt,omitempty"`
+	Role             string                   `json:"role,omitempty"`
+	ActiveCoordinate string                   `json:"activeCoordinate,omitempty"`
+	CoordinatePhase  BlueGreenCoordinatePhase `json:"coordinatePhase,omitempty"`
+	CoordinateSource string                   `json:"coordinateSource,omitempty"`
+	Reachable        bool                     `json:"reachable,omitempty"`
+	AddressVerified  bool                     `json:"addressVerified,omitempty"`
+	ObservedAt       *metav1.Time             `json:"observedAt,omitempty"`
 }
 
 // GreenInstanceStatus is one green instance's durable coordinate.

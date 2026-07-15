@@ -209,6 +209,58 @@ type ReaderVerdict struct {
 	Removed []string
 }
 
+func holdOrdinaryReaders(s observe.Snapshot) ReaderVerdict {
+	verdict := ReaderVerdict{Phase: v1alpha1.ReaderSetStable}
+	if s.Resource == nil {
+		return verdict
+	}
+	verdict.Members = append([]string(nil), s.Resource.Status.Topology.Readers...)
+	if len(s.Resource.Status.Topology.PendingReaders) > 0 {
+		verdict.Pending = make(map[string]metav1.Time, len(s.Resource.Status.Topology.PendingReaders))
+		for name, since := range s.Resource.Status.Topology.PendingReaders {
+			verdict.Pending[name] = since
+		}
+	}
+	if len(s.Resource.Status.Topology.Streaks.ReaderMissing) > 0 {
+		verdict.Streaks.ReaderMissing = make(map[string]int32, len(s.Resource.Status.Topology.Streaks.ReaderMissing))
+		for name, count := range s.Resource.Status.Topology.Streaks.ReaderMissing {
+			verdict.Streaks.ReaderMissing[name] = count
+		}
+	}
+	if len(s.Resource.Status.Topology.Streaks.ReaderMissingSince) > 0 {
+		verdict.Streaks.ReaderMissingSince = make(map[string]metav1.Time, len(s.Resource.Status.Topology.Streaks.ReaderMissingSince))
+		for name, since := range s.Resource.Status.Topology.Streaks.ReaderMissingSince {
+			verdict.Streaks.ReaderMissingSince[name] = since
+		}
+	}
+	return verdict
+}
+
+func freezeOrdinaryReaderHealth(s observe.Snapshot, health HealthVerdict) HealthVerdict {
+	if s.Resource == nil {
+		return health
+	}
+	frozen := make(map[string]v1alpha1.InstanceHealthStatus, len(health.Status))
+	for name, status := range health.Status {
+		frozen[name] = status
+	}
+	ordinary := map[string]bool{}
+	for _, name := range s.Resource.Status.Topology.Readers {
+		ordinary[name] = true
+	}
+	for name := range s.Resource.Status.Topology.PendingReaders {
+		ordinary[name] = true
+	}
+	for name := range ordinary {
+		if prior, ok := s.Resource.Status.Topology.Health[name]; ok {
+			frozen[name] = prior
+		} else {
+			delete(frozen, name)
+		}
+	}
+	return HealthVerdict{Status: frozen}
+}
+
 // DecideReaders evaluates the reader scenario for one pass.
 //
 // Traffic membership baseline is the published reader payload. Separately,

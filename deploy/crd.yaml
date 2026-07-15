@@ -5224,6 +5224,8 @@ spec:
                   mappings:
                     items:
                       properties:
+                        activeCoordinate:
+                          type: string
                         addressVerified:
                           type: boolean
                         blueDBI:
@@ -5236,6 +5238,12 @@ spec:
                           format: int32
                           type: integer
                         blueRole:
+                          type: string
+                        coordinatePhase:
+                          enum:
+                          - DNSUnverified
+                          - IPVerified
+                          - DNSFallback
                           type: string
                         coordinateSource:
                           type: string
@@ -5467,6 +5475,8 @@ spec:
                       mappings:
                         items:
                           properties:
+                            activeCoordinate:
+                              type: string
                             addressVerified:
                               type: boolean
                             blueDBI:
@@ -5479,6 +5489,12 @@ spec:
                               format: int32
                               type: integer
                             blueRole:
+                              type: string
+                            coordinatePhase:
+                              enum:
+                              - DNSUnverified
+                              - IPVerified
+                              - DNSFallback
                               type: string
                             coordinateSource:
                               type: string

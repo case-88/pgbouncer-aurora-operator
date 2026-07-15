@@ -1476,7 +1476,7 @@ func TestReadersUnhealthyListedReaderDoesNotAdvanceDiscoveryMissingCounter(t *te
 
 func TestReadersLastRemovalFallsBackToWriter(t *testing.T) {
 	s := readerSnapshot(func(s *observe.Snapshot) {
-		s.Published.Reader.Desired.BackendHosts = []string{"db-0.abc.example"}
+		s.Published.Reader.Desired.BackendHosts = []string{"192.0.2.20"}
 		s.Discovery.Readers = nil
 		s.Monitor.Hosts["db-0"] = observe.HostCheck{Reachable: false}
 	})
@@ -2141,18 +2141,21 @@ func TestBlueGreenMappingProjectionKeepsCoordinatesAndObservation(t *testing.T) 
 			Reachable: true, Address: "192.0.2.10", AddressVerified: true,
 		}
 	})
-	first := reportBlueGreen(s, BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared})
+	first := reportBlueGreen(s, BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared}, DecideHealth(s))
 	if len(first.Mappings) != 1 || first.Mappings[0].BlueRole != "writer" || first.Mappings[0].GreenRole != "writer" {
 		t.Fatalf("mapping must expose independent roles: %+v", first.Mappings)
 	}
 	if first.Mappings[0].ObservedAt == nil {
 		t.Fatalf("a monitor result must have an observation time")
 	}
+	if first.Mappings[0].CoordinatePhase != v1alpha1.BlueGreenCoordinateIPVerified || first.Mappings[0].ActiveCoordinate != "192.0.2.10" {
+		t.Fatalf("a verified address must become the sole active coordinate: %+v", first.Mappings[0])
+	}
 
 	s.Resource.Status.BlueGreen = first
 	s.Now = s.Now.Add(100 * time.Millisecond)
 	s.Monitor.Hosts = nil
-	second := reportBlueGreen(s, BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared})
+	second := reportBlueGreen(s, BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared}, DecideHealth(s))
 	if len(second.Mappings) != 1 {
 		t.Fatalf("mapping must survive a pass without monitor results: %+v", second.Mappings)
 	}
@@ -2161,6 +2164,50 @@ func TestBlueGreenMappingProjectionKeepsCoordinatesAndObservation(t *testing.T) 
 	}
 	if !second.Mappings[0].ObservedAt.Equal(first.Mappings[0].ObservedAt) {
 		t.Fatalf("unchanged mapping must retain ObservedAt: first=%v second=%v", first.Mappings[0].ObservedAt, second.Mappings[0].ObservedAt)
+	}
+	if !reflect.DeepEqual(second.Mappings, first.Mappings) {
+		t.Fatalf("an unchanged fast pass must preserve the complete mapping status: first=%+v second=%+v", first.Mappings, second.Mappings)
+	}
+}
+
+func TestBlueGreenDirectIPFallsBackOnlyAfterHealthGate(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Resource.Spec.TopologyPolicy.FailureThreshold = 2
+		s.Resource.Spec.TopologyPolicy.UnhealthyAfterSeconds = 5
+		s.RDS = observe.RDSObservation{
+			Outcome: observe.RDSOutcomeSuccess,
+			Writer:  "db-1",
+			Instances: map[string]observe.RDSInstance{
+				"db-1": {Endpoint: "db-1.example", Port: 5432, DBI: "db-BLUE"},
+			},
+			BlueGreen: blueGreenView("AVAILABLE"),
+		}
+		s.Resource.Status.BlueGreen.Mappings = []v1alpha1.BlueGreenMappingStatus{{
+			BlueInstance: "db-1", BlueEndpoint: "db-1.example", BluePort: 5432, BlueDBI: "db-BLUE",
+			GreenInstance: "db-1-green", GreenEndpoint: "db-1-green.abc.example", GreenPort: 5432, GreenDBI: "db-GRN1",
+			GreenAddress: "192.0.2.10", ActiveCoordinate: "192.0.2.10",
+			CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified, CoordinateSource: "direct-ip",
+			Reachable: true, AddressVerified: true,
+		}}
+		s.Resource.Status.Topology.Health["db-1-green"] = v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthHealthy}
+		s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
+			"db-1-green": {Err: "direct IP unavailable"},
+		}}
+	})
+
+	firstHealth := DecideHealth(s)
+	first := reportBlueGreen(s, BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared}, firstHealth)
+	if got := first.Mappings[0]; got.CoordinatePhase != v1alpha1.BlueGreenCoordinateIPVerified || got.ActiveCoordinate != "192.0.2.10" {
+		t.Fatalf("one failed direct check must hold the verified IP: %+v", got)
+	}
+
+	s.Resource.Status.BlueGreen = first
+	s.Resource.Status.Topology.Health = firstHealth.Status
+	s.Now = s.Now.Add(6 * time.Second)
+	secondHealth := DecideHealth(s)
+	second := reportBlueGreen(s, BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared}, secondHealth)
+	if got := second.Mappings[0]; got.CoordinatePhase != v1alpha1.BlueGreenCoordinateDNSFallback || got.ActiveCoordinate != "db-1-green.abc.example" {
+		t.Fatalf("count and duration together must select DNS fallback: %+v", got)
 	}
 }
 
@@ -2603,7 +2650,7 @@ func TestBlueGreenSkipsHoldWithFreshDurableWritableGreenWriter(t *testing.T) {
 		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
 	})
-	firstStatus := reportBlueGreen(first, DecideBlueGreen(first, DecideEvidence(first), DecideHealth(first)))
+	firstStatus := reportBlueGreen(first, DecideBlueGreen(first, DecideEvidence(first), DecideHealth(first)), DecideHealth(first))
 	if firstStatus.WritableGreenWriter == nil {
 		t.Fatal("a writable green probe must be checkpointed")
 	}
@@ -2697,7 +2744,7 @@ func TestBlueGreenStatusClearsWritableGreenWriterOnNegativeProbe(t *testing.T) {
 		}
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 	})
-	status := reportBlueGreen(s, DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s)))
+	status := reportBlueGreen(s, DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s)), DecideHealth(s))
 	if status.WritableGreenWriter != nil {
 		t.Fatalf("a negative current probe must clear remembered writable evidence: %+v", status.WritableGreenWriter)
 	}
@@ -3233,6 +3280,63 @@ func TestBlueGreenReaderWobbleDoesNotReissue(t *testing.T) {
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Reader.Desired.ApplyMode == contract.ApplyModeSwitch {
 		t.Fatalf("a coordinate wobble must not re-issue a pause-kill reader jump: %+v", verdict.Reader.Desired)
+	}
+}
+
+func TestBlueGreenReaderSameDBICoordinateChangeUsesReload(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		openWindow(s, "db-1-green.abc.example")
+		s.Published.Reader = observe.RolePublished{Exists: true, Desired: contract.Desired{
+			ContractVersion: 1, DesiredGeneration: 4, Role: contract.RoleReader,
+			BackendHosts: []string{"10.0.0.50"}, BackendPort: 5432, ApplyMode: contract.ApplyModeReload,
+		}}
+		view := blueGreenView("SWITCHOVER_IN_PROGRESS")
+		view.GreenInstances["db-0-green"] = observe.RDSInstance{
+			Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0",
+		}
+		s.RDS.BlueGreen = view
+		s.Resource.Status.BlueGreen.Mappings = []v1alpha1.BlueGreenMappingStatus{{
+			BlueInstance: "db-0", GreenInstance: "db-0-green",
+			GreenEndpoint: "db-0-green.abc.example", GreenPort: 5432, GreenDBI: "db-GRN0",
+			GreenAddress: "10.0.0.50", ActiveCoordinate: "db-0-green.abc.example",
+			CoordinatePhase: v1alpha1.BlueGreenCoordinateDNSFallback, CoordinateSource: "dns-fallback",
+		}}
+	})
+
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.Reader.Desired.ApplyMode != contract.ApplyModeReload {
+		t.Fatalf("the same reader DBI at a canonical DNS coordinate must reload, not switch: %+v", verdict.Reader.Desired)
+	}
+	if !reflect.DeepEqual(verdict.Reader.Desired.BackendHosts, []string{"db-0-green.abc.example"}) {
+		t.Fatalf("the reload must publish the selected canonical coordinate: %v", verdict.Reader.Desired.BackendHosts)
+	}
+}
+
+func TestBlueGreenOwnershipFreezesOrdinaryReaderState(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		openWindow(s, "db-1-green.abc.example")
+		s.Resource.Status.Topology.Readers = []string{"db-0"}
+		s.Resource.Status.Topology.Streaks.ReaderMissing = map[string]int32{"db-0": 1}
+		s.Published.Reader.Desired.BackendHosts = []string{"db-0.abc.example"}
+		s.Discovery = observe.DiscoveryObservation{
+			Ran: true, Source: observe.DiscoverySourceLive, Writer: "db-1",
+			Endpoints: map[string]string{"db-1": "db-1.abc.example"}, Port: 5432,
+		}
+		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
+	})
+
+	decision := Decide(s)
+	missing := decision.Report.Topology.Streaks.ReaderMissing["db-0"]
+	if missing != 1 {
+		t.Fatalf("blue/green ownership must freeze the ordinary missing streak, got %d", missing)
+	}
+	if !reflect.DeepEqual(decision.Report.Topology.Readers, []string{"db-0"}) {
+		t.Fatalf("blue/green ownership must preserve durable ordinary reader members: %v", decision.Report.Topology.Readers)
+	}
+	for name := range decision.Observation.MonitorTargets {
+		if name == "192.0.2.20" {
+			t.Fatalf("an IP coordinate must never become a monitor identity key: %v", decision.Observation.MonitorTargets)
+		}
 	}
 }
 

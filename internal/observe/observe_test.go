@@ -1071,6 +1071,88 @@ func TestObserveGreenProbeTwoStepVerifiesIP(t *testing.T) {
 	if two.Address != "10.0.0.99" || two.AddressVerified {
 		t.Fatalf("an IP that never answered directly must stay unverified: %+v", two)
 	}
+	var greenDials [][]string
+	for _, dialed := range monitor.dialed {
+		if len(dialed) > 0 {
+			greenDials = append(greenDials, dialed)
+		}
+	}
+	if len(greenDials) != 2 || len(greenDials[0]) != 2 || len(greenDials[1]) != 2 {
+		t.Fatalf("initial verification must dial DNS once and discovered IPs once, got %v", monitor.dialed)
+	}
+}
+
+func TestObserveGreenProbeUsesDurableDirectIPOnly(t *testing.T) {
+	monitor := &scriptedMonitor{answers: map[string]HostCheck{
+		"10.0.0.42": {Reachable: true, ReadOnly: true, InRecovery: true, Address: "10.0.0.42"},
+	}}
+	cr := rdsTestResource()
+	cr.Status.BlueGreen.Green = []v1alpha1.GreenInstanceStatus{{
+		Name: "g-1", Endpoint: "g-1.example", Port: 5432, DBI: "db-GRN1",
+	}}
+	cr.Status.BlueGreen.Mappings = []v1alpha1.BlueGreenMappingStatus{{
+		BlueInstance: "db-1", GreenInstance: "g-1", GreenEndpoint: "g-1.example",
+		GreenPort: 5432, GreenDBI: "db-GRN1", GreenAddress: "10.0.0.42",
+		CoordinateSource: "direct-ip", AddressVerified: true,
+	}}
+
+	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, RDSObservation{})
+	if check := got.Hosts["g-1"]; !check.Reachable || !check.AddressVerified {
+		t.Fatalf("the durable direct IP must remain the verified active coordinate: %+v", check)
+	}
+	if len(monitor.dialed) != 1 || !reflect.DeepEqual(monitor.dialed[0], []string{"10.0.0.42"}) {
+		t.Fatalf("steady direct-IP probing must not redial DNS: %v", monitor.dialed)
+	}
+}
+
+func TestObserveGreenProbeUsesDurableDNSFallbackOnly(t *testing.T) {
+	monitor := &scriptedMonitor{answers: map[string]HostCheck{
+		"g-1.example": {Reachable: true, ReadOnly: true, InRecovery: true, Address: "10.0.0.99"},
+	}}
+	cr := rdsTestResource()
+	cr.Status.BlueGreen.Green = []v1alpha1.GreenInstanceStatus{{
+		Name: "g-1", Endpoint: "g-1.example", Port: 5432, DBI: "db-GRN1",
+	}}
+	cr.Status.BlueGreen.Mappings = []v1alpha1.BlueGreenMappingStatus{{
+		BlueInstance: "db-1", GreenInstance: "g-1", GreenEndpoint: "g-1.example",
+		GreenPort: 5432, GreenDBI: "db-GRN1", GreenAddress: "10.0.0.42",
+		CoordinateSource: "dns-fallback",
+	}}
+
+	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, RDSObservation{})
+	if check := got.Hosts["g-1"]; !check.Reachable || check.AddressVerified {
+		t.Fatalf("DNS fallback must stay reachable without promoting the observed IP: %+v", check)
+	}
+	if len(monitor.dialed) != 1 || !reflect.DeepEqual(monitor.dialed[0], []string{"g-1.example"}) {
+		t.Fatalf("steady DNS fallback must not probe the observed IP: %v", monitor.dialed)
+	}
+}
+
+func TestObserveGreenProbeReverifiesChangedDBI(t *testing.T) {
+	monitor := &scriptedMonitor{answers: map[string]HostCheck{
+		"g-1.example": {Reachable: true, ReadOnly: true, InRecovery: true, Address: "10.0.0.99"},
+		"10.0.0.99":   {Reachable: true, ReadOnly: true, InRecovery: true, Address: "10.0.0.99"},
+	}}
+	cr := rdsTestResource()
+	cr.Status.BlueGreen.Mappings = []v1alpha1.BlueGreenMappingStatus{{
+		BlueInstance: "db-1", GreenInstance: "g-1", GreenEndpoint: "g-1.example",
+		GreenPort: 5432, GreenDBI: "db-OLD", GreenAddress: "10.0.0.42",
+		ActiveCoordinate: "10.0.0.42", CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
+	}}
+	rds := RDSObservation{BlueGreen: BlueGreenObservation{
+		PairsByBlue: map[string]string{"db-1": "g-1"},
+		GreenInstances: map[string]RDSInstance{
+			"g-1": {Endpoint: "g-1.example", Port: 5432, DBI: "db-NEW"},
+		},
+	}}
+
+	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, rds)
+	if check := got.Hosts["g-1"]; !check.AddressVerified || check.Address != "10.0.0.99" {
+		t.Fatalf("a changed physical identity must be verified from DNS again: %+v", check)
+	}
+	if len(monitor.dialed) != 2 || len(monitor.dialed[0]) != 1 || len(monitor.dialed[1]) != 1 {
+		t.Fatalf("a changed DBI must perform exactly one DNS and one direct-IP dial: %v", monitor.dialed)
+	}
 }
 
 // rdsGreenView wraps a static green view as a window RDS observer.

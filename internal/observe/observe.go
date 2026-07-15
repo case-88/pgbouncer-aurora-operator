@@ -827,67 +827,136 @@ func (o Observer) monitor(ctx context.Context, cr *v1alpha1.PgBouncerAurora, sco
 	return o.Hosts.Check(ctx, cr, endpoints, port)
 }
 
-// greenEndpoints resolves the green instances to probe: the fresh RDS view
-// when this pass has one, otherwise the durable green coordinates recorded
-// in status. The latter is what lets source 2 be probed EVERY pass (at the
-// fast tick) and survive a restart, without caching an RDS result as the
-// current topology.
-func greenEndpoints(cr *v1alpha1.PgBouncerAurora, rds RDSObservation) (map[string]string, int32) {
-	endpoints := map[string]string{}
-	port := int32(0)
-	for name, instance := range rds.BlueGreen.GreenInstances {
-		if instance.Endpoint == "" {
-			continue
-		}
-		endpoints[name] = instance.Endpoint
-		if instance.Port > 0 {
-			port = instance.Port
-		}
-	}
-	if len(endpoints) > 0 {
-		return endpoints, port
-	}
-	for _, instance := range cr.Status.BlueGreen.Green {
-		if instance.Endpoint == "" {
-			continue
-		}
-		endpoints[instance.Name] = instance.Endpoint
-		if instance.Port > 0 {
-			port = instance.Port
-		}
-	}
-	return endpoints, port
+type greenProbeMode uint8
+
+const (
+	greenProbeVerify greenProbeMode = iota
+	greenProbeDirectIP
+	greenProbeDNSFallback
+)
+
+type greenProbePlan struct {
+	endpoints map[string]string
+	modes     map[string]greenProbeMode
+	port      int32
 }
 
-// probeGreen checks the green instances by name, then re-dials each discovered
-// IP directly to verify it as a coordinate. The caller owns result merging so
-// this function can run concurrently without mutating the shared Snapshot.
+// greenEndpoints exposes whether a green lane has work before the goroutine
+// starts. The full plan is rebuilt inside probeGreen from the same immutable
+// CR/RDS facts.
+func greenEndpoints(cr *v1alpha1.PgBouncerAurora, rds RDSObservation) (map[string]string, int32) {
+	plan := planGreenProbes(cr, rds)
+	return plan.endpoints, plan.port
+}
+
+// planGreenProbes chooses exactly one active coordinate per green instance.
+// Only a new or physically changed mapping starts at DNS and asks probeGreen
+// for the one-time direct-IP verification.
+func planGreenProbes(cr *v1alpha1.PgBouncerAurora, rds RDSObservation) greenProbePlan {
+	plan := greenProbePlan{endpoints: map[string]string{}, modes: map[string]greenProbeMode{}}
+	instances := rds.BlueGreen.GreenInstances
+	if len(instances) == 0 {
+		instances = make(map[string]RDSInstance, len(cr.Status.BlueGreen.Green))
+		for _, instance := range cr.Status.BlueGreen.Green {
+			instances[instance.Name] = RDSInstance{Endpoint: instance.Endpoint, Port: instance.Port, DBI: instance.DBI}
+		}
+	}
+	prior := make(map[string]v1alpha1.BlueGreenMappingStatus, len(cr.Status.BlueGreen.Mappings))
+	for _, mapping := range cr.Status.BlueGreen.Mappings {
+		prior[mapping.GreenInstance] = mapping
+	}
+	pairedBlue := map[string]string{}
+	for blue, green := range rds.BlueGreen.PairsByBlue {
+		pairedBlue[green] = blue
+	}
+	for name, instance := range instances {
+		if instance.Endpoint == "" {
+			continue
+		}
+		plan.endpoints[name] = instance.Endpoint
+		plan.modes[name] = greenProbeVerify
+		if instance.Port > 0 {
+			plan.port = instance.Port
+		}
+		mapping, ok := prior[name]
+		if !ok || !sameGreenProbeIdentity(mapping, pairedBlue[name], instance) {
+			continue
+		}
+		phase := mapping.CoordinatePhase
+		if phase == "" {
+			switch mapping.CoordinateSource {
+			case "direct-ip":
+				phase = v1alpha1.BlueGreenCoordinateIPVerified
+			case "dns-fallback":
+				phase = v1alpha1.BlueGreenCoordinateDNSFallback
+			}
+		}
+		switch phase {
+		case v1alpha1.BlueGreenCoordinateIPVerified:
+			coordinate := mapping.ActiveCoordinate
+			if coordinate == "" {
+				coordinate = mapping.GreenAddress
+			}
+			if coordinate != "" {
+				plan.endpoints[name] = coordinate
+				plan.modes[name] = greenProbeDirectIP
+			}
+		case v1alpha1.BlueGreenCoordinateDNSFallback:
+			plan.modes[name] = greenProbeDNSFallback
+		}
+	}
+	return plan
+}
+
+func sameGreenProbeIdentity(mapping v1alpha1.BlueGreenMappingStatus, blue string, instance RDSInstance) bool {
+	if blue != "" && mapping.BlueInstance != blue {
+		return false
+	}
+	return mapping.GreenInstance != "" && mapping.GreenEndpoint == instance.Endpoint &&
+		mapping.GreenPort == instance.Port && mapping.GreenDBI == instance.DBI
+}
+
+// probeGreen executes the selected coordinate once. A DNSUnverified mapping
+// alone performs the second direct-IP dial; verified IP and DNS fallback never
+// probe both coordinates in steady state.
 func (o Observer) probeGreen(ctx context.Context, cr *v1alpha1.PgBouncerAurora, rds RDSObservation) MonitorObservation {
-	endpoints, port := greenEndpoints(cr, rds)
-	if len(endpoints) == 0 {
+	plan := planGreenProbes(cr, rds)
+	if len(plan.endpoints) == 0 {
 		return MonitorObservation{}
 	}
-	byName := o.Hosts.Check(ctx, cr, endpoints, port)
+	primary := o.Hosts.Check(ctx, cr, plan.endpoints, plan.port)
 
 	verify := map[string]string{}
-	for name := range endpoints {
-		if check, ok := byName.Hosts[name]; ok && check.Address != "" {
+	for name, mode := range plan.modes {
+		if mode != greenProbeVerify {
+			continue
+		}
+		if check, ok := primary.Hosts[name]; ok && check.Reachable && check.Address != "" {
 			verify[name] = check.Address
 		}
 	}
 	var byIP MonitorObservation
 	if len(verify) > 0 {
-		byIP = o.Hosts.Check(ctx, cr, verify, port)
+		byIP = o.Hosts.Check(ctx, cr, verify, plan.port)
 	}
 
 	out := MonitorObservation{Ran: true, Hosts: map[string]HostCheck{}}
-	for name := range endpoints {
-		check, ok := byName.Hosts[name]
+	for name := range plan.endpoints {
+		check, ok := primary.Hosts[name]
 		if !ok {
 			continue
 		}
-		if ip, ok := byIP.Hosts[name]; ok {
-			check.AddressVerified = ip.Reachable
+		switch plan.modes[name] {
+		case greenProbeDirectIP:
+			check.AddressVerified = check.Reachable
+		case greenProbeDNSFallback:
+			check.AddressVerified = false
+		case greenProbeVerify:
+			if ip, ok := byIP.Hosts[name]; ok && ip.Reachable {
+				ip.Address = check.Address
+				ip.AddressVerified = true
+				check = ip
+			}
 		}
 		out.Hosts[name] = check
 	}

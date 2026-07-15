@@ -77,6 +77,9 @@ func Decide(s observe.Snapshot) Decision {
 	d.Contract = DecideAgentContract(s)
 	d.Evidence = DecideEvidence(s)
 	blueGreen := DecideBlueGreen(s, d.Evidence, health)
+	if blueGreen.OwnsReader {
+		health = freezeOrdinaryReaderHealth(s, health)
+	}
 	writer := decideWriter(s, d.Evidence, blueGreen, health)
 
 	// Writer owner: confirmed blue/green > failover/steady writer.
@@ -86,7 +89,10 @@ func Decide(s observe.Snapshot) Decision {
 		d.Writer = writer.Target
 	}
 
-	readers := decideReaders(s, d.Evidence, d.Writer, writer, health)
+	readers := holdOrdinaryReaders(s)
+	if !blueGreen.OwnsReader {
+		readers = decideReaders(s, d.Evidence, d.Writer, writer, health)
+	}
 	readerSelected := false
 	var readerEvents []logging.Event
 	switch {

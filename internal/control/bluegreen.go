@@ -460,7 +460,7 @@ func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.Bl
 		verdict.Phase = v1alpha1.BlueGreenConfirmed
 		return verdict
 	}
-	coordinate := greenCoordinate(s, view.GreenWriter, green.Endpoint)
+	coordinate := greenCoordinate(s, health, view.GreenWriter, green)
 
 	// The writer jumps with a hold — waiting clients keep their TCP while
 	// the green side opens for writes. The one exception: if source 2
@@ -493,11 +493,44 @@ func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.Bl
 // greenCoordinate is the direct IP first — the one address the switchover
 // window never kills (measured) — but only a two-step verified one.
 // Otherwise the green DNS name carries the jump.
-func greenCoordinate(s observe.Snapshot, name, endpoint string) string {
-	if check, ok := s.Monitor.Hosts[name]; ok && check.AddressVerified && check.Address != "" {
+func greenCoordinate(s observe.Snapshot, health HealthVerdict, name string, instance observe.RDSInstance) string {
+	if mapping, ok := durableGreenMapping(s, name, instance); ok {
+		phase := mapping.CoordinatePhase
+		if phase == "" && mapping.CoordinateSource == "direct-ip" {
+			phase = v1alpha1.BlueGreenCoordinateIPVerified
+		}
+		switch phase {
+		case v1alpha1.BlueGreenCoordinateDNSFallback:
+			return instance.Endpoint
+		case v1alpha1.BlueGreenCoordinateIPVerified:
+			if health.Unhealthy(s, name) {
+				return instance.Endpoint
+			}
+			if mapping.ActiveCoordinate != "" {
+				return mapping.ActiveCoordinate
+			}
+			if mapping.GreenAddress != "" {
+				return mapping.GreenAddress
+			}
+		}
+	}
+	if check, ok := s.Monitor.Hosts[name]; ok && check.Reachable && check.AddressVerified && check.Address != "" {
 		return check.Address
 	}
-	return endpoint
+	return instance.Endpoint
+}
+
+func durableGreenMapping(s observe.Snapshot, name string, instance observe.RDSInstance) (v1alpha1.BlueGreenMappingStatus, bool) {
+	if s.Resource == nil {
+		return v1alpha1.BlueGreenMappingStatus{}, false
+	}
+	for _, mapping := range s.Resource.Status.BlueGreen.Mappings {
+		if mapping.GreenInstance == name && mapping.GreenEndpoint == instance.Endpoint &&
+			mapping.GreenPort == instance.Port && mapping.GreenDBI == instance.DBI {
+			return mapping, true
+		}
+	}
+	return v1alpha1.BlueGreenMappingStatus{}, false
 }
 
 // greenReaderHosts is the reader jump's coordinate set: every green
@@ -517,7 +550,7 @@ func greenReaderHosts(s observe.Snapshot, view observe.BlueGreenObservation, hea
 		if health.Unhealthy(s, name) {
 			continue
 		}
-		byName[instanceNameOf(name)] = greenCoordinate(s, name, instance.Endpoint)
+		byName[instanceNameOf(name)] = greenCoordinate(s, health, name, instance)
 	}
 	return sortedHosts(byName)
 }
@@ -533,7 +566,7 @@ func greenReaderTarget(s observe.Snapshot, view observe.BlueGreenObservation, he
 		// blue): fall back to the green WRITER coordinate so reads route to
 		// it — never an empty reader list.
 		if writer, ok := view.GreenInstances[view.GreenWriter]; ok && writer.Endpoint != "" {
-			hosts = []string{greenCoordinate(s, view.GreenWriter, writer.Endpoint)}
+			hosts = []string{greenCoordinate(s, health, view.GreenWriter, writer)}
 		} else {
 			return RoleTarget{}
 		}
@@ -568,6 +601,15 @@ func reconcileReader(s observe.Snapshot, view observe.BlueGreenObservation, heal
 		// payload — an open window never yields to the ordinary machine.
 		return normalizeReader(s)
 	}
+	publishedDBIs, publishedPhysical := greenPhysicalDBIs(s, view, s.Published.Reader.Desired.BackendHosts)
+	wantedDBIs, wantedPhysical := greenPhysicalDBIs(s, view, want.Desired.BackendHosts)
+	if publishedPhysical && wantedPhysical && greenDBIsOnly(s, view, publishedDBIs) {
+		if !sameNameSet(publishedDBIs, wantedDBIs) || !sameHosts(s.Published.Reader.Desired.BackendHosts, want.Desired.BackendHosts) {
+			return reloadReaderTarget(want)
+		}
+		return normalizeReader(s)
+	}
+
 	// 2. Partial publish: the readers are not on green at all (still old
 	//    blue) — re-issue the jump. greenReaderTarget carries the
 	//    zero-healthy-reader writer fallback, so that case re-issues too
@@ -581,17 +623,89 @@ func reconcileReader(s observe.Snapshot, view observe.BlueGreenObservation, heal
 	//    rejoining, or the writer-fallback engaging/releasing — republishes
 	//    the health-gated list as a plain reload.
 	if published, ok := greenMemberNames(s, view, s.Published.Reader.Desired.BackendHosts); ok {
-		if !sameNameSet(published, greenMemberSet(s, view, want.Desired.BackendHosts)) {
-			retuned := want.Desired
-			retuned.ApplyMode = contract.ApplyModeReload
-			retuned.DrainMillis = 0
-			retuned.PausePhaseTimeoutMillis = 0
-			retuned.TimeoutSeconds = 0
-			return RoleTarget{Publish: true, Desired: retuned}
+		if !sameNameSet(published, greenMemberSet(s, view, want.Desired.BackendHosts)) ||
+			!sameHosts(s.Published.Reader.Desired.BackendHosts, want.Desired.BackendHosts) {
+			return reloadReaderTarget(want)
 		}
 	}
 	// 4. Unchanged: normalize the acked one-shot to a reload.
 	return normalizeReader(s)
+}
+
+func reloadReaderTarget(target RoleTarget) RoleTarget {
+	retuned := target.Desired
+	retuned.ApplyMode = contract.ApplyModeReload
+	retuned.DrainMillis = 0
+	retuned.PausePhaseTimeoutMillis = 0
+	retuned.TimeoutSeconds = 0
+	return RoleTarget{Publish: target.Publish, Desired: retuned}
+}
+
+// greenPhysicalDBIs translates coordinate representations to physical DBI
+// identities. Durable mappings keep old IPs recognizable after the selected
+// coordinate returns to DNS; the ordinary RDS view recognizes canonical names
+// that already point at the same physical instance after completion.
+func greenPhysicalDBIs(s observe.Snapshot, view observe.BlueGreenObservation, hosts []string) (map[string]bool, bool) {
+	aliases := map[string]string{}
+	for name, instance := range view.GreenInstances {
+		if instance.DBI == "" {
+			continue
+		}
+		if instance.Endpoint != "" {
+			aliases[instance.Endpoint] = instance.DBI
+		}
+		if check, ok := s.Monitor.Hosts[name]; ok && check.Address != "" {
+			aliases[check.Address] = instance.DBI
+		}
+	}
+	if s.Resource != nil {
+		for _, mapping := range s.Resource.Status.BlueGreen.Mappings {
+			if mapping.GreenDBI == "" {
+				continue
+			}
+			for _, coordinate := range []string{mapping.GreenEndpoint, mapping.GreenAddress, mapping.ActiveCoordinate} {
+				if coordinate != "" {
+					aliases[coordinate] = mapping.GreenDBI
+				}
+			}
+		}
+	}
+	for _, instance := range s.RDS.Instances {
+		if instance.Endpoint != "" && instance.DBI != "" {
+			aliases[instance.Endpoint] = instance.DBI
+		}
+	}
+	identities := map[string]bool{}
+	for _, host := range hosts {
+		dbi, ok := aliases[host]
+		if !ok {
+			return nil, false
+		}
+		identities[dbi] = true
+	}
+	return identities, len(hosts) > 0
+}
+
+func greenDBIsOnly(s observe.Snapshot, view observe.BlueGreenObservation, identities map[string]bool) bool {
+	green := map[string]bool{}
+	for _, instance := range view.GreenInstances {
+		if instance.DBI != "" {
+			green[instance.DBI] = true
+		}
+	}
+	if s.Resource != nil {
+		for _, mapping := range s.Resource.Status.BlueGreen.Mappings {
+			if mapping.GreenDBI != "" {
+				green[mapping.GreenDBI] = true
+			}
+		}
+	}
+	for dbi := range identities {
+		if !green[dbi] {
+			return false
+		}
+	}
+	return len(identities) > 0
 }
 
 // greenMemberNames maps published reader hosts back to green instance names,
@@ -611,6 +725,15 @@ func greenMemberNames(s observe.Snapshot, view observe.BlueGreenObservation, hos
 	}
 	for name, instance := range view.GreenInstances {
 		add(name, instance)
+	}
+	if s.Resource != nil {
+		for _, mapping := range s.Resource.Status.BlueGreen.Mappings {
+			for _, coordinate := range []string{mapping.GreenEndpoint, mapping.GreenAddress, mapping.ActiveCoordinate} {
+				if coordinate != "" {
+					coords[coordinate] = mapping.GreenInstance
+				}
+			}
+		}
 	}
 	members := map[string]bool{}
 	for _, host := range hosts {
