@@ -802,7 +802,10 @@ func greenWriteOpen(s observe.Snapshot) bool {
 // passes and restarts).
 func deploymentKnown(s observe.Snapshot, view observe.BlueGreenObservation) bool {
 	fresh := liveRDS(s)
-	return (fresh && s.RDS.BlueGreen.Exists) || len(view.GreenInstances) > 0
+	// A Fresh durable cache is sufficient to expose an existing deployment as
+	// Prepared. It is not sufficient to claim an active switch: claimed and
+	// switching states still require live RDS/SQL/monitor evidence above.
+	return (fresh || view.FromCache) && view.Exists || len(view.GreenInstances) > 0
 }
 
 // liveRDS is deliberately narrower than a Fresh status.rds cache. Cached RDS

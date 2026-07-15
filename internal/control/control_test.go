@@ -2044,6 +2044,25 @@ func TestBlueGreenPreparedDeploymentDoesNotOwn(t *testing.T) {
 	}
 }
 
+func TestBlueGreenFreshCacheProjectsPreparedPhase(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.RDS = observe.RDSObservation{
+			Outcome:   observe.RDSOutcomeSuccess,
+			FromCache: true,
+			BlueGreen: observe.BlueGreenObservation{
+				Checked:   true,
+				FromCache: true,
+				Exists:    true,
+				Status:    "AVAILABLE",
+			},
+		}
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.Phase != v1alpha1.BlueGreenPrepared || verdict.OwnsWriter || verdict.Target.Publish {
+		t.Fatalf("fresh cached deployment must project Prepared without owning traffic: %+v", verdict)
+	}
+}
+
 func TestBlueGreenUnresolvedCoordinateConfirmsWithoutMoving(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		view := blueGreenView("SWITCHOVER_IN_PROGRESS")
