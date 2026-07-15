@@ -1268,6 +1268,9 @@ func greenSwitchingWorld() *fakeWorld {
 func TestAcceptanceBlueGreenWindowBeatsConcurrentFailover(t *testing.T) {
 	world := greenSwitchingWorld()
 	h := newHarness(t, world)
+	h.setTargetDiscoveryCheckpoint("bgd-test-1", "db-1-green", nil, map[string]string{
+		"db-1-green": "db-1-green.example",
+	})
 	h.reconcile("bootstrap")
 	h.reconcile("open-window")
 	h.reconcile("jump") // source 2 open -> switch to green, committed
@@ -1302,6 +1305,9 @@ func TestAcceptanceBlueGreenWindowBeatsConcurrentFailover(t *testing.T) {
 func TestAcceptanceSourceReturnRequiresBothSourcesComplete(t *testing.T) {
 	world := greenSwitchingWorld()
 	h := newHarness(t, world)
+	h.setTargetDiscoveryCheckpoint("bgd-test-1", "db-1-green", nil, map[string]string{
+		"db-1-green": "db-1-green.example",
+	})
 	h.reconcile("bootstrap")
 	h.reconcile("open-window")
 	h.reconcile("jump")
@@ -1392,6 +1398,9 @@ func TestAcceptanceCheckpointBeforePublishReissuesHold(t *testing.T) {
 	}
 	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	h.refreshPeriodicRDS("prepared-rds")
+	h.setTargetDiscoveryCheckpoint("bgd-test-1", "db-1-green", nil, map[string]string{
+		"db-1-green": "db-1-green.example",
+	})
 	h.reconcile("open-window")
 	h.reconcile("jump-and-checkpoint")
 	if h.status().BlueGreen.CommittedCoordinate != "db-1-green.example" {
@@ -1432,6 +1441,9 @@ func TestAcceptanceCheckpointAfterPublishKeepsHolding(t *testing.T) {
 	}
 	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	h.refreshPeriodicRDS("prepared-rds")
+	h.setTargetDiscoveryCheckpoint("bgd-test-1", "db-1-green", nil, map[string]string{
+		"db-1-green": "db-1-green.example",
+	})
 	h.reconcile("open-window")
 	h.reconcile("jump")
 	gen := func() int64 { w, _ := h.publishedDesired("writer"); return w.DesiredGeneration }

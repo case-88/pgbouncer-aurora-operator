@@ -2,8 +2,8 @@
 // green physical target, the hold against flapping observations, the
 // name-cleanup return to the source, and the FAILED path. Every blue/green
 // feature — judgment, state transitions, execution order, apply mode,
-// coordinate choice, exit — lives in this file. Coordinates
-// compare by physical identity (DBI), never by raw host strings.
+// coordinate choice, exit — lives in this file. SQL member identity and
+// monitor-verified coordinates drive routing; RDS DBI remains report metadata.
 //
 // Entry is OR: either switch-state evidence — the SQL metadata function
 // riding the discovery connection, or the RDS metadata view — reporting
@@ -66,11 +66,12 @@ type BlueGreenVerdict struct {
 	// return to, PhysicalTarget the green writer's DBI, Committed the
 	// coordinate on the wire, SwitchedAt clocks the 30s give-up. All
 	// empty = no window.
-	Source         string
-	PhysicalTarget string
-	Committed      string
-	ReturnMode     v1alpha1.BlueGreenReturnMode
-	SwitchedAt     time.Time
+	Source          string
+	PhysicalTarget  string
+	CommittedWriter string
+	Committed       string
+	ReturnMode      v1alpha1.BlueGreenReturnMode
+	SwitchedAt      time.Time
 	// Tick and Observation are the pace and exact observation lanes this
 	// scenario asks runtime to execute next (zero = no opinion).
 	Tick        time.Duration
@@ -78,8 +79,8 @@ type BlueGreenVerdict struct {
 	// RoleGroups is the one execution projection for this pass. Raw AWS
 	// relations never participate in routing; report only displays them.
 	RoleGroups BlueGreenRoleGroups
-	// RolesCertain is false when a fresh target probe cannot identify exactly
-	// one current writer. A destructive publish is blocked in that case.
+	// RolesCertain is false when direct monitor facts contradict the SQL role
+	// group. Monitor may veto a destructive publish but never select a writer.
 	RolesCertain bool
 }
 
@@ -136,30 +137,11 @@ func projectBlueGreenRoles(s observe.Snapshot, evidence EvidenceVerdict, health 
 	_, baselinePresent := view.TargetMembers[targetWriter]
 	certain := targetWriter != "" && baselinePresent
 	if s.Monitor.Ran {
-		checked := 0
-		baselineChecked := false
-		candidates := make([]string, 0, 1)
-		for name := range view.TargetMembers {
-			check, ok := s.Monitor.Hosts[name]
-			if !ok {
-				continue
-			}
-			checked++
-			if name == view.TargetWriter {
-				baselineChecked = true
-			}
-			if check.Reachable && !check.InRecovery {
-				candidates = append(candidates, name)
-			}
+		if check, checked := s.Monitor.Hosts[targetWriter]; checked && check.Reachable && check.InRecovery {
+			certain = false
 		}
-		if checked > 0 && (baselineChecked || checked == len(view.TargetMembers)) {
-			sort.Strings(candidates)
-			if len(candidates) == 1 {
-				targetWriter = candidates[0]
-				certain = true
-			} else {
-				// Keep the durable RDS writer for display and continued probing,
-				// but do not authorize a new destructive publication.
+		for _, name := range s.BlueGreenTargetDiscovery.Readers {
+			if check, checked := s.Monitor.Hosts[name]; checked && check.Reachable && !check.InRecovery {
 				certain = false
 			}
 		}
@@ -312,6 +294,9 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	if prior.SwitchedAt != nil {
 		verdict.SwitchedAt = prior.SwitchedAt.Time
 	}
+	if verdict.Committed != "" {
+		verdict.CommittedWriter = committedGreenWriter(s, view, verdict.Committed)
+	}
 	// A return command is checkpointed before its ConfigMap publish. Resume it
 	// before interpreting fresh switch-state echoes; otherwise a restart could
 	// mistake the still-green wire for a failed jump and bounce back to green.
@@ -377,6 +362,48 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 		if !verdict.Reader.Publish {
 			verdict.Reader = keepPublished(s.Published.Reader)
 		}
+		return verdict
+	}
+
+	// The target cluster can change writer while this window is serving Green.
+	// SQL role wobble alone freezes both payloads. Retarget only when the old
+	// committed writer is durably Unhealthy and the new SQL writer is durably
+	// Healthy plus writable in the current direct check.
+	if verdict.CommittedWriter != "" && roles.TargetWriter != "" && roles.TargetWriter != verdict.CommittedWriter {
+		if !targetWriterChangeConfirmed(s, health, verdict.CommittedWriter, roles.TargetWriter) {
+			verdict.Target = reloadWriterTarget(s, verdict.Committed)
+			verdict.Reader = normalizeReader(s)
+			verdict.Phase = v1alpha1.BlueGreenHolding
+			return verdict
+		}
+		green, ok := view.TargetMembers[roles.TargetWriter]
+		if !ok || green.Endpoint == "" {
+			verdict.Target = reloadWriterTarget(s, verdict.Committed)
+			verdict.Reader = normalizeReader(s)
+			verdict.Phase = v1alpha1.BlueGreenHolding
+			return verdict
+		}
+		if oneShotPending(s.Published.Writer, s.Workloads.Writer) {
+			verdict.Target = keepPublished(s.Published.Writer)
+			verdict.Reader = keepPublished(s.Published.Reader)
+			verdict.Phase = v1alpha1.BlueGreenSwitching
+			return verdict
+		}
+		coordinate := greenCoordinate(s, health, roles.TargetWriter, green)
+		verdict.Target = switchWriterTarget(s, coordinate)
+		if oneShotPending(s.Published.Reader, s.Workloads.Reader) {
+			verdict.Reader = keepPublished(s.Published.Reader)
+		} else {
+			verdict.Reader = reloadReaderTarget(greenReaderTarget(s, view, health, roles))
+			if !verdict.Reader.Publish {
+				verdict.Reader = normalizeReader(s)
+			}
+		}
+		verdict.PhysicalTarget = green.DBI
+		verdict.CommittedWriter = roles.TargetWriter
+		verdict.Committed = coordinate
+		verdict.SwitchedAt = s.Now
+		verdict.Phase = v1alpha1.BlueGreenSwitching
 		return verdict
 	}
 
@@ -603,9 +630,41 @@ func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.Bl
 
 	verdict.Phase = v1alpha1.BlueGreenSwitching
 	verdict.PhysicalTarget = green.DBI
+	verdict.CommittedWriter = roles.TargetWriter
 	verdict.Committed = coordinate
 	verdict.SwitchedAt = s.Now
 	return verdict
+}
+
+// committedGreenWriter restores the writer name for status written before the
+// explicit writer field. The durable selected coordinate and target SQL
+// checkpoint are sufficient; RDS DBI never authorizes a routing identity.
+func committedGreenWriter(s observe.Snapshot, view observe.BlueGreenObservation, committed string) string {
+	if s.Resource != nil {
+		for _, coordinate := range s.Resource.Status.BlueGreen.TargetCoordinates {
+			if coordinate.ActiveCoordinate == committed || coordinate.Address == committed || coordinate.Endpoint == committed {
+				return coordinate.Name
+			}
+		}
+	}
+	for name, member := range view.TargetMembers {
+		if member.Endpoint == committed {
+			return name
+		}
+	}
+	return ""
+}
+
+// targetWriterChangeConfirmed is the only target-side writer failover gate.
+// SQL supplies both role names; durable health rejects the old writer and a
+// current direct writable check confirms the new writer.
+func targetWriterChangeConfirmed(s observe.Snapshot, health HealthVerdict, oldWriter, newWriter string) bool {
+	if oldWriter == "" || newWriter == "" || oldWriter == newWriter ||
+		!health.Unhealthy(s, oldWriter) || !health.Healthy(s, newWriter) || !s.Monitor.Ran {
+		return false
+	}
+	check, ok := s.Monitor.Hosts[newWriter]
+	return ok && check.Reachable && !check.ReadOnly && !check.InRecovery
 }
 
 // greenCoordinate is the direct IP first — the one address the switchover
@@ -638,16 +697,16 @@ func greenCoordinate(s observe.Snapshot, health HealthVerdict, name string, inst
 	return instance.Endpoint
 }
 
-// durableTargetCoordinate returns a coordinate only while endpoint, port, and
-// DBI still identify the same target member. AWS source relations are not part
-// of coordinate identity.
+// durableTargetCoordinate returns a coordinate only while SQL member name,
+// endpoint, and port still identify the same target member. RDS DBI and AWS
+// source relations are not routing identity.
 func durableTargetCoordinate(s observe.Snapshot, name string, instance observe.RDSInstance) (v1alpha1.BlueGreenTargetCoordinateStatus, bool) {
 	if s.Resource == nil {
 		return v1alpha1.BlueGreenTargetCoordinateStatus{}, false
 	}
 	for _, coordinate := range s.Resource.Status.BlueGreen.TargetCoordinates {
 		if coordinate.Name == name && coordinate.Endpoint == instance.Endpoint &&
-			coordinate.Port == instance.Port && coordinate.DBI == instance.DBI {
+			coordinate.Port == instance.Port {
 			return coordinate, true
 		}
 	}
@@ -718,15 +777,6 @@ func reconcileReader(s observe.Snapshot, view observe.BlueGreenObservation, heal
 		// payload — an open window never yields to the ordinary machine.
 		return normalizeReader(s)
 	}
-	publishedDBIs, publishedPhysical := greenPhysicalDBIs(s, view, s.Published.Reader.Desired.BackendHosts)
-	wantedDBIs, wantedPhysical := greenPhysicalDBIs(s, view, want.Desired.BackendHosts)
-	if publishedPhysical && wantedPhysical && greenDBIsOnly(s, view, publishedDBIs) {
-		if !sameNameSet(publishedDBIs, wantedDBIs) || !sameHosts(s.Published.Reader.Desired.BackendHosts, want.Desired.BackendHosts) {
-			return reloadReaderTarget(want)
-		}
-		return normalizeReader(s)
-	}
-
 	// 2. Partial publish: the readers are not on green at all (still old
 	//    blue) — re-issue the jump. greenReaderTarget carries the
 	//    zero-healthy-reader writer fallback, so that case re-issues too
@@ -758,75 +808,6 @@ func reloadReaderTarget(target RoleTarget) RoleTarget {
 	retuned.PausePhaseTimeoutMillis = 0
 	retuned.TimeoutSeconds = 0
 	return RoleTarget{Publish: target.Publish, Desired: retuned}
-}
-
-// greenPhysicalDBIs translates coordinate representations to physical DBI
-// identities. Durable mappings keep old IPs recognizable after the selected
-// coordinate returns to DNS; the ordinary RDS view recognizes canonical names
-// that already point at the same physical instance after completion.
-func greenPhysicalDBIs(s observe.Snapshot, view observe.BlueGreenObservation, hosts []string) (map[string]bool, bool) {
-	aliases := map[string]string{}
-	for name, instance := range view.TargetMembers {
-		if instance.DBI == "" {
-			continue
-		}
-		if instance.Endpoint != "" {
-			aliases[instance.Endpoint] = instance.DBI
-		}
-		if check, ok := s.Monitor.Hosts[name]; ok && check.Address != "" {
-			aliases[check.Address] = instance.DBI
-		}
-	}
-	if s.Resource != nil {
-		for _, coordinate := range s.Resource.Status.BlueGreen.TargetCoordinates {
-			if coordinate.DBI == "" {
-				continue
-			}
-			for _, representation := range []string{coordinate.Endpoint, coordinate.Address, coordinate.ActiveCoordinate} {
-				if representation != "" {
-					aliases[representation] = coordinate.DBI
-				}
-			}
-		}
-	}
-	for _, instance := range s.RDS.Instances {
-		if instance.Endpoint != "" && instance.DBI != "" {
-			aliases[instance.Endpoint] = instance.DBI
-		}
-	}
-	identities := map[string]bool{}
-	for _, host := range hosts {
-		dbi, ok := aliases[host]
-		if !ok {
-			return nil, false
-		}
-		identities[dbi] = true
-	}
-	return identities, len(hosts) > 0
-}
-
-// greenDBIsOnly confirms that every translated physical identity belongs to
-// the current or durably mapped green member set.
-func greenDBIsOnly(s observe.Snapshot, view observe.BlueGreenObservation, identities map[string]bool) bool {
-	green := map[string]bool{}
-	for _, instance := range view.TargetMembers {
-		if instance.DBI != "" {
-			green[instance.DBI] = true
-		}
-	}
-	if s.Resource != nil {
-		for _, coordinate := range s.Resource.Status.BlueGreen.TargetCoordinates {
-			if coordinate.DBI != "" {
-				green[coordinate.DBI] = true
-			}
-		}
-	}
-	for dbi := range identities {
-		if !green[dbi] {
-			return false
-		}
-	}
-	return len(identities) > 0
 }
 
 // greenMemberNames maps published reader hosts back to green instance names,
@@ -921,6 +902,15 @@ func readerOnGreen(s observe.Snapshot, view observe.BlueGreenObservation) bool {
 	if writer, ok := view.TargetMembers[view.TargetWriter]; ok {
 		addCoord(view.TargetWriter, writer)
 	}
+	if s.Resource != nil {
+		for _, coordinate := range s.Resource.Status.BlueGreen.TargetCoordinates {
+			for _, representation := range []string{coordinate.Endpoint, coordinate.Address, coordinate.ActiveCoordinate} {
+				if representation != "" {
+					accept[representation] = true
+				}
+			}
+		}
+	}
 	hosts := s.Published.Reader.Desired.BackendHosts
 	if len(hosts) == 0 {
 		return false
@@ -1003,8 +993,7 @@ func rememberedGreenWriterWritable(s observe.Snapshot, view observe.BlueGreenObs
 func sameGreenWriterCoordinate(remembered v1alpha1.GreenWriterWritableStatus, name string, green observe.RDSInstance) bool {
 	return remembered.Name == name &&
 		remembered.Endpoint == green.Endpoint &&
-		remembered.Port == green.Port &&
-		remembered.DBI == green.DBI
+		remembered.Port == green.Port
 }
 
 // returnToSource is the name cleanup after a completed switchover: the
@@ -1173,7 +1162,7 @@ func deploymentKnown(s observe.Snapshot, view observe.BlueGreenObservation) bool
 	// A Fresh durable cache is sufficient to expose an existing deployment as
 	// Prepared. It is not sufficient to claim an active switch: claimed and
 	// switching states still require live RDS/SQL/monitor evidence above.
-	return (fresh || view.FromCache) && view.Exists || len(view.TargetMembers) > 0
+	return (fresh || view.FromCache) && view.Exists
 }
 
 // deploymentPermitted allows only a known, non-terminal deployment that has
@@ -1206,50 +1195,96 @@ func sameDeploymentImmediateCache(s observe.Snapshot, view observe.BlueGreenObse
 		view.DeploymentIdentifier == prior.DeploymentIdentifier
 }
 
-// effectiveGreenView overlays durable coordinates onto an incomplete RDS
-// pass. The status record lets source 2 continue probing the same green
-// members through a skipped RDS call and after an operator restart.
+// effectiveGreenView combines RDS lifecycle facts with the same deployment's
+// SQL target topology. RDS members may annotate SQL names with slow metadata,
+// but they can neither create a member nor choose its role.
 func effectiveGreenView(s observe.Snapshot) observe.BlueGreenObservation {
 	view := s.RDS.BlueGreen
 	if s.Resource == nil {
+		view.TargetWriter = ""
+		view.TargetMembers = nil
 		return view
 	}
 	if view.DeploymentIdentifier == "" && !view.Checked && !view.FromCache {
 		view.DeploymentIdentifier = s.Resource.Status.BlueGreen.DeploymentIdentifier
 	}
-	if len(view.TargetMembers) > 0 {
-		return view
+	if view.DeploymentIdentifier == "" {
+		view.DeploymentIdentifier = s.Resource.Status.RDS.BlueGreen.DeploymentIdentifier
 	}
+	rdsMembers := view.TargetMembers
+	view.TargetWriter = ""
 	view.TargetMembers = map[string]observe.RDSInstance{}
-	for _, target := range s.Resource.Status.RDS.BlueGreen.TargetMembers {
-		view.TargetMembers[target.Name] = observe.RDSInstance{
-			Status: target.Status, Endpoint: target.Endpoint, Port: target.Port,
-			AZ: target.AZ, DBI: target.DBI,
+	view.GreenWriter = ""
+	view.GreenInstances = view.TargetMembers
+
+	discovery := s.BlueGreenTargetDiscovery
+	if !discovery.DiscoveryAvailable() && !discovery.DiscoveryAttemptedLive() {
+		checkpoint := s.Resource.Status.BlueGreen.TargetDiscovery
+		if checkpoint != nil && checkpoint.DeploymentIdentifier != "" && checkpoint.ObservedAt != nil {
+			discovery = observe.DiscoveryObservation{
+				Ran:                  true,
+				Source:               observe.DiscoverySourceCached,
+				ObservedAt:           checkpoint.ObservedAt.Time,
+				DeploymentIdentifier: checkpoint.DeploymentIdentifier,
+				Writer:               checkpoint.Writer,
+				Readers:              append([]string(nil), checkpoint.Readers...),
+				Endpoints:            copyNameMap(checkpoint.Endpoints),
+				Port:                 checkpoint.Port,
+			}
 		}
 	}
-	view.TargetWriter = s.Resource.Status.RDS.BlueGreen.TargetWriter
-	if len(view.TargetMembers) > 0 {
+	if !discovery.DiscoveryAvailable() || discovery.DeploymentIdentifier == "" ||
+		discovery.DeploymentIdentifier != view.DeploymentIdentifier {
 		return view
 	}
-	for _, coordinate := range s.Resource.Status.BlueGreen.TargetCoordinates {
-		view.TargetMembers[coordinate.Name] = observe.RDSInstance{
-			Endpoint: coordinate.Endpoint, Port: coordinate.Port, DBI: coordinate.DBI,
-		}
-		if coordinate.Role == "writer" {
-			view.TargetWriter = coordinate.Name
+
+	metadata := map[string]observe.RDSInstance{}
+	for name, member := range rdsMembers {
+		metadata[name] = member
+	}
+	if s.Resource.Status.RDS.BlueGreen.DeploymentIdentifier == discovery.DeploymentIdentifier {
+		for _, member := range s.Resource.Status.RDS.BlueGreen.TargetMembers {
+			metadata[member.Name] = observe.RDSInstance{
+				Status: member.Status, Endpoint: member.Endpoint, Port: member.Port,
+				AZ: member.AZ, DBI: member.DBI,
+			}
 		}
 	}
-	if len(view.TargetMembers) > 0 {
+	port := discovery.Port
+	if port <= 0 {
+		port = s.Resource.Spec.Discovery.Port
+	}
+	if port <= 0 {
+		port = 5432
+	}
+	names := append([]string{discovery.Writer}, discovery.Readers...)
+	for _, name := range names {
+		endpoint := discovery.Endpoints[name]
+		if name == "" || endpoint == "" {
+			continue
+		}
+		member := observe.RDSInstance{Endpoint: endpoint, Port: port}
+		if extra, found := metadata[name]; found {
+			member.Status = extra.Status
+			member.AZ = extra.AZ
+			member.DBI = extra.DBI
+		}
+		view.TargetMembers[name] = member
+	}
+	if _, found := view.TargetMembers[discovery.Writer]; !found {
 		return view
 	}
-	// Read compatibility for CRs written before the target-centric status.
-	for _, green := range s.Resource.Status.BlueGreen.Green {
-		view.TargetMembers[green.Name] = observe.RDSInstance{Endpoint: green.Endpoint, Port: green.Port, DBI: green.DBI}
-		if green.Writer {
-			view.TargetWriter = green.Name
-		}
-	}
+	view.TargetWriter = discovery.Writer
+	view.GreenWriter = discovery.Writer
 	return view
+}
+
+func copyNameMap(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for name, value := range in {
+		out[name] = value
+	}
+	return out
 }
 
 func blueGreenTransitionReason(phase v1alpha1.BlueGreenPhase) string {
