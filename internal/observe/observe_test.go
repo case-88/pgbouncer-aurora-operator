@@ -430,6 +430,65 @@ type fakeRDSAPI struct {
 	calls           int
 }
 
+type batchRDSAPI struct {
+	clusters       []rdstypes.DBCluster
+	instances      []rdstypes.DBInstance
+	deployments    []rdstypes.BlueGreenDeployment
+	clusterByARN   map[string]string
+	clusterCalls   int
+	instanceCalls  int
+	blueGreenCalls int
+}
+
+func (f *batchRDSAPI) DescribeDBClusters(_ context.Context, params *rds.DescribeDBClustersInput, _ ...func(*rds.Options)) (*rds.DescribeDBClustersOutput, error) {
+	f.clusterCalls++
+	if len(params.Filters) == 0 {
+		return &rds.DescribeDBClustersOutput{DBClusters: append([]rdstypes.DBCluster(nil), f.clusters...)}, nil
+	}
+	wanted := map[string]bool{}
+	for _, value := range params.Filters[0].Values {
+		wanted[value] = true
+	}
+	var result []rdstypes.DBCluster
+	for _, cluster := range f.clusters {
+		if wanted[aws.ToString(cluster.DBClusterIdentifier)] || wanted[aws.ToString(cluster.DBClusterArn)] {
+			result = append(result, cluster)
+		}
+	}
+	return &rds.DescribeDBClustersOutput{DBClusters: result}, nil
+}
+
+func (f *batchRDSAPI) DescribeDBInstances(_ context.Context, params *rds.DescribeDBInstancesInput, _ ...func(*rds.Options)) (*rds.DescribeDBInstancesOutput, error) {
+	f.instanceCalls++
+	if len(params.Filters) == 0 {
+		return &rds.DescribeDBInstancesOutput{DBInstances: append([]rdstypes.DBInstance(nil), f.instances...)}, nil
+	}
+	wanted := map[string]bool{}
+	for _, value := range params.Filters[0].Values {
+		wanted[value] = true
+	}
+	var result []rdstypes.DBInstance
+	for _, instance := range f.instances {
+		cluster := aws.ToString(instance.DBClusterIdentifier)
+		if wanted[cluster] {
+			result = append(result, instance)
+			continue
+		}
+		for arn, identifier := range f.clusterByARN {
+			if wanted[arn] && identifier == cluster {
+				result = append(result, instance)
+				break
+			}
+		}
+	}
+	return &rds.DescribeDBInstancesOutput{DBInstances: result}, nil
+}
+
+func (f *batchRDSAPI) DescribeBlueGreenDeployments(_ context.Context, _ *rds.DescribeBlueGreenDeploymentsInput, _ ...func(*rds.Options)) (*rds.DescribeBlueGreenDeploymentsOutput, error) {
+	f.blueGreenCalls++
+	return &rds.DescribeBlueGreenDeploymentsOutput{BlueGreenDeployments: append([]rdstypes.BlueGreenDeployment(nil), f.deployments...)}, nil
+}
+
 func (f *fakeRDSAPI) DescribeDBClusters(ctx context.Context, params *rds.DescribeDBClustersInput, _ ...func(*rds.Options)) (*rds.DescribeDBClustersOutput, error) {
 	f.calls++
 	if f.block {
@@ -481,6 +540,139 @@ func rdsTestDiscovery(api RDSAPI, now func() time.Time) *RDSDiscovery {
 	}
 }
 
+func TestObservePeriodicBatchCoalescesSourceDescribes(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	old := metav1.NewTime(now.Add(-DefaultRDSBlueGreenInterval - time.Second))
+	bgFresh := metav1.NewTime(now)
+	api := &batchRDSAPI{
+		clusters: []rdstypes.DBCluster{{
+			DBClusterIdentifier: aws.String("pg-poc"),
+			DBClusterArn:        aws.String("arn:aws:rds:region:acct:cluster:pg-poc"),
+			DBClusterMembers:    []rdstypes.DBClusterMember{{DBInstanceIdentifier: aws.String("db-1"), IsClusterWriter: aws.Bool(true)}},
+		}},
+		instances: []rdstypes.DBInstance{{DBInstanceIdentifier: aws.String("db-1"), DBClusterIdentifier: aws.String("pg-poc"), DBInstanceStatus: aws.String("available")}},
+	}
+	discovery := rdsTestDiscovery(api, func() time.Time { return now })
+	first := *rdsTestResource()
+	first.Namespace, first.Name = "ns", "first"
+	first.Status.RDS.RefreshedAt = &old
+	first.Status.RDS.BluegreenRefreshedAt = &bgFresh
+	second := first
+	second.Name = "second"
+
+	got := discovery.ObservePeriodicBatch(context.Background(), []v1alpha1.PgBouncerAurora{first, second})
+	if len(got) != 2 || got[types.NamespacedName{Namespace: "ns", Name: "first"}].Outcome != RDSOutcomeSuccess {
+		t.Fatalf("batch observations = %#v", got)
+	}
+	if api.clusterCalls != 1 || api.instanceCalls != 1 {
+		t.Fatalf("source describes were not coalesced: clusters=%d instances=%d", api.clusterCalls, api.instanceCalls)
+	}
+	if api.blueGreenCalls != 0 {
+		t.Fatalf("fresh B/G cache must not trigger a deployment list: calls=%d", api.blueGreenCalls)
+	}
+}
+
+func TestObservePeriodicBatchSeparatesUnmappedGreenMembers(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	old := metav1.NewTime(now.Add(-DefaultRDSBlueGreenInterval - time.Second))
+	blueARN := "arn:aws:rds:region:acct:cluster:pg-poc"
+	greenARN := "arn:aws:rds:region:acct:cluster:pg-poc-green"
+	api := &batchRDSAPI{
+		clusterByARN: map[string]string{blueARN: "pg-poc", greenARN: "pg-poc-green"},
+		clusters: []rdstypes.DBCluster{
+			{DBClusterIdentifier: aws.String("pg-poc"), DBClusterArn: aws.String(blueARN), DBClusterMembers: []rdstypes.DBClusterMember{{DBInstanceIdentifier: aws.String("db-1"), IsClusterWriter: aws.Bool(true)}}},
+			{DBClusterIdentifier: aws.String("pg-poc-green"), DBClusterArn: aws.String(greenARN), DBClusterMembers: []rdstypes.DBClusterMember{{DBInstanceIdentifier: aws.String("db-1-green")}, {DBInstanceIdentifier: aws.String("db-extra-green"), IsClusterWriter: aws.Bool(true)}}},
+		},
+		instances: []rdstypes.DBInstance{
+			{DBInstanceIdentifier: aws.String("db-1"), DBClusterIdentifier: aws.String("pg-poc"), Endpoint: &rdstypes.Endpoint{Address: aws.String("db-1.example"), Port: aws.Int32(5432)}},
+			{DBInstanceIdentifier: aws.String("db-1-green"), DBClusterIdentifier: aws.String("pg-poc-green"), Endpoint: &rdstypes.Endpoint{Address: aws.String("db-1-green.example"), Port: aws.Int32(5432)}},
+			{DBInstanceIdentifier: aws.String("db-extra-green"), DBClusterIdentifier: aws.String("pg-poc-green"), Endpoint: &rdstypes.Endpoint{Address: aws.String("db-extra-green.example"), Port: aws.Int32(5432)}},
+		},
+	}
+	api.deployments = []rdstypes.BlueGreenDeployment{{
+		Source: aws.String(blueARN), Target: aws.String(greenARN), Status: aws.String("AVAILABLE"),
+		SwitchoverDetails: []rdstypes.SwitchoverDetail{{
+			SourceMember: aws.String("arn:aws:rds:region:acct:db:db-1"),
+			TargetMember: aws.String("arn:aws:rds:region:acct:db:db-1-green"),
+		}},
+	}}
+	discovery := rdsTestDiscovery(api, func() time.Time { return now })
+	cr := *rdsTestResource()
+	cr.Namespace, cr.Name = "ns", "pg-poc"
+	cr.Status.RDS.RefreshedAt = &old
+	cr.Status.RDS.BluegreenRefreshedAt = &old
+	got := discovery.ObservePeriodicBatch(context.Background(), []v1alpha1.PgBouncerAurora{cr})[types.NamespacedName{Namespace: "ns", Name: "pg-poc"}]
+	if got.Outcome != RDSOutcomeSuccess || !got.BlueGreen.Checked || !got.BlueGreen.Exists {
+		t.Fatalf("batch B/G observation = %+v", got)
+	}
+	if got.BlueGreen.PairsByBlue["db-1"] != "db-1-green" || len(got.BlueGreen.GreenInstances) != 1 {
+		t.Fatalf("mapped green facts = %+v", got.BlueGreen)
+	}
+	if _, ok := got.BlueGreen.UnmappedGreenInstances["db-extra-green"]; !ok {
+		t.Fatalf("unmapped green member was lost: %+v", got.BlueGreen.UnmappedGreenInstances)
+	}
+	if api.clusterCalls != 2 || api.instanceCalls != 2 || api.blueGreenCalls != 1 {
+		t.Fatalf("A->B->C call counts = clusters=%d instances=%d bluegreen=%d", api.clusterCalls, api.instanceCalls, api.blueGreenCalls)
+	}
+}
+
+func TestObservePeriodicBatchMissingSourceClusterFailsWithoutCacheWipe(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	old := metav1.NewTime(now.Add(-DefaultRDSRefreshInterval - time.Second))
+	api := &batchRDSAPI{clusters: []rdstypes.DBCluster{{
+		DBClusterIdentifier: aws.String("pg-poc"),
+		DBClusterMembers:    []rdstypes.DBClusterMember{{DBInstanceIdentifier: aws.String("db-1"), IsClusterWriter: aws.Bool(true)}},
+	}}}
+	discovery := rdsTestDiscovery(api, func() time.Time { return now })
+	first := *rdsTestResource()
+	first.Namespace, first.Name = "ns", "present"
+	first.Status.RDS.RefreshedAt = &old
+	first.Status.RDS.BluegreenRefreshedAt = &metav1.Time{Time: now}
+	second := first
+	second.Name = "missing"
+	second.Spec.Discovery.ClusterName = "not-found"
+	got := discovery.ObservePeriodicBatch(context.Background(), []v1alpha1.PgBouncerAurora{first, second})
+	missing := got[types.NamespacedName{Namespace: "ns", Name: "missing"}]
+	if missing.Outcome != RDSOutcomeFailed || missing.Err != "cluster not found: not-found" {
+		t.Fatalf("missing source cluster = %+v", missing)
+	}
+	priorAt := metav1.NewTime(now.Add(-time.Minute))
+	prior := v1alpha1.RDSCacheStatus{ClusterWriter: "db-old", RefreshedAt: &priorAt}
+	if cached := CacheFromObservation(prior, missing, now); cached.ClusterWriter != "db-old" || !cached.RefreshedAt.Time.Equal(priorAt.Time) {
+		t.Fatalf("failed source observation must preserve cache: %+v", cached)
+	}
+}
+
+func TestObservePeriodicBatchPreservesPartialGreenPair(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	old := metav1.NewTime(now.Add(-DefaultRDSBlueGreenInterval - time.Second))
+	blueARN := "arn:aws:rds:region:acct:cluster:pg-poc"
+	greenARN := "arn:aws:rds:region:acct:cluster:pg-poc-green"
+	api := &batchRDSAPI{
+		clusterByARN: map[string]string{blueARN: "pg-poc", greenARN: "pg-poc-green"},
+		clusters: []rdstypes.DBCluster{
+			{DBClusterIdentifier: aws.String("pg-poc"), DBClusterArn: aws.String(blueARN), DBClusterMembers: []rdstypes.DBClusterMember{{DBInstanceIdentifier: aws.String("db-1"), IsClusterWriter: aws.Bool(true)}}},
+			{DBClusterIdentifier: aws.String("pg-poc-green"), DBClusterArn: aws.String(greenARN), DBClusterMembers: []rdstypes.DBClusterMember{{DBInstanceIdentifier: aws.String("db-1-green"), IsClusterWriter: aws.Bool(true)}}},
+		},
+		instances: []rdstypes.DBInstance{{DBInstanceIdentifier: aws.String("db-1"), DBClusterIdentifier: aws.String("pg-poc")}},
+		deployments: []rdstypes.BlueGreenDeployment{{
+			Source: aws.String(blueARN), Target: aws.String(greenARN), Status: aws.String("SWITCHOVER_IN_PROGRESS"),
+			SwitchoverDetails: []rdstypes.SwitchoverDetail{{
+				SourceMember: aws.String("arn:aws:rds:region:acct:db:db-1"), TargetMember: aws.String("arn:aws:rds:region:acct:db:db-1-green"),
+			}},
+		}},
+	}
+	discovery := rdsTestDiscovery(api, func() time.Time { return now })
+	cr := *rdsTestResource()
+	cr.Namespace, cr.Name = "ns", "pg-poc"
+	cr.Status.RDS.RefreshedAt = &old
+	cr.Status.RDS.BluegreenRefreshedAt = &old
+	got := discovery.ObservePeriodicBatch(context.Background(), []v1alpha1.PgBouncerAurora{cr})[types.NamespacedName{Namespace: "ns", Name: "pg-poc"}]
+	if !got.BlueGreen.Partial || got.BlueGreen.PairsByBlue["db-1"] != "db-1-green" || len(got.BlueGreen.GreenInstances) != 0 {
+		t.Fatalf("partial pair must remain without an incomplete coordinate: %+v", got.BlueGreen)
+	}
+}
+
 // The ticket authority in one walk: grant, Busy while in flight, Skipped
 // inside the per-cluster interval, Skipped inside the global gap across
 // clusters, and grants again once both have elapsed.
@@ -517,6 +709,41 @@ func TestRDSTicketsGrantBusySkip(t *testing.T) {
 	} else {
 		release()
 	}
+}
+
+func TestRDSTicketsBatchIsolatesBusyClusters(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	tickets := &RDSTickets{Now: func() time.Time { return now }}
+	busyRelease, outcome := tickets.TryAcquire("busy", time.Minute)
+	if outcome != "" {
+		t.Fatalf("busy seed grant = %q", outcome)
+	}
+	now = now.Add(time.Second / DefaultRDSRatePerSecond)
+	release, granted, denied := tickets.TryAcquireBatch([]string{"busy", "free"}, 1)
+	if len(granted) != 1 || granted[0] != "free" || denied["busy"] != RDSOutcomeBusy || release == nil {
+		t.Fatalf("batch grant isolation = granted=%v denied=%v", granted, denied)
+	}
+	release()
+	busyRelease()
+}
+
+func TestRDSTicketsBatchChargesMaximumCallCost(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	tickets := &RDSTickets{Now: func() time.Time { return now }}
+	release, granted, denied := tickets.TryAcquireBatch([]string{"c1"}, 5)
+	if len(granted) != 1 || len(denied) != 0 {
+		t.Fatalf("cost seed grant = granted=%v denied=%v", granted, denied)
+	}
+	release()
+	now = now.Add(4 * time.Second / DefaultRDSRatePerSecond)
+	if release, granted, denied = tickets.TryAcquireBatch([]string{"c2"}, 1); release == nil || len(granted) != 0 || denied["c2"] != RDSOutcomeSkipped {
+		t.Fatalf("cost budget must cover five API calls: granted=%v denied=%v", granted, denied)
+	}
+	now = now.Add(time.Second / DefaultRDSRatePerSecond)
+	if release, granted, denied = tickets.TryAcquireBatch([]string{"c2"}, 1); release == nil || len(granted) != 1 || len(denied) != 0 {
+		t.Fatalf("cost budget should expire after five call gaps: granted=%v denied=%v", granted, denied)
+	}
+	release()
 }
 
 func TestRDSObserveMapsControlPlaneFacts(t *testing.T) {

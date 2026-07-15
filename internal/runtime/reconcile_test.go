@@ -241,6 +241,26 @@ type fakeRDSObserver struct {
 	offers      int
 }
 
+type batchRDSObserver struct {
+	batches int
+}
+
+func (f *batchRDSObserver) ObservePeriodic(context.Context, *v1alpha1.PgBouncerAurora) observe.RDSObservation {
+	return observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
+}
+
+func (f *batchRDSObserver) ObservePeriodicBatch(_ context.Context, crs []v1alpha1.PgBouncerAurora) map[types.NamespacedName]observe.RDSObservation {
+	f.batches++
+	result := make(map[types.NamespacedName]observe.RDSObservation, len(crs))
+	for i := range crs {
+		cr := &crs[i]
+		result[types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}] = observe.RDSObservation{
+			Outcome: observe.RDSOutcomeSuccess, ObservedAt: time.Unix(1752300000, 0), Writer: "db-writer",
+		}
+	}
+	return result
+}
+
 func (f *fakeRDSObserver) ObservePeriodic(context.Context, *v1alpha1.PgBouncerAurora) observe.RDSObservation {
 	f.offers++
 	return f.observation
@@ -571,6 +591,30 @@ func TestRDSWorkerFillsStatusRDS(t *testing.T) {
 	}
 	if cache.BluegreenRefreshedAt == nil {
 		t.Fatalf("a live B/G lookup must stamp its own window: %+v", cache)
+	}
+}
+
+func TestRDSWorkerPassesQueuedCRsToOneBatchObserver(t *testing.T) {
+	first := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "first"}}
+	second := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "second"}}
+	c := fake.NewClientBuilder().WithScheme(schedulerScheme(t)).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(first, second).Build()
+	observer := &batchRDSObserver{}
+	worker := &RDSWorker{Client: c, RDS: observer}
+	keys := []types.NamespacedName{{Namespace: "default", Name: "first"}, {Namespace: "default", Name: "second"}}
+	worker.refreshBatch(context.Background(), keys)
+	if observer.batches != 1 {
+		t.Fatalf("batch observer calls = %d, want 1", observer.batches)
+	}
+	for _, key := range keys {
+		cr := &v1alpha1.PgBouncerAurora{}
+		if err := c.Get(context.Background(), key, cr); err != nil {
+			t.Fatalf("get %s: %v", key.Name, err)
+		}
+		if cr.Status.RDS.ClusterWriter != "db-writer" {
+			t.Fatalf("%s cache = %+v", key.Name, cr.Status.RDS)
+		}
 	}
 }
 

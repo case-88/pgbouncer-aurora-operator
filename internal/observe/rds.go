@@ -20,6 +20,7 @@ import (
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/rds"
 	rdstypes "github.com/aws/aws-sdk-go-v2/service/rds/types"
+	"k8s.io/apimachinery/pkg/types"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 )
@@ -68,9 +69,10 @@ type RDSTickets struct {
 	// the default rate (DefaultRDSRatePerSecond).
 	MinGap time.Duration
 
-	mu        sync.Mutex
-	lastGrant time.Time
-	clusters  map[string]*rdsClusterSlot
+	mu            sync.Mutex
+	lastGrant     time.Time
+	lastGrantCost int
+	clusters      map[string]*rdsClusterSlot
 }
 
 type rdsClusterSlot struct {
@@ -84,6 +86,13 @@ type rdsClusterSlot struct {
 // same cluster is in flight, Skipped while the per-cluster minimum
 // interval or the global gap has not elapsed.
 func (t *RDSTickets) TryAcquire(cluster string, minInterval time.Duration) (release func(), outcome string) {
+	return t.tryAcquireCost(cluster, minInterval, 1)
+}
+
+func (t *RDSTickets) tryAcquireCost(cluster string, minInterval time.Duration, cost int) (release func(), outcome string) {
+	if t == nil {
+		return func() {}, ""
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.clusters == nil {
@@ -97,25 +106,115 @@ func (t *RDSTickets) TryAcquire(cluster string, minInterval time.Duration) (rele
 	if slot.inFlight {
 		return nil, RDSOutcomeBusy
 	}
-	now := t.Now()
+	now := t.ticketNow()
 	if !slot.lastGrant.IsZero() && now.Sub(slot.lastGrant) < minInterval {
 		return nil, RDSOutcomeSkipped
 	}
-	gap := t.MinGap
-	if gap <= 0 {
-		gap = time.Second / DefaultRDSRatePerSecond
-	}
+	gap := t.rateGap(t.lastGrantCost)
 	if !t.lastGrant.IsZero() && now.Sub(t.lastGrant) < gap {
 		return nil, RDSOutcomeSkipped
 	}
 	slot.inFlight = true
 	slot.lastGrant = now
 	t.lastGrant = now
+	t.lastGrantCost = cost
 	return func() {
 		t.mu.Lock()
 		defer t.mu.Unlock()
 		slot.inFlight = false
 	}, ""
+}
+
+// TryAcquireBatch reserves one operator-wide grant for a deduplicated set of
+// clusters. Busy clusters are denied individually so one urgent observation
+// cannot starve unrelated CRs. cost is the maximum number of AWS API calls
+// the batch may issue and is charged against the same global rate budget as
+// an urgent observation.
+func (t *RDSTickets) TryAcquireBatch(clusters []string, cost int) (release func(), granted []string, denied map[string]string) {
+	if t == nil {
+		return func() {}, uniqueStrings(clusters), nil
+	}
+	unique := make([]string, 0, len(clusters))
+	seen := map[string]struct{}{}
+	for _, cluster := range clusters {
+		if cluster == "" {
+			continue
+		}
+		if _, ok := seen[cluster]; ok {
+			continue
+		}
+		seen[cluster] = struct{}{}
+		unique = append(unique, cluster)
+	}
+	if len(unique) == 0 {
+		return func() {}, nil, nil
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.clusters == nil {
+		t.clusters = map[string]*rdsClusterSlot{}
+	}
+	now := t.ticketNow()
+	denied = make(map[string]string)
+	for _, cluster := range unique {
+		if slot := t.clusters[cluster]; slot != nil && slot.inFlight {
+			denied[cluster] = RDSOutcomeBusy
+		}
+	}
+	if gap := t.rateGap(t.lastGrantCost); !t.lastGrant.IsZero() && now.Sub(t.lastGrant) < gap {
+		for _, cluster := range unique {
+			if _, busy := denied[cluster]; !busy {
+				denied[cluster] = RDSOutcomeSkipped
+			}
+		}
+		return func() {}, nil, denied
+	}
+	for _, cluster := range unique {
+		if _, blocked := denied[cluster]; blocked {
+			continue
+		}
+		slot := t.clusters[cluster]
+		if slot == nil {
+			slot = &rdsClusterSlot{}
+			t.clusters[cluster] = slot
+		}
+		slot.inFlight = true
+		slot.lastGrant = now
+		granted = append(granted, cluster)
+	}
+	if len(granted) == 0 {
+		return func() {}, nil, denied
+	}
+	t.lastGrant = now
+	t.lastGrantCost = cost
+	return func() {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		for _, cluster := range granted {
+			if slot := t.clusters[cluster]; slot != nil {
+				slot.inFlight = false
+			}
+		}
+	}, granted, denied
+}
+
+func (t *RDSTickets) rateGap(cost int) time.Duration {
+	if cost < 1 {
+		cost = 1
+	}
+	gap := t.MinGap
+	if gap <= 0 {
+		gap = time.Second / DefaultRDSRatePerSecond
+	}
+	return time.Duration(cost) * gap
+}
+
+func (t *RDSTickets) ticketNow() time.Time {
+	if t.Now != nil {
+		return t.Now()
+	}
+	return time.Now()
 }
 
 // RDSDiscovery reads the RDS control plane once per granted ticket and
@@ -167,6 +266,210 @@ func (d *RDSDiscovery) ObservePeriodic(ctx context.Context, cr *v1alpha1.PgBounc
 	return d.observe(ctx, cr, floor, includeBG, false, false)
 }
 
+// ObservePeriodicBatch performs one central periodic observation for all due
+// CRs in this operator's region. Source cluster and instance facts are
+// collected in bulk; when any CR needs its Blue/Green cadence, one deployment
+// list, one target-cluster describe, and one target-instance describe serve
+// every due CR. The returned map keeps the API fact scoped to each CR for
+// independent status writes.
+func (d *RDSDiscovery) ObservePeriodicBatch(ctx context.Context, crs []v1alpha1.PgBouncerAurora) map[types.NamespacedName]RDSObservation {
+	results := make(map[types.NamespacedName]RDSObservation, len(crs))
+	if len(crs) == 0 {
+		return results
+	}
+	now := d.discoveryNow()
+	refreshInterval := d.RefreshInterval
+	if refreshInterval <= 0 {
+		refreshInterval = DefaultRDSRefreshInterval
+	}
+	blueGreenInterval := d.BlueGreenInterval
+	if blueGreenInterval <= 0 {
+		blueGreenInterval = DefaultRDSBlueGreenInterval
+	}
+	type dueCR struct {
+		cr        *v1alpha1.PgBouncerAurora
+		key       types.NamespacedName
+		includeBG bool
+	}
+	due := make([]dueCR, 0, len(crs))
+	clusters := make([]string, 0, len(crs))
+	for i := range crs {
+		cr := &crs[i]
+		key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
+		coreDue := cr.Status.RDS.RefreshedAt == nil || now.Sub(cr.Status.RDS.RefreshedAt.Time) >= refreshInterval
+		bgDue := cr.Status.RDS.BluegreenRefreshedAt == nil || now.Sub(cr.Status.RDS.BluegreenRefreshedAt.Time) >= blueGreenInterval
+		if !coreDue && !bgDue {
+			results[key] = RDSObservation{Outcome: RDSOutcomeSkipped, ObservedAt: now}
+			continue
+		}
+		// A B/G lookup needs the source cluster ARN. Treat its due CR as a
+		// complete source refresh so the A -> B -> C chain stays one pass.
+		includeBG := bgDue
+		due = append(due, dueCR{cr: cr, key: key, includeBG: includeBG})
+		clusters = append(clusters, cr.Spec.Discovery.ClusterName)
+	}
+	if len(due) == 0 {
+		return results
+	}
+	batchCost := 2
+	for _, item := range due {
+		if item.includeBG {
+			batchCost = 5
+			break
+		}
+	}
+	release, granted, denied := d.Tickets.TryAcquireBatch(clusters, batchCost)
+	grantedSet := make(map[string]struct{}, len(granted))
+	for _, cluster := range granted {
+		grantedSet[cluster] = struct{}{}
+	}
+	eligible := make([]dueCR, 0, len(due))
+	for _, item := range due {
+		cluster := item.cr.Spec.Discovery.ClusterName
+		if outcome, blocked := denied[cluster]; blocked {
+			results[item.key] = RDSObservation{Outcome: outcome, ObservedAt: now}
+			continue
+		}
+		if _, ok := grantedSet[cluster]; ok {
+			eligible = append(eligible, item)
+		}
+	}
+	if len(eligible) == 0 {
+		return results
+	}
+	defer release()
+
+	timeout := d.Timeout
+	if timeout <= 0 {
+		timeout = DefaultRDSTimeout
+	}
+	start := now
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	api, err := d.api(callCtx, d.Region)
+	if err != nil {
+		for _, item := range eligible {
+			results[item.key] = batchFailure(callCtx, err, start, d.discoveryNow())
+		}
+		return results
+	}
+
+	eligibleClusters := make([]string, 0, len(eligible))
+	for _, item := range eligible {
+		eligibleClusters = append(eligibleClusters, item.cr.Spec.Discovery.ClusterName)
+	}
+	clusterIDs := uniqueStrings(eligibleClusters)
+	sourceClusters, err := describeClustersBatch(callCtx, api, clusterIDs)
+	if err != nil {
+		for _, item := range eligible {
+			results[item.key] = batchFailure(callCtx, err, start, d.discoveryNow())
+		}
+		return results
+	}
+	sourceInstances, err := describeInstancesBatch(callCtx, api, clusterIDs)
+	if err != nil {
+		for _, item := range eligible {
+			results[item.key] = batchFailure(callCtx, err, start, d.discoveryNow())
+		}
+		return results
+	}
+
+	needsBG := false
+	for _, item := range eligible {
+		needsBG = needsBG || item.includeBG
+	}
+	var deployments []rdstypes.BlueGreenDeployment
+	var bgErr error
+	if needsBG {
+		deployments, bgErr = describeBlueGreenBatch(callCtx, api)
+	}
+	targetARNs := make([]string, 0)
+	deploymentBySource := map[string]rdstypes.BlueGreenDeployment{}
+	for _, item := range eligible {
+		if !item.includeBG {
+			continue
+		}
+		cluster, sourceFound := sourceClusters[item.cr.Spec.Discovery.ClusterName]
+		if !sourceFound {
+			continue
+		}
+		deployment, ok := deploymentForCluster(deployments, aws.ToString(cluster.DBClusterArn))
+		if ok {
+			deploymentBySource[aws.ToString(cluster.DBClusterArn)] = deployment
+			targetARNs = append(targetARNs, aws.ToString(deployment.Target))
+		}
+	}
+	targetClusters := map[string]rdstypes.DBCluster{}
+	targetInstances := map[string][]rdstypes.DBInstance{}
+	if bgErr == nil && len(targetARNs) > 0 {
+		targetClusters, bgErr = describeClustersByARNBatch(callCtx, api, uniqueStrings(targetARNs))
+		if bgErr == nil {
+			targetInstances, bgErr = describeInstancesByClusterBatch(callCtx, api, uniqueStrings(targetARNs))
+		}
+	}
+
+	for _, item := range eligible {
+		clusterName := item.cr.Spec.Discovery.ClusterName
+		blue, sourceFound := sourceClusters[clusterName]
+		if !sourceFound {
+			results[item.key] = RDSObservation{
+				Outcome:    RDSOutcomeFailed,
+				ObservedAt: start,
+				Duration:   d.discoveryNow().Sub(start),
+				Err:        "cluster not found: " + clusterName,
+			}
+			continue
+		}
+		observation := RDSObservation{
+			Outcome:    RDSOutcomeSuccess,
+			ObservedAt: start,
+			Writer:     rdsWriterOf(blue.DBClusterMembers),
+			Instances:  rdsInstancesOf(sourceInstances[clusterName]),
+		}
+		if item.includeBG {
+			if bgErr != nil {
+				observation.BlueGreen.Err = bgErr.Error()
+			} else if aws.ToString(blue.DBClusterArn) == "" {
+				observation.BlueGreen.Err = "cluster ARN unavailable"
+			} else if deployment, ok := deploymentBySource[aws.ToString(blue.DBClusterArn)]; ok {
+				observation.BlueGreen = blueGreenOf(deployment)
+				observation.BlueGreen.Checked = true
+				targetARN := aws.ToString(deployment.Target)
+				target, targetFound := targetClusters[targetARN]
+				observation.BlueGreen.GreenWriter = rdsWriterOf(target.DBClusterMembers)
+				targetIdentifier := aws.ToString(target.DBClusterIdentifier)
+				if !targetFound || targetIdentifier == "" {
+					observation.BlueGreen.Partial = true
+				}
+				mapped := rdsInstancesOf(targetInstances[targetIdentifier])
+				for _, greenName := range observation.BlueGreen.PairsByBlue {
+					if green, ok := mapped[greenName]; ok {
+						if observation.BlueGreen.GreenInstances == nil {
+							observation.BlueGreen.GreenInstances = map[string]RDSInstance{}
+						}
+						observation.BlueGreen.GreenInstances[greenName] = green
+					} else {
+						observation.BlueGreen.Partial = true
+					}
+				}
+				for name, green := range mapped {
+					if !containsValue(observation.BlueGreen.PairsByBlue, name) {
+						if observation.BlueGreen.UnmappedGreenInstances == nil {
+							observation.BlueGreen.UnmappedGreenInstances = map[string]RDSInstance{}
+						}
+						observation.BlueGreen.UnmappedGreenInstances[name] = green
+					}
+				}
+			} else {
+				observation.BlueGreen = BlueGreenObservation{Checked: true}
+			}
+		}
+		observation.Duration = d.discoveryNow().Sub(start)
+		results[item.key] = observation
+	}
+	return results
+}
+
 // ObserveBlueGreenUrgent performs the current-pass supplemental observation
 // for an already-open Blue/Green window. It uses the same ticket authority as
 // the periodic worker but the shorter urgent floor, and always includes the
@@ -207,7 +510,11 @@ func (d *RDSDiscovery) observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 		timeout = DefaultRDSTimeout
 	}
 
-	release, denied := d.Tickets.TryAcquire(cluster, floor)
+	cost := 2
+	if includeBG {
+		cost = 5
+	}
+	release, denied := d.Tickets.tryAcquireCost(cluster, floor, cost)
 	if denied != "" {
 		return RDSObservation{Outcome: denied, ReaderAdmission: readerAdmission, Urgent: urgent}
 	}
@@ -223,6 +530,162 @@ func (d *RDSDiscovery) observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 	observation.ReaderAdmission = readerAdmission
 	observation.Urgent = urgent
 	return observation
+}
+
+func (d *RDSDiscovery) discoveryNow() time.Time {
+	if d.Now != nil {
+		return d.Now()
+	}
+	return time.Now()
+}
+
+func batchFailure(ctx context.Context, err error, started, observed time.Time) RDSObservation {
+	result := rdsFailure(ctx, err)
+	result.ObservedAt = started
+	result.Duration = observed.Sub(started)
+	return result
+}
+
+func uniqueStrings(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	result := make([]string, 0, len(values))
+	for _, value := range values {
+		if value == "" {
+			continue
+		}
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		result = append(result, value)
+	}
+	return result
+}
+
+func containsValue(values map[string]string, wanted string) bool {
+	for _, value := range values {
+		if value == wanted {
+			return true
+		}
+	}
+	return false
+}
+
+func describeClustersBatch(ctx context.Context, api RDSAPI, identifiers []string) (map[string]rdstypes.DBCluster, error) {
+	out, err := describeClustersWithFilter(ctx, api, identifiers)
+	if err != nil {
+		return nil, err
+	}
+	clusters := make(map[string]rdstypes.DBCluster, len(out))
+	for _, cluster := range out {
+		clusters[aws.ToString(cluster.DBClusterIdentifier)] = cluster
+	}
+	return clusters, nil
+}
+
+func describeClustersByARNBatch(ctx context.Context, api RDSAPI, arns []string) (map[string]rdstypes.DBCluster, error) {
+	out, err := describeClustersWithFilter(ctx, api, arns)
+	if err != nil {
+		return nil, err
+	}
+	clusters := make(map[string]rdstypes.DBCluster, len(out))
+	for _, cluster := range out {
+		if arn := aws.ToString(cluster.DBClusterArn); arn != "" {
+			clusters[arn] = cluster
+		}
+		if identifier := aws.ToString(cluster.DBClusterIdentifier); identifier != "" {
+			clusters[identifier] = cluster
+		}
+	}
+	return clusters, nil
+}
+
+func describeClustersWithFilter(ctx context.Context, api RDSAPI, values []string) ([]rdstypes.DBCluster, error) {
+	var result []rdstypes.DBCluster
+	var marker *string
+	for {
+		out, err := api.DescribeDBClusters(ctx, &rds.DescribeDBClustersInput{
+			Filters:    []rdstypes.Filter{{Name: aws.String("db-cluster-id"), Values: values}},
+			Marker:     marker,
+			MaxRecords: aws.Int32(100),
+		})
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, out.DBClusters...)
+		if out.Marker == nil || aws.ToString(out.Marker) == "" {
+			return result, nil
+		}
+		marker = out.Marker
+	}
+}
+
+func describeInstancesBatch(ctx context.Context, api RDSAPI, identifiers []string) (map[string][]rdstypes.DBInstance, error) {
+	out, err := describeInstancesWithFilter(ctx, api, identifiers)
+	if err != nil {
+		return nil, err
+	}
+	instances := make(map[string][]rdstypes.DBInstance)
+	for _, instance := range out {
+		cluster := aws.ToString(instance.DBClusterIdentifier)
+		instances[cluster] = append(instances[cluster], instance)
+	}
+	return instances, nil
+}
+
+func describeInstancesByClusterBatch(ctx context.Context, api RDSAPI, arns []string) (map[string][]rdstypes.DBInstance, error) {
+	return describeInstancesBatch(ctx, api, arns)
+}
+
+func describeInstancesWithFilter(ctx context.Context, api RDSAPI, values []string) ([]rdstypes.DBInstance, error) {
+	var result []rdstypes.DBInstance
+	var marker *string
+	for {
+		out, err := api.DescribeDBInstances(ctx, &rds.DescribeDBInstancesInput{
+			Filters:    []rdstypes.Filter{{Name: aws.String("db-cluster-id"), Values: values}},
+			Marker:     marker,
+			MaxRecords: aws.Int32(100),
+		})
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, out.DBInstances...)
+		if out.Marker == nil || aws.ToString(out.Marker) == "" {
+			return result, nil
+		}
+		marker = out.Marker
+	}
+}
+
+func describeBlueGreenBatch(ctx context.Context, api RDSAPI) ([]rdstypes.BlueGreenDeployment, error) {
+	var result []rdstypes.BlueGreenDeployment
+	var marker *string
+	for {
+		out, err := api.DescribeBlueGreenDeployments(ctx, &rds.DescribeBlueGreenDeploymentsInput{
+			Marker:     marker,
+			MaxRecords: aws.Int32(100),
+		})
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, out.BlueGreenDeployments...)
+		if out.Marker == nil || aws.ToString(out.Marker) == "" {
+			return result, nil
+		}
+		marker = out.Marker
+	}
+}
+
+func deploymentForCluster(deployments []rdstypes.BlueGreenDeployment, clusterARN string) (rdstypes.BlueGreenDeployment, bool) {
+	if clusterARN == "" {
+		return rdstypes.BlueGreenDeployment{}, false
+	}
+	for _, deployment := range deployments {
+		if aws.ToString(deployment.Source) == clusterARN || aws.ToString(deployment.Target) == clusterARN {
+			return deployment, true
+		}
+	}
+	return rdstypes.BlueGreenDeployment{}, false
 }
 
 func (d *RDSDiscovery) describe(ctx context.Context, cluster, region string, includeBG bool) RDSObservation {

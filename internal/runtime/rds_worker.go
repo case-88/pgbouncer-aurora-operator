@@ -71,12 +71,12 @@ func (w *RDSWorker) Offer(crs []v1alpha1.PgBouncerAurora) {
 	}
 }
 
-// Start drains one CR at a time. Each completed or denied observation clears
-// its pending key, letting a later scheduler tick offer the next periodic
-// attempt without retaining background retry state here.
+// Start drains all currently queued CRs as one batch. Each completed or denied
+// observation clears its pending key, letting a later scheduler tick offer the
+// next periodic attempt without retaining background retry state here.
 func (w *RDSWorker) Start(ctx context.Context) error {
 	for {
-		key, ok := w.take()
+		keys, ok := w.takeBatch()
 		if !ok {
 			select {
 			case <-ctx.Done():
@@ -85,26 +85,28 @@ func (w *RDSWorker) Start(ctx context.Context) error {
 			}
 			continue
 		}
-		w.refresh(ctx, key)
-		w.done(key)
+		w.refreshBatch(ctx, keys)
+		w.doneBatch(keys)
 	}
 }
 
-func (w *RDSWorker) take() (types.NamespacedName, bool) {
+func (w *RDSWorker) takeBatch() ([]types.NamespacedName, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if len(w.queue) == 0 {
-		return types.NamespacedName{}, false
+		return nil, false
 	}
-	key := w.queue[0]
-	w.queue = w.queue[1:]
-	return key, true
+	keys := append([]types.NamespacedName(nil), w.queue...)
+	w.queue = nil
+	return keys, true
 }
 
-func (w *RDSWorker) done(key types.NamespacedName) {
+func (w *RDSWorker) doneBatch(keys []types.NamespacedName) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	delete(w.pending, key)
+	for _, key := range keys {
+		delete(w.pending, key)
+	}
 }
 
 func (w *RDSWorker) wait() <-chan struct{} {
@@ -117,33 +119,63 @@ func (w *RDSWorker) wait() <-chan struct{} {
 }
 
 func (w *RDSWorker) refresh(ctx context.Context, key types.NamespacedName) {
-	if w.Client == nil || w.RDS == nil {
+	w.refreshBatch(ctx, []types.NamespacedName{key})
+}
+
+func (w *RDSWorker) refreshBatch(ctx context.Context, keys []types.NamespacedName) {
+	if w.Client == nil || w.RDS == nil || len(keys) == 0 {
 		return
 	}
-	logger := log.Log.WithName("observe.rds").WithValues("cr", key.Name)
-	cr := &v1alpha1.PgBouncerAurora{}
-	if err := w.Client.Get(ctx, key, cr); err != nil {
-		if !apierrors.IsNotFound(err) {
-			logger.Error(err, "rds worker: read cr")
+	crs := make([]v1alpha1.PgBouncerAurora, 0, len(keys))
+	loaded := make(map[types.NamespacedName]*v1alpha1.PgBouncerAurora, len(keys))
+	for _, key := range keys {
+		cr := &v1alpha1.PgBouncerAurora{}
+		if err := w.Client.Get(ctx, key, cr); err != nil {
+			if !apierrors.IsNotFound(err) {
+				log.Log.WithName("observe.rds").WithValues("cr", key.Name).Error(err, "rds worker: read cr")
+			}
+			continue
 		}
-		return
+		if !w.claimHeld(key, cr.UID) {
+			continue
+		}
+		crs = append(crs, *cr)
+		loaded[key] = cr
 	}
-	if !w.claimHeld(key, cr.UID) {
+	if len(crs) == 0 {
 		return
 	}
 
-	observation := w.RDS.ObservePeriodic(ctx, cr)
-	// The RDS call is bounded but may take long enough for ownership to be
-	// handed off. Never let a former holder publish its cached result.
-	if !w.claimHeld(key, cr.UID) {
-		return
+	observations := make(map[types.NamespacedName]observe.RDSObservation, len(crs))
+	if batch, ok := w.RDS.(observe.RDSBatchPeriodicObserver); ok {
+		observations = batch.ObservePeriodicBatch(ctx, crs)
+	} else {
+		// Compatibility path for test fakes and alternate observers. Production
+		// RDSDiscovery implements the batch interface above.
+		for i := range crs {
+			cr := &crs[i]
+			key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
+			observations[key] = w.RDS.ObservePeriodic(ctx, cr)
+		}
 	}
-	cacheWrite, err := apply.WriteRDSCache(ctx, w.Client, cr, observation)
-	if err != nil {
-		logger.Error(err, "rds worker: write cache")
-		return
+	for key, cr := range loaded {
+		observation, ok := observations[key]
+		if !ok {
+			continue
+		}
+		logger := log.Log.WithName("observe.rds").WithValues("cr", key.Name)
+		// The RDS call is bounded but may take long enough for ownership to be
+		// handed off. Never let a former holder publish its cached result.
+		if !w.claimHeld(key, cr.UID) {
+			continue
+		}
+		cacheWrite, err := apply.WriteRDSCache(ctx, w.Client, cr, observation)
+		if err != nil {
+			logger.Error(err, "rds worker: write cache")
+			continue
+		}
+		logging.Emit(logger, observe.RDSCallEvents(cacheWrite.Prior, observation, cacheWrite.Next))
 	}
-	logging.Emit(logger, observe.RDSCallEvents(cacheWrite.Prior, observation, cacheWrite.Next))
 }
 
 func (w *RDSWorker) claimHeld(key types.NamespacedName, uid types.UID) bool {

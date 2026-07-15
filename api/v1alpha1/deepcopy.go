@@ -371,6 +371,10 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 		out.BlueGreen.Green = make([]GreenInstanceStatus, len(in.BlueGreen.Green))
 		copy(out.BlueGreen.Green, in.BlueGreen.Green)
 	}
+	if in.BlueGreen.UnmappedGreen != nil {
+		out.BlueGreen.UnmappedGreen = make([]GreenInstanceStatus, len(in.BlueGreen.UnmappedGreen))
+		copy(out.BlueGreen.UnmappedGreen, in.BlueGreen.UnmappedGreen)
+	}
 	if in.BlueGreen.Mappings != nil {
 		out.BlueGreen.Mappings = make([]BlueGreenMappingStatus, len(in.BlueGreen.Mappings))
 		copy(out.BlueGreen.Mappings, in.BlueGreen.Mappings)
@@ -411,6 +415,10 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 				out.RDS.BlueGreen.Mappings[i].ObservedAt = &value
 			}
 		}
+	}
+	if in.RDS.BlueGreen.UnmappedGreen != nil {
+		out.RDS.BlueGreen.UnmappedGreen = make([]RDSInstanceStatus, len(in.RDS.BlueGreen.UnmappedGreen))
+		copy(out.RDS.BlueGreen.UnmappedGreen, in.RDS.BlueGreen.UnmappedGreen)
 	}
 	if in.OperatorClaim.ClaimedAt != nil {
 		out.OperatorClaim.ClaimedAt = in.OperatorClaim.ClaimedAt.DeepCopy()

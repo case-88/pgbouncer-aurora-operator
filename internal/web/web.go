@@ -390,6 +390,7 @@ const statusHTML = `<!doctype html>
     h2 { font-size: 19px; letter-spacing: -.015em; }
     h3 { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; color: var(--muted); font-size: 12px; font-weight: 760; letter-spacing: .09em; text-transform: uppercase; }
     h3::before { content: ""; width: 14px; height: 2px; border-radius: 1px; background: var(--accent); }
+    h4 { margin: 14px 0 8px; color: var(--muted); font-size: 12px; font-weight: 760; letter-spacing: .09em; text-transform: uppercase; }
     .subtitle { margin-top: 8px; color: var(--muted); font-size: 14px; }
     .toolbar { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; justify-content: flex-end; }
     button { border: 1px solid var(--line); border-radius: 999px; padding: 8px 12px; background: var(--panel); color: var(--ink); cursor: pointer; font: 700 13px inherit; }
@@ -562,6 +563,8 @@ const statusHTML = `<!doctype html>
           if (isTransition(status)) parts.push(value(transition.scenario) + " " + value(transition.phase));
           if (isFallback(status)) parts.push("fallback " + value(fallback.phase));
           if (blueGreen.phase && blueGreen.phase !== "Completed") parts.push("b/g " + value(blueGreen.phase));
+          var unmappedCount = array(blueGreen.unmappedGreen).length;
+          if (unmappedCount) parts.push("unmapped green " + unmappedCount);
           parts.push("gen W" + value(object(desired.writer).generation, "0") + " / R" + value(object(desired.reader).generation, "0"));
           return '<button type="button" class="cluster ' + (resourceKey(item) === state.selected ? "selected" : "") + '" data-key="' + escapeHTML(resourceKey(item)) + '">' +
             '<div class="cluster-top"><span class="cluster-name">' + escapeHTML(item.name) + '</span><span class="pill ' + stateInfo.kind + '">' + escapeHTML(stateInfo.label) + '</span></div>' +
@@ -632,6 +635,10 @@ const statusHTML = `<!doctype html>
         var blueGreenTable = blueGreenMappings.length ? '<table><thead><tr><th>Blue</th><th>Blue endpoint</th><th>Blue role</th><th>Green</th><th>Green address</th><th>Green role</th><th>Source</th><th>Reachable</th></tr></thead><tbody>' + blueGreenMappings.map(function (mapping) {
           return '<tr><td>' + escapeHTML(value(mapping.blueInstance)) + '</td><td>' + escapeHTML(value(mapping.blueEndpoint)) + ':' + escapeHTML(value(mapping.bluePort)) + '</td><td>' + escapeHTML(value(mapping.blueRole, mapping.role)) + '</td><td>' + escapeHTML(value(mapping.greenInstance)) + '</td><td>' + escapeHTML(value(mapping.greenAddress, mapping.greenEndpoint) + ':' + value(mapping.greenPort)) + '</td><td>' + escapeHTML(value(mapping.greenRole, mapping.role)) + '</td><td>' + escapeHTML(value(mapping.coordinateSource)) + '</td><td>' + escapeHTML(mapping.reachable ? 'yes' : 'no') + '</td></tr>';
         }).join('') + '</tbody></table>' : '<div class="empty">No Blue/Green mapping is available.</div>';
+        var unmappedGreen = array(blueGreen.unmappedGreen);
+        var unmappedGreenSection = unmappedGreen.length ? '<h4>Unmapped Green members (' + unmappedGreen.length + ')</h4><table><thead><tr><th>Green member</th><th>Endpoint</th><th>Port</th><th>DBI</th><th>Writer</th></tr></thead><tbody>' + unmappedGreen.map(function (member) {
+          return '<tr><td>' + escapeHTML(value(member.name)) + '</td><td>' + escapeHTML(value(member.endpoint)) + '</td><td>' + escapeHTML(value(member.port)) + '</td><td>' + escapeHTML(value(member.dbi)) + '</td><td>' + escapeHTML(member.writer ? 'yes' : 'no') + '</td></tr>';
+        }).join('') + '</tbody></table>' : '';
         target.innerHTML = '<div class="detail-head"><div><h2>' + escapeHTML(item.name) + '</h2><div class="detail-meta">' + escapeHTML(item.namespace) + ' / spec generation ' + escapeHTML(value(item.generation, "0")) + ' / observed ' + escapeHTML(value(item.observedGeneration, "0")) + '</div></div><span class="pill ' + stateInfo.kind + '">' + escapeHTML(stateInfo.label) + '</span></div>' +
           '<section class="section"><h3>Topology and active transition</h3><div class="cards">' +
             card("Confidence", escapeHTML(value(topology.confidence)), "large") +
@@ -654,7 +661,7 @@ const statusHTML = `<!doctype html>
             card("Agent upgrade", escapeHTML(value(upgrade.phase)) + '<br><span class="detail-meta">' + escapeHTML(value(upgrade.policy)) + '</span>', "large") +
             card("Upgrade target", escapeHTML(value(upgrade.targetImage))) +
             card("Upgrade block", escapeHTML(value(upgrade.blockedReason))) +
-          '</div><div class="section"><h3>Blue/Green coordinate mapping</h3><div class="detail-meta">Green writer: ' + escapeHTML(value(blueGreen.writableGreenWriter && blueGreen.writableGreenWriter.name)) + ' / RDS status: ' + escapeHTML(value(object(status.rds).blueGreen && object(status.rds).blueGreen.status)) + '</div>' + blueGreenTable + '</div></section>' +
+          '</div><div class="section"><h3>Blue/Green coordinate mapping</h3><div class="detail-meta">Green writer: ' + escapeHTML(value(blueGreen.writableGreenWriter && blueGreen.writableGreenWriter.name)) + ' / RDS status: ' + escapeHTML(value(object(status.rds).blueGreen && object(status.rds).blueGreen.status)) + '</div>' + blueGreenTable + unmappedGreenSection + '</div></section>' +
           renderRDS(status.rds, status.rdsObservation) +
           '<section class="section"><h3>Conditions</h3>' + renderConditions(status.conditions) + '</section>';
       }

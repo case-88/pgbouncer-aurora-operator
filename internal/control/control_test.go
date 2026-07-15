@@ -2341,6 +2341,38 @@ func TestBlueGreenSwitchPrefersVerifiedIP(t *testing.T) {
 	}
 }
 
+func TestBlueGreenPartialViewDoesNotPublishSwitch(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.RDS = observe.RDSObservation{
+			Outcome: observe.RDSOutcomeSuccess,
+			BlueGreen: observe.BlueGreenObservation{
+				Checked: true, Exists: true, Partial: true, Status: "SWITCHOVER_IN_PROGRESS",
+				PairsByBlue: map[string]string{"db-1": "db-1-green", "db-2": "db-2-green"},
+				GreenWriter: "db-1-green",
+				GreenInstances: map[string]observe.RDSInstance{
+					"db-1-green": {Endpoint: "db-1-green.example", Port: 5432},
+				},
+			},
+		}
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.Target.Publish || hasTestHost(verdict.Reader.Desired.BackendHosts, "db-1-green.example") || hasTestHost(verdict.Reader.Desired.BackendHosts, "db-2-green.example") {
+		t.Fatalf("partial B/G coordinates must not publish a green switch: %+v", verdict)
+	}
+	if verdict.Phase != v1alpha1.BlueGreenConfirmed {
+		t.Fatalf("partial B/G phase = %q, want Confirmed: %+v", verdict.Phase, verdict)
+	}
+}
+
+func hasTestHost(hosts []string, wanted string) bool {
+	for _, host := range hosts {
+		if host == wanted {
+			return true
+		}
+	}
+	return false
+}
+
 // The hold releases when the green writer opens for writes (source 2):
 // the committed hold becomes a resume generation, config untouched.
 func TestBlueGreenHoldReleasesWhenGreenOpens(t *testing.T) {

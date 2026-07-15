@@ -46,6 +46,14 @@ type RDSPeriodicObserver interface {
 	ObservePeriodic(ctx context.Context, cr *v1alpha1.PgBouncerAurora) RDSObservation
 }
 
+// RDSBatchPeriodicObserver is the optional central-worker path. A batch is
+// already scoped to one operator region, so the implementation may combine
+// due CRs into one source/target describe set without changing the per-CR
+// status projection at the caller.
+type RDSBatchPeriodicObserver interface {
+	ObservePeriodicBatch(ctx context.Context, crs []v1alpha1.PgBouncerAurora) map[types.NamespacedName]RDSObservation
+}
+
 // ReaderAdmissionRDSObserver is an optional urgent-read capability. The window
 // observer remains sufficient for tests and for any future source that cannot
 // make an inline admission read.
@@ -460,21 +468,30 @@ func (o Observer) cachedBlueGreen(cr *v1alpha1.PgBouncerAurora, now time.Time) (
 		FromCache: true,
 		Exists:    cache.BlueGreen.Exists,
 		Status:    cache.BlueGreen.Status,
+		Partial:   cache.BlueGreen.Partial,
 	}
-	if len(cache.BlueGreen.Mappings) == 0 {
-		return view, true
-	}
-	view.PairsByBlue = make(map[string]string, len(cache.BlueGreen.Mappings))
-	view.GreenInstances = make(map[string]RDSInstance, len(cache.BlueGreen.Mappings))
-	for _, mapping := range cache.BlueGreen.Mappings {
-		view.PairsByBlue[mapping.BlueInstance] = mapping.GreenInstance
-		view.GreenInstances[mapping.GreenInstance] = RDSInstance{
-			Endpoint: mapping.GreenEndpoint,
-			Port:     mapping.GreenPort,
-			DBI:      mapping.GreenDBI,
+	if len(cache.BlueGreen.Mappings) > 0 {
+		view.PairsByBlue = make(map[string]string, len(cache.BlueGreen.Mappings))
+		view.GreenInstances = make(map[string]RDSInstance, len(cache.BlueGreen.Mappings))
+		for _, mapping := range cache.BlueGreen.Mappings {
+			view.PairsByBlue[mapping.BlueInstance] = mapping.GreenInstance
+			view.GreenInstances[mapping.GreenInstance] = RDSInstance{
+				Endpoint: mapping.GreenEndpoint,
+				Port:     mapping.GreenPort,
+				DBI:      mapping.GreenDBI,
+			}
+			if mapping.GreenRole == "writer" || (mapping.GreenRole == "" && mapping.Role == "writer") {
+				view.GreenWriter = mapping.GreenInstance
+			}
 		}
-		if mapping.GreenRole == "writer" || (mapping.GreenRole == "" && mapping.Role == "writer") {
-			view.GreenWriter = mapping.GreenInstance
+	}
+	for _, instance := range cache.BlueGreen.UnmappedGreen {
+		if view.UnmappedGreenInstances == nil {
+			view.UnmappedGreenInstances = map[string]RDSInstance{}
+		}
+		view.UnmappedGreenInstances[instance.Name] = RDSInstance{
+			Status: instance.Status, Endpoint: instance.Endpoint, Port: instance.Port,
+			AZ: instance.AZ, DBI: instance.DBI,
 		}
 	}
 	return view, true
@@ -504,9 +521,11 @@ func CacheFromObservation(prior v1alpha1.RDSCacheStatus, obs RDSObservation, now
 	}
 	if obs.BlueGreen.Checked && !obs.BlueGreen.FromCache {
 		next.BlueGreen = v1alpha1.RDSCacheBlueGreenStatus{
-			Exists:   obs.BlueGreen.Exists,
-			Status:   obs.BlueGreen.Status,
-			Mappings: cacheBlueGreenMappings(obs),
+			Exists:        obs.BlueGreen.Exists,
+			Status:        obs.BlueGreen.Status,
+			Partial:       obs.BlueGreen.Partial,
+			Mappings:      cacheBlueGreenMappings(obs),
+			UnmappedGreen: cacheUnmappedGreen(obs),
 		}
 		next.BluegreenRefreshedAt = &metav1.Time{Time: observedAt}
 	}
@@ -670,6 +689,26 @@ func cacheBlueGreenMappings(obs RDSObservation) []v1alpha1.BlueGreenMappingStatu
 		})
 	}
 	return mappings
+}
+
+func cacheUnmappedGreen(obs RDSObservation) []v1alpha1.RDSInstanceStatus {
+	if len(obs.BlueGreen.UnmappedGreenInstances) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(obs.BlueGreen.UnmappedGreenInstances))
+	for name := range obs.BlueGreen.UnmappedGreenInstances {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]v1alpha1.RDSInstanceStatus, 0, len(names))
+	for _, name := range names {
+		instance := obs.BlueGreen.UnmappedGreenInstances[name]
+		out = append(out, v1alpha1.RDSInstanceStatus{
+			Name: name, Status: instance.Status, Endpoint: instance.Endpoint, Port: instance.Port,
+			AZ: instance.AZ, DBI: instance.DBI,
+		})
+	}
+	return out
 }
 
 func instancesFromCache(cached map[string]v1alpha1.RDSInstanceStatus) map[string]RDSInstance {
@@ -1017,13 +1056,23 @@ type BlueGreenObservation struct {
 	Err       string
 	Exists    bool
 	Status    string
+	// Partial means the deployment was found but one or more target cluster
+	// or target instance facts were missing from the same response set. The
+	// pair metadata remains intact for status, but control must not switch on
+	// an incomplete coordinate set.
+	Partial bool
 	// PairsByBlue maps blue instance names to their green counterparts.
 	PairsByBlue map[string]string
 	GreenWriter string
 	// GreenInstances carries the green-side control-plane facts (endpoint,
 	// port, DBI physical identity) keyed by green instance name — the
-	// coordinates the blue/green scenario switches to.
+	// coordinates the blue/green scenario switches to. It contains only
+	// members with an explicit SwitchoverDetails pair.
 	GreenInstances map[string]RDSInstance
+	// UnmappedGreenInstances contains target-cluster members that AWS returned
+	// but did not pair with a blue source member. They are durable evidence for
+	// status and later SQL/monitor admission, never direct switch coordinates.
+	UnmappedGreenInstances map[string]RDSInstance
 }
 
 // WorkloadObservation is the two Deployments and their Pods. Err carries a

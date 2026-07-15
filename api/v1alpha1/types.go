@@ -684,6 +684,9 @@ type BlueGreenStatus struct {
 	// recover them without waiting for the next refresh. These are durable
 	// observation facts, not a stale topology cache.
 	Green []GreenInstanceStatus `json:"green,omitempty"`
+	// UnmappedGreen contains target members that have no blue source pair.
+	// They are observable but are admitted only after the B/G window closes.
+	UnmappedGreen []GreenInstanceStatus `json:"unmappedGreen,omitempty"`
 	// Mappings is the human-readable blue-to-green coordinate table. It is
 	// projected from the RDS pair map and the latest direct monitor result.
 	Mappings []BlueGreenMappingStatus `json:"mappings,omitempty"`
@@ -781,6 +784,7 @@ type RDSCacheStatus struct {
 // same-named replacement does not by itself change a reader host list or
 // force a ConfigMap generation when its hostname is unchanged.
 type RDSInstanceStatus struct {
+	Name     string `json:"name,omitempty"`
 	Status   string `json:"status,omitempty"`
 	Endpoint string `json:"endpoint,omitempty"`
 	Port     int32  `json:"port,omitempty"`
@@ -792,9 +796,11 @@ type RDSInstanceStatus struct {
 // contain only RDS coordinates; monitor-derived address and reachability facts
 // belong to BlueGreenStatus.Mappings.
 type RDSCacheBlueGreenStatus struct {
-	Exists   bool                     `json:"exists,omitempty"`
-	Status   string                   `json:"status,omitempty"`
-	Mappings []BlueGreenMappingStatus `json:"mappings,omitempty"`
+	Exists        bool                     `json:"exists,omitempty"`
+	Status        string                   `json:"status,omitempty"`
+	Partial       bool                     `json:"partial,omitempty"`
+	Mappings      []BlueGreenMappingStatus `json:"mappings,omitempty"`
+	UnmappedGreen []RDSInstanceStatus      `json:"unmappedGreen,omitempty"`
 }
 
 // AgentUpgradeStatus projects the upgrade scenario.

@@ -432,7 +432,8 @@ func decideReaderMembers(s observe.Snapshot, current map[string]string, failover
 	pendingExpired := map[string]bool{}
 	if discoveryLive {
 		for _, name := range s.Discovery.Readers {
-			if name == "" || name == s.Discovery.Writer || greenClonePattern.MatchString(name) {
+			if name == "" || name == s.Discovery.Writer ||
+				(greenClonePattern.MatchString(name) && !greenCloneAdmissionAllowed(s, name)) {
 				continue
 			}
 			discovered[name] = true
@@ -621,7 +622,7 @@ func readerAdmissionAllowed(s observe.Snapshot, name string, failover WriterVerd
 	}
 	// Transient blue/green clone names (`*-green-xxxxxx`) appear in discovery
 	// mid-switchover. Blue/green owns their deliberate coordinates.
-	if greenClonePattern.MatchString(name) {
+	if greenClonePattern.MatchString(name) && !greenCloneAdmissionAllowed(s, name) {
 		return false
 	}
 	// The open failover window owns its old writer's return, so the general
@@ -630,6 +631,26 @@ func readerAdmissionAllowed(s observe.Snapshot, name string, failover WriterVerd
 		return false
 	}
 	return readerConfirmed(s, name, health)
+}
+
+// greenCloneAdmissionAllowed is the handoff from the Blue/Green owner to the
+// ordinary reader scenario. A target-only Green member is never eligible
+// before the switch window closes. After completion, it must still be present
+// in the durable unmapped-member facts; SQL discovery and monitor health then
+// provide the normal reader admission proof.
+func greenCloneAdmissionAllowed(s observe.Snapshot, name string) bool {
+	if s.Resource == nil || s.Resource.Status.BlueGreen.Source != "" {
+		return false
+	}
+	if _, ok := s.RDS.BlueGreen.UnmappedGreenInstances[name]; ok {
+		return true
+	}
+	for _, instance := range s.Resource.Status.BlueGreen.UnmappedGreen {
+		if instance.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 // readerMembershipEvents reports the reader list edits this pass decided —

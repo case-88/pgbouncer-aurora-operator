@@ -132,6 +132,7 @@ func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict) v1alpha1.BlueGreen
 		CommittedCoordinate: bg.Committed,
 		ReturnMode:          bg.ReturnMode,
 		Green:               reportGreen(s),
+		UnmappedGreen:       reportUnmappedGreen(s),
 		Mappings:            reportGreenMappings(s),
 		WritableGreenWriter: reportWritableGreenWriter(s, bg),
 	}
@@ -140,6 +141,34 @@ func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict) v1alpha1.BlueGreen
 		status.SwitchedAt = &switchedAt
 	}
 	return status
+}
+
+func reportUnmappedGreen(s observe.Snapshot) []v1alpha1.GreenInstanceStatus {
+	view := s.RDS.BlueGreen
+	fresh := liveRDS(s)
+	if (fresh || view.FromCache) && view.Checked && (!view.Exists || len(view.UnmappedGreenInstances) == 0) {
+		return nil
+	}
+	if !(fresh || view.FromCache) || !view.Exists || len(view.UnmappedGreenInstances) == 0 {
+		if s.Resource == nil {
+			return nil
+		}
+		return append([]v1alpha1.GreenInstanceStatus(nil), s.Resource.Status.BlueGreen.UnmappedGreen...)
+	}
+	names := make([]string, 0, len(view.UnmappedGreenInstances))
+	for name := range view.UnmappedGreenInstances {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]v1alpha1.GreenInstanceStatus, 0, len(names))
+	for _, name := range names {
+		instance := view.UnmappedGreenInstances[name]
+		out = append(out, v1alpha1.GreenInstanceStatus{
+			Name: name, Endpoint: instance.Endpoint, Port: instance.Port,
+			DBI: instance.DBI, Writer: name == view.GreenWriter,
+		})
+	}
+	return out
 }
 
 func reportGreenMappings(s observe.Snapshot) []v1alpha1.BlueGreenMappingStatus {

@@ -309,7 +309,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	// Source 0 stays queryable reporting COMPLETED until the deployment is
 	// deleted, so its explicit COMPLETED alone also allows the return.
 	source0Completed := source0 == blueGreenCompleted
-	rdsVanished := fresh && view.Checked && (view.Exists && view.Status == blueGreenCompleted || !view.Exists)
+	rdsVanished := fresh && view.Checked && !view.Partial && (view.Exists && view.Status == blueGreenCompleted || !view.Exists)
 	if !claimed && (rdsVanished || source0Completed) {
 		return returnToSource(s, verdict, health)
 	}
@@ -328,6 +328,12 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 // resolves, the window stays Confirmed: open (suppressing failover) but
 // not moving.
 func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.BlueGreenObservation, health HealthVerdict) BlueGreenVerdict {
+	if view.Partial {
+		// A live deployment with missing target facts is evidence of an
+		// incomplete read, not permission to switch to the subset we received.
+		verdict.Phase = v1alpha1.BlueGreenConfirmed
+		return verdict
+	}
 	green, ok := view.GreenInstances[view.GreenWriter]
 	if view.GreenWriter == "" || !ok || green.Endpoint == "" {
 		verdict.Phase = v1alpha1.BlueGreenConfirmed

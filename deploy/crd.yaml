@@ -5217,6 +5217,24 @@ spec:
                       - name
                       type: object
                     type: array
+                  unmappedGreen:
+                    items:
+                      properties:
+                        dbi:
+                          type: string
+                        endpoint:
+                          type: string
+                        name:
+                          type: string
+                        port:
+                          format: int32
+                          type: integer
+                        writer:
+                          type: boolean
+                      required:
+                      - name
+                      type: object
+                    type: array
                   mappings:
                     items:
                       properties:
@@ -5413,6 +5431,8 @@ spec:
                     properties:
                       exists:
                         type: boolean
+                      partial:
+                        type: boolean
                       mappings:
                         items:
                           properties:
@@ -5445,6 +5465,26 @@ spec:
                           - greenInstance
                           type: object
                         type: array
+                      unmappedGreen:
+                        items:
+                          properties:
+                            az:
+                              type: string
+                            dbi:
+                              type: string
+                            endpoint:
+                              type: string
+                            name:
+                              type: string
+                            port:
+                              format: int32
+                              type: integer
+                            status:
+                              type: string
+                          required:
+                          - name
+                          type: object
+                        type: array
                       status:
                         type: string
                     type: object
@@ -5461,6 +5501,8 @@ spec:
                         dbi:
                           type: string
                         endpoint:
+                          type: string
+                        name:
                           type: string
                         port:
                           format: int32
