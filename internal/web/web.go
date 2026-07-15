@@ -545,6 +545,10 @@ const statusHTML = `<!doctype html>
         var upgrade = object(status.agentUpgrade);
         var stateInfo = resourceState(status);
         var conflicts = array(topology.conflicts);
+        var blueGreenMappings = array(blueGreen.mappings);
+        var blueGreenTable = blueGreenMappings.length ? '<table><thead><tr><th>Blue</th><th>Blue endpoint</th><th>Green</th><th>Green address</th><th>Role</th><th>Source</th><th>Reachable</th></tr></thead><tbody>' + blueGreenMappings.map(function (mapping) {
+          return '<tr><td>' + escapeHTML(value(mapping.blueInstance)) + '</td><td>' + escapeHTML(value(mapping.blueEndpoint)) + ':' + escapeHTML(value(mapping.bluePort)) + '</td><td>' + escapeHTML(value(mapping.greenInstance)) + '</td><td>' + escapeHTML(value(mapping.greenAddress, mapping.greenEndpoint) + ':' + value(mapping.greenPort)) + '</td><td>' + escapeHTML(value(mapping.role)) + '</td><td>' + escapeHTML(value(mapping.coordinateSource)) + '</td><td>' + escapeHTML(mapping.reachable ? 'yes' : 'no') + '</td></tr>';
+        }).join('') + '</tbody></table>' : '<div class="empty">No Blue/Green mapping is available.</div>';
         target.innerHTML = '<div class="detail-head"><div><h2>' + escapeHTML(item.name) + '</h2><div class="detail-meta">' + escapeHTML(item.namespace) + ' / spec generation ' + escapeHTML(value(item.generation, "0")) + ' / observed ' + escapeHTML(value(item.observedGeneration, "0")) + '</div></div><span class="pill ' + stateInfo.kind + '">' + escapeHTML(stateInfo.label) + '</span></div>' +
           '<section class="section"><h3>Topology and active transition</h3><div class="cards">' +
             card("Confidence", escapeHTML(value(topology.confidence)), "large") +
@@ -567,7 +571,7 @@ const statusHTML = `<!doctype html>
             card("Agent upgrade", escapeHTML(value(upgrade.phase)) + '<br><span class="detail-meta">' + escapeHTML(value(upgrade.policy)) + '</span>', "large") +
             card("Upgrade target", escapeHTML(value(upgrade.targetImage))) +
             card("Upgrade block", escapeHTML(value(upgrade.blockedReason))) +
-          '</div></section>' +
+          '</div><div class="section"><h3>Blue/Green coordinate mapping</h3><div class="detail-meta">Green writer: ' + escapeHTML(value(blueGreen.writableGreenWriter && blueGreen.writableGreenWriter.name)) + ' / RDS status: ' + escapeHTML(value(object(status.rds).blueGreen && object(status.rds).blueGreen.status)) + '</div>' + blueGreenTable + '</div></section>' +
           renderRDS(status.rds, status.rdsObservation) +
           '<section class="section"><h3>Conditions</h3>' + renderConditions(status.conditions) + '</section>';
       }

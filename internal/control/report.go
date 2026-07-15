@@ -16,7 +16,7 @@ import (
 func buildReport(s observe.Snapshot, d Decision, writer WriterVerdict, readers ReaderVerdict, blueGreen BlueGreenVerdict, health HealthVerdict, fallback v1alpha1.FallbackStatus, readerSet v1alpha1.ReaderSetStatus) v1alpha1.PgBouncerAuroraStatus {
 	cachedWriter, cachedReaders := reportTopologyCache(s, d.Evidence, readers)
 	reportedEvidence := d.Evidence
-	projectedBlueGreen := blueGreenStatus(s, blueGreen)
+	reportedBlueGreen := reportBlueGreen(s, blueGreen)
 	return v1alpha1.PgBouncerAuroraStatus{
 		ObservedGeneration: s.Resource.Generation,
 		Topology: v1alpha1.TopologyStatus{
@@ -25,11 +25,11 @@ func buildReport(s observe.Snapshot, d Decision, writer WriterVerdict, readers R
 			Readers:        cachedReaders,
 			PendingReaders: readers.Pending,
 			Conflicts:      append([]string(nil), reportedEvidence.Conflicts...),
-			Health:         reportTopologyHealth(health, cachedWriter, cachedReaders, writer, projectedBlueGreen),
+			Health:         reportTopologyHealth(health, cachedWriter, cachedReaders, writer, reportedBlueGreen),
 			Streaks:        readers.Streaks,
 		},
 		Failover:   failoverStatus(writer),
-		BlueGreen:  projectedBlueGreen,
+		BlueGreen:  reportedBlueGreen,
 		ReaderSet:  readerSet,
 		Transition: reportTransition(s, d.Topology),
 		Fallback:   fallback,

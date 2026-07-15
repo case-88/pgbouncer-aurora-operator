@@ -2370,7 +2370,7 @@ func TestBlueGreenSkipsHoldWithFreshDurableWritableGreenWriter(t *testing.T) {
 		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
 	})
-	firstStatus := blueGreenStatus(first, DecideBlueGreen(first, DecideEvidence(first), DecideHealth(first)))
+	firstStatus := reportBlueGreen(first, DecideBlueGreen(first, DecideEvidence(first), DecideHealth(first)))
 	if firstStatus.WritableGreenWriter == nil {
 		t.Fatal("a writable green probe must be checkpointed")
 	}
@@ -2464,7 +2464,7 @@ func TestBlueGreenStatusClearsWritableGreenWriterOnNegativeProbe(t *testing.T) {
 		}
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 	})
-	status := blueGreenStatus(s, DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s)))
+	status := reportBlueGreen(s, DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s)))
 	if status.WritableGreenWriter != nil {
 		t.Fatalf("a negative current probe must clear remembered writable evidence: %+v", status.WritableGreenWriter)
 	}
@@ -2785,7 +2785,7 @@ func TestBlueGreenPreparedSurvivesSkippedPass(t *testing.T) {
 	if fv.Phase != "Prepared" || fv.Tick != tickCounting {
 		t.Fatalf("a fresh deployment must be Prepared at the fast tick: %+v", fv)
 	}
-	green := projectGreen(fresh)
+	green := reportGreen(fresh)
 	if len(green) == 0 {
 		t.Fatalf("the green record must project on a fresh pass")
 	}
@@ -2835,7 +2835,7 @@ func TestBlueGreenDurableGreenClearsOnConclusiveAbsence(t *testing.T) {
 		s.Resource.Status.BlueGreen.Green = []v1alpha1.GreenInstanceStatus{{Name: "db-1-green"}}
 		s.RDS.BlueGreen = observe.BlueGreenObservation{Checked: true} // conclusively absent
 	})
-	if green := projectGreen(s); green != nil {
+	if green := reportGreen(s); green != nil {
 		t.Fatalf("a conclusive absence must clear the durable green record: %+v", green)
 	}
 }

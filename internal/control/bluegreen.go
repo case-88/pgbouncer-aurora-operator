@@ -834,10 +834,8 @@ func effectiveGreenView(s observe.Snapshot) observe.BlueGreenObservation {
 	return view
 }
 
-// projectGreen is the durable green-coordinate record for status: refreshed
-// from a fresh RDS view, cleared on a conclusive absence, kept otherwise.
-// It is not a topology cache: it retains only coordinates to re-probe.
-func projectGreen(s observe.Snapshot) []v1alpha1.GreenInstanceStatus {
+// reportGreen is moved to report.go in the status projection boundary.
+func reportGreen(s observe.Snapshot) []v1alpha1.GreenInstanceStatus {
 	view := s.RDS.BlueGreen
 	fresh := liveRDS(s)
 	if fresh && view.Exists && len(view.GreenInstances) > 0 {
@@ -867,7 +865,7 @@ func projectGreen(s observe.Snapshot) []v1alpha1.GreenInstanceStatus {
 // conclusive RDS completion/failure clears it immediately; unchanged fast
 // probes retain the timestamp until the normal monitor interval to avoid
 // status-write churn.
-func projectWritableGreenWriter(s observe.Snapshot, bg BlueGreenVerdict) *v1alpha1.GreenWriterWritableStatus {
+func reportWritableGreenWriter(s observe.Snapshot, bg BlueGreenVerdict) *v1alpha1.GreenWriterWritableStatus {
 	if s.Resource == nil || bg.Phase == v1alpha1.BlueGreenCompleted {
 		return nil
 	}
@@ -889,7 +887,7 @@ func projectWritableGreenWriter(s observe.Snapshot, bg BlueGreenVerdict) *v1alph
 			}
 			if prior != nil && sameGreenWriterCoordinate(*prior, view.GreenWriter, green) &&
 				!shouldRefreshHealthTimestamp(&prior.ObservedAt, s.Now, s.MonitorInterval) {
-				return copyWritableGreenWriter(prior)
+				return copyReportedGreenWriter(prior)
 			}
 			return &v1alpha1.GreenWriterWritableStatus{
 				Name:       view.GreenWriter,
@@ -903,10 +901,10 @@ func projectWritableGreenWriter(s observe.Snapshot, bg BlueGreenVerdict) *v1alph
 	if prior == nil || !healthFresh(s, &prior.ObservedAt) || !sameGreenWriterCoordinate(*prior, view.GreenWriter, green) {
 		return nil
 	}
-	return copyWritableGreenWriter(prior)
+	return copyReportedGreenWriter(prior)
 }
 
-func copyWritableGreenWriter(in *v1alpha1.GreenWriterWritableStatus) *v1alpha1.GreenWriterWritableStatus {
+func copyReportedGreenWriter(in *v1alpha1.GreenWriterWritableStatus) *v1alpha1.GreenWriterWritableStatus {
 	if in == nil {
 		return nil
 	}
@@ -916,21 +914,74 @@ func copyWritableGreenWriter(in *v1alpha1.GreenWriterWritableStatus) *v1alpha1.G
 
 // blueGreenStatus projects the blue/green verdict; the coordinate fields
 // and SwitchedAt double as the durable window record.
-func blueGreenStatus(s observe.Snapshot, bg BlueGreenVerdict) v1alpha1.BlueGreenStatus {
+func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict) v1alpha1.BlueGreenStatus {
 	status := v1alpha1.BlueGreenStatus{
 		Phase:               bg.Phase,
 		Source:              bg.Source,
 		PhysicalTarget:      bg.PhysicalTarget,
 		CommittedCoordinate: bg.Committed,
 		ReturnMode:          bg.ReturnMode,
-		Green:               projectGreen(s),
-		WritableGreenWriter: projectWritableGreenWriter(s, bg),
+		Green:               reportGreen(s),
+		Mappings:            reportGreenMappings(s),
+		WritableGreenWriter: reportWritableGreenWriter(s, bg),
 	}
 	if !bg.SwitchedAt.IsZero() {
 		switchedAt := metav1.NewTime(bg.SwitchedAt)
 		status.SwitchedAt = &switchedAt
 	}
 	return status
+}
+
+func reportGreenMappings(s observe.Snapshot) []v1alpha1.BlueGreenMappingStatus {
+	view := effectiveGreenView(s)
+	if len(view.PairsByBlue) == 0 {
+		return nil
+	}
+
+	blueNames := make([]string, 0, len(view.PairsByBlue))
+	for blue := range view.PairsByBlue {
+		blueNames = append(blueNames, blue)
+	}
+	sort.Strings(blueNames)
+	out := make([]v1alpha1.BlueGreenMappingStatus, 0, len(blueNames))
+	for _, blueName := range blueNames {
+		greenName := view.PairsByBlue[blueName]
+		green := view.GreenInstances[greenName]
+		blue := s.RDS.Instances[blueName]
+		mapping := v1alpha1.BlueGreenMappingStatus{
+			BlueInstance:  blueName,
+			BlueEndpoint:  blue.Endpoint,
+			BluePort:      blue.Port,
+			BlueDBI:       blue.DBI,
+			GreenInstance: greenName,
+			GreenEndpoint: green.Endpoint,
+			GreenPort:     green.Port,
+			GreenDBI:      green.DBI,
+			Role:          "reader",
+		}
+		if blueName == s.RDS.Writer {
+			mapping.Role = "writer"
+		}
+		if greenName == view.GreenWriter {
+			mapping.Role = "writer"
+		}
+		if check, ok := s.Monitor.Hosts[greenName]; ok {
+			mapping.GreenAddress = check.Address
+			mapping.Reachable = check.Reachable
+			mapping.AddressVerified = check.AddressVerified
+			if check.AddressVerified {
+				mapping.CoordinateSource = "direct-ip"
+			} else {
+				mapping.CoordinateSource = "dns-fallback"
+			}
+			if !s.Now.IsZero() {
+				observed := metav1.NewTime(s.Now)
+				mapping.ObservedAt = &observed
+			}
+		}
+		out = append(out, mapping)
+	}
+	return out
 }
 
 func blueGreenTransitionReason(phase v1alpha1.BlueGreenPhase) string {

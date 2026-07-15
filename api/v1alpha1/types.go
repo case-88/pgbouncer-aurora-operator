@@ -684,12 +684,34 @@ type BlueGreenStatus struct {
 	// recover them without waiting for the next refresh. These are durable
 	// observation facts, not a stale topology cache.
 	Green []GreenInstanceStatus `json:"green,omitempty"`
+	// Mappings is the human-readable blue-to-green coordinate table. It is
+	// projected from the RDS pair map and the latest direct monitor result.
+	Mappings []BlueGreenMappingStatus `json:"mappings,omitempty"`
 	// WritableGreenWriter is the most recent direct-monitor proof that the
 	// named green writer accepted writes. It is reused only while fresh and
 	// while every coordinate identity field still matches Green. This lets a
 	// confirmed switch use one pause-kill-reload-resume generation when the
 	// proof arrived on the immediately preceding monitor pass.
 	WritableGreenWriter *GreenWriterWritableStatus `json:"writableGreenWriter,omitempty"`
+}
+
+// BlueGreenMappingStatus describes one blue instance and its green pair.
+// Address is the latest monitor-observed server IP; it is not a new probe.
+type BlueGreenMappingStatus struct {
+	BlueInstance     string       `json:"blueInstance"`
+	BlueEndpoint     string       `json:"blueEndpoint,omitempty"`
+	BluePort         int32        `json:"bluePort,omitempty"`
+	BlueDBI          string       `json:"blueDBI,omitempty"`
+	GreenInstance    string       `json:"greenInstance"`
+	GreenEndpoint    string       `json:"greenEndpoint,omitempty"`
+	GreenAddress     string       `json:"greenAddress,omitempty"`
+	GreenPort        int32        `json:"greenPort,omitempty"`
+	GreenDBI         string       `json:"greenDBI,omitempty"`
+	Role             string       `json:"role,omitempty"`
+	CoordinateSource string       `json:"coordinateSource,omitempty"`
+	Reachable        bool         `json:"reachable,omitempty"`
+	AddressVerified  bool         `json:"addressVerified,omitempty"`
+	ObservedAt       *metav1.Time `json:"observedAt,omitempty"`
 }
 
 // GreenInstanceStatus is one green instance's durable coordinate.

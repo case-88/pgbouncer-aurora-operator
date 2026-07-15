@@ -5217,6 +5217,45 @@ spec:
                       - name
                       type: object
                     type: array
+                  mappings:
+                    items:
+                      properties:
+                        addressVerified:
+                          type: boolean
+                        blueDBI:
+                          type: string
+                        blueEndpoint:
+                          type: string
+                        blueInstance:
+                          type: string
+                        bluePort:
+                          format: int32
+                          type: integer
+                        coordinateSource:
+                          type: string
+                        greenAddress:
+                          type: string
+                        greenDBI:
+                          type: string
+                        greenEndpoint:
+                          type: string
+                        greenInstance:
+                          type: string
+                        greenPort:
+                          format: int32
+                          type: integer
+                        observedAt:
+                          format: date-time
+                          type: string
+                        reachable:
+                          type: boolean
+                        role:
+                          type: string
+                      required:
+                      - blueInstance
+                      - greenInstance
+                      type: object
+                    type: array
                   phase:
                     enum:
                     - Prepared
