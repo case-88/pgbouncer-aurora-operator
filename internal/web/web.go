@@ -410,16 +410,18 @@ const statusHTML = `<!doctype html>
     .metric .value.v-warn { color: var(--warn); }
     .metric .value.v-bad { color: var(--bad); }
     .metric .hint { margin-top: 2px; color: var(--muted); font-size: 11px; }
-    .layout { display: grid; grid-template-columns: minmax(230px, 300px) minmax(0, 1fr); gap: 14px; }
     .panel { border-radius: 16px; overflow: hidden; }
-    .cluster-list { padding: 8px; }
-    .cluster { width: 100%; margin: 0 0 4px; border: 1px solid transparent; border-radius: 11px; padding: 11px; background: transparent; color: var(--ink); text-align: left; }
-    .cluster:hover, .cluster.selected { border-color: var(--line); background: var(--paper); color: var(--ink); }
-    .cluster.selected { box-shadow: inset 3px 0 0 var(--accent); }
+    .cluster-strip { display: flex; gap: 10px; overflow-x: auto; padding: 2px 2px 4px; margin-bottom: 14px; }
+    .cluster { flex: 1 0 300px; max-width: 400px; border: 1px solid var(--line); border-radius: 14px; padding: 13px 14px; background: var(--panel); box-shadow: var(--shadow); color: var(--ink); text-align: left; cursor: pointer; font: inherit; }
+    .cluster:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
+    .cluster.selected { border-color: var(--accent); box-shadow: inset 0 3px 0 var(--accent), var(--shadow); }
     .cluster-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-    .cluster-name { overflow: hidden; font-size: 13px; font-weight: 760; text-overflow: ellipsis; white-space: nowrap; }
-    .cluster-namespace { margin-top: 3px; color: var(--muted); font-size: 11px; }
-    .cluster-subline { margin-top: 8px; color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .cluster-name { overflow: hidden; font-size: 14px; font-weight: 760; text-overflow: ellipsis; white-space: nowrap; }
+    .cluster-namespace { margin-top: 2px; color: var(--muted); font-size: 11px; }
+    .cluster-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 11px; }
+    .cluster-facts .fact span { display: block; color: var(--muted); font-size: 10px; font-weight: 720; letter-spacing: .05em; text-transform: uppercase; }
+    .cluster-facts .fact b { display: block; margin-top: 2px; overflow: hidden; font-size: 12px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .cluster-subline { margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--line); color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
     .pill { display: inline-flex; align-items: center; min-height: 23px; border: 1px solid transparent; border-radius: 999px; padding: 4px 8px; font-size: 11px; font-weight: 740; line-height: 1; white-space: nowrap; }
     .good { color: var(--good); background: var(--good-soft); border-color: color-mix(in srgb, var(--good) 28%, transparent); }
     .warn { color: var(--warn); background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 28%, transparent); }
@@ -453,8 +455,8 @@ const statusHTML = `<!doctype html>
     .condition-reason, .condition-message { margin-top: 5px; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
     .empty { padding: 30px 16px; color: var(--muted); text-align: center; }
     .error-banner { margin-bottom: 14px; padding: 11px 13px; border: 1px solid color-mix(in srgb, var(--bad) 32%, transparent); border-radius: 11px; color: var(--bad); background: var(--bad-soft); font-size: 12px; }
-    @media (max-width: 900px) { .summary, .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } .layout { grid-template-columns: 1fr; } .cluster-list { display: flex; gap: 6px; overflow-x: auto; } .cluster { min-width: 215px; margin: 0; } }
-    @media (max-width: 620px) { .shell { padding: 19px 13px 32px; } header { display: block; } .toolbar { justify-content: flex-start; margin-top: 14px; } .summary, .cards, .role-grid, .conditions { grid-template-columns: 1fr; } .detail { padding: 15px; } .detail-head { display: block; } .detail-head > .pill { margin-top: 10px; } table { display: block; overflow-x: auto; white-space: nowrap; } }
+    @media (max-width: 900px) { .summary, .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } .cluster { flex-basis: 260px; } }
+    @media (max-width: 620px) { .shell { padding: 19px 13px 32px; } header { display: block; } .toolbar { justify-content: flex-start; margin-top: 14px; } .summary, .cards, .role-grid, .conditions { grid-template-columns: 1fr; } .cluster { flex-basis: 235px; } .detail { padding: 15px; } .detail-head { display: block; } .detail-head > .pill { margin-top: 10px; } table { display: block; overflow-x: auto; white-space: nowrap; } }
   </style>
 </head>
 <body>
@@ -472,10 +474,8 @@ const statusHTML = `<!doctype html>
     </header>
     <div id="error"></div>
     <section id="summary" class="summary"></section>
-    <section class="layout">
-      <aside class="panel"><div id="resources" class="cluster-list"></div></aside>
-      <article class="panel detail" id="detail"></article>
-    </section>
+    <section id="resources" class="cluster-strip"></section>
+    <section class="panel detail" id="detail"></section>
   </main>
   <script>
     (function () {
@@ -539,10 +539,28 @@ const statusHTML = `<!doctype html>
           var status = object(item.status);
           var stateInfo = resourceState(status);
           var transition = object(status.transition);
-          var subline = isTransition(status) ? value(transition.scenario) + " / " + value(transition.phase) : "writer " + value(object(status.topology).writer);
+          var topology = object(status.topology);
+          var desired = object(status.desired);
+          var blueGreen = object(status.blueGreen);
+          var fallback = object(status.fallback);
+          var readers = array(topology.readers);
+          var fact = function (label, text) {
+            return '<div class="fact"><span>' + escapeHTML(label) + '</span><b title="' + escapeHTML(text) + '">' + escapeHTML(text) + '</b></div>';
+          };
+          var parts = [];
+          if (isTransition(status)) parts.push(value(transition.scenario) + " " + value(transition.phase));
+          if (isFallback(status)) parts.push("fallback " + value(fallback.phase));
+          if (blueGreen.phase && blueGreen.phase !== "Completed") parts.push("b/g " + value(blueGreen.phase));
+          parts.push("gen W" + value(object(desired.writer).generation, "0") + " / R" + value(object(desired.reader).generation, "0"));
           return '<button type="button" class="cluster ' + (resourceKey(item) === state.selected ? "selected" : "") + '" data-key="' + escapeHTML(resourceKey(item)) + '">' +
             '<div class="cluster-top"><span class="cluster-name">' + escapeHTML(item.name) + '</span><span class="pill ' + stateInfo.kind + '">' + escapeHTML(stateInfo.label) + '</span></div>' +
-            '<div class="cluster-namespace">' + escapeHTML(item.namespace) + '</div><div class="cluster-subline">' + escapeHTML(subline) + '</div></button>';
+            '<div class="cluster-namespace">' + escapeHTML(item.namespace) + '</div>' +
+            '<div class="cluster-facts">' +
+              fact("Writer", value(topology.writer)) +
+              fact("Readers", readers.length ? readers.length + " (" + readers.join(", ") + ")" : "0") +
+              fact("Confidence", value(topology.confidence)) +
+            '</div>' +
+            '<div class="cluster-subline">' + escapeHTML(parts.join("  ·  ")) + '</div></button>';
         }).join("");
         Array.prototype.forEach.call(document.querySelectorAll(".cluster[data-key]"), function (button) {
           button.addEventListener("click", function () { state.selected = button.dataset.key; renderResources(); renderDetail(); });
