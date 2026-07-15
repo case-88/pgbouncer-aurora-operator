@@ -1745,25 +1745,25 @@ func TestRDSCallEventsOneLinePerLiveCall(t *testing.T) {
 
 	immediate := RDSObservation{Outcome: RDSOutcomeSuccess, Immediate: true, ObservedAt: started, Duration: 120 * time.Millisecond}
 	events := RDSCallEvents(prior, immediate, prior)
-	if len(events) != 1 || events[0].Summary != "rds immediate observation completed" || events[0].Debug {
+	if len(events) != 1 || events[0].Summary != "observation completed" || events[0].Debug {
 		t.Fatalf("immediate call = %#v", events)
 	}
 
 	refreshSame := RDSObservation{Outcome: RDSOutcomeSuccess, ObservedAt: started}
 	events = RDSCallEvents(prior, refreshSame, prior)
-	if len(events) != 1 || !events[0].Debug || events[0].Summary != "rds refresh confirmed cache" {
+	if len(events) != 1 || !events[0].Debug || events[0].Summary != "refresh confirmed cache" {
 		t.Fatalf("no-change refresh must be a debug confirmation: %#v", events)
 	}
 
 	next := v1alpha1.RDSCacheStatus{ClusterWriter: "db-2"}
 	events = RDSCallEvents(prior, refreshSame, next)
-	if len(events) != 1 || events[0].Debug || events[0].Summary != "rds refresh found changes" {
+	if len(events) != 1 || events[0].Debug || events[0].Summary != "refresh found changes" {
 		t.Fatalf("a refresh with new facts must log INFO: %#v", events)
 	}
 
 	failed := RDSObservation{Outcome: RDSOutcomeTimeout, Immediate: true, Err: "deadline", ObservedAt: started}
 	events = RDSCallEvents(prior, failed, prior)
-	if len(events) != 1 || events[0].Err == nil || events[0].Summary != "rds immediate observation failed" {
+	if len(events) != 1 || events[0].Err == nil || events[0].Summary != "observation failed" {
 		t.Fatalf("a failed immediate call must log its error: %#v", events)
 	}
 

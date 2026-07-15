@@ -521,7 +521,8 @@ func agentUpgradeEvents(s observe.Snapshot, compatibility AgentContractVerdict, 
 	var events []logging.Event
 	if compatibility.Freeze && contractProblemChanged(s, compatibility.Phase) {
 		events = append(events, logging.Event{
-			Summary: "agent contract incompatible: " + string(compatibility.Phase),
+			Source:  logging.SourceContract,
+			Summary: "incompatible: " + string(compatibility.Phase),
 			Detail:  "No safe contract dialect is available, so normal control mutation is frozen.",
 			Attrs:   attrs,
 			Err:     errors.New(compatibility.Message),
@@ -532,7 +533,8 @@ func agentUpgradeEvents(s observe.Snapshot, compatibility AgentContractVerdict, 
 	if s.UpgradeTrigger.AllowsCheck() && upgrade.Policy == v1alpha1.AgentUpgradeNone {
 		if roles := agentImageDriftRoles(s.Workloads, upgrade.TargetImage); len(roles) > 0 {
 			events = append(events, logging.Event{
-				Summary: "agent image drift observed",
+				Source:  logging.SourceUpgrade,
+				Summary: "image drift observed",
 				Detail:  "The None policy keeps existing deployment images unchanged.",
 				Attrs: append(attrs,
 					"severity", "warning",
@@ -556,7 +558,8 @@ func agentUpgradeEvents(s observe.Snapshot, compatibility AgentContractVerdict, 
 			detail = "The authorized image campaign cannot advance safely."
 		}
 		events = append(events, logging.Event{
-			Summary: "agent upgrade phase changed: " + string(from) + " -> " + string(to),
+			Source:  logging.SourceUpgrade,
+			Summary: "phase changed: " + string(from) + " -> " + string(to),
 			Detail:  detail,
 			Attrs: append(attrs,
 				"current", next.Current,

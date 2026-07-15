@@ -452,6 +452,7 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 
 	if prior.Topology.Writer == "" && next.Topology.Writer != "" {
 		events = append(events, logging.Event{
+			Source:  logging.SourceTopology,
 			Summary: "topology established",
 			Detail:  "SQL discovery produced the first arbitrated topology for this cluster.",
 			Attrs: []any{
@@ -463,6 +464,7 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 	} else {
 		if prior.Topology.Writer != next.Topology.Writer && next.Topology.Writer != "" {
 			events = append(events, logging.Event{
+				Source:  logging.SourceTopology,
 				Summary: "observed writer changed",
 				Detail:  "The arbitrated topology reports a different writer than the durable member cache held.",
 				Attrs:   []any{"from", prior.Topology.Writer, "to", next.Topology.Writer, "confidence", next.Topology.Confidence},
@@ -480,6 +482,7 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 				attrs = append(attrs, "discoveryObservedAt", s.Discovery.ObservedAt)
 			}
 			events = append(events, logging.Event{
+				Source:  logging.SourceReaders,
 				Summary: "durable reader members changed",
 				Detail:  "SQL discovery or an explicit removal gate changed the direct-monitor reader member cache.",
 				Attrs:   attrs,
@@ -490,6 +493,7 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 	if !equalStringSlices(prior.Topology.Conflicts, next.Topology.Conflicts) {
 		if len(next.Topology.Conflicts) > 0 {
 			events = append(events, logging.Event{
+				Source:  logging.SourceTopology,
 				Summary: "topology source disagreement detected",
 				Detail:  "Topology observations disagree; control applied the explicit source precedence and safety veto rules.",
 				Attrs: []any{
@@ -501,6 +505,7 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 			})
 		} else {
 			events = append(events, logging.Event{
+				Source:  logging.SourceTopology,
 				Summary: "topology source disagreement resolved",
 				Detail:  "Topology observations no longer disagree.",
 				Attrs: []any{
@@ -521,7 +526,8 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 			continue
 		}
 		events = append(events, logging.Event{
-			Summary: "instance health changed: " + name + " " + string(beforePhase) + " -> " + string(nextPhase),
+			Source:  logging.SourceHealth,
+			Summary: "instance changed: " + name + " " + string(beforePhase) + " -> " + string(nextPhase),
 			Detail:  "The direct-monitor streak crossed its threshold and the durable health verdict moved.",
 			Attrs: []any{
 				"failureStreak", instance.FailureStreak,
@@ -536,7 +542,8 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 		from := string(failoverPhaseOrStable(prior.Failover.Phase))
 		to := string(failoverPhaseOrStable(next.Failover.Phase))
 		events = append(events, logging.Event{
-			Summary: "failover phase changed: " + from + " -> " + to,
+			Source:  logging.SourceFailover,
+			Summary: "phase changed: " + from + " -> " + to,
 			Detail:  "The failover scenario moved to a new phase.",
 			Attrs: []any{
 				"oldWriter", next.Failover.OldWriter,
@@ -548,7 +555,8 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 		from := phaseLabel(string(prior.BlueGreen.Phase), "None")
 		to := phaseLabel(string(next.BlueGreen.Phase), "None")
 		events = append(events, logging.Event{
-			Summary: "blue/green phase changed: " + from + " -> " + to,
+			Source:  logging.SourceBlueGreen,
+			Summary: "phase changed: " + from + " -> " + to,
 			Detail:  "The blue/green scenario moved to a new phase.",
 			Attrs: []any{
 				"source", next.BlueGreen.Source,
@@ -561,6 +569,7 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 		from := metadataFuncStateLabel(prior.BlueGreen.MetadataFunc)
 		to := metadataFuncStateLabel(next.BlueGreen.MetadataFunc)
 		event := logging.Event{
+			Source:  logging.SourceBlueGreen,
 			Summary: "metadataFunc state changed: " + from + " -> " + to,
 			Detail:  "The live SQL metadata function returned a different switchover state.",
 			Attrs:   []any{"rawStatus", next.BlueGreen.MetadataFunc.RawStatus},
@@ -574,7 +583,8 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 		from := string(fallbackPhaseOrInactive(prior.Fallback.Phase))
 		to := string(fallbackPhaseOrInactive(next.Fallback.Phase))
 		events = append(events, logging.Event{
-			Summary: "reader fallback phase changed: " + from + " -> " + to,
+			Source:  logging.SourceFallback,
+			Summary: "phase changed: " + from + " -> " + to,
 			Detail:  "The reader list's writer-fallback state moved.",
 			Attrs: []any{
 				"targetWriter", next.Fallback.TargetWriter,
@@ -586,7 +596,8 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 		from := string(readerSetPhaseOrStable(prior.ReaderSet.Phase))
 		to := string(readerSetPhaseOrStable(next.ReaderSet.Phase))
 		events = append(events, logging.Event{
-			Summary: "reader set phase changed: " + from + " -> " + to,
+			Source:  logging.SourceReaders,
+			Summary: "set phase changed: " + from + " -> " + to,
 			Detail:  "The reader membership scenario moved without publishing an add or removal in this pass.",
 		})
 	}

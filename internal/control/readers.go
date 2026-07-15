@@ -717,14 +717,16 @@ func readerMembershipEvents(verdict ReaderVerdict) []logging.Event {
 	var events []logging.Event
 	if len(verdict.Added) > 0 {
 		events = append(events, logging.Event{
-			Summary: "reader set " + string(verdict.Phase) + ": readers added",
+			Source:  logging.SourceReaders,
+			Summary: string(verdict.Phase) + ": readers added",
 			Detail:  "Monitor-confirmed readers joined the published list.",
 			Attrs:   []any{"readers", strings.Join(verdict.Added, ",")},
 		})
 	}
 	if len(verdict.Removed) > 0 {
 		events = append(events, logging.Event{
-			Summary: "reader set " + string(verdict.Phase) + ": readers removed",
+			Source:  logging.SourceReaders,
+			Summary: string(verdict.Phase) + ": readers removed",
 			Detail:  "Readers left the published list after their removal gates were met.",
 			Attrs:   []any{"readers", strings.Join(verdict.Removed, ",")},
 		})
@@ -748,20 +750,23 @@ func readerAdmissionEvents(s observe.Snapshot, verdict ReaderVerdict) []logging.
 	}
 	if s.RDS.Outcome == observe.RDSOutcomeSuccess && !s.RDS.FromCache {
 		return []logging.Event{{
-			Summary: "reader admission metadata refreshed",
+			Source:  logging.SourceReaders,
+			Summary: "admission metadata refreshed",
 			Detail:  "A bounded RDS observation completed before the healthy reader was admitted.",
 			Attrs:   attrs,
 		}}
 	}
 	if s.RDS.Outcome == observe.RDSOutcomeSuccess {
 		return []logging.Event{{
-			Summary: "reader admission used fresh metadata",
+			Source:  logging.SourceReaders,
+			Summary: "admission used fresh metadata",
 			Detail:  "A Fresh durable RDS observation was available before the healthy reader was admitted.",
 			Attrs:   attrs,
 		}}
 	}
 	return []logging.Event{{
-		Summary: "reader admitted with RDS metadata unavailable",
+		Source:  logging.SourceReaders,
+		Summary: "admitted with RDS metadata unavailable",
 		Detail:  "Prefer admitted the healthy reader after its bounded RDS observation produced no fresh metadata.",
 		Attrs:   attrs,
 	}}

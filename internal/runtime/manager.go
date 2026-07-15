@@ -457,7 +457,8 @@ func (c *OperatorClaims) recordClaim(ctx context.Context, cr *v1alpha1.PgBouncer
 		log.Log.WithName("runtime.ownership").Error(err, "claim: record status.operatorClaim", "cr", cr.Name)
 	}
 	logging.Emit(log.Log.WithName("runtime.ownership").WithValues("cr", cr.Name), []logging.Event{{
-		Summary: "operator claim acquired",
+		Source:  logging.SourceOwnership,
+		Summary: "claim acquired",
 		Detail:  "This operator Deployment now runs the CR's workers and writes.",
 		Attrs:   []any{"operatorID", c.OperatorID, "lease", leaseName},
 	}})

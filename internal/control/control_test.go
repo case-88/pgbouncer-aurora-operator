@@ -709,7 +709,7 @@ func TestAgentUpgradeEventsAreQuietOutsideMeaningfulChanges(t *testing.T) {
 	t.Run("None warns once for startup image drift", func(t *testing.T) {
 		s := upgradeSnapshot(v1alpha1.AgentUpgradeNone, observe.UpgradeTriggerStartup)
 		first := Decide(s)
-		if events := infoEvents(first.Events); len(events) != 1 || events[0].Summary != "agent image drift observed" || events[0].Err != nil {
+		if events := infoEvents(first.Events); len(events) != 1 || events[0].Summary != "image drift observed" || events[0].Err != nil {
 			t.Fatalf("None drift event = %#v", events)
 		}
 
@@ -731,7 +731,7 @@ func TestAgentUpgradeEventsAreQuietOutsideMeaningfulChanges(t *testing.T) {
 		if first.Workloads.Writer.AgentSidecarImage != "agent:old" || first.Workloads.Reader.AgentSidecarImage != "agent:old" {
 			t.Fatalf("startup check changed None deployment images: %#v", first.Workloads)
 		}
-		if events := infoEvents(first.Events); len(events) != 1 || events[0].Summary != "agent image drift observed" || events[0].Err != nil {
+		if events := infoEvents(first.Events); len(events) != 1 || events[0].Summary != "image drift observed" || events[0].Err != nil {
 			t.Fatalf("windowed None drift event = %#v", events)
 		}
 	})
@@ -745,7 +745,7 @@ func TestAgentUpgradeEventsAreQuietOutsideMeaningfulChanges(t *testing.T) {
 		ack.AppliedContractVersion = contract.Version + 1
 
 		first := Decide(s)
-		if events := infoEvents(first.Events); len(events) != 1 || events[0].Summary != "agent contract incompatible: NoCommonContract" || events[0].Err == nil {
+		if events := infoEvents(first.Events); len(events) != 1 || events[0].Summary != "incompatible: NoCommonContract" || events[0].Err == nil {
 			t.Fatalf("contract freeze event = %#v", events)
 		}
 
@@ -760,7 +760,7 @@ func TestAgentUpgradeEventsAreQuietOutsideMeaningfulChanges(t *testing.T) {
 	t.Run("Smart continuation does not create another start event", func(t *testing.T) {
 		s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, observe.UpgradeTriggerStartup)
 		first := Decide(s)
-		if events := infoEvents(first.Events); len(events) != 1 || events[0].Summary != "agent upgrade phase changed: None -> Upgrading" {
+		if events := infoEvents(first.Events); len(events) != 1 || events[0].Summary != "phase changed: None -> Upgrading" {
 			t.Fatalf("Smart start event = %#v", events)
 		}
 
@@ -1302,7 +1302,7 @@ func TestReadersAdmissionPrefersHealthyReaderWithoutFreshRDS(t *testing.T) {
 		t.Fatalf("Prefer must admit the healthy reader without fresh RDS metadata: %+v", verdict)
 	}
 	events := readerAdmissionEvents(s, verdict)
-	if len(events) != 1 || events[0].Summary != "reader admitted with RDS metadata unavailable" {
+	if len(events) != 1 || events[0].Summary != "admitted with RDS metadata unavailable" {
 		t.Fatalf("Prefer admission event = %#v", events)
 	}
 }
@@ -1346,7 +1346,7 @@ func TestDecideSuppressesReaderAdmissionEventWhenPublishIsHeld(t *testing.T) {
 		t.Fatalf("incomplete Kubernetes facts must hold reader publication: %#v", decision.Reader)
 	}
 	for _, event := range decision.Events {
-		if event.Summary == "reader admitted with RDS metadata unavailable" {
+		if event.Summary == "admitted with RDS metadata unavailable" {
 			t.Fatalf("held reader publication must not emit an admission event: %#v", decision.Events)
 		}
 	}
@@ -3336,7 +3336,7 @@ func TestBlueGreenSuppressionKeepsFailoverStableAndSilent(t *testing.T) {
 	next.Failover = failoverStatus(writer)
 	next.BlueGreen.Source = blueGreen.Source
 	for _, event := range reportChangeEvents(s, next, writer.Suppressed) {
-		if event.Summary == "failover phase changed: Waiting -> Stable" {
+		if event.Summary == "phase changed: Waiting -> Stable" {
 			t.Fatalf("a suppressed failover must not emit a phase event: %#v", event)
 		}
 	}
@@ -3349,7 +3349,7 @@ func TestBlueGreenSuppressionKeepsFailoverStableAndSilent(t *testing.T) {
 	events := reportChangeEvents(s, next, false)
 	found := false
 	for _, event := range events {
-		if event.Summary == "failover phase changed: Stable -> Switching" {
+		if event.Summary == "phase changed: Stable -> Switching" {
 			found = true
 		}
 	}
@@ -3952,10 +3952,10 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 	}
 	for _, want := range []string{
 		"topology established",
-		"instance health changed: db-0 Unknown -> Healthy",
-		"failover phase changed: Stable -> Switching",
-		"blue/green phase changed: None -> Switching",
-		"reader fallback phase changed: Inactive -> Active",
+		"instance changed: db-0 Unknown -> Healthy",
+		"phase changed: Stable -> Switching",
+		"phase changed: None -> Switching",
+		"phase changed: Inactive -> Active",
 	} {
 		if summaries[want] != 1 {
 			t.Fatalf("expected exactly one %q, got %v (events=%#v)", want, summaries, events)
@@ -4061,7 +4061,7 @@ func TestReaderMembershipEventsPerDirection(t *testing.T) {
 		Removed: []string{"db-2"},
 		Phase:   v1alpha1.ReaderSetRemoved,
 	})
-	if len(events) != 2 || events[0].Summary != "reader set Removed: readers added" || events[1].Summary != "reader set Removed: readers removed" {
+	if len(events) != 2 || events[0].Summary != "Removed: readers added" || events[1].Summary != "Removed: readers removed" {
 		t.Fatalf("membership events = %#v", events)
 	}
 }
@@ -4075,14 +4075,14 @@ func TestReaderSetPhaseEventsIncludeTransitionInSummary(t *testing.T) {
 	next.ReaderSet.Phase = v1alpha1.ReaderSetVerifying
 
 	events := reportChangeEvents(s, next, false)
-	if len(events) != 1 || events[0].Summary != "reader set phase changed: Stable -> Verifying" {
+	if len(events) != 1 || events[0].Summary != "set phase changed: Stable -> Verifying" {
 		t.Fatalf("reader-set phase event = %#v", events)
 	}
 
 	s.Resource.Status = next
 	next.ReaderSet.Phase = v1alpha1.ReaderSetStable
 	events = reportChangeEvents(s, next, false)
-	if len(events) != 1 || events[0].Summary != "reader set phase changed: Verifying -> Stable" {
+	if len(events) != 1 || events[0].Summary != "set phase changed: Verifying -> Stable" {
 		t.Fatalf("reader-set completion event = %#v", events)
 	}
 }

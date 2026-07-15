@@ -586,13 +586,14 @@ func RDSCallEvents(prior v1alpha1.RDSCacheStatus, obs RDSObservation, next v1alp
 		"startedAt", obs.ObservedAt.Format(time.RFC3339),
 		"duration", obs.Duration.String(),
 	}
+	source := logging.SourceRDSPeriodic
+	if obs.Immediate {
+		source = logging.SourceRDSImmediate
+	}
 	if obs.Err != "" {
-		summary := "rds observation failed"
-		if obs.Immediate {
-			summary = "rds immediate observation failed"
-		}
 		return []logging.Event{{
-			Summary: summary,
+			Source:  source,
+			Summary: "observation failed",
 			Detail:  "The bounded RDS describe did not complete.",
 			Attrs:   attrs,
 			Err:     errors.New(obs.Err),
@@ -600,7 +601,8 @@ func RDSCallEvents(prior v1alpha1.RDSCacheStatus, obs RDSObservation, next v1alp
 	}
 	if obs.Immediate {
 		return []logging.Event{{
-			Summary: "rds immediate observation completed",
+			Source:  source,
+			Summary: "observation completed",
 			Detail:  "An open window paid for one immediate control-plane read.",
 			Attrs:   attrs,
 		}}
@@ -608,14 +610,16 @@ func RDSCallEvents(prior v1alpha1.RDSCacheStatus, obs RDSObservation, next v1alp
 	changes := CacheChanges(prior, next)
 	if len(changes) == 0 {
 		return []logging.Event{{
-			Summary: "rds refresh confirmed cache",
+			Source:  source,
+			Summary: "refresh confirmed cache",
 			Detail:  "The steady refresh found nothing new.",
 			Attrs:   attrs,
 			Debug:   true,
 		}}
 	}
 	return []logging.Event{{
-		Summary: "rds refresh found changes",
+		Source:  source,
+		Summary: "refresh found changes",
 		Detail:  "The steady refresh established new control-plane facts.",
 		Attrs:   append(attrs, "changes", strings.Join(changes, "; ")),
 	}}
