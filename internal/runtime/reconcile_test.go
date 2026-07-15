@@ -449,15 +449,36 @@ func TestSchedulerPromptsFirstMonitorForUnobservedCachedMember(t *testing.T) {
 	}
 }
 
-func TestSchedulerArmedMonitorIsOneShot(t *testing.T) {
+func TestSchedulerArmedObservationIsOneShot(t *testing.T) {
 	key := types.NamespacedName{Namespace: "default", Name: "sample"}
 	s := &Scheduler{}
-	s.ArmMonitor(key, map[string]string{"db-2": "db-2.example"})
-	if trigger := s.TakeObservationTrigger(key); !trigger.MonitorDue || trigger.DiscoveryDue || trigger.MonitorTargets["db-2"] != "db-2.example" {
+	s.ArmObservation(key, observe.ObservationTrigger{
+		DiscoveryDue:   true,
+		MonitorDue:     true,
+		MonitorScope:   observe.MonitorScopeTargetsOnly,
+		MonitorTargets: map[string]string{"db-2": "db-2.example"},
+	})
+	if trigger := s.TakeObservationTrigger(key); !trigger.DiscoveryDue || !trigger.MonitorDue || trigger.MonitorScope != observe.MonitorScopeTargetsOnly || trigger.MonitorTargets["db-2"] != "db-2.example" {
 		t.Fatalf("armed trigger = %#v", trigger)
 	}
 	if trigger := s.TakeObservationTrigger(key); trigger.DiscoveryDue || trigger.MonitorDue || len(trigger.MonitorTargets) != 0 {
 		t.Fatalf("armed monitor must be consumed once, got %#v", trigger)
+	}
+}
+
+func TestSchedulerFullMonitorDominatesTargetOnlyRequest(t *testing.T) {
+	key := types.NamespacedName{Namespace: "default", Name: "sample"}
+	s := &Scheduler{observationTriggers: map[types.NamespacedName]observe.ObservationTrigger{
+		key: {MonitorDue: true},
+	}}
+	s.ArmObservation(key, observe.ObservationTrigger{
+		MonitorDue:     true,
+		MonitorScope:   observe.MonitorScopeTargetsOnly,
+		MonitorTargets: map[string]string{"db-2": "db-2.example"},
+	})
+	trigger := s.TakeObservationTrigger(key)
+	if !trigger.MonitorDue || trigger.MonitorScope != observe.MonitorScopeFull {
+		t.Fatalf("normal full monitor must dominate target-only request: %#v", trigger)
 	}
 }
 

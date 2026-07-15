@@ -376,22 +376,30 @@ func (s *Scheduler) TakeObservationTrigger(key types.NamespacedName) observe.Obs
 	return trigger
 }
 
-// ArmMonitor records control's generic request for a direct monitor on the
-// next RequeueAfter pass. Runtime never names a scenario here; control has
-// already collapsed all scenario pace requests into one data-only request.
-func (s *Scheduler) ArmMonitor(key types.NamespacedName, targets map[string]string) {
+// ArmObservation records control's generic request for the next pass. Runtime
+// never names a scenario here; control has already collapsed scenario cadence
+// into discovery, monitor, scope, and target facts.
+func (s *Scheduler) ArmObservation(key types.NamespacedName, request observe.ObservationTrigger) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.observationTriggers == nil {
 		s.observationTriggers = map[types.NamespacedName]observe.ObservationTrigger{}
 	}
 	trigger := s.observationTriggers[key]
-	trigger.MonitorDue = true
-	if len(targets) > 0 {
-		if trigger.MonitorTargets == nil {
-			trigger.MonitorTargets = make(map[string]string, len(targets))
+	trigger.DiscoveryDue = trigger.DiscoveryDue || request.DiscoveryDue
+	if request.MonitorDue {
+		if !trigger.MonitorDue {
+			trigger.MonitorScope = request.MonitorScope
+		} else if trigger.MonitorScope != observe.MonitorScopeTargetsOnly || request.MonitorScope != observe.MonitorScopeTargetsOnly {
+			trigger.MonitorScope = observe.MonitorScopeFull
 		}
-		for name, endpoint := range targets {
+		trigger.MonitorDue = true
+	}
+	if len(request.MonitorTargets) > 0 {
+		if trigger.MonitorTargets == nil {
+			trigger.MonitorTargets = make(map[string]string, len(request.MonitorTargets))
+		}
+		for name, endpoint := range request.MonitorTargets {
 			if name != "" && endpoint != "" {
 				trigger.MonitorTargets[name] = endpoint
 			}

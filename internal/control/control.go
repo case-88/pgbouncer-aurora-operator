@@ -22,11 +22,13 @@ type RoleTarget struct {
 	Desired contract.Desired
 }
 
-// MonitorRequest asks runtime for one direct-probe pass. Targets are transient
-// candidate coordinates and never become desired routing by themselves.
-type MonitorRequest struct {
-	Next    bool
-	Targets map[string]string
+// ObservationRequest asks runtime for one scenario-neutral observation pass.
+// Targets are transient coordinates and never become desired routing facts.
+type ObservationRequest struct {
+	DiscoveryNext  bool
+	MonitorNext    bool
+	MonitorScope   observe.MonitorScope
+	MonitorTargets map[string]string
 }
 
 // TopologyTransition is the one cross-scenario control verdict. StartedAt is
@@ -54,7 +56,7 @@ type Decision struct {
 	Events       []logging.Event
 	ReclaimPods  []ReclaimTarget
 	Now          time.Time
-	Monitor      MonitorRequest
+	Observation  ObservationRequest
 	RequeueAfter time.Duration
 }
 
@@ -134,10 +136,10 @@ func Decide(s observe.Snapshot) Decision {
 	d.Report = buildReport(s, d, writer, readers, blueGreen, health, fallback, readerSet)
 	d.Events = append(d.Events, reportChangeEvents(s, d.Report)...)
 
-	d.Monitor = MonitorRequest{
-		Next:    writer.Tick > 0 || blueGreen.Tick > 0,
-		Targets: copyMonitorTargets(writer.MonitorTargets),
-	}
+	d.Observation = mergeObservationRequests(
+		writerObservationRequest(writer),
+		blueGreen.Observation,
+	)
 	d.RequeueAfter = fastestTick(d.RequeueAfter, writer.Tick, blueGreen.Tick, reclaimTick)
 	d.Events = append(d.Events, reportDebugEvents(s, d)...)
 	return d
@@ -197,6 +199,43 @@ func copyMonitorTargets(in map[string]string) map[string]string {
 		out[name] = endpoint
 	}
 	return out
+}
+
+func writerObservationRequest(writer WriterVerdict) ObservationRequest {
+	if writer.Tick <= 0 {
+		return ObservationRequest{}
+	}
+	return ObservationRequest{
+		MonitorNext:    true,
+		MonitorScope:   observe.MonitorScopeFull,
+		MonitorTargets: copyMonitorTargets(writer.MonitorTargets),
+	}
+}
+
+func mergeObservationRequests(requests ...ObservationRequest) ObservationRequest {
+	merged := ObservationRequest{}
+	for _, request := range requests {
+		merged.DiscoveryNext = merged.DiscoveryNext || request.DiscoveryNext
+		if request.MonitorNext {
+			if !merged.MonitorNext {
+				merged.MonitorScope = request.MonitorScope
+			} else if merged.MonitorScope != observe.MonitorScopeTargetsOnly || request.MonitorScope != observe.MonitorScopeTargetsOnly {
+				merged.MonitorScope = observe.MonitorScopeFull
+			}
+			merged.MonitorNext = true
+		}
+		if len(request.MonitorTargets) > 0 {
+			if merged.MonitorTargets == nil {
+				merged.MonitorTargets = map[string]string{}
+			}
+			for name, endpoint := range request.MonitorTargets {
+				if name != "" && endpoint != "" {
+					merged.MonitorTargets[name] = endpoint
+				}
+			}
+		}
+	}
+	return merged
 }
 
 func fastestTick(base time.Duration, ticks ...time.Duration) time.Duration {

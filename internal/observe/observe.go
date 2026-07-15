@@ -110,13 +110,23 @@ type UpgradeTriggerSource interface {
 	TakeUpgradeTrigger(types.NamespacedName) UpgradeTrigger
 }
 
-// ObservationTrigger is the scheduler-owned permission to spend one direct
-// monitor pass. MonitorTargets are transient observed coordinates forwarded
-// by a pure control request for corroboration; no topology phase or scenario
-// name crosses the runtime/observe boundary.
+// MonitorScope controls whether a monitor pass checks the complete durable
+// topology or only the transient targets selected by control.
+type MonitorScope string
+
+const (
+	MonitorScopeFull        MonitorScope = "Full"
+	MonitorScopeTargetsOnly MonitorScope = "TargetsOnly"
+)
+
+// ObservationTrigger is the scheduler-owned permission to spend one SQL
+// discovery and/or direct-monitor pass. MonitorTargets are transient observed
+// coordinates forwarded by a pure control request for corroboration; no
+// topology phase or scenario name crosses the runtime/observe boundary.
 type ObservationTrigger struct {
 	DiscoveryDue   bool
 	MonitorDue     bool
+	MonitorScope   MonitorScope
 	MonitorTargets map[string]string
 }
 
@@ -199,6 +209,10 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 			s.Manager = s.UpgradeTrigger.Manager
 		}
 	}
+	// The durable RDS cache is available before any network lane starts. This
+	// lets an already-known green target begin its direct probe in parallel
+	// with SQL discovery and a bounded urgent RDS call.
+	s.RDS = o.mergeRDSCache(cr, RDSObservation{Outcome: RDSOutcomeSkipped}, s.Now)
 	// SQL discovery and direct monitoring are independent read lanes. Monitor
 	// consumes the durable member cache from status, never this pass's discovery
 	// result, so a slow cluster endpoint cannot delay direct checks of every
@@ -210,7 +224,16 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	}
 	monitorDone := make(chan MonitorObservation, 1)
 	if o.Hosts != nil && trigger.MonitorDue {
-		go func() { monitorDone <- o.monitor(ctx, cr, trigger.MonitorTargets) }()
+		go func() { monitorDone <- o.monitor(ctx, cr, trigger.MonitorScope, trigger.MonitorTargets) }()
+	}
+	greenDone := make(chan MonitorObservation, 1)
+	greenStarted := false
+	if o.Hosts != nil && trigger.MonitorDue {
+		if endpoints, _ := greenEndpoints(cr, s.RDS); len(endpoints) > 0 {
+			greenStarted = true
+			greenRDS := s.RDS
+			go func() { greenDone <- o.probeGreen(ctx, cr, greenRDS) }()
+		}
 	}
 	if o.SQL != nil && trigger.DiscoveryDue {
 		s.Discovery = <-discoveryDone
@@ -225,16 +248,18 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	// Ordinary passes read status.rds only. An open Blue/Green window receives
 	// a current supplemental observation, but a Busy/Skipped urgent request must not
 	// promote the periodic cache into current switch evidence.
-	s.RDS = o.mergeRDSCache(cr, RDSObservation{Outcome: RDSOutcomeSkipped}, s.Now)
 	if o.RDS != nil && blueGreenWindowOpen(cr) {
 		s.RDS = o.mergeWindowRDS(cr, o.RDS.ObserveBlueGreenUrgent(ctx, cr), s.Now)
 	}
 	if o.Hosts != nil && trigger.MonitorDue {
 		s.Monitor = <-monitorDone
-		// Green coordinates can be learned from this pass's RDS observation.
-		// The regular member monitor already ran independently; only this
-		// blue/green-specific probe waits for the merged coordinate fact.
-		o.probeGreen(ctx, cr, &s)
+		if greenStarted {
+			mergeMonitorObservation(&s.Monitor, <-greenDone)
+		} else {
+			// A first urgent observation may supply green coordinates that did
+			// not exist when the parallel lanes started.
+			mergeMonitorObservation(&s.Monitor, o.probeGreen(ctx, cr, s.RDS))
+		}
 	}
 	if o.Client != nil {
 		// Reader admission compares a candidate with the published host list,
@@ -741,13 +766,13 @@ func instancesFromCache(cached map[string]v1alpha1.RDSInstanceStatus) map[string
 // may replace a cache member's DNS endpoint, but never introduces an
 // RDS-only member into the monitor set.
 func monitorEndpoints(cr *v1alpha1.PgBouncerAurora) (map[string]string, int32) {
-	return monitorEndpointsWithTargets(cr, nil, true)
+	return monitorEndpointsWithTargets(cr, MonitorScopeFull, nil, true)
 }
 
-// monitorEndpointsWithTargets overlays one control-requested direct probe
-// coordinate on the durable cache. The extra target is deliberately
-// process-local: it accelerates verification but never promotes a member.
-func monitorEndpointsWithTargets(cr *v1alpha1.PgBouncerAurora, targets map[string]string, rdsFresh bool) (map[string]string, int32) {
+// monitorEndpointsWithTargets builds either the complete durable monitor set
+// or a transient control-selected subset. Targets accelerate verification but
+// never promote a member into durable topology.
+func monitorEndpointsWithTargets(cr *v1alpha1.PgBouncerAurora, scope MonitorScope, targets map[string]string, rdsFresh bool) (map[string]string, int32) {
 	endpoints := map[string]string{}
 	port := cr.Spec.Discovery.Port
 	if port <= 0 {
@@ -759,28 +784,30 @@ func monitorEndpointsWithTargets(cr *v1alpha1.PgBouncerAurora, targets map[strin
 		}
 		endpoints[name] = instanceEndpoint(name, cr.Spec.Discovery.EndpointDomain)
 	}
-	addComposed(cr.Status.Topology.Writer)
-	for _, name := range cr.Status.Topology.Readers {
-		addComposed(name)
-	}
-	for name := range cr.Status.Topology.PendingReaders {
-		addComposed(name)
-	}
-	// A failover window retains its former writer as an explicit monitor
-	// target until the window settles. It was a discovered member before the
-	// role change, even if the current SQL result no longer lists it.
-	addComposed(cr.Status.Failover.OldWriter)
-	addComposed(cr.Status.Failover.NewWriter)
-	// RDS may enhance a known monitor target only while its core cache is
-	// Fresh. Once stale, composed instance DNS is safer than an old endpoint.
-	if rdsFresh {
-		for name, instance := range cr.Status.RDS.Instances {
-			if _, known := endpoints[name]; !known || instance.Endpoint == "" {
-				continue
-			}
-			endpoints[name] = instance.Endpoint
-			if instance.Port > 0 {
-				port = instance.Port
+	if scope != MonitorScopeTargetsOnly {
+		addComposed(cr.Status.Topology.Writer)
+		for _, name := range cr.Status.Topology.Readers {
+			addComposed(name)
+		}
+		for name := range cr.Status.Topology.PendingReaders {
+			addComposed(name)
+		}
+		// A failover window retains its former writer as an explicit monitor
+		// target until the window settles. It was a discovered member before the
+		// role change, even if the current SQL result no longer lists it.
+		addComposed(cr.Status.Failover.OldWriter)
+		addComposed(cr.Status.Failover.NewWriter)
+		// RDS may enhance a known monitor target only while its core cache is
+		// Fresh. Once stale, composed instance DNS is safer than an old endpoint.
+		if rdsFresh {
+			for name, instance := range cr.Status.RDS.Instances {
+				if _, known := endpoints[name]; !known || instance.Endpoint == "" {
+					continue
+				}
+				endpoints[name] = instance.Endpoint
+				if instance.Port > 0 {
+					port = instance.Port
+				}
 			}
 		}
 	}
@@ -792,12 +819,11 @@ func monitorEndpointsWithTargets(cr *v1alpha1.PgBouncerAurora, targets map[strin
 	return endpoints, port
 }
 
-// monitor runs the independent direct-probe lane over the durable member
-// cache. HostChecks itself probes each endpoint concurrently. Blue/green
-// probing follows the RDS merge in Observe because a fresh RDS call may have
-// supplied its coordinates for the first time in this pass.
-func (o Observer) monitor(ctx context.Context, cr *v1alpha1.PgBouncerAurora, targets map[string]string) MonitorObservation {
-	endpoints, port := monitorEndpointsWithTargets(cr, targets, o.rdsCacheFresh(cr, o.Now()))
+// monitor runs the independent direct-probe lane over either the durable
+// member cache or a control-selected target subset. Observe owns the separate
+// green-coordinate lane and merges both results before control runs.
+func (o Observer) monitor(ctx context.Context, cr *v1alpha1.PgBouncerAurora, scope MonitorScope, targets map[string]string) MonitorObservation {
+	endpoints, port := monitorEndpointsWithTargets(cr, scope, targets, o.rdsCacheFresh(cr, o.Now()))
 	return o.Hosts.Check(ctx, cr, endpoints, port)
 }
 
@@ -806,10 +832,10 @@ func (o Observer) monitor(ctx context.Context, cr *v1alpha1.PgBouncerAurora, tar
 // in status. The latter is what lets source 2 be probed EVERY pass (at the
 // fast tick) and survive a restart, without caching an RDS result as the
 // current topology.
-func greenEndpoints(cr *v1alpha1.PgBouncerAurora, s *Snapshot) (map[string]string, int32) {
+func greenEndpoints(cr *v1alpha1.PgBouncerAurora, rds RDSObservation) (map[string]string, int32) {
 	endpoints := map[string]string{}
 	port := int32(0)
-	for name, instance := range s.RDS.BlueGreen.GreenInstances {
+	for name, instance := range rds.BlueGreen.GreenInstances {
 		if instance.Endpoint == "" {
 			continue
 		}
@@ -833,13 +859,13 @@ func greenEndpoints(cr *v1alpha1.PgBouncerAurora, s *Snapshot) (map[string]strin
 	return endpoints, port
 }
 
-// probeGreen checks the green instances by name, then re-dials each
-// discovered IP directly to verify it as a coordinate, and merges the
-// results into the monitor facts.
-func (o Observer) probeGreen(ctx context.Context, cr *v1alpha1.PgBouncerAurora, s *Snapshot) {
-	endpoints, port := greenEndpoints(cr, s)
+// probeGreen checks the green instances by name, then re-dials each discovered
+// IP directly to verify it as a coordinate. The caller owns result merging so
+// this function can run concurrently without mutating the shared Snapshot.
+func (o Observer) probeGreen(ctx context.Context, cr *v1alpha1.PgBouncerAurora, rds RDSObservation) MonitorObservation {
+	endpoints, port := greenEndpoints(cr, rds)
 	if len(endpoints) == 0 {
-		return
+		return MonitorObservation{}
 	}
 	byName := o.Hosts.Check(ctx, cr, endpoints, port)
 
@@ -854,9 +880,7 @@ func (o Observer) probeGreen(ctx context.Context, cr *v1alpha1.PgBouncerAurora, 
 		byIP = o.Hosts.Check(ctx, cr, verify, port)
 	}
 
-	if s.Monitor.Hosts == nil {
-		s.Monitor.Hosts = map[string]HostCheck{}
-	}
+	out := MonitorObservation{Ran: true, Hosts: map[string]HostCheck{}}
 	for name := range endpoints {
 		check, ok := byName.Hosts[name]
 		if !ok {
@@ -865,7 +889,21 @@ func (o Observer) probeGreen(ctx context.Context, cr *v1alpha1.PgBouncerAurora, 
 		if ip, ok := byIP.Hosts[name]; ok {
 			check.AddressVerified = ip.Reachable
 		}
-		s.Monitor.Hosts[name] = check
+		out.Hosts[name] = check
+	}
+	return out
+}
+
+func mergeMonitorObservation(base *MonitorObservation, extra MonitorObservation) {
+	if !extra.Ran {
+		return
+	}
+	base.Ran = true
+	if base.Hosts == nil {
+		base.Hosts = map[string]HostCheck{}
+	}
+	for name, check := range extra.Hosts {
+		base.Hosts[name] = check
 	}
 }
 

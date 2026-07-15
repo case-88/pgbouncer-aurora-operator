@@ -1192,7 +1192,8 @@ func TestOpenTransitionRequestsGenericFastMonitor(t *testing.T) {
 		NewWriter:  "db-1",
 		SwitchedAt: &switchedAt,
 	}
-	if decision := Decide(s); !decision.Monitor.Next {
+	decision := Decide(s)
+	if !decision.Observation.MonitorNext || decision.Observation.DiscoveryNext || decision.Observation.MonitorScope != observe.MonitorScopeFull {
 		t.Fatalf("open transition must request a generic next monitor fact: %+v", decision)
 	}
 }
@@ -1216,10 +1217,10 @@ func TestRDSWriterCandidateRequestsFastDirectMonitor(t *testing.T) {
 	})
 
 	decision := Decide(s)
-	if decision.Report.Failover.Phase != v1alpha1.FailoverDetected || !decision.Monitor.Next {
+	if decision.Report.Failover.Phase != v1alpha1.FailoverDetected || !decision.Observation.MonitorNext || decision.Observation.DiscoveryNext {
 		t.Fatalf("uncorroborated RDS writer must hold and request a fast monitor: %+v", decision)
 	}
-	if got := decision.Monitor.Targets["db-2"]; got != "db-2.abc.example" {
+	if got := decision.Observation.MonitorTargets["db-2"]; got != "db-2.abc.example" {
 		t.Fatalf("fast monitor target = %q, want observed candidate endpoint", got)
 	}
 }
@@ -2079,6 +2080,12 @@ func TestBlueGreenPreparedDeploymentDoesNotOwn(t *testing.T) {
 	if verdict.OwnsWriter || verdict.Target.Publish || verdict.Phase != "Prepared" {
 		t.Fatalf("a deployment at rest must only surface: %+v", verdict)
 	}
+	if !verdict.Observation.DiscoveryNext || !verdict.Observation.MonitorNext || verdict.Observation.MonitorScope != observe.MonitorScopeTargetsOnly {
+		t.Fatalf("Prepared must request SQL discovery plus target-only monitor: %+v", verdict.Observation)
+	}
+	if got := verdict.Observation.MonitorTargets["db-1"]; got != "db-1.abc.example" {
+		t.Fatalf("Prepared blue writer target = %q, want published writer", got)
+	}
 }
 
 func TestBlueGreenFreshCacheProjectsPreparedPhase(t *testing.T) {
@@ -2598,6 +2605,9 @@ func TestBlueGreenSuspectsOnBlueWriteLock(t *testing.T) {
 	}
 	if verdict.Source != "db-1.abc.example" {
 		t.Fatalf("suspicion anchors the source: %+v", verdict)
+	}
+	if verdict.Tick != tickWindow || !verdict.Observation.DiscoveryNext || !verdict.Observation.MonitorNext || verdict.Observation.MonitorScope != observe.MonitorScopeTargetsOnly {
+		t.Fatalf("Suspected must request 100ms SQL discovery plus target-only monitor: %+v", verdict)
 	}
 }
 

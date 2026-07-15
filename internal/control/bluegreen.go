@@ -65,8 +65,10 @@ type BlueGreenVerdict struct {
 	Committed      string
 	ReturnMode     v1alpha1.BlueGreenReturnMode
 	SwitchedAt     time.Time
-	// Tick is the pace this scenario asks for (zero = no opinion).
-	Tick time.Duration
+	// Tick and Observation are the pace and exact observation lanes this
+	// scenario asks runtime to execute next (zero = no opinion).
+	Tick        time.Duration
+	Observation ObservationRequest
 }
 
 // DecideBlueGreen evaluates the blue/green scenario for one pass.
@@ -76,6 +78,12 @@ type BlueGreenVerdict struct {
 // Busy, failed passes, operator restarts — the window holds exactly as
 // published, because per-pass re-derivation needs no memory.
 func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health HealthVerdict) BlueGreenVerdict {
+	verdict := decideBlueGreen(s, evidence, health)
+	verdict.Observation = blueGreenObservationRequest(s, verdict)
+	return verdict
+}
+
+func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health HealthVerdict) BlueGreenVerdict {
 	prior := s.Resource.Status.BlueGreen
 	fresh := liveRDS(s)
 	view := effectiveGreenView(s)
@@ -321,6 +329,28 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	verdict.Target = reloadWriterTarget(s, verdict.Committed)
 	verdict.Phase = v1alpha1.BlueGreenSettling
 	return verdict
+}
+
+// blueGreenObservationRequest owns the scenario's cadence and scope. The
+// regular monitor checks only the current blue writer; probeGreen owns green
+// coordinates in the same observation pass so they are never probed twice.
+func blueGreenObservationRequest(s observe.Snapshot, verdict BlueGreenVerdict) ObservationRequest {
+	if verdict.Tick <= 0 {
+		return ObservationRequest{}
+	}
+	request := ObservationRequest{
+		DiscoveryNext: true,
+		MonitorNext:   true,
+		MonitorScope:  observe.MonitorScopeTargetsOnly,
+	}
+	source := verdict.Source
+	if source == "" {
+		source = publishedWriterHost(s)
+	}
+	if name := instanceNameOf(source); name != "" && source != "" {
+		request.MonitorTargets = map[string]string{name: source}
+	}
+	return request
 }
 
 // switchToGreen resolves the green writer coordinate and publishes the

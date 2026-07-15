@@ -7,6 +7,7 @@ import (
 	"errors"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -211,6 +212,39 @@ func TestObserveStartsCachedMonitorBeforeSlowDiscoveryCompletes(t *testing.T) {
 	}
 }
 
+func TestObservationTriggerPreventsOverlappingDiscoveryForOneCR(t *testing.T) {
+	releaseDiscovery := make(chan struct{})
+	discoveryStarted := make(chan struct{})
+	triggers := &oneShotObservationTrigger{trigger: ObservationTrigger{DiscoveryDue: true}}
+	observer := Observer{
+		SQL:                 blockingDiscoverer{started: discoveryStarted, release: releaseDiscovery},
+		ObservationTriggers: triggers,
+		Now:                 func() time.Time { return time.Unix(1752300000, 0) },
+	}
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := observer.Observe(context.Background(), cachedMonitorResource())
+		firstDone <- err
+	}()
+	select {
+	case <-discoveryStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first discovery did not start")
+	}
+
+	second, err := observer.Observe(context.Background(), cachedMonitorResource())
+	if err != nil {
+		t.Fatalf("second observe: %v", err)
+	}
+	if second.Discovery.DiscoveryAttemptedLive() {
+		t.Fatalf("consumed one-shot trigger started an overlapping discovery: %+v", second.Discovery)
+	}
+	close(releaseDiscovery)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first observe: %v", err)
+	}
+}
+
 func TestObserveMonitorOnlyTriggerSkipsDiscovery(t *testing.T) {
 	discovery := &countingDiscoverer{}
 	monitor := &recordingMonitor{}
@@ -294,6 +328,25 @@ func TestObserveFastMonitorIncludesControlCandidate(t *testing.T) {
 	}
 	if monitor.endpoints["db-old"] != "db-old.example" || monitor.endpoints["db-new"] != "db-new.example" {
 		t.Fatalf("fast monitor targets = %v", monitor.endpoints)
+	}
+}
+
+func TestObserveTargetOnlyMonitorExcludesDurableMembers(t *testing.T) {
+	monitor := &recordingMonitor{}
+	observer := Observer{
+		Hosts: monitor,
+		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{
+			MonitorDue:     true,
+			MonitorScope:   MonitorScopeTargetsOnly,
+			MonitorTargets: map[string]string{"db-new": "db-new.example"},
+		}},
+		Now: func() time.Time { return time.Unix(1752300000, 0) },
+	}
+	if _, err := observer.Observe(context.Background(), cachedMonitorResource()); err != nil {
+		t.Fatalf("observe: %v", err)
+	}
+	if !reflect.DeepEqual(monitor.endpoints, map[string]string{"db-new": "db-new.example"}) {
+		t.Fatalf("target-only monitor endpoints = %v", monitor.endpoints)
 	}
 }
 
@@ -1034,6 +1087,81 @@ func (r *countingWindowRDS) ObserveBlueGreenUrgent(context.Context, *v1alpha1.Pg
 	return r.observation
 }
 
+type blockingWindowRDS struct {
+	started chan struct{}
+	release <-chan struct{}
+}
+
+func (r blockingWindowRDS) ObserveBlueGreenUrgent(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
+	close(r.started)
+	<-r.release
+	return RDSObservation{Outcome: RDSOutcomeTimeout, Urgent: true}
+}
+
+type signalingGreenMonitor struct {
+	started chan struct{}
+	once    sync.Once
+}
+
+func (m *signalingGreenMonitor) Check(_ context.Context, _ *v1alpha1.PgBouncerAurora, endpoints map[string]string, _ int32) MonitorObservation {
+	out := MonitorObservation{Ran: true, Hosts: map[string]HostCheck{}}
+	for name, endpoint := range endpoints {
+		check := HostCheck{Reachable: true}
+		if name == "g-1" {
+			m.once.Do(func() { close(m.started) })
+			check.Address = "10.0.0.42"
+			if endpoint == "10.0.0.42" {
+				check.AddressVerified = true
+			}
+		}
+		out.Hosts[name] = check
+	}
+	return out
+}
+
+func TestObserveStartsGreenProbeBeforeUrgentReturns(t *testing.T) {
+	release := make(chan struct{})
+	rds := blockingWindowRDS{started: make(chan struct{}), release: release}
+	monitor := &signalingGreenMonitor{started: make(chan struct{})}
+	cr := cachedMonitorResource()
+	cr.Status.BlueGreen.Source = "db-blue.example"
+	cr.Status.BlueGreen.Green = []v1alpha1.GreenInstanceStatus{{
+		Name: "g-1", Endpoint: "g-1.example", Port: 5432, Writer: true,
+	}}
+	observer := Observer{
+		Hosts: monitor,
+		RDS:   rds,
+		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{
+			MonitorDue:     true,
+			MonitorScope:   MonitorScopeTargetsOnly,
+			MonitorTargets: map[string]string{"db-blue": "db-blue.example"},
+		}},
+		Now: func() time.Time { return time.Unix(1752300000, 0) },
+	}
+	done := make(chan Snapshot, 1)
+	go func() {
+		snapshot, _ := observer.Observe(context.Background(), cr)
+		done <- snapshot
+	}()
+
+	select {
+	case <-rds.started:
+	case <-time.After(time.Second):
+		t.Fatal("urgent RDS call did not start")
+	}
+	select {
+	case <-monitor.started:
+		// Green observation completed while the synchronous urgent call waited.
+	case <-time.After(time.Second):
+		t.Fatal("green probe waited for urgent RDS completion")
+	}
+	close(release)
+	snapshot := <-done
+	if check := snapshot.Monitor.Hosts["g-1"]; !check.Reachable || check.ReadOnly {
+		t.Fatalf("same-pass greenWriteOpen fact was not preserved: %+v", check)
+	}
+}
+
 func TestObserveRDSWindowBoundary(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	fresh := metav1.NewTime(now.Add(-time.Minute))
@@ -1323,7 +1451,7 @@ func TestObserveMonitorUsesComposedEndpointWhenRDSCacheStale(t *testing.T) {
 	}
 	monitor := &recordingMonitor{}
 	observer := Observer{Hosts: monitor, Now: func() time.Time { return now }}
-	observer.monitor(context.Background(), cr, nil)
+	observer.monitor(context.Background(), cr, MonitorScopeFull, nil)
 	if got := monitor.endpoints["db-old"]; got != "db-old.example" {
 		t.Fatalf("stale RDS endpoint must fall back to composed DNS, got %q", got)
 	}

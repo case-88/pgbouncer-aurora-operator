@@ -106,10 +106,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// failover or Blue/Green transition.
 		rdsLogger.Error(cacheErr, "write rds cache")
 	}
-	if r.Scheduler != nil && decision.Monitor.Next {
-		// A generic control output arms the next RequeueAfter pass with a
-		// monitor fact. This pump does not know which scenario asked for it.
-		r.Scheduler.ArmMonitor(req.NamespacedName, decision.Monitor.Targets)
+	if r.Scheduler != nil && (decision.Observation.DiscoveryNext || decision.Observation.MonitorNext) {
+		// A generic control output arms the next RequeueAfter pass. This pump
+		// transfers facts and does not know which scenario requested them.
+		r.Scheduler.ArmObservation(req.NamespacedName, observe.ObservationTrigger{
+			DiscoveryDue:   decision.Observation.DiscoveryNext,
+			MonitorDue:     decision.Observation.MonitorNext,
+			MonitorScope:   decision.Observation.MonitorScope,
+			MonitorTargets: decision.Observation.MonitorTargets,
+		})
 	}
 	// Permit recheck: the decision took time — apply starts only while the
 	// local renew is still inside the TTL, so two operators never write the
