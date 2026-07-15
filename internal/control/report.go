@@ -1,6 +1,7 @@
 package control
 
 import (
+	"errors"
 	"sort"
 	"strings"
 
@@ -72,7 +73,7 @@ func reportGreen(s observe.Snapshot) []v1alpha1.GreenInstanceStatus {
 	return s.Resource.Status.BlueGreen.Green
 }
 
-// reportWritableGreenWriter keeps one recent source-2 proof only when it
+// reportWritableGreenWriter keeps one recent green-write-open proof only when it
 // still names the current green writer coordinate. A negative probe or a
 // conclusive RDS completion/failure clears it immediately.
 func reportWritableGreenWriter(s observe.Snapshot, bg BlueGreenVerdict) *v1alpha1.GreenWriterWritableStatus {
@@ -138,12 +139,57 @@ func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict, health HealthVerdi
 		Mappings:                          reportGreenMappings(s, health),
 		WritableGreenWriter:               reportWritableGreenWriter(s, bg),
 		UrgentAttempt:                     bg.UrgentAttempt,
+		MetadataFunc:                      reportMetadataFunc(s),
 	}
 	if !bg.SwitchedAt.IsZero() {
 		switchedAt := metav1.NewTime(bg.SwitchedAt)
 		status.SwitchedAt = &switchedAt
 	}
 	return status
+}
+
+func reportMetadataFunc(s observe.Snapshot) *v1alpha1.BlueGreenMetadataFuncStatus {
+	var prior *v1alpha1.BlueGreenMetadataFuncStatus
+	if s.Resource != nil && s.Resource.Status.BlueGreen.MetadataFunc != nil {
+		value := *s.Resource.Status.BlueGreen.MetadataFunc
+		if value.ObservedAt != nil {
+			observed := *value.ObservedAt
+			value.ObservedAt = &observed
+		}
+		prior = &value
+	}
+	check := s.Discovery.MetadataFunc
+	if !s.Discovery.DiscoveryAttemptedLive() || s.Discovery.Err != "" || !check.Checked {
+		return prior
+	}
+	next := &v1alpha1.BlueGreenMetadataFuncStatus{RawStatus: check.Status, Error: check.Err}
+	switch {
+	case check.Err != "":
+		next.State = v1alpha1.BlueGreenMetadataFuncError
+	case !check.Capable:
+		next.State = v1alpha1.BlueGreenMetadataFuncUnsupported
+	case check.Status == "":
+		next.State = v1alpha1.BlueGreenMetadataFuncEmpty
+	case check.Status == blueGreenInProgress:
+		next.State = v1alpha1.BlueGreenMetadataFuncInProgress
+	case check.Status == blueGreenCompleted:
+		next.State = v1alpha1.BlueGreenMetadataFuncCompleted
+	case check.Status == blueGreenFailed:
+		next.State = v1alpha1.BlueGreenMetadataFuncFailed
+	default:
+		next.State = v1alpha1.BlueGreenMetadataFuncOther
+	}
+	if prior != nil && sameMetadataFuncStatus(*prior, *next) {
+		next.ObservedAt = prior.ObservedAt
+	} else if !s.Now.IsZero() {
+		observed := metav1.NewTime(s.Now)
+		next.ObservedAt = &observed
+	}
+	return next
+}
+
+func sameMetadataFuncStatus(a, b v1alpha1.BlueGreenMetadataFuncStatus) bool {
+	return a.State == b.State && a.RawStatus == b.RawStatus && a.Error == b.Error
 }
 
 func reportUnmappedGreen(s observe.Snapshot) []v1alpha1.GreenInstanceStatus {
@@ -389,7 +435,7 @@ func reportReaderSet(readers ReaderVerdict, executed bool) v1alpha1.ReaderSetSta
 
 // reportChangeEvents compares the durable status read by this pass with the
 // report it projects. A committed state change therefore logs exactly once.
-func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus) []logging.Event {
+func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus, failoverSuppressed bool) []logging.Event {
 	prior := s.Resource.Status
 	var events []logging.Event
 
@@ -472,7 +518,7 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus)
 		})
 	}
 
-	if failoverPhaseOrStable(prior.Failover.Phase) != failoverPhaseOrStable(next.Failover.Phase) {
+	if !failoverSuppressed && failoverPhaseOrStable(prior.Failover.Phase) != failoverPhaseOrStable(next.Failover.Phase) {
 		from := string(failoverPhaseOrStable(prior.Failover.Phase))
 		to := string(failoverPhaseOrStable(next.Failover.Phase))
 		events = append(events, logging.Event{
@@ -497,6 +543,19 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus)
 			},
 		})
 	}
+	if !metadataFuncStatusEqual(prior.BlueGreen.MetadataFunc, next.BlueGreen.MetadataFunc) && next.BlueGreen.MetadataFunc != nil {
+		from := metadataFuncStateLabel(prior.BlueGreen.MetadataFunc)
+		to := metadataFuncStateLabel(next.BlueGreen.MetadataFunc)
+		event := logging.Event{
+			Summary: "metadataFunc state changed: " + from + " -> " + to,
+			Detail:  "The live SQL metadata function returned a different switchover state.",
+			Attrs:   []any{"rawStatus", next.BlueGreen.MetadataFunc.RawStatus},
+		}
+		if next.BlueGreen.MetadataFunc.State == v1alpha1.BlueGreenMetadataFuncError {
+			event.Err = errors.New(next.BlueGreen.MetadataFunc.Error)
+		}
+		events = append(events, event)
+	}
 	if fallbackPhaseOrInactive(prior.Fallback.Phase) != fallbackPhaseOrInactive(next.Fallback.Phase) {
 		from := string(fallbackPhaseOrInactive(prior.Fallback.Phase))
 		to := string(fallbackPhaseOrInactive(next.Fallback.Phase))
@@ -518,6 +577,20 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus)
 		})
 	}
 	return events
+}
+
+func metadataFuncStatusEqual(a, b *v1alpha1.BlueGreenMetadataFuncStatus) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return sameMetadataFuncStatus(*a, *b)
+}
+
+func metadataFuncStateLabel(status *v1alpha1.BlueGreenMetadataFuncStatus) string {
+	if status == nil || status.State == "" {
+		return "Unobserved"
+	}
+	return string(status.State)
 }
 
 // reportDebugEvents is the dense issue-tracing trail: one verbose line per

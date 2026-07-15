@@ -141,7 +141,7 @@ func Decide(s observe.Snapshot) Decision {
 		d.Events = append(d.Events, readerEvents...)
 	}
 	d.Report = buildReport(s, d, writer, readers, blueGreen, health, fallback, readerSet)
-	d.Events = append(d.Events, reportChangeEvents(s, d.Report)...)
+	d.Events = append(d.Events, reportChangeEvents(s, d.Report, writer.Suppressed)...)
 
 	d.Observation = mergeObservationRequests(
 		writerObservationRequest(writer),

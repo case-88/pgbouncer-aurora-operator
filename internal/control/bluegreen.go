@@ -5,7 +5,7 @@
 // coordinate choice, exit — lives in this file. Coordinates
 // compare by physical identity (DBI), never by raw host strings.
 //
-// Entry is OR: either switch-state source — the SQL source-0 function
+// Entry is OR: either switch-state evidence — the SQL metadata function
 // riding the discovery connection, or the RDS metadata view — reporting
 // SWITCHOVER_IN_PROGRESS alone confirms the window. Return is blocked by
 // OR and allowed by AND over the available sources — and the return is a
@@ -48,7 +48,7 @@ type BlueGreenVerdict struct {
 	// blue/green switch outranks failover. While true, the failover
 	// scenario treats writer movement as switchover shake, not a failover.
 	OwnsWriter bool
-	// Suspected marks a source-1-only window (no switch-state confirmation
+	// Suspected marks a blue-write-lock-only window (no switch-state confirmation
 	// yet): it suppresses a LOW-confidence failover but yields to a
 	// CONFIRMED one.
 	Suspected bool
@@ -99,31 +99,28 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 		deploymentID = prior.DeploymentIdentifier
 	}
 
-	// The switch-state sources. Source 0 rides the discovery connection
-	// (free every pass); the RDS view only exists on a granted Success
-	// pass; source 2 is the monitor seeing a green writer open for writes
-	// (measured +11.2s — the switch is undeniably underway). Any one of
-	// them is a strong truth for entry (entry OR, three sources).
-	source0 := ""
+	// The switch-state evidence is the metadata function on the discovery
+	// connection, the granted RDS view, and the monitor seeing a green writer
+	// open for writes. Any one is strong entry evidence.
+	metadataFuncStatus := ""
 	if s.Discovery.DiscoveryAttemptedLive() {
-		source0 = s.Discovery.Switchover.Status
+		metadataFuncStatus = s.Discovery.MetadataFunc.Status
 	}
-	// Source 2: a green writer answering writable. The clone-name pattern
+	// A green writer answering writable. The clone-name pattern
 	// catches it without any RDS view; the named green writer (fresh or
 	// from the durable record) catches it precisely, even on a Skipped pass.
-	source2Writable := greenWriteOpen(s) || greenWriterWritable(s, view)
-	// claimed = a switch-STATE source (source 0 or RDS) says IN_PROGRESS.
-	// Only a switch-STATE source COLD-opens a window: source 2 (green
-	// writable) alone must not, because a green writer stays writable
-	// forever after completion, so a stale durable green record plus an
-	// unrelated writer outage would otherwise re-open the window and switch
-	// to stale coordinates. Source 2 instead
-	// PROMOTES an already-open (source-1 suspected) window to the jump.
+	greenOpen := greenWriteOpen(s) || greenWriterWritable(s, view)
+	// claimed means metadataFunc or RDS says IN_PROGRESS. Only switch-state
+	// evidence cold-opens a window: green write-open alone must not, because a
+	// green writer stays writable forever after completion.
+	// A write-open result instead promotes an already-open blue-write-lock
+	// suspicion window. Otherwise a stale durable green record plus an
+	// unrelated writer outage could re-open the window on stale coordinates.
 	claimed := (fresh && view.Exists && view.Status == blueGreenInProgress) ||
-		source0 == blueGreenInProgress
-	entry := claimed || source2Writable
+		metadataFuncStatus == blueGreenInProgress
+	entry := claimed || greenOpen
 	sawFailed := (fresh && view.Exists && view.Status == blueGreenFailed) ||
-		source0 == blueGreenFailed
+		metadataFuncStatus == blueGreenFailed
 
 	windowOpen := prior.Source != ""
 
@@ -160,8 +157,8 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 				Tick:       tickWindow,
 			}
 			return switchToGreen(s, verdict, view, health)
-		case deploymentEligible(s, view, prior.LastCompletedDeploymentIdentifier) && source1WriteLock(s) && source != "":
-			// Source 1 (blue writer write-lock) fires ~8.6s before the
+		case deploymentEligible(s, view, prior.LastCompletedDeploymentIdentifier) && blueWriteLocked(s) && source != "":
+			// The blue writer write-lock fires ~8.6s before the
 			// switch-state sources confirm. With a deployment present,
 			// that is a strong enough suspicion to open the window early
 			// and suppress failover — but NOT to jump. The window commits
@@ -230,7 +227,7 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 			}
 			verdict.Phase = v1alpha1.BlueGreenConfirmed
 			return verdict
-		case source1WriteLock(s):
+		case blueWriteLocked(s):
 			// Still only suspected — keep suppressing a low-confidence
 			// failover, keep the source anchored to the live blue writer,
 			// do not jump.
@@ -251,7 +248,7 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	// old writer. Re-issue the exact jump from the committed coordinate —
 	// a plain reload here would move the backend without the pause.
 	if publishedWriterHost(s) != verdict.Committed {
-		if source2Writable {
+		if greenOpen {
 			verdict.Target = switchWriterTarget(s, verdict.Committed)
 		} else {
 			verdict.Target = holdWriterTarget(s, verdict.Committed)
@@ -296,7 +293,7 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 		// Release when the green writer opens for writes (source 2), or
 		// give up at 30s (waiting clients then error, which beats an
 		// unbounded pause).
-		greenWritable := source2Writable
+		greenWritable := greenOpen
 		heldFor := s.Now.Sub(verdict.SwitchedAt)
 		if greenWritable || (!verdict.SwitchedAt.IsZero() && heldFor >= resumeGiveUp) {
 			verdict.Target = resumeWriterTarget(s, verdict.Committed)
@@ -336,11 +333,11 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	// vanished — view.Checked distinguishes a real deletion from a transient
 	// describe failure. A partial describe error abstains so it cannot
 	// return to the source too early.
-	// Source 0 stays queryable reporting COMPLETED until the deployment is
+	// metadataFunc stays queryable reporting COMPLETED until the deployment is
 	// deleted, so its explicit COMPLETED alone also allows the return.
-	source0Completed := source0 == blueGreenCompleted
+	metadataFuncCompleted := metadataFuncStatus == blueGreenCompleted
 	rdsVanished := fresh && view.Checked && !view.Partial && (view.Exists && view.Status == blueGreenCompleted || !view.Exists)
-	if !claimed && (rdsVanished || source0Completed) {
+	if !claimed && (rdsVanished || metadataFuncCompleted) {
 		return returnToSource(s, verdict, health)
 	}
 
@@ -411,7 +408,7 @@ func requestBlueGreenUrgent(s observe.Snapshot, verdict *BlueGreenVerdict) {
 	if !s.Discovery.DiscoveryAttemptedLive() {
 		return
 	}
-	metadata := s.Discovery.Switchover
+	metadata := s.Discovery.MetadataFunc
 	if metadata.Err == "" && metadata.Capable && metadata.Status != "" {
 		return
 	}
@@ -844,9 +841,9 @@ func normalizeReader(s observe.Snapshot) RoleTarget {
 	return RoleTarget{Publish: true, Desired: normalized}
 }
 
-// source2WriterOpen reports the specific green WRITER answering writable in
+// greenWriterOpenNow reports the specific green writer answering writable in
 // this pass's direct monitor result.
-func source2WriterOpen(s observe.Snapshot, greenWriter string) bool {
+func greenWriterOpenNow(s observe.Snapshot, greenWriter string) bool {
 	if !s.Monitor.Ran {
 		return false
 	}
@@ -854,14 +851,14 @@ func source2WriterOpen(s observe.Snapshot, greenWriter string) bool {
 	return ok && check.Reachable && !check.ReadOnly && !check.InRecovery
 }
 
-// greenWriterWritable is source 2 for the selected green writer. A current
-// direct probe wins. When a source-0/RDS confirmation arrives one reconcile
-// after that probe, the bounded durable proof preserves the one-shot path
+// greenWriterWritable is the selected green writer's open-for-write evidence.
+// A current direct probe wins. When metadataFunc/RDS confirmation arrives one
+// reconcile after that probe, the bounded durable proof preserves the one-shot path
 // without treating generic Healthy state as a write-capability signal.
 func greenWriterWritable(s observe.Snapshot, view observe.BlueGreenObservation) bool {
 	if s.Monitor.Ran {
 		if _, checked := s.Monitor.Hosts[view.GreenWriter]; checked {
-			return source2WriterOpen(s, view.GreenWriter)
+			return greenWriterOpenNow(s, view.GreenWriter)
 		}
 	}
 	return rememberedGreenWriterWritable(s, view)
@@ -941,11 +938,11 @@ func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict) BlueGree
 	return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted}
 }
 
-// source1WriteLock is source 1: the writer we currently route to answers
+// blueWriteLocked reports the writer we currently route to as reachable but
 // read-only while still NOT in recovery — the blue write-lock that leads
 // a switchover (measured +8.6s). It is read straight from the monitor,
 // independent of evidence (which vetoes a read-only writer to Conflict).
-func source1WriteLock(s observe.Snapshot) bool {
+func blueWriteLocked(s observe.Snapshot) bool {
 	name := instanceNameOf(publishedWriterHost(s))
 	if name == "" || !s.Monitor.Ran {
 		return false
@@ -1020,7 +1017,7 @@ func sourceHealthy(s observe.Snapshot, sourceHost string, health HealthVerdict) 
 }
 
 // greenClonePattern names the auto-generated green clones. It doubles as
-// the source-2 detector's green test and (in the reader machine) the
+// the green-write-open detector and (in the reader machine) the
 // transient-name shield — it needs no RDS view, so it covers the RDS-down
 // case too (the AWS wrapper uses the same rule).
 var greenClonePattern = regexp.MustCompile(`^(.+)-green-[a-z0-9]{6}$`)

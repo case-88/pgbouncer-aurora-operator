@@ -60,6 +60,10 @@ type WriterVerdict struct {
 	// WindowOpen tells the reader machine to leave the two window members
 	// to this scenario's judgment for the window's lifetime.
 	WindowOpen bool
+	// Suppressed means a confirmed blue/green window owns the observed writer
+	// movement. Report consumes this exact control fact instead of inferring
+	// suppression again from a source string or phase.
+	Suppressed bool
 	// Tick is the pace this scenario asks for (zero = no opinion).
 	Tick time.Duration
 	// MonitorTargets are transient direct-probe coordinates for an
@@ -104,17 +108,13 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	currentHost := publishedWriterHost(s)
 	currentName := instanceNameOf(currentHost)
 
-	// A CONFIRMED blue/green window owns the writer: a visible writer
-	// movement during switchover is held as shake, not executed as failover.
-	// Ownership alone is not a failover event, however. With no open failover
-	// window and no observed writer change, this scenario remains Stable.
+	// A confirmed blue/green window owns writer movement completely. Failover
+	// keeps an existing durable window coordinate so it can resume after the
+	// switchover, but it does not manufacture a Held phase, target, or tick.
 	if blueGreen.OwnsWriter && !blueGreen.Suspected {
-		writerChanged := s.Published.Writer.Exists &&
-			(s.Discovery.DiscoveryAvailable() && s.Discovery.Writer != "" && currentName != s.Discovery.Writer ||
-				s.RDS.Writer != "" && currentName != s.RDS.Writer)
-		if verdict.WindowOpen || writerChanged {
-			verdict.Phase = v1alpha1.FailoverHeld
-		}
+		verdict.Phase = v1alpha1.FailoverStable
+		verdict.Tick = 0
+		verdict.Suppressed = true
 		return verdict
 	}
 

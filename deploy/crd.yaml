@@ -5272,6 +5272,28 @@ spec:
                       - greenInstance
                       type: object
                     type: array
+                  metadataFunc:
+                    properties:
+                      error:
+                        type: string
+                      observedAt:
+                        format: date-time
+                        type: string
+                      rawStatus:
+                        type: string
+                      state:
+                        enum:
+                        - Empty
+                        - InProgress
+                        - Completed
+                        - Failed
+                        - Unsupported
+                        - Error
+                        - Other
+                        type: string
+                    required:
+                    - state
+                    type: object
                   phase:
                     enum:
                     - Prepared

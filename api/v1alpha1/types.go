@@ -626,6 +626,22 @@ const (
 	BlueGreenCoordinateDNSFallback   BlueGreenCoordinatePhase = "DNSFallback"
 )
 
+// BlueGreenMetadataFuncState is the typed result of
+// get_blue_green_fast_switchover_metadata on a live SQL discovery pass.
+// Absence of MetadataFunc means no live check has been recorded yet.
+// +kubebuilder:validation:Enum=Empty;InProgress;Completed;Failed;Unsupported;Error;Other
+type BlueGreenMetadataFuncState string
+
+const (
+	BlueGreenMetadataFuncEmpty       BlueGreenMetadataFuncState = "Empty"
+	BlueGreenMetadataFuncInProgress  BlueGreenMetadataFuncState = "InProgress"
+	BlueGreenMetadataFuncCompleted   BlueGreenMetadataFuncState = "Completed"
+	BlueGreenMetadataFuncFailed      BlueGreenMetadataFuncState = "Failed"
+	BlueGreenMetadataFuncUnsupported BlueGreenMetadataFuncState = "Unsupported"
+	BlueGreenMetadataFuncError       BlueGreenMetadataFuncState = "Error"
+	BlueGreenMetadataFuncOther       BlueGreenMetadataFuncState = "Other"
+)
+
 // BlueGreenUrgentReason identifies why control spent the scenario's single
 // synchronous RDS observation. The attempt belongs to one deployment and is
 // never reset by a reconcile or process restart.
@@ -738,6 +754,17 @@ type BlueGreenStatus struct {
 	// proof arrived on the immediately preceding monitor pass.
 	WritableGreenWriter *GreenWriterWritableStatus    `json:"writableGreenWriter,omitempty"`
 	UrgentAttempt       *BlueGreenUrgentAttemptStatus `json:"urgentAttempt,omitempty"`
+	MetadataFunc        *BlueGreenMetadataFuncStatus  `json:"metadataFunc,omitempty"`
+}
+
+// BlueGreenMetadataFuncStatus is the durable, change-only projection of the
+// SQL metadata function. RawStatus preserves an unrecognized Aurora value;
+// Error is populated only for the Error state.
+type BlueGreenMetadataFuncStatus struct {
+	State      BlueGreenMetadataFuncState `json:"state"`
+	RawStatus  string                     `json:"rawStatus,omitempty"`
+	Error      string                     `json:"error,omitempty"`
+	ObservedAt *metav1.Time               `json:"observedAt,omitempty"`
 }
 
 // BlueGreenUrgentAttemptStatus is the durable one-shot budget record for one

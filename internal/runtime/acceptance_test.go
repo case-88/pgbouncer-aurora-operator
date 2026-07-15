@@ -796,12 +796,12 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 		}
 	}
 
-	// Source 0 first opens the durable window. The following fast pass pays
+	// metadataFunc first opens the durable window. The following fast pass pays
 	// for the urgent RDS read and jumps with a hold (green not yet open for
 	// writes): waiting clients keep their TCP.
 	world.rds.BlueGreen = greenView()
 	h.refreshPeriodicRDS("prepared-rds")
-	world.discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	h.refreshPeriodicRDS("prepared-rds")
 	h.reconcile("open-window")
 	h.reconcile("confirm-and-hold")
@@ -863,7 +863,7 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 
 	// Completion: the renamed green answers under the original name now.
 	world.discovery.Writer = "db-1"
-	world.discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_COMPLETED"}
+	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_COMPLETED"}
 	world.rds = observe.RDSObservation{Outcome: observe.RDSOutcomeSuccess, Writer: "db-1",
 		BlueGreen: observe.BlueGreenObservation{Checked: true, DeploymentIdentifier: "bgd-test-1", Exists: true, Status: "SWITCHOVER_COMPLETED"}}
 	h.reconcile("complete-and-return")
@@ -1085,7 +1085,7 @@ func TestAcceptanceWriterDeletionExpiresWindowAndCleansUp(t *testing.T) {
 // and reaches serving-green in two passes.
 func greenSwitchingWorld() *fakeWorld {
 	world := steadyWorld()
-	world.discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	world.rds.BlueGreen = observe.BlueGreenObservation{
 		Checked:              true,
 		DeploymentIdentifier: "bgd-test-1",
@@ -1156,7 +1156,7 @@ func TestAcceptanceSourceReturnRequiresBothSourcesComplete(t *testing.T) {
 
 	// RDS reports COMPLETED but source 0 still says IN_PROGRESS: blocked.
 	world.rds.BlueGreen.Status = "SWITCHOVER_COMPLETED"
-	world.discovery.Switchover.Status = "SWITCHOVER_IN_PROGRESS"
+	world.discovery.MetadataFunc.Status = "SWITCHOVER_IN_PROGRESS"
 	h.reconcile("return-blocked")
 	writer, _ := h.publishedDesired("writer")
 	if writer.BackendHosts[0] != "db-1-green.example" {
@@ -1166,9 +1166,9 @@ func TestAcceptanceSourceReturnRequiresBothSourcesComplete(t *testing.T) {
 		t.Fatalf("the window must stay open while blocked: %+v", h.status().BlueGreen)
 	}
 
-	// Source 0 now agrees COMPLETED and the source name answers writable:
+	// metadataFunc now agrees COMPLETED and the source name answers writable:
 	// the return runs as a plain reload to the original name.
-	world.discovery.Switchover.Status = "SWITCHOVER_COMPLETED"
+	world.discovery.MetadataFunc.Status = "SWITCHOVER_COMPLETED"
 	world.discovery.Writer = "db-1"
 	h.reconcile("return-allowed")
 	writer, _ = h.publishedDesired("writer")
@@ -1230,7 +1230,7 @@ func TestAcceptanceCheckpointBeforePublishReissuesHold(t *testing.T) {
 			"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN"},
 		},
 	}
-	world.discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	h.refreshPeriodicRDS("prepared-rds")
 	h.reconcile("open-window")
 	h.reconcile("jump-and-checkpoint")
@@ -1270,7 +1270,7 @@ func TestAcceptanceCheckpointAfterPublishKeepsHolding(t *testing.T) {
 			"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN"},
 		},
 	}
-	world.discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	h.refreshPeriodicRDS("prepared-rds")
 	h.reconcile("open-window")
 	h.reconcile("jump")
@@ -1443,7 +1443,7 @@ func TestAcceptanceReaderPartialPublishReissued(t *testing.T) {
 	world.monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true} // skip hold
 	h := newHarness(t, world)
 	h.reconcile("bootstrap")
-	world.discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	h.reconcile("open-window")
 	h.reconcile("jump")
 	reader, _ := h.publishedDesired("reader")

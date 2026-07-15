@@ -133,7 +133,7 @@ type ObservationTrigger struct {
 
 // DiscoverySource identifies how the SQL topology facts in a Snapshot were
 // obtained. Cached facts can preserve an already accepted topology, but they
-// cannot create a new source-0 or reader-admission fact.
+// cannot create a new metadataFunc or reader-admission fact.
 type DiscoverySource string
 
 const (
@@ -1045,8 +1045,9 @@ type DiscoveryObservation struct {
 	// never from bare instance names.
 	Endpoints map[string]string
 	Port      int32
-	// Switchover is the source-0 read from the same answering server.
-	Switchover SwitchoverCheck
+	// MetadataFunc is the fast-switchover metadata read from the same
+	// answering server.
+	MetadataFunc MetadataFuncCheck
 }
 
 // DiscoveryAvailable reports whether this pass has an accepted SQL topology
@@ -1059,24 +1060,24 @@ func (d DiscoveryObservation) DiscoveryAvailable() bool {
 }
 
 // DiscoveryLive reports whether this pass actually ran SQL successfully.
-// Cached discovery must not be used for source-0 or new-membership facts.
+// Cached discovery must not be used for metadataFunc or new-membership facts.
 func (d DiscoveryObservation) DiscoveryLive() bool {
 	return d.Err == "" && d.Writer != "" && (d.Source == DiscoverySourceLive || (d.Source == "" && d.Ran))
 }
 
 // DiscoveryAttemptedLive reports that the SQL lane ran, even when its result
-// was empty or failed. Blue/Green source 0 uses this to distinguish a live
-// source check from a cached or unscheduled pass.
+// was empty or failed. Blue/Green uses this to distinguish a live
+// metadataFunc check from a cached or unscheduled pass.
 func (d DiscoveryObservation) DiscoveryAttemptedLive() bool {
 	return d.Source == DiscoverySourceLive || (d.Source == "" && d.Ran)
 }
 
-// SwitchoverCheck is source 0: the blue/green fast-switchover metadata
-// function. Capable is false when the function does not exist on this
+// MetadataFuncCheck is the blue/green fast-switchover metadata function
+// result. Capable is false when the function does not exist on this
 // Aurora version (a to_regproc existence check, never a version branch).
 // Status carries the role=TARGET record's status; empty means no row,
-// not capable, or not checked — an abstaining source, never a claim.
-type SwitchoverCheck struct {
+// not capable, or not checked.
+type MetadataFuncCheck struct {
 	Checked bool
 	Capable bool
 	Status  string

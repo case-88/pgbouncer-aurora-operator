@@ -2023,7 +2023,7 @@ func TestBlueGreenTerminalDeploymentDoesNotOpenPrepared(t *testing.T) {
 func TestBlueGreenUrgentRequestedOnceForWriteLockAndMetadataAbstention(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
-		s.Discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: false}
+		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: false}
 		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 	})
 
@@ -2049,7 +2049,7 @@ func TestBlueGreenMetadataFuncDecisionDoesNotRequestUrgent(t *testing.T) {
 		view := blueGreenView("AVAILABLE")
 		view.GreenInstances = nil
 		s.RDS.BlueGreen = view
-		s.Discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: blueGreenInProgress}
+		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenInProgress}
 	})
 
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
@@ -2260,11 +2260,11 @@ func TestBlueGreenCachedInProgressDoesNotOpenWindow(t *testing.T) {
 }
 
 // A cached SQL checkpoint preserves topology continuity but cannot replay the
-// source-0 switchover signal and open a new Blue/Green window.
+// metadataFunc switchover signal and open a new Blue/Green window.
 func TestBlueGreenCachedDiscoveryDoesNotOpenWindow(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.Discovery.Source = observe.DiscoverySourceCached
-		s.Discovery.Switchover = observe.SwitchoverCheck{
+		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{
 			Checked: true, Capable: true, Status: blueGreenInProgress,
 		}
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
@@ -2344,14 +2344,14 @@ func TestBlueGreenHoldsCommittedThroughSkippedPasses(t *testing.T) {
 	}
 }
 
-func TestWriterHeldWhileBlueGreenOwns(t *testing.T) {
+func TestWriterStableWhileBlueGreenOwns(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.Discovery.Writer = "db-2" // switchover shake, not a failover
 		s.RDS.Writer = "db-2"
 	})
 	verdict := DecideWriter(s, DecideEvidence(s), BlueGreenVerdict{OwnsWriter: true})
-	if verdict.Target.Publish || verdict.Phase != "Held" {
-		t.Fatalf("a confirmed blue/green window must hold the writer: %+v", verdict)
+	if verdict.Target.Publish || verdict.Phase != v1alpha1.FailoverStable {
+		t.Fatalf("a confirmed blue/green window must suppress failover completely: %+v", verdict)
 	}
 }
 
@@ -2375,7 +2375,7 @@ func TestBlueGreenCompletionReturnsToSourceAsReload(t *testing.T) {
 
 // A cached COMPLETED value is not live evidence for returning from an open
 // window. The current committed coordinate remains authoritative until the
-// urgent RDS result or source-0 confirms the return gate.
+// urgent RDS result or metadataFunc confirms the return gate.
 func TestBlueGreenCachedCompletionDoesNotCloseWindow(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		openWindow(s, "db-1-green.abc.example")
@@ -2441,12 +2441,12 @@ func TestBlueGreenFailedAfterCommitWaitsForHealthySourceThenReturns(t *testing.T
 	}
 }
 
-// Source 0 rides the discovery connection, so it can confirm entry alone
+// metadataFunc rides the discovery connection, so it can confirm entry alone
 // while the ticketed RDS view is still Skipped (entry OR).
-func TestBlueGreenEntersOnSource0Alone(t *testing.T) {
+func TestBlueGreenEntersOnMetadataFuncAlone(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
-		s.Discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if !verdict.OwnsWriter || verdict.Phase != "Confirmed" || verdict.Target.Publish {
@@ -2459,11 +2459,11 @@ func TestBlueGreenEntersOnSource0Alone(t *testing.T) {
 
 // Return is blocked by OR: RDS may already say COMPLETED, but while
 // source 0 still claims IN_PROGRESS nothing goes back.
-func TestBlueGreenReturnBlockedWhileSource0InProgress(t *testing.T) {
+func TestBlueGreenReturnBlockedWhileMetadataFuncInProgress(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		openWindow(s, "db-1-green.abc.example")
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_COMPLETED")
-		s.Discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Phase != "Settling" || verdict.Committed != "db-1-green.abc.example" {
@@ -2474,10 +2474,10 @@ func TestBlueGreenReturnBlockedWhileSource0InProgress(t *testing.T) {
 	}
 }
 
-// Source 2 (a writable green writer) promotes a source-1 suspected window
+// A writable green writer promotes a blue-write-lock suspected window
 // to the jump. It does not cold-open a window on its own because a green
 // writer remains writable after a completed switch.
-func TestBlueGreenSource2PromotesSuspectedWindow(t *testing.T) {
+func TestBlueGreenGreenWriteOpenPromotesSuspectedWindow(t *testing.T) {
 	// A suspected window is already open (source 1 opened it), and a green
 	// clone answers writable this pass.
 	s := writerSnapshot(func(s *observe.Snapshot) {
@@ -2496,10 +2496,10 @@ func TestBlueGreenSource2PromotesSuspectedWindow(t *testing.T) {
 	}
 }
 
-// Source 2 alone does NOT cold-open a window: a writable green writer with
+// Green write-open alone does NOT cold-open a window: a writable green writer with
 // no open window and no switch-state source is treated as steady, not a
 // re-entry.
-func TestBlueGreenSource2DoesNotColdOpen(t *testing.T) {
+func TestBlueGreenGreenWriteOpenDoesNotColdOpen(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
 		s.Resource.Status.BlueGreen.Green = []v1alpha1.GreenInstanceStatus{
@@ -2515,7 +2515,7 @@ func TestBlueGreenSource2DoesNotColdOpen(t *testing.T) {
 	}
 }
 
-// Source 2 must NEVER block the return: the green writer stays writable
+// Green write-open must NEVER block the return: the green writer stays writable
 // forever after the switchover (it IS the new writer). The return OR is
 // over source 0 and RDS alone.
 func TestBlueGreenGreenWriteOpenDoesNotBlockReturn(t *testing.T) {
@@ -2791,7 +2791,7 @@ func TestReadersRejectTransientGreenName(t *testing.T) {
 	}
 }
 
-// Source 1 (blue write-lock) opens the window early as Suspected: it
+// Blue write-lock opens the window early as Suspected: it
 // suppresses failover but does NOT jump — the window commits only on a
 // real switch-state confirmation.
 func TestBlueGreenSuspectsOnBlueWriteLock(t *testing.T) {
@@ -2903,7 +2903,7 @@ func TestBlueGreenSourceReturnCompletesOnlyAfterExactAck(t *testing.T) {
 func TestBlueGreenReanchorsSourceOnBlueInternalFailover(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{Source: "db-1.abc.example"}
-		s.Discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped} // no green coord yet
 		// blue-internal failover: the live blue writer is now db-3.
 		s.Discovery.Writer = "db-3"
@@ -3042,13 +3042,13 @@ func TestBlueGreenInconclusiveViewDoesNotReturn(t *testing.T) {
 	}
 }
 
-// Source 0's explicit COMPLETED
+// metadataFunc's explicit COMPLETED
 // allows the return on its own, even with the RDS view absent this pass.
-func TestBlueGreenSource0CompletedAllowsReturnAlone(t *testing.T) {
+func TestBlueGreenMetadataFuncCompletedAllowsReturnAlone(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		openWindow(s, "db-1-green.abc.example")
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
-		s.Discovery.Switchover = observe.SwitchoverCheck{Checked: true, Capable: true, Status: "SWITCHOVER_COMPLETED"}
+		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_COMPLETED"}
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Phase != v1alpha1.BlueGreenSettling || verdict.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
@@ -3086,7 +3086,7 @@ func TestBlueGreenPreparedSurvivesSkippedPass(t *testing.T) {
 	}
 }
 
-// Source 2 confirms entry on a Skipped RDS pass because the green
+// Green write-open confirms entry on a Skipped RDS pass because the green
 // writer is probed every pass from the durable coordinates. The jump lands
 // on the persisted green coordinate with no fresh RDS view this pass.
 func TestBlueGreenJumpsFromDurableGreenOnSkippedPass(t *testing.T) {
@@ -3309,6 +3309,122 @@ func TestBlueGreenReaderSameDBICoordinateChangeUsesReload(t *testing.T) {
 	}
 	if !reflect.DeepEqual(verdict.Reader.Desired.BackendHosts, []string{"db-0-green.abc.example"}) {
 		t.Fatalf("the reload must publish the selected canonical coordinate: %v", verdict.Reader.Desired.BackendHosts)
+	}
+}
+
+func TestBlueGreenSuppressionKeepsFailoverStableAndSilent(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Discovery.Writer = "db-2"
+		s.Discovery.Endpoints["db-2"] = "db-2.abc.example"
+	})
+	blueGreen := BlueGreenVerdict{OwnsWriter: true, Source: "db-1.abc.example"}
+	writer := decideWriter(s, DecideEvidence(s), blueGreen, DecideHealth(s))
+	if writer.Phase != v1alpha1.FailoverStable || writer.Target.Publish {
+		t.Fatalf("a blue/green-owned writer movement must not surface as failover: %+v", writer)
+	}
+
+	s.Resource.Status.Failover = v1alpha1.FailoverStatus{
+		Phase: v1alpha1.FailoverWaiting, OldWriter: "db-0", NewWriter: "db-1",
+		SwitchedAt: &metav1.Time{Time: s.Now.Add(-time.Second)},
+	}
+	writer = decideWriter(s, DecideEvidence(s), blueGreen, DecideHealth(s))
+	if writer.Phase != v1alpha1.FailoverStable || !writer.WindowOpen || writer.OldWriter != "db-0" || writer.NewWriter != "db-1" {
+		t.Fatalf("suppression must preserve the open failover coordinates without a fake phase: %+v", writer)
+	}
+
+	next := s.Resource.Status
+	next.Failover = failoverStatus(writer)
+	next.BlueGreen.Source = blueGreen.Source
+	for _, event := range reportChangeEvents(s, next, writer.Suppressed) {
+		if event.Summary == "failover phase changed: Waiting -> Stable" {
+			t.Fatalf("a suppressed failover must not emit a phase event: %#v", event)
+		}
+	}
+
+	s.Resource.Status.Failover = v1alpha1.FailoverStatus{Phase: v1alpha1.FailoverStable}
+	next = s.Resource.Status
+	next.BlueGreen.Source = blueGreen.Source
+	next.BlueGreen.Phase = v1alpha1.BlueGreenSuspected
+	next.Failover.Phase = v1alpha1.FailoverSwitching
+	events := reportChangeEvents(s, next, false)
+	found := false
+	for _, event := range events {
+		if event.Summary == "failover phase changed: Stable -> Switching" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("an unsuppressed failover must remain visible during suspicion: %#v", events)
+	}
+}
+
+func TestMetadataFuncProjectionUsesLiveDiscoveryOnly(t *testing.T) {
+	s := writerSnapshot(nil)
+	s.Resource.Status.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
+		State: v1alpha1.BlueGreenMetadataFuncEmpty,
+	}
+	s.Discovery.Source = observe.DiscoverySourceCached
+	s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenInProgress}
+	cached := reportBlueGreen(s, BlueGreenVerdict{}, DecideHealth(s))
+	if cached.MetadataFunc == nil || cached.MetadataFunc.State != v1alpha1.BlueGreenMetadataFuncEmpty {
+		t.Fatalf("cached discovery must preserve the last live metadataFunc result: %+v", cached.MetadataFunc)
+	}
+
+	s.Discovery.Source = observe.DiscoverySourceLive
+	live := reportBlueGreen(s, BlueGreenVerdict{}, DecideHealth(s))
+	if live.MetadataFunc == nil || live.MetadataFunc.State != v1alpha1.BlueGreenMetadataFuncInProgress {
+		t.Fatalf("live metadataFunc must project its typed state: %+v", live.MetadataFunc)
+	}
+}
+
+func TestMetadataFuncEventsAreChangeOnly(t *testing.T) {
+	s := snapshotWith(func(s *observe.Snapshot) {
+		s.Resource = &v1alpha1.PgBouncerAurora{}
+		s.Resource.Status.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
+			State: v1alpha1.BlueGreenMetadataFuncEmpty,
+		}
+	})
+	next := s.Resource.Status
+	next.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
+		State: v1alpha1.BlueGreenMetadataFuncInProgress, RawStatus: blueGreenInProgress,
+	}
+	events := reportChangeEvents(s, next, false)
+	if len(events) != 1 || events[0].Summary != "metadataFunc state changed: Empty -> InProgress" || events[0].Err != nil {
+		t.Fatalf("metadataFunc state change event = %#v", events)
+	}
+
+	s.Resource.Status = next
+	if events := reportChangeEvents(s, next, false); len(events) != 0 {
+		t.Fatalf("an unchanged metadataFunc state must be silent: %#v", events)
+	}
+	completed := next
+	completed.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
+		State: v1alpha1.BlueGreenMetadataFuncCompleted, RawStatus: blueGreenCompleted,
+	}
+	events = reportChangeEvents(s, completed, false)
+	if len(events) != 1 || events[0].Summary != "metadataFunc state changed: InProgress -> Completed" || events[0].Err != nil {
+		t.Fatalf("metadataFunc completion event = %#v", events)
+	}
+
+	s.Resource.Status = completed
+	failed := completed
+	failed.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
+		State: v1alpha1.BlueGreenMetadataFuncError, Error: "permission denied",
+	}
+	events = reportChangeEvents(s, failed, false)
+	if len(events) != 1 || events[0].Err == nil {
+		t.Fatalf("the first metadataFunc error must emit one ERROR event: %#v", events)
+	}
+	s.Resource.Status = failed
+	if events := reportChangeEvents(s, failed, false); len(events) != 0 {
+		t.Fatalf("the same metadataFunc error must not repeat: %#v", events)
+	}
+
+	recovered := failed
+	recovered.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{State: v1alpha1.BlueGreenMetadataFuncCompleted, RawStatus: blueGreenCompleted}
+	events = reportChangeEvents(s, recovered, false)
+	if len(events) != 1 || events[0].Summary != "metadataFunc state changed: Error -> Completed" || events[0].Err != nil {
+		t.Fatalf("metadataFunc recovery must emit one INFO event: %#v", events)
 	}
 }
 
@@ -3785,7 +3901,7 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 
 	// Identical prior and next: silent.
 	same := s.Resource.Status
-	if events := reportChangeEvents(s, same); len(events) != 0 {
+	if events := reportChangeEvents(s, same, false); len(events) != 0 {
 		t.Fatalf("an unchanged projection must be silent: %#v", events)
 	}
 
@@ -3794,7 +3910,7 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 		Failover: v1alpha1.FailoverStatus{Phase: v1alpha1.FailoverStable},
 		Fallback: v1alpha1.FallbackStatus{Phase: v1alpha1.FallbackInactive},
 	}
-	if events := reportChangeEvents(s, next); len(events) != 0 {
+	if events := reportChangeEvents(s, next, false); len(events) != 0 {
 		t.Fatalf("normalized default phases must not log a transition: %#v", events)
 	}
 
@@ -3804,7 +3920,7 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 	explicitUnknown.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{
 		"db-0": {Phase: v1alpha1.HealthUnknown, FailureStreak: 1},
 	}
-	if events := reportChangeEvents(s, explicitUnknown); len(events) != 0 {
+	if events := reportChangeEvents(s, explicitUnknown, false); len(events) != 0 {
 		t.Fatalf("empty -> explicit Unknown must not log a health transition: %#v", events)
 	}
 	s.Resource.Status = explicitUnknown
@@ -3812,7 +3928,7 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 	nextUnknown.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{
 		"db-0": {Phase: v1alpha1.HealthUnknown, FailureStreak: 2},
 	}
-	if events := reportChangeEvents(s, nextUnknown); len(events) != 0 {
+	if events := reportChangeEvents(s, nextUnknown, false); len(events) != 0 {
 		t.Fatalf("Unknown streak changes must not log a health transition: %#v", events)
 	}
 	s.Resource.Status = v1alpha1.PgBouncerAuroraStatus{}
@@ -3829,7 +3945,7 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 		BlueGreen: v1alpha1.BlueGreenStatus{Phase: "Switching"},
 		Fallback:  v1alpha1.FallbackStatus{Phase: v1alpha1.FallbackActive, TargetWriter: "db-1"},
 	}
-	events := reportChangeEvents(s, next)
+	events := reportChangeEvents(s, next, false)
 	summaries := map[string]int{}
 	for _, event := range events {
 		summaries[event.Summary]++
@@ -3848,7 +3964,7 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 
 	// The change committed (prior = next): the same projection is silent.
 	s.Resource.Status = next
-	if events := reportChangeEvents(s, next); len(events) != 0 {
+	if events := reportChangeEvents(s, next, false); len(events) != 0 {
 		t.Fatalf("a committed change must not log again: %#v", events)
 	}
 
@@ -3856,7 +3972,7 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 	moved := next
 	moved.Topology.Writer = "db-2"
 	moved.Topology.Readers = []string{"db-0"}
-	events = reportChangeEvents(s, moved)
+	events = reportChangeEvents(s, moved, false)
 	summaries = map[string]int{}
 	for _, event := range events {
 		summaries[event.Summary]++
@@ -3878,19 +3994,19 @@ func TestTopologySourceDisagreementEventsFireOnChangeOnly(t *testing.T) {
 		Conflicts:  []string{"sql writer db-1 differs from auxiliary rds writer db-stale"},
 	}
 
-	events := reportChangeEvents(s, next)
+	events := reportChangeEvents(s, next, false)
 	if len(events) != 2 || events[0].Summary != "topology established" ||
 		events[1].Summary != "topology source disagreement detected" {
 		t.Fatalf("disagreement entry events = %#v", events)
 	}
 	s.Resource.Status = next
-	if events := reportChangeEvents(s, next); len(events) != 0 {
+	if events := reportChangeEvents(s, next, false); len(events) != 0 {
 		t.Fatalf("unchanged disagreement must be silent: %#v", events)
 	}
 
 	resolved := next
 	resolved.Topology.Conflicts = nil
-	events = reportChangeEvents(s, resolved)
+	events = reportChangeEvents(s, resolved, false)
 	if len(events) != 1 || events[0].Summary != "topology source disagreement resolved" {
 		t.Fatalf("disagreement resolution events = %#v", events)
 	}
@@ -3920,14 +4036,14 @@ func TestReaderSetPhaseEventsIncludeTransitionInSummary(t *testing.T) {
 	next := s.Resource.Status
 	next.ReaderSet.Phase = v1alpha1.ReaderSetVerifying
 
-	events := reportChangeEvents(s, next)
+	events := reportChangeEvents(s, next, false)
 	if len(events) != 1 || events[0].Summary != "reader set phase changed: Stable -> Verifying" {
 		t.Fatalf("reader-set phase event = %#v", events)
 	}
 
 	s.Resource.Status = next
 	next.ReaderSet.Phase = v1alpha1.ReaderSetStable
-	events = reportChangeEvents(s, next)
+	events = reportChangeEvents(s, next, false)
 	if len(events) != 1 || events[0].Summary != "reader set phase changed: Verifying -> Stable" {
 		t.Fatalf("reader-set completion event = %#v", events)
 	}
@@ -3997,7 +4113,7 @@ func blueGreenViewWithReaders(status string) observe.BlueGreenObservation {
 func TestBlueGreenJumpExcludesConfirmedUnhealthyGreenReader(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS.BlueGreen = blueGreenViewWithReaders("SWITCHOVER_IN_PROGRESS")
-		s.Discovery.Switchover.Status = "SWITCHOVER_IN_PROGRESS"
+		s.Discovery.MetadataFunc.Status = "SWITCHOVER_IN_PROGRESS"
 		// db-0-green is confirmed Unhealthy; db-2-green has no judgment yet.
 		observedAt := metav1.NewTime(s.Now)
 		s.Resource.Status.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{
@@ -4142,7 +4258,7 @@ func TestBlueGreenGreenHealthPersistsAcrossDecisionPasses(t *testing.T) {
 // frozen — the ordinary reader machine's add/remove never publishes.
 func TestBlueGreenSuspectedWindowFreezesReaderPayload(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
-		// Source 1 only: blue writer write-locked, deployment present.
+		// Blue write-lock only: deployment present.
 		s.RDS.BlueGreen = blueGreenViewWithReaders("AVAILABLE")
 		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 		// The ordinary machine would ADD db-3 this pass (confirmed reader).

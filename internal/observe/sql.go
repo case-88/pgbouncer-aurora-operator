@@ -28,7 +28,7 @@ const (
 // masterSessionID marks the writer row in aurora_replica_status().
 const masterSessionID = "MASTER_SESSION_ID"
 
-// Source 0: the fast-switchover metadata function. Its presence is a
+// The fast-switchover metadata function. Its presence is a
 // capability — some Aurora PG minors ship it and AWS can add it in a
 // patch, so the code checks existence instead of hard-coding versions.
 const (
@@ -99,7 +99,7 @@ func (d SQLDiscovery) Discover(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 
 	var lastErr error
 	for _, endpoint := range endpoints {
-		rows, identity, switchover, err := d.query(ctx, cr, endpoint, port, username, password, timeout)
+		rows, identity, metadataFunc, err := d.query(ctx, cr, endpoint, port, username, password, timeout)
 		if err != nil {
 			lastErr = fmt.Errorf("%s: %w", endpoint, err)
 			continue
@@ -107,7 +107,7 @@ func (d SQLDiscovery) Discover(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 		parsed := parseReplicaRows(rows, identity, cr.Spec.Discovery.EndpointDomain, port, time.Now())
 		parsed.Endpoint = endpoint
 		parsed.ServerIdentity = identity
-		parsed.Switchover = switchover
+		parsed.MetadataFunc = metadataFunc
 		return parsed
 	}
 	if lastErr != nil {
@@ -132,25 +132,25 @@ func (d SQLDiscovery) credentials(ctx context.Context, cr *v1alpha1.PgBouncerAur
 	return username, password, nil
 }
 
-func (d SQLDiscovery) query(ctx context.Context, cr *v1alpha1.PgBouncerAurora, endpoint string, port int32, username, password string, timeout time.Duration) ([]replicaRow, string, SwitchoverCheck, error) {
+func (d SQLDiscovery) query(ctx context.Context, cr *v1alpha1.PgBouncerAurora, endpoint string, port int32, username, password string, timeout time.Duration) ([]replicaRow, string, MetadataFuncCheck, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	conn, err := pgx.Connect(dialCtx, discoveryDSN(cr, endpoint, port, username, password, timeout))
 	if err != nil {
-		return nil, "", SwitchoverCheck{}, err
+		return nil, "", MetadataFuncCheck{}, err
 	}
 	defer conn.Close(context.Background())
 
 	var identity string
 	if err := conn.QueryRow(dialCtx, "SELECT aurora_db_instance_identifier()").Scan(&identity); err != nil {
-		return nil, "", SwitchoverCheck{}, fmt.Errorf("identity: %w", err)
+		return nil, "", MetadataFuncCheck{}, fmt.Errorf("identity: %w", err)
 	}
 
 	rows, err := conn.Query(dialCtx,
 		"SELECT server_id, session_id, last_update_timestamp FROM aurora_replica_status()")
 	if err != nil {
-		return nil, "", SwitchoverCheck{}, fmt.Errorf("replica status: %w", err)
+		return nil, "", MetadataFuncCheck{}, fmt.Errorf("replica status: %w", err)
 	}
 	defer rows.Close()
 
@@ -158,21 +158,21 @@ func (d SQLDiscovery) query(ctx context.Context, cr *v1alpha1.PgBouncerAurora, e
 	for rows.Next() {
 		row, err := scanReplicaRow(rows)
 		if err != nil {
-			return nil, "", SwitchoverCheck{}, fmt.Errorf("scan replica row: %w", err)
+			return nil, "", MetadataFuncCheck{}, fmt.Errorf("scan replica row: %w", err)
 		}
 		parsed = append(parsed, row)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, "", SwitchoverCheck{}, err
+		return nil, "", MetadataFuncCheck{}, err
 	}
-	return parsed, identity, d.checkSwitchover(dialCtx, conn), nil
+	return parsed, identity, d.checkMetadataFunc(dialCtx, conn), nil
 }
 
-// checkSwitchover runs source 0 on the discovery connection. Failures are
-// facts on the check, never discovery errors: the topology answer above
-// stands on its own, and an abstaining source 0 simply claims nothing.
-func (d SQLDiscovery) checkSwitchover(ctx context.Context, conn *pgx.Conn) SwitchoverCheck {
-	out := SwitchoverCheck{Checked: true}
+// checkMetadataFunc runs the Aurora fast-switchover metadata function on the
+// discovery connection. Failures are facts on the check, never discovery
+// errors: the topology answer above stands on its own.
+func (d SQLDiscovery) checkMetadataFunc(ctx context.Context, conn *pgx.Conn) MetadataFuncCheck {
+	out := MetadataFuncCheck{Checked: true}
 	if err := conn.QueryRow(ctx,
 		"SELECT to_regproc($1) IS NOT NULL", switchoverFunction).Scan(&out.Capable); err != nil {
 		out.Err = fmt.Sprintf("capability: %v", err)
