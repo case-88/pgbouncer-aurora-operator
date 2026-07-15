@@ -242,7 +242,8 @@ type fakeRDSObserver struct {
 }
 
 type batchRDSObserver struct {
-	batches int
+	batches            int
+	startupSawFreshRDS bool
 }
 
 func (f *batchRDSObserver) ObservePeriodic(context.Context, *v1alpha1.PgBouncerAurora) observe.RDSObservation {
@@ -251,6 +252,9 @@ func (f *batchRDSObserver) ObservePeriodic(context.Context, *v1alpha1.PgBouncerA
 
 func (f *batchRDSObserver) ObservePeriodicBatch(_ context.Context, crs []v1alpha1.PgBouncerAurora) map[types.NamespacedName]observe.RDSObservation {
 	f.batches++
+	if len(crs) > 0 {
+		f.startupSawFreshRDS = crs[0].Status.RDS.RefreshedAt != nil || crs[0].Status.RDS.BluegreenRefreshedAt != nil
+	}
 	result := make(map[types.NamespacedName]observe.RDSObservation, len(crs))
 	for i := range crs {
 		cr := &crs[i]
@@ -554,12 +558,8 @@ func TestRDSWorkerFillsStatusRDS(t *testing.T) {
 	rds := &fakeRDSObserver{observation: observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}}
 	w := &RDSWorker{Client: c, RDS: rds}
 	key := types.NamespacedName{Namespace: "default", Name: "sample"}
-	w.Offer([]v1alpha1.PgBouncerAurora{*cr, *cr})
-	if len(w.queue) != 1 {
-		t.Fatalf("duplicate offer must have one pending key, queue=%v", w.queue)
-	}
 
-	// Denied offer: no write.
+	// A skipped periodic observation does not write the cache.
 	w.refresh(context.Background(), key)
 	got := &v1alpha1.PgBouncerAurora{}
 	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sample"}, got); err != nil {
@@ -594,7 +594,7 @@ func TestRDSWorkerFillsStatusRDS(t *testing.T) {
 	}
 }
 
-func TestRDSWorkerPassesQueuedCRsToOneBatchObserver(t *testing.T) {
+func TestRDSWorkerPassesCRsToOneBatchObserver(t *testing.T) {
 	first := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "first"}}
 	second := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "second"}}
 	c := fake.NewClientBuilder().WithScheme(schedulerScheme(t)).
@@ -618,6 +618,34 @@ func TestRDSWorkerPassesQueuedCRsToOneBatchObserver(t *testing.T) {
 	}
 }
 
+func TestRDSWorkerStartupForcesObservationWithoutMutatingTimestampInput(t *testing.T) {
+	refreshed := metav1.NewTime(time.Unix(1752300000, 0))
+	blueGreen := metav1.NewTime(time.Unix(1752300010, 0))
+	cr := &v1alpha1.PgBouncerAurora{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sample"},
+		Status: v1alpha1.PgBouncerAuroraStatus{RDS: v1alpha1.RDSCacheStatus{
+			RefreshedAt:          &refreshed,
+			BluegreenRefreshedAt: &blueGreen,
+		}},
+	}
+	c := fake.NewClientBuilder().WithScheme(schedulerScheme(t)).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(cr).Build()
+	observer := &batchRDSObserver{}
+	worker := &RDSWorker{Client: c, RDS: observer}
+	worker.refreshLoadedBatch(context.Background(), []v1alpha1.PgBouncerAurora{*cr}, true)
+	if observer.startupSawFreshRDS {
+		t.Fatal("startup observation must ignore durable cadence timestamps in its input copy")
+	}
+	got := &v1alpha1.PgBouncerAurora{}
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sample"}, got); err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.Status.RDS.RefreshedAt == nil || got.Status.RDS.BluegreenRefreshedAt == nil {
+		t.Fatalf("startup forcing must not erase durable timestamps: %+v", got.Status.RDS)
+	}
+}
+
 func TestSchedulerTickDoesNotWaitForBlockedPeriodicRDS(t *testing.T) {
 	first := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "a"}}
 	second := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "b"}}
@@ -625,12 +653,9 @@ func TestSchedulerTickDoesNotWaitForBlockedPeriodicRDS(t *testing.T) {
 	release := make(chan struct{})
 	rds := blockingPeriodicRDS{started: make(chan string, 4), release: release}
 	worker := &RDSWorker{Client: c, RDS: rds}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	workerDone := make(chan error, 1)
-	go func() { workerDone <- worker.Start(ctx) }()
-
-	worker.Offer([]v1alpha1.PgBouncerAurora{*first, *second})
+	go func() {
+		worker.refreshBatch(context.Background(), []types.NamespacedName{{Namespace: "default", Name: "a"}, {Namespace: "default", Name: "b"}})
+	}()
 	select {
 	case got := <-rds.started:
 		if got != "a" {
@@ -639,12 +664,8 @@ func TestSchedulerTickDoesNotWaitForBlockedPeriodicRDS(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("first periodic call did not start")
 	}
-	// The first key is in flight. A second offer must not queue a duplicate.
-	worker.Offer([]v1alpha1.PgBouncerAurora{*first})
-
 	scheduler := &Scheduler{
 		Client:            c,
-		RDSWorker:         worker,
 		DiscoveryInterval: time.Minute,
 		MonitorInterval:   time.Minute,
 	}
@@ -668,15 +689,6 @@ func TestSchedulerTickDoesNotWaitForBlockedPeriodicRDS(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("second queued periodic call did not run")
-	}
-	select {
-	case extra := <-rds.started:
-		t.Fatalf("unexpected duplicate periodic call: %q", extra)
-	case <-time.After(50 * time.Millisecond):
-	}
-	cancel()
-	if err := <-workerDone; err != nil {
-		t.Fatalf("worker exit: %v", err)
 	}
 }
 

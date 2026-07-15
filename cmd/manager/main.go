@@ -12,6 +12,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -55,7 +56,7 @@ func main() {
 	flag.BoolVar(&enableLeaderElection, "leader-elect", true, "enable leader election")
 	// Cadences/timeouts common to every CR are operator flags, never CR fields.
 	flag.DurationVar(&baseInterval, "base-interval", time.Second,
-		"central scheduler tick: the fixed rate at which due CRs are enqueued and the RDS cache worker runs")
+		"central scheduler and RDS worker tick: the fixed rate for due CR enqueue and worker cadence")
 	flag.DurationVar(&discoveryInterval, "discovery-interval", 3*time.Second,
 		"steady SQL discovery cadence (per-CR reconcile pace)")
 	flag.DurationVar(&discoveryTimeout, "discovery-timeout", 3*time.Second,
@@ -109,6 +110,7 @@ func main() {
 		os.Exit(2)
 	}
 	ctrl.SetLogger(logging.New(format, logDevelopment))
+	klog.SetLogger(ctrl.Log)
 	setupLog := ctrl.Log.WithName("setup")
 
 	scheme := runtime.NewScheme()
@@ -202,13 +204,16 @@ func main() {
 		Renew:      claimRenew,
 	}
 	rdsWorker := &appruntime.RDSWorker{
-		Client: directClient,
-		RDS:    rdsDiscovery,
-		Claims: claims,
+		Client:     directClient,
+		Reader:     manager.GetClient(),
+		RDS:        rdsDiscovery,
+		Claims:     claims,
+		Namespace:  watchNamespace,
+		WatchNames: managedNames,
+		Interval:   baseInterval,
 	}
 	scheduler := &appruntime.Scheduler{
 		Client:            manager.GetClient(),
-		RDSWorker:         rdsWorker,
 		ManagerSelf:       managerSelf,
 		Claims:            claims,
 		Now:               time.Now,
@@ -243,6 +248,7 @@ func main() {
 			ManagerSelf:          managerSelf,
 		},
 		Scheduler: scheduler,
+		RDSWorker: rdsWorker,
 	}
 	// Registration lives in runtime; main only wires dependencies and calls it.
 	if err := reconciler.SetupWithManager(manager); err != nil {

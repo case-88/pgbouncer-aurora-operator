@@ -1,6 +1,6 @@
 // Time and trigger delivery only: the central fixed-rate observation tick.
 // The scheduler decides nothing — it hands reconcile events and periodic RDS
-// work keys to dedicated consumers; every judgment stays in control.
+// work to dedicated consumers; every judgment stays in control.
 package runtime
 
 import (
@@ -22,28 +22,22 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
-// Scheduler owns the operator's two clock-driven loops:
+// Scheduler owns the operator's clock-driven observation loop:
 //
 //   - the observation tick: a fixed --base-interval ticker that enqueues
 //     a reconcile for every owned CR whose discovery or monitor due elapsed.
 //     Unlike RequeueAfter it never drifts with a slow pass and never stops
 //     under error backoff — the tick fires on schedule no matter what the
 //     last pass did. RequeueAfter stays the generic fast-window assist.
-//   - periodic RDS work: on the same fixed tick it offers every owned CR key
-//     to the dedicated RDS worker. That worker alone calls the RDS API and
-//     writes status.rds; reconcile passes only read its cache.
 //
 // The in-memory lastEnqueue map is pacing bookkeeping only — never an
 // observation or a decision input; a restart simply enqueues everything
 // once immediately.
 type Scheduler struct {
 	Client      client.Client
-	RDSWorker   *RDSWorker
 	ManagerSelf observe.ManagerSelfReader
-	// Claims, when set, is the same runtime ownership permit the pump uses
-	// the tick renews/acquires claims on its own cadence and
-	// runs discovery/monitor enqueue and periodic-RDS work offers only for CRs
-	// this operator holds.
+	// Claims, when set, is the same runtime ownership permit the pump uses.
+	// RDS cadence belongs to the separate leader-only RDSWorker.
 	Claims *OperatorClaims
 	Now    func() time.Time
 	// BaseInterval is the fixed tick (--base-interval, default 1s);
@@ -52,9 +46,8 @@ type Scheduler struct {
 	BaseInterval      time.Duration
 	DiscoveryInterval time.Duration
 	MonitorInterval   time.Duration
-	// WatchNames mirrors the reconciler scope (--watch-names): the tick
-	// never enqueues, and the worker never spends an RDS call on, a CR
-	// outside the set.
+	// WatchNames mirrors the reconciler scope (--watch-names): the tick never
+	// enqueues a CR outside the set.
 	WatchNames []string
 
 	events chan event.GenericEvent
@@ -130,9 +123,9 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	}
 }
 
-// tick is the one clock-owned pass. It first establishes process lifecycle,
-// then offers scheduled upgrade authorization, ordinary observation work,
-// and periodic RDS work. None of them creates an upgrade trigger.
+// tick is the one clock-owned pass. It establishes process lifecycle, offers
+// scheduled upgrade authorization, and enqueues ordinary observation work.
+// RDS cadence is owned by the separate leader-only RDSWorker.
 func (s *Scheduler) tick(ctx context.Context) {
 	ctx = log.IntoContext(ctx, log.Log.WithName("runtime.schedule"))
 	now := s.now()
@@ -154,9 +147,6 @@ func (s *Scheduler) tick(ctx context.Context) {
 	s.initializeUpgradeLifecycle(ctx, crs, now)
 	s.enqueueCronUpgradeTriggers(ctx, crs, now)
 	s.enqueueDue(crs, now)
-	if s.RDSWorker != nil {
-		s.RDSWorker.Offer(crs)
-	}
 }
 
 func (s *Scheduler) now() time.Time {

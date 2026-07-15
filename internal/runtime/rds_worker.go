@@ -1,11 +1,10 @@
-// The periodic RDS cache producer. Scheduler offers claimed CR keys; this
-// leader-only worker is the only normal-path caller of ObservePeriodic and
-// the only writer of status.rds outside an urgent reconcile observation.
+// The periodic RDS cache producer. This leader-only worker owns both normal
+// RDS and Blue/Green cadence; the scheduler only owns discovery/monitor time.
 package runtime
 
 import (
 	"context"
-	"sync"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
@@ -18,20 +17,18 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
-// RDSWorker serializes normal RDS refreshes for every managed CR. The RDS
-// ticket authority remains the global API rate limiter; this queue prevents
-// a slow describe from blocking the scheduler's discovery or monitor ticks.
+// RDSWorker serializes normal RDS refreshes for every managed CR. The worker
+// lists the managed set on the manager cache, while the uncached client is
+// reserved for fresh status reads and narrow status patches.
 type RDSWorker struct {
-	// Client is the uncached client. The worker reads the current CR and applies
-	// a narrow status.rds patch without relying on a delayed manager cache.
 	Client client.Client
+	Reader client.Reader
 	RDS    observe.RDSPeriodicObserver
 	Claims *OperatorClaims
 
-	mu      sync.Mutex
-	pending map[types.NamespacedName]struct{}
-	queue   []types.NamespacedName
-	wake    chan struct{}
+	Namespace  string
+	WatchNames []string
+	Interval   time.Duration
 }
 
 // NeedLeaderElection keeps the periodic API producer off standby managers.
@@ -39,85 +36,66 @@ func (*RDSWorker) NeedLeaderElection() bool {
 	return true
 }
 
-// Offer adds each CR at most once while it is queued or in flight. It never
-// waits for an RDS call, so scheduler cadence is independent of AWS latency.
-func (w *RDSWorker) Offer(crs []v1alpha1.PgBouncerAurora) {
-	w.mu.Lock()
-	if w.pending == nil {
-		w.pending = map[types.NamespacedName]struct{}{}
+// Start owns the RDS lifecycle. The first leader pass forces one combined
+// normal-plus-Blue/Green observation; later passes use the durable cache
+// timestamps and the observer's configured cadences.
+func (w *RDSWorker) Start(ctx context.Context) error {
+	interval := w.Interval
+	if interval <= 0 {
+		interval = time.Second
 	}
-	if w.wake == nil {
-		w.wake = make(chan struct{}, 1)
-	}
-	added := false
-	for i := range crs {
-		cr := &crs[i]
-		key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
-		if _, exists := w.pending[key]; exists {
-			continue
+	w.refreshAll(ctx, true)
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			w.refreshAll(ctx, false)
 		}
-		w.pending[key] = struct{}{}
-		w.queue = append(w.queue, key)
-		added = true
 	}
-	wake := w.wake
-	w.mu.Unlock()
-	if !added {
+}
+
+func (w *RDSWorker) refreshAll(ctx context.Context, forceStartup bool) {
+	reader := w.Reader
+	if reader == nil {
+		reader = w.Client
+	}
+	if reader == nil || w.RDS == nil {
 		return
 	}
-	select {
-	case wake <- struct{}{}:
-	default:
+	list := &v1alpha1.PgBouncerAuroraList{}
+	var opts []client.ListOption
+	if w.Namespace != "" {
+		opts = append(opts, client.InNamespace(w.Namespace))
 	}
-}
+	if err := reader.List(ctx, list, opts...); err != nil {
+		log.Log.WithName("observe.rds").Error(err, "rds worker: list managed CRs")
+		return
+	}
 
-// Start drains all currently queued CRs as one batch. Each completed or denied
-// observation clears its pending key, letting a later scheduler tick offer the
-// next periodic attempt without retaining background retry state here.
-func (w *RDSWorker) Start(ctx context.Context) error {
-	for {
-		keys, ok := w.takeBatch()
-		if !ok {
-			select {
-			case <-ctx.Done():
-				return nil
-			case <-w.wait():
-			}
+	allowed := allowedNames(w.WatchNames)
+	crs := make([]v1alpha1.PgBouncerAurora, 0, len(list.Items))
+	for i := range list.Items {
+		cr := list.Items[i]
+		if len(allowed) > 0 && !allowed[cr.Name] {
 			continue
 		}
-		w.refreshBatch(ctx, keys)
-		w.doneBatch(keys)
+		crs = append(crs, cr)
 	}
+	if w.Claims != nil {
+		crs = w.Claims.FilterHeld(ctx, crs, time.Now())
+	}
+	if len(crs) == 0 {
+		return
+	}
+	w.refreshLoadedBatch(ctx, crs, forceStartup)
 }
 
-func (w *RDSWorker) takeBatch() ([]types.NamespacedName, bool) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if len(w.queue) == 0 {
-		return nil, false
-	}
-	keys := append([]types.NamespacedName(nil), w.queue...)
-	w.queue = nil
-	return keys, true
-}
-
-func (w *RDSWorker) doneBatch(keys []types.NamespacedName) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	for _, key := range keys {
-		delete(w.pending, key)
-	}
-}
-
-func (w *RDSWorker) wait() <-chan struct{} {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.wake == nil {
-		w.wake = make(chan struct{}, 1)
-	}
-	return w.wake
-}
-
+// refresh is retained for scenario tests and explicit one-CR helpers. Normal
+// production cadence enters through refreshAll so all CRs share one batch.
 func (w *RDSWorker) refresh(ctx context.Context, key types.NamespacedName) {
 	w.refreshBatch(ctx, []types.NamespacedName{key})
 }
@@ -127,7 +105,6 @@ func (w *RDSWorker) refreshBatch(ctx context.Context, keys []types.NamespacedNam
 		return
 	}
 	crs := make([]v1alpha1.PgBouncerAurora, 0, len(keys))
-	loaded := make(map[types.NamespacedName]*v1alpha1.PgBouncerAurora, len(keys))
 	for _, key := range keys {
 		cr := &v1alpha1.PgBouncerAurora{}
 		if err := w.Client.Get(ctx, key, cr); err != nil {
@@ -136,39 +113,62 @@ func (w *RDSWorker) refreshBatch(ctx context.Context, keys []types.NamespacedNam
 			}
 			continue
 		}
-		if !w.claimHeld(key, cr.UID) {
-			continue
-		}
 		crs = append(crs, *cr)
-		loaded[key] = cr
 	}
-	if len(crs) == 0 {
+	w.refreshLoadedBatch(ctx, crs, false)
+}
+
+// refreshLoadedBatch reloads each CR before writing, but keeps the original
+// CR as the status-write base. Startup forcing only clears timestamps in the
+// observer input copy, so it cannot manufacture a durable refresh timestamp.
+func (w *RDSWorker) refreshLoadedBatch(ctx context.Context, crs []v1alpha1.PgBouncerAurora, forceStartup bool) {
+	if w.Client == nil || w.RDS == nil || len(crs) == 0 {
 		return
 	}
 
-	observations := make(map[types.NamespacedName]observe.RDSObservation, len(crs))
+	inputs := make([]v1alpha1.PgBouncerAurora, 0, len(crs))
+	loaded := make(map[types.NamespacedName]*v1alpha1.PgBouncerAurora, len(crs))
+	for i := range crs {
+		requested := &crs[i]
+		key := types.NamespacedName{Namespace: requested.Namespace, Name: requested.Name}
+		current := &v1alpha1.PgBouncerAurora{}
+		if err := w.Client.Get(ctx, key, current); err != nil {
+			if !apierrors.IsNotFound(err) {
+				log.Log.WithName("observe.rds").WithValues("cr", key.Name).Error(err, "rds worker: read current cr")
+			}
+			continue
+		}
+		if !w.claimHeld(key, current.UID) {
+			continue
+		}
+		input := *current
+		if forceStartup {
+			input.Status.RDS.RefreshedAt = nil
+			input.Status.RDS.BluegreenRefreshedAt = nil
+		}
+		inputs = append(inputs, input)
+		loaded[key] = current
+	}
+	if len(inputs) == 0 {
+		return
+	}
+
+	observations := make(map[types.NamespacedName]observe.RDSObservation, len(inputs))
 	if batch, ok := w.RDS.(observe.RDSBatchPeriodicObserver); ok {
-		observations = batch.ObservePeriodicBatch(ctx, crs)
+		observations = batch.ObservePeriodicBatch(ctx, inputs)
 	} else {
-		// Compatibility path for test fakes and alternate observers. Production
-		// RDSDiscovery implements the batch interface above.
-		for i := range crs {
-			cr := &crs[i]
+		for i := range inputs {
+			cr := &inputs[i]
 			key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
 			observations[key] = w.RDS.ObservePeriodic(ctx, cr)
 		}
 	}
 	for key, cr := range loaded {
 		observation, ok := observations[key]
-		if !ok {
+		if !ok || !w.claimHeld(key, cr.UID) {
 			continue
 		}
 		logger := log.Log.WithName("observe.rds").WithValues("cr", key.Name)
-		// The RDS call is bounded but may take long enough for ownership to be
-		// handed off. Never let a former holder publish its cached result.
-		if !w.claimHeld(key, cr.UID) {
-			continue
-		}
 		cacheWrite, err := apply.WriteRDSCache(ctx, w.Client, cr, observation)
 		if err != nil {
 			logger.Error(err, "rds worker: write cache")

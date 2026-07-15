@@ -47,6 +47,9 @@ type Reconciler struct {
 	// Scheduler, when set, is registered by SetupWithManager: its tick
 	// source feeds the controller and its Runnable runs under the leader.
 	Scheduler *Scheduler
+	// RDSWorker is registered as a separate leader-only runnable. It owns the
+	// complete normal RDS and Blue/Green cadence, not scheduler time.
+	RDSWorker *RDSWorker
 	// Claims, when set, is the per-CR runtime ownership permit:
 	// the pump starts no observe/RDS/apply work for a CR whose claim Lease
 	// another operator Deployment holds.
