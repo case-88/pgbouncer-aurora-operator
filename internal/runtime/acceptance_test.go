@@ -268,6 +268,31 @@ func (h *harness) status() v1alpha1.PgBouncerAuroraStatus {
 	return cr.Status
 }
 
+func (h *harness) setTargetDiscoveryCheckpoint(deploymentIdentifier, writer string, readers []string, endpoints map[string]string) {
+	h.t.Helper()
+	cr := &v1alpha1.PgBouncerAurora{}
+	if err := h.reconciler.Get(context.Background(), h.request.NamespacedName, cr); err != nil {
+		h.t.Fatalf("read cr for target discovery checkpoint: %v", err)
+	}
+	checkpointEndpoints := make(map[string]string, len(endpoints))
+	for name, endpoint := range endpoints {
+		checkpointEndpoints[name] = endpoint
+	}
+	observedAt := metav1.NewTime(time.Unix(1752300000, 0))
+	cr.Status.BlueGreen.DeploymentIdentifier = deploymentIdentifier
+	cr.Status.BlueGreen.TargetDiscovery = &v1alpha1.BlueGreenTargetDiscoveryStatus{
+		DeploymentIdentifier: deploymentIdentifier,
+		Writer:               writer,
+		Readers:              append([]string(nil), readers...),
+		Endpoints:            checkpointEndpoints,
+		Port:                 5432,
+		ObservedAt:           &observedAt,
+	}
+	if err := h.reconciler.Status().Update(context.Background(), cr); err != nil {
+		h.t.Fatalf("write target discovery checkpoint: %v", err)
+	}
+}
+
 func acceptanceCondition(t *testing.T, status v1alpha1.PgBouncerAuroraStatus, conditionType v1alpha1.StatusConditionType) metav1.Condition {
 	t.Helper()
 	for _, condition := range status.Conditions {
@@ -855,6 +880,9 @@ func TestAcceptanceBlueGreenPreparedScopesFastObservation(t *testing.T) {
 	if phase := h.status().BlueGreen.Phase; phase != v1alpha1.BlueGreenPrepared {
 		t.Fatalf("blue/green phase = %q, want Prepared", phase)
 	}
+	h.setTargetDiscoveryCheckpoint("bgd-prepared", "db-1-green", nil, map[string]string{
+		"db-1-green": "db-1-green.example",
+	})
 
 	before := h.status().Topology.Health
 	recorder.reset()
@@ -921,6 +949,9 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 	// open for writes): waiting clients keep their TCP.
 	world.rds.BlueGreen = greenView()
 	h.refreshPeriodicRDS("prepared-rds")
+	h.setTargetDiscoveryCheckpoint("bgd-test-1", "db-1-green", nil, map[string]string{
+		"db-1-green": "db-1-green.example",
+	})
 	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	h.refreshPeriodicRDS("prepared-rds")
 	h.reconcile("open-window")
@@ -1583,6 +1614,12 @@ func TestAcceptanceReaderPartialPublishReissued(t *testing.T) {
 	world.monitor.Hosts["db-0-green"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
 	h := newHarness(t, world)
 	h.reconcile("bootstrap")
+	h.setTargetDiscoveryCheckpoint("bgd-test-1", "db-1-green", []string{"db-0-green"}, map[string]string{
+		"db-0-green": "db-0-green.example",
+		"db-1-green": "db-1-green.example",
+	})
+	h.reconcile("target-probe")
+	h.reconciler.Observer.Now = func() time.Time { return time.Unix(1752300006, 0) }
 	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	h.reconcile("open-window")
 	h.reconcile("jump")

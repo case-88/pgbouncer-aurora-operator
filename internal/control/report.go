@@ -302,21 +302,6 @@ func reportGreenMappings(s observe.Snapshot, health HealthVerdict) []v1alpha1.Bl
 // target member. AWS source relations are intentionally absent from both the
 // identity and the state transition.
 func reportTargetCoordinates(s observe.Snapshot, health HealthVerdict) []v1alpha1.BlueGreenTargetCoordinateStatus {
-	view := s.RDS.BlueGreen
-	members := view.TargetMembers
-	targetWriter := view.TargetWriter
-	if len(members) == 0 {
-		members = make(map[string]observe.RDSInstance, len(view.TargetMembers)+len(view.UnmappedGreenInstances))
-		for name, instance := range view.TargetMembers {
-			members[name] = instance
-		}
-		for name, instance := range view.UnmappedGreenInstances {
-			members[name] = instance
-		}
-		if targetWriter == "" {
-			targetWriter = view.TargetWriter
-		}
-	}
 	prior := targetCoordinateByName(nil)
 	if s.Resource != nil {
 		prior = targetCoordinateByName(s.Resource.Status.BlueGreen.TargetCoordinates)
@@ -324,11 +309,8 @@ func reportTargetCoordinates(s observe.Snapshot, health HealthVerdict) []v1alpha
 			prior = targetCoordinatesFromLegacyMappings(s.Resource.Status.BlueGreen.Mappings)
 		}
 	}
-	if len(members) == 0 {
-		fresh := liveRDS(s)
-		if fresh && view.Checked && (!view.Exists || view.Status == blueGreenCompleted) {
-			return nil
-		}
+	members, targetWriter, ok := targetDiscoveryMembersForReport(s)
+	if !ok {
 		return copyTargetCoordinates(prior)
 	}
 
@@ -356,7 +338,7 @@ func reportTargetCoordinates(s observe.Snapshot, health HealthVerdict) []v1alpha
 			coordinate.CoordinatePhase = v1alpha1.BlueGreenCoordinateDNSUnverified
 			coordinate.CoordinateSource = coordinateSource(coordinate.CoordinatePhase)
 		}
-		if check, ok := s.Monitor.Hosts[name]; ok {
+		if check, ok := s.Monitor.Hosts[name]; ok && targetMonitorMatchesDiscovery(s, name, coordinate.Endpoint, coordinate.Port) {
 			advanceTargetCoordinate(s, health, name, &coordinate, check)
 			if (!sameIdentity || !sameTargetCoordinateObservation(previous, coordinate)) && !s.Now.IsZero() {
 				observed := metav1.NewTime(s.Now)
@@ -368,6 +350,28 @@ func reportTargetCoordinates(s observe.Snapshot, health HealthVerdict) []v1alpha
 		out = append(out, coordinate)
 	}
 	return out
+}
+
+// targetMonitorMatchesDiscovery proves that this pass's monitor result came
+// from the durable target checkpoint used to build the probe plan. A live SQL
+// topology change in the same pass must wait for the next monitor pass.
+func targetMonitorMatchesDiscovery(s observe.Snapshot, name, endpoint string, port int32) bool {
+	if s.Resource == nil || s.Resource.Status.BlueGreen.TargetDiscovery == nil {
+		return false
+	}
+	checkpoint := s.Resource.Status.BlueGreen.TargetDiscovery
+	if checkpoint.DeploymentIdentifier == "" || checkpoint.DeploymentIdentifier != s.BlueGreenTargetDiscovery.DeploymentIdentifier ||
+		checkpoint.Endpoints[name] != endpoint {
+		return false
+	}
+	checkpointPort := checkpoint.Port
+	if checkpointPort <= 0 {
+		checkpointPort = s.Resource.Spec.Discovery.Port
+	}
+	if checkpointPort <= 0 {
+		checkpointPort = 5432
+	}
+	return checkpointPort == port
 }
 
 func targetCoordinateByName(coordinates []v1alpha1.BlueGreenTargetCoordinateStatus) map[string]v1alpha1.BlueGreenTargetCoordinateStatus {
@@ -412,7 +416,57 @@ func copyTargetCoordinates(coordinates map[string]v1alpha1.BlueGreenTargetCoordi
 }
 
 func sameTargetCoordinateIdentity(a, b v1alpha1.BlueGreenTargetCoordinateStatus) bool {
-	return a.Name == b.Name && a.Endpoint == b.Endpoint && a.Port == b.Port && a.DBI == b.DBI
+	return a.Name == b.Name && a.Endpoint == b.Endpoint && a.Port == b.Port
+}
+
+// targetDiscoveryMembersForReport projects SQL-discovered target members and
+// roles. RDS may annotate those names with DBI/AZ but cannot add or re-role a
+// member, and a failed target SQL pass leaves the prior coordinate set intact.
+func targetDiscoveryMembersForReport(s observe.Snapshot) (map[string]observe.RDSInstance, string, bool) {
+	if s.Resource == nil {
+		return nil, "", false
+	}
+	discovery := s.BlueGreenTargetDiscovery
+	deploymentIdentifier := s.Resource.Status.BlueGreen.DeploymentIdentifier
+	if !discovery.DiscoveryAvailable() || discovery.DeploymentIdentifier == "" || discovery.DeploymentIdentifier != deploymentIdentifier {
+		return nil, "", false
+	}
+	port := discovery.Port
+	if port <= 0 {
+		port = s.Resource.Spec.Discovery.Port
+	}
+	if port <= 0 {
+		port = 5432
+	}
+	metadata := make(map[string]observe.RDSInstance)
+	if s.RDS.BlueGreen.DeploymentIdentifier == deploymentIdentifier {
+		for name, member := range s.RDS.BlueGreen.TargetMembers {
+			metadata[name] = member
+		}
+	} else if s.Resource.Status.RDS.BlueGreen.DeploymentIdentifier == deploymentIdentifier {
+		for _, member := range s.Resource.Status.RDS.BlueGreen.TargetMembers {
+			metadata[member.Name] = observe.RDSInstance{Status: member.Status, AZ: member.AZ, DBI: member.DBI}
+		}
+	}
+	names := append([]string{discovery.Writer}, discovery.Readers...)
+	members := make(map[string]observe.RDSInstance, len(names))
+	for _, name := range names {
+		endpoint := discovery.Endpoints[name]
+		if name == "" || endpoint == "" {
+			continue
+		}
+		member := observe.RDSInstance{Endpoint: endpoint, Port: port}
+		if extra, found := metadata[name]; found {
+			member.Status = extra.Status
+			member.AZ = extra.AZ
+			member.DBI = extra.DBI
+		}
+		members[name] = member
+	}
+	if _, found := members[discovery.Writer]; !found {
+		return nil, "", false
+	}
+	return members, discovery.Writer, true
 }
 
 func copyTargetCoordinateObservation(dst *v1alpha1.BlueGreenTargetCoordinateStatus, src v1alpha1.BlueGreenTargetCoordinateStatus) {
@@ -852,9 +906,9 @@ func reportTopologyHealth(health HealthVerdict, writer string, readers []string,
 			names[failover.NewWriter] = true
 		}
 	}
-	for _, green := range blueGreen.Green {
-		if green.Name != "" {
-			names[green.Name] = true
+	for _, coordinate := range blueGreen.TargetCoordinates {
+		if coordinate.Name != "" {
+			names[coordinate.Name] = true
 		}
 	}
 	if len(names) == 0 {

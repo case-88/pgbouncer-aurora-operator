@@ -2957,6 +2957,76 @@ func TestBlueGreenSuspectsOnBlueWriteLock(t *testing.T) {
 	}
 }
 
+func TestReportTargetCoordinatesUsesTargetSQLTopologyNotRDSInventory(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	cr := &v1alpha1.PgBouncerAurora{}
+	cr.Status.BlueGreen.DeploymentIdentifier = "bgd-sql-1"
+	s := observe.Snapshot{
+		Now:      now,
+		Resource: cr,
+		BlueGreenTargetDiscovery: observe.DiscoveryObservation{
+			Ran:                  true,
+			Source:               observe.DiscoverySourceLive,
+			ObservedAt:           now,
+			DeploymentIdentifier: "bgd-sql-1",
+			Writer:               "g-sql-writer",
+			Readers:              []string{"g-sql-reader"},
+			Endpoints: map[string]string{
+				"g-sql-writer": "g-sql-writer.example",
+				"g-sql-reader": "g-sql-reader.example",
+			},
+			Port: 5432,
+		},
+		RDS: observe.RDSObservation{BlueGreen: observe.BlueGreenObservation{
+			TargetWriter: "g-rds-only",
+			TargetMembers: map[string]observe.RDSInstance{
+				"g-rds-only": {Endpoint: "g-rds-only.example", Port: 5432, DBI: "rds-only"},
+			},
+		}},
+	}
+
+	got := reportTargetCoordinates(s, HealthVerdict{})
+	if len(got) != 2 || got[0].Name != "g-sql-reader" || got[0].Role != "reader" || got[1].Name != "g-sql-writer" || got[1].Role != "writer" {
+		t.Fatalf("target coordinates must use SQL topology: %+v", got)
+	}
+}
+
+func TestReportTargetCoordinatesDoesNotApplyPriorEndpointMonitorToNewSQLCoordinate(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	priorAt := metav1.NewTime(now.Add(-time.Second))
+	cr := &v1alpha1.PgBouncerAurora{}
+	cr.Status.BlueGreen.DeploymentIdentifier = "bgd-sql-1"
+	cr.Status.BlueGreen.TargetDiscovery = &v1alpha1.BlueGreenTargetDiscoveryStatus{
+		DeploymentIdentifier: "bgd-sql-1",
+		Writer:               "g-writer",
+		Endpoints:            map[string]string{"g-writer": "g-writer-old.example"},
+		Port:                 5432,
+		ObservedAt:           &priorAt,
+	}
+	cr.Status.BlueGreen.TargetCoordinates = []v1alpha1.BlueGreenTargetCoordinateStatus{{
+		Name: "g-writer", Endpoint: "g-writer-old.example", Port: 5432,
+		Address: "10.0.0.10", ActiveCoordinate: "10.0.0.10",
+		CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
+	}}
+	s := observe.Snapshot{
+		Now:      now,
+		Resource: cr,
+		BlueGreenTargetDiscovery: observe.DiscoveryObservation{
+			Ran: true, Source: observe.DiscoverySourceLive, ObservedAt: now,
+			DeploymentIdentifier: "bgd-sql-1", Writer: "g-writer",
+			Endpoints: map[string]string{"g-writer": "g-writer-new.example"}, Port: 5432,
+		},
+		Monitor: observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
+			"g-writer": {Reachable: true, Address: "10.0.0.10", AddressVerified: true},
+		}},
+	}
+
+	got := reportTargetCoordinates(s, HealthVerdict{})
+	if len(got) != 1 || got[0].Endpoint != "g-writer-new.example" || got[0].CoordinatePhase != v1alpha1.BlueGreenCoordinateDNSUnverified || got[0].Reachable || got[0].ObservedAt != nil {
+		t.Fatalf("prior-endpoint monitor advanced the new SQL coordinate: %+v", got)
+	}
+}
+
 // A suspected window whose suspicion clears without confirmation closes:
 // ownership returns (failover no longer suppressed).
 func TestBlueGreenSuspicionClearsWhenWriteLockLifts(t *testing.T) {
@@ -4393,8 +4463,22 @@ func TestBlueGreenWindowTracksGreenReaderHealth(t *testing.T) {
 // window can never confirm an Unhealthy reader.
 func TestBlueGreenGreenHealthPersistsAcrossDecisionPasses(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
-		s.RDS.BlueGreen = blueGreenViewWithReaders("SWITCHOVER_IN_PROGRESS")
+		view := blueGreenViewWithReaders("SWITCHOVER_IN_PROGRESS")
+		s.RDS.BlueGreen = view
 		openWindow(s, "db-1-green.abc.example")
+		s.Resource.Status.BlueGreen.DeploymentIdentifier = view.DeploymentIdentifier
+		s.BlueGreenTargetDiscovery = observe.DiscoveryObservation{
+			Ran: true, Source: observe.DiscoverySourceLive, ObservedAt: s.Now,
+			DeploymentIdentifier: view.DeploymentIdentifier,
+			Writer:               "db-1-green",
+			Readers:              []string{"db-0-green", "db-2-green"},
+			Endpoints: map[string]string{
+				"db-0-green": "db-0-green.abc.example",
+				"db-1-green": "db-1-green.abc.example",
+				"db-2-green": "db-2-green.abc.example",
+			},
+			Port: 5432,
+		}
 		s.Published.Reader.Desired.BackendHosts = []string{"db-0-green.abc.example", "db-2-green.abc.example"}
 		s.Published.Reader.Desired.ApplyMode = contract.ApplyModeReload
 		s.Monitor.Hosts["db-0-green"] = observe.HostCheck{Err: "probe failed"}

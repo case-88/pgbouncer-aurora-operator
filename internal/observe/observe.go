@@ -314,10 +314,9 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	greenDone := make(chan MonitorObservation, 1)
 	greenStarted := false
 	if o.Hosts != nil && trigger.MonitorDue {
-		if endpoints, _ := greenEndpoints(cr, s.RDS, trigger.MonitorScope); len(endpoints) > 0 {
+		if endpoints, _ := greenEndpoints(cr, trigger.MonitorScope); len(endpoints) > 0 {
 			greenStarted = true
-			greenRDS := s.RDS
-			go func() { greenDone <- o.probeGreen(ctx, cr, greenRDS, trigger.MonitorScope) }()
+			go func() { greenDone <- o.probeGreen(ctx, cr, trigger.MonitorScope) }()
 		}
 	}
 	if o.SQL != nil && trigger.DiscoveryDue {
@@ -358,7 +357,7 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 		} else {
 			// A first immediate observation may supply green coordinates that did
 			// not exist when the parallel lanes started.
-			mergeMonitorObservation(&s.Monitor, o.probeGreen(ctx, cr, s.RDS, trigger.MonitorScope))
+			mergeMonitorObservation(&s.Monitor, o.probeGreen(ctx, cr, trigger.MonitorScope))
 		}
 	}
 	if o.Client != nil {
@@ -1130,28 +1129,19 @@ type greenProbePlan struct {
 // greenEndpoints exposes whether a green lane has work before the goroutine
 // starts. The full plan is rebuilt inside probeGreen from the same immutable
 // CR/RDS facts.
-func greenEndpoints(cr *v1alpha1.PgBouncerAurora, rds RDSObservation, scope MonitorScope) (map[string]string, int32) {
-	plan := planGreenProbes(cr, rds, scope)
+func greenEndpoints(cr *v1alpha1.PgBouncerAurora, scope MonitorScope) (map[string]string, int32) {
+	plan := planGreenProbes(cr, scope)
 	return plan.endpoints, plan.port
 }
 
 // planGreenProbes chooses exactly one active coordinate per green instance.
-// Only a new or physically changed mapping starts at DNS and asks probeGreen
-// for the one-time direct-IP verification.
-func planGreenProbes(cr *v1alpha1.PgBouncerAurora, rds RDSObservation, scope MonitorScope) greenProbePlan {
+// SQL target discovery is the only membership and role source. RDS metadata
+// may annotate a known SQL member but can neither add one nor choose a writer.
+func planGreenProbes(cr *v1alpha1.PgBouncerAurora, scope MonitorScope) greenProbePlan {
 	plan := greenProbePlan{endpoints: map[string]string{}, modes: map[string]greenProbeMode{}}
-	view := canonicalBlueGreenObservation(rds.BlueGreen)
-	instances := view.TargetMembers
-	if len(instances) == 0 {
-		instances = make(map[string]RDSInstance, len(cr.Status.BlueGreen.TargetCoordinates))
-		for _, coordinate := range cr.Status.BlueGreen.TargetCoordinates {
-			instances[coordinate.Name] = RDSInstance{Endpoint: coordinate.Endpoint, Port: coordinate.Port, DBI: coordinate.DBI}
-		}
-		if len(instances) == 0 {
-			for _, instance := range cr.Status.BlueGreen.Green {
-				instances[instance.Name] = RDSInstance{Endpoint: instance.Endpoint, Port: instance.Port, DBI: instance.DBI}
-			}
-		}
+	instances, writer, ok := targetDiscoveryMembers(cr)
+	if !ok {
+		return plan
 	}
 	prior := make(map[string]v1alpha1.BlueGreenTargetCoordinateStatus, len(cr.Status.BlueGreen.TargetCoordinates))
 	for _, coordinate := range cr.Status.BlueGreen.TargetCoordinates {
@@ -1162,36 +1152,14 @@ func planGreenProbes(cr *v1alpha1.PgBouncerAurora, rds RDSObservation, scope Mon
 			prior[mapping.GreenInstance] = targetCoordinateFromLegacyMapping(mapping)
 		}
 	}
-	writer := view.TargetWriter
-	if writer == "" {
-		writer = cr.Status.RDS.BlueGreen.TargetWriter
-	}
-	if writer == "" {
-		for _, coordinate := range cr.Status.BlueGreen.TargetCoordinates {
-			if coordinate.Role == "writer" {
-				writer = coordinate.Name
-				break
-			}
-		}
-	}
-	if writer == "" {
-		for _, instance := range cr.Status.BlueGreen.Green {
-			if instance.Writer {
-				writer = instance.Name
-				break
-			}
-		}
-	}
 	probeAll := scope != MonitorScopeTargetsOnly || cr.Status.BlueGreen.Phase == v1alpha1.BlueGreenPrepared
+	plan.port = instances[writer].Port
 	for name, instance := range instances {
 		if instance.Endpoint == "" || (!probeAll && name != writer) {
 			continue
 		}
 		plan.endpoints[name] = instance.Endpoint
 		plan.modes[name] = greenProbeVerify
-		if instance.Port > 0 {
-			plan.port = instance.Port
-		}
 		coordinate, ok := prior[name]
 		if !ok || !sameGreenProbeIdentity(coordinate, instance) {
 			continue
@@ -1222,11 +1190,56 @@ func planGreenProbes(cr *v1alpha1.PgBouncerAurora, rds RDSObservation, scope Mon
 	return plan
 }
 
+// targetDiscoveryMembers builds the probe inventory from one deployment-
+// scoped SQL checkpoint. RDS joins only optional metadata for already-known
+// names and never changes the resulting member set or writer.
+func targetDiscoveryMembers(cr *v1alpha1.PgBouncerAurora) (map[string]RDSInstance, string, bool) {
+	if cr == nil || cr.Status.BlueGreen.TargetDiscovery == nil {
+		return nil, "", false
+	}
+	checkpoint := cr.Status.BlueGreen.TargetDiscovery
+	if checkpoint.DeploymentIdentifier == "" || checkpoint.DeploymentIdentifier != cr.Status.BlueGreen.DeploymentIdentifier ||
+		checkpoint.Writer == "" || checkpoint.ObservedAt == nil {
+		return nil, "", false
+	}
+	port := checkpoint.Port
+	if port <= 0 {
+		port = cr.Spec.Discovery.Port
+	}
+	if port <= 0 {
+		port = 5432
+	}
+	metadata := map[string]v1alpha1.RDSBlueGreenTargetMember{}
+	if cr.Status.RDS.BlueGreen.DeploymentIdentifier == checkpoint.DeploymentIdentifier {
+		for _, member := range cr.Status.RDS.BlueGreen.TargetMembers {
+			metadata[member.Name] = member
+		}
+	}
+	names := append([]string{checkpoint.Writer}, checkpoint.Readers...)
+	instances := make(map[string]RDSInstance, len(names))
+	for _, name := range names {
+		endpoint := checkpoint.Endpoints[name]
+		if name == "" || endpoint == "" {
+			continue
+		}
+		instance := RDSInstance{Endpoint: endpoint, Port: port}
+		if extra, found := metadata[name]; found {
+			instance.Status = extra.Status
+			instance.AZ = extra.AZ
+			instance.DBI = extra.DBI
+		}
+		instances[name] = instance
+	}
+	if _, found := instances[checkpoint.Writer]; !found {
+		return nil, "", false
+	}
+	return instances, checkpoint.Writer, true
+}
+
 // sameGreenProbeIdentity deliberately excludes AWS source relations. A target
 // member keeps its active coordinate while DBI, endpoint, and port are stable.
 func sameGreenProbeIdentity(coordinate v1alpha1.BlueGreenTargetCoordinateStatus, instance RDSInstance) bool {
-	return coordinate.Name != "" && coordinate.Endpoint == instance.Endpoint &&
-		coordinate.Port == instance.Port && coordinate.DBI == instance.DBI
+	return coordinate.Name != "" && coordinate.Endpoint == instance.Endpoint && coordinate.Port == instance.Port
 }
 
 func targetCoordinateFromLegacyMapping(mapping v1alpha1.BlueGreenMappingStatus) v1alpha1.BlueGreenTargetCoordinateStatus {
@@ -1242,8 +1255,8 @@ func targetCoordinateFromLegacyMapping(mapping v1alpha1.BlueGreenMappingStatus) 
 // probeGreen executes the selected coordinate once. A DNSUnverified mapping
 // alone performs the second direct-IP dial; verified IP and DNS fallback never
 // probe both coordinates in steady state.
-func (o Observer) probeGreen(ctx context.Context, cr *v1alpha1.PgBouncerAurora, rds RDSObservation, scope MonitorScope) MonitorObservation {
-	plan := planGreenProbes(cr, rds, scope)
+func (o Observer) probeGreen(ctx context.Context, cr *v1alpha1.PgBouncerAurora, scope MonitorScope) MonitorObservation {
+	plan := planGreenProbes(cr, scope)
 	if len(plan.endpoints) == 0 {
 		return MonitorObservation{}
 	}

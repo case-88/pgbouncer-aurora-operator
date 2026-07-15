@@ -1223,8 +1223,22 @@ func TestRDSObserveReaderAdmissionUsesImmediateFloor(t *testing.T) {
 // scriptedMonitor answers Check from a canned table and records what it
 // was asked to dial — the two-step green probe harness.
 type scriptedMonitor struct {
+	mu      sync.Mutex
 	answers map[string]HostCheck // keyed by dialed endpoint
 	dialed  [][]string
+}
+
+func setTargetDiscoveryCheckpoint(cr *v1alpha1.PgBouncerAurora, writer string, readers []string, endpoints map[string]string) {
+	observedAt := metav1.NewTime(time.Unix(1752300000, 0))
+	cr.Status.BlueGreen.DeploymentIdentifier = "bgd-probe-1"
+	cr.Status.BlueGreen.TargetDiscovery = &v1alpha1.BlueGreenTargetDiscoveryStatus{
+		DeploymentIdentifier: "bgd-probe-1",
+		Writer:               writer,
+		Readers:              append([]string(nil), readers...),
+		Endpoints:            copyStringMap(endpoints),
+		Port:                 5432,
+		ObservedAt:           &observedAt,
+	}
 }
 
 func (m *scriptedMonitor) Check(_ context.Context, _ *v1alpha1.PgBouncerAurora, endpoints map[string]string, _ int32) MonitorObservation {
@@ -1238,7 +1252,9 @@ func (m *scriptedMonitor) Check(_ context.Context, _ *v1alpha1.PgBouncerAurora, 
 			out.Hosts[name] = HostCheck{Err: "no route"}
 		}
 	}
+	m.mu.Lock()
 	m.dialed = append(m.dialed, asked)
+	m.mu.Unlock()
 	return out
 }
 
@@ -1264,6 +1280,10 @@ func TestObserveGreenProbeTwoStepVerifiesIP(t *testing.T) {
 	}
 	cr := rdsTestResource()
 	cr.Status.BlueGreen.Source = "db-1.example"
+	setTargetDiscoveryCheckpoint(cr, "g-1", []string{"g-2"}, map[string]string{
+		"g-1": "g-1.example",
+		"g-2": "g-2.example",
+	})
 	s, err := observer.Observe(context.Background(), cr)
 	if err != nil {
 		t.Fatalf("observe: %v", err)
@@ -1292,16 +1312,14 @@ func TestObserveGreenProbeUsesDurableDirectIPOnly(t *testing.T) {
 		"10.0.0.42": {Reachable: true, ReadOnly: true, InRecovery: true, Address: "10.0.0.42"},
 	}}
 	cr := rdsTestResource()
-	cr.Status.BlueGreen.Green = []v1alpha1.GreenInstanceStatus{{
-		Name: "g-1", Endpoint: "g-1.example", Port: 5432, DBI: "db-GRN1",
-	}}
+	setTargetDiscoveryCheckpoint(cr, "g-1", nil, map[string]string{"g-1": "g-1.example"})
 	cr.Status.BlueGreen.Mappings = []v1alpha1.BlueGreenMappingStatus{{
 		BlueInstance: "db-1", GreenInstance: "g-1", GreenEndpoint: "g-1.example",
 		GreenPort: 5432, GreenDBI: "db-GRN1", GreenAddress: "10.0.0.42",
 		CoordinateSource: "direct-ip", AddressVerified: true,
 	}}
 
-	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, RDSObservation{}, MonitorScopeFull)
+	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, MonitorScopeFull)
 	if check := got.Hosts["g-1"]; !check.Reachable || !check.AddressVerified {
 		t.Fatalf("the durable direct IP must remain the verified active coordinate: %+v", check)
 	}
@@ -1315,16 +1333,14 @@ func TestObserveGreenProbeUsesDurableDNSFallbackOnly(t *testing.T) {
 		"g-1.example": {Reachable: true, ReadOnly: true, InRecovery: true, Address: "10.0.0.99"},
 	}}
 	cr := rdsTestResource()
-	cr.Status.BlueGreen.Green = []v1alpha1.GreenInstanceStatus{{
-		Name: "g-1", Endpoint: "g-1.example", Port: 5432, DBI: "db-GRN1",
-	}}
+	setTargetDiscoveryCheckpoint(cr, "g-1", nil, map[string]string{"g-1": "g-1.example"})
 	cr.Status.BlueGreen.Mappings = []v1alpha1.BlueGreenMappingStatus{{
 		BlueInstance: "db-1", GreenInstance: "g-1", GreenEndpoint: "g-1.example",
 		GreenPort: 5432, GreenDBI: "db-GRN1", GreenAddress: "10.0.0.42",
 		CoordinateSource: "dns-fallback",
 	}}
 
-	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, RDSObservation{}, MonitorScopeFull)
+	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, MonitorScopeFull)
 	if check := got.Hosts["g-1"]; !check.Reachable || check.AddressVerified {
 		t.Fatalf("DNS fallback must stay reachable without promoting the observed IP: %+v", check)
 	}
@@ -1333,49 +1349,37 @@ func TestObserveGreenProbeUsesDurableDNSFallbackOnly(t *testing.T) {
 	}
 }
 
-func TestObserveGreenProbeReverifiesChangedDBI(t *testing.T) {
+func TestObserveGreenProbeKeepsVerifiedCoordinateAcrossRDSDBIChange(t *testing.T) {
 	monitor := &scriptedMonitor{answers: map[string]HostCheck{
-		"g-1.example": {Reachable: true, ReadOnly: true, InRecovery: true, Address: "10.0.0.99"},
-		"10.0.0.99":   {Reachable: true, ReadOnly: true, InRecovery: true, Address: "10.0.0.99"},
+		"10.0.0.42": {Reachable: true, ReadOnly: true, InRecovery: true, Address: "10.0.0.42"},
 	}}
 	cr := rdsTestResource()
+	setTargetDiscoveryCheckpoint(cr, "g-1", nil, map[string]string{"g-1": "g-1.example"})
+	cr.Status.RDS.BlueGreen.DeploymentIdentifier = "bgd-probe-1"
+	cr.Status.RDS.BlueGreen.TargetMembers = []v1alpha1.RDSBlueGreenTargetMember{{Name: "g-1", DBI: "db-NEW"}}
 	cr.Status.BlueGreen.TargetCoordinates = []v1alpha1.BlueGreenTargetCoordinateStatus{{
 		Name: "g-1", Endpoint: "g-1.example",
 		Port: 5432, DBI: "db-OLD", Address: "10.0.0.42",
 		ActiveCoordinate: "10.0.0.42", CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
 	}}
-	rds := RDSObservation{BlueGreen: BlueGreenObservation{
-		TargetWriter: "g-1",
-		TargetMembers: map[string]RDSInstance{
-			"g-1": {Endpoint: "g-1.example", Port: 5432, DBI: "db-NEW"},
-		},
-	}}
-
-	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, rds, MonitorScopeFull)
-	if check := got.Hosts["g-1"]; !check.AddressVerified || check.Address != "10.0.0.99" {
-		t.Fatalf("a changed physical identity must be verified from DNS again: %+v", check)
+	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, MonitorScopeFull)
+	if check := got.Hosts["g-1"]; !check.AddressVerified || check.Address != "10.0.0.42" {
+		t.Fatalf("RDS DBI metadata must not reset the SQL coordinate: %+v", check)
 	}
-	if len(monitor.dialed) != 2 || len(monitor.dialed[0]) != 1 || len(monitor.dialed[1]) != 1 {
-		t.Fatalf("a changed DBI must perform exactly one DNS and one direct-IP dial: %v", monitor.dialed)
+	if len(monitor.dialed) != 1 || !reflect.DeepEqual(monitor.dialed[0], []string{"10.0.0.42"}) {
+		t.Fatalf("RDS DBI change must keep one direct-IP probe: %v", monitor.dialed)
 	}
 }
 
-func TestPlanGreenProbesIgnoresRelationChangesForSameTargetIdentity(t *testing.T) {
+func TestPlanGreenProbesPreservesVerifiedCoordinateForSameSQLIdentity(t *testing.T) {
 	cr := rdsTestResource()
+	setTargetDiscoveryCheckpoint(cr, "g-writer", nil, map[string]string{"g-writer": "g-writer.example"})
 	cr.Status.BlueGreen.TargetCoordinates = []v1alpha1.BlueGreenTargetCoordinateStatus{{
 		Name: "g-writer", Endpoint: "g-writer.example", Port: 5432, DBI: "db-GREEN",
 		Address: "10.0.0.42", ActiveCoordinate: "10.0.0.42",
 		CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
 	}}
-	rds := RDSObservation{BlueGreen: BlueGreenObservation{
-		TargetWriter: "g-writer",
-		TargetMembers: map[string]RDSInstance{
-			"g-writer": {Endpoint: "g-writer.example", Port: 5432, DBI: "db-GREEN"},
-		},
-		Relations: []BlueGreenRelation{{TargetMember: "arn:aws:rds:region:acct:db:g-writer", Status: "MISSING_SOURCE"}},
-	}}
-
-	plan := planGreenProbes(cr, rds, MonitorScopeFull)
+	plan := planGreenProbes(cr, MonitorScopeFull)
 	if plan.endpoints["g-writer"] != "10.0.0.42" || plan.modes["g-writer"] != greenProbeDirectIP {
 		t.Fatalf("relation-only change must preserve the verified coordinate: %+v", plan)
 	}
@@ -1384,21 +1388,72 @@ func TestPlanGreenProbesIgnoresRelationChangesForSameTargetIdentity(t *testing.T
 func TestPlanGreenProbesScopesFastPassToTargetWriter(t *testing.T) {
 	cr := rdsTestResource()
 	cr.Status.BlueGreen.Phase = v1alpha1.BlueGreenConfirmed
-	rds := RDSObservation{BlueGreen: BlueGreenObservation{
-		TargetWriter: "g-writer",
-		TargetMembers: map[string]RDSInstance{
-			"g-writer": {Endpoint: "g-writer.example", Port: 5432, DBI: "db-W"},
-			"g-reader": {Endpoint: "g-reader.example", Port: 5432, DBI: "db-R"},
-		},
-	}}
+	setTargetDiscoveryCheckpoint(cr, "g-writer", []string{"g-reader"}, map[string]string{
+		"g-writer": "g-writer.example",
+		"g-reader": "g-reader.example",
+	})
 
-	fast := planGreenProbes(cr, rds, MonitorScopeTargetsOnly)
+	fast := planGreenProbes(cr, MonitorScopeTargetsOnly)
 	if len(fast.endpoints) != 1 || fast.endpoints["g-writer"] != "g-writer.example" {
 		t.Fatalf("fast pass must probe only the target writer: %+v", fast.endpoints)
 	}
-	normal := planGreenProbes(cr, rds, MonitorScopeFull)
+	normal := planGreenProbes(cr, MonitorScopeFull)
 	if len(normal.endpoints) != 2 || normal.endpoints["g-reader"] != "g-reader.example" {
 		t.Fatalf("normal pass must retain target reader health cadence: %+v", normal.endpoints)
+	}
+}
+
+func TestPlanGreenProbesUsesTargetSQLMembersInsteadOfRDSInventory(t *testing.T) {
+	observedAt := metav1.NewTime(time.Unix(1752300000, 0))
+	cr := rdsTestResource()
+	cr.Status.BlueGreen.DeploymentIdentifier = "bgd-sql-1"
+	cr.Status.BlueGreen.TargetDiscovery = &v1alpha1.BlueGreenTargetDiscoveryStatus{
+		DeploymentIdentifier: "bgd-sql-1",
+		Writer:               "g-sql-writer",
+		Readers:              []string{"g-sql-reader"},
+		Endpoints: map[string]string{
+			"g-sql-writer": "g-sql-writer.example",
+			"g-sql-reader": "g-sql-reader.example",
+		},
+		Port:       5432,
+		ObservedAt: &observedAt,
+	}
+	cr.Status.RDS.BlueGreen.DeploymentIdentifier = "bgd-sql-1"
+	cr.Status.RDS.BlueGreen.TargetWriter = "g-rds-only"
+	cr.Status.RDS.BlueGreen.TargetMembers = []v1alpha1.RDSBlueGreenTargetMember{{Name: "g-rds-only", Endpoint: "g-rds-only.example", Port: 5432}}
+
+	plan := planGreenProbes(cr, MonitorScopeFull)
+	if len(plan.endpoints) != 2 || plan.endpoints["g-sql-writer"] != "g-sql-writer.example" || plan.endpoints["g-sql-reader"] != "g-sql-reader.example" {
+		t.Fatalf("target SQL members must own the probe set: %+v", plan.endpoints)
+	}
+	if _, found := plan.endpoints["g-rds-only"]; found {
+		t.Fatalf("RDS-only member entered the probe set: %+v", plan.endpoints)
+	}
+}
+
+func TestPlanGreenProbesUsesTargetSQLWriterForFastScope(t *testing.T) {
+	observedAt := metav1.NewTime(time.Unix(1752300000, 0))
+	cr := rdsTestResource()
+	cr.Status.BlueGreen.DeploymentIdentifier = "bgd-sql-1"
+	cr.Status.BlueGreen.Phase = v1alpha1.BlueGreenConfirmed
+	cr.Status.BlueGreen.TargetDiscovery = &v1alpha1.BlueGreenTargetDiscoveryStatus{
+		DeploymentIdentifier: "bgd-sql-1",
+		Writer:               "g-sql-writer",
+		Readers:              []string{"g-rds-writer"},
+		Endpoints: map[string]string{
+			"g-sql-writer": "g-sql-writer.example",
+			"g-rds-writer": "g-rds-writer.example",
+		},
+		Port:       5432,
+		ObservedAt: &observedAt,
+	}
+	cr.Status.RDS.BlueGreen.DeploymentIdentifier = "bgd-sql-1"
+	cr.Status.RDS.BlueGreen.TargetWriter = "g-rds-writer"
+	cr.Status.RDS.BlueGreen.TargetMembers = []v1alpha1.RDSBlueGreenTargetMember{{Name: "g-rds-writer", Endpoint: "g-rds-writer.rds", Port: 5432}}
+
+	plan := planGreenProbes(cr, MonitorScopeTargetsOnly)
+	if len(plan.endpoints) != 1 || plan.endpoints["g-sql-writer"] != "g-sql-writer.example" {
+		t.Fatalf("fast probe must follow the SQL writer: %+v", plan.endpoints)
 	}
 }
 
@@ -1457,9 +1512,7 @@ func TestObserveStartsGreenProbeBeforeImmediateReturns(t *testing.T) {
 	monitor := &signalingGreenMonitor{started: make(chan struct{})}
 	cr := cachedMonitorResource()
 	cr.Status.BlueGreen.Source = "db-blue.example"
-	cr.Status.BlueGreen.Green = []v1alpha1.GreenInstanceStatus{{
-		Name: "g-1", Endpoint: "g-1.example", Port: 5432, Writer: true,
-	}}
+	setTargetDiscoveryCheckpoint(cr, "g-1", nil, map[string]string{"g-1": "g-1.example"})
 	observer := Observer{
 		Hosts: monitor,
 		RDS:   rds,
