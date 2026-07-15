@@ -12,6 +12,7 @@ package runtime
 
 import (
 	"context"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -50,6 +51,9 @@ type Reconciler struct {
 	// the pump starts no observe/RDS/apply work for a CR whose claim Lease
 	// another operator Deployment holds.
 	Claims *OperatorClaims
+	// StatusRefreshInterval is the status page snapshot cadence
+	// (--status-refresh-interval); zero or less means the web default.
+	StatusRefreshInterval time.Duration
 }
 
 // Reconcile runs one pass: observe -> decide -> apply. Judgment lives in

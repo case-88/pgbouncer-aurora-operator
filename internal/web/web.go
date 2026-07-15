@@ -486,7 +486,18 @@ const statusHTML = `<!doctype html>
       function array(input) { return Array.isArray(input) ? input : []; }
       function object(input) { return input && typeof input === "object" ? input : {}; }
       function escapeHTML(input) { return value(input).replace(/[&<>'"]/g, function (char) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" }[char]; }); }
-      function formatTime(input) { if (!input) return "-"; var date = new Date(input); return isNaN(date.getTime()) ? value(input) : date.toLocaleString(); }
+      function pad(number) { return (number < 10 ? "0" : "") + number; }
+      function formatTime(input) {
+        if (!input) return "-";
+        var date = new Date(input);
+        if (isNaN(date.getTime())) return value(input);
+        var offset = -date.getTimezoneOffset();
+        var sign = offset >= 0 ? "+" : "-";
+        var magnitude = Math.abs(offset);
+        return date.getFullYear() + "-" + pad(date.getMonth() + 1) + "-" + pad(date.getDate()) +
+          " " + pad(date.getHours()) + ":" + pad(date.getMinutes()) + ":" + pad(date.getSeconds()) +
+          " " + sign + pad(Math.floor(magnitude / 60)) + ":" + pad(magnitude % 60);
+      }
       function hosts(input) { var values = array(input); return values.length ? values.map(escapeHTML).join("<br>") : "-"; }
       function statusPath() { var path = window.location.pathname.replace(/\/+$/, ""); return path.endsWith("/status") ? path + ".json" : "/status.json"; }
 

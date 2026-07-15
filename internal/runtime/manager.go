@@ -58,8 +58,9 @@ func (r *Reconciler) SetupWithManager(manager ctrl.Manager) error {
 	// it. Its runnable owns the one CR-list refresh; registration belongs here
 	// with the other manager plumbing, never in the reconcile pump.
 	statusPage := web.NewServer(web.Options{
-		Reader:     manager.GetClient(),
-		WatchNames: r.WatchNames,
+		Reader:          manager.GetClient(),
+		WatchNames:      r.WatchNames,
+		RefreshInterval: r.StatusRefreshInterval,
 	})
 	if err := manager.Add(statusPage); err != nil {
 		return err

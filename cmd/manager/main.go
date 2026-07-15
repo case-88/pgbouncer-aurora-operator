@@ -22,6 +22,7 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 	appruntime "github.com/case-88/pgbouncer-aurora-operator/internal/runtime"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/web"
 )
 
 // splitNames parses the comma-separated --watch-names value.
@@ -44,6 +45,7 @@ func main() {
 	var rdsRatePerSecond, workers, monitorWorkersPerCR int
 	var rdsRefreshInterval, rdsBlueGreenInterval, rdsUrgentInterval, rdsAPITimeout time.Duration
 	var baseInterval, discoveryInterval, discoveryTimeout, monitorInterval, monitorTimeout time.Duration
+	var statusRefreshInterval time.Duration
 	var watchNamespace, watchNames, rdsAPIRegion, logFormat string
 	var operatorID, leaderElectionID string
 	var logDevelopment bool
@@ -62,6 +64,8 @@ func main() {
 		"per-host direct check timeout")
 	flag.DurationVar(&monitorInterval, "monitor-interval", 10*time.Second,
 		"steady per-CR direct monitor cadence; fast control windows request extra probes")
+	flag.DurationVar(&statusRefreshInterval, "status-refresh-interval", web.DefaultRefreshInterval,
+		"status page snapshot cadence: one CR list per tick, also served to the browser as its poll interval")
 	flag.IntVar(&monitorWorkersPerCR, "monitor-workers-per-cr", observe.DefaultMonitorWorkersPerCR,
 		"maximum concurrent direct monitor checks within one CR lane")
 	flag.IntVar(&workers, "workers", 4,
@@ -214,11 +218,12 @@ func main() {
 		WatchNames:        managedNames,
 	}
 	reconciler := &appruntime.Reconciler{
-		Client:      manager.GetClient(),
-		ApplyClient: directClient,
-		Workers:     workers,
-		WatchNames:  managedNames,
-		Claims:      claims,
+		Client:                manager.GetClient(),
+		ApplyClient:           directClient,
+		Workers:               workers,
+		WatchNames:            managedNames,
+		Claims:                claims,
+		StatusRefreshInterval: statusRefreshInterval,
 		Observer: observe.Observer{
 			Client: manager.GetClient(),
 			SQL:    observe.SQLDiscovery{Client: manager.GetClient(), Timeout: discoveryTimeout},

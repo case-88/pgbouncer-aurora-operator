@@ -71,6 +71,9 @@ spec:
             # Bounds one CR's direct-monitor fan-out. Total concurrent direct
             # checks are this value times the active reconcile worker count.
             - --monitor-workers-per-cr=10
+            # Status page snapshot cadence (one CR list per tick; the browser
+            # polls at the same interval).
+            - --status-refresh-interval=5s
             # Operator-wide, synchronous RDS API rate and cache cadences.
             - --rds-api-per-second=10
             # Empty uses the AWS SDK default region chain. Set this only
