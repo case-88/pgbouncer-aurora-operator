@@ -411,8 +411,8 @@ const statusHTML = `<!doctype html>
     .metric .value.v-bad { color: var(--bad); }
     .metric .hint { margin-top: 2px; color: var(--muted); font-size: 11px; }
     .panel { border-radius: 16px; overflow: hidden; }
-    .cluster-strip { display: flex; gap: 10px; overflow-x: auto; padding: 2px 2px 4px; margin-bottom: 14px; }
-    .cluster { flex: 1 0 300px; max-width: 400px; border: 1px solid var(--line); border-radius: 14px; padding: 13px 14px; background: var(--panel); box-shadow: var(--shadow); color: var(--ink); text-align: left; cursor: pointer; font: inherit; }
+    .cluster-strip { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; padding: 2px 2px 4px; margin-bottom: 14px; }
+    .cluster { min-width: 0; border: 1px solid var(--line); border-radius: 14px; padding: 13px 14px; background: var(--panel); box-shadow: var(--shadow); color: var(--ink); text-align: left; cursor: pointer; font: inherit; }
     .cluster:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
     .cluster.selected { border-color: var(--accent); box-shadow: inset 0 3px 0 var(--accent), var(--shadow); }
     .cluster-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -455,8 +455,8 @@ const statusHTML = `<!doctype html>
     .condition-reason, .condition-message { margin-top: 5px; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
     .empty { padding: 30px 16px; color: var(--muted); text-align: center; }
     .error-banner { margin-bottom: 14px; padding: 11px 13px; border: 1px solid color-mix(in srgb, var(--bad) 32%, transparent); border-radius: 11px; color: var(--bad); background: var(--bad-soft); font-size: 12px; }
-    @media (max-width: 900px) { .summary, .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } .cluster { flex-basis: 260px; } }
-    @media (max-width: 620px) { .shell { padding: 19px 13px 32px; } header { display: block; } .toolbar { justify-content: flex-start; margin-top: 14px; } .summary, .cards, .role-grid, .conditions { grid-template-columns: 1fr; } .cluster { flex-basis: 235px; } .detail { padding: 15px; } .detail-head { display: block; } .detail-head > .pill { margin-top: 10px; } table { display: block; overflow-x: auto; white-space: nowrap; } }
+    @media (max-width: 900px) { .summary, .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } .cluster-strip { grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); } }
+    @media (max-width: 620px) { .shell { padding: 19px 13px 32px; } header { display: block; } .toolbar { justify-content: flex-start; margin-top: 14px; } .summary, .cards, .role-grid, .conditions, .cluster-strip { grid-template-columns: 1fr; } .detail { padding: 15px; } .detail-head { display: block; } .detail-head > .pill { margin-top: 10px; } table { display: block; overflow-x: auto; white-space: nowrap; } }
   </style>
 </head>
 <body>
