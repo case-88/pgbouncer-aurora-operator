@@ -629,12 +629,14 @@ const (
 // BlueGreenMetadataFuncState is the typed result of
 // get_blue_green_fast_switchover_metadata on a live SQL discovery pass.
 // Absence of MetadataFunc means no live check has been recorded yet.
-// +kubebuilder:validation:Enum=Empty;InProgress;Completed;Failed;Unsupported;Error;Other
+// +kubebuilder:validation:Enum=Empty;Initiated;InProgress;PostProcessing;Completed;Failed;Unsupported;Error;Other
 type BlueGreenMetadataFuncState string
 
 const (
 	BlueGreenMetadataFuncEmpty       BlueGreenMetadataFuncState = "Empty"
+	BlueGreenMetadataFuncInitiated   BlueGreenMetadataFuncState = "Initiated"
 	BlueGreenMetadataFuncInProgress  BlueGreenMetadataFuncState = "InProgress"
+	BlueGreenMetadataFuncPostProcess BlueGreenMetadataFuncState = "PostProcessing"
 	BlueGreenMetadataFuncCompleted   BlueGreenMetadataFuncState = "Completed"
 	BlueGreenMetadataFuncFailed      BlueGreenMetadataFuncState = "Failed"
 	BlueGreenMetadataFuncUnsupported BlueGreenMetadataFuncState = "Unsupported"
@@ -721,7 +723,7 @@ type FailoverStatus struct {
 	SwitchedAt *metav1.Time  `json:"switchedAt,omitempty"`
 }
 
-// BlueGreenStatus projects the blue/green scenario. Source, PhysicalTarget,
+// BlueGreenStatus projects the blue/green scenario. Source, ConfirmedAt,
 // CommittedCoordinate, ReturnMode, and SwitchedAt double as the durable window record
 // (the status exception the streaks use — phase stays display-only):
 // SwitchedAt clocks the 30s RESUME give-up.
@@ -730,7 +732,7 @@ type BlueGreenStatus struct {
 	DeploymentIdentifier              string              `json:"deploymentIdentifier,omitempty"`
 	LastCompletedDeploymentIdentifier string              `json:"lastCompletedDeploymentIdentifier,omitempty"`
 	Source                            string              `json:"source,omitempty"`
-	PhysicalTarget                    string              `json:"physicalTarget,omitempty"`
+	ConfirmedAt                       *metav1.Time        `json:"confirmedAt,omitempty"`
 	CommittedCoordinate               string              `json:"committedCoordinate,omitempty"`
 	ReturnMode                        BlueGreenReturnMode `json:"returnMode,omitempty"`
 	SwitchedAt                        *metav1.Time        `json:"switchedAt,omitempty"`
@@ -750,14 +752,8 @@ type BlueGreenStatus struct {
 	// TargetCoordinates is the target-member keyed active-coordinate state.
 	// Its identity is DBI+endpoint+port and never includes an AWS source pair.
 	TargetCoordinates []BlueGreenTargetCoordinateStatus `json:"targetCoordinates,omitempty"`
-	// WritableGreenWriter is the most recent direct-monitor proof that the
-	// named green writer accepted writes. It is reused only while fresh and
-	// while every coordinate identity field still matches Green. This lets a
-	// confirmed switch use one pause-kill-reload-resume generation when the
-	// proof arrived on the immediately preceding monitor pass.
-	WritableGreenWriter *GreenWriterWritableStatus       `json:"writableGreenWriter,omitempty"`
-	ImmediateAttempt    *BlueGreenImmediateAttemptStatus `json:"immediateAttempt,omitempty"`
-	MetadataFunc        *BlueGreenMetadataFuncStatus     `json:"metadataFunc,omitempty"`
+	ImmediateAttempt  *BlueGreenImmediateAttemptStatus  `json:"immediateAttempt,omitempty"`
+	MetadataFunc      *BlueGreenMetadataFuncStatus      `json:"metadataFunc,omitempty"`
 	// TargetDiscovery is the deployment-scoped SQL topology checkpoint for
 	// the target cluster. Unlike status.rds, its writer and readers come only
 	// from aurora_replica_status().
@@ -847,17 +843,6 @@ type GreenInstanceStatus struct {
 	Port     int32  `json:"port,omitempty"`
 	DBI      string `json:"dbi,omitempty"`
 	Writer   bool   `json:"writer,omitempty"`
-}
-
-// GreenWriterWritableStatus ties one writable probe to the exact green
-// writer coordinate observed by RDS. It is a bounded decision input for the
-// Blue/Green one-shot fast path, not a general health record.
-type GreenWriterWritableStatus struct {
-	Name       string      `json:"name"`
-	Endpoint   string      `json:"endpoint,omitempty"`
-	Port       int32       `json:"port,omitempty"`
-	DBI        string      `json:"dbi,omitempty"`
-	ObservedAt metav1.Time `json:"observedAt"`
 }
 
 // ReaderSetStatus projects reader add/delete progress.

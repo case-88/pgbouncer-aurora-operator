@@ -104,7 +104,6 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 	refreshedAt := metav1.Now()
 	missingSince := metav1.Now()
 	healthObservedAt := metav1.Now()
-	writableObservedAt := metav1.Now()
 	original := &PgBouncerAurora{
 		ObjectMeta: metav1.ObjectMeta{Name: "sample", Labels: map[string]string{"a": "1"}},
 		Spec: PgBouncerAuroraSpec{
@@ -136,9 +135,6 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 			},
 		},
 		Status: PgBouncerAuroraStatus{
-			BlueGreen: BlueGreenStatus{WritableGreenWriter: &GreenWriterWritableStatus{
-				Name: "db-1-green", Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GREEN", ObservedAt: writableObservedAt,
-			}},
 			Topology: TopologyStatus{
 				Readers: []string{"db-0"},
 				Health: map[string]InstanceHealthStatus{
@@ -174,7 +170,6 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 
 	originalHealthObservedAt := original.Status.Topology.Health["db-0"].LastObservedAt
 	originalClaimedAt := original.Status.OperatorClaim.ClaimedAt
-	originalWritableGreenWriter := original.Status.BlueGreen.WritableGreenWriter
 	copied := original.DeepCopy()
 
 	original.Spec.PgBouncer.Config.PgBouncer["pool_mode"] = "session"
@@ -192,7 +187,6 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 	original.Status.Topology.Streaks.ReaderMissing["db-2"] = 9
 	original.Status.Topology.Streaks.ReaderMissingSince["db-2"] = metav1.Now()
 	original.Status.Desired.Reader.Hosts[0] = "mutated"
-	original.Status.BlueGreen.WritableGreenWriter.Name = "mutated"
 	original.Status.RDS.Instances["db-2"] = RDSInstanceStatus{DBI: "db-NEW"}
 	original.Status.RDS.BlueGreen.Mappings[0].GreenInstance = "mutated-green"
 	original.Status.Conditions[0].Status = metav1.ConditionFalse
@@ -244,9 +238,6 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 	}
 	if copied.Status.Desired.Reader.Hosts[0] != "db-0.example" {
 		t.Fatalf("hosts slice leaked")
-	}
-	if copied.Status.BlueGreen.WritableGreenWriter == originalWritableGreenWriter || copied.Status.BlueGreen.WritableGreenWriter.Name != "db-1-green" {
-		t.Fatalf("blue/green writable writer pointer leaked: %+v", copied.Status.BlueGreen.WritableGreenWriter)
 	}
 	if copied.Status.RDS.Instances["db-2"].DBI != "db-OLD" {
 		t.Fatalf("rds cache instances map leaked")

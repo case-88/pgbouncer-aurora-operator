@@ -656,12 +656,12 @@ const statusHTML = `<!doctype html>
           '</div></section>' +
           '<section class="section"><h3>Scenario records</h3><div class="cards">' +
             card("Failover", escapeHTML(value(failover.phase)) + '<br><span class="detail-meta">' + escapeHTML(value(failover.oldWriter)) + ' to ' + escapeHTML(value(failover.newWriter)) + '</span>', "large") +
-            card("Blue/green", escapeHTML(value(blueGreen.phase)) + '<br><span class="detail-meta">' + escapeHTML(value(blueGreen.source)) + ' to ' + escapeHTML(value(blueGreen.physicalTarget)) + '</span>', "large") +
+            card("Blue/green", escapeHTML(value(blueGreen.phase)) + '<br><span class="detail-meta">' + escapeHTML(value(blueGreen.source)) + ' to ' + escapeHTML(value(blueGreen.committedCoordinate)) + '</span>', "large") +
             card("Reader set", escapeHTML(value(readerSet.phase)) + '<br><span class="detail-meta">added ' + hosts(readerSet.added) + '<br>removed ' + hosts(readerSet.removed) + '</span>', "large") +
             card("Agent upgrade", escapeHTML(value(upgrade.phase)) + '<br><span class="detail-meta">' + escapeHTML(value(upgrade.policy)) + '</span>', "large") +
             card("Upgrade target", escapeHTML(value(upgrade.targetImage))) +
             card("Upgrade block", escapeHTML(value(upgrade.blockedReason))) +
-          '</div><div class="section"><h3>Blue/Green coordinate mapping</h3><div class="detail-meta">Green writer: ' + escapeHTML(value(blueGreen.writableGreenWriter && blueGreen.writableGreenWriter.name)) + ' / RDS status: ' + escapeHTML(value(object(status.rds).blueGreen && object(status.rds).blueGreen.status)) + ' / metadataFunc: ' + escapeHTML(value(object(blueGreen.metadataFunc).state)) + ' (' + escapeHTML(value(object(blueGreen.metadataFunc).rawStatus)) + ')</div>' + blueGreenTable + unmappedGreenSection + '</div></section>' +
+          '</div><div class="section"><h3>Blue/Green coordinate mapping</h3><div class="detail-meta">Green writer: ' + escapeHTML(value(object(blueGreen.targetDiscovery).writer)) + ' / RDS status: ' + escapeHTML(value(object(status.rds).blueGreen && object(status.rds).blueGreen.status)) + ' / metadataFunc: ' + escapeHTML(value(object(blueGreen.metadataFunc).state)) + ' (' + escapeHTML(value(object(blueGreen.metadataFunc).rawStatus)) + ')</div>' + blueGreenTable + unmappedGreenSection + '</div></section>' +
           renderRDS(status.rds, status.rdsObservation) +
           '<section class="section"><h3>Conditions</h3>' + renderConditions(status.conditions) + '</section>';
       }

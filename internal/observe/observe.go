@@ -476,7 +476,7 @@ func targetDiscoveryTargetFromCache(cache v1alpha1.RDSCacheBlueGreenStatus) (Tar
 }
 
 func hasDurableBlueGreenWindow(status v1alpha1.BlueGreenStatus) bool {
-	return status.Source != "" || status.PhysicalTarget != "" || status.CommittedCoordinate != "" ||
+	return status.Source != "" || status.ConfirmedAt != nil || status.CommittedCoordinate != "" ||
 		status.SwitchedAt != nil || status.ImmediateAttempt != nil
 }
 
@@ -1447,6 +1447,7 @@ type HostCheck struct {
 	// straight to that IP and answered: only then is the IP trusted as a
 	// coordinate (two-step monitor.6).
 	Address         string
+	Port            int32
 	AddressVerified bool
 }
 

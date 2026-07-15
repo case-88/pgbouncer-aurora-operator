@@ -73,56 +73,6 @@ func reportGreen(s observe.Snapshot) []v1alpha1.GreenInstanceStatus {
 	return s.Resource.Status.BlueGreen.Green
 }
 
-// reportWritableGreenWriter keeps one recent green-write-open proof only when it
-// still names the current green writer coordinate. A negative probe or a
-// conclusive RDS completion/failure clears it immediately.
-func reportWritableGreenWriter(s observe.Snapshot, bg BlueGreenVerdict) *v1alpha1.GreenWriterWritableStatus {
-	if s.Resource == nil || bg.Phase == v1alpha1.BlueGreenCompleted {
-		return nil
-	}
-	fresh := liveRDS(s)
-	rawView := s.RDS.BlueGreen
-	if fresh && rawView.Checked && (!rawView.Exists || rawView.Status == blueGreenCompleted || rawView.Status == blueGreenFailed) {
-		return nil
-	}
-	view := effectiveGreenView(s)
-	green, ok := view.TargetMembers[view.TargetWriter]
-	if view.TargetWriter == "" || !ok || green.Endpoint == "" {
-		return nil
-	}
-	prior := s.Resource.Status.BlueGreen.WritableGreenWriter
-	if s.Monitor.Ran {
-		if check, checked := s.Monitor.Hosts[view.TargetWriter]; checked {
-			if !check.Reachable || check.ReadOnly || check.InRecovery {
-				return nil
-			}
-			if prior != nil && sameGreenWriterCoordinate(*prior, view.TargetWriter, green) &&
-				!shouldRefreshHealthTimestamp(&prior.ObservedAt, s.Now, s.MonitorInterval) {
-				return copyReportedGreenWriter(prior)
-			}
-			return &v1alpha1.GreenWriterWritableStatus{
-				Name:       view.TargetWriter,
-				Endpoint:   green.Endpoint,
-				Port:       green.Port,
-				DBI:        green.DBI,
-				ObservedAt: metav1.NewTime(s.Now),
-			}
-		}
-	}
-	if prior == nil || !healthFresh(s, &prior.ObservedAt) || !sameGreenWriterCoordinate(*prior, view.TargetWriter, green) {
-		return nil
-	}
-	return copyReportedGreenWriter(prior)
-}
-
-func copyReportedGreenWriter(in *v1alpha1.GreenWriterWritableStatus) *v1alpha1.GreenWriterWritableStatus {
-	if in == nil {
-		return nil
-	}
-	out := *in
-	return &out
-}
-
 // reportBlueGreen projects the decided scenario and its durable coordinate
 // table. The projection never invents an absent live RDS view.
 func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict, health HealthVerdict) v1alpha1.BlueGreenStatus {
@@ -131,16 +81,18 @@ func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict, health HealthVerdi
 		DeploymentIdentifier:              bg.DeploymentIdentifier,
 		LastCompletedDeploymentIdentifier: bg.LastCompletedDeploymentIdentifier,
 		Source:                            bg.Source,
-		PhysicalTarget:                    bg.PhysicalTarget,
 		CommittedCoordinate:               bg.Committed,
 		ReturnMode:                        bg.ReturnMode,
 		Green:                             reportGreen(s),
 		UnmappedGreen:                     reportUnmappedGreen(s),
 		Mappings:                          reportGreenMappings(s, health),
 		TargetCoordinates:                 reportTargetCoordinates(s, health),
-		WritableGreenWriter:               reportWritableGreenWriter(s, bg),
 		ImmediateAttempt:                  bg.ImmediateAttempt,
 		MetadataFunc:                      reportMetadataFunc(s),
+	}
+	if !bg.ConfirmedAt.IsZero() {
+		confirmedAt := metav1.NewTime(bg.ConfirmedAt)
+		status.ConfirmedAt = &confirmedAt
 	}
 	if !bg.SwitchedAt.IsZero() {
 		switchedAt := metav1.NewTime(bg.SwitchedAt)
@@ -165,22 +117,12 @@ func reportMetadataFunc(s observe.Snapshot) *v1alpha1.BlueGreenMetadataFuncStatu
 	if !s.Discovery.DiscoveryAttemptedLive() || s.Discovery.Err != "" || !check.Checked {
 		return prior
 	}
-	next := &v1alpha1.BlueGreenMetadataFuncStatus{RawStatus: check.Status, Error: check.Err}
-	switch {
-	case check.Err != "":
-		next.State = v1alpha1.BlueGreenMetadataFuncError
-	case !check.Capable:
-		next.State = v1alpha1.BlueGreenMetadataFuncUnsupported
-	case check.Status == "":
-		next.State = v1alpha1.BlueGreenMetadataFuncEmpty
-	case check.Status == blueGreenInProgress:
-		next.State = v1alpha1.BlueGreenMetadataFuncInProgress
-	case check.Status == blueGreenCompleted:
-		next.State = v1alpha1.BlueGreenMetadataFuncCompleted
-	case check.Status == blueGreenFailed:
-		next.State = v1alpha1.BlueGreenMetadataFuncFailed
-	default:
-		next.State = v1alpha1.BlueGreenMetadataFuncOther
+	next := &v1alpha1.BlueGreenMetadataFuncStatus{
+		State: classifyMetadataFunc(check), RawStatus: check.Status, Error: check.Err,
+	}
+	if prior != nil && prior.State == v1alpha1.BlueGreenMetadataFuncCompleted &&
+		sameMetadataFuncDeployment(s) && next.State != v1alpha1.BlueGreenMetadataFuncCompleted {
+		return prior
 	}
 	if prior != nil && sameMetadataFuncStatus(*prior, *next) {
 		next.ObservedAt = prior.ObservedAt
@@ -189,6 +131,14 @@ func reportMetadataFunc(s observe.Snapshot) *v1alpha1.BlueGreenMetadataFuncStatu
 		next.ObservedAt = &observed
 	}
 	return next
+}
+
+func sameMetadataFuncDeployment(s observe.Snapshot) bool {
+	if s.Resource == nil || s.Resource.Status.BlueGreen.DeploymentIdentifier == "" {
+		return false
+	}
+	current := effectiveGreenView(s).DeploymentIdentifier
+	return current == "" || current == s.Resource.Status.BlueGreen.DeploymentIdentifier
 }
 
 // sameMetadataFuncStatus compares semantic metadata function output while
@@ -788,7 +738,6 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 			Detail:  "The blue/green scenario moved to a new phase.",
 			Attrs: []any{
 				"source", next.BlueGreen.Source,
-				"target", next.BlueGreen.PhysicalTarget,
 				"committed", next.BlueGreen.CommittedCoordinate,
 			},
 		})

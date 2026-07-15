@@ -23,6 +23,7 @@ import (
 	"sort"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
@@ -30,11 +31,15 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
-// Blue/green switchover states as the RDS control plane reports them.
+// Blue/green switchover states reported by Aurora's SQL metadata function
+// and the RDS control plane. INITIATED is preparation; IN_PROGRESS and
+// POST_PROCESSING own the active window; COMPLETED and FAILED are terminal.
 const (
-	blueGreenInProgress = "SWITCHOVER_IN_PROGRESS"
-	blueGreenCompleted  = "SWITCHOVER_COMPLETED"
-	blueGreenFailed     = "SWITCHOVER_FAILED"
+	blueGreenInitiated      = "SWITCHOVER_INITIATED"
+	blueGreenInProgress     = "SWITCHOVER_IN_PROGRESS"
+	blueGreenPostProcessing = "SWITCHOVER_IN_POST_PROCESSING"
+	blueGreenCompleted      = "SWITCHOVER_COMPLETED"
+	blueGreenFailed         = "SWITCHOVER_FAILED"
 )
 
 // resumeGiveUp is how long the hold waits for the green writer to open
@@ -63,14 +68,14 @@ type BlueGreenVerdict struct {
 	LastCompletedDeploymentIdentifier string
 	ImmediateAttempt                  *v1alpha1.BlueGreenImmediateAttemptStatus
 	// Window record to persist: Source is the coordinate we came from and
-	// return to, PhysicalTarget the green writer's DBI, Committed the
-	// coordinate on the wire, SwitchedAt clocks the 30s give-up. All
+	// return to, CommittedWriter the target SQL writer, Committed the coordinate
+	// on the wire, and SwitchedAt clocks the 30s give-up. All
 	// empty = no window.
 	Source          string
-	PhysicalTarget  string
 	CommittedWriter string
 	Committed       string
 	ReturnMode      v1alpha1.BlueGreenReturnMode
+	ConfirmedAt     time.Time
 	SwitchedAt      time.Time
 	// Tick and Observation are the pace and exact observation lanes this
 	// scenario asks runtime to execute next (zero = no opinion).
@@ -101,6 +106,92 @@ type blueGreenRoleProjection struct {
 	Groups       BlueGreenRoleGroups
 	TargetWriter string
 	Certain      bool
+}
+
+type metadataFuncLifecycle struct {
+	State         v1alpha1.BlueGreenMetadataFuncState
+	ObservedAt    time.Time
+	Authoritative bool
+}
+
+// classifyMetadataFunc is the single vocabulary boundary shared by decision
+// and status projection. Unknown values remain observable but abstain from
+// lifecycle control.
+func classifyMetadataFunc(check observe.MetadataFuncCheck) v1alpha1.BlueGreenMetadataFuncState {
+	switch {
+	case check.Err != "":
+		return v1alpha1.BlueGreenMetadataFuncError
+	case !check.Capable:
+		return v1alpha1.BlueGreenMetadataFuncUnsupported
+	case check.Status == "":
+		return v1alpha1.BlueGreenMetadataFuncEmpty
+	case check.Status == blueGreenInitiated:
+		return v1alpha1.BlueGreenMetadataFuncInitiated
+	case check.Status == blueGreenInProgress:
+		return v1alpha1.BlueGreenMetadataFuncInProgress
+	case check.Status == blueGreenPostProcessing:
+		return v1alpha1.BlueGreenMetadataFuncPostProcess
+	case check.Status == blueGreenCompleted:
+		return v1alpha1.BlueGreenMetadataFuncCompleted
+	case check.Status == blueGreenFailed:
+		return v1alpha1.BlueGreenMetadataFuncFailed
+	default:
+		return v1alpha1.BlueGreenMetadataFuncOther
+	}
+}
+
+func conclusiveMetadataFuncState(state v1alpha1.BlueGreenMetadataFuncState) bool {
+	switch state {
+	case v1alpha1.BlueGreenMetadataFuncInitiated,
+		v1alpha1.BlueGreenMetadataFuncInProgress,
+		v1alpha1.BlueGreenMetadataFuncPostProcess,
+		v1alpha1.BlueGreenMetadataFuncCompleted,
+		v1alpha1.BlueGreenMetadataFuncFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+// currentMetadataFuncLifecycle prefers the current live SQL answer. A
+// same-deployment COMPLETED checkpoint is terminal and survives the function
+// error Aurora may return after the switch has finished.
+func currentMetadataFuncLifecycle(s observe.Snapshot, deploymentID string) metadataFuncLifecycle {
+	prior, priorCompleted := completedMetadataFuncLifecycle(s, deploymentID)
+	if priorCompleted {
+		return prior
+	}
+	if s.Discovery.DiscoveryAttemptedLive() && s.Discovery.MetadataFunc.Checked {
+		state := classifyMetadataFunc(s.Discovery.MetadataFunc)
+		if conclusiveMetadataFuncState(state) {
+			observedAt := s.Discovery.ObservedAt
+			if observedAt.IsZero() {
+				observedAt = s.Now
+			}
+			return metadataFuncLifecycle{State: state, ObservedAt: observedAt, Authoritative: true}
+		}
+	}
+	return metadataFuncLifecycle{}
+}
+
+func completedMetadataFuncLifecycle(s observe.Snapshot, deploymentID string) (metadataFuncLifecycle, bool) {
+	if s.Resource == nil || s.Resource.Status.BlueGreen.MetadataFunc == nil ||
+		s.Resource.Status.BlueGreen.MetadataFunc.State != v1alpha1.BlueGreenMetadataFuncCompleted {
+		return metadataFuncLifecycle{}, false
+	}
+	prior := s.Resource.Status.BlueGreen
+	if deploymentID == "" || prior.DeploymentIdentifier == "" || deploymentID != prior.DeploymentIdentifier {
+		return metadataFuncLifecycle{}, false
+	}
+	observedAt := time.Time{}
+	if prior.MetadataFunc.ObservedAt != nil {
+		observedAt = prior.MetadataFunc.ObservedAt.Time
+	}
+	return metadataFuncLifecycle{
+		State:         v1alpha1.BlueGreenMetadataFuncCompleted,
+		ObservedAt:    observedAt,
+		Authoritative: true,
+	}, true
 }
 
 // DecideBlueGreen evaluates the blue/green scenario for one pass.
@@ -187,34 +278,33 @@ func uniqueSortedNamesExcluding(names []string, excluded string) []string {
 // SQL, RDS, and direct-monitor facts without performing observation or I/O.
 func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health HealthVerdict, view observe.BlueGreenObservation, roles blueGreenRoleProjection) BlueGreenVerdict {
 	prior := s.Resource.Status.BlueGreen
-	fresh := liveRDS(s) || sameDeploymentImmediateCache(s, view, prior)
 	deploymentID := view.DeploymentIdentifier
 	if deploymentID == "" {
 		deploymentID = prior.DeploymentIdentifier
 	}
 
-	// The switch-state evidence is the metadata function on the discovery
-	// connection, the granted RDS view, and the monitor seeing a green writer
-	// open for writes. Any one is strong entry evidence.
-	metadataFuncStatus := ""
-	if s.Discovery.DiscoveryAttemptedLive() {
-		metadataFuncStatus = s.Discovery.MetadataFunc.Status
-	}
+	metadata := currentMetadataFuncLifecycle(s, deploymentID)
+	immediateRDS := sameDeploymentImmediateRDS(s, view, prior)
 	// A green writer answering writable. The clone-name pattern
 	// catches it without any RDS view; the named green writer (fresh or
 	// from the durable record) catches it precisely, even on a Skipped pass.
-	greenOpen := greenWriteOpen(s) || greenWriterWritable(s, view, roles.TargetWriter)
+	greenOpen := greenWriteOpen(s) || greenWriterWritable(s, roles.TargetWriter)
 	// claimed means metadataFunc or RDS says IN_PROGRESS. Only switch-state
 	// evidence cold-opens a window: green write-open alone must not, because a
 	// green writer stays writable forever after completion.
 	// A write-open result instead promotes an already-open blue-write-lock
 	// suspicion window. Otherwise a stale durable green record plus an
 	// unrelated writer outage could re-open the window on stale coordinates.
-	claimed := (fresh && view.Exists && view.Status == blueGreenInProgress) ||
-		metadataFuncStatus == blueGreenInProgress
+	claimed := metadata.State == v1alpha1.BlueGreenMetadataFuncInProgress ||
+		metadata.State == v1alpha1.BlueGreenMetadataFuncPostProcess ||
+		(!metadata.Authoritative && immediateRDS && view.Exists &&
+			(view.Status == blueGreenInProgress || view.Status == blueGreenPostProcessing))
 	entry := claimed || greenOpen
-	sawFailed := (fresh && view.Exists && view.Status == blueGreenFailed) ||
-		metadataFuncStatus == blueGreenFailed
+	sawFailed := metadata.State == v1alpha1.BlueGreenMetadataFuncFailed ||
+		(!metadata.Authoritative && immediateRDS && view.Exists && view.Status == blueGreenFailed)
+	completed := metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted ||
+		(!metadata.Authoritative && immediateRDS && view.Checked && !view.Partial &&
+			(view.Exists && view.Status == blueGreenCompleted || !view.Exists))
 
 	windowOpen := prior.Source != ""
 
@@ -223,7 +313,13 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 		if deploymentID != "" && deploymentID == prior.LastCompletedDeploymentIdentifier {
 			return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted}
 		}
-		if (fresh || view.FromCache) && view.Checked && view.Exists {
+		if metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted {
+			return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted}
+		}
+		if metadata.State == v1alpha1.BlueGreenMetadataFuncFailed {
+			return BlueGreenVerdict{}
+		}
+		if !metadata.Authoritative && immediateRDS && view.Checked && view.Exists {
 			switch view.Status {
 			case blueGreenCompleted:
 				return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted}
@@ -244,11 +340,12 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 				// until a jump target resolves, the published payload is
 				// frozen — the ordinary reader machine never publishes
 				// under an open window.
-				OwnsReader: true,
-				Reader:     keepPublished(s.Published.Reader),
-				Phase:      v1alpha1.BlueGreenConfirmed,
-				Source:     source,
-				Tick:       tickWindow,
+				OwnsReader:  true,
+				Reader:      keepPublished(s.Published.Reader),
+				Phase:       v1alpha1.BlueGreenConfirmed,
+				Source:      source,
+				ConfirmedAt: s.Now,
+				Tick:        tickWindow,
 			}
 			return switchToGreen(s, verdict, view, health, roles)
 		case deploymentPermitted(s, view, prior.LastCompletedDeploymentIdentifier) && blueWriteLocked(s) && source != "":
@@ -281,15 +378,23 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	// says otherwise (batch F). The default reader stance is a freeze of
 	// the published payload; the jump/reconcile paths below replace it.
 	verdict := BlueGreenVerdict{
-		OwnsWriter:     true,
-		OwnsReader:     true,
-		Reader:         keepPublished(s.Published.Reader),
-		Phase:          v1alpha1.BlueGreenHolding,
-		Source:         prior.Source,
-		PhysicalTarget: prior.PhysicalTarget,
-		Committed:      prior.CommittedCoordinate,
-		ReturnMode:     prior.ReturnMode,
-		Tick:           tickWindow,
+		OwnsWriter: true,
+		OwnsReader: true,
+		Reader:     keepPublished(s.Published.Reader),
+		Phase:      v1alpha1.BlueGreenHolding,
+		Source:     prior.Source,
+		Committed:  prior.CommittedCoordinate,
+		ReturnMode: prior.ReturnMode,
+		Tick:       tickWindow,
+	}
+	if prior.ConfirmedAt != nil {
+		verdict.ConfirmedAt = prior.ConfirmedAt.Time
+	} else if prior.CommittedCoordinate != "" {
+		// Compatibility for a window written before ConfirmedAt existed.
+		verdict.ConfirmedAt = s.Now
+		if prior.SwitchedAt != nil {
+			verdict.ConfirmedAt = prior.SwitchedAt.Time
+		}
 	}
 	if prior.SwitchedAt != nil {
 		verdict.SwitchedAt = prior.SwitchedAt.Time
@@ -301,7 +406,7 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	// before interpreting fresh switch-state echoes; otherwise a restart could
 	// mistake the still-green wire for a failed jump and bounce back to green.
 	if verdict.ReturnMode != "" {
-		return continueSourceReturn(s, verdict)
+		return continueSourceReturn(s, verdict, health)
 	}
 
 	// FAILED from either source: the window owns the failure to the end.
@@ -314,10 +419,23 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	if verdict.Committed == "" {
 		switch {
 		case entry:
+			if verdict.ConfirmedAt.IsZero() {
+				verdict.ConfirmedAt = s.Now
+			}
 			// Confirmed. Jump when the green coordinate resolves; before
 			// the jump, a blue-internal failover repoints the source (pair
 			// realignment): the window keeps command, but the
 			// coordinate it will return to must track the live blue writer.
+			verdict.Source = reanchorSource(s, evidence, verdict.Source)
+			if len(view.TargetMembers) > 0 {
+				return switchToGreen(s, verdict, view, health, roles)
+			}
+			verdict.Phase = v1alpha1.BlueGreenConfirmed
+			return verdict
+		case !verdict.ConfirmedAt.IsZero():
+			// A confirmed window never collapses on a transient metadata gap.
+			// POST_PROCESSING is an explicit active state and reaches this same
+			// durable ownership path.
 			verdict.Source = reanchorSource(s, evidence, verdict.Source)
 			if len(view.TargetMembers) > 0 {
 				return switchToGreen(s, verdict, view, health, roles)
@@ -399,7 +517,6 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 				verdict.Reader = normalizeReader(s)
 			}
 		}
-		verdict.PhysicalTarget = green.DBI
 		verdict.CommittedWriter = roles.TargetWriter
 		verdict.Committed = coordinate
 		verdict.SwitchedAt = s.Now
@@ -476,10 +593,8 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	// return to the source too early.
 	// metadataFunc stays queryable reporting COMPLETED until the deployment is
 	// deleted, so its explicit COMPLETED alone also allows the return.
-	metadataFuncCompleted := metadataFuncStatus == blueGreenCompleted
-	rdsVanished := fresh && view.Checked && !view.Partial && (view.Exists && view.Status == blueGreenCompleted || !view.Exists)
-	if !claimed && (rdsVanished || metadataFuncCompleted) {
-		return returnToSource(s, verdict, health)
+	if completed {
+		return returnToCanonical(s, verdict, health, completionEvidenceAt(s, metadata, immediateRDS))
 	}
 
 	// Committed and serving green: the coordinate is sacred while the
@@ -498,11 +613,15 @@ func blueGreenObservationRequest(s observe.Snapshot, verdict BlueGreenVerdict) O
 	if verdict.Tick <= 0 {
 		return ObservationRequest{}
 	}
+	completionObserved := blueGreenCompletionObserved(s, verdict)
 	request := ObservationRequest{
 		DiscoveryNext:       true,
-		TargetDiscoveryNext: true,
+		TargetDiscoveryNext: !completionObserved,
 		MonitorNext:         true,
 		MonitorScope:        observe.MonitorScopeTargetsOnly,
+	}
+	if completionObserved && addCanonicalMonitorTargets(s, &request) {
+		return request
 	}
 	source := verdict.Source
 	if source == "" {
@@ -512,6 +631,38 @@ func blueGreenObservationRequest(s observe.Snapshot, verdict BlueGreenVerdict) O
 		request.MonitorTargets = map[string]string{name: source}
 	}
 	return request
+}
+
+func blueGreenCompletionObserved(s observe.Snapshot, verdict BlueGreenVerdict) bool {
+	if verdict.ReturnMode != "" {
+		return true
+	}
+	if metadata := currentMetadataFuncLifecycle(s, verdict.DeploymentIdentifier); metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted {
+		return true
+	}
+	if s.Resource == nil {
+		return false
+	}
+	view := effectiveGreenView(s)
+	return sameDeploymentImmediateRDS(s, view, s.Resource.Status.BlueGreen) && view.Checked && !view.Partial &&
+		(view.Status == blueGreenCompleted || !view.Exists)
+}
+
+func addCanonicalMonitorTargets(s observe.Snapshot, request *ObservationRequest) bool {
+	if s.Resource == nil || request == nil {
+		return false
+	}
+	checkpoint := s.Resource.Status.Topology.LastDiscovery
+	if checkpoint.Writer == "" || checkpoint.Endpoints[checkpoint.Writer] == "" {
+		return false
+	}
+	request.MonitorTargets = map[string]string{checkpoint.Writer: checkpoint.Endpoints[checkpoint.Writer]}
+	for _, name := range checkpoint.Readers {
+		if endpoint := checkpoint.Endpoints[name]; name != "" && endpoint != "" {
+			request.MonitorTargets[name] = endpoint
+		}
+	}
+	return true
 }
 
 // finalizeBlueGreenIdentity carries the deployment-scoped one-shot budget and
@@ -593,7 +744,7 @@ func immediateOutcome(outcome string) v1alpha1.BlueGreenImmediateOutcome {
 // resolves, the window stays Confirmed: open (suppressing failover) but
 // not moving.
 func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.BlueGreenObservation, health HealthVerdict, roles blueGreenRoleProjection) BlueGreenVerdict {
-	if view.Partial || !roles.Certain {
+	if view.Partial || !roles.Certain || !targetEvidenceReady(s, verdict, view, health, roles) {
 		// A live deployment with missing target facts is evidence of an
 		// incomplete read. An ambiguous direct role observation likewise cannot
 		// authorize a destructive switch.
@@ -612,7 +763,7 @@ func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.Bl
 	// already shows the green writer WRITABLE at this very moment, the
 	// hold's whole reason (waiting for that) is already satisfied, so we
 	// skip Holding/Resuming and resume immediately.
-	if greenWriterWritable(s, view, roles.TargetWriter) {
+	if greenWriterWritable(s, roles.TargetWriter) {
 		verdict.Target = switchWriterTarget(s, coordinate)
 	} else {
 		verdict.Target = holdWriterTarget(s, coordinate)
@@ -629,11 +780,53 @@ func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.Bl
 	}
 
 	verdict.Phase = v1alpha1.BlueGreenSwitching
-	verdict.PhysicalTarget = green.DBI
 	verdict.CommittedWriter = roles.TargetWriter
 	verdict.Committed = coordinate
 	verdict.SwitchedAt = s.Now
 	return verdict
+}
+
+// targetEvidenceReady enforces the two-pass destructive gate: confirmation is
+// checkpointed first, then a later target SQL topology checkpoint is monitored.
+// The parallel target discovery result from this pass can never authorize its
+// own jump because the monitor used the previous durable checkpoint.
+func targetEvidenceReady(s observe.Snapshot, verdict BlueGreenVerdict, view observe.BlueGreenObservation, health HealthVerdict, roles blueGreenRoleProjection) bool {
+	if s.Resource == nil || verdict.ConfirmedAt.IsZero() || !s.Monitor.Ran {
+		return false
+	}
+	checkpoint := s.Resource.Status.BlueGreen.TargetDiscovery
+	deploymentID := verdict.DeploymentIdentifier
+	if deploymentID == "" {
+		deploymentID = view.DeploymentIdentifier
+	}
+	if checkpoint == nil || checkpoint.ObservedAt == nil ||
+		!checkpoint.ObservedAt.Time.After(verdict.ConfirmedAt) ||
+		checkpoint.DeploymentIdentifier != deploymentID ||
+		checkpoint.Writer == "" || checkpoint.Writer != roles.TargetWriter {
+		return false
+	}
+	// Readers excluded by the health verdict are not part of this publish and
+	// therefore must not block it. They remain in the SQL checkpoint and can be
+	// admitted by a later health-driven reload while the window stays open.
+	names := append([]string{checkpoint.Writer}, roles.Groups.Reader.Green...)
+	for _, name := range names {
+		member, exists := view.TargetMembers[name]
+		check, checked := s.Monitor.Hosts[name]
+		if !exists || member.Endpoint == "" || checkpoint.Endpoints[name] != member.Endpoint ||
+			!checked || !check.Reachable || (check.Identity != "" && check.Identity != name) {
+			return false
+		}
+		if name == checkpoint.Writer {
+			if check.InRecovery {
+				return false
+			}
+			continue
+		}
+		if !check.InRecovery || !health.Healthy(s, name) {
+			return false
+		}
+	}
+	return true
 }
 
 // committedGreenWriter restores the writer name for status written before the
@@ -965,71 +1158,114 @@ func greenWriterOpenNow(s observe.Snapshot, greenWriter string) bool {
 	return ok && check.Reachable && !check.ReadOnly && !check.InRecovery
 }
 
-// greenWriterWritable is the selected green writer's open-for-write evidence.
-// A current direct probe wins. When metadataFunc/RDS confirmation arrives one
-// reconcile after that probe, the bounded durable proof preserves the one-shot path
-// without treating generic Healthy state as a write-capability signal.
-func greenWriterWritable(s observe.Snapshot, view observe.BlueGreenObservation, targetWriter string) bool {
-	if s.Monitor.Ran {
-		if _, checked := s.Monitor.Hosts[targetWriter]; checked {
-			return greenWriterOpenNow(s, targetWriter)
-		}
-	}
-	return rememberedGreenWriterWritable(s, view, targetWriter)
+// greenWriterWritable accepts only the current direct probe. A prior writable
+// result cannot skip the post-confirmation monitor gate or release a later hold.
+func greenWriterWritable(s observe.Snapshot, targetWriter string) bool {
+	return greenWriterOpenNow(s, targetWriter)
 }
 
-func rememberedGreenWriterWritable(s observe.Snapshot, view observe.BlueGreenObservation, targetWriter string) bool {
-	if s.Resource == nil {
-		return false
+// completionEvidenceAt returns only a conclusive, deployment-scoped terminal
+// observation. MetadataFunc is authoritative when available; the one-shot RDS
+// result supplies the timestamp only when that function abstained.
+func completionEvidenceAt(s observe.Snapshot, metadata metadataFuncLifecycle, immediateRDS bool) time.Time {
+	if metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted {
+		return metadata.ObservedAt
 	}
-	remembered := s.Resource.Status.BlueGreen.WritableGreenWriter
-	green, ok := view.TargetMembers[targetWriter]
-	if remembered == nil || !ok || !healthFresh(s, &remembered.ObservedAt) {
-		return false
+	if !immediateRDS {
+		return time.Time{}
 	}
-	return sameGreenWriterCoordinate(*remembered, targetWriter, green)
+	if !s.RDS.ObservedAt.IsZero() {
+		return s.RDS.ObservedAt
+	}
+	if s.Resource != nil && s.Resource.Status.RDS.BluegreenRefreshedAt != nil {
+		return s.Resource.Status.RDS.BluegreenRefreshedAt.Time
+	}
+	return time.Time{}
 }
 
-func sameGreenWriterCoordinate(remembered v1alpha1.GreenWriterWritableStatus, name string, green observe.RDSInstance) bool {
-	return remembered.Name == name &&
-		remembered.Endpoint == green.Endpoint &&
-		remembered.Port == green.Port
-}
-
-// returnToSource is the name cleanup after a completed switchover: the
-// original endpoint name now points at the same physical writer the green
-// coordinate reached, so the return is a reload — no drain, no kill, no
-// client interruption. The window closes with it.
-//
-// Settling verification: the return waits until the source
-// name physically resolves to a writable server. Post-switchover the
-// canonical name points at the new (green) physical, but DNS propagation
-// lags — reloading to a name that still resolves to the write-locked old
-// blue is the 2026-07-11 incident. Until the source answers writable, the
-// window keeps serving the committed green coordinate.
-func returnToSource(s observe.Snapshot, verdict BlueGreenVerdict, health HealthVerdict) BlueGreenVerdict {
+// returnToCanonical is the post-completion name cleanup. The core SQL
+// checkpoint must be newer than completion, and its writer's current monitor
+// IP:port must equal the physical coordinate already serving on the Green
+// wire. DBI and RDS role metadata are deliberately absent from this gate.
+func returnToCanonical(s observe.Snapshot, verdict BlueGreenVerdict, health HealthVerdict, completedAt time.Time) BlueGreenVerdict {
 	if verdict.Committed == "" {
 		// Completed without us ever moving: nothing to clean up.
 		return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted}
 	}
-	if !sourceHealthy(s, verdict.Source, health) {
+	writer, reader, ok := canonicalReturnTargets(s, verdict, health, completedAt)
+	if !ok {
 		verdict.Phase = v1alpha1.BlueGreenSettling
 		verdict.Target = reloadWriterTarget(s, verdict.Committed)
+		verdict.Reader = keepPublished(s.Published.Reader)
 		return verdict
 	}
 	verdict.Phase = v1alpha1.BlueGreenSettling
 	verdict.ReturnMode = v1alpha1.BlueGreenReturnReload
-	verdict.Target = reloadWriterTarget(s, verdict.Source)
+	verdict.Source = writer.Desired.BackendHosts[0]
+	verdict.Target = writer
+	verdict.Reader = reader
 	return verdict
 }
 
-func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict) BlueGreenVerdict {
-	var target RoleTarget
+func canonicalReturnTargets(s observe.Snapshot, verdict BlueGreenVerdict, health HealthVerdict, completedAt time.Time) (RoleTarget, RoleTarget, bool) {
+	if s.Resource == nil || completedAt.IsZero() || s.Resource.Status.Topology.LastDiscovery.ObservedAt == nil ||
+		!s.Resource.Status.Topology.LastDiscovery.ObservedAt.Time.After(completedAt) || !s.Monitor.Ran {
+		return RoleTarget{}, RoleTarget{}, false
+	}
+	checkpoint := s.Resource.Status.Topology.LastDiscovery
+	writerEndpoint := checkpoint.Endpoints[checkpoint.Writer]
+	if checkpoint.Writer == "" || writerEndpoint == "" {
+		return RoleTarget{}, RoleTarget{}, false
+	}
+	committedAddress, committedPort, ok := committedPhysicalCoordinate(s, verdict)
+	if !ok {
+		return RoleTarget{}, RoleTarget{}, false
+	}
+	check, ok := s.Monitor.Hosts[checkpoint.Writer]
+	if !ok || !check.Reachable || check.ReadOnly || check.InRecovery ||
+		check.Address != committedAddress || check.Port != committedPort || !health.Healthy(s, checkpoint.Writer) {
+		return RoleTarget{}, RoleTarget{}, false
+	}
+
+	readerHosts := make(map[string]string, len(checkpoint.Readers))
+	for _, name := range checkpoint.Readers {
+		if name == "" || name == checkpoint.Writer {
+			continue
+		}
+		endpoint := checkpoint.Endpoints[name]
+		readerCheck, checked := s.Monitor.Hosts[name]
+		if endpoint == "" || !checked || !readerCheck.Reachable || !readerCheck.InRecovery || !health.Healthy(s, name) {
+			return RoleTarget{}, RoleTarget{}, false
+		}
+		readerHosts[name] = endpoint
+	}
+	writer := reloadWriterTarget(s, writerEndpoint)
+	reader := readerTargetFromHosts(s, sortedHosts(readerHosts), writer)
+	return writer, reader, true
+}
+
+func committedPhysicalCoordinate(s observe.Snapshot, verdict BlueGreenVerdict) (string, int32, bool) {
+	if s.Resource == nil {
+		return "", 0, false
+	}
+	for _, coordinate := range s.Resource.Status.BlueGreen.TargetCoordinates {
+		matches := coordinate.Name != "" && coordinate.Name == verdict.CommittedWriter
+		matches = matches || coordinate.ActiveCoordinate == verdict.Committed ||
+			coordinate.Address == verdict.Committed || coordinate.Endpoint == verdict.Committed
+		if matches && coordinate.Address != "" && coordinate.Port > 0 {
+			return coordinate.Address, coordinate.Port, true
+		}
+	}
+	return "", 0, false
+}
+
+func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict, health HealthVerdict) BlueGreenVerdict {
+	var writer RoleTarget
 	switch verdict.ReturnMode {
 	case v1alpha1.BlueGreenReturnReload:
-		target = reloadWriterTarget(s, verdict.Source)
+		writer = reloadWriterTarget(s, verdict.Source)
 	case v1alpha1.BlueGreenReturnSwitch:
-		target = switchWriterTarget(s, verdict.Source)
+		writer = switchWriterTarget(s, verdict.Source)
 	default:
 		// Unknown durable commands fail closed: keep ownership and the current
 		// wire rather than guessing which connection semantics were intended.
@@ -1037,18 +1273,70 @@ func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict) BlueGree
 		return verdict
 	}
 
-	published := s.Published.Writer
-	if publishedWriterHost(s) != verdict.Source || published.Desired.ApplyMode != target.Desired.ApplyMode {
-		verdict.Target = target
+	reader, ok := canonicalReaderTarget(s, writer, health)
+	if !ok {
+		verdict.Phase = v1alpha1.BlueGreenWaiting
+		verdict.Target = keepPublished(s.Published.Writer)
+		verdict.Reader = keepPublished(s.Published.Reader)
+		return verdict
+	}
+	writerMatches := publishedDesiredMatches(s.Published.Writer, writer)
+	readerMatches := publishedDesiredMatches(s.Published.Reader, reader)
+	if !writerMatches || !readerMatches {
+		verdict.Target = writer
+		verdict.Reader = reader
 		verdict.Phase = v1alpha1.BlueGreenSettling
 		return verdict
 	}
-	if !roleWorkloadConverged(published, s.Workloads.Writer) {
-		verdict.Target = keepPublished(published)
+	if !roleWorkloadConverged(s.Published.Writer, s.Workloads.Writer) ||
+		!roleWorkloadConverged(s.Published.Reader, s.Workloads.Reader) {
+		verdict.Target = keepPublished(s.Published.Writer)
+		verdict.Reader = keepPublished(s.Published.Reader)
 		verdict.Phase = v1alpha1.BlueGreenSettling
 		return verdict
 	}
 	return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted}
+}
+
+// canonicalReaderTarget replays an already-authorized return after restart.
+// The writer coordinate is durable in Source; readers are rebuilt from the
+// latest canonical SQL checkpoint and still require durable Healthy state.
+func canonicalReaderTarget(s observe.Snapshot, writer RoleTarget, health HealthVerdict) (RoleTarget, bool) {
+	if s.Resource == nil || s.Resource.Status.Topology.LastDiscovery.Writer == "" || !writer.Publish {
+		return RoleTarget{}, false
+	}
+	checkpoint := s.Resource.Status.Topology.LastDiscovery
+	if checkpoint.Endpoints[checkpoint.Writer] != writer.Desired.BackendHosts[0] {
+		return RoleTarget{}, false
+	}
+	readerHosts := make(map[string]string, len(checkpoint.Readers))
+	for _, name := range checkpoint.Readers {
+		if name == "" || name == checkpoint.Writer {
+			continue
+		}
+		endpoint := checkpoint.Endpoints[name]
+		if endpoint == "" || !health.Healthy(s, name) {
+			return RoleTarget{}, false
+		}
+		readerHosts[name] = endpoint
+	}
+	return readerTargetFromHosts(s, sortedHosts(readerHosts), writer), true
+}
+
+func publishedDesiredMatches(published observe.RolePublished, target RoleTarget) bool {
+	if !published.Exists || !target.Publish {
+		return false
+	}
+	current := published.Desired
+	want := target.Desired
+	current.DesiredGeneration = 0
+	want.DesiredGeneration = 0
+	// Scenario targets are built before the negotiated contract dialect is
+	// attached by Decide. The return state machine owns routing/config equality;
+	// upgrade planning owns dialect changes. Compare against the dialect already
+	// on the durable published payload, then require its exact agent ack below.
+	want.ContractVersion = current.ContractVersion
+	return equality.Semantic.DeepEqual(current, want)
 }
 
 // blueWriteLocked reports the writer we currently route to as reachable but
@@ -1195,6 +1483,17 @@ func sameDeploymentImmediateCache(s observe.Snapshot, view observe.BlueGreenObse
 		view.DeploymentIdentifier == prior.DeploymentIdentifier
 }
 
+// sameDeploymentImmediateRDS is the only RDS lifecycle fallback. Periodic
+// cache values may prepare target discovery, but they cannot open, advance,
+// or close an active switch window.
+func sameDeploymentImmediateRDS(s observe.Snapshot, view observe.BlueGreenObservation, prior v1alpha1.BlueGreenStatus) bool {
+	if view.DeploymentIdentifier == "" || prior.DeploymentIdentifier == "" ||
+		view.DeploymentIdentifier != prior.DeploymentIdentifier || s.RDS.Outcome != observe.RDSOutcomeSuccess {
+		return false
+	}
+	return s.RDS.Immediate || sameDeploymentImmediateCache(s, view, prior)
+}
+
 // effectiveGreenView combines RDS lifecycle facts with the same deployment's
 // SQL target topology. RDS members may annotate SQL names with slow metadata,
 // but they can neither create a member nor choose its role.
@@ -1205,7 +1504,18 @@ func effectiveGreenView(s observe.Snapshot) observe.BlueGreenObservation {
 		view.TargetMembers = nil
 		return view
 	}
+	prior := s.Resource.Status.BlueGreen
+	if prior.Source != "" && prior.DeploymentIdentifier != "" &&
+		view.DeploymentIdentifier != "" && view.DeploymentIdentifier != prior.DeploymentIdentifier {
+		// An open window is deployment-scoped. A newly observed deployment may
+		// prepare independently after this window closes, but its RDS inventory
+		// and target SQL result cannot mutate the active window.
+		view = observe.BlueGreenObservation{DeploymentIdentifier: prior.DeploymentIdentifier}
+	}
 	if view.DeploymentIdentifier == "" && !view.Checked && !view.FromCache {
+		view.DeploymentIdentifier = s.Resource.Status.BlueGreen.DeploymentIdentifier
+	}
+	if view.DeploymentIdentifier == "" && s.Resource.Status.BlueGreen.Source != "" {
 		view.DeploymentIdentifier = s.Resource.Status.BlueGreen.DeploymentIdentifier
 	}
 	if view.DeploymentIdentifier == "" {

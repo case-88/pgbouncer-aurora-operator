@@ -1583,6 +1583,36 @@ func writerSnapshot(mutate func(*observe.Snapshot)) observe.Snapshot {
 		s.RDS.BlueGreen.TargetWriter != "" && len(s.RDS.BlueGreen.TargetMembers) > 0 {
 		setTargetDiscoveryFromView(&s, s.RDS.BlueGreen)
 	}
+	// Scenario mechanics tests use a settled, post-confirmation target unless
+	// they explicitly model cached/immediate RDS or metadataFunc-only entry.
+	// The dedicated ordering tests below cover the mandatory confirmation pass.
+	view := s.RDS.BlueGreen
+	activeLiveView := !s.RDS.FromCache && !view.FromCache && view.DeploymentIdentifier != "" &&
+		(view.Status == blueGreenInProgress || view.Status == blueGreenPostProcessing || view.Status == blueGreenFailed)
+	if activeLiveView && !s.Discovery.MetadataFunc.Checked {
+		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: view.Status}
+	}
+	if activeLiveView && s.Resource.Status.BlueGreen.Source == "" {
+		confirmedAt := metav1.NewTime(s.Now.Add(-2 * time.Second))
+		s.Resource.Status.BlueGreen.DeploymentIdentifier = view.DeploymentIdentifier
+		s.Resource.Status.BlueGreen.Source = "db-1.abc.example"
+		s.Resource.Status.BlueGreen.ConfirmedAt = &confirmedAt
+	}
+	if activeLiveView && s.Resource.Status.BlueGreen.TargetDiscovery != nil {
+		if s.Monitor.Hosts == nil {
+			s.Monitor.Hosts = map[string]observe.HostCheck{}
+		}
+		for name := range s.Resource.Status.BlueGreen.TargetDiscovery.Endpoints {
+			if _, exists := s.Monitor.Hosts[name]; exists {
+				continue
+			}
+			check := observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
+			if name == s.Resource.Status.BlueGreen.TargetDiscovery.Writer {
+				check.InRecovery = false
+			}
+			s.Monitor.Hosts[name] = check
+		}
+	}
 	seedEstablishedHealth(&s)
 	return s
 }
@@ -2446,15 +2476,19 @@ func TestBlueGreenImmediateOutcomeAlwaysConsumesAttempt(t *testing.T) {
 func TestBlueGreenActiveWindowAcceptsOnlySameIdentifierImmediateCache(t *testing.T) {
 	build := func(id string, immediate bool) observe.Snapshot {
 		return writerSnapshot(func(s *observe.Snapshot) {
+			confirmedAt := metav1.NewTime(s.Now.Add(-2 * time.Second))
 			s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
 				DeploymentIdentifier: "bgd-test-1",
 				Source:               "db-1.abc.example",
+				ConfirmedAt:          &confirmedAt,
 			}
 			view := blueGreenView(blueGreenInProgress)
 			view.DeploymentIdentifier = id
 			view.FromCache = true
 			view.FromImmediateCache = immediate
 			s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSuccess, FromCache: true, BlueGreen: view}
+			setTargetDiscovery(s, id, "db-1-green", nil, map[string]string{"db-1-green": "db-1-green.abc.example"})
+			s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 		})
 	}
 
@@ -2466,15 +2500,20 @@ func TestBlueGreenActiveWindowAcceptsOnlySameIdentifierImmediateCache(t *testing
 		name      string
 		id        string
 		immediate bool
+		advance   bool
 	}{
 		{name: "different ID", id: "bgd-other", immediate: true},
-		{name: "periodic cache", id: "bgd-test-1", immediate: false},
+		{name: "periodic cache", id: "bgd-test-1", immediate: false, advance: true},
 		{name: "unknown ID", immediate: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := build(tc.id, tc.immediate)
-			if verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s)); verdict.Committed != "" {
-				t.Fatalf("foreign cache must not advance the active window: %+v", verdict)
+			verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+			if tc.advance && verdict.Committed == "" {
+				t.Fatalf("same-deployment SQL and monitor evidence may advance independently of periodic RDS: %+v", verdict)
+			}
+			if !tc.advance && verdict.Committed != "" {
+				t.Fatalf("foreign or unidentified evidence must not advance the active window: %+v", verdict)
 			}
 		})
 	}
@@ -2567,7 +2606,6 @@ func TestBlueGreenDirectIPFallsBackOnlyAfterHealthGate(t *testing.T) {
 func openWindow(s *observe.Snapshot, committed string) {
 	s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
 		Source:              "db-1.abc.example",
-		PhysicalTarget:      "db-GRN1",
 		CommittedCoordinate: committed,
 	}
 	if committed != "" {
@@ -2594,7 +2632,7 @@ func TestBlueGreenEntersOnInProgressAlone(t *testing.T) {
 	if !verdict.OwnsReader {
 		t.Fatalf("the readers must jump with the writer: %+v", verdict.Reader)
 	}
-	if verdict.Source != "db-1.abc.example" || verdict.PhysicalTarget != "db-GRN1" || verdict.Committed != "db-1-green.abc.example" || verdict.SwitchedAt.IsZero() {
+	if verdict.Source != "db-1.abc.example" || verdict.Committed != "db-1-green.abc.example" || verdict.SwitchedAt.IsZero() {
 		t.Fatalf("window record = %+v", verdict)
 	}
 }
@@ -2709,21 +2747,18 @@ func TestWriterStableWhileBlueGreenOwns(t *testing.T) {
 	}
 }
 
-func TestBlueGreenCompletionReturnsToSourceAsReload(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
-		openWindow(s, "db-1-green.abc.example")
-		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_COMPLETED")
-	})
+func TestBlueGreenCompletionReturnsToCanonicalAsReload(t *testing.T) {
+	s := canonicalReturnSnapshot(t)
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Phase != v1alpha1.BlueGreenSettling || !verdict.Target.Publish {
-		t.Fatalf("completion must begin a durable return to the source: %+v", verdict)
+	if verdict.Phase != v1alpha1.BlueGreenSettling || !verdict.Target.Publish || !verdict.Reader.Publish {
+		t.Fatalf("completion must begin a durable return to canonical SQL hosts: %+v", verdict)
 	}
 	desired := verdict.Target.Desired
-	if desired.ApplyMode != contract.ApplyModeReload || desired.BackendHosts[0] != "db-1.abc.example" {
-		t.Fatalf("the return is a plain reload to the original name: %+v", desired)
+	if desired.ApplyMode != contract.ApplyModeReload || desired.BackendHosts[0] != "db-1.canonical.example" {
+		t.Fatalf("the return is a plain reload to the canonical SQL writer: %+v", desired)
 	}
 	if verdict.Source == "" || verdict.Committed == "" {
-		t.Fatalf("the window must remain durable until the source payload lands: %+v", verdict)
+		t.Fatalf("the window must remain durable until both canonical payloads land: %+v", verdict)
 	}
 }
 
@@ -2746,15 +2781,15 @@ func TestBlueGreenCachedCompletionDoesNotCloseWindow(t *testing.T) {
 }
 
 func TestBlueGreenVanishedDeploymentAfterCommitCompletes(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
-		openWindow(s, "db-1-green.abc.example")
-		// Fresh, CONCLUSIVE pass (both describe sides answered), deployment
-		// gone: AWS removes it post-switchover.
-		s.RDS.BlueGreen = observe.BlueGreenObservation{Checked: true}
-	})
+	s := canonicalReturnSnapshot(t)
+	s.Resource.Status.BlueGreen.MetadataFunc = nil
+	s.RDS = observe.RDSObservation{
+		Outcome: observe.RDSOutcomeSuccess, Immediate: true, ObservedAt: s.Now.Add(-2 * time.Second),
+		BlueGreen: observe.BlueGreenObservation{Checked: true, DeploymentIdentifier: "bgd-test-1"},
+	}
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Phase != v1alpha1.BlueGreenSettling || !verdict.Target.Publish || verdict.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
-		t.Fatalf("a vanished deployment after the commit must begin the source return: %+v", verdict)
+	if verdict.Phase != v1alpha1.BlueGreenSettling || !verdict.Target.Publish || verdict.Target.Desired.BackendHosts[0] != "db-1.canonical.example" {
+		t.Fatalf("a vanished deployment from the one-shot RDS fallback must begin canonical return: %+v", verdict)
 	}
 }
 
@@ -2842,9 +2877,22 @@ func TestBlueGreenGreenWriteOpenPromotesSuspectedWindow(t *testing.T) {
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true} // writable green writer
 	})
+	first := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if !first.OwnsWriter || first.Committed != "" || first.ConfirmedAt.IsZero() {
+		t.Fatalf("source 2 must confirm first without reusing pre-confirmation evidence: %+v", first)
+	}
+	s.Resource.Status.BlueGreen.Source = first.Source
+	s.Resource.Status.BlueGreen.DeploymentIdentifier = first.DeploymentIdentifier
+	confirmedAt := metav1.NewTime(first.ConfirmedAt)
+	s.Resource.Status.BlueGreen.ConfirmedAt = &confirmedAt
+	s.Now = s.Now.Add(2 * time.Second)
+	setTargetDiscovery(&s, "bgd-test-1", "db-1-green", nil, map[string]string{
+		"db-1-green": "db-1-green.abc.example",
+	})
+	s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if !verdict.OwnsWriter || verdict.Committed != "db-1-green.abc.example" {
-		t.Fatalf("source 2 must promote the open window to the jump: %+v", verdict)
+		t.Fatalf("a post-confirmation target checkpoint and monitor must publish the jump: %+v", verdict)
 	}
 }
 
@@ -2871,13 +2919,10 @@ func TestBlueGreenGreenWriteOpenDoesNotColdOpen(t *testing.T) {
 // forever after the switchover (it IS the new writer). The return OR is
 // over source 0 and RDS alone.
 func TestBlueGreenGreenWriteOpenDoesNotBlockReturn(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
-		openWindow(s, "db-1-green.abc.example")
-		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_COMPLETED")
-		s.Monitor.Hosts["db-1-green-j595v4"] = observe.HostCheck{Reachable: true}
-	})
+	s := canonicalReturnSnapshot(t)
+	s.Monitor.Hosts["db-1-green-j595v4"] = observe.HostCheck{Reachable: true}
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Phase != v1alpha1.BlueGreenSettling || !verdict.Target.Publish || verdict.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
+	if verdict.Phase != v1alpha1.BlueGreenSettling || !verdict.Target.Publish || verdict.Target.Desired.BackendHosts[0] != "db-1.canonical.example" {
 		t.Fatalf("a writable green writer must not hold the completed window open: %+v", verdict)
 	}
 }
@@ -2909,7 +2954,7 @@ func TestBlueGreenPartialViewDoesNotPublishSwitch(t *testing.T) {
 		s.RDS = observe.RDSObservation{
 			Outcome: observe.RDSOutcomeSuccess,
 			BlueGreen: observe.BlueGreenObservation{
-				Checked: true, Exists: true, Partial: true, Status: "SWITCHOVER_IN_PROGRESS",
+				Checked: true, DeploymentIdentifier: "bgd-test-1", Exists: true, Partial: true, Status: "SWITCHOVER_IN_PROGRESS",
 				PairsByBlue: map[string]string{"db-1": "db-1-green", "db-2": "db-2-green"},
 				GreenWriter: "db-1-green",
 				GreenInstances: map[string]observe.RDSInstance{
@@ -2917,6 +2962,7 @@ func TestBlueGreenPartialViewDoesNotPublishSwitch(t *testing.T) {
 				},
 			},
 		}
+		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenInProgress}
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Target.Publish || hasTestHost(verdict.Reader.Desired.BackendHosts, "db-1-green.example") || hasTestHost(verdict.Reader.Desired.BackendHosts, "db-2-green.example") {
@@ -2993,120 +3039,17 @@ func TestBlueGreenSkipsHoldWhenGreenAlreadyOpen(t *testing.T) {
 	}
 }
 
-// A writable probe can arrive one pass before source 0/RDS confirms the
-// switch. Its durable coordinate proof must preserve the one-shot jump when
-// the confirmation pass does not spend another monitor probe.
-func TestBlueGreenSkipsHoldWithFreshDurableWritableGreenWriter(t *testing.T) {
-	first := writerSnapshot(func(s *observe.Snapshot) {
-		s.MonitorInterval = 10 * time.Second
-		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
-		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
-	})
-	firstStatus := reportBlueGreen(first, DecideBlueGreen(first, DecideEvidence(first), DecideHealth(first)), DecideHealth(first))
-	if firstStatus.WritableGreenWriter == nil {
-		t.Fatal("a writable green probe must be checkpointed")
-	}
-
+// A writable probe before confirmation cannot replace the mandatory
+// post-confirmation monitor pass.
+func TestBlueGreenPreConfirmationWritableProofDoesNotSkipFreshMonitor(t *testing.T) {
 	next := writerSnapshot(func(s *observe.Snapshot) {
 		s.MonitorInterval = 10 * time.Second
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
 		s.Monitor = observe.MonitorObservation{} // source 0/RDS arrived between monitor passes
-		s.Resource.Status.BlueGreen = firstStatus
 	})
 	verdict := DecideBlueGreen(next, DecideEvidence(next), DecideHealth(next))
-	if verdict.Target.Desired.ApplyMode != contract.ApplyModeSwitch {
-		t.Fatalf("fresh matching writable proof must keep the one-shot jump: %+v", verdict.Target.Desired)
-	}
-}
-
-func TestBlueGreenRejectsInvalidDurableWritableGreenWriter(t *testing.T) {
-	base := func(mutate func(*observe.Snapshot)) observe.Snapshot {
-		return writerSnapshot(func(s *observe.Snapshot) {
-			s.MonitorInterval = 10 * time.Second
-			s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
-			s.Monitor = observe.MonitorObservation{}
-			observedAt := metav1.NewTime(s.Now.Add(-time.Second))
-			s.Resource.Status.BlueGreen.WritableGreenWriter = &v1alpha1.GreenWriterWritableStatus{
-				Name: "db-1-green", Endpoint: "db-1-green.abc.example", Port: 5432, DBI: "db-GRN1", ObservedAt: observedAt,
-			}
-			mutate(s)
-		})
-	}
-	cases := []struct {
-		name   string
-		mutate func(*observe.Snapshot)
-		want   string
-	}{
-		{
-			name: "expired",
-			mutate: func(s *observe.Snapshot) {
-				s.Resource.Status.BlueGreen.WritableGreenWriter.ObservedAt = metav1.NewTime(s.Now.Add(-11 * time.Second))
-			},
-			want: contract.ApplyModeHold,
-		},
-		{
-			name: "endpoint changed",
-			mutate: func(s *observe.Snapshot) {
-				s.RDS.BlueGreen.TargetMembers["db-1-green"] = observe.RDSInstance{Endpoint: "db-1-green-new.abc.example", Port: 5432, DBI: "db-GRN1"}
-			},
-			want: contract.ApplyModeHold,
-		},
-		{
-			name: "port changed",
-			mutate: func(s *observe.Snapshot) {
-				s.Resource.Spec.Discovery.Port = 6432
-				s.RDS.BlueGreen.TargetMembers["db-1-green"] = observe.RDSInstance{Endpoint: "db-1-green.abc.example", Port: 6432, DBI: "db-GRN1"}
-			},
-			want: contract.ApplyModeHold,
-		},
-		{
-			name: "dbi changed",
-			mutate: func(s *observe.Snapshot) {
-				s.RDS.BlueGreen.TargetMembers["db-1-green"] = observe.RDSInstance{Endpoint: "db-1-green.abc.example", Port: 5432, DBI: "db-GRN2"}
-			},
-			want: contract.ApplyModeSwitch,
-		},
-		{
-			name: "writer name changed",
-			mutate: func(s *observe.Snapshot) {
-				s.RDS.BlueGreen.TargetWriter = "db-2-green"
-				s.RDS.BlueGreen.TargetMembers["db-2-green"] = observe.RDSInstance{Endpoint: "db-2-green.abc.example", Port: 5432, DBI: "db-GRN2"}
-			},
-			want: contract.ApplyModeHold,
-		},
-		{
-			name: "current probe says read-only",
-			mutate: func(s *observe.Snapshot) {
-				s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
-					"db-1-green": {Reachable: true, ReadOnly: true},
-				}}
-			},
-			want: contract.ApplyModeHold,
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			s := base(tc.mutate)
-			verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-			if verdict.Target.Desired.ApplyMode != tc.want {
-				t.Fatalf("writable proof mode = %q, want %q: %+v", verdict.Target.Desired.ApplyMode, tc.want, verdict.Target.Desired)
-			}
-		})
-	}
-}
-
-func TestBlueGreenStatusClearsWritableGreenWriterOnNegativeProbe(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
-		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
-		observedAt := metav1.NewTime(s.Now.Add(-time.Second))
-		s.Resource.Status.BlueGreen.WritableGreenWriter = &v1alpha1.GreenWriterWritableStatus{
-			Name: "db-1-green", Endpoint: "db-1-green.abc.example", Port: 5432, DBI: "db-GRN1", ObservedAt: observedAt,
-		}
-		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true, ReadOnly: true}
-	})
-	status := reportBlueGreen(s, DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s)), DecideHealth(s))
-	if status.WritableGreenWriter != nil {
-		t.Fatalf("a negative current probe must clear remembered writable evidence: %+v", status.WritableGreenWriter)
+	if verdict.Target.Publish || verdict.Committed != "" || verdict.Phase != v1alpha1.BlueGreenConfirmed {
+		t.Fatalf("a pre-confirmation writable proof cannot replace the post-confirmation monitor: %+v", verdict)
 	}
 }
 
@@ -3261,69 +3204,66 @@ func TestBlueGreenSuspicionClearsWhenWriteLockLifts(t *testing.T) {
 	}
 }
 
-// The return waits until the source name resolves to a WRITABLE server:
-// while it still reads read-only (old blue, DNS not propagated), the
-// window keeps serving the committed green coordinate.
-func TestBlueGreenReturnWaitsForWritableSource(t *testing.T) {
-	base := func(sourceWritable bool) observe.Snapshot {
-		return writerSnapshot(func(s *observe.Snapshot) {
-			openWindow(s, "db-1-green.abc.example")
-			s.RDS.BlueGreen = blueGreenView("SWITCHOVER_COMPLETED")
-			if sourceWritable {
-				s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true}
-			} else {
-				s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
-			}
-		})
+// A canonical hostname is insufficient by itself: it must resolve to the
+// same IP:port that the committed Green writer exposed.
+func TestBlueGreenReturnWaitsForMatchingCanonicalPhysicalCoordinate(t *testing.T) {
+	waitingSnapshot := canonicalReturnSnapshot(t)
+	check := waitingSnapshot.Monitor.Hosts["db-1"]
+	check.ReadOnly = true
+	waitingSnapshot.Monitor.Hosts["db-1"] = check
+	waiting := DecideBlueGreen(waitingSnapshot, DecideEvidence(waitingSnapshot), DecideHealth(waitingSnapshot))
+	if waiting.Phase != "Settling" || waiting.Target.Desired.BackendHosts[0] != "192.0.2.10" {
+		t.Fatalf("an unwritable canonical endpoint must keep serving Green: %+v", waiting)
 	}
-	waiting := DecideBlueGreen(base(false), DecideEvidence(base(false)), DecideHealth(base(false)))
-	if waiting.Phase != "Settling" || waiting.Target.Desired.BackendHosts[0] != "db-1-green.abc.example" {
-		t.Fatalf("an unwritable source must keep serving green: %+v", waiting)
-	}
-	done := DecideBlueGreen(base(true), DecideEvidence(base(true)), DecideHealth(base(true)))
-	if done.Phase != v1alpha1.BlueGreenSettling || done.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
-		t.Fatalf("a writable source begins the durable return: %+v", done)
+	doneSnapshot := canonicalReturnSnapshot(t)
+	done := DecideBlueGreen(doneSnapshot, DecideEvidence(doneSnapshot), DecideHealth(doneSnapshot))
+	if done.Phase != v1alpha1.BlueGreenSettling || done.Target.Desired.BackendHosts[0] != "db-1.canonical.example" {
+		t.Fatalf("matching canonical SQL and monitor facts begin the durable return: %+v", done)
 	}
 }
 
-func TestBlueGreenSourceReturnCompletesOnlyAfterExactAck(t *testing.T) {
+func TestBlueGreenCanonicalReturnCompletesOnlyAfterBothRoleAcks(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		mode v1alpha1.BlueGreenReturnMode
+		name            string
+		writerConverged bool
+		readerConverged bool
+		completed       bool
 	}{
-		{name: "completed cleanup", mode: v1alpha1.BlueGreenReturnReload},
-		{name: "failed physical return", mode: v1alpha1.BlueGreenReturnSwitch},
+		{name: "writer pending", readerConverged: true},
+		{name: "reader pending", writerConverged: true},
+		{name: "both converged", writerConverged: true, readerConverged: true, completed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			build := func(converged bool) observe.Snapshot {
-				return writerSnapshot(func(s *observe.Snapshot) {
-					openWindow(s, "db-1-green.abc.example")
-					s.Resource.Status.BlueGreen.ReturnMode = tc.mode
-					target := reloadWriterTarget(*s, "db-1.abc.example")
-					if tc.mode == v1alpha1.BlueGreenReturnSwitch {
-						target = switchWriterTarget(*s, "db-1.abc.example")
-					}
-					target.Desired.ContractVersion = contract.Version
-					target.Desired.DesiredGeneration = 8
-					s.Published.Writer = observe.RolePublished{Exists: true, Desired: target.Desired}
-					if converged {
-						s.Workloads.Writer = upgradeReadyRole("agent:test", target.Desired)
-					} else {
-						stale := target.Desired
-						stale.DesiredGeneration--
-						s.Workloads.Writer = upgradeReadyRole("agent:test", stale)
-					}
-					s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
-				})
+			s := canonicalReturnSnapshot(t)
+			s.Resource.Status.BlueGreen.ReturnMode = v1alpha1.BlueGreenReturnReload
+			s.Resource.Status.BlueGreen.Source = "db-1.canonical.example"
+			writer := reloadWriterTarget(s, "db-1.canonical.example")
+			writer.Desired.ContractVersion = contract.Version
+			writer.Desired.DesiredGeneration = 8
+			reader := readerTargetFromHosts(s, []string{"db-0.canonical.example"}, writer)
+			reader.Desired.ContractVersion = contract.Version
+			reader.Desired.DesiredGeneration = 9
+			s.Published.Writer = observe.RolePublished{Exists: true, Desired: writer.Desired}
+			s.Published.Reader = observe.RolePublished{Exists: true, Desired: reader.Desired}
+			writerAck := writer.Desired
+			if !tc.writerConverged {
+				writerAck.DesiredGeneration--
 			}
-
-			pending := DecideBlueGreen(build(false), DecideEvidence(build(false)), DecideHealth(build(false)))
-			if pending.Phase != v1alpha1.BlueGreenSettling || pending.ReturnMode != tc.mode || !pending.Target.Publish {
-				t.Fatalf("unacked source return must remain durable: %+v", pending)
+			readerAck := reader.Desired
+			if !tc.readerConverged {
+				readerAck.DesiredGeneration--
 			}
-			done := DecideBlueGreen(build(true), DecideEvidence(build(true)), DecideHealth(build(true)))
-			if done.Phase != v1alpha1.BlueGreenCompleted || done.ReturnMode != "" || done.Source != "" || done.Target.Publish {
-				t.Fatalf("exact source ack must close the durable return: %+v", done)
+			s.Workloads.Writer = upgradeReadyRole("agent:test", writerAck)
+			s.Workloads.Reader = upgradeReadyRole("agent:test", readerAck)
+			verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+			if tc.completed {
+				if verdict.Phase != v1alpha1.BlueGreenCompleted || verdict.ReturnMode != "" || verdict.Source != "" || verdict.Target.Publish || verdict.Reader.Publish {
+					t.Fatalf("both exact role acks must close the durable return: %+v", verdict)
+				}
+				return
+			}
+			if verdict.Phase != v1alpha1.BlueGreenSettling || verdict.ReturnMode != v1alpha1.BlueGreenReturnReload || !verdict.Target.Publish || !verdict.Reader.Publish {
+				t.Fatalf("either unacked role must keep the canonical return durable: %+v", verdict)
 			}
 		})
 	}
@@ -3477,14 +3417,15 @@ func TestBlueGreenInconclusiveViewDoesNotReturn(t *testing.T) {
 // metadataFunc's explicit COMPLETED
 // allows the return on its own, even with the RDS view absent this pass.
 func TestBlueGreenMetadataFuncCompletedAllowsReturnAlone(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
-		openWindow(s, "db-1-green.abc.example")
-		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
-		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_COMPLETED"}
-	})
+	s := canonicalReturnSnapshot(t)
+	completedAt := s.Resource.Status.BlueGreen.MetadataFunc.ObservedAt.Time
+	s.Resource.Status.BlueGreen.MetadataFunc = nil
+	s.Discovery.Source = observe.DiscoverySourceLive
+	s.Discovery.ObservedAt = completedAt
+	s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenCompleted}
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Phase != v1alpha1.BlueGreenSettling || verdict.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
-		t.Fatalf("source 0 COMPLETED alone must allow the return: %+v", verdict)
+	if verdict.Phase != v1alpha1.BlueGreenSettling || verdict.Target.Desired.BackendHosts[0] != "db-1.canonical.example" {
+		t.Fatalf("metadataFunc COMPLETED alone must allow the verified canonical return: %+v", verdict)
 	}
 }
 
@@ -3545,6 +3486,17 @@ func TestBlueGreenJumpsFromDurableGreenOnSkippedPass(t *testing.T) {
 	s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
 	s.Resource.Status.BlueGreen.DeploymentIdentifier = suspected.DeploymentIdentifier
 	s.Resource.Status.BlueGreen.Source = suspected.Source
+	confirmed := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if confirmed.Committed != "" || confirmed.ConfirmedAt.IsZero() {
+		t.Fatalf("source 2 must first checkpoint confirmation: %+v", confirmed)
+	}
+	confirmedAt := metav1.NewTime(confirmed.ConfirmedAt)
+	s.Resource.Status.BlueGreen.ConfirmedAt = &confirmedAt
+	s.Now = s.Now.Add(2 * time.Second)
+	setTargetDiscovery(&s, "bgd-test-1", "db-1-green", nil, map[string]string{
+		"db-1-green": "db-1-green.abc.example",
+	})
+	s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if !verdict.OwnsWriter || verdict.Committed != "db-1-green.abc.example" {
 		t.Fatalf("source 2 must promote the open window from the durable green record: %+v", verdict)
@@ -3813,6 +3765,216 @@ func TestMetadataFuncProjectionUsesLiveDiscoveryOnly(t *testing.T) {
 	if live.MetadataFunc == nil || live.MetadataFunc.State != v1alpha1.BlueGreenMetadataFuncInProgress {
 		t.Fatalf("live metadataFunc must project its typed state: %+v", live.MetadataFunc)
 	}
+}
+
+func TestMetadataFuncLifecycleVocabularyAndCompletedLatch(t *testing.T) {
+	tests := []struct {
+		raw  string
+		want v1alpha1.BlueGreenMetadataFuncState
+	}{
+		{raw: "SWITCHOVER_INITIATED", want: v1alpha1.BlueGreenMetadataFuncInitiated},
+		{raw: "SWITCHOVER_IN_PROGRESS", want: v1alpha1.BlueGreenMetadataFuncInProgress},
+		{raw: "SWITCHOVER_IN_POST_PROCESSING", want: v1alpha1.BlueGreenMetadataFuncPostProcess},
+		{raw: "SWITCHOVER_COMPLETED", want: v1alpha1.BlueGreenMetadataFuncCompleted},
+	}
+	for _, tt := range tests {
+		t.Run(tt.raw, func(t *testing.T) {
+			s := writerSnapshot(func(s *observe.Snapshot) {
+				s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: tt.raw}
+			})
+			got := reportMetadataFunc(s)
+			if got == nil || got.State != tt.want {
+				t.Fatalf("metadataFunc %s = %+v, want %s", tt.raw, got, tt.want)
+			}
+		})
+	}
+
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Resource.Status.BlueGreen.DeploymentIdentifier = "bgd-test-1"
+		s.Resource.Status.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
+			State: v1alpha1.BlueGreenMetadataFuncCompleted, RawStatus: blueGreenCompleted,
+		}
+		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Err: "metadata unavailable after completion"}
+	})
+	got := reportMetadataFunc(s)
+	if got == nil || got.State != v1alpha1.BlueGreenMetadataFuncCompleted {
+		t.Fatalf("a completed deployment must ignore a later metadataFunc error: %+v", got)
+	}
+}
+
+func TestMetadataFuncCompletedLatchIsDeploymentScoped(t *testing.T) {
+	t.Run("same deployment error remains completed", func(t *testing.T) {
+		s := canonicalReturnSnapshot(t)
+		s.Discovery.Source = observe.DiscoverySourceLive
+		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Err: "metadata unavailable after completion"}
+		verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+		if verdict.ReturnMode != v1alpha1.BlueGreenReturnReload || verdict.Observation.TargetDiscoveryNext {
+			t.Fatalf("same-deployment completion must survive a later function error and stop target discovery: %+v", verdict)
+		}
+		if got := reportMetadataFunc(s); got == nil || got.State != v1alpha1.BlueGreenMetadataFuncCompleted {
+			t.Fatalf("same-deployment completion report must remain terminal: %+v", got)
+		}
+	})
+
+	t.Run("new deployment does not inherit completion", func(t *testing.T) {
+		s := writerSnapshot(func(s *observe.Snapshot) {
+			s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
+				DeploymentIdentifier: "bgd-old",
+				MetadataFunc: &v1alpha1.BlueGreenMetadataFuncStatus{
+					State: v1alpha1.BlueGreenMetadataFuncCompleted, RawStatus: blueGreenCompleted,
+				},
+			}
+			view := blueGreenView("AVAILABLE")
+			view.DeploymentIdentifier = "bgd-new"
+			s.RDS.BlueGreen = view
+			s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenInitiated}
+		})
+		verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+		if verdict.Phase != v1alpha1.BlueGreenPrepared || !verdict.Observation.TargetDiscoveryNext {
+			t.Fatalf("a new deployment must start Prepared with target discovery enabled: %+v", verdict)
+		}
+		if got := reportMetadataFunc(s); got == nil || got.State != v1alpha1.BlueGreenMetadataFuncInitiated {
+			t.Fatalf("a new deployment must report its own lifecycle: %+v", got)
+		}
+	})
+}
+
+func TestBlueGreenConfirmedWindowSurvivesMetadataGapAndPostProcessing(t *testing.T) {
+	for _, check := range []observe.MetadataFuncCheck{
+		{Checked: true, Capable: true},
+		{Checked: true, Capable: true, Status: "SWITCHOVER_IN_POST_PROCESSING"},
+	} {
+		s := writerSnapshot(func(s *observe.Snapshot) {
+			confirmedAt := metav1.NewTime(s.Now.Add(-time.Second))
+			s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
+				DeploymentIdentifier: "bgd-test-1",
+				Source:               "db-1.abc.example",
+				ConfirmedAt:          &confirmedAt,
+			}
+			s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
+			s.Discovery.MetadataFunc = check
+		})
+		verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+		if !verdict.OwnsWriter || !verdict.OwnsReader || verdict.Phase == v1alpha1.BlueGreenPrepared {
+			t.Fatalf("a confirmed window must retain ownership through metadata gaps: check=%+v verdict=%+v", check, verdict)
+		}
+	}
+}
+
+func TestMetadataFuncLifecyclePriority(t *testing.T) {
+	initiated := writerSnapshot(func(s *observe.Snapshot) {
+		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
+		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenInitiated}
+	})
+	verdict := DecideBlueGreen(initiated, DecideEvidence(initiated), DecideHealth(initiated))
+	if verdict.OwnsWriter || verdict.OwnsReader || verdict.Phase != v1alpha1.BlueGreenPrepared {
+		t.Fatalf("INITIATED must prepare observation without owning traffic: %+v", verdict)
+	}
+
+	post := canonicalReturnSnapshot(t)
+	post.Resource.Status.BlueGreen.MetadataFunc = nil
+	post.Discovery = observe.DiscoveryObservation{
+		Ran: true, Source: observe.DiscoverySourceLive, ObservedAt: post.Now,
+		Writer: "db-1", Readers: []string{"db-0"},
+		Endpoints: map[string]string{"db-1": "db-1.canonical.example", "db-0": "db-0.canonical.example"}, Port: 5432,
+		MetadataFunc: observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenPostProcessing},
+	}
+	post.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSuccess, Immediate: true, BlueGreen: blueGreenView(blueGreenCompleted)}
+	verdict = DecideBlueGreen(post, DecideEvidence(post), DecideHealth(post))
+	if verdict.ReturnMode != "" || verdict.Target.Desired.BackendHosts[0] != "192.0.2.10" {
+		t.Fatalf("POST_PROCESSING must override RDS COMPLETED and keep the committed wire: %+v", verdict)
+	}
+}
+
+func canonicalReturnSnapshot(t *testing.T) observe.Snapshot {
+	t.Helper()
+	s := writerSnapshot(nil)
+	completedAt := metav1.NewTime(s.Now.Add(-2 * time.Second))
+	confirmedAt := metav1.NewTime(s.Now.Add(-20 * time.Second))
+	switchedAt := metav1.NewTime(s.Now.Add(-15 * time.Second))
+	discoveredAt := metav1.NewTime(s.Now.Add(-time.Second))
+	s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
+		Phase:                v1alpha1.BlueGreenSettling,
+		DeploymentIdentifier: "bgd-test-1",
+		Source:               "db-1.abc.example",
+		ConfirmedAt:          &confirmedAt,
+		CommittedCoordinate:  "192.0.2.10",
+		SwitchedAt:           &switchedAt,
+		MetadataFunc: &v1alpha1.BlueGreenMetadataFuncStatus{
+			State: v1alpha1.BlueGreenMetadataFuncCompleted, RawStatus: blueGreenCompleted, ObservedAt: &completedAt,
+		},
+		TargetCoordinates: []v1alpha1.BlueGreenTargetCoordinateStatus{{
+			Name: "db-1-green", Endpoint: "db-1-green.example", Address: "192.0.2.10", Port: 5432,
+			ActiveCoordinate: "192.0.2.10", CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
+		}},
+		TargetDiscovery: &v1alpha1.BlueGreenTargetDiscoveryStatus{
+			DeploymentIdentifier: "bgd-test-1", Writer: "db-1-green",
+			Endpoints: map[string]string{"db-1-green": "db-1-green.example"}, Port: 5432, ObservedAt: &switchedAt,
+		},
+	}
+	s.Resource.Status.Topology.LastDiscovery = v1alpha1.DiscoveryStatus{
+		Writer: "db-1", Readers: []string{"db-0"},
+		Endpoints: map[string]string{"db-1": "db-1.canonical.example", "db-0": "db-0.canonical.example"},
+		Port:      5432, ObservedAt: &discoveredAt,
+	}
+	s.Discovery = observe.DiscoveryObservation{
+		Ran: true, Source: observe.DiscoverySourceCached, ObservedAt: discoveredAt.Time,
+		Writer: "db-1", Readers: []string{"db-0"},
+		Endpoints: map[string]string{"db-1": "db-1.canonical.example", "db-0": "db-0.canonical.example"}, Port: 5432,
+	}
+	s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
+	s.Published.Writer.Desired.BackendHosts = []string{"192.0.2.10"}
+	s.Published.Reader.Desired.BackendHosts = []string{"192.0.2.20"}
+	s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
+		"db-1": {Reachable: true, Address: "192.0.2.10", Port: 5432},
+		"db-0": {Reachable: true, ReadOnly: true, InRecovery: true, Address: "192.0.2.20", Port: 5432},
+	}}
+	seedEstablishedHealth(&s)
+	return s
+}
+
+func TestBlueGreenCanonicalReturnRequiresPostCompletionSQLAndMatchingIPPort(t *testing.T) {
+	t.Run("checkpoint before completion holds", func(t *testing.T) {
+		s := canonicalReturnSnapshot(t)
+		before := metav1.NewTime(s.Now.Add(-3 * time.Second))
+		s.Resource.Status.Topology.LastDiscovery.ObservedAt = &before
+		verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+		if verdict.ReturnMode != "" || verdict.Target.Desired.BackendHosts[0] != "192.0.2.10" {
+			t.Fatalf("pre-completion SQL must hold the committed Green wire: %+v", verdict)
+		}
+	})
+
+	for _, tc := range []struct {
+		name    string
+		address string
+		port    int32
+	}{
+		{name: "different IP", address: "192.0.2.99", port: 5432},
+		{name: "different port", address: "192.0.2.10", port: 6432},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := canonicalReturnSnapshot(t)
+			check := s.Monitor.Hosts["db-1"]
+			check.Address, check.Port = tc.address, tc.port
+			s.Monitor.Hosts["db-1"] = check
+			verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+			if verdict.ReturnMode != "" || verdict.Target.Desired.BackendHosts[0] != "192.0.2.10" {
+				t.Fatalf("physical mismatch must hold the committed Green wire: %+v", verdict)
+			}
+		})
+	}
+
+	t.Run("post-completion match returns both roles with reload", func(t *testing.T) {
+		s := canonicalReturnSnapshot(t)
+		verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+		if verdict.ReturnMode != v1alpha1.BlueGreenReturnReload ||
+			!reflect.DeepEqual(verdict.Target.Desired.BackendHosts, []string{"db-1.canonical.example"}) ||
+			!reflect.DeepEqual(verdict.Reader.Desired.BackendHosts, []string{"db-0.canonical.example"}) ||
+			verdict.Target.Desired.ApplyMode != contract.ApplyModeReload ||
+			verdict.Reader.Desired.ApplyMode != contract.ApplyModeReload {
+			t.Fatalf("matching canonical SQL and monitor facts must publish reload-only targets: %+v", verdict)
+		}
+	})
 }
 
 func TestMetadataFuncEventsAreChangeOnly(t *testing.T) {

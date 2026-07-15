@@ -269,6 +269,10 @@ func (h *harness) status() v1alpha1.PgBouncerAuroraStatus {
 }
 
 func (h *harness) setTargetDiscoveryCheckpoint(deploymentIdentifier, writer string, readers []string, endpoints map[string]string) {
+	h.setTargetDiscoveryCheckpointAt(deploymentIdentifier, writer, readers, endpoints, time.Unix(1752300000, 0))
+}
+
+func (h *harness) setTargetDiscoveryCheckpointAt(deploymentIdentifier, writer string, readers []string, endpoints map[string]string, observed time.Time) {
 	h.t.Helper()
 	cr := &v1alpha1.PgBouncerAurora{}
 	if err := h.reconciler.Get(context.Background(), h.request.NamespacedName, cr); err != nil {
@@ -278,7 +282,7 @@ func (h *harness) setTargetDiscoveryCheckpoint(deploymentIdentifier, writer stri
 	for name, endpoint := range endpoints {
 		checkpointEndpoints[name] = endpoint
 	}
-	observedAt := metav1.NewTime(time.Unix(1752300000, 0))
+	observedAt := metav1.NewTime(observed)
 	cr.Status.BlueGreen.DeploymentIdentifier = deploymentIdentifier
 	cr.Status.BlueGreen.TargetDiscovery = &v1alpha1.BlueGreenTargetDiscoveryStatus{
 		DeploymentIdentifier: deploymentIdentifier,
@@ -291,6 +295,11 @@ func (h *harness) setTargetDiscoveryCheckpoint(deploymentIdentifier, writer stri
 	if err := h.reconciler.Status().Update(context.Background(), cr); err != nil {
 		h.t.Fatalf("write target discovery checkpoint: %v", err)
 	}
+}
+
+func (h *harness) setNow(now time.Time) {
+	h.t.Helper()
+	h.reconciler.Observer.Now = func() time.Time { return now }
 }
 
 func acceptanceCondition(t *testing.T, status v1alpha1.PgBouncerAuroraStatus, conditionType v1alpha1.StatusConditionType) metav1.Condition {
@@ -955,6 +964,11 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	h.refreshPeriodicRDS("prepared-rds")
 	h.reconcile("open-window")
+	h.setNow(time.Unix(1752300002, 0))
+	h.setTargetDiscoveryCheckpointAt("bgd-test-1", "db-1-green", nil, map[string]string{
+		"db-1-green": "db-1-green.example",
+	}, time.Unix(1752300001, 0))
+	world.monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 	h.reconcile("confirm-and-hold")
 	writer, _ := h.publishedDesired("writer")
 	if writer.DesiredGeneration != 2 || writer.BackendHosts[0] != "db-1-green.example" {
@@ -965,7 +979,6 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 	}
 	status := h.status()
 	if status.BlueGreen.CommittedCoordinate != "db-1-green.example" ||
-		status.BlueGreen.PhysicalTarget != "db-GRN" ||
 		status.BlueGreen.Source != "db-1.example" || status.BlueGreen.SwitchedAt == nil {
 		t.Fatalf("window record = %+v", status.BlueGreen)
 	}
@@ -999,7 +1012,9 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 	// The green writer opens for writes (source 2): the hold releases with
 	// a resume generation, then the next pass normalizes the wire.
 	world.rds = observe.RDSObservation{Outcome: observe.RDSOutcomeSuccess, Writer: "db-1", BlueGreen: greenView()}
-	world.monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
+	world.monitor.Hosts["db-1-green"] = observe.HostCheck{
+		Reachable: true, Address: "192.0.2.10", Port: 5432, AddressVerified: true,
+	}
 	h.reconcile("release")
 	writer, _ = h.publishedDesired("writer")
 	if writer.DesiredGeneration != 3 || writer.ApplyMode != contract.ApplyModeResume {
@@ -1017,6 +1032,14 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_COMPLETED"}
 	world.rds = observe.RDSObservation{Outcome: observe.RDSOutcomeSuccess, Writer: "db-1",
 		BlueGreen: observe.BlueGreenObservation{Checked: true, DeploymentIdentifier: "bgd-test-1", Exists: true, Status: "SWITCHOVER_COMPLETED"}}
+	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, Address: "192.0.2.10", Port: 5432}
+	world.monitor.Hosts["db-0"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
+	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
+	h.setNow(time.Unix(1752300010, 0))
+	h.reconcile("completion-observed")
+	h.setNow(time.Unix(1752300011, 0))
+	h.reconcile("canonical-discovery-checkpoint")
+	h.setNow(time.Unix(1752300012, 0))
 	h.reconcile("complete-and-return")
 	writer, _ = h.publishedDesired("writer")
 	if writer.DesiredGeneration != 5 || writer.BackendHosts[0] != "db-1.example" || writer.ApplyMode != contract.ApplyModeReload {
@@ -1027,6 +1050,8 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 		t.Fatalf("the return command must remain durable until writer ack: %+v", status.BlueGreen)
 	}
 	h.setWriterPodAck(writer.DesiredGeneration)
+	reader, _ := h.publishedDesired("reader")
+	h.setReaderPodAck(reader.DesiredGeneration)
 	h.reconcile("return-acked")
 	status = h.status()
 	if status.BlueGreen.Source != "" || status.BlueGreen.CommittedCoordinate != "" || status.BlueGreen.ReturnMode != "" {
@@ -1268,11 +1293,12 @@ func greenSwitchingWorld() *fakeWorld {
 func TestAcceptanceBlueGreenWindowBeatsConcurrentFailover(t *testing.T) {
 	world := greenSwitchingWorld()
 	h := newHarness(t, world)
-	h.setTargetDiscoveryCheckpoint("bgd-test-1", "db-1-green", nil, map[string]string{
-		"db-1-green": "db-1-green.example",
-	})
 	h.reconcile("bootstrap")
 	h.reconcile("open-window")
+	h.setNow(time.Unix(1752300002, 0))
+	h.setTargetDiscoveryCheckpointAt("bgd-test-1", "db-1-green", nil, map[string]string{
+		"db-1-green": "db-1-green.example",
+	}, time.Unix(1752300001, 0))
 	h.reconcile("jump") // source 2 open -> switch to green, committed
 	jumped, _ := h.publishedDesired("writer")
 	h.setWriterPodAck(jumped.DesiredGeneration)
@@ -1305,15 +1331,20 @@ func TestAcceptanceBlueGreenWindowBeatsConcurrentFailover(t *testing.T) {
 func TestAcceptanceSourceReturnRequiresBothSourcesComplete(t *testing.T) {
 	world := greenSwitchingWorld()
 	h := newHarness(t, world)
-	h.setTargetDiscoveryCheckpoint("bgd-test-1", "db-1-green", nil, map[string]string{
-		"db-1-green": "db-1-green.example",
-	})
 	h.reconcile("bootstrap")
 	h.reconcile("open-window")
+	h.setNow(time.Unix(1752300002, 0))
+	h.setTargetDiscoveryCheckpointAt("bgd-test-1", "db-1-green", nil, map[string]string{
+		"db-1-green": "db-1-green.example",
+	}, time.Unix(1752300001, 0))
 	h.reconcile("jump")
 	jumped, _ := h.publishedDesired("writer")
 	h.setWriterPodAck(jumped.DesiredGeneration)
 	h.reconcile("normalize")
+	world.monitor.Hosts["db-1-green"] = observe.HostCheck{
+		Reachable: true, Address: "192.0.2.10", Port: 5432, AddressVerified: true,
+	}
+	h.reconcile("record-green-coordinate")
 	committedGen := func() int64 {
 		w, _ := h.publishedDesired("writer")
 		return w.DesiredGeneration
@@ -1336,6 +1367,14 @@ func TestAcceptanceSourceReturnRequiresBothSourcesComplete(t *testing.T) {
 	// the return runs as a plain reload to the original name.
 	world.discovery.MetadataFunc.Status = "SWITCHOVER_COMPLETED"
 	world.discovery.Writer = "db-1"
+	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, Address: "192.0.2.10", Port: 5432}
+	world.monitor.Hosts["db-0"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
+	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
+	h.setNow(time.Unix(1752300010, 0))
+	h.reconcile("completion-observed")
+	h.setNow(time.Unix(1752300011, 0))
+	h.reconcile("canonical-discovery-checkpoint")
+	h.setNow(time.Unix(1752300012, 0))
 	h.reconcile("return-allowed")
 	writer, _ = h.publishedDesired("writer")
 	if writer.BackendHosts[0] != "db-1.example" || writer.ApplyMode != contract.ApplyModeReload {
@@ -1348,6 +1387,8 @@ func TestAcceptanceSourceReturnRequiresBothSourcesComplete(t *testing.T) {
 		t.Fatalf("the return command must remain durable until writer ack: %+v", h.status().BlueGreen)
 	}
 	h.setWriterPodAck(writer.DesiredGeneration)
+	reader, _ := h.publishedDesired("reader")
+	h.setReaderPodAck(reader.DesiredGeneration)
 	h.reconcile("return-acked")
 	if h.status().BlueGreen.Source != "" || h.status().BlueGreen.ReturnMode != "" {
 		t.Fatalf("the acked return closes the window: %+v", h.status().BlueGreen)
@@ -1402,6 +1443,11 @@ func TestAcceptanceCheckpointBeforePublishReissuesHold(t *testing.T) {
 		"db-1-green": "db-1-green.example",
 	})
 	h.reconcile("open-window")
+	h.setNow(time.Unix(1752300002, 0))
+	h.setTargetDiscoveryCheckpointAt("bgd-test-1", "db-1-green", nil, map[string]string{
+		"db-1-green": "db-1-green.example",
+	}, time.Unix(1752300001, 0))
+	world.monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 	h.reconcile("jump-and-checkpoint")
 	if h.status().BlueGreen.CommittedCoordinate != "db-1-green.example" {
 		t.Fatalf("the window must be checkpointed: %+v", h.status().BlueGreen)
@@ -1445,6 +1491,11 @@ func TestAcceptanceCheckpointAfterPublishKeepsHolding(t *testing.T) {
 		"db-1-green": "db-1-green.example",
 	})
 	h.reconcile("open-window")
+	h.setNow(time.Unix(1752300002, 0))
+	h.setTargetDiscoveryCheckpointAt("bgd-test-1", "db-1-green", nil, map[string]string{
+		"db-1-green": "db-1-green.example",
+	}, time.Unix(1752300001, 0))
+	world.monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 	h.reconcile("jump")
 	gen := func() int64 { w, _ := h.publishedDesired("writer"); return w.DesiredGeneration }
 	held := gen()
@@ -1462,10 +1513,18 @@ func TestAcceptanceCheckpointAfterPublishKeepsHolding(t *testing.T) {
 // reports the given applied generation — used to drive the one-shot
 // ack-gating.
 func (h *harness) setWriterPodAck(appliedGen int64) {
+	h.setRolePodAck(contract.RoleWriter, appliedGen)
+}
+
+func (h *harness) setReaderPodAck(appliedGen int64) {
+	h.setRolePodAck(contract.RoleReader, appliedGen)
+}
+
+func (h *harness) setRolePodAck(role string, appliedGen int64) {
 	h.t.Helper()
-	desired, exists := h.publishedDesired(contract.RoleWriter)
+	desired, exists := h.publishedDesired(role)
 	if !exists {
-		h.t.Fatal("writer desired ConfigMap does not exist")
+		h.t.Fatalf("%s desired ConfigMap does not exist", role)
 	}
 	ack := contract.NewAck()
 	ack.AppliedContractVersion = desired.ContractVersion
@@ -1480,16 +1539,16 @@ func (h *harness) setWriterPodAck(appliedGen int64) {
 		h.t.Fatalf("encode ack: %v", err)
 	}
 	pod := &corev1.Pod{}
-	key := types.NamespacedName{Namespace: "default", Name: "sample-writer-0"}
+	key := types.NamespacedName{Namespace: "default", Name: "sample-" + role + "-0"}
 	err = h.reconciler.Get(context.Background(), key, pod)
 	create := err != nil
 	if create {
 		pod = &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
-				Namespace: "default", Name: "sample-writer-0",
+				Namespace: "default", Name: "sample-" + role + "-0",
 				Labels: map[string]string{
 					"pgbouncer-aurora.io/cluster": "sample",
-					"pgbouncer-aurora.io/role":    contract.RoleWriter,
+					"pgbouncer-aurora.io/role":    role,
 				},
 			},
 		}
@@ -1503,16 +1562,16 @@ func (h *harness) setWriterPodAck(appliedGen int64) {
 	}}
 	if create {
 		if err := h.reconciler.Create(context.Background(), pod); err != nil {
-			h.t.Fatalf("create writer pod: %v", err)
+			h.t.Fatalf("create %s pod: %v", role, err)
 		}
 	} else if err := h.reconciler.Update(context.Background(), pod); err != nil {
-		h.t.Fatalf("update writer pod: %v", err)
+		h.t.Fatalf("update %s pod: %v", role, err)
 	}
 
 	deployment := &appsv1.Deployment{}
-	deploymentKey := types.NamespacedName{Namespace: "default", Name: "sample-writer"}
+	deploymentKey := types.NamespacedName{Namespace: "default", Name: "sample-" + role}
 	if err := h.reconciler.Get(context.Background(), deploymentKey, deployment); err != nil {
-		h.t.Fatalf("get writer deployment: %v", err)
+		h.t.Fatalf("get %s deployment: %v", role, err)
 	}
 	replicas := int32(1)
 	if deployment.Spec.Replicas != nil {
@@ -1523,7 +1582,7 @@ func (h *harness) setWriterPodAck(appliedGen int64) {
 	deployment.Status.ReadyReplicas = replicas
 	deployment.Status.AvailableReplicas = replicas
 	if err := h.reconciler.Status().Update(context.Background(), deployment); err != nil {
-		h.t.Fatalf("update writer deployment status: %v", err)
+		h.t.Fatalf("update %s deployment status: %v", role, err)
 	}
 }
 
@@ -1634,6 +1693,11 @@ func TestAcceptanceReaderPartialPublishReissued(t *testing.T) {
 	h.reconciler.Observer.Now = func() time.Time { return time.Unix(1752300006, 0) }
 	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	h.reconcile("open-window")
+	h.setNow(time.Unix(1752300008, 0))
+	h.setTargetDiscoveryCheckpointAt("bgd-test-1", "db-1-green", []string{"db-0-green"}, map[string]string{
+		"db-0-green": "db-0-green.example",
+		"db-1-green": "db-1-green.example",
+	}, time.Unix(1752300007, 0))
 	h.reconcile("jump")
 	reader, _ := h.publishedDesired("reader")
 	if reader.BackendHosts[0] != "db-0-green.example" {
