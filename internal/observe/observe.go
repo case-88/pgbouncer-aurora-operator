@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -25,6 +26,63 @@ import (
 // implementations live in sql.go, monitor.go, and rds.go.
 type SQLDiscoverer interface {
 	Discover(ctx context.Context, cr *v1alpha1.PgBouncerAurora) DiscoveryObservation
+}
+
+// TargetSQLDiscoverer is the independent target-cluster SQL lane. It reuses
+// the SQL implementation but deliberately excludes metadataFunc, which belongs
+// only to the canonical source connection.
+type TargetSQLDiscoverer interface {
+	DiscoverTarget(ctx context.Context, cr *v1alpha1.PgBouncerAurora, target TargetDiscoveryTarget) DiscoveryObservation
+}
+
+// TargetDiscoveryTarget is the slow RDS inventory needed to bootstrap fast
+// target SQL discovery. SQL remains the role and membership authority.
+type TargetDiscoveryTarget struct {
+	DeploymentIdentifier string
+	ClusterIdentifier    string
+	WriterEndpoint       string
+	ReaderEndpoint       string
+	Port                 int32
+}
+
+// TargetDiscoveryGate coalesces repeated 100ms/1s permissions while one query
+// for the same CR is already in flight.
+type TargetDiscoveryGate struct {
+	mu       sync.Mutex
+	inFlight map[types.NamespacedName]bool
+}
+
+// NewTargetDiscoveryGate returns a process-scoped target SQL concurrency gate.
+func NewTargetDiscoveryGate() *TargetDiscoveryGate {
+	return &TargetDiscoveryGate{inFlight: map[types.NamespacedName]bool{}}
+}
+
+// start consumes one execution slot for a CR; false means another query owns
+// the slot and this permission is coalesced rather than queued.
+func (g *TargetDiscoveryGate) start(key types.NamespacedName) bool {
+	if g == nil {
+		return true
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.inFlight == nil {
+		g.inFlight = map[types.NamespacedName]bool{}
+	}
+	if g.inFlight[key] {
+		return false
+	}
+	g.inFlight[key] = true
+	return true
+}
+
+// done releases the CR slot after the target query returns or fails.
+func (g *TargetDiscoveryGate) done(key types.NamespacedName) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	delete(g.inFlight, key)
+	g.mu.Unlock()
 }
 
 // HostMonitor checks the given instance endpoints directly.
@@ -124,11 +182,12 @@ const (
 // coordinates forwarded by a pure control request for corroboration; no
 // topology phase or scenario name crosses the runtime/observe boundary.
 type ObservationTrigger struct {
-	DiscoveryDue    bool
-	MonitorDue      bool
-	RDSImmediateDue bool
-	MonitorScope    MonitorScope
-	MonitorTargets  map[string]string
+	DiscoveryDue       bool
+	TargetDiscoveryDue bool
+	MonitorDue         bool
+	RDSImmediateDue    bool
+	MonitorScope       MonitorScope
+	MonitorTargets     map[string]string
 }
 
 // DiscoverySource identifies how the SQL topology facts in a Snapshot were
@@ -165,6 +224,9 @@ type Observer struct {
 	Hosts  HostMonitor
 	RDS    BlueGreenRDSObserver
 	Now    func() time.Time
+	// TargetDiscoveryGate is shared by every reconcile handled by this manager
+	// and prevents overlapping target SQL queries for one CR.
+	TargetDiscoveryGate *TargetDiscoveryGate
 	// UpgradeTriggers supplies startup checks and startup/cron campaign
 	// authorizations. It is absent in unit tests and ordinary reconciles,
 	// which then carry no trigger.
@@ -223,6 +285,28 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	if o.SQL != nil && trigger.DiscoveryDue {
 		go func() { discoveryDone <- o.SQL.Discover(ctx, cr) }()
 	}
+	targetDiscoveryDone := make(chan DiscoveryObservation, 1)
+	targetDiscoveryStarted := false
+	target, targetAvailable := o.targetDiscoveryTarget(cr, s.RDS)
+	if o.SQL != nil && trigger.TargetDiscoveryDue && targetAvailable {
+		key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
+		if o.TargetDiscoveryGate.start(key) {
+			targetDiscoveryStarted = true
+			go func() {
+				defer o.TargetDiscoveryGate.done(key)
+				discoverer, ok := o.SQL.(TargetSQLDiscoverer)
+				if !ok {
+					targetDiscoveryDone <- DiscoveryObservation{
+						Ran:                  true,
+						DeploymentIdentifier: target.DeploymentIdentifier,
+						Err:                  "target SQL discovery is not supported",
+					}
+					return
+				}
+				targetDiscoveryDone <- discoverer.DiscoverTarget(ctx, cr, target)
+			}()
+		}
+	}
 	monitorDone := make(chan MonitorObservation, 1)
 	if o.Hosts != nil && trigger.MonitorDue {
 		go func() { monitorDone <- o.monitor(ctx, cr, trigger.MonitorScope, trigger.MonitorTargets) }()
@@ -245,6 +329,22 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	}
 	if o.SQL == nil || !trigger.DiscoveryDue {
 		s.Discovery = o.mergeDiscoveryCache(cr, s.Discovery, s.Now)
+	}
+	if targetDiscoveryStarted {
+		s.BlueGreenTargetDiscovery = <-targetDiscoveryDone
+		s.BlueGreenTargetDiscovery.Source = DiscoverySourceLive
+		if s.BlueGreenTargetDiscovery.DeploymentIdentifier == "" {
+			s.BlueGreenTargetDiscovery.DeploymentIdentifier = target.DeploymentIdentifier
+		}
+		if s.BlueGreenTargetDiscovery.Err == "" {
+			s.BlueGreenTargetDiscovery.ObservedAt = s.Now
+		}
+	} else {
+		s.BlueGreenTargetDiscovery = o.mergeTargetDiscoveryCache(
+			cr,
+			s.BlueGreenTargetDiscovery,
+			targetDiscoveryIdentifier(cr, s.RDS),
+		)
 	}
 	// The synchronous Blue/Green RDS lane runs only from control's durable,
 	// one-shot request. Merely having an open window never spends AWS calls.
@@ -334,6 +434,83 @@ func copyStringMap(in map[string]string) map[string]string {
 		out[key] = value
 	}
 	return out
+}
+
+// targetDiscoveryTarget selects only connection bootstrap facts from RDS.
+// A Fresh cache may start Prepared discovery; once a durable window exists,
+// the same deployment's stored endpoints keep discovery alive across restart
+// even when the periodic RDS cache has aged out.
+func (o Observer) targetDiscoveryTarget(cr *v1alpha1.PgBouncerAurora, rds RDSObservation) (TargetDiscoveryTarget, bool) {
+	if target, ok := targetDiscoveryTargetFromRDS(rds.BlueGreen); ok {
+		return target, true
+	}
+	if cr == nil || !hasDurableBlueGreenWindow(cr.Status.BlueGreen) {
+		return TargetDiscoveryTarget{}, false
+	}
+	cache := cr.Status.RDS.BlueGreen
+	if cache.DeploymentIdentifier == "" || cache.DeploymentIdentifier != cr.Status.BlueGreen.DeploymentIdentifier {
+		return TargetDiscoveryTarget{}, false
+	}
+	return targetDiscoveryTargetFromCache(cache)
+}
+
+func targetDiscoveryTargetFromRDS(view BlueGreenObservation) (TargetDiscoveryTarget, bool) {
+	target := TargetDiscoveryTarget{
+		DeploymentIdentifier: view.DeploymentIdentifier,
+		ClusterIdentifier:    view.TargetClusterIdentifier,
+		WriterEndpoint:       view.TargetWriterEndpoint,
+		ReaderEndpoint:       view.TargetReaderEndpoint,
+		Port:                 view.TargetPort,
+	}
+	return target, target.DeploymentIdentifier != "" && (target.WriterEndpoint != "" || target.ReaderEndpoint != "")
+}
+
+func targetDiscoveryTargetFromCache(cache v1alpha1.RDSCacheBlueGreenStatus) (TargetDiscoveryTarget, bool) {
+	target := TargetDiscoveryTarget{
+		DeploymentIdentifier: cache.DeploymentIdentifier,
+		ClusterIdentifier:    cache.TargetClusterIdentifier,
+		WriterEndpoint:       cache.TargetWriterEndpoint,
+		ReaderEndpoint:       cache.TargetReaderEndpoint,
+		Port:                 cache.TargetPort,
+	}
+	return target, target.DeploymentIdentifier != "" && (target.WriterEndpoint != "" || target.ReaderEndpoint != "")
+}
+
+func hasDurableBlueGreenWindow(status v1alpha1.BlueGreenStatus) bool {
+	return status.Source != "" || status.PhysicalTarget != "" || status.CommittedCoordinate != "" ||
+		status.SwitchedAt != nil || status.ImmediateAttempt != nil
+}
+
+func targetDiscoveryIdentifier(cr *v1alpha1.PgBouncerAurora, rds RDSObservation) string {
+	if rds.BlueGreen.DeploymentIdentifier != "" {
+		return rds.BlueGreen.DeploymentIdentifier
+	}
+	if cr != nil {
+		return cr.Status.BlueGreen.DeploymentIdentifier
+	}
+	return ""
+}
+
+// mergeTargetDiscoveryCache provides continuity only for the same deployment.
+// A live failure remains visible and is never replaced by the checkpoint.
+func (o Observer) mergeTargetDiscoveryCache(cr *v1alpha1.PgBouncerAurora, live DiscoveryObservation, deploymentIdentifier string) DiscoveryObservation {
+	if live.Source == DiscoverySourceLive || live.Ran || cr == nil || deploymentIdentifier == "" {
+		return live
+	}
+	checkpoint := cr.Status.BlueGreen.TargetDiscovery
+	if checkpoint == nil || checkpoint.DeploymentIdentifier != deploymentIdentifier || checkpoint.ObservedAt == nil {
+		return live
+	}
+	return DiscoveryObservation{
+		Ran:                  true,
+		Source:               DiscoverySourceCached,
+		ObservedAt:           checkpoint.ObservedAt.Time,
+		DeploymentIdentifier: checkpoint.DeploymentIdentifier,
+		Writer:               checkpoint.Writer,
+		Readers:              append([]string(nil), checkpoint.Readers...),
+		Endpoints:            copyStringMap(checkpoint.Endpoints),
+		Port:                 checkpoint.Port,
+	}
 }
 
 // observeReaderAdmissionRDS asks for one immediate control-plane view only after
@@ -492,14 +669,18 @@ func (o Observer) cachedBlueGreen(cr *v1alpha1.PgBouncerAurora, now time.Time) (
 		return BlueGreenObservation{}, false
 	}
 	view := BlueGreenObservation{
-		Checked:              true,
-		DeploymentIdentifier: cache.BlueGreen.DeploymentIdentifier,
-		FromCache:            true,
-		FromImmediateCache:   cache.BlueGreen.Immediate,
-		Exists:               cache.BlueGreen.Exists,
-		Status:               cache.BlueGreen.Status,
-		Partial:              cache.BlueGreen.Partial,
-		TargetWriter:         cache.BlueGreen.TargetWriter,
+		Checked:                 true,
+		DeploymentIdentifier:    cache.BlueGreen.DeploymentIdentifier,
+		TargetClusterIdentifier: cache.BlueGreen.TargetClusterIdentifier,
+		TargetWriterEndpoint:    cache.BlueGreen.TargetWriterEndpoint,
+		TargetReaderEndpoint:    cache.BlueGreen.TargetReaderEndpoint,
+		TargetPort:              cache.BlueGreen.TargetPort,
+		FromCache:               true,
+		FromImmediateCache:      cache.BlueGreen.Immediate,
+		Exists:                  cache.BlueGreen.Exists,
+		Status:                  cache.BlueGreen.Status,
+		Partial:                 cache.BlueGreen.Partial,
+		TargetWriter:            cache.BlueGreen.TargetWriter,
 	}
 	for _, relation := range cache.BlueGreen.Relations {
 		view.Relations = append(view.Relations, BlueGreenRelation{
@@ -549,14 +730,18 @@ func CacheFromObservation(prior v1alpha1.RDSCacheStatus, obs RDSObservation, now
 	if obs.BlueGreen.Checked && !obs.BlueGreen.FromCache {
 		blueGreen := canonicalBlueGreenObservation(obs.BlueGreen)
 		next.BlueGreen = v1alpha1.RDSCacheBlueGreenStatus{
-			DeploymentIdentifier: blueGreen.DeploymentIdentifier,
-			Immediate:            obs.Immediate,
-			Exists:               blueGreen.Exists,
-			Status:               blueGreen.Status,
-			Partial:              blueGreen.Partial,
-			Relations:            cacheBlueGreenRelations(blueGreen.Relations),
-			TargetMembers:        cacheBlueGreenTargetMembers(blueGreen),
-			TargetWriter:         blueGreen.TargetWriter,
+			DeploymentIdentifier:    blueGreen.DeploymentIdentifier,
+			TargetClusterIdentifier: blueGreen.TargetClusterIdentifier,
+			TargetWriterEndpoint:    blueGreen.TargetWriterEndpoint,
+			TargetReaderEndpoint:    blueGreen.TargetReaderEndpoint,
+			TargetPort:              blueGreen.TargetPort,
+			Immediate:               obs.Immediate,
+			Exists:                  blueGreen.Exists,
+			Status:                  blueGreen.Status,
+			Partial:                 blueGreen.Partial,
+			Relations:               cacheBlueGreenRelations(blueGreen.Relations),
+			TargetMembers:           cacheBlueGreenTargetMembers(blueGreen),
+			TargetWriter:            blueGreen.TargetWriter,
 		}
 		next.BluegreenRefreshedAt = &metav1.Time{Time: observedAt}
 	}
@@ -1142,10 +1327,13 @@ type Snapshot struct {
 	Manager ManagerSelfObservation
 
 	Discovery DiscoveryObservation
-	Monitor   MonitorObservation
-	RDS       RDSObservation
-	Workloads WorkloadObservation
-	Published PublishedObservation
+	// BlueGreenTargetDiscovery is independent of canonical Discovery. Its
+	// metadataFunc is always empty and its deployment identity is mandatory.
+	BlueGreenTargetDiscovery DiscoveryObservation
+	Monitor                  MonitorObservation
+	RDS                      RDSObservation
+	Workloads                WorkloadObservation
+	Published                PublishedObservation
 }
 
 // ManagerSelfObservation describes the leader manager Pod that currently owns
@@ -1174,6 +1362,9 @@ type DiscoveryObservation struct {
 	Err        string
 	Source     DiscoverySource
 	ObservedAt time.Time
+	// DeploymentIdentifier is set only for target-cluster discovery and fences
+	// its durable checkpoint to one Blue/Green deployment.
+	DeploymentIdentifier string
 	// Endpoint is the address discovery connected to; ServerIdentity is
 	// the answering server's self-reported identity.
 	Endpoint       string
@@ -1304,6 +1495,12 @@ type RDSInstance struct {
 type BlueGreenObservation struct {
 	Checked              bool
 	DeploymentIdentifier string
+	// Target cluster endpoints are RDS bootstrap coordinates for the separate
+	// SQL discovery lane. They never determine target roles or membership.
+	TargetClusterIdentifier string
+	TargetWriterEndpoint    string
+	TargetReaderEndpoint    string
+	TargetPort              int32
 	// FromCache marks a view answered by the durable status.rds cache
 	// rather than a live describe — consumers treat it like any Checked
 	// view, but buildReport must not re-stamp bluegreenRefreshedAt from

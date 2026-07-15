@@ -95,6 +95,46 @@ func WriteDiscoveryCache(ctx context.Context, c client.Client, cr *v1alpha1.PgBo
 	return true, nil
 }
 
+// WriteBlueGreenTargetDiscoveryCache persists only a successful live target
+// SQL topology for the currently active Blue/Green deployment. It never lets
+// cached, failed, or another deployment's observation create a new truth.
+func WriteBlueGreenTargetDiscoveryCache(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, observation observe.DiscoveryObservation) (bool, error) {
+	if observation.Source != observe.DiscoverySourceLive || observation.Err != "" || observation.Writer == "" || observation.DeploymentIdentifier == "" {
+		return false, nil
+	}
+	if observation.ObservedAt.IsZero() {
+		return false, fmt.Errorf("live target discovery has no observation timestamp")
+	}
+	fresh := &v1alpha1.PgBouncerAurora{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}, fresh); err != nil {
+		return false, fmt.Errorf("read cr for target discovery cache: %w", err)
+	}
+	if err := ensureSameResource(cr, fresh); err != nil {
+		return false, err
+	}
+	if fresh.Status.BlueGreen.DeploymentIdentifier == "" || fresh.Status.BlueGreen.DeploymentIdentifier != observation.DeploymentIdentifier {
+		return false, nil
+	}
+	observedAt := metav1.NewTime(observation.ObservedAt)
+	next := &v1alpha1.BlueGreenTargetDiscoveryStatus{
+		DeploymentIdentifier: observation.DeploymentIdentifier,
+		Writer:               observation.Writer,
+		Readers:              append([]string(nil), observation.Readers...),
+		Endpoints:            copyStringMap(observation.Endpoints),
+		Port:                 observation.Port,
+		ObservedAt:           &observedAt,
+	}
+	if equality.Semantic.DeepEqual(fresh.Status.BlueGreen.TargetDiscovery, next) {
+		return false, nil
+	}
+	base := fresh.DeepCopy()
+	fresh.Status.BlueGreen.TargetDiscovery = next
+	if err := c.Status().Patch(ctx, fresh, client.MergeFrom(base)); err != nil {
+		return false, fmt.Errorf("write target discovery cache: %w", err)
+	}
+	return true, nil
+}
+
 // WriteCheckpoint durably records the window facts — topology health/streaks
 // and the failover and blue/green coordinate records — before apply touches
 // any ConfigMap. Only these fields are written: the
@@ -120,8 +160,10 @@ func WriteCheckpoint(ctx context.Context, c client.Client, cr *v1alpha1.PgBounce
 	next.Failover = projected.Failover
 	next.Failover.Phase = failoverPhase
 	blueGreenPhase := next.BlueGreen.Phase
+	targetDiscovery := next.BlueGreen.TargetDiscovery
 	next.BlueGreen = projected.BlueGreen
 	next.BlueGreen.Phase = blueGreenPhase
+	next.BlueGreen.TargetDiscovery = targetDiscovery
 	// AgentUpgrade is another durable command record: persist its target and
 	// current Smart stage before changing a Deployment, so a restart resumes
 	// only the campaign a startup/cron trigger already authorized.
@@ -161,6 +203,9 @@ func WriteStatus(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAur
 	// lastDiscovery belongs to the narrow SQL cache writer. Preserve the latest
 	// checkpoint across the full projection for the same reason as status.rds.
 	projected.Topology.LastDiscovery = fresh.Status.Topology.LastDiscovery
+	// targetDiscovery belongs to its narrow target SQL cache writer and is
+	// preserved across the full control projection.
+	projected.BlueGreen.TargetDiscovery = fresh.Status.BlueGreen.TargetDiscovery
 	// status.operatorClaim belongs to the runtime ownership subsystem. It is
 	// observation-only and never part of control's projection, so preserve the
 	// live acquire/takeover record across every full status write.

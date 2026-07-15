@@ -472,9 +472,10 @@ func blueGreenObservationRequest(s observe.Snapshot, verdict BlueGreenVerdict) O
 		return ObservationRequest{}
 	}
 	request := ObservationRequest{
-		DiscoveryNext: true,
-		MonitorNext:   true,
-		MonitorScope:  observe.MonitorScopeTargetsOnly,
+		DiscoveryNext:       true,
+		TargetDiscoveryNext: true,
+		MonitorNext:         true,
+		MonitorScope:        observe.MonitorScopeTargetsOnly,
 	}
 	source := verdict.Source
 	if source == "" {

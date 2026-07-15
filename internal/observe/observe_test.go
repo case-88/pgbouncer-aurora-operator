@@ -170,6 +170,70 @@ func (d *countingDiscoverer) Discover(context.Context, *v1alpha1.PgBouncerAurora
 	return DiscoveryObservation{Ran: true}
 }
 
+type targetRecordingDiscoverer struct {
+	target TargetDiscoveryTarget
+	calls  int
+}
+
+func (d *targetRecordingDiscoverer) Discover(context.Context, *v1alpha1.PgBouncerAurora) DiscoveryObservation {
+	return DiscoveryObservation{Ran: true, Writer: "blue-writer"}
+}
+
+func (d *targetRecordingDiscoverer) DiscoverTarget(_ context.Context, _ *v1alpha1.PgBouncerAurora, target TargetDiscoveryTarget) DiscoveryObservation {
+	d.calls++
+	d.target = target
+	return DiscoveryObservation{
+		Ran:                  true,
+		DeploymentIdentifier: target.DeploymentIdentifier,
+		Writer:               "green-writer",
+		Readers:              []string{"green-reader"},
+		Endpoints: map[string]string{
+			"green-writer": "green-writer.example",
+			"green-reader": "green-reader.example",
+		},
+		Port: target.Port,
+	}
+}
+
+type constantObservationTrigger struct {
+	trigger ObservationTrigger
+}
+
+func (s constantObservationTrigger) TakeObservationTrigger(types.NamespacedName) ObservationTrigger {
+	return s.trigger
+}
+
+type blockingTargetDiscoverer struct {
+	mu      sync.Mutex
+	started chan struct{}
+	release <-chan struct{}
+	calls   int
+	active  int
+	max     int
+}
+
+func (d *blockingTargetDiscoverer) Discover(context.Context, *v1alpha1.PgBouncerAurora) DiscoveryObservation {
+	return DiscoveryObservation{Ran: true, Writer: "blue-writer"}
+}
+
+func (d *blockingTargetDiscoverer) DiscoverTarget(_ context.Context, _ *v1alpha1.PgBouncerAurora, target TargetDiscoveryTarget) DiscoveryObservation {
+	d.mu.Lock()
+	d.calls++
+	d.active++
+	if d.active > d.max {
+		d.max = d.active
+	}
+	if d.calls == 1 {
+		close(d.started)
+	}
+	d.mu.Unlock()
+	<-d.release
+	d.mu.Lock()
+	d.active--
+	d.mu.Unlock()
+	return DiscoveryObservation{Ran: true, DeploymentIdentifier: target.DeploymentIdentifier, Writer: "green-writer"}
+}
+
 func cachedMonitorResource() *v1alpha1.PgBouncerAurora {
 	return &v1alpha1.PgBouncerAurora{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sample"},
@@ -242,6 +306,135 @@ func TestObservationTriggerPreventsOverlappingDiscoveryForOneCR(t *testing.T) {
 	close(releaseDiscovery)
 	if err := <-firstDone; err != nil {
 		t.Fatalf("first observe: %v", err)
+	}
+}
+
+func TestObserveRunsIndependentTargetDiscoveryFromDurableRDSEndpoints(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	refreshedAt := metav1.NewTime(now.Add(-time.Minute))
+	cr := cachedMonitorResource()
+	cr.Status.RDS.BluegreenRefreshedAt = &refreshedAt
+	cr.Status.RDS.BlueGreen = v1alpha1.RDSCacheBlueGreenStatus{
+		DeploymentIdentifier:    "bgd-target-1",
+		Exists:                  true,
+		Status:                  "AVAILABLE",
+		TargetClusterIdentifier: "cluster-green",
+		TargetWriterEndpoint:    "cluster-green.cluster-example",
+		TargetReaderEndpoint:    "cluster-green.cluster-ro-example",
+		TargetPort:              5432,
+	}
+	discovery := &targetRecordingDiscoverer{}
+	observer := Observer{
+		SQL: discovery,
+		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{
+			TargetDiscoveryDue: true,
+		}},
+		Now:                  func() time.Time { return now },
+		RDSBlueGreenInterval: 15 * time.Minute,
+	}
+
+	snapshot, err := observer.Observe(context.Background(), cr)
+	if err != nil {
+		t.Fatalf("observe: %v", err)
+	}
+	if discovery.calls != 1 || discovery.target.DeploymentIdentifier != "bgd-target-1" {
+		t.Fatalf("target discovery request = calls %d target %+v", discovery.calls, discovery.target)
+	}
+	if discovery.target.WriterEndpoint != "cluster-green.cluster-example" || discovery.target.ReaderEndpoint != "cluster-green.cluster-ro-example" {
+		t.Fatalf("target endpoints = %+v", discovery.target)
+	}
+	got := snapshot.BlueGreenTargetDiscovery
+	if !got.DiscoveryLive() || got.Writer != "green-writer" || got.MetadataFunc.Checked {
+		t.Fatalf("independent target discovery = %+v", got)
+	}
+}
+
+func TestObserveDoesNotStartTargetDiscoveryFromStaleRDSCache(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	refreshedAt := metav1.NewTime(now.Add(-15 * time.Minute))
+	cr := cachedMonitorResource()
+	cr.Status.RDS.BluegreenRefreshedAt = &refreshedAt
+	cr.Status.RDS.BlueGreen = v1alpha1.RDSCacheBlueGreenStatus{
+		DeploymentIdentifier:    "bgd-stale",
+		Exists:                  true,
+		TargetClusterIdentifier: "cluster-green",
+		TargetWriterEndpoint:    "cluster-green.cluster-example",
+		TargetReaderEndpoint:    "cluster-green.cluster-ro-example",
+		TargetPort:              5432,
+	}
+	discovery := &targetRecordingDiscoverer{}
+	observer := Observer{
+		SQL: discovery,
+		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{
+			TargetDiscoveryDue: true,
+		}},
+		Now:                  func() time.Time { return now },
+		RDSBlueGreenInterval: 15 * time.Minute,
+	}
+
+	snapshot, err := observer.Observe(context.Background(), cr)
+	if err != nil {
+		t.Fatalf("observe: %v", err)
+	}
+	if discovery.calls != 0 || snapshot.BlueGreenTargetDiscovery.DiscoveryAttemptedLive() {
+		t.Fatalf("stale cache started target discovery: calls=%d observation=%+v", discovery.calls, snapshot.BlueGreenTargetDiscovery)
+	}
+}
+
+func TestObserveCoalescesTargetDiscoveryWhileOneQueryIsInFlight(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	refreshedAt := metav1.NewTime(now.Add(-time.Minute))
+	cr := cachedMonitorResource()
+	cr.Status.RDS.BluegreenRefreshedAt = &refreshedAt
+	cr.Status.RDS.BlueGreen = v1alpha1.RDSCacheBlueGreenStatus{
+		DeploymentIdentifier:    "bgd-target-1",
+		Exists:                  true,
+		TargetClusterIdentifier: "cluster-green",
+		TargetWriterEndpoint:    "cluster-green.cluster-example",
+		TargetReaderEndpoint:    "cluster-green.cluster-ro-example",
+		TargetPort:              5432,
+	}
+	release := make(chan struct{})
+	discovery := &blockingTargetDiscoverer{started: make(chan struct{}), release: release}
+	observer := Observer{
+		SQL:                  discovery,
+		TargetDiscoveryGate:  NewTargetDiscoveryGate(),
+		ObservationTriggers:  constantObservationTrigger{trigger: ObservationTrigger{TargetDiscoveryDue: true}},
+		Now:                  func() time.Time { return now },
+		RDSBlueGreenInterval: 15 * time.Minute,
+	}
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := observer.Observe(context.Background(), cr)
+		firstDone <- err
+	}()
+	select {
+	case <-discovery.started:
+	case <-time.After(time.Second):
+		t.Fatal("first target discovery did not start")
+	}
+
+	secondDone := make(chan error, 1)
+	go func() {
+		_, err := observer.Observe(context.Background(), cr)
+		secondDone <- err
+	}()
+	select {
+	case err := <-secondDone:
+		if err != nil {
+			t.Fatalf("second observe: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("coalesced target discovery waited for the in-flight query")
+	}
+	close(release)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first observe: %v", err)
+	}
+	discovery.mu.Lock()
+	defer discovery.mu.Unlock()
+	if discovery.calls != 1 || discovery.max != 1 {
+		t.Fatalf("target discovery concurrency = calls %d max %d", discovery.calls, discovery.max)
 	}
 }
 
@@ -661,7 +854,7 @@ func TestObservePeriodicBatchPreservesTargetOnlyWriter(t *testing.T) {
 		clusterByARN: map[string]string{blueARN: "pg-poc", greenARN: "pg-poc-green"},
 		clusters: []rdstypes.DBCluster{
 			{DBClusterIdentifier: aws.String("pg-poc"), DBClusterArn: aws.String(blueARN), DBClusterMembers: []rdstypes.DBClusterMember{{DBInstanceIdentifier: aws.String("db-1"), IsClusterWriter: aws.Bool(true)}}},
-			{DBClusterIdentifier: aws.String("pg-poc-green"), DBClusterArn: aws.String(greenARN), DBClusterMembers: []rdstypes.DBClusterMember{{DBInstanceIdentifier: aws.String("db-1-green")}, {DBInstanceIdentifier: aws.String("db-extra-green"), IsClusterWriter: aws.Bool(true)}}},
+			{DBClusterIdentifier: aws.String("pg-poc-green"), DBClusterArn: aws.String(greenARN), Endpoint: aws.String("pg-poc-green.cluster-example"), ReaderEndpoint: aws.String("pg-poc-green.cluster-ro-example"), Port: aws.Int32(5432), DBClusterMembers: []rdstypes.DBClusterMember{{DBInstanceIdentifier: aws.String("db-1-green")}, {DBInstanceIdentifier: aws.String("db-extra-green"), IsClusterWriter: aws.Bool(true)}}},
 		},
 		instances: []rdstypes.DBInstance{
 			{DBInstanceIdentifier: aws.String("db-1"), DBClusterIdentifier: aws.String("pg-poc"), Endpoint: &rdstypes.Endpoint{Address: aws.String("db-1.example"), Port: aws.Int32(5432)}},
@@ -694,6 +887,9 @@ func TestObservePeriodicBatchPreservesTargetOnlyWriter(t *testing.T) {
 	}
 	if got.BlueGreen.TargetWriter != "db-extra-green" || len(got.BlueGreen.TargetMembers) != 2 {
 		t.Fatalf("target role facts = %+v", got.BlueGreen)
+	}
+	if got.BlueGreen.TargetClusterIdentifier != "pg-poc-green" || got.BlueGreen.TargetWriterEndpoint != "pg-poc-green.cluster-example" || got.BlueGreen.TargetReaderEndpoint != "pg-poc-green.cluster-ro-example" || got.BlueGreen.TargetPort != 5432 {
+		t.Fatalf("target discovery coordinates = %+v", got.BlueGreen)
 	}
 	if len(got.BlueGreen.Relations) != 2 || got.BlueGreen.Relations[1].SourceMember != "" ||
 		got.BlueGreen.Relations[1].TargetMember != "arn:aws:rds:region:acct:db:db-extra-green" ||
@@ -1748,6 +1944,8 @@ func TestBlueGreenTargetFactsSurviveRDSCacheRoundTrip(t *testing.T) {
 		Instances:  map[string]RDSInstance{"db-0": {Endpoint: "db-0.example", Port: 5432, DBI: "db-0-id"}},
 		BlueGreen: BlueGreenObservation{
 			Checked: true, DeploymentIdentifier: "bgd-test-1", Exists: true, Status: "AVAILABLE",
+			TargetClusterIdentifier: "pg-poc-green", TargetWriterEndpoint: "pg-poc-green.cluster-example",
+			TargetReaderEndpoint: "pg-poc-green.cluster-ro-example", TargetPort: 5432,
 			Relations: []BlueGreenRelation{
 				{SourceMember: "arn:aws:rds:region:acct:db:db-0", TargetMember: "arn:aws:rds:region:acct:db:db-0-green", Status: "AVAILABLE"},
 				{TargetMember: "arn:aws:rds:region:acct:db:db-extra-green", Status: "MISSING_SOURCE"},
@@ -1764,6 +1962,9 @@ func TestBlueGreenTargetFactsSurviveRDSCacheRoundTrip(t *testing.T) {
 	if len(cache.BlueGreen.Relations) != 2 || len(cache.BlueGreen.TargetMembers) != 2 || cache.BlueGreen.TargetWriter != "db-extra-green" {
 		t.Fatalf("live B/G refresh must persist raw relations and target role facts: %+v", cache.BlueGreen)
 	}
+	if cache.BlueGreen.TargetClusterIdentifier != "pg-poc-green" || cache.BlueGreen.TargetWriterEndpoint != "pg-poc-green.cluster-example" || cache.BlueGreen.TargetReaderEndpoint != "pg-poc-green.cluster-ro-example" || cache.BlueGreen.TargetPort != 5432 {
+		t.Fatalf("live B/G refresh lost target discovery coordinates: %+v", cache.BlueGreen)
+	}
 	observer := Observer{RDSBlueGreenInterval: time.Minute}
 	cr := &v1alpha1.PgBouncerAurora{}
 	cr.Status.RDS = cache
@@ -1774,6 +1975,9 @@ func TestBlueGreenTargetFactsSurviveRDSCacheRoundTrip(t *testing.T) {
 	if view.DeploymentIdentifier != "bgd-test-1" || !view.FromImmediateCache ||
 		cache.BlueGreen.DeploymentIdentifier != "bgd-test-1" || !cache.BlueGreen.Immediate {
 		t.Fatalf("cached B/G view lost deployment identity or immediate provenance: cache=%+v view=%+v", cache.BlueGreen, view)
+	}
+	if view.TargetClusterIdentifier != "pg-poc-green" || view.TargetWriterEndpoint != "pg-poc-green.cluster-example" || view.TargetReaderEndpoint != "pg-poc-green.cluster-ro-example" || view.TargetPort != 5432 {
+		t.Fatalf("cached B/G view lost target discovery coordinates: %+v", view)
 	}
 	if got := view.TargetMembers["db-extra-green"]; got.Endpoint != "db-extra-green.example" || got.DBI != "extra-id" {
 		t.Fatalf("cached green coordinate lost: %+v", got)

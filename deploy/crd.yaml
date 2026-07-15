@@ -5382,6 +5382,27 @@ spec:
                       - name
                       type: object
                     type: array
+                  targetDiscovery:
+                    properties:
+                      deploymentIdentifier:
+                        type: string
+                      endpoints:
+                        additionalProperties:
+                          type: string
+                        type: object
+                      observedAt:
+                        format: date-time
+                        type: string
+                      port:
+                        format: int32
+                        type: integer
+                      readers:
+                        items:
+                          type: string
+                        type: array
+                      writer:
+                        type: string
+                    type: object
                   unmappedGreen:
                     items:
                       properties:
@@ -5599,6 +5620,8 @@ spec:
                         type: array
                       status:
                         type: string
+                      targetClusterIdentifier:
+                        type: string
                       targetMembers:
                         items:
                           properties:
@@ -5621,7 +5644,14 @@ spec:
                           - name
                           type: object
                         type: array
+                      targetPort:
+                        format: int32
+                        type: integer
+                      targetReaderEndpoint:
+                        type: string
                       targetWriter:
+                        type: string
+                      targetWriterEndpoint:
                         type: string
                       unmappedGreen:
                         items:

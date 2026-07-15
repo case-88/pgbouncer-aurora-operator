@@ -92,6 +92,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if _, cacheErr := apply.WriteDiscoveryCache(ctx, r.applyClient(), cr, snapshot.Discovery); cacheErr != nil {
 		log.FromContext(ctx).Error(cacheErr, "write discovery cache")
 	}
+	if _, cacheErr := apply.WriteBlueGreenTargetDiscoveryCache(ctx, r.applyClient(), cr, snapshot.BlueGreenTargetDiscovery); cacheErr != nil {
+		log.FromContext(ctx).Error(cacheErr, "write target discovery cache")
+	}
 
 	// The one judgment call, then the one execution call. apply.Apply runs
 	// the Decision's ordered, durable steps; nothing here looks at the
@@ -115,15 +118,16 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err := apply.Apply(ctx, r.applyClient(), cr, decision); err != nil {
 		return ctrl.Result{}, err
 	}
-	if r.Scheduler != nil && (decision.Observation.DiscoveryNext || decision.Observation.MonitorNext || decision.Observation.RDSImmediateNext) {
+	if r.Scheduler != nil && (decision.Observation.DiscoveryNext || decision.Observation.TargetDiscoveryNext || decision.Observation.MonitorNext || decision.Observation.RDSImmediateNext) {
 		// Arm only after the report checkpoint succeeds. In particular, the
 		// immediate AWS permission cannot exist without its durable Requested record.
 		r.Scheduler.ArmObservation(req.NamespacedName, observe.ObservationTrigger{
-			DiscoveryDue:    decision.Observation.DiscoveryNext,
-			MonitorDue:      decision.Observation.MonitorNext,
-			RDSImmediateDue: decision.Observation.RDSImmediateNext,
-			MonitorScope:    decision.Observation.MonitorScope,
-			MonitorTargets:  decision.Observation.MonitorTargets,
+			DiscoveryDue:       decision.Observation.DiscoveryNext,
+			TargetDiscoveryDue: decision.Observation.TargetDiscoveryNext,
+			MonitorDue:         decision.Observation.MonitorNext,
+			RDSImmediateDue:    decision.Observation.RDSImmediateNext,
+			MonitorScope:       decision.Observation.MonitorScope,
+			MonitorTargets:     decision.Observation.MonitorTargets,
 		})
 	}
 	if cacheErr == nil {

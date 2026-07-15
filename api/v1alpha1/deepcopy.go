@@ -410,6 +410,15 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 			out.BlueGreen.MetadataFunc.ObservedAt = in.BlueGreen.MetadataFunc.ObservedAt.DeepCopy()
 		}
 	}
+	if in.BlueGreen.TargetDiscovery != nil {
+		value := *in.BlueGreen.TargetDiscovery
+		out.BlueGreen.TargetDiscovery = &value
+		out.BlueGreen.TargetDiscovery.Readers = copyStringSlice(in.BlueGreen.TargetDiscovery.Readers)
+		out.BlueGreen.TargetDiscovery.Endpoints = copyStringMap(in.BlueGreen.TargetDiscovery.Endpoints)
+		if in.BlueGreen.TargetDiscovery.ObservedAt != nil {
+			out.BlueGreen.TargetDiscovery.ObservedAt = in.BlueGreen.TargetDiscovery.ObservedAt.DeepCopy()
+		}
+	}
 	out.ReaderSet.Added = copyStringSlice(in.ReaderSet.Added)
 	out.ReaderSet.Removed = copyStringSlice(in.ReaderSet.Removed)
 	if in.RDSObservation.ObservedAt != nil {

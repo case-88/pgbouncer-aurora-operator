@@ -25,11 +25,12 @@ type RoleTarget struct {
 // ObservationRequest asks runtime for one scenario-neutral observation pass.
 // Targets are transient coordinates and never become desired routing facts.
 type ObservationRequest struct {
-	DiscoveryNext    bool
-	MonitorNext      bool
-	RDSImmediateNext bool
-	MonitorScope     observe.MonitorScope
-	MonitorTargets   map[string]string
+	DiscoveryNext       bool
+	TargetDiscoveryNext bool
+	MonitorNext         bool
+	RDSImmediateNext    bool
+	MonitorScope        observe.MonitorScope
+	MonitorTargets      map[string]string
 }
 
 // TopologyTransition is the one cross-scenario control verdict. StartedAt is
@@ -227,6 +228,7 @@ func mergeObservationRequests(requests ...ObservationRequest) ObservationRequest
 	merged := ObservationRequest{}
 	for _, request := range requests {
 		merged.DiscoveryNext = merged.DiscoveryNext || request.DiscoveryNext
+		merged.TargetDiscoveryNext = merged.TargetDiscoveryNext || request.TargetDiscoveryNext
 		merged.RDSImmediateNext = merged.RDSImmediateNext || request.RDSImmediateNext
 		if request.MonitorNext {
 			if !merged.MonitorNext {

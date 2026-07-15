@@ -170,6 +170,47 @@ func TestWriteDiscoveryCacheGuardsAndIdempotency(t *testing.T) {
 	}
 }
 
+func TestWriteBlueGreenTargetDiscoveryCacheGuardsAndIdentity(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	cr.Status.BlueGreen.DeploymentIdentifier = "bgd-target-1"
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(cr).Build()
+	observedAt := time.Unix(3000, 0)
+	live := observe.DiscoveryObservation{
+		Source:               observe.DiscoverySourceLive,
+		DeploymentIdentifier: "bgd-target-1",
+		Writer:               "green-writer",
+		Readers:              []string{"green-reader"},
+		Endpoints:            map[string]string{"green-writer": "green-writer.example"},
+		Port:                 5432,
+		ObservedAt:           observedAt,
+	}
+	changed, err := WriteBlueGreenTargetDiscoveryCache(ctx, c, cr, live)
+	if err != nil || !changed {
+		t.Fatalf("live target cache write = changed %v, err %v", changed, err)
+	}
+
+	for _, blocked := range []observe.DiscoveryObservation{
+		{Source: observe.DiscoverySourceCached, DeploymentIdentifier: "bgd-target-1", Writer: "cached", ObservedAt: observedAt.Add(time.Second)},
+		{Source: observe.DiscoverySourceLive, DeploymentIdentifier: "other", Writer: "wrong-deployment", ObservedAt: observedAt.Add(time.Second)},
+		{Source: observe.DiscoverySourceLive, DeploymentIdentifier: "bgd-target-1", Writer: "failed", Err: "timeout", ObservedAt: observedAt.Add(time.Second)},
+	} {
+		changed, err = WriteBlueGreenTargetDiscoveryCache(ctx, c, cr, blocked)
+		if err != nil || changed {
+			t.Fatalf("blocked target cache write = changed %v, err %v for %+v", changed, err, blocked)
+		}
+	}
+
+	got := &v1alpha1.PgBouncerAurora{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(cr), got); err != nil {
+		t.Fatalf("read target cache: %v", err)
+	}
+	if got.Status.BlueGreen.TargetDiscovery == nil || got.Status.BlueGreen.TargetDiscovery.Writer != "green-writer" {
+		t.Fatalf("target checkpoint = %+v", got.Status.BlueGreen.TargetDiscovery)
+	}
+}
+
 func readerDesired() contract.Desired {
 	return contract.Desired{
 		Role:         contract.RoleReader,

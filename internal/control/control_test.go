@@ -2423,7 +2423,7 @@ func TestBlueGreenPreparedDeploymentDoesNotOwn(t *testing.T) {
 	if verdict.OwnsWriter || verdict.Target.Publish || verdict.Phase != "Prepared" {
 		t.Fatalf("a deployment at rest must only surface: %+v", verdict)
 	}
-	if !verdict.Observation.DiscoveryNext || !verdict.Observation.MonitorNext || verdict.Observation.MonitorScope != observe.MonitorScopeTargetsOnly {
+	if !verdict.Observation.DiscoveryNext || !verdict.Observation.TargetDiscoveryNext || !verdict.Observation.MonitorNext || verdict.Observation.MonitorScope != observe.MonitorScopeTargetsOnly {
 		t.Fatalf("Prepared must request SQL discovery plus target-only monitor: %+v", verdict.Observation)
 	}
 	if got := verdict.Observation.MonitorTargets["db-1"]; got != "db-1.abc.example" {
@@ -2952,7 +2952,7 @@ func TestBlueGreenSuspectsOnBlueWriteLock(t *testing.T) {
 	if verdict.Source != "db-1.abc.example" {
 		t.Fatalf("suspicion anchors the source: %+v", verdict)
 	}
-	if verdict.Tick != tickWindow || !verdict.Observation.DiscoveryNext || !verdict.Observation.MonitorNext || verdict.Observation.MonitorScope != observe.MonitorScopeTargetsOnly {
+	if verdict.Tick != tickWindow || !verdict.Observation.DiscoveryNext || !verdict.Observation.TargetDiscoveryNext || !verdict.Observation.MonitorNext || verdict.Observation.MonitorScope != observe.MonitorScopeTargetsOnly {
 		t.Fatalf("Suspected must request 100ms SQL discovery plus target-only monitor: %+v", verdict)
 	}
 }

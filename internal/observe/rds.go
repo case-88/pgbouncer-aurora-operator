@@ -452,6 +452,9 @@ func (d *RDSDiscovery) ObservePeriodicBatch(ctx context.Context, crs []v1alpha1.
 				observation.BlueGreen.Checked = true
 				targetARN := aws.ToString(deployment.Target)
 				target, targetFound := targetClusters[targetARN]
+				if targetFound {
+					setTargetClusterCoordinates(&observation.BlueGreen, target)
+				}
 				observation.BlueGreen.TargetWriter = rdsWriterOf(target.DBClusterMembers)
 				targetIdentifier := aws.ToString(target.DBClusterIdentifier)
 				if !targetFound || targetIdentifier == "" {
@@ -741,8 +744,8 @@ func (d *RDSDiscovery) describe(ctx context.Context, cluster, region string, inc
 	case found:
 		observation.BlueGreen = blueGreenOf(deployment)
 		observation.BlueGreen.Checked = true
-		observation.BlueGreen.TargetWriter, observation.BlueGreen.TargetMembers, observation.BlueGreen.Partial =
-			d.greenTarget(ctx, api, aws.ToString(deployment.Target))
+		target := d.greenTarget(ctx, api, aws.ToString(deployment.Target))
+		mergeTargetClusterObservation(&observation.BlueGreen, target)
 		markMissingTargetFacts(&observation.BlueGreen)
 		populatePairCompatibility(&observation.BlueGreen)
 	default:
@@ -755,24 +758,58 @@ func (d *RDSDiscovery) describe(ctx context.Context, cluster, region string, inc
 // greenTarget reads the target cluster role and every target member as one
 // observation. A partial response is retained for status but cannot authorize
 // a destructive switch.
-func (d *RDSDiscovery) greenTarget(ctx context.Context, api RDSAPI, targetARN string) (string, map[string]RDSInstance, bool) {
+func (d *RDSDiscovery) greenTarget(ctx context.Context, api RDSAPI, targetARN string) BlueGreenObservation {
+	out := BlueGreenObservation{}
 	name := arnName(targetARN)
 	if name == "" {
-		return "", nil, true
+		out.Partial = true
+		return out
 	}
 	clusters, err := api.DescribeDBClusters(ctx, &rds.DescribeDBClustersInput{
 		DBClusterIdentifier: aws.String(name),
 	})
 	if err != nil || len(clusters.DBClusters) == 0 {
-		return "", nil, true
+		out.Partial = true
+		return out
 	}
+	setTargetClusterCoordinates(&out, clusters.DBClusters[0])
+	out.TargetWriter = rdsWriterOf(clusters.DBClusters[0].DBClusterMembers)
 	instances, err := api.DescribeDBInstances(ctx, &rds.DescribeDBInstancesInput{
 		Filters: []rdstypes.Filter{{Name: aws.String("db-cluster-id"), Values: []string{name}}},
 	})
 	if err != nil {
-		return rdsWriterOf(clusters.DBClusters[0].DBClusterMembers), nil, true
+		out.Partial = true
+		return out
 	}
-	return rdsWriterOf(clusters.DBClusters[0].DBClusterMembers), rdsInstancesOf(instances.DBInstances), false
+	out.TargetMembers = rdsInstancesOf(instances.DBInstances)
+	return out
+}
+
+// setTargetClusterCoordinates records only the connection bootstrap facts
+// needed by target SQL discovery. RDS roles and members remain advisory.
+func setTargetClusterCoordinates(view *BlueGreenObservation, cluster rdstypes.DBCluster) {
+	if view == nil {
+		return
+	}
+	view.TargetClusterIdentifier = aws.ToString(cluster.DBClusterIdentifier)
+	view.TargetWriterEndpoint = aws.ToString(cluster.Endpoint)
+	view.TargetReaderEndpoint = aws.ToString(cluster.ReaderEndpoint)
+	view.TargetPort = aws.ToInt32(cluster.Port)
+}
+
+// mergeTargetClusterObservation copies the target-cluster half of a live RDS
+// observation without changing deployment lifecycle facts already collected.
+func mergeTargetClusterObservation(destination *BlueGreenObservation, target BlueGreenObservation) {
+	if destination == nil {
+		return
+	}
+	destination.TargetClusterIdentifier = target.TargetClusterIdentifier
+	destination.TargetWriterEndpoint = target.TargetWriterEndpoint
+	destination.TargetReaderEndpoint = target.TargetReaderEndpoint
+	destination.TargetPort = target.TargetPort
+	destination.TargetWriter = target.TargetWriter
+	destination.TargetMembers = target.TargetMembers
+	destination.Partial = target.Partial
 }
 
 // findBlueGreen looks the deployment up as source first, then as target.

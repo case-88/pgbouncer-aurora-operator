@@ -758,6 +758,22 @@ type BlueGreenStatus struct {
 	WritableGreenWriter *GreenWriterWritableStatus       `json:"writableGreenWriter,omitempty"`
 	ImmediateAttempt    *BlueGreenImmediateAttemptStatus `json:"immediateAttempt,omitempty"`
 	MetadataFunc        *BlueGreenMetadataFuncStatus     `json:"metadataFunc,omitempty"`
+	// TargetDiscovery is the deployment-scoped SQL topology checkpoint for
+	// the target cluster. Unlike status.rds, its writer and readers come only
+	// from aurora_replica_status().
+	TargetDiscovery *BlueGreenTargetDiscoveryStatus `json:"targetDiscovery,omitempty"`
+}
+
+// BlueGreenTargetDiscoveryStatus is the last successful target-cluster SQL
+// topology observation. DeploymentIdentifier prevents a previous deployment's
+// topology from being reused by a later Blue/Green deployment.
+type BlueGreenTargetDiscoveryStatus struct {
+	DeploymentIdentifier string            `json:"deploymentIdentifier,omitempty"`
+	Writer               string            `json:"writer,omitempty"`
+	Readers              []string          `json:"readers,omitempty"`
+	Endpoints            map[string]string `json:"endpoints,omitempty"`
+	Port                 int32             `json:"port,omitempty"`
+	ObservedAt           *metav1.Time      `json:"observedAt,omitempty"`
 }
 
 // BlueGreenMetadataFuncStatus is the durable, change-only projection of the
@@ -899,14 +915,18 @@ type RDSInstanceStatus struct {
 // complete target membership and current target writer instead of instance
 // pairs.
 type RDSCacheBlueGreenStatus struct {
-	DeploymentIdentifier string                     `json:"deploymentIdentifier,omitempty"`
-	Immediate            bool                       `json:"immediate,omitempty"`
-	Exists               bool                       `json:"exists,omitempty"`
-	Status               string                     `json:"status,omitempty"`
-	Partial              bool                       `json:"partial,omitempty"`
-	Relations            []BlueGreenRelationStatus  `json:"relations,omitempty"`
-	TargetMembers        []RDSBlueGreenTargetMember `json:"targetMembers,omitempty"`
-	TargetWriter         string                     `json:"targetWriter,omitempty"`
+	DeploymentIdentifier    string                     `json:"deploymentIdentifier,omitempty"`
+	TargetClusterIdentifier string                     `json:"targetClusterIdentifier,omitempty"`
+	TargetWriterEndpoint    string                     `json:"targetWriterEndpoint,omitempty"`
+	TargetReaderEndpoint    string                     `json:"targetReaderEndpoint,omitempty"`
+	TargetPort              int32                      `json:"targetPort,omitempty"`
+	Immediate               bool                       `json:"immediate,omitempty"`
+	Exists                  bool                       `json:"exists,omitempty"`
+	Status                  string                     `json:"status,omitempty"`
+	Partial                 bool                       `json:"partial,omitempty"`
+	Relations               []BlueGreenRelationStatus  `json:"relations,omitempty"`
+	TargetMembers           []RDSBlueGreenTargetMember `json:"targetMembers,omitempty"`
+	TargetWriter            string                     `json:"targetWriter,omitempty"`
 	// Mappings and UnmappedGreen are read-compatibility fields for CRs written
 	// by builds before the target-centric model. New observations never write
 	// them; they are removed after the control migration completes.

@@ -504,15 +504,16 @@ func TestSchedulerArmedObservationIsOneShot(t *testing.T) {
 	key := types.NamespacedName{Namespace: "default", Name: "sample"}
 	s := &Scheduler{}
 	s.ArmObservation(key, observe.ObservationTrigger{
-		DiscoveryDue:   true,
-		MonitorDue:     true,
-		MonitorScope:   observe.MonitorScopeTargetsOnly,
-		MonitorTargets: map[string]string{"db-2": "db-2.example"},
+		DiscoveryDue:       true,
+		TargetDiscoveryDue: true,
+		MonitorDue:         true,
+		MonitorScope:       observe.MonitorScopeTargetsOnly,
+		MonitorTargets:     map[string]string{"db-2": "db-2.example"},
 	})
-	if trigger := s.TakeObservationTrigger(key); !trigger.DiscoveryDue || !trigger.MonitorDue || trigger.MonitorScope != observe.MonitorScopeTargetsOnly || trigger.MonitorTargets["db-2"] != "db-2.example" {
+	if trigger := s.TakeObservationTrigger(key); !trigger.DiscoveryDue || !trigger.TargetDiscoveryDue || !trigger.MonitorDue || trigger.MonitorScope != observe.MonitorScopeTargetsOnly || trigger.MonitorTargets["db-2"] != "db-2.example" {
 		t.Fatalf("armed trigger = %#v", trigger)
 	}
-	if trigger := s.TakeObservationTrigger(key); trigger.DiscoveryDue || trigger.MonitorDue || len(trigger.MonitorTargets) != 0 {
+	if trigger := s.TakeObservationTrigger(key); trigger.DiscoveryDue || trigger.TargetDiscoveryDue || trigger.MonitorDue || len(trigger.MonitorTargets) != 0 {
 		t.Fatalf("armed monitor must be consumed once, got %#v", trigger)
 	}
 }

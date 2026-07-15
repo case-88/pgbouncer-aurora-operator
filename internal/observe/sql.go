@@ -99,7 +99,7 @@ func (d SQLDiscovery) Discover(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 
 	var lastErr error
 	for _, endpoint := range endpoints {
-		rows, identity, metadataFunc, err := d.query(ctx, cr, endpoint, port, username, password, timeout)
+		rows, identity, metadataFunc, err := d.query(ctx, cr, endpoint, port, username, password, timeout, true)
 		if err != nil {
 			lastErr = fmt.Errorf("%s: %w", endpoint, err)
 			continue
@@ -118,6 +118,67 @@ func (d SQLDiscovery) Discover(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 	return out
 }
 
+// DiscoverTarget reads only topology from the RDS-supplied target cluster
+// endpoints. Member endpoints and roles still come from SQL; metadataFunc is
+// intentionally not executed on the target connection.
+func (d SQLDiscovery) DiscoverTarget(ctx context.Context, cr *v1alpha1.PgBouncerAurora, target TargetDiscoveryTarget) DiscoveryObservation {
+	out := DiscoveryObservation{Ran: true, DeploymentIdentifier: target.DeploymentIdentifier}
+	username, password, err := d.credentials(ctx, cr)
+	if err != nil {
+		out.Err = err.Error()
+		return out
+	}
+	timeout := d.Timeout
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	dialPort := target.Port
+	if dialPort <= 0 {
+		dialPort = cr.Spec.Discovery.Port
+	}
+	if dialPort <= 0 {
+		dialPort = 5432
+	}
+	memberPort := cr.Spec.Discovery.Port
+	if memberPort <= 0 {
+		memberPort = dialPort
+	}
+
+	var lastErr error
+	for _, endpoint := range targetDiscoveryEndpoints(target) {
+		rows, identity, _, err := d.query(ctx, cr, endpoint, dialPort, username, password, timeout, false)
+		if err != nil {
+			lastErr = fmt.Errorf("%s: %w", endpoint, err)
+			continue
+		}
+		parsed := parseReplicaRows(rows, identity, cr.Spec.Discovery.EndpointDomain, memberPort, time.Now())
+		parsed.DeploymentIdentifier = target.DeploymentIdentifier
+		parsed.Endpoint = endpoint
+		parsed.ServerIdentity = identity
+		return parsed
+	}
+	if lastErr != nil {
+		out.Err = lastErr.Error()
+	} else {
+		out.Err = "no target discovery endpoint configured"
+	}
+	return out
+}
+
+func targetDiscoveryEndpoints(target TargetDiscoveryTarget) []string {
+	seen := map[string]bool{}
+	var endpoints []string
+	for _, endpoint := range []string{target.WriterEndpoint, target.ReaderEndpoint} {
+		endpoint = strings.TrimSpace(endpoint)
+		if endpoint == "" || seen[endpoint] {
+			continue
+		}
+		seen[endpoint] = true
+		endpoints = append(endpoints, endpoint)
+	}
+	return endpoints
+}
+
 func (d SQLDiscovery) credentials(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (string, string, error) {
 	secret := &corev1.Secret{}
 	key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Spec.Secrets.Manager}
@@ -132,9 +193,9 @@ func (d SQLDiscovery) credentials(ctx context.Context, cr *v1alpha1.PgBouncerAur
 	return username, password, nil
 }
 
-// query collects topology identity, replica rows, and metadataFunc from one
-// connection so all SQL facts describe the same answering Aurora instance.
-func (d SQLDiscovery) query(ctx context.Context, cr *v1alpha1.PgBouncerAurora, endpoint string, port int32, username, password string, timeout time.Duration) ([]replicaRow, string, MetadataFuncCheck, error) {
+// query collects topology identity and replica rows from one connection. The
+// canonical source optionally adds metadataFunc; target discovery never does.
+func (d SQLDiscovery) query(ctx context.Context, cr *v1alpha1.PgBouncerAurora, endpoint string, port int32, username, password string, timeout time.Duration, includeMetadataFunc bool) ([]replicaRow, string, MetadataFuncCheck, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -167,7 +228,11 @@ func (d SQLDiscovery) query(ctx context.Context, cr *v1alpha1.PgBouncerAurora, e
 	if err := rows.Err(); err != nil {
 		return nil, "", MetadataFuncCheck{}, err
 	}
-	return parsed, identity, d.checkMetadataFunc(dialCtx, conn), nil
+	metadataFunc := MetadataFuncCheck{}
+	if includeMetadataFunc {
+		metadataFunc = d.checkMetadataFunc(dialCtx, conn)
+	}
+	return parsed, identity, metadataFunc, nil
 }
 
 // checkMetadataFunc runs the Aurora fast-switchover metadata function on the
