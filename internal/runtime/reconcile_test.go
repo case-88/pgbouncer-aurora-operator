@@ -751,6 +751,17 @@ func TestRDSWorkerRetriesFailedStartupObservation(t *testing.T) {
 	}
 }
 
+func TestRDSWorkerEmptyInitialListKeepsStartupPending(t *testing.T) {
+	c := fake.NewClientBuilder().WithScheme(schedulerScheme(t)).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		Build()
+	worker := &RDSWorker{Client: c, Reader: c, RDS: &dueBatchRDSObserver{due: false}}
+	failed, complete := worker.refreshAll(context.Background(), true, nil)
+	if complete || len(failed) != 0 {
+		t.Fatalf("empty initial list complete=%v failed=%v, want startup retry", complete, failed)
+	}
+}
+
 func TestRDSWorkerStartupForcesObservationWithoutMutatingTimestampInput(t *testing.T) {
 	refreshed := metav1.NewTime(time.Unix(1752300000, 0))
 	blueGreen := metav1.NewTime(time.Unix(1752300010, 0))

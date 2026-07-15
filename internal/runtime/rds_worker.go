@@ -48,11 +48,11 @@ func (w *RDSWorker) Start(ctx context.Context) error {
 	}
 	var pending map[types.NamespacedName]struct{}
 	for attempt := 0; attempt < rdsStartupMaxAttempts; attempt++ {
-		failed, listed := w.refreshAll(ctx, true, pending)
-		if listed && len(failed) == 0 {
+		failed, complete := w.refreshAll(ctx, true, pending)
+		if complete && len(failed) == 0 {
 			break
 		}
-		if listed {
+		if complete {
 			pending = failed
 		}
 		if attempt+1 == rdsStartupMaxAttempts {
@@ -120,7 +120,12 @@ func (w *RDSWorker) refreshAll(ctx context.Context, forceStartup bool, only map[
 		crs = w.Claims.FilterHeld(ctx, crs, time.Now())
 	}
 	if len(crs) == 0 {
-		return map[types.NamespacedName]struct{}{}, true
+		// Leader runnables can start while the cached CR list is still empty.
+		// Do not consume the one startup opportunity until at least one initial
+		// CR passed scope and claim gates. A retry scoped to prior failures may
+		// legitimately become empty when those CRs disappear.
+		complete := !forceStartup || only != nil
+		return map[types.NamespacedName]struct{}{}, complete
 	}
 	observations := w.refreshLoadedBatch(ctx, crs, forceStartup)
 	failed := make(map[types.NamespacedName]struct{})
