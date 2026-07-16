@@ -1288,8 +1288,10 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 	if status.BlueGreen.Source != "" || status.BlueGreen.LastCompletedDeploymentIdentifier != "bgd-asymmetric" {
 		t.Fatalf("the acked canonical return must close and latch the deployment: %+v", status.BlueGreen)
 	}
+	// The reader never pause-kills: its green jump is a plain reload too, so
+	// every reader generation is a reload (destructive 0).
 	if counts["writer"].destructive != 2 || counts["writer"].reload != 3 || counts["writer"].other != 0 ||
-		counts["reader"].destructive != 1 || counts["reader"].reload != 5 || counts["reader"].other != 0 {
+		counts["reader"].destructive != 0 || counts["reader"].reload != 6 || counts["reader"].other != 0 {
 		t.Fatalf("unexpected Blue/Green generation counts: writer=%+v reader=%+v", counts["writer"], counts["reader"])
 	}
 }
@@ -1928,8 +1930,8 @@ func TestAcceptanceReaderPartialPublishReissued(t *testing.T) {
 
 	h.reconcile("heal")
 	reader, _ = h.publishedDesired("reader")
-	if reader.BackendHosts[0] != "db-0-green.example" || reader.ApplyMode != contract.ApplyModeSwitch {
-		t.Fatalf("a fresh pass must re-issue the green reader jump: %+v", reader)
+	if reader.BackendHosts[0] != "db-0-green.example" || reader.ApplyMode != contract.ApplyModeReload {
+		t.Fatalf("a fresh pass must re-issue the green reader jump as a reload: %+v", reader)
 	}
 }
 

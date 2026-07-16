@@ -921,10 +921,12 @@ func greenReaderHosts(s observe.Snapshot, view observe.BlueGreenObservation, hea
 	return sortedHosts(byName)
 }
 
-// greenReaderTarget builds the reader jump on the green coordinates as a
-// one-shot pause-kill-reload-resume. An empty admissible reader set falls back
-// to the green writer; an unresolved writer returns no target so the window
-// freezes the last published payload.
+// greenReaderTarget builds the reader jump to the green coordinates as a plain
+// reload. Unlike the writer, a reader never pause-kills on a switch: the green
+// readers are already up and serving, so a reload swings new connections to
+// them while existing ones drain naturally — clients are never interrupted.
+// An empty admissible reader set falls back to the green writer; an unresolved
+// writer returns no target so the window freezes the last published payload.
 func greenReaderTarget(s observe.Snapshot, view observe.BlueGreenObservation, health HealthVerdict, roles blueGreenRoleProjection) RoleTarget {
 	hosts := greenReaderHosts(s, view, health, roles)
 	if len(hosts) == 0 {
@@ -938,8 +940,7 @@ func greenReaderTarget(s observe.Snapshot, view observe.BlueGreenObservation, he
 		}
 	}
 	target := readerTargetFromHosts(s, hosts, RoleTarget{})
-	target.Desired.ApplyMode = contract.ApplyModeSwitch
-	target.Desired.DrainMillis = drainMillis(s)
+	target.Desired.ApplyMode = contract.ApplyModeReload
 	return target
 }
 

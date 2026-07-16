@@ -3065,7 +3065,8 @@ func TestBlueGreenPreConfirmationWritableProofDoesNotSkipFreshMonitor(t *testing
 	}
 }
 
-// The readers jump to their green pair coordinates on the switch pass.
+// The readers jump to their green pair coordinates on the switch pass — as a
+// plain reload, never pause-kill: green readers are already serving.
 func TestBlueGreenReadersJumpToGreenCoordinates(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		view := blueGreenView("SWITCHOVER_IN_PROGRESS")
@@ -3082,8 +3083,8 @@ func TestBlueGreenReadersJumpToGreenCoordinates(t *testing.T) {
 	if len(desired.BackendHosts) != 1 || desired.BackendHosts[0] != "db-0-green.abc.example" {
 		t.Fatalf("the reader jump must target the green reader: %v", desired.BackendHosts)
 	}
-	if desired.ApplyMode != contract.ApplyModeSwitch {
-		t.Fatalf("readers take the pause-kill-reload-resume jump (no hold): %+v", desired)
+	if desired.ApplyMode != contract.ApplyModeReload {
+		t.Fatalf("readers swing to green with a plain reload, never pause-kill: %+v", desired)
 	}
 }
 
@@ -3401,7 +3402,7 @@ func TestBlueGreenReaderJumpReissuedOnPartialPublish(t *testing.T) {
 	if !verdict.OwnsReader || !verdict.Reader.Publish {
 		t.Fatalf("a partial-publish reader must be re-issued: %+v", verdict.Reader)
 	}
-	if verdict.Reader.Desired.BackendHosts[0] != "db-0-green.abc.example" || verdict.Reader.Desired.ApplyMode != contract.ApplyModeSwitch {
+	if verdict.Reader.Desired.BackendHosts[0] != "db-0-green.abc.example" || verdict.Reader.Desired.ApplyMode != contract.ApplyModeReload {
 		t.Fatalf("the re-issue must be the green reader jump: %+v", verdict.Reader.Desired)
 	}
 }
@@ -4281,7 +4282,7 @@ func TestBlueGreenZeroGreenReaderPartialPublishReissuesFallback(t *testing.T) {
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS") // only db-1-green (writer)
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Reader.Desired.BackendHosts[0] != "db-1-green.abc.example" || verdict.Reader.Desired.ApplyMode != contract.ApplyModeSwitch {
+	if verdict.Reader.Desired.BackendHosts[0] != "db-1-green.abc.example" || verdict.Reader.Desired.ApplyMode != contract.ApplyModeReload {
 		t.Fatalf("a zero-green-reader partial publish must re-issue the writer fallback jump: %+v", verdict.Reader.Desired)
 	}
 }
