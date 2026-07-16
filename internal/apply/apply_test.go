@@ -651,6 +651,40 @@ func TestEnsureWorkloadsDoesNotPatchAPIServerDeploymentDefaults(t *testing.T) {
 	}
 }
 
+func TestEnsureWorkloadsDoesNotPersistComparisonDefaults(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	base := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+	if err := EnsureWorkloads(ctx, base, cr, targetWorkloadPlan(cr)); err != nil {
+		t.Fatalf("first ensure: %v", err)
+	}
+
+	created := deploymentForTest(t, ctx, base, "sample-writer")
+	if created.Spec.Template.Spec.PreemptionPolicy != nil {
+		t.Fatalf("comparison default leaked into the created Pod template: %v", *created.Spec.Template.Spec.PreemptionPolicy)
+	}
+
+	patches := 0
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		Patch: func(ctx context.Context, inner client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if deployment, ok := obj.(*appsv1.Deployment); ok && deployment.Name == "sample-writer" {
+				patches++
+			}
+			return inner.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
+		t.Fatalf("second ensure: %v", err)
+	}
+	if patches != 0 {
+		t.Fatalf("comparison defaults caused %d real Deployment patches", patches)
+	}
+	after := deploymentForTest(t, ctx, base, "sample-writer")
+	if after.Spec.Template.Spec.PreemptionPolicy != nil {
+		t.Fatalf("comparison default leaked after reconciliation: %v", *after.Spec.Template.Spec.PreemptionPolicy)
+	}
+}
+
 func TestEnsureWorkloadsPatchesDeploymentSpec(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()

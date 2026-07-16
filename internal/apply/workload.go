@@ -117,7 +117,6 @@ func ensureDeployment(ctx context.Context, c client.Client, cr *v1alpha1.PgBounc
 	// Compare the render after Kubernetes defaulting. Otherwise fields such as
 	// revisionHistoryLimit and progressDeadlineSeconds exist only on the stored
 	// object, producing a false patch and a false rollout log every reconcile.
-	defaultDeploymentForComparison(desired)
 	current := &appsv1.Deployment{}
 	err := c.Get(ctx, types.NamespacedName{Namespace: desired.Namespace, Name: desired.Name}, current)
 	if apierrors.IsNotFound(err) {
@@ -141,10 +140,15 @@ func ensureDeployment(ctx context.Context, c client.Client, cr *v1alpha1.PgBounc
 	current.Annotations = deploymentAnnotations(desired.Annotations, current.Annotations)
 	current.OwnerReferences = append([]metav1.OwnerReference(nil), desired.OwnerReferences...)
 
-	// The desired object has already been defaulted, so an empty merge patch is
-	// the authoritative no-op result and avoids both an API write and a log.
-	patch := client.MergeFrom(base)
-	data, err := patch.Data(current)
+	// Defaults exist only in comparison copies. Mutating current or desired here
+	// would leak a comparison-only field into the real Pod template and cause the
+	// rollout this normalization exists to prevent.
+	comparisonBase := base.DeepCopy()
+	comparisonTarget := current.DeepCopy()
+	defaultDeploymentForComparison(comparisonBase)
+	defaultDeploymentForComparison(comparisonTarget)
+	comparisonPatch := client.MergeFrom(comparisonBase)
+	data, err := comparisonPatch.Data(comparisonTarget)
 	if err != nil {
 		return fmt.Errorf("diff deployment %s: %w", desired.Name, err)
 	}
@@ -152,6 +156,7 @@ func ensureDeployment(ctx context.Context, c client.Client, cr *v1alpha1.PgBounc
 		return nil
 	}
 	templateChanged := patchTouchesTemplate(data)
+	patch := client.MergeFrom(base)
 	if err := c.Patch(ctx, current, patch); err != nil {
 		return fmt.Errorf("update deployment %s: %w", desired.Name, err)
 	}
