@@ -246,11 +246,12 @@ func withRetry(ctx context.Context, command func(context.Context) error) error {
 //     only. Waiting clients keep their TCP: preserving them through the
 //     pause is the whole point. On poolers without KILL_CLIENT (<1.24)
 //     the sweep is skipped and the natural drain runs out the clock;
-//   - at the T1 deadline a bare KILL (admin excluded) forces PAUSE to
-//     finish — sacrificing the waiting clients beats an unbounded pause;
-//   - and TimeoutSeconds is a HARD bound: if even the bare KILL cannot
-//     make PAUSE return (a hung admin transport), the phase gives up with
-//     an error rather than looping forever. The error ack
+//   - on poolers older than 1.24 only, the T1 deadline uses bare KILL
+//     (admin excluded) because KILL_CLIENT is unavailable. Newer poolers
+//     never sacrifice waiting clients with bare KILL;
+//   - and TimeoutSeconds is a HARD bound: if PAUSE still cannot return
+//     (including a hung admin transport), the phase gives up with an
+//     error rather than looping forever. The error ack
 //     leaves the generation unapplied for the operator's T2 Pod reclaim.
 func (a Applier) pausePhase(ctx context.Context, d contract.Desired) error {
 	t1 := time.Duration(d.PausePhaseTimeoutMillis) * time.Millisecond
@@ -279,9 +280,12 @@ func (a Applier) pausePhase(ctx context.Context, d contract.Desired) error {
 	// it returns on its own during the grace — a clean pause with no stuck work
 	// — the loop exits immediately below rather than waiting out the full drain.
 	drainUntil := a.Now().Add(time.Duration(d.DrainMillis) * time.Millisecond)
+	if drainUntil.After(deadline) {
+		drainUntil = deadline
+	}
 
 	canKillClient := a.Console.SupportsKillClient()
-	forced := false
+	legacyKillSent := false
 	for {
 		select {
 		case err := <-pauseDone:
@@ -290,7 +294,7 @@ func (a Applier) pausePhase(ctx context.Context, d contract.Desired) error {
 			return fmt.Errorf("pause did not complete within %s: %w", hard, phaseCtx.Err())
 		default:
 		}
-		if canKillClient && !forced && !a.Now().Before(drainUntil) {
+		if canKillClient && !a.Now().Before(drainUntil) {
 			// Errors keep the sweep going: a client may already be gone,
 			// and the next round retries anything genuinely stuck.
 			if ids, err := a.Console.ActiveClients(phaseCtx); err == nil {
@@ -299,9 +303,9 @@ func (a Applier) pausePhase(ctx context.Context, d contract.Desired) error {
 				}
 			}
 		}
-		if !forced && !a.Now().Before(deadline) {
+		if !canKillClient && !legacyKillSent && !a.Now().Before(deadline) {
 			_ = a.Console.Kill(phaseCtx)
-			forced = true
+			legacyKillSent = true
 		}
 		if !a.Now().Before(hardDeadline) {
 			return fmt.Errorf("pause did not complete within %s", hard)

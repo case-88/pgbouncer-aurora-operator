@@ -56,9 +56,10 @@ func (w *fakeWorld) ObserveBlueGreenImmediate(context.Context, *v1alpha1.PgBounc
 // acceptance: only requested endpoints produce facts, and concurrent blue and
 // green lanes are retained separately for scope assertions.
 type endpointRecordingMonitor struct {
-	mu     sync.Mutex
-	source *fakeWorld
-	calls  []map[string]string
+	mu             sync.Mutex
+	source         *fakeWorld
+	endpointChecks map[string]map[string]observe.HostCheck
+	calls          []map[string]string
 }
 
 func (m *endpointRecordingMonitor) Check(_ context.Context, _ *v1alpha1.PgBouncerAurora, endpoints map[string]string, _ int32) observe.MonitorObservation {
@@ -66,6 +67,12 @@ func (m *endpointRecordingMonitor) Check(_ context.Context, _ *v1alpha1.PgBounce
 	hosts := make(map[string]observe.HostCheck, len(endpoints))
 	for name, endpoint := range endpoints {
 		call[name] = endpoint
+		if byEndpoint, ok := m.endpointChecks[name]; ok {
+			if check, found := byEndpoint[endpoint]; found {
+				hosts[name] = check
+				continue
+			}
+		}
 		if check, ok := m.source.monitor.Hosts[name]; ok {
 			hosts[name] = check
 		}
@@ -1281,6 +1288,110 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 	if counts["writer"].destructive != 2 || counts["writer"].reload != 3 || counts["writer"].other != 0 ||
 		counts["reader"].destructive != 0 || counts["reader"].reload != 6 || counts["reader"].other != 0 {
 		t.Fatalf("unexpected Blue/Green generation counts: writer=%+v reader=%+v", counts["writer"], counts["reader"])
+	}
+}
+
+// A Green reader's direct IP and DNS endpoint are two coordinates for the same
+// SQL-discovered member. Losing only the IP must keep the member healthy, move
+// the reader wire to DNS with one reload, and later move it to a newly observed
+// IP with one reload. Exact Pod acknowledgement makes each move terminal;
+// ordinary reader removal and destructive apply modes never participate.
+func TestAcceptanceBlueGreenReaderCoordinateFallsBackAndRecovers(t *testing.T) {
+	world := steadyWorld()
+	h := newHarness(t, world)
+	recorder := &endpointRecordingMonitor{source: world, endpointChecks: map[string]map[string]observe.HostCheck{
+		"g-reader": {
+			"g-reader.example": {Reachable: true, ReadOnly: true, InRecovery: true, Address: "192.0.2.10", Port: 5432},
+			"192.0.2.10":       {Reachable: true, ReadOnly: true, InRecovery: true, Address: "192.0.2.10", Port: 5432},
+		},
+		"g-writer": {
+			"g-writer.example": {Reachable: true, Address: "192.0.2.11", Port: 5432},
+			"192.0.2.11":       {Reachable: true, Address: "192.0.2.11", Port: 5432},
+		},
+	}}
+	h.reconciler.Observer.Hosts = recorder
+	h.reconcile("bootstrap")
+
+	world.rds.BlueGreen = observe.BlueGreenObservation{
+		Checked: true, DeploymentIdentifier: "bgd-coordinate", Exists: true, Status: "AVAILABLE",
+		TargetClusterIdentifier: "green-cluster", TargetWriter: "g-writer",
+		TargetWriterEndpoint: "green-cluster.cluster.example", TargetReaderEndpoint: "green-cluster.cluster-ro.example", TargetPort: 5432,
+		TargetMembers: map[string]observe.RDSInstance{
+			"g-reader": {Endpoint: "g-reader.example", Port: 5432, DBI: "dbi-reader"},
+			"g-writer": {Endpoint: "g-writer.example", Port: 5432, DBI: "dbi-writer"},
+		},
+	}
+	h.refreshPeriodicRDS("target-inventory")
+	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+	h.reconcile("open-window")
+	h.setTargetDiscoveryCheckpointAt("bgd-coordinate", "g-writer", []string{"g-reader"}, map[string]string{
+		"g-reader": "g-reader.example", "g-writer": "g-writer.example",
+	}, time.Unix(1752300001, 0))
+	h.setNow(time.Unix(1752300002, 0))
+	h.reconcile("target-coordinate-observed")
+	h.setNow(time.Unix(1752300008, 0))
+	h.reconcile("target-reader-published")
+
+	reader, ok := h.publishedDesired("reader")
+	if !ok || !reflect.DeepEqual(reader.BackendHosts, []string{"192.0.2.10"}) || reader.ApplyMode != contract.ApplyModeReload {
+		t.Fatalf("initial Green reader wire = %+v", reader)
+	}
+	h.setReaderPodAck(reader.DesiredGeneration)
+	h.reconcile("initial-reader-acked")
+	initialGeneration := reader.DesiredGeneration
+
+	// The direct IP fails while DNS still reaches the same SQL member. Three
+	// failures spanning the five-second floor demote only the coordinate gate;
+	// member health remains Healthy throughout.
+	recorder.endpointChecks["g-reader"]["192.0.2.10"] = observe.HostCheck{Err: "direct IP unavailable"}
+	for pass, second := range []int64{9, 12, 15, 16} {
+		h.setNow(time.Unix(1752300000+second, 0))
+		h.reconcile(fmt.Sprintf("ip-failed-dns-live-%d", pass+1))
+		status := h.status()
+		if health := status.Topology.Health["g-reader"]; health.Phase != v1alpha1.HealthHealthy {
+			t.Fatalf("DNS reachability must keep the member healthy on pass %d: %+v", pass+1, health)
+		}
+		if status.ReaderSet.Phase != v1alpha1.ReaderSetStable {
+			t.Fatalf("coordinate fallback must not enter reader removal: %+v", status.ReaderSet)
+		}
+	}
+	reader, _ = h.publishedDesired("reader")
+	if reader.DesiredGeneration != initialGeneration+1 ||
+		!reflect.DeepEqual(reader.BackendHosts, []string{"g-reader.example"}) ||
+		reader.ApplyMode != contract.ApplyModeReload {
+		t.Fatalf("DNS fallback must be one reload-only generation: reader=%+v status=%+v", reader, h.status().BlueGreen)
+	}
+	h.setReaderPodAck(reader.DesiredGeneration)
+	h.setNow(time.Unix(1752300017, 0))
+	h.reconcile("dns-fallback-acked")
+	if stable, _ := h.publishedDesired("reader"); stable.DesiredGeneration != reader.DesiredGeneration {
+		t.Fatalf("exact DNS fallback ack must stop republishing: %+v", stable)
+	}
+	fallbackGeneration := reader.DesiredGeneration
+
+	// DNS probing discovers a new server address. The demoted coordinate waits
+	// through the recovery floor before re-pinning the wire to that IP.
+	recorder.endpointChecks["g-reader"]["g-reader.example"] = observe.HostCheck{
+		Reachable: true, ReadOnly: true, InRecovery: true, Address: "192.0.2.20", Port: 5432,
+	}
+	recorder.endpointChecks["g-reader"]["192.0.2.20"] = observe.HostCheck{
+		Reachable: true, ReadOnly: true, InRecovery: true, Address: "192.0.2.20", Port: 5432,
+	}
+	for pass, second := range []int64{18, 24, 25} {
+		h.setNow(time.Unix(1752300000+second, 0))
+		h.reconcile(fmt.Sprintf("new-ip-healthy-%d", pass+1))
+	}
+	reader, _ = h.publishedDesired("reader")
+	if reader.DesiredGeneration != fallbackGeneration+1 ||
+		!reflect.DeepEqual(reader.BackendHosts, []string{"192.0.2.20"}) ||
+		reader.ApplyMode != contract.ApplyModeReload {
+		t.Fatalf("new verified IP must be one reload-only generation: %+v", reader)
+	}
+	h.setReaderPodAck(reader.DesiredGeneration)
+	h.setNow(time.Unix(1752300026, 0))
+	h.reconcile("new-ip-acked")
+	if stable, _ := h.publishedDesired("reader"); stable.DesiredGeneration != reader.DesiredGeneration {
+		t.Fatalf("exact new-IP ack must stop republishing: %+v", stable)
 	}
 }
 

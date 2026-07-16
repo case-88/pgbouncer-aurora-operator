@@ -1123,13 +1123,12 @@ func targetDiscoveryMembers(cr *v1alpha1.PgBouncerAurora) (map[string]RDSInstanc
 	return instances, checkpoint.Writer, true
 }
 
-// probeGreen probes each green member on BOTH its coordinates and merges them
-// into one HostCheck whose Reachable is the OR: a member stays healthy while
-// EITHER the IP or the DNS name answers. This decouples "which coordinate is
-// live" from "is the reader alive" — a DNS flap during a rename cannot drop a
-// member whose cached IP still answers, and a relocated IP is caught by the DNS
-// probe. A verified IP wins (AddressVerified=true, primary wire); on IP failure
-// the DNS probe's own server address becomes the next pass's IP candidate.
+// probeGreen runs one ordered dual-coordinate check per green member. A cached
+// verified IP is tried first; DNS is touched only when that IP is absent or
+// fails, and a DNS-revealed address gets one direct verification attempt. The
+// merged HostCheck is reachable when either coordinate answers. This separates
+// "which coordinate is live" from "is the member alive" without paying for a
+// DNS probe on every healthy-IP pass.
 func (o Observer) probeGreen(ctx context.Context, cr *v1alpha1.PgBouncerAurora, scope MonitorScope) MonitorObservation {
 	plan := planGreenProbes(cr, scope)
 	if len(plan.probes) == 0 {

@@ -671,9 +671,8 @@ func TestApplyPausePhaseForcesBareKillAtT1(t *testing.T) {
 	}
 }
 
-// If even the bare KILL cannot make PAUSE return (a hung admin
-// transport), the pause phase gives up at the hard deadline with an error
-// instead of looping forever.
+// A 1.24+ pooler never receives bare KILL. If KILL_CLIENT cannot make PAUSE
+// return, the hard deadline reports an error and leaves waiting clients intact.
 func TestApplyPausePhaseHardDeadline(t *testing.T) {
 	stuck := &stuckPgBouncer{fakePgBouncer: &fakePgBouncer{actives: []int64{7}}}
 	applier, calls, _ := stuck.applier()
@@ -691,8 +690,37 @@ func TestApplyPausePhaseHardDeadline(t *testing.T) {
 	if ack.State != contract.AckStateError {
 		t.Fatalf("a pause that never completes must error at the hard deadline: %#v (calls %s)", ack, joined(*calls))
 	}
-	if !hasCall(*calls, "KILL") {
-		t.Fatalf("the bare KILL must still be attempted at T1: %s", joined(*calls))
+	if hasCall(*calls, "KILL") {
+		t.Fatalf("a KILL_CLIENT-capable pooler must never receive bare KILL: %s", joined(*calls))
+	}
+	if !hasCall(*calls, "KILL_CLIENT 7") {
+		t.Fatalf("active-client sweeps must continue until the hard deadline: %s", joined(*calls))
+	}
+}
+
+// A configured drain longer than T1 cannot postpone the first KILL_CLIENT
+// sweep beyond T1. This keeps the phase deadline meaningful without using
+// the destructive bare KILL on a modern pooler.
+func TestApplyPausePhaseClampsDrainToT1(t *testing.T) {
+	fake := &fakePgBouncer{actives: []int64{7}}
+	applier, calls, _ := fake.applier()
+	ack := applier.Apply(context.Background(), contract.Desired{
+		DesiredGeneration:       5,
+		Role:                    contract.RoleWriter,
+		BackendHosts:            []string{"10.0.0.42"},
+		BackendPort:             5432,
+		ApplyMode:               contract.ApplyModeHold,
+		DrainMillis:             5000,
+		PausePhaseTimeoutMillis: 300,
+	})
+	if ack.State != contract.AckStateHolding || ack.AppliedGeneration != 5 {
+		t.Fatalf("ack = %#v", ack)
+	}
+	if !hasCall(*calls, "KILL_CLIENT 7") {
+		t.Fatalf("drain grace must be clamped to T1: %s", joined(*calls))
+	}
+	if hasCall(*calls, "KILL") {
+		t.Fatalf("a modern pooler must not receive bare KILL: %s", joined(*calls))
 	}
 }
 

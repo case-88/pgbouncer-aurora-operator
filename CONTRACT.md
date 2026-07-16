@@ -36,7 +36,7 @@ Contract v1, v2는 단순 필드 집합이 아니라 독립적인 wire dialect�
 | Desired dialect | agent 동작 |
 |---|---|
 | v1 | host file 교체 -> RELOAD |
-| v2 | host file 교체 -> PAUSE -> soft drain -> KILL -> RELOAD -> RESUME |
+| v2 | host file 교체 -> PAUSE -> soft drain -> active client 종료 -> RELOAD -> RESUME |
 
 v2-capable agent가 v1 Desired를 받으면 반드시 v1의 RELOAD 의미를
 실행한다. v1 agent에게 v2 Desired를 발행하면 안 된다.
@@ -84,6 +84,22 @@ backend port가 주입된다. 따라서 `settings.auth_file`과 database option�
 operator가 그 직전 generation을 기록한다. agent는 같은 Pod가 그 generation을
 실제로 적용했고 INI와 userlist가 모두 동일할 때만 admin `RELOAD`를 생략한다.
 구 agent는 이 필드를 무시하고 한 번 더 `RELOAD`하므로 정확성은 유지된다.
+
+`pause-kill-reload-resume`과 `pause-kill-reload-hold`의 pause phase는
+PgBouncer 버전에 따라 다음처럼 실행한다.
+
+- PgBouncer 1.24.0 이상은 drain 유예를 T1 이하로 제한한 뒤 남은
+  `cl_active`만 `KILL_CLIENT`로 반복 종료한다. `cl_waiting`을 끊는 bare
+  `KILL`은 실행하지 않는다. PAUSE가 hard timeout까지 끝나지 않으면 오류
+  Ack를 남기고 operator의 Pod reclaim으로 넘긴다.
+- PgBouncer 1.24.0 미만은 `KILL_CLIENT`가 없으므로 자연 drain을 기다린 뒤
+  T1에 bare `KILL`을 한 번 실행한다.
+- 버전을 해석할 수 없으면 파괴적인 추정을 피하고 1.24 이상 경로를
+  선택한다. 지원되지 않는 `KILL_CLIENT` 오류가 계속되면 hard timeout의
+  오류 Ack와 Pod reclaim이 수렴을 담당한다.
+
+reader host-list와 Green IP/DNS 좌표 변경은 `reload` 전용이다. reader
+Desired에는 pause/kill 계열 apply mode를 발행하지 않는다.
 
 ### Pod Ack
 
