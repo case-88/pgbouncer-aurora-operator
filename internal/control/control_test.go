@@ -5001,24 +5001,3 @@ func TestReaderSetActionProjectsOnlyWhenOrdinaryReaderOwnsMutation(t *testing.T)
 		})
 	}
 }
-
-func TestTargetCoordinateIdentitySurvivesRename(t *testing.T) {
-	ipVerified := v1alpha1.BlueGreenTargetCoordinateStatus{
-		Name: "db-1-green", Endpoint: "db-1-green.example", Port: 5432,
-		Address: "192.168.100.139", DBI: "db-GRN1",
-		CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
-	}
-	renamed := v1alpha1.BlueGreenTargetCoordinateStatus{Name: "db-1-green", Endpoint: "db-1.example", Port: 5432, DBI: "db-GRN1"}
-	if !sameTargetCoordinateIdentity(ipVerified, renamed) {
-		t.Fatal("a rename on the same DBI keeps the durable IP-verified coordinate")
-	}
-	replaced := v1alpha1.BlueGreenTargetCoordinateStatus{Name: "db-1-green", Endpoint: "db-1.example", Port: 5432, DBI: "db-OTHER"}
-	if sameTargetCoordinateIdentity(ipVerified, replaced) {
-		t.Fatal("a different DBI is a replacement, not a rename")
-	}
-	dnsOnly := ipVerified
-	dnsOnly.CoordinatePhase = v1alpha1.BlueGreenCoordinateDNSUnverified
-	if sameTargetCoordinateIdentity(dnsOnly, renamed) {
-		t.Fatal("without a verified IP a renamed endpoint is a new coordinate")
-	}
-}

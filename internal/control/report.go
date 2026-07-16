@@ -226,18 +226,7 @@ func copyTargetCoordinates(coordinates map[string]v1alpha1.BlueGreenTargetCoordi
 }
 
 func sameTargetCoordinateIdentity(a, b v1alpha1.BlueGreenTargetCoordinateStatus) bool {
-	if a.Name != b.Name || a.Port != b.Port {
-		return false
-	}
-	if a.Endpoint == b.Endpoint {
-		return true
-	}
-	// A switchover rename changes the DNS endpoint but not the physical DBI. A
-	// verified IP coordinate on the same DBI keeps its identity so the durable
-	// state (IPVerified, ActiveCoordinate) survives the rename instead of
-	// resetting to DNSUnverified — the DNS name only updates the fallback.
-	return a.CoordinatePhase == v1alpha1.BlueGreenCoordinateIPVerified &&
-		a.Address != "" && a.DBI != "" && a.DBI == b.DBI
+	return a.Name == b.Name && a.Endpoint == b.Endpoint && a.Port == b.Port
 }
 
 // targetDiscoveryMembersForReport projects SQL-discovered target members and

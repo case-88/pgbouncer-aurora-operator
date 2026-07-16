@@ -1138,19 +1138,7 @@ func targetDiscoveryMembers(cr *v1alpha1.PgBouncerAurora) (map[string]RDSInstanc
 // sameGreenProbeIdentity deliberately excludes AWS source relations. A target
 // member keeps its active coordinate while DBI, endpoint, and port are stable.
 func sameGreenProbeIdentity(coordinate v1alpha1.BlueGreenTargetCoordinateStatus, instance RDSInstance) bool {
-	if coordinate.Name == "" || coordinate.Port != instance.Port {
-		return false
-	}
-	if coordinate.Endpoint == instance.Endpoint {
-		return true
-	}
-	// A switchover renames the instance — its DNS endpoint changes — without
-	// moving the physical resource. A verified IP coordinate on the same DBI is
-	// still the same backend, so a DNS rename must not reset IP-primary probing
-	// back to the DNS name (which flaps while the rename propagates). The DNS
-	// endpoint is refreshed as the fallback candidate; the IP stays primary.
-	return coordinate.CoordinatePhase == v1alpha1.BlueGreenCoordinateIPVerified &&
-		coordinate.Address != "" && coordinate.DBI != "" && coordinate.DBI == instance.DBI
+	return coordinate.Name != "" && coordinate.Endpoint == instance.Endpoint && coordinate.Port == instance.Port
 }
 
 // probeGreen executes the selected coordinate once. A DNSUnverified mapping
