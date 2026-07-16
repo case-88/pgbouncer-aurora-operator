@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/apply"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/web"
 )
@@ -446,14 +447,12 @@ func (c *OperatorClaims) fillLeaseSpec(lease *coordinationv1.Lease, cr *v1alpha1
 // the Lease is the source of truth, so a failed status write never blocks the
 // claim — the next acquire/takeover writes it again.
 func (c *OperatorClaims) recordClaim(ctx context.Context, cr *v1alpha1.PgBouncerAurora, leaseName string, now time.Time) {
-	fresh := cr.DeepCopy()
-	base := fresh.DeepCopy()
-	fresh.Status.OperatorClaim = v1alpha1.OperatorClaimStatus{
+	claim := v1alpha1.OperatorClaimStatus{
 		OperatorID: c.OperatorID,
 		LeaseName:  leaseName,
 		ClaimedAt:  &metav1.Time{Time: now},
 	}
-	if err := c.Client.Status().Patch(ctx, fresh, client.MergeFrom(base)); err != nil {
+	if err := apply.SaveOperatorClaim(ctx, c.Client, cr, claim); err != nil {
 		log.Log.WithName("runtime.ownership").Error(err, "claim: record status.operatorClaim", "cr", cr.Name)
 	}
 	logging.Emit(log.Log.WithName("runtime.ownership").WithValues("cr", cr.Name), []logging.Event{{

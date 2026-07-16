@@ -54,6 +54,7 @@ type Decision struct {
 	Upgrade      AgentUpgradeVerdict
 	Workloads    WorkloadPlan
 	Gate         GateVerdict
+	Checkpoint   ControlCheckpoint
 	Report       v1alpha1.PgBouncerAuroraStatus
 	Events       []logging.Event
 	ReclaimPods  []ReclaimTarget
@@ -73,6 +74,7 @@ func Decide(s observe.Snapshot) Decision {
 	if s.Resource == nil {
 		return d
 	}
+	s = scopeBlueGreenEpoch(s)
 
 	health := DecideHealth(s)
 	d.Contract = DecideAgentContract(s)
@@ -142,6 +144,7 @@ func Decide(s observe.Snapshot) Decision {
 		d.Events = append(d.Events, readerEvents...)
 	}
 	d.Report = buildReport(s, d, writer, readers, blueGreen, health, fallback, readerSet)
+	d.Checkpoint = buildControlCheckpoint(d.Report)
 	d.Events = append(d.Events, reportChangeEvents(s, d.Report, writer.Suppressed)...)
 
 	d.Observation = mergeObservationRequests(
@@ -155,7 +158,7 @@ func Decide(s observe.Snapshot) Decision {
 
 // selectTopologyTransition applies the documented cross-scenario priority
 // once. It returns control facts only; CR status timestamp preservation belongs
-// to report.go.
+// to status.go.
 func selectTopologyTransition(writer WriterVerdict, readers ReaderVerdict, readerSet v1alpha1.ReaderSetStatus, blueGreen BlueGreenVerdict, fallback v1alpha1.FallbackStatus) TopologyTransition {
 	transition := TopologyTransition{
 		Scenario: v1alpha1.TransitionNone,

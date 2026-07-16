@@ -127,88 +127,49 @@ func TestRenderAgentLogFormat(t *testing.T) {
 	}
 }
 
-func TestWriteDiscoveryCacheGuardsAndIdempotency(t *testing.T) {
+func TestSaveControlCheckpointStoresDiscoveryFactsIdempotently(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).
 		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(cr).Build()
-	observedAt := time.Unix(2000, 0)
-	live := observe.DiscoveryObservation{
-		Source:     observe.DiscoverySourceLive,
-		Writer:     "db-1",
-		Readers:    []string{"db-2"},
-		Endpoints:  map[string]string{"db-1": "db-1.example", "db-2": "db-2.example"},
-		Port:       5432,
-		ObservedAt: observedAt,
+	canonicalAt := metav1.NewTime(time.Unix(2000, 0))
+	targetAt := metav1.NewTime(time.Unix(3000, 0))
+	checkpoint := control.ControlCheckpoint{
+		LastDiscovery: v1alpha1.DiscoveryStatus{
+			Writer: "db-1", Readers: []string{"db-2"},
+			Endpoints: map[string]string{"db-1": "db-1.example", "db-2": "db-2.example"},
+			Port:      5432, ObservedAt: &canonicalAt,
+		},
+		BlueGreen: v1alpha1.BlueGreenStatus{
+			DeploymentIdentifier: "bgd-target-1",
+			TargetDiscovery: &v1alpha1.BlueGreenTargetDiscoveryStatus{
+				DeploymentIdentifier: "bgd-target-1", Writer: "green-writer",
+				Readers:   []string{"green-reader"},
+				Endpoints: map[string]string{"green-writer": "green-writer.example"},
+				Port:      5432, ObservedAt: &targetAt,
+			},
+		},
 	}
-	changed, err := WriteDiscoveryCache(ctx, c, cr, live)
-	if err != nil || !changed {
-		t.Fatalf("live discovery cache write = changed %v, err %v", changed, err)
+	if err := SaveControlCheckpoint(ctx, c, cr, checkpoint); err != nil {
+		t.Fatalf("save checkpoint: %v", err)
 	}
-
-	changed, err = WriteDiscoveryCache(ctx, c, cr, live)
-	if err != nil || changed {
-		t.Fatalf("identical discovery cache write = changed %v, err %v", changed, err)
-	}
-
-	for _, blocked := range []observe.DiscoveryObservation{
-		{Source: observe.DiscoverySourceCached, Writer: "db-new", ObservedAt: observedAt.Add(time.Second)},
-		{Source: observe.DiscoverySourceLive, Writer: "db-failed", Err: "timeout", ObservedAt: observedAt.Add(time.Second)},
-		{Source: observe.DiscoverySourceLive, Readers: []string{"db-reader"}, ObservedAt: observedAt.Add(time.Second)},
-	} {
-		changed, err = WriteDiscoveryCache(ctx, c, cr, blocked)
-		if err != nil || changed {
-			t.Fatalf("blocked discovery cache write = changed %v, err %v for %+v", changed, err, blocked)
-		}
-	}
-
 	got := &v1alpha1.PgBouncerAurora{}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(cr), got); err != nil {
-		t.Fatalf("read discovery cache: %v", err)
+		t.Fatalf("read checkpoint: %v", err)
 	}
-	if got.Status.Topology.LastDiscovery.Writer != "db-1" || got.Status.Topology.LastDiscovery.ObservedAt == nil {
-		t.Fatalf("blocked write changed durable checkpoint: %+v", got.Status.Topology.LastDiscovery)
+	version := got.ResourceVersion
+	if got.Status.Topology.LastDiscovery.Writer != "db-1" ||
+		got.Status.BlueGreen.TargetDiscovery == nil || got.Status.BlueGreen.TargetDiscovery.Writer != "green-writer" {
+		t.Fatalf("checkpoint facts = %+v", got.Status)
 	}
-}
-
-func TestWriteBlueGreenTargetDiscoveryCacheGuardsAndIdentity(t *testing.T) {
-	ctx := context.Background()
-	cr := sampleCR()
-	cr.Status.BlueGreen.DeploymentIdentifier = "bgd-target-1"
-	c := fake.NewClientBuilder().WithScheme(testScheme(t)).
-		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(cr).Build()
-	observedAt := time.Unix(3000, 0)
-	live := observe.DiscoveryObservation{
-		Source:               observe.DiscoverySourceLive,
-		DeploymentIdentifier: "bgd-target-1",
-		Writer:               "green-writer",
-		Readers:              []string{"green-reader"},
-		Endpoints:            map[string]string{"green-writer": "green-writer.example"},
-		Port:                 5432,
-		ObservedAt:           observedAt,
+	if err := SaveControlCheckpoint(ctx, c, cr, checkpoint); err != nil {
+		t.Fatalf("save identical checkpoint: %v", err)
 	}
-	changed, err := WriteBlueGreenTargetDiscoveryCache(ctx, c, cr, live)
-	if err != nil || !changed {
-		t.Fatalf("live target cache write = changed %v, err %v", changed, err)
-	}
-
-	for _, blocked := range []observe.DiscoveryObservation{
-		{Source: observe.DiscoverySourceCached, DeploymentIdentifier: "bgd-target-1", Writer: "cached", ObservedAt: observedAt.Add(time.Second)},
-		{Source: observe.DiscoverySourceLive, DeploymentIdentifier: "other", Writer: "wrong-deployment", ObservedAt: observedAt.Add(time.Second)},
-		{Source: observe.DiscoverySourceLive, DeploymentIdentifier: "bgd-target-1", Writer: "failed", Err: "timeout", ObservedAt: observedAt.Add(time.Second)},
-	} {
-		changed, err = WriteBlueGreenTargetDiscoveryCache(ctx, c, cr, blocked)
-		if err != nil || changed {
-			t.Fatalf("blocked target cache write = changed %v, err %v for %+v", changed, err, blocked)
-		}
-	}
-
-	got := &v1alpha1.PgBouncerAurora{}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(cr), got); err != nil {
-		t.Fatalf("read target cache: %v", err)
+		t.Fatalf("read identical checkpoint: %v", err)
 	}
-	if got.Status.BlueGreen.TargetDiscovery == nil || got.Status.BlueGreen.TargetDiscovery.Writer != "green-writer" {
-		t.Fatalf("target checkpoint = %+v", got.Status.BlueGreen.TargetDiscovery)
+	if got.ResourceVersion != version {
+		t.Fatalf("identical checkpoint wrote status: %s -> %s", version, got.ResourceVersion)
 	}
 }
 
@@ -1074,7 +1035,7 @@ func TestEnsureAgentImagesOnlyPatchesAgentContainers(t *testing.T) {
 
 // A fast tick (100ms inside a window) re-derives the same projection over
 // and over: an unchanged status must not turn into an API write storm.
-func TestWriteStatusSkipsUnchangedProjection(t *testing.T) {
+func TestSaveAppliedStatusSkipsUnchangedProjection(t *testing.T) {
 	scheme := testScheme(t)
 	cr := sampleCR()
 	c := fake.NewClientBuilder().
@@ -1086,7 +1047,7 @@ func TestWriteStatusSkipsUnchangedProjection(t *testing.T) {
 	projected := v1alpha1.PgBouncerAuroraStatus{
 		Topology: v1alpha1.TopologyStatus{Confidence: "Confirmed", Writer: "db-1"},
 	}
-	if err := WriteStatus(context.Background(), c, cr, projected, PublishReport{Generation: 1}, PublishReport{Generation: 1}); err != nil {
+	if err := SaveAppliedStatus(context.Background(), c, cr, projected, PublishReport{Generation: 1}, PublishReport{Generation: 1}); err != nil {
 		t.Fatalf("first write: %v", err)
 	}
 	stored := &v1alpha1.PgBouncerAurora{}
@@ -1095,7 +1056,7 @@ func TestWriteStatusSkipsUnchangedProjection(t *testing.T) {
 	}
 	version := stored.ResourceVersion
 
-	if err := WriteStatus(context.Background(), c, cr, projected, PublishReport{Generation: 1}, PublishReport{Generation: 1}); err != nil {
+	if err := SaveAppliedStatus(context.Background(), c, cr, projected, PublishReport{Generation: 1}, PublishReport{Generation: 1}); err != nil {
 		t.Fatalf("second write: %v", err)
 	}
 	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sample"}, stored); err != nil {
@@ -1109,7 +1070,7 @@ func TestWriteStatusSkipsUnchangedProjection(t *testing.T) {
 	}
 }
 
-func TestWriteStatusPreservesOperatorClaim(t *testing.T) {
+func TestSaveAppliedStatusPreservesOperatorClaim(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
 	claimedAt := metav1.NewTime(time.Unix(1752300000, 0))
@@ -1127,7 +1088,7 @@ func TestWriteStatusPreservesOperatorClaim(t *testing.T) {
 	projected := v1alpha1.PgBouncerAuroraStatus{
 		Topology: v1alpha1.TopologyStatus{Confidence: "Confirmed", Writer: "db-1"},
 	}
-	if err := WriteStatus(ctx, c, cr, projected, PublishReport{}, PublishReport{}); err != nil {
+	if err := SaveAppliedStatus(ctx, c, cr, projected, PublishReport{}, PublishReport{}); err != nil {
 		t.Fatalf("write status: %v", err)
 	}
 	stored := &v1alpha1.PgBouncerAurora{}
@@ -1139,6 +1100,52 @@ func TestWriteStatusPreservesOperatorClaim(t *testing.T) {
 		stored.Status.OperatorClaim.ClaimedAt == nil ||
 		!stored.Status.OperatorClaim.ClaimedAt.Time.Equal(claimedAt.Time) {
 		t.Fatalf("full status write erased operator claim: %+v", stored.Status.OperatorClaim)
+	}
+}
+
+func TestSaveAppliedStatusPreservesFreshControlCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	cr.Status.Topology.LastDiscovery.Writer = "fresh-discovery"
+	cr.Status.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{
+		"fresh-reader": {Phase: v1alpha1.HealthHealthy},
+	}
+	cr.Status.BlueGreen = v1alpha1.BlueGreenStatus{
+		DeploymentIdentifier: "bgd-fresh",
+		Source:               "fresh-source.example",
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(testScheme(t)).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(cr).
+		Build()
+
+	staleReport := v1alpha1.PgBouncerAuroraStatus{
+		Topology: v1alpha1.TopologyStatus{
+			Writer:        "display-writer",
+			LastDiscovery: v1alpha1.DiscoveryStatus{Writer: "stale-discovery"},
+		},
+		BlueGreen: v1alpha1.BlueGreenStatus{
+			Phase:                v1alpha1.BlueGreenPrepared,
+			DeploymentIdentifier: "bgd-stale",
+			Source:               "stale-source.example",
+		},
+	}
+	if err := SaveAppliedStatus(ctx, c, cr, staleReport, PublishReport{}, PublishReport{}); err != nil {
+		t.Fatalf("save applied status: %v", err)
+	}
+	stored := &v1alpha1.PgBouncerAurora{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(cr), stored); err != nil {
+		t.Fatalf("read saved status: %v", err)
+	}
+	if stored.Status.Topology.Writer != "display-writer" || stored.Status.BlueGreen.Phase != v1alpha1.BlueGreenPrepared {
+		t.Fatalf("report-owned display fields were not saved: %+v", stored.Status)
+	}
+	if stored.Status.Topology.LastDiscovery.Writer != "fresh-discovery" ||
+		stored.Status.Topology.Health["fresh-reader"].Phase != v1alpha1.HealthHealthy ||
+		stored.Status.BlueGreen.DeploymentIdentifier != "bgd-fresh" ||
+		stored.Status.BlueGreen.Source != "fresh-source.example" {
+		t.Fatalf("applied status overwrote fresh checkpoint fields: %+v", stored.Status)
 	}
 }
 
@@ -1164,23 +1171,27 @@ func TestStatusWritersRejectSameNameReplacement(t *testing.T) {
 	}
 
 	t.Run("rds cache", func(t *testing.T) {
-		_, err := WriteRDSCache(ctx, newClient(), observed, observe.RDSObservation{
+		_, err := SaveRDSCache(ctx, newClient(), observed, observe.RDSObservation{
 			Outcome: observe.RDSOutcomeSuccess,
 			Writer:  "db-1",
 		})
 		wantReplacementError(t, err)
 	})
 	t.Run("checkpoint", func(t *testing.T) {
-		err := WriteCheckpoint(ctx, newClient(), observed, v1alpha1.PgBouncerAuroraStatus{})
+		err := SaveControlCheckpoint(ctx, newClient(), observed, control.ControlCheckpoint{})
 		wantReplacementError(t, err)
 	})
 	t.Run("final status", func(t *testing.T) {
-		err := WriteStatus(ctx, newClient(), observed, v1alpha1.PgBouncerAuroraStatus{}, PublishReport{}, PublishReport{})
+		err := SaveAppliedStatus(ctx, newClient(), observed, v1alpha1.PgBouncerAuroraStatus{}, PublishReport{}, PublishReport{})
+		wantReplacementError(t, err)
+	})
+	t.Run("operator claim", func(t *testing.T) {
+		err := SaveOperatorClaim(ctx, newClient(), observed, v1alpha1.OperatorClaimStatus{OperatorID: "operator-a"})
 		wantReplacementError(t, err)
 	})
 }
 
-func TestRDSCacheAndStatusWritesPreserveEachOther(t *testing.T) {
+func TestRDSCacheAndAppliedStatusSavesPreserveEachOther(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
 	c := fake.NewClientBuilder().
@@ -1196,14 +1207,14 @@ func TestRDSCacheAndStatusWritesPreserveEachOther(t *testing.T) {
 			"db-1": {DBI: "db-ONE", Endpoint: "db-1.rds", Port: 5432},
 		},
 	}
-	if _, err := WriteRDSCache(ctx, c, cr, first); err != nil {
+	if _, err := SaveRDSCache(ctx, c, cr, first); err != nil {
 		t.Fatalf("write first rds cache: %v", err)
 	}
 
 	projected := v1alpha1.PgBouncerAuroraStatus{
 		Topology: v1alpha1.TopologyStatus{Confidence: "Confirmed", Writer: "db-1"},
 	}
-	if err := WriteStatus(ctx, c, cr, projected, PublishReport{}, PublishReport{}); err != nil {
+	if err := SaveAppliedStatus(ctx, c, cr, projected, PublishReport{}, PublishReport{}); err != nil {
 		t.Fatalf("write full status after cache: %v", err)
 	}
 
@@ -1224,7 +1235,7 @@ func TestRDSCacheAndStatusWritesPreserveEachOther(t *testing.T) {
 			"db-2": {DBI: "db-TWO", Endpoint: "db-2.rds", Port: 5432},
 		},
 	}
-	if _, err := WriteRDSCache(ctx, c, stored, second); err != nil {
+	if _, err := SaveRDSCache(ctx, c, stored, second); err != nil {
 		t.Fatalf("write second rds cache: %v", err)
 	}
 	if err := c.Get(ctx, key, stored); err != nil {
@@ -1233,6 +1244,51 @@ func TestRDSCacheAndStatusWritesPreserveEachOther(t *testing.T) {
 	if stored.Status.Topology.Writer != "db-1" || stored.Status.RDS.ClusterWriter != "db-2" ||
 		stored.Status.RDS.Instances["db-2"].DBI != "db-TWO" {
 		t.Fatalf("cache patch erased full status: %+v", stored.Status)
+	}
+}
+
+func TestSaveControlCheckpointRetriesConflictAndPreservesConcurrentRDS(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	base := fake.NewClientBuilder().
+		WithScheme(testScheme(t)).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(cr).
+		Build()
+	patches := 0
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, inner client.Client, subresource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			patches++
+			if patches == 1 {
+				concurrent := &v1alpha1.PgBouncerAurora{}
+				if err := base.Get(ctx, client.ObjectKeyFromObject(cr), concurrent); err != nil {
+					return err
+				}
+				concurrent.Status.RDS.ClusterWriter = "db-concurrent"
+				if err := base.Status().Update(ctx, concurrent); err != nil {
+					return err
+				}
+				return apierrors.NewConflict(v1alpha1.GroupVersion.WithResource("pgbouncerauroras").GroupResource(), obj.GetName(), errors.New("concurrent status write"))
+			}
+			return inner.SubResource(subresource).Patch(ctx, obj, patch, opts...)
+		},
+	})
+
+	checkpoint := control.ControlCheckpoint{
+		LastDiscovery: v1alpha1.DiscoveryStatus{Writer: "db-checkpoint"},
+	}
+	if err := SaveControlCheckpoint(ctx, c, cr, checkpoint); err != nil {
+		t.Fatalf("save checkpoint after conflict: %v", err)
+	}
+	if patches != 2 {
+		t.Fatalf("status patch attempts = %d, want 2", patches)
+	}
+	stored := &v1alpha1.PgBouncerAurora{}
+	if err := base.Get(ctx, client.ObjectKeyFromObject(cr), stored); err != nil {
+		t.Fatalf("read saved status: %v", err)
+	}
+	if stored.Status.Topology.LastDiscovery.Writer != "db-checkpoint" || stored.Status.RDS.ClusterWriter != "db-concurrent" {
+		t.Fatalf("retry lost an owned status field: %+v", stored.Status)
 	}
 }
 
@@ -1658,24 +1714,24 @@ func TestApplyRejectsInvalidConfigBeforeCheckpoint(t *testing.T) {
 	}
 }
 
-func TestWriteCheckpointPreservesDisplayPhases(t *testing.T) {
+func TestSaveControlCheckpointPreservesDisplayPhases(t *testing.T) {
 	cr := sampleCR()
 	cr.Status.Failover.Phase = v1alpha1.FailoverStable
 	cr.Status.BlueGreen.Phase = v1alpha1.BlueGreenSettling
-	projected := cr.Status
-	projected.Failover = v1alpha1.FailoverStatus{
+	checkpoint := control.ControlCheckpoint{}
+	checkpoint.Failover = v1alpha1.FailoverStatus{
 		Phase:     v1alpha1.FailoverSwitching,
 		OldWriter: "db-0",
 		NewWriter: "db-1",
 	}
-	projected.BlueGreen = v1alpha1.BlueGreenStatus{
+	checkpoint.BlueGreen = v1alpha1.BlueGreenStatus{
 		Phase:               v1alpha1.BlueGreenCompleted,
 		Source:              "db-0.example",
 		CommittedCoordinate: "db-0-green.example",
 	}
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithStatusSubresource(cr).WithObjects(cr).Build()
 
-	if err := WriteCheckpoint(context.Background(), c, cr, projected); err != nil {
+	if err := SaveControlCheckpoint(context.Background(), c, cr, checkpoint); err != nil {
 		t.Fatalf("write checkpoint: %v", err)
 	}
 	stored := &v1alpha1.PgBouncerAurora{}
@@ -1687,6 +1743,57 @@ func TestWriteCheckpointPreservesDisplayPhases(t *testing.T) {
 	}
 	if stored.Status.Failover.NewWriter != "db-1" || stored.Status.BlueGreen.CommittedCoordinate != "db-0-green.example" {
 		t.Fatalf("checkpoint dropped durable command facts: failover=%+v blueGreen=%+v", stored.Status.Failover, stored.Status.BlueGreen)
+	}
+}
+
+func TestApplyPublishFailureKeepsCheckpointWithoutAdvancingDisplayPhase(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	cr.Status.Failover.Phase = v1alpha1.FailoverStable
+	base := fake.NewClientBuilder().
+		WithScheme(testScheme(t)).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(cr).
+		Build()
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		Create: func(ctx context.Context, inner client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if configMap, ok := obj.(*corev1.ConfigMap); ok && configMap.Name == "sample-writer" {
+				return errors.New("injected writer publish failure")
+			}
+			return inner.Create(ctx, obj, opts...)
+		},
+	})
+	checkpoint := control.ControlCheckpoint{
+		Failover: v1alpha1.FailoverStatus{
+			Phase:     v1alpha1.FailoverSwitching,
+			OldWriter: "db-0",
+			NewWriter: "db-1",
+		},
+	}
+	report := cr.Status
+	report.Failover = checkpoint.Failover
+	writerDesired := readerDesired()
+	writerDesired.Role = contract.RoleWriter
+	writerDesired.BackendHosts = []string{"db-1.example"}
+	decision := control.Decision{
+		Checkpoint: checkpoint,
+		Report:     report,
+		Writer:     control.RoleTarget{Publish: true, Desired: writerDesired},
+	}
+
+	err := Apply(ctx, c, cr, decision)
+	if err == nil || !strings.Contains(err.Error(), "injected writer publish failure") {
+		t.Fatalf("apply error = %v", err)
+	}
+	stored := &v1alpha1.PgBouncerAurora{}
+	if err := base.Get(ctx, client.ObjectKeyFromObject(cr), stored); err != nil {
+		t.Fatalf("read checkpointed CR: %v", err)
+	}
+	if stored.Status.Failover.Phase != v1alpha1.FailoverStable {
+		t.Fatalf("failed apply advanced display phase to %s", stored.Status.Failover.Phase)
+	}
+	if stored.Status.Failover.OldWriter != "db-0" || stored.Status.Failover.NewWriter != "db-1" {
+		t.Fatalf("failed apply lost durable checkpoint: %+v", stored.Status.Failover)
 	}
 }
 

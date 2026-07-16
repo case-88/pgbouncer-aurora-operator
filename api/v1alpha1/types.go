@@ -728,14 +728,17 @@ type FailoverStatus struct {
 // (the status exception the streaks use — phase stays display-only):
 // SwitchedAt clocks the 30s RESUME give-up.
 type BlueGreenStatus struct {
-	Phase                             BlueGreenPhase      `json:"phase,omitempty"`
-	DeploymentIdentifier              string              `json:"deploymentIdentifier,omitempty"`
-	LastCompletedDeploymentIdentifier string              `json:"lastCompletedDeploymentIdentifier,omitempty"`
-	Source                            string              `json:"source,omitempty"`
-	ConfirmedAt                       *metav1.Time        `json:"confirmedAt,omitempty"`
-	CommittedCoordinate               string              `json:"committedCoordinate,omitempty"`
-	ReturnMode                        BlueGreenReturnMode `json:"returnMode,omitempty"`
-	SwitchedAt                        *metav1.Time        `json:"switchedAt,omitempty"`
+	Phase                             BlueGreenPhase `json:"phase,omitempty"`
+	DeploymentIdentifier              string         `json:"deploymentIdentifier,omitempty"`
+	LastCompletedDeploymentIdentifier string         `json:"lastCompletedDeploymentIdentifier,omitempty"`
+	// CompletionSource records which deployment-scoped evidence closed the
+	// epoch. It is audit-only and never drives a later decision.
+	CompletionSource    string              `json:"completionSource,omitempty"`
+	Source              string              `json:"source,omitempty"`
+	ConfirmedAt         *metav1.Time        `json:"confirmedAt,omitempty"`
+	CommittedCoordinate string              `json:"committedCoordinate,omitempty"`
+	ReturnMode          BlueGreenReturnMode `json:"returnMode,omitempty"`
+	SwitchedAt          *metav1.Time        `json:"switchedAt,omitempty"`
 	// TargetCoordinates is the target-member keyed active-coordinate state.
 	// Its identity is DBI+endpoint+port and never includes an AWS source pair.
 	TargetCoordinates []BlueGreenTargetCoordinateStatus `json:"targetCoordinates,omitempty"`
@@ -763,10 +766,13 @@ type BlueGreenTargetDiscoveryStatus struct {
 // SQL metadata function. RawStatus preserves an unrecognized Aurora value;
 // Error is populated only for the Error state.
 type BlueGreenMetadataFuncStatus struct {
-	State      BlueGreenMetadataFuncState `json:"state"`
-	RawStatus  string                     `json:"rawStatus,omitempty"`
-	Error      string                     `json:"error,omitempty"`
-	ObservedAt *metav1.Time               `json:"observedAt,omitempty"`
+	// DeploymentIdentifier binds this identity-less SQL result to the RDS
+	// deployment epoch in which it was observed.
+	DeploymentIdentifier string                     `json:"deploymentIdentifier,omitempty"`
+	State                BlueGreenMetadataFuncState `json:"state"`
+	RawStatus            string                     `json:"rawStatus,omitempty"`
+	Error                string                     `json:"error,omitempty"`
+	ObservedAt           *metav1.Time               `json:"observedAt,omitempty"`
 }
 
 // BlueGreenImmediateAttemptStatus is the durable one-shot budget record for one

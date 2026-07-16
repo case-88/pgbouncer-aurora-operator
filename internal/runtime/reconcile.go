@@ -89,20 +89,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if _, cacheErr := apply.WriteDiscoveryCache(ctx, r.applyClient(), cr, snapshot.Discovery); cacheErr != nil {
-		log.FromContext(ctx).Error(cacheErr, "write discovery cache")
-	}
-	if _, cacheErr := apply.WriteBlueGreenTargetDiscoveryCache(ctx, r.applyClient(), cr, snapshot.BlueGreenTargetDiscovery); cacheErr != nil {
-		log.FromContext(ctx).Error(cacheErr, "write target discovery cache")
-	}
-
 	// The one judgment call, then the one execution call. apply.Apply runs
 	// the Decision's ordered, durable steps; nothing here looks at the
 	// snapshot or assembles scenario order.
 	decision := control.Decide(snapshot)
 	reconcileLogger := log.FromContext(ctx)
 	rdsLogger := log.Log.WithName("observe.rds").WithValues("cr", cr.Name)
-	cacheWrite, cacheErr := apply.WriteRDSCache(ctx, r.applyClient(), cr, snapshot.RDS)
+	cacheWrite, cacheErr := apply.SaveRDSCache(ctx, r.applyClient(), cr, snapshot.RDS)
 	if cacheErr != nil {
 		// RDS cache persistence is supplementary. The current observation still
 		// reaches pure control, and a failure to cache it must not stall a

@@ -229,7 +229,7 @@ func (w *RDSWorker) observeAndWriteBatch(ctx context.Context, current []*v1alpha
 			continue
 		}
 		logger := log.Log.WithName("observe.rds").WithValues("cr", key.Name)
-		cacheWrite, err := apply.WriteRDSCache(ctx, w.Client, cr, observation)
+		cacheWrite, err := apply.SaveRDSCache(ctx, w.Client, cr, observation)
 		if err != nil {
 			logger.Error(err, "rds worker: write cache")
 			continue

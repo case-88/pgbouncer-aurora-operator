@@ -14,6 +14,18 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
+// ControlCheckpoint is the durable decision input that must survive before
+// apply performs any child-resource side effect. Display-only phases and
+// published generations deliberately stay in Report.
+type ControlCheckpoint struct {
+	LastDiscovery v1alpha1.DiscoveryStatus
+	Health        map[string]v1alpha1.InstanceHealthStatus
+	Streaks       v1alpha1.StreaksStatus
+	Failover      v1alpha1.FailoverStatus
+	BlueGreen     v1alpha1.BlueGreenStatus
+	AgentUpgrade  v1alpha1.AgentUpgradeStatus
+}
+
 // buildReport composes the complete CR status from already-decided verdicts.
 // apply only stamps published generations on top of this projection.
 func buildReport(s observe.Snapshot, d Decision, writer WriterVerdict, readers ReaderVerdict, blueGreen BlueGreenVerdict, health HealthVerdict, fallback v1alpha1.FallbackStatus, readerSet v1alpha1.ReaderSetStatus) v1alpha1.PgBouncerAuroraStatus {
@@ -28,6 +40,7 @@ func buildReport(s observe.Snapshot, d Decision, writer WriterVerdict, readers R
 			Readers:        cachedReaders,
 			PendingReaders: readers.Pending,
 			Conflicts:      append([]string(nil), reportedEvidence.Conflicts...),
+			LastDiscovery:  reportDiscoveryCheckpoint(s),
 			Health:         reportTopologyHealth(health, cachedWriter, cachedReaders, writer, reportedBlueGreen, blueGreen),
 			Streaks:        readers.Streaks,
 		},
@@ -50,20 +63,55 @@ func buildReport(s observe.Snapshot, d Decision, writer WriterVerdict, readers R
 	}
 }
 
+// buildControlCheckpoint selects only control-owned durable inputs from the
+// complete report. apply/save.go owns their persistence contract.
+func buildControlCheckpoint(report v1alpha1.PgBouncerAuroraStatus) ControlCheckpoint {
+	var copied v1alpha1.PgBouncerAuroraStatus
+	report.DeepCopyInto(&copied)
+	return ControlCheckpoint{
+		LastDiscovery: copied.Topology.LastDiscovery,
+		Health:        copied.Topology.Health,
+		Streaks:       copied.Topology.Streaks,
+		Failover:      copied.Failover,
+		BlueGreen:     copied.BlueGreen,
+		AgentUpgrade:  copied.AgentUpgrade,
+	}
+}
+
+// reportDiscoveryCheckpoint advances canonical SQL truth only from a complete
+// live discovery pass. Cached, skipped, failed, and timestamp-less passes keep
+// the prior checkpoint unchanged.
+func reportDiscoveryCheckpoint(s observe.Snapshot) v1alpha1.DiscoveryStatus {
+	prior := s.Resource.Status.Topology.LastDiscovery
+	if s.Discovery.Source != observe.DiscoverySourceLive || s.Discovery.Err != "" ||
+		s.Discovery.Writer == "" || s.Discovery.ObservedAt.IsZero() {
+		return prior
+	}
+	observedAt := metav1.NewTime(s.Discovery.ObservedAt)
+	return v1alpha1.DiscoveryStatus{
+		Writer:     s.Discovery.Writer,
+		Readers:    append([]string(nil), s.Discovery.Readers...),
+		Endpoints:  copyNameMap(s.Discovery.Endpoints),
+		Port:       s.Discovery.Port,
+		ObservedAt: &observedAt,
+	}
+}
+
 // reportBlueGreen projects the decided scenario and its durable facts without
 // reinterpreting RDS inventory, SQL roles, or monitor coordinates.
 func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict, health HealthVerdict) v1alpha1.BlueGreenStatus {
-	s = blueGreenReportSnapshot(s, bg.DeploymentIdentifier)
 	status := v1alpha1.BlueGreenStatus{
 		Phase:                             bg.Phase,
 		DeploymentIdentifier:              bg.DeploymentIdentifier,
 		LastCompletedDeploymentIdentifier: bg.LastCompletedDeploymentIdentifier,
+		CompletionSource:                  bg.CompletionSource,
 		Source:                            bg.Source,
 		CommittedCoordinate:               bg.Committed,
 		ReturnMode:                        bg.ReturnMode,
 		TargetCoordinates:                 reportTargetCoordinates(s, health),
 		ImmediateAttempt:                  bg.ImmediateAttempt,
 		MetadataFunc:                      reportMetadataFunc(s),
+		TargetDiscovery:                   reportTargetDiscovery(s, bg.DeploymentIdentifier),
 	}
 	if !bg.ConfirmedAt.IsZero() {
 		confirmedAt := metav1.NewTime(bg.ConfirmedAt)
@@ -76,24 +124,48 @@ func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict, health HealthVerdi
 	return status
 }
 
-// blueGreenReportSnapshot removes subordinate facts from a previous deployment
-// before report helpers preserve anything. DeploymentIdentifier is the single
-// scope owner; only LastCompletedDeploymentIdentifier may cross that boundary.
-func blueGreenReportSnapshot(s observe.Snapshot, deploymentID string) observe.Snapshot {
-	if !blueGreenDeploymentChanged(s, deploymentID) {
-		return s
+// reportTargetDiscovery advances target SQL truth only from a complete live
+// observation scoped to the current deployment epoch.
+func reportTargetDiscovery(s observe.Snapshot, deploymentID string) *v1alpha1.BlueGreenTargetDiscoveryStatus {
+	var prior *v1alpha1.BlueGreenTargetDiscoveryStatus
+	if current := s.Resource.Status.BlueGreen.TargetDiscovery; current != nil &&
+		current.DeploymentIdentifier == deploymentID {
+		prior = copyTargetDiscoveryStatus(current)
 	}
-	s.Resource = s.Resource.DeepCopy()
-	s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
-		DeploymentIdentifier:              deploymentID,
-		LastCompletedDeploymentIdentifier: s.Resource.Status.BlueGreen.LastCompletedDeploymentIdentifier,
+	observation := s.BlueGreenTargetDiscovery
+	if observation.Source != observe.DiscoverySourceLive || observation.Err != "" ||
+		observation.Writer == "" || observation.ObservedAt.IsZero() ||
+		observation.DeploymentIdentifier == "" || observation.DeploymentIdentifier != deploymentID {
+		return prior
 	}
-	return s
+	observedAt := metav1.NewTime(observation.ObservedAt)
+	return &v1alpha1.BlueGreenTargetDiscoveryStatus{
+		DeploymentIdentifier: observation.DeploymentIdentifier,
+		Writer:               observation.Writer,
+		Readers:              append([]string(nil), observation.Readers...),
+		Endpoints:            copyNameMap(observation.Endpoints),
+		Port:                 observation.Port,
+		ObservedAt:           &observedAt,
+	}
+}
+
+func copyTargetDiscoveryStatus(current *v1alpha1.BlueGreenTargetDiscoveryStatus) *v1alpha1.BlueGreenTargetDiscoveryStatus {
+	if current == nil {
+		return nil
+	}
+	copied := *current
+	copied.Readers = append([]string(nil), current.Readers...)
+	copied.Endpoints = copyNameMap(current.Endpoints)
+	if current.ObservedAt != nil {
+		copied.ObservedAt = current.ObservedAt.DeepCopy()
+	}
+	return &copied
 }
 
 // reportMetadataFunc advances the durable metadata function state only from a
 // successful live SQL attempt and preserves the prior state on every other pass.
 func reportMetadataFunc(s observe.Snapshot) *v1alpha1.BlueGreenMetadataFuncStatus {
+	deploymentID := effectiveGreenView(s).DeploymentIdentifier
 	var prior *v1alpha1.BlueGreenMetadataFuncStatus
 	if s.Resource != nil && s.Resource.Status.BlueGreen.MetadataFunc != nil {
 		value := *s.Resource.Status.BlueGreen.MetadataFunc
@@ -101,14 +173,23 @@ func reportMetadataFunc(s observe.Snapshot) *v1alpha1.BlueGreenMetadataFuncStatu
 			observed := *value.ObservedAt
 			value.ObservedAt = &observed
 		}
-		prior = &value
+		if value.DeploymentIdentifier == "" || value.DeploymentIdentifier == deploymentID {
+			prior = &value
+		}
 	}
 	check := s.Discovery.MetadataFunc
 	if !s.Discovery.DiscoveryAttemptedLive() || s.Discovery.Err != "" || !check.Checked {
 		return prior
 	}
 	next := &v1alpha1.BlueGreenMetadataFuncStatus{
-		State: classifyMetadataFunc(check), RawStatus: check.Status, Error: check.Err,
+		DeploymentIdentifier: deploymentID,
+		State:                classifyMetadataFunc(check),
+		RawStatus:            check.Status,
+		Error:                check.Err,
+	}
+	if next.State == v1alpha1.BlueGreenMetadataFuncCompleted &&
+		!metadataFuncCompletionBelongsTo(s, deploymentID) {
+		return prior
 	}
 	if prior != nil && prior.State == v1alpha1.BlueGreenMetadataFuncCompleted &&
 		sameMetadataFuncDeployment(s) && next.State != v1alpha1.BlueGreenMetadataFuncCompleted {
@@ -134,7 +215,8 @@ func sameMetadataFuncDeployment(s observe.Snapshot) bool {
 // sameMetadataFuncStatus compares semantic metadata function output while
 // deliberately ignoring its observation timestamp.
 func sameMetadataFuncStatus(a, b v1alpha1.BlueGreenMetadataFuncStatus) bool {
-	return a.State == b.State && a.RawStatus == b.RawStatus && a.Error == b.Error
+	return a.DeploymentIdentifier == b.DeploymentIdentifier &&
+		a.State == b.State && a.RawStatus == b.RawStatus && a.Error == b.Error
 }
 
 // reportTargetCoordinates projects the durable active coordinate for every

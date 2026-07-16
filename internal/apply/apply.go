@@ -38,7 +38,7 @@ func Apply(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, d
 	//    process dies after this and before the publish, the next pass sees
 	//    the open window and re-issues the payload it owes (never a reload
 	//    where a hold was owed). Deduped, so steady passes write nothing.
-	if err := WriteCheckpoint(ctx, c, cr, decision.Report); err != nil {
+	if err := SaveControlCheckpoint(ctx, c, cr, decision.Checkpoint); err != nil {
 		return err
 	}
 
@@ -74,7 +74,7 @@ func Apply(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, d
 	}
 
 	// 5. Write the full projection with the published generations stamped.
-	return WriteStatus(ctx, c, cr, decision.Report, writerReport, readerReport)
+	return SaveAppliedStatus(ctx, c, cr, decision.Report, writerReport, readerReport)
 }
 
 // ReclaimPods deletes the target Pods (T2 reclaim), each guarded by a UID

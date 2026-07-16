@@ -2427,11 +2427,11 @@ func TestBlueGreenNewDeploymentClearsPriorDeploymentFactsBeforeWatchPass(t *test
 		}
 	})
 
-	first := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if first.Phase != v1alpha1.BlueGreenPrepared {
-		t.Fatalf("first pass phase = %s, want Prepared", first.Phase)
+	first := Decide(s)
+	if first.Report.BlueGreen.Phase != v1alpha1.BlueGreenPrepared {
+		t.Fatalf("first pass phase = %s, want Prepared", first.Report.BlueGreen.Phase)
 	}
-	reported := reportBlueGreen(s, first, DecideHealth(s))
+	reported := first.Report.BlueGreen
 	if reported.DeploymentIdentifier != "bgd-new" || reported.MetadataFunc != nil || reported.TargetDiscovery != nil ||
 		len(reported.TargetCoordinates) != 0 || reported.ImmediateAttempt != nil {
 		t.Fatalf("new deployment inherited old subordinate facts: %+v", reported)
@@ -2441,9 +2441,61 @@ func TestBlueGreenNewDeploymentClearsPriorDeploymentFactsBeforeWatchPass(t *test
 	// production. No live metadata function result is available in this pass.
 	s.Resource.Status.BlueGreen = reported
 	s.Discovery = observe.DiscoveryObservation{Source: observe.DiscoverySourceCached}
-	second := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if second.Phase != v1alpha1.BlueGreenPrepared || second.DeploymentIdentifier != "bgd-new" {
-		t.Fatalf("watch pass reused old completion: %+v", second)
+	second := Decide(s)
+	if second.Report.BlueGreen.Phase != v1alpha1.BlueGreenPrepared || second.Report.BlueGreen.DeploymentIdentifier != "bgd-new" {
+		t.Fatalf("watch pass reused old completion: %+v", second.Report.BlueGreen)
+	}
+}
+
+func TestBlueGreenRepairsMixedDeploymentScope(t *testing.T) {
+	oldObserved := metav1.NewTime(time.Unix(1752300000, 0))
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		// Reproduce the live corrupt state: the RDS deployment identity advanced,
+		// but every subordinate lifecycle fact still belongs to the deployment
+		// recorded by LastCompletedDeploymentIdentifier.
+		s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
+			Phase:                             v1alpha1.BlueGreenCompleted,
+			DeploymentIdentifier:              "bgd-new",
+			LastCompletedDeploymentIdentifier: "bgd-old",
+			MetadataFunc: &v1alpha1.BlueGreenMetadataFuncStatus{
+				State: v1alpha1.BlueGreenMetadataFuncCompleted, RawStatus: blueGreenCompleted, ObservedAt: &oldObserved,
+			},
+			TargetCoordinates: []v1alpha1.BlueGreenTargetCoordinateStatus{{
+				Name: "old-green", Endpoint: "old-green.example", Port: 5432, Address: "192.0.2.10",
+			}},
+			TargetDiscovery: &v1alpha1.BlueGreenTargetDiscoveryStatus{
+				DeploymentIdentifier: "bgd-old", Writer: "old-green",
+				Endpoints: map[string]string{"old-green": "old-green.example"}, Port: 5432, ObservedAt: &oldObserved,
+			},
+			ImmediateAttempt: &v1alpha1.BlueGreenImmediateAttemptStatus{DeploymentIdentifier: "bgd-old"},
+		}
+		view := blueGreenView("AVAILABLE")
+		view.DeploymentIdentifier = "bgd-new"
+		s.RDS.BlueGreen = view
+		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{
+			Checked: true, Capable: true, Status: blueGreenCompleted,
+		}
+	})
+	// writerSnapshot normally seeds target SQL from the RDS test fixture. The
+	// live failure never started target discovery, so retain only the stale
+	// previous-deployment checkpoint here.
+	s.BlueGreenTargetDiscovery = observe.DiscoveryObservation{}
+	s.Resource.Status.BlueGreen.TargetDiscovery = &v1alpha1.BlueGreenTargetDiscoveryStatus{
+		DeploymentIdentifier: "bgd-old", Writer: "old-green",
+		Endpoints: map[string]string{"old-green": "old-green.example"}, Port: 5432, ObservedAt: &oldObserved,
+	}
+
+	decision := Decide(s)
+	if decision.Report.BlueGreen.Phase != v1alpha1.BlueGreenPrepared ||
+		decision.Report.BlueGreen.DeploymentIdentifier != "bgd-new" ||
+		!decision.Observation.TargetDiscoveryNext {
+		t.Fatalf("mixed deployment scope must restart Prepared observation: %+v", decision.Report.BlueGreen)
+	}
+	reported := decision.Report.BlueGreen
+	if reported.DeploymentIdentifier != "bgd-new" || reported.LastCompletedDeploymentIdentifier != "bgd-old" ||
+		reported.MetadataFunc != nil || reported.TargetDiscovery != nil || len(reported.TargetCoordinates) != 0 ||
+		reported.ImmediateAttempt != nil {
+		t.Fatalf("mixed deployment scope retained subordinate facts: %+v", reported)
 	}
 }
 
@@ -3968,6 +4020,10 @@ func TestMetadataFuncLifecycleVocabularyAndCompletedLatch(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.raw, func(t *testing.T) {
 			s := writerSnapshot(func(s *observe.Snapshot) {
+				if tt.want == v1alpha1.BlueGreenMetadataFuncCompleted {
+					s.Resource.Status.BlueGreen.DeploymentIdentifier = "bgd-test-1"
+					s.Resource.Status.BlueGreen.Source = "db-1.abc.example"
+				}
 				s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: tt.raw}
 			})
 			got := reportMetadataFunc(s)
@@ -3980,13 +4036,59 @@ func TestMetadataFuncLifecycleVocabularyAndCompletedLatch(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.Resource.Status.BlueGreen.DeploymentIdentifier = "bgd-test-1"
 		s.Resource.Status.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
-			State: v1alpha1.BlueGreenMetadataFuncCompleted, RawStatus: blueGreenCompleted,
+			DeploymentIdentifier: "bgd-test-1",
+			State:                v1alpha1.BlueGreenMetadataFuncCompleted,
+			RawStatus:            blueGreenCompleted,
 		}
 		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Err: "metadata unavailable after completion"}
 	})
 	got := reportMetadataFunc(s)
 	if got == nil || got.State != v1alpha1.BlueGreenMetadataFuncCompleted {
 		t.Fatalf("a completed deployment must ignore a later metadataFunc error: %+v", got)
+	}
+}
+
+func TestBlueGreenCompletedEpochRecoveryRequiresLiveCanonicalSQL(t *testing.T) {
+	build := func(live bool) observe.Snapshot {
+		return writerSnapshot(func(s *observe.Snapshot) {
+			s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{DeploymentIdentifier: "bgd-test-1"}
+			s.RDS = observe.RDSObservation{
+				Outcome: observe.RDSOutcomeSuccess,
+				BlueGreen: observe.BlueGreenObservation{
+					DeploymentIdentifier: "bgd-test-1",
+					Checked:              true,
+					Exists:               true,
+					Status:               blueGreenCompleted,
+				},
+			}
+			if !live {
+				s.Discovery = observe.DiscoveryObservation{Source: observe.DiscoverySourceCached}
+				return
+			}
+			s.Discovery = observe.DiscoveryObservation{
+				Ran: true, Source: observe.DiscoverySourceLive, ObservedAt: s.Now,
+				Writer: "db-1", Readers: []string{"db-0"},
+				Endpoints: map[string]string{"db-1": "db-1.abc.example", "db-0": "db-0.abc.example"},
+				Port:      5432,
+			}
+		})
+	}
+
+	withoutSQL := Decide(build(false))
+	if withoutSQL.Report.BlueGreen.Phase == v1alpha1.BlueGreenCompleted {
+		t.Fatalf("RDS completion alone must not recover an unseen epoch: %+v", withoutSQL.Report.BlueGreen)
+	}
+
+	withSQL := Decide(build(true))
+	if withSQL.Report.BlueGreen.Phase != v1alpha1.BlueGreenCompleted ||
+		withSQL.Report.BlueGreen.LastCompletedDeploymentIdentifier != "bgd-test-1" ||
+		withSQL.Report.BlueGreen.CompletionSource != completionStartupRDS {
+		t.Fatalf("live canonical SQL must recover the completed epoch once: %+v", withSQL.Report.BlueGreen)
+	}
+	for role, target := range map[string]RoleTarget{"writer": withSQL.Writer, "reader": withSQL.Reader} {
+		if target.Desired.ApplyMode == contract.ApplyModeSwitch || target.Desired.ApplyMode == contract.ApplyModeResume {
+			t.Fatalf("startup recovery replayed a destructive %s transition: %+v", role, target)
+		}
 	}
 }
 

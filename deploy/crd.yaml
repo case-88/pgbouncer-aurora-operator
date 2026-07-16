@@ -5233,8 +5233,14 @@ spec:
                     type: object
                   lastCompletedDeploymentIdentifier:
                     type: string
+                  completionSource:
+                    description: CompletionSource records which deployment-scoped evidence closed the epoch. It is audit-only and never drives a later decision.
+                    type: string
                   metadataFunc:
                     properties:
+                      deploymentIdentifier:
+                        description: DeploymentIdentifier binds this identity-less SQL result to the RDS deployment epoch in which it was observed.
+                        type: string
                       error:
                         type: string
                       observedAt:

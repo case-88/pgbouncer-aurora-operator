@@ -40,6 +40,9 @@ const (
 	blueGreenPostProcessing = "SWITCHOVER_IN_POST_PROCESSING"
 	blueGreenCompleted      = "SWITCHOVER_COMPLETED"
 	blueGreenFailed         = "SWITCHOVER_FAILED"
+	completionMetadataFunc  = "metadataFunc"
+	completionImmediateRDS  = "immediateRDS"
+	completionStartupRDS    = "rdsCompleted+canonicalSQL"
 )
 
 // resumeGiveUp is how long the hold waits for the green writer to open
@@ -66,6 +69,7 @@ type BlueGreenVerdict struct {
 	Phase                             v1alpha1.BlueGreenPhase
 	DeploymentIdentifier              string
 	LastCompletedDeploymentIdentifier string
+	CompletionSource                  string
 	ImmediateAttempt                  *v1alpha1.BlueGreenImmediateAttemptStatus
 	// Window record to persist: Source is the coordinate we came from and
 	// return to, CommittedWriter the target SQL writer, Committed the coordinate
@@ -163,10 +167,10 @@ func currentMetadataFuncLifecycle(s observe.Snapshot, deploymentID string) metad
 	}
 	if s.Discovery.DiscoveryAttemptedLive() && s.Discovery.MetadataFunc.Checked {
 		state := classifyMetadataFunc(s.Discovery.MetadataFunc)
-		// Aurora keeps returning the previous deployment's COMPLETED while a new
-		// deployment is merely AVAILABLE. The function has no deployment identity,
-		// so a terminal result cannot cross the top-level deployment boundary.
-		if state == v1alpha1.BlueGreenMetadataFuncCompleted && blueGreenDeploymentChanged(s, deploymentID) {
+		// The SQL function has no deployment identity. COMPLETED belongs only to
+		// an epoch that already entered its lifecycle; otherwise it may be the
+		// previous deployment's terminal echo.
+		if state == v1alpha1.BlueGreenMetadataFuncCompleted && !metadataFuncCompletionBelongsTo(s, deploymentID) {
 			return metadataFuncLifecycle{}
 		}
 		if conclusiveMetadataFuncState(state) {
@@ -180,9 +184,63 @@ func currentMetadataFuncLifecycle(s observe.Snapshot, deploymentID string) metad
 	return metadataFuncLifecycle{}
 }
 
-func blueGreenDeploymentChanged(s observe.Snapshot, deploymentID string) bool {
-	return s.Resource != nil && deploymentID != "" && s.Resource.Status.BlueGreen.DeploymentIdentifier != "" &&
-		s.Resource.Status.BlueGreen.DeploymentIdentifier != deploymentID
+// scopeBlueGreenEpoch is the sole deployment-boundary transition. Every
+// scenario and status projection in this Decision sees the returned Snapshot.
+func scopeBlueGreenEpoch(s observe.Snapshot) observe.Snapshot {
+	if s.Resource == nil {
+		return s
+	}
+	view := effectiveGreenView(s)
+	deploymentID := view.DeploymentIdentifier
+	if deploymentID == "" {
+		return s
+	}
+	prior := s.Resource.Status.BlueGreen
+	invalidCompleted := prior.Phase == v1alpha1.BlueGreenCompleted &&
+		prior.LastCompletedDeploymentIdentifier != deploymentID
+	invalidTarget := prior.TargetDiscovery != nil &&
+		prior.TargetDiscovery.DeploymentIdentifier != deploymentID
+	invalidAttempt := prior.ImmediateAttempt != nil &&
+		prior.ImmediateAttempt.DeploymentIdentifier != deploymentID
+	invalidMetadata := prior.MetadataFunc != nil && prior.MetadataFunc.DeploymentIdentifier != "" &&
+		prior.MetadataFunc.DeploymentIdentifier != deploymentID
+	if prior.DeploymentIdentifier == deploymentID && !invalidCompleted && !invalidTarget && !invalidAttempt && !invalidMetadata {
+		return s
+	}
+
+	s.Resource = s.Resource.DeepCopy()
+	s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
+		DeploymentIdentifier:              deploymentID,
+		LastCompletedDeploymentIdentifier: prior.LastCompletedDeploymentIdentifier,
+	}
+	return s
+}
+
+// metadataFuncCompletionBelongsTo proves that a terminal SQL result is scoped
+// to this deployment even though Aurora's function does not return an ID.
+func metadataFuncCompletionBelongsTo(s observe.Snapshot, deploymentID string) bool {
+	if s.Resource == nil || deploymentID == "" {
+		return false
+	}
+	prior := s.Resource.Status.BlueGreen
+	if prior.DeploymentIdentifier != deploymentID {
+		return false
+	}
+	if prior.LastCompletedDeploymentIdentifier == deploymentID || prior.Source != "" {
+		return true
+	}
+	metadata := prior.MetadataFunc
+	if metadata == nil || (metadata.DeploymentIdentifier != "" && metadata.DeploymentIdentifier != deploymentID) {
+		return false
+	}
+	switch metadata.State {
+	case v1alpha1.BlueGreenMetadataFuncInitiated,
+		v1alpha1.BlueGreenMetadataFuncInProgress,
+		v1alpha1.BlueGreenMetadataFuncPostProcess:
+		return true
+	default:
+		return false
+	}
 }
 
 func completedMetadataFuncLifecycle(s observe.Snapshot, deploymentID string) (metadataFuncLifecycle, bool) {
@@ -192,6 +250,9 @@ func completedMetadataFuncLifecycle(s observe.Snapshot, deploymentID string) (me
 	}
 	prior := s.Resource.Status.BlueGreen
 	if deploymentID == "" || prior.DeploymentIdentifier == "" || deploymentID != prior.DeploymentIdentifier {
+		return metadataFuncLifecycle{}, false
+	}
+	if prior.MetadataFunc.DeploymentIdentifier != "" && prior.MetadataFunc.DeploymentIdentifier != deploymentID {
 		return metadataFuncLifecycle{}, false
 	}
 	observedAt := time.Time{}
@@ -322,10 +383,13 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	// --- Entry ---------------------------------------------------------
 	if !windowOpen {
 		if deploymentID != "" && deploymentID == prior.LastCompletedDeploymentIdentifier {
-			return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted}
+			return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: prior.CompletionSource}
+		}
+		if completedEpochRecovery(s, view, prior) {
+			return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: completionStartupRDS}
 		}
 		if metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted {
-			return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted}
+			return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: completionMetadataFunc}
 		}
 		if metadata.State == v1alpha1.BlueGreenMetadataFuncFailed {
 			return BlueGreenVerdict{}
@@ -333,7 +397,7 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 		if !metadata.Authoritative && immediateRDS && view.Checked && view.Exists {
 			switch view.Status {
 			case blueGreenCompleted:
-				return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted}
+				return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: completionImmediateRDS}
 			case blueGreenFailed:
 				return BlueGreenVerdict{}
 			}
@@ -605,6 +669,7 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	// metadataFunc stays queryable reporting COMPLETED until the deployment is
 	// deleted, so its explicit COMPLETED alone also allows the return.
 	if completed {
+		verdict.CompletionSource = completionEvidenceSource(metadata, immediateRDS)
 		return returnToCanonical(s, verdict, health, completionEvidenceAt(s, metadata, immediateRDS))
 	}
 
@@ -689,6 +754,9 @@ func finalizeBlueGreenIdentity(s observe.Snapshot, verdict *BlueGreenVerdict) {
 		verdict.DeploymentIdentifier = prior.DeploymentIdentifier
 	}
 	verdict.LastCompletedDeploymentIdentifier = prior.LastCompletedDeploymentIdentifier
+	if verdict.CompletionSource == "" && verdict.DeploymentIdentifier == prior.DeploymentIdentifier {
+		verdict.CompletionSource = prior.CompletionSource
+	}
 	if prior.ImmediateAttempt != nil && prior.ImmediateAttempt.DeploymentIdentifier == verdict.DeploymentIdentifier {
 		attempt := *prior.ImmediateAttempt
 		verdict.ImmediateAttempt = &attempt
@@ -704,6 +772,27 @@ func finalizeBlueGreenIdentity(s observe.Snapshot, verdict *BlueGreenVerdict) {
 		(prior.Source != "" || view.Status == blueGreenCompleted || prior.LastCompletedDeploymentIdentifier == verdict.DeploymentIdentifier) {
 		verdict.LastCompletedDeploymentIdentifier = verdict.DeploymentIdentifier
 	}
+}
+
+// completedEpochRecovery closes an epoch observed only after a full operator
+// outage. It never replays Blue/Green traffic commands; ordinary control uses
+// the live canonical SQL topology in the same Decision.
+func completedEpochRecovery(s observe.Snapshot, view observe.BlueGreenObservation, prior v1alpha1.BlueGreenStatus) bool {
+	return view.DeploymentIdentifier != "" && view.DeploymentIdentifier == prior.DeploymentIdentifier &&
+		view.Checked && !view.Partial && view.Exists && view.Status == blueGreenCompleted &&
+		prior.Source == "" && prior.CommittedCoordinate == "" && prior.ReturnMode == "" &&
+		s.Discovery.Source == observe.DiscoverySourceLive && s.Discovery.Err == "" &&
+		s.Discovery.Writer != "" && !s.Discovery.ObservedAt.IsZero()
+}
+
+func completionEvidenceSource(metadata metadataFuncLifecycle, immediateRDS bool) string {
+	if metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted {
+		return completionMetadataFunc
+	}
+	if immediateRDS {
+		return completionImmediateRDS
+	}
+	return ""
 }
 
 // requestBlueGreenImmediate spends one deployment-scoped RDS observation only
@@ -1205,7 +1294,7 @@ func completionEvidenceAt(s observe.Snapshot, metadata metadataFuncLifecycle, im
 func returnToCanonical(s observe.Snapshot, verdict BlueGreenVerdict, health HealthVerdict, completedAt time.Time) BlueGreenVerdict {
 	if verdict.Committed == "" {
 		// Completed without us ever moving: nothing to clean up.
-		return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted}
+		return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: verdict.CompletionSource}
 	}
 	writer, reader, ok := canonicalReturnTargets(s, verdict, health, completedAt)
 	if !ok {
@@ -1291,7 +1380,7 @@ func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict, health H
 		verdict.Phase = v1alpha1.BlueGreenSettling
 		return verdict
 	}
-	return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted}
+	return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: verdict.CompletionSource}
 }
 
 // canonicalReaderTarget replays an already-authorized return after restart.
