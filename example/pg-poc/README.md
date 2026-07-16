@@ -22,7 +22,7 @@
 - namespace: `db-pgbouncer`
 - Aurora cluster: `pg-poc`
 - Aurora/PgBouncer port: `32133`
-- operator image: `v0.3.0-alpha-test.52`
+- operator image: `v0.3.0-alpha-test.53`
 - operator watch scope: `pg-poc` 한 개
 - data plane: `<cr>-writer`, `<cr>-reader` 두 고정 Deployment/Service
 - replicas: writer 2, reader 2

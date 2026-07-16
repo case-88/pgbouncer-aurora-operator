@@ -12,6 +12,7 @@ package runtime
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -37,7 +38,12 @@ type Reconciler struct {
 	// direct status write and replay a transition. Tests may omit it and reuse
 	// Client.
 	ApplyClient client.Client
-	Observer    observe.Observer
+	// CRLocks serializes reconciles for the same CR while preserving global
+	// worker concurrency across independent CRs. Kubernetes events can enqueue
+	// one CR concurrently during an image campaign; without this boundary, two
+	// passes can apply decisions from different workload observations.
+	CRLocks  sync.Map
+	Observer observe.Observer
 	// Workers is this controller's total reconcile concurrency
 	// (--workers, MaxConcurrentReconciles); zero or less means the default of 4.
 	Workers int
@@ -63,6 +69,10 @@ type Reconciler struct {
 // control.Decide alone; observation failures are facts inside the snapshot,
 // so the pass always reaches Decide.
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	lock := r.crLock(req.NamespacedName.String())
+	lock.Lock()
+	defer lock.Unlock()
+
 	cr := &v1alpha1.PgBouncerAurora{}
 	if err := r.applyClient().Get(ctx, req.NamespacedName, cr); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -128,6 +138,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	logging.Emit(reconcileLogger, decision.Events)
 	return ctrl.Result{RequeueAfter: decision.RequeueAfter}, nil
+}
+
+func (r *Reconciler) crLock(key string) *sync.Mutex {
+	value, _ := r.CRLocks.LoadOrStore(key, &sync.Mutex{})
+	return value.(*sync.Mutex)
 }
 
 func (r *Reconciler) applyClient() client.Client {
