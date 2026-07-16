@@ -153,6 +153,13 @@ mutation을 freeze한다.
 Deployment의 agent image만 patch할 수 있다. contract mismatch 자체가
 새 campaign을 시작시키면 안 된다.
 
+일반 workload reconcile은 기존 Deployment의 `agent-init`/`agent` image를
+소유하지 않는다. 관측 image는 continuity fact일 뿐 write authority가
+아니다. startup/cron campaign이 현재 선택한 role에만 명시적 image write
+authority를 부여하며, apply는 그 권한이 없는 role의 현재 image를 보존한다.
+따라서 informer cache가 이전 image를 잠시 반환해도 일반 reconcile이 이미
+진행 중인 Smart rollout을 되돌리는 patch를 만들지 않는다.
+
 ## 5. 지원 창과 retirement
 
 지원하는 contract는 현재와 직전 두 version, 최대 세 개다.

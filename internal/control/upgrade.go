@@ -44,12 +44,16 @@ type AgentContractVerdict struct {
 	Message string
 }
 
-// RoleWorkloadIntent is the exact agent image pair apply renders for one role.
-// Existing pairs are copied from observation unless control authorizes an
-// upgrade; this is what prevents spec image drift from causing a rollout.
+// RoleWorkloadIntent carries the image pair used to create a missing role and
+// explicit write authority for an existing role. Observed image values provide
+// continuity only; they never authorize apply to overwrite a newer Deployment.
 type RoleWorkloadIntent struct {
 	AgentInitImage    string
 	AgentSidecarImage string
+	// SetAgentImages is explicit write authority from the upgrade machine.
+	// Observed images alone are continuity facts and must never authorize a
+	// normal workload reconcile to overwrite a newer Deployment image.
+	SetAgentImages bool
 }
 
 // WorkloadPlan is apply's complete render input for the fixed writer/reader
@@ -416,7 +420,11 @@ func observedWorkloadPlan(s observe.Snapshot, target string) WorkloadPlan {
 
 func observedRoleIntent(workload observe.RoleWorkload, target string) RoleWorkloadIntent {
 	if !workload.DeploymentExists {
-		return RoleWorkloadIntent{AgentInitImage: target, AgentSidecarImage: target}
+		return RoleWorkloadIntent{
+			AgentInitImage:    target,
+			AgentSidecarImage: target,
+			SetAgentImages:    true,
+		}
 	}
 	return RoleWorkloadIntent{
 		AgentInitImage:    workload.AgentInitImage,
@@ -430,12 +438,16 @@ func workloadPlanChangesAgentImages(workloads observe.WorkloadObservation, plan 
 }
 
 func roleAgentImagesDiffer(workload observe.RoleWorkload, intent RoleWorkloadIntent) bool {
-	return workload.DeploymentExists &&
+	return intent.SetAgentImages && workload.DeploymentExists &&
 		(workload.AgentInitImage != intent.AgentInitImage || workload.AgentSidecarImage != intent.AgentSidecarImage)
 }
 
 func setRoleTarget(plan *WorkloadPlan, role, image string) {
-	intent := RoleWorkloadIntent{AgentInitImage: image, AgentSidecarImage: image}
+	intent := RoleWorkloadIntent{
+		AgentInitImage:    image,
+		AgentSidecarImage: image,
+		SetAgentImages:    true,
+	}
 	if role == contract.RoleWriter {
 		plan.Writer = intent
 		return

@@ -84,6 +84,7 @@ func targetWorkloadPlan(cr *v1alpha1.PgBouncerAurora) control.WorkloadPlan {
 	intent := control.RoleWorkloadIntent{
 		AgentInitImage:    cr.Spec.Agent.Image,
 		AgentSidecarImage: cr.Spec.Agent.Image,
+		SetAgentImages:    true,
 	}
 	return control.WorkloadPlan{Manage: true, Writer: intent, Reader: intent}
 }
@@ -597,6 +598,92 @@ func TestEnsureWorkloadsIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestEnsureWorkloadsDoesNotRollbackAgentImageWithoutAuthority(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
+		t.Fatalf("create workloads: %v", err)
+	}
+
+	for _, name := range []string{"sample-writer", "sample-reader"} {
+		deployment := deploymentForTest(t, ctx, c, name)
+		setContainerImage(deployment.Spec.Template.Spec.InitContainers, "agent-init", "agent:new")
+		setContainerImage(deployment.Spec.Template.Spec.Containers, "agent", "agent:new")
+		if err := c.Update(ctx, deployment); err != nil {
+			t.Fatalf("seed newer agent image for %s: %v", name, err)
+		}
+	}
+
+	readerReplicas := int32(4)
+	cr.Spec.PgBouncer.Reader.Replicas = &readerReplicas
+	stalePlan := targetWorkloadPlan(cr)
+	stalePlan.Writer.SetAgentImages = false
+	stalePlan.Reader.SetAgentImages = false
+	if err := EnsureWorkloads(ctx, c, cr, stalePlan); err != nil {
+		t.Fatalf("reconcile stale workload plan: %v", err)
+	}
+
+	for _, name := range []string{"sample-writer", "sample-reader"} {
+		deployment := deploymentForTest(t, ctx, c, name)
+		images := map[string]string{}
+		for _, container := range append(deployment.Spec.Template.Spec.InitContainers, deployment.Spec.Template.Spec.Containers...) {
+			images[container.Name] = container.Image
+		}
+		if images["agent"] != "agent:new" || images["agent-init"] != "agent:new" {
+			t.Fatalf("%s agent images = %#v, want both preserved at agent:new", name, images)
+		}
+	}
+	if got := deploymentReplicas(deploymentForTest(t, ctx, c, "sample-reader").Spec.Replicas); got != 4 {
+		t.Fatalf("reader replicas = %d, want 4", got)
+	}
+}
+
+func TestEnsureWorkloadsDoesNotFightAuthorizedUpgradeWithStalePlan(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	base := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+	if err := EnsureWorkloads(ctx, base, cr, targetWorkloadPlan(cr)); err != nil {
+		t.Fatalf("create workloads: %v", err)
+	}
+
+	upgrade := targetWorkloadPlan(cr)
+	upgrade.Writer = control.RoleWorkloadIntent{AgentInitImage: "agent:new", AgentSidecarImage: "agent:new", SetAgentImages: true}
+	upgrade.Reader = control.RoleWorkloadIntent{AgentInitImage: "agent:new", AgentSidecarImage: "agent:new", SetAgentImages: true}
+	if err := EnsureWorkloads(ctx, base, cr, upgrade); err != nil {
+		t.Fatalf("apply authorized upgrade: %v", err)
+	}
+
+	stale := targetWorkloadPlan(cr)
+	stale.Writer.SetAgentImages = false
+	stale.Reader.SetAgentImages = false
+	patches := 0
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		Patch: func(ctx context.Context, inner client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*appsv1.Deployment); ok {
+				patches++
+			}
+			return inner.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	output := captureApplyLogs(t, func(logCtx context.Context) error {
+		return EnsureWorkloads(logCtx, c, cr, stale)
+	})
+	if patches != 0 || output != "" {
+		t.Fatalf("stale ordinary plan fought the authorized image: patches=%d log=%q", patches, output)
+	}
+	for _, name := range []string{"sample-writer", "sample-reader"} {
+		deployment := deploymentForTest(t, ctx, base, name)
+		images := map[string]string{}
+		for _, container := range append(deployment.Spec.Template.Spec.InitContainers, deployment.Spec.Template.Spec.Containers...) {
+			images[container.Name] = container.Image
+		}
+		if images["agent"] != "agent:new" || images["agent-init"] != "agent:new" {
+			t.Fatalf("%s agent images = %#v, want authorized agent:new", name, images)
+		}
+	}
+}
+
 func TestEnsureWorkloadsDoesNotPatchAPIServerDeploymentDefaults(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
@@ -887,8 +974,11 @@ func TestEnsureWorkloadsRepairsControllerOwnerReferences(t *testing.T) {
 		t.Fatalf("clear PDB owner: %v", err)
 	}
 
-	if err := EnsureWorkloads(ctx, c, cr, plan); err != nil {
-		t.Fatalf("repair workload owners: %v", err)
+	output := captureApplyLogs(t, func(logCtx context.Context) error {
+		return EnsureWorkloads(logCtx, c, cr, plan)
+	})
+	if strings.Contains(output, "deployment render applied") {
+		t.Fatalf("owner repair must not be reported as a CR render change: %s", output)
 	}
 	for _, target := range []struct {
 		key    types.NamespacedName
@@ -961,8 +1051,8 @@ func TestEnsureAgentImagesOnlyPatchesAgentContainers(t *testing.T) {
 	}
 
 	upgrade := targetWorkloadPlan(cr)
-	upgrade.Writer = control.RoleWorkloadIntent{AgentInitImage: "agent:new", AgentSidecarImage: "agent:new"}
-	upgrade.Reader = control.RoleWorkloadIntent{AgentInitImage: "agent:new", AgentSidecarImage: "agent:new"}
+	upgrade.Writer = control.RoleWorkloadIntent{AgentInitImage: "agent:new", AgentSidecarImage: "agent:new", SetAgentImages: true}
+	upgrade.Reader = control.RoleWorkloadIntent{AgentInitImage: "agent:new", AgentSidecarImage: "agent:new", SetAgentImages: true}
 	if err := EnsureAgentImages(ctx, c, cr, upgrade); err != nil {
 		t.Fatalf("agent-only update: %v", err)
 	}

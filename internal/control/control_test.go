@@ -265,6 +265,9 @@ func TestAgentUpgradeNeverStartsFromOrdinaryReconcile(t *testing.T) {
 	if got.Workloads.Reader.AgentSidecarImage != "agent:old" || got.Workloads.Writer.AgentSidecarImage != "agent:old" {
 		t.Fatalf("ordinary reconcile changed agent images: %#v", got.Workloads)
 	}
+	if got.Workloads.Reader.SetAgentImages || got.Workloads.Writer.SetAgentImages {
+		t.Fatalf("ordinary reconcile received agent image write authority: %#v", got.Workloads)
+	}
 }
 
 func TestAgentUpgradeStartsOnlyFromStartupOrCron(t *testing.T) {
@@ -277,6 +280,9 @@ func TestAgentUpgradeStartsOnlyFromStartupOrCron(t *testing.T) {
 			}
 			if got.Workloads.Reader.AgentInitImage != "agent:new" || got.Workloads.Writer.AgentInitImage != "agent:old" {
 				t.Fatalf("Smart must change only reader first: %#v", got.Workloads)
+			}
+			if !got.Workloads.Reader.SetAgentImages || got.Workloads.Writer.SetAgentImages {
+				t.Fatalf("Smart reader stage has wrong image write authority: %#v", got.Workloads)
 			}
 		})
 	}
@@ -363,6 +369,9 @@ func TestAgentUpgradeSmartContinuesAfterReaderConverges(t *testing.T) {
 	}
 	if got.Workloads.Reader.AgentSidecarImage != "agent:new" || got.Workloads.Writer.AgentSidecarImage != "agent:new" {
 		t.Fatalf("writer continuation selected the wrong images: %#v", got.Workloads)
+	}
+	if got.Workloads.Reader.SetAgentImages || !got.Workloads.Writer.SetAgentImages {
+		t.Fatalf("Smart writer stage has wrong image write authority: %#v", got.Workloads)
 	}
 }
 
@@ -572,8 +581,8 @@ func TestAgentContractSafetyScopesPendingAckAndFreezesServingUnknown(t *testing.
 func TestGateVerdictCombinesCrossScenarioSafety(t *testing.T) {
 	imageChange := WorkloadPlan{
 		Manage: true,
-		Writer: RoleWorkloadIntent{AgentInitImage: "agent:new", AgentSidecarImage: "agent:new"},
-		Reader: RoleWorkloadIntent{AgentInitImage: "agent:new", AgentSidecarImage: "agent:new"},
+		Writer: RoleWorkloadIntent{AgentInitImage: "agent:new", AgentSidecarImage: "agent:new", SetAgentImages: true},
+		Reader: RoleWorkloadIntent{AgentInitImage: "agent:new", AgentSidecarImage: "agent:new", SetAgentImages: true},
 	}
 	noImageChange := WorkloadPlan{
 		Manage: true,

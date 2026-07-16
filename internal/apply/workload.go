@@ -43,7 +43,7 @@ func EnsureWorkloads(ctx context.Context, c client.Client, cr *v1alpha1.PgBounce
 	}
 
 	for _, role := range bundle.roles {
-		if err := ensureDeployment(ctx, c, cr, role.deployment); err != nil {
+		if err := ensureDeployment(ctx, c, cr, role.deployment, workloadIntent(plan, role.role)); err != nil {
 			return err
 		}
 		if err := ensureService(ctx, c, cr, role.service); err != nil {
@@ -89,6 +89,9 @@ func EnsureAgentImages(ctx context.Context, c client.Client, cr *v1alpha1.PgBoun
 		}
 		base := current.DeepCopy()
 		intent := workloadIntent(plan, role)
+		if !intent.SetAgentImages {
+			continue
+		}
 		changed := setContainerImage(current.Spec.Template.Spec.InitContainers, "agent-init", intent.AgentInitImage)
 		changed = setContainerImage(current.Spec.Template.Spec.Containers, "agent", intent.AgentSidecarImage) || changed
 		if changed {
@@ -113,7 +116,13 @@ func setContainerImage(containers []corev1.Container, name, image string) bool {
 	return false
 }
 
-func ensureDeployment(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, desired *appsv1.Deployment) error {
+func ensureDeployment(
+	ctx context.Context,
+	c client.Client,
+	cr *v1alpha1.PgBouncerAurora,
+	desired *appsv1.Deployment,
+	intent control.RoleWorkloadIntent,
+) error {
 	// Compare the render after Kubernetes defaulting. Otherwise fields such as
 	// revisionHistoryLimit and progressDeadlineSeconds exist only on the stored
 	// object, producing a false patch and a false rollout log every reconcile.
@@ -127,6 +136,9 @@ func ensureDeployment(ctx context.Context, c client.Client, cr *v1alpha1.PgBounc
 	}
 	if err != nil {
 		return fmt.Errorf("read deployment %s: %w", desired.Name, err)
+	}
+	if !intent.SetAgentImages {
+		preserveAgentImages(current, desired)
 	}
 	base := current.DeepCopy()
 	if _, err := reconcileControllerReference(cr, c.Scheme(), current); err != nil {
@@ -155,7 +167,18 @@ func ensureDeployment(ctx context.Context, c client.Client, cr *v1alpha1.PgBounc
 	if len(data) == 0 || string(data) == "{}" {
 		return nil
 	}
-	templateChanged := patchTouchesTemplate(data)
+
+	// Ownership repair is a real Kubernetes write but not a CR render change.
+	// Compare the same normalized objects with owner references held constant
+	// so the workload event reports only fields produced by render.
+	renderComparisonTarget := comparisonTarget.DeepCopy()
+	renderComparisonTarget.OwnerReferences = append([]metav1.OwnerReference(nil), comparisonBase.OwnerReferences...)
+	renderData, err := client.MergeFrom(comparisonBase).Data(renderComparisonTarget)
+	if err != nil {
+		return fmt.Errorf("diff rendered deployment %s: %w", desired.Name, err)
+	}
+	renderChanged := len(renderData) > 0 && string(renderData) != "{}"
+	templateChanged := renderChanged && patchTouchesTemplate(renderData)
 	patch := client.MergeFrom(base)
 	if err := c.Patch(ctx, current, patch); err != nil {
 		return fmt.Errorf("update deployment %s: %w", desired.Name, err)
@@ -165,7 +188,7 @@ func ensureDeployment(ctx context.Context, c client.Client, cr *v1alpha1.PgBounc
 		// or canonicalizes back to the same object. Not a real rollout.
 		return nil
 	}
-	if !agentImageOnly {
+	if renderChanged && !agentImageOnly {
 		logging.Emit(log.FromContext(ctx).WithValues("cr", cr.Name), []logging.Event{{
 			Source:  logging.SourceApplyWorkload,
 			Summary: "deployment render applied",
@@ -181,6 +204,36 @@ func ensureDeployment(ctx context.Context, c client.Client, cr *v1alpha1.PgBounc
 		}})
 	}
 	return nil
+}
+
+// preserveAgentImages keeps normal workload convergence out of the upgrade
+// machine's field ownership. The current Deployment read already required for
+// reconciliation is the source; this adds no API call and a stale cache cannot
+// create a rollback patch because the preserved image is equal on both sides.
+func preserveAgentImages(current, desired *appsv1.Deployment) {
+	copyContainerImage(current.Spec.Template.Spec.InitContainers, desired.Spec.Template.Spec.InitContainers, "agent-init")
+	copyContainerImage(current.Spec.Template.Spec.Containers, desired.Spec.Template.Spec.Containers, "agent")
+}
+
+func copyContainerImage(source, target []corev1.Container, name string) {
+	var image string
+	found := false
+	for i := range source {
+		if source[i].Name == name {
+			image = source[i].Image
+			found = true
+			break
+		}
+	}
+	if !found {
+		return
+	}
+	for i := range target {
+		if target[i].Name == name {
+			target[i].Image = image
+			return
+		}
+	}
 }
 
 // defaultDeploymentForComparison mirrors the stable API-server defaults that
