@@ -1,0 +1,130 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pgbouncer-aurora-operator
+  namespace: db-pgbouncer
+  labels:
+    app.kubernetes.io/name: pgbouncer-aurora-operator
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pgbouncer-aurora-operator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: pgbouncer-aurora-operator
+    spec:
+      serviceAccountName: pgbouncer-aurora-operator
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: manager
+          image: 997633627506.dkr.ecr.ap-northeast-2.amazonaws.com/db/pgbouncer-aurora-operator:v0.3.0-alpha-test.52
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          args:
+            # Kubernetes controller endpoints and ownership.
+            - --metrics-bind-address=:8080
+            - --health-probe-bind-address=:8081
+            - --leader-elect=true
+            - --watch-namespace=$(POD_NAMESPACE)
+            # Empty manages every CR in the namespace. This isolated pg-poc
+            # example deliberately manages only pg-poc.
+            - --watch-names=pg-poc
+            # Empty values derive identity from Pod -> ReplicaSet -> Deployment.
+            - --operator-id=
+            - --leader-election-id=
+            - --claim-ttl=60s
+            - --claim-renew=10s
+            # Reconcile and direct SQL observation cadences.
+            - --workers=4
+            - --base-interval=1s
+            - --discovery-interval=3s
+            - --discovery-timeout=3s
+            - --monitor-interval=10s
+            - --monitor-timeout=3s
+            - --monitor-workers-per-cr=10
+            # Status page snapshot cadence; also the browser poll interval.
+            - --status-refresh-interval=5s
+            # Operator-wide RDS API ceiling, timeout, and cache cadences.
+            - --rds-api-per-second=10
+            - --rds-api-region=ap-northeast-2
+            - --rds-api-timeout=3s
+            - --rds-api-interval=5m
+            - --rds-api-bluegreen-interval=15m
+            - --rds-api-immediate-interval=5s
+            # Human-readable single-line logs. Use json for log pipelines.
+            - --log-format=plain
+            # - --log-development=true
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          ports:
+            - name: metrics
+              containerPort: 8080
+              protocol: TCP
+            - name: health
+              containerPort: 8081
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+---
+# Metrics and the read-only status page share port 8080.
+apiVersion: v1
+kind: Service
+metadata:
+  name: pgbouncer-aurora-operator
+  namespace: db-pgbouncer
+  labels:
+    app.kubernetes.io/name: pgbouncer-aurora-operator
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: pgbouncer-aurora-operator
+  ports:
+    - name: metrics
+      port: 8080
+      targetPort: metrics
+      protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pgbouncer-aurora-operator-status
+  namespace: db-pgbouncer
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: pgbouncer-aurora-operator
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector: {}
+      ports:
+        - protocol: TCP
+          port: 8080
+    - ports:
+        - protocol: TCP
+          port: 8081

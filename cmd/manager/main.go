@@ -231,7 +231,7 @@ func main() {
 		Claims:                claims,
 		StatusRefreshInterval: statusRefreshInterval,
 		Observer: observe.Observer{
-			Client:              manager.GetClient(),
+			Client:              directClient,
 			SQL:                 observe.SQLDiscovery{Client: manager.GetClient(), Timeout: discoveryTimeout},
 			TargetDiscoveryGate: observe.NewTargetDiscoveryGate(),
 			Hosts: observe.HostChecks{
