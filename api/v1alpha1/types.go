@@ -811,6 +811,13 @@ type BlueGreenTargetCoordinateStatus struct {
 	Reachable        bool                     `json:"reachable,omitempty"`
 	AddressVerified  bool                     `json:"addressVerified,omitempty"`
 	ObservedAt       *metav1.Time             `json:"observedAt,omitempty"`
+	// AddressHealth is the IP-coordinate gate: a demotion/recovery streak on
+	// IP-only reachability, independent of member health (which is IP OR DNS).
+	// It absorbs momentary IP dips so the wire does not flap between the IP
+	// address and the DNS name — the wire drops to the DNS endpoint only once
+	// the IP failure streak crosses the demotion floor, and returns to the IP
+	// only once the IP recovery streak crosses the recovery floor.
+	AddressHealth InstanceHealthStatus `json:"addressHealth,omitempty"`
 }
 
 // ReaderSetStatus projects reader add/delete progress.

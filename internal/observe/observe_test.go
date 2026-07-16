@@ -1341,11 +1341,17 @@ func TestObserveGreenProbeUsesDurableDNSFallbackOnly(t *testing.T) {
 	}}
 
 	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, MonitorScopeFull)
+	// The DNS name answers but the revealed IP (10.0.0.99) does not respond to a
+	// direct dial, so the member stays reachable on DNS fallback and does not
+	// promote to a verified IP. It probes DNS, then attempts the revealed IP as
+	// a recovery check — a member on DNS fallback keeps trying to regain direct
+	// IP each pass.
 	if check := got.Hosts["g-1"]; !check.Reachable || check.AddressVerified {
 		t.Fatalf("DNS fallback must stay reachable without promoting the observed IP: %+v", check)
 	}
-	if len(monitor.dialed) != 1 || !reflect.DeepEqual(monitor.dialed[0], []string{"g-1.example"}) {
-		t.Fatalf("steady DNS fallback must not probe the observed IP: %v", monitor.dialed)
+	if len(monitor.dialed) != 2 || !reflect.DeepEqual(monitor.dialed[0], []string{"g-1.example"}) ||
+		!reflect.DeepEqual(monitor.dialed[1], []string{"10.0.0.99"}) {
+		t.Fatalf("DNS fallback probes DNS then verifies the revealed IP for recovery: %v", monitor.dialed)
 	}
 }
 
@@ -1380,8 +1386,8 @@ func TestPlanGreenProbesPreservesVerifiedCoordinateForSameSQLIdentity(t *testing
 		CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
 	}}
 	plan := planGreenProbes(cr, MonitorScopeFull)
-	if plan.endpoints["g-writer"] != "10.0.0.42" || plan.modes["g-writer"] != greenProbeDirectIP {
-		t.Fatalf("relation-only change must preserve the verified coordinate: %+v", plan)
+	if plan.probes["g-writer"].ip != "10.0.0.42" || plan.probes["g-writer"].dns != "g-writer.example" {
+		t.Fatalf("a verified coordinate must keep its cached IP alongside the DNS endpoint: %+v", plan)
 	}
 }
 
@@ -1394,12 +1400,12 @@ func TestPlanGreenProbesScopesFastPassToTargetWriter(t *testing.T) {
 	})
 
 	fast := planGreenProbes(cr, MonitorScopeTargetsOnly)
-	if len(fast.endpoints) != 1 || fast.endpoints["g-writer"] != "g-writer.example" {
-		t.Fatalf("fast pass must probe only the target writer: %+v", fast.endpoints)
+	if len(fast.probes) != 1 || fast.probes["g-writer"].dns != "g-writer.example" {
+		t.Fatalf("fast pass must probe only the target writer: %+v", fast.probes)
 	}
 	normal := planGreenProbes(cr, MonitorScopeFull)
-	if len(normal.endpoints) != 2 || normal.endpoints["g-reader"] != "g-reader.example" {
-		t.Fatalf("normal pass must retain target reader health cadence: %+v", normal.endpoints)
+	if len(normal.probes) != 2 || normal.probes["g-reader"].dns != "g-reader.example" {
+		t.Fatalf("normal pass must retain target reader health cadence: %+v", normal.probes)
 	}
 }
 
@@ -1423,11 +1429,11 @@ func TestPlanGreenProbesUsesTargetSQLMembersInsteadOfRDSInventory(t *testing.T) 
 	cr.Status.RDS.BlueGreen.TargetMembers = []v1alpha1.RDSBlueGreenTargetMember{{Name: "g-rds-only", Endpoint: "g-rds-only.example", Port: 5432}}
 
 	plan := planGreenProbes(cr, MonitorScopeFull)
-	if len(plan.endpoints) != 2 || plan.endpoints["g-sql-writer"] != "g-sql-writer.example" || plan.endpoints["g-sql-reader"] != "g-sql-reader.example" {
-		t.Fatalf("target SQL members must own the probe set: %+v", plan.endpoints)
+	if len(plan.probes) != 2 || plan.probes["g-sql-writer"].dns != "g-sql-writer.example" || plan.probes["g-sql-reader"].dns != "g-sql-reader.example" {
+		t.Fatalf("target SQL members must own the probe set: %+v", plan.probes)
 	}
-	if _, found := plan.endpoints["g-rds-only"]; found {
-		t.Fatalf("RDS-only member entered the probe set: %+v", plan.endpoints)
+	if _, found := plan.probes["g-rds-only"]; found {
+		t.Fatalf("RDS-only member entered the probe set: %+v", plan.probes)
 	}
 }
 
@@ -1452,8 +1458,8 @@ func TestPlanGreenProbesUsesTargetSQLWriterForFastScope(t *testing.T) {
 	cr.Status.RDS.BlueGreen.TargetMembers = []v1alpha1.RDSBlueGreenTargetMember{{Name: "g-rds-writer", Endpoint: "g-rds-writer.rds", Port: 5432}}
 
 	plan := planGreenProbes(cr, MonitorScopeTargetsOnly)
-	if len(plan.endpoints) != 1 || plan.endpoints["g-sql-writer"] != "g-sql-writer.example" {
-		t.Fatalf("fast probe must follow the SQL writer: %+v", plan.endpoints)
+	if len(plan.probes) != 1 || plan.probes["g-sql-writer"].dns != "g-sql-writer.example" {
+		t.Fatalf("fast probe must follow the SQL writer: %+v", plan.probes)
 	}
 }
 

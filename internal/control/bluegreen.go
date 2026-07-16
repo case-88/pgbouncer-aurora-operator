@@ -898,8 +898,10 @@ func durableTargetCoordinate(s observe.Snapshot, name string, instance observe.R
 		return v1alpha1.BlueGreenTargetCoordinateStatus{}, false
 	}
 	for _, coordinate := range s.Resource.Status.BlueGreen.TargetCoordinates {
-		if coordinate.Name == name && coordinate.Endpoint == instance.Endpoint &&
-			coordinate.Port == instance.Port {
+		// Identity is name + endpoint + port, matching sameTargetCoordinateIdentity:
+		// a rename changes both name and endpoint (endpoint is name.domain), so a
+		// changed endpoint is a fresh coordinate whose prior IP must not carry over.
+		if coordinate.Name == name && coordinate.Endpoint == instance.Endpoint && coordinate.Port == instance.Port {
 			return coordinate, true
 		}
 	}

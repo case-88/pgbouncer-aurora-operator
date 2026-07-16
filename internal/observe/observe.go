@@ -314,7 +314,7 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	greenDone := make(chan MonitorObservation, 1)
 	greenStarted := false
 	if o.Hosts != nil && trigger.MonitorDue {
-		if endpoints, _ := greenEndpoints(cr, trigger.MonitorScope); len(endpoints) > 0 {
+		if greenProbeTargets(cr, trigger.MonitorScope) > 0 {
 			greenStarted = true
 			go func() { greenDone <- o.probeGreen(ctx, cr, trigger.MonitorScope) }()
 		}
@@ -1016,33 +1016,37 @@ func (o Observer) monitor(ctx context.Context, cr *v1alpha1.PgBouncerAurora, sco
 	return o.Hosts.Check(ctx, cr, endpoints, port)
 }
 
-type greenProbeMode uint8
-
-const (
-	greenProbeVerify greenProbeMode = iota
-	greenProbeDirectIP
-	greenProbeDNSFallback
-)
+// greenProbeCoords carries both coordinates for one green member: the cached
+// verified IP (empty until first discovered via a DNS probe) and the DNS
+// endpoint. The two are probed independently so that either one reaching the
+// backend keeps the member healthy — a DNS name that flaps during a rename
+// never drops a member whose IP still answers, and a relocated IP is
+// rediscovered through the DNS probe.
+type greenProbeCoords struct {
+	ip  string
+	dns string
+}
 
 type greenProbePlan struct {
-	endpoints map[string]string
-	modes     map[string]greenProbeMode
-	port      int32
+	probes map[string]greenProbeCoords
+	port   int32
 }
 
-// greenEndpoints exposes whether a green lane has work before the goroutine
-// starts. The full plan is rebuilt inside probeGreen from the same immutable
-// CR/RDS facts.
-func greenEndpoints(cr *v1alpha1.PgBouncerAurora, scope MonitorScope) (map[string]string, int32) {
-	plan := planGreenProbes(cr, scope)
-	return plan.endpoints, plan.port
+// greenProbeTargets reports how many green members have a coordinate to probe,
+// so the caller can skip the goroutine when the green lane has no work.
+func greenProbeTargets(cr *v1alpha1.PgBouncerAurora, scope MonitorScope) int {
+	return len(planGreenProbes(cr, scope).probes)
 }
 
-// planGreenProbes chooses exactly one active coordinate per green instance.
-// SQL target discovery is the only membership and role source. RDS metadata
-// may annotate a known SQL member but can neither add one nor choose a writer.
+// planGreenProbes pairs each green member's cached verified IP with its DNS
+// endpoint. SQL target discovery is the only membership and role source; the
+// DNS endpoint is composed from the SQL server_id every pass (cheap and
+// idempotent), and the IP is the last verified Address carried by NAME in the
+// durable coordinate — independent of the endpoint, so a rename does not reset
+// it. The IP is empty only on the first pass or after a name change, when the
+// DNS probe rediscovers it.
 func planGreenProbes(cr *v1alpha1.PgBouncerAurora, scope MonitorScope) greenProbePlan {
-	plan := greenProbePlan{endpoints: map[string]string{}, modes: map[string]greenProbeMode{}}
+	plan := greenProbePlan{probes: map[string]greenProbeCoords{}}
 	instances, writer, ok := targetDiscoveryMembers(cr)
 	if !ok {
 		return plan
@@ -1057,34 +1061,15 @@ func planGreenProbes(cr *v1alpha1.PgBouncerAurora, scope MonitorScope) greenProb
 		if instance.Endpoint == "" || (!probeAll && name != writer) {
 			continue
 		}
-		plan.endpoints[name] = instance.Endpoint
-		plan.modes[name] = greenProbeVerify
-		coordinate, ok := prior[name]
-		if !ok || !sameGreenProbeIdentity(coordinate, instance) {
-			continue
+		coords := greenProbeCoords{dns: instance.Endpoint}
+		// Only a verified IP is dialed first. A DNSFallback/DNSUnverified member
+		// re-discovers its IP through the DNS probe each pass, so it does not
+		// keep redialing an IP that already failed.
+		if coordinate, ok := prior[name]; ok &&
+			coordinate.CoordinatePhase == v1alpha1.BlueGreenCoordinateIPVerified && coordinate.ActiveCoordinate != "" {
+			coords.ip = coordinate.ActiveCoordinate
 		}
-		phase := coordinate.CoordinatePhase
-		if phase == "" {
-			switch coordinate.CoordinateSource {
-			case "direct-ip":
-				phase = v1alpha1.BlueGreenCoordinateIPVerified
-			case "dns-fallback":
-				phase = v1alpha1.BlueGreenCoordinateDNSFallback
-			}
-		}
-		switch phase {
-		case v1alpha1.BlueGreenCoordinateIPVerified:
-			active := coordinate.ActiveCoordinate
-			if active == "" {
-				active = coordinate.Address
-			}
-			if active != "" {
-				plan.endpoints[name] = active
-				plan.modes[name] = greenProbeDirectIP
-			}
-		case v1alpha1.BlueGreenCoordinateDNSFallback:
-			plan.modes[name] = greenProbeDNSFallback
-		}
+		plan.probes[name] = coords
 	}
 	return plan
 }
@@ -1135,55 +1120,95 @@ func targetDiscoveryMembers(cr *v1alpha1.PgBouncerAurora) (map[string]RDSInstanc
 	return instances, checkpoint.Writer, true
 }
 
-// sameGreenProbeIdentity deliberately excludes AWS source relations. A target
-// member keeps its active coordinate while DBI, endpoint, and port are stable.
-func sameGreenProbeIdentity(coordinate v1alpha1.BlueGreenTargetCoordinateStatus, instance RDSInstance) bool {
-	return coordinate.Name != "" && coordinate.Endpoint == instance.Endpoint && coordinate.Port == instance.Port
-}
-
-// probeGreen executes the selected coordinate once. A DNSUnverified mapping
-// alone performs the second direct-IP dial; verified IP and DNS fallback never
-// probe both coordinates in steady state.
+// probeGreen probes each green member on BOTH its coordinates and merges them
+// into one HostCheck whose Reachable is the OR: a member stays healthy while
+// EITHER the IP or the DNS name answers. This decouples "which coordinate is
+// live" from "is the reader alive" — a DNS flap during a rename cannot drop a
+// member whose cached IP still answers, and a relocated IP is caught by the DNS
+// probe. A verified IP wins (AddressVerified=true, primary wire); on IP failure
+// the DNS probe's own server address becomes the next pass's IP candidate.
 func (o Observer) probeGreen(ctx context.Context, cr *v1alpha1.PgBouncerAurora, scope MonitorScope) MonitorObservation {
 	plan := planGreenProbes(cr, scope)
-	if len(plan.endpoints) == 0 {
+	if len(plan.probes) == 0 {
 		return MonitorObservation{}
 	}
-	primary := o.Hosts.Check(ctx, cr, plan.endpoints, plan.port)
 
-	verify := map[string]string{}
-	for name, mode := range plan.modes {
-		if mode != greenProbeVerify {
+	// Round 1: every cached verified IP, probed together for concurrency.
+	ipTargets := map[string]string{}
+	for name, coords := range plan.probes {
+		if coords.ip != "" {
+			ipTargets[name] = coords.ip
+		}
+	}
+	var ipResults MonitorObservation
+	if len(ipTargets) > 0 {
+		ipResults = o.Hosts.Check(ctx, cr, ipTargets, plan.port)
+	}
+
+	// Round 2: the DNS endpoint for every member whose cached IP was absent or
+	// failed. Its inet_server_addr reveals the member's current IP.
+	dnsTargets := map[string]string{}
+	for name, coords := range plan.probes {
+		if ip, ok := ipResults.Hosts[name]; ok && ip.Reachable {
 			continue
 		}
-		if check, ok := primary.Hosts[name]; ok && check.Reachable && check.Address != "" {
-			verify[name] = check.Address
+		if coords.dns != "" {
+			dnsTargets[name] = coords.dns
 		}
 	}
-	var byIP MonitorObservation
-	if len(verify) > 0 {
-		byIP = o.Hosts.Check(ctx, cr, verify, plan.port)
+	var dnsResults MonitorObservation
+	if len(dnsTargets) > 0 {
+		dnsResults = o.Hosts.Check(ctx, cr, dnsTargets, plan.port)
 	}
 
+	// Round 3: verify the IP that the DNS probe just revealed, so a freshly
+	// discovered or relocated member can promote to a directly-verified IP in
+	// this same pass rather than waiting a pass to try the new IP.
+	verifyTargets := map[string]string{}
+	for name := range plan.probes {
+		if ip, ok := ipResults.Hosts[name]; ok && ip.Reachable {
+			continue
+		}
+		if dns, ok := dnsResults.Hosts[name]; ok && dns.Reachable && dns.Address != "" {
+			verifyTargets[name] = dns.Address
+		}
+	}
+	var verifyResults MonitorObservation
+	if len(verifyTargets) > 0 {
+		verifyResults = o.Hosts.Check(ctx, cr, verifyTargets, plan.port)
+	}
+
+	// Merge: a reachable IP (cached or freshly verified) is the verified primary
+	// wire; only the DNS name reachable is a DNS fallback carrying the observed
+	// IP for next pass; neither reachable is left to the health verdict.
 	out := MonitorObservation{Ran: true, Hosts: map[string]HostCheck{}}
-	for name := range plan.endpoints {
-		check, ok := primary.Hosts[name]
-		if !ok {
+	for name := range plan.probes {
+		ipCheck, ipOK := ipResults.Hosts[name]
+		if ipOK && ipCheck.Reachable {
+			ipCheck.AddressVerified = true
+			out.Hosts[name] = ipCheck
 			continue
 		}
-		switch plan.modes[name] {
-		case greenProbeDirectIP:
-			check.AddressVerified = check.Reachable
-		case greenProbeDNSFallback:
-			check.AddressVerified = false
-		case greenProbeVerify:
-			if ip, ok := byIP.Hosts[name]; ok && ip.Reachable {
-				ip.Address = check.Address
-				ip.AddressVerified = true
-				check = ip
+		dnsCheck, dnsOK := dnsResults.Hosts[name]
+		if dnsOK && dnsCheck.Reachable {
+			if vc, ok := verifyResults.Hosts[name]; ok && vc.Reachable {
+				vc.Address = dnsCheck.Address
+				vc.AddressVerified = true
+				out.Hosts[name] = vc
+				continue
 			}
+			dnsCheck.AddressVerified = false
+			out.Hosts[name] = dnsCheck
+			continue
 		}
-		out.Hosts[name] = check
+		switch {
+		case ipOK:
+			ipCheck.AddressVerified = false
+			out.Hosts[name] = ipCheck
+		case dnsOK:
+			dnsCheck.AddressVerified = false
+			out.Hosts[name] = dnsCheck
+		}
 	}
 	return out
 }

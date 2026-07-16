@@ -5313,6 +5313,30 @@ spec:
                           type: string
                         address:
                           type: string
+                        addressHealth:
+                          properties:
+                            failingSince:
+                              format: date-time
+                              type: string
+                            failureStreak:
+                              format: int32
+                              type: integer
+                            lastObservedAt:
+                              format: date-time
+                              type: string
+                            phase:
+                              enum:
+                              - Unknown
+                              - Healthy
+                              - Unhealthy
+                              type: string
+                            recoveringSince:
+                              format: date-time
+                              type: string
+                            recoveryStreak:
+                              format: int32
+                              type: integer
+                          type: object
                         addressVerified:
                           type: boolean
                         coordinatePhase:

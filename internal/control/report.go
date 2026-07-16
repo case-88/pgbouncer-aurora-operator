@@ -4,6 +4,7 @@ import (
 	"errors"
 	"sort"
 	"strings"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -141,6 +142,10 @@ func reportTargetCoordinates(s observe.Snapshot, health HealthVerdict) []v1alpha
 		return copyTargetCoordinates(prior)
 	}
 
+	failureThreshold, recoveryThreshold := healthPolicy(s)
+	demotionFloor := unhealthyAfter(s)
+	recoveryFloor := healthyAfter(s)
+
 	names := make([]string, 0, len(members))
 	for name := range members {
 		names = append(names, name)
@@ -166,7 +171,7 @@ func reportTargetCoordinates(s observe.Snapshot, health HealthVerdict) []v1alpha
 			coordinate.CoordinateSource = coordinateSource(coordinate.CoordinatePhase)
 		}
 		if check, ok := s.Monitor.Hosts[name]; ok && targetMonitorMatchesDiscovery(s, name, coordinate.Endpoint, coordinate.Port) {
-			advanceTargetCoordinate(s, health, name, &coordinate, check)
+			advanceTargetCoordinate(&coordinate, check, failureThreshold, recoveryThreshold, demotionFloor, recoveryFloor, s.Now)
 			if (!sameIdentity || !sameTargetCoordinateObservation(previous, coordinate)) && !s.Now.IsZero() {
 				observed := metav1.NewTime(s.Now)
 				coordinate.ObservedAt = &observed
@@ -225,7 +230,15 @@ func copyTargetCoordinates(coordinates map[string]v1alpha1.BlueGreenTargetCoordi
 	return out
 }
 
+// sameTargetCoordinateIdentity keys a member by NAME and port, deliberately not
+// by DNS endpoint: a switchover rename changes the endpoint without moving the
+// backend, and the verified IP must survive that rename rather than resetting.
+// A name change (a genuinely different member) still starts a fresh coordinate.
 func sameTargetCoordinateIdentity(a, b v1alpha1.BlueGreenTargetCoordinateStatus) bool {
+	// Endpoint is part of the identity: a rename changes both the member name
+	// and its DNS endpoint (endpoint is name.domain), so a changed endpoint
+	// means a fresh coordinate — the prior IP observation must not carry over
+	// to it. Within a stable member, name and endpoint move together.
 	return a.Name == b.Name && a.Endpoint == b.Endpoint && a.Port == b.Port
 }
 
@@ -287,46 +300,66 @@ func copyTargetCoordinateObservation(dst *v1alpha1.BlueGreenTargetCoordinateStat
 	dst.Reachable = src.Reachable
 	dst.AddressVerified = src.AddressVerified
 	dst.ObservedAt = src.ObservedAt
+	dst.AddressHealth = src.AddressHealth
 }
 
-func advanceTargetCoordinate(s observe.Snapshot, health HealthVerdict, name string, coordinate *v1alpha1.BlueGreenTargetCoordinateStatus, check observe.HostCheck) {
-	phase := coordinate.CoordinatePhase
-	if phase == "" {
-		switch coordinate.CoordinateSource {
-		case "direct-ip":
-			phase = v1alpha1.BlueGreenCoordinateIPVerified
-		case "dns-fallback":
-			phase = v1alpha1.BlueGreenCoordinateDNSFallback
-		default:
-			phase = v1alpha1.BlueGreenCoordinateDNSUnverified
-		}
-	}
+// advanceTargetCoordinate folds one dual-coordinate probe result into the
+// durable coordinate. probeGreen already OR-ed the IP and DNS dials into this
+// HostCheck: AddressVerified means the IP answered directly (primary wire);
+// a plain Reachable means only the DNS name answered and its server address is
+// the next pass's IP candidate; neither reachable leaves the phase untouched so
+// the health verdict — not the coordinate — decides removal.
+// advanceTargetCoordinate advances one member's durable coordinate. Two gates
+// run independently on each member:
+//   - member health (elsewhere, in advanceHealth) is IP OR DNS reachability and
+//     governs whether the reader stays in the wire at all.
+//   - the IP coordinate gate here (AddressHealth) is IP-only reachability and
+//     governs whether the wire uses the IP address or the DNS endpoint. It has
+//     its own demotion and recovery floors so a momentary IP dip does not flap
+//     the wire, and a momentary IP recovery does not prematurely re-pin it.
+func advanceTargetCoordinate(coordinate *v1alpha1.BlueGreenTargetCoordinateStatus, check observe.HostCheck, failureThreshold, recoveryThreshold int32, demotionFloor, recoveryFloor time.Duration, now time.Time) {
 	if check.Address != "" {
 		coordinate.Address = check.Address
 	}
 	coordinate.Reachable = check.Reachable
-	switch phase {
-	case v1alpha1.BlueGreenCoordinateIPVerified:
-		if health.Unhealthy(s, name) {
-			phase = v1alpha1.BlueGreenCoordinateDNSFallback
-			coordinate.ActiveCoordinate = coordinate.Endpoint
-		} else if coordinate.ActiveCoordinate == "" {
-			coordinate.ActiveCoordinate = coordinate.Address
-		}
-	case v1alpha1.BlueGreenCoordinateDNSFallback:
-		coordinate.ActiveCoordinate = coordinate.Endpoint
-	case v1alpha1.BlueGreenCoordinateDNSUnverified:
-		coordinate.ActiveCoordinate = coordinate.Endpoint
-		if check.Reachable && check.AddressVerified && check.Address != "" {
-			phase = v1alpha1.BlueGreenCoordinateIPVerified
+	// The recovery floor guards only against IP flap AFTER a demotion to DNS —
+	// that is the real oscillation risk (an IP that briefly answers then dies
+	// again would otherwise re-pin the wire). A cold start or a coordinate still
+	// pinned to its IP needs no recovery hysteresis, so IP verification there is
+	// immediate — no needless DNS→IP reload on first appearance. The demotion
+	// floor always applies, so momentary IP dips are absorbed regardless.
+	recoveryThr, recoveryFlr := recoveryThreshold, recoveryFloor
+	if coordinate.CoordinatePhase != v1alpha1.BlueGreenCoordinateDNSFallback {
+		recoveryThr, recoveryFlr = 1, 0
+	}
+	coordinate.AddressHealth = advanceHealth(coordinate.AddressHealth, check.AddressVerified, failureThreshold, recoveryThr, demotionFloor, recoveryFlr, now)
+	switch {
+	case coordinate.AddressHealth.Phase == v1alpha1.HealthHealthy:
+		// IP confirmed healthy across the recovery floor — pin the wire to the IP.
+		coordinate.CoordinatePhase = v1alpha1.BlueGreenCoordinateIPVerified
+		if check.AddressVerified && check.Address != "" {
 			coordinate.ActiveCoordinate = check.Address
-		} else if check.Reachable && check.Address != "" {
-			phase = v1alpha1.BlueGreenCoordinateDNSFallback
+		}
+	case coordinate.CoordinatePhase == v1alpha1.BlueGreenCoordinateIPVerified &&
+		coordinate.AddressHealth.Phase != v1alpha1.HealthUnhealthy && check.Reachable:
+		// Momentary IP dip while DNS still answers — hold the IP wire until the
+		// IP failure streak crosses the demotion floor. ActiveCoordinate stays
+		// on the last verified IP.
+	case check.Reachable:
+		// IP confirmed unhealthy (or never verified) but the member answers via
+		// DNS — route through the DNS endpoint.
+		coordinate.CoordinatePhase = v1alpha1.BlueGreenCoordinateDNSFallback
+		coordinate.ActiveCoordinate = coordinate.Endpoint
+	default:
+		// Neither coordinate answered — leave the wire as-is; member health
+		// (IP OR DNS) decides removal.
+		if coordinate.CoordinatePhase == "" {
+			coordinate.CoordinatePhase = v1alpha1.BlueGreenCoordinateDNSUnverified
+			coordinate.ActiveCoordinate = coordinate.Endpoint
 		}
 	}
-	coordinate.CoordinatePhase = phase
-	coordinate.CoordinateSource = coordinateSource(phase)
-	coordinate.AddressVerified = phase == v1alpha1.BlueGreenCoordinateIPVerified && check.Reachable
+	coordinate.CoordinateSource = coordinateSource(coordinate.CoordinatePhase)
+	coordinate.AddressVerified = check.Reachable && check.AddressVerified
 }
 
 func sameTargetCoordinateObservation(a, b v1alpha1.BlueGreenTargetCoordinateStatus) bool {

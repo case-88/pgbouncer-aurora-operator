@@ -2589,8 +2589,11 @@ func TestBlueGreenDirectIPFallsBackOnlyAfterHealthGate(t *testing.T) {
 			Reachable: true, AddressVerified: true,
 		}}
 		s.Resource.Status.Topology.Health["db-1-green"] = v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthHealthy}
+		// Dual-coordinate probe result: the direct IP is unreachable but the DNS
+		// endpoint still answers. The member stays reachable (health OR), so the
+		// only question is the wire coordinate, gated by the IP failure streak.
 		s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
-			"db-1-green": {Err: "direct IP unavailable"},
+			"db-1-green": {Reachable: true, AddressVerified: false},
 		}}
 	})
 	setTargetDiscoveryFromView(&s, s.RDS.BlueGreen)
@@ -2615,6 +2618,115 @@ func TestBlueGreenDirectIPFallsBackOnlyAfterHealthGate(t *testing.T) {
 	}, secondHealth)
 	if got := second.TargetCoordinates[0]; got.CoordinatePhase != v1alpha1.BlueGreenCoordinateDNSFallback || got.ActiveCoordinate != "db-1-green.abc.example" {
 		t.Fatalf("count and duration together must select DNS fallback: %+v", got)
+	}
+}
+
+// TestBlueGreenIPCoordinateAbsorbsMomentaryDip: an IP that fails then recovers
+// within the demotion floor never flaps the wire — the coordinate stays pinned
+// to the verified IP across the whole dip, so the host_list string is stable
+// and no reload fires.
+func TestBlueGreenIPCoordinateAbsorbsMomentaryDip(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Resource.Spec.TopologyPolicy.FailureThreshold = 3
+		s.Resource.Spec.TopologyPolicy.UnhealthyAfterSeconds = 5
+		s.RDS = observe.RDSObservation{
+			Outcome: observe.RDSOutcomeSuccess,
+			Writer:  "db-1",
+			Instances: map[string]observe.RDSInstance{
+				"db-1": {Endpoint: "db-1.example", Port: 5432, DBI: "db-BLUE"},
+			},
+			BlueGreen: blueGreenView("AVAILABLE"),
+		}
+		s.Resource.Status.BlueGreen.TargetCoordinates = []v1alpha1.BlueGreenTargetCoordinateStatus{{
+			Name: "db-1-green", Endpoint: "db-1-green.abc.example", Port: 5432, DBI: "db-GRN1",
+			Address: "192.0.2.10", ActiveCoordinate: "192.0.2.10",
+			CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified, CoordinateSource: "direct-ip",
+			Reachable: true, AddressVerified: true,
+			AddressHealth: v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthHealthy},
+		}}
+		s.Resource.Status.Topology.Health["db-1-green"] = v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthHealthy}
+		// One failed direct-IP probe, DNS still answers.
+		s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
+			"db-1-green": {Reachable: true, AddressVerified: false},
+		}}
+	})
+	setTargetDiscoveryFromView(&s, s.RDS.BlueGreen)
+	s.Resource.Status.BlueGreen.DeploymentIdentifier = "bgd-test-1"
+
+	// Dip: within the demotion floor the wire holds the IP.
+	h1 := DecideHealth(s)
+	r1 := reportBlueGreen(s, BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared, DeploymentIdentifier: "bgd-test-1"}, h1)
+	if got := r1.TargetCoordinates[0]; got.CoordinatePhase != v1alpha1.BlueGreenCoordinateIPVerified || got.ActiveCoordinate != "192.0.2.10" {
+		t.Fatalf("momentary IP dip must hold the IP wire: %+v", got)
+	}
+
+	// Recovery within 2s: IP answers again, streak resets, wire never moved.
+	td := s.Resource.Status.BlueGreen.TargetDiscovery
+	s.Resource.Status.BlueGreen = r1
+	s.Resource.Status.BlueGreen.TargetDiscovery = td
+	s.Resource.Status.Topology.Health = h1.Status
+	s.Now = s.Now.Add(2 * time.Second)
+	s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true, AddressVerified: true, Address: "192.0.2.10"}
+	h2 := DecideHealth(s)
+	r2 := reportBlueGreen(s, BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared, DeploymentIdentifier: "bgd-test-1"}, h2)
+	got := r2.TargetCoordinates[0]
+	if got.CoordinatePhase != v1alpha1.BlueGreenCoordinateIPVerified || got.ActiveCoordinate != "192.0.2.10" {
+		t.Fatalf("recovery within the floor keeps the IP wire: %+v", got)
+	}
+	if got.AddressHealth.FailureStreak != 0 {
+		t.Fatalf("IP recovery must reset the failure streak: %+v", got.AddressHealth)
+	}
+}
+
+// TestBlueGreenIPCoordinateRecoveryFloorAfterDemotion: once demoted to DNS, a
+// briefly-recovering IP does NOT immediately re-pin — the recovery floor guards
+// against IP flap. Only sustained IP recovery returns the wire to the IP.
+func TestBlueGreenIPCoordinateRecoveryFloorAfterDemotion(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Resource.Spec.TopologyPolicy.RecoveryThreshold = 2
+		s.Resource.Spec.TopologyPolicy.HealthyAfterSeconds = 5
+		s.RDS = observe.RDSObservation{
+			Outcome: observe.RDSOutcomeSuccess,
+			Writer:  "db-1",
+			Instances: map[string]observe.RDSInstance{
+				"db-1": {Endpoint: "db-1.example", Port: 5432, DBI: "db-BLUE"},
+			},
+			BlueGreen: blueGreenView("AVAILABLE"),
+		}
+		// Already demoted to DNS fallback with an unhealthy IP gate.
+		s.Resource.Status.BlueGreen.TargetCoordinates = []v1alpha1.BlueGreenTargetCoordinateStatus{{
+			Name: "db-1-green", Endpoint: "db-1-green.abc.example", Port: 5432, DBI: "db-GRN1",
+			Address: "192.0.2.10", ActiveCoordinate: "db-1-green.abc.example",
+			CoordinatePhase: v1alpha1.BlueGreenCoordinateDNSFallback, CoordinateSource: "dns-fallback",
+			Reachable: true, AddressVerified: false,
+			AddressHealth: v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthUnhealthy},
+		}}
+		s.Resource.Status.Topology.Health["db-1-green"] = v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthHealthy}
+		// IP answers again.
+		s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
+			"db-1-green": {Reachable: true, AddressVerified: true, Address: "192.0.2.10"},
+		}}
+	})
+	setTargetDiscoveryFromView(&s, s.RDS.BlueGreen)
+	s.Resource.Status.BlueGreen.DeploymentIdentifier = "bgd-test-1"
+
+	// First IP success after demotion: recovery floor not yet crossed → DNS holds.
+	h1 := DecideHealth(s)
+	r1 := reportBlueGreen(s, BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared, DeploymentIdentifier: "bgd-test-1"}, h1)
+	if got := r1.TargetCoordinates[0]; got.CoordinatePhase != v1alpha1.BlueGreenCoordinateDNSFallback {
+		t.Fatalf("brief IP recovery must not re-pin before the recovery floor: %+v", got)
+	}
+
+	// Sustained recovery past the floor: wire returns to the IP.
+	td := s.Resource.Status.BlueGreen.TargetDiscovery
+	s.Resource.Status.BlueGreen = r1
+	s.Resource.Status.BlueGreen.TargetDiscovery = td
+	s.Resource.Status.Topology.Health = h1.Status
+	s.Now = s.Now.Add(6 * time.Second)
+	h2 := DecideHealth(s)
+	r2 := reportBlueGreen(s, BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared, DeploymentIdentifier: "bgd-test-1"}, h2)
+	if got := r2.TargetCoordinates[0]; got.CoordinatePhase != v1alpha1.BlueGreenCoordinateIPVerified || got.ActiveCoordinate != "192.0.2.10" {
+		t.Fatalf("sustained IP recovery returns the wire to the IP: %+v", got)
 	}
 }
 
