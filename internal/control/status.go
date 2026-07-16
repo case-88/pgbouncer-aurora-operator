@@ -622,6 +622,7 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 			Attrs: []any{
 				"oldWriter", next.Failover.OldWriter,
 				"newWriter", next.Failover.NewWriter,
+				"observedWriter", next.Topology.Writer,
 			},
 		})
 	}

@@ -1936,6 +1936,125 @@ func TestOpenFailoverWindowNeverRetargetsFromLiveSQL(t *testing.T) {
 	if verdict.Target.Publish && verdict.Target.Desired.ApplyMode == contract.ApplyModeSwitch {
 		t.Fatalf("open window emitted a second destructive switch: %+v", verdict.Target.Desired)
 	}
+	if verdict.Phase != v1alpha1.FailoverHeld || verdict.CandidateWriter != "" {
+		t.Fatalf("the old writer must freeze the window as transition wobble, not become a chained candidate: %+v", verdict)
+	}
+}
+
+func TestOpenFailoverWindowRequiresRepeatedThirdWriterBeforeSuperseding(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Published.Writer.Desired.BackendHosts = []string{"db-2.abc.example"}
+		s.Published.Writer.Desired.ApplyMode = contract.ApplyModeReload
+		switchedAt := metav1.NewTime(s.Now.Add(-time.Second))
+		previousDiscoveryAt := metav1.NewTime(s.Now.Add(-500 * time.Millisecond))
+		s.Resource.Status.Failover = v1alpha1.FailoverStatus{
+			Phase:      v1alpha1.FailoverWaiting,
+			OldWriter:  "db-1",
+			NewWriter:  "db-2",
+			SwitchedAt: &switchedAt,
+		}
+		s.Resource.Status.Topology.Writer = "db-2"
+		s.Resource.Status.Topology.Confidence = ConfidenceConfirmed
+		s.Resource.Status.Topology.LastDiscovery = v1alpha1.DiscoveryStatus{
+			Writer:     "db-2",
+			Readers:    []string{"db-0"},
+			Endpoints:  copyNameMap(s.Discovery.Endpoints),
+			Port:       5432,
+			ObservedAt: &previousDiscoveryAt,
+		}
+		s.Discovery.Writer = "db-3"
+		s.Discovery.Readers = []string{"db-0", "db-2"}
+		s.Discovery.ObservedAt = s.Now
+		s.RDS.Writer = "db-3"
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false}
+		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: true}
+	})
+
+	first := decideWriterOn(s)
+	if first.Target.Publish || first.Phase != v1alpha1.FailoverDetected {
+		t.Fatalf("the first third-writer observation must freeze the open window: %+v", first)
+	}
+	if first.OldWriter != "db-1" || first.NewWriter != "db-2" || !first.WindowOpen {
+		t.Fatalf("the first third-writer observation rewrote the committed window: %+v", first)
+	}
+	firstDecision := Decide(s)
+	if got, want := firstDecision.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts; !reflect.DeepEqual(got, want) {
+		t.Fatalf("the first third-writer observation changed reader routing: got=%v want=%v", got, want)
+	}
+
+	firstDiscoveryAt := metav1.NewTime(s.Discovery.ObservedAt)
+	s.Resource.Status.Failover = failoverStatus(first)
+	s.Resource.Status.Topology.Writer = "db-3"
+	s.Resource.Status.Topology.Confidence = ConfidenceConfirmed
+	s.Resource.Status.Topology.LastDiscovery = v1alpha1.DiscoveryStatus{
+		Writer:     "db-3",
+		Readers:    append([]string(nil), s.Discovery.Readers...),
+		Endpoints:  copyNameMap(s.Discovery.Endpoints),
+		Port:       5432,
+		ObservedAt: &firstDiscoveryAt,
+	}
+	s.Now = s.Now.Add(time.Second)
+	s.Discovery.ObservedAt = s.Now
+	if candidate := confirmedOpenWindowCandidate(s, first); candidate != "db-3" {
+		t.Fatalf("the first live vote was not recovered from the durable checkpoint: candidate=%q status=%+v", candidate, s.Resource.Status.Topology)
+	}
+
+	second := decideWriterOn(s)
+	if !second.Target.Publish || second.Target.Desired.ApplyMode != contract.ApplyModeSwitch {
+		t.Fatalf("the repeated third writer must supersede with one destructive switch: %+v", second)
+	}
+	if second.OldWriter != "db-2" || second.NewWriter != "db-3" || !second.WindowOpen {
+		t.Fatalf("the superseding window coordinates are wrong: %+v", second)
+	}
+}
+
+func TestOpenFailoverWindowHoldsCachedThirdWriterAndCancelsOnLiveReturn(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Published.Writer.Desired.BackendHosts = []string{"db-2.abc.example"}
+		switchedAt := metav1.NewTime(s.Now.Add(-time.Second))
+		candidateAt := metav1.NewTime(s.Now.Add(-500 * time.Millisecond))
+		s.Resource.Status.Failover = v1alpha1.FailoverStatus{
+			Phase:      v1alpha1.FailoverDetected,
+			OldWriter:  "db-1",
+			NewWriter:  "db-2",
+			SwitchedAt: &switchedAt,
+		}
+		s.Resource.Status.Topology.Writer = "db-3"
+		s.Resource.Status.Topology.Confidence = ConfidenceConfirmed
+		s.Resource.Status.Topology.LastDiscovery = v1alpha1.DiscoveryStatus{
+			Writer:     "db-3",
+			Readers:    []string{"db-0", "db-2"},
+			Endpoints:  copyNameMap(s.Discovery.Endpoints),
+			Port:       5432,
+			ObservedAt: &candidateAt,
+		}
+		s.Discovery.Writer = "db-3"
+		s.Discovery.Readers = []string{"db-0", "db-2"}
+		s.Discovery.Source = observe.DiscoverySourceCached
+		s.Discovery.ObservedAt = candidateAt.Time
+		s.RDS.Writer = "db-3"
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true}
+		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: true}
+	})
+
+	cached := decideWriterOn(s)
+	if cached.Target.Publish || cached.Phase != v1alpha1.FailoverDetected || cached.CandidateWriter != "db-3" {
+		t.Fatalf("a cached pass must preserve confirmation wait without settling: %+v", cached)
+	}
+
+	s.Discovery.Source = observe.DiscoverySourceLive
+	s.Discovery.Writer = "db-2"
+	s.Discovery.ObservedAt = s.Now.Add(time.Second)
+	s.RDS.Writer = "db-2"
+	returned := decideWriterOn(s)
+	if returned.CandidateWriter != "" || returned.OldWriter != "db-1" || returned.NewWriter != "db-2" {
+		t.Fatalf("return to the committed writer must cancel only the chained candidate: %+v", returned)
+	}
+	if returned.Target.Desired.ApplyMode == contract.ApplyModeSwitch {
+		t.Fatalf("return to the committed writer replayed a destructive switch: %+v", returned.Target.Desired)
+	}
 }
 
 func TestFailoverWobbleCommitsOnlyOneRepeatedCandidate(t *testing.T) {

@@ -1,8 +1,8 @@
 // The failover scenario is one reducer with two durable states: an observed
-// candidate and a committed recovery window. The candidate requires the same
-// writer on a later live discovery pass before any destructive command. Once
-// committed, the window's old/new coordinates are immutable until it settles
-// or expires.
+// candidate and a committed recovery window. Every writer move requires the
+// same writer on a later live discovery pass before any destructive command.
+// A committed window's old/new coordinates survive single-pass wobble; only a
+// separately confirmed chained failover replaces them with a new window.
 //
 // The window (fixed 30 seconds, expires naturally) commands the reader
 // list for its two members: the promoted new writer STAYS in the reader
@@ -25,8 +25,9 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
-// failoverWindow is fixed and never extended: the old writer returns
-// within it (live-measured 10-20s) or the window closes on its own.
+// failoverWindow is fixed for one committed writer move: the old writer
+// returns within it (live-measured 10-20s) or the window closes on its own.
+// A separately confirmed chained failover starts a new window.
 const failoverWindow = 30 * time.Second
 
 // Fast ticks, live-verified in the old model. Pace is a control output
@@ -121,9 +122,10 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	}
 
 	// A committed window is the first branch. No later observation can rewrite
-	// its coordinates; observations only advance acknowledgement and recovery.
+	// its coordinates from a single observation. A later writer must repeat on
+	// two live SQL passes before it can supersede the committed window.
 	if verdict.WindowOpen {
-		return advanceOpenFailoverWindow(s, verdict, currentName, currentHost, health)
+		return advanceOpenFailoverWindow(s, verdict, evidence, currentName, currentHost, health)
 	}
 
 	// Bootstrap: nothing published yet — the first payload is a plain
@@ -224,12 +226,15 @@ func advanceFailoverCandidate(s observe.Snapshot, verdict WriterVerdict, evidenc
 	return verdict
 }
 
-func advanceOpenFailoverWindow(s observe.Snapshot, verdict WriterVerdict, currentName, currentHost string, health HealthVerdict) WriterVerdict {
+func advanceOpenFailoverWindow(s observe.Snapshot, verdict WriterVerdict, evidence EvidenceVerdict, currentName, currentHost string, health HealthVerdict) WriterVerdict {
 	if oneShotPending(s.Published.Writer, s.Workloads.Writer) {
 		verdict.Target = keepPublished(s.Published.Writer)
 		verdict.ReaderAction = FailoverReaderKeepPromoted
 		verdict.Phase = v1alpha1.FailoverSwitching
 		return verdict
+	}
+	if chained, handled := advanceChainedFailover(s, verdict, evidence, currentName, currentHost); handled {
+		return chained
 	}
 
 	switch currentName {
@@ -250,6 +255,87 @@ func advanceOpenFailoverWindow(s observe.Snapshot, verdict WriterVerdict, curren
 		verdict.Phase = v1alpha1.FailoverHeld
 		return verdict
 	}
+}
+
+// advanceChainedFailover protects an open window from both stale SQL wobble
+// and a real second failover. The previous live SQL checkpoint is the first
+// vote; only a later matching live pass may replace the committed route.
+func advanceChainedFailover(s observe.Snapshot, verdict WriterVerdict, evidence EvidenceVerdict, currentName, currentHost string) (WriterVerdict, bool) {
+	previousNewWriter := verdict.NewWriter
+	priorCandidate := confirmedOpenWindowCandidate(s, verdict)
+	if !s.Discovery.DiscoveryLive() {
+		if priorCandidate == "" {
+			return verdict, false
+		}
+		verdict.CandidateWriter = priorCandidate
+		verdict.ReaderAction = FailoverReaderKeepPromoted
+		verdict.Phase = v1alpha1.FailoverDetected
+		verdict.Tick = tickCounting
+		return verdict, true
+	}
+
+	observed := s.Discovery.Writer
+	if observed == verdict.NewWriter {
+		return verdict, false
+	}
+	if observed == verdict.OldWriter {
+		verdict.ReaderAction = FailoverReaderKeepPromoted
+		verdict.Phase = v1alpha1.FailoverHeld
+		verdict.Tick = tickCounting
+		return verdict, true
+	}
+	if observed == "" || !proceedable(evidence) {
+		verdict.CandidateWriter = observed
+		verdict.ReaderAction = FailoverReaderKeepPromoted
+		verdict.Phase = v1alpha1.FailoverHeld
+		verdict.Tick = tickCounting
+		return verdict, true
+	}
+
+	verdict.CandidateWriter = observed
+	verdict.ReaderAction = FailoverReaderKeepPromoted
+	verdict.Phase = v1alpha1.FailoverDetected
+	verdict.Tick = tickCounting
+	if priorCandidate != observed {
+		return verdict, true
+	}
+
+	newHost, ok := endpointOf(s, observed)
+	if !ok {
+		return verdict, true
+	}
+	verdict.CandidateWriter = ""
+	verdict.OldWriter = currentName
+	verdict.NewWriter = observed
+	verdict.SwitchedAt = s.Now
+	verdict.WindowOpen = true
+	verdict.Tick = tickWindow
+	verdict.Phase = v1alpha1.FailoverSwitching
+	if currentName == observed {
+		// The switch payload landed but its final status write did not. Record the
+		// superseding window without replaying a destructive command.
+		verdict.OldWriter = previousNewWriter
+		verdict.Target = reloadWriterTarget(s, currentHost)
+		return verdict, true
+	}
+	verdict.Target = switchWriterTarget(s, newHost)
+	return verdict, true
+}
+
+// confirmedOpenWindowCandidate returns only a prior live SQL vote recorded
+// after this window opened and accepted by topology arbitration.
+func confirmedOpenWindowCandidate(s observe.Snapshot, verdict WriterVerdict) string {
+	checkpoint := s.Resource.Status.Topology.LastDiscovery
+	if checkpoint.Writer == "" || checkpoint.Writer == verdict.NewWriter || checkpoint.Writer == verdict.OldWriter || checkpoint.ObservedAt == nil ||
+		!checkpoint.ObservedAt.Time.After(verdict.SwitchedAt) {
+		return ""
+	}
+	topology := s.Resource.Status.Topology
+	if topology.Writer != checkpoint.Writer ||
+		(topology.Confidence != ConfidenceConfirmed && topology.Confidence != ConfidenceProbable) {
+		return ""
+	}
+	return checkpoint.Writer
 }
 
 // settleWindow runs the open window's aftermath on a steady-writer pass:
@@ -300,14 +386,17 @@ func overlayFailoverReaders(s observe.Snapshot, ordinary RoleTarget, writer Role
 
 	switch verdict.ReaderAction {
 	case FailoverReaderKeepPromoted:
-		promoted := verdict.NewWriter
-		if promoted == "" {
-			promoted = verdict.CandidateWriter
+		if verdict.NewWriter != "" {
+			if endpoint, ok := endpointOf(s, verdict.NewWriter); ok {
+				next[verdict.NewWriter] = endpoint
+			} else if endpoint, ok := publishedReaderEndpoint(s, verdict.NewWriter); ok {
+				next[verdict.NewWriter] = endpoint
+			}
 		}
-		if endpoint, ok := endpointOf(s, promoted); ok {
-			next[promoted] = endpoint
-		} else if endpoint, ok := publishedReaderEndpoint(s, promoted); ok {
-			next[promoted] = endpoint
+		// A candidate may retain a coordinate that was already serving, but it
+		// cannot create a new reader route before writer confirmation.
+		if endpoint, ok := publishedReaderEndpoint(s, verdict.CandidateWriter); ok {
+			next[verdict.CandidateWriter] = endpoint
 		}
 	case FailoverReaderSwapRecovered:
 		delete(next, verdict.NewWriter)
