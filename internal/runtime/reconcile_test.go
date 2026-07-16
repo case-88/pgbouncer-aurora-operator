@@ -552,6 +552,32 @@ func TestSchedulerIssuesStartupUpgradeTriggerExactlyOnce(t *testing.T) {
 	}
 }
 
+func TestSchedulerEmptyInitialListWaitsForFirstCR(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	cr := v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sample"}}
+	s := &Scheduler{ManagerSelf: readyManagerSelf()}
+
+	s.initializeUpgradeLifecycle(context.Background(), nil, now)
+	if s.lifecycle != upgradeLifecycleInitializing {
+		t.Fatalf("empty informer list consumed startup lifecycle: %v", s.lifecycle)
+	}
+
+	s.initializeUpgradeLifecycle(context.Background(), []v1alpha1.PgBouncerAurora{cr}, now.Add(time.Second))
+	key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
+	if got := s.TakeUpgradeTrigger(key); got.Kind != observe.UpgradeTriggerStartup {
+		t.Fatalf("first observed CR startup trigger = %q, want Startup", got.Kind)
+	}
+	if s.lifecycle != upgradeLifecycleRunning {
+		t.Fatalf("lifecycle = %v, want Running after authorization", s.lifecycle)
+	}
+}
+
+func TestSchedulerRequiresLeaderElection(t *testing.T) {
+	if !(&Scheduler{}).NeedLeaderElection() {
+		t.Fatal("scheduler must run only on the elected leader")
+	}
+}
+
 func TestSchedulerStartupChecksButDoesNotAuthorizeCRWithUpgradeWindow(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	cr := v1alpha1.PgBouncerAurora{
@@ -601,12 +627,11 @@ func TestSchedulerCronUpgradeTriggerDoesNotReplayAtRegistration(t *testing.T) {
 			},
 		},
 	}
-	s := &Scheduler{ManagerSelf: readyManagerSelf()}
+	s := &Scheduler{ManagerSelf: readyManagerSelf(), lifecycle: upgradeLifecycleRunning}
 	key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
 
 	// Registering a schedule after the process is already running waits for
 	// its next occurrence; it must not reinterpret the current minute as cron.
-	s.initializeUpgradeLifecycle(context.Background(), nil, now)
 	s.enqueueCronUpgradeTriggers(context.Background(), []v1alpha1.PgBouncerAurora{cr}, now)
 	if got := s.TakeUpgradeTrigger(key); got.Kind != observe.UpgradeTriggerNone {
 		t.Fatalf("registration replayed cron: %q", got.Kind)
@@ -635,9 +660,8 @@ func TestSchedulerCronUpgradeTriggerHonorsIanaTimeZone(t *testing.T) {
 			UpgradeWindow: "CRON_TZ=Asia/Seoul 0 9 * * *",
 		}},
 	}
-	s := &Scheduler{ManagerSelf: readyManagerSelf()}
+	s := &Scheduler{ManagerSelf: readyManagerSelf(), lifecycle: upgradeLifecycleRunning}
 	key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
-	s.initializeUpgradeLifecycle(context.Background(), nil, now)
 	s.enqueueCronUpgradeTriggers(context.Background(), []v1alpha1.PgBouncerAurora{cr}, now)
 	s.enqueueCronUpgradeTriggers(context.Background(), []v1alpha1.PgBouncerAurora{cr}, now.Add(30*time.Second))
 	if got := s.TakeUpgradeTrigger(key); got.Kind != observe.UpgradeTriggerCron {
@@ -1019,8 +1043,7 @@ func TestSchedulerCronCalculationAndAuthorizationAreSeparate(t *testing.T) {
 		}},
 	}
 	key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
-	s := &Scheduler{ManagerSelf: readyManagerSelf()}
-	s.initializeUpgradeLifecycle(context.Background(), nil, now)
+	s := &Scheduler{ManagerSelf: readyManagerSelf(), lifecycle: upgradeLifecycleRunning}
 
 	if due := s.calculateCronUpgradeTriggers(context.Background(), []v1alpha1.PgBouncerAurora{cr}, now); len(due) != 0 {
 		t.Fatalf("schedule registration must not be due: %d", len(due))

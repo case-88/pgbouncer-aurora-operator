@@ -2594,6 +2594,9 @@ func TestBlueGreenTargetCoordinateProjectionKeepsObservation(t *testing.T) {
 	if first.TargetCoordinates[0].ObservedAt == nil {
 		t.Fatalf("a monitor result must have an observation time")
 	}
+	if first.TargetCoordinates[0].AddressHealth.LastObservedAt == nil {
+		t.Fatalf("the IP-coordinate health gate must record its observation time: %+v", first.TargetCoordinates[0].AddressHealth)
+	}
 	if first.TargetCoordinates[0].CoordinatePhase != v1alpha1.BlueGreenCoordinateIPVerified || first.TargetCoordinates[0].ActiveCoordinate != "192.0.2.10" {
 		t.Fatalf("a verified address must become the sole active coordinate: %+v", first.TargetCoordinates[0])
 	}
@@ -2617,6 +2620,18 @@ func TestBlueGreenTargetCoordinateProjectionKeepsObservation(t *testing.T) {
 	}
 	if !reflect.DeepEqual(second.TargetCoordinates, first.TargetCoordinates) {
 		t.Fatalf("an unchanged fast pass must preserve the complete coordinate status: first=%+v second=%+v", first.TargetCoordinates, second.TargetCoordinates)
+	}
+}
+
+func TestTargetCoordinateObservationIncludesAddressHealth(t *testing.T) {
+	a := v1alpha1.BlueGreenTargetCoordinateStatus{
+		Name: "g-1", Endpoint: "g-1.example", Address: "192.0.2.1", ActiveCoordinate: "192.0.2.1",
+		AddressHealth: v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthHealthy, FailureStreak: 1},
+	}
+	b := a
+	b.AddressHealth.FailureStreak = 2
+	if sameTargetCoordinateObservation(a, b) {
+		t.Fatal("an AddressHealth streak change must be a coordinate observation change")
 	}
 }
 

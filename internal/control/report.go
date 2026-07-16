@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
@@ -178,7 +179,7 @@ func reportTargetCoordinates(s observe.Snapshot, health HealthVerdict) []v1alpha
 			coordinate.CoordinateSource = coordinateSource(coordinate.CoordinatePhase)
 		}
 		if check, ok := s.Monitor.Hosts[name]; ok && targetMonitorMatchesDiscovery(s, name, coordinate.Endpoint, coordinate.Port) {
-			advanceTargetCoordinate(&coordinate, check, failureThreshold, recoveryThreshold, demotionFloor, recoveryFloor, s.Now)
+			advanceTargetCoordinate(&coordinate, check, failureThreshold, recoveryThreshold, demotionFloor, recoveryFloor, s.Now, s.MonitorInterval)
 			if (!sameIdentity || !sameTargetCoordinateObservation(previous, coordinate)) && !s.Now.IsZero() {
 				observed := metav1.NewTime(s.Now)
 				coordinate.ObservedAt = &observed
@@ -324,7 +325,7 @@ func copyTargetCoordinateObservation(dst *v1alpha1.BlueGreenTargetCoordinateStat
 //     governs whether the wire uses the IP address or the DNS endpoint. It has
 //     its own demotion and recovery floors so a momentary IP dip does not flap
 //     the wire, and a momentary IP recovery does not prematurely re-pin it.
-func advanceTargetCoordinate(coordinate *v1alpha1.BlueGreenTargetCoordinateStatus, check observe.HostCheck, failureThreshold, recoveryThreshold int32, demotionFloor, recoveryFloor time.Duration, now time.Time) {
+func advanceTargetCoordinate(coordinate *v1alpha1.BlueGreenTargetCoordinateStatus, check observe.HostCheck, failureThreshold, recoveryThreshold int32, demotionFloor, recoveryFloor time.Duration, now time.Time, monitorInterval time.Duration) {
 	if check.Address != "" {
 		coordinate.Address = check.Address
 	}
@@ -339,7 +340,12 @@ func advanceTargetCoordinate(coordinate *v1alpha1.BlueGreenTargetCoordinateStatu
 	if coordinate.CoordinatePhase != v1alpha1.BlueGreenCoordinateDNSFallback {
 		recoveryThr, recoveryFlr = 1, 0
 	}
-	coordinate.AddressHealth = advanceHealth(coordinate.AddressHealth, check.AddressVerified, failureThreshold, recoveryThr, demotionFloor, recoveryFlr, now)
+	previousAddressHealth := coordinate.AddressHealth
+	coordinate.AddressHealth = advanceHealth(previousAddressHealth, check.AddressVerified, failureThreshold, recoveryThr, demotionFloor, recoveryFlr, now)
+	if healthStateChanged(previousAddressHealth, coordinate.AddressHealth) || shouldRefreshHealthTimestamp(previousAddressHealth.LastObservedAt, now, monitorInterval) {
+		observedAt := metav1.NewTime(now)
+		coordinate.AddressHealth.LastObservedAt = &observedAt
+	}
 	switch {
 	case coordinate.AddressHealth.Phase == v1alpha1.HealthHealthy:
 		// IP confirmed healthy across the recovery floor — pin the wire to the IP.
@@ -372,7 +378,8 @@ func advanceTargetCoordinate(coordinate *v1alpha1.BlueGreenTargetCoordinateStatu
 func sameTargetCoordinateObservation(a, b v1alpha1.BlueGreenTargetCoordinateStatus) bool {
 	return a.Address == b.Address && a.ActiveCoordinate == b.ActiveCoordinate &&
 		a.CoordinatePhase == b.CoordinatePhase && a.CoordinateSource == b.CoordinateSource &&
-		a.Reachable == b.Reachable && a.AddressVerified == b.AddressVerified
+		a.Reachable == b.Reachable && a.AddressVerified == b.AddressVerified &&
+		equality.Semantic.DeepEqual(a.AddressHealth, b.AddressHealth)
 }
 
 // coordinateSource exposes the stable display label for a typed coordinate phase.

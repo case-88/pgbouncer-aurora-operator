@@ -92,6 +92,12 @@ func (s *Scheduler) Source() source.Source {
 	return source.Channel(s.channel(), &handler.EnqueueRequestForObject{})
 }
 
+// NeedLeaderElection keeps the process-local cadence and one-shot upgrade
+// authorization on the same elected manager that owns reconciliation writes.
+func (*Scheduler) NeedLeaderElection() bool {
+	return true
+}
+
 func (s *Scheduler) channel() chan event.GenericEvent {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -169,7 +175,6 @@ func (s *Scheduler) initializeUpgradeLifecycle(ctx context.Context, crs []v1alph
 		return
 	}
 	if len(crs) == 0 {
-		s.lifecycle = upgradeLifecycleRunning
 		s.mu.Unlock()
 		return
 	}
