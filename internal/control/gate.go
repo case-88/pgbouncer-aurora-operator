@@ -53,7 +53,10 @@ func applyGate(d *Decision, verdict GateVerdict) bool {
 	d.Writer.Publish = false
 	d.Reader.Publish = false
 	d.ReclaimPods = nil
-	d.Workloads.Manage = false
-	d.Workloads.AgentOnly = verdict.Mode == GateAgentOnly
+	d.Workloads.EnsureBase = false
+	if verdict.Mode != GateAgentOnly {
+		d.Workloads.Writer.SetAgentImages = false
+		d.Workloads.Reader.SetAgentImages = false
+	}
 	return true
 }

@@ -580,14 +580,14 @@ func TestAgentContractSafetyScopesPendingAckAndFreezesServingUnknown(t *testing.
 
 func TestGateVerdictCombinesCrossScenarioSafety(t *testing.T) {
 	imageChange := WorkloadPlan{
-		Manage: true,
-		Writer: RoleWorkloadIntent{AgentInitImage: "agent:new", AgentSidecarImage: "agent:new", SetAgentImages: true},
-		Reader: RoleWorkloadIntent{AgentInitImage: "agent:new", AgentSidecarImage: "agent:new", SetAgentImages: true},
+		EnsureBase: true,
+		Writer:     RoleWorkloadIntent{AgentInitImage: "agent:new", AgentSidecarImage: "agent:new", SetAgentImages: true},
+		Reader:     RoleWorkloadIntent{AgentInitImage: "agent:new", AgentSidecarImage: "agent:new", SetAgentImages: true},
 	}
 	noImageChange := WorkloadPlan{
-		Manage: true,
-		Writer: RoleWorkloadIntent{AgentInitImage: "agent:old", AgentSidecarImage: "agent:old"},
-		Reader: RoleWorkloadIntent{AgentInitImage: "agent:old", AgentSidecarImage: "agent:old"},
+		EnsureBase: true,
+		Writer:     RoleWorkloadIntent{AgentInitImage: "agent:old", AgentSidecarImage: "agent:old"},
+		Reader:     RoleWorkloadIntent{AgentInitImage: "agent:old", AgentSidecarImage: "agent:old"},
 	}
 	observed := observe.WorkloadObservation{
 		Writer: observe.RoleWorkload{DeploymentExists: true, AgentInitImage: "agent:old", AgentSidecarImage: "agent:old"},
@@ -639,7 +639,7 @@ func TestAuthorizedAgentUpgradeRepairsFrozenContractWithoutOpeningNormalMutation
 	if !got.Contract.Freeze || got.Contract.Phase != AgentContractNoCommon {
 		t.Fatalf("acked incompatible serving pod must freeze normal mutation: %#v", got.Contract)
 	}
-	if got.Workloads.Manage || !got.Workloads.AgentOnly {
+	if got.Workloads.EnsureBase || !got.Workloads.Writer.SetAgentImages || !got.Workloads.Reader.SetAgentImages {
 		t.Fatalf("only the authorized agent image patch may proceed: %#v", got.Workloads)
 	}
 	if got.Writer.Publish || got.Reader.Publish || len(got.ReclaimPods) != 0 {
@@ -675,7 +675,7 @@ func TestSmartUpgradeAdvancesToTheOtherRoleDuringScopedContractRepair(t *testing
 	if got.Upgrade.Current != contract.RoleWriter || got.Upgrade.Phase != v1alpha1.AgentUpgradePhaseUpgrading {
 		t.Fatalf("Smart must advance to writer repair: %#v", got.Upgrade)
 	}
-	if got.Workloads.Manage || !got.Workloads.AgentOnly || got.Workloads.Writer.AgentSidecarImage != "agent:new" {
+	if got.Workloads.EnsureBase || !got.Workloads.Writer.SetAgentImages || got.Workloads.Reader.SetAgentImages || got.Workloads.Writer.AgentSidecarImage != "agent:new" {
 		t.Fatalf("only writer agent repair may execute during freeze: %#v", got.Workloads)
 	}
 }

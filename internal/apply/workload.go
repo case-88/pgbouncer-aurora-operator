@@ -5,7 +5,6 @@ package apply
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -30,10 +29,25 @@ import (
 
 const deploymentRevisionAnnotation = "deployment.kubernetes.io/revision"
 
-// EnsureWorkloads renders and validates every owned workload before the first
-// Kubernetes write. Invalid template combinations therefore leave the current
-// writer and reader data planes untouched.
-func EnsureWorkloads(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, plan control.WorkloadPlan) error {
+// ApplyResult is the semantic outcome of one Deployment apply. Logging consumes
+// this result only after a successful write; it never re-reads Kubernetes or
+// re-interprets a merge patch to decide whether a change happened.
+type ApplyResult struct {
+	Created          bool
+	Patched          bool
+	TemplateChanged  bool
+	ChangedFields    []string
+	Deployment       string
+	Role             string
+	PreviousReplicas int32
+	Replicas         int32
+	SpecGeneration   int64
+}
+
+// EnsureBaseWorkloads renders and validates every owned workload before the
+// first Kubernetes write. Existing agent images are preserved because only
+// PatchAgentImages owns those fields after Deployment creation.
+func EnsureBaseWorkloads(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, plan control.WorkloadPlan) error {
 	bundle, err := renderWorkloadBundle(cr, plan)
 	if err != nil {
 		return err
@@ -43,9 +57,11 @@ func EnsureWorkloads(ctx context.Context, c client.Client, cr *v1alpha1.PgBounce
 	}
 
 	for _, role := range bundle.roles {
-		if err := ensureDeployment(ctx, c, cr, role.deployment, workloadIntent(plan, role.role)); err != nil {
+		result, err := ensureDeployment(ctx, c, cr, role.deployment)
+		if err != nil {
 			return err
 		}
+		logDeploymentApply(ctx, cr.Name, result)
 		if err := ensureService(ctx, c, cr, role.service); err != nil {
 			return err
 		}
@@ -73,12 +89,18 @@ func setBundleOwnerReferences(cr *v1alpha1.PgBouncerAurora, scheme *runtime.Sche
 	return nil
 }
 
-// EnsureAgentImages is the contract-freeze recovery path for an already
-// authorized agent upgrade. Unlike EnsureWorkloads it never renders the full
+// PatchAgentImages is the contract-freeze recovery path for an already
+// authorized agent upgrade. Unlike EnsureBaseWorkloads it never renders the full
 // template, creates a missing Deployment, or touches a Service: it patches
-// only the existing agent-init and agent container image fields.
-func EnsureAgentImages(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, plan control.WorkloadPlan) error {
+// only the existing agent-init and agent container image fields. Apply receives
+// runtime's uncached ApplyClient, so a same-pass base patch is visible to this
+// command's GET and cannot be overwritten by an informer-stale container list.
+func PatchAgentImages(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, plan control.WorkloadPlan) error {
 	for _, role := range []string{contract.RoleWriter, contract.RoleReader} {
+		intent := workloadIntent(plan, role)
+		if !intent.SetAgentImages {
+			continue
+		}
 		current := &appsv1.Deployment{}
 		err := c.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: RoleName(cr, role)}, current)
 		if apierrors.IsNotFound(err) {
@@ -88,10 +110,6 @@ func EnsureAgentImages(ctx context.Context, c client.Client, cr *v1alpha1.PgBoun
 			return fmt.Errorf("read deployment %s: %w", RoleName(cr, role), err)
 		}
 		base := current.DeepCopy()
-		intent := workloadIntent(plan, role)
-		if !intent.SetAgentImages {
-			continue
-		}
 		changed := setContainerImage(current.Spec.Template.Spec.InitContainers, "agent-init", intent.AgentInitImage)
 		changed = setContainerImage(current.Spec.Template.Spec.Containers, "agent", intent.AgentSidecarImage) || changed
 		if changed {
@@ -121,8 +139,13 @@ func ensureDeployment(
 	c client.Client,
 	cr *v1alpha1.PgBouncerAurora,
 	desired *appsv1.Deployment,
-	intent control.RoleWorkloadIntent,
-) error {
+) (ApplyResult, error) {
+	result := ApplyResult{
+		Deployment:     desired.Name,
+		Role:           desired.Labels[LabelRole],
+		Replicas:       deploymentReplicas(desired.Spec.Replicas),
+		SpecGeneration: cr.Generation,
+	}
 	// Compare the render after Kubernetes defaulting. Otherwise fields such as
 	// revisionHistoryLimit and progressDeadlineSeconds exist only on the stored
 	// object, producing a false patch and a false rollout log every reconcile.
@@ -130,23 +153,21 @@ func ensureDeployment(
 	err := c.Get(ctx, types.NamespacedName{Namespace: desired.Namespace, Name: desired.Name}, current)
 	if apierrors.IsNotFound(err) {
 		if err := c.Create(ctx, desired); err != nil {
-			return fmt.Errorf("create deployment %s: %w", desired.Name, err)
+			return result, fmt.Errorf("create deployment %s: %w", desired.Name, err)
 		}
-		return nil
+		result.Created = true
+		return result, nil
 	}
 	if err != nil {
-		return fmt.Errorf("read deployment %s: %w", desired.Name, err)
+		return result, fmt.Errorf("read deployment %s: %w", desired.Name, err)
 	}
-	if !intent.SetAgentImages {
-		preserveAgentImages(current, desired)
-	}
+	preserveAgentImages(current, desired)
 	base := current.DeepCopy()
-	if _, err := reconcileControllerReference(cr, c.Scheme(), current); err != nil {
-		return fmt.Errorf("own deployment %s: %w", desired.Name, err)
+	ownerChanged, err := reconcileControllerReference(cr, c.Scheme(), current)
+	if err != nil {
+		return result, fmt.Errorf("own deployment %s: %w", desired.Name, err)
 	}
-	agentImageOnly := deploymentChangeIsAgentImageOnly(current, desired)
-	previousReplicas := deploymentReplicas(current.Spec.Replicas)
-	nextReplicas := deploymentReplicas(desired.Spec.Replicas)
+	result.PreviousReplicas = deploymentReplicas(current.Spec.Replicas)
 	current.Spec = desired.Spec
 	current.Labels = copyStringMap(desired.Labels)
 	current.Annotations = deploymentAnnotations(desired.Annotations, current.Annotations)
@@ -157,53 +178,45 @@ func ensureDeployment(
 	// rollout this normalization exists to prevent.
 	comparisonBase := base.DeepCopy()
 	comparisonTarget := current.DeepCopy()
-	defaultDeploymentForComparison(comparisonBase)
-	defaultDeploymentForComparison(comparisonTarget)
-	comparisonPatch := client.MergeFrom(comparisonBase)
-	data, err := comparisonPatch.Data(comparisonTarget)
-	if err != nil {
-		return fmt.Errorf("diff deployment %s: %w", desired.Name, err)
+	applyDeploymentAPIDefaultsForComparison(comparisonBase)
+	applyDeploymentAPIDefaultsForComparison(comparisonTarget)
+	result.ChangedFields, result.TemplateChanged = deploymentChangedFields(comparisonBase, comparisonTarget)
+	if len(result.ChangedFields) == 0 && !ownerChanged {
+		return result, nil
 	}
-	if len(data) == 0 || string(data) == "{}" {
-		return nil
+	if len(result.ChangedFields) == 0 {
+		// An ownership repair must not carry comparison-only default differences
+		// into the real patch as apparent spec mutations.
+		current.Spec = base.Spec
+		current.Labels = copyStringMap(base.Labels)
+		current.Annotations = copyStringMap(base.Annotations)
 	}
-
-	// Ownership repair is a real Kubernetes write but not a CR render change.
-	// Compare the same normalized objects with owner references held constant
-	// so the workload event reports only fields produced by render.
-	renderComparisonTarget := comparisonTarget.DeepCopy()
-	renderComparisonTarget.OwnerReferences = append([]metav1.OwnerReference(nil), comparisonBase.OwnerReferences...)
-	renderData, err := client.MergeFrom(comparisonBase).Data(renderComparisonTarget)
-	if err != nil {
-		return fmt.Errorf("diff rendered deployment %s: %w", desired.Name, err)
-	}
-	renderChanged := len(renderData) > 0 && string(renderData) != "{}"
-	templateChanged := renderChanged && patchTouchesTemplate(renderData)
 	patch := client.MergeFrom(base)
 	if err := c.Patch(ctx, current, patch); err != nil {
-		return fmt.Errorf("update deployment %s: %w", desired.Name, err)
+		return result, fmt.Errorf("update deployment %s: %w", desired.Name, err)
 	}
-	if current.ResourceVersion == base.ResourceVersion {
-		// The server stored no change: the diff was only in fields it defaults
-		// or canonicalizes back to the same object. Not a real rollout.
-		return nil
+	result.Patched = true
+	return result, nil
+}
+
+func logDeploymentApply(ctx context.Context, crName string, result ApplyResult) {
+	if !result.Patched || len(result.ChangedFields) == 0 {
+		return
 	}
-	if renderChanged && !agentImageOnly {
-		logging.Emit(log.FromContext(ctx).WithValues("cr", cr.Name), []logging.Event{{
-			Source:  logging.SourceApplyWorkload,
-			Summary: "deployment render applied",
-			Detail:  "The current CR render changed this fixed PgBouncer Deployment; this is normal workload reconciliation, not an agent upgrade campaign.",
-			Attrs: []any{
-				"deployment", desired.Name,
-				"role", desired.Labels[LabelRole],
-				"replicas", fmt.Sprintf("%d->%d", previousReplicas, nextReplicas),
-				"podTemplateChanged", templateChanged,
-				"rolloutExpected", templateChanged,
-				"specGeneration", cr.Generation,
-			},
-		}})
-	}
-	return nil
+	logging.Emit(log.FromContext(ctx).WithValues("cr", crName), []logging.Event{{
+		Source:  logging.SourceApplyWorkload,
+		Summary: "deployment render applied",
+		Detail:  "The current CR render changed this fixed PgBouncer Deployment; this is normal workload reconciliation, not an agent upgrade campaign.",
+		Attrs: []any{
+			"deployment", result.Deployment,
+			"role", result.Role,
+			"changedFields", result.ChangedFields,
+			"replicas", fmt.Sprintf("%d->%d", result.PreviousReplicas, result.Replicas),
+			"podTemplateChanged", result.TemplateChanged,
+			"rolloutExpected", result.TemplateChanged,
+			"specGeneration", result.SpecGeneration,
+		},
+	}})
 }
 
 // preserveAgentImages keeps normal workload convergence out of the upgrade
@@ -236,11 +249,18 @@ func copyContainerImage(source, target []corev1.Container, name string) {
 	}
 }
 
-// defaultDeploymentForComparison mirrors the stable API-server defaults that
-// appear on a stored Deployment but are absent from a client-side render. The
-// operator therefore compares semantic desired state, while a removed custom
-// value still converges back to the Kubernetes default.
-func defaultDeploymentForComparison(deployment *appsv1.Deployment) {
+// applyDeploymentAPIDefaultsForComparison mirrors the apps/v1 Deployment
+// defaults materialized by Kubernetes v1.36.2. It is the single source used by
+// reconciliation and the API-server fixture tests, and it may only receive a
+// comparison copy: the real rendered object must remain free of implicit API
+// defaults. When Kubernetes dependencies are upgraded, compare this function
+// with pkg/apis/apps/v1.SetObjectDefaults_Deployment and let the S5 envtest
+// prove that the local contract still matches a real API server.
+func applyDeploymentAPIDefaultsForComparison(deployment *appsv1.Deployment) {
+	if deployment.Spec.Replicas == nil {
+		value := int32(1)
+		deployment.Spec.Replicas = &value
+	}
 	if deployment.Spec.RevisionHistoryLimit == nil {
 		value := int32(10)
 		deployment.Spec.RevisionHistoryLimit = &value
@@ -267,26 +287,73 @@ func defaultDeploymentForComparison(deployment *appsv1.Deployment) {
 	}
 
 	pod := &deployment.Spec.Template.Spec
-	if pod.TerminationGracePeriodSeconds == nil {
-		value := int64(30)
-		pod.TerminationGracePeriodSeconds = &value
-	}
 	if pod.DNSPolicy == "" {
 		pod.DNSPolicy = corev1.DNSClusterFirst
+	}
+	if pod.RestartPolicy == "" {
+		pod.RestartPolicy = corev1.RestartPolicyAlways
+	}
+	if pod.SecurityContext == nil {
+		pod.SecurityContext = &corev1.PodSecurityContext{}
+	}
+	if pod.TerminationGracePeriodSeconds == nil {
+		value := int64(corev1.DefaultTerminationGracePeriodSeconds)
+		pod.TerminationGracePeriodSeconds = &value
 	}
 	if pod.SchedulerName == "" {
 		pod.SchedulerName = corev1.DefaultSchedulerName
 	}
-	if pod.EnableServiceLinks == nil {
-		value := true
-		pod.EnableServiceLinks = &value
-	}
-	if pod.PreemptionPolicy == nil {
-		value := corev1.PreemptLowerPriority
-		pod.PreemptionPolicy = &value
-	}
+	defaultVolumesForComparison(pod.Volumes)
 	defaultContainersForComparison(pod.InitContainers)
 	defaultContainersForComparison(pod.Containers)
+}
+
+func defaultVolumesForComparison(volumes []corev1.Volume) {
+	for i := range volumes {
+		volume := &volumes[i]
+		if equality.Semantic.DeepEqual(volume.VolumeSource, corev1.VolumeSource{}) {
+			volume.EmptyDir = &corev1.EmptyDirVolumeSource{}
+		}
+		if volume.Secret != nil && volume.Secret.DefaultMode == nil {
+			value := int32(corev1.SecretVolumeSourceDefaultMode)
+			volume.Secret.DefaultMode = &value
+		}
+		if volume.ConfigMap != nil && volume.ConfigMap.DefaultMode == nil {
+			value := int32(corev1.ConfigMapVolumeSourceDefaultMode)
+			volume.ConfigMap.DefaultMode = &value
+		}
+		if volume.DownwardAPI != nil {
+			if volume.DownwardAPI.DefaultMode == nil {
+				value := int32(corev1.DownwardAPIVolumeSourceDefaultMode)
+				volume.DownwardAPI.DefaultMode = &value
+			}
+			defaultDownwardAPIItemsForComparison(volume.DownwardAPI.Items)
+		}
+		if volume.Projected != nil {
+			if volume.Projected.DefaultMode == nil {
+				value := int32(corev1.ProjectedVolumeSourceDefaultMode)
+				volume.Projected.DefaultMode = &value
+			}
+			for j := range volume.Projected.Sources {
+				source := &volume.Projected.Sources[j]
+				if source.DownwardAPI != nil {
+					defaultDownwardAPIItemsForComparison(source.DownwardAPI.Items)
+				}
+				if source.ServiceAccountToken != nil && source.ServiceAccountToken.ExpirationSeconds == nil {
+					value := int64(3600)
+					source.ServiceAccountToken.ExpirationSeconds = &value
+				}
+			}
+		}
+	}
+}
+
+func defaultDownwardAPIItemsForComparison(items []corev1.DownwardAPIVolumeFile) {
+	for i := range items {
+		if items[i].FieldRef != nil && items[i].FieldRef.APIVersion == "" {
+			items[i].FieldRef.APIVersion = "v1"
+		}
+	}
 }
 
 func defaultContainersForComparison(containers []corev1.Container) {
@@ -306,9 +373,21 @@ func defaultContainersForComparison(containers []corev1.Container) {
 				container.Ports[j].Protocol = corev1.ProtocolTCP
 			}
 		}
+		for j := range container.Env {
+			if source := container.Env[j].ValueFrom; source != nil {
+				if source.FieldRef != nil && source.FieldRef.APIVersion == "" {
+					source.FieldRef.APIVersion = "v1"
+				}
+				if source.FileKeyRef != nil && source.FileKeyRef.Optional == nil {
+					value := false
+					source.FileKeyRef.Optional = &value
+				}
+			}
+		}
 		defaultProbeForComparison(container.LivenessProbe)
 		defaultProbeForComparison(container.ReadinessProbe)
 		defaultProbeForComparison(container.StartupProbe)
+		defaultLifecycleForComparison(container.Lifecycle)
 	}
 }
 
@@ -317,10 +396,16 @@ func defaultImagePullPolicy(image string) corev1.PullPolicy {
 	if slash := strings.LastIndex(name, "/"); slash >= 0 {
 		name = name[slash+1:]
 	}
-	if !strings.Contains(name, ":") || strings.HasSuffix(name, ":latest") {
-		return corev1.PullAlways
+	if strings.Contains(name, "@") {
+		return corev1.PullIfNotPresent
 	}
-	return corev1.PullIfNotPresent
+	if colon := strings.LastIndex(name, ":"); colon >= 0 {
+		if name[colon+1:] == "latest" {
+			return corev1.PullAlways
+		}
+		return corev1.PullIfNotPresent
+	}
+	return corev1.PullAlways
 }
 
 func defaultProbeForComparison(probe *corev1.Probe) {
@@ -339,49 +424,77 @@ func defaultProbeForComparison(probe *corev1.Probe) {
 	if probe.FailureThreshold == 0 {
 		probe.FailureThreshold = 3
 	}
+	defaultHTTPGetForComparison(probe.HTTPGet)
+	if probe.GRPC != nil && probe.GRPC.Service == nil {
+		value := ""
+		probe.GRPC.Service = &value
+	}
 }
 
-// patchTouchesTemplate reports whether the merge-patch body changes the pod
-// template — the field a rollout depends on — so the log distinguishes a
-// template change from a replicas-only edit.
-func patchTouchesTemplate(data []byte) bool {
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal(data, &top); err != nil {
-		return true
+func defaultLifecycleForComparison(lifecycle *corev1.Lifecycle) {
+	if lifecycle == nil {
+		return
 	}
-	raw, ok := top["spec"]
-	if !ok {
-		return false
+	if lifecycle.PostStart != nil {
+		defaultHTTPGetForComparison(lifecycle.PostStart.HTTPGet)
 	}
-	var spec map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &spec); err != nil {
-		return true
+	if lifecycle.PreStop != nil {
+		defaultHTTPGetForComparison(lifecycle.PreStop.HTTPGet)
 	}
-	_, ok = spec["template"]
-	return ok
 }
 
-// deploymentChangeIsAgentImageOnly recognizes the image fields owned by the
-// authorized upgrade machine. Those patches already have upgrade phase logs;
-// ordinary CR-render logs must not duplicate them.
-func deploymentChangeIsAgentImageOnly(current, desired *appsv1.Deployment) bool {
-	if !deploymentRenderedMetadataEqual(current.ObjectMeta, desired.ObjectMeta) {
-		return false
+func defaultHTTPGetForComparison(action *corev1.HTTPGetAction) {
+	if action == nil {
+		return
 	}
-	normalized := current.Spec.DeepCopy()
-	changed := setContainerImage(normalized.Template.Spec.InitContainers, "agent-init", containerImage(desired.Spec.Template.Spec.InitContainers, "agent-init"))
-	changed = setContainerImage(normalized.Template.Spec.Containers, "agent", containerImage(desired.Spec.Template.Spec.Containers, "agent")) || changed
-	return changed && equality.Semantic.DeepDerivative(desired.Spec, *normalized)
+	if action.Path == "" {
+		action.Path = "/"
+	}
+	if action.Scheme == "" {
+		action.Scheme = corev1.URISchemeHTTP
+	}
 }
 
-// containerImage returns one named container's rendered image.
-func containerImage(containers []corev1.Container, name string) string {
-	for i := range containers {
-		if containers[i].Name == name {
-			return containers[i].Image
-		}
+// deploymentChangedFields compares only fields produced by the CR render.
+// Controller ownership is repaired by the same patch but deliberately omitted
+// because it is not a CR spec change and must not emit a render event.
+func deploymentChangedFields(current, desired *appsv1.Deployment) ([]string, bool) {
+	fields := make([]string, 0, 10)
+	if !equality.Semantic.DeepEqual(current.Labels, desired.Labels) {
+		fields = append(fields, "metadata.labels")
 	}
-	return ""
+	if !equality.Semantic.DeepEqual(current.Annotations, desired.Annotations) {
+		fields = append(fields, "metadata.annotations")
+	}
+
+	currentSpec := &current.Spec
+	desiredSpec := &desired.Spec
+	if !equality.Semantic.DeepEqual(currentSpec.Replicas, desiredSpec.Replicas) {
+		fields = append(fields, "spec.replicas")
+	}
+	templateChanged := !equality.Semantic.DeepEqual(currentSpec.Template, desiredSpec.Template)
+	if templateChanged {
+		fields = append(fields, "spec.template")
+	}
+	if !equality.Semantic.DeepEqual(currentSpec.Selector, desiredSpec.Selector) {
+		fields = append(fields, "spec.selector")
+	}
+	if !equality.Semantic.DeepEqual(currentSpec.Strategy, desiredSpec.Strategy) {
+		fields = append(fields, "spec.strategy")
+	}
+	if currentSpec.MinReadySeconds != desiredSpec.MinReadySeconds {
+		fields = append(fields, "spec.minReadySeconds")
+	}
+	if !equality.Semantic.DeepEqual(currentSpec.RevisionHistoryLimit, desiredSpec.RevisionHistoryLimit) {
+		fields = append(fields, "spec.revisionHistoryLimit")
+	}
+	if currentSpec.Paused != desiredSpec.Paused {
+		fields = append(fields, "spec.paused")
+	}
+	if !equality.Semantic.DeepEqual(currentSpec.ProgressDeadlineSeconds, desiredSpec.ProgressDeadlineSeconds) {
+		fields = append(fields, "spec.progressDeadlineSeconds")
+	}
+	return fields, templateChanged
 }
 
 // deploymentReplicas resolves Kubernetes' nil default to one for log output.

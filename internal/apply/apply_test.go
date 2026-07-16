@@ -86,7 +86,7 @@ func targetWorkloadPlan(cr *v1alpha1.PgBouncerAurora) control.WorkloadPlan {
 		AgentSidecarImage: cr.Spec.Agent.Image,
 		SetAgentImages:    true,
 	}
-	return control.WorkloadPlan{Manage: true, Writer: intent, Reader: intent}
+	return control.WorkloadPlan{EnsureBase: true, Writer: intent, Reader: intent}
 }
 
 func TestRenderAgentLogFormat(t *testing.T) {
@@ -374,12 +374,12 @@ func TestPublishDesiredRepairsControllerReferenceWithoutGenerationBump(t *testin
 	}
 }
 
-func TestEnsureWorkloadsCreatesFixedShape(t *testing.T) {
+func TestEnsureBaseWorkloadsCreatesFixedShape(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
 
-	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
+	if err := EnsureBaseWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
 		t.Fatalf("ensure: %v", err)
 	}
 
@@ -432,7 +432,7 @@ func TestRenderedSidecarWiring(t *testing.T) {
 		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("50m")},
 	}
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
-	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
+	if err := EnsureBaseWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
 		t.Fatalf("ensure: %v", err)
 	}
 	dep := &appsv1.Deployment{}
@@ -536,18 +536,18 @@ func TestRenderedSidecarWiring(t *testing.T) {
 	}
 }
 
-func TestEnsureWorkloadsIsIdempotent(t *testing.T) {
+func TestEnsureBaseWorkloadsIsIdempotent(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
-	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
+	if err := EnsureBaseWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
 		t.Fatalf("first ensure: %v", err)
 	}
 	before := &appsv1.Deployment{}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "sample-writer"}, before); err != nil {
 		t.Fatalf("read: %v", err)
 	}
-	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
+	if err := EnsureBaseWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
 		t.Fatalf("second ensure: %v", err)
 	}
 	after := &appsv1.Deployment{}
@@ -559,11 +559,42 @@ func TestEnsureWorkloadsIsIdempotent(t *testing.T) {
 	}
 }
 
-func TestEnsureWorkloadsDoesNotRollbackAgentImageWithoutAuthority(t *testing.T) {
+func TestEnsureBaseWorkloadsPatchesCRSpecOnce(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	base := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+	if err := EnsureBaseWorkloads(ctx, base, cr, targetWorkloadPlan(cr)); err != nil {
+		t.Fatalf("create workloads: %v", err)
+	}
+
+	patches := 0
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		Patch: func(ctx context.Context, inner client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*appsv1.Deployment); ok {
+				patches++
+			}
+			return inner.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	readerReplicas := int32(4)
+	cr.Spec.PgBouncer.Reader.Replicas = &readerReplicas
+	output := captureApplyLogs(t, func(logCtx context.Context) error {
+		return EnsureBaseWorkloads(logCtx, c, cr, targetWorkloadPlan(cr))
+	})
+
+	if patches != 1 {
+		t.Fatalf("CR replica change caused %d Deployment patches, want 1", patches)
+	}
+	if got := strings.Count(output, "deployment render applied"); got != 1 {
+		t.Fatalf("CR replica change emitted %d apply logs, want 1: %s", got, output)
+	}
+}
+
+func TestEnsureBaseWorkloadsDoesNotRollbackAgentImageWithoutAuthority(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
-	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
+	if err := EnsureBaseWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
 		t.Fatalf("create workloads: %v", err)
 	}
 
@@ -581,7 +612,7 @@ func TestEnsureWorkloadsDoesNotRollbackAgentImageWithoutAuthority(t *testing.T) 
 	stalePlan := targetWorkloadPlan(cr)
 	stalePlan.Writer.SetAgentImages = false
 	stalePlan.Reader.SetAgentImages = false
-	if err := EnsureWorkloads(ctx, c, cr, stalePlan); err != nil {
+	if err := EnsureBaseWorkloads(ctx, c, cr, stalePlan); err != nil {
 		t.Fatalf("reconcile stale workload plan: %v", err)
 	}
 
@@ -600,18 +631,53 @@ func TestEnsureWorkloadsDoesNotRollbackAgentImageWithoutAuthority(t *testing.T) 
 	}
 }
 
-func TestEnsureWorkloadsDoesNotFightAuthorizedUpgradeWithStalePlan(t *testing.T) {
+func TestEnsureBaseWorkloadsNeverOwnsExistingAgentImages(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
 	base := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
-	if err := EnsureWorkloads(ctx, base, cr, targetWorkloadPlan(cr)); err != nil {
+	if err := EnsureBaseWorkloads(ctx, base, cr, targetWorkloadPlan(cr)); err != nil {
+		t.Fatalf("create workloads: %v", err)
+	}
+
+	patches := 0
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		Patch: func(ctx context.Context, inner client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*appsv1.Deployment); ok {
+				patches++
+			}
+			return inner.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	plan := targetWorkloadPlan(cr)
+	plan.Writer = control.RoleWorkloadIntent{AgentInitImage: "agent:new", AgentSidecarImage: "agent:new", SetAgentImages: true}
+	plan.Reader = control.RoleWorkloadIntent{AgentInitImage: "agent:new", AgentSidecarImage: "agent:new", SetAgentImages: true}
+	if err := EnsureBaseWorkloads(ctx, c, cr, plan); err != nil {
+		t.Fatalf("reconcile base workloads: %v", err)
+	}
+
+	if patches != 0 {
+		t.Fatalf("base workload convergence patched %d existing Deployment images", patches)
+	}
+	for _, name := range []string{"sample-writer", "sample-reader"} {
+		deployment := deploymentForTest(t, ctx, base, name)
+		if got := containerForTest(t, deployment, "agent").Image; got != cr.Spec.Agent.Image {
+			t.Fatalf("%s agent image = %q, want preserved %q", name, got, cr.Spec.Agent.Image)
+		}
+	}
+}
+
+func TestEnsureBaseWorkloadsDoesNotFightAuthorizedUpgradeWithStalePlan(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	base := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+	if err := EnsureBaseWorkloads(ctx, base, cr, targetWorkloadPlan(cr)); err != nil {
 		t.Fatalf("create workloads: %v", err)
 	}
 
 	upgrade := targetWorkloadPlan(cr)
 	upgrade.Writer = control.RoleWorkloadIntent{AgentInitImage: "agent:new", AgentSidecarImage: "agent:new", SetAgentImages: true}
 	upgrade.Reader = control.RoleWorkloadIntent{AgentInitImage: "agent:new", AgentSidecarImage: "agent:new", SetAgentImages: true}
-	if err := EnsureWorkloads(ctx, base, cr, upgrade); err != nil {
+	if err := PatchAgentImages(ctx, base, cr, upgrade); err != nil {
 		t.Fatalf("apply authorized upgrade: %v", err)
 	}
 
@@ -628,7 +694,7 @@ func TestEnsureWorkloadsDoesNotFightAuthorizedUpgradeWithStalePlan(t *testing.T)
 		},
 	})
 	output := captureApplyLogs(t, func(logCtx context.Context) error {
-		return EnsureWorkloads(logCtx, c, cr, stale)
+		return EnsureBaseWorkloads(logCtx, c, cr, stale)
 	})
 	if patches != 0 || output != "" {
 		t.Fatalf("stale ordinary plan fought the authorized image: patches=%d log=%q", patches, output)
@@ -645,38 +711,18 @@ func TestEnsureWorkloadsDoesNotFightAuthorizedUpgradeWithStalePlan(t *testing.T)
 	}
 }
 
-func TestEnsureWorkloadsDoesNotPatchAPIServerDeploymentDefaults(t *testing.T) {
+func TestEnsureBaseWorkloadsDoesNotPatchAPIServerDeploymentDefaults(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
 	base := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
-	if err := EnsureWorkloads(ctx, base, cr, targetWorkloadPlan(cr)); err != nil {
+	if err := EnsureBaseWorkloads(ctx, base, cr, targetWorkloadPlan(cr)); err != nil {
 		t.Fatalf("first ensure: %v", err)
 	}
 
 	current := deploymentForTest(t, ctx, base, "sample-writer")
-	progressDeadline := int32(600)
-	revisionHistory := int32(10)
-	maxUnavailable := intstr.FromString("25%")
-	maxSurge := intstr.FromString("25%")
-	terminationGrace := int64(30)
-	enableServiceLinks := true
-	preemptionPolicy := corev1.PreemptLowerPriority
-	current.Spec.ProgressDeadlineSeconds = &progressDeadline
-	current.Spec.RevisionHistoryLimit = &revisionHistory
-	current.Spec.Strategy.RollingUpdate = &appsv1.RollingUpdateDeployment{
-		MaxUnavailable: &maxUnavailable,
-		MaxSurge:       &maxSurge,
-	}
-	current.Spec.Template.Spec.TerminationGracePeriodSeconds = &terminationGrace
-	current.Spec.Template.Spec.DNSPolicy = corev1.DNSClusterFirst
-	current.Spec.Template.Spec.SchedulerName = corev1.DefaultSchedulerName
-	current.Spec.Template.Spec.EnableServiceLinks = &enableServiceLinks
-	current.Spec.Template.Spec.PreemptionPolicy = &preemptionPolicy
-	for i := range current.Spec.Template.Spec.InitContainers {
-		defaultContainersForComparison(current.Spec.Template.Spec.InitContainers[i : i+1])
-	}
-	for i := range current.Spec.Template.Spec.Containers {
-		defaultContainersForComparison(current.Spec.Template.Spec.Containers[i : i+1])
+	applyDeploymentAPIDefaultsForComparison(current)
+	if current.Spec.RevisionHistoryLimit == nil || current.Spec.Template.Spec.SecurityContext == nil {
+		t.Fatal("API-server fixture did not materialize Deployment defaults")
 	}
 	if err := base.Update(ctx, current); err != nil {
 		t.Fatalf("simulate API server defaults: %v", err)
@@ -692,18 +738,57 @@ func TestEnsureWorkloadsDoesNotPatchAPIServerDeploymentDefaults(t *testing.T) {
 		},
 	})
 	output := captureApplyLogs(t, func(logCtx context.Context) error {
-		return EnsureWorkloads(logCtx, c, cr, targetWorkloadPlan(cr))
+		return EnsureBaseWorkloads(logCtx, c, cr, targetWorkloadPlan(cr))
 	})
 	if patches != 0 || output != "" {
 		t.Fatalf("API defaults must not cause a patch or apply log: patches=%d log=%q", patches, output)
 	}
 }
 
-func TestEnsureWorkloadsDoesNotPersistComparisonDefaults(t *testing.T) {
+func TestEnsureBaseWorkloadsRestoresCustomFieldToAPIDefaultAndConverges(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
 	base := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
-	if err := EnsureWorkloads(ctx, base, cr, targetWorkloadPlan(cr)); err != nil {
+	if err := EnsureBaseWorkloads(ctx, base, cr, targetWorkloadPlan(cr)); err != nil {
+		t.Fatalf("first ensure: %v", err)
+	}
+
+	current := deploymentForTest(t, ctx, base, "sample-writer")
+	custom := int32(5)
+	current.Spec.RevisionHistoryLimit = &custom
+	if err := base.Update(ctx, current); err != nil {
+		t.Fatalf("seed custom revisionHistoryLimit: %v", err)
+	}
+
+	patches := 0
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		Patch: func(ctx context.Context, inner client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if deployment, ok := obj.(*appsv1.Deployment); ok && deployment.Name == "sample-writer" {
+				patches++
+			}
+			return inner.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	firstOutput := captureApplyLogs(t, func(logCtx context.Context) error {
+		return EnsureBaseWorkloads(logCtx, c, cr, targetWorkloadPlan(cr))
+	})
+	if patches != 1 || !strings.Contains(firstOutput, "spec.revisionHistoryLimit") {
+		t.Fatalf("custom value removal must patch and report once: patches=%d log=%q", patches, firstOutput)
+	}
+
+	secondOutput := captureApplyLogs(t, func(logCtx context.Context) error {
+		return EnsureBaseWorkloads(logCtx, c, cr, targetWorkloadPlan(cr))
+	})
+	if patches != 1 || secondOutput != "" {
+		t.Fatalf("restored API default did not converge: patches=%d secondLog=%q", patches, secondOutput)
+	}
+}
+
+func TestEnsureBaseWorkloadsDoesNotPersistComparisonDefaults(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	base := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+	if err := EnsureBaseWorkloads(ctx, base, cr, targetWorkloadPlan(cr)); err != nil {
 		t.Fatalf("first ensure: %v", err)
 	}
 
@@ -721,7 +806,7 @@ func TestEnsureWorkloadsDoesNotPersistComparisonDefaults(t *testing.T) {
 			return inner.Patch(ctx, obj, patch, opts...)
 		},
 	})
-	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
+	if err := EnsureBaseWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
 		t.Fatalf("second ensure: %v", err)
 	}
 	if patches != 0 {
@@ -733,11 +818,11 @@ func TestEnsureWorkloadsDoesNotPersistComparisonDefaults(t *testing.T) {
 	}
 }
 
-func TestEnsureWorkloadsPatchesDeploymentSpec(t *testing.T) {
+func TestPatchAgentImagesPatchesDeploymentSpec(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
 	base := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
-	if err := EnsureWorkloads(ctx, base, cr, targetWorkloadPlan(cr)); err != nil {
+	if err := EnsureBaseWorkloads(ctx, base, cr, targetWorkloadPlan(cr)); err != nil {
 		t.Fatalf("first ensure: %v", err)
 	}
 
@@ -760,8 +845,8 @@ func TestEnsureWorkloadsPatchesDeploymentSpec(t *testing.T) {
 	})
 
 	cr.Spec.Agent.Image = "agent:next"
-	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
-		t.Fatalf("second ensure: %v", err)
+	if err := PatchAgentImages(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
+		t.Fatalf("patch agent images: %v", err)
 	}
 	if updates != 0 || patches != 2 {
 		t.Fatalf("deployment writes: updates=%d patches=%d, want updates=0 patches=2", updates, patches)
@@ -774,18 +859,18 @@ func TestEnsureWorkloadsPatchesDeploymentSpec(t *testing.T) {
 	}
 }
 
-func TestEnsureWorkloadsLogsCRRenderedDeploymentChangeOnly(t *testing.T) {
+func TestEnsureBaseWorkloadsLogsCRRenderedDeploymentChangeOnly(t *testing.T) {
 	cr := sampleCR()
 	cr.Generation = 7
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
-	if err := EnsureWorkloads(context.Background(), c, cr, targetWorkloadPlan(cr)); err != nil {
+	if err := EnsureBaseWorkloads(context.Background(), c, cr, targetWorkloadPlan(cr)); err != nil {
 		t.Fatalf("first ensure: %v", err)
 	}
 
 	readerReplicas := int32(4)
 	cr.Spec.PgBouncer.Reader.Replicas = &readerReplicas
 	output := captureApplyLogs(t, func(ctx context.Context) error {
-		return EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr))
+		return EnsureBaseWorkloads(ctx, c, cr, targetWorkloadPlan(cr))
 	})
 	for _, want := range []string{
 		"apply.workload",
@@ -793,6 +878,7 @@ func TestEnsureWorkloadsLogsCRRenderedDeploymentChangeOnly(t *testing.T) {
 		"deployment render applied",
 		"deployment=sample-reader",
 		"role=reader",
+		"changedFields=spec.replicas",
 		"replicas=3->4",
 		"podTemplateChanged=false",
 		"rolloutExpected=false",
@@ -807,7 +893,7 @@ func TestEnsureWorkloadsLogsCRRenderedDeploymentChangeOnly(t *testing.T) {
 	}
 
 	output = captureApplyLogs(t, func(ctx context.Context) error {
-		return EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr))
+		return EnsureBaseWorkloads(ctx, c, cr, targetWorkloadPlan(cr))
 	})
 	if output != "" {
 		t.Fatalf("unchanged render must stay silent: %s", output)
@@ -815,7 +901,7 @@ func TestEnsureWorkloadsLogsCRRenderedDeploymentChangeOnly(t *testing.T) {
 
 	cr.Spec.Agent.Image = "agent:next"
 	output = captureApplyLogs(t, func(ctx context.Context) error {
-		return EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr))
+		return PatchAgentImages(ctx, c, cr, targetWorkloadPlan(cr))
 	})
 	if strings.Contains(output, "deployment render applied") {
 		t.Fatalf("agent image-only patches already belong to upgrade logs: %s", output)
@@ -850,11 +936,11 @@ func captureApplyLogs(t *testing.T, run func(context.Context) error) string {
 	return string(raw)
 }
 
-func TestEnsureWorkloadsIgnoresDeploymentRevisionAnnotation(t *testing.T) {
+func TestEnsureBaseWorkloadsIgnoresDeploymentRevisionAnnotation(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
-	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
+	if err := EnsureBaseWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
 		t.Fatalf("first ensure: %v", err)
 	}
 
@@ -872,7 +958,7 @@ func TestEnsureWorkloadsIgnoresDeploymentRevisionAnnotation(t *testing.T) {
 	}
 	before := deployment.ResourceVersion
 
-	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
+	if err := EnsureBaseWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
 		t.Fatalf("second ensure: %v", err)
 	}
 	if err := c.Get(ctx, key, deployment); err != nil {
@@ -886,7 +972,7 @@ func TestEnsureWorkloadsIgnoresDeploymentRevisionAnnotation(t *testing.T) {
 	}
 }
 
-func TestEnsureWorkloadsRepairsControllerOwnerReferences(t *testing.T) {
+func TestEnsureBaseWorkloadsRepairsControllerOwnerReferences(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
 	cr.UID = types.UID("current-uid")
@@ -894,7 +980,7 @@ func TestEnsureWorkloadsRepairsControllerOwnerReferences(t *testing.T) {
 	cr.Spec.PgBouncer.PodDisruptionBudget = &v1alpha1.PodDisruptionBudgetSpec{MinAvailable: &minAvailable}
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
 	plan := targetWorkloadPlan(cr)
-	if err := EnsureWorkloads(ctx, c, cr, plan); err != nil {
+	if err := EnsureBaseWorkloads(ctx, c, cr, plan); err != nil {
 		t.Fatalf("create workloads: %v", err)
 	}
 
@@ -935,11 +1021,27 @@ func TestEnsureWorkloadsRepairsControllerOwnerReferences(t *testing.T) {
 		t.Fatalf("clear PDB owner: %v", err)
 	}
 
+	var deploymentPatch string
+	c = interceptor.NewClient(c, interceptor.Funcs{
+		Patch: func(ctx context.Context, inner client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if deployment, ok := obj.(*appsv1.Deployment); ok && deployment.Name == workloadKey.Name {
+				data, err := patch.Data(obj)
+				if err != nil {
+					return err
+				}
+				deploymentPatch = string(data)
+			}
+			return inner.Patch(ctx, obj, patch, opts...)
+		},
+	})
 	output := captureApplyLogs(t, func(logCtx context.Context) error {
-		return EnsureWorkloads(logCtx, c, cr, plan)
+		return EnsureBaseWorkloads(logCtx, c, cr, plan)
 	})
 	if strings.Contains(output, "deployment render applied") {
 		t.Fatalf("owner repair must not be reported as a CR render change: %s", output)
+	}
+	if strings.Contains(deploymentPatch, `"spec"`) {
+		t.Fatalf("owner repair patch included a Deployment spec mutation: %s", deploymentPatch)
 	}
 	for _, target := range []struct {
 		key    types.NamespacedName
@@ -959,12 +1061,12 @@ func TestEnsureWorkloadsRepairsControllerOwnerReferences(t *testing.T) {
 	}
 }
 
-func TestEnsureWorkloadsRejectsForeignControllerOwner(t *testing.T) {
+func TestEnsureBaseWorkloadsRejectsForeignControllerOwner(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
 	plan := targetWorkloadPlan(cr)
-	if err := EnsureWorkloads(ctx, c, cr, plan); err != nil {
+	if err := EnsureBaseWorkloads(ctx, c, cr, plan); err != nil {
 		t.Fatalf("create workloads: %v", err)
 	}
 
@@ -984,16 +1086,16 @@ func TestEnsureWorkloadsRejectsForeignControllerOwner(t *testing.T) {
 	if err := c.Update(ctx, deployment); err != nil {
 		t.Fatalf("seed foreign owner: %v", err)
 	}
-	if err := EnsureWorkloads(ctx, c, cr, plan); err == nil {
+	if err := EnsureBaseWorkloads(ctx, c, cr, plan); err == nil {
 		t.Fatal("foreign controller owner must not be overwritten")
 	}
 }
 
-func TestEnsureAgentImagesOnlyPatchesAgentContainers(t *testing.T) {
+func TestPatchAgentImagesOnlyPatchesAgentContainers(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
-	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
+	if err := EnsureBaseWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
 		t.Fatalf("create workloads: %v", err)
 	}
 
@@ -1014,7 +1116,7 @@ func TestEnsureAgentImagesOnlyPatchesAgentContainers(t *testing.T) {
 	upgrade := targetWorkloadPlan(cr)
 	upgrade.Writer = control.RoleWorkloadIntent{AgentInitImage: "agent:new", AgentSidecarImage: "agent:new", SetAgentImages: true}
 	upgrade.Reader = control.RoleWorkloadIntent{AgentInitImage: "agent:new", AgentSidecarImage: "agent:new", SetAgentImages: true}
-	if err := EnsureAgentImages(ctx, c, cr, upgrade); err != nil {
+	if err := PatchAgentImages(ctx, c, cr, upgrade); err != nil {
 		t.Fatalf("agent-only update: %v", err)
 	}
 	if err := c.Get(ctx, key, reader); err != nil {
@@ -1030,6 +1132,35 @@ func TestEnsureAgentImagesOnlyPatchesAgentContainers(t *testing.T) {
 	}
 	if images["pgbouncer"] != "pgbouncer:unrelated-drift" {
 		t.Fatalf("agent-only path rewrote unrelated container: %#v", images)
+	}
+}
+
+func TestPatchAgentImagesReadsOnlyAuthorizedRole(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	base := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+	if err := EnsureBaseWorkloads(ctx, base, cr, targetWorkloadPlan(cr)); err != nil {
+		t.Fatalf("create workloads: %v", err)
+	}
+
+	reads := map[string]int{}
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		Get: func(ctx context.Context, inner client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*appsv1.Deployment); ok {
+				reads[key.Name]++
+			}
+			return inner.Get(ctx, key, obj, opts...)
+		},
+	})
+	plan := targetWorkloadPlan(cr)
+	plan.Writer.SetAgentImages = false
+	plan.Reader = control.RoleWorkloadIntent{AgentInitImage: "agent:new", AgentSidecarImage: "agent:new", SetAgentImages: true}
+	if err := PatchAgentImages(ctx, c, cr, plan); err != nil {
+		t.Fatalf("patch reader image: %v", err)
+	}
+
+	if reads["sample-writer"] != 0 || reads["sample-reader"] != 1 {
+		t.Fatalf("Deployment reads = %#v, want only sample-reader once", reads)
 	}
 }
 
@@ -1427,7 +1558,7 @@ func TestReclaimPodsUIDPrecondition(t *testing.T) {
 	}
 }
 
-func TestEnsureWorkloadsMergesRoleTemplatesAndPDB(t *testing.T) {
+func TestEnsureBaseWorkloadsMergesRoleTemplatesAndPDB(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
 	minReady := int32(7)
@@ -1481,7 +1612,7 @@ func TestEnsureWorkloadsMergesRoleTemplatesAndPDB(t *testing.T) {
 	cr.Spec.Services.Reader.Port = &readerServicePort
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
 
-	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
+	if err := EnsureBaseWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
 		t.Fatalf("ensure workloads: %v", err)
 	}
 
@@ -1534,7 +1665,7 @@ func TestEnsureWorkloadsMergesRoleTemplatesAndPDB(t *testing.T) {
 	}
 }
 
-func TestEnsureWorkloadsRendersFullServiceTemplate(t *testing.T) {
+func TestEnsureBaseWorkloadsRendersFullServiceTemplate(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
 	port := int32(15432)
@@ -1572,7 +1703,7 @@ func TestEnsureWorkloadsRendersFullServiceTemplate(t *testing.T) {
 	}
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
 
-	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
+	if err := EnsureBaseWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
 		t.Fatalf("ensure workloads: %v", err)
 	}
 	service := &corev1.Service{}
@@ -1596,13 +1727,13 @@ func TestEnsureWorkloadsRendersFullServiceTemplate(t *testing.T) {
 	}
 }
 
-func TestEnsureWorkloadsPreflightRejectsConflictsWithoutWrites(t *testing.T) {
+func TestEnsureBaseWorkloadsPreflightRejectsConflictsWithoutWrites(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
 	cr.Spec.PgBouncer.Volumes = []corev1.Volume{{Name: "config"}}
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
 
-	err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr))
+	err := EnsureBaseWorkloads(ctx, c, cr, targetWorkloadPlan(cr))
 	if err == nil || !strings.Contains(err.Error(), "operator-owned") {
 		t.Fatalf("reserved volume error = %v", err)
 	}
@@ -1615,7 +1746,7 @@ func TestEnsureWorkloadsPreflightRejectsConflictsWithoutWrites(t *testing.T) {
 	}
 }
 
-func TestEnsureWorkloadsRejectsInvalidPgBouncerConfigBeforeWrites(t *testing.T) {
+func TestEnsureBaseWorkloadsRejectsInvalidPgBouncerConfigBeforeWrites(t *testing.T) {
 	cases := []struct {
 		name    string
 		mutate  func(*v1alpha1.PgBouncerAurora)
@@ -1663,7 +1794,7 @@ func TestEnsureWorkloadsRejectsInvalidPgBouncerConfigBeforeWrites(t *testing.T) 
 			cr := sampleCR()
 			tc.mutate(cr)
 			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
-			err := EnsureWorkloads(context.Background(), c, cr, targetWorkloadPlan(cr))
+			err := EnsureBaseWorkloads(context.Background(), c, cr, targetWorkloadPlan(cr))
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("want error containing %q, got %v", tc.wantErr, err)
 			}
@@ -1676,13 +1807,13 @@ func TestEnsureWorkloadsRejectsInvalidPgBouncerConfigBeforeWrites(t *testing.T) 
 	}
 }
 
-func TestEnsureWorkloadsAllowsRestrictiveSocketForSharedUID(t *testing.T) {
+func TestEnsureBaseWorkloadsAllowsRestrictiveSocketForSharedUID(t *testing.T) {
 	cr := sampleCR()
 	uid := int64(1000)
 	cr.Spec.PgBouncer.Config.PgBouncer = map[string]string{"unix_socket_mode": "0700"}
 	cr.Spec.PgBouncer.PodSecurityContext = &corev1.PodSecurityContext{RunAsUser: &uid}
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
-	if err := EnsureWorkloads(context.Background(), c, cr, targetWorkloadPlan(cr)); err != nil {
+	if err := EnsureBaseWorkloads(context.Background(), c, cr, targetWorkloadPlan(cr)); err != nil {
 		t.Fatalf("shared UID should satisfy restrictive socket mode: %v", err)
 	}
 }
@@ -1797,7 +1928,7 @@ func TestApplyPublishFailureKeepsCheckpointWithoutAdvancingDisplayPhase(t *testi
 	}
 }
 
-func TestEnsureWorkloadsRejectsUnsafeDeploymentAndServiceTemplates(t *testing.T) {
+func TestEnsureBaseWorkloadsRejectsUnsafeDeploymentAndServiceTemplates(t *testing.T) {
 	cases := []struct {
 		name   string
 		mutate func(*v1alpha1.PgBouncerAurora)
@@ -1820,7 +1951,7 @@ func TestEnsureWorkloadsRejectsUnsafeDeploymentAndServiceTemplates(t *testing.T)
 			cr := sampleCR()
 			tc.mutate(cr)
 			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
-			if err := EnsureWorkloads(context.Background(), c, cr, targetWorkloadPlan(cr)); err == nil {
+			if err := EnsureBaseWorkloads(context.Background(), c, cr, targetWorkloadPlan(cr)); err == nil {
 				t.Fatal("invalid template must fail before writes")
 			}
 			writer := &appsv1.Deployment{}
@@ -1832,12 +1963,12 @@ func TestEnsureWorkloadsRejectsUnsafeDeploymentAndServiceTemplates(t *testing.T)
 	}
 }
 
-func TestEnsureWorkloadsPreservesAllocatedServiceFields(t *testing.T) {
+func TestEnsureBaseWorkloadsPreservesAllocatedServiceFields(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
 	cr.Spec.Services.Writer.Type = corev1.ServiceTypeNodePort
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
-	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
+	if err := EnsureBaseWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
 		t.Fatalf("first ensure: %v", err)
 	}
 	service := &corev1.Service{}
@@ -1852,7 +1983,7 @@ func TestEnsureWorkloadsPreservesAllocatedServiceFields(t *testing.T) {
 		t.Fatalf("seed allocated fields: %v", err)
 	}
 
-	if err := EnsureWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
+	if err := EnsureBaseWorkloads(ctx, c, cr, targetWorkloadPlan(cr)); err != nil {
 		t.Fatalf("second ensure: %v", err)
 	}
 	if err := c.Get(ctx, key, service); err != nil {

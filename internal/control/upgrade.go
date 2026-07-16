@@ -56,18 +56,13 @@ type RoleWorkloadIntent struct {
 	SetAgentImages bool
 }
 
-// WorkloadPlan is apply's complete render input for the fixed writer/reader
-// Deployments. The boolean gates ordinary workload convergence only; image
-// selection remains a pure control result.
+// WorkloadPlan carries two independent apply authorities: base workload
+// convergence and role-scoped agent image patches. Keeping them separate makes
+// it impossible for a normal Deployment render to infer upgrade ownership.
 type WorkloadPlan struct {
-	// Manage permits normal full Deployment/Service convergence.
-	Manage bool
-	// AgentOnly permits only the two agent image fields to change on an
-	// existing Deployment. It is the narrow recovery path for a startup/cron
-	// authorized upgrade while contract safety freezes normal mutation.
-	AgentOnly bool
-	Writer    RoleWorkloadIntent
-	Reader    RoleWorkloadIntent
+	EnsureBase bool
+	Writer     RoleWorkloadIntent
+	Reader     RoleWorkloadIntent
 }
 
 // AgentUpgradeVerdict is the complete pure campaign decision. Started means a
@@ -405,15 +400,15 @@ func agentImageChangeAllowed(gate AgentUpgradeGate, compatibility AgentContractV
 
 func observedWorkloadPlan(s observe.Snapshot, target string) WorkloadPlan {
 	plan := WorkloadPlan{
-		Manage: true,
-		Writer: observedRoleIntent(s.Workloads.Writer, target),
-		Reader: observedRoleIntent(s.Workloads.Reader, target),
+		EnsureBase: true,
+		Writer:     observedRoleIntent(s.Workloads.Writer, target),
+		Reader:     observedRoleIntent(s.Workloads.Reader, target),
 	}
 	if target == "" && (!s.Workloads.Writer.DeploymentExists || !s.Workloads.Reader.DeploymentExists) {
 		// Do not create a Pod template with an empty agent image while the
 		// implicit manager-image source is unverified. A later scheduler tick
 		// or ordinary reconcile with a healthy manager will supply the target.
-		plan.Manage = false
+		plan.EnsureBase = false
 	}
 	return plan
 }

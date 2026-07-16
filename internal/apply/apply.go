@@ -29,7 +29,7 @@ import (
 
 // Apply runs the Decision's ordered steps and returns any plumbing error.
 func Apply(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, decision control.Decision) error {
-	if decision.Workloads.Manage || decision.Writer.Publish || decision.Reader.Publish {
+	if decision.Workloads.EnsureBase || decision.Writer.Publish || decision.Reader.Publish {
 		if _, err := validatePgBouncerConfig(cr); err != nil {
 			return err
 		}
@@ -42,13 +42,16 @@ func Apply(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, d
 		return err
 	}
 
-	// 2. Converge the fixed workloads using control's selected agent images.
-	if decision.Workloads.Manage {
-		if err := EnsureWorkloads(ctx, c, cr, decision.Workloads); err != nil {
+	// 2. Converge the fixed workload shape, then apply any independently
+	// authorized agent image patches. Base convergence never owns an existing
+	// Deployment's agent images.
+	if decision.Workloads.EnsureBase {
+		if err := EnsureBaseWorkloads(ctx, c, cr, decision.Workloads); err != nil {
 			return err
 		}
-	} else if decision.Workloads.AgentOnly {
-		if err := EnsureAgentImages(ctx, c, cr, decision.Workloads); err != nil {
+	}
+	if decision.Workloads.Writer.SetAgentImages || decision.Workloads.Reader.SetAgentImages {
+		if err := PatchAgentImages(ctx, c, cr, decision.Workloads); err != nil {
 			return err
 		}
 	}
