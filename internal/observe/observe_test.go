@@ -2128,3 +2128,30 @@ func TestCacheChangesNamesNewFacts(t *testing.T) {
 		t.Fatalf("an identical cache must report no changes: %v", got)
 	}
 }
+
+func TestGreenProbeIdentitySurvivesRename(t *testing.T) {
+	ipVerified := v1alpha1.BlueGreenTargetCoordinateStatus{
+		Name: "db-1-green", Endpoint: "db-1-green.example", Port: 5432,
+		Address: "192.168.100.139", DBI: "db-GRN1",
+		CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
+	}
+	// Same physical DBI, DNS endpoint renamed by the switchover: still the same
+	// coordinate, so IP-primary probing continues instead of resetting to DNS.
+	if !sameGreenProbeIdentity(ipVerified, RDSInstance{Endpoint: "db-1.example", Port: 5432, DBI: "db-GRN1"}) {
+		t.Fatal("a rename on the same DBI must keep an IP-verified coordinate")
+	}
+	// A different DBI is a genuine replacement, not a rename: re-verify.
+	if sameGreenProbeIdentity(ipVerified, RDSInstance{Endpoint: "db-1.example", Port: 5432, DBI: "db-OTHER"}) {
+		t.Fatal("a different DBI is a replacement, not a rename")
+	}
+	// Without a verified IP yet, a DNS change restarts verification.
+	dnsOnly := ipVerified
+	dnsOnly.CoordinatePhase = v1alpha1.BlueGreenCoordinateDNSUnverified
+	if sameGreenProbeIdentity(dnsOnly, RDSInstance{Endpoint: "db-1.example", Port: 5432, DBI: "db-GRN1"}) {
+		t.Fatal("without a verified IP a renamed endpoint restarts verification")
+	}
+	// An identical endpoint is trivially the same coordinate.
+	if !sameGreenProbeIdentity(ipVerified, RDSInstance{Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN1"}) {
+		t.Fatal("an identical endpoint is the same coordinate")
+	}
+}
