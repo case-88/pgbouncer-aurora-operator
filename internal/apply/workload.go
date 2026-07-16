@@ -135,22 +135,28 @@ func ensureDeployment(ctx context.Context, c client.Client, cr *v1alpha1.PgBounc
 	current.Annotations = deploymentAnnotations(desired.Annotations, current.Annotations)
 	current.OwnerReferences = append([]metav1.OwnerReference(nil), desired.OwnerReferences...)
 
-	// The merge patch the API server would store is the only honest signal of
-	// change. A Go-level DeepDerivative flags canonicalized values (Quantity
-	// formatting, defaulted fields) that the server treats as identical, which
-	// otherwise re-logs and re-patches every reconcile. An empty patch means
-	// nothing real changed: stay silent and skip the no-op write.
+	// The stored resourceVersion is the only honest signal of change. A Go-level
+	// merge patch can be non-empty for values the API server reconciles to the
+	// same object (defaulted or canonicalized fields), which otherwise re-logs
+	// every reconcile. A genuinely empty patch skips the write; any other patch
+	// is sent, but only one that actually advanced the resourceVersion — a real
+	// stored change — is logged as a rollout.
 	patch := client.MergeFrom(base)
 	data, err := patch.Data(current)
 	if err != nil {
 		return fmt.Errorf("diff deployment %s: %w", desired.Name, err)
 	}
-	specChanged, templateChanged := deploymentPatchScope(data)
-	if !specChanged {
+	if len(data) == 0 || string(data) == "{}" {
 		return nil
 	}
+	templateChanged := patchTouchesTemplate(data)
 	if err := c.Patch(ctx, current, patch); err != nil {
 		return fmt.Errorf("update deployment %s: %w", desired.Name, err)
+	}
+	if current.ResourceVersion == base.ResourceVersion {
+		// The server stored no change: the diff was only in fields it defaults
+		// or canonicalizes back to the same object. Not a real rollout.
+		return nil
 	}
 	if !agentImageOnly {
 		logging.Emit(log.FromContext(ctx).WithValues("cr", cr.Name), []logging.Event{{
@@ -170,33 +176,24 @@ func ensureDeployment(ctx context.Context, c client.Client, cr *v1alpha1.PgBounc
 	return nil
 }
 
-// deploymentPatchScope inspects the merge-patch body the API server would
-// apply. specChanged is true when any spec/metadata field actually differs;
-// templateChanged is true only when the pod template — the field a rollout
-// depends on — is part of that diff. An empty patch reports no change.
-func deploymentPatchScope(data []byte) (specChanged, templateChanged bool) {
-	if len(data) == 0 || string(data) == "{}" {
-		return false, false
-	}
+// patchTouchesTemplate reports whether the merge-patch body changes the pod
+// template — the field a rollout depends on — so the log distinguishes a
+// template change from a replicas-only edit.
+func patchTouchesTemplate(data []byte) bool {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(data, &top); err != nil {
-		// An unreadable diff is treated as a real change so a genuine update is
-		// never silently dropped.
-		return true, true
+		return true
 	}
-	if raw, ok := top["spec"]; ok {
-		specChanged = true
-		var spec map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &spec); err == nil {
-			_, templateChanged = spec["template"]
-		} else {
-			templateChanged = true
-		}
+	raw, ok := top["spec"]
+	if !ok {
+		return false
 	}
-	if _, ok := top["metadata"]; ok {
-		specChanged = true
+	var spec map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &spec); err != nil {
+		return true
 	}
-	return specChanged, templateChanged
+	_, ok = spec["template"]
+	return ok
 }
 
 // deploymentChangeIsAgentImageOnly recognizes the image fields owned by the
