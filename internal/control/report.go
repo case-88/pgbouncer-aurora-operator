@@ -27,7 +27,7 @@ func buildReport(s observe.Snapshot, d Decision, writer WriterVerdict, readers R
 			Readers:        cachedReaders,
 			PendingReaders: readers.Pending,
 			Conflicts:      append([]string(nil), reportedEvidence.Conflicts...),
-			Health:         reportTopologyHealth(health, cachedWriter, cachedReaders, writer, reportedBlueGreen),
+			Health:         reportTopologyHealth(health, cachedWriter, cachedReaders, writer, reportedBlueGreen, blueGreen),
 			Streaks:        readers.Streaks,
 		},
 		Failover:   failoverStatus(writer),
@@ -52,6 +52,7 @@ func buildReport(s observe.Snapshot, d Decision, writer WriterVerdict, readers R
 // reportBlueGreen projects the decided scenario and its durable facts without
 // reinterpreting RDS inventory, SQL roles, or monitor coordinates.
 func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict, health HealthVerdict) v1alpha1.BlueGreenStatus {
+	s = blueGreenReportSnapshot(s, bg.DeploymentIdentifier)
 	status := v1alpha1.BlueGreenStatus{
 		Phase:                             bg.Phase,
 		DeploymentIdentifier:              bg.DeploymentIdentifier,
@@ -62,15 +63,6 @@ func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict, health HealthVerdi
 		TargetCoordinates:                 reportTargetCoordinates(s, health),
 		ImmediateAttempt:                  bg.ImmediateAttempt,
 		MetadataFunc:                      reportMetadataFunc(s),
-		RoleGroups: v1alpha1.BlueGreenRoleGroupsStatus{
-			Writer: v1alpha1.BlueGreenRoleGroupStatus{
-				Blue: append([]string(nil), bg.RoleGroups.Writer.Blue...), Green: append([]string(nil), bg.RoleGroups.Writer.Green...),
-			},
-			Reader: v1alpha1.BlueGreenRoleGroupStatus{
-				Blue: append([]string(nil), bg.RoleGroups.Reader.Blue...), Green: append([]string(nil), bg.RoleGroups.Reader.Green...),
-			},
-			Certain: bg.RolesCertain,
-		},
 	}
 	if !bg.ConfirmedAt.IsZero() {
 		confirmedAt := metav1.NewTime(bg.ConfirmedAt)
@@ -81,6 +73,21 @@ func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict, health HealthVerdi
 		status.SwitchedAt = &switchedAt
 	}
 	return status
+}
+
+// blueGreenReportSnapshot removes subordinate facts from a previous deployment
+// before report helpers preserve anything. DeploymentIdentifier is the single
+// scope owner; only LastCompletedDeploymentIdentifier may cross that boundary.
+func blueGreenReportSnapshot(s observe.Snapshot, deploymentID string) observe.Snapshot {
+	if !blueGreenDeploymentChanged(s, deploymentID) {
+		return s
+	}
+	s.Resource = s.Resource.DeepCopy()
+	s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
+		DeploymentIdentifier:              deploymentID,
+		LastCompletedDeploymentIdentifier: s.Resource.Status.BlueGreen.LastCompletedDeploymentIdentifier,
+	}
+	return s
 }
 
 // reportMetadataFunc advances the durable metadata function state only from a
@@ -636,7 +643,7 @@ func reportTopologyCache(s observe.Snapshot, evidence EvidenceVerdict, readers R
 	return writer, append([]string(nil), readers.Members...)
 }
 
-func reportTopologyHealth(health HealthVerdict, writer string, readers []string, failover WriterVerdict, blueGreen v1alpha1.BlueGreenStatus) map[string]v1alpha1.InstanceHealthStatus {
+func reportTopologyHealth(health HealthVerdict, writer string, readers []string, failover WriterVerdict, blueGreen v1alpha1.BlueGreenStatus, verdict BlueGreenVerdict) map[string]v1alpha1.InstanceHealthStatus {
 	names := map[string]bool{}
 	if writer != "" {
 		names[writer] = true
@@ -659,8 +666,8 @@ func reportTopologyHealth(health HealthVerdict, writer string, readers []string,
 			names[coordinate.Name] = true
 		}
 	}
-	for _, group := range []v1alpha1.BlueGreenRoleGroupStatus{
-		blueGreen.RoleGroups.Writer, blueGreen.RoleGroups.Reader,
+	for _, group := range []BlueGreenRoleGroup{
+		verdict.RoleGroups.Writer, verdict.RoleGroups.Reader,
 	} {
 		for _, name := range group.Blue {
 			if name != "" {

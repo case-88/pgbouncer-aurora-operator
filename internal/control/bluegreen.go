@@ -163,6 +163,12 @@ func currentMetadataFuncLifecycle(s observe.Snapshot, deploymentID string) metad
 	}
 	if s.Discovery.DiscoveryAttemptedLive() && s.Discovery.MetadataFunc.Checked {
 		state := classifyMetadataFunc(s.Discovery.MetadataFunc)
+		// Aurora keeps returning the previous deployment's COMPLETED while a new
+		// deployment is merely AVAILABLE. The function has no deployment identity,
+		// so a terminal result cannot cross the top-level deployment boundary.
+		if state == v1alpha1.BlueGreenMetadataFuncCompleted && blueGreenDeploymentChanged(s, deploymentID) {
+			return metadataFuncLifecycle{}
+		}
 		if conclusiveMetadataFuncState(state) {
 			observedAt := s.Discovery.ObservedAt
 			if observedAt.IsZero() {
@@ -172,6 +178,11 @@ func currentMetadataFuncLifecycle(s observe.Snapshot, deploymentID string) metad
 		}
 	}
 	return metadataFuncLifecycle{}
+}
+
+func blueGreenDeploymentChanged(s observe.Snapshot, deploymentID string) bool {
+	return s.Resource != nil && deploymentID != "" && s.Resource.Status.BlueGreen.DeploymentIdentifier != "" &&
+		s.Resource.Status.BlueGreen.DeploymentIdentifier != deploymentID
 }
 
 func completedMetadataFuncLifecycle(s observe.Snapshot, deploymentID string) (metadataFuncLifecycle, bool) {
@@ -618,7 +629,7 @@ func blueGreenObservationRequest(s observe.Snapshot, verdict BlueGreenVerdict) O
 		DiscoveryNext:       true,
 		TargetDiscoveryNext: !completionObserved,
 		MonitorNext:         true,
-		MonitorScope:        observe.MonitorScopeTargetsOnly,
+		MonitorScope:        observe.MonitorScopeFull,
 	}
 	if completionObserved && addCanonicalMonitorTargets(s, &request) {
 		return request
@@ -1187,9 +1198,10 @@ func completionEvidenceAt(s observe.Snapshot, metadata metadataFuncLifecycle, im
 }
 
 // returnToCanonical is the post-completion name cleanup. The core SQL
-// checkpoint must be newer than completion, and its writer's current monitor
-// IP:port must equal the physical coordinate already serving on the Green
-// wire. DBI and RDS role metadata are deliberately absent from this gate.
+// checkpoint must be newer than completion and every canonical endpoint must
+// pass identity, role, and durable health validation. The old direct IP is
+// diagnostic state, not a return gate: a legitimate address change must not
+// strand traffic on the temporary Green coordinate.
 func returnToCanonical(s observe.Snapshot, verdict BlueGreenVerdict, health HealthVerdict, completedAt time.Time) BlueGreenVerdict {
 	if verdict.Committed == "" {
 		// Completed without us ever moving: nothing to clean up.
@@ -1220,13 +1232,9 @@ func canonicalReturnTargets(s observe.Snapshot, verdict BlueGreenVerdict, health
 	if checkpoint.Writer == "" || writerEndpoint == "" {
 		return RoleTarget{}, RoleTarget{}, false
 	}
-	committedAddress, committedPort, ok := committedPhysicalCoordinate(s, verdict)
-	if !ok {
-		return RoleTarget{}, RoleTarget{}, false
-	}
 	check, ok := s.Monitor.Hosts[checkpoint.Writer]
 	if !ok || !check.Reachable || check.ReadOnly || check.InRecovery ||
-		check.Address != committedAddress || check.Port != committedPort || !health.Healthy(s, checkpoint.Writer) {
+		!health.Healthy(s, checkpoint.Writer) {
 		return RoleTarget{}, RoleTarget{}, false
 	}
 
@@ -1245,21 +1253,6 @@ func canonicalReturnTargets(s observe.Snapshot, verdict BlueGreenVerdict, health
 	writer := reloadWriterTarget(s, writerEndpoint)
 	reader := readerTargetFromHosts(s, sortedHosts(readerHosts), writer)
 	return writer, reader, true
-}
-
-func committedPhysicalCoordinate(s observe.Snapshot, verdict BlueGreenVerdict) (string, int32, bool) {
-	if s.Resource == nil {
-		return "", 0, false
-	}
-	for _, coordinate := range s.Resource.Status.BlueGreen.TargetCoordinates {
-		matches := coordinate.Name != "" && coordinate.Name == verdict.CommittedWriter
-		matches = matches || coordinate.ActiveCoordinate == verdict.Committed ||
-			coordinate.Address == verdict.Committed || coordinate.Endpoint == verdict.Committed
-		if matches && coordinate.Address != "" && coordinate.Port > 0 {
-			return coordinate.Address, coordinate.Port, true
-		}
-	}
-	return "", 0, false
 }
 
 func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict, health HealthVerdict) BlueGreenVerdict {

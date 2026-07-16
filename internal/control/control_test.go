@@ -2388,6 +2388,56 @@ func TestBlueGreenDifferentDeploymentIdentifierOpensPrepared(t *testing.T) {
 	}
 }
 
+func TestBlueGreenNewDeploymentClearsPriorDeploymentFactsBeforeWatchPass(t *testing.T) {
+	oldObserved := metav1.NewTime(time.Unix(1752300000, 0))
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
+			Phase:                             v1alpha1.BlueGreenCompleted,
+			DeploymentIdentifier:              "bgd-old",
+			LastCompletedDeploymentIdentifier: "bgd-old",
+			MetadataFunc: &v1alpha1.BlueGreenMetadataFuncStatus{
+				State: v1alpha1.BlueGreenMetadataFuncCompleted, RawStatus: blueGreenCompleted, ObservedAt: &oldObserved,
+			},
+			TargetCoordinates: []v1alpha1.BlueGreenTargetCoordinateStatus{{
+				Name: "old-green", Endpoint: "old-green.example", Port: 5432, Address: "192.0.2.10",
+			}},
+			TargetDiscovery: &v1alpha1.BlueGreenTargetDiscoveryStatus{
+				DeploymentIdentifier: "bgd-old", Writer: "old-green",
+				Endpoints: map[string]string{"old-green": "old-green.example"}, Port: 5432, ObservedAt: &oldObserved,
+			},
+			ImmediateAttempt: &v1alpha1.BlueGreenImmediateAttemptStatus{DeploymentIdentifier: "bgd-old"},
+		}
+		view := blueGreenView("AVAILABLE")
+		view.DeploymentIdentifier = "bgd-new"
+		s.RDS.BlueGreen = view
+		// The observation completed for the previous deployment before the new
+		// RDS identity arrived. It must not be re-tagged as bgd-new.
+		s.BlueGreenTargetDiscovery = observe.DiscoveryObservation{
+			Ran: true, Source: observe.DiscoverySourceLive, DeploymentIdentifier: "bgd-old",
+			Writer: "old-green", Endpoints: map[string]string{"old-green": "old-green.example"}, Port: 5432,
+		}
+	})
+
+	first := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if first.Phase != v1alpha1.BlueGreenPrepared {
+		t.Fatalf("first pass phase = %s, want Prepared", first.Phase)
+	}
+	reported := reportBlueGreen(s, first, DecideHealth(s))
+	if reported.DeploymentIdentifier != "bgd-new" || reported.MetadataFunc != nil || reported.TargetDiscovery != nil ||
+		len(reported.TargetCoordinates) != 0 || reported.ImmediateAttempt != nil {
+		t.Fatalf("new deployment inherited old subordinate facts: %+v", reported)
+	}
+
+	// Reproduce the watch-only pass that followed the first status write in
+	// production. No live metadata function result is available in this pass.
+	s.Resource.Status.BlueGreen = reported
+	s.Discovery = observe.DiscoveryObservation{Source: observe.DiscoverySourceCached}
+	second := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if second.Phase != v1alpha1.BlueGreenPrepared || second.DeploymentIdentifier != "bgd-new" {
+		t.Fatalf("watch pass reused old completion: %+v", second)
+	}
+}
+
 func TestBlueGreenTerminalDeploymentDoesNotOpenPrepared(t *testing.T) {
 	for _, status := range []string{blueGreenCompleted, blueGreenFailed} {
 		t.Run(status, func(t *testing.T) {
@@ -2801,8 +2851,8 @@ func TestBlueGreenPreparedDeploymentDoesNotOwn(t *testing.T) {
 	if verdict.OwnsWriter || verdict.Target.Publish || verdict.Phase != "Prepared" {
 		t.Fatalf("a deployment at rest must only surface: %+v", verdict)
 	}
-	if !verdict.Observation.DiscoveryNext || !verdict.Observation.TargetDiscoveryNext || !verdict.Observation.MonitorNext || verdict.Observation.MonitorScope != observe.MonitorScopeTargetsOnly {
-		t.Fatalf("Prepared must request SQL discovery plus target-only monitor: %+v", verdict.Observation)
+	if !verdict.Observation.DiscoveryNext || !verdict.Observation.TargetDiscoveryNext || !verdict.Observation.MonitorNext || verdict.Observation.MonitorScope != observe.MonitorScopeFull {
+		t.Fatalf("Prepared must request SQL discovery plus full Blue/Green monitor: %+v", verdict.Observation)
 	}
 	if got := verdict.Observation.MonitorTargets["db-1"]; got != "db-1.abc.example" {
 		t.Fatalf("Prepared blue writer target = %q, want published writer", got)
@@ -3239,8 +3289,8 @@ func TestBlueGreenSuspectsOnBlueWriteLock(t *testing.T) {
 	if verdict.Source != "db-1.abc.example" {
 		t.Fatalf("suspicion anchors the source: %+v", verdict)
 	}
-	if verdict.Tick != tickWindow || !verdict.Observation.DiscoveryNext || !verdict.Observation.TargetDiscoveryNext || !verdict.Observation.MonitorNext || verdict.Observation.MonitorScope != observe.MonitorScopeTargetsOnly {
-		t.Fatalf("Suspected must request 100ms SQL discovery plus target-only monitor: %+v", verdict)
+	if verdict.Tick != tickWindow || !verdict.Observation.DiscoveryNext || !verdict.Observation.TargetDiscoveryNext || !verdict.Observation.MonitorNext || verdict.Observation.MonitorScope != observe.MonitorScopeFull {
+		t.Fatalf("Suspected must request 100ms SQL discovery plus full Blue/Green monitor: %+v", verdict)
 	}
 }
 
@@ -3329,9 +3379,9 @@ func TestBlueGreenSuspicionClearsWhenWriteLockLifts(t *testing.T) {
 	}
 }
 
-// A canonical hostname is insufficient by itself: it must resolve to the
-// same IP:port that the committed Green writer exposed.
-func TestBlueGreenReturnWaitsForMatchingCanonicalPhysicalCoordinate(t *testing.T) {
+// Canonical SQL plus a valid role/health probe is sufficient. The canonical
+// endpoint may legitimately resolve to a different address after switchover.
+func TestBlueGreenReturnUsesCanonicalHealthWithoutPhysicalCoordinateEquality(t *testing.T) {
 	waitingSnapshot := canonicalReturnSnapshot(t)
 	check := waitingSnapshot.Monitor.Hosts["db-1"]
 	check.ReadOnly = true
@@ -3625,22 +3675,6 @@ func TestBlueGreenJumpsFromDurableGreenOnSkippedPass(t *testing.T) {
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if !verdict.OwnsWriter || verdict.Committed != "db-1-green.abc.example" {
 		t.Fatalf("source 2 must promote the open window from the durable green record: %+v", verdict)
-	}
-}
-
-func TestBlueGreenReportProjectsSQLRoleGroups(t *testing.T) {
-	s := writerSnapshot(nil)
-	verdict := BlueGreenVerdict{
-		RoleGroups: BlueGreenRoleGroups{
-			Writer: BlueGreenRoleGroup{Blue: []string{"db-1"}, Green: []string{"g-3"}},
-			Reader: BlueGreenRoleGroup{Blue: []string{"db-0", "db-2"}, Green: []string{"g-0", "g-1", "g-2"}},
-		},
-		RolesCertain: true,
-	}
-	report := reportBlueGreen(s, verdict, DecideHealth(s))
-	if !reflect.DeepEqual(report.RoleGroups.Writer.Green, []string{"g-3"}) ||
-		!reflect.DeepEqual(report.RoleGroups.Reader.Green, []string{"g-0", "g-1", "g-2"}) || !report.RoleGroups.Certain {
-		t.Fatalf("report must copy the SQL-derived verdict without recomputing roles: %+v", report.RoleGroups)
 	}
 }
 
@@ -4063,7 +4097,7 @@ func canonicalReturnSnapshot(t *testing.T) observe.Snapshot {
 	return s
 }
 
-func TestBlueGreenCanonicalReturnRequiresPostCompletionSQLAndMatchingIPPort(t *testing.T) {
+func TestBlueGreenCanonicalReturnRequiresPostCompletionSQLAndHealthyRoles(t *testing.T) {
 	t.Run("checkpoint before completion holds", func(t *testing.T) {
 		s := canonicalReturnSnapshot(t)
 		before := metav1.NewTime(s.Now.Add(-3 * time.Second))
@@ -4088,8 +4122,8 @@ func TestBlueGreenCanonicalReturnRequiresPostCompletionSQLAndMatchingIPPort(t *t
 			check.Address, check.Port = tc.address, tc.port
 			s.Monitor.Hosts["db-1"] = check
 			verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-			if verdict.ReturnMode != "" || verdict.Target.Desired.BackendHosts[0] != "192.0.2.10" {
-				t.Fatalf("physical mismatch must hold the committed Green wire: %+v", verdict)
+			if verdict.ReturnMode != v1alpha1.BlueGreenReturnReload || verdict.Target.Desired.BackendHosts[0] != "db-1.canonical.example" {
+				t.Fatalf("canonical health must allow return regardless of observed address: %+v", verdict)
 			}
 		})
 	}

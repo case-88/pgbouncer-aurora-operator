@@ -1055,7 +1055,10 @@ func planGreenProbes(cr *v1alpha1.PgBouncerAurora, scope MonitorScope) greenProb
 	for _, coordinate := range cr.Status.BlueGreen.TargetCoordinates {
 		prior[coordinate.Name] = coordinate
 	}
-	probeAll := scope != MonitorScopeTargetsOnly || cr.Status.BlueGreen.Phase == v1alpha1.BlueGreenPrepared
+	// Every Blue/Green cadence probes the complete target SQL role set. Reader
+	// membership, health, and IP/DNS movement are transition facts too; limiting
+	// a fast pass to the writer leaves the published reader list stale.
+	probeAll := true
 	plan.port = instances[writer].Port
 	for name, instance := range instances {
 		if instance.Endpoint == "" || (!probeAll && name != writer) {

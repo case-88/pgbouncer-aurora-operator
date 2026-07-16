@@ -159,8 +159,16 @@ func WriteCheckpoint(ctx context.Context, c client.Client, cr *v1alpha1.PgBounce
 	failoverPhase := next.Failover.Phase
 	next.Failover = projected.Failover
 	next.Failover.Phase = failoverPhase
-	blueGreenPhase := next.BlueGreen.Phase
-	targetDiscovery := next.BlueGreen.TargetDiscovery
+	sameBlueGreenDeployment := next.BlueGreen.DeploymentIdentifier == projected.BlueGreen.DeploymentIdentifier
+	blueGreenPhase := projected.BlueGreen.Phase
+	var targetDiscovery *v1alpha1.BlueGreenTargetDiscoveryStatus
+	if sameBlueGreenDeployment {
+		blueGreenPhase = next.BlueGreen.Phase
+		if next.BlueGreen.TargetDiscovery != nil &&
+			next.BlueGreen.TargetDiscovery.DeploymentIdentifier == projected.BlueGreen.DeploymentIdentifier {
+			targetDiscovery = next.BlueGreen.TargetDiscovery
+		}
+	}
 	next.BlueGreen = projected.BlueGreen
 	next.BlueGreen.Phase = blueGreenPhase
 	next.BlueGreen.TargetDiscovery = targetDiscovery
@@ -205,7 +213,11 @@ func WriteStatus(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAur
 	projected.Topology.LastDiscovery = fresh.Status.Topology.LastDiscovery
 	// targetDiscovery belongs to its narrow target SQL cache writer and is
 	// preserved across the full control projection.
-	projected.BlueGreen.TargetDiscovery = fresh.Status.BlueGreen.TargetDiscovery
+	if fresh.Status.BlueGreen.DeploymentIdentifier == projected.BlueGreen.DeploymentIdentifier &&
+		fresh.Status.BlueGreen.TargetDiscovery != nil &&
+		fresh.Status.BlueGreen.TargetDiscovery.DeploymentIdentifier == projected.BlueGreen.DeploymentIdentifier {
+		projected.BlueGreen.TargetDiscovery = fresh.Status.BlueGreen.TargetDiscovery
+	}
 	// status.operatorClaim belongs to the runtime ownership subsystem. It is
 	// observation-only and never part of control's projection, so preserve the
 	// live acquire/takeover record across every full status write.

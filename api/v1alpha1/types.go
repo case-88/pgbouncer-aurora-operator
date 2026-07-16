@@ -745,22 +745,6 @@ type BlueGreenStatus struct {
 	// the target cluster. Unlike status.rds, its writer and readers come only
 	// from aurora_replica_status().
 	TargetDiscovery *BlueGreenTargetDiscoveryStatus `json:"targetDiscovery,omitempty"`
-	// RoleGroups is the SQL-derived control projection. RDS inventory and
-	// monitor observations may annotate or veto it but never choose its roles.
-	RoleGroups BlueGreenRoleGroupsStatus `json:"roleGroups,omitempty"`
-}
-
-// BlueGreenRoleGroupsStatus exposes the role groups control actually used.
-type BlueGreenRoleGroupsStatus struct {
-	Writer  BlueGreenRoleGroupStatus `json:"writer,omitempty"`
-	Reader  BlueGreenRoleGroupStatus `json:"reader,omitempty"`
-	Certain bool                     `json:"certain,omitempty"`
-}
-
-// BlueGreenRoleGroupStatus keeps the source and target members of one role.
-type BlueGreenRoleGroupStatus struct {
-	Blue  []string `json:"blue,omitempty"`
-	Green []string `json:"green,omitempty"`
 }
 
 // BlueGreenTargetDiscoveryStatus is the last successful target-cluster SQL

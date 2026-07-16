@@ -409,10 +409,6 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 			out.BlueGreen.TargetDiscovery.ObservedAt = in.BlueGreen.TargetDiscovery.ObservedAt.DeepCopy()
 		}
 	}
-	out.BlueGreen.RoleGroups.Writer.Blue = copyStringSlice(in.BlueGreen.RoleGroups.Writer.Blue)
-	out.BlueGreen.RoleGroups.Writer.Green = copyStringSlice(in.BlueGreen.RoleGroups.Writer.Green)
-	out.BlueGreen.RoleGroups.Reader.Blue = copyStringSlice(in.BlueGreen.RoleGroups.Reader.Blue)
-	out.BlueGreen.RoleGroups.Reader.Green = copyStringSlice(in.BlueGreen.RoleGroups.Reader.Green)
 	out.ReaderSet.Added = copyStringSlice(in.ReaderSet.Added)
 	out.ReaderSet.Removed = copyStringSlice(in.ReaderSet.Removed)
 	if in.RDSObservation.ObservedAt != nil {

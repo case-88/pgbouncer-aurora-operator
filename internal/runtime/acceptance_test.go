@@ -850,11 +850,9 @@ func TestAcceptanceFastPassUsesCommittedFailoverStatusNotStaleInformer(t *testin
 	}
 }
 
-// Prepared owns a one-second observation cadence, not a one-second global
-// health cadence. The control request must survive runtime's scheduler seam as
-// one SQL discovery plus two isolated monitor lanes: the current blue writer
-// and the green coordinates. Ordinary readers retain their normal cadence and
-// therefore their durable health timestamps.
+// Prepared owns a one-second observation cadence for both complete role groups.
+// The control request must survive runtime's scheduler seam as one SQL discovery
+// plus Blue/core and Green/target monitor lanes containing every writer/reader.
 func TestAcceptanceBlueGreenPreparedScopesFastObservation(t *testing.T) {
 	world := steadyWorld()
 	h := newHarness(t, world)
@@ -893,7 +891,6 @@ func TestAcceptanceBlueGreenPreparedScopesFastObservation(t *testing.T) {
 		"db-1-green": "db-1-green.example",
 	})
 
-	before := h.status().Topology.Health
 	recorder.reset()
 	world.discoveries = 0
 	h.reconcile("prepared-fast-observation")
@@ -901,14 +898,11 @@ func TestAcceptanceBlueGreenPreparedScopesFastObservation(t *testing.T) {
 		t.Fatalf("prepared fast pass discovery calls = %d, want 1", world.discoveries)
 	}
 
-	var blueWriterSeen, greenWriterSeen bool
+	var blueWriterSeen, greenWriterSeen, blueReadersSeen bool
 	for _, endpoints := range recorder.snapshot() {
-		if _, ok := endpoints["db-0"]; ok {
-			t.Fatalf("ordinary reader db-0 leaked into prepared fast monitor: %v", endpoints)
-		}
-		if _, ok := endpoints["db-2"]; ok {
-			t.Fatalf("ordinary reader db-2 leaked into prepared fast monitor: %v", endpoints)
-		}
+		_, db0 := endpoints["db-0"]
+		_, db2 := endpoints["db-2"]
+		blueReadersSeen = blueReadersSeen || db0 && db2
 		if _, ok := endpoints["db-1"]; ok {
 			blueWriterSeen = true
 		}
@@ -916,14 +910,8 @@ func TestAcceptanceBlueGreenPreparedScopesFastObservation(t *testing.T) {
 			greenWriterSeen = true
 		}
 	}
-	if !blueWriterSeen || !greenWriterSeen {
-		t.Fatalf("prepared fast monitor calls = %v, want isolated blue and green writer lanes", recorder.snapshot())
-	}
-	after := h.status().Topology.Health
-	for _, name := range []string{"db-0", "db-2"} {
-		if !reflect.DeepEqual(before[name], after[name]) {
-			t.Fatalf("ordinary reader %s health changed on prepared fast pass: before=%+v after=%+v", name, before[name], after[name])
-		}
+	if !blueWriterSeen || !greenWriterSeen || !blueReadersSeen {
+		t.Fatalf("prepared fast monitor calls = %v, want complete Blue and Green role groups", recorder.snapshot())
 	}
 }
 
@@ -1131,6 +1119,13 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 			t.Fatalf("%s leaked an ordinary scenario phase: failover=%+v readers=%+v", step, status.Failover, status.ReaderSet)
 		}
 	}
+	assertPublishedHosts := func(step, role string, want []string) {
+		t.Helper()
+		desired, ok := h.publishedDesired(role)
+		if !ok || !reflect.DeepEqual(desired.BackendHosts, want) {
+			t.Fatalf("%s %s hosts = %v, want %v", step, role, desired.BackendHosts, want)
+		}
+	}
 
 	// AWS inventories four target members but deliberately reports g-0 as its
 	// writer. SQL starts with only three members and selects g-3; RDS may
@@ -1172,17 +1167,13 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 	}, time.Unix(1752300001, 0))
 	h.reconcile("target-readers-pending")
 	record("target-readers-pending")
-	if groups := h.status().BlueGreen.RoleGroups; len(groups.Reader.Green) != 0 {
-		t.Fatalf("new target readers must remain pending until the monitor recovery floor: %+v", groups)
-	}
+	assertPublishedHosts("target-readers-pending", "reader", []string{"192.0.2.13"})
 	h.setNow(time.Unix(1752300012, 0))
 	h.reconcile("initial-sql-jump")
 	record("initial-sql-jump")
 	status := h.status()
-	if !reflect.DeepEqual(status.BlueGreen.RoleGroups.Writer.Green, []string{"g-3"}) ||
-		!reflect.DeepEqual(status.BlueGreen.RoleGroups.Reader.Green, []string{"g-0", "g-1"}) {
-		t.Fatalf("role groups must follow target SQL rather than the four-member RDS inventory: %+v", status.BlueGreen.RoleGroups)
-	}
+	assertPublishedHosts("initial-sql-jump", "writer", []string{"192.0.2.13"})
+	assertPublishedHosts("initial-sql-jump", "reader", []string{"192.0.2.10", "192.0.2.11"})
 	assertOrdinarySuppressed("initial-sql-jump")
 	writer, _ := h.publishedDesired("writer")
 	reader, _ := h.publishedDesired("reader")
@@ -1193,7 +1184,8 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 	assertOrdinarySuppressed("initial-normalize")
 
 	// Restart while the window owns both roles. The committed wire and SQL
-	// role groups must come back from durable status without a new generation.
+	// target SQL discovery and coordinates must come back from durable status
+	// without a new generation.
 	client := h.reconciler.Client
 	h.reconciler = &Reconciler{Client: client, Observer: observe.Observer{
 		Client: client, SQL: world, Hosts: world, RDS: world,
@@ -1216,9 +1208,7 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 	h.reconcile("target-reader-added")
 	record("target-reader-added")
 	assertOrdinarySuppressed("target-reader-added")
-	if got := h.status().BlueGreen.RoleGroups.Reader.Green; !reflect.DeepEqual(got, []string{"g-0", "g-1", "g-2"}) {
-		t.Fatalf("the fourth Green member must join after SQL discovery and monitor recovery: %v", got)
-	}
+	assertPublishedHosts("target-reader-added", "reader", []string{"192.0.2.10", "192.0.2.11", "192.0.2.12"})
 	h.setTargetDiscoveryCheckpointAt("bgd-asymmetric", "g-3", []string{"g-0", "g-2"}, map[string]string{
 		"g-0": "g-0.example", "g-2": "g-2.example", "g-3": "g-3.example",
 	}, time.Unix(1752300022, 0))
@@ -1226,9 +1216,7 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 	h.reconcile("target-reader-removed")
 	record("target-reader-removed")
 	assertOrdinarySuppressed("target-reader-removed")
-	if got := h.status().BlueGreen.RoleGroups.Reader.Green; !reflect.DeepEqual(got, []string{"g-0", "g-2"}) {
-		t.Fatalf("target SQL removal must leave the current Green reader group: %v", got)
-	}
+	assertPublishedHosts("target-reader-removed", "reader", []string{"192.0.2.10", "192.0.2.12"})
 
 	// Green fails over from g-3 to g-2. The old target writer must cross its
 	// health threshold before Blue/Green emits one new destructive writer

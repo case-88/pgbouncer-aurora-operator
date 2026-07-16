@@ -648,16 +648,6 @@ const statusHTML = `<!doctype html>
         return '<div class="section"><h3>Monitor coordinates</h3><table><thead><tr><th>Member</th><th>Observed role</th><th>DNS coordinate</th><th>Observed address</th><th>Active coordinate</th><th>Phase</th><th>Reachable</th><th>Observed</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
       }
 
-      function renderControlRoleGroups(roleGroups) {
-        roleGroups = object(roleGroups);
-        var writer = object(roleGroups.writer);
-        var reader = object(roleGroups.reader);
-        return '<div class="section"><h3>Control role groups (SQL-derived)</h3><div class="detail-meta">Certain: ' + escapeHTML(roleGroups.certain ? 'yes' : 'no') + '</div><table><thead><tr><th>Role</th><th>Blue/core SQL members</th><th>Green target SQL members</th></tr></thead><tbody>' +
-          '<tr><td>writer</td><td>' + hosts(writer.blue) + '</td><td>' + hosts(writer.green) + '</td></tr>' +
-          '<tr><td>reader</td><td>' + hosts(reader.blue) + '</td><td>' + hosts(reader.green) + '</td></tr>' +
-          '</tbody></table></div>';
-      }
-
       function renderBlueGreenSources(status) {
         status = object(status);
         var topology = object(status.topology);
@@ -669,7 +659,7 @@ const statusHTML = `<!doctype html>
           card("Target SQL observed", escapeHTML(formatTime(object(blueGreen.targetDiscovery).observedAt))) +
           card("Completion observed", escapeHTML(formatTime(metadataFunc.observedAt))) +
           card("Canonical SQL observed", escapeHTML(formatTime(object(topology.lastDiscovery).observedAt))) +
-          '</div>' + renderBlueGreenInventory(rdsBlueGreen) + renderTargetSQLTopology(blueGreen.targetDiscovery) + renderMonitorCoordinates(blueGreen.targetCoordinates) + renderControlRoleGroups(blueGreen.roleGroups) + '</section>';
+          '</div>' + renderBlueGreenInventory(rdsBlueGreen) + renderTargetSQLTopology(blueGreen.targetDiscovery) + renderMonitorCoordinates(blueGreen.targetCoordinates) + '</section>';
       }
 
       function renderDetail() {

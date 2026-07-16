@@ -597,6 +597,60 @@ func TestEnsureWorkloadsIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestEnsureWorkloadsDoesNotPatchAPIServerDeploymentDefaults(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	base := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+	if err := EnsureWorkloads(ctx, base, cr, targetWorkloadPlan(cr)); err != nil {
+		t.Fatalf("first ensure: %v", err)
+	}
+
+	current := deploymentForTest(t, ctx, base, "sample-writer")
+	progressDeadline := int32(600)
+	revisionHistory := int32(10)
+	maxUnavailable := intstr.FromString("25%")
+	maxSurge := intstr.FromString("25%")
+	terminationGrace := int64(30)
+	enableServiceLinks := true
+	preemptionPolicy := corev1.PreemptLowerPriority
+	current.Spec.ProgressDeadlineSeconds = &progressDeadline
+	current.Spec.RevisionHistoryLimit = &revisionHistory
+	current.Spec.Strategy.RollingUpdate = &appsv1.RollingUpdateDeployment{
+		MaxUnavailable: &maxUnavailable,
+		MaxSurge:       &maxSurge,
+	}
+	current.Spec.Template.Spec.TerminationGracePeriodSeconds = &terminationGrace
+	current.Spec.Template.Spec.DNSPolicy = corev1.DNSClusterFirst
+	current.Spec.Template.Spec.SchedulerName = corev1.DefaultSchedulerName
+	current.Spec.Template.Spec.EnableServiceLinks = &enableServiceLinks
+	current.Spec.Template.Spec.PreemptionPolicy = &preemptionPolicy
+	for i := range current.Spec.Template.Spec.InitContainers {
+		defaultContainersForComparison(current.Spec.Template.Spec.InitContainers[i : i+1])
+	}
+	for i := range current.Spec.Template.Spec.Containers {
+		defaultContainersForComparison(current.Spec.Template.Spec.Containers[i : i+1])
+	}
+	if err := base.Update(ctx, current); err != nil {
+		t.Fatalf("simulate API server defaults: %v", err)
+	}
+
+	patches := 0
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		Patch: func(ctx context.Context, inner client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if deployment, ok := obj.(*appsv1.Deployment); ok && deployment.Name == "sample-writer" {
+				patches++
+			}
+			return inner.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	output := captureApplyLogs(t, func(logCtx context.Context) error {
+		return EnsureWorkloads(logCtx, c, cr, targetWorkloadPlan(cr))
+	})
+	if patches != 0 || output != "" {
+		t.Fatalf("API defaults must not cause a patch or apply log: patches=%d log=%q", patches, output)
+	}
+}
+
 func TestEnsureWorkloadsPatchesDeploymentSpec(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()

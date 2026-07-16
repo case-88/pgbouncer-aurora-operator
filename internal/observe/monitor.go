@@ -65,7 +65,7 @@ func (m HostChecks) Check(ctx context.Context, cr *v1alpha1.PgBouncerAurora, end
 		go func() {
 			defer wg.Done()
 			for task := range tasks {
-				check := m.checkOne(ctx, cr, task.endpoint, port, username, password, timeout)
+				check := m.checkOne(ctx, cr, task.name, task.endpoint, port, username, password, timeout)
 				mu.Lock()
 				out.Hosts[task.name] = check
 				mu.Unlock()
@@ -98,7 +98,7 @@ func monitorWorkerCount(configured, targets int) int {
 	return configured
 }
 
-func (m HostChecks) checkOne(ctx context.Context, cr *v1alpha1.PgBouncerAurora, endpoint string, port int32, username, password string, timeout time.Duration) HostCheck {
+func (m HostChecks) checkOne(ctx context.Context, cr *v1alpha1.PgBouncerAurora, expectedIdentity, endpoint string, port int32, username, password string, timeout time.Duration) HostCheck {
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -117,8 +117,19 @@ func (m HostChecks) checkOne(ctx context.Context, cr *v1alpha1.PgBouncerAurora, 
 	err = conn.QueryRow(dialCtx,
 		"SELECT pg_is_in_recovery(), current_setting('transaction_read_only'), aurora_db_instance_identifier(), coalesce(host(inet_server_addr()), ''), inet_server_port()",
 	).Scan(&inRecovery, &readOnly, &identity, &address, &serverPort)
-	if err != nil {
-		return HostCheck{Reachable: true, Err: fmt.Sprintf("probe query: %v", err)}
+	latency := time.Since(started)
+	return hostCheckFromProbe(expectedIdentity, inRecovery, readOnly, identity, address, serverPort, latency, err)
+}
+
+// hostCheckFromProbe accepts a monitor fact only when the entire role/identity
+// query succeeded and the answering Aurora instance is the member requested by
+// control. A TCP connection alone is not health or role evidence.
+func hostCheckFromProbe(expectedIdentity string, inRecovery bool, readOnly, identity, address string, serverPort int32, latency time.Duration, queryErr error) HostCheck {
+	if queryErr != nil {
+		return HostCheck{Err: fmt.Sprintf("probe query: %v", queryErr)}
+	}
+	if identity != expectedIdentity {
+		return HostCheck{Err: fmt.Sprintf("probe identity mismatch: expected %s, got %s", expectedIdentity, identity)}
 	}
 	return HostCheck{
 		Reachable:     true,
@@ -127,7 +138,7 @@ func (m HostChecks) checkOne(ctx context.Context, cr *v1alpha1.PgBouncerAurora, 
 		Identity:      identity,
 		Address:       address,
 		Port:          serverPort,
-		LatencyMillis: time.Since(started).Milliseconds(),
+		LatencyMillis: latency.Milliseconds(),
 	}
 }
 

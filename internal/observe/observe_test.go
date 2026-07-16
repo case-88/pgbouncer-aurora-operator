@@ -122,6 +122,22 @@ func TestMonitorWorkerCountBoundsOneCRLane(t *testing.T) {
 	}
 }
 
+func TestHostCheckFromProbeRequiresCompleteMatchingSQLFact(t *testing.T) {
+	queryErr := errors.New("query failed")
+	if got := hostCheckFromProbe("db-1", false, "off", "", "", 0, time.Millisecond, queryErr); got.Reachable || !strings.Contains(got.Err, "probe query") {
+		t.Fatalf("query failure must be unreachable: %+v", got)
+	}
+
+	if got := hostCheckFromProbe("db-1", false, "off", "db-2", "192.0.2.2", 5432, time.Millisecond, nil); got.Reachable || !strings.Contains(got.Err, "identity") {
+		t.Fatalf("identity mismatch must be unreachable: %+v", got)
+	}
+
+	got := hostCheckFromProbe("db-1", true, "on", "db-1", "192.0.2.1", 5432, 3*time.Millisecond, nil)
+	if !got.Reachable || !got.InRecovery || !got.ReadOnly || got.Identity != "db-1" || got.Address != "192.0.2.1" || got.Port != 5432 || got.LatencyMillis != 3 {
+		t.Fatalf("complete matching probe was not projected: %+v", got)
+	}
+}
+
 type oneShotObservationTrigger struct {
 	trigger ObservationTrigger
 }
@@ -1391,7 +1407,7 @@ func TestPlanGreenProbesPreservesVerifiedCoordinateForSameSQLIdentity(t *testing
 	}
 }
 
-func TestPlanGreenProbesScopesFastPassToTargetWriter(t *testing.T) {
+func TestPlanGreenProbesIncludesAllTargetMembersInFastPass(t *testing.T) {
 	cr := rdsTestResource()
 	cr.Status.BlueGreen.Phase = v1alpha1.BlueGreenConfirmed
 	setTargetDiscoveryCheckpoint(cr, "g-writer", []string{"g-reader"}, map[string]string{
@@ -1400,8 +1416,8 @@ func TestPlanGreenProbesScopesFastPassToTargetWriter(t *testing.T) {
 	})
 
 	fast := planGreenProbes(cr, MonitorScopeTargetsOnly)
-	if len(fast.probes) != 1 || fast.probes["g-writer"].dns != "g-writer.example" {
-		t.Fatalf("fast pass must probe only the target writer: %+v", fast.probes)
+	if len(fast.probes) != 2 || fast.probes["g-writer"].dns != "g-writer.example" || fast.probes["g-reader"].dns != "g-reader.example" {
+		t.Fatalf("fast pass must probe target writer and readers: %+v", fast.probes)
 	}
 	normal := planGreenProbes(cr, MonitorScopeFull)
 	if len(normal.probes) != 2 || normal.probes["g-reader"].dns != "g-reader.example" {
@@ -1437,7 +1453,7 @@ func TestPlanGreenProbesUsesTargetSQLMembersInsteadOfRDSInventory(t *testing.T) 
 	}
 }
 
-func TestPlanGreenProbesUsesTargetSQLWriterForFastScope(t *testing.T) {
+func TestPlanGreenProbesUsesAllTargetSQLMembersForFastScope(t *testing.T) {
 	observedAt := metav1.NewTime(time.Unix(1752300000, 0))
 	cr := rdsTestResource()
 	cr.Status.BlueGreen.DeploymentIdentifier = "bgd-sql-1"
@@ -1458,8 +1474,8 @@ func TestPlanGreenProbesUsesTargetSQLWriterForFastScope(t *testing.T) {
 	cr.Status.RDS.BlueGreen.TargetMembers = []v1alpha1.RDSBlueGreenTargetMember{{Name: "g-rds-writer", Endpoint: "g-rds-writer.rds", Port: 5432}}
 
 	plan := planGreenProbes(cr, MonitorScopeTargetsOnly)
-	if len(plan.probes) != 1 || plan.probes["g-sql-writer"].dns != "g-sql-writer.example" {
-		t.Fatalf("fast probe must follow the SQL writer: %+v", plan.probes)
+	if len(plan.probes) != 2 || plan.probes["g-sql-writer"].dns != "g-sql-writer.example" || plan.probes["g-rds-writer"].dns != "g-rds-writer.example" {
+		t.Fatalf("fast probe must follow every target SQL member: %+v", plan.probes)
 	}
 }
 

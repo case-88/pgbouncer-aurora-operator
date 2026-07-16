@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -16,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -112,6 +114,10 @@ func setContainerImage(containers []corev1.Container, name, image string) bool {
 }
 
 func ensureDeployment(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, desired *appsv1.Deployment) error {
+	// Compare the render after Kubernetes defaulting. Otherwise fields such as
+	// revisionHistoryLimit and progressDeadlineSeconds exist only on the stored
+	// object, producing a false patch and a false rollout log every reconcile.
+	defaultDeploymentForComparison(desired)
 	current := &appsv1.Deployment{}
 	err := c.Get(ctx, types.NamespacedName{Namespace: desired.Namespace, Name: desired.Name}, current)
 	if apierrors.IsNotFound(err) {
@@ -135,12 +141,8 @@ func ensureDeployment(ctx context.Context, c client.Client, cr *v1alpha1.PgBounc
 	current.Annotations = deploymentAnnotations(desired.Annotations, current.Annotations)
 	current.OwnerReferences = append([]metav1.OwnerReference(nil), desired.OwnerReferences...)
 
-	// The stored resourceVersion is the only honest signal of change. A Go-level
-	// merge patch can be non-empty for values the API server reconciles to the
-	// same object (defaulted or canonicalized fields), which otherwise re-logs
-	// every reconcile. A genuinely empty patch skips the write; any other patch
-	// is sent, but only one that actually advanced the resourceVersion — a real
-	// stored change — is logged as a rollout.
+	// The desired object has already been defaulted, so an empty merge patch is
+	// the authoritative no-op result and avoids both an API write and a log.
 	patch := client.MergeFrom(base)
 	data, err := patch.Data(current)
 	if err != nil {
@@ -174,6 +176,111 @@ func ensureDeployment(ctx context.Context, c client.Client, cr *v1alpha1.PgBounc
 		}})
 	}
 	return nil
+}
+
+// defaultDeploymentForComparison mirrors the stable API-server defaults that
+// appear on a stored Deployment but are absent from a client-side render. The
+// operator therefore compares semantic desired state, while a removed custom
+// value still converges back to the Kubernetes default.
+func defaultDeploymentForComparison(deployment *appsv1.Deployment) {
+	if deployment.Spec.RevisionHistoryLimit == nil {
+		value := int32(10)
+		deployment.Spec.RevisionHistoryLimit = &value
+	}
+	if deployment.Spec.ProgressDeadlineSeconds == nil {
+		value := int32(600)
+		deployment.Spec.ProgressDeadlineSeconds = &value
+	}
+	if deployment.Spec.Strategy.Type == "" {
+		deployment.Spec.Strategy.Type = appsv1.RollingUpdateDeploymentStrategyType
+	}
+	if deployment.Spec.Strategy.Type == appsv1.RollingUpdateDeploymentStrategyType {
+		if deployment.Spec.Strategy.RollingUpdate == nil {
+			deployment.Spec.Strategy.RollingUpdate = &appsv1.RollingUpdateDeployment{}
+		}
+		if deployment.Spec.Strategy.RollingUpdate.MaxUnavailable == nil {
+			value := intstr.FromString("25%")
+			deployment.Spec.Strategy.RollingUpdate.MaxUnavailable = &value
+		}
+		if deployment.Spec.Strategy.RollingUpdate.MaxSurge == nil {
+			value := intstr.FromString("25%")
+			deployment.Spec.Strategy.RollingUpdate.MaxSurge = &value
+		}
+	}
+
+	pod := &deployment.Spec.Template.Spec
+	if pod.TerminationGracePeriodSeconds == nil {
+		value := int64(30)
+		pod.TerminationGracePeriodSeconds = &value
+	}
+	if pod.DNSPolicy == "" {
+		pod.DNSPolicy = corev1.DNSClusterFirst
+	}
+	if pod.SchedulerName == "" {
+		pod.SchedulerName = corev1.DefaultSchedulerName
+	}
+	if pod.EnableServiceLinks == nil {
+		value := true
+		pod.EnableServiceLinks = &value
+	}
+	if pod.PreemptionPolicy == nil {
+		value := corev1.PreemptLowerPriority
+		pod.PreemptionPolicy = &value
+	}
+	defaultContainersForComparison(pod.InitContainers)
+	defaultContainersForComparison(pod.Containers)
+}
+
+func defaultContainersForComparison(containers []corev1.Container) {
+	for i := range containers {
+		container := &containers[i]
+		if container.ImagePullPolicy == "" {
+			container.ImagePullPolicy = defaultImagePullPolicy(container.Image)
+		}
+		if container.TerminationMessagePath == "" {
+			container.TerminationMessagePath = corev1.TerminationMessagePathDefault
+		}
+		if container.TerminationMessagePolicy == "" {
+			container.TerminationMessagePolicy = corev1.TerminationMessageReadFile
+		}
+		for j := range container.Ports {
+			if container.Ports[j].Protocol == "" {
+				container.Ports[j].Protocol = corev1.ProtocolTCP
+			}
+		}
+		defaultProbeForComparison(container.LivenessProbe)
+		defaultProbeForComparison(container.ReadinessProbe)
+		defaultProbeForComparison(container.StartupProbe)
+	}
+}
+
+func defaultImagePullPolicy(image string) corev1.PullPolicy {
+	name := image
+	if slash := strings.LastIndex(name, "/"); slash >= 0 {
+		name = name[slash+1:]
+	}
+	if !strings.Contains(name, ":") || strings.HasSuffix(name, ":latest") {
+		return corev1.PullAlways
+	}
+	return corev1.PullIfNotPresent
+}
+
+func defaultProbeForComparison(probe *corev1.Probe) {
+	if probe == nil {
+		return
+	}
+	if probe.TimeoutSeconds == 0 {
+		probe.TimeoutSeconds = 1
+	}
+	if probe.PeriodSeconds == 0 {
+		probe.PeriodSeconds = 10
+	}
+	if probe.SuccessThreshold == 0 {
+		probe.SuccessThreshold = 1
+	}
+	if probe.FailureThreshold == 0 {
+		probe.FailureThreshold = 3
+	}
 }
 
 // patchTouchesTemplate reports whether the merge-patch body changes the pod

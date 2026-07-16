@@ -5274,33 +5274,6 @@ spec:
                     - Reload
                     - Switch
                     type: string
-                  roleGroups:
-                    properties:
-                      certain:
-                        type: boolean
-                      reader:
-                        properties:
-                          blue:
-                            items:
-                              type: string
-                            type: array
-                          green:
-                            items:
-                              type: string
-                            type: array
-                        type: object
-                      writer:
-                        properties:
-                          blue:
-                            items:
-                              type: string
-                            type: array
-                          green:
-                            items:
-                              type: string
-                            type: array
-                        type: object
-                    type: object
                   source:
                     type: string
                   switchedAt:

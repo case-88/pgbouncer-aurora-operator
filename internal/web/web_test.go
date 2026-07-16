@@ -53,8 +53,7 @@ func TestRefreshReadsOnlyCRStatusAndHonorsWatchNames(t *testing.T) {
 	}
 	if len(resource.Status.RDS.BlueGreen.TargetMembers) != 2 ||
 		resource.Status.BlueGreen.TargetDiscovery == nil ||
-		len(resource.Status.BlueGreen.TargetCoordinates) != 2 ||
-		len(resource.Status.BlueGreen.RoleGroups.Reader.Green) != 1 {
+		len(resource.Status.BlueGreen.TargetCoordinates) != 2 {
 		t.Fatalf("Blue/Green source separation was not preserved: %#v", resource.Status.BlueGreen)
 	}
 	if snapshot.Summary != (Summary{Clusters: 1, Transitions: 1, Fallbacks: 1, Attention: 1}) {
@@ -113,7 +112,6 @@ func TestHandlersServeStaticHTMLAndSnapshotJSON(t *testing.T) {
 		"RDS Blue/Green inventory (AWS, slow)",
 		"Target SQL topology (fast)",
 		"Monitor coordinates",
-		"Control role groups (SQL-derived)",
 		"Confirmed at",
 		"Target SQL observed",
 		"Completion observed",
@@ -218,11 +216,6 @@ func statusResource(name string) *v1alpha1.PgBouncerAurora {
 				TargetCoordinates: []v1alpha1.BlueGreenTargetCoordinateStatus{
 					{Name: "g-0", Endpoint: "g-0.example", Address: "192.0.2.10", Port: 5432, Role: "reader", ActiveCoordinate: "192.0.2.10", CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified, Reachable: true, ObservedAt: &now},
 					{Name: "g-1", Endpoint: "g-1.example", Address: "192.0.2.11", Port: 5432, Role: "writer", ActiveCoordinate: "192.0.2.11", CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified, Reachable: true, ObservedAt: &now},
-				},
-				RoleGroups: v1alpha1.BlueGreenRoleGroupsStatus{
-					Writer:  v1alpha1.BlueGreenRoleGroupStatus{Blue: []string{"db-1"}, Green: []string{"g-1"}},
-					Reader:  v1alpha1.BlueGreenRoleGroupStatus{Blue: []string{"db-0", "db-2"}, Green: []string{"g-0"}},
-					Certain: true,
 				},
 			},
 			RDSObservation: v1alpha1.RDSOutcomeStatus{Outcome: "Success", ObservedAt: &now},
