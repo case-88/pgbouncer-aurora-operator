@@ -5,6 +5,7 @@ package apply
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -123,27 +124,35 @@ func ensureDeployment(ctx context.Context, c client.Client, cr *v1alpha1.PgBounc
 		return fmt.Errorf("read deployment %s: %w", desired.Name, err)
 	}
 	base := current.DeepCopy()
-	ownerChanged, err := reconcileControllerReference(cr, c.Scheme(), current)
-	if err != nil {
+	if _, err := reconcileControllerReference(cr, c.Scheme(), current); err != nil {
 		return fmt.Errorf("own deployment %s: %w", desired.Name, err)
 	}
-	renderChanged := !equality.Semantic.DeepDerivative(desired.Spec, current.Spec) ||
-		!deploymentRenderedMetadataEqual(current.ObjectMeta, desired.ObjectMeta)
-	agentImageOnly := renderChanged && deploymentChangeIsAgentImageOnly(current, desired)
+	agentImageOnly := deploymentChangeIsAgentImageOnly(current, desired)
 	previousReplicas := deploymentReplicas(current.Spec.Replicas)
 	nextReplicas := deploymentReplicas(desired.Spec.Replicas)
-	podTemplateChanged := !equality.Semantic.DeepDerivative(desired.Spec.Template, current.Spec.Template)
-	if !renderChanged && deploymentMetadataEqual(current.ObjectMeta, desired.ObjectMeta) && !ownerChanged {
-		return nil
-	}
 	current.Spec = desired.Spec
 	current.Labels = copyStringMap(desired.Labels)
 	current.Annotations = deploymentAnnotations(desired.Annotations, current.Annotations)
 	current.OwnerReferences = append([]metav1.OwnerReference(nil), desired.OwnerReferences...)
-	if err := c.Patch(ctx, current, client.MergeFrom(base)); err != nil {
+
+	// The merge patch the API server would store is the only honest signal of
+	// change. A Go-level DeepDerivative flags canonicalized values (Quantity
+	// formatting, defaulted fields) that the server treats as identical, which
+	// otherwise re-logs and re-patches every reconcile. An empty patch means
+	// nothing real changed: stay silent and skip the no-op write.
+	patch := client.MergeFrom(base)
+	data, err := patch.Data(current)
+	if err != nil {
+		return fmt.Errorf("diff deployment %s: %w", desired.Name, err)
+	}
+	specChanged, templateChanged := deploymentPatchScope(data)
+	if !specChanged {
+		return nil
+	}
+	if err := c.Patch(ctx, current, patch); err != nil {
 		return fmt.Errorf("update deployment %s: %w", desired.Name, err)
 	}
-	if renderChanged && !agentImageOnly {
+	if !agentImageOnly {
 		logging.Emit(log.FromContext(ctx).WithValues("cr", cr.Name), []logging.Event{{
 			Source:  logging.SourceApplyWorkload,
 			Summary: "deployment render applied",
@@ -152,13 +161,42 @@ func ensureDeployment(ctx context.Context, c client.Client, cr *v1alpha1.PgBounc
 				"deployment", desired.Name,
 				"role", desired.Labels[LabelRole],
 				"replicas", fmt.Sprintf("%d->%d", previousReplicas, nextReplicas),
-				"podTemplateChanged", podTemplateChanged,
-				"rolloutExpected", podTemplateChanged,
+				"podTemplateChanged", templateChanged,
+				"rolloutExpected", templateChanged,
 				"specGeneration", cr.Generation,
 			},
 		}})
 	}
 	return nil
+}
+
+// deploymentPatchScope inspects the merge-patch body the API server would
+// apply. specChanged is true when any spec/metadata field actually differs;
+// templateChanged is true only when the pod template — the field a rollout
+// depends on — is part of that diff. An empty patch reports no change.
+func deploymentPatchScope(data []byte) (specChanged, templateChanged bool) {
+	if len(data) == 0 || string(data) == "{}" {
+		return false, false
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(data, &top); err != nil {
+		// An unreadable diff is treated as a real change so a genuine update is
+		// never silently dropped.
+		return true, true
+	}
+	if raw, ok := top["spec"]; ok {
+		specChanged = true
+		var spec map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &spec); err == nil {
+			_, templateChanged = spec["template"]
+		} else {
+			templateChanged = true
+		}
+	}
+	if _, ok := top["metadata"]; ok {
+		specChanged = true
+	}
+	return specChanged, templateChanged
 }
 
 // deploymentChangeIsAgentImageOnly recognizes the image fields owned by the
@@ -270,12 +308,6 @@ func metadataEqual(current, desired metav1.ObjectMeta) bool {
 	return equality.Semantic.DeepEqual(current.Labels, desired.Labels) &&
 		equality.Semantic.DeepEqual(current.Annotations, desired.Annotations) &&
 		equality.Semantic.DeepEqual(metav1.GetControllerOf(&current), metav1.GetControllerOf(&desired))
-}
-
-func deploymentMetadataEqual(current, desired metav1.ObjectMeta) bool {
-	current.Annotations = copyStringMap(current.Annotations)
-	delete(current.Annotations, deploymentRevisionAnnotation)
-	return metadataEqual(current, desired)
 }
 
 // deploymentRenderedMetadataEqual compares only operator-rendered metadata;
