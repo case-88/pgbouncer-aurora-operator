@@ -473,19 +473,19 @@ func TestSchedulerSeparatesDiscoveryAndMonitorCadence(t *testing.T) {
 
 	s.enqueueDue([]v1alpha1.PgBouncerAurora{cr}, now)
 	drainOne()
-	if trigger := s.TakeObservationTrigger(key); !trigger.DiscoveryDue || !trigger.MonitorDue || trigger.MonitorScope != observe.MonitorScopeFull {
+	if trigger := s.TakeObservationTrigger(key, now); !trigger.DiscoveryDue || !trigger.MonitorDue || trigger.MonitorScope != observe.MonitorScopeFull {
 		t.Fatalf("first due trigger = %#v, want both lanes", trigger)
 	}
 
 	s.enqueueDue([]v1alpha1.PgBouncerAurora{cr}, now.Add(3*time.Second))
 	drainOne()
-	if trigger := s.TakeObservationTrigger(key); !trigger.DiscoveryDue || trigger.MonitorDue {
+	if trigger := s.TakeObservationTrigger(key, now.Add(3*time.Second)); !trigger.DiscoveryDue || trigger.MonitorDue {
 		t.Fatalf("discovery-only trigger = %#v", trigger)
 	}
 
 	s.enqueueDue([]v1alpha1.PgBouncerAurora{cr}, now.Add(10*time.Second))
 	drainOne()
-	if trigger := s.TakeObservationTrigger(key); !trigger.DiscoveryDue || !trigger.MonitorDue || trigger.MonitorScope != observe.MonitorScopeFull {
+	if trigger := s.TakeObservationTrigger(key, now.Add(10*time.Second)); !trigger.DiscoveryDue || !trigger.MonitorDue || trigger.MonitorScope != observe.MonitorScopeFull {
 		t.Fatalf("overlapping due trigger = %#v, want both lanes", trigger)
 	}
 }
@@ -510,42 +510,72 @@ func TestSchedulerPromptsFirstMonitorForUnobservedCachedMember(t *testing.T) {
 	default:
 		t.Fatal("a cache member without health must request its first monitor")
 	}
-	if trigger := s.TakeObservationTrigger(key); trigger.DiscoveryDue || !trigger.MonitorDue || trigger.MonitorScope != observe.MonitorScopeFull {
+	if trigger := s.TakeObservationTrigger(key, now.Add(time.Second)); trigger.DiscoveryDue || !trigger.MonitorDue || trigger.MonitorScope != observe.MonitorScopeFull {
 		t.Fatalf("first health trigger = %#v, want monitor only", trigger)
 	}
 }
 
 func TestSchedulerArmedObservationIsOneShot(t *testing.T) {
+	now := time.Unix(1752300000, 0)
 	key := types.NamespacedName{Namespace: "default", Name: "sample"}
 	s := &Scheduler{}
-	s.ArmObservation(key, observe.ObservationTrigger{
-		DiscoveryDue:       true,
-		TargetDiscoveryDue: true,
-		MonitorDue:         true,
-		MonitorScope:       observe.MonitorScopeTargetsOnly,
-		MonitorTargets:     map[string]string{"db-2": "db-2.example"},
+	s.ArmObservation(key, observe.ObservationRequest{
+		Discovery:       observe.ObservationLaneRequest{NotBefore: now},
+		TargetDiscovery: observe.ObservationLaneRequest{NotBefore: now},
+		Monitor: observe.MonitorLaneRequest{
+			ObservationLaneRequest: observe.ObservationLaneRequest{NotBefore: now},
+			Scope:                  observe.MonitorScopeTargetsOnly,
+			Targets:                map[string]string{"db-2": "db-2.example"},
+		},
 	})
-	if trigger := s.TakeObservationTrigger(key); !trigger.DiscoveryDue || !trigger.TargetDiscoveryDue || !trigger.MonitorDue || trigger.MonitorScope != observe.MonitorScopeTargetsOnly || trigger.MonitorTargets["db-2"] != "db-2.example" {
+	if trigger := s.TakeObservationTrigger(key, now); !trigger.DiscoveryDue || !trigger.TargetDiscoveryDue || !trigger.MonitorDue || trigger.MonitorScope != observe.MonitorScopeTargetsOnly || trigger.MonitorTargets["db-2"] != "db-2.example" {
 		t.Fatalf("armed trigger = %#v", trigger)
 	}
-	if trigger := s.TakeObservationTrigger(key); trigger.DiscoveryDue || trigger.TargetDiscoveryDue || trigger.MonitorDue || len(trigger.MonitorTargets) != 0 {
+	if trigger := s.TakeObservationTrigger(key, now); trigger.DiscoveryDue || trigger.TargetDiscoveryDue || trigger.MonitorDue || len(trigger.MonitorTargets) != 0 {
 		t.Fatalf("armed monitor must be consumed once, got %#v", trigger)
 	}
 }
 
 func TestSchedulerFullMonitorDominatesTargetOnlyRequest(t *testing.T) {
+	now := time.Unix(1752300000, 0)
 	key := types.NamespacedName{Namespace: "default", Name: "sample"}
 	s := &Scheduler{observationTriggers: map[types.NamespacedName]observe.ObservationTrigger{
 		key: {MonitorDue: true},
 	}}
-	s.ArmObservation(key, observe.ObservationTrigger{
-		MonitorDue:     true,
-		MonitorScope:   observe.MonitorScopeTargetsOnly,
-		MonitorTargets: map[string]string{"db-2": "db-2.example"},
+	s.ArmObservation(key, observe.ObservationRequest{
+		Monitor: observe.MonitorLaneRequest{
+			ObservationLaneRequest: observe.ObservationLaneRequest{NotBefore: now},
+			Scope:                  observe.MonitorScopeTargetsOnly,
+			Targets:                map[string]string{"db-2": "db-2.example"},
+		},
 	})
-	trigger := s.TakeObservationTrigger(key)
+	trigger := s.TakeObservationTrigger(key, now)
 	if !trigger.MonitorDue || trigger.MonitorScope != observe.MonitorScopeFull {
 		t.Fatalf("normal full monitor must dominate target-only request: %#v", trigger)
+	}
+}
+
+func TestSchedulerPreservesIndependentLaneNotBefore(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	key := types.NamespacedName{Namespace: "default", Name: "sample"}
+	s := &Scheduler{}
+	s.ArmObservation(key, observe.ObservationRequest{
+		Discovery:       observe.ObservationLaneRequest{NotBefore: now.Add(time.Second)},
+		TargetDiscovery: observe.ObservationLaneRequest{NotBefore: now.Add(time.Second)},
+		Monitor: observe.MonitorLaneRequest{
+			ObservationLaneRequest: observe.ObservationLaneRequest{NotBefore: now.Add(100 * time.Millisecond)},
+			Scope:                  observe.MonitorScopeFull,
+		},
+	})
+
+	if trigger := s.TakeObservationTrigger(key, now.Add(50*time.Millisecond)); trigger.DiscoveryDue || trigger.TargetDiscoveryDue || trigger.MonitorDue {
+		t.Fatalf("an early watch consumed a future lane: %#v", trigger)
+	}
+	if trigger := s.TakeObservationTrigger(key, now.Add(100*time.Millisecond)); trigger.DiscoveryDue || trigger.TargetDiscoveryDue || !trigger.MonitorDue {
+		t.Fatalf("the 100ms pass must spend only monitor: %#v", trigger)
+	}
+	if trigger := s.TakeObservationTrigger(key, now.Add(time.Second)); !trigger.DiscoveryDue || !trigger.TargetDiscoveryDue || trigger.MonitorDue {
+		t.Fatalf("the 1s pass must retain both SQL lanes: %#v", trigger)
 	}
 }
 

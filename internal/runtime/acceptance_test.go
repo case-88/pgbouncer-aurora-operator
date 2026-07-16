@@ -616,30 +616,42 @@ func TestAcceptanceReaderDBIChangeDoesNotRepublish(t *testing.T) {
 	}
 }
 
-// The failover chain end to end: a corroborated
-// writer flip switches on its FIRST pass (writerChangeThreshold is the
-// internal constant 1 — the debounce lives in the evidence machine's
-// corroboration gate.2) with pause-kill-reload-resume, then the
+// The failover chain end to end: the first live writer flip records a
+// candidate and the next matching live pass switches once with
+// pause-kill-reload-resume, then the
 // wire normalizes back to a plain reload; the promoted instance stays in
 // the reader list under the window, and the recovered old writer
 // re-enters through the window's single combined swap.
 func TestAcceptanceFailoverSwitchesOnceAndOldWriterReturnsAsReader(t *testing.T) {
 	world := steadyWorld()
 	h := newHarness(t, world)
+	now := time.Unix(1752300000, 0)
 	h.reconcile("bootstrap")
 
-	// db-1 dies; db-2 is promoted. Topology and the direct checks agree —
-	// a corroborated flip, so the switch fires on this very pass.
+	// db-1 dies; db-2 is promoted. The first pass records the candidate only.
 	world.discovery.Writer = "db-2"
 	world.discovery.Readers = []string{"db-0"}
 	world.rds.Writer = "db-2"
 	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false, Err: "down"}
 	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
 
+	now = now.Add(time.Second)
+	h.setNow(now)
+	h.reconcile("flip-detected")
+	if status := h.status().Failover; status.Phase != v1alpha1.FailoverDetected || status.NewWriter != "db-2" || status.SwitchedAt != nil {
+		t.Fatalf("first writer change was not checkpointed as Detected: %+v", status)
+	}
+	reader, _ := h.publishedDesired("reader")
+	if reader.DesiredGeneration != 1 || len(reader.BackendHosts) != 2 ||
+		reader.BackendHosts[0] != "db-0.example" || reader.BackendHosts[1] != "db-2.example" {
+		t.Fatalf("candidate observation must not republish the reader wire: %+v", reader)
+	}
+	now = now.Add(time.Second)
+	h.setNow(now)
 	h.reconcile("flip-switch")
 	writer, _ := h.publishedDesired("writer")
 	if writer.DesiredGeneration != 2 || writer.BackendHosts[0] != "db-2.example" {
-		t.Fatalf("a corroborated flip must switch on its first pass: %+v", writer)
+		t.Fatalf("the repeated live candidate must switch exactly once: %+v", writer)
 	}
 	if writer.ApplyMode != contract.ApplyModeSwitch || writer.DrainMillis != 1500 {
 		t.Fatalf("the switch must pause-kill-reload-resume with the drain: %+v", writer)
@@ -648,6 +660,8 @@ func TestAcceptanceFailoverSwitchesOnceAndOldWriterReturnsAsReader(t *testing.T)
 
 	// The next pass normalizes the wire back to reload (a restarting pod
 	// must never replay the kill), bumping exactly once more.
+	now = now.Add(time.Second)
+	h.setNow(now)
 	h.reconcile("normalize")
 	writer, _ = h.publishedDesired("writer")
 	if writer.DesiredGeneration != 3 || writer.ApplyMode != contract.ApplyModeReload {
@@ -664,8 +678,10 @@ func TestAcceptanceFailoverSwitchesOnceAndOldWriterReturnsAsReader(t *testing.T)
 	if status.Failover.OldWriter != "db-1" || status.Failover.SwitchedAt == nil {
 		t.Fatalf("the switch must record the window: %+v", status.Failover)
 	}
+	now = now.Add(time.Second)
+	h.setNow(now)
 	h.reconcile("window-waiting")
-	reader, _ := h.publishedDesired("reader")
+	reader, _ = h.publishedDesired("reader")
 	if len(reader.BackendHosts) != 2 || reader.BackendHosts[1] != "db-2.example" {
 		t.Fatalf("the window must keep the promoted writer in the reader list: %v", reader.BackendHosts)
 	}
@@ -675,11 +691,17 @@ func TestAcceptanceFailoverSwitchesOnceAndOldWriterReturnsAsReader(t *testing.T)
 	world.discovery.Readers = []string{"db-0", "db-1"}
 	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 
+	now = now.Add(time.Second)
+	h.setNow(now)
+	h.reconcile("old-writer-recovery-started")
+	now = now.Add(6 * time.Second)
+	h.setNow(now)
 	h.reconcile("settle")
 	reader, _ = h.publishedDesired("reader")
 	want := []string{"db-0.example", "db-1.example"}
 	if len(reader.BackendHosts) != 2 || reader.BackendHosts[0] != want[0] || reader.BackendHosts[1] != want[1] {
-		t.Fatalf("the settle pass must swap old in and new out at once: %v", reader.BackendHosts)
+		status := h.status()
+		t.Fatalf("the settle pass must swap old in and new out at once: hosts=%v failover=%+v health=%+v", reader.BackendHosts, status.Failover, status.Topology.Health)
 	}
 	if reader.DesiredGeneration != 2 {
 		t.Fatalf("the swap is exactly one republish: %+v", reader)
@@ -707,12 +729,13 @@ func TestAcceptanceFailoverDoesNotWaitForStaleRDSCache(t *testing.T) {
 
 	// SQL and the direct monitor see db-2 immediately, while the periodic RDS
 	// cache still names db-1. RDS is auxiliary on failover and must not delay
-	// the first switch payload until its next refresh.
+	// the candidate's second SQL confirmation until its next refresh.
 	world.discovery.Writer = "db-2"
 	world.discovery.Readers = []string{"db-0"}
 	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false, Err: "down"}
 	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
-	h.reconcile("sql-writer-changed-rds-stale")
+	h.reconcile("sql-writer-candidate-rds-stale")
+	h.reconcile("sql-writer-confirmed-rds-stale")
 
 	writer, _ := h.publishedDesired("writer")
 	if writer.DesiredGeneration != 2 || writer.BackendHosts[0] != "db-2.example" ||
@@ -734,15 +757,17 @@ func TestAcceptanceFailoverMonitorOnlyPassesDoNotRearbitrateStaleRDS(t *testing.
 		"db-2": {Endpoint: "db-2.example", Port: 5432, Status: "available"},
 	}
 	h := newHarness(t, world)
+	now := time.Unix(1752300000, 0)
 	h.refreshPeriodicRDS("initial-rds-cache")
 	h.reconcile("bootstrap")
 
 	// SQL and the direct monitor establish db-2 as writer while the durable
-	// RDS cache still names db-1. The first pass publishes the one-shot switch.
+	// RDS cache still names db-1. Two live passes checkpoint then publish the switch.
 	world.discovery.Writer = "db-2"
 	world.discovery.Readers = []string{"db-0"}
 	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false, Err: "down"}
 	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+	h.reconcile("detected")
 	h.reconcile("switch")
 	writer, _ := h.publishedDesired("writer")
 	if writer.DesiredGeneration != 2 || writer.ApplyMode != contract.ApplyModeSwitch {
@@ -763,6 +788,11 @@ func TestAcceptanceFailoverMonitorOnlyPassesDoNotRearbitrateStaleRDS(t *testing.
 	// The old writer returns read-only. The same durable window performs one
 	// combined reader swap without allowing stale RDS to remove it again.
 	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	now = now.Add(time.Second)
+	h.setNow(now)
+	h.reconcile("monitor-only-recovery-started")
+	now = now.Add(6 * time.Second)
+	h.setNow(now)
 	h.reconcile("monitor-only-settle")
 	reader, _ := h.publishedDesired("reader")
 	if reader.DesiredGeneration != 2 || !reflect.DeepEqual(reader.BackendHosts, []string{"db-0.example", "db-1.example"}) {
@@ -837,6 +867,7 @@ func TestAcceptanceFastPassUsesCommittedFailoverStatusNotStaleInformer(t *testin
 	world.discovery.Readers = []string{"db-0"}
 	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false, Err: "down"}
 	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+	h.reconcile("detect-with-stale-informer")
 	h.reconcile("switch-with-stale-informer")
 	writer, _ := h.publishedDesired("writer")
 	h.setWriterPodAck(writer.DesiredGeneration)
@@ -885,10 +916,13 @@ func TestAcceptanceBlueGreenPreparedScopesFastObservation(t *testing.T) {
 	h.reconciler.Scheduler = scheduler
 	h.reconciler.Observer.ObservationTriggers = scheduler
 	h.reconciler.Observer.Hosts = recorder
-	scheduler.ArmObservation(key, observe.ObservationTrigger{
-		DiscoveryDue: true,
-		MonitorDue:   true,
-		MonitorScope: observe.MonitorScopeFull,
+	now := time.Unix(1752300000, 0)
+	scheduler.ArmObservation(key, observe.ObservationRequest{
+		Discovery: observe.ObservationLaneRequest{NotBefore: now},
+		Monitor: observe.MonitorLaneRequest{
+			ObservationLaneRequest: observe.ObservationLaneRequest{NotBefore: now},
+			Scope:                  observe.MonitorScopeFull,
+		},
 	})
 	h.reconcile("enter-prepared")
 	if phase := h.status().BlueGreen.Phase; phase != v1alpha1.BlueGreenPrepared {
@@ -900,6 +934,7 @@ func TestAcceptanceBlueGreenPreparedScopesFastObservation(t *testing.T) {
 
 	recorder.reset()
 	world.discoveries = 0
+	h.setNow(now.Add(time.Second))
 	h.reconcile("prepared-fast-observation")
 	if world.discoveries != 1 {
 		t.Fatalf("prepared fast pass discovery calls = %d, want 1", world.discoveries)
@@ -974,7 +1009,14 @@ func TestAcceptanceNewBlueGreenEpochSurvivesWatchOnlySecondPass(t *testing.T) {
 	scheduler := &Scheduler{}
 	h.reconciler.Scheduler = scheduler
 	h.reconciler.Observer.ObservationTriggers = scheduler
-	scheduler.ArmObservation(key, observe.ObservationTrigger{DiscoveryDue: true, MonitorDue: true})
+	now := time.Unix(1752300000, 0)
+	scheduler.ArmObservation(key, observe.ObservationRequest{
+		Discovery: observe.ObservationLaneRequest{NotBefore: now},
+		Monitor: observe.MonitorLaneRequest{
+			ObservationLaneRequest: observe.ObservationLaneRequest{NotBefore: now},
+			Scope:                  observe.MonitorScopeFull,
+		},
+	})
 	h.reconcile("new-epoch-live-pass")
 	first := h.status().BlueGreen
 	if first.Phase != v1alpha1.BlueGreenPrepared || first.DeploymentIdentifier != "bgd-new" ||
@@ -987,7 +1029,7 @@ func TestAcceptanceNewBlueGreenEpochSurvivesWatchOnlySecondPass(t *testing.T) {
 
 	// Discard control's scheduled follow-up to reproduce a pure Kubernetes
 	// watch event: the second pass may read checkpoints but runs no SQL/monitor.
-	scheduler.TakeObservationTrigger(key)
+	scheduler.TakeObservationTrigger(key, now.Add(time.Second))
 	discoveryCalls := world.discoveries
 	h.reconcile("new-epoch-watch-only-pass")
 	second := h.status().BlueGreen

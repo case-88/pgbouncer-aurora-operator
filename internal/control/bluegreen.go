@@ -691,10 +691,14 @@ func blueGreenObservationRequest(s observe.Snapshot, verdict BlueGreenVerdict) O
 	}
 	completionObserved := blueGreenCompletionObserved(s, verdict)
 	request := ObservationRequest{
-		DiscoveryNext:       true,
-		TargetDiscoveryNext: !completionObserved,
-		MonitorNext:         true,
-		MonitorScope:        observe.MonitorScopeFull,
+		Discovery: observationLane(s.Now, verdict.Tick),
+		Monitor: observe.MonitorLaneRequest{
+			ObservationLaneRequest: observationLane(s.Now, verdict.Tick),
+			Scope:                  observe.MonitorScopeFull,
+		},
+	}
+	if !completionObserved {
+		request.TargetDiscovery = observationLane(s.Now, verdict.Tick)
 	}
 	if completionObserved && addCanonicalMonitorTargets(s, &request) {
 		return request
@@ -704,7 +708,7 @@ func blueGreenObservationRequest(s observe.Snapshot, verdict BlueGreenVerdict) O
 		source = publishedWriterHost(s)
 	}
 	if name := instanceNameOf(source); name != "" && source != "" {
-		request.MonitorTargets = map[string]string{name: source}
+		request.Monitor.Targets = map[string]string{name: source}
 	}
 	return request
 }
@@ -732,10 +736,10 @@ func addCanonicalMonitorTargets(s observe.Snapshot, request *ObservationRequest)
 	if checkpoint.Writer == "" || checkpoint.Endpoints[checkpoint.Writer] == "" {
 		return false
 	}
-	request.MonitorTargets = map[string]string{checkpoint.Writer: checkpoint.Endpoints[checkpoint.Writer]}
+	request.Monitor.Targets = map[string]string{checkpoint.Writer: checkpoint.Endpoints[checkpoint.Writer]}
 	for _, name := range checkpoint.Readers {
 		if endpoint := checkpoint.Endpoints[name]; name != "" && endpoint != "" {
-			request.MonitorTargets[name] = endpoint
+			request.Monitor.Targets[name] = endpoint
 		}
 	}
 	return true
@@ -820,7 +824,7 @@ func requestBlueGreenImmediate(s observe.Snapshot, verdict *BlueGreenVerdict) {
 		Outcome:              v1alpha1.BlueGreenImmediateRequested,
 		RequestedAt:          requestedAt,
 	}
-	verdict.Observation.RDSImmediateNext = true
+	verdict.Observation.RDSImmediate = observationLane(s.Now, 0)
 }
 
 // immediateOutcome maps an RDS worker outcome to the durable one-shot result.

@@ -16,15 +16,19 @@ package apply
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 )
 
 // Apply runs the Decision's ordered steps and returns any plumbing error.
@@ -63,11 +67,13 @@ func Apply(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, d
 		if writerReport, err = PublishDesired(ctx, c, cr, decision.Writer.Desired, decision.Now); err != nil {
 			return err
 		}
+		emitRoutingPublish(ctx, decision.Writer.Desired, writerReport)
 	}
 	if decision.Reader.Publish {
 		if readerReport, err = PublishDesired(ctx, c, cr, decision.Reader.Desired, decision.Now); err != nil {
 			return err
 		}
+		emitRoutingPublish(ctx, decision.Reader.Desired, readerReport)
 	}
 
 	// 4. Reclaim stuck Pods: delete the agents that did not converge within
@@ -78,6 +84,23 @@ func Apply(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, d
 
 	// 5. Write the full projection with the published generations stamped.
 	return SaveAppliedStatus(ctx, c, cr, decision.Report, writerReport, readerReport)
+}
+
+func emitRoutingPublish(ctx context.Context, desired contract.Desired, report PublishReport) {
+	if !report.Published {
+		return
+	}
+	logging.Emit(log.FromContext(ctx), []logging.Event{{
+		Source:  logging.SourceApplyRouting,
+		Summary: "desired routing published",
+		Detail:  "A changed role payload was written to the desired ConfigMap for agent execution.",
+		Attrs: []any{
+			"role", desired.Role,
+			"generation", report.Generation,
+			"mode", desired.ApplyMode,
+			"backendHosts", strings.Join(desired.BackendHosts, ","),
+		},
+	}})
 }
 
 // ReclaimPods deletes the target Pods (T2 reclaim), each guarded by a UID

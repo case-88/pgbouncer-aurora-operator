@@ -22,16 +22,9 @@ type RoleTarget struct {
 	Desired contract.Desired
 }
 
-// ObservationRequest asks runtime for one scenario-neutral observation pass.
-// Targets are transient coordinates and never become desired routing facts.
-type ObservationRequest struct {
-	DiscoveryNext       bool
-	TargetDiscoveryNext bool
-	MonitorNext         bool
-	RDSImmediateNext    bool
-	MonitorScope        observe.MonitorScope
-	MonitorTargets      map[string]string
-}
+// ObservationRequest is the scenario-neutral lane schedule shared with
+// runtime. Targets are transient coordinates and never become routing facts.
+type ObservationRequest = observe.ObservationRequest
 
 // TopologyTransition is the one cross-scenario control verdict. StartedAt is
 // an optional durable scenario coordinate; report owns its display timestamp.
@@ -103,20 +96,13 @@ func Decide(s observe.Snapshot) Decision {
 		// Blue/green owns readers for its entire window. A non-publishing
 		// verdict is an intentional freeze, not fall-through.
 		d.Reader = blueGreen.Reader
-	case writer.WindowOpen:
-		// Failover owns the reader payload for the whole recovery window. In
-		// Waiting, writer.Reader is intentionally empty; falling through to
-		// ordinary reader admission would publish transient membership changes
-		// while the promoted writer is still being recovered.
-		// decideReaders still runs to advance health/removal streaks; its target
-		// is discarded while the failover window owns publication.
-		d.Reader = writer.Reader
-	case writer.Reader.Publish:
-		d.Reader = writer.Reader
 	default:
 		d.Reader = readers.Target
 		readerSelected = true
 		readerEvents = append(readerMembershipEvents(readers), readerAdmissionEvents(s, readers)...)
+		if writer.ReaderAction != FailoverReaderNone {
+			d.Reader = overlayFailoverReaders(s, d.Reader, d.Writer, writer)
+		}
 	}
 
 	// Report the selected topology before upgrade planning. Upgrade consumes
@@ -156,7 +142,7 @@ func Decide(s observe.Snapshot) Decision {
 	d.Events = append(d.Events, reportChangeEvents(s, d.Report, writer.Suppressed)...)
 
 	d.Observation = mergeObservationRequests(
-		writerObservationRequest(writer),
+		writerObservationRequest(s.Now, writer),
 		blueGreen.Observation,
 	)
 	d.RequeueAfter = fastestTick(d.RequeueAfter, writer.Tick, blueGreen.Tick, reclaimTick)
@@ -211,44 +197,64 @@ func selectTopologyTransition(writer WriterVerdict, readers ReaderVerdict, reade
 
 // writerObservationRequest converts an active failover tick into a full
 // monitor request.
-func writerObservationRequest(writer WriterVerdict) ObservationRequest {
+func writerObservationRequest(now time.Time, writer WriterVerdict) ObservationRequest {
 	if writer.Tick <= 0 {
 		return ObservationRequest{}
 	}
-	return ObservationRequest{
-		MonitorNext:  true,
-		MonitorScope: observe.MonitorScopeFull,
+	request := ObservationRequest{
+		Monitor: observe.MonitorLaneRequest{
+			ObservationLaneRequest: observationLane(now, writer.Tick),
+			Scope:                  observe.MonitorScopeFull,
+		},
 	}
+	if writer.Phase == v1alpha1.FailoverDetected {
+		request.Discovery = observationLane(now, writer.Tick)
+	}
+	return request
 }
 
-// mergeObservationRequests applies the observation precedence once: full
-// monitor dominates target-only, and all explicit targets are unioned.
+func observationLane(now time.Time, after time.Duration) observe.ObservationLaneRequest {
+	return observe.ObservationLaneRequest{NotBefore: now.Add(after)}
+}
+
+// mergeObservationRequests keeps an independent earliest due time per lane.
+// Full monitor scope dominates target-only while transient targets are unioned.
 func mergeObservationRequests(requests ...ObservationRequest) ObservationRequest {
 	merged := ObservationRequest{}
 	for _, request := range requests {
-		merged.DiscoveryNext = merged.DiscoveryNext || request.DiscoveryNext
-		merged.TargetDiscoveryNext = merged.TargetDiscoveryNext || request.TargetDiscoveryNext
-		merged.RDSImmediateNext = merged.RDSImmediateNext || request.RDSImmediateNext
-		if request.MonitorNext {
-			if !merged.MonitorNext {
-				merged.MonitorScope = request.MonitorScope
-			} else if merged.MonitorScope != observe.MonitorScopeTargetsOnly || request.MonitorScope != observe.MonitorScopeTargetsOnly {
-				merged.MonitorScope = observe.MonitorScopeFull
+		merged.Discovery = earlierObservationLane(merged.Discovery, request.Discovery)
+		merged.TargetDiscovery = earlierObservationLane(merged.TargetDiscovery, request.TargetDiscovery)
+		merged.RDSImmediate = earlierObservationLane(merged.RDSImmediate, request.RDSImmediate)
+		if !request.Monitor.NotBefore.IsZero() {
+			if merged.Monitor.NotBefore.IsZero() {
+				merged.Monitor.Scope = request.Monitor.Scope
+			} else if merged.Monitor.Scope != observe.MonitorScopeTargetsOnly || request.Monitor.Scope != observe.MonitorScopeTargetsOnly {
+				merged.Monitor.Scope = observe.MonitorScopeFull
 			}
-			merged.MonitorNext = true
+			merged.Monitor.ObservationLaneRequest = earlierObservationLane(
+				merged.Monitor.ObservationLaneRequest,
+				request.Monitor.ObservationLaneRequest,
+			)
 		}
-		if len(request.MonitorTargets) > 0 {
-			if merged.MonitorTargets == nil {
-				merged.MonitorTargets = map[string]string{}
+		if len(request.Monitor.Targets) > 0 {
+			if merged.Monitor.Targets == nil {
+				merged.Monitor.Targets = map[string]string{}
 			}
-			for name, endpoint := range request.MonitorTargets {
+			for name, endpoint := range request.Monitor.Targets {
 				if name != "" && endpoint != "" {
-					merged.MonitorTargets[name] = endpoint
+					merged.Monitor.Targets[name] = endpoint
 				}
 			}
 		}
 	}
 	return merged
+}
+
+func earlierObservationLane(current, candidate observe.ObservationLaneRequest) observe.ObservationLaneRequest {
+	if current.NotBefore.IsZero() || (!candidate.NotBefore.IsZero() && candidate.NotBefore.Before(current.NotBefore)) {
+		return candidate
+	}
+	return current
 }
 
 func fastestTick(base time.Duration, ticks ...time.Duration) time.Duration {

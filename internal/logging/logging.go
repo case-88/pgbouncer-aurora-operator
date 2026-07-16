@@ -41,6 +41,7 @@ const (
 	SourceRDSPeriodic   = "rds.periodic"
 	SourceRDSImmediate  = "rds.immediate"
 	SourceApplyWorkload = "apply.workload"
+	SourceApplyRouting  = "apply.routing"
 	SourceReconcile     = "runtime.reconcile"
 	SourceSchedule      = "runtime.schedule"
 	SourceOwnership     = "runtime.ownership"
@@ -62,7 +63,7 @@ var Sources = []string{
 	SourceFailover, SourceBlueGreen, SourceReaders, SourceFallback,
 	SourceHealth, SourceTopology, SourceUpgrade, SourceContract,
 	SourceRDSPeriodic, SourceRDSImmediate,
-	SourceApplyWorkload,
+	SourceApplyWorkload, SourceApplyRouting,
 	SourceReconcile, SourceSchedule, SourceOwnership,
 	SourceAgentInit, SourceAgentApply, SourceAgentAdmin,
 }

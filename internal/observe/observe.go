@@ -190,6 +190,37 @@ type ObservationTrigger struct {
 	MonitorTargets     map[string]string
 }
 
+// ObservationLaneRequest schedules one observation lane no earlier than the
+// given control timestamp. A zero timestamp means no request.
+type ObservationLaneRequest struct {
+	NotBefore time.Time
+}
+
+// MonitorLaneRequest adds the scope and transient coordinates needed by the
+// direct-monitor lane. Timing remains independent from every SQL/RDS lane.
+type MonitorLaneRequest struct {
+	ObservationLaneRequest
+	Scope   MonitorScope
+	Targets map[string]string
+}
+
+// ObservationRequest is control's lane-by-lane schedule. Runtime may coalesce
+// repeated requests for the same lane, but it must never let an earlier lane
+// consume a later lane.
+type ObservationRequest struct {
+	Discovery       ObservationLaneRequest
+	TargetDiscovery ObservationLaneRequest
+	Monitor         MonitorLaneRequest
+	RDSImmediate    ObservationLaneRequest
+}
+
+func (r ObservationRequest) Any() bool {
+	return !r.Discovery.NotBefore.IsZero() ||
+		!r.TargetDiscovery.NotBefore.IsZero() ||
+		!r.Monitor.NotBefore.IsZero() ||
+		!r.RDSImmediate.NotBefore.IsZero()
+}
+
 // DiscoverySource identifies how the SQL topology facts in a Snapshot were
 // obtained. Cached facts can preserve an already accepted topology, but they
 // cannot create a new metadataFunc or reader-admission fact.
@@ -205,7 +236,7 @@ const (
 // fact to the snapshot assembled for a reconcile. A nil source keeps direct
 // observer tests self-contained by monitoring every call.
 type ObservationTriggerSource interface {
-	TakeObservationTrigger(types.NamespacedName) ObservationTrigger
+	TakeObservationTrigger(types.NamespacedName, time.Time) ObservationTrigger
 }
 
 // ManagerSelfReader observes the leader manager Pod's own runtime identity.
@@ -261,7 +292,7 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 		DiscoveryInterval: o.DiscoveryInterval,
 		MonitorInterval:   o.MonitorInterval,
 	}
-	trigger := o.observationTrigger(cr)
+	trigger := o.observationTrigger(cr, s.Now)
 	s.Trigger = trigger
 	if o.UpgradeTriggers != nil {
 		s.UpgradeTrigger = o.UpgradeTriggers.TakeUpgradeTrigger(types.NamespacedName{
@@ -386,14 +417,14 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	return s, nil
 }
 
-func (o Observer) observationTrigger(cr *v1alpha1.PgBouncerAurora) ObservationTrigger {
+func (o Observer) observationTrigger(cr *v1alpha1.PgBouncerAurora, now time.Time) ObservationTrigger {
 	if o.ObservationTriggers == nil {
 		return ObservationTrigger{DiscoveryDue: true, MonitorDue: true}
 	}
 	return o.ObservationTriggers.TakeObservationTrigger(types.NamespacedName{
 		Namespace: cr.Namespace,
 		Name:      cr.Name,
-	})
+	}, now)
 }
 
 // mergeDiscoveryCache carries the last accepted SQL topology across a pass

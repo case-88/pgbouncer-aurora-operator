@@ -433,9 +433,8 @@ func TestFailoverContinuesWhileSmartNextStageIsDeferred(t *testing.T) {
 	if !got.Topology.InProgress || got.Topology.Scenario != v1alpha1.TransitionFailover {
 		t.Fatalf("failover must be the first-class topology transition: %#v", got.Topology)
 	}
-	if !got.Writer.Publish || got.Writer.Desired.ApplyMode != contract.ApplyModeSwitch ||
-		!reflect.DeepEqual(got.Writer.Desired.BackendHosts, []string{"db-2.abc.example"}) {
-		t.Fatalf("agent upgrade must not block the failover switch: %#v", got.Writer)
+	if got.Writer.Publish || got.Report.Failover.Phase != v1alpha1.FailoverDetected || got.Report.Failover.NewWriter != "db-2" {
+		t.Fatalf("agent upgrade must not hide or execute the first failover candidate: writer=%#v failover=%#v", got.Writer, got.Report.Failover)
 	}
 	if got.Upgrade.Current != contract.RoleReader || got.Workloads.Writer.AgentSidecarImage != "agent:old" {
 		t.Fatalf("Smart advanced to writer during failover: upgrade=%#v workloads=%#v", got.Upgrade, got.Workloads)
@@ -1214,7 +1213,7 @@ func TestOpenTransitionRequestsGenericFastMonitor(t *testing.T) {
 		SwitchedAt: &switchedAt,
 	}
 	decision := Decide(s)
-	if !decision.Observation.MonitorNext || decision.Observation.DiscoveryNext || decision.Observation.MonitorScope != observe.MonitorScopeFull {
+	if decision.Observation.Monitor.NotBefore.IsZero() || !decision.Observation.Discovery.NotBefore.IsZero() || decision.Observation.Monitor.Scope != observe.MonitorScopeFull {
 		t.Fatalf("open transition must request a generic next monitor fact: %+v", decision)
 	}
 }
@@ -1238,11 +1237,11 @@ func TestRDSWriterWithoutSQLDoesNotRequestFastDirectMonitor(t *testing.T) {
 	})
 
 	decision := Decide(s)
-	if decision.Report.Failover.Phase != v1alpha1.FailoverStable || decision.Observation.MonitorNext || decision.Observation.DiscoveryNext || decision.Writer.Publish {
+	if decision.Report.Failover.Phase != v1alpha1.FailoverStable || !decision.Observation.Monitor.NotBefore.IsZero() || !decision.Observation.Discovery.NotBefore.IsZero() || decision.Writer.Publish {
 		t.Fatalf("RDS-only writer must not open failover or request a fast monitor: %+v", decision)
 	}
-	if len(decision.Observation.MonitorTargets) != 0 {
-		t.Fatalf("RDS-only writer leaked a monitor target: %v", decision.Observation.MonitorTargets)
+	if len(decision.Observation.Monitor.Targets) != 0 {
+		t.Fatalf("RDS-only writer leaked a monitor target: %v", decision.Observation.Monitor.Targets)
 	}
 }
 
@@ -1685,7 +1684,7 @@ func TestTopologyControlVerdictDistinguishesTransitionFromSteadyVisibleState(t *
 	}
 }
 
-func TestPreparedBlueGreenDoesNotHideConfirmedFailoverHeadline(t *testing.T) {
+func TestPreparedBlueGreenDoesNotHideFailoverCandidateHeadline(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		// An available deployment is Prepared only; it does not own the
 		// writer. A real corroborated failover must remain the headline.
@@ -1701,7 +1700,7 @@ func TestPreparedBlueGreenDoesNotHideConfirmedFailoverHeadline(t *testing.T) {
 	if d.Report.BlueGreen.Phase != v1alpha1.BlueGreenPrepared {
 		t.Fatalf("available deployment must remain prepared: %+v", d.Report.BlueGreen)
 	}
-	if d.Report.Transition.Scenario != v1alpha1.TransitionFailover || d.Report.Transition.Phase != string(v1alpha1.FailoverSwitching) {
+	if d.Report.Transition.Scenario != v1alpha1.TransitionFailover || d.Report.Transition.Phase != string(v1alpha1.FailoverDetected) {
 		t.Fatalf("prepared blue/green hid failover headline: %+v", d.Report.Transition)
 	}
 }
@@ -1863,7 +1862,7 @@ func TestFailoverWindowIsNotNormalReaderFallback(t *testing.T) {
 	})
 
 	d := Decide(s)
-	if d.Report.Failover.Phase != v1alpha1.FailoverSwitching || d.Report.Fallback.Phase != v1alpha1.FallbackInactive {
+	if d.Report.Failover.Phase != v1alpha1.FailoverDetected || d.Report.Fallback.Phase != v1alpha1.FallbackInactive {
 		t.Fatalf("failover must not be reported as reader fallback: failover=%+v fallback=%+v", d.Report.Failover, d.Report.Fallback)
 	}
 }
@@ -1872,10 +1871,7 @@ func decideWriterOn(s observe.Snapshot) WriterVerdict {
 	return DecideWriter(s, DecideEvidence(s), BlueGreenVerdict{})
 }
 
-// A corroborated writer flip switches on its FIRST pass: the change
-// threshold is the internal constant 1 — the debounce lives
-// in the evidence machine's corroboration gate, not in a pass count.
-func TestWriterCorroboratedChangeSwitchesFirstPass(t *testing.T) {
+func TestWriterChangeRequiresTemporalConfirmation(t *testing.T) {
 	flip := func(s *observe.Snapshot) {
 		s.Discovery.Writer = "db-2"
 		s.Discovery.Readers = []string{"db-0"}
@@ -1886,21 +1882,144 @@ func TestWriterCorroboratedChangeSwitchesFirstPass(t *testing.T) {
 
 	s := writerSnapshot(flip)
 	first := decideWriterOn(s)
-	if !first.Target.Publish || first.Phase != "Switching" {
-		t.Fatalf("a corroborated flip must switch on its first pass: %+v", first)
+	if first.Target.Publish || first.Phase != v1alpha1.FailoverDetected {
+		t.Fatalf("the first live writer change must only become a durable candidate: %+v", first)
 	}
-	desired := first.Target.Desired
+	if first.CandidateWriter != "db-2" {
+		t.Fatalf("candidate coordinate was not recorded: %+v", first)
+	}
+
+	s.Resource.Status.Failover = failoverStatus(first)
+	s.Now = s.Now.Add(time.Second)
+	s.Discovery.ObservedAt = s.Now
+	second := decideWriterOn(s)
+	if !second.Target.Publish || second.Phase != v1alpha1.FailoverSwitching {
+		t.Fatalf("the same candidate on the next live pass must switch exactly once: %+v", second)
+	}
+	desired := second.Target.Desired
 	if desired.ApplyMode != contract.ApplyModeSwitch {
 		t.Fatalf("a writer move must pause-kill-reload-resume: %+v", desired)
 	}
 	if desired.BackendHosts[0] != "db-2.abc.example" || desired.DrainMillis != 1500 {
 		t.Fatalf("switch payload = %+v", desired)
 	}
-	if first.OldWriter != "db-1" || first.NewWriter != "db-2" {
-		t.Fatalf("old/new = %q/%q", first.OldWriter, first.NewWriter)
+	if second.OldWriter != "db-1" || second.NewWriter != "db-2" {
+		t.Fatalf("old/new = %q/%q", second.OldWriter, second.NewWriter)
 	}
-	if !first.WindowOpen || first.SwitchedAt.IsZero() {
-		t.Fatalf("the switch must open the failover window: %+v", first)
+	if !second.WindowOpen || second.SwitchedAt.IsZero() || second.CandidateWriter != "" {
+		t.Fatalf("the switch must consume the candidate and open one window: %+v", second)
+	}
+}
+
+func TestOpenFailoverWindowNeverRetargetsFromLiveSQL(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Published.Writer.Desired.BackendHosts = []string{"db-2.abc.example"}
+		s.Published.Writer.Desired.ApplyMode = contract.ApplyModeReload
+		switchedAt := metav1.NewTime(s.Now.Add(-time.Second))
+		s.Resource.Status.Failover = v1alpha1.FailoverStatus{
+			Phase:      v1alpha1.FailoverWaiting,
+			OldWriter:  "db-1",
+			NewWriter:  "db-2",
+			SwitchedAt: &switchedAt,
+		}
+		s.Discovery.Writer = "db-1"
+		s.Discovery.Readers = []string{"db-0", "db-2"}
+		s.RDS.Writer = "db-1"
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false}
+		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+	})
+
+	verdict := decideWriterOn(s)
+	if verdict.OldWriter != "db-1" || verdict.NewWriter != "db-2" || !verdict.WindowOpen {
+		t.Fatalf("open window coordinates changed from live SQL: %+v", verdict)
+	}
+	if verdict.Target.Publish && verdict.Target.Desired.ApplyMode == contract.ApplyModeSwitch {
+		t.Fatalf("open window emitted a second destructive switch: %+v", verdict.Target.Desired)
+	}
+}
+
+func TestFailoverWobbleCommitsOnlyOneRepeatedCandidate(t *testing.T) {
+	s := writerSnapshot(nil)
+	observeWriter := func(name string) WriterVerdict {
+		s.Discovery.Writer = name
+		s.Discovery.Readers = []string{"db-0"}
+		s.Discovery.ObservedAt = s.Now
+		s.RDS.Writer = name
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: name == "db-1"}
+		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: name == "db-2"}
+		verdict := decideWriterOn(s)
+		s.Resource.Status.Failover = failoverStatus(verdict)
+		s.Now = s.Now.Add(time.Second)
+		return verdict
+	}
+
+	first := observeWriter("db-2")
+	reverted := observeWriter("db-1")
+	second := observeWriter("db-2")
+	committed := observeWriter("db-2")
+	for label, verdict := range map[string]WriterVerdict{
+		"first candidate":  first,
+		"reverted":         reverted,
+		"second candidate": second,
+	} {
+		if verdict.Target.Publish {
+			t.Fatalf("%s emitted a destructive target: %+v", label, verdict)
+		}
+	}
+	if reverted.Phase != v1alpha1.FailoverStable || reverted.CandidateWriter != "" {
+		t.Fatalf("return to the published writer must cancel the candidate: %+v", reverted)
+	}
+	if !committed.Target.Publish || committed.Target.Desired.ApplyMode != contract.ApplyModeSwitch || committed.NewWriter != "db-2" {
+		t.Fatalf("only the repeated candidate may commit one switch: %+v", committed)
+	}
+}
+
+func TestFailoverCandidatePreservesPublishedReaderCoordinateWhenEndpointMissing(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Published.Reader.Desired.BackendHosts = []string{"db-0.abc.example", "db-2.abc.example"}
+		s.Discovery.Writer = "db-2"
+		s.Discovery.Readers = []string{"db-0"}
+		delete(s.Discovery.Endpoints, "db-2")
+		s.RDS.Writer = "db-2"
+		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false}
+	})
+
+	decision := Decide(s)
+	if decision.Report.Failover.Phase != v1alpha1.FailoverDetected {
+		t.Fatalf("writer change must remain a candidate without a new endpoint: %+v", decision.Report.Failover)
+	}
+	if got := decision.Reader.Desired.BackendHosts; !reflect.DeepEqual(got, []string{"db-0.abc.example", "db-2.abc.example"}) {
+		t.Fatalf("candidate removed its published reader coordinate: %v", got)
+	}
+}
+
+func TestObservationLanesKeepFailoverMonitorFasterThanPreparedSQL(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
+		s.Published.Writer.Desired.BackendHosts = []string{"db-2.abc.example"}
+		switchedAt := metav1.NewTime(s.Now.Add(-time.Second))
+		s.Resource.Status.Failover = v1alpha1.FailoverStatus{
+			Phase:      v1alpha1.FailoverWaiting,
+			OldWriter:  "db-1",
+			NewWriter:  "db-2",
+			SwitchedAt: &switchedAt,
+		}
+		s.Discovery.Writer = "db-2"
+		s.Discovery.Readers = []string{"db-0"}
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false}
+		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+	})
+
+	decision := Decide(s)
+	if got := decision.Observation.Monitor.NotBefore.Sub(s.Now); got != tickWindow {
+		t.Fatalf("monitor lane delay = %s, want %s", got, tickWindow)
+	}
+	if got := decision.Observation.Discovery.NotBefore.Sub(s.Now); got != tickCounting {
+		t.Fatalf("canonical SQL lane delay = %s, want %s", got, tickCounting)
+	}
+	if got := decision.Observation.TargetDiscovery.NotBefore.Sub(s.Now); got != tickCounting {
+		t.Fatalf("target SQL lane delay = %s, want %s", got, tickCounting)
 	}
 }
 
@@ -1923,6 +2042,22 @@ func TestWriterBootstrapIsNotFailover(t *testing.T) {
 	}
 	if verdict.Phase != v1alpha1.FailoverStable || verdict.NewWriter != "" {
 		t.Fatalf("bootstrap must not create failover state: %+v", verdict)
+	}
+}
+
+func TestCachedDiscoveryCannotCreateFailoverCandidate(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Discovery.Source = observe.DiscoverySourceCached
+		s.Discovery.Ran = false
+		s.Discovery.Writer = "db-2"
+		s.RDS.Writer = "db-2"
+		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false}
+	})
+
+	verdict := decideWriterOn(s)
+	if verdict.Phase != v1alpha1.FailoverStable || verdict.CandidateWriter != "" || verdict.Target.Publish {
+		t.Fatalf("cached SQL continuity must not create a new failover fact: %+v", verdict)
 	}
 }
 
@@ -1994,7 +2129,7 @@ func TestWriterChangeKeepsUnackedOneShotPayload(t *testing.T) {
 }
 
 // A stale RDS writer is auxiliary evidence: current SQL plus a direct writable
-// check must switch immediately instead of waiting for the periodic RDS cache.
+// check can confirm the same temporal candidate without waiting for periodic RDS.
 func TestStaleRDSWriterDoesNotBlockSQLFailover(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.Discovery.Writer = "db-2"
@@ -2003,10 +2138,16 @@ func TestStaleRDSWriterDoesNotBlockSQLFailover(t *testing.T) {
 		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
 		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false}
 	})
+	first := decideWriterOn(s)
+	if first.Phase != v1alpha1.FailoverDetected || first.Target.Publish {
+		t.Fatalf("first SQL+monitor observation must create only a candidate: %+v", first)
+	}
+	s.Resource.Status.Failover = failoverStatus(first)
+	s.Now = s.Now.Add(time.Second)
+	s.Discovery.ObservedAt = s.Now
 	verdict := decideWriterOn(s)
-	if !verdict.Target.Publish || verdict.Phase != v1alpha1.FailoverSwitching ||
-		verdict.Target.Desired.ApplyMode != contract.ApplyModeSwitch {
-		t.Fatalf("stale RDS must not block the SQL+monitor failover: %+v", verdict)
+	if !verdict.Target.Publish || verdict.Phase != v1alpha1.FailoverSwitching || verdict.Target.Desired.ApplyMode != contract.ApplyModeSwitch {
+		t.Fatalf("stale RDS must not block temporal SQL+monitor confirmation: %+v", verdict)
 	}
 }
 
@@ -2488,7 +2629,7 @@ func TestBlueGreenRepairsMixedDeploymentScope(t *testing.T) {
 	decision := Decide(s)
 	if decision.Report.BlueGreen.Phase != v1alpha1.BlueGreenPrepared ||
 		decision.Report.BlueGreen.DeploymentIdentifier != "bgd-new" ||
-		!decision.Observation.TargetDiscoveryNext {
+		decision.Observation.TargetDiscovery.NotBefore.IsZero() {
 		t.Fatalf("mixed deployment scope must restart Prepared observation: %+v", decision.Report.BlueGreen)
 	}
 	reported := decision.Report.BlueGreen
@@ -2521,7 +2662,7 @@ func TestBlueGreenImmediateRequestedOnceForWriteLockAndMetadataAbstention(t *tes
 	})
 
 	first := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if !first.Suspected || !first.Observation.RDSImmediateNext {
+	if !first.Suspected || first.Observation.RDSImmediate.NotBefore.IsZero() {
 		t.Fatalf("write-lock plus metadata abstention must request one immediate observation: %+v", first)
 	}
 
@@ -2532,7 +2673,7 @@ func TestBlueGreenImmediateRequestedOnceForWriteLockAndMetadataAbstention(t *tes
 		RequestedAt:          metav1.NewTime(s.Now),
 	}
 	second := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if second.Observation.RDSImmediateNext {
+	if !second.Observation.RDSImmediate.NotBefore.IsZero() {
 		t.Fatalf("the same deployment must not spend a second immediate observation: %+v", second)
 	}
 }
@@ -2547,7 +2688,7 @@ func TestBlueGreenMetadataFuncDecisionDoesNotRequestImmediate(t *testing.T) {
 	})
 
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Observation.RDSImmediateNext {
+	if !verdict.Observation.RDSImmediate.NotBefore.IsZero() {
 		t.Fatalf("a decisive metadataFunc result must not request immediate RDS: %+v", verdict)
 	}
 }
@@ -2577,7 +2718,7 @@ func TestBlueGreenImmediateOutcomeAlwaysConsumesAttempt(t *testing.T) {
 				s.RDS = observe.RDSObservation{Outcome: outcome, Immediate: true}
 			})
 			verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-			if verdict.ImmediateAttempt == nil || verdict.ImmediateAttempt.Outcome != want || verdict.Observation.RDSImmediateNext {
+			if verdict.ImmediateAttempt == nil || verdict.ImmediateAttempt.Outcome != want || !verdict.Observation.RDSImmediate.NotBefore.IsZero() {
 				t.Fatalf("immediate outcome must consume the attempt: %+v", verdict)
 			}
 		})
@@ -2928,10 +3069,10 @@ func TestBlueGreenPreparedDeploymentDoesNotOwn(t *testing.T) {
 	if verdict.OwnsWriter || verdict.Target.Publish || verdict.Phase != "Prepared" {
 		t.Fatalf("a deployment at rest must only surface: %+v", verdict)
 	}
-	if !verdict.Observation.DiscoveryNext || !verdict.Observation.TargetDiscoveryNext || !verdict.Observation.MonitorNext || verdict.Observation.MonitorScope != observe.MonitorScopeFull {
+	if verdict.Observation.Discovery.NotBefore.IsZero() || verdict.Observation.TargetDiscovery.NotBefore.IsZero() || verdict.Observation.Monitor.NotBefore.IsZero() || verdict.Observation.Monitor.Scope != observe.MonitorScopeFull {
 		t.Fatalf("Prepared must request SQL discovery plus full Blue/Green monitor: %+v", verdict.Observation)
 	}
-	if got := verdict.Observation.MonitorTargets["db-1"]; got != "db-1.abc.example" {
+	if got := verdict.Observation.Monitor.Targets["db-1"]; got != "db-1.abc.example" {
 		t.Fatalf("Prepared blue writer target = %q, want published writer", got)
 	}
 }
@@ -3351,6 +3492,49 @@ func TestReadersRejectTransientGreenName(t *testing.T) {
 	}
 }
 
+func TestReadersRejectHistoricalGreenNameDespiteCompletedDeployment(t *testing.T) {
+	s := readerSnapshot(func(s *observe.Snapshot) {
+		name := "db-2-green-old123"
+		s.Resource.Status.BlueGreen.LastCompletedDeploymentIdentifier = "bgd-old"
+		s.Discovery.Readers = append(s.Discovery.Readers, name)
+		s.Discovery.Endpoints[name] = name + ".abc.example"
+		s.Monitor.Hosts[name] = observe.HostCheck{Reachable: true, ReadOnly: true}
+		s.RDS = observe.RDSObservation{
+			Outcome: observe.RDSOutcomeSuccess,
+			Instances: map[string]observe.RDSInstance{
+				"db-0": {Endpoint: "db-0.abc.example", Status: "available"},
+				"db-2": {Endpoint: "db-2.abc.example", Status: "available"},
+			},
+		}
+	})
+
+	verdict := decideReadersOn(s)
+	if containsString(verdict.Members, "db-2-green-old123") || hasTestHost(verdict.Target.Desired.BackendHosts, "db-2-green-old123.abc.example") {
+		t.Fatalf("a prior completion must not wildcard-admit an absent clone: %+v", verdict)
+	}
+}
+
+func TestReadersAllowCanonicalGreenNameFromCurrentInventory(t *testing.T) {
+	s := readerSnapshot(func(s *observe.Snapshot) {
+		name := "db-2-green-live12"
+		s.Resource.Status.BlueGreen.LastCompletedDeploymentIdentifier = "bgd-complete"
+		s.Discovery.Readers = append(s.Discovery.Readers, name)
+		s.Discovery.Endpoints[name] = name + ".abc.example"
+		s.Monitor.Hosts[name] = observe.HostCheck{Reachable: true, ReadOnly: true}
+		s.RDS = observe.RDSObservation{
+			Outcome: observe.RDSOutcomeSuccess,
+			Instances: map[string]observe.RDSInstance{
+				name: {Endpoint: name + ".abc.example", Status: "available"},
+			},
+		}
+	})
+
+	verdict := decideReadersOn(s)
+	if !containsString(verdict.Members, "db-2-green-live12") || !hasTestHost(verdict.Target.Desired.BackendHosts, "db-2-green-live12.abc.example") {
+		t.Fatalf("a canonical inventory member must follow normal SQL+monitor admission: %+v", verdict)
+	}
+}
+
 // Blue write-lock opens the window early as Suspected: it
 // suppresses failover but does NOT jump — the window commits only on a
 // real switch-state confirmation.
@@ -3370,7 +3554,7 @@ func TestBlueGreenSuspectsOnBlueWriteLock(t *testing.T) {
 	if verdict.Source != "db-1.abc.example" {
 		t.Fatalf("suspicion anchors the source: %+v", verdict)
 	}
-	if verdict.Tick != tickWindow || !verdict.Observation.DiscoveryNext || !verdict.Observation.TargetDiscoveryNext || !verdict.Observation.MonitorNext || verdict.Observation.MonitorScope != observe.MonitorScopeFull {
+	if verdict.Tick != tickWindow || verdict.Observation.Discovery.NotBefore.IsZero() || verdict.Observation.TargetDiscovery.NotBefore.IsZero() || verdict.Observation.Monitor.NotBefore.IsZero() || verdict.Observation.Monitor.Scope != observe.MonitorScopeFull {
 		t.Fatalf("Suspected must request 100ms SQL discovery plus full Blue/Green monitor: %+v", verdict)
 	}
 }
@@ -3791,11 +3975,8 @@ func TestBlueGreenSuspicionYieldsToConfirmedFailover(t *testing.T) {
 		t.Fatalf("source 1 with a deployment must suspect: %+v", bg)
 	}
 	writer := DecideWriter(s, DecideEvidence(s), bg)
-	if writer.Phase != "Switching" || !writer.Target.Publish {
-		t.Fatalf("a confirmed failover must beat a mere suspicion: %+v", writer)
-	}
-	if writer.Target.Desired.BackendHosts[0] != "db-3.abc.example" {
-		t.Fatalf("failover must switch to the new writer: %+v", writer.Target.Desired)
+	if writer.Phase != v1alpha1.FailoverDetected || writer.Target.Publish || writer.CandidateWriter != "db-3" {
+		t.Fatalf("a failover candidate must remain visible above mere blue/green suspicion: %+v", writer)
 	}
 }
 
@@ -4108,7 +4289,7 @@ func TestMetadataFuncCompletedLatchIsDeploymentScoped(t *testing.T) {
 		s.Discovery.Source = observe.DiscoverySourceLive
 		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Err: "metadata unavailable after completion"}
 		verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-		if verdict.ReturnMode != v1alpha1.BlueGreenReturnReload || verdict.Observation.TargetDiscoveryNext {
+		if verdict.ReturnMode != v1alpha1.BlueGreenReturnReload || !verdict.Observation.TargetDiscovery.NotBefore.IsZero() {
 			t.Fatalf("same-deployment completion must survive a later function error and stop target discovery: %+v", verdict)
 		}
 		if got := reportMetadataFunc(s); got == nil || got.State != v1alpha1.BlueGreenMetadataFuncCompleted {
@@ -4130,7 +4311,7 @@ func TestMetadataFuncCompletedLatchIsDeploymentScoped(t *testing.T) {
 			s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenInitiated}
 		})
 		verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-		if verdict.Phase != v1alpha1.BlueGreenPrepared || !verdict.Observation.TargetDiscoveryNext {
+		if verdict.Phase != v1alpha1.BlueGreenPrepared || verdict.Observation.TargetDiscovery.NotBefore.IsZero() {
 			t.Fatalf("a new deployment must start Prepared with target discovery enabled: %+v", verdict)
 		}
 		if got := reportMetadataFunc(s); got == nil || got.State != v1alpha1.BlueGreenMetadataFuncInitiated {
@@ -4349,9 +4530,9 @@ func TestBlueGreenOwnershipFreezesOrdinaryReaderState(t *testing.T) {
 	if !reflect.DeepEqual(decision.Report.Topology.Readers, []string{"db-0"}) {
 		t.Fatalf("blue/green ownership must preserve durable ordinary reader members: %v", decision.Report.Topology.Readers)
 	}
-	for name := range decision.Observation.MonitorTargets {
+	for name := range decision.Observation.Monitor.Targets {
 		if name == "192.0.2.20" {
-			t.Fatalf("an IP coordinate must never become a monitor identity key: %v", decision.Observation.MonitorTargets)
+			t.Fatalf("an IP coordinate must never become a monitor identity key: %v", decision.Observation.Monitor.Targets)
 		}
 	}
 }
@@ -4490,8 +4671,8 @@ func TestFailoverWindowKeepsPromotedWriterAsReaderFallbackUntilOldWriterHealthy(
 	})
 
 	d := Decide(s)
-	if got := d.Reader.Desired.BackendHosts; !d.Reader.Publish || !reflect.DeepEqual(got, []string{"db-2.abc.example"}) {
-		t.Fatalf("failover window must route reads through the promoted writer while old writer recovers: %+v", d.Reader)
+	if got := d.Reader.Desired.BackendHosts; !d.Reader.Publish || !reflect.DeepEqual(got, []string{"db-0.abc.example", "db-2.abc.example"}) {
+		t.Fatalf("failover must retain unrelated readers and overlay the promoted writer: %+v", d.Reader)
 	}
 }
 

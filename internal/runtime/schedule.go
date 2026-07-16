@@ -57,6 +57,7 @@ type Scheduler struct {
 	lastDiscovery       map[types.NamespacedName]time.Time
 	lastMonitor         map[types.NamespacedName]time.Time
 	observationTriggers map[types.NamespacedName]observe.ObservationTrigger
+	observationSchedule map[types.NamespacedName]observe.ObservationRequest
 	// lifecycle is process-local by design. Initializing waits for the current
 	// leader manager Pod to be Ready on the newest Deployment revision before
 	// authorizing permitted CRs exactly once; Running never turns a Kubernetes
@@ -378,46 +379,103 @@ func (s *Scheduler) TakeUpgradeTrigger(key types.NamespacedName) observe.Upgrade
 // facts to observe. Consuming them before observe is safe: a failed pass
 // cannot turn a later watch into an unbounded probe loop, and the next due
 // tick will offer them again.
-func (s *Scheduler) TakeObservationTrigger(key types.NamespacedName) observe.ObservationTrigger {
+func (s *Scheduler) TakeObservationTrigger(key types.NamespacedName, now time.Time) observe.ObservationTrigger {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	trigger := s.observationTriggers[key]
 	delete(s.observationTriggers, key)
+
+	request := s.observationSchedule[key]
+	if laneDue(request.Discovery, now) {
+		trigger.DiscoveryDue = true
+		request.Discovery = observe.ObservationLaneRequest{}
+	}
+	if laneDue(request.TargetDiscovery, now) {
+		trigger.TargetDiscoveryDue = true
+		request.TargetDiscovery = observe.ObservationLaneRequest{}
+	}
+	if laneDue(request.RDSImmediate, now) {
+		trigger.RDSImmediateDue = true
+		request.RDSImmediate = observe.ObservationLaneRequest{}
+	}
+	if laneDue(request.Monitor.ObservationLaneRequest, now) {
+		mergeMonitorTrigger(&trigger, request.Monitor.Scope, request.Monitor.Targets)
+		request.Monitor = observe.MonitorLaneRequest{}
+	}
+	if request.Any() {
+		s.observationSchedule[key] = request
+	} else {
+		delete(s.observationSchedule, key)
+	}
 	return trigger
 }
 
 // ArmObservation records control's generic request for the next pass. Runtime
 // never names a scenario here; control has already collapsed scenario cadence
 // into discovery, monitor, scope, and target facts.
-func (s *Scheduler) ArmObservation(key types.NamespacedName, request observe.ObservationTrigger) {
+func (s *Scheduler) ArmObservation(key types.NamespacedName, request observe.ObservationRequest) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.observationTriggers == nil {
-		s.observationTriggers = map[types.NamespacedName]observe.ObservationTrigger{}
+	if s.observationSchedule == nil {
+		s.observationSchedule = map[types.NamespacedName]observe.ObservationRequest{}
 	}
-	trigger := s.observationTriggers[key]
-	trigger.DiscoveryDue = trigger.DiscoveryDue || request.DiscoveryDue
-	trigger.TargetDiscoveryDue = trigger.TargetDiscoveryDue || request.TargetDiscoveryDue
-	trigger.RDSImmediateDue = trigger.RDSImmediateDue || request.RDSImmediateDue
-	if request.MonitorDue {
-		if !trigger.MonitorDue {
-			trigger.MonitorScope = request.MonitorScope
-		} else if trigger.MonitorScope != observe.MonitorScopeTargetsOnly || request.MonitorScope != observe.MonitorScopeTargetsOnly {
-			trigger.MonitorScope = observe.MonitorScopeFull
+	scheduled := s.observationSchedule[key]
+	scheduled.Discovery = earlierLane(scheduled.Discovery, request.Discovery)
+	scheduled.TargetDiscovery = earlierLane(scheduled.TargetDiscovery, request.TargetDiscovery)
+	scheduled.RDSImmediate = earlierLane(scheduled.RDSImmediate, request.RDSImmediate)
+	if !request.Monitor.NotBefore.IsZero() {
+		if scheduled.Monitor.NotBefore.IsZero() {
+			scheduled.Monitor.Scope = request.Monitor.Scope
+		} else if scheduled.Monitor.Scope != observe.MonitorScopeTargetsOnly || request.Monitor.Scope != observe.MonitorScopeTargetsOnly {
+			scheduled.Monitor.Scope = observe.MonitorScopeFull
 		}
-		trigger.MonitorDue = true
+		scheduled.Monitor.ObservationLaneRequest = earlierLane(
+			scheduled.Monitor.ObservationLaneRequest,
+			request.Monitor.ObservationLaneRequest,
+		)
 	}
-	if len(request.MonitorTargets) > 0 {
-		if trigger.MonitorTargets == nil {
-			trigger.MonitorTargets = make(map[string]string, len(request.MonitorTargets))
+	if len(request.Monitor.Targets) > 0 {
+		if scheduled.Monitor.Targets == nil {
+			scheduled.Monitor.Targets = make(map[string]string, len(request.Monitor.Targets))
 		}
-		for name, endpoint := range request.MonitorTargets {
+		for name, endpoint := range request.Monitor.Targets {
 			if name != "" && endpoint != "" {
-				trigger.MonitorTargets[name] = endpoint
+				scheduled.Monitor.Targets[name] = endpoint
 			}
 		}
 	}
-	s.observationTriggers[key] = trigger
+	s.observationSchedule[key] = scheduled
+}
+
+func laneDue(lane observe.ObservationLaneRequest, now time.Time) bool {
+	return !lane.NotBefore.IsZero() && !lane.NotBefore.After(now)
+}
+
+func earlierLane(current, candidate observe.ObservationLaneRequest) observe.ObservationLaneRequest {
+	if current.NotBefore.IsZero() || (!candidate.NotBefore.IsZero() && candidate.NotBefore.Before(current.NotBefore)) {
+		return candidate
+	}
+	return current
+}
+
+func mergeMonitorTrigger(trigger *observe.ObservationTrigger, scope observe.MonitorScope, targets map[string]string) {
+	if !trigger.MonitorDue {
+		trigger.MonitorScope = scope
+	} else if trigger.MonitorScope != observe.MonitorScopeTargetsOnly || scope != observe.MonitorScopeTargetsOnly {
+		trigger.MonitorScope = observe.MonitorScopeFull
+	}
+	trigger.MonitorDue = true
+	if len(targets) == 0 {
+		return
+	}
+	if trigger.MonitorTargets == nil {
+		trigger.MonitorTargets = make(map[string]string, len(targets))
+	}
+	for name, endpoint := range targets {
+		if name != "" && endpoint != "" {
+			trigger.MonitorTargets[name] = endpoint
+		}
+	}
 }
 
 func (s *Scheduler) putUpgradeTriggerLocked(key types.NamespacedName, trigger observe.UpgradeTrigger) {
@@ -465,6 +523,7 @@ func (s *Scheduler) forgetUnseen(crs []v1alpha1.PgBouncerAurora) {
 		delete(s.lastDiscovery, key)
 		delete(s.lastMonitor, key)
 		delete(s.observationTriggers, key)
+		delete(s.observationSchedule, key)
 		delete(s.upgradeTriggers, key)
 		delete(s.upgradeSchedules, key)
 	}
@@ -513,7 +572,8 @@ func (s *Scheduler) enqueueDue(crs []v1alpha1.PgBouncerAurora, now time.Time) {
 		key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
 		discoveryReady := dueAt(s.lastDiscovery[key], now, discoveryDue)
 		monitorReady := dueAt(s.lastMonitor[key], now, monitorDue) || monitorNeedsObservation(cr)
-		if !discoveryReady && !monitorReady {
+		scheduledReady := observationRequestDue(s.observationSchedule[key], now)
+		if !discoveryReady && !monitorReady && !scheduledReady {
 			continue
 		}
 		select {
@@ -534,6 +594,13 @@ func (s *Scheduler) enqueueDue(crs []v1alpha1.PgBouncerAurora, now time.Time) {
 			// Full buffer: skip — the next tick re-offers.
 		}
 	}
+}
+
+func observationRequestDue(request observe.ObservationRequest, now time.Time) bool {
+	return laneDue(request.Discovery, now) ||
+		laneDue(request.TargetDiscovery, now) ||
+		laneDue(request.Monitor.ObservationLaneRequest, now) ||
+		laneDue(request.RDSImmediate, now)
 }
 
 func dueAt(last, now time.Time, interval time.Duration) bool {

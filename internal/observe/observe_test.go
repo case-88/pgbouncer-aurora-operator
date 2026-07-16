@@ -142,7 +142,7 @@ type oneShotObservationTrigger struct {
 	trigger ObservationTrigger
 }
 
-func (s *oneShotObservationTrigger) TakeObservationTrigger(types.NamespacedName) ObservationTrigger {
+func (s *oneShotObservationTrigger) TakeObservationTrigger(types.NamespacedName, time.Time) ObservationTrigger {
 	trigger := s.trigger
 	s.trigger = ObservationTrigger{}
 	return trigger
@@ -215,7 +215,7 @@ type constantObservationTrigger struct {
 	trigger ObservationTrigger
 }
 
-func (s constantObservationTrigger) TakeObservationTrigger(types.NamespacedName) ObservationTrigger {
+func (s constantObservationTrigger) TakeObservationTrigger(types.NamespacedName, time.Time) ObservationTrigger {
 	return s.trigger
 }
 

@@ -1,9 +1,8 @@
-// The failover scenario, readable top to bottom: writer-change signal,
-// the corroboration gate, the switch, and the window that owns the
-// aftermath — Stable -> Switching -> Waiting -> Settling -> Settled ->
-// Stable. A corroborated
-// change switches on its first pass (threshold constant 1.2) —
-// there is no counting stage.
+// The failover scenario is one reducer with two durable states: an observed
+// candidate and a committed recovery window. The candidate requires the same
+// writer on a later live discovery pass before any destructive command. Once
+// committed, the window's old/new coordinates are immutable until it settles
+// or expires.
 //
 // The window (fixed 30 seconds, expires naturally) commands the reader
 // list for its two members: the promoted new writer STAYS in the reader
@@ -26,12 +25,6 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
-// The writer-change threshold is the constant 1 — one
-// corroborated pass moves the writer, so there is no counting stage and
-// no persisted change streak. The debounce lives in the evidence
-// machine's direct-monitor veto: a real failover
-// must not wait an extra discovery interval.
-
 // failoverWindow is fixed and never extended: the old writer returns
 // within it (live-measured 10-20s) or the window closes on its own.
 const failoverWindow = 30 * time.Second
@@ -39,8 +32,8 @@ const failoverWindow = 30 * time.Second
 // Fast ticks, live-verified in the old model. Pace is a control output
 // : verdicts request a tick and Decide takes the fastest.
 const (
-	// tickCounting paces a watch-closely-but-don't-act state (used by the
-	// blue/green Prepared phase).
+	// tickCounting paces watch-closely-but-don't-act states such as failover
+	// Detected and blue/green Prepared.
 	tickCounting = time.Second
 	tickWindow   = 100 * time.Millisecond
 )
@@ -48,10 +41,13 @@ const (
 // WriterVerdict is the failover scenario's complete outcome.
 type WriterVerdict struct {
 	Target RoleTarget
-	// Reader is the window's one combined edit (old writer in, new writer
-	// out) — published while settling; the reader machine yields to it.
-	Reader RoleTarget
-	Phase  v1alpha1.FailoverPhase
+	// ReaderAction is a two-member overlay applied after the ordinary reader
+	// machine. It never owns or discards unrelated reader membership.
+	ReaderAction FailoverReaderAction
+	Phase        v1alpha1.FailoverPhase
+	// CandidateWriter persists the observation that must be repeated by a
+	// later live SQL pass before a switch can be committed.
+	CandidateWriter string
 	// Window record to persist: both are durable facts (a coordinate and
 	// a clock), empty when no window is open.
 	OldWriter  string
@@ -68,17 +64,22 @@ type WriterVerdict struct {
 	Tick time.Duration
 }
 
+type FailoverReaderAction uint8
+
+const (
+	FailoverReaderNone FailoverReaderAction = iota
+	FailoverReaderKeepPromoted
+	FailoverReaderSwapRecovered
+)
+
 // DecideWriter evaluates the writer scenario for one pass.
 //
 // The baseline is the PUBLISHED writer payload (durable, restart-safe).
 // Against it:
 //   - same writer: plain reload payload (settings drift republishes via
 //     apply's own dedup; an identical payload never republishes);
-//   - different writer: a SQL-discovered change that direct monitor does not
-//     veto switches THIS pass, publishing
-//     ONE pause-kill-reload-resume payload — the writer must never keep
-//     working against the old backend, so remaining work is killed
-//     unconditionally after the drain;
+//   - different writer: the first live pass records a candidate; the next
+//     matching live pass may publish ONE pause-kill-reload-resume payload;
 //   - conflict/unknown evidence: nothing moves — an unreadable pass is
 //     not a writer change.
 func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGreenVerdict) WriterVerdict {
@@ -88,11 +89,17 @@ func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGreenVerdict, health HealthVerdict) WriterVerdict {
 	verdict := WriterVerdict{Phase: v1alpha1.FailoverStable}
 
-	// Re-derive the window from its durable record. An expired window is
-	// simply not carried forward — the record clears through projection.
 	record := s.Resource.Status.Failover
+	if record.NewWriter != "" && record.SwitchedAt == nil {
+		verdict.CandidateWriter = record.NewWriter
+		verdict.Phase = v1alpha1.FailoverDetected
+		verdict.Tick = tickCounting
+	}
+	// Re-derive the committed window independently from the candidate record.
+	// An expired window is simply not carried forward through projection.
 	if record.OldWriter != "" && record.SwitchedAt != nil &&
 		s.Now.Sub(record.SwitchedAt.Time) < failoverWindow {
+		verdict.CandidateWriter = ""
 		verdict.OldWriter = record.OldWriter
 		verdict.NewWriter = record.NewWriter
 		verdict.SwitchedAt = record.SwitchedAt.Time
@@ -113,42 +120,10 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 		return verdict
 	}
 
-	// A monitor-only fast pass has no new topology observation. If the
-	// published writer still matches the durable window's promoted writer,
-	// continue that already-committed transition from direct health facts
-	// instead of letting an older status.rds cache re-arbitrate the writer.
-	// A current successful SQL pass still follows the normal path below.
-	discoveryCurrent := s.Discovery.DiscoveryAvailable()
-	if verdict.WindowOpen && !discoveryCurrent && !proceedable(evidence) {
-		switch currentName {
-		case verdict.NewWriter:
-			if oneShotPending(s.Published.Writer, s.Workloads.Writer) {
-				verdict.Target = keepPublished(s.Published.Writer)
-				verdict.Phase = v1alpha1.FailoverSwitching
-				return verdict
-			}
-			verdict.Target = reloadWriterTarget(s, currentHost)
-			return settleWindow(s, verdict, health)
-		case verdict.OldWriter:
-			// Checkpoint landed but the switch payload did not. Reissue the
-			// durable command; if its coordinate is temporarily unavailable,
-			// hold rather than falling back to an auxiliary RDS topology.
-			if newHost, ok := endpointOf(s, verdict.NewWriter); ok {
-				verdict.Target = switchWriterTarget(s, newHost)
-				verdict.Phase = v1alpha1.FailoverSwitching
-				return verdict
-			}
-			verdict.Phase = v1alpha1.FailoverHeld
-			return verdict
-		}
-	}
-
-	if !proceedable(evidence) {
-		if verdict.WindowOpen {
-			// Mid-window and suddenly unreadable: hold everything as-is.
-			verdict.Phase = v1alpha1.FailoverHeld
-		}
-		return verdict
+	// A committed window is the first branch. No later observation can rewrite
+	// its coordinates; observations only advance acknowledgement and recovery.
+	if verdict.WindowOpen {
+		return advanceOpenFailoverWindow(s, verdict, currentName, currentHost, health)
 	}
 
 	// Bootstrap: nothing published yet — the first payload is a plain
@@ -160,6 +135,12 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 			return verdict
 		}
 		verdict.Target = reloadWriterTarget(s, newHost)
+		return verdict
+	}
+	if verdict.CandidateWriter != "" {
+		return advanceFailoverCandidate(s, verdict, evidence, currentName)
+	}
+	if !s.Discovery.DiscoveryLive() || !proceedable(evidence) {
 		return verdict
 	}
 
@@ -180,18 +161,6 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 		// reload ON PURPOSE so a pod that restarts later re-applies a
 		// reload, never replays a pause-kill sequence.
 		verdict.Target = reloadWriterTarget(s, currentHost)
-		if verdict.WindowOpen {
-			return settleWindow(s, verdict, health)
-		}
-		return verdict
-	}
-
-	// Endpoint resolution is relevant only after an actual writer-name
-	// change. A transient endpoint-map gap for the already-published writer
-	// must not manufacture a Held failover phase.
-	newHost, ok := endpointOf(s, newName)
-	if !ok {
-		verdict.Phase = v1alpha1.FailoverHeld
 		return verdict
 	}
 
@@ -206,18 +175,81 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 		return verdict
 	}
 
-	// The switch, on this very pass (threshold constant 1): one payload,
-	// pause-kill-reload-resume, unconditional kill after the drain. The
-	// window opens here — its record (old writer + clock) persists in
-	// status so a restart mid-window keeps commanding the same aftermath.
+	// The first observation creates only a durable candidate. A later live SQL
+	// pass must repeat it before advanceFailoverCandidate commits the switch.
+	verdict.CandidateWriter = newName
+	verdict.ReaderAction = FailoverReaderKeepPromoted
+	verdict.Phase = v1alpha1.FailoverDetected
+	verdict.Tick = tickCounting
+	return verdict
+}
+
+func advanceFailoverCandidate(s observe.Snapshot, verdict WriterVerdict, evidence EvidenceVerdict, currentName string) WriterVerdict {
+	verdict.Phase = v1alpha1.FailoverDetected
+	verdict.Tick = tickCounting
+	verdict.ReaderAction = FailoverReaderKeepPromoted
+	if !s.Discovery.DiscoveryLive() {
+		return verdict
+	}
+
+	observed := s.Discovery.Writer
+	if observed == currentName {
+		verdict.CandidateWriter = ""
+		verdict.ReaderAction = FailoverReaderNone
+		verdict.Phase = v1alpha1.FailoverStable
+		verdict.Tick = 0
+		return verdict
+	}
+	if observed != verdict.CandidateWriter {
+		verdict.CandidateWriter = observed
+		return verdict
+	}
+	if !proceedable(evidence) {
+		return verdict
+	}
+	newHost, ok := endpointOf(s, observed)
+	if !ok || oneShotPending(s.Published.Writer, s.Workloads.Writer) {
+		return verdict
+	}
+
+	verdict.CandidateWriter = ""
 	verdict.OldWriter = currentName
-	verdict.NewWriter = newName
+	verdict.NewWriter = observed
 	verdict.Target = switchWriterTarget(s, newHost)
+	verdict.ReaderAction = FailoverReaderKeepPromoted
 	verdict.Phase = v1alpha1.FailoverSwitching
 	verdict.SwitchedAt = s.Now
 	verdict.WindowOpen = true
 	verdict.Tick = tickWindow
 	return verdict
+}
+
+func advanceOpenFailoverWindow(s observe.Snapshot, verdict WriterVerdict, currentName, currentHost string, health HealthVerdict) WriterVerdict {
+	if oneShotPending(s.Published.Writer, s.Workloads.Writer) {
+		verdict.Target = keepPublished(s.Published.Writer)
+		verdict.ReaderAction = FailoverReaderKeepPromoted
+		verdict.Phase = v1alpha1.FailoverSwitching
+		return verdict
+	}
+
+	switch currentName {
+	case verdict.OldWriter:
+		newHost, ok := endpointOf(s, verdict.NewWriter)
+		if !ok {
+			verdict.Phase = v1alpha1.FailoverHeld
+			return verdict
+		}
+		verdict.Target = switchWriterTarget(s, newHost)
+		verdict.ReaderAction = FailoverReaderKeepPromoted
+		verdict.Phase = v1alpha1.FailoverSwitching
+		return verdict
+	case verdict.NewWriter:
+		verdict.Target = reloadWriterTarget(s, currentHost)
+		return settleWindow(s, verdict, health)
+	default:
+		verdict.Phase = v1alpha1.FailoverHeld
+		return verdict
+	}
 }
 
 // settleWindow runs the open window's aftermath on a steady-writer pass:
@@ -237,12 +269,12 @@ func settleWindow(s observe.Snapshot, verdict WriterVerdict, health HealthVerdic
 		// Keep the promoted writer available for reads while the old writer
 		// recovers. This is failover-owned fallback; ordinary reader admission
 		// must not replace it during the window.
-		verdict.Reader = failoverReaderFallbackTarget(s, verdict)
+		verdict.ReaderAction = FailoverReaderKeepPromoted
 		verdict.Phase = v1alpha1.FailoverWaiting
 		return verdict
 	}
 
-	verdict.Reader = swappedReaderTarget(s, verdict)
+	verdict.ReaderAction = FailoverReaderSwapRecovered
 	if readerSwapLanded(s, verdict) {
 		verdict.Phase = v1alpha1.FailoverSettled
 		verdict.OldWriter = ""
@@ -256,41 +288,48 @@ func settleWindow(s observe.Snapshot, verdict WriterVerdict, health HealthVerdic
 	return verdict
 }
 
-func failoverReaderFallbackTarget(s observe.Snapshot, verdict WriterVerdict) RoleTarget {
+func overlayFailoverReaders(s observe.Snapshot, ordinary RoleTarget, writer RoleTarget, verdict WriterVerdict) RoleTarget {
 	next := map[string]string{}
-	for _, host := range s.Published.Reader.Desired.BackendHosts {
-		name := instanceNameOf(host)
-		if name != verdict.OldWriter {
-			next[name] = host
+	hosts := s.Published.Reader.Desired.BackendHosts
+	if ordinary.Publish {
+		hosts = ordinary.Desired.BackendHosts
+	}
+	for _, host := range hosts {
+		next[instanceNameOf(host)] = host
+	}
+
+	switch verdict.ReaderAction {
+	case FailoverReaderKeepPromoted:
+		promoted := verdict.NewWriter
+		if promoted == "" {
+			promoted = verdict.CandidateWriter
+		}
+		if endpoint, ok := endpointOf(s, promoted); ok {
+			next[promoted] = endpoint
+		} else if endpoint, ok := publishedReaderEndpoint(s, promoted); ok {
+			next[promoted] = endpoint
+		}
+	case FailoverReaderSwapRecovered:
+		delete(next, verdict.NewWriter)
+		if endpoint, ok := endpointOf(s, verdict.OldWriter); ok {
+			next[verdict.OldWriter] = endpoint
+		}
+		if len(next) == 0 {
+			if endpoint, ok := endpointOf(s, verdict.NewWriter); ok {
+				next[verdict.NewWriter] = endpoint
+			}
 		}
 	}
-	if endpoint, ok := endpointOf(s, verdict.NewWriter); ok {
-		next[verdict.NewWriter] = endpoint
-	}
-	return readerTargetFromHosts(s, sortedHosts(next), verdict.Target)
+	return readerTargetFromHosts(s, sortedHosts(next), writer)
 }
 
-// swappedReaderTarget builds the window's combined reader edit from the
-// published list: the old writer joins, the promoted new writer leaves —
-// unless it is the only healthy member left, because the reader list is
-// never left without one (the rule shared with reader fallback).
-func swappedReaderTarget(s observe.Snapshot, verdict WriterVerdict) RoleTarget {
-	next := map[string]string{}
-	for _, host := range s.Published.Reader.Desired.BackendHosts {
-		name := instanceNameOf(host)
-		if name == verdict.NewWriter {
-			continue
+func publishedReaderEndpoint(s observe.Snapshot, name string) (string, bool) {
+	for _, endpoint := range s.Published.Reader.Desired.BackendHosts {
+		if instanceNameOf(endpoint) == name {
+			return endpoint, true
 		}
-		next[name] = host
 	}
-	if endpoint, ok := endpointOf(s, verdict.OldWriter); ok {
-		next[verdict.OldWriter] = endpoint
-	}
-	if len(next) == 0 {
-		// No other member: keep the promoted writer in the list.
-		return readerTargetFromHosts(s, s.Published.Reader.Desired.BackendHosts, verdict.Target)
-	}
-	return readerTargetFromHosts(s, sortedHosts(next), verdict.Target)
+	return "", false
 }
 
 // readerSwapLanded reports that the swap is on the wire and every
@@ -410,6 +449,9 @@ func failoverStatus(writer WriterVerdict) v1alpha1.FailoverStatus {
 		Phase:     writer.Phase,
 		OldWriter: writer.OldWriter,
 		NewWriter: writer.NewWriter,
+	}
+	if writer.CandidateWriter != "" && writer.SwitchedAt.IsZero() {
+		status.NewWriter = writer.CandidateWriter
 	}
 	if !writer.SwitchedAt.IsZero() {
 		switchedAt := metav1.NewTime(writer.SwitchedAt)

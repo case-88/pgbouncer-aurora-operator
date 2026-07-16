@@ -712,10 +712,9 @@ const (
 // headline that holds the active scenario's own typed phase. Its Scenario is
 // typed above; no generic phase enum can describe all scenarios honestly.
 
-// FailoverStatus projects the failover scenario. OldWriter and SwitchedAt
-// double as the durable window record (coordinate and time facts, the
-// same status exception the streaks use — the phase stays display-only):
-// the window is 30 seconds from SwitchedAt and expires naturally.
+// FailoverStatus projects the failover scenario. NewWriter without SwitchedAt
+// is the detected candidate record. OldWriter/NewWriter with SwitchedAt are
+// the committed window record. Phase remains display-only.
 type FailoverStatus struct {
 	Phase      FailoverPhase `json:"phase,omitempty"`
 	OldWriter  string        `json:"oldWriter,omitempty"`

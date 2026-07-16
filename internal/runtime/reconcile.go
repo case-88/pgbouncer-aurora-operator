@@ -121,17 +121,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err := apply.Apply(ctx, r.applyClient(), cr, decision); err != nil {
 		return ctrl.Result{}, err
 	}
-	if r.Scheduler != nil && (decision.Observation.DiscoveryNext || decision.Observation.TargetDiscoveryNext || decision.Observation.MonitorNext || decision.Observation.RDSImmediateNext) {
+	if r.Scheduler != nil && decision.Observation.Any() {
 		// Arm only after the report checkpoint succeeds. In particular, the
 		// immediate AWS permission cannot exist without its durable Requested record.
-		r.Scheduler.ArmObservation(req.NamespacedName, observe.ObservationTrigger{
-			DiscoveryDue:       decision.Observation.DiscoveryNext,
-			TargetDiscoveryDue: decision.Observation.TargetDiscoveryNext,
-			MonitorDue:         decision.Observation.MonitorNext,
-			RDSImmediateDue:    decision.Observation.RDSImmediateNext,
-			MonitorScope:       decision.Observation.MonitorScope,
-			MonitorTargets:     decision.Observation.MonitorTargets,
-		})
+		r.Scheduler.ArmObservation(req.NamespacedName, decision.Observation)
 	}
 	if cacheErr == nil {
 		logging.Emit(rdsLogger, observe.RDSCallEvents(cacheWrite.Prior, snapshot.RDS, cacheWrite.Next))
