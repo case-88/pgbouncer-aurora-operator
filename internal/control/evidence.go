@@ -88,7 +88,7 @@ func DecideEvidence(s observe.Snapshot) EvidenceVerdict {
 		return verdict
 	}
 
-	if sqlWriter != "" && rdsWriter != "" && sqlWriter != rdsWriter {
+	if rdsWriter != "" && sqlWriter != rdsWriter {
 		verdict.Conflicts = append(verdict.Conflicts,
 			fmt.Sprintf("sql writer %s differs from auxiliary rds writer %s", sqlWriter, rdsWriter))
 	}
@@ -103,10 +103,9 @@ func DecideEvidence(s observe.Snapshot) EvidenceVerdict {
 	verdict.Writer = writer
 	verdict.Readers = agreedReaders(s, writer)
 
-	supports := 0
-	if sqlWriter != "" {
-		supports++
-	}
+	// SQL discovery is the one primary support; RDS agreement and a writable
+	// direct check each add a second, independent confirmation.
+	supports := 1
 	if rdsWriter != "" && rdsWriter == writer {
 		supports++
 	}
