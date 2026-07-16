@@ -204,13 +204,14 @@ func main() {
 		Renew:      claimRenew,
 	}
 	rdsWorker := &appruntime.RDSWorker{
-		Client:     directClient,
-		Reader:     manager.GetClient(),
-		RDS:        rdsDiscovery,
-		Claims:     claims,
-		Namespace:  watchNamespace,
-		WatchNames: managedNames,
-		Interval:   baseInterval,
+		Client:           directClient,
+		Reader:           manager.GetClient(),
+		RDS:              rdsDiscovery,
+		Claims:           claims,
+		Namespace:        watchNamespace,
+		WatchNames:       managedNames,
+		Interval:         baseInterval,
+		WaitForCacheSync: manager.GetCache().WaitForCacheSync,
 	}
 	scheduler := &appruntime.Scheduler{
 		Client:            manager.GetClient(),

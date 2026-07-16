@@ -697,12 +697,14 @@ type batchRDSAPI struct {
 	instances      []rdstypes.DBInstance
 	deployments    []rdstypes.BlueGreenDeployment
 	clusterByARN   map[string]string
+	calls          []string
 	clusterCalls   int
 	instanceCalls  int
 	blueGreenCalls int
 }
 
 func (f *batchRDSAPI) DescribeDBClusters(_ context.Context, params *rds.DescribeDBClustersInput, _ ...func(*rds.Options)) (*rds.DescribeDBClustersOutput, error) {
+	f.calls = append(f.calls, "clusters")
 	f.clusterCalls++
 	if len(params.Filters) == 0 {
 		return &rds.DescribeDBClustersOutput{DBClusters: append([]rdstypes.DBCluster(nil), f.clusters...)}, nil
@@ -721,6 +723,7 @@ func (f *batchRDSAPI) DescribeDBClusters(_ context.Context, params *rds.Describe
 }
 
 func (f *batchRDSAPI) DescribeDBInstances(_ context.Context, params *rds.DescribeDBInstancesInput, _ ...func(*rds.Options)) (*rds.DescribeDBInstancesOutput, error) {
+	f.calls = append(f.calls, "instances")
 	f.instanceCalls++
 	if len(params.Filters) == 0 {
 		return &rds.DescribeDBInstancesOutput{DBInstances: append([]rdstypes.DBInstance(nil), f.instances...)}, nil
@@ -747,6 +750,7 @@ func (f *batchRDSAPI) DescribeDBInstances(_ context.Context, params *rds.Describ
 }
 
 func (f *batchRDSAPI) DescribeBlueGreenDeployments(_ context.Context, _ *rds.DescribeBlueGreenDeploymentsInput, _ ...func(*rds.Options)) (*rds.DescribeBlueGreenDeploymentsOutput, error) {
+	f.calls = append(f.calls, "bluegreen")
 	f.blueGreenCalls++
 	return &rds.DescribeBlueGreenDeploymentsOutput{BlueGreenDeployments: append([]rdstypes.BlueGreenDeployment(nil), f.deployments...)}, nil
 }
@@ -914,6 +918,9 @@ func TestObservePeriodicBatchPreservesTargetOnlyWriter(t *testing.T) {
 	}
 	if api.clusterCalls != 2 || api.instanceCalls != 2 || api.blueGreenCalls != 1 {
 		t.Fatalf("A->B->C call counts = clusters=%d instances=%d bluegreen=%d", api.clusterCalls, api.instanceCalls, api.blueGreenCalls)
+	}
+	if got, want := strings.Join(api.calls, ","), "clusters,instances,bluegreen,clusters,instances"; got != want {
+		t.Fatalf("A->B->C call order = %s, want %s", got, want)
 	}
 }
 
