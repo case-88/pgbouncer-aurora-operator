@@ -494,8 +494,12 @@ func TestApplySwitchRunsTheExactSequenceWithDrain(t *testing.T) {
 	if got := joined(*calls); got != "PAUSE>WRITE>RELOAD>RESUME" {
 		t.Fatalf("a clean drain kills nothing: %s", got)
 	}
-	if len(*sleeps) == 0 || (*sleeps)[0] != 1500*time.Millisecond {
-		t.Fatalf("the first sleep must be the drain grace: %v", *sleeps)
+	// A PAUSE that completes on its own must NOT wait out the full drain grace:
+	// the grace only gates the ACTIVE-client sweep, which a clean pause skips.
+	for _, slept := range *sleeps {
+		if slept >= 1500*time.Millisecond {
+			t.Fatalf("clean PAUSE must not serve the full drain grace: %v", *sleeps)
+		}
 	}
 	if ack.AppliedGeneration != 9 || len(ack.CurrentBackendHosts) != 1 {
 		t.Fatalf("ack = %#v", ack)
@@ -540,8 +544,10 @@ func TestApplyHoldStopsBeforeResume(t *testing.T) {
 	if got := joined(*calls); got != "PAUSE>WRITE>RELOAD" {
 		t.Fatalf("hold path = %s, want PAUSE>WRITE>RELOAD and no RESUME", got)
 	}
-	if len(*sleeps) == 0 || (*sleeps)[0] != 1500*time.Millisecond {
-		t.Fatalf("the first sleep must be the drain grace: %v", *sleeps)
+	for _, slept := range *sleeps {
+		if slept >= 1500*time.Millisecond {
+			t.Fatalf("clean PAUSE must not serve the full drain grace: %v", *sleeps)
+		}
 	}
 	if ack.State != contract.AckStateHolding || ack.AppliedGeneration != 5 {
 		t.Fatalf("a hold acks holding with the generation claimed: %#v", ack)

@@ -274,14 +274,11 @@ func (a Applier) pausePhase(ctx context.Context, d contract.Desired) error {
 	deadline := a.Now().Add(t1)
 	hardDeadline := a.Now().Add(hard)
 
-	if drain := time.Duration(d.DrainMillis) * time.Millisecond; drain > 0 {
-		if until := deadline.Sub(a.Now()); drain > until {
-			drain = until
-		}
-		if drain > 0 {
-			a.Sleep(drain)
-		}
-	}
+	// The drain grace is a floor on when the ACTIVE-client sweep may START, not
+	// a delay the phase must always serve. PAUSE runs in its own goroutine; if
+	// it returns on its own during the grace — a clean pause with no stuck work
+	// — the loop exits immediately below rather than waiting out the full drain.
+	drainUntil := a.Now().Add(time.Duration(d.DrainMillis) * time.Millisecond)
 
 	canKillClient := a.Console.SupportsKillClient()
 	forced := false
@@ -293,7 +290,7 @@ func (a Applier) pausePhase(ctx context.Context, d contract.Desired) error {
 			return fmt.Errorf("pause did not complete within %s: %w", hard, phaseCtx.Err())
 		default:
 		}
-		if canKillClient && !forced {
+		if canKillClient && !forced && !a.Now().Before(drainUntil) {
 			// Errors keep the sweep going: a client may already be gone,
 			// and the next round retries anything genuinely stuck.
 			if ids, err := a.Console.ActiveClients(phaseCtx); err == nil {
