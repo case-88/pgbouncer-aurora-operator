@@ -642,8 +642,8 @@ func validateServiceSpec(spec v1alpha1.ServiceSpec, listenPort int32, role strin
 	if spec.SessionAffinityConfig != nil && spec.SessionAffinity != corev1.ServiceAffinityClientIP {
 		return fmt.Errorf("invalid %s Service template: sessionAffinityConfig requires sessionAffinity=ClientIP", role)
 	}
-	if spec.ExternalTrafficPolicy == corev1.ServiceExternalTrafficPolicyLocal && serviceType != corev1.ServiceTypeNodePort && serviceType != corev1.ServiceTypeLoadBalancer {
-		return fmt.Errorf("invalid %s Service template: externalTrafficPolicy=Local requires NodePort or LoadBalancer type", role)
+	if spec.ExternalTrafficPolicy != "" && serviceType != corev1.ServiceTypeNodePort && serviceType != corev1.ServiceTypeLoadBalancer {
+		return fmt.Errorf("invalid %s Service template: externalTrafficPolicy requires NodePort or LoadBalancer type", role)
 	}
 	if spec.LoadBalancerClass != nil || len(spec.LoadBalancerSourceRanges) > 0 || spec.AllocateLoadBalancerNodePorts != nil {
 		if serviceType != corev1.ServiceTypeLoadBalancer {
@@ -684,7 +684,7 @@ func renderService(cr *v1alpha1.PgBouncerAurora, role string, spec v1alpha1.Serv
 			SessionAffinity:               normalizedSessionAffinity(spec.SessionAffinity),
 			SessionAffinityConfig:         copySessionAffinityConfig(spec.SessionAffinityConfig),
 			InternalTrafficPolicy:         copyInternalTrafficPolicy(spec.InternalTrafficPolicy),
-			ExternalTrafficPolicy:         normalizedExternalTrafficPolicy(spec.ExternalTrafficPolicy),
+			ExternalTrafficPolicy:         normalizedExternalTrafficPolicy(spec.ExternalTrafficPolicy, normalizedServiceType(spec.Type)),
 			LoadBalancerClass:             copyString(spec.LoadBalancerClass),
 			LoadBalancerSourceRanges:      append([]string(nil), spec.LoadBalancerSourceRanges...),
 			AllocateLoadBalancerNodePorts: copyBool(spec.AllocateLoadBalancerNodePorts),
@@ -719,7 +719,12 @@ func normalizedSessionAffinity(value corev1.ServiceAffinity) corev1.ServiceAffin
 	return value
 }
 
-func normalizedExternalTrafficPolicy(value corev1.ServiceExternalTrafficPolicy) corev1.ServiceExternalTrafficPolicy {
+func normalizedExternalTrafficPolicy(value corev1.ServiceExternalTrafficPolicy, serviceType corev1.ServiceType) corev1.ServiceExternalTrafficPolicy {
+	// Kubernetes rejects this field on ClusterIP Services, including the
+	// otherwise-default value Cluster.
+	if serviceType != corev1.ServiceTypeNodePort && serviceType != corev1.ServiceTypeLoadBalancer {
+		return ""
+	}
 	if value == "" {
 		return corev1.ServiceExternalTrafficPolicyCluster
 	}

@@ -922,6 +922,87 @@ func TestAcceptanceBlueGreenPreparedScopesFastObservation(t *testing.T) {
 	}
 }
 
+func TestAcceptanceNewBlueGreenEpochSurvivesWatchOnlySecondPass(t *testing.T) {
+	world := steadyWorld()
+	h := newHarness(t, world)
+	h.reconcile("bootstrap")
+
+	oldObserved := metav1.NewTime(time.Unix(1752299900, 0))
+	cr := &v1alpha1.PgBouncerAurora{}
+	if err := h.reconciler.Get(context.Background(), h.request.NamespacedName, cr); err != nil {
+		t.Fatalf("read old epoch fixture: %v", err)
+	}
+	cr.Status.BlueGreen = v1alpha1.BlueGreenStatus{
+		Phase:                             v1alpha1.BlueGreenCompleted,
+		DeploymentIdentifier:              "bgd-old",
+		LastCompletedDeploymentIdentifier: "bgd-old",
+		MetadataFunc: &v1alpha1.BlueGreenMetadataFuncStatus{
+			DeploymentIdentifier: "bgd-old",
+			State:                v1alpha1.BlueGreenMetadataFuncCompleted,
+			RawStatus:            "SWITCHOVER_COMPLETED",
+			ObservedAt:           &oldObserved,
+		},
+		TargetDiscovery: &v1alpha1.BlueGreenTargetDiscoveryStatus{
+			DeploymentIdentifier: "bgd-old",
+			Writer:               "old-green",
+			Endpoints:            map[string]string{"old-green": "old-green.example"},
+			Port:                 5432,
+			ObservedAt:           &oldObserved,
+		},
+		TargetCoordinates: []v1alpha1.BlueGreenTargetCoordinateStatus{{
+			Name: "old-green", Endpoint: "old-green.example", Port: 5432, Address: "192.0.2.10",
+		}},
+		ImmediateAttempt: &v1alpha1.BlueGreenImmediateAttemptStatus{DeploymentIdentifier: "bgd-old"},
+	}
+	if err := h.reconciler.Status().Update(context.Background(), cr); err != nil {
+		t.Fatalf("seed old epoch fixture: %v", err)
+	}
+
+	world.rds.BlueGreen = observe.BlueGreenObservation{
+		Checked:              true,
+		DeploymentIdentifier: "bgd-new",
+		Exists:               true,
+		Status:               "AVAILABLE",
+		GreenWriter:          "new-green",
+		GreenInstances: map[string]observe.RDSInstance{
+			"new-green": {Endpoint: "new-green.example", Port: 5432, DBI: "db-NEW"},
+		},
+	}
+	h.refreshPeriodicRDS("new-epoch-rds")
+
+	key := h.request.NamespacedName
+	scheduler := &Scheduler{}
+	h.reconciler.Scheduler = scheduler
+	h.reconciler.Observer.ObservationTriggers = scheduler
+	scheduler.ArmObservation(key, observe.ObservationTrigger{DiscoveryDue: true, MonitorDue: true})
+	h.reconcile("new-epoch-live-pass")
+	first := h.status().BlueGreen
+	if first.Phase != v1alpha1.BlueGreenPrepared || first.DeploymentIdentifier != "bgd-new" ||
+		first.LastCompletedDeploymentIdentifier != "bgd-old" {
+		t.Fatalf("first pass did not scope the new epoch: %+v", first)
+	}
+	if first.MetadataFunc != nil || first.TargetDiscovery != nil || len(first.TargetCoordinates) != 0 || first.ImmediateAttempt != nil {
+		t.Fatalf("new epoch inherited old subordinate facts: %+v", first)
+	}
+
+	// Discard control's scheduled follow-up to reproduce a pure Kubernetes
+	// watch event: the second pass may read checkpoints but runs no SQL/monitor.
+	scheduler.TakeObservationTrigger(key)
+	discoveryCalls := world.discoveries
+	h.reconcile("new-epoch-watch-only-pass")
+	second := h.status().BlueGreen
+	if world.discoveries != discoveryCalls {
+		t.Fatalf("watch-only pass ran SQL discovery: before=%d after=%d", discoveryCalls, world.discoveries)
+	}
+	if second.Phase != v1alpha1.BlueGreenPrepared || second.DeploymentIdentifier != "bgd-new" ||
+		second.LastCompletedDeploymentIdentifier != "bgd-old" {
+		t.Fatalf("watch-only pass lost the new epoch: %+v", second)
+	}
+	if second.MetadataFunc != nil || second.TargetDiscovery != nil || len(second.TargetCoordinates) != 0 || second.ImmediateAttempt != nil {
+		t.Fatalf("watch-only pass revived old subordinate facts: %+v", second)
+	}
+}
+
 // The blue/green chain end to end: IN_PROGRESS alone
 // opens the window and switches EXACTLY once to the green coordinate with
 // pause-kill-reload-resume; the wire normalizes back to a plain reload; a

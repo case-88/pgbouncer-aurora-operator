@@ -25,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
@@ -411,6 +412,9 @@ func TestEnsureBaseWorkloadsCreatesFixedShape(t *testing.T) {
 	if len(service.Spec.Selector) != len(wantSelector) {
 		t.Fatalf("selector must contain only the fixed role labels: %#v", service.Spec.Selector)
 	}
+	if service.Spec.Type != corev1.ServiceTypeClusterIP || service.Spec.ExternalTrafficPolicy != "" {
+		t.Fatalf("ClusterIP service must not render externalTrafficPolicy: %#v", service.Spec)
+	}
 }
 
 // The rendered Pod must actually be able to run: the ConfigMap name is passed
@@ -742,6 +746,64 @@ func TestEnsureBaseWorkloadsDoesNotPatchAPIServerDeploymentDefaults(t *testing.T
 	})
 	if patches != 0 || output != "" {
 		t.Fatalf("API defaults must not cause a patch or apply log: patches=%d log=%q", patches, output)
+	}
+}
+
+func TestEnsureBaseWorkloadsIsIdempotentAgainstRealAPIServerDefaults(t *testing.T) {
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Skip("set KUBEBUILDER_ASSETS to Kubernetes 1.36.x envtest binaries")
+	}
+	testEnvironment := &envtest.Environment{
+		CRDInstallOptions: envtest.CRDInstallOptions{
+			Paths:              []string{"../../deploy/crd.yaml"},
+			ErrorIfPathMissing: true,
+		},
+	}
+	config, err := testEnvironment.Start()
+	if err != nil {
+		t.Fatalf("start envtest: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := testEnvironment.Stop(); err != nil {
+			t.Errorf("stop envtest: %v", err)
+		}
+	})
+
+	scheme := testScheme(t)
+	base, err := client.NewWithWatch(config, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatalf("create envtest client: %v", err)
+	}
+	cr := sampleCR()
+	cr.Spec.Discovery.ClusterName = "sample-cluster"
+	cr.Spec.Discovery.EndpointDomain = "example.test"
+	cr.Spec.Secrets.Manager = "sample-manager"
+	cr.Spec.Secrets.User = "sample-user"
+	if err := base.Create(context.Background(), cr); err != nil {
+		t.Fatalf("create CR in envtest: %v", err)
+	}
+	if err := EnsureBaseWorkloads(context.Background(), base, cr, targetWorkloadPlan(cr)); err != nil {
+		t.Fatalf("first ensure against API server: %v", err)
+	}
+
+	stored := deploymentForTest(t, context.Background(), base, "sample-writer")
+	if stored.Spec.RevisionHistoryLimit == nil || stored.Spec.Template.Spec.SecurityContext == nil {
+		t.Fatalf("API server did not materialize expected Deployment defaults: %+v", stored.Spec)
+	}
+	patches := 0
+	counting := interceptor.NewClient(base, interceptor.Funcs{
+		Patch: func(ctx context.Context, inner client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*appsv1.Deployment); ok {
+				patches++
+			}
+			return inner.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	output := captureApplyLogs(t, func(logCtx context.Context) error {
+		return EnsureBaseWorkloads(logCtx, counting, cr, targetWorkloadPlan(cr))
+	})
+	if patches != 0 || output != "" {
+		t.Fatalf("real API defaults caused a false patch/log: patches=%d log=%q", patches, output)
 	}
 }
 
@@ -1943,6 +2005,12 @@ func TestEnsureBaseWorkloadsRejectsUnsafeDeploymentAndServiceTemplates(t *testin
 			name: "external name service",
 			mutate: func(cr *v1alpha1.PgBouncerAurora) {
 				cr.Spec.Services.Writer.Type = corev1.ServiceTypeExternalName
+			},
+		},
+		{
+			name: "external traffic policy on cluster ip",
+			mutate: func(cr *v1alpha1.PgBouncerAurora) {
+				cr.Spec.Services.Writer.ExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicyCluster
 			},
 		},
 	}

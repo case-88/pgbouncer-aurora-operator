@@ -1588,13 +1588,9 @@ func writerSnapshot(mutate func(*observe.Snapshot)) observe.Snapshot {
 	if mutate != nil {
 		mutate(&s)
 	}
-	if !s.BlueGreenTargetDiscovery.DiscoveryAvailable() && s.RDS.BlueGreen.DeploymentIdentifier != "" &&
-		s.RDS.BlueGreen.TargetWriter != "" && len(s.RDS.BlueGreen.TargetMembers) > 0 {
-		setTargetDiscoveryFromView(&s, s.RDS.BlueGreen)
-	}
-	// Scenario mechanics tests use a settled, post-confirmation target unless
-	// they explicitly model cached/immediate RDS or metadataFunc-only entry.
-	// The dedicated ordering tests below cover the mandatory confirmation pass.
+	// RDS inventory is never converted into target SQL here. Tests that need a
+	// target topology seed it explicitly; this shared fixture only supplies the
+	// metadata/window facts needed by post-confirmation mechanics tests.
 	view := s.RDS.BlueGreen
 	activeLiveView := !s.RDS.FromCache && !view.FromCache && view.DeploymentIdentifier != "" &&
 		(view.Status == blueGreenInProgress || view.Status == blueGreenPostProcessing || view.Status == blueGreenFailed)
@@ -1640,6 +1636,7 @@ func statusCondition(t *testing.T, status v1alpha1.PgBouncerAuroraStatus, condit
 func TestTransitionStatusPrioritizesBlueGreen(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS.BlueGreen = blueGreenView(blueGreenInProgress)
+		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
 	})
 
 	d := Decide(s)
@@ -2273,6 +2270,7 @@ func TestBlueGreenRoleGroupsUseCurrentRolesNotRelations(t *testing.T) {
 			"g-2":  {Reachable: true, ReadOnly: true, InRecovery: true},
 			"g-3":  {Reachable: true, ReadOnly: true},
 		}
+		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
 	})
 
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
@@ -2302,6 +2300,7 @@ func TestBlueGreenRoleGroupsIncludeTargetOnlyHealthyReader(t *testing.T) {
 		s.Monitor.Hosts["target-only-reader"] = observe.HostCheck{
 			Reachable: true, ReadOnly: true, InRecovery: true,
 		}
+		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
 	})
 
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
@@ -2322,6 +2321,7 @@ func TestBlueGreenFreshMonitorVetoesButCannotOverrideTargetSQLWriterRole(t *test
 		s.RDS.BlueGreen = view
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
 		s.Monitor.Hosts["db-2-green"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
 	})
 
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
@@ -2872,6 +2872,7 @@ func openWindow(s *observe.Snapshot, committed string) {
 func TestBlueGreenEntersOnInProgressAlone(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
+		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if !verdict.OwnsWriter || verdict.Phase != "Switching" {
@@ -3187,6 +3188,7 @@ func TestBlueGreenSwitchPrefersVerifiedIP(t *testing.T) {
 				Reachable: true, ReadOnly: true,
 				Address: "10.0.0.42", AddressVerified: verified,
 			}
+			setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
 		})
 	}
 	verified := DecideBlueGreen(base(true), DecideEvidence(base(true)), DecideHealth(base(true)))
@@ -3243,6 +3245,7 @@ func TestBlueGreenHoldReleasesWhenGreenOpens(t *testing.T) {
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true} // writable
 		writerPods(s, s.Published.Writer.Desired.DesiredGeneration)
+		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Phase != "Resuming" || verdict.Target.Desired.ApplyMode != contract.ApplyModeResume {
@@ -3282,6 +3285,7 @@ func TestBlueGreenSkipsHoldWhenGreenAlreadyOpen(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true} // already writable
+		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Target.Desired.ApplyMode != contract.ApplyModeSwitch {
@@ -3312,6 +3316,7 @@ func TestBlueGreenReadersJumpToGreenCoordinates(t *testing.T) {
 		view.GreenInstances["db-0-green"] = observe.RDSInstance{Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0"}
 		s.RDS.BlueGreen = view
 		s.Monitor.Hosts["db-0-green"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
+		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if !verdict.OwnsReader || !verdict.Reader.Publish {
@@ -3559,6 +3564,7 @@ func TestBlueGreenHoldWaitsForItsOwnAck(t *testing.T) {
 			s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
 			s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true} // writable
 			writerPods(s, ackGen)
+			setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
 		})
 	}
 	pending := DecideBlueGreen(build(1), DecideEvidence(build(1)), DecideHealth(build(1)))
@@ -3635,6 +3641,7 @@ func TestBlueGreenReaderJumpReissuedOnPartialPublish(t *testing.T) {
 		view.GreenInstances["db-0-green"] = observe.RDSInstance{Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0"}
 		s.RDS.BlueGreen = view
 		s.Monitor.Hosts["db-0-green"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
+		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if !verdict.OwnsReader || !verdict.Reader.Publish {
@@ -3726,6 +3733,7 @@ func TestBlueGreenJumpsFromDurableGreenOnSkippedPass(t *testing.T) {
 		// mid-switchover: blue writer write-locked, green writer open.
 		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
+		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
 	})
 	// First pass: source 1 (blue write-lock) opens a suspected window.
 	suspected := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
@@ -3797,6 +3805,7 @@ func TestBlueGreenReaderFallsBackToGreenWriterWhenNoGreenReader(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		view := blueGreenView("SWITCHOVER_IN_PROGRESS") // only db-1-green (the writer)
 		s.RDS.BlueGreen = view
+		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if !verdict.OwnsReader || !verdict.Reader.Publish {
@@ -3931,6 +3940,7 @@ func TestBlueGreenReaderKnownCoordinateChangeUsesReload(t *testing.T) {
 			Address: "10.0.0.50", ActiveCoordinate: "db-0-green.abc.example",
 			CoordinatePhase: v1alpha1.BlueGreenCoordinateDNSFallback, CoordinateSource: "dns-fallback",
 		}}
+		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
 	})
 
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
@@ -4552,6 +4562,7 @@ func TestBlueGreenZeroGreenReaderPartialPublishReissuesFallback(t *testing.T) {
 			BackendHosts: []string{"db-0.abc.example"}, BackendPort: 5432, ApplyMode: contract.ApplyModeReload,
 		}}
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS") // only db-1-green (writer)
+		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Reader.Desired.BackendHosts[0] != "db-1-green.abc.example" || verdict.Reader.Desired.ApplyMode != contract.ApplyModeReload {
@@ -4576,6 +4587,7 @@ func TestBlueGreenReaderFallbackUpgradesWhenGreenReaderAppears(t *testing.T) {
 		view.GreenInstances["db-0-green"] = observe.RDSInstance{Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0"}
 		s.RDS.BlueGreen = view
 		s.Monitor.Hosts["db-0-green"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
+		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Reader.Desired.BackendHosts[0] != "db-0-green.abc.example" {
@@ -5037,6 +5049,7 @@ func TestBlueGreenJumpExcludesConfirmedUnhealthyGreenReader(t *testing.T) {
 		s.Resource.Status.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{
 			"db-0-green": {Phase: v1alpha1.HealthUnhealthy, FailureStreak: 3, LastObservedAt: &observedAt},
 		}
+		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if !verdict.OwnsReader || !verdict.Reader.Publish {
@@ -5063,6 +5076,7 @@ func TestBlueGreenWindowTracksGreenReaderHealth(t *testing.T) {
 			// are the published (acked) reload payload.
 			s.Published.Reader.Desired.BackendHosts = []string{"db-0-green.abc.example", "db-2-green.abc.example"}
 			s.Published.Reader.Desired.ApplyMode = contract.ApplyModeReload
+			setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
 			if mutate != nil {
 				mutate(s)
 			}
