@@ -234,6 +234,10 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 //	           re-derives plain Stable.
 func settleWindow(s observe.Snapshot, verdict WriterVerdict, health HealthVerdict) WriterVerdict {
 	if !readerConfirmed(s, verdict.OldWriter, health) {
+		// Keep the promoted writer available for reads while the old writer
+		// recovers. This is failover-owned fallback; ordinary reader admission
+		// must not replace it during the window.
+		verdict.Reader = failoverReaderFallbackTarget(s, verdict)
 		verdict.Phase = v1alpha1.FailoverWaiting
 		return verdict
 	}
@@ -250,6 +254,20 @@ func settleWindow(s observe.Snapshot, verdict WriterVerdict, health HealthVerdic
 	}
 	verdict.Phase = v1alpha1.FailoverSettling
 	return verdict
+}
+
+func failoverReaderFallbackTarget(s observe.Snapshot, verdict WriterVerdict) RoleTarget {
+	next := map[string]string{}
+	for _, host := range s.Published.Reader.Desired.BackendHosts {
+		name := instanceNameOf(host)
+		if name != verdict.OldWriter {
+			next[name] = host
+		}
+	}
+	if endpoint, ok := endpointOf(s, verdict.NewWriter); ok {
+		next[verdict.NewWriter] = endpoint
+	}
+	return readerTargetFromHosts(s, sortedHosts(next), verdict.Target)
 }
 
 // swappedReaderTarget builds the window's combined reader edit from the

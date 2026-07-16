@@ -4472,7 +4472,7 @@ func TestMonitorOnlyPassContinuesOpenFailoverWithoutRDSRearbitration(t *testing.
 func TestFailoverWindowKeepsPromotedWriterAsReaderFallbackUntilOldWriterHealthy(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.Discovery.Writer = "db-2"
-		s.Discovery.Readers = nil
+		s.Discovery.Readers = []string{"db-0"}
 		s.Published.Writer.Desired.BackendHosts = []string{"db-2.abc.example"}
 		s.Published.Reader.Desired.BackendHosts = []string{"db-1.abc.example"}
 		switchedAt := metav1.NewTime(s.Now.Add(-time.Second))
@@ -4485,6 +4485,7 @@ func TestFailoverWindowKeepsPromotedWriterAsReaderFallbackUntilOldWriterHealthy(
 		s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
 			"db-1": {Reachable: false},
 			"db-2": {Reachable: true},
+			"db-0": {Reachable: true, ReadOnly: true},
 		}}
 	})
 

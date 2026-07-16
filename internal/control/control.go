@@ -103,6 +103,14 @@ func Decide(s observe.Snapshot) Decision {
 		// Blue/green owns readers for its entire window. A non-publishing
 		// verdict is an intentional freeze, not fall-through.
 		d.Reader = blueGreen.Reader
+	case writer.WindowOpen:
+		// Failover owns the reader payload for the whole recovery window. In
+		// Waiting, writer.Reader is intentionally empty; falling through to
+		// ordinary reader admission would publish transient membership changes
+		// while the promoted writer is still being recovered.
+		// decideReaders still runs to advance health/removal streaks; its target
+		// is discarded while the failover window owns publication.
+		d.Reader = writer.Reader
 	case writer.Reader.Publish:
 		d.Reader = writer.Reader
 	default:
