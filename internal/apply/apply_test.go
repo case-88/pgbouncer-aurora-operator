@@ -749,6 +749,29 @@ func TestEnsureBaseWorkloadsDoesNotPatchAPIServerDeploymentDefaults(t *testing.T
 	}
 }
 
+func TestEnsureBaseWorkloadsDoesNotLogServerMaterializedDeploymentFields(t *testing.T) {
+	ctx := context.Background()
+	cr := sampleCR()
+	cr.Spec.PgBouncer.WorkloadSpec.ServiceAccountName = "pgbouncer-agent"
+	base := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
+	if err := EnsureBaseWorkloads(ctx, base, cr, targetWorkloadPlan(cr)); err != nil {
+		t.Fatalf("first ensure: %v", err)
+	}
+
+	current := deploymentForTest(t, ctx, base, "sample-writer")
+	current.Spec.Template.Spec.DeprecatedServiceAccount = current.Spec.Template.Spec.ServiceAccountName
+	if err := base.Update(ctx, current); err != nil {
+		t.Fatalf("simulate a server-materialized field: %v", err)
+	}
+
+	output := captureApplyLogs(t, func(logCtx context.Context) error {
+		return EnsureBaseWorkloads(logCtx, base, cr, targetWorkloadPlan(cr))
+	})
+	if strings.Contains(output, "deployment render applied") {
+		t.Fatalf("server-materialized fields must not be reported as a CR render change: %s", output)
+	}
+}
+
 func TestEnsureBaseWorkloadsIsIdempotentAgainstRealAPIServerDefaults(t *testing.T) {
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
 		t.Skip("set KUBEBUILDER_ASSETS to Kubernetes 1.36.x envtest binaries")
@@ -807,7 +830,7 @@ func TestEnsureBaseWorkloadsIsIdempotentAgainstRealAPIServerDefaults(t *testing.
 	}
 }
 
-func TestEnsureBaseWorkloadsRestoresCustomFieldToAPIDefaultAndConverges(t *testing.T) {
+func TestEnsureBaseWorkloadsRestoresExternalDriftWithoutRenderLog(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
 	base := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
@@ -834,8 +857,8 @@ func TestEnsureBaseWorkloadsRestoresCustomFieldToAPIDefaultAndConverges(t *testi
 	firstOutput := captureApplyLogs(t, func(logCtx context.Context) error {
 		return EnsureBaseWorkloads(logCtx, c, cr, targetWorkloadPlan(cr))
 	})
-	if patches != 1 || !strings.Contains(firstOutput, "spec.revisionHistoryLimit") {
-		t.Fatalf("custom value removal must patch and report once: patches=%d log=%q", patches, firstOutput)
+	if patches != 1 || firstOutput != "" {
+		t.Fatalf("external drift must be repaired without a CR render log: patches=%d log=%q", patches, firstOutput)
 	}
 
 	secondOutput := captureApplyLogs(t, func(logCtx context.Context) error {

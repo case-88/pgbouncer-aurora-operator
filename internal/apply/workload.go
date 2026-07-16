@@ -5,6 +5,8 @@ package apply
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -27,7 +29,10 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 )
 
-const deploymentRevisionAnnotation = "deployment.kubernetes.io/revision"
+const (
+	deploymentRevisionAnnotation = "deployment.kubernetes.io/revision"
+	deploymentRenderAnnotation   = "pgbouncer-aurora.io/workload-render-hash"
+)
 
 // ApplyResult is the semantic outcome of one Deployment apply. Logging consumes
 // this result only after a successful write; it never re-reads Kubernetes or
@@ -35,6 +40,7 @@ const deploymentRevisionAnnotation = "deployment.kubernetes.io/revision"
 type ApplyResult struct {
 	Created          bool
 	Patched          bool
+	RenderChanged    bool
 	TemplateChanged  bool
 	ChangedFields    []string
 	Deployment       string
@@ -146,11 +152,19 @@ func ensureDeployment(
 		Replicas:       deploymentReplicas(desired.Spec.Replicas),
 		SpecGeneration: cr.Generation,
 	}
+	renderHash, err := deploymentRenderHash(desired)
+	if err != nil {
+		return result, fmt.Errorf("hash deployment render %s: %w", desired.Name, err)
+	}
+	if desired.Annotations == nil {
+		desired.Annotations = map[string]string{}
+	}
+	desired.Annotations[deploymentRenderAnnotation] = renderHash
 	// Compare the render after Kubernetes defaulting. Otherwise fields such as
 	// revisionHistoryLimit and progressDeadlineSeconds exist only on the stored
 	// object, producing a false patch and a false rollout log every reconcile.
 	current := &appsv1.Deployment{}
-	err := c.Get(ctx, types.NamespacedName{Namespace: desired.Namespace, Name: desired.Name}, current)
+	err = c.Get(ctx, types.NamespacedName{Namespace: desired.Namespace, Name: desired.Name}, current)
 	if apierrors.IsNotFound(err) {
 		if err := c.Create(ctx, desired); err != nil {
 			return result, fmt.Errorf("create deployment %s: %w", desired.Name, err)
@@ -161,6 +175,9 @@ func ensureDeployment(
 	if err != nil {
 		return result, fmt.Errorf("read deployment %s: %w", desired.Name, err)
 	}
+	previousRenderHash, renderTracked := current.Annotations[deploymentRenderAnnotation]
+	renderHashChanged := previousRenderHash != renderHash
+	result.RenderChanged = renderTracked && renderHashChanged
 	preserveAgentImages(current, desired)
 	base := current.DeepCopy()
 	ownerChanged, err := reconcileControllerReference(cr, c.Scheme(), current)
@@ -180,11 +197,13 @@ func ensureDeployment(
 	comparisonTarget := current.DeepCopy()
 	applyDeploymentAPIDefaultsForComparison(comparisonBase)
 	applyDeploymentAPIDefaultsForComparison(comparisonTarget)
+	delete(comparisonBase.Annotations, deploymentRenderAnnotation)
+	delete(comparisonTarget.Annotations, deploymentRenderAnnotation)
 	result.ChangedFields, result.TemplateChanged = deploymentChangedFields(comparisonBase, comparisonTarget)
-	if len(result.ChangedFields) == 0 && !ownerChanged {
+	if len(result.ChangedFields) == 0 && !ownerChanged && !renderHashChanged {
 		return result, nil
 	}
-	if len(result.ChangedFields) == 0 {
+	if len(result.ChangedFields) == 0 && !renderHashChanged {
 		// An ownership repair must not carry comparison-only default differences
 		// into the real patch as apparent spec mutations.
 		current.Spec = base.Spec
@@ -200,7 +219,7 @@ func ensureDeployment(
 }
 
 func logDeploymentApply(ctx context.Context, crName string, result ApplyResult) {
-	if !result.Patched || len(result.ChangedFields) == 0 {
+	if !result.Patched || !result.RenderChanged || len(result.ChangedFields) == 0 {
 		return
 	}
 	logging.Emit(log.FromContext(ctx).WithValues("cr", crName), []logging.Event{{
@@ -217,6 +236,41 @@ func logDeploymentApply(ctx context.Context, crName string, result ApplyResult) 
 			"specGeneration", result.SpecGeneration,
 		},
 	}})
+}
+
+// deploymentRenderHash tracks only the operator's rendered workload intent.
+// API-server defaults and external drift never enter it, and agent images stay
+// under the separate upgrade command's ownership.
+func deploymentRenderHash(deployment *appsv1.Deployment) (string, error) {
+	candidate := deployment.DeepCopy()
+	delete(candidate.Annotations, deploymentRevisionAnnotation)
+	delete(candidate.Annotations, deploymentRenderAnnotation)
+	clearContainerImage(candidate.Spec.Template.Spec.InitContainers, "agent-init")
+	clearContainerImage(candidate.Spec.Template.Spec.Containers, "agent")
+
+	payload := struct {
+		Labels      map[string]string     `json:"labels,omitempty"`
+		Annotations map[string]string     `json:"annotations,omitempty"`
+		Spec        appsv1.DeploymentSpec `json:"spec"`
+	}{
+		Labels:      candidate.Labels,
+		Annotations: candidate.Annotations,
+		Spec:        candidate.Spec,
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(encoded)), nil
+}
+
+func clearContainerImage(containers []corev1.Container, name string) {
+	for i := range containers {
+		if containers[i].Name == name {
+			containers[i].Image = ""
+			return
+		}
+	}
 }
 
 // preserveAgentImages keeps normal workload convergence out of the upgrade
