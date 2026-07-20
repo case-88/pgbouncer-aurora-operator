@@ -78,7 +78,7 @@ func buildControlCheckpoint(report v1alpha1.PgBouncerAuroraStatus) ControlCheckp
 	}
 }
 
-// reportDiscoveryCheckpoint advances canonical SQL truth only from a complete
+// reportDiscoveryCheckpoint advances source SQL truth only from a complete
 // live discovery pass. Cached, skipped, failed, and timestamp-less passes keep
 // the prior checkpoint unchanged.
 func reportDiscoveryCheckpoint(s observe.Snapshot) v1alpha1.DiscoveryStatus {
@@ -108,9 +108,9 @@ func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict, health HealthVerdi
 		Source:                            bg.Source,
 		CommittedCoordinate:               bg.Committed,
 		ReturnMode:                        bg.ReturnMode,
-		StartSnapshot:                     copyBlueGreenStartSnapshot(bg.StartSnapshot),
+		StartSnapshot:                     copyStartSnapshot(bg.StartSnapshot),
 		SnapshotIncomplete:                bg.SnapshotIncomplete,
-		Coordinates:                       copyBlueGreenCoordinateSet(bg.Coordinates),
+		Coordinates:                       copyCoordinateSet(bg.Coordinates),
 		TargetCoordinates:                 reportTargetCoordinates(s, health),
 		ImmediateAttempt:                  bg.ImmediateAttempt,
 		MetadataFunc:                      reportMetadataFunc(s),
@@ -125,6 +125,17 @@ func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict, health HealthVerdi
 		status.SwitchedAt = &switchedAt
 	}
 	return status
+}
+
+func copyCoordinateSet(input *v1alpha1.BlueGreenCoordinateSetStatus) *v1alpha1.BlueGreenCoordinateSetStatus {
+	if input == nil {
+		return nil
+	}
+	out := &v1alpha1.BlueGreenCoordinateSetStatus{Members: make([]v1alpha1.BlueGreenMemberCoordinateStatus, len(input.Members))}
+	for i := range input.Members {
+		out.Members[i] = copyBlueGreenMemberCoordinate(input.Members[i])
+	}
+	return out
 }
 
 // reportTargetDiscovery advances target SQL truth only from a complete live
@@ -168,7 +179,7 @@ func copyTargetDiscoveryStatus(current *v1alpha1.BlueGreenTargetDiscoveryStatus)
 // reportMetadataFunc advances the durable metadata function state only from a
 // successful live SQL attempt and preserves the prior state on every other pass.
 func reportMetadataFunc(s observe.Snapshot) *v1alpha1.BlueGreenMetadataFuncStatus {
-	deploymentID := effectiveGreenView(s).DeploymentIdentifier
+	deploymentID := greenView(s).DeploymentIdentifier
 	var prior *v1alpha1.BlueGreenMetadataFuncStatus
 	if s.Resource != nil && s.Resource.Status.BlueGreen.MetadataFunc != nil {
 		value := *s.Resource.Status.BlueGreen.MetadataFunc
@@ -211,7 +222,7 @@ func sameMetadataFuncDeployment(s observe.Snapshot) bool {
 	if s.Resource == nil || s.Resource.Status.BlueGreen.DeploymentIdentifier == "" {
 		return false
 	}
-	current := effectiveGreenView(s).DeploymentIdentifier
+	current := greenView(s).DeploymentIdentifier
 	return current == "" || current == s.Resource.Status.BlueGreen.DeploymentIdentifier
 }
 

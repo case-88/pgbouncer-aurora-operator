@@ -67,7 +67,7 @@ func Decide(s observe.Snapshot) Decision {
 	if s.Resource == nil {
 		return d
 	}
-	s = scopeBlueGreenEpoch(s)
+	s = resetBlueGreenForDeployment(s)
 
 	health := DecideHealth(s)
 	d.Contract = DecideAgentContract(s)
