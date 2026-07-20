@@ -1936,9 +1936,10 @@ func TestSaveControlCheckpointPreservesDisplayPhases(t *testing.T) {
 	cr.Status.BlueGreen.Phase = v1alpha1.BlueGreenSettling
 	checkpoint := control.ControlCheckpoint{}
 	checkpoint.Failover = v1alpha1.FailoverStatus{
-		Phase:     v1alpha1.FailoverSwitching,
-		OldWriter: "db-0",
-		NewWriter: "db-1",
+		Phase:             v1alpha1.FailoverSwitching,
+		OldWriter:         "db-0",
+		NewWriter:         "db-1",
+		OldWriterDeleting: true,
 	}
 	checkpoint.BlueGreen = v1alpha1.BlueGreenStatus{
 		Phase:               v1alpha1.BlueGreenCompleted,
@@ -1957,7 +1958,8 @@ func TestSaveControlCheckpointPreservesDisplayPhases(t *testing.T) {
 	if stored.Status.Failover.Phase != v1alpha1.FailoverStable || stored.Status.BlueGreen.Phase != v1alpha1.BlueGreenSettling {
 		t.Fatalf("checkpoint advanced display phases before apply: failover=%s blueGreen=%s", stored.Status.Failover.Phase, stored.Status.BlueGreen.Phase)
 	}
-	if stored.Status.Failover.NewWriter != "db-1" || stored.Status.BlueGreen.CommittedCoordinate != "db-0-green.example" {
+	if stored.Status.Failover.NewWriter != "db-1" || !stored.Status.Failover.OldWriterDeleting ||
+		stored.Status.BlueGreen.CommittedCoordinate != "db-0-green.example" {
 		t.Fatalf("checkpoint dropped durable command facts: failover=%+v blueGreen=%+v", stored.Status.Failover, stored.Status.BlueGreen)
 	}
 }

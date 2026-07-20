@@ -1941,6 +1941,81 @@ func TestOpenFailoverWindowNeverRetargetsFromLiveSQL(t *testing.T) {
 	}
 }
 
+func TestDeletingOldWriterNeverReentersReaderRouting(t *testing.T) {
+	var switchedAt metav1.Time
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Published.Writer.Desired.BackendHosts = []string{"db-2.abc.example"}
+		s.Published.Reader.Desired.BackendHosts = []string{"db-0.abc.example", "db-2.abc.example"}
+		switchedAt = metav1.NewTime(s.Now.Add(-5 * time.Second))
+		s.Resource.Status.Failover = v1alpha1.FailoverStatus{
+			Phase:      v1alpha1.FailoverWaiting,
+			OldWriter:  "db-3",
+			NewWriter:  "db-2",
+			SwitchedAt: &switchedAt,
+		}
+		s.Discovery.Writer = "db-2"
+		s.Discovery.Readers = []string{"db-0"}
+		s.RDS.Writer = "db-3"
+		s.RDS.Instances = map[string]observe.RDSInstance{
+			"db-3": {Status: "deleting", Endpoint: "db-3.abc.example", Port: 5432},
+		}
+		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+		// A deleting Aurora instance can briefly answer read-only while it is
+		// shutting down. That response must not qualify it for reader return.
+		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	})
+
+	waiting := Decide(s)
+	if waiting.Report.Failover.Phase != v1alpha1.FailoverWaiting {
+		t.Fatalf("deleting old writer must keep the window waiting: %+v", waiting.Report.Failover)
+	}
+	if !waiting.Report.Failover.OldWriterDeleting {
+		t.Fatalf("deleting old writer was not latched: %+v", waiting.Report.Failover)
+	}
+	if got, want := waiting.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts; !reflect.DeepEqual(got, want) {
+		t.Fatalf("deleting old writer re-entered reader routing: got=%v want=%v", got, want)
+	}
+
+	// The RDS success pass is gone, but deleting is terminal for this exact
+	// window. Later non-success observations and a healthy/read-only monitor
+	// response must not make the old writer eligible again.
+	continued := waiting
+	for i, outcome := range []string{
+		observe.RDSOutcomeBusy,
+		observe.RDSOutcomeSkipped,
+		observe.RDSOutcomeFailed,
+		observe.RDSOutcomeTimeout,
+	} {
+		s.Resource.Status.Failover = continued.Report.Failover
+		s.RDS.Outcome = outcome
+		s.RDS.Writer = ""
+		s.RDS.Instances = nil
+		s.Now = switchedAt.Time.Add(time.Duration(10+i) * time.Second)
+		continued = Decide(s)
+		if continued.Report.Failover.Phase != v1alpha1.FailoverWaiting || !continued.Report.Failover.OldWriterDeleting {
+			t.Fatalf("deleting latch did not survive RDS %s: %+v", outcome, continued.Report.Failover)
+		}
+		if got, want := continued.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts; !reflect.DeepEqual(got, want) {
+			t.Fatalf("RDS %s pass reintroduced deleting writer: got=%v want=%v", outcome, got, want)
+		}
+	}
+
+	// At the fixed window expiry, ordinary reader control removes the promoted
+	// writer in one final publish; the deleting old writer never appears.
+	s.Resource.Status.Failover = continued.Report.Failover
+	s.Now = switchedAt.Time.Add(failoverWindow)
+	expired := Decide(s)
+	if got, want := expired.Reader.Desired.BackendHosts, []string{"db-0.abc.example"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("expired deletion failover routing: got=%v want=%v", got, want)
+	}
+	if expired.Report.Failover.Phase != v1alpha1.FailoverStable {
+		t.Fatalf("expired deletion failover phase = %s, want Stable", expired.Report.Failover.Phase)
+	}
+	if expired.Report.Failover.OldWriterDeleting {
+		t.Fatalf("expired window retained deleting latch: %+v", expired.Report.Failover)
+	}
+}
+
 func TestOpenFailoverWindowRequiresRepeatedThirdWriterBeforeSuperseding(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.Published.Writer.Desired.BackendHosts = []string{"db-2.abc.example"}
@@ -1948,10 +2023,11 @@ func TestOpenFailoverWindowRequiresRepeatedThirdWriterBeforeSuperseding(t *testi
 		switchedAt := metav1.NewTime(s.Now.Add(-time.Second))
 		previousDiscoveryAt := metav1.NewTime(s.Now.Add(-500 * time.Millisecond))
 		s.Resource.Status.Failover = v1alpha1.FailoverStatus{
-			Phase:      v1alpha1.FailoverWaiting,
-			OldWriter:  "db-1",
-			NewWriter:  "db-2",
-			SwitchedAt: &switchedAt,
+			Phase:             v1alpha1.FailoverWaiting,
+			OldWriter:         "db-1",
+			NewWriter:         "db-2",
+			SwitchedAt:        &switchedAt,
+			OldWriterDeleting: true,
 		}
 		s.Resource.Status.Topology.Writer = "db-2"
 		s.Resource.Status.Topology.Confidence = ConfidenceConfirmed
@@ -1977,6 +2053,9 @@ func TestOpenFailoverWindowRequiresRepeatedThirdWriterBeforeSuperseding(t *testi
 	}
 	if first.OldWriter != "db-1" || first.NewWriter != "db-2" || !first.WindowOpen {
 		t.Fatalf("the first third-writer observation rewrote the committed window: %+v", first)
+	}
+	if !first.OldWriterDeleting {
+		t.Fatalf("the candidate pass dropped the committed window deleting latch: %+v", first)
 	}
 	firstDecision := Decide(s)
 	if got, want := firstDecision.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts; !reflect.DeepEqual(got, want) {
@@ -2006,6 +2085,9 @@ func TestOpenFailoverWindowRequiresRepeatedThirdWriterBeforeSuperseding(t *testi
 	}
 	if second.OldWriter != "db-2" || second.NewWriter != "db-3" || !second.WindowOpen {
 		t.Fatalf("the superseding window coordinates are wrong: %+v", second)
+	}
+	if second.OldWriterDeleting {
+		t.Fatalf("the superseding window inherited the previous old-writer latch: %+v", second)
 	}
 }
 

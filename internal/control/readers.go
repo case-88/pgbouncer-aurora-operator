@@ -377,7 +377,7 @@ func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	for name, host := range current {
 		protectedByFailover := failover.WindowOpen && name == failover.NewWriter
 		waitingForOldWriter := failover.WindowOpen && name == failover.OldWriter &&
-			!readerConfirmed(s, failover.OldWriter, health)
+			(failover.OldWriterDeleting || !readerConfirmed(s, failover.OldWriter, health))
 		if waitingForOldWriter {
 			// The old writer is not a reader fallback until its direct
 			// monitor evidence is Healthy. The failover window owns this
@@ -402,7 +402,7 @@ func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 		// transient endpoint-map hiccup and republish for nothing.
 		next[name] = host
 	}
-	if failover.WindowOpen && !readerConfirmed(s, failover.OldWriter, health) {
+	if failover.WindowOpen && (failover.OldWriterDeleting || !readerConfirmed(s, failover.OldWriter, health)) {
 		// Keep the promoted writer available for reads while the former
 		// writer is recovering. This is a routing-only exception owned by
 		// the failover window, not a topology reader admission.
@@ -527,7 +527,7 @@ func decideReaderMembers(s observe.Snapshot, current map[string]string, failover
 		}
 		// A fresh RDS deleting fact outranks every ordinary retention rule,
 		// including an unpublished candidate and a failover window.
-		if rdsInstanceDeleting(s, name) {
+		if rdsInstanceDeleting(s, name) || failoverDeletingOldWriter(failover, name) {
 			delete(members, name)
 			removed[name] = true
 			continue
@@ -666,6 +666,10 @@ func rdsInstanceDeleting(s observe.Snapshot, name string) bool {
 	}
 	instance, ok := s.RDS.Instances[name]
 	return ok && rdsInstanceLeaving(instance.Status)
+}
+
+func failoverDeletingOldWriter(failover WriterVerdict, name string) bool {
+	return failover.WindowOpen && failover.OldWriterDeleting && name == failover.OldWriter
 }
 
 // readerAdmissionAllowed is the reader machine's one pure admission

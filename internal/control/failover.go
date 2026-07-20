@@ -54,6 +54,10 @@ type WriterVerdict struct {
 	OldWriter  string
 	NewWriter  string
 	SwitchedAt time.Time
+	// OldWriterDeleting is a terminal fact scoped to this exact committed
+	// window. Once observed it survives RDS cache expiry and failed/skipped
+	// passes, preventing a shutting-down old writer from re-entering reads.
+	OldWriterDeleting bool
 	// WindowOpen tells the reader machine to leave the two window members
 	// to this scenario's judgment for the window's lifetime.
 	WindowOpen bool
@@ -104,6 +108,7 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 		verdict.OldWriter = record.OldWriter
 		verdict.NewWriter = record.NewWriter
 		verdict.SwitchedAt = record.SwitchedAt.Time
+		verdict.OldWriterDeleting = record.OldWriterDeleting || rdsInstanceDeleting(s, record.OldWriter)
 		verdict.WindowOpen = true
 		verdict.Tick = tickWindow
 	}
@@ -217,6 +222,7 @@ func advanceFailoverCandidate(s observe.Snapshot, verdict WriterVerdict, evidenc
 	verdict.CandidateWriter = ""
 	verdict.OldWriter = currentName
 	verdict.NewWriter = observed
+	verdict.OldWriterDeleting = rdsInstanceDeleting(s, currentName)
 	verdict.Target = switchWriterTarget(s, newHost)
 	verdict.ReaderAction = FailoverReaderKeepPromoted
 	verdict.Phase = v1alpha1.FailoverSwitching
@@ -307,6 +313,7 @@ func advanceChainedFailover(s observe.Snapshot, verdict WriterVerdict, evidence 
 	verdict.CandidateWriter = ""
 	verdict.OldWriter = currentName
 	verdict.NewWriter = observed
+	verdict.OldWriterDeleting = rdsInstanceDeleting(s, currentName)
 	verdict.SwitchedAt = s.Now
 	verdict.WindowOpen = true
 	verdict.Tick = tickWindow
@@ -315,6 +322,7 @@ func advanceChainedFailover(s observe.Snapshot, verdict WriterVerdict, evidence 
 		// The switch payload landed but its final status write did not. Record the
 		// superseding window without replaying a destructive command.
 		verdict.OldWriter = previousNewWriter
+		verdict.OldWriterDeleting = rdsInstanceDeleting(s, previousNewWriter)
 		verdict.Target = reloadWriterTarget(s, currentHost)
 		return verdict, true
 	}
@@ -351,7 +359,7 @@ func confirmedOpenWindowCandidate(s observe.Snapshot, verdict WriterVerdict) str
 //	           acked it: the window record clears and the pass after
 //	           re-derives plain Stable.
 func settleWindow(s observe.Snapshot, verdict WriterVerdict, health HealthVerdict) WriterVerdict {
-	if !readerConfirmed(s, verdict.OldWriter, health) {
+	if !failoverReaderRecovered(s, verdict, health) {
 		// Keep the promoted writer available for reads while the old writer
 		// recovers. This is failover-owned fallback; ordinary reader admission
 		// must not replace it during the window.
@@ -366,12 +374,23 @@ func settleWindow(s observe.Snapshot, verdict WriterVerdict, health HealthVerdic
 		verdict.OldWriter = ""
 		verdict.NewWriter = ""
 		verdict.SwitchedAt = time.Time{}
+		verdict.OldWriterDeleting = false
 		verdict.WindowOpen = false
 		verdict.Tick = 0
 		return verdict
 	}
 	verdict.Phase = v1alpha1.FailoverSettling
 	return verdict
+}
+
+// failoverReaderRecovered is stricter than ordinary reader admission: an RDS
+// deleting fact means this exact old writer is not returning, even if it still
+// answers read-only briefly while Aurora shuts it down. The open window keeps
+// the promoted writer until expiry, then ordinary reader control publishes the
+// final list without ever routing reads back to the deleting instance.
+func failoverReaderRecovered(s observe.Snapshot, verdict WriterVerdict, health HealthVerdict) bool {
+	return !verdict.OldWriterDeleting && !rdsInstanceDeleting(s, verdict.OldWriter) &&
+		readerConfirmed(s, verdict.OldWriter, health)
 }
 
 func overlayFailoverReaders(s observe.Snapshot, ordinary RoleTarget, writer RoleTarget, verdict WriterVerdict) RoleTarget {
@@ -535,9 +554,10 @@ func keepPublished(published observe.RolePublished) RoleTarget {
 // double as the durable window record.
 func failoverStatus(writer WriterVerdict) v1alpha1.FailoverStatus {
 	status := v1alpha1.FailoverStatus{
-		Phase:     writer.Phase,
-		OldWriter: writer.OldWriter,
-		NewWriter: writer.NewWriter,
+		Phase:             writer.Phase,
+		OldWriter:         writer.OldWriter,
+		NewWriter:         writer.NewWriter,
+		OldWriterDeleting: writer.OldWriterDeleting,
 	}
 	if writer.CandidateWriter != "" && writer.SwitchedAt.IsZero() {
 		status.NewWriter = writer.CandidateWriter

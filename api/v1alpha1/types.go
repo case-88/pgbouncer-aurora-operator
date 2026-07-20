@@ -720,6 +720,8 @@ type FailoverStatus struct {
 	OldWriter  string        `json:"oldWriter,omitempty"`
 	NewWriter  string        `json:"newWriter,omitempty"`
 	SwitchedAt *metav1.Time  `json:"switchedAt,omitempty"`
+	// OldWriterDeleting is a terminal fact scoped to this committed window.
+	OldWriterDeleting bool `json:"oldWriterDeleting,omitempty"`
 }
 
 // BlueGreenStatus projects the blue/green scenario. Source, ConfirmedAt,
