@@ -5199,9 +5199,14 @@ spec:
                 properties:
                   committedCoordinate:
                     type: string
+                  completionSource:
+                    type: string
                   confirmedAt:
                     format: date-time
                     type: string
+                  coordinates:
+                    type: object
+                    x-kubernetes-preserve-unknown-fields: true
                   deploymentIdentifier:
                     type: string
                   immediateAttempt:
@@ -5233,13 +5238,9 @@ spec:
                     type: object
                   lastCompletedDeploymentIdentifier:
                     type: string
-                  completionSource:
-                    description: CompletionSource records which deployment-scoped evidence closed the epoch. It is audit-only and never drives a later decision.
-                    type: string
                   metadataFunc:
                     properties:
                       deploymentIdentifier:
-                        description: DeploymentIdentifier binds this identity-less SQL result to the RDS deployment epoch in which it was observed.
                         type: string
                       error:
                         type: string
@@ -5280,8 +5281,79 @@ spec:
                     - Reload
                     - Switch
                     type: string
+                  snapshotIncomplete:
+                    type: boolean
                   source:
                     type: string
+                  startSnapshot:
+                    properties:
+                      deploymentIdentifier:
+                        type: string
+                      frozenAt:
+                        format: date-time
+                        type: string
+                      lanes:
+                        items:
+                          properties:
+                            complete:
+                              type: boolean
+                            lane:
+                              enum:
+                              - Source
+                              - Target
+                              type: string
+                            members:
+                              items:
+                                properties:
+                                  address:
+                                    type: string
+                                  addressVerified:
+                                    type: boolean
+                                  endpoint:
+                                    type: string
+                                  identityVerified:
+                                    type: boolean
+                                  inRecovery:
+                                    type: boolean
+                                  observedLabel:
+                                    type: string
+                                  port:
+                                    format: int32
+                                    type: integer
+                                  reachable:
+                                    type: boolean
+                                  readOnly:
+                                    type: boolean
+                                  role:
+                                    enum:
+                                    - Writer
+                                    - Reader
+                                    type: string
+                                required:
+                                - observedLabel
+                                - role
+                                type: object
+                              type: array
+                            observedAt:
+                              format: date-time
+                              type: string
+                          required:
+                          - lane
+                          type: object
+                        type: array
+                      observedAt:
+                        format: date-time
+                        type: string
+                      state:
+                        enum:
+                        - Mutable
+                        - Tentative
+                        - Frozen
+                        type: string
+                    required:
+                    - deploymentIdentifier
+                    - state
+                    type: object
                   switchedAt:
                     format: date-time
                     type: string
@@ -5491,9 +5563,13 @@ spec:
                           properties:
                             sourceMember:
                               type: string
+                            sourceName:
+                              type: string
                             status:
                               type: string
                             targetMember:
+                              type: string
+                            targetName:
                               type: string
                           type: object
                         type: array
@@ -5501,6 +5577,17 @@ spec:
                         type: string
                       targetClusterIdentifier:
                         type: string
+                      targetInventory:
+                        additionalProperties:
+                          properties:
+                            az:
+                              type: string
+                            dbi:
+                              type: string
+                            status:
+                              type: string
+                          type: object
+                        type: object
                       targetMembers:
                         items:
                           properties:

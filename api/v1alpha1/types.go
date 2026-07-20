@@ -626,6 +626,39 @@ const (
 	BlueGreenCoordinateDNSFallback   BlueGreenCoordinatePhase = "DNSFallback"
 )
 
+// BlueGreenLane scopes SQL and monitor facts that may use the same observed
+// member label on the source and target clusters.
+// +kubebuilder:validation:Enum=Source;Target
+type BlueGreenLane string
+
+const (
+	BlueGreenLaneSource BlueGreenLane = "Source"
+	BlueGreenLaneTarget BlueGreenLane = "Target"
+)
+
+// BlueGreenSnapshotState describes the lifecycle of the deployment's single
+// start snapshot. Mutable is the latest complete Prepared observation,
+// Tentative is held from the first Suspected evidence, and Frozen is immutable
+// after a decisive switchover observation.
+// +kubebuilder:validation:Enum=Mutable;Tentative;Frozen
+type BlueGreenSnapshotState string
+
+const (
+	BlueGreenSnapshotMutable   BlueGreenSnapshotState = "Mutable"
+	BlueGreenSnapshotTentative BlueGreenSnapshotState = "Tentative"
+	BlueGreenSnapshotFrozen    BlueGreenSnapshotState = "Frozen"
+)
+
+// BlueGreenSQLRole is the role observed by SQL discovery in a start snapshot.
+// Current target roles remain owned by TargetDiscovery rather than coordinates.
+// +kubebuilder:validation:Enum=Writer;Reader
+type BlueGreenSQLRole string
+
+const (
+	BlueGreenSQLRoleWriter BlueGreenSQLRole = "Writer"
+	BlueGreenSQLRoleReader BlueGreenSQLRole = "Reader"
+)
+
 // BlueGreenMetadataFuncState is the typed result of
 // get_blue_green_fast_switchover_metadata on a live SQL discovery pass.
 // Absence of MetadataFunc means no live check has been recorded yet.
@@ -740,8 +773,25 @@ type BlueGreenStatus struct {
 	CommittedCoordinate string              `json:"committedCoordinate,omitempty"`
 	ReturnMode          BlueGreenReturnMode `json:"returnMode,omitempty"`
 	SwitchedAt          *metav1.Time        `json:"switchedAt,omitempty"`
-	// TargetCoordinates is the target-member keyed active-coordinate state.
-	// Its identity is DBI+endpoint+port and never includes an AWS source pair.
+	// StartSnapshot is the one deployment-scoped baseline. State changes its
+	// mutability; the snapshot is not copied into three parallel projections.
+	StartSnapshot *BlueGreenStartSnapshotStatus `json:"startSnapshot,omitempty"`
+	// SnapshotIncomplete is set when a switchover is already decisive but no
+	// complete pre-switch snapshot can be recovered. Current facts must not be
+	// copied backward to fabricate that baseline.
+	SnapshotIncomplete bool `json:"snapshotIncomplete,omitempty"`
+	// Coordinates holds source/target member routing state keyed logically by
+	// deployment, lane, verified IP, and port. Observed labels are aliases and
+	// SQL roles are joined from discovery rather than copied into this state.
+	// The status payload is controller-owned and strongly typed in Go; keeping
+	// this nested reducer state schemaless avoids duplicating its entire schema
+	// into an already size-constrained CRD while preserving unknown fields.
+	// +kubebuilder:validation:Schemaless
+	// +kubebuilder:validation:Type=object
+	// +kubebuilder:pruning:PreserveUnknownFields
+	Coordinates *BlueGreenCoordinateSetStatus `json:"coordinates,omitempty"`
+	// TargetCoordinates is the pre-lifecycle compatibility projection. Its
+	// legacy identity is name+endpoint+port; new control must use Coordinates.
 	TargetCoordinates []BlueGreenTargetCoordinateStatus `json:"targetCoordinates,omitempty"`
 	ImmediateAttempt  *BlueGreenImmediateAttemptStatus  `json:"immediateAttempt,omitempty"`
 	MetadataFunc      *BlueGreenMetadataFuncStatus      `json:"metadataFunc,omitempty"`
@@ -749,6 +799,43 @@ type BlueGreenStatus struct {
 	// the target cluster. Unlike status.rds, its writer and readers come only
 	// from aurora_replica_status().
 	TargetDiscovery *BlueGreenTargetDiscoveryStatus `json:"targetDiscovery,omitempty"`
+}
+
+// BlueGreenStartSnapshotStatus is the prepared topology/IP baseline for one
+// deployment epoch. FrozenAt records when mutable collection stopped; a
+// Tentative snapshot keeps that same instant when later promoted to Frozen.
+type BlueGreenStartSnapshotStatus struct {
+	DeploymentIdentifier string                        `json:"deploymentIdentifier"`
+	State                BlueGreenSnapshotState        `json:"state"`
+	ObservedAt           *metav1.Time                  `json:"observedAt,omitempty"`
+	FrozenAt             *metav1.Time                  `json:"frozenAt,omitempty"`
+	Lanes                []BlueGreenLaneSnapshotStatus `json:"lanes,omitempty"`
+}
+
+// BlueGreenLaneSnapshotStatus is one complete or partial SQL/monitor lane in
+// the start snapshot. A snapshot may be frozen only from the latest complete
+// source and target observations; partial lanes remain diagnostic only.
+type BlueGreenLaneSnapshotStatus struct {
+	Lane       BlueGreenLane                   `json:"lane"`
+	Complete   bool                            `json:"complete,omitempty"`
+	ObservedAt *metav1.Time                    `json:"observedAt,omitempty"`
+	Members    []BlueGreenSnapshotMemberStatus `json:"members,omitempty"`
+}
+
+// BlueGreenSnapshotMemberStatus records the role and verified connection fact
+// seen before the switch. DBI and AWS source/target relations are deliberately
+// absent because they are metadata, not control identity.
+type BlueGreenSnapshotMemberStatus struct {
+	ObservedLabel    string           `json:"observedLabel"`
+	Endpoint         string           `json:"endpoint,omitempty"`
+	Address          string           `json:"address,omitempty"`
+	Port             int32            `json:"port,omitempty"`
+	Role             BlueGreenSQLRole `json:"role"`
+	Reachable        bool             `json:"reachable,omitempty"`
+	IdentityVerified bool             `json:"identityVerified,omitempty"`
+	AddressVerified  bool             `json:"addressVerified,omitempty"`
+	ReadOnly         bool             `json:"readOnly,omitempty"`
+	InRecovery       bool             `json:"inRecovery,omitempty"`
 }
 
 // BlueGreenTargetDiscoveryStatus is the last successful target-cluster SQL
@@ -811,6 +898,86 @@ type BlueGreenTargetCoordinateStatus struct {
 	AddressHealth InstanceHealthStatus `json:"addressHealth,omitempty"`
 }
 
+// BlueGreenCoordinateSetStatus groups the controller-owned coordinate reducer
+// state behind one CRD pruning boundary. Members remain strongly typed in Go
+// and are covered by DeepCopy, JSON round-trip, and reducer contract tests.
+type BlueGreenCoordinateSetStatus struct {
+	Members []BlueGreenMemberCoordinateStatus `json:"members,omitempty"`
+}
+
+// BlueGreenMemberCoordinateStatus is one deployment/lane-scoped member's
+// durable active routing state. Address is the verified IP identity within the
+// epoch; ObservedLabel and Endpoint are mutable aliases and DNS fallback facts.
+type BlueGreenMemberCoordinateStatus struct {
+	DeploymentIdentifier string                   `json:"deploymentIdentifier"`
+	Lane                 BlueGreenLane            `json:"lane"`
+	ObservedLabel        string                   `json:"observedLabel"`
+	Endpoint             string                   `json:"endpoint,omitempty"`
+	Address              string                   `json:"address,omitempty"`
+	Port                 int32                    `json:"port,omitempty"`
+	ActiveCoordinate     string                   `json:"activeCoordinate,omitempty"`
+	CoordinatePhase      BlueGreenCoordinatePhase `json:"coordinatePhase,omitempty"`
+	Reachable            bool                     `json:"reachable,omitempty"`
+	IdentityVerified     bool                     `json:"identityVerified,omitempty"`
+	AddressVerified      bool                     `json:"addressVerified,omitempty"`
+	ReadOnly             bool                     `json:"readOnly,omitempty"`
+	InRecovery           bool                     `json:"inRecovery,omitempty"`
+	ObservedAt           *metav1.Time             `json:"observedAt,omitempty"`
+	// MemberHealth gates member admission/removal; AddressHealth gates only
+	// IP-to-DNS coordinate demotion and recovery.
+	MemberHealth   InstanceHealthStatus                `json:"memberHealth,omitempty"`
+	AddressHealth  InstanceHealthStatus                `json:"addressHealth,omitempty"`
+	Candidate      *BlueGreenCoordinateCandidateStatus `json:"candidate,omitempty"`
+	Missing        *BlueGreenMissingStatus             `json:"missing,omitempty"`
+	WriterRoleGate BlueGreenWriterRoleGateStatus       `json:"writerRoleGate,omitempty"`
+}
+
+// BlueGreenCoordinateCandidateStatus is a newly verified IP proposal while an
+// existing active coordinate remains authoritative. The gate survives process
+// restart so a replacement can never be mistaken for a cold start.
+type BlueGreenCoordinateCandidateStatus struct {
+	ObservedLabel    string                       `json:"observedLabel"`
+	Endpoint         string                       `json:"endpoint,omitempty"`
+	Address          string                       `json:"address"`
+	Port             int32                        `json:"port"`
+	FirstObservedAt  metav1.Time                  `json:"firstObservedAt"`
+	ObservedAt       *metav1.Time                 `json:"observedAt,omitempty"`
+	Reachable        bool                         `json:"reachable,omitempty"`
+	IdentityVerified bool                         `json:"identityVerified,omitempty"`
+	RoleVerified     bool                         `json:"roleVerified,omitempty"`
+	ReadOnly         bool                         `json:"readOnly,omitempty"`
+	InRecovery       bool                         `json:"inRecovery,omitempty"`
+	Gate             BlueGreenCandidateGateStatus `json:"gate,omitempty"`
+}
+
+// BlueGreenCandidateGateStatus is the count-and-duration admission state for
+// one candidate coordinate.
+type BlueGreenCandidateGateStatus struct {
+	SuccessStreak   int32        `json:"successStreak,omitempty"`
+	FailureStreak   int32        `json:"failureStreak,omitempty"`
+	SucceedingSince *metav1.Time `json:"succeedingSince,omitempty"`
+	FailingSince    *metav1.Time `json:"failingSince,omitempty"`
+	LastObservedAt  *metav1.Time `json:"lastObservedAt,omitempty"`
+}
+
+// BlueGreenMissingStatus is the durable successful-discovery omission gate.
+// Its presence never removes ActiveCoordinate by itself.
+type BlueGreenMissingStatus struct {
+	Count int32       `json:"count,omitempty"`
+	Since metav1.Time `json:"since"`
+}
+
+// BlueGreenWriterRoleGateStatus separates physical health from writer role.
+// A reachable read-only former writer can be healthy while NonWritableStreak
+// advances, allowing a target-side writer handoff without waiting for failure.
+type BlueGreenWriterRoleGateStatus struct {
+	WritableStreak    int32        `json:"writableStreak,omitempty"`
+	NonWritableStreak int32        `json:"nonWritableStreak,omitempty"`
+	WritableSince     *metav1.Time `json:"writableSince,omitempty"`
+	NonWritableSince  *metav1.Time `json:"nonWritableSince,omitempty"`
+	LastObservedAt    *metav1.Time `json:"lastObservedAt,omitempty"`
+}
+
 // ReaderSetStatus projects reader add/delete progress.
 type ReaderSetStatus struct {
 	Phase   ReaderSetPhase `json:"phase,omitempty"`
@@ -866,18 +1033,21 @@ type RDSInstanceStatus struct {
 // complete target membership and current target writer instead of instance
 // pairs.
 type RDSCacheBlueGreenStatus struct {
-	DeploymentIdentifier    string                     `json:"deploymentIdentifier,omitempty"`
-	TargetClusterIdentifier string                     `json:"targetClusterIdentifier,omitempty"`
-	TargetWriterEndpoint    string                     `json:"targetWriterEndpoint,omitempty"`
-	TargetReaderEndpoint    string                     `json:"targetReaderEndpoint,omitempty"`
-	TargetPort              int32                      `json:"targetPort,omitempty"`
-	Immediate               bool                       `json:"immediate,omitempty"`
-	Exists                  bool                       `json:"exists,omitempty"`
-	Status                  string                     `json:"status,omitempty"`
-	Partial                 bool                       `json:"partial,omitempty"`
-	Relations               []BlueGreenRelationStatus  `json:"relations,omitempty"`
-	TargetMembers           []RDSBlueGreenTargetMember `json:"targetMembers,omitempty"`
-	TargetWriter            string                     `json:"targetWriter,omitempty"`
+	DeploymentIdentifier    string                    `json:"deploymentIdentifier,omitempty"`
+	TargetClusterIdentifier string                    `json:"targetClusterIdentifier,omitempty"`
+	TargetWriterEndpoint    string                    `json:"targetWriterEndpoint,omitempty"`
+	TargetReaderEndpoint    string                    `json:"targetReaderEndpoint,omitempty"`
+	TargetPort              int32                     `json:"targetPort,omitempty"`
+	Immediate               bool                      `json:"immediate,omitempty"`
+	Exists                  bool                      `json:"exists,omitempty"`
+	Status                  string                    `json:"status,omitempty"`
+	Partial                 bool                      `json:"partial,omitempty"`
+	Relations               []BlueGreenRelationStatus `json:"relations,omitempty"`
+	// TargetInventory is the compact metadata-only target map. SQL discovery
+	// owns membership, roles, member endpoints, and routing coordinates.
+	TargetInventory map[string]RDSBlueGreenTargetMetadataStatus `json:"targetInventory,omitempty"`
+	TargetMembers   []RDSBlueGreenTargetMember                  `json:"targetMembers,omitempty"`
+	TargetWriter    string                                      `json:"targetWriter,omitempty"`
 }
 
 // BlueGreenRelationStatus is one unmodified AWS SwitchoverDetails row. Empty
@@ -885,7 +1055,17 @@ type RDSCacheBlueGreenStatus struct {
 type BlueGreenRelationStatus struct {
 	SourceMember string `json:"sourceMember,omitempty"`
 	TargetMember string `json:"targetMember,omitempty"`
+	SourceName   string `json:"sourceName,omitempty"`
+	TargetName   string `json:"targetName,omitempty"`
 	Status       string `json:"status,omitempty"`
+}
+
+// RDSBlueGreenTargetMetadataStatus is target instance metadata for audit and
+// display. It deliberately has no SQL role, endpoint, or routing coordinate.
+type RDSBlueGreenTargetMetadataStatus struct {
+	Status string `json:"status,omitempty"`
+	AZ     string `json:"az,omitempty"`
+	DBI    string `json:"dbi,omitempty"`
 }
 
 // RDSBlueGreenTargetMember is one member of the target cluster. Writer is the

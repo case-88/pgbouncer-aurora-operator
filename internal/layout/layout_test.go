@@ -123,3 +123,25 @@ func TestCRDSizeBudget(t *testing.T) {
 		t.Fatalf("generated CRD is %d lines; budget is %d lines", lines, crdLineBudget)
 	}
 }
+
+func TestCRDContainsBlueGreenLifecycleSchema(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("../..", "deploy", "crd.yaml"))
+	if err != nil {
+		t.Fatalf("read generated CRD: %v", err)
+	}
+	for _, field := range [][]byte{
+		[]byte("startSnapshot:"),
+		[]byte("coordinates:"),
+		[]byte("targetInventory:"),
+		[]byte("sourceName:"),
+		[]byte("targetName:"),
+	} {
+		if !bytes.Contains(data, field) {
+			t.Errorf("generated CRD is missing %s", field)
+		}
+	}
+	coordinateSchema := []byte("coordinates:\n                    type: object\n                    x-kubernetes-preserve-unknown-fields: true")
+	if !bytes.Contains(data, coordinateSchema) {
+		t.Errorf("generated CRD must keep controller-owned coordinates as a preserved object")
+	}
+}

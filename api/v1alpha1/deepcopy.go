@@ -370,6 +370,55 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 	if in.BlueGreen.ConfirmedAt != nil {
 		out.BlueGreen.ConfirmedAt = in.BlueGreen.ConfirmedAt.DeepCopy()
 	}
+	if in.BlueGreen.StartSnapshot != nil {
+		value := *in.BlueGreen.StartSnapshot
+		out.BlueGreen.StartSnapshot = &value
+		if in.BlueGreen.StartSnapshot.ObservedAt != nil {
+			out.BlueGreen.StartSnapshot.ObservedAt = in.BlueGreen.StartSnapshot.ObservedAt.DeepCopy()
+		}
+		if in.BlueGreen.StartSnapshot.FrozenAt != nil {
+			out.BlueGreen.StartSnapshot.FrozenAt = in.BlueGreen.StartSnapshot.FrozenAt.DeepCopy()
+		}
+		if in.BlueGreen.StartSnapshot.Lanes != nil {
+			out.BlueGreen.StartSnapshot.Lanes = make([]BlueGreenLaneSnapshotStatus, len(in.BlueGreen.StartSnapshot.Lanes))
+			copy(out.BlueGreen.StartSnapshot.Lanes, in.BlueGreen.StartSnapshot.Lanes)
+			for i := range out.BlueGreen.StartSnapshot.Lanes {
+				if in.BlueGreen.StartSnapshot.Lanes[i].ObservedAt != nil {
+					out.BlueGreen.StartSnapshot.Lanes[i].ObservedAt = in.BlueGreen.StartSnapshot.Lanes[i].ObservedAt.DeepCopy()
+				}
+				if in.BlueGreen.StartSnapshot.Lanes[i].Members != nil {
+					out.BlueGreen.StartSnapshot.Lanes[i].Members = append([]BlueGreenSnapshotMemberStatus(nil), in.BlueGreen.StartSnapshot.Lanes[i].Members...)
+				}
+			}
+		}
+	}
+	if in.BlueGreen.Coordinates != nil {
+		out.BlueGreen.Coordinates = &BlueGreenCoordinateSetStatus{}
+		out.BlueGreen.Coordinates.Members = make([]BlueGreenMemberCoordinateStatus, len(in.BlueGreen.Coordinates.Members))
+		copy(out.BlueGreen.Coordinates.Members, in.BlueGreen.Coordinates.Members)
+		for i := range out.BlueGreen.Coordinates.Members {
+			input := &in.BlueGreen.Coordinates.Members[i]
+			output := &out.BlueGreen.Coordinates.Members[i]
+			if input.ObservedAt != nil {
+				output.ObservedAt = input.ObservedAt.DeepCopy()
+			}
+			output.MemberHealth = copyHealthStatus(input.MemberHealth)
+			output.AddressHealth = copyHealthStatus(input.AddressHealth)
+			if input.Candidate != nil {
+				candidate := *input.Candidate
+				output.Candidate = &candidate
+				if input.Candidate.ObservedAt != nil {
+					output.Candidate.ObservedAt = input.Candidate.ObservedAt.DeepCopy()
+				}
+				output.Candidate.Gate = copyCandidateGate(input.Candidate.Gate)
+			}
+			if input.Missing != nil {
+				missing := *input.Missing
+				output.Missing = &missing
+			}
+			output.WriterRoleGate = copyWriterRoleGate(input.WriterRoleGate)
+		}
+	}
 	if in.BlueGreen.TargetCoordinates != nil {
 		out.BlueGreen.TargetCoordinates = make([]BlueGreenTargetCoordinateStatus, len(in.BlueGreen.TargetCoordinates))
 		copy(out.BlueGreen.TargetCoordinates, in.BlueGreen.TargetCoordinates)
@@ -434,6 +483,12 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 		out.RDS.BlueGreen.TargetMembers = make([]RDSBlueGreenTargetMember, len(in.RDS.BlueGreen.TargetMembers))
 		copy(out.RDS.BlueGreen.TargetMembers, in.RDS.BlueGreen.TargetMembers)
 	}
+	if in.RDS.BlueGreen.TargetInventory != nil {
+		out.RDS.BlueGreen.TargetInventory = make(map[string]RDSBlueGreenTargetMetadataStatus, len(in.RDS.BlueGreen.TargetInventory))
+		for key, value := range in.RDS.BlueGreen.TargetInventory {
+			out.RDS.BlueGreen.TargetInventory[key] = value
+		}
+	}
 	if in.OperatorClaim.ClaimedAt != nil {
 		out.OperatorClaim.ClaimedAt = in.OperatorClaim.ClaimedAt.DeepCopy()
 	}
@@ -495,16 +550,49 @@ func copyHealthMap(in map[string]InstanceHealthStatus) map[string]InstanceHealth
 	}
 	out := make(map[string]InstanceHealthStatus, len(in))
 	for key, value := range in {
-		if value.FailingSince != nil {
-			value.FailingSince = value.FailingSince.DeepCopy()
-		}
-		if value.RecoveringSince != nil {
-			value.RecoveringSince = value.RecoveringSince.DeepCopy()
-		}
-		if value.LastObservedAt != nil {
-			value.LastObservedAt = value.LastObservedAt.DeepCopy()
-		}
-		out[key] = value
+		out[key] = copyHealthStatus(value)
+	}
+	return out
+}
+
+func copyHealthStatus(in InstanceHealthStatus) InstanceHealthStatus {
+	out := in
+	if in.FailingSince != nil {
+		out.FailingSince = in.FailingSince.DeepCopy()
+	}
+	if in.RecoveringSince != nil {
+		out.RecoveringSince = in.RecoveringSince.DeepCopy()
+	}
+	if in.LastObservedAt != nil {
+		out.LastObservedAt = in.LastObservedAt.DeepCopy()
+	}
+	return out
+}
+
+func copyCandidateGate(in BlueGreenCandidateGateStatus) BlueGreenCandidateGateStatus {
+	out := in
+	if in.SucceedingSince != nil {
+		out.SucceedingSince = in.SucceedingSince.DeepCopy()
+	}
+	if in.FailingSince != nil {
+		out.FailingSince = in.FailingSince.DeepCopy()
+	}
+	if in.LastObservedAt != nil {
+		out.LastObservedAt = in.LastObservedAt.DeepCopy()
+	}
+	return out
+}
+
+func copyWriterRoleGate(in BlueGreenWriterRoleGateStatus) BlueGreenWriterRoleGateStatus {
+	out := in
+	if in.WritableSince != nil {
+		out.WritableSince = in.WritableSince.DeepCopy()
+	}
+	if in.NonWritableSince != nil {
+		out.NonWritableSince = in.NonWritableSince.DeepCopy()
+	}
+	if in.LastObservedAt != nil {
+		out.LastObservedAt = in.LastObservedAt.DeepCopy()
 	}
 	return out
 }

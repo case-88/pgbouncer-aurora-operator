@@ -4,11 +4,16 @@ package v1alpha1
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+func testMetaTime(offset time.Duration) metav1.Time {
+	return metav1.NewTime(time.Date(2026, 7, 20, 1, 0, 0, 0, time.UTC).Add(offset))
+}
 
 func TestPgBouncerSpecInlinesWorkloadFields(t *testing.T) {
 	commonReplicas := int32(2)
@@ -259,4 +264,266 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 	if copied.Status.Conditions[0].Status != metav1.ConditionTrue {
 		t.Fatalf("conditions leaked")
 	}
+}
+
+func TestBlueGreenLifecycleStateSurvivesDeepCopyAndJSONRoundTrip(t *testing.T) {
+	observedAt := testMetaTime(0)
+	frozenAt := testMetaTime(time.Second)
+	firstObservedAt := testMetaTime(2 * time.Second)
+	gateSince := testMetaTime(3 * time.Second)
+	missingSince := testMetaTime(4 * time.Second)
+
+	original := &PgBouncerAurora{Status: PgBouncerAuroraStatus{BlueGreen: BlueGreenStatus{
+		DeploymentIdentifier: "bgd-1",
+		StartSnapshot: &BlueGreenStartSnapshotStatus{
+			DeploymentIdentifier: "bgd-1",
+			State:                BlueGreenSnapshotFrozen,
+			ObservedAt:           &observedAt,
+			FrozenAt:             &frozenAt,
+			Lanes: []BlueGreenLaneSnapshotStatus{{
+				Lane:       BlueGreenLaneTarget,
+				Complete:   true,
+				ObservedAt: &observedAt,
+				Members: []BlueGreenSnapshotMemberStatus{{
+					ObservedLabel:    "db-1-green",
+					Endpoint:         "db-1-green.example",
+					Address:          "192.0.2.10",
+					Port:             5432,
+					Role:             BlueGreenSQLRoleWriter,
+					Reachable:        true,
+					IdentityVerified: true,
+					AddressVerified:  true,
+				}},
+			}},
+		},
+		Coordinates: &BlueGreenCoordinateSetStatus{Members: []BlueGreenMemberCoordinateStatus{{
+			DeploymentIdentifier: "bgd-1",
+			Lane:                 BlueGreenLaneTarget,
+			ObservedLabel:        "db-1-green",
+			Endpoint:             "db-1-green.example",
+			Address:              "192.0.2.10",
+			Port:                 5432,
+			ActiveCoordinate:     "192.0.2.10",
+			CoordinatePhase:      BlueGreenCoordinateIPVerified,
+			Reachable:            true,
+			IdentityVerified:     true,
+			AddressVerified:      true,
+			ObservedAt:           &observedAt,
+			Candidate: &BlueGreenCoordinateCandidateStatus{
+				ObservedLabel:    "db-1",
+				Endpoint:         "db-1.example",
+				Address:          "192.0.2.11",
+				Port:             5432,
+				FirstObservedAt:  firstObservedAt,
+				ObservedAt:       &firstObservedAt,
+				Reachable:        true,
+				IdentityVerified: true,
+				RoleVerified:     true,
+				Gate: BlueGreenCandidateGateStatus{
+					SuccessStreak:   1,
+					SucceedingSince: &gateSince,
+					LastObservedAt:  &gateSince,
+				},
+			},
+			Missing: &BlueGreenMissingStatus{Count: 1, Since: missingSince},
+			WriterRoleGate: BlueGreenWriterRoleGateStatus{
+				NonWritableStreak: 1,
+				NonWritableSince:  &gateSince,
+				LastObservedAt:    &gateSince,
+			},
+		}}},
+	}, RDS: RDSCacheStatus{BlueGreen: RDSCacheBlueGreenStatus{
+		TargetInventory: map[string]RDSBlueGreenTargetMetadataStatus{
+			"db-1-green": {Status: "available", AZ: "ap-northeast-2a", DBI: "db-ABC"},
+		},
+	}}}}
+
+	copied := original.DeepCopy()
+	original.Status.BlueGreen.StartSnapshot.Lanes[0].Members[0].ObservedLabel = "mutated"
+	original.Status.BlueGreen.Coordinates.Members[0].Candidate.Address = "192.0.2.99"
+	original.Status.BlueGreen.Coordinates.Members[0].Candidate.Gate.SucceedingSince = nil
+	original.Status.BlueGreen.Coordinates.Members[0].Missing.Count = 9
+	original.Status.RDS.BlueGreen.TargetInventory["db-1-green"] = RDSBlueGreenTargetMetadataStatus{DBI: "db-NEW"}
+
+	got := copied.Status.BlueGreen
+	if got.StartSnapshot.Lanes[0].Members[0].ObservedLabel != "db-1-green" {
+		t.Fatalf("start snapshot members leaked through DeepCopy")
+	}
+	if got.Coordinates.Members[0].Candidate.Address != "192.0.2.11" ||
+		got.Coordinates.Members[0].Candidate.Gate.SucceedingSince == nil {
+		t.Fatalf("candidate state leaked through DeepCopy: %#v", got.Coordinates.Members[0].Candidate)
+	}
+	if got.Coordinates.Members[0].Missing.Count != 1 {
+		t.Fatalf("missing gate leaked through DeepCopy: %#v", got.Coordinates.Members[0].Missing)
+	}
+	if gotInventory := copied.Status.RDS.BlueGreen.TargetInventory["db-1-green"]; gotInventory.DBI != "db-ABC" {
+		t.Fatalf("target inventory leaked through DeepCopy: %#v", gotInventory)
+	}
+
+	encoded, err := json.Marshal(copied.Status)
+	if err != nil {
+		t.Fatalf("marshal lifecycle status: %v", err)
+	}
+	var roundTrip PgBouncerAuroraStatus
+	if err := json.Unmarshal(encoded, &roundTrip); err != nil {
+		t.Fatalf("unmarshal lifecycle status: %v", err)
+	}
+	roundEncoded, err := json.Marshal(roundTrip)
+	if err != nil {
+		t.Fatalf("re-marshal lifecycle status: %v", err)
+	}
+	if string(encoded) != string(roundEncoded) {
+		t.Fatalf("lifecycle JSON changed across round trip:\nwant=%s\n got=%s", encoded, roundEncoded)
+	}
+}
+
+func TestBlueGreenLifecycleModelSeparatesAliasReplacementAndRoleLoss(t *testing.T) {
+	gateSince := testMetaTime(0)
+	active := BlueGreenMemberCoordinateStatus{
+		DeploymentIdentifier: "bgd-1",
+		Lane:                 BlueGreenLaneTarget,
+		ObservedLabel:        "db-1-green",
+		Address:              "192.0.2.10",
+		Port:                 5432,
+		ActiveCoordinate:     "192.0.2.10",
+		Reachable:            true,
+		ReadOnly:             true,
+		MemberHealth:         InstanceHealthStatus{Phase: HealthHealthy},
+		WriterRoleGate: BlueGreenWriterRoleGateStatus{
+			NonWritableStreak: 1,
+			NonWritableSince:  &gateSince,
+		},
+		Missing: &BlueGreenMissingStatus{Count: 1, Since: gateSince},
+	}
+	alias := BlueGreenCoordinateCandidateStatus{
+		ObservedLabel: "renamed-writer",
+		Address:       "192.0.2.10",
+		Port:          5432,
+	}
+	replacement := alias
+	replacement.ObservedLabel = active.ObservedLabel
+	replacement.Address = "192.0.2.11"
+
+	if active.ObservedLabel == alias.ObservedLabel || active.Address != alias.Address || active.Port != alias.Port {
+		t.Fatalf("same-coordinate alias must vary the label without varying verified IP:port")
+	}
+	if active.ObservedLabel != replacement.ObservedLabel || active.Address == replacement.Address {
+		t.Fatalf("same-label replacement must vary verified IP while preserving the label")
+	}
+	if !active.Reachable || !active.ReadOnly || active.MemberHealth.Phase != HealthHealthy ||
+		active.WriterRoleGate.NonWritableStreak == 0 {
+		t.Fatalf("reachable read-only old writer must be representable as healthy but role-lost: %#v", active)
+	}
+	if active.ActiveCoordinate == "" || active.Missing == nil {
+		t.Fatalf("one-pass omission must retain active routing while missing state advances")
+	}
+}
+
+func TestBlueGreenCompactStatusFixtureSeparatesFactOwners(t *testing.T) {
+	observedAt := testMetaTime(0)
+	legacy := PgBouncerAuroraStatus{
+		BlueGreen: BlueGreenStatus{TargetCoordinates: []BlueGreenTargetCoordinateStatus{{
+			Name:             "db-1-green",
+			Endpoint:         "db-1-green.example",
+			Port:             5432,
+			DBI:              "db-ABC",
+			Role:             "writer",
+			CoordinateSource: "direct-ip",
+		}}},
+		RDS: RDSCacheStatus{BlueGreen: RDSCacheBlueGreenStatus{
+			TargetWriter: "db-1-green",
+			TargetMembers: []RDSBlueGreenTargetMember{{
+				Name: "db-1-green", Status: "available", Endpoint: "db-1-green.example",
+				Port: 5432, AZ: "ap-northeast-2a", DBI: "db-ABC", Writer: true,
+			}},
+			Relations: []BlueGreenRelationStatus{{
+				SourceMember: "arn:aws:rds:ap-northeast-2:123456789012:db:db-1",
+				TargetMember: "arn:aws:rds:ap-northeast-2:123456789012:db:db-1-green",
+				Status:       "AVAILABLE",
+			}},
+		}},
+	}
+	status := PgBouncerAuroraStatus{
+		BlueGreen: BlueGreenStatus{
+			DeploymentIdentifier: "bgd-1",
+			TargetDiscovery: &BlueGreenTargetDiscoveryStatus{
+				DeploymentIdentifier: "bgd-1",
+				Writer:               "db-1-green",
+				Readers:              []string{"db-0-green"},
+				Endpoints: map[string]string{
+					"db-0-green": "db-0-green.example",
+					"db-1-green": "db-1-green.example",
+				},
+				Port:       5432,
+				ObservedAt: &observedAt,
+			},
+			Coordinates: &BlueGreenCoordinateSetStatus{Members: []BlueGreenMemberCoordinateStatus{{
+				DeploymentIdentifier: "bgd-1",
+				Lane:                 BlueGreenLaneTarget,
+				ObservedLabel:        "db-1-green",
+				Endpoint:             "db-1-green.example",
+				Address:              "192.0.2.10",
+				Port:                 5432,
+				ActiveCoordinate:     "192.0.2.10",
+			}}},
+		},
+		RDS: RDSCacheStatus{BlueGreen: RDSCacheBlueGreenStatus{
+			DeploymentIdentifier: "bgd-1",
+			TargetWriterEndpoint: "green.cluster.example",
+			TargetReaderEndpoint: "green.cluster-ro.example",
+			TargetPort:           5432,
+			TargetInventory: map[string]RDSBlueGreenTargetMetadataStatus{
+				"db-1-green": {Status: "available", AZ: "ap-northeast-2a", DBI: "db-ABC"},
+			},
+			Relations: []BlueGreenRelationStatus{{
+				SourceName: "db-1",
+				TargetName: "db-1-green",
+				Status:     "AVAILABLE",
+			}},
+		}},
+	}
+
+	encoded, err := json.Marshal(status)
+	if err != nil {
+		t.Fatalf("marshal compact status: %v", err)
+	}
+	var root map[string]any
+	if err := json.Unmarshal(encoded, &root); err != nil {
+		t.Fatalf("decode compact status: %v", err)
+	}
+	rds := root["rds"].(map[string]any)["blueGreen"].(map[string]any)
+	inventory := rds["targetInventory"].(map[string]any)["db-1-green"].(map[string]any)
+	for _, forbidden := range []string{"endpoint", "port", "writer"} {
+		if _, found := inventory[forbidden]; found {
+			t.Fatalf("RDS metadata inventory must not own %s: %s", forbidden, encoded)
+		}
+	}
+	relation := rds["relations"].([]any)[0].(map[string]any)
+	if _, found := relation["sourceMember"]; found {
+		t.Fatalf("compact relation must not serialize full source ARN: %s", encoded)
+	}
+	if _, found := relation["targetMember"]; found {
+		t.Fatalf("compact relation must not serialize full target ARN: %s", encoded)
+	}
+	coordinateSet := root["blueGreen"].(map[string]any)["coordinates"].(map[string]any)
+	coordinate := coordinateSet["members"].([]any)[0].(map[string]any)
+	for _, forbidden := range []string{"dbi", "role", "coordinateSource"} {
+		if _, found := coordinate[forbidden]; found {
+			t.Fatalf("coordinate must derive %s from its fact owner: %s", forbidden, encoded)
+		}
+	}
+	legacyEncoded, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatalf("marshal legacy status: %v", err)
+	}
+	var migratedInput PgBouncerAuroraStatus
+	if err := json.Unmarshal(legacyEncoded, &migratedInput); err != nil {
+		t.Fatalf("unmarshal legacy status: %v", err)
+	}
+	if migratedInput.RDS.BlueGreen.TargetWriter != "db-1-green" ||
+		len(migratedInput.RDS.BlueGreen.TargetMembers) != 1 ||
+		len(migratedInput.BlueGreen.TargetCoordinates) != 1 {
+		t.Fatalf("legacy status must remain readable until G7 migration: %#v", migratedInput)
+	}
+	t.Logf("legacy fixture bytes=%d compact fixture bytes=%d", len(legacyEncoded), len(encoded))
 }

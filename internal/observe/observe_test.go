@@ -2086,6 +2086,27 @@ func TestBlueGreenTargetFactsSurviveRDSCacheRoundTrip(t *testing.T) {
 	}
 }
 
+func TestTargetDiscoveryBootstrapDoesNotRequirePerMemberRDSCoordinates(t *testing.T) {
+	cache := v1alpha1.RDSCacheBlueGreenStatus{
+		DeploymentIdentifier: "bgd-1",
+		TargetWriterEndpoint: "green.cluster.example",
+		TargetReaderEndpoint: "green.cluster-ro.example",
+		TargetPort:           5432,
+		TargetInventory: map[string]v1alpha1.RDSBlueGreenTargetMetadataStatus{
+			"db-1-green": {Status: "available", AZ: "ap-northeast-2a", DBI: "db-ABC"},
+		},
+	}
+
+	target, ok := targetDiscoveryTargetFromCache(cache)
+	if !ok {
+		t.Fatalf("cluster endpoints must bootstrap target SQL without per-member RDS coordinates")
+	}
+	if target.DeploymentIdentifier != "bgd-1" || target.WriterEndpoint != "green.cluster.example" ||
+		target.ReaderEndpoint != "green.cluster-ro.example" || target.Port != 5432 {
+		t.Fatalf("unexpected target discovery bootstrap: %#v", target)
+	}
+}
+
 func TestBlueGreenOfPreservesDeploymentIdentifier(t *testing.T) {
 	view := blueGreenOf(rdstypes.BlueGreenDeployment{
 		BlueGreenDeploymentIdentifier: aws.String("bgd-identity-1"),
