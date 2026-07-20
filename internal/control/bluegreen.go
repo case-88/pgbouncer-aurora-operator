@@ -2293,7 +2293,19 @@ func returnToSource(s observe.Snapshot, verdict BlueGreenVerdict, health HealthV
 
 func sourceReturnTargets(s observe.Snapshot, verdict BlueGreenVerdict, health HealthVerdict, completedAt time.Time) (RoleTarget, RoleTarget, bool) {
 	if s.Resource == nil || completedAt.IsZero() || s.Resource.Status.Topology.LastDiscovery.ObservedAt == nil ||
-		!s.Resource.Status.Topology.LastDiscovery.ObservedAt.Time.After(completedAt) || !s.CanonicalMonitor.Ran {
+		!s.Resource.Status.Topology.LastDiscovery.ObservedAt.Time.After(completedAt) {
+		return RoleTarget{}, RoleTarget{}, false
+	}
+	// The monitor still reflects the durable checkpoint when live SQL changes
+	// in this pass. Save that SQL first, then validate both roles next pass.
+	if sourceTopologyChangedThisPass(s) {
+		return RoleTarget{}, RoleTarget{}, false
+	}
+	return checkedSourceReturnTargets(s, health)
+}
+
+func checkedSourceReturnTargets(s observe.Snapshot, health HealthVerdict) (RoleTarget, RoleTarget, bool) {
+	if s.Resource == nil || !s.CanonicalMonitor.Ran {
 		return RoleTarget{}, RoleTarget{}, false
 	}
 	checkpoint := s.Resource.Status.Topology.LastDiscovery
@@ -2324,13 +2336,34 @@ func sourceReturnTargets(s observe.Snapshot, verdict BlueGreenVerdict, health He
 	return writer, reader, true
 }
 
+func sourceTopologyChangedThisPass(s observe.Snapshot) bool {
+	if s.Resource == nil {
+		return false
+	}
+	prior := s.Resource.Status.Topology.LastDiscovery
+	current := reportDiscoveryCheckpoint(s)
+	prior.ObservedAt = nil
+	current.ObservedAt = nil
+	return !equality.Semantic.DeepEqual(prior, current)
+}
+
 func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict, health HealthVerdict) BlueGreenVerdict {
-	var writer RoleTarget
+	var writer, reader RoleTarget
+	var ok bool
 	switch verdict.ReturnMode {
 	case v1alpha1.BlueGreenReturnReload:
-		writer = reloadWriterTarget(s, verdict.Source)
+		// ReturnMode and LastDiscovery first land in the same checkpoint. A
+		// live topology change lands before its monitor pass, so hold both roles
+		// until the next pass can validate and replace the whole return command.
+		if !sourceTopologyChangedThisPass(s) {
+			writer, reader, ok = checkedSourceReturnTargets(s, health)
+		}
+		if ok {
+			verdict.Source = writer.Desired.BackendHosts[0]
+		}
 	case v1alpha1.BlueGreenReturnSwitch:
 		writer = switchWriterTarget(s, verdict.Source)
+		reader, ok = sourceReaderTarget(s, writer, health)
 	default:
 		// Unknown durable commands fail closed: keep ownership and the current
 		// wire rather than guessing which connection semantics were intended.
@@ -2338,7 +2371,6 @@ func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict, health H
 		return verdict
 	}
 
-	reader, ok := sourceReaderTarget(s, writer, health)
 	if !ok {
 		verdict.Phase = v1alpha1.BlueGreenWaiting
 		verdict.Target = keepPublished(s.Published.Writer)

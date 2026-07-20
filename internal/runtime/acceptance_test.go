@@ -254,6 +254,28 @@ func (h *harness) reconcile(step string) {
 	}
 }
 
+// failNextReaderPublish injects one reader ConfigMap write failure while all
+// earlier checkpoint and writer writes continue against the same live store.
+func (h *harness) failNextReaderPublish() (client.Client, *bool) {
+	h.t.Helper()
+	base := h.reconciler.applyClient()
+	live, ok := base.(client.WithWatch)
+	if !ok {
+		h.t.Fatal("acceptance client does not implement watch")
+	}
+	failed := false
+	h.reconciler.ApplyClient = interceptor.NewClient(live, interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if cm, ok := obj.(*corev1.ConfigMap); ok && cm.Name == "sample-reader" && !failed {
+				failed = true
+				return fmt.Errorf("injected reader publish failure")
+			}
+			return c.Update(ctx, obj, opts...)
+		},
+	})
+	return base, &failed
+}
+
 // refreshPeriodicRDS models one independent periodic cache-worker pass. Tests
 // call it only when their scenario needs a fresh RDS fact; reconcile itself
 // never reaches this producer.
@@ -1181,17 +1203,41 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 	h.setNow(time.Unix(1752300011, 0))
 	h.reconcile("canonical-discovery-checkpoint")
 	h.setNow(time.Unix(1752300012, 0))
-	h.reconcile("complete-and-return")
+	readerBeforeReturn, _ := h.publishedDesired("reader")
+	baseClient, readerPublishFailed := h.failNextReaderPublish()
+	if _, err := h.reconciler.Reconcile(context.Background(), h.request); err == nil || !*readerPublishFailed {
+		t.Fatalf("canonical return must reach the injected reader publish failure: err=%v failed=%t", err, *readerPublishFailed)
+	}
 	writer, _ = h.publishedDesired("writer")
 	if writer.DesiredGeneration != 5 || writer.BackendHosts[0] != "db-1.example" || writer.ApplyMode != contract.ApplyModeReload {
 		t.Fatalf("the return is a plain reload to the original name: %+v", writer)
+	}
+	reader, _ := h.publishedDesired("reader")
+	if !reflect.DeepEqual(reader, readerBeforeReturn) {
+		t.Fatalf("the failed reader publish must leave its prior Green payload intact: before=%+v after=%+v", readerBeforeReturn, reader)
 	}
 	status = h.status()
 	if status.BlueGreen.ReturnMode != v1alpha1.BlueGreenReturnReload || status.BlueGreen.Source == "" {
 		t.Fatalf("the return command must remain durable until writer ack: %+v", status.BlueGreen)
 	}
+
+	// Restart after the writer ConfigMap landed but the reader ConfigMap did
+	// not. The durable return intent must reissue only the missing reader side;
+	// the matching writer payload keeps its generation.
+	now := h.reconciler.Observer.Now
+	h.reconciler = &Reconciler{Client: baseClient, Observer: observe.Observer{
+		Client: baseClient, SQL: world, Hosts: world, RDS: world, Now: now,
+	}}
+	h.reconcile("canonical-return-after-partial-publish")
+	replayedWriter, _ := h.publishedDesired("writer")
+	if replayedWriter.DesiredGeneration != writer.DesiredGeneration {
+		t.Fatalf("replaying the missing reader side republished the matching writer: before=%+v after=%+v", writer, replayedWriter)
+	}
+	reader, _ = h.publishedDesired("reader")
+	if !reflect.DeepEqual(reader.BackendHosts, []string{"db-0.example", "db-2.example"}) || reader.ApplyMode != contract.ApplyModeReload {
+		t.Fatalf("restart must reissue the complete canonical reader set: %+v", reader)
+	}
 	h.setWriterPodAck(writer.DesiredGeneration)
-	reader, _ := h.publishedDesired("reader")
 	h.setReaderPodAck(reader.DesiredGeneration)
 	h.reconcile("return-acked")
 	status = h.status()
@@ -1382,7 +1428,39 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 	for i := 0; i < 3; i++ {
 		h.setNow(time.Unix(1752300025+int64(i*3), 0))
 		step := fmt.Sprintf("target-writer-failover-%d", i+1)
-		h.reconcile(step)
+		if i < 2 {
+			h.reconcile(step)
+			record(step)
+			assertOrdinarySuppressed(step)
+			continue
+		}
+
+		readerBeforeHandoff, _ := h.publishedDesired("reader")
+		baseClient, readerPublishFailed := h.failNextReaderPublish()
+		if _, err := h.reconciler.Reconcile(context.Background(), h.request); err == nil || !*readerPublishFailed {
+			t.Fatalf("target writer handoff must reach the injected reader publish failure: err=%v failed=%t", err, *readerPublishFailed)
+		}
+		writerAfterPartial, _ := h.publishedDesired("writer")
+		readerAfterPartial, _ := h.publishedDesired("reader")
+		if !reflect.DeepEqual(writerAfterPartial.BackendHosts, []string{"192.0.2.12"}) ||
+			writerAfterPartial.ApplyMode != contract.ApplyModeSwitch ||
+			!reflect.DeepEqual(readerAfterPartial, readerBeforeHandoff) ||
+			h.status().BlueGreen.CommittedCoordinate != "192.0.2.12" {
+			t.Fatalf("partial handoff lost its atomic checkpoint: writer=%+v readerBefore=%+v readerAfter=%+v bluegreen=%+v",
+				writerAfterPartial, readerBeforeHandoff, readerAfterPartial, h.status().BlueGreen)
+		}
+
+		now := h.reconciler.Observer.Now
+		h.reconciler = &Reconciler{Client: baseClient, Observer: observe.Observer{
+			Client: baseClient, SQL: world, Hosts: world, RDS: world, Now: now,
+		}}
+		h.reconcile("target-writer-failover-after-partial-publish")
+		writerAfterReplay, _ := h.publishedDesired("writer")
+		readerAfterReplay, _ := h.publishedDesired("reader")
+		if writerAfterReplay.DesiredGeneration != writerAfterPartial.DesiredGeneration ||
+			!reflect.DeepEqual(readerAfterReplay.BackendHosts, []string{"192.0.2.10"}) {
+			t.Fatalf("restart must retain the writer generation and publish one final reader set: writer=%+v reader=%+v", writerAfterReplay, readerAfterReplay)
+		}
 		record(step)
 		assertOrdinarySuppressed(step)
 	}

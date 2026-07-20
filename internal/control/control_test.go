@@ -4080,6 +4080,107 @@ func TestBlueGreenCanonicalReturnCompletesOnlyAfterBothRoleAcks(t *testing.T) {
 	}
 }
 
+func TestBlueGreenCanonicalReturnWaitsForMonitorOfNewLiveSQL(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		resume         bool
+		wantPhase      v1alpha1.BlueGreenPhase
+		wantSource     string
+		wantReturnMode v1alpha1.BlueGreenReturnMode
+	}{
+		{
+			name:       "initial return",
+			wantPhase:  v1alpha1.BlueGreenSettling,
+			wantSource: "db-1.abc.example",
+		},
+		{
+			name:           "resumed return",
+			resume:         true,
+			wantPhase:      v1alpha1.BlueGreenWaiting,
+			wantSource:     "db-1.canonical.example",
+			wantReturnMode: v1alpha1.BlueGreenReturnReload,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := canonicalReturnSnapshot(t)
+			if tc.resume {
+				s.Resource.Status.BlueGreen.ReturnMode = v1alpha1.BlueGreenReturnReload
+				s.Resource.Status.BlueGreen.Source = "db-1.canonical.example"
+			}
+			s.Discovery = observe.DiscoveryObservation{
+				Ran: true, Source: observe.DiscoverySourceLive, ObservedAt: s.Now,
+				Writer: "db-2", Readers: []string{"db-0", "db-1"},
+				Endpoints: map[string]string{
+					"db-0": "db-0.canonical.example",
+					"db-1": "db-1.canonical.example",
+					"db-2": "db-2.canonical.example",
+				},
+				Port: 5432,
+			}
+			setMonitorLanesFromMerged(&s)
+
+			verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+			if verdict.Phase != tc.wantPhase || verdict.Source != tc.wantSource || verdict.ReturnMode != tc.wantReturnMode ||
+				!reflect.DeepEqual(verdict.Target.Desired.BackendHosts, s.Published.Writer.Desired.BackendHosts) ||
+				!reflect.DeepEqual(verdict.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts) {
+				t.Fatalf("new live SQL must checkpoint before either return target changes: %+v", verdict)
+			}
+		})
+	}
+}
+
+func TestBlueGreenCanonicalReturnFollowsLatestSQLAfterCheckpoint(t *testing.T) {
+	s := canonicalReturnSnapshot(t)
+	s.Resource.Status.BlueGreen.ReturnMode = v1alpha1.BlueGreenReturnReload
+	s.Resource.Status.BlueGreen.Source = "db-1.canonical.example"
+	discoveredAt := metav1.NewTime(s.Now)
+	s.Resource.Status.Topology.LastDiscovery = v1alpha1.DiscoveryStatus{
+		Writer:  "db-2",
+		Readers: []string{"db-0", "db-1"},
+		Endpoints: map[string]string{
+			"db-0": "db-0.canonical.example",
+			"db-1": "db-1.canonical.example",
+			"db-2": "db-2.canonical.example",
+		},
+		Port: 5432, ObservedAt: &discoveredAt,
+	}
+	s.Discovery = observe.DiscoveryObservation{
+		Ran: true, Source: observe.DiscoverySourceCached, ObservedAt: discoveredAt.Time,
+		Writer: "db-2", Readers: []string{"db-0", "db-1"},
+		Endpoints: map[string]string{
+			"db-0": "db-0.canonical.example",
+			"db-1": "db-1.canonical.example",
+			"db-2": "db-2.canonical.example",
+		},
+		Port: 5432,
+	}
+	s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
+		"db-0": {Reachable: true, ReadOnly: true, InRecovery: true},
+		"db-1": {Reachable: false},
+		"db-2": {Reachable: true},
+	}}
+	s.Resource.Status.Topology.Health = nil
+	setMonitorLanesFromMerged(&s)
+	seedEstablishedHealth(&s)
+	blocked := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if blocked.Phase != v1alpha1.BlueGreenWaiting || blocked.Source != "db-1.canonical.example" ||
+		!reflect.DeepEqual(blocked.Target.Desired.BackendHosts, s.Published.Writer.Desired.BackendHosts) ||
+		!reflect.DeepEqual(blocked.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts) {
+		t.Fatalf("a partial canonical topology must hold both published roles: %+v", blocked)
+	}
+
+	s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
+	setMonitorLanesFromMerged(&s)
+	seedEstablishedHealth(&s)
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.Phase != v1alpha1.BlueGreenSettling || verdict.ReturnMode != v1alpha1.BlueGreenReturnReload ||
+		verdict.Source != "db-2.canonical.example" ||
+		!reflect.DeepEqual(verdict.Target.Desired.BackendHosts, []string{"db-2.canonical.example"}) ||
+		!reflect.DeepEqual(verdict.Reader.Desired.BackendHosts, []string{"db-0.canonical.example", "db-1.canonical.example"}) {
+		t.Fatalf("a newer healthy canonical topology must replace both return targets together: %+v", verdict)
+	}
+}
+
 // Pair realignment: while the window is confirmed but not yet committed,
 // a blue-internal failover repoints the source to the live blue writer.
 func TestBlueGreenReanchorsSourceOnBlueInternalFailover(t *testing.T) {
