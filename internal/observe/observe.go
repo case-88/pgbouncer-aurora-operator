@@ -382,14 +382,16 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 		s.RDS = o.mergeWindowRDS(cr, o.RDS.ObserveBlueGreenImmediate(ctx, cr), s.Now)
 	}
 	if o.Hosts != nil && trigger.MonitorDue {
-		s.Monitor = <-monitorDone
+		s.CanonicalMonitor = <-monitorDone
+		s.Monitor = copyMonitorObservation(s.CanonicalMonitor)
 		if greenStarted {
-			mergeMonitorObservation(&s.Monitor, <-greenDone)
+			s.BlueGreenTargetMonitor = <-greenDone
 		} else {
 			// A first immediate observation may supply green coordinates that did
 			// not exist when the parallel lanes started.
-			mergeMonitorObservation(&s.Monitor, o.probeGreen(ctx, cr, trigger.MonitorScope))
+			s.BlueGreenTargetMonitor = o.probeGreen(ctx, cr, trigger.MonitorScope)
 		}
+		mergeMonitorObservation(&s.Monitor, s.BlueGreenTargetMonitor)
 	}
 	if o.Client != nil {
 		// Reader admission compares a candidate with the published host list,
@@ -1261,6 +1263,20 @@ func mergeMonitorObservation(base *MonitorObservation, extra MonitorObservation)
 	}
 }
 
+// copyMonitorObservation gives the compatibility overlay its own map so a
+// target member with the same label cannot overwrite the canonical raw lane.
+func copyMonitorObservation(in MonitorObservation) MonitorObservation {
+	out := MonitorObservation{Ran: in.Ran}
+	if in.Hosts == nil {
+		return out
+	}
+	out.Hosts = make(map[string]HostCheck, len(in.Hosts))
+	for name, check := range in.Hosts {
+		out.Hosts[name] = check
+	}
+	return out
+}
+
 // Snapshot is everything one pass observed. Facts only — no judgment.
 // Failures are facts too: a failed source arrives as its zero value plus
 // an error string, never as a skipped control call.
@@ -1290,10 +1306,16 @@ type Snapshot struct {
 	// BlueGreenTargetDiscovery is independent of canonical Discovery. Its
 	// metadataFunc is always empty and its deployment identity is mandatory.
 	BlueGreenTargetDiscovery DiscoveryObservation
-	Monitor                  MonitorObservation
-	RDS                      RDSObservation
-	Workloads                WorkloadObservation
-	Published                PublishedObservation
+	// CanonicalMonitor and BlueGreenTargetMonitor retain lane-scoped raw facts
+	// even when the same observed label exists on both clusters. Monitor is the
+	// compatibility overlay consumed by the existing reducers until G4 moves
+	// every Blue/Green consumer to the lane-scoped model.
+	CanonicalMonitor       MonitorObservation
+	BlueGreenTargetMonitor MonitorObservation
+	Monitor                MonitorObservation
+	RDS                    RDSObservation
+	Workloads              WorkloadObservation
+	Published              PublishedObservation
 }
 
 // ManagerSelfObservation describes the leader manager Pod that currently owns

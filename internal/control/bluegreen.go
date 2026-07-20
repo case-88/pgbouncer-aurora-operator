@@ -71,6 +71,8 @@ type BlueGreenVerdict struct {
 	LastCompletedDeploymentIdentifier string
 	CompletionSource                  string
 	ImmediateAttempt                  *v1alpha1.BlueGreenImmediateAttemptStatus
+	StartSnapshot                     *v1alpha1.BlueGreenStartSnapshotStatus
+	SnapshotIncomplete                bool
 	// Window record to persist: Source is the coordinate we came from and
 	// return to, CommittedWriter the target SQL writer, Committed the coordinate
 	// on the wire, and SwitchedAt clocks the 30s give-up. All
@@ -279,6 +281,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	verdict.RoleGroups = roles.Groups
 	verdict.RolesCertain = roles.Certain
 	finalizeBlueGreenIdentity(s, &verdict)
+	reduceBlueGreenStartSnapshot(s, &verdict)
 	verdict.Observation = blueGreenObservationRequest(s, verdict)
 	requestBlueGreenImmediate(s, &verdict)
 	return verdict

@@ -1330,6 +1330,57 @@ func TestObserveGreenProbeTwoStepVerifiesIP(t *testing.T) {
 	}
 }
 
+func TestObserveKeepsCanonicalAndTargetMonitorLanesSeparate(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	monitor := &scriptedMonitor{answers: map[string]HostCheck{
+		"shared.blue.example": {
+			Reachable: true, Identity: "shared", Address: "10.0.0.10", Port: 5432,
+		},
+		"shared-green.example": {
+			Reachable: true, ReadOnly: true, Identity: "shared", Address: "10.0.0.20", Port: 5432,
+		},
+		"10.0.0.20": {
+			Reachable: true, ReadOnly: true, Identity: "shared", Address: "10.0.0.20", Port: 5432,
+		},
+	}}
+	cr := rdsTestResource()
+	cr.Spec.Discovery.EndpointDomain = "blue.example"
+	cr.Status.Topology.Writer = "shared"
+	observedAt := metav1.NewTime(now.Add(-time.Second))
+	cr.Status.Topology.LastDiscovery = v1alpha1.DiscoveryStatus{
+		Writer:     "shared",
+		Endpoints:  map[string]string{"shared": "shared-blue.example"},
+		Port:       5432,
+		ObservedAt: &observedAt,
+	}
+	setTargetDiscoveryCheckpoint(cr, "shared", nil, map[string]string{
+		"shared": "shared-green.example",
+	})
+	observer := Observer{
+		Hosts: monitor,
+		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{
+			MonitorDue:   true,
+			MonitorScope: MonitorScopeFull,
+		}},
+		Now: func() time.Time { return now },
+	}
+
+	snapshot, err := observer.Observe(context.Background(), cr)
+	if err != nil {
+		t.Fatalf("observe: %v", err)
+	}
+	if got := snapshot.CanonicalMonitor.Hosts["shared"].Address; got != "10.0.0.10" {
+		t.Fatalf("canonical lane address = %q, want 10.0.0.10", got)
+	}
+	target := snapshot.BlueGreenTargetMonitor.Hosts["shared"]
+	if target.Address != "10.0.0.20" || !target.AddressVerified {
+		t.Fatalf("target lane must retain its separately verified coordinate: %+v", target)
+	}
+	if got := snapshot.Monitor.Hosts["shared"].Address; got != "10.0.0.20" {
+		t.Fatalf("compatibility monitor must retain the existing target overlay, got %q", got)
+	}
+}
+
 func TestObserveGreenProbeUsesDurableDirectIPOnly(t *testing.T) {
 	monitor := &scriptedMonitor{answers: map[string]HostCheck{
 		"10.0.0.42": {Reachable: true, ReadOnly: true, InRecovery: true, Address: "10.0.0.42"},
