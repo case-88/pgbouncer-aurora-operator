@@ -56,6 +56,9 @@ type WriterVerdict struct {
 	// window. Once observed it survives RDS cache expiry and failed/skipped
 	// passes, preventing a shutting-down old writer from re-entering reads.
 	OldWriterDeleting bool
+	// OldWriterCheckPending records the one best-effort core RDS check that
+	// becomes permitted only after the destructive writer command is acked.
+	OldWriterCheckPending bool
 	// WindowOpen keeps the two window members under this scenario until the
 	// window closes.
 	WindowOpen bool
@@ -156,6 +159,7 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, health HealthVer
 	verdict.OldWriter = currentName
 	verdict.NewWriter = newName
 	verdict.OldWriterDeleting = rdsInstanceDeleting(s, currentName)
+	verdict.OldWriterCheckPending = !verdict.OldWriterDeleting
 	verdict.Target = switchWriterTarget(s, newHost)
 	verdict.ReaderAction = FailoverReaderKeepPromoted
 	verdict.Phase = v1alpha1.FailoverSwitching
@@ -178,6 +182,7 @@ func loadFailover(s observe.Snapshot) WriterVerdict {
 		verdict.NewWriter = record.NewWriter
 		verdict.SwitchedAt = record.SwitchedAt.Time
 		verdict.OldWriterDeleting = record.OldWriterDeleting || rdsInstanceDeleting(s, record.OldWriter)
+		verdict.OldWriterCheckPending = record.OldWriterCheckPending && !verdict.OldWriterDeleting
 		verdict.WindowOpen = true
 		verdict.Tick = tickWindow
 	}
@@ -275,6 +280,7 @@ func advanceChainedFailover(s observe.Snapshot, verdict WriterVerdict, evidence 
 	verdict.OldWriter = currentName
 	verdict.NewWriter = observed
 	verdict.OldWriterDeleting = rdsInstanceDeleting(s, currentName)
+	verdict.OldWriterCheckPending = !verdict.OldWriterDeleting
 	verdict.SwitchedAt = s.Now
 	verdict.WindowOpen = true
 	verdict.Tick = tickWindow
@@ -284,6 +290,7 @@ func advanceChainedFailover(s observe.Snapshot, verdict WriterVerdict, evidence 
 		// superseding window without replaying a destructive command.
 		verdict.OldWriter = previousNewWriter
 		verdict.OldWriterDeleting = rdsInstanceDeleting(s, previousNewWriter)
+		verdict.OldWriterCheckPending = !verdict.OldWriterDeleting
 		verdict.Target = reloadWriterTarget(s, currentHost)
 		return verdict, true
 	}
@@ -320,6 +327,12 @@ func confirmedOpenWindowCandidate(s observe.Snapshot, verdict WriterVerdict) str
 //	           acked it: the window record clears and the pass after
 //	           re-derives plain Stable.
 func settleWindow(s observe.Snapshot, verdict WriterVerdict, health HealthVerdict) WriterVerdict {
+	verdict = checkOldWriterRDS(s, verdict)
+	if verdict.OldWriterCheckPending {
+		verdict.ReaderAction = FailoverReaderKeepPromoted
+		verdict.Phase = v1alpha1.FailoverWaiting
+		return verdict
+	}
 	if !failoverReaderRecovered(s, verdict, health) {
 		// Keep the promoted writer available for reads while the old writer
 		// recovers. This is failover-owned fallback; ordinary reader admission
@@ -336,11 +349,26 @@ func settleWindow(s observe.Snapshot, verdict WriterVerdict, health HealthVerdic
 		verdict.NewWriter = ""
 		verdict.SwitchedAt = time.Time{}
 		verdict.OldWriterDeleting = false
+		verdict.OldWriterCheckPending = false
 		verdict.WindowOpen = false
 		verdict.Tick = 0
 		return verdict
 	}
 	verdict.Phase = v1alpha1.FailoverSettling
+	return verdict
+}
+
+// checkOldWriterRDS consumes the shared immediate lane once. Only a successful
+// deleting observation changes control; every unavailable outcome falls back
+// to the existing monitor decision in the same pass.
+func checkOldWriterRDS(s observe.Snapshot, verdict WriterVerdict) WriterVerdict {
+	if !verdict.OldWriterCheckPending || s.Trigger.RDSImmediate == observe.RDSImmediateNone {
+		return verdict
+	}
+	verdict.OldWriterCheckPending = false
+	if s.RDS.Immediate && s.RDS.Outcome == observe.RDSOutcomeSuccess && rdsInstanceDeleting(s, verdict.OldWriter) {
+		verdict.OldWriterDeleting = true
+	}
 	return verdict
 }
 
@@ -527,10 +555,11 @@ func keepPublished(published observe.RolePublished) RoleTarget {
 // double as the durable window record.
 func failoverStatus(writer WriterVerdict) v1alpha1.FailoverStatus {
 	status := v1alpha1.FailoverStatus{
-		Phase:             writer.Phase,
-		OldWriter:         writer.OldWriter,
-		NewWriter:         writer.NewWriter,
-		OldWriterDeleting: writer.OldWriterDeleting,
+		Phase:                 writer.Phase,
+		OldWriter:             writer.OldWriter,
+		NewWriter:             writer.NewWriter,
+		OldWriterDeleting:     writer.OldWriterDeleting,
+		OldWriterCheckPending: writer.OldWriterCheckPending,
 	}
 	if !writer.SwitchedAt.IsZero() {
 		switchedAt := metav1.NewTime(writer.SwitchedAt)

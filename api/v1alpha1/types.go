@@ -755,6 +755,9 @@ type FailoverStatus struct {
 	SwitchedAt *metav1.Time  `json:"switchedAt,omitempty"`
 	// OldWriterDeleting is a terminal fact scoped to this committed window.
 	OldWriterDeleting bool `json:"oldWriterDeleting,omitempty"`
+	// OldWriterCheckPending survives restart until the one best-effort core RDS
+	// check after writer convergence is consumed.
+	OldWriterCheckPending bool `json:"oldWriterCheckPending,omitempty"`
 }
 
 // BlueGreenStatus projects the blue/green scenario. Source, ConfirmedAt,

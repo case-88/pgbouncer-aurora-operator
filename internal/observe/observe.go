@@ -90,12 +90,10 @@ type HostMonitor interface {
 	Check(ctx context.Context, cr *v1alpha1.PgBouncerAurora, endpoints map[string]string, port int32) MonitorObservation
 }
 
-// BlueGreenRDSObserver supplies the one bounded RDS observation allowed inline
-// during reconcile for an already-open Blue/Green window. Failover relies on
-// SQL discovery and direct monitor facts; periodic RDS reads belong to
-// runtime's central worker.
-type BlueGreenRDSObserver interface {
-	ObserveBlueGreenImmediate(ctx context.Context, cr *v1alpha1.PgBouncerAurora) RDSObservation
+// ImmediateRDSObserver supplies the one bounded RDS observation requested by
+// control. Periodic RDS reads still belong to runtime's central worker.
+type ImmediateRDSObserver interface {
+	ObserveImmediate(ctx context.Context, cr *v1alpha1.PgBouncerAurora, scope RDSImmediateScope) RDSObservation
 }
 
 // RDSPeriodicObserver is the central worker's dependency. Splitting the two
@@ -117,13 +115,6 @@ type RDSBatchPeriodicObserver interface {
 // still rechecks due state after the worker's uncached read before any API call.
 type RDSPeriodicDueChecker interface {
 	PeriodicDue(cr *v1alpha1.PgBouncerAurora) bool
-}
-
-// ReaderAdmissionRDSObserver is an optional immediate-read capability. The window
-// observer remains sufficient for tests and for any future source that cannot
-// make an inline admission read.
-type ReaderAdmissionRDSObserver interface {
-	ObserveReaderAdmission(ctx context.Context, cr *v1alpha1.PgBouncerAurora) RDSObservation
 }
 
 // UpgradeTriggerKind is the scheduler-owned authorization kind for a new
@@ -185,7 +176,7 @@ type ObservationTrigger struct {
 	DiscoveryDue       bool
 	TargetDiscoveryDue bool
 	MonitorDue         bool
-	RDSImmediateDue    bool
+	RDSImmediate       RDSImmediateScope
 	MonitorScope       MonitorScope
 	MonitorTargets     map[string]string
 }
@@ -204,6 +195,32 @@ type MonitorLaneRequest struct {
 	Targets map[string]string
 }
 
+// RDSImmediateScope selects the API set for the single immediate RDS lane.
+type RDSImmediateScope uint8
+
+const (
+	RDSImmediateNone RDSImmediateScope = iota
+	RDSImmediateCore
+	RDSImmediateBlueGreen
+)
+
+// RDSImmediateLaneRequest adds API scope to the single immediate RDS lane.
+type RDSImmediateLaneRequest struct {
+	ObservationLaneRequest
+	Scope RDSImmediateScope
+}
+
+// Merge keeps the earliest due time and the broadest requested API scope.
+func (r RDSImmediateLaneRequest) Merge(candidate RDSImmediateLaneRequest) RDSImmediateLaneRequest {
+	if r.NotBefore.IsZero() || (!candidate.NotBefore.IsZero() && candidate.NotBefore.Before(r.NotBefore)) {
+		r.NotBefore = candidate.NotBefore
+	}
+	if candidate.Scope > r.Scope {
+		r.Scope = candidate.Scope
+	}
+	return r
+}
+
 // ObservationRequest is control's lane-by-lane schedule. Runtime may coalesce
 // repeated requests for the same lane, but it must never let an earlier lane
 // consume a later lane.
@@ -211,7 +228,7 @@ type ObservationRequest struct {
 	Discovery       ObservationLaneRequest
 	TargetDiscovery ObservationLaneRequest
 	Monitor         MonitorLaneRequest
-	RDSImmediate    ObservationLaneRequest
+	RDSImmediate    RDSImmediateLaneRequest
 }
 
 func (r ObservationRequest) Any() bool {
@@ -253,7 +270,7 @@ type Observer struct {
 	Client client.Client
 	SQL    SQLDiscoverer
 	Hosts  HostMonitor
-	RDS    BlueGreenRDSObserver
+	RDS    ImmediateRDSObserver
 	Now    func() time.Time
 	// TargetDiscoveryGate is shared by every reconcile handled by this manager
 	// and prevents overlapping target SQL queries for one CR.
@@ -376,10 +393,10 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 			targetDiscoveryIdentifier(cr, s.RDS),
 		)
 	}
-	// The synchronous Blue/Green RDS lane runs only from control's durable,
-	// one-shot request. Merely having an open window never spends AWS calls.
-	if o.RDS != nil && trigger.RDSImmediateDue {
-		s.RDS = o.mergeWindowRDS(cr, o.RDS.ObserveBlueGreenImmediate(ctx, cr), s.Now)
+	// The synchronous RDS lane runs only from control's one-shot request.
+	// Merely having an open window never spends AWS calls.
+	if o.RDS != nil && trigger.RDSImmediate != RDSImmediateNone {
+		s.RDS = o.mergeImmediateRDS(cr, o.RDS.ObserveImmediate(ctx, cr, trigger.RDSImmediate), s.Now)
 	}
 	if o.Hosts != nil && trigger.MonitorDue {
 		s.CanonicalMonitor = <-monitorDone
@@ -556,16 +573,15 @@ func (o Observer) observeReaderAdmissionRDS(ctx context.Context, cr *v1alpha1.Pg
 	if o.Client == nil || !readerAdmissionNeedsImmediate(*s) {
 		return
 	}
-	admission, ok := o.RDS.(ReaderAdmissionRDSObserver)
-	if !ok {
+	if o.RDS == nil {
 		return
 	}
-	s.RDS = o.mergeRDSCache(cr, admission.ObserveReaderAdmission(ctx, cr), s.Now)
+	result := o.RDS.ObserveImmediate(ctx, cr, RDSImmediateCore)
+	result.Immediate = false
+	result.ReaderAdmission = true
+	s.RDS = o.mergeRDSCache(cr, result, s.Now)
 }
 
-// blueGreenWindowOpen is a scheduling fact from the durable Blue/Green
-// coordinate, not a re-decision of the scenario. Failover never opens this
-// AWS lane; it proceeds from SQL discovery and direct monitor evidence.
 // readerAdmissionNeedsImmediate is an observation scheduling fact, deliberately
 // narrower than control's membership predicate. It identifies a new healthy
 // discovery member only; control still decides whether it may join.
@@ -630,10 +646,9 @@ func (o Observer) mergeRDSCache(cr *v1alpha1.PgBouncerAurora, live RDSObservatio
 	return o.mergeRDS(cr, live, now, true)
 }
 
-// mergeWindowRDS deliberately refuses periodic-cache fallback. An open
-// transition needs a current RDS answer or an explicit abstention; a five
-// minute cache may describe a finished or different switch.
-func (o Observer) mergeWindowRDS(cr *v1alpha1.PgBouncerAurora, live RDSObservation, now time.Time) RDSObservation {
+// mergeImmediateRDS deliberately refuses periodic core-cache fallback. A
+// requested transition check needs a current answer or explicit abstention.
+func (o Observer) mergeImmediateRDS(cr *v1alpha1.PgBouncerAurora, live RDSObservation, now time.Time) RDSObservation {
 	return o.mergeRDS(cr, live, now, false)
 }
 

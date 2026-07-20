@@ -58,7 +58,7 @@ func (w *fakeWorld) Check(context.Context, *v1alpha1.PgBouncerAurora, map[string
 func (w *fakeWorld) ObservePeriodic(context.Context, *v1alpha1.PgBouncerAurora) observe.RDSObservation {
 	return w.rds
 }
-func (w *fakeWorld) ObserveBlueGreenImmediate(context.Context, *v1alpha1.PgBouncerAurora) observe.RDSObservation {
+func (w *fakeWorld) ObserveImmediate(context.Context, *v1alpha1.PgBouncerAurora, observe.RDSImmediateScope) observe.RDSObservation {
 	return w.rds
 }
 
@@ -188,6 +188,16 @@ type oneShotUpgradeTrigger struct {
 func (s *oneShotUpgradeTrigger) TakeUpgradeTrigger(key types.NamespacedName) observe.UpgradeTrigger {
 	trigger := s.triggers[key]
 	delete(s.triggers, key)
+	return trigger
+}
+
+type oneShotTriggerSource struct {
+	trigger observe.ObservationTrigger
+}
+
+func (s *oneShotTriggerSource) TakeObservationTrigger(types.NamespacedName, time.Time) observe.ObservationTrigger {
+	trigger := s.trigger
+	s.trigger = observe.ObservationTrigger{}
 	return trigger
 }
 
@@ -707,6 +717,9 @@ func TestAcceptanceFailoverSwitchesOnceAndOldWriterReturnsAsReader(t *testing.T)
 	if writer.BackendHosts[0] != "db-2.example" {
 		t.Fatalf("normalization must not move the writer: %+v", writer)
 	}
+	h.reconciler.Observer.ObservationTriggers = &oneShotTriggerSource{trigger: observe.ObservationTrigger{RDSImmediate: observe.RDSImmediateCore}}
+	h.reconcile("old-writer-rds-check")
+	h.reconciler.Observer.ObservationTriggers = nil
 
 	// The failover window commands the aftermath: while it
 	// waits for the old writer, the promoted db-2 STAYS in the reader
@@ -821,6 +834,9 @@ func TestAcceptanceFailoverMonitorOnlyPassesDoNotRearbitrateStaleRDS(t *testing.
 	if writer.DesiredGeneration != 3 || writer.ApplyMode != contract.ApplyModeReload || writer.BackendHosts[0] != "db-2.example" {
 		t.Fatalf("monitor-only normalization = %+v", writer)
 	}
+	h.reconciler.Observer.ObservationTriggers = &oneShotTriggerSource{trigger: observe.ObservationTrigger{RDSImmediate: observe.RDSImmediateCore}}
+	h.reconcile("old-writer-rds-check")
+	h.reconciler.Observer.ObservationTriggers = nil
 
 	// The old writer returns read-only. The same durable window performs one
 	// combined reader swap without allowing stale RDS to remove it again.

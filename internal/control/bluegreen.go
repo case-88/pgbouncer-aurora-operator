@@ -1741,7 +1741,7 @@ func setBlueGreenID(s observe.Snapshot, verdict *BlueGreenVerdict) {
 		attempt := *prior.ImmediateAttempt
 		verdict.ImmediateAttempt = &attempt
 	}
-	if s.Trigger.RDSImmediateDue && verdict.ImmediateAttempt != nil {
+	if s.Trigger.RDSImmediate != observe.RDSImmediateNone && verdict.ImmediateAttempt != nil {
 		if s.RDS.Immediate {
 			verdict.ImmediateAttempt.Outcome = immediateOutcome(s.RDS.Outcome)
 		} else {
@@ -1770,7 +1770,7 @@ func completedAfterRestart(s observe.Snapshot, view observe.BlueGreenObservation
 func requestBlueGreenImmediate(s observe.Snapshot, verdict *BlueGreenVerdict) {
 	view := greenView(s)
 	if verdict == nil || !verdict.Suspected || verdict.DeploymentIdentifier == "" ||
-		verdict.ImmediateAttempt != nil || s.Trigger.RDSImmediateDue || greenWriterOpenNow(s, view.TargetWriter) {
+		verdict.ImmediateAttempt != nil || s.Trigger.RDSImmediate != observe.RDSImmediateNone || greenWriterOpenNow(s, view.TargetWriter) {
 		return
 	}
 	if !s.Discovery.DiscoveryAttemptedLive() {
@@ -1791,7 +1791,7 @@ func requestBlueGreenImmediate(s observe.Snapshot, verdict *BlueGreenVerdict) {
 		Outcome:              v1alpha1.BlueGreenImmediateRequested,
 		RequestedAt:          requestedAt,
 	}
-	verdict.Observation.RDSImmediate = observationLane(s.Now, 0)
+	verdict.Observation.RDSImmediate = rdsImmediateLane(s.Now, 0, observe.RDSImmediateBlueGreen)
 }
 
 // immediateOutcome maps an RDS worker outcome to the durable one-shot result.

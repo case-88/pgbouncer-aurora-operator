@@ -2133,6 +2133,103 @@ func TestDeletingOldWriterNeverReentersReaderRouting(t *testing.T) {
 	}
 }
 
+func TestFailoverChecksOldWriterOnceAfterWriterConvergence(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Published.Writer.Desired.BackendHosts = []string{"db-2.abc.example"}
+		s.Published.Writer.Desired.ApplyMode = contract.ApplyModeReload
+		s.Published.Reader.Desired.BackendHosts = []string{"db-0.abc.example", "db-2.abc.example"}
+		switchedAt := metav1.NewTime(s.Now.Add(-time.Second))
+		s.Resource.Status.Failover = v1alpha1.FailoverStatus{
+			Phase:                 v1alpha1.FailoverWaiting,
+			OldWriter:             "db-1",
+			NewWriter:             "db-2",
+			SwitchedAt:            &switchedAt,
+			OldWriterCheckPending: true,
+		}
+		s.Discovery.Writer = "db-2"
+		s.Discovery.Readers = []string{"db-0", "db-1"}
+		s.RDS.Outcome = observe.RDSOutcomeSuccess
+		s.RDS.Writer = "db-2"
+		s.RDS.Instances = map[string]observe.RDSInstance{
+			"db-1": {Status: "available", Endpoint: "db-1.abc.example", Port: 5432},
+		}
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	})
+
+	requested := Decide(s)
+	if requested.Observation.RDSImmediate.Scope != observe.RDSImmediateCore {
+		t.Fatalf("failover immediate scope = %v, want Core", requested.Observation.RDSImmediate.Scope)
+	}
+	if !requested.Report.Failover.OldWriterCheckPending || requested.Report.Failover.Phase != v1alpha1.FailoverWaiting {
+		t.Fatalf("writer check was not held for the next pass: %+v", requested.Report.Failover)
+	}
+	if got, want := requested.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts; !reflect.DeepEqual(got, want) {
+		t.Fatalf("request pass changed reader routing: got=%v want=%v", got, want)
+	}
+
+	s.Resource.Status = requested.Report
+	s.Trigger.RDSImmediate = observe.RDSImmediateCore
+	s.RDS = observe.RDSObservation{
+		Immediate: true,
+		Outcome:   observe.RDSOutcomeSuccess,
+		Writer:    "db-2",
+		Instances: map[string]observe.RDSInstance{
+			"db-1": {Status: "deleting", Endpoint: "db-1.abc.example", Port: 5432},
+		},
+	}
+	blocked := Decide(s)
+	if !blocked.Report.Failover.OldWriterDeleting || blocked.Report.Failover.OldWriterCheckPending {
+		t.Fatalf("deleting result did not finish the one-shot check: %+v", blocked.Report.Failover)
+	}
+	if blocked.Observation.RDSImmediate.Scope != observe.RDSImmediateNone {
+		t.Fatalf("consumed check requested another immediate observation: %+v", blocked.Observation.RDSImmediate)
+	}
+	if got, want := blocked.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts; !reflect.DeepEqual(got, want) {
+		t.Fatalf("deleting old writer changed reader routing: got=%v want=%v", got, want)
+	}
+}
+
+func TestFailoverImmediateUnavailableFallsBackToMonitor(t *testing.T) {
+	for _, outcome := range []string{
+		observe.RDSOutcomeBusy,
+		observe.RDSOutcomeSkipped,
+		observe.RDSOutcomeFailed,
+		observe.RDSOutcomeTimeout,
+	} {
+		t.Run(outcome, func(t *testing.T) {
+			s := writerSnapshot(func(s *observe.Snapshot) {
+				s.Published.Writer.Desired.BackendHosts = []string{"db-2.abc.example"}
+				s.Published.Writer.Desired.ApplyMode = contract.ApplyModeReload
+				s.Published.Reader.Desired.BackendHosts = []string{"db-0.abc.example", "db-2.abc.example"}
+				switchedAt := metav1.NewTime(s.Now.Add(-time.Second))
+				s.Resource.Status.Failover = v1alpha1.FailoverStatus{
+					Phase:                 v1alpha1.FailoverWaiting,
+					OldWriter:             "db-1",
+					NewWriter:             "db-2",
+					SwitchedAt:            &switchedAt,
+					OldWriterCheckPending: true,
+				}
+				s.Discovery.Writer = "db-2"
+				s.Discovery.Readers = []string{"db-0", "db-1"}
+				s.Trigger.RDSImmediate = observe.RDSImmediateCore
+				s.RDS = observe.RDSObservation{Immediate: true, Outcome: outcome}
+				s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+			})
+
+			decision := Decide(s)
+			if decision.Report.Failover.OldWriterCheckPending || decision.Report.Failover.OldWriterDeleting {
+				t.Fatalf("unavailable immediate result changed durable check state: %+v", decision.Report.Failover)
+			}
+			if decision.Report.Failover.Phase != v1alpha1.FailoverSettling {
+				t.Fatalf("unavailable immediate result blocked monitor recovery: %+v", decision.Report.Failover)
+			}
+			if decision.Observation.RDSImmediate.Scope != observe.RDSImmediateNone {
+				t.Fatalf("unavailable immediate result requested a retry: %+v", decision.Observation.RDSImmediate)
+			}
+		})
+	}
+}
+
 func TestOpenFailoverWindowRequiresRepeatedThirdWriterBeforeSuperseding(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.Published.Writer.Desired.BackendHosts = []string{"db-2.abc.example"}
@@ -3033,7 +3130,7 @@ func TestBlueGreenImmediateOutcomeAlwaysConsumesAttempt(t *testing.T) {
 						RequestedAt:          metav1.NewTime(s.Now),
 					},
 				}
-				s.Trigger.RDSImmediateDue = true
+				s.Trigger.RDSImmediate = observe.RDSImmediateBlueGreen
 				s.RDS = observe.RDSObservation{Outcome: outcome, Immediate: true}
 			})
 			verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))

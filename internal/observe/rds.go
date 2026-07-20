@@ -473,12 +473,10 @@ func (d *RDSDiscovery) ObservePeriodicBatch(ctx context.Context, crs []v1alpha1.
 	return results
 }
 
-// ObserveBlueGreenImmediate performs the current-pass supplemental observation
-// for an already-open Blue/Green window. It uses the same ticket authority as
-// the periodic worker but the shorter immediate floor, and always includes the
-// Blue/Green describe because stale periodic state must not decide an active
-// switch.
-func (d *RDSDiscovery) ObserveBlueGreenImmediate(ctx context.Context, cr *v1alpha1.PgBouncerAurora) RDSObservation {
+// ObserveImmediate performs the current-pass supplemental observation using
+// the same ticket authority as the periodic worker and the shorter immediate
+// floor. Control decides whether the request also needs Blue/Green metadata.
+func (d *RDSDiscovery) ObserveImmediate(ctx context.Context, cr *v1alpha1.PgBouncerAurora, scope RDSImmediateScope) RDSObservation {
 	if cr == nil {
 		return RDSObservation{}
 	}
@@ -486,24 +484,7 @@ func (d *RDSDiscovery) ObserveBlueGreenImmediate(ctx context.Context, cr *v1alph
 	if floor <= 0 {
 		floor = DefaultRDSImmediateInterval
 	}
-	return d.observe(ctx, cr, floor, true, false, true)
-}
-
-// ObserveReaderAdmission makes the bounded metadata attempt for a healthy new
-// reader candidate. Reader admission is the only non-window path allowed to
-// request an immediate RDS read. Ticket denial is a fact, never a retry loop or
-// topology freeze.
-func (d *RDSDiscovery) ObserveReaderAdmission(ctx context.Context, cr *v1alpha1.PgBouncerAurora) RDSObservation {
-	if cr == nil {
-		return RDSObservation{}
-	}
-	floor := d.ImmediateInterval
-	if floor <= 0 {
-		floor = DefaultRDSImmediateInterval
-	}
-	// Admission needs instance metadata only. The normal window path remains
-	// the sole source that pays for a Blue/Green deployment describe.
-	return d.observe(ctx, cr, floor, false, true, false)
+	return d.observe(ctx, cr, floor, scope == RDSImmediateBlueGreen, false, true)
 }
 
 func (d *RDSDiscovery) observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora, floor time.Duration, includeBG, readerAdmission, immediate bool) RDSObservation {

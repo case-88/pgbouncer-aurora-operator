@@ -536,6 +536,27 @@ func TestSchedulerArmedObservationIsOneShot(t *testing.T) {
 	}
 }
 
+func TestSchedulerCoalescesImmediateRDSIntoOneBroadestRequest(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	key := types.NamespacedName{Namespace: "default", Name: "sample"}
+	s := &Scheduler{}
+	s.ArmObservation(key, observe.ObservationRequest{RDSImmediate: observe.RDSImmediateLaneRequest{
+		ObservationLaneRequest: observe.ObservationLaneRequest{NotBefore: now},
+		Scope:                  observe.RDSImmediateCore,
+	}})
+	s.ArmObservation(key, observe.ObservationRequest{RDSImmediate: observe.RDSImmediateLaneRequest{
+		ObservationLaneRequest: observe.ObservationLaneRequest{NotBefore: now},
+		Scope:                  observe.RDSImmediateBlueGreen,
+	}})
+
+	if trigger := s.TakeObservationTrigger(key, now); trigger.RDSImmediate != observe.RDSImmediateBlueGreen {
+		t.Fatalf("coalesced immediate scope = %v, want BlueGreen", trigger.RDSImmediate)
+	}
+	if trigger := s.TakeObservationTrigger(key, now); trigger.RDSImmediate != observe.RDSImmediateNone {
+		t.Fatalf("immediate request was not consumed once: %#v", trigger)
+	}
+}
+
 func TestSchedulerFullMonitorDominatesTargetOnlyRequest(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	key := types.NamespacedName{Namespace: "default", Name: "sample"}

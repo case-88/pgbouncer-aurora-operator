@@ -1213,12 +1213,46 @@ func TestRDSObserveImmediateFloorWhileWindowOpen(t *testing.T) {
 	}
 
 	cr.Status.BlueGreen.Source = "db-1.example"
-	if got := discovery.ObserveBlueGreenImmediate(context.Background(), cr); got.Outcome != RDSOutcomeSuccess {
+	if got := discovery.ObserveImmediate(context.Background(), cr, RDSImmediateBlueGreen); got.Outcome != RDSOutcomeSuccess {
 		t.Fatalf("an open window must apply the immediate floor: %+v", got)
 	}
 }
 
-func TestRDSObserveReaderAdmissionUsesImmediateFloor(t *testing.T) {
+func TestRDSObserveImmediateUsesRequestedScope(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	newAPI := func() *batchRDSAPI {
+		return &batchRDSAPI{clusters: []rdstypes.DBCluster{{
+			DBClusterIdentifier: aws.String("pg-poc"),
+			DBClusterArn:        aws.String("arn:aws:rds:ap-northeast-2:123456789012:cluster:pg-poc"),
+			DBClusterMembers: []rdstypes.DBClusterMember{{
+				DBInstanceIdentifier: aws.String("db-1"),
+				IsClusterWriter:      aws.Bool(true),
+			}},
+		}}, instances: []rdstypes.DBInstance{{DBInstanceIdentifier: aws.String("db-1")}}}
+	}
+
+	coreAPI := newAPI()
+	if got := rdsTestDiscovery(coreAPI, func() time.Time { return now }).ObserveImmediate(
+		context.Background(), rdsTestResource(), RDSImmediateCore,
+	); got.Outcome != RDSOutcomeSuccess {
+		t.Fatalf("core immediate observation = %+v", got)
+	}
+	if coreAPI.blueGreenCalls != 0 || coreAPI.clusterCalls != 1 || coreAPI.instanceCalls != 1 {
+		t.Fatalf("core immediate API calls = cluster:%d instance:%d bluegreen:%d", coreAPI.clusterCalls, coreAPI.instanceCalls, coreAPI.blueGreenCalls)
+	}
+
+	blueGreenAPI := newAPI()
+	if got := rdsTestDiscovery(blueGreenAPI, func() time.Time { return now }).ObserveImmediate(
+		context.Background(), rdsTestResource(), RDSImmediateBlueGreen,
+	); got.Outcome != RDSOutcomeSuccess {
+		t.Fatalf("blue/green immediate observation = %+v", got)
+	}
+	if blueGreenAPI.blueGreenCalls != 2 || blueGreenAPI.clusterCalls != 1 || blueGreenAPI.instanceCalls != 1 {
+		t.Fatalf("blue/green immediate API calls = cluster:%d instance:%d bluegreen:%d", blueGreenAPI.clusterCalls, blueGreenAPI.instanceCalls, blueGreenAPI.blueGreenCalls)
+	}
+}
+
+func TestRDSObserveCoreImmediateUsesImmediateFloor(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	api := &fakeRDSAPI{clusters: map[string]rdstypes.DBCluster{"pg-poc": {
 		DBClusterMembers: []rdstypes.DBClusterMember{{
@@ -1234,12 +1268,12 @@ func TestRDSObserveReaderAdmissionUsesImmediateFloor(t *testing.T) {
 		t.Fatalf("first observation must be granted: %+v", got)
 	}
 	now = now.Add(5 * time.Second)
-	got := discovery.ObserveReaderAdmission(context.Background(), cr)
-	if got.Outcome != RDSOutcomeSuccess || !got.ReaderAdmission {
-		t.Fatalf("reader admission must use the immediate floor: %+v", got)
+	got := discovery.ObserveImmediate(context.Background(), cr, RDSImmediateCore)
+	if got.Outcome != RDSOutcomeSuccess {
+		t.Fatalf("core immediate must use the immediate floor: %+v", got)
 	}
 	if got.BlueGreen.Checked {
-		t.Fatalf("reader admission must not run a Blue/Green describe: %+v", got.BlueGreen)
+		t.Fatalf("core immediate must not run a Blue/Green describe: %+v", got.BlueGreen)
 	}
 }
 
@@ -1297,7 +1331,7 @@ func TestObserveGreenProbeTwoStepVerifiesIP(t *testing.T) {
 		Hosts: monitor,
 		RDS:   rdsGreenView(rds),
 		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{
-			MonitorDue: true, RDSImmediateDue: true,
+			MonitorDue: true, RDSImmediate: RDSImmediateBlueGreen,
 		}},
 		Now: func() time.Time { return time.Unix(1752300000, 0) },
 	}
@@ -1670,7 +1704,7 @@ func TestPlanGreenProbesUsesAllTargetSQLMembersForFastScope(t *testing.T) {
 // rdsGreenView wraps a static green view as a window RDS observer.
 type staticRDS struct{ observation RDSObservation }
 
-func (s staticRDS) ObserveBlueGreenImmediate(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
+func (s staticRDS) ObserveImmediate(context.Context, *v1alpha1.PgBouncerAurora, RDSImmediateScope) RDSObservation {
 	return s.observation
 }
 
@@ -1679,7 +1713,7 @@ type countingWindowRDS struct {
 	calls       int
 }
 
-func (r *countingWindowRDS) ObserveBlueGreenImmediate(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
+func (r *countingWindowRDS) ObserveImmediate(context.Context, *v1alpha1.PgBouncerAurora, RDSImmediateScope) RDSObservation {
 	r.calls++
 	return r.observation
 }
@@ -1689,7 +1723,7 @@ type blockingWindowRDS struct {
 	release <-chan struct{}
 }
 
-func (r blockingWindowRDS) ObserveBlueGreenImmediate(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
+func (r blockingWindowRDS) ObserveImmediate(context.Context, *v1alpha1.PgBouncerAurora, RDSImmediateScope) RDSObservation {
 	close(r.started)
 	<-r.release
 	return RDSObservation{Outcome: RDSOutcomeTimeout, Immediate: true}
@@ -1727,10 +1761,10 @@ func TestObserveStartsGreenProbeBeforeImmediateReturns(t *testing.T) {
 		Hosts: monitor,
 		RDS:   rds,
 		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{
-			MonitorDue:      true,
-			RDSImmediateDue: true,
-			MonitorScope:    MonitorScopeTargetsOnly,
-			MonitorTargets:  map[string]string{"db-blue": "db-blue.example"},
+			MonitorDue:     true,
+			RDSImmediate:   RDSImmediateBlueGreen,
+			MonitorScope:   MonitorScopeTargetsOnly,
+			MonitorTargets: map[string]string{"db-blue": "db-blue.example"},
 		}},
 		Now: func() time.Time { return time.Unix(1752300000, 0) },
 	}
@@ -1816,7 +1850,7 @@ func TestObserveRDSWindowBoundary(t *testing.T) {
 		}}
 		observer := Observer{
 			RDS:                 rds,
-			ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{RDSImmediateDue: true}},
+			ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{RDSImmediate: RDSImmediateBlueGreen}},
 			Now:                 func() time.Time { return now },
 		}
 		snapshot, err := observer.Observe(context.Background(), cr)
@@ -1843,7 +1877,7 @@ func TestObserveRDSWindowBoundary(t *testing.T) {
 	})
 }
 
-func rdsGreenView(*fakeRDSAPI) BlueGreenRDSObserver {
+func rdsGreenView(*fakeRDSAPI) ImmediateRDSObserver {
 	return staticRDS{observation: RDSObservation{
 		Outcome: RDSOutcomeSuccess,
 		BlueGreen: BlueGreenObservation{
@@ -1858,20 +1892,13 @@ func rdsGreenView(*fakeRDSAPI) BlueGreenRDSObserver {
 }
 
 type readerAdmissionRDS struct {
-	window         RDSObservation
 	admission      RDSObservation
 	admissionCalls int
 }
 
-func (r *readerAdmissionRDS) ObserveBlueGreenImmediate(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
-	return r.window
-}
-
-func (r *readerAdmissionRDS) ObserveReaderAdmission(context.Context, *v1alpha1.PgBouncerAurora) RDSObservation {
+func (r *readerAdmissionRDS) ObserveImmediate(context.Context, *v1alpha1.PgBouncerAurora, RDSImmediateScope) RDSObservation {
 	r.admissionCalls++
-	out := r.admission
-	out.ReaderAdmission = true
-	return out
+	return r.admission
 }
 
 type readerAdmissionSQL struct{}
@@ -1895,7 +1922,7 @@ func (readerAdmissionMonitor) Check(context.Context, *v1alpha1.PgBouncerAurora, 
 	}}
 }
 
-func newReaderAdmissionObserver(t *testing.T, rds BlueGreenRDSObserver, now time.Time) (Observer, *v1alpha1.PgBouncerAurora) {
+func newReaderAdmissionObserver(t *testing.T, rds ImmediateRDSObserver, now time.Time) (Observer, *v1alpha1.PgBouncerAurora) {
 	t.Helper()
 	cr := rdsTestResource()
 	cr.Name = "sample"

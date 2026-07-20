@@ -394,9 +394,9 @@ func (s *Scheduler) TakeObservationTrigger(key types.NamespacedName, now time.Ti
 		trigger.TargetDiscoveryDue = true
 		request.TargetDiscovery = observe.ObservationLaneRequest{}
 	}
-	if laneDue(request.RDSImmediate, now) {
-		trigger.RDSImmediateDue = true
-		request.RDSImmediate = observe.ObservationLaneRequest{}
+	if laneDue(request.RDSImmediate.ObservationLaneRequest, now) {
+		trigger.RDSImmediate = request.RDSImmediate.Scope
+		request.RDSImmediate = observe.RDSImmediateLaneRequest{}
 	}
 	if laneDue(request.Monitor.ObservationLaneRequest, now) {
 		mergeMonitorTrigger(&trigger, request.Monitor.Scope, request.Monitor.Targets)
@@ -422,7 +422,7 @@ func (s *Scheduler) ArmObservation(key types.NamespacedName, request observe.Obs
 	scheduled := s.observationSchedule[key]
 	scheduled.Discovery = earlierLane(scheduled.Discovery, request.Discovery)
 	scheduled.TargetDiscovery = earlierLane(scheduled.TargetDiscovery, request.TargetDiscovery)
-	scheduled.RDSImmediate = earlierLane(scheduled.RDSImmediate, request.RDSImmediate)
+	scheduled.RDSImmediate = scheduled.RDSImmediate.Merge(request.RDSImmediate)
 	if !request.Monitor.NotBefore.IsZero() {
 		if scheduled.Monitor.NotBefore.IsZero() {
 			scheduled.Monitor.Scope = request.Monitor.Scope
@@ -600,7 +600,7 @@ func observationRequestDue(request observe.ObservationRequest, now time.Time) bo
 	return laneDue(request.Discovery, now) ||
 		laneDue(request.TargetDiscovery, now) ||
 		laneDue(request.Monitor.ObservationLaneRequest, now) ||
-		laneDue(request.RDSImmediate, now)
+		laneDue(request.RDSImmediate.ObservationLaneRequest, now)
 }
 
 func dueAt(last, now time.Time, interval time.Duration) bool {

@@ -222,23 +222,35 @@ func selectTopologyTransition(writer WriterVerdict, readers ReaderVerdict, reade
 // writerObservationRequest converts an active failover tick into a full
 // monitor request.
 func writerObservationRequest(now time.Time, writer WriterVerdict) ObservationRequest {
-	if writer.Tick <= 0 {
+	requestRDS := writer.OldWriterCheckPending && writer.Phase == v1alpha1.FailoverWaiting
+	if writer.Tick <= 0 && !requestRDS {
 		return ObservationRequest{}
 	}
-	request := ObservationRequest{
-		Monitor: observe.MonitorLaneRequest{
+	request := ObservationRequest{}
+	if writer.Tick > 0 {
+		request.Monitor = observe.MonitorLaneRequest{
 			ObservationLaneRequest: observationLane(now, writer.Tick),
 			Scope:                  observe.MonitorScopeFull,
-		},
+		}
 	}
 	if writer.Phase == v1alpha1.FailoverDetected {
 		request.Discovery = observationLane(now, writer.Tick)
+	}
+	if requestRDS {
+		request.RDSImmediate = rdsImmediateLane(now, 0, observe.RDSImmediateCore)
 	}
 	return request
 }
 
 func observationLane(now time.Time, after time.Duration) observe.ObservationLaneRequest {
 	return observe.ObservationLaneRequest{NotBefore: now.Add(after)}
+}
+
+func rdsImmediateLane(now time.Time, after time.Duration, scope observe.RDSImmediateScope) observe.RDSImmediateLaneRequest {
+	return observe.RDSImmediateLaneRequest{
+		ObservationLaneRequest: observationLane(now, after),
+		Scope:                  scope,
+	}
 }
 
 // mergeObservationRequests keeps an independent earliest due time per lane.
@@ -248,7 +260,7 @@ func mergeObservationRequests(requests ...ObservationRequest) ObservationRequest
 	for _, request := range requests {
 		merged.Discovery = earlierObservationLane(merged.Discovery, request.Discovery)
 		merged.TargetDiscovery = earlierObservationLane(merged.TargetDiscovery, request.TargetDiscovery)
-		merged.RDSImmediate = earlierObservationLane(merged.RDSImmediate, request.RDSImmediate)
+		merged.RDSImmediate = merged.RDSImmediate.Merge(request.RDSImmediate)
 		if !request.Monitor.NotBefore.IsZero() {
 			if merged.Monitor.NotBefore.IsZero() {
 				merged.Monitor.Scope = request.Monitor.Scope
