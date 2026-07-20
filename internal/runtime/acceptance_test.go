@@ -1197,10 +1197,10 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletionError(t *testing.T) {
 	world := steadyWorld()
 	for name, check := range map[string]observe.HostCheck{
-		"g-0": {Reachable: true, ReadOnly: true, InRecovery: true, Address: "192.0.2.10", Port: 5432, AddressVerified: true},
-		"g-1": {Reachable: true, ReadOnly: true, InRecovery: true, Address: "192.0.2.11", Port: 5432, AddressVerified: true},
-		"g-2": {Reachable: true, ReadOnly: true, InRecovery: true, Address: "192.0.2.12", Port: 5432, AddressVerified: true},
-		"g-3": {Reachable: true, Address: "192.0.2.13", Port: 5432, AddressVerified: true},
+		"g-0": {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "g-0", Address: "192.0.2.10", Port: 5432, AddressVerified: true},
+		"g-1": {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "g-1", Address: "192.0.2.11", Port: 5432, AddressVerified: true},
+		"g-2": {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "g-2", Address: "192.0.2.12", Port: 5432, AddressVerified: true},
+		"g-3": {Reachable: true, Identity: "g-3", Address: "192.0.2.13", Port: 5432, AddressVerified: true},
 	} {
 		world.monitor.Hosts[name] = check
 	}
@@ -1424,12 +1424,12 @@ func TestAcceptanceBlueGreenReaderCoordinateFallsBackAndRecovers(t *testing.T) {
 	h := newHarness(t, world)
 	recorder := &endpointRecordingMonitor{source: world, endpointChecks: map[string]map[string]observe.HostCheck{
 		"g-reader": {
-			"g-reader.example": {Reachable: true, ReadOnly: true, InRecovery: true, Address: "192.0.2.10", Port: 5432},
-			"192.0.2.10":       {Reachable: true, ReadOnly: true, InRecovery: true, Address: "192.0.2.10", Port: 5432},
+			"g-reader.example": {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "g-reader", Address: "192.0.2.10", Port: 5432},
+			"192.0.2.10":       {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "g-reader", Address: "192.0.2.10", Port: 5432},
 		},
 		"g-writer": {
-			"g-writer.example": {Reachable: true, Address: "192.0.2.11", Port: 5432},
-			"192.0.2.11":       {Reachable: true, Address: "192.0.2.11", Port: 5432},
+			"g-writer.example": {Reachable: true, Identity: "g-writer", Address: "192.0.2.11", Port: 5432},
+			"192.0.2.11":       {Reachable: true, Identity: "g-writer", Address: "192.0.2.11", Port: 5432},
 		},
 	}}
 	h.reconciler.Observer.Hosts = recorder
@@ -1495,10 +1495,10 @@ func TestAcceptanceBlueGreenReaderCoordinateFallsBackAndRecovers(t *testing.T) {
 	// DNS probing discovers a new server address. The demoted coordinate waits
 	// through the recovery floor before re-pinning the wire to that IP.
 	recorder.endpointChecks["g-reader"]["g-reader.example"] = observe.HostCheck{
-		Reachable: true, ReadOnly: true, InRecovery: true, Address: "192.0.2.20", Port: 5432,
+		Reachable: true, ReadOnly: true, InRecovery: true, Identity: "g-reader", Address: "192.0.2.20", Port: 5432,
 	}
 	recorder.endpointChecks["g-reader"]["192.0.2.20"] = observe.HostCheck{
-		Reachable: true, ReadOnly: true, InRecovery: true, Address: "192.0.2.20", Port: 5432,
+		Reachable: true, ReadOnly: true, InRecovery: true, Identity: "g-reader", Address: "192.0.2.20", Port: 5432,
 	}
 	for pass, second := range []int64{18, 24, 25} {
 		h.setNow(time.Unix(1752300000+second, 0))

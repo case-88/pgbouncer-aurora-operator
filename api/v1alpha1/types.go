@@ -614,9 +614,9 @@ const (
 )
 
 // BlueGreenCoordinatePhase is the durable active-coordinate state for one
-// green instance. DNSUnverified performs the one-time DNS -> direct-IP
-// verification, IPVerified probes only the verified address, and DNSFallback
-// stays on the endpoint until RDS changes the pair's physical identity.
+// member. DNSUnverified awaits a verified direct coordinate, IPVerified keeps
+// the committed IP primary, and DNSFallback bridges through the SQL-derived
+// endpoint until monitor recovery or a replacement candidate is confirmed.
 // +kubebuilder:validation:Enum=DNSUnverified;IPVerified;DNSFallback
 type BlueGreenCoordinatePhase string
 

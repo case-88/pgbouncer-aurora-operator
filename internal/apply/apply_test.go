@@ -135,6 +135,7 @@ func TestSaveControlCheckpointStoresDiscoveryFactsIdempotently(t *testing.T) {
 		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).WithObjects(cr).Build()
 	canonicalAt := metav1.NewTime(time.Unix(2000, 0))
 	targetAt := metav1.NewTime(time.Unix(3000, 0))
+	candidateAt := metav1.NewTime(time.Unix(4000, 0))
 	checkpoint := control.ControlCheckpoint{
 		LastDiscovery: v1alpha1.DiscoveryStatus{
 			Writer: "db-1", Readers: []string{"db-2"},
@@ -149,6 +150,24 @@ func TestSaveControlCheckpointStoresDiscoveryFactsIdempotently(t *testing.T) {
 				Endpoints: map[string]string{"green-writer": "green-writer.example"},
 				Port:      5432, ObservedAt: &targetAt,
 			},
+			Coordinates: &v1alpha1.BlueGreenCoordinateSetStatus{Members: []v1alpha1.BlueGreenMemberCoordinateStatus{{
+				DeploymentIdentifier: "bgd-target-1",
+				Lane:                 v1alpha1.BlueGreenLaneTarget,
+				ObservedLabel:        "green-writer",
+				Address:              "192.0.2.10",
+				Port:                 5432,
+				ActiveCoordinate:     "192.0.2.10",
+				Candidate: &v1alpha1.BlueGreenCoordinateCandidateStatus{
+					ObservedLabel:   "green-writer",
+					Address:         "192.0.2.20",
+					Port:            5432,
+					FirstObservedAt: candidateAt,
+					Gate: v1alpha1.BlueGreenCandidateGateStatus{
+						SuccessStreak:   1,
+						SucceedingSince: &candidateAt,
+					},
+				},
+			}}},
 		},
 	}
 	if err := SaveControlCheckpoint(ctx, c, cr, checkpoint); err != nil {
@@ -160,7 +179,9 @@ func TestSaveControlCheckpointStoresDiscoveryFactsIdempotently(t *testing.T) {
 	}
 	version := got.ResourceVersion
 	if got.Status.Topology.LastDiscovery.Writer != "db-1" ||
-		got.Status.BlueGreen.TargetDiscovery == nil || got.Status.BlueGreen.TargetDiscovery.Writer != "green-writer" {
+		got.Status.BlueGreen.TargetDiscovery == nil || got.Status.BlueGreen.TargetDiscovery.Writer != "green-writer" ||
+		got.Status.BlueGreen.Coordinates == nil || got.Status.BlueGreen.Coordinates.Members[0].Candidate == nil ||
+		got.Status.BlueGreen.Coordinates.Members[0].Candidate.Gate.SuccessStreak != 1 {
 		t.Fatalf("checkpoint facts = %+v", got.Status)
 	}
 	if err := SaveControlCheckpoint(ctx, c, cr, checkpoint); err != nil {

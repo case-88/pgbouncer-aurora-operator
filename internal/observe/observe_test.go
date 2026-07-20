@@ -1287,9 +1287,9 @@ func (m *scriptedMonitor) Check(_ context.Context, _ *v1alpha1.PgBouncerAurora, 
 // the name in control).
 func TestObserveGreenProbeTwoStepVerifiesIP(t *testing.T) {
 	monitor := &scriptedMonitor{answers: map[string]HostCheck{
-		"g-1.example": {Reachable: true, ReadOnly: true, InRecovery: true, Address: "10.0.0.42"},
-		"10.0.0.42":   {Reachable: true, ReadOnly: true, InRecovery: true, Address: "10.0.0.42"},
-		"g-2.example": {Reachable: true, ReadOnly: true, InRecovery: true, Address: "10.0.0.99"},
+		"g-1.example": {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "g-1", Address: "10.0.0.42", Port: 5432},
+		"10.0.0.42":   {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "g-1", Address: "10.0.0.42", Port: 5432},
+		"g-2.example": {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "g-2", Address: "10.0.0.99", Port: 5432},
 		// 10.0.0.99 unanswered: reachable by name, not by direct IP.
 	}}
 	rds := &fakeRDSAPI{}
@@ -1383,7 +1383,7 @@ func TestObserveKeepsCanonicalAndTargetMonitorLanesSeparate(t *testing.T) {
 
 func TestObserveGreenProbeUsesDurableDirectIPOnly(t *testing.T) {
 	monitor := &scriptedMonitor{answers: map[string]HostCheck{
-		"10.0.0.42": {Reachable: true, ReadOnly: true, InRecovery: true, Address: "10.0.0.42"},
+		"10.0.0.42": {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "g-1", Address: "10.0.0.42", Port: 5432},
 	}}
 	cr := rdsTestResource()
 	setTargetDiscoveryCheckpoint(cr, "g-1", nil, map[string]string{"g-1": "g-1.example"})
@@ -1394,7 +1394,7 @@ func TestObserveGreenProbeUsesDurableDirectIPOnly(t *testing.T) {
 	}}
 
 	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, MonitorScopeFull)
-	if check := got.Hosts["g-1"]; !check.Reachable || !check.AddressVerified {
+	if check := got.Monitor.Hosts["g-1"]; !check.Reachable || !check.AddressVerified {
 		t.Fatalf("the durable direct IP must remain the verified active coordinate: %+v", check)
 	}
 	if len(monitor.dialed) != 1 || !reflect.DeepEqual(monitor.dialed[0], []string{"10.0.0.42"}) {
@@ -1420,7 +1420,7 @@ func TestObserveGreenProbeUsesDurableDNSFallbackOnly(t *testing.T) {
 	// promote to a verified IP. It probes DNS, then attempts the revealed IP as
 	// a recovery check — a member on DNS fallback keeps trying to regain direct
 	// IP each pass.
-	if check := got.Hosts["g-1"]; !check.Reachable || check.AddressVerified {
+	if check := got.Monitor.Hosts["g-1"]; !check.Reachable || check.AddressVerified {
 		t.Fatalf("DNS fallback must stay reachable without promoting the observed IP: %+v", check)
 	}
 	if len(monitor.dialed) != 2 || !reflect.DeepEqual(monitor.dialed[0], []string{"g-1.example"}) ||
@@ -1431,7 +1431,7 @@ func TestObserveGreenProbeUsesDurableDNSFallbackOnly(t *testing.T) {
 
 func TestObserveGreenProbeKeepsVerifiedCoordinateAcrossRDSDBIChange(t *testing.T) {
 	monitor := &scriptedMonitor{answers: map[string]HostCheck{
-		"10.0.0.42": {Reachable: true, ReadOnly: true, InRecovery: true, Address: "10.0.0.42"},
+		"10.0.0.42": {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "g-1", Address: "10.0.0.42", Port: 5432},
 	}}
 	cr := rdsTestResource()
 	setTargetDiscoveryCheckpoint(cr, "g-1", nil, map[string]string{"g-1": "g-1.example"})
@@ -1443,11 +1443,89 @@ func TestObserveGreenProbeKeepsVerifiedCoordinateAcrossRDSDBIChange(t *testing.T
 		ActiveCoordinate: "10.0.0.42", CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
 	}}
 	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, MonitorScopeFull)
-	if check := got.Hosts["g-1"]; !check.AddressVerified || check.Address != "10.0.0.42" {
+	if check := got.Monitor.Hosts["g-1"]; !check.AddressVerified || check.Address != "10.0.0.42" {
 		t.Fatalf("RDS DBI metadata must not reset the SQL coordinate: %+v", check)
 	}
 	if len(monitor.dialed) != 1 || !reflect.DeepEqual(monitor.dialed[0], []string{"10.0.0.42"}) {
 		t.Fatalf("RDS DBI change must keep one direct-IP probe: %v", monitor.dialed)
+	}
+}
+
+func TestObserveGreenProbeKeepsActiveAndCandidateFactsSeparate(t *testing.T) {
+	monitor := &scriptedMonitor{answers: map[string]HostCheck{
+		"10.0.0.42":   {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "g-1", Address: "10.0.0.42", Port: 5432},
+		"10.0.0.99":   {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "g-1", Address: "10.0.0.99", Port: 5432},
+		"g-1.example": {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "g-1", Address: "10.0.0.42", Port: 5432},
+	}}
+	cr := rdsTestResource()
+	setTargetDiscoveryCheckpoint(cr, "g-1", nil, map[string]string{"g-1": "g-1.example"})
+	firstSeen := metav1.NewTime(time.Unix(1752300000, 0))
+	cr.Status.BlueGreen.Coordinates = &v1alpha1.BlueGreenCoordinateSetStatus{Members: []v1alpha1.BlueGreenMemberCoordinateStatus{{
+		DeploymentIdentifier: "bgd-probe-1",
+		Lane:                 v1alpha1.BlueGreenLaneTarget,
+		ObservedLabel:        "g-1",
+		Endpoint:             "g-1.example",
+		Address:              "10.0.0.42",
+		Port:                 5432,
+		ActiveCoordinate:     "10.0.0.42",
+		CoordinatePhase:      v1alpha1.BlueGreenCoordinateIPVerified,
+		Candidate: &v1alpha1.BlueGreenCoordinateCandidateStatus{
+			ObservedLabel:   "g-1",
+			Endpoint:        "g-1.example",
+			Address:         "10.0.0.99",
+			Port:            5432,
+			FirstObservedAt: firstSeen,
+		},
+	}}}
+
+	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, MonitorScopeFull)
+	member := got.Coordinates.Hosts["g-1"]
+	if !member.Active.Checked || !member.Active.Check.Reachable || member.Active.Dialed != "10.0.0.42" {
+		t.Fatalf("active probe fact missing: %+v", member.Active)
+	}
+	if !member.Candidate.Checked || !member.Candidate.Check.Reachable || member.Candidate.Dialed != "10.0.0.99" {
+		t.Fatalf("candidate probe fact missing: %+v", member.Candidate)
+	}
+	if !member.DNS.Checked || !member.Discovered.Checked || member.Discovered.Dialed != "10.0.0.42" {
+		t.Fatalf("candidate overlap must retain the DNS-selected coordinate fact: %+v", member)
+	}
+	if check := got.Monitor.Hosts["g-1"]; check.Address != "10.0.0.42" {
+		t.Fatalf("compatibility monitor must continue to prefer the committed active coordinate: %+v", check)
+	}
+	if len(monitor.dialed) != 3 {
+		t.Fatalf("active, candidate, and DNS proposal must each be checked once: %v", monitor.dialed)
+	}
+}
+
+func TestObserveGreenProbeRejectsMismatchedDirectCoordinate(t *testing.T) {
+	monitor := &scriptedMonitor{answers: map[string]HostCheck{
+		"10.0.0.42":   {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "another-member", Address: "10.0.0.42", Port: 5432},
+		"g-1.example": {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "g-1", Address: "10.0.0.43", Port: 5432},
+		"10.0.0.43":   {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "g-1", Address: "10.0.0.43", Port: 5432},
+	}}
+	cr := rdsTestResource()
+	setTargetDiscoveryCheckpoint(cr, "g-1", nil, map[string]string{"g-1": "g-1.example"})
+	cr.Status.BlueGreen.Coordinates = &v1alpha1.BlueGreenCoordinateSetStatus{Members: []v1alpha1.BlueGreenMemberCoordinateStatus{{
+		DeploymentIdentifier: "bgd-probe-1",
+		Lane:                 v1alpha1.BlueGreenLaneTarget,
+		ObservedLabel:        "g-1",
+		Endpoint:             "g-1.example",
+		Address:              "10.0.0.42",
+		Port:                 5432,
+		ActiveCoordinate:     "10.0.0.42",
+		CoordinatePhase:      v1alpha1.BlueGreenCoordinateIPVerified,
+	}}}
+
+	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, MonitorScopeFull)
+	member := got.Coordinates.Hosts["g-1"]
+	if member.Active.Check.AddressVerified {
+		t.Fatalf("a direct dial that reports another address must not verify the active coordinate: %+v", member.Active)
+	}
+	if !member.Discovered.Check.AddressVerified || member.Discovered.Check.Address != "10.0.0.43" {
+		t.Fatalf("DNS-discovered replacement must be independently verified: %+v", member.Discovered)
+	}
+	if check := got.Monitor.Hosts["g-1"]; !check.AddressVerified || check.Address != "10.0.0.43" {
+		t.Fatalf("the merged compatibility check must expose the verified replacement: %+v", check)
 	}
 }
 

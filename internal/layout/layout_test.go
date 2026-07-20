@@ -36,6 +36,8 @@ var fixed = []string{
 	"internal/contract/contract.go",
 	"internal/contract/contract_test.go",
 	"internal/control/bluegreen.go",
+	"internal/control/bluegreen_coordinate.go",
+	"internal/control/bluegreen_coordinate_test.go",
 	"internal/control/bluegreen_snapshot.go",
 	"internal/control/control.go",
 	"internal/control/control_test.go",

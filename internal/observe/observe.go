@@ -342,7 +342,7 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	if o.Hosts != nil && trigger.MonitorDue {
 		go func() { monitorDone <- o.monitor(ctx, cr, trigger.MonitorScope, trigger.MonitorTargets) }()
 	}
-	greenDone := make(chan MonitorObservation, 1)
+	greenDone := make(chan greenProbeResult, 1)
 	greenStarted := false
 	if o.Hosts != nil && trigger.MonitorDue {
 		if greenProbeTargets(cr, trigger.MonitorScope) > 0 {
@@ -385,11 +385,15 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 		s.CanonicalMonitor = <-monitorDone
 		s.Monitor = copyMonitorObservation(s.CanonicalMonitor)
 		if greenStarted {
-			s.BlueGreenTargetMonitor = <-greenDone
+			green := <-greenDone
+			s.BlueGreenTargetMonitor = green.Monitor
+			s.BlueGreenCoordinateMonitor = green.Coordinates
 		} else {
 			// A first immediate observation may supply green coordinates that did
 			// not exist when the parallel lanes started.
-			s.BlueGreenTargetMonitor = o.probeGreen(ctx, cr, trigger.MonitorScope)
+			green := o.probeGreen(ctx, cr, trigger.MonitorScope)
+			s.BlueGreenTargetMonitor = green.Monitor
+			s.BlueGreenCoordinateMonitor = green.Coordinates
 		}
 		mergeMonitorObservation(&s.Monitor, s.BlueGreenTargetMonitor)
 	}
@@ -1056,8 +1060,9 @@ func (o Observer) monitor(ctx context.Context, cr *v1alpha1.PgBouncerAurora, sco
 // never drops a member whose IP still answers, and a relocated IP is
 // rediscovered through the DNS probe.
 type greenProbeCoords struct {
-	ip  string
-	dns string
+	ip        string
+	candidate string
+	dns       string
 }
 
 type greenProbePlan struct {
@@ -1072,17 +1077,25 @@ func greenProbeTargets(cr *v1alpha1.PgBouncerAurora, scope MonitorScope) int {
 }
 
 // planGreenProbes pairs each green member's cached verified IP with its DNS
-// endpoint. SQL target discovery is the only membership and role source; the
-// DNS endpoint is composed from the SQL server_id every pass (cheap and
-// idempotent), and the IP is the last verified Address carried by NAME in the
-// durable coordinate — independent of the endpoint, so a rename does not reset
-// it. The IP is empty only on the first pass or after a name change, when the
-// DNS probe rediscovers it.
+// endpoint. SQL target discovery is the only membership and role source. The
+// lifecycle coordinate supplies active/candidate IPs for the same deployment
+// and target lane; the legacy name-keyed projection is only a G7 migration
+// fallback. A new alias therefore starts at DNS and control joins it back to a
+// prior physical coordinate only after identity and role verification.
 func planGreenProbes(cr *v1alpha1.PgBouncerAurora, scope MonitorScope) greenProbePlan {
 	plan := greenProbePlan{probes: map[string]greenProbeCoords{}}
 	instances, writer, ok := targetDiscoveryMembers(cr)
 	if !ok {
 		return plan
+	}
+	current := make(map[string]v1alpha1.BlueGreenMemberCoordinateStatus)
+	if coordinates := cr.Status.BlueGreen.Coordinates; coordinates != nil {
+		for _, coordinate := range coordinates.Members {
+			if coordinate.DeploymentIdentifier == cr.Status.BlueGreen.DeploymentIdentifier &&
+				coordinate.Lane == v1alpha1.BlueGreenLaneTarget {
+				current[coordinate.ObservedLabel] = coordinate
+			}
+		}
 	}
 	prior := make(map[string]v1alpha1.BlueGreenTargetCoordinateStatus, len(cr.Status.BlueGreen.TargetCoordinates))
 	for _, coordinate := range cr.Status.BlueGreen.TargetCoordinates {
@@ -1098,12 +1111,23 @@ func planGreenProbes(cr *v1alpha1.PgBouncerAurora, scope MonitorScope) greenProb
 			continue
 		}
 		coords := greenProbeCoords{dns: instance.Endpoint}
+		if coordinate, ok := current[name]; ok {
+			if coordinate.CoordinatePhase == v1alpha1.BlueGreenCoordinateIPVerified &&
+				coordinate.Address != "" && coordinate.ActiveCoordinate == coordinate.Address {
+				coords.ip = coordinate.Address
+			}
+			if coordinate.Candidate != nil && coordinate.Candidate.Address != "" && coordinate.Candidate.Address != coords.ip {
+				coords.candidate = coordinate.Candidate.Address
+			}
+		}
 		// Only a verified IP is dialed first. A DNSFallback/DNSUnverified member
 		// re-discovers its IP through the DNS probe each pass, so it does not
 		// keep redialing an IP that already failed.
-		if coordinate, ok := prior[name]; ok &&
-			coordinate.CoordinatePhase == v1alpha1.BlueGreenCoordinateIPVerified && coordinate.ActiveCoordinate != "" {
-			coords.ip = coordinate.ActiveCoordinate
+		if coords.ip == "" {
+			if coordinate, ok := prior[name]; ok &&
+				coordinate.CoordinatePhase == v1alpha1.BlueGreenCoordinateIPVerified && coordinate.ActiveCoordinate != "" {
+				coords.ip = coordinate.ActiveCoordinate
+			}
 		}
 		plan.probes[name] = coords
 	}
@@ -1162,10 +1186,15 @@ func targetDiscoveryMembers(cr *v1alpha1.PgBouncerAurora) (map[string]RDSInstanc
 // merged HostCheck is reachable when either coordinate answers. This separates
 // "which coordinate is live" from "is the member alive" without paying for a
 // DNS probe on every healthy-IP pass.
-func (o Observer) probeGreen(ctx context.Context, cr *v1alpha1.PgBouncerAurora, scope MonitorScope) MonitorObservation {
+type greenProbeResult struct {
+	Monitor     MonitorObservation
+	Coordinates BlueGreenCoordinateMonitorObservation
+}
+
+func (o Observer) probeGreen(ctx context.Context, cr *v1alpha1.PgBouncerAurora, scope MonitorScope) greenProbeResult {
 	plan := planGreenProbes(cr, scope)
 	if len(plan.probes) == 0 {
-		return MonitorObservation{}
+		return greenProbeResult{}
 	}
 
 	// Round 1: every cached verified IP, probed together for concurrency.
@@ -1180,11 +1209,37 @@ func (o Observer) probeGreen(ctx context.Context, cr *v1alpha1.PgBouncerAurora, 
 		ipResults = o.Hosts.Check(ctx, cr, ipTargets, plan.port)
 	}
 
+	// A persisted replacement candidate is checked independently from the active
+	// IP. This keeps both realities observable until control atomically commits or
+	// drops the candidate; one merged HostCheck cannot represent that overlap.
+	candidateTargets := map[string]string{}
+	for name, coords := range plan.probes {
+		if coords.candidate != "" {
+			candidateTargets[name] = coords.candidate
+		}
+	}
+	var candidateResults MonitorObservation
+	if len(candidateTargets) > 0 {
+		candidateResults = o.Hosts.Check(ctx, cr, candidateTargets, plan.port)
+	}
+
 	// Round 2: the DNS endpoint for every member whose cached IP was absent or
 	// failed. Its inet_server_addr reveals the member's current IP.
 	dnsTargets := map[string]string{}
 	for name, coords := range plan.probes {
-		if ip, ok := ipResults.Hosts[name]; ok && ip.Reachable {
+		// A candidate remains a proposal only while the SQL-derived DNS endpoint
+		// still points at it. Keep sampling DNS during the overlap even when both
+		// direct coordinates answer, so old/new DNS alternation resets continuity.
+		if coords.candidate != "" {
+			if coords.dns != "" {
+				dnsTargets[name] = coords.dns
+			}
+			continue
+		}
+		if ip, ok := ipResults.Hosts[name]; ok && directCoordinateVerified(name, coords.ip, plan.port, ip) {
+			continue
+		}
+		if candidate, ok := candidateResults.Hosts[name]; ok && directCoordinateVerified(name, coords.candidate, plan.port, candidate) {
 			continue
 		}
 		if coords.dns != "" {
@@ -1201,10 +1256,14 @@ func (o Observer) probeGreen(ctx context.Context, cr *v1alpha1.PgBouncerAurora, 
 	// this same pass rather than waiting a pass to try the new IP.
 	verifyTargets := map[string]string{}
 	for name := range plan.probes {
-		if ip, ok := ipResults.Hosts[name]; ok && ip.Reachable {
-			continue
-		}
+		coords := plan.probes[name]
 		if dns, ok := dnsResults.Hosts[name]; ok && dns.Reachable && dns.Address != "" {
+			if ip, found := ipResults.Hosts[name]; found && dns.Address == coords.ip && directCoordinateVerified(name, coords.ip, plan.port, ip) {
+				continue
+			}
+			if candidate, found := candidateResults.Hosts[name]; found && dns.Address == coords.candidate && directCoordinateVerified(name, coords.candidate, plan.port, candidate) {
+				continue
+			}
 			verifyTargets[name] = dns.Address
 		}
 	}
@@ -1217,35 +1276,73 @@ func (o Observer) probeGreen(ctx context.Context, cr *v1alpha1.PgBouncerAurora, 
 	// wire; only the DNS name reachable is a DNS fallback carrying the observed
 	// IP for next pass; neither reachable is left to the health verdict.
 	out := MonitorObservation{Ran: true, Hosts: map[string]HostCheck{}}
+	coordinates := BlueGreenCoordinateMonitorObservation{
+		Ran:   true,
+		Hosts: map[string]BlueGreenMemberCoordinateObservation{},
+	}
 	for name := range plan.probes {
+		coords := plan.probes[name]
 		ipCheck, ipOK := ipResults.Hosts[name]
-		if ipOK && ipCheck.Reachable {
+		candidateCheck, candidateOK := candidateResults.Hosts[name]
+		dnsCheck, dnsOK := dnsResults.Hosts[name]
+		verifiedCheck, verifiedOK := verifyResults.Hosts[name]
+		activeVerified := ipOK && directCoordinateVerified(name, coords.ip, plan.port, ipCheck)
+		candidateVerified := candidateOK && directCoordinateVerified(name, coords.candidate, plan.port, candidateCheck)
+		discoveredCheck, discoveredOK := verifiedCheck, verifiedOK
+		if dnsOK && dnsCheck.Reachable {
+			switch {
+			case dnsCheck.Address == coords.ip && activeVerified:
+				discoveredCheck, discoveredOK = ipCheck, true
+			case dnsCheck.Address == coords.candidate && candidateVerified:
+				discoveredCheck, discoveredOK = candidateCheck, true
+			}
+		}
+		discoveredVerified := discoveredOK && directCoordinateVerified(name, dnsCheck.Address, plan.port, discoveredCheck)
+		coordinate := BlueGreenMemberCoordinateObservation{
+			Active:     coordinateProbeObservation(coords.ip, ipCheck, ipOK),
+			Candidate:  coordinateProbeObservation(coords.candidate, candidateCheck, candidateOK),
+			DNS:        coordinateProbeObservation(coords.dns, dnsCheck, dnsOK),
+			Discovered: coordinateProbeObservation(dnsCheck.Address, discoveredCheck, discoveredOK),
+		}
+		if activeVerified {
 			ipCheck.AddressVerified = true
 			out.Hosts[name] = ipCheck
-			continue
-		}
-		dnsCheck, dnsOK := dnsResults.Hosts[name]
-		if dnsOK && dnsCheck.Reachable {
-			if vc, ok := verifyResults.Hosts[name]; ok && vc.Reachable {
-				vc.Address = dnsCheck.Address
-				vc.AddressVerified = true
-				out.Hosts[name] = vc
-				continue
+		} else if candidateVerified {
+			candidateCheck.AddressVerified = true
+			out.Hosts[name] = candidateCheck
+		} else if dnsOK && dnsCheck.Reachable {
+			if discoveredVerified {
+				verifiedCheck.AddressVerified = true
+				out.Hosts[name] = verifiedCheck
+			} else {
+				dnsCheck.AddressVerified = false
+				out.Hosts[name] = dnsCheck
 			}
-			dnsCheck.AddressVerified = false
-			out.Hosts[name] = dnsCheck
-			continue
-		}
-		switch {
-		case ipOK:
+		} else if ipOK {
 			ipCheck.AddressVerified = false
 			out.Hosts[name] = ipCheck
-		case dnsOK:
+		} else if candidateOK {
+			candidateCheck.AddressVerified = false
+			out.Hosts[name] = candidateCheck
+		} else if dnsOK {
 			dnsCheck.AddressVerified = false
 			out.Hosts[name] = dnsCheck
 		}
+		coordinate.Active.Check.AddressVerified = activeVerified
+		coordinate.Candidate.Check.AddressVerified = candidateVerified
+		coordinate.Discovered.Check.AddressVerified = discoveredVerified
+		coordinates.Hosts[name] = coordinate
 	}
-	return out
+	return greenProbeResult{Monitor: out, Coordinates: coordinates}
+}
+
+func coordinateProbeObservation(dialed string, check HostCheck, checked bool) BlueGreenCoordinateProbeObservation {
+	return BlueGreenCoordinateProbeObservation{Checked: checked, Dialed: dialed, Check: check}
+}
+
+func directCoordinateVerified(identity, dialed string, port int32, check HostCheck) bool {
+	return identity != "" && dialed != "" && check.Err == "" && check.Reachable && check.Identity == identity && check.Address == dialed &&
+		check.Port > 0 && (port <= 0 || check.Port == port)
 }
 
 // mergeMonitorObservation overlays the independent Green lane onto the base
@@ -1312,10 +1409,14 @@ type Snapshot struct {
 	// every Blue/Green consumer to the lane-scoped model.
 	CanonicalMonitor       MonitorObservation
 	BlueGreenTargetMonitor MonitorObservation
-	Monitor                MonitorObservation
-	RDS                    RDSObservation
-	Workloads              WorkloadObservation
-	Published              PublishedObservation
+	// BlueGreenCoordinateMonitor retains the separate active-IP, pending-IP,
+	// DNS, and DNS-discovered direct checks that the merged target monitor cannot
+	// represent. Control uses it only for the coordinate lifecycle.
+	BlueGreenCoordinateMonitor BlueGreenCoordinateMonitorObservation
+	Monitor                    MonitorObservation
+	RDS                        RDSObservation
+	Workloads                  WorkloadObservation
+	Published                  PublishedObservation
 }
 
 // ManagerSelfObservation describes the leader manager Pod that currently owns
@@ -1401,6 +1502,29 @@ type MetadataFuncCheck struct {
 type MonitorObservation struct {
 	Ran   bool
 	Hosts map[string]HostCheck
+}
+
+// BlueGreenCoordinateMonitorObservation is the unmerged dual-coordinate view
+// for target members. A replacement may have a reachable old active IP and a
+// separately verified candidate in the same pass, so both facts must survive.
+type BlueGreenCoordinateMonitorObservation struct {
+	Ran   bool
+	Hosts map[string]BlueGreenMemberCoordinateObservation
+}
+
+type BlueGreenMemberCoordinateObservation struct {
+	Active     BlueGreenCoordinateProbeObservation
+	Candidate  BlueGreenCoordinateProbeObservation
+	DNS        BlueGreenCoordinateProbeObservation
+	Discovered BlueGreenCoordinateProbeObservation
+}
+
+// BlueGreenCoordinateProbeObservation identifies both the dialed coordinate
+// and the SQL/identity result returned by that exact dial.
+type BlueGreenCoordinateProbeObservation struct {
+	Checked bool
+	Dialed  string
+	Check   HostCheck
 }
 
 // HostCheck is one host's health facts.

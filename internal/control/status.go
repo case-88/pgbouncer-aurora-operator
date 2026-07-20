@@ -110,6 +110,7 @@ func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict, health HealthVerdi
 		ReturnMode:                        bg.ReturnMode,
 		StartSnapshot:                     copyBlueGreenStartSnapshot(bg.StartSnapshot),
 		SnapshotIncomplete:                bg.SnapshotIncomplete,
+		Coordinates:                       copyBlueGreenCoordinateSet(bg.Coordinates),
 		TargetCoordinates:                 reportTargetCoordinates(s, health),
 		ImmediateAttempt:                  bg.ImmediateAttempt,
 		MetadataFunc:                      reportMetadataFunc(s),
