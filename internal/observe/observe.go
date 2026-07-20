@@ -1097,6 +1097,21 @@ func planGreenProbes(cr *v1alpha1.PgBouncerAurora, scope MonitorScope) greenProb
 			}
 		}
 	}
+	// A live SQL omission starts a durable gate instead of deleting the probe
+	// target. Confirmed missing readers stop here, but the committed writer must
+	// remain observed until handoff so role-loss and split-brain gates can finish.
+	for name, coordinate := range current {
+		if _, discovered := instances[name]; discovered || coordinate.Missing == nil || coordinate.Endpoint == "" {
+			continue
+		}
+		committed := cr.Status.BlueGreen.CommittedCoordinate
+		committedWriter := committed != "" &&
+			(committed == coordinate.ActiveCoordinate || committed == coordinate.Address || committed == coordinate.Endpoint)
+		if coordinate.Missing.Confirmed && !committedWriter {
+			continue
+		}
+		instances[name] = RDSInstance{Endpoint: coordinate.Endpoint, Port: coordinate.Port}
+	}
 	prior := make(map[string]v1alpha1.BlueGreenTargetCoordinateStatus, len(cr.Status.BlueGreen.TargetCoordinates))
 	for _, coordinate := range cr.Status.BlueGreen.TargetCoordinates {
 		prior[coordinate.Name] = coordinate
@@ -1404,9 +1419,9 @@ type Snapshot struct {
 	// metadataFunc is always empty and its deployment identity is mandatory.
 	BlueGreenTargetDiscovery DiscoveryObservation
 	// CanonicalMonitor and BlueGreenTargetMonitor retain lane-scoped raw facts
-	// even when the same observed label exists on both clusters. Monitor is the
-	// compatibility overlay consumed by the existing reducers until G4 moves
-	// every Blue/Green consumer to the lane-scoped model.
+	// even when the same observed label exists on both clusters. Blue/Green
+	// control reads these fields; Monitor remains the ordinary compatibility
+	// overlay until the G7 cleanup removes its legacy target projection.
 	CanonicalMonitor       MonitorObservation
 	BlueGreenTargetMonitor MonitorObservation
 	// BlueGreenCoordinateMonitor retains the separate active-IP, pending-IP,

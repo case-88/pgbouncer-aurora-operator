@@ -110,6 +110,7 @@ func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict, health HealthVerdi
 		ReturnMode:                        bg.ReturnMode,
 		StartSnapshot:                     copyStartSnapshot(bg.StartSnapshot),
 		SnapshotIncomplete:                bg.SnapshotIncomplete,
+		BlockedReason:                     bg.BlockedReason,
 		Coordinates:                       copyCoordinateSet(bg.Coordinates),
 		TargetCoordinates:                 reportTargetCoordinates(s, health),
 		ImmediateAttempt:                  bg.ImmediateAttempt,
@@ -656,6 +657,18 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 			},
 		})
 	}
+	if prior.BlueGreen.BlockedReason != next.BlueGreen.BlockedReason {
+		event := logging.Event{
+			Source:  logging.SourceBlueGreen,
+			Summary: "blocked reason changed",
+			Detail:  "The blue/green safety gate changed its durable hold reason.",
+			Attrs:   []any{"from", prior.BlueGreen.BlockedReason, "to", next.BlueGreen.BlockedReason},
+		}
+		if next.BlueGreen.BlockedReason == blueGreenBlockedSplitBrain {
+			event.Err = errors.New(next.BlueGreen.BlockedReason)
+		}
+		events = append(events, event)
+	}
 	if !metadataFuncStatusEqual(prior.BlueGreen.MetadataFunc, next.BlueGreen.MetadataFunc) && next.BlueGreen.MetadataFunc != nil {
 		from := metadataFuncStateLabel(prior.BlueGreen.MetadataFunc)
 		to := metadataFuncStateLabel(next.BlueGreen.MetadataFunc)
@@ -766,11 +779,6 @@ func reportTopologyHealth(health HealthVerdict, writer string, readers []string,
 		}
 		if failover.NewWriter != "" {
 			names[failover.NewWriter] = true
-		}
-	}
-	for _, coordinate := range blueGreen.TargetCoordinates {
-		if coordinate.Name != "" {
-			names[coordinate.Name] = true
 		}
 	}
 	for _, group := range []BlueGreenRoleGroup{

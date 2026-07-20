@@ -32,15 +32,25 @@ import (
 // fakeWorld scripts the three external observation sources. Tests rewrite
 // its fields between passes to replay a scenario.
 type fakeWorld struct {
-	discovery   observe.DiscoveryObservation
-	monitor     observe.MonitorObservation
-	rds         observe.RDSObservation
-	discoveries int
+	discovery       observe.DiscoveryObservation
+	targetDiscovery observe.DiscoveryObservation
+	monitor         observe.MonitorObservation
+	rds             observe.RDSObservation
+	discoveries     int
 }
 
 func (w *fakeWorld) Discover(context.Context, *v1alpha1.PgBouncerAurora) observe.DiscoveryObservation {
 	w.discoveries++
 	return w.discovery
+}
+func (w *fakeWorld) DiscoverTarget(_ context.Context, _ *v1alpha1.PgBouncerAurora, target observe.TargetDiscoveryTarget) observe.DiscoveryObservation {
+	result := w.targetDiscovery
+	result.Ran = true
+	result.Source = observe.DiscoverySourceLive
+	if result.DeploymentIdentifier == "" {
+		result.DeploymentIdentifier = target.DeploymentIdentifier
+	}
+	return result
 }
 func (w *fakeWorld) Check(context.Context, *v1alpha1.PgBouncerAurora, map[string]string, int32) observe.MonitorObservation {
 	return w.monitor
@@ -298,6 +308,16 @@ func (h *harness) setTargetDiscoveryCheckpointAt(deploymentIdentifier, writer st
 		Endpoints:            checkpointEndpoints,
 		Port:                 5432,
 		ObservedAt:           &observedAt,
+	}
+	h.world.targetDiscovery = observe.DiscoveryObservation{
+		Ran:                  true,
+		Source:               observe.DiscoverySourceLive,
+		ObservedAt:           observed,
+		DeploymentIdentifier: deploymentIdentifier,
+		Writer:               writer,
+		Readers:              append([]string(nil), readers...),
+		Endpoints:            checkpointEndpoints,
+		Port:                 5432,
 	}
 	if err := h.reconciler.Status().Update(context.Background(), cr); err != nil {
 		h.t.Fatalf("write target discovery checkpoint: %v", err)
@@ -1086,17 +1106,20 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 	h.setTargetDiscoveryCheckpointAt("bgd-test-1", "db-1-green", nil, map[string]string{
 		"db-1-green": "db-1-green.example",
 	}, time.Unix(1752300001, 0))
-	world.monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	world.monitor.Hosts["db-1-green"] = observe.HostCheck{
+		Reachable: true, ReadOnly: true, Identity: "db-1-green",
+		Address: "192.0.2.10", Port: 5432, AddressVerified: true,
+	}
 	h.reconcile("confirm-and-hold")
 	writer, _ := h.publishedDesired("writer")
-	if writer.DesiredGeneration != 2 || writer.BackendHosts[0] != "db-1-green.example" {
+	if writer.DesiredGeneration != 2 || writer.BackendHosts[0] != "192.0.2.10" {
 		t.Fatalf("the confirm pass must jump to green: %+v", writer)
 	}
 	if writer.ApplyMode != contract.ApplyModeHold {
 		t.Fatalf("the jump holds the pause until green opens: %+v", writer)
 	}
 	status := h.status()
-	if status.BlueGreen.CommittedCoordinate != "db-1-green.example" ||
+	if status.BlueGreen.CommittedCoordinate != "192.0.2.10" ||
 		status.BlueGreen.Source != "db-1.example" || status.BlueGreen.SwitchedAt == nil {
 		t.Fatalf("window record = %+v", status.BlueGreen)
 	}
@@ -1131,7 +1154,7 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 	// a resume generation, then the next pass normalizes the wire.
 	world.rds = observe.RDSObservation{Outcome: observe.RDSOutcomeSuccess, Writer: "db-1", BlueGreen: greenView()}
 	world.monitor.Hosts["db-1-green"] = observe.HostCheck{
-		Reachable: true, Address: "192.0.2.10", Port: 5432, AddressVerified: true,
+		Reachable: true, Identity: "db-1-green", Address: "192.0.2.10", Port: 5432, AddressVerified: true,
 	}
 	h.reconcile("release")
 	writer, _ = h.publishedDesired("writer")
@@ -1141,7 +1164,7 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 	h.setWriterPodAck(writer.DesiredGeneration)
 	h.reconcile("normalize")
 	writer, _ = h.publishedDesired("writer")
-	if writer.DesiredGeneration != 4 || writer.ApplyMode != contract.ApplyModeReload || writer.BackendHosts[0] != "db-1-green.example" {
+	if writer.DesiredGeneration != 4 || writer.ApplyMode != contract.ApplyModeReload || writer.BackendHosts[0] != "192.0.2.10" {
 		t.Fatalf("the resumed writer normalizes to a reload on green: %+v", writer)
 	}
 
@@ -1297,7 +1320,7 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 	}, time.Unix(1752300001, 0))
 	h.reconcile("target-readers-pending")
 	record("target-readers-pending")
-	assertPublishedHosts("target-readers-pending", "reader", []string{"192.0.2.13"})
+	assertPublishedHosts("target-readers-pending", "reader", []string{"192.0.2.10", "192.0.2.11"})
 	h.setNow(time.Unix(1752300012, 0))
 	h.reconcile("initial-sql-jump")
 	record("initial-sql-jump")
@@ -1352,7 +1375,7 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 	// health threshold before Blue/Green emits one new destructive writer
 	// generation; ordinary failover remains silent throughout.
 	world.monitor.Hosts["g-3"] = observe.HostCheck{Err: "target writer unavailable"}
-	world.monitor.Hosts["g-2"] = observe.HostCheck{Reachable: true, Address: "192.0.2.12", Port: 5432, AddressVerified: true}
+	world.monitor.Hosts["g-2"] = observe.HostCheck{Reachable: true, Identity: "g-2", Address: "192.0.2.12", Port: 5432, AddressVerified: true}
 	h.setTargetDiscoveryCheckpointAt("bgd-asymmetric", "g-2", []string{"g-0", "g-3"}, map[string]string{
 		"g-0": "g-0.example", "g-2": "g-2.example", "g-3": "g-3.example",
 	}, time.Unix(1752300024, 0))
@@ -1365,7 +1388,7 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 	}
 	writer, _ = h.publishedDesired("writer")
 	if writer.BackendHosts[0] != "192.0.2.12" || writer.ApplyMode != contract.ApplyModeSwitch {
-		t.Fatalf("confirmed Green writer failure must retarget once to the SQL writer: %+v", writer)
+		t.Fatalf("confirmed Green writer failure must retarget once to the SQL writer: writer=%+v bluegreen=%+v", writer, h.status().BlueGreen)
 	}
 	h.setWriterPodAck(writer.DesiredGeneration)
 	h.reconcile("target-writer-normalize")
@@ -1406,10 +1429,10 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 	if status.BlueGreen.Source != "" || status.BlueGreen.LastCompletedDeploymentIdentifier != "bgd-asymmetric" {
 		t.Fatalf("the acked canonical return must close and latch the deployment: %+v", status.BlueGreen)
 	}
-	// The reader never pause-kills: its green jump is a plain reload too, so
-	// every reader generation is a reload (destructive 0).
+	// The reader never pause-kills. Its five real set changes are the initial
+	// Green set, one add, one remove, the target writer handoff, and source return.
 	if counts["writer"].destructive != 2 || counts["writer"].reload != 3 || counts["writer"].other != 0 ||
-		counts["reader"].destructive != 0 || counts["reader"].reload != 6 || counts["reader"].other != 0 {
+		counts["reader"].destructive != 0 || counts["reader"].reload != 5 || counts["reader"].other != 0 {
 		t.Fatalf("unexpected Blue/Green generation counts: writer=%+v reader=%+v", counts["writer"], counts["reader"])
 	}
 }
@@ -1471,8 +1494,17 @@ func TestAcceptanceBlueGreenReaderCoordinateFallsBackAndRecovers(t *testing.T) {
 		h.setNow(time.Unix(1752300000+second, 0))
 		h.reconcile(fmt.Sprintf("ip-failed-dns-live-%d", pass+1))
 		status := h.status()
-		if health := status.Topology.Health["g-reader"]; health.Phase != v1alpha1.HealthHealthy {
-			t.Fatalf("DNS reachability must keep the member healthy on pass %d: %+v", pass+1, health)
+		var memberHealth v1alpha1.InstanceHealthStatus
+		if status.BlueGreen.Coordinates != nil {
+			for _, member := range status.BlueGreen.Coordinates.Members {
+				if member.Lane == v1alpha1.BlueGreenLaneTarget && member.ObservedLabel == "g-reader" {
+					memberHealth = member.MemberHealth
+					break
+				}
+			}
+		}
+		if memberHealth.Phase != v1alpha1.HealthHealthy {
+			t.Fatalf("DNS reachability must keep the member healthy on pass %d: %+v", pass+1, memberHealth)
 		}
 		if status.ReaderSet.Phase != v1alpha1.ReaderSetStable {
 			t.Fatalf("coordinate fallback must not enter reader removal: %+v", status.ReaderSet)
@@ -1724,7 +1756,10 @@ func greenSwitchingWorld() *fakeWorld {
 			"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN"},
 		},
 	}
-	world.monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true} // already writable
+	world.monitor.Hosts["db-1-green"] = observe.HostCheck{
+		Reachable: true, Identity: "db-1-green",
+		Address: "192.0.2.10", Port: 5432, AddressVerified: true,
+	} // already writable
 	return world
 }
 
@@ -1746,7 +1781,7 @@ func TestAcceptanceBlueGreenWindowBeatsConcurrentFailover(t *testing.T) {
 	h.setWriterPodAck(jumped.DesiredGeneration)
 	h.reconcile("normalize") // serving green
 	writer, _ := h.publishedDesired("writer")
-	if writer.BackendHosts[0] != "db-1-green.example" {
+	if writer.BackendHosts[0] != "192.0.2.10" {
 		t.Fatalf("must be serving green: %+v", writer)
 	}
 	gen := writer.DesiredGeneration
@@ -1759,7 +1794,7 @@ func TestAcceptanceBlueGreenWindowBeatsConcurrentFailover(t *testing.T) {
 	h.reconcile("concurrent-flip-3")
 
 	writer, _ = h.publishedDesired("writer")
-	if writer.BackendHosts[0] != "db-1-green.example" || writer.DesiredGeneration != gen {
+	if writer.BackendHosts[0] != "192.0.2.10" || writer.DesiredGeneration != gen {
 		t.Fatalf("a mid-switchover discovery flip must not repoint the writer: %+v", writer)
 	}
 	if h.status().Failover.Phase == "Switching" {
@@ -1784,7 +1819,7 @@ func TestAcceptanceSourceReturnRequiresBothSourcesComplete(t *testing.T) {
 	h.setWriterPodAck(jumped.DesiredGeneration)
 	h.reconcile("normalize")
 	world.monitor.Hosts["db-1-green"] = observe.HostCheck{
-		Reachable: true, Address: "192.0.2.10", Port: 5432, AddressVerified: true,
+		Reachable: true, Identity: "db-1-green", Address: "192.0.2.10", Port: 5432, AddressVerified: true,
 	}
 	h.reconcile("record-green-coordinate")
 	committedGen := func() int64 {
@@ -1798,7 +1833,7 @@ func TestAcceptanceSourceReturnRequiresBothSourcesComplete(t *testing.T) {
 	world.discovery.MetadataFunc.Status = "SWITCHOVER_IN_PROGRESS"
 	h.reconcile("return-blocked")
 	writer, _ := h.publishedDesired("writer")
-	if writer.BackendHosts[0] != "db-1-green.example" {
+	if writer.BackendHosts[0] != "192.0.2.10" {
 		t.Fatalf("a disagreeing source 0 must block the return: %+v", writer)
 	}
 	if h.status().BlueGreen.Source == "" {
@@ -1889,9 +1924,12 @@ func TestAcceptanceCheckpointBeforePublishReissuesHold(t *testing.T) {
 	h.setTargetDiscoveryCheckpointAt("bgd-test-1", "db-1-green", nil, map[string]string{
 		"db-1-green": "db-1-green.example",
 	}, time.Unix(1752300001, 0))
-	world.monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	world.monitor.Hosts["db-1-green"] = observe.HostCheck{
+		Reachable: true, ReadOnly: true, Identity: "db-1-green",
+		Address: "192.0.2.10", Port: 5432, AddressVerified: true,
+	}
 	h.reconcile("jump-and-checkpoint")
-	if h.status().BlueGreen.CommittedCoordinate != "db-1-green.example" {
+	if h.status().BlueGreen.CommittedCoordinate != "192.0.2.10" {
 		t.Fatalf("the window must be checkpointed: %+v", h.status().BlueGreen)
 	}
 	writer, _ := h.publishedDesired("writer")
@@ -1908,7 +1946,7 @@ func TestAcceptanceCheckpointBeforePublishReissuesHold(t *testing.T) {
 	// coordinate — not a reload to it.
 	h.reconcile("recover")
 	writer, _ = h.publishedDesired("writer")
-	if writer.BackendHosts[0] != "db-1-green.example" || writer.ApplyMode != contract.ApplyModeHold {
+	if writer.BackendHosts[0] != "192.0.2.10" || writer.ApplyMode != contract.ApplyModeHold {
 		t.Fatalf("recovery must re-issue the exact hold, never a bare reload: %+v", writer)
 	}
 }
@@ -1937,7 +1975,10 @@ func TestAcceptanceCheckpointAfterPublishKeepsHolding(t *testing.T) {
 	h.setTargetDiscoveryCheckpointAt("bgd-test-1", "db-1-green", nil, map[string]string{
 		"db-1-green": "db-1-green.example",
 	}, time.Unix(1752300001, 0))
-	world.monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	world.monitor.Hosts["db-1-green"] = observe.HostCheck{
+		Reachable: true, ReadOnly: true, Identity: "db-1-green",
+		Address: "192.0.2.10", Port: 5432, AddressVerified: true,
+	}
 	h.reconcile("jump")
 	gen := func() int64 { w, _ := h.publishedDesired("writer"); return w.DesiredGeneration }
 	held := gen()
@@ -2123,8 +2164,14 @@ func TestAcceptanceReaderPartialPublishReissued(t *testing.T) {
 			"db-0-green": {Endpoint: "db-0-green.example", Port: 5432, DBI: "db-GRN0"},
 		},
 	}
-	world.monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true} // skip hold
-	world.monitor.Hosts["db-0-green"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
+	world.monitor.Hosts["db-1-green"] = observe.HostCheck{
+		Reachable: true, Identity: "db-1-green",
+		Address: "192.0.2.11", Port: 5432, AddressVerified: true,
+	} // skip hold
+	world.monitor.Hosts["db-0-green"] = observe.HostCheck{
+		Reachable: true, ReadOnly: true, InRecovery: true, Identity: "db-0-green",
+		Address: "192.0.2.10", Port: 5432, AddressVerified: true,
+	}
 	h := newHarness(t, world)
 	h.reconcile("bootstrap")
 	h.setTargetDiscoveryCheckpoint("bgd-test-1", "db-1-green", []string{"db-0-green"}, map[string]string{
@@ -2142,7 +2189,7 @@ func TestAcceptanceReaderPartialPublishReissued(t *testing.T) {
 	}, time.Unix(1752300007, 0))
 	h.reconcile("jump")
 	reader, _ := h.publishedDesired("reader")
-	if reader.BackendHosts[0] != "db-0-green.example" {
+	if reader.BackendHosts[0] != "192.0.2.10" {
 		t.Fatalf("the jump must move readers to green: %v", reader.BackendHosts)
 	}
 
@@ -2152,7 +2199,7 @@ func TestAcceptanceReaderPartialPublishReissued(t *testing.T) {
 
 	h.reconcile("heal")
 	reader, _ = h.publishedDesired("reader")
-	if reader.BackendHosts[0] != "db-0-green.example" || reader.ApplyMode != contract.ApplyModeReload {
+	if reader.BackendHosts[0] != "192.0.2.10" || reader.ApplyMode != contract.ApplyModeReload {
 		t.Fatalf("a fresh pass must re-issue the green reader jump as a reload: %+v", reader)
 	}
 }

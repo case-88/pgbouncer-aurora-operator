@@ -36,14 +36,16 @@ import (
 // and the RDS control plane. INITIATED is preparation; IN_PROGRESS and
 // POST_PROCESSING own the active window; COMPLETED and FAILED are terminal.
 const (
-	blueGreenInitiated      = "SWITCHOVER_INITIATED"
-	blueGreenInProgress     = "SWITCHOVER_IN_PROGRESS"
-	blueGreenPostProcessing = "SWITCHOVER_IN_POST_PROCESSING"
-	blueGreenCompleted      = "SWITCHOVER_COMPLETED"
-	blueGreenFailed         = "SWITCHOVER_FAILED"
-	completionMetadataFunc  = "metadataFunc"
-	completionImmediateRDS  = "immediateRDS"
-	completionStartupRDS    = "rdsCompleted+canonicalSQL"
+	blueGreenInitiated         = "SWITCHOVER_INITIATED"
+	blueGreenInProgress        = "SWITCHOVER_IN_PROGRESS"
+	blueGreenPostProcessing    = "SWITCHOVER_IN_POST_PROCESSING"
+	blueGreenCompleted         = "SWITCHOVER_COMPLETED"
+	blueGreenFailed            = "SWITCHOVER_FAILED"
+	completionMetadataFunc     = "metadataFunc"
+	completionImmediateRDS     = "immediateRDS"
+	completionStartupRDS       = "rdsCompleted+canonicalSQL"
+	blueGreenBlockedSplitBrain = "target writer coordinates are simultaneously writable"
+	blueGreenBlockedWriterGate = "target writer coordinate change is awaiting health and role confirmation"
 )
 
 // resumeGiveUp is how long the hold waits for the green writer to open
@@ -74,6 +76,7 @@ type BlueGreenVerdict struct {
 	ImmediateAttempt                  *v1alpha1.BlueGreenImmediateAttemptStatus
 	StartSnapshot                     *v1alpha1.BlueGreenStartSnapshotStatus
 	SnapshotIncomplete                bool
+	BlockedReason                     string
 	Coordinates                       *v1alpha1.BlueGreenCoordinateSetStatus
 	// Window record to persist: Source is the coordinate we came from and
 	// return to, CommittedWriter the target SQL writer, Committed the coordinate
@@ -287,13 +290,29 @@ func completedMetadataFuncLifecycle(s observe.Snapshot, deploymentID string) (me
 // published, because per-pass re-derivation needs no memory.
 func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health HealthVerdict) BlueGreenVerdict {
 	view := greenView(s)
-	roles := findBlueGreenRoles(s, evidence, health, view)
-	verdict := decideBlueGreen(s, evidence, health, view, roles)
-	verdict.RoleGroups = roles.Groups
-	verdict.RolesCertain = roles.Certain
+	deploymentID := view.DeploymentIdentifier
+	if deploymentID == "" && s.Resource != nil {
+		deploymentID = s.Resource.Status.BlueGreen.DeploymentIdentifier
+	}
+	priorReturnMode := v1alpha1.BlueGreenReturnMode("")
+	if s.Resource != nil {
+		priorReturnMode = s.Resource.Status.BlueGreen.ReturnMode
+	}
+	coordinateVerdict := BlueGreenVerdict{DeploymentIdentifier: deploymentID}
+	reduceBlueGreenCoordinates(s, &coordinateVerdict, !blueGreenCompletionObserved(s, BlueGreenVerdict{
+		DeploymentIdentifier: deploymentID,
+		ReturnMode:           priorReturnMode,
+	}))
+	roles := findBlueGreenRoles(s, evidence, view, coordinateVerdict.Coordinates)
+	verdict := decideBlueGreen(s, evidence, health, view, roles, coordinateVerdict.Coordinates)
+	if verdict.Coordinates == nil {
+		verdict.Coordinates = coordinateVerdict.Coordinates
+	}
+	finalRoles := findBlueGreenRoles(s, evidence, view, verdict.Coordinates)
+	verdict.RoleGroups = finalRoles.Groups
+	verdict.RolesCertain = finalRoles.Certain
 	setBlueGreenID(s, &verdict)
 	reduceBlueGreenStartSnapshot(s, &verdict)
-	reduceBlueGreenCoordinates(s, &verdict)
 	verdict.Observation = blueGreenObservationRequest(s, verdict)
 	requestBlueGreenImmediate(s, &verdict)
 	return verdict
@@ -503,7 +522,7 @@ type blueGreenCoordinateLaneView struct {
 
 // reduceBlueGreenCoordinates advances only durable coordinate state. Routing
 // changes remain owned by the phase decision below.
-func reduceBlueGreenCoordinates(s observe.Snapshot, verdict *BlueGreenVerdict) {
+func reduceBlueGreenCoordinates(s observe.Snapshot, verdict *BlueGreenVerdict, promote bool) {
 	if verdict == nil || s.Resource == nil || verdict.DeploymentIdentifier == "" {
 		return
 	}
@@ -528,6 +547,9 @@ func reduceBlueGreenCoordinates(s observe.Snapshot, verdict *BlueGreenVerdict) {
 			continue
 		}
 		members = reduceBlueGreenCoordinateLane(s, verdict.DeploymentIdentifier, members, lane)
+	}
+	if promote {
+		members = promoteReadyBlueGreenCoordinates(s, verdict.DeploymentIdentifier, members)
 	}
 	sortBlueGreenCoordinates(members)
 	if len(members) == 0 {
@@ -581,28 +603,41 @@ func reduceBlueGreenCoordinateLane(s observe.Snapshot, deploymentID string, prio
 			previous = copyBlueGreenMemberCoordinate(prior[index])
 		}
 		coordinateClaimed := coordinateClaimedByCurrentMember(prior, view, name, check, port)
-		next := advanceBlueGreenMemberCoordinate(s, previous, hasPrevious, deploymentID, view.lane, name, endpoint, port, view.roles[name], check, checked, probes, coordinateClaimed)
+		next := advanceBlueGreenMemberCoordinate(s, previous, hasPrevious, deploymentID, view.lane, name, endpoint, port, view.roles[name], view.discovery.DiscoveryLive(), check, checked, probes, coordinateClaimed)
 		out = append(out, next)
 	}
 
-	// A partial or one-pass SQL omission cannot delete coordinate state.
+	// A live target omission advances its own gate. Partial, cached, source-lane,
+	// and watch-only passes preserve the prior member exactly.
 	for index, member := range prior {
 		if !consumed[index] {
-			out = append(out, copyBlueGreenMemberCoordinate(member))
+			out = append(out, advanceMissingBlueGreenMemberCoordinate(s, member, view))
 		}
 	}
 	return out
 }
 
-func advanceBlueGreenMemberCoordinate(s observe.Snapshot, previous v1alpha1.BlueGreenMemberCoordinateStatus, hasPrevious bool, deploymentID string, lane v1alpha1.BlueGreenLane, label, endpoint string, port int32, role v1alpha1.BlueGreenSQLRole, check observe.HostCheck, checked bool, probes observe.BlueGreenMemberCoordinateObservation, coordinateClaimed bool) v1alpha1.BlueGreenMemberCoordinateStatus {
+func advanceBlueGreenMemberCoordinate(s observe.Snapshot, previous v1alpha1.BlueGreenMemberCoordinateStatus, hasPrevious bool, deploymentID string, lane v1alpha1.BlueGreenLane, label, endpoint string, port int32, role v1alpha1.BlueGreenSQLRole, discoveryLive bool, check observe.HostCheck, checked bool, probes observe.BlueGreenMemberCoordinateObservation, coordinateClaimed bool) v1alpha1.BlueGreenMemberCoordinateStatus {
 	next := previous
 	next.DeploymentIdentifier = deploymentID
 	next.Lane = lane
 	next.ObservedLabel = label
 	next.Endpoint = endpoint
 	next.Port = port
+	confirmedMissing := discoveryLive && next.Missing != nil && next.Missing.Confirmed
+	if discoveryLive {
+		next.Missing = nil
+	}
+	if confirmedMissing {
+		// Keep the old coordinate as replacement history, but require normal
+		// health recovery before a removed member can serve again.
+		next.MemberHealth = v1alpha1.InstanceHealthStatus{}
+		next.AddressHealth = v1alpha1.InstanceHealthStatus{}
+		next.WriterRoleGate = v1alpha1.BlueGreenWriterRoleGateStatus{}
+	}
 
 	if !checked {
+		stampBlueGreenCoordinateObservation(&next, previous, hasPrevious, s.Now)
 		return next
 	}
 	proposal, proposalChecked := blueGreenCoordinateProposal(lane, label, endpoint, port, role, check, checked, probes)
@@ -611,14 +646,25 @@ func advanceBlueGreenMemberCoordinate(s observe.Snapshot, previous v1alpha1.Blue
 	memberReachable := identityVerified && check.Reachable
 
 	next.Reachable = memberReachable
-	next.IdentityVerified = identityVerified
 	next.AddressVerified = addressVerified
-	next.ReadOnly = check.ReadOnly
-	next.InRecovery = check.InRecovery
+	if identityVerified {
+		next.IdentityVerified = true
+		next.ReadOnly = check.ReadOnly
+		next.InRecovery = check.InRecovery
+	} else if !hasPrevious || previous.ActiveCoordinate == "" {
+		next.IdentityVerified = false
+	}
 
 	failureThreshold, recoveryThreshold := healthPolicy(s)
 	demotionFloor, recoveryFloor := unhealthyAfter(s), healthyAfter(s)
 	hadActive := hasPrevious && previous.ActiveCoordinate != ""
+	if !hadActive && !proposal.verified && lane == v1alpha1.BlueGreenLaneTarget &&
+		role == v1alpha1.BlueGreenSQLRoleWriter && addressVerified && !check.InRecovery {
+		// A prepared target writer is intentionally read-only. Its verified IP
+		// may seed an empty coordinate, but it cannot replace an existing one.
+		proposal = blueGreenCoordinateProposalObservation{check: check, verified: true}
+		proposalChecked = true
+	}
 	if !hadActive && proposalChecked && proposal.verified && !coordinateClaimed {
 		next.Address = proposal.check.Address
 		if lane == v1alpha1.BlueGreenLaneSource {
@@ -632,6 +678,7 @@ func advanceBlueGreenMemberCoordinate(s observe.Snapshot, previous v1alpha1.Blue
 		next.MemberHealth = confirmedHealthyStatus(recoveryThreshold, s.Now)
 		if lane == v1alpha1.BlueGreenLaneTarget {
 			next.AddressHealth = confirmedHealthyStatus(recoveryThreshold, s.Now)
+			next.WriterRoleGate = advanceBlueGreenWriterRoleGate(s, next.WriterRoleGate, role, previous, next, check, checked, probes)
 		}
 		stampBlueGreenCoordinateObservation(&next, previous, hasPrevious, s.Now)
 		return next
@@ -641,7 +688,7 @@ func advanceBlueGreenMemberCoordinate(s observe.Snapshot, previous v1alpha1.Blue
 	next.MemberHealth = advanceHealth(previousMemberHealth, memberReachable, failureThreshold, recoveryThreshold, demotionFloor, recoveryFloor, s.Now)
 	refreshInstanceHealthObservation(&next.MemberHealth, previousMemberHealth, s.Now, s.MonitorInterval)
 
-	activeObserved, activeReachable := blueGreenActiveAddressObservation(label, port, role, previous, check, checked, probes, proposal, proposalChecked)
+	activeObserved, activeReachable := blueGreenActiveAddressObservation(label, port, previous, check, checked, probes, proposal, proposalChecked)
 	if hadActive && previous.Address != "" {
 		previousAddressHealth := next.AddressHealth
 		if activeObserved {
@@ -673,8 +720,221 @@ func advanceBlueGreenMemberCoordinate(s observe.Snapshot, previous v1alpha1.Blue
 	if next.CoordinatePhase == "" {
 		next.CoordinatePhase = v1alpha1.BlueGreenCoordinateDNSUnverified
 	}
+	if lane == v1alpha1.BlueGreenLaneTarget {
+		next.WriterRoleGate = advanceBlueGreenWriterRoleGate(s, next.WriterRoleGate, role, previous, next, check, checked, probes)
+	}
 	stampBlueGreenCoordinateObservation(&next, previous, hasPrevious, s.Now)
 	return next
+}
+
+// promoteReadyBlueGreenCoordinates advances candidates that do not require a
+// wire-side atomic decision. Readers may advance after their own recovery gate;
+// a target writer may advance only before any Green writer is serving.
+func promoteReadyBlueGreenCoordinates(s observe.Snapshot, deploymentID string, members []v1alpha1.BlueGreenMemberCoordinateStatus) []v1alpha1.BlueGreenMemberCoordinateStatus {
+	if s.Resource == nil {
+		return members
+	}
+	roles := newBlueGreenCoordinateLaneView(
+		v1alpha1.BlueGreenLaneTarget,
+		s.BlueGreenTargetDiscovery,
+		s.BlueGreenTargetMonitor,
+		s.BlueGreenCoordinateMonitor,
+		deploymentID,
+	).roles
+	servingGreen := s.Resource.Status.BlueGreen.Source != "" &&
+		s.Resource.Status.BlueGreen.CommittedCoordinate != ""
+	for index := range members {
+		member := members[index]
+		if member.Lane != v1alpha1.BlueGreenLaneTarget || member.Candidate == nil ||
+			!blueGreenCoordinateCandidateReady(s, member.Candidate) {
+			continue
+		}
+		switch roles[member.ObservedLabel] {
+		case v1alpha1.BlueGreenSQLRoleReader:
+			members[index] = promoteBlueGreenCoordinateCandidate(s, member)
+		case v1alpha1.BlueGreenSQLRoleWriter:
+			if servingGreen || targetWriterCandidateSplitBrain(s, member) ||
+				!blueGreenWriterNonWritableReady(s, member.WriterRoleGate) ||
+				!blueGreenWriterWritableReady(s, member.WriterRoleGate) {
+				continue
+			}
+			members[index] = promoteBlueGreenCoordinateCandidate(s, member)
+		}
+	}
+	return members
+}
+
+// promoteBlueGreenCoordinateCandidate is the one candidate-to-active state
+// transition. The candidate's completed gate starts fresh health on its IP.
+func promoteBlueGreenCoordinateCandidate(s observe.Snapshot, previous v1alpha1.BlueGreenMemberCoordinateStatus) v1alpha1.BlueGreenMemberCoordinateStatus {
+	if previous.Candidate == nil {
+		return previous
+	}
+	next := copyBlueGreenMemberCoordinate(previous)
+	candidate := copyBlueGreenCoordinateCandidate(*previous.Candidate)
+	next.ObservedLabel = candidate.ObservedLabel
+	if candidate.Endpoint != "" {
+		next.Endpoint = candidate.Endpoint
+	}
+	next.Address = candidate.Address
+	next.Port = candidate.Port
+	next.ActiveCoordinate = candidate.Address
+	next.CoordinatePhase = v1alpha1.BlueGreenCoordinateIPVerified
+	next.Reachable = candidate.Reachable
+	next.IdentityVerified = candidate.IdentityVerified
+	next.AddressVerified = true
+	next.ReadOnly = candidate.ReadOnly
+	next.InRecovery = candidate.InRecovery
+	_, recoveryThreshold := healthPolicy(s)
+	next.MemberHealth = confirmedHealthyStatus(recoveryThreshold, s.Now)
+	next.AddressHealth = confirmedHealthyStatus(recoveryThreshold, s.Now)
+	next.Candidate = nil
+	stampBlueGreenCoordinateObservation(&next, previous, true, s.Now)
+	return next
+}
+
+func advanceMissingBlueGreenMemberCoordinate(s observe.Snapshot, previous v1alpha1.BlueGreenMemberCoordinateStatus, view blueGreenCoordinateLaneView) v1alpha1.BlueGreenMemberCoordinateStatus {
+	next := copyBlueGreenMemberCoordinate(previous)
+	if previous.Lane != view.lane || view.lane != v1alpha1.BlueGreenLaneTarget || !view.discovery.DiscoveryLive() {
+		return next
+	}
+	check, checked := view.monitor.Hosts[next.ObservedLabel]
+	if checked {
+		advanceMissingBlueGreenCoordinateHealth(s, &next, check, view.coordinateMonitor.Hosts[next.ObservedLabel])
+	}
+	committedWriter := blueGreenMemberHasHost(next, committedBlueGreenCoordinate(s))
+	if committedWriter {
+		next.WriterRoleGate = advanceBlueGreenWriterRoleGate(
+			s, next.WriterRoleGate, v1alpha1.BlueGreenSQLRoleWriter,
+			previous, next, check, checked, view.coordinateMonitor.Hosts[next.ObservedLabel],
+		)
+	}
+
+	count, duration := readerRemovalPolicy(s.Resource.Spec.TopologyPolicy)
+	if next.Missing == nil {
+		next.Missing = &v1alpha1.BlueGreenMissingStatus{Since: metav1.NewTime(s.Now)}
+	}
+	if !next.Missing.Confirmed {
+		next.Missing.Count = cappedIncrement(next.Missing.Count, count)
+		next.Missing.Confirmed = next.Missing.Count >= count && missingLongEnough(next.Missing.Since, s.Now, duration)
+		if next.Missing.Confirmed {
+			next.MemberHealth = v1alpha1.InstanceHealthStatus{}
+			next.AddressHealth = v1alpha1.InstanceHealthStatus{}
+			next.Candidate = nil
+			if !committedWriter {
+				next.WriterRoleGate = v1alpha1.BlueGreenWriterRoleGateStatus{}
+			}
+		}
+	}
+	stampBlueGreenCoordinateObservation(&next, previous, true, s.Now)
+	return next
+}
+
+func advanceMissingBlueGreenCoordinateHealth(s observe.Snapshot, next *v1alpha1.BlueGreenMemberCoordinateStatus, check observe.HostCheck, probes observe.BlueGreenMemberCoordinateObservation) {
+	identityVerified := blueGreenMonitorIdentityVerified(next.ObservedLabel, next.Port, check)
+	memberReachable := identityVerified && check.Reachable
+	failureThreshold, recoveryThreshold := healthPolicy(s)
+	demotionFloor, recoveryFloor := unhealthyAfter(s), healthyAfter(s)
+	previousMemberHealth := next.MemberHealth
+	next.MemberHealth = advanceHealth(previousMemberHealth, memberReachable, failureThreshold, recoveryThreshold, demotionFloor, recoveryFloor, s.Now)
+	refreshInstanceHealthObservation(&next.MemberHealth, previousMemberHealth, s.Now, s.MonitorInterval)
+
+	activeObserved, activeReachable := false, false
+	if probes.Active.Checked {
+		activeObserved = true
+		active := probes.Active.Check
+		activeReachable = blueGreenMonitorIdentityVerified(next.ObservedLabel, next.Port, active) &&
+			active.AddressVerified && active.Address == next.Address
+	} else if check.AddressVerified {
+		activeObserved = true
+		activeReachable = identityVerified && check.Address == next.Address
+	}
+	if activeObserved && next.Address != "" {
+		previousAddressHealth := next.AddressHealth
+		next.AddressHealth = advanceHealth(previousAddressHealth, activeReachable, failureThreshold, recoveryThreshold, demotionFloor, recoveryFloor, s.Now)
+		refreshInstanceHealthObservation(&next.AddressHealth, previousAddressHealth, s.Now, s.MonitorInterval)
+	}
+	if next.AddressHealth.Phase == v1alpha1.HealthUnhealthy && memberReachable && next.Endpoint != "" {
+		next.ActiveCoordinate = next.Endpoint
+		next.CoordinatePhase = v1alpha1.BlueGreenCoordinateDNSFallback
+	}
+}
+
+func advanceBlueGreenWriterRoleGate(s observe.Snapshot, previous v1alpha1.BlueGreenWriterRoleGateStatus, role v1alpha1.BlueGreenSQLRole, prior, current v1alpha1.BlueGreenMemberCoordinateStatus, fallback observe.HostCheck, fallbackChecked bool, probes observe.BlueGreenMemberCoordinateObservation) v1alpha1.BlueGreenWriterRoleGateStatus {
+	next := previous
+	active, activeChecked := blueGreenRoleProbe(prior.Port, prior.Address, fallback, fallbackChecked, probes.Active)
+	proposed, proposedChecked := blueGreenRoleProbe(current.Port, "", fallback, fallbackChecked, probes.Candidate)
+	if current.Candidate == nil {
+		proposed, proposedChecked = active, activeChecked
+	} else if probes.Discovered.Checked && probes.Discovered.Check.Address == current.Candidate.Address {
+		proposed, proposedChecked = probes.Discovered.Check, true
+	}
+
+	writable := proposedChecked && blueGreenMonitorIdentityVerified(current.ObservedLabel, current.Port, proposed) &&
+		proposed.Reachable && !proposed.ReadOnly && !proposed.InRecovery
+	nonWritableObserved := activeChecked || current.MemberHealth.Phase == v1alpha1.HealthUnhealthy
+	nonWritable := current.MemberHealth.Phase == v1alpha1.HealthUnhealthy
+	if activeChecked {
+		nonWritable = !targetWriterCheckWritable(current, active)
+	}
+	writableObserved := proposedChecked
+	if role == v1alpha1.BlueGreenSQLRoleReader && !activeChecked {
+		writableObserved = false
+	}
+
+	failureThreshold, recoveryThreshold := healthPolicy(s)
+	next.WritableStreak, next.WritableSince = advanceBlueGreenRoleCounter(
+		next.WritableStreak, next.WritableSince, writableObserved, writable, recoveryThreshold, s.Now,
+	)
+	next.NonWritableStreak, next.NonWritableSince = advanceBlueGreenRoleCounter(
+		next.NonWritableStreak, next.NonWritableSince, nonWritableObserved, nonWritable, failureThreshold, s.Now,
+	)
+	if writableObserved || nonWritableObserved {
+		if !equality.Semantic.DeepEqual(previous, next) || shouldRefreshHealthTimestamp(previous.LastObservedAt, s.Now, s.MonitorInterval) {
+			observedAt := metav1.NewTime(s.Now)
+			next.LastObservedAt = &observedAt
+		}
+	}
+	return next
+}
+
+func blueGreenRoleProbe(port int32, activeAddress string, fallback observe.HostCheck, fallbackChecked bool, dedicated observe.BlueGreenCoordinateProbeObservation) (observe.HostCheck, bool) {
+	if dedicated.Checked {
+		return dedicated.Check, true
+	}
+	if !fallbackChecked || (port > 0 && fallback.Port > 0 && fallback.Port != port) {
+		return observe.HostCheck{}, false
+	}
+	if activeAddress != "" && fallback.AddressVerified && fallback.Address != activeAddress {
+		return observe.HostCheck{}, false
+	}
+	return fallback, true
+}
+
+func advanceBlueGreenRoleCounter(streak int32, since *metav1.Time, observed, success bool, threshold int32, now time.Time) (int32, *metav1.Time) {
+	if !observed {
+		return streak, copyMetaTime(since)
+	}
+	if !success {
+		return 0, nil
+	}
+	if since == nil {
+		value := metav1.NewTime(now)
+		since = &value
+	}
+	return cappedIncrement(streak, threshold), copyMetaTime(since)
+}
+
+func blueGreenWriterWritableReady(s observe.Snapshot, gate v1alpha1.BlueGreenWriterRoleGateStatus) bool {
+	_, threshold := healthPolicy(s)
+	return gate.WritableStreak >= threshold && gate.WritableSince != nil && healthFresh(s, gate.LastObservedAt) &&
+		s.Now.Sub(gate.WritableSince.Time) >= healthyAfter(s)
+}
+
+func blueGreenWriterNonWritableReady(s observe.Snapshot, gate v1alpha1.BlueGreenWriterRoleGateStatus) bool {
+	threshold, _ := healthPolicy(s)
+	return gate.NonWritableStreak >= threshold && gate.NonWritableSince != nil && healthFresh(s, gate.LastObservedAt) &&
+		s.Now.Sub(gate.NonWritableSince.Time) >= unhealthyAfter(s)
 }
 
 type blueGreenCoordinateProposalObservation struct {
@@ -714,18 +974,19 @@ func blueGreenCoordinateProposal(lane v1alpha1.BlueGreenLane, label, endpoint st
 	return blueGreenCoordinateProposalObservation{check: fallback, verified: verified}, true
 }
 
-func blueGreenActiveAddressObservation(label string, port int32, role v1alpha1.BlueGreenSQLRole, previous v1alpha1.BlueGreenMemberCoordinateStatus, fallback observe.HostCheck, fallbackChecked bool, probes observe.BlueGreenMemberCoordinateObservation, proposal blueGreenCoordinateProposalObservation, proposalChecked bool) (bool, bool) {
+func blueGreenActiveAddressObservation(label string, port int32, previous v1alpha1.BlueGreenMemberCoordinateStatus, fallback observe.HostCheck, fallbackChecked bool, probes observe.BlueGreenMemberCoordinateObservation, proposal blueGreenCoordinateProposalObservation, proposalChecked bool) (bool, bool) {
 	if probes.Active.Checked {
 		check := probes.Active.Check
 		return true, check.Reachable && check.AddressVerified && check.Address == previous.Address &&
-			blueGreenMonitorIdentityVerified(label, port, check) && blueGreenMonitorRoleMatches(role, check)
+			blueGreenMonitorIdentityVerified(label, port, check)
 	}
 	if previous.CoordinatePhase == v1alpha1.BlueGreenCoordinateDNSFallback && proposalChecked && proposal.check.Address == previous.Address {
-		return true, proposal.verified
+		return true, proposal.check.AddressVerified && proposal.check.Address == previous.Address &&
+			blueGreenMonitorIdentityVerified(label, port, proposal.check)
 	}
 	if fallbackChecked {
 		if fallback.AddressVerified && fallback.Address == previous.Address {
-			return true, blueGreenMonitorIdentityVerified(label, port, fallback) && blueGreenMonitorRoleMatches(role, fallback)
+			return true, blueGreenMonitorIdentityVerified(label, port, fallback)
 		}
 		if fallback.AddressVerified && fallback.Address != previous.Address {
 			return true, false
@@ -792,7 +1053,8 @@ func advanceBlueGreenCoordinateCandidate(previous *v1alpha1.BlueGreenCoordinateC
 // blueGreenCoordinateCandidateReady requires both the saved count and elapsed
 // time before a replacement coordinate can be used.
 func blueGreenCoordinateCandidateReady(s observe.Snapshot, candidate *v1alpha1.BlueGreenCoordinateCandidateStatus) bool {
-	if candidate == nil || !candidate.Reachable || !candidate.IdentityVerified || !candidate.RoleVerified || candidate.Gate.SucceedingSince == nil {
+	if candidate == nil || !candidate.Reachable || !candidate.IdentityVerified || !candidate.RoleVerified ||
+		candidate.Gate.SucceedingSince == nil || !healthFresh(s, candidate.Gate.LastObservedAt) {
 		return false
 	}
 	_, recoveryThreshold := healthPolicy(s)
@@ -973,7 +1235,7 @@ func copyMetaTime(input *metav1.Time) *metav1.Time {
 // writer/reader grouping used by the Blue/Green state machine. AWS identity
 // relations are deliberately absent: source and target member counts and
 // roles are independent.
-func findBlueGreenRoles(s observe.Snapshot, evidence EvidenceVerdict, health HealthVerdict, view observe.BlueGreenObservation) blueGreenRoles {
+func findBlueGreenRoles(s observe.Snapshot, evidence EvidenceVerdict, view observe.BlueGreenObservation, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) blueGreenRoles {
 	blueWriter := evidence.Writer
 	blueReaders := append([]string(nil), evidence.Readers...)
 	if blueWriter == "" && s.Resource != nil {
@@ -982,23 +1244,28 @@ func findBlueGreenRoles(s observe.Snapshot, evidence EvidenceVerdict, health Hea
 	}
 
 	targetWriter := view.TargetWriter
-	_, baselinePresent := view.TargetMembers[targetWriter]
-	certain := targetWriter != "" && baselinePresent
-	if s.Monitor.Ran {
-		if check, checked := s.Monitor.Hosts[targetWriter]; checked && check.Reachable && check.InRecovery {
-			certain = false
-		}
-		for _, name := range s.BlueGreenTargetDiscovery.Readers {
-			if check, checked := s.Monitor.Hosts[name]; checked && check.Reachable && !check.InRecovery {
-				certain = false
-			}
-		}
-	}
+	writerCoordinate, writerFound := targetCoordinateByLabel(coordinates, targetWriter)
+	certain := targetWriter != "" && writerFound && targetWriterCoordinateUsable(s, writerCoordinate)
 
 	greenReaders := make([]string, 0, len(view.TargetMembers))
 	for name := range view.TargetMembers {
-		if name != targetWriter && health.Healthy(s, name) {
+		if name == targetWriter {
+			continue
+		}
+		if member, ok := targetCoordinateByLabel(coordinates, name); ok && targetReaderCoordinateUsable(s, member) {
 			greenReaders = append(greenReaders, name)
+		}
+	}
+	// A live one-pass omission may keep only a reader already serving on the
+	// Green wire. Current SQL still owns every new admission.
+	if coordinates != nil {
+		for _, member := range coordinates.Members {
+			if member.Lane != v1alpha1.BlueGreenLaneTarget || member.ObservedLabel == targetWriter ||
+				member.Missing == nil || member.Missing.Confirmed || !targetReaderCoordinateUsable(s, member) ||
+				!publishedReaderHasCoordinate(s, member) || containsString(greenReaders, member.ObservedLabel) {
+				continue
+			}
+			greenReaders = append(greenReaders, member.ObservedLabel)
 		}
 	}
 	blueReaders = uniqueSortedNamesExcluding(blueReaders, blueWriter)
@@ -1014,6 +1281,71 @@ func findBlueGreenRoles(s observe.Snapshot, evidence EvidenceVerdict, health Hea
 		groups.Writer.Green = []string{targetWriter}
 	}
 	return blueGreenRoles{Groups: groups, TargetWriter: targetWriter, Certain: certain}
+}
+
+func targetCoordinateByLabel(coordinates *v1alpha1.BlueGreenCoordinateSetStatus, label string) (v1alpha1.BlueGreenMemberCoordinateStatus, bool) {
+	if coordinates == nil || label == "" {
+		return v1alpha1.BlueGreenMemberCoordinateStatus{}, false
+	}
+	for _, member := range coordinates.Members {
+		if member.Lane == v1alpha1.BlueGreenLaneTarget && member.ObservedLabel == label {
+			return member, true
+		}
+	}
+	return v1alpha1.BlueGreenMemberCoordinateStatus{}, false
+}
+
+func targetCoordinateByHost(coordinates *v1alpha1.BlueGreenCoordinateSetStatus, host string) (v1alpha1.BlueGreenMemberCoordinateStatus, bool) {
+	if coordinates == nil || host == "" {
+		return v1alpha1.BlueGreenMemberCoordinateStatus{}, false
+	}
+	for _, member := range coordinates.Members {
+		if member.Lane == v1alpha1.BlueGreenLaneTarget && blueGreenMemberHasHost(member, host) {
+			return member, true
+		}
+	}
+	return v1alpha1.BlueGreenMemberCoordinateStatus{}, false
+}
+
+func blueGreenMemberHasHost(member v1alpha1.BlueGreenMemberCoordinateStatus, host string) bool {
+	return host != "" && (host == member.ActiveCoordinate || host == member.Address || host == member.Endpoint)
+}
+
+func committedBlueGreenCoordinate(s observe.Snapshot) string {
+	if s.Resource == nil {
+		return ""
+	}
+	return s.Resource.Status.BlueGreen.CommittedCoordinate
+}
+
+func targetCoordinateHost(member v1alpha1.BlueGreenMemberCoordinateStatus) string {
+	if member.ActiveCoordinate != "" {
+		return member.ActiveCoordinate
+	}
+	return member.Endpoint
+}
+
+func targetCoordinateHealthFresh(s observe.Snapshot, status v1alpha1.InstanceHealthStatus) bool {
+	return status.Phase == v1alpha1.HealthHealthy && healthFresh(s, status.LastObservedAt)
+}
+
+func targetWriterCoordinateUsable(s observe.Snapshot, member v1alpha1.BlueGreenMemberCoordinateStatus) bool {
+	return member.Missing == nil && member.Candidate == nil && targetCoordinateHost(member) != "" && member.IdentityVerified &&
+		targetCoordinateHealthFresh(s, member.MemberHealth) && !member.InRecovery
+}
+
+func targetReaderCoordinateUsable(s observe.Snapshot, member v1alpha1.BlueGreenMemberCoordinateStatus) bool {
+	return (member.Missing == nil || !member.Missing.Confirmed) && targetCoordinateHost(member) != "" &&
+		member.IdentityVerified && targetCoordinateHealthFresh(s, member.MemberHealth) && member.InRecovery
+}
+
+func publishedReaderHasCoordinate(s observe.Snapshot, member v1alpha1.BlueGreenMemberCoordinateStatus) bool {
+	for _, host := range s.Published.Reader.Desired.BackendHosts {
+		if host == member.ActiveCoordinate || host == member.Address || host == member.Endpoint {
+			return true
+		}
+	}
+	return false
 }
 
 func uniqueSortedNamesExcluding(names []string, excluded string) []string {
@@ -1034,7 +1366,7 @@ func uniqueSortedNamesExcluding(names []string, excluded string) []string {
 // decideBlueGreen advances one deployment by calling each state step in
 // wire order. The steps own their local rules; this entry only preserves
 // precedence between them.
-func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health HealthVerdict, view observe.BlueGreenObservation, roles blueGreenRoles) BlueGreenVerdict {
+func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health HealthVerdict, view observe.BlueGreenObservation, roles blueGreenRoles, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) BlueGreenVerdict {
 	prior := s.Resource.Status.BlueGreen
 	deploymentID := view.DeploymentIdentifier
 	if deploymentID == "" {
@@ -1042,13 +1374,14 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	}
 	signals := checkBlueGreen(s, view, roles, prior, deploymentID)
 	if prior.Source == "" {
-		return startBlueGreen(s, view, health, roles, prior, deploymentID, signals)
+		return startBlueGreen(s, view, roles, prior, deploymentID, signals, coordinates)
 	}
 
 	verdict := BlueGreenVerdict{
 		OwnsWriter: true, OwnsReader: true, Reader: keepPublished(s.Published.Reader),
 		Phase: v1alpha1.BlueGreenHolding, Source: prior.Source,
-		Committed: prior.CommittedCoordinate, ReturnMode: prior.ReturnMode, Tick: tickWindow,
+		Committed: prior.CommittedCoordinate, ReturnMode: prior.ReturnMode,
+		BlockedReason: prior.BlockedReason, Coordinates: coordinates, Tick: tickWindow,
 	}
 	if prior.ConfirmedAt != nil {
 		verdict.ConfirmedAt = prior.ConfirmedAt.Time
@@ -1063,32 +1396,37 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 		verdict.SwitchedAt = prior.SwitchedAt.Time
 	}
 	if verdict.Committed != "" {
-		verdict.CommittedWriter = committedGreenWriter(s, view, verdict.Committed)
+		verdict.CommittedWriter = committedGreenWriter(verdict.Coordinates, verdict.Committed)
 	}
 
 	if verdict.ReturnMode != "" {
+		verdict.BlockedReason = ""
 		return continueSourceReturn(s, verdict, health)
 	}
 	if signals.failed {
 		return failedWindow(s, verdict, health)
 	}
 	if verdict.Committed == "" {
-		return advancePendingSwitch(s, evidence, view, health, roles, prior, verdict, signals)
+		return advancePendingSwitch(s, evidence, view, roles, prior, verdict, signals)
 	}
 	if publishedWriterHost(s) != verdict.Committed {
-		return replayGreenSwitch(s, view, health, roles, verdict, signals.greenOpen)
+		return replayGreenSwitch(s, roles, verdict, signals.greenOpen)
 	}
-	if changed, ok := changeGreenWriter(s, view, health, roles, verdict); ok {
+	if signals.completed {
+		verdict.Coordinates = discardBlueGreenCandidates(verdict.Coordinates)
+		return serveGreen(s, health, roles, verdict, signals)
+	}
+	if changed, ok := changeGreenWriter(s, roles, verdict); ok {
 		return changed
 	}
-	return serveGreen(s, view, health, roles, verdict, signals)
+	return serveGreen(s, health, roles, verdict, signals)
 }
 
 // checkBlueGreen reads lifecycle signals without choosing a route.
 func checkBlueGreen(s observe.Snapshot, view observe.BlueGreenObservation, roles blueGreenRoles, prior v1alpha1.BlueGreenStatus, deploymentID string) blueGreenSignals {
 	metadata := currentMetadataFuncLifecycle(s, deploymentID)
 	immediateRDS := sameDeploymentImmediateRDS(s, view, prior)
-	greenOpen := greenWriteOpen(s) || greenWriterOpenNow(s, roles.TargetWriter)
+	greenOpen := greenWriterOpenNow(s, roles.TargetWriter)
 	claimed := metadata.State == v1alpha1.BlueGreenMetadataFuncInProgress ||
 		metadata.State == v1alpha1.BlueGreenMetadataFuncPostProcess ||
 		(!metadata.Authoritative && immediateRDS && view.Exists &&
@@ -1106,9 +1444,20 @@ func checkBlueGreen(s observe.Snapshot, view observe.BlueGreenObservation, roles
 	}
 }
 
+func discardBlueGreenCandidates(coordinates *v1alpha1.BlueGreenCoordinateSetStatus) *v1alpha1.BlueGreenCoordinateSetStatus {
+	next := copyCoordinateSet(coordinates)
+	if next == nil {
+		return nil
+	}
+	for index := range next.Members {
+		next.Members[index].Candidate = nil
+	}
+	return next
+}
+
 // startBlueGreen handles a deployment with no saved window. A writable Green
 // writer alone cannot open a window because it stays writable after completion.
-func startBlueGreen(s observe.Snapshot, view observe.BlueGreenObservation, health HealthVerdict, roles blueGreenRoles, prior v1alpha1.BlueGreenStatus, deploymentID string, signals blueGreenSignals) BlueGreenVerdict {
+func startBlueGreen(s observe.Snapshot, view observe.BlueGreenObservation, roles blueGreenRoles, prior v1alpha1.BlueGreenStatus, deploymentID string, signals blueGreenSignals, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) BlueGreenVerdict {
 	if deploymentID != "" && deploymentID == prior.LastCompletedDeploymentIdentifier {
 		return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: prior.CompletionSource}
 	}
@@ -1136,9 +1485,10 @@ func startBlueGreen(s observe.Snapshot, view observe.BlueGreenObservation, healt
 	case signals.claimed && source != "":
 		verdict := BlueGreenVerdict{
 			OwnsWriter: true, OwnsReader: true, Reader: keepPublished(s.Published.Reader),
-			Phase: v1alpha1.BlueGreenConfirmed, Source: source, ConfirmedAt: s.Now, Tick: tickWindow,
+			Phase: v1alpha1.BlueGreenConfirmed, Source: source, ConfirmedAt: s.Now,
+			Coordinates: coordinates, Tick: tickWindow,
 		}
-		return switchToGreen(s, verdict, view, health, roles)
+		return switchToGreen(s, verdict, view, roles)
 	case permitted && blueWriteLocked(s) && source != "":
 		return BlueGreenVerdict{
 			OwnsWriter: true, OwnsReader: true, Reader: keepPublished(s.Published.Reader),
@@ -1153,14 +1503,14 @@ func startBlueGreen(s observe.Snapshot, view observe.BlueGreenObservation, healt
 
 // advancePendingSwitch holds a suspected window until confirmation and never
 // publishes a Green route before the target facts resolve.
-func advancePendingSwitch(s observe.Snapshot, evidence EvidenceVerdict, view observe.BlueGreenObservation, health HealthVerdict, roles blueGreenRoles, prior v1alpha1.BlueGreenStatus, verdict BlueGreenVerdict, signals blueGreenSignals) BlueGreenVerdict {
+func advancePendingSwitch(s observe.Snapshot, evidence EvidenceVerdict, view observe.BlueGreenObservation, roles blueGreenRoles, prior v1alpha1.BlueGreenStatus, verdict BlueGreenVerdict, signals blueGreenSignals) BlueGreenVerdict {
 	if signals.claimed || signals.greenOpen || !verdict.ConfirmedAt.IsZero() {
 		if verdict.ConfirmedAt.IsZero() {
 			verdict.ConfirmedAt = s.Now
 		}
 		verdict.Source = updateSourceWriter(s, evidence, verdict.Source)
 		if len(view.TargetMembers) > 0 {
-			return switchToGreen(s, verdict, view, health, roles)
+			return switchToGreen(s, verdict, view, roles)
 		}
 		verdict.Phase = v1alpha1.BlueGreenConfirmed
 		return verdict
@@ -1181,7 +1531,7 @@ func advancePendingSwitch(s observe.Snapshot, evidence EvidenceVerdict, view obs
 
 // replayGreenSwitch restores a committed one-shot when a crash happened after
 // the checkpoint but before the route was published.
-func replayGreenSwitch(s observe.Snapshot, view observe.BlueGreenObservation, health HealthVerdict, roles blueGreenRoles, verdict BlueGreenVerdict, greenOpen bool) BlueGreenVerdict {
+func replayGreenSwitch(s observe.Snapshot, roles blueGreenRoles, verdict BlueGreenVerdict, greenOpen bool) BlueGreenVerdict {
 	if greenOpen {
 		verdict.Target = switchWriterTarget(s, verdict.Committed)
 	} else {
@@ -1189,7 +1539,7 @@ func replayGreenSwitch(s observe.Snapshot, view observe.BlueGreenObservation, he
 	}
 	verdict.Phase = v1alpha1.BlueGreenSwitching
 	if roles.Certain {
-		verdict.Reader = greenReaderTarget(s, view, health, roles)
+		verdict.Reader = greenReaderTarget(s, roles, verdict.Coordinates)
 	}
 	if !verdict.Reader.Publish {
 		verdict.Reader = keepPublished(s.Published.Reader)
@@ -1197,20 +1547,26 @@ func replayGreenSwitch(s observe.Snapshot, view observe.BlueGreenObservation, he
 	return verdict
 }
 
-// changeGreenWriter moves only after the old target is durably unhealthy and
-// the new SQL writer is healthy and writable in the current check.
-func changeGreenWriter(s observe.Snapshot, view observe.BlueGreenObservation, health HealthVerdict, roles blueGreenRoles, verdict BlueGreenVerdict) (BlueGreenVerdict, bool) {
-	if verdict.CommittedWriter == "" || roles.TargetWriter == "" || roles.TargetWriter == verdict.CommittedWriter {
+// changeGreenWriter moves only after the old coordinate is durably
+// non-writable and the proposed coordinate is durably healthy and writable.
+func changeGreenWriter(s observe.Snapshot, roles blueGreenRoles, verdict BlueGreenVerdict) (BlueGreenVerdict, bool) {
+	nextWriter, found := targetCoordinateByLabel(verdict.Coordinates, roles.TargetWriter)
+	if roles.TargetWriter == "" || !found {
 		return BlueGreenVerdict{}, false
 	}
-	if !targetWriterChangeConfirmed(s, health, verdict.CommittedWriter, roles.TargetWriter) {
-		verdict.Target = reloadWriterTarget(s, verdict.Committed)
-		verdict.Reader = holdReaderRoute(s)
-		verdict.Phase = v1alpha1.BlueGreenHolding
-		return verdict, true
+	coordinate := targetWriterProposedCoordinate(nextWriter)
+	if coordinate == "" || coordinate == verdict.Committed {
+		return BlueGreenVerdict{}, false
 	}
-	green, ok := view.TargetMembers[roles.TargetWriter]
-	if !ok || green.Endpoint == "" {
+	oldWriter, oldFound := targetCoordinateByHost(verdict.Coordinates, verdict.Committed)
+	splitBrain := oldFound && targetWriterSplitBrain(s, oldWriter, nextWriter, coordinate)
+	if splitBrain {
+		verdict.BlockedReason = blueGreenBlockedSplitBrain
+	}
+	if !oldFound || splitBrain || !targetWriterChangeConfirmed(s, oldWriter, nextWriter, coordinate) {
+		if !splitBrain {
+			verdict.BlockedReason = blueGreenBlockedWriterGate
+		}
 		verdict.Target = reloadWriterTarget(s, verdict.Committed)
 		verdict.Reader = holdReaderRoute(s)
 		verdict.Phase = v1alpha1.BlueGreenHolding
@@ -1223,18 +1579,22 @@ func changeGreenWriter(s observe.Snapshot, view observe.BlueGreenObservation, he
 		return verdict, true
 	}
 
-	coordinate := greenCoordinate(s, health, roles.TargetWriter, green)
+	if nextWriter.Candidate != nil && nextWriter.Candidate.Address == coordinate {
+		verdict.Coordinates, nextWriter = promoteTargetWriterCandidate(s, verdict.Coordinates, nextWriter)
+		coordinate = targetCoordinateHost(nextWriter)
+	}
 	verdict.Target = switchWriterTarget(s, coordinate)
 	if oneShotPending(s.Published.Reader, s.Workloads.Reader) {
 		verdict.Reader = keepPublished(s.Published.Reader)
 	} else {
-		verdict.Reader = reloadReaderTarget(greenReaderTarget(s, view, health, roles))
+		verdict.Reader = reloadReaderTarget(greenReaderTarget(s, roles, verdict.Coordinates))
 		if !verdict.Reader.Publish {
 			verdict.Reader = holdReaderRoute(s)
 		}
 	}
-	verdict.CommittedWriter = roles.TargetWriter
+	verdict.CommittedWriter = nextWriter.ObservedLabel
 	verdict.Committed = coordinate
+	verdict.BlockedReason = ""
 	verdict.SwitchedAt = s.Now
 	verdict.Phase = v1alpha1.BlueGreenSwitching
 	return verdict, true
@@ -1242,8 +1602,11 @@ func changeGreenWriter(s observe.Snapshot, view observe.BlueGreenObservation, he
 
 // serveGreen finishes every pending apply command before it may return traffic
 // to the source names.
-func serveGreen(s observe.Snapshot, view observe.BlueGreenObservation, health HealthVerdict, roles blueGreenRoles, verdict BlueGreenVerdict, signals blueGreenSignals) BlueGreenVerdict {
-	verdict.Reader = chooseGreenReaders(s, view, health, roles)
+func serveGreen(s observe.Snapshot, health HealthVerdict, roles blueGreenRoles, verdict BlueGreenVerdict, signals blueGreenSignals) BlueGreenVerdict {
+	if verdict.BlockedReason != "" && (s.BlueGreenTargetMonitor.Ran || s.BlueGreenCoordinateMonitor.Ran) {
+		verdict.BlockedReason = ""
+	}
+	verdict.Reader = chooseGreenReaders(s, roles, verdict.Coordinates)
 	acked := roleWorkloadConverged(s.Published.Writer, s.Workloads.Writer)
 	switch s.Published.Writer.Desired.ApplyMode {
 	case contract.ApplyModeHold:
@@ -1405,8 +1768,9 @@ func completedAfterRestart(s observe.Snapshot, view observe.BlueGreenObservation
 // requestBlueGreenImmediate spends one deployment-scoped RDS observation only
 // when a write lock opened suspicion and metadataFunc abstained.
 func requestBlueGreenImmediate(s observe.Snapshot, verdict *BlueGreenVerdict) {
+	view := greenView(s)
 	if verdict == nil || !verdict.Suspected || verdict.DeploymentIdentifier == "" ||
-		verdict.ImmediateAttempt != nil || s.Trigger.RDSImmediateDue || greenWriteOpen(s) {
+		verdict.ImmediateAttempt != nil || s.Trigger.RDSImmediateDue || greenWriterOpenNow(s, view.TargetWriter) {
 		return
 	}
 	if !s.Discovery.DiscoveryAttemptedLive() {
@@ -1417,7 +1781,7 @@ func requestBlueGreenImmediate(s observe.Snapshot, verdict *BlueGreenVerdict) {
 		return
 	}
 	reason := v1alpha1.BlueGreenImmediateMetadataFuncAbstained
-	if len(greenView(s).TargetMembers) == 0 {
+	if len(view.TargetMembers) == 0 {
 		reason = v1alpha1.BlueGreenImmediateCoordinatesMissing
 	}
 	requestedAt := metav1.NewTime(s.Now)
@@ -1450,8 +1814,8 @@ func immediateOutcome(outcome string) v1alpha1.BlueGreenImmediateOutcome {
 // one jump — writer and readers together. Until the coordinate
 // resolves, the window stays Confirmed: open (suppressing failover) but
 // not moving.
-func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.BlueGreenObservation, health HealthVerdict, roles blueGreenRoles) BlueGreenVerdict {
-	if view.Partial || !roles.Certain || !targetEvidenceReady(s, verdict, view, health, roles) {
+func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.BlueGreenObservation, roles blueGreenRoles) BlueGreenVerdict {
+	if view.Partial || !roles.Certain || !targetEvidenceReady(s, verdict, view, roles) {
 		// A live deployment with missing target facts is evidence of an
 		// incomplete read. An ambiguous direct role observation likewise cannot
 		// authorize a destructive switch.
@@ -1463,7 +1827,16 @@ func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.Bl
 		verdict.Phase = v1alpha1.BlueGreenConfirmed
 		return verdict
 	}
-	coordinate := greenCoordinate(s, health, roles.TargetWriter, green)
+	writerCoordinate, found := targetCoordinateByLabel(verdict.Coordinates, roles.TargetWriter)
+	if !found {
+		verdict.Phase = v1alpha1.BlueGreenConfirmed
+		return verdict
+	}
+	coordinate := targetCoordinateHost(writerCoordinate)
+	if coordinate == "" {
+		verdict.Phase = v1alpha1.BlueGreenConfirmed
+		return verdict
+	}
 
 	// The writer jumps with a hold — waiting clients keep their TCP while
 	// the green side opens for writes. The one exception: if source 2
@@ -1477,11 +1850,11 @@ func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.Bl
 	}
 	// The readers follow to their green pair coordinates (health-gated:
 	// a confirmed-Unhealthy green reader never enters the list) with the
-	// plain pause-kill-reload-resume — no hold. With no resolvable green
-	// reader target at all, the published payload is FROZEN rather than
+	// plain reload, never pause/kill/hold. With no resolvable green reader
+	// target at all, the published payload is FROZEN rather than
 	// falling through to the ordinary reader machine.
 	verdict.OwnsReader = true
-	verdict.Reader = greenReaderTarget(s, view, health, roles)
+	verdict.Reader = greenReaderTarget(s, roles, verdict.Coordinates)
 	if !verdict.Reader.Publish {
 		verdict.Reader = keepPublished(s.Published.Reader)
 	}
@@ -1497,8 +1870,8 @@ func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.Bl
 // checkpointed first, then a later target SQL topology checkpoint is monitored.
 // The parallel target discovery result from this pass can never authorize its
 // own jump because the monitor used the previous durable checkpoint.
-func targetEvidenceReady(s observe.Snapshot, verdict BlueGreenVerdict, view observe.BlueGreenObservation, health HealthVerdict, roles blueGreenRoles) bool {
-	if s.Resource == nil || verdict.ConfirmedAt.IsZero() || !s.Monitor.Ran {
+func targetEvidenceReady(s observe.Snapshot, verdict BlueGreenVerdict, view observe.BlueGreenObservation, roles blueGreenRoles) bool {
+	if s.Resource == nil || verdict.ConfirmedAt.IsZero() || !s.BlueGreenTargetMonitor.Ran {
 		return false
 	}
 	checkpoint := s.Resource.Status.BlueGreen.TargetDiscovery
@@ -1518,18 +1891,17 @@ func targetEvidenceReady(s observe.Snapshot, verdict BlueGreenVerdict, view obse
 	names := append([]string{checkpoint.Writer}, roles.Groups.Reader.Green...)
 	for _, name := range names {
 		member, exists := view.TargetMembers[name]
-		check, checked := s.Monitor.Hosts[name]
-		if !exists || member.Endpoint == "" || checkpoint.Endpoints[name] != member.Endpoint ||
-			!checked || !check.Reachable || (check.Identity != "" && check.Identity != name) {
+		coordinate, coordinateFound := targetCoordinateByLabel(verdict.Coordinates, name)
+		if !exists || member.Endpoint == "" || checkpoint.Endpoints[name] != member.Endpoint || !coordinateFound {
 			return false
 		}
 		if name == checkpoint.Writer {
-			if check.InRecovery {
+			if !targetWriterCoordinateUsable(s, coordinate) {
 				return false
 			}
 			continue
 		}
-		if !check.InRecovery || !health.Healthy(s, name) {
+		if !targetReaderCoordinateUsable(s, coordinate) {
 			return false
 		}
 	}
@@ -1539,32 +1911,92 @@ func targetEvidenceReady(s observe.Snapshot, verdict BlueGreenVerdict, view obse
 // committedGreenWriter restores the writer name for status written before the
 // explicit writer field. The durable selected coordinate and target SQL
 // checkpoint are sufficient; RDS DBI never authorizes a routing identity.
-func committedGreenWriter(s observe.Snapshot, view observe.BlueGreenObservation, committed string) string {
-	if s.Resource != nil {
-		for _, coordinate := range s.Resource.Status.BlueGreen.TargetCoordinates {
-			if coordinate.ActiveCoordinate == committed || coordinate.Address == committed || coordinate.Endpoint == committed {
-				return coordinate.Name
-			}
-		}
-	}
-	for name, member := range view.TargetMembers {
-		if member.Endpoint == committed {
-			return name
-		}
+func committedGreenWriter(coordinates *v1alpha1.BlueGreenCoordinateSetStatus, committed string) string {
+	if member, found := targetCoordinateByHost(coordinates, committed); found {
+		return member.ObservedLabel
 	}
 	return ""
 }
 
-// targetWriterChangeConfirmed is the only target-side writer failover gate.
-// SQL supplies both role names; durable health rejects the old writer and a
-// current direct writable check confirms the new writer.
-func targetWriterChangeConfirmed(s observe.Snapshot, health HealthVerdict, oldWriter, newWriter string) bool {
-	if oldWriter == "" || newWriter == "" || oldWriter == newWriter ||
-		!health.Unhealthy(s, oldWriter) || !health.Healthy(s, newWriter) || !s.Monitor.Ran {
+func targetWriterProposedCoordinate(member v1alpha1.BlueGreenMemberCoordinateStatus) string {
+	if member.Candidate != nil && member.Candidate.Address != "" {
+		return member.Candidate.Address
+	}
+	return targetCoordinateHost(member)
+}
+
+func targetWriterChangeConfirmed(s observe.Snapshot, oldWriter, newWriter v1alpha1.BlueGreenMemberCoordinateStatus, proposed string) bool {
+	if targetCoordinateHost(oldWriter) == "" || proposed == "" ||
+		targetWriterSplitBrain(s, oldWriter, newWriter, proposed) {
 		return false
 	}
-	check, ok := s.Monitor.Hosts[newWriter]
-	return ok && check.Reachable && !check.ReadOnly && !check.InRecovery
+	if newWriter.Candidate != nil && newWriter.Candidate.Address == proposed {
+		if !blueGreenCoordinateCandidateReady(s, newWriter.Candidate) {
+			return false
+		}
+	} else if targetCoordinateHost(newWriter) != proposed || !targetCoordinateHealthFresh(s, newWriter.MemberHealth) {
+		return false
+	}
+	return blueGreenWriterNonWritableReady(s, oldWriter.WriterRoleGate) &&
+		blueGreenWriterWritableReady(s, newWriter.WriterRoleGate)
+}
+
+func targetWriterCandidateSplitBrain(s observe.Snapshot, member v1alpha1.BlueGreenMemberCoordinateStatus) bool {
+	return member.Candidate != nil && targetWriterSplitBrain(s, member, member, member.Candidate.Address)
+}
+
+func targetWriterSplitBrain(s observe.Snapshot, oldWriter, newWriter v1alpha1.BlueGreenMemberCoordinateStatus, proposed string) bool {
+	return targetWriterWritableNowAt(s, oldWriter, targetCoordinateHost(oldWriter)) &&
+		targetWriterWritableNowAt(s, newWriter, proposed)
+}
+
+func targetWriterWritableNowAt(s observe.Snapshot, member v1alpha1.BlueGreenMemberCoordinateStatus, coordinate string) bool {
+	if coordinate == "" {
+		return false
+	}
+	if probes, found := s.BlueGreenCoordinateMonitor.Hosts[member.ObservedLabel]; found {
+		for _, probe := range []observe.BlueGreenCoordinateProbeObservation{
+			probes.Active,
+			probes.Candidate,
+			probes.Discovered,
+			probes.DNS,
+		} {
+			if probe.Checked && probe.Dialed == coordinate {
+				return targetWriterCheckWritable(member, probe.Check)
+			}
+		}
+	}
+	if !s.BlueGreenTargetMonitor.Ran {
+		return false
+	}
+	check, ok := s.BlueGreenTargetMonitor.Hosts[member.ObservedLabel]
+	if !ok || (coordinate != member.Endpoint && check.Address != coordinate) {
+		return false
+	}
+	return targetWriterCheckWritable(member, check)
+}
+
+func targetWriterCheckWritable(member v1alpha1.BlueGreenMemberCoordinateStatus, check observe.HostCheck) bool {
+	return blueGreenMonitorIdentityVerified(member.ObservedLabel, member.Port, check) &&
+		check.Reachable && !check.ReadOnly && !check.InRecovery
+}
+
+func promoteTargetWriterCandidate(s observe.Snapshot, coordinates *v1alpha1.BlueGreenCoordinateSetStatus, writer v1alpha1.BlueGreenMemberCoordinateStatus) (*v1alpha1.BlueGreenCoordinateSetStatus, v1alpha1.BlueGreenMemberCoordinateStatus) {
+	next := copyCoordinateSet(coordinates)
+	if next == nil || writer.Candidate == nil {
+		return next, writer
+	}
+	for index := range next.Members {
+		member := next.Members[index]
+		if member.Lane != v1alpha1.BlueGreenLaneTarget || member.ObservedLabel != writer.ObservedLabel ||
+			member.Candidate == nil || member.Candidate.Address != writer.Candidate.Address {
+			continue
+		}
+		promoted := promoteBlueGreenCoordinateCandidate(s, member)
+		next.Members[index] = promoted
+		return next, promoted
+	}
+	return next, writer
 }
 
 // greenCoordinate is the direct IP first — the one address the switchover
@@ -1618,14 +2050,14 @@ func durableTargetCoordinate(s observe.Snapshot, name string, instance observe.R
 // greenReaderHosts is the reader jump's coordinate set: every green
 // instance except the green writer, at its verified-IP-or-DNS coordinate,
 // sorted.
-func greenReaderHosts(s observe.Snapshot, view observe.BlueGreenObservation, health HealthVerdict, roles blueGreenRoles) []string {
+func greenReaderHosts(s observe.Snapshot, roles blueGreenRoles, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) []string {
 	byName := map[string]string{}
 	for _, name := range roles.Groups.Reader.Green {
-		instance, ok := view.TargetMembers[name]
-		if !ok || instance.Endpoint == "" || !health.Healthy(s, name) {
+		member, ok := targetCoordinateByLabel(coordinates, name)
+		if !ok || !targetReaderCoordinateUsable(s, member) {
 			continue
 		}
-		byName[instanceNameOf(name)] = greenCoordinate(s, health, name, instance)
+		byName[name] = targetCoordinateHost(member)
 	}
 	return sortedHosts(byName)
 }
@@ -1636,14 +2068,14 @@ func greenReaderHosts(s observe.Snapshot, view observe.BlueGreenObservation, hea
 // them while existing ones drain naturally — clients are never interrupted.
 // An empty admissible reader set falls back to the green writer; an unresolved
 // writer returns no target so the window freezes the last published payload.
-func greenReaderTarget(s observe.Snapshot, view observe.BlueGreenObservation, health HealthVerdict, roles blueGreenRoles) RoleTarget {
-	hosts := greenReaderHosts(s, view, health, roles)
+func greenReaderTarget(s observe.Snapshot, roles blueGreenRoles, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) RoleTarget {
+	hosts := greenReaderHosts(s, roles, coordinates)
 	if len(hosts) == 0 {
 		// No green reader (an asymmetric deployment with readers only on
 		// blue): fall back to the green WRITER coordinate so reads route to
 		// it — never an empty reader list.
-		if writer, ok := view.TargetMembers[roles.TargetWriter]; ok && writer.Endpoint != "" {
-			hosts = []string{greenCoordinate(s, health, roles.TargetWriter, writer)}
+		if writer, ok := targetCoordinateByLabel(coordinates, roles.TargetWriter); ok && targetWriterCoordinateUsable(s, writer) {
+			hosts = []string{targetCoordinateHost(writer)}
 		} else {
 			return RoleTarget{}
 		}
@@ -1664,7 +2096,7 @@ func greenReaderTarget(s observe.Snapshot, view observe.BlueGreenObservation, he
 // healthy green reader left the list falls back to the green writer — all
 // as plain reloads, never another pause-kill. An unacked one-shot always
 // stays put above everything else.
-func chooseGreenReaders(s observe.Snapshot, view observe.BlueGreenObservation, health HealthVerdict, roles blueGreenRoles) RoleTarget {
+func chooseGreenReaders(s observe.Snapshot, roles blueGreenRoles, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) RoleTarget {
 	// 1. An unacked one-shot on the wire stays put, above everything else:
 	//    a coordinate blip must never overwrite an in-flight pause-kill with
 	//    a new switch generation before the agent acked the old one.
@@ -1674,7 +2106,7 @@ func chooseGreenReaders(s observe.Snapshot, view observe.BlueGreenObservation, h
 	if !roles.Certain {
 		return holdReaderRoute(s)
 	}
-	want := greenReaderTarget(s, view, health, roles)
+	want := greenReaderTarget(s, roles, coordinates)
 	if !want.Publish {
 		// No resolvable green target this pass: freeze the published
 		// payload — an open window never yields to the ordinary machine.
@@ -1684,7 +2116,7 @@ func chooseGreenReaders(s observe.Snapshot, view observe.BlueGreenObservation, h
 	//    blue) — re-issue the jump. greenReaderTarget carries the
 	//    zero-healthy-reader writer fallback, so that case re-issues too
 	//    instead of normalizing an old blue payload.
-	if !readerOnGreen(s, view) {
+	if !readerOnGreen(s, coordinates) {
 		return want
 	}
 	// 3. Landed. Health tracking: compare MEMBERSHIP by green identity, not
@@ -1692,8 +2124,8 @@ func chooseGreenReaders(s observe.Snapshot, view observe.BlueGreenObservation, h
 	//    A changed set — an Unhealthy member dropped, a recovered member
 	//    rejoining, or the writer-fallback engaging/releasing — republishes
 	//    the health-gated list as a plain reload.
-	if published, ok := greenMemberNames(s, view, s.Published.Reader.Desired.BackendHosts); ok {
-		wanted, _ := greenMemberNames(s, view, want.Desired.BackendHosts)
+	if published, ok := greenMemberNames(coordinates, s.Published.Reader.Desired.BackendHosts); ok {
+		wanted, _ := greenMemberNames(coordinates, want.Desired.BackendHosts)
 		if !sameNameSet(published, wanted) ||
 			!slices.Equal(s.Published.Reader.Desired.BackendHosts, want.Desired.BackendHosts) {
 			return reloadReaderTarget(want)
@@ -1718,25 +2150,16 @@ func reloadReaderTarget(target RoleTarget) RoleTarget {
 // accepting every representation of a coordinate (endpoint name or verified
 // IP). ok=false when any host maps to no known green coordinate — the caller
 // then leaves the payload to the jump/normalize paths rather than guessing.
-func greenMemberNames(s observe.Snapshot, view observe.BlueGreenObservation, hosts []string) (map[string]bool, bool) {
+func greenMemberNames(coordinates *v1alpha1.BlueGreenCoordinateSetStatus, hosts []string) (map[string]bool, bool) {
 	coords := map[string]string{} // representation -> green instance name
-	add := func(name string, instance observe.RDSInstance) {
-		if instance.Endpoint == "" {
-			return
-		}
-		coords[instance.Endpoint] = name
-		if check, ok := s.Monitor.Hosts[name]; ok && check.Address != "" {
-			coords[check.Address] = name
-		}
-	}
-	for name, instance := range view.TargetMembers {
-		add(name, instance)
-	}
-	if s.Resource != nil {
-		for _, coordinate := range s.Resource.Status.BlueGreen.TargetCoordinates {
+	if coordinates != nil {
+		for _, coordinate := range coordinates.Members {
+			if coordinate.Lane != v1alpha1.BlueGreenLaneTarget {
+				continue
+			}
 			for _, representation := range []string{coordinate.Endpoint, coordinate.Address, coordinate.ActiveCoordinate} {
 				if representation != "" {
-					coords[representation] = coordinate.Name
+					coords[representation] = coordinate.ObservedLabel
 				}
 			}
 		}
@@ -1768,39 +2191,13 @@ func sameNameSet(a, b map[string]bool) bool {
 // coordinates, in ANY representation (endpoint name or verified IP). The
 // green WRITER coordinate counts too, for the zero-green-reader fallback.
 // The jump has landed; a differing string is a wobble, not a miss.
-func readerOnGreen(s observe.Snapshot, view observe.BlueGreenObservation) bool {
-	// Accept every green reader coordinate plus the green writer fallback.
-	// Membership differences are handled below by the identity-set comparison,
-	// which turns fallback entry/exit and health changes into plain reloads.
+func readerOnGreen(s observe.Snapshot, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) bool {
 	accept := map[string]bool{}
-	addCoord := func(name string, instance observe.RDSInstance) {
-		if instance.Endpoint == "" {
-			return
-		}
-		accept[instance.Endpoint] = true
-		if check, ok := s.Monitor.Hosts[name]; ok && check.Address != "" {
-			accept[check.Address] = true
-		}
-	}
-	for name, instance := range view.TargetMembers {
-		if name == view.TargetWriter {
-			continue
-		}
-		// EVERY green reader coordinate counts as "on green" — a published
-		// member that later went Unhealthy is still landed (the health
-		// reshape is step 3's job, not a re-jump). Only the writer-fallback
-		// acceptance below is health-gated.
-		addCoord(name, instance)
-	}
-	// The green WRITER coordinate is always an accepted representation: a
-	// published writer-fallback (no healthy green reader at the time) is
-	// LANDED — upgrading it back to the reader list when a member recovers
-	// is the health-reshape step's job (a plain reload), never a re-jump.
-	if writer, ok := view.TargetMembers[view.TargetWriter]; ok {
-		addCoord(view.TargetWriter, writer)
-	}
-	if s.Resource != nil {
-		for _, coordinate := range s.Resource.Status.BlueGreen.TargetCoordinates {
+	if coordinates != nil {
+		for _, coordinate := range coordinates.Members {
+			if coordinate.Lane != v1alpha1.BlueGreenLaneTarget {
+				continue
+			}
 			for _, representation := range []string{coordinate.Endpoint, coordinate.Address, coordinate.ActiveCoordinate} {
 				if representation != "" {
 					accept[representation] = true
@@ -1843,10 +2240,10 @@ func holdReaderRoute(s observe.Snapshot) RoleTarget {
 // greenWriterOpenNow reports the specific green writer answering writable in
 // this pass's direct monitor result.
 func greenWriterOpenNow(s observe.Snapshot, greenWriter string) bool {
-	if !s.Monitor.Ran {
+	if !s.BlueGreenTargetMonitor.Ran {
 		return false
 	}
-	check, ok := s.Monitor.Hosts[greenWriter]
+	check, ok := s.BlueGreenTargetMonitor.Hosts[greenWriter]
 	return ok && check.Reachable && !check.ReadOnly && !check.InRecovery
 }
 
@@ -1896,7 +2293,7 @@ func returnToSource(s observe.Snapshot, verdict BlueGreenVerdict, health HealthV
 
 func sourceReturnTargets(s observe.Snapshot, verdict BlueGreenVerdict, health HealthVerdict, completedAt time.Time) (RoleTarget, RoleTarget, bool) {
 	if s.Resource == nil || completedAt.IsZero() || s.Resource.Status.Topology.LastDiscovery.ObservedAt == nil ||
-		!s.Resource.Status.Topology.LastDiscovery.ObservedAt.Time.After(completedAt) || !s.Monitor.Ran {
+		!s.Resource.Status.Topology.LastDiscovery.ObservedAt.Time.After(completedAt) || !s.CanonicalMonitor.Ran {
 		return RoleTarget{}, RoleTarget{}, false
 	}
 	checkpoint := s.Resource.Status.Topology.LastDiscovery
@@ -1904,7 +2301,7 @@ func sourceReturnTargets(s observe.Snapshot, verdict BlueGreenVerdict, health He
 	if checkpoint.Writer == "" || writerEndpoint == "" {
 		return RoleTarget{}, RoleTarget{}, false
 	}
-	check, ok := s.Monitor.Hosts[checkpoint.Writer]
+	check, ok := s.CanonicalMonitor.Hosts[checkpoint.Writer]
 	if !ok || !check.Reachable || check.ReadOnly || check.InRecovery ||
 		!health.Healthy(s, checkpoint.Writer) {
 		return RoleTarget{}, RoleTarget{}, false
@@ -1916,7 +2313,7 @@ func sourceReturnTargets(s observe.Snapshot, verdict BlueGreenVerdict, health He
 			continue
 		}
 		endpoint := checkpoint.Endpoints[name]
-		readerCheck, checked := s.Monitor.Hosts[name]
+		readerCheck, checked := s.CanonicalMonitor.Hosts[name]
 		if endpoint == "" || !checked || !readerCheck.Reachable || !readerCheck.InRecovery || !health.Healthy(s, name) {
 			return RoleTarget{}, RoleTarget{}, false
 		}
@@ -2020,10 +2417,10 @@ const (
 // but remains Unchecked for the published blue writer.
 func blueWriteLockState(s observe.Snapshot) blueWriteLockObservation {
 	name := instanceNameOf(publishedWriterHost(s))
-	if name == "" || !s.Monitor.Ran {
+	if name == "" || !s.CanonicalMonitor.Ran {
 		return blueWriteLockUnchecked
 	}
-	check, ok := s.Monitor.Hosts[name]
+	check, ok := s.CanonicalMonitor.Hosts[name]
 	if !ok {
 		return blueWriteLockUnchecked
 	}
@@ -2058,7 +2455,7 @@ func updateSourceWriter(s observe.Snapshot, evidence EvidenceVerdict, current st
 	if evidence.Confidence != ConfidenceConfirmed || evidence.Writer != writer {
 		return current
 	}
-	check, ok := s.Monitor.Hosts[writer]
+	check, ok := s.CanonicalMonitor.Hosts[writer]
 	if !ok || !check.Reachable || check.ReadOnly || check.InRecovery {
 		return current
 	}
@@ -2092,11 +2489,11 @@ func failedWindow(s observe.Snapshot, verdict BlueGreenVerdict, health HealthVer
 // sourceHealthy requires saved health and a current writable check. Health
 // alone only debounces reachability and cannot prove write capability.
 func sourceHealthy(s observe.Snapshot, sourceHost string, health HealthVerdict) bool {
-	if !s.Monitor.Ran {
+	if !s.CanonicalMonitor.Ran {
 		return false
 	}
 	name := instanceNameOf(sourceHost)
-	check, ok := s.Monitor.Hosts[name]
+	check, ok := s.CanonicalMonitor.Hosts[name]
 	return health.Healthy(s, name) && ok && check.Reachable && !check.ReadOnly && !check.InRecovery
 }
 
@@ -2163,24 +2560,6 @@ func preservePreparedOnUnchecked(prior v1alpha1.BlueGreenStatus, view observe.Bl
 func preserveSuspectedWithoutWriterMonitor(prior v1alpha1.BlueGreenStatus, s observe.Snapshot, view observe.BlueGreenObservation) bool {
 	return prior.Phase == v1alpha1.BlueGreenSuspected && blueWriteLockState(s) == blueWriteLockUnchecked &&
 		blueGreenPresence(view) != blueGreenDeploymentAbsent
-}
-
-// greenWriteOpen is source 2: some green instance answers reachable and
-// WRITABLE on a direct check. Before the switchover flips, every green
-// member is read-only — one opening for writes means the switch is on.
-func greenWriteOpen(s observe.Snapshot) bool {
-	if !s.Monitor.Ran {
-		return false
-	}
-	for name, check := range s.Monitor.Hosts {
-		if !greenClonePattern.MatchString(name) {
-			continue
-		}
-		if check.Reachable && !check.ReadOnly && !check.InRecovery {
-			return true
-		}
-	}
-	return false
 }
 
 // deploymentKnown reports a blue/green deployment is present — either this

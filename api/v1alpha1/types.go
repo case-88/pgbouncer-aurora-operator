@@ -780,6 +780,8 @@ type BlueGreenStatus struct {
 	// complete pre-switch snapshot can be recovered. Current facts must not be
 	// copied backward to fabricate that baseline.
 	SnapshotIncomplete bool `json:"snapshotIncomplete,omitempty"`
+	// BlockedReason explains a safety hold that the display phase alone cannot.
+	BlockedReason string `json:"blockedReason,omitempty"`
 	// Coordinates holds source/target member routing state keyed logically by
 	// deployment, lane, verified IP, and port. Observed labels are aliases and
 	// SQL roles are joined from discovery rather than copied into this state.
@@ -963,8 +965,9 @@ type BlueGreenCandidateGateStatus struct {
 // BlueGreenMissingStatus is the durable successful-discovery omission gate.
 // Its presence never removes ActiveCoordinate by itself.
 type BlueGreenMissingStatus struct {
-	Count int32       `json:"count,omitempty"`
-	Since metav1.Time `json:"since"`
+	Count     int32       `json:"count,omitempty"`
+	Since     metav1.Time `json:"since"`
+	Confirmed bool        `json:"confirmed,omitempty"`
 }
 
 // BlueGreenWriterRoleGateStatus separates physical health from writer role.

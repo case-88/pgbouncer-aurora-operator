@@ -5197,6 +5197,8 @@ spec:
                 type: object
               blueGreen:
                 properties:
+                  blockedReason:
+                    type: string
                   committedCoordinate:
                     type: string
                   completionSource:

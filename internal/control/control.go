@@ -69,7 +69,9 @@ func Decide(s observe.Snapshot) Decision {
 	}
 	s = resetBlueGreenForDeployment(s)
 
-	health := DecideHealth(s)
+	healthSnapshot := s
+	healthSnapshot.Monitor = s.CanonicalMonitor
+	health := DecideHealth(healthSnapshot)
 	d.Contract = DecideAgentContract(s)
 	d.Evidence = DecideEvidence(s)
 	blueGreen := DecideBlueGreen(s, d.Evidence, health)
@@ -180,6 +182,9 @@ func selectTopologyTransition(writer WriterVerdict, readers ReaderVerdict, reade
 		transition.Scenario = v1alpha1.TransitionBlueGreen
 		transition.Phase = string(blueGreen.Phase)
 		transition.Reason = blueGreenTransitionReason(blueGreen.Phase)
+		if blueGreen.BlockedReason != "" {
+			transition.Reason = blueGreen.BlockedReason
+		}
 		transition.StartedAt = blueGreen.SwitchedAt
 		transition.InProgress = true
 	case writer.Phase != v1alpha1.FailoverStable:
@@ -192,6 +197,9 @@ func selectTopologyTransition(writer WriterVerdict, readers ReaderVerdict, reade
 		transition.Scenario = v1alpha1.TransitionBlueGreen
 		transition.Phase = string(blueGreen.Phase)
 		transition.Reason = blueGreenTransitionReason(blueGreen.Phase)
+		if blueGreen.BlockedReason != "" {
+			transition.Reason = blueGreen.BlockedReason
+		}
 		transition.StartedAt = blueGreen.SwitchedAt
 		transition.InProgress = true
 	case fallback.Phase != v1alpha1.FallbackInactive:
