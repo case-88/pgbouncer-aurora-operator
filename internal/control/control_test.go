@@ -1274,6 +1274,64 @@ func TestFailoverWindowRetainsPromotedWriterDespiteUnhealthyHealth(t *testing.T)
 	}
 }
 
+func TestOpenFailoverWindowOnlyProtectsItsTwoWriters(t *testing.T) {
+	s := readerSnapshot(func(s *observe.Snapshot) {
+		switchedAt := metav1.NewTime(s.Now.Add(-5 * time.Second))
+		s.Published.Writer = observe.RolePublished{
+			Exists: true,
+			Desired: contract.Desired{
+				ContractVersion:   1,
+				DesiredGeneration: 2,
+				Role:              contract.RoleWriter,
+				BackendHosts:      []string{"db-2.abc.example"},
+				BackendPort:       5432,
+				ApplyMode:         contract.ApplyModeReload,
+			},
+		}
+		s.Published.Reader.Desired.BackendHosts = []string{
+			"db-0.abc.example",
+			"db-2.abc.example",
+			"db-4.abc.example",
+		}
+		s.Resource.Status.Failover = v1alpha1.FailoverStatus{
+			Phase:      v1alpha1.FailoverWaiting,
+			OldWriter:  "db-1",
+			NewWriter:  "db-2",
+			SwitchedAt: &switchedAt,
+		}
+		s.Discovery.Writer = "db-2"
+		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
+		s.Discovery.Endpoints["db-4"] = "db-4.abc.example"
+		s.Monitor.Hosts = map[string]observe.HostCheck{
+			"db-0": {Reachable: true, ReadOnly: true},
+			"db-1": {Reachable: false},
+			"db-2": {Reachable: true},
+			"db-3": {Reachable: true, ReadOnly: true},
+			"db-4": {Reachable: true, ReadOnly: true},
+		}
+		s.RDS.Writer = "db-1"
+		s.RDS.Instances = map[string]observe.RDSInstance{
+			"db-4": {Status: "deleting", Endpoint: "db-4.abc.example", Port: 5432},
+		}
+	})
+
+	decision := Decide(s)
+	wantHosts := []string{
+		"db-0.abc.example",
+		"db-2.abc.example",
+		"db-3.abc.example",
+	}
+	if !decision.Reader.Publish || !reflect.DeepEqual(decision.Reader.Desired.BackendHosts, wantHosts) {
+		t.Fatalf("open failover reader hosts = %v, publish=%t; want %v", decision.Reader.Desired.BackendHosts, decision.Reader.Publish, wantHosts)
+	}
+	if !reflect.DeepEqual(decision.Report.ReaderSet.Added, []string{"db-3"}) || !reflect.DeepEqual(decision.Report.ReaderSet.Removed, []string{"db-4"}) {
+		t.Fatalf("ordinary reader changes during failover = added %v removed %v", decision.Report.ReaderSet.Added, decision.Report.ReaderSet.Removed)
+	}
+	if decision.Reader.Desired.DesiredGeneration != 0 || decision.Reader.Desired.ApplyMode != contract.ApplyModeReload {
+		t.Fatalf("ordinary reader publish contract changed: %+v", decision.Reader.Desired)
+	}
+}
+
 // An explicitly one-pass health policy admits a monitor-confirmed reader on
 // its first sighting. The production default recovery threshold is covered by
 // the dedicated health state-machine tests.

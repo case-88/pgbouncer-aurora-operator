@@ -36,9 +36,6 @@ var fixed = []string{
 	"internal/contract/contract.go",
 	"internal/contract/contract_test.go",
 	"internal/control/bluegreen.go",
-	"internal/control/bluegreen_coordinate.go",
-	"internal/control/bluegreen_coordinate_test.go",
-	"internal/control/bluegreen_snapshot.go",
 	"internal/control/control.go",
 	"internal/control/control_test.go",
 	"internal/control/evidence.go",
@@ -63,6 +60,46 @@ var fixed = []string{
 	"internal/runtime/schedule.go",
 	"internal/web/web.go",
 	"internal/web/web_test.go",
+}
+
+func TestControlScenarioOwnership(t *testing.T) {
+	tests := []struct {
+		file      string
+		forbidden []string
+	}{
+		{
+			file: "internal/control/readers.go",
+			forbidden: []string{
+				"WriterVerdict",
+				"BlueGreenVerdict",
+				"Resource.Status.BlueGreen",
+				"BlueGreenTargetMonitor",
+				"greenClonePattern",
+			},
+		},
+		{
+			file: "internal/control/failover.go",
+			forbidden: []string{
+				"BlueGreenVerdict",
+				"Status.BlueGreen",
+				"BlueGreenTargetDiscovery",
+				"BlueGreenTargetMonitor",
+				"TargetCoordinates",
+			},
+		},
+	}
+
+	for _, test := range tests {
+		data, err := os.ReadFile(filepath.Join("../..", test.file))
+		if err != nil {
+			t.Fatalf("read %s: %v", test.file, err)
+		}
+		for _, token := range test.forbidden {
+			if bytes.Contains(data, []byte(token)) {
+				t.Errorf("%s must not own scenario state %q", test.file, token)
+			}
+		}
+	}
 }
 
 func TestLayoutIsFixed(t *testing.T) {
