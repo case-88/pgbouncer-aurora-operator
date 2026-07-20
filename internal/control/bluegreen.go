@@ -1999,54 +1999,6 @@ func promoteTargetWriterCandidate(s observe.Snapshot, coordinates *v1alpha1.Blue
 	return next, writer
 }
 
-// greenCoordinate is the direct IP first — the one address the switchover
-// window never kills (measured) — but only a two-step verified one.
-// Otherwise the green DNS name carries the jump.
-func greenCoordinate(s observe.Snapshot, health HealthVerdict, name string, instance observe.RDSInstance) string {
-	if coordinate, ok := durableTargetCoordinate(s, name, instance); ok {
-		phase := coordinate.CoordinatePhase
-		if phase == "" && coordinate.CoordinateSource == "direct-ip" {
-			phase = v1alpha1.BlueGreenCoordinateIPVerified
-		}
-		switch phase {
-		case v1alpha1.BlueGreenCoordinateDNSFallback:
-			return instance.Endpoint
-		case v1alpha1.BlueGreenCoordinateIPVerified:
-			if health.Unhealthy(s, name) {
-				return instance.Endpoint
-			}
-			if coordinate.ActiveCoordinate != "" {
-				return coordinate.ActiveCoordinate
-			}
-			if coordinate.Address != "" {
-				return coordinate.Address
-			}
-		}
-	}
-	if check, ok := s.Monitor.Hosts[name]; ok && check.Reachable && check.AddressVerified && check.Address != "" {
-		return check.Address
-	}
-	return instance.Endpoint
-}
-
-// durableTargetCoordinate returns a coordinate only while SQL member name,
-// endpoint, and port still identify the same target member. RDS DBI and AWS
-// source relations are not routing identity.
-func durableTargetCoordinate(s observe.Snapshot, name string, instance observe.RDSInstance) (v1alpha1.BlueGreenTargetCoordinateStatus, bool) {
-	if s.Resource == nil {
-		return v1alpha1.BlueGreenTargetCoordinateStatus{}, false
-	}
-	for _, coordinate := range s.Resource.Status.BlueGreen.TargetCoordinates {
-		// Identity is name + endpoint + port, matching sameTargetCoordinateIdentity:
-		// a rename changes both name and endpoint (endpoint is name.domain), so a
-		// changed endpoint is a fresh coordinate whose prior IP must not carry over.
-		if coordinate.Name == name && coordinate.Endpoint == instance.Endpoint && coordinate.Port == instance.Port {
-			return coordinate, true
-		}
-	}
-	return v1alpha1.BlueGreenTargetCoordinateStatus{}, false
-}
-
 // greenReaderHosts is the reader jump's coordinate set: every green
 // instance except the green writer, at its verified-IP-or-DNS coordinate,
 // sorted.
