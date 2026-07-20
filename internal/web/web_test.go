@@ -53,7 +53,9 @@ func TestRefreshReadsOnlyCRStatusAndHonorsWatchNames(t *testing.T) {
 	}
 	if len(resource.Status.RDS.BlueGreen.TargetMembers) != 2 ||
 		resource.Status.BlueGreen.TargetDiscovery == nil ||
-		len(resource.Status.BlueGreen.TargetCoordinates) != 2 {
+		resource.Status.BlueGreen.StartSnapshot == nil ||
+		resource.Status.BlueGreen.Coordinates == nil ||
+		len(resource.Status.BlueGreen.Coordinates.Members) != 2 {
 		t.Fatalf("Blue/Green source separation was not preserved: %#v", resource.Status.BlueGreen)
 	}
 	if snapshot.Summary != (Summary{Clusters: 1, Transitions: 1, Fallbacks: 1, Attention: 1}) {
@@ -112,15 +114,36 @@ func TestHandlersServeStaticHTMLAndSnapshotJSON(t *testing.T) {
 		"RDS Blue/Green inventory (AWS, slow)",
 		"Target SQL topology (fast)",
 		"Monitor coordinates",
+		"Start snapshot",
 		"Confirmed at",
 		"Target SQL observed",
-		"Completion observed",
-		"Canonical SQL observed",
+		"Metadata function observed",
+		"Source SQL observed",
 	} {
 		if !strings.Contains(html.Body.String(), label) {
 			t.Fatalf("status page must expose %q as a distinct source or checkpoint", label)
 		}
 	}
+	if strings.Contains(html.Body.String(), "Completion observed") {
+		t.Fatal("metadata function observation must not be labeled as completion evidence")
+	}
+	if !strings.Contains(html.Body.String(), "object(blueGreen.coordinates).members") ||
+		strings.Contains(html.Body.String(), "renderMonitorCoordinates(blueGreen.targetCoordinates)") {
+		t.Fatal("monitor table must consume the current coordinate state, not the compatibility projection")
+	}
+	detailAt := strings.Index(html.Body.String(), "function renderDetail()")
+	if detailAt < 0 {
+		t.Fatal("renderDetail is missing from status page")
+	}
+	detailScript := html.Body.String()[detailAt:]
+	assertTextOrder(t, detailScript,
+		"Scenario records",
+		"renderTargetSQLTopology(blueGreen.targetDiscovery)",
+		"renderMonitorCoordinates(status)",
+		"renderBlueGreenControl(status)",
+		"renderBlueGreenInventory(object(object(status.rds).blueGreen))",
+		"renderRDS(status.rds, status.rdsObservation)",
+	)
 
 	jsonResponse := httptest.NewRecorder()
 	server.JSONHandler().ServeHTTP(jsonResponse, httptest.NewRequest(http.MethodGet, StatusJSONPath, nil))
@@ -139,6 +162,21 @@ func TestHandlersServeStaticHTMLAndSnapshotJSON(t *testing.T) {
 	server.JSONHandler().ServeHTTP(post, httptest.NewRequest(http.MethodPost, StatusJSONPath, nil))
 	if post.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("POST status code = %d, want %d", post.Code, http.StatusMethodNotAllowed)
+	}
+}
+
+func assertTextOrder(t *testing.T, text string, values ...string) {
+	t.Helper()
+	previous := -1
+	for _, value := range values {
+		index := strings.Index(text, value)
+		if index < 0 {
+			t.Fatalf("%q is missing from rendered page", value)
+		}
+		if index <= previous {
+			t.Fatalf("%q appears out of order", value)
+		}
+		previous = index
 	}
 }
 
@@ -206,6 +244,14 @@ func statusResource(name string) *v1alpha1.PgBouncerAurora {
 				Phase:                v1alpha1.BlueGreenCompleted,
 				DeploymentIdentifier: "bgd-test-1",
 				ConfirmedAt:          &now,
+				StartSnapshot: &v1alpha1.BlueGreenStartSnapshotStatus{
+					DeploymentIdentifier: "bgd-test-1", State: v1alpha1.BlueGreenSnapshotFrozen,
+					ObservedAt: &now, FrozenAt: &now,
+					Lanes: []v1alpha1.BlueGreenLaneSnapshotStatus{
+						{Lane: v1alpha1.BlueGreenLaneSource, Complete: true, ObservedAt: &now},
+						{Lane: v1alpha1.BlueGreenLaneTarget, Complete: true, ObservedAt: &now},
+					},
+				},
 				MetadataFunc: &v1alpha1.BlueGreenMetadataFuncStatus{
 					State: v1alpha1.BlueGreenMetadataFuncCompleted, RawStatus: "SWITCHOVER_COMPLETED", ObservedAt: &now,
 				},
@@ -213,10 +259,10 @@ func statusResource(name string) *v1alpha1.PgBouncerAurora {
 					DeploymentIdentifier: "bgd-test-1", Writer: "g-1", Readers: []string{"g-0"},
 					Endpoints: map[string]string{"g-0": "g-0.example", "g-1": "g-1.example"}, Port: 5432, ObservedAt: &now,
 				},
-				TargetCoordinates: []v1alpha1.BlueGreenTargetCoordinateStatus{
-					{Name: "g-0", Endpoint: "g-0.example", Address: "192.0.2.10", Port: 5432, Role: "reader", ActiveCoordinate: "192.0.2.10", CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified, Reachable: true, ObservedAt: &now},
-					{Name: "g-1", Endpoint: "g-1.example", Address: "192.0.2.11", Port: 5432, Role: "writer", ActiveCoordinate: "192.0.2.11", CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified, Reachable: true, ObservedAt: &now},
-				},
+				Coordinates: &v1alpha1.BlueGreenCoordinateSetStatus{Members: []v1alpha1.BlueGreenMemberCoordinateStatus{
+					{DeploymentIdentifier: "bgd-test-1", Lane: v1alpha1.BlueGreenLaneTarget, ObservedLabel: "g-0", Endpoint: "g-0.example", Address: "192.0.2.10", Port: 5432, ActiveCoordinate: "192.0.2.10", CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified, Reachable: true, ObservedAt: &now, MemberHealth: v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthHealthy}},
+					{DeploymentIdentifier: "bgd-test-1", Lane: v1alpha1.BlueGreenLaneTarget, ObservedLabel: "g-1", Endpoint: "g-1.example", Address: "192.0.2.11", Port: 5432, ActiveCoordinate: "192.0.2.11", CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified, Reachable: true, ObservedAt: &now, MemberHealth: v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthHealthy}},
+				}},
 			},
 			RDSObservation: v1alpha1.RDSOutcomeStatus{Outcome: "Success", ObservedAt: &now},
 			RDS: v1alpha1.RDSCacheStatus{

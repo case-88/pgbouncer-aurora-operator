@@ -640,26 +640,61 @@ const statusHTML = `<!doctype html>
         return '<div class="section"><h3>Target SQL topology (fast)</h3><div class="detail-meta">Deployment: ' + escapeHTML(value(discovery.deploymentIdentifier)) + '</div><table><thead><tr><th>SQL role</th><th>Member</th><th>Endpoint</th><th>Port</th></tr></thead><tbody>' + body + '</tbody></table></div>';
       }
 
-      function renderMonitorCoordinates(coordinates) {
-        coordinates = array(coordinates);
-        var rows = coordinates.length ? coordinates.map(function (coordinate) {
-          return '<tr><td>' + escapeHTML(value(coordinate.name)) + '</td><td>' + escapeHTML(value(coordinate.role)) + '</td><td>' + escapeHTML(value(coordinate.endpoint)) + ':' + escapeHTML(value(coordinate.port)) + '</td><td>' + escapeHTML(value(coordinate.address)) + '</td><td>' + escapeHTML(value(coordinate.activeCoordinate)) + '</td><td>' + escapeHTML(value(coordinate.coordinatePhase, coordinate.coordinateSource)) + '</td><td>' + escapeHTML(coordinate.reachable ? 'yes' : 'no') + '</td><td>' + escapeHTML(formatTime(coordinate.observedAt)) + '</td></tr>';
-        }).join('') : '<tr><td colspan="8" class="detail-meta">No target monitor coordinate is available.</td></tr>';
-        return '<div class="section"><h3>Monitor coordinates</h3><table><thead><tr><th>Member</th><th>Observed role</th><th>DNS coordinate</th><th>Observed address</th><th>Active coordinate</th><th>Phase</th><th>Reachable</th><th>Observed</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+      function sqlRole(discovery, label) {
+        discovery = object(discovery);
+        if (label && discovery.writer === label) return 'writer';
+        return array(discovery.readers).indexOf(label) >= 0 ? 'reader' : '-';
       }
 
-      function renderBlueGreenSources(status) {
+      function coordinateState(coordinate) {
+        var parts = [value(coordinate.coordinatePhase)];
+        if (coordinate.candidate) parts.push('candidate');
+        if (object(coordinate.missing).confirmed) parts.push('missing');
+        return parts.join(' / ');
+      }
+
+      function hostCoordinate(host, port) {
+        if (!host) return '-';
+        return host + (port ? ':' + port : '');
+      }
+
+      function renderMonitorCoordinates(status) {
         status = object(status);
         var topology = object(status.topology);
         var blueGreen = object(status.blueGreen);
-        var rdsBlueGreen = object(object(status.rds).blueGreen);
+        var members = array(object(blueGreen.coordinates).members);
+        var sourceDiscovery = object(topology.lastDiscovery);
+        var targetDiscovery = object(blueGreen.targetDiscovery);
+        var rows = members.length ? members.map(function (coordinate) {
+          var discovery = coordinate.lane === 'Target' ? targetDiscovery : sourceDiscovery;
+          var health = value(object(coordinate.memberHealth).phase) + ' / ' + value(object(coordinate.addressHealth).phase);
+          return '<tr><td>' + escapeHTML(value(coordinate.lane)) + '</td><td>' + escapeHTML(value(coordinate.observedLabel)) + '</td><td>' + escapeHTML(sqlRole(discovery, coordinate.observedLabel)) + '</td><td>' + escapeHTML(hostCoordinate(coordinate.endpoint, coordinate.port)) + '</td><td>' + escapeHTML(hostCoordinate(coordinate.activeCoordinate, coordinate.port)) + '</td><td>' + escapeHTML(coordinateState(coordinate)) + '</td><td>' + escapeHTML(health) + '</td><td>' + escapeHTML(coordinate.reachable ? 'yes' : 'no') + '</td><td>' + escapeHTML(formatTime(coordinate.observedAt)) + '</td></tr>';
+        }).join('') : '<tr><td colspan="9" class="detail-meta">No monitor coordinate is available.</td></tr>';
+        return '<section class="section"><h3>Monitor coordinates</h3><div class="detail-meta">Health shows member / address.</div><table><thead><tr><th>Lane</th><th>Member</th><th>SQL role</th><th>DNS coordinate</th><th>Active coordinate</th><th>State</th><th>Health</th><th>Reachable</th><th>Observed</th></tr></thead><tbody>' + rows + '</tbody></table></section>';
+      }
+
+      function snapshotSummary(snapshot) {
+        return array(object(snapshot).lanes).map(function (lane) {
+          return escapeHTML(value(lane.lane)) + ' ' + (lane.complete ? 'complete' : 'partial') + ' (' + array(lane.members).length + ')';
+        }).join('<br>') || '-';
+      }
+
+      function renderBlueGreenControl(status) {
+        status = object(status);
+        var topology = object(status.topology);
+        var blueGreen = object(status.blueGreen);
         var metadataFunc = object(blueGreen.metadataFunc);
+        var snapshot = object(blueGreen.startSnapshot);
         return '<section class="section"><h3>Blue/Green evidence and control</h3><div class="detail-meta">metadataFunc: ' + escapeHTML(value(metadataFunc.state)) + ' (' + escapeHTML(value(metadataFunc.rawStatus)) + ')</div><div class="cards">' +
+          card("Start snapshot", escapeHTML(value(snapshot.state)) + '<br><span class="detail-meta">' + snapshotSummary(snapshot) + '</span>', "large") +
+          card("Snapshot frozen", escapeHTML(formatTime(snapshot.frozenAt))) +
           card("Confirmed at", escapeHTML(formatTime(blueGreen.confirmedAt))) +
           card("Target SQL observed", escapeHTML(formatTime(object(blueGreen.targetDiscovery).observedAt))) +
-          card("Completion observed", escapeHTML(formatTime(metadataFunc.observedAt))) +
-          card("Canonical SQL observed", escapeHTML(formatTime(object(topology.lastDiscovery).observedAt))) +
-          '</div>' + renderBlueGreenInventory(rdsBlueGreen) + renderTargetSQLTopology(blueGreen.targetDiscovery) + renderMonitorCoordinates(blueGreen.targetCoordinates) + '</section>';
+          card("Metadata function observed", escapeHTML(formatTime(metadataFunc.observedAt))) +
+          card("Source SQL observed", escapeHTML(formatTime(object(topology.lastDiscovery).observedAt))) +
+          card("Completion source", escapeHTML(value(blueGreen.completionSource))) +
+          card("Blocked reason", escapeHTML(value(blueGreen.blockedReason))) +
+          '</div></section>';
       }
 
       function renderDetail() {
@@ -701,9 +736,12 @@ const statusHTML = `<!doctype html>
             card("Upgrade target", escapeHTML(value(upgrade.targetImage))) +
             card("Upgrade block", escapeHTML(value(upgrade.blockedReason))) +
           '</div></section>' +
-          renderBlueGreenSources(status) +
-          renderRDS(status.rds, status.rdsObservation) +
-          '<section class="section"><h3>Conditions</h3>' + renderConditions(status.conditions) + '</section>';
+          renderTargetSQLTopology(blueGreen.targetDiscovery) +
+          renderMonitorCoordinates(status) +
+          renderBlueGreenControl(status) +
+          '<section class="section"><h3>Conditions</h3>' + renderConditions(status.conditions) + '</section>' +
+          renderBlueGreenInventory(object(object(status.rds).blueGreen)) +
+          renderRDS(status.rds, status.rdsObservation);
       }
 
       function render() {
