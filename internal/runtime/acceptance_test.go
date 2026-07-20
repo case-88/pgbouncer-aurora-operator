@@ -658,19 +658,17 @@ func TestAcceptanceReaderDBIChangeDoesNotRepublish(t *testing.T) {
 	}
 }
 
-// The failover chain end to end: the first live writer flip records a
-// candidate and the next matching live pass switches once with
-// pause-kill-reload-resume, then the
-// wire normalizes back to a plain reload; the promoted instance stays in
-// the reader list under the window, and the recovered old writer
-// re-enters through the window's single combined swap.
+// The failover chain end to end: the first usable live writer flip switches
+// once with pause-kill-reload-resume, then the wire normalizes back to a plain
+// reload. The promoted instance stays in the reader list under the window,
+// and the recovered old writer re-enters through one combined swap.
 func TestAcceptanceFailoverSwitchesOnceAndOldWriterReturnsAsReader(t *testing.T) {
 	world := steadyWorld()
 	h := newHarness(t, world)
 	now := time.Unix(1752300000, 0)
 	h.reconcile("bootstrap")
 
-	// db-1 dies; db-2 is promoted. The first pass records the candidate only.
+	// db-1 dies; db-2 is already promoted when SQL discovery reports it.
 	world.discovery.Writer = "db-2"
 	world.discovery.Readers = []string{"db-0"}
 	world.rds.Writer = "db-2"
@@ -679,21 +677,18 @@ func TestAcceptanceFailoverSwitchesOnceAndOldWriterReturnsAsReader(t *testing.T)
 
 	now = now.Add(time.Second)
 	h.setNow(now)
-	h.reconcile("flip-detected")
-	if status := h.status().Failover; status.Phase != v1alpha1.FailoverDetected || status.NewWriter != "db-2" || status.SwitchedAt != nil {
-		t.Fatalf("first writer change was not checkpointed as Detected: %+v", status)
+	h.reconcile("flip-switch")
+	if status := h.status().Failover; status.Phase != v1alpha1.FailoverSwitching || status.NewWriter != "db-2" || status.SwitchedAt == nil {
+		t.Fatalf("first usable writer change did not switch immediately: %+v", status)
 	}
 	reader, _ := h.publishedDesired("reader")
 	if reader.DesiredGeneration != 1 || len(reader.BackendHosts) != 2 ||
 		reader.BackendHosts[0] != "db-0.example" || reader.BackendHosts[1] != "db-2.example" {
-		t.Fatalf("candidate observation must not republish the reader wire: %+v", reader)
+		t.Fatalf("writer switch must not republish the reader wire: %+v", reader)
 	}
-	now = now.Add(time.Second)
-	h.setNow(now)
-	h.reconcile("flip-switch")
 	writer, _ := h.publishedDesired("writer")
 	if writer.DesiredGeneration != 2 || writer.BackendHosts[0] != "db-2.example" {
-		t.Fatalf("the repeated live candidate must switch exactly once: %+v", writer)
+		t.Fatalf("the first live writer change must switch exactly once: %+v", writer)
 	}
 	if writer.ApplyMode != contract.ApplyModeSwitch || writer.DrainMillis != 1500 {
 		t.Fatalf("the switch must pause-kill-reload-resume with the drain: %+v", writer)

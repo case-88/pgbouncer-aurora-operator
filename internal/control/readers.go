@@ -293,6 +293,7 @@ func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 			current[instanceNameOf(host)] = host
 		}
 	}
+	keep = holdSoleReader(s, current, keep, health)
 	members := decideReaderMembers(s, current, keep, block, health)
 	verdict.Members = members.Members
 	verdict.Pending = members.Pending
@@ -424,6 +425,36 @@ func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 		verdict.Phase = v1alpha1.ReaderSetVerifying
 	}
 	return verdict
+}
+
+// holdSoleReader gives a newer live SQL pass one chance to decide whether the
+// only serving reader failed or was promoted to writer. Until that live fact
+// arrives, the existing wire remains the last known route. Explicit RDS
+// deletion still wins.
+func holdSoleReader(s observe.Snapshot, current map[string]string, keep map[string]bool, health HealthVerdict) map[string]bool {
+	if len(current) != 1 {
+		return keep
+	}
+	var name string
+	for name = range current {
+	}
+	if keep[name] || rdsInstanceDeleting(s, name) || !health.Unhealthy(s, name) {
+		return keep
+	}
+	status := health.Status[name]
+	if status.LastObservedAt == nil {
+		return keep
+	}
+	if s.Discovery.DiscoveryLive() && s.Discovery.ObservedAt.After(status.LastObservedAt.Time) {
+		return keep
+	}
+
+	next := make(map[string]bool, len(keep)+1)
+	for member, value := range keep {
+		next[member] = value
+	}
+	next[name] = true
+	return next
 }
 
 // readerMemberVerdict is the durable reader monitor-cache outcome. It does

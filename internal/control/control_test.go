@@ -434,8 +434,9 @@ func TestFailoverContinuesWhileSmartNextStageIsDeferred(t *testing.T) {
 	if !got.Topology.InProgress || got.Topology.Scenario != v1alpha1.TransitionFailover {
 		t.Fatalf("failover must be the first-class topology transition: %#v", got.Topology)
 	}
-	if got.Writer.Publish || got.Report.Failover.Phase != v1alpha1.FailoverDetected || got.Report.Failover.NewWriter != "db-2" {
-		t.Fatalf("agent upgrade must not hide or execute the first failover candidate: writer=%#v failover=%#v", got.Writer, got.Report.Failover)
+	if !got.Writer.Publish || got.Writer.Desired.ApplyMode != contract.ApplyModeSwitch ||
+		got.Report.Failover.Phase != v1alpha1.FailoverSwitching || got.Report.Failover.NewWriter != "db-2" {
+		t.Fatalf("agent upgrade must not delay the failover switch: writer=%#v failover=%#v", got.Writer, got.Report.Failover)
 	}
 	if got.Upgrade.Current != contract.RoleReader || got.Workloads.Writer.AgentSidecarImage != "agent:old" {
 		t.Fatalf("Smart advanced to writer during failover: upgrade=%#v workloads=%#v", got.Upgrade, got.Workloads)
@@ -1753,7 +1754,7 @@ func TestTopologyControlVerdictDistinguishesTransitionFromSteadyVisibleState(t *
 	}
 }
 
-func TestPreparedBlueGreenDoesNotHideFailoverCandidateHeadline(t *testing.T) {
+func TestPreparedBlueGreenDoesNotHideFailoverHeadline(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		// An available deployment is Prepared only; it does not own the
 		// writer. A real corroborated failover must remain the headline.
@@ -1769,7 +1770,7 @@ func TestPreparedBlueGreenDoesNotHideFailoverCandidateHeadline(t *testing.T) {
 	if d.Report.BlueGreen.Phase != v1alpha1.BlueGreenPrepared {
 		t.Fatalf("available deployment must remain prepared: %+v", d.Report.BlueGreen)
 	}
-	if d.Report.Transition.Scenario != v1alpha1.TransitionFailover || d.Report.Transition.Phase != string(v1alpha1.FailoverDetected) {
+	if d.Report.Transition.Scenario != v1alpha1.TransitionFailover || d.Report.Transition.Phase != string(v1alpha1.FailoverSwitching) {
 		t.Fatalf("prepared blue/green hid failover headline: %+v", d.Report.Transition)
 	}
 }
@@ -1929,7 +1930,7 @@ func TestFailoverWindowIsNotNormalReaderFallback(t *testing.T) {
 	})
 
 	d := Decide(s)
-	if d.Report.Failover.Phase != v1alpha1.FailoverDetected || d.Report.Fallback.Phase != v1alpha1.FallbackInactive {
+	if d.Report.Failover.Phase != v1alpha1.FailoverSwitching || d.Report.Fallback.Phase != v1alpha1.FallbackInactive {
 		t.Fatalf("failover must not be reported as reader fallback: failover=%+v fallback=%+v", d.Report.Failover, d.Report.Fallback)
 	}
 }
@@ -1938,7 +1939,7 @@ func decideWriterOn(s observe.Snapshot) WriterVerdict {
 	return DecideWriter(s, DecideEvidence(s))
 }
 
-func TestWriterChangeRequiresTemporalConfirmation(t *testing.T) {
+func TestWriterChangeSwitchesOnFirstLiveObservation(t *testing.T) {
 	flip := func(s *observe.Snapshot) {
 		s.Discovery.Writer = "db-2"
 		s.Discovery.Readers = []string{"db-0"}
@@ -1948,33 +1949,82 @@ func TestWriterChangeRequiresTemporalConfirmation(t *testing.T) {
 	}
 
 	s := writerSnapshot(flip)
-	first := decideWriterOn(s)
-	if first.Target.Publish || first.Phase != v1alpha1.FailoverDetected {
-		t.Fatalf("the first live writer change must only become a durable candidate: %+v", first)
+	verdict := decideWriterOn(s)
+	if !verdict.Target.Publish || verdict.Phase != v1alpha1.FailoverSwitching {
+		t.Fatalf("the first proceedable live writer change must switch immediately: %+v", verdict)
 	}
-	if first.CandidateWriter != "db-2" {
-		t.Fatalf("candidate coordinate was not recorded: %+v", first)
-	}
-
-	s.Resource.Status.Failover = failoverStatus(first)
-	s.Now = s.Now.Add(time.Second)
-	s.Discovery.ObservedAt = s.Now
-	second := decideWriterOn(s)
-	if !second.Target.Publish || second.Phase != v1alpha1.FailoverSwitching {
-		t.Fatalf("the same candidate on the next live pass must switch exactly once: %+v", second)
-	}
-	desired := second.Target.Desired
+	desired := verdict.Target.Desired
 	if desired.ApplyMode != contract.ApplyModeSwitch {
 		t.Fatalf("a writer move must pause-kill-reload-resume: %+v", desired)
 	}
 	if desired.BackendHosts[0] != "db-2.abc.example" || desired.DrainMillis != 1500 {
 		t.Fatalf("switch payload = %+v", desired)
 	}
-	if second.OldWriter != "db-1" || second.NewWriter != "db-2" {
-		t.Fatalf("old/new = %q/%q", second.OldWriter, second.NewWriter)
+	if verdict.OldWriter != "db-1" || verdict.NewWriter != "db-2" {
+		t.Fatalf("old/new = %q/%q", verdict.OldWriter, verdict.NewWriter)
 	}
-	if !second.WindowOpen || second.SwitchedAt.IsZero() || second.CandidateWriter != "" {
-		t.Fatalf("the switch must consume the candidate and open one window: %+v", second)
+	if !verdict.WindowOpen || verdict.SwitchedAt.IsZero() || verdict.CandidateWriter != "" {
+		t.Fatalf("the switch must open one window without an initial candidate: %+v", verdict)
+	}
+}
+
+func TestSoleReaderWaitsForNewerDiscoveryBeforeRemoval(t *testing.T) {
+	failingSnapshot := func() observe.Snapshot {
+		return writerSnapshot(func(s *observe.Snapshot) {
+			s.Published.Reader.Desired.BackendHosts = []string{"db-2.abc.example"}
+			s.Discovery.Writer = "db-1"
+			s.Discovery.Readers = nil
+			s.Discovery.ObservedAt = s.Now.Add(-time.Second)
+			s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: false, Err: "restart"}
+			failingSince := metav1.NewTime(s.Now.Add(-defaultUnhealthyAfter))
+			observedAt := metav1.NewTime(s.Now.Add(-100 * time.Millisecond))
+			s.Resource.Status.Topology.Health["db-2"] = v1alpha1.InstanceHealthStatus{
+				Phase:          v1alpha1.HealthHealthy,
+				FailureStreak:  defaultFailureThreshold - 1,
+				FailingSince:   &failingSince,
+				LastObservedAt: &observedAt,
+			}
+			s.Resource.Status.Topology.Readers = []string{"db-2"}
+		})
+	}
+
+	s := failingSnapshot()
+
+	healthSnapshot := s
+	healthSnapshot.Monitor = s.CanonicalMonitor
+	if status := DecideHealth(healthSnapshot).Status["db-2"]; status.Phase != v1alpha1.HealthUnhealthy {
+		t.Fatalf("reader health must still record the threshold crossing: %+v", status)
+	}
+	decision := Decide(s)
+	if decision.Reader.Publish && !reflect.DeepEqual(decision.Reader.Desired.BackendHosts, []string{"db-2.abc.example"}) {
+		t.Fatalf("the sole reader must stay published until a newer live discovery: %+v", decision.Reader.Desired)
+	}
+
+	s.Resource.Status = decision.Report
+	s.Now = s.Now.Add(3 * time.Second)
+	s.Discovery.ObservedAt = s.Now
+	next := Decide(s)
+	if !next.Reader.Publish || !reflect.DeepEqual(next.Reader.Desired.BackendHosts, []string{"db-1.abc.example"}) {
+		t.Fatalf("a newer unchanged topology must release the failed reader to writer fallback: %+v", next.Reader)
+	}
+
+	s = failingSnapshot()
+	first := Decide(s)
+	s.Resource.Status = first.Report
+	s.Now = s.Now.Add(3 * time.Second)
+	s.Discovery.Writer = "db-2"
+	s.Discovery.Readers = []string{"db-1"}
+	s.Discovery.ObservedAt = s.Now
+	s.RDS.Writer = "db-2"
+	s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+	setMonitorLanesFromMerged(&s)
+	promoted := Decide(s)
+	if !promoted.Writer.Publish || promoted.Writer.Desired.ApplyMode != contract.ApplyModeSwitch ||
+		!reflect.DeepEqual(promoted.Writer.Desired.BackendHosts, []string{"db-2.abc.example"}) {
+		t.Fatalf("the promoted reader must become writer on the first newer discovery: %+v", promoted.Writer)
+	}
+	if promoted.Reader.Publish && !reflect.DeepEqual(promoted.Reader.Desired.BackendHosts, []string{"db-2.abc.example"}) {
+		t.Fatalf("the promoted reader fallback must stay on the same wire: %+v", promoted.Reader.Desired)
 	}
 }
 
@@ -2206,43 +2256,7 @@ func TestOpenFailoverWindowHoldsCachedThirdWriterAndCancelsOnLiveReturn(t *testi
 	}
 }
 
-func TestFailoverWobbleCommitsOnlyOneRepeatedCandidate(t *testing.T) {
-	s := writerSnapshot(nil)
-	observeWriter := func(name string) WriterVerdict {
-		s.Discovery.Writer = name
-		s.Discovery.Readers = []string{"db-0"}
-		s.Discovery.ObservedAt = s.Now
-		s.RDS.Writer = name
-		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: name == "db-1"}
-		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: name == "db-2"}
-		verdict := decideWriterOn(s)
-		s.Resource.Status.Failover = failoverStatus(verdict)
-		s.Now = s.Now.Add(time.Second)
-		return verdict
-	}
-
-	first := observeWriter("db-2")
-	reverted := observeWriter("db-1")
-	second := observeWriter("db-2")
-	committed := observeWriter("db-2")
-	for label, verdict := range map[string]WriterVerdict{
-		"first candidate":  first,
-		"reverted":         reverted,
-		"second candidate": second,
-	} {
-		if verdict.Target.Publish {
-			t.Fatalf("%s emitted a destructive target: %+v", label, verdict)
-		}
-	}
-	if reverted.Phase != v1alpha1.FailoverStable || reverted.CandidateWriter != "" {
-		t.Fatalf("return to the published writer must cancel the candidate: %+v", reverted)
-	}
-	if !committed.Target.Publish || committed.Target.Desired.ApplyMode != contract.ApplyModeSwitch || committed.NewWriter != "db-2" {
-		t.Fatalf("only the repeated candidate may commit one switch: %+v", committed)
-	}
-}
-
-func TestFailoverCandidatePreservesPublishedReaderCoordinateWhenEndpointMissing(t *testing.T) {
+func TestWriterEndpointGapPreservesPublishedReaderCoordinate(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.Published.Reader.Desired.BackendHosts = []string{"db-0.abc.example", "db-2.abc.example"}
 		s.Discovery.Writer = "db-2"
@@ -2254,8 +2268,8 @@ func TestFailoverCandidatePreservesPublishedReaderCoordinateWhenEndpointMissing(
 	})
 
 	decision := Decide(s)
-	if decision.Report.Failover.Phase != v1alpha1.FailoverDetected {
-		t.Fatalf("writer change must remain a candidate without a new endpoint: %+v", decision.Report.Failover)
+	if decision.Writer.Publish || decision.Report.Failover.Phase != v1alpha1.FailoverHeld {
+		t.Fatalf("writer change without a resolvable endpoint must hold: writer=%+v failover=%+v", decision.Writer, decision.Report.Failover)
 	}
 	if got := decision.Reader.Desired.BackendHosts; !reflect.DeepEqual(got, []string{"db-0.abc.example", "db-2.abc.example"}) {
 		t.Fatalf("candidate removed its published reader coordinate: %v", got)
@@ -2397,7 +2411,7 @@ func TestWriterChangeKeepsUnackedOneShotPayload(t *testing.T) {
 }
 
 // A stale RDS writer is auxiliary evidence: current SQL plus a direct writable
-// check can confirm the same temporal candidate without waiting for periodic RDS.
+// check switches without waiting for periodic RDS.
 func TestStaleRDSWriterDoesNotBlockSQLFailover(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.Discovery.Writer = "db-2"
@@ -2406,16 +2420,9 @@ func TestStaleRDSWriterDoesNotBlockSQLFailover(t *testing.T) {
 		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
 		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false}
 	})
-	first := decideWriterOn(s)
-	if first.Phase != v1alpha1.FailoverDetected || first.Target.Publish {
-		t.Fatalf("first SQL+monitor observation must create only a candidate: %+v", first)
-	}
-	s.Resource.Status.Failover = failoverStatus(first)
-	s.Now = s.Now.Add(time.Second)
-	s.Discovery.ObservedAt = s.Now
 	verdict := decideWriterOn(s)
 	if !verdict.Target.Publish || verdict.Phase != v1alpha1.FailoverSwitching || verdict.Target.Desired.ApplyMode != contract.ApplyModeSwitch {
-		t.Fatalf("stale RDS must not block temporal SQL+monitor confirmation: %+v", verdict)
+		t.Fatalf("stale RDS must not delay the SQL+monitor switch: %+v", verdict)
 	}
 }
 
@@ -4511,8 +4518,8 @@ func TestBlueGreenSuspicionYieldsToConfirmedFailover(t *testing.T) {
 		t.Fatalf("source 1 with a deployment must suspect: %+v", bg)
 	}
 	writer := chooseWriter(s, DecideEvidence(s), bg, DecideHealth(s))
-	if writer.Phase != v1alpha1.FailoverDetected || writer.Target.Publish || writer.CandidateWriter != "db-3" {
-		t.Fatalf("a failover candidate must remain visible above mere blue/green suspicion: %+v", writer)
+	if writer.Phase != v1alpha1.FailoverSwitching || !writer.Target.Publish || writer.NewWriter != "db-3" {
+		t.Fatalf("a confirmed failover must switch above mere blue/green suspicion: %+v", writer)
 	}
 }
 

@@ -1,8 +1,6 @@
-// The failover scenario is one reducer with two durable states: an observed
-// candidate and a committed recovery window. Every writer move requires the
-// same writer on a later live discovery pass before any destructive command.
-// A committed window's old/new coordinates survive single-pass wobble; only a
-// separately confirmed chained failover replaces them with a new window.
+// A usable live SQL writer change opens one durable recovery window. The
+// window's old/new coordinates survive single-pass wobble; only a separately
+// confirmed chained failover replaces them with a new window.
 //
 // The window (fixed 30 seconds, expires naturally) commands the reader
 // list for its two members: the promoted new writer STAYS in the reader
@@ -46,8 +44,8 @@ type WriterVerdict struct {
 	// machine. It never owns or discards unrelated reader membership.
 	ReaderAction FailoverReaderAction
 	Phase        v1alpha1.FailoverPhase
-	// CandidateWriter persists the observation that must be repeated by a
-	// later live SQL pass before a switch can be committed.
+	// CandidateWriter exists only for a possible chained failover while a
+	// committed window is already open.
 	CandidateWriter string
 	// Window record to persist: both are durable facts (a coordinate and
 	// a clock), empty when no window is open.
@@ -113,9 +111,6 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, health HealthVer
 		verdict.Target = reloadWriterTarget(s, newHost)
 		return verdict
 	}
-	if verdict.CandidateWriter != "" {
-		return advanceFailoverCandidate(s, verdict, evidence, currentName)
-	}
 	if !s.Discovery.DiscoveryLive() || !proceedable(evidence) {
 		return verdict
 	}
@@ -151,12 +146,22 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, health HealthVer
 		return verdict
 	}
 
-	// The first observation creates only a durable candidate. A later live SQL
-	// pass must repeat it before advanceFailoverCandidate commits the switch.
-	verdict.CandidateWriter = newName
+	newHost, ok := endpointOf(s, newName)
+	if !ok {
+		verdict.NewWriter = newName
+		verdict.ReaderAction = FailoverReaderKeepPromoted
+		verdict.Phase = v1alpha1.FailoverHeld
+		return verdict
+	}
+	verdict.OldWriter = currentName
+	verdict.NewWriter = newName
+	verdict.OldWriterDeleting = rdsInstanceDeleting(s, currentName)
+	verdict.Target = switchWriterTarget(s, newHost)
 	verdict.ReaderAction = FailoverReaderKeepPromoted
-	verdict.Phase = v1alpha1.FailoverDetected
-	verdict.Tick = tickCounting
+	verdict.Phase = v1alpha1.FailoverSwitching
+	verdict.SwitchedAt = s.Now
+	verdict.WindowOpen = true
+	verdict.Tick = tickWindow
 	return verdict
 }
 
@@ -164,11 +169,6 @@ func loadFailover(s observe.Snapshot) WriterVerdict {
 	verdict := WriterVerdict{Phase: v1alpha1.FailoverStable}
 
 	record := s.Resource.Status.Failover
-	if record.NewWriter != "" && record.SwitchedAt == nil {
-		verdict.CandidateWriter = record.NewWriter
-		verdict.Phase = v1alpha1.FailoverDetected
-		verdict.Tick = tickCounting
-	}
 	// Re-derive the committed window independently from the candidate record.
 	// An expired window is simply not carried forward through projection.
 	if record.OldWriter != "" && record.SwitchedAt != nil &&
@@ -190,47 +190,6 @@ func holdFailover(s observe.Snapshot) WriterVerdict {
 	verdict.Phase = v1alpha1.FailoverStable
 	verdict.Tick = 0
 	verdict.Suppressed = true
-	return verdict
-}
-
-func advanceFailoverCandidate(s observe.Snapshot, verdict WriterVerdict, evidence EvidenceVerdict, currentName string) WriterVerdict {
-	verdict.Phase = v1alpha1.FailoverDetected
-	verdict.Tick = tickCounting
-	verdict.ReaderAction = FailoverReaderKeepPromoted
-	if !s.Discovery.DiscoveryLive() {
-		return verdict
-	}
-
-	observed := s.Discovery.Writer
-	if observed == currentName {
-		verdict.CandidateWriter = ""
-		verdict.ReaderAction = FailoverReaderNone
-		verdict.Phase = v1alpha1.FailoverStable
-		verdict.Tick = 0
-		return verdict
-	}
-	if observed != verdict.CandidateWriter {
-		verdict.CandidateWriter = observed
-		return verdict
-	}
-	if !proceedable(evidence) {
-		return verdict
-	}
-	newHost, ok := endpointOf(s, observed)
-	if !ok || oneShotPending(s.Published.Writer, s.Workloads.Writer) {
-		return verdict
-	}
-
-	verdict.CandidateWriter = ""
-	verdict.OldWriter = currentName
-	verdict.NewWriter = observed
-	verdict.OldWriterDeleting = rdsInstanceDeleting(s, currentName)
-	verdict.Target = switchWriterTarget(s, newHost)
-	verdict.ReaderAction = FailoverReaderKeepPromoted
-	verdict.Phase = v1alpha1.FailoverSwitching
-	verdict.SwitchedAt = s.Now
-	verdict.WindowOpen = true
-	verdict.Tick = tickWindow
 	return verdict
 }
 
@@ -572,9 +531,6 @@ func failoverStatus(writer WriterVerdict) v1alpha1.FailoverStatus {
 		OldWriter:         writer.OldWriter,
 		NewWriter:         writer.NewWriter,
 		OldWriterDeleting: writer.OldWriterDeleting,
-	}
-	if writer.CandidateWriter != "" && writer.SwitchedAt.IsZero() {
-		status.NewWriter = writer.CandidateWriter
 	}
 	if !writer.SwitchedAt.IsZero() {
 		switchedAt := metav1.NewTime(writer.SwitchedAt)
