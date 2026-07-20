@@ -35,8 +35,8 @@ const (
 	// are already slower (unchanged behavior); only a 100ms fast window
 	// feels these floors. The recovery floor also keeps a deleting
 	// instance that briefly answers probes from being re-admitted.
-	defaultUnhealthyAfter       = 5 * time.Second
-	defaultHealthyAfter         = 5 * time.Second
+	defaultUnhealthyAfter       = 10 * time.Second
+	defaultHealthyAfter         = 10 * time.Second
 	defaultPendingReaderTimeout = 2 * time.Minute
 )
 
@@ -132,7 +132,7 @@ func advanceHealth(previous v1alpha1.InstanceHealthStatus, reachable bool, failu
 }
 
 // unhealthyAfter is the demotion time floor (spec.topologyPolicy
-// .unhealthyAfterSeconds; zero means the 5s default).
+// .unhealthyAfterSeconds; zero means the 10s default).
 func unhealthyAfter(s observe.Snapshot) time.Duration {
 	if s.Resource != nil && s.Resource.Spec.TopologyPolicy.UnhealthyAfterSeconds > 0 {
 		return time.Duration(s.Resource.Spec.TopologyPolicy.UnhealthyAfterSeconds) * time.Second
@@ -141,7 +141,7 @@ func unhealthyAfter(s observe.Snapshot) time.Duration {
 }
 
 // healthyAfter is the recovery time floor (spec.topologyPolicy
-// .healthyAfterSeconds; zero means the 5s default).
+// .healthyAfterSeconds; zero means the 10s default).
 func healthyAfter(s observe.Snapshot) time.Duration {
 	if s.Resource != nil && s.Resource.Spec.TopologyPolicy.HealthyAfterSeconds > 0 {
 		return time.Duration(s.Resource.Spec.TopologyPolicy.HealthyAfterSeconds) * time.Second

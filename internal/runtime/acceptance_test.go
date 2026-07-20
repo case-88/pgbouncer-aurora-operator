@@ -471,7 +471,7 @@ func TestAcceptanceReaderCandidateSurvivesFirstRecoveryUntilAdmission(t *testing
 	world.discovery.Readers = []string{"db-0", "db-2", "db-3"}
 	// Past the recovery floor: the durable streak (kept through the miss)
 	// and the elapsed time now admit together.
-	h.reconciler.Observer.Now = func() time.Time { return time.Unix(1752300006, 0) }
+	h.reconciler.Observer.Now = func() time.Time { return time.Unix(1752300011, 0) }
 	h.reconcile("reader-returned-after-second-recovery")
 	reader, _ = h.publishedDesired("reader")
 	if got, want := reader.BackendHosts, []string{"db-0.example", "db-2.example", "db-3.example"}; !reflect.DeepEqual(got, want) {
@@ -731,7 +731,7 @@ func TestAcceptanceFailoverSwitchesOnceAndOldWriterReturnsAsReader(t *testing.T)
 	now = now.Add(time.Second)
 	h.setNow(now)
 	h.reconcile("old-writer-recovery-started")
-	now = now.Add(6 * time.Second)
+	now = now.Add(11 * time.Second)
 	h.setNow(now)
 	h.reconcile("settle")
 	reader, _ = h.publishedDesired("reader")
@@ -828,7 +828,7 @@ func TestAcceptanceFailoverMonitorOnlyPassesDoNotRearbitrateStaleRDS(t *testing.
 	now = now.Add(time.Second)
 	h.setNow(now)
 	h.reconcile("monitor-only-recovery-started")
-	now = now.Add(6 * time.Second)
+	now = now.Add(11 * time.Second)
 	h.setNow(now)
 	h.reconcile("monitor-only-settle")
 	reader, _ := h.publishedDesired("reader")
@@ -1398,15 +1398,15 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 	h.reconcile("target-reader-add-pending")
 	record("target-reader-add-pending")
 	assertOrdinarySuppressed("target-reader-add-pending")
-	h.setNow(time.Unix(1752300021, 0))
+	h.setNow(time.Unix(1752300026, 0))
 	h.reconcile("target-reader-added")
 	record("target-reader-added")
 	assertOrdinarySuppressed("target-reader-added")
 	assertPublishedHosts("target-reader-added", "reader", []string{"192.0.2.10", "192.0.2.11", "192.0.2.12"})
 	h.setTargetDiscoveryCheckpointAt("bgd-asymmetric", "g-3", []string{"g-0", "g-2"}, map[string]string{
 		"g-0": "g-0.example", "g-2": "g-2.example", "g-3": "g-3.example",
-	}, time.Unix(1752300022, 0))
-	h.setNow(time.Unix(1752300023, 0))
+	}, time.Unix(1752300027, 0))
+	h.setNow(time.Unix(1752300028, 0))
 	h.reconcile("target-reader-removed")
 	record("target-reader-removed")
 	assertOrdinarySuppressed("target-reader-removed")
@@ -1419,9 +1419,9 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 	world.monitor.Hosts["g-2"] = observe.HostCheck{Reachable: true, Identity: "g-2", Address: "192.0.2.12", Port: 5432, AddressVerified: true}
 	h.setTargetDiscoveryCheckpointAt("bgd-asymmetric", "g-2", []string{"g-0", "g-3"}, map[string]string{
 		"g-0": "g-0.example", "g-2": "g-2.example", "g-3": "g-3.example",
-	}, time.Unix(1752300024, 0))
+	}, time.Unix(1752300029, 0))
 	for i := 0; i < 3; i++ {
-		h.setNow(time.Unix(1752300025+int64(i*3), 0))
+		h.setNow(time.Unix(1752300030+int64(i*6), 0))
 		step := fmt.Sprintf("target-writer-failover-%d", i+1)
 		if i < 2 {
 			h.reconcile(step)
@@ -1477,14 +1477,14 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true, Address: "192.0.2.12", Port: 5432}
 	world.monitor.Hosts["db-0"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
 	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
-	h.setNow(time.Unix(1752300040, 0))
+	h.setNow(time.Unix(1752300050, 0))
 	h.reconcile("completion-observed")
 	record("completion-observed")
 	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Err: "metadata no longer available"}
-	h.setNow(time.Unix(1752300041, 0))
+	h.setNow(time.Unix(1752300051, 0))
 	h.reconcile("completion-error-canonical-checkpoint")
 	record("completion-error-canonical-checkpoint")
-	h.setNow(time.Unix(1752300047, 0))
+	h.setNow(time.Unix(1752300062, 0))
 	h.reconcile("canonical-return")
 	record("canonical-return")
 	assertOrdinarySuppressed("canonical-return")
@@ -1560,10 +1560,10 @@ func TestAcceptanceBlueGreenReaderCoordinateFallsBackAndRecovers(t *testing.T) {
 	initialGeneration := reader.DesiredGeneration
 
 	// The direct IP fails while DNS still reaches the same SQL member. Three
-	// failures spanning the five-second floor demote only the coordinate gate;
+	// failures spanning the ten-second floor demote only the coordinate gate;
 	// member health remains Healthy throughout.
 	recorder.endpointChecks["g-reader"]["192.0.2.10"] = observe.HostCheck{Err: "direct IP unavailable"}
-	for pass, second := range []int64{9, 12, 15, 16} {
+	for pass, second := range []int64{9, 14, 19, 20} {
 		h.setNow(time.Unix(1752300000+second, 0))
 		h.reconcile(fmt.Sprintf("ip-failed-dns-live-%d", pass+1))
 		status := h.status()
@@ -1590,7 +1590,7 @@ func TestAcceptanceBlueGreenReaderCoordinateFallsBackAndRecovers(t *testing.T) {
 		t.Fatalf("DNS fallback must be one reload-only generation: reader=%+v status=%+v", reader, h.status().BlueGreen)
 	}
 	h.setReaderPodAck(reader.DesiredGeneration)
-	h.setNow(time.Unix(1752300017, 0))
+	h.setNow(time.Unix(1752300021, 0))
 	h.reconcile("dns-fallback-acked")
 	if stable, _ := h.publishedDesired("reader"); stable.DesiredGeneration != reader.DesiredGeneration {
 		t.Fatalf("exact DNS fallback ack must stop republishing: %+v", stable)
@@ -1605,7 +1605,7 @@ func TestAcceptanceBlueGreenReaderCoordinateFallsBackAndRecovers(t *testing.T) {
 	recorder.endpointChecks["g-reader"]["192.0.2.20"] = observe.HostCheck{
 		Reachable: true, ReadOnly: true, InRecovery: true, Identity: "g-reader", Address: "192.0.2.20", Port: 5432,
 	}
-	for pass, second := range []int64{18, 24, 25} {
+	for pass, second := range []int64{22, 32, 33} {
 		h.setNow(time.Unix(1752300000+second, 0))
 		h.reconcile(fmt.Sprintf("new-ip-healthy-%d", pass+1))
 	}
@@ -1616,7 +1616,7 @@ func TestAcceptanceBlueGreenReaderCoordinateFallsBackAndRecovers(t *testing.T) {
 		t.Fatalf("new verified IP must be one reload-only generation: %+v", reader)
 	}
 	h.setReaderPodAck(reader.DesiredGeneration)
-	h.setNow(time.Unix(1752300026, 0))
+	h.setNow(time.Unix(1752300034, 0))
 	h.reconcile("new-ip-acked")
 	if stable, _ := h.publishedDesired("reader"); stable.DesiredGeneration != reader.DesiredGeneration {
 		t.Fatalf("exact new-IP ack must stop republishing: %+v", stable)
@@ -1730,7 +1730,7 @@ func TestAcceptanceReaderFallbackStatusTransitionsWithoutExtraGeneration(t *test
 	if reader, _ := h.publishedDesired("reader"); reader.DesiredGeneration != 2 {
 		t.Fatalf("a recovery inside the floor must not publish yet: %+v", reader)
 	}
-	now = now.Add(6 * time.Second)
+	now = now.Add(11 * time.Second)
 	h.reconcile("reader-returned")
 	reader, _ = h.publishedDesired("reader")
 	status = h.status()

@@ -79,8 +79,8 @@ const (
 // Against it:
 //   - same writer: plain reload payload (settings drift republishes via
 //     apply's own dedup; an identical payload never republishes);
-//   - different writer: the first live pass records a candidate; the next
-//     matching live pass may publish ONE pause-kill-reload-resume payload;
+//   - different writer: the first usable live pass publishes ONE
+//     pause-kill-reload-resume payload;
 //   - conflict/unknown evidence: nothing moves — an unreadable pass is
 //     not a writer change.
 func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict) WriterVerdict {

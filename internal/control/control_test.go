@@ -892,8 +892,8 @@ func TestHealthDefaultsRequireTwoRecoveriesAndThreeFailuresAcrossRestart(t *test
 		t.Fatalf("first recovery = %+v, want Unknown/1", firstStatus)
 	}
 	s.Resource.Status.Topology.Health = first.Status
-	// Recovery needs its count AND the 5s recovery floor together.
-	s.Now = s.Now.Add(6 * time.Second)
+	// Recovery needs its count AND the recovery floor together.
+	s.Now = s.Now.Add(defaultHealthyAfter + time.Second)
 	second := DecideHealth(s)
 	if status := second.Status["db-2"]; status.Phase != v1alpha1.HealthHealthy || status.RecoveryStreak != 2 {
 		t.Fatalf("second recovery = %+v, want Healthy/2", status)
@@ -902,7 +902,7 @@ func TestHealthDefaultsRequireTwoRecoveriesAndThreeFailuresAcrossRestart(t *test
 	s.Resource.Status.Topology.Health = second.Status
 	s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: false, Err: "timeout"}
 	// Failures advance on the normal cadence: the demotion gate needs the
-	// count AND the 5s duration floor together.
+	// count AND the duration floor together.
 	for failure := int32(1); failure <= 3; failure++ {
 		s.Now = s.Now.Add(10 * time.Second)
 		verdict := DecideHealth(s)
@@ -933,7 +933,7 @@ func TestHealthDefaultsRequireTwoRecoveriesAndThreeFailuresAcrossRestart(t *test
 		t.Fatalf("first recovery after restart = %+v", status)
 	}
 	restarted.Resource.Status.Topology.Health = firstAfterRestart.Status
-	restarted.Now = restarted.Now.Add(6 * time.Second)
+	restarted.Now = restarted.Now.Add(defaultHealthyAfter + time.Second)
 	secondAfterRestart := DecideHealth(restarted)
 	if status := secondAfterRestart.Status["db-2"]; status.Phase != v1alpha1.HealthHealthy || status.RecoveryStreak != 2 {
 		t.Fatalf("second recovery after restart = %+v", status)
@@ -983,7 +983,7 @@ func TestReaderAdmissionWaitsForDefaultHealthRecovery(t *testing.T) {
 
 	s.Resource.Status.Topology.Health = firstHealth.Status
 	// Past the count AND the recovery time floor together.
-	s.Now = s.Now.Add(6 * time.Second)
+	s.Now = s.Now.Add(defaultHealthyAfter + time.Second)
 	secondHealth := DecideHealth(s)
 	writer = decideWriter(s, evidence, secondHealth)
 	second := decideReadersWithHealth(s, evidence, writer.Target, writer, secondHealth)
@@ -1078,7 +1078,7 @@ func TestReaderDurableCacheRetainsDiscoveredCandidateUntilHealthAdmission(t *tes
 
 	s.Resource.Status = first.Report
 	// Past the count AND the recovery time floor together.
-	s.Now = s.Now.Add(6 * time.Second)
+	s.Now = s.Now.Add(defaultHealthyAfter + time.Second)
 	second := Decide(s)
 	if _, ok := second.Report.Topology.PendingReaders["db-3"]; ok {
 		t.Fatalf("healthy reader must leave pending state: %+v", second.Report.Topology.PendingReaders)
@@ -1149,8 +1149,8 @@ func TestReaderDurableCacheRemovesUnpublishedCandidateWhenUnhealthy(t *testing.T
 		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
 		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: false, Err: "timeout"}
 		// The demotion gate is count AND duration: this streak began past
-		// the 5s floor, so the one-pass count policy demotes this pass.
-		failingSince := metav1.NewTime(s.Now.Add(-6 * time.Second))
+		// the duration floor, so the one-pass count policy demotes this pass.
+		failingSince := metav1.NewTime(s.Now.Add(-defaultUnhealthyAfter - time.Second))
 		s.Resource.Status.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{
 			"db-3": {Phase: v1alpha1.HealthUnknown, FailureStreak: 1, FailingSince: &failingSince},
 		}
@@ -1549,7 +1549,7 @@ func TestReadersUnhealthyListedReaderDoesNotAdvanceDiscoveryMissingCounter(t *te
 		// the demotion duration floor).
 		s.Resource.Spec.TopologyPolicy.FailureThreshold = 1
 		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: false, Err: "timeout"}
-		failingSince := metav1.NewTime(s.Now.Add(-6 * time.Second))
+		failingSince := metav1.NewTime(s.Now.Add(-defaultUnhealthyAfter - time.Second))
 		s.Resource.Status.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{
 			"db-2": {Phase: v1alpha1.HealthUnknown, FailureStreak: 1, FailingSince: &failingSince},
 		}
@@ -5703,7 +5703,7 @@ func TestReaderSetPhaseEventsIncludeTransitionInSummary(t *testing.T) {
 }
 
 // Demotion needs both count and duration. Three failures inside a 100ms
-// window do not demote, while the same streak past the 5s floor does.
+// window do not demote, while the same streak past the duration floor does.
 // Recovery uses the same count-and-duration rule.
 func TestHealthDemotionNeedsCountAndDurationTogether(t *testing.T) {
 	s := snapshotWith(nil)
@@ -5722,8 +5722,8 @@ func TestHealthDemotionNeedsCountAndDurationTogether(t *testing.T) {
 		t.Fatalf("300ms of failures must not demote: %+v", got)
 	}
 
-	// One more failure past the 5s floor: now count AND duration hold.
-	s.Now = s.Now.Add(5 * time.Second)
+	// One more failure past the duration floor: now count AND duration hold.
+	s.Now = s.Now.Add(defaultUnhealthyAfter)
 	verdict := DecideHealth(s)
 	if got := verdict.Status["db-2"]; got.Phase != v1alpha1.HealthUnhealthy {
 		t.Fatalf("count+duration satisfied must demote: %+v", got)
@@ -5732,7 +5732,7 @@ func TestHealthDemotionNeedsCountAndDurationTogether(t *testing.T) {
 
 	// Recovery is symmetric — count AND floor: two successes 100ms apart
 	// must NOT promote (a deleting instance can briefly answer probes),
-	// but the same streak past the 5s floor returns it.
+	// but the same streak past the duration floor returns it.
 	s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 	for pass := 0; pass < 2; pass++ {
 		s.Now = s.Now.Add(100 * time.Millisecond)
@@ -5742,7 +5742,7 @@ func TestHealthDemotionNeedsCountAndDurationTogether(t *testing.T) {
 	if got := s.Resource.Status.Topology.Health["db-2"]; got.Phase != v1alpha1.HealthUnhealthy || got.FailingSince != nil {
 		t.Fatalf("200ms of successes must not promote yet (and must clear failingSince): %+v", got)
 	}
-	s.Now = s.Now.Add(5 * time.Second)
+	s.Now = s.Now.Add(defaultHealthyAfter)
 	verdict = DecideHealth(s)
 	if got := verdict.Status["db-2"]; got.Phase != v1alpha1.HealthHealthy {
 		t.Fatalf("count+floor satisfied must promote: %+v", got)
