@@ -484,7 +484,9 @@ func (d *RDSDiscovery) ObserveImmediate(ctx context.Context, cr *v1alpha1.PgBoun
 	if floor <= 0 {
 		floor = DefaultRDSImmediateInterval
 	}
-	return d.observe(ctx, cr, floor, scope == RDSImmediateBlueGreen, false, true)
+	observation := d.observe(ctx, cr, floor, scope == RDSImmediateBlueGreen, false, true)
+	observation.ImmediateScope = scope
+	return observation
 }
 
 func (d *RDSDiscovery) observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora, floor time.Duration, includeBG, readerAdmission, immediate bool) RDSObservation {

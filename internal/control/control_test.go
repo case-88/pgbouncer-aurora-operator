@@ -2089,6 +2089,15 @@ func TestDeletingOldWriterNeverReentersReaderRouting(t *testing.T) {
 	if !waiting.Report.Failover.OldWriterDeleting {
 		t.Fatalf("deleting old writer was not latched: %+v", waiting.Report.Failover)
 	}
+	deletingConfirmed := false
+	for _, event := range waiting.Events {
+		if event.Summary == "old writer deleting confirmed" {
+			deletingConfirmed = true
+		}
+	}
+	if !deletingConfirmed {
+		t.Fatalf("the deleting latch must log one confirmation event: %#v", waiting.Events)
+	}
 	if got, want := waiting.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts; !reflect.DeepEqual(got, want) {
 		t.Fatalf("deleting old writer re-entered reader routing: got=%v want=%v", got, want)
 	}

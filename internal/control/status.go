@@ -644,6 +644,14 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 			},
 		})
 	}
+	if !failoverSuppressed && !prior.Failover.OldWriterDeleting && next.Failover.OldWriterDeleting {
+		events = append(events, logging.Event{
+			Source:  logging.SourceFailover,
+			Summary: "old writer deleting confirmed",
+			Detail:  "The control plane reported the old writer deleting; its reader return stays blocked for this window.",
+			Attrs:   []any{"oldWriter", next.Failover.OldWriter},
+		})
+	}
 	if prior.BlueGreen.Phase != next.BlueGreen.Phase {
 		from := phaseLabel(string(prior.BlueGreen.Phase), "None")
 		to := phaseLabel(string(next.BlueGreen.Phase), "None")

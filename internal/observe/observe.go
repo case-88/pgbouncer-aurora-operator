@@ -204,6 +204,18 @@ const (
 	RDSImmediateBlueGreen
 )
 
+// String names the scope for logs so one line tells which caller paid.
+func (s RDSImmediateScope) String() string {
+	switch s {
+	case RDSImmediateCore:
+		return "core"
+	case RDSImmediateBlueGreen:
+		return "blueGreen"
+	default:
+		return "none"
+	}
+}
+
 // RDSImmediateLaneRequest adds API scope to the single immediate RDS lane.
 type RDSImmediateLaneRequest struct {
 	ObservationLaneRequest
@@ -821,6 +833,7 @@ func RDSCallEvents(prior v1alpha1.RDSCacheStatus, obs RDSObservation, next v1alp
 	source := logging.SourceRDSPeriodic
 	if obs.Immediate {
 		source = logging.SourceRDSImmediate
+		attrs = append(attrs, "scope", obs.ImmediateScope.String())
 	}
 	if obs.Err != "" {
 		return []logging.Event{{
@@ -835,7 +848,7 @@ func RDSCallEvents(prior v1alpha1.RDSCacheStatus, obs RDSObservation, next v1alp
 		return []logging.Event{{
 			Source:  source,
 			Summary: "observation completed",
-			Detail:  "An open window paid for one immediate control-plane read.",
+			Detail:  "One requesting scenario paid for one immediate control-plane read.",
 			Attrs:   attrs,
 		}}
 	}
@@ -1598,6 +1611,9 @@ type RDSObservation struct {
 	// Immediate marks a call paced by the immediate floor (an open blue/green or
 	// failover window said fresh answers are needed now). A log fact only.
 	Immediate bool
+	// ImmediateScope records which API set the immediate caller asked for
+	// (core or blueGreen). A log fact only, never a control input.
+	ImmediateScope RDSImmediateScope
 	// Err carries the failure text on Timeout/Failed — a fact, not an error.
 	Err string
 	// FromCache marks a Success synthesized from the durable status.rds

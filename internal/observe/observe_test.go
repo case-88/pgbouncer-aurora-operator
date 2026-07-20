@@ -2333,10 +2333,19 @@ func TestRDSCallEventsOneLinePerLiveCall(t *testing.T) {
 	started := time.Unix(1752300000, 0)
 	prior := v1alpha1.RDSCacheStatus{ClusterWriter: "db-1"}
 
-	immediate := RDSObservation{Outcome: RDSOutcomeSuccess, Immediate: true, ObservedAt: started, Duration: 120 * time.Millisecond}
+	immediate := RDSObservation{Outcome: RDSOutcomeSuccess, Immediate: true, ImmediateScope: RDSImmediateCore, ObservedAt: started, Duration: 120 * time.Millisecond}
 	events := RDSCallEvents(prior, immediate, prior)
 	if len(events) != 1 || events[0].Summary != "observation completed" || events[0].Debug {
 		t.Fatalf("immediate call = %#v", events)
+	}
+	scoped := false
+	for index := 0; index+1 < len(events[0].Attrs); index += 2 {
+		if events[0].Attrs[index] == "scope" && events[0].Attrs[index+1] == "core" {
+			scoped = true
+		}
+	}
+	if !scoped {
+		t.Fatalf("immediate call must name the paying scope: %#v", events[0].Attrs)
 	}
 
 	refreshSame := RDSObservation{Outcome: RDSOutcomeSuccess, ObservedAt: started}
