@@ -1955,6 +1955,26 @@ func TestMergeRDSCacheFreshServesStaleAbstains(t *testing.T) {
 	}
 }
 
+func TestMergeRDSCacheBlueGreenIntervalBoundaryIsUnchecked(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	o := Observer{RDSBlueGreenInterval: 15 * time.Minute}
+	refreshedAt := metav1.NewTime(now.Add(-15 * time.Minute))
+	cr := &v1alpha1.PgBouncerAurora{}
+	cr.Status.RDS = v1alpha1.RDSCacheStatus{
+		BluegreenRefreshedAt: &refreshedAt,
+		BlueGreen: v1alpha1.RDSCacheBlueGreenStatus{
+			DeploymentIdentifier: "bgd-test-1",
+			Exists:               true,
+			Status:               "AVAILABLE",
+		},
+	}
+
+	got := o.mergeRDSCache(cr, RDSObservation{Outcome: RDSOutcomeSuccess}, now)
+	if got.BlueGreen.Checked || got.BlueGreen.Exists || got.BlueGreen.DeploymentIdentifier != "" {
+		t.Fatalf("an exactly expired B/G cache must abstain, not claim absence: %+v", got.BlueGreen)
+	}
+}
+
 // A live Success whose pass skipped the B/G lookup (its longer cadence)
 // is backfilled from the Fresh B/G cache; a B/G describe error is not.
 func TestMergeRDSCacheBackfillsBlueGreen(t *testing.T) {

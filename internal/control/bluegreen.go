@@ -444,6 +444,12 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 			// record persists so the fast tick and the green probe survive
 			// Skipped passes and restarts.
 			return BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared, Tick: tickCounting}
+		case preservePreparedOnUnchecked(prior, view):
+			// The periodic cache and worker use the same due boundary. A watch
+			// pass can therefore arrive after cache expiry but before the new
+			// describe result is saved. Unchecked preserves only the existing
+			// Prepared fact; it cannot open or advance a deployment lifecycle.
+			return BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared, Tick: tickCounting}
 		default:
 			return BlueGreenVerdict{}
 		}
@@ -516,6 +522,13 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 				return switchToGreen(s, verdict, view, health, roles)
 			}
 			verdict.Phase = v1alpha1.BlueGreenConfirmed
+			return verdict
+		case preserveSuspectedWithoutWriterMonitor(prior, s, view):
+			// A watch or another observation lane may reconcile before the
+			// 100ms monitor lane is due. Missing monitor evidence cannot cancel
+			// the write-lock fact that opened this window.
+			verdict.Suspected = true
+			verdict.Phase = v1alpha1.BlueGreenSuspected
 			return verdict
 		case blueWriteLocked(s):
 			// Still only suspected — keep suppressing a low-confidence
@@ -1428,17 +1441,37 @@ func publishedDesiredMatches(published observe.RolePublished, target RoleTarget)
 	return equality.Semantic.DeepEqual(current, want)
 }
 
-// blueWriteLocked reports the writer we currently route to as reachable but
-// read-only while still NOT in recovery — the blue write-lock that leads
-// a switchover (measured +8.6s). It is read straight from the monitor,
-// independent of evidence (which vetoes a read-only writer to Conflict).
-func blueWriteLocked(s observe.Snapshot) bool {
+type blueWriteLockObservation uint8
+
+const (
+	blueWriteLockUnchecked blueWriteLockObservation = iota
+	blueWriteLockClear
+	blueWriteLockLocked
+)
+
+// blueWriteLockState distinguishes a missing writer probe from a probe that
+// actually disproved the write lock. A target-only monitor pass sets Ran=true
+// but remains Unchecked for the published blue writer.
+func blueWriteLockState(s observe.Snapshot) blueWriteLockObservation {
 	name := instanceNameOf(publishedWriterHost(s))
 	if name == "" || !s.Monitor.Ran {
-		return false
+		return blueWriteLockUnchecked
 	}
 	check, ok := s.Monitor.Hosts[name]
-	return ok && check.Reachable && check.ReadOnly && !check.InRecovery
+	if !ok {
+		return blueWriteLockUnchecked
+	}
+	if check.Reachable && check.ReadOnly && !check.InRecovery {
+		return blueWriteLockLocked
+	}
+	return blueWriteLockClear
+}
+
+// blueWriteLocked reports the writer we currently route to as reachable but
+// read-only while still NOT in recovery — the blue write-lock that leads a
+// switchover (measured +8.6s).
+func blueWriteLocked(s observe.Snapshot) bool {
+	return blueWriteLockState(s) == blueWriteLockLocked
 }
 
 // reanchorSource repoints an open-but-uncommitted window's source to the
@@ -1512,6 +1545,45 @@ func sourceHealthy(s observe.Snapshot, sourceHost string, health HealthVerdict) 
 // case too (the AWS wrapper uses the same rule).
 var greenClonePattern = regexp.MustCompile(`^(.+)-green-[a-z0-9]{6}$`)
 
+type blueGreenDeploymentPresence uint8
+
+const (
+	blueGreenDeploymentUnchecked blueGreenDeploymentPresence = iota
+	blueGreenDeploymentPresent
+	blueGreenDeploymentAbsent
+)
+
+// blueGreenPresence separates a conclusive absence from a pass that did not
+// establish any deployment fact. Partial observations can prove presence but
+// cannot prove absence.
+func blueGreenPresence(view observe.BlueGreenObservation) blueGreenDeploymentPresence {
+	switch {
+	case !view.Checked || view.Err != "" || (!view.Exists && view.Partial):
+		return blueGreenDeploymentUnchecked
+	case view.Exists:
+		return blueGreenDeploymentPresent
+	default:
+		return blueGreenDeploymentAbsent
+	}
+}
+
+// preservePreparedOnUnchecked bridges only the due/save race for the same
+// deployment epoch. Checked absence and every other prior phase fall through.
+func preservePreparedOnUnchecked(prior v1alpha1.BlueGreenStatus, view observe.BlueGreenObservation) bool {
+	return prior.Phase == v1alpha1.BlueGreenPrepared &&
+		prior.DeploymentIdentifier != "" &&
+		view.DeploymentIdentifier == prior.DeploymentIdentifier &&
+		blueGreenPresence(view) == blueGreenDeploymentUnchecked
+}
+
+// preserveSuspectedWithoutWriterMonitor prevents a partial observation pass
+// from cancelling an open suspicion window. A checked deployment absence
+// remains a valid cancellation fact and falls through to the normal close path.
+func preserveSuspectedWithoutWriterMonitor(prior v1alpha1.BlueGreenStatus, s observe.Snapshot, view observe.BlueGreenObservation) bool {
+	return prior.Phase == v1alpha1.BlueGreenSuspected && blueWriteLockState(s) == blueWriteLockUnchecked &&
+		blueGreenPresence(view) != blueGreenDeploymentAbsent
+}
+
 // greenWriteOpen is source 2: some green instance answers reachable and
 // WRITABLE on a direct check. Before the switchover flips, every green
 // member is read-only — one opening for writes means the switch is on.
@@ -1539,7 +1611,7 @@ func deploymentKnown(s observe.Snapshot, view observe.BlueGreenObservation) bool
 	// A Fresh durable cache is sufficient to expose an existing deployment as
 	// Prepared. It is not sufficient to claim an active switch: claimed and
 	// switching states still require live RDS/SQL/monitor evidence above.
-	return (fresh || view.FromCache) && view.Exists
+	return (fresh || view.FromCache) && blueGreenPresence(view) == blueGreenDeploymentPresent
 }
 
 // deploymentPermitted allows only a known, non-terminal deployment that has

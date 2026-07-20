@@ -3760,6 +3760,62 @@ func TestBlueGreenSuspectsOnBlueWriteLock(t *testing.T) {
 	}
 }
 
+func TestBlueGreenSuspectedNeedsMonitorEvidenceToClear(t *testing.T) {
+	views := map[string]observe.BlueGreenObservation{
+		"unchecked": {},
+		"present": {
+			Checked:              true,
+			DeploymentIdentifier: "bgd-test-1",
+			Exists:               true,
+			Status:               "AVAILABLE",
+		},
+	}
+	for name, view := range views {
+		t.Run(name, func(t *testing.T) {
+			s := writerSnapshot(func(s *observe.Snapshot) {
+				s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
+					Phase:                v1alpha1.BlueGreenSuspected,
+					DeploymentIdentifier: "bgd-test-1",
+					Source:               "db-1.abc.example",
+				}
+				s.RDS.BlueGreen = view
+				s.Monitor = observe.MonitorObservation{}
+			})
+
+			held := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+			if held.Phase != v1alpha1.BlueGreenSuspected || !held.Suspected || !held.OwnsWriter || !held.OwnsReader {
+				t.Fatalf("a pass without monitor evidence cleared Suspected: %+v", held)
+			}
+			if held.Tick != tickWindow || held.Target.Publish ||
+				!reflect.DeepEqual(held.Reader.Desired, s.Published.Reader.Desired) {
+				t.Fatalf("a held Suspected pass changed routing or cadence: %+v", held)
+			}
+
+			// A target-only monitor pass sets Ran=true but carries no evidence
+			// about the blue writer. It must not be mistaken for write-lock
+			// recovery either.
+			s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
+				"db-1-green": {Reachable: true, ReadOnly: true},
+			}}
+			targetOnly := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+			if targetOnly.Phase != v1alpha1.BlueGreenSuspected || !targetOnly.OwnsWriter || !targetOnly.OwnsReader {
+				t.Fatalf("a target-only monitor pass cleared Suspected: %+v", targetOnly)
+			}
+
+			// A later direct monitor result that no longer supports a write lock
+			// is an actual cancellation fact. This case proves writable recovery;
+			// unreachable/error results likewise release ownership to failover.
+			s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
+				"db-1": {Reachable: true},
+			}}
+			cleared := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+			if cleared.Phase != v1alpha1.BlueGreenPrepared || cleared.OwnsWriter || cleared.OwnsReader {
+				t.Fatalf("a monitor-confirmed write-lock recovery did not clear Suspected: %+v", cleared)
+			}
+		})
+	}
+}
+
 func TestReportTargetCoordinatesUsesTargetSQLTopologyNotRDSInventory(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	cr := &v1alpha1.PgBouncerAurora{}
@@ -4104,6 +4160,70 @@ func TestBlueGreenPreparedSurvivesSkippedPass(t *testing.T) {
 	})
 	if verdict := DecideBlueGreen(checkpointOnly, DecideEvidence(checkpointOnly), DecideHealth(checkpointOnly)); verdict.Phase == v1alpha1.BlueGreenPrepared {
 		t.Fatalf("a target SQL checkpoint without Fresh RDS deployment evidence must not open Prepared: %+v", verdict)
+	}
+}
+
+func TestBlueGreenPreparedSurvivesUncheckedCadenceBoundary(t *testing.T) {
+	prepared := writerSnapshot(func(s *observe.Snapshot) {
+		s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
+			Phase:                v1alpha1.BlueGreenPrepared,
+			DeploymentIdentifier: "bgd-test-1",
+		}
+		// The B/G cache expired at the exact periodic boundary, but the worker's
+		// replacement observation has not been saved yet. This is Unchecked,
+		// not a checked statement that the deployment disappeared.
+		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSuccess}
+	})
+
+	heldVerdict := DecideBlueGreen(prepared, DecideEvidence(prepared), DecideHealth(prepared))
+	held := Decide(prepared)
+	if held.Report.BlueGreen.Phase != v1alpha1.BlueGreenPrepared || heldVerdict.Tick != tickCounting {
+		t.Fatalf("an unchecked cadence boundary must preserve Prepared: verdict=%+v report=%+v", heldVerdict, held.Report.BlueGreen)
+	}
+	if got, want := heldVerdict.Observation.TargetDiscovery.NotBefore, prepared.Now.Add(tickCounting); !got.Equal(want) {
+		t.Fatalf("unchecked Prepared target discovery notBefore = %v, want %v", got, want)
+	}
+	if !reflect.DeepEqual(held.Report.BlueGreen, prepared.Resource.Status.BlueGreen) {
+		t.Fatalf("an unchecked cadence boundary changed durable B/G status: got=%+v want=%+v", held.Report.BlueGreen, prepared.Resource.Status.BlueGreen)
+	}
+
+	absent := writerSnapshot(func(s *observe.Snapshot) {
+		s.Resource.Status.BlueGreen = prepared.Resource.Status.BlueGreen
+		s.RDS = observe.RDSObservation{
+			Outcome:   observe.RDSOutcomeSuccess,
+			BlueGreen: observe.BlueGreenObservation{Checked: true},
+		}
+	})
+	closed := Decide(absent)
+	if closed.Report.BlueGreen.Phase != "" {
+		t.Fatalf("a checked absence must close Prepared exactly once: %+v", closed.Report.BlueGreen)
+	}
+	absent.Resource.Status.BlueGreen = closed.Report.BlueGreen
+	stable := Decide(absent)
+	if !reflect.DeepEqual(stable.Report.BlueGreen, closed.Report.BlueGreen) {
+		t.Fatalf("the pass after checked absence changed B/G status again: first=%+v second=%+v", closed.Report.BlueGreen, stable.Report.BlueGreen)
+	}
+}
+
+func TestBlueGreenPresenceSeparatesUncheckedFromAbsent(t *testing.T) {
+	tests := []struct {
+		name string
+		view observe.BlueGreenObservation
+		want blueGreenDeploymentPresence
+	}{
+		{name: "not checked", view: observe.BlueGreenObservation{}, want: blueGreenDeploymentUnchecked},
+		{name: "error", view: observe.BlueGreenObservation{Checked: true, Err: "throttled"}, want: blueGreenDeploymentUnchecked},
+		{name: "partial absence", view: observe.BlueGreenObservation{Checked: true, Partial: true}, want: blueGreenDeploymentUnchecked},
+		{name: "partial presence", view: observe.BlueGreenObservation{Checked: true, Partial: true, Exists: true}, want: blueGreenDeploymentPresent},
+		{name: "present", view: observe.BlueGreenObservation{Checked: true, Exists: true}, want: blueGreenDeploymentPresent},
+		{name: "absent", view: observe.BlueGreenObservation{Checked: true}, want: blueGreenDeploymentAbsent},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := blueGreenPresence(tt.view); got != tt.want {
+				t.Fatalf("presence = %d, want %d for %+v", got, tt.want, tt.view)
+			}
+		})
 	}
 }
 

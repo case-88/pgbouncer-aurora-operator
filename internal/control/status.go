@@ -308,6 +308,9 @@ func targetCoordinateByName(coordinates []v1alpha1.BlueGreenTargetCoordinateStat
 }
 
 func copyTargetCoordinates(coordinates map[string]v1alpha1.BlueGreenTargetCoordinateStatus) []v1alpha1.BlueGreenTargetCoordinateStatus {
+	if len(coordinates) == 0 {
+		return nil
+	}
 	out := make([]v1alpha1.BlueGreenTargetCoordinateStatus, 0, len(coordinates))
 	for _, coordinate := range coordinates {
 		if coordinate.ObservedAt != nil {
