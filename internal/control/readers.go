@@ -279,11 +279,11 @@ func freezeOrdinaryReaderHealth(s observe.Snapshot, health HealthVerdict) Health
 // A reader present and reachable resets its missing facts. With nothing
 // published yet, the evidence list bootstraps immediately (the gates
 // exists to debounce removals, not to delay the first list).
-func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarget, failover WriterVerdict) ReaderVerdict {
-	return decideReaders(s, evidence, writer, failover, DecideHealth(s))
+func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarget) ReaderVerdict {
+	return decideReaders(s, evidence, writer, nil, nil, DecideHealth(s))
 }
 
-func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarget, failover WriterVerdict, health HealthVerdict) ReaderVerdict {
+func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarget, keep, block map[string]bool, health HealthVerdict) ReaderVerdict {
 	verdict := ReaderVerdict{Phase: v1alpha1.ReaderSetStable}
 	// Membership is always based on the published payload: it is the reader
 	// host list PgBouncer actually serves and survives an operator restart.
@@ -293,7 +293,7 @@ func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 			current[instanceNameOf(host)] = host
 		}
 	}
-	members := decideReaderMembers(s, current, failover, health)
+	members := decideReaderMembers(s, current, keep, block, health)
 	verdict.Members = members.Members
 	verdict.Pending = members.Pending
 	verdict.Streaks = members.Streaks
@@ -309,7 +309,7 @@ func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	// it was the last reader and no safe writer fallback is available, keep the
 	// last known-good payload instead of publishing an empty host list.
 	if !proceedable(evidence) {
-		immediate := immediateReaderRemoval(s, current, deleting, failover, health)
+		immediate := immediateReaderRemoval(s, current, deleting, keep, health)
 		if len(immediate) == 0 {
 			return verdict
 		}
@@ -336,7 +336,7 @@ func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 		// the writer until they are confirmed.
 		confirmed := make([]string, 0, len(evidence.Readers))
 		for _, name := range evidence.Readers {
-			if readerAdmissionAllowed(s, name, failover, health) {
+			if readerAdmissionAllowed(s, name, block, health) {
 				confirmed = append(confirmed, name)
 			}
 		}
@@ -361,7 +361,7 @@ func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 			if _, listed := current[name]; listed {
 				continue
 			}
-			if !readerAdmissionAllowed(s, name, failover, health) {
+			if !readerAdmissionAllowed(s, name, block, health) {
 				continue
 			}
 			joining[name] = true
@@ -375,25 +375,18 @@ func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	var added, removed []string
 	next := map[string]string{}
 	for name, host := range current {
-		protectedByFailover := failover.WindowOpen && name == failover.NewWriter
-		waitingForOldWriter := failover.WindowOpen && name == failover.OldWriter &&
-			(failover.OldWriterDeleting || !readerConfirmed(s, failover.OldWriter, health))
-		if waitingForOldWriter {
-			// The old writer is not a reader fallback until its direct
-			// monitor evidence is Healthy. The failover window owns this
-			// temporary routing decision; discovery still reports it as the
-			// writer it observed.
+		if keep[name] {
+			next[name] = host
 			continue
 		}
 		// A writer carried by ordinary fallback is not reader membership.
 		// Drop it from the normal reader target as soon as real readers are
 		// available; readerTargetFromHosts restores the same writer when the
-		// resulting list is empty. An open failover window owns its promoted
-		// writer explicitly and therefore keeps it until the combined swap.
-		if !protectedByFailover && name == evidence.Writer {
+		// resulting list is empty.
+		if name == evidence.Writer {
 			continue
 		}
-		if deleting[name] || members.Removed[name] || (!protectedByFailover && health.Unhealthy(s, name)) {
+		if deleting[name] || members.Removed[name] || health.Unhealthy(s, name) {
 			removed = append(removed, name)
 			continue
 		}
@@ -401,14 +394,6 @@ func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 		// re-resolving names on every pass could flap the payload on a
 		// transient endpoint-map hiccup and republish for nothing.
 		next[name] = host
-	}
-	if failover.WindowOpen && (failover.OldWriterDeleting || !readerConfirmed(s, failover.OldWriter, health)) {
-		// Keep the promoted writer available for reads while the former
-		// writer is recovering. This is a routing-only exception owned by
-		// the failover window, not a topology reader admission.
-		if endpoint, ok := endpointOf(s, failover.NewWriter); ok {
-			next[failover.NewWriter] = endpoint
-		}
 	}
 	for name := range joining {
 		if endpoint, ok := endpointOf(s, name); ok {
@@ -458,7 +443,7 @@ type readerMemberVerdict struct {
 // of the explicit removal gates wins. A monitor-only pass, an RDS cache that
 // does not list the candidate, or a below-threshold first health observation
 // must never erase that member before the next direct probe can decide it.
-func decideReaderMembers(s observe.Snapshot, current map[string]string, failover WriterVerdict, health HealthVerdict) readerMemberVerdict {
+func decideReaderMembers(s observe.Snapshot, current map[string]string, keep, block map[string]bool, health HealthVerdict) readerMemberVerdict {
 	prior := s.Resource.Status.Topology.Streaks
 	discoveryLive := s.Discovery.DiscoveryLive()
 	members := map[string]bool{}
@@ -488,8 +473,7 @@ func decideReaderMembers(s observe.Snapshot, current map[string]string, failover
 	pendingExpired := map[string]bool{}
 	if discoveryLive {
 		for _, name := range s.Discovery.Readers {
-			if name == "" || name == s.Discovery.Writer ||
-				(greenClonePattern.MatchString(name) && !greenCloneAdmissionAllowed(s, name)) {
+			if name == "" || name == s.Discovery.Writer || keep[name] || block[name] {
 				continue
 			}
 			discovered[name] = true
@@ -502,6 +486,9 @@ func decideReaderMembers(s observe.Snapshot, current map[string]string, failover
 		}
 	}
 	for name, since := range pending {
+		if keep[name] {
+			continue
+		}
 		if _, serving := current[name]; serving {
 			delete(pending, name)
 			continue
@@ -521,25 +508,33 @@ func decideReaderMembers(s observe.Snapshot, current map[string]string, failover
 	missing := map[string]int32{}
 	missingSince := map[string]metav1.Time{}
 	for name := range members {
+		if keep[name] {
+			if count := prior.ReaderMissing[name]; count > 0 {
+				missing[name] = count
+			}
+			if since, ok := prior.ReaderMissingSince[name]; ok {
+				missingSince[name] = since
+			}
+			continue
+		}
 		if pendingExpired[name] {
 			delete(members, name)
 			continue
 		}
 		// A fresh RDS deleting fact outranks every ordinary retention rule,
 		// including an unpublished candidate and a failover window.
-		if rdsInstanceDeleting(s, name) || failoverDeletingOldWriter(failover, name) {
+		if rdsInstanceDeleting(s, name) {
 			delete(members, name)
 			removed[name] = true
 			continue
 		}
-		protectedByFailover := failover.WindowOpen && name == failover.NewWriter
 		_, isPending := pending[name]
-		if !protectedByFailover && health.Unhealthy(s, name) && !isPending {
+		if health.Unhealthy(s, name) && !isPending {
 			delete(members, name)
 			removed[name] = true
 			continue
 		}
-		if !discoveryLive || protectedByFailover {
+		if !discoveryLive {
 			if count := prior.ReaderMissing[name]; count > 0 {
 				missing[name] = count
 			}
@@ -562,7 +557,10 @@ func decideReaderMembers(s observe.Snapshot, current map[string]string, failover
 		missingSince[name] = since
 	}
 	for name := range pending {
-		if readerAdmissionAllowed(s, name, failover, health) {
+		if keep[name] {
+			continue
+		}
+		if readerAdmissionAllowed(s, name, block, health) {
 			delete(pending, name)
 		}
 	}
@@ -668,40 +666,18 @@ func rdsInstanceDeleting(s observe.Snapshot, name string) bool {
 	return ok && rdsInstanceLeaving(instance.Status)
 }
 
-func failoverDeletingOldWriter(failover WriterVerdict, name string) bool {
-	return failover.WindowOpen && failover.OldWriterDeleting && name == failover.OldWriter
-}
-
 // readerAdmissionAllowed is the reader machine's one pure admission
 // predicate. Prefer is deliberate: unavailable RDS metadata never blocks a
 // healthy reader admission. A future zone/tag Require policy belongs here;
 // observe only obtains the metadata fact.
-func readerAdmissionAllowed(s observe.Snapshot, name string, failover WriterVerdict, health HealthVerdict) bool {
+func readerAdmissionAllowed(s observe.Snapshot, name string, block map[string]bool, health HealthVerdict) bool {
 	if rdsInstanceDeleting(s, name) {
 		return false
 	}
-	// Transient blue/green clone names (`*-green-xxxxxx`) appear in discovery
-	// mid-switchover. Blue/green owns their deliberate coordinates.
-	if greenClonePattern.MatchString(name) && !greenCloneAdmissionAllowed(s, name) {
+	if block[name] {
 		return false
 	}
-	// The open failover window owns its old writer's return, so the general
-	// reader machine must not race the window's combined edit.
-	if failover.WindowOpen && name == failover.OldWriter {
-		return false
-	}
-	return readerConfirmed(s, name, health)
-}
-
-// greenCloneAdmissionAllowed prevents a transient or historical target name
-// from becoming canonical reader state. RDS supplies identity inventory only;
-// live SQL and monitor evidence still decide reader role and health.
-func greenCloneAdmissionAllowed(s observe.Snapshot, name string) bool {
-	if s.Resource == nil || s.Resource.Status.BlueGreen.Source != "" || s.RDS.Outcome != observe.RDSOutcomeSuccess {
-		return false
-	}
-	instance, ok := s.RDS.Instances[name]
-	return ok && instance.Endpoint != "" && !rdsInstanceLeaving(instance.Status)
+	return readReady(s, name, health)
 }
 
 // readerMembershipEvents reports the reader list edits this pass decided —
@@ -771,13 +747,15 @@ func readerAdmissionEvents(s observe.Snapshot, verdict ReaderVerdict) []logging.
 // discovery/RDS cannot produce a proceedable topology. It never treats a
 // missing raw check as a failure: only a fresh thresholded health verdict or
 // an explicit RDS deleting record belongs here.
-func immediateReaderRemoval(s observe.Snapshot, current map[string]string, deleting map[string]bool, failover WriterVerdict, health HealthVerdict) map[string]bool {
+func immediateReaderRemoval(s observe.Snapshot, current map[string]string, deleting, keep map[string]bool, health HealthVerdict) map[string]bool {
 	removed := make(map[string]bool, len(deleting))
 	for name := range deleting {
-		removed[name] = true
+		if !keep[name] {
+			removed[name] = true
+		}
 	}
 	for name := range current {
-		if !(failover.WindowOpen && name == failover.NewWriter) && health.Unhealthy(s, name) {
+		if !keep[name] && health.Unhealthy(s, name) {
 			removed[name] = true
 		}
 	}
@@ -845,17 +823,9 @@ func readerTargetFromHosts(s observe.Snapshot, hosts []string, writer RoleTarget
 	}
 }
 
-// readerFallbackStatus projects only the ordinary reader machine's fallback.
-// A failover window deliberately retains its promoted writer in the reader
-// list, and a blue/green jump can use its green writer when no green reader
-// exists; neither is the normal reader-to-writer fallback described by
-// FallbackStatus. The selected role targets are facts from this Decide pass,
-// so this helper never re-runs membership or topology judgment.
-func readerFallbackStatus(s observe.Snapshot, reader, writer RoleTarget, failover WriterVerdict, blueGreen BlueGreenVerdict) v1alpha1.FallbackStatus {
-	if failover.WindowOpen || blueGreen.OwnsReader {
-		return v1alpha1.FallbackStatus{Phase: v1alpha1.FallbackInactive}
-	}
-
+// readerFallbackStatus reports only the ordinary reader machine's fallback.
+// Scenario priority is applied by control.go after this result is built.
+func readerFallbackStatus(s observe.Snapshot, reader, writer RoleTarget) v1alpha1.FallbackStatus {
 	writerHost := ""
 	if writer.Publish && len(writer.Desired.BackendHosts) == 1 {
 		writerHost = writer.Desired.BackendHosts[0]
@@ -903,11 +873,8 @@ func readerFallbackStatus(s observe.Snapshot, reader, writer RoleTarget, failove
 	return status
 }
 
-// readerConfirmed is the add safety check: durable health reached Healthy and
-// this monitor pass saw the candidate reachable and read-only (or in recovery
-// — an Aurora reader reports both). Without a current monitor pass nothing
-// joins; adds can wait.
-func readerConfirmed(s observe.Snapshot, name string, health HealthVerdict) bool {
+// readReady requires durable health and a current reachable, read-only check.
+func readReady(s observe.Snapshot, name string, health HealthVerdict) bool {
 	if !s.Monitor.Ran {
 		return false
 	}

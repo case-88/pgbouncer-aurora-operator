@@ -1544,11 +1544,31 @@ func sourceHealthy(s observe.Snapshot, sourceHost string, health HealthVerdict) 
 	return health.Healthy(s, name) && ok && check.Reachable && !check.ReadOnly && !check.InRecovery
 }
 
-// greenClonePattern names the auto-generated green clones. It doubles as
-// the green-write-open detector and (in the reader machine) the
-// transient-name shield — it needs no RDS view, so it covers the RDS-down
-// case too (the AWS wrapper uses the same rule).
+// greenClonePattern names the auto-generated green clones. It is used for
+// write-open detection and to keep transient names out of ordinary readers.
 var greenClonePattern = regexp.MustCompile(`^(.+)-green-[a-z0-9]{6}$`)
+
+func blockGreenReaders(s observe.Snapshot, names []string, block map[string]bool) map[string]bool {
+	candidates := append([]string(nil), names...)
+	if s.Resource != nil {
+		for name := range s.Resource.Status.Topology.PendingReaders {
+			candidates = append(candidates, name)
+		}
+	}
+	for _, name := range candidates {
+		instance, listed := s.RDS.Instances[name]
+		allowed := s.Resource != nil && s.Resource.Status.BlueGreen.Source == "" &&
+			s.RDS.Outcome == observe.RDSOutcomeSuccess && listed && instance.Endpoint != "" && !rdsInstanceLeaving(instance.Status)
+		if !greenClonePattern.MatchString(name) || allowed {
+			continue
+		}
+		if block == nil {
+			block = map[string]bool{}
+		}
+		block[name] = true
+	}
+	return block
+}
 
 type blueGreenDeploymentPresence uint8
 

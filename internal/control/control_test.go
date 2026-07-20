@@ -867,8 +867,14 @@ func readerSnapshot(mutate func(*observe.Snapshot)) observe.Snapshot {
 
 func decideReadersOn(s observe.Snapshot) ReaderVerdict {
 	evidence := DecideEvidence(s)
-	writer := DecideWriter(s, evidence, BlueGreenVerdict{})
-	return DecideReaders(s, evidence, writer.Target, writer)
+	writer := DecideWriter(s, evidence)
+	return decideReadersWithHealth(s, evidence, writer.Target, writer, DecideHealth(s))
+}
+
+func decideReadersWithHealth(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarget, failover WriterVerdict, health HealthVerdict) ReaderVerdict {
+	keep, block := failoverReaderRules(failover)
+	block = blockGreenReaders(s, evidence.Readers, block)
+	return decideReaders(s, evidence, writer, keep, block, health)
 }
 
 func TestHealthDefaultsRequireTwoRecoveriesAndThreeFailuresAcrossRestart(t *testing.T) {
@@ -966,8 +972,8 @@ func TestReaderAdmissionWaitsForDefaultHealthRecovery(t *testing.T) {
 	delete(s.Resource.Status.Topology.Health, "db-3")
 	evidence := DecideEvidence(s)
 	firstHealth := DecideHealth(s)
-	writer := decideWriter(s, evidence, BlueGreenVerdict{}, firstHealth)
-	first := decideReaders(s, evidence, writer.Target, writer, firstHealth)
+	writer := decideWriter(s, evidence, firstHealth)
+	first := decideReadersWithHealth(s, evidence, writer.Target, writer, firstHealth)
 	if len(first.Added) != 0 {
 		t.Fatalf("first default recovery must not admit: %+v", first)
 	}
@@ -976,8 +982,8 @@ func TestReaderAdmissionWaitsForDefaultHealthRecovery(t *testing.T) {
 	// Past the count AND the recovery time floor together.
 	s.Now = s.Now.Add(6 * time.Second)
 	secondHealth := DecideHealth(s)
-	writer = decideWriter(s, evidence, BlueGreenVerdict{}, secondHealth)
-	second := decideReaders(s, evidence, writer.Target, writer, secondHealth)
+	writer = decideWriter(s, evidence, secondHealth)
+	second := decideReadersWithHealth(s, evidence, writer.Target, writer, secondHealth)
 	if !reflect.DeepEqual(second.Added, []string{"db-3"}) {
 		t.Fatalf("second default recovery must admit: %+v", second)
 	}
@@ -991,8 +997,8 @@ func TestReaderRemovalUsesFreshUnhealthyWithoutDiscoveryCounter(t *testing.T) {
 	evidence := DecideEvidence(s)
 	for failure := 1; failure <= 3; failure++ {
 		health := DecideHealth(s)
-		writer := decideWriter(s, evidence, BlueGreenVerdict{}, health)
-		verdict := decideReaders(s, evidence, writer.Target, writer, health)
+		writer := decideWriter(s, evidence, health)
+		verdict := decideReadersWithHealth(s, evidence, writer.Target, writer, health)
 		if failure < 3 && len(verdict.Removed) != 0 {
 			t.Fatalf("failure %d removed before threshold: %+v", failure, verdict)
 		}
@@ -1263,11 +1269,13 @@ func TestFailoverWindowRetainsPromotedWriterDespiteUnhealthyHealth(t *testing.T)
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeFailed}
 	})
 
-	verdict := DecideReaders(
+	failover := WriterVerdict{WindowOpen: true, NewWriter: "db-1"}
+	verdict := decideReadersWithHealth(
 		s,
 		EvidenceVerdict{Confidence: ConfidenceUnknown},
 		RoleTarget{Publish: true, Desired: contract.Desired{BackendHosts: []string{"db-1.abc.example"}}},
-		WriterVerdict{WindowOpen: true, NewWriter: "db-1"},
+		failover,
+		DecideHealth(s),
 	)
 	if len(verdict.Removed) != 0 || verdict.Target.Publish {
 		t.Fatalf("open failover window must retain promoted writer reader membership: %+v", verdict)
@@ -1862,8 +1870,6 @@ func TestReaderFallbackStatusUsesPublishedWriterWhenPublishIsSuppressed(t *testi
 		s,
 		RoleTarget{},
 		RoleTarget{Desired: contract.Desired{BackendHosts: []string{"db-2.abc.example"}}},
-		WriterVerdict{},
-		BlueGreenVerdict{},
 	)
 	if status.Phase != v1alpha1.FallbackActive || status.TargetWriter != "db-1" {
 		t.Fatalf("suppressed publish must retain the wire fallback: %+v", status)
@@ -1926,7 +1932,7 @@ func TestFailoverWindowIsNotNormalReaderFallback(t *testing.T) {
 }
 
 func decideWriterOn(s observe.Snapshot) WriterVerdict {
-	return DecideWriter(s, DecideEvidence(s), BlueGreenVerdict{})
+	return DecideWriter(s, DecideEvidence(s))
 }
 
 func TestWriterChangeRequiresTemporalConfirmation(t *testing.T) {
@@ -2334,7 +2340,7 @@ func TestWriterMissingEndpointForSameWriterIsNotFailover(t *testing.T) {
 
 func TestBlueGreenOwnershipWithoutWriterChangeDoesNotStartFailover(t *testing.T) {
 	s := writerSnapshot(nil)
-	verdict := DecideWriter(s, DecideEvidence(s), BlueGreenVerdict{OwnsWriter: true})
+	verdict := chooseWriter(s, DecideEvidence(s), BlueGreenVerdict{OwnsWriter: true}, DecideHealth(s))
 	if verdict.Phase != v1alpha1.FailoverStable || verdict.Target.Publish {
 		t.Fatalf("blue/green ownership alone must not create failover state: %+v", verdict)
 	}
@@ -2598,7 +2604,7 @@ func TestBlueGreenTargetWriterFailoverRetargetsOnceAndSuppressesOrdinaryFailover
 		!reflect.DeepEqual(blueGreen.Target.Desired.BackendHosts, []string{"db-2-green.example"}) {
 		t.Fatalf("confirmed target-side writer failure must publish one Blue/Green retarget: %+v", blueGreen)
 	}
-	writer := decideWriter(s, evidence, blueGreen, health)
+	writer := chooseWriter(s, evidence, blueGreen, health)
 	if writer.Phase != v1alpha1.FailoverStable || writer.Target.Publish || !writer.Suppressed {
 		t.Fatalf("ordinary failover must remain suppressed: %+v", writer)
 	}
@@ -2614,7 +2620,7 @@ func TestBlueGreenTargetWriterFailoverRetargetsOnceAndSuppressesOrdinaryFailover
 	if !reflect.DeepEqual(pending.Target.Desired, s.Published.Writer.Desired) || pending.Target.Desired.ApplyMode != contract.ApplyModeSwitch {
 		t.Fatalf("unacked target-side retarget must keep the exact one-shot payload: %+v", pending.Target.Desired)
 	}
-	pendingWriter := decideWriter(s, DecideEvidence(s), pending, DecideHealth(s))
+	pendingWriter := chooseWriter(s, DecideEvidence(s), pending, DecideHealth(s))
 	if pendingWriter.Phase != v1alpha1.FailoverStable || pendingWriter.Target.Publish || !pendingWriter.Suppressed {
 		t.Fatalf("ordinary failover must stay silent while the target one-shot is pending: %+v", pendingWriter)
 	}
@@ -3395,7 +3401,7 @@ func TestWriterStableWhileBlueGreenOwns(t *testing.T) {
 		s.Discovery.Writer = "db-2" // switchover shake, not a failover
 		s.RDS.Writer = "db-2"
 	})
-	verdict := DecideWriter(s, DecideEvidence(s), BlueGreenVerdict{OwnsWriter: true})
+	verdict := chooseWriter(s, DecideEvidence(s), BlueGreenVerdict{OwnsWriter: true}, DecideHealth(s))
 	if verdict.Target.Publish || verdict.Phase != v1alpha1.FailoverStable {
 		t.Fatalf("a confirmed blue/green window must suppress failover completely: %+v", verdict)
 	}
@@ -4353,7 +4359,7 @@ func TestBlueGreenSuspicionYieldsToConfirmedFailover(t *testing.T) {
 	if !bg.Suspected {
 		t.Fatalf("source 1 with a deployment must suspect: %+v", bg)
 	}
-	writer := DecideWriter(s, DecideEvidence(s), bg)
+	writer := chooseWriter(s, DecideEvidence(s), bg, DecideHealth(s))
 	if writer.Phase != v1alpha1.FailoverDetected || writer.Target.Publish || writer.CandidateWriter != "db-3" {
 		t.Fatalf("a failover candidate must remain visible above mere blue/green suspicion: %+v", writer)
 	}
@@ -4415,7 +4421,7 @@ func TestReadersDoNotUseRDSInstanceListAsMembershipSource(t *testing.T) {
 			t.Fatalf("RDS instances must not become reader candidates: %v", ev.Readers)
 		}
 	}
-	verdict := DecideReaders(s, ev, RoleTarget{Publish: true, Desired: contract.Desired{BackendHosts: []string{"db-1.rds"}}}, WriterVerdict{})
+	verdict := DecideReaders(s, ev, RoleTarget{Publish: true, Desired: contract.Desired{BackendHosts: []string{"db-1.rds"}}})
 	for _, host := range verdict.Target.Desired.BackendHosts {
 		if host == "db-2.rds" || host == "db-9.rds" {
 			t.Fatalf("RDS instances must not be published as readers: %v", verdict.Target.Desired.BackendHosts)
@@ -4518,7 +4524,7 @@ func TestBlueGreenSuppressionKeepsFailoverStableAndSilent(t *testing.T) {
 		s.Discovery.Endpoints["db-2"] = "db-2.abc.example"
 	})
 	blueGreen := BlueGreenVerdict{OwnsWriter: true, Source: "db-1.abc.example"}
-	writer := decideWriter(s, DecideEvidence(s), blueGreen, DecideHealth(s))
+	writer := chooseWriter(s, DecideEvidence(s), blueGreen, DecideHealth(s))
 	if writer.Phase != v1alpha1.FailoverStable || writer.Target.Publish {
 		t.Fatalf("a blue/green-owned writer movement must not surface as failover: %+v", writer)
 	}
@@ -4527,7 +4533,7 @@ func TestBlueGreenSuppressionKeepsFailoverStableAndSilent(t *testing.T) {
 		Phase: v1alpha1.FailoverWaiting, OldWriter: "db-0", NewWriter: "db-1",
 		SwitchedAt: &metav1.Time{Time: s.Now.Add(-time.Second)},
 	}
-	writer = decideWriter(s, DecideEvidence(s), blueGreen, DecideHealth(s))
+	writer = chooseWriter(s, DecideEvidence(s), blueGreen, DecideHealth(s))
 	if writer.Phase != v1alpha1.FailoverStable || !writer.WindowOpen || writer.OldWriter != "db-0" || writer.NewWriter != "db-1" {
 		t.Fatalf("suppression must preserve the open failover coordinates without a fake phase: %+v", writer)
 	}
@@ -4934,7 +4940,7 @@ func TestWriterRDSAndMonitorNeverSwitchWithoutSQL(t *testing.T) {
 		})
 	}
 	for _, snapshot := range []observe.Snapshot{build(false), build(true)} {
-		verdict := DecideWriter(snapshot, DecideEvidence(snapshot), BlueGreenVerdict{})
+		verdict := DecideWriter(snapshot, DecideEvidence(snapshot))
 		if verdict.Target.Publish || verdict.Phase != v1alpha1.FailoverStable || verdict.Tick != 0 {
 			t.Fatalf("RDS-only writer must remain invisible to failover: %+v", verdict)
 		}

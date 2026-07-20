@@ -58,12 +58,10 @@ type WriterVerdict struct {
 	// window. Once observed it survives RDS cache expiry and failed/skipped
 	// passes, preventing a shutting-down old writer from re-entering reads.
 	OldWriterDeleting bool
-	// WindowOpen tells the reader machine to leave the two window members
-	// to this scenario's judgment for the window's lifetime.
+	// WindowOpen keeps the two window members under this scenario until the
+	// window closes.
 	WindowOpen bool
-	// Suppressed means a confirmed blue/green window owns the observed writer
-	// movement. Report consumes this exact control fact instead of inferring
-	// suppression again from a source string or phase.
+	// Suppressed means another scenario owns writer movement for this pass.
 	Suppressed bool
 	// Tick is the pace this scenario asks for (zero = no opinion).
 	Tick time.Duration
@@ -87,44 +85,15 @@ const (
 //     matching live pass may publish ONE pause-kill-reload-resume payload;
 //   - conflict/unknown evidence: nothing moves — an unreadable pass is
 //     not a writer change.
-func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGreenVerdict) WriterVerdict {
-	return decideWriter(s, evidence, blueGreen, DecideHealth(s))
+func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict) WriterVerdict {
+	return decideWriter(s, evidence, DecideHealth(s))
 }
 
-func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGreenVerdict, health HealthVerdict) WriterVerdict {
-	verdict := WriterVerdict{Phase: v1alpha1.FailoverStable}
-
-	record := s.Resource.Status.Failover
-	if record.NewWriter != "" && record.SwitchedAt == nil {
-		verdict.CandidateWriter = record.NewWriter
-		verdict.Phase = v1alpha1.FailoverDetected
-		verdict.Tick = tickCounting
-	}
-	// Re-derive the committed window independently from the candidate record.
-	// An expired window is simply not carried forward through projection.
-	if record.OldWriter != "" && record.SwitchedAt != nil &&
-		s.Now.Sub(record.SwitchedAt.Time) < failoverWindow {
-		verdict.CandidateWriter = ""
-		verdict.OldWriter = record.OldWriter
-		verdict.NewWriter = record.NewWriter
-		verdict.SwitchedAt = record.SwitchedAt.Time
-		verdict.OldWriterDeleting = record.OldWriterDeleting || rdsInstanceDeleting(s, record.OldWriter)
-		verdict.WindowOpen = true
-		verdict.Tick = tickWindow
-	}
+func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, health HealthVerdict) WriterVerdict {
+	verdict := loadFailover(s)
 
 	currentHost := publishedWriterHost(s)
 	currentName := instanceNameOf(currentHost)
-
-	// A confirmed blue/green window owns writer movement completely. Failover
-	// keeps an existing durable window coordinate so it can resume after the
-	// switchover, but it does not manufacture a Held phase, target, or tick.
-	if blueGreen.OwnsWriter && !blueGreen.Suspected {
-		verdict.Phase = v1alpha1.FailoverStable
-		verdict.Tick = 0
-		verdict.Suppressed = true
-		return verdict
-	}
 
 	// A committed window is the first branch. No later observation can rewrite
 	// its coordinates from a single observation. A later writer must repeat on
@@ -188,6 +157,39 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGr
 	verdict.ReaderAction = FailoverReaderKeepPromoted
 	verdict.Phase = v1alpha1.FailoverDetected
 	verdict.Tick = tickCounting
+	return verdict
+}
+
+func loadFailover(s observe.Snapshot) WriterVerdict {
+	verdict := WriterVerdict{Phase: v1alpha1.FailoverStable}
+
+	record := s.Resource.Status.Failover
+	if record.NewWriter != "" && record.SwitchedAt == nil {
+		verdict.CandidateWriter = record.NewWriter
+		verdict.Phase = v1alpha1.FailoverDetected
+		verdict.Tick = tickCounting
+	}
+	// Re-derive the committed window independently from the candidate record.
+	// An expired window is simply not carried forward through projection.
+	if record.OldWriter != "" && record.SwitchedAt != nil &&
+		s.Now.Sub(record.SwitchedAt.Time) < failoverWindow {
+		verdict.CandidateWriter = ""
+		verdict.OldWriter = record.OldWriter
+		verdict.NewWriter = record.NewWriter
+		verdict.SwitchedAt = record.SwitchedAt.Time
+		verdict.OldWriterDeleting = record.OldWriterDeleting || rdsInstanceDeleting(s, record.OldWriter)
+		verdict.WindowOpen = true
+		verdict.Tick = tickWindow
+	}
+
+	return verdict
+}
+
+func holdFailover(s observe.Snapshot) WriterVerdict {
+	verdict := loadFailover(s)
+	verdict.Phase = v1alpha1.FailoverStable
+	verdict.Tick = 0
+	verdict.Suppressed = true
 	return verdict
 }
 
@@ -390,7 +392,18 @@ func settleWindow(s observe.Snapshot, verdict WriterVerdict, health HealthVerdic
 // final list without ever routing reads back to the deleting instance.
 func failoverReaderRecovered(s observe.Snapshot, verdict WriterVerdict, health HealthVerdict) bool {
 	return !verdict.OldWriterDeleting && !rdsInstanceDeleting(s, verdict.OldWriter) &&
-		readerConfirmed(s, verdict.OldWriter, health)
+		readReady(s, verdict.OldWriter, health)
+}
+
+func failoverReaderRules(verdict WriterVerdict) (map[string]bool, map[string]bool) {
+	if !verdict.WindowOpen {
+		return nil, nil
+	}
+	keep := map[string]bool{verdict.OldWriter: true, verdict.NewWriter: true}
+	block := map[string]bool{verdict.OldWriter: true}
+	delete(keep, "")
+	delete(block, "")
+	return keep, block
 }
 
 func overlayFailoverReaders(s observe.Snapshot, ordinary RoleTarget, writer RoleTarget, verdict WriterVerdict) RoleTarget {
@@ -405,6 +418,7 @@ func overlayFailoverReaders(s observe.Snapshot, ordinary RoleTarget, writer Role
 
 	switch verdict.ReaderAction {
 	case FailoverReaderKeepPromoted:
+		delete(next, verdict.OldWriter)
 		if verdict.NewWriter != "" {
 			if endpoint, ok := endpointOf(s, verdict.NewWriter); ok {
 				next[verdict.NewWriter] = endpoint

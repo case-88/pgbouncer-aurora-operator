@@ -76,7 +76,7 @@ func Decide(s observe.Snapshot) Decision {
 	if blueGreen.OwnsReader {
 		health = freezeOrdinaryReaderHealth(s, health)
 	}
-	writer := decideWriter(s, d.Evidence, blueGreen, health)
+	writer := chooseWriter(s, d.Evidence, blueGreen, health)
 
 	// Writer owner: confirmed blue/green > failover/steady writer.
 	if blueGreen.OwnsWriter && !blueGreen.Suspected {
@@ -87,7 +87,9 @@ func Decide(s observe.Snapshot) Decision {
 
 	readers := holdOrdinaryReaders(s)
 	if !blueGreen.OwnsReader {
-		readers = decideReaders(s, d.Evidence, d.Writer, writer, health)
+		keep, block := failoverReaderRules(writer)
+		block = blockGreenReaders(s, d.Evidence.Readers, block)
+		readers = decideReaders(s, d.Evidence, d.Writer, keep, block, health)
 	}
 	readerSelected := false
 	var readerEvents []logging.Event
@@ -107,7 +109,7 @@ func Decide(s observe.Snapshot) Decision {
 
 	// Report the selected topology before upgrade planning. Upgrade consumes
 	// only the typed InProgress fact and never inspects scenario phases.
-	fallback := readerFallbackStatus(s, d.Reader, d.Writer, writer, blueGreen)
+	fallback := chooseReaderFallback(s, d.Reader, d.Writer, writer, blueGreen)
 	readerSet := reportReaderSet(readers, readerSelected && d.Reader.Publish)
 	d.Topology = selectTopologyTransition(writer, readers, readerSet, blueGreen, fallback)
 	d.Upgrade = decideAgentUpgrade(s, d.Contract, AgentUpgradeGate{
@@ -129,7 +131,7 @@ func Decide(s observe.Snapshot) Decision {
 		reclaimTick = 0
 		// Reports describe executable intent, so a closed gate projects the
 		// retained routing rather than the suppressed candidate write.
-		fallback = readerFallbackStatus(s, d.Reader, d.Writer, writer, blueGreen)
+		fallback = chooseReaderFallback(s, d.Reader, d.Writer, writer, blueGreen)
 		readerSet = reportReaderSet(readers, false)
 		d.Topology = selectTopologyTransition(writer, readers, readerSet, blueGreen, fallback)
 	}
@@ -148,6 +150,20 @@ func Decide(s observe.Snapshot) Decision {
 	d.RequeueAfter = fastestTick(d.RequeueAfter, writer.Tick, blueGreen.Tick, reclaimTick)
 	d.Events = append(d.Events, reportDebugEvents(s, d)...)
 	return d
+}
+
+func chooseWriter(s observe.Snapshot, evidence EvidenceVerdict, blueGreen BlueGreenVerdict, health HealthVerdict) WriterVerdict {
+	if blueGreen.OwnsWriter && !blueGreen.Suspected {
+		return holdFailover(s)
+	}
+	return decideWriter(s, evidence, health)
+}
+
+func chooseReaderFallback(s observe.Snapshot, reader, writer RoleTarget, failover WriterVerdict, blueGreen BlueGreenVerdict) v1alpha1.FallbackStatus {
+	if failover.WindowOpen || blueGreen.OwnsReader {
+		return v1alpha1.FallbackStatus{Phase: v1alpha1.FallbackInactive}
+	}
+	return readerFallbackStatus(s, reader, writer)
 }
 
 // selectTopologyTransition applies the documented cross-scenario priority
