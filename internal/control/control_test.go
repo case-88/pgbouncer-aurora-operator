@@ -5953,6 +5953,21 @@ func TestBlueGreenSuspectedFreezesPreviousPreparedSnapshot(t *testing.T) {
 	}
 }
 
+func TestBlueGreenSuspectedWithoutPreparedSnapshotIsIncomplete(t *testing.T) {
+	s := blueGreenStartSnapshotFixture()
+	locked := observe.HostCheck{
+		Reachable: true, ReadOnly: true, Identity: "db-1", Address: "10.0.0.99", Port: 5432,
+	}
+	s.CanonicalMonitor.Hosts["db-1"] = locked
+	s.Monitor.Hosts["db-1"] = locked
+
+	decision := Decide(s)
+	if decision.Report.BlueGreen.Phase != v1alpha1.BlueGreenSuspected ||
+		decision.Report.BlueGreen.StartSnapshot != nil || !decision.Report.BlueGreen.SnapshotIncomplete {
+		t.Fatalf("baseline-free suspicion must surface snapshot incomplete: %+v", decision.Report.BlueGreen)
+	}
+}
+
 func TestBlueGreenConfirmedPromotesTentativeWithoutRecollecting(t *testing.T) {
 	s := blueGreenStartSnapshotFixture()
 	prepared := Decide(s)

@@ -37,6 +37,7 @@ func reduceBlueGreenStartSnapshot(s observe.Snapshot, verdict *BlueGreenVerdict)
 		}
 	case v1alpha1.BlueGreenSuspected:
 		verdict.StartSnapshot = tentativeStartSnapshot(prior, s.Now)
+		verdict.SnapshotIncomplete = verdict.StartSnapshot == nil || priorStatus.SnapshotIncomplete
 	case v1alpha1.BlueGreenConfirmed,
 		v1alpha1.BlueGreenSwitching,
 		v1alpha1.BlueGreenHolding,
