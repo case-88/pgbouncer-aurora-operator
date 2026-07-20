@@ -20,6 +20,7 @@ package control
 
 import (
 	"regexp"
+	"slices"
 	"sort"
 	"time"
 
@@ -119,6 +120,15 @@ type metadataFuncLifecycle struct {
 	State         v1alpha1.BlueGreenMetadataFuncState
 	ObservedAt    time.Time
 	Authoritative bool
+}
+
+type blueGreenSignals struct {
+	metadata     metadataFuncLifecycle
+	immediateRDS bool
+	greenOpen    bool
+	claimed      bool
+	failed       bool
+	completed    bool
 }
 
 // classifyMetadataFunc is the single vocabulary boundary shared by decision
@@ -1021,132 +1031,29 @@ func uniqueSortedNamesExcluding(names []string, excluded string) []string {
 	return out
 }
 
-// decideBlueGreen advances the durable Blue/Green window from the current
-// SQL, RDS, and direct-monitor facts without performing observation or I/O.
+// decideBlueGreen advances one deployment by calling each state step in
+// wire order. The steps own their local rules; this entry only preserves
+// precedence between them.
 func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health HealthVerdict, view observe.BlueGreenObservation, roles blueGreenRoles) BlueGreenVerdict {
 	prior := s.Resource.Status.BlueGreen
 	deploymentID := view.DeploymentIdentifier
 	if deploymentID == "" {
 		deploymentID = prior.DeploymentIdentifier
 	}
-
-	metadata := currentMetadataFuncLifecycle(s, deploymentID)
-	immediateRDS := sameDeploymentImmediateRDS(s, view, prior)
-	// A green writer answering writable. The clone-name pattern
-	// catches it without any RDS view; the named green writer (fresh or
-	// from the durable record) catches it precisely, even on a Skipped pass.
-	greenOpen := greenWriteOpen(s) || greenWriterWritable(s, roles.TargetWriter)
-	// claimed means metadataFunc or RDS says IN_PROGRESS. Only switch-state
-	// evidence cold-opens a window: green write-open alone must not, because a
-	// green writer stays writable forever after completion.
-	// A write-open result instead promotes an already-open blue-write-lock
-	// suspicion window. Otherwise a stale durable green record plus an
-	// unrelated writer outage could re-open the window on stale coordinates.
-	claimed := metadata.State == v1alpha1.BlueGreenMetadataFuncInProgress ||
-		metadata.State == v1alpha1.BlueGreenMetadataFuncPostProcess ||
-		(!metadata.Authoritative && immediateRDS && view.Exists &&
-			(view.Status == blueGreenInProgress || view.Status == blueGreenPostProcessing))
-	entry := claimed || greenOpen
-	sawFailed := metadata.State == v1alpha1.BlueGreenMetadataFuncFailed ||
-		(!metadata.Authoritative && immediateRDS && view.Exists && view.Status == blueGreenFailed)
-	completed := metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted ||
-		(!metadata.Authoritative && immediateRDS && view.Checked && !view.Partial &&
-			(view.Exists && view.Status == blueGreenCompleted || !view.Exists))
-
-	windowOpen := prior.Source != ""
-
-	// --- Entry ---------------------------------------------------------
-	if !windowOpen {
-		if deploymentID != "" && deploymentID == prior.LastCompletedDeploymentIdentifier {
-			return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: prior.CompletionSource}
-		}
-		if completedAfterRestart(s, view, prior) {
-			return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: completionStartupRDS}
-		}
-		if metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted {
-			return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: completionMetadataFunc}
-		}
-		if metadata.State == v1alpha1.BlueGreenMetadataFuncFailed {
-			return BlueGreenVerdict{}
-		}
-		if !metadata.Authoritative && immediateRDS && view.Checked && view.Exists {
-			switch view.Status {
-			case blueGreenCompleted:
-				return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: completionImmediateRDS}
-			case blueGreenFailed:
-				return BlueGreenVerdict{}
-			}
-		}
-		source := publishedWriterHost(s)
-		switch {
-		case claimed && source != "":
-			// Cold entry: a switch-STATE source confirms alone. The window anchors
-			// on the currently published writer — with nothing published
-			// yet there is nothing to protect or return to, so the
-			// degenerate bootstrap case stays out on purpose.
-			verdict := BlueGreenVerdict{
-				OwnsWriter: true,
-				// The window owns the readers for its whole life:
-				// until a jump target resolves, the published payload is
-				// frozen — the ordinary reader machine never publishes
-				// under an open window.
-				OwnsReader:  true,
-				Reader:      keepPublished(s.Published.Reader),
-				Phase:       v1alpha1.BlueGreenConfirmed,
-				Source:      source,
-				ConfirmedAt: s.Now,
-				Tick:        tickWindow,
-			}
-			return switchToGreen(s, verdict, view, health, roles)
-		case deploymentPermitted(s, view, prior.LastCompletedDeploymentIdentifier) && blueWriteLocked(s) && source != "":
-			// The blue writer write-lock fires ~8.6s before the
-			// switch-state sources confirm. With a deployment present,
-			// that is a strong enough suspicion to open the window early
-			// and suppress failover — but NOT to jump. The window commits
-			// only on real confirmation (entry OR).
-			return BlueGreenVerdict{
-				OwnsWriter: true,
-				OwnsReader: true,
-				Reader:     keepPublished(s.Published.Reader),
-				Suspected:  true,
-				Phase:      v1alpha1.BlueGreenSuspected,
-				Source:     source,
-				Tick:       tickWindow,
-			}
-		case deploymentPermitted(s, view, prior.LastCompletedDeploymentIdentifier):
-			// A deployment at rest is worth surfacing, not acting on —
-			// but it is the prepared mode: watch faster. The durable green
-			// record persists so the fast tick and the green probe survive
-			// Skipped passes and restarts.
-			return BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared, Tick: tickCounting}
-		case preservePreparedOnUnchecked(prior, view):
-			// The periodic cache and worker use the same due boundary. A watch
-			// pass can therefore arrive after cache expiry but before the new
-			// describe result is saved. Unchecked preserves only the existing
-			// Prepared fact; it cannot open or advance a deployment lifecycle.
-			return BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared, Tick: tickCounting}
-		default:
-			return BlueGreenVerdict{}
-		}
+	signals := checkBlueGreen(s, view, roles, prior, deploymentID)
+	if prior.Source == "" {
+		return startBlueGreen(s, view, health, roles, prior, deploymentID, signals)
 	}
 
-	// --- Window open: the writer AND the readers are ours until this pass
-	// says otherwise. The default reader stance is a freeze of
-	// the published payload; the jump/reconcile paths below replace it.
 	verdict := BlueGreenVerdict{
-		OwnsWriter: true,
-		OwnsReader: true,
-		Reader:     keepPublished(s.Published.Reader),
-		Phase:      v1alpha1.BlueGreenHolding,
-		Source:     prior.Source,
-		Committed:  prior.CommittedCoordinate,
-		ReturnMode: prior.ReturnMode,
-		Tick:       tickWindow,
+		OwnsWriter: true, OwnsReader: true, Reader: keepPublished(s.Published.Reader),
+		Phase: v1alpha1.BlueGreenHolding, Source: prior.Source,
+		Committed: prior.CommittedCoordinate, ReturnMode: prior.ReturnMode, Tick: tickWindow,
 	}
 	if prior.ConfirmedAt != nil {
 		verdict.ConfirmedAt = prior.ConfirmedAt.Time
 	} else if prior.CommittedCoordinate != "" {
-		// Compatibility for a window written before ConfirmedAt existed.
+		// Windows saved before ConfirmedAt use the best durable switch time.
 		verdict.ConfirmedAt = s.Now
 		if prior.SwitchedAt != nil {
 			verdict.ConfirmedAt = prior.SwitchedAt.Time
@@ -1158,165 +1065,195 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	if verdict.Committed != "" {
 		verdict.CommittedWriter = committedGreenWriter(s, view, verdict.Committed)
 	}
-	// A return command is checkpointed before its ConfigMap publish. Resume it
-	// before interpreting fresh switch-state echoes; otherwise a restart could
-	// mistake the still-green wire for a failed jump and bounce back to green.
+
 	if verdict.ReturnMode != "" {
 		return continueSourceReturn(s, verdict, health)
 	}
-
-	// FAILED from either source: the window owns the failure to the end.
-	if sawFailed {
+	if signals.failed {
 		return failedWindow(s, verdict, health)
 	}
-
-	// Not committed yet — the window is open on suspicion or confirmation
-	// but has not jumped. Three ways forward:
 	if verdict.Committed == "" {
-		switch {
-		case entry:
-			if verdict.ConfirmedAt.IsZero() {
-				verdict.ConfirmedAt = s.Now
-			}
-			// Confirmed. Jump when the green coordinate resolves; before
-			// the jump, a blue-internal failover repoints the source (pair
-			// realignment): the window keeps command, but the
-			// coordinate it will return to must track the live blue writer.
-			verdict.Source = updateSourceWriter(s, evidence, verdict.Source)
-			if len(view.TargetMembers) > 0 {
-				return switchToGreen(s, verdict, view, health, roles)
-			}
-			verdict.Phase = v1alpha1.BlueGreenConfirmed
-			return verdict
-		case !verdict.ConfirmedAt.IsZero():
-			// A confirmed window never collapses on a transient metadata gap.
-			// POST_PROCESSING is an explicit active state and reaches this same
-			// durable ownership path.
-			verdict.Source = updateSourceWriter(s, evidence, verdict.Source)
-			if len(view.TargetMembers) > 0 {
-				return switchToGreen(s, verdict, view, health, roles)
-			}
-			verdict.Phase = v1alpha1.BlueGreenConfirmed
-			return verdict
-		case preserveSuspectedWithoutWriterMonitor(prior, s, view):
-			// A watch or another observation lane may reconcile before the
-			// 100ms monitor lane is due. Missing monitor evidence cannot cancel
-			// the write-lock fact that opened this window.
-			verdict.Suspected = true
-			verdict.Phase = v1alpha1.BlueGreenSuspected
-			return verdict
-		case blueWriteLocked(s):
-			// Still only suspected — keep suppressing a low-confidence
-			// failover, keep the source anchored to the live blue writer,
-			// do not jump.
-			verdict.Source = updateSourceWriter(s, evidence, verdict.Source)
-			verdict.Suspected = true
-			verdict.Phase = v1alpha1.BlueGreenSuspected
-			return verdict
-		default:
-			// Suspicion cleared with no confirmation: close the window and
-			// hand ownership back (natural re-derivation, no bound timer).
-			return BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared, Tick: tickCounting}
-		}
+		return advancePendingSwitch(s, evidence, view, health, roles, prior, verdict, signals)
 	}
-
-	// Crash recovery: the window record is checkpointed
-	// before the ConfigMap publish, so if the process died between the two,
-	// the durable committed coordinate is set but the wire still shows the
-	// old writer. Re-issue the exact jump from the committed coordinate —
-	// a plain reload here would move the backend without the pause.
 	if publishedWriterHost(s) != verdict.Committed {
-		if greenOpen {
-			verdict.Target = switchWriterTarget(s, verdict.Committed)
-		} else {
-			verdict.Target = holdWriterTarget(s, verdict.Committed)
+		return replayGreenSwitch(s, view, health, roles, verdict, signals.greenOpen)
+	}
+	if changed, ok := changeGreenWriter(s, view, health, roles, verdict); ok {
+		return changed
+	}
+	return serveGreen(s, view, health, roles, verdict, signals)
+}
+
+// checkBlueGreen reads lifecycle signals without choosing a route.
+func checkBlueGreen(s observe.Snapshot, view observe.BlueGreenObservation, roles blueGreenRoles, prior v1alpha1.BlueGreenStatus, deploymentID string) blueGreenSignals {
+	metadata := currentMetadataFuncLifecycle(s, deploymentID)
+	immediateRDS := sameDeploymentImmediateRDS(s, view, prior)
+	greenOpen := greenWriteOpen(s) || greenWriterOpenNow(s, roles.TargetWriter)
+	claimed := metadata.State == v1alpha1.BlueGreenMetadataFuncInProgress ||
+		metadata.State == v1alpha1.BlueGreenMetadataFuncPostProcess ||
+		(!metadata.Authoritative && immediateRDS && view.Exists &&
+			(view.Status == blueGreenInProgress || view.Status == blueGreenPostProcessing))
+	return blueGreenSignals{
+		metadata:     metadata,
+		immediateRDS: immediateRDS,
+		greenOpen:    greenOpen,
+		claimed:      claimed,
+		failed: metadata.State == v1alpha1.BlueGreenMetadataFuncFailed ||
+			(!metadata.Authoritative && immediateRDS && view.Exists && view.Status == blueGreenFailed),
+		completed: metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted ||
+			(!metadata.Authoritative && immediateRDS && view.Checked && !view.Partial &&
+				(view.Exists && view.Status == blueGreenCompleted || !view.Exists)),
+	}
+}
+
+// startBlueGreen handles a deployment with no saved window. A writable Green
+// writer alone cannot open a window because it stays writable after completion.
+func startBlueGreen(s observe.Snapshot, view observe.BlueGreenObservation, health HealthVerdict, roles blueGreenRoles, prior v1alpha1.BlueGreenStatus, deploymentID string, signals blueGreenSignals) BlueGreenVerdict {
+	if deploymentID != "" && deploymentID == prior.LastCompletedDeploymentIdentifier {
+		return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: prior.CompletionSource}
+	}
+	if completedAfterRestart(s, view, prior) {
+		return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: completionStartupRDS}
+	}
+	if signals.metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted {
+		return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: completionMetadataFunc}
+	}
+	if signals.metadata.State == v1alpha1.BlueGreenMetadataFuncFailed {
+		return BlueGreenVerdict{}
+	}
+	if !signals.metadata.Authoritative && signals.immediateRDS && view.Checked && view.Exists {
+		switch view.Status {
+		case blueGreenCompleted:
+			return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: completionImmediateRDS}
+		case blueGreenFailed:
+			return BlueGreenVerdict{}
 		}
+	}
+
+	source := publishedWriterHost(s)
+	permitted := deploymentPermitted(s, view, prior.LastCompletedDeploymentIdentifier)
+	switch {
+	case signals.claimed && source != "":
+		verdict := BlueGreenVerdict{
+			OwnsWriter: true, OwnsReader: true, Reader: keepPublished(s.Published.Reader),
+			Phase: v1alpha1.BlueGreenConfirmed, Source: source, ConfirmedAt: s.Now, Tick: tickWindow,
+		}
+		return switchToGreen(s, verdict, view, health, roles)
+	case permitted && blueWriteLocked(s) && source != "":
+		return BlueGreenVerdict{
+			OwnsWriter: true, OwnsReader: true, Reader: keepPublished(s.Published.Reader),
+			Suspected: true, Phase: v1alpha1.BlueGreenSuspected, Source: source, Tick: tickWindow,
+		}
+	case permitted, preservePreparedOnUnchecked(prior, view):
+		return BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared, Tick: tickCounting}
+	default:
+		return BlueGreenVerdict{}
+	}
+}
+
+// advancePendingSwitch holds a suspected window until confirmation and never
+// publishes a Green route before the target facts resolve.
+func advancePendingSwitch(s observe.Snapshot, evidence EvidenceVerdict, view observe.BlueGreenObservation, health HealthVerdict, roles blueGreenRoles, prior v1alpha1.BlueGreenStatus, verdict BlueGreenVerdict, signals blueGreenSignals) BlueGreenVerdict {
+	if signals.claimed || signals.greenOpen || !verdict.ConfirmedAt.IsZero() {
+		if verdict.ConfirmedAt.IsZero() {
+			verdict.ConfirmedAt = s.Now
+		}
+		verdict.Source = updateSourceWriter(s, evidence, verdict.Source)
+		if len(view.TargetMembers) > 0 {
+			return switchToGreen(s, verdict, view, health, roles)
+		}
+		verdict.Phase = v1alpha1.BlueGreenConfirmed
+		return verdict
+	}
+	if preserveSuspectedWithoutWriterMonitor(prior, s, view) {
+		verdict.Suspected = true
+		verdict.Phase = v1alpha1.BlueGreenSuspected
+		return verdict
+	}
+	if blueWriteLocked(s) {
+		verdict.Source = updateSourceWriter(s, evidence, verdict.Source)
+		verdict.Suspected = true
+		verdict.Phase = v1alpha1.BlueGreenSuspected
+		return verdict
+	}
+	return BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared, Tick: tickCounting}
+}
+
+// replayGreenSwitch restores a committed one-shot when a crash happened after
+// the checkpoint but before the route was published.
+func replayGreenSwitch(s observe.Snapshot, view observe.BlueGreenObservation, health HealthVerdict, roles blueGreenRoles, verdict BlueGreenVerdict, greenOpen bool) BlueGreenVerdict {
+	if greenOpen {
+		verdict.Target = switchWriterTarget(s, verdict.Committed)
+	} else {
+		verdict.Target = holdWriterTarget(s, verdict.Committed)
+	}
+	verdict.Phase = v1alpha1.BlueGreenSwitching
+	if roles.Certain {
+		verdict.Reader = greenReaderTarget(s, view, health, roles)
+	}
+	if !verdict.Reader.Publish {
+		verdict.Reader = keepPublished(s.Published.Reader)
+	}
+	return verdict
+}
+
+// changeGreenWriter moves only after the old target is durably unhealthy and
+// the new SQL writer is healthy and writable in the current check.
+func changeGreenWriter(s observe.Snapshot, view observe.BlueGreenObservation, health HealthVerdict, roles blueGreenRoles, verdict BlueGreenVerdict) (BlueGreenVerdict, bool) {
+	if verdict.CommittedWriter == "" || roles.TargetWriter == "" || roles.TargetWriter == verdict.CommittedWriter {
+		return BlueGreenVerdict{}, false
+	}
+	if !targetWriterChangeConfirmed(s, health, verdict.CommittedWriter, roles.TargetWriter) {
+		verdict.Target = reloadWriterTarget(s, verdict.Committed)
+		verdict.Reader = holdReaderRoute(s)
+		verdict.Phase = v1alpha1.BlueGreenHolding
+		return verdict, true
+	}
+	green, ok := view.TargetMembers[roles.TargetWriter]
+	if !ok || green.Endpoint == "" {
+		verdict.Target = reloadWriterTarget(s, verdict.Committed)
+		verdict.Reader = holdReaderRoute(s)
+		verdict.Phase = v1alpha1.BlueGreenHolding
+		return verdict, true
+	}
+	if oneShotPending(s.Published.Writer, s.Workloads.Writer) {
+		verdict.Target = keepPublished(s.Published.Writer)
+		verdict.Reader = keepPublished(s.Published.Reader)
 		verdict.Phase = v1alpha1.BlueGreenSwitching
-		// The window owns the readers unconditionally here: with
-		// no resolvable green target the published payload is FROZEN — an
-		// open window must never fall through to the ordinary reader
-		// machine.
-		verdict.OwnsReader = true
-		if roles.Certain {
-			verdict.Reader = greenReaderTarget(s, view, health, roles)
-		}
+		return verdict, true
+	}
+
+	coordinate := greenCoordinate(s, health, roles.TargetWriter, green)
+	verdict.Target = switchWriterTarget(s, coordinate)
+	if oneShotPending(s.Published.Reader, s.Workloads.Reader) {
+		verdict.Reader = keepPublished(s.Published.Reader)
+	} else {
+		verdict.Reader = reloadReaderTarget(greenReaderTarget(s, view, health, roles))
 		if !verdict.Reader.Publish {
-			verdict.Reader = keepPublished(s.Published.Reader)
-		}
-		return verdict
-	}
-
-	// The target cluster can change writer while this window is serving Green.
-	// SQL role wobble alone freezes both payloads. Retarget only when the old
-	// committed writer is durably Unhealthy and the new SQL writer is durably
-	// Healthy plus writable in the current direct check.
-	if verdict.CommittedWriter != "" && roles.TargetWriter != "" && roles.TargetWriter != verdict.CommittedWriter {
-		if !targetWriterChangeConfirmed(s, health, verdict.CommittedWriter, roles.TargetWriter) {
-			verdict.Target = reloadWriterTarget(s, verdict.Committed)
 			verdict.Reader = holdReaderRoute(s)
-			verdict.Phase = v1alpha1.BlueGreenHolding
-			return verdict
 		}
-		green, ok := view.TargetMembers[roles.TargetWriter]
-		if !ok || green.Endpoint == "" {
-			verdict.Target = reloadWriterTarget(s, verdict.Committed)
-			verdict.Reader = holdReaderRoute(s)
-			verdict.Phase = v1alpha1.BlueGreenHolding
-			return verdict
-		}
-		if oneShotPending(s.Published.Writer, s.Workloads.Writer) {
-			verdict.Target = keepPublished(s.Published.Writer)
-			verdict.Reader = keepPublished(s.Published.Reader)
-			verdict.Phase = v1alpha1.BlueGreenSwitching
-			return verdict
-		}
-		coordinate := greenCoordinate(s, health, roles.TargetWriter, green)
-		verdict.Target = switchWriterTarget(s, coordinate)
-		if oneShotPending(s.Published.Reader, s.Workloads.Reader) {
-			verdict.Reader = keepPublished(s.Published.Reader)
-		} else {
-			verdict.Reader = reloadReaderTarget(greenReaderTarget(s, view, health, roles))
-			if !verdict.Reader.Publish {
-				verdict.Reader = holdReaderRoute(s)
-			}
-		}
-		verdict.CommittedWriter = roles.TargetWriter
-		verdict.Committed = coordinate
-		verdict.SwitchedAt = s.Now
-		verdict.Phase = v1alpha1.BlueGreenSwitching
-		return verdict
 	}
+	verdict.CommittedWriter = roles.TargetWriter
+	verdict.Committed = coordinate
+	verdict.SwitchedAt = s.Now
+	verdict.Phase = v1alpha1.BlueGreenSwitching
+	return verdict, true
+}
 
-	// Readers stay steady on their published green list through the window,
-	// normalizing their one-shot jump to a reload once acked.
-	// But if the reader jump never landed — a partial publish where the
-	// writer ConfigMap went out and the reader ConfigMap did not — a fresh
-	// pass re-issues it from the green view,
-	// so the readers cannot be stranded on the old blue coordinates.
-	verdict.OwnsReader = true
+// serveGreen finishes every pending apply command before it may return traffic
+// to the source names.
+func serveGreen(s observe.Snapshot, view observe.BlueGreenObservation, health HealthVerdict, roles blueGreenRoles, verdict BlueGreenVerdict, signals blueGreenSignals) BlueGreenVerdict {
 	verdict.Reader = chooseGreenReaders(s, view, health, roles)
-
-	// The pause ladder runs BEFORE the return gate: a paused writer must
-	// be resumed before its coordinate can be cleaned up, or the return
-	// reload would land on a still-paused pod. Every one-shot stays on the
-	// wire until acked so a coalescing watch cannot skip it.
 	acked := roleWorkloadConverged(s.Published.Writer, s.Workloads.Writer)
 	switch s.Published.Writer.Desired.ApplyMode {
 	case contract.ApplyModeHold:
-		// The hold must be applied (acked) before it can be released —
-		// publishing the resume first would let a coalescing watch skip
-		// the hold and no-op the resume on a still-blue config.
 		if !acked {
 			verdict.Target = keepPublished(s.Published.Writer)
 			verdict.Phase = v1alpha1.BlueGreenHolding
 			return verdict
 		}
-		// Release when the green writer opens for writes (source 2), or
-		// give up at 30s (waiting clients then error, which beats an
-		// unbounded pause).
-		greenWritable := greenOpen
 		heldFor := s.Now.Sub(verdict.SwitchedAt)
-		if greenWritable || (!verdict.SwitchedAt.IsZero() && heldFor >= resumeGiveUp) {
+		if signals.greenOpen || (!verdict.SwitchedAt.IsZero() && heldFor >= resumeGiveUp) {
 			verdict.Target = resumeWriterTarget(s, verdict.Committed)
 			verdict.Phase = v1alpha1.BlueGreenResuming
 			return verdict
@@ -1324,8 +1261,6 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 		verdict.Phase = v1alpha1.BlueGreenHolding
 		return verdict
 	case contract.ApplyModeSwitch:
-		// A hold-skipping switch (source 2 already open at the jump): keep
-		// it until acked, then normalize.
 		if !acked {
 			verdict.Target = keepPublished(s.Published.Writer)
 			verdict.Phase = v1alpha1.BlueGreenSwitching
@@ -1335,8 +1270,6 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 		verdict.Phase = v1alpha1.BlueGreenSettling
 		return verdict
 	case contract.ApplyModeResume:
-		// Resume published: once every writer pod acked it, normalize the
-		// wire to a plain reload so a restart never replays the sequence.
 		if !acked {
 			verdict.Target = keepPublished(s.Published.Writer)
 			verdict.Phase = v1alpha1.BlueGreenResuming
@@ -1347,24 +1280,16 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 		return verdict
 	}
 
-	// Serving green normally (wire is reload/switch). Now the return gate.
-	// Blocked by OR: while EITHER source still claims the switch runs,
-	// nothing goes back. Past that gate the AND side runs: RDS
-	// COMPLETED, or (after a commit) the deployment having CONCLUSIVELY
-	// vanished — view.Checked distinguishes a real deletion from a transient
-	// describe failure. A partial describe error abstains so it cannot
-	// return to the source too early.
-	// metadataFunc stays queryable reporting COMPLETED until the deployment is
-	// deleted, so its explicit COMPLETED alone also allows the return.
-	if completed {
-		verdict.CompletionSource = completionEvidenceSource(metadata, immediateRDS)
-		return returnToSource(s, verdict, health, completionEvidenceAt(s, metadata, immediateRDS))
+	if signals.completed {
+		if signals.metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted {
+			verdict.CompletionSource = completionMetadataFunc
+		} else if signals.immediateRDS {
+			verdict.CompletionSource = completionImmediateRDS
+		} else {
+			verdict.CompletionSource = ""
+		}
+		return returnToSource(s, verdict, health, completionEvidenceAt(s, signals.metadata, signals.immediateRDS))
 	}
-
-	// Committed and serving green: the coordinate is sacred while the
-	// switch runs (any shake during IN_PROGRESS is a wobble by rule). The
-	// reload republish normalizes the wire ON PURPOSE so a restarting pod
-	// re-applies a reload, never a replayed kill sequence.
 	verdict.Target = reloadWriterTarget(s, verdict.Committed)
 	verdict.Phase = v1alpha1.BlueGreenSettling
 	return verdict
@@ -1477,16 +1402,6 @@ func completedAfterRestart(s observe.Snapshot, view observe.BlueGreenObservation
 		s.Discovery.Writer != "" && !s.Discovery.ObservedAt.IsZero()
 }
 
-func completionEvidenceSource(metadata metadataFuncLifecycle, immediateRDS bool) string {
-	if metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted {
-		return completionMetadataFunc
-	}
-	if immediateRDS {
-		return completionImmediateRDS
-	}
-	return ""
-}
-
 // requestBlueGreenImmediate spends one deployment-scoped RDS observation only
 // when a write lock opened suspicion and metadataFunc abstained.
 func requestBlueGreenImmediate(s observe.Snapshot, verdict *BlueGreenVerdict) {
@@ -1555,7 +1470,7 @@ func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.Bl
 	// already shows the green writer WRITABLE at this very moment, the
 	// hold's whole reason (waiting for that) is already satisfied, so we
 	// skip Holding/Resuming and resume immediately.
-	if greenWriterWritable(s, roles.TargetWriter) {
+	if greenWriterOpenNow(s, roles.TargetWriter) {
 		verdict.Target = switchWriterTarget(s, coordinate)
 	} else {
 		verdict.Target = holdWriterTarget(s, coordinate)
@@ -1778,8 +1693,9 @@ func chooseGreenReaders(s observe.Snapshot, view observe.BlueGreenObservation, h
 	//    rejoining, or the writer-fallback engaging/releasing — republishes
 	//    the health-gated list as a plain reload.
 	if published, ok := greenMemberNames(s, view, s.Published.Reader.Desired.BackendHosts); ok {
-		if !sameNameSet(published, greenMemberSet(s, view, want.Desired.BackendHosts)) ||
-			!sameHosts(s.Published.Reader.Desired.BackendHosts, want.Desired.BackendHosts) {
+		wanted, _ := greenMemberNames(s, view, want.Desired.BackendHosts)
+		if !sameNameSet(published, wanted) ||
+			!slices.Equal(s.Published.Reader.Desired.BackendHosts, want.Desired.BackendHosts) {
 			return reloadReaderTarget(want)
 		}
 	}
@@ -1834,13 +1750,6 @@ func greenMemberNames(s observe.Snapshot, view observe.BlueGreenObservation, hos
 		members[name] = true
 	}
 	return members, len(hosts) > 0
-}
-
-// greenMemberSet is greenMemberNames for a list the window itself just
-// built — every host maps by construction.
-func greenMemberSet(s observe.Snapshot, view observe.BlueGreenObservation, hosts []string) map[string]bool {
-	members, _ := greenMemberNames(s, view, hosts)
-	return members
 }
 
 func sameNameSet(a, b map[string]bool) bool {
@@ -1911,18 +1820,6 @@ func readerOnGreen(s observe.Snapshot, view observe.BlueGreenObservation) bool {
 	return true
 }
 
-func sameHosts(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
 // holdReaderRoute keeps the published green reader list steady through the
 // window: the one-shot jump stays on the wire until every reader Pod acks
 // it, then normalizes to a plain reload on the same green hosts so a
@@ -1951,12 +1848,6 @@ func greenWriterOpenNow(s observe.Snapshot, greenWriter string) bool {
 	}
 	check, ok := s.Monitor.Hosts[greenWriter]
 	return ok && check.Reachable && !check.ReadOnly && !check.InRecovery
-}
-
-// greenWriterWritable accepts only the current direct probe. A prior writable
-// result cannot skip the post-confirmation monitor gate or release a later hold.
-func greenWriterWritable(s observe.Snapshot, targetWriter string) bool {
-	return greenWriterOpenNow(s, targetWriter)
 }
 
 // completionEvidenceAt returns only a conclusive, deployment-scoped terminal

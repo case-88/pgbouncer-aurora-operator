@@ -5,6 +5,9 @@ package layout
 
 import (
 	"bytes"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -100,6 +103,27 @@ func TestControlScenarioOwnership(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestBlueGreenEntryStaysReadable(t *testing.T) {
+	set := token.NewFileSet()
+	file, err := parser.ParseFile(set, filepath.Join("../..", "internal/control/bluegreen.go"), nil, 0)
+	if err != nil {
+		t.Fatalf("parse bluegreen.go: %v", err)
+	}
+
+	for _, declaration := range file.Decls {
+		function, ok := declaration.(*ast.FuncDecl)
+		if !ok || function.Name.Name != "decideBlueGreen" {
+			continue
+		}
+		lines := set.Position(function.End()).Line - set.Position(function.Pos()).Line + 1
+		if lines > 80 {
+			t.Fatalf("decideBlueGreen is %d lines; keep the entry flow at 80 lines or fewer", lines)
+		}
+		return
+	}
+	t.Fatal("decideBlueGreen not found")
 }
 
 func TestLayoutIsFixed(t *testing.T) {
