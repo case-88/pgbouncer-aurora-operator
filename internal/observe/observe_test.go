@@ -1421,11 +1421,10 @@ func TestObserveGreenProbeUsesDurableDirectIPOnly(t *testing.T) {
 	}}
 	cr := rdsTestResource()
 	setTargetDiscoveryCheckpoint(cr, "g-1", nil, map[string]string{"g-1": "g-1.example"})
-	cr.Status.BlueGreen.TargetCoordinates = []v1alpha1.BlueGreenTargetCoordinateStatus{{
-		Name: "g-1", Endpoint: "g-1.example", Port: 5432, DBI: "db-GRN1", Address: "10.0.0.42",
+	setDurableTargetCoordinate(cr, v1alpha1.BlueGreenMemberCoordinateStatus{
+		ObservedLabel: "g-1", Endpoint: "g-1.example", Port: 5432, Address: "10.0.0.42",
 		ActiveCoordinate: "10.0.0.42", CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
-		CoordinateSource: "direct-ip", AddressVerified: true,
-	}}
+	})
 
 	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, MonitorScopeFull)
 	if check := got.Monitor.Hosts["g-1"]; !check.Reachable || !check.AddressVerified {
@@ -1436,17 +1435,26 @@ func TestObserveGreenProbeUsesDurableDirectIPOnly(t *testing.T) {
 	}
 }
 
+// setDurableTargetCoordinate seeds one target-lane coordinate on the current
+// reducer state so a probe reuses its verified IP the same way production does.
+func setDurableTargetCoordinate(cr *v1alpha1.PgBouncerAurora, member v1alpha1.BlueGreenMemberCoordinateStatus) {
+	member.DeploymentIdentifier = cr.Status.BlueGreen.DeploymentIdentifier
+	member.Lane = v1alpha1.BlueGreenLaneTarget
+	cr.Status.BlueGreen.Coordinates = &v1alpha1.BlueGreenCoordinateSetStatus{
+		Members: []v1alpha1.BlueGreenMemberCoordinateStatus{member},
+	}
+}
+
 func TestObserveGreenProbeUsesDurableDNSFallbackOnly(t *testing.T) {
 	monitor := &scriptedMonitor{answers: map[string]HostCheck{
 		"g-1.example": {Reachable: true, ReadOnly: true, InRecovery: true, Address: "10.0.0.99"},
 	}}
 	cr := rdsTestResource()
 	setTargetDiscoveryCheckpoint(cr, "g-1", nil, map[string]string{"g-1": "g-1.example"})
-	cr.Status.BlueGreen.TargetCoordinates = []v1alpha1.BlueGreenTargetCoordinateStatus{{
-		Name: "g-1", Endpoint: "g-1.example", Port: 5432, DBI: "db-GRN1", Address: "10.0.0.42",
+	setDurableTargetCoordinate(cr, v1alpha1.BlueGreenMemberCoordinateStatus{
+		ObservedLabel: "g-1", Endpoint: "g-1.example", Port: 5432, Address: "10.0.0.42",
 		ActiveCoordinate: "g-1.example", CoordinatePhase: v1alpha1.BlueGreenCoordinateDNSFallback,
-		CoordinateSource: "dns-fallback",
-	}}
+	})
 
 	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, MonitorScopeFull)
 	// The DNS name answers but the revealed IP (10.0.0.99) does not respond to a
@@ -1471,11 +1479,10 @@ func TestObserveGreenProbeKeepsVerifiedCoordinateAcrossRDSDBIChange(t *testing.T
 	setTargetDiscoveryCheckpoint(cr, "g-1", nil, map[string]string{"g-1": "g-1.example"})
 	cr.Status.RDS.BlueGreen.DeploymentIdentifier = "bgd-probe-1"
 	cr.Status.RDS.BlueGreen.TargetMembers = []v1alpha1.RDSBlueGreenTargetMember{{Name: "g-1", DBI: "db-NEW"}}
-	cr.Status.BlueGreen.TargetCoordinates = []v1alpha1.BlueGreenTargetCoordinateStatus{{
-		Name: "g-1", Endpoint: "g-1.example",
-		Port: 5432, DBI: "db-OLD", Address: "10.0.0.42",
+	setDurableTargetCoordinate(cr, v1alpha1.BlueGreenMemberCoordinateStatus{
+		ObservedLabel: "g-1", Endpoint: "g-1.example", Port: 5432, Address: "10.0.0.42",
 		ActiveCoordinate: "10.0.0.42", CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
-	}}
+	})
 	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, MonitorScopeFull)
 	if check := got.Monitor.Hosts["g-1"]; !check.AddressVerified || check.Address != "10.0.0.42" {
 		t.Fatalf("RDS DBI metadata must not reset the SQL coordinate: %+v", check)
@@ -1566,11 +1573,10 @@ func TestObserveGreenProbeRejectsMismatchedDirectCoordinate(t *testing.T) {
 func TestPlanGreenProbesPreservesVerifiedCoordinateForSameSQLIdentity(t *testing.T) {
 	cr := rdsTestResource()
 	setTargetDiscoveryCheckpoint(cr, "g-writer", nil, map[string]string{"g-writer": "g-writer.example"})
-	cr.Status.BlueGreen.TargetCoordinates = []v1alpha1.BlueGreenTargetCoordinateStatus{{
-		Name: "g-writer", Endpoint: "g-writer.example", Port: 5432, DBI: "db-GREEN",
-		Address: "10.0.0.42", ActiveCoordinate: "10.0.0.42",
-		CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
-	}}
+	setDurableTargetCoordinate(cr, v1alpha1.BlueGreenMemberCoordinateStatus{
+		ObservedLabel: "g-writer", Endpoint: "g-writer.example", Port: 5432, Address: "10.0.0.42",
+		ActiveCoordinate: "10.0.0.42", CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
+	})
 	plan := planGreenProbes(cr, MonitorScopeFull)
 	if plan.probes["g-writer"].ip != "10.0.0.42" || plan.probes["g-writer"].dns != "g-writer.example" {
 		t.Fatalf("a verified coordinate must keep its cached IP alongside the DNS endpoint: %+v", plan)

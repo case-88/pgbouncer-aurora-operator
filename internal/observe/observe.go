@@ -1140,10 +1140,6 @@ func planGreenProbes(cr *v1alpha1.PgBouncerAurora, scope MonitorScope) greenProb
 		}
 		instances[name] = RDSInstance{Endpoint: coordinate.Endpoint, Port: coordinate.Port}
 	}
-	prior := make(map[string]v1alpha1.BlueGreenTargetCoordinateStatus, len(cr.Status.BlueGreen.TargetCoordinates))
-	for _, coordinate := range cr.Status.BlueGreen.TargetCoordinates {
-		prior[coordinate.Name] = coordinate
-	}
 	// Every Blue/Green cadence probes the complete target SQL role set. Reader
 	// membership, health, and IP/DNS movement are transition facts too; limiting
 	// a fast pass to the writer leaves the published reader list stale.
@@ -1166,12 +1162,6 @@ func planGreenProbes(cr *v1alpha1.PgBouncerAurora, scope MonitorScope) greenProb
 		// Only a verified IP is dialed first. A DNSFallback/DNSUnverified member
 		// re-discovers its IP through the DNS probe each pass, so it does not
 		// keep redialing an IP that already failed.
-		if coords.ip == "" {
-			if coordinate, ok := prior[name]; ok &&
-				coordinate.CoordinatePhase == v1alpha1.BlueGreenCoordinateIPVerified && coordinate.ActiveCoordinate != "" {
-				coords.ip = coordinate.ActiveCoordinate
-			}
-		}
 		plan.probes[name] = coords
 	}
 	return plan
