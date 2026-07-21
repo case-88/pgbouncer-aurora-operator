@@ -429,9 +429,9 @@ func TestBlueGreenCompactStatusFixtureSeparatesFactOwners(t *testing.T) {
 				Port: 5432, AZ: "ap-northeast-2a", DBI: "db-ABC", Writer: true,
 			}},
 			Relations: []BlueGreenRelationStatus{{
-				SourceMember: "arn:aws:rds:ap-northeast-2:123456789012:db:db-1",
-				TargetMember: "arn:aws:rds:ap-northeast-2:123456789012:db:db-1-green",
-				Status:       "AVAILABLE",
+				SourceName: "db-1",
+				TargetName: "db-1-green",
+				Status:     "AVAILABLE",
 			}},
 		}},
 	}

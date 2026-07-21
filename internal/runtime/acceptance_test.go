@@ -1341,10 +1341,10 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 		TargetWriterEndpoint: "green-cluster.cluster.example", TargetReaderEndpoint: "green-cluster.cluster-ro.example", TargetPort: 5432,
 		Exists: true, Status: "AVAILABLE", TargetWriter: "g-0",
 		Relations: []observe.BlueGreenRelation{
-			{SourceMember: "db-0", TargetMember: "g-0", Status: "AVAILABLE"},
-			{SourceMember: "db-1", TargetMember: "g-1", Status: "AVAILABLE"},
-			{SourceMember: "db-2", TargetMember: "g-2", Status: "AVAILABLE"},
-			{TargetMember: "g-3", Status: "MISSING_SOURCE"},
+			{SourceName: "db-0", TargetName: "g-0", Status: "AVAILABLE"},
+			{SourceName: "db-1", TargetName: "g-1", Status: "AVAILABLE"},
+			{SourceName: "db-2", TargetName: "g-2", Status: "AVAILABLE"},
+			{TargetName: "g-3", Status: "MISSING_SOURCE"},
 		},
 		TargetMembers: map[string]observe.RDSInstance{
 			"g-0": {Endpoint: "g-0.example", Port: 5432, DBI: "dbi-g0"},
@@ -2233,8 +2233,8 @@ func TestAcceptanceReaderPartialPublishReissued(t *testing.T) {
 	world.rds.BlueGreen = observe.BlueGreenObservation{
 		Checked: true, DeploymentIdentifier: "bgd-test-1", Exists: true, Status: "SWITCHOVER_IN_PROGRESS",
 		Relations: []observe.BlueGreenRelation{
-			{SourceMember: "db-1", TargetMember: "db-1-green", Status: "AVAILABLE"},
-			{SourceMember: "db-0", TargetMember: "db-0-green", Status: "AVAILABLE"},
+			{SourceName: "db-1", TargetName: "db-1-green", Status: "AVAILABLE"},
+			{SourceName: "db-0", TargetName: "db-0-green", Status: "AVAILABLE"},
 		},
 		TargetWriter: "db-1-green",
 		TargetMembers: map[string]observe.RDSInstance{

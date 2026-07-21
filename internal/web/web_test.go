@@ -275,7 +275,7 @@ func statusResource(name string) *v1alpha1.PgBouncerAurora {
 					DeploymentIdentifier: "bgd-test-1", TargetClusterIdentifier: "green-cluster",
 					TargetWriterEndpoint: "green-cluster.cluster.example", TargetReaderEndpoint: "green-cluster.cluster-ro.example",
 					TargetPort: 5432, Exists: true, Status: "SWITCHOVER_COMPLETED", TargetWriter: "g-1",
-					Relations: []v1alpha1.BlueGreenRelationStatus{{SourceMember: "db-1", TargetMember: "g-1", Status: "AVAILABLE"}},
+					Relations: []v1alpha1.BlueGreenRelationStatus{{SourceName: "db-1", TargetName: "g-1", Status: "AVAILABLE"}},
 					TargetMembers: []v1alpha1.RDSBlueGreenTargetMember{
 						{Name: "g-0", Status: "available", Endpoint: "g-0.example", Port: 5432, AZ: "ap-northeast-2a", DBI: "dbi-g0"},
 						{Name: "g-1", Status: "available", Endpoint: "g-1.example", Port: 5432, AZ: "ap-northeast-2c", DBI: "dbi-g1", Writer: true},

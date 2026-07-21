@@ -911,8 +911,8 @@ func TestObservePeriodicBatchPreservesTargetOnlyWriter(t *testing.T) {
 	if got.BlueGreen.TargetClusterIdentifier != "pg-poc-green" || got.BlueGreen.TargetWriterEndpoint != "pg-poc-green.cluster-example" || got.BlueGreen.TargetReaderEndpoint != "pg-poc-green.cluster-ro-example" || got.BlueGreen.TargetPort != 5432 {
 		t.Fatalf("target discovery coordinates = %+v", got.BlueGreen)
 	}
-	if len(got.BlueGreen.Relations) != 2 || got.BlueGreen.Relations[1].SourceMember != "" ||
-		got.BlueGreen.Relations[1].TargetMember != "arn:aws:rds:region:acct:db:db-extra-green" ||
+	if len(got.BlueGreen.Relations) != 2 || got.BlueGreen.Relations[1].SourceName != "" ||
+		got.BlueGreen.Relations[1].TargetName != "db-extra-green" ||
 		got.BlueGreen.Relations[1].Status != "MISSING_SOURCE" {
 		t.Fatalf("target-only relation was lost: %+v", got.BlueGreen.Relations)
 	}
@@ -2260,8 +2260,8 @@ func TestBlueGreenTargetFactsSurviveRDSCacheRoundTrip(t *testing.T) {
 			TargetClusterIdentifier: "pg-poc-green", TargetWriterEndpoint: "pg-poc-green.cluster-example",
 			TargetReaderEndpoint: "pg-poc-green.cluster-ro-example", TargetPort: 5432,
 			Relations: []BlueGreenRelation{
-				{SourceMember: "arn:aws:rds:region:acct:db:db-0", TargetMember: "arn:aws:rds:region:acct:db:db-0-green", Status: "AVAILABLE"},
-				{TargetMember: "arn:aws:rds:region:acct:db:db-extra-green", Status: "MISSING_SOURCE"},
+				{SourceName: "db-0", TargetName: "db-0-green", Status: "AVAILABLE"},
+				{TargetName: "db-extra-green", Status: "MISSING_SOURCE"},
 			},
 			TargetWriter: "db-extra-green",
 			TargetMembers: map[string]RDSInstance{

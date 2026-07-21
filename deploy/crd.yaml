@@ -5509,13 +5509,9 @@ spec:
                       relations:
                         items:
                           properties:
-                            sourceMember:
-                              type: string
                             sourceName:
                               type: string
                             status:
-                              type: string
-                            targetMember:
                               type: string
                             targetName:
                               type: string

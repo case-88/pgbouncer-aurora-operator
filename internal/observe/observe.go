@@ -773,8 +773,8 @@ func (o Observer) cachedBlueGreen(cr *v1alpha1.PgBouncerAurora, now time.Time) (
 	}
 	for _, relation := range cache.BlueGreen.Relations {
 		view.Relations = append(view.Relations, BlueGreenRelation{
-			SourceMember: relation.SourceMember,
-			TargetMember: relation.TargetMember,
+			SourceName: relation.SourceName,
+			TargetName: relation.TargetName,
 			Status:       relation.Status,
 		})
 	}
@@ -965,9 +965,9 @@ func cacheBlueGreenRelations(relations []BlueGreenRelation) []v1alpha1.BlueGreen
 	out := make([]v1alpha1.BlueGreenRelationStatus, 0, len(relations))
 	for _, relation := range relations {
 		out = append(out, v1alpha1.BlueGreenRelationStatus{
-			SourceMember: relation.SourceMember,
-			TargetMember: relation.TargetMember,
-			Status:       relation.Status,
+			SourceName: relation.SourceName,
+			TargetName: relation.TargetName,
+			Status:     relation.Status,
 		})
 	}
 	return out
@@ -1674,8 +1674,8 @@ type BlueGreenObservation struct {
 
 // BlueGreenRelation is one raw AWS SwitchoverDetails row.
 type BlueGreenRelation struct {
-	SourceMember string
-	TargetMember string
+	SourceName string
+	TargetName string
 	Status       string
 }
 

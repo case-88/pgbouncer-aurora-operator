@@ -1033,14 +1033,13 @@ type RDSCacheBlueGreenStatus struct {
 	TargetWriter    string                                      `json:"targetWriter,omitempty"`
 }
 
-// BlueGreenRelationStatus is one unmodified AWS SwitchoverDetails row. Empty
-// source or target members are meaningful MISSING_SOURCE/MISSING_TARGET facts.
+// BlueGreenRelationStatus is one AWS SwitchoverDetails instance row with its
+// member ARNs compacted to instance names. An empty source or target name is
+// a meaningful MISSING_SOURCE/MISSING_TARGET fact.
 type BlueGreenRelationStatus struct {
-	SourceMember string `json:"sourceMember,omitempty"`
-	TargetMember string `json:"targetMember,omitempty"`
-	SourceName   string `json:"sourceName,omitempty"`
-	TargetName   string `json:"targetName,omitempty"`
-	Status       string `json:"status,omitempty"`
+	SourceName string `json:"sourceName,omitempty"`
+	TargetName string `json:"targetName,omitempty"`
+	Status     string `json:"status,omitempty"`
 }
 
 // RDSBlueGreenTargetMetadataStatus is target instance metadata for audit and

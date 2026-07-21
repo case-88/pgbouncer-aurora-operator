@@ -894,10 +894,20 @@ func blueGreenOf(deployment rdstypes.BlueGreenDeployment) BlueGreenObservation {
 		Status:               aws.ToString(deployment.Status),
 	}
 	for _, detail := range deployment.SwitchoverDetails {
+		source := strings.TrimSpace(aws.ToString(detail.SourceMember))
+		target := strings.TrimSpace(aws.ToString(detail.TargetMember))
+		if strings.Contains(source, ":cluster:") || strings.Contains(target, ":cluster:") {
+			// The cluster pair is already carried by the target cluster facts.
+			continue
+		}
+		// Instance ARNs compact to names; an empty side stays empty — it is
+		// a meaningful MISSING_SOURCE/MISSING_TARGET fact.
+		sourceName, _ := relationInstanceName(source)
+		targetName, _ := relationInstanceName(target)
 		observation.Relations = append(observation.Relations, BlueGreenRelation{
-			SourceMember: strings.TrimSpace(aws.ToString(detail.SourceMember)),
-			TargetMember: strings.TrimSpace(aws.ToString(detail.TargetMember)),
-			Status:       strings.TrimSpace(aws.ToString(detail.Status)),
+			SourceName: sourceName,
+			TargetName: targetName,
+			Status:     strings.TrimSpace(aws.ToString(detail.Status)),
 		})
 	}
 	return observation
@@ -913,10 +923,10 @@ func markMissingTargetFacts(observation *BlueGreenObservation) {
 		}
 	}
 	for _, relation := range observation.Relations {
-		if !strings.Contains(relation.TargetMember, ":db:") {
+		if relation.TargetName == "" {
 			continue
 		}
-		if _, ok := observation.TargetMembers[arnName(relation.TargetMember)]; !ok {
+		if _, ok := observation.TargetMembers[relation.TargetName]; !ok {
 			observation.Partial = true
 		}
 	}

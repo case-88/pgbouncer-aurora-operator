@@ -2542,7 +2542,7 @@ func blueGreenView(status string) observe.BlueGreenObservation {
 		Exists:               true,
 		Status:               status,
 		Relations: []observe.BlueGreenRelation{{
-			SourceMember: "db-1", TargetMember: "db-1-green", Status: "AVAILABLE",
+			SourceName: "db-1", TargetName: "db-1-green", Status: "AVAILABLE",
 		}},
 		TargetWriter:  "db-1-green",
 		TargetMembers: targets,
@@ -2805,12 +2805,12 @@ func TestBlueGreenRoleGroupsUseCurrentRolesNotRelations(t *testing.T) {
 			Exists:               true,
 			Status:               blueGreenInProgress,
 			Relations: []observe.BlueGreenRelation{
-				{SourceMember: "db-0", TargetMember: "g-0", Status: "AVAILABLE"},
-				{SourceMember: "db-1", TargetMember: "g-1", Status: "AVAILABLE"},
+				{SourceName: "db-0", TargetName: "g-0", Status: "AVAILABLE"},
+				{SourceName: "db-1", TargetName: "g-1", Status: "AVAILABLE"},
 				// The Blue writer's AWS counterpart is a Green reader.
-				{SourceMember: "db-2", TargetMember: "g-2", Status: "AVAILABLE"},
+				{SourceName: "db-2", TargetName: "g-2", Status: "AVAILABLE"},
 				// The actual Green writer has no source counterpart.
-				{TargetMember: "g-3", Status: "MISSING_SOURCE"},
+				{TargetName: "g-3", Status: "MISSING_SOURCE"},
 			},
 			TargetWriter: "g-3",
 			TargetMembers: map[string]observe.RDSInstance{
