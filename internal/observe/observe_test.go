@@ -2321,6 +2321,46 @@ func TestTargetDiscoveryBootstrapDoesNotRequirePerMemberRDSCoordinates(t *testin
 	}
 }
 
+// The switchover metadata function's TARGET endpoint is the primary
+// bootstrap for target SQL discovery; the RDS facts are the fallback for
+// Aurora versions without the function, and the durable cache comes last.
+func TestTargetDiscoveryTargetPrefersMetadataFuncOverRDS(t *testing.T) {
+	cr := &v1alpha1.PgBouncerAurora{}
+	cr.Status.BlueGreen.DeploymentIdentifier = "bgd-1"
+	cr.Status.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
+		DeploymentIdentifier: "bgd-1",
+		State:                v1alpha1.BlueGreenMetadataFuncOther,
+		TargetEndpoint:       "green.cluster.example",
+		TargetPort:           32133,
+	}
+	rds := RDSObservation{BlueGreen: BlueGreenObservation{
+		DeploymentIdentifier: "bgd-1",
+		TargetWriterEndpoint: "rds-answer.cluster.example",
+		TargetPort:           5432,
+	}}
+
+	target, ok := Observer{}.targetDiscoveryTarget(cr, rds)
+	if !ok || target.WriterEndpoint != "green.cluster.example" || target.Port != 32133 ||
+		target.DeploymentIdentifier != "bgd-1" {
+		t.Fatalf("the metadata function endpoint must be the primary bootstrap: %#v", target)
+	}
+
+	// Without the function's endpoint the RDS answer stands (fallback).
+	cr.Status.BlueGreen.MetadataFunc.TargetEndpoint = ""
+	target, ok = Observer{}.targetDiscoveryTarget(cr, rds)
+	if !ok || target.WriterEndpoint != "rds-answer.cluster.example" {
+		t.Fatalf("without a function endpoint the RDS facts are the fallback: %#v", target)
+	}
+
+	// A stale endpoint bound to another deployment epoch must not leak in.
+	cr.Status.BlueGreen.MetadataFunc.TargetEndpoint = "old-green.cluster.example"
+	cr.Status.BlueGreen.MetadataFunc.DeploymentIdentifier = "bgd-0"
+	target, ok = Observer{}.targetDiscoveryTarget(cr, rds)
+	if !ok || target.WriterEndpoint != "rds-answer.cluster.example" {
+		t.Fatalf("another epoch's endpoint must fall through to RDS: %#v", target)
+	}
+}
+
 func TestBlueGreenOfPreservesDeploymentIdentifier(t *testing.T) {
 	view := blueGreenOf(rdstypes.BlueGreenDeployment{
 		BlueGreenDeploymentIdentifier: aws.String("bgd-identity-1"),

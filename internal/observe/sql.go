@@ -248,21 +248,31 @@ func (d SQLDiscovery) checkMetadataFunc(ctx context.Context, conn *pgx.Conn) Met
 	if !out.Capable {
 		return out
 	}
-	rows, err := conn.Query(ctx, "SELECT role, status FROM "+switchoverFunction+"(null)")
+	rows, err := conn.Query(ctx, "SELECT endpoint, port, role, status FROM "+switchoverFunction+"(null)")
 	if err != nil {
 		out.Err = fmt.Sprintf("metadata: %v", err)
 		return out
 	}
 	defer rows.Close()
 	for rows.Next() {
+		var endpoint *string
+		var port *int32
 		var role, status string
-		if err := rows.Scan(&role, &status); err != nil {
+		if err := rows.Scan(&endpoint, &port, &role, &status); err != nil {
 			out.Err = fmt.Sprintf("scan: %v", err)
 			return out
 		}
-		// The TARGET (green) row carries the switchover state.
+		// The TARGET (green) row carries the switchover state and the green
+		// cluster endpoint — the primary bootstrap for target SQL discovery
+		// (the RDS API answers the same facts only as the fallback).
 		if role == switchoverRoleTarget {
 			out.Status = status
+			if endpoint != nil {
+				out.TargetEndpoint = *endpoint
+			}
+			if port != nil {
+				out.TargetPort = *port
+			}
 		}
 	}
 	if err := rows.Err(); err != nil {

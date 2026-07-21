@@ -4713,6 +4713,31 @@ func TestMetadataFuncProjectionUsesLiveDiscoveryOnly(t *testing.T) {
 	}
 }
 
+// The TARGET row's endpoint/port persist with the metadata result: they are
+// the primary target-discovery bootstrap and must survive Skipped passes and
+// restarts like every other durable observation.
+func TestMetadataFuncProjectionCarriesTargetEndpoint(t *testing.T) {
+	s := writerSnapshot(nil)
+	s.Discovery.Source = observe.DiscoverySourceLive
+	s.Discovery.MetadataFunc = observe.MetadataFuncCheck{
+		Checked: true, Capable: true, Status: "AVAILABLE",
+		TargetEndpoint: "green.cluster.example", TargetPort: 32133,
+	}
+	live := reportBlueGreen(s, BlueGreenVerdict{})
+	if live.MetadataFunc == nil || live.MetadataFunc.TargetEndpoint != "green.cluster.example" ||
+		live.MetadataFunc.TargetPort != 32133 {
+		t.Fatalf("the TARGET endpoint must persist with the metadata result: %+v", live.MetadataFunc)
+	}
+
+	// A cached pass keeps the persisted endpoint untouched.
+	s.Resource.Status.BlueGreen.MetadataFunc = live.MetadataFunc
+	s.Discovery.Source = observe.DiscoverySourceCached
+	cached := reportBlueGreen(s, BlueGreenVerdict{})
+	if cached.MetadataFunc == nil || cached.MetadataFunc.TargetEndpoint != "green.cluster.example" {
+		t.Fatalf("a cached pass must keep the persisted endpoint: %+v", cached.MetadataFunc)
+	}
+}
+
 func TestMetadataFuncLifecycleVocabularyAndCompletedLatch(t *testing.T) {
 	tests := []struct {
 		raw  string

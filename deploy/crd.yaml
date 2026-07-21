@@ -5263,6 +5263,11 @@ spec:
                         - Error
                         - Other
                         type: string
+                      targetEndpoint:
+                        type: string
+                      targetPort:
+                        format: int32
+                        type: integer
                     required:
                     - state
                     type: object

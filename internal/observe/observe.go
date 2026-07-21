@@ -506,6 +506,9 @@ func copyStringMap(in map[string]string) map[string]string {
 // the same deployment's stored endpoints keep discovery alive across restart
 // even when the periodic RDS cache has aged out.
 func (o Observer) targetDiscoveryTarget(cr *v1alpha1.PgBouncerAurora, rds RDSObservation) (TargetDiscoveryTarget, bool) {
+	if target, ok := targetDiscoveryTargetFromMetadataFunc(cr); ok {
+		return target, true
+	}
 	if target, ok := targetDiscoveryTargetFromRDS(rds.BlueGreen); ok {
 		return target, true
 	}
@@ -517,6 +520,29 @@ func (o Observer) targetDiscoveryTarget(cr *v1alpha1.PgBouncerAurora, rds RDSObs
 		return TargetDiscoveryTarget{}, false
 	}
 	return targetDiscoveryTargetFromCache(cache)
+}
+
+// targetDiscoveryTargetFromMetadataFunc reads the green cluster endpoint the
+// switchover metadata function reported on the source connection. It is the
+// primary bootstrap: the function answers over SQL, so it keeps working when
+// the RDS API fails, and the RDS facts stay the fallback for Aurora versions
+// without the function. The deployment identity itself still comes from the
+// durable window record — the function does not know it.
+func targetDiscoveryTargetFromMetadataFunc(cr *v1alpha1.PgBouncerAurora) (TargetDiscoveryTarget, bool) {
+	if cr == nil || cr.Status.BlueGreen.MetadataFunc == nil {
+		return TargetDiscoveryTarget{}, false
+	}
+	metadata := cr.Status.BlueGreen.MetadataFunc
+	deployment := cr.Status.BlueGreen.DeploymentIdentifier
+	if deployment == "" || metadata.TargetEndpoint == "" ||
+		(metadata.DeploymentIdentifier != "" && metadata.DeploymentIdentifier != deployment) {
+		return TargetDiscoveryTarget{}, false
+	}
+	return TargetDiscoveryTarget{
+		DeploymentIdentifier: deployment,
+		WriterEndpoint:       metadata.TargetEndpoint,
+		Port:                 metadata.TargetPort,
+	}, true
 }
 
 func targetDiscoveryTargetFromRDS(view BlueGreenObservation) (TargetDiscoveryTarget, bool) {
@@ -1529,6 +1555,10 @@ type MetadataFuncCheck struct {
 	Capable bool
 	Status  string
 	Err     string
+	// TargetEndpoint and TargetPort come from the TARGET row: the green
+	// cluster endpoint, the primary bootstrap for target SQL discovery.
+	TargetEndpoint string
+	TargetPort     int32
 }
 
 // MonitorObservation is the per-host direct check result.

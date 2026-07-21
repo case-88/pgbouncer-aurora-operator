@@ -862,7 +862,12 @@ type BlueGreenMetadataFuncStatus struct {
 	State                BlueGreenMetadataFuncState `json:"state"`
 	RawStatus            string                     `json:"rawStatus,omitempty"`
 	Error                string                     `json:"error,omitempty"`
-	ObservedAt           *metav1.Time               `json:"observedAt,omitempty"`
+	// TargetEndpoint and TargetPort are the green cluster endpoint from the
+	// TARGET row — the primary bootstrap for target SQL discovery. The RDS
+	// API supplies the same facts only as the fallback.
+	TargetEndpoint string       `json:"targetEndpoint,omitempty"`
+	TargetPort     int32        `json:"targetPort,omitempty"`
+	ObservedAt     *metav1.Time `json:"observedAt,omitempty"`
 }
 
 // BlueGreenImmediateAttemptStatus is the durable one-shot budget record for one

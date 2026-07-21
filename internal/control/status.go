@@ -198,6 +198,8 @@ func reportMetadataFunc(s observe.Snapshot) *v1alpha1.BlueGreenMetadataFuncStatu
 		State:                classifyMetadataFunc(check),
 		RawStatus:            check.Status,
 		Error:                check.Err,
+		TargetEndpoint:       check.TargetEndpoint,
+		TargetPort:           check.TargetPort,
 	}
 	if next.State == v1alpha1.BlueGreenMetadataFuncCompleted &&
 		!metadataFuncCompletionBelongsTo(s, deploymentID) {
@@ -228,7 +230,8 @@ func sameMetadataFuncDeployment(s observe.Snapshot) bool {
 // deliberately ignoring its observation timestamp.
 func sameMetadataFuncStatus(a, b v1alpha1.BlueGreenMetadataFuncStatus) bool {
 	return a.DeploymentIdentifier == b.DeploymentIdentifier &&
-		a.State == b.State && a.RawStatus == b.RawStatus && a.Error == b.Error
+		a.State == b.State && a.RawStatus == b.RawStatus && a.Error == b.Error &&
+		a.TargetEndpoint == b.TargetEndpoint && a.TargetPort == b.TargetPort
 }
 
 func reportTransition(s observe.Snapshot, transition TopologyTransition) v1alpha1.TransitionStatus {
