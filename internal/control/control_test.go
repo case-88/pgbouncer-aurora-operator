@@ -2751,7 +2751,7 @@ func TestBlueGreenTargetWriterFailoverRetargetsOnceAndSuppressesOrdinaryFailover
 	if first.Target.Desired.ApplyMode == contract.ApplyModeSwitch {
 		t.Fatalf("the first target role vote must not switch the writer: %+v", first.Target)
 	}
-	s.Resource.Status.BlueGreen = reportBlueGreen(s, first, DecideHealth(s))
+	s.Resource.Status.BlueGreen = reportBlueGreen(s, first)
 	s.Now = s.Now.Add(2 * time.Second)
 	evidence := DecideEvidence(s)
 	health := DecideHealth(s)
@@ -2767,7 +2767,7 @@ func TestBlueGreenTargetWriterFailoverRetargetsOnceAndSuppressesOrdinaryFailover
 
 	// Model apply without an agent ack. The same one-shot payload must remain
 	// on the wire, so apply dedup cannot create a second destructive generation.
-	s.Resource.Status.BlueGreen = reportBlueGreen(s, blueGreen, health)
+	s.Resource.Status.BlueGreen = reportBlueGreen(s, blueGreen)
 	s.Published.Writer = observe.RolePublished{Exists: true, Desired: blueGreen.Target.Desired}
 	s.Published.Writer.Desired.ContractVersion = 1
 	s.Published.Writer.Desired.DesiredGeneration = 2
@@ -4524,13 +4524,13 @@ func TestMetadataFuncProjectionUsesLiveDiscoveryOnly(t *testing.T) {
 	}
 	s.Discovery.Source = observe.DiscoverySourceCached
 	s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenInProgress}
-	cached := reportBlueGreen(s, BlueGreenVerdict{}, DecideHealth(s))
+	cached := reportBlueGreen(s, BlueGreenVerdict{})
 	if cached.MetadataFunc == nil || cached.MetadataFunc.State != v1alpha1.BlueGreenMetadataFuncEmpty {
 		t.Fatalf("cached discovery must preserve the last live metadataFunc result: %+v", cached.MetadataFunc)
 	}
 
 	s.Discovery.Source = observe.DiscoverySourceLive
-	live := reportBlueGreen(s, BlueGreenVerdict{}, DecideHealth(s))
+	live := reportBlueGreen(s, BlueGreenVerdict{})
 	if live.MetadataFunc == nil || live.MetadataFunc.State != v1alpha1.BlueGreenMetadataFuncInProgress {
 		t.Fatalf("live metadataFunc must project its typed state: %+v", live.MetadataFunc)
 	}

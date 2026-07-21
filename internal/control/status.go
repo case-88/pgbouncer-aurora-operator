@@ -4,9 +4,7 @@ import (
 	"errors"
 	"sort"
 	"strings"
-	"time"
 
-	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
@@ -31,7 +29,7 @@ type ControlCheckpoint struct {
 func buildReport(s observe.Snapshot, d Decision, writer WriterVerdict, readers ReaderVerdict, blueGreen BlueGreenVerdict, health HealthVerdict, fallback v1alpha1.FallbackStatus, readerSet v1alpha1.ReaderSetStatus) v1alpha1.PgBouncerAuroraStatus {
 	cachedWriter, cachedReaders := reportTopologyCache(s, d.Evidence, readers)
 	reportedEvidence := d.Evidence
-	reportedBlueGreen := reportBlueGreen(s, blueGreen, health)
+	reportedBlueGreen := reportBlueGreen(s, blueGreen)
 	return v1alpha1.PgBouncerAuroraStatus{
 		ObservedGeneration: s.Resource.Generation,
 		Topology: v1alpha1.TopologyStatus{
@@ -99,7 +97,7 @@ func reportDiscoveryCheckpoint(s observe.Snapshot) v1alpha1.DiscoveryStatus {
 
 // reportBlueGreen projects the decided scenario and its durable facts without
 // reinterpreting RDS inventory, SQL roles, or monitor coordinates.
-func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict, health HealthVerdict) v1alpha1.BlueGreenStatus {
+func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict) v1alpha1.BlueGreenStatus {
 	status := v1alpha1.BlueGreenStatus{
 		Phase:                             bg.Phase,
 		DeploymentIdentifier:              bg.DeploymentIdentifier,
@@ -112,7 +110,6 @@ func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict, health HealthVerdi
 		SnapshotIncomplete:                bg.SnapshotIncomplete,
 		BlockedReason:                     bg.BlockedReason,
 		Coordinates:                       copyCoordinateSet(bg.Coordinates),
-		TargetCoordinates:                 reportTargetCoordinates(s, health),
 		ImmediateAttempt:                  bg.ImmediateAttempt,
 		MetadataFunc:                      reportMetadataFunc(s),
 		TargetDiscovery:                   reportTargetDiscovery(s, bg.DeploymentIdentifier),
@@ -232,265 +229,6 @@ func sameMetadataFuncDeployment(s observe.Snapshot) bool {
 func sameMetadataFuncStatus(a, b v1alpha1.BlueGreenMetadataFuncStatus) bool {
 	return a.DeploymentIdentifier == b.DeploymentIdentifier &&
 		a.State == b.State && a.RawStatus == b.RawStatus && a.Error == b.Error
-}
-
-// reportTargetCoordinates projects the durable active coordinate for every
-// target member. AWS source relations are intentionally absent from both the
-// identity and the state transition.
-func reportTargetCoordinates(s observe.Snapshot, health HealthVerdict) []v1alpha1.BlueGreenTargetCoordinateStatus {
-	prior := targetCoordinateByName(nil)
-	if s.Resource != nil {
-		prior = targetCoordinateByName(s.Resource.Status.BlueGreen.TargetCoordinates)
-	}
-	members, targetWriter, ok := targetDiscoveryMembersForReport(s)
-	if !ok {
-		return copyTargetCoordinates(prior)
-	}
-
-	failureThreshold, recoveryThreshold := healthPolicy(s)
-	demotionFloor := unhealthyAfter(s)
-	recoveryFloor := healthyAfter(s)
-
-	names := make([]string, 0, len(members))
-	for name := range members {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	out := make([]v1alpha1.BlueGreenTargetCoordinateStatus, 0, len(names))
-	for _, name := range names {
-		instance := members[name]
-		role := "reader"
-		if name == targetWriter {
-			role = "writer"
-		}
-		coordinate := v1alpha1.BlueGreenTargetCoordinateStatus{
-			Name: name, Endpoint: instance.Endpoint, Port: instance.Port, DBI: instance.DBI, Role: role,
-		}
-		previous, hasPrevious := prior[name]
-		sameIdentity := hasPrevious && sameTargetCoordinateIdentity(previous, coordinate)
-		if sameIdentity {
-			copyTargetCoordinateObservation(&coordinate, previous)
-		} else {
-			coordinate.ActiveCoordinate = coordinate.Endpoint
-			coordinate.CoordinatePhase = v1alpha1.BlueGreenCoordinateDNSUnverified
-			coordinate.CoordinateSource = coordinateSource(coordinate.CoordinatePhase)
-		}
-		if check, ok := s.Monitor.Hosts[name]; ok && targetMonitorMatchesDiscovery(s, name, coordinate.Endpoint, coordinate.Port) {
-			advanceTargetCoordinate(&coordinate, check, failureThreshold, recoveryThreshold, demotionFloor, recoveryFloor, s.Now, s.MonitorInterval)
-			if (!sameIdentity || !sameTargetCoordinateObservation(previous, coordinate)) && !s.Now.IsZero() {
-				observed := metav1.NewTime(s.Now)
-				coordinate.ObservedAt = &observed
-			} else if sameIdentity {
-				coordinate.ObservedAt = previous.ObservedAt
-			}
-		}
-		out = append(out, coordinate)
-	}
-	return out
-}
-
-// targetMonitorMatchesDiscovery proves that this pass's monitor result came
-// from the durable target checkpoint used to build the probe plan. A live SQL
-// topology change in the same pass must wait for the next monitor pass.
-func targetMonitorMatchesDiscovery(s observe.Snapshot, name, endpoint string, port int32) bool {
-	if s.Resource == nil || s.Resource.Status.BlueGreen.TargetDiscovery == nil {
-		return false
-	}
-	checkpoint := s.Resource.Status.BlueGreen.TargetDiscovery
-	if checkpoint.DeploymentIdentifier == "" || checkpoint.DeploymentIdentifier != s.BlueGreenTargetDiscovery.DeploymentIdentifier ||
-		checkpoint.Endpoints[name] != endpoint {
-		return false
-	}
-	checkpointPort := checkpoint.Port
-	if checkpointPort <= 0 {
-		checkpointPort = s.Resource.Spec.Discovery.Port
-	}
-	if checkpointPort <= 0 {
-		checkpointPort = 5432
-	}
-	return checkpointPort == port
-}
-
-func targetCoordinateByName(coordinates []v1alpha1.BlueGreenTargetCoordinateStatus) map[string]v1alpha1.BlueGreenTargetCoordinateStatus {
-	if len(coordinates) == 0 {
-		return nil
-	}
-	out := make(map[string]v1alpha1.BlueGreenTargetCoordinateStatus, len(coordinates))
-	for _, coordinate := range coordinates {
-		out[coordinate.Name] = coordinate
-	}
-	return out
-}
-
-func copyTargetCoordinates(coordinates map[string]v1alpha1.BlueGreenTargetCoordinateStatus) []v1alpha1.BlueGreenTargetCoordinateStatus {
-	if len(coordinates) == 0 {
-		return nil
-	}
-	out := make([]v1alpha1.BlueGreenTargetCoordinateStatus, 0, len(coordinates))
-	for _, coordinate := range coordinates {
-		if coordinate.ObservedAt != nil {
-			observed := *coordinate.ObservedAt
-			coordinate.ObservedAt = &observed
-		}
-		out = append(out, coordinate)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out
-}
-
-// sameTargetCoordinateIdentity keys a member by NAME and port, deliberately not
-// by DNS endpoint: a switchover rename changes the endpoint without moving the
-// backend, and the verified IP must survive that rename rather than resetting.
-// A name change (a genuinely different member) still starts a fresh coordinate.
-func sameTargetCoordinateIdentity(a, b v1alpha1.BlueGreenTargetCoordinateStatus) bool {
-	// Endpoint is part of the identity: a rename changes both the member name
-	// and its DNS endpoint (endpoint is name.domain), so a changed endpoint
-	// means a fresh coordinate — the prior IP observation must not carry over
-	// to it. Within a stable member, name and endpoint move together.
-	return a.Name == b.Name && a.Endpoint == b.Endpoint && a.Port == b.Port
-}
-
-// targetDiscoveryMembersForReport projects SQL-discovered target members and
-// roles. RDS may annotate those names with DBI/AZ but cannot add or re-role a
-// member, and a failed target SQL pass leaves the prior coordinate set intact.
-func targetDiscoveryMembersForReport(s observe.Snapshot) (map[string]observe.RDSInstance, string, bool) {
-	if s.Resource == nil {
-		return nil, "", false
-	}
-	discovery := s.BlueGreenTargetDiscovery
-	deploymentIdentifier := s.Resource.Status.BlueGreen.DeploymentIdentifier
-	if !discovery.DiscoveryAvailable() || discovery.DeploymentIdentifier == "" || discovery.DeploymentIdentifier != deploymentIdentifier {
-		return nil, "", false
-	}
-	port := discovery.Port
-	if port <= 0 {
-		port = s.Resource.Spec.Discovery.Port
-	}
-	if port <= 0 {
-		port = 5432
-	}
-	metadata := make(map[string]observe.RDSInstance)
-	if s.RDS.BlueGreen.DeploymentIdentifier == deploymentIdentifier {
-		for name, member := range s.RDS.BlueGreen.TargetMembers {
-			metadata[name] = member
-		}
-	} else if s.Resource.Status.RDS.BlueGreen.DeploymentIdentifier == deploymentIdentifier {
-		for _, member := range s.Resource.Status.RDS.BlueGreen.TargetMembers {
-			metadata[member.Name] = observe.RDSInstance{Status: member.Status, AZ: member.AZ, DBI: member.DBI}
-		}
-	}
-	names := append([]string{discovery.Writer}, discovery.Readers...)
-	members := make(map[string]observe.RDSInstance, len(names))
-	for _, name := range names {
-		endpoint := discovery.Endpoints[name]
-		if name == "" || endpoint == "" {
-			continue
-		}
-		member := observe.RDSInstance{Endpoint: endpoint, Port: port}
-		if extra, found := metadata[name]; found {
-			member.Status = extra.Status
-			member.AZ = extra.AZ
-			member.DBI = extra.DBI
-		}
-		members[name] = member
-	}
-	if _, found := members[discovery.Writer]; !found {
-		return nil, "", false
-	}
-	return members, discovery.Writer, true
-}
-
-func copyTargetCoordinateObservation(dst *v1alpha1.BlueGreenTargetCoordinateStatus, src v1alpha1.BlueGreenTargetCoordinateStatus) {
-	dst.Address = src.Address
-	dst.ActiveCoordinate = src.ActiveCoordinate
-	dst.CoordinatePhase = src.CoordinatePhase
-	dst.CoordinateSource = src.CoordinateSource
-	dst.Reachable = src.Reachable
-	dst.AddressVerified = src.AddressVerified
-	dst.ObservedAt = src.ObservedAt
-	dst.AddressHealth = src.AddressHealth
-}
-
-// advanceTargetCoordinate folds one dual-coordinate probe result into the
-// durable coordinate. probeGreen already OR-ed the IP and DNS dials into this
-// HostCheck: AddressVerified means the IP answered directly (primary wire);
-// a plain Reachable means only the DNS name answered and its server address is
-// the next pass's IP candidate; neither reachable leaves the phase untouched so
-// the health verdict — not the coordinate — decides removal.
-// advanceTargetCoordinate advances one member's durable coordinate. Two gates
-// run independently on each member:
-//   - member health (elsewhere, in advanceHealth) is IP OR DNS reachability and
-//     governs whether the reader stays in the wire at all.
-//   - the IP coordinate gate here (AddressHealth) is IP-only reachability and
-//     governs whether the wire uses the IP address or the DNS endpoint. It has
-//     its own demotion and recovery floors so a momentary IP dip does not flap
-//     the wire, and a momentary IP recovery does not prematurely re-pin it.
-func advanceTargetCoordinate(coordinate *v1alpha1.BlueGreenTargetCoordinateStatus, check observe.HostCheck, failureThreshold, recoveryThreshold int32, demotionFloor, recoveryFloor time.Duration, now time.Time, monitorInterval time.Duration) {
-	if check.Address != "" {
-		coordinate.Address = check.Address
-	}
-	coordinate.Reachable = check.Reachable
-	// The recovery floor guards only against IP flap AFTER a demotion to DNS —
-	// that is the real oscillation risk (an IP that briefly answers then dies
-	// again would otherwise re-pin the wire). A cold start or a coordinate still
-	// pinned to its IP needs no recovery hysteresis, so IP verification there is
-	// immediate — no needless DNS→IP reload on first appearance. The demotion
-	// floor always applies, so momentary IP dips are absorbed regardless.
-	recoveryThr, recoveryFlr := recoveryThreshold, recoveryFloor
-	if coordinate.CoordinatePhase != v1alpha1.BlueGreenCoordinateDNSFallback {
-		recoveryThr, recoveryFlr = 1, 0
-	}
-	previousAddressHealth := coordinate.AddressHealth
-	coordinate.AddressHealth = advanceHealth(previousAddressHealth, check.AddressVerified, failureThreshold, recoveryThr, demotionFloor, recoveryFlr, now)
-	if healthStateChanged(previousAddressHealth, coordinate.AddressHealth) || shouldRefreshHealthTimestamp(previousAddressHealth.LastObservedAt, now, monitorInterval) {
-		observedAt := metav1.NewTime(now)
-		coordinate.AddressHealth.LastObservedAt = &observedAt
-	}
-	switch {
-	case coordinate.AddressHealth.Phase == v1alpha1.HealthHealthy:
-		// IP confirmed healthy across the recovery floor — pin the wire to the IP.
-		coordinate.CoordinatePhase = v1alpha1.BlueGreenCoordinateIPVerified
-		if check.AddressVerified && check.Address != "" {
-			coordinate.ActiveCoordinate = check.Address
-		}
-	case coordinate.CoordinatePhase == v1alpha1.BlueGreenCoordinateIPVerified &&
-		coordinate.AddressHealth.Phase != v1alpha1.HealthUnhealthy && check.Reachable:
-		// Momentary IP dip while DNS still answers — hold the IP wire until the
-		// IP failure streak crosses the demotion floor. ActiveCoordinate stays
-		// on the last verified IP.
-	case check.Reachable:
-		// IP confirmed unhealthy (or never verified) but the member answers via
-		// DNS — route through the DNS endpoint.
-		coordinate.CoordinatePhase = v1alpha1.BlueGreenCoordinateDNSFallback
-		coordinate.ActiveCoordinate = coordinate.Endpoint
-	default:
-		// Neither coordinate answered — leave the wire as-is; member health
-		// (IP OR DNS) decides removal.
-		if coordinate.CoordinatePhase == "" {
-			coordinate.CoordinatePhase = v1alpha1.BlueGreenCoordinateDNSUnverified
-			coordinate.ActiveCoordinate = coordinate.Endpoint
-		}
-	}
-	coordinate.CoordinateSource = coordinateSource(coordinate.CoordinatePhase)
-	coordinate.AddressVerified = check.Reachable && check.AddressVerified
-}
-
-func sameTargetCoordinateObservation(a, b v1alpha1.BlueGreenTargetCoordinateStatus) bool {
-	return a.Address == b.Address && a.ActiveCoordinate == b.ActiveCoordinate &&
-		a.CoordinatePhase == b.CoordinatePhase && a.CoordinateSource == b.CoordinateSource &&
-		a.Reachable == b.Reachable && a.AddressVerified == b.AddressVerified &&
-		equality.Semantic.DeepEqual(a.AddressHealth, b.AddressHealth)
-}
-
-// coordinateSource exposes the stable display label for a typed coordinate phase.
-func coordinateSource(phase v1alpha1.BlueGreenCoordinatePhase) string {
-	if phase == v1alpha1.BlueGreenCoordinateIPVerified {
-		return "direct-ip"
-	}
-	if phase == v1alpha1.BlueGreenCoordinateDNSUnverified {
-		return "dns-unverified"
-	}
-	return "dns-fallback"
 }
 
 func reportTransition(s observe.Snapshot, transition TopologyTransition) v1alpha1.TransitionStatus {
