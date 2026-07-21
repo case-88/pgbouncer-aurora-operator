@@ -728,7 +728,7 @@ func advanceBlueGreenMemberCoordinate(s observe.Snapshot, previous v1alpha1.Blue
 	}
 
 	failureThreshold, recoveryThreshold := healthPolicy(s)
-	demotionFloor, recoveryFloor := unhealthyAfter(s), healthyAfter(s)
+	demotionFloor := unhealthyAfter(s)
 	hadActive := hasPrevious && previous.ActiveCoordinate != ""
 	if !hadActive && !proposal.verified && obs.lane == v1alpha1.BlueGreenLaneTarget &&
 		obs.role == v1alpha1.BlueGreenSQLRoleWriter && addressVerified && !obs.check.InRecovery {
@@ -741,17 +741,11 @@ func advanceBlueGreenMemberCoordinate(s observe.Snapshot, previous v1alpha1.Blue
 		return seedEmptyCoordinate(s, next, previous, hasPrevious, obs, proposal)
 	}
 
-	previousMemberHealth := next.MemberHealth
-	next.MemberHealth = advanceHealth(previousMemberHealth, memberReachable, failureThreshold, recoveryThreshold, demotionFloor, recoveryFloor, s.Now)
-	refreshInstanceHealthObservation(&next.MemberHealth, previousMemberHealth, s.Now, s.MonitorInterval)
+	advanceCoordinateHealth(s, &next.MemberHealth, memberReachable)
 
 	activeObserved, activeReachable := blueGreenActiveAddressObservation(previous, obs, proposal, proposalChecked)
-	if hadActive && previous.Address != "" {
-		previousAddressHealth := next.AddressHealth
-		if activeObserved {
-			next.AddressHealth = advanceHealth(previousAddressHealth, activeReachable, failureThreshold, recoveryThreshold, demotionFloor, recoveryFloor, s.Now)
-			refreshInstanceHealthObservation(&next.AddressHealth, previousAddressHealth, s.Now, s.MonitorInterval)
-		}
+	if hadActive && previous.Address != "" && activeObserved {
+		advanceCoordinateHealth(s, &next.AddressHealth, activeReachable)
 	}
 
 	candidateSucceeded := false
@@ -887,14 +881,21 @@ func advanceMissingBlueGreenMemberCoordinate(s observe.Snapshot, previous v1alph
 	return next
 }
 
+// advanceCoordinateHealth moves one health record by one observation and
+// keeps its observation freshness — the pair every health field advances
+// through, in both the observed and the missing paths.
+func advanceCoordinateHealth(s observe.Snapshot, health *v1alpha1.InstanceHealthStatus, ok bool) {
+	failureThreshold, recoveryThreshold := healthPolicy(s)
+	demotionFloor, recoveryFloor := unhealthyAfter(s), healthyAfter(s)
+	previous := *health
+	*health = advanceHealth(previous, ok, failureThreshold, recoveryThreshold, demotionFloor, recoveryFloor, s.Now)
+	refreshInstanceHealthObservation(health, previous, s.Now, s.MonitorInterval)
+}
+
 func advanceMissingBlueGreenCoordinateHealth(s observe.Snapshot, next *v1alpha1.BlueGreenMemberCoordinateStatus, check observe.HostCheck, probes observe.BlueGreenMemberCoordinateObservation) {
 	identityVerified := blueGreenMonitorIdentityVerified(next.ObservedLabel, next.Port, check)
 	memberReachable := identityVerified && check.Reachable
-	failureThreshold, recoveryThreshold := healthPolicy(s)
-	demotionFloor, recoveryFloor := unhealthyAfter(s), healthyAfter(s)
-	previousMemberHealth := next.MemberHealth
-	next.MemberHealth = advanceHealth(previousMemberHealth, memberReachable, failureThreshold, recoveryThreshold, demotionFloor, recoveryFloor, s.Now)
-	refreshInstanceHealthObservation(&next.MemberHealth, previousMemberHealth, s.Now, s.MonitorInterval)
+	advanceCoordinateHealth(s, &next.MemberHealth, memberReachable)
 
 	activeObserved, activeReachable := false, false
 	if probes.Active.Checked {
@@ -907,9 +908,7 @@ func advanceMissingBlueGreenCoordinateHealth(s observe.Snapshot, next *v1alpha1.
 		activeReachable = identityVerified && check.Address == next.Address
 	}
 	if activeObserved && next.Address != "" {
-		previousAddressHealth := next.AddressHealth
-		next.AddressHealth = advanceHealth(previousAddressHealth, activeReachable, failureThreshold, recoveryThreshold, demotionFloor, recoveryFloor, s.Now)
-		refreshInstanceHealthObservation(&next.AddressHealth, previousAddressHealth, s.Now, s.MonitorInterval)
+		advanceCoordinateHealth(s, &next.AddressHealth, activeReachable)
 	}
 	if next.AddressHealth.Phase == v1alpha1.HealthUnhealthy && memberReachable && next.Endpoint != "" {
 		next.ActiveCoordinate = next.Endpoint
