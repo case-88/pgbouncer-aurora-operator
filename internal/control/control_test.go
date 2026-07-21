@@ -2712,10 +2712,6 @@ func TestBlueGreenCommittedWriterWobbleHoldsWire(t *testing.T) {
 		view.TargetMembers["db-2-green"] = observe.RDSInstance{Endpoint: "db-2-green.example", Port: 5432, DBI: "db-GRN2"}
 		s.RDS.BlueGreen = view
 		openWindow(s, "db-1-green.abc.example")
-		s.Resource.Status.BlueGreen.TargetCoordinates = []v1alpha1.BlueGreenTargetCoordinateStatus{
-			{Name: "db-1-green", Endpoint: "db-1-green.abc.example", Port: 5432, DBI: "db-GRN1", ActiveCoordinate: "db-1-green.abc.example"},
-			{Name: "db-2-green", Endpoint: "db-2-green.example", Port: 5432, DBI: "db-GRN2", ActiveCoordinate: "db-2-green.example"},
-		}
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
 		s.Monitor.Hosts["db-2-green"] = observe.HostCheck{Reachable: true}
 	})
@@ -2973,9 +2969,6 @@ func TestBlueGreenNewDeploymentClearsPriorDeploymentFactsBeforeWatchPass(t *test
 			MetadataFunc: &v1alpha1.BlueGreenMetadataFuncStatus{
 				State: v1alpha1.BlueGreenMetadataFuncCompleted, RawStatus: blueGreenCompleted, ObservedAt: &oldObserved,
 			},
-			TargetCoordinates: []v1alpha1.BlueGreenTargetCoordinateStatus{{
-				Name: "old-green", Endpoint: "old-green.example", Port: 5432, Address: "192.0.2.10",
-			}},
 			TargetDiscovery: &v1alpha1.BlueGreenTargetDiscoveryStatus{
 				DeploymentIdentifier: "bgd-old", Writer: "old-green",
 				Endpoints: map[string]string{"old-green": "old-green.example"}, Port: 5432, ObservedAt: &oldObserved,
@@ -2999,7 +2992,7 @@ func TestBlueGreenNewDeploymentClearsPriorDeploymentFactsBeforeWatchPass(t *test
 	}
 	reported := first.Report.BlueGreen
 	if reported.DeploymentIdentifier != "bgd-new" || reported.MetadataFunc != nil || reported.TargetDiscovery != nil ||
-		len(reported.TargetCoordinates) != 0 || reported.ImmediateAttempt != nil {
+		reported.ImmediateAttempt != nil {
 		t.Fatalf("new deployment inherited old subordinate facts: %+v", reported)
 	}
 
@@ -3026,9 +3019,6 @@ func TestBlueGreenRepairsMixedDeploymentScope(t *testing.T) {
 			MetadataFunc: &v1alpha1.BlueGreenMetadataFuncStatus{
 				State: v1alpha1.BlueGreenMetadataFuncCompleted, RawStatus: blueGreenCompleted, ObservedAt: &oldObserved,
 			},
-			TargetCoordinates: []v1alpha1.BlueGreenTargetCoordinateStatus{{
-				Name: "old-green", Endpoint: "old-green.example", Port: 5432, Address: "192.0.2.10",
-			}},
 			TargetDiscovery: &v1alpha1.BlueGreenTargetDiscoveryStatus{
 				DeploymentIdentifier: "bgd-old", Writer: "old-green",
 				Endpoints: map[string]string{"old-green": "old-green.example"}, Port: 5432, ObservedAt: &oldObserved,
@@ -3059,7 +3049,7 @@ func TestBlueGreenRepairsMixedDeploymentScope(t *testing.T) {
 	}
 	reported := decision.Report.BlueGreen
 	if reported.DeploymentIdentifier != "bgd-new" || reported.LastCompletedDeploymentIdentifier != "bgd-old" ||
-		reported.MetadataFunc != nil || reported.TargetDiscovery != nil || len(reported.TargetCoordinates) != 0 ||
+		reported.MetadataFunc != nil || reported.TargetDiscovery != nil ||
 		reported.ImmediateAttempt != nil {
 		t.Fatalf("mixed deployment scope retained subordinate facts: %+v", reported)
 	}
@@ -3193,232 +3183,6 @@ func TestBlueGreenActiveWindowAcceptsOnlySameIdentifierImmediateCache(t *testing
 				t.Fatalf("foreign or unidentified evidence must not advance the active window: %+v", verdict)
 			}
 		})
-	}
-}
-
-func TestBlueGreenTargetCoordinateProjectionKeepsObservation(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
-		s.RDS = observe.RDSObservation{
-			Outcome: observe.RDSOutcomeSuccess,
-			Writer:  "db-1",
-			Instances: map[string]observe.RDSInstance{
-				"db-1": {Endpoint: "db-1.example", Port: 5432, DBI: "db-BLUE"},
-			},
-			BlueGreen: blueGreenView("AVAILABLE"),
-		}
-		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{
-			Reachable: true, Address: "192.0.2.10", AddressVerified: true,
-		}
-	})
-	setTargetDiscoveryFromView(&s, s.RDS.BlueGreen)
-	s.Resource.Status.BlueGreen.DeploymentIdentifier = "bgd-test-1"
-	first := reportBlueGreen(s, BlueGreenVerdict{
-		Phase: v1alpha1.BlueGreenPrepared, DeploymentIdentifier: "bgd-test-1",
-	}, DecideHealth(s))
-	if len(first.TargetCoordinates) != 1 || first.TargetCoordinates[0].Role != "writer" {
-		t.Fatalf("target coordinate must expose the SQL role: %+v", first.TargetCoordinates)
-	}
-	if first.TargetCoordinates[0].ObservedAt == nil {
-		t.Fatalf("a monitor result must have an observation time")
-	}
-	if first.TargetCoordinates[0].AddressHealth.LastObservedAt == nil {
-		t.Fatalf("the IP-coordinate health gate must record its observation time: %+v", first.TargetCoordinates[0].AddressHealth)
-	}
-	if first.TargetCoordinates[0].CoordinatePhase != v1alpha1.BlueGreenCoordinateIPVerified || first.TargetCoordinates[0].ActiveCoordinate != "192.0.2.10" {
-		t.Fatalf("a verified address must become the sole active coordinate: %+v", first.TargetCoordinates[0])
-	}
-
-	targetDiscovery := s.Resource.Status.BlueGreen.TargetDiscovery
-	s.Resource.Status.BlueGreen = first
-	s.Resource.Status.BlueGreen.TargetDiscovery = targetDiscovery
-	s.Now = s.Now.Add(100 * time.Millisecond)
-	s.Monitor.Hosts = nil
-	second := reportBlueGreen(s, BlueGreenVerdict{
-		Phase: v1alpha1.BlueGreenPrepared, DeploymentIdentifier: "bgd-test-1",
-	}, DecideHealth(s))
-	if len(second.TargetCoordinates) != 1 {
-		t.Fatalf("coordinate must survive a pass without monitor results: %+v", second.TargetCoordinates)
-	}
-	if second.TargetCoordinates[0].Address != "192.0.2.10" || !second.TargetCoordinates[0].AddressVerified {
-		t.Fatalf("monitor facts must not be cleared by a non-monitor pass: %+v", second.TargetCoordinates[0])
-	}
-	if !second.TargetCoordinates[0].ObservedAt.Equal(first.TargetCoordinates[0].ObservedAt) {
-		t.Fatalf("unchanged coordinate must retain ObservedAt: first=%v second=%v", first.TargetCoordinates[0].ObservedAt, second.TargetCoordinates[0].ObservedAt)
-	}
-	if !reflect.DeepEqual(second.TargetCoordinates, first.TargetCoordinates) {
-		t.Fatalf("an unchanged fast pass must preserve the complete coordinate status: first=%+v second=%+v", first.TargetCoordinates, second.TargetCoordinates)
-	}
-}
-
-func TestTargetCoordinateObservationIncludesAddressHealth(t *testing.T) {
-	a := v1alpha1.BlueGreenTargetCoordinateStatus{
-		Name: "g-1", Endpoint: "g-1.example", Address: "192.0.2.1", ActiveCoordinate: "192.0.2.1",
-		AddressHealth: v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthHealthy, FailureStreak: 1},
-	}
-	b := a
-	b.AddressHealth.FailureStreak = 2
-	if sameTargetCoordinateObservation(a, b) {
-		t.Fatal("an AddressHealth streak change must be a coordinate observation change")
-	}
-}
-
-func TestBlueGreenDirectIPFallsBackOnlyAfterHealthGate(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
-		s.Resource.Spec.TopologyPolicy.FailureThreshold = 2
-		s.Resource.Spec.TopologyPolicy.UnhealthyAfterSeconds = 5
-		s.RDS = observe.RDSObservation{
-			Outcome: observe.RDSOutcomeSuccess,
-			Writer:  "db-1",
-			Instances: map[string]observe.RDSInstance{
-				"db-1": {Endpoint: "db-1.example", Port: 5432, DBI: "db-BLUE"},
-			},
-			BlueGreen: blueGreenView("AVAILABLE"),
-		}
-		s.Resource.Status.BlueGreen.TargetCoordinates = []v1alpha1.BlueGreenTargetCoordinateStatus{{
-			Name: "db-1-green", Endpoint: "db-1-green.abc.example", Port: 5432, DBI: "db-GRN1",
-			Address: "192.0.2.10", ActiveCoordinate: "192.0.2.10",
-			CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified, CoordinateSource: "direct-ip",
-			Reachable: true, AddressVerified: true,
-		}}
-		s.Resource.Status.Topology.Health["db-1-green"] = v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthHealthy}
-		// Dual-coordinate probe result: the direct IP is unreachable but the DNS
-		// endpoint still answers. The member stays reachable (health OR), so the
-		// only question is the wire coordinate, gated by the IP failure streak.
-		s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
-			"db-1-green": {Reachable: true, AddressVerified: false},
-		}}
-	})
-	setTargetDiscoveryFromView(&s, s.RDS.BlueGreen)
-	s.Resource.Status.BlueGreen.DeploymentIdentifier = "bgd-test-1"
-
-	firstHealth := DecideHealth(s)
-	first := reportBlueGreen(s, BlueGreenVerdict{
-		Phase: v1alpha1.BlueGreenPrepared, DeploymentIdentifier: "bgd-test-1",
-	}, firstHealth)
-	if got := first.TargetCoordinates[0]; got.CoordinatePhase != v1alpha1.BlueGreenCoordinateIPVerified || got.ActiveCoordinate != "192.0.2.10" {
-		t.Fatalf("one failed direct check must hold the verified IP: %+v", got)
-	}
-
-	targetDiscovery := s.Resource.Status.BlueGreen.TargetDiscovery
-	s.Resource.Status.BlueGreen = first
-	s.Resource.Status.BlueGreen.TargetDiscovery = targetDiscovery
-	s.Resource.Status.Topology.Health = firstHealth.Status
-	s.Now = s.Now.Add(6 * time.Second)
-	secondHealth := DecideHealth(s)
-	second := reportBlueGreen(s, BlueGreenVerdict{
-		Phase: v1alpha1.BlueGreenPrepared, DeploymentIdentifier: "bgd-test-1",
-	}, secondHealth)
-	if got := second.TargetCoordinates[0]; got.CoordinatePhase != v1alpha1.BlueGreenCoordinateDNSFallback || got.ActiveCoordinate != "db-1-green.abc.example" {
-		t.Fatalf("count and duration together must select DNS fallback: %+v", got)
-	}
-}
-
-// TestBlueGreenIPCoordinateAbsorbsMomentaryDip: an IP that fails then recovers
-// within the demotion floor never flaps the wire — the coordinate stays pinned
-// to the verified IP across the whole dip, so the host_list string is stable
-// and no reload fires.
-func TestBlueGreenIPCoordinateAbsorbsMomentaryDip(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
-		s.Resource.Spec.TopologyPolicy.FailureThreshold = 3
-		s.Resource.Spec.TopologyPolicy.UnhealthyAfterSeconds = 5
-		s.RDS = observe.RDSObservation{
-			Outcome: observe.RDSOutcomeSuccess,
-			Writer:  "db-1",
-			Instances: map[string]observe.RDSInstance{
-				"db-1": {Endpoint: "db-1.example", Port: 5432, DBI: "db-BLUE"},
-			},
-			BlueGreen: blueGreenView("AVAILABLE"),
-		}
-		s.Resource.Status.BlueGreen.TargetCoordinates = []v1alpha1.BlueGreenTargetCoordinateStatus{{
-			Name: "db-1-green", Endpoint: "db-1-green.abc.example", Port: 5432, DBI: "db-GRN1",
-			Address: "192.0.2.10", ActiveCoordinate: "192.0.2.10",
-			CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified, CoordinateSource: "direct-ip",
-			Reachable: true, AddressVerified: true,
-			AddressHealth: v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthHealthy},
-		}}
-		s.Resource.Status.Topology.Health["db-1-green"] = v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthHealthy}
-		// One failed direct-IP probe, DNS still answers.
-		s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
-			"db-1-green": {Reachable: true, AddressVerified: false},
-		}}
-	})
-	setTargetDiscoveryFromView(&s, s.RDS.BlueGreen)
-	s.Resource.Status.BlueGreen.DeploymentIdentifier = "bgd-test-1"
-
-	// Dip: within the demotion floor the wire holds the IP.
-	h1 := DecideHealth(s)
-	r1 := reportBlueGreen(s, BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared, DeploymentIdentifier: "bgd-test-1"}, h1)
-	if got := r1.TargetCoordinates[0]; got.CoordinatePhase != v1alpha1.BlueGreenCoordinateIPVerified || got.ActiveCoordinate != "192.0.2.10" {
-		t.Fatalf("momentary IP dip must hold the IP wire: %+v", got)
-	}
-
-	// Recovery within 2s: IP answers again, streak resets, wire never moved.
-	td := s.Resource.Status.BlueGreen.TargetDiscovery
-	s.Resource.Status.BlueGreen = r1
-	s.Resource.Status.BlueGreen.TargetDiscovery = td
-	s.Resource.Status.Topology.Health = h1.Status
-	s.Now = s.Now.Add(2 * time.Second)
-	s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true, AddressVerified: true, Address: "192.0.2.10"}
-	h2 := DecideHealth(s)
-	r2 := reportBlueGreen(s, BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared, DeploymentIdentifier: "bgd-test-1"}, h2)
-	got := r2.TargetCoordinates[0]
-	if got.CoordinatePhase != v1alpha1.BlueGreenCoordinateIPVerified || got.ActiveCoordinate != "192.0.2.10" {
-		t.Fatalf("recovery within the floor keeps the IP wire: %+v", got)
-	}
-	if got.AddressHealth.FailureStreak != 0 {
-		t.Fatalf("IP recovery must reset the failure streak: %+v", got.AddressHealth)
-	}
-}
-
-// TestBlueGreenIPCoordinateRecoveryFloorAfterDemotion: once demoted to DNS, a
-// briefly-recovering IP does NOT immediately re-pin — the recovery floor guards
-// against IP flap. Only sustained IP recovery returns the wire to the IP.
-func TestBlueGreenIPCoordinateRecoveryFloorAfterDemotion(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
-		s.Resource.Spec.TopologyPolicy.RecoveryThreshold = 2
-		s.Resource.Spec.TopologyPolicy.HealthyAfterSeconds = 5
-		s.RDS = observe.RDSObservation{
-			Outcome: observe.RDSOutcomeSuccess,
-			Writer:  "db-1",
-			Instances: map[string]observe.RDSInstance{
-				"db-1": {Endpoint: "db-1.example", Port: 5432, DBI: "db-BLUE"},
-			},
-			BlueGreen: blueGreenView("AVAILABLE"),
-		}
-		// Already demoted to DNS fallback with an unhealthy IP gate.
-		s.Resource.Status.BlueGreen.TargetCoordinates = []v1alpha1.BlueGreenTargetCoordinateStatus{{
-			Name: "db-1-green", Endpoint: "db-1-green.abc.example", Port: 5432, DBI: "db-GRN1",
-			Address: "192.0.2.10", ActiveCoordinate: "db-1-green.abc.example",
-			CoordinatePhase: v1alpha1.BlueGreenCoordinateDNSFallback, CoordinateSource: "dns-fallback",
-			Reachable: true, AddressVerified: false,
-			AddressHealth: v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthUnhealthy},
-		}}
-		s.Resource.Status.Topology.Health["db-1-green"] = v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthHealthy}
-		// IP answers again.
-		s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
-			"db-1-green": {Reachable: true, AddressVerified: true, Address: "192.0.2.10"},
-		}}
-	})
-	setTargetDiscoveryFromView(&s, s.RDS.BlueGreen)
-	s.Resource.Status.BlueGreen.DeploymentIdentifier = "bgd-test-1"
-
-	// First IP success after demotion: recovery floor not yet crossed → DNS holds.
-	h1 := DecideHealth(s)
-	r1 := reportBlueGreen(s, BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared, DeploymentIdentifier: "bgd-test-1"}, h1)
-	if got := r1.TargetCoordinates[0]; got.CoordinatePhase != v1alpha1.BlueGreenCoordinateDNSFallback {
-		t.Fatalf("brief IP recovery must not re-pin before the recovery floor: %+v", got)
-	}
-
-	// Sustained recovery past the floor: wire returns to the IP.
-	td := s.Resource.Status.BlueGreen.TargetDiscovery
-	s.Resource.Status.BlueGreen = r1
-	s.Resource.Status.BlueGreen.TargetDiscovery = td
-	s.Resource.Status.Topology.Health = h1.Status
-	s.Now = s.Now.Add(6 * time.Second)
-	h2 := DecideHealth(s)
-	r2 := reportBlueGreen(s, BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared, DeploymentIdentifier: "bgd-test-1"}, h2)
-	if got := r2.TargetCoordinates[0]; got.CoordinatePhase != v1alpha1.BlueGreenCoordinateIPVerified || got.ActiveCoordinate != "192.0.2.10" {
-		t.Fatalf("sustained IP recovery returns the wire to the IP: %+v", got)
 	}
 }
 
@@ -4039,76 +3803,6 @@ func TestBlueGreenSuspectedNeedsMonitorEvidenceToClear(t *testing.T) {
 				t.Fatalf("a monitor-confirmed write-lock recovery did not clear Suspected: %+v", cleared)
 			}
 		})
-	}
-}
-
-func TestReportTargetCoordinatesUsesTargetSQLTopologyNotRDSInventory(t *testing.T) {
-	now := time.Unix(1752300000, 0)
-	cr := &v1alpha1.PgBouncerAurora{}
-	cr.Status.BlueGreen.DeploymentIdentifier = "bgd-sql-1"
-	s := observe.Snapshot{
-		Now:      now,
-		Resource: cr,
-		BlueGreenTargetDiscovery: observe.DiscoveryObservation{
-			Ran:                  true,
-			Source:               observe.DiscoverySourceLive,
-			ObservedAt:           now,
-			DeploymentIdentifier: "bgd-sql-1",
-			Writer:               "g-sql-writer",
-			Readers:              []string{"g-sql-reader"},
-			Endpoints: map[string]string{
-				"g-sql-writer": "g-sql-writer.example",
-				"g-sql-reader": "g-sql-reader.example",
-			},
-			Port: 5432,
-		},
-		RDS: observe.RDSObservation{BlueGreen: observe.BlueGreenObservation{
-			TargetWriter: "g-rds-only",
-			TargetMembers: map[string]observe.RDSInstance{
-				"g-rds-only": {Endpoint: "g-rds-only.example", Port: 5432, DBI: "rds-only"},
-			},
-		}},
-	}
-
-	got := reportTargetCoordinates(s, HealthVerdict{})
-	if len(got) != 2 || got[0].Name != "g-sql-reader" || got[0].Role != "reader" || got[1].Name != "g-sql-writer" || got[1].Role != "writer" {
-		t.Fatalf("target coordinates must use SQL topology: %+v", got)
-	}
-}
-
-func TestReportTargetCoordinatesDoesNotApplyPriorEndpointMonitorToNewSQLCoordinate(t *testing.T) {
-	now := time.Unix(1752300000, 0)
-	priorAt := metav1.NewTime(now.Add(-time.Second))
-	cr := &v1alpha1.PgBouncerAurora{}
-	cr.Status.BlueGreen.DeploymentIdentifier = "bgd-sql-1"
-	cr.Status.BlueGreen.TargetDiscovery = &v1alpha1.BlueGreenTargetDiscoveryStatus{
-		DeploymentIdentifier: "bgd-sql-1",
-		Writer:               "g-writer",
-		Endpoints:            map[string]string{"g-writer": "g-writer-old.example"},
-		Port:                 5432,
-		ObservedAt:           &priorAt,
-	}
-	cr.Status.BlueGreen.TargetCoordinates = []v1alpha1.BlueGreenTargetCoordinateStatus{{
-		Name: "g-writer", Endpoint: "g-writer-old.example", Port: 5432,
-		Address: "10.0.0.10", ActiveCoordinate: "10.0.0.10",
-		CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
-	}}
-	s := observe.Snapshot{
-		Now:      now,
-		Resource: cr,
-		BlueGreenTargetDiscovery: observe.DiscoveryObservation{
-			Ran: true, Source: observe.DiscoverySourceLive, ObservedAt: now,
-			DeploymentIdentifier: "bgd-sql-1", Writer: "g-writer",
-			Endpoints: map[string]string{"g-writer": "g-writer-new.example"}, Port: 5432,
-		},
-		Monitor: observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
-			"g-writer": {Reachable: true, Address: "10.0.0.10", AddressVerified: true},
-		}},
-	}
-
-	got := reportTargetCoordinates(s, HealthVerdict{})
-	if len(got) != 1 || got[0].Endpoint != "g-writer-new.example" || got[0].CoordinatePhase != v1alpha1.BlueGreenCoordinateDNSUnverified || got[0].Reachable || got[0].ObservedAt != nil {
-		t.Fatalf("prior-endpoint monitor advanced the new SQL coordinate: %+v", got)
 	}
 }
 
@@ -4765,11 +4459,6 @@ func TestBlueGreenReaderKnownCoordinateChangeUsesReload(t *testing.T) {
 		}
 		s.RDS.BlueGreen = view
 		s.Monitor.Hosts["db-0-green"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
-		s.Resource.Status.BlueGreen.TargetCoordinates = []v1alpha1.BlueGreenTargetCoordinateStatus{{
-			Name: "db-0-green", Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0",
-			Address: "10.0.0.50", ActiveCoordinate: "db-0-green.abc.example",
-			CoordinatePhase: v1alpha1.BlueGreenCoordinateDNSFallback, CoordinateSource: "dns-fallback",
-		}}
 		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
 	})
 
@@ -5033,10 +4722,6 @@ func canonicalReturnSnapshot(t *testing.T) observe.Snapshot {
 		MetadataFunc: &v1alpha1.BlueGreenMetadataFuncStatus{
 			State: v1alpha1.BlueGreenMetadataFuncCompleted, RawStatus: blueGreenCompleted, ObservedAt: &completedAt,
 		},
-		TargetCoordinates: []v1alpha1.BlueGreenTargetCoordinateStatus{{
-			Name: "db-1-green", Endpoint: "db-1-green.example", Address: "192.0.2.10", Port: 5432,
-			ActiveCoordinate: "192.0.2.10", CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
-		}},
 		TargetDiscovery: &v1alpha1.BlueGreenTargetDiscoveryStatus{
 			DeploymentIdentifier: "bgd-test-1", Writer: "db-1-green",
 			Endpoints: map[string]string{"db-1-green": "db-1-green.example"}, Port: 5432, ObservedAt: &switchedAt,

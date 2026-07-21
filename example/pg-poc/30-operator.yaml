@@ -24,7 +24,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: manager
-          image: 997633627506.dkr.ecr.ap-northeast-2.amazonaws.com/db/pgbouncer-aurora-operator:v0.3.0-alpha-test.62
+          image: 997633627506.dkr.ecr.ap-northeast-2.amazonaws.com/db/pgbouncer-aurora-operator:v0.3.0-alpha-test.63
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
