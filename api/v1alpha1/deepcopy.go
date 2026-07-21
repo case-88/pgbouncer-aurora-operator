@@ -419,25 +419,6 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 			output.WriterRoleGate = copyWriterRoleGate(input.WriterRoleGate)
 		}
 	}
-	if in.BlueGreen.TargetCoordinates != nil {
-		out.BlueGreen.TargetCoordinates = make([]BlueGreenTargetCoordinateStatus, len(in.BlueGreen.TargetCoordinates))
-		copy(out.BlueGreen.TargetCoordinates, in.BlueGreen.TargetCoordinates)
-		for i := range out.BlueGreen.TargetCoordinates {
-			if in.BlueGreen.TargetCoordinates[i].ObservedAt != nil {
-				value := *in.BlueGreen.TargetCoordinates[i].ObservedAt
-				out.BlueGreen.TargetCoordinates[i].ObservedAt = &value
-			}
-			if in.BlueGreen.TargetCoordinates[i].AddressHealth.FailingSince != nil {
-				out.BlueGreen.TargetCoordinates[i].AddressHealth.FailingSince = in.BlueGreen.TargetCoordinates[i].AddressHealth.FailingSince.DeepCopy()
-			}
-			if in.BlueGreen.TargetCoordinates[i].AddressHealth.RecoveringSince != nil {
-				out.BlueGreen.TargetCoordinates[i].AddressHealth.RecoveringSince = in.BlueGreen.TargetCoordinates[i].AddressHealth.RecoveringSince.DeepCopy()
-			}
-			if in.BlueGreen.TargetCoordinates[i].AddressHealth.LastObservedAt != nil {
-				out.BlueGreen.TargetCoordinates[i].AddressHealth.LastObservedAt = in.BlueGreen.TargetCoordinates[i].AddressHealth.LastObservedAt.DeepCopy()
-			}
-		}
-	}
 	if in.BlueGreen.ImmediateAttempt != nil {
 		value := *in.BlueGreen.ImmediateAttempt
 		out.BlueGreen.ImmediateAttempt = &value

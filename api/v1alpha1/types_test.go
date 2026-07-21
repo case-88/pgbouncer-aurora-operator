@@ -422,14 +422,6 @@ func TestBlueGreenLifecycleModelSeparatesAliasReplacementAndRoleLoss(t *testing.
 func TestBlueGreenCompactStatusFixtureSeparatesFactOwners(t *testing.T) {
 	observedAt := testMetaTime(0)
 	legacy := PgBouncerAuroraStatus{
-		BlueGreen: BlueGreenStatus{TargetCoordinates: []BlueGreenTargetCoordinateStatus{{
-			Name:             "db-1-green",
-			Endpoint:         "db-1-green.example",
-			Port:             5432,
-			DBI:              "db-ABC",
-			Role:             "writer",
-			CoordinateSource: "direct-ip",
-		}}},
 		RDS: RDSCacheStatus{BlueGreen: RDSCacheBlueGreenStatus{
 			TargetWriter: "db-1-green",
 			TargetMembers: []RDSBlueGreenTargetMember{{
@@ -521,8 +513,7 @@ func TestBlueGreenCompactStatusFixtureSeparatesFactOwners(t *testing.T) {
 		t.Fatalf("unmarshal legacy status: %v", err)
 	}
 	if migratedInput.RDS.BlueGreen.TargetWriter != "db-1-green" ||
-		len(migratedInput.RDS.BlueGreen.TargetMembers) != 1 ||
-		len(migratedInput.BlueGreen.TargetCoordinates) != 1 {
+		len(migratedInput.RDS.BlueGreen.TargetMembers) != 1 {
 		t.Fatalf("legacy status must remain readable until G7 migration: %#v", migratedInput)
 	}
 	t.Logf("legacy fixture bytes=%d compact fixture bytes=%d", len(legacyEncoded), len(encoded))

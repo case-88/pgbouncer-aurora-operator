@@ -5359,67 +5359,6 @@ spec:
                   switchedAt:
                     format: date-time
                     type: string
-                  targetCoordinates:
-                    items:
-                      properties:
-                        activeCoordinate:
-                          type: string
-                        address:
-                          type: string
-                        addressHealth:
-                          properties:
-                            failingSince:
-                              format: date-time
-                              type: string
-                            failureStreak:
-                              format: int32
-                              type: integer
-                            lastObservedAt:
-                              format: date-time
-                              type: string
-                            phase:
-                              enum:
-                              - Unknown
-                              - Healthy
-                              - Unhealthy
-                              type: string
-                            recoveringSince:
-                              format: date-time
-                              type: string
-                            recoveryStreak:
-                              format: int32
-                              type: integer
-                          type: object
-                        addressVerified:
-                          type: boolean
-                        coordinatePhase:
-                          enum:
-                          - DNSUnverified
-                          - IPVerified
-                          - DNSFallback
-                          type: string
-                        coordinateSource:
-                          type: string
-                        dbi:
-                          type: string
-                        endpoint:
-                          type: string
-                        name:
-                          type: string
-                        observedAt:
-                          format: date-time
-                          type: string
-                        port:
-                          format: int32
-                          type: integer
-                        reachable:
-                          type: boolean
-                        role:
-                          type: string
-                      required:
-                      - name
-                      type: object
-                    type: array
                   targetDiscovery:
                     properties:
                       deploymentIdentifier:

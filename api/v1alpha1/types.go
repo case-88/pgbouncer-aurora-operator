@@ -794,12 +794,9 @@ type BlueGreenStatus struct {
 	// +kubebuilder:validation:Schemaless
 	// +kubebuilder:validation:Type=object
 	// +kubebuilder:pruning:PreserveUnknownFields
-	Coordinates *BlueGreenCoordinateSetStatus `json:"coordinates,omitempty"`
-	// TargetCoordinates is the pre-lifecycle compatibility projection. Its
-	// legacy identity is name+endpoint+port; new control must use Coordinates.
-	TargetCoordinates []BlueGreenTargetCoordinateStatus `json:"targetCoordinates,omitempty"`
-	ImmediateAttempt  *BlueGreenImmediateAttemptStatus  `json:"immediateAttempt,omitempty"`
-	MetadataFunc      *BlueGreenMetadataFuncStatus      `json:"metadataFunc,omitempty"`
+	Coordinates      *BlueGreenCoordinateSetStatus    `json:"coordinates,omitempty"`
+	ImmediateAttempt *BlueGreenImmediateAttemptStatus `json:"immediateAttempt,omitempty"`
+	MetadataFunc     *BlueGreenMetadataFuncStatus     `json:"metadataFunc,omitempty"`
 	// TargetDiscovery is the deployment-scoped SQL topology checkpoint for
 	// the target cluster. Unlike status.rds, its writer and readers come only
 	// from aurora_replica_status().
@@ -876,31 +873,6 @@ type BlueGreenImmediateAttemptStatus struct {
 	Reason               BlueGreenImmediateReason  `json:"reason"`
 	Outcome              BlueGreenImmediateOutcome `json:"outcome"`
 	RequestedAt          metav1.Time               `json:"requestedAt"`
-}
-
-// BlueGreenTargetCoordinateStatus is one target member's durable connection
-// coordinate. Address is the SQL-observed server IP; ActiveCoordinate is the
-// single IP or DNS coordinate currently selected for probing and routing.
-type BlueGreenTargetCoordinateStatus struct {
-	Name             string                   `json:"name"`
-	Endpoint         string                   `json:"endpoint,omitempty"`
-	Address          string                   `json:"address,omitempty"`
-	Port             int32                    `json:"port,omitempty"`
-	DBI              string                   `json:"dbi,omitempty"`
-	Role             string                   `json:"role,omitempty"`
-	ActiveCoordinate string                   `json:"activeCoordinate,omitempty"`
-	CoordinatePhase  BlueGreenCoordinatePhase `json:"coordinatePhase,omitempty"`
-	CoordinateSource string                   `json:"coordinateSource,omitempty"`
-	Reachable        bool                     `json:"reachable,omitempty"`
-	AddressVerified  bool                     `json:"addressVerified,omitempty"`
-	ObservedAt       *metav1.Time             `json:"observedAt,omitempty"`
-	// AddressHealth is the IP-coordinate gate: a demotion/recovery streak on
-	// IP-only reachability, independent of member health (which is IP OR DNS).
-	// It absorbs momentary IP dips so the wire does not flap between the IP
-	// address and the DNS name — the wire drops to the DNS endpoint only once
-	// the IP failure streak crosses the demotion floor, and returns to the IP
-	// only once the IP recovery streak crosses the recovery floor.
-	AddressHealth InstanceHealthStatus `json:"addressHealth,omitempty"`
 }
 
 // BlueGreenCoordinateSetStatus groups the controller-owned coordinate reducer

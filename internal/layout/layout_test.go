@@ -87,7 +87,6 @@ func TestControlScenarioOwnership(t *testing.T) {
 				"Status.BlueGreen",
 				"BlueGreenTargetDiscovery",
 				"BlueGreenTargetMonitor",
-				"TargetCoordinates",
 			},
 		},
 	}

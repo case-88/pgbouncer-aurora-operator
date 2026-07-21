@@ -1037,9 +1037,6 @@ func TestAcceptanceNewBlueGreenEpochSurvivesWatchOnlySecondPass(t *testing.T) {
 			Port:                 5432,
 			ObservedAt:           &oldObserved,
 		},
-		TargetCoordinates: []v1alpha1.BlueGreenTargetCoordinateStatus{{
-			Name: "old-green", Endpoint: "old-green.example", Port: 5432, Address: "192.0.2.10",
-		}},
 		ImmediateAttempt: &v1alpha1.BlueGreenImmediateAttemptStatus{DeploymentIdentifier: "bgd-old"},
 	}
 	if err := h.reconciler.Status().Update(context.Background(), cr); err != nil {
@@ -1076,7 +1073,7 @@ func TestAcceptanceNewBlueGreenEpochSurvivesWatchOnlySecondPass(t *testing.T) {
 		first.LastCompletedDeploymentIdentifier != "bgd-old" {
 		t.Fatalf("first pass did not scope the new epoch: %+v", first)
 	}
-	if first.MetadataFunc != nil || first.TargetDiscovery != nil || len(first.TargetCoordinates) != 0 || first.ImmediateAttempt != nil {
+	if first.MetadataFunc != nil || first.TargetDiscovery != nil || first.ImmediateAttempt != nil {
 		t.Fatalf("new epoch inherited old subordinate facts: %+v", first)
 	}
 
@@ -1093,7 +1090,7 @@ func TestAcceptanceNewBlueGreenEpochSurvivesWatchOnlySecondPass(t *testing.T) {
 		second.LastCompletedDeploymentIdentifier != "bgd-old" {
 		t.Fatalf("watch-only pass lost the new epoch: %+v", second)
 	}
-	if second.MetadataFunc != nil || second.TargetDiscovery != nil || len(second.TargetCoordinates) != 0 || second.ImmediateAttempt != nil {
+	if second.MetadataFunc != nil || second.TargetDiscovery != nil || second.ImmediateAttempt != nil {
 		t.Fatalf("watch-only pass revived old subordinate facts: %+v", second)
 	}
 }
