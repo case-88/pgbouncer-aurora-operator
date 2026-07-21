@@ -161,26 +161,6 @@ func resourceRequirementsSet(resources corev1.ResourceRequirements) bool {
 	return len(resources.Requests) > 0 || len(resources.Limits) > 0 || len(resources.Claims) > 0
 }
 
-func mergeImagePullSecrets(common, override []corev1.LocalObjectReference) []corev1.LocalObjectReference {
-	if len(common) == 0 && len(override) == 0 {
-		return nil
-	}
-	out := append([]corev1.LocalObjectReference(nil), common...)
-	index := make(map[string]int, len(out))
-	for i, secret := range out {
-		index[secret.Name] = i
-	}
-	for _, secret := range override {
-		if i, found := index[secret.Name]; found {
-			out[i] = secret
-			continue
-		}
-		index[secret.Name] = len(out)
-		out = append(out, secret)
-	}
-	return out
-}
-
 func mergeContainers(common, override []corev1.Container) []corev1.Container {
 	if len(common) == 0 && len(override) == 0 {
 		return nil
@@ -197,27 +177,6 @@ func mergeContainers(common, override []corev1.Container) []corev1.Container {
 			continue
 		}
 		index[container.Name] = len(out)
-		out = append(out, *copy)
-	}
-	return out
-}
-
-func mergeVolumes(common, override []corev1.Volume) []corev1.Volume {
-	if len(common) == 0 && len(override) == 0 {
-		return nil
-	}
-	out := copyVolumes(common)
-	index := make(map[string]int, len(out))
-	for i, volume := range out {
-		index[volume.Name] = i
-	}
-	for _, volume := range override {
-		copy := volume.DeepCopy()
-		if i, found := index[volume.Name]; found {
-			out[i] = *copy
-			continue
-		}
-		index[volume.Name] = len(out)
 		out = append(out, *copy)
 	}
 	return out
