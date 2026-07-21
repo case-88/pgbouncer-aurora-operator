@@ -163,13 +163,10 @@ func (a Applier) Apply(ctx context.Context, d contract.Desired) contract.Ack {
 		if err != nil {
 			return fail("write config", err)
 		}
-		canSkipReload := d.SkipReloadAfterGeneration != 0 && !configChanged && !userlistChanged
-		if !canSkipReload {
-			if err := a.Console.Reload(ctx); err != nil {
-				return fail("reload", err)
-			}
-			reloaded = true
+		if err := a.Console.Reload(ctx); err != nil {
+			return fail("reload", err)
 		}
+		reloaded = true
 
 	case contract.ApplyModeSwitch, contract.ApplyModeHold:
 		if err := a.pausePhase(ctx, d); err != nil {
@@ -466,12 +463,6 @@ func (r *Runner) Step(ctx context.Context) error {
 		return nil
 	}
 
-	// A normalization hint is valid only for a Pod that actually applied its
-	// named predecessor. A restarted or lagging Pod executes the normal RELOAD
-	// even when the on-disk files happen to match.
-	if desired.SkipReloadAfterGeneration != r.applied {
-		desired.SkipReloadAfterGeneration = 0
-	}
 	ack := r.Applier.Apply(ctx, desired)
 	// A ready or holding apply commits the generation IMMEDIATELY — its
 	// disruptive admin work has run and must not run again even if the ack

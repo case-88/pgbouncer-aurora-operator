@@ -328,8 +328,8 @@ func TestPublishDesiredKeepsSpentOneShotOnWire(t *testing.T) {
 		t.Fatalf("publish real config change = %+v, %v", third, err)
 	}
 	published = readPublishedDesired(t, ctx, c, contract.RoleWriter)
-	if published.ApplyMode != contract.ApplyModeReload || published.SkipReloadAfterGeneration != 0 {
-		t.Fatalf("real change must publish plainly with no legacy hint: %+v", published)
+	if published.ApplyMode != contract.ApplyModeReload {
+		t.Fatalf("real change must publish a plain reload: %+v", published)
 	}
 }
 

@@ -351,34 +351,7 @@ func TestApplyReloadNeverTouchesClientConnections(t *testing.T) {
 	}
 }
 
-func TestApplyReloadSkipsAdminForProvenUnchangedNormalization(t *testing.T) {
-	desired := contract.Desired{
-		DesiredGeneration:         5,
-		Role:                      contract.RoleWriter,
-		BackendHosts:              []string{"db-1.example"},
-		BackendPort:               5432,
-		ApplyMode:                 contract.ApplyModeReload,
-		SkipReloadAfterGeneration: 4,
-	}
-	configPath := filepath.Join(t.TempDir(), "pgbouncer.ini")
-	if err := os.WriteFile(configPath, []byte(mustRenderINI(t, desired, ManagerAccounts{})), 0o644); err != nil {
-		t.Fatalf("seed config: %v", err)
-	}
-
-	fake := &fakePgBouncer{}
-	applier, calls, _ := fake.applier()
-	applier.WriteConfig = WriteConfigFile(configPath)
-	ack := applier.Apply(context.Background(), desired)
-
-	if got := joined(*calls); got != "" {
-		t.Fatalf("an unchanged reload generation must only ack, not run admin commands: %s", got)
-	}
-	if ack.State != contract.AckStateReady || ack.AppliedGeneration != 5 {
-		t.Fatalf("unchanged generation ack = %#v", ack)
-	}
-}
-
-func TestApplyReloadRunsAdminWithoutNormalizationHint(t *testing.T) {
+func TestApplyReloadRunsAdminEvenWhenFilesMatch(t *testing.T) {
 	desired := contract.Desired{
 		DesiredGeneration: 5,
 		Role:              contract.RoleWriter,
@@ -406,12 +379,11 @@ func TestApplyReloadRunsAdminWithoutNormalizationHint(t *testing.T) {
 
 func TestApplyReloadRunsForUserlistOnlyChange(t *testing.T) {
 	desired := contract.Desired{
-		DesiredGeneration:         6,
-		Role:                      contract.RoleWriter,
-		BackendHosts:              []string{"db-1.example"},
-		BackendPort:               5432,
-		ApplyMode:                 contract.ApplyModeReload,
-		SkipReloadAfterGeneration: 5,
+		DesiredGeneration: 6,
+		Role:              contract.RoleWriter,
+		BackendHosts:      []string{"db-1.example"},
+		BackendPort:       5432,
+		ApplyMode:         contract.ApplyModeReload,
 	}
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "pgbouncer.ini")
@@ -436,47 +408,6 @@ func TestApplyReloadRunsForUserlistOnlyChange(t *testing.T) {
 	}
 	if ack.State != contract.AckStateReady || ack.AppliedGeneration != 6 {
 		t.Fatalf("userlist-only generation ack = %#v", ack)
-	}
-}
-
-func TestRunnerAcceptsNormalizationHintOnlyAfterApplyingItsPredecessor(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		applied   int64
-		wantCalls string
-	}{
-		{name: "exact predecessor", applied: 4, wantCalls: ""},
-		{name: "missed predecessor", applied: 3, wantCalls: "RELOAD"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			desired := contract.Desired{
-				DesiredGeneration:         5,
-				Role:                      contract.RoleWriter,
-				BackendHosts:              []string{"db-1.example"},
-				BackendPort:               5432,
-				ApplyMode:                 contract.ApplyModeReload,
-				SkipReloadAfterGeneration: 4,
-			}
-			configPath := filepath.Join(t.TempDir(), "pgbouncer.ini")
-			if err := os.WriteFile(configPath, []byte(mustRenderINI(t, desired, ManagerAccounts{})), 0o644); err != nil {
-				t.Fatalf("seed config: %v", err)
-			}
-			fake := &fakePgBouncer{}
-			applier, calls, _ := fake.applier()
-			applier.WriteConfig = WriteConfigFile(configPath)
-			runner := Runner{
-				Applier:     applier,
-				ReadDesired: func(context.Context) (contract.Desired, bool, error) { return desired, true, nil },
-				PostAck:     func(context.Context, contract.Ack) error { return nil },
-			}
-			runner.SeedApplied(tc.applied)
-			if err := runner.Step(context.Background()); err != nil {
-				t.Fatalf("step: %v", err)
-			}
-			if got := joined(*calls); got != tc.wantCalls {
-				t.Fatalf("calls = %q, want %q", got, tc.wantCalls)
-			}
-		})
 	}
 }
 

@@ -89,12 +89,6 @@ func TestDesiredValidateRejections(t *testing.T) {
 		{"empty host", func(d *Desired) { d.BackendHosts = []string{""} }, "empty backend host"},
 		{"zero port", func(d *Desired) { d.BackendPort = 0 }, "port"},
 		{"bad mode", func(d *Desired) { d.ApplyMode = "restart" }, "apply mode"},
-		{"skip hint on switch", func(d *Desired) { d.ApplyMode = ApplyModeSwitch; d.SkipReloadAfterGeneration = 1 }, "requires reload"},
-		{"skip hint not predecessor", func(d *Desired) {
-			d.DesiredGeneration = 4
-			d.ApplyMode = ApplyModeReload
-			d.SkipReloadAfterGeneration = 1
-		}, "predecessor"},
 		{"zero generation", func(d *Desired) { d.DesiredGeneration = 0 }, "generation"},
 		{"managed auth file", func(d *Desired) { d.Settings = map[string]string{"AUTH_FILE": "/tmp/users"} }, "operator-owned"},
 		{"managed database host", func(d *Desired) { d.Databases = map[string]map[string]string{"*": {"Host": "other"}} }, "operator-owned"},
