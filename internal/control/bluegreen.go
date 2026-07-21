@@ -2719,10 +2719,9 @@ func greenView(s observe.Snapshot) observe.BlueGreenObservation {
 		metadata[name] = member
 	}
 	if s.Resource.Status.RDS.BlueGreen.DeploymentIdentifier == discovery.DeploymentIdentifier {
-		for _, member := range s.Resource.Status.RDS.BlueGreen.TargetMembers {
-			metadata[member.Name] = observe.RDSInstance{
-				Status: member.Status, Endpoint: member.Endpoint, Port: member.Port,
-				AZ: member.AZ, DBI: member.DBI,
+		for name, member := range s.Resource.Status.RDS.BlueGreen.TargetInventory {
+			metadata[name] = observe.RDSInstance{
+				Status: member.Status, AZ: member.AZ, DBI: member.DBI,
 			}
 		}
 	}

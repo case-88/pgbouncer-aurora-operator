@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"reflect"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -769,7 +768,6 @@ func (o Observer) cachedBlueGreen(cr *v1alpha1.PgBouncerAurora, now time.Time) (
 		Exists:                  cache.BlueGreen.Exists,
 		Status:                  cache.BlueGreen.Status,
 		Partial:                 cache.BlueGreen.Partial,
-		TargetWriter:            cache.BlueGreen.TargetWriter,
 	}
 	for _, relation := range cache.BlueGreen.Relations {
 		view.Relations = append(view.Relations, BlueGreenRelation{
@@ -778,13 +776,12 @@ func (o Observer) cachedBlueGreen(cr *v1alpha1.PgBouncerAurora, now time.Time) (
 			Status:       relation.Status,
 		})
 	}
-	for _, instance := range cache.BlueGreen.TargetMembers {
+	for name, metadata := range cache.BlueGreen.TargetInventory {
 		if view.TargetMembers == nil {
 			view.TargetMembers = map[string]RDSInstance{}
 		}
-		view.TargetMembers[instance.Name] = RDSInstance{
-			Status: instance.Status, Endpoint: instance.Endpoint, Port: instance.Port,
-			AZ: instance.AZ, DBI: instance.DBI,
+		view.TargetMembers[name] = RDSInstance{
+			Status: metadata.Status, AZ: metadata.AZ, DBI: metadata.DBI,
 		}
 	}
 	return view, true
@@ -825,8 +822,7 @@ func CacheFromObservation(prior v1alpha1.RDSCacheStatus, obs RDSObservation, now
 			Status:                  blueGreen.Status,
 			Partial:                 blueGreen.Partial,
 			Relations:               cacheBlueGreenRelations(blueGreen.Relations),
-			TargetMembers:           cacheBlueGreenTargetMembers(blueGreen),
-			TargetWriter:            blueGreen.TargetWriter,
+			TargetInventory:         cacheBlueGreenTargetInventory(blueGreen),
 		}
 		next.BluegreenRefreshedAt = &metav1.Time{Time: observedAt}
 	}
@@ -973,22 +969,15 @@ func cacheBlueGreenRelations(relations []BlueGreenRelation) []v1alpha1.BlueGreen
 	return out
 }
 
-func cacheBlueGreenTargetMembers(view BlueGreenObservation) []v1alpha1.RDSBlueGreenTargetMember {
+func cacheBlueGreenTargetInventory(view BlueGreenObservation) map[string]v1alpha1.RDSBlueGreenTargetMetadataStatus {
 	if len(view.TargetMembers) == 0 {
 		return nil
 	}
-	names := make([]string, 0, len(view.TargetMembers))
-	for name := range view.TargetMembers {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	out := make([]v1alpha1.RDSBlueGreenTargetMember, 0, len(names))
-	for _, name := range names {
-		instance := view.TargetMembers[name]
-		out = append(out, v1alpha1.RDSBlueGreenTargetMember{
-			Name: name, Status: instance.Status, Endpoint: instance.Endpoint, Port: instance.Port,
-			AZ: instance.AZ, DBI: instance.DBI, Writer: name == view.TargetWriter,
-		})
+	out := make(map[string]v1alpha1.RDSBlueGreenTargetMetadataStatus, len(view.TargetMembers))
+	for name, instance := range view.TargetMembers {
+		out[name] = v1alpha1.RDSBlueGreenTargetMetadataStatus{
+			Status: instance.Status, AZ: instance.AZ, DBI: instance.DBI,
+		}
 	}
 	return out
 }
@@ -1182,11 +1171,9 @@ func targetDiscoveryMembers(cr *v1alpha1.PgBouncerAurora) (map[string]RDSInstanc
 	if port <= 0 {
 		port = 5432
 	}
-	metadata := map[string]v1alpha1.RDSBlueGreenTargetMember{}
+	metadata := map[string]v1alpha1.RDSBlueGreenTargetMetadataStatus{}
 	if cr.Status.RDS.BlueGreen.DeploymentIdentifier == checkpoint.DeploymentIdentifier {
-		for _, member := range cr.Status.RDS.BlueGreen.TargetMembers {
-			metadata[member.Name] = member
-		}
+		metadata = cr.Status.RDS.BlueGreen.TargetInventory
 	}
 	names := append([]string{checkpoint.Writer}, checkpoint.Readers...)
 	instances := make(map[string]RDSInstance, len(names))

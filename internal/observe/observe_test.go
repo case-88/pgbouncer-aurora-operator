@@ -1475,7 +1475,7 @@ func TestObserveGreenProbeKeepsVerifiedCoordinateAcrossRDSDBIChange(t *testing.T
 	cr := rdsTestResource()
 	setTargetDiscoveryCheckpoint(cr, "g-1", nil, map[string]string{"g-1": "g-1.example"})
 	cr.Status.RDS.BlueGreen.DeploymentIdentifier = "bgd-probe-1"
-	cr.Status.RDS.BlueGreen.TargetMembers = []v1alpha1.RDSBlueGreenTargetMember{{Name: "g-1", DBI: "db-NEW"}}
+	cr.Status.RDS.BlueGreen.TargetInventory = map[string]v1alpha1.RDSBlueGreenTargetMetadataStatus{"g-1": {DBI: "db-NEW"}}
 	setDurableTargetCoordinate(cr, v1alpha1.BlueGreenMemberCoordinateStatus{
 		ObservedLabel: "g-1", Endpoint: "g-1.example", Port: 5432, Address: "10.0.0.42",
 		ActiveCoordinate: "10.0.0.42", CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
@@ -1666,8 +1666,7 @@ func TestPlanGreenProbesUsesTargetSQLMembersInsteadOfRDSInventory(t *testing.T) 
 		ObservedAt: &observedAt,
 	}
 	cr.Status.RDS.BlueGreen.DeploymentIdentifier = "bgd-sql-1"
-	cr.Status.RDS.BlueGreen.TargetWriter = "g-rds-only"
-	cr.Status.RDS.BlueGreen.TargetMembers = []v1alpha1.RDSBlueGreenTargetMember{{Name: "g-rds-only", Endpoint: "g-rds-only.example", Port: 5432}}
+	cr.Status.RDS.BlueGreen.TargetInventory = map[string]v1alpha1.RDSBlueGreenTargetMetadataStatus{"g-rds-only": {Status: "available"}}
 
 	plan := planGreenProbes(cr, MonitorScopeFull)
 	if len(plan.probes) != 2 || plan.probes["g-sql-writer"].dns != "g-sql-writer.example" || plan.probes["g-sql-reader"].dns != "g-sql-reader.example" {
@@ -1695,8 +1694,7 @@ func TestPlanGreenProbesUsesAllTargetSQLMembersForFastScope(t *testing.T) {
 		ObservedAt: &observedAt,
 	}
 	cr.Status.RDS.BlueGreen.DeploymentIdentifier = "bgd-sql-1"
-	cr.Status.RDS.BlueGreen.TargetWriter = "g-rds-writer"
-	cr.Status.RDS.BlueGreen.TargetMembers = []v1alpha1.RDSBlueGreenTargetMember{{Name: "g-rds-writer", Endpoint: "g-rds-writer.rds", Port: 5432}}
+	cr.Status.RDS.BlueGreen.TargetInventory = map[string]v1alpha1.RDSBlueGreenTargetMetadataStatus{"g-rds-writer": {Status: "available"}}
 
 	plan := planGreenProbes(cr, MonitorScopeTargetsOnly)
 	if len(plan.probes) != 2 || plan.probes["g-sql-writer"].dns != "g-sql-writer.example" || plan.probes["g-rds-writer"].dns != "g-rds-writer.example" {
@@ -2272,8 +2270,8 @@ func TestBlueGreenTargetFactsSurviveRDSCacheRoundTrip(t *testing.T) {
 		Immediate: true,
 	}
 	cache := CacheFromObservation(v1alpha1.RDSCacheStatus{}, obs, now)
-	if len(cache.BlueGreen.Relations) != 2 || len(cache.BlueGreen.TargetMembers) != 2 || cache.BlueGreen.TargetWriter != "db-extra-green" {
-		t.Fatalf("live B/G refresh must persist raw relations and target role facts: %+v", cache.BlueGreen)
+	if len(cache.BlueGreen.Relations) != 2 || len(cache.BlueGreen.TargetInventory) != 2 {
+		t.Fatalf("live B/G refresh must persist relations and the target inventory: %+v", cache.BlueGreen)
 	}
 	if cache.BlueGreen.TargetClusterIdentifier != "pg-poc-green" || cache.BlueGreen.TargetWriterEndpoint != "pg-poc-green.cluster-example" || cache.BlueGreen.TargetReaderEndpoint != "pg-poc-green.cluster-ro-example" || cache.BlueGreen.TargetPort != 5432 {
 		t.Fatalf("live B/G refresh lost target discovery coordinates: %+v", cache.BlueGreen)
@@ -2282,8 +2280,8 @@ func TestBlueGreenTargetFactsSurviveRDSCacheRoundTrip(t *testing.T) {
 	cr := &v1alpha1.PgBouncerAurora{}
 	cr.Status.RDS = cache
 	view, ok := observer.cachedBlueGreen(cr, now.Add(time.Second))
-	if !ok || len(view.Relations) != 2 || len(view.TargetMembers) != 2 || view.TargetWriter != "db-extra-green" {
-		t.Fatalf("cached B/G view lost relation, target member, or writer: ok=%v view=%+v", ok, view)
+	if !ok || len(view.Relations) != 2 || len(view.TargetMembers) != 2 {
+		t.Fatalf("cached B/G view lost relation or target metadata: ok=%v view=%+v", ok, view)
 	}
 	if view.DeploymentIdentifier != "bgd-test-1" || !view.FromImmediateCache ||
 		cache.BlueGreen.DeploymentIdentifier != "bgd-test-1" || !cache.BlueGreen.Immediate {
@@ -2292,8 +2290,8 @@ func TestBlueGreenTargetFactsSurviveRDSCacheRoundTrip(t *testing.T) {
 	if view.TargetClusterIdentifier != "pg-poc-green" || view.TargetWriterEndpoint != "pg-poc-green.cluster-example" || view.TargetReaderEndpoint != "pg-poc-green.cluster-ro-example" || view.TargetPort != 5432 {
 		t.Fatalf("cached B/G view lost target discovery coordinates: %+v", view)
 	}
-	if got := view.TargetMembers["db-extra-green"]; got.Endpoint != "db-extra-green.example" || got.DBI != "extra-id" {
-		t.Fatalf("cached green coordinate lost: %+v", got)
+	if got := view.TargetMembers["db-extra-green"]; got.DBI != "extra-id" {
+		t.Fatalf("cached target metadata lost: %+v", got)
 	}
 }
 

@@ -423,11 +423,9 @@ func TestBlueGreenCompactStatusFixtureSeparatesFactOwners(t *testing.T) {
 	observedAt := testMetaTime(0)
 	legacy := PgBouncerAuroraStatus{
 		RDS: RDSCacheStatus{BlueGreen: RDSCacheBlueGreenStatus{
-			TargetWriter: "db-1-green",
-			TargetMembers: []RDSBlueGreenTargetMember{{
-				Name: "db-1-green", Status: "available", Endpoint: "db-1-green.example",
-				Port: 5432, AZ: "ap-northeast-2a", DBI: "db-ABC", Writer: true,
-			}},
+			TargetInventory: map[string]RDSBlueGreenTargetMetadataStatus{
+				"db-1-green": {Status: "available", AZ: "ap-northeast-2a", DBI: "db-ABC"},
+			},
 			Relations: []BlueGreenRelationStatus{{
 				SourceName: "db-1",
 				TargetName: "db-1-green",
@@ -512,9 +510,8 @@ func TestBlueGreenCompactStatusFixtureSeparatesFactOwners(t *testing.T) {
 	if err := json.Unmarshal(legacyEncoded, &migratedInput); err != nil {
 		t.Fatalf("unmarshal legacy status: %v", err)
 	}
-	if migratedInput.RDS.BlueGreen.TargetWriter != "db-1-green" ||
-		len(migratedInput.RDS.BlueGreen.TargetMembers) != 1 {
-		t.Fatalf("legacy status must remain readable until G7 migration: %#v", migratedInput)
+	if len(migratedInput.RDS.BlueGreen.TargetInventory) != 1 {
+		t.Fatalf("the compact inventory must round-trip: %#v", migratedInput)
 	}
 	t.Logf("legacy fixture bytes=%d compact fixture bytes=%d", len(legacyEncoded), len(encoded))
 }

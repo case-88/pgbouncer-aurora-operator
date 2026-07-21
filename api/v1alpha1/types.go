@@ -1029,8 +1029,6 @@ type RDSCacheBlueGreenStatus struct {
 	// TargetInventory is the compact metadata-only target map. SQL discovery
 	// owns membership, roles, member endpoints, and routing coordinates.
 	TargetInventory map[string]RDSBlueGreenTargetMetadataStatus `json:"targetInventory,omitempty"`
-	TargetMembers   []RDSBlueGreenTargetMember                  `json:"targetMembers,omitempty"`
-	TargetWriter    string                                      `json:"targetWriter,omitempty"`
 }
 
 // BlueGreenRelationStatus is one AWS SwitchoverDetails instance row with its
@@ -1048,19 +1046,6 @@ type RDSBlueGreenTargetMetadataStatus struct {
 	Status string `json:"status,omitempty"`
 	AZ     string `json:"az,omitempty"`
 	DBI    string `json:"dbi,omitempty"`
-}
-
-// RDSBlueGreenTargetMember is one member of the target cluster. Writer is the
-// current target-cluster role reported by DescribeDBClusters, independent of
-// any SwitchoverDetails relation.
-type RDSBlueGreenTargetMember struct {
-	Name     string `json:"name"`
-	Status   string `json:"status,omitempty"`
-	Endpoint string `json:"endpoint,omitempty"`
-	Port     int32  `json:"port,omitempty"`
-	AZ       string `json:"az,omitempty"`
-	DBI      string `json:"dbi,omitempty"`
-	Writer   bool   `json:"writer,omitempty"`
 }
 
 // AgentUpgradeStatus projects the upgrade scenario.

@@ -460,10 +460,6 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 		out.RDS.BlueGreen.Relations = make([]BlueGreenRelationStatus, len(in.RDS.BlueGreen.Relations))
 		copy(out.RDS.BlueGreen.Relations, in.RDS.BlueGreen.Relations)
 	}
-	if in.RDS.BlueGreen.TargetMembers != nil {
-		out.RDS.BlueGreen.TargetMembers = make([]RDSBlueGreenTargetMember, len(in.RDS.BlueGreen.TargetMembers))
-		copy(out.RDS.BlueGreen.TargetMembers, in.RDS.BlueGreen.TargetMembers)
-	}
 	if in.RDS.BlueGreen.TargetInventory != nil {
 		out.RDS.BlueGreen.TargetInventory = make(map[string]RDSBlueGreenTargetMetadataStatus, len(in.RDS.BlueGreen.TargetInventory))
 		for key, value := range in.RDS.BlueGreen.TargetInventory {

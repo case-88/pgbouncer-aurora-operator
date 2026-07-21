@@ -5532,34 +5532,10 @@ spec:
                               type: string
                           type: object
                         type: object
-                      targetMembers:
-                        items:
-                          properties:
-                            az:
-                              type: string
-                            dbi:
-                              type: string
-                            endpoint:
-                              type: string
-                            name:
-                              type: string
-                            port:
-                              format: int32
-                              type: integer
-                            status:
-                              type: string
-                            writer:
-                              type: boolean
-                          required:
-                          - name
-                          type: object
-                        type: array
                       targetPort:
                         format: int32
                         type: integer
                       targetReaderEndpoint:
-                        type: string
-                      targetWriter:
                         type: string
                       targetWriterEndpoint:
                         type: string

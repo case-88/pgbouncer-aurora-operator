@@ -51,7 +51,7 @@ func TestRefreshReadsOnlyCRStatusAndHonorsWatchNames(t *testing.T) {
 	if resource.Status.RDS.Instances["db-1"].DBI != "dbi-writer" {
 		t.Fatalf("RDS cache projection lost: %#v", resource.Status.RDS)
 	}
-	if len(resource.Status.RDS.BlueGreen.TargetMembers) != 2 ||
+	if len(resource.Status.RDS.BlueGreen.TargetInventory) != 2 ||
 		resource.Status.BlueGreen.TargetDiscovery == nil ||
 		resource.Status.BlueGreen.StartSnapshot == nil ||
 		resource.Status.BlueGreen.Coordinates == nil ||
@@ -274,11 +274,11 @@ func statusResource(name string) *v1alpha1.PgBouncerAurora {
 				BlueGreen: v1alpha1.RDSCacheBlueGreenStatus{
 					DeploymentIdentifier: "bgd-test-1", TargetClusterIdentifier: "green-cluster",
 					TargetWriterEndpoint: "green-cluster.cluster.example", TargetReaderEndpoint: "green-cluster.cluster-ro.example",
-					TargetPort: 5432, Exists: true, Status: "SWITCHOVER_COMPLETED", TargetWriter: "g-1",
+					TargetPort: 5432, Exists: true, Status: "SWITCHOVER_COMPLETED",
 					Relations: []v1alpha1.BlueGreenRelationStatus{{SourceName: "db-1", TargetName: "g-1", Status: "AVAILABLE"}},
-					TargetMembers: []v1alpha1.RDSBlueGreenTargetMember{
-						{Name: "g-0", Status: "available", Endpoint: "g-0.example", Port: 5432, AZ: "ap-northeast-2a", DBI: "dbi-g0"},
-						{Name: "g-1", Status: "available", Endpoint: "g-1.example", Port: 5432, AZ: "ap-northeast-2c", DBI: "dbi-g1", Writer: true},
+					TargetInventory: map[string]v1alpha1.RDSBlueGreenTargetMetadataStatus{
+						"g-0": {Status: "available", AZ: "ap-northeast-2a", DBI: "dbi-g0"},
+						"g-1": {Status: "available", AZ: "ap-northeast-2c", DBI: "dbi-g1"},
 					},
 				},
 			},
