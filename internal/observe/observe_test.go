@@ -1114,11 +1114,8 @@ func TestRDSObserveMapsControlPlaneFacts(t *testing.T) {
 	if !bg.Exists || bg.Status != "SWITCHOVER_IN_PROGRESS" {
 		t.Fatalf("blue/green view = %+v", bg)
 	}
-	if !reflect.DeepEqual(bg.PairsByBlue, map[string]string{"db-1": "db-1-green"}) {
-		t.Fatalf("pairs = %v (the cluster-level pair row must be skipped)", bg.PairsByBlue)
-	}
-	if bg.GreenWriter != "db-1-green" {
-		t.Fatalf("green writer = %q", bg.GreenWriter)
+	if bg.TargetWriter != "db-1-green" {
+		t.Fatalf("target writer = %q", bg.TargetWriter)
 	}
 	if observation.ObservedAt.IsZero() {
 		t.Fatalf("a granted observation must stamp its time")
@@ -1888,8 +1885,8 @@ func rdsGreenView(*fakeRDSAPI) ImmediateRDSObserver {
 		Outcome: RDSOutcomeSuccess,
 		BlueGreen: BlueGreenObservation{
 			Checked: true, Exists: true, Status: "SWITCHOVER_IN_PROGRESS",
-			GreenWriter: "g-1",
-			GreenInstances: map[string]RDSInstance{
+			TargetWriter: "g-1",
+			TargetMembers: map[string]RDSInstance{
 				"g-1": {Endpoint: "g-1.example", Port: 5432},
 				"g-2": {Endpoint: "g-2.example", Port: 5432},
 			},

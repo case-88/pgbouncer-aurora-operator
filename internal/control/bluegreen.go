@@ -2692,8 +2692,6 @@ func greenView(s observe.Snapshot) observe.BlueGreenObservation {
 	rdsMembers := view.TargetMembers
 	view.TargetWriter = ""
 	view.TargetMembers = map[string]observe.RDSInstance{}
-	view.GreenWriter = ""
-	view.GreenInstances = view.TargetMembers
 
 	discovery := s.BlueGreenTargetDiscovery
 	if !discovery.DiscoveryAvailable() && !discovery.DiscoveryAttemptedLive() {
@@ -2753,7 +2751,6 @@ func greenView(s observe.Snapshot) observe.BlueGreenObservation {
 		return view
 	}
 	view.TargetWriter = discovery.Writer
-	view.GreenWriter = discovery.Writer
 	return view
 }
 

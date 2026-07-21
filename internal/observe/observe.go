@@ -787,7 +787,6 @@ func (o Observer) cachedBlueGreen(cr *v1alpha1.PgBouncerAurora, now time.Time) (
 			AZ: instance.AZ, DBI: instance.DBI,
 		}
 	}
-	populatePairCompatibility(&view)
 	return view, true
 }
 
@@ -814,7 +813,7 @@ func CacheFromObservation(prior v1alpha1.RDSCacheStatus, obs RDSObservation, now
 		BluegreenRefreshedAt: prior.BluegreenRefreshedAt,
 	}
 	if obs.BlueGreen.Checked && !obs.BlueGreen.FromCache {
-		blueGreen := canonicalBlueGreenObservation(obs.BlueGreen)
+		blueGreen := obs.BlueGreen
 		next.BlueGreen = v1alpha1.RDSCacheBlueGreenStatus{
 			DeploymentIdentifier:    blueGreen.DeploymentIdentifier,
 			TargetClusterIdentifier: blueGreen.TargetClusterIdentifier,
@@ -992,35 +991,6 @@ func cacheBlueGreenTargetMembers(view BlueGreenObservation) []v1alpha1.RDSBlueGr
 		})
 	}
 	return out
-}
-
-func canonicalBlueGreenObservation(view BlueGreenObservation) BlueGreenObservation {
-	if view.TargetWriter == "" {
-		view.TargetWriter = view.GreenWriter
-	}
-	if len(view.TargetMembers) == 0 && (len(view.GreenInstances) > 0 || len(view.UnmappedGreenInstances) > 0) {
-		view.TargetMembers = make(map[string]RDSInstance, len(view.GreenInstances)+len(view.UnmappedGreenInstances))
-		for name, instance := range view.GreenInstances {
-			view.TargetMembers[name] = instance
-		}
-		for name, instance := range view.UnmappedGreenInstances {
-			view.TargetMembers[name] = instance
-		}
-	}
-	if len(view.Relations) == 0 && len(view.PairsByBlue) > 0 {
-		blueNames := make([]string, 0, len(view.PairsByBlue))
-		for blue := range view.PairsByBlue {
-			blueNames = append(blueNames, blue)
-		}
-		sort.Strings(blueNames)
-		for _, blue := range blueNames {
-			view.Relations = append(view.Relations, BlueGreenRelation{
-				SourceMember: blue,
-				TargetMember: view.PairsByBlue[blue],
-			})
-		}
-	}
-	return view
 }
 
 func instancesFromCache(cached map[string]v1alpha1.RDSInstanceStatus) map[string]RDSInstance {
@@ -1700,10 +1670,6 @@ type BlueGreenObservation struct {
 	TargetWriter  string
 	// Deprecated compatibility projections. Observation and cache writers build
 	// these only from the canonical fields until control migrates to role groups.
-	PairsByBlue            map[string]string
-	GreenWriter            string
-	GreenInstances         map[string]RDSInstance
-	UnmappedGreenInstances map[string]RDSInstance
 }
 
 // BlueGreenRelation is one raw AWS SwitchoverDetails row.

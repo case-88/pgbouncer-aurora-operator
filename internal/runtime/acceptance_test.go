@@ -955,9 +955,8 @@ func TestAcceptanceBlueGreenPreparedScopesFastObservation(t *testing.T) {
 		DeploymentIdentifier: "bgd-prepared",
 		Exists:               true,
 		Status:               "AVAILABLE",
-		PairsByBlue:          map[string]string{"db-1": "db-1-green"},
-		GreenWriter:          "db-1-green",
-		GreenInstances: map[string]observe.RDSInstance{
+		TargetWriter:         "db-1-green",
+		TargetMembers: map[string]observe.RDSInstance{
 			"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN"},
 		},
 	}
@@ -1049,8 +1048,8 @@ func TestAcceptanceNewBlueGreenEpochSurvivesWatchOnlySecondPass(t *testing.T) {
 		DeploymentIdentifier: "bgd-new",
 		Exists:               true,
 		Status:               "AVAILABLE",
-		GreenWriter:          "new-green",
-		GreenInstances: map[string]observe.RDSInstance{
+		TargetWriter:         "new-green",
+		TargetMembers: map[string]observe.RDSInstance{
 			"new-green": {Endpoint: "new-green.example", Port: 5432, DBI: "db-NEW"},
 		},
 	}
@@ -1114,9 +1113,8 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 			DeploymentIdentifier: "bgd-test-1",
 			Exists:               true,
 			Status:               "SWITCHOVER_IN_PROGRESS",
-			PairsByBlue:          map[string]string{"db-1": "db-1-green"},
-			GreenWriter:          "db-1-green",
-			GreenInstances: map[string]observe.RDSInstance{
+			TargetWriter:         "db-1-green",
+			TargetMembers: map[string]observe.RDSInstance{
 				"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN"},
 			},
 		}
@@ -1839,9 +1837,8 @@ func greenSwitchingWorld() *fakeWorld {
 		DeploymentIdentifier: "bgd-test-1",
 		Exists:               true,
 		Status:               "SWITCHOVER_IN_PROGRESS",
-		PairsByBlue:          map[string]string{"db-1": "db-1-green"},
-		GreenWriter:          "db-1-green",
-		GreenInstances: map[string]observe.RDSInstance{
+		TargetWriter:         "db-1-green",
+		TargetMembers: map[string]observe.RDSInstance{
 			"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN"},
 		},
 	}
@@ -1997,9 +1994,8 @@ func TestAcceptanceCheckpointBeforePublishReissuesHold(t *testing.T) {
 
 	// A blue/green switch is in progress and its window was checkpointed.
 	world.rds.BlueGreen = observe.BlueGreenObservation{
-		Checked: true, DeploymentIdentifier: "bgd-test-1", Exists: true, Status: "SWITCHOVER_IN_PROGRESS",
-		PairsByBlue: map[string]string{"db-1": "db-1-green"}, GreenWriter: "db-1-green",
-		GreenInstances: map[string]observe.RDSInstance{
+		Checked: true, DeploymentIdentifier: "bgd-test-1", Exists: true, Status: "SWITCHOVER_IN_PROGRESS", TargetWriter: "db-1-green",
+		TargetMembers: map[string]observe.RDSInstance{
 			"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN"},
 		},
 	}
@@ -2048,9 +2044,8 @@ func TestAcceptanceCheckpointAfterPublishKeepsHolding(t *testing.T) {
 	h := newHarness(t, world)
 	h.reconcile("bootstrap")
 	world.rds.BlueGreen = observe.BlueGreenObservation{
-		Checked: true, DeploymentIdentifier: "bgd-test-1", Exists: true, Status: "SWITCHOVER_IN_PROGRESS",
-		PairsByBlue: map[string]string{"db-1": "db-1-green"}, GreenWriter: "db-1-green",
-		GreenInstances: map[string]observe.RDSInstance{
+		Checked: true, DeploymentIdentifier: "bgd-test-1", Exists: true, Status: "SWITCHOVER_IN_PROGRESS", TargetWriter: "db-1-green",
+		TargetMembers: map[string]observe.RDSInstance{
 			"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN"},
 		},
 	}
@@ -2243,13 +2238,6 @@ func TestAcceptanceReaderPartialPublishReissued(t *testing.T) {
 		},
 		TargetWriter: "db-1-green",
 		TargetMembers: map[string]observe.RDSInstance{
-			"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN1"},
-			"db-0-green": {Endpoint: "db-0-green.example", Port: 5432, DBI: "db-GRN0"},
-		},
-		// Compatibility fields remain only for older fixture consumers.
-		PairsByBlue: map[string]string{"db-1": "db-1-green", "db-0": "db-0-green"},
-		GreenWriter: "db-1-green",
-		GreenInstances: map[string]observe.RDSInstance{
 			"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN1"},
 			"db-0-green": {Endpoint: "db-0-green.example", Port: 5432, DBI: "db-GRN0"},
 		},

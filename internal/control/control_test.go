@@ -2546,11 +2546,6 @@ func blueGreenView(status string) observe.BlueGreenObservation {
 		}},
 		TargetWriter:  "db-1-green",
 		TargetMembers: targets,
-		// Compatibility aliases keep older test mutations readable while
-		// control consumes only the canonical target facts.
-		PairsByBlue:    map[string]string{"db-1": "db-1-green"},
-		GreenWriter:    "db-1-green",
-		GreenInstances: targets,
 	}
 }
 
@@ -2958,9 +2953,9 @@ func TestBlueGreenDeletedCompletedDeploymentClosesWindowRecord(t *testing.T) {
 					DeploymentIdentifier: "bgd-test-1",
 					Endpoint:             "db-1.abc.example", Port: 5432,
 					Address: "10.0.0.20", ActiveCoordinate: "10.0.0.20",
-					CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
+					CoordinatePhase:  v1alpha1.BlueGreenCoordinateIPVerified,
 					IdentityVerified: true,
-					MemberHealth: v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthHealthy, LastObservedAt: &now},
+					MemberHealth:     v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthHealthy, LastObservedAt: &now},
 				}}},
 			}
 			// The durable cache still carries the deployment from the prior pass.
@@ -3154,7 +3149,6 @@ func TestBlueGreenImmediateRequestedOnceForWriteLockAndMetadataAbstention(t *tes
 func TestBlueGreenMetadataFuncDecisionDoesNotRequestImmediate(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		view := blueGreenView("AVAILABLE")
-		view.GreenInstances = nil
 		view.TargetMembers = nil
 		s.RDS.BlueGreen = view
 		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenInProgress}
@@ -3347,7 +3341,6 @@ func TestBlueGreenFreshCacheProjectsPreparedPhase(t *testing.T) {
 func TestBlueGreenUnresolvedCoordinateConfirmsWithoutMoving(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		view := blueGreenView("SWITCHOVER_IN_PROGRESS")
-		view.GreenInstances = nil
 		view.TargetMembers = nil
 		s.RDS.BlueGreen = view
 	})
@@ -3595,9 +3588,8 @@ func TestBlueGreenPartialViewDoesNotPublishSwitch(t *testing.T) {
 			Outcome: observe.RDSOutcomeSuccess,
 			BlueGreen: observe.BlueGreenObservation{
 				Checked: true, DeploymentIdentifier: "bgd-test-1", Exists: true, Partial: true, Status: "SWITCHOVER_IN_PROGRESS",
-				PairsByBlue: map[string]string{"db-1": "db-1-green", "db-2": "db-2-green"},
-				GreenWriter: "db-1-green",
-				GreenInstances: map[string]observe.RDSInstance{
+				TargetWriter: "db-1-green",
+				TargetMembers: map[string]observe.RDSInstance{
 					"db-1-green": {Endpoint: "db-1-green.example", Port: 5432},
 				},
 			},
@@ -3700,8 +3692,7 @@ func TestBlueGreenPreConfirmationWritableProofDoesNotSkipFreshMonitor(t *testing
 func TestBlueGreenReadersJumpToGreenCoordinates(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		view := blueGreenView("SWITCHOVER_IN_PROGRESS")
-		view.PairsByBlue = map[string]string{"db-1": "db-1-green", "db-0": "db-0-green"}
-		view.GreenInstances["db-0-green"] = observe.RDSInstance{Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0"}
+		view.TargetMembers["db-0-green"] = observe.RDSInstance{Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0"}
 		s.RDS.BlueGreen = view
 		s.Monitor.Hosts["db-0-green"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
 		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
@@ -4158,8 +4149,7 @@ func TestBlueGreenReaderJumpReissuedOnPartialPublish(t *testing.T) {
 			BackendHosts: []string{"db-0.abc.example"}, BackendPort: 5432, ApplyMode: contract.ApplyModeReload,
 		}}
 		view := blueGreenView("SWITCHOVER_IN_PROGRESS")
-		view.PairsByBlue = map[string]string{"db-1": "db-1-green", "db-0": "db-0-green"}
-		view.GreenInstances["db-0-green"] = observe.RDSInstance{Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0"}
+		view.TargetMembers["db-0-green"] = observe.RDSInstance{Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0"}
 		s.RDS.BlueGreen = view
 		s.Monitor.Hosts["db-0-green"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
 		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
@@ -4459,7 +4449,7 @@ func TestBlueGreenReaderJumpNormalizesOnlyAfterAllPodsAck(t *testing.T) {
 				ApplyMode: contract.ApplyModeSwitch,
 			}}
 			view := blueGreenView("SWITCHOVER_IN_PROGRESS")
-			view.GreenInstances["db-0-green"] = observe.RDSInstance{Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0"}
+			view.TargetMembers["db-0-green"] = observe.RDSInstance{Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0"}
 			s.RDS.BlueGreen = view
 			s.Monitor.Hosts["db-0-green"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
 			s.Workloads.Reader = roleWorkloadForGenerations("agent:test", s.Published.Reader.Desired, readerGens...)
@@ -4631,7 +4621,7 @@ func TestBlueGreenReaderKnownCoordinateChangeUsesReload(t *testing.T) {
 			BackendHosts: []string{"10.0.0.50"}, BackendPort: 5432, ApplyMode: contract.ApplyModeReload,
 		}}
 		view := blueGreenView("SWITCHOVER_IN_PROGRESS")
-		view.GreenInstances["db-0-green"] = observe.RDSInstance{
+		view.TargetMembers["db-0-green"] = observe.RDSInstance{
 			Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0",
 		}
 		s.RDS.BlueGreen = view
@@ -5303,7 +5293,7 @@ func TestBlueGreenReaderFallbackUpgradesWhenGreenReaderAppears(t *testing.T) {
 		}}
 		// Now a green reader appears in the view.
 		view := blueGreenView("SWITCHOVER_IN_PROGRESS")
-		view.GreenInstances["db-0-green"] = observe.RDSInstance{Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0"}
+		view.TargetMembers["db-0-green"] = observe.RDSInstance{Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0"}
 		s.RDS.BlueGreen = view
 		s.Monitor.Hosts["db-0-green"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
 		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
@@ -5745,10 +5735,8 @@ func TestHealthDemotionNeedsCountAndDurationTogether(t *testing.T) {
 // blueGreenViewWithReaders adds two Green readers for health-gate tests.
 func blueGreenViewWithReaders(status string) observe.BlueGreenObservation {
 	view := blueGreenView(status)
-	view.PairsByBlue["db-0"] = "db-0-green"
-	view.PairsByBlue["db-2"] = "db-2-green"
-	view.GreenInstances["db-0-green"] = observe.RDSInstance{Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0", Status: "available"}
-	view.GreenInstances["db-2-green"] = observe.RDSInstance{Endpoint: "db-2-green.abc.example", Port: 5432, DBI: "db-GRN2", Status: "available"}
+	view.TargetMembers["db-0-green"] = observe.RDSInstance{Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0", Status: "available"}
+	view.TargetMembers["db-2-green"] = observe.RDSInstance{Endpoint: "db-2-green.abc.example", Port: 5432, DBI: "db-GRN2", Status: "available"}
 	return view
 }
 

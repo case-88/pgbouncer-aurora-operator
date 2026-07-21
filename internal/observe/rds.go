@@ -462,7 +462,6 @@ func (d *RDSDiscovery) ObservePeriodicBatch(ctx context.Context, crs []v1alpha1.
 				}
 				observation.BlueGreen.TargetMembers = rdsInstancesOf(targetInstances[targetIdentifier])
 				markMissingTargetFacts(&observation.BlueGreen)
-				populatePairCompatibility(&observation.BlueGreen)
 			} else {
 				observation.BlueGreen = BlueGreenObservation{Checked: true}
 			}
@@ -546,15 +545,6 @@ func uniqueStrings(values []string) []string {
 		result = append(result, value)
 	}
 	return result
-}
-
-func containsValue(values map[string]string, wanted string) bool {
-	for _, value := range values {
-		if value == wanted {
-			return true
-		}
-	}
-	return false
 }
 
 func describeClustersBatch(ctx context.Context, api RDSAPI, identifiers []string) (map[string]rdstypes.DBCluster, error) {
@@ -730,7 +720,6 @@ func (d *RDSDiscovery) describe(ctx context.Context, cluster, region string, inc
 		target := d.greenTarget(ctx, api, aws.ToString(deployment.Target))
 		mergeTargetClusterObservation(&observation.BlueGreen, target)
 		markMissingTargetFacts(&observation.BlueGreen)
-		populatePairCompatibility(&observation.BlueGreen)
 	default:
 		// Both sides answered and none matched: conclusively absent.
 		observation.BlueGreen = BlueGreenObservation{Checked: true}
@@ -930,40 +919,6 @@ func markMissingTargetFacts(observation *BlueGreenObservation) {
 		if _, ok := observation.TargetMembers[arnName(relation.TargetMember)]; !ok {
 			observation.Partial = true
 		}
-	}
-}
-
-// populatePairCompatibility derives the pre-role-group observation fields from
-// canonical relations and target members. It is removed when control no longer
-// consumes instance pairs.
-func populatePairCompatibility(observation *BlueGreenObservation) {
-	if observation == nil {
-		return
-	}
-	observation.GreenWriter = observation.TargetWriter
-	for _, relation := range observation.Relations {
-		source, sourceOK := relationInstanceName(relation.SourceMember)
-		target, targetOK := relationInstanceName(relation.TargetMember)
-		if !sourceOK || !targetOK {
-			continue
-		}
-		if observation.PairsByBlue == nil {
-			observation.PairsByBlue = map[string]string{}
-		}
-		observation.PairsByBlue[source] = target
-	}
-	for name, target := range observation.TargetMembers {
-		if containsValue(observation.PairsByBlue, name) {
-			if observation.GreenInstances == nil {
-				observation.GreenInstances = map[string]RDSInstance{}
-			}
-			observation.GreenInstances[name] = target
-			continue
-		}
-		if observation.UnmappedGreenInstances == nil {
-			observation.UnmappedGreenInstances = map[string]RDSInstance{}
-		}
-		observation.UnmappedGreenInstances[name] = target
 	}
 }
 
