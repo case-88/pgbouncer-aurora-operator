@@ -2758,14 +2758,6 @@ func greenView(s observe.Snapshot) observe.BlueGreenObservation {
 	return view
 }
 
-func copyNameMap(in map[string]string) map[string]string {
-	out := make(map[string]string, len(in))
-	for name, value := range in {
-		out[name] = value
-	}
-	return out
-}
-
 func blueGreenTransitionReason(phase v1alpha1.BlueGreenPhase) string {
 	switch phase {
 	case v1alpha1.BlueGreenPrepared:

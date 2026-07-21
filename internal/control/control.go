@@ -352,3 +352,120 @@ func requeueAfter(s observe.Snapshot) time.Duration {
 	}
 	return 3 * time.Second
 }
+
+// Shared wire helpers. Every scenario builds its writer payloads, judges
+// one-shot convergence, and copies name maps through these — so their home
+// is here, not in any one scenario file.
+func publishedWriterHost(s observe.Snapshot) string {
+	hosts := s.Published.Writer.Desired.BackendHosts
+	if len(hosts) == 0 {
+		return ""
+	}
+	return hosts[0]
+}
+
+func reloadWriterTarget(s observe.Snapshot, host string) RoleTarget {
+	return RoleTarget{
+		Publish: true,
+		Desired: desiredForRole(s, contract.RoleWriter, []string{host}, contract.ApplyModeReload),
+	}
+}
+
+func switchWriterTarget(s observe.Snapshot, host string) RoleTarget {
+	return pausedWriterTarget(s, host, contract.ApplyModeSwitch)
+}
+
+// holdWriterTarget is the blue/green jump: same as the switch but the
+// agent holds the pause (no RESUME) until a resume generation releases it.
+func holdWriterTarget(s observe.Snapshot, host string) RoleTarget {
+	return pausedWriterTarget(s, host, contract.ApplyModeHold)
+}
+
+func pausedWriterTarget(s observe.Snapshot, host, mode string) RoleTarget {
+	pause := s.Resource.Spec.Agent.PausePhaseTimeout.Duration
+	if pause <= 0 {
+		pause = 15 * time.Second
+	}
+	target := reloadWriterTarget(s, host)
+	target.Desired.ApplyMode = mode
+	target.Desired.DrainMillis = drainMillis(s)
+	target.Desired.PausePhaseTimeoutMillis = int(pause.Milliseconds())
+	target.Desired.TimeoutSeconds = 30
+	return target
+}
+
+// resumeWriterTarget releases a hold: RESUME only, config untouched. The
+// host rides along so the payload validates; the agent ignores it.
+func resumeWriterTarget(s observe.Snapshot, host string) RoleTarget {
+	target := reloadWriterTarget(s, host)
+	target.Desired.ApplyMode = contract.ApplyModeResume
+	return target
+}
+
+func drainMillis(s observe.Snapshot) int {
+	drain := s.Resource.Spec.Agent.Drain.Duration
+	if drain <= 0 {
+		drain = 1500 * time.Millisecond
+	}
+	return int(drain.Milliseconds())
+}
+
+// isOneShot reports the pause-phase apply modes that must not be skipped
+// by a coalescing ConfigMap watch — they must stay on the wire until acked
+// before the next generation supersedes them.
+func isOneShot(mode string) bool {
+	return mode == contract.ApplyModeSwitch ||
+		mode == contract.ApplyModeHold ||
+		mode == contract.ApplyModeResume
+}
+
+// oneShotPending is true while a one-shot payload is on the wire but not
+// yet acked by every serving Pod — the window in which normalizing it away
+// would drop the pause-phase action.
+func oneShotPending(published observe.RolePublished, workload observe.RoleWorkload) bool {
+	return isOneShot(published.Desired.ApplyMode) && !roleWorkloadConverged(published, workload)
+}
+
+// keepPublished republishes the payload already on the wire verbatim
+// (apply's dedup keeps the generation), holding a one-shot in place until
+// it is acked.
+func keepPublished(published observe.RolePublished) RoleTarget {
+	if !published.Exists {
+		return RoleTarget{}
+	}
+	return RoleTarget{Publish: true, Desired: published.Desired}
+}
+
+// roleWorkloadConverged is the shared completion contract for one-shot config
+// commands and staged image rollouts. Exact replica and Pod counts reject the
+// transient maxSurge state; every live Pod must be Ready and acknowledge the
+// complete published payload, not merely its generation number.
+func roleWorkloadConverged(published observe.RolePublished, workload observe.RoleWorkload) bool {
+	if !published.Exists || !workload.DeploymentExists || workload.ObservedGeneration < workload.DeploymentGeneration {
+		return false
+	}
+	desired := workload.DesiredReplicas
+	if desired <= 0 || workload.UpdatedReplicas != desired ||
+		workload.ReadyReplicas != desired || workload.AvailableReplicas != desired {
+		return false
+	}
+	live := int32(0)
+	for _, pod := range workload.Pods {
+		if pod.Deleting {
+			continue
+		}
+		live++
+		if !pod.Ready || !pod.HasAck || !pod.Ack.ConvergedFor(published.Desired) {
+			return false
+		}
+	}
+	return live == desired
+}
+
+func copyNameMap(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for name, value := range in {
+		out[name] = value
+	}
+	return out
+}

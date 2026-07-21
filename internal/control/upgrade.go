@@ -476,32 +476,6 @@ func roleUpgradeComplete(s observe.Snapshot, role, target string, compatibility 
 	return roleWorkloadConverged(published, workload)
 }
 
-// roleWorkloadConverged is the shared completion contract for one-shot config
-// commands and staged image rollouts. Exact replica and Pod counts reject the
-// transient maxSurge state; every live Pod must be Ready and acknowledge the
-// complete published payload, not merely its generation number.
-func roleWorkloadConverged(published observe.RolePublished, workload observe.RoleWorkload) bool {
-	if !published.Exists || !workload.DeploymentExists || workload.ObservedGeneration < workload.DeploymentGeneration {
-		return false
-	}
-	desired := workload.DesiredReplicas
-	if desired <= 0 || workload.UpdatedReplicas != desired ||
-		workload.ReadyReplicas != desired || workload.AvailableReplicas != desired {
-		return false
-	}
-	live := int32(0)
-	for _, pod := range workload.Pods {
-		if pod.Deleting {
-			continue
-		}
-		live++
-		if !pod.Ready || !pod.HasAck || !pod.Ack.ConvergedFor(published.Desired) {
-			return false
-		}
-	}
-	return live == desired
-}
-
 func activeAgentUpgrade(status v1alpha1.AgentUpgradeStatus) bool {
 	if status.TargetImage == "" {
 		return false
