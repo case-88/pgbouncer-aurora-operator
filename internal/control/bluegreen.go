@@ -2023,6 +2023,13 @@ func greenReaderHosts(s observe.Snapshot, roles blueGreenRoles, coordinates *v1a
 func greenReaderTarget(s observe.Snapshot, roles blueGreenRoles, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) RoleTarget {
 	hosts := greenReaderHosts(s, roles, coordinates)
 	if len(hosts) == 0 {
+		// A present-but-unverified reader coordinate is an observation gap
+		// (the switchover rename outruns the monitor by a pass), not a
+		// confirmed removal. Hold the published wire: only the missing gate
+		// or a confirmed health verdict moves it, never a one-pass blank.
+		if greenReaderPending(s, roles.TargetWriter, coordinates) {
+			return RoleTarget{}
+		}
 		// No green reader (an asymmetric deployment with readers only on
 		// blue): fall back to the green WRITER coordinate so reads route to
 		// it — never an empty reader list.
@@ -2035,6 +2042,33 @@ func greenReaderTarget(s observe.Snapshot, roles blueGreenRoles, coordinates *v1
 	target := readerTargetFromHosts(s, hosts, RoleTarget{})
 	target.Desired.ApplyMode = contract.ApplyModeReload
 	return target
+}
+
+// greenReaderPending reports a green reader coordinate whose absence from
+// the usable set is still unconfirmed: not missing-confirmed and not
+// confirmed Unhealthy, merely lacking verification this pass. That is the
+// rename window — the member is still in SQL under a new label the monitor
+// has not probed yet — and the wire must not move on it.
+func greenReaderPending(s observe.Snapshot, targetWriter string, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) bool {
+	if coordinates == nil {
+		return false
+	}
+	for _, member := range coordinates.Members {
+		if member.Lane != v1alpha1.BlueGreenLaneTarget || member.ObservedLabel == targetWriter {
+			continue
+		}
+		if member.Missing != nil && member.Missing.Confirmed {
+			continue
+		}
+		if member.MemberHealth.Phase == v1alpha1.HealthUnhealthy {
+			continue
+		}
+		if targetReaderCoordinateUsable(s, member) {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // chooseGreenReaders keeps the reader payload on its green coordinates

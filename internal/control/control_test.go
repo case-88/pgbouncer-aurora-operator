@@ -4419,6 +4419,125 @@ func TestBlueGreenReaderJumpNormalizesOnlyAfterAllPodsAck(t *testing.T) {
 	}
 }
 
+// The switchover's canonical rename briefly leaves every green reader
+// coordinate unverified: the monitor has not probed the new labels yet
+// while the old labels' missing gates confirm. The landed green reader
+// wire must hold through that observation gap — not bounce to the green
+// writer fallback and back (measured twice on the live switchover).
+func TestBlueGreenReaderRenameGapHoldsWire(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		openWindow(s, "10.0.0.20")
+		// Landed: readers serve the green reader's verified IP.
+		s.Published.Reader = observe.RolePublished{Exists: true, Desired: contract.Desired{
+			ContractVersion: 1, DesiredGeneration: 7, Role: contract.RoleReader,
+			BackendHosts: []string{"10.0.0.50"}, BackendPort: 5432, ApplyMode: contract.ApplyModeReload,
+		}}
+		view := blueGreenView("SWITCHOVER_IN_POST_PROCESSING")
+		s.RDS.BlueGreen = view
+		// Post-rename target SQL: the canonical labels replaced the -green ones.
+		setTargetDiscovery(s, view.DeploymentIdentifier, "db-1", []string{"db-0"}, map[string]string{
+			"db-1": "db-1.abc.example", "db-0": "db-0.abc.example",
+		})
+		// The monitor re-verified the renamed writer (same IP). The renamed
+		// reader answered nothing verifiable yet.
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{
+			Reachable: true, Identity: "db-1", Address: "10.0.0.20", AddressVerified: true, Port: 5432,
+		}
+		s.Monitor.Hosts["db-0"] = observe.HostCheck{}
+		now := metav1.NewTime(s.Now)
+		s.Resource.Status.BlueGreen.Coordinates = &v1alpha1.BlueGreenCoordinateSetStatus{Members: []v1alpha1.BlueGreenMemberCoordinateStatus{
+			{
+				Lane: v1alpha1.BlueGreenLaneTarget, ObservedLabel: "db-1",
+				DeploymentIdentifier: "bgd-test-1",
+				Endpoint:             "db-1.abc.example", Port: 5432,
+				Address: "10.0.0.20", ActiveCoordinate: "10.0.0.20",
+				CoordinatePhase:  v1alpha1.BlueGreenCoordinateIPVerified,
+				IdentityVerified: true, Reachable: true, AddressVerified: true,
+				MemberHealth: v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthHealthy, LastObservedAt: &now},
+			},
+			{
+				Lane: v1alpha1.BlueGreenLaneTarget, ObservedLabel: "db-0-green",
+				DeploymentIdentifier: "bgd-test-1",
+				Endpoint:             "db-0-green.abc.example", Port: 5432,
+				Address: "10.0.0.50", ActiveCoordinate: "10.0.0.50",
+				CoordinatePhase:  v1alpha1.BlueGreenCoordinateIPVerified,
+				IdentityVerified: true, InRecovery: true,
+				MemberHealth: v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthHealthy, LastObservedAt: &now},
+				Missing:      &v1alpha1.BlueGreenMissingStatus{Count: 3, Since: metav1.NewTime(s.Now.Add(-time.Minute)), Confirmed: true},
+			},
+		}}
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if !verdict.OwnsReader || !verdict.Reader.Publish {
+		t.Fatalf("the landed reader wire must stay owned and published: %+v", verdict.Reader)
+	}
+	if got := verdict.Reader.Desired.BackendHosts; len(got) != 1 || got[0] != "10.0.0.50" {
+		t.Fatalf("an unverified rename gap must hold the published green reader, not bounce to the writer: %v", got)
+	}
+}
+
+// The rename-gap hold must not swallow the designed writer fallback: a
+// CONFIRMED negative — every green reader confirmed Unhealthy, or the
+// readers genuinely gone from target SQL — still falls back to the green
+// writer coordinate.
+func TestBlueGreenReaderConfirmedLossStillFallsBackToWriter(t *testing.T) {
+	build := func(unhealthyReader bool) observe.Snapshot {
+		return writerSnapshot(func(s *observe.Snapshot) {
+			openWindow(s, "10.0.0.20")
+			s.Published.Reader = observe.RolePublished{Exists: true, Desired: contract.Desired{
+				ContractVersion: 1, DesiredGeneration: 7, Role: contract.RoleReader,
+				BackendHosts: []string{"10.0.0.50"}, BackendPort: 5432, ApplyMode: contract.ApplyModeReload,
+			}}
+			view := blueGreenView("SWITCHOVER_IN_PROGRESS")
+			s.RDS.BlueGreen = view
+			readers := []string{}
+			endpoints := map[string]string{"db-1-green": "db-1-green.abc.example"}
+			if unhealthyReader {
+				readers = append(readers, "db-0-green")
+				endpoints["db-0-green"] = "db-0-green.abc.example"
+			}
+			setTargetDiscovery(s, view.DeploymentIdentifier, "db-1-green", readers, endpoints)
+			s.Monitor.Hosts["db-1-green"] = observe.HostCheck{
+				Reachable: true, Identity: "db-1-green", Address: "10.0.0.20", AddressVerified: true, Port: 5432,
+			}
+			now := metav1.NewTime(s.Now)
+			members := []v1alpha1.BlueGreenMemberCoordinateStatus{{
+				Lane: v1alpha1.BlueGreenLaneTarget, ObservedLabel: "db-1-green",
+				DeploymentIdentifier: "bgd-test-1",
+				Endpoint:             "db-1-green.abc.example", Port: 5432,
+				Address: "10.0.0.20", ActiveCoordinate: "10.0.0.20",
+				CoordinatePhase:  v1alpha1.BlueGreenCoordinateIPVerified,
+				IdentityVerified: true, Reachable: true, AddressVerified: true,
+				MemberHealth: v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthHealthy, LastObservedAt: &now},
+			}}
+			if unhealthyReader {
+				s.Monitor.Hosts["db-0-green"] = observe.HostCheck{Err: "connect timeout"}
+				members = append(members, v1alpha1.BlueGreenMemberCoordinateStatus{
+					Lane: v1alpha1.BlueGreenLaneTarget, ObservedLabel: "db-0-green",
+					DeploymentIdentifier: "bgd-test-1",
+					Endpoint:             "db-0-green.abc.example", Port: 5432,
+					Address: "10.0.0.50", ActiveCoordinate: "10.0.0.50",
+					CoordinatePhase:  v1alpha1.BlueGreenCoordinateIPVerified,
+					IdentityVerified: true, InRecovery: true,
+					MemberHealth: v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthUnhealthy, LastObservedAt: &now},
+				})
+			}
+			s.Resource.Status.BlueGreen.Coordinates = &v1alpha1.BlueGreenCoordinateSetStatus{Members: members}
+		})
+	}
+	for name, s := range map[string]observe.Snapshot{
+		"every reader confirmed Unhealthy": build(true),
+		"readers gone from target SQL":     build(false),
+	} {
+		verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+		if !verdict.Reader.Publish || len(verdict.Reader.Desired.BackendHosts) != 1 ||
+			verdict.Reader.Desired.BackendHosts[0] != "10.0.0.20" {
+			t.Fatalf("%s: a confirmed loss must still fall back to the green writer: %+v",
+				name, verdict.Reader.Desired.BackendHosts)
+		}
+	}
+}
+
 // 잔여 1: a coordinate WOBBLE (published on the green IP, this pass resolves
 // the green DNS name) must NOT re-issue the reader jump — same physical
 // green reader, different representation.
