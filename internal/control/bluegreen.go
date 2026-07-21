@@ -1629,18 +1629,15 @@ func serveGreen(s observe.Snapshot, health HealthVerdict, roles blueGreenRoles, 
 			verdict.Phase = v1alpha1.BlueGreenSwitching
 			return verdict
 		}
-		verdict.Target = reloadWriterTarget(s, verdict.Committed)
-		verdict.Phase = v1alpha1.BlueGreenSettling
-		return verdict
+		// The acked switch is spent: it stays on the wire as the record of
+		// the executed command and the window continues below.
 	case contract.ApplyModeResume:
 		if !acked {
 			verdict.Target = keepPublished(s.Published.Writer)
 			verdict.Phase = v1alpha1.BlueGreenResuming
 			return verdict
 		}
-		verdict.Target = reloadWriterTarget(s, verdict.Committed)
-		verdict.Phase = v1alpha1.BlueGreenSettling
-		return verdict
+		// The acked resume is spent the same way.
 	}
 
 	if signals.completed {

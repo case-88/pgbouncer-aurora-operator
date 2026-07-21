@@ -705,17 +705,18 @@ func TestAcceptanceFailoverSwitchesOnceAndOldWriterReturnsAsReader(t *testing.T)
 	}
 	h.setWriterPodAck(writer.DesiredGeneration)
 
-	// The next pass normalizes the wire back to reload (a restarting pod
-	// must never replay the kill), bumping exactly once more.
+	// The next pass leaves the spent switch on the wire: no bookkeeping
+	// generation restates it, and a restarting pod never replays the kill
+	// because the init marker seeds its applied generation.
 	now = now.Add(time.Second)
 	h.setNow(now)
-	h.reconcile("normalize")
+	h.reconcile("settle")
 	writer, _ = h.publishedDesired("writer")
-	if writer.DesiredGeneration != 3 || writer.ApplyMode != contract.ApplyModeReload {
-		t.Fatalf("post-switch normalization = %+v", writer)
+	if writer.DesiredGeneration != 2 || writer.ApplyMode != contract.ApplyModeSwitch {
+		t.Fatalf("the spent switch must stay on the wire: %+v", writer)
 	}
 	if writer.BackendHosts[0] != "db-2.example" {
-		t.Fatalf("normalization must not move the writer: %+v", writer)
+		t.Fatalf("settling must not move the writer: %+v", writer)
 	}
 	h.reconciler.Observer.ObservationTriggers = &oneShotTriggerSource{trigger: observe.ObservationTrigger{RDSImmediate: observe.RDSImmediateCore}}
 	h.reconcile("old-writer-rds-check")
@@ -766,7 +767,7 @@ func TestAcceptanceFailoverSwitchesOnceAndOldWriterReturnsAsReader(t *testing.T)
 
 	// The writer never moved again through all of it.
 	writer, _ = h.publishedDesired("writer")
-	if writer.BackendHosts[0] != "db-2.example" || writer.DesiredGeneration != 3 {
+	if writer.BackendHosts[0] != "db-2.example" || writer.DesiredGeneration != 2 {
 		t.Fatalf("writer must stay settled: %+v", writer)
 	}
 }
@@ -826,13 +827,13 @@ func TestAcceptanceFailoverMonitorOnlyPassesDoNotRearbitrateStaleRDS(t *testing.
 	h.setWriterPodAck(writer.DesiredGeneration)
 
 	// Fast passes run only the monitor lane. The stale RDS writer cannot replace
-	// SQL topology; the durable failover window owns continuation and normalizes
-	// the writer exactly once.
+	// SQL topology; the durable failover window owns continuation and the spent
+	// switch stays on the wire without a bookkeeping generation.
 	world.discovery = observe.DiscoveryObservation{}
-	h.reconcile("monitor-only-normalize")
+	h.reconcile("monitor-only-settle")
 	writer, _ = h.publishedDesired("writer")
-	if writer.DesiredGeneration != 3 || writer.ApplyMode != contract.ApplyModeReload || writer.BackendHosts[0] != "db-2.example" {
-		t.Fatalf("monitor-only normalization = %+v", writer)
+	if writer.DesiredGeneration != 2 || writer.ApplyMode != contract.ApplyModeSwitch || writer.BackendHosts[0] != "db-2.example" {
+		t.Fatalf("monitor-only pass must keep the spent switch: %+v", writer)
 	}
 	h.reconciler.Observer.ObservationTriggers = &oneShotTriggerSource{trigger: observe.ObservationTrigger{RDSImmediate: observe.RDSImmediateCore}}
 	h.reconcile("old-writer-rds-check")
@@ -856,7 +857,7 @@ func TestAcceptanceFailoverMonitorOnlyPassesDoNotRearbitrateStaleRDS(t *testing.
 
 	writer, _ = h.publishedDesired("writer")
 	reader, _ = h.publishedDesired("reader")
-	if writer.DesiredGeneration != 3 || writer.BackendHosts[0] != "db-2.example" {
+	if writer.DesiredGeneration != 2 || writer.BackendHosts[0] != "db-2.example" {
 		t.Fatalf("stale RDS republished writer after settle: %+v", writer)
 	}
 	if reader.DesiredGeneration != 2 || !reflect.DeepEqual(reader.BackendHosts, []string{"db-0.example", "db-1.example"}) {
@@ -876,7 +877,7 @@ func TestAcceptanceFailoverMonitorOnlyPassesDoNotRearbitrateStaleRDS(t *testing.
 	h.reconcile("next-sql")
 	writer, _ = h.publishedDesired("writer")
 	reader, _ = h.publishedDesired("reader")
-	if writer.DesiredGeneration != 3 || reader.DesiredGeneration != 2 {
+	if writer.DesiredGeneration != 2 || reader.DesiredGeneration != 2 {
 		t.Fatalf("next SQL pass republished settled payloads: writer=%+v reader=%+v", writer, reader)
 	}
 }
@@ -928,7 +929,7 @@ func TestAcceptanceFastPassUsesCommittedFailoverStatusNotStaleInformer(t *testin
 	world.discovery = observe.DiscoveryObservation{}
 	h.reconcile("fast-pass-with-stale-informer")
 	writer, _ = h.publishedDesired("writer")
-	if writer.DesiredGeneration != 3 || writer.ApplyMode != contract.ApplyModeReload || writer.BackendHosts[0] != "db-2.example" {
+	if writer.DesiredGeneration != 2 || writer.ApplyMode != contract.ApplyModeSwitch || writer.BackendHosts[0] != "db-2.example" {
 		t.Fatalf("stale informer replayed pre-window state: %+v", writer)
 	}
 	liveCR := &v1alpha1.PgBouncerAurora{}
@@ -1192,10 +1193,10 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 		t.Fatalf("an open green writer must release the hold with a resume: %+v", writer)
 	}
 	h.setWriterPodAck(writer.DesiredGeneration)
-	h.reconcile("normalize")
+	h.reconcile("settle")
 	writer, _ = h.publishedDesired("writer")
-	if writer.DesiredGeneration != 4 || writer.ApplyMode != contract.ApplyModeReload || writer.BackendHosts[0] != "192.0.2.10" {
-		t.Fatalf("the resumed writer normalizes to a reload on green: %+v", writer)
+	if writer.DesiredGeneration != 3 || writer.ApplyMode != contract.ApplyModeResume || writer.BackendHosts[0] != "192.0.2.10" {
+		t.Fatalf("the spent resume must stay on the wire: %+v", writer)
 	}
 
 	// Completion: the renamed green answers under the original name now.
@@ -1217,7 +1218,7 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 		t.Fatalf("canonical return must reach the injected reader publish failure: err=%v failed=%t", err, *readerPublishFailed)
 	}
 	writer, _ = h.publishedDesired("writer")
-	if writer.DesiredGeneration != 5 || writer.BackendHosts[0] != "db-1.example" || writer.ApplyMode != contract.ApplyModeReload {
+	if writer.DesiredGeneration != 4 || writer.BackendHosts[0] != "db-1.example" || writer.ApplyMode != contract.ApplyModeReload {
 		t.Fatalf("the return is a plain reload to the original name: %+v", writer)
 	}
 	reader, _ := h.publishedDesired("reader")
@@ -1263,7 +1264,7 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 	h.refreshPeriodicRDS("same-completed-deployment")
 	h.reconcile("steady-after")
 	writer, _ = h.publishedDesired("writer")
-	if writer.DesiredGeneration != 5 {
+	if writer.DesiredGeneration != 4 {
 		t.Fatalf("steady state after the window must not republish: %+v", writer)
 	}
 	if status = h.status(); status.BlueGreen.Phase == v1alpha1.BlueGreenPrepared || status.BlueGreen.Source != "" {
@@ -1516,8 +1517,10 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 		t.Fatalf("the acked canonical return must close and latch the deployment: %+v", status.BlueGreen)
 	}
 	// The reader never pause-kills. Its five real set changes are the initial
-	// Green set, one add, one remove, the target writer handoff, and source return.
-	if counts["writer"].destructive != 2 || counts["writer"].reload != 3 || counts["writer"].other != 0 ||
+	// Green set, one add, one remove, the target writer handoff, and source
+	// return. The writer's spent one-shots stay on the wire, so its only
+	// reload is the source return.
+	if counts["writer"].destructive != 2 || counts["writer"].reload != 1 || counts["writer"].other != 0 ||
 		counts["reader"].destructive != 0 || counts["reader"].reload != 5 || counts["reader"].other != 0 {
 		t.Fatalf("unexpected Blue/Green generation counts: writer=%+v reader=%+v", counts["writer"], counts["reader"])
 	}
@@ -2190,15 +2193,16 @@ func TestAcceptanceSwitchStaysOnWireUntilAcked(t *testing.T) {
 		}
 	}
 
-	// The pod acks the switch generation: now the wire normalizes to reload.
+	// The pod acks the switch generation: the spent switch stays on the wire
+	// and no bookkeeping generation restates it.
 	h.setWriterPodAck(switchGen)
-	h.reconcile("acked-normalize")
+	h.reconcile("acked-settle")
 	writer, _ = h.publishedDesired("writer")
-	if writer.ApplyMode != contract.ApplyModeReload || writer.DesiredGeneration != switchGen+1 {
-		t.Fatalf("an acked switch must normalize to a reload: %+v", writer)
+	if writer.ApplyMode != contract.ApplyModeSwitch || writer.DesiredGeneration != switchGen {
+		t.Fatalf("an acked switch must stay on the wire: %+v", writer)
 	}
 	if writer.BackendHosts[0] != "db-2.example" {
-		t.Fatalf("normalization must not move the writer: %+v", writer)
+		t.Fatalf("settling must not move the writer: %+v", writer)
 	}
 }
 

@@ -278,7 +278,7 @@ func TestPublishDesiredBumpsOnlyOnRealChange(t *testing.T) {
 	}
 }
 
-func TestPublishDesiredMarksOnlyOneShotNormalizationForReloadSkip(t *testing.T) {
+func TestPublishDesiredKeepsSpentOneShotOnWire(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cr).Build()
@@ -296,46 +296,40 @@ func TestPublishDesiredMarksOnlyOneShotNormalizationForReloadSkip(t *testing.T) 
 	if err != nil || !first.Published || first.Generation != 1 {
 		t.Fatalf("publish switch = %+v, %v", first, err)
 	}
-	if first.Normalize {
-		t.Fatalf("a one-shot command publish must not report normalize: %+v", first)
-	}
 
-	normalized := switchDesired
-	normalized.ApplyMode = contract.ApplyModeReload
-	normalized.DrainMillis = 0
-	normalized.PausePhaseTimeoutMillis = 0
-	normalized.TimeoutSeconds = 0
-	second, err := PublishDesired(ctx, c, cr, normalized, time.Unix(2000, 0))
-	if err != nil || !second.Published || second.Generation != 2 {
-		t.Fatalf("publish normalization = %+v, %v", second, err)
-	}
-	if !second.Normalize {
-		t.Fatalf("the one-shot normalization must report normalize: %+v", second)
+	// The one-shot completed the host change. Control's steady restatement
+	// (same hosts, reload form) is bookkeeping, not a new desired state: it
+	// must not spend a generation, and the executed command stays on the
+	// wire as the record of what ran.
+	steady := switchDesired
+	steady.ApplyMode = contract.ApplyModeReload
+	steady.DrainMillis = 0
+	steady.PausePhaseTimeoutMillis = 0
+	steady.TimeoutSeconds = 0
+	second, err := PublishDesired(ctx, c, cr, steady, time.Unix(2000, 0))
+	if err != nil || second.Published || second.Generation != 1 {
+		t.Fatalf("steady restatement of a spent one-shot = %+v, %v", second, err)
 	}
 	published := readPublishedDesired(t, ctx, c, contract.RoleWriter)
-	if published.SkipReloadAfterGeneration != 1 {
-		t.Fatalf("normalization predecessor = %d, want 1", published.SkipReloadAfterGeneration)
+	if published.ApplyMode != contract.ApplyModeSwitch || published.DesiredGeneration != 1 {
+		t.Fatalf("the spent one-shot must stay on the wire: %+v", published)
 	}
 
-	// The hint is one-use execution metadata. Its omission from the control
-	// target must not create a third generation just to erase it.
-	again, err := PublishDesired(ctx, c, cr, normalized, time.Unix(3000, 0))
-	if err != nil || again.Published || again.Generation != 2 {
-		t.Fatalf("steady normalized payload = %+v, %v", again, err)
+	again, err := PublishDesired(ctx, c, cr, steady, time.Unix(3000, 0))
+	if err != nil || again.Published || again.Generation != 1 {
+		t.Fatalf("repeated steady restatement = %+v, %v", again, err)
 	}
 
-	changed := normalized
+	// A real change publishes normally and replaces the spent command.
+	changed := steady
 	changed.Settings = map[string]string{"server_idle_timeout": "120"}
 	third, err := PublishDesired(ctx, c, cr, changed, time.Unix(4000, 0))
-	if err != nil || !third.Published || third.Generation != 3 {
+	if err != nil || !third.Published || third.Generation != 2 {
 		t.Fatalf("publish real config change = %+v, %v", third, err)
 	}
-	if third.Normalize {
-		t.Fatalf("a real config change must not report normalize: %+v", third)
-	}
 	published = readPublishedDesired(t, ctx, c, contract.RoleWriter)
-	if published.SkipReloadAfterGeneration != 0 {
-		t.Fatalf("real config change inherited normalization hint: %+v", published)
+	if published.ApplyMode != contract.ApplyModeReload || published.SkipReloadAfterGeneration != 0 {
+		t.Fatalf("real change must publish plainly with no legacy hint: %+v", published)
 	}
 }
 

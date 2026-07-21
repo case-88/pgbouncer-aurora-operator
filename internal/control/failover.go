@@ -131,9 +131,10 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, health HealthVer
 			verdict.Phase = v1alpha1.FailoverSwitching
 			return verdict
 		}
-		// Acked (or already a reload): normalize the wire to a plain
-		// reload ON PURPOSE so a pod that restarts later re-applies a
-		// reload, never replays a pause-kill sequence.
+		// Acked (or already a reload): describe the steady state. The spent
+		// one-shot stays on the wire — apply does not spend a generation on
+		// restating it, and a restarted pod never replays the pause-kill
+		// because the init marker seeds its applied generation.
 		verdict.Target = reloadWriterTarget(s, currentHost)
 		return verdict
 	}

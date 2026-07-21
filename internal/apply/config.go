@@ -35,12 +35,9 @@ type PublishReport struct {
 	// Generation is the generation now on the wire.
 	Generation int64
 	// Published is true when a new generation was actually written;
-	// false means the existing payload already matched.
+	// false means the existing payload already matched — including a
+	// steady target that merely restates a spent one-shot command.
 	Published bool
-	// Normalize is true when this publish only erased an acked one-shot
-	// command (the hosts stayed put): the agent acks the generation and
-	// skips the RELOAD while the rendered config is unchanged.
-	Normalize bool
 }
 
 // PublishDesired writes one role's desired payload into its ConfigMap.
@@ -48,8 +45,8 @@ type PublishReport struct {
 // the current generation untouched (idempotent), any difference bumps it
 // by one. The caller passes Desired without a generation.
 func PublishDesired(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, desired contract.Desired, now time.Time) (PublishReport, error) {
-	// The apply layer alone classifies wire transitions. Control describes the
-	// target state and never authors this predecessor proof.
+	// Control describes the target state and never authors this legacy
+	// reload-skip hint; nothing produces it anymore.
 	desired.SkipReloadAfterGeneration = 0
 	name := RoleName(cr, desired.Role)
 	current := &corev1.ConfigMap{}
@@ -75,10 +72,13 @@ func PublishDesired(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncer
 			if previous.DesiredGeneration > previousGeneration {
 				previousGeneration = previous.DesiredGeneration
 			}
-			if previous.DesiredGeneration == previousGeneration && isOneShotNormalization(previous, desired) {
-				desired.SkipReloadAfterGeneration = previous.DesiredGeneration
-			}
-			if samePayload(previous, desired) {
+			// A spent one-shot stays on the wire as the record of the executed
+			// command. Control's steady target that merely restates it in
+			// reload form is not a new desired state: replay is already
+			// impossible (the init marker seeds the applied generation), so
+			// erasing the command would spend a generation on bookkeeping.
+			settled := previous.DesiredGeneration == previousGeneration && isOneShotNormalization(previous, desired)
+			if settled || samePayload(previous, desired) {
 				// Backfill the generation annotation and repair a controller
 				// reference in one metadata-only update. Neither action changes
 				// the payload or its generation.
@@ -133,11 +133,7 @@ func PublishDesired(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncer
 	} else if err := c.Create(ctx, next); err != nil {
 		return PublishReport{}, fmt.Errorf("create desired configmap %s: %w", name, err)
 	}
-	return PublishReport{
-		Generation: desired.DesiredGeneration,
-		Published:  true,
-		Normalize:  desired.SkipReloadAfterGeneration != 0,
-	}, nil
+	return PublishReport{Generation: desired.DesiredGeneration, Published: true}, nil
 }
 
 // samePayload compares everything except the generation: an identical

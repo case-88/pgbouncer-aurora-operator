@@ -90,24 +90,16 @@ func emitRoutingPublish(ctx context.Context, desired contract.Desired, report Pu
 	if !report.Published {
 		return
 	}
-	detail := "A changed role payload was written to the desired ConfigMap for agent execution."
-	attrs := []any{
-		"role", desired.Role,
-		"generation", report.Generation,
-		"mode", desired.ApplyMode,
-		"backendHosts", strings.Join(desired.BackendHosts, ","),
-	}
-	if report.Normalize {
-		// Same hosts, command erased: this generation settles the config and
-		// the agent reloads nothing. Say so, or the mode reads like a RELOAD.
-		detail = "The acked one-shot command was settled into a steady payload; the agent skips the RELOAD while the config is unchanged."
-		attrs = append(attrs, "normalize", true)
-	}
 	logging.Emit(log.FromContext(ctx), []logging.Event{{
 		Source:  logging.SourceApplyRouting,
 		Summary: "desired routing published",
-		Detail:  detail,
-		Attrs:   attrs,
+		Detail:  "A changed role payload was written to the desired ConfigMap for agent execution.",
+		Attrs: []any{
+			"role", desired.Role,
+			"generation", report.Generation,
+			"mode", desired.ApplyMode,
+			"backendHosts", strings.Join(desired.BackendHosts, ","),
+		},
 	}})
 }
 
