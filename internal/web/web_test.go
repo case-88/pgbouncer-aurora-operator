@@ -53,7 +53,6 @@ func TestRefreshReadsOnlyCRStatusAndHonorsWatchNames(t *testing.T) {
 	}
 	if len(resource.Status.RDS.BlueGreen.TargetInventory) != 2 ||
 		resource.Status.BlueGreen.TargetDiscovery == nil ||
-		resource.Status.BlueGreen.StartSnapshot == nil ||
 		resource.Status.BlueGreen.Coordinates == nil ||
 		len(resource.Status.BlueGreen.Coordinates.Members) != 2 {
 		t.Fatalf("Blue/Green source separation was not preserved: %#v", resource.Status.BlueGreen)
@@ -114,7 +113,6 @@ func TestHandlersServeStaticHTMLAndSnapshotJSON(t *testing.T) {
 		"RDS Blue/Green inventory (AWS, slow)",
 		"Target SQL topology (fast)",
 		"Monitor coordinates",
-		"Start snapshot",
 		"Confirmed at",
 		"Target SQL observed",
 		"Metadata function observed",
@@ -244,14 +242,6 @@ func statusResource(name string) *v1alpha1.PgBouncerAurora {
 				Phase:                v1alpha1.BlueGreenCompleted,
 				DeploymentIdentifier: "bgd-test-1",
 				ConfirmedAt:          &now,
-				StartSnapshot: &v1alpha1.BlueGreenStartSnapshotStatus{
-					DeploymentIdentifier: "bgd-test-1", State: v1alpha1.BlueGreenSnapshotFrozen,
-					ObservedAt: &now, FrozenAt: &now,
-					Lanes: []v1alpha1.BlueGreenLaneSnapshotStatus{
-						{Lane: v1alpha1.BlueGreenLaneSource, Complete: true, ObservedAt: &now},
-						{Lane: v1alpha1.BlueGreenLaneTarget, Complete: true, ObservedAt: &now},
-					},
-				},
 				MetadataFunc: &v1alpha1.BlueGreenMetadataFuncStatus{
 					State: v1alpha1.BlueGreenMetadataFuncCompleted, RawStatus: "SWITCHOVER_COMPLETED", ObservedAt: &now,
 				},

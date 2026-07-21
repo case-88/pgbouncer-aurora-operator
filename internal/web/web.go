@@ -673,21 +673,13 @@ const statusHTML = `<!doctype html>
         return '<section class="section"><h3>Monitor coordinates</h3><div class="detail-meta">Health shows member / address.</div><table><thead><tr><th>Lane</th><th>Member</th><th>SQL role</th><th>DNS coordinate</th><th>Active coordinate</th><th>State</th><th>Health</th><th>Reachable</th><th>Observed</th></tr></thead><tbody>' + rows + '</tbody></table></section>';
       }
 
-      function snapshotSummary(snapshot) {
-        return array(object(snapshot).lanes).map(function (lane) {
-          return escapeHTML(value(lane.lane)) + ' ' + (lane.complete ? 'complete' : 'partial') + ' (' + array(lane.members).length + ')';
-        }).join('<br>') || '-';
-      }
 
       function renderBlueGreenControl(status) {
         status = object(status);
         var topology = object(status.topology);
         var blueGreen = object(status.blueGreen);
         var metadataFunc = object(blueGreen.metadataFunc);
-        var snapshot = object(blueGreen.startSnapshot);
         return '<section class="section"><h3>Blue/Green evidence and control</h3><div class="detail-meta">metadataFunc: ' + escapeHTML(value(metadataFunc.state)) + ' (' + escapeHTML(value(metadataFunc.rawStatus)) + ')</div><div class="cards">' +
-          card("Start snapshot", escapeHTML(value(snapshot.state)) + '<br><span class="detail-meta">' + snapshotSummary(snapshot) + '</span>', "large") +
-          card("Snapshot frozen", escapeHTML(formatTime(snapshot.frozenAt))) +
           card("Confirmed at", escapeHTML(formatTime(blueGreen.confirmedAt))) +
           card("Target SQL observed", escapeHTML(formatTime(object(blueGreen.targetDiscovery).observedAt))) +
           card("Metadata function observed", escapeHTML(formatTime(metadataFunc.observedAt))) +

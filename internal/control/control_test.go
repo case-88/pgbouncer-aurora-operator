@@ -6052,239 +6052,14 @@ func blueGreenStartSnapshotFixture() observe.Snapshot {
 	return s
 }
 
-func findStartSnapshotLane(t *testing.T, snapshot *v1alpha1.BlueGreenStartSnapshotStatus, lane v1alpha1.BlueGreenLane) v1alpha1.BlueGreenLaneSnapshotStatus {
-	t.Helper()
-	if snapshot == nil {
-		t.Fatal("start snapshot is nil")
-	}
-	for _, candidate := range snapshot.Lanes {
-		if candidate.Lane == lane {
-			return candidate
-		}
-	}
-	t.Fatalf("lane %q missing from %+v", lane, snapshot)
-	return v1alpha1.BlueGreenLaneSnapshotStatus{}
-}
 
-func startSnapshotMember(t *testing.T, lane v1alpha1.BlueGreenLaneSnapshotStatus, name string) v1alpha1.BlueGreenSnapshotMemberStatus {
-	t.Helper()
-	for _, member := range lane.Members {
-		if member.ObservedLabel == name {
-			return member
-		}
-	}
-	t.Fatalf("member %q missing from %+v", name, lane)
-	return v1alpha1.BlueGreenSnapshotMemberStatus{}
-}
 
-func TestBlueGreenPreparedBuildsChangeOnlyMutableStartSnapshot(t *testing.T) {
-	s := blueGreenStartSnapshotFixture()
-	first := Decide(s)
-	if first.Report.BlueGreen.Phase != v1alpha1.BlueGreenPrepared {
-		t.Fatalf("phase = %q, want Prepared", first.Report.BlueGreen.Phase)
-	}
-	snapshot := first.Report.BlueGreen.StartSnapshot
-	if snapshot == nil || snapshot.State != v1alpha1.BlueGreenSnapshotMutable || first.Report.BlueGreen.SnapshotIncomplete {
-		t.Fatalf("prepared start snapshot = %+v incomplete=%v", snapshot, first.Report.BlueGreen.SnapshotIncomplete)
-	}
-	for _, lane := range []v1alpha1.BlueGreenLane{v1alpha1.BlueGreenLaneSource, v1alpha1.BlueGreenLaneTarget} {
-		if got := findStartSnapshotLane(t, snapshot, lane); !got.Complete {
-			t.Fatalf("lane %q must be complete: %+v", lane, got)
-		}
-	}
-	if got := startSnapshotMember(t, findStartSnapshotLane(t, snapshot, v1alpha1.BlueGreenLaneTarget), "green-writer"); got.Role != v1alpha1.BlueGreenSQLRoleWriter || got.Address != "10.0.1.11" {
-		t.Fatalf("target writer snapshot = %+v", got)
-	}
-	if !reflect.DeepEqual(first.Report.Desired.Writer.Hosts, s.Published.Writer.Desired.BackendHosts) ||
-		!reflect.DeepEqual(first.Report.Desired.Reader.Hosts, s.Published.Reader.Desired.BackendHosts) {
-		t.Fatalf("start snapshot collection must not change wire: desired=%+v published=%+v", first.Report.Desired, s.Published)
-	}
 
-	s.Resource.Status = first.Report
-	s.Now = s.Now.Add(time.Second)
-	s.Discovery.ObservedAt = s.Now
-	s.BlueGreenTargetDiscovery.ObservedAt = s.Now
-	second := Decide(s)
-	if !reflect.DeepEqual(first.Report.BlueGreen.StartSnapshot, second.Report.BlueGreen.StartSnapshot) {
-		t.Fatalf("identical prepared facts must retain timestamps and avoid status churn:\nfirst=%+v\nsecond=%+v",
-			first.Report.BlueGreen.StartSnapshot, second.Report.BlueGreen.StartSnapshot)
-	}
-}
 
-func TestBlueGreenPreparedPartialObservationPreservesMutableSnapshot(t *testing.T) {
-	s := blueGreenStartSnapshotFixture()
-	first := Decide(s)
-	s.Resource.Status = first.Report
-	s.Now = s.Now.Add(time.Second)
-	s.SourceMonitor.Hosts["db-1"] = observe.HostCheck{
-		Reachable: true, Identity: "db-1", Address: "10.0.0.99", Port: 5432,
-	}
-	s.Monitor.Hosts["db-1"] = s.SourceMonitor.Hosts["db-1"]
-	delete(s.BlueGreenTargetMonitor.Hosts, "green-reader")
-	delete(s.Monitor.Hosts, "green-reader")
 
-	next := Decide(s)
-	if !reflect.DeepEqual(first.Report.BlueGreen.StartSnapshot, next.Report.BlueGreen.StartSnapshot) {
-		t.Fatalf("partial observation must preserve the previous complete mutable snapshot:\nfirst=%+v\nnext=%+v",
-			first.Report.BlueGreen.StartSnapshot, next.Report.BlueGreen.StartSnapshot)
-	}
-}
 
-func TestBlueGreenSuspectedFreezesPreviousPreparedSnapshot(t *testing.T) {
-	s := blueGreenStartSnapshotFixture()
-	prepared := Decide(s)
-	s.Resource.Status = prepared.Report
-	s.Now = s.Now.Add(time.Second)
-	changed := observe.HostCheck{
-		Reachable: true, ReadOnly: true, Identity: "db-1", Address: "10.0.0.99", Port: 5432,
-	}
-	s.SourceMonitor.Hosts["db-1"] = changed
-	s.Monitor.Hosts["db-1"] = changed
 
-	suspected := Decide(s)
-	got := suspected.Report.BlueGreen.StartSnapshot
-	if suspected.Report.BlueGreen.Phase != v1alpha1.BlueGreenSuspected || got == nil || got.State != v1alpha1.BlueGreenSnapshotTentative {
-		t.Fatalf("suspected snapshot = phase %q snapshot %+v", suspected.Report.BlueGreen.Phase, got)
-	}
-	if got.FrozenAt == nil || !got.FrozenAt.Time.Equal(s.Now) {
-		t.Fatalf("tentative freeze time = %v, want %v", got.FrozenAt, s.Now)
-	}
-	member := startSnapshotMember(t, findStartSnapshotLane(t, got, v1alpha1.BlueGreenLaneSource), "db-1")
-	if member.Address != "10.0.0.11" {
-		t.Fatalf("write-lock pass leaked into tentative baseline: %+v", member)
-	}
-}
 
-func TestBlueGreenSuspectedWithoutPreparedSnapshotIsIncomplete(t *testing.T) {
-	s := blueGreenStartSnapshotFixture()
-	locked := observe.HostCheck{
-		Reachable: true, ReadOnly: true, Identity: "db-1", Address: "10.0.0.99", Port: 5432,
-	}
-	s.SourceMonitor.Hosts["db-1"] = locked
-	s.Monitor.Hosts["db-1"] = locked
-
-	decision := Decide(s)
-	if decision.Report.BlueGreen.Phase != v1alpha1.BlueGreenSuspected ||
-		decision.Report.BlueGreen.StartSnapshot != nil || !decision.Report.BlueGreen.SnapshotIncomplete {
-		t.Fatalf("baseline-free suspicion must surface snapshot incomplete: %+v", decision.Report.BlueGreen)
-	}
-}
-
-func TestBlueGreenConfirmedPromotesTentativeWithoutRecollecting(t *testing.T) {
-	s := blueGreenStartSnapshotFixture()
-	prepared := Decide(s)
-	s.Resource.Status = prepared.Report
-	s.Now = s.Now.Add(time.Second)
-	locked := observe.HostCheck{
-		Reachable: true, ReadOnly: true, Identity: "db-1", Address: "10.0.0.99", Port: 5432,
-	}
-	s.SourceMonitor.Hosts["db-1"] = locked
-	s.Monitor.Hosts["db-1"] = locked
-	suspected := Decide(s)
-
-	s.Resource.Status = suspected.Report
-	s.Now = s.Now.Add(100 * time.Millisecond)
-	s.Discovery.ObservedAt = s.Now
-	s.BlueGreenTargetDiscovery.ObservedAt = s.Now
-	s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenInProgress}
-	confirmed := Decide(s)
-	got := confirmed.Report.BlueGreen.StartSnapshot
-	if got == nil || got.State != v1alpha1.BlueGreenSnapshotFrozen || confirmed.Report.BlueGreen.SnapshotIncomplete {
-		t.Fatalf("confirmed start snapshot = %+v incomplete=%v", got, confirmed.Report.BlueGreen.SnapshotIncomplete)
-	}
-	if got.FrozenAt == nil || suspected.Report.BlueGreen.StartSnapshot.FrozenAt == nil ||
-		!got.FrozenAt.Equal(suspected.Report.BlueGreen.StartSnapshot.FrozenAt) {
-		t.Fatalf("confirmed freeze must retain tentative instant: suspected=%v confirmed=%v",
-			suspected.Report.BlueGreen.StartSnapshot.FrozenAt, got.FrozenAt)
-	}
-	member := startSnapshotMember(t, findStartSnapshotLane(t, got, v1alpha1.BlueGreenLaneSource), "db-1")
-	if member.Address != "10.0.0.11" {
-		t.Fatalf("confirmed pass recollected the already locked source: %+v", member)
-	}
-
-	// A later pass represents an operator restart: only the durable report is
-	// carried forward while every current coordinate has changed. The frozen
-	// baseline must remain byte-for-byte stable for this deployment epoch.
-	s.Resource.Status = confirmed.Report
-	s.Now = s.Now.Add(time.Second)
-	s.SourceMonitor.Hosts["db-1"] = observe.HostCheck{
-		Reachable: true, Identity: "db-1", Address: "10.0.0.77", Port: 5432,
-	}
-	s.BlueGreenTargetMonitor.Hosts["green-writer"] = observe.HostCheck{
-		Reachable: true, Identity: "green-writer", Address: "10.0.1.77", Port: 5432, AddressVerified: true,
-	}
-	restarted := Decide(s)
-	if !reflect.DeepEqual(got, restarted.Report.BlueGreen.StartSnapshot) {
-		t.Fatalf("frozen snapshot changed after restart/current observation change:\nfirst=%+v\nrestarted=%+v",
-			got, restarted.Report.BlueGreen.StartSnapshot)
-	}
-}
-
-func TestBlueGreenImmediateRDSConfirmationFreezesPreparedSnapshot(t *testing.T) {
-	s := blueGreenStartSnapshotFixture()
-	prepared := Decide(s)
-	s.Resource.Status = prepared.Report
-	s.Now = s.Now.Add(time.Second)
-	s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: false}
-	s.RDS.Immediate = true
-	s.RDS.Outcome = observe.RDSOutcomeSuccess
-	s.RDS.ObservedAt = s.Now
-	s.RDS.BlueGreen.Status = blueGreenInProgress
-	// The confirmation pass already sees a changed source coordinate. It must
-	// not replace the last complete Prepared baseline.
-	s.SourceMonitor.Hosts["db-1"] = observe.HostCheck{
-		Reachable: true, ReadOnly: true, Identity: "db-1", Address: "10.0.0.99", Port: 5432,
-	}
-
-	confirmed := Decide(s)
-	got := confirmed.Report.BlueGreen.StartSnapshot
-	if got == nil || got.State != v1alpha1.BlueGreenSnapshotFrozen || confirmed.Report.BlueGreen.SnapshotIncomplete {
-		t.Fatalf("immediate RDS confirmation snapshot = %+v incomplete=%v phase=%q",
-			got, confirmed.Report.BlueGreen.SnapshotIncomplete, confirmed.Report.BlueGreen.Phase)
-	}
-	member := startSnapshotMember(t, findStartSnapshotLane(t, got, v1alpha1.BlueGreenLaneSource), "db-1")
-	if member.Address != "10.0.0.11" {
-		t.Fatalf("immediate RDS confirmation pass leaked into frozen baseline: %+v", member)
-	}
-}
-
-func TestBlueGreenGreenWriteOpenFreezesTentativeSnapshot(t *testing.T) {
-	s := blueGreenStartSnapshotFixture()
-	prepared := Decide(s)
-	s.Resource.Status = prepared.Report
-	s.Now = s.Now.Add(time.Second)
-	locked := observe.HostCheck{
-		Reachable: true, ReadOnly: true, Identity: "db-1", Address: "10.0.0.99", Port: 5432,
-	}
-	s.SourceMonitor.Hosts["db-1"] = locked
-	s.Monitor.Hosts["db-1"] = locked
-	suspected := Decide(s)
-
-	s.Resource.Status = suspected.Report
-	s.Now = s.Now.Add(100 * time.Millisecond)
-	s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
-	s.Discovery.MetadataFunc = observe.MetadataFuncCheck{}
-	writableGreen := s.BlueGreenTargetMonitor.Hosts["green-writer"]
-	writableGreen.ReadOnly = false
-	s.BlueGreenTargetMonitor.Hosts["green-writer"] = writableGreen
-	s.Monitor.Hosts["green-writer"] = writableGreen
-
-	confirmed := Decide(s)
-	got := confirmed.Report.BlueGreen.StartSnapshot
-	if got == nil || got.State != v1alpha1.BlueGreenSnapshotFrozen || confirmed.Report.BlueGreen.SnapshotIncomplete {
-		t.Fatalf("greenWriteOpen confirmation snapshot = %+v incomplete=%v phase=%q",
-			got, confirmed.Report.BlueGreen.SnapshotIncomplete, confirmed.Report.BlueGreen.Phase)
-	}
-	if got.FrozenAt == nil || suspected.Report.BlueGreen.StartSnapshot.FrozenAt == nil ||
-		!got.FrozenAt.Equal(suspected.Report.BlueGreen.StartSnapshot.FrozenAt) {
-		t.Fatalf("greenWriteOpen must promote the tentative freeze: suspected=%v confirmed=%v",
-			suspected.Report.BlueGreen.StartSnapshot.FrozenAt, got.FrozenAt)
-	}
-	member := startSnapshotMember(t, findStartSnapshotLane(t, got, v1alpha1.BlueGreenLaneSource), "db-1")
-	if member.Address != "10.0.0.11" {
-		t.Fatalf("greenWriteOpen pass leaked into frozen baseline: %+v", member)
-	}
-}
 
 func TestBlueGreenFalseSuspicionResumesMutableCollection(t *testing.T) {
 	s := blueGreenStartSnapshotFixture()
@@ -6305,13 +6080,8 @@ func TestBlueGreenFalseSuspicionResumesMutableCollection(t *testing.T) {
 	s.SourceMonitor.Hosts["db-1"] = cleared
 	s.Monitor.Hosts["db-1"] = cleared
 	next := Decide(s)
-	got := next.Report.BlueGreen.StartSnapshot
-	if next.Report.BlueGreen.Phase != v1alpha1.BlueGreenPrepared || got == nil || got.State != v1alpha1.BlueGreenSnapshotMutable || got.FrozenAt != nil {
-		t.Fatalf("false suspicion must resume mutable collection: phase=%q snapshot=%+v", next.Report.BlueGreen.Phase, got)
-	}
-	member := startSnapshotMember(t, findStartSnapshotLane(t, got, v1alpha1.BlueGreenLaneSource), "db-1")
-	if member.Address != "10.0.0.99" {
-		t.Fatalf("resumed mutable snapshot did not collect the current source: %+v", member)
+	if next.Report.BlueGreen.Phase != v1alpha1.BlueGreenPrepared {
+		t.Fatalf("false suspicion must resume Prepared: phase=%q", next.Report.BlueGreen.Phase)
 	}
 }
 
@@ -6336,19 +6106,11 @@ func TestBlueGreenFalseSuspicionPartialPassRetainsPreparedFacts(t *testing.T) {
 	delete(s.BlueGreenTargetMonitor.Hosts, "green-reader")
 	delete(s.Monitor.Hosts, "green-reader")
 	resumed := Decide(s)
-	baseline := resumed.Report.BlueGreen.StartSnapshot
-	if resumed.Report.BlueGreen.Phase != v1alpha1.BlueGreenPrepared || baseline == nil ||
-		baseline.State != v1alpha1.BlueGreenSnapshotMutable || baseline.FrozenAt != nil {
-		t.Fatalf("partial false-suspicion pass must retain mutable Prepared facts: phase=%q snapshot=%+v",
-			resumed.Report.BlueGreen.Phase, baseline)
-	}
-	member := startSnapshotMember(t, findStartSnapshotLane(t, baseline, v1alpha1.BlueGreenLaneSource), "db-1")
-	if member.Address != "10.0.0.11" {
-		t.Fatalf("partial pass replaced the last complete Prepared facts: %+v", member)
+	if resumed.Report.BlueGreen.Phase != v1alpha1.BlueGreenPrepared {
+		t.Fatalf("partial false-suspicion pass must retain Prepared: phase=%q", resumed.Report.BlueGreen.Phase)
 	}
 
-	// If a real switch starts before another complete Prepared pass, the valid
-	// retained baseline remains available instead of becoming incomplete.
+	// A real switch starting right after the partial resume still confirms.
 	s.Resource.Status = resumed.Report
 	s.Now = s.Now.Add(time.Second)
 	s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: false}
@@ -6357,25 +6119,11 @@ func TestBlueGreenFalseSuspicionPartialPassRetainsPreparedFacts(t *testing.T) {
 	s.RDS.ObservedAt = s.Now
 	s.RDS.BlueGreen.Status = blueGreenInProgress
 	confirmed := Decide(s)
-	if confirmed.Report.BlueGreen.StartSnapshot == nil ||
-		confirmed.Report.BlueGreen.StartSnapshot.State != v1alpha1.BlueGreenSnapshotFrozen ||
-		confirmed.Report.BlueGreen.SnapshotIncomplete {
-		t.Fatalf("confirmation after partial resume lost the valid baseline: %+v", confirmed.Report.BlueGreen)
+	if confirmed.Report.BlueGreen.Phase != v1alpha1.BlueGreenConfirmed {
+		t.Fatalf("confirmation after partial resume failed: %+v", confirmed.Report.BlueGreen.Phase)
 	}
 }
 
-func TestBlueGreenDirectConfirmationWithoutPriorSnapshotIsIncomplete(t *testing.T) {
-	s := blueGreenStartSnapshotFixture()
-	s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenInProgress}
-	decision := Decide(s)
-	if decision.Report.BlueGreen.StartSnapshot != nil || !decision.Report.BlueGreen.SnapshotIncomplete {
-		t.Fatalf("confirmation pass must not fabricate its current facts as the pre-switch baseline: %+v",
-			decision.Report.BlueGreen)
-	}
-	if decision.Report.BlueGreen.Phase == v1alpha1.BlueGreenPrepared || decision.Report.BlueGreen.Phase == v1alpha1.BlueGreenSuspected {
-		t.Fatalf("fixture must exercise a decisive phase, got %q", decision.Report.BlueGreen.Phase)
-	}
-}
 
 func TestBlueGreenCoordinatesColdStartUsesVerifiedIP(t *testing.T) {
 	s := blueGreenCoordinateFixture()

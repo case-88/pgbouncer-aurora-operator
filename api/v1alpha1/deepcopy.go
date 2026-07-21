@@ -370,28 +370,6 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 	if in.BlueGreen.ConfirmedAt != nil {
 		out.BlueGreen.ConfirmedAt = in.BlueGreen.ConfirmedAt.DeepCopy()
 	}
-	if in.BlueGreen.StartSnapshot != nil {
-		value := *in.BlueGreen.StartSnapshot
-		out.BlueGreen.StartSnapshot = &value
-		if in.BlueGreen.StartSnapshot.ObservedAt != nil {
-			out.BlueGreen.StartSnapshot.ObservedAt = in.BlueGreen.StartSnapshot.ObservedAt.DeepCopy()
-		}
-		if in.BlueGreen.StartSnapshot.FrozenAt != nil {
-			out.BlueGreen.StartSnapshot.FrozenAt = in.BlueGreen.StartSnapshot.FrozenAt.DeepCopy()
-		}
-		if in.BlueGreen.StartSnapshot.Lanes != nil {
-			out.BlueGreen.StartSnapshot.Lanes = make([]BlueGreenLaneSnapshotStatus, len(in.BlueGreen.StartSnapshot.Lanes))
-			copy(out.BlueGreen.StartSnapshot.Lanes, in.BlueGreen.StartSnapshot.Lanes)
-			for i := range out.BlueGreen.StartSnapshot.Lanes {
-				if in.BlueGreen.StartSnapshot.Lanes[i].ObservedAt != nil {
-					out.BlueGreen.StartSnapshot.Lanes[i].ObservedAt = in.BlueGreen.StartSnapshot.Lanes[i].ObservedAt.DeepCopy()
-				}
-				if in.BlueGreen.StartSnapshot.Lanes[i].Members != nil {
-					out.BlueGreen.StartSnapshot.Lanes[i].Members = append([]BlueGreenSnapshotMemberStatus(nil), in.BlueGreen.StartSnapshot.Lanes[i].Members...)
-				}
-			}
-		}
-	}
 	if in.BlueGreen.Coordinates != nil {
 		out.BlueGreen.Coordinates = &BlueGreenCoordinateSetStatus{}
 		out.BlueGreen.Coordinates.Members = make([]BlueGreenMemberCoordinateStatus, len(in.BlueGreen.Coordinates.Members))

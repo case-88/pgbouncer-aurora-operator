@@ -268,34 +268,12 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 
 func TestBlueGreenLifecycleStateSurvivesDeepCopyAndJSONRoundTrip(t *testing.T) {
 	observedAt := testMetaTime(0)
-	frozenAt := testMetaTime(time.Second)
 	firstObservedAt := testMetaTime(2 * time.Second)
 	gateSince := testMetaTime(3 * time.Second)
 	missingSince := testMetaTime(4 * time.Second)
 
 	original := &PgBouncerAurora{Status: PgBouncerAuroraStatus{BlueGreen: BlueGreenStatus{
 		DeploymentIdentifier: "bgd-1",
-		StartSnapshot: &BlueGreenStartSnapshotStatus{
-			DeploymentIdentifier: "bgd-1",
-			State:                BlueGreenSnapshotFrozen,
-			ObservedAt:           &observedAt,
-			FrozenAt:             &frozenAt,
-			Lanes: []BlueGreenLaneSnapshotStatus{{
-				Lane:       BlueGreenLaneTarget,
-				Complete:   true,
-				ObservedAt: &observedAt,
-				Members: []BlueGreenSnapshotMemberStatus{{
-					ObservedLabel:    "db-1-green",
-					Endpoint:         "db-1-green.example",
-					Address:          "192.0.2.10",
-					Port:             5432,
-					Role:             BlueGreenSQLRoleWriter,
-					Reachable:        true,
-					IdentityVerified: true,
-					AddressVerified:  true,
-				}},
-			}},
-		},
 		Coordinates: &BlueGreenCoordinateSetStatus{Members: []BlueGreenMemberCoordinateStatus{{
 			DeploymentIdentifier: "bgd-1",
 			Lane:                 BlueGreenLaneTarget,
@@ -339,16 +317,12 @@ func TestBlueGreenLifecycleStateSurvivesDeepCopyAndJSONRoundTrip(t *testing.T) {
 	}}}}
 
 	copied := original.DeepCopy()
-	original.Status.BlueGreen.StartSnapshot.Lanes[0].Members[0].ObservedLabel = "mutated"
 	original.Status.BlueGreen.Coordinates.Members[0].Candidate.Address = "192.0.2.99"
 	original.Status.BlueGreen.Coordinates.Members[0].Candidate.Gate.SucceedingSince = nil
 	original.Status.BlueGreen.Coordinates.Members[0].Missing.Count = 9
 	original.Status.RDS.BlueGreen.TargetInventory["db-1-green"] = RDSBlueGreenTargetMetadataStatus{DBI: "db-NEW"}
 
 	got := copied.Status.BlueGreen
-	if got.StartSnapshot.Lanes[0].Members[0].ObservedLabel != "db-1-green" {
-		t.Fatalf("start snapshot members leaked through DeepCopy")
-	}
 	if got.Coordinates.Members[0].Candidate.Address != "192.0.2.11" ||
 		got.Coordinates.Members[0].Candidate.Gate.SucceedingSince == nil {
 		t.Fatalf("candidate state leaked through DeepCopy: %#v", got.Coordinates.Members[0].Candidate)

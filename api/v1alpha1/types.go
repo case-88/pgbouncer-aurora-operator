@@ -636,18 +636,6 @@ const (
 	BlueGreenLaneTarget BlueGreenLane = "Target"
 )
 
-// BlueGreenSnapshotState describes the lifecycle of the deployment's single
-// start snapshot. Mutable is the latest complete Prepared observation,
-// Tentative is held from the first Suspected evidence, and Frozen is immutable
-// after a decisive switchover observation.
-// +kubebuilder:validation:Enum=Mutable;Tentative;Frozen
-type BlueGreenSnapshotState string
-
-const (
-	BlueGreenSnapshotMutable   BlueGreenSnapshotState = "Mutable"
-	BlueGreenSnapshotTentative BlueGreenSnapshotState = "Tentative"
-	BlueGreenSnapshotFrozen    BlueGreenSnapshotState = "Frozen"
-)
 
 // BlueGreenSQLRole is the role observed by SQL discovery in a start snapshot.
 // Current target roles remain owned by TargetDiscovery rather than coordinates.
@@ -776,13 +764,6 @@ type BlueGreenStatus struct {
 	CommittedCoordinate string              `json:"committedCoordinate,omitempty"`
 	ReturnMode          BlueGreenReturnMode `json:"returnMode,omitempty"`
 	SwitchedAt          *metav1.Time        `json:"switchedAt,omitempty"`
-	// StartSnapshot is the one deployment-scoped baseline. State changes its
-	// mutability; the snapshot is not copied into three parallel projections.
-	StartSnapshot *BlueGreenStartSnapshotStatus `json:"startSnapshot,omitempty"`
-	// SnapshotIncomplete is set when a switchover is already decisive but no
-	// complete pre-switch snapshot can be recovered. Current facts must not be
-	// copied backward to fabricate that baseline.
-	SnapshotIncomplete bool `json:"snapshotIncomplete,omitempty"`
 	// BlockedReason explains a safety hold that the display phase alone cannot.
 	BlockedReason string `json:"blockedReason,omitempty"`
 	// Coordinates holds source/target member routing state keyed logically by
@@ -803,42 +784,8 @@ type BlueGreenStatus struct {
 	TargetDiscovery *BlueGreenTargetDiscoveryStatus `json:"targetDiscovery,omitempty"`
 }
 
-// BlueGreenStartSnapshotStatus is the prepared topology/IP baseline for one
-// deployment epoch. FrozenAt records when mutable collection stopped; a
-// Tentative snapshot keeps that same instant when later promoted to Frozen.
-type BlueGreenStartSnapshotStatus struct {
-	DeploymentIdentifier string                        `json:"deploymentIdentifier"`
-	State                BlueGreenSnapshotState        `json:"state"`
-	ObservedAt           *metav1.Time                  `json:"observedAt,omitempty"`
-	FrozenAt             *metav1.Time                  `json:"frozenAt,omitempty"`
-	Lanes                []BlueGreenLaneSnapshotStatus `json:"lanes,omitempty"`
-}
 
-// BlueGreenLaneSnapshotStatus is one complete or partial SQL/monitor lane in
-// the start snapshot. A snapshot may be frozen only from the latest complete
-// source and target observations; partial lanes remain diagnostic only.
-type BlueGreenLaneSnapshotStatus struct {
-	Lane       BlueGreenLane                   `json:"lane"`
-	Complete   bool                            `json:"complete,omitempty"`
-	ObservedAt *metav1.Time                    `json:"observedAt,omitempty"`
-	Members    []BlueGreenSnapshotMemberStatus `json:"members,omitempty"`
-}
 
-// BlueGreenSnapshotMemberStatus records the role and verified connection fact
-// seen before the switch. DBI and AWS source/target relations are deliberately
-// absent because they are metadata, not control identity.
-type BlueGreenSnapshotMemberStatus struct {
-	ObservedLabel    string           `json:"observedLabel"`
-	Endpoint         string           `json:"endpoint,omitempty"`
-	Address          string           `json:"address,omitempty"`
-	Port             int32            `json:"port,omitempty"`
-	Role             BlueGreenSQLRole `json:"role"`
-	Reachable        bool             `json:"reachable,omitempty"`
-	IdentityVerified bool             `json:"identityVerified,omitempty"`
-	AddressVerified  bool             `json:"addressVerified,omitempty"`
-	ReadOnly         bool             `json:"readOnly,omitempty"`
-	InRecovery       bool             `json:"inRecovery,omitempty"`
-}
 
 // BlueGreenTargetDiscoveryStatus is the last successful target-cluster SQL
 // topology observation. DeploymentIdentifier prevents a previous deployment's

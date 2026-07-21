@@ -106,8 +106,6 @@ func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict) v1alpha1.BlueGreen
 		Source:                            bg.Source,
 		CommittedCoordinate:               bg.Committed,
 		ReturnMode:                        bg.ReturnMode,
-		StartSnapshot:                     copyStartSnapshot(bg.StartSnapshot),
-		SnapshotIncomplete:                bg.SnapshotIncomplete,
 		BlockedReason:                     bg.BlockedReason,
 		Coordinates:                       copyCoordinateSet(bg.Coordinates),
 		ImmediateAttempt:                  bg.ImmediateAttempt,

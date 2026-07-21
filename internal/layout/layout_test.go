@@ -193,7 +193,6 @@ func TestCRDContainsBlueGreenLifecycleSchema(t *testing.T) {
 		t.Fatalf("read generated CRD: %v", err)
 	}
 	for _, field := range [][]byte{
-		[]byte("startSnapshot:"),
 		[]byte("coordinates:"),
 		[]byte("targetInventory:"),
 		[]byte("sourceName:"),
