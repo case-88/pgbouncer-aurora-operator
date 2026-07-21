@@ -394,7 +394,6 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 				missing := *input.Missing
 				output.Missing = &missing
 			}
-			output.WriterRoleGate = copyWriterRoleGate(input.WriterRoleGate)
 		}
 	}
 	if in.BlueGreen.ImmediateAttempt != nil {
@@ -538,19 +537,6 @@ func copyCandidateGate(in BlueGreenCandidateGateStatus) BlueGreenCandidateGateSt
 	return out
 }
 
-func copyWriterRoleGate(in BlueGreenWriterRoleGateStatus) BlueGreenWriterRoleGateStatus {
-	out := in
-	if in.WritableSince != nil {
-		out.WritableSince = in.WritableSince.DeepCopy()
-	}
-	if in.NonWritableSince != nil {
-		out.NonWritableSince = in.NonWritableSince.DeepCopy()
-	}
-	if in.LastObservedAt != nil {
-		out.LastObservedAt = in.LastObservedAt.DeepCopy()
-	}
-	return out
-}
 
 func copyStringSlice(in []string) []string {
 	if in == nil {

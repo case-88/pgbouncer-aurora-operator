@@ -858,7 +858,6 @@ type BlueGreenMemberCoordinateStatus struct {
 	AddressHealth  InstanceHealthStatus                `json:"addressHealth,omitempty"`
 	Candidate      *BlueGreenCoordinateCandidateStatus `json:"candidate,omitempty"`
 	Missing        *BlueGreenMissingStatus             `json:"missing,omitempty"`
-	WriterRoleGate BlueGreenWriterRoleGateStatus       `json:"writerRoleGate,omitempty"`
 }
 
 // BlueGreenCoordinateCandidateStatus is a newly verified IP proposal while an
@@ -895,17 +894,6 @@ type BlueGreenMissingStatus struct {
 	Count     int32       `json:"count,omitempty"`
 	Since     metav1.Time `json:"since"`
 	Confirmed bool        `json:"confirmed,omitempty"`
-}
-
-// BlueGreenWriterRoleGateStatus separates physical health from writer role.
-// A reachable read-only former writer can be healthy while NonWritableStreak
-// advances, allowing a target-side writer handoff without waiting for failure.
-type BlueGreenWriterRoleGateStatus struct {
-	WritableStreak    int32        `json:"writableStreak,omitempty"`
-	NonWritableStreak int32        `json:"nonWritableStreak,omitempty"`
-	WritableSince     *metav1.Time `json:"writableSince,omitempty"`
-	NonWritableSince  *metav1.Time `json:"nonWritableSince,omitempty"`
-	LastObservedAt    *metav1.Time `json:"lastObservedAt,omitempty"`
 }
 
 // ReaderSetStatus projects reader add/delete progress.

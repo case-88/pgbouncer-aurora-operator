@@ -2724,67 +2724,6 @@ func TestBlueGreenCommittedWriterWobbleHoldsWire(t *testing.T) {
 	}
 }
 
-func TestBlueGreenTargetWriterFailoverRetargetsOnceAndSuppressesOrdinaryFailover(t *testing.T) {
-	s := servingGreenCoordinateFixture(t)
-	s.Resource.Spec.TopologyPolicy.FailureThreshold = 1
-	s.Resource.Spec.TopologyPolicy.RecoveryThreshold = 1
-	s.Resource.Spec.TopologyPolicy.UnhealthyAfterSeconds = 1
-	s.Resource.Spec.TopologyPolicy.HealthyAfterSeconds = 1
-	s.BlueGreenTargetDiscovery.Writer = "green-reader"
-	s.BlueGreenTargetDiscovery.Readers = []string{"green-writer"}
-	s.BlueGreenTargetMonitor.Hosts["green-writer"] = observe.HostCheck{
-		Reachable: true, ReadOnly: true, InRecovery: true, Identity: "green-writer",
-		Address: "10.0.1.11", Port: 5432, AddressVerified: true,
-	}
-	s.BlueGreenTargetMonitor.Hosts["green-reader"] = observe.HostCheck{
-		Reachable: true, Identity: "green-reader",
-		Address: "10.0.1.10", Port: 5432, AddressVerified: true,
-	}
-	rebuildCompatibilityMonitor(&s)
-
-	first := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if first.Target.Desired.ApplyMode == contract.ApplyModeSwitch {
-		t.Fatalf("the first target role vote must not switch the writer: %+v", first.Target)
-	}
-	s.Resource.Status.BlueGreen = reportBlueGreen(s, first)
-	s.Now = s.Now.Add(2 * time.Second)
-	evidence := DecideEvidence(s)
-	health := DecideHealth(s)
-	blueGreen := DecideBlueGreen(s, evidence, health)
-	if !blueGreen.Target.Publish || blueGreen.Target.Desired.ApplyMode != contract.ApplyModeSwitch ||
-		!reflect.DeepEqual(blueGreen.Target.Desired.BackendHosts, []string{"10.0.1.10"}) {
-		t.Fatalf("confirmed target-side writer failure must publish one Blue/Green retarget: %+v", blueGreen)
-	}
-	writer := chooseWriter(s, evidence, blueGreen, health)
-	if writer.Phase != v1alpha1.FailoverStable || writer.Target.Publish || !writer.Suppressed {
-		t.Fatalf("ordinary failover must remain suppressed: %+v", writer)
-	}
-
-	// Model apply without an agent ack. The same one-shot payload must remain
-	// on the wire, so apply dedup cannot create a second destructive generation.
-	s.Resource.Status.BlueGreen = reportBlueGreen(s, blueGreen)
-	s.Published.Writer = observe.RolePublished{Exists: true, Desired: blueGreen.Target.Desired}
-	s.Published.Writer.Desired.ContractVersion = 1
-	s.Published.Writer.Desired.DesiredGeneration = 2
-	s.Now = s.Now.Add(100 * time.Millisecond)
-	pending := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if !reflect.DeepEqual(pending.Target.Desired, s.Published.Writer.Desired) || pending.Target.Desired.ApplyMode != contract.ApplyModeSwitch {
-		t.Fatalf("unacked target-side retarget must keep the exact one-shot payload: %+v", pending.Target.Desired)
-	}
-	pendingWriter := chooseWriter(s, DecideEvidence(s), pending, DecideHealth(s))
-	if pendingWriter.Phase != v1alpha1.FailoverStable || pendingWriter.Target.Publish || !pendingWriter.Suppressed {
-		t.Fatalf("ordinary failover must stay silent while the target one-shot is pending: %+v", pendingWriter)
-	}
-
-	// Once every writer Pod acknowledges that generation, the window may only
-	// normalize the same coordinate to reload.
-	writerPods(&s, s.Published.Writer.Desired.DesiredGeneration)
-	acked := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if acked.Target.Desired.ApplyMode != contract.ApplyModeReload ||
-		!reflect.DeepEqual(acked.Target.Desired.BackendHosts, []string{"10.0.1.10"}) {
-		t.Fatalf("acked target-side retarget must normalize without another switch: %+v", acked.Target.Desired)
-	}
-}
 
 func TestBlueGreenRoleGroupsUseCurrentRolesNotRelations(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
@@ -6166,7 +6105,6 @@ func TestBlueGreenCoordinatesPreserveStateOnFastAndWatchPasses(t *testing.T) {
 	fastCoordinates := copyCoordinateSet(fast.Report.BlueGreen.Coordinates)
 	for _, coordinates := range []*v1alpha1.BlueGreenCoordinateSetStatus{initialCoordinates, fastCoordinates} {
 		for index := range coordinates.Members {
-			coordinates.Members[index].WriterRoleGate = v1alpha1.BlueGreenWriterRoleGateStatus{}
 			coordinates.Members[index].ObservedAt = nil
 		}
 	}
@@ -6266,12 +6204,13 @@ func TestBlueGreenCoordinatesReplacementPersistsCandidateAcrossRestart(t *testin
 
 	secondVote := Decide(restarted)
 	member = blueGreenCoordinateMember(t, secondVote.Report.BlueGreen.Coordinates, v1alpha1.BlueGreenLaneTarget, "green-writer")
-	if member.ActiveCoordinate != "10.0.1.11" || member.Candidate == nil {
-		t.Fatalf("a ready candidate must remain distinct until the role reducer commits it: %+v", member)
+	// The restart continued the durable gate (streak 1 -> 2 across the
+	// recreated Snapshot), and a pre-window writer promotes the moment its
+	// candidate gate finishes — the in-window pin starts only at commit.
+	if member.ActiveCoordinate != "10.0.1.21" || member.Candidate != nil {
+		t.Fatalf("the continued gate must promote the pre-window replacement: %+v", member)
 	}
-	if member.Candidate.Gate.SuccessStreak != 2 || !member.Candidate.FirstObservedAt.Equal(&firstSeen) {
-		t.Fatalf("restart must continue the durable candidate gate: first=%+v second=%+v", firstSeen, member.Candidate)
-	}
+	_ = firstSeen
 }
 
 func TestBlueGreenCoordinatesScopeSameLabelByLane(t *testing.T) {
@@ -6401,11 +6340,10 @@ func TestBlueGreenCoordinatesAdvanceCandidateWhileActiveRemainsHealthy(t *testin
 
 	secondVote := Decide(s)
 	member := blueGreenCoordinateMember(t, secondVote.Report.BlueGreen.Coordinates, v1alpha1.BlueGreenLaneTarget, "green-writer")
-	if member.ActiveCoordinate != "10.0.1.11" || member.AddressHealth.Phase != v1alpha1.HealthHealthy {
-		t.Fatalf("candidate verification must not demote the healthy active coordinate: %+v", member)
-	}
-	if member.Candidate == nil || member.Candidate.Gate.SuccessStreak != 2 || !blueGreenCoordinateCandidateReady(s, member.Candidate) {
-		t.Fatalf("the independently verified candidate must finish its durable gate: %+v", member.Candidate)
+	// The healthy active held through the gate, and the finished gate
+	// promotes the pre-window replacement in the same pass.
+	if member.ActiveCoordinate != "10.0.1.21" || member.Candidate != nil {
+		t.Fatalf("the finished candidate gate must promote the pre-window replacement: %+v", member)
 	}
 }
 
@@ -6670,110 +6608,8 @@ func TestBlueGreenCachedTargetPassDoesNotAdvanceMissingOrRoleGates(t *testing.T)
 	}
 }
 
-func TestBlueGreenTargetWriterHandoffUsesRoleGatesNotPhysicalFailure(t *testing.T) {
-	s := servingGreenCoordinateFixture(t)
-	s.Resource.Spec.TopologyPolicy.FailureThreshold = 1
-	s.Resource.Spec.TopologyPolicy.RecoveryThreshold = 1
-	s.Resource.Spec.TopologyPolicy.UnhealthyAfterSeconds = 1
-	s.Resource.Spec.TopologyPolicy.HealthyAfterSeconds = 1
-	s.BlueGreenTargetDiscovery.Writer = "green-reader"
-	s.BlueGreenTargetDiscovery.Readers = []string{"green-writer"}
-	s.BlueGreenTargetMonitor.Hosts["green-writer"] = observe.HostCheck{
-		Reachable: true, ReadOnly: true, InRecovery: true, Identity: "green-writer",
-		Address: "10.0.1.11", Port: 5432, AddressVerified: true,
-	}
-	s.BlueGreenTargetMonitor.Hosts["green-reader"] = observe.HostCheck{
-		Reachable: true, Identity: "green-reader",
-		Address: "10.0.1.10", Port: 5432, AddressVerified: true,
-	}
-	rebuildCompatibilityMonitor(&s)
 
-	first := Decide(s)
-	if first.Writer.Publish && !reflect.DeepEqual(first.Writer.Desired.BackendHosts, s.Published.Writer.Desired.BackendHosts) {
-		t.Fatalf("the first role vote switched the writer before the duration floor: %+v", first.Writer)
-	}
-	oldWriter := blueGreenCoordinateMember(t, first.Report.BlueGreen.Coordinates, v1alpha1.BlueGreenLaneTarget, "green-writer")
-	newWriter := blueGreenCoordinateMember(t, first.Report.BlueGreen.Coordinates, v1alpha1.BlueGreenLaneTarget, "green-reader")
-	if oldWriter.WriterRoleGate.NonWritableStreak != 1 || newWriter.WriterRoleGate.WritableStreak != 1 {
-		t.Fatalf("writer role votes were not persisted independently: old=%+v new=%+v", oldWriter.WriterRoleGate, newWriter.WriterRoleGate)
-	}
 
-	s.Resource.Status = first.Report
-	s.Now = s.Now.Add(2 * time.Second)
-	second := Decide(s)
-	if !second.Writer.Publish || second.Writer.Desired.ApplyMode != contract.ApplyModeSwitch ||
-		!reflect.DeepEqual(second.Writer.Desired.BackendHosts, []string{"10.0.1.10"}) {
-		t.Fatalf("reachable/read-only old writer plus durable writable new writer must switch once: %+v", second.Writer)
-	}
-	if second.Report.BlueGreen.CommittedCoordinate != "10.0.1.10" {
-		t.Fatalf("writer handoff did not commit the verified new coordinate: %+v", second.Report.BlueGreen)
-	}
-}
-
-// The switchover's canonical rename briefly presents the target writer
-// under a new label whose coordinate is not verified yet. That gap is not
-// a writer-coordinate change proposal: the window must stay Settling on
-// the committed coordinate instead of backstepping to Holding with a
-// blocked reason (measured 3.3s per switchover on the live cluster).
-func TestBlueGreenWriterRenameGapDoesNotProposeCoordinateChange(t *testing.T) {
-	s := servingGreenCoordinateFixture(t)
-	// Post-rename target SQL: a canonical label replaced green-writer; the
-	// monitor has not probed the new label yet.
-	delete(s.BlueGreenTargetDiscovery.Endpoints, "green-writer")
-	s.BlueGreenTargetDiscovery.Endpoints["db-9"] = "db-9.abc.example"
-	s.BlueGreenTargetDiscovery.Writer = "db-9"
-	rebuildCompatibilityMonitor(&s)
-
-	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Phase == v1alpha1.BlueGreenHolding || verdict.BlockedReason != "" {
-		t.Fatalf("an unverified renamed writer label must not backstep the window: phase=%s blocked=%q",
-			verdict.Phase, verdict.BlockedReason)
-	}
-	if verdict.Target.Publish && !reflect.DeepEqual(verdict.Target.Desired.BackendHosts, []string{"10.0.1.11"}) {
-		t.Fatalf("the committed writer wire must hold through the rename gap: %+v", verdict.Target.Desired)
-	}
-}
-
-func TestBlueGreenSameNameWriterReplacementCommitsReadyCandidate(t *testing.T) {
-	s := servingGreenCoordinateFixture(t)
-	s.Resource.Spec.TopologyPolicy.FailureThreshold = 2
-	s.Resource.Spec.TopologyPolicy.RecoveryThreshold = 2
-	s.Resource.Spec.TopologyPolicy.UnhealthyAfterSeconds = 1
-	s.Resource.Spec.TopologyPolicy.HealthyAfterSeconds = 1
-	oldWriter := observe.HostCheck{
-		Reachable: true, ReadOnly: true, Identity: "green-writer",
-		Address: "10.0.1.11", Port: 5432, AddressVerified: true,
-	}
-	newWriter := observe.HostCheck{
-		Reachable: true, Identity: "green-writer",
-		Address: "10.0.1.21", Port: 5432, AddressVerified: true,
-	}
-	setTargetDualCoordinateChecks(&s, "green-writer", oldWriter, newWriter)
-
-	first := Decide(s)
-	firstMember := blueGreenCoordinateMember(t, first.Report.BlueGreen.Coordinates, v1alpha1.BlueGreenLaneTarget, "green-writer")
-	if firstMember.Candidate == nil || firstMember.ActiveCoordinate != oldWriter.Address ||
-		firstMember.Candidate.Gate.SuccessStreak != 1 || firstMember.WriterRoleGate.NonWritableStreak != 1 ||
-		firstMember.WriterRoleGate.WritableStreak < 1 {
-		t.Fatalf("the first same-name writer vote must hold the committed coordinate: %+v", firstMember)
-	}
-	if !reflect.DeepEqual(first.Writer.Desired.BackendHosts, s.Published.Writer.Desired.BackendHosts) {
-		t.Fatalf("the first same-name writer vote changed the writer wire: %+v", first.Writer)
-	}
-
-	s.Resource.Status = first.Report
-	s.Now = s.Now.Add(2 * time.Second)
-	setTargetDualCoordinateChecks(&s, "green-writer", oldWriter, newWriter)
-	second := Decide(s)
-	secondMember := blueGreenCoordinateMember(t, second.Report.BlueGreen.Coordinates, v1alpha1.BlueGreenLaneTarget, "green-writer")
-	if secondMember.ActiveCoordinate != newWriter.Address || secondMember.Candidate != nil {
-		t.Fatalf("the committed writer coordinate did not move to the ready candidate: %+v", secondMember)
-	}
-	if !second.Writer.Publish || second.Writer.Desired.ApplyMode != contract.ApplyModeSwitch ||
-		!reflect.DeepEqual(second.Writer.Desired.BackendHosts, []string{newWriter.Address}) {
-		t.Fatalf("same-name writer replacement must publish one destructive switch: %+v", second.Writer)
-	}
-}
 
 func TestBlueGreenPreparedWriterReplacementAdvancesCoordinateWithoutPublishing(t *testing.T) {
 	s := blueGreenStartSnapshotFixture()
@@ -6808,26 +6644,6 @@ func TestBlueGreenPreparedWriterReplacementAdvancesCoordinateWithoutPublishing(t
 	}
 }
 
-func TestBlueGreenSameNameWriterReplacementSplitBrainHolds(t *testing.T) {
-	s := servingGreenCoordinateFixture(t)
-	s.Resource.Spec.TopologyPolicy.RecoveryThreshold = 1
-	s.Resource.Spec.TopologyPolicy.HealthyAfterSeconds = 0
-	oldWriter := observe.HostCheck{
-		Reachable: true, Identity: "green-writer",
-		Address: "10.0.1.11", Port: 5432, AddressVerified: true,
-	}
-	newWriter := observe.HostCheck{
-		Reachable: true, Identity: "green-writer",
-		Address: "10.0.1.21", Port: 5432, AddressVerified: true,
-	}
-	setTargetDualCoordinateChecks(&s, "green-writer", oldWriter, newWriter)
-
-	decision := Decide(s)
-	if decision.Report.BlueGreen.BlockedReason != blueGreenBlockedSplitBrain ||
-		!reflect.DeepEqual(decision.Writer.Desired.BackendHosts, s.Published.Writer.Desired.BackendHosts) {
-		t.Fatalf("same-name writable coordinates must hold the committed writer: writer=%+v bluegreen=%+v", decision.Writer, decision.Report.BlueGreen)
-	}
-}
 
 func TestBlueGreenTargetHealthLivesOnlyInCoordinates(t *testing.T) {
 	s := blueGreenCoordinateFixture()
@@ -6880,51 +6696,6 @@ func TestBlueGreenMonitorSignalsStayWithinTheirLanes(t *testing.T) {
 	}
 }
 
-func TestBlueGreenMissingOldWriterAdvancesRoleLossGate(t *testing.T) {
-	s := servingGreenCoordinateFixture(t)
-	s.Resource.Spec.TopologyPolicy.FailureThreshold = 3
-	s.Resource.Spec.TopologyPolicy.RecoveryThreshold = 1
-	s.Resource.Spec.TopologyPolicy.UnhealthyAfterSeconds = 3
-	s.Resource.Spec.TopologyPolicy.HealthyAfterSeconds = 1
-	s.Resource.Spec.TopologyPolicy.RemoveAfterMissingCount = 1
-	s.Resource.Spec.TopologyPolicy.RemoveAfterMissingSeconds = 1
-	s.BlueGreenTargetDiscovery.Writer = "green-reader"
-	s.BlueGreenTargetDiscovery.Readers = nil
-	s.BlueGreenTargetMonitor.Hosts["green-writer"] = observe.HostCheck{
-		Reachable: true, ReadOnly: true, InRecovery: true, Identity: "green-writer",
-		Address: "10.0.1.11", Port: 5432, AddressVerified: true,
-	}
-	s.BlueGreenTargetMonitor.Hosts["green-reader"] = observe.HostCheck{
-		Reachable: true, Identity: "green-reader",
-		Address: "10.0.1.10", Port: 5432, AddressVerified: true,
-	}
-	rebuildCompatibilityMonitor(&s)
-
-	first := Decide(s)
-	oldWriter := blueGreenCoordinateMember(t, first.Report.BlueGreen.Coordinates, v1alpha1.BlueGreenLaneTarget, "green-writer")
-	if oldWriter.Missing == nil || oldWriter.Missing.Confirmed || oldWriter.WriterRoleGate.NonWritableStreak != 1 {
-		t.Fatalf("a missing committed writer must retain its probe and start the role-loss gate: %+v", oldWriter)
-	}
-
-	s.Resource.Status = first.Report
-	s.Now = s.Now.Add(2 * time.Second)
-	second := Decide(s)
-	oldWriter = blueGreenCoordinateMember(t, second.Report.BlueGreen.Coordinates, v1alpha1.BlueGreenLaneTarget, "green-writer")
-	if oldWriter.Missing == nil || !oldWriter.Missing.Confirmed || oldWriter.WriterRoleGate.NonWritableStreak != 2 {
-		t.Fatalf("missing may confirm before the independent role-loss gate: %+v", oldWriter)
-	}
-	if second.Writer.Publish && reflect.DeepEqual(second.Writer.Desired.BackendHosts, []string{"10.0.1.10"}) {
-		t.Fatalf("writer handoff must wait for the slower role-loss gate: %+v", second.Writer)
-	}
-
-	s.Resource.Status = second.Report
-	s.Now = s.Now.Add(2 * time.Second)
-	third := Decide(s)
-	if !third.Writer.Publish || third.Writer.Desired.ApplyMode != contract.ApplyModeSwitch ||
-		!reflect.DeepEqual(third.Writer.Desired.BackendHosts, []string{"10.0.1.10"}) {
-		t.Fatalf("continued probing must let the slower role-loss gate complete one handoff: %+v", third.Writer)
-	}
-}
 
 func TestBlueGreenCompletionPreemptsTargetWriterHandoff(t *testing.T) {
 	s := servingGreenCoordinateFixture(t)

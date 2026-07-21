@@ -411,9 +411,6 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 			Detail:  "The blue/green safety gate changed its durable hold reason.",
 			Attrs:   []any{"from", prior.BlueGreen.BlockedReason, "to", next.BlueGreen.BlockedReason},
 		}
-		if next.BlueGreen.BlockedReason == blueGreenBlockedSplitBrain {
-			event.Err = errors.New(next.BlueGreen.BlockedReason)
-		}
 		events = append(events, event)
 	}
 	if !metadataFuncStatusEqual(prior.BlueGreen.MetadataFunc, next.BlueGreen.MetadataFunc) && next.BlueGreen.MetadataFunc != nil {
