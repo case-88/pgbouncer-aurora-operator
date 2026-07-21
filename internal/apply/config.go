@@ -37,6 +37,10 @@ type PublishReport struct {
 	// Published is true when a new generation was actually written;
 	// false means the existing payload already matched.
 	Published bool
+	// Normalize is true when this publish only erased an acked one-shot
+	// command (the hosts stayed put): the agent acks the generation and
+	// skips the RELOAD while the rendered config is unchanged.
+	Normalize bool
 }
 
 // PublishDesired writes one role's desired payload into its ConfigMap.
@@ -129,7 +133,11 @@ func PublishDesired(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncer
 	} else if err := c.Create(ctx, next); err != nil {
 		return PublishReport{}, fmt.Errorf("create desired configmap %s: %w", name, err)
 	}
-	return PublishReport{Generation: desired.DesiredGeneration, Published: true}, nil
+	return PublishReport{
+		Generation: desired.DesiredGeneration,
+		Published:  true,
+		Normalize:  desired.SkipReloadAfterGeneration != 0,
+	}, nil
 }
 
 // samePayload compares everything except the generation: an identical

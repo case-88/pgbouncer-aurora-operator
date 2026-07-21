@@ -296,6 +296,9 @@ func TestPublishDesiredMarksOnlyOneShotNormalizationForReloadSkip(t *testing.T) 
 	if err != nil || !first.Published || first.Generation != 1 {
 		t.Fatalf("publish switch = %+v, %v", first, err)
 	}
+	if first.Normalize {
+		t.Fatalf("a one-shot command publish must not report normalize: %+v", first)
+	}
 
 	normalized := switchDesired
 	normalized.ApplyMode = contract.ApplyModeReload
@@ -305,6 +308,9 @@ func TestPublishDesiredMarksOnlyOneShotNormalizationForReloadSkip(t *testing.T) 
 	second, err := PublishDesired(ctx, c, cr, normalized, time.Unix(2000, 0))
 	if err != nil || !second.Published || second.Generation != 2 {
 		t.Fatalf("publish normalization = %+v, %v", second, err)
+	}
+	if !second.Normalize {
+		t.Fatalf("the one-shot normalization must report normalize: %+v", second)
 	}
 	published := readPublishedDesired(t, ctx, c, contract.RoleWriter)
 	if published.SkipReloadAfterGeneration != 1 {
@@ -323,6 +329,9 @@ func TestPublishDesiredMarksOnlyOneShotNormalizationForReloadSkip(t *testing.T) 
 	third, err := PublishDesired(ctx, c, cr, changed, time.Unix(4000, 0))
 	if err != nil || !third.Published || third.Generation != 3 {
 		t.Fatalf("publish real config change = %+v, %v", third, err)
+	}
+	if third.Normalize {
+		t.Fatalf("a real config change must not report normalize: %+v", third)
 	}
 	published = readPublishedDesired(t, ctx, c, contract.RoleWriter)
 	if published.SkipReloadAfterGeneration != 0 {
