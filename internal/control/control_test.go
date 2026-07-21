@@ -5016,12 +5016,24 @@ func TestMetadataFuncEventsAreChangeOnly(t *testing.T) {
 
 	s.Resource.Status = completed
 	failed := completed
+	failed.BlueGreen.DeploymentIdentifier = "bgd-test-1"
 	failed.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
 		State: v1alpha1.BlueGreenMetadataFuncError, Error: "permission denied",
 	}
 	events = reportChangeEvents(s, failed, false)
 	if len(events) != 1 || events[0].Err == nil {
 		t.Fatalf("the first metadataFunc error must emit one ERROR event: %#v", events)
+	}
+	// Without a known deployment the same error is the normal post-deletion
+	// steady state: the transition stays informational.
+	quietFailed := completed
+	quietFailed.BlueGreen.DeploymentIdentifier = ""
+	quietFailed.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
+		State: v1alpha1.BlueGreenMetadataFuncError, Error: "metadata gone",
+	}
+	events = reportChangeEvents(s, quietFailed, false)
+	if len(events) != 1 || events[0].Err != nil {
+		t.Fatalf("a metadata error without a deployment must stay INFO: %#v", events)
 	}
 	s.Resource.Status = failed
 	if events := reportChangeEvents(s, failed, false); len(events) != 0 {

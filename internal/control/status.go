@@ -427,7 +427,12 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 			Detail:  "The live SQL metadata function returned a different switchover state.",
 			Attrs:   []any{"rawStatus", next.BlueGreen.MetadataFunc.RawStatus},
 		}
-		if next.BlueGreen.MetadataFunc.State == v1alpha1.BlueGreenMetadataFuncError {
+		// A metadata error matters only while a deployment is known: after
+		// the deployment is deleted, Aurora clears the switchover metadata
+		// and the function errors on every call — a normal steady state, so
+		// the transition stays an INFO line instead of an ERROR.
+		if next.BlueGreen.MetadataFunc.State == v1alpha1.BlueGreenMetadataFuncError &&
+			next.BlueGreen.DeploymentIdentifier != "" {
 			event.Err = errors.New(next.BlueGreen.MetadataFunc.Error)
 		}
 		events = append(events, event)
