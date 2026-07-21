@@ -1991,7 +1991,7 @@ func TestSoleReaderWaitsForNewerDiscoveryBeforeRemoval(t *testing.T) {
 	s := failingSnapshot()
 
 	healthSnapshot := s
-	healthSnapshot.Monitor = s.CanonicalMonitor
+	healthSnapshot.Monitor = s.SourceMonitor
 	if status := DecideHealth(healthSnapshot).Status["db-2"]; status.Phase != v1alpha1.HealthUnhealthy {
 		t.Fatalf("reader health must still record the threshold crossing: %+v", status)
 	}
@@ -2587,7 +2587,7 @@ func setTargetDiscovery(s *observe.Snapshot, deploymentIdentifier, writer string
 // observer, which retains source and target checks before merging them.
 func setMonitorLanesFromMerged(s *observe.Snapshot) {
 	if !s.Monitor.Ran {
-		s.CanonicalMonitor = observe.MonitorObservation{}
+		s.SourceMonitor = observe.MonitorObservation{}
 		s.BlueGreenTargetMonitor = observe.MonitorObservation{}
 		return
 	}
@@ -2605,7 +2605,7 @@ func setMonitorLanesFromMerged(s *observe.Snapshot) {
 			target.Hosts[name] = check
 		}
 	}
-	s.CanonicalMonitor = canonical
+	s.SourceMonitor = canonical
 	s.BlueGreenTargetMonitor = target
 }
 
@@ -6015,7 +6015,7 @@ func blueGreenStartSnapshotFixture() observe.Snapshot {
 		},
 		Port: 5432,
 	}
-	s.CanonicalMonitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
+	s.SourceMonitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
 		"db-0": {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "db-0", Address: "10.0.0.10", Port: 5432},
 		"db-1": {Reachable: true, Identity: "db-1", Address: "10.0.0.11", Port: 5432},
 		"db-2": {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "db-2", Address: "10.0.0.12", Port: 5432},
@@ -6031,7 +6031,7 @@ func blueGreenStartSnapshotFixture() observe.Snapshot {
 		},
 	}}
 	s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{}}
-	for name, check := range s.CanonicalMonitor.Hosts {
+	for name, check := range s.SourceMonitor.Hosts {
 		s.Monitor.Hosts[name] = check
 	}
 	for name, check := range s.BlueGreenTargetMonitor.Hosts {
@@ -6104,10 +6104,10 @@ func TestBlueGreenPreparedPartialObservationPreservesMutableSnapshot(t *testing.
 	first := Decide(s)
 	s.Resource.Status = first.Report
 	s.Now = s.Now.Add(time.Second)
-	s.CanonicalMonitor.Hosts["db-1"] = observe.HostCheck{
+	s.SourceMonitor.Hosts["db-1"] = observe.HostCheck{
 		Reachable: true, Identity: "db-1", Address: "10.0.0.99", Port: 5432,
 	}
-	s.Monitor.Hosts["db-1"] = s.CanonicalMonitor.Hosts["db-1"]
+	s.Monitor.Hosts["db-1"] = s.SourceMonitor.Hosts["db-1"]
 	delete(s.BlueGreenTargetMonitor.Hosts, "green-reader")
 	delete(s.Monitor.Hosts, "green-reader")
 
@@ -6126,7 +6126,7 @@ func TestBlueGreenSuspectedFreezesPreviousPreparedSnapshot(t *testing.T) {
 	changed := observe.HostCheck{
 		Reachable: true, ReadOnly: true, Identity: "db-1", Address: "10.0.0.99", Port: 5432,
 	}
-	s.CanonicalMonitor.Hosts["db-1"] = changed
+	s.SourceMonitor.Hosts["db-1"] = changed
 	s.Monitor.Hosts["db-1"] = changed
 
 	suspected := Decide(s)
@@ -6148,7 +6148,7 @@ func TestBlueGreenSuspectedWithoutPreparedSnapshotIsIncomplete(t *testing.T) {
 	locked := observe.HostCheck{
 		Reachable: true, ReadOnly: true, Identity: "db-1", Address: "10.0.0.99", Port: 5432,
 	}
-	s.CanonicalMonitor.Hosts["db-1"] = locked
+	s.SourceMonitor.Hosts["db-1"] = locked
 	s.Monitor.Hosts["db-1"] = locked
 
 	decision := Decide(s)
@@ -6166,7 +6166,7 @@ func TestBlueGreenConfirmedPromotesTentativeWithoutRecollecting(t *testing.T) {
 	locked := observe.HostCheck{
 		Reachable: true, ReadOnly: true, Identity: "db-1", Address: "10.0.0.99", Port: 5432,
 	}
-	s.CanonicalMonitor.Hosts["db-1"] = locked
+	s.SourceMonitor.Hosts["db-1"] = locked
 	s.Monitor.Hosts["db-1"] = locked
 	suspected := Decide(s)
 
@@ -6195,7 +6195,7 @@ func TestBlueGreenConfirmedPromotesTentativeWithoutRecollecting(t *testing.T) {
 	// baseline must remain byte-for-byte stable for this deployment epoch.
 	s.Resource.Status = confirmed.Report
 	s.Now = s.Now.Add(time.Second)
-	s.CanonicalMonitor.Hosts["db-1"] = observe.HostCheck{
+	s.SourceMonitor.Hosts["db-1"] = observe.HostCheck{
 		Reachable: true, Identity: "db-1", Address: "10.0.0.77", Port: 5432,
 	}
 	s.BlueGreenTargetMonitor.Hosts["green-writer"] = observe.HostCheck{
@@ -6220,7 +6220,7 @@ func TestBlueGreenImmediateRDSConfirmationFreezesPreparedSnapshot(t *testing.T) 
 	s.RDS.BlueGreen.Status = blueGreenInProgress
 	// The confirmation pass already sees a changed source coordinate. It must
 	// not replace the last complete Prepared baseline.
-	s.CanonicalMonitor.Hosts["db-1"] = observe.HostCheck{
+	s.SourceMonitor.Hosts["db-1"] = observe.HostCheck{
 		Reachable: true, ReadOnly: true, Identity: "db-1", Address: "10.0.0.99", Port: 5432,
 	}
 
@@ -6244,7 +6244,7 @@ func TestBlueGreenGreenWriteOpenFreezesTentativeSnapshot(t *testing.T) {
 	locked := observe.HostCheck{
 		Reachable: true, ReadOnly: true, Identity: "db-1", Address: "10.0.0.99", Port: 5432,
 	}
-	s.CanonicalMonitor.Hosts["db-1"] = locked
+	s.SourceMonitor.Hosts["db-1"] = locked
 	s.Monitor.Hosts["db-1"] = locked
 	suspected := Decide(s)
 
@@ -6282,7 +6282,7 @@ func TestBlueGreenFalseSuspicionResumesMutableCollection(t *testing.T) {
 	locked := observe.HostCheck{
 		Reachable: true, ReadOnly: true, Identity: "db-1", Address: "10.0.0.99", Port: 5432,
 	}
-	s.CanonicalMonitor.Hosts["db-1"] = locked
+	s.SourceMonitor.Hosts["db-1"] = locked
 	s.Monitor.Hosts["db-1"] = locked
 	suspected := Decide(s)
 
@@ -6290,7 +6290,7 @@ func TestBlueGreenFalseSuspicionResumesMutableCollection(t *testing.T) {
 	s.Now = s.Now.Add(time.Second)
 	cleared := locked
 	cleared.ReadOnly = false
-	s.CanonicalMonitor.Hosts["db-1"] = cleared
+	s.SourceMonitor.Hosts["db-1"] = cleared
 	s.Monitor.Hosts["db-1"] = cleared
 	next := Decide(s)
 	got := next.Report.BlueGreen.StartSnapshot
@@ -6311,7 +6311,7 @@ func TestBlueGreenFalseSuspicionPartialPassRetainsPreparedFacts(t *testing.T) {
 	locked := observe.HostCheck{
 		Reachable: true, ReadOnly: true, Identity: "db-1", Address: "10.0.0.99", Port: 5432,
 	}
-	s.CanonicalMonitor.Hosts["db-1"] = locked
+	s.SourceMonitor.Hosts["db-1"] = locked
 	s.Monitor.Hosts["db-1"] = locked
 	suspected := Decide(s)
 
@@ -6319,7 +6319,7 @@ func TestBlueGreenFalseSuspicionPartialPassRetainsPreparedFacts(t *testing.T) {
 	s.Now = s.Now.Add(time.Second)
 	cleared := locked
 	cleared.ReadOnly = false
-	s.CanonicalMonitor.Hosts["db-1"] = cleared
+	s.SourceMonitor.Hosts["db-1"] = cleared
 	s.Monitor.Hosts["db-1"] = cleared
 	delete(s.BlueGreenTargetMonitor.Hosts, "green-reader")
 	delete(s.Monitor.Hosts, "green-reader")
@@ -6418,7 +6418,7 @@ func TestBlueGreenCoordinatesPreserveStateOnFastAndWatchPasses(t *testing.T) {
 	s.Now = s.Now.Add(100 * time.Millisecond)
 	s.Discovery = observe.DiscoveryObservation{}
 	s.BlueGreenTargetDiscovery = observe.DiscoveryObservation{}
-	s.CanonicalMonitor = observe.MonitorObservation{}
+	s.SourceMonitor = observe.MonitorObservation{}
 	s.BlueGreenTargetMonitor = observe.MonitorObservation{}
 	s.BlueGreenCoordinateMonitor = observe.BlueGreenCoordinateMonitorObservation{}
 	s.Monitor = observe.MonitorObservation{}
@@ -6900,7 +6900,7 @@ func TestBlueGreenCachedTargetPassDoesNotAdvanceMissingOrRoleGates(t *testing.T)
 	s.Resource.Status = live.Report
 	s.Now = s.Now.Add(100 * time.Millisecond)
 	s.BlueGreenTargetDiscovery.Source = observe.DiscoverySourceCached
-	s.CanonicalMonitor = observe.MonitorObservation{}
+	s.SourceMonitor = observe.MonitorObservation{}
 	s.BlueGreenTargetMonitor = observe.MonitorObservation{}
 	s.BlueGreenCoordinateMonitor = observe.BlueGreenCoordinateMonitorObservation{}
 	s.Monitor = observe.MonitorObservation{}
@@ -7089,7 +7089,7 @@ func TestBlueGreenTargetHealthLivesOnlyInCoordinates(t *testing.T) {
 
 func TestBlueGreenMonitorSignalsStayWithinTheirLanes(t *testing.T) {
 	s := writerSnapshot(func(*observe.Snapshot) {})
-	s.CanonicalMonitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
+	s.SourceMonitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
 		"db-1": {Reachable: true, Identity: "db-1", Address: "10.0.0.11", Port: 5432},
 	}}
 	s.BlueGreenTargetMonitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
@@ -7104,7 +7104,7 @@ func TestBlueGreenMonitorSignalsStayWithinTheirLanes(t *testing.T) {
 		t.Fatal("a target-lane read-only result must not report the Green writer open")
 	}
 
-	s.CanonicalMonitor.Hosts["db-1"] = observe.HostCheck{
+	s.SourceMonitor.Hosts["db-1"] = observe.HostCheck{
 		Reachable: true, ReadOnly: true, Identity: "db-1", Address: "10.0.0.11", Port: 5432,
 	}
 	s.BlueGreenTargetMonitor.Hosts["db-1"] = observe.HostCheck{
@@ -7240,8 +7240,8 @@ func setTargetCoordinateCheck(s *observe.Snapshot, name string, check observe.Ho
 }
 
 func rebuildCompatibilityMonitor(s *observe.Snapshot) {
-	s.Monitor = observe.MonitorObservation{Ran: s.CanonicalMonitor.Ran || s.BlueGreenTargetMonitor.Ran, Hosts: map[string]observe.HostCheck{}}
-	for name, check := range s.CanonicalMonitor.Hosts {
+	s.Monitor = observe.MonitorObservation{Ran: s.SourceMonitor.Ran || s.BlueGreenTargetMonitor.Ran, Hosts: map[string]observe.HostCheck{}}
+	for name, check := range s.SourceMonitor.Hosts {
 		s.Monitor.Hosts[name] = check
 	}
 	for name, check := range s.BlueGreenTargetMonitor.Hosts {

@@ -566,7 +566,7 @@ func RenderINI(d contract.Desired, accounts ManagerAccounts) (string, error) {
 // commands, so the accounts are always appended (after any user value,
 // deduped). This mirrors the old render/config.go.
 func pgbouncerSettings(user map[string]string, accounts ManagerAccounts, runtime contract.RuntimeSettings) map[string]string {
-	settings := canonicalManagedSettings(user)
+	settings := normalizedManagedSettings(user)
 	if _, found := settings["auth_type"]; !found {
 		settings["auth_type"] = contract.DefaultAuthType
 	}
@@ -601,13 +601,13 @@ func renderOptionSection(b *strings.Builder, name string, entries map[string]map
 	}
 }
 
-func canonicalManagedSettings(options map[string]string) map[string]string {
+func normalizedManagedSettings(options map[string]string) map[string]string {
 	out := make(map[string]string, len(options))
 	for key, value := range options {
-		canonical := strings.ToLower(key)
-		switch canonical {
+		lowered := strings.ToLower(key)
+		switch lowered {
 		case "auth_type", "admin_users", "stats_users", "listen_addr", "listen_port", "unix_socket_dir", "unix_socket_mode":
-			out[canonical] = value
+			out[lowered] = value
 		default:
 			out[key] = value
 		}

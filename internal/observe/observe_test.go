@@ -1400,7 +1400,7 @@ func TestObserveKeepsCanonicalAndTargetMonitorLanesSeparate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("observe: %v", err)
 	}
-	if got := snapshot.CanonicalMonitor.Hosts["shared"].Address; got != "10.0.0.10" {
+	if got := snapshot.SourceMonitor.Hosts["shared"].Address; got != "10.0.0.10" {
 		t.Fatalf("canonical lane address = %q, want 10.0.0.10", got)
 	}
 	target := snapshot.BlueGreenTargetMonitor.Hosts["shared"]

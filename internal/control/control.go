@@ -70,7 +70,7 @@ func Decide(s observe.Snapshot) Decision {
 	s = resetBlueGreenForDeployment(s)
 
 	healthSnapshot := s
-	healthSnapshot.Monitor = s.CanonicalMonitor
+	healthSnapshot.Monitor = s.SourceMonitor
 	health := DecideHealth(healthSnapshot)
 	d.Contract = DecideAgentContract(s)
 	d.Evidence = DecideEvidence(s)

@@ -43,7 +43,7 @@ const (
 	blueGreenFailed            = "SWITCHOVER_FAILED"
 	completionMetadataFunc     = "metadataFunc"
 	completionImmediateRDS     = "immediateRDS"
-	completionStartupRDS       = "rdsCompleted+canonicalSQL"
+	completionStartupRDS       = "rdsCompleted+sourceSQL"
 	blueGreenBlockedSplitBrain = "target writer coordinates are simultaneously writable"
 	blueGreenBlockedWriterGate = "target writer coordinate change is awaiting health and role confirmation"
 )
@@ -375,7 +375,7 @@ func currentBlueGreenStartSnapshot(s observe.Snapshot, deploymentID string) *v1a
 	source, sourceOK := buildStartSnapshotLane(
 		v1alpha1.BlueGreenLaneSource,
 		s.Discovery,
-		s.CanonicalMonitor,
+		s.SourceMonitor,
 		"",
 		s.Now,
 	)
@@ -543,7 +543,7 @@ func reduceBlueGreenCoordinates(s observe.Snapshot, verdict *BlueGreenVerdict, p
 		}
 	}
 	lanes := []blueGreenCoordinateLaneView{
-		newBlueGreenCoordinateLaneView(v1alpha1.BlueGreenLaneSource, s.Discovery, s.CanonicalMonitor, observe.BlueGreenCoordinateMonitorObservation{}, ""),
+		newBlueGreenCoordinateLaneView(v1alpha1.BlueGreenLaneSource, s.Discovery, s.SourceMonitor, observe.BlueGreenCoordinateMonitorObservation{}, ""),
 		newBlueGreenCoordinateLaneView(v1alpha1.BlueGreenLaneTarget, s.BlueGreenTargetDiscovery, s.BlueGreenTargetMonitor, s.BlueGreenCoordinateMonitor, verdict.DeploymentIdentifier),
 	}
 	if len(members) == 0 && (len(lanes[0].roles) == 0 || !lanes[0].monitor.Ran || len(lanes[1].roles) == 0 || !lanes[1].monitor.Ran) {
@@ -2320,7 +2320,7 @@ func sourceReturnTargets(s observe.Snapshot, verdict BlueGreenVerdict, health He
 }
 
 func checkedSourceReturnTargets(s observe.Snapshot, health HealthVerdict) (RoleTarget, RoleTarget, bool) {
-	if s.Resource == nil || !s.CanonicalMonitor.Ran {
+	if s.Resource == nil || !s.SourceMonitor.Ran {
 		return RoleTarget{}, RoleTarget{}, false
 	}
 	checkpoint := s.Resource.Status.Topology.LastDiscovery
@@ -2328,7 +2328,7 @@ func checkedSourceReturnTargets(s observe.Snapshot, health HealthVerdict) (RoleT
 	if checkpoint.Writer == "" || writerEndpoint == "" {
 		return RoleTarget{}, RoleTarget{}, false
 	}
-	check, ok := s.CanonicalMonitor.Hosts[checkpoint.Writer]
+	check, ok := s.SourceMonitor.Hosts[checkpoint.Writer]
 	if !ok || !check.Reachable || check.ReadOnly || check.InRecovery ||
 		!health.Healthy(s, checkpoint.Writer) {
 		return RoleTarget{}, RoleTarget{}, false
@@ -2340,7 +2340,7 @@ func checkedSourceReturnTargets(s observe.Snapshot, health HealthVerdict) (RoleT
 			continue
 		}
 		endpoint := checkpoint.Endpoints[name]
-		readerCheck, checked := s.CanonicalMonitor.Hosts[name]
+		readerCheck, checked := s.SourceMonitor.Hosts[name]
 		if endpoint == "" || !checked || !readerCheck.Reachable || !readerCheck.InRecovery || !health.Healthy(s, name) {
 			return RoleTarget{}, RoleTarget{}, false
 		}
@@ -2464,10 +2464,10 @@ const (
 // but remains Unchecked for the published blue writer.
 func blueWriteLockState(s observe.Snapshot) blueWriteLockObservation {
 	name := instanceNameOf(publishedWriterHost(s))
-	if name == "" || !s.CanonicalMonitor.Ran {
+	if name == "" || !s.SourceMonitor.Ran {
 		return blueWriteLockUnchecked
 	}
-	check, ok := s.CanonicalMonitor.Hosts[name]
+	check, ok := s.SourceMonitor.Hosts[name]
 	if !ok {
 		return blueWriteLockUnchecked
 	}
@@ -2502,7 +2502,7 @@ func updateSourceWriter(s observe.Snapshot, evidence EvidenceVerdict, current st
 	if evidence.Confidence != ConfidenceConfirmed || evidence.Writer != writer {
 		return current
 	}
-	check, ok := s.CanonicalMonitor.Hosts[writer]
+	check, ok := s.SourceMonitor.Hosts[writer]
 	if !ok || !check.Reachable || check.ReadOnly || check.InRecovery {
 		return current
 	}
@@ -2536,11 +2536,11 @@ func failedWindow(s observe.Snapshot, verdict BlueGreenVerdict, health HealthVer
 // sourceHealthy requires saved health and a current writable check. Health
 // alone only debounces reachability and cannot prove write capability.
 func sourceHealthy(s observe.Snapshot, sourceHost string, health HealthVerdict) bool {
-	if !s.CanonicalMonitor.Ran {
+	if !s.SourceMonitor.Ran {
 		return false
 	}
 	name := instanceNameOf(sourceHost)
-	check, ok := s.CanonicalMonitor.Hosts[name]
+	check, ok := s.SourceMonitor.Hosts[name]
 	return health.Healthy(s, name) && ok && check.Reachable && !check.ReadOnly && !check.InRecovery
 }
 

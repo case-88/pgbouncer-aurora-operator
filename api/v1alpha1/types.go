@@ -602,7 +602,7 @@ const (
 )
 
 // BlueGreenReturnMode is the durable command that survives between deciding
-// to return to the canonical source coordinate and every writer Pod acking
+// to return to the source coordinate and every writer Pod acking
 // that return. Reload is the post-completion name cleanup; Switch is the
 // physical FAILED-path return that must drain and replace connections.
 // +kubebuilder:validation:Enum=Reload;Switch

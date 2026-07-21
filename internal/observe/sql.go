@@ -194,7 +194,7 @@ func (d SQLDiscovery) credentials(ctx context.Context, cr *v1alpha1.PgBouncerAur
 }
 
 // query collects topology identity and replica rows from one connection. The
-// canonical source optionally adds metadataFunc; target discovery never does.
+// source discovery optionally adds metadataFunc; target discovery never does.
 func (d SQLDiscovery) query(ctx context.Context, cr *v1alpha1.PgBouncerAurora, endpoint string, port int32, username, password string, timeout time.Duration, includeMetadataFunc bool) ([]replicaRow, string, MetadataFuncCheck, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

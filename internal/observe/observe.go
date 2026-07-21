@@ -29,7 +29,7 @@ type SQLDiscoverer interface {
 
 // TargetSQLDiscoverer is the independent target-cluster SQL lane. It reuses
 // the SQL implementation but deliberately excludes metadataFunc, which belongs
-// only to the canonical source connection.
+// only to the source connection.
 type TargetSQLDiscoverer interface {
 	DiscoverTarget(ctx context.Context, cr *v1alpha1.PgBouncerAurora, target TargetDiscoveryTarget) DiscoveryObservation
 }
@@ -410,8 +410,8 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 		s.RDS = o.mergeImmediateRDS(cr, o.RDS.ObserveImmediate(ctx, cr, trigger.RDSImmediate), s.Now)
 	}
 	if o.Hosts != nil && trigger.MonitorDue {
-		s.CanonicalMonitor = <-monitorDone
-		s.Monitor = copyMonitorObservation(s.CanonicalMonitor)
+		s.SourceMonitor = <-monitorDone
+		s.Monitor = copyMonitorObservation(s.SourceMonitor)
 		if greenStarted {
 			green := <-greenDone
 			s.BlueGreenTargetMonitor = green.Monitor
@@ -1377,7 +1377,7 @@ func mergeMonitorObservation(base *MonitorObservation, extra MonitorObservation)
 }
 
 // copyMonitorObservation gives the compatibility overlay its own map so a
-// target member with the same label cannot overwrite the canonical raw lane.
+// target member with the same label cannot overwrite the source raw lane.
 func copyMonitorObservation(in MonitorObservation) MonitorObservation {
 	out := MonitorObservation{Ran: in.Ran}
 	if in.Hosts == nil {
@@ -1416,14 +1416,14 @@ type Snapshot struct {
 	Manager ManagerSelfObservation
 
 	Discovery DiscoveryObservation
-	// BlueGreenTargetDiscovery is independent of canonical Discovery. Its
+	// BlueGreenTargetDiscovery is independent of the source Discovery. Its
 	// metadataFunc is always empty and its deployment identity is mandatory.
 	BlueGreenTargetDiscovery DiscoveryObservation
-	// CanonicalMonitor and BlueGreenTargetMonitor retain lane-scoped raw facts
+	// SourceMonitor and BlueGreenTargetMonitor retain lane-scoped raw facts
 	// even when the same observed label exists on both clusters. Blue/Green
 	// control reads these fields; Monitor remains the ordinary compatibility
 	// overlay until the G7 cleanup removes its legacy target projection.
-	CanonicalMonitor       MonitorObservation
+	SourceMonitor       MonitorObservation
 	BlueGreenTargetMonitor MonitorObservation
 	// BlueGreenCoordinateMonitor retains the separate active-IP, pending-IP,
 	// DNS, and DNS-discovered direct checks that the merged target monitor cannot
@@ -1655,8 +1655,6 @@ type BlueGreenObservation struct {
 	// TargetWriter is the independent current role from DBClusterMembers.
 	TargetMembers map[string]RDSInstance
 	TargetWriter  string
-	// Deprecated compatibility projections. Observation and cache writers build
-	// these only from the canonical fields until control migrates to role groups.
 }
 
 // BlueGreenRelation is one raw AWS SwitchoverDetails row.
