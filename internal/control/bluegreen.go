@@ -1573,6 +1573,15 @@ func changeGreenWriter(s observe.Snapshot, roles blueGreenRoles, verdict BlueGre
 	if coordinate == "" || coordinate == verdict.Committed {
 		return BlueGreenVerdict{}, false
 	}
+	// An unverified label proposes nothing. Mid-rename the new writer label
+	// briefly carries only its DNS endpoint — an observation gap, not a
+	// coordinate move — and entering the change machine on it backsteps the
+	// window to Holding for every switchover. A real move arrives with a
+	// verified active coordinate or a candidate and still passes the full
+	// confirmation gate below.
+	if nextWriter.Candidate == nil && nextWriter.ActiveCoordinate == "" {
+		return BlueGreenVerdict{}, false
+	}
 	oldWriter, oldFound := targetCoordinateByHost(verdict.Coordinates, verdict.Committed)
 	splitBrain := oldFound && targetWriterSplitBrain(s, oldWriter, nextWriter, coordinate)
 	if splitBrain {

@@ -6931,6 +6931,30 @@ func TestBlueGreenTargetWriterHandoffUsesRoleGatesNotPhysicalFailure(t *testing.
 	}
 }
 
+// The switchover's canonical rename briefly presents the target writer
+// under a new label whose coordinate is not verified yet. That gap is not
+// a writer-coordinate change proposal: the window must stay Settling on
+// the committed coordinate instead of backstepping to Holding with a
+// blocked reason (measured 3.3s per switchover on the live cluster).
+func TestBlueGreenWriterRenameGapDoesNotProposeCoordinateChange(t *testing.T) {
+	s := servingGreenCoordinateFixture(t)
+	// Post-rename target SQL: a canonical label replaced green-writer; the
+	// monitor has not probed the new label yet.
+	delete(s.BlueGreenTargetDiscovery.Endpoints, "green-writer")
+	s.BlueGreenTargetDiscovery.Endpoints["db-9"] = "db-9.abc.example"
+	s.BlueGreenTargetDiscovery.Writer = "db-9"
+	rebuildCompatibilityMonitor(&s)
+
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.Phase == v1alpha1.BlueGreenHolding || verdict.BlockedReason != "" {
+		t.Fatalf("an unverified renamed writer label must not backstep the window: phase=%s blocked=%q",
+			verdict.Phase, verdict.BlockedReason)
+	}
+	if verdict.Target.Publish && !reflect.DeepEqual(verdict.Target.Desired.BackendHosts, []string{"10.0.1.11"}) {
+		t.Fatalf("the committed writer wire must hold through the rename gap: %+v", verdict.Target.Desired)
+	}
+}
+
 func TestBlueGreenSameNameWriterReplacementCommitsReadyCandidate(t *testing.T) {
 	s := servingGreenCoordinateFixture(t)
 	s.Resource.Spec.TopologyPolicy.FailureThreshold = 2
