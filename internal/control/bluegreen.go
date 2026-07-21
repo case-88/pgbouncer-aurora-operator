@@ -406,12 +406,7 @@ func buildStartSnapshotLane(lane v1alpha1.BlueGreenLane, discovery observe.Disco
 		return v1alpha1.BlueGreenLaneSnapshotStatus{}, false
 	}
 
-	roles := map[string]v1alpha1.BlueGreenSQLRole{discovery.Writer: v1alpha1.BlueGreenSQLRoleWriter}
-	for _, name := range discovery.Readers {
-		if name != "" && name != discovery.Writer {
-			roles[name] = v1alpha1.BlueGreenSQLRoleReader
-		}
-	}
+	roles := sqlRoleMap(discovery.Writer, discovery.Readers)
 	names := make([]string, 0, len(roles))
 	for name := range roles {
 		names = append(names, name)
@@ -572,13 +567,19 @@ func newBlueGreenCoordinateLaneView(lane v1alpha1.BlueGreenLane, discovery obser
 		(deploymentID != "" && discovery.DeploymentIdentifier != deploymentID) {
 		return view
 	}
-	view.roles = map[string]v1alpha1.BlueGreenSQLRole{discovery.Writer: v1alpha1.BlueGreenSQLRoleWriter}
-	for _, name := range discovery.Readers {
-		if name != "" && name != discovery.Writer {
-			view.roles[name] = v1alpha1.BlueGreenSQLRoleReader
+	view.roles = sqlRoleMap(discovery.Writer, discovery.Readers)
+	return view
+}
+
+// sqlRoleMap turns one discovery result into the writer/reader role map.
+func sqlRoleMap(writer string, readers []string) map[string]v1alpha1.BlueGreenSQLRole {
+	roles := map[string]v1alpha1.BlueGreenSQLRole{writer: v1alpha1.BlueGreenSQLRoleWriter}
+	for _, name := range readers {
+		if name != "" && name != writer {
+			roles[name] = v1alpha1.BlueGreenSQLRoleReader
 		}
 	}
-	return view
+	return roles
 }
 
 func reduceBlueGreenCoordinateLane(s observe.Snapshot, deploymentID string, prior []v1alpha1.BlueGreenMemberCoordinateStatus, view blueGreenCoordinateLaneView) []v1alpha1.BlueGreenMemberCoordinateStatus {
@@ -877,8 +878,7 @@ func advanceBlueGreenWriterRoleGate(s observe.Snapshot, previous v1alpha1.BlueGr
 		proposed, proposedChecked = probes.Discovered.Check, true
 	}
 
-	writable := proposedChecked && blueGreenMonitorIdentityVerified(current.ObservedLabel, current.Port, proposed) &&
-		proposed.Reachable && !proposed.ReadOnly && !proposed.InRecovery
+	proposedWritable := proposedChecked && targetWriterCheckWritable(current, proposed)
 	nonWritableObserved := activeChecked || current.MemberHealth.Phase == v1alpha1.HealthUnhealthy
 	nonWritable := current.MemberHealth.Phase == v1alpha1.HealthUnhealthy
 	if activeChecked {
@@ -891,7 +891,7 @@ func advanceBlueGreenWriterRoleGate(s observe.Snapshot, previous v1alpha1.BlueGr
 
 	failureThreshold, recoveryThreshold := healthPolicy(s)
 	next.WritableStreak, next.WritableSince = advanceBlueGreenRoleCounter(
-		next.WritableStreak, next.WritableSince, writableObserved, writable, recoveryThreshold, s.Now,
+		next.WritableStreak, next.WritableSince, writableObserved, proposedWritable, recoveryThreshold, s.Now,
 	)
 	next.NonWritableStreak, next.NonWritableSince = advanceBlueGreenRoleCounter(
 		next.NonWritableStreak, next.NonWritableSince, nonWritableObserved, nonWritable, failureThreshold, s.Now,
@@ -2005,9 +2005,14 @@ func targetWriterWritableNowAt(s observe.Snapshot, member v1alpha1.BlueGreenMemb
 	return targetWriterCheckWritable(member, check)
 }
 
+// writable is the one writer-role fact: the host answered, accepts writes,
+// and is not replaying. Every writable judgement reads through here.
+func writable(check observe.HostCheck) bool {
+	return check.Reachable && !check.ReadOnly && !check.InRecovery
+}
+
 func targetWriterCheckWritable(member v1alpha1.BlueGreenMemberCoordinateStatus, check observe.HostCheck) bool {
-	return blueGreenMonitorIdentityVerified(member.ObservedLabel, member.Port, check) &&
-		check.Reachable && !check.ReadOnly && !check.InRecovery
+	return blueGreenMonitorIdentityVerified(member.ObservedLabel, member.Port, check) && writable(check)
 }
 
 func promoteTargetWriterCandidate(s observe.Snapshot, coordinates *v1alpha1.BlueGreenCoordinateSetStatus, writer v1alpha1.BlueGreenMemberCoordinateStatus) (*v1alpha1.BlueGreenCoordinateSetStatus, v1alpha1.BlueGreenMemberCoordinateStatus) {
@@ -2208,29 +2213,8 @@ func sameNameSet(a, b map[string]bool) bool {
 // green WRITER coordinate counts too, for the zero-green-reader fallback.
 // The jump has landed; a differing string is a wobble, not a miss.
 func readerOnGreen(s observe.Snapshot, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) bool {
-	accept := map[string]bool{}
-	if coordinates != nil {
-		for _, coordinate := range coordinates.Members {
-			if coordinate.Lane != v1alpha1.BlueGreenLaneTarget {
-				continue
-			}
-			for _, representation := range []string{coordinate.Endpoint, coordinate.Address, coordinate.ActiveCoordinate} {
-				if representation != "" {
-					accept[representation] = true
-				}
-			}
-		}
-	}
-	hosts := s.Published.Reader.Desired.BackendHosts
-	if len(hosts) == 0 {
-		return false
-	}
-	for _, host := range hosts {
-		if !accept[host] {
-			return false
-		}
-	}
-	return true
+	_, ok := greenMemberNames(coordinates, s.Published.Reader.Desired.BackendHosts)
+	return ok
 }
 
 // holdReaderRoute keeps the published green reader list steady through the
@@ -2247,12 +2231,7 @@ func holdReaderRoute(s observe.Snapshot) RoleTarget {
 	if !isOneShot(published.Desired.ApplyMode) || !roleWorkloadConverged(published, s.Workloads.Reader) {
 		return RoleTarget{Publish: true, Desired: published.Desired}
 	}
-	normalized := published.Desired
-	normalized.ApplyMode = contract.ApplyModeReload
-	normalized.DrainMillis = 0
-	normalized.PausePhaseTimeoutMillis = 0
-	normalized.TimeoutSeconds = 0
-	return RoleTarget{Publish: true, Desired: normalized}
+	return reloadReaderTarget(RoleTarget{Publish: true, Desired: published.Desired})
 }
 
 // greenWriterOpenNow reports the specific green writer answering writable in
@@ -2264,7 +2243,7 @@ func greenWriterOpenNow(s observe.Snapshot, greenWriter string) bool {
 		return false
 	}
 	check, ok := s.BlueGreenTargetMonitor.Hosts[greenWriter]
-	return ok && check.Reachable && !check.ReadOnly && !check.InRecovery
+	return ok && writable(check)
 }
 
 // completionEvidenceAt returns only a conclusive, deployment-scoped terminal
@@ -2546,7 +2525,7 @@ func sourceHealthy(s observe.Snapshot, sourceHost string, health HealthVerdict) 
 	}
 	name := instanceNameOf(sourceHost)
 	check, ok := s.SourceMonitor.Hosts[name]
-	return health.Healthy(s, name) && ok && check.Reachable && !check.ReadOnly && !check.InRecovery
+	return health.Healthy(s, name) && ok && writable(check)
 }
 
 // greenClonePattern names the auto-generated green clones. It is used for
