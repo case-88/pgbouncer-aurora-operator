@@ -2699,6 +2699,60 @@ func sameDeploymentImmediateRDS(s observe.Snapshot, view observe.BlueGreenObserv
 	return s.RDS.Immediate || sameDeploymentImmediateCache(s, view, prior)
 }
 
+// scopeViewToWindow pins the observation to the open window's deployment
+// and resolves the identifier when the pass itself carries none — from the
+// strongest identity down to the weakest continuity fact.
+func scopeViewToWindow(s observe.Snapshot, view observe.BlueGreenObservation) observe.BlueGreenObservation {
+	prior := s.Resource.Status.BlueGreen
+	if prior.Source != "" && prior.DeploymentIdentifier != "" &&
+		view.DeploymentIdentifier != "" && view.DeploymentIdentifier != prior.DeploymentIdentifier {
+		// An open window is deployment-scoped. A newly observed deployment may
+		// prepare independently after this window closes, but its RDS inventory
+		// and target SQL result cannot mutate the active window.
+		view = observe.BlueGreenObservation{DeploymentIdentifier: prior.DeploymentIdentifier}
+	}
+	if view.DeploymentIdentifier == "" && !view.Checked && !view.FromCache {
+		// A pass that did not look keeps the durable identity — not-looked
+		// is never absence.
+		view.DeploymentIdentifier = prior.DeploymentIdentifier
+	}
+	if view.DeploymentIdentifier == "" && prior.Source != "" {
+		// An open window keeps its identity even through a checked absence;
+		// the close paths judge that fact, not this resolver.
+		view.DeploymentIdentifier = prior.DeploymentIdentifier
+	}
+	if view.DeploymentIdentifier == "" {
+		// Between B/G cadences the durable RDS cache still names the
+		// deployment this pass belongs to.
+		view.DeploymentIdentifier = s.Resource.Status.RDS.BlueGreen.DeploymentIdentifier
+	}
+	return view
+}
+
+// targetDiscoveryOrCheckpoint returns this pass's target discovery, or the
+// durable checkpoint when no live attempt ran — continuity across Skipped
+// passes and restarts.
+func targetDiscoveryOrCheckpoint(s observe.Snapshot) observe.DiscoveryObservation {
+	discovery := s.BlueGreenTargetDiscovery
+	if discovery.DiscoveryAvailable() || discovery.DiscoveryAttemptedLive() {
+		return discovery
+	}
+	checkpoint := s.Resource.Status.BlueGreen.TargetDiscovery
+	if checkpoint == nil || checkpoint.DeploymentIdentifier == "" || checkpoint.ObservedAt == nil {
+		return discovery
+	}
+	return observe.DiscoveryObservation{
+		Ran:                  true,
+		Source:               observe.DiscoverySourceCached,
+		ObservedAt:           checkpoint.ObservedAt.Time,
+		DeploymentIdentifier: checkpoint.DeploymentIdentifier,
+		Writer:               checkpoint.Writer,
+		Readers:              append([]string(nil), checkpoint.Readers...),
+		Endpoints:            copyNameMap(checkpoint.Endpoints),
+		Port:                 checkpoint.Port,
+	}
+}
+
 // greenView combines RDS lifecycle facts with the same deployment's
 // SQL target topology. RDS members may annotate SQL names with slow metadata,
 // but they can neither create a member nor choose its role.
@@ -2709,43 +2763,12 @@ func greenView(s observe.Snapshot) observe.BlueGreenObservation {
 		view.TargetMembers = nil
 		return view
 	}
-	prior := s.Resource.Status.BlueGreen
-	if prior.Source != "" && prior.DeploymentIdentifier != "" &&
-		view.DeploymentIdentifier != "" && view.DeploymentIdentifier != prior.DeploymentIdentifier {
-		// An open window is deployment-scoped. A newly observed deployment may
-		// prepare independently after this window closes, but its RDS inventory
-		// and target SQL result cannot mutate the active window.
-		view = observe.BlueGreenObservation{DeploymentIdentifier: prior.DeploymentIdentifier}
-	}
-	if view.DeploymentIdentifier == "" && !view.Checked && !view.FromCache {
-		view.DeploymentIdentifier = s.Resource.Status.BlueGreen.DeploymentIdentifier
-	}
-	if view.DeploymentIdentifier == "" && s.Resource.Status.BlueGreen.Source != "" {
-		view.DeploymentIdentifier = s.Resource.Status.BlueGreen.DeploymentIdentifier
-	}
-	if view.DeploymentIdentifier == "" {
-		view.DeploymentIdentifier = s.Resource.Status.RDS.BlueGreen.DeploymentIdentifier
-	}
+	view = scopeViewToWindow(s, view)
 	rdsMembers := view.TargetMembers
 	view.TargetWriter = ""
 	view.TargetMembers = map[string]observe.RDSInstance{}
 
-	discovery := s.BlueGreenTargetDiscovery
-	if !discovery.DiscoveryAvailable() && !discovery.DiscoveryAttemptedLive() {
-		checkpoint := s.Resource.Status.BlueGreen.TargetDiscovery
-		if checkpoint != nil && checkpoint.DeploymentIdentifier != "" && checkpoint.ObservedAt != nil {
-			discovery = observe.DiscoveryObservation{
-				Ran:                  true,
-				Source:               observe.DiscoverySourceCached,
-				ObservedAt:           checkpoint.ObservedAt.Time,
-				DeploymentIdentifier: checkpoint.DeploymentIdentifier,
-				Writer:               checkpoint.Writer,
-				Readers:              append([]string(nil), checkpoint.Readers...),
-				Endpoints:            copyNameMap(checkpoint.Endpoints),
-				Port:                 checkpoint.Port,
-			}
-		}
-	}
+	discovery := targetDiscoveryOrCheckpoint(s)
 	if !discovery.DiscoveryAvailable() || discovery.DeploymentIdentifier == "" ||
 		discovery.DeploymentIdentifier != view.DeploymentIdentifier {
 		return view
