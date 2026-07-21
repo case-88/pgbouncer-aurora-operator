@@ -88,6 +88,10 @@ type BlueGreenVerdict struct {
 	ReturnMode      v1alpha1.BlueGreenReturnMode
 	ConfirmedAt     time.Time
 	SwitchedAt      time.Time
+	// Closed ends the durable window record this pass: the deleted
+	// deployment is conclusively gone, so only the completion latch
+	// survives and no coordinate state is carried forward.
+	Closed bool
 	// Tick and Observation are the pace and exact observation lanes this
 	// scenario asks runtime to execute next (zero = no opinion).
 	Tick        time.Duration
@@ -305,7 +309,10 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	}))
 	roles := findBlueGreenRoles(s, evidence, view, coordinateVerdict.Coordinates)
 	verdict := decideBlueGreen(s, evidence, health, view, roles, coordinateVerdict.Coordinates)
-	if verdict.Coordinates == nil {
+	if verdict.Closed {
+		// The window record ends here: nothing carries the coordinates on.
+		verdict.Coordinates = nil
+	} else if verdict.Coordinates == nil {
 		verdict.Coordinates = coordinateVerdict.Coordinates
 	}
 	finalRoles := findBlueGreenRoles(s, evidence, view, verdict.Coordinates)
@@ -1459,6 +1466,14 @@ func discardBlueGreenCandidates(coordinates *v1alpha1.BlueGreenCoordinateSetStat
 // writer alone cannot open a window because it stays writable after completion.
 func startBlueGreen(s observe.Snapshot, view observe.BlueGreenObservation, roles blueGreenRoles, prior v1alpha1.BlueGreenStatus, deploymentID string, signals blueGreenSignals, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) BlueGreenVerdict {
 	if deploymentID != "" && deploymentID == prior.LastCompletedDeploymentIdentifier {
+		// The deployment record outlives the switchover until its owner
+		// deletes it. A conclusive live absence closes the durable window
+		// remnant — coordinates, discovery checkpoint, probes — and only
+		// the completion latch survives so the same identifier can never
+		// reopen. Cached, stale-present, and error views keep the latch.
+		if blueGreenPresence(view) == blueGreenDeploymentAbsent && !view.FromCache {
+			return BlueGreenVerdict{Closed: true, LastCompletedDeploymentIdentifier: prior.LastCompletedDeploymentIdentifier}
+		}
 		return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: prior.CompletionSource}
 	}
 	if completedAfterRestart(s, view, prior) {
@@ -1722,6 +1737,11 @@ func addSourceMonitorTargets(s observe.Snapshot, request *ObservationRequest) bo
 // records completion against the same durable deployment identifier.
 func setBlueGreenID(s observe.Snapshot, verdict *BlueGreenVerdict) {
 	if s.Resource == nil || verdict == nil {
+		return
+	}
+	if verdict.Closed {
+		// A closed window keeps only what the close chose to keep; refilling
+		// the identifier from the prior record would re-arm the latch loop.
 		return
 	}
 	prior := s.Resource.Status.BlueGreen

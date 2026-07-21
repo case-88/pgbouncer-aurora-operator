@@ -2941,6 +2941,58 @@ func TestBlueGreenCompletedDeploymentIdentifierDoesNotReopen(t *testing.T) {
 	}
 }
 
+// Deleting the completed deployment must close its durable window record:
+// a conclusive live absence leaves only the completion latch, so the stale
+// coordinates stop being reported and probed. A cached or stale-present
+// view must NOT close it — the latch keeps protecting against those.
+func TestBlueGreenDeletedCompletedDeploymentClosesWindowRecord(t *testing.T) {
+	build := func(view observe.BlueGreenObservation) observe.Snapshot {
+		return writerSnapshot(func(s *observe.Snapshot) {
+			now := metav1.NewTime(s.Now)
+			s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
+				Phase:                             v1alpha1.BlueGreenCompleted,
+				DeploymentIdentifier:              "bgd-test-1",
+				LastCompletedDeploymentIdentifier: "bgd-test-1",
+				Coordinates: &v1alpha1.BlueGreenCoordinateSetStatus{Members: []v1alpha1.BlueGreenMemberCoordinateStatus{{
+					Lane: v1alpha1.BlueGreenLaneTarget, ObservedLabel: "db-1",
+					DeploymentIdentifier: "bgd-test-1",
+					Endpoint:             "db-1.abc.example", Port: 5432,
+					Address: "10.0.0.20", ActiveCoordinate: "10.0.0.20",
+					CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
+					IdentityVerified: true,
+					MemberHealth: v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthHealthy, LastObservedAt: &now},
+				}}},
+			}
+			// The durable cache still carries the deployment from the prior pass.
+			s.Resource.Status.RDS.BlueGreen = v1alpha1.RDSCacheBlueGreenStatus{
+				DeploymentIdentifier: "bgd-test-1", Exists: true, Status: "SWITCHOVER_COMPLETED",
+			}
+			s.RDS.BlueGreen = view
+		})
+	}
+
+	// A conclusive live absence (both describe sides answered, none matched).
+	closed := DecideBlueGreen(build(observe.BlueGreenObservation{Checked: true}), EvidenceVerdict{}, HealthVerdict{})
+	if closed.Phase != "" || closed.DeploymentIdentifier != "" || closed.Coordinates != nil {
+		t.Fatalf("a deleted completed deployment must close the window record: %+v", closed)
+	}
+	if closed.LastCompletedDeploymentIdentifier != "bgd-test-1" {
+		t.Fatalf("the completion latch must survive the close: %+v", closed)
+	}
+
+	// Latched protections stay: a stale present view and a cached view keep Completed.
+	for name, view := range map[string]observe.BlueGreenObservation{
+		"stale present": {Checked: true, DeploymentIdentifier: "bgd-test-1", Exists: true, Status: "SWITCHOVER_COMPLETED"},
+		"cached view":   {Checked: true, FromCache: true, DeploymentIdentifier: "bgd-test-1", Exists: false},
+		"error pass":    {Err: "throttled"},
+	} {
+		kept := DecideBlueGreen(build(view), EvidenceVerdict{}, HealthVerdict{})
+		if kept.Phase != v1alpha1.BlueGreenCompleted {
+			t.Fatalf("%s must keep the completed latch: %+v", name, kept)
+		}
+	}
+}
+
 func TestBlueGreenDifferentDeploymentIdentifierOpensPrepared(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
