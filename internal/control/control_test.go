@@ -2971,19 +2971,25 @@ func TestBlueGreenDeletedCompletedDeploymentClosesWindowRecord(t *testing.T) {
 		})
 	}
 
-	// A conclusive live absence (both describe sides answered, none matched).
-	closed := DecideBlueGreen(build(observe.BlueGreenObservation{Checked: true}), EvidenceVerdict{}, HealthVerdict{})
-	if closed.Phase != "" || closed.DeploymentIdentifier != "" || closed.Coordinates != nil {
-		t.Fatalf("a deleted completed deployment must close the window record: %+v", closed)
-	}
-	if closed.LastCompletedDeploymentIdentifier != "bgd-test-1" {
-		t.Fatalf("the completion latch must survive the close: %+v", closed)
+	// A conclusive absence closes the record. The cached form counts too:
+	// control consumes RDS through the central worker's cache, and that
+	// cache records an absence only from a live checked pass.
+	for name, view := range map[string]observe.BlueGreenObservation{
+		"live absence":   {Checked: true},
+		"cached absence": {Checked: true, FromCache: true, Exists: false},
+	} {
+		closed := DecideBlueGreen(build(view), EvidenceVerdict{}, HealthVerdict{})
+		if closed.Phase != "" || closed.DeploymentIdentifier != "" || closed.Coordinates != nil {
+			t.Fatalf("%s: a deleted completed deployment must close the window record: %+v", name, closed)
+		}
+		if closed.LastCompletedDeploymentIdentifier != "bgd-test-1" {
+			t.Fatalf("%s: the completion latch must survive the close: %+v", name, closed)
+		}
 	}
 
-	// Latched protections stay: a stale present view and a cached view keep Completed.
+	// Latched protections stay: a stale present view and an error pass keep Completed.
 	for name, view := range map[string]observe.BlueGreenObservation{
 		"stale present": {Checked: true, DeploymentIdentifier: "bgd-test-1", Exists: true, Status: "SWITCHOVER_COMPLETED"},
-		"cached view":   {Checked: true, FromCache: true, DeploymentIdentifier: "bgd-test-1", Exists: false},
 		"error pass":    {Err: "throttled"},
 	} {
 		kept := DecideBlueGreen(build(view), EvidenceVerdict{}, HealthVerdict{})

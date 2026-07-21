@@ -1467,11 +1467,14 @@ func discardBlueGreenCandidates(coordinates *v1alpha1.BlueGreenCoordinateSetStat
 func startBlueGreen(s observe.Snapshot, view observe.BlueGreenObservation, roles blueGreenRoles, prior v1alpha1.BlueGreenStatus, deploymentID string, signals blueGreenSignals, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) BlueGreenVerdict {
 	if deploymentID != "" && deploymentID == prior.LastCompletedDeploymentIdentifier {
 		// The deployment record outlives the switchover until its owner
-		// deletes it. A conclusive live absence closes the durable window
+		// deletes it. A conclusive absence closes the durable window
 		// remnant — coordinates, discovery checkpoint, probes — and only
 		// the completion latch survives so the same identifier can never
-		// reopen. Cached, stale-present, and error views keep the latch.
-		if blueGreenPresence(view) == blueGreenDeploymentAbsent && !view.FromCache {
+		// reopen. The cached view counts too: control consumes RDS through
+		// the central worker's cache, and that cache records an absence
+		// only from a live checked pass. Stale-present and error views
+		// keep the latch.
+		if blueGreenPresence(view) == blueGreenDeploymentAbsent {
 			return BlueGreenVerdict{Closed: true, LastCompletedDeploymentIdentifier: prior.LastCompletedDeploymentIdentifier}
 		}
 		return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: prior.CompletionSource}
