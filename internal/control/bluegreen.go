@@ -66,7 +66,7 @@ type BlueGreenVerdict struct {
 	Suspected bool
 	Target    RoleTarget
 	// OwnsReader claims the reader payload too: on the jump the readers
-	// follow the writer to their green pair coordinates.
+	// follow the writer to their green coordinates.
 	OwnsReader                        bool
 	Reader                            RoleTarget
 	Phase                             v1alpha1.BlueGreenPhase
@@ -1877,7 +1877,7 @@ func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.Bl
 	} else {
 		verdict.Target = holdWriterTarget(s, coordinate)
 	}
-	// The readers follow to their green pair coordinates (health-gated:
+	// The readers follow to their green coordinates (health-gated:
 	// a confirmed-Unhealthy green reader never enters the list) with the
 	// plain reload, never pause/kill/hold. With no resolvable green reader
 	// target at all, the published payload is FROZEN rather than
@@ -2130,7 +2130,7 @@ func chooseGreenReaders(s observe.Snapshot, roles blueGreenRoles, coordinates *v
 	// 2. Partial publish: the readers are not on green at all (still old
 	//    blue) — re-issue the jump. greenReaderTarget carries the
 	//    zero-healthy-reader writer fallback, so that case re-issues too
-	//    instead of normalizing an old blue payload.
+	//    instead of settling on an old blue payload.
 	if !readerOnGreen(s, coordinates) {
 		return want
 	}
@@ -2146,7 +2146,8 @@ func chooseGreenReaders(s observe.Snapshot, roles blueGreenRoles, coordinates *v
 			return reloadReaderTarget(want)
 		}
 	}
-	// 4. Unchanged: normalize the acked one-shot to a reload.
+	// 4. Unchanged: describe the steady reload. Apply treats it as the same
+	//    payload, so the spent one-shot stays on the wire unreplaced.
 	return holdReaderRoute(s)
 }
 
@@ -2164,7 +2165,7 @@ func reloadReaderTarget(target RoleTarget) RoleTarget {
 // greenMemberNames maps published reader hosts back to green instance names,
 // accepting every representation of a coordinate (endpoint name or verified
 // IP). ok=false when any host maps to no known green coordinate — the caller
-// then leaves the payload to the jump/normalize paths rather than guessing.
+// then leaves the payload to the jump/hold paths rather than guessing.
 func greenMemberNames(coordinates *v1alpha1.BlueGreenCoordinateSetStatus, hosts []string) (map[string]bool, bool) {
 	coords := map[string]string{} // representation -> green instance name
 	if coordinates != nil {
@@ -2233,9 +2234,11 @@ func readerOnGreen(s observe.Snapshot, coordinates *v1alpha1.BlueGreenCoordinate
 }
 
 // holdReaderRoute keeps the published green reader list steady through the
-// window: the one-shot jump stays on the wire until every reader Pod acks
-// it, then normalizes to a plain reload on the same green hosts so a
-// restart never replays the reader pause-kill.
+// window. Before every Pod acks the one-shot jump it repeats the published
+// payload exactly; after the ack it describes the same hosts as a plain
+// reload, which apply reads as the same payload — the spent one-shot stays
+// on the wire, and a restarted pod never replays it because the init
+// marker seeds its applied generation.
 func holdReaderRoute(s observe.Snapshot) RoleTarget {
 	published := s.Published.Reader
 	if !published.Exists {
@@ -2253,7 +2256,9 @@ func holdReaderRoute(s observe.Snapshot) RoleTarget {
 }
 
 // greenWriterOpenNow reports the specific green writer answering writable in
-// this pass's direct monitor result.
+// this pass's direct monitor result. Identity needs no re-check here: the
+// probe layer already rejects a mismatched answerer (hostCheckFromProbe
+// returns it unreachable), so Reachable itself proves the identity.
 func greenWriterOpenNow(s observe.Snapshot, greenWriter string) bool {
 	if !s.BlueGreenTargetMonitor.Ran {
 		return false
