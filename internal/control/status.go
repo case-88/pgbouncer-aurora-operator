@@ -108,7 +108,6 @@ func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict) v1alpha1.BlueGreen
 		ReturnMode:                        bg.ReturnMode,
 		BlockedReason:                     bg.BlockedReason,
 		Coordinates:                       copyCoordinateSet(bg.Coordinates),
-		ImmediateAttempt:                  bg.ImmediateAttempt,
 		MetadataFunc:                      reportMetadataFunc(s),
 		TargetDiscovery:                   reportTargetDiscovery(s, bg.DeploymentIdentifier),
 	}

@@ -2965,7 +2965,6 @@ func TestBlueGreenNewDeploymentClearsPriorDeploymentFactsBeforeWatchPass(t *test
 				DeploymentIdentifier: "bgd-old", Writer: "old-green",
 				Endpoints: map[string]string{"old-green": "old-green.example"}, Port: 5432, ObservedAt: &oldObserved,
 			},
-			ImmediateAttempt: &v1alpha1.BlueGreenImmediateAttemptStatus{DeploymentIdentifier: "bgd-old"},
 		}
 		view := blueGreenView("AVAILABLE")
 		view.DeploymentIdentifier = "bgd-new"
@@ -2983,8 +2982,7 @@ func TestBlueGreenNewDeploymentClearsPriorDeploymentFactsBeforeWatchPass(t *test
 		t.Fatalf("first pass phase = %s, want Prepared", first.Report.BlueGreen.Phase)
 	}
 	reported := first.Report.BlueGreen
-	if reported.DeploymentIdentifier != "bgd-new" || reported.MetadataFunc != nil || reported.TargetDiscovery != nil ||
-		reported.ImmediateAttempt != nil {
+	if reported.DeploymentIdentifier != "bgd-new" || reported.MetadataFunc != nil || reported.TargetDiscovery != nil {
 		t.Fatalf("new deployment inherited old subordinate facts: %+v", reported)
 	}
 
@@ -3015,7 +3013,6 @@ func TestBlueGreenRepairsMixedDeploymentScope(t *testing.T) {
 				DeploymentIdentifier: "bgd-old", Writer: "old-green",
 				Endpoints: map[string]string{"old-green": "old-green.example"}, Port: 5432, ObservedAt: &oldObserved,
 			},
-			ImmediateAttempt: &v1alpha1.BlueGreenImmediateAttemptStatus{DeploymentIdentifier: "bgd-old"},
 		}
 		view := blueGreenView("AVAILABLE")
 		view.DeploymentIdentifier = "bgd-new"
@@ -3041,8 +3038,7 @@ func TestBlueGreenRepairsMixedDeploymentScope(t *testing.T) {
 	}
 	reported := decision.Report.BlueGreen
 	if reported.DeploymentIdentifier != "bgd-new" || reported.LastCompletedDeploymentIdentifier != "bgd-old" ||
-		reported.MetadataFunc != nil || reported.TargetDiscovery != nil ||
-		reported.ImmediateAttempt != nil {
+		reported.MetadataFunc != nil || reported.TargetDiscovery != nil {
 		t.Fatalf("mixed deployment scope retained subordinate facts: %+v", reported)
 	}
 }
@@ -3061,29 +3057,6 @@ func TestBlueGreenTerminalDeploymentDoesNotOpenPrepared(t *testing.T) {
 	}
 }
 
-func TestBlueGreenImmediateRequestedOnceForWriteLockAndMetadataAbstention(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
-		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
-		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: false}
-		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
-	})
-
-	first := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if !first.Suspected || first.Observation.RDSImmediate.NotBefore.IsZero() {
-		t.Fatalf("write-lock plus metadata abstention must request one immediate observation: %+v", first)
-	}
-
-	s.Resource.Status.BlueGreen.ImmediateAttempt = &v1alpha1.BlueGreenImmediateAttemptStatus{
-		DeploymentIdentifier: "bgd-test-1",
-		Reason:               v1alpha1.BlueGreenImmediateMetadataFuncAbstained,
-		Outcome:              v1alpha1.BlueGreenImmediateRequested,
-		RequestedAt:          metav1.NewTime(s.Now),
-	}
-	second := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if !second.Observation.RDSImmediate.NotBefore.IsZero() {
-		t.Fatalf("the same deployment must not spend a second immediate observation: %+v", second)
-	}
-}
 
 func TestBlueGreenMetadataFuncDecisionDoesNotRequestImmediate(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
@@ -3099,37 +3072,6 @@ func TestBlueGreenMetadataFuncDecisionDoesNotRequestImmediate(t *testing.T) {
 	}
 }
 
-func TestBlueGreenImmediateOutcomeAlwaysConsumesAttempt(t *testing.T) {
-	cases := map[string]v1alpha1.BlueGreenImmediateOutcome{
-		observe.RDSOutcomeSuccess: v1alpha1.BlueGreenImmediateSuccess,
-		observe.RDSOutcomeBusy:    v1alpha1.BlueGreenImmediateBusy,
-		observe.RDSOutcomeSkipped: v1alpha1.BlueGreenImmediateSkipped,
-		observe.RDSOutcomeTimeout: v1alpha1.BlueGreenImmediateTimeout,
-		observe.RDSOutcomeFailed:  v1alpha1.BlueGreenImmediateFailed,
-	}
-	for outcome, want := range cases {
-		t.Run(outcome, func(t *testing.T) {
-			s := writerSnapshot(func(s *observe.Snapshot) {
-				s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
-					DeploymentIdentifier: "bgd-test-1",
-					Source:               "db-1.abc.example",
-					ImmediateAttempt: &v1alpha1.BlueGreenImmediateAttemptStatus{
-						DeploymentIdentifier: "bgd-test-1",
-						Reason:               v1alpha1.BlueGreenImmediateMetadataFuncAbstained,
-						Outcome:              v1alpha1.BlueGreenImmediateRequested,
-						RequestedAt:          metav1.NewTime(s.Now),
-					},
-				}
-				s.Trigger.RDSImmediate = observe.RDSImmediateBlueGreen
-				s.RDS = observe.RDSObservation{Outcome: outcome, Immediate: true}
-			})
-			verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-			if verdict.ImmediateAttempt == nil || verdict.ImmediateAttempt.Outcome != want || !verdict.Observation.RDSImmediate.NotBefore.IsZero() {
-				t.Fatalf("immediate outcome must consume the attempt: %+v", verdict)
-			}
-		})
-	}
-}
 
 func TestBlueGreenActiveWindowAcceptsOnlySameIdentifierImmediateCache(t *testing.T) {
 	build := func(id string, immediate bool) observe.Snapshot {
@@ -3354,7 +3296,11 @@ func TestBlueGreenCachedCompletionDoesNotCloseWindow(t *testing.T) {
 	}
 }
 
-func TestBlueGreenVanishedDeploymentAfterCommitCompletes(t *testing.T) {
+func TestBlueGreenVanishedDeploymentWithoutMetadataHoldsGreen(t *testing.T) {
+	// The one-shot RDS confirmation is retired (owner decision 2026-07-22):
+	// a deployment that vanishes while the metadata function abstains no
+	// longer completes the window. The wire holds the committed green
+	// coordinate until real completion evidence arrives.
 	s := canonicalReturnSnapshot(t)
 	s.Resource.Status.BlueGreen.MetadataFunc = nil
 	s.RDS = observe.RDSObservation{
@@ -3362,8 +3308,8 @@ func TestBlueGreenVanishedDeploymentAfterCommitCompletes(t *testing.T) {
 		BlueGreen: observe.BlueGreenObservation{Checked: true, DeploymentIdentifier: "bgd-test-1"},
 	}
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Phase != v1alpha1.BlueGreenSettling || !verdict.Target.Publish || verdict.Target.Desired.BackendHosts[0] != "db-1.canonical.example" {
-		t.Fatalf("a vanished deployment from the one-shot RDS fallback must begin canonical return: %+v", verdict)
+	if verdict.Phase != v1alpha1.BlueGreenSettling || !verdict.Target.Publish || verdict.Target.Desired.BackendHosts[0] != "192.0.2.10" {
+		t.Fatalf("a vanished deployment without metadata evidence must hold the committed green wire: %+v", verdict)
 	}
 }
 
@@ -6049,18 +5995,6 @@ func TestBlueGreenFalseSuspicionPartialPassRetainsPreparedFacts(t *testing.T) {
 		t.Fatalf("partial false-suspicion pass must retain Prepared: phase=%q", resumed.Report.BlueGreen.Phase)
 	}
 
-	// A real switch starting right after the partial resume still confirms.
-	s.Resource.Status = resumed.Report
-	s.Now = s.Now.Add(time.Second)
-	s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: false}
-	s.RDS.Immediate = true
-	s.RDS.Outcome = observe.RDSOutcomeSuccess
-	s.RDS.ObservedAt = s.Now
-	s.RDS.BlueGreen.Status = blueGreenInProgress
-	confirmed := Decide(s)
-	if confirmed.Report.BlueGreen.Phase != v1alpha1.BlueGreenConfirmed {
-		t.Fatalf("confirmation after partial resume failed: %+v", confirmed.Report.BlueGreen.Phase)
-	}
 }
 
 
