@@ -615,9 +615,20 @@ func reduceBlueGreenCoordinateLane(s observe.Snapshot, deploymentID string, prio
 			consumed[index] = true
 			previous = copyBlueGreenMemberCoordinate(prior[index])
 		}
-		coordinateClaimed := coordinateClaimedByCurrentMember(prior, view, name, check, port)
-		next := advanceBlueGreenMemberCoordinate(s, previous, hasPrevious, deploymentID, view.lane, name, endpoint, port, view.roles[name], view.discovery.DiscoveryLive(), check, checked, probes, coordinateClaimed)
-		out = append(out, next)
+		obs := memberObservation{
+			deploymentID:  deploymentID,
+			lane:          view.lane,
+			label:         name,
+			endpoint:      endpoint,
+			port:          port,
+			role:          view.roles[name],
+			discoveryLive: view.discovery.DiscoveryLive(),
+			check:         check,
+			checked:       checked,
+			probes:        probes,
+			claimed:       coordinateClaimedByCurrentMember(prior, view, name, check, port),
+		}
+		out = append(out, advanceBlueGreenMemberCoordinate(s, previous, hasPrevious, obs))
 	}
 
 	// A live target omission advances its own gate. Partial, cached, source-lane,
@@ -630,15 +641,35 @@ func reduceBlueGreenCoordinateLane(s observe.Snapshot, deploymentID string, prio
 	return out
 }
 
-func advanceBlueGreenMemberCoordinate(s observe.Snapshot, previous v1alpha1.BlueGreenMemberCoordinateStatus, hasPrevious bool, deploymentID string, lane v1alpha1.BlueGreenLane, label, endpoint string, port int32, role v1alpha1.BlueGreenSQLRole, discoveryLive bool, check observe.HostCheck, checked bool, probes observe.BlueGreenMemberCoordinateObservation, coordinateClaimed bool) v1alpha1.BlueGreenMemberCoordinateStatus {
+// memberObservation is one member's complete input for one reducer pass:
+// the identity the discovery observed, this pass's direct check, and the
+// coordinate probes, bundled so the reducer chain reads one name.
+type memberObservation struct {
+	deploymentID  string
+	lane          v1alpha1.BlueGreenLane
+	label         string
+	endpoint      string
+	port          int32
+	role          v1alpha1.BlueGreenSQLRole
+	discoveryLive bool
+	check         observe.HostCheck
+	checked       bool
+	probes        observe.BlueGreenMemberCoordinateObservation
+	claimed       bool
+}
+
+// restampMemberIdentity carries the durable coordinate into this pass under
+// its current identity, clearing a confirmed removal's health history when
+// the member reappears.
+func restampMemberIdentity(previous v1alpha1.BlueGreenMemberCoordinateStatus, obs memberObservation) v1alpha1.BlueGreenMemberCoordinateStatus {
 	next := previous
-	next.DeploymentIdentifier = deploymentID
-	next.Lane = lane
-	next.ObservedLabel = label
-	next.Endpoint = endpoint
-	next.Port = port
-	confirmedMissing := discoveryLive && next.Missing != nil && next.Missing.Confirmed
-	if discoveryLive {
+	next.DeploymentIdentifier = obs.deploymentID
+	next.Lane = obs.lane
+	next.ObservedLabel = obs.label
+	next.Endpoint = obs.endpoint
+	next.Port = obs.port
+	confirmedMissing := obs.discoveryLive && next.Missing != nil && next.Missing.Confirmed
+	if obs.discoveryLive {
 		next.Missing = nil
 	}
 	if confirmedMissing {
@@ -648,22 +679,50 @@ func advanceBlueGreenMemberCoordinate(s observe.Snapshot, previous v1alpha1.Blue
 		next.AddressHealth = v1alpha1.InstanceHealthStatus{}
 		next.WriterRoleGate = v1alpha1.BlueGreenWriterRoleGateStatus{}
 	}
+	return next
+}
 
-	if !checked {
+// seedEmptyCoordinate promotes a same-pass verified proposal into a brand-new
+// active coordinate. Only a true cold start may do this; an existing active
+// always goes through the candidate gate instead.
+func seedEmptyCoordinate(s observe.Snapshot, next, previous v1alpha1.BlueGreenMemberCoordinateStatus, hasPrevious bool, obs memberObservation, proposal blueGreenCoordinateProposalObservation) v1alpha1.BlueGreenMemberCoordinateStatus {
+	_, recoveryThreshold := healthPolicy(s)
+	next.Address = proposal.check.Address
+	if obs.lane == v1alpha1.BlueGreenLaneSource {
+		next.ActiveCoordinate = obs.endpoint
+		next.CoordinatePhase = v1alpha1.BlueGreenCoordinateDNSUnverified
+	} else {
+		next.ActiveCoordinate = proposal.check.Address
+		next.CoordinatePhase = v1alpha1.BlueGreenCoordinateIPVerified
+	}
+	next.Candidate = nil
+	next.MemberHealth = confirmedHealthyStatus(recoveryThreshold, s.Now)
+	if obs.lane == v1alpha1.BlueGreenLaneTarget {
+		next.AddressHealth = confirmedHealthyStatus(recoveryThreshold, s.Now)
+		next.WriterRoleGate = advanceBlueGreenWriterRoleGate(s, next.WriterRoleGate, obs.role, previous, next, obs.check, obs.checked, obs.probes)
+	}
+	stampBlueGreenCoordinateObservation(&next, previous, hasPrevious, s.Now)
+	return next
+}
+
+func advanceBlueGreenMemberCoordinate(s observe.Snapshot, previous v1alpha1.BlueGreenMemberCoordinateStatus, hasPrevious bool, obs memberObservation) v1alpha1.BlueGreenMemberCoordinateStatus {
+	next := restampMemberIdentity(previous, obs)
+
+	if !obs.checked {
 		stampBlueGreenCoordinateObservation(&next, previous, hasPrevious, s.Now)
 		return next
 	}
-	proposal, proposalChecked := blueGreenCoordinateProposal(lane, label, endpoint, port, role, check, checked, probes)
-	identityVerified := blueGreenMonitorIdentityVerified(label, port, check)
-	addressVerified := identityVerified && check.AddressVerified && check.Address != ""
-	memberReachable := identityVerified && check.Reachable
+	proposal, proposalChecked := blueGreenCoordinateProposal(obs)
+	identityVerified := blueGreenMonitorIdentityVerified(obs.label, obs.port, obs.check)
+	addressVerified := identityVerified && obs.check.AddressVerified && obs.check.Address != ""
+	memberReachable := identityVerified && obs.check.Reachable
 
 	next.Reachable = memberReachable
 	next.AddressVerified = addressVerified
 	if identityVerified {
 		next.IdentityVerified = true
-		next.ReadOnly = check.ReadOnly
-		next.InRecovery = check.InRecovery
+		next.ReadOnly = obs.check.ReadOnly
+		next.InRecovery = obs.check.InRecovery
 	} else if !hasPrevious || previous.ActiveCoordinate == "" {
 		next.IdentityVerified = false
 	}
@@ -671,37 +730,22 @@ func advanceBlueGreenMemberCoordinate(s observe.Snapshot, previous v1alpha1.Blue
 	failureThreshold, recoveryThreshold := healthPolicy(s)
 	demotionFloor, recoveryFloor := unhealthyAfter(s), healthyAfter(s)
 	hadActive := hasPrevious && previous.ActiveCoordinate != ""
-	if !hadActive && !proposal.verified && lane == v1alpha1.BlueGreenLaneTarget &&
-		role == v1alpha1.BlueGreenSQLRoleWriter && addressVerified && !check.InRecovery {
+	if !hadActive && !proposal.verified && obs.lane == v1alpha1.BlueGreenLaneTarget &&
+		obs.role == v1alpha1.BlueGreenSQLRoleWriter && addressVerified && !obs.check.InRecovery {
 		// A prepared target writer is intentionally read-only. Its verified IP
 		// may seed an empty coordinate, but it cannot replace an existing one.
-		proposal = blueGreenCoordinateProposalObservation{check: check, verified: true}
+		proposal = blueGreenCoordinateProposalObservation{check: obs.check, verified: true}
 		proposalChecked = true
 	}
-	if !hadActive && proposalChecked && proposal.verified && !coordinateClaimed {
-		next.Address = proposal.check.Address
-		if lane == v1alpha1.BlueGreenLaneSource {
-			next.ActiveCoordinate = endpoint
-			next.CoordinatePhase = v1alpha1.BlueGreenCoordinateDNSUnverified
-		} else {
-			next.ActiveCoordinate = proposal.check.Address
-			next.CoordinatePhase = v1alpha1.BlueGreenCoordinateIPVerified
-		}
-		next.Candidate = nil
-		next.MemberHealth = confirmedHealthyStatus(recoveryThreshold, s.Now)
-		if lane == v1alpha1.BlueGreenLaneTarget {
-			next.AddressHealth = confirmedHealthyStatus(recoveryThreshold, s.Now)
-			next.WriterRoleGate = advanceBlueGreenWriterRoleGate(s, next.WriterRoleGate, role, previous, next, check, checked, probes)
-		}
-		stampBlueGreenCoordinateObservation(&next, previous, hasPrevious, s.Now)
-		return next
+	if !hadActive && proposalChecked && proposal.verified && !obs.claimed {
+		return seedEmptyCoordinate(s, next, previous, hasPrevious, obs, proposal)
 	}
 
 	previousMemberHealth := next.MemberHealth
 	next.MemberHealth = advanceHealth(previousMemberHealth, memberReachable, failureThreshold, recoveryThreshold, demotionFloor, recoveryFloor, s.Now)
 	refreshInstanceHealthObservation(&next.MemberHealth, previousMemberHealth, s.Now, s.MonitorInterval)
 
-	activeObserved, activeReachable := blueGreenActiveAddressObservation(label, port, previous, check, checked, probes, proposal, proposalChecked)
+	activeObserved, activeReachable := blueGreenActiveAddressObservation(previous, obs, proposal, proposalChecked)
 	if hadActive && previous.Address != "" {
 		previousAddressHealth := next.AddressHealth
 		if activeObserved {
@@ -719,22 +763,22 @@ func advanceBlueGreenMemberCoordinate(s observe.Snapshot, previous v1alpha1.Blue
 			next.CoordinatePhase = v1alpha1.BlueGreenCoordinateIPVerified
 		}
 	case proposalChecked && proposal.verified && proposal.check.Address != previous.Address:
-		next.Candidate = advanceBlueGreenCoordinateCandidate(next.Candidate, label, endpoint, proposal.check, true, s.Now, s.MonitorInterval, failureThreshold, recoveryThreshold, demotionFloor)
+		next.Candidate = advanceBlueGreenCoordinateCandidate(next.Candidate, obs.label, obs.endpoint, proposal.check, true, s.Now, s.MonitorInterval, failureThreshold, recoveryThreshold, demotionFloor)
 		candidateSucceeded = true
 	}
-	if !candidateSucceeded && probes.Candidate.Checked && next.Candidate != nil {
-		next.Candidate = advanceBlueGreenCoordinateCandidate(next.Candidate, label, endpoint, probes.Candidate.Check, false, s.Now, s.MonitorInterval, failureThreshold, recoveryThreshold, demotionFloor)
+	if !candidateSucceeded && obs.probes.Candidate.Checked && next.Candidate != nil {
+		next.Candidate = advanceBlueGreenCoordinateCandidate(next.Candidate, obs.label, obs.endpoint, obs.probes.Candidate.Check, false, s.Now, s.MonitorInterval, failureThreshold, recoveryThreshold, demotionFloor)
 	}
 
-	if hadActive && next.AddressHealth.Phase == v1alpha1.HealthUnhealthy && memberReachable && endpoint != "" {
-		next.ActiveCoordinate = endpoint
+	if hadActive && next.AddressHealth.Phase == v1alpha1.HealthUnhealthy && memberReachable && obs.endpoint != "" {
+		next.ActiveCoordinate = obs.endpoint
 		next.CoordinatePhase = v1alpha1.BlueGreenCoordinateDNSFallback
 	}
 	if next.CoordinatePhase == "" {
 		next.CoordinatePhase = v1alpha1.BlueGreenCoordinateDNSUnverified
 	}
-	if lane == v1alpha1.BlueGreenLaneTarget {
-		next.WriterRoleGate = advanceBlueGreenWriterRoleGate(s, next.WriterRoleGate, role, previous, next, check, checked, probes)
+	if obs.lane == v1alpha1.BlueGreenLaneTarget {
+		next.WriterRoleGate = advanceBlueGreenWriterRoleGate(s, next.WriterRoleGate, obs.role, previous, next, obs.check, obs.checked, obs.probes)
 	}
 	stampBlueGreenCoordinateObservation(&next, previous, hasPrevious, s.Now)
 	return next
@@ -954,7 +998,9 @@ type blueGreenCoordinateProposalObservation struct {
 	verified bool
 }
 
-func blueGreenCoordinateProposal(lane v1alpha1.BlueGreenLane, label, endpoint string, port int32, role v1alpha1.BlueGreenSQLRole, fallback observe.HostCheck, fallbackChecked bool, probes observe.BlueGreenMemberCoordinateObservation) (blueGreenCoordinateProposalObservation, bool) {
+func blueGreenCoordinateProposal(obs memberObservation) (blueGreenCoordinateProposalObservation, bool) {
+	lane, label, endpoint, port, role := obs.lane, obs.label, obs.endpoint, obs.port, obs.role
+	fallback, fallbackChecked, probes := obs.check, obs.checked, obs.probes
 	ordered := []struct {
 		probe      observe.BlueGreenCoordinateProbeObservation
 		discovered bool
@@ -986,7 +1032,9 @@ func blueGreenCoordinateProposal(lane v1alpha1.BlueGreenLane, label, endpoint st
 	return blueGreenCoordinateProposalObservation{check: fallback, verified: verified}, true
 }
 
-func blueGreenActiveAddressObservation(label string, port int32, previous v1alpha1.BlueGreenMemberCoordinateStatus, fallback observe.HostCheck, fallbackChecked bool, probes observe.BlueGreenMemberCoordinateObservation, proposal blueGreenCoordinateProposalObservation, proposalChecked bool) (bool, bool) {
+func blueGreenActiveAddressObservation(previous v1alpha1.BlueGreenMemberCoordinateStatus, obs memberObservation, proposal blueGreenCoordinateProposalObservation, proposalChecked bool) (bool, bool) {
+	label, port := obs.label, obs.port
+	fallback, fallbackChecked, probes := obs.check, obs.checked, obs.probes
 	if probes.Active.Checked {
 		check := probes.Active.Check
 		return true, check.Reachable && check.AddressVerified && check.Address == previous.Address &&
