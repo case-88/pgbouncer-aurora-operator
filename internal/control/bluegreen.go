@@ -96,6 +96,10 @@ type BlueGreenVerdict struct {
 	// scenario asks runtime to execute next (zero = no opinion).
 	Tick        time.Duration
 	Observation ObservationRequest
+	// BlockReaders names the instances the ordinary reader machine must not
+	// admit this pass — green clones and members an open or recent window
+	// still owns. Decide merges it by field, never by calling back in here.
+	BlockReaders map[string]bool
 	// RoleGroups is the one execution projection for this pass. Raw AWS
 	// relations never participate in routing; report only displays them.
 	RoleGroups BlueGreenRoleGroups
@@ -318,6 +322,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	finalRoles := findBlueGreenRoles(s, evidence, view, verdict.Coordinates)
 	verdict.RoleGroups = finalRoles.Groups
 	verdict.RolesCertain = finalRoles.Certain
+	verdict.BlockReaders = blockGreenReaders(s, evidence.Readers, map[string]bool{})
 	setBlueGreenID(s, &verdict)
 	reduceBlueGreenStartSnapshot(s, &verdict)
 	verdict.Observation = blueGreenObservationRequest(s, verdict)
@@ -2735,29 +2740,4 @@ func greenView(s observe.Snapshot) observe.BlueGreenObservation {
 	}
 	view.TargetWriter = discovery.Writer
 	return view
-}
-
-func blueGreenTransitionReason(phase v1alpha1.BlueGreenPhase) string {
-	switch phase {
-	case v1alpha1.BlueGreenPrepared:
-		return "blue/green deployment is prepared"
-	case v1alpha1.BlueGreenSuspected:
-		return "blue/green switch is suspected"
-	case v1alpha1.BlueGreenConfirmed:
-		return "blue/green switch is confirmed"
-	case v1alpha1.BlueGreenSwitching:
-		return "blue/green backends are switching"
-	case v1alpha1.BlueGreenHolding:
-		return "blue/green writer is held"
-	case v1alpha1.BlueGreenResuming:
-		return "blue/green writer is resuming"
-	case v1alpha1.BlueGreenWaiting:
-		return "blue/green waits for the source writer"
-	case v1alpha1.BlueGreenSettling:
-		return "blue/green coordinates are settling"
-	case v1alpha1.BlueGreenCompleted:
-		return "blue/green switch completed"
-	default:
-		return "blue/green transition is active"
-	}
 }

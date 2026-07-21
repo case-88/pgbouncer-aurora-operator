@@ -487,22 +487,3 @@ func failoverStatus(writer WriterVerdict) v1alpha1.FailoverStatus {
 	}
 	return status
 }
-
-func failoverTransitionReason(phase v1alpha1.FailoverPhase) string {
-	switch phase {
-	case v1alpha1.FailoverDetected:
-		return "writer change awaits corroboration"
-	case v1alpha1.FailoverSwitching:
-		return "writer failover is switching"
-	case v1alpha1.FailoverWaiting:
-		return "writer failover waits for recovery"
-	case v1alpha1.FailoverSettling:
-		return "writer failover is settling"
-	case v1alpha1.FailoverSettled:
-		return "writer failover is settled"
-	case v1alpha1.FailoverHeld:
-		return "writer routing is held"
-	default:
-		return "writer failover is active"
-	}
-}

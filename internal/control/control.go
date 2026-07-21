@@ -90,7 +90,12 @@ func Decide(s observe.Snapshot) Decision {
 	readers := holdOrdinaryReaders(s)
 	if !blueGreen.OwnsReader {
 		keep, block := failoverReaderRules(writer)
-		block = blockGreenReaders(s, d.Evidence.Readers, block)
+		if block == nil && len(blueGreen.BlockReaders) > 0 {
+			block = map[string]bool{}
+		}
+		for name := range blueGreen.BlockReaders {
+			block[name] = true
+		}
 		readers = decideReaders(s, d.Evidence, d.Writer, keep, block, health)
 	}
 	readerSelected := false
@@ -468,4 +473,63 @@ func copyNameMap(in map[string]string) map[string]string {
 		out[name] = value
 	}
 	return out
+}
+
+// Transition vocabulary. The cross-scenario TopologyTransition lives here,
+// and so do its phase sentences.
+func blueGreenTransitionReason(phase v1alpha1.BlueGreenPhase) string {
+	switch phase {
+	case v1alpha1.BlueGreenPrepared:
+		return "blue/green deployment is prepared"
+	case v1alpha1.BlueGreenSuspected:
+		return "blue/green switch is suspected"
+	case v1alpha1.BlueGreenConfirmed:
+		return "blue/green switch is confirmed"
+	case v1alpha1.BlueGreenSwitching:
+		return "blue/green backends are switching"
+	case v1alpha1.BlueGreenHolding:
+		return "blue/green writer is held"
+	case v1alpha1.BlueGreenResuming:
+		return "blue/green writer is resuming"
+	case v1alpha1.BlueGreenWaiting:
+		return "blue/green waits for the source writer"
+	case v1alpha1.BlueGreenSettling:
+		return "blue/green coordinates are settling"
+	case v1alpha1.BlueGreenCompleted:
+		return "blue/green switch completed"
+	default:
+		return "blue/green transition is active"
+	}
+}
+
+func failoverTransitionReason(phase v1alpha1.FailoverPhase) string {
+	switch phase {
+	case v1alpha1.FailoverDetected:
+		return "writer change awaits corroboration"
+	case v1alpha1.FailoverSwitching:
+		return "writer failover is switching"
+	case v1alpha1.FailoverWaiting:
+		return "writer failover waits for recovery"
+	case v1alpha1.FailoverSettling:
+		return "writer failover is settling"
+	case v1alpha1.FailoverSettled:
+		return "writer failover is settled"
+	case v1alpha1.FailoverHeld:
+		return "writer routing is held"
+	default:
+		return "writer failover is active"
+	}
+}
+
+func fallbackTransitionReason(phase v1alpha1.FallbackPhase) string {
+	switch phase {
+	case v1alpha1.FallbackEntering:
+		return "reader fallback is entering"
+	case v1alpha1.FallbackActive:
+		return "reader fallback routes to the writer"
+	case v1alpha1.FallbackExiting:
+		return "reader fallback is exiting"
+	default:
+		return "reader fallback is active"
+	}
 }

@@ -960,19 +960,6 @@ func earliestMissingSince(missing map[string]metav1.Time) time.Time {
 	return earliest
 }
 
-func fallbackTransitionReason(phase v1alpha1.FallbackPhase) string {
-	switch phase {
-	case v1alpha1.FallbackEntering:
-		return "reader fallback is entering"
-	case v1alpha1.FallbackActive:
-		return "reader fallback routes to the writer"
-	case v1alpha1.FallbackExiting:
-		return "reader fallback is exiting"
-	default:
-		return "reader fallback is active"
-	}
-}
-
 func readerSetTransitionReason(phase v1alpha1.ReaderSetPhase) string {
 	switch phase {
 	case v1alpha1.ReaderSetVerifying:
