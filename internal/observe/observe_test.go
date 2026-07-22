@@ -2456,3 +2456,69 @@ func TestCacheChangesNamesNewFacts(t *testing.T) {
 		t.Fatalf("an identical cache must report no changes: %v", got)
 	}
 }
+func TestPeriodicFailureHoldsConfiguredCadence(t *testing.T) {
+	now := time.Now()
+	d := &RDSDiscovery{Now: func() time.Time { return now }}
+	cr := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "cr"}}
+	key := types.NamespacedName{Namespace: "ns", Name: "cr"}
+
+	if !d.PeriodicDue(cr) {
+		t.Fatal("a CR without a cache must be due")
+	}
+	d.recordPeriodicOutcome(key, RDSObservation{Outcome: RDSOutcomeFailed}, now)
+	if d.PeriodicDue(cr) {
+		t.Fatal("a failed attempt must hold the steady cadence, not re-arm on the next tick")
+	}
+	now = now.Add(DefaultRDSRefreshInterval)
+	if !d.PeriodicDue(cr) {
+		t.Fatal("the configured interval must re-arm the next attempt")
+	}
+	d.recordPeriodicOutcome(key, RDSObservation{Outcome: RDSOutcomeSuccess}, now)
+	if !d.PeriodicDue(cr) {
+		t.Fatal("success clears the hold; due stays cache-driven")
+	}
+}
+
+func TestPeriodicDenialDoesNotHoldCadence(t *testing.T) {
+	now := time.Now()
+	d := &RDSDiscovery{Now: func() time.Time { return now }}
+	cr := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "cr"}}
+	key := types.NamespacedName{Namespace: "ns", Name: "cr"}
+
+	d.recordPeriodicOutcome(key, RDSObservation{Outcome: RDSOutcomeBusy}, now)
+	d.recordPeriodicOutcome(key, RDSObservation{Outcome: RDSOutcomeSkipped}, now)
+	if !d.PeriodicDue(cr) {
+		t.Fatal("a ticket denial is not an attempt and must not delay the next one")
+	}
+}
+
+func TestPeriodicTimeoutHoldsCadence(t *testing.T) {
+	now := time.Now()
+	d := &RDSDiscovery{Now: func() time.Time { return now }}
+	cr := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "cr"}}
+	key := types.NamespacedName{Namespace: "ns", Name: "cr"}
+
+	d.recordPeriodicOutcome(key, RDSObservation{Outcome: RDSOutcomeTimeout}, now)
+	if d.PeriodicDue(cr) {
+		t.Fatal("a timed-out attempt must hold the steady cadence")
+	}
+}
+
+func TestPeriodicHoldSweepForgetsDeletedCRs(t *testing.T) {
+	now := time.Now()
+	d := &RDSDiscovery{Now: func() time.Time { return now }}
+	deleted := types.NamespacedName{Namespace: "ns", Name: "deleted"}
+	alive := types.NamespacedName{Namespace: "ns", Name: "alive"}
+
+	d.recordPeriodicOutcome(deleted, RDSObservation{Outcome: RDSOutcomeFailed}, now)
+	now = now.Add(2 * DefaultRDSRefreshInterval)
+	d.recordPeriodicOutcome(alive, RDSObservation{Outcome: RDSOutcomeFailed}, now)
+
+	d.periodicFailMu.Lock()
+	_, deletedKept := d.periodicFailAt[deleted]
+	_, aliveKept := d.periodicFailAt[alive]
+	d.periodicFailMu.Unlock()
+	if deletedKept || !aliveKept {
+		t.Fatalf("deletedKept=%v aliveKept=%v, want expired holds swept and live holds kept", deletedKept, aliveKept)
+	}
+}

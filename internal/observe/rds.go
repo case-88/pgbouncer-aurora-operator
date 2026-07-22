@@ -240,6 +240,57 @@ type RDSDiscovery struct {
 
 	mu   sync.Mutex
 	apis map[string]RDSAPI
+
+	// periodicFailAt holds the last failed periodic attempt per CR. A failure
+	// never refreshes the durable cache, so without this hold the due
+	// predicate would re-arm every worker tick and a deleted cluster would
+	// turn the steady cadence into a request storm (2026-07-22 account
+	// throttling incident).
+	periodicFailMu sync.Mutex
+	periodicFailAt map[types.NamespacedName]time.Time
+}
+
+// recordPeriodicOutcome marks or clears the failure hold. Only completed
+// attempts count: a ticket denial is not an attempt and must not delay the
+// next one.
+func (d *RDSDiscovery) recordPeriodicOutcome(key types.NamespacedName, observation RDSObservation, now time.Time) {
+	switch observation.Outcome {
+	case RDSOutcomeSuccess:
+		d.periodicFailMu.Lock()
+		delete(d.periodicFailAt, key)
+		d.sweepPeriodicHolds(now)
+		d.periodicFailMu.Unlock()
+	case RDSOutcomeFailed, RDSOutcomeTimeout:
+		d.periodicFailMu.Lock()
+		if d.periodicFailAt == nil {
+			d.periodicFailAt = map[types.NamespacedName]time.Time{}
+		}
+		d.periodicFailAt[key] = now
+		d.sweepPeriodicHolds(now)
+		d.periodicFailMu.Unlock()
+	}
+}
+
+// sweepPeriodicHolds drops entries whose hold expired long ago — a deleted
+// CR is never observed again, so without this its entry would outlive it.
+// Must run under periodicFailMu.
+func (d *RDSDiscovery) sweepPeriodicHolds(now time.Time) {
+	interval := d.RefreshInterval
+	if interval <= 0 {
+		interval = DefaultRDSRefreshInterval
+	}
+	for key, failedAt := range d.periodicFailAt {
+		if now.Sub(failedAt) >= 2*interval {
+			delete(d.periodicFailAt, key)
+		}
+	}
+}
+
+func (d *RDSDiscovery) heldAfterFailure(key types.NamespacedName, now time.Time, interval time.Duration) bool {
+	d.periodicFailMu.Lock()
+	defer d.periodicFailMu.Unlock()
+	failedAt, ok := d.periodicFailAt[key]
+	return ok && now.Sub(failedAt) < interval
 }
 
 // ObservePeriodic performs the central worker's ticketed, bounded steady
@@ -263,7 +314,9 @@ func (d *RDSDiscovery) ObservePeriodic(ctx context.Context, cr *v1alpha1.PgBounc
 	includeBG :=
 		cr.Status.RDS.BluegreenRefreshedAt == nil ||
 			d.Now().Sub(cr.Status.RDS.BluegreenRefreshedAt.Time) >= bgInterval
-	return d.observe(ctx, cr, floor, includeBG, false, false)
+	observation := d.observe(ctx, cr, floor, includeBG, false, false)
+	d.recordPeriodicOutcome(types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}, observation, d.discoveryNow())
+	return observation
 }
 
 // PeriodicDue is the single public cadence predicate used by the central
@@ -288,6 +341,12 @@ func (d *RDSDiscovery) periodicDue(cr *v1alpha1.PgBouncerAurora, now time.Time) 
 	}
 	coreDue := cr.Status.RDS.RefreshedAt == nil || now.Sub(cr.Status.RDS.RefreshedAt.Time) >= refreshInterval
 	blueGreenDue := cr.Status.RDS.BluegreenRefreshedAt == nil || now.Sub(cr.Status.RDS.BluegreenRefreshedAt.Time) >= blueGreenInterval
+	// A failed attempt holds the configured cadence: a broken or deleted
+	// cluster is re-checked at the steady interval, never at the worker tick.
+	if (coreDue || blueGreenDue) &&
+		d.heldAfterFailure(types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}, now, refreshInterval) {
+		return false, false
+	}
 	return coreDue, blueGreenDue
 }
 
@@ -298,6 +357,15 @@ func (d *RDSDiscovery) periodicDue(cr *v1alpha1.PgBouncerAurora, now time.Time) 
 // every due CR. The returned map keeps the API fact scoped to each CR for
 // independent status writes.
 func (d *RDSDiscovery) ObservePeriodicBatch(ctx context.Context, crs []v1alpha1.PgBouncerAurora) map[types.NamespacedName]RDSObservation {
+	results := d.observePeriodicBatch(ctx, crs)
+	now := d.discoveryNow()
+	for key, observation := range results {
+		d.recordPeriodicOutcome(key, observation, now)
+	}
+	return results
+}
+
+func (d *RDSDiscovery) observePeriodicBatch(ctx context.Context, crs []v1alpha1.PgBouncerAurora) map[types.NamespacedName]RDSObservation {
 	results := make(map[types.NamespacedName]RDSObservation, len(crs))
 	if len(crs) == 0 {
 		return results
