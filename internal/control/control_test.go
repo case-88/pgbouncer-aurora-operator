@@ -7254,7 +7254,7 @@ func TestBlueGreenPartialVerificationHoldsWholeGroup(t *testing.T) {
 // A durably Unhealthy sole reader resolves the restored group to empty,
 // and an empty group under a reader-answering endpoint holds: the durable
 // law alone classifies, and the hold protects the served wire.
-func TestBlueGreenReturnUnprobedPassNeverExcludesAsDead(t *testing.T) {
+func TestBlueGreenReturnSoleUnhealthyReaderResolvesToEmptyAndHolds(t *testing.T) {
 	s := canonicalReturnSnapshot(t)
 	deadSince := metav1.NewTime(s.Now.Add(-time.Minute))
 	observedAt := metav1.NewTime(s.Now)
@@ -7351,5 +7351,47 @@ func TestBlueGreenCoordinatesRenameAcrossUncheckedPassInheritsCoordinate(t *test
 	}
 	if total != 1 {
 		t.Fatalf("exactly one coordinate may own the address after the rename: %+v", third.Report.BlueGreen.Coordinates)
+	}
+}
+
+// The DNS-fallback counterexample: a green reader may legitimately serve
+// its DNS endpoint while its verified IP is down. The group proof must
+// then accept the coordinate that representation actually answers from —
+// and still hold when the reader endpoint answers from anywhere else.
+func TestBlueGreenReturnProvesDNSFallbackWireByItsAnsweredCoordinate(t *testing.T) {
+	dnsFallbackReturnSnapshot := func() observe.Snapshot {
+		s := canonicalReturnSnapshot(t)
+		s.Published.Reader.Desired.BackendHosts = []string{"green-reader.example"}
+		s.Resource.Status.BlueGreen.Coordinates = &v1alpha1.BlueGreenCoordinateSetStatus{
+			Members: []v1alpha1.BlueGreenMemberCoordinateStatus{{
+				Lane: v1alpha1.BlueGreenLaneTarget, ObservedLabel: "green-reader",
+				Endpoint: "green-reader.example", ActiveCoordinate: "green-reader.example",
+				Address: "192.0.2.99", Port: 5432,
+				CoordinatePhase: v1alpha1.BlueGreenCoordinateDNSFallback,
+			}},
+		}
+		s.BlueGreenTargetMonitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
+			"green-reader": {
+				Reachable: true, ReadOnly: true, InRecovery: true, Identity: "green-reader",
+				Address: "192.0.2.20", Port: 5432,
+			},
+		}}
+		return s
+	}
+
+	s := dnsFallbackReturnSnapshot()
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if !verdict.Reader.Publish || !reflect.DeepEqual(verdict.Reader.Desired.BackendHosts, []string{"db-0.canonical.example"}) {
+		t.Fatalf("the DNS representation answering from the same coordinate must release the jump: %+v", verdict.Reader.Desired.BackendHosts)
+	}
+
+	s = dnsFallbackReturnSnapshot()
+	check := s.Monitor.Hosts[clusterReaderProbeName]
+	check.Address = "203.0.113.9"
+	s.Monitor.Hosts[clusterReaderProbeName] = check
+	s.SourceMonitor.Hosts[clusterReaderProbeName] = check
+	verdict = DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if !reflect.DeepEqual(verdict.Reader.Desired.BackendHosts, []string{"green-reader.example"}) {
+		t.Fatalf("an unserved answering address must hold the DNS-fallback wire: %+v", verdict.Reader.Desired.BackendHosts)
 	}
 }

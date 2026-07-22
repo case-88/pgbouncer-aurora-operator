@@ -2279,16 +2279,45 @@ func servingReaderCoordinates(s observe.Snapshot) bool {
 
 // publishedReaderAddress reports whether the answering address is one the
 // reader wire is serving right now — the group-level fact that the reader
-// endpoint reached the switched world, with no per-member mapping.
+// endpoint reached the switched world, with no per-member mapping. A
+// published host may be the verified IP itself, or a member's DNS
+// fallback; the served set is therefore the published representations
+// joined with the coordinates those members actually answered from.
 func publishedReaderAddress(s observe.Snapshot, address string) bool {
 	if address == "" {
 		return false
 	}
+	published := map[string]bool{}
 	for _, host := range s.Published.Reader.Desired.BackendHosts {
-		if published, _, err := net.SplitHostPort(host); err == nil {
-			host = published
+		if bare, _, err := net.SplitHostPort(host); err == nil {
+			host = bare
 		}
-		if host == address {
+		published[host] = true
+	}
+	if published[address] {
+		return true
+	}
+	if s.Resource == nil || s.Resource.Status.BlueGreen.Coordinates == nil {
+		return false
+	}
+	for _, member := range s.Resource.Status.BlueGreen.Coordinates.Members {
+		if member.Lane != v1alpha1.BlueGreenLaneTarget {
+			continue
+		}
+		host := targetCoordinateHost(member)
+		if bare, _, err := net.SplitHostPort(host); err == nil {
+			host = bare
+		}
+		if !published[host] {
+			continue
+		}
+		if member.Address == address {
+			return true
+		}
+		if member.Candidate != nil && member.Candidate.Address == address {
+			return true
+		}
+		if check, ok := s.BlueGreenTargetMonitor.Hosts[member.ObservedLabel]; ok && check.Address == address {
 			return true
 		}
 	}
