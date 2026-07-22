@@ -22,6 +22,16 @@ import (
 // reconcile worker limit bounds how many such lanes run at once.
 const DefaultMonitorWorkersPerCR = 10
 
+// One pooled monitor connection serves this many probes before it is closed
+// and re-dialed, and never outlives the age cap. Count-based reuse adapts to
+// cadence: ten probes is one second of a fast window but a hundred seconds
+// of steady state. The age cap forces periodic DNS re-resolution and
+// credential pickup even for rarely probed members.
+const (
+	DefaultMonitorConnReuse    = 10
+	DefaultMonitorConnLifetime = 10 * time.Minute
+)
+
 // HostChecks is the real HostMonitor: it dials every given endpoint
 // concurrently and records per-host facts.
 type HostChecks struct {
@@ -33,12 +43,104 @@ type HostChecks struct {
 	// DefaultMonitorWorkersPerCR; the manager's --workers separately bounds
 	// the number of CR lanes that can run together.
 	Workers int
+	// ReuseCount is how many probes one pooled connection serves before a
+	// reconnect (--monitor-conn-reuse); zero means the default.
+	ReuseCount int
+	// MaxLifetime is the pooled connection age cap
+	// (--monitor-conn-lifetime); zero means the default.
+	MaxLifetime time.Duration
+	// Pool keeps probe connections alive across observation passes. A nil
+	// pool dials fresh for every probe.
+	Pool *ProbePool
+	// dial and now are test seams; nil uses pgx.Connect and time.Now.
+	dial func(ctx context.Context, dsn string) (probeConn, error)
+	now  func() time.Time
+}
+
+// probeConn is the slice of *pgx.Conn the monitor uses; tests fake it.
+type probeConn interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Close(ctx context.Context) error
+}
+
+// ProbePool holds live monitor connections. It exists once per operator
+// process; entries are keyed per CR and member so same-named instances in
+// different clusters never share a wire.
+type ProbePool struct {
+	mu    sync.Mutex
+	conns map[poolKey]*pooledConn
+}
+
+func NewProbePool() *ProbePool {
+	return &ProbePool{conns: map[poolKey]*pooledConn{}}
+}
+
+type poolKey struct {
+	cr     string
+	member string
+}
+
+// pooledConn serializes probes of one member: a concurrent lane waits on the
+// entry lock rather than interleave queries on one wire.
+type pooledConn struct {
+	mu          sync.Mutex
+	conn        probeConn
+	endpoint    string
+	uses        int
+	connectedAt time.Time
+}
+
+// close must run under the entry lock.
+func (c *pooledConn) close() {
+	if c.conn != nil {
+		_ = c.conn.Close(context.Background())
+		c.conn = nil
+	}
+	c.uses = 0
+}
+
+func (p *ProbePool) entry(cr, member string) *pooledConn {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	key := poolKey{cr: cr, member: member}
+	entry, ok := p.conns[key]
+	if !ok {
+		entry = &pooledConn{}
+		p.conns[key] = entry
+	}
+	return entry
+}
+
+// prune closes connections for members that left this CR's monitor set: a
+// pooled connection lives exactly as long as its member is monitored.
+func (p *ProbePool) prune(cr string, monitored map[string]string) {
+	p.mu.Lock()
+	var stale []*pooledConn
+	for key, entry := range p.conns {
+		if key.cr != cr {
+			continue
+		}
+		if _, ok := monitored[key.member]; ok {
+			continue
+		}
+		stale = append(stale, entry)
+		delete(p.conns, key)
+	}
+	p.mu.Unlock()
+	for _, entry := range stale {
+		entry.mu.Lock()
+		entry.close()
+		entry.mu.Unlock()
+	}
 }
 
 // Check dials each instance endpoint once. A failed dial is a fact
 // (Reachable=false plus the error), never an aborted observation.
 func (m HostChecks) Check(ctx context.Context, cr *v1alpha1.PgBouncerAurora, endpoints map[string]string, port int32) MonitorObservation {
 	out := MonitorObservation{Ran: true, Hosts: map[string]HostCheck{}}
+	if m.Pool != nil {
+		defer m.Pool.prune(crKey(cr), endpoints)
+	}
 	if len(endpoints) == 0 {
 		return out
 	}
@@ -98,23 +200,105 @@ func monitorWorkerCount(configured, targets int) int {
 	return configured
 }
 
+func crKey(cr *v1alpha1.PgBouncerAurora) string {
+	return cr.Namespace + "/" + cr.Name
+}
+
 func (m HostChecks) checkOne(ctx context.Context, cr *v1alpha1.PgBouncerAurora, expectedIdentity, endpoint string, port int32, username, password string, timeout time.Duration) HostCheck {
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	started := time.Now()
-	conn, err := pgx.Connect(dialCtx, discoveryDSN(cr, endpoint, port, username, password, timeout))
-	if err != nil {
-		return HostCheck{Err: err.Error()}
-	}
-	defer conn.Close(context.Background())
+	dsn := discoveryDSN(cr, endpoint, port, username, password, timeout)
+	started := m.clock()
 
+	if m.Pool == nil {
+		conn, err := m.connect(dialCtx, dsn)
+		if err != nil {
+			return HostCheck{Err: err.Error()}
+		}
+		defer conn.Close(context.Background())
+		return probeHost(dialCtx, conn, expectedIdentity, started)
+	}
+
+	entry := m.Pool.entry(crKey(cr), expectedIdentity)
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+
+	reused := entry.conn != nil && entry.endpoint == endpoint &&
+		entry.uses < m.reuseLimit() && started.Sub(entry.connectedAt) < m.connLifetime()
+	if !reused {
+		entry.close()
+		if err := m.redial(dialCtx, entry, dsn, endpoint); err != nil {
+			return HostCheck{Err: err.Error()}
+		}
+	}
+	check := probeHost(dialCtx, entry.conn, expectedIdentity, started)
+	if !check.Reachable && reused {
+		// A reused wire may be stale — broken, or silently re-pointed at
+		// another instance. One fresh dial decides whether the member or
+		// the wire failed.
+		entry.close()
+		if err := m.redial(dialCtx, entry, dsn, endpoint); err != nil {
+			return HostCheck{Err: err.Error()}
+		}
+		check = probeHost(dialCtx, entry.conn, expectedIdentity, started)
+	}
+	if check.Reachable {
+		entry.uses++
+	} else {
+		// Only a successful observation keeps a pooled wire.
+		entry.close()
+	}
+	return check
+}
+
+// redial must run under the entry lock.
+func (m HostChecks) redial(ctx context.Context, entry *pooledConn, dsn, endpoint string) error {
+	conn, err := m.connect(ctx, dsn)
+	if err != nil {
+		return err
+	}
+	entry.conn = conn
+	entry.endpoint = endpoint
+	entry.connectedAt = m.clock()
+	return nil
+}
+
+func (m HostChecks) connect(ctx context.Context, dsn string) (probeConn, error) {
+	if m.dial != nil {
+		return m.dial(ctx, dsn)
+	}
+	return pgx.Connect(ctx, dsn)
+}
+
+func (m HostChecks) clock() time.Time {
+	if m.now != nil {
+		return m.now()
+	}
+	return time.Now()
+}
+
+func (m HostChecks) reuseLimit() int {
+	if m.ReuseCount > 0 {
+		return m.ReuseCount
+	}
+	return DefaultMonitorConnReuse
+}
+
+func (m HostChecks) connLifetime() time.Duration {
+	if m.MaxLifetime > 0 {
+		return m.MaxLifetime
+	}
+	return DefaultMonitorConnLifetime
+}
+
+func probeHost(ctx context.Context, conn probeConn, expectedIdentity string, started time.Time) HostCheck {
 	var inRecovery bool
 	var readOnly string
 	var identity string
 	var address string
 	var serverPort int32
-	err = conn.QueryRow(dialCtx,
+	err := conn.QueryRow(ctx,
 		"SELECT pg_is_in_recovery(), current_setting('transaction_read_only'), aurora_db_instance_identifier(), coalesce(host(inet_server_addr()), ''), inet_server_port()",
 	).Scan(&inRecovery, &readOnly, &identity, &address, &serverPort)
 	latency := time.Since(started)

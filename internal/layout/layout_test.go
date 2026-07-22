@@ -51,6 +51,7 @@ var fixed = []string{
 	"internal/logging/logging.go",
 	"internal/observe/kube.go",
 	"internal/observe/monitor.go",
+	"internal/observe/monitor_test.go",
 	"internal/observe/observe.go",
 	"internal/observe/observe_test.go",
 	"internal/observe/rds.go",

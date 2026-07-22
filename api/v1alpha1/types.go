@@ -636,7 +636,6 @@ const (
 	BlueGreenLaneTarget BlueGreenLane = "Target"
 )
 
-
 // BlueGreenSQLRole is the role observed by SQL discovery in a start snapshot.
 // Current target roles remain owned by TargetDiscovery rather than coordinates.
 // +kubebuilder:validation:Enum=Writer;Reader
@@ -783,9 +782,6 @@ type BlueGreenStatus struct {
 	// from aurora_replica_status().
 	TargetDiscovery *BlueGreenTargetDiscoveryStatus `json:"targetDiscovery,omitempty"`
 }
-
-
-
 
 // BlueGreenTargetDiscoveryStatus is the last successful target-cluster SQL
 // topology observation. DeploymentIdentifier prevents a previous deployment's

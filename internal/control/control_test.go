@@ -6052,15 +6052,6 @@ func blueGreenStartSnapshotFixture() observe.Snapshot {
 	return s
 }
 
-
-
-
-
-
-
-
-
-
 func TestBlueGreenFalseSuspicionResumesMutableCollection(t *testing.T) {
 	s := blueGreenStartSnapshotFixture()
 	prepared := Decide(s)
@@ -6123,7 +6114,6 @@ func TestBlueGreenFalseSuspicionPartialPassRetainsPreparedFacts(t *testing.T) {
 		t.Fatalf("confirmation after partial resume failed: %+v", confirmed.Report.BlueGreen.Phase)
 	}
 }
-
 
 func TestBlueGreenCoordinatesColdStartUsesVerifiedIP(t *testing.T) {
 	s := blueGreenCoordinateFixture()

@@ -773,7 +773,7 @@ func (o Observer) cachedBlueGreen(cr *v1alpha1.PgBouncerAurora, now time.Time) (
 		view.Relations = append(view.Relations, BlueGreenRelation{
 			SourceName: relation.SourceName,
 			TargetName: relation.TargetName,
-			Status:       relation.Status,
+			Status:     relation.Status,
 		})
 	}
 	for name, metadata := range cache.BlueGreen.TargetInventory {
@@ -1423,7 +1423,7 @@ type Snapshot struct {
 	// even when the same observed label exists on both clusters. Blue/Green
 	// control reads these fields; Monitor remains the ordinary compatibility
 	// overlay until the G7 cleanup removes its legacy target projection.
-	SourceMonitor       MonitorObservation
+	SourceMonitor          MonitorObservation
 	BlueGreenTargetMonitor MonitorObservation
 	// BlueGreenCoordinateMonitor retains the separate active-IP, pending-IP,
 	// DNS, and DNS-discovered direct checks that the merged target monitor cannot
@@ -1661,7 +1661,7 @@ type BlueGreenObservation struct {
 type BlueGreenRelation struct {
 	SourceName string
 	TargetName string
-	Status       string
+	Status     string
 }
 
 // WorkloadObservation is the two Deployments and their Pods. Err carries a

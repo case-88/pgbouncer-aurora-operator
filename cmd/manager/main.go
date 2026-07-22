@@ -43,7 +43,8 @@ func splitNames(raw string) []string {
 func main() {
 	var metricsAddr, probeAddr string
 	var enableLeaderElection bool
-	var rdsRatePerSecond, workers, monitorWorkersPerCR int
+	var rdsRatePerSecond, workers, monitorWorkersPerCR, monitorConnReuse int
+	var monitorConnLifetime time.Duration
 	var rdsRefreshInterval, rdsBlueGreenInterval, rdsImmediateInterval, rdsAPITimeout time.Duration
 	var baseInterval, discoveryInterval, discoveryTimeout, monitorInterval, monitorTimeout time.Duration
 	var statusRefreshInterval time.Duration
@@ -69,6 +70,10 @@ func main() {
 		"status page snapshot cadence: one CR list per tick, also served to the browser as its poll interval")
 	flag.IntVar(&monitorWorkersPerCR, "monitor-workers-per-cr", observe.DefaultMonitorWorkersPerCR,
 		"maximum concurrent direct monitor checks within one CR lane")
+	flag.IntVar(&monitorConnReuse, "monitor-conn-reuse", observe.DefaultMonitorConnReuse,
+		"probes served by one pooled monitor connection before it reconnects")
+	flag.DurationVar(&monitorConnLifetime, "monitor-conn-lifetime", observe.DefaultMonitorConnLifetime,
+		"maximum age of a pooled monitor connection before it reconnects")
 	flag.IntVar(&workers, "workers", 4,
 		"per-CR reconcile concurrency (MaxConcurrentReconciles)")
 	flag.StringVar(&watchNamespace, "watch-namespace", "",
@@ -235,9 +240,12 @@ func main() {
 			SQL:                 observe.SQLDiscovery{Client: manager.GetClient(), Timeout: discoveryTimeout},
 			TargetDiscoveryGate: observe.NewTargetDiscoveryGate(),
 			Hosts: observe.HostChecks{
-				Client:  manager.GetClient(),
-				Timeout: monitorTimeout,
-				Workers: monitorWorkersPerCR,
+				Client:      manager.GetClient(),
+				Timeout:     monitorTimeout,
+				Workers:     monitorWorkersPerCR,
+				ReuseCount:  monitorConnReuse,
+				MaxLifetime: monitorConnLifetime,
+				Pool:        observe.NewProbePool(),
 			},
 			RDS:                  rdsDiscovery,
 			Now:                  time.Now,

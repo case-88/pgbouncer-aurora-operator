@@ -327,7 +327,6 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	return verdict
 }
 
-
 // currentBlueGreenStartSnapshot returns a baseline only when both lanes are
 // complete in the same pass; partial facts can never replace a prior baseline.
 
@@ -336,7 +335,6 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 
 // mutableStartSnapshot advances only on a complete changed observation and
 // preserves the old timestamps when the facts are identical or incomplete.
-
 
 // sameStartSnapshotFacts compares baseline facts while deliberately ignoring
 // lifecycle state and observation/freeze timestamps.
