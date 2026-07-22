@@ -396,6 +396,10 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 			}
 		}
 	}
+	if in.BlueGreen.ImmediateAttempt != nil {
+		value := *in.BlueGreen.ImmediateAttempt
+		out.BlueGreen.ImmediateAttempt = &value
+	}
 	if in.BlueGreen.MetadataFunc != nil {
 		value := *in.BlueGreen.MetadataFunc
 		out.BlueGreen.MetadataFunc = &value

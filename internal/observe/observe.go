@@ -568,7 +568,7 @@ func targetDiscoveryTargetFromCache(cache v1alpha1.RDSCacheBlueGreenStatus) (Tar
 
 func hasDurableBlueGreenWindow(status v1alpha1.BlueGreenStatus) bool {
 	return status.Source != "" || status.ConfirmedAt != nil || status.CommittedCoordinate != "" ||
-		status.SwitchedAt != nil
+		status.SwitchedAt != nil || status.ImmediateAttempt != nil
 }
 
 func targetDiscoveryIdentifier(cr *v1alpha1.PgBouncerAurora, rds RDSObservation) string {

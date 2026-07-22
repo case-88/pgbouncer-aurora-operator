@@ -42,6 +42,7 @@ const (
 	blueGreenCompleted         = "SWITCHOVER_COMPLETED"
 	blueGreenFailed            = "SWITCHOVER_FAILED"
 	completionMetadataFunc     = "metadataFunc"
+	completionImmediateRDS     = "immediateRDS"
 	completionStartupRDS       = "rdsCompleted+sourceSQL"
 )
 
@@ -70,6 +71,7 @@ type BlueGreenVerdict struct {
 	DeploymentIdentifier              string
 	LastCompletedDeploymentIdentifier string
 	CompletionSource                  string
+	ImmediateAttempt                  *v1alpha1.BlueGreenImmediateAttemptStatus
 	BlockedReason                     string
 	Coordinates                       *v1alpha1.BlueGreenCoordinateSetStatus
 	// Window record to persist: Source is the coordinate we came from and
@@ -129,6 +131,7 @@ type metadataFuncLifecycle struct {
 
 type blueGreenSignals struct {
 	metadata     metadataFuncLifecycle
+	immediateRDS bool
 	greenOpen    bool
 	claimed      bool
 	failed       bool
@@ -217,9 +220,11 @@ func resetBlueGreenForDeployment(s observe.Snapshot) observe.Snapshot {
 		prior.LastCompletedDeploymentIdentifier != deploymentID
 	invalidTarget := prior.TargetDiscovery != nil &&
 		prior.TargetDiscovery.DeploymentIdentifier != deploymentID
+	invalidAttempt := prior.ImmediateAttempt != nil &&
+		prior.ImmediateAttempt.DeploymentIdentifier != deploymentID
 	invalidMetadata := prior.MetadataFunc != nil && prior.MetadataFunc.DeploymentIdentifier != "" &&
 		prior.MetadataFunc.DeploymentIdentifier != deploymentID
-	if prior.DeploymentIdentifier == deploymentID && !invalidCompleted && !invalidTarget && !invalidMetadata {
+	if prior.DeploymentIdentifier == deploymentID && !invalidCompleted && !invalidTarget && !invalidAttempt && !invalidMetadata {
 		return s
 	}
 
@@ -316,6 +321,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	verdict.BlockReaders = blockGreenReaders(s, evidence.Readers, map[string]bool{})
 	setBlueGreenID(s, &verdict)
 	verdict.Observation = blueGreenObservationRequest(s, verdict)
+	requestBlueGreenImmediate(s, &verdict)
 	return verdict
 }
 
@@ -1210,14 +1216,22 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 // checkBlueGreen reads lifecycle signals without choosing a route.
 func checkBlueGreen(s observe.Snapshot, view observe.BlueGreenObservation, roles blueGreenRoles, prior v1alpha1.BlueGreenStatus, deploymentID string) blueGreenSignals {
 	metadata := currentMetadataFuncLifecycle(s, deploymentID)
+	immediateRDS := sameDeploymentImmediateRDS(s, view, prior)
 	greenOpen := greenWriterOpenNow(s, roles.TargetWriter)
+	claimed := metadata.State == v1alpha1.BlueGreenMetadataFuncInProgress ||
+		metadata.State == v1alpha1.BlueGreenMetadataFuncPostProcess ||
+		(!metadata.Authoritative && immediateRDS && view.Exists &&
+			(view.Status == blueGreenInProgress || view.Status == blueGreenPostProcessing))
 	return blueGreenSignals{
-		metadata:  metadata,
-		greenOpen: greenOpen,
-		claimed: metadata.State == v1alpha1.BlueGreenMetadataFuncInProgress ||
-			metadata.State == v1alpha1.BlueGreenMetadataFuncPostProcess,
-		failed:    metadata.State == v1alpha1.BlueGreenMetadataFuncFailed,
-		completed: metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted,
+		metadata:     metadata,
+		immediateRDS: immediateRDS,
+		greenOpen:    greenOpen,
+		claimed:      claimed,
+		failed: metadata.State == v1alpha1.BlueGreenMetadataFuncFailed ||
+			(!metadata.Authoritative && immediateRDS && view.Exists && view.Status == blueGreenFailed),
+		completed: metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted ||
+			(!metadata.Authoritative && immediateRDS && view.Checked && !view.Partial &&
+				(view.Exists && view.Status == blueGreenCompleted || !view.Exists)),
 	}
 }
 
@@ -1257,6 +1271,14 @@ func startBlueGreen(s observe.Snapshot, view observe.BlueGreenObservation, roles
 	}
 	if signals.metadata.State == v1alpha1.BlueGreenMetadataFuncFailed {
 		return BlueGreenVerdict{}
+	}
+	if !signals.metadata.Authoritative && signals.immediateRDS && view.Checked && view.Exists {
+		switch view.Status {
+		case blueGreenCompleted:
+			return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: completionImmediateRDS}
+		case blueGreenFailed:
+			return BlueGreenVerdict{}
+		}
 	}
 
 	source := publishedWriterHost(s)
@@ -1371,10 +1393,12 @@ func serveGreen(s observe.Snapshot, health HealthVerdict, roles blueGreenRoles, 
 	if signals.completed {
 		if signals.metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted {
 			verdict.CompletionSource = completionMetadataFunc
+		} else if signals.immediateRDS {
+			verdict.CompletionSource = completionImmediateRDS
 		} else {
 			verdict.CompletionSource = ""
 		}
-		return returnToSource(s, verdict, health, completionEvidenceAt(signals.metadata))
+		return returnToSource(s, verdict, health, completionEvidenceAt(s, signals.metadata, signals.immediateRDS))
 	}
 	verdict.Target = reloadWriterTarget(s, verdict.Committed)
 	verdict.Phase = v1alpha1.BlueGreenSettling
@@ -1419,7 +1443,12 @@ func blueGreenCompletionObserved(s observe.Snapshot, verdict BlueGreenVerdict) b
 	if metadata := currentMetadataFuncLifecycle(s, verdict.DeploymentIdentifier); metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted {
 		return true
 	}
-	return false
+	if s.Resource == nil {
+		return false
+	}
+	view := greenView(s)
+	return sameDeploymentImmediateRDS(s, view, s.Resource.Status.BlueGreen) && view.Checked && !view.Partial &&
+		(view.Status == blueGreenCompleted || !view.Exists)
 }
 
 func addSourceMonitorTargets(s observe.Snapshot, request *ObservationRequest) bool {
@@ -1460,6 +1489,17 @@ func setBlueGreenID(s observe.Snapshot, verdict *BlueGreenVerdict) {
 	if verdict.CompletionSource == "" && verdict.DeploymentIdentifier == prior.DeploymentIdentifier {
 		verdict.CompletionSource = prior.CompletionSource
 	}
+	if prior.ImmediateAttempt != nil && prior.ImmediateAttempt.DeploymentIdentifier == verdict.DeploymentIdentifier {
+		attempt := *prior.ImmediateAttempt
+		verdict.ImmediateAttempt = &attempt
+	}
+	if s.Trigger.RDSImmediate != observe.RDSImmediateNone && verdict.ImmediateAttempt != nil {
+		if s.RDS.Immediate {
+			verdict.ImmediateAttempt.Outcome = immediateOutcome(s.RDS.Outcome)
+		} else {
+			verdict.ImmediateAttempt.Outcome = v1alpha1.BlueGreenImmediateFailed
+		}
+	}
 	if verdict.Phase == v1alpha1.BlueGreenCompleted && verdict.DeploymentIdentifier != "" &&
 		(prior.Source != "" || view.Status == blueGreenCompleted || prior.LastCompletedDeploymentIdentifier == verdict.DeploymentIdentifier) {
 		verdict.LastCompletedDeploymentIdentifier = verdict.DeploymentIdentifier
@@ -1477,7 +1517,50 @@ func completedAfterRestart(s observe.Snapshot, view observe.BlueGreenObservation
 		s.Discovery.Writer != "" && !s.Discovery.ObservedAt.IsZero()
 }
 
+// requestBlueGreenImmediate spends one deployment-scoped RDS observation only
+// when a write lock opened suspicion and metadataFunc abstained.
+func requestBlueGreenImmediate(s observe.Snapshot, verdict *BlueGreenVerdict) {
+	view := greenView(s)
+	if verdict == nil || !verdict.Suspected || verdict.DeploymentIdentifier == "" ||
+		verdict.ImmediateAttempt != nil || s.Trigger.RDSImmediate != observe.RDSImmediateNone || greenWriterOpenNow(s, view.TargetWriter) {
+		return
+	}
+	if !s.Discovery.DiscoveryAttemptedLive() {
+		return
+	}
+	metadata := s.Discovery.MetadataFunc
+	if metadata.Err == "" && metadata.Capable && metadata.Status != "" {
+		return
+	}
+	reason := v1alpha1.BlueGreenImmediateMetadataFuncAbstained
+	if len(view.TargetMembers) == 0 {
+		reason = v1alpha1.BlueGreenImmediateCoordinatesMissing
+	}
+	requestedAt := metav1.NewTime(s.Now)
+	verdict.ImmediateAttempt = &v1alpha1.BlueGreenImmediateAttemptStatus{
+		DeploymentIdentifier: verdict.DeploymentIdentifier,
+		Reason:               reason,
+		Outcome:              v1alpha1.BlueGreenImmediateRequested,
+		RequestedAt:          requestedAt,
+	}
+	verdict.Observation.RDSImmediate = rdsImmediateLane(s.Now, 0, observe.RDSImmediateBlueGreen)
+}
 
+// immediateOutcome maps an RDS worker outcome to the durable one-shot result.
+func immediateOutcome(outcome string) v1alpha1.BlueGreenImmediateOutcome {
+	switch outcome {
+	case observe.RDSOutcomeSuccess:
+		return v1alpha1.BlueGreenImmediateSuccess
+	case observe.RDSOutcomeBusy:
+		return v1alpha1.BlueGreenImmediateBusy
+	case observe.RDSOutcomeSkipped:
+		return v1alpha1.BlueGreenImmediateSkipped
+	case observe.RDSOutcomeTimeout:
+		return v1alpha1.BlueGreenImmediateTimeout
+	default:
+		return v1alpha1.BlueGreenImmediateFailed
+	}
+}
 
 // switchToGreen resolves the green writer coordinate and publishes the
 // one jump — writer and readers together. Until the coordinate
@@ -1816,9 +1899,18 @@ func greenWriterOpenNow(s observe.Snapshot, greenWriter string) bool {
 // completionEvidenceAt returns only a conclusive, deployment-scoped terminal
 // observation. MetadataFunc is authoritative when available; the one-shot RDS
 // result supplies the timestamp only when that function abstained.
-func completionEvidenceAt(metadata metadataFuncLifecycle) time.Time {
+func completionEvidenceAt(s observe.Snapshot, metadata metadataFuncLifecycle, immediateRDS bool) time.Time {
 	if metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted {
 		return metadata.ObservedAt
+	}
+	if !immediateRDS {
+		return time.Time{}
+	}
+	if !s.RDS.ObservedAt.IsZero() {
+		return s.RDS.ObservedAt
+	}
+	if s.Resource != nil && s.Resource.Status.RDS.BluegreenRefreshedAt != nil {
+		return s.Resource.Status.RDS.BluegreenRefreshedAt.Time
 	}
 	return time.Time{}
 }
@@ -2185,7 +2277,24 @@ func liveRDS(s observe.Snapshot) bool {
 	return s.RDS.Outcome == observe.RDSOutcomeSuccess && !s.RDS.FromCache
 }
 
+// sameDeploymentImmediateCache accepts cached switch evidence only when it was
+// produced by this open window's one-shot observation.
+func sameDeploymentImmediateCache(s observe.Snapshot, view observe.BlueGreenObservation, prior v1alpha1.BlueGreenStatus) bool {
+	return prior.Source != "" && s.RDS.Outcome == observe.RDSOutcomeSuccess && s.RDS.FromCache &&
+		view.FromImmediateCache && view.DeploymentIdentifier != "" &&
+		view.DeploymentIdentifier == prior.DeploymentIdentifier
+}
 
+// sameDeploymentImmediateRDS is the only RDS lifecycle fallback. Periodic
+// cache values may prepare target discovery, but they cannot open, advance,
+// or close an active switch window.
+func sameDeploymentImmediateRDS(s observe.Snapshot, view observe.BlueGreenObservation, prior v1alpha1.BlueGreenStatus) bool {
+	if view.DeploymentIdentifier == "" || prior.DeploymentIdentifier == "" ||
+		view.DeploymentIdentifier != prior.DeploymentIdentifier || s.RDS.Outcome != observe.RDSOutcomeSuccess {
+		return false
+	}
+	return s.RDS.Immediate || sameDeploymentImmediateCache(s, view, prior)
+}
 
 // scopeViewToWindow pins the observation to the open window's deployment
 // and resolves the identifier when the pass itself carries none — from the
