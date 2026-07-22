@@ -4589,7 +4589,7 @@ func TestMetadataFuncProjectionUsesProducedAnswerOnly(t *testing.T) {
 	s.Discovery.Source = observe.DiscoverySourceLive
 	live := reportBlueGreen(s, BlueGreenVerdict{})
 	if live.MetadataFunc == nil || live.MetadataFunc.State != v1alpha1.BlueGreenMetadataFuncInProgress {
-		t.Fatalf("live metadataFunc must project its typed state: %+v", live.MetadataFunc)
+		t.Fatalf("changing the discovery source must not change the produced-answer projection: %+v", live.MetadataFunc)
 	}
 }
 
