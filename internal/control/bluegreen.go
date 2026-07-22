@@ -1195,18 +1195,20 @@ func targetCoordinateHost(member v1alpha1.BlueGreenMemberCoordinateStatus) strin
 	return member.Endpoint
 }
 
-func targetCoordinateHealthFresh(s observe.Snapshot, status v1alpha1.InstanceHealthStatus) bool {
-	return status.Phase == v1alpha1.HealthHealthy && healthFresh(s, status.LastObservedAt)
+// targetCoordinateUsable is the shared core of both role predicates: a
+// routable host, a verified identity, and durably fresh member health. The
+// role wrappers add only what distinguishes a writer from a reader.
+func targetCoordinateUsable(s observe.Snapshot, member v1alpha1.BlueGreenMemberCoordinateStatus) bool {
+	return targetCoordinateHost(member) != "" && member.IdentityVerified &&
+		healthPhaseFresh(s, member.MemberHealth, v1alpha1.HealthHealthy)
 }
 
 func targetWriterCoordinateUsable(s observe.Snapshot, member v1alpha1.BlueGreenMemberCoordinateStatus) bool {
-	return member.Candidate == nil && targetCoordinateHost(member) != "" && member.IdentityVerified &&
-		targetCoordinateHealthFresh(s, member.MemberHealth) && !member.InRecovery
+	return member.Candidate == nil && targetCoordinateUsable(s, member) && !member.InRecovery
 }
 
 func targetReaderCoordinateUsable(s observe.Snapshot, member v1alpha1.BlueGreenMemberCoordinateStatus) bool {
-	return targetCoordinateHost(member) != "" &&
-		member.IdentityVerified && targetCoordinateHealthFresh(s, member.MemberHealth) && member.InRecovery
+	return targetCoordinateUsable(s, member) && member.InRecovery
 }
 
 func publishedReaderHasCoordinate(s observe.Snapshot, member v1alpha1.BlueGreenMemberCoordinateStatus) bool {
@@ -1913,7 +1915,7 @@ func targetWriterChangeConfirmed(s observe.Snapshot, oldWriter, newWriter v1alph
 		if !blueGreenCoordinateCandidateReady(s, newWriter.Candidate) {
 			return false
 		}
-	} else if targetCoordinateHost(newWriter) != proposed || !targetCoordinateHealthFresh(s, newWriter.MemberHealth) {
+	} else if targetCoordinateHost(newWriter) != proposed || !healthPhaseFresh(s, newWriter.MemberHealth, v1alpha1.HealthHealthy) {
 		return false
 	}
 	return blueGreenWriterNonWritableReady(s, oldWriter.WriterRoleGate) &&

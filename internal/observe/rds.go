@@ -488,7 +488,7 @@ func (d *RDSDiscovery) observePeriodicBatch(ctx context.Context, crs []v1alpha1.
 	if bgErr == nil && len(targetARNs) > 0 {
 		targetClusters, bgErr = describeClustersByARNBatch(callCtx, api, uniqueStrings(targetARNs))
 		if bgErr == nil {
-			targetInstances, bgErr = describeInstancesByClusterBatch(callCtx, api, uniqueStrings(targetARNs))
+			targetInstances, bgErr = describeInstancesBatch(callCtx, api, uniqueStrings(targetARNs))
 		}
 	}
 
@@ -675,10 +675,6 @@ func describeInstancesBatch(ctx context.Context, api RDSAPI, identifiers []strin
 		instances[cluster] = append(instances[cluster], instance)
 	}
 	return instances, nil
-}
-
-func describeInstancesByClusterBatch(ctx context.Context, api RDSAPI, arns []string) (map[string][]rdstypes.DBInstance, error) {
-	return describeInstancesBatch(ctx, api, arns)
 }
 
 func describeInstancesWithFilter(ctx context.Context, api RDSAPI, values []string) ([]rdstypes.DBInstance, error) {

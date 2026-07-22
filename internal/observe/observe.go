@@ -1546,9 +1546,10 @@ func (d DiscoveryObservation) DiscoveryAvailable() bool {
 }
 
 // DiscoveryLive reports whether this pass actually ran SQL successfully.
-// Cached discovery must not be used for metadataFunc or new-membership facts.
+// Only a live answer may admit new members or advance topology facts; a
+// cached checkpoint preserves continuity but proves nothing new.
 func (d DiscoveryObservation) DiscoveryLive() bool {
-	return d.Err == "" && d.Writer != "" && (d.Source == DiscoverySourceLive || (d.Source == "" && d.Ran))
+	return d.Err == "" && d.Writer != "" && d.DiscoveryAttemptedLive()
 }
 
 // DiscoveryAttemptedLive reports that the SQL lane ran, even when its result

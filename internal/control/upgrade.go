@@ -182,7 +182,7 @@ func decideAgentUpgrade(s observe.Snapshot, compatibility AgentContractVerdict, 
 	target := agentTargetImage(s)
 	baseline := observedWorkloadPlan(s, target)
 	prior := s.Resource.Status.AgentUpgrade
-	if activeAgentUpgrade(prior) && !(restartableBlockedUpgrade(prior) && upgradeTriggerAllowsStart(s.UpgradeTrigger)) {
+	if activeAgentUpgrade(prior) && !(restartableBlockedUpgrade(prior) && s.UpgradeTrigger.AllowsStart()) {
 		if s.Workloads.Err != "" {
 			return pausedAgentUpgrade(prior, baseline, "workload observation is incomplete: "+s.Workloads.Err)
 		}
@@ -205,7 +205,7 @@ func decideAgentUpgrade(s observe.Snapshot, compatibility AgentContractVerdict, 
 	if s.UpgradeTrigger.AllowsCheck() && policy == v1alpha1.AgentUpgradeNone && target != "" {
 		verdict.TargetImage = target
 	}
-	if !upgradeTriggerAllowsStart(s.UpgradeTrigger) || target == "" {
+	if !s.UpgradeTrigger.AllowsStart() || target == "" {
 		return verdict
 	}
 	if s.Workloads.Err != "" {
@@ -599,10 +599,6 @@ func effectiveAgentUpgradePolicy(policy v1alpha1.AgentUpgradePolicy) v1alpha1.Ag
 		// fail-safe for tests/old objects: do not invent a new rollout mode.
 		return v1alpha1.AgentUpgradeNone
 	}
-}
-
-func upgradeTriggerAllowsStart(trigger observe.UpgradeTrigger) bool {
-	return trigger.AllowsStart()
 }
 
 func projectAgentUpgrade(s observe.Snapshot, verdict AgentUpgradeVerdict) v1alpha1.AgentUpgradeStatus {

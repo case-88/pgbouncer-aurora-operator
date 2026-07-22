@@ -171,13 +171,18 @@ func shouldRefreshHealthTimestamp(previous *metav1.Time, now time.Time, interval
 }
 
 func (v HealthVerdict) Healthy(s observe.Snapshot, name string) bool {
-	status, ok := v.Status[name]
-	return ok && status.Phase == v1alpha1.HealthHealthy && healthFresh(s, status.LastObservedAt)
+	return healthPhaseFresh(s, v.Status[name], v1alpha1.HealthHealthy)
 }
 
 func (v HealthVerdict) Unhealthy(s observe.Snapshot, name string) bool {
-	status, ok := v.Status[name]
-	return ok && status.Phase == v1alpha1.HealthUnhealthy && healthFresh(s, status.LastObservedAt)
+	return healthPhaseFresh(s, v.Status[name], v1alpha1.HealthUnhealthy)
+}
+
+// healthPhaseFresh is the one phase-plus-freshness predicate every durable
+// health consumer shares: the recorded phase matches AND the record is
+// recent enough to act on.
+func healthPhaseFresh(s observe.Snapshot, status v1alpha1.InstanceHealthStatus, phase v1alpha1.HealthPhase) bool {
+	return status.Phase == phase && healthFresh(s, status.LastObservedAt)
 }
 
 func healthFresh(s observe.Snapshot, observedAt *metav1.Time) bool {
