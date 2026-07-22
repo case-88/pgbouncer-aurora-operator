@@ -3888,11 +3888,14 @@ func TestBlueGreenCanonicalReturnFollowsLatestSQLAfterCheckpoint(t *testing.T) {
 	s.Resource.Status.Topology.Health = nil
 	setMonitorLanesFromMerged(&s)
 	seedEstablishedHealth(&s)
+	// db-1 never appears among the serving green readers, so it cannot hold
+	// the jump: the wait set is the green-IP-healthy members, and checkpoint
+	// stragglers rejoin through ordinary admission after the window closes.
 	subset := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if subset.Phase != v1alpha1.BlueGreenSettling || subset.ReturnMode != v1alpha1.BlueGreenReturnReload ||
 		!reflect.DeepEqual(subset.Target.Desired.BackendHosts, []string{"db-2.canonical.example"}) ||
 		!reflect.DeepEqual(subset.Reader.Desired.BackendHosts, []string{"db-0.canonical.example"}) {
-		t.Fatalf("a dead reader must not hold the return: the healthy subset jumps: %+v", subset)
+		t.Fatalf("a checkpoint straggler outside the serving set must not hold the verified jump: %+v", subset)
 	}
 
 	s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
@@ -6925,23 +6928,26 @@ func TestBlueGreenReturnGiveUpForceCloses(t *testing.T) {
 	}
 }
 
-func TestBlueGreenReturnFollowsReaderEndpointAnswer(t *testing.T) {
+// The 2026-07-23 live incident, pinned: right after the switchover the
+// reader endpoint answers from the writer while the green readers still
+// serve on their IPs — a propagation gap, not a one-member cluster. The
+// reader wire must hold instead of bouncing through the writer.
+func TestBlueGreenReturnWriterAnswerHoldsWhileGreenReadersServe(t *testing.T) {
 	s := servingGreenCoordinateFixture(t)
 	s.Resource.Spec.Discovery = v1alpha1.DiscoverySpec{ClusterName: "pg", EndpointDomain: "cozy.example"}
 	s.Monitor.Hosts[clusterWriterProbeName] = observe.HostCheck{
 		Reachable: true, Identity: "renamed-writer", Address: "10.0.1.11", Port: 5432,
 	}
-	// Aurora answers the reader endpoint from the writer: no readers are
-	// left, so the writer fallback is the proven reader wire.
 	s.Monitor.Hosts[clusterReaderProbeName] = observe.HostCheck{
 		Reachable: true, Identity: "renamed-writer", Address: "10.0.1.11", Port: 5432,
 	}
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Observation.Monitor.Targets[clusterReaderProbeName] == "" {
-		t.Fatalf("an open committed window must probe the reader endpoint too: %+v", verdict.Observation.Monitor.Targets)
+		t.Fatalf("an open committed window must probe the reader endpoint: %+v", verdict.Observation.Monitor.Targets)
 	}
-	if verdict.ReturnMode != "" && len(verdict.Reader.Desired.BackendHosts) != 1 {
-		t.Fatalf("a writer answering the reader endpoint must collapse readers to the writer fallback: %+v", verdict.Reader)
+	if verdict.ReturnMode != "" &&
+		!reflect.DeepEqual(verdict.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts) {
+		t.Fatalf("a writer answer with green readers still serving must hold the reader wire: %+v", verdict.Reader)
 	}
 }
 
@@ -7084,5 +7090,48 @@ func TestBlueGreenReturnGiveUpBlockedWhileClaimed(t *testing.T) {
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Phase == v1alpha1.BlueGreenCompleted {
 		t.Fatalf("a claimed switchover must block the give-up timer: %+v", verdict)
+	}
+}
+
+// The final reader-return contract, end to end: the reader endpoint must
+// answer from a reader first, and then every green-IP-healthy serving member
+// needs its restored name verified before one full jump.
+func TestBlueGreenReturnWaitsForEveryServingReaderName(t *testing.T) {
+	build := func() observe.Snapshot {
+		s := canonicalReturnSnapshot(t)
+		observedAt := metav1.NewTime(s.Now)
+		s.Resource.Status.BlueGreen.Coordinates = &v1alpha1.BlueGreenCoordinateSetStatus{Members: []v1alpha1.BlueGreenMemberCoordinateStatus{{
+			DeploymentIdentifier: "bgd-test-1",
+			Lane:                 v1alpha1.BlueGreenLaneTarget,
+			ObservedLabel:        "db-0",
+			Endpoint:             "db-0.canonical.example",
+			Address:              "192.0.2.20",
+			Port:                 5432,
+			InRecovery:           true,
+			MemberHealth:         v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthHealthy, LastObservedAt: &observedAt},
+		}}}
+		return s
+	}
+
+	// The serving member's restored name answers from another address: its
+	// name has not handed over, so the wire holds.
+	lagging := build()
+	check := lagging.Monitor.Hosts["db-0"]
+	check.Address = "192.0.2.99"
+	lagging.Monitor.Hosts["db-0"] = check
+	lagging.SourceMonitor.Hosts["db-0"] = check
+	held := DecideBlueGreen(lagging, DecideEvidence(lagging), DecideHealth(lagging))
+	if held.ReturnMode == v1alpha1.BlueGreenReturnReload &&
+		!reflect.DeepEqual(held.Reader.Desired.BackendHosts, lagging.Published.Reader.Desired.BackendHosts) {
+		t.Fatalf("an unverified serving reader must hold the reader wire: %+v", held.Reader)
+	}
+
+	// The restored name answers from the serving member itself: the whole
+	// set is covered and the jump lands once.
+	verified := build()
+	jump := DecideBlueGreen(verified, DecideEvidence(verified), DecideHealth(verified))
+	if jump.ReturnMode != v1alpha1.BlueGreenReturnReload ||
+		!reflect.DeepEqual(jump.Reader.Desired.BackendHosts, []string{"db-0.canonical.example"}) {
+		t.Fatalf("a fully verified serving set must jump once to the restored names: %+v", jump.Reader)
 	}
 }

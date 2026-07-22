@@ -1621,10 +1621,9 @@ func blueGreenObservationRequest(s observe.Snapshot, verdict BlueGreenVerdict) O
 // writer answer is the third completion evidence: the blue name pointing at
 // the committed Green coordinate and answering writable proves AWS finished
 // the name handoff, even when the metadata function and the RDS budget both
-// miss it. The reader answer proves where reads belong: a restored reader
-// name jumps the readers, and a writer answering the reader endpoint means
-// Aurora itself routes reads to the writer (a one-member cluster, or every
-// reader gone), so the writer fallback is the correct wire, not a guess.
+// miss it. The reader answer is the reader return's entry check: reads move
+// only after the reader endpoint proves it answers again, and then only when
+// every known green reader has resolved.
 const (
 	clusterWriterProbeName = "cluster:writer"
 	clusterReaderProbeName = "cluster:reader"
@@ -2272,7 +2271,37 @@ func checkedSourceReturnTargets(s observe.Snapshot, health HealthVerdict) (RoleT
 		return RoleTarget{}, RoleTarget{}, false
 	}
 
+	writer := reloadWriterTarget(s, writerEndpoint)
+	// The reader return moves in two proofs and jumps exactly once.
+	// ① The reader endpoint (cluster-ro) must answer: a reader answering
+	//    proves reader-side routing is back; a writer answering is only
+	//    conclusive when no green reader is serving at all (the true
+	//    one-member cluster) — while healthy green-IP readers exist it is
+	//    a propagation gap, and silence or an error holds everything.
+	// ② Every serving green reader — the members already alive and probed
+	//    on their green IPs — must have its restored DNS name verified
+	//    (the name's probe answers healthy, in recovery, from that member)
+	//    before the wire moves, so the jump lands once with the full set.
+	// Waiting costs nothing: reads keep flowing on the healthy IPs, and
+	// what lags after a switchover is name propagation, not the instances.
+	// A dead member drops out of the serving set through its own health.
+	// An extra reload onto the writer is never free: a reconnect storm,
+	// skewed balancing, and load on the busiest backend.
+	answer, answered := s.Monitor.Hosts[clusterReaderProbeName]
+	if !answered || !answer.Reachable {
+		return writer, keepPublished(s.Published.Reader), true
+	}
+	serving := servingGreenReaderCoordinates(s)
+	if !answer.InRecovery {
+		if len(serving) == 0 {
+			// The reader endpoint itself routes reads to the writer and no
+			// green reader is alive: the fallback is the proven wire.
+			return writer, readerTargetFromHosts(s, nil, writer), true
+		}
+		return writer, keepPublished(s.Published.Reader), true
+	}
 	readerHosts := make(map[string]string, len(checkpoint.Readers))
+	verifiedAddresses := map[string]bool{}
 	for _, name := range checkpoint.Readers {
 		if name == "" || name == checkpoint.Writer {
 			continue
@@ -2280,36 +2309,47 @@ func checkedSourceReturnTargets(s observe.Snapshot, health HealthVerdict) (RoleT
 		endpoint := checkpoint.Endpoints[name]
 		readerCheck, checked := s.SourceMonitor.Hosts[name]
 		if endpoint == "" || !checked || !readerCheck.Reachable || !readerCheck.InRecovery || !health.Healthy(s, name) {
-			// The return jumps with the healthy subset: a dead reader must
-			// not hold the writer's name restore hostage. It rejoins through
-			// ordinary admission after the window closes.
 			continue
 		}
 		readerHosts[name] = endpoint
+		if readerCheck.Address != "" {
+			verifiedAddresses[readerCheck.Address] = true
+		}
 	}
-	writer := reloadWriterTarget(s, writerEndpoint)
-	// The reader endpoint's own answer decides the reader wire — reads go
-	// where the reader endpoint proves they belong:
-	//   - a writer answering it means Aurora already routes reads to the
-	//     writer (one member left, or every reader gone): the fallback is
-	//     the proven wire, not a guess;
-	//   - a restored reader answering it proves the reader names handed
-	//     over: the healthy subset jumps;
-	//   - anything else — an answer outside this topology, an unreachable
-	//     answer, or no answer at all — proves nothing, so the readers hold
-	//     their serving coordinates while the writer proceeds. Jumping on
-	//     silence would move reads onto names nothing has verified.
-	answer, answered := s.Monitor.Hosts[clusterReaderProbeName]
-	switch {
-	case answered && answer.Reachable && !answer.InRecovery:
-		readerHosts = nil
-	case answered && answer.Reachable && containsString(checkpoint.Readers, answer.Identity):
-		// Restored reader: fall through to the healthy subset below.
-	default:
+	for _, member := range serving {
+		if member.Address == "" || !verifiedAddresses[member.Address] {
+			// A serving green reader whose restored name is not verified
+			// yet: hold the wire until the whole set can jump together.
+			return writer, keepPublished(s.Published.Reader), true
+		}
+	}
+	if len(readerHosts) == 0 {
+		// A reader answered the endpoint but no restored name verified:
+		// contradictory facts — hold rather than guess.
 		return writer, keepPublished(s.Published.Reader), true
 	}
 	reader := readerTargetFromHosts(s, sortedHosts(readerHosts), writer)
 	return writer, reader, true
+}
+
+// servingGreenReaderCoordinates lists the target-lane reader members that are
+// still alive on their serving coordinates — the set the reader return must
+// account for before it may jump.
+func servingGreenReaderCoordinates(s observe.Snapshot) []v1alpha1.BlueGreenMemberCoordinateStatus {
+	if s.Resource == nil || s.Resource.Status.BlueGreen.Coordinates == nil {
+		return nil
+	}
+	committed := committedBlueGreenCoordinate(s)
+	var serving []v1alpha1.BlueGreenMemberCoordinateStatus
+	for _, member := range s.Resource.Status.BlueGreen.Coordinates.Members {
+		if member.Lane != v1alpha1.BlueGreenLaneTarget || blueGreenMemberHasHost(member, committed) {
+			continue
+		}
+		if healthPhaseFresh(s, member.MemberHealth, v1alpha1.HealthHealthy) {
+			serving = append(serving, member)
+		}
+	}
+	return serving
 }
 
 func sourceTopologyChangedThisPass(s observe.Snapshot) bool {
