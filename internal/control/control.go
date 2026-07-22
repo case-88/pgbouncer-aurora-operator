@@ -235,9 +235,6 @@ func writerObservationRequest(now time.Time, writer WriterVerdict) ObservationRe
 			Scope:                  observe.MonitorScopeFull,
 		}
 	}
-	if writer.Phase == v1alpha1.FailoverDetected {
-		request.Discovery = observationLane(now, writer.Tick)
-	}
 	if requestRDS {
 		request.RDSImmediate = rdsImmediateLane(now, 0, observe.RDSImmediateCore)
 	}

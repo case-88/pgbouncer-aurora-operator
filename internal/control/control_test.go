@@ -2270,11 +2270,11 @@ func TestObservationLanesKeepFailoverMonitorFasterThanPreparedSQL(t *testing.T) 
 	if got := decision.Observation.Monitor.NotBefore.Sub(s.Now); got != tickWindow {
 		t.Fatalf("monitor lane delay = %s, want %s", got, tickWindow)
 	}
-	if got := decision.Observation.Discovery.NotBefore.Sub(s.Now); got != tickCounting {
-		t.Fatalf("canonical SQL lane delay = %s, want %s", got, tickCounting)
+	if !decision.Observation.Discovery.NotBefore.IsZero() {
+		t.Fatalf("canonical SQL keeps its steady cadence, no lane request: %+v", decision.Observation.Discovery)
 	}
-	if got := decision.Observation.TargetDiscovery.NotBefore.Sub(s.Now); got != tickCounting {
-		t.Fatalf("target SQL lane delay = %s, want %s", got, tickCounting)
+	if got := decision.Observation.TargetDiscovery.NotBefore.Sub(s.Now); got != 3*time.Second {
+		t.Fatalf("target SQL lane delay = %s, want the steady discovery pace", got)
 	}
 }
 
@@ -3177,8 +3177,8 @@ func TestBlueGreenPreparedDeploymentDoesNotOwn(t *testing.T) {
 	if verdict.OwnsWriter || verdict.Target.Publish || verdict.Phase != "Prepared" {
 		t.Fatalf("a deployment at rest must only surface: %+v", verdict)
 	}
-	if verdict.Observation.Discovery.NotBefore.IsZero() || verdict.Observation.TargetDiscovery.NotBefore.IsZero() || verdict.Observation.Monitor.NotBefore.IsZero() || verdict.Observation.Monitor.Scope != observe.MonitorScopeFull {
-		t.Fatalf("Prepared must request SQL discovery plus full Blue/Green monitor: %+v", verdict.Observation)
+	if !verdict.Observation.Discovery.NotBefore.IsZero() || verdict.Observation.TargetDiscovery.NotBefore.IsZero() || verdict.Observation.Monitor.NotBefore.IsZero() || verdict.Observation.Monitor.Scope != observe.MonitorScopeFull {
+		t.Fatalf("Prepared keeps steady SQL discovery and requests target discovery plus full monitor: %+v", verdict.Observation)
 	}
 	if got := verdict.Observation.Monitor.Targets["db-1"]; got != "db-1.abc.example" {
 		t.Fatalf("Prepared blue writer target = %q, want published writer", got)
@@ -3659,8 +3659,8 @@ func TestBlueGreenSuspectsOnBlueWriteLock(t *testing.T) {
 	if verdict.Source != "db-1.abc.example" {
 		t.Fatalf("suspicion anchors the source: %+v", verdict)
 	}
-	if verdict.Tick != tickWindow || verdict.Observation.Discovery.NotBefore.IsZero() || verdict.Observation.TargetDiscovery.NotBefore.IsZero() || verdict.Observation.Monitor.NotBefore.IsZero() || verdict.Observation.Monitor.Scope != observe.MonitorScopeFull {
-		t.Fatalf("Suspected must request 100ms SQL discovery plus full Blue/Green monitor: %+v", verdict)
+	if verdict.Tick != tickWindow || !verdict.Observation.Discovery.NotBefore.IsZero() || verdict.Observation.TargetDiscovery.NotBefore.IsZero() || verdict.Observation.Monitor.NotBefore.IsZero() || verdict.Observation.Monitor.Scope != observe.MonitorScopeFull {
+		t.Fatalf("Suspected accelerates only the monitor; SQL discovery stays steady: %+v", verdict)
 	}
 }
 
@@ -4117,8 +4117,8 @@ func TestBlueGreenPreparedSurvivesUncheckedCadenceBoundary(t *testing.T) {
 	if held.Report.BlueGreen.Phase != v1alpha1.BlueGreenPrepared || heldVerdict.Tick != tickCounting {
 		t.Fatalf("an unchecked cadence boundary must preserve Prepared: verdict=%+v report=%+v", heldVerdict, held.Report.BlueGreen)
 	}
-	if got, want := heldVerdict.Observation.TargetDiscovery.NotBefore, prepared.Now.Add(tickCounting); !got.Equal(want) {
-		t.Fatalf("unchecked Prepared target discovery notBefore = %v, want %v", got, want)
+	if got, want := heldVerdict.Observation.TargetDiscovery.NotBefore, prepared.Now.Add(3*time.Second); !got.Equal(want) {
+		t.Fatalf("unchecked Prepared target discovery notBefore = %v, want the steady pace %v", got, want)
 	}
 	if !reflect.DeepEqual(held.Report.BlueGreen, prepared.Resource.Status.BlueGreen) {
 		t.Fatalf("an unchecked cadence boundary changed durable B/G status: got=%+v want=%+v", held.Report.BlueGreen, prepared.Resource.Status.BlueGreen)
@@ -6847,4 +6847,52 @@ func findBlueGreenCoordinateMember(coordinates *v1alpha1.BlueGreenCoordinateSetS
 		}
 	}
 	return v1alpha1.BlueGreenMemberCoordinateStatus{}, false
+}
+
+func TestBlueGreenBlueDNSEvidenceStartsReturn(t *testing.T) {
+	s := servingGreenCoordinateFixture(t)
+	s.Resource.Spec.Discovery = v1alpha1.DiscoverySpec{ClusterName: "pg", EndpointDomain: "cozy.example"}
+	s.Monitor.Hosts[clusterWriterProbeName] = observe.HostCheck{
+		Reachable: true, Identity: "renamed-writer", Address: "10.0.1.11", Port: 5432,
+	}
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.CompletionSource != completionBlueDNS {
+		t.Fatalf("the blue cluster endpoint answering from the committed coordinate must count as completion evidence: %+v", verdict.CompletionSource)
+	}
+	if verdict.Observation.Monitor.Targets[clusterWriterProbeName] == "" {
+		t.Fatalf("an open committed window must keep probing the blue cluster endpoint: %+v", verdict.Observation.Monitor.Targets)
+	}
+}
+
+func TestBlueGreenBlueDNSEvidenceRequiresCommittedAddressAndWritable(t *testing.T) {
+	s := servingGreenCoordinateFixture(t)
+	s.Monitor.Hosts[clusterWriterProbeName] = observe.HostCheck{
+		Reachable: true, Identity: "old-blue", Address: "192.0.2.99", Port: 5432,
+	}
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.CompletionSource == completionBlueDNS {
+		t.Fatalf("a blue endpoint still answering from another address is not completion evidence: %+v", verdict)
+	}
+
+	s.Monitor.Hosts[clusterWriterProbeName] = observe.HostCheck{
+		Reachable: true, Identity: "renamed-writer", Address: "10.0.1.11", Port: 5432, ReadOnly: true,
+	}
+	verdict = DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.CompletionSource == completionBlueDNS {
+		t.Fatalf("a read-only answer is not completion evidence: %+v", verdict)
+	}
+}
+
+func TestBlueGreenReturnGiveUpForceCloses(t *testing.T) {
+	s := servingGreenCoordinateFixture(t)
+	switchedAt := metav1.NewTime(s.Now.Add(-returnGiveUp - time.Second))
+	s.Resource.Status.BlueGreen.ReturnMode = v1alpha1.BlueGreenReturnReload
+	s.Resource.Status.BlueGreen.SwitchedAt = &switchedAt
+	// The source monitor never runs, so validation can never pass; the
+	// give-up window must close the record anyway.
+	s.SourceMonitor = observe.MonitorObservation{}
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.Phase != v1alpha1.BlueGreenCompleted || verdict.CompletionSource != completionReturnTimer {
+		t.Fatalf("a return that cannot validate must force-close after the give-up window: %+v", verdict)
+	}
 }

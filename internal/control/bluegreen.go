@@ -19,6 +19,7 @@
 package control
 
 import (
+	"net"
 	"regexp"
 	"slices"
 	"sort"
@@ -44,6 +45,8 @@ const (
 	completionMetadataFunc     = "metadataFunc"
 	completionImmediateRDS     = "immediateRDS"
 	completionStartupRDS       = "rdsCompleted+sourceSQL"
+	completionBlueDNS          = "blueDNS"
+	completionReturnTimer      = "returnTimer"
 	blueGreenBlockedSplitBrain = "target writer coordinates are simultaneously writable"
 	blueGreenBlockedWriterGate = "target writer coordinate change is awaiting health and role confirmation"
 )
@@ -53,6 +56,11 @@ const (
 // timeout. Waiting clients past this get errors, which beats an unbounded
 // hold.
 const resumeGiveUp = 30 * time.Second
+
+// returnGiveUp force-closes a window whose return command published but whose
+// validation cannot finish. Anchored on the switch publish — the same three
+// minutes the AWS wrapper allows a whole switchover.
+const returnGiveUp = 3 * time.Minute
 
 // BlueGreenVerdict is the blue/green scenario's complete outcome.
 type BlueGreenVerdict struct {
@@ -138,6 +146,7 @@ type blueGreenSignals struct {
 	claimed      bool
 	failed       bool
 	completed    bool
+	dnsRestored  bool
 }
 
 // classifyMetadataFunc is the single vocabulary boundary shared by decision
@@ -1279,6 +1288,7 @@ func checkBlueGreen(s observe.Snapshot, view observe.BlueGreenObservation, roles
 	metadata := currentMetadataFuncLifecycle(s, deploymentID)
 	immediateRDS := sameDeploymentImmediateRDS(s, view, prior)
 	greenOpen := greenWriterOpenNow(s, roles.TargetWriter)
+	dnsRestored := blueDNSPointsAtCommitted(s, prior.CommittedCoordinate)
 	claimed := metadata.State == v1alpha1.BlueGreenMetadataFuncInProgress ||
 		metadata.State == v1alpha1.BlueGreenMetadataFuncPostProcess ||
 		(!metadata.Authoritative && immediateRDS && view.Exists &&
@@ -1290,10 +1300,35 @@ func checkBlueGreen(s observe.Snapshot, view observe.BlueGreenObservation, roles
 		claimed:      claimed,
 		failed: metadata.State == v1alpha1.BlueGreenMetadataFuncFailed ||
 			(!metadata.Authoritative && immediateRDS && view.Exists && view.Status == blueGreenFailed),
+		dnsRestored: dnsRestored,
 		completed: metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted ||
 			(!metadata.Authoritative && immediateRDS && view.Checked && !view.Partial &&
-				(view.Exists && view.Status == blueGreenCompleted || !view.Exists)),
+				(view.Exists && view.Status == blueGreenCompleted || !view.Exists)) ||
+			dnsRestored,
 	}
+}
+
+// blueDNSPointsAtCommitted is the third completion evidence: the blue cluster
+// writer endpoint answering from the committed Green coordinate, writable,
+// proves AWS finished the name handoff even when the metadata function and
+// the RDS budget both miss it. The probe carries no identity expectation, so
+// the address match is the whole identity: the wire already serves that IP.
+func blueDNSPointsAtCommitted(s observe.Snapshot, committed string) bool {
+	if committed == "" || !s.Monitor.Ran {
+		return false
+	}
+	check, ok := s.Monitor.Hosts[clusterWriterProbeName]
+	if !ok || !check.Reachable || check.ReadOnly || check.InRecovery {
+		return false
+	}
+	return check.Address != "" && check.Address == hostOnly(committed)
+}
+
+func hostOnly(coordinate string) string {
+	if host, _, err := net.SplitHostPort(coordinate); err == nil {
+		return host
+	}
+	return coordinate
 }
 
 func discardBlueGreenCandidates(coordinates *v1alpha1.BlueGreenCoordinateSetStatus) *v1alpha1.BlueGreenCoordinateSetStatus {
@@ -1517,10 +1552,12 @@ func serveGreen(s observe.Snapshot, health HealthVerdict, roles blueGreenRoles, 
 			verdict.CompletionSource = completionMetadataFunc
 		} else if signals.immediateRDS {
 			verdict.CompletionSource = completionImmediateRDS
+		} else if signals.dnsRestored {
+			verdict.CompletionSource = completionBlueDNS
 		} else {
 			verdict.CompletionSource = ""
 		}
-		return returnToSource(s, verdict, health, completionEvidenceAt(s, signals.metadata, signals.immediateRDS))
+		return returnToSource(s, verdict, health, completionEvidenceAt(s, signals))
 	}
 	verdict.Target = reloadWriterTarget(s, verdict.Committed)
 	verdict.Phase = v1alpha1.BlueGreenSettling
@@ -1535,17 +1572,22 @@ func blueGreenObservationRequest(s observe.Snapshot, verdict BlueGreenVerdict) O
 		return ObservationRequest{}
 	}
 	completionObserved := blueGreenCompletionObserved(s, verdict)
+	// Only the monitor lane accelerates in a window. SQL discovery keeps its
+	// steady cadence: millisecond reactions ride direct probes, membership
+	// and names are slow facts, and every extra discovery attempt is a fresh
+	// TLS handshake by design. Target discovery has no autonomous loop, so
+	// it is still requested here — at the steady pace, never the fast tick.
 	request := ObservationRequest{
-		Discovery: observationLane(s.Now, verdict.Tick),
 		Monitor: observe.MonitorLaneRequest{
 			ObservationLaneRequest: observationLane(s.Now, verdict.Tick),
 			Scope:                  observe.MonitorScopeFull,
 		},
 	}
 	if !completionObserved {
-		request.TargetDiscovery = observationLane(s.Now, verdict.Tick)
+		request.TargetDiscovery = observationLane(s.Now, steadyDiscoveryInterval(s))
 	}
 	if completionObserved && addSourceMonitorTargets(s, &request) {
+		addClusterWriterProbe(s, &request)
 		return request
 	}
 	source := verdict.Source
@@ -1555,7 +1597,41 @@ func blueGreenObservationRequest(s observe.Snapshot, verdict BlueGreenVerdict) O
 	if name := instanceNameOf(source); name != "" && source != "" {
 		request.Monitor.Targets = map[string]string{name: source}
 	}
+	if verdict.Committed != "" {
+		addClusterWriterProbe(s, &request)
+	}
 	return request
+}
+
+// clusterWriterProbeName keys the identity-free cluster writer endpoint probe
+// in the monitor target map. Its answer is the third completion evidence: the
+// blue name pointing at the committed Green coordinate and answering writable
+// proves AWS finished the name handoff, even when the metadata function and
+// the RDS budget both miss it.
+const clusterWriterProbeName = "cluster:writer"
+
+// steadyDiscoveryInterval is the operator's normal SQL discovery pace
+// (--discovery-interval); a window never accelerates it.
+func steadyDiscoveryInterval(s observe.Snapshot) time.Duration {
+	if s.DiscoveryInterval > 0 {
+		return s.DiscoveryInterval
+	}
+	return 3 * time.Second
+}
+
+func addClusterWriterProbe(s observe.Snapshot, request *ObservationRequest) {
+	if s.Resource == nil {
+		return
+	}
+	spec := s.Resource.Spec.Discovery
+	endpoint := observe.ClusterEndpoint(spec.ClusterName, "cluster", spec.EndpointDomain)
+	if endpoint == "" {
+		return
+	}
+	if request.Monitor.Targets == nil {
+		request.Monitor.Targets = map[string]string{}
+	}
+	request.Monitor.Targets[clusterWriterProbeName] = endpoint
 }
 
 func blueGreenCompletionObserved(s observe.Snapshot, verdict BlueGreenVerdict) bool {
@@ -2091,11 +2167,16 @@ func greenWriterOpenNow(s observe.Snapshot, greenWriter string) bool {
 // completionEvidenceAt returns only a conclusive, deployment-scoped terminal
 // observation. MetadataFunc is authoritative when available; the one-shot RDS
 // result supplies the timestamp only when that function abstained.
-func completionEvidenceAt(s observe.Snapshot, metadata metadataFuncLifecycle, immediateRDS bool) time.Time {
+func completionEvidenceAt(s observe.Snapshot, signals blueGreenSignals) time.Time {
+	metadata := signals.metadata
 	if metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted {
 		return metadata.ObservedAt
 	}
-	if !immediateRDS {
+	if signals.dnsRestored && !signals.immediateRDS {
+		// The DNS answer is live evidence from this very pass.
+		return s.Now
+	}
+	if !signals.immediateRDS {
 		return time.Time{}
 	}
 	if !s.RDS.ObservedAt.IsZero() {
@@ -2216,6 +2297,13 @@ func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict, health H
 	}
 
 	if !ok {
+		// The wire already jumped; only validation is dragging. Past the
+		// give-up window the record closes anyway — anchored on the durable
+		// switch time, the same three minutes the AWS wrapper ships — and
+		// the completion latch still prevents this deployment reopening.
+		if !verdict.SwitchedAt.IsZero() && s.Now.Sub(verdict.SwitchedAt) >= returnGiveUp {
+			return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: completionReturnTimer}
+		}
 		verdict.Phase = v1alpha1.BlueGreenWaiting
 		verdict.Target = keepPublished(s.Published.Writer)
 		verdict.Reader = keepPublished(s.Published.Reader)

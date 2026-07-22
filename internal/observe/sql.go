@@ -360,12 +360,15 @@ func parseReplicaRows(rows []replicaRow, answeringIdentity, domain string, port 
 // endpoint failure.
 func discoveryEndpoints(spec v1alpha1.DiscoverySpec) []string {
 	return []string{
-		clusterEndpoint(spec.ClusterName, "cluster", spec.EndpointDomain),
-		clusterEndpoint(spec.ClusterName, "cluster-ro", spec.EndpointDomain),
+		ClusterEndpoint(spec.ClusterName, "cluster", spec.EndpointDomain),
+		ClusterEndpoint(spec.ClusterName, "cluster-ro", spec.EndpointDomain),
 	}
 }
 
-func clusterEndpoint(clusterName, kind, endpointDomain string) string {
+// ClusterEndpoint composes one Aurora cluster DNS name ("cluster" or
+// "cluster-ro"). Control also probes the writer one during a blue/green
+// window as identity-free completion evidence.
+func ClusterEndpoint(clusterName, kind, endpointDomain string) string {
 	clusterName = strings.TrimSpace(clusterName)
 	endpointDomain = strings.TrimSpace(endpointDomain)
 	if clusterName == "" || endpointDomain == "" {

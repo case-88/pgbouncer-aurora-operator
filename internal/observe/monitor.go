@@ -187,6 +187,16 @@ type monitorTask struct {
 	endpoint string
 }
 
+// expectedIdentityFor maps a monitor target key to its identity expectation.
+// "cluster:" keys probe an Aurora cluster DNS name whose answering instance
+// is the observation itself, so they carry no expectation.
+func expectedIdentityFor(name string) string {
+	if strings.HasPrefix(name, "cluster:") {
+		return ""
+	}
+	return name
+}
+
 func monitorWorkerCount(configured, targets int) int {
 	if targets <= 0 {
 		return 0
@@ -204,10 +214,11 @@ func crKey(cr *v1alpha1.PgBouncerAurora) string {
 	return cr.Namespace + "/" + cr.Name
 }
 
-func (m HostChecks) checkOne(ctx context.Context, cr *v1alpha1.PgBouncerAurora, expectedIdentity, endpoint string, port int32, username, password string, timeout time.Duration) HostCheck {
+func (m HostChecks) checkOne(ctx context.Context, cr *v1alpha1.PgBouncerAurora, name, endpoint string, port int32, username, password string, timeout time.Duration) HostCheck {
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	expectedIdentity := expectedIdentityFor(name)
 	dsn := discoveryDSN(cr, endpoint, port, username, password, timeout)
 	started := m.clock()
 
@@ -220,7 +231,7 @@ func (m HostChecks) checkOne(ctx context.Context, cr *v1alpha1.PgBouncerAurora, 
 		return probeHost(dialCtx, conn, expectedIdentity, started)
 	}
 
-	entry := m.Pool.entry(crKey(cr), expectedIdentity)
+	entry := m.Pool.entry(crKey(cr), name)
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 
@@ -312,7 +323,7 @@ func hostCheckFromProbe(expectedIdentity string, inRecovery bool, readOnly, iden
 	if queryErr != nil {
 		return HostCheck{Err: fmt.Sprintf("probe query: %v", queryErr)}
 	}
-	if identity != expectedIdentity {
+	if expectedIdentity != "" && identity != expectedIdentity {
 		return HostCheck{Err: fmt.Sprintf("probe identity mismatch: expected %s, got %s", expectedIdentity, identity)}
 	}
 	return HostCheck{

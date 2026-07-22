@@ -989,8 +989,10 @@ func TestAcceptanceBlueGreenPreparedScopesFastObservation(t *testing.T) {
 	world.discoveries = 0
 	h.setNow(now.Add(time.Second))
 	h.reconcile("prepared-fast-observation")
-	if world.discoveries != 1 {
-		t.Fatalf("prepared fast pass discovery calls = %d, want 1", world.discoveries)
+	// A Prepared fast pass accelerates only the monitor; SQL discovery keeps
+	// its steady cadence and must not fire on the one-second pass.
+	if world.discoveries != 0 {
+		t.Fatalf("prepared fast pass discovery calls = %d, want 0 (steady cadence)", world.discoveries)
 	}
 
 	var blueWriterSeen, greenWriterSeen, blueReadersSeen bool
