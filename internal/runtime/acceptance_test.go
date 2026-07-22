@@ -56,6 +56,12 @@ func (w *fakeWorld) DiscoverTarget(_ context.Context, _ *v1alpha1.PgBouncerAuror
 func (w *fakeWorld) Check(context.Context, *v1alpha1.PgBouncerAurora, map[string]string, int32) observe.MonitorObservation {
 	return w.monitor
 }
+
+// CheckMetadataFunc shadows the noop embed: the world's scripted metadata
+// answer plays the paced producer.
+func (w *fakeWorld) CheckMetadataFunc(context.Context, *v1alpha1.PgBouncerAurora) *observe.MetadataFuncCheck {
+	return w.monitor.MetadataFunc
+}
 func (w *fakeWorld) ObservePeriodic(context.Context, *v1alpha1.PgBouncerAurora) observe.RDSObservation {
 	return w.rds
 }
@@ -68,10 +74,15 @@ func (w *fakeWorld) ObserveImmediate(context.Context, *v1alpha1.PgBouncerAurora,
 // green lanes are retained separately for scope assertions.
 type endpointRecordingMonitor struct {
 	observe.NoopProbeMaintenance
+	metadataFunc   *observe.MetadataFuncCheck
 	mu             sync.Mutex
 	source         *fakeWorld
 	endpointChecks map[string]map[string]observe.HostCheck
 	calls          []map[string]string
+}
+
+func (m *endpointRecordingMonitor) CheckMetadataFunc(context.Context, *v1alpha1.PgBouncerAurora) *observe.MetadataFuncCheck {
+	return m.metadataFunc
 }
 
 func (m *endpointRecordingMonitor) Check(_ context.Context, _ *v1alpha1.PgBouncerAurora, endpoints map[string]string, _ int32) observe.MonitorObservation {
@@ -1132,7 +1143,7 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 	h.setTargetDiscoveryCheckpoint("bgd-test-1", "db-1-green", nil, map[string]string{
 		"db-1-green": "db-1-green.example",
 	})
-	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+	world.monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	h.refreshPeriodicRDS("prepared-rds")
 	h.reconcile("open-window")
 	h.setNow(time.Unix(1752300002, 0))
@@ -1203,7 +1214,7 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 
 	// Completion: the renamed green answers under the original name now.
 	world.discovery.Writer = "db-1"
-	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_COMPLETED"}
+	world.monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_COMPLETED"}
 	world.rds = observe.RDSObservation{Outcome: observe.RDSOutcomeSuccess, Writer: "db-1",
 		BlueGreen: observe.BlueGreenObservation{Checked: true, DeploymentIdentifier: "bgd-test-1", Exists: true, Status: "SWITCHOVER_COMPLETED"}}
 	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, Address: "192.0.2.10", Port: 5432}
@@ -1359,13 +1370,13 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 		},
 	}
 	h.refreshPeriodicRDS("target-inventory")
-	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_INITIATED"}
+	world.monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_INITIATED"}
 	h.reconcile("initiated-prepared")
 	if status := h.status(); status.BlueGreen.Phase != v1alpha1.BlueGreenPrepared || status.BlueGreen.Source != "" {
 		t.Fatalf("INITIATED must prepare without owning traffic: %+v", status.BlueGreen)
 	}
 
-	world.discovery.MetadataFunc.Status = "SWITCHOVER_IN_PROGRESS"
+	world.monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	h.reconcile("confirmed-window")
 	if status := h.status(); status.BlueGreen.Source == "" || status.BlueGreen.ConfirmedAt == nil {
 		t.Fatalf("IN_PROGRESS must open the confirmed window: %+v", status.BlueGreen)
@@ -1493,14 +1504,14 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 	// SQL checkpoint plus matching monitor IP:port may return the wire.
 	world.discovery.Writer = "db-2"
 	world.discovery.Readers = []string{"db-0", "db-1"}
-	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_COMPLETED"}
+	world.monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_COMPLETED"}
 	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true, Address: "192.0.2.12", Port: 5432}
 	world.monitor.Hosts["db-0"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
 	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
 	h.setNow(time.Unix(1752300050, 0))
 	h.reconcile("completion-observed")
 	record("completion-observed")
-	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Err: "metadata no longer available"}
+	world.monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Err: "metadata no longer available"}
 	h.setNow(time.Unix(1752300051, 0))
 	h.reconcile("completion-error-canonical-checkpoint")
 	record("completion-error-canonical-checkpoint")
@@ -1564,7 +1575,7 @@ func TestAcceptanceBlueGreenReaderCoordinateFallsBackAndRecovers(t *testing.T) {
 		},
 	}
 	h.refreshPeriodicRDS("target-inventory")
-	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+	recorder.metadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	h.reconcile("open-window")
 	h.setTargetDiscoveryCheckpointAt("bgd-coordinate", "g-writer", []string{"g-reader"}, map[string]string{
 		"g-reader": "g-reader.example", "g-writer": "g-writer.example",
@@ -1841,7 +1852,7 @@ func TestAcceptanceWriterDeletionExpiresWindowAndCleansUp(t *testing.T) {
 // and reaches serving-green in two passes.
 func greenSwitchingWorld() *fakeWorld {
 	world := steadyWorld()
-	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+	world.monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	world.rds.BlueGreen = observe.BlueGreenObservation{
 		Checked:              true,
 		DeploymentIdentifier: "bgd-test-1",
@@ -1926,7 +1937,7 @@ func TestAcceptanceSourceReturnRequiresBothSourcesComplete(t *testing.T) {
 
 	// RDS reports COMPLETED but source 0 still says IN_PROGRESS: blocked.
 	world.rds.BlueGreen.Status = "SWITCHOVER_COMPLETED"
-	world.discovery.MetadataFunc.Status = "SWITCHOVER_IN_PROGRESS"
+	world.monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	h.reconcile("return-blocked")
 	writer, _ := h.publishedDesired("writer")
 	if writer.BackendHosts[0] != "192.0.2.10" {
@@ -1938,7 +1949,7 @@ func TestAcceptanceSourceReturnRequiresBothSourcesComplete(t *testing.T) {
 
 	// metadataFunc now agrees COMPLETED and the source name answers writable:
 	// the return runs as a plain reload to the original name.
-	world.discovery.MetadataFunc.Status = "SWITCHOVER_COMPLETED"
+	world.monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_COMPLETED"}
 	world.discovery.Writer = "db-1"
 	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, Address: "192.0.2.10", Port: 5432}
 	world.monitor.Hosts["db-0"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
@@ -2010,7 +2021,7 @@ func TestAcceptanceCheckpointBeforePublishReissuesHold(t *testing.T) {
 			"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN"},
 		},
 	}
-	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+	world.monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	h.refreshPeriodicRDS("prepared-rds")
 	h.setTargetDiscoveryCheckpoint("bgd-test-1", "db-1-green", nil, map[string]string{
 		"db-1-green": "db-1-green.example",
@@ -2060,7 +2071,7 @@ func TestAcceptanceCheckpointAfterPublishKeepsHolding(t *testing.T) {
 			"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN"},
 		},
 	}
-	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+	world.monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	h.refreshPeriodicRDS("prepared-rds")
 	h.setTargetDiscoveryCheckpoint("bgd-test-1", "db-1-green", nil, map[string]string{
 		"db-1-green": "db-1-green.example",
@@ -2269,7 +2280,7 @@ func TestAcceptanceReaderPartialPublishReissued(t *testing.T) {
 	})
 	h.reconcile("target-probe")
 	h.reconciler.Observer.Now = func() time.Time { return time.Unix(1752300006, 0) }
-	world.discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+	world.monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	h.reconcile("open-window")
 	h.setNow(time.Unix(1752300008, 0))
 	h.setTargetDiscoveryCheckpointAt("bgd-test-1", "db-1-green", []string{"db-0-green"}, map[string]string{

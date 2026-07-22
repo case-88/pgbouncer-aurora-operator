@@ -103,7 +103,7 @@ func (d SQLDiscovery) Discover(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 
 	var lastErr error
 	for _, endpoint := range endpoints {
-		rows, identity, metadataFunc, err := d.query(ctx, cr, endpoint, port, username, password, timeout, false)
+		rows, identity, err := d.query(ctx, cr, endpoint, port, username, password, timeout)
 		if err != nil {
 			lastErr = fmt.Errorf("%s: %w", endpoint, err)
 			continue
@@ -111,7 +111,6 @@ func (d SQLDiscovery) Discover(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 		parsed := parseReplicaRows(rows, identity, cr.Spec.Discovery.EndpointDomain, port, time.Now())
 		parsed.Endpoint = endpoint
 		parsed.ServerIdentity = identity
-		parsed.MetadataFunc = metadataFunc
 		return parsed
 	}
 	if lastErr != nil {
@@ -150,7 +149,7 @@ func (d SQLDiscovery) DiscoverTarget(ctx context.Context, cr *v1alpha1.PgBouncer
 
 	var lastErr error
 	for _, endpoint := range targetDiscoveryEndpoints(target) {
-		rows, identity, _, err := d.query(ctx, cr, endpoint, dialPort, username, password, timeout, false)
+		rows, identity, err := d.query(ctx, cr, endpoint, dialPort, username, password, timeout)
 		if err != nil {
 			lastErr = fmt.Errorf("%s: %w", endpoint, err)
 			continue
@@ -198,26 +197,27 @@ func (d SQLDiscovery) credentials(ctx context.Context, cr *v1alpha1.PgBouncerAur
 }
 
 // query collects topology identity and replica rows from one connection. The
-// source discovery optionally adds metadataFunc; target discovery never does.
-func (d SQLDiscovery) query(ctx context.Context, cr *v1alpha1.PgBouncerAurora, endpoint string, port int32, username, password string, timeout time.Duration, includeMetadataFunc bool) ([]replicaRow, string, MetadataFuncCheck, error) {
+// fast-switchover metadata check does not ride discovery: the monitor pool
+// owns it at its own cadence.
+func (d SQLDiscovery) query(ctx context.Context, cr *v1alpha1.PgBouncerAurora, endpoint string, port int32, username, password string, timeout time.Duration) ([]replicaRow, string, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	conn, err := pgx.Connect(dialCtx, discoveryDSN(cr, endpoint, port, username, password, timeout))
 	if err != nil {
-		return nil, "", MetadataFuncCheck{}, err
+		return nil, "", err
 	}
 	defer conn.Close(context.Background())
 
 	var identity string
 	if err := conn.QueryRow(dialCtx, "SELECT aurora_db_instance_identifier()").Scan(&identity); err != nil {
-		return nil, "", MetadataFuncCheck{}, fmt.Errorf("identity: %w", err)
+		return nil, "", fmt.Errorf("identity: %w", err)
 	}
 
 	rows, err := conn.Query(dialCtx,
 		"SELECT server_id, session_id, last_update_timestamp FROM aurora_replica_status()")
 	if err != nil {
-		return nil, "", MetadataFuncCheck{}, fmt.Errorf("replica status: %w", err)
+		return nil, "", fmt.Errorf("replica status: %w", err)
 	}
 	defer rows.Close()
 
@@ -225,18 +225,14 @@ func (d SQLDiscovery) query(ctx context.Context, cr *v1alpha1.PgBouncerAurora, e
 	for rows.Next() {
 		row, err := scanReplicaRow(rows)
 		if err != nil {
-			return nil, "", MetadataFuncCheck{}, fmt.Errorf("scan replica row: %w", err)
+			return nil, "", fmt.Errorf("scan replica row: %w", err)
 		}
 		parsed = append(parsed, row)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, "", MetadataFuncCheck{}, err
+		return nil, "", err
 	}
-	metadataFunc := MetadataFuncCheck{}
-	if includeMetadataFunc {
-		metadataFunc = checkMetadataFunc(dialCtx, conn)
-	}
-	return parsed, identity, metadataFunc, nil
+	return parsed, identity, nil
 }
 
 // checkMetadataFunc runs the Aurora fast-switchover metadata function.

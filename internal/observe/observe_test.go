@@ -361,7 +361,7 @@ func TestObserveRunsIndependentTargetDiscoveryFromDurableRDSEndpoints(t *testing
 		t.Fatalf("target endpoints = %+v", discovery.target)
 	}
 	got := snapshot.BlueGreenTargetDiscovery
-	if !got.DiscoveryLive() || got.Writer != "green-writer" || got.MetadataFunc.Checked {
+	if !got.DiscoveryLive() || got.Writer != "green-writer" {
 		t.Fatalf("independent target discovery = %+v", got)
 	}
 }

@@ -169,8 +169,9 @@ func copyTargetDiscoveryStatus(current *v1alpha1.BlueGreenTargetDiscoveryStatus)
 	return &copied
 }
 
-// reportMetadataFunc advances the durable metadata function state only from a
-// successful live SQL attempt and preserves the prior state on every other pass.
+// reportMetadataFunc advances the durable metadata function state only from
+// this pass's paced monitor metadata answer and preserves the prior state on
+// every other pass.
 func reportMetadataFunc(s observe.Snapshot) *v1alpha1.BlueGreenMetadataFuncStatus {
 	deploymentID := greenView(s).DeploymentIdentifier
 	var prior *v1alpha1.BlueGreenMetadataFuncStatus
@@ -185,7 +186,7 @@ func reportMetadataFunc(s observe.Snapshot) *v1alpha1.BlueGreenMetadataFuncStatu
 		}
 	}
 	check, _, live := liveMetadataFuncCheck(s)
-	if !live || (s.Monitor.MetadataFunc == nil && s.Discovery.Err != "") {
+	if !live {
 		return prior
 	}
 	next := &v1alpha1.BlueGreenMetadataFuncStatus{

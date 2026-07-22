@@ -1545,8 +1545,8 @@ func writerSnapshot(mutate func(*observe.Snapshot)) observe.Snapshot {
 	view := s.RDS.BlueGreen
 	activeLiveView := !s.RDS.FromCache && !view.FromCache && view.DeploymentIdentifier != "" &&
 		(view.Status == blueGreenInProgress || view.Status == blueGreenPostProcessing || view.Status == blueGreenFailed)
-	if activeLiveView && !s.Discovery.MetadataFunc.Checked {
-		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: view.Status}
+	if activeLiveView && s.Monitor.MetadataFunc == nil {
+		s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: view.Status}
 	}
 	if activeLiveView && s.Resource.Status.BlueGreen.Source == "" {
 		confirmedAt := metav1.NewTime(s.Now.Add(-2 * time.Second))
@@ -2951,7 +2951,7 @@ func TestBlueGreenRepairsMixedDeploymentScope(t *testing.T) {
 		view := blueGreenView("AVAILABLE")
 		view.DeploymentIdentifier = "bgd-new"
 		s.RDS.BlueGreen = view
-		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{
+		s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{
 			Checked: true, Capable: true, Status: blueGreenCompleted,
 		}
 	})
@@ -2995,7 +2995,7 @@ func TestBlueGreenTerminalDeploymentDoesNotOpenPrepared(t *testing.T) {
 func TestBlueGreenImmediateRequestedOnceForWriteLockAndMetadataAbstention(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
-		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: false}
+		s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: false}
 		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 	})
 
@@ -3021,7 +3021,7 @@ func TestBlueGreenMetadataFuncDecisionDoesNotRequestImmediate(t *testing.T) {
 		view := blueGreenView("AVAILABLE")
 		view.TargetMembers = nil
 		s.RDS.BlueGreen = view
-		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenInProgress}
+		s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenInProgress}
 	})
 
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
@@ -3156,19 +3156,18 @@ func TestBlueGreenCachedInProgressDoesNotOpenWindow(t *testing.T) {
 	}
 }
 
-// A cached SQL checkpoint preserves topology continuity but cannot replay the
-// metadataFunc switchover signal and open a new Blue/Green window.
-func TestBlueGreenCachedDiscoveryDoesNotOpenWindow(t *testing.T) {
+// A pass without a produced metadata answer cannot replay the switchover
+// signal: a cached checkpoint plus a stale durable state opens nothing. The
+// monitor wire is the only producer, and nil means "not due", never a signal.
+func TestBlueGreenPassWithoutProducedAnswerDoesNotOpenWindow(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.Discovery.Source = observe.DiscoverySourceCached
-		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{
-			Checked: true, Capable: true, Status: blueGreenInProgress,
-		}
+		s.Monitor.MetadataFunc = nil
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.OwnsWriter || verdict.Target.Publish || verdict.Committed != "" {
-		t.Fatalf("cached SQL source 0 must not open or move a blue/green window: %+v", verdict)
+		t.Fatalf("a pass without a produced metadata answer must not open a window: %+v", verdict)
 	}
 }
 
@@ -3340,7 +3339,7 @@ func TestBlueGreenFailedAfterCommitWaitsForHealthySourceThenReturns(t *testing.T
 func TestBlueGreenEntersOnMetadataFuncAlone(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
-		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+		s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if !verdict.OwnsWriter || verdict.Phase != "Confirmed" || verdict.Target.Publish {
@@ -3357,7 +3356,7 @@ func TestBlueGreenReturnBlockedWhileMetadataFuncInProgress(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		openWindow(s, "db-1-green.abc.example")
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_COMPLETED")
-		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+		s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Phase != "Settling" || verdict.Committed != "db-1-green.abc.example" {
@@ -3464,7 +3463,7 @@ func TestBlueGreenPartialViewDoesNotPublishSwitch(t *testing.T) {
 				},
 			},
 		}
-		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenInProgress}
+		s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenInProgress}
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Target.Publish || hasTestHost(verdict.Reader.Desired.BackendHosts, "db-1-green.example") || hasTestHost(verdict.Reader.Desired.BackendHosts, "db-2-green.example") {
@@ -3913,7 +3912,7 @@ func TestBlueGreenCanonicalReturnFollowsLatestSQLAfterCheckpoint(t *testing.T) {
 func TestBlueGreenReanchorsSourceOnBlueInternalFailover(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{Source: "db-1.abc.example"}
-		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+		s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped} // no green coord yet
 		// blue-internal failover: the live blue writer is now db-3.
 		s.Discovery.Writer = "db-3"
@@ -4054,18 +4053,34 @@ func TestBlueGreenInconclusiveViewDoesNotReturn(t *testing.T) {
 	}
 }
 
-// metadataFunc's explicit COMPLETED
-// allows the return on its own, even with the RDS view absent this pass.
+// metadataFunc's explicit COMPLETED allows the return on its own, even with
+// the RDS view absent. A freshly produced answer is stamped at this pass, so
+// the "checkpoint newer than completion" gate defers the jump exactly one
+// discovery pass; the recorded completion then releases it.
 func TestBlueGreenMetadataFuncCompletedAllowsReturnAlone(t *testing.T) {
 	s := canonicalReturnSnapshot(t)
-	completedAt := s.Resource.Status.BlueGreen.MetadataFunc.ObservedAt.Time
 	s.Resource.Status.BlueGreen.MetadataFunc = nil
-	s.Discovery.Source = observe.DiscoverySourceLive
-	s.Discovery.ObservedAt = completedAt
-	s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenCompleted}
-	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Phase != v1alpha1.BlueGreenSettling || verdict.Target.Desired.BackendHosts[0] != "db-1.canonical.example" {
-		t.Fatalf("metadataFunc COMPLETED alone must allow the verified canonical return: %+v", verdict)
+	s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenCompleted}
+	first := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if first.Phase != v1alpha1.BlueGreenSettling || first.Target.Desired.BackendHosts[0] != "192.0.2.10" {
+		t.Fatalf("a completion produced this pass must hold until a newer checkpoint: %+v", first)
+	}
+
+	completedAt := metav1.NewTime(s.Now)
+	s.Resource.Status.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
+		DeploymentIdentifier: "bgd-test-1",
+		State:                v1alpha1.BlueGreenMetadataFuncCompleted,
+		RawStatus:            blueGreenCompleted,
+		ObservedAt:           &completedAt,
+	}
+	s.Monitor.MetadataFunc = nil
+	s.Now = s.Now.Add(time.Second)
+	freshCheckpoint := metav1.NewTime(s.Now.Add(-100 * time.Millisecond))
+	s.Resource.Status.Topology.LastDiscovery.ObservedAt = &freshCheckpoint
+	second := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if second.Phase != v1alpha1.BlueGreenSettling || second.ReturnMode != v1alpha1.BlueGreenReturnReload ||
+		second.Target.Desired.BackendHosts[0] != "db-1.canonical.example" {
+		t.Fatalf("the recorded completion plus a newer checkpoint must release the return: %+v", second)
 	}
 }
 
@@ -4554,16 +4569,21 @@ func TestBlueGreenSuppressionKeepsFailoverStableAndSilent(t *testing.T) {
 	}
 }
 
-func TestMetadataFuncProjectionUsesLiveDiscoveryOnly(t *testing.T) {
+func TestMetadataFuncProjectionUsesProducedAnswerOnly(t *testing.T) {
 	s := writerSnapshot(nil)
 	s.Resource.Status.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
 		State: v1alpha1.BlueGreenMetadataFuncEmpty,
 	}
 	s.Discovery.Source = observe.DiscoverySourceCached
-	s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenInProgress}
-	cached := reportBlueGreen(s, BlueGreenVerdict{})
-	if cached.MetadataFunc == nil || cached.MetadataFunc.State != v1alpha1.BlueGreenMetadataFuncEmpty {
-		t.Fatalf("cached discovery must preserve the last live metadataFunc result: %+v", cached.MetadataFunc)
+	s.Monitor.MetadataFunc = nil
+	held := reportBlueGreen(s, BlueGreenVerdict{})
+	if held.MetadataFunc == nil || held.MetadataFunc.State != v1alpha1.BlueGreenMetadataFuncEmpty {
+		t.Fatalf("a pass without a produced answer must preserve the durable state: %+v", held.MetadataFunc)
+	}
+	s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenInProgress}
+	advanced := reportBlueGreen(s, BlueGreenVerdict{})
+	if advanced.MetadataFunc == nil || advanced.MetadataFunc.State != v1alpha1.BlueGreenMetadataFuncInProgress {
+		t.Fatalf("a produced answer must advance the durable state even on a cached discovery pass: %+v", advanced.MetadataFunc)
 	}
 
 	s.Discovery.Source = observe.DiscoverySourceLive
@@ -4579,7 +4599,7 @@ func TestMetadataFuncProjectionUsesLiveDiscoveryOnly(t *testing.T) {
 func TestMetadataFuncProjectionCarriesTargetEndpoint(t *testing.T) {
 	s := writerSnapshot(nil)
 	s.Discovery.Source = observe.DiscoverySourceLive
-	s.Discovery.MetadataFunc = observe.MetadataFuncCheck{
+	s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{
 		Checked: true, Capable: true, Status: "AVAILABLE",
 		TargetEndpoint: "green.cluster.example", TargetPort: 32133,
 	}
@@ -4615,7 +4635,7 @@ func TestMetadataFuncLifecycleVocabularyAndCompletedLatch(t *testing.T) {
 					s.Resource.Status.BlueGreen.DeploymentIdentifier = "bgd-test-1"
 					s.Resource.Status.BlueGreen.Source = "db-1.abc.example"
 				}
-				s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: tt.raw}
+				s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: tt.raw}
 			})
 			got := reportMetadataFunc(s)
 			if got == nil || got.State != tt.want {
@@ -4631,7 +4651,7 @@ func TestMetadataFuncLifecycleVocabularyAndCompletedLatch(t *testing.T) {
 			State:                v1alpha1.BlueGreenMetadataFuncCompleted,
 			RawStatus:            blueGreenCompleted,
 		}
-		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Err: "metadata unavailable after completion"}
+		s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Err: "metadata unavailable after completion"}
 	})
 	got := reportMetadataFunc(s)
 	if got == nil || got.State != v1alpha1.BlueGreenMetadataFuncCompleted {
@@ -4687,7 +4707,7 @@ func TestMetadataFuncCompletedLatchIsDeploymentScoped(t *testing.T) {
 	t.Run("same deployment error remains completed", func(t *testing.T) {
 		s := canonicalReturnSnapshot(t)
 		s.Discovery.Source = observe.DiscoverySourceLive
-		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Err: "metadata unavailable after completion"}
+		s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Err: "metadata unavailable after completion"}
 		verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 		if verdict.ReturnMode != v1alpha1.BlueGreenReturnReload || !verdict.Observation.TargetDiscovery.NotBefore.IsZero() {
 			t.Fatalf("same-deployment completion must survive a later function error and stop target discovery: %+v", verdict)
@@ -4708,7 +4728,7 @@ func TestMetadataFuncCompletedLatchIsDeploymentScoped(t *testing.T) {
 			view := blueGreenView("AVAILABLE")
 			view.DeploymentIdentifier = "bgd-new"
 			s.RDS.BlueGreen = view
-			s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenInitiated}
+			s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenInitiated}
 		})
 		verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 		if verdict.Phase != v1alpha1.BlueGreenPrepared || verdict.Observation.TargetDiscovery.NotBefore.IsZero() {
@@ -4733,7 +4753,10 @@ func TestBlueGreenConfirmedWindowSurvivesMetadataGapAndPostProcessing(t *testing
 				ConfirmedAt:          &confirmedAt,
 			}
 			s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
-			s.Discovery.MetadataFunc = check
+			if check.Checked {
+				seeded := check
+				s.Monitor.MetadataFunc = &seeded
+			}
 		})
 		verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 		if !verdict.OwnsWriter || !verdict.OwnsReader || verdict.Phase == v1alpha1.BlueGreenPrepared {
@@ -4745,7 +4768,7 @@ func TestBlueGreenConfirmedWindowSurvivesMetadataGapAndPostProcessing(t *testing
 func TestMetadataFuncLifecyclePriority(t *testing.T) {
 	initiated := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
-		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenInitiated}
+		s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenInitiated}
 	})
 	verdict := DecideBlueGreen(initiated, DecideEvidence(initiated), DecideHealth(initiated))
 	if verdict.OwnsWriter || verdict.OwnsReader || verdict.Phase != v1alpha1.BlueGreenPrepared {
@@ -4758,8 +4781,8 @@ func TestMetadataFuncLifecyclePriority(t *testing.T) {
 		Ran: true, Source: observe.DiscoverySourceLive, ObservedAt: post.Now,
 		Writer: "db-1", Readers: []string{"db-0"},
 		Endpoints: map[string]string{"db-1": "db-1.canonical.example", "db-0": "db-0.canonical.example"}, Port: 5432,
-		MetadataFunc: observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenPostProcessing},
 	}
+	post.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenPostProcessing}
 	post.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSuccess, Immediate: true, BlueGreen: blueGreenView(blueGreenCompleted)}
 	verdict = DecideBlueGreen(post, DecideEvidence(post), DecideHealth(post))
 	if verdict.ReturnMode != "" || verdict.Target.Desired.BackendHosts[0] != "192.0.2.10" {
@@ -5623,7 +5646,7 @@ func blueGreenViewWithReaders(status string) observe.BlueGreenObservation {
 func TestBlueGreenJumpExcludesConfirmedUnhealthyGreenReader(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS.BlueGreen = blueGreenViewWithReaders("SWITCHOVER_IN_PROGRESS")
-		s.Discovery.MetadataFunc.Status = "SWITCHOVER_IN_PROGRESS"
+		s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 		s.Monitor.Hosts["db-0-green"] = observe.HostCheck{Reachable: false}
 		s.Monitor.Hosts["db-2-green"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
 		// db-0-green is confirmed Unhealthy; db-2-green is established Healthy.
@@ -5966,7 +5989,7 @@ func TestBlueGreenFalseSuspicionPartialPassRetainsPreparedFacts(t *testing.T) {
 	// A real switch starting right after the partial resume still confirms.
 	s.Resource.Status = resumed.Report
 	s.Now = s.Now.Add(time.Second)
-	s.Discovery.MetadataFunc = observe.MetadataFuncCheck{Checked: true, Capable: false}
+	s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: false}
 	s.RDS.Immediate = true
 	s.RDS.Outcome = observe.RDSOutcomeSuccess
 	s.RDS.ObservedAt = s.Now
@@ -6734,7 +6757,7 @@ func TestBlueGreenCompletionPreemptsTargetWriterHandoff(t *testing.T) {
 	s.Resource.Status = first.Report
 	s.Now = s.Now.Add(2 * time.Second)
 	s.Discovery.ObservedAt = s.Now
-	s.Discovery.MetadataFunc = observe.MetadataFuncCheck{
+	s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{
 		Checked: true, Capable: true, Status: "SWITCHOVER_COMPLETED",
 	}
 	second := Decide(s)
@@ -6978,7 +7001,7 @@ func TestMetadataFuncMonitorSourceDrivesLifecycle(t *testing.T) {
 		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
 		// The paced monitor-wire check is the production source: discovery
 		// carries no metadata answer at all.
-		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{}
+		s.Monitor.MetadataFunc = nil
 		s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{
 			Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS",
 			TargetEndpoint: "pg-green.cluster-abc.example", TargetPort: 5432,
@@ -7021,5 +7044,29 @@ func TestBlueGreenReturnHoldsReadersWithoutReaderEndpointProof(t *testing.T) {
 				t.Fatalf("silence is not proof: the reader wire must hold its serving coordinates, got %v want %v", got, want)
 			}
 		})
+	}
+}
+
+// The paced producer returns nil between cadences; nil is "not due", never an
+// abstention, so the one-shot RDS budget must not fire on it.
+func TestBlueGreenImmediateNotSpentOnUnproducedAnswer(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true}
+	})
+	s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{Phase: v1alpha1.BlueGreenSuspected}
+	s.Monitor.MetadataFunc = nil
+	verdict := BlueGreenVerdict{DeploymentIdentifier: "bgd-test-1", Suspected: true}
+	requestBlueGreenImmediate(s, &verdict)
+	if verdict.ImmediateAttempt != nil || verdict.Observation.RDSImmediate.Scope != observe.RDSImmediateNone {
+		t.Fatalf("an unproduced metadata answer must not spend the immediate budget: %+v", verdict.ImmediateAttempt)
+	}
+
+	// A produced abstention (function absent) is the real trigger.
+	s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: false}
+	spent := BlueGreenVerdict{DeploymentIdentifier: "bgd-test-1", Suspected: true}
+	requestBlueGreenImmediate(s, &spent)
+	if spent.Observation.RDSImmediate.Scope == observe.RDSImmediateNone {
+		t.Fatalf("a produced abstention must spend the immediate budget: %+v", spent.Observation.RDSImmediate)
 	}
 }

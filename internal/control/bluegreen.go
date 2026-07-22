@@ -188,15 +188,12 @@ func conclusiveMetadataFuncState(state v1alpha1.BlueGreenMetadataFuncState) bool
 	}
 }
 
-// liveMetadataFuncCheck resolves this pass's metadata answer: the paced
-// monitor-wire check owns the cadence; the discovery-carried check remains
-// the compatibility fallback.
+// liveMetadataFuncCheck is this pass's metadata answer — the paced monitor
+// wire is its only producer; nil means the cadence was not due, never an
+// abstention.
 func liveMetadataFuncCheck(s observe.Snapshot) (observe.MetadataFuncCheck, time.Time, bool) {
 	if s.Monitor.Ran && s.Monitor.MetadataFunc != nil && s.Monitor.MetadataFunc.Checked {
 		return *s.Monitor.MetadataFunc, s.Now, true
-	}
-	if s.Discovery.DiscoveryAttemptedLive() && s.Discovery.MetadataFunc.Checked {
-		return s.Discovery.MetadataFunc, s.Discovery.ObservedAt, true
 	}
 	return observe.MetadataFuncCheck{}, time.Time{}, false
 }
@@ -1752,7 +1749,13 @@ func requestBlueGreenImmediate(s observe.Snapshot, verdict *BlueGreenVerdict) {
 	if !s.Discovery.DiscoveryAttemptedLive() {
 		return
 	}
-	metadata := s.Discovery.MetadataFunc
+	// Only this pass's produced metadata answer can prove an abstention. A
+	// nil answer means the paced cadence was not due — spending the RDS
+	// budget on it would fire the budget every non-due pass.
+	metadata, _, produced := liveMetadataFuncCheck(s)
+	if !produced {
+		return
+	}
 	if metadata.Err == "" && metadata.Capable && metadata.Status != "" {
 		return
 	}

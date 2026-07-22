@@ -1534,9 +1534,6 @@ type DiscoveryObservation struct {
 	// never from bare instance names.
 	Endpoints map[string]string
 	Port      int32
-	// MetadataFunc is the fast-switchover metadata read from the same
-	// answering server.
-	MetadataFunc MetadataFuncCheck
 }
 
 // DiscoveryAvailable reports whether this pass has an accepted SQL topology
