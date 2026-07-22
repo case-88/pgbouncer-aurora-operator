@@ -6916,3 +6916,22 @@ func TestBlueGreenReturnFollowsReaderEndpointAnswer(t *testing.T) {
 		t.Fatalf("a writer answering the reader endpoint must collapse readers to the writer fallback: %+v", verdict.Reader)
 	}
 }
+
+func TestBlueGreenReturnHoldsReadersUntilReaderEndpointRestores(t *testing.T) {
+	s := servingGreenCoordinateFixture(t)
+	s.Resource.Spec.Discovery = v1alpha1.DiscoverySpec{ClusterName: "pg", EndpointDomain: "cozy.example"}
+	s.Monitor.Hosts[clusterWriterProbeName] = observe.HostCheck{
+		Reachable: true, Identity: "renamed-writer", Address: "10.0.1.11", Port: 5432,
+	}
+	// The reader endpoint still answers from an instance outside the fresh
+	// checkpoint: the reader names have not handed over yet, so the readers
+	// hold their serving coordinates while the writer may proceed.
+	s.Monitor.Hosts[clusterReaderProbeName] = observe.HostCheck{
+		Reachable: true, Identity: "old-blue-reader", Address: "192.0.2.77", Port: 5432, InRecovery: true,
+	}
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.ReturnMode != "" &&
+		!reflect.DeepEqual(verdict.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts) {
+		t.Fatalf("an unrestored reader endpoint must hold the published reader wire: %+v", verdict.Reader.Desired.BackendHosts)
+	}
+}
