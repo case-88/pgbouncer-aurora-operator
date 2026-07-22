@@ -437,8 +437,8 @@ const statusHTML = `<!doctype html>
     .cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; }
     .card { min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: 11px; background: var(--paper); }
     .card-label { color: var(--muted); font-size: 12px; font-weight: 600; }
-    .card-value { margin-top: 5px; overflow-wrap: anywhere; font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 14px; font-weight: 600; }
-    .card-value.large { font-family: inherit; font-size: 14px; font-weight: 700; }
+    .card-value { margin-top: 5px; overflow-wrap: anywhere; font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 14px; font-weight: 500; }
+    .card-value.large { font-weight: 700; }
     .section h4 { margin: 16px 0 6px; color: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
     .cards + table { margin-top: 12px; }
     .topo { display: flex; align-items: stretch; gap: 0; margin-top: 14px; }
@@ -806,9 +806,9 @@ const statusHTML = `<!doctype html>
             card("Upgrade target", escapeHTML(value(upgrade.targetImage))) +
             card("Upgrade block", escapeHTML(value(upgrade.blockedReason))) +
           '</div></section>' +
-          renderMonitorCoordinates(status) +
           renderRDS(status.rds, status.rdsObservation) +
           (blueGreenObserved ? renderBlueGreenControl(status) +
+            renderMonitorCoordinates(status) +
             renderTargetSQLTopology(blueGreen.targetDiscovery) +
             renderBlueGreenInventory(object(object(status.rds).blueGreen)) : '');
       }
