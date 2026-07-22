@@ -6880,37 +6880,51 @@ func findBlueGreenCoordinateMember(coordinates *v1alpha1.BlueGreenCoordinateSetS
 	return v1alpha1.BlueGreenMemberCoordinateStatus{}, false
 }
 
-func TestBlueGreenBlueDNSEvidenceStartsReturn(t *testing.T) {
+func TestBlueGreenBlueDNSAnswerNeverStartsReturn(t *testing.T) {
 	s := servingGreenCoordinateFixture(t)
 	s.Resource.Spec.Discovery = v1alpha1.DiscoverySpec{ClusterName: "pg", EndpointDomain: "cozy.example"}
 	s.Monitor.Hosts[clusterWriterProbeName] = observe.HostCheck{
 		Reachable: true, Identity: "renamed-writer", Address: "10.0.1.11", Port: 5432,
 	}
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.CompletionSource != completionBlueDNS {
-		t.Fatalf("the blue cluster endpoint answering from the committed coordinate must count as completion evidence: %+v", verdict.CompletionSource)
+	if verdict.ReturnMode != "" || verdict.CompletionSource != "" {
+		t.Fatalf("the blue endpoint answering from the committed coordinate is observability, never return authority: %+v", verdict)
+	}
+	if verdict.Phase != v1alpha1.BlueGreenSettling {
+		t.Fatalf("without the terminal deployment state the window keeps settling: %+v", verdict.Phase)
 	}
 	if verdict.Observation.Monitor.Targets[clusterWriterProbeName] == "" {
 		t.Fatalf("an open committed window must keep probing the blue cluster endpoint: %+v", verdict.Observation.Monitor.Targets)
 	}
 }
 
-func TestBlueGreenBlueDNSEvidenceRequiresCommittedAddressAndWritable(t *testing.T) {
+func TestBlueGreenSettlingPollsRDSWhenMetadataFuncAbstains(t *testing.T) {
 	s := servingGreenCoordinateFixture(t)
-	s.Monitor.Hosts[clusterWriterProbeName] = observe.HostCheck{
-		Reachable: true, Identity: "old-blue", Address: "192.0.2.99", Port: 5432,
-	}
+	s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: false}
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.CompletionSource == completionBlueDNS {
-		t.Fatalf("a blue endpoint still answering from another address is not completion evidence: %+v", verdict)
+	if verdict.Observation.RDSImmediate.Scope != observe.RDSImmediateBlueGreen {
+		t.Fatalf("a settling window with a silent metadata function must poll RDS for the terminal state: %+v", verdict.Observation.RDSImmediate)
+	}
+	if verdict.ImmediateAttempt == nil || verdict.ImmediateAttempt.Outcome != v1alpha1.BlueGreenImmediateRequested {
+		t.Fatalf("the poll must land on the durable attempt record: %+v", verdict.ImmediateAttempt)
 	}
 
-	s.Monitor.Hosts[clusterWriterProbeName] = observe.HostCheck{
-		Reachable: true, Identity: "renamed-writer", Address: "10.0.1.11", Port: 5432, ReadOnly: true,
+	recent := metav1.NewTime(s.Now.Add(-terminalRDSPollInterval / 2))
+	s.Resource.Status.BlueGreen.ImmediateAttempt = &v1alpha1.BlueGreenImmediateAttemptStatus{
+		DeploymentIdentifier: s.Resource.Status.BlueGreen.DeploymentIdentifier,
+		Outcome:              v1alpha1.BlueGreenImmediateBusy,
+		RequestedAt:          recent,
 	}
 	verdict = DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.CompletionSource == completionBlueDNS {
-		t.Fatalf("a read-only answer is not completion evidence: %+v", verdict)
+	if verdict.Observation.RDSImmediate.Scope == observe.RDSImmediateBlueGreen {
+		t.Fatalf("a fresh attempt within the poll interval must not spend another call: %+v", verdict.Observation.RDSImmediate)
+	}
+
+	aged := metav1.NewTime(s.Now.Add(-terminalRDSPollInterval - time.Second))
+	s.Resource.Status.BlueGreen.ImmediateAttempt.RequestedAt = aged
+	verdict = DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.Observation.RDSImmediate.Scope != observe.RDSImmediateBlueGreen {
+		t.Fatalf("an aged attempt must re-arm the terminal poll: %+v", verdict.Observation.RDSImmediate)
 	}
 }
 

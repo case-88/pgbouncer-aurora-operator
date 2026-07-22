@@ -19,7 +19,6 @@
 package control
 
 import (
-	"net"
 	"regexp"
 	"slices"
 	"sort"
@@ -45,7 +44,6 @@ const (
 	completionMetadataFunc     = "metadataFunc"
 	completionImmediateRDS     = "immediateRDS"
 	completionStartupRDS       = "rdsCompleted+sourceSQL"
-	completionBlueDNS          = "blueDNS"
 	completionReturnTimer      = "returnTimer"
 	blueGreenBlockedSplitBrain = "target writer coordinates are simultaneously writable"
 	blueGreenBlockedWriterGate = "target writer coordinate change is awaiting health and role confirmation"
@@ -146,7 +144,6 @@ type blueGreenSignals struct {
 	claimed      bool
 	failed       bool
 	completed    bool
-	dnsRestored  bool
 }
 
 // classifyMetadataFunc is the single vocabulary boundary shared by decision
@@ -342,6 +339,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	setBlueGreenID(s, &verdict)
 	verdict.Observation = blueGreenObservationRequest(s, verdict)
 	requestBlueGreenImmediate(s, &verdict)
+	requestTerminalRDS(s, &verdict)
 	return verdict
 }
 
@@ -1299,7 +1297,6 @@ func checkBlueGreen(s observe.Snapshot, view observe.BlueGreenObservation, roles
 	metadata := currentMetadataFuncLifecycle(s, deploymentID)
 	immediateRDS := sameDeploymentImmediateRDS(s, view, prior)
 	greenOpen := greenWriterOpenNow(s, roles.TargetWriter)
-	dnsRestored := blueDNSPointsAtCommitted(s, prior.CommittedCoordinate)
 	claimed := metadata.State == v1alpha1.BlueGreenMetadataFuncInProgress ||
 		metadata.State == v1alpha1.BlueGreenMetadataFuncPostProcess ||
 		(!metadata.Authoritative && immediateRDS && view.Exists &&
@@ -1311,34 +1308,10 @@ func checkBlueGreen(s observe.Snapshot, view observe.BlueGreenObservation, roles
 		claimed:      claimed,
 		failed: metadata.State == v1alpha1.BlueGreenMetadataFuncFailed ||
 			(!metadata.Authoritative && immediateRDS && view.Exists && view.Status == blueGreenFailed),
-		dnsRestored: dnsRestored,
 		completed: metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted ||
 			(!metadata.Authoritative && immediateRDS && view.Checked && !view.Partial &&
 				(view.Exists && view.Status == blueGreenCompleted || !view.Exists)),
 	}
-}
-
-// blueDNSPointsAtCommitted is the third completion evidence: the blue cluster
-// writer endpoint answering from the committed Green coordinate, writable,
-// proves AWS finished the name handoff even when the metadata function and
-// the RDS budget both miss it. The probe carries no identity expectation, so
-// the address match is the whole identity: the wire already serves that IP.
-func blueDNSPointsAtCommitted(s observe.Snapshot, committed string) bool {
-	if committed == "" || !s.Monitor.Ran {
-		return false
-	}
-	check, ok := s.Monitor.Hosts[clusterWriterProbeName]
-	if !ok || !check.Reachable || check.ReadOnly || check.InRecovery {
-		return false
-	}
-	return check.Address != "" && check.Address == hostOnly(committed)
-}
-
-func hostOnly(coordinate string) string {
-	if host, _, err := net.SplitHostPort(coordinate); err == nil {
-		return host
-	}
-	return coordinate
 }
 
 func discardBlueGreenCandidates(coordinates *v1alpha1.BlueGreenCoordinateSetStatus) *v1alpha1.BlueGreenCoordinateSetStatus {
@@ -1557,17 +1530,16 @@ func serveGreen(s observe.Snapshot, health HealthVerdict, roles blueGreenRoles, 
 		// The acked resume is spent the same way.
 	}
 
-	// The blue DNS answer authorizes the jump only; the record still closes
-	// on conclusive evidence (metadata, the RDS budget, absence) or the
-	// give-up timer — the owner's split between "move the wire" and
-	// "finish the window".
-	if signals.completed || signals.dnsRestored {
+	// Only the real terminal state — SWITCHOVER_COMPLETED from the metadata
+	// function or the RDS budget, or proven absence — opens the name return.
+	// Names and DNS settle only after that state; traffic already flows on
+	// the committed coordinates, so jumping earlier buys nothing and risks
+	// reading the old world under its final names.
+	if signals.completed {
 		if signals.metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted {
 			verdict.CompletionSource = completionMetadataFunc
-		} else if signals.immediateRDS && signals.completed {
+		} else if signals.immediateRDS {
 			verdict.CompletionSource = completionImmediateRDS
-		} else if signals.dnsRestored {
-			verdict.CompletionSource = completionBlueDNS
 		} else {
 			verdict.CompletionSource = ""
 		}
@@ -1737,6 +1709,40 @@ func completedAfterRestart(s observe.Snapshot, view observe.BlueGreenObservation
 		prior.Source == "" && prior.CommittedCoordinate == "" && prior.ReturnMode == "" &&
 		s.Discovery.Source == observe.DiscoverySourceLive && s.Discovery.Err == "" &&
 		s.Discovery.Writer != "" && !s.Discovery.ObservedAt.IsZero()
+}
+
+// terminalRDSPollInterval paces the fallback RDS polling that stands in for
+// a silent metadata function: slow enough to respect the API budget, fast
+// enough that the name return is not stuck behind a function that cannot
+// answer.
+const terminalRDSPollInterval = 30 * time.Second
+
+// requestTerminalRDS keeps asking RDS for the deployment's terminal state
+// while a settling window waits on it. The name return moves only on the
+// real SWITCHOVER_COMPLETED (or FAILED), so when the metadata function
+// abstains, only this paced budget can ever finish the window.
+func requestTerminalRDS(s observe.Snapshot, verdict *BlueGreenVerdict) {
+	if verdict == nil || verdict.DeploymentIdentifier == "" || verdict.Committed == "" ||
+		verdict.Phase != v1alpha1.BlueGreenSettling || verdict.ReturnMode != "" ||
+		verdict.CompletionSource != "" || s.Trigger.RDSImmediate != observe.RDSImmediateNone {
+		return
+	}
+	check, _, produced := liveMetadataFuncCheck(s)
+	if !produced || (check.Err == "" && check.Capable && check.Status != "") {
+		return
+	}
+	if attempt := verdict.ImmediateAttempt; attempt != nil &&
+		s.Now.Sub(attempt.RequestedAt.Time) < terminalRDSPollInterval {
+		return
+	}
+	requestedAt := metav1.NewTime(s.Now)
+	verdict.ImmediateAttempt = &v1alpha1.BlueGreenImmediateAttemptStatus{
+		DeploymentIdentifier: verdict.DeploymentIdentifier,
+		Reason:               v1alpha1.BlueGreenImmediateMetadataFuncAbstained,
+		Outcome:              v1alpha1.BlueGreenImmediateRequested,
+		RequestedAt:          requestedAt,
+	}
+	verdict.Observation.RDSImmediate = rdsImmediateLane(s.Now, 0, observe.RDSImmediateBlueGreen)
 }
 
 // requestBlueGreenImmediate spends one deployment-scoped RDS observation only
@@ -2113,10 +2119,6 @@ func completionEvidenceAt(s observe.Snapshot, signals blueGreenSignals) time.Tim
 	metadata := signals.metadata
 	if metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted {
 		return metadata.ObservedAt
-	}
-	if signals.dnsRestored && !signals.immediateRDS {
-		// The DNS answer is live evidence from this very pass.
-		return s.Now
 	}
 	if !signals.immediateRDS {
 		return time.Time{}
