@@ -720,6 +720,7 @@ const statusHTML = `<!doctype html>
           '<section class="section"><h3>Published desired state and convergence</h3><div class="role-grid">' +
             renderRole("Writer", desired.writer, applied.writer) + renderRole("Reader", desired.reader, applied.reader) +
           '</div></section>' +
+          '<section class="section"><h3>Conditions</h3>' + renderConditions(status.conditions) + '</section>' +
           '<section class="section"><h3>Scenario records</h3><div class="cards">' +
             card("Failover", escapeHTML(value(failover.phase)) + '<br><span class="detail-meta">' + escapeHTML(value(failover.oldWriter)) + ' to ' + escapeHTML(value(failover.newWriter)) + '</span>', "large") +
             card("Blue/green", escapeHTML(value(blueGreen.phase)) + '<br><span class="detail-meta">' + escapeHTML(value(blueGreen.source)) + ' to ' + escapeHTML(value(blueGreen.committedCoordinate)) + '</span>', "large") +
@@ -728,12 +729,11 @@ const statusHTML = `<!doctype html>
             card("Upgrade target", escapeHTML(value(upgrade.targetImage))) +
             card("Upgrade block", escapeHTML(value(upgrade.blockedReason))) +
           '</div></section>' +
-          renderTargetSQLTopology(blueGreen.targetDiscovery) +
+          renderRDS(status.rds, status.rdsObservation) +
           renderMonitorCoordinates(status) +
           renderBlueGreenControl(status) +
-          '<section class="section"><h3>Conditions</h3>' + renderConditions(status.conditions) + '</section>' +
-          renderBlueGreenInventory(object(object(status.rds).blueGreen)) +
-          renderRDS(status.rds, status.rdsObservation);
+          renderTargetSQLTopology(blueGreen.targetDiscovery) +
+          renderBlueGreenInventory(object(object(status.rds).blueGreen));
       }
 
       function render() {

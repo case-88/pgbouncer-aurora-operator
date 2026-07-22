@@ -135,12 +135,13 @@ func TestHandlersServeStaticHTMLAndSnapshotJSON(t *testing.T) {
 	}
 	detailScript := html.Body.String()[detailAt:]
 	assertTextOrder(t, detailScript,
+		"Conditions",
 		"Scenario records",
-		"renderTargetSQLTopology(blueGreen.targetDiscovery)",
+		"renderRDS(status.rds, status.rdsObservation)",
 		"renderMonitorCoordinates(status)",
 		"renderBlueGreenControl(status)",
+		"renderTargetSQLTopology(blueGreen.targetDiscovery)",
 		"renderBlueGreenInventory(object(object(status.rds).blueGreen))",
-		"renderRDS(status.rds, status.rdsObservation)",
 	)
 
 	jsonResponse := httptest.NewRecorder()
