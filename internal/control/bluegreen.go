@@ -2301,7 +2301,7 @@ func checkedSourceReturnTargets(s observe.Snapshot, health HealthVerdict) (RoleT
 	//     silence would move reads onto names nothing has verified.
 	answer, answered := s.Monitor.Hosts[clusterReaderProbeName]
 	switch {
-	case answered && answer.Reachable && (!answer.InRecovery || answer.Identity == checkpoint.Writer):
+	case answered && answer.Reachable && !answer.InRecovery:
 		readerHosts = nil
 	case answered && answer.Reachable && containsString(checkpoint.Readers, answer.Identity):
 		// Restored reader: fall through to the healthy subset below.
