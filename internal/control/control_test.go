@@ -3881,9 +3881,10 @@ func TestBlueGreenCanonicalReturnFollowsLatestSQLAfterCheckpoint(t *testing.T) {
 		Port: 5432,
 	}
 	s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
-		"db-0": {Reachable: true, ReadOnly: true, InRecovery: true},
-		"db-1": {Reachable: false},
-		"db-2": {Reachable: true},
+		"db-0":                 {Reachable: true, ReadOnly: true, InRecovery: true},
+		"db-1":                 {Reachable: false},
+		"db-2":                 {Reachable: true},
+		clusterReaderProbeName: {Reachable: true, InRecovery: true, Identity: "db-0"},
 	}}
 	s.Resource.Status.Topology.Health = nil
 	setMonitorLanesFromMerged(&s)
@@ -4802,8 +4803,9 @@ func canonicalReturnSnapshot(t *testing.T) observe.Snapshot {
 	s.Published.Writer.Desired.BackendHosts = []string{"192.0.2.10"}
 	s.Published.Reader.Desired.BackendHosts = []string{"192.0.2.20"}
 	s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
-		"db-1": {Reachable: true, Address: "192.0.2.10", Port: 5432},
-		"db-0": {Reachable: true, ReadOnly: true, InRecovery: true, Address: "192.0.2.20", Port: 5432},
+		"db-1":                 {Reachable: true, Address: "192.0.2.10", Port: 5432},
+		"db-0":                 {Reachable: true, ReadOnly: true, InRecovery: true, Address: "192.0.2.20", Port: 5432},
+		clusterReaderProbeName: {Reachable: true, InRecovery: true, Identity: "db-0", Address: "192.0.2.20", Port: 5432},
 	}}
 	setMonitorLanesFromMerged(&s)
 	seedEstablishedHealth(&s)
@@ -6989,5 +6991,35 @@ func TestMetadataFuncMonitorSourceDrivesLifecycle(t *testing.T) {
 	report := reportMetadataFunc(s)
 	if report == nil || report.State != v1alpha1.BlueGreenMetadataFuncInProgress {
 		t.Fatalf("the monitor-sourced answer must reach durable status: %+v", report)
+	}
+}
+
+func TestBlueGreenReturnHoldsReadersWithoutReaderEndpointProof(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		seed func(s *observe.Snapshot)
+	}{
+		{name: "unanswered", seed: func(s *observe.Snapshot) {
+			delete(s.Monitor.Hosts, clusterReaderProbeName)
+		}},
+		{name: "probe error", seed: func(s *observe.Snapshot) {
+			s.Monitor.Hosts[clusterReaderProbeName] = observe.HostCheck{Err: "probe query: connection refused"}
+		}},
+		{name: "timeout", seed: func(s *observe.Snapshot) {
+			s.Monitor.Hosts[clusterReaderProbeName] = observe.HostCheck{Err: "context deadline exceeded"}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := canonicalReturnSnapshot(t)
+			tc.seed(&s)
+			verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+			if verdict.ReturnMode != v1alpha1.BlueGreenReturnReload ||
+				verdict.Target.Desired.BackendHosts[0] != "db-1.canonical.example" {
+				t.Fatalf("the writer return must proceed without reader proof: %+v", verdict.Target)
+			}
+			if got, want := verdict.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts; !reflect.DeepEqual(got, want) {
+				t.Fatalf("silence is not proof: the reader wire must hold its serving coordinates, got %v want %v", got, want)
+			}
+		})
 	}
 }

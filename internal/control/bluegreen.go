@@ -2283,23 +2283,25 @@ func checkedSourceReturnTargets(s observe.Snapshot, health HealthVerdict) (RoleT
 		readerHosts[name] = endpoint
 	}
 	writer := reloadWriterTarget(s, writerEndpoint)
-	// The reader endpoint's own answer outranks the subset — the reader wire
-	// goes where the reader endpoint proves reads belong:
+	// The reader endpoint's own answer decides the reader wire — reads go
+	// where the reader endpoint proves they belong:
 	//   - a writer answering it means Aurora already routes reads to the
 	//     writer (one member left, or every reader gone): the fallback is
 	//     the proven wire, not a guess;
 	//   - a restored reader answering it proves the reader names handed
 	//     over: the healthy subset jumps;
-	//   - an answer still outside this topology holds the readers on their
-	//     serving coordinates until the handoff shows up.
-	// An unanswered probe changes nothing: the subset jumps as before.
-	if answer, answered := s.Monitor.Hosts[clusterReaderProbeName]; answered && answer.Reachable {
-		switch {
-		case !answer.InRecovery || answer.Identity == checkpoint.Writer:
-			readerHosts = nil
-		case !containsString(checkpoint.Readers, answer.Identity):
-			return writer, keepPublished(s.Published.Reader), true
-		}
+	//   - anything else — an answer outside this topology, an unreachable
+	//     answer, or no answer at all — proves nothing, so the readers hold
+	//     their serving coordinates while the writer proceeds. Jumping on
+	//     silence would move reads onto names nothing has verified.
+	answer, answered := s.Monitor.Hosts[clusterReaderProbeName]
+	switch {
+	case answered && answer.Reachable && (!answer.InRecovery || answer.Identity == checkpoint.Writer):
+		readerHosts = nil
+	case answered && answer.Reachable && containsString(checkpoint.Readers, answer.Identity):
+		// Restored reader: fall through to the healthy subset below.
+	default:
+		return writer, keepPublished(s.Published.Reader), true
 	}
 	reader := readerTargetFromHosts(s, sortedHosts(readerHosts), writer)
 	return writer, reader, true
