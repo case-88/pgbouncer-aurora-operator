@@ -437,8 +437,9 @@ const statusHTML = `<!doctype html>
     .cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; }
     .card { min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: 11px; background: var(--paper); }
     .card-label { color: var(--muted); font-size: 12px; font-weight: 720; }
-    .card-value { margin-top: 5px; overflow-wrap: anywhere; font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 13px; font-weight: 650; }
-    .card-value.large { font-family: inherit; font-size: 17px; }
+    .card-value { margin-top: 5px; overflow-wrap: anywhere; font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 14px; font-weight: 620; }
+    .card-value.large { font-family: inherit; font-size: 14px; font-weight: 740; }
+    .section h4 { margin: 16px 0 6px; color: var(--muted); font-size: 11px; font-weight: 720; letter-spacing: .06em; text-transform: uppercase; }
     .role-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
     .role { padding: 13px; border: 1px solid var(--line); border-radius: 12px; background: var(--paper); }
     .role-top { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
@@ -689,7 +690,7 @@ const statusHTML = `<!doctype html>
           card("Source SQL observed", escapeHTML(formatTime(object(topology.lastDiscovery).observedAt))) +
           card("Completion source", escapeHTML(value(blueGreen.completionSource))) +
           card("Blocked reason", escapeHTML(value(blueGreen.blockedReason))) +
-          card("Metadata target coordinate", escapeHTML(hostCoordinate(metadataFunc.targetEndpoint, metadataFunc.targetPort)), "large") +
+          card("Metadata target coordinate", escapeHTML(hostCoordinate(metadataFunc.targetEndpoint, metadataFunc.targetPort))) +
           card("Metadata error", escapeHTML(value(metadataFunc.error))) +
           '</div></section>';
       }
