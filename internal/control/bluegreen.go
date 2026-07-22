@@ -442,6 +442,15 @@ func reduceBlueGreenCoordinateLane(s observe.Snapshot, deploymentID string, prio
 		check, checked := view.monitor.Hosts[name]
 		probes := view.coordinateMonitor.Hosts[name]
 		index := coordinateIndexByLabel(prior, consumed, view.lane, name)
+		if index >= 0 && checked && prior[index].Address == "" {
+			// A placeholder born from an unchecked first pass after a rename
+			// must not shadow the member's real coordinate forever: absorb it
+			// and inherit the unique unobserved same-address coordinate.
+			consumed[index] = true
+			if legacy := coordinateAliasIndex(prior, consumed, view, name, check, port); legacy >= 0 {
+				index = legacy
+			}
+		}
 		if index < 0 && checked {
 			index = coordinateAliasIndex(prior, consumed, view, name, check, port)
 		}

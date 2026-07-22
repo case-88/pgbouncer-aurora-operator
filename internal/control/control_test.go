@@ -7302,3 +7302,54 @@ func TestBlueGreenReturnHoldsWhileReaderEndpointAnswersUnservedAddress(t *testin
 		t.Fatalf("the window cannot close before the held jump: %+v", verdict.Phase)
 	}
 }
+
+// The rename residue counterexample: the renamed label's first pass has no
+// probe answer, which used to mint an empty placeholder that shadowed the
+// alias forever — the old coordinate lingered unhealthy and kept eating
+// probes. The verified pass must absorb the placeholder and inherit the
+// unique same-address coordinate whole.
+func TestBlueGreenCoordinatesRenameAcrossUncheckedPassInheritsCoordinate(t *testing.T) {
+	s := blueGreenCoordinateFixture()
+	first := Decide(s)
+	before := blueGreenCoordinateMember(t, first.Report.BlueGreen.Coordinates, v1alpha1.BlueGreenLaneTarget, "green-writer")
+
+	// Pass 2: the rename lands in target discovery before any probe answers.
+	s.Resource.Status = first.Report
+	s.Now = s.Now.Add(time.Second)
+	s.BlueGreenTargetDiscovery.Writer = "renamed-green-writer"
+	delete(s.BlueGreenTargetDiscovery.Endpoints, "green-writer")
+	s.BlueGreenTargetDiscovery.Endpoints["renamed-green-writer"] = "renamed-green-writer.example"
+	delete(s.BlueGreenTargetMonitor.Hosts, "green-writer")
+	rebuildCompatibilityMonitor(&s)
+	second := Decide(s)
+
+	// Pass 3: the renamed label verifies on the same address.
+	s.Resource.Status = second.Report
+	s.Now = s.Now.Add(time.Second)
+	s.BlueGreenTargetMonitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
+		"renamed-green-writer": {
+			Reachable: true, Identity: "renamed-green-writer",
+			Address: "10.0.1.11", Port: 5432, AddressVerified: true,
+		},
+		"green-reader": s.BlueGreenTargetMonitor.Hosts["green-reader"],
+	}}
+	rebuildCompatibilityMonitor(&s)
+	third := Decide(s)
+
+	after := blueGreenCoordinateMember(t, third.Report.BlueGreen.Coordinates, v1alpha1.BlueGreenLaneTarget, "renamed-green-writer")
+	if after.ActiveCoordinate != before.ActiveCoordinate || after.Address != before.Address {
+		t.Fatalf("the verified rename must inherit the coordinate whole: before=%+v after=%+v", before, after)
+	}
+	if _, found := findBlueGreenCoordinateMember(third.Report.BlueGreen.Coordinates, v1alpha1.BlueGreenLaneTarget, "green-writer"); found {
+		t.Fatalf("the old label must not linger as a probed residue: %+v", third.Report.BlueGreen.Coordinates)
+	}
+	total := 0
+	for _, member := range third.Report.BlueGreen.Coordinates.Members {
+		if member.Lane == v1alpha1.BlueGreenLaneTarget && member.Address == "10.0.1.11" {
+			total++
+		}
+	}
+	if total != 1 {
+		t.Fatalf("exactly one coordinate may own the address after the rename: %+v", third.Report.BlueGreen.Coordinates)
+	}
+}
