@@ -7395,3 +7395,36 @@ func TestBlueGreenReturnProvesDNSFallbackWireByItsAnsweredCoordinate(t *testing.
 		t.Fatalf("an unserved answering address must hold the DNS-fallback wire: %+v", verdict.Reader.Desired.BackendHosts)
 	}
 }
+
+// A latched Completed with no open window keeps only the completion latch:
+// coordinates (including rename fossils) and the target discovery
+// checkpoint drop the moment the scenario completes, which also ends
+// their probes.
+func TestBlueGreenTerminalCompletedDropsWindowScopedResidue(t *testing.T) {
+	s := writerSnapshot(nil)
+	observedAt := metav1.NewTime(s.Now.Add(-time.Minute))
+	s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
+		Phase:                             v1alpha1.BlueGreenCompleted,
+		DeploymentIdentifier:              "bgd-test-1",
+		LastCompletedDeploymentIdentifier: "bgd-test-1",
+		MetadataFunc: &v1alpha1.BlueGreenMetadataFuncStatus{
+			State: v1alpha1.BlueGreenMetadataFuncCompleted, RawStatus: blueGreenCompleted,
+			ObservedAt: &observedAt, DeploymentIdentifier: "bgd-test-1",
+		},
+		Coordinates: &v1alpha1.BlueGreenCoordinateSetStatus{Members: []v1alpha1.BlueGreenMemberCoordinateStatus{{
+			DeploymentIdentifier: "bgd-test-1", Lane: v1alpha1.BlueGreenLaneTarget, ObservedLabel: "db-0-green-x",
+			Endpoint: "db-0-green-x.example", Address: "192.0.2.20", Port: 5432,
+		}}},
+		TargetDiscovery: &v1alpha1.BlueGreenTargetDiscoveryStatus{
+			DeploymentIdentifier: "bgd-test-1", Writer: "db-1-green",
+			Endpoints: map[string]string{"db-1-green": "db-1-green.example"}, Port: 5432, ObservedAt: &observedAt,
+		},
+	}
+	decision := Decide(s)
+	if decision.Report.BlueGreen.Coordinates != nil || decision.Report.BlueGreen.TargetDiscovery != nil {
+		t.Fatalf("a latched Completed keeps no window-scoped residue: %+v", decision.Report.BlueGreen)
+	}
+	if decision.Report.BlueGreen.LastCompletedDeploymentIdentifier != "bgd-test-1" {
+		t.Fatalf("the completion latch survives the cleanup: %+v", decision.Report.BlueGreen)
+	}
+}

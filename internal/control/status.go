@@ -107,7 +107,9 @@ func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict) v1alpha1.BlueGreen
 		Coordinates:                       copyCoordinateSet(bg.Coordinates),
 		ImmediateAttempt:                  bg.ImmediateAttempt,
 		MetadataFunc:                      reportMetadataFunc(s),
-		TargetDiscovery:                   reportTargetDiscovery(s, bg.DeploymentIdentifier),
+	}
+	if !terminalBlueGreenCompleted(bg) {
+		status.TargetDiscovery = reportTargetDiscovery(s, bg.DeploymentIdentifier)
 	}
 	if !bg.ConfirmedAt.IsZero() {
 		confirmedAt := metav1.NewTime(bg.ConfirmedAt)

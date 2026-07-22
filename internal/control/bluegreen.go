@@ -327,8 +327,12 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	}))
 	roles := findBlueGreenRoles(s, evidence, view, coordinateVerdict.Coordinates)
 	verdict := decideBlueGreen(s, evidence, health, view, roles, coordinateVerdict.Coordinates)
-	if verdict.Closed {
-		// The window record ends here: nothing carries the coordinates on.
+	if verdict.Closed || terminalBlueGreenCompleted(verdict) {
+		// The window record ends here — and a latched Completed with no
+		// open window keeps no coordinates either: the wire is back on
+		// ordinary names, so window-scoped members (and the fossils a
+		// switchover's transient names minted) stop being carried and
+		// probed the moment the scenario completes.
 		verdict.Coordinates = nil
 	} else if verdict.Coordinates == nil {
 		verdict.Coordinates = coordinateVerdict.Coordinates
@@ -342,6 +346,13 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	requestBlueGreenImmediate(s, &verdict)
 	requestTerminalRDS(s, &verdict)
 	return verdict
+}
+
+// terminalBlueGreenCompleted marks the latched end state: the scenario
+// completed and no window remains open. Only the completion latch itself
+// (identifiers, metadataFunc) stays durable past this point.
+func terminalBlueGreenCompleted(verdict BlueGreenVerdict) bool {
+	return verdict.Phase == v1alpha1.BlueGreenCompleted && verdict.Source == "" && verdict.ReturnMode == ""
 }
 
 // currentBlueGreenStartSnapshot returns a baseline only when both lanes are

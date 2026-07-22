@@ -2570,4 +2570,7 @@ func TestAcceptanceBlueGreenFaultFreeReaderWireMovesExactlyTwice(t *testing.T) {
 	if readerReloads != 2 || readerDestructive != 0 {
 		t.Fatalf("the whole switch is exactly two reader reloads: reloads=%d destructive=%d", readerReloads, readerDestructive)
 	}
+	if status := h.status(); status.BlueGreen.Coordinates != nil || status.BlueGreen.TargetDiscovery != nil {
+		t.Fatalf("completion must clean every window-scoped residue: %+v", status.BlueGreen)
+	}
 }
