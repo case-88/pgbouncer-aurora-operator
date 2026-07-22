@@ -615,16 +615,11 @@ const statusHTML = `<!doctype html>
 
       function renderBlueGreenInventory(rdsBlueGreen) {
         rdsBlueGreen = object(rdsBlueGreen);
-        var members = array(rdsBlueGreen.targetMembers);
-        var memberRows = members.length ? members.map(function (member) {
-          return '<tr><td>' + escapeHTML(value(member.name)) + '</td><td>' + escapeHTML(member.writer ? 'writer' : 'reader') + '</td><td>' + escapeHTML(value(member.status)) + '</td><td>' + escapeHTML(value(member.endpoint)) + ':' + escapeHTML(value(member.port)) + '</td><td>' + escapeHTML(value(member.az)) + '</td><td>' + escapeHTML(value(member.dbi)) + '</td></tr>';
-        }).join('') : '<tr><td colspan="6" class="detail-meta">No AWS target inventory is available.</td></tr>';
         var relations = array(rdsBlueGreen.relations);
         var relationRows = relations.length ? relations.map(function (relation) {
-          return '<tr><td>' + escapeHTML(value(relation.sourceMember)) + '</td><td>' + escapeHTML(value(relation.targetMember)) + '</td><td>' + escapeHTML(value(relation.status)) + '</td></tr>';
+          return '<tr><td>' + escapeHTML(value(relation.sourceName)) + '</td><td>' + escapeHTML(value(relation.targetName)) + '</td><td>' + escapeHTML(value(relation.status)) + '</td></tr>';
         }).join('') : '<tr><td colspan="3" class="detail-meta">No AWS switchover relation is available.</td></tr>';
         return '<div class="section"><h3>RDS Blue/Green inventory (AWS, slow)</h3><div class="detail-meta">Deployment: ' + escapeHTML(value(rdsBlueGreen.deploymentIdentifier)) + ' / target cluster: ' + escapeHTML(value(rdsBlueGreen.targetClusterIdentifier)) + ' / status: ' + escapeHTML(value(rdsBlueGreen.status)) + '</div>' +
-          '<table><thead><tr><th>Target member</th><th>AWS role</th><th>Status</th><th>Endpoint</th><th>AZ</th><th>DBI</th></tr></thead><tbody>' + memberRows + '</tbody></table>' +
           '<h4>AWS switchover relations</h4><table><thead><tr><th>Source</th><th>Target</th><th>Status</th></tr></thead><tbody>' + relationRows + '</tbody></table></div>';
       }
 
