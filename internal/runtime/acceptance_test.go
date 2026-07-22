@@ -1543,6 +1543,22 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 		counts["reader"].destructive != 0 || counts["reader"].reload != 4 || counts["reader"].other != 0 {
 		t.Fatalf("unexpected Blue/Green generation counts: writer=%+v reader=%+v", counts["writer"], counts["reader"])
 	}
+
+	// Closed means quiet: an identical canonical pass after Completed moves
+	// no generation on either role — the closed window neither replays its
+	// return nor lets the ordinary machine restate it.
+	writerBefore, _ := h.publishedDesired("writer")
+	readerBefore, _ := h.publishedDesired("reader")
+	h.setNow(time.Unix(1752300063, 0))
+	h.reconcile("post-completed-noop")
+	writerAfter, _ := h.publishedDesired("writer")
+	readerAfter, _ := h.publishedDesired("reader")
+	if writerAfter.DesiredGeneration != writerBefore.DesiredGeneration ||
+		readerAfter.DesiredGeneration != readerBefore.DesiredGeneration {
+		t.Fatalf("a post-Completed canonical pass moved a generation: writer %d->%d reader %d->%d",
+			writerBefore.DesiredGeneration, writerAfter.DesiredGeneration,
+			readerBefore.DesiredGeneration, readerAfter.DesiredGeneration)
+	}
 }
 
 // A Green reader's direct IP and DNS endpoint are two coordinates for the same
