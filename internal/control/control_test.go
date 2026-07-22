@@ -3888,14 +3888,14 @@ func TestBlueGreenCanonicalReturnFollowsLatestSQLAfterCheckpoint(t *testing.T) {
 	s.Resource.Status.Topology.Health = nil
 	setMonitorLanesFromMerged(&s)
 	seedEstablishedHealth(&s)
-	// db-1 never appears among the serving green readers, so it cannot hold
-	// the jump: the wait set is the green-IP-healthy members, and checkpoint
-	// stragglers rejoin through ordinary admission after the window closes.
+	// db-1 is merely unobserved, not Confirmed Unhealthy: silence excludes
+	// nothing from the group, so the jump publishes the whole restored name
+	// group at once. Only a durable health verdict may shrink it.
 	subset := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if subset.Phase != v1alpha1.BlueGreenSettling || subset.ReturnMode != v1alpha1.BlueGreenReturnReload ||
 		!reflect.DeepEqual(subset.Target.Desired.BackendHosts, []string{"db-2.canonical.example"}) ||
-		!reflect.DeepEqual(subset.Reader.Desired.BackendHosts, []string{"db-0.canonical.example"}) {
-		t.Fatalf("a checkpoint straggler outside the serving set must not hold the verified jump: %+v", subset)
+		!reflect.DeepEqual(subset.Reader.Desired.BackendHosts, []string{"db-0.canonical.example", "db-1.canonical.example"}) {
+		t.Fatalf("silence is not exclusion: the whole restored group jumps together: %+v", subset)
 	}
 
 	s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
@@ -7093,45 +7093,86 @@ func TestBlueGreenReturnGiveUpBlockedWhileClaimed(t *testing.T) {
 	}
 }
 
-// The final reader-return contract, end to end: the reader endpoint must
-// answer from a reader first, and then every green-IP-healthy serving member
-// needs its restored name verified before one full jump.
-func TestBlueGreenReturnWaitsForEveryServingReaderName(t *testing.T) {
-	build := func() observe.Snapshot {
+// The reader return counts, never maps: with one healthy green reader still
+// serving, the restored name group may jump only once as many restored
+// names are durably healthy.
+func TestBlueGreenReturnWaitsForServingReaderCount(t *testing.T) {
+	build := func(nameHealthy bool) observe.Snapshot {
 		s := canonicalReturnSnapshot(t)
 		observedAt := metav1.NewTime(s.Now)
 		s.Resource.Status.BlueGreen.Coordinates = &v1alpha1.BlueGreenCoordinateSetStatus{Members: []v1alpha1.BlueGreenMemberCoordinateStatus{{
 			DeploymentIdentifier: "bgd-test-1",
 			Lane:                 v1alpha1.BlueGreenLaneTarget,
-			ObservedLabel:        "db-0",
-			Endpoint:             "db-0.canonical.example",
+			ObservedLabel:        "green-reader",
+			Endpoint:             "green-reader.example",
 			Address:              "192.0.2.20",
 			Port:                 5432,
 			InRecovery:           true,
 			MemberHealth:         v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthHealthy, LastObservedAt: &observedAt},
 		}}}
+		if !nameHealthy {
+			// The restored name has no durable health yet: name propagation
+			// is still catching up while the green IP keeps serving.
+			s.Resource.Status.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{}
+			delete(s.SourceMonitor.Hosts, "db-0")
+			delete(s.Monitor.Hosts, "db-0")
+		}
 		return s
 	}
 
-	// The serving member's restored name answers from another address: its
-	// name has not handed over, so the wire holds.
-	lagging := build()
-	check := lagging.Monitor.Hosts["db-0"]
-	check.Address = "192.0.2.99"
-	lagging.Monitor.Hosts["db-0"] = check
-	lagging.SourceMonitor.Hosts["db-0"] = check
+	lagging := build(false)
 	held := DecideBlueGreen(lagging, DecideEvidence(lagging), DecideHealth(lagging))
 	if held.ReturnMode == v1alpha1.BlueGreenReturnReload &&
 		!reflect.DeepEqual(held.Reader.Desired.BackendHosts, lagging.Published.Reader.Desired.BackendHosts) {
-		t.Fatalf("an unverified serving reader must hold the reader wire: %+v", held.Reader)
+		t.Fatalf("fewer healthy names than serving readers must hold the wire: %+v", held.Reader)
 	}
 
-	// The restored name answers from the serving member itself: the whole
-	// set is covered and the jump lands once.
-	verified := build()
-	jump := DecideBlueGreen(verified, DecideEvidence(verified), DecideHealth(verified))
+	ready := build(true)
+	jump := DecideBlueGreen(ready, DecideEvidence(ready), DecideHealth(ready))
 	if jump.ReturnMode != v1alpha1.BlueGreenReturnReload ||
 		!reflect.DeepEqual(jump.Reader.Desired.BackendHosts, []string{"db-0.canonical.example"}) {
-		t.Fatalf("a fully verified serving set must jump once to the restored names: %+v", jump.Reader)
+		t.Fatalf("matching healthy counts must jump the whole name group once: %+v", jump.Reader)
+	}
+}
+
+// The serving wire moves only on durable group-truth changes: nothing for a
+// verification gap, one reload out for a Confirmed Unhealthy member, one
+// reload back for its confirmed recovery. (Real IP replacement has its own
+// pinned test: TestBlueGreenTargetReaderReplacementCommitsReadyCandidate.)
+func TestBlueGreenServingWireFollowsDurableHealthOnly(t *testing.T) {
+	base := func() observe.Snapshot { return servingGreenCoordinateFixture(t) }
+
+	// (a) An unobserved pass — no probe answered for the member — publishes
+	// nothing: silence is not a health verdict.
+	wobble := base()
+	delete(wobble.BlueGreenTargetMonitor.Hosts, "green-reader")
+	delete(wobble.Monitor.Hosts, "green-reader")
+	wobble.BlueGreenCoordinateMonitor = observe.BlueGreenCoordinateMonitorObservation{}
+	held := DecideBlueGreen(wobble, DecideEvidence(wobble), DecideHealth(wobble))
+	if !reflect.DeepEqual(held.Reader.Desired.BackendHosts, wobble.Published.Reader.Desired.BackendHosts) {
+		t.Fatalf("an unobserved member must not move the serving wire: %+v", held.Reader.Desired.BackendHosts)
+	}
+
+	// (b) A Confirmed Unhealthy member leaves with exactly one reload.
+	dead := base()
+	deadSince := metav1.NewTime(dead.Now.Add(-time.Minute))
+	for i := range dead.Resource.Status.BlueGreen.Coordinates.Members {
+		member := &dead.Resource.Status.BlueGreen.Coordinates.Members[i]
+		if member.ObservedLabel == "green-reader" {
+			member.MemberHealth = v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthUnhealthy, LastObservedAt: &deadSince}
+		}
+	}
+	dead.Monitor.Hosts["green-reader"] = observe.HostCheck{Reachable: false, Err: "down"}
+	removed := DecideBlueGreen(dead, DecideEvidence(dead), DecideHealth(dead))
+	if !removed.Reader.Publish || !reflect.DeepEqual(removed.Reader.Desired.BackendHosts, []string{"10.0.1.11"}) {
+		t.Fatalf("a confirmed death must republish the group without the member: %+v", removed.Reader)
+	}
+
+	// (c) Its confirmed recovery rejoins with exactly one reload.
+	recovered := base()
+	recovered.Published.Reader.Desired.BackendHosts = []string{"10.0.1.11"}
+	rejoined := DecideBlueGreen(recovered, DecideEvidence(recovered), DecideHealth(recovered))
+	if !rejoined.Reader.Publish || !reflect.DeepEqual(rejoined.Reader.Desired.BackendHosts, []string{"10.0.1.10"}) {
+		t.Fatalf("a confirmed recovery must republish the group with the member: %+v", rejoined.Reader)
 	}
 }

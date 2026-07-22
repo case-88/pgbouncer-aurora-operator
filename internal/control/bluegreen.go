@@ -1987,11 +1987,18 @@ func promoteTargetWriterCandidate(s observe.Snapshot, coordinates *v1alpha1.Blue
 // greenReaderHosts is the reader jump's coordinate set: every green
 // instance except the green writer, at its verified-IP-or-DNS coordinate,
 // sorted.
+// greenReaderHosts is the green reader GROUP: membership comes from the
+// target SQL reader group alone, and a coordinate only supplies each
+// member's current representation (verified IP or DNS). Only a durable
+// health verdict moves the list — a Confirmed Unhealthy member leaves, a
+// recovered one rejoins; verification gaps, wobbles, and sub-floor dips
+// change nothing. Real deaths get a reload each; noise gets none.
 func greenReaderHosts(s observe.Snapshot, roles blueGreenRoles, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) []string {
 	byName := map[string]string{}
 	for _, name := range roles.Groups.Reader.Green {
 		member, ok := targetCoordinateByLabel(coordinates, name)
-		if !ok || !targetReaderCoordinateUsable(s, member) {
+		if !ok || !member.IdentityVerified ||
+			healthPhaseFresh(s, member.MemberHealth, v1alpha1.HealthUnhealthy) {
 			continue
 		}
 		byName[name] = targetCoordinateHost(member)
@@ -2008,11 +2015,9 @@ func greenReaderHosts(s observe.Snapshot, roles blueGreenRoles, coordinates *v1a
 func greenReaderTarget(s observe.Snapshot, roles blueGreenRoles, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) RoleTarget {
 	hosts := greenReaderHosts(s, roles, coordinates)
 	if len(hosts) == 0 {
-		// A present-but-unverified reader coordinate is an observation gap
-		// (the switchover rename outruns the monitor by a pass), not a
-		// confirmed removal. Hold the published wire: only the missing gate
-		// or a confirmed health verdict moves it, never a one-pass blank.
-		if greenReaderPending(s, roles.TargetWriter, coordinates) {
+		// A reader group whose members exist but are not identity-verified
+		// yet is an observation gap, not an empty group: hold the wire.
+		if len(roles.Groups.Reader.Green) > 0 {
 			return RoleTarget{}
 		}
 		// No green reader (an asymmetric deployment with readers only on
@@ -2029,45 +2034,12 @@ func greenReaderTarget(s observe.Snapshot, roles blueGreenRoles, coordinates *v1
 	return target
 }
 
-// greenReaderPending reports a green reader coordinate whose absence from
-// the usable set is still unconfirmed: not missing-confirmed and not
-// confirmed Unhealthy, merely lacking verification this pass. That is the
-// rename window — the member is still in SQL under a new label the monitor
-// has not probed yet — and the wire must not move on it.
-func greenReaderPending(s observe.Snapshot, targetWriter string, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) bool {
-	if coordinates == nil {
-		return false
-	}
-	for _, member := range coordinates.Members {
-		if member.Lane != v1alpha1.BlueGreenLaneTarget || member.ObservedLabel == targetWriter {
-			continue
-		}
-		if member.MemberHealth.Phase == v1alpha1.HealthUnhealthy {
-			continue
-		}
-		if targetReaderCoordinateUsable(s, member) {
-			continue
-		}
-		return true
-	}
-	return false
-}
-
-// chooseGreenReaders keeps the reader payload on its green coordinates
-// through the window. It re-issues the JUMP only when the published reader
-// list is not on green at all — a genuine partial publish. It deliberately
-// does NOT re-jump on a coordinate WOBBLE (a verified IP lapsing to the
-// green DNS name, a mapping shake): those are the same physical green
-// reader in a different representation. Once landed, the window keeps
-// tracking green reader health: a member the monitor confirms
-// Unhealthy leaves the list, a recovered member rejoins, and with no
-// healthy green reader left the list falls back to the green writer — all
-// as plain reloads, never another pause-kill. An unacked one-shot always
-// stays put above everything else.
+// chooseGreenReaders keeps the reader payload on its green group through
+// the window. The wire republishes only when the GROUP's representation
+// list actually changes (a membership change from target SQL, or a durable
+// coordinate transition) — never on a per-member health blip, never through
+// a host-to-member mapping. An unacked one-shot always stays put.
 func chooseGreenReaders(s observe.Snapshot, roles blueGreenRoles, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) RoleTarget {
-	// 1. An unacked one-shot on the wire stays put, above everything else:
-	//    a coordinate blip must never overwrite an in-flight pause-kill with
-	//    a new switch generation before the agent acked the old one.
 	if oneShotPending(s.Published.Reader, s.Workloads.Reader) {
 		return keepPublished(s.Published.Reader)
 	}
@@ -2076,32 +2048,16 @@ func chooseGreenReaders(s observe.Snapshot, roles blueGreenRoles, coordinates *v
 	}
 	want := greenReaderTarget(s, roles, coordinates)
 	if !want.Publish {
-		// No resolvable green target this pass: freeze the published
+		// No resolvable green group this pass: freeze the published
 		// payload — an open window never yields to the ordinary machine.
 		return holdReaderRoute(s)
 	}
-	// 2. Partial publish: the readers are not on green at all (still old
-	//    blue) — re-issue the jump. greenReaderTarget carries the
-	//    zero-healthy-reader writer fallback, so that case re-issues too
-	//    instead of settling on an old blue payload.
-	if !readerOnGreen(s, coordinates) {
-		return want
+	if slices.Equal(s.Published.Reader.Desired.BackendHosts, want.Desired.BackendHosts) {
+		// Unchanged: describe the steady reload. Apply treats it as the
+		// same payload, so a spent one-shot stays on the wire unreplaced.
+		return holdReaderRoute(s)
 	}
-	// 3. Landed. Health tracking: compare MEMBERSHIP by green identity, not
-	//    by host string (representation wobbles are not membership changes).
-	//    A changed set — an Unhealthy member dropped, a recovered member
-	//    rejoining, or the writer-fallback engaging/releasing — republishes
-	//    the health-gated list as a plain reload.
-	if published, ok := greenMemberNames(coordinates, s.Published.Reader.Desired.BackendHosts); ok {
-		wanted, _ := greenMemberNames(coordinates, want.Desired.BackendHosts)
-		if !sameNameSet(published, wanted) ||
-			!slices.Equal(s.Published.Reader.Desired.BackendHosts, want.Desired.BackendHosts) {
-			return reloadReaderTarget(want)
-		}
-	}
-	// 4. Unchanged: describe the steady reload. Apply treats it as the same
-	//    payload, so the spent one-shot stays on the wire unreplaced.
-	return holdReaderRoute(s)
+	return reloadReaderTarget(want)
 }
 
 // reloadReaderTarget converts an already-resolved reader target into a
@@ -2113,56 +2069,6 @@ func reloadReaderTarget(target RoleTarget) RoleTarget {
 	retuned.PausePhaseTimeoutMillis = 0
 	retuned.TimeoutSeconds = 0
 	return RoleTarget{Publish: target.Publish, Desired: retuned}
-}
-
-// greenMemberNames maps published reader hosts back to green instance names,
-// accepting every representation of a coordinate (endpoint name or verified
-// IP). ok=false when any host maps to no known green coordinate — the caller
-// then leaves the payload to the jump/hold paths rather than guessing.
-func greenMemberNames(coordinates *v1alpha1.BlueGreenCoordinateSetStatus, hosts []string) (map[string]bool, bool) {
-	coords := map[string]string{} // representation -> green instance name
-	if coordinates != nil {
-		for _, coordinate := range coordinates.Members {
-			if coordinate.Lane != v1alpha1.BlueGreenLaneTarget {
-				continue
-			}
-			for _, representation := range []string{coordinate.Endpoint, coordinate.Address, coordinate.ActiveCoordinate} {
-				if representation != "" {
-					coords[representation] = coordinate.ObservedLabel
-				}
-			}
-		}
-	}
-	members := map[string]bool{}
-	for _, host := range hosts {
-		name, ok := coords[host]
-		if !ok {
-			return nil, false
-		}
-		members[name] = true
-	}
-	return members, len(hosts) > 0
-}
-
-func sameNameSet(a, b map[string]bool) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for name := range a {
-		if !b[name] {
-			return false
-		}
-	}
-	return true
-}
-
-// readerOnGreen reports every published reader host is one of the green
-// coordinates, in ANY representation (endpoint name or verified IP). The
-// green WRITER coordinate counts too, for the zero-green-reader fallback.
-// The jump has landed; a differing string is a wobble, not a miss.
-func readerOnGreen(s observe.Snapshot, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) bool {
-	_, ok := greenMemberNames(coordinates, s.Published.Reader.Desired.BackendHosts)
-	return ok
 }
 
 // holdReaderRoute keeps the published green reader list steady through the
@@ -2228,7 +2134,7 @@ func returnToSource(s observe.Snapshot, verdict BlueGreenVerdict, health HealthV
 		// Completed without us ever moving: nothing to clean up.
 		return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: verdict.CompletionSource}
 	}
-	writer, reader, ok := sourceReturnTargets(s, verdict, health, completedAt)
+	writer, reader, _, ok := sourceReturnTargets(s, verdict, health, completedAt)
 	if !ok {
 		verdict.Phase = v1alpha1.BlueGreenSettling
 		verdict.Target = reloadWriterTarget(s, verdict.Committed)
@@ -2243,113 +2149,92 @@ func returnToSource(s observe.Snapshot, verdict BlueGreenVerdict, health HealthV
 	return verdict
 }
 
-func sourceReturnTargets(s observe.Snapshot, verdict BlueGreenVerdict, health HealthVerdict, completedAt time.Time) (RoleTarget, RoleTarget, bool) {
+func sourceReturnTargets(s observe.Snapshot, verdict BlueGreenVerdict, health HealthVerdict, completedAt time.Time) (RoleTarget, RoleTarget, bool, bool) {
 	if s.Resource == nil || completedAt.IsZero() || s.Resource.Status.Topology.LastDiscovery.ObservedAt == nil ||
 		!s.Resource.Status.Topology.LastDiscovery.ObservedAt.Time.After(completedAt) {
-		return RoleTarget{}, RoleTarget{}, false
+		return RoleTarget{}, RoleTarget{}, false, false
 	}
 	// The monitor still reflects the durable checkpoint when live SQL changes
 	// in this pass. Save that SQL first, then validate both roles next pass.
 	if sourceTopologyChangedThisPass(s) {
-		return RoleTarget{}, RoleTarget{}, false
+		return RoleTarget{}, RoleTarget{}, false, false
 	}
 	return checkedSourceReturnTargets(s, health)
 }
 
-func checkedSourceReturnTargets(s observe.Snapshot, health HealthVerdict) (RoleTarget, RoleTarget, bool) {
+func checkedSourceReturnTargets(s observe.Snapshot, health HealthVerdict) (RoleTarget, RoleTarget, bool, bool) {
 	if s.Resource == nil || !s.SourceMonitor.Ran {
-		return RoleTarget{}, RoleTarget{}, false
+		return RoleTarget{}, RoleTarget{}, false, false
 	}
 	checkpoint := s.Resource.Status.Topology.LastDiscovery
 	writerEndpoint := checkpoint.Endpoints[checkpoint.Writer]
 	if checkpoint.Writer == "" || writerEndpoint == "" {
-		return RoleTarget{}, RoleTarget{}, false
+		return RoleTarget{}, RoleTarget{}, false, false
 	}
 	check, ok := s.SourceMonitor.Hosts[checkpoint.Writer]
 	if !ok || !check.Reachable || check.ReadOnly || check.InRecovery ||
 		!health.Healthy(s, checkpoint.Writer) {
-		return RoleTarget{}, RoleTarget{}, false
+		return RoleTarget{}, RoleTarget{}, false, false
 	}
-
 	writer := reloadWriterTarget(s, writerEndpoint)
-	// The reader return moves in two proofs and jumps exactly once.
-	// ① The reader endpoint (cluster-ro) must answer: a reader answering
-	//    proves reader-side routing is back; a writer answering is only
-	//    conclusive when no green reader is serving at all (the true
-	//    one-member cluster) — while healthy green-IP readers exist it is
-	//    a propagation gap, and silence or an error holds everything.
-	// ② Every serving green reader — the members already alive and probed
-	//    on their green IPs — must have its restored DNS name verified
-	//    (the name's probe answers healthy, in recovery, from that member)
-	//    before the wire moves, so the jump lands once with the full set.
-	// Waiting costs nothing: reads keep flowing on the healthy IPs, and
-	// what lags after a switchover is name propagation, not the instances.
-	// A dead member drops out of the serving set through its own health.
-	// An extra reload onto the writer is never free: a reconnect storm,
-	// skewed balancing, and load on the busiest backend.
-	answer, answered := s.Monitor.Hosts[clusterReaderProbeName]
-	if !answered || !answer.Reachable {
-		return writer, keepPublished(s.Published.Reader), true
-	}
-	serving := servingGreenReaderCoordinates(s)
-	if !answer.InRecovery {
-		if len(serving) == 0 {
-			// The reader endpoint itself routes reads to the writer and no
-			// green reader is alive: the fallback is the proven wire.
-			return writer, readerTargetFromHosts(s, nil, writer), true
-		}
-		return writer, keepPublished(s.Published.Reader), true
-	}
-	readerHosts := make(map[string]string, len(checkpoint.Readers))
-	verifiedAddresses := map[string]bool{}
-	for _, name := range checkpoint.Readers {
-		if name == "" || name == checkpoint.Writer {
-			continue
-		}
-		endpoint := checkpoint.Endpoints[name]
-		readerCheck, checked := s.SourceMonitor.Hosts[name]
-		if endpoint == "" || !checked || !readerCheck.Reachable || !readerCheck.InRecovery || !health.Healthy(s, name) {
-			continue
-		}
-		readerHosts[name] = endpoint
-		if readerCheck.Address != "" {
-			verifiedAddresses[readerCheck.Address] = true
-		}
-	}
-	for _, member := range serving {
-		if member.Address == "" || !verifiedAddresses[member.Address] {
-			// A serving green reader whose restored name is not verified
-			// yet: hold the wire until the whole set can jump together.
-			return writer, keepPublished(s.Published.Reader), true
-		}
-	}
-	if len(readerHosts) == 0 {
-		// A reader answered the endpoint but no restored name verified:
-		// contradictory facts — hold rather than guess.
-		return writer, keepPublished(s.Published.Reader), true
-	}
-	reader := readerTargetFromHosts(s, sortedHosts(readerHosts), writer)
-	return writer, reader, true
+	reader, settled := returnReaderTarget(s, checkpoint, writer, health)
+	return writer, reader, settled, true
 }
 
-// servingGreenReaderCoordinates lists the target-lane reader members that are
-// still alive on their serving coordinates — the set the reader return must
-// account for before it may jump.
-func servingGreenReaderCoordinates(s observe.Snapshot) []v1alpha1.BlueGreenMemberCoordinateStatus {
-	if s.Resource == nil || s.Resource.Status.BlueGreen.Coordinates == nil {
-		return nil
+// returnReaderTarget is the whole reader return in one decision, at group
+// level — no instance mapping exists anywhere in it. Two proofs, one jump:
+// ① the reader endpoint (cluster-ro) must answer — a reader answering
+//
+//	proves reader-side routing is back, a writer answering is conclusive
+//	only with no healthy green reader left (the true one-member cluster),
+//	and silence or an error holds everything;
+//
+// ② the restored name GROUP must be ready — as many restored reader names
+//
+//	durably healthy as there are healthy green readers still serving.
+//
+// Until both hold the published green wire stays frozen (reads keep
+// flowing on the healthy IPs; what lags is name propagation, not the
+// instances), and settled=false keeps the window open: the record closes
+// only after the jump. An extra reload onto the writer is never free — a
+// reconnect storm, skewed balancing, and load on the busiest backend.
+func returnReaderTarget(s observe.Snapshot, checkpoint v1alpha1.DiscoveryStatus, writer RoleTarget, health HealthVerdict) (RoleTarget, bool) {
+	answer, answered := s.Monitor.Hosts[clusterReaderProbeName]
+	if !answered || !answer.Reachable {
+		return keepPublished(s.Published.Reader), false
 	}
-	committed := committedBlueGreenCoordinate(s)
-	var serving []v1alpha1.BlueGreenMemberCoordinateStatus
-	for _, member := range s.Resource.Status.BlueGreen.Coordinates.Members {
-		if member.Lane != v1alpha1.BlueGreenLaneTarget || blueGreenMemberHasHost(member, committed) {
+	greenHealthy := 0
+	if s.Resource.Status.BlueGreen.Coordinates != nil {
+		committed := committedBlueGreenCoordinate(s)
+		for _, member := range s.Resource.Status.BlueGreen.Coordinates.Members {
+			if member.Lane == v1alpha1.BlueGreenLaneTarget && !blueGreenMemberHasHost(member, committed) &&
+				healthPhaseFresh(s, member.MemberHealth, v1alpha1.HealthHealthy) {
+				greenHealthy++
+			}
+		}
+	}
+	if !answer.InRecovery {
+		if greenHealthy == 0 {
+			return readerTargetFromHosts(s, nil, writer), true
+		}
+		return keepPublished(s.Published.Reader), false
+	}
+	restored := map[string]string{}
+	restoredHealthy := 0
+	for _, name := range checkpoint.Readers {
+		if name == "" || name == checkpoint.Writer || checkpoint.Endpoints[name] == "" ||
+			health.Unhealthy(s, name) {
 			continue
 		}
-		if healthPhaseFresh(s, member.MemberHealth, v1alpha1.HealthHealthy) {
-			serving = append(serving, member)
+		restored[name] = checkpoint.Endpoints[name]
+		if health.Healthy(s, name) {
+			restoredHealthy++
 		}
 	}
-	return serving
+	if len(restored) == 0 || restoredHealthy < greenHealthy {
+		return keepPublished(s.Published.Reader), false
+	}
+	return readerTargetFromHosts(s, sortedHosts(restored), writer), true
 }
 
 func sourceTopologyChangedThisPass(s observe.Snapshot) bool {
@@ -2365,21 +2250,24 @@ func sourceTopologyChangedThisPass(s observe.Snapshot) bool {
 
 func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict, health HealthVerdict, signals blueGreenSignals) BlueGreenVerdict {
 	var writer, reader RoleTarget
-	var ok bool
+	var readerSettled, ok bool
 	switch verdict.ReturnMode {
 	case v1alpha1.BlueGreenReturnReload:
 		// ReturnMode and LastDiscovery first land in the same checkpoint. A
 		// live topology change lands before its monitor pass, so hold both roles
 		// until the next pass can validate and replace the whole return command.
 		if !sourceTopologyChangedThisPass(s) {
-			writer, reader, ok = checkedSourceReturnTargets(s, health)
+			writer, reader, readerSettled, ok = checkedSourceReturnTargets(s, health)
 		}
 		if ok {
 			verdict.Source = writer.Desired.BackendHosts[0]
 		}
 	case v1alpha1.BlueGreenReturnSwitch:
 		writer = switchWriterTarget(s, verdict.Source)
-		reader, ok = sourceReaderTarget(s, writer, health)
+		if s.Resource != nil && writer.Publish {
+			reader, readerSettled = returnReaderTarget(s, s.Resource.Status.Topology.LastDiscovery, writer, health)
+			ok = true
+		}
 	default:
 		// Unknown durable commands fail closed: keep ownership and the current
 		// wire rather than guessing which connection semantics were intended.
@@ -2404,6 +2292,19 @@ func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict, health H
 		verdict.Reader = keepPublished(s.Published.Reader)
 		return verdict
 	}
+	// The reader must have jumped — a held wire never closes the record.
+	// The give-up timer applies only BEFORE the jump published: once the
+	// name group is on the wire the close waits for the exact ack, always.
+	if !readerSettled {
+		if !signals.claimed && !signals.failed &&
+			!verdict.SwitchedAt.IsZero() && s.Now.Sub(verdict.SwitchedAt) >= returnGiveUp {
+			return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: completionReturnTimer}
+		}
+		verdict.Target = writer
+		verdict.Reader = reader
+		verdict.Phase = v1alpha1.BlueGreenSettling
+		return verdict
+	}
 	writerMatches := publishedDesiredMatches(s.Published.Writer, writer)
 	readerMatches := publishedDesiredMatches(s.Published.Reader, reader)
 	if !writerMatches || !readerMatches {
@@ -2419,9 +2320,9 @@ func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict, health H
 		verdict.Phase = v1alpha1.BlueGreenSettling
 		return verdict
 	}
-	// A jump authorized by DNS alone holds here, wire already correct, until
-	// conclusive evidence or the give-up timer finishes the window. An
-	// actively claimed or failed switchover blocks the timer the same way.
+	// Conclusive evidence still owns the close. A DNS-authorized jump that
+	// published and acked may also close on the give-up timer — the ack
+	// ordering above was honored, only the evidence never arrived.
 	if !signals.completed && !(!signals.claimed && !signals.failed &&
 		!verdict.SwitchedAt.IsZero() && s.Now.Sub(verdict.SwitchedAt) >= returnGiveUp) {
 		verdict.Target = keepPublished(s.Published.Writer)
@@ -2438,32 +2339,6 @@ func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict, health H
 		verdict.CompletionSource = completionReturnTimer
 	}
 	return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: verdict.CompletionSource}
-}
-
-// sourceReaderTarget replays an already-authorized return after restart.
-// The writer coordinate is durable in Source; readers are rebuilt from the
-// latest source SQL checkpoint and still require durable Healthy state.
-func sourceReaderTarget(s observe.Snapshot, writer RoleTarget, health HealthVerdict) (RoleTarget, bool) {
-	if s.Resource == nil || s.Resource.Status.Topology.LastDiscovery.Writer == "" || !writer.Publish {
-		return RoleTarget{}, false
-	}
-	checkpoint := s.Resource.Status.Topology.LastDiscovery
-	if checkpoint.Endpoints[checkpoint.Writer] != writer.Desired.BackendHosts[0] {
-		return RoleTarget{}, false
-	}
-	readerHosts := make(map[string]string, len(checkpoint.Readers))
-	for _, name := range checkpoint.Readers {
-		if name == "" || name == checkpoint.Writer {
-			continue
-		}
-		endpoint := checkpoint.Endpoints[name]
-		if endpoint == "" || !health.Healthy(s, name) {
-			// Same healthy-subset rule as the first return decision.
-			continue
-		}
-		readerHosts[name] = endpoint
-	}
-	return readerTargetFromHosts(s, sortedHosts(readerHosts), writer), true
 }
 
 func publishedDesiredMatches(published observe.RolePublished, target RoleTarget) bool {
