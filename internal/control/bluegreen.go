@@ -1590,12 +1590,11 @@ func blueGreenObservationRequest(s observe.Snapshot, verdict BlueGreenVerdict) O
 }
 
 // The identity-free cluster endpoint probes in the monitor target map. The
-// writer answer is the third completion evidence: the blue name pointing at
-// the committed Green coordinate and answering writable proves AWS finished
-// the name handoff, even when the metadata function and the RDS budget both
-// miss it. The reader answer is the reader return's entry check: reads move
-// only after the reader endpoint proves it answers again, and then only when
-// every known green reader has resolved.
+// writer answer is observability only — the status page's evidence that the
+// blue name reached the committed Green coordinate — and carries no return
+// or completion authority. The reader answer is the reader return's entry
+// check: reads move only after the reader endpoint proves it answers again,
+// and then only when every known green reader has resolved.
 const (
 	clusterWriterProbeName = "cluster:writer"
 	clusterReaderProbeName = "cluster:reader"
