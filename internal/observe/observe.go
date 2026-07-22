@@ -370,12 +370,15 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	if o.Hosts != nil && trigger.MonitorDue {
 		go func() { monitorDone <- o.monitor(ctx, cr, trigger.MonitorScope, trigger.MonitorTargets) }()
 	}
+	// One green plan per pass: probeGreen and the retained-wire set below
+	// must see the same targets, or pruning would close planned wires.
+	greenPlan := planGreenProbes(cr, trigger.MonitorScope)
 	greenDone := make(chan greenProbeResult, 1)
 	greenStarted := false
 	if o.Hosts != nil && trigger.MonitorDue {
-		if greenProbeTargets(cr, trigger.MonitorScope) > 0 {
+		if len(greenPlan.probes) > 0 {
 			greenStarted = true
-			go func() { greenDone <- o.probeGreen(ctx, cr, trigger.MonitorScope) }()
+			go func() { greenDone <- o.probeGreen(ctx, cr, greenPlan) }()
 		}
 	}
 	if o.SQL != nil && trigger.DiscoveryDue {
@@ -411,19 +414,27 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	}
 	if o.Hosts != nil && trigger.MonitorDue {
 		s.SourceMonitor = <-monitorDone
-		s.Monitor = copyMonitorObservation(s.SourceMonitor)
+		var green greenProbeResult
 		if greenStarted {
-			green := <-greenDone
-			s.BlueGreenTargetMonitor = green.Monitor
-			s.BlueGreenCoordinateMonitor = green.Coordinates
-		} else {
+			green = <-greenDone
+		} else if late := planGreenProbes(cr, trigger.MonitorScope); len(late.probes) > 0 {
 			// A first immediate observation may supply green coordinates that did
 			// not exist when the parallel lanes started.
-			green := o.probeGreen(ctx, cr, trigger.MonitorScope)
-			s.BlueGreenTargetMonitor = green.Monitor
-			s.BlueGreenCoordinateMonitor = green.Coordinates
+			greenPlan = late
+			green = o.probeGreen(ctx, cr, late)
 		}
+		s.BlueGreenTargetMonitor = green.Monitor
+		s.BlueGreenCoordinateMonitor = green.Coordinates
+		// The paced metadata check is produced exactly once per pass, on the
+		// source lane, after the source round released its pooled wires.
+		if producer, ok := o.Hosts.(sourceMetadataProducer); ok {
+			s.SourceMonitor.MetadataFunc = producer.CheckMetadataFunc(ctx, cr)
+		}
+		s.Monitor = copyMonitorObservation(s.SourceMonitor)
 		mergeMonitorObservation(&s.Monitor, s.BlueGreenTargetMonitor)
+		if pruner, ok := o.Hosts.(probeWirePruner); ok {
+			pruner.PruneProbes(cr, retainedProbeTargets(cr, greenPlan, green, o.rdsCacheFresh(cr, s.Now)))
+		}
 	}
 	if o.Client != nil {
 		// Reader admission compares a candidate with the published host list,
@@ -1058,6 +1069,49 @@ func monitorEndpointsWithTargets(cr *v1alpha1.PgBouncerAurora, scope MonitorScop
 	return endpoints, port
 }
 
+// sourceMetadataProducer and probeWirePruner are the two assembly-point
+// duties the real HostChecks carries beyond pure probing; fakes without them
+// simply skip pacing and pruning.
+type sourceMetadataProducer interface {
+	CheckMetadataFunc(ctx context.Context, cr *v1alpha1.PgBouncerAurora) *MetadataFuncCheck
+}
+
+type probeWirePruner interface {
+	PruneProbes(cr *v1alpha1.PgBouncerAurora, retained map[ProbeTarget]bool)
+}
+
+// retainedProbeTargets is the one pass-wide answer to "which pooled wires
+// stay alive": every source monitor target, the whole green plan (active,
+// candidate, and DNS coordinates — even rounds skipped this pass), the IPs
+// the DNS round just revealed, and the metadata endpoint, which must survive
+// ordinary passes between its paced checks.
+func retainedProbeTargets(cr *v1alpha1.PgBouncerAurora, plan greenProbePlan, green greenProbeResult, rdsFresh bool) map[ProbeTarget]bool {
+	retained := map[ProbeTarget]bool{}
+	sourceEndpoints, sourcePort := monitorEndpointsWithTargets(cr, MonitorScopeFull, nil, rdsFresh)
+	for _, endpoint := range sourceEndpoints {
+		retained[ProbeTarget{Endpoint: endpoint, Port: sourcePort}] = true
+	}
+	for _, coords := range plan.probes {
+		for _, endpoint := range []string{coords.ip, coords.candidate, coords.dns} {
+			if endpoint != "" {
+				retained[ProbeTarget{Endpoint: endpoint, Port: plan.port}] = true
+			}
+		}
+	}
+	for _, address := range green.VerifiedIPs {
+		retained[ProbeTarget{Endpoint: address, Port: plan.port}] = true
+	}
+	spec := cr.Spec.Discovery
+	if endpoint := ClusterEndpoint(spec.ClusterName, "cluster", spec.EndpointDomain); endpoint != "" {
+		port := spec.Port
+		if port <= 0 {
+			port = 5432
+		}
+		retained[ProbeTarget{Endpoint: endpoint, Port: port}] = true
+	}
+	return retained
+}
+
 // monitor runs the independent direct-probe lane over either the durable
 // member cache or a control-selected target subset. Observe owns the separate
 // green-coordinate lane and merges both results before control runs.
@@ -1081,12 +1135,6 @@ type greenProbeCoords struct {
 type greenProbePlan struct {
 	probes map[string]greenProbeCoords
 	port   int32
-}
-
-// greenProbeTargets reports how many green members have a coordinate to probe,
-// so the caller can skip the goroutine when the green lane has no work.
-func greenProbeTargets(cr *v1alpha1.PgBouncerAurora, scope MonitorScope) int {
-	return len(planGreenProbes(cr, scope).probes)
 }
 
 // planGreenProbes pairs each green member's cached verified IP with its DNS
@@ -1199,10 +1247,12 @@ func targetDiscoveryMembers(cr *v1alpha1.PgBouncerAurora) (map[string]RDSInstanc
 type greenProbeResult struct {
 	Monitor     MonitorObservation
 	Coordinates BlueGreenCoordinateMonitorObservation
+	// VerifiedIPs are the addresses the DNS round revealed and this pass
+	// dialed to verify; the retained-wire set keeps them pooled.
+	VerifiedIPs []string
 }
 
-func (o Observer) probeGreen(ctx context.Context, cr *v1alpha1.PgBouncerAurora, scope MonitorScope) greenProbeResult {
-	plan := planGreenProbes(cr, scope)
+func (o Observer) probeGreen(ctx context.Context, cr *v1alpha1.PgBouncerAurora, plan greenProbePlan) greenProbeResult {
 	if len(plan.probes) == 0 {
 		return greenProbeResult{}
 	}
@@ -1278,6 +1328,10 @@ func (o Observer) probeGreen(ctx context.Context, cr *v1alpha1.PgBouncerAurora, 
 		}
 	}
 	var verifyResults MonitorObservation
+	verifiedIPs := make([]string, 0, len(verifyTargets))
+	for _, address := range verifyTargets {
+		verifiedIPs = append(verifiedIPs, address)
+	}
 	if len(verifyTargets) > 0 {
 		verifyResults = o.Hosts.Check(ctx, cr, verifyTargets, plan.port)
 	}
@@ -1343,7 +1397,7 @@ func (o Observer) probeGreen(ctx context.Context, cr *v1alpha1.PgBouncerAurora, 
 		coordinate.Discovered.Check.AddressVerified = discoveredVerified
 		coordinates.Hosts[name] = coordinate
 	}
-	return greenProbeResult{Monitor: out, Coordinates: coordinates}
+	return greenProbeResult{Monitor: out, Coordinates: coordinates, VerifiedIPs: verifiedIPs}
 }
 
 func coordinateProbeObservation(dialed string, check HostCheck, checked bool) BlueGreenCoordinateProbeObservation {
@@ -1374,6 +1428,10 @@ func mergeMonitorObservation(base *MonitorObservation, extra MonitorObservation)
 // target member with the same label cannot overwrite the source raw lane.
 func copyMonitorObservation(in MonitorObservation) MonitorObservation {
 	out := MonitorObservation{Ran: in.Ran}
+	if in.MetadataFunc != nil {
+		check := *in.MetadataFunc
+		out.MetadataFunc = &check
+	}
 	if in.Hosts == nil {
 		return out
 	}

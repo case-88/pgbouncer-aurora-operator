@@ -141,21 +141,48 @@ func TestMonitorPoolReconnectsAfterLifetime(t *testing.T) {
 	}
 }
 
-func TestMonitorPoolReconnectsOnEndpointChange(t *testing.T) {
+func TestMonitorPoolKeysWiresByEndpoint(t *testing.T) {
 	now := time.Now()
 	first := &fakeProbeConn{identity: "db-1"}
 	second := &fakeProbeConn{identity: "db-1"}
 	dialer := &scriptedDialer{t: t, results: []dialResult{{conn: first}, {conn: second}}}
 	m := poolChecks(dialer, &now)
 
+	// The same member probed through two coordinates (its IP and its DNS
+	// name) uses two independent wires: neither probe closes the other, so
+	// a dual-coordinate member never churns connections between rounds.
 	if check := poolProbe(m, "db-1", "db-1.example"); !check.Reachable {
-		t.Fatalf("first probe not reachable: %s", check.Err)
+		t.Fatalf("dns probe not reachable: %s", check.Err)
 	}
 	if check := poolProbe(m, "db-1", "10.0.0.9"); !check.Reachable {
-		t.Fatalf("moved probe not reachable: %s", check.Err)
+		t.Fatalf("ip probe not reachable: %s", check.Err)
 	}
-	if dialer.dials != 2 || !first.closed {
-		t.Fatalf("dials=%d firstClosed=%v, want endpoint change to reconnect", dialer.dials, first.closed)
+	if check := poolProbe(m, "db-1", "db-1.example"); !check.Reachable {
+		t.Fatalf("second dns probe not reachable: %s", check.Err)
+	}
+	if dialer.dials != 2 || first.closed || second.closed || first.queries != 2 {
+		t.Fatalf("dials=%d closed={%v,%v} dnsQueries=%d, want one live wire per endpoint",
+			dialer.dials, first.closed, second.closed, first.queries)
+	}
+}
+
+func TestMonitorPoolSharedEndpointAcrossLanes(t *testing.T) {
+	now := time.Now()
+	conn := &fakeProbeConn{identity: "db-1"}
+	dialer := &scriptedDialer{t: t, results: []dialResult{{conn: conn}}}
+	m := poolChecks(dialer, &now)
+
+	// Source and target lanes probing the same label share nothing unless
+	// the endpoint matches; the same endpoint reuses one wire regardless of
+	// the label that asked.
+	if check := poolProbe(m, "db-1", "db-1.example"); !check.Reachable {
+		t.Fatalf("source-lane probe not reachable: %s", check.Err)
+	}
+	if check := m.checkOne(context.Background(), poolTestCR(), "db-1", "db-1.example", 5432, "user", "pass", time.Second); !check.Reachable {
+		t.Fatalf("target-lane probe not reachable: %s", check.Err)
+	}
+	if dialer.dials != 1 || conn.queries != 2 {
+		t.Fatalf("dials=%d queries=%d, want the same endpoint to share one wire", dialer.dials, conn.queries)
 	}
 }
 
@@ -246,12 +273,39 @@ func TestMonitorPoolPruneClosesLeavers(t *testing.T) {
 	if check := poolProbe(m, "db-1", "db-1.example"); !check.Reachable {
 		t.Fatalf("probe not reachable: %s", check.Err)
 	}
-	m.Pool.prune(crKey(poolTestCR()), map[string]string{"db-2": "db-2.example"})
+	m.Pool.prune(crKey(poolTestCR()), map[ProbeTarget]bool{{Endpoint: "db-2.example", Port: 5432}: true})
 	if !conn.closed {
-		t.Fatal("a member outside the monitored set must lose its pooled wire")
+		t.Fatal("a wire outside the retained set must close")
 	}
 	if len(m.Pool.conns) != 0 {
 		t.Fatalf("stale entries remain: %d", len(m.Pool.conns))
+	}
+
+	kept := &fakeProbeConn{identity: "db-1"}
+	dialer.results = append(dialer.results, dialResult{conn: kept})
+	if check := poolProbe(m, "db-1", "db-1.example"); !check.Reachable {
+		t.Fatalf("redial not reachable: %s", check.Err)
+	}
+	m.Pool.prune(crKey(poolTestCR()), map[ProbeTarget]bool{{Endpoint: "db-1.example", Port: 5432}: true})
+	if kept.closed {
+		t.Fatal("a retained wire must survive the prune")
+	}
+}
+
+func TestMonitorPoolForgetClosesEverything(t *testing.T) {
+	now := time.Now()
+	conn := &fakeProbeConn{identity: "db-1"}
+	dialer := &scriptedDialer{t: t, results: []dialResult{{conn: conn}}}
+	m := poolChecks(dialer, &now)
+
+	if check := poolProbe(m, "db-1", "db-1.example"); !check.Reachable {
+		t.Fatalf("probe not reachable: %s", check.Err)
+	}
+	m.Pool.metadataAt = map[string]time.Time{crKey(poolTestCR()): now}
+	m.ForgetProbes("ns", "cr")
+	if !conn.closed || len(m.Pool.conns) != 0 || len(m.Pool.metadataAt) != 0 {
+		t.Fatalf("forget must close wires and drop pacing: closed=%v conns=%d pacing=%d",
+			conn.closed, len(m.Pool.conns), len(m.Pool.metadataAt))
 	}
 }
 
@@ -264,7 +318,7 @@ func TestMonitorPoolIsolatesCRs(t *testing.T) {
 	if check := poolProbe(m, "db-1", "db-1.example"); !check.Reachable {
 		t.Fatalf("probe not reachable: %s", check.Err)
 	}
-	m.Pool.prune("other/cr", map[string]string{})
+	m.Pool.prune("other/cr", map[ProbeTarget]bool{})
 	if conn.closed {
 		t.Fatal("pruning another CR must not close this CR's wires")
 	}

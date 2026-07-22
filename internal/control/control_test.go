@@ -6970,3 +6970,24 @@ func TestSpentOneShotPodReplacementDoesNotFlapFailoverPhase(t *testing.T) {
 		t.Fatalf("the spent one-shot must stay on the wire while the pod re-acks: %+v", got.Target)
 	}
 }
+
+func TestMetadataFuncMonitorSourceDrivesLifecycle(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
+		// The paced monitor-wire check is the production source: discovery
+		// carries no metadata answer at all.
+		s.Discovery.MetadataFunc = observe.MetadataFuncCheck{}
+		s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{
+			Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS",
+			TargetEndpoint: "pg-green.cluster-abc.example", TargetPort: 5432,
+		}
+	})
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if !verdict.OwnsWriter || verdict.Phase == v1alpha1.BlueGreenPrepared {
+		t.Fatalf("a monitor-sourced InProgress answer must claim the window: %+v", verdict.Phase)
+	}
+	report := reportMetadataFunc(s)
+	if report == nil || report.State != v1alpha1.BlueGreenMetadataFuncInProgress {
+		t.Fatalf("the monitor-sourced answer must reach durable status: %+v", report)
+	}
+}

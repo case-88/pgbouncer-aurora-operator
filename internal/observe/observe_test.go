@@ -1423,7 +1423,7 @@ func TestObserveGreenProbeUsesDurableDirectIPOnly(t *testing.T) {
 		ActiveCoordinate: "10.0.0.42", CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
 	})
 
-	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, MonitorScopeFull)
+	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, planGreenProbes(cr, MonitorScopeFull))
 	if check := got.Monitor.Hosts["g-1"]; !check.Reachable || !check.AddressVerified {
 		t.Fatalf("the durable direct IP must remain the verified active coordinate: %+v", check)
 	}
@@ -1453,7 +1453,7 @@ func TestObserveGreenProbeUsesDurableDNSFallbackOnly(t *testing.T) {
 		ActiveCoordinate: "g-1.example", CoordinatePhase: v1alpha1.BlueGreenCoordinateDNSFallback,
 	})
 
-	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, MonitorScopeFull)
+	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, planGreenProbes(cr, MonitorScopeFull))
 	// The DNS name answers but the revealed IP (10.0.0.99) does not respond to a
 	// direct dial, so the member stays reachable on DNS fallback and does not
 	// promote to a verified IP. It probes DNS, then attempts the revealed IP as
@@ -1480,7 +1480,7 @@ func TestObserveGreenProbeKeepsVerifiedCoordinateAcrossRDSDBIChange(t *testing.T
 		ObservedLabel: "g-1", Endpoint: "g-1.example", Port: 5432, Address: "10.0.0.42",
 		ActiveCoordinate: "10.0.0.42", CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
 	})
-	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, MonitorScopeFull)
+	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, planGreenProbes(cr, MonitorScopeFull))
 	if check := got.Monitor.Hosts["g-1"]; !check.AddressVerified || check.Address != "10.0.0.42" {
 		t.Fatalf("RDS DBI metadata must not reset the SQL coordinate: %+v", check)
 	}
@@ -1516,7 +1516,7 @@ func TestObserveGreenProbeKeepsActiveAndCandidateFactsSeparate(t *testing.T) {
 		},
 	}}}
 
-	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, MonitorScopeFull)
+	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, planGreenProbes(cr, MonitorScopeFull))
 	member := got.Coordinates.Hosts["g-1"]
 	if !member.Active.Checked || !member.Active.Check.Reachable || member.Active.Dialed != "10.0.0.42" {
 		t.Fatalf("active probe fact missing: %+v", member.Active)
@@ -1554,7 +1554,7 @@ func TestObserveGreenProbeRejectsMismatchedDirectCoordinate(t *testing.T) {
 		CoordinatePhase:      v1alpha1.BlueGreenCoordinateIPVerified,
 	}}}
 
-	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, MonitorScopeFull)
+	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, planGreenProbes(cr, MonitorScopeFull))
 	member := got.Coordinates.Hosts["g-1"]
 	if member.Active.Check.AddressVerified {
 		t.Fatalf("a direct dial that reports another address must not verify the active coordinate: %+v", member.Active)
