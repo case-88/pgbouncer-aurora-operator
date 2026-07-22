@@ -32,6 +32,7 @@ import (
 // fakeWorld scripts the three external observation sources. Tests rewrite
 // its fields between passes to replay a scenario.
 type fakeWorld struct {
+	observe.NoopProbeMaintenance
 	discovery       observe.DiscoveryObservation
 	targetDiscovery observe.DiscoveryObservation
 	monitor         observe.MonitorObservation
@@ -66,6 +67,7 @@ func (w *fakeWorld) ObserveImmediate(context.Context, *v1alpha1.PgBouncerAurora,
 // acceptance: only requested endpoints produce facts, and concurrent blue and
 // green lanes are retained separately for scope assertions.
 type endpointRecordingMonitor struct {
+	observe.NoopProbeMaintenance
 	mu             sync.Mutex
 	source         *fakeWorld
 	endpointChecks map[string]map[string]observe.HostCheck

@@ -8,7 +8,11 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 )
@@ -339,5 +343,127 @@ func TestMonitorNilPoolDialsEveryProbe(t *testing.T) {
 	if dialer.dials != 2 || !first.closed || !second.closed {
 		t.Fatalf("dials=%d closed={%v,%v}, want a fresh dial per probe without a pool",
 			dialer.dials, first.closed, second.closed)
+	}
+}
+
+// e2eMetadataConn answers both the member probe queries and the metadata
+// function queries, so the full production path can run over fakes.
+type e2eMetadataConn struct {
+	identity string
+	status   string
+	closed   bool
+}
+
+type e2eScanRow struct{ values []any }
+
+func (r e2eScanRow) Scan(dest ...any) error {
+	if len(dest) != len(r.values) {
+		return errors.New("unexpected scan shape")
+	}
+	for i, value := range r.values {
+		switch d := dest[i].(type) {
+		case *bool:
+			d2 := value.(bool)
+			*d = d2
+		case *string:
+			*d = value.(string)
+		case *int32:
+			*d = value.(int32)
+		case **string:
+			s := value.(string)
+			*d = &s
+		case **int32:
+			p := value.(int32)
+			*d = &p
+		default:
+			return errors.New("unsupported dest")
+		}
+	}
+	return nil
+}
+
+func (c *e2eMetadataConn) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
+	switch {
+	case strings.Contains(sql, "to_regproc"):
+		return e2eScanRow{values: []any{true}}
+	case strings.Contains(sql, "get_blue_green_fast_switchover_metadata"):
+		return e2eScanRow{values: []any{"green.cluster-example", int32(5432), c.status}}
+	default:
+		return e2eScanRow{values: []any{false, "off", c.identity, "192.0.2.1", int32(5432)}}
+	}
+}
+
+func (c *e2eMetadataConn) Close(context.Context) error { c.closed = true; return nil }
+
+// TestObserveDeliversMetadataFuncEndToEnd pins the exact path that broke in
+// the metadata delivery incident: HostChecks.CheckMetadataFunc ->
+// SourceMonitor -> copyMonitorObservation -> Snapshot.Monitor.
+func TestObserveDeliversMetadataFuncEndToEnd(t *testing.T) {
+	scheme := k8sruntime.NewScheme()
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		t.Fatalf("scheme: %v", err)
+	}
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("crd scheme: %v", err)
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "manager"},
+		Data: map[string][]byte{
+			SecretKeyDiscoveryUsername: []byte("user"),
+			SecretKeyDiscoveryPassword: []byte("pass"),
+		},
+	}
+	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
+	cr := &v1alpha1.PgBouncerAurora{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "cr"},
+		Spec: v1alpha1.PgBouncerAuroraSpec{
+			Secrets: v1alpha1.SecretsSpec{Manager: "manager"},
+			Discovery: v1alpha1.DiscoverySpec{
+				ClusterName:    "pg",
+				EndpointDomain: "cozy.example",
+				Port:           5432,
+			},
+		},
+		Status: v1alpha1.PgBouncerAuroraStatus{Topology: v1alpha1.TopologyStatus{Writer: "db-1"}},
+	}
+	now := time.Unix(1752300000, 0)
+	hosts := HostChecks{
+		Client: client,
+		Pool:   NewProbePool(),
+		dial: func(context.Context, string) (probeConn, error) {
+			return &e2eMetadataConn{identity: "db-1", status: "SWITCHOVER_IN_PROGRESS"}, nil
+		},
+		now: func() time.Time { return now },
+	}
+	observer := Observer{
+		Client:              client,
+		Hosts:               hosts,
+		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{MonitorDue: true}},
+		Now:                 func() time.Time { return now },
+	}
+
+	snapshot, err := observer.Observe(context.Background(), cr)
+	if err != nil {
+		t.Fatalf("observe: %v", err)
+	}
+	for lane, check := range map[string]*MetadataFuncCheck{
+		"SourceMonitor": snapshot.SourceMonitor.MetadataFunc,
+		"Monitor":       snapshot.Monitor.MetadataFunc,
+	} {
+		if check == nil || !check.Checked || check.Status != "SWITCHOVER_IN_PROGRESS" ||
+			check.TargetEndpoint != "green.cluster-example" || check.TargetPort != 5432 {
+			t.Fatalf("%s must carry the produced metadata answer: %+v", lane, check)
+		}
+	}
+
+	// The pacing gate holds inside the interval: the next pass produces nil
+	// and must not erase anything downstream by itself.
+	observer.ObservationTriggers = &oneShotObservationTrigger{trigger: ObservationTrigger{MonitorDue: true}}
+	second, err := observer.Observe(context.Background(), cr)
+	if err != nil {
+		t.Fatalf("second observe: %v", err)
+	}
+	if second.Monitor.MetadataFunc != nil {
+		t.Fatalf("inside the cadence the producer must return nil, got %+v", second.Monitor.MetadataFunc)
 	}
 }

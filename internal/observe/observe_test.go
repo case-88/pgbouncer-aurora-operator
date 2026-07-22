@@ -164,6 +164,7 @@ func (d blockingDiscoverer) Discover(context.Context, *v1alpha1.PgBouncerAurora)
 }
 
 type recordingMonitor struct {
+	NoopProbeMaintenance
 	started   chan struct{}
 	endpoints map[string]string
 }
@@ -1277,6 +1278,7 @@ func TestRDSObserveCoreImmediateUsesImmediateFloor(t *testing.T) {
 // scriptedMonitor answers Check from a canned table and records what it
 // was asked to dial — the two-step green probe harness.
 type scriptedMonitor struct {
+	NoopProbeMaintenance
 	mu      sync.Mutex
 	answers map[string]HostCheck // keyed by dialed endpoint
 	dialed  [][]string
@@ -1704,6 +1706,7 @@ func (r blockingWindowRDS) ObserveImmediate(context.Context, *v1alpha1.PgBouncer
 }
 
 type signalingGreenMonitor struct {
+	NoopProbeMaintenance
 	started chan struct{}
 	once    sync.Once
 }
@@ -1887,7 +1890,7 @@ func (readerAdmissionSQL) Discover(context.Context, *v1alpha1.PgBouncerAurora) D
 	}
 }
 
-type readerAdmissionMonitor struct{}
+type readerAdmissionMonitor struct{ NoopProbeMaintenance }
 
 func (readerAdmissionMonitor) Check(context.Context, *v1alpha1.PgBouncerAurora, map[string]string, int32) MonitorObservation {
 	return MonitorObservation{Ran: true, Hosts: map[string]HostCheck{

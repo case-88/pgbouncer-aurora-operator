@@ -1573,3 +1573,39 @@ func TestClaimSkipsCRsOutsideWatchScope(t *testing.T) {
 		t.Fatalf("an out-of-scope CR must never be claimed: err=%v", err)
 	}
 }
+
+type forgetRecordingMonitor struct {
+	observe.NoopProbeMaintenance
+	forgot []string
+}
+
+func (m *forgetRecordingMonitor) Check(context.Context, *v1alpha1.PgBouncerAurora, map[string]string, int32) observe.MonitorObservation {
+	return observe.MonitorObservation{Ran: true}
+}
+
+func (m *forgetRecordingMonitor) ForgetProbes(namespace, name string) {
+	m.forgot = append(m.forgot, namespace+"/"+name)
+}
+
+func TestReconcileNotFoundForgetsProbeWires(t *testing.T) {
+	scheme := acceptanceScheme(t)
+	empty := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		Build()
+	monitor := &forgetRecordingMonitor{}
+	r := &Reconciler{
+		Client:      empty,
+		ApplyClient: empty,
+		Observer: observe.Observer{
+			Hosts: monitor,
+			Now:   func() time.Time { return time.Unix(1752300000, 0) },
+		},
+	}
+	request := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "gone"}}
+	if _, err := r.Reconcile(context.Background(), request); err != nil {
+		t.Fatalf("not-found reconcile: %v", err)
+	}
+	if len(monitor.forgot) != 1 || monitor.forgot[0] != "default/gone" {
+		t.Fatalf("a deleted CR must forget its probe wires exactly once: %v", monitor.forgot)
+	}
+}

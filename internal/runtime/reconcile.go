@@ -68,12 +68,6 @@ type Reconciler struct {
 // Reconcile runs one pass: observe -> decide -> apply. Judgment lives in
 // control.Decide alone; observation failures are facts inside the snapshot,
 // so the pass always reaches Decide.
-//
-// probeForgetter is the CR-deletion boundary into the observe probe pool.
-type probeForgetter interface {
-	ForgetProbes(namespace, name string)
-}
-
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	lock := r.crLock(req.NamespacedName.String())
 	lock.Lock()
@@ -83,8 +77,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err := r.applyClient().Get(ctx, req.NamespacedName, cr); err != nil {
 		if apierrors.IsNotFound(err) {
 			// A deleted CR releases its pooled probe wires and pacing record.
-			if forgetter, ok := r.Observer.Hosts.(probeForgetter); ok {
-				forgetter.ForgetProbes(req.Namespace, req.Name)
+			if r.Observer.Hosts != nil {
+				r.Observer.Hosts.ForgetProbes(req.Namespace, req.Name)
 			}
 			return ctrl.Result{}, nil
 		}

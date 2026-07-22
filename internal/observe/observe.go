@@ -84,10 +84,32 @@ func (g *TargetDiscoveryGate) done(key types.NamespacedName) {
 	g.mu.Unlock()
 }
 
-// HostMonitor checks the given instance endpoints directly.
+// HostMonitor checks the given instance endpoints directly and owns the
+// probe-wire maintenance duties Observe drives once per pass. All four are
+// compile-time contract: an implementation cannot silently miss the metadata
+// production, the pass-wide prune, or the CR-deletion cleanup — the drops
+// behind the 2026-07-23 metadata delivery incident. Fakes embed
+// NoopProbeMaintenance to opt out explicitly.
 type HostMonitor interface {
 	Check(ctx context.Context, cr *v1alpha1.PgBouncerAurora, endpoints map[string]string, port int32) MonitorObservation
+	// CheckMetadataFunc produces the paced fast-switchover metadata answer,
+	// or nil when the cadence has not elapsed.
+	CheckMetadataFunc(ctx context.Context, cr *v1alpha1.PgBouncerAurora) *MetadataFuncCheck
+	// PruneProbes applies the pass-wide retained wire set.
+	PruneProbes(cr *v1alpha1.PgBouncerAurora, retained map[ProbeTarget]bool)
+	// ForgetProbes closes everything a deleted CR owned.
+	ForgetProbes(namespace, name string)
 }
+
+// NoopProbeMaintenance is the explicit opt-out for HostMonitor fakes that
+// only probe: metadata, pruning, and deletion cleanup do nothing.
+type NoopProbeMaintenance struct{}
+
+func (NoopProbeMaintenance) CheckMetadataFunc(context.Context, *v1alpha1.PgBouncerAurora) *MetadataFuncCheck {
+	return nil
+}
+func (NoopProbeMaintenance) PruneProbes(*v1alpha1.PgBouncerAurora, map[ProbeTarget]bool) {}
+func (NoopProbeMaintenance) ForgetProbes(string, string)                                 {}
 
 // ImmediateRDSObserver supplies the one bounded RDS observation requested by
 // control. Periodic RDS reads still belong to runtime's central worker.
@@ -427,14 +449,10 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 		s.BlueGreenCoordinateMonitor = green.Coordinates
 		// The paced metadata check is produced exactly once per pass, on the
 		// source lane, after the source round released its pooled wires.
-		if producer, ok := o.Hosts.(sourceMetadataProducer); ok {
-			s.SourceMonitor.MetadataFunc = producer.CheckMetadataFunc(ctx, cr)
-		}
+		s.SourceMonitor.MetadataFunc = o.Hosts.CheckMetadataFunc(ctx, cr)
 		s.Monitor = copyMonitorObservation(s.SourceMonitor)
 		mergeMonitorObservation(&s.Monitor, s.BlueGreenTargetMonitor)
-		if pruner, ok := o.Hosts.(probeWirePruner); ok {
-			pruner.PruneProbes(cr, retainedProbeTargets(cr, greenPlan, green, o.rdsCacheFresh(cr, s.Now)))
-		}
+		o.Hosts.PruneProbes(cr, retainedProbeTargets(cr, greenPlan, green, o.rdsCacheFresh(cr, s.Now)))
 	}
 	if o.Client != nil {
 		// Reader admission compares a candidate with the published host list,
@@ -1067,17 +1085,6 @@ func monitorEndpointsWithTargets(cr *v1alpha1.PgBouncerAurora, scope MonitorScop
 		}
 	}
 	return endpoints, port
-}
-
-// sourceMetadataProducer and probeWirePruner are the two assembly-point
-// duties the real HostChecks carries beyond pure probing; fakes without them
-// simply skip pacing and pruning.
-type sourceMetadataProducer interface {
-	CheckMetadataFunc(ctx context.Context, cr *v1alpha1.PgBouncerAurora) *MetadataFuncCheck
-}
-
-type probeWirePruner interface {
-	PruneProbes(cr *v1alpha1.PgBouncerAurora, retained map[ProbeTarget]bool)
 }
 
 // retainedProbeTargets is the one pass-wide answer to "which pooled wires
