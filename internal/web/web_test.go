@@ -111,8 +111,8 @@ func TestHandlersServeStaticHTMLAndSnapshotJSON(t *testing.T) {
 	}
 	for _, label := range []string{
 		"RDS Blue/Green inventory (AWS, slow)",
-		"Target SQL topology (fast)",
-		"Monitor coordinates",
+		"Blue/Green target SQL topology (fast)",
+		"Blue/Green monitor coordinates",
 		"Confirmed at",
 		"Target SQL observed",
 		"Metadata function observed",

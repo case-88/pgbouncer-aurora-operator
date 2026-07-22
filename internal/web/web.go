@@ -709,7 +709,7 @@ const statusHTML = `<!doctype html>
         var body = rows.length ? rows.map(function (row) {
           return '<tr><td>' + escapeHTML(row.role) + '</td><td>' + escapeHTML(row.name) + '</td><td>' + escapeHTML(value(endpoints[row.name])) + '</td><td>' + escapeHTML(value(discovery.port)) + '</td></tr>';
         }).join('') : '<tr><td colspan="4" class="detail-meta">No target SQL checkpoint is available.</td></tr>';
-        return '<div class="section"><h3>Target SQL topology (fast)</h3><div class="cards">' +
+        return '<div class="section"><h3>Blue/Green target SQL topology (fast)</h3><div class="cards">' +
           card("Deployment", escapeHTML(value(discovery.deploymentIdentifier))) +
           '</div><table><thead><tr><th>SQL role</th><th>Member</th><th>Endpoint</th><th>Port</th></tr></thead><tbody>' + body + '</tbody></table></div>';
       }
@@ -743,7 +743,7 @@ const statusHTML = `<!doctype html>
           var health = value(object(coordinate.memberHealth).phase) + ' / ' + value(object(coordinate.addressHealth).phase);
           return '<tr><td>' + escapeHTML(value(coordinate.lane)) + '</td><td>' + escapeHTML(value(coordinate.observedLabel)) + '</td><td>' + escapeHTML(sqlRole(discovery, coordinate.observedLabel)) + '</td><td>' + escapeHTML(hostCoordinate(coordinate.endpoint, coordinate.port)) + '</td><td>' + escapeHTML(hostCoordinate(coordinate.activeCoordinate, coordinate.port)) + '</td><td>' + escapeHTML(coordinateState(coordinate)) + '</td><td>' + escapeHTML(health) + '</td><td>' + escapeHTML(coordinate.reachable ? 'yes' : 'no') + '</td><td>' + escapeHTML(formatTime(coordinate.observedAt)) + '</td></tr>';
         }).join('') : '<tr><td colspan="9" class="detail-meta">No monitor coordinate is available.</td></tr>';
-        return '<section class="section"><h3>Monitor coordinates</h3><div class="detail-meta">Health shows member / address.</div><table><thead><tr><th>Lane</th><th>Member</th><th>SQL role</th><th>DNS coordinate</th><th>Active coordinate</th><th>State</th><th>Health</th><th>Reachable</th><th>Observed</th></tr></thead><tbody>' + rows + '</tbody></table></section>';
+        return '<section class="section"><h3>Blue/Green monitor coordinates</h3><div class="detail-meta">Health shows member / address.</div><table><thead><tr><th>Lane</th><th>Member</th><th>SQL role</th><th>DNS coordinate</th><th>Active coordinate</th><th>State</th><th>Health</th><th>Reachable</th><th>Observed</th></tr></thead><tbody>' + rows + '</tbody></table></section>';
       }
 
 
