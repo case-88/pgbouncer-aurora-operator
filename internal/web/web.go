@@ -378,7 +378,7 @@ const statusHTML = `<!doctype html>
       margin: 0;
       color: var(--ink);
       background: radial-gradient(circle at 84% -12%, var(--glow) 0, transparent 30rem), var(--canvas);
-      font-family: "Avenir Next", "SF Pro Text", "Segoe UI", sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
       line-height: 1.45;
     }
     body, .panel, .metric, .card, .role, .condition, .cluster, button { transition: background-color .2s ease, border-color .2s ease, color .2s ease; }
@@ -388,12 +388,12 @@ const statusHTML = `<!doctype html>
     h1, h2, h3, p { margin: 0; }
     h1 { font-size: clamp(25px, 4vw, 34px); letter-spacing: -.045em; line-height: 1.04; }
     h2 { font-size: 19px; letter-spacing: -.015em; }
-    h3 { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; color: var(--muted); font-size: 12px; font-weight: 760; letter-spacing: .09em; text-transform: uppercase; }
+    h3 { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; color: var(--muted); font-size: 12px; font-weight: 700; letter-spacing: .09em; text-transform: uppercase; }
     h3::before { content: ""; width: 14px; height: 2px; border-radius: 1px; background: var(--accent); }
-    h4 { margin: 14px 0 8px; color: var(--muted); font-size: 12px; font-weight: 760; letter-spacing: .09em; text-transform: uppercase; }
+    h4 { margin: 14px 0 8px; color: var(--muted); font-size: 12px; font-weight: 700; letter-spacing: .09em; text-transform: uppercase; }
     .subtitle { margin-top: 8px; color: var(--muted); font-size: 14px; }
     .toolbar { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; justify-content: flex-end; }
-    button { border: 1px solid var(--line); border-radius: 999px; padding: 8px 12px; background: var(--panel); color: var(--ink); cursor: pointer; font: 700 13px inherit; }
+    button { border: 1px solid var(--line); border-radius: 999px; padding: 8px 12px; background: var(--panel); color: var(--ink); cursor: pointer; font: 600 13px inherit; }
     button:hover { border-color: var(--accent); color: var(--accent); }
     button:active { transform: translateY(1px); }
     button:focus-visible, .cluster:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -404,8 +404,8 @@ const statusHTML = `<!doctype html>
     .summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 11px; margin-bottom: 14px; }
     .metric, .panel { border: 1px solid var(--line); background: var(--panel); box-shadow: var(--shadow); }
     .metric { min-height: 93px; padding: 15px; border-radius: 14px; }
-    .metric .label { color: var(--muted); font-size: 12px; font-weight: 720; letter-spacing: .07em; text-transform: uppercase; }
-    .metric .value { margin-top: 8px; font-size: 30px; font-weight: 760; letter-spacing: -.04em; font-variant-numeric: tabular-nums; color: var(--ink); }
+    .metric .label { color: var(--muted); font-size: 12px; font-weight: 600; letter-spacing: .07em; text-transform: uppercase; }
+    .metric .value { margin-top: 8px; font-size: 30px; font-weight: 700; letter-spacing: -.04em; font-variant-numeric: tabular-nums; color: var(--ink); }
     .metric .value.v-info { color: var(--accent); }
     .metric .value.v-good { color: var(--good); }
     .metric .value.v-warn { color: var(--warn); }
@@ -417,13 +417,13 @@ const statusHTML = `<!doctype html>
     .cluster:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
     .cluster.selected { border-color: var(--accent); box-shadow: inset 0 3px 0 var(--accent), var(--shadow); }
     .cluster-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-    .cluster-name { overflow: hidden; font-size: 15px; font-weight: 760; text-overflow: ellipsis; white-space: nowrap; }
+    .cluster-name { overflow: hidden; font-size: 15px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
     .cluster-namespace { margin-top: 2px; color: var(--muted); font-size: 12px; }
     .cluster-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 11px; }
-    .cluster-facts .fact span { display: block; color: var(--muted); font-size: 11px; font-weight: 720; letter-spacing: .05em; text-transform: uppercase; }
+    .cluster-facts .fact span { display: block; color: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; }
     .cluster-facts .fact b { display: block; margin-top: 2px; overflow: hidden; font-size: 13px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
     .cluster-subline { margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
-    .pill { display: inline-flex; align-items: center; min-height: 24px; border: 1px solid transparent; border-radius: 999px; padding: 4px 9px; font-size: 12px; font-weight: 740; line-height: 1; white-space: nowrap; }
+    .pill { display: inline-flex; align-items: center; min-height: 24px; border: 1px solid transparent; border-radius: 999px; padding: 4px 9px; font-size: 12px; font-weight: 700; line-height: 1; white-space: nowrap; }
     .good { color: var(--good); background: var(--good-soft); border-color: color-mix(in srgb, var(--good) 28%, transparent); }
     .warn { color: var(--warn); background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 28%, transparent); }
     .bad { color: var(--bad); background: var(--bad-soft); border-color: color-mix(in srgb, var(--bad) 28%, transparent); }
@@ -436,15 +436,30 @@ const statusHTML = `<!doctype html>
     .section:first-of-type { margin-top: 0; padding-top: 0; border-top: 0; }
     .cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; }
     .card { min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: 11px; background: var(--paper); }
-    .card-label { color: var(--muted); font-size: 12px; font-weight: 720; }
-    .card-value { margin-top: 5px; overflow-wrap: anywhere; font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 14px; font-weight: 620; }
-    .card-value.large { font-family: inherit; font-size: 14px; font-weight: 740; }
-    .section h4 { margin: 16px 0 6px; color: var(--muted); font-size: 11px; font-weight: 720; letter-spacing: .06em; text-transform: uppercase; }
+    .card-label { color: var(--muted); font-size: 12px; font-weight: 600; }
+    .card-value { margin-top: 5px; overflow-wrap: anywhere; font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 14px; font-weight: 600; }
+    .card-value.large { font-family: inherit; font-size: 14px; font-weight: 700; }
+    .section h4 { margin: 16px 0 6px; color: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
     .cards + table { margin-top: 12px; }
+    .topo { display: flex; align-items: stretch; gap: 0; margin-top: 14px; }
+    .topo-tier { display: flex; flex-direction: column; justify-content: center; gap: 10px; min-width: 0; }
+    .topo-tier.pgb { flex: 0 0 auto; }
+    .topo-tier.nodes { flex: 1 1 auto; }
+    .topo-box { border: 1px solid var(--line); border-radius: 12px; background: var(--paper); padding: 10px 14px; min-width: 0; }
+    .topo-box .topo-kind { color: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
+    .topo-box .topo-name { margin-top: 3px; font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+    .topo-box.writer { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); box-shadow: inset 3px 0 0 var(--accent); }
+    .topo-box.down { border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); box-shadow: inset 3px 0 0 var(--bad); }
+    .topo-link { flex: 0 0 34px; display: flex; flex-direction: column; justify-content: center; }
+    .topo-link span { display: block; height: 1px; background: var(--line); position: relative; }
+    .topo-link span::after { content: ""; position: absolute; right: -1px; top: -3px; border: 4px solid transparent; border-left-color: var(--line); }
+    .topo-dot { display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; background: var(--muted); vertical-align: baseline; }
+    .topo-dot.ok { background: var(--good); }
+    .topo-dot.bad { background: var(--bad); }
     .role-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
     .role { padding: 13px; border: 1px solid var(--line); border-radius: 12px; background: var(--paper); }
     .role-top { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
-    .role-title { font-size: 15px; font-weight: 760; }
+    .role-title { font-size: 15px; font-weight: 700; }
     .hosts { margin-top: 10px; color: var(--muted); font: 13px/1.6 ui-monospace, "SFMono-Regular", Menlo, monospace; overflow-wrap: anywhere; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
     th, td { padding: 9px 8px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
@@ -454,7 +469,7 @@ const statusHTML = `<!doctype html>
     .conditions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
     .condition { padding: 12px; border: 1px solid var(--line); border-radius: 11px; background: var(--paper); }
     .condition-top { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
-    .condition-type { font-size: 13px; font-weight: 760; }
+    .condition-type { font-size: 13px; font-weight: 700; }
     .condition-reason, .condition-message { margin-top: 5px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
     .empty { padding: 30px 16px; color: var(--muted); text-align: center; }
     .error-banner { margin-bottom: 14px; padding: 11px 13px; border: 1px solid color-mix(in srgb, var(--bad) 32%, transparent); border-radius: 11px; color: var(--bad); background: var(--bad-soft); font-size: 13px; }
@@ -502,6 +517,18 @@ const statusHTML = `<!doctype html>
           " " + sign + pad(Math.floor(magnitude / 60)) + ":" + pad(magnitude % 60);
       }
       function hosts(input) { var values = array(input); return values.length ? values.map(escapeHTML).join("<br>") : "-"; }
+      // subline hides itself entirely when there is nothing to say: an empty
+      // "- to -" row is noise, not information.
+      function subline(text) { return text ? '<br><span class="detail-meta">' + text + '</span>' : ''; }
+      function joinPair(a, b, sep) {
+        if (!a && !b) return '';
+        return escapeHTML(value(a)) + sep + escapeHTML(value(b));
+      }
+      function listLine(label, input) {
+        var values = array(input);
+        if (!values.length) return '';
+        return label + ' ' + values.map(escapeHTML).join(', ');
+      }
       function statusPath() { var path = window.location.pathname.replace(/\/+$/, ""); return path.endsWith("/status") ? path + ".json" : "/status.json"; }
 
       function conditionByType(status, name) { return array(status.conditions).find(function (condition) { return condition.type === name; }); }
@@ -586,6 +613,41 @@ const statusHTML = `<!doctype html>
         return '<div class="role"><div class="role-top"><span class="role-title">' + escapeHTML(role) + '</span><span class="pill info">generation ' + escapeHTML(value(desired.generation, "0")) + '</span></div>' +
           '<div class="hosts">' + hosts(desired.hosts) + '</div>' +
           '<div class="detail-meta">ready ' + escapeHTML(value(applied.readyPods, "0")) + ' / acknowledged ' + escapeHTML(value(applied.acknowledgedPods, "0")) + '</div></div>';
+      }
+
+      function healthDot(health, name) {
+        var phase = value(object(object(health)[name]).phase, "");
+        if (phase === "Healthy") return '<span class="topo-dot ok"></span>';
+        if (phase === "Unhealthy") return '<span class="topo-dot bad"></span>';
+        return '<span class="topo-dot"></span>';
+      }
+
+      // renderTopologyDiagram draws the live wiring: the two PgBouncer pools
+      // on the left, each pointing at the backends it currently serves, with
+      // the durable health of every instance as a dot.
+      function renderTopologyDiagram(status) {
+        status = object(status);
+        var topology = object(status.topology);
+        var desired = object(status.desired);
+        var health = object(topology.health);
+        var writerHosts = array(object(desired.writer).hosts);
+        var readerHosts = array(object(desired.reader).hosts);
+        if (!writerHosts.length && !readerHosts.length) return '';
+        var nameOf = function (host) { return String(host).split('.')[0]; };
+        var lane = function (kind, hostsList, boxClass) {
+          if (!hostsList.length) return '';
+          var nodes = hostsList.map(function (host) {
+            var name = nameOf(host);
+            return '<div class="topo-box ' + boxClass + '">' + healthDot(health, name) +
+              '<span class="topo-kind">' + escapeHTML(name === topology.writer ? 'writer' : 'backend') + '</span>' +
+              '<div class="topo-name">' + escapeHTML(host) + '</div></div>';
+          }).join('');
+          return '<div class="topo">' +
+            '<div class="topo-tier pgb"><div class="topo-box"><span class="topo-kind">PgBouncer</span><div class="topo-name">' + escapeHTML(kind) + ' pool</div></div></div>' +
+            '<div class="topo-link"><span></span></div>' +
+            '<div class="topo-tier nodes">' + nodes + '</div></div>';
+        };
+        return lane('writer', writerHosts, 'writer') + lane('reader', readerHosts, '');
       }
 
       function renderConditions(conditions) {
@@ -731,15 +793,15 @@ const statusHTML = `<!doctype html>
             card("Reason", escapeHTML(value(transition.reason))) +
             card("Evidence conflicts", conflicts.length ? conflicts.map(escapeHTML).join("<br>") : "-") +
             card("Reader fallback", escapeHTML(value(fallback.phase)) + (fallback.targetWriter ? " to " + escapeHTML(fallback.targetWriter) : ""), "large") +
-          '</div></section>' +
+          '</div>' + renderTopologyDiagram(status) + '</section>' +
           '<section class="section"><h3>Published desired state and convergence</h3><div class="role-grid">' +
             renderRole("Writer", desired.writer, applied.writer) + renderRole("Reader", desired.reader, applied.reader) +
           '</div></section>' +
           '<section class="section"><h3>Conditions</h3>' + renderConditions(status.conditions) + '</section>' +
           '<section class="section"><h3>Scenario records</h3><div class="cards">' +
-            card("Failover", escapeHTML(value(failover.phase)) + '<br><span class="detail-meta">' + escapeHTML(value(failover.oldWriter)) + ' to ' + escapeHTML(value(failover.newWriter)) + '</span>', "large") +
-            card("Blue/green", escapeHTML(value(blueGreen.phase)) + '<br><span class="detail-meta">' + escapeHTML(value(blueGreen.source)) + ' to ' + escapeHTML(value(blueGreen.committedCoordinate)) + '</span>', "large") +
-            card("Reader set", escapeHTML(value(readerSet.phase)) + '<br><span class="detail-meta">added ' + hosts(readerSet.added) + '<br>removed ' + hosts(readerSet.removed) + '</span>', "large") +
+            card("Failover", escapeHTML(value(failover.phase)) + subline(joinPair(failover.oldWriter, failover.newWriter, " → ")), "large") +
+            card("Blue/green", escapeHTML(value(blueGreen.phase)) + subline(joinPair(blueGreen.source, blueGreen.committedCoordinate, " → ")), "large") +
+            card("Reader set", escapeHTML(value(readerSet.phase)) + subline(listLine("added", readerSet.added)) + subline(listLine("removed", readerSet.removed)), "large") +
             card("Agent upgrade", escapeHTML(value(upgrade.phase)) + '<br><span class="detail-meta">' + escapeHTML(value(upgrade.policy)) + '</span>', "large") +
             card("Upgrade target", escapeHTML(value(upgrade.targetImage))) +
             card("Upgrade block", escapeHTML(value(upgrade.blockedReason))) +
