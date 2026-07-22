@@ -38,7 +38,10 @@ const (
 
 // staleReplicaRow drops rows aurora_replica_status keeps for instances
 // that stopped reporting (a failed-over old writer lingers for a while).
-const staleReplicaRow = 30 * time.Second
+// Five minutes matches the AWS wrapper's topology filter and Aurora's own
+// replica-lag tolerance; membership eviction is health's job, so this only
+// guards discovery input freshness.
+const staleReplicaRow = 300 * time.Second
 
 // SQLDiscovery is the real SQLDiscoverer: it reads the manager secret,
 // composes Aurora's cluster endpoints, dials them in order, and parses the

@@ -107,7 +107,6 @@ func TestConfigForRoleDeepMergesStructuredSections(t *testing.T) {
 func TestDeepCopySharesNoReferences(t *testing.T) {
 	replicas := int32(2)
 	refreshedAt := metav1.Now()
-	missingSince := metav1.Now()
 	healthObservedAt := metav1.Now()
 	original := &PgBouncerAurora{
 		ObjectMeta: metav1.ObjectMeta{Name: "sample", Labels: map[string]string{"a": "1"}},
@@ -151,10 +150,6 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 						LastObservedAt:  &healthObservedAt,
 					},
 				},
-				Streaks: StreaksStatus{
-					ReaderMissing:      map[string]int32{"db-2": 1},
-					ReaderMissingSince: map[string]metav1.Time{"db-2": missingSince},
-				},
 			},
 			BlueGreen: BlueGreenStatus{TargetDiscovery: &BlueGreenTargetDiscoveryStatus{
 				DeploymentIdentifier: "bgd-1",
@@ -192,8 +187,6 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 	original.Spec.Agent.Resources.Requests[corev1.ResourceCPU] = resource.MustParse("100m")
 	original.Status.Topology.Readers[0] = "mutated"
 	original.Status.Topology.Health["db-0"] = InstanceHealthStatus{Phase: HealthUnhealthy}
-	original.Status.Topology.Streaks.ReaderMissing["db-2"] = 9
-	original.Status.Topology.Streaks.ReaderMissingSince["db-2"] = metav1.Now()
 	original.Status.Desired.Reader.Hosts[0] = "mutated"
 	original.Status.RDS.Instances["db-2"] = RDSInstanceStatus{DBI: "db-NEW"}
 	original.Status.BlueGreen.TargetDiscovery.Readers[0] = "mutated-green"
@@ -239,12 +232,6 @@ func TestDeepCopySharesNoReferences(t *testing.T) {
 	if copied.Status.Topology.Health["db-0"].LastObservedAt == originalHealthObservedAt {
 		t.Fatalf("health observedAt pointer must be deep-copied, not shared")
 	}
-	if copied.Status.Topology.Streaks.ReaderMissing["db-2"] != 1 {
-		t.Fatalf("streaks map leaked")
-	}
-	if got := copied.Status.Topology.Streaks.ReaderMissingSince["db-2"]; !got.Time.Equal(missingSince.Time) {
-		t.Fatalf("reader missing-since map leaked: %v", got)
-	}
 	if copied.Status.Desired.Reader.Hosts[0] != "db-0.example" {
 		t.Fatalf("hosts slice leaked")
 	}
@@ -270,7 +257,6 @@ func TestBlueGreenLifecycleStateSurvivesDeepCopyAndJSONRoundTrip(t *testing.T) {
 	observedAt := testMetaTime(0)
 	firstObservedAt := testMetaTime(2 * time.Second)
 	gateSince := testMetaTime(3 * time.Second)
-	missingSince := testMetaTime(4 * time.Second)
 
 	original := &PgBouncerAurora{Status: PgBouncerAuroraStatus{BlueGreen: BlueGreenStatus{
 		DeploymentIdentifier: "bgd-1",
@@ -303,7 +289,6 @@ func TestBlueGreenLifecycleStateSurvivesDeepCopyAndJSONRoundTrip(t *testing.T) {
 					LastObservedAt:  &gateSince,
 				},
 			},
-			Missing: &BlueGreenMissingStatus{Count: 1, Since: missingSince},
 			WriterRoleGate: BlueGreenWriterRoleGateStatus{
 				NonWritableStreak: 1,
 				NonWritableSince:  &gateSince,
@@ -319,16 +304,12 @@ func TestBlueGreenLifecycleStateSurvivesDeepCopyAndJSONRoundTrip(t *testing.T) {
 	copied := original.DeepCopy()
 	original.Status.BlueGreen.Coordinates.Members[0].Candidate.Address = "192.0.2.99"
 	original.Status.BlueGreen.Coordinates.Members[0].Candidate.Gate.SucceedingSince = nil
-	original.Status.BlueGreen.Coordinates.Members[0].Missing.Count = 9
 	original.Status.RDS.BlueGreen.TargetInventory["db-1-green"] = RDSBlueGreenTargetMetadataStatus{DBI: "db-NEW"}
 
 	got := copied.Status.BlueGreen
 	if got.Coordinates.Members[0].Candidate.Address != "192.0.2.11" ||
 		got.Coordinates.Members[0].Candidate.Gate.SucceedingSince == nil {
 		t.Fatalf("candidate state leaked through DeepCopy: %#v", got.Coordinates.Members[0].Candidate)
-	}
-	if got.Coordinates.Members[0].Missing.Count != 1 {
-		t.Fatalf("missing gate leaked through DeepCopy: %#v", got.Coordinates.Members[0].Missing)
 	}
 	if gotInventory := copied.Status.RDS.BlueGreen.TargetInventory["db-1-green"]; gotInventory.DBI != "db-ABC" {
 		t.Fatalf("target inventory leaked through DeepCopy: %#v", gotInventory)
@@ -367,7 +348,6 @@ func TestBlueGreenLifecycleModelSeparatesAliasReplacementAndRoleLoss(t *testing.
 			NonWritableStreak: 1,
 			NonWritableSince:  &gateSince,
 		},
-		Missing: &BlueGreenMissingStatus{Count: 1, Since: gateSince},
 	}
 	alias := BlueGreenCoordinateCandidateStatus{
 		ObservedLabel: "renamed-writer",
@@ -388,8 +368,8 @@ func TestBlueGreenLifecycleModelSeparatesAliasReplacementAndRoleLoss(t *testing.
 		active.WriterRoleGate.NonWritableStreak == 0 {
 		t.Fatalf("reachable read-only old writer must be representable as healthy but role-lost: %#v", active)
 	}
-	if active.ActiveCoordinate == "" || active.Missing == nil {
-		t.Fatalf("one-pass omission must retain active routing while missing state advances")
+	if active.ActiveCoordinate == "" {
+		t.Fatalf("one-pass omission must retain active routing")
 	}
 }
 

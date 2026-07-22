@@ -25,10 +25,8 @@ import (
 // Default normal-removal and direct-monitor health gates. The CR may override
 // them, while zero keeps these stable defaults for older resources.
 const (
-	defaultRemoveAfterMissingCount   = 2
-	defaultRemoveAfterMissingSeconds = 3
-	defaultFailureThreshold          = 3
-	defaultRecoveryThreshold         = 2
+	defaultUnhealthyThreshold = 3
+	defaultHealthyThreshold   = 2
 	// defaultUnhealthyAfter / defaultHealthyAfter are the demotion and
 	// recovery time floors: each phase transition needs its count AND this
 	// duration together. Under the normal 10s monitor cadence the counts
@@ -63,12 +61,12 @@ func DecideHealth(s observe.Snapshot) HealthVerdict {
 		return verdict
 	}
 
-	failureThreshold, recoveryThreshold := healthPolicy(s)
+	unhealthyThreshold, healthyThreshold := healthPolicy(s)
 	demotionFloor := unhealthyAfter(s)
 	recoveryFloor := healthyAfter(s)
 	for name, check := range s.Monitor.Hosts {
 		previous := prior[name]
-		next := advanceHealth(previous, check.Reachable, failureThreshold, recoveryThreshold, demotionFloor, recoveryFloor, s.Now)
+		next := advanceHealth(previous, check.Reachable, unhealthyThreshold, healthyThreshold, demotionFloor, recoveryFloor, s.Now)
 		if healthStateChanged(previous, next) || shouldRefreshHealthTimestamp(previous.LastObservedAt, s.Now, s.MonitorInterval) {
 			observedAt := metav1.NewTime(s.Now)
 			next.LastObservedAt = &observedAt
@@ -79,17 +77,17 @@ func DecideHealth(s observe.Snapshot) HealthVerdict {
 }
 
 func healthPolicy(s observe.Snapshot) (int32, int32) {
-	failureThreshold, recoveryThreshold := int32(defaultFailureThreshold), int32(defaultRecoveryThreshold)
+	unhealthyThreshold, healthyThreshold := int32(defaultUnhealthyThreshold), int32(defaultHealthyThreshold)
 	if s.Resource == nil {
-		return failureThreshold, recoveryThreshold
+		return unhealthyThreshold, healthyThreshold
 	}
-	if configured := s.Resource.Spec.TopologyPolicy.FailureThreshold; configured > 0 {
-		failureThreshold = configured
+	if configured := s.Resource.Spec.TopologyPolicy.UnhealthyThreshold; configured > 0 {
+		unhealthyThreshold = configured
 	}
-	if configured := s.Resource.Spec.TopologyPolicy.RecoveryThreshold; configured > 0 {
-		recoveryThreshold = configured
+	if configured := s.Resource.Spec.TopologyPolicy.HealthyThreshold; configured > 0 {
+		healthyThreshold = configured
 	}
-	return failureThreshold, recoveryThreshold
+	return unhealthyThreshold, healthyThreshold
 }
 
 // advanceHealth moves one instance's durable monitor state. BOTH phase
@@ -100,7 +98,7 @@ func healthPolicy(s observe.Snapshot) (int32, int32) {
 // switches; recovery needs it because a DELETING instance can briefly keep
 // answering probes while terminating — a count-only recovery would re-admit
 // that flicker.
-func advanceHealth(previous v1alpha1.InstanceHealthStatus, reachable bool, failureThreshold, recoveryThreshold int32, demotionFloor, recoveryFloor time.Duration, now time.Time) v1alpha1.InstanceHealthStatus {
+func advanceHealth(previous v1alpha1.InstanceHealthStatus, reachable bool, unhealthyThreshold, healthyThreshold int32, demotionFloor, recoveryFloor time.Duration, now time.Time) v1alpha1.InstanceHealthStatus {
 	next := previous
 	if next.Phase == "" {
 		next.Phase = v1alpha1.HealthUnknown
@@ -112,8 +110,8 @@ func advanceHealth(previous v1alpha1.InstanceHealthStatus, reachable bool, failu
 			recoveringSince := metav1.NewTime(now)
 			next.RecoveringSince = &recoveringSince
 		}
-		next.RecoveryStreak = cappedIncrement(next.RecoveryStreak, recoveryThreshold)
-		if next.RecoveryStreak >= recoveryThreshold && now.Sub(next.RecoveringSince.Time) >= recoveryFloor {
+		next.RecoveryStreak = cappedIncrement(next.RecoveryStreak, healthyThreshold)
+		if next.RecoveryStreak >= healthyThreshold && now.Sub(next.RecoveringSince.Time) >= recoveryFloor {
 			next.Phase = v1alpha1.HealthHealthy
 		}
 		return next
@@ -124,8 +122,8 @@ func advanceHealth(previous v1alpha1.InstanceHealthStatus, reachable bool, failu
 		failingSince := metav1.NewTime(now)
 		next.FailingSince = &failingSince
 	}
-	next.FailureStreak = cappedIncrement(next.FailureStreak, failureThreshold)
-	if next.FailureStreak >= failureThreshold && now.Sub(next.FailingSince.Time) >= demotionFloor {
+	next.FailureStreak = cappedIncrement(next.FailureStreak, unhealthyThreshold)
+	if next.FailureStreak >= unhealthyThreshold && now.Sub(next.FailingSince.Time) >= demotionFloor {
 		next.Phase = v1alpha1.HealthUnhealthy
 	}
 	return next
@@ -202,7 +200,6 @@ type ReaderVerdict struct {
 	// from Target: a discovered reader stays probeable while health recovery or
 	// metadata policy keeps it out of PgBouncer's published backend list.
 	Members []string
-	Streaks v1alpha1.StreaksStatus
 	Phase   v1alpha1.ReaderSetPhase
 	Pending map[string]metav1.Time
 	Added   []string
@@ -221,18 +218,6 @@ func holdOrdinaryReaders(s observe.Snapshot) ReaderVerdict {
 		verdict.Pending = make(map[string]metav1.Time, len(s.Resource.Status.Topology.PendingReaders))
 		for name, since := range s.Resource.Status.Topology.PendingReaders {
 			verdict.Pending[name] = since
-		}
-	}
-	if len(s.Resource.Status.Topology.Streaks.ReaderMissing) > 0 {
-		verdict.Streaks.ReaderMissing = make(map[string]int32, len(s.Resource.Status.Topology.Streaks.ReaderMissing))
-		for name, count := range s.Resource.Status.Topology.Streaks.ReaderMissing {
-			verdict.Streaks.ReaderMissing[name] = count
-		}
-	}
-	if len(s.Resource.Status.Topology.Streaks.ReaderMissingSince) > 0 {
-		verdict.Streaks.ReaderMissingSince = make(map[string]metav1.Time, len(s.Resource.Status.Topology.Streaks.ReaderMissingSince))
-		for name, since := range s.Resource.Status.Topology.Streaks.ReaderMissingSince {
-			verdict.Streaks.ReaderMissingSince[name] = since
 		}
 	}
 	return verdict
@@ -297,7 +282,6 @@ func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 	members := decideReaderMembers(s, current, keep, block, health)
 	verdict.Members = members.Members
 	verdict.Pending = members.Pending
-	verdict.Streaks = members.Streaks
 	deleting := rdsDeletingCurrentReaders(s, current)
 
 	// Gate: only Confirmed/Probable evidence may move desired state.
@@ -421,8 +405,6 @@ func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarg
 		verdict.Phase = v1alpha1.ReaderSetRemoved
 	case len(added) > 0:
 		verdict.Phase = v1alpha1.ReaderSetActive
-	case len(verdict.Streaks.ReaderMissing) > 0:
-		verdict.Phase = v1alpha1.ReaderSetVerifying
 	}
 	return verdict
 }
@@ -466,7 +448,6 @@ type readerMemberVerdict struct {
 	// traffic decision below. The cache must drop the stale member and the
 	// published backend in the same pass when that member was serving.
 	Removed map[string]bool
-	Streaks v1alpha1.StreaksStatus
 	Pending map[string]metav1.Time
 }
 
@@ -475,7 +456,6 @@ type readerMemberVerdict struct {
 // does not list the candidate, or a below-threshold first health observation
 // must never erase that member before the next direct probe can decide it.
 func decideReaderMembers(s observe.Snapshot, current map[string]string, keep, block map[string]bool, health HealthVerdict) readerMemberVerdict {
-	prior := s.Resource.Status.Topology.Streaks
 	discoveryLive := s.Discovery.DiscoveryLive()
 	members := map[string]bool{}
 	pending := map[string]metav1.Time{}
@@ -534,18 +514,9 @@ func decideReaderMembers(s observe.Snapshot, current map[string]string, keep, bl
 		}
 	}
 
-	removeCount, removeAfter := readerRemovalPolicy(s.Resource.Spec.TopologyPolicy)
 	removed := map[string]bool{}
-	missing := map[string]int32{}
-	missingSince := map[string]metav1.Time{}
 	for name := range members {
 		if keep[name] {
-			if count := prior.ReaderMissing[name]; count > 0 {
-				missing[name] = count
-			}
-			if since, ok := prior.ReaderMissingSince[name]; ok {
-				missingSince[name] = since
-			}
 			continue
 		}
 		if pendingExpired[name] {
@@ -565,27 +536,10 @@ func decideReaderMembers(s observe.Snapshot, current map[string]string, keep, bl
 			removed[name] = true
 			continue
 		}
-		if !discoveryLive {
-			if count := prior.ReaderMissing[name]; count > 0 {
-				missing[name] = count
-			}
-			if since, ok := prior.ReaderMissingSince[name]; ok {
-				missingSince[name] = since
-			}
-			continue
-		}
-		if discovered[name] {
-			continue
-		}
-		count := prior.ReaderMissing[name] + 1
-		since := firstMissingAt(prior, name, s.Now)
-		if count >= removeCount && missingLongEnough(since, s.Now, removeAfter) {
-			delete(members, name)
-			removed[name] = true
-			continue
-		}
-		missing[name] = count
-		missingSince[name] = since
+		// A member missing from live discovery keeps its membership: a
+		// replica status row can go silent while the instance lives, so
+		// direct-monitor health and the RDS deleting fact are the only
+		// removal gates.
 	}
 	for name := range pending {
 		if keep[name] {
@@ -599,10 +553,6 @@ func decideReaderMembers(s observe.Snapshot, current map[string]string, keep, bl
 	return readerMemberVerdict{
 		Members: sortedMemberNames(members),
 		Removed: emptyBoolAsNil(removed),
-		Streaks: v1alpha1.StreaksStatus{
-			ReaderMissing:      emptyAsNil(missing),
-			ReaderMissingSince: emptyTimeAsNil(missingSince),
-		},
 		Pending: emptyTimeAsNil(pending),
 	}
 }
@@ -662,18 +612,10 @@ func emptyBoolAsNil(values map[string]bool) map[string]bool {
 	return values
 }
 
-// readerRemovalPolicy returns the two normal-removal gates. Zero values use
-// the defaults: two missing observations spanning at least three seconds.
-func readerRemovalPolicy(policy v1alpha1.TopologyPolicySpec) (int32, time.Duration) {
-	count := policy.RemoveAfterMissingCount
-	if count <= 0 {
-		count = defaultRemoveAfterMissingCount
-	}
-	seconds := policy.RemoveAfterMissingSeconds
-	if seconds <= 0 {
-		seconds = defaultRemoveAfterMissingSeconds
-	}
-	return count, time.Duration(seconds) * time.Second
+// missingLongEnough is the shared duration gate for confirmed-absence
+// decisions (blue/green coordinate missing confirmation).
+func missingLongEnough(since metav1.Time, now time.Time, required time.Duration) bool {
+	return !since.Time.IsZero() && !now.Before(since.Time) && now.Sub(since.Time) >= required
 }
 
 // rdsDeletingCurrentReaders returns only published members that fresh RDS
@@ -810,17 +752,6 @@ func withoutRemovedReaders(current map[string]string, removedByName map[string]b
 	return next, removed
 }
 
-func firstMissingAt(prior v1alpha1.StreaksStatus, name string, now time.Time) metav1.Time {
-	if since, ok := prior.ReaderMissingSince[name]; ok && !since.Time.IsZero() {
-		return since
-	}
-	return metav1.NewTime(now)
-}
-
-func missingLongEnough(since metav1.Time, now time.Time, required time.Duration) bool {
-	return !since.Time.IsZero() && !now.Before(since.Time) && now.Sub(since.Time) >= required
-}
-
 // sortedHosts flattens a name->host map ordered by instance name — the
 // deterministic order both the reader machine and the failover window's
 // combined edit publish in.
@@ -935,29 +866,11 @@ func instanceNameOf(host string) string {
 	return host
 }
 
-func emptyAsNil(m map[string]int32) map[string]int32 {
-	if len(m) == 0 {
-		return nil
-	}
-	return m
-}
-
 func emptyTimeAsNil(m map[string]metav1.Time) map[string]metav1.Time {
 	if len(m) == 0 {
 		return nil
 	}
 	return m
-}
-
-func earliestMissingSince(missing map[string]metav1.Time) time.Time {
-	var earliest time.Time
-	for _, since := range missing {
-		if since.Time.IsZero() || (!earliest.IsZero() && !since.Time.Before(earliest)) {
-			continue
-		}
-		earliest = since.Time
-	}
-	return earliest
 }
 
 func readerSetTransitionReason(phase v1alpha1.ReaderSetPhase) string {

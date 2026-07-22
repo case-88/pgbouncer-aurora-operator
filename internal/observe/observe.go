@@ -1110,17 +1110,11 @@ func planGreenProbes(cr *v1alpha1.PgBouncerAurora, scope MonitorScope) greenProb
 			}
 		}
 	}
-	// A live SQL omission starts a durable gate instead of deleting the probe
-	// target. Confirmed missing readers stop here, but the committed writer must
-	// remain observed until handoff so role-loss and split-brain gates can finish.
+	// A live SQL omission never deletes a probe target: a silent replica
+	// status row is not evidence of death, so every durable coordinate stays
+	// observed and health alone decides serving.
 	for name, coordinate := range current {
-		if _, discovered := instances[name]; discovered || coordinate.Missing == nil || coordinate.Endpoint == "" {
-			continue
-		}
-		committed := cr.Status.BlueGreen.CommittedCoordinate
-		committedWriter := committed != "" &&
-			(committed == coordinate.ActiveCoordinate || committed == coordinate.Address || committed == coordinate.Endpoint)
-		if coordinate.Missing.Confirmed && !committedWriter {
+		if _, discovered := instances[name]; discovered || coordinate.Endpoint == "" {
 			continue
 		}
 		instances[name] = RDSInstance{Endpoint: coordinate.Endpoint, Port: coordinate.Port}

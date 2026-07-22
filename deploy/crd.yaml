@@ -5123,27 +5123,21 @@ spec:
                 type: object
               topologyPolicy:
                 properties:
-                  failureThreshold:
-                    format: int32
-                    minimum: 1
-                    type: integer
                   healthyAfterSeconds:
                     format: int32
                     minimum: 0
                     type: integer
-                  recoveryThreshold:
+                  healthyThreshold:
                     format: int32
                     minimum: 1
-                    type: integer
-                  removeAfterMissingCount:
-                    format: int32
-                    type: integer
-                  removeAfterMissingSeconds:
-                    format: int32
                     type: integer
                   unhealthyAfterSeconds:
                     format: int32
                     minimum: 0
+                    type: integer
+                  unhealthyThreshold:
+                    format: int32
+                    minimum: 1
                     type: integer
                 type: object
             required:
@@ -5587,19 +5581,6 @@ spec:
                     items:
                       type: string
                     type: array
-                  streaks:
-                    properties:
-                      readerMissing:
-                        additionalProperties:
-                          format: int32
-                          type: integer
-                        type: object
-                      readerMissingSince:
-                        additionalProperties:
-                          format: date-time
-                          type: string
-                        type: object
-                    type: object
                   writer:
                     type: string
                 type: object

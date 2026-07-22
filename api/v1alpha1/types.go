@@ -354,12 +354,12 @@ type ExternalDNSSpec struct {
 // a separate immediate-removal path. Writer change and reader fallback remain
 // internal behavior rather than user-tunable policy.
 type TopologyPolicySpec struct {
-	// FailureThreshold is the number of consecutive failed direct checks before
+	// UnhealthyThreshold is the number of consecutive failed direct checks before
 	// a host becomes Unhealthy. Zero keeps the operator default of three.
 	// +kubebuilder:validation:Minimum=1
-	FailureThreshold int32 `json:"failureThreshold,omitempty"`
+	UnhealthyThreshold int32 `json:"unhealthyThreshold,omitempty"`
 	// UnhealthyAfterSeconds is the demotion time floor: an instance becomes
-	// Unhealthy only when the failure streak reached FailureThreshold AND the
+	// Unhealthy only when the failure streak reached UnhealthyThreshold AND the
 	// first failure of that streak is at least this many seconds old. On the
 	// normal monitor cadence the count alone is already slower, so behavior
 	// is unchanged for the default threshold; inside a 100ms fast window this
@@ -369,25 +369,17 @@ type TopologyPolicySpec struct {
 	UnhealthyAfterSeconds int32 `json:"unhealthyAfterSeconds,omitempty"`
 	// HealthyAfterSeconds is the recovery time floor, symmetric to
 	// UnhealthyAfterSeconds: an instance returns to Healthy only when the
-	// recovery streak reached RecoveryThreshold AND the first success of
+	// recovery streak reached HealthyThreshold AND the first success of
 	// that streak is at least this many seconds old. A deleting Aurora
 	// instance can briefly answer probes while terminating; the floor keeps
 	// that flicker from re-admitting it. Zero means the default (5).
 	// +kubebuilder:validation:Minimum=0
 	HealthyAfterSeconds int32 `json:"healthyAfterSeconds,omitempty"`
-	// RecoveryThreshold is the number of consecutive successful direct checks
+	// HealthyThreshold is the number of consecutive successful direct checks
 	// before an Unknown or Unhealthy host becomes Healthy. Zero keeps the
 	// operator default of two.
 	// +kubebuilder:validation:Minimum=1
-	RecoveryThreshold int32 `json:"recoveryThreshold,omitempty"`
-	// RemoveAfterMissingCount is the number of consecutive successful discovery
-	// passes that must omit a reader before removal. It is combined with
-	// RemoveAfterMissingSeconds; zero means the operator default (2).
-	RemoveAfterMissingCount int32 `json:"removeAfterMissingCount,omitempty"`
-	// RemoveAfterMissingSeconds is the minimum time since the first missing
-	// discovery observation before removal. It is combined with
-	// RemoveAfterMissingCount; zero means the operator default (3).
-	RemoveAfterMissingSeconds int32 `json:"removeAfterMissingSeconds,omitempty"`
+	HealthyThreshold int32 `json:"healthyThreshold,omitempty"`
 }
 
 // PgBouncerAuroraStatus is the observation-only projection. Restart rule:
@@ -447,8 +439,7 @@ type TopologyStatus struct {
 	// Health contains the durable direct-monitor state for each observed
 	// instance. Its counters are the explicit decision-input exception to the
 	// status projection rule, so a restart does not reset a threshold.
-	Health  map[string]InstanceHealthStatus `json:"health,omitempty"`
-	Streaks StreaksStatus                   `json:"streaks,omitempty"`
+	Health map[string]InstanceHealthStatus `json:"health,omitempty"`
 }
 
 // DiscoveryStatus is the durable checkpoint of a successful SQL discovery.
@@ -491,21 +482,6 @@ type InstanceHealthStatus struct {
 	// Cleared on any failed check.
 	RecoveringSince *metav1.Time `json:"recoveringSince,omitempty"`
 	LastObservedAt  *metav1.Time `json:"lastObservedAt,omitempty"`
-}
-
-// StreaksStatus holds the threshold counters. They persist here so a
-// restart does not reset debounce progress — the one explicit exception
-// to "phase is never a decision input" (a counter is a durable fact).
-// (Reader disappearance uses a separate counter. Reader admission uses the
-// health state above; writer change switches on its first corroborated pass.)
-type StreaksStatus struct {
-	// ReaderMissing counts consecutive discovery passes a current reader was
-	// absent. Direct monitor failures use TopologyStatus.Health instead.
-	ReaderMissing map[string]int32 `json:"readerMissing,omitempty"`
-	// ReaderMissingSince records the first missing observation for each
-	// reader. Together with ReaderMissing it makes the normal removal gate
-	// durable across an operator restart.
-	ReaderMissingSince map[string]metav1.Time `json:"readerMissingSince,omitempty"`
 }
 
 // RolePairStatus is the published desired state per role.
@@ -853,7 +829,6 @@ type BlueGreenMemberCoordinateStatus struct {
 	MemberHealth   InstanceHealthStatus                `json:"memberHealth,omitempty"`
 	AddressHealth  InstanceHealthStatus                `json:"addressHealth,omitempty"`
 	Candidate      *BlueGreenCoordinateCandidateStatus `json:"candidate,omitempty"`
-	Missing        *BlueGreenMissingStatus             `json:"missing,omitempty"`
 	WriterRoleGate BlueGreenWriterRoleGateStatus       `json:"writerRoleGate,omitempty"`
 }
 
@@ -883,14 +858,6 @@ type BlueGreenCandidateGateStatus struct {
 	SucceedingSince *metav1.Time `json:"succeedingSince,omitempty"`
 	FailingSince    *metav1.Time `json:"failingSince,omitempty"`
 	LastObservedAt  *metav1.Time `json:"lastObservedAt,omitempty"`
-}
-
-// BlueGreenMissingStatus is the durable successful-discovery omission gate.
-// Its presence never removes ActiveCoordinate by itself.
-type BlueGreenMissingStatus struct {
-	Count     int32       `json:"count,omitempty"`
-	Since     metav1.Time `json:"since"`
-	Confirmed bool        `json:"confirmed,omitempty"`
 }
 
 // BlueGreenWriterRoleGateStatus separates physical health from writer role.

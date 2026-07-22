@@ -18,7 +18,6 @@ import (
 type ControlCheckpoint struct {
 	LastDiscovery v1alpha1.DiscoveryStatus
 	Health        map[string]v1alpha1.InstanceHealthStatus
-	Streaks       v1alpha1.StreaksStatus
 	Failover      v1alpha1.FailoverStatus
 	BlueGreen     v1alpha1.BlueGreenStatus
 	AgentUpgrade  v1alpha1.AgentUpgradeStatus
@@ -40,7 +39,6 @@ func buildReport(s observe.Snapshot, d Decision, writer WriterVerdict, readers R
 			Conflicts:      append([]string(nil), reportedEvidence.Conflicts...),
 			LastDiscovery:  reportDiscoveryCheckpoint(s),
 			Health:         reportTopologyHealth(health, cachedWriter, cachedReaders, writer, reportedBlueGreen, blueGreen),
-			Streaks:        readers.Streaks,
 		},
 		Failover:   failoverStatus(writer),
 		BlueGreen:  reportedBlueGreen,
@@ -69,7 +67,6 @@ func buildControlCheckpoint(report v1alpha1.PgBouncerAuroraStatus) ControlCheckp
 	return ControlCheckpoint{
 		LastDiscovery: copied.Topology.LastDiscovery,
 		Health:        copied.Topology.Health,
-		Streaks:       copied.Topology.Streaks,
 		Failover:      copied.Failover,
 		BlueGreen:     copied.BlueGreen,
 		AgentUpgrade:  copied.AgentUpgrade,
@@ -347,7 +344,7 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 		}
 	}
 
-	failureThreshold, recoveryThreshold := healthPolicy(s)
+	unhealthyThreshold, healthyThreshold := healthPolicy(s)
 	for _, name := range sortedHealthNames(next.Topology.Health) {
 		instance := next.Topology.Health[name]
 		before := prior.Topology.Health[name]
@@ -363,8 +360,8 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 			Attrs: []any{
 				"failureStreak", instance.FailureStreak,
 				"recoveryStreak", instance.RecoveryStreak,
-				"failureThreshold", failureThreshold,
-				"recoveryThreshold", recoveryThreshold,
+				"unhealthyThreshold", unhealthyThreshold,
+				"healthyThreshold", healthyThreshold,
 			},
 		})
 	}

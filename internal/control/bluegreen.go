@@ -488,17 +488,6 @@ func restampMemberIdentity(previous v1alpha1.BlueGreenMemberCoordinateStatus, ob
 	next.ObservedLabel = obs.label
 	next.Endpoint = obs.endpoint
 	next.Port = obs.port
-	confirmedMissing := obs.discoveryLive && next.Missing != nil && next.Missing.Confirmed
-	if obs.discoveryLive {
-		next.Missing = nil
-	}
-	if confirmedMissing {
-		// Keep the old coordinate as replacement history, but require normal
-		// health recovery before a removed member can serve again.
-		next.MemberHealth = v1alpha1.InstanceHealthStatus{}
-		next.AddressHealth = v1alpha1.InstanceHealthStatus{}
-		next.WriterRoleGate = v1alpha1.BlueGreenWriterRoleGateStatus{}
-	}
 	return next
 }
 
@@ -506,7 +495,7 @@ func restampMemberIdentity(previous v1alpha1.BlueGreenMemberCoordinateStatus, ob
 // active coordinate. Only a true cold start may do this; an existing active
 // always goes through the candidate gate instead.
 func seedEmptyCoordinate(s observe.Snapshot, next, previous v1alpha1.BlueGreenMemberCoordinateStatus, hasPrevious bool, obs memberObservation, proposal blueGreenCoordinateProposalObservation) v1alpha1.BlueGreenMemberCoordinateStatus {
-	_, recoveryThreshold := healthPolicy(s)
+	_, healthyThreshold := healthPolicy(s)
 	next.Address = proposal.check.Address
 	if obs.lane == v1alpha1.BlueGreenLaneSource {
 		next.ActiveCoordinate = obs.endpoint
@@ -516,9 +505,9 @@ func seedEmptyCoordinate(s observe.Snapshot, next, previous v1alpha1.BlueGreenMe
 		next.CoordinatePhase = v1alpha1.BlueGreenCoordinateIPVerified
 	}
 	next.Candidate = nil
-	next.MemberHealth = confirmedHealthyStatus(recoveryThreshold, s.Now)
+	next.MemberHealth = confirmedHealthyStatus(healthyThreshold, s.Now)
 	if obs.lane == v1alpha1.BlueGreenLaneTarget {
-		next.AddressHealth = confirmedHealthyStatus(recoveryThreshold, s.Now)
+		next.AddressHealth = confirmedHealthyStatus(healthyThreshold, s.Now)
 		next.WriterRoleGate = advanceBlueGreenWriterRoleGate(s, next.WriterRoleGate, obs.role, previous, next, obs.check, obs.checked, obs.probes)
 	}
 	stampBlueGreenCoordinateObservation(&next, previous, hasPrevious, s.Now)
@@ -547,7 +536,7 @@ func advanceBlueGreenMemberCoordinate(s observe.Snapshot, previous v1alpha1.Blue
 		next.IdentityVerified = false
 	}
 
-	failureThreshold, recoveryThreshold := healthPolicy(s)
+	unhealthyThreshold, healthyThreshold := healthPolicy(s)
 	demotionFloor := unhealthyAfter(s)
 	hadActive := hasPrevious && previous.ActiveCoordinate != ""
 	if !hadActive && !proposal.verified && obs.lane == v1alpha1.BlueGreenLaneTarget &&
@@ -577,11 +566,11 @@ func advanceBlueGreenMemberCoordinate(s observe.Snapshot, previous v1alpha1.Blue
 			next.CoordinatePhase = v1alpha1.BlueGreenCoordinateIPVerified
 		}
 	case proposalChecked && proposal.verified && proposal.check.Address != previous.Address:
-		next.Candidate = advanceBlueGreenCoordinateCandidate(next.Candidate, obs.label, obs.endpoint, proposal.check, true, s.Now, s.MonitorInterval, failureThreshold, recoveryThreshold, demotionFloor)
+		next.Candidate = advanceBlueGreenCoordinateCandidate(next.Candidate, obs.label, obs.endpoint, proposal.check, true, s.Now, s.MonitorInterval, unhealthyThreshold, healthyThreshold, demotionFloor)
 		candidateSucceeded = true
 	}
 	if !candidateSucceeded && obs.probes.Candidate.Checked && next.Candidate != nil {
-		next.Candidate = advanceBlueGreenCoordinateCandidate(next.Candidate, obs.label, obs.endpoint, obs.probes.Candidate.Check, false, s.Now, s.MonitorInterval, failureThreshold, recoveryThreshold, demotionFloor)
+		next.Candidate = advanceBlueGreenCoordinateCandidate(next.Candidate, obs.label, obs.endpoint, obs.probes.Candidate.Check, false, s.Now, s.MonitorInterval, unhealthyThreshold, healthyThreshold, demotionFloor)
 	}
 
 	if hadActive && next.AddressHealth.Phase == v1alpha1.HealthUnhealthy && memberReachable && obs.endpoint != "" {
@@ -656,9 +645,9 @@ func promoteBlueGreenCoordinateCandidate(s observe.Snapshot, previous v1alpha1.B
 	next.AddressVerified = true
 	next.ReadOnly = candidate.ReadOnly
 	next.InRecovery = candidate.InRecovery
-	_, recoveryThreshold := healthPolicy(s)
-	next.MemberHealth = confirmedHealthyStatus(recoveryThreshold, s.Now)
-	next.AddressHealth = confirmedHealthyStatus(recoveryThreshold, s.Now)
+	_, healthyThreshold := healthPolicy(s)
+	next.MemberHealth = confirmedHealthyStatus(healthyThreshold, s.Now)
+	next.AddressHealth = confirmedHealthyStatus(healthyThreshold, s.Now)
 	next.Candidate = nil
 	stampBlueGreenCoordinateObservation(&next, previous, true, s.Now)
 	return next
@@ -681,22 +670,10 @@ func advanceMissingBlueGreenMemberCoordinate(s observe.Snapshot, previous v1alph
 		)
 	}
 
-	count, duration := readerRemovalPolicy(s.Resource.Spec.TopologyPolicy)
-	if next.Missing == nil {
-		next.Missing = &v1alpha1.BlueGreenMissingStatus{Since: metav1.NewTime(s.Now)}
-	}
-	if !next.Missing.Confirmed {
-		next.Missing.Count = cappedIncrement(next.Missing.Count, count)
-		next.Missing.Confirmed = next.Missing.Count >= count && missingLongEnough(next.Missing.Since, s.Now, duration)
-		if next.Missing.Confirmed {
-			next.MemberHealth = v1alpha1.InstanceHealthStatus{}
-			next.AddressHealth = v1alpha1.InstanceHealthStatus{}
-			next.Candidate = nil
-			if !committedWriter {
-				next.WriterRoleGate = v1alpha1.BlueGreenWriterRoleGateStatus{}
-			}
-		}
-	}
+	// Discovery absence deliberately mutates nothing here: a replica status
+	// row can go silent while the instance lives, so a coordinate is never
+	// reset or dropped for being unlisted. Health owns serving; the window
+	// close owns cleanup.
 	stampBlueGreenCoordinateObservation(&next, previous, true, s.Now)
 	return next
 }
@@ -705,10 +682,10 @@ func advanceMissingBlueGreenMemberCoordinate(s observe.Snapshot, previous v1alph
 // keeps its observation freshness — the pair every health field advances
 // through, in both the observed and the missing paths.
 func advanceCoordinateHealth(s observe.Snapshot, health *v1alpha1.InstanceHealthStatus, ok bool) {
-	failureThreshold, recoveryThreshold := healthPolicy(s)
+	unhealthyThreshold, healthyThreshold := healthPolicy(s)
 	demotionFloor, recoveryFloor := unhealthyAfter(s), healthyAfter(s)
 	previous := *health
-	*health = advanceHealth(previous, ok, failureThreshold, recoveryThreshold, demotionFloor, recoveryFloor, s.Now)
+	*health = advanceHealth(previous, ok, unhealthyThreshold, healthyThreshold, demotionFloor, recoveryFloor, s.Now)
 	refreshInstanceHealthObservation(health, previous, s.Now, s.MonitorInterval)
 }
 
@@ -757,12 +734,12 @@ func advanceBlueGreenWriterRoleGate(s observe.Snapshot, previous v1alpha1.BlueGr
 		writableObserved = false
 	}
 
-	failureThreshold, recoveryThreshold := healthPolicy(s)
+	unhealthyThreshold, healthyThreshold := healthPolicy(s)
 	next.WritableStreak, next.WritableSince = advanceBlueGreenRoleCounter(
-		next.WritableStreak, next.WritableSince, writableObserved, proposedWritable, recoveryThreshold, s.Now,
+		next.WritableStreak, next.WritableSince, writableObserved, proposedWritable, healthyThreshold, s.Now,
 	)
 	next.NonWritableStreak, next.NonWritableSince = advanceBlueGreenRoleCounter(
-		next.NonWritableStreak, next.NonWritableSince, nonWritableObserved, nonWritable, failureThreshold, s.Now,
+		next.NonWritableStreak, next.NonWritableSince, nonWritableObserved, nonWritable, unhealthyThreshold, s.Now,
 	)
 	if writableObserved || nonWritableObserved {
 		if !equality.Semantic.DeepEqual(previous, next) || shouldRefreshHealthTimestamp(previous.LastObservedAt, s.Now, s.MonitorInterval) {
@@ -874,7 +851,7 @@ func blueGreenActiveAddressObservation(previous v1alpha1.BlueGreenMemberCoordina
 	return false, false
 }
 
-func advanceBlueGreenCoordinateCandidate(previous *v1alpha1.BlueGreenCoordinateCandidateStatus, label, endpoint string, check observe.HostCheck, success bool, now time.Time, monitorInterval time.Duration, failureThreshold, recoveryThreshold int32, failureFloor time.Duration) *v1alpha1.BlueGreenCoordinateCandidateStatus {
+func advanceBlueGreenCoordinateCandidate(previous *v1alpha1.BlueGreenCoordinateCandidateStatus, label, endpoint string, check observe.HostCheck, success bool, now time.Time, monitorInterval time.Duration, unhealthyThreshold, healthyThreshold int32, failureFloor time.Duration) *v1alpha1.BlueGreenCoordinateCandidateStatus {
 	if previous == nil && !success {
 		return nil
 	}
@@ -905,7 +882,7 @@ func advanceBlueGreenCoordinateCandidate(previous *v1alpha1.BlueGreenCoordinateC
 			value := metav1.NewTime(now)
 			next.Gate.SucceedingSince = &value
 		}
-		next.Gate.SuccessStreak = cappedIncrement(next.Gate.SuccessStreak, recoveryThreshold)
+		next.Gate.SuccessStreak = cappedIncrement(next.Gate.SuccessStreak, healthyThreshold)
 	} else {
 		next.Gate.SuccessStreak = 0
 		next.Gate.SucceedingSince = nil
@@ -913,7 +890,7 @@ func advanceBlueGreenCoordinateCandidate(previous *v1alpha1.BlueGreenCoordinateC
 			value := metav1.NewTime(now)
 			next.Gate.FailingSince = &value
 		}
-		next.Gate.FailureStreak = cappedIncrement(next.Gate.FailureStreak, failureThreshold)
+		next.Gate.FailureStreak = cappedIncrement(next.Gate.FailureStreak, unhealthyThreshold)
 	}
 	if candidateGateChanged(beforeGate, next.Gate) || shouldRefreshHealthTimestamp(beforeGate.LastObservedAt, now, monitorInterval) {
 		value := metav1.NewTime(now)
@@ -923,7 +900,7 @@ func advanceBlueGreenCoordinateCandidate(previous *v1alpha1.BlueGreenCoordinateC
 		value := metav1.NewTime(now)
 		next.ObservedAt = &value
 	}
-	if !success && next.Gate.FailureStreak >= failureThreshold && next.Gate.FailingSince != nil && now.Sub(next.Gate.FailingSince.Time) >= failureFloor {
+	if !success && next.Gate.FailureStreak >= unhealthyThreshold && next.Gate.FailingSince != nil && now.Sub(next.Gate.FailingSince.Time) >= failureFloor {
 		return nil
 	}
 	return &next
@@ -936,8 +913,8 @@ func blueGreenCoordinateCandidateReady(s observe.Snapshot, candidate *v1alpha1.B
 		candidate.Gate.SucceedingSince == nil || !healthFresh(s, candidate.Gate.LastObservedAt) {
 		return false
 	}
-	_, recoveryThreshold := healthPolicy(s)
-	return candidate.Gate.SuccessStreak >= recoveryThreshold && s.Now.Sub(candidate.Gate.SucceedingSince.Time) >= healthyAfter(s)
+	_, healthyThreshold := healthPolicy(s)
+	return candidate.Gate.SuccessStreak >= healthyThreshold && s.Now.Sub(candidate.Gate.SucceedingSince.Time) >= healthyAfter(s)
 }
 
 func coordinateIndexByLabel(members []v1alpha1.BlueGreenMemberCoordinateStatus, consumed map[int]bool, lane v1alpha1.BlueGreenLane, label string) int {
@@ -1010,11 +987,11 @@ func blueGreenDiscoveryPort(s observe.Snapshot, discovery observe.DiscoveryObser
 	return 5432
 }
 
-func confirmedHealthyStatus(recoveryThreshold int32, now time.Time) v1alpha1.InstanceHealthStatus {
+func confirmedHealthyStatus(healthyThreshold int32, now time.Time) v1alpha1.InstanceHealthStatus {
 	value := metav1.NewTime(now)
 	return v1alpha1.InstanceHealthStatus{
 		Phase:           v1alpha1.HealthHealthy,
-		RecoveryStreak:  recoveryThreshold,
+		RecoveryStreak:  healthyThreshold,
 		RecoveringSince: &value,
 		LastObservedAt:  value.DeepCopy(),
 	}
@@ -1076,10 +1053,6 @@ func copyBlueGreenMemberCoordinate(input v1alpha1.BlueGreenMemberCoordinateStatu
 		candidate := copyBlueGreenCoordinateCandidate(*input.Candidate)
 		out.Candidate = &candidate
 	}
-	if input.Missing != nil {
-		missing := *input.Missing
-		out.Missing = &missing
-	}
 	out.WriterRoleGate.WritableSince = copyMetaTime(input.WriterRoleGate.WritableSince)
 	out.WriterRoleGate.NonWritableSince = copyMetaTime(input.WriterRoleGate.NonWritableSince)
 	out.WriterRoleGate.LastObservedAt = copyMetaTime(input.WriterRoleGate.LastObservedAt)
@@ -1140,7 +1113,7 @@ func findBlueGreenRoles(s observe.Snapshot, evidence EvidenceVerdict, view obser
 	if coordinates != nil {
 		for _, member := range coordinates.Members {
 			if member.Lane != v1alpha1.BlueGreenLaneTarget || member.ObservedLabel == targetWriter ||
-				member.Missing == nil || member.Missing.Confirmed || !targetReaderCoordinateUsable(s, member) ||
+				!targetReaderCoordinateUsable(s, member) ||
 				!publishedReaderHasCoordinate(s, member) || containsString(greenReaders, member.ObservedLabel) {
 				continue
 			}
@@ -1209,12 +1182,12 @@ func targetCoordinateHealthFresh(s observe.Snapshot, status v1alpha1.InstanceHea
 }
 
 func targetWriterCoordinateUsable(s observe.Snapshot, member v1alpha1.BlueGreenMemberCoordinateStatus) bool {
-	return member.Missing == nil && member.Candidate == nil && targetCoordinateHost(member) != "" && member.IdentityVerified &&
+	return member.Candidate == nil && targetCoordinateHost(member) != "" && member.IdentityVerified &&
 		targetCoordinateHealthFresh(s, member.MemberHealth) && !member.InRecovery
 }
 
 func targetReaderCoordinateUsable(s observe.Snapshot, member v1alpha1.BlueGreenMemberCoordinateStatus) bool {
-	return (member.Missing == nil || !member.Missing.Confirmed) && targetCoordinateHost(member) != "" &&
+	return targetCoordinateHost(member) != "" &&
 		member.IdentityVerified && targetCoordinateHealthFresh(s, member.MemberHealth) && member.InRecovery
 }
 
@@ -1963,9 +1936,6 @@ func greenReaderPending(s observe.Snapshot, targetWriter string, coordinates *v1
 		if member.Lane != v1alpha1.BlueGreenLaneTarget || member.ObservedLabel == targetWriter {
 			continue
 		}
-		if member.Missing != nil && member.Missing.Confirmed {
-			continue
-		}
 		if member.MemberHealth.Phase == v1alpha1.HealthUnhealthy {
 			continue
 		}
@@ -2198,7 +2168,10 @@ func checkedSourceReturnTargets(s observe.Snapshot, health HealthVerdict) (RoleT
 		endpoint := checkpoint.Endpoints[name]
 		readerCheck, checked := s.SourceMonitor.Hosts[name]
 		if endpoint == "" || !checked || !readerCheck.Reachable || !readerCheck.InRecovery || !health.Healthy(s, name) {
-			return RoleTarget{}, RoleTarget{}, false
+			// The return jumps with the healthy subset: a dead reader must
+			// not hold the writer's name restore hostage. It rejoins through
+			// ordinary admission after the window closes.
+			continue
 		}
 		readerHosts[name] = endpoint
 	}
@@ -2284,7 +2257,8 @@ func sourceReaderTarget(s observe.Snapshot, writer RoleTarget, health HealthVerd
 		}
 		endpoint := checkpoint.Endpoints[name]
 		if endpoint == "" || !health.Healthy(s, name) {
-			return RoleTarget{}, false
+			// Same healthy-subset rule as the first return decision.
+			continue
 		}
 		readerHosts[name] = endpoint
 	}

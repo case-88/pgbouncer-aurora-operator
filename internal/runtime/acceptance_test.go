@@ -133,7 +133,7 @@ func acceptanceCR() *v1alpha1.PgBouncerAurora {
 			// Acceptance scenarios focus on topology transitions. Health default
 			// hysteresis is verified by control tests, so these fixtures request
 			// one-pass confirmation explicitly.
-			TopologyPolicy: v1alpha1.TopologyPolicySpec{RecoveryThreshold: 1},
+			TopologyPolicy: v1alpha1.TopologyPolicySpec{HealthyThreshold: 1},
 			PgBouncer: v1alpha1.PgBouncerSpec{
 				Image:  "pgbouncer:test",
 				Config: v1alpha1.PgBouncerConfigSpec{PgBouncer: map[string]string{"pool_mode": "transaction"}},
@@ -448,7 +448,7 @@ func TestAcceptanceReaderCandidateSurvivesFirstRecoveryUntilAdmission(t *testing
 	if err := h.reconciler.Get(context.Background(), h.request.NamespacedName, cr); err != nil {
 		t.Fatalf("read cr: %v", err)
 	}
-	cr.Spec.TopologyPolicy.RecoveryThreshold = 2
+	cr.Spec.TopologyPolicy.HealthyThreshold = 2
 	if err := h.reconciler.Update(context.Background(), cr); err != nil {
 		t.Fatalf("set recovery threshold: %v", err)
 	}
@@ -1401,8 +1401,10 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 	record("restart-open-window")
 	assertOrdinarySuppressed("restart-open-window")
 
-	// SQL discovers the fourth Green member before another RDS refresh, then
-	// removes g-1. Both are reader reloads; neither changes the writer.
+	// SQL discovers the fourth Green member before another RDS refresh. Then
+	// g-1 leaves the SQL listing while its probe starts failing: the listing
+	// absence alone changes nothing, and the health streak removes it during
+	// the failover passes below.
 	h.setTargetDiscoveryCheckpointAt("bgd-asymmetric", "g-3", []string{"g-0", "g-1", "g-2"}, map[string]string{
 		"g-0": "g-0.example", "g-1": "g-1.example", "g-2": "g-2.example", "g-3": "g-3.example",
 	}, time.Unix(1752300014, 0))
@@ -1418,11 +1420,12 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 	h.setTargetDiscoveryCheckpointAt("bgd-asymmetric", "g-3", []string{"g-0", "g-2"}, map[string]string{
 		"g-0": "g-0.example", "g-2": "g-2.example", "g-3": "g-3.example",
 	}, time.Unix(1752300027, 0))
+	world.monitor.Hosts["g-1"] = observe.HostCheck{Err: "reader gone"}
 	h.setNow(time.Unix(1752300028, 0))
-	h.reconcile("target-reader-removed")
-	record("target-reader-removed")
-	assertOrdinarySuppressed("target-reader-removed")
-	assertPublishedHosts("target-reader-removed", "reader", []string{"192.0.2.10", "192.0.2.12"})
+	h.reconcile("target-reader-unlisted")
+	record("target-reader-unlisted")
+	assertOrdinarySuppressed("target-reader-unlisted")
+	assertPublishedHosts("target-reader-unlisted", "reader", []string{"192.0.2.10", "192.0.2.11", "192.0.2.12"})
 
 	// Green fails over from g-3 to g-2. The old target writer must cross its
 	// health threshold before Blue/Green emits one new destructive writer
@@ -1514,12 +1517,13 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 	if status.BlueGreen.Source != "" || status.BlueGreen.LastCompletedDeploymentIdentifier != "bgd-asymmetric" {
 		t.Fatalf("the acked canonical return must close and latch the deployment: %+v", status.BlueGreen)
 	}
-	// The reader never pause-kills. Its five real set changes are the initial
-	// Green set, one add, one remove, the target writer handoff, and source
+	// The reader never pause-kills. Its four real set changes are the initial
+	// Green set, one add, the target writer handoff (which also sheds the
+	// unhealthy g-1 — the SQL unlisting alone published nothing), and source
 	// return. The writer's spent one-shots stay on the wire, so its only
 	// reload is the source return.
 	if counts["writer"].destructive != 2 || counts["writer"].reload != 1 || counts["writer"].other != 0 ||
-		counts["reader"].destructive != 0 || counts["reader"].reload != 5 || counts["reader"].other != 0 {
+		counts["reader"].destructive != 0 || counts["reader"].reload != 4 || counts["reader"].other != 0 {
 		t.Fatalf("unexpected Blue/Green generation counts: writer=%+v reader=%+v", counts["writer"], counts["reader"])
 	}
 }
@@ -1699,13 +1703,14 @@ func TestAcceptanceReaderFallbackStatusTransitionsWithoutExtraGeneration(t *test
 	h.reconciler.Observer.Now = func() time.Time { return now }
 	h.reconcile("bootstrap")
 
-	// Both normal readers disappear. The default gate is two observed misses
-	// spanning at least three seconds, so the second 15-second pass publishes
-	// the one writer fallback payload.
+	// Both normal readers disappear. Discovery absence alone never removes a
+	// member; the direct-monitor failure streak (three fails over the ten
+	// second floor) does, so the third 15-second pass publishes the one
+	// writer fallback payload.
 	world.discovery.Readers = nil
 	world.monitor.Hosts["db-0"] = observe.HostCheck{Reachable: false, Err: "down"}
 	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: false, Err: "down"}
-	for pass := 1; pass <= 2; pass++ {
+	for pass := 1; pass <= 3; pass++ {
 		now = now.Add(15 * time.Second)
 		h.reconcile(fmt.Sprintf("reader-missing-%d", pass))
 	}

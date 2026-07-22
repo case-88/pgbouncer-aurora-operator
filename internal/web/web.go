@@ -661,7 +661,6 @@ const statusHTML = `<!doctype html>
       function coordinateState(coordinate) {
         var parts = [value(coordinate.coordinatePhase)];
         if (coordinate.candidate) parts.push('candidate');
-        if (object(coordinate.missing).confirmed) parts.push('missing');
         return parts.join(' / ');
       }
 

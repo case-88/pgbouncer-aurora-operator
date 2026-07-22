@@ -354,8 +354,6 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 		out.Topology.LastDiscovery.ObservedAt = in.Topology.LastDiscovery.ObservedAt.DeepCopy()
 	}
 	out.Topology.Health = copyHealthMap(in.Topology.Health)
-	out.Topology.Streaks.ReaderMissing = copyInt32Map(in.Topology.Streaks.ReaderMissing)
-	out.Topology.Streaks.ReaderMissingSince = copyTimeMap(in.Topology.Streaks.ReaderMissingSince)
 	out.Desired.Writer.Hosts = copyStringSlice(in.Desired.Writer.Hosts)
 	out.Desired.Reader.Hosts = copyStringSlice(in.Desired.Reader.Hosts)
 	if in.Transition.Since != nil {
@@ -389,10 +387,6 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 					output.Candidate.ObservedAt = input.Candidate.ObservedAt.DeepCopy()
 				}
 				output.Candidate.Gate = copyCandidateGate(input.Candidate.Gate)
-			}
-			if input.Missing != nil {
-				missing := *input.Missing
-				output.Missing = &missing
 			}
 			output.WriterRoleGate = copyWriterRoleGate(input.WriterRoleGate)
 		}

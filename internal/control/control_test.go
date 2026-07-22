@@ -822,7 +822,7 @@ func seedEstablishedHealth(s *observe.Snapshot) {
 		since := metav1.NewTime(s.Now.Add(-time.Minute))
 		health[name] = v1alpha1.InstanceHealthStatus{
 			Phase:           v1alpha1.HealthHealthy,
-			RecoveryStreak:  defaultRecoveryThreshold,
+			RecoveryStreak:  defaultHealthyThreshold,
 			RecoveringSince: &since,
 			LastObservedAt:  &observedAt,
 		}
@@ -837,7 +837,7 @@ func readerSnapshot(mutate func(*observe.Snapshot)) observe.Snapshot {
 	// default three-pass threshold so existing missing-flow fixtures stay real.
 	s.Resource = &v1alpha1.PgBouncerAurora{Spec: v1alpha1.PgBouncerAuroraSpec{
 		TopologyPolicy: v1alpha1.TopologyPolicySpec{
-			RecoveryThreshold: 1,
+			HealthyThreshold: 1,
 		},
 	}}
 	s.Published = observe.PublishedObservation{
@@ -994,7 +994,7 @@ func TestReaderAdmissionWaitsForDefaultHealthRecovery(t *testing.T) {
 
 func TestReaderRemovalUsesFreshUnhealthyWithoutDiscoveryCounter(t *testing.T) {
 	s := readerSnapshot(func(s *observe.Snapshot) {
-		s.Resource.Spec.TopologyPolicy = v1alpha1.TopologyPolicySpec{RecoveryThreshold: 1}
+		s.Resource.Spec.TopologyPolicy = v1alpha1.TopologyPolicySpec{HealthyThreshold: 1}
 		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: false, Err: "timeout"}
 	})
 	evidence := DecideEvidence(s)
@@ -1004,9 +1004,6 @@ func TestReaderRemovalUsesFreshUnhealthyWithoutDiscoveryCounter(t *testing.T) {
 		verdict := decideReadersWithHealth(s, evidence, writer.Target, writer, health)
 		if failure < 3 && len(verdict.Removed) != 0 {
 			t.Fatalf("failure %d removed before threshold: %+v", failure, verdict)
-		}
-		if len(verdict.Streaks.ReaderMissing) != 0 {
-			t.Fatalf("health failure must not advance discovery counter: %+v", verdict.Streaks)
 		}
 		if failure == 3 && !reflect.DeepEqual(verdict.Removed, []string{"db-2"}) {
 			t.Fatalf("third failure must remove reader: %+v", verdict)
@@ -1044,7 +1041,7 @@ func TestMonitorOnlyPassPreservesTopologyCache(t *testing.T) {
 
 func TestReaderDurableCacheRetainsDiscoveredCandidateUntilHealthAdmission(t *testing.T) {
 	s := readerSnapshot(func(s *observe.Snapshot) {
-		s.Resource.Spec.TopologyPolicy = v1alpha1.TopologyPolicySpec{RecoveryThreshold: 2}
+		s.Resource.Spec.TopologyPolicy = v1alpha1.TopologyPolicySpec{HealthyThreshold: 2}
 		s.Resource.Status.Topology.Readers = []string{"db-0", "db-2"}
 		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
 		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: true, ReadOnly: true}
@@ -1090,12 +1087,7 @@ func TestReaderDurableCacheRetainsDiscoveredCandidateUntilHealthAdmission(t *tes
 
 func TestReaderDurableCacheDoesNotAdvanceMissingOnRDSOnlyPass(t *testing.T) {
 	s := readerSnapshot(func(s *observe.Snapshot) {
-		firstMissing := metav1.NewTime(s.Now.Add(-time.Second))
 		s.Resource.Status.Topology.Readers = []string{"db-0", "db-2", "db-3"}
-		s.Resource.Status.Topology.Streaks = v1alpha1.StreaksStatus{
-			ReaderMissing:      map[string]int32{"db-3": 1},
-			ReaderMissingSince: map[string]metav1.Time{"db-3": firstMissing},
-		}
 		// The periodic RDS cache predates db-3 and no SQL discovery completed
 		// on this pass. Metadata omission is not a SQL removal observation.
 		s.Discovery = observe.DiscoveryObservation{}
@@ -1113,9 +1105,6 @@ func TestReaderDurableCacheDoesNotAdvanceMissingOnRDSOnlyPass(t *testing.T) {
 	decision := Decide(s)
 	if got, want := decision.Report.Topology.Readers, []string{"db-0", "db-2", "db-3"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("RDS-only pass must retain the durable member: got %v, want %v", got, want)
-	}
-	if got := decision.Report.Topology.Streaks.ReaderMissing["db-3"]; got != 1 {
-		t.Fatalf("RDS-only pass advanced missing count to %d, want 1", got)
 	}
 }
 
@@ -1144,7 +1133,7 @@ func TestReaderDurableCacheRemovesUnpublishedCandidateOnFreshDeleting(t *testing
 
 func TestReaderDurableCacheRemovesUnpublishedCandidateWhenUnhealthy(t *testing.T) {
 	s := readerSnapshot(func(s *observe.Snapshot) {
-		s.Resource.Spec.TopologyPolicy.FailureThreshold = 1
+		s.Resource.Spec.TopologyPolicy.UnhealthyThreshold = 1
 		s.Resource.Status.Topology.Readers = []string{"db-0", "db-2", "db-3"}
 		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
 		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: false, Err: "timeout"}
@@ -1162,12 +1151,8 @@ func TestReaderDurableCacheRemovesUnpublishedCandidateWhenUnhealthy(t *testing.T
 	}
 }
 
-func TestReaderDurableCacheMissingGateRemovesUnpublishedCandidate(t *testing.T) {
+func TestReaderMissingFromDiscoveryKeepsMembership(t *testing.T) {
 	s := readerSnapshot(func(s *observe.Snapshot) {
-		s.Resource.Spec.TopologyPolicy = v1alpha1.TopologyPolicySpec{
-			RemoveAfterMissingCount:   3,
-			RemoveAfterMissingSeconds: 30,
-		}
 		s.Resource.Status.Topology.Readers = []string{"db-0", "db-2", "db-3"}
 		s.Discovery.Readers = []string{"db-0", "db-2"}
 	})
@@ -1175,40 +1160,14 @@ func TestReaderDurableCacheMissingGateRemovesUnpublishedCandidate(t *testing.T) 
 	start := s.Now
 	first := Decide(s)
 	if got, want := first.Report.Topology.Readers, []string{"db-0", "db-2", "db-3"}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("first discovery miss must retain the durable member: got %v, want %v", got, want)
-	}
-	if got := first.Report.Topology.Streaks.ReaderMissing["db-3"]; got != 1 {
-		t.Fatalf("first missing count = %d, want 1", got)
+		t.Fatalf("a discovery miss must retain the healthy member: got %v, want %v", got, want)
 	}
 
 	s.Resource.Status = first.Report
-	s.Now = start.Add(time.Second)
+	s.Now = start.Add(time.Minute)
 	second := Decide(s)
-	s.Resource.Status = second.Report
-	s.Now = start.Add(30 * time.Second)
-	third := Decide(s)
-	if got, want := third.Report.Topology.Readers, []string{"db-0", "db-2"}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("count and duration gate must remove the unpublished member: got %v, want %v", got, want)
-	}
-}
-
-func TestReaderRemovalDefaultsAtThreeSecondDiscoveryCadence(t *testing.T) {
-	s := readerSnapshot(func(s *observe.Snapshot) {
-		s.Discovery.Readers = []string{"db-0"}
-		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true, ReadOnly: true}
-	})
-	start := s.Now
-
-	first := decideReadersOn(s)
-	if first.Streaks.ReaderMissing["db-2"] != 1 || len(first.Removed) != 0 {
-		t.Fatalf("first missing observation must retain the reader: %+v", first)
-	}
-
-	s.Resource.Status.Topology.Streaks = first.Streaks
-	s.Now = start.Add(3 * time.Second)
-	second := decideReadersOn(s)
-	if !reflect.DeepEqual(second.Removed, []string{"db-2"}) {
-		t.Fatalf("the second observation at three seconds must remove the reader: %+v", second)
+	if got, want := second.Report.Topology.Readers, []string{"db-0", "db-2", "db-3"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("a silent replica row alone must never evict a healthy member: got %v, want %v", got, want)
 	}
 }
 
@@ -1458,96 +1417,12 @@ func TestReadersUnconfirmedCandidateNeverJoins(t *testing.T) {
 	}
 }
 
-func TestReadersMissingRequiresCountAndDurationAndResetsOnReturn(t *testing.T) {
-	gone := func(s *observe.Snapshot) {
-		s.Discovery.Readers = []string{"db-0"}
-		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: false}
-	}
-
-	s := readerSnapshot(gone)
-	s.Resource.Spec.TopologyPolicy = v1alpha1.TopologyPolicySpec{
-		RemoveAfterMissingCount:   3,
-		RemoveAfterMissingSeconds: 30,
-	}
-	start := s.Now
-	first := decideReadersOn(s)
-	if first.Streaks.ReaderMissing["db-2"] != 1 || !first.Streaks.ReaderMissingSince["db-2"].Time.Equal(start) {
-		t.Fatalf("first missing fact = %+v", first.Streaks)
-	}
-
-	// Count reaches three before the duration: it must still stay listed.
-	s.Resource.Status.Topology.Streaks = first.Streaks
-	s.Now = start.Add(time.Second)
-	second := decideReadersOn(s)
-	s.Resource.Status.Topology.Streaks = second.Streaks
-	s.Now = start.Add(2 * time.Second)
-	third := decideReadersOn(s)
-	if len(third.Removed) != 0 || third.Streaks.ReaderMissing["db-2"] != 3 {
-		t.Fatalf("count without duration must not remove: %+v", third)
-	}
-
-	// The reader reappears: both durable debounce facts reset.
-	back := readerSnapshot(nil)
-	back.Resource.Spec.TopologyPolicy = s.Resource.Spec.TopologyPolicy
-	back.Resource.Status.Topology.Streaks = third.Streaks
-	back.Now = start.Add(3 * time.Second)
-	returned := decideReadersOn(back)
-	if len(returned.Streaks.ReaderMissing) != 0 || len(returned.Streaks.ReaderMissingSince) != 0 {
-		t.Fatalf("reappearance must reset count and time: %+v", returned.Streaks)
-	}
-
-	// Duration reaches 30 seconds only after a fourth observed miss. The
-	// time gate now passes, so this is the first removal pass.
-	s.Resource.Status.Topology.Streaks = third.Streaks
-	s.Now = start.Add(30 * time.Second)
-	fourth := decideReadersOn(s)
-	if len(fourth.Removed) != 1 || fourth.Removed[0] != "db-2" {
-		t.Fatalf("count and duration together must remove: %+v", fourth)
-	}
-	if !reflect.DeepEqual(fourth.Target.Desired.BackendHosts, []string{"db-0.abc.example"}) {
-		t.Fatalf("hosts = %v", fourth.Target.Desired.BackendHosts)
-	}
-}
-
-func TestReadersMissingDurationSurvivesRestart(t *testing.T) {
-	missing := func(s *observe.Snapshot) {
-		s.Discovery.Readers = []string{"db-0"}
-		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: false}
-	}
-	firstPass := readerSnapshot(missing)
-	firstPass.Resource.Spec.TopologyPolicy = v1alpha1.TopologyPolicySpec{
-		RemoveAfterMissingCount:   3,
-		RemoveAfterMissingSeconds: 30,
-	}
-	start := firstPass.Now
-	first := decideReadersOn(firstPass)
-
-	// A new process has only the CR status. Time alone is insufficient on
-	// its first post-restart pass, but the original timestamp survives.
-	restarted := readerSnapshot(missing)
-	restarted.Resource.Spec.TopologyPolicy = firstPass.Resource.Spec.TopologyPolicy
-	restarted.Resource.Status.Topology.Streaks = first.Streaks
-	restarted.Now = start.Add(31 * time.Second)
-	second := decideReadersOn(restarted)
-	if len(second.Removed) != 0 || second.Streaks.ReaderMissing["db-2"] != 2 ||
-		!second.Streaks.ReaderMissingSince["db-2"].Time.Equal(start) {
-		t.Fatalf("restart must retain the first missing time: %+v", second)
-	}
-
-	restarted.Resource.Status.Topology.Streaks = second.Streaks
-	restarted.Now = start.Add(32 * time.Second)
-	third := decideReadersOn(restarted)
-	if len(third.Removed) != 1 || third.Removed[0] != "db-2" {
-		t.Fatalf("third persisted missing observation must remove: %+v", third)
-	}
-}
-
-func TestReadersUnhealthyListedReaderDoesNotAdvanceDiscoveryMissingCounter(t *testing.T) {
+func TestReadersUnhealthyListedReaderIsRemoved(t *testing.T) {
 	s := readerSnapshot(func(s *observe.Snapshot) {
 		// Still in the topology view, but the one-pass direct health policy
 		// makes it immediately Unhealthy (its failing streak already spans
 		// the demotion duration floor).
-		s.Resource.Spec.TopologyPolicy.FailureThreshold = 1
+		s.Resource.Spec.TopologyPolicy.UnhealthyThreshold = 1
 		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: false, Err: "timeout"}
 		failingSince := metav1.NewTime(s.Now.Add(-defaultUnhealthyAfter - time.Second))
 		s.Resource.Status.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{
@@ -1558,22 +1433,30 @@ func TestReadersUnhealthyListedReaderDoesNotAdvanceDiscoveryMissingCounter(t *te
 	if len(verdict.Removed) != 1 || verdict.Removed[0] != "db-2" {
 		t.Fatalf("fresh Unhealthy reader must be removed: %+v", verdict)
 	}
-	if len(verdict.Streaks.ReaderMissing) != 0 || len(verdict.Streaks.ReaderMissingSince) != 0 {
-		t.Fatalf("direct health failure must not advance discovery-missing streaks: %+v", verdict.Streaks)
-	}
 }
 
 func TestReadersLastRemovalFallsBackToWriter(t *testing.T) {
 	s := readerSnapshot(func(s *observe.Snapshot) {
-		s.Published.Reader.Desired.BackendHosts = []string{"192.0.2.20"}
+		s.Published.Reader.Desired.BackendHosts = []string{"db-0.abc.example"}
+		s.Resource.Spec.TopologyPolicy.UnhealthyThreshold = 1
+		s.Resource.Status.Topology.Readers = []string{"db-0"}
 		s.Discovery.Readers = nil
-		s.Monitor.Hosts["db-0"] = observe.HostCheck{Reachable: false}
+		s.Monitor.Hosts = map[string]observe.HostCheck{"db-0": {Reachable: false, Err: "timeout"}}
 	})
-	start := s.Now
+	failingSince := metav1.NewTime(s.Now.Add(-defaultUnhealthyAfter - time.Second))
+	observedAt := metav1.NewTime(s.Now.Add(-time.Minute))
+	s.Resource.Status.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{
+		"db-0": {Phase: v1alpha1.HealthUnknown, FailureStreak: 1, FailingSince: &failingSince, LastObservedAt: &observedAt},
+	}
+	first := decideReadersOn(s)
+	if len(first.Removed) != 0 {
+		t.Fatalf("the sole reader may not leave before a fresher discovery corroborates: %+v", first)
+	}
+
+	s.Resource.Status.Topology.Health = DecideHealth(s).Status
+	s.Now = s.Now.Add(3 * time.Second)
+	s.Discovery.ObservedAt = s.Now
 	verdict := decideReadersOn(s)
-	s.Resource.Status.Topology.Streaks = verdict.Streaks
-	s.Now = start.Add(3 * time.Second)
-	verdict = decideReadersOn(s)
 	if len(verdict.Removed) != 1 {
 		t.Fatalf("the last reader must still be removable: %+v", verdict)
 	}
@@ -1904,22 +1787,6 @@ func TestEvidenceConflictConditionIsStableAcrossUnchangedPasses(t *testing.T) {
 	}
 }
 
-func TestReaderVerificationTransitionUsesDurableMissingSince(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
-		s.Discovery.Readers = []string{"db-0"}
-		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: false, Err: "timeout"}
-	})
-
-	d := Decide(s)
-	if d.Report.ReaderSet.Phase != v1alpha1.ReaderSetVerifying || d.Report.Transition.Scenario != v1alpha1.TransitionReaderSet {
-		t.Fatalf("reader verification projection = readerSet=%+v transition=%+v", d.Report.ReaderSet, d.Report.Transition)
-	}
-	since := d.Report.Topology.Streaks.ReaderMissingSince["db-2"]
-	if d.Report.Transition.Since == nil || !d.Report.Transition.Since.Time.Equal(since.Time) {
-		t.Fatalf("reader verification must expose first missing fact: transition=%+v streaks=%+v", d.Report.Transition, d.Report.Topology.Streaks)
-	}
-}
-
 func TestFailoverWindowIsNotNormalReaderFallback(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.Discovery.Writer = "db-2"
@@ -1980,7 +1847,7 @@ func TestSoleReaderWaitsForNewerDiscoveryBeforeRemoval(t *testing.T) {
 			observedAt := metav1.NewTime(s.Now.Add(-100 * time.Millisecond))
 			s.Resource.Status.Topology.Health["db-2"] = v1alpha1.InstanceHealthStatus{
 				Phase:          v1alpha1.HealthHealthy,
-				FailureStreak:  defaultFailureThreshold - 1,
+				FailureStreak:  defaultUnhealthyThreshold - 1,
 				FailingSince:   &failingSince,
 				LastObservedAt: &observedAt,
 			}
@@ -2726,8 +2593,8 @@ func TestBlueGreenCommittedWriterWobbleHoldsWire(t *testing.T) {
 
 func TestBlueGreenTargetWriterFailoverRetargetsOnceAndSuppressesOrdinaryFailover(t *testing.T) {
 	s := servingGreenCoordinateFixture(t)
-	s.Resource.Spec.TopologyPolicy.FailureThreshold = 1
-	s.Resource.Spec.TopologyPolicy.RecoveryThreshold = 1
+	s.Resource.Spec.TopologyPolicy.UnhealthyThreshold = 1
+	s.Resource.Spec.TopologyPolicy.HealthyThreshold = 1
 	s.Resource.Spec.TopologyPolicy.UnhealthyAfterSeconds = 1
 	s.Resource.Spec.TopologyPolicy.HealthyAfterSeconds = 1
 	s.BlueGreenTargetDiscovery.Writer = "green-reader"
@@ -4018,11 +3885,11 @@ func TestBlueGreenCanonicalReturnFollowsLatestSQLAfterCheckpoint(t *testing.T) {
 	s.Resource.Status.Topology.Health = nil
 	setMonitorLanesFromMerged(&s)
 	seedEstablishedHealth(&s)
-	blocked := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if blocked.Phase != v1alpha1.BlueGreenWaiting || blocked.Source != "db-1.canonical.example" ||
-		!reflect.DeepEqual(blocked.Target.Desired.BackendHosts, s.Published.Writer.Desired.BackendHosts) ||
-		!reflect.DeepEqual(blocked.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts) {
-		t.Fatalf("a partial canonical topology must hold both published roles: %+v", blocked)
+	subset := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if subset.Phase != v1alpha1.BlueGreenSettling || subset.ReturnMode != v1alpha1.BlueGreenReturnReload ||
+		!reflect.DeepEqual(subset.Target.Desired.BackendHosts, []string{"db-2.canonical.example"}) ||
+		!reflect.DeepEqual(subset.Reader.Desired.BackendHosts, []string{"db-0.canonical.example"}) {
+		t.Fatalf("a dead reader must not hold the return: the healthy subset jumps: %+v", subset)
 	}
 
 	s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
@@ -4394,7 +4261,7 @@ func TestBlueGreenReaderFallsBackToGreenWriterWhenNoGreenReader(t *testing.T) {
 func TestReadersDoNotUseRDSInstanceListAsMembershipSource(t *testing.T) {
 	s := snapshotWith(func(s *observe.Snapshot) {
 		s.Resource = &v1alpha1.PgBouncerAurora{Spec: v1alpha1.PgBouncerAuroraSpec{
-			TopologyPolicy: v1alpha1.TopologyPolicySpec{RecoveryThreshold: 1},
+			TopologyPolicy: v1alpha1.TopologyPolicySpec{HealthyThreshold: 1},
 		}}
 		s.Resource.Spec.Discovery.Port = 5432
 		// SQL discovery failed: no discovery writer/readers/endpoints.
@@ -4511,7 +4378,6 @@ func TestBlueGreenReaderRenameGapHoldsWire(t *testing.T) {
 				CoordinatePhase:  v1alpha1.BlueGreenCoordinateIPVerified,
 				IdentityVerified: true, InRecovery: true,
 				MemberHealth: v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthHealthy, LastObservedAt: &now},
-				Missing:      &v1alpha1.BlueGreenMissingStatus{Count: 3, Since: metav1.NewTime(s.Now.Add(-time.Minute)), Confirmed: true},
 			},
 		}}
 	})
@@ -5052,7 +4918,6 @@ func TestBlueGreenOwnershipFreezesOrdinaryReaderState(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		openWindow(s, "db-1-green.abc.example")
 		s.Resource.Status.Topology.Readers = []string{"db-0"}
-		s.Resource.Status.Topology.Streaks.ReaderMissing = map[string]int32{"db-0": 1}
 		s.Published.Reader.Desired.BackendHosts = []string{"db-0.abc.example"}
 		s.Discovery = observe.DiscoveryObservation{
 			Ran: true, Source: observe.DiscoverySourceLive, Writer: "db-1",
@@ -5062,10 +4927,6 @@ func TestBlueGreenOwnershipFreezesOrdinaryReaderState(t *testing.T) {
 	})
 
 	decision := Decide(s)
-	missing := decision.Report.Topology.Streaks.ReaderMissing["db-0"]
-	if missing != 1 {
-		t.Fatalf("blue/green ownership must freeze the ordinary missing streak, got %d", missing)
-	}
 	if !reflect.DeepEqual(decision.Report.Topology.Readers, []string{"db-0"}) {
 		t.Fatalf("blue/green ownership must preserve durable ordinary reader members: %v", decision.Report.Topology.Readers)
 	}
@@ -5870,7 +5731,7 @@ func TestBlueGreenGreenHealthPersistsAcrossDecisionPasses(t *testing.T) {
 	}
 	rebuildCompatibilityMonitor(&s)
 
-	for pass := int32(1); pass <= defaultFailureThreshold; pass++ {
+	for pass := int32(1); pass <= defaultUnhealthyThreshold; pass++ {
 		decision := Decide(s)
 		status := blueGreenCoordinateMember(t, decision.Report.BlueGreen.Coordinates, v1alpha1.BlueGreenLaneTarget, "green-reader").MemberHealth
 		if status.FailureStreak != pass {
@@ -5963,10 +5824,6 @@ func TestReaderSetActionProjectsOnlyWhenOrdinaryReaderOwnsMutation(t *testing.T)
 	build := func(blueGreenOwns, suppress bool) observe.Snapshot {
 		return writerSnapshot(func(s *observe.Snapshot) {
 			s.Discovery.Readers = []string{"db-0"}
-			s.Resource.Status.Topology.Streaks.ReaderMissing = map[string]int32{"db-2": 1}
-			s.Resource.Status.Topology.Streaks.ReaderMissingSince = map[string]metav1.Time{
-				"db-2": metav1.NewTime(s.Now.Add(-4 * time.Second)),
-			}
 			if blueGreenOwns {
 				openWindow(s, "db-1-green.abc.example")
 				s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
@@ -6215,12 +6072,12 @@ func TestBlueGreenCoordinatesReplacementPersistsCandidateAcrossRestart(t *testin
 	s := blueGreenCoordinateFixture()
 	first := Decide(s)
 	s.Resource.Status = first.Report
-	s.Resource.Spec.TopologyPolicy.RecoveryThreshold = 2
+	s.Resource.Spec.TopologyPolicy.HealthyThreshold = 2
 	s.Resource.Spec.TopologyPolicy.HealthyAfterSeconds = 5
 	s.Now = s.Now.Add(time.Second)
 	controlSnapshot := blueGreenCoordinateFixture()
 	controlSnapshot.Resource.Status = first.Report
-	controlSnapshot.Resource.Spec.TopologyPolicy.RecoveryThreshold = 2
+	controlSnapshot.Resource.Spec.TopologyPolicy.HealthyThreshold = 2
 	controlSnapshot.Resource.Spec.TopologyPolicy.HealthyAfterSeconds = 5
 	controlSnapshot.Now = s.Now
 	controlDecision := Decide(controlSnapshot)
@@ -6246,7 +6103,7 @@ func TestBlueGreenCoordinatesReplacementPersistsCandidateAcrossRestart(t *testin
 	// vote must continue the same gate rather than use the cold-start shortcut.
 	restarted := blueGreenCoordinateFixture()
 	restarted.Resource.Status = firstVote.Report
-	restarted.Resource.Spec.TopologyPolicy.RecoveryThreshold = 2
+	restarted.Resource.Spec.TopologyPolicy.HealthyThreshold = 2
 	restarted.Resource.Spec.TopologyPolicy.HealthyAfterSeconds = 5
 	restarted.Now = s.Now.Add(6 * time.Second)
 	setTargetCoordinateCheck(&restarted, "green-writer", observe.HostCheck{
@@ -6343,7 +6200,7 @@ func TestBlueGreenCoordinatesKeepMemberHealthSeparateFromActiveAddress(t *testin
 	s := blueGreenCoordinateFixture()
 	first := Decide(s)
 	s.Resource.Status = first.Report
-	s.Resource.Spec.TopologyPolicy.FailureThreshold = 1
+	s.Resource.Spec.TopologyPolicy.UnhealthyThreshold = 1
 	s.Resource.Spec.TopologyPolicy.UnhealthyAfterSeconds = 1
 	s.Now = s.Now.Add(time.Second)
 	setTargetCoordinateCheck(&s, "green-reader", observe.HostCheck{
@@ -6368,7 +6225,7 @@ func TestBlueGreenCoordinatesAdvanceCandidateWhileActiveRemainsHealthy(t *testin
 	s := blueGreenCoordinateFixture()
 	initial := Decide(s)
 	s.Resource.Status = initial.Report
-	s.Resource.Spec.TopologyPolicy.RecoveryThreshold = 2
+	s.Resource.Spec.TopologyPolicy.HealthyThreshold = 2
 	s.Resource.Spec.TopologyPolicy.HealthyAfterSeconds = 5
 	s.Now = s.Now.Add(time.Second)
 	setTargetCoordinateCheck(&s, "green-writer", observe.HostCheck{
@@ -6485,7 +6342,7 @@ func TestBlueGreenCoordinatesDropFailedCandidateWithoutTouchingActive(t *testing
 	s := blueGreenCoordinateFixture()
 	initial := Decide(s)
 	s.Resource.Status = initial.Report
-	s.Resource.Spec.TopologyPolicy.FailureThreshold = 2
+	s.Resource.Spec.TopologyPolicy.UnhealthyThreshold = 2
 	s.Resource.Spec.TopologyPolicy.UnhealthyAfterSeconds = 5
 	s.Now = s.Now.Add(time.Second)
 	setTargetCoordinateCheck(&s, "green-writer", observe.HostCheck{
@@ -6522,16 +6379,11 @@ func TestBlueGreenCoordinatesDropFailedCandidateWithoutTouchingActive(t *testing
 
 func TestBlueGreenTargetReaderOnePassMissingHoldsCoordinateAndWire(t *testing.T) {
 	s := servingGreenCoordinateFixture(t)
-	s.Resource.Spec.TopologyPolicy.RemoveAfterMissingCount = 2
-	s.Resource.Spec.TopologyPolicy.RemoveAfterMissingSeconds = 3
 	s.BlueGreenTargetDiscovery.Readers = nil
 	delete(s.BlueGreenTargetDiscovery.Endpoints, "green-reader")
 
 	missing := Decide(s)
-	reader := blueGreenCoordinateMember(t, missing.Report.BlueGreen.Coordinates, v1alpha1.BlueGreenLaneTarget, "green-reader")
-	if reader.Missing == nil || reader.Missing.Count != 1 {
-		t.Fatalf("the first successful SQL omission must open one durable missing vote: %+v", reader.Missing)
-	}
+	blueGreenCoordinateMember(t, missing.Report.BlueGreen.Coordinates, v1alpha1.BlueGreenLaneTarget, "green-reader")
 	if got, want := missing.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts; !reflect.DeepEqual(got, want) {
 		t.Fatalf("one omission changed the published reader wire: got=%v want=%v", got, want)
 	}
@@ -6541,73 +6393,15 @@ func TestBlueGreenTargetReaderOnePassMissingHoldsCoordinateAndWire(t *testing.T)
 	s.BlueGreenTargetDiscovery.Readers = []string{"green-reader"}
 	s.BlueGreenTargetDiscovery.Endpoints["green-reader"] = "green-reader.example"
 	reappeared := Decide(s)
-	reader = blueGreenCoordinateMember(t, reappeared.Report.BlueGreen.Coordinates, v1alpha1.BlueGreenLaneTarget, "green-reader")
-	if reader.Missing != nil {
-		t.Fatalf("a live SQL reappearance must cancel only the missing gate: %+v", reader.Missing)
-	}
+	blueGreenCoordinateMember(t, reappeared.Report.BlueGreen.Coordinates, v1alpha1.BlueGreenLaneTarget, "green-reader")
 	if got, want := reappeared.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts; !reflect.DeepEqual(got, want) {
 		t.Fatalf("missing cancellation republished the reader wire: got=%v want=%v", got, want)
 	}
 }
 
-func TestBlueGreenTargetReaderConfirmedMissingFallsBackAndRecoversOnce(t *testing.T) {
-	s := servingGreenCoordinateFixture(t)
-	s.Resource.Spec.TopologyPolicy.RemoveAfterMissingCount = 2
-	s.Resource.Spec.TopologyPolicy.RemoveAfterMissingSeconds = 1
-	s.Resource.Spec.TopologyPolicy.RecoveryThreshold = 1
-	s.Resource.Spec.TopologyPolicy.HealthyAfterSeconds = 1
-	s.BlueGreenTargetDiscovery.Readers = nil
-	delete(s.BlueGreenTargetDiscovery.Endpoints, "green-reader")
-
-	first := Decide(s)
-	s.Resource.Status = first.Report
-	s.Now = s.Now.Add(2 * time.Second)
-	confirmed := Decide(s)
-	reader := blueGreenCoordinateMember(t, confirmed.Report.BlueGreen.Coordinates, v1alpha1.BlueGreenLaneTarget, "green-reader")
-	if reader.Missing == nil || !reader.Missing.Confirmed || reader.Missing.Count != 2 {
-		t.Fatalf("count and duration must confirm the missing reader: %+v", reader.Missing)
-	}
-	if got := confirmed.Reader.Desired.BackendHosts; !reflect.DeepEqual(got, []string{"10.0.1.11"}) {
-		t.Fatalf("the last missing reader must fall back to the verified writer once: %v", got)
-	}
-
-	s.Resource.Status = confirmed.Report
-	s.Published.Reader.Desired = confirmed.Reader.Desired
-	s.Now = s.Now.Add(100 * time.Millisecond)
-	s.BlueGreenTargetDiscovery.Readers = []string{"green-reader"}
-	s.BlueGreenTargetDiscovery.Endpoints["green-reader"] = "green-reader.example"
-	delete(s.BlueGreenTargetMonitor.Hosts, "green-reader")
-	rebuildCompatibilityMonitor(&s)
-	rediscovered := Decide(s)
-	reader = blueGreenCoordinateMember(t, rediscovered.Report.BlueGreen.Coordinates, v1alpha1.BlueGreenLaneTarget, "green-reader")
-	if reader.Missing != nil || reader.MemberHealth.Phase == v1alpha1.HealthHealthy {
-		t.Fatalf("rediscovery must clear missing but require health recovery: %+v", reader)
-	}
-	if got := rediscovered.Reader.Desired.BackendHosts; !reflect.DeepEqual(got, s.Published.Reader.Desired.BackendHosts) {
-		t.Fatalf("rediscovery without a probe republished the reader wire: got=%v published=%v", got, s.Published.Reader.Desired.BackendHosts)
-	}
-
-	s.Resource.Status = rediscovered.Report
-	s.BlueGreenTargetMonitor.Hosts["green-reader"] = observe.HostCheck{
-		Reachable: true, ReadOnly: true, InRecovery: true, Identity: "green-reader",
-		Address: "10.0.1.10", Port: 5432, AddressVerified: true,
-	}
-	rebuildCompatibilityMonitor(&s)
-	firstRecovery := Decide(s)
-	if got := firstRecovery.Reader.Desired.BackendHosts; !reflect.DeepEqual(got, s.Published.Reader.Desired.BackendHosts) {
-		t.Fatalf("the first recovery vote republished the reader wire: got=%v published=%v", got, s.Published.Reader.Desired.BackendHosts)
-	}
-	s.Resource.Status = firstRecovery.Report
-	s.Now = s.Now.Add(2 * time.Second)
-	recovered := Decide(s)
-	if got := recovered.Reader.Desired.BackendHosts; !reflect.DeepEqual(got, []string{"10.0.1.10"}) {
-		t.Fatalf("the recovered reader must leave writer fallback exactly once: %v", got)
-	}
-}
-
 func TestBlueGreenTargetReaderReplacementCommitsReadyCandidate(t *testing.T) {
 	s := servingGreenCoordinateFixture(t)
-	s.Resource.Spec.TopologyPolicy.RecoveryThreshold = 2
+	s.Resource.Spec.TopologyPolicy.HealthyThreshold = 2
 	s.Resource.Spec.TopologyPolicy.HealthyAfterSeconds = 1
 	active := observe.HostCheck{
 		Reachable: true, ReadOnly: true, InRecovery: true, Identity: "green-reader",
@@ -6641,7 +6435,6 @@ func TestBlueGreenTargetReaderReplacementCommitsReadyCandidate(t *testing.T) {
 
 func TestBlueGreenCachedTargetPassDoesNotAdvanceMissingOrRoleGates(t *testing.T) {
 	s := servingGreenCoordinateFixture(t)
-	s.Resource.Spec.TopologyPolicy.RemoveAfterMissingCount = 3
 	s.BlueGreenTargetDiscovery.Readers = nil
 	delete(s.BlueGreenTargetDiscovery.Endpoints, "green-reader")
 	live := Decide(s)
@@ -6662,8 +6455,8 @@ func TestBlueGreenCachedTargetPassDoesNotAdvanceMissingOrRoleGates(t *testing.T)
 
 func TestBlueGreenTargetWriterHandoffUsesRoleGatesNotPhysicalFailure(t *testing.T) {
 	s := servingGreenCoordinateFixture(t)
-	s.Resource.Spec.TopologyPolicy.FailureThreshold = 1
-	s.Resource.Spec.TopologyPolicy.RecoveryThreshold = 1
+	s.Resource.Spec.TopologyPolicy.UnhealthyThreshold = 1
+	s.Resource.Spec.TopologyPolicy.HealthyThreshold = 1
 	s.Resource.Spec.TopologyPolicy.UnhealthyAfterSeconds = 1
 	s.Resource.Spec.TopologyPolicy.HealthyAfterSeconds = 1
 	s.BlueGreenTargetDiscovery.Writer = "green-reader"
@@ -6726,8 +6519,8 @@ func TestBlueGreenWriterRenameGapDoesNotProposeCoordinateChange(t *testing.T) {
 
 func TestBlueGreenSameNameWriterReplacementCommitsReadyCandidate(t *testing.T) {
 	s := servingGreenCoordinateFixture(t)
-	s.Resource.Spec.TopologyPolicy.FailureThreshold = 2
-	s.Resource.Spec.TopologyPolicy.RecoveryThreshold = 2
+	s.Resource.Spec.TopologyPolicy.UnhealthyThreshold = 2
+	s.Resource.Spec.TopologyPolicy.HealthyThreshold = 2
 	s.Resource.Spec.TopologyPolicy.UnhealthyAfterSeconds = 1
 	s.Resource.Spec.TopologyPolicy.HealthyAfterSeconds = 1
 	oldWriter := observe.HostCheck{
@@ -6769,8 +6562,8 @@ func TestBlueGreenPreparedWriterReplacementAdvancesCoordinateWithoutPublishing(t
 	s := blueGreenStartSnapshotFixture()
 	initial := Decide(s)
 	s.Resource.Status = initial.Report
-	s.Resource.Spec.TopologyPolicy.FailureThreshold = 1
-	s.Resource.Spec.TopologyPolicy.RecoveryThreshold = 1
+	s.Resource.Spec.TopologyPolicy.UnhealthyThreshold = 1
+	s.Resource.Spec.TopologyPolicy.HealthyThreshold = 1
 	s.Resource.Spec.TopologyPolicy.UnhealthyAfterSeconds = 1
 	s.Resource.Spec.TopologyPolicy.HealthyAfterSeconds = 1
 	oldWriter := observe.HostCheck{
@@ -6800,7 +6593,7 @@ func TestBlueGreenPreparedWriterReplacementAdvancesCoordinateWithoutPublishing(t
 
 func TestBlueGreenSameNameWriterReplacementSplitBrainHolds(t *testing.T) {
 	s := servingGreenCoordinateFixture(t)
-	s.Resource.Spec.TopologyPolicy.RecoveryThreshold = 1
+	s.Resource.Spec.TopologyPolicy.HealthyThreshold = 1
 	s.Resource.Spec.TopologyPolicy.HealthyAfterSeconds = 0
 	oldWriter := observe.HostCheck{
 		Reachable: true, Identity: "green-writer",
@@ -6872,12 +6665,10 @@ func TestBlueGreenMonitorSignalsStayWithinTheirLanes(t *testing.T) {
 
 func TestBlueGreenMissingOldWriterAdvancesRoleLossGate(t *testing.T) {
 	s := servingGreenCoordinateFixture(t)
-	s.Resource.Spec.TopologyPolicy.FailureThreshold = 3
-	s.Resource.Spec.TopologyPolicy.RecoveryThreshold = 1
+	s.Resource.Spec.TopologyPolicy.UnhealthyThreshold = 3
+	s.Resource.Spec.TopologyPolicy.HealthyThreshold = 1
 	s.Resource.Spec.TopologyPolicy.UnhealthyAfterSeconds = 3
 	s.Resource.Spec.TopologyPolicy.HealthyAfterSeconds = 1
-	s.Resource.Spec.TopologyPolicy.RemoveAfterMissingCount = 1
-	s.Resource.Spec.TopologyPolicy.RemoveAfterMissingSeconds = 1
 	s.BlueGreenTargetDiscovery.Writer = "green-reader"
 	s.BlueGreenTargetDiscovery.Readers = nil
 	s.BlueGreenTargetMonitor.Hosts["green-writer"] = observe.HostCheck{
@@ -6892,7 +6683,7 @@ func TestBlueGreenMissingOldWriterAdvancesRoleLossGate(t *testing.T) {
 
 	first := Decide(s)
 	oldWriter := blueGreenCoordinateMember(t, first.Report.BlueGreen.Coordinates, v1alpha1.BlueGreenLaneTarget, "green-writer")
-	if oldWriter.Missing == nil || oldWriter.Missing.Confirmed || oldWriter.WriterRoleGate.NonWritableStreak != 1 {
+	if oldWriter.WriterRoleGate.NonWritableStreak != 1 {
 		t.Fatalf("a missing committed writer must retain its probe and start the role-loss gate: %+v", oldWriter)
 	}
 
@@ -6900,8 +6691,8 @@ func TestBlueGreenMissingOldWriterAdvancesRoleLossGate(t *testing.T) {
 	s.Now = s.Now.Add(2 * time.Second)
 	second := Decide(s)
 	oldWriter = blueGreenCoordinateMember(t, second.Report.BlueGreen.Coordinates, v1alpha1.BlueGreenLaneTarget, "green-writer")
-	if oldWriter.Missing == nil || !oldWriter.Missing.Confirmed || oldWriter.WriterRoleGate.NonWritableStreak != 2 {
-		t.Fatalf("missing may confirm before the independent role-loss gate: %+v", oldWriter)
+	if oldWriter.WriterRoleGate.NonWritableStreak != 2 {
+		t.Fatalf("the role-loss gate must keep advancing while the writer is unlisted: %+v", oldWriter)
 	}
 	if second.Writer.Publish && reflect.DeepEqual(second.Writer.Desired.BackendHosts, []string{"10.0.1.10"}) {
 		t.Fatalf("writer handoff must wait for the slower role-loss gate: %+v", second.Writer)
@@ -6918,8 +6709,8 @@ func TestBlueGreenMissingOldWriterAdvancesRoleLossGate(t *testing.T) {
 
 func TestBlueGreenCompletionPreemptsTargetWriterHandoff(t *testing.T) {
 	s := servingGreenCoordinateFixture(t)
-	s.Resource.Spec.TopologyPolicy.FailureThreshold = 1
-	s.Resource.Spec.TopologyPolicy.RecoveryThreshold = 1
+	s.Resource.Spec.TopologyPolicy.UnhealthyThreshold = 1
+	s.Resource.Spec.TopologyPolicy.HealthyThreshold = 1
 	s.Resource.Spec.TopologyPolicy.UnhealthyAfterSeconds = 1
 	s.Resource.Spec.TopologyPolicy.HealthyAfterSeconds = 1
 	s.BlueGreenTargetDiscovery.Writer = "green-reader"

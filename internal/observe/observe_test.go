@@ -587,7 +587,7 @@ func TestParseReplicaRowsDropsStaleRows(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	rows := []replicaRow{
 		{ServerID: "db-1", SessionID: masterSessionID, LastUpdate: now},
-		{ServerID: "db-old", SessionID: "session-x", LastUpdate: now.Add(-2 * time.Minute)},
+		{ServerID: "db-old", SessionID: "session-x", LastUpdate: now.Add(-6 * time.Minute)},
 	}
 	got := parseReplicaRows(rows, "db-1", "abc.example", 5432, now)
 	if len(got.Readers) != 0 {
@@ -1598,10 +1598,9 @@ func TestPlanGreenProbesIncludesAllTargetMembersInFastPass(t *testing.T) {
 	}
 }
 
-func TestPlanGreenProbesRetainsPendingMissingUntilRediscovered(t *testing.T) {
+func TestPlanGreenProbesKeepsOmittedMemberObserved(t *testing.T) {
 	cr := rdsTestResource()
 	setTargetDiscoveryCheckpoint(cr, "g-writer", nil, map[string]string{"g-writer": "g-writer.example"})
-	missingSince := metav1.NewTime(time.Unix(1752300000, 0))
 	cr.Status.BlueGreen.Coordinates = &v1alpha1.BlueGreenCoordinateSetStatus{Members: []v1alpha1.BlueGreenMemberCoordinateStatus{
 		{
 			DeploymentIdentifier: "bgd-probe-1",
@@ -1612,41 +1611,15 @@ func TestPlanGreenProbesRetainsPendingMissingUntilRediscovered(t *testing.T) {
 			Port:                 5432,
 			ActiveCoordinate:     "10.0.0.42",
 			CoordinatePhase:      v1alpha1.BlueGreenCoordinateIPVerified,
-			Missing:              &v1alpha1.BlueGreenMissingStatus{Count: 1, Since: missingSince},
 		},
 	}}
 
+	// A live SQL omission never drops the probe target: health, not the
+	// discovery listing, decides the member's fate.
 	plan := planGreenProbes(cr, MonitorScopeFull)
 	reader, found := plan.probes["g-reader"]
 	if !found || reader.ip != "10.0.0.42" || reader.dns != "g-reader.example" {
-		t.Fatalf("pending missing member must retain direct and DNS probes: %+v", plan.probes)
-	}
-
-	cr.Status.BlueGreen.Coordinates.Members[0].Missing.Confirmed = true
-	plan = planGreenProbes(cr, MonitorScopeFull)
-	if _, found := plan.probes["g-reader"]; found {
-		t.Fatalf("confirmed missing member must stop probing until SQL rediscovers it: %+v", plan.probes)
-	}
-
-	cr.Status.BlueGreen.CommittedCoordinate = "10.0.0.42"
-	plan = planGreenProbes(cr, MonitorScopeFull)
-	if _, found := plan.probes["g-reader"]; !found {
-		t.Fatalf("confirmed missing committed writer must keep probing until handoff: %+v", plan.probes)
-	}
-
-	cr.Status.BlueGreen.CommittedCoordinate = "10.0.0.99"
-	plan = planGreenProbes(cr, MonitorScopeFull)
-	if _, found := plan.probes["g-reader"]; found {
-		t.Fatalf("old writer probe must stop after the committed coordinate changes: %+v", plan.probes)
-	}
-
-	setTargetDiscoveryCheckpoint(cr, "g-writer", []string{"g-reader"}, map[string]string{
-		"g-writer": "g-writer.example",
-		"g-reader": "g-reader.example",
-	})
-	plan = planGreenProbes(cr, MonitorScopeFull)
-	if _, found := plan.probes["g-reader"]; !found {
-		t.Fatalf("rediscovered member must remain in the target probe set: %+v", plan.probes)
+		t.Fatalf("omitted member must retain direct and DNS probes: %+v", plan.probes)
 	}
 }
 

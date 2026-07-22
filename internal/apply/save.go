@@ -153,7 +153,6 @@ func applyControlCheckpoint(current v1alpha1.PgBouncerAuroraStatus, checkpoint c
 	next := current
 	next.Topology.LastDiscovery = checkpoint.LastDiscovery
 	next.Topology.Health = checkpoint.Health
-	next.Topology.Streaks = checkpoint.Streaks
 
 	// Display phases belong to SaveAppliedStatus and advance only after side
 	// effects succeed; the checkpoint owns the remaining durable facts.

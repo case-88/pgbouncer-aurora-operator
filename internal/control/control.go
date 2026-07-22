@@ -216,9 +216,6 @@ func selectTopologyTransition(writer WriterVerdict, readers ReaderVerdict, reade
 		transition.Scenario = v1alpha1.TransitionReaderSet
 		transition.Phase = string(readerSet.Phase)
 		transition.Reason = readerSetTransitionReason(readerSet.Phase)
-		if readerSet.Phase == v1alpha1.ReaderSetVerifying {
-			transition.StartedAt = earliestMissingSince(readers.Streaks.ReaderMissingSince)
-		}
 		transition.InProgress = true
 	}
 	return transition
