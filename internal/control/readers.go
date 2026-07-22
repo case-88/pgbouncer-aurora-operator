@@ -160,6 +160,10 @@ func healthStateChanged(previous, next v1alpha1.InstanceHealthStatus) bool {
 		previous.RecoveryStreak != next.RecoveryStreak
 }
 
+// shouldRefreshHealthTimestamp is quantized to a shared boundary: every
+// record the pass observed refreshes together in the first pass after each
+// boundary. Per-record clocks would smear one status write per record
+// across the whole interval; one boundary coalesces them into one write.
 func shouldRefreshHealthTimestamp(previous *metav1.Time, now time.Time, interval time.Duration) bool {
 	if previous == nil {
 		return true
@@ -167,7 +171,7 @@ func shouldRefreshHealthTimestamp(previous *metav1.Time, now time.Time, interval
 	if interval <= 0 {
 		interval = 10 * time.Second
 	}
-	return !now.Before(previous.Time) && now.Sub(previous.Time) >= interval
+	return !now.Before(previous.Time) && now.Truncate(interval).After(previous.Time.Truncate(interval))
 }
 
 func (v HealthVerdict) Healthy(s observe.Snapshot, name string) bool {

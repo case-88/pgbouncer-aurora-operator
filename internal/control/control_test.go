@@ -7269,3 +7269,18 @@ func TestBlueGreenReturnUnprobedPassNeverExcludesAsDead(t *testing.T) {
 		t.Fatalf("an unprobed pass must hold as unresolved, never exclude as dead: %+v", verdict.Reader)
 	}
 }
+
+func TestHealthTimestampRefreshSharesOneBoundary(t *testing.T) {
+	interval := 10 * time.Second
+	base := time.Date(2026, 7, 22, 12, 0, 0, 0, time.UTC)
+	a := metav1.NewTime(base.Add(2 * time.Second))
+	b := metav1.NewTime(base.Add(7 * time.Second))
+	within := base.Add(9 * time.Second)
+	if shouldRefreshHealthTimestamp(&a, within, interval) || shouldRefreshHealthTimestamp(&b, within, interval) {
+		t.Fatal("no record refreshes inside the boundary bucket")
+	}
+	after := base.Add(10*time.Second + 500*time.Millisecond)
+	if !shouldRefreshHealthTimestamp(&a, after, interval) || !shouldRefreshHealthTimestamp(&b, after, interval) {
+		t.Fatal("every record observed by the pass must refresh together after the boundary")
+	}
+}
