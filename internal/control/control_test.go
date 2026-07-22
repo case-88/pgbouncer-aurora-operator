@@ -3883,7 +3883,7 @@ func TestBlueGreenCanonicalReturnFollowsLatestSQLAfterCheckpoint(t *testing.T) {
 		"db-0":                 {Reachable: true, ReadOnly: true, InRecovery: true},
 		"db-1":                 {Reachable: false},
 		"db-2":                 {Reachable: true},
-		clusterReaderProbeName: {Reachable: true, InRecovery: true, Identity: "db-0"},
+		clusterReaderProbeName: {Reachable: true, InRecovery: true, Identity: "db-0", Address: "192.0.2.20", Port: 5432},
 	}}
 	s.Resource.Status.Topology.Health = nil
 	setMonitorLanesFromMerged(&s)
@@ -7251,9 +7251,9 @@ func TestBlueGreenPartialVerificationHoldsWholeGroup(t *testing.T) {
 // death: even a durably Unhealthy record for that name must classify as
 // unresolved and hold, not as an exclusion that would jump without the
 // living member.
-// A name durably Unhealthy but observed by NO probe this pass must hold
-// as unresolved — only a fresh probe reconfirming the failure may exclude
-// a member as dead.
+// A durably Unhealthy sole reader resolves the restored group to empty,
+// and an empty group under a reader-answering endpoint holds: the durable
+// law alone classifies, and the hold protects the served wire.
 func TestBlueGreenReturnUnprobedPassNeverExcludesAsDead(t *testing.T) {
 	s := canonicalReturnSnapshot(t)
 	deadSince := metav1.NewTime(s.Now.Add(-time.Minute))
@@ -7282,5 +7282,23 @@ func TestHealthTimestampRefreshSharesOneBoundary(t *testing.T) {
 	after := base.Add(10*time.Second + 500*time.Millisecond)
 	if !shouldRefreshHealthTimestamp(&a, after, interval) || !shouldRefreshHealthTimestamp(&b, after, interval) {
 		t.Fatal("every record observed by the pass must refresh together after the boundary")
+	}
+}
+
+// The reader endpoint answering from an address the wire never served is
+// the old world still routing: the name jump holds even when every
+// restored name is durably Healthy.
+func TestBlueGreenReturnHoldsWhileReaderEndpointAnswersUnservedAddress(t *testing.T) {
+	s := canonicalReturnSnapshot(t)
+	check := s.Monitor.Hosts[clusterReaderProbeName]
+	check.Address = "203.0.113.9"
+	s.Monitor.Hosts[clusterReaderProbeName] = check
+	s.SourceMonitor.Hosts[clusterReaderProbeName] = check
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if !reflect.DeepEqual(verdict.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts) {
+		t.Fatalf("an unserved answering address must hold the published reader wire: %+v", verdict.Reader.Desired.BackendHosts)
+	}
+	if verdict.Phase == v1alpha1.BlueGreenCompleted {
+		t.Fatalf("the window cannot close before the held jump: %+v", verdict.Phase)
 	}
 }

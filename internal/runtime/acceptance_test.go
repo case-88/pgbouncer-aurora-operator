@@ -1220,7 +1220,7 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, Address: "192.0.2.10", Port: 5432}
 	world.monitor.Hosts["db-0"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
 	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
-	world.monitor.Hosts["cluster:reader"] = observe.HostCheck{Reachable: true, InRecovery: true, Identity: "db-0"}
+	world.monitor.Hosts["cluster:reader"] = observe.HostCheck{Reachable: true, InRecovery: true, Identity: "db-0", Address: "192.0.2.20", Port: 5432}
 	h.setNow(time.Unix(1752300010, 0))
 	h.reconcile("completion-observed")
 	h.setNow(time.Unix(1752300011, 0))
@@ -1508,7 +1508,7 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true, Address: "192.0.2.12", Port: 5432}
 	world.monitor.Hosts["db-0"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
 	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
-	world.monitor.Hosts["cluster:reader"] = observe.HostCheck{Reachable: true, InRecovery: true, Identity: "db-0"}
+	world.monitor.Hosts["cluster:reader"] = observe.HostCheck{Reachable: true, InRecovery: true, Identity: "db-0", Address: "192.0.2.10", Port: 5432}
 	h.setNow(time.Unix(1752300050, 0))
 	h.reconcile("completion-observed")
 	record("completion-observed")
@@ -1971,7 +1971,7 @@ func TestAcceptanceSourceReturnRequiresBothSourcesComplete(t *testing.T) {
 	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, Address: "192.0.2.10", Port: 5432}
 	world.monitor.Hosts["db-0"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
 	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
-	world.monitor.Hosts["cluster:reader"] = observe.HostCheck{Reachable: true, InRecovery: true, Identity: "db-0"}
+	world.monitor.Hosts["cluster:reader"] = observe.HostCheck{Reachable: true, InRecovery: true, Identity: "db-0", Address: "192.0.2.20", Port: 5432}
 	h.setNow(time.Unix(1752300010, 0))
 	h.reconcile("completion-observed")
 	h.setNow(time.Unix(1752300011, 0))

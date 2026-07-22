@@ -19,6 +19,7 @@
 package control
 
 import (
+	"net"
 	"regexp"
 	"slices"
 	"sort"
@@ -2191,12 +2192,14 @@ func checkedSourceReturnTargets(s observe.Snapshot, health HealthVerdict) (RoleT
 // returnReaderTarget is the whole reader return in one decision, from
 // durable inputs only — the post-completion checkpoint and the floored
 // health verdicts — so a restart replays the exact same answer. Two proofs,
-// one jump: the reader endpoint (cluster-ro) must answer, and every
-// restored reader name must have resolved — durably Healthy (it joins) or
-// durably Unhealthy (it is excluded). Anything unresolved holds the
-// published green wire whole: what lags after a switchover is name
-// propagation, not the instances, and reads keep flowing on the healthy
-// IPs. A writer answering the reader endpoint is conclusive only when the
+// one jump. First, the reader endpoint (cluster-ro) must answer from a
+// coordinate the wire is already serving: the cluster endpoints are the
+// owner-designated proof that AWS finished the endpoint handoff, so an
+// answer from anywhere else means the old world is still routing. Second,
+// every restored reader name must have resolved by the durable health law
+// alone — Healthy joins, Unhealthy is excluded, anything else holds the
+// published green wire whole; reads keep flowing on the healthy IPs. A
+// writer answering the reader endpoint is conclusive only when the
 // restored group resolved to nothing — the true no-reader cluster. An
 // extra reload onto the writer is never free: a reconnect storm, skewed
 // balancing, and load on the busiest backend.
@@ -2211,13 +2214,11 @@ func returnReaderTarget(s observe.Snapshot, checkpoint v1alpha1.DiscoveryStatus,
 		if name == "" || name == checkpoint.Writer || checkpoint.Endpoints[name] == "" {
 			continue
 		}
-		check, checked := s.SourceMonitor.Hosts[name]
 		switch {
 		case health.Healthy(s, name):
 			restored[name] = checkpoint.Endpoints[name]
-		case health.Unhealthy(s, name) && checked && !check.Reachable:
-			// Confirmedly dead, reconfirmed by this pass's own failed probe.
-			// An unprobed pass proves nothing and holds as unresolved.
+		case health.Unhealthy(s, name):
+			// Confirmedly dead: the durable law resolved it out.
 		default:
 			unresolved = true
 		}
@@ -2231,7 +2232,58 @@ func returnReaderTarget(s observe.Snapshot, checkpoint v1alpha1.DiscoveryStatus,
 	if unresolved || len(restored) == 0 {
 		return keepPublished(s.Published.Reader), false
 	}
-	return readerTargetFromHosts(s, sortedHosts(restored), writer), true
+	target := readerTargetFromHosts(s, sortedHosts(restored), writer)
+	if slices.Equal(s.Published.Reader.Desired.BackendHosts, target.Desired.BackendHosts) {
+		// The jump already happened; replaying the same answer settles it.
+		return target, true
+	}
+	if servingReaderCoordinates(s) && !publishedReaderAddress(s, answer.Address) {
+		return keepPublished(s.Published.Reader), false
+	}
+	return target, true
+}
+
+// servingReaderCoordinates reports whether the reader wire serves its own
+// coordinates right now. A writer-fallback wire — the single committed
+// coordinate standing in for a no-reader cluster — has nothing to compare
+// an answering address against.
+func servingReaderCoordinates(s observe.Snapshot) bool {
+	serving := s.Published.Reader.Desired.BackendHosts
+	if len(serving) == 0 {
+		return false
+	}
+	if s.Resource != nil && len(serving) == 1 {
+		host := serving[0]
+		if published, _, err := net.SplitHostPort(host); err == nil {
+			host = published
+		}
+		committed := s.Resource.Status.BlueGreen.CommittedCoordinate
+		if published, _, err := net.SplitHostPort(committed); err == nil {
+			committed = published
+		}
+		if committed != "" && host == committed {
+			return false
+		}
+	}
+	return true
+}
+
+// publishedReaderAddress reports whether the answering address is one the
+// reader wire is serving right now — the group-level fact that the reader
+// endpoint reached the switched world, with no per-member mapping.
+func publishedReaderAddress(s observe.Snapshot, address string) bool {
+	if address == "" {
+		return false
+	}
+	for _, host := range s.Published.Reader.Desired.BackendHosts {
+		if published, _, err := net.SplitHostPort(host); err == nil {
+			host = published
+		}
+		if host == address {
+			return true
+		}
+	}
+	return false
 }
 
 func sourceTopologyChangedThisPass(s observe.Snapshot) bool {
