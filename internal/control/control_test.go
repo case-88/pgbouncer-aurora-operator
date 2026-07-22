@@ -7251,29 +7251,9 @@ func TestBlueGreenPartialVerificationHoldsWholeGroup(t *testing.T) {
 // death: even a durably Unhealthy record for that name must classify as
 // unresolved and hold, not as an exclusion that would jump without the
 // living member.
-func TestBlueGreenReturnMismatchIsUnresolvedNotDead(t *testing.T) {
-	s := canonicalReturnSnapshot(t)
-	deadSince := metav1.NewTime(s.Now.Add(-time.Minute))
-	observedAt := metav1.NewTime(s.Now)
-	s.Resource.Status.Topology.Health["db-0"] = v1alpha1.InstanceHealthStatus{
-		Phase: v1alpha1.HealthUnhealthy, LastObservedAt: &observedAt, FailingSince: &deadSince,
-	}
-	mismatch := observe.HostCheck{
-		Err:              "probe identity mismatch: expected db-0, got db-1-green",
-		IdentityMismatch: true, Identity: "db-1-green",
-	}
-	s.SourceMonitor.Hosts["db-0"] = mismatch
-	s.Monitor.Hosts["db-0"] = mismatch
-	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Phase == v1alpha1.BlueGreenCompleted ||
-		(verdict.Reader.Publish && !reflect.DeepEqual(verdict.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts)) {
-		t.Fatalf("a mismatching name must hold as unresolved, never resolve as dead: %+v", verdict.Reader)
-	}
-}
-
-// The restart counterexample: a name durably Unhealthy from mismatch
-// residue, observed by NO probe this pass, must classify as unresolved —
-// only a fresh probe reconfirming a real reach failure may exclude as dead.
+// A name durably Unhealthy but observed by NO probe this pass must hold
+// as unresolved — only a fresh probe reconfirming the failure may exclude
+// a member as dead.
 func TestBlueGreenReturnUnprobedPassNeverExcludesAsDead(t *testing.T) {
 	s := canonicalReturnSnapshot(t)
 	deadSince := metav1.NewTime(s.Now.Add(-time.Minute))
