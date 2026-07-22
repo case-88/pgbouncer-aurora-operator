@@ -7244,12 +7244,34 @@ func TestBlueGreenReturnMismatchIsUnresolvedNotDead(t *testing.T) {
 	s.Resource.Status.Topology.Health["db-0"] = v1alpha1.InstanceHealthStatus{
 		Phase: v1alpha1.HealthUnhealthy, LastObservedAt: &observedAt, FailingSince: &deadSince,
 	}
-	mismatch := observe.HostCheck{Err: "probe identity mismatch: expected db-0, got db-1-green"}
+	mismatch := observe.HostCheck{
+		Err:              "probe identity mismatch: expected db-0, got db-1-green",
+		IdentityMismatch: true, Identity: "db-1-green",
+	}
 	s.SourceMonitor.Hosts["db-0"] = mismatch
 	s.Monitor.Hosts["db-0"] = mismatch
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Phase == v1alpha1.BlueGreenCompleted ||
 		(verdict.Reader.Publish && !reflect.DeepEqual(verdict.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts)) {
 		t.Fatalf("a mismatching name must hold as unresolved, never resolve as dead: %+v", verdict.Reader)
+	}
+}
+
+// The restart counterexample: a name durably Unhealthy from mismatch
+// residue, observed by NO probe this pass, must classify as unresolved —
+// only a fresh probe reconfirming a real reach failure may exclude as dead.
+func TestBlueGreenReturnUnprobedPassNeverExcludesAsDead(t *testing.T) {
+	s := canonicalReturnSnapshot(t)
+	deadSince := metav1.NewTime(s.Now.Add(-time.Minute))
+	observedAt := metav1.NewTime(s.Now)
+	s.Resource.Status.Topology.Health["db-0"] = v1alpha1.InstanceHealthStatus{
+		Phase: v1alpha1.HealthUnhealthy, LastObservedAt: &observedAt, FailingSince: &deadSince,
+	}
+	delete(s.SourceMonitor.Hosts, "db-0")
+	delete(s.Monitor.Hosts, "db-0")
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.Phase == v1alpha1.BlueGreenCompleted ||
+		(verdict.Reader.Publish && !reflect.DeepEqual(verdict.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts)) {
+		t.Fatalf("an unprobed pass must hold as unresolved, never exclude as dead: %+v", verdict.Reader)
 	}
 }

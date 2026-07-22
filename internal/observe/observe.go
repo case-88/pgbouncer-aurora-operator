@@ -1610,12 +1610,16 @@ type BlueGreenCoordinateProbeObservation struct {
 
 // HostCheck is one host's health facts.
 type HostCheck struct {
-	Reachable     bool
-	ReadOnly      bool
-	InRecovery    bool
-	Identity      string
-	LatencyMillis int64
-	Err           string
+	// IdentityMismatch marks an answer from a DIFFERENT instance than the
+	// name promised: evidence about the name's routing, never about the
+	// member's life. Identity carries what actually answered.
+	IdentityMismatch bool
+	Reachable        bool
+	ReadOnly         bool
+	InRecovery       bool
+	Identity         string
+	LatencyMillis    int64
+	Err              string
 	// Address is the server's own IP (host(inet_server_addr())) — the
 	// green switch coordinate. AddressVerified means a second dial went
 	// straight to that IP and answered: only then is the IP trusted as a

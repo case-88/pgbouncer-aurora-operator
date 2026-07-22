@@ -479,7 +479,13 @@ func hostCheckFromProbe(expectedIdentity string, inRecovery bool, readOnly, iden
 		return HostCheck{Err: fmt.Sprintf("probe query: %v", queryErr)}
 	}
 	if expectedIdentity != "" && identity != expectedIdentity {
-		return HostCheck{Err: fmt.Sprintf("probe identity mismatch: expected %s, got %s", expectedIdentity, identity)}
+		// Typed, with the observed identity preserved: consumers must never
+		// parse this error string to learn what answered.
+		return HostCheck{
+			Err:              fmt.Sprintf("probe identity mismatch: expected %s, got %s", expectedIdentity, identity),
+			IdentityMismatch: true,
+			Identity:         identity,
+		}
 	}
 	return HostCheck{
 		Reachable:     true,

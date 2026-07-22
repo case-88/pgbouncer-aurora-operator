@@ -23,7 +23,6 @@ import (
 	"regexp"
 	"slices"
 	"sort"
-	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -2212,15 +2211,15 @@ func returnReaderTarget(s observe.Snapshot, checkpoint v1alpha1.DiscoveryStatus,
 			continue
 		}
 		check, checked := s.SourceMonitor.Hosts[name]
-		mismatch := checked && strings.Contains(check.Err, "identity mismatch")
 		switch {
 		case health.Healthy(s, name):
 			restored[name] = checkpoint.Endpoints[name]
-		case health.Unhealthy(s, name) && !mismatch:
-			// Confirmedly dead: resolved out of the group. A name whose
-			// probe answers as ANOTHER instance is not death evidence —
-			// the member lives while its name still points elsewhere, so
-			// mismatch always classifies as unresolved, never as dead.
+		case health.Unhealthy(s, name) && checked && !check.IdentityMismatch && !check.Reachable:
+			// Confirmedly dead — and reconfirmed by THIS pass's fresh probe
+			// actually failing to reach the name. A durable Unhealthy alone
+			// is not enough: it may be the residue of identity mismatches
+			// (the name still pointing at another live instance), and an
+			// unprobed pass proves nothing, so both classify as unresolved.
 		default:
 			unresolved = true
 		}
