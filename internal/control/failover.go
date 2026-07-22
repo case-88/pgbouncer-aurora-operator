@@ -126,8 +126,11 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, health HealthVer
 		// reload before the switch is applied would let the agent see only
 		// the reload and never run the pause-kill sequence.
 		if oneShotPending(s.Published.Writer, s.Workloads.Writer) {
+			// The wire keeps the one-shot, but the phase stays Stable: with
+			// no open failover window this pending is a replaced pod
+			// re-acking a spent command (an upgrade campaign, a restart),
+			// not a switchover in progress.
 			verdict.Target = keepPublished(s.Published.Writer)
-			verdict.Phase = v1alpha1.FailoverSwitching
 			return verdict
 		}
 		// Acked (or already a reload): describe the steady state. The spent
@@ -144,8 +147,9 @@ func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, health HealthVer
 	// PAUSE/KILL sequence entirely. This mirrors the reader High-6b guard in
 	// the blue/green path.
 	if oneShotPending(s.Published.Writer, s.Workloads.Writer) {
+		// Same guard, same projection rule: hold the wire, report Stable —
+		// Switching belongs to an open window or a fresh publish only.
 		verdict.Target = keepPublished(s.Published.Writer)
-		verdict.Phase = v1alpha1.FailoverSwitching
 		return verdict
 	}
 

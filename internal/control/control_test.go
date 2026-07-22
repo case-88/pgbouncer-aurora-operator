@@ -2378,8 +2378,11 @@ func TestWriterChangeKeepsUnackedOneShotPayload(t *testing.T) {
 		len(got.Target.Desired.BackendHosts) != 1 || got.Target.Desired.BackendHosts[0] != "db-1.abc.example" {
 		t.Fatalf("unacked writer one-shot must stay on the wire: %+v", got)
 	}
-	if got.Phase != v1alpha1.FailoverSwitching {
-		t.Fatalf("unacked writer one-shot phase = %q, want Switching", got.Phase)
+	// The wire holds, but with no open failover window the phase reports
+	// Stable: Switching belongs to an open window or a fresh publish only
+	// (a replaced pod re-acking a spent one-shot must not flap the phase).
+	if got.Phase != v1alpha1.FailoverStable {
+		t.Fatalf("windowless pending one-shot phase = %q, want Stable", got.Phase)
 	}
 }
 
@@ -6948,5 +6951,22 @@ func TestBlueGreenDNSJumpDoesNotCloseTheWindow(t *testing.T) {
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Phase == v1alpha1.BlueGreenCompleted {
 		t.Fatalf("a DNS-authorized jump alone must not close the window: %+v", verdict)
+	}
+}
+
+func TestSpentOneShotPodReplacementDoesNotFlapFailoverPhase(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		// The writer wire carries a long-spent switch one-shot; an upgrade
+		// campaign replaces the pod, whose ack has not landed yet.
+		s.Published.Writer.Desired.ApplyMode = contract.ApplyModeSwitch
+		s.Published.Writer.Desired.DesiredGeneration = 7
+		s.Workloads.Writer.Pods = []observe.PodFact{{Name: "writer-1", Ready: false}}
+	})
+	got := decideWriterOn(s)
+	if got.Phase != v1alpha1.FailoverStable {
+		t.Fatalf("a pod re-acking a spent one-shot must not project Switching: %+v", got.Phase)
+	}
+	if !got.Target.Publish || got.Target.Desired.ApplyMode != contract.ApplyModeSwitch {
+		t.Fatalf("the spent one-shot must stay on the wire while the pod re-acks: %+v", got.Target)
 	}
 }
