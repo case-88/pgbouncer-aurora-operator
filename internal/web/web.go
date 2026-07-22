@@ -615,11 +615,19 @@ const statusHTML = `<!doctype html>
 
       function renderBlueGreenInventory(rdsBlueGreen) {
         rdsBlueGreen = object(rdsBlueGreen);
+        var inventory = object(rdsBlueGreen.targetInventory);
+        var names = Object.keys(inventory).sort();
+        var memberRows = names.length ? names.map(function (name) {
+          var member = object(inventory[name]);
+          return '<tr><td>' + escapeHTML(name) + '</td><td>' + escapeHTML(value(member.status)) + '</td><td>' + escapeHTML(value(member.az)) + '</td><td>' + escapeHTML(value(member.dbi)) + '</td></tr>';
+        }).join('') : '<tr><td colspan="4" class="detail-meta">No AWS target inventory is available.</td></tr>';
         var relations = array(rdsBlueGreen.relations);
         var relationRows = relations.length ? relations.map(function (relation) {
           return '<tr><td>' + escapeHTML(value(relation.sourceName)) + '</td><td>' + escapeHTML(value(relation.targetName)) + '</td><td>' + escapeHTML(value(relation.status)) + '</td></tr>';
         }).join('') : '<tr><td colspan="3" class="detail-meta">No AWS switchover relation is available.</td></tr>';
-        return '<div class="section"><h3>RDS Blue/Green inventory (AWS, slow)</h3><div class="detail-meta">Deployment: ' + escapeHTML(value(rdsBlueGreen.deploymentIdentifier)) + ' / target cluster: ' + escapeHTML(value(rdsBlueGreen.targetClusterIdentifier)) + ' / status: ' + escapeHTML(value(rdsBlueGreen.status)) + '</div>' +
+        return '<div class="section"><h3>RDS Blue/Green inventory (AWS, slow)</h3><div class="detail-meta">Deployment: ' + escapeHTML(value(rdsBlueGreen.deploymentIdentifier)) + ' / target cluster: ' + escapeHTML(value(rdsBlueGreen.targetClusterIdentifier)) + ' / status: ' + escapeHTML(value(rdsBlueGreen.status)) + ' / immediate: ' + (rdsBlueGreen.immediate ? 'yes' : 'no') + '</div>' +
+          '<div class="detail-meta">Target writer endpoint: ' + escapeHTML(hostCoordinate(rdsBlueGreen.targetWriterEndpoint, rdsBlueGreen.targetPort)) + ' / reader: ' + escapeHTML(hostCoordinate(rdsBlueGreen.targetReaderEndpoint, rdsBlueGreen.targetPort)) + '</div>' +
+          '<h4>Target inventory (metadata only)</h4><table><thead><tr><th>Target member</th><th>Status</th><th>AZ</th><th>DBI</th></tr></thead><tbody>' + memberRows + '</tbody></table>' +
           '<h4>AWS switchover relations</h4><table><thead><tr><th>Source</th><th>Target</th><th>Status</th></tr></thead><tbody>' + relationRows + '</tbody></table></div>';
       }
 
@@ -681,6 +689,8 @@ const statusHTML = `<!doctype html>
           card("Source SQL observed", escapeHTML(formatTime(object(topology.lastDiscovery).observedAt))) +
           card("Completion source", escapeHTML(value(blueGreen.completionSource))) +
           card("Blocked reason", escapeHTML(value(blueGreen.blockedReason))) +
+          card("Metadata target coordinate", escapeHTML(hostCoordinate(metadataFunc.targetEndpoint, metadataFunc.targetPort)), "large") +
+          card("Metadata error", escapeHTML(value(metadataFunc.error))) +
           '</div></section>';
       }
 
@@ -700,6 +710,7 @@ const statusHTML = `<!doctype html>
         var upgrade = object(status.agentUpgrade);
         var stateInfo = resourceState(status);
         var conflicts = array(topology.conflicts);
+        var blueGreenObserved = Boolean(blueGreen.phase) || Boolean(object(object(status.rds).blueGreen).exists);
         target.innerHTML = '<div class="detail-head"><div><h2>' + escapeHTML(item.name) + '</h2><div class="detail-meta">' + escapeHTML(item.namespace) + ' / spec generation ' + escapeHTML(value(item.generation, "0")) + ' / observed ' + escapeHTML(value(item.observedGeneration, "0")) + '</div></div><span class="pill ' + stateInfo.kind + '">' + escapeHTML(stateInfo.label) + '</span></div>' +
           '<section class="section"><h3>Topology and active transition</h3><div class="cards">' +
             card("Confidence", escapeHTML(value(topology.confidence)), "large") +
@@ -724,11 +735,11 @@ const statusHTML = `<!doctype html>
             card("Upgrade target", escapeHTML(value(upgrade.targetImage))) +
             card("Upgrade block", escapeHTML(value(upgrade.blockedReason))) +
           '</div></section>' +
-          renderRDS(status.rds, status.rdsObservation) +
           renderMonitorCoordinates(status) +
-          renderBlueGreenControl(status) +
-          renderTargetSQLTopology(blueGreen.targetDiscovery) +
-          renderBlueGreenInventory(object(object(status.rds).blueGreen));
+          renderRDS(status.rds, status.rdsObservation) +
+          (blueGreenObserved ? renderBlueGreenControl(status) +
+            renderTargetSQLTopology(blueGreen.targetDiscovery) +
+            renderBlueGreenInventory(object(object(status.rds).blueGreen)) : '');
       }
 
       function render() {

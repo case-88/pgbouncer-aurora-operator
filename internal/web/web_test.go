@@ -137,9 +137,9 @@ func TestHandlersServeStaticHTMLAndSnapshotJSON(t *testing.T) {
 	assertTextOrder(t, detailScript,
 		"Conditions",
 		"Scenario records",
-		"renderRDS(status.rds, status.rdsObservation)",
 		"renderMonitorCoordinates(status)",
-		"renderBlueGreenControl(status)",
+		"renderRDS(status.rds, status.rdsObservation)",
+		"blueGreenObserved ? renderBlueGreenControl(status)",
 		"renderTargetSQLTopology(blueGreen.targetDiscovery)",
 		"renderBlueGreenInventory(object(object(status.rds).blueGreen))",
 	)
