@@ -1274,7 +1274,7 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 
 	if verdict.ReturnMode != "" {
 		verdict.BlockedReason = ""
-		return continueSourceReturn(s, verdict, health)
+		return continueSourceReturn(s, verdict, health, signals)
 	}
 	if signals.failed {
 		return failedWindow(s, verdict, health)
@@ -1315,8 +1315,7 @@ func checkBlueGreen(s observe.Snapshot, view observe.BlueGreenObservation, roles
 		dnsRestored: dnsRestored,
 		completed: metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted ||
 			(!metadata.Authoritative && immediateRDS && view.Checked && !view.Partial &&
-				(view.Exists && view.Status == blueGreenCompleted || !view.Exists)) ||
-			dnsRestored,
+				(view.Exists && view.Status == blueGreenCompleted || !view.Exists)),
 	}
 }
 
@@ -1559,10 +1558,14 @@ func serveGreen(s observe.Snapshot, health HealthVerdict, roles blueGreenRoles, 
 		// The acked resume is spent the same way.
 	}
 
-	if signals.completed {
+	// The blue DNS answer authorizes the jump only; the record still closes
+	// on conclusive evidence (metadata, the RDS budget, absence) or the
+	// give-up timer — the owner's split between "move the wire" and
+	// "finish the window".
+	if signals.completed || signals.dnsRestored {
 		if signals.metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted {
 			verdict.CompletionSource = completionMetadataFunc
-		} else if signals.immediateRDS {
+		} else if signals.immediateRDS && signals.completed {
 			verdict.CompletionSource = completionImmediateRDS
 		} else if signals.dnsRestored {
 			verdict.CompletionSource = completionBlueDNS
@@ -2313,7 +2316,7 @@ func sourceTopologyChangedThisPass(s observe.Snapshot) bool {
 	return !equality.Semantic.DeepEqual(prior, current)
 }
 
-func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict, health HealthVerdict) BlueGreenVerdict {
+func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict, health HealthVerdict, signals blueGreenSignals) BlueGreenVerdict {
 	var writer, reader RoleTarget
 	var ok bool
 	switch verdict.ReturnMode {
@@ -2364,6 +2367,22 @@ func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict, health H
 		verdict.Reader = keepPublished(s.Published.Reader)
 		verdict.Phase = v1alpha1.BlueGreenSettling
 		return verdict
+	}
+	// A jump authorized by DNS alone holds here, wire already correct, until
+	// conclusive evidence or the give-up timer finishes the window.
+	if !signals.completed && !(!verdict.SwitchedAt.IsZero() && s.Now.Sub(verdict.SwitchedAt) >= returnGiveUp) {
+		verdict.Target = keepPublished(s.Published.Writer)
+		verdict.Reader = keepPublished(s.Published.Reader)
+		verdict.Phase = v1alpha1.BlueGreenSettling
+		return verdict
+	}
+	switch {
+	case signals.metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted:
+		verdict.CompletionSource = completionMetadataFunc
+	case signals.completed:
+		verdict.CompletionSource = completionImmediateRDS
+	default:
+		verdict.CompletionSource = completionReturnTimer
 	}
 	return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: verdict.CompletionSource}
 }

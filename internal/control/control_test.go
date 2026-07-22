@@ -6935,3 +6935,18 @@ func TestBlueGreenReturnHoldsReadersUntilReaderEndpointRestores(t *testing.T) {
 		t.Fatalf("an unrestored reader endpoint must hold the published reader wire: %+v", verdict.Reader.Desired.BackendHosts)
 	}
 }
+
+func TestBlueGreenDNSJumpDoesNotCloseTheWindow(t *testing.T) {
+	s := servingGreenCoordinateFixture(t)
+	s.Resource.Status.BlueGreen.ReturnMode = v1alpha1.BlueGreenReturnReload
+	switchedAt := metav1.NewTime(s.Now.Add(-time.Minute))
+	s.Resource.Status.BlueGreen.SwitchedAt = &switchedAt
+	// The return is published and every workload acked, but the only
+	// completion evidence so far was the blue DNS answer: the wire is
+	// correct, and the record must stay open for conclusive evidence.
+	s.Published.Writer.Desired.BackendHosts = []string{"db-1.abc.example"}
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.Phase == v1alpha1.BlueGreenCompleted {
+		t.Fatalf("a DNS-authorized jump alone must not close the window: %+v", verdict)
+	}
+}
