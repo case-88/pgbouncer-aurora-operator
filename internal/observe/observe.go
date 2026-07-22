@@ -1552,9 +1552,10 @@ func (d DiscoveryObservation) DiscoveryLive() bool {
 	return d.Err == "" && d.Writer != "" && d.DiscoveryAttemptedLive()
 }
 
-// DiscoveryAttemptedLive reports that the SQL lane ran, even when its result
-// was empty or failed. Blue/Green uses this to distinguish a live
-// metadataFunc check from a cached or unscheduled pass.
+// DiscoveryAttemptedLive reports that the SQL lane ran this pass, even when
+// its result was empty or failed — a live attempt as opposed to a cached or
+// unscheduled pass. Blue/Green gates the immediate RDS suspicion budget on
+// it, and DiscoveryLive layers the success conditions on top.
 func (d DiscoveryObservation) DiscoveryAttemptedLive() bool {
 	return d.Source == DiscoverySourceLive || (d.Source == "" && d.Ran)
 }
