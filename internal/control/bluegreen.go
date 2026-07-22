@@ -1616,12 +1616,10 @@ func blueGreenObservationRequest(s observe.Snapshot, verdict BlueGreenVerdict) O
 	return request
 }
 
-// The identity-free cluster endpoint probes in the monitor target map. The
-// writer answer is observability only — the status page's evidence that the
-// blue name reached the committed Green coordinate — and carries no return
-// or completion authority. The reader answer is the reader return's entry
-// check: reads move only after the reader endpoint proves it answers again,
-// and then only when every known green reader has resolved.
+// The identity-free cluster endpoint probes in the monitor target map. A
+// terminal lifecycle answer starts return checks; these probes then prove
+// that both cluster endpoints reached the committed Green group. Neither
+// endpoint answer can open or complete a window by itself.
 const (
 	clusterWriterProbeName = "cluster:writer"
 	clusterReaderProbeName = "cluster:reader"
