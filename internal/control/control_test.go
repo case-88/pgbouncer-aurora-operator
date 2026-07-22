@@ -3888,14 +3888,14 @@ func TestBlueGreenCanonicalReturnFollowsLatestSQLAfterCheckpoint(t *testing.T) {
 	s.Resource.Status.Topology.Health = nil
 	setMonitorLanesFromMerged(&s)
 	seedEstablishedHealth(&s)
-	// db-1 is merely unobserved, not Confirmed Unhealthy: silence excludes
-	// nothing from the group, so the jump publishes the whole restored name
-	// group at once. Only a durable health verdict may shrink it.
-	subset := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if subset.Phase != v1alpha1.BlueGreenSettling || subset.ReturnMode != v1alpha1.BlueGreenReturnReload ||
-		!reflect.DeepEqual(subset.Target.Desired.BackendHosts, []string{"db-2.canonical.example"}) ||
-		!reflect.DeepEqual(subset.Reader.Desired.BackendHosts, []string{"db-0.canonical.example", "db-1.canonical.example"}) {
-		t.Fatalf("silence is not exclusion: the whole restored group jumps together: %+v", subset)
+	// db-1 is merely unobserved — neither durably Healthy nor durably dead:
+	// an unresolved name holds the whole reader wire while the writer
+	// return proceeds. Only full resolution jumps the group.
+	held := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if held.Phase != v1alpha1.BlueGreenSettling || held.ReturnMode != v1alpha1.BlueGreenReturnReload ||
+		!reflect.DeepEqual(held.Target.Desired.BackendHosts, []string{"db-2.canonical.example"}) ||
+		!reflect.DeepEqual(held.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts) {
+		t.Fatalf("an unresolved restored name must hold the reader wire: %+v", held)
 	}
 
 	s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
@@ -6914,17 +6914,49 @@ func TestBlueGreenBlueDNSEvidenceRequiresCommittedAddressAndWritable(t *testing.
 	}
 }
 
-func TestBlueGreenReturnGiveUpForceCloses(t *testing.T) {
+func TestBlueGreenReturnGiveUpTimerNeverClosesBeforeTheJump(t *testing.T) {
 	s := servingGreenCoordinateFixture(t)
 	switchedAt := metav1.NewTime(s.Now.Add(-returnGiveUp - time.Second))
 	s.Resource.Status.BlueGreen.ReturnMode = v1alpha1.BlueGreenReturnReload
 	s.Resource.Status.BlueGreen.SwitchedAt = &switchedAt
-	// The source monitor never runs, so validation can never pass; the
-	// give-up window must close the record anyway.
+	// Validation cannot even run: the reader has not jumped, so no timer
+	// may close the record — the wire keeps serving green while the window
+	// stays open for observation.
 	s.SourceMonitor = observe.MonitorObservation{}
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.Phase == v1alpha1.BlueGreenCompleted {
+		t.Fatalf("no timer may close the record before the reader jump published: %+v", verdict)
+	}
+}
+
+func TestBlueGreenReturnGiveUpClosesOnlyAfterAckedJump(t *testing.T) {
+	s := canonicalReturnSnapshot(t)
+	switchedAt := metav1.NewTime(s.Now.Add(-returnGiveUp - time.Second))
+	s.Resource.Status.BlueGreen.ReturnMode = v1alpha1.BlueGreenReturnReload
+	s.Resource.Status.BlueGreen.SwitchedAt = &switchedAt
+	s.Resource.Status.BlueGreen.MetadataFunc = nil
+	// Both roles already published their return targets and every pod
+	// acked; only the conclusive evidence never arrived. The ack ordering
+	// was honored, so the timer may finish the window.
+	first := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if !first.Target.Publish || !first.Reader.Publish {
+		t.Fatalf("the return must publish both targets first: %+v", first)
+	}
+	s.Published.Writer.Exists = true
+	s.Published.Reader.Exists = true
+	s.Published.Writer.Desired = first.Target.Desired
+	s.Published.Reader.Desired = first.Reader.Desired
+	s.Workloads.Writer = upgradeReadyRole("agent:test", s.Published.Writer.Desired)
+	s.Workloads.Reader = upgradeReadyRole("agent:test", s.Published.Reader.Desired)
+	for i := range s.Workloads.Writer.Pods {
+		s.Workloads.Writer.Pods[i].Ack.AppliedContractVersion = contract.Version
+	}
+	for i := range s.Workloads.Reader.Pods {
+		s.Workloads.Reader.Pods[i].Ack.AppliedContractVersion = contract.Version
+	}
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Phase != v1alpha1.BlueGreenCompleted || verdict.CompletionSource != completionReturnTimer {
-		t.Fatalf("a return that cannot validate must force-close after the give-up window: %+v", verdict)
+		t.Fatalf("an acked jump with no evidence must close on the give-up timer: phase=%v src=%v readerHosts=%v writerHosts=%v", verdict.Phase, verdict.CompletionSource, verdict.Reader.Desired.BackendHosts, verdict.Target.Desired.BackendHosts)
 	}
 }
 
@@ -7174,5 +7206,50 @@ func TestBlueGreenServingWireFollowsDurableHealthOnly(t *testing.T) {
 	rejoined := DecideBlueGreen(recovered, DecideEvidence(recovered), DecideHealth(recovered))
 	if !rejoined.Reader.Publish || !reflect.DeepEqual(rejoined.Reader.Desired.BackendHosts, []string{"10.0.1.10"}) {
 		t.Fatalf("a confirmed recovery must republish the group with the member: %+v", rejoined.Reader)
+	}
+}
+
+// A two-reader group with one member not yet identity-verified must hold the
+// WHOLE wire: publishing the verified half would shrink the group on a
+// verification gap. Partial publishes are forbidden.
+func TestBlueGreenPartialVerificationHoldsWholeGroup(t *testing.T) {
+	s := servingGreenCoordinateFixture(t)
+	observedAt := metav1.NewTime(s.Now)
+	coords := s.Resource.Status.BlueGreen.Coordinates
+	coords.Members = append(coords.Members, v1alpha1.BlueGreenMemberCoordinateStatus{
+		DeploymentIdentifier: "bgd-snapshot-1",
+		Lane:                 v1alpha1.BlueGreenLaneTarget,
+		ObservedLabel:        "green-second",
+		Endpoint:             "green-second.example",
+		Port:                 5432,
+		IdentityVerified:     false,
+		MemberHealth:         v1alpha1.InstanceHealthStatus{Phase: v1alpha1.HealthUnknown, LastObservedAt: &observedAt},
+	})
+	s.BlueGreenTargetDiscovery.Readers = append(s.BlueGreenTargetDiscovery.Readers, "green-second")
+	s.BlueGreenTargetDiscovery.Endpoints["green-second"] = "green-second.example"
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if !reflect.DeepEqual(verdict.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts) {
+		t.Fatalf("an unverified member must hold the whole group wire: %+v", verdict.Reader.Desired.BackendHosts)
+	}
+}
+
+// A restored name answering as ANOTHER instance is name propagation, never
+// death: even a durably Unhealthy record for that name must classify as
+// unresolved and hold, not as an exclusion that would jump without the
+// living member.
+func TestBlueGreenReturnMismatchIsUnresolvedNotDead(t *testing.T) {
+	s := canonicalReturnSnapshot(t)
+	deadSince := metav1.NewTime(s.Now.Add(-time.Minute))
+	observedAt := metav1.NewTime(s.Now)
+	s.Resource.Status.Topology.Health["db-0"] = v1alpha1.InstanceHealthStatus{
+		Phase: v1alpha1.HealthUnhealthy, LastObservedAt: &observedAt, FailingSince: &deadSince,
+	}
+	mismatch := observe.HostCheck{Err: "probe identity mismatch: expected db-0, got db-1-green"}
+	s.SourceMonitor.Hosts["db-0"] = mismatch
+	s.Monitor.Hosts["db-0"] = mismatch
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.Phase == v1alpha1.BlueGreenCompleted ||
+		(verdict.Reader.Publish && !reflect.DeepEqual(verdict.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts)) {
+		t.Fatalf("a mismatching name must hold as unresolved, never resolve as dead: %+v", verdict.Reader)
 	}
 }
