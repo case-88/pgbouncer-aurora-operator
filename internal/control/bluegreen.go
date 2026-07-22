@@ -45,7 +45,7 @@ const (
 	completionMetadataFunc     = "metadataFunc"
 	completionImmediateRDS     = "immediateRDS"
 	completionStartupRDS       = "rdsCompleted+sourceSQL"
-	completionReturnTimer      = "returnTimer"
+	completionSwitchTimeout    = "switchTimeout"
 	blueGreenBlockedSplitBrain = "target writer coordinates are simultaneously writable"
 	blueGreenBlockedWriterGate = "target writer coordinate change is awaiting health and role confirmation"
 )
@@ -56,10 +56,9 @@ const (
 // hold.
 const resumeGiveUp = 30 * time.Second
 
-// returnGiveUp force-closes a window whose return command published but whose
-// validation cannot finish. Anchored on the switch publish — the same three
-// minutes the AWS wrapper allows a whole switchover.
-const returnGiveUp = 3 * time.Minute
+// DefaultBlueGreenSwitchTimeout is the whole window's hard ceiling, anchored
+// on the actual Green writer publish.
+const DefaultBlueGreenSwitchTimeout = 3 * time.Minute
 
 // BlueGreenVerdict is the blue/green scenario's complete outcome.
 type BlueGreenVerdict struct {
@@ -1290,12 +1289,19 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 		verdict.CommittedWriter = committedGreenWriter(verdict.Coordinates, verdict.Committed)
 	}
 
+	if signals.failed {
+		return failedWindow(s, verdict, health)
+	}
+	switchTimeout := s.BlueGreenSwitchTimeout
+	if switchTimeout <= 0 {
+		switchTimeout = DefaultBlueGreenSwitchTimeout
+	}
+	if !verdict.SwitchedAt.IsZero() && s.Now.Sub(verdict.SwitchedAt) >= switchTimeout {
+		return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: completionSwitchTimeout}
+	}
 	if verdict.ReturnMode != "" {
 		verdict.BlockedReason = ""
 		return continueSourceReturn(s, verdict, health, signals)
-	}
-	if signals.failed {
-		return failedWindow(s, verdict, health)
 	}
 	if verdict.Committed == "" {
 		return advancePendingSwitch(s, evidence, view, roles, prior, verdict, signals)
@@ -2178,6 +2184,11 @@ func returnToSource(s observe.Snapshot, verdict BlueGreenVerdict, health HealthV
 }
 
 func sourceReturnTargets(s observe.Snapshot, verdict BlueGreenVerdict, health HealthVerdict, completedAt time.Time) (RoleTarget, RoleTarget, bool, bool) {
+	writerAnswer, answered := s.Monitor.Hosts[clusterWriterProbeName]
+	if !answered || !writable(writerAnswer) ||
+		!publishedGroupAddress(s, []string{verdict.Committed}, writerAnswer) {
+		return RoleTarget{}, RoleTarget{}, false, false
+	}
 	if s.Resource == nil || completedAt.IsZero() || s.Resource.Status.Topology.LastDiscovery.ObservedAt == nil ||
 		!s.Resource.Status.Topology.LastDiscovery.ObservedAt.Time.After(completedAt) {
 		return RoleTarget{}, RoleTarget{}, false, false
@@ -2213,9 +2224,10 @@ func checkedSourceReturnTargets(s observe.Snapshot, health HealthVerdict) (RoleT
 // durable inputs only — the post-completion checkpoint and the floored
 // health verdicts — so a restart replays the exact same answer. Two proofs,
 // one jump. First, the reader endpoint (cluster-ro) must answer from a
-// coordinate the wire is already serving: the cluster endpoints are the
-// owner-designated proof that AWS finished the endpoint handoff, so an
-// answer from anywhere else means the old world is still routing. Second,
+// coordinate proved by the serving Green group or the restored source
+// reader group: the cluster endpoints are the owner-designated proof that
+// AWS finished the endpoint handoff, so an answer outside both groups means
+// the old world is still routing. Second,
 // every restored reader name must have resolved by the durable health law
 // alone — Healthy joins, Unhealthy is excluded, anything else holds the
 // published green wire whole; reads keep flowing on the healthy IPs. A
@@ -2244,7 +2256,8 @@ func returnReaderTarget(s observe.Snapshot, checkpoint v1alpha1.DiscoveryStatus,
 		}
 	}
 	if !answer.InRecovery {
-		if !unresolved && len(restored) == 0 {
+		if !unresolved && len(restored) == 0 &&
+			publishedGroupAddress(s, s.Published.Reader.Desired.BackendHosts, answer) {
 			return readerTargetFromHosts(s, nil, writer), true
 		}
 		return keepPublished(s.Published.Reader), false
@@ -2257,55 +2270,33 @@ func returnReaderTarget(s observe.Snapshot, checkpoint v1alpha1.DiscoveryStatus,
 		// The jump already happened; replaying the same answer settles it.
 		return target, true
 	}
-	if servingReaderCoordinates(s) && !publishedReaderAddress(s, answer.Address) {
+	endpointReady := publishedGroupAddress(s, s.Published.Reader.Desired.BackendHosts, answer)
+	for name := range restored {
+		check, ok := s.SourceMonitor.Hosts[name]
+		endpointReady = endpointReady || ok && check.Reachable && check.InRecovery &&
+			check.Address == answer.Address && check.Port == answer.Port
+	}
+	if !endpointReady {
 		return keepPublished(s.Published.Reader), false
 	}
 	return target, true
 }
 
-// servingReaderCoordinates reports whether the reader wire serves its own
-// coordinates right now. A writer-fallback wire — the single committed
-// coordinate standing in for a no-reader cluster — has nothing to compare
-// an answering address against.
-func servingReaderCoordinates(s observe.Snapshot) bool {
-	serving := s.Published.Reader.Desired.BackendHosts
-	if len(serving) == 0 {
-		return false
-	}
-	if s.Resource != nil && len(serving) == 1 {
-		host := serving[0]
-		if published, _, err := net.SplitHostPort(host); err == nil {
-			host = published
-		}
-		committed := s.Resource.Status.BlueGreen.CommittedCoordinate
-		if published, _, err := net.SplitHostPort(committed); err == nil {
-			committed = published
-		}
-		if committed != "" && host == committed {
-			return false
-		}
-	}
-	return true
-}
-
-// publishedReaderAddress reports whether the answering address is one the
-// reader wire is serving right now — the group-level fact that the reader
-// endpoint reached the switched world, with no per-member mapping. A
-// published host may be the verified IP itself, or a member's DNS
-// fallback; the served set is therefore the published representations
-// joined with the coordinates those members actually answered from.
-func publishedReaderAddress(s observe.Snapshot, address string) bool {
-	if address == "" {
+// publishedGroupAddress reports whether an endpoint answered from a coordinate
+// the given wire group serves now. DNS representations use only this pass's
+// verified target probe; durable candidates cannot prove endpoint handoff.
+func publishedGroupAddress(s observe.Snapshot, hosts []string, answer observe.HostCheck) bool {
+	if !answer.Reachable || answer.Address == "" || answer.Port <= 0 {
 		return false
 	}
 	published := map[string]bool{}
-	for _, host := range s.Published.Reader.Desired.BackendHosts {
+	for _, host := range hosts {
 		if bare, _, err := net.SplitHostPort(host); err == nil {
 			host = bare
 		}
 		published[host] = true
 	}
-	if published[address] {
+	if published[answer.Address] && answer.Port == backendPort(s) {
 		return true
 	}
 	if s.Resource == nil || s.Resource.Status.BlueGreen.Coordinates == nil {
@@ -2322,13 +2313,8 @@ func publishedReaderAddress(s observe.Snapshot, address string) bool {
 		if !published[host] {
 			continue
 		}
-		if member.Address == address {
-			return true
-		}
-		if member.Candidate != nil && member.Candidate.Address == address {
-			return true
-		}
-		if check, ok := s.BlueGreenTargetMonitor.Hosts[member.ObservedLabel]; ok && check.Address == address {
+		if check, ok := s.BlueGreenTargetMonitor.Hosts[member.ObservedLabel]; ok &&
+			check.Reachable && check.Address == answer.Address && check.Port == answer.Port {
 			return true
 		}
 	}
@@ -2404,11 +2390,7 @@ func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict, health H
 		verdict.Phase = v1alpha1.BlueGreenSettling
 		return verdict
 	}
-	// Conclusive evidence still owns the close. A DNS-authorized jump that
-	// published and acked may also close on the give-up timer — the ack
-	// ordering above was honored, only the evidence never arrived.
-	if !signals.completed && !(!signals.claimed && !signals.failed &&
-		!verdict.SwitchedAt.IsZero() && s.Now.Sub(verdict.SwitchedAt) >= returnGiveUp) {
+	if !signals.completed {
 		verdict.Target = keepPublished(s.Published.Writer)
 		verdict.Reader = keepPublished(s.Published.Reader)
 		verdict.Phase = v1alpha1.BlueGreenSettling
@@ -2419,8 +2401,6 @@ func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict, health H
 		verdict.CompletionSource = completionMetadataFunc
 	case signals.completed:
 		verdict.CompletionSource = completionImmediateRDS
-	default:
-		verdict.CompletionSource = completionReturnTimer
 	}
 	return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: verdict.CompletionSource}
 }

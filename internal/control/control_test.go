@@ -3311,6 +3311,9 @@ func TestBlueGreenFailedBeforeCommitStops(t *testing.T) {
 func TestBlueGreenFailedAfterCommitWaitsForHealthySourceThenReturns(t *testing.T) {
 	failed := func(s *observe.Snapshot) {
 		openWindow(s, "db-1-green.abc.example")
+		// FAILED owns rollback even after the normal switch deadline elapsed.
+		switchedAt := metav1.NewTime(s.Now.Add(-DefaultBlueGreenSwitchTimeout - time.Minute))
+		s.Resource.Status.BlueGreen.SwitchedAt = &switchedAt
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_FAILED")
 	}
 
@@ -4831,6 +4834,7 @@ func canonicalReturnSnapshot(t *testing.T) observe.Snapshot {
 	s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
 		"db-1":                 {Reachable: true, Address: "192.0.2.10", Port: 5432},
 		"db-0":                 {Reachable: true, ReadOnly: true, InRecovery: true, Address: "192.0.2.20", Port: 5432},
+		clusterWriterProbeName: {Reachable: true, Address: "192.0.2.10", Port: 5432},
 		clusterReaderProbeName: {Reachable: true, InRecovery: true, Identity: "db-0", Address: "192.0.2.20", Port: 5432},
 	}}
 	setMonitorLanesFromMerged(&s)
@@ -6928,49 +6932,20 @@ func TestBlueGreenSettlingPollsRDSWhenMetadataFuncAbstains(t *testing.T) {
 	}
 }
 
-func TestBlueGreenReturnGiveUpTimerNeverClosesBeforeTheJump(t *testing.T) {
+func TestBlueGreenSwitchTimeoutClosesBeforeTheReturnJump(t *testing.T) {
 	s := servingGreenCoordinateFixture(t)
-	switchedAt := metav1.NewTime(s.Now.Add(-returnGiveUp - time.Second))
+	switchedAt := metav1.NewTime(s.Now.Add(-DefaultBlueGreenSwitchTimeout - time.Second))
 	s.Resource.Status.BlueGreen.ReturnMode = v1alpha1.BlueGreenReturnReload
 	s.Resource.Status.BlueGreen.SwitchedAt = &switchedAt
-	// Validation cannot even run: the reader has not jumped, so no timer
-	// may close the record — the wire keeps serving green while the window
-	// stays open for observation.
+	// Validation cannot run, but the switch deadline is the whole window's
+	// hard ceiling. Ordinary failover/readers take ownership after it closes.
 	s.SourceMonitor = observe.MonitorObservation{}
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Phase == v1alpha1.BlueGreenCompleted {
-		t.Fatalf("no timer may close the record before the reader jump published: %+v", verdict)
+	if verdict.Phase != v1alpha1.BlueGreenCompleted || verdict.CompletionSource != completionSwitchTimeout {
+		t.Fatalf("the switch deadline must close before the return jump: %+v", verdict)
 	}
-}
-
-func TestBlueGreenReturnGiveUpClosesOnlyAfterAckedJump(t *testing.T) {
-	s := canonicalReturnSnapshot(t)
-	switchedAt := metav1.NewTime(s.Now.Add(-returnGiveUp - time.Second))
-	s.Resource.Status.BlueGreen.ReturnMode = v1alpha1.BlueGreenReturnReload
-	s.Resource.Status.BlueGreen.SwitchedAt = &switchedAt
-	s.Resource.Status.BlueGreen.MetadataFunc = nil
-	// Both roles already published their return targets and every pod
-	// acked; only the conclusive evidence never arrived. The ack ordering
-	// was honored, so the timer may finish the window.
-	first := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if !first.Target.Publish || !first.Reader.Publish {
-		t.Fatalf("the return must publish both targets first: %+v", first)
-	}
-	s.Published.Writer.Exists = true
-	s.Published.Reader.Exists = true
-	s.Published.Writer.Desired = first.Target.Desired
-	s.Published.Reader.Desired = first.Reader.Desired
-	s.Workloads.Writer = upgradeReadyRole("agent:test", s.Published.Writer.Desired)
-	s.Workloads.Reader = upgradeReadyRole("agent:test", s.Published.Reader.Desired)
-	for i := range s.Workloads.Writer.Pods {
-		s.Workloads.Writer.Pods[i].Ack.AppliedContractVersion = contract.Version
-	}
-	for i := range s.Workloads.Reader.Pods {
-		s.Workloads.Reader.Pods[i].Ack.AppliedContractVersion = contract.Version
-	}
-	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Phase != v1alpha1.BlueGreenCompleted || verdict.CompletionSource != completionReturnTimer {
-		t.Fatalf("an acked jump with no evidence must close on the give-up timer: phase=%v src=%v readerHosts=%v writerHosts=%v", verdict.Phase, verdict.CompletionSource, verdict.Reader.Desired.BackendHosts, verdict.Target.Desired.BackendHosts)
+	if verdict.OwnsWriter || verdict.OwnsReader {
+		t.Fatalf("the closed window must release both routing roles: %+v", verdict)
 	}
 }
 
@@ -7123,19 +7098,50 @@ func TestBlueGreenImmediateNotSpentOnUnproducedAnswer(t *testing.T) {
 	}
 }
 
-// A slow switchover (replication catch-up) may hold IN_PROGRESS far past the
-// give-up window: while any source still claims the switchover runs, the
-// timer must not force-close the record.
-func TestBlueGreenReturnGiveUpBlockedWhileClaimed(t *testing.T) {
+// The operator switch deadline does not extend with an Aurora IN_PROGRESS
+// claim. At the deadline ordinary failover/readers resume ownership.
+func TestBlueGreenSwitchTimeoutClosesWhileClaimed(t *testing.T) {
 	s := servingGreenCoordinateFixture(t)
-	switchedAt := metav1.NewTime(s.Now.Add(-returnGiveUp - time.Minute))
+	switchedAt := metav1.NewTime(s.Now.Add(-DefaultBlueGreenSwitchTimeout - time.Minute))
 	s.Resource.Status.BlueGreen.ReturnMode = v1alpha1.BlueGreenReturnReload
 	s.Resource.Status.BlueGreen.SwitchedAt = &switchedAt
 	s.SourceMonitor = observe.MonitorObservation{}
 	s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.Phase != v1alpha1.BlueGreenCompleted || verdict.CompletionSource != completionSwitchTimeout {
+		t.Fatalf("a claimed switchover must not extend the switch deadline: %+v", verdict)
+	}
+}
+
+func TestBlueGreenSwitchTimeoutUsesOperatorSetting(t *testing.T) {
+	s := servingGreenCoordinateFixture(t)
+	s.BlueGreenSwitchTimeout = 2 * time.Minute
+	s.Resource.Status.BlueGreen.ReturnMode = v1alpha1.BlueGreenReturnReload
+	s.SourceMonitor = observe.MonitorObservation{}
+	s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+	switchedAt := metav1.NewTime(s.Now.Add(-time.Minute))
+	s.Resource.Status.BlueGreen.SwitchedAt = &switchedAt
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Phase == v1alpha1.BlueGreenCompleted {
-		t.Fatalf("a claimed switchover must block the give-up timer: %+v", verdict)
+		t.Fatalf("the configured deadline must not close early: %+v", verdict)
+	}
+	switchedAt = metav1.NewTime(s.Now.Add(-2*time.Minute - time.Second))
+	s.Resource.Status.BlueGreen.SwitchedAt = &switchedAt
+	verdict = DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.Phase != v1alpha1.BlueGreenCompleted || verdict.CompletionSource != completionSwitchTimeout {
+		t.Fatalf("the operator timeout must replace the default deadline: %+v", verdict)
+	}
+}
+
+func TestBlueGreenTerminalWaitsForClusterWriterEndpointHandoff(t *testing.T) {
+	s := canonicalReturnSnapshot(t)
+	s.Monitor.Hosts[clusterWriterProbeName] = observe.HostCheck{
+		Reachable: true, Address: "192.0.2.99", Port: 5432,
+	}
+	setMonitorLanesFromMerged(&s)
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.ReturnMode != "" || !reflect.DeepEqual(verdict.Target.Desired.BackendHosts, []string{"192.0.2.10"}) {
+		t.Fatalf("terminal state must hold until the writer endpoint serves Green: %+v", verdict)
 	}
 }
 

@@ -20,6 +20,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 	appruntime "github.com/case-88/pgbouncer-aurora-operator/internal/runtime"
@@ -48,6 +49,7 @@ func main() {
 	var metadataFuncPreparedInterval, metadataFuncWindowInterval, metadataFuncIdleInterval time.Duration
 	var rdsRefreshInterval, rdsBlueGreenInterval, rdsImmediateInterval, rdsAPITimeout time.Duration
 	var baseInterval, discoveryInterval, discoveryTimeout, monitorInterval, monitorTimeout time.Duration
+	var blueGreenSwitchTimeout time.Duration
 	var statusRefreshInterval time.Duration
 	var watchNamespace, watchNames, rdsAPIRegion, logFormat string
 	var operatorID, leaderElectionID string
@@ -81,6 +83,8 @@ func main() {
 		"fast-switchover metadata check cadence while a blue/green window is open")
 	flag.DurationVar(&metadataFuncIdleInterval, "metadata-func-idle-interval", observe.DefaultMetadataFuncIdleInterval,
 		"fast-switchover metadata check cadence with no blue/green deployment")
+	flag.DurationVar(&blueGreenSwitchTimeout, "bluegreen-switch-timeout", control.DefaultBlueGreenSwitchTimeout,
+		"hard ceiling measured from the actual Green writer publish")
 	flag.IntVar(&workers, "workers", 4,
 		"per-CR reconcile concurrency (MaxConcurrentReconciles)")
 	flag.StringVar(&watchNamespace, "watch-namespace", "",
@@ -257,15 +261,16 @@ func main() {
 				MetadataFuncIdleInterval:     metadataFuncIdleInterval,
 				Pool:                         observe.NewProbePool(),
 			},
-			RDS:                  rdsDiscovery,
-			Now:                  time.Now,
-			DiscoveryInterval:    discoveryInterval,
-			MonitorInterval:      monitorInterval,
-			RDSRefreshInterval:   rdsRefreshInterval,
-			RDSBlueGreenInterval: rdsBlueGreenInterval,
-			UpgradeTriggers:      scheduler,
-			ObservationTriggers:  scheduler,
-			ManagerSelf:          managerSelf,
+			RDS:                    rdsDiscovery,
+			Now:                    time.Now,
+			DiscoveryInterval:      discoveryInterval,
+			MonitorInterval:        monitorInterval,
+			BlueGreenSwitchTimeout: blueGreenSwitchTimeout,
+			RDSRefreshInterval:     rdsRefreshInterval,
+			RDSBlueGreenInterval:   rdsBlueGreenInterval,
+			UpgradeTriggers:        scheduler,
+			ObservationTriggers:    scheduler,
+			ManagerSelf:            managerSelf,
 		},
 		Scheduler: scheduler,
 		RDSWorker: rdsWorker,

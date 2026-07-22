@@ -526,15 +526,20 @@ func TestMergeDiscoveryCacheFreshnessAndLiveFailure(t *testing.T) {
 func TestObserveFastMonitorIncludesControlCandidate(t *testing.T) {
 	monitor := &recordingMonitor{}
 	observer := Observer{
-		Hosts: monitor,
+		Hosts:                  monitor,
+		BlueGreenSwitchTimeout: 7 * time.Minute,
 		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{
 			MonitorDue:     true,
 			MonitorTargets: map[string]string{"db-new": "db-new.example"},
 		}},
 		Now: func() time.Time { return time.Unix(1752300000, 0) },
 	}
-	if _, err := observer.Observe(context.Background(), cachedMonitorResource()); err != nil {
+	snapshot, err := observer.Observe(context.Background(), cachedMonitorResource())
+	if err != nil {
 		t.Fatalf("observe: %v", err)
+	}
+	if snapshot.BlueGreenSwitchTimeout != 7*time.Minute {
+		t.Fatalf("blue/green switch timeout = %v", snapshot.BlueGreenSwitchTimeout)
 	}
 	if monitor.endpoints["db-old"] != "db-old.example" || monitor.endpoints["db-new"] != "db-new.example" {
 		t.Fatalf("fast monitor targets = %v", monitor.endpoints)

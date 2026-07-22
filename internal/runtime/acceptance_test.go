@@ -1218,8 +1218,9 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 	world.rds = observe.RDSObservation{Outcome: observe.RDSOutcomeSuccess, Writer: "db-1",
 		BlueGreen: observe.BlueGreenObservation{Checked: true, DeploymentIdentifier: "bgd-test-1", Exists: true, Status: "SWITCHOVER_COMPLETED"}}
 	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, Address: "192.0.2.10", Port: 5432}
-	world.monitor.Hosts["db-0"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
-	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
+	world.monitor.Hosts["db-0"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true, Address: "192.0.2.20", Port: 5432}
+	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true, Address: "192.0.2.30", Port: 5432}
+	world.monitor.Hosts["cluster:writer"] = observe.HostCheck{Reachable: true, Address: "192.0.2.10", Port: 5432}
 	world.monitor.Hosts["cluster:reader"] = observe.HostCheck{Reachable: true, InRecovery: true, Identity: "db-0", Address: "192.0.2.20", Port: 5432}
 	h.setNow(time.Unix(1752300010, 0))
 	h.reconcile("completion-observed")
@@ -1508,6 +1509,7 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true, Address: "192.0.2.12", Port: 5432}
 	world.monitor.Hosts["db-0"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
 	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
+	world.monitor.Hosts["cluster:writer"] = observe.HostCheck{Reachable: true, Address: "192.0.2.12", Port: 5432}
 	world.monitor.Hosts["cluster:reader"] = observe.HostCheck{Reachable: true, InRecovery: true, Identity: "db-0", Address: "192.0.2.10", Port: 5432}
 	h.setNow(time.Unix(1752300050, 0))
 	h.reconcile("completion-observed")
@@ -1969,8 +1971,9 @@ func TestAcceptanceSourceReturnRequiresBothSourcesComplete(t *testing.T) {
 	world.monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_COMPLETED"}
 	world.discovery.Writer = "db-1"
 	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, Address: "192.0.2.10", Port: 5432}
-	world.monitor.Hosts["db-0"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
-	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
+	world.monitor.Hosts["db-0"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true, Address: "192.0.2.20", Port: 5432}
+	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true, Address: "192.0.2.30", Port: 5432}
+	world.monitor.Hosts["cluster:writer"] = observe.HostCheck{Reachable: true, Address: "192.0.2.10", Port: 5432}
 	world.monitor.Hosts["cluster:reader"] = observe.HostCheck{Reachable: true, InRecovery: true, Identity: "db-0", Address: "192.0.2.20", Port: 5432}
 	h.setNow(time.Unix(1752300010, 0))
 	h.reconcile("completion-observed")
@@ -2531,6 +2534,7 @@ func TestAcceptanceBlueGreenFaultFreeReaderWireMovesExactlyTwice(t *testing.T) {
 	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, Address: "192.0.2.10", Port: 5432}
 	world.monitor.Hosts["db-0"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
 	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
+	world.monitor.Hosts["cluster:writer"] = observe.HostCheck{Reachable: true, Address: "192.0.2.10", Port: 5432}
 	world.monitor.Hosts["cluster:reader"] = observe.HostCheck{Reachable: true, InRecovery: true, Identity: "db-0", Address: "203.0.113.9", Port: 5432}
 	h.setNow(time.Unix(1752300010, 0))
 	h.reconcile("completion-observed")
