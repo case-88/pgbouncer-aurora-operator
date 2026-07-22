@@ -1424,29 +1424,61 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 	assertOrdinarySuppressed("target-reader-removed")
 	assertPublishedHosts("target-reader-removed", "reader", []string{"192.0.2.10", "192.0.2.12"})
 
-	// Green fails over from g-3 to g-2 mid-window. By owner decision the
-	// committed writer coordinate stays pinned for the whole window — no
-	// retarget publish — and ordinary failover remains silent throughout.
+	// Green fails over from g-3 to g-2. The old target writer must cross its
+	// health threshold before Blue/Green emits one new destructive writer
+	// generation; ordinary failover remains silent throughout.
 	world.monitor.Hosts["g-3"] = observe.HostCheck{Err: "target writer unavailable"}
 	world.monitor.Hosts["g-2"] = observe.HostCheck{Reachable: true, Identity: "g-2", Address: "192.0.2.12", Port: 5432, AddressVerified: true}
 	h.setTargetDiscoveryCheckpointAt("bgd-asymmetric", "g-2", []string{"g-0", "g-3"}, map[string]string{
 		"g-0": "g-0.example", "g-2": "g-2.example", "g-3": "g-3.example",
 	}, time.Unix(1752300029, 0))
-	writerBeforeFailover, _ := h.publishedDesired("writer")
-	committedBeforeFailover := h.status().BlueGreen.CommittedCoordinate
 	for i := 0; i < 3; i++ {
 		h.setNow(time.Unix(1752300030+int64(i*6), 0))
 		step := fmt.Sprintf("target-writer-failover-%d", i+1)
-		h.reconcile(step)
+		if i < 2 {
+			h.reconcile(step)
+			record(step)
+			assertOrdinarySuppressed(step)
+			continue
+		}
+
+		readerBeforeHandoff, _ := h.publishedDesired("reader")
+		baseClient, readerPublishFailed := h.failNextReaderPublish()
+		if _, err := h.reconciler.Reconcile(context.Background(), h.request); err == nil || !*readerPublishFailed {
+			t.Fatalf("target writer handoff must reach the injected reader publish failure: err=%v failed=%t", err, *readerPublishFailed)
+		}
+		writerAfterPartial, _ := h.publishedDesired("writer")
+		readerAfterPartial, _ := h.publishedDesired("reader")
+		if !reflect.DeepEqual(writerAfterPartial.BackendHosts, []string{"192.0.2.12"}) ||
+			writerAfterPartial.ApplyMode != contract.ApplyModeSwitch ||
+			!reflect.DeepEqual(readerAfterPartial, readerBeforeHandoff) ||
+			h.status().BlueGreen.CommittedCoordinate != "192.0.2.12" {
+			t.Fatalf("partial handoff lost its atomic checkpoint: writer=%+v readerBefore=%+v readerAfter=%+v bluegreen=%+v",
+				writerAfterPartial, readerBeforeHandoff, readerAfterPartial, h.status().BlueGreen)
+		}
+
+		now := h.reconciler.Observer.Now
+		h.reconciler = &Reconciler{Client: baseClient, Observer: observe.Observer{
+			Client: baseClient, SQL: world, Hosts: world, RDS: world, Now: now,
+		}}
+		h.reconcile("target-writer-failover-after-partial-publish")
+		writerAfterReplay, _ := h.publishedDesired("writer")
+		readerAfterReplay, _ := h.publishedDesired("reader")
+		if writerAfterReplay.DesiredGeneration != writerAfterPartial.DesiredGeneration ||
+			!reflect.DeepEqual(readerAfterReplay.BackendHosts, []string{"192.0.2.10"}) {
+			t.Fatalf("restart must retain the writer generation and publish one final reader set: writer=%+v reader=%+v", writerAfterReplay, readerAfterReplay)
+		}
 		record(step)
 		assertOrdinarySuppressed(step)
 	}
 	writer, _ = h.publishedDesired("writer")
-	if !reflect.DeepEqual(writer.BackendHosts, writerBeforeFailover.BackendHosts) ||
-		writer.DesiredGeneration != writerBeforeFailover.DesiredGeneration ||
-		h.status().BlueGreen.CommittedCoordinate != committedBeforeFailover {
-		t.Fatalf("an in-window green writer change must keep the committed wire pinned: writer=%+v bluegreen=%+v", writer, h.status().BlueGreen)
+	if writer.BackendHosts[0] != "192.0.2.12" || writer.ApplyMode != contract.ApplyModeSwitch {
+		t.Fatalf("confirmed Green writer failure must retarget once to the SQL writer: writer=%+v bluegreen=%+v", writer, h.status().BlueGreen)
 	}
+	h.setWriterPodAck(writer.DesiredGeneration)
+	h.reconcile("target-writer-normalize")
+	record("target-writer-normalize")
+	assertOrdinarySuppressed("target-writer-normalize")
 
 	// The metadata function is terminal authority. After COMPLETED, its normal
 	// post-switch error cannot reopen or hold the window; only a later canonical
@@ -1482,11 +1514,11 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 	if status.BlueGreen.Source != "" || status.BlueGreen.LastCompletedDeploymentIdentifier != "bgd-asymmetric" {
 		t.Fatalf("the acked canonical return must close and latch the deployment: %+v", status.BlueGreen)
 	}
-	// The reader never pause-kills; its five real set changes end at the
-	// source return. The writer publishes one destructive jump and one
-	// return reload — the in-window green writer change publishes nothing
-	// because the committed coordinate stays pinned.
-	if counts["writer"].destructive != 1 || counts["writer"].reload != 1 || counts["writer"].other != 0 ||
+	// The reader never pause-kills. Its five real set changes are the initial
+	// Green set, one add, one remove, the target writer handoff, and source
+	// return. The writer's spent one-shots stay on the wire, so its only
+	// reload is the source return.
+	if counts["writer"].destructive != 2 || counts["writer"].reload != 1 || counts["writer"].other != 0 ||
 		counts["reader"].destructive != 0 || counts["reader"].reload != 5 || counts["reader"].other != 0 {
 		t.Fatalf("unexpected Blue/Green generation counts: writer=%+v reader=%+v", counts["writer"], counts["reader"])
 	}

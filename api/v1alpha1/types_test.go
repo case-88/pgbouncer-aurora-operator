@@ -304,6 +304,11 @@ func TestBlueGreenLifecycleStateSurvivesDeepCopyAndJSONRoundTrip(t *testing.T) {
 				},
 			},
 			Missing: &BlueGreenMissingStatus{Count: 1, Since: missingSince},
+			WriterRoleGate: BlueGreenWriterRoleGateStatus{
+				NonWritableStreak: 1,
+				NonWritableSince:  &gateSince,
+				LastObservedAt:    &gateSince,
+			},
 		}}},
 	}, RDS: RDSCacheStatus{BlueGreen: RDSCacheBlueGreenStatus{
 		TargetInventory: map[string]RDSBlueGreenTargetMetadataStatus{
@@ -358,7 +363,11 @@ func TestBlueGreenLifecycleModelSeparatesAliasReplacementAndRoleLoss(t *testing.
 		Reachable:            true,
 		ReadOnly:             true,
 		MemberHealth:         InstanceHealthStatus{Phase: HealthHealthy},
-		Missing:              &BlueGreenMissingStatus{Count: 1, Since: gateSince},
+		WriterRoleGate: BlueGreenWriterRoleGateStatus{
+			NonWritableStreak: 1,
+			NonWritableSince:  &gateSince,
+		},
+		Missing: &BlueGreenMissingStatus{Count: 1, Since: gateSince},
 	}
 	alias := BlueGreenCoordinateCandidateStatus{
 		ObservedLabel: "renamed-writer",
@@ -375,8 +384,9 @@ func TestBlueGreenLifecycleModelSeparatesAliasReplacementAndRoleLoss(t *testing.
 	if active.ObservedLabel != replacement.ObservedLabel || active.Address == replacement.Address {
 		t.Fatalf("same-label replacement must vary verified IP while preserving the label")
 	}
-	if !active.Reachable || !active.ReadOnly || active.MemberHealth.Phase != HealthHealthy {
-		t.Fatalf("reachable read-only old writer must be representable as healthy: %#v", active)
+	if !active.Reachable || !active.ReadOnly || active.MemberHealth.Phase != HealthHealthy ||
+		active.WriterRoleGate.NonWritableStreak == 0 {
+		t.Fatalf("reachable read-only old writer must be representable as healthy but role-lost: %#v", active)
 	}
 	if active.ActiveCoordinate == "" || active.Missing == nil {
 		t.Fatalf("one-pass omission must retain active routing while missing state advances")
