@@ -440,6 +440,7 @@ const statusHTML = `<!doctype html>
     .card-value { margin-top: 5px; overflow-wrap: anywhere; font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 14px; font-weight: 620; }
     .card-value.large { font-family: inherit; font-size: 14px; font-weight: 740; }
     .section h4 { margin: 16px 0 6px; color: var(--muted); font-size: 11px; font-weight: 720; letter-spacing: .06em; text-transform: uppercase; }
+    .cards + table { margin-top: 12px; }
     .role-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
     .role { padding: 13px; border: 1px solid var(--line); border-radius: 12px; background: var(--paper); }
     .role-top { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
@@ -626,8 +627,13 @@ const statusHTML = `<!doctype html>
         var relationRows = relations.length ? relations.map(function (relation) {
           return '<tr><td>' + escapeHTML(value(relation.sourceName)) + '</td><td>' + escapeHTML(value(relation.targetName)) + '</td><td>' + escapeHTML(value(relation.status)) + '</td></tr>';
         }).join('') : '<tr><td colspan="3" class="detail-meta">No AWS switchover relation is available.</td></tr>';
-        return '<div class="section"><h3>RDS Blue/Green inventory (AWS, slow)</h3><div class="detail-meta">Deployment: ' + escapeHTML(value(rdsBlueGreen.deploymentIdentifier)) + ' / target cluster: ' + escapeHTML(value(rdsBlueGreen.targetClusterIdentifier)) + ' / status: ' + escapeHTML(value(rdsBlueGreen.status)) + ' / immediate: ' + (rdsBlueGreen.immediate ? 'yes' : 'no') + '</div>' +
-          '<div class="detail-meta">Target writer endpoint: ' + escapeHTML(hostCoordinate(rdsBlueGreen.targetWriterEndpoint, rdsBlueGreen.targetPort)) + ' / reader: ' + escapeHTML(hostCoordinate(rdsBlueGreen.targetReaderEndpoint, rdsBlueGreen.targetPort)) + '</div>' +
+        return '<div class="section"><h3>RDS Blue/Green inventory (AWS, slow)</h3><div class="cards">' +
+          card("Deployment", escapeHTML(value(rdsBlueGreen.deploymentIdentifier))) +
+          card("Target cluster", escapeHTML(value(rdsBlueGreen.targetClusterIdentifier))) +
+          card("Status", escapeHTML(value(rdsBlueGreen.status)) + ' / immediate ' + (rdsBlueGreen.immediate ? 'yes' : 'no'), "large") +
+          card("Target writer endpoint", escapeHTML(hostCoordinate(rdsBlueGreen.targetWriterEndpoint, rdsBlueGreen.targetPort))) +
+          card("Target reader endpoint", escapeHTML(hostCoordinate(rdsBlueGreen.targetReaderEndpoint, rdsBlueGreen.targetPort))) +
+          '</div>' +
           '<h4>Target inventory (metadata only)</h4><table><thead><tr><th>Target member</th><th>Status</th><th>AZ</th><th>DBI</th></tr></thead><tbody>' + memberRows + '</tbody></table>' +
           '<h4>AWS switchover relations</h4><table><thead><tr><th>Source</th><th>Target</th><th>Status</th></tr></thead><tbody>' + relationRows + '</tbody></table></div>';
       }
@@ -641,7 +647,9 @@ const statusHTML = `<!doctype html>
         var body = rows.length ? rows.map(function (row) {
           return '<tr><td>' + escapeHTML(row.role) + '</td><td>' + escapeHTML(row.name) + '</td><td>' + escapeHTML(value(endpoints[row.name])) + '</td><td>' + escapeHTML(value(discovery.port)) + '</td></tr>';
         }).join('') : '<tr><td colspan="4" class="detail-meta">No target SQL checkpoint is available.</td></tr>';
-        return '<div class="section"><h3>Target SQL topology (fast)</h3><div class="detail-meta">Deployment: ' + escapeHTML(value(discovery.deploymentIdentifier)) + '</div><table><thead><tr><th>SQL role</th><th>Member</th><th>Endpoint</th><th>Port</th></tr></thead><tbody>' + body + '</tbody></table></div>';
+        return '<div class="section"><h3>Target SQL topology (fast)</h3><div class="cards">' +
+          card("Deployment", escapeHTML(value(discovery.deploymentIdentifier))) +
+          '</div><table><thead><tr><th>SQL role</th><th>Member</th><th>Endpoint</th><th>Port</th></tr></thead><tbody>' + body + '</tbody></table></div>';
       }
 
       function sqlRole(discovery, label) {
@@ -683,7 +691,8 @@ const statusHTML = `<!doctype html>
         var topology = object(status.topology);
         var blueGreen = object(status.blueGreen);
         var metadataFunc = object(blueGreen.metadataFunc);
-        return '<section class="section"><h3>Blue/Green evidence and control</h3><div class="detail-meta">metadataFunc: ' + escapeHTML(value(metadataFunc.state)) + ' (' + escapeHTML(value(metadataFunc.rawStatus)) + ')</div><div class="cards">' +
+        return '<section class="section"><h3>Blue/Green evidence and control</h3><div class="cards">' +
+          card("Metadata function", escapeHTML(value(metadataFunc.state)) + ' (' + escapeHTML(value(metadataFunc.rawStatus)) + ')', "large") +
           card("Confirmed at", escapeHTML(formatTime(blueGreen.confirmedAt))) +
           card("Target SQL observed", escapeHTML(formatTime(object(blueGreen.targetDiscovery).observedAt))) +
           card("Metadata function observed", escapeHTML(formatTime(metadataFunc.observedAt))) +
