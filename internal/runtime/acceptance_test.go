@@ -2447,3 +2447,127 @@ func TestAcceptanceStatusRDSCacheSurvivesReconcile(t *testing.T) {
 		t.Fatalf("cache facts must survive the pass: %+v", got.RDS)
 	}
 }
+
+// The test.84 regression pinned whole: a fault-free switch moves the
+// reader wire exactly twice — once onto the green coordinates, once onto
+// the restored names — and every pass in between holds. The hold between
+// the two jumps is the owner's cluster-endpoint proof: while cluster-ro
+// answers from an address the wire never served, the old world is still
+// routing and the name jump waits.
+func TestAcceptanceBlueGreenFaultFreeReaderWireMovesExactlyTwice(t *testing.T) {
+	world := greenSwitchingWorld()
+	world.rds.BlueGreen.TargetMembers["db-0-green"] = observe.RDSInstance{Endpoint: "db-0-green.example", Port: 5432, DBI: "db-GRN0"}
+	world.monitor.Hosts["db-0-green"] = observe.HostCheck{
+		Reachable: true, ReadOnly: true, InRecovery: true, Identity: "db-0-green",
+		Address: "192.0.2.20", Port: 5432, AddressVerified: true,
+	}
+	h := newHarness(t, world)
+	h.reconcile("bootstrap")
+	h.reconcile("open-window")
+
+	readerReloads, readerDestructive := 0, 0
+	lastReader := int64(0)
+	if desired, ok := h.publishedDesired("reader"); ok {
+		lastReader = desired.DesiredGeneration
+	}
+	record := func(step string) {
+		t.Helper()
+		desired, ok := h.publishedDesired("reader")
+		if !ok || desired.DesiredGeneration == lastReader {
+			return
+		}
+		if desired.DesiredGeneration != lastReader+1 {
+			t.Fatalf("%s reader generation skipped: %d -> %d", step, lastReader, desired.DesiredGeneration)
+		}
+		if desired.ApplyMode == contract.ApplyModeReload {
+			readerReloads++
+		} else {
+			readerDestructive++
+		}
+		lastReader = desired.DesiredGeneration
+	}
+	holdStep := func(step string) {
+		t.Helper()
+		before := lastReader
+		record(step)
+		if lastReader != before {
+			t.Fatalf("%s must not move the reader wire", step)
+		}
+	}
+
+	// Jump 1: the verified green reader coordinate serves the wire.
+	h.setNow(time.Unix(1752300002, 0))
+	h.setTargetDiscoveryCheckpointAt("bgd-test-1", "db-1-green", []string{"db-0-green"}, map[string]string{
+		"db-1-green": "db-1-green.example", "db-0-green": "db-0-green.example",
+	}, time.Unix(1752300001, 0))
+	h.reconcile("green-readers-serving")
+	record("green-readers-serving")
+	reader, _ := h.publishedDesired("reader")
+	if !reflect.DeepEqual(reader.BackendHosts, []string{"192.0.2.20"}) {
+		t.Fatalf("the wire must serve the green reader coordinate: %+v", reader)
+	}
+	if readerReloads != 1 || readerDestructive != 0 {
+		t.Fatalf("jump 1 is one reload: reloads=%d destructive=%d", readerReloads, readerDestructive)
+	}
+
+	// The writer choreography runs its own course; the reader holds through it.
+	h.reconcile("writer-jump")
+	holdStep("writer-jump")
+	jumped, _ := h.publishedDesired("writer")
+	h.setWriterPodAck(jumped.DesiredGeneration)
+	h.reconcile("writer-release")
+	holdStep("writer-release")
+	released, _ := h.publishedDesired("writer")
+	h.setWriterPodAck(released.DesiredGeneration)
+	h.reconcile("writer-settled")
+	holdStep("writer-settled")
+
+	// Completion observed, but cluster-ro still answers from an address the
+	// wire never served: the old world is routing and every pass holds.
+	world.discovery.Writer = "db-1"
+	world.monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_COMPLETED"}
+	world.rds = observe.RDSObservation{Outcome: observe.RDSOutcomeSuccess, Writer: "db-1",
+		BlueGreen: observe.BlueGreenObservation{Checked: true, DeploymentIdentifier: "bgd-test-1", Exists: true, Status: "SWITCHOVER_COMPLETED"}}
+	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, Address: "192.0.2.10", Port: 5432}
+	world.monitor.Hosts["db-0"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
+	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
+	world.monitor.Hosts["cluster:reader"] = observe.HostCheck{Reachable: true, InRecovery: true, Identity: "db-0", Address: "203.0.113.9", Port: 5432}
+	h.setNow(time.Unix(1752300010, 0))
+	h.reconcile("completion-observed")
+	holdStep("completion-observed")
+	h.setNow(time.Unix(1752300011, 0))
+	h.reconcile("canonical-discovery-checkpoint")
+	holdStep("canonical-discovery-checkpoint")
+	h.setNow(time.Unix(1752300012, 0))
+	h.reconcile("old-world-still-routing")
+	holdStep("old-world-still-routing")
+
+	// Jump 2: cluster-ro answers from the served green coordinate — the
+	// endpoint handoff is proven and the restored name group publishes once.
+	world.monitor.Hosts["cluster:reader"] = observe.HostCheck{Reachable: true, InRecovery: true, Identity: "db-0", Address: "192.0.2.20", Port: 5432}
+	h.setNow(time.Unix(1752300022, 0))
+	h.reconcile("return-allowed")
+	record("return-allowed")
+	reader, _ = h.publishedDesired("reader")
+	if !reflect.DeepEqual(reader.BackendHosts, []string{"db-0.example", "db-2.example"}) || reader.ApplyMode != contract.ApplyModeReload {
+		t.Fatalf("jump 2 restores the whole name group as one reload: %+v", reader)
+	}
+	if readerReloads != 2 || readerDestructive != 0 {
+		t.Fatalf("a fault-free switch is exactly two reader reloads: reloads=%d destructive=%d", readerReloads, readerDestructive)
+	}
+
+	// Exact acks close the window; nothing moves afterwards.
+	writer, _ := h.publishedDesired("writer")
+	h.setWriterPodAck(writer.DesiredGeneration)
+	h.setReaderPodAck(reader.DesiredGeneration)
+	h.reconcile("return-acked")
+	holdStep("return-acked")
+	if h.status().BlueGreen.Source != "" || h.status().BlueGreen.ReturnMode != "" {
+		t.Fatalf("the acked return closes the window: %+v", h.status().BlueGreen)
+	}
+	h.reconcile("after-close")
+	holdStep("after-close")
+	if readerReloads != 2 || readerDestructive != 0 {
+		t.Fatalf("the whole switch is exactly two reader reloads: reloads=%d destructive=%d", readerReloads, readerDestructive)
+	}
+}
