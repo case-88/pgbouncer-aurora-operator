@@ -5,6 +5,7 @@ package observe
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -102,7 +103,7 @@ func (d SQLDiscovery) Discover(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 
 	var lastErr error
 	for _, endpoint := range endpoints {
-		rows, identity, metadataFunc, err := d.query(ctx, cr, endpoint, port, username, password, timeout, true)
+		rows, identity, metadataFunc, err := d.query(ctx, cr, endpoint, port, username, password, timeout, false)
 		if err != nil {
 			lastErr = fmt.Errorf("%s: %w", endpoint, err)
 			continue
@@ -233,15 +234,18 @@ func (d SQLDiscovery) query(ctx context.Context, cr *v1alpha1.PgBouncerAurora, e
 	}
 	metadataFunc := MetadataFuncCheck{}
 	if includeMetadataFunc {
-		metadataFunc = d.checkMetadataFunc(dialCtx, conn)
+		metadataFunc = checkMetadataFunc(dialCtx, conn)
 	}
 	return parsed, identity, metadataFunc, nil
 }
 
-// checkMetadataFunc runs the Aurora fast-switchover metadata function on the
-// discovery connection. Failures are facts on the check, never discovery
-// errors: the topology answer above stands on its own.
-func (d SQLDiscovery) checkMetadataFunc(ctx context.Context, conn *pgx.Conn) MetadataFuncCheck {
+// checkMetadataFunc runs the Aurora fast-switchover metadata function.
+// Failures are facts on the check, never lane errors: the topology answer
+// stands on its own. Row-at-a-time queries keep it runnable on both a
+// discovery connection and a pooled monitor wire.
+func checkMetadataFunc(ctx context.Context, conn interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}) MetadataFuncCheck {
 	out := MetadataFuncCheck{Checked: true}
 	if err := conn.QueryRow(ctx,
 		"SELECT to_regproc($1) IS NOT NULL", switchoverFunction).Scan(&out.Capable); err != nil {
@@ -251,35 +255,28 @@ func (d SQLDiscovery) checkMetadataFunc(ctx context.Context, conn *pgx.Conn) Met
 	if !out.Capable {
 		return out
 	}
-	rows, err := conn.Query(ctx, "SELECT endpoint, port, role, status FROM "+switchoverFunction+"(null)")
+	// The TARGET (green) row carries the switchover state and the green
+	// cluster endpoint — the primary bootstrap for target SQL discovery
+	// (the RDS API answers the same facts only as the fallback).
+	var endpoint *string
+	var port *int32
+	var status string
+	err := conn.QueryRow(ctx,
+		"SELECT endpoint, port, status FROM "+switchoverFunction+"(null) WHERE role = $1 LIMIT 1",
+		switchoverRoleTarget).Scan(&endpoint, &port, &status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return out
+	}
 	if err != nil {
 		out.Err = fmt.Sprintf("metadata: %v", err)
 		return out
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var endpoint *string
-		var port *int32
-		var role, status string
-		if err := rows.Scan(&endpoint, &port, &role, &status); err != nil {
-			out.Err = fmt.Sprintf("scan: %v", err)
-			return out
-		}
-		// The TARGET (green) row carries the switchover state and the green
-		// cluster endpoint — the primary bootstrap for target SQL discovery
-		// (the RDS API answers the same facts only as the fallback).
-		if role == switchoverRoleTarget {
-			out.Status = status
-			if endpoint != nil {
-				out.TargetEndpoint = *endpoint
-			}
-			if port != nil {
-				out.TargetPort = *port
-			}
-		}
+	out.Status = status
+	if endpoint != nil {
+		out.TargetEndpoint = *endpoint
 	}
-	if err := rows.Err(); err != nil {
-		out.Err = err.Error()
+	if port != nil {
+		out.TargetPort = *port
 	}
 	return out
 }

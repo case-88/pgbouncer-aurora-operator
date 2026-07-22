@@ -184,8 +184,8 @@ func reportMetadataFunc(s observe.Snapshot) *v1alpha1.BlueGreenMetadataFuncStatu
 			prior = &value
 		}
 	}
-	check := s.Discovery.MetadataFunc
-	if !s.Discovery.DiscoveryAttemptedLive() || s.Discovery.Err != "" || !check.Checked {
+	check, _, live := liveMetadataFuncCheck(s)
+	if !live || (s.Monitor.MetadataFunc == nil && s.Discovery.Err != "") {
 		return prior
 	}
 	next := &v1alpha1.BlueGreenMetadataFuncStatus{

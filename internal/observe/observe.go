@@ -1516,6 +1516,9 @@ type MetadataFuncCheck struct {
 type MonitorObservation struct {
 	Ran   bool
 	Hosts map[string]HostCheck
+	// MetadataFunc is the fast-switchover metadata check when this pass's
+	// paced source-wire run executed it; nil means not due this pass.
+	MetadataFunc *MetadataFuncCheck
 }
 
 // BlueGreenCoordinateMonitorObservation is the unmerged dual-coordinate view

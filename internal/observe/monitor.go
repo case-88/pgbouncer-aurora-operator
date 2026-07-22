@@ -52,10 +52,29 @@ type HostChecks struct {
 	// Pool keeps probe connections alive across observation passes. A nil
 	// pool dials fresh for every probe.
 	Pool *ProbePool
+	// MetadataFuncPreparedInterval, MetadataFuncWindowInterval, and
+	// MetadataFuncIdleInterval pace the fast-switchover metadata check that
+	// rides the monitor pass on a pooled source-cluster wire
+	// (--metadata-func-*-interval); zero keeps the defaults.
+	MetadataFuncPreparedInterval time.Duration
+	MetadataFuncWindowInterval   time.Duration
+	MetadataFuncIdleInterval     time.Duration
 	// dial and now are test seams; nil uses pgx.Connect and time.Now.
 	dial func(ctx context.Context, dsn string) (probeConn, error)
 	now  func() time.Time
 }
+
+// The metadata check cadence per blue/green phase: one second while a
+// deployment is being prepared or served, one minute at rest.
+const (
+	DefaultMetadataFuncPreparedInterval = time.Second
+	DefaultMetadataFuncWindowInterval   = time.Second
+	DefaultMetadataFuncIdleInterval     = time.Minute
+)
+
+// metadataFuncProbeName keys the pooled source-cluster wire the metadata
+// check rides; it never carries an identity expectation.
+const metadataFuncProbeName = "cluster:metadata"
 
 // probeConn is the slice of *pgx.Conn the monitor uses; tests fake it.
 type probeConn interface {
@@ -69,6 +88,9 @@ type probeConn interface {
 type ProbePool struct {
 	mu    sync.Mutex
 	conns map[poolKey]*pooledConn
+	// metadataAt paces the per-CR metadata check without a CR status field:
+	// a restart merely re-checks once early, which is harmless.
+	metadataAt map[string]time.Time
 }
 
 func NewProbePool() *ProbePool {
@@ -135,11 +157,13 @@ func (p *ProbePool) prune(cr string, monitored map[string]string) {
 }
 
 // Check dials each instance endpoint once. A failed dial is a fact
-// (Reachable=false plus the error), never an aborted observation.
+// (Reachable=false plus the error), never an aborted observation. When the
+// metadata cadence for the CR's blue/green phase has elapsed, the same pass
+// also runs the fast-switchover metadata check on a pooled source wire.
 func (m HostChecks) Check(ctx context.Context, cr *v1alpha1.PgBouncerAurora, endpoints map[string]string, port int32) MonitorObservation {
 	out := MonitorObservation{Ran: true, Hosts: map[string]HostCheck{}}
 	if m.Pool != nil {
-		defer m.Pool.prune(crKey(cr), endpoints)
+		defer m.Pool.prune(crKey(cr), withMetadataProbe(endpoints))
 	}
 	if len(endpoints) == 0 {
 		return out
@@ -179,6 +203,7 @@ func (m HostChecks) Check(ctx context.Context, cr *v1alpha1.PgBouncerAurora, end
 	}
 	close(tasks)
 	wg.Wait()
+	out.MetadataFunc = m.checkMetadataFuncDue(ctx, cr, username, password, timeout)
 	return out
 }
 
@@ -212,6 +237,96 @@ func monitorWorkerCount(configured, targets int) int {
 
 func crKey(cr *v1alpha1.PgBouncerAurora) string {
 	return cr.Namespace + "/" + cr.Name
+}
+
+// withMetadataProbe keeps the metadata wire out of the prune sweep while the
+// member set changes around it.
+func withMetadataProbe(endpoints map[string]string) map[string]string {
+	kept := make(map[string]string, len(endpoints)+1)
+	for name, endpoint := range endpoints {
+		kept[name] = endpoint
+	}
+	kept[metadataFuncProbeName] = ""
+	return kept
+}
+
+func (m HostChecks) metadataFuncInterval(cr *v1alpha1.PgBouncerAurora) time.Duration {
+	interval, fallback := time.Duration(0), time.Duration(0)
+	switch phase := cr.Status.BlueGreen.Phase; {
+	case phase == "" || phase == v1alpha1.BlueGreenPrepared || phase == v1alpha1.BlueGreenCompleted:
+		if cr.Status.BlueGreen.DeploymentIdentifier == "" {
+			interval, fallback = m.MetadataFuncIdleInterval, DefaultMetadataFuncIdleInterval
+		} else {
+			interval, fallback = m.MetadataFuncPreparedInterval, DefaultMetadataFuncPreparedInterval
+		}
+	default:
+		interval, fallback = m.MetadataFuncWindowInterval, DefaultMetadataFuncWindowInterval
+	}
+	if interval > 0 {
+		return interval
+	}
+	return fallback
+}
+
+// checkMetadataFuncDue runs the metadata check on its own pooled source wire
+// when the per-phase cadence elapsed. The pool's pacing map is process-local:
+// a restart merely re-checks once early.
+func (m HostChecks) checkMetadataFuncDue(ctx context.Context, cr *v1alpha1.PgBouncerAurora, username, password string, timeout time.Duration) *MetadataFuncCheck {
+	if m.Pool == nil {
+		return nil
+	}
+	spec := cr.Spec.Discovery
+	endpoint := ClusterEndpoint(spec.ClusterName, "cluster", spec.EndpointDomain)
+	if endpoint == "" {
+		return nil
+	}
+	interval := m.metadataFuncInterval(cr)
+	key := crKey(cr)
+	now := m.clock()
+	m.Pool.mu.Lock()
+	if m.Pool.metadataAt == nil {
+		m.Pool.metadataAt = map[string]time.Time{}
+	}
+	last, seen := m.Pool.metadataAt[key]
+	if seen && now.Sub(last) < interval {
+		m.Pool.mu.Unlock()
+		return nil
+	}
+	m.Pool.metadataAt[key] = now
+	m.Pool.mu.Unlock()
+
+	port := spec.Port
+	if port <= 0 {
+		port = 5432
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	dsn := discoveryDSN(cr, endpoint, port, username, password, timeout)
+	entry := m.Pool.entry(key, metadataFuncProbeName)
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	reused := entry.conn != nil && entry.endpoint == endpoint &&
+		entry.uses < m.reuseLimit() && now.Sub(entry.connectedAt) < m.connLifetime()
+	if !reused {
+		entry.close()
+		if err := m.redial(dialCtx, entry, dsn, endpoint); err != nil {
+			return &MetadataFuncCheck{Checked: true, Err: err.Error()}
+		}
+	}
+	check := checkMetadataFunc(dialCtx, entry.conn)
+	if check.Err != "" && reused {
+		entry.close()
+		if err := m.redial(dialCtx, entry, dsn, endpoint); err != nil {
+			return &MetadataFuncCheck{Checked: true, Err: err.Error()}
+		}
+		check = checkMetadataFunc(dialCtx, entry.conn)
+	}
+	if check.Err != "" {
+		entry.close()
+	} else {
+		entry.uses++
+	}
+	return &check
 }
 
 func (m HostChecks) checkOne(ctx context.Context, cr *v1alpha1.PgBouncerAurora, name, endpoint string, port int32, username, password string, timeout time.Duration) HostCheck {

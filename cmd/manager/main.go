@@ -45,6 +45,7 @@ func main() {
 	var enableLeaderElection bool
 	var rdsRatePerSecond, workers, monitorWorkersPerCR, monitorConnReuse int
 	var monitorConnLifetime time.Duration
+	var metadataFuncPreparedInterval, metadataFuncWindowInterval, metadataFuncIdleInterval time.Duration
 	var rdsRefreshInterval, rdsBlueGreenInterval, rdsImmediateInterval, rdsAPITimeout time.Duration
 	var baseInterval, discoveryInterval, discoveryTimeout, monitorInterval, monitorTimeout time.Duration
 	var statusRefreshInterval time.Duration
@@ -74,6 +75,12 @@ func main() {
 		"probes served by one pooled monitor connection before it reconnects")
 	flag.DurationVar(&monitorConnLifetime, "monitor-conn-lifetime", observe.DefaultMonitorConnLifetime,
 		"maximum age of a pooled monitor connection before it reconnects")
+	flag.DurationVar(&metadataFuncPreparedInterval, "metadata-func-prepared-interval", observe.DefaultMetadataFuncPreparedInterval,
+		"fast-switchover metadata check cadence while a blue/green deployment is prepared")
+	flag.DurationVar(&metadataFuncWindowInterval, "metadata-func-window-interval", observe.DefaultMetadataFuncWindowInterval,
+		"fast-switchover metadata check cadence while a blue/green window is open")
+	flag.DurationVar(&metadataFuncIdleInterval, "metadata-func-idle-interval", observe.DefaultMetadataFuncIdleInterval,
+		"fast-switchover metadata check cadence with no blue/green deployment")
 	flag.IntVar(&workers, "workers", 4,
 		"per-CR reconcile concurrency (MaxConcurrentReconciles)")
 	flag.StringVar(&watchNamespace, "watch-namespace", "",
@@ -240,12 +247,15 @@ func main() {
 			SQL:                 observe.SQLDiscovery{Client: manager.GetClient(), Timeout: discoveryTimeout},
 			TargetDiscoveryGate: observe.NewTargetDiscoveryGate(),
 			Hosts: observe.HostChecks{
-				Client:      manager.GetClient(),
-				Timeout:     monitorTimeout,
-				Workers:     monitorWorkersPerCR,
-				ReuseCount:  monitorConnReuse,
-				MaxLifetime: monitorConnLifetime,
-				Pool:        observe.NewProbePool(),
+				Client:                       manager.GetClient(),
+				Timeout:                      monitorTimeout,
+				Workers:                      monitorWorkersPerCR,
+				ReuseCount:                   monitorConnReuse,
+				MaxLifetime:                  monitorConnLifetime,
+				MetadataFuncPreparedInterval: metadataFuncPreparedInterval,
+				MetadataFuncWindowInterval:   metadataFuncWindowInterval,
+				MetadataFuncIdleInterval:     metadataFuncIdleInterval,
+				Pool:                         observe.NewProbePool(),
 			},
 			RDS:                  rdsDiscovery,
 			Now:                  time.Now,

@@ -6896,3 +6896,23 @@ func TestBlueGreenReturnGiveUpForceCloses(t *testing.T) {
 		t.Fatalf("a return that cannot validate must force-close after the give-up window: %+v", verdict)
 	}
 }
+
+func TestBlueGreenReturnFollowsReaderEndpointAnswer(t *testing.T) {
+	s := servingGreenCoordinateFixture(t)
+	s.Resource.Spec.Discovery = v1alpha1.DiscoverySpec{ClusterName: "pg", EndpointDomain: "cozy.example"}
+	s.Monitor.Hosts[clusterWriterProbeName] = observe.HostCheck{
+		Reachable: true, Identity: "renamed-writer", Address: "10.0.1.11", Port: 5432,
+	}
+	// Aurora answers the reader endpoint from the writer: no readers are
+	// left, so the writer fallback is the proven reader wire.
+	s.Monitor.Hosts[clusterReaderProbeName] = observe.HostCheck{
+		Reachable: true, Identity: "renamed-writer", Address: "10.0.1.11", Port: 5432,
+	}
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.Observation.Monitor.Targets[clusterReaderProbeName] == "" {
+		t.Fatalf("an open committed window must probe the reader endpoint too: %+v", verdict.Observation.Monitor.Targets)
+	}
+	if verdict.ReturnMode != "" && len(verdict.Reader.Desired.BackendHosts) != 1 {
+		t.Fatalf("a writer answering the reader endpoint must collapse readers to the writer fallback: %+v", verdict.Reader)
+	}
+}

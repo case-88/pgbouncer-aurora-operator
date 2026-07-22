@@ -188,6 +188,19 @@ func conclusiveMetadataFuncState(state v1alpha1.BlueGreenMetadataFuncState) bool
 	}
 }
 
+// liveMetadataFuncCheck resolves this pass's metadata answer: the paced
+// monitor-wire check owns the cadence; the discovery-carried check remains
+// the compatibility fallback.
+func liveMetadataFuncCheck(s observe.Snapshot) (observe.MetadataFuncCheck, time.Time, bool) {
+	if s.Monitor.Ran && s.Monitor.MetadataFunc != nil && s.Monitor.MetadataFunc.Checked {
+		return *s.Monitor.MetadataFunc, s.Now, true
+	}
+	if s.Discovery.DiscoveryAttemptedLive() && s.Discovery.MetadataFunc.Checked {
+		return s.Discovery.MetadataFunc, s.Discovery.ObservedAt, true
+	}
+	return observe.MetadataFuncCheck{}, time.Time{}, false
+}
+
 // currentMetadataFuncLifecycle prefers the current live SQL answer. A
 // same-deployment COMPLETED checkpoint is terminal and survives the function
 // error Aurora may return after the switch has finished.
@@ -196,8 +209,8 @@ func currentMetadataFuncLifecycle(s observe.Snapshot, deploymentID string) metad
 	if priorCompleted {
 		return prior
 	}
-	if s.Discovery.DiscoveryAttemptedLive() && s.Discovery.MetadataFunc.Checked {
-		state := classifyMetadataFunc(s.Discovery.MetadataFunc)
+	if check, observedAt, live := liveMetadataFuncCheck(s); live {
+		state := classifyMetadataFunc(check)
 		// The SQL function has no deployment identity. COMPLETED belongs only to
 		// an epoch that already entered its lifecycle; otherwise it may be the
 		// previous deployment's terminal echo.
@@ -205,7 +218,6 @@ func currentMetadataFuncLifecycle(s observe.Snapshot, deploymentID string) metad
 			return metadataFuncLifecycle{}
 		}
 		if conclusiveMetadataFuncState(state) {
-			observedAt := s.Discovery.ObservedAt
 			if observedAt.IsZero() {
 				observedAt = s.Now
 			}
@@ -1603,12 +1615,18 @@ func blueGreenObservationRequest(s observe.Snapshot, verdict BlueGreenVerdict) O
 	return request
 }
 
-// clusterWriterProbeName keys the identity-free cluster writer endpoint probe
-// in the monitor target map. Its answer is the third completion evidence: the
-// blue name pointing at the committed Green coordinate and answering writable
-// proves AWS finished the name handoff, even when the metadata function and
-// the RDS budget both miss it.
-const clusterWriterProbeName = "cluster:writer"
+// The identity-free cluster endpoint probes in the monitor target map. The
+// writer answer is the third completion evidence: the blue name pointing at
+// the committed Green coordinate and answering writable proves AWS finished
+// the name handoff, even when the metadata function and the RDS budget both
+// miss it. The reader answer proves where reads belong: a restored reader
+// name jumps the readers, and a writer answering the reader endpoint means
+// Aurora itself routes reads to the writer (a one-member cluster, or every
+// reader gone), so the writer fallback is the correct wire, not a guess.
+const (
+	clusterWriterProbeName = "cluster:writer"
+	clusterReaderProbeName = "cluster:reader"
+)
 
 // steadyDiscoveryInterval is the operator's normal SQL discovery pace
 // (--discovery-interval); a window never accelerates it.
@@ -1624,14 +1642,19 @@ func addClusterWriterProbe(s observe.Snapshot, request *ObservationRequest) {
 		return
 	}
 	spec := s.Resource.Spec.Discovery
-	endpoint := observe.ClusterEndpoint(spec.ClusterName, "cluster", spec.EndpointDomain)
-	if endpoint == "" {
-		return
+	targets := map[string]string{
+		clusterWriterProbeName: observe.ClusterEndpoint(spec.ClusterName, "cluster", spec.EndpointDomain),
+		clusterReaderProbeName: observe.ClusterEndpoint(spec.ClusterName, "cluster-ro", spec.EndpointDomain),
 	}
-	if request.Monitor.Targets == nil {
-		request.Monitor.Targets = map[string]string{}
+	for name, endpoint := range targets {
+		if endpoint == "" {
+			continue
+		}
+		if request.Monitor.Targets == nil {
+			request.Monitor.Targets = map[string]string{}
+		}
+		request.Monitor.Targets[name] = endpoint
 	}
-	request.Monitor.Targets[clusterWriterProbeName] = endpoint
 }
 
 func blueGreenCompletionObserved(s observe.Snapshot, verdict BlueGreenVerdict) bool {
@@ -2255,6 +2278,15 @@ func checkedSourceReturnTargets(s observe.Snapshot, health HealthVerdict) (RoleT
 			continue
 		}
 		readerHosts[name] = endpoint
+	}
+	if answer, answered := s.Monitor.Hosts[clusterReaderProbeName]; answered && answer.Reachable {
+		// The reader endpoint's own answer outranks the subset: a writer
+		// answering it means Aurora already routes reads to the writer (one
+		// member left, or every reader gone), so the writer fallback is the
+		// proven wire, not a guess.
+		if !answer.InRecovery {
+			readerHosts = nil
+		}
 	}
 	writer := reloadWriterTarget(s, writerEndpoint)
 	reader := readerTargetFromHosts(s, sortedHosts(readerHosts), writer)
