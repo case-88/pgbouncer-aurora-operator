@@ -7070,3 +7070,19 @@ func TestBlueGreenImmediateNotSpentOnUnproducedAnswer(t *testing.T) {
 		t.Fatalf("a produced abstention must spend the immediate budget: %+v", spent.Observation.RDSImmediate)
 	}
 }
+
+// A slow switchover (replication catch-up) may hold IN_PROGRESS far past the
+// give-up window: while any source still claims the switchover runs, the
+// timer must not force-close the record.
+func TestBlueGreenReturnGiveUpBlockedWhileClaimed(t *testing.T) {
+	s := servingGreenCoordinateFixture(t)
+	switchedAt := metav1.NewTime(s.Now.Add(-returnGiveUp - time.Minute))
+	s.Resource.Status.BlueGreen.ReturnMode = v1alpha1.BlueGreenReturnReload
+	s.Resource.Status.BlueGreen.SwitchedAt = &switchedAt
+	s.SourceMonitor = observe.MonitorObservation{}
+	s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.Phase == v1alpha1.BlueGreenCompleted {
+		t.Fatalf("a claimed switchover must block the give-up timer: %+v", verdict)
+	}
+}

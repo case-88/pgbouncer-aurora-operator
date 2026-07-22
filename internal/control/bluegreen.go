@@ -2352,7 +2352,11 @@ func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict, health H
 		// give-up window the record closes anyway — anchored on the durable
 		// switch time, the same three minutes the AWS wrapper ships — and
 		// the completion latch still prevents this deployment reopening.
-		if !verdict.SwitchedAt.IsZero() && s.Now.Sub(verdict.SwitchedAt) >= returnGiveUp {
+		// A switchover that provably still runs (the function or the RDS
+		// budget claiming IN_PROGRESS/POST, or an explicit FAILED) blocks
+		// the timer: replication catch-up can legitimately take longer.
+		if !signals.claimed && !signals.failed &&
+			!verdict.SwitchedAt.IsZero() && s.Now.Sub(verdict.SwitchedAt) >= returnGiveUp {
 			return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: completionReturnTimer}
 		}
 		verdict.Phase = v1alpha1.BlueGreenWaiting
@@ -2376,8 +2380,10 @@ func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict, health H
 		return verdict
 	}
 	// A jump authorized by DNS alone holds here, wire already correct, until
-	// conclusive evidence or the give-up timer finishes the window.
-	if !signals.completed && !(!verdict.SwitchedAt.IsZero() && s.Now.Sub(verdict.SwitchedAt) >= returnGiveUp) {
+	// conclusive evidence or the give-up timer finishes the window. An
+	// actively claimed or failed switchover blocks the timer the same way.
+	if !signals.completed && !(!signals.claimed && !signals.failed &&
+		!verdict.SwitchedAt.IsZero() && s.Now.Sub(verdict.SwitchedAt) >= returnGiveUp) {
 		verdict.Target = keepPublished(s.Published.Writer)
 		verdict.Reader = keepPublished(s.Published.Reader)
 		verdict.Phase = v1alpha1.BlueGreenSettling
