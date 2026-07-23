@@ -59,6 +59,7 @@ func reduceBlueGreenCoordinates(s observe.Snapshot, verdict *BlueGreenVerdict, p
 	verdict.Coordinates = &v1alpha1.BlueGreenCoordinateSetStatus{Members: members}
 }
 
+// newBlueGreenCoordinateLaneView builds one lane view only from usable discovery for the active deployment.
 func newBlueGreenCoordinateLaneView(lane v1alpha1.BlueGreenLane, discovery observe.DiscoveryObservation, monitor observe.MonitorObservation, coordinateMonitor observe.BlueGreenCoordinateMonitorObservation, deploymentID string) blueGreenCoordinateLaneView {
 	view := blueGreenCoordinateLaneView{lane: lane, discovery: discovery, monitor: monitor, coordinateMonitor: coordinateMonitor}
 	if !discovery.DiscoveryAvailable() || discovery.Writer == "" ||
@@ -80,6 +81,7 @@ func sqlRoleMap(writer string, readers []string) map[string]v1alpha1.BlueGreenSQ
 	return roles
 }
 
+// reduceBlueGreenCoordinateLane folds one discovery and monitor pass into durable member coordinates.
 func reduceBlueGreenCoordinateLane(s observe.Snapshot, deploymentID string, prior []v1alpha1.BlueGreenMemberCoordinateStatus, view blueGreenCoordinateLaneView) []v1alpha1.BlueGreenMemberCoordinateStatus {
 	consumed := make(map[int]bool)
 	names := make([]string, 0, len(view.roles))
@@ -196,6 +198,7 @@ func seedEmptyCoordinate(s observe.Snapshot, next, previous v1alpha1.BlueGreenMe
 	return next
 }
 
+// advanceBlueGreenMemberCoordinate advances one member's identity, health, coordinate, and writer-role evidence.
 func advanceBlueGreenMemberCoordinate(s observe.Snapshot, previous v1alpha1.BlueGreenMemberCoordinateStatus, hasPrevious bool, obs memberObservation) v1alpha1.BlueGreenMemberCoordinateStatus {
 	next := restampMemberIdentity(previous, obs)
 
@@ -245,18 +248,22 @@ func advanceBlueGreenMemberCoordinate(s observe.Snapshot, previous v1alpha1.Blue
 	return next
 }
 
+// advanceCoordinatePhase chooses between the active address, a gated candidate, and DNS fallback.
 func advanceCoordinatePhase(s observe.Snapshot, next *v1alpha1.BlueGreenMemberCoordinateStatus, previous v1alpha1.BlueGreenMemberCoordinateStatus, obs memberObservation, proposal blueGreenCoordinateProposalObservation, proposalChecked, hadActive, memberReachable bool) {
 	unhealthyThreshold, healthyThreshold := healthPolicy(s)
 	demotionFloor := unhealthyAfter(s)
 	candidateSucceeded := false
 	switch {
 	case proposalChecked && proposal.verified && previous.Address != "" && proposal.check.Address == previous.Address:
+		// The same physical address is a representation recovery, not a move.
 		next.Address = previous.Address
 		if next.CoordinatePhase == v1alpha1.BlueGreenCoordinateDNSFallback && next.AddressHealth.Phase == v1alpha1.HealthHealthy {
 			next.ActiveCoordinate = previous.Address
 			next.CoordinatePhase = v1alpha1.BlueGreenCoordinateIPVerified
 		}
 	case proposalChecked && proposal.verified && proposal.check.Address != previous.Address:
+		// A different address cannot replace the serving wire until its own
+		// health gate converges.
 		next.Candidate = advanceBlueGreenCoordinateCandidate(next.Candidate, obs.label, obs.endpoint, proposal.check, true, s.Now, s.MonitorInterval, unhealthyThreshold, healthyThreshold, demotionFloor)
 		candidateSucceeded = true
 	}
@@ -339,6 +346,7 @@ func promoteBlueGreenCoordinateCandidate(s observe.Snapshot, previous v1alpha1.B
 	return next
 }
 
+// advanceMissingBlueGreenMemberCoordinate preserves an omitted member while advancing only fresh target-side evidence.
 func advanceMissingBlueGreenMemberCoordinate(s observe.Snapshot, previous v1alpha1.BlueGreenMemberCoordinateStatus, view blueGreenCoordinateLaneView) v1alpha1.BlueGreenMemberCoordinateStatus {
 	next := copyBlueGreenMemberCoordinate(previous)
 	if previous.Lane != view.lane || view.lane != v1alpha1.BlueGreenLaneTarget || !view.discovery.DiscoveryLive() {
@@ -375,6 +383,7 @@ func advanceCoordinateHealth(s observe.Snapshot, health *v1alpha1.InstanceHealth
 	refreshInstanceHealthObservation(health, previous, s.Now, s.MonitorInterval)
 }
 
+// advanceMissingBlueGreenCoordinateHealth advances health for a durable coordinate omitted from live target discovery.
 func advanceMissingBlueGreenCoordinateHealth(s observe.Snapshot, next *v1alpha1.BlueGreenMemberCoordinateStatus, check observe.HostCheck, probes observe.BlueGreenMemberCoordinateObservation) {
 	identityVerified := blueGreenMonitorIdentityVerified(next.ObservedLabel, next.Port, check)
 	memberReachable := identityVerified && check.Reachable
@@ -399,8 +408,11 @@ func advanceMissingBlueGreenCoordinateHealth(s observe.Snapshot, next *v1alpha1.
 	}
 }
 
+// advanceBlueGreenWriterRoleGate tracks writable and non-writable evidence for target writer handoff.
 func advanceBlueGreenWriterRoleGate(s observe.Snapshot, previous v1alpha1.BlueGreenWriterRoleGateStatus, role v1alpha1.BlueGreenSQLRole, prior, current v1alpha1.BlueGreenMemberCoordinateStatus, fallback observe.HostCheck, fallbackChecked bool, probes observe.BlueGreenMemberCoordinateObservation) v1alpha1.BlueGreenWriterRoleGateStatus {
 	next := previous
+	// Closing evidence belongs to the active address; opening evidence belongs
+	// to the candidate when one exists.
 	active, activeChecked := blueGreenRoleProbe(prior.Port, prior.Address, fallback, fallbackChecked, probes.Active)
 	proposed, proposedChecked := blueGreenRoleProbe(current.Port, "", fallback, fallbackChecked, probes.Candidate)
 	if current.Candidate == nil {
@@ -436,6 +448,7 @@ func advanceBlueGreenWriterRoleGate(s observe.Snapshot, previous v1alpha1.BlueGr
 	return next
 }
 
+// blueGreenRoleProbe selects a dedicated coordinate probe or a compatible member probe.
 func blueGreenRoleProbe(port int32, activeAddress string, fallback observe.HostCheck, fallbackChecked bool, dedicated observe.BlueGreenCoordinateProbeObservation) (observe.HostCheck, bool) {
 	if dedicated.Checked {
 		return dedicated.Check, true
@@ -449,6 +462,7 @@ func blueGreenRoleProbe(port int32, activeAddress string, fallback observe.HostC
 	return fallback, true
 }
 
+// advanceBlueGreenRoleCounter advances one role streak only when the role was actually observed.
 func advanceBlueGreenRoleCounter(streak int32, since *metav1.Time, observed, success bool, threshold int32, now time.Time) (int32, *metav1.Time) {
 	if !observed {
 		return streak, copyMetaTime(since)
@@ -463,12 +477,14 @@ func advanceBlueGreenRoleCounter(streak int32, since *metav1.Time, observed, suc
 	return cappedIncrement(streak, threshold), copyMetaTime(since)
 }
 
+// blueGreenWriterWritableReady reports whether writable evidence crossed its count, time, and freshness gates.
 func blueGreenWriterWritableReady(s observe.Snapshot, gate v1alpha1.BlueGreenWriterRoleGateStatus) bool {
 	_, threshold := healthPolicy(s)
 	return gate.WritableStreak >= threshold && gate.WritableSince != nil && healthFresh(s, gate.LastObservedAt) &&
 		s.Now.Sub(gate.WritableSince.Time) >= healthyAfter(s)
 }
 
+// blueGreenWriterNonWritableReady reports whether non-writable evidence crossed its count, time, and freshness gates.
 func blueGreenWriterNonWritableReady(s observe.Snapshot, gate v1alpha1.BlueGreenWriterRoleGateStatus) bool {
 	threshold, _ := healthPolicy(s)
 	return gate.NonWritableStreak >= threshold && gate.NonWritableSince != nil && healthFresh(s, gate.LastObservedAt) &&
@@ -480,9 +496,12 @@ type blueGreenCoordinateProposalObservation struct {
 	verified bool
 }
 
+// blueGreenCoordinateProposal selects the first identity- and role-verified coordinate proposal.
 func blueGreenCoordinateProposal(obs memberObservation) (blueGreenCoordinateProposalObservation, bool) {
 	lane, label, endpoint, port, role := obs.lane, obs.label, obs.endpoint, obs.port, obs.role
 	fallback, fallbackChecked, probes := obs.check, obs.checked, obs.probes
+	// Prefer the endpoint-bound discovery probe, then an existing candidate,
+	// then the active wire. The generic member check is the last fallback.
 	ordered := []struct {
 		probe      observe.BlueGreenCoordinateProbeObservation
 		discovered bool
@@ -514,6 +533,7 @@ func blueGreenCoordinateProposal(obs memberObservation) (blueGreenCoordinateProp
 	return blueGreenCoordinateProposalObservation{check: fallback, verified: verified}, true
 }
 
+// blueGreenActiveAddressObservation derives whether the current active address was observed and remained reachable.
 func blueGreenActiveAddressObservation(previous v1alpha1.BlueGreenMemberCoordinateStatus, obs memberObservation, proposal blueGreenCoordinateProposalObservation, proposalChecked bool) (bool, bool) {
 	label, port := obs.label, obs.port
 	fallback, fallbackChecked, probes := obs.check, obs.checked, obs.probes
@@ -537,10 +557,13 @@ func blueGreenActiveAddressObservation(previous v1alpha1.BlueGreenMemberCoordina
 	return false, false
 }
 
+// advanceBlueGreenCoordinateCandidate debounces a replacement address without disturbing the serving coordinate.
 func advanceBlueGreenCoordinateCandidate(previous *v1alpha1.BlueGreenCoordinateCandidateStatus, label, endpoint string, check observe.HostCheck, success bool, now time.Time, monitorInterval time.Duration, unhealthyThreshold, healthyThreshold int32, failureFloor time.Duration) *v1alpha1.BlueGreenCoordinateCandidateStatus {
 	if previous == nil && !success {
 		return nil
 	}
+	// A changed address starts a new gate; failures without a replacement
+	// address continue debouncing the existing candidate.
 	sameCandidate := previous != nil && (!success || (previous.Address == check.Address && previous.Port == check.Port))
 	var next v1alpha1.BlueGreenCoordinateCandidateStatus
 	if sameCandidate {
@@ -562,6 +585,8 @@ func advanceBlueGreenCoordinateCandidate(previous *v1alpha1.BlueGreenCoordinateC
 
 	beforeGate := next.Gate
 	if success {
+		// Success and failure streaks are mutually exclusive so stale evidence
+		// cannot satisfy both promotion and removal.
 		next.Gate.FailureStreak = 0
 		next.Gate.FailingSince = nil
 		if next.Gate.SucceedingSince == nil {
@@ -603,6 +628,7 @@ func blueGreenCoordinateCandidateReady(s observe.Snapshot, candidate *v1alpha1.B
 	return candidate.Gate.SuccessStreak >= healthyThreshold && s.Now.Sub(candidate.Gate.SucceedingSince.Time) >= healthyAfter(s)
 }
 
+// coordinateIndexByLabel finds the unused durable coordinate carrying the same lane and label.
 func coordinateIndexByLabel(members []v1alpha1.BlueGreenMemberCoordinateStatus, consumed map[int]bool, lane v1alpha1.BlueGreenLane, label string) int {
 	for index := range members {
 		if !consumed[index] && members[index].Lane == lane && members[index].ObservedLabel == label {
@@ -612,6 +638,7 @@ func coordinateIndexByLabel(members []v1alpha1.BlueGreenMemberCoordinateStatus, 
 	return -1
 }
 
+// coordinateAliasIndex finds the unique unused prior alias at the same verified address and port.
 func coordinateAliasIndex(members []v1alpha1.BlueGreenMemberCoordinateStatus, consumed map[int]bool, view blueGreenCoordinateLaneView, label string, check observe.HostCheck, port int32) int {
 	if !blueGreenMonitorIdentityVerified(label, port, check) || !blueGreenMonitorRoleMatches(view.roles[label], check) || check.Address == "" {
 		return -1
@@ -633,6 +660,7 @@ func coordinateAliasIndex(members []v1alpha1.BlueGreenMemberCoordinateStatus, co
 	return candidate
 }
 
+// coordinateClaimedByCurrentMember reports whether another current member already owns the observed address.
 func coordinateClaimedByCurrentMember(members []v1alpha1.BlueGreenMemberCoordinateStatus, view blueGreenCoordinateLaneView, label string, check observe.HostCheck, port int32) bool {
 	if check.Address == "" || check.Port != port {
 		return false
@@ -648,10 +676,12 @@ func coordinateClaimedByCurrentMember(members []v1alpha1.BlueGreenMemberCoordina
 	return false
 }
 
+// blueGreenMonitorIdentityVerified requires a clean probe from the expected member and port.
 func blueGreenMonitorIdentityVerified(label string, port int32, check observe.HostCheck) bool {
 	return check.Err == "" && check.Reachable && check.Identity == label && check.Address != "" && check.Port > 0 && (port <= 0 || check.Port == port)
 }
 
+// blueGreenMonitorRoleMatches requires the probe's writable state to match the discovered SQL role.
 func blueGreenMonitorRoleMatches(role v1alpha1.BlueGreenSQLRole, check observe.HostCheck) bool {
 	switch role {
 	case v1alpha1.BlueGreenSQLRoleWriter:
@@ -663,6 +693,7 @@ func blueGreenMonitorRoleMatches(role v1alpha1.BlueGreenSQLRole, check observe.H
 	}
 }
 
+// blueGreenDiscoveryPort chooses the discovery port and falls back to the CR database port.
 func blueGreenDiscoveryPort(s observe.Snapshot, discovery observe.DiscoveryObservation) int32 {
 	if discovery.Port > 0 {
 		return discovery.Port
@@ -673,6 +704,7 @@ func blueGreenDiscoveryPort(s observe.Snapshot, discovery observe.DiscoveryObser
 	return 5432
 }
 
+// confirmedHealthyStatus creates a durable health value already beyond the recovery threshold.
 func confirmedHealthyStatus(healthyThreshold int32, now time.Time) v1alpha1.InstanceHealthStatus {
 	value := metav1.NewTime(now)
 	return v1alpha1.InstanceHealthStatus{
@@ -683,6 +715,7 @@ func confirmedHealthyStatus(healthyThreshold int32, now time.Time) v1alpha1.Inst
 	}
 }
 
+// refreshInstanceHealthObservation refreshes health observation time only at the shared monitor boundary.
 func refreshInstanceHealthObservation(next *v1alpha1.InstanceHealthStatus, previous v1alpha1.InstanceHealthStatus, now time.Time, interval time.Duration) {
 	if healthStateChanged(previous, *next) || shouldRefreshHealthTimestamp(previous.LastObservedAt, now, interval) {
 		value := metav1.NewTime(now)
@@ -690,6 +723,7 @@ func refreshInstanceHealthObservation(next *v1alpha1.InstanceHealthStatus, previ
 	}
 }
 
+// stampBlueGreenCoordinateObservation stamps a coordinate only when its durable facts changed or became stale.
 func stampBlueGreenCoordinateObservation(next *v1alpha1.BlueGreenMemberCoordinateStatus, previous v1alpha1.BlueGreenMemberCoordinateStatus, hadPrevious bool, now time.Time) {
 	before := copyBlueGreenMemberCoordinate(previous)
 	after := copyBlueGreenMemberCoordinate(*next)
@@ -703,18 +737,21 @@ func stampBlueGreenCoordinateObservation(next *v1alpha1.BlueGreenMemberCoordinat
 	}
 }
 
+// candidateGateChanged compares the candidate's debouncing counters and timestamps.
 func candidateGateChanged(a, b v1alpha1.BlueGreenCandidateGateStatus) bool {
 	left, right := a, b
 	left.LastObservedAt, right.LastObservedAt = nil, nil
 	return !equality.Semantic.DeepEqual(left, right)
 }
 
+// sameBlueGreenCandidateFacts compares candidate facts while ignoring observation timestamp churn.
 func sameBlueGreenCandidateFacts(a, b v1alpha1.BlueGreenCoordinateCandidateStatus) bool {
 	left, right := a, b
 	left.ObservedAt, right.ObservedAt = nil, nil
 	return equality.Semantic.DeepEqual(left, right)
 }
 
+// sortBlueGreenCoordinates orders coordinates deterministically by lane, label, and endpoint.
 func sortBlueGreenCoordinates(members []v1alpha1.BlueGreenMemberCoordinateStatus) {
 	sort.Slice(members, func(i, j int) bool {
 		if members[i].Lane != members[j].Lane {
@@ -730,6 +767,7 @@ func sortBlueGreenCoordinates(members []v1alpha1.BlueGreenMemberCoordinateStatus
 	})
 }
 
+// copyBlueGreenMemberCoordinate deep-copies one durable member coordinate and nested status values.
 func copyBlueGreenMemberCoordinate(input v1alpha1.BlueGreenMemberCoordinateStatus) v1alpha1.BlueGreenMemberCoordinateStatus {
 	out := input
 	out.ObservedAt = copyMetaTime(input.ObservedAt)
@@ -745,6 +783,7 @@ func copyBlueGreenMemberCoordinate(input v1alpha1.BlueGreenMemberCoordinateStatu
 	return out
 }
 
+// copyBlueGreenCoordinateCandidate deep-copies a replacement coordinate candidate.
 func copyBlueGreenCoordinateCandidate(input v1alpha1.BlueGreenCoordinateCandidateStatus) v1alpha1.BlueGreenCoordinateCandidateStatus {
 	out := input
 	out.ObservedAt = copyMetaTime(input.ObservedAt)
@@ -754,6 +793,7 @@ func copyBlueGreenCoordinateCandidate(input v1alpha1.BlueGreenCoordinateCandidat
 	return out
 }
 
+// copyInstanceHealthStatus deep-copies one durable health status.
 func copyInstanceHealthStatus(input v1alpha1.InstanceHealthStatus) v1alpha1.InstanceHealthStatus {
 	out := input
 	out.FailingSince = copyMetaTime(input.FailingSince)
@@ -762,6 +802,7 @@ func copyInstanceHealthStatus(input v1alpha1.InstanceHealthStatus) v1alpha1.Inst
 	return out
 }
 
+// copyMetaTime copies a Kubernetes timestamp pointer without aliasing it.
 func copyMetaTime(input *metav1.Time) *metav1.Time {
 	if input == nil {
 		return nil
@@ -821,6 +862,7 @@ func findBlueGreenRoles(s observe.Snapshot, evidence EvidenceVerdict, view obser
 	return blueGreenRoles{Groups: groups, TargetWriter: targetWriter, Certain: certain}
 }
 
+// targetCoordinateByLabel finds a target-lane coordinate by observed member label.
 func targetCoordinateByLabel(coordinates *v1alpha1.BlueGreenCoordinateSetStatus, label string) (v1alpha1.BlueGreenMemberCoordinateStatus, bool) {
 	if coordinates == nil || label == "" {
 		return v1alpha1.BlueGreenMemberCoordinateStatus{}, false
@@ -833,6 +875,7 @@ func targetCoordinateByLabel(coordinates *v1alpha1.BlueGreenCoordinateSetStatus,
 	return v1alpha1.BlueGreenMemberCoordinateStatus{}, false
 }
 
+// targetCoordinateByHost finds a target-lane coordinate by any serving host representation.
 func targetCoordinateByHost(coordinates *v1alpha1.BlueGreenCoordinateSetStatus, host string) (v1alpha1.BlueGreenMemberCoordinateStatus, bool) {
 	if coordinates == nil || host == "" {
 		return v1alpha1.BlueGreenMemberCoordinateStatus{}, false
@@ -845,10 +888,12 @@ func targetCoordinateByHost(coordinates *v1alpha1.BlueGreenCoordinateSetStatus, 
 	return v1alpha1.BlueGreenMemberCoordinateStatus{}, false
 }
 
+// blueGreenMemberHasHost reports whether a member exposes the supplied active, endpoint, or address host.
 func blueGreenMemberHasHost(member v1alpha1.BlueGreenMemberCoordinateStatus, host string) bool {
 	return host != "" && (host == member.ActiveCoordinate || host == member.Address || host == member.Endpoint)
 }
 
+// committedBlueGreenCoordinate returns the coordinate currently committed by durable blue/green status.
 func committedBlueGreenCoordinate(s observe.Snapshot) string {
 	if s.Resource == nil {
 		return ""
@@ -856,6 +901,7 @@ func committedBlueGreenCoordinate(s observe.Snapshot) string {
 	return s.Resource.Status.BlueGreen.CommittedCoordinate
 }
 
+// targetCoordinateHost returns the member's active coordinate with endpoint fallback.
 func targetCoordinateHost(member v1alpha1.BlueGreenMemberCoordinateStatus) string {
 	if member.ActiveCoordinate != "" {
 		return member.ActiveCoordinate
@@ -871,14 +917,17 @@ func targetCoordinateUsable(s observe.Snapshot, member v1alpha1.BlueGreenMemberC
 		healthPhaseFresh(s, member.MemberHealth, v1alpha1.HealthHealthy)
 }
 
+// targetWriterCoordinateUsable applies writer-specific recovery rules to a usable target coordinate.
 func targetWriterCoordinateUsable(s observe.Snapshot, member v1alpha1.BlueGreenMemberCoordinateStatus) bool {
 	return member.Candidate == nil && targetCoordinateUsable(s, member) && !member.InRecovery
 }
 
+// targetReaderCoordinateUsable applies reader-specific candidate rules to a usable target coordinate.
 func targetReaderCoordinateUsable(s observe.Snapshot, member v1alpha1.BlueGreenMemberCoordinateStatus) bool {
 	return targetCoordinateUsable(s, member) && member.InRecovery
 }
 
+// publishedReaderHasCoordinate reports whether the published reader wire already contains the coordinate.
 func publishedReaderHasCoordinate(s observe.Snapshot, member v1alpha1.BlueGreenMemberCoordinateStatus) bool {
 	for _, host := range s.Published.Reader.Desired.BackendHosts {
 		if host == member.ActiveCoordinate || host == member.Address || host == member.Endpoint {
@@ -888,6 +937,7 @@ func publishedReaderHasCoordinate(s observe.Snapshot, member v1alpha1.BlueGreenM
 	return false
 }
 
+// uniqueSortedNamesExcluding deduplicates and sorts names while excluding one member.
 func uniqueSortedNamesExcluding(names []string, excluded string) []string {
 	set := make(map[string]struct{}, len(names))
 	for _, name := range names {

@@ -237,6 +237,7 @@ func steadyDiscoveryInterval(s observe.Snapshot) time.Duration {
 	return 3 * time.Second
 }
 
+// addClusterWriterProbe adds identity-free writer and reader cluster endpoint probes.
 func addClusterWriterProbe(s observe.Snapshot, request *ObservationRequest) {
 	if s.Resource == nil {
 		return
@@ -257,6 +258,7 @@ func addClusterWriterProbe(s observe.Snapshot, request *ObservationRequest) {
 	}
 }
 
+// blueGreenCompletionObserved reports whether metadata or immediate RDS supplied terminal completion evidence.
 func blueGreenCompletionObserved(s observe.Snapshot, verdict BlueGreenVerdict) bool {
 	if verdict.ReturnMode != "" {
 		return true
@@ -272,6 +274,7 @@ func blueGreenCompletionObserved(s observe.Snapshot, verdict BlueGreenVerdict) b
 		(view.Status == blueGreenCompleted || !view.Exists)
 }
 
+// addSourceMonitorTargets adds the durable source writer and readers to the monitor request.
 func addSourceMonitorTargets(s observe.Snapshot, request *ObservationRequest) bool {
 	if s.Resource == nil || request == nil {
 		return false
@@ -529,6 +532,7 @@ func committedGreenWriter(coordinates *v1alpha1.BlueGreenCoordinateSetStatus, co
 	return ""
 }
 
+// targetWriterProposedCoordinate returns the candidate address when present, otherwise the active writer coordinate.
 func targetWriterProposedCoordinate(member v1alpha1.BlueGreenMemberCoordinateStatus) string {
 	if member.Candidate != nil && member.Candidate.Address != "" {
 		return member.Candidate.Address
@@ -536,7 +540,10 @@ func targetWriterProposedCoordinate(member v1alpha1.BlueGreenMemberCoordinateSta
 	return targetCoordinateHost(member)
 }
 
+// targetWriterChangeConfirmed requires split-brain safety plus old-close and new-open role gates.
 func targetWriterChangeConfirmed(s observe.Snapshot, oldWriter, newWriter v1alpha1.BlueGreenMemberCoordinateStatus, proposed string) bool {
+	// Never move without both coordinates, and never move while two distinct
+	// physical writers answer writable in the same observation.
 	if targetCoordinateHost(oldWriter) == "" || proposed == "" ||
 		targetWriterSplitBrain(s, oldWriter, newWriter, proposed) {
 		return false
@@ -548,14 +555,18 @@ func targetWriterChangeConfirmed(s observe.Snapshot, oldWriter, newWriter v1alph
 	} else if targetCoordinateHost(newWriter) != proposed || !healthPhaseFresh(s, newWriter.MemberHealth, v1alpha1.HealthHealthy) {
 		return false
 	}
+	// The handoff is atomic only after the old writer closed and the proposed
+	// writer opened through their independent durable role gates.
 	return blueGreenWriterNonWritableReady(s, oldWriter.WriterRoleGate) &&
 		blueGreenWriterWritableReady(s, newWriter.WriterRoleGate)
 }
 
+// targetWriterCandidateSplitBrain checks whether a candidate address would make two target writers writable.
 func targetWriterCandidateSplitBrain(s observe.Snapshot, member v1alpha1.BlueGreenMemberCoordinateStatus) bool {
 	return member.Candidate != nil && targetWriterSplitBrain(s, member, member, member.Candidate.Address)
 }
 
+// targetWriterSplitBrain reports simultaneous writable evidence at distinct writer coordinates.
 func targetWriterSplitBrain(s observe.Snapshot, oldWriter, newWriter v1alpha1.BlueGreenMemberCoordinateStatus, proposed string) bool {
 	proposedAddress, proposedPort := newWriter.Address, newWriter.Port
 	if newWriter.Candidate != nil && newWriter.Candidate.Address == proposed {
@@ -563,12 +574,14 @@ func targetWriterSplitBrain(s observe.Snapshot, oldWriter, newWriter v1alpha1.Bl
 	}
 	if oldWriter.Address != "" && oldWriter.Address == proposedAddress &&
 		oldWriter.Port > 0 && oldWriter.Port == proposedPort {
+		// Two labels on one address are a rename, not two writable writers.
 		return false
 	}
 	return targetWriterWritableNowAt(s, oldWriter, targetCoordinateHost(oldWriter)) &&
 		targetWriterWritableNowAt(s, newWriter, proposed)
 }
 
+// targetWriterWritableNowAt checks current-pass writable evidence at one exact coordinate.
 func targetWriterWritableNowAt(s observe.Snapshot, member v1alpha1.BlueGreenMemberCoordinateStatus, coordinate string) bool {
 	if coordinate == "" {
 		return false
@@ -601,10 +614,12 @@ func writable(check observe.HostCheck) bool {
 	return check.Reachable && !check.ReadOnly && !check.InRecovery
 }
 
+// targetWriterCheckWritable requires both member identity and writable role evidence.
 func targetWriterCheckWritable(member v1alpha1.BlueGreenMemberCoordinateStatus, check observe.HostCheck) bool {
 	return blueGreenMonitorIdentityVerified(member.ObservedLabel, member.Port, check) && writable(check)
 }
 
+// promoteTargetWriterCandidate atomically promotes the confirmed writer candidate in a copied coordinate set.
 func promoteTargetWriterCandidate(s observe.Snapshot, coordinates *v1alpha1.BlueGreenCoordinateSetStatus, writer v1alpha1.BlueGreenMemberCoordinateStatus) (*v1alpha1.BlueGreenCoordinateSetStatus, v1alpha1.BlueGreenMemberCoordinateStatus) {
 	next := copyCoordinateSet(coordinates)
 	if next == nil || writer.Candidate == nil {

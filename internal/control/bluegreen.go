@@ -149,6 +149,7 @@ func classifyMetadataFunc(check observe.MetadataFuncCheck) v1alpha1.BlueGreenMet
 	}
 }
 
+// conclusiveMetadataFuncState reports whether a metadata-function state can close or reject a window.
 func conclusiveMetadataFuncState(state v1alpha1.BlueGreenMetadataFuncState) bool {
 	switch state {
 	case v1alpha1.BlueGreenMetadataFuncInitiated,
@@ -257,6 +258,7 @@ func metadataFuncCompletionBelongsTo(s observe.Snapshot, deploymentID string) bo
 	}
 }
 
+// completedMetadataFuncLifecycle restores a deployment-scoped completed answer from durable status.
 func completedMetadataFuncLifecycle(s observe.Snapshot, deploymentID string) (metadataFuncLifecycle, bool) {
 	if s.Resource == nil || s.Resource.Status.BlueGreen.MetadataFunc == nil ||
 		s.Resource.Status.BlueGreen.MetadataFunc.State != v1alpha1.BlueGreenMetadataFuncCompleted {
@@ -419,6 +421,7 @@ func checkBlueGreen(s observe.Snapshot, view observe.BlueGreenObservation, roles
 	}
 }
 
+// discardBlueGreenCandidates clears transient coordinate candidates after terminal completion.
 func discardBlueGreenCandidates(coordinates *v1alpha1.BlueGreenCoordinateSetStatus) *v1alpha1.BlueGreenCoordinateSetStatus {
 	next := copyCoordinateSet(coordinates)
 	if next == nil {
@@ -552,6 +555,7 @@ func updateSourceWriter(s observe.Snapshot, evidence EvidenceVerdict, current st
 // write-open detection and to keep transient names out of ordinary readers.
 var greenClonePattern = regexp.MustCompile(`^(.+)-green-[a-z0-9]{6}$`)
 
+// blockGreenReaders blocks unapproved green clone names from ordinary reader admission.
 func blockGreenReaders(s observe.Snapshot, names []string, block map[string]bool) map[string]bool {
 	candidates := append([]string(nil), names...)
 	if s.Resource != nil {
@@ -561,6 +565,8 @@ func blockGreenReaders(s observe.Snapshot, names []string, block map[string]bool
 	}
 	for _, name := range candidates {
 		instance, listed := s.RDS.Instances[name]
+		// A clone name may join ordinary readers only after the window closed
+		// and a successful RDS inventory proved that exact live instance.
 		allowed := s.Resource != nil && s.Resource.Status.BlueGreen.Source == "" &&
 			s.RDS.Outcome == observe.RDSOutcomeSuccess && listed && instance.Endpoint != "" && !rdsInstanceLeaving(instance.Status)
 		if !greenClonePattern.MatchString(name) || allowed {
@@ -810,6 +816,7 @@ func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict) v1alpha1.BlueGreen
 	return status
 }
 
+// copyCoordinateSet deep-copies the durable blue/green coordinate set.
 func copyCoordinateSet(input *v1alpha1.BlueGreenCoordinateSetStatus) *v1alpha1.BlueGreenCoordinateSetStatus {
 	if input == nil {
 		return nil
@@ -846,6 +853,7 @@ func reportTargetDiscovery(s observe.Snapshot, deploymentID string) *v1alpha1.Bl
 	}
 }
 
+// copyTargetDiscoveryStatus deep-copies the target discovery checkpoint.
 func copyTargetDiscoveryStatus(current *v1alpha1.BlueGreenTargetDiscoveryStatus) *v1alpha1.BlueGreenTargetDiscoveryStatus {
 	if current == nil {
 		return nil
@@ -911,6 +919,7 @@ func reportMetadataFunc(s observe.Snapshot) *v1alpha1.BlueGreenMetadataFuncStatu
 	return next
 }
 
+// sameMetadataFuncDeployment reports whether the durable metadata answer belongs to the current deployment.
 func sameMetadataFuncDeployment(s observe.Snapshot) bool {
 	if s.Resource == nil || s.Resource.Status.BlueGreen.DeploymentIdentifier == "" {
 		return false

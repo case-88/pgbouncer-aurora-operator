@@ -57,12 +57,17 @@ func returnToSource(s observe.Snapshot, verdict BlueGreenVerdict, health HealthV
 	return verdict
 }
 
+// sourceReturnTargets starts source-name return only after endpoint handoff and a newer SQL checkpoint.
 func sourceReturnTargets(s observe.Snapshot, verdict BlueGreenVerdict, health HealthVerdict, completedAt time.Time) (RoleTarget, RoleTarget, bool, bool) {
 	writerAnswer, answered := s.Monitor.Hosts[clusterWriterProbeName]
+	// Completion starts inspection; the cluster writer endpoint must also
+	// answer from the committed Green group before names may return.
 	if !answered || !writable(writerAnswer) ||
 		!publishedGroupAddress(s, []string{verdict.Committed}, writerAnswer) {
 		return RoleTarget{}, RoleTarget{}, false, false
 	}
+	// The source names are accepted only from SQL observed after completion,
+	// never from the checkpoint that preceded the switchover.
 	if s.Resource == nil || completedAt.IsZero() || s.Resource.Status.Topology.LastDiscovery.ObservedAt == nil ||
 		!s.Resource.Status.Topology.LastDiscovery.ObservedAt.Time.After(completedAt) {
 		return RoleTarget{}, RoleTarget{}, false, false
@@ -75,6 +80,7 @@ func sourceReturnTargets(s observe.Snapshot, verdict BlueGreenVerdict, health He
 	return checkedSourceReturnTargets(s, health)
 }
 
+// checkedSourceReturnTargets builds source writer and reader targets from monitor-verified durable discovery.
 func checkedSourceReturnTargets(s observe.Snapshot, health HealthVerdict) (RoleTarget, RoleTarget, bool, bool) {
 	if s.Resource == nil || !s.SourceMonitor.Ran {
 		return RoleTarget{}, RoleTarget{}, false, false
@@ -195,6 +201,7 @@ func publishedGroupAddress(s observe.Snapshot, hosts []string, answer observe.Ho
 	return false
 }
 
+// sourceTopologyChangedThisPass reports a topology fact change while ignoring observation timestamps.
 func sourceTopologyChangedThisPass(s observe.Snapshot) bool {
 	if s.Resource == nil {
 		return false
@@ -206,6 +213,7 @@ func sourceTopologyChangedThisPass(s observe.Snapshot) bool {
 	return !equality.Semantic.DeepEqual(prior, current)
 }
 
+// continueSourceReturn replays the durable return command through publish, exact ack, and terminal evidence.
 func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict, health HealthVerdict, signals blueGreenSignals) BlueGreenVerdict {
 	var writer, reader RoleTarget
 	var readerSettled, ok bool
@@ -249,6 +257,8 @@ func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict, health H
 		verdict.Phase = v1alpha1.BlueGreenSettling
 		return verdict
 	}
+	// Payload equality proves both roles were published as one return decision;
+	// generation and contract dialect are intentionally compared elsewhere.
 	writerMatches := publishedDesiredMatches(s.Published.Writer, writer)
 	readerMatches := publishedDesiredMatches(s.Published.Reader, reader)
 	if !writerMatches || !readerMatches {
@@ -257,6 +267,8 @@ func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict, health H
 		verdict.Phase = v1alpha1.BlueGreenSettling
 		return verdict
 	}
+	// Exact Pod acknowledgements close the apply barrier. A matching ConfigMap
+	// alone is not enough to end the window.
 	if !roleWorkloadConverged(s.Published.Writer, s.Workloads.Writer) ||
 		!roleWorkloadConverged(s.Published.Reader, s.Workloads.Reader) {
 		verdict.Target = keepPublished(s.Published.Writer)
@@ -264,6 +276,8 @@ func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict, health H
 		verdict.Phase = v1alpha1.BlueGreenSettling
 		return verdict
 	}
+	// Keep the window durable until the terminal source still agrees after all
+	// wire and acknowledgement checks.
 	if !signals.completed {
 		verdict.Target = keepPublished(s.Published.Writer)
 		verdict.Reader = keepPublished(s.Published.Reader)
@@ -279,6 +293,7 @@ func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict, health H
 	return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: verdict.CompletionSource}
 }
 
+// publishedDesiredMatches compares routing payloads while excluding generation and negotiated dialect.
 func publishedDesiredMatches(published observe.RolePublished, target RoleTarget) bool {
 	if !published.Exists || !target.Publish {
 		return false
