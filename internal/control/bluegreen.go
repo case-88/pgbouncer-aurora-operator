@@ -2736,3 +2736,176 @@ func greenView(s observe.Snapshot) observe.BlueGreenObservation {
 	view.TargetWriter = discovery.Writer
 	return view
 }
+
+// reportBlueGreen projects the decided scenario and its durable facts without
+// reinterpreting RDS inventory, SQL roles, or monitor coordinates.
+func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict) v1alpha1.BlueGreenStatus {
+	status := v1alpha1.BlueGreenStatus{
+		Phase:                             bg.Phase,
+		DeploymentIdentifier:              bg.DeploymentIdentifier,
+		LastCompletedDeploymentIdentifier: bg.LastCompletedDeploymentIdentifier,
+		CompletionSource:                  bg.CompletionSource,
+		Source:                            bg.Source,
+		CommittedCoordinate:               bg.Committed,
+		ReturnMode:                        bg.ReturnMode,
+		BlockedReason:                     bg.BlockedReason,
+		Coordinates:                       copyCoordinateSet(bg.Coordinates),
+		ImmediateAttempt:                  bg.ImmediateAttempt,
+		MetadataFunc:                      reportMetadataFunc(s),
+	}
+	if !terminalBlueGreenCompleted(bg) {
+		status.TargetDiscovery = reportTargetDiscovery(s, bg.DeploymentIdentifier)
+	}
+	if !bg.ConfirmedAt.IsZero() {
+		confirmedAt := metav1.NewTime(bg.ConfirmedAt)
+		status.ConfirmedAt = &confirmedAt
+	}
+	if !bg.SwitchedAt.IsZero() {
+		switchedAt := metav1.NewTime(bg.SwitchedAt)
+		status.SwitchedAt = &switchedAt
+	}
+	return status
+}
+
+func copyCoordinateSet(input *v1alpha1.BlueGreenCoordinateSetStatus) *v1alpha1.BlueGreenCoordinateSetStatus {
+	if input == nil {
+		return nil
+	}
+	out := &v1alpha1.BlueGreenCoordinateSetStatus{Members: make([]v1alpha1.BlueGreenMemberCoordinateStatus, len(input.Members))}
+	for i := range input.Members {
+		out.Members[i] = copyBlueGreenMemberCoordinate(input.Members[i])
+	}
+	return out
+}
+
+// reportTargetDiscovery advances target SQL truth only from a complete live
+// observation scoped to the current deployment epoch.
+func reportTargetDiscovery(s observe.Snapshot, deploymentID string) *v1alpha1.BlueGreenTargetDiscoveryStatus {
+	var prior *v1alpha1.BlueGreenTargetDiscoveryStatus
+	if current := s.Resource.Status.BlueGreen.TargetDiscovery; current != nil &&
+		current.DeploymentIdentifier == deploymentID {
+		prior = copyTargetDiscoveryStatus(current)
+	}
+	observation := s.BlueGreenTargetDiscovery
+	if observation.Source != observe.DiscoverySourceLive || observation.Err != "" ||
+		observation.Writer == "" || observation.ObservedAt.IsZero() ||
+		observation.DeploymentIdentifier == "" || observation.DeploymentIdentifier != deploymentID {
+		return prior
+	}
+	observedAt := metav1.NewTime(observation.ObservedAt)
+	return &v1alpha1.BlueGreenTargetDiscoveryStatus{
+		DeploymentIdentifier: observation.DeploymentIdentifier,
+		Writer:               observation.Writer,
+		Readers:              append([]string(nil), observation.Readers...),
+		Endpoints:            copyNameMap(observation.Endpoints),
+		Port:                 observation.Port,
+		ObservedAt:           &observedAt,
+	}
+}
+
+func copyTargetDiscoveryStatus(current *v1alpha1.BlueGreenTargetDiscoveryStatus) *v1alpha1.BlueGreenTargetDiscoveryStatus {
+	if current == nil {
+		return nil
+	}
+	copied := *current
+	copied.Readers = append([]string(nil), current.Readers...)
+	copied.Endpoints = copyNameMap(current.Endpoints)
+	if current.ObservedAt != nil {
+		copied.ObservedAt = current.ObservedAt.DeepCopy()
+	}
+	return &copied
+}
+
+// reportMetadataFunc advances the durable metadata function state only from
+// this pass's paced monitor metadata answer and preserves the prior state on
+// every other pass.
+func reportMetadataFunc(s observe.Snapshot) *v1alpha1.BlueGreenMetadataFuncStatus {
+	deploymentID := greenView(s).DeploymentIdentifier
+	var prior *v1alpha1.BlueGreenMetadataFuncStatus
+	if s.Resource != nil && s.Resource.Status.BlueGreen.MetadataFunc != nil {
+		value := *s.Resource.Status.BlueGreen.MetadataFunc
+		if value.ObservedAt != nil {
+			observed := *value.ObservedAt
+			value.ObservedAt = &observed
+		}
+		if value.DeploymentIdentifier == "" || value.DeploymentIdentifier == deploymentID {
+			prior = &value
+		}
+	}
+	check, _, live := liveMetadataFuncCheck(s)
+	if !live {
+		return prior
+	}
+	next := &v1alpha1.BlueGreenMetadataFuncStatus{
+		DeploymentIdentifier: deploymentID,
+		State:                classifyMetadataFunc(check),
+		RawStatus:            check.Status,
+		Error:                check.Err,
+		TargetEndpoint:       check.TargetEndpoint,
+		TargetPort:           check.TargetPort,
+	}
+	if check.Capable {
+		supported := true
+		next.Supported = &supported
+	} else if check.Err == "" {
+		supported := false
+		next.Supported = &supported
+	}
+	if next.State == v1alpha1.BlueGreenMetadataFuncCompleted &&
+		!metadataFuncCompletionBelongsTo(s, deploymentID) {
+		return prior
+	}
+	if prior != nil && prior.State == v1alpha1.BlueGreenMetadataFuncCompleted &&
+		sameMetadataFuncDeployment(s) && next.State != v1alpha1.BlueGreenMetadataFuncCompleted {
+		return prior
+	}
+	if prior != nil && sameMetadataFuncStatus(*prior, *next) {
+		next.ObservedAt = prior.ObservedAt
+	} else if !s.Now.IsZero() {
+		observed := metav1.NewTime(s.Now)
+		next.ObservedAt = &observed
+	}
+	return next
+}
+
+func sameMetadataFuncDeployment(s observe.Snapshot) bool {
+	if s.Resource == nil || s.Resource.Status.BlueGreen.DeploymentIdentifier == "" {
+		return false
+	}
+	current := greenView(s).DeploymentIdentifier
+	return current == "" || current == s.Resource.Status.BlueGreen.DeploymentIdentifier
+}
+
+// sameMetadataFuncStatus compares semantic metadata function output while
+// deliberately ignoring its observation timestamp.
+func sameMetadataFuncStatus(a, b v1alpha1.BlueGreenMetadataFuncStatus) bool {
+	return a.DeploymentIdentifier == b.DeploymentIdentifier &&
+		(a.Supported == nil && b.Supported == nil ||
+			a.Supported != nil && b.Supported != nil && *a.Supported == *b.Supported) &&
+		a.State == b.State &&
+		a.RawStatus == b.RawStatus && a.Error == b.Error &&
+		a.TargetEndpoint == b.TargetEndpoint && a.TargetPort == b.TargetPort
+}
+
+// metadataFuncStatusEqual compares optional durable status values without
+// treating timestamp-only differences as a new state.
+func metadataFuncStatusEqual(a, b *v1alpha1.BlueGreenMetadataFuncStatus) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return sameMetadataFuncStatus(*a, *b)
+}
+
+// metadataFuncStateLabel supplies the change-event label for an absent or typed state.
+func metadataFuncStateLabel(status *v1alpha1.BlueGreenMetadataFuncStatus) string {
+	if status == nil {
+		return "Unobserved"
+	}
+	if status.Supported != nil && !*status.Supported {
+		return "Unsupported"
+	}
+	if status.State == "" {
+		return "Unobserved"
+	}
+	return string(status.State)
+}

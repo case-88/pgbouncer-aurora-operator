@@ -87,15 +87,15 @@
 
 ## 5. control 소유권 정리
 
-상태: `대기`
+상태: `구현 완료·교차검수 대기`
 
-- [ ] `internal/control/health.go`: `HealthVerdict`, `DecideHealth`, `advanceHealth` 등 health 법칙
-- [ ] `internal/control/reclaim.go`: T2 Pod 회수 판단
-- [ ] Blue/Green status 투사와 전용 헬퍼를 `status.go`에서 `bluegreen.go`로 이동
-- [ ] `readers.go`와 `failover.go`의 금지 토큰 검사를 유지
-- [ ] 같은 커밋에서 layout 고정 목록 갱신
-- 결과:
-- 커밋:
+- [x] `internal/control/health.go`: `HealthVerdict`, `DecideHealth`, `advanceHealth` 등 health 법칙
+- [x] `internal/control/reclaim.go`: T2 Pod 회수 판단
+- [x] Blue/Green status 투사와 전용 헬퍼를 `status.go`에서 `bluegreen.go`로 이동
+- [x] `readers.go`와 `failover.go`의 금지 토큰 검사를 유지
+- [x] 같은 커밋에서 layout 고정 목록 갱신
+- 결과: control 함수 수 533개로 이동 전후 동일. 프로덕션 15줄 순증은 새 파일의 package/import/경계 주석 비용이며 판정·상태·저장 구조 변경 없음. `gofmt`, build, 전체 test, layout test, vet, control race, diff-check 통과.
+- 커밋: `refactor: align control files with scenario ownership`
 
 ## 6. runtime 내부 책임 분리
 
