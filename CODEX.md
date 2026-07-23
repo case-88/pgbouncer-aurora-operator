@@ -87,7 +87,7 @@
 
 ## 5. control 소유권 정리
 
-상태: `구현 완료·교차검수 대기`
+상태: `완료`
 
 - [x] `internal/control/health.go`: `HealthVerdict`, `DecideHealth`, `advanceHealth` 등 health 법칙
 - [x] `internal/control/reclaim.go`: T2 Pod 회수 판단
@@ -99,15 +99,15 @@
 
 ## 6. runtime 내부 책임 분리
 
-상태: `대기`
+상태: `구현 완료·교차검수 대기`
 
-- [ ] `internal/runtime/claims.go`: `OperatorClaims` 블록
-- [ ] `internal/runtime/upgrade.go`: cron과 upgrade 상태 기계
-- [ ] `schedule.go`에는 관측 cadence와 요청 병합만 남김
-- [ ] `reconcile.go`는 수정하지 않음
-- [ ] 같은 커밋에서 layout 고정 목록 갱신
-- 결과:
-- 커밋:
+- [x] `internal/runtime/claims.go`: `OperatorClaims`와 운영자 Deployment 신원 해석
+- [x] `internal/runtime/upgrade.go`: cron과 upgrade 상태 기계
+- [x] `schedule.go`에는 관측 cadence와 요청 병합만 남김
+- [x] `reconcile.go`는 수정하지 않음
+- [x] 같은 커밋에서 layout 고정 목록 갱신
+- 결과: runtime 프로덕션 함수 수 59개로 이동 전후 동일. 18줄 순증은 새 파일의 package/import/경계 주석 비용이며 클레임·cron·관측 동작 변경 없음. `gofmt`, build, 전체 test, layout test, vet, runtime race, diff-check 통과.
+- 커밋: `refactor: separate runtime ownership and upgrade clocks`
 
 ## 7. agent 파일 분리
 
