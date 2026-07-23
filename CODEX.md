@@ -76,14 +76,14 @@
 
 ## 4. manager 진입점 분리
 
-상태: `대기`
+상태: `완료`
 
-- [ ] `cmd/manager/config.go`: `Config`, `LoadConfig`, `splitNames`, 플래그 선언과 `flag.Parse`
-- [ ] `cmd/manager/manager.go`: `run(cfg)`와 manager 의존성 배선
-- [ ] `cmd/manager/main.go`: `LoadConfig` 후 `run` 호출만 남김
-- [ ] 같은 커밋에서 layout 고정 목록 갱신
-- 결과:
-- 커밋:
+- [x] `cmd/manager/config.go`: `Config`, `LoadConfig`, `splitNames`, 플래그 선언과 `flag.Parse`
+- [x] `cmd/manager/manager.go`: `run(cfg)`와 manager 의존성 배선
+- [x] `cmd/manager/main.go`: `LoadConfig` 후 `run` 호출만 남김
+- [x] 같은 커밋에서 layout 고정 목록 갱신
+- 결과: 진입점 301줄을 config/main/manager 362줄로 분리(+61줄, 명시적 Config 필드와 경계 비용). flag 이름 32개 이동 전후 동일, `-h` 기본값 확인. `gofmt`, build, 전체 test, layout test, vet, manager race build, diff-check 통과.
+- 커밋: `refactor: split manager configuration and wiring`
 
 ## 5. control 소유권 정리
 
