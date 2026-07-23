@@ -25,6 +25,8 @@ var fixed = []string{
 	"api/v1alpha1/deepcopy.go",
 	"api/v1alpha1/types.go",
 	"api/v1alpha1/types_test.go",
+	"cmd/agent/agent.go",
+	"cmd/agent/config.go",
 	"cmd/agent/main.go",
 	"cmd/manager/config.go",
 	"cmd/manager/main.go",

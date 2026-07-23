@@ -169,9 +169,23 @@
 - 커밋: `refactor: split blue green control responsibilities`
 - 교차검수: 계획 함수 118개가 정확한 파일에 있고 누락·중복·오배치가 없으며, 기존 127개 함수 중 승인된 좌표 단계 추출만 변경됐음을 독립 확인해 PASS. `decideBlueGreen`은 62줄이고 `refuted` 세부 분해 3건은 적용하지 않음.
 
+## 11. agent 진입점 분리
+
+상태: `완료`
+
+- [x] `cmd/agent/config.go`: `Config`, `LoadConfig`, 플래그와 Pod 환경값 해석
+- [x] `cmd/agent/agent.go`: init/sidecar 배선, watch·resync·stats 반복문
+- [x] `cmd/agent/main.go`: `LoadConfig` 후 실행과 종료 코드 처리만 남김
+- [x] 기존 플래그 16개와 환경값 3개를 그대로 유지
+- [x] 모든 함수에 역할 주석을 추가
+- [x] 같은 커밋에서 layout 고정 목록 갱신
+- 결과: 진입점 269줄을 config/main/agent 303줄로 분리(+34줄, 명시적 Config와 경계 주석 비용). 프로덕션 파일 2개와 배선 함수 3개가 늘었으며 agent 동작·공개 API는 변경하지 않음. `gofmt`, build, 전체 test, layout test, vet, agent race, diff-check 통과.
+- 커밋: `refactor: split agent configuration and wiring`
+- 배포: 미실행. 현재 클러스터 `test.89`에는 이 후속 배치가 포함되지 않음.
+
 ## 최종 확인
 
-- [x] 10개 배치 커밋과 검증 결과가 모두 기록됨
+- [x] 11개 배치 커밋과 검증 결과가 모두 기록됨
 - [x] `docs/assets/findings.json`의 모든 `confirmed` 조치를 다시 대조함
 - [x] 모든 `refuted` 항목을 건드리지 않았음을 다시 대조함
 - [x] 프로덕션 Go 파일·함수·상태 필드 증감을 기록함
@@ -181,12 +195,13 @@
 
 최종 수치:
 
-- 기준 `976fbe7135af` 대비 프로덕션 Go 파일: 31개 → 51개
-- 기준 대비 프로덕션 함수: 721개 → 701개
-- 기준 대비 프로덕션 Go 코드: 100줄 순감
+- 기준 `976fbe7135af` 대비 프로덕션 Go 파일: 31개 → 53개
+- 기준 대비 프로덕션 함수: 721개 → 704개
+- 기준 대비 프로덕션 Go 코드: 66줄 순감
 - `api/v1alpha1/types.go`, CRD, `internal/runtime/reconcile.go`, `internal/apply/save.go`: 변경 없음
-- 누적: 실행 장부 커밋 1개 + 독립 배치 커밋 10개
+- 누적: 실행 장부 커밋 1개 + 독립 배치 커밋 11개
 - 검증: `gofmt`, build, 전체 test, layout test, vet, 전체 race, diff-check 통과
 - 배포: `v0.3.0-alpha-test.89` (`sha256:0e44168423d5184564c3544301fcf8465b24d827c00733a3d119ea59e1fbc5eb`)
 - 배포 검증: operator 2/2, reader 4/4, writer 2/2 Ready. 모든 manager/agent가 동일 digest이며 Smart upgrade `Complete`, leader lease 갱신 정상, 최근 ERROR/WARN·routing reload 0건.
 - 배포 시나리오 상태: 기존 Blue/Green `Prepared`와 topology writer/readers 유지.
+- 후속 배치 상태: 11번 agent 진입점 분할은 로컬 검증만 완료했으며 아직 이미지에 포함되지 않음.
