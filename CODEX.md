@@ -65,14 +65,14 @@
 
 ## 3. 중복만 통합
 
-상태: `대기`
+상태: `완료`
 
-- [ ] `deepcopy.go`의 스칼라 포인터 복제를 `clonePtr[T]`로 통합
-- [ ] `internal/apply/render.go`의 같은 형태 `copy*` 함수 통합
-- [ ] `internal/agent/admin.go`의 `Resume`을 기존 `exec` 경로로 통합
-- [ ] 의미가 다른 복사·실행 경로는 이름이 비슷해도 합치지 않음
-- 결과:
-- 커밋:
+- [x] `deepcopy.go`의 스칼라 포인터 복제를 `clonePtr[T]`로 통합
+- [x] `internal/apply/render.go`의 같은 형태 `copy*` 함수 통합
+- [x] `internal/agent/admin.go`의 `Resume`을 기존 `exec` 경로로 통합
+- [x] 의미가 다른 복사·실행 경로는 이름이 비슷해도 합치지 않음
+- 결과: 128줄 순감. 중첩 pointer·slice·map·Kubernetes 객체 deep copy는 유지. `Resume`의 `not paused` 성공 회귀 시험 추가. `gofmt`, build, 전체 test, layout test, vet, API/agent/apply race, diff-check 통과.
+- 커밋: `refactor: fold scalar pointer copies`
 
 ## 4. manager 진입점 분리
 

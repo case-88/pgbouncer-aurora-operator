@@ -80,10 +80,7 @@ func (in *PgBouncerConfigSpec) DeepCopyInto(out *PgBouncerConfigSpec) {
 func (in *RoleOverrideSpec) DeepCopyInto(out *RoleOverrideSpec) {
 	*out = *in
 	in.Config.DeepCopyInto(&out.Config)
-	if in.Replicas != nil {
-		value := *in.Replicas
-		out.Replicas = &value
-	}
+	out.Replicas = clonePtr(in.Replicas)
 	in.DeploymentMetadata.DeepCopyInto(&out.DeploymentMetadata)
 	in.PodMetadata.DeepCopyInto(&out.PodMetadata)
 	out.NodeSelector = copyStringMap(in.NodeSelector)
@@ -112,31 +109,16 @@ func (in *RoleOverrideSpec) DeepCopyInto(out *RoleOverrideSpec) {
 // DeepCopyInto copies workload configuration into out.
 func (in *WorkloadSpec) DeepCopyInto(out *WorkloadSpec) {
 	*out = *in
-	if in.Replicas != nil {
-		value := *in.Replicas
-		out.Replicas = &value
-	}
+	out.Replicas = clonePtr(in.Replicas)
 	in.DeploymentMetadata.DeepCopyInto(&out.DeploymentMetadata)
 	in.PodMetadata.DeepCopyInto(&out.PodMetadata)
 	if in.Strategy != nil {
 		out.Strategy = in.Strategy.DeepCopy()
 	}
-	if in.MinReadySeconds != nil {
-		value := *in.MinReadySeconds
-		out.MinReadySeconds = &value
-	}
-	if in.RevisionHistoryLimit != nil {
-		value := *in.RevisionHistoryLimit
-		out.RevisionHistoryLimit = &value
-	}
-	if in.ProgressDeadlineSeconds != nil {
-		value := *in.ProgressDeadlineSeconds
-		out.ProgressDeadlineSeconds = &value
-	}
-	if in.TerminationGracePeriodSeconds != nil {
-		value := *in.TerminationGracePeriodSeconds
-		out.TerminationGracePeriodSeconds = &value
-	}
+	out.MinReadySeconds = clonePtr(in.MinReadySeconds)
+	out.RevisionHistoryLimit = clonePtr(in.RevisionHistoryLimit)
+	out.ProgressDeadlineSeconds = clonePtr(in.ProgressDeadlineSeconds)
+	out.TerminationGracePeriodSeconds = clonePtr(in.TerminationGracePeriodSeconds)
 	if in.ImagePullSecrets != nil {
 		out.ImagePullSecrets = append([]corev1.LocalObjectReference(nil), in.ImagePullSecrets...)
 	}
@@ -156,14 +138,8 @@ func (in *WorkloadSpec) DeepCopyInto(out *WorkloadSpec) {
 			in.TopologySpreadConstraints[i].DeepCopyInto(&out.TopologySpreadConstraints[i])
 		}
 	}
-	if in.PreemptionPolicy != nil {
-		value := *in.PreemptionPolicy
-		out.PreemptionPolicy = &value
-	}
-	if in.RuntimeClassName != nil {
-		value := *in.RuntimeClassName
-		out.RuntimeClassName = &value
-	}
+	out.PreemptionPolicy = clonePtr(in.PreemptionPolicy)
+	out.RuntimeClassName = clonePtr(in.RuntimeClassName)
 	if in.HostAliases != nil {
 		out.HostAliases = make([]corev1.HostAlias, len(in.HostAliases))
 		for i := range in.HostAliases {
@@ -176,10 +152,7 @@ func (in *WorkloadSpec) DeepCopyInto(out *WorkloadSpec) {
 	if in.ReadinessGates != nil {
 		out.ReadinessGates = append([]corev1.PodReadinessGate(nil), in.ReadinessGates...)
 	}
-	if in.EnableServiceLinks != nil {
-		value := *in.EnableServiceLinks
-		out.EnableServiceLinks = &value
-	}
+	out.EnableServiceLinks = clonePtr(in.EnableServiceLinks)
 	if in.PodSecurityContext != nil {
 		out.PodSecurityContext = in.PodSecurityContext.DeepCopy()
 	}
@@ -244,18 +217,9 @@ func (in *TemplateMetadataSpec) DeepCopyInto(out *TemplateMetadataSpec) {
 // DeepCopyInto copies the PDB template into out.
 func (in *PodDisruptionBudgetSpec) DeepCopyInto(out *PodDisruptionBudgetSpec) {
 	*out = *in
-	if in.MinAvailable != nil {
-		value := *in.MinAvailable
-		out.MinAvailable = &value
-	}
-	if in.MaxUnavailable != nil {
-		value := *in.MaxUnavailable
-		out.MaxUnavailable = &value
-	}
-	if in.UnhealthyPodEvictionPolicy != nil {
-		value := *in.UnhealthyPodEvictionPolicy
-		out.UnhealthyPodEvictionPolicy = &value
-	}
+	out.MinAvailable = clonePtr(in.MinAvailable)
+	out.MaxUnavailable = clonePtr(in.MaxUnavailable)
+	out.UnhealthyPodEvictionPolicy = clonePtr(in.UnhealthyPodEvictionPolicy)
 }
 
 // DeepCopyInto copies service templates into out.
@@ -270,43 +234,19 @@ func (in *ServiceSpec) DeepCopyInto(out *ServiceSpec) {
 	*out = *in
 	out.Labels = copyStringMap(in.Labels)
 	out.Annotations = copyStringMap(in.Annotations)
-	if in.Port != nil {
-		value := *in.Port
-		out.Port = &value
-	}
-	if in.AppProtocol != nil {
-		value := *in.AppProtocol
-		out.AppProtocol = &value
-	}
-	if in.NodePort != nil {
-		value := *in.NodePort
-		out.NodePort = &value
-	}
+	out.Port = clonePtr(in.Port)
+	out.AppProtocol = clonePtr(in.AppProtocol)
+	out.NodePort = clonePtr(in.NodePort)
 	if in.SessionAffinityConfig != nil {
 		out.SessionAffinityConfig = in.SessionAffinityConfig.DeepCopy()
 	}
-	if in.InternalTrafficPolicy != nil {
-		value := *in.InternalTrafficPolicy
-		out.InternalTrafficPolicy = &value
-	}
-	if in.LoadBalancerClass != nil {
-		value := *in.LoadBalancerClass
-		out.LoadBalancerClass = &value
-	}
+	out.InternalTrafficPolicy = clonePtr(in.InternalTrafficPolicy)
+	out.LoadBalancerClass = clonePtr(in.LoadBalancerClass)
 	out.LoadBalancerSourceRanges = copyStringSlice(in.LoadBalancerSourceRanges)
-	if in.AllocateLoadBalancerNodePorts != nil {
-		value := *in.AllocateLoadBalancerNodePorts
-		out.AllocateLoadBalancerNodePorts = &value
-	}
-	if in.HealthCheckNodePort != nil {
-		value := *in.HealthCheckNodePort
-		out.HealthCheckNodePort = &value
-	}
+	out.AllocateLoadBalancerNodePorts = clonePtr(in.AllocateLoadBalancerNodePorts)
+	out.HealthCheckNodePort = clonePtr(in.HealthCheckNodePort)
 	out.ExternalIPs = copyStringSlice(in.ExternalIPs)
-	if in.IPFamilyPolicy != nil {
-		value := *in.IPFamilyPolicy
-		out.IPFamilyPolicy = &value
-	}
+	out.IPFamilyPolicy = clonePtr(in.IPFamilyPolicy)
 	if in.IPFamilies != nil {
 		out.IPFamilies = append([]corev1.IPFamily(nil), in.IPFamilies...)
 	}
@@ -320,10 +260,7 @@ func (in *ServiceSpec) DeepCopyInto(out *ServiceSpec) {
 func (in *ExternalDNSSpec) DeepCopyInto(out *ExternalDNSSpec) {
 	*out = *in
 	out.Hostnames = copyStringSlice(in.Hostnames)
-	if in.TTL != nil {
-		value := *in.TTL
-		out.TTL = &value
-	}
+	out.TTL = clonePtr(in.TTL)
 }
 
 func copyContainers(in []corev1.Container) []corev1.Container {
@@ -391,24 +328,16 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 			output.WriterRoleGate = copyWriterRoleGate(input.WriterRoleGate)
 		}
 	}
-	if in.BlueGreen.ImmediateAttempt != nil {
-		value := *in.BlueGreen.ImmediateAttempt
-		out.BlueGreen.ImmediateAttempt = &value
-	}
+	out.BlueGreen.ImmediateAttempt = clonePtr(in.BlueGreen.ImmediateAttempt)
 	if in.BlueGreen.MetadataFunc != nil {
-		value := *in.BlueGreen.MetadataFunc
-		out.BlueGreen.MetadataFunc = &value
-		if in.BlueGreen.MetadataFunc.Supported != nil {
-			supported := *in.BlueGreen.MetadataFunc.Supported
-			out.BlueGreen.MetadataFunc.Supported = &supported
-		}
+		out.BlueGreen.MetadataFunc = clonePtr(in.BlueGreen.MetadataFunc)
+		out.BlueGreen.MetadataFunc.Supported = clonePtr(in.BlueGreen.MetadataFunc.Supported)
 		if in.BlueGreen.MetadataFunc.ObservedAt != nil {
 			out.BlueGreen.MetadataFunc.ObservedAt = in.BlueGreen.MetadataFunc.ObservedAt.DeepCopy()
 		}
 	}
 	if in.BlueGreen.TargetDiscovery != nil {
-		value := *in.BlueGreen.TargetDiscovery
-		out.BlueGreen.TargetDiscovery = &value
+		out.BlueGreen.TargetDiscovery = clonePtr(in.BlueGreen.TargetDiscovery)
 		out.BlueGreen.TargetDiscovery.Readers = copyStringSlice(in.BlueGreen.TargetDiscovery.Readers)
 		out.BlueGreen.TargetDiscovery.Endpoints = copyStringMap(in.BlueGreen.TargetDiscovery.Endpoints)
 		if in.BlueGreen.TargetDiscovery.ObservedAt != nil {
@@ -451,6 +380,14 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 			in.Conditions[i].DeepCopyInto(&out.Conditions[i])
 		}
 	}
+}
+
+func clonePtr[T any](in *T) *T {
+	if in == nil {
+		return nil
+	}
+	value := *in
+	return &value
 }
 
 func copyStringMap(in map[string]string) map[string]string {

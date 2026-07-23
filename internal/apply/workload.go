@@ -672,7 +672,7 @@ func preserveServiceAllocatedFields(desired, current *corev1.ServiceSpec) error 
 		if desired.IPFamilyPolicy != nil && *desired.IPFamilyPolicy != *current.IPFamilyPolicy {
 			return fmt.Errorf("ipFamilyPolicy is immutable (%q -> %q)", *current.IPFamilyPolicy, *desired.IPFamilyPolicy)
 		}
-		desired.IPFamilyPolicy = copyIPFamilyPolicy(current.IPFamilyPolicy)
+		desired.IPFamilyPolicy = clonePtr(current.IPFamilyPolicy)
 	}
 	if len(current.IPFamilies) > 0 {
 		if len(desired.IPFamilies) > 0 && !sameIPFamilies(desired.IPFamilies, current.IPFamilies) {
@@ -687,7 +687,7 @@ func preserveServiceAllocatedFields(desired, current *corev1.ServiceSpec) error 
 		if desired.LoadBalancerClass != nil && *desired.LoadBalancerClass != *current.LoadBalancerClass {
 			return fmt.Errorf("loadBalancerClass is immutable (%q -> %q)", *current.LoadBalancerClass, *desired.LoadBalancerClass)
 		}
-		desired.LoadBalancerClass = copyString(current.LoadBalancerClass)
+		desired.LoadBalancerClass = clonePtr(current.LoadBalancerClass)
 	}
 	if desired.Type == corev1.ServiceTypeNodePort || desired.Type == corev1.ServiceTypeLoadBalancer {
 		preserveServiceNodePorts(desired.Ports, current.Ports)

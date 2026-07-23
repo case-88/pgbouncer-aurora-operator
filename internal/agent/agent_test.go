@@ -954,6 +954,17 @@ func TestAdminConsoleDatabasesParsesByColumn(t *testing.T) {
 	}
 }
 
+func TestAdminConsoleResumeTreatsNotPausedAsSuccess(t *testing.T) {
+	pool := NewPool(Session{
+		Exec: func(context.Context, string) error {
+			return fmt.Errorf("pooler is not paused")
+		},
+	})
+	if err := (AdminConsole{Pool: pool}).Resume(context.Background()); err != nil {
+		t.Fatalf("resume already-serving pool: %v", err)
+	}
+}
+
 // ReportStats re-posts the last ack augmented with a fresh per-host load
 // sample; a sampling error skips the tick without posting anything.
 func TestRunnerReportStatsAugmentsLastAck(t *testing.T) {

@@ -137,6 +137,10 @@ func (c AdminConsole) exec(ctx context.Context, statement, command string, attrs
 	started := time.Now()
 	err := c.Pool.exec(ctx, statement)
 	duration := time.Since(started).String()
+	if err != nil && command == "RESUME" && strings.Contains(strings.ToLower(err.Error()), "not paused") {
+		log.Info("admin command completed", append(fields, "duration", duration, "result", "already-resumed")...)
+		return nil
+	}
 	if err != nil {
 		log.Error(err, "admin command failed", append(fields, "duration", duration)...)
 		return err
@@ -147,23 +151,7 @@ func (c AdminConsole) exec(ctx context.Context, statement, command string, attrs
 
 // Resume treats "not paused" as success: the desired end state holds
 // either way, and a freshly booted pod is already serving.
-func (c AdminConsole) Resume(ctx context.Context) error {
-	log := c.Log.WithName("admin")
-	fields := []any{"command", "RESUME"}
-	log.Info("admin command started", fields...)
-	started := time.Now()
-	err := c.Pool.exec(ctx, "RESUME")
-	if err != nil && strings.Contains(strings.ToLower(err.Error()), "not paused") {
-		log.Info("admin command completed", "command", "RESUME", "duration", time.Since(started).String(), "result", "already-resumed")
-		return nil
-	}
-	if err != nil {
-		log.Error(err, "admin command failed", "command", "RESUME", "duration", time.Since(started).String())
-		return err
-	}
-	log.Info("admin command completed", "command", "RESUME", "duration", time.Since(started).String())
-	return nil
-}
+func (c AdminConsole) Resume(ctx context.Context) error { return c.exec(ctx, "RESUME", "RESUME") }
 
 func (c AdminConsole) ActiveClients(ctx context.Context) ([]int64, error) {
 	rows, err := c.Pool.query(ctx, "SHOW CLIENTS")

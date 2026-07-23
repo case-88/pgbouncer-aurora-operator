@@ -127,7 +127,7 @@ func mergeWorkloads(common v1alpha1.WorkloadSpec, override v1alpha1.RoleOverride
 	var out v1alpha1.WorkloadSpec
 	common.DeepCopyInto(&out)
 	if override.Replicas != nil {
-		out.Replicas = copyInt32(override.Replicas)
+		out.Replicas = clonePtr(override.Replicas)
 	}
 	out.DeploymentMetadata = mergeTemplateMetadata(out.DeploymentMetadata, override.DeploymentMetadata)
 	out.PodMetadata = mergeTemplateMetadata(out.PodMetadata, override.PodMetadata)
@@ -471,15 +471,15 @@ func renderDeployment(cr *v1alpha1.PgBouncerAurora, role string, intent control.
 	}
 	podSpec := corev1.PodSpec{
 		ServiceAccountName:            workload.ServiceAccountName,
-		TerminationGracePeriodSeconds: copyInt64(workload.TerminationGracePeriodSeconds),
+		TerminationGracePeriodSeconds: clonePtr(workload.TerminationGracePeriodSeconds),
 		ImagePullSecrets:              append([]corev1.LocalObjectReference(nil), workload.ImagePullSecrets...),
 		NodeSelector:                  copyStringMap(workload.NodeSelector),
 		Affinity:                      copyAffinity(workload.Affinity),
 		Tolerations:                   copyTolerations(workload.Tolerations),
 		TopologySpreadConstraints:     copyTopologySpreadConstraints(workload.TopologySpreadConstraints),
 		PriorityClassName:             workload.PriorityClassName,
-		PreemptionPolicy:              copyPreemptionPolicy(workload.PreemptionPolicy),
-		RuntimeClassName:              copyString(workload.RuntimeClassName),
+		PreemptionPolicy:              clonePtr(workload.PreemptionPolicy),
+		RuntimeClassName:              clonePtr(workload.RuntimeClassName),
 		SchedulerName:                 workload.SchedulerName,
 		HostAliases:                   copyHostAliases(workload.HostAliases),
 		DNSPolicy:                     workload.DNSPolicy,
@@ -487,7 +487,7 @@ func renderDeployment(cr *v1alpha1.PgBouncerAurora, role string, intent control.
 		Hostname:                      workload.Hostname,
 		Subdomain:                     workload.Subdomain,
 		ReadinessGates:                append([]corev1.PodReadinessGate(nil), workload.ReadinessGates...),
-		EnableServiceLinks:            copyBool(workload.EnableServiceLinks),
+		EnableServiceLinks:            clonePtr(workload.EnableServiceLinks),
 		SecurityContext:               copyPodSecurityContext(workload.PodSecurityContext),
 		RestartPolicy:                 corev1.RestartPolicyAlways,
 		Volumes:                       volumes,
@@ -506,8 +506,8 @@ func renderDeployment(cr *v1alpha1.PgBouncerAurora, role string, intent control.
 			Selector:                &metav1.LabelSelector{MatchLabels: labels},
 			Strategy:                strategy,
 			MinReadySeconds:         minReadySeconds,
-			RevisionHistoryLimit:    copyInt32(workload.RevisionHistoryLimit),
-			ProgressDeadlineSeconds: copyInt32(workload.ProgressDeadlineSeconds),
+			RevisionHistoryLimit:    clonePtr(workload.RevisionHistoryLimit),
+			ProgressDeadlineSeconds: clonePtr(workload.ProgressDeadlineSeconds),
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: podLabels, Annotations: copyStringMap(workload.PodMetadata.Annotations)},
 				Spec:       podSpec,
@@ -642,21 +642,21 @@ func renderService(cr *v1alpha1.PgBouncerAurora, role string, spec v1alpha1.Serv
 			Selector:                      roleLabels(cr, role),
 			SessionAffinity:               normalizedSessionAffinity(spec.SessionAffinity),
 			SessionAffinityConfig:         copySessionAffinityConfig(spec.SessionAffinityConfig),
-			InternalTrafficPolicy:         copyInternalTrafficPolicy(spec.InternalTrafficPolicy),
+			InternalTrafficPolicy:         clonePtr(spec.InternalTrafficPolicy),
 			ExternalTrafficPolicy:         normalizedExternalTrafficPolicy(spec.ExternalTrafficPolicy, normalizedServiceType(spec.Type)),
-			LoadBalancerClass:             copyString(spec.LoadBalancerClass),
+			LoadBalancerClass:             clonePtr(spec.LoadBalancerClass),
 			LoadBalancerSourceRanges:      append([]string(nil), spec.LoadBalancerSourceRanges...),
-			AllocateLoadBalancerNodePorts: copyBool(spec.AllocateLoadBalancerNodePorts),
+			AllocateLoadBalancerNodePorts: clonePtr(spec.AllocateLoadBalancerNodePorts),
 			HealthCheckNodePort:           dereferenceInt32(spec.HealthCheckNodePort),
 			ExternalIPs:                   append([]string(nil), spec.ExternalIPs...),
-			IPFamilyPolicy:                copyIPFamilyPolicy(spec.IPFamilyPolicy),
+			IPFamilyPolicy:                clonePtr(spec.IPFamilyPolicy),
 			IPFamilies:                    append([]corev1.IPFamily(nil), spec.IPFamilies...),
 			Ports: []corev1.ServicePort{{
 				Name:        "pgbouncer",
 				Protocol:    protocol,
 				Port:        port,
 				TargetPort:  intstr.FromString("pgbouncer"),
-				AppProtocol: copyString(spec.AppProtocol),
+				AppProtocol: clonePtr(spec.AppProtocol),
 				NodePort:    dereferenceInt32(spec.NodePort),
 			}},
 		},
@@ -761,9 +761,9 @@ func renderPDB(cr *v1alpha1.PgBouncerAurora, role string, spec *v1alpha1.PodDisr
 	return &policyv1.PodDisruptionBudget{
 		ObjectMeta: metav1.ObjectMeta{Namespace: cr.Namespace, Name: pdbName(cr, role), Labels: roleLabels(cr, role)},
 		Spec: policyv1.PodDisruptionBudgetSpec{
-			MinAvailable:               copyIntOrString(spec.MinAvailable),
-			MaxUnavailable:             copyIntOrString(spec.MaxUnavailable),
-			UnhealthyPodEvictionPolicy: copyUnhealthyPodEvictionPolicy(spec.UnhealthyPodEvictionPolicy),
+			MinAvailable:               clonePtr(spec.MinAvailable),
+			MaxUnavailable:             clonePtr(spec.MaxUnavailable),
+			UnhealthyPodEvictionPolicy: clonePtr(spec.UnhealthyPodEvictionPolicy),
 			Selector:                   &metav1.LabelSelector{MatchLabels: roleLabels(cr, role)},
 		},
 	}
@@ -953,71 +953,7 @@ func copySessionAffinityConfig(in *corev1.SessionAffinityConfig) *corev1.Session
 	return in.DeepCopy()
 }
 
-func copyInt32(in *int32) *int32 {
-	if in == nil {
-		return nil
-	}
-	value := *in
-	return &value
-}
-
-func copyInt64(in *int64) *int64 {
-	if in == nil {
-		return nil
-	}
-	value := *in
-	return &value
-}
-
-func copyBool(in *bool) *bool {
-	if in == nil {
-		return nil
-	}
-	value := *in
-	return &value
-}
-
-func copyString(in *string) *string {
-	if in == nil {
-		return nil
-	}
-	value := *in
-	return &value
-}
-
-func copyPreemptionPolicy(in *corev1.PreemptionPolicy) *corev1.PreemptionPolicy {
-	if in == nil {
-		return nil
-	}
-	value := *in
-	return &value
-}
-
-func copyInternalTrafficPolicy(in *corev1.ServiceInternalTrafficPolicy) *corev1.ServiceInternalTrafficPolicy {
-	if in == nil {
-		return nil
-	}
-	value := *in
-	return &value
-}
-
-func copyIPFamilyPolicy(in *corev1.IPFamilyPolicy) *corev1.IPFamilyPolicy {
-	if in == nil {
-		return nil
-	}
-	value := *in
-	return &value
-}
-
-func copyIntOrString(in *intstr.IntOrString) *intstr.IntOrString {
-	if in == nil {
-		return nil
-	}
-	value := *in
-	return &value
-}
-
-func copyUnhealthyPodEvictionPolicy(in *policyv1.UnhealthyPodEvictionPolicyType) *policyv1.UnhealthyPodEvictionPolicyType {
+func clonePtr[T any](in *T) *T {
 	if in == nil {
 		return nil
 	}
