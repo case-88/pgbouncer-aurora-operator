@@ -1,0 +1,176 @@
+# v0.3.0-alpha 리팩토링 실행 장부
+
+기준 커밋: `976fbe7135af`
+
+이 파일은 리팩토링 진행 중 반드시 다시 읽고 갱신한다. 구현 판단의 우선순위는 다음과 같다.
+
+1. 사용자가 확정한 지시
+2. `docs/assets/findings.json`의 `confirmed`와 `refuted`
+3. `docs/refactor.html`
+4. 세션 기록
+
+서로 충돌하면 구현하지 않고 사용자에게 확인한다.
+
+## 공통 규칙
+
+- [ ] 구현자는 한 명만 둔다. 다른 에이전트는 검토만 하고 같은 작업트리를 수정하지 않는다.
+- [ ] `v0.3.0-alpha` 브랜치에서 작업하고 `main` 또는 `master`에 직접 push하지 않는다.
+- [ ] 배치 하나를 한 관심사로 제한하고 독립 검토 가능한 커밋으로 남긴다.
+- [ ] 새 Go 파일을 만들거나 이름을 바꾸면 같은 커밋에서 `internal/layout/layout_test.go`의 `fixed`를 갱신한다.
+- [ ] `api/v1alpha1/types.go`는 분할하지 않는다.
+- [ ] `SaveControlCheckpoint`와 `SaveAppliedStatus` 쓰기 경계를 합치지 않는다.
+- [ ] `internal/runtime/reconcile.go`는 수정하지 않는다.
+- [ ] discovery의 fresh 연결과 monitor의 pooled 연결 수명을 합치지 않는다.
+- [ ] `readers.go`와 `failover.go`에 Blue/Green 상태 소유권을 넣지 않는다.
+- [ ] `decideBlueGreen`은 80줄 이하를 유지한다.
+- [ ] `ConfigForRole`, `RenderInitConfig`, `copyBlueGreenMemberCoordinate`, `HighestCommonVersion`은 삭제 후보로 취급하지 않는다. 배선만 확인한다.
+- [ ] 구조를 옮기는 배치에서 동작·상태·공개 API를 함께 바꾸지 않는다.
+- [ ] 배포는 모든 배치와 검토가 끝난 뒤 사용자 승인 전에는 실행하지 않는다.
+
+## 배치별 공통 검증
+
+각 배치가 끝날 때 아래 명령을 모두 통과시키고 결과를 해당 배치 아래에 기록한다.
+
+- [ ] `gofmt -l .`
+- [ ] `go build ./...`
+- [ ] `go test ./...`
+- [ ] `go test ./internal/layout/`
+- [ ] `go vet ./...`
+- [ ] 필요한 영향 패키지 `go test -race`
+- [ ] `git diff --check`
+
+## 1. 죽은 코드만 삭제
+
+상태: `대기`
+
+- [ ] `api/v1alpha1/deepcopy.go`: `copyInt32Map` 삭제
+- [ ] `internal/apply/workload.go`: `deploymentRenderedMetadataEqual` 삭제
+- [ ] `internal/control/readers.go`: `missingLongEnough` 삭제
+- [ ] `internal/control/bluegreen.go`: 시작 snapshot 함수 앞의 고아 문서 주석만 삭제
+- [ ] `staticcheck U1000` 확정분 외에는 삭제하지 않음
+- 결과:
+- 커밋:
+
+## 2. 테스트 전용 프로덕션 표면 제거
+
+상태: `대기`
+
+- [ ] `DecideWriter` 공개 래퍼 삭제, 테스트는 `decideWriter(s, evidence, DecideHealth(s))` 직접 호출
+- [ ] `DecideReaders` 공개 래퍼 삭제, 테스트는 `decideReaders(..., nil, nil, DecideHealth(s))` 직접 호출
+- [ ] `DecideAgentUpgrade` 공개 래퍼 삭제, 테스트는 `decideAgentUpgrade(..., AgentUpgradeGate{})` 직접 호출
+- [ ] `RDSWorker.refresh`와 `refreshBatch`를 프로덕션에서 제거하고 필요한 조립은 `reconcile_test.go` 테스트 헬퍼로 이동
+- [ ] 테스트 편의를 위해 새 공개 래퍼를 만들지 않음
+- 결과:
+- 커밋:
+
+## 3. 중복만 통합
+
+상태: `대기`
+
+- [ ] `deepcopy.go`의 스칼라 포인터 복제를 `clonePtr[T]`로 통합
+- [ ] `internal/apply/render.go`의 같은 형태 `copy*` 함수 통합
+- [ ] `internal/agent/admin.go`의 `Resume`을 기존 `exec` 경로로 통합
+- [ ] 의미가 다른 복사·실행 경로는 이름이 비슷해도 합치지 않음
+- 결과:
+- 커밋:
+
+## 4. manager 진입점 분리
+
+상태: `대기`
+
+- [ ] `cmd/manager/config.go`: `Config`, `LoadConfig`, `splitNames`, 플래그 선언과 `flag.Parse`
+- [ ] `cmd/manager/manager.go`: `run(cfg)`와 manager 의존성 배선
+- [ ] `cmd/manager/main.go`: `LoadConfig` 후 `run` 호출만 남김
+- [ ] 같은 커밋에서 layout 고정 목록 갱신
+- 결과:
+- 커밋:
+
+## 5. control 소유권 정리
+
+상태: `대기`
+
+- [ ] `internal/control/health.go`: `HealthVerdict`, `DecideHealth`, `advanceHealth` 등 health 법칙
+- [ ] `internal/control/reclaim.go`: T2 Pod 회수 판단
+- [ ] Blue/Green status 투사와 전용 헬퍼를 `status.go`에서 `bluegreen.go`로 이동
+- [ ] `readers.go`와 `failover.go`의 금지 토큰 검사를 유지
+- [ ] 같은 커밋에서 layout 고정 목록 갱신
+- 결과:
+- 커밋:
+
+## 6. runtime 내부 책임 분리
+
+상태: `대기`
+
+- [ ] `internal/runtime/claims.go`: `OperatorClaims` 블록
+- [ ] `internal/runtime/upgrade.go`: cron과 upgrade 상태 기계
+- [ ] `schedule.go`에는 관측 cadence와 요청 병합만 남김
+- [ ] `reconcile.go`는 수정하지 않음
+- [ ] 같은 커밋에서 layout 고정 목록 갱신
+- 결과:
+- 커밋:
+
+## 7. agent 파일 분리
+
+상태: `대기`
+
+- [ ] `applier.go`: 적용 실행과 pause/kill/reload/resume
+- [ ] `runner.go`: 세대 적용과 ack
+- [ ] `render.go`: ini와 userlist 렌더
+- [ ] `kubeio.go`: ConfigMap watch/read와 ack patch
+- [ ] `files.go`, `secrets.go`, `init.go`: 파일·Secret·초기화 경계
+- [ ] `RenderInitConfig`와 `Config`는 살아있는 경계로 유지
+- [ ] 같은 커밋에서 layout 고정 목록 갱신
+- 결과:
+- 커밋:
+
+## 8. apply render 파일 분리
+
+상태: `대기`
+
+- [ ] 기존 `render.go`: Deployment 렌더와 merge
+- [ ] `validate.go`: 검증
+- [ ] `service.go`: Service 렌더
+- [ ] `copytypes.go`: Kubernetes 타입 복사
+- [ ] `defaults.go`: API 기본값 비교 계약
+- [ ] 같은 커밋에서 layout 고정 목록 갱신
+- 결과:
+- 커밋:
+
+## 9. observe DB 연결과 discovery 경계 정리
+
+상태: `대기`
+
+- [ ] `internal/observe/postgres.go` 신설: credential, DSN, endpoint 조립, dial, `ProbePool`
+- [ ] `sql.go`를 `discovery.go`로 이름 변경
+- [ ] `discovery.go`: topology discovery, metadata 함수, target 선택·cache·gate
+- [ ] `monitor.go`: health와 role probe만 남김
+- [ ] observe 패키지의 `pgx` import는 `postgres.go` 한 곳으로 제한
+- [ ] discovery는 매번 새 연결, monitor는 pool 재사용을 유지
+- [ ] 같은 커밋에서 layout 고정 목록 갱신
+- 결과:
+- 커밋:
+
+## 10. Blue/Green 제어 파일 4분할
+
+상태: `대기`
+
+- [ ] `bluegreen.go`: 진입, 수명주기, view
+- [ ] `bluegreen_coordinates.go`: 좌표와 역할
+- [ ] `bluegreen_switch.go`: Green 전환, 서빙, 관측, Green reader
+- [ ] `bluegreen_return.go`: 원본 이름 그룹 복귀
+- [ ] `findings.json`의 `submodules[].functions` 목록으로 함수 누락·중복을 검사
+- [ ] `refuted`인 세부 함수의 추가 분해는 하지 않음
+- [ ] `decideBlueGreen` 80줄 이하와 시나리오 소유권 검사를 유지
+- [ ] 같은 커밋에서 layout 고정 목록 갱신
+- 결과:
+- 커밋:
+
+## 최종 확인
+
+- [ ] 10개 배치 커밋과 검증 결과가 모두 기록됨
+- [ ] `docs/assets/findings.json`의 모든 `confirmed` 조치를 다시 대조함
+- [ ] 모든 `refuted` 항목을 건드리지 않았음을 다시 대조함
+- [ ] 프로덕션 Go 파일·함수·상태 필드 증감을 기록함
+- [ ] 전체 `go test -race ./...` 통과
+- [ ] 사용자에게 변경 요약과 잔여 위험을 보고함
+- [ ] 사용자 승인 후에만 build/push/deploy 진행
