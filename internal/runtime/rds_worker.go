@@ -131,33 +131,6 @@ func (w *RDSWorker) refreshAll(ctx context.Context) {
 	}
 }
 
-// refresh is retained for scenario tests and explicit one-CR helpers. Normal
-// production cadence enters through refreshAll so all CRs share one batch.
-func (w *RDSWorker) refresh(ctx context.Context, key types.NamespacedName) {
-	w.refreshBatch(ctx, []types.NamespacedName{key})
-}
-
-func (w *RDSWorker) refreshBatch(ctx context.Context, keys []types.NamespacedName) {
-	if w.Client == nil || w.RDS == nil || len(keys) == 0 {
-		return
-	}
-	current := make([]*v1alpha1.PgBouncerAurora, 0, len(keys))
-	for _, key := range keys {
-		cr := &v1alpha1.PgBouncerAurora{}
-		if err := w.Client.Get(ctx, key, cr); err != nil {
-			if !apierrors.IsNotFound(err) {
-				log.Log.WithName("observe.rds").WithValues("cr", key.Name).Error(err, "rds worker: read cr")
-			}
-			continue
-		}
-		if !w.claimHeld(key, cr.UID) {
-			continue
-		}
-		current = append(current, cr)
-	}
-	w.observeAndWriteBatch(ctx, current, nil)
-}
-
 // refreshLoadedBatch reloads each CR before writing, but keeps the original
 // CR as the status-write base. Startup forcing only clears timestamps in the
 // observer input copy, so it cannot manufacture a durable refresh timestamp.

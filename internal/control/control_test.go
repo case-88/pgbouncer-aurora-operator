@@ -258,7 +258,7 @@ func upgradeSnapshot(policy v1alpha1.AgentUpgradePolicy, trigger observe.Upgrade
 
 func TestAgentUpgradeNeverStartsFromOrdinaryReconcile(t *testing.T) {
 	s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, observe.UpgradeTriggerNone)
-	got := DecideAgentUpgrade(s, DecideAgentContract(s))
+	got := decideAgentUpgrade(s, DecideAgentContract(s), AgentUpgradeGate{})
 
 	if got.Started || got.Current != "" || got.Phase != v1alpha1.AgentUpgradePhaseNone {
 		t.Fatalf("ordinary reconcile started an upgrade: %#v", got)
@@ -275,7 +275,7 @@ func TestAgentUpgradeStartsOnlyFromStartupOrCron(t *testing.T) {
 	for _, trigger := range []observe.UpgradeTriggerKind{observe.UpgradeTriggerStartup, observe.UpgradeTriggerCron} {
 		t.Run(string(trigger), func(t *testing.T) {
 			s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, trigger)
-			got := DecideAgentUpgrade(s, DecideAgentContract(s))
+			got := decideAgentUpgrade(s, DecideAgentContract(s), AgentUpgradeGate{})
 			if !got.Started || got.Current != contract.RoleReader || got.Phase != v1alpha1.AgentUpgradePhaseUpgrading {
 				t.Fatalf("trigger %q must start the reader stage: %#v", trigger, got)
 			}
@@ -293,7 +293,7 @@ func TestAgentUpgradeDoesNotStartFromIncompleteWorkloadObservation(t *testing.T)
 	s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, observe.UpgradeTriggerStartup)
 	s.Workloads.Err = "list deployments and pods"
 
-	got := DecideAgentUpgrade(s, DecideAgentContract(s))
+	got := decideAgentUpgrade(s, DecideAgentContract(s), AgentUpgradeGate{})
 	if got.Started || got.Current != "" || got.Phase != v1alpha1.AgentUpgradePhaseNone {
 		t.Fatalf("incomplete workload observation started a campaign: %#v", got)
 	}
@@ -304,7 +304,7 @@ func TestAgentUpgradeDoesNotStartFromIncompleteWorkloadObservation(t *testing.T)
 
 func TestAgentUpgradeStartupCheckDoesNotStartCampaign(t *testing.T) {
 	s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, observe.UpgradeTriggerStartupCheck)
-	got := DecideAgentUpgrade(s, DecideAgentContract(s))
+	got := decideAgentUpgrade(s, DecideAgentContract(s), AgentUpgradeGate{})
 
 	if got.Started || got.Current != "" || got.Phase != v1alpha1.AgentUpgradePhaseNone {
 		t.Fatalf("startup check started an upgrade: %#v", got)
@@ -319,7 +319,7 @@ func TestAgentUpgradeUsesActualManagerImageWhenSpecImageIsEmpty(t *testing.T) {
 	s.Resource.Spec.Agent.Image = ""
 	s.Manager.Image = "agent:manager-current"
 
-	got := DecideAgentUpgrade(s, DecideAgentContract(s))
+	got := decideAgentUpgrade(s, DecideAgentContract(s), AgentUpgradeGate{})
 	if !got.Started || got.TargetImage != "agent:manager-current" || got.Current != contract.RoleReader {
 		t.Fatalf("implicit target must be the ready manager Pod image: %#v", got)
 	}
@@ -342,7 +342,7 @@ func TestAgentUpgradeRequiresReadyLatestManagerForNewCampaign(t *testing.T) {
 			s := upgradeSnapshot(v1alpha1.AgentUpgradeRollout, observe.UpgradeTriggerStartup)
 			tc.mutate(&s.Manager)
 
-			got := DecideAgentUpgrade(s, DecideAgentContract(s))
+			got := decideAgentUpgrade(s, DecideAgentContract(s), AgentUpgradeGate{})
 			if got.Started || got.BlockedReason == "" {
 				t.Fatalf("unsafe manager must reject a new campaign: %#v", got)
 			}
@@ -364,7 +364,7 @@ func TestAgentUpgradeSmartContinuesAfterReaderConverges(t *testing.T) {
 	s.Workloads.Reader.AgentInitImage = "agent:new"
 	s.Workloads.Reader.AgentSidecarImage = "agent:new"
 
-	got := DecideAgentUpgrade(s, DecideAgentContract(s))
+	got := decideAgentUpgrade(s, DecideAgentContract(s), AgentUpgradeGate{})
 	if got.Started || got.Current != contract.RoleWriter || got.Phase != v1alpha1.AgentUpgradePhaseUpgrading {
 		t.Fatalf("reader convergence must continue at writer without a new trigger: %#v", got)
 	}
@@ -494,7 +494,7 @@ func TestAgentUpgradeKeepsAuthorizedTargetWhenSpecChangesMidCampaign(t *testing.
 	}
 	s.Resource.Spec.Agent.Image = "agent:later"
 
-	got := DecideAgentUpgrade(s, DecideAgentContract(s))
+	got := decideAgentUpgrade(s, DecideAgentContract(s), AgentUpgradeGate{})
 	if got.TargetImage != "agent:new" || got.Workloads.Reader.AgentSidecarImage != "agent:new" {
 		t.Fatalf("active campaign must keep its durable target: %#v", got)
 	}
@@ -514,7 +514,7 @@ func TestAgentUpgradeSmartWaitsForCurrentRolePendingAck(t *testing.T) {
 	s.Workloads.Reader.Pods[0].HasAck = false
 
 	compatibility := DecideAgentContract(s)
-	got := DecideAgentUpgrade(s, compatibility)
+	got := decideAgentUpgrade(s, compatibility, AgentUpgradeGate{})
 	if got.Phase != v1alpha1.AgentUpgradePhaseWaitingForConvergence || got.Current != contract.RoleReader {
 		t.Fatalf("reader pending ack must hold the current Smart role: %#v", got)
 	}
@@ -530,13 +530,13 @@ func TestAgentUpgradeCronRestartsMalformedBlockedCampaign(t *testing.T) {
 		TargetImage: "agent:old-target",
 		Phase:       v1alpha1.AgentUpgradePhaseBlocked,
 	}
-	blocked := DecideAgentUpgrade(s, DecideAgentContract(s))
+	blocked := decideAgentUpgrade(s, DecideAgentContract(s), AgentUpgradeGate{})
 	if blocked.Started || blocked.TargetImage != "agent:old-target" || blocked.Phase != v1alpha1.AgentUpgradePhaseBlocked {
 		t.Fatalf("ordinary reconcile must preserve malformed blocked campaign: %#v", blocked)
 	}
 
 	s.UpgradeTrigger = observe.UpgradeTrigger{Kind: observe.UpgradeTriggerCron}
-	restarted := DecideAgentUpgrade(s, DecideAgentContract(s))
+	restarted := decideAgentUpgrade(s, DecideAgentContract(s), AgentUpgradeGate{})
 	if !restarted.Started || restarted.TargetImage != "agent:new" ||
 		restarted.Current != contract.RoleReader || restarted.Phase != v1alpha1.AgentUpgradePhaseUpgrading {
 		t.Fatalf("cron must restart malformed blocked campaign: %#v", restarted)
@@ -547,7 +547,7 @@ func TestAgentUpgradePolicyMatrix(t *testing.T) {
 	t.Run("none preserves existing and creates missing with target", func(t *testing.T) {
 		s := upgradeSnapshot(v1alpha1.AgentUpgradeNone, observe.UpgradeTriggerStartup)
 		s.Workloads.Reader = observe.RoleWorkload{}
-		got := DecideAgentUpgrade(s, DecideAgentContract(s))
+		got := decideAgentUpgrade(s, DecideAgentContract(s), AgentUpgradeGate{})
 		if got.Workloads.Writer.AgentSidecarImage != "agent:old" || got.Workloads.Reader.AgentSidecarImage != "agent:new" {
 			t.Fatalf("None image plan = %#v", got.Workloads)
 		}
@@ -555,7 +555,7 @@ func TestAgentUpgradePolicyMatrix(t *testing.T) {
 
 	t.Run("rollout changes both only when authorized", func(t *testing.T) {
 		s := upgradeSnapshot(v1alpha1.AgentUpgradeRollout, observe.UpgradeTriggerCron)
-		got := DecideAgentUpgrade(s, DecideAgentContract(s))
+		got := decideAgentUpgrade(s, DecideAgentContract(s), AgentUpgradeGate{})
 		if !got.Started || got.Phase != v1alpha1.AgentUpgradePhaseRollout ||
 			got.Workloads.Reader.AgentSidecarImage != "agent:new" || got.Workloads.Writer.AgentSidecarImage != "agent:new" {
 			t.Fatalf("Rollout plan = %#v", got)
@@ -870,7 +870,7 @@ func readerSnapshot(mutate func(*observe.Snapshot)) observe.Snapshot {
 
 func decideReadersOn(s observe.Snapshot) ReaderVerdict {
 	evidence := DecideEvidence(s)
-	writer := DecideWriter(s, evidence)
+	writer := decideWriter(s, evidence, DecideHealth(s))
 	return decideReadersWithHealth(s, evidence, writer.Target, writer, DecideHealth(s))
 }
 
@@ -1803,7 +1803,7 @@ func TestFailoverWindowIsNotNormalReaderFallback(t *testing.T) {
 }
 
 func decideWriterOn(s observe.Snapshot) WriterVerdict {
-	return DecideWriter(s, DecideEvidence(s))
+	return decideWriter(s, DecideEvidence(s), DecideHealth(s))
 }
 
 func TestWriterChangeSwitchesOnFirstLiveObservation(t *testing.T) {
@@ -4410,7 +4410,7 @@ func TestReadersDoNotUseRDSInstanceListAsMembershipSource(t *testing.T) {
 			t.Fatalf("RDS instances must not become reader candidates: %v", ev.Readers)
 		}
 	}
-	verdict := DecideReaders(s, ev, RoleTarget{Publish: true, Desired: contract.Desired{BackendHosts: []string{"db-1.rds"}}})
+	verdict := decideReaders(s, ev, RoleTarget{Publish: true, Desired: contract.Desired{BackendHosts: []string{"db-1.rds"}}}, nil, nil, DecideHealth(s))
 	for _, host := range verdict.Target.Desired.BackendHosts {
 		if host == "db-2.rds" || host == "db-9.rds" {
 			t.Fatalf("RDS instances must not be published as readers: %v", verdict.Target.Desired.BackendHosts)
@@ -5081,7 +5081,7 @@ func TestWriterRDSAndMonitorNeverSwitchWithoutSQL(t *testing.T) {
 		})
 	}
 	for _, snapshot := range []observe.Snapshot{build(false), build(true)} {
-		verdict := DecideWriter(snapshot, DecideEvidence(snapshot))
+		verdict := decideWriter(snapshot, DecideEvidence(snapshot), DecideHealth(snapshot))
 		if verdict.Target.Publish || verdict.Phase != v1alpha1.FailoverStable || verdict.Tick != 0 {
 			t.Fatalf("RDS-only writer must remain invisible to failover: %+v", verdict)
 		}

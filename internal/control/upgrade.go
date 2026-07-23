@@ -167,14 +167,10 @@ func DecideAgentContract(s observe.Snapshot) AgentContractVerdict {
 	return verdict
 }
 
-// DecideAgentUpgrade returns the only agent image changes apply may make this
+// decideAgentUpgrade returns the only agent image changes apply may make this
 // pass. No trigger means no new campaign: existing image pairs remain exactly
 // as observed. An active campaign is durable in status and may continue on a
 // normal reconcile once its current role converges.
-func DecideAgentUpgrade(s observe.Snapshot, compatibility AgentContractVerdict) AgentUpgradeVerdict {
-	return decideAgentUpgrade(s, compatibility, AgentUpgradeGate{})
-}
-
 func decideAgentUpgrade(s observe.Snapshot, compatibility AgentContractVerdict, gate AgentUpgradeGate) AgentUpgradeVerdict {
 	if s.Resource == nil {
 		return AgentUpgradeVerdict{Phase: v1alpha1.AgentUpgradePhaseNone}

@@ -259,7 +259,7 @@ func freezeOrdinaryReaderHealth(s observe.Snapshot, health HealthVerdict) Health
 	return HealthVerdict{Status: frozen}
 }
 
-// DecideReaders evaluates the reader scenario for one pass.
+// decideReaders evaluates the reader scenario for one pass.
 //
 // Traffic membership baseline is the published reader payload. Separately,
 // the pass keeps durable monitor members from SQL discovery. Against the
@@ -273,10 +273,6 @@ func freezeOrdinaryReaderHealth(s observe.Snapshot, health HealthVerdict) Health
 // A reader present and reachable resets its missing facts. With nothing
 // published yet, the evidence list bootstraps immediately (the gates
 // exists to debounce removals, not to delay the first list).
-func DecideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarget) ReaderVerdict {
-	return decideReaders(s, evidence, writer, nil, nil, DecideHealth(s))
-}
-
 func decideReaders(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarget, keep, block map[string]bool, health HealthVerdict) ReaderVerdict {
 	verdict := ReaderVerdict{Phase: v1alpha1.ReaderSetStable}
 	// Membership is always based on the published payload: it is the reader

@@ -75,7 +75,7 @@ const (
 	FailoverReaderSwapRecovered
 )
 
-// DecideWriter evaluates the writer scenario for one pass.
+// decideWriter evaluates the writer scenario for one pass.
 //
 // The baseline is the PUBLISHED writer payload (durable, restart-safe).
 // Against it:
@@ -85,10 +85,6 @@ const (
 //     pause-kill-reload-resume payload;
 //   - conflict/unknown evidence: nothing moves — an unreadable pass is
 //     not a writer change.
-func DecideWriter(s observe.Snapshot, evidence EvidenceVerdict) WriterVerdict {
-	return decideWriter(s, evidence, DecideHealth(s))
-}
-
 func decideWriter(s observe.Snapshot, evidence EvidenceVerdict, health HealthVerdict) WriterVerdict {
 	verdict := loadFailover(s)
 

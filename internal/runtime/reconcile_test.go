@@ -746,6 +746,28 @@ func TestSchedulerOrdinaryDueEnqueueNeverCreatesUpgradeTrigger(t *testing.T) {
 	}
 }
 
+func refreshRDSWorker(ctx context.Context, worker *RDSWorker, key types.NamespacedName) {
+	refreshRDSWorkerBatch(ctx, worker, []types.NamespacedName{key})
+}
+
+func refreshRDSWorkerBatch(ctx context.Context, worker *RDSWorker, keys []types.NamespacedName) {
+	if worker.Client == nil || worker.RDS == nil || len(keys) == 0 {
+		return
+	}
+	current := make([]*v1alpha1.PgBouncerAurora, 0, len(keys))
+	for _, key := range keys {
+		cr := &v1alpha1.PgBouncerAurora{}
+		if err := worker.Client.Get(ctx, key, cr); err != nil {
+			continue
+		}
+		if !worker.claimHeld(key, cr.UID) {
+			continue
+		}
+		current = append(current, cr)
+	}
+	worker.observeAndWriteBatch(ctx, current, nil)
+}
+
 // The central RDS worker folds a live Success into status.rds (a patch
 // touching only the cache) and writes nothing on a cadence denial.
 func TestRDSWorkerFillsStatusRDS(t *testing.T) {
@@ -765,7 +787,7 @@ func TestRDSWorkerFillsStatusRDS(t *testing.T) {
 	key := types.NamespacedName{Namespace: "default", Name: "sample"}
 
 	// A skipped periodic observation does not write the cache.
-	w.refresh(context.Background(), key)
+	refreshRDSWorker(context.Background(), w, key)
 	got := &v1alpha1.PgBouncerAurora{}
 	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sample"}, got); err != nil {
 		t.Fatalf("get: %v", err)
@@ -780,7 +802,7 @@ func TestRDSWorkerFillsStatusRDS(t *testing.T) {
 		Instances: map[string]observe.RDSInstance{"db-2": {Status: "deleting", DBI: "db-RES2"}},
 		BlueGreen: observe.BlueGreenObservation{Checked: true, Exists: false},
 	}
-	w.refresh(context.Background(), key)
+	refreshRDSWorker(context.Background(), w, key)
 	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sample"}, got); err != nil {
 		t.Fatalf("get: %v", err)
 	}
@@ -808,7 +830,7 @@ func TestRDSWorkerPassesCRsToOneBatchObserver(t *testing.T) {
 	observer := &batchRDSObserver{}
 	worker := &RDSWorker{Client: c, RDS: observer}
 	keys := []types.NamespacedName{{Namespace: "default", Name: "first"}, {Namespace: "default", Name: "second"}}
-	worker.refreshBatch(context.Background(), keys)
+	refreshRDSWorkerBatch(context.Background(), worker, keys)
 	if observer.batches != 1 {
 		t.Fatalf("batch observer calls = %d, want 1", observer.batches)
 	}
@@ -880,7 +902,7 @@ func TestRDSWorkerRefreshBatchReadsSkippedCROnce(t *testing.T) {
 		Client: direct,
 		RDS:    &fakeRDSObserver{observation: observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}},
 	}
-	worker.refreshBatch(context.Background(), []types.NamespacedName{{Namespace: "default", Name: "sample"}})
+	refreshRDSWorkerBatch(context.Background(), worker, []types.NamespacedName{{Namespace: "default", Name: "sample"}})
 	if gets != 1 {
 		t.Fatalf("refreshBatch CR GETs = %d, want 1", gets)
 	}
@@ -1086,7 +1108,7 @@ func TestSchedulerTickDoesNotWaitForBlockedPeriodicRDS(t *testing.T) {
 	rds := blockingPeriodicRDS{started: make(chan string, 4), release: release}
 	worker := &RDSWorker{Client: c, RDS: rds}
 	go func() {
-		worker.refreshBatch(context.Background(), []types.NamespacedName{{Namespace: "default", Name: "a"}, {Namespace: "default", Name: "b"}})
+		refreshRDSWorkerBatch(context.Background(), worker, []types.NamespacedName{{Namespace: "default", Name: "a"}, {Namespace: "default", Name: "b"}})
 	}()
 	select {
 	case got := <-rds.started:

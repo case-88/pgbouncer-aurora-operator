@@ -266,7 +266,7 @@ func newHarness(t *testing.T, world *fakeWorld) *harness {
 	h.rdsWorker = &RDSWorker{Client: c, RDS: world}
 	// Production's leader-only worker performs one startup refresh before its
 	// normal cadence. Keep the acceptance world on the same observation model.
-	h.rdsWorker.refresh(context.Background(), h.request.NamespacedName)
+	refreshRDSWorker(context.Background(), h.rdsWorker, h.request.NamespacedName)
 	return h
 }
 
@@ -304,7 +304,7 @@ func (h *harness) failNextReaderPublish() (client.Client, *bool) {
 // never reaches this producer.
 func (h *harness) refreshPeriodicRDS(step string) {
 	h.t.Helper()
-	h.rdsWorker.refresh(context.Background(), h.request.NamespacedName)
+	refreshRDSWorker(context.Background(), h.rdsWorker, h.request.NamespacedName)
 }
 
 func (h *harness) publishedDesired(role string) (contract.Desired, bool) {

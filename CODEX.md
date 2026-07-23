@@ -53,15 +53,15 @@
 
 ## 2. 테스트 전용 프로덕션 표면 제거
 
-상태: `대기`
+상태: `완료`
 
-- [ ] `DecideWriter` 공개 래퍼 삭제, 테스트는 `decideWriter(s, evidence, DecideHealth(s))` 직접 호출
-- [ ] `DecideReaders` 공개 래퍼 삭제, 테스트는 `decideReaders(..., nil, nil, DecideHealth(s))` 직접 호출
-- [ ] `DecideAgentUpgrade` 공개 래퍼 삭제, 테스트는 `decideAgentUpgrade(..., AgentUpgradeGate{})` 직접 호출
-- [ ] `RDSWorker.refresh`와 `refreshBatch`를 프로덕션에서 제거하고 필요한 조립은 `reconcile_test.go` 테스트 헬퍼로 이동
-- [ ] 테스트 편의를 위해 새 공개 래퍼를 만들지 않음
-- 결과:
-- 커밋:
+- [x] `DecideWriter` 공개 래퍼 삭제, 테스트는 `decideWriter(s, evidence, DecideHealth(s))` 직접 호출
+- [x] `DecideReaders` 공개 래퍼 삭제, 테스트는 `decideReaders(..., nil, nil, DecideHealth(s))` 직접 호출
+- [x] `DecideAgentUpgrade` 공개 래퍼 삭제, 테스트는 `decideAgentUpgrade(..., AgentUpgradeGate{})` 직접 호출
+- [x] `RDSWorker.refresh`와 `refreshBatch`를 프로덕션에서 제거하고 필요한 조립은 `reconcile_test.go` 테스트 헬퍼로 이동
+- [x] 테스트 편의를 위해 새 공개 래퍼를 만들지 않음
+- 결과: 프로덕션 테스트 전용 표면 45줄 삭제. 테스트는 내부 결정 함수와 `_test.go` 자유 함수로 연결. `gofmt`, build, 전체 test, layout test, vet, control/runtime race, diff-check 통과.
+- 커밋: `refactor: remove test-only production helpers`
 
 ## 3. 중복만 통합
 
