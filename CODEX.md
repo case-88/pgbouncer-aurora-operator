@@ -187,4 +187,6 @@
 - `api/v1alpha1/types.go`, CRD, `internal/runtime/reconcile.go`, `internal/apply/save.go`: 변경 없음
 - 누적: 실행 장부 커밋 1개 + 독립 배치 커밋 10개
 - 검증: `gofmt`, build, 전체 test, layout test, vet, 전체 race, diff-check 통과
-- 배포: 미실행, 사용자 승인 대기
+- 배포: `v0.3.0-alpha-test.89` (`sha256:0e44168423d5184564c3544301fcf8465b24d827c00733a3d119ea59e1fbc5eb`)
+- 배포 검증: operator 2/2, reader 4/4, writer 2/2 Ready. 모든 manager/agent가 동일 digest이며 Smart upgrade `Complete`, leader lease 갱신 정상, 최근 ERROR/WARN·routing reload 0건.
+- 배포 시나리오 상태: 기존 Blue/Green `Prepared`와 topology writer/readers 유지.
