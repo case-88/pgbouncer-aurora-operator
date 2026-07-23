@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
@@ -41,7 +40,7 @@ type fakeProbeConn struct {
 	closed   bool
 }
 
-func (c *fakeProbeConn) QueryRow(context.Context, string, ...any) pgx.Row {
+func (c *fakeProbeConn) QueryRow(context.Context, string, ...any) rowScanner {
 	c.queries++
 	return fakeProbeRow{identity: c.identity, err: c.queryErr}
 }
@@ -79,10 +78,11 @@ func poolTestCR() *v1alpha1.PgBouncerAurora {
 }
 
 func poolChecks(dialer *scriptedDialer, now *time.Time) HostChecks {
+	pool := NewProbePool(0, 0)
+	pool.dial = dialer.dial
+	pool.now = func() time.Time { return *now }
 	return HostChecks{
-		Pool: NewProbePool(),
-		dial: dialer.dial,
-		now:  func() time.Time { return *now },
+		Pool: pool,
 	}
 }
 
@@ -112,7 +112,7 @@ func TestMonitorPoolReconnectsAfterReuseLimit(t *testing.T) {
 	second := &fakeProbeConn{identity: "db-1"}
 	dialer := &scriptedDialer{t: t, results: []dialResult{{conn: first}, {conn: second}}}
 	m := poolChecks(dialer, &now)
-	m.ReuseCount = 2
+	m.Pool.reuseCount = 2
 
 	for range 3 {
 		if check := poolProbe(m, "db-1", "db-1.example"); !check.Reachable {
@@ -131,7 +131,7 @@ func TestMonitorPoolReconnectsAfterLifetime(t *testing.T) {
 	second := &fakeProbeConn{identity: "db-1"}
 	dialer := &scriptedDialer{t: t, results: []dialResult{{conn: first}, {conn: second}}}
 	m := poolChecks(dialer, &now)
-	m.MaxLifetime = time.Minute
+	m.Pool.maxLifetime = time.Minute
 
 	if check := poolProbe(m, "db-1", "db-1.example"); !check.Reachable {
 		t.Fatalf("first probe not reachable: %s", check.Err)
@@ -382,7 +382,7 @@ func (r e2eScanRow) Scan(dest ...any) error {
 	return nil
 }
 
-func (c *e2eMetadataConn) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
+func (c *e2eMetadataConn) QueryRow(_ context.Context, sql string, _ ...any) rowScanner {
 	switch {
 	case strings.Contains(sql, "to_regproc"):
 		return e2eScanRow{values: []any{true}}
@@ -396,7 +396,7 @@ func (c *e2eMetadataConn) QueryRow(_ context.Context, sql string, _ ...any) pgx.
 func (c *e2eMetadataConn) Close(context.Context) error { c.closed = true; return nil }
 
 // TestObserveDeliversMetadataFuncEndToEnd pins the exact path that broke in
-// the metadata delivery incident: HostChecks.CheckMetadataFunc ->
+// the metadata delivery incident: SQLDiscovery.CheckMetadataFunc ->
 // SourceMonitor -> copyMonitorObservation -> Snapshot.Monitor.
 func TestObserveDeliversMetadataFuncEndToEnd(t *testing.T) {
 	scheme := k8sruntime.NewScheme()
@@ -427,16 +427,18 @@ func TestObserveDeliversMetadataFuncEndToEnd(t *testing.T) {
 		Status: v1alpha1.PgBouncerAuroraStatus{Topology: v1alpha1.TopologyStatus{Writer: "db-1"}},
 	}
 	now := time.Unix(1752300000, 0)
+	pool := NewProbePool(0, 0)
+	pool.dial = func(context.Context, string) (probeConn, error) {
+		return &e2eMetadataConn{identity: "db-1", status: "SWITCHOVER_IN_PROGRESS"}, nil
+	}
+	pool.now = func() time.Time { return now }
 	hosts := HostChecks{
 		Client: client,
-		Pool:   NewProbePool(),
-		dial: func(context.Context, string) (probeConn, error) {
-			return &e2eMetadataConn{identity: "db-1", status: "SWITCHOVER_IN_PROGRESS"}, nil
-		},
-		now: func() time.Time { return now },
+		Pool:   pool,
 	}
 	observer := Observer{
 		Client:              client,
+		SQL:                 SQLDiscovery{Client: client, Pool: pool},
 		Hosts:               hosts,
 		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{MonitorDue: true}},
 		Now:                 func() time.Time { return now },

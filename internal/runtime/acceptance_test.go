@@ -57,8 +57,7 @@ func (w *fakeWorld) Check(context.Context, *v1alpha1.PgBouncerAurora, map[string
 	return w.monitor
 }
 
-// CheckMetadataFunc shadows the noop embed: the world's scripted metadata
-// answer plays the paced producer.
+// CheckMetadataFunc is the world's scripted discovery-side metadata producer.
 func (w *fakeWorld) CheckMetadataFunc(context.Context, *v1alpha1.PgBouncerAurora) *observe.MetadataFuncCheck {
 	return w.monitor.MetadataFunc
 }
@@ -74,15 +73,10 @@ func (w *fakeWorld) ObserveImmediate(context.Context, *v1alpha1.PgBouncerAurora,
 // green lanes are retained separately for scope assertions.
 type endpointRecordingMonitor struct {
 	observe.NoopProbeMaintenance
-	metadataFunc   *observe.MetadataFuncCheck
 	mu             sync.Mutex
 	source         *fakeWorld
 	endpointChecks map[string]map[string]observe.HostCheck
 	calls          []map[string]string
-}
-
-func (m *endpointRecordingMonitor) CheckMetadataFunc(context.Context, *v1alpha1.PgBouncerAurora) *observe.MetadataFuncCheck {
-	return m.metadataFunc
 }
 
 func (m *endpointRecordingMonitor) Check(_ context.Context, _ *v1alpha1.PgBouncerAurora, endpoints map[string]string, _ int32) observe.MonitorObservation {
@@ -1602,7 +1596,7 @@ func TestAcceptanceBlueGreenReaderCoordinateFallsBackAndRecovers(t *testing.T) {
 		},
 	}
 	h.refreshPeriodicRDS("target-inventory")
-	recorder.metadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+	world.monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	h.reconcile("open-window")
 	h.setTargetDiscoveryCheckpointAt("bgd-coordinate", "g-writer", []string{"g-reader"}, map[string]string{
 		"g-reader": "g-reader.example", "g-writer": "g-writer.example",

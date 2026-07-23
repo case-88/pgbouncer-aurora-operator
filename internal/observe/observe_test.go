@@ -14,7 +14,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/rds"
 	rdstypes "github.com/aws/aws-sdk-go-v2/service/rds/types"
-	"github.com/jackc/pgx/v5/pgtype"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -148,7 +147,14 @@ func (s *oneShotObservationTrigger) TakeObservationTrigger(types.NamespacedName,
 	return trigger
 }
 
+type noopMetadataDiscovery struct{}
+
+func (noopMetadataDiscovery) CheckMetadataFunc(context.Context, *v1alpha1.PgBouncerAurora) *MetadataFuncCheck {
+	return nil
+}
+
 type blockingDiscoverer struct {
+	noopMetadataDiscovery
 	started chan struct{}
 	release <-chan struct{}
 }
@@ -180,7 +186,10 @@ func (m *recordingMonitor) Check(_ context.Context, _ *v1alpha1.PgBouncerAurora,
 	return MonitorObservation{Ran: true, Hosts: map[string]HostCheck{"db-old": {Reachable: true}}}
 }
 
-type countingDiscoverer struct{ calls int }
+type countingDiscoverer struct {
+	noopMetadataDiscovery
+	calls int
+}
 
 func (d *countingDiscoverer) Discover(context.Context, *v1alpha1.PgBouncerAurora) DiscoveryObservation {
 	d.calls++
@@ -188,6 +197,7 @@ func (d *countingDiscoverer) Discover(context.Context, *v1alpha1.PgBouncerAurora
 }
 
 type targetRecordingDiscoverer struct {
+	noopMetadataDiscovery
 	target TargetDiscoveryTarget
 	calls  int
 }
@@ -221,6 +231,7 @@ func (s constantObservationTrigger) TakeObservationTrigger(types.NamespacedName,
 }
 
 type blockingTargetDiscoverer struct {
+	noopMetadataDiscovery
 	mu      sync.Mutex
 	started chan struct{}
 	release <-chan struct{}
@@ -627,7 +638,7 @@ func TestScanReplicaRowAllowsNullTimestamp(t *testing.T) {
 	row, err := scanReplicaRow(replicaRowScannerFunc(func(dest ...any) error {
 		*(dest[0].(*string)) = "db-reader"
 		*(dest[1].(*string)) = "reader-session"
-		*(dest[2].(*pgtype.Timestamptz)) = pgtype.Timestamptz{Valid: false}
+		*(dest[2].(**time.Time)) = nil
 		return nil
 	}))
 	if err != nil {
@@ -635,6 +646,22 @@ func TestScanReplicaRowAllowsNullTimestamp(t *testing.T) {
 	}
 	if row.ServerID != "db-reader" || row.SessionID != "reader-session" || !row.LastUpdate.IsZero() {
 		t.Fatalf("nullable timestamp row = %+v", row)
+	}
+}
+
+func TestScanReplicaRowKeepsTimestamp(t *testing.T) {
+	want := time.Unix(1752300000, 0)
+	row, err := scanReplicaRow(replicaRowScannerFunc(func(dest ...any) error {
+		*(dest[0].(*string)) = "db-reader"
+		*(dest[1].(*string)) = "reader-session"
+		*(dest[2].(**time.Time)) = &want
+		return nil
+	}))
+	if err != nil {
+		t.Fatalf("scan replica row: %v", err)
+	}
+	if !row.LastUpdate.Equal(want) {
+		t.Fatalf("last update = %v, want %v", row.LastUpdate, want)
 	}
 }
 
@@ -1887,7 +1914,7 @@ func (r *readerAdmissionRDS) ObserveImmediate(context.Context, *v1alpha1.PgBounc
 	return r.admission
 }
 
-type readerAdmissionSQL struct{}
+type readerAdmissionSQL struct{ noopMetadataDiscovery }
 
 func (readerAdmissionSQL) Discover(context.Context, *v1alpha1.PgBouncerAurora) DiscoveryObservation {
 	return DiscoveryObservation{

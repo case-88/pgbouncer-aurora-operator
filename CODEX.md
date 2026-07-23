@@ -126,7 +126,7 @@
 
 ## 8. apply render 파일 분리
 
-상태: `구현 완료·교차검수 대기`
+상태: `완료`
 
 - [x] 기존 `render.go`: Deployment 렌더와 merge
 - [x] `validate.go`: 검증
@@ -136,20 +136,21 @@
 - [x] 같은 커밋에서 layout 고정 목록 갱신
 - 결과: `render.go` 978줄과 `workload.go` 739줄의 혼합 책임을 6파일 1,640줄로 정리해 77줄 순감. 타입별 slice/deep-copy 래퍼 15개를 `copySlice`·`copyDeep`로 통합하고 각 Kubernetes `DeepCopyInto` 호출을 유지. `workloadIntent`와 client I/O는 `workload.go`, agent 보안 설정은 Deployment 렌더에 남김. `gofmt`, build, 전체 test, layout test, vet, apply race, diff-check 통과.
 - 커밋: `refactor: split workload rendering responsibilities`
+- 교차검수: 이동·통합된 deep-copy와 API 기본값 비교 본문, workload/client I/O 소유권, 신규 4파일 layout 등록을 확인해 PASS.
 
 ## 9. observe DB 연결과 discovery 경계 정리
 
-상태: `대기`
+상태: `구현 완료·교차검수 대기`
 
-- [ ] `internal/observe/postgres.go` 신설: credential, DSN, endpoint 조립, dial, `ProbePool`
-- [ ] `sql.go`를 `discovery.go`로 이름 변경
-- [ ] `discovery.go`: topology discovery, metadata 함수, target 선택·cache·gate
-- [ ] `monitor.go`: health와 role probe만 남김
-- [ ] observe 패키지의 `pgx` import는 `postgres.go` 한 곳으로 제한
-- [ ] discovery는 매번 새 연결, monitor는 pool 재사용을 유지
-- [ ] 같은 커밋에서 layout 고정 목록 갱신
-- 결과:
-- 커밋:
+- [x] `internal/observe/postgres.go` 신설: credential, DSN, endpoint 조립, dial, `ProbePool`
+- [x] `sql.go`를 `discovery.go`로 이름 변경
+- [x] `discovery.go`: topology discovery, metadata 함수, target 선택·cache·gate
+- [x] `monitor.go`: health와 role probe만 남김
+- [x] observe 패키지의 `pgx` import는 `postgres.go` 한 곳으로 제한
+- [x] discovery는 매번 새 연결, monitor는 pool 재사용을 유지
+- [x] 같은 커밋에서 layout 고정 목록 갱신
+- 결과: 기존 `sql.go` 380줄·`monitor.go` 507줄·`observe.go` 1,801줄의 DB/discovery 경계를 `discovery.go` 575줄·`postgres.go` 292줄·`monitor.go` 218줄·`observe.go` 1,625줄로 정리해 핵심 파일 총량은 22줄 순증. `SQLDiscoverer.CheckMetadataFunc`를 필수 계약으로 옮겨 전달 누락을 컴파일 오류로 만들고, manager가 한 `ProbePool`을 discovery metadata와 monitor에 공유한다. topology discovery의 fresh dial, metadata/monitor의 pooled wire, cadence·timeout·재시도 의미는 유지. `gofmt`, build, 전체 test, layout test, vet, observe/runtime race, diff-check 통과.
+- 커밋: `refactor: separate postgres connections from discovery`
 
 ## 10. Blue/Green 제어 파일 4분할
 

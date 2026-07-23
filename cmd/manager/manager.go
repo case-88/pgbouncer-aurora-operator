@@ -141,6 +141,7 @@ func run(cfg Config) error {
 		MonitorInterval:   cfg.MonitorInterval,
 		WatchNames:        managedNames,
 	}
+	probePool := observe.NewProbePool(cfg.MonitorConnReuse, cfg.MonitorConnLifetime)
 	reconciler := &appruntime.Reconciler{
 		Client:                manager.GetClient(),
 		ApplyClient:           directClient,
@@ -149,19 +150,22 @@ func run(cfg Config) error {
 		Claims:                claims,
 		StatusRefreshInterval: cfg.StatusRefreshInterval,
 		Observer: observe.Observer{
-			Client:              directClient,
-			SQL:                 observe.SQLDiscovery{Client: manager.GetClient(), Timeout: cfg.DiscoveryTimeout},
-			TargetDiscoveryGate: observe.NewTargetDiscoveryGate(),
-			Hosts: observe.HostChecks{
+			Client: directClient,
+			SQL: observe.SQLDiscovery{
 				Client:                       manager.GetClient(),
-				Timeout:                      cfg.MonitorTimeout,
-				Workers:                      cfg.MonitorWorkersPerCR,
-				ReuseCount:                   cfg.MonitorConnReuse,
-				MaxLifetime:                  cfg.MonitorConnLifetime,
+				Timeout:                      cfg.DiscoveryTimeout,
+				MetadataTimeout:              cfg.MonitorTimeout,
 				MetadataFuncPreparedInterval: cfg.MetadataFuncPreparedInterval,
 				MetadataFuncWindowInterval:   cfg.MetadataFuncWindowInterval,
 				MetadataFuncIdleInterval:     cfg.MetadataFuncIdleInterval,
-				Pool:                         observe.NewProbePool(),
+				Pool:                         probePool,
+			},
+			TargetDiscoveryGate: observe.NewTargetDiscoveryGate(),
+			Hosts: observe.HostChecks{
+				Client:  manager.GetClient(),
+				Timeout: cfg.MonitorTimeout,
+				Workers: cfg.MonitorWorkersPerCR,
+				Pool:    probePool,
 			},
 			RDS:                          rdsDiscovery,
 			Now:                          time.Now,

@@ -8,7 +8,6 @@ import (
 	"errors"
 	"reflect"
 	"strings"
-	"sync"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -22,9 +21,12 @@ import (
 
 // SQLDiscoverer, HostMonitor, and RDS observers are the injected external
 // observation sources. Fakes satisfy them in tests; the real
-// implementations live in sql.go, monitor.go, and rds.go.
+// implementations live in discovery.go, monitor.go, and rds.go.
 type SQLDiscoverer interface {
 	Discover(ctx context.Context, cr *v1alpha1.PgBouncerAurora) DiscoveryObservation
+	// CheckMetadataFunc produces the paced fast-switchover metadata answer,
+	// or nil when the cadence has not elapsed.
+	CheckMetadataFunc(ctx context.Context, cr *v1alpha1.PgBouncerAurora) *MetadataFuncCheck
 }
 
 // TargetSQLDiscoverer is the independent target-cluster SQL lane. It reuses
@@ -44,57 +46,11 @@ type TargetDiscoveryTarget struct {
 	Port                 int32
 }
 
-// TargetDiscoveryGate coalesces repeated 100ms/1s permissions while one query
-// for the same CR is already in flight.
-type TargetDiscoveryGate struct {
-	mu       sync.Mutex
-	inFlight map[types.NamespacedName]bool
-}
-
-// NewTargetDiscoveryGate returns a process-scoped target SQL concurrency gate.
-func NewTargetDiscoveryGate() *TargetDiscoveryGate {
-	return &TargetDiscoveryGate{inFlight: map[types.NamespacedName]bool{}}
-}
-
-// start consumes one execution slot for a CR; false means another query owns
-// the slot and this permission is coalesced rather than queued.
-func (g *TargetDiscoveryGate) start(key types.NamespacedName) bool {
-	if g == nil {
-		return true
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.inFlight == nil {
-		g.inFlight = map[types.NamespacedName]bool{}
-	}
-	if g.inFlight[key] {
-		return false
-	}
-	g.inFlight[key] = true
-	return true
-}
-
-// done releases the CR slot after the target query returns or fails.
-func (g *TargetDiscoveryGate) done(key types.NamespacedName) {
-	if g == nil {
-		return
-	}
-	g.mu.Lock()
-	delete(g.inFlight, key)
-	g.mu.Unlock()
-}
-
-// HostMonitor checks the given instance endpoints directly and owns the
-// probe-wire maintenance duties Observe drives once per pass. All four are
-// compile-time contract: an implementation cannot silently miss the metadata
-// production, the pass-wide prune, or the CR-deletion cleanup — the drops
-// behind the 2026-07-23 metadata delivery incident. Fakes embed
-// NoopProbeMaintenance to opt out explicitly.
+// HostMonitor checks instance endpoints and owns probe-wire maintenance.
+// All three methods are compile-time contract: implementations cannot silently
+// miss pass-wide prune or CR-deletion cleanup.
 type HostMonitor interface {
 	Check(ctx context.Context, cr *v1alpha1.PgBouncerAurora, endpoints map[string]string, port int32) MonitorObservation
-	// CheckMetadataFunc produces the paced fast-switchover metadata answer,
-	// or nil when the cadence has not elapsed.
-	CheckMetadataFunc(ctx context.Context, cr *v1alpha1.PgBouncerAurora) *MetadataFuncCheck
 	// PruneProbes applies the pass-wide retained wire set.
 	PruneProbes(cr *v1alpha1.PgBouncerAurora, retained map[ProbeTarget]bool)
 	// ForgetProbes closes everything a deleted CR owned.
@@ -102,12 +58,9 @@ type HostMonitor interface {
 }
 
 // NoopProbeMaintenance is the explicit opt-out for HostMonitor fakes that
-// only probe: metadata, pruning, and deletion cleanup do nothing.
+// only probe: pruning and deletion cleanup do nothing.
 type NoopProbeMaintenance struct{}
 
-func (NoopProbeMaintenance) CheckMetadataFunc(context.Context, *v1alpha1.PgBouncerAurora) *MetadataFuncCheck {
-	return nil
-}
 func (NoopProbeMaintenance) PruneProbes(*v1alpha1.PgBouncerAurora, map[ProbeTarget]bool) {}
 func (NoopProbeMaintenance) ForgetProbes(string, string)                                 {}
 
@@ -455,9 +408,11 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 		}
 		s.BlueGreenTargetMonitor = green.Monitor
 		s.BlueGreenCoordinateMonitor = green.Coordinates
-		// The paced metadata check is produced exactly once per pass, on the
-		// source lane, after the source round released its pooled wires.
-		s.SourceMonitor.MetadataFunc = o.Hosts.CheckMetadataFunc(ctx, cr)
+		// Discovery owns the metadata query; the source monitor assembly point
+		// consumes its paced answer once after the source probe round.
+		if o.SQL != nil {
+			s.SourceMonitor.MetadataFunc = o.SQL.CheckMetadataFunc(ctx, cr)
+		}
 		s.Monitor = copyMonitorObservation(s.SourceMonitor)
 		mergeMonitorObservation(&s.Monitor, s.BlueGreenTargetMonitor)
 		o.Hosts.PruneProbes(cr, retainedProbeTargets(cr, greenPlan, green, o.rdsCacheFresh(cr, s.Now)))
@@ -498,34 +453,6 @@ func (o Observer) observationTrigger(cr *v1alpha1.PgBouncerAurora, now time.Time
 	}, now)
 }
 
-// mergeDiscoveryCache carries the last accepted SQL topology across a pass
-// that did not run discovery. A live failure remains a failure fact and is
-// never papered over with the checkpoint.
-func (o Observer) mergeDiscoveryCache(cr *v1alpha1.PgBouncerAurora, live DiscoveryObservation, now time.Time) DiscoveryObservation {
-	if live.Source == DiscoverySourceLive || live.Ran {
-		return live
-	}
-	if cr == nil || cr.Status.Topology.LastDiscovery.ObservedAt == nil {
-		return live
-	}
-	interval := o.DiscoveryInterval
-	if interval <= 0 {
-		interval = 3 * time.Second
-	}
-	if now.Sub(cr.Status.Topology.LastDiscovery.ObservedAt.Time) >= 3*interval {
-		return live
-	}
-	checkpoint := cr.Status.Topology.LastDiscovery
-	return DiscoveryObservation{
-		Ran:       true,
-		Source:    DiscoverySourceCached,
-		Writer:    checkpoint.Writer,
-		Readers:   append([]string(nil), checkpoint.Readers...),
-		Endpoints: copyStringMap(checkpoint.Endpoints),
-		Port:      checkpoint.Port,
-	}
-}
-
 func copyStringMap(in map[string]string) map[string]string {
 	if in == nil {
 		return nil
@@ -535,109 +462,6 @@ func copyStringMap(in map[string]string) map[string]string {
 		out[key] = value
 	}
 	return out
-}
-
-// targetDiscoveryTarget selects only connection bootstrap facts from RDS.
-// A Fresh cache may start Prepared discovery; once a durable window exists,
-// the same deployment's stored endpoints keep discovery alive across restart
-// even when the periodic RDS cache has aged out.
-func (o Observer) targetDiscoveryTarget(cr *v1alpha1.PgBouncerAurora, rds RDSObservation) (TargetDiscoveryTarget, bool) {
-	if target, ok := targetDiscoveryTargetFromMetadataFunc(cr); ok {
-		return target, true
-	}
-	if target, ok := targetDiscoveryTargetFromRDS(rds.BlueGreen); ok {
-		return target, true
-	}
-	if cr == nil || !hasDurableBlueGreenWindow(cr.Status.BlueGreen) {
-		return TargetDiscoveryTarget{}, false
-	}
-	cache := cr.Status.RDS.BlueGreen
-	if cache.DeploymentIdentifier == "" || cache.DeploymentIdentifier != cr.Status.BlueGreen.DeploymentIdentifier {
-		return TargetDiscoveryTarget{}, false
-	}
-	return targetDiscoveryTargetFromCache(cache)
-}
-
-// targetDiscoveryTargetFromMetadataFunc reads the green cluster endpoint the
-// switchover metadata function reported on the source connection. It is the
-// primary bootstrap: the function answers over SQL, so it keeps working when
-// the RDS API fails, and the RDS facts stay the fallback for Aurora versions
-// without the function. The deployment identity itself still comes from the
-// durable window record — the function does not know it.
-func targetDiscoveryTargetFromMetadataFunc(cr *v1alpha1.PgBouncerAurora) (TargetDiscoveryTarget, bool) {
-	if cr == nil || cr.Status.BlueGreen.MetadataFunc == nil {
-		return TargetDiscoveryTarget{}, false
-	}
-	metadata := cr.Status.BlueGreen.MetadataFunc
-	deployment := cr.Status.BlueGreen.DeploymentIdentifier
-	if deployment == "" || metadata.TargetEndpoint == "" ||
-		(metadata.DeploymentIdentifier != "" && metadata.DeploymentIdentifier != deployment) {
-		return TargetDiscoveryTarget{}, false
-	}
-	return TargetDiscoveryTarget{
-		DeploymentIdentifier: deployment,
-		WriterEndpoint:       metadata.TargetEndpoint,
-		Port:                 metadata.TargetPort,
-	}, true
-}
-
-func targetDiscoveryTargetFromRDS(view BlueGreenObservation) (TargetDiscoveryTarget, bool) {
-	target := TargetDiscoveryTarget{
-		DeploymentIdentifier: view.DeploymentIdentifier,
-		ClusterIdentifier:    view.TargetClusterIdentifier,
-		WriterEndpoint:       view.TargetWriterEndpoint,
-		ReaderEndpoint:       view.TargetReaderEndpoint,
-		Port:                 view.TargetPort,
-	}
-	return target, target.DeploymentIdentifier != "" && (target.WriterEndpoint != "" || target.ReaderEndpoint != "")
-}
-
-func targetDiscoveryTargetFromCache(cache v1alpha1.RDSCacheBlueGreenStatus) (TargetDiscoveryTarget, bool) {
-	target := TargetDiscoveryTarget{
-		DeploymentIdentifier: cache.DeploymentIdentifier,
-		ClusterIdentifier:    cache.TargetClusterIdentifier,
-		WriterEndpoint:       cache.TargetWriterEndpoint,
-		ReaderEndpoint:       cache.TargetReaderEndpoint,
-		Port:                 cache.TargetPort,
-	}
-	return target, target.DeploymentIdentifier != "" && (target.WriterEndpoint != "" || target.ReaderEndpoint != "")
-}
-
-func hasDurableBlueGreenWindow(status v1alpha1.BlueGreenStatus) bool {
-	return status.Source != "" || status.ConfirmedAt != nil || status.CommittedCoordinate != "" ||
-		status.SwitchedAt != nil || status.ImmediateAttempt != nil
-}
-
-func targetDiscoveryIdentifier(cr *v1alpha1.PgBouncerAurora, rds RDSObservation) string {
-	if rds.BlueGreen.DeploymentIdentifier != "" {
-		return rds.BlueGreen.DeploymentIdentifier
-	}
-	if cr != nil {
-		return cr.Status.BlueGreen.DeploymentIdentifier
-	}
-	return ""
-}
-
-// mergeTargetDiscoveryCache provides continuity only for the same deployment.
-// A live failure remains visible and is never replaced by the checkpoint.
-func (o Observer) mergeTargetDiscoveryCache(cr *v1alpha1.PgBouncerAurora, live DiscoveryObservation, deploymentIdentifier string) DiscoveryObservation {
-	if live.Source == DiscoverySourceLive || live.Ran || cr == nil || deploymentIdentifier == "" {
-		return live
-	}
-	checkpoint := cr.Status.BlueGreen.TargetDiscovery
-	if checkpoint == nil || checkpoint.DeploymentIdentifier != deploymentIdentifier || checkpoint.ObservedAt == nil {
-		return live
-	}
-	return DiscoveryObservation{
-		Ran:                  true,
-		Source:               DiscoverySourceCached,
-		ObservedAt:           checkpoint.ObservedAt.Time,
-		DeploymentIdentifier: checkpoint.DeploymentIdentifier,
-		Writer:               checkpoint.Writer,
-		Readers:              append([]string(nil), checkpoint.Readers...),
-		Endpoints:            copyStringMap(checkpoint.Endpoints),
-		Port:                 checkpoint.Port,
-	}
 }
 
 // observeReaderAdmissionRDS asks for one immediate control-plane view only after
