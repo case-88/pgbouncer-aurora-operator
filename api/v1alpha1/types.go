@@ -623,8 +623,8 @@ const (
 )
 
 // BlueGreenMetadataFuncState is the typed result of
-// get_blue_green_fast_switchover_metadata on a live SQL discovery pass.
-// Absence of MetadataFunc means no live check has been recorded yet.
+// get_blue_green_fast_switchover_metadata on a paced monitor pass.
+// Absence of MetadataFunc means no check has been recorded yet.
 // +kubebuilder:validation:Enum=Empty;Initiated;InProgress;PostProcessing;Completed;Failed;Unsupported;Error;Other
 type BlueGreenMetadataFuncState string
 
@@ -635,6 +635,8 @@ const (
 	BlueGreenMetadataFuncPostProcess BlueGreenMetadataFuncState = "PostProcessing"
 	BlueGreenMetadataFuncCompleted   BlueGreenMetadataFuncState = "Completed"
 	BlueGreenMetadataFuncFailed      BlueGreenMetadataFuncState = "Failed"
+	// BlueGreenMetadataFuncUnsupported is accepted only while old CR status is
+	// migrated to MetadataFunc.Supported=false. New observations never write it.
 	BlueGreenMetadataFuncUnsupported BlueGreenMetadataFuncState = "Unsupported"
 	BlueGreenMetadataFuncError       BlueGreenMetadataFuncState = "Error"
 	BlueGreenMetadataFuncOther       BlueGreenMetadataFuncState = "Other"
@@ -777,10 +779,13 @@ type BlueGreenTargetDiscoveryStatus struct {
 type BlueGreenMetadataFuncStatus struct {
 	// DeploymentIdentifier binds this identity-less SQL result to the RDS
 	// deployment epoch in which it was observed.
-	DeploymentIdentifier string                     `json:"deploymentIdentifier,omitempty"`
-	State                BlueGreenMetadataFuncState `json:"state"`
-	RawStatus            string                     `json:"rawStatus,omitempty"`
-	Error                string                     `json:"error,omitempty"`
+	DeploymentIdentifier string `json:"deploymentIdentifier,omitempty"`
+	// Supported is nil when the capability query failed, false when the
+	// function is absent, and true when the function exists.
+	Supported *bool                      `json:"supported,omitempty"`
+	State     BlueGreenMetadataFuncState `json:"state,omitempty"`
+	RawStatus string                     `json:"rawStatus,omitempty"`
+	Error     string                     `json:"error,omitempty"`
 	// TargetEndpoint and TargetPort are the green cluster endpoint from the
 	// TARGET row — the primary bootstrap for target SQL discovery. The RDS
 	// API supplies the same facts only as the fallback.

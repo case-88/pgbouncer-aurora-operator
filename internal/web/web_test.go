@@ -113,6 +113,7 @@ func TestHandlersServeStaticHTMLAndSnapshotJSON(t *testing.T) {
 		"RDS Blue/Green inventory (AWS, slow)",
 		"Blue/Green target SQL topology (fast)",
 		"Blue/Green monitor coordinates",
+		"Metadata function supported",
 		"Confirmed at",
 		"Target SQL observed",
 		"Metadata function observed",
@@ -212,6 +213,7 @@ func fakeClient(t *testing.T, objects ...client.Object) client.Client {
 
 func statusResource(name string) *v1alpha1.PgBouncerAurora {
 	now := metav1.NewTime(time.Date(2026, time.July, 13, 10, 0, 0, 0, time.UTC))
+	metadataSupported := true
 	return &v1alpha1.PgBouncerAurora{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "db-pgbouncer", Name: name, Generation: 7},
 		Status: v1alpha1.PgBouncerAuroraStatus{
@@ -244,7 +246,8 @@ func statusResource(name string) *v1alpha1.PgBouncerAurora {
 				DeploymentIdentifier: "bgd-test-1",
 				ConfirmedAt:          &now,
 				MetadataFunc: &v1alpha1.BlueGreenMetadataFuncStatus{
-					State: v1alpha1.BlueGreenMetadataFuncCompleted, RawStatus: "SWITCHOVER_COMPLETED", ObservedAt: &now,
+					Supported: &metadataSupported,
+					State:     v1alpha1.BlueGreenMetadataFuncCompleted, RawStatus: "SWITCHOVER_COMPLETED", ObservedAt: &now,
 				},
 				TargetDiscovery: &v1alpha1.BlueGreenTargetDiscoveryStatus{
 					DeploymentIdentifier: "bgd-test-1", Writer: "g-1", Readers: []string{"g-0"},

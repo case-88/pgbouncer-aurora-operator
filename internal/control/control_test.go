@@ -1090,7 +1090,7 @@ func TestReaderDurableCacheDoesNotAdvanceMissingOnRDSOnlyPass(t *testing.T) {
 		s.Resource.Status.Topology.Readers = []string{"db-0", "db-2", "db-3"}
 		// The periodic RDS cache predates db-3 and no SQL discovery completed
 		// on this pass. Metadata omission is not a SQL removal observation.
-		s.Discovery = observe.DiscoveryObservation{}
+		s.Discovery.Source = observe.DiscoverySourceCached
 		s.RDS = observe.RDSObservation{
 			Outcome:   observe.RDSOutcomeSuccess,
 			FromCache: true,
@@ -3016,6 +3016,98 @@ func TestBlueGreenImmediateRequestedOnceForWriteLockAndMetadataAbstention(t *tes
 	}
 }
 
+func TestBlueGreenImmediateUsesDurableUnsupportedWithoutLiveLanes(t *testing.T) {
+	unsupported := false
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
+		s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
+			Phase:                v1alpha1.BlueGreenPrepared,
+			DeploymentIdentifier: "bgd-test-1",
+			MetadataFunc: &v1alpha1.BlueGreenMetadataFuncStatus{
+				DeploymentIdentifier: "bgd-test-1",
+				Supported:            &unsupported,
+			},
+		}
+		s.Discovery.Source = observe.DiscoverySourceCached
+		s.Monitor.MetadataFunc = nil
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	})
+
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if !verdict.Suspected || verdict.Observation.RDSImmediate.Scope != observe.RDSImmediateBlueGreen {
+		t.Fatalf("durable Unsupported must request RDS without live SQL or metadata: %+v", verdict)
+	}
+}
+
+func TestBlueGreenImmediateDoesNotReuseUnsupportedFromAnotherDeployment(t *testing.T) {
+	unsupported := false
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
+		s.Resource.Status.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
+			DeploymentIdentifier: "bgd-old",
+			Supported:            &unsupported,
+		}
+		s.Discovery = observe.DiscoveryObservation{}
+		s.Monitor.MetadataFunc = nil
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	})
+
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.Observation.RDSImmediate.Scope != observe.RDSImmediateNone {
+		t.Fatalf("another deployment's Unsupported state must not spend this budget: %+v", verdict)
+	}
+}
+
+func TestReportMetadataFuncSeparatesSupportFromLifecycleState(t *testing.T) {
+	t.Run("unsupported", func(t *testing.T) {
+		s := writerSnapshot(func(s *observe.Snapshot) {
+			s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: false}
+		})
+		got := reportMetadataFunc(s)
+		if got == nil || got.Supported == nil || *got.Supported || got.State != "" {
+			t.Fatalf("unsupported function status = %+v", got)
+		}
+	})
+
+	t.Run("supported", func(t *testing.T) {
+		s := writerSnapshot(func(s *observe.Snapshot) {
+			s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{
+				Checked: true, Capable: true, Status: blueGreenInProgress,
+			}
+		})
+		got := reportMetadataFunc(s)
+		if got == nil || got.Supported == nil || !*got.Supported || got.State != v1alpha1.BlueGreenMetadataFuncInProgress {
+			t.Fatalf("supported function status = %+v", got)
+		}
+	})
+
+	t.Run("capability unknown", func(t *testing.T) {
+		s := writerSnapshot(func(s *observe.Snapshot) {
+			s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Err: "capability query failed"}
+		})
+		got := reportMetadataFunc(s)
+		if got == nil || got.Supported != nil || got.State != v1alpha1.BlueGreenMetadataFuncError {
+			t.Fatalf("unknown capability status = %+v", got)
+		}
+	})
+
+	t.Run("legacy unsupported migrates silently", func(t *testing.T) {
+		s := writerSnapshot(func(s *observe.Snapshot) {
+			s.RDS.BlueGreen = blueGreenView("AVAILABLE")
+			s.Resource.Status.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
+				DeploymentIdentifier: "bgd-test-1",
+				State:                v1alpha1.BlueGreenMetadataFuncUnsupported,
+			}
+			s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: false}
+		})
+		got := reportMetadataFunc(s)
+		if got == nil || got.Supported == nil || *got.Supported || got.State != "" ||
+			!sameMetadataFuncStatus(*s.Resource.Status.BlueGreen.MetadataFunc, *got) {
+			t.Fatalf("legacy unsupported migration = %+v", got)
+		}
+	})
+}
+
 func TestBlueGreenMetadataFuncDecisionDoesNotRequestImmediate(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		view := blueGreenView("AVAILABLE")
@@ -3370,9 +3462,9 @@ func TestBlueGreenReturnBlockedWhileMetadataFuncInProgress(t *testing.T) {
 	}
 }
 
-// A writable green writer promotes a blue-write-lock suspected window
-// to the jump. It does not cold-open a window on its own because a green
-// writer remains writable after a completed switch.
+// A writable green writer promotes a blue-write-lock suspected window to a
+// held jump. It does not cold-open a window on its own because a green writer
+// remains writable after a completed switch.
 func TestBlueGreenGreenWriteOpenPromotesSuspectedWindow(t *testing.T) {
 	// A suspected window is already open (source 1 opened it), and a green
 	// clone answers writable this pass.
@@ -3384,22 +3476,10 @@ func TestBlueGreenGreenWriteOpenPromotesSuspectedWindow(t *testing.T) {
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true} // writable green writer
 	})
-	first := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if !first.OwnsWriter || first.Committed != "" || first.ConfirmedAt.IsZero() {
-		t.Fatalf("source 2 must confirm first without reusing pre-confirmation evidence: %+v", first)
-	}
-	s.Resource.Status.BlueGreen.Source = first.Source
-	s.Resource.Status.BlueGreen.DeploymentIdentifier = first.DeploymentIdentifier
-	confirmedAt := metav1.NewTime(first.ConfirmedAt)
-	s.Resource.Status.BlueGreen.ConfirmedAt = &confirmedAt
-	s.Now = s.Now.Add(2 * time.Second)
-	setTargetDiscovery(&s, "bgd-test-1", "db-1-green", nil, map[string]string{
-		"db-1-green": "db-1-green.abc.example",
-	})
-	s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if !verdict.OwnsWriter || verdict.Committed != "db-1-green.abc.example" {
-		t.Fatalf("a post-confirmation target checkpoint and monitor must publish the jump: %+v", verdict)
+	if !verdict.OwnsWriter || verdict.Committed != "db-1-green.abc.example" ||
+		verdict.Target.Desired.ApplyMode != contract.ApplyModeHold {
+		t.Fatalf("source 2 must use the prepared target and stop at hold: %+v", verdict)
 	}
 }
 
@@ -3530,32 +3610,37 @@ func TestBlueGreenHoldGivesUpAtThirtySeconds(t *testing.T) {
 	}
 }
 
-// If source 2 already shows the green writer writable at the jump, the
-// hold's reason is already met: jump straight with pause-kill-reload-
-// resume, skipping Holding/Resuming.
-func TestBlueGreenSkipsHoldWhenGreenAlreadyOpen(t *testing.T) {
+// The first command always stops at hold. A writable green writer authorizes
+// the later RESUME generation, never a combined switch-and-resume command.
+func TestBlueGreenAlwaysHoldsWhenGreenAlreadyOpen(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true} // already writable
 		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Target.Desired.ApplyMode != contract.ApplyModeSwitch {
-		t.Fatalf("an already-open green writer must skip the hold: %+v", verdict.Target.Desired)
+	if verdict.Target.Desired.ApplyMode != contract.ApplyModeHold {
+		t.Fatalf("the initial switch must hold before a separate resume: %+v", verdict.Target.Desired)
 	}
 }
 
-// A writable probe before confirmation cannot replace the mandatory
-// post-confirmation monitor pass.
-func TestBlueGreenPreConfirmationWritableProofDoesNotSkipFreshMonitor(t *testing.T) {
-	next := writerSnapshot(func(s *observe.Snapshot) {
-		s.MonitorInterval = 10 * time.Second
-		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
-		s.Monitor = observe.MonitorObservation{} // source 0/RDS arrived between monitor passes
-	})
-	verdict := DecideBlueGreen(next, DecideEvidence(next), DecideHealth(next))
-	if verdict.Target.Publish || verdict.Committed != "" || verdict.Phase != v1alpha1.BlueGreenConfirmed {
-		t.Fatalf("a pre-confirmation writable proof cannot replace the post-confirmation monitor: %+v", verdict)
+// Prepared already owns the verified target SQL checkpoint and coordinates.
+// IN_PROGRESS consumes those facts immediately instead of waiting for a target
+// checkpoint whose timestamp is newer than confirmation.
+func TestBlueGreenInProgressUsesPreparedTargetImmediately(t *testing.T) {
+	s := blueGreenStartSnapshotFixture()
+	prepared := Decide(s)
+	s.Resource.Status = prepared.Report
+	s.Now = s.Now.Add(time.Second)
+	s.BlueGreenTargetMonitor = observe.MonitorObservation{}
+	s.BlueGreenCoordinateMonitor = observe.BlueGreenCoordinateMonitorObservation{}
+	s.Monitor = s.SourceMonitor
+	s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenInProgress}
+
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if !verdict.Target.Publish || verdict.Target.Desired.ApplyMode != contract.ApplyModeHold ||
+		verdict.Phase != v1alpha1.BlueGreenSwitching {
+		t.Fatalf("IN_PROGRESS must use the prepared target and switch immediately: %+v", verdict)
 	}
 }
 
@@ -3942,7 +4027,7 @@ func writerPods(s *observe.Snapshot, gens ...int64) {
 // would let a coalescing watch skip the hold and no-op the resume on a
 // still-blue config.
 func TestBlueGreenHoldWaitsForItsOwnAck(t *testing.T) {
-	build := func(ackGen int64) observe.Snapshot {
+	build := func(ackGens ...int64) observe.Snapshot {
 		return writerSnapshot(func(s *observe.Snapshot) {
 			openWindow(s, "db-1-green.abc.example")
 			s.Published.Writer.Desired.ApplyMode = contract.ApplyModeHold
@@ -3951,17 +4036,34 @@ func TestBlueGreenHoldWaitsForItsOwnAck(t *testing.T) {
 			s.Resource.Status.BlueGreen.SwitchedAt = &at
 			s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
 			s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true} // writable
-			writerPods(s, ackGen)
+			writerPods(s, ackGens...)
 			setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
 		})
 	}
-	pending := DecideBlueGreen(build(1), DecideEvidence(build(1)), DecideHealth(build(1)))
+	pending := DecideBlueGreen(build(2, 1), DecideEvidence(build(2, 1)), DecideHealth(build(2, 1)))
 	if pending.Phase != "Holding" || pending.Target.Desired.ApplyMode != contract.ApplyModeHold {
 		t.Fatalf("an unacked hold must keep holding even with green open: %+v", pending)
 	}
-	released := DecideBlueGreen(build(2), DecideEvidence(build(2)), DecideHealth(build(2)))
+	released := DecideBlueGreen(build(2, 2), DecideEvidence(build(2, 2)), DecideHealth(build(2, 2)))
 	if released.Phase != "Resuming" || released.Target.Desired.ApplyMode != contract.ApplyModeResume {
 		t.Fatalf("an acked hold with green open must release to a resume: %+v", released)
+	}
+}
+
+func TestBlueGreenReplayRestoresHoldBeforeResume(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		published := s.Published.Writer
+		openWindow(s, "db-1-green.abc.example")
+		s.Published.Writer = published
+		s.RDS.BlueGreen = blueGreenView(blueGreenInProgress)
+		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
+		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
+	})
+
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if !verdict.Target.Publish || verdict.Target.Desired.ApplyMode != contract.ApplyModeHold ||
+		!reflect.DeepEqual(verdict.Target.Desired.BackendHosts, []string{"db-1-green.abc.example"}) {
+		t.Fatalf("a replay must restore hold even when Green is already writable: %+v", verdict.Target)
 	}
 }
 
@@ -4189,9 +4291,9 @@ func TestBlueGreenPresenceSeparatesUncheckedFromAbsent(t *testing.T) {
 	}
 }
 
-// Green write-open confirms entry on a Skipped RDS pass because the green
-// writer is probed every pass from the durable coordinates. The jump lands
-// on the persisted green coordinate with no fresh RDS view this pass.
+// Green write-open confirms a suspected window on a Skipped RDS pass. The
+// prepared target checkpoint and coordinates authorize the held jump without
+// waiting for another target discovery pass.
 func TestBlueGreenJumpsFromDurableGreenOnSkippedPass(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		view := blueGreenView("AVAILABLE")
@@ -4202,30 +4304,20 @@ func TestBlueGreenJumpsFromDurableGreenOnSkippedPass(t *testing.T) {
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
 		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
 	})
-	// First pass: source 1 (blue write-lock) opens a suspected window.
 	suspected := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if !suspected.Suspected {
-		t.Fatalf("blue write-lock must open a suspected window: %+v", suspected)
+	if !suspected.Suspected || suspected.Target.Publish {
+		t.Fatalf("the source write-lock must checkpoint suspicion before moving: %+v", suspected)
 	}
-	// Second pass: the window is open and source 2 promotes it to the jump
-	// on the durable green coordinate — no fresh RDS view this pass.
-	s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
+	s.Resource.Status.BlueGreen.Phase = v1alpha1.BlueGreenSuspected
 	s.Resource.Status.BlueGreen.DeploymentIdentifier = suspected.DeploymentIdentifier
 	s.Resource.Status.BlueGreen.Source = suspected.Source
-	confirmed := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if confirmed.Committed != "" || confirmed.ConfirmedAt.IsZero() {
-		t.Fatalf("source 2 must first checkpoint confirmation: %+v", confirmed)
-	}
-	confirmedAt := metav1.NewTime(confirmed.ConfirmedAt)
-	s.Resource.Status.BlueGreen.ConfirmedAt = &confirmedAt
-	s.Now = s.Now.Add(2 * time.Second)
-	setTargetDiscovery(&s, "bgd-test-1", "db-1-green", nil, map[string]string{
-		"db-1-green": "db-1-green.abc.example",
-	})
-	s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
+	s.Resource.Status.BlueGreen.Coordinates = suspected.Coordinates
+	s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
+
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if !verdict.OwnsWriter || verdict.Committed != "db-1-green.abc.example" {
-		t.Fatalf("source 2 must promote the open window from the durable green record: %+v", verdict)
+	if !verdict.OwnsWriter || verdict.Committed != "db-1-green.abc.example" ||
+		verdict.Target.Desired.ApplyMode != contract.ApplyModeHold {
+		t.Fatalf("source 2 must use the prepared target and stop at hold: %+v", verdict)
 	}
 }
 
@@ -5993,7 +6085,8 @@ func TestBlueGreenFalseSuspicionPartialPassRetainsPreparedFacts(t *testing.T) {
 		t.Fatalf("partial false-suspicion pass must retain Prepared: phase=%q", resumed.Report.BlueGreen.Phase)
 	}
 
-	// A real switch starting right after the partial resume still confirms.
+	// A real switch starting right after the partial resume consumes the
+	// retained Prepared facts and publishes the held jump immediately.
 	s.Resource.Status = resumed.Report
 	s.Now = s.Now.Add(time.Second)
 	s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: false}
@@ -6002,8 +6095,10 @@ func TestBlueGreenFalseSuspicionPartialPassRetainsPreparedFacts(t *testing.T) {
 	s.RDS.ObservedAt = s.Now
 	s.RDS.BlueGreen.Status = blueGreenInProgress
 	confirmed := Decide(s)
-	if confirmed.Report.BlueGreen.Phase != v1alpha1.BlueGreenConfirmed {
-		t.Fatalf("confirmation after partial resume failed: %+v", confirmed.Report.BlueGreen.Phase)
+	if confirmed.Report.BlueGreen.Phase != v1alpha1.BlueGreenSwitching ||
+		confirmed.Writer.Desired.ApplyMode != contract.ApplyModeHold {
+		t.Fatalf("confirmation after partial resume failed: phase=%s writer=%+v",
+			confirmed.Report.BlueGreen.Phase, confirmed.Writer.Desired)
 	}
 }
 

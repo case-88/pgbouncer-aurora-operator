@@ -5257,13 +5257,13 @@ spec:
                         - Error
                         - Other
                         type: string
+                      supported:
+                        type: boolean
                       targetEndpoint:
                         type: string
                       targetPort:
                         format: int32
                         type: integer
-                    required:
-                    - state
                     type: object
                   phase:
                     enum:

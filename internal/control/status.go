@@ -199,6 +199,13 @@ func reportMetadataFunc(s observe.Snapshot) *v1alpha1.BlueGreenMetadataFuncStatu
 		TargetEndpoint:       check.TargetEndpoint,
 		TargetPort:           check.TargetPort,
 	}
+	if check.Capable {
+		supported := true
+		next.Supported = &supported
+	} else if check.Err == "" {
+		supported := false
+		next.Supported = &supported
+	}
 	if next.State == v1alpha1.BlueGreenMetadataFuncCompleted &&
 		!metadataFuncCompletionBelongsTo(s, deploymentID) {
 		return prior
@@ -227,8 +234,21 @@ func sameMetadataFuncDeployment(s observe.Snapshot) bool {
 // sameMetadataFuncStatus compares semantic metadata function output while
 // deliberately ignoring its observation timestamp.
 func sameMetadataFuncStatus(a, b v1alpha1.BlueGreenMetadataFuncStatus) bool {
+	if a.State == v1alpha1.BlueGreenMetadataFuncUnsupported {
+		supported := false
+		a.Supported = &supported
+		a.State = ""
+	}
+	if b.State == v1alpha1.BlueGreenMetadataFuncUnsupported {
+		supported := false
+		b.Supported = &supported
+		b.State = ""
+	}
 	return a.DeploymentIdentifier == b.DeploymentIdentifier &&
-		a.State == b.State && a.RawStatus == b.RawStatus && a.Error == b.Error &&
+		(a.Supported == nil && b.Supported == nil ||
+			a.Supported != nil && b.Supported != nil && *a.Supported == *b.Supported) &&
+		a.State == b.State &&
+		a.RawStatus == b.RawStatus && a.Error == b.Error &&
 		a.TargetEndpoint == b.TargetEndpoint && a.TargetPort == b.TargetPort
 }
 
@@ -471,7 +491,14 @@ func metadataFuncStatusEqual(a, b *v1alpha1.BlueGreenMetadataFuncStatus) bool {
 
 // metadataFuncStateLabel supplies the change-event label for an absent or typed state.
 func metadataFuncStateLabel(status *v1alpha1.BlueGreenMetadataFuncStatus) string {
-	if status == nil || status.State == "" {
+	if status == nil {
+		return "Unobserved"
+	}
+	if status.State == v1alpha1.BlueGreenMetadataFuncUnsupported ||
+		status.Supported != nil && !*status.Supported {
+		return "Unsupported"
+	}
+	if status.State == "" {
 		return "Unobserved"
 	}
 	return string(status.State)

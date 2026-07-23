@@ -752,7 +752,9 @@ const statusHTML = `<!doctype html>
         var topology = object(status.topology);
         var blueGreen = object(status.blueGreen);
         var metadataFunc = object(blueGreen.metadataFunc);
+		    var metadataSupported = metadataFunc.supported === true ? 'yes' : (metadataFunc.supported === false ? 'no' : '-');
         return '<section class="section"><h3>Blue/Green evidence and control</h3><div class="cards">' +
+		      card("Metadata function supported", metadataSupported) +
           card("Metadata function", escapeHTML(value(metadataFunc.state)) + ' (' + escapeHTML(value(metadataFunc.rawStatus)) + ')', "large") +
           card("Confirmed at", escapeHTML(formatTime(blueGreen.confirmedAt))) +
           card("Target SQL observed", escapeHTML(formatTime(object(blueGreen.targetDiscovery).observedAt))) +

@@ -154,7 +154,7 @@ func classifyMetadataFunc(check observe.MetadataFuncCheck) v1alpha1.BlueGreenMet
 	case check.Err != "":
 		return v1alpha1.BlueGreenMetadataFuncError
 	case !check.Capable:
-		return v1alpha1.BlueGreenMetadataFuncUnsupported
+		return ""
 	case check.Status == "":
 		return v1alpha1.BlueGreenMetadataFuncEmpty
 	case check.Status == blueGreenInitiated:
@@ -1307,7 +1307,7 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 		return advancePendingSwitch(s, evidence, view, roles, prior, verdict, signals)
 	}
 	if publishedWriterHost(s) != verdict.Committed {
-		return replayGreenSwitch(s, roles, verdict, signals.greenOpen)
+		return replayGreenSwitch(s, roles, verdict)
 	}
 	if signals.completed {
 		verdict.Coordinates = discardBlueGreenCandidates(verdict.Coordinates)
@@ -1439,12 +1439,8 @@ func advancePendingSwitch(s observe.Snapshot, evidence EvidenceVerdict, view obs
 
 // replayGreenSwitch restores a committed one-shot when a crash happened after
 // the checkpoint but before the route was published.
-func replayGreenSwitch(s observe.Snapshot, roles blueGreenRoles, verdict BlueGreenVerdict, greenOpen bool) BlueGreenVerdict {
-	if greenOpen {
-		verdict.Target = switchWriterTarget(s, verdict.Committed)
-	} else {
-		verdict.Target = holdWriterTarget(s, verdict.Committed)
-	}
+func replayGreenSwitch(s observe.Snapshot, roles blueGreenRoles, verdict BlueGreenVerdict) BlueGreenVerdict {
+	verdict.Target = holdWriterTarget(s, verdict.Committed)
 	verdict.Phase = v1alpha1.BlueGreenSwitching
 	if roles.Certain {
 		verdict.Reader = greenReaderTarget(s, roles, verdict.Coordinates)
@@ -1777,18 +1773,23 @@ func requestBlueGreenImmediate(s observe.Snapshot, verdict *BlueGreenVerdict) {
 		verdict.ImmediateAttempt != nil || s.Trigger.RDSImmediate != observe.RDSImmediateNone || greenWriterOpenNow(s, view.TargetWriter) {
 		return
 	}
-	if !s.Discovery.DiscoveryAttemptedLive() {
-		return
+	unsupported := false
+	if s.Resource != nil && s.Resource.Status.BlueGreen.MetadataFunc != nil {
+		metadata := s.Resource.Status.BlueGreen.MetadataFunc
+		unsupported = metadata.DeploymentIdentifier == verdict.DeploymentIdentifier &&
+			(metadata.Supported != nil && !*metadata.Supported ||
+				metadata.State == v1alpha1.BlueGreenMetadataFuncUnsupported)
 	}
-	// Only this pass's produced metadata answer can prove an abstention. A
-	// nil answer means the paced cadence was not due — spending the RDS
-	// budget on it would fire the budget every non-due pass.
-	metadata, _, produced := liveMetadataFuncCheck(s)
-	if !produced {
-		return
-	}
-	if metadata.Err == "" && metadata.Capable && metadata.Status != "" {
-		return
+	if !unsupported {
+		if !s.Discovery.DiscoveryAttemptedLive() {
+			return
+		}
+		// Transient errors and empty answers spend the fallback budget only on
+		// the pass that produced them. A nil answer is merely not due.
+		metadata, _, produced := liveMetadataFuncCheck(s)
+		if !produced || metadata.Err == "" && metadata.Capable && metadata.Status != "" {
+			return
+		}
 	}
 	reason := v1alpha1.BlueGreenImmediateMetadataFuncAbstained
 	if len(view.TargetMembers) == 0 {
@@ -1848,16 +1849,10 @@ func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.Bl
 		return verdict
 	}
 
-	// The writer jumps with a hold — waiting clients keep their TCP while
-	// the green side opens for writes. The one exception: if source 2
-	// already shows the green writer WRITABLE at this very moment, the
-	// hold's whole reason (waiting for that) is already satisfied, so we
-	// skip Holding/Resuming and resume immediately.
-	if greenWriterOpenNow(s, roles.TargetWriter) {
-		verdict.Target = switchWriterTarget(s, coordinate)
-	} else {
-		verdict.Target = holdWriterTarget(s, coordinate)
-	}
+	// The first command always stops at hold. Green writable authorizes a
+	// separate RESUME generation only after every writer Pod applied this
+	// PAUSE-KILL-RELOAD command.
+	verdict.Target = holdWriterTarget(s, coordinate)
 	// The readers follow to their green coordinates (health-gated:
 	// a confirmed-Unhealthy green reader never enters the list) with the
 	// plain reload, never pause/kill/hold. With no resolvable green reader
@@ -1876,12 +1871,12 @@ func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.Bl
 	return verdict
 }
 
-// targetEvidenceReady enforces the two-pass destructive gate: confirmation is
-// checkpointed first, then a later target SQL topology checkpoint is monitored.
-// The parallel target discovery result from this pass can never authorize its
-// own jump because the monitor used the previous durable checkpoint.
+// targetEvidenceReady consumes the target SQL checkpoint and verified
+// coordinates already prepared before the switch signal. Requiring a target
+// checkpoint newer than IN_PROGRESS would delay PAUSE-KILL-RELOAD after the
+// movement authority arrived.
 func targetEvidenceReady(s observe.Snapshot, verdict BlueGreenVerdict, view observe.BlueGreenObservation, roles blueGreenRoles) bool {
-	if s.Resource == nil || verdict.ConfirmedAt.IsZero() || !s.BlueGreenTargetMonitor.Ran {
+	if s.Resource == nil {
 		return false
 	}
 	checkpoint := s.Resource.Status.BlueGreen.TargetDiscovery
@@ -1890,7 +1885,6 @@ func targetEvidenceReady(s observe.Snapshot, verdict BlueGreenVerdict, view obse
 		deploymentID = view.DeploymentIdentifier
 	}
 	if checkpoint == nil || checkpoint.ObservedAt == nil ||
-		!checkpoint.ObservedAt.Time.After(verdict.ConfirmedAt) ||
 		checkpoint.DeploymentIdentifier != deploymentID ||
 		checkpoint.Writer == "" || checkpoint.Writer != roles.TargetWriter {
 		return false

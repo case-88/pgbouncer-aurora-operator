@@ -398,6 +398,10 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 	if in.BlueGreen.MetadataFunc != nil {
 		value := *in.BlueGreen.MetadataFunc
 		out.BlueGreen.MetadataFunc = &value
+		if in.BlueGreen.MetadataFunc.Supported != nil {
+			supported := *in.BlueGreen.MetadataFunc.Supported
+			out.BlueGreen.MetadataFunc.Supported = &supported
+		}
 		if in.BlueGreen.MetadataFunc.ObservedAt != nil {
 			out.BlueGreen.MetadataFunc.ObservedAt = in.BlueGreen.MetadataFunc.ObservedAt.DeepCopy()
 		}

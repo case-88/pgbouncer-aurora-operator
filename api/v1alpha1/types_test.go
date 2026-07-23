@@ -257,9 +257,14 @@ func TestBlueGreenLifecycleStateSurvivesDeepCopyAndJSONRoundTrip(t *testing.T) {
 	observedAt := testMetaTime(0)
 	firstObservedAt := testMetaTime(2 * time.Second)
 	gateSince := testMetaTime(3 * time.Second)
+	metadataSupported := true
 
 	original := &PgBouncerAurora{Status: PgBouncerAuroraStatus{BlueGreen: BlueGreenStatus{
 		DeploymentIdentifier: "bgd-1",
+		MetadataFunc: &BlueGreenMetadataFuncStatus{
+			Supported: &metadataSupported,
+			State:     BlueGreenMetadataFuncInProgress,
+		},
 		Coordinates: &BlueGreenCoordinateSetStatus{Members: []BlueGreenMemberCoordinateStatus{{
 			DeploymentIdentifier: "bgd-1",
 			Lane:                 BlueGreenLaneTarget,
@@ -302,11 +307,15 @@ func TestBlueGreenLifecycleStateSurvivesDeepCopyAndJSONRoundTrip(t *testing.T) {
 	}}}}
 
 	copied := original.DeepCopy()
+	*original.Status.BlueGreen.MetadataFunc.Supported = false
 	original.Status.BlueGreen.Coordinates.Members[0].Candidate.Address = "192.0.2.99"
 	original.Status.BlueGreen.Coordinates.Members[0].Candidate.Gate.SucceedingSince = nil
 	original.Status.RDS.BlueGreen.TargetInventory["db-1-green"] = RDSBlueGreenTargetMetadataStatus{DBI: "db-NEW"}
 
 	got := copied.Status.BlueGreen
+	if got.MetadataFunc.Supported == nil || !*got.MetadataFunc.Supported {
+		t.Fatalf("metadata function support leaked through DeepCopy: %#v", got.MetadataFunc)
+	}
 	if got.Coordinates.Members[0].Candidate.Address != "192.0.2.11" ||
 		got.Coordinates.Members[0].Candidate.Gate.SucceedingSince == nil {
 		t.Fatalf("candidate state leaked through DeepCopy: %#v", got.Coordinates.Members[0].Candidate)
