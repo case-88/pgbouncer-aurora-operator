@@ -111,7 +111,7 @@
 
 ## 7. agent 파일 분리
 
-상태: `구현 완료·교차검수 대기`
+상태: `완료`
 
 - [x] `applier.go`: 적용 실행과 pause/kill/reload/resume
 - [x] `runner.go`: 세대 적용과 ack
@@ -122,19 +122,20 @@
 - [x] 같은 커밋에서 layout 고정 목록 갱신
 - 결과: 단일 `agent.go` 1,028줄을 7파일 1,080줄로 분리(+52줄 package/import/경계 주석 비용). agent 프로덕션 함수 55개로 이동 전후 동일하고 공개 타입·함수·실행 본문 변경 없음. `gofmt`, build, 전체 test, layout test, vet, agent race, diff-check 통과.
 - 커밋: `refactor: split agent responsibilities`
+- 교차검수: 이동 declaration 45개와 공개 표면이 이동 전후 동일하고 `admin.go`·`cmd` 무변경, 신규 7파일 layout 등록을 확인해 PASS.
 
 ## 8. apply render 파일 분리
 
-상태: `대기`
+상태: `구현 완료·교차검수 대기`
 
-- [ ] 기존 `render.go`: Deployment 렌더와 merge
-- [ ] `validate.go`: 검증
-- [ ] `service.go`: Service 렌더
-- [ ] `copytypes.go`: Kubernetes 타입 복사
-- [ ] `defaults.go`: API 기본값 비교 계약
-- [ ] 같은 커밋에서 layout 고정 목록 갱신
-- 결과:
-- 커밋:
+- [x] 기존 `render.go`: Deployment 렌더와 merge
+- [x] `validate.go`: 검증
+- [x] `service.go`: Service와 PDB 렌더
+- [x] `copytypes.go`: Kubernetes 타입 복사
+- [x] `defaults.go`: API 기본값 비교 계약
+- [x] 같은 커밋에서 layout 고정 목록 갱신
+- 결과: `render.go` 978줄과 `workload.go` 739줄의 혼합 책임을 6파일 1,640줄로 정리해 77줄 순감. 타입별 slice/deep-copy 래퍼 15개를 `copySlice`·`copyDeep`로 통합하고 각 Kubernetes `DeepCopyInto` 호출을 유지. `workloadIntent`와 client I/O는 `workload.go`, agent 보안 설정은 Deployment 렌더에 남김. `gofmt`, build, 전체 test, layout test, vet, apply race, diff-check 통과.
+- 커밋: `refactor: split workload rendering responsibilities`
 
 ## 9. observe DB 연결과 discovery 경계 정리
 
