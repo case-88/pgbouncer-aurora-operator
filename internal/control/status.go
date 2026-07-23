@@ -285,6 +285,14 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 			Detail:  "The live SQL metadata function returned a different switchover state.",
 			Attrs:   []any{"rawStatus", next.BlueGreen.MetadataFunc.RawStatus},
 		}
+		// A successful Green retry only annotates this existing change event;
+		// it never creates a per-cadence INFO line.
+		if check := s.Monitor.MetadataFunc; check != nil && check.GreenRetry && check.Err == "" {
+			event.Attrs = append(event.Attrs,
+				"metadataSource", "green-writer-retry",
+				"sourceError", check.SourceErr,
+			)
+		}
 		// A metadata error matters only while a deployment is known: after
 		// the deployment is deleted, Aurora clears the switchover metadata
 		// and the function errors on every call — a normal steady state, so

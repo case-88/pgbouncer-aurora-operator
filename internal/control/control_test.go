@@ -4983,6 +4983,13 @@ func TestMetadataFuncEventsAreChangeOnly(t *testing.T) {
 		s.Resource.Status.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
 			State: v1alpha1.BlueGreenMetadataFuncEmpty,
 		}
+		s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{
+			Checked:    true,
+			Capable:    true,
+			Status:     blueGreenInProgress,
+			GreenRetry: true,
+			SourceErr:  "source connection refused",
+		}
 	})
 	next := s.Resource.Status
 	next.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
@@ -4991,6 +4998,13 @@ func TestMetadataFuncEventsAreChangeOnly(t *testing.T) {
 	events := reportChangeEvents(s, next, false)
 	if len(events) != 1 || events[0].Summary != "metadataFunc state changed: Empty -> InProgress" || events[0].Err != nil {
 		t.Fatalf("metadataFunc state change event = %#v", events)
+	}
+	if got := events[0].Attrs; !reflect.DeepEqual(got, []any{
+		"rawStatus", blueGreenInProgress,
+		"metadataSource", "green-writer-retry",
+		"sourceError", "source connection refused",
+	}) {
+		t.Fatalf("fallback success must stay INFO with its source noted: %#v", got)
 	}
 
 	s.Resource.Status = next

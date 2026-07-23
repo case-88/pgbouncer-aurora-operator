@@ -948,6 +948,9 @@ func retainedProbeTargets(cr *v1alpha1.PgBouncerAurora, plan greenProbePlan, gre
 		}
 		retained[ProbeTarget{Endpoint: endpoint, Port: port}] = true
 	}
+	if endpoint, port, ok := metadataFuncGreenWriterTarget(cr); ok {
+		retained[ProbeTarget{Endpoint: endpoint, Port: port}] = true
+	}
 	return retained
 }
 
@@ -1408,6 +1411,10 @@ type MetadataFuncCheck struct {
 	Capable bool
 	Status  string
 	Err     string
+	// GreenRetry and SourceErr are pass-local observability facts. They are
+	// never projected into CR status.
+	GreenRetry bool
+	SourceErr  string
 	// TargetEndpoint and TargetPort come from the TARGET row: the green
 	// cluster endpoint, the primary bootstrap for target SQL discovery.
 	TargetEndpoint string

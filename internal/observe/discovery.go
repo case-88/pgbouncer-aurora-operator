@@ -363,8 +363,8 @@ func (d SQLDiscovery) metadataFuncInterval(cr *v1alpha1.PgBouncerAurora) time.Du
 	return fallback
 }
 
-// CheckMetadataFunc runs the fast-switchover metadata query on the pooled
-// source-cluster wire when its phase cadence elapsed. Nil means not due.
+// CheckMetadataFunc runs the paced query on the source wire, then retries one
+// source error on the durable Green writer wire. Nil means not due.
 func (d SQLDiscovery) CheckMetadataFunc(ctx context.Context, cr *v1alpha1.PgBouncerAurora) *MetadataFuncCheck {
 	if d.Pool == nil {
 		return nil
@@ -400,25 +400,57 @@ func (d SQLDiscovery) CheckMetadataFunc(ctx context.Context, cr *v1alpha1.PgBoun
 	if port <= 0 {
 		port = 5432
 	}
+	check := d.checkMetadataFuncEndpoint(ctx, cr, key, endpoint, port, username, password, timeout)
+	if check.Err == "" {
+		return &check
+	}
+	sourceErr := check.Err
+	greenEndpoint, greenPort, ok := metadataFuncGreenWriterTarget(cr)
+	if !ok || greenEndpoint == endpoint && greenPort == port {
+		return &check
+	}
+	retry := d.checkMetadataFuncEndpoint(ctx, cr, key, greenEndpoint, greenPort, username, password, timeout)
+	retry.GreenRetry = true
+	retry.SourceErr = sourceErr
+	if retry.Err != "" {
+		retry.Err = fmt.Sprintf(
+			"source metadata %s:%d: %s; Green writer metadata %s:%d: %s",
+			endpoint, port, sourceErr, greenEndpoint, greenPort, retry.Err,
+		)
+	}
+	return &retry
+}
+
+// checkMetadataFuncEndpoint executes one pooled metadata attempt with its own
+// timeout, preserving the existing reconnect-on-stale-wire behavior.
+func (d SQLDiscovery) checkMetadataFuncEndpoint(
+	ctx context.Context,
+	cr *v1alpha1.PgBouncerAurora,
+	key, endpoint string,
+	port int32,
+	username, password string,
+	timeout time.Duration,
+) MetadataFuncCheck {
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	dsn := discoveryDSN(cr, endpoint, port, username, password, timeout)
 	entry := d.Pool.entry(key, endpoint, port)
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
+	now := d.Pool.clock()
 	reused := entry.conn != nil &&
 		entry.uses < d.Pool.reuseLimit() && now.Sub(entry.connectedAt) < d.Pool.connLifetime()
 	if !reused {
 		entry.close()
 		if err := d.Pool.redial(dialCtx, entry, dsn); err != nil {
-			return &MetadataFuncCheck{Checked: true, Err: err.Error()}
+			return MetadataFuncCheck{Checked: true, Err: err.Error()}
 		}
 	}
 	check := checkMetadataFunc(dialCtx, entry.conn)
 	if check.Err != "" && reused {
 		entry.close()
 		if err := d.Pool.redial(dialCtx, entry, dsn); err != nil {
-			return &MetadataFuncCheck{Checked: true, Err: err.Error()}
+			return MetadataFuncCheck{Checked: true, Err: err.Error()}
 		}
 		check = checkMetadataFunc(dialCtx, entry.conn)
 	}
@@ -427,7 +459,32 @@ func (d SQLDiscovery) CheckMetadataFunc(ctx context.Context, cr *v1alpha1.PgBoun
 	} else {
 		entry.uses++
 	}
-	return &check
+	return check
+}
+
+// metadataFuncGreenWriterTarget returns only a same-deployment SQL checkpoint
+// endpoint; the fallback never invents an address or starts an RDS call.
+func metadataFuncGreenWriterTarget(cr *v1alpha1.PgBouncerAurora) (string, int32, bool) {
+	if cr == nil || cr.Status.BlueGreen.DeploymentIdentifier == "" ||
+		cr.Status.BlueGreen.TargetDiscovery == nil {
+		return "", 0, false
+	}
+	target := cr.Status.BlueGreen.TargetDiscovery
+	if target.DeploymentIdentifier != cr.Status.BlueGreen.DeploymentIdentifier || target.Writer == "" {
+		return "", 0, false
+	}
+	endpoint := target.Endpoints[target.Writer]
+	if endpoint == "" {
+		return "", 0, false
+	}
+	port := target.Port
+	if port <= 0 {
+		port = cr.Spec.Discovery.Port
+	}
+	if port <= 0 {
+		port = 5432
+	}
+	return endpoint, port, true
 }
 
 // query collects topology identity and replica rows from one connection. The
