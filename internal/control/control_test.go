@@ -2992,27 +2992,16 @@ func TestBlueGreenTerminalDeploymentDoesNotOpenPrepared(t *testing.T) {
 	}
 }
 
-func TestBlueGreenImmediateRequestedOnceForWriteLockAndMetadataAbstention(t *testing.T) {
+func TestBlueGreenWriteLockDoesNotSpendImmediateRDS(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
 		s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: false}
 		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 	})
 
-	first := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if !first.Suspected || first.Observation.RDSImmediate.NotBefore.IsZero() {
-		t.Fatalf("write-lock plus metadata abstention must request one immediate observation: %+v", first)
-	}
-
-	s.Resource.Status.BlueGreen.ImmediateAttempt = &v1alpha1.BlueGreenImmediateAttemptStatus{
-		DeploymentIdentifier: "bgd-test-1",
-		Reason:               v1alpha1.BlueGreenImmediateMetadataFuncAbstained,
-		Outcome:              v1alpha1.BlueGreenImmediateRequested,
-		RequestedAt:          metav1.NewTime(s.Now),
-	}
-	second := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if !second.Observation.RDSImmediate.NotBefore.IsZero() {
-		t.Fatalf("the same deployment must not spend a second immediate observation: %+v", second)
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.Phase != v1alpha1.BlueGreenConfirmed || verdict.Suspected || !verdict.Observation.RDSImmediate.NotBefore.IsZero() {
+		t.Fatalf("the write-lock is sufficient authority and must not spend RDS merely to confirm it: %+v", verdict)
 	}
 }
 
@@ -3370,36 +3359,23 @@ func TestBlueGreenReturnBlockedWhileMetadataFuncInProgress(t *testing.T) {
 	}
 }
 
-// A writable green writer promotes a blue-write-lock suspected window
-// to the jump. It does not cold-open a window on its own because a green
-// writer remains writable after a completed switch.
-func TestBlueGreenGreenWriteOpenPromotesSuspectedWindow(t *testing.T) {
-	// A suspected window is already open (source 1 opened it), and a green
-	// clone answers writable this pass.
+// A writable Green writer is the RESUME gate, never the authority that starts
+// a switch. Without IN_PROGRESS or the source writer write-lock it moves no
+// route, even when a legacy Suspected record is present.
+func TestBlueGreenGreenWriteOpenDoesNotAuthorizeSwitch(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
-		s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{Source: "db-1.abc.example", DeploymentIdentifier: "bgd-test-1"}
+		s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
+			Phase: v1alpha1.BlueGreenSuspected, Source: "db-1.abc.example", DeploymentIdentifier: "bgd-test-1",
+		}
 		setTargetDiscovery(s, "bgd-test-1", "db-1-green", nil, map[string]string{
 			"db-1-green": "db-1-green.abc.example",
 		})
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true} // writable green writer
 	})
-	first := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if !first.OwnsWriter || first.Committed != "" || first.ConfirmedAt.IsZero() {
-		t.Fatalf("source 2 must confirm first without reusing pre-confirmation evidence: %+v", first)
-	}
-	s.Resource.Status.BlueGreen.Source = first.Source
-	s.Resource.Status.BlueGreen.DeploymentIdentifier = first.DeploymentIdentifier
-	confirmedAt := metav1.NewTime(first.ConfirmedAt)
-	s.Resource.Status.BlueGreen.ConfirmedAt = &confirmedAt
-	s.Now = s.Now.Add(2 * time.Second)
-	setTargetDiscovery(&s, "bgd-test-1", "db-1-green", nil, map[string]string{
-		"db-1-green": "db-1-green.abc.example",
-	})
-	s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if !verdict.OwnsWriter || verdict.Committed != "db-1-green.abc.example" {
-		t.Fatalf("a post-confirmation target checkpoint and monitor must publish the jump: %+v", verdict)
+	if verdict.Target.Publish || verdict.Committed != "" || verdict.Phase != v1alpha1.BlueGreenPrepared || !verdict.ConfirmedAt.IsZero() {
+		t.Fatalf("Green writable alone must not authorize the switch: %+v", verdict)
 	}
 }
 
@@ -3530,32 +3506,36 @@ func TestBlueGreenHoldGivesUpAtThirtySeconds(t *testing.T) {
 	}
 }
 
-// If source 2 already shows the green writer writable at the jump, the
-// hold's reason is already met: jump straight with pause-kill-reload-
-// resume, skipping Holding/Resuming.
-func TestBlueGreenSkipsHoldWhenGreenAlreadyOpen(t *testing.T) {
+// The switch command always ends in hold. A writable Green writer authorizes
+// the later RESUME generation, never a combined switch-and-resume command.
+func TestBlueGreenAlwaysHoldsEvenWhenGreenAlreadyOpen(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true} // already writable
 		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Target.Desired.ApplyMode != contract.ApplyModeSwitch {
-		t.Fatalf("an already-open green writer must skip the hold: %+v", verdict.Target.Desired)
+	if verdict.Target.Desired.ApplyMode != contract.ApplyModeHold {
+		t.Fatalf("the initial switch must hold before a separate resume: %+v", verdict.Target.Desired)
 	}
 }
 
-// A writable probe before confirmation cannot replace the mandatory
-// post-confirmation monitor pass.
-func TestBlueGreenPreConfirmationWritableProofDoesNotSkipFreshMonitor(t *testing.T) {
-	next := writerSnapshot(func(s *observe.Snapshot) {
-		s.MonitorInterval = 10 * time.Second
-		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
-		s.Monitor = observe.MonitorObservation{} // source 0/RDS arrived between monitor passes
-	})
-	verdict := DecideBlueGreen(next, DecideEvidence(next), DecideHealth(next))
-	if verdict.Target.Publish || verdict.Committed != "" || verdict.Phase != v1alpha1.BlueGreenConfirmed {
-		t.Fatalf("a pre-confirmation writable proof cannot replace the post-confirmation monitor: %+v", verdict)
+// Prepared already owns the verified target SQL checkpoint and coordinates.
+// IN_PROGRESS consumes those facts immediately; it does not wait for a target
+// checkpoint whose timestamp is newer than confirmation.
+func TestBlueGreenInProgressUsesPreparedTargetEvidenceImmediately(t *testing.T) {
+	s := blueGreenStartSnapshotFixture()
+	prepared := Decide(s)
+	s.Resource.Status = prepared.Report
+	s.Now = s.Now.Add(time.Second)
+	s.BlueGreenTargetMonitor = observe.MonitorObservation{}
+	s.BlueGreenCoordinateMonitor = observe.BlueGreenCoordinateMonitorObservation{}
+	s.Monitor = s.SourceMonitor
+	s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenInProgress}
+
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if !verdict.Target.Publish || verdict.Target.Desired.ApplyMode != contract.ApplyModeHold || verdict.Phase != v1alpha1.BlueGreenSwitching {
+		t.Fatalf("IN_PROGRESS must use the prepared target facts and switch immediately: %+v", verdict)
 	}
 }
 
@@ -3645,27 +3625,24 @@ func TestReadersAllowCanonicalGreenNameFromCurrentInventory(t *testing.T) {
 	}
 }
 
-// Blue write-lock opens the window early as Suspected: it
-// suppresses failover but does NOT jump — the window commits only on a
-// real switch-state confirmation.
-func TestBlueGreenSuspectsOnBlueWriteLock(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
-		s.RDS.BlueGreen = observe.BlueGreenObservation{Checked: true, DeploymentIdentifier: "bgd-test-1", Exists: true, Status: "AVAILABLE"}
-		// the current writer went read-only but is not in recovery.
-		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
-	})
+// A source writer write-lock is switch authority equivalent to IN_PROGRESS.
+// Prepared target facts are used immediately and the first command holds.
+func TestBlueGreenWriteLockSwitchesImmediately(t *testing.T) {
+	s := blueGreenStartSnapshotFixture()
+	prepared := Decide(s)
+	s.Resource.Status = prepared.Report
+	s.Now = s.Now.Add(time.Second)
+	locked := s.SourceMonitor.Hosts["db-1"]
+	locked.ReadOnly = true
+	s.SourceMonitor.Hosts["db-1"] = locked
+	rebuildCompatibilityMonitor(&s)
+
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Phase != "Suspected" || !verdict.OwnsWriter {
-		t.Fatalf("a blue write-lock with a deployment present must suspect: %+v", verdict)
+	if !verdict.OwnsWriter || !verdict.Target.Publish || verdict.Phase != v1alpha1.BlueGreenSwitching {
+		t.Fatalf("the source writer write-lock must switch immediately: %+v", verdict)
 	}
-	if verdict.Target.Publish || verdict.Committed != "" {
-		t.Fatalf("suspicion must not jump or commit: %+v", verdict)
-	}
-	if verdict.Source != "db-1.abc.example" {
-		t.Fatalf("suspicion anchors the source: %+v", verdict)
-	}
-	if verdict.Tick != tickWindow || !verdict.Observation.Discovery.NotBefore.IsZero() || verdict.Observation.TargetDiscovery.NotBefore.IsZero() || verdict.Observation.Monitor.NotBefore.IsZero() || verdict.Observation.Monitor.Scope != observe.MonitorScopeFull {
-		t.Fatalf("Suspected accelerates only the monitor; SQL discovery stays steady: %+v", verdict)
+	if verdict.Target.Desired.ApplyMode != contract.ApplyModeHold || verdict.Committed != "10.0.1.11" {
+		t.Fatalf("the write-lock switch must publish the verified Green coordinate with hold: %+v", verdict)
 	}
 }
 
@@ -3965,6 +3942,23 @@ func TestBlueGreenHoldWaitsForItsOwnAck(t *testing.T) {
 	}
 }
 
+func TestBlueGreenReplayRestoresHoldBeforeResume(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		published := s.Published.Writer
+		openWindow(s, "db-1-green.abc.example")
+		s.Published.Writer = published // checkpoint saved, route publish was lost
+		s.RDS.BlueGreen = blueGreenView(blueGreenInProgress)
+		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
+		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
+	})
+
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if !verdict.Target.Publish || verdict.Target.Desired.ApplyMode != contract.ApplyModeHold ||
+		!reflect.DeepEqual(verdict.Target.Desired.BackendHosts, []string{"db-1-green.abc.example"}) {
+		t.Fatalf("a replay must restore hold even when Green is already writable: %+v", verdict.Target)
+	}
+}
+
 // A published resume stays on the wire until acked, then
 // normalizes to a plain reload on the committed coordinate.
 func TestBlueGreenResumeNormalizesOnlyAfterAck(t *testing.T) {
@@ -4189,9 +4183,9 @@ func TestBlueGreenPresenceSeparatesUncheckedFromAbsent(t *testing.T) {
 	}
 }
 
-// Green write-open confirms entry on a Skipped RDS pass because the green
-// writer is probed every pass from the durable coordinates. The jump lands
-// on the persisted green coordinate with no fresh RDS view this pass.
+// The source writer write-lock authorizes the jump from prepared durable
+// coordinates even when the RDS lane is skipped. Green writable is not entry
+// authority; it only releases the hold after the hold generation is acked.
 func TestBlueGreenJumpsFromDurableGreenOnSkippedPass(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		view := blueGreenView("AVAILABLE")
@@ -4202,39 +4196,17 @@ func TestBlueGreenJumpsFromDurableGreenOnSkippedPass(t *testing.T) {
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
 		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
 	})
-	// First pass: source 1 (blue write-lock) opens a suspected window.
-	suspected := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if !suspected.Suspected {
-		t.Fatalf("blue write-lock must open a suspected window: %+v", suspected)
-	}
-	// Second pass: the window is open and source 2 promotes it to the jump
-	// on the durable green coordinate — no fresh RDS view this pass.
-	s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
-	s.Resource.Status.BlueGreen.DeploymentIdentifier = suspected.DeploymentIdentifier
-	s.Resource.Status.BlueGreen.Source = suspected.Source
-	confirmed := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if confirmed.Committed != "" || confirmed.ConfirmedAt.IsZero() {
-		t.Fatalf("source 2 must first checkpoint confirmation: %+v", confirmed)
-	}
-	confirmedAt := metav1.NewTime(confirmed.ConfirmedAt)
-	s.Resource.Status.BlueGreen.ConfirmedAt = &confirmedAt
-	s.Now = s.Now.Add(2 * time.Second)
-	setTargetDiscovery(&s, "bgd-test-1", "db-1-green", nil, map[string]string{
-		"db-1-green": "db-1-green.abc.example",
-	})
-	s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if !verdict.OwnsWriter || verdict.Committed != "db-1-green.abc.example" {
-		t.Fatalf("source 2 must promote the open window from the durable green record: %+v", verdict)
+	if !verdict.OwnsWriter || verdict.Committed != "db-1-green.abc.example" ||
+		verdict.Target.Desired.ApplyMode != contract.ApplyModeHold {
+		t.Fatalf("the write-lock must jump immediately and stop at hold: %+v", verdict)
 	}
 }
 
-// A suspected window (source 1 only) yields the writer to a
-// CONFIRMED failover — a real blue-internal writer change past threshold
-// wins — while a confirmed window (source 0/RDS/source 2) holds it.
-func TestBlueGreenSuspicionYieldsToConfirmedFailover(t *testing.T) {
-	// Suspected: deployment present, blue writer write-locked, no switch
-	// evidence. The failover streak is armed and past threshold.
+// A source write-lock is Blue/Green switch authority. If target coordinates
+// are still missing, the window owns the route without moving it and ordinary
+// failover cannot reinterpret the same transition signal.
+func TestBlueGreenWriteLockSuppressesOrdinaryFailover(t *testing.T) {
 	s := snapshotWith(func(s *observe.Snapshot) {
 		s.Resource = &v1alpha1.PgBouncerAurora{}
 		s.Resource.Spec.Discovery.Port = 5432
@@ -4254,12 +4226,12 @@ func TestBlueGreenSuspicionYieldsToConfirmedFailover(t *testing.T) {
 		}
 	})
 	bg := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if !bg.Suspected {
-		t.Fatalf("source 1 with a deployment must suspect: %+v", bg)
+	if !bg.OwnsWriter || bg.Suspected || bg.Phase != v1alpha1.BlueGreenConfirmed || bg.Target.Publish {
+		t.Fatalf("the write-lock must own the route without moving before target coordinates resolve: %+v", bg)
 	}
 	writer := chooseWriter(s, DecideEvidence(s), bg, DecideHealth(s))
-	if writer.Phase != v1alpha1.FailoverSwitching || !writer.Target.Publish || writer.NewWriter != "db-3" {
-		t.Fatalf("a confirmed failover must switch above mere blue/green suspicion: %+v", writer)
+	if writer.Phase != v1alpha1.FailoverStable || writer.Target.Publish || !writer.Suppressed {
+		t.Fatalf("ordinary failover must stay suppressed under the Blue/Green owner: %+v", writer)
 	}
 }
 
@@ -5802,10 +5774,9 @@ func TestBlueGreenGreenHealthPersistsAcrossDecisionPasses(t *testing.T) {
 	}
 }
 
-// The window owns the readers for its whole life. Before any jump
-// target resolves (a suspected window here), the published payload is
-// frozen — the ordinary reader machine's add/remove never publishes.
-func TestBlueGreenSuspectedWindowFreezesReaderPayload(t *testing.T) {
+// The window owns the readers for its whole life. Before a target resolves,
+// the confirmed write-lock window freezes the published payload.
+func TestBlueGreenConfirmedWindowFreezesReaderPayload(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		// Blue write-lock only: deployment present.
 		s.RDS.BlueGreen = blueGreenViewWithReaders("AVAILABLE")
@@ -5815,11 +5786,11 @@ func TestBlueGreenSuspectedWindowFreezesReaderPayload(t *testing.T) {
 		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 	})
 	d := Decide(s)
-	if d.Report.BlueGreen.Phase != v1alpha1.BlueGreenSuspected {
-		t.Fatalf("fixture must open a suspected window: %+v", d.Report.BlueGreen)
+	if d.Report.BlueGreen.Phase != v1alpha1.BlueGreenConfirmed {
+		t.Fatalf("fixture must open a confirmed window: %+v", d.Report.BlueGreen)
 	}
 	if !reflect.DeepEqual(d.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts) {
-		t.Fatalf("a suspected window must freeze the reader payload: %v", d.Reader.Desired.BackendHosts)
+		t.Fatalf("a confirmed unresolved window must freeze the reader payload: %v", d.Reader.Desired.BackendHosts)
 	}
 }
 
@@ -5944,7 +5915,7 @@ func blueGreenStartSnapshotFixture() observe.Snapshot {
 	return s
 }
 
-func TestBlueGreenFalseSuspicionResumesMutableCollection(t *testing.T) {
+func TestBlueGreenWriteLockCommitDoesNotRollBackWhenSourceReopens(t *testing.T) {
 	s := blueGreenStartSnapshotFixture()
 	prepared := Decide(s)
 	s.Resource.Status = prepared.Report
@@ -5954,21 +5925,21 @@ func TestBlueGreenFalseSuspicionResumesMutableCollection(t *testing.T) {
 	}
 	s.SourceMonitor.Hosts["db-1"] = locked
 	s.Monitor.Hosts["db-1"] = locked
-	suspected := Decide(s)
+	switched := Decide(s)
 
-	s.Resource.Status = suspected.Report
+	s.Resource.Status = switched.Report
 	s.Now = s.Now.Add(time.Second)
 	cleared := locked
 	cleared.ReadOnly = false
 	s.SourceMonitor.Hosts["db-1"] = cleared
 	s.Monitor.Hosts["db-1"] = cleared
 	next := Decide(s)
-	if next.Report.BlueGreen.Phase != v1alpha1.BlueGreenPrepared {
-		t.Fatalf("false suspicion must resume Prepared: phase=%q", next.Report.BlueGreen.Phase)
+	if next.Report.BlueGreen.CommittedCoordinate != "10.0.1.11" || next.Report.BlueGreen.Phase == v1alpha1.BlueGreenPrepared {
+		t.Fatalf("a committed write-lock switch must not roll back to Prepared: %+v", next.Report.BlueGreen)
 	}
 }
 
-func TestBlueGreenFalseSuspicionPartialPassRetainsPreparedFacts(t *testing.T) {
+func TestBlueGreenWriteLockCommitSurvivesPartialTargetPass(t *testing.T) {
 	s := blueGreenStartSnapshotFixture()
 	prepared := Decide(s)
 	s.Resource.Status = prepared.Report
@@ -5978,9 +5949,9 @@ func TestBlueGreenFalseSuspicionPartialPassRetainsPreparedFacts(t *testing.T) {
 	}
 	s.SourceMonitor.Hosts["db-1"] = locked
 	s.Monitor.Hosts["db-1"] = locked
-	suspected := Decide(s)
+	switched := Decide(s)
 
-	s.Resource.Status = suspected.Report
+	s.Resource.Status = switched.Report
 	s.Now = s.Now.Add(time.Second)
 	cleared := locked
 	cleared.ReadOnly = false
@@ -5988,22 +5959,9 @@ func TestBlueGreenFalseSuspicionPartialPassRetainsPreparedFacts(t *testing.T) {
 	s.Monitor.Hosts["db-1"] = cleared
 	delete(s.BlueGreenTargetMonitor.Hosts, "green-reader")
 	delete(s.Monitor.Hosts, "green-reader")
-	resumed := Decide(s)
-	if resumed.Report.BlueGreen.Phase != v1alpha1.BlueGreenPrepared {
-		t.Fatalf("partial false-suspicion pass must retain Prepared: phase=%q", resumed.Report.BlueGreen.Phase)
-	}
-
-	// A real switch starting right after the partial resume still confirms.
-	s.Resource.Status = resumed.Report
-	s.Now = s.Now.Add(time.Second)
-	s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: false}
-	s.RDS.Immediate = true
-	s.RDS.Outcome = observe.RDSOutcomeSuccess
-	s.RDS.ObservedAt = s.Now
-	s.RDS.BlueGreen.Status = blueGreenInProgress
-	confirmed := Decide(s)
-	if confirmed.Report.BlueGreen.Phase != v1alpha1.BlueGreenConfirmed {
-		t.Fatalf("confirmation after partial resume failed: %+v", confirmed.Report.BlueGreen.Phase)
+	next := Decide(s)
+	if next.Report.BlueGreen.CommittedCoordinate != "10.0.1.11" || next.Report.BlueGreen.Phase == v1alpha1.BlueGreenPrepared {
+		t.Fatalf("a partial target pass must preserve the committed write-lock switch: %+v", next.Report.BlueGreen)
 	}
 }
 
@@ -6100,6 +6058,40 @@ func TestBlueGreenCoordinatesSameIPAliasPreservesActiveAndHealth(t *testing.T) {
 	}
 	if _, found := findBlueGreenCoordinateMember(second.Report.BlueGreen.Coordinates, v1alpha1.BlueGreenLaneTarget, "green-writer"); found {
 		t.Fatalf("the retired alias must not remain as a duplicate coordinate: %+v", second.Report.BlueGreen.Coordinates)
+	}
+}
+
+func TestBlueGreenReaderAliasAtSameCoordinateKeepsWire(t *testing.T) {
+	s := blueGreenCoordinateFixture()
+	first := Decide(s)
+	before := blueGreenCoordinateMember(t, first.Report.BlueGreen.Coordinates, v1alpha1.BlueGreenLaneTarget, "green-reader")
+
+	s.Resource.Status = first.Report
+	s.Published.Reader.Desired.BackendHosts = []string{before.ActiveCoordinate}
+	s.Now = s.Now.Add(time.Second)
+	s.BlueGreenTargetDiscovery.Readers = []string{"renamed-green-reader"}
+	delete(s.BlueGreenTargetDiscovery.Endpoints, "green-reader")
+	s.BlueGreenTargetDiscovery.Endpoints["renamed-green-reader"] = "renamed-green-reader.example"
+	s.BlueGreenTargetMonitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
+		"green-writer": s.BlueGreenTargetMonitor.Hosts["green-writer"],
+		"renamed-green-reader": {
+			Reachable: true, ReadOnly: true, InRecovery: true, Identity: "renamed-green-reader",
+			Address: before.Address, Port: before.Port, AddressVerified: true,
+		},
+	}}
+	rebuildCompatibilityMonitor(&s)
+	second := Decide(s)
+	after := blueGreenCoordinateMember(t, second.Report.BlueGreen.Coordinates, v1alpha1.BlueGreenLaneTarget, "renamed-green-reader")
+	roles := blueGreenRoles{Certain: true, Groups: BlueGreenRoleGroups{Reader: BlueGreenRoleGroup{Green: []string{"renamed-green-reader"}}}}
+	target := chooseGreenReaders(s, roles, second.Report.BlueGreen.Coordinates)
+
+	if after.ActiveCoordinate != before.ActiveCoordinate || after.Address != before.Address {
+		t.Fatalf("the reader alias must inherit the same coordinate: before=%+v after=%+v", before, after)
+	}
+	got, want := target.Desired, s.Published.Reader.Desired
+	got.DesiredGeneration, want.DesiredGeneration = 0, 0
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("the same reader coordinate must reach apply as an unchanged payload: got=%+v want=%+v", got, want)
 	}
 }
 
@@ -6644,6 +6636,39 @@ func TestBlueGreenSameNameWriterReplacementSplitBrainHolds(t *testing.T) {
 	if decision.Report.BlueGreen.BlockedReason != blueGreenBlockedSplitBrain ||
 		!reflect.DeepEqual(decision.Writer.Desired.BackendHosts, s.Published.Writer.Desired.BackendHosts) {
 		t.Fatalf("same-name writable coordinates must hold the committed writer: writer=%+v bluegreen=%+v", decision.Writer, decision.Report.BlueGreen)
+	}
+}
+
+func TestBlueGreenWriterAliasesAtSameCoordinateAreNotSplitBrain(t *testing.T) {
+	s := blueGreenCoordinateFixture()
+	oldWriter := v1alpha1.BlueGreenMemberCoordinateStatus{
+		ObservedLabel: "green-writer", Endpoint: "10.0.1.11", Address: "10.0.1.11", Port: 5432,
+		ActiveCoordinate: "10.0.1.11",
+	}
+	newWriter := v1alpha1.BlueGreenMemberCoordinateStatus{
+		ObservedLabel: "renamed-writer", Endpoint: "renamed-writer.example", Address: "10.0.1.11", Port: 5432,
+		ActiveCoordinate: "renamed-writer.example",
+	}
+	s.BlueGreenCoordinateMonitor = observe.BlueGreenCoordinateMonitorObservation{
+		Ran: true,
+		Hosts: map[string]observe.BlueGreenMemberCoordinateObservation{
+			"green-writer": {
+				Active: observe.BlueGreenCoordinateProbeObservation{
+					Checked: true, Dialed: "10.0.1.11",
+					Check: observe.HostCheck{Reachable: true, Identity: "green-writer", Address: "10.0.1.11", Port: 5432},
+				},
+			},
+			"renamed-writer": {
+				DNS: observe.BlueGreenCoordinateProbeObservation{
+					Checked: true, Dialed: "renamed-writer.example",
+					Check: observe.HostCheck{Reachable: true, Identity: "renamed-writer", Address: "10.0.1.11", Port: 5432},
+				},
+			},
+		},
+	}
+
+	if targetWriterSplitBrain(s, oldWriter, newWriter, "renamed-writer.example") {
+		t.Fatal("two aliases that answer from the same Address:Port are one writer, not split brain")
 	}
 }
 
