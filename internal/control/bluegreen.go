@@ -66,8 +66,9 @@ type BlueGreenVerdict struct {
 	// blue/green switch outranks failover. While true, the failover
 	// scenario treats writer movement as switchover shake, not a failover.
 	OwnsWriter bool
-	// Suspected restores status written by older operators. New windows move
-	// directly to Confirmed when IN_PROGRESS or the source write-lock appears.
+	// Suspected marks a blue-write-lock-only window (no switch-state confirmation
+	// yet): it suppresses a LOW-confidence failover but yields to a
+	// CONFIRMED one.
 	Suspected bool
 	Target    RoleTarget
 	// OwnsReader claims the reader payload too: on the jump the readers
@@ -1306,7 +1307,7 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 		return advancePendingSwitch(s, evidence, view, roles, prior, verdict, signals)
 	}
 	if publishedWriterHost(s) != verdict.Committed {
-		return replayGreenSwitch(s, roles, verdict)
+		return replayGreenSwitch(s, roles, verdict, signals.greenOpen)
 	}
 	if signals.completed {
 		verdict.Coordinates = discardBlueGreenCandidates(verdict.Coordinates)
@@ -1389,13 +1390,18 @@ func startBlueGreen(s observe.Snapshot, view observe.BlueGreenObservation, roles
 	source := publishedWriterHost(s)
 	permitted := deploymentPermitted(s, view, prior.LastCompletedDeploymentIdentifier)
 	switch {
-	case source != "" && (signals.claimed || permitted && blueWriteLocked(s)):
+	case signals.claimed && source != "":
 		verdict := BlueGreenVerdict{
 			OwnsWriter: true, OwnsReader: true, Reader: keepPublished(s.Published.Reader),
 			Phase: v1alpha1.BlueGreenConfirmed, Source: source, ConfirmedAt: s.Now,
 			Coordinates: coordinates, Tick: tickWindow,
 		}
 		return switchToGreen(s, verdict, view, roles)
+	case permitted && blueWriteLocked(s) && source != "":
+		return BlueGreenVerdict{
+			OwnsWriter: true, OwnsReader: true, Reader: keepPublished(s.Published.Reader),
+			Suspected: true, Phase: v1alpha1.BlueGreenSuspected, Source: source, Tick: tickWindow,
+		}
 	case permitted, preservePreparedOnUnchecked(prior, view):
 		return BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared, Tick: tickCounting}
 	default:
@@ -1403,15 +1409,13 @@ func startBlueGreen(s observe.Snapshot, view observe.BlueGreenObservation, roles
 	}
 }
 
-// advancePendingSwitch keeps an old Suspected record compatible across an
-// upgrade. IN_PROGRESS or the source writer write-lock authorizes the switch;
-// Green writable is only the later RESUME gate.
+// advancePendingSwitch holds a suspected window until confirmation and never
+// publishes a Green route before the target facts resolve.
 func advancePendingSwitch(s observe.Snapshot, evidence EvidenceVerdict, view observe.BlueGreenObservation, roles blueGreenRoles, prior v1alpha1.BlueGreenStatus, verdict BlueGreenVerdict, signals blueGreenSignals) BlueGreenVerdict {
-	if signals.claimed || blueWriteLocked(s) || !verdict.ConfirmedAt.IsZero() {
+	if signals.claimed || signals.greenOpen || !verdict.ConfirmedAt.IsZero() {
 		if verdict.ConfirmedAt.IsZero() {
 			verdict.ConfirmedAt = s.Now
 		}
-		verdict.Suspected = false
 		verdict.Source = updateSourceWriter(s, evidence, verdict.Source)
 		if len(view.TargetMembers) > 0 {
 			return switchToGreen(s, verdict, view, roles)
@@ -1424,13 +1428,23 @@ func advancePendingSwitch(s observe.Snapshot, evidence EvidenceVerdict, view obs
 		verdict.Phase = v1alpha1.BlueGreenSuspected
 		return verdict
 	}
+	if blueWriteLocked(s) {
+		verdict.Source = updateSourceWriter(s, evidence, verdict.Source)
+		verdict.Suspected = true
+		verdict.Phase = v1alpha1.BlueGreenSuspected
+		return verdict
+	}
 	return BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared, Tick: tickCounting}
 }
 
 // replayGreenSwitch restores a committed one-shot when a crash happened after
 // the checkpoint but before the route was published.
-func replayGreenSwitch(s observe.Snapshot, roles blueGreenRoles, verdict BlueGreenVerdict) BlueGreenVerdict {
-	verdict.Target = holdWriterTarget(s, verdict.Committed)
+func replayGreenSwitch(s observe.Snapshot, roles blueGreenRoles, verdict BlueGreenVerdict, greenOpen bool) BlueGreenVerdict {
+	if greenOpen {
+		verdict.Target = switchWriterTarget(s, verdict.Committed)
+	} else {
+		verdict.Target = holdWriterTarget(s, verdict.Committed)
+	}
 	verdict.Phase = v1alpha1.BlueGreenSwitching
 	if roles.Certain {
 		verdict.Reader = greenReaderTarget(s, roles, verdict.Coordinates)
@@ -1834,10 +1848,16 @@ func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.Bl
 		return verdict
 	}
 
-	// The first command always stops at hold. Green writable authorizes a
-	// separate RESUME generation only after every writer Pod applied this
-	// PAUSE-KILL-RELOAD command.
-	verdict.Target = holdWriterTarget(s, coordinate)
+	// The writer jumps with a hold — waiting clients keep their TCP while
+	// the green side opens for writes. The one exception: if source 2
+	// already shows the green writer WRITABLE at this very moment, the
+	// hold's whole reason (waiting for that) is already satisfied, so we
+	// skip Holding/Resuming and resume immediately.
+	if greenWriterOpenNow(s, roles.TargetWriter) {
+		verdict.Target = switchWriterTarget(s, coordinate)
+	} else {
+		verdict.Target = holdWriterTarget(s, coordinate)
+	}
 	// The readers follow to their green coordinates (health-gated:
 	// a confirmed-Unhealthy green reader never enters the list) with the
 	// plain reload, never pause/kill/hold. With no resolvable green reader
@@ -1856,12 +1876,12 @@ func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.Bl
 	return verdict
 }
 
-// targetEvidenceReady consumes the target SQL checkpoint and verified
-// coordinates already prepared before the switch signal. IN_PROGRESS or the
-// source write-lock is the movement authority; requiring a newer target pass
-// would delay PAUSE-KILL-RELOAD after that authority arrived.
+// targetEvidenceReady enforces the two-pass destructive gate: confirmation is
+// checkpointed first, then a later target SQL topology checkpoint is monitored.
+// The parallel target discovery result from this pass can never authorize its
+// own jump because the monitor used the previous durable checkpoint.
 func targetEvidenceReady(s observe.Snapshot, verdict BlueGreenVerdict, view observe.BlueGreenObservation, roles blueGreenRoles) bool {
-	if s.Resource == nil {
+	if s.Resource == nil || verdict.ConfirmedAt.IsZero() || !s.BlueGreenTargetMonitor.Ran {
 		return false
 	}
 	checkpoint := s.Resource.Status.BlueGreen.TargetDiscovery
@@ -1870,6 +1890,7 @@ func targetEvidenceReady(s observe.Snapshot, verdict BlueGreenVerdict, view obse
 		deploymentID = view.DeploymentIdentifier
 	}
 	if checkpoint == nil || checkpoint.ObservedAt == nil ||
+		!checkpoint.ObservedAt.Time.After(verdict.ConfirmedAt) ||
 		checkpoint.DeploymentIdentifier != deploymentID ||
 		checkpoint.Writer == "" || checkpoint.Writer != roles.TargetWriter {
 		return false
@@ -1935,13 +1956,6 @@ func targetWriterCandidateSplitBrain(s observe.Snapshot, member v1alpha1.BlueGre
 }
 
 func targetWriterSplitBrain(s observe.Snapshot, oldWriter, newWriter v1alpha1.BlueGreenMemberCoordinateStatus, proposed string) bool {
-	proposedAddress, proposedPort := newWriter.Address, newWriter.Port
-	if newWriter.Candidate != nil && newWriter.Candidate.Address == proposed {
-		proposedAddress, proposedPort = newWriter.Candidate.Address, newWriter.Candidate.Port
-	}
-	if oldWriter.Address != "" && oldWriter.Address == proposedAddress && oldWriter.Port > 0 && oldWriter.Port == proposedPort {
-		return false
-	}
 	return targetWriterWritableNowAt(s, oldWriter, targetCoordinateHost(oldWriter)) &&
 		targetWriterWritableNowAt(s, newWriter, proposed)
 }
