@@ -1956,6 +1956,14 @@ func targetWriterCandidateSplitBrain(s observe.Snapshot, member v1alpha1.BlueGre
 }
 
 func targetWriterSplitBrain(s observe.Snapshot, oldWriter, newWriter v1alpha1.BlueGreenMemberCoordinateStatus, proposed string) bool {
+	proposedAddress, proposedPort := newWriter.Address, newWriter.Port
+	if newWriter.Candidate != nil && newWriter.Candidate.Address == proposed {
+		proposedAddress, proposedPort = newWriter.Candidate.Address, newWriter.Candidate.Port
+	}
+	if oldWriter.Address != "" && oldWriter.Address == proposedAddress &&
+		oldWriter.Port > 0 && oldWriter.Port == proposedPort {
+		return false
+	}
 	return targetWriterWritableNowAt(s, oldWriter, targetCoordinateHost(oldWriter)) &&
 		targetWriterWritableNowAt(s, newWriter, proposed)
 }

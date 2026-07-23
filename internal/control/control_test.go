@@ -6647,6 +6647,48 @@ func TestBlueGreenSameNameWriterReplacementSplitBrainHolds(t *testing.T) {
 	}
 }
 
+func TestBlueGreenWriterAliasesAtSameCoordinateAreNotSplitBrain(t *testing.T) {
+	s := blueGreenCoordinateFixture()
+	s.BlueGreenTargetMonitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
+		"green-writer":   {Reachable: true, Identity: "green-writer", Address: "10.0.1.11", Port: 5432},
+		"renamed-writer": {Reachable: true, Identity: "renamed-writer", Address: "10.0.1.11", Port: 5432},
+	}}
+	oldWriter := v1alpha1.BlueGreenMemberCoordinateStatus{
+		ObservedLabel: "green-writer", Endpoint: "10.0.1.11",
+		Address: "10.0.1.11", Port: 5432, ActiveCoordinate: "10.0.1.11",
+	}
+
+	for _, tt := range []struct {
+		name     string
+		writer   v1alpha1.BlueGreenMemberCoordinateStatus
+		proposed string
+	}{
+		{
+			name: "renamed active coordinate",
+			writer: v1alpha1.BlueGreenMemberCoordinateStatus{
+				ObservedLabel: "renamed-writer", Endpoint: "renamed-writer.example",
+				Address: "10.0.1.11", Port: 5432, ActiveCoordinate: "renamed-writer.example",
+			},
+			proposed: "renamed-writer.example",
+		},
+		{
+			name: "candidate coordinate",
+			writer: v1alpha1.BlueGreenMemberCoordinateStatus{
+				ObservedLabel: "renamed-writer", Endpoint: "renamed-writer.example",
+				Address: "10.0.1.21", Port: 5432, ActiveCoordinate: "10.0.1.21",
+				Candidate: &v1alpha1.BlueGreenCoordinateCandidateStatus{Address: "10.0.1.11", Port: 5432},
+			},
+			proposed: "10.0.1.11",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if targetWriterSplitBrain(s, oldWriter, tt.writer, tt.proposed) {
+				t.Fatal("aliases that answer from the same Address:Port are one writer, not split brain")
+			}
+		})
+	}
+}
+
 func TestBlueGreenTargetHealthLivesOnlyInCoordinates(t *testing.T) {
 	s := blueGreenCoordinateFixture()
 	decision := Decide(s)
