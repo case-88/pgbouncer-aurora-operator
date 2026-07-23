@@ -155,7 +155,7 @@
 
 ## 10. Blue/Green 제어 파일 4분할
 
-상태: `구현 완료·교차검수 대기`
+상태: `완료`
 
 - [x] `bluegreen.go`: 진입, 수명주기, view, status 투사
 - [x] `bluegreen_coordinates.go`: 좌표와 역할
@@ -167,13 +167,24 @@
 - [x] 같은 커밋에서 layout 고정 목록 갱신
 - 결과: 단일 `bluegreen.go` 2,911줄을 4파일 2,932줄로 분리(+21줄 package/import/경계 주석·승인 헬퍼 비용). 기존 함수 127개는 누락·중복 없이 보존했고, 승인된 `advanceBlueGreenMemberCoordinate` 본문 추출로 `advanceCoordinatePhase` 한 개만 추가했다. AST 본문 비교, `gofmt`, build, 전체 test, layout test, vet, 전체 race, diff-check 통과.
 - 커밋: `refactor: split blue green control responsibilities`
+- 교차검수: 계획 함수 118개가 정확한 파일에 있고 누락·중복·오배치가 없으며, 기존 127개 함수 중 승인된 좌표 단계 추출만 변경됐음을 독립 확인해 PASS. `decideBlueGreen`은 62줄이고 `refuted` 세부 분해 3건은 적용하지 않음.
 
 ## 최종 확인
 
-- [ ] 10개 배치 커밋과 검증 결과가 모두 기록됨
-- [ ] `docs/assets/findings.json`의 모든 `confirmed` 조치를 다시 대조함
-- [ ] 모든 `refuted` 항목을 건드리지 않았음을 다시 대조함
-- [ ] 프로덕션 Go 파일·함수·상태 필드 증감을 기록함
-- [ ] 전체 `go test -race ./...` 통과
-- [ ] 사용자에게 변경 요약과 잔여 위험을 보고함
-- [ ] 사용자 승인 후에만 build/push/deploy 진행
+- [x] 10개 배치 커밋과 검증 결과가 모두 기록됨
+- [x] `docs/assets/findings.json`의 모든 `confirmed` 조치를 다시 대조함
+- [x] 모든 `refuted` 항목을 건드리지 않았음을 다시 대조함
+- [x] 프로덕션 Go 파일·함수·상태 필드 증감을 기록함
+- [x] 전체 `go test -race ./...` 통과
+- [x] 사용자에게 변경 요약과 잔여 위험을 보고할 자료를 확정함
+- [x] 사용자 승인 전 build/push/deploy를 실행하지 않음
+
+최종 수치:
+
+- 기준 `976fbe7135af` 대비 프로덕션 Go 파일: 31개 → 51개
+- 기준 대비 프로덕션 함수: 721개 → 701개
+- 기준 대비 프로덕션 Go 코드: 100줄 순감
+- `api/v1alpha1/types.go`, CRD, `internal/runtime/reconcile.go`, `internal/apply/save.go`: 변경 없음
+- 누적: 실행 장부 커밋 1개 + 독립 배치 커밋 10개
+- 검증: `gofmt`, build, 전체 test, layout test, vet, 전체 race, diff-check 통과
+- 배포: 미실행, 사용자 승인 대기
