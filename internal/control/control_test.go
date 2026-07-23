@@ -3091,21 +3091,6 @@ func TestReportMetadataFuncSeparatesSupportFromLifecycleState(t *testing.T) {
 		}
 	})
 
-	t.Run("legacy unsupported migrates silently", func(t *testing.T) {
-		s := writerSnapshot(func(s *observe.Snapshot) {
-			s.RDS.BlueGreen = blueGreenView("AVAILABLE")
-			s.Resource.Status.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
-				DeploymentIdentifier: "bgd-test-1",
-				State:                v1alpha1.BlueGreenMetadataFuncUnsupported,
-			}
-			s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: false}
-		})
-		got := reportMetadataFunc(s)
-		if got == nil || got.Supported == nil || *got.Supported || got.State != "" ||
-			!sameMetadataFuncStatus(*s.Resource.Status.BlueGreen.MetadataFunc, *got) {
-			t.Fatalf("legacy unsupported migration = %+v", got)
-		}
-	})
 }
 
 func TestBlueGreenMetadataFuncDecisionDoesNotRequestImmediate(t *testing.T) {

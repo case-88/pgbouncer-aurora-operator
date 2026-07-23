@@ -1773,14 +1773,14 @@ func requestBlueGreenImmediate(s observe.Snapshot, verdict *BlueGreenVerdict) {
 		verdict.ImmediateAttempt != nil || s.Trigger.RDSImmediate != observe.RDSImmediateNone || greenWriterOpenNow(s, view.TargetWriter) {
 		return
 	}
-	unsupported := false
+	var metadataSupported *bool
 	if s.Resource != nil && s.Resource.Status.BlueGreen.MetadataFunc != nil {
 		metadata := s.Resource.Status.BlueGreen.MetadataFunc
-		unsupported = metadata.DeploymentIdentifier == verdict.DeploymentIdentifier &&
-			(metadata.Supported != nil && !*metadata.Supported ||
-				metadata.State == v1alpha1.BlueGreenMetadataFuncUnsupported)
+		if metadata.DeploymentIdentifier == verdict.DeploymentIdentifier {
+			metadataSupported = metadata.Supported
+		}
 	}
-	if !unsupported {
+	if metadataSupported == nil || *metadataSupported {
 		if !s.Discovery.DiscoveryAttemptedLive() {
 			return
 		}

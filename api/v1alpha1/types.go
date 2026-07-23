@@ -625,7 +625,7 @@ const (
 // BlueGreenMetadataFuncState is the typed result of
 // get_blue_green_fast_switchover_metadata on a paced monitor pass.
 // Absence of MetadataFunc means no check has been recorded yet.
-// +kubebuilder:validation:Enum=Empty;Initiated;InProgress;PostProcessing;Completed;Failed;Unsupported;Error;Other
+// +kubebuilder:validation:Enum=Empty;Initiated;InProgress;PostProcessing;Completed;Failed;Error;Other
 type BlueGreenMetadataFuncState string
 
 const (
@@ -635,9 +635,6 @@ const (
 	BlueGreenMetadataFuncPostProcess BlueGreenMetadataFuncState = "PostProcessing"
 	BlueGreenMetadataFuncCompleted   BlueGreenMetadataFuncState = "Completed"
 	BlueGreenMetadataFuncFailed      BlueGreenMetadataFuncState = "Failed"
-	// BlueGreenMetadataFuncUnsupported is accepted only while old CR status is
-	// migrated to MetadataFunc.Supported=false. New observations never write it.
-	BlueGreenMetadataFuncUnsupported BlueGreenMetadataFuncState = "Unsupported"
 	BlueGreenMetadataFuncError       BlueGreenMetadataFuncState = "Error"
 	BlueGreenMetadataFuncOther       BlueGreenMetadataFuncState = "Other"
 )

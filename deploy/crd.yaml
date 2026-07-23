@@ -5253,7 +5253,6 @@ spec:
                         - PostProcessing
                         - Completed
                         - Failed
-                        - Unsupported
                         - Error
                         - Other
                         type: string

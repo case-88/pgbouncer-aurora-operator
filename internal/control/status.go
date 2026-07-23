@@ -234,16 +234,6 @@ func sameMetadataFuncDeployment(s observe.Snapshot) bool {
 // sameMetadataFuncStatus compares semantic metadata function output while
 // deliberately ignoring its observation timestamp.
 func sameMetadataFuncStatus(a, b v1alpha1.BlueGreenMetadataFuncStatus) bool {
-	if a.State == v1alpha1.BlueGreenMetadataFuncUnsupported {
-		supported := false
-		a.Supported = &supported
-		a.State = ""
-	}
-	if b.State == v1alpha1.BlueGreenMetadataFuncUnsupported {
-		supported := false
-		b.Supported = &supported
-		b.State = ""
-	}
 	return a.DeploymentIdentifier == b.DeploymentIdentifier &&
 		(a.Supported == nil && b.Supported == nil ||
 			a.Supported != nil && b.Supported != nil && *a.Supported == *b.Supported) &&
@@ -494,8 +484,7 @@ func metadataFuncStateLabel(status *v1alpha1.BlueGreenMetadataFuncStatus) string
 	if status == nil {
 		return "Unobserved"
 	}
-	if status.State == v1alpha1.BlueGreenMetadataFuncUnsupported ||
-		status.Supported != nil && !*status.Supported {
+	if status.Supported != nil && !*status.Supported {
 		return "Unsupported"
 	}
 	if status.State == "" {
