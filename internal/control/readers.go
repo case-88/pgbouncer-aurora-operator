@@ -621,12 +621,6 @@ func emptyBoolAsNil(values map[string]bool) map[string]bool {
 	return values
 }
 
-// missingLongEnough is the shared duration gate for confirmed-absence
-// decisions (blue/green coordinate missing confirmation).
-func missingLongEnough(since metav1.Time, now time.Time, required time.Duration) bool {
-	return !since.Time.IsZero() && !now.Before(since.Time) && now.Sub(since.Time) >= required
-}
-
 // rdsDeletingCurrentReaders returns only published members that fresh RDS
 // metadata says are leaving. RDS Success includes a fresh status.rds cache;
 // stale, failed, or skipped metadata never takes this immediate path.

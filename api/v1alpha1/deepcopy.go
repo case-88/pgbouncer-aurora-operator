@@ -475,17 +475,6 @@ func copyStringMapMap(in map[string]map[string]string) map[string]map[string]str
 	return out
 }
 
-func copyInt32Map(in map[string]int32) map[string]int32 {
-	if in == nil {
-		return nil
-	}
-	out := make(map[string]int32, len(in))
-	for k, v := range in {
-		out[k] = v
-	}
-	return out
-}
-
 func copyTimeMap(in map[string]metav1.Time) map[string]metav1.Time {
 	if in == nil {
 		return nil

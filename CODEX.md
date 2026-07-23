@@ -41,15 +41,15 @@
 
 ## 1. 죽은 코드만 삭제
 
-상태: `대기`
+상태: `완료`
 
-- [ ] `api/v1alpha1/deepcopy.go`: `copyInt32Map` 삭제
-- [ ] `internal/apply/workload.go`: `deploymentRenderedMetadataEqual` 삭제
-- [ ] `internal/control/readers.go`: `missingLongEnough` 삭제
-- [ ] `internal/control/bluegreen.go`: 시작 snapshot 함수 앞의 고아 문서 주석만 삭제
-- [ ] `staticcheck U1000` 확정분 외에는 삭제하지 않음
-- 결과:
-- 커밋:
+- [x] `api/v1alpha1/deepcopy.go`: `copyInt32Map` 삭제
+- [x] `internal/apply/workload.go`: `deploymentRenderedMetadataEqual` 삭제
+- [x] `internal/control/readers.go`: `missingLongEnough` 삭제
+- [x] `internal/control/bluegreen.go`: 시작 snapshot 함수 앞의 고아 문서 주석만 삭제
+- [x] `staticcheck U1000` 확정분 외에는 삭제하지 않음
+- 결과: 프로덕션 38줄 순감. `gofmt`, build, 전체 test, layout test, vet, 영향 패키지 race, diff-check 통과. 로컬 `staticcheck` 실행 파일은 없음.
+- 커밋: `refactor: remove confirmed dead code`
 
 ## 2. 테스트 전용 프로덕션 표면 제거
 

@@ -353,18 +353,6 @@ func terminalBlueGreenCompleted(verdict BlueGreenVerdict) bool {
 	return verdict.Phase == v1alpha1.BlueGreenCompleted && verdict.Source == "" && verdict.ReturnMode == ""
 }
 
-// currentBlueGreenStartSnapshot returns a baseline only when both lanes are
-// complete in the same pass; partial facts can never replace a prior baseline.
-
-// buildStartSnapshotLane joins one live SQL role set with that lane's direct
-// monitor facts and rejects the entire lane if any observed member is missing.
-
-// mutableStartSnapshot advances only on a complete changed observation and
-// preserves the old timestamps when the facts are identical or incomplete.
-
-// sameStartSnapshotFacts compares baseline facts while deliberately ignoring
-// lifecycle state and observation/freeze timestamps.
-
 type blueGreenCoordinateLaneView struct {
 	lane              v1alpha1.BlueGreenLane
 	discovery         observe.DiscoveryObservation

@@ -639,15 +639,6 @@ func metadataEqual(current, desired metav1.ObjectMeta) bool {
 		equality.Semantic.DeepEqual(metav1.GetControllerOf(&current), metav1.GetControllerOf(&desired))
 }
 
-// deploymentRenderedMetadataEqual compares only operator-rendered metadata;
-// the controller owner is repaired separately and must not produce this log.
-func deploymentRenderedMetadataEqual(current, desired metav1.ObjectMeta) bool {
-	current.Annotations = copyStringMap(current.Annotations)
-	delete(current.Annotations, deploymentRevisionAnnotation)
-	return equality.Semantic.DeepEqual(current.Labels, desired.Labels) &&
-		equality.Semantic.DeepEqual(current.Annotations, desired.Annotations)
-}
-
 func deploymentAnnotations(desired, current map[string]string) map[string]string {
 	out := copyStringMap(desired)
 	if revision, ok := current[deploymentRevisionAnnotation]; ok {
