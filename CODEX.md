@@ -140,7 +140,7 @@
 
 ## 9. observe DB 연결과 discovery 경계 정리
 
-상태: `구현 완료·교차검수 대기`
+상태: `완료`
 
 - [x] `internal/observe/postgres.go` 신설: credential, DSN, endpoint 조립, dial, `ProbePool`
 - [x] `sql.go`를 `discovery.go`로 이름 변경
@@ -151,21 +151,22 @@
 - [x] 같은 커밋에서 layout 고정 목록 갱신
 - 결과: 기존 `sql.go` 380줄·`monitor.go` 507줄·`observe.go` 1,801줄의 DB/discovery 경계를 `discovery.go` 575줄·`postgres.go` 292줄·`monitor.go` 218줄·`observe.go` 1,625줄로 정리해 핵심 파일 총량은 22줄 순증. `SQLDiscoverer.CheckMetadataFunc`를 필수 계약으로 옮겨 전달 누락을 컴파일 오류로 만들고, manager가 한 `ProbePool`을 discovery metadata와 monitor에 공유한다. topology discovery의 fresh dial, metadata/monitor의 pooled wire, cadence·timeout·재시도 의미는 유지. `gofmt`, build, 전체 test, layout test, vet, observe/runtime race, diff-check 통과.
 - 커밋: `refactor: separate postgres connections from discovery`
+- 교차검수: 프로덕션 `pgx` import 단일화, discovery fresh dial과 metadata/monitor 공유 pool, 필수 인터페이스 배선, target discovery 소유권, monitor probe 전용 경계를 확인해 PASS.
 
 ## 10. Blue/Green 제어 파일 4분할
 
-상태: `대기`
+상태: `구현 완료·교차검수 대기`
 
-- [ ] `bluegreen.go`: 진입, 수명주기, view
-- [ ] `bluegreen_coordinates.go`: 좌표와 역할
-- [ ] `bluegreen_switch.go`: Green 전환, 서빙, 관측, Green reader
-- [ ] `bluegreen_return.go`: 원본 이름 그룹 복귀
-- [ ] `findings.json`의 `submodules[].functions` 목록으로 함수 누락·중복을 검사
-- [ ] `refuted`인 세부 함수의 추가 분해는 하지 않음
-- [ ] `decideBlueGreen` 80줄 이하와 시나리오 소유권 검사를 유지
-- [ ] 같은 커밋에서 layout 고정 목록 갱신
-- 결과:
-- 커밋:
+- [x] `bluegreen.go`: 진입, 수명주기, view, status 투사
+- [x] `bluegreen_coordinates.go`: 좌표와 역할
+- [x] `bluegreen_switch.go`: Green 전환, 서빙, 관측, Green reader
+- [x] `bluegreen_return.go`: 원본 이름 그룹 복귀
+- [x] `findings.json`의 `submodules[].functions` 목록으로 함수 누락·중복을 검사
+- [x] 승인된 `advanceCoordinatePhase` 추출 외 `refuted`인 세부 함수의 추가 분해는 하지 않음
+- [x] `decideBlueGreen` 80줄 이하와 시나리오 소유권 검사를 유지
+- [x] 같은 커밋에서 layout 고정 목록 갱신
+- 결과: 단일 `bluegreen.go` 2,911줄을 4파일 2,932줄로 분리(+21줄 package/import/경계 주석·승인 헬퍼 비용). 기존 함수 127개는 누락·중복 없이 보존했고, 승인된 `advanceBlueGreenMemberCoordinate` 본문 추출로 `advanceCoordinatePhase` 한 개만 추가했다. AST 본문 비교, `gofmt`, build, 전체 test, layout test, vet, 전체 race, diff-check 통과.
+- 커밋: `refactor: split blue green control responsibilities`
 
 ## 최종 확인
 
