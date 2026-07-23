@@ -526,8 +526,9 @@ func TestMergeDiscoveryCacheFreshnessAndLiveFailure(t *testing.T) {
 func TestObserveFastMonitorIncludesControlCandidate(t *testing.T) {
 	monitor := &recordingMonitor{}
 	observer := Observer{
-		Hosts:                  monitor,
-		BlueGreenSwitchTimeout: 7 * time.Minute,
+		Hosts:                        monitor,
+		BlueGreenSwitchTimeout:       7 * time.Minute,
+		BlueGreenSwitchResumeTimeout: 23 * time.Second,
 		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{
 			MonitorDue:     true,
 			MonitorTargets: map[string]string{"db-new": "db-new.example"},
@@ -540,6 +541,9 @@ func TestObserveFastMonitorIncludesControlCandidate(t *testing.T) {
 	}
 	if snapshot.BlueGreenSwitchTimeout != 7*time.Minute {
 		t.Fatalf("blue/green switch timeout = %v", snapshot.BlueGreenSwitchTimeout)
+	}
+	if snapshot.BlueGreenSwitchResumeTimeout != 23*time.Second {
+		t.Fatalf("blue/green switch resume timeout = %v", snapshot.BlueGreenSwitchResumeTimeout)
 	}
 	if monitor.endpoints["db-old"] != "db-old.example" || monitor.endpoints["db-new"] != "db-new.example" {
 		t.Fatalf("fast monitor targets = %v", monitor.endpoints)

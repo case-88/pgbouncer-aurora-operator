@@ -50,11 +50,10 @@ const (
 	blueGreenBlockedWriterGate = "target writer coordinate change is awaiting health and role confirmation"
 )
 
-// resumeGiveUp is how long the hold waits for the green writer to open
-// before releasing anyway — matched to the AWS wrapper's switchover
-// timeout. Waiting clients past this get errors, which beats an unbounded
-// hold.
-const resumeGiveUp = 30 * time.Second
+// DefaultBlueGreenSwitchResumeTimeout is how long an acked hold waits for the
+// Green writer to open before releasing anyway. Waiting clients past this get
+// errors, which beats an unbounded hold.
+const DefaultBlueGreenSwitchResumeTimeout = 30 * time.Second
 
 // DefaultBlueGreenSwitchTimeout is the whole window's hard ceiling, anchored
 // on the actual Green writer publish.
@@ -1529,7 +1528,11 @@ func serveGreen(s observe.Snapshot, health HealthVerdict, roles blueGreenRoles, 
 			return verdict
 		}
 		heldFor := s.Now.Sub(verdict.SwitchedAt)
-		if signals.greenOpen || (!verdict.SwitchedAt.IsZero() && heldFor >= resumeGiveUp) {
+		resumeTimeout := s.BlueGreenSwitchResumeTimeout
+		if resumeTimeout <= 0 {
+			resumeTimeout = DefaultBlueGreenSwitchResumeTimeout
+		}
+		if signals.greenOpen || (!verdict.SwitchedAt.IsZero() && heldFor >= resumeTimeout) {
 			verdict.Target = resumeWriterTarget(s, verdict.Committed)
 			verdict.Phase = v1alpha1.BlueGreenResuming
 			return verdict

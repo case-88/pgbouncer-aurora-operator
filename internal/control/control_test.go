@@ -3570,28 +3570,42 @@ func TestBlueGreenHoldReleasesWhenGreenOpens(t *testing.T) {
 	}
 }
 
-// The hold gives up at 30 seconds even if green never opened: releasing
-// (waiters then error) beats an unbounded pause.
-func TestBlueGreenHoldGivesUpAtThirtySeconds(t *testing.T) {
-	base := func(heldFor time.Duration) observe.Snapshot {
-		return writerSnapshot(func(s *observe.Snapshot) {
-			openWindow(s, "db-1-green.abc.example")
-			s.Published.Writer.Desired.ApplyMode = contract.ApplyModeHold
-			at := metav1.NewTime(s.Now.Add(-heldFor))
-			s.Resource.Status.BlueGreen.SwitchedAt = &at
-			s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
-			// green writer NOT writable (still read-only).
-			s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true, ReadOnly: true}
-			writerPods(s, s.Published.Writer.Desired.DesiredGeneration)
+// The hold gives up at the operator timeout even if green never opened:
+// releasing waiters with errors beats an unbounded pause.
+func TestBlueGreenHoldUsesOperatorResumeTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		timeout       time.Duration
+		inside, after time.Duration
+	}{
+		{name: "default", inside: 29 * time.Second, after: 31 * time.Second},
+		{name: "configured", timeout: 20 * time.Second, inside: 19 * time.Second, after: 21 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := func(heldFor time.Duration) observe.Snapshot {
+				return writerSnapshot(func(s *observe.Snapshot) {
+					s.BlueGreenSwitchResumeTimeout = tc.timeout
+					openWindow(s, "db-1-green.abc.example")
+					s.Published.Writer.Desired.ApplyMode = contract.ApplyModeHold
+					at := metav1.NewTime(s.Now.Add(-heldFor))
+					s.Resource.Status.BlueGreen.SwitchedAt = &at
+					s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
+					// Green writer remains read-only throughout the timeout.
+					s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+					writerPods(s, s.Published.Writer.Desired.DesiredGeneration)
+				})
+			}
+			heldSnapshot := base(tc.inside)
+			held := DecideBlueGreen(heldSnapshot, DecideEvidence(heldSnapshot), DecideHealth(heldSnapshot))
+			if held.Phase != "Holding" || held.Target.Publish {
+				t.Fatalf("inside the timeout the hold must keep holding: %+v", held)
+			}
+			gaveUpSnapshot := base(tc.after)
+			gaveUp := DecideBlueGreen(gaveUpSnapshot, DecideEvidence(gaveUpSnapshot), DecideHealth(gaveUpSnapshot))
+			if gaveUp.Phase != "Resuming" || gaveUp.Target.Desired.ApplyMode != contract.ApplyModeResume {
+				t.Fatalf("past the timeout the hold must give up with a resume: %+v", gaveUp)
+			}
 		})
-	}
-	held := DecideBlueGreen(base(10*time.Second), DecideEvidence(base(10*time.Second)), DecideHealth(base(10*time.Second)))
-	if held.Phase != "Holding" || held.Target.Publish {
-		t.Fatalf("inside 30s the hold must keep holding: %+v", held)
-	}
-	gaveUp := DecideBlueGreen(base(31*time.Second), DecideEvidence(base(31*time.Second)), DecideHealth(base(31*time.Second)))
-	if gaveUp.Phase != "Resuming" || gaveUp.Target.Desired.ApplyMode != contract.ApplyModeResume {
-		t.Fatalf("past 30s the hold must give up with a resume: %+v", gaveUp)
 	}
 }
 

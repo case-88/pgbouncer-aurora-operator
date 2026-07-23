@@ -328,6 +328,9 @@ type Observer struct {
 	// BlueGreenSwitchTimeout is the hard ceiling measured from the actual
 	// Green writer publish. Zero keeps control's default.
 	BlueGreenSwitchTimeout time.Duration
+	// BlueGreenSwitchResumeTimeout bounds how long an acked writer hold waits
+	// for the Green writer to open. Zero keeps control's default.
+	BlueGreenSwitchResumeTimeout time.Duration
 	// RDSRefreshInterval / RDSBlueGreenInterval are the status.rds cache
 	// freshness windows (same flags as the RDS worker's cadence): cache
 	// data older than its window is not trusted as a current fact — the
@@ -340,11 +343,12 @@ type Observer struct {
 // the snapshot as facts, never abort the pass.
 func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Snapshot, error) {
 	s := Snapshot{
-		Now:                    o.Now(),
-		Resource:               cr,
-		DiscoveryInterval:      o.DiscoveryInterval,
-		MonitorInterval:        o.MonitorInterval,
-		BlueGreenSwitchTimeout: o.BlueGreenSwitchTimeout,
+		Now:                          o.Now(),
+		Resource:                     cr,
+		DiscoveryInterval:            o.DiscoveryInterval,
+		MonitorInterval:              o.MonitorInterval,
+		BlueGreenSwitchTimeout:       o.BlueGreenSwitchTimeout,
+		BlueGreenSwitchResumeTimeout: o.BlueGreenSwitchResumeTimeout,
 	}
 	trigger := o.observationTrigger(cr, s.Now)
 	s.Trigger = trigger
@@ -1470,6 +1474,9 @@ type Snapshot struct {
 	// BlueGreenSwitchTimeout is the hard ceiling measured from the actual
 	// Green writer publish. Zero means the control default.
 	BlueGreenSwitchTimeout time.Duration
+	// BlueGreenSwitchResumeTimeout bounds how long an acked writer hold waits
+	// for the Green writer to open. Zero means the control default.
+	BlueGreenSwitchResumeTimeout time.Duration
 	// UpgradeTrigger is set only by the runtime scheduler's startup or cron
 	// path. It is a fact, not a topology verdict.
 	UpgradeTrigger UpgradeTrigger

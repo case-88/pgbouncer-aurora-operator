@@ -49,7 +49,7 @@ func main() {
 	var metadataFuncPreparedInterval, metadataFuncWindowInterval, metadataFuncIdleInterval time.Duration
 	var rdsRefreshInterval, rdsBlueGreenInterval, rdsImmediateInterval, rdsAPITimeout time.Duration
 	var baseInterval, discoveryInterval, discoveryTimeout, monitorInterval, monitorTimeout time.Duration
-	var blueGreenSwitchTimeout time.Duration
+	var blueGreenSwitchTimeout, blueGreenSwitchResumeTimeout time.Duration
 	var statusRefreshInterval time.Duration
 	var watchNamespace, watchNames, rdsAPIRegion, logFormat string
 	var operatorID, leaderElectionID string
@@ -85,6 +85,8 @@ func main() {
 		"fast-switchover metadata check cadence with no blue/green deployment")
 	flag.DurationVar(&blueGreenSwitchTimeout, "bluegreen-switch-timeout", control.DefaultBlueGreenSwitchTimeout,
 		"hard ceiling measured from the actual Green writer publish")
+	flag.DurationVar(&blueGreenSwitchResumeTimeout, "bluegreen-switch-resume-timeout", control.DefaultBlueGreenSwitchResumeTimeout,
+		"maximum time an acknowledged writer hold waits for the Green writer to open")
 	flag.IntVar(&workers, "workers", 4,
 		"per-CR reconcile concurrency (MaxConcurrentReconciles)")
 	flag.StringVar(&watchNamespace, "watch-namespace", "",
@@ -261,16 +263,17 @@ func main() {
 				MetadataFuncIdleInterval:     metadataFuncIdleInterval,
 				Pool:                         observe.NewProbePool(),
 			},
-			RDS:                    rdsDiscovery,
-			Now:                    time.Now,
-			DiscoveryInterval:      discoveryInterval,
-			MonitorInterval:        monitorInterval,
-			BlueGreenSwitchTimeout: blueGreenSwitchTimeout,
-			RDSRefreshInterval:     rdsRefreshInterval,
-			RDSBlueGreenInterval:   rdsBlueGreenInterval,
-			UpgradeTriggers:        scheduler,
-			ObservationTriggers:    scheduler,
-			ManagerSelf:            managerSelf,
+			RDS:                          rdsDiscovery,
+			Now:                          time.Now,
+			DiscoveryInterval:            discoveryInterval,
+			MonitorInterval:              monitorInterval,
+			BlueGreenSwitchTimeout:       blueGreenSwitchTimeout,
+			BlueGreenSwitchResumeTimeout: blueGreenSwitchResumeTimeout,
+			RDSRefreshInterval:           rdsRefreshInterval,
+			RDSBlueGreenInterval:         rdsBlueGreenInterval,
+			UpgradeTriggers:              scheduler,
+			ObservationTriggers:          scheduler,
+			ManagerSelf:                  managerSelf,
 		},
 		Scheduler: scheduler,
 		RDSWorker: rdsWorker,
