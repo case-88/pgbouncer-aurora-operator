@@ -52,8 +52,12 @@ fan-out은 `--monitor-workers-per-cr`으로 제한하며 기본값은 `10`입니
 
 RDS API는 모든 CR에 대해 operator가 관리합니다. 중앙 RDS worker가
 `status.rds` cache를 채우고, immediate reader admission/Blue/Green 확인도
-같은 operator-wide ticket와 timeout 아래 수행합니다. API timeout,
-rate-limit, 실패는 관측 결과이지 topology를 자동 freeze하라는 명령이 아닙니다.
+같은 operator-wide ticket 아래 수행합니다. 현재 판단이 즉시 확인을
+요청하면 같은 reconcile에서 동기 호출하고, 새 사실로 한 번만 다시 판단한
+뒤 최종 Decision만 적용합니다. `--rds-api-immediate-per-second`는
+cluster별 즉시 호출 속도를, `--rds-api-immediate-timeout`은 호출 전체
+제한 시간을 정합니다. API timeout, rate-limit, 실패는 관측 결과이지
+topology를 자동 freeze하라는 명령이 아닙니다.
 
 ## 설치
 
