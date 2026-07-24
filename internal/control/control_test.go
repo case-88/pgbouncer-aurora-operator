@@ -3092,10 +3092,10 @@ func TestBlueGreenPreparedWriterHealthEventRequestsImmediateOnce(t *testing.T) {
 		verdict := DecideBlueGreen(s, DecideEvidence(s), HealthVerdict{
 			Status: map[string]v1alpha1.InstanceHealthStatus{"db-1": unhealthy},
 		})
-		if verdict.Phase != v1alpha1.BlueGreenSwitching ||
-			!verdict.Target.Publish || verdict.Target.Desired.ApplyMode != contract.ApplyModeHold ||
+		if verdict.Phase != v1alpha1.BlueGreenSwitchingResume ||
+			!verdict.Target.Publish || verdict.Target.Desired.ApplyMode != contract.ApplyModeSwitch ||
 			verdict.Observation.RDSImmediate.Scope != observe.RDSImmediateNone {
-			t.Fatalf("the health event and writable Green must publish HOLD in the same pass: %+v", verdict)
+			t.Fatalf("the health event and writable Green must publish the one-shot switch in the same pass: %+v", verdict)
 		}
 	})
 
@@ -3564,9 +3564,9 @@ func TestBlueGreenReturnBlockedWhileMetadataFuncInProgress(t *testing.T) {
 	}
 }
 
-// A writable green writer promotes a blue-write-lock suspected window to a
-// held jump. It does not cold-open a window on its own because a green writer
-// remains writable after a completed switch.
+// A writable green writer promotes an existing pending window with one
+// pause-kill-reload-resume command. It does not cold-open a window on its own
+// because a green writer remains writable after a completed switch.
 func TestBlueGreenGreenWriteOpenPromotesSuspectedWindow(t *testing.T) {
 	// A suspected window is already open (source 1 opened it), and a green
 	// clone answers writable this pass.
@@ -3580,8 +3580,9 @@ func TestBlueGreenGreenWriteOpenPromotesSuspectedWindow(t *testing.T) {
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if !verdict.OwnsWriter || verdict.Committed != "db-1-green.abc.example" ||
-		verdict.Target.Desired.ApplyMode != contract.ApplyModeHold {
-		t.Fatalf("source 2 must use the prepared target and stop at hold: %+v", verdict)
+		verdict.Target.Desired.ApplyMode != contract.ApplyModeSwitch ||
+		verdict.Phase != v1alpha1.BlueGreenSwitchingResume {
+		t.Fatalf("source 2 must use the prepared target in one shot: %+v", verdict)
 	}
 }
 
@@ -3726,17 +3727,18 @@ func TestBlueGreenHoldUsesOperatorResumeTimeout(t *testing.T) {
 	}
 }
 
-// The first command always stops at hold. A writable green writer authorizes
-// the later RESUME generation, never a combined switch-and-resume command.
-func TestBlueGreenAlwaysHoldsWhenGreenAlreadyOpen(t *testing.T) {
+// A Green writer already proven writable makes the initial command a one-shot
+// switch; no separate hold and resume generations are needed.
+func TestBlueGreenUsesOneShotWhenGreenAlreadyOpen(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true} // already writable
 		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
 	})
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Target.Desired.ApplyMode != contract.ApplyModeHold {
-		t.Fatalf("the initial switch must hold before a separate resume: %+v", verdict.Target.Desired)
+	if verdict.Target.Desired.ApplyMode != contract.ApplyModeSwitch ||
+		verdict.Phase != v1alpha1.BlueGreenSwitchingResume {
+		t.Fatalf("the writable Green writer must select the one-shot path: %+v", verdict)
 	}
 }
 
@@ -3757,6 +3759,25 @@ func TestBlueGreenInProgressUsesPreparedTargetImmediately(t *testing.T) {
 	if !verdict.Target.Publish || verdict.Target.Desired.ApplyMode != contract.ApplyModeHold ||
 		verdict.Phase != v1alpha1.BlueGreenSwitching {
 		t.Fatalf("IN_PROGRESS must use the prepared target and switch immediately: %+v", verdict)
+	}
+}
+
+func TestBlueGreenTargetIdentityMismatchCannotUseOneShot(t *testing.T) {
+	s := blueGreenStartSnapshotFixture()
+	prepared := Decide(s)
+	s.Resource.Status = prepared.Report
+	s.Now = s.Now.Add(time.Second)
+	s.BlueGreenTargetMonitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
+		"green-writer": {Err: "probe identity mismatch: expected green-writer, got old-writer"},
+	}}
+	s.BlueGreenCoordinateMonitor = observe.BlueGreenCoordinateMonitorObservation{}
+	s.Monitor = s.SourceMonitor
+	s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenInProgress}
+
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if !verdict.Target.Publish || verdict.Target.Desired.ApplyMode != contract.ApplyModeHold ||
+		verdict.Phase != v1alpha1.BlueGreenSwitching {
+		t.Fatalf("an identity mismatch must keep the initial switch on HOLD: %+v", verdict)
 	}
 }
 
@@ -4284,6 +4305,59 @@ func TestBlueGreenReplayRestoresHoldBeforeResume(t *testing.T) {
 	}
 }
 
+func TestBlueGreenReplayRestoresOneShotSwitch(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		published := s.Published.Writer
+		openWindow(s, "db-1-green.abc.example")
+		s.Resource.Status.BlueGreen.Phase = v1alpha1.BlueGreenSwitchingResume
+		s.Published.Writer = published
+		s.RDS.BlueGreen = blueGreenView(blueGreenInProgress)
+		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
+		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
+	})
+
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if !verdict.Target.Publish || verdict.Target.Desired.ApplyMode != contract.ApplyModeSwitch ||
+		verdict.Phase != v1alpha1.BlueGreenSwitchingResume ||
+		!reflect.DeepEqual(verdict.Target.Desired.BackendHosts, []string{"db-1-green.abc.example"}) {
+		t.Fatalf("a replay must restore the exact one-shot switch: %+v", verdict)
+	}
+}
+
+func TestBlueGreenOneShotWaitsForEveryWriterAck(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.RDS.BlueGreen = blueGreenView(blueGreenInProgress)
+		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
+		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
+	})
+	first := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if first.Phase != v1alpha1.BlueGreenSwitchingResume ||
+		first.Target.Desired.ApplyMode != contract.ApplyModeSwitch {
+		t.Fatalf("fixture must publish the one-shot path: %+v", first)
+	}
+
+	s.Resource.Status.BlueGreen = reportBlueGreen(s, first)
+	s.Published.Writer = observe.RolePublished{Exists: true, Desired: first.Target.Desired}
+	s.Published.Writer.Desired.ContractVersion = 1
+	s.Published.Writer.Desired.DesiredGeneration = 2
+	writerPods(&s, 2, 1)
+	s.Now = s.Now.Add(100 * time.Millisecond)
+
+	pending := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if pending.Phase != v1alpha1.BlueGreenSwitchingResume ||
+		!reflect.DeepEqual(pending.Target.Desired, s.Published.Writer.Desired) {
+		t.Fatalf("one missing ack must preserve the exact one-shot: %+v", pending)
+	}
+
+	writerPods(&s, 2, 2)
+	acked := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if acked.Phase != v1alpha1.BlueGreenSettling ||
+		acked.Target.Desired.ApplyMode != contract.ApplyModeReload ||
+		!reflect.DeepEqual(acked.Target.Desired.BackendHosts, []string{"db-1-green.abc.example"}) {
+		t.Fatalf("all writer acks must spend the one-shot once: %+v", acked)
+	}
+}
+
 // A published resume stays on the wire until acked, then
 // normalizes to a plain reload on the committed coordinate.
 func TestBlueGreenResumeNormalizesOnlyAfterAck(t *testing.T) {
@@ -4527,10 +4601,10 @@ func TestBlueGreenJumpsFromDurableGreenOnSkippedPass(t *testing.T) {
 	rebuildCompatibilityMonitor(&s)
 
 	decision := Decide(s)
-	if decision.Report.BlueGreen.Phase != v1alpha1.BlueGreenSwitching ||
-		decision.Writer.Desired.ApplyMode != contract.ApplyModeHold ||
+	if decision.Report.BlueGreen.Phase != v1alpha1.BlueGreenSwitchingResume ||
+		decision.Writer.Desired.ApplyMode != contract.ApplyModeSwitch ||
 		!decision.Writer.Publish {
-		t.Fatalf("the prepared physical evidence must publish one HOLD on a skipped pass: %+v", decision)
+		t.Fatalf("the prepared writable Green must publish one switch on a skipped pass: %+v", decision)
 	}
 }
 

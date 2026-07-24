@@ -5245,6 +5245,7 @@ spec:
                     - Suspected
                     - Confirmed
                     - Switching
+                    - SwitchingResume
                     - Holding
                     - Resuming
                     - Waiting

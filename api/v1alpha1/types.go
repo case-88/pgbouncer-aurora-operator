@@ -562,19 +562,20 @@ const (
 )
 
 // BlueGreenPhase is the blue/green scenario's display vocabulary.
-// +kubebuilder:validation:Enum=Prepared;Suspected;Confirmed;Switching;Holding;Resuming;Waiting;Settling;Completed
+// +kubebuilder:validation:Enum=Prepared;Suspected;Confirmed;Switching;SwitchingResume;Holding;Resuming;Waiting;Settling;Completed
 type BlueGreenPhase string
 
 const (
-	BlueGreenPrepared  BlueGreenPhase = "Prepared"
-	BlueGreenSuspected BlueGreenPhase = "Suspected"
-	BlueGreenConfirmed BlueGreenPhase = "Confirmed"
-	BlueGreenSwitching BlueGreenPhase = "Switching"
-	BlueGreenHolding   BlueGreenPhase = "Holding"
-	BlueGreenResuming  BlueGreenPhase = "Resuming"
-	BlueGreenWaiting   BlueGreenPhase = "Waiting"
-	BlueGreenSettling  BlueGreenPhase = "Settling"
-	BlueGreenCompleted BlueGreenPhase = "Completed"
+	BlueGreenPrepared        BlueGreenPhase = "Prepared"
+	BlueGreenSuspected       BlueGreenPhase = "Suspected"
+	BlueGreenConfirmed       BlueGreenPhase = "Confirmed"
+	BlueGreenSwitching       BlueGreenPhase = "Switching"
+	BlueGreenSwitchingResume BlueGreenPhase = "SwitchingResume"
+	BlueGreenHolding         BlueGreenPhase = "Holding"
+	BlueGreenResuming        BlueGreenPhase = "Resuming"
+	BlueGreenWaiting         BlueGreenPhase = "Waiting"
+	BlueGreenSettling        BlueGreenPhase = "Settling"
+	BlueGreenCompleted       BlueGreenPhase = "Completed"
 )
 
 // BlueGreenReturnMode is the durable command that survives between deciding

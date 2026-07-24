@@ -31,8 +31,12 @@ func advancePendingSwitch(s observe.Snapshot, evidence EvidenceVerdict, view obs
 // replayGreenSwitch restores a committed one-shot when a crash happened after
 // the checkpoint but before the route was published.
 func replayGreenSwitch(s observe.Snapshot, roles blueGreenRoles, verdict BlueGreenVerdict) BlueGreenVerdict {
-	verdict.Target = holdWriterTarget(s, verdict.Committed)
-	verdict.Phase = v1alpha1.BlueGreenSwitching
+	if verdict.Phase == v1alpha1.BlueGreenSwitchingResume {
+		verdict.Target = switchWriterTarget(s, verdict.Committed)
+	} else {
+		verdict.Target = holdWriterTarget(s, verdict.Committed)
+		verdict.Phase = v1alpha1.BlueGreenSwitching
+	}
 	if roles.Certain {
 		verdict.Reader = greenReaderTarget(s, roles, verdict.Coordinates)
 	}
@@ -134,7 +138,9 @@ func serveGreen(s observe.Snapshot, health HealthVerdict, roles blueGreenRoles, 
 	case contract.ApplyModeSwitch:
 		if !acked {
 			verdict.Target = keepPublished(s.Published.Writer)
-			verdict.Phase = v1alpha1.BlueGreenSwitching
+			if verdict.Phase != v1alpha1.BlueGreenSwitchingResume {
+				verdict.Phase = v1alpha1.BlueGreenSwitching
+			}
 			return verdict
 		}
 		// The acked switch is spent: it stays on the wire as the record of
@@ -443,10 +449,13 @@ func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.Bl
 		return verdict
 	}
 
-	// The first command always stops at hold. Green writable authorizes a
-	// separate RESUME generation only after every writer Pod applied this
-	// PAUSE-KILL-RELOAD command.
-	verdict.Target = holdWriterTarget(s, coordinate)
+	if greenWriterOpenNow(s, roles.TargetWriter) {
+		verdict.Target = switchWriterTarget(s, coordinate)
+		verdict.Phase = v1alpha1.BlueGreenSwitchingResume
+	} else {
+		verdict.Target = holdWriterTarget(s, coordinate)
+		verdict.Phase = v1alpha1.BlueGreenSwitching
+	}
 	// The readers follow to their green coordinates (health-gated:
 	// a confirmed-Unhealthy green reader never enters the list) with the
 	// plain reload, never pause/kill/hold. With no resolvable green reader
@@ -458,7 +467,6 @@ func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.Bl
 		verdict.Reader = keepPublished(s.Published.Reader)
 	}
 
-	verdict.Phase = v1alpha1.BlueGreenSwitching
 	verdict.CommittedWriter = roles.TargetWriter
 	verdict.Committed = coordinate
 	verdict.SwitchedAt = s.Now

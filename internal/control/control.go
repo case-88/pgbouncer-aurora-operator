@@ -486,6 +486,8 @@ func blueGreenTransitionReason(phase v1alpha1.BlueGreenPhase) string {
 		return "blue/green switch is confirmed"
 	case v1alpha1.BlueGreenSwitching:
 		return "blue/green backends are switching"
+	case v1alpha1.BlueGreenSwitchingResume:
+		return "blue/green backends are switching and resuming"
 	case v1alpha1.BlueGreenHolding:
 		return "blue/green writer is held"
 	case v1alpha1.BlueGreenResuming:

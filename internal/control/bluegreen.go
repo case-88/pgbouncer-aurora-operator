@@ -356,9 +356,13 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 		return startBlueGreen(s, health, view, roles, prior, deploymentID, signals, coordinates)
 	}
 
+	phase := prior.Phase
+	if phase == "" {
+		phase = v1alpha1.BlueGreenHolding
+	}
 	verdict := BlueGreenVerdict{
 		OwnsWriter: true, OwnsReader: true, Reader: keepPublished(s.Published.Reader),
-		Phase: v1alpha1.BlueGreenHolding, Source: prior.Source,
+		Phase: phase, Source: prior.Source,
 		Committed: prior.CommittedCoordinate, ReturnMode: prior.ReturnMode,
 		BlockedReason: prior.BlockedReason, Coordinates: coordinates, Tick: tickWindow,
 	}

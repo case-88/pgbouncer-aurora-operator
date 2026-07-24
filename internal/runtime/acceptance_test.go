@@ -1481,15 +1481,11 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 	assertOrdinarySuppressed("initial-sql-jump")
 	writer, _ := h.publishedDesired("writer")
 	reader, _ := h.publishedDesired("reader")
-	h.setWriterPodAck(writer.DesiredGeneration)
-	h.setReaderPodAck(reader.DesiredGeneration)
-	h.reconcile("initial-resume")
-	record("initial-resume")
-	writer, _ = h.publishedDesired("writer")
-	if writer.ApplyMode != contract.ApplyModeResume {
-		t.Fatalf("the acked hold must publish a separate resume: %+v", writer)
+	if writer.ApplyMode != contract.ApplyModeSwitch {
+		t.Fatalf("a writable target writer must publish the one-shot switch: %+v", writer)
 	}
 	h.setWriterPodAck(writer.DesiredGeneration)
+	h.setReaderPodAck(reader.DesiredGeneration)
 	h.reconcile("initial-normalize")
 	record("initial-normalize")
 	assertOrdinarySuppressed("initial-normalize")
@@ -1628,9 +1624,9 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 	// Green set, one add, the target writer handoff (which also sheds the
 	// unhealthy g-1 — the SQL unlisting alone published nothing), and source
 	// return. The writer's spent one-shots stay on the wire, so its only
-	// plain reload is the source return; the initial hold has one separate
-	// resume generation.
-	if counts["writer"].destructive != 2 || counts["writer"].reload != 1 || counts["writer"].other != 1 ||
+	// plain reload is the source return; the initial writable writer uses one
+	// switch-resume generation without a separate resume.
+	if counts["writer"].destructive != 2 || counts["writer"].reload != 1 || counts["writer"].other != 0 ||
 		counts["reader"].destructive != 0 || counts["reader"].reload != 4 || counts["reader"].other != 0 {
 		t.Fatalf("unexpected Blue/Green generation counts: writer=%+v reader=%+v", counts["writer"], counts["reader"])
 	}
@@ -1993,13 +1989,10 @@ func TestAcceptanceBlueGreenWindowBeatsConcurrentFailover(t *testing.T) {
 	}, time.Unix(1752300001, 0))
 	h.reconcile("jump") // source 2 open -> switch to green, committed
 	jumped, _ := h.publishedDesired("writer")
-	h.setWriterPodAck(jumped.DesiredGeneration)
-	h.reconcile("resume")
-	resumed, _ := h.publishedDesired("writer")
-	if resumed.ApplyMode != contract.ApplyModeResume {
-		t.Fatalf("the acked hold must publish a separate resume: %+v", resumed)
+	if jumped.ApplyMode != contract.ApplyModeSwitch {
+		t.Fatalf("a writable target writer must publish the one-shot switch: %+v", jumped)
 	}
-	h.setWriterPodAck(resumed.DesiredGeneration)
+	h.setWriterPodAck(jumped.DesiredGeneration)
 	h.reconcile("normalize") // serving green
 	writer, _ := h.publishedDesired("writer")
 	if writer.BackendHosts[0] != "192.0.2.10" {
@@ -2037,13 +2030,10 @@ func TestAcceptanceSourceReturnRequiresBothSourcesComplete(t *testing.T) {
 	}, time.Unix(1752300001, 0))
 	h.reconcile("jump")
 	jumped, _ := h.publishedDesired("writer")
-	h.setWriterPodAck(jumped.DesiredGeneration)
-	h.reconcile("resume")
-	resumed, _ := h.publishedDesired("writer")
-	if resumed.ApplyMode != contract.ApplyModeResume {
-		t.Fatalf("the acked hold must publish a separate resume: %+v", resumed)
+	if jumped.ApplyMode != contract.ApplyModeSwitch {
+		t.Fatalf("a writable target writer must publish the one-shot switch: %+v", jumped)
 	}
-	h.setWriterPodAck(resumed.DesiredGeneration)
+	h.setWriterPodAck(jumped.DesiredGeneration)
 	h.reconcile("normalize")
 	world.monitor.Hosts["db-1-green"] = observe.HostCheck{
 		Reachable: true, Identity: "db-1-green", Address: "192.0.2.10", Port: 5432, AddressVerified: true,
