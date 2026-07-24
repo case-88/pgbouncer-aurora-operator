@@ -393,7 +393,10 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	// The synchronous RDS lane runs only from control's one-shot request.
 	// Merely having an open window never spends AWS calls.
 	if o.RDS != nil && trigger.RDSImmediate != RDSImmediateNone {
-		s = o.ObserveImmediate(ctx, cr, s, trigger.RDSImmediate)
+		s, _ = o.ObserveImmediate(ctx, cr, s, RDSImmediateLaneRequest{
+			ObservationLaneRequest: ObservationLaneRequest{NotBefore: s.Now},
+			Scope:                  trigger.RDSImmediate,
+		})
 	}
 	if o.Hosts != nil && trigger.MonitorDue {
 		s.SourceMonitor = <-monitorDone
@@ -427,7 +430,12 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 			s.Published = published
 		}
 	}
-	o.observeReaderAdmissionRDS(ctx, cr, &s)
+	if o.Client != nil {
+		s.ReaderAdmissionDue = readerAdmissionNeedsImmediate(s)
+		if s.ReaderAdmissionDue && s.RDS.Immediate {
+			s.RDS.ReaderAdmission = true
+		}
+	}
 	if o.Client != nil {
 		// Kubernetes read failures are facts, not aborts: the
 		// error lands on the observation and control holds unsafe mutations.
@@ -443,15 +451,44 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	return s, nil
 }
 
-// ObserveImmediate adds one ticketed RDS answer to an existing pass. Runtime
-// uses it for a due-now control request before applying the final decision.
-func (o Observer) ObserveImmediate(ctx context.Context, cr *v1alpha1.PgBouncerAurora, s Snapshot, scope RDSImmediateScope) Snapshot {
-	if o.RDS == nil || scope == RDSImmediateNone {
-		return s
+// ObserveImmediate coalesces a due control request with reader admission and
+// adds at most one ticketed RDS answer to the current pass.
+func (o Observer) ObserveImmediate(
+	ctx context.Context,
+	cr *v1alpha1.PgBouncerAurora,
+	s Snapshot,
+	control RDSImmediateLaneRequest,
+) (Snapshot, bool) {
+	if s.RDS.Immediate {
+		return s, false
 	}
-	s.Trigger.RDSImmediate = scope
-	s.RDS = o.mergeImmediateRDS(cr, o.RDS.ObserveImmediate(ctx, cr, scope), s.Now)
-	return s
+	controlDue := !control.NotBefore.IsZero() && !control.NotBefore.After(s.Now)
+	request := RDSImmediateLaneRequest{}
+	if controlDue {
+		request = control
+	}
+	if s.ReaderAdmissionDue {
+		request = request.Merge(RDSImmediateLaneRequest{
+			ObservationLaneRequest: ObservationLaneRequest{NotBefore: s.Now},
+			Scope:                  RDSImmediateCore,
+		})
+	}
+	if o.RDS == nil || request.Scope == RDSImmediateNone ||
+		request.NotBefore.IsZero() || request.NotBefore.After(s.Now) {
+		return s, false
+	}
+	s.Trigger.RDSImmediate = request.Scope
+	result := o.RDS.ObserveImmediate(ctx, cr, request.Scope)
+	result.Immediate = true
+	result.ImmediateScope = request.Scope
+	s.RDS = o.mergeImmediateRDS(cr, result, s.Now)
+	if s.ReaderAdmissionDue {
+		s.RDS.ReaderAdmission = true
+		if !controlDue {
+			s.RDS.Immediate = false
+		}
+	}
+	return s, true
 }
 
 func (o Observer) observationTrigger(cr *v1alpha1.PgBouncerAurora, now time.Time) ObservationTrigger {
@@ -475,25 +512,10 @@ func copyStringMap(in map[string]string) map[string]string {
 	return out
 }
 
-// observeReaderAdmissionRDS asks for one immediate control-plane view only after
-// discovery and monitor observed a healthy, not-yet-published reader. Observe
-// owns this bounded read; control receives only the resulting fact.
-func (o Observer) observeReaderAdmissionRDS(ctx context.Context, cr *v1alpha1.PgBouncerAurora, s *Snapshot) {
-	if o.Client == nil || !readerAdmissionNeedsImmediate(*s) {
-		return
-	}
-	if o.RDS == nil {
-		return
-	}
-	result := o.RDS.ObserveImmediate(ctx, cr, RDSImmediateCore)
-	result.Immediate = false
-	result.ReaderAdmission = true
-	s.RDS = o.mergeRDSCache(cr, result, s.Now)
-}
-
 // readerAdmissionNeedsImmediate is an observation scheduling fact, deliberately
 // narrower than control's membership predicate. It identifies a new healthy
-// discovery member only; control still decides whether it may join.
+// discovery member only; runtime merges it with any control request before one
+// shared current-pass call.
 func readerAdmissionNeedsImmediate(s Snapshot) bool {
 	if s.Published.Err != "" || !s.Discovery.DiscoveryLive() || !s.Monitor.Ran {
 		return false
@@ -1338,8 +1360,11 @@ type Snapshot struct {
 	BlueGreenCoordinateMonitor BlueGreenCoordinateMonitorObservation
 	Monitor                    MonitorObservation
 	RDS                        RDSObservation
-	Workloads                  WorkloadObservation
-	Published                  PublishedObservation
+	// ReaderAdmissionDue adds Core metadata to this pass's single immediate
+	// request. It is an ephemeral observation fact, never durable status.
+	ReaderAdmissionDue bool
+	Workloads          WorkloadObservation
+	Published          PublishedObservation
 }
 
 // ManagerSelfObservation describes the leader manager Pod that currently owns

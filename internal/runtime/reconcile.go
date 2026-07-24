@@ -106,9 +106,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// Control may ask for one due-now RDS fact. Consume that generic request
 	// synchronously and decide once more; only the final decision is applied.
 	decision := control.Decide(snapshot)
-	if request := decision.Observation.RDSImmediate; r.Observer.RDS != nil &&
-		laneDue(request.ObservationLaneRequest, snapshot.Now) {
-		snapshot = r.Observer.ObserveImmediate(ctx, cr, snapshot, request.Scope)
+	if next, observed := r.Observer.ObserveImmediate(ctx, cr, snapshot, decision.Observation.RDSImmediate); observed {
+		snapshot = next
 		decision = control.Decide(snapshot)
 	}
 	reconcileLogger := log.FromContext(ctx)

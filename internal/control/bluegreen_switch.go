@@ -321,7 +321,7 @@ func setBlueGreenID(s observe.Snapshot, verdict *BlueGreenVerdict) {
 		attempt := *prior.ImmediateAttempt
 		verdict.ImmediateAttempt = &attempt
 	}
-	if s.Trigger.RDSImmediate != observe.RDSImmediateNone && verdict.ImmediateAttempt != nil {
+	if s.Trigger.RDSImmediate == observe.RDSImmediateBlueGreen && verdict.ImmediateAttempt != nil {
 		if s.RDS.Immediate {
 			verdict.ImmediateAttempt.Outcome = immediateOutcome(s.RDS.Outcome)
 		} else {
@@ -358,7 +358,7 @@ const terminalRDSPollInterval = 30 * time.Second
 func requestTerminalRDS(s observe.Snapshot, verdict *BlueGreenVerdict) {
 	if verdict == nil || verdict.DeploymentIdentifier == "" || verdict.Committed == "" ||
 		verdict.Phase != v1alpha1.BlueGreenSettling || verdict.ReturnMode != "" ||
-		verdict.CompletionSource != "" || s.Trigger.RDSImmediate != observe.RDSImmediateNone {
+		verdict.CompletionSource != "" || s.Trigger.RDSImmediate == observe.RDSImmediateBlueGreen {
 		return
 	}
 	check, _, produced := liveMetadataFuncCheck(s)
@@ -384,7 +384,7 @@ func requestTerminalRDS(s observe.Snapshot, verdict *BlueGreenVerdict) {
 func requestBlueGreenImmediate(s observe.Snapshot, verdict *BlueGreenVerdict) {
 	view := greenView(s)
 	if verdict == nil || !verdict.Suspected || verdict.DeploymentIdentifier == "" ||
-		verdict.ImmediateAttempt != nil || s.Trigger.RDSImmediate != observe.RDSImmediateNone || greenWriterOpenNow(s, view.TargetWriter) {
+		verdict.ImmediateAttempt != nil || s.Trigger.RDSImmediate == observe.RDSImmediateBlueGreen || greenWriterOpenNow(s, view.TargetWriter) {
 		return
 	}
 	var metadataSupported *bool

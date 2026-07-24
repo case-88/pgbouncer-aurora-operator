@@ -7333,6 +7333,18 @@ func TestBlueGreenBlueDNSAnswerNeverStartsReturn(t *testing.T) {
 func TestBlueGreenSettlingPollsRDSWhenMetadataFuncAbstains(t *testing.T) {
 	s := servingGreenCoordinateFixture(t)
 	s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: false}
+	corePass := s
+	corePass.Trigger.RDSImmediate = observe.RDSImmediateCore
+	corePass.RDS = observe.RDSObservation{
+		Outcome:        observe.RDSOutcomeSuccess,
+		Immediate:      true,
+		ImmediateScope: observe.RDSImmediateCore,
+	}
+	coreVerdict := DecideBlueGreen(corePass, DecideEvidence(corePass), DecideHealth(corePass))
+	if coreVerdict.Observation.RDSImmediate.Scope != observe.RDSImmediateBlueGreen {
+		t.Fatalf("a Core immediate must not consume the future Blue/Green poll: %+v", coreVerdict.Observation.RDSImmediate)
+	}
+
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Observation.RDSImmediate.Scope != observe.RDSImmediateBlueGreen {
 		t.Fatalf("a settling window with a silent metadata function must poll RDS for the terminal state: %+v", verdict.Observation.RDSImmediate)

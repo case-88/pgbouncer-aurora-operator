@@ -1988,7 +1988,7 @@ func newReaderAdmissionObserver(t *testing.T, rds ImmediateRDSObserver, now time
 	}, cr
 }
 
-func TestObserveReaderAdmissionRefreshesMissingMetadata(t *testing.T) {
+func TestObserveReaderAdmissionDefersOneSharedImmediate(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	rds := &readerAdmissionRDS{
 		admission: RDSObservation{Outcome: RDSOutcomeSuccess, Instances: map[string]RDSInstance{
@@ -2000,11 +2000,9 @@ func TestObserveReaderAdmissionRefreshesMissingMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("observe: %v", err)
 	}
-	if rds.admissionCalls != 1 || !s.RDS.ReaderAdmission || s.RDS.Outcome != RDSOutcomeSuccess {
-		t.Fatalf("healthy new reader must trigger one immediate metadata observation: calls=%d rds=%+v", rds.admissionCalls, s.RDS)
-	}
-	if s.RDS.Instances["db-2"].Status != "deleting" {
-		t.Fatalf("immediate metadata must replace the stale RDS fact: %+v", s.RDS)
+	if rds.admissionCalls != 0 || !s.ReaderAdmissionDue {
+		t.Fatalf("healthy new reader must defer one shared immediate request: calls=%d due=%t rds=%+v",
+			rds.admissionCalls, s.ReaderAdmissionDue, s.RDS)
 	}
 }
 
@@ -2022,8 +2020,9 @@ func TestObserveReaderAdmissionSkipsImmediateWhenFreshOrFailed(t *testing.T) {
 		if err != nil {
 			t.Fatalf("observe: %v", err)
 		}
-		if rds.admissionCalls != 0 || !s.RDS.FromCache {
-			t.Fatalf("fresh cache must avoid reader-admission immediate call: calls=%d rds=%+v", rds.admissionCalls, s.RDS)
+		if rds.admissionCalls != 0 || s.ReaderAdmissionDue || !s.RDS.FromCache {
+			t.Fatalf("fresh cache must avoid reader-admission immediate request: calls=%d due=%t rds=%+v",
+				rds.admissionCalls, s.ReaderAdmissionDue, s.RDS)
 		}
 	})
 
@@ -2032,12 +2031,44 @@ func TestObserveReaderAdmissionSkipsImmediateWhenFreshOrFailed(t *testing.T) {
 			admission: RDSObservation{Outcome: RDSOutcomeTimeout, Err: "deadline"},
 		}
 		observer, cr := newReaderAdmissionObserver(t, rds, now)
+		observer.ObservationTriggers = &oneShotObservationTrigger{trigger: ObservationTrigger{
+			DiscoveryDue: true,
+			MonitorDue:   true,
+			RDSImmediate: RDSImmediateCore,
+		}}
 		s, err := observer.Observe(context.Background(), cr)
 		if err != nil {
 			t.Fatalf("observe: %v", err)
 		}
-		if rds.admissionCalls != 1 || s.RDS.Outcome != RDSOutcomeTimeout {
-			t.Fatalf("a failed admission RDS call must not retry in the same pass: calls=%d rds=%+v", rds.admissionCalls, s.RDS)
+		if rds.admissionCalls != 1 || s.ReaderAdmissionDue || s.RDS.Outcome != RDSOutcomeTimeout {
+			t.Fatalf("a failed immediate call must not request admission again: calls=%d due=%t rds=%+v",
+				rds.admissionCalls, s.ReaderAdmissionDue, s.RDS)
+		}
+	})
+
+	t.Run("scheduled denial is still the only attempt", func(t *testing.T) {
+		rds := &readerAdmissionRDS{admission: RDSObservation{Outcome: RDSOutcomeSkipped}}
+		observer, cr := newReaderAdmissionObserver(t, rds, now)
+		observer.ObservationTriggers = &oneShotObservationTrigger{trigger: ObservationTrigger{
+			DiscoveryDue: true,
+			MonitorDue:   true,
+			RDSImmediate: RDSImmediateCore,
+		}}
+		s, err := observer.Observe(context.Background(), cr)
+		if err != nil {
+			t.Fatalf("observe: %v", err)
+		}
+		if rds.admissionCalls != 1 || !s.RDS.Immediate || !s.RDS.ReaderAdmission {
+			t.Fatalf("scheduled denial must remain the one shared attempt: calls=%d rds=%+v",
+				rds.admissionCalls, s.RDS)
+		}
+		next, observed := observer.ObserveImmediate(context.Background(), cr, s, RDSImmediateLaneRequest{
+			ObservationLaneRequest: ObservationLaneRequest{NotBefore: now},
+			Scope:                  RDSImmediateBlueGreen,
+		})
+		if observed || rds.admissionCalls != 1 || next.RDS.Outcome != RDSOutcomeSkipped {
+			t.Fatalf("the same pass retried after a scheduled denial: observed=%t calls=%d rds=%+v",
+				observed, rds.admissionCalls, next.RDS)
 		}
 	})
 }

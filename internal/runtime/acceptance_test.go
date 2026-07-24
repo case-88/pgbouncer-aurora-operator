@@ -1065,6 +1065,12 @@ func TestAcceptanceDueImmediateRDSIsConsumedBeforeApply(t *testing.T) {
 		Reachable: true, ReadOnly: true, Identity: "db-1-green",
 		Address: "192.0.2.10", Port: 5432, AddressVerified: true,
 	}
+	world.discovery.Readers = append(world.discovery.Readers, "db-3")
+	world.discovery.Endpoints["db-3"] = "db-3.example"
+	world.monitor.Hosts["db-3"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	world.rds.Instances = map[string]observe.RDSInstance{
+		"db-3": {Endpoint: "db-3.example", Port: 5432, Status: "deleting"},
+	}
 	world.rds.BlueGreen.Status = "SWITCHOVER_IN_PROGRESS"
 
 	h.reconcile("request-and-consume-immediate")
@@ -1080,6 +1086,12 @@ func TestAcceptanceDueImmediateRDSIsConsumedBeforeApply(t *testing.T) {
 	}
 	if status := h.status().BlueGreen; status.Phase != v1alpha1.BlueGreenSwitching {
 		t.Fatalf("same-pass immediate result was not consumed before apply: %+v", status)
+	}
+	reader, _ := h.publishedDesired("reader")
+	for _, host := range reader.BackendHosts {
+		if host == "db-3.example" {
+			t.Fatalf("coalesced Blue/Green metadata admitted deleting reader: %+v", reader)
+		}
 	}
 }
 
