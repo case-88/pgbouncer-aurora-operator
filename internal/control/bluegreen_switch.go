@@ -26,12 +26,10 @@ func advancePendingSwitch(s observe.Snapshot, evidence EvidenceVerdict, view obs
 		verdict.Phase = v1alpha1.BlueGreenConfirmed
 		return verdict
 	}
-	if preserveSuspectedWithoutWriterMonitor(prior, s, view) {
-		verdict.Suspected = true
-		verdict.Phase = v1alpha1.BlueGreenSuspected
-		return verdict
-	}
-	if blueWriteLocked(s) || blueSourceOutageObserved(s, roles) {
+	lockState := blueWriteLockState(s, roles, verdict.Coordinates)
+	if !signals.sourceMoved && blueGreenPresence(view) != blueGreenDeploymentAbsent &&
+		(lockState == blueWriteLockLocked ||
+			lockState == blueWriteLockUnchecked && (signals.sourceDown || prior.Phase == v1alpha1.BlueGreenSuspected)) {
 		verdict.Source = updateSourceWriter(s, evidence, verdict.Source)
 		verdict.Suspected = true
 		verdict.Phase = v1alpha1.BlueGreenSuspected
@@ -203,10 +201,10 @@ func blueGreenObservationRequest(s observe.Snapshot, verdict BlueGreenVerdict) O
 		request.TargetDiscovery = observationLane(s.Now, steadyDiscoveryInterval(s))
 	}
 	if (verdict.Phase == v1alpha1.BlueGreenPrepared || verdict.Phase == v1alpha1.BlueGreenSuspected) &&
-		addSourceMonitorTargets(s, &request) {
+		addSourceMonitorTargets(verdict.Coordinates, &request) {
 		return request
 	}
-	if completionObserved && addSourceMonitorTargets(s, &request) {
+	if completionObserved {
 		addClusterWriterProbe(s, &request)
 		return request
 	}
@@ -278,21 +276,22 @@ func blueGreenCompletionObserved(s observe.Snapshot, verdict BlueGreenVerdict) b
 		(view.Status == blueGreenCompleted || !view.Exists)
 }
 
-// addSourceMonitorTargets adds the durable source writer and readers to the monitor request.
-func addSourceMonitorTargets(s observe.Snapshot, request *ObservationRequest) bool {
-	if s.Resource == nil || request == nil {
+// addSourceMonitorTargets keeps physical source addresses observable after
+// mutable cluster endpoints begin resolving to Green.
+func addSourceMonitorTargets(coordinates *v1alpha1.BlueGreenCoordinateSetStatus, request *ObservationRequest) bool {
+	if coordinates == nil || request == nil {
 		return false
 	}
-	checkpoint := s.Resource.Status.Topology.LastDiscovery
-	if checkpoint.Writer == "" || checkpoint.Endpoints[checkpoint.Writer] == "" {
-		return false
-	}
-	request.Monitor.Targets = map[string]string{checkpoint.Writer: checkpoint.Endpoints[checkpoint.Writer]}
-	for _, name := range checkpoint.Readers {
-		if endpoint := checkpoint.Endpoints[name]; name != "" && endpoint != "" {
-			request.Monitor.Targets[name] = endpoint
+	targets := map[string]string{}
+	for _, member := range coordinates.Members {
+		if member.Lane == v1alpha1.BlueGreenLaneSource && member.ObservedLabel != "" && member.Address != "" {
+			targets[member.ObservedLabel] = member.Address
 		}
 	}
+	if len(targets) == 0 {
+		return false
+	}
+	request.Monitor.Targets = targets
 	return true
 }
 
