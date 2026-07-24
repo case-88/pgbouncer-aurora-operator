@@ -121,8 +121,6 @@ type blueGreenSignals struct {
 	claimed      bool
 	failed       bool
 	completed    bool
-	sourceDown   bool
-	sourceMoved  bool
 }
 
 // classifyMetadataFunc is the single vocabulary boundary shared by decision
@@ -356,7 +354,7 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	if deploymentID == "" {
 		deploymentID = prior.DeploymentIdentifier
 	}
-	signals := checkBlueGreen(s, evidence, health, view, roles, prior, deploymentID)
+	signals := checkBlueGreen(s, view, roles, prior, deploymentID)
 	if prior.Source == "" {
 		return startBlueGreen(s, view, roles, prior, deploymentID, signals, coordinates)
 	}
@@ -414,7 +412,7 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 }
 
 // checkBlueGreen reads lifecycle signals without choosing a route.
-func checkBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health HealthVerdict, view observe.BlueGreenObservation, roles blueGreenRoles, prior v1alpha1.BlueGreenStatus, deploymentID string) blueGreenSignals {
+func checkBlueGreen(s observe.Snapshot, view observe.BlueGreenObservation, roles blueGreenRoles, prior v1alpha1.BlueGreenStatus, deploymentID string) blueGreenSignals {
 	metadata := currentMetadataFuncLifecycle(s, deploymentID)
 	immediateRDS := sameDeploymentImmediateRDS(s, view, prior)
 	greenOpen := greenWriterOpenNow(s, roles.TargetWriter)
@@ -422,22 +420,11 @@ func checkBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health HealthV
 		metadata.State == v1alpha1.BlueGreenMetadataFuncPostProcess ||
 		(!metadata.Authoritative && immediateRDS && view.Exists &&
 			(view.Status == blueGreenInProgress || view.Status == blueGreenPostProcessing))
-	sourceDown := len(roles.Groups.Writer.Blue) == 1 && health.Unhealthy(s, roles.Groups.Writer.Blue[0])
-	for _, name := range roles.Groups.Reader.Blue {
-		if !health.Unhealthy(s, name) {
-			sourceDown = false
-			break
-		}
-	}
-	sourceWriter := instanceNameOf(publishedWriterHost(s))
-	sourceMoved := proceedable(evidence) && evidence.Writer != "" && evidence.Writer != sourceWriter
 	return blueGreenSignals{
 		metadata:     metadata,
 		immediateRDS: immediateRDS,
 		greenOpen:    greenOpen,
 		claimed:      claimed,
-		sourceDown:   sourceDown,
-		sourceMoved:  sourceMoved,
 		failed: metadata.State == v1alpha1.BlueGreenMetadataFuncFailed ||
 			(!metadata.Authoritative && immediateRDS && view.Exists && view.Status == blueGreenFailed),
 		completed: metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted ||
@@ -495,7 +482,6 @@ func startBlueGreen(s observe.Snapshot, view observe.BlueGreenObservation, roles
 
 	source := publishedWriterHost(s)
 	permitted := deploymentPermitted(s, view, prior.LastCompletedDeploymentIdentifier)
-	lockState := blueWriteLockState(s, roles, coordinates)
 	switch {
 	case signals.claimed && source != "":
 		verdict := BlueGreenVerdict{
@@ -504,8 +490,7 @@ func startBlueGreen(s observe.Snapshot, view observe.BlueGreenObservation, roles
 			Coordinates: coordinates, Tick: tickWindow,
 		}
 		return switchToGreen(s, verdict, view, roles)
-	case permitted && !signals.sourceMoved && source != "" &&
-		(lockState == blueWriteLockLocked || lockState == blueWriteLockUnchecked && signals.sourceDown):
+	case permitted && (blueWriteLocked(s) || blueSourceOutageObserved(s, roles)) && source != "":
 		return BlueGreenVerdict{
 			OwnsWriter: true, OwnsReader: true, Reader: keepPublished(s.Published.Reader),
 			Suspected: true, Phase: v1alpha1.BlueGreenSuspected, Source: source, Tick: tickWindow,
@@ -525,34 +510,53 @@ const (
 	blueWriteLockLocked
 )
 
-// blueWriteLockState accepts a lock or unlock only from the physical source
-// writer saved before mutable cluster endpoints can move to Green.
-func blueWriteLockState(s observe.Snapshot, roles blueGreenRoles, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) blueWriteLockObservation {
-	if len(roles.Groups.Writer.Blue) != 1 || !s.SourceMonitor.Ran || coordinates == nil {
-		return blueWriteLockUnchecked
-	}
-	name := roles.Groups.Writer.Blue[0]
-	var source *v1alpha1.BlueGreenMemberCoordinateStatus
-	for index := range coordinates.Members {
-		member := &coordinates.Members[index]
-		if member.Lane == v1alpha1.BlueGreenLaneSource && member.ObservedLabel == name &&
-			member.Address != "" && member.Port > 0 {
-			source = member
-			break
-		}
-	}
-	if source == nil {
+// blueWriteLockState distinguishes a missing writer probe from a probe that
+// actually disproved the write lock. A target-only monitor pass sets Ran=true
+// but remains Unchecked for the published blue writer.
+func blueWriteLockState(s observe.Snapshot) blueWriteLockObservation {
+	name := instanceNameOf(publishedWriterHost(s))
+	if name == "" || !s.SourceMonitor.Ran {
 		return blueWriteLockUnchecked
 	}
 	check, ok := s.SourceMonitor.Hosts[name]
-	if !ok || !check.Reachable || check.InRecovery ||
-		check.Address != source.Address || check.Port != source.Port {
+	if !ok {
 		return blueWriteLockUnchecked
 	}
-	if check.ReadOnly {
+	if check.Reachable && check.ReadOnly && !check.InRecovery {
 		return blueWriteLockLocked
 	}
 	return blueWriteLockClear
+}
+
+// blueWriteLocked reports the writer we currently route to as reachable but
+// read-only while still NOT in recovery — the blue write-lock that leads a
+// switchover (measured +8.6s).
+func blueWriteLocked(s observe.Snapshot) bool {
+	return blueWriteLockState(s) == blueWriteLockLocked
+}
+
+// blueSourceOutageObserved catches a missed write-lock only when one current
+// pass proves the old source down and the prepared target writer reachable.
+// A one-member source has no readers to prove; for larger sources every reader
+// needs its own explicit failed check. Missing checks are never failures.
+func blueSourceOutageObserved(s observe.Snapshot, roles blueGreenRoles) bool {
+	sourceWriter := instanceNameOf(publishedWriterHost(s))
+	if sourceWriter == "" || !s.Discovery.DiscoveryLive() || s.Discovery.Writer != sourceWriter ||
+		!s.SourceMonitor.Ran || !s.BlueGreenTargetMonitor.Ran {
+		return false
+	}
+	writer, checked := s.SourceMonitor.Hosts[sourceWriter]
+	if !checked || writer.Reachable {
+		return false
+	}
+	for _, reader := range roles.Groups.Reader.Blue {
+		check, checked := s.SourceMonitor.Hosts[reader]
+		if !checked || check.Reachable {
+			return false
+		}
+	}
+	target, checked := s.BlueGreenTargetMonitor.Hosts[roles.TargetWriter]
+	return roles.TargetWriter != "" && checked && target.Reachable
 }
 
 // updateSourceWriter repoints an open-but-uncommitted window's source to the
@@ -641,6 +645,14 @@ func preservePreparedOnUnchecked(prior v1alpha1.BlueGreenStatus, view observe.Bl
 		prior.DeploymentIdentifier != "" &&
 		view.DeploymentIdentifier == prior.DeploymentIdentifier &&
 		blueGreenPresence(view) == blueGreenDeploymentUnchecked
+}
+
+// preserveSuspectedWithoutWriterMonitor prevents a partial observation pass
+// from cancelling an open suspicion window. A checked deployment absence
+// remains a valid cancellation fact and falls through to the normal close path.
+func preserveSuspectedWithoutWriterMonitor(prior v1alpha1.BlueGreenStatus, s observe.Snapshot, view observe.BlueGreenObservation) bool {
+	return prior.Phase == v1alpha1.BlueGreenSuspected && blueWriteLockState(s) == blueWriteLockUnchecked &&
+		blueGreenPresence(view) != blueGreenDeploymentAbsent
 }
 
 // deploymentKnown reports a blue/green deployment is present — either this
