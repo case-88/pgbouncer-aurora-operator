@@ -167,6 +167,8 @@ func (s *Scheduler) TakeObservationTrigger(key types.NamespacedName, now time.Ti
 	}
 	if laneDue(request.RDSImmediate.ObservationLaneRequest, now) {
 		trigger.RDSImmediate = request.RDSImmediate.Scope
+		trigger.RDSImmediateReason = request.RDSImmediate.Reason
+		trigger.RDSImmediateTarget = request.RDSImmediate.Target
 		request.RDSImmediate = observe.RDSImmediateLaneRequest{}
 	}
 	if laneDue(request.Monitor.ObservationLaneRequest, now) {

@@ -56,7 +56,6 @@ type BlueGreenVerdict struct {
 	DeploymentIdentifier              string
 	LastCompletedDeploymentIdentifier string
 	CompletionSource                  string
-	ImmediateAttempt                  *v1alpha1.BlueGreenImmediateAttemptStatus
 	BlockedReason                     string
 	Coordinates                       *v1alpha1.BlueGreenCoordinateSetStatus
 	// Window record to persist: Source is the coordinate we came from and
@@ -215,11 +214,9 @@ func resetBlueGreenForDeployment(s observe.Snapshot) observe.Snapshot {
 		prior.LastCompletedDeploymentIdentifier != deploymentID
 	invalidTarget := prior.TargetDiscovery != nil &&
 		prior.TargetDiscovery.DeploymentIdentifier != deploymentID
-	invalidAttempt := prior.ImmediateAttempt != nil &&
-		prior.ImmediateAttempt.DeploymentIdentifier != deploymentID
 	invalidMetadata := prior.MetadataFunc != nil && prior.MetadataFunc.DeploymentIdentifier != "" &&
 		prior.MetadataFunc.DeploymentIdentifier != deploymentID
-	if prior.DeploymentIdentifier == deploymentID && !invalidCompleted && !invalidTarget && !invalidAttempt && !invalidMetadata {
+	if prior.DeploymentIdentifier == deploymentID && !invalidCompleted && !invalidTarget && !invalidMetadata {
 		return s
 	}
 
@@ -333,7 +330,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	verdict.BlockReaders = blockGreenReaders(s, evidence.Readers, map[string]bool{})
 	setBlueGreenID(s, &verdict)
 	verdict.Observation = blueGreenObservationRequest(s, verdict)
-	requestBlueGreenImmediate(s, &verdict)
+	requestPreparedRDS(s, health, &verdict)
 	requestTerminalRDS(s, &verdict)
 	return verdict
 }
@@ -705,7 +702,8 @@ func sameDeploymentImmediateRDS(s observe.Snapshot, view observe.BlueGreenObserv
 		view.DeploymentIdentifier != prior.DeploymentIdentifier || s.RDS.Outcome != observe.RDSOutcomeSuccess {
 		return false
 	}
-	return s.RDS.Immediate || sameDeploymentImmediateCache(s, view, prior)
+	return s.RDS.Immediate && s.RDS.ImmediateScope == observe.RDSImmediateBlueGreen ||
+		sameDeploymentImmediateCache(s, view, prior)
 }
 
 // scopeViewToWindow pins the observation to the open window's deployment
@@ -835,7 +833,6 @@ func reportBlueGreen(s observe.Snapshot, bg BlueGreenVerdict) v1alpha1.BlueGreen
 		ReturnMode:                        bg.ReturnMode,
 		BlockedReason:                     bg.BlockedReason,
 		Coordinates:                       copyCoordinateSet(bg.Coordinates),
-		ImmediateAttempt:                  bg.ImmediateAttempt,
 		MetadataFunc:                      reportMetadataFunc(s),
 	}
 	if !terminalBlueGreenCompleted(bg) {

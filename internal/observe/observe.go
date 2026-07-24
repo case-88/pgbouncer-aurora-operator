@@ -151,6 +151,8 @@ type ObservationTrigger struct {
 	TargetDiscoveryDue bool
 	MonitorDue         bool
 	RDSImmediate       RDSImmediateScope
+	RDSImmediateReason RDSImmediateReason
+	RDSImmediateTarget string
 	MonitorScope       MonitorScope
 	MonitorTargets     map[string]string
 }
@@ -182,27 +184,47 @@ const (
 func (s RDSImmediateScope) String() string {
 	switch s {
 	case RDSImmediateCore:
-		return "core"
+		return "Core"
 	case RDSImmediateBlueGreen:
-		return "blueGreen"
+		return "BlueGreen"
 	default:
-		return "none"
+		return "None"
 	}
 }
+
+// RDSImmediateReason names the event that made one supplemental RDS read due.
+type RDSImmediateReason string
+
+const (
+	RDSImmediateReaderAdmission   RDSImmediateReason = "readerAdmission"
+	RDSImmediateFailoverWriter    RDSImmediateReason = "failoverOldWriter"
+	RDSImmediateBlueGreenHealth   RDSImmediateReason = "blueGreenWriterUnhealthy"
+	RDSImmediateBlueGreenTerminal RDSImmediateReason = "blueGreenTerminal"
+)
 
 // RDSImmediateLaneRequest adds API scope to the single immediate RDS lane.
 type RDSImmediateLaneRequest struct {
 	ObservationLaneRequest
-	Scope RDSImmediateScope
+	Scope  RDSImmediateScope
+	Reason RDSImmediateReason
+	Target string
 }
 
 // Merge keeps the earliest due time and the broadest requested API scope.
 func (r RDSImmediateLaneRequest) Merge(candidate RDSImmediateLaneRequest) RDSImmediateLaneRequest {
 	if r.NotBefore.IsZero() || (!candidate.NotBefore.IsZero() && candidate.NotBefore.Before(r.NotBefore)) {
 		r.NotBefore = candidate.NotBefore
+		r.Reason = candidate.Reason
+		r.Target = candidate.Target
 	}
 	if candidate.Scope > r.Scope {
 		r.Scope = candidate.Scope
+		r.Reason = candidate.Reason
+		r.Target = candidate.Target
+	}
+	if r.Reason == "" {
+		r.Reason = candidate.Reason
+		r.Target = candidate.Target
 	}
 	return r
 }
@@ -396,6 +418,8 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 		s, _ = o.ObserveImmediate(ctx, cr, s, RDSImmediateLaneRequest{
 			ObservationLaneRequest: ObservationLaneRequest{NotBefore: s.Now},
 			Scope:                  trigger.RDSImmediate,
+			Reason:                 trigger.RDSImmediateReason,
+			Target:                 trigger.RDSImmediateTarget,
 		})
 	}
 	if o.Hosts != nil && trigger.MonitorDue {
@@ -471,6 +495,7 @@ func (o Observer) ObserveImmediate(
 		request = request.Merge(RDSImmediateLaneRequest{
 			ObservationLaneRequest: ObservationLaneRequest{NotBefore: s.Now},
 			Scope:                  RDSImmediateCore,
+			Reason:                 RDSImmediateReaderAdmission,
 		})
 	}
 	if o.RDS == nil || request.Scope == RDSImmediateNone ||
@@ -478,15 +503,16 @@ func (o Observer) ObserveImmediate(
 		return s, false
 	}
 	s.Trigger.RDSImmediate = request.Scope
+	s.Trigger.RDSImmediateReason = request.Reason
+	s.Trigger.RDSImmediateTarget = request.Target
 	result := o.RDS.ObserveImmediate(ctx, cr, request.Scope)
 	result.Immediate = true
 	result.ImmediateScope = request.Scope
+	result.ImmediateReason = request.Reason
+	result.ImmediateTarget = request.Target
 	s.RDS = o.mergeImmediateRDS(cr, result, s.Now)
 	if s.ReaderAdmissionDue {
 		s.RDS.ReaderAdmission = true
-		if !controlDue {
-			s.RDS.Immediate = false
-		}
 	}
 	return s, true
 }
@@ -723,16 +749,15 @@ func CacheFromObservation(prior v1alpha1.RDSCacheStatus, obs RDSObservation, now
 	return next
 }
 
-// RDSCallEvents reports one LIVE RDS call as exactly one log line (plan
-// 7-12): an immediate call always logs its start and duration; a steady refresh
-// logs only what it newly established (a refresh that merely confirms the
-// cache is a debug line); a failed call logs its error. Denials, cache
-// syntheses, and reader-admission calls produce nothing here — the admission
-// path owns its own line. Shared by the reconcile's inline path (via control)
-// and the central worker so both describe a call identically.
-func RDSCallEvents(prior v1alpha1.RDSCacheStatus, obs RDSObservation, next v1alpha1.RDSCacheStatus) []logging.Event {
-	if obs.FromCache || obs.ReaderAdmission {
+// RDSCallEvents reports one RDS call as exactly one log line. Immediate calls
+// include denials because their event and ticket outcome are operational facts;
+// periodic cache confirmations remain debug-only.
+func RDSCallEvents(prior v1alpha1.RDSCacheStatus, obs RDSObservation, next v1alpha1.RDSCacheStatus, nextRequest RDSImmediateLaneRequest) []logging.Event {
+	if obs.FromCache {
 		return nil
+	}
+	if obs.Immediate {
+		return immediateRDSCallEvent(prior, obs, next, nextRequest)
 	}
 	live := obs.Outcome == RDSOutcomeSuccess ||
 		obs.Outcome == RDSOutcomeTimeout ||
@@ -745,40 +770,81 @@ func RDSCallEvents(prior v1alpha1.RDSCacheStatus, obs RDSObservation, next v1alp
 		"startedAt", obs.ObservedAt.Format(time.RFC3339),
 		"duration", obs.Duration.String(),
 	}
-	source := logging.SourceRDSPeriodic
-	if obs.Immediate {
-		source = logging.SourceRDSImmediate
-		attrs = append(attrs, "scope", obs.ImmediateScope.String())
-	}
 	if obs.Err != "" {
 		return []logging.Event{{
-			Source:  source,
+			Source:  logging.SourceRDSPeriodic,
 			Summary: "observation failed",
 			Attrs:   attrs,
 			Err:     errors.New(obs.Err),
 		}}
 	}
-	if obs.Immediate {
-		return []logging.Event{{
-			Source:  source,
-			Summary: "observation completed",
-			Attrs:   attrs,
-		}}
-	}
 	changes := CacheChanges(prior, next)
 	if len(changes) == 0 {
 		return []logging.Event{{
-			Source:  source,
+			Source:  logging.SourceRDSPeriodic,
 			Summary: "refresh confirmed cache",
 			Attrs:   attrs,
 			Debug:   true,
 		}}
 	}
 	return []logging.Event{{
-		Source:  source,
+		Source:  logging.SourceRDSPeriodic,
 		Summary: "refresh found changes",
 		Attrs:   append(attrs, "changes", strings.Join(changes, "; ")),
 	}}
+}
+
+func immediateRDSCallEvent(prior v1alpha1.RDSCacheStatus, obs RDSObservation, next v1alpha1.RDSCacheStatus, nextRequest RDSImmediateLaneRequest) []logging.Event {
+	apiCalled := obs.Outcome != RDSOutcomeBusy && obs.Outcome != RDSOutcomeSkipped
+	attrs := []any{
+		"scope", obs.ImmediateScope.String(),
+		"reason", string(obs.ImmediateReason),
+		"outcome", obs.Outcome,
+		"apiCalled", apiCalled,
+		"duration", obs.Duration.String(),
+		"startedAt", obs.ObservedAt.Format(time.RFC3339),
+	}
+	if obs.Outcome == RDSOutcomeSuccess {
+		if obs.ImmediateScope == RDSImmediateBlueGreen {
+			status := obs.BlueGreen.Status
+			if status == "" {
+				status = "(none)"
+			}
+			attrs = append(attrs, "deploymentStatus", status)
+		}
+		if obs.ImmediateReason == RDSImmediateFailoverWriter {
+			status := "(missing)"
+			if instance, ok := obs.Instances[obs.ImmediateTarget]; ok {
+				status = instance.Status
+			}
+			attrs = append(attrs,
+				"oldWriterStatus", status,
+				"oldWriterDeleting", strings.Contains(strings.ToLower(status), "delet"),
+			)
+		}
+		if changes := CacheChanges(prior, next); len(changes) > 0 {
+			attrs = append(attrs, "changes", strings.Join(changes, "; "))
+		}
+	}
+	if obs.ImmediateReason == RDSImmediateBlueGreenTerminal &&
+		nextRequest.Reason == RDSImmediateBlueGreenTerminal &&
+		!nextRequest.NotBefore.IsZero() {
+		attrs = append(attrs, "nextDue", nextRequest.NotBefore.Format(time.RFC3339))
+	}
+	event := logging.Event{
+		Source:  logging.SourceRDSImmediate,
+		Summary: "observation completed",
+		Attrs:   attrs,
+	}
+	if obs.Outcome == RDSOutcomeTimeout || obs.Outcome == RDSOutcomeFailed {
+		event.Summary = "observation failed"
+		message := obs.Err
+		if message == "" {
+			message = "RDS immediate " + strings.ToLower(obs.Outcome)
+		}
+		event.Err = errors.New(message)
+	}
+	return []logging.Event{event}
 }
 
 // CacheChanges lists what a folded RDS refresh newly established compared to
@@ -1532,6 +1598,10 @@ type RDSObservation struct {
 	// ImmediateScope records which API set the immediate caller asked for
 	// (core or blueGreen). A log fact only, never a control input.
 	ImmediateScope RDSImmediateScope
+	// ImmediateReason and ImmediateTarget explain the event and optional
+	// instance that caused the call. They are pass-local log facts.
+	ImmediateReason RDSImmediateReason
+	ImmediateTarget string
 	// Err carries the failure text on Timeout/Failed — a fact, not an error.
 	Err string
 	// FromCache marks a Success synthesized from the durable status.rds

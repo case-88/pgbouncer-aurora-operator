@@ -328,7 +328,6 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 			output.WriterRoleGate = copyWriterRoleGate(input.WriterRoleGate)
 		}
 	}
-	out.BlueGreen.ImmediateAttempt = clonePtr(in.BlueGreen.ImmediateAttempt)
 	if in.BlueGreen.MetadataFunc != nil {
 		out.BlueGreen.MetadataFunc = clonePtr(in.BlueGreen.MetadataFunc)
 		out.BlueGreen.MetadataFunc.Supported = clonePtr(in.BlueGreen.MetadataFunc.Supported)

@@ -236,7 +236,10 @@ func writerObservationRequest(now time.Time, writer WriterVerdict) ObservationRe
 		}
 	}
 	if requestRDS {
-		request.RDSImmediate = rdsImmediateLane(now, 0, observe.RDSImmediateCore)
+		request.RDSImmediate = rdsImmediateLane(
+			now, 0, observe.RDSImmediateCore,
+			observe.RDSImmediateFailoverWriter, writer.OldWriter,
+		)
 	}
 	return request
 }
@@ -245,10 +248,12 @@ func observationLane(now time.Time, after time.Duration) observe.ObservationLane
 	return observe.ObservationLaneRequest{NotBefore: now.Add(after)}
 }
 
-func rdsImmediateLane(now time.Time, after time.Duration, scope observe.RDSImmediateScope) observe.RDSImmediateLaneRequest {
+func rdsImmediateLane(now time.Time, after time.Duration, scope observe.RDSImmediateScope, reason observe.RDSImmediateReason, target string) observe.RDSImmediateLaneRequest {
 	return observe.RDSImmediateLaneRequest{
 		ObservationLaneRequest: observationLane(now, after),
 		Scope:                  scope,
+		Reason:                 reason,
+		Target:                 target,
 	}
 }
 

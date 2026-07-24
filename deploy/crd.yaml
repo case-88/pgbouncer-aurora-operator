@@ -5205,33 +5205,6 @@ spec:
                     x-kubernetes-preserve-unknown-fields: true
                   deploymentIdentifier:
                     type: string
-                  immediateAttempt:
-                    properties:
-                      deploymentIdentifier:
-                        type: string
-                      outcome:
-                        enum:
-                        - Requested
-                        - Success
-                        - Busy
-                        - Skipped
-                        - Timeout
-                        - Failed
-                        type: string
-                      reason:
-                        enum:
-                        - MetadataFuncAbstained
-                        - CoordinatesMissing
-                        type: string
-                      requestedAt:
-                        format: date-time
-                        type: string
-                    required:
-                    - deploymentIdentifier
-                    - outcome
-                    - reason
-                    - requestedAt
-                    type: object
                   lastCompletedDeploymentIdentifier:
                     type: string
                   metadataFunc:
@@ -5245,6 +5218,8 @@ spec:
                         type: string
                       rawStatus:
                         type: string
+                      sourceSupported:
+                        type: boolean
                       state:
                         enum:
                         - Empty
@@ -5256,8 +5231,6 @@ spec:
                         - Error
                         - Other
                         type: string
-                      sourceSupported:
-                        type: boolean
                       supported:
                         type: boolean
                       targetEndpoint:

@@ -580,19 +580,22 @@ func (d *RDSDiscovery) observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 	if includeBG {
 		cost = 5
 	}
+	start := d.discoveryNow()
 	release, denied := d.Tickets.tryAcquireCost(cluster, floor, cost)
 	if denied != "" {
-		return RDSObservation{Outcome: denied, ReaderAdmission: readerAdmission, Immediate: immediate}
+		return RDSObservation{
+			Outcome: denied, ObservedAt: start, Duration: d.discoveryNow().Sub(start),
+			ReaderAdmission: readerAdmission, Immediate: immediate,
+		}
 	}
 	defer release()
 
-	start := d.Now()
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	observation := d.describe(ctx, cluster, d.Region, includeBG)
 	observation.ObservedAt = start
-	observation.Duration = d.Now().Sub(start)
+	observation.Duration = d.discoveryNow().Sub(start)
 	observation.ReaderAdmission = readerAdmission
 	observation.Immediate = immediate
 	return observation

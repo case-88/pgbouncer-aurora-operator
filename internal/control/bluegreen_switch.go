@@ -5,8 +5,6 @@ import (
 	"slices"
 	"time"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
@@ -296,8 +294,7 @@ func addSourceMonitorTargets(s observe.Snapshot, request *ObservationRequest) bo
 	return true
 }
 
-// setBlueGreenID carries the deployment-scoped one-shot budget and
-// records completion against the same durable deployment identifier.
+// setBlueGreenID records completion against the durable deployment identifier.
 func setBlueGreenID(s observe.Snapshot, verdict *BlueGreenVerdict) {
 	if s.Resource == nil || verdict == nil {
 		return
@@ -316,17 +313,6 @@ func setBlueGreenID(s observe.Snapshot, verdict *BlueGreenVerdict) {
 	verdict.LastCompletedDeploymentIdentifier = prior.LastCompletedDeploymentIdentifier
 	if verdict.CompletionSource == "" && verdict.DeploymentIdentifier == prior.DeploymentIdentifier {
 		verdict.CompletionSource = prior.CompletionSource
-	}
-	if prior.ImmediateAttempt != nil && prior.ImmediateAttempt.DeploymentIdentifier == verdict.DeploymentIdentifier {
-		attempt := *prior.ImmediateAttempt
-		verdict.ImmediateAttempt = &attempt
-	}
-	if s.Trigger.RDSImmediate == observe.RDSImmediateBlueGreen && verdict.ImmediateAttempt != nil {
-		if s.RDS.Immediate {
-			verdict.ImmediateAttempt.Outcome = immediateOutcome(s.RDS.Outcome)
-		} else {
-			verdict.ImmediateAttempt.Outcome = v1alpha1.BlueGreenImmediateFailed
-		}
 	}
 	if verdict.Phase == v1alpha1.BlueGreenCompleted && verdict.DeploymentIdentifier != "" &&
 		(prior.Source != "" || view.Status == blueGreenCompleted || prior.LastCompletedDeploymentIdentifier == verdict.DeploymentIdentifier) {
@@ -358,81 +344,61 @@ const terminalRDSPollInterval = 30 * time.Second
 func requestTerminalRDS(s observe.Snapshot, verdict *BlueGreenVerdict) {
 	if verdict == nil || verdict.DeploymentIdentifier == "" || verdict.Committed == "" ||
 		verdict.Phase != v1alpha1.BlueGreenSettling || verdict.ReturnMode != "" ||
-		verdict.CompletionSource != "" || s.Trigger.RDSImmediate == observe.RDSImmediateBlueGreen {
+		verdict.CompletionSource != "" {
 		return
 	}
-	check, _, produced := liveMetadataFuncCheck(s)
-	if !produced || (check.Err == "" && check.Capable && check.Status != "") {
+	if !metadataFuncUnavailable(s, verdict.DeploymentIdentifier) {
 		return
 	}
-	if attempt := verdict.ImmediateAttempt; attempt != nil &&
-		s.Now.Sub(attempt.RequestedAt.Time) < terminalRDSPollInterval {
-		return
-	}
-	requestedAt := metav1.NewTime(s.Now)
-	verdict.ImmediateAttempt = &v1alpha1.BlueGreenImmediateAttemptStatus{
-		DeploymentIdentifier: verdict.DeploymentIdentifier,
-		Reason:               v1alpha1.BlueGreenImmediateMetadataFuncAbstained,
-		Outcome:              v1alpha1.BlueGreenImmediateRequested,
-		RequestedAt:          requestedAt,
-	}
-	verdict.Observation.RDSImmediate = rdsImmediateLane(s.Now, 0, observe.RDSImmediateBlueGreen)
+	verdict.Observation.RDSImmediate = rdsImmediateLane(
+		s.Now, terminalRDSPollInterval, observe.RDSImmediateBlueGreen,
+		observe.RDSImmediateBlueGreenTerminal, "",
+	)
 }
 
-// requestBlueGreenImmediate spends one deployment-scoped RDS observation only
-// when source evidence opened suspicion and metadataFunc abstained.
-func requestBlueGreenImmediate(s observe.Snapshot, verdict *BlueGreenVerdict) {
-	view := greenView(s)
-	if verdict == nil || !verdict.Suspected || verdict.DeploymentIdentifier == "" ||
-		verdict.ImmediateAttempt != nil || s.Trigger.RDSImmediate == observe.RDSImmediateBlueGreen || greenWriterOpenNow(s, view.TargetWriter) {
-		return
+// metadataFuncUnavailable reports a produced or durable abstention. A nil
+// paced answer with no prior result is merely not due.
+func metadataFuncUnavailable(s observe.Snapshot, deploymentID string) bool {
+	if check, _, produced := liveMetadataFuncCheck(s); produced {
+		return check.Err != "" || !check.Capable || check.Status == ""
 	}
-	var metadataSupported *bool
-	if s.Resource != nil && s.Resource.Status.BlueGreen.MetadataFunc != nil {
-		metadata := s.Resource.Status.BlueGreen.MetadataFunc
-		if metadata.DeploymentIdentifier == verdict.DeploymentIdentifier {
-			metadataSupported = metadata.Supported
-		}
+	if s.Resource == nil || s.Resource.Status.BlueGreen.MetadataFunc == nil {
+		return false
 	}
-	if metadataSupported == nil || *metadataSupported {
-		if !s.Discovery.DiscoveryAttemptedLive() {
-			return
-		}
-		// Transient errors and empty answers spend the fallback budget only on
-		// the pass that produced them. A nil answer is merely not due.
-		metadata, _, produced := liveMetadataFuncCheck(s)
-		if !produced || metadata.Err == "" && metadata.Capable && metadata.Status != "" {
-			return
-		}
+	metadata := s.Resource.Status.BlueGreen.MetadataFunc
+	if metadata.DeploymentIdentifier != "" && metadata.DeploymentIdentifier != deploymentID {
+		return false
 	}
-	reason := v1alpha1.BlueGreenImmediateMetadataFuncAbstained
-	if len(view.TargetMembers) == 0 {
-		reason = v1alpha1.BlueGreenImmediateCoordinatesMissing
-	}
-	requestedAt := metav1.NewTime(s.Now)
-	verdict.ImmediateAttempt = &v1alpha1.BlueGreenImmediateAttemptStatus{
-		DeploymentIdentifier: verdict.DeploymentIdentifier,
-		Reason:               reason,
-		Outcome:              v1alpha1.BlueGreenImmediateRequested,
-		RequestedAt:          requestedAt,
-	}
-	verdict.Observation.RDSImmediate = rdsImmediateLane(s.Now, 0, observe.RDSImmediateBlueGreen)
+	return metadata.Supported != nil && !*metadata.Supported ||
+		metadata.State == v1alpha1.BlueGreenMetadataFuncEmpty ||
+		metadata.State == v1alpha1.BlueGreenMetadataFuncError
 }
 
-// immediateOutcome maps an RDS worker outcome to the durable one-shot result.
-func immediateOutcome(outcome string) v1alpha1.BlueGreenImmediateOutcome {
-	switch outcome {
-	case observe.RDSOutcomeSuccess:
-		return v1alpha1.BlueGreenImmediateSuccess
-	case observe.RDSOutcomeBusy:
-		return v1alpha1.BlueGreenImmediateBusy
-	case observe.RDSOutcomeSkipped:
-		return v1alpha1.BlueGreenImmediateSkipped
-	case observe.RDSOutcomeTimeout:
-		return v1alpha1.BlueGreenImmediateTimeout
-	default:
-		return v1alpha1.BlueGreenImmediateFailed
+// requestPreparedRDS spends one best-effort Blue/Green read only when the
+// published writer first becomes durably unhealthy in Prepared.
+func requestPreparedRDS(s observe.Snapshot, health HealthVerdict, verdict *BlueGreenVerdict) {
+	if verdict == nil || verdict.Phase != v1alpha1.BlueGreenPrepared ||
+		verdict.DeploymentIdentifier == "" ||
+		s.Trigger.RDSImmediate == observe.RDSImmediateBlueGreen ||
+		s.Resource == nil {
+		return
 	}
+	writer := instanceNameOf(publishedWriterHost(s))
+	if writer == "" || !health.Unhealthy(s, writer) {
+		return
+	}
+	priorBlueGreen := s.Resource.Status.BlueGreen
+	priorHealth := s.Resource.Status.Topology.Health[writer]
+	enteredPrepared := priorBlueGreen.Phase == ""
+	becameUnhealthy := priorBlueGreen.Phase == v1alpha1.BlueGreenPrepared &&
+		priorHealth.Phase != v1alpha1.HealthUnhealthy
+	if !enteredPrepared && !becameUnhealthy {
+		return
+	}
+	verdict.Observation.RDSImmediate = rdsImmediateLane(
+		s.Now, 0, observe.RDSImmediateBlueGreen,
+		observe.RDSImmediateBlueGreenHealth, writer,
+	)
 }
 
 // switchToGreen resolves the green writer coordinate and publishes the

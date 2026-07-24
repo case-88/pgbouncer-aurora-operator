@@ -2897,7 +2897,6 @@ func TestBlueGreenNewDeploymentClearsPriorDeploymentFactsBeforeWatchPass(t *test
 				DeploymentIdentifier: "bgd-old", Writer: "old-green",
 				Endpoints: map[string]string{"old-green": "old-green.example"}, Port: 5432, ObservedAt: &oldObserved,
 			},
-			ImmediateAttempt: &v1alpha1.BlueGreenImmediateAttemptStatus{DeploymentIdentifier: "bgd-old"},
 		}
 		view := blueGreenView("AVAILABLE")
 		view.DeploymentIdentifier = "bgd-new"
@@ -2915,8 +2914,7 @@ func TestBlueGreenNewDeploymentClearsPriorDeploymentFactsBeforeWatchPass(t *test
 		t.Fatalf("first pass phase = %s, want Prepared", first.Report.BlueGreen.Phase)
 	}
 	reported := first.Report.BlueGreen
-	if reported.DeploymentIdentifier != "bgd-new" || reported.MetadataFunc != nil || reported.TargetDiscovery != nil ||
-		reported.ImmediateAttempt != nil {
+	if reported.DeploymentIdentifier != "bgd-new" || reported.MetadataFunc != nil || reported.TargetDiscovery != nil {
 		t.Fatalf("new deployment inherited old subordinate facts: %+v", reported)
 	}
 
@@ -2990,7 +2988,6 @@ func TestBlueGreenRepairsMixedDeploymentScope(t *testing.T) {
 				DeploymentIdentifier: "bgd-old", Writer: "old-green",
 				Endpoints: map[string]string{"old-green": "old-green.example"}, Port: 5432, ObservedAt: &oldObserved,
 			},
-			ImmediateAttempt: &v1alpha1.BlueGreenImmediateAttemptStatus{DeploymentIdentifier: "bgd-old"},
 		}
 		view := blueGreenView("AVAILABLE")
 		view.DeploymentIdentifier = "bgd-new"
@@ -3016,8 +3013,7 @@ func TestBlueGreenRepairsMixedDeploymentScope(t *testing.T) {
 	}
 	reported := decision.Report.BlueGreen
 	if reported.DeploymentIdentifier != "bgd-new" || reported.LastCompletedDeploymentIdentifier != "bgd-old" ||
-		reported.MetadataFunc != nil || reported.TargetDiscovery != nil ||
-		reported.ImmediateAttempt != nil {
+		reported.MetadataFunc != nil || reported.TargetDiscovery != nil {
 		t.Fatalf("mixed deployment scope retained subordinate facts: %+v", reported)
 	}
 }
@@ -3036,70 +3032,121 @@ func TestBlueGreenTerminalDeploymentDoesNotOpenPrepared(t *testing.T) {
 	}
 }
 
-func TestBlueGreenImmediateRequestedOnceForWriteLockAndMetadataAbstention(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
-		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
-		s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: false}
-		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+func TestBlueGreenPreparedWriterHealthEventRequestsImmediateOnce(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	unhealthy := v1alpha1.InstanceHealthStatus{
+		Phase:          v1alpha1.HealthUnhealthy,
+		LastObservedAt: &metav1.Time{Time: now},
+	}
+	healthy := v1alpha1.InstanceHealthStatus{
+		Phase:          v1alpha1.HealthHealthy,
+		LastObservedAt: &metav1.Time{Time: now},
+	}
+
+	t.Run("new deployment enters prepared with an unhealthy writer", func(t *testing.T) {
+		s := writerSnapshot(func(s *observe.Snapshot) {
+			s.Now = now
+			s.RDS.BlueGreen = blueGreenView("AVAILABLE")
+			s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{}
+			s.Resource.Status.Topology.Health["db-1"] = unhealthy
+		})
+		verdict := DecideBlueGreen(s, DecideEvidence(s), HealthVerdict{
+			Status: map[string]v1alpha1.InstanceHealthStatus{"db-1": unhealthy},
+		})
+		if verdict.Phase != v1alpha1.BlueGreenPrepared ||
+			verdict.Observation.RDSImmediate.Scope != observe.RDSImmediateBlueGreen ||
+			verdict.Observation.RDSImmediate.Reason != observe.RDSImmediateBlueGreenHealth {
+			t.Fatalf("Prepared entry with an unhealthy writer must request one immediate observation: %+v", verdict)
+		}
 	})
 
-	first := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if !first.Suspected || first.Observation.RDSImmediate.NotBefore.IsZero() {
-		t.Fatalf("write-lock plus metadata abstention must request one immediate observation: %+v", first)
-	}
-
-	s.Resource.Status.BlueGreen.ImmediateAttempt = &v1alpha1.BlueGreenImmediateAttemptStatus{
-		DeploymentIdentifier: "bgd-test-1",
-		Reason:               v1alpha1.BlueGreenImmediateMetadataFuncAbstained,
-		Outcome:              v1alpha1.BlueGreenImmediateRequested,
-		RequestedAt:          metav1.NewTime(s.Now),
-	}
-	second := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if !second.Observation.RDSImmediate.NotBefore.IsZero() {
-		t.Fatalf("the same deployment must not spend a second immediate observation: %+v", second)
-	}
-}
-
-func TestBlueGreenImmediateUsesDurableUnsupportedWithoutLiveLanes(t *testing.T) {
-	unsupported := false
-	s := writerSnapshot(func(s *observe.Snapshot) {
-		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
-		s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
-			Phase:                v1alpha1.BlueGreenPrepared,
-			DeploymentIdentifier: "bgd-test-1",
-			MetadataFunc: &v1alpha1.BlueGreenMetadataFuncStatus{
+	t.Run("prepared writer becomes unhealthy", func(t *testing.T) {
+		s := writerSnapshot(func(s *observe.Snapshot) {
+			s.Now = now
+			s.RDS.BlueGreen = blueGreenView("AVAILABLE")
+			s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
+				Phase:                v1alpha1.BlueGreenPrepared,
 				DeploymentIdentifier: "bgd-test-1",
-				Supported:            &unsupported,
-			},
+			}
+			s.Resource.Status.Topology.Health["db-1"] = healthy
+		})
+		verdict := DecideBlueGreen(s, DecideEvidence(s), HealthVerdict{
+			Status: map[string]v1alpha1.InstanceHealthStatus{"db-1": unhealthy},
+		})
+		if verdict.Observation.RDSImmediate.Scope != observe.RDSImmediateBlueGreen {
+			t.Fatalf("the Healthy to Unhealthy event must request one immediate observation: %+v", verdict)
 		}
-		s.Discovery.Source = observe.DiscoverySourceCached
-		s.Monitor.MetadataFunc = nil
-		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 	})
 
-	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if !verdict.Suspected || verdict.Observation.RDSImmediate.Scope != observe.RDSImmediateBlueGreen {
-		t.Fatalf("durable Unsupported must request RDS without live SQL or metadata: %+v", verdict)
-	}
-}
-
-func TestBlueGreenImmediateDoesNotReuseUnsupportedFromAnotherDeployment(t *testing.T) {
-	unsupported := false
-	s := writerSnapshot(func(s *observe.Snapshot) {
-		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
-		s.Resource.Status.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
-			DeploymentIdentifier: "bgd-old",
-			Supported:            &unsupported,
+	t.Run("continued unhealthy is not a new event", func(t *testing.T) {
+		s := writerSnapshot(func(s *observe.Snapshot) {
+			s.Now = now
+			s.RDS.BlueGreen = blueGreenView("AVAILABLE")
+			s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
+				Phase:                v1alpha1.BlueGreenPrepared,
+				DeploymentIdentifier: "bgd-test-1",
+			}
+			s.Resource.Status.Topology.Health["db-1"] = unhealthy
+		})
+		verdict := DecideBlueGreen(s, DecideEvidence(s), HealthVerdict{
+			Status: map[string]v1alpha1.InstanceHealthStatus{"db-1": unhealthy},
+		})
+		if verdict.Observation.RDSImmediate.Scope != observe.RDSImmediateNone {
+			t.Fatalf("continued Unhealthy must not request another immediate observation: %+v", verdict)
 		}
-		s.Discovery = observe.DiscoveryObservation{}
-		s.Monitor.MetadataFunc = nil
-		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 	})
 
-	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Observation.RDSImmediate.Scope != observe.RDSImmediateNone {
-		t.Fatalf("another deployment's Unsupported state must not spend this budget: %+v", verdict)
-	}
+	t.Run("a consumed health event never retries in the same pass", func(t *testing.T) {
+		for _, outcome := range []string{
+			observe.RDSOutcomeSuccess,
+			observe.RDSOutcomeBusy,
+			observe.RDSOutcomeSkipped,
+			observe.RDSOutcomeTimeout,
+			observe.RDSOutcomeFailed,
+		} {
+			t.Run(outcome, func(t *testing.T) {
+				s := writerSnapshot(func(s *observe.Snapshot) {
+					s.Now = now
+					s.RDS.BlueGreen = blueGreenView("AVAILABLE")
+					s.RDS.Outcome = outcome
+					s.RDS.Immediate = true
+					s.RDS.ImmediateScope = observe.RDSImmediateBlueGreen
+					s.RDS.ImmediateReason = observe.RDSImmediateBlueGreenHealth
+					s.Trigger.RDSImmediate = observe.RDSImmediateBlueGreen
+					s.Trigger.RDSImmediateReason = observe.RDSImmediateBlueGreenHealth
+					s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
+						Phase:                v1alpha1.BlueGreenPrepared,
+						DeploymentIdentifier: "bgd-test-1",
+					}
+					s.Resource.Status.Topology.Health["db-1"] = healthy
+				})
+				verdict := DecideBlueGreen(s, DecideEvidence(s), HealthVerdict{
+					Status: map[string]v1alpha1.InstanceHealthStatus{"db-1": unhealthy},
+				})
+				if verdict.Observation.RDSImmediate.Scope != observe.RDSImmediateNone {
+					t.Fatalf("%s result retried the same health event: %+v", outcome, verdict.Observation.RDSImmediate)
+				}
+			})
+		}
+	})
+
+	t.Run("recovery followed by a new unhealthy transition rearms once", func(t *testing.T) {
+		s := writerSnapshot(func(s *observe.Snapshot) {
+			s.Now = now
+			s.RDS.BlueGreen = blueGreenView("AVAILABLE")
+			s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
+				Phase:                v1alpha1.BlueGreenPrepared,
+				DeploymentIdentifier: "bgd-test-1",
+			}
+			s.Resource.Status.Topology.Health["db-1"] = healthy
+		})
+		verdict := DecideBlueGreen(s, DecideEvidence(s), HealthVerdict{
+			Status: map[string]v1alpha1.InstanceHealthStatus{"db-1": unhealthy},
+		})
+		if verdict.Observation.RDSImmediate.Scope != observe.RDSImmediateBlueGreen {
+			t.Fatalf("a new unhealthy transition must rearm one immediate observation: %+v", verdict)
+		}
+	})
 }
 
 func TestReportMetadataFuncSeparatesSupportFromLifecycleState(t *testing.T) {
@@ -3172,38 +3219,6 @@ func TestBlueGreenMetadataFuncDecisionDoesNotRequestImmediate(t *testing.T) {
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if !verdict.Observation.RDSImmediate.NotBefore.IsZero() {
 		t.Fatalf("a decisive metadataFunc result must not request immediate RDS: %+v", verdict)
-	}
-}
-
-func TestBlueGreenImmediateOutcomeAlwaysConsumesAttempt(t *testing.T) {
-	cases := map[string]v1alpha1.BlueGreenImmediateOutcome{
-		observe.RDSOutcomeSuccess: v1alpha1.BlueGreenImmediateSuccess,
-		observe.RDSOutcomeBusy:    v1alpha1.BlueGreenImmediateBusy,
-		observe.RDSOutcomeSkipped: v1alpha1.BlueGreenImmediateSkipped,
-		observe.RDSOutcomeTimeout: v1alpha1.BlueGreenImmediateTimeout,
-		observe.RDSOutcomeFailed:  v1alpha1.BlueGreenImmediateFailed,
-	}
-	for outcome, want := range cases {
-		t.Run(outcome, func(t *testing.T) {
-			s := writerSnapshot(func(s *observe.Snapshot) {
-				s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
-					DeploymentIdentifier: "bgd-test-1",
-					Source:               "db-1.abc.example",
-					ImmediateAttempt: &v1alpha1.BlueGreenImmediateAttemptStatus{
-						DeploymentIdentifier: "bgd-test-1",
-						Reason:               v1alpha1.BlueGreenImmediateMetadataFuncAbstained,
-						Outcome:              v1alpha1.BlueGreenImmediateRequested,
-						RequestedAt:          metav1.NewTime(s.Now),
-					},
-				}
-				s.Trigger.RDSImmediate = observe.RDSImmediateBlueGreen
-				s.RDS = observe.RDSObservation{Outcome: outcome, Immediate: true}
-			})
-			verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-			if verdict.ImmediateAttempt == nil || verdict.ImmediateAttempt.Outcome != want || !verdict.Observation.RDSImmediate.NotBefore.IsZero() {
-				t.Fatalf("immediate outcome must consume the attempt: %+v", verdict)
-			}
-		})
 	}
 }
 
@@ -3444,8 +3459,10 @@ func TestBlueGreenVanishedDeploymentAfterCommitCompletes(t *testing.T) {
 	s := canonicalReturnSnapshot(t)
 	s.Resource.Status.BlueGreen.MetadataFunc = nil
 	s.RDS = observe.RDSObservation{
-		Outcome: observe.RDSOutcomeSuccess, Immediate: true, ObservedAt: s.Now.Add(-2 * time.Second),
-		BlueGreen: observe.BlueGreenObservation{Checked: true, DeploymentIdentifier: "bgd-test-1"},
+		Outcome: observe.RDSOutcomeSuccess, Immediate: true,
+		ImmediateScope: observe.RDSImmediateBlueGreen, ImmediateReason: observe.RDSImmediateBlueGreenTerminal,
+		ObservedAt: s.Now.Add(-2 * time.Second),
+		BlueGreen:  observe.BlueGreenObservation{Checked: true, DeploymentIdentifier: "bgd-test-1"},
 	}
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Phase != v1alpha1.BlueGreenSettling || !verdict.Target.Publish || verdict.Target.Desired.BackendHosts[0] != "db-1.canonical.example" {
@@ -3880,8 +3897,8 @@ func TestBlueGreenSuspectsOnCurrentBlueSourceOutage(t *testing.T) {
 			if verdict.Target.Publish || !reflect.DeepEqual(verdict.Reader.Desired, s.Published.Reader.Desired) {
 				t.Fatalf("Suspected must freeze routing without publishing a writer change: %+v", verdict)
 			}
-			if verdict.Observation.RDSImmediate.Scope != observe.RDSImmediateBlueGreen {
-				t.Fatalf("unsupported metadata must request the existing immediate RDS lane: %+v", verdict.Observation)
+			if verdict.Observation.RDSImmediate.Scope != observe.RDSImmediateNone {
+				t.Fatalf("raw source outage is not the prepared health-transition event: %+v", verdict.Observation)
 			}
 		})
 	}
@@ -4014,8 +4031,10 @@ func TestBlueGreenSourceOutageImmediateRDSConfirms(t *testing.T) {
 	s.Now = s.Now.Add(100 * time.Millisecond)
 	s.Trigger.RDSImmediate = observe.RDSImmediateBlueGreen
 	s.RDS = observe.RDSObservation{
-		Outcome:   observe.RDSOutcomeSuccess,
-		Immediate: true,
+		Outcome:         observe.RDSOutcomeSuccess,
+		Immediate:       true,
+		ImmediateScope:  observe.RDSImmediateBlueGreen,
+		ImmediateReason: observe.RDSImmediateBlueGreenHealth,
 		BlueGreen: observe.BlueGreenObservation{
 			Checked:              true,
 			DeploymentIdentifier: "bgd-snapshot-1",
@@ -6382,6 +6401,8 @@ func TestBlueGreenFalseSuspicionPartialPassRetainsPreparedFacts(t *testing.T) {
 	s.Now = s.Now.Add(time.Second)
 	s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: false}
 	s.RDS.Immediate = true
+	s.RDS.ImmediateScope = observe.RDSImmediateBlueGreen
+	s.RDS.ImmediateReason = observe.RDSImmediateBlueGreenHealth
 	s.RDS.Outcome = observe.RDSOutcomeSuccess
 	s.RDS.ObservedAt = s.Now
 	s.RDS.BlueGreen.Status = blueGreenInProgress
@@ -7341,34 +7362,36 @@ func TestBlueGreenSettlingPollsRDSWhenMetadataFuncAbstains(t *testing.T) {
 		ImmediateScope: observe.RDSImmediateCore,
 	}
 	coreVerdict := DecideBlueGreen(corePass, DecideEvidence(corePass), DecideHealth(corePass))
-	if coreVerdict.Observation.RDSImmediate.Scope != observe.RDSImmediateBlueGreen {
+	if coreVerdict.Observation.RDSImmediate.Scope != observe.RDSImmediateBlueGreen ||
+		!coreVerdict.Observation.RDSImmediate.NotBefore.Equal(s.Now.Add(terminalRDSPollInterval)) {
 		t.Fatalf("a Core immediate must not consume the future Blue/Green poll: %+v", coreVerdict.Observation.RDSImmediate)
 	}
 
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Observation.RDSImmediate.Scope != observe.RDSImmediateBlueGreen {
+	if verdict.Observation.RDSImmediate.Scope != observe.RDSImmediateBlueGreen ||
+		verdict.Observation.RDSImmediate.Reason != observe.RDSImmediateBlueGreenTerminal ||
+		!verdict.Observation.RDSImmediate.NotBefore.Equal(s.Now.Add(terminalRDSPollInterval)) {
 		t.Fatalf("a settling window with a silent metadata function must poll RDS for the terminal state: %+v", verdict.Observation.RDSImmediate)
 	}
-	if verdict.ImmediateAttempt == nil || verdict.ImmediateAttempt.Outcome != v1alpha1.BlueGreenImmediateRequested {
-		t.Fatalf("the poll must land on the durable attempt record: %+v", verdict.ImmediateAttempt)
+}
+
+func TestBlueGreenSettlingRearmsTerminalRDSAfterResult(t *testing.T) {
+	s := servingGreenCoordinateFixture(t)
+	s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: false}
+	s.Trigger.RDSImmediate = observe.RDSImmediateBlueGreen
+	s.Trigger.RDSImmediateReason = observe.RDSImmediateBlueGreenTerminal
+	s.RDS = observe.RDSObservation{
+		Outcome:         observe.RDSOutcomeBusy,
+		Immediate:       true,
+		ImmediateScope:  observe.RDSImmediateBlueGreen,
+		ImmediateReason: observe.RDSImmediateBlueGreenTerminal,
 	}
 
-	recent := metav1.NewTime(s.Now.Add(-terminalRDSPollInterval / 2))
-	s.Resource.Status.BlueGreen.ImmediateAttempt = &v1alpha1.BlueGreenImmediateAttemptStatus{
-		DeploymentIdentifier: s.Resource.Status.BlueGreen.DeploymentIdentifier,
-		Outcome:              v1alpha1.BlueGreenImmediateBusy,
-		RequestedAt:          recent,
-	}
-	verdict = DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Observation.RDSImmediate.Scope == observe.RDSImmediateBlueGreen {
-		t.Fatalf("a fresh attempt within the poll interval must not spend another call: %+v", verdict.Observation.RDSImmediate)
-	}
-
-	aged := metav1.NewTime(s.Now.Add(-terminalRDSPollInterval - time.Second))
-	s.Resource.Status.BlueGreen.ImmediateAttempt.RequestedAt = aged
-	verdict = DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Observation.RDSImmediate.Scope != observe.RDSImmediateBlueGreen {
-		t.Fatalf("an aged attempt must re-arm the terminal poll: %+v", verdict.Observation.RDSImmediate)
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	want := s.Now.Add(terminalRDSPollInterval)
+	if verdict.Observation.RDSImmediate.Scope != observe.RDSImmediateBlueGreen ||
+		!verdict.Observation.RDSImmediate.NotBefore.Equal(want) {
+		t.Fatalf("terminal RDS result must re-arm at %s: %+v", want, verdict.Observation.RDSImmediate)
 	}
 }
 
@@ -7511,30 +7534,6 @@ func TestBlueGreenReturnHoldsReadersWithoutReaderEndpointProof(t *testing.T) {
 				t.Fatalf("silence is not proof: the reader wire must hold its serving coordinates, got %v want %v", got, want)
 			}
 		})
-	}
-}
-
-// The paced producer returns nil between cadences; nil is "not due", never an
-// abstention, so the one-shot RDS budget must not fire on it.
-func TestBlueGreenImmediateNotSpentOnUnproducedAnswer(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
-		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
-		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true}
-	})
-	s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{Phase: v1alpha1.BlueGreenSuspected}
-	s.Monitor.MetadataFunc = nil
-	verdict := BlueGreenVerdict{DeploymentIdentifier: "bgd-test-1", Suspected: true}
-	requestBlueGreenImmediate(s, &verdict)
-	if verdict.ImmediateAttempt != nil || verdict.Observation.RDSImmediate.Scope != observe.RDSImmediateNone {
-		t.Fatalf("an unproduced metadata answer must not spend the immediate budget: %+v", verdict.ImmediateAttempt)
-	}
-
-	// A produced abstention (function absent) is the real trigger.
-	s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: false}
-	spent := BlueGreenVerdict{DeploymentIdentifier: "bgd-test-1", Suspected: true}
-	requestBlueGreenImmediate(s, &spent)
-	if spent.Observation.RDSImmediate.Scope == observe.RDSImmediateNone {
-		t.Fatalf("a produced abstention must spend the immediate budget: %+v", spent.Observation.RDSImmediate)
 	}
 }
 

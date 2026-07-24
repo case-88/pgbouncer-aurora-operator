@@ -200,7 +200,7 @@ func (w *RDSWorker) observeAndWriteBatch(ctx context.Context, current []*v1alpha
 			logger.Error(err, "rds worker: write cache")
 			continue
 		}
-		logging.Emit(logger, observe.RDSCallEvents(cacheWrite.Prior, observation, cacheWrite.Next))
+		logging.Emit(logger, observe.RDSCallEvents(cacheWrite.Prior, observation, cacheWrite.Next, observe.RDSImmediateLaneRequest{}))
 	}
 	results := make(map[types.UID]observe.RDSObservation, len(loaded))
 	for key, cr := range loaded {

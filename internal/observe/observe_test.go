@@ -2004,6 +2004,10 @@ func TestObserveReaderAdmissionDefersOneSharedImmediate(t *testing.T) {
 		t.Fatalf("healthy new reader must defer one shared immediate request: calls=%d due=%t rds=%+v",
 			rds.admissionCalls, s.ReaderAdmissionDue, s.RDS)
 	}
+	s, observed := observer.ObserveImmediate(context.Background(), cr, s, RDSImmediateLaneRequest{})
+	if !observed || s.RDS.ImmediateReason != RDSImmediateReaderAdmission {
+		t.Fatalf("reader admission reason was not carried to the shared call: observed=%t rds=%+v", observed, s.RDS)
+	}
 }
 
 func TestObserveReaderAdmissionSkipsImmediateWhenFreshOrFailed(t *testing.T) {
@@ -2430,55 +2434,89 @@ func TestBlueGreenOfPreservesDeploymentIdentifier(t *testing.T) {
 	}
 }
 
-// One LIVE RDS call produces exactly one log line: immediate calls always log,
-// steady refreshes log INFO only when they established new facts (otherwise a
-// debug confirmation), failures carry their error, and denials / cache
-// syntheses / reader-admission calls produce nothing here.
+// One RDS call produces exactly one log line. Immediate calls include ticket
+// denials and their event reason; periodic cache confirmations stay debug-only.
 func TestRDSCallEventsOneLinePerLiveCall(t *testing.T) {
 	started := time.Unix(1752300000, 0)
 	prior := v1alpha1.RDSCacheStatus{ClusterWriter: "db-1"}
+	emptyRequest := RDSImmediateLaneRequest{}
 
-	immediate := RDSObservation{Outcome: RDSOutcomeSuccess, Immediate: true, ImmediateScope: RDSImmediateCore, ObservedAt: started, Duration: 120 * time.Millisecond}
-	events := RDSCallEvents(prior, immediate, prior)
+	immediate := RDSObservation{
+		Outcome: RDSOutcomeSuccess, Immediate: true,
+		ImmediateScope: RDSImmediateCore, ImmediateReason: RDSImmediateFailoverWriter,
+		ImmediateTarget: "db-1", ObservedAt: started, Duration: 120 * time.Millisecond,
+		Instances: map[string]RDSInstance{"db-1": {Status: "deleting"}},
+	}
+	events := RDSCallEvents(prior, immediate, prior, emptyRequest)
 	if len(events) != 1 || events[0].Summary != "observation completed" || events[0].Debug {
 		t.Fatalf("immediate call = %#v", events)
 	}
-	scoped := false
+	attrs := map[string]any{}
 	for index := 0; index+1 < len(events[0].Attrs); index += 2 {
-		if events[0].Attrs[index] == "scope" && events[0].Attrs[index+1] == "core" {
-			scoped = true
+		attrs[events[0].Attrs[index].(string)] = events[0].Attrs[index+1]
+	}
+	if attrs["scope"] != "Core" || attrs["reason"] != string(RDSImmediateFailoverWriter) ||
+		attrs["apiCalled"] != true || attrs["oldWriterStatus"] != "deleting" ||
+		attrs["oldWriterDeleting"] != true {
+		t.Fatalf("immediate call attributes = %#v", attrs)
+	}
+
+	for _, outcome := range []string{RDSOutcomeBusy, RDSOutcomeSkipped} {
+		denied := RDSObservation{
+			Outcome: outcome, Immediate: true,
+			ImmediateScope: RDSImmediateBlueGreen, ImmediateReason: RDSImmediateBlueGreenHealth,
+			ObservedAt: started,
+		}
+		events = RDSCallEvents(prior, denied, prior, emptyRequest)
+		if len(events) != 1 || events[0].Err != nil {
+			t.Fatalf("%s immediate result = %#v", outcome, events)
 		}
 	}
-	if !scoped {
-		t.Fatalf("immediate call must name the paying scope: %#v", events[0].Attrs)
+
+	nextDue := started.Add(30 * time.Second)
+	terminal := RDSObservation{
+		Outcome: RDSOutcomeSuccess, Immediate: true,
+		ImmediateScope: RDSImmediateBlueGreen, ImmediateReason: RDSImmediateBlueGreenTerminal,
+		ObservedAt: started,
+		BlueGreen:  BlueGreenObservation{Checked: true, Exists: true, Status: "AVAILABLE"},
+	}
+	events = RDSCallEvents(prior, terminal, prior, RDSImmediateLaneRequest{
+		ObservationLaneRequest: ObservationLaneRequest{NotBefore: nextDue},
+		Scope:                  RDSImmediateBlueGreen, Reason: RDSImmediateBlueGreenTerminal,
+	})
+	attrs = map[string]any{}
+	for index := 0; index+1 < len(events[0].Attrs); index += 2 {
+		attrs[events[0].Attrs[index].(string)] = events[0].Attrs[index+1]
+	}
+	if attrs["deploymentStatus"] != "AVAILABLE" || attrs["nextDue"] != nextDue.Format(time.RFC3339) {
+		t.Fatalf("terminal immediate attributes = %#v", attrs)
 	}
 
 	refreshSame := RDSObservation{Outcome: RDSOutcomeSuccess, ObservedAt: started}
-	events = RDSCallEvents(prior, refreshSame, prior)
+	events = RDSCallEvents(prior, refreshSame, prior, emptyRequest)
 	if len(events) != 1 || !events[0].Debug || events[0].Summary != "refresh confirmed cache" {
 		t.Fatalf("no-change refresh must be a debug confirmation: %#v", events)
 	}
 
 	next := v1alpha1.RDSCacheStatus{ClusterWriter: "db-2"}
-	events = RDSCallEvents(prior, refreshSame, next)
+	events = RDSCallEvents(prior, refreshSame, next, emptyRequest)
 	if len(events) != 1 || events[0].Debug || events[0].Summary != "refresh found changes" {
 		t.Fatalf("a refresh with new facts must log INFO: %#v", events)
 	}
 
-	failed := RDSObservation{Outcome: RDSOutcomeTimeout, Immediate: true, Err: "deadline", ObservedAt: started}
-	events = RDSCallEvents(prior, failed, prior)
-	if len(events) != 1 || events[0].Err == nil || events[0].Summary != "observation failed" {
-		t.Fatalf("a failed immediate call must log its error: %#v", events)
+	for _, outcome := range []string{RDSOutcomeTimeout, RDSOutcomeFailed} {
+		failed := RDSObservation{Outcome: outcome, Immediate: true, Err: "deadline", ObservedAt: started}
+		events = RDSCallEvents(prior, failed, prior, emptyRequest)
+		if len(events) != 1 || events[0].Err == nil || events[0].Summary != "observation failed" {
+			t.Fatalf("a %s immediate call must log its error: %#v", outcome, events)
+		}
 	}
 
 	for _, quiet := range []RDSObservation{
-		{Outcome: RDSOutcomeSkipped},
-		{Outcome: RDSOutcomeBusy},
 		{Outcome: RDSOutcomeSuccess, FromCache: true},
-		{Outcome: RDSOutcomeSuccess, ReaderAdmission: true},
 	} {
-		if events := RDSCallEvents(prior, quiet, prior); len(events) != 0 {
-			t.Fatalf("denials/synthesis/admission must be silent here (%+v): %#v", quiet, events)
+		if events := RDSCallEvents(prior, quiet, prior, emptyRequest); len(events) != 0 {
+			t.Fatalf("cache synthesis must be silent here (%+v): %#v", quiet, events)
 		}
 	}
 }

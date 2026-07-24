@@ -1056,11 +1056,23 @@ func TestAcceptanceDueImmediateRDSIsConsumedBeforeApply(t *testing.T) {
 		DeploymentIdentifier: "bgd-immediate",
 		Supported:            &unsupported,
 	}
+	healthNow := time.Unix(1752300000, 0)
+	failingSince := metav1.NewTime(healthNow.Add(-time.Minute))
+	observedAt := metav1.NewTime(healthNow)
+	if cr.Status.Topology.Health == nil {
+		cr.Status.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{}
+	}
+	cr.Status.Topology.Health["db-1"] = v1alpha1.InstanceHealthStatus{
+		Phase:          v1alpha1.HealthHealthy,
+		FailureStreak:  2,
+		FailingSince:   &failingSince,
+		LastObservedAt: &observedAt,
+	}
 	if err := h.reconciler.Status().Update(context.Background(), cr); err != nil {
 		t.Fatalf("mark metadata function unsupported: %v", err)
 	}
 
-	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false}
 	world.monitor.Hosts["db-1-green"] = observe.HostCheck{
 		Reachable: true, ReadOnly: true, Identity: "db-1-green",
 		Address: "192.0.2.10", Port: 5432, AddressVerified: true,
@@ -1122,7 +1134,6 @@ func TestAcceptanceNewBlueGreenEpochSurvivesWatchOnlySecondPass(t *testing.T) {
 			Port:                 5432,
 			ObservedAt:           &oldObserved,
 		},
-		ImmediateAttempt: &v1alpha1.BlueGreenImmediateAttemptStatus{DeploymentIdentifier: "bgd-old"},
 	}
 	if err := h.reconciler.Status().Update(context.Background(), cr); err != nil {
 		t.Fatalf("seed old epoch fixture: %v", err)
@@ -1158,7 +1169,7 @@ func TestAcceptanceNewBlueGreenEpochSurvivesWatchOnlySecondPass(t *testing.T) {
 		first.LastCompletedDeploymentIdentifier != "bgd-old" {
 		t.Fatalf("first pass did not scope the new epoch: %+v", first)
 	}
-	if first.MetadataFunc != nil || first.TargetDiscovery != nil || first.ImmediateAttempt != nil {
+	if first.MetadataFunc != nil || first.TargetDiscovery != nil {
 		t.Fatalf("new epoch inherited old subordinate facts: %+v", first)
 	}
 
@@ -1175,7 +1186,7 @@ func TestAcceptanceNewBlueGreenEpochSurvivesWatchOnlySecondPass(t *testing.T) {
 		second.LastCompletedDeploymentIdentifier != "bgd-old" {
 		t.Fatalf("watch-only pass lost the new epoch: %+v", second)
 	}
-	if second.MetadataFunc != nil || second.TargetDiscovery != nil || second.ImmediateAttempt != nil {
+	if second.MetadataFunc != nil || second.TargetDiscovery != nil {
 		t.Fatalf("watch-only pass revived old subordinate facts: %+v", second)
 	}
 }

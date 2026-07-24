@@ -639,32 +639,6 @@ const (
 	BlueGreenMetadataFuncOther       BlueGreenMetadataFuncState = "Other"
 )
 
-// BlueGreenImmediateReason identifies why control spent the scenario's single
-// synchronous RDS observation. The attempt belongs to one deployment and is
-// never reset by a reconcile or process restart.
-// +kubebuilder:validation:Enum=MetadataFuncAbstained;CoordinatesMissing
-type BlueGreenImmediateReason string
-
-const (
-	BlueGreenImmediateMetadataFuncAbstained BlueGreenImmediateReason = "MetadataFuncAbstained"
-	BlueGreenImmediateCoordinatesMissing    BlueGreenImmediateReason = "CoordinatesMissing"
-)
-
-// BlueGreenImmediateOutcome is the durable outcome of the one-shot RDS attempt.
-// Requested is checkpointed before runtime may dispatch the call; every
-// terminal result consumes the same budget.
-// +kubebuilder:validation:Enum=Requested;Success;Busy;Skipped;Timeout;Failed
-type BlueGreenImmediateOutcome string
-
-const (
-	BlueGreenImmediateRequested BlueGreenImmediateOutcome = "Requested"
-	BlueGreenImmediateSuccess   BlueGreenImmediateOutcome = "Success"
-	BlueGreenImmediateBusy      BlueGreenImmediateOutcome = "Busy"
-	BlueGreenImmediateSkipped   BlueGreenImmediateOutcome = "Skipped"
-	BlueGreenImmediateTimeout   BlueGreenImmediateOutcome = "Timeout"
-	BlueGreenImmediateFailed    BlueGreenImmediateOutcome = "Failed"
-)
-
 // ReaderSetPhase is the reader-set scenario's display vocabulary.
 // +kubebuilder:validation:Enum=Stable;Verifying;Publishing;Active;Removed
 type ReaderSetPhase string
@@ -749,9 +723,8 @@ type BlueGreenStatus struct {
 	// +kubebuilder:validation:Schemaless
 	// +kubebuilder:validation:Type=object
 	// +kubebuilder:pruning:PreserveUnknownFields
-	Coordinates      *BlueGreenCoordinateSetStatus    `json:"coordinates,omitempty"`
-	ImmediateAttempt *BlueGreenImmediateAttemptStatus `json:"immediateAttempt,omitempty"`
-	MetadataFunc     *BlueGreenMetadataFuncStatus     `json:"metadataFunc,omitempty"`
+	Coordinates  *BlueGreenCoordinateSetStatus `json:"coordinates,omitempty"`
+	MetadataFunc *BlueGreenMetadataFuncStatus  `json:"metadataFunc,omitempty"`
 	// TargetDiscovery is the deployment-scoped SQL topology checkpoint for
 	// the target cluster. Unlike status.rds, its writer and readers come only
 	// from aurora_replica_status().
@@ -792,16 +765,6 @@ type BlueGreenMetadataFuncStatus struct {
 	TargetEndpoint string       `json:"targetEndpoint,omitempty"`
 	TargetPort     int32        `json:"targetPort,omitempty"`
 	ObservedAt     *metav1.Time `json:"observedAt,omitempty"`
-}
-
-// BlueGreenImmediateAttemptStatus is the durable one-shot budget record for one
-// Blue/Green deployment. RequestedAt is set before runtime receives the
-// trigger, so a process crash can skip an observation but cannot repeat it.
-type BlueGreenImmediateAttemptStatus struct {
-	DeploymentIdentifier string                    `json:"deploymentIdentifier"`
-	Reason               BlueGreenImmediateReason  `json:"reason"`
-	Outcome              BlueGreenImmediateOutcome `json:"outcome"`
-	RequestedAt          metav1.Time               `json:"requestedAt"`
 }
 
 // BlueGreenCoordinateSetStatus groups the controller-owned coordinate reducer

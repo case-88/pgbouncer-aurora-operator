@@ -543,14 +543,18 @@ func TestSchedulerCoalescesImmediateRDSIntoOneBroadestRequest(t *testing.T) {
 	s.ArmObservation(key, observe.ObservationRequest{RDSImmediate: observe.RDSImmediateLaneRequest{
 		ObservationLaneRequest: observe.ObservationLaneRequest{NotBefore: now},
 		Scope:                  observe.RDSImmediateCore,
+		Reason:                 observe.RDSImmediateFailoverWriter,
+		Target:                 "db-1",
 	}})
 	s.ArmObservation(key, observe.ObservationRequest{RDSImmediate: observe.RDSImmediateLaneRequest{
 		ObservationLaneRequest: observe.ObservationLaneRequest{NotBefore: now},
 		Scope:                  observe.RDSImmediateBlueGreen,
+		Reason:                 observe.RDSImmediateBlueGreenTerminal,
 	}})
 
-	if trigger := s.TakeObservationTrigger(key, now); trigger.RDSImmediate != observe.RDSImmediateBlueGreen {
-		t.Fatalf("coalesced immediate scope = %v, want BlueGreen", trigger.RDSImmediate)
+	if trigger := s.TakeObservationTrigger(key, now); trigger.RDSImmediate != observe.RDSImmediateBlueGreen ||
+		trigger.RDSImmediateReason != observe.RDSImmediateBlueGreenTerminal {
+		t.Fatalf("coalesced immediate trigger = %#v, want BlueGreen terminal", trigger)
 	}
 	if trigger := s.TakeObservationTrigger(key, now); trigger.RDSImmediate != observe.RDSImmediateNone {
 		t.Fatalf("immediate request was not consumed once: %#v", trigger)

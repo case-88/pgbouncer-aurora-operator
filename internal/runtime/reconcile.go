@@ -133,8 +133,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// succeeds. Due-now RDS requests were already consumed above.
 		r.Scheduler.ArmObservation(req.NamespacedName, decision.Observation)
 	}
-	if cacheErr == nil {
-		logging.Emit(rdsLogger, observe.RDSCallEvents(cacheWrite.Prior, snapshot.RDS, cacheWrite.Next))
+	if cacheErr == nil || snapshot.RDS.Immediate {
+		logging.Emit(rdsLogger, observe.RDSCallEvents(cacheWrite.Prior, snapshot.RDS, cacheWrite.Next, decision.Observation.RDSImmediate))
 	}
 	logging.Emit(reconcileLogger, decision.Events)
 	return ctrl.Result{RequeueAfter: decision.RequeueAfter}, nil
