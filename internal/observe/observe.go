@@ -393,7 +393,7 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	// The synchronous RDS lane runs only from control's one-shot request.
 	// Merely having an open window never spends AWS calls.
 	if o.RDS != nil && trigger.RDSImmediate != RDSImmediateNone {
-		s.RDS = o.mergeImmediateRDS(cr, o.RDS.ObserveImmediate(ctx, cr, trigger.RDSImmediate), s.Now)
+		s = o.ObserveImmediate(ctx, cr, s, trigger.RDSImmediate)
 	}
 	if o.Hosts != nil && trigger.MonitorDue {
 		s.SourceMonitor = <-monitorDone
@@ -441,6 +441,17 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 		s.Manager = o.ManagerSelf.ObserveSelf(ctx)
 	}
 	return s, nil
+}
+
+// ObserveImmediate adds one ticketed RDS answer to an existing pass. Runtime
+// uses it for a due-now control request before applying the final decision.
+func (o Observer) ObserveImmediate(ctx context.Context, cr *v1alpha1.PgBouncerAurora, s Snapshot, scope RDSImmediateScope) Snapshot {
+	if o.RDS == nil || scope == RDSImmediateNone {
+		return s
+	}
+	s.Trigger.RDSImmediate = scope
+	s.RDS = o.mergeImmediateRDS(cr, o.RDS.ObserveImmediate(ctx, cr, scope), s.Now)
+	return s
 }
 
 func (o Observer) observationTrigger(cr *v1alpha1.PgBouncerAurora, now time.Time) ObservationTrigger {

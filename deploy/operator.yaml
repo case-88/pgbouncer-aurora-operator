@@ -83,7 +83,8 @@ spec:
             - --rds-api-timeout=3s
             - --rds-api-interval=5m
             - --rds-api-bluegreen-interval=15m
-            - --rds-api-immediate-interval=5s
+            - --rds-api-immediate-per-second=2
+            - --rds-api-immediate-timeout=1500ms
             - --bluegreen-switch-timeout=3m
             - --bluegreen-switch-resume-timeout=30s
             # Human-readable single-line logs. Use json for log pipelines.

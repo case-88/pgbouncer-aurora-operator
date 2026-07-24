@@ -1202,6 +1202,23 @@ func TestRDSObserveTimeoutIsAFact(t *testing.T) {
 	}
 }
 
+func TestRDSObserveImmediateUsesItsOwnTimeout(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	api := &fakeRDSAPI{block: true}
+	discovery := rdsTestDiscovery(api, func() time.Time { return now })
+	discovery.Timeout = time.Second
+	discovery.ImmediateTimeout = 30 * time.Millisecond
+
+	started := time.Now()
+	got := discovery.ObserveImmediate(context.Background(), rdsTestResource(), RDSImmediateCore)
+	if got.Outcome != RDSOutcomeTimeout {
+		t.Fatalf("an immediate deadline hit must land as Timeout, got %+v", got)
+	}
+	if elapsed := time.Since(started); elapsed >= discovery.Timeout {
+		t.Fatalf("immediate observation used periodic timeout: elapsed=%v periodic=%v", elapsed, discovery.Timeout)
+	}
+}
+
 func TestRDSObserveUsesOperatorRegion(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	api := &fakeRDSAPI{clusters: map[string]rdstypes.DBCluster{"pg-poc": {}}}
@@ -1286,7 +1303,7 @@ func TestRDSObserveImmediateUsesRequestedScope(t *testing.T) {
 	}
 }
 
-func TestRDSObserveCoreImmediateUsesImmediateFloor(t *testing.T) {
+func TestRDSObserveCoreImmediateUsesImmediateRate(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	api := &fakeRDSAPI{clusters: map[string]rdstypes.DBCluster{"pg-poc": {
 		DBClusterMembers: []rdstypes.DBClusterMember{{
@@ -1295,13 +1312,17 @@ func TestRDSObserveCoreImmediateUsesImmediateFloor(t *testing.T) {
 		}},
 	}}}
 	discovery := rdsTestDiscovery(api, func() time.Time { return now })
-	discovery.ImmediateInterval = 5 * time.Second
+	discovery.ImmediatePerSecond = 2
 	cr := rdsTestResource()
 
 	if got := discovery.ObservePeriodic(context.Background(), cr); got.Outcome != RDSOutcomeSuccess {
 		t.Fatalf("first observation must be granted: %+v", got)
 	}
-	now = now.Add(5 * time.Second)
+	now = now.Add(499 * time.Millisecond)
+	if got := discovery.ObserveImmediate(context.Background(), cr, RDSImmediateCore); got.Outcome != RDSOutcomeSkipped {
+		t.Fatalf("a second immediate inside the 500ms rate gap must be skipped: %+v", got)
+	}
+	now = now.Add(time.Millisecond)
 	got := discovery.ObserveImmediate(context.Background(), cr, RDSImmediateCore)
 	if got.Outcome != RDSOutcomeSuccess {
 		t.Fatalf("core immediate must use the immediate floor: %+v", got)

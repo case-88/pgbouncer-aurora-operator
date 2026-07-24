@@ -103,10 +103,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	// The one judgment call, then the one execution call. apply.Apply runs
-	// the Decision's ordered, durable steps; nothing here looks at the
-	// snapshot or assembles scenario order.
+	// Control may ask for one due-now RDS fact. Consume that generic request
+	// synchronously and decide once more; only the final decision is applied.
 	decision := control.Decide(snapshot)
+	if request := decision.Observation.RDSImmediate; r.Observer.RDS != nil &&
+		laneDue(request.ObservationLaneRequest, snapshot.Now) {
+		snapshot = r.Observer.ObserveImmediate(ctx, cr, snapshot, request.Scope)
+		decision = control.Decide(snapshot)
+	}
 	reconcileLogger := log.FromContext(ctx)
 	rdsLogger := log.Log.WithName("observe.rds").WithValues("cr", cr.Name)
 	cacheWrite, cacheErr := apply.SaveRDSCache(ctx, r.applyClient(), cr, snapshot.RDS)
@@ -126,8 +130,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 	if r.Scheduler != nil && decision.Observation.Any() {
-		// Arm only after the report checkpoint succeeds. In particular, the
-		// immediate AWS permission cannot exist without its durable Requested record.
+		// Future observation requests arm only after the report checkpoint
+		// succeeds. Due-now RDS requests were already consumed above.
 		r.Scheduler.ArmObservation(req.NamespacedName, decision.Observation)
 	}
 	if cacheErr == nil {

@@ -39,11 +39,12 @@ const (
 	// lookup only when this window has elapsed. Immediate passes (an open
 	// window) always include it.
 	DefaultRDSBlueGreenInterval = 15 * time.Minute
-	// DefaultRDSImmediateInterval is the per-cluster floor while a scenario
-	// needs fresh control-plane answers NOW (an open blue/green or failover
-	// window, or healthy reader admission without Fresh metadata) — the
-	// immediate path's minimum spacing, an operator flag.
-	DefaultRDSImmediateInterval = 5 * time.Second
+	// DefaultRDSImmediatePerSecond is the per-cluster ticket rate for
+	// current-pass control-plane observations.
+	DefaultRDSImmediatePerSecond = 2
+	// DefaultRDSImmediateTimeout bounds one immediate observation separately
+	// from the slower periodic worker.
+	DefaultRDSImmediateTimeout = 1500 * time.Millisecond
 	// DefaultRDSTimeout bounds one whole observation (all describe calls
 	// share the deadline) so a slow control plane cannot hold a reconcile.
 	DefaultRDSTimeout = 3 * time.Second
@@ -227,13 +228,14 @@ type RDSDiscovery struct {
 	// deliberately delegates selection to the AWS SDK default chain.
 	Region  string
 	Timeout time.Duration
-	// RefreshInterval is the steady per-cluster cadence,
-	// BlueGreenInterval the separate (longer) Blue/Green describe cadence,
-	// and ImmediateInterval the floor while a scenario needs fresh answers
-	// now. All come from operator flags; zero means the default.
-	RefreshInterval   time.Duration
-	BlueGreenInterval time.Duration
-	ImmediateInterval time.Duration
+	// RefreshInterval is the steady per-cluster cadence and
+	// BlueGreenInterval the separate (longer) Blue/Green describe cadence.
+	// ImmediatePerSecond and ImmediateTimeout bound current-pass reads.
+	// All come from operator flags; zero means the default.
+	RefreshInterval    time.Duration
+	BlueGreenInterval  time.Duration
+	ImmediatePerSecond int
+	ImmediateTimeout   time.Duration
 	// NewAPI builds a region-bound client. Tests inject it; nil means the
 	// real AWS SDK with its default credential chain.
 	NewAPI func(ctx context.Context, region string) (RDSAPI, error)
@@ -314,7 +316,7 @@ func (d *RDSDiscovery) ObservePeriodic(ctx context.Context, cr *v1alpha1.PgBounc
 	includeBG :=
 		cr.Status.RDS.BluegreenRefreshedAt == nil ||
 			d.Now().Sub(cr.Status.RDS.BluegreenRefreshedAt.Time) >= bgInterval
-	observation := d.observe(ctx, cr, floor, includeBG, false, false)
+	observation := d.observe(ctx, cr, floor, d.Timeout, includeBG, false, false)
 	d.recordPeriodicOutcome(types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}, observation, d.discoveryNow())
 	return observation
 }
@@ -547,18 +549,29 @@ func (d *RDSDiscovery) ObserveImmediate(ctx context.Context, cr *v1alpha1.PgBoun
 	if cr == nil {
 		return RDSObservation{}
 	}
-	floor := d.ImmediateInterval
-	if floor <= 0 {
-		floor = DefaultRDSImmediateInterval
+	rate := d.ImmediatePerSecond
+	if rate <= 0 {
+		rate = DefaultRDSImmediatePerSecond
 	}
-	observation := d.observe(ctx, cr, floor, scope == RDSImmediateBlueGreen, false, true)
+	timeout := d.ImmediateTimeout
+	if timeout <= 0 {
+		timeout = DefaultRDSImmediateTimeout
+	}
+	observation := d.observe(
+		ctx,
+		cr,
+		time.Second/time.Duration(rate),
+		timeout,
+		scope == RDSImmediateBlueGreen,
+		false,
+		true,
+	)
 	observation.ImmediateScope = scope
 	return observation
 }
 
-func (d *RDSDiscovery) observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora, floor time.Duration, includeBG, readerAdmission, immediate bool) RDSObservation {
+func (d *RDSDiscovery) observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora, floor, timeout time.Duration, includeBG, readerAdmission, immediate bool) RDSObservation {
 	cluster := cr.Spec.Discovery.ClusterName
-	timeout := d.Timeout
 	if timeout <= 0 {
 		timeout = DefaultRDSTimeout
 	}

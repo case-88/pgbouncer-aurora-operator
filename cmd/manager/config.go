@@ -44,7 +44,8 @@ type Config struct {
 	RDSAPITimeout                time.Duration
 	RDSRefreshInterval           time.Duration
 	RDSBlueGreenInterval         time.Duration
-	RDSImmediateInterval         time.Duration
+	RDSImmediatePerSecond        int
+	RDSImmediateTimeout          time.Duration
 	LogFormat                    logging.Format
 	LogDevelopment               bool
 }
@@ -112,8 +113,10 @@ func LoadConfig() (Config, error) {
 		"steady per-cluster RDS observation cadence (also the status.rds cache freshness window)")
 	flag.DurationVar(&cfg.RDSBlueGreenInterval, "rds-api-bluegreen-interval", observe.DefaultRDSBlueGreenInterval,
 		"separate blue/green describe cadence (and its cache freshness window)")
-	flag.DurationVar(&cfg.RDSImmediateInterval, "rds-api-immediate-interval", observe.DefaultRDSImmediateInterval,
-		"per-cluster floor for bounded reader-admission or blue/green RDS observations")
+	flag.IntVar(&cfg.RDSImmediatePerSecond, "rds-api-immediate-per-second", observe.DefaultRDSImmediatePerSecond,
+		"maximum immediate RDS tickets granted per cluster per second")
+	flag.DurationVar(&cfg.RDSImmediateTimeout, "rds-api-immediate-timeout", observe.DefaultRDSImmediateTimeout,
+		"whole-call timeout for one immediate RDS observation")
 	flag.StringVar(&logFormat, "log-format", string(logging.FormatPlain),
 		"log output format: plain or json")
 	flag.BoolVar(&cfg.LogDevelopment, "log-development", false,
@@ -123,6 +126,12 @@ func LoadConfig() (Config, error) {
 	format, err := logging.ParseFormat(logFormat)
 	if err != nil {
 		return Config{}, fmt.Errorf("invalid --log-format: %w", err)
+	}
+	if cfg.RDSImmediatePerSecond <= 0 {
+		return Config{}, fmt.Errorf("--rds-api-immediate-per-second must be greater than zero")
+	}
+	if cfg.RDSImmediateTimeout <= 0 {
+		return Config{}, fmt.Errorf("--rds-api-immediate-timeout must be greater than zero")
 	}
 	cfg.LogFormat = format
 	return cfg, nil

@@ -99,12 +99,13 @@ func run(cfg Config) error {
 			Now:    time.Now,
 			MinGap: time.Second / time.Duration(max(cfg.RDSRatePerSecond, 1)),
 		},
-		Now:               time.Now,
-		Region:            cfg.RDSAPIRegion,
-		Timeout:           cfg.RDSAPITimeout,
-		RefreshInterval:   cfg.RDSRefreshInterval,
-		BlueGreenInterval: cfg.RDSBlueGreenInterval,
-		ImmediateInterval: cfg.RDSImmediateInterval,
+		Now:                time.Now,
+		Region:             cfg.RDSAPIRegion,
+		Timeout:            cfg.RDSAPITimeout,
+		RefreshInterval:    cfg.RDSRefreshInterval,
+		BlueGreenInterval:  cfg.RDSBlueGreenInterval,
+		ImmediatePerSecond: cfg.RDSImmediatePerSecond,
+		ImmediateTimeout:   cfg.RDSImmediateTimeout,
 	}
 	managedNames := splitNames(cfg.WatchNames)
 	managerSelf := observe.KubeManagerSelf{

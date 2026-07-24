@@ -38,6 +38,8 @@ type fakeWorld struct {
 	monitor         observe.MonitorObservation
 	rds             observe.RDSObservation
 	discoveries     int
+	immediateCalls  int
+	immediateScopes []observe.RDSImmediateScope
 }
 
 func (w *fakeWorld) Discover(context.Context, *v1alpha1.PgBouncerAurora) observe.DiscoveryObservation {
@@ -64,8 +66,13 @@ func (w *fakeWorld) CheckMetadataFunc(context.Context, *v1alpha1.PgBouncerAurora
 func (w *fakeWorld) ObservePeriodic(context.Context, *v1alpha1.PgBouncerAurora) observe.RDSObservation {
 	return w.rds
 }
-func (w *fakeWorld) ObserveImmediate(context.Context, *v1alpha1.PgBouncerAurora, observe.RDSImmediateScope) observe.RDSObservation {
-	return w.rds
+func (w *fakeWorld) ObserveImmediate(_ context.Context, _ *v1alpha1.PgBouncerAurora, scope observe.RDSImmediateScope) observe.RDSObservation {
+	w.immediateCalls++
+	w.immediateScopes = append(w.immediateScopes, scope)
+	result := w.rds
+	result.Immediate = true
+	result.ImmediateScope = scope
+	return result
 }
 
 // endpointRecordingMonitor models the real monitor boundary for cadence
@@ -1016,6 +1023,63 @@ func TestAcceptanceBlueGreenPreparedScopesFastObservation(t *testing.T) {
 	}
 	if !blueWriterSeen || !greenWriterSeen || !blueReadersSeen {
 		t.Fatalf("prepared fast monitor calls = %v, want complete Blue and Green role groups", recorder.snapshot())
+	}
+}
+
+func TestAcceptanceDueImmediateRDSIsConsumedBeforeApply(t *testing.T) {
+	world := steadyWorld()
+	h := newHarness(t, world)
+	h.reconcile("bootstrap")
+
+	world.rds.BlueGreen = observe.BlueGreenObservation{
+		Checked:              true,
+		DeploymentIdentifier: "bgd-immediate",
+		Exists:               true,
+		Status:               "AVAILABLE",
+		TargetWriter:         "db-1-green",
+		TargetMembers: map[string]observe.RDSInstance{
+			"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN"},
+		},
+	}
+	h.refreshPeriodicRDS("prepared-rds")
+	h.reconcile("enter-prepared")
+	h.setTargetDiscoveryCheckpoint("bgd-immediate", "db-1-green", nil, map[string]string{
+		"db-1-green": "db-1-green.example",
+	})
+
+	cr := &v1alpha1.PgBouncerAurora{}
+	if err := h.reconciler.Get(context.Background(), h.request.NamespacedName, cr); err != nil {
+		t.Fatalf("read prepared status: %v", err)
+	}
+	unsupported := false
+	cr.Status.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
+		DeploymentIdentifier: "bgd-immediate",
+		Supported:            &unsupported,
+	}
+	if err := h.reconciler.Status().Update(context.Background(), cr); err != nil {
+		t.Fatalf("mark metadata function unsupported: %v", err)
+	}
+
+	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	world.monitor.Hosts["db-1-green"] = observe.HostCheck{
+		Reachable: true, ReadOnly: true, Identity: "db-1-green",
+		Address: "192.0.2.10", Port: 5432, AddressVerified: true,
+	}
+	world.rds.BlueGreen.Status = "SWITCHOVER_IN_PROGRESS"
+
+	h.reconcile("request-and-consume-immediate")
+
+	if world.immediateCalls != 1 || len(world.immediateScopes) != 1 ||
+		world.immediateScopes[0] != observe.RDSImmediateBlueGreen {
+		t.Fatalf("same-pass immediate calls = %d scopes=%v", world.immediateCalls, world.immediateScopes)
+	}
+	writer, _ := h.publishedDesired("writer")
+	if writer.DesiredGeneration != 2 || writer.ApplyMode != contract.ApplyModeHold ||
+		!reflect.DeepEqual(writer.BackendHosts, []string{"192.0.2.10"}) {
+		t.Fatalf("only the final post-immediate decision may publish: writer=%+v bluegreen=%+v", writer, h.status().BlueGreen)
+	}
+	if status := h.status().BlueGreen; status.Phase != v1alpha1.BlueGreenSwitching {
+		t.Fatalf("same-pass immediate result was not consumed before apply: %+v", status)
 	}
 }
 
