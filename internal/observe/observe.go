@@ -721,7 +721,6 @@ func RDSCallEvents(prior v1alpha1.RDSCacheStatus, obs RDSObservation, next v1alp
 		return []logging.Event{{
 			Source:  source,
 			Summary: "observation failed",
-			Detail:  "The bounded RDS describe did not complete.",
 			Attrs:   attrs,
 			Err:     errors.New(obs.Err),
 		}}
@@ -730,7 +729,6 @@ func RDSCallEvents(prior v1alpha1.RDSCacheStatus, obs RDSObservation, next v1alp
 		return []logging.Event{{
 			Source:  source,
 			Summary: "observation completed",
-			Detail:  "One requesting scenario paid for one immediate control-plane read.",
 			Attrs:   attrs,
 		}}
 	}
@@ -739,7 +737,6 @@ func RDSCallEvents(prior v1alpha1.RDSCacheStatus, obs RDSObservation, next v1alp
 		return []logging.Event{{
 			Source:  source,
 			Summary: "refresh confirmed cache",
-			Detail:  "The steady refresh found nothing new.",
 			Attrs:   attrs,
 			Debug:   true,
 		}}
@@ -747,7 +744,6 @@ func RDSCallEvents(prior v1alpha1.RDSCacheStatus, obs RDSObservation, next v1alp
 	return []logging.Event{{
 		Source:  source,
 		Summary: "refresh found changes",
-		Detail:  "The steady refresh established new control-plane facts.",
 		Attrs:   append(attrs, "changes", strings.Join(changes, "; ")),
 	}}
 }

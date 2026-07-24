@@ -222,7 +222,7 @@ func logDeploymentApply(ctx context.Context, crName string, result ApplyResult) 
 	logging.Emit(log.FromContext(ctx).WithValues("cr", crName), []logging.Event{{
 		Source:  logging.SourceApplyWorkload,
 		Summary: "deployment render applied",
-		Detail:  "The current CR render changed this fixed PgBouncer Deployment; this is normal workload reconciliation, not an agent upgrade campaign.",
+		Detail:  "CR reconcile; not agent upgrade",
 		Attrs: []any{
 			"deployment", result.Deployment,
 			"role", result.Role,

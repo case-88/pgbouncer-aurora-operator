@@ -332,9 +332,10 @@ func emptyValue(value any) bool {
 	}
 }
 
-// Event is a log-on-change record. Summary is a stable short action, Detail
-// explains the observed fact, Attrs carries structured values, and Err marks
-// an error-level event. Debug routes the event to verbosity 1. Source names
+// Event is a log-on-change record. Summary is a stable short action. Detail
+// adds a cause, action, or effect only when Attrs do not already say it.
+// Attrs carries structured values, and Err marks an error-level event. Debug
+// routes the event to verbosity 1. Source names
 // the meaning-level origin (a Source* constant); when set it replaces the
 // emitting pump's logger name in the output, so the line says which scenario
 // or subsystem the fact belongs to. Empty keeps the emitter's name.

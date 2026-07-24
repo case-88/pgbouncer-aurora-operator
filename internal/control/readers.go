@@ -489,7 +489,7 @@ func readerMembershipEvents(verdict ReaderVerdict) []logging.Event {
 		events = append(events, logging.Event{
 			Source:  logging.SourceReaders,
 			Summary: string(verdict.Phase) + ": readers added",
-			Detail:  "Monitor-confirmed readers joined the published list.",
+			Detail:  "health gate passed",
 			Attrs:   []any{"readers", strings.Join(verdict.Added, ",")},
 		})
 	}
@@ -497,7 +497,6 @@ func readerMembershipEvents(verdict ReaderVerdict) []logging.Event {
 		events = append(events, logging.Event{
 			Source:  logging.SourceReaders,
 			Summary: string(verdict.Phase) + ": readers removed",
-			Detail:  "Readers left the published list after their removal gates were met.",
 			Attrs:   []any{"readers", strings.Join(verdict.Removed, ",")},
 		})
 	}
@@ -522,7 +521,7 @@ func readerAdmissionEvents(s observe.Snapshot, verdict ReaderVerdict) []logging.
 		return []logging.Event{{
 			Source:  logging.SourceReaders,
 			Summary: "admission metadata refreshed",
-			Detail:  "A bounded RDS observation completed before the healthy reader was admitted.",
+			Detail:  "immediate RDS check before publish",
 			Attrs:   attrs,
 		}}
 	}
@@ -530,14 +529,14 @@ func readerAdmissionEvents(s observe.Snapshot, verdict ReaderVerdict) []logging.
 		return []logging.Event{{
 			Source:  logging.SourceReaders,
 			Summary: "admission used fresh metadata",
-			Detail:  "A Fresh durable RDS observation was available before the healthy reader was admitted.",
+			Detail:  "fresh RDS cache before publish",
 			Attrs:   attrs,
 		}}
 	}
 	return []logging.Event{{
 		Source:  logging.SourceReaders,
 		Summary: "admitted with RDS metadata unavailable",
-		Detail:  "Prefer admitted the healthy reader after its bounded RDS observation produced no fresh metadata.",
+		Detail:  "RDS unavailable; Prefer admitted by health",
 		Attrs:   attrs,
 	}}
 }

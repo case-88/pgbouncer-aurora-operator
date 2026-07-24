@@ -145,7 +145,6 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 		events = append(events, logging.Event{
 			Source:  logging.SourceTopology,
 			Summary: "topology established",
-			Detail:  "SQL discovery produced the first arbitrated topology for this cluster.",
 			Attrs: []any{
 				"writer", next.Topology.Writer,
 				"readers", strings.Join(next.Topology.Readers, ","),
@@ -157,7 +156,6 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 			events = append(events, logging.Event{
 				Source:  logging.SourceTopology,
 				Summary: "observed writer changed",
-				Detail:  "The arbitrated topology reports a different writer than the durable member cache held.",
 				Attrs:   []any{"from", prior.Topology.Writer, "to", next.Topology.Writer, "confidence", next.Topology.Confidence},
 			})
 		}
@@ -175,7 +173,6 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 			events = append(events, logging.Event{
 				Source:  logging.SourceReaders,
 				Summary: "durable reader members changed",
-				Detail:  "SQL discovery or an explicit removal gate changed the direct-monitor reader member cache.",
 				Attrs:   attrs,
 			})
 		}
@@ -186,7 +183,7 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 			events = append(events, logging.Event{
 				Source:  logging.SourceTopology,
 				Summary: "topology source disagreement detected",
-				Detail:  "Topology observations disagree; control applied the explicit source precedence and safety veto rules.",
+				Detail:  "source precedence applied; unsafe switch blocked",
 				Attrs: []any{
 					"sqlWriter", s.Discovery.Writer,
 					"rdsWriter", s.RDS.Writer,
@@ -198,7 +195,6 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 			events = append(events, logging.Event{
 				Source:  logging.SourceTopology,
 				Summary: "topology source disagreement resolved",
-				Detail:  "Topology observations no longer disagree.",
 				Attrs: []any{
 					"writer", next.Topology.Writer,
 					"previousConflicts", strings.Join(prior.Topology.Conflicts, "; "),
@@ -219,7 +215,7 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 		events = append(events, logging.Event{
 			Source:  logging.SourceHealth,
 			Summary: "instance changed: " + name + " " + string(beforePhase) + " -> " + string(nextPhase),
-			Detail:  "The direct-monitor streak crossed its threshold and the durable health verdict moved.",
+			Detail:  "threshold reached",
 			Attrs: []any{
 				"failureStreak", instance.FailureStreak,
 				"recoveryStreak", instance.RecoveryStreak,
@@ -235,7 +231,6 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 		events = append(events, logging.Event{
 			Source:  logging.SourceFailover,
 			Summary: "phase changed: " + from + " -> " + to,
-			Detail:  "The failover scenario moved to a new phase.",
 			Attrs: []any{
 				"oldWriter", next.Failover.OldWriter,
 				"newWriter", next.Failover.NewWriter,
@@ -247,7 +242,7 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 		events = append(events, logging.Event{
 			Source:  logging.SourceFailover,
 			Summary: "old writer deleting confirmed",
-			Detail:  "The control plane reported the old writer deleting; its reader return stays blocked for this window.",
+			Detail:  "reader return blocked for this window",
 			Attrs:   []any{"oldWriter", next.Failover.OldWriter},
 		})
 	}
@@ -257,7 +252,6 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 		events = append(events, logging.Event{
 			Source:  logging.SourceBlueGreen,
 			Summary: "phase changed: " + from + " -> " + to,
-			Detail:  "The blue/green scenario moved to a new phase.",
 			Attrs: []any{
 				"source", next.BlueGreen.Source,
 				"committed", next.BlueGreen.CommittedCoordinate,
@@ -268,7 +262,6 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 		event := logging.Event{
 			Source:  logging.SourceBlueGreen,
 			Summary: "blocked reason changed",
-			Detail:  "The blue/green safety gate changed its durable hold reason.",
 			Attrs:   []any{"from", prior.BlueGreen.BlockedReason, "to", next.BlueGreen.BlockedReason},
 		}
 		if next.BlueGreen.BlockedReason == blueGreenBlockedSplitBrain {
@@ -282,7 +275,6 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 		event := logging.Event{
 			Source:  logging.SourceBlueGreen,
 			Summary: "metadataFunc state changed: " + from + " -> " + to,
-			Detail:  "The live SQL metadata function returned a different switchover state.",
 			Attrs:   []any{"rawStatus", next.BlueGreen.MetadataFunc.RawStatus},
 		}
 		// A successful Green retry only annotates this existing change event;
@@ -313,7 +305,6 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 		events = append(events, logging.Event{
 			Source:  logging.SourceFallback,
 			Summary: "phase changed: " + from + " -> " + to,
-			Detail:  "The reader list's writer-fallback state moved.",
 			Attrs: []any{
 				"targetWriter", next.Fallback.TargetWriter,
 			},
@@ -326,7 +317,7 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 		events = append(events, logging.Event{
 			Source:  logging.SourceReaders,
 			Summary: "set phase changed: " + from + " -> " + to,
-			Detail:  "The reader membership scenario moved without publishing an add or removal in this pass.",
+			Detail:  "no reader wire change",
 		})
 	}
 	return events
@@ -356,7 +347,6 @@ func reportDebugEvents(s observe.Snapshot, d Decision) []logging.Event {
 	}
 	return []logging.Event{{
 		Summary: "pass evaluated",
-		Detail:  "One reconcile pass finished its judgment.",
 		Attrs:   attrs,
 		Debug:   true,
 	}}

@@ -93,7 +93,7 @@ func emitRoutingPublish(ctx context.Context, desired contract.Desired, report Pu
 	logging.Emit(log.FromContext(ctx), []logging.Event{{
 		Source:  logging.SourceApplyRouting,
 		Summary: "desired routing published",
-		Detail:  "A changed role payload was written to the desired ConfigMap for agent execution.",
+		Detail:  "desired ConfigMap updated",
 		Attrs: []any{
 			"role", desired.Role,
 			"generation", report.Generation,

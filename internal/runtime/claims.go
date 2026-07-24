@@ -330,7 +330,7 @@ func (c *OperatorClaims) recordClaim(ctx context.Context, cr *v1alpha1.PgBouncer
 	logging.Emit(log.Log.WithName("runtime.ownership").WithValues("cr", cr.Name), []logging.Event{{
 		Source:  logging.SourceOwnership,
 		Summary: "claim acquired",
-		Detail:  "This operator Deployment now runs the CR's workers and writes.",
+		Detail:  "write ownership acquired",
 		Attrs:   []any{"operatorID", c.OperatorID, "lease", leaseName},
 	}})
 }

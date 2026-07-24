@@ -78,7 +78,7 @@ func (s *Scheduler) initializeUpgradeLifecycle(ctx context.Context, crs []v1alph
 		logging.Emit(log.FromContext(ctx).WithValues("cr", cr.Name), []logging.Event{{
 			Source:  logging.SourceUpgrade,
 			Summary: "startup authorization recorded",
-			Detail:  "The leader granted this CR its one startup authorization; a windowed CR gets a check only and waits for cron.",
+			Detail:  "startup token; windowed CR waits for cron",
 			Attrs:   []any{"kind", string(kind)},
 			Debug:   true,
 		}})
@@ -87,7 +87,7 @@ func (s *Scheduler) initializeUpgradeLifecycle(ctx context.Context, crs []v1alph
 	logging.Emit(log.FromContext(ctx), []logging.Event{{
 		Source:  logging.SourceUpgrade,
 		Summary: "lifecycle running",
-		Detail:  "Every initial CR received its startup authorization; only cron occurrences authorize campaigns from here.",
+		Detail:  "initial authorization complete; cron-only from now",
 		Attrs:   []any{"initialCRs", len(crs)},
 	}})
 }
@@ -149,7 +149,7 @@ func (s *Scheduler) calculateCronUpgradeTriggers(ctx context.Context, crs []v1al
 				logging.Emit(log.FromContext(ctx).WithValues("cr", cr.Name), []logging.Event{{
 					Source:  logging.SourceUpgrade,
 					Summary: "schedule invalid",
-					Detail:  "The upgradeWindow expression did not parse; no cron authorization will fire until the spec changes.",
+					Detail:  "no cron until spec changes",
 					Attrs:   []any{"window", expression},
 					Err:     err,
 				}})
@@ -164,7 +164,6 @@ func (s *Scheduler) calculateCronUpgradeTriggers(ctx context.Context, crs []v1al
 			logging.Emit(log.FromContext(ctx).WithValues("cr", cr.Name), []logging.Event{{
 				Source:  logging.SourceUpgrade,
 				Summary: "schedule registered",
-				Detail:  "The upgradeWindow cron parsed; campaign authorizations fire on its occurrences.",
 				Attrs:   []any{"window", expression, "nextFire", nextFire.Format(time.RFC3339)},
 			}})
 			continue
@@ -217,7 +216,7 @@ func (s *Scheduler) authorizeCronUpgradeTriggers(ctx context.Context, due []v1al
 		logging.Emit(log.FromContext(ctx).WithValues("cr", cr.Name), []logging.Event{{
 			Source:  logging.SourceUpgrade,
 			Summary: "cron authorized",
-			Detail:  "An upgradeWindow occurrence elapsed; one campaign authorization was recorded for the next reconcile.",
+			Detail:  "one-shot reconcile authorization",
 			Attrs:   []any{"window", strings.TrimSpace(cr.Spec.Agent.UpgradeWindow)},
 		}})
 		// A cron occurrence is an explicit campaign authority, so it must

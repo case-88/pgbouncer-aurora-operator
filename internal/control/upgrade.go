@@ -499,7 +499,7 @@ func agentUpgradeEvents(s observe.Snapshot, compatibility AgentContractVerdict, 
 		events = append(events, logging.Event{
 			Source:  logging.SourceContract,
 			Summary: "incompatible: " + string(compatibility.Phase),
-			Detail:  "No safe contract dialect is available, so normal control mutation is frozen.",
+			Detail:  "control mutation frozen",
 			Attrs:   attrs,
 			Err:     errors.New(compatibility.Message),
 		})
@@ -511,7 +511,7 @@ func agentUpgradeEvents(s observe.Snapshot, compatibility AgentContractVerdict, 
 			events = append(events, logging.Event{
 				Source:  logging.SourceUpgrade,
 				Summary: "image drift observed",
-				Detail:  "The None policy keeps existing deployment images unchanged.",
+				Detail:  "policy=None; image unchanged",
 				Attrs: append(attrs,
 					"severity", "warning",
 					"deployments", strings.Join(roles, ","),
@@ -524,14 +524,12 @@ func agentUpgradeEvents(s observe.Snapshot, compatibility AgentContractVerdict, 
 	from := upgradePhaseOrNone(prior.Phase)
 	to := upgradePhaseOrNone(next.Phase)
 	if from != to && (upgrade.Started || activeAgentUpgrade(prior) || activeAgentUpgrade(next)) {
-		detail := "The authorized image campaign moved to a new phase."
+		detail := ""
 		switch to {
 		case v1alpha1.AgentUpgradePhaseComplete:
-			detail = "The authorized image campaign converged on both fixed deployments."
+			detail = "both deployments converged"
 		case v1alpha1.AgentUpgradePhaseWaitingForConvergence:
-			detail = "The selected deployment is waiting for Ready Pods and compatible generation acknowledgements."
-		case v1alpha1.AgentUpgradePhaseBlocked:
-			detail = "The authorized image campaign cannot advance safely."
+			detail = "waiting for Ready Pods and generation ack"
 		}
 		events = append(events, logging.Event{
 			Source:  logging.SourceUpgrade,
