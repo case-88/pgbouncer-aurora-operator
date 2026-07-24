@@ -31,7 +31,7 @@ func advancePendingSwitch(s observe.Snapshot, evidence EvidenceVerdict, view obs
 		verdict.Phase = v1alpha1.BlueGreenSuspected
 		return verdict
 	}
-	if blueWriteLocked(s) {
+	if blueWriteLocked(s) || blueSourceOutageObserved(s, roles) {
 		verdict.Source = updateSourceWriter(s, evidence, verdict.Source)
 		verdict.Suspected = true
 		verdict.Phase = v1alpha1.BlueGreenSuspected

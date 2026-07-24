@@ -2465,6 +2465,42 @@ func TestAcceptanceStatusRDSCacheSurvivesReconcile(t *testing.T) {
 	}
 }
 
+func TestAcceptancePeriodicRDSCacheOpensPreparedAfterRestart(t *testing.T) {
+	for _, status := range []string{"PROVISIONING", "AVAILABLE"} {
+		t.Run(status, func(t *testing.T) {
+			world := steadyWorld()
+			world.rds.BlueGreen = observe.BlueGreenObservation{
+				Checked:              true,
+				DeploymentIdentifier: "bgd-periodic",
+				Exists:               true,
+				Status:               status,
+			}
+			h := newHarness(t, world)
+
+			// The startup/periodic worker has already saved status.rds. A new
+			// reconciler has no in-memory Blue/Green fact and must open
+			// Prepared from that durable cache alone.
+			h.reconciler = &Reconciler{
+				Client: h.reconciler.Client,
+				Observer: observe.Observer{
+					Client: h.reconciler.Client,
+					SQL:    world,
+					Hosts:  world,
+					RDS:    world,
+					Now:    func() time.Time { return time.Unix(1752300000, 0) },
+				},
+			}
+			world.rds = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
+			h.reconcile("restart-cache-pass")
+
+			got := h.status().BlueGreen
+			if got.Phase != v1alpha1.BlueGreenPrepared || got.DeploymentIdentifier != "bgd-periodic" {
+				t.Fatalf("fresh periodic %s cache did not open Prepared after restart: %+v", status, got)
+			}
+		})
+	}
+}
+
 // The test.84 regression pinned whole: a fault-free switch moves the
 // reader wire exactly twice — once onto the green coordinates, once onto
 // the restored names — and every pass in between holds. The hold between

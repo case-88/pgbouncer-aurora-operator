@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -2929,6 +2930,49 @@ func TestBlueGreenNewDeploymentClearsPriorDeploymentFactsBeforeWatchPass(t *test
 	}
 }
 
+func TestBlueGreenNewDeploymentDoesNotRepeatUnsupportedEvent(t *testing.T) {
+	unsupported := false
+	observedAt := metav1.NewTime(time.Unix(1752300000, 0))
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
+			MetadataFunc: &v1alpha1.BlueGreenMetadataFuncStatus{
+				Supported:  &unsupported,
+				ObservedAt: &observedAt,
+			},
+		}
+		view := blueGreenView("AVAILABLE")
+		view.DeploymentIdentifier = "bgd-new"
+		s.RDS.BlueGreen = view
+		s.Monitor.MetadataFunc = nil
+	})
+
+	prepared := Decide(s)
+	metadata := prepared.Report.BlueGreen.MetadataFunc
+	if metadata == nil || metadata.Supported == nil || *metadata.Supported ||
+		metadata.DeploymentIdentifier != "" || metadata.State != "" {
+		t.Fatalf("a deployment boundary must retain only the prior capability display: %+v", metadata)
+	}
+	for _, event := range prepared.Events {
+		if strings.HasPrefix(event.Summary, "metadataFunc state changed:") {
+			t.Fatalf("retaining the same unsupported capability must not emit another state change: %+v", event)
+		}
+	}
+
+	s.Resource.Status = prepared.Report
+	s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: false}
+	checked := Decide(s)
+	metadata = checked.Report.BlueGreen.MetadataFunc
+	if metadata == nil || metadata.Supported == nil || *metadata.Supported ||
+		metadata.DeploymentIdentifier != "bgd-new" {
+		t.Fatalf("the new deployment's own check must replace the display-only capability: %+v", metadata)
+	}
+	for _, event := range checked.Events {
+		if strings.HasPrefix(event.Summary, "metadataFunc state changed:") {
+			t.Fatalf("Unsupported -> Unsupported is not a state change: %+v", event)
+		}
+	}
+}
+
 func TestBlueGreenRepairsMixedDeploymentScope(t *testing.T) {
 	oldObserved := metav1.NewTime(time.Unix(1752300000, 0))
 	s := writerSnapshot(func(s *observe.Snapshot) {
@@ -3774,6 +3818,191 @@ func TestBlueGreenSuspectsOnBlueWriteLock(t *testing.T) {
 	}
 	if verdict.Tick != tickWindow || !verdict.Observation.Discovery.NotBefore.IsZero() || verdict.Observation.TargetDiscovery.NotBefore.IsZero() || verdict.Observation.Monitor.NotBefore.IsZero() || verdict.Observation.Monitor.Scope != observe.MonitorScopeFull {
 		t.Fatalf("Suspected accelerates only the monitor; SQL discovery stays steady: %+v", verdict)
+	}
+}
+
+func TestBlueGreenSuspectsOnCurrentBlueSourceOutage(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		readers []string
+	}{
+		{name: "one member"},
+		{name: "multiple members", readers: []string{"db-0", "db-2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := blueGreenStartSnapshotFixture()
+			s.Discovery.Readers = tc.readers
+			for _, name := range append([]string{"db-1"}, tc.readers...) {
+				check := s.SourceMonitor.Hosts[name]
+				check.Reachable = false
+				s.SourceMonitor.Hosts[name] = check
+			}
+			unsupported := false
+			s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
+				DeploymentIdentifier: "bgd-snapshot-1",
+				MetadataFunc: &v1alpha1.BlueGreenMetadataFuncStatus{
+					DeploymentIdentifier: "bgd-snapshot-1",
+					Supported:            &unsupported,
+				},
+			}
+			rebuildCompatibilityMonitor(&s)
+
+			verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+			if verdict.Phase != v1alpha1.BlueGreenSuspected || !verdict.Suspected ||
+				!verdict.OwnsWriter || !verdict.OwnsReader {
+				t.Fatalf("a current whole-source outage must open Suspected: %+v", verdict)
+			}
+			if verdict.Target.Publish || !reflect.DeepEqual(verdict.Reader.Desired, s.Published.Reader.Desired) {
+				t.Fatalf("Suspected must freeze routing without publishing a writer change: %+v", verdict)
+			}
+			if verdict.Observation.RDSImmediate.Scope != observe.RDSImmediateBlueGreen {
+				t.Fatalf("unsupported metadata must request the existing immediate RDS lane: %+v", verdict.Observation)
+			}
+		})
+	}
+}
+
+func TestBlueGreenSourceOutageNeedsCompleteCurrentEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*observe.Snapshot)
+	}{
+		{
+			name: "missing writer check",
+			mutate: func(s *observe.Snapshot) {
+				delete(s.SourceMonitor.Hosts, "db-1")
+			},
+		},
+		{
+			name: "missing reader check",
+			mutate: func(s *observe.Snapshot) {
+				delete(s.SourceMonitor.Hosts, "db-0")
+			},
+		},
+		{
+			name: "one reader still reachable",
+			mutate: func(s *observe.Snapshot) {
+				check := s.SourceMonitor.Hosts["db-0"]
+				check.Reachable = true
+				s.SourceMonitor.Hosts["db-0"] = check
+			},
+		},
+		{
+			name: "missing target writer check",
+			mutate: func(s *observe.Snapshot) {
+				delete(s.BlueGreenTargetMonitor.Hosts, "green-writer")
+			},
+		},
+		{
+			name: "target writer unreachable",
+			mutate: func(s *observe.Snapshot) {
+				check := s.BlueGreenTargetMonitor.Hosts["green-writer"]
+				check.Reachable = false
+				s.BlueGreenTargetMonitor.Hosts["green-writer"] = check
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := blueGreenStartSnapshotFixture()
+			for _, name := range []string{"db-0", "db-1", "db-2"} {
+				check := s.SourceMonitor.Hosts[name]
+				check.Reachable = false
+				s.SourceMonitor.Hosts[name] = check
+			}
+			tc.mutate(&s)
+			rebuildCompatibilityMonitor(&s)
+
+			verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+			if verdict.Suspected || verdict.OwnsWriter || verdict.OwnsReader {
+				t.Fatalf("partial or contradictory evidence must not open Suspected: %+v", verdict)
+			}
+		})
+	}
+}
+
+func TestBlueGreenSourceOutageDoesNotStealSQLWriterChange(t *testing.T) {
+	s := blueGreenStartSnapshotFixture()
+	s.Discovery.Writer = "db-2"
+	s.Discovery.Readers = []string{"db-0", "db-1"}
+	for _, name := range []string{"db-0", "db-1", "db-2"} {
+		check := s.SourceMonitor.Hosts[name]
+		check.Reachable = false
+		s.SourceMonitor.Hosts[name] = check
+	}
+	rebuildCompatibilityMonitor(&s)
+
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.Suspected || verdict.OwnsWriter || verdict.OwnsReader {
+		t.Fatalf("a changed SQL writer belongs to failover, not Blue/Green suspicion: %+v", verdict)
+	}
+}
+
+func TestBlueGreenSourceOutagePersistsUntilGreenWriterOpens(t *testing.T) {
+	s := blueGreenStartSnapshotFixture()
+	for _, name := range []string{"db-0", "db-1", "db-2"} {
+		check := s.SourceMonitor.Hosts[name]
+		check.Reachable = false
+		s.SourceMonitor.Hosts[name] = check
+	}
+	rebuildCompatibilityMonitor(&s)
+
+	suspected := Decide(s)
+	if suspected.Report.BlueGreen.Phase != v1alpha1.BlueGreenSuspected {
+		t.Fatalf("first whole-source outage pass must persist Suspected: %+v", suspected.Report.BlueGreen)
+	}
+
+	s.Resource.Status = suspected.Report
+	s.Now = s.Now.Add(100 * time.Millisecond)
+	held := Decide(s)
+	if held.Report.BlueGreen.Phase != v1alpha1.BlueGreenSuspected ||
+		!reflect.DeepEqual(held.Writer.Desired.BackendHosts, s.Published.Writer.Desired.BackendHosts) ||
+		held.Writer.Desired.ApplyMode != s.Published.Writer.Desired.ApplyMode ||
+		!reflect.DeepEqual(held.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts) ||
+		held.Reader.Desired.ApplyMode != s.Published.Reader.Desired.ApplyMode {
+		t.Fatalf("continued source failure must hold Suspected without changing routing: %+v", held)
+	}
+
+	s.Resource.Status = held.Report
+	s.Now = s.Now.Add(100 * time.Millisecond)
+	greenWriter := s.BlueGreenTargetMonitor.Hosts["green-writer"]
+	greenWriter.ReadOnly = false
+	s.BlueGreenTargetMonitor.Hosts["green-writer"] = greenWriter
+	rebuildCompatibilityMonitor(&s)
+	confirmed := Decide(s)
+	if confirmed.Report.BlueGreen.Phase != v1alpha1.BlueGreenSwitching ||
+		!confirmed.Writer.Publish || confirmed.Writer.Desired.ApplyMode != contract.ApplyModeHold {
+		t.Fatalf("a writable Green writer must confirm the durable suspicion and publish HOLD once: %+v", confirmed)
+	}
+}
+
+func TestBlueGreenSourceOutageImmediateRDSConfirms(t *testing.T) {
+	s := blueGreenStartSnapshotFixture()
+	for _, name := range []string{"db-0", "db-1", "db-2"} {
+		check := s.SourceMonitor.Hosts[name]
+		check.Reachable = false
+		s.SourceMonitor.Hosts[name] = check
+	}
+	rebuildCompatibilityMonitor(&s)
+
+	suspected := Decide(s)
+	s.Resource.Status = suspected.Report
+	s.Now = s.Now.Add(100 * time.Millisecond)
+	s.Trigger.RDSImmediate = observe.RDSImmediateBlueGreen
+	s.RDS = observe.RDSObservation{
+		Outcome:   observe.RDSOutcomeSuccess,
+		Immediate: true,
+		BlueGreen: observe.BlueGreenObservation{
+			Checked:              true,
+			DeploymentIdentifier: "bgd-snapshot-1",
+			Exists:               true,
+			Status:               blueGreenInProgress,
+		},
+	}
+
+	confirmed := Decide(s)
+	if confirmed.Report.BlueGreen.Phase != v1alpha1.BlueGreenSwitching ||
+		!confirmed.Writer.Publish || confirmed.Writer.Desired.ApplyMode != contract.ApplyModeHold {
+		t.Fatalf("immediate RDS IN_PROGRESS must confirm the durable source-outage suspicion: %+v", confirmed)
 	}
 }
 

@@ -272,32 +272,34 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 	if !metadataFuncStatusEqual(prior.BlueGreen.MetadataFunc, next.BlueGreen.MetadataFunc) && next.BlueGreen.MetadataFunc != nil {
 		from := metadataFuncStateLabel(prior.BlueGreen.MetadataFunc)
 		to := metadataFuncStateLabel(next.BlueGreen.MetadataFunc)
-		event := logging.Event{
-			Source:  logging.SourceBlueGreen,
-			Summary: "metadataFunc state changed: " + from + " -> " + to,
-			Attrs:   []any{"rawStatus", next.BlueGreen.MetadataFunc.RawStatus},
-		}
-		// A successful Green retry only annotates this existing change event;
-		// it never creates a per-cadence INFO line.
-		if check := s.Monitor.MetadataFunc; check != nil && check.GreenRetry && check.Err == "" {
-			source := "green-writer-fallback"
-			if check.SourceErr != "" {
-				source = "green-writer-retry"
+		if from != to {
+			event := logging.Event{
+				Source:  logging.SourceBlueGreen,
+				Summary: "metadataFunc state changed: " + from + " -> " + to,
+				Attrs:   []any{"rawStatus", next.BlueGreen.MetadataFunc.RawStatus},
 			}
-			event.Attrs = append(event.Attrs, "metadataSource", source)
-			if check.SourceErr != "" {
-				event.Attrs = append(event.Attrs, "sourceError", check.SourceErr)
+			// A successful Green retry only annotates this existing change event;
+			// it never creates a per-cadence INFO line.
+			if check := s.Monitor.MetadataFunc; check != nil && check.GreenRetry && check.Err == "" {
+				source := "green-writer-fallback"
+				if check.SourceErr != "" {
+					source = "green-writer-retry"
+				}
+				event.Attrs = append(event.Attrs, "metadataSource", source)
+				if check.SourceErr != "" {
+					event.Attrs = append(event.Attrs, "sourceError", check.SourceErr)
+				}
 			}
+			// A metadata error matters only while a deployment is known: after
+			// the deployment is deleted, Aurora clears the switchover metadata
+			// and the function errors on every call — a normal steady state, so
+			// the transition stays an INFO line instead of an ERROR.
+			if next.BlueGreen.MetadataFunc.State == v1alpha1.BlueGreenMetadataFuncError &&
+				next.BlueGreen.DeploymentIdentifier != "" {
+				event.Err = errors.New(next.BlueGreen.MetadataFunc.Error)
+			}
+			events = append(events, event)
 		}
-		// A metadata error matters only while a deployment is known: after
-		// the deployment is deleted, Aurora clears the switchover metadata
-		// and the function errors on every call — a normal steady state, so
-		// the transition stays an INFO line instead of an ERROR.
-		if next.BlueGreen.MetadataFunc.State == v1alpha1.BlueGreenMetadataFuncError &&
-			next.BlueGreen.DeploymentIdentifier != "" {
-			event.Err = errors.New(next.BlueGreen.MetadataFunc.Error)
-		}
-		events = append(events, event)
 	}
 	if fallbackPhaseOrInactive(prior.Fallback.Phase) != fallbackPhaseOrInactive(next.Fallback.Phase) {
 		from := string(fallbackPhaseOrInactive(prior.Fallback.Phase))

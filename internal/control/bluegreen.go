@@ -223,10 +223,22 @@ func resetBlueGreenForDeployment(s observe.Snapshot) observe.Snapshot {
 		return s
 	}
 
+	// Function availability is an engine capability, not a lifecycle fact.
+	// Keep it visible across deployment epochs without binding it to the new
+	// epoch or reusing the old source-specific shortcut.
+	var metadataCapability *v1alpha1.BlueGreenMetadataFuncStatus
+	if prior.MetadataFunc != nil && prior.MetadataFunc.Supported != nil {
+		supported := *prior.MetadataFunc.Supported
+		metadataCapability = &v1alpha1.BlueGreenMetadataFuncStatus{Supported: &supported}
+		if prior.MetadataFunc.ObservedAt != nil {
+			metadataCapability.ObservedAt = prior.MetadataFunc.ObservedAt.DeepCopy()
+		}
+	}
 	s.Resource = s.Resource.DeepCopy()
 	s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
 		DeploymentIdentifier:              deploymentID,
 		LastCompletedDeploymentIdentifier: prior.LastCompletedDeploymentIdentifier,
+		MetadataFunc:                      metadataCapability,
 	}
 	return s
 }
@@ -478,7 +490,7 @@ func startBlueGreen(s observe.Snapshot, view observe.BlueGreenObservation, roles
 			Coordinates: coordinates, Tick: tickWindow,
 		}
 		return switchToGreen(s, verdict, view, roles)
-	case permitted && blueWriteLocked(s) && source != "":
+	case permitted && (blueWriteLocked(s) || blueSourceOutageObserved(s, roles)) && source != "":
 		return BlueGreenVerdict{
 			OwnsWriter: true, OwnsReader: true, Reader: keepPublished(s.Published.Reader),
 			Suspected: true, Phase: v1alpha1.BlueGreenSuspected, Source: source, Tick: tickWindow,
@@ -521,6 +533,30 @@ func blueWriteLockState(s observe.Snapshot) blueWriteLockObservation {
 // switchover (measured +8.6s).
 func blueWriteLocked(s observe.Snapshot) bool {
 	return blueWriteLockState(s) == blueWriteLockLocked
+}
+
+// blueSourceOutageObserved catches a missed write-lock only when one current
+// pass proves the old source down and the prepared target writer reachable.
+// A one-member source has no readers to prove; for larger sources every reader
+// needs its own explicit failed check. Missing checks are never failures.
+func blueSourceOutageObserved(s observe.Snapshot, roles blueGreenRoles) bool {
+	sourceWriter := instanceNameOf(publishedWriterHost(s))
+	if sourceWriter == "" || !s.Discovery.DiscoveryLive() || s.Discovery.Writer != sourceWriter ||
+		!s.SourceMonitor.Ran || !s.BlueGreenTargetMonitor.Ran {
+		return false
+	}
+	writer, checked := s.SourceMonitor.Hosts[sourceWriter]
+	if !checked || writer.Reachable {
+		return false
+	}
+	for _, reader := range roles.Groups.Reader.Blue {
+		check, checked := s.SourceMonitor.Hosts[reader]
+		if !checked || check.Reachable {
+			return false
+		}
+	}
+	target, checked := s.BlueGreenTargetMonitor.Hosts[roles.TargetWriter]
+	return roles.TargetWriter != "" && checked && target.Reachable
 }
 
 // updateSourceWriter repoints an open-but-uncommitted window's source to the
