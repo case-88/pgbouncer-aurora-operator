@@ -353,7 +353,7 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	}
 	signals := checkBlueGreen(s, view, roles, prior, deploymentID)
 	if prior.Source == "" {
-		return startBlueGreen(s, view, roles, prior, deploymentID, signals, coordinates)
+		return startBlueGreen(s, health, view, roles, prior, deploymentID, signals, coordinates)
 	}
 
 	verdict := BlueGreenVerdict{
@@ -444,7 +444,7 @@ func discardBlueGreenCandidates(coordinates *v1alpha1.BlueGreenCoordinateSetStat
 
 // startBlueGreen handles a deployment with no saved window. A writable Green
 // writer alone cannot open a window because it stays writable after completion.
-func startBlueGreen(s observe.Snapshot, view observe.BlueGreenObservation, roles blueGreenRoles, prior v1alpha1.BlueGreenStatus, deploymentID string, signals blueGreenSignals, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) BlueGreenVerdict {
+func startBlueGreen(s observe.Snapshot, health HealthVerdict, view observe.BlueGreenObservation, roles blueGreenRoles, prior v1alpha1.BlueGreenStatus, deploymentID string, signals blueGreenSignals, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) BlueGreenVerdict {
 	if deploymentID != "" && deploymentID == prior.LastCompletedDeploymentIdentifier {
 		// The deployment record outlives the switchover until its owner
 		// deletes it. A conclusive absence closes the durable window
@@ -479,19 +479,15 @@ func startBlueGreen(s observe.Snapshot, view observe.BlueGreenObservation, roles
 
 	source := publishedWriterHost(s)
 	permitted := deploymentPermitted(s, view, prior.LastCompletedDeploymentIdentifier)
+	_, writerHealthEvent := preparedWriterHealthEvent(s, health)
 	switch {
-	case signals.claimed && source != "":
+	case (signals.claimed || permitted && (blueWriteLocked(s, coordinates) || signals.greenOpen && writerHealthEvent)) && source != "":
 		verdict := BlueGreenVerdict{
 			OwnsWriter: true, OwnsReader: true, Reader: keepPublished(s.Published.Reader),
 			Phase: v1alpha1.BlueGreenConfirmed, Source: source, ConfirmedAt: s.Now,
 			Coordinates: coordinates, Tick: tickWindow,
 		}
 		return switchToGreen(s, verdict, view, roles)
-	case permitted && (blueWriteLocked(s) || blueSourceOutageObserved(s, roles)) && source != "":
-		return BlueGreenVerdict{
-			OwnsWriter: true, OwnsReader: true, Reader: keepPublished(s.Published.Reader),
-			Suspected: true, Phase: v1alpha1.BlueGreenSuspected, Source: source, Tick: tickWindow,
-		}
 	case permitted, preservePreparedOnUnchecked(prior, view):
 		return BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared, Tick: tickCounting}
 	default:
@@ -510,50 +506,44 @@ const (
 // blueWriteLockState distinguishes a missing writer probe from a probe that
 // actually disproved the write lock. A target-only monitor pass sets Ran=true
 // but remains Unchecked for the published blue writer.
-func blueWriteLockState(s observe.Snapshot) blueWriteLockObservation {
-	name := instanceNameOf(publishedWriterHost(s))
-	if name == "" || !s.SourceMonitor.Ran {
+func blueWriteLockState(s observe.Snapshot, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) blueWriteLockObservation {
+	member, ok := sourceWriterCoordinate(s, coordinates)
+	if !ok || member.Address == "" || member.Port <= 0 || !s.SourceMonitor.Ran {
 		return blueWriteLockUnchecked
 	}
-	check, ok := s.SourceMonitor.Hosts[name]
-	if !ok {
+	check, ok := s.SourceMonitor.Hosts[member.ObservedLabel]
+	if !ok || check.Address != member.Address || check.Port != member.Port {
 		return blueWriteLockUnchecked
 	}
-	if check.Reachable && check.ReadOnly && !check.InRecovery {
+	if check.Err == "" && check.Reachable && check.Identity == member.ObservedLabel &&
+		check.ReadOnly && !check.InRecovery {
 		return blueWriteLockLocked
 	}
 	return blueWriteLockClear
 }
 
+// sourceWriterCoordinate returns the frozen physical source member behind the
+// published writer route. DNS may later point at Green, but this address does not.
+func sourceWriterCoordinate(s observe.Snapshot, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) (v1alpha1.BlueGreenMemberCoordinateStatus, bool) {
+	if coordinates == nil {
+		return v1alpha1.BlueGreenMemberCoordinateStatus{}, false
+	}
+	host := publishedWriterHost(s)
+	name := instanceNameOf(host)
+	for _, member := range coordinates.Members {
+		if member.Lane == v1alpha1.BlueGreenLaneSource &&
+			(member.ObservedLabel == name || blueGreenMemberHasHost(member, host)) {
+			return member, true
+		}
+	}
+	return v1alpha1.BlueGreenMemberCoordinateStatus{}, false
+}
+
 // blueWriteLocked reports the writer we currently route to as reachable but
 // read-only while still NOT in recovery — the blue write-lock that leads a
 // switchover (measured +8.6s).
-func blueWriteLocked(s observe.Snapshot) bool {
-	return blueWriteLockState(s) == blueWriteLockLocked
-}
-
-// blueSourceOutageObserved catches a missed write-lock only when one current
-// pass proves the old source down and the prepared target writer reachable.
-// A one-member source has no readers to prove; for larger sources every reader
-// needs its own explicit failed check. Missing checks are never failures.
-func blueSourceOutageObserved(s observe.Snapshot, roles blueGreenRoles) bool {
-	sourceWriter := instanceNameOf(publishedWriterHost(s))
-	if sourceWriter == "" || !s.Discovery.DiscoveryLive() || s.Discovery.Writer != sourceWriter ||
-		!s.SourceMonitor.Ran || !s.BlueGreenTargetMonitor.Ran {
-		return false
-	}
-	writer, checked := s.SourceMonitor.Hosts[sourceWriter]
-	if !checked || writer.Reachable {
-		return false
-	}
-	for _, reader := range roles.Groups.Reader.Blue {
-		check, checked := s.SourceMonitor.Hosts[reader]
-		if !checked || check.Reachable {
-			return false
-		}
-	}
-	target, checked := s.BlueGreenTargetMonitor.Hosts[roles.TargetWriter]
-	return roles.TargetWriter != "" && checked && target.Reachable
+func blueWriteLocked(s observe.Snapshot, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) bool {
+	return blueWriteLockState(s, coordinates) == blueWriteLockLocked
 }
 
 // updateSourceWriter repoints an open-but-uncommitted window's source to the
@@ -648,7 +638,7 @@ func preservePreparedOnUnchecked(prior v1alpha1.BlueGreenStatus, view observe.Bl
 // from cancelling an open suspicion window. A checked deployment absence
 // remains a valid cancellation fact and falls through to the normal close path.
 func preserveSuspectedWithoutWriterMonitor(prior v1alpha1.BlueGreenStatus, s observe.Snapshot, view observe.BlueGreenObservation) bool {
-	return prior.Phase == v1alpha1.BlueGreenSuspected && blueWriteLockState(s) == blueWriteLockUnchecked &&
+	return prior.Phase == v1alpha1.BlueGreenSuspected && blueWriteLockState(s, prior.Coordinates) == blueWriteLockUnchecked &&
 		blueGreenPresence(view) != blueGreenDeploymentAbsent
 }
 

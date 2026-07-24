@@ -13,24 +13,14 @@ import (
 // advancePendingSwitch holds a suspected window until confirmation and never
 // publishes a Green route before the target facts resolve.
 func advancePendingSwitch(s observe.Snapshot, evidence EvidenceVerdict, view observe.BlueGreenObservation, roles blueGreenRoles, prior v1alpha1.BlueGreenStatus, verdict BlueGreenVerdict, signals blueGreenSignals) BlueGreenVerdict {
-	if signals.claimed || signals.greenOpen || !verdict.ConfirmedAt.IsZero() {
+	if signals.claimed || signals.greenOpen || blueWriteLocked(s, verdict.Coordinates) || !verdict.ConfirmedAt.IsZero() {
 		if verdict.ConfirmedAt.IsZero() {
 			verdict.ConfirmedAt = s.Now
 		}
 		verdict.Source = updateSourceWriter(s, evidence, verdict.Source)
-		if len(view.TargetMembers) > 0 {
-			return switchToGreen(s, verdict, view, roles)
-		}
-		verdict.Phase = v1alpha1.BlueGreenConfirmed
-		return verdict
+		return switchToGreen(s, verdict, view, roles)
 	}
 	if preserveSuspectedWithoutWriterMonitor(prior, s, view) {
-		verdict.Suspected = true
-		verdict.Phase = v1alpha1.BlueGreenSuspected
-		return verdict
-	}
-	if blueWriteLocked(s) || blueSourceOutageObserved(s, roles) {
-		verdict.Source = updateSourceWriter(s, evidence, verdict.Source)
 		verdict.Suspected = true
 		verdict.Phase = v1alpha1.BlueGreenSuspected
 		return verdict
@@ -276,7 +266,8 @@ func blueGreenCompletionObserved(s observe.Snapshot, verdict BlueGreenVerdict) b
 		(view.Status == blueGreenCompleted || !view.Exists)
 }
 
-// addSourceMonitorTargets adds the durable source writer and readers to the monitor request.
+// addSourceMonitorTargets probes frozen source addresses once coordinates
+// exist, so a later DNS move to Green cannot replace the physical baseline.
 func addSourceMonitorTargets(s observe.Snapshot, request *ObservationRequest) bool {
 	if s.Resource == nil || request == nil {
 		return false
@@ -285,9 +276,23 @@ func addSourceMonitorTargets(s observe.Snapshot, request *ObservationRequest) bo
 	if checkpoint.Writer == "" || checkpoint.Endpoints[checkpoint.Writer] == "" {
 		return false
 	}
-	request.Monitor.Targets = map[string]string{checkpoint.Writer: checkpoint.Endpoints[checkpoint.Writer]}
+	sourceAddresses := map[string]string{}
+	if coordinates := s.Resource.Status.BlueGreen.Coordinates; coordinates != nil {
+		for _, member := range coordinates.Members {
+			if member.Lane == v1alpha1.BlueGreenLaneSource && member.ObservedLabel != "" && member.Address != "" {
+				sourceAddresses[member.ObservedLabel] = member.Address
+			}
+		}
+	}
+	sourceTarget := func(name string) string {
+		if address := sourceAddresses[name]; address != "" {
+			return address
+		}
+		return checkpoint.Endpoints[name]
+	}
+	request.Monitor.Targets = map[string]string{checkpoint.Writer: sourceTarget(checkpoint.Writer)}
 	for _, name := range checkpoint.Readers {
-		if endpoint := checkpoint.Endpoints[name]; name != "" && endpoint != "" {
+		if endpoint := sourceTarget(name); name != "" && endpoint != "" {
 			request.Monitor.Targets[name] = endpoint
 		}
 	}
@@ -383,22 +388,31 @@ func requestPreparedRDS(s observe.Snapshot, health HealthVerdict, verdict *BlueG
 		s.Resource == nil {
 		return
 	}
-	writer := instanceNameOf(publishedWriterHost(s))
-	if writer == "" || !health.Unhealthy(s, writer) {
-		return
-	}
-	priorBlueGreen := s.Resource.Status.BlueGreen
-	priorHealth := s.Resource.Status.Topology.Health[writer]
-	enteredPrepared := priorBlueGreen.Phase == ""
-	becameUnhealthy := priorBlueGreen.Phase == v1alpha1.BlueGreenPrepared &&
-		priorHealth.Phase != v1alpha1.HealthUnhealthy
-	if !enteredPrepared && !becameUnhealthy {
+	writer, event := preparedWriterHealthEvent(s, health)
+	if !event {
 		return
 	}
 	verdict.Observation.RDSImmediate = rdsImmediateLane(
 		s.Now, 0, observe.RDSImmediateBlueGreen,
 		observe.RDSImmediateBlueGreenHealth, writer,
 	)
+}
+
+// preparedWriterHealthEvent reports only the transition that may spend the
+// weak Blue/Green check. Continued Unhealthy passes are not new events.
+func preparedWriterHealthEvent(s observe.Snapshot, health HealthVerdict) (string, bool) {
+	if s.Resource == nil {
+		return "", false
+	}
+	writer := instanceNameOf(publishedWriterHost(s))
+	if writer == "" || !health.Unhealthy(s, writer) {
+		return "", false
+	}
+	priorBlueGreen := s.Resource.Status.BlueGreen
+	priorHealth := s.Resource.Status.Topology.Health[writer]
+	return writer, priorBlueGreen.Phase == "" ||
+		priorBlueGreen.Phase == v1alpha1.BlueGreenPrepared &&
+			priorHealth.Phase != v1alpha1.HealthUnhealthy
 }
 
 // switchToGreen resolves the green writer coordinate and publishes the
