@@ -145,9 +145,12 @@ func (c *OperatorClaims) SyncDue(key types.NamespacedName, uid types.UID, now ti
 // FilterHeld is the scheduler-facing claim boundary. It keeps Lease
 // synchronization, fail-closed handling, and the local claim cache in the
 // ownership subsystem so scheduler only works with the CRs it may schedule.
-func (c *OperatorClaims) FilterHeld(ctx context.Context, crs []v1alpha1.PgBouncerAurora, now time.Time) []v1alpha1.PgBouncerAurora {
+// Complete is false when any claim could not be read; a valid foreign claim is
+// a completed decision and simply excludes that CR.
+func (c *OperatorClaims) FilterHeld(ctx context.Context, crs []v1alpha1.PgBouncerAurora, now time.Time) ([]v1alpha1.PgBouncerAurora, bool) {
 	c.ForgetUnseen(crs)
 	held := make([]v1alpha1.PgBouncerAurora, 0, len(crs))
+	complete := true
 	for i := range crs {
 		cr := &crs[i]
 		key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
@@ -156,17 +159,28 @@ func (c *OperatorClaims) FilterHeld(ctx context.Context, crs []v1alpha1.PgBounce
 			if err != nil {
 				// Fail-closed: an unreadable Lease stops this CR's workers.
 				log.Log.WithName("runtime.ownership").Error(err, "schedule: claim sync", "cr", cr.Name)
+				complete = false
 				continue
 			}
 			if !ok {
 				continue
 			}
 		} else if !c.StillHeld(key, cr.UID) {
+			if !c.recentlyDenied(key, cr.UID, now) {
+				complete = false
+			}
 			continue
 		}
 		held = append(held, *cr)
 	}
-	return held
+	return held, complete
+}
+
+func (c *OperatorClaims) recentlyDenied(key types.NamespacedName, uid types.UID, now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	denied, ok := c.denied[key]
+	return ok && denied.uid == uid && now.Sub(denied.at) < c.renewInterval()
 }
 
 // ForgetUnseen removes local claim facts for deleted CRs and for a same-name

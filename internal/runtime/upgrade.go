@@ -38,13 +38,13 @@ type upgradeSchedule struct {
 // only, so it can report image drift/contract safety without changing an
 // existing Deployment before its first cron occurrence. CRs added later do
 // not get a synthetic startup.
-func (s *Scheduler) initializeUpgradeLifecycle(ctx context.Context, crs []v1alpha1.PgBouncerAurora, _ time.Time) {
+func (s *Scheduler) initializeUpgradeLifecycle(ctx context.Context, crs []v1alpha1.PgBouncerAurora, initialCRs int, claimsComplete bool, _ time.Time) {
 	s.mu.Lock()
 	if s.lifecycle != upgradeLifecycleInitializing {
 		s.mu.Unlock()
 		return
 	}
-	if len(crs) == 0 {
+	if initialCRs == 0 || !claimsComplete {
 		s.mu.Unlock()
 		return
 	}
@@ -88,7 +88,7 @@ func (s *Scheduler) initializeUpgradeLifecycle(ctx context.Context, crs []v1alph
 		Source:  logging.SourceUpgrade,
 		Summary: "lifecycle running",
 		Detail:  "initial authorization complete; cron-only from now",
-		Attrs:   []any{"initialCRs", len(crs)},
+		Attrs:   []any{"initialCRs", initialCRs, "permittedCRs", len(crs)},
 	}})
 }
 

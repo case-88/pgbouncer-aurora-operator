@@ -126,13 +126,15 @@ func (s *Scheduler) tick(ctx context.Context) {
 	// is merely held elsewhere is still present and keeps its schedule state;
 	// only deletion or a replacement UID resets it.
 	s.forgetUnseen(crs)
+	initialCRs := len(crs)
 	// Runtime ownership gate: renew/acquire claims on their own cadence, then
 	// run every scheduled worker only for CRs this operator holds. A foreign
 	// or unclaimable CR gets no enqueue, no RDS spend, and no status write.
+	claimsComplete := true
 	if s.Claims != nil {
-		crs = s.Claims.FilterHeld(ctx, crs, now)
+		crs, claimsComplete = s.Claims.FilterHeld(ctx, crs, now)
 	}
-	s.initializeUpgradeLifecycle(ctx, crs, now)
+	s.initializeUpgradeLifecycle(ctx, crs, initialCRs, claimsComplete, now)
 	s.enqueueCronUpgradeTriggers(ctx, crs, now)
 	s.enqueueDue(crs, now)
 }

@@ -605,16 +605,83 @@ func TestSchedulerIssuesStartupUpgradeTriggerExactlyOnce(t *testing.T) {
 	cr := v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sample"}}
 	s := &Scheduler{ManagerSelf: readyManagerSelf()}
 
-	s.initializeUpgradeLifecycle(context.Background(), []v1alpha1.PgBouncerAurora{cr}, now)
+	s.initializeUpgradeLifecycle(context.Background(), []v1alpha1.PgBouncerAurora{cr}, 1, true, now)
 	key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
 	if got := s.TakeUpgradeTrigger(key); got.Kind != observe.UpgradeTriggerStartup {
 		t.Fatalf("startup trigger = %q, want Startup", got.Kind)
 	}
 
 	// A second tick in the same process never recreates the startup trigger.
-	s.initializeUpgradeLifecycle(context.Background(), []v1alpha1.PgBouncerAurora{cr}, now.Add(time.Second))
+	s.initializeUpgradeLifecycle(context.Background(), []v1alpha1.PgBouncerAurora{cr}, 1, true, now.Add(time.Second))
 	if got := s.TakeUpgradeTrigger(key); got.Kind != observe.UpgradeTriggerNone {
 		t.Fatalf("startup trigger repeated: %q", got.Kind)
+	}
+}
+
+func TestSchedulerWaitsForAllInitialClaimChecks(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	first := v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "default", Name: "first", UID: "uid-first",
+	}}
+	second := v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "default", Name: "second", UID: "uid-second",
+	}}
+	base := fake.NewClientBuilder().WithScheme(claimScheme(t)).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(&first, &second).Build()
+	failSecond := true
+	claimsClient := interceptor.NewClient(base, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, isLease := obj.(*coordinationv1.Lease); isLease &&
+				key.Name == ClaimLeaseName(second.Name) && failSecond {
+				failSecond = false
+				return errors.New("temporary lease read failure")
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	claims := newClaims(claimsClient, "default/op-a", &now)
+	s := &Scheduler{ManagerSelf: readyManagerSelf()}
+	crs := []v1alpha1.PgBouncerAurora{first, second}
+
+	held, complete := claims.FilterHeld(context.Background(), crs, now)
+	if complete || len(held) != 1 {
+		t.Fatalf("partial claim pass = held %d complete %t, want 1 false", len(held), complete)
+	}
+	s.initializeUpgradeLifecycle(context.Background(), held, len(crs), complete, now)
+	if s.lifecycle != upgradeLifecycleInitializing {
+		t.Fatalf("partial claim pass closed startup lifecycle: %v", s.lifecycle)
+	}
+	for _, cr := range crs {
+		key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
+		if got := s.TakeUpgradeTrigger(key); got.Kind != observe.UpgradeTriggerNone {
+			t.Fatalf("partial claim pass authorized %s: %q", cr.Name, got.Kind)
+		}
+	}
+
+	held, complete = claims.FilterHeld(context.Background(), crs, now.Add(time.Second))
+	if complete || len(held) != 1 {
+		t.Fatalf("claim retry wait = held %d complete %t, want 1 false", len(held), complete)
+	}
+	s.initializeUpgradeLifecycle(context.Background(), held, len(crs), complete, now.Add(time.Second))
+	if s.lifecycle != upgradeLifecycleInitializing {
+		t.Fatalf("claim retry wait closed startup lifecycle: %v", s.lifecycle)
+	}
+
+	now = now.Add(DefaultClaimRenew + time.Second)
+	held, complete = claims.FilterHeld(context.Background(), crs, now)
+	if !complete || len(held) != 2 {
+		t.Fatalf("recovered claim pass = held %d complete %t, want 2 true", len(held), complete)
+	}
+	s.initializeUpgradeLifecycle(context.Background(), held, len(crs), complete, now)
+	if s.lifecycle != upgradeLifecycleRunning {
+		t.Fatalf("complete claim pass left startup lifecycle at %v", s.lifecycle)
+	}
+	for _, cr := range crs {
+		key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
+		if got := s.TakeUpgradeTrigger(key); got.Kind != observe.UpgradeTriggerStartup {
+			t.Fatalf("complete claim pass trigger for %s = %q, want Startup", cr.Name, got.Kind)
+		}
 	}
 }
 
@@ -623,18 +690,26 @@ func TestSchedulerEmptyInitialListWaitsForFirstCR(t *testing.T) {
 	cr := v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sample"}}
 	s := &Scheduler{ManagerSelf: readyManagerSelf()}
 
-	s.initializeUpgradeLifecycle(context.Background(), nil, now)
+	s.initializeUpgradeLifecycle(context.Background(), nil, 0, true, now)
 	if s.lifecycle != upgradeLifecycleInitializing {
 		t.Fatalf("empty informer list consumed startup lifecycle: %v", s.lifecycle)
 	}
 
-	s.initializeUpgradeLifecycle(context.Background(), []v1alpha1.PgBouncerAurora{cr}, now.Add(time.Second))
+	s.initializeUpgradeLifecycle(context.Background(), []v1alpha1.PgBouncerAurora{cr}, 1, true, now.Add(time.Second))
 	key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
 	if got := s.TakeUpgradeTrigger(key); got.Kind != observe.UpgradeTriggerStartup {
 		t.Fatalf("first observed CR startup trigger = %q, want Startup", got.Kind)
 	}
 	if s.lifecycle != upgradeLifecycleRunning {
 		t.Fatalf("lifecycle = %v, want Running after authorization", s.lifecycle)
+	}
+}
+
+func TestSchedulerClosesStartupAfterForeignClaimsAreResolved(t *testing.T) {
+	s := &Scheduler{ManagerSelf: readyManagerSelf()}
+	s.initializeUpgradeLifecycle(context.Background(), nil, 1, true, time.Unix(1752300000, 0))
+	if s.lifecycle != upgradeLifecycleRunning {
+		t.Fatalf("resolved foreign claims left startup lifecycle at %v", s.lifecycle)
 	}
 }
 
@@ -656,7 +731,7 @@ func TestSchedulerStartupChecksButDoesNotAuthorizeCRWithUpgradeWindow(t *testing
 	s := &Scheduler{ManagerSelf: readyManagerSelf()}
 	key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
 
-	s.initializeUpgradeLifecycle(context.Background(), []v1alpha1.PgBouncerAurora{cr}, now)
+	s.initializeUpgradeLifecycle(context.Background(), []v1alpha1.PgBouncerAurora{cr}, 1, true, now)
 	if got := s.TakeUpgradeTrigger(key); got.Kind != observe.UpgradeTriggerStartupCheck || got.AllowsStart() || !got.AllowsCheck() || !got.Manager.CanAuthorizeUpgrade() {
 		t.Fatalf("windowed startup must check without campaign authority: %#v", got)
 	}
@@ -670,13 +745,13 @@ func TestSchedulerStartupWaitsForReadyLatestManager(t *testing.T) {
 	s := &Scheduler{ManagerSelf: manager}
 	key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
 
-	s.initializeUpgradeLifecycle(context.Background(), []v1alpha1.PgBouncerAurora{cr}, now)
+	s.initializeUpgradeLifecycle(context.Background(), []v1alpha1.PgBouncerAurora{cr}, 1, true, now)
 	if got := s.TakeUpgradeTrigger(key); got.Kind != observe.UpgradeTriggerNone {
 		t.Fatalf("unready manager must not authorize startup: %q", got.Kind)
 	}
 
 	manager.observation.Ready = true
-	s.initializeUpgradeLifecycle(context.Background(), []v1alpha1.PgBouncerAurora{cr}, now.Add(time.Second))
+	s.initializeUpgradeLifecycle(context.Background(), []v1alpha1.PgBouncerAurora{cr}, 1, true, now.Add(time.Second))
 	if got := s.TakeUpgradeTrigger(key); got.Kind != observe.UpgradeTriggerStartup || !got.Manager.CanAuthorizeUpgrade() {
 		t.Fatalf("ready latest manager must authorize startup exactly once: %#v", got)
 	}
@@ -1309,10 +1384,10 @@ func TestClaimTwoIdentitiesOneHolder(t *testing.T) {
 
 	// The scheduler uses the ownership subsystem's filter: only the holder
 	// keeps the CR.
-	if got := a.FilterHeld(context.Background(), []v1alpha1.PgBouncerAurora{*cr}, now); len(got) != 1 {
+	if got, complete := a.FilterHeld(context.Background(), []v1alpha1.PgBouncerAurora{*cr}, now); len(got) != 1 || !complete {
 		t.Fatalf("the holder's claim filter must keep the CR: %d", len(got))
 	}
-	if got := b.FilterHeld(context.Background(), []v1alpha1.PgBouncerAurora{*cr}, now); len(got) != 0 {
+	if got, complete := b.FilterHeld(context.Background(), []v1alpha1.PgBouncerAurora{*cr}, now); len(got) != 0 || !complete {
 		t.Fatalf("a non-holder's claim filter must drop the CR: %d", len(got))
 	}
 
@@ -1505,8 +1580,8 @@ func TestClaimAPIErrorFailsClosed(t *testing.T) {
 	if held, err := a.Permit(context.Background(), cr); err == nil || held {
 		t.Fatalf("an unreadable lease must fail closed: held=%v err=%v", held, err)
 	}
-	if got := a.FilterHeld(context.Background(), []v1alpha1.PgBouncerAurora{*cr}, now.Add(DefaultClaimRenew+time.Second)); len(got) != 0 {
-		t.Fatalf("the claim filter must drop a CR whose claim cannot be read: %d", len(got))
+	if got, complete := a.FilterHeld(context.Background(), []v1alpha1.PgBouncerAurora{*cr}, now.Add(DefaultClaimRenew+time.Second)); len(got) != 0 || complete {
+		t.Fatalf("the claim filter must report an unreadable claim: held=%d complete=%t", len(got), complete)
 	}
 }
 
@@ -1584,9 +1659,9 @@ func TestClaimSkipsCRsOutsideWatchScope(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
-	held := claims.FilterHeld(context.Background(), crs, now)
-	if len(held) != 1 || held[0].Name != "sample" {
-		t.Fatalf("only the in-scope CR may be claimed: %+v", held)
+	held, complete := claims.FilterHeld(context.Background(), crs, now)
+	if !complete || len(held) != 1 || held[0].Name != "sample" {
+		t.Fatalf("only the in-scope CR may be claimed: held=%+v complete=%t", held, complete)
 	}
 	// No claim Lease may exist for the out-of-scope CR.
 	lease := &coordinationv1.Lease{}
