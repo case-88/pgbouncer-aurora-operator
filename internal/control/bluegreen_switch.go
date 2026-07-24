@@ -180,9 +180,9 @@ func serveGreen(s observe.Snapshot, health HealthVerdict, roles blueGreenRoles, 
 	return verdict
 }
 
-// blueGreenObservationRequest owns the scenario's cadence and scope. The
-// regular monitor checks only the current blue writer; probeGreen owns green
-// coordinates in the same observation pass so they are never probed twice.
+// blueGreenObservationRequest owns the scenario's cadence and scope.
+// Prepared and Suspected probe the whole durable source group in one pass;
+// probeGreen owns green coordinates so they are never probed twice.
 func blueGreenObservationRequest(s observe.Snapshot, verdict BlueGreenVerdict) ObservationRequest {
 	if verdict.Tick <= 0 {
 		return ObservationRequest{}
@@ -201,6 +201,10 @@ func blueGreenObservationRequest(s observe.Snapshot, verdict BlueGreenVerdict) O
 	}
 	if !completionObserved {
 		request.TargetDiscovery = observationLane(s.Now, steadyDiscoveryInterval(s))
+	}
+	if (verdict.Phase == v1alpha1.BlueGreenPrepared || verdict.Phase == v1alpha1.BlueGreenSuspected) &&
+		addSourceMonitorTargets(s, &request) {
+		return request
 	}
 	if completionObserved && addSourceMonitorTargets(s, &request) {
 		addClusterWriterProbe(s, &request)
@@ -376,7 +380,7 @@ func requestTerminalRDS(s observe.Snapshot, verdict *BlueGreenVerdict) {
 }
 
 // requestBlueGreenImmediate spends one deployment-scoped RDS observation only
-// when a write lock opened suspicion and metadataFunc abstained.
+// when source evidence opened suspicion and metadataFunc abstained.
 func requestBlueGreenImmediate(s observe.Snapshot, verdict *BlueGreenVerdict) {
 	view := greenView(s)
 	if verdict == nil || !verdict.Suspected || verdict.DeploymentIdentifier == "" ||

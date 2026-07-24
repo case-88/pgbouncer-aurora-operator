@@ -3320,6 +3320,15 @@ func TestBlueGreenPreparedDeploymentDoesNotOwn(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
 	})
+	s.Resource.Status.Topology.LastDiscovery = v1alpha1.DiscoveryStatus{
+		Writer:  "db-1",
+		Readers: []string{"db-0", "db-2"},
+		Endpoints: map[string]string{
+			"db-0": "db-0.abc.example",
+			"db-1": "db-1.abc.example",
+			"db-2": "db-2.abc.example",
+		},
+	}
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.OwnsWriter || verdict.Target.Publish || verdict.Phase != "Prepared" {
 		t.Fatalf("a deployment at rest must only surface: %+v", verdict)
@@ -3327,8 +3336,10 @@ func TestBlueGreenPreparedDeploymentDoesNotOwn(t *testing.T) {
 	if !verdict.Observation.Discovery.NotBefore.IsZero() || verdict.Observation.TargetDiscovery.NotBefore.IsZero() || verdict.Observation.Monitor.NotBefore.IsZero() || verdict.Observation.Monitor.Scope != observe.MonitorScopeFull {
 		t.Fatalf("Prepared keeps steady SQL discovery and requests target discovery plus full monitor: %+v", verdict.Observation)
 	}
-	if got := verdict.Observation.Monitor.Targets["db-1"]; got != "db-1.abc.example" {
-		t.Fatalf("Prepared blue writer target = %q, want published writer", got)
+	for name, endpoint := range s.Resource.Status.Topology.LastDiscovery.Endpoints {
+		if got := verdict.Observation.Monitor.Targets[name]; got != endpoint {
+			t.Fatalf("Prepared source target %s = %q, want %q: %+v", name, got, endpoint, verdict.Observation.Monitor.Targets)
+		}
 	}
 }
 
@@ -3806,6 +3817,15 @@ func TestBlueGreenSuspectsOnBlueWriteLock(t *testing.T) {
 		// the current writer went read-only but is not in recovery.
 		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 	})
+	s.Resource.Status.Topology.LastDiscovery = v1alpha1.DiscoveryStatus{
+		Writer:  "db-1",
+		Readers: []string{"db-0", "db-2"},
+		Endpoints: map[string]string{
+			"db-0": "db-0.abc.example",
+			"db-1": "db-1.abc.example",
+			"db-2": "db-2.abc.example",
+		},
+	}
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if verdict.Phase != "Suspected" || !verdict.OwnsWriter {
 		t.Fatalf("a blue write-lock with a deployment present must suspect: %+v", verdict)
@@ -3818,6 +3838,11 @@ func TestBlueGreenSuspectsOnBlueWriteLock(t *testing.T) {
 	}
 	if verdict.Tick != tickWindow || !verdict.Observation.Discovery.NotBefore.IsZero() || verdict.Observation.TargetDiscovery.NotBefore.IsZero() || verdict.Observation.Monitor.NotBefore.IsZero() || verdict.Observation.Monitor.Scope != observe.MonitorScopeFull {
 		t.Fatalf("Suspected accelerates only the monitor; SQL discovery stays steady: %+v", verdict)
+	}
+	for name, endpoint := range s.Resource.Status.Topology.LastDiscovery.Endpoints {
+		if got := verdict.Observation.Monitor.Targets[name]; got != endpoint {
+			t.Fatalf("Suspected source target %s = %q, want %q: %+v", name, got, endpoint, verdict.Observation.Monitor.Targets)
+		}
 	}
 }
 
