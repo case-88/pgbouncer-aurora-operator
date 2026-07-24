@@ -489,7 +489,7 @@ func TestObserveDeliversMetadataFuncEndToEnd(t *testing.T) {
 // TestMetadataFuncRetriesOnlyErrorsOnTheGreenWriter fixes the fallback
 // boundary: source errors retry once, while valid empty or unsupported
 // answers never spend a Green connection.
-func TestMetadataFuncRetriesOnlyErrorsOnTheGreenWriter(t *testing.T) {
+func TestMetadataFuncFallsBackToGreenWriter(t *testing.T) {
 	scheme := k8sruntime.NewScheme()
 	if err := clientgoscheme.AddToScheme(scheme); err != nil {
 		t.Fatalf("scheme: %v", err)
@@ -569,28 +569,106 @@ func TestMetadataFuncRetriesOnlyErrorsOnTheGreenWriter(t *testing.T) {
 		}
 	})
 
-	unsupported := false
-	for _, tc := range []struct {
-		name string
-		conn *e2eMetadataConn
-	}{
-		{name: "unsupported", conn: &e2eMetadataConn{capable: &unsupported}},
-		{name: "empty", conn: &e2eMetadataConn{empty: true}},
-	} {
-		t.Run(tc.name+" does not retry", func(t *testing.T) {
-			var dials int
-			pool := NewProbePool(0, 0)
-			pool.dial = func(_ context.Context, _ string) (probeConn, error) {
-				dials++
-				return tc.conn, nil
+	t.Run("unsupported source falls back", func(t *testing.T) {
+		unsupported := false
+		var dials []string
+		pool := NewProbePool(0, 0)
+		pool.dial = func(_ context.Context, dsn string) (probeConn, error) {
+			dials = append(dials, dsn)
+			if strings.Contains(dsn, "host="+sourceEndpoint+" ") {
+				return &e2eMetadataConn{capable: &unsupported}, nil
 			}
-			discovery := SQLDiscovery{Client: client, Pool: pool}
-			check := discovery.CheckMetadataFunc(context.Background(), baseCR.DeepCopy())
-			if check == nil || check.Err != "" || check.GreenRetry || dials != 1 {
-				t.Fatalf("valid answer=%+v dials=%d", check, dials)
-			}
-		})
-	}
+			return &e2eMetadataConn{status: "SWITCHOVER_IN_PROGRESS"}, nil
+		}
+		discovery := SQLDiscovery{Client: client, Pool: pool}
+		check := discovery.CheckMetadataFunc(context.Background(), baseCR.DeepCopy())
+		if check == nil || check.Err != "" || !check.Capable ||
+			check.SourceSupported == nil || *check.SourceSupported ||
+			!check.GreenRetry || check.SourceErr != "" || len(dials) != 2 ||
+			!strings.Contains(dials[1], "host="+greenEndpoint+" ") {
+			t.Fatalf("fallback result=%+v dials=%v", check, dials)
+		}
+	})
+
+	t.Run("empty source does not retry", func(t *testing.T) {
+		var dials int
+		pool := NewProbePool(0, 0)
+		pool.dial = func(_ context.Context, _ string) (probeConn, error) {
+			dials++
+			return &e2eMetadataConn{empty: true}, nil
+		}
+		discovery := SQLDiscovery{Client: client, Pool: pool}
+		check := discovery.CheckMetadataFunc(context.Background(), baseCR.DeepCopy())
+		if check == nil || check.Err != "" || !check.Capable ||
+			check.SourceSupported == nil || !*check.SourceSupported ||
+			check.GreenRetry || dials != 1 {
+			t.Fatalf("valid empty answer=%+v dials=%d", check, dials)
+		}
+	})
+
+	t.Run("durable source unsupported starts on Green", func(t *testing.T) {
+		unsupported := false
+		cr := baseCR.DeepCopy()
+		cr.Status.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
+			DeploymentIdentifier: "bgd-1",
+			SourceSupported:      &unsupported,
+		}
+		var dials []string
+		pool := NewProbePool(0, 0)
+		pool.dial = func(_ context.Context, dsn string) (probeConn, error) {
+			dials = append(dials, dsn)
+			return &e2eMetadataConn{status: "SWITCHOVER_IN_PROGRESS"}, nil
+		}
+		discovery := SQLDiscovery{Client: client, Pool: pool}
+		check := discovery.CheckMetadataFunc(context.Background(), cr)
+		if check == nil || check.Err != "" || !check.GreenRetry ||
+			check.SourceSupported == nil || *check.SourceSupported ||
+			len(dials) != 1 || !strings.Contains(dials[0], "host="+greenEndpoint+" ") {
+			t.Fatalf("direct Green result=%+v dials=%v", check, dials)
+		}
+	})
+
+	t.Run("legacy unsupported starts on Green", func(t *testing.T) {
+		unsupported := false
+		cr := baseCR.DeepCopy()
+		cr.Status.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
+			DeploymentIdentifier: "bgd-1",
+			Supported:            &unsupported,
+		}
+		var dials []string
+		pool := NewProbePool(0, 0)
+		pool.dial = func(_ context.Context, dsn string) (probeConn, error) {
+			dials = append(dials, dsn)
+			return &e2eMetadataConn{status: "SWITCHOVER_IN_PROGRESS"}, nil
+		}
+		discovery := SQLDiscovery{Client: client, Pool: pool}
+		check := discovery.CheckMetadataFunc(context.Background(), cr)
+		if check == nil || check.Err != "" || len(dials) != 1 ||
+			!strings.Contains(dials[0], "host="+greenEndpoint+" ") {
+			t.Fatalf("legacy direct Green result=%+v dials=%v", check, dials)
+		}
+	})
+
+	t.Run("another deployment rechecks source", func(t *testing.T) {
+		unsupported := false
+		cr := baseCR.DeepCopy()
+		cr.Status.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
+			DeploymentIdentifier: "bgd-old",
+			SourceSupported:      &unsupported,
+		}
+		var dials []string
+		pool := NewProbePool(0, 0)
+		pool.dial = func(_ context.Context, dsn string) (probeConn, error) {
+			dials = append(dials, dsn)
+			return &e2eMetadataConn{status: "SWITCHOVER_IN_PROGRESS"}, nil
+		}
+		discovery := SQLDiscovery{Client: client, Pool: pool}
+		check := discovery.CheckMetadataFunc(context.Background(), cr)
+		if check == nil || check.Err != "" || len(dials) != 1 ||
+			!strings.Contains(dials[0], "host="+sourceEndpoint+" ") {
+			t.Fatalf("new deployment result=%+v dials=%v", check, dials)
+		}
+	})
 
 	t.Run("both errors return one final error", func(t *testing.T) {
 		var dials int

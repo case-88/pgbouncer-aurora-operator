@@ -895,6 +895,13 @@ func reportMetadataFunc(s observe.Snapshot) *v1alpha1.BlueGreenMetadataFuncStatu
 		TargetEndpoint:       check.TargetEndpoint,
 		TargetPort:           check.TargetPort,
 	}
+	if check.SourceSupported != nil {
+		supported := *check.SourceSupported
+		next.SourceSupported = &supported
+	} else if prior != nil && prior.SourceSupported != nil {
+		supported := *prior.SourceSupported
+		next.SourceSupported = &supported
+	}
 	if check.Capable {
 		supported := true
 		next.Supported = &supported
@@ -934,6 +941,8 @@ func sameMetadataFuncStatus(a, b v1alpha1.BlueGreenMetadataFuncStatus) bool {
 	return a.DeploymentIdentifier == b.DeploymentIdentifier &&
 		(a.Supported == nil && b.Supported == nil ||
 			a.Supported != nil && b.Supported != nil && *a.Supported == *b.Supported) &&
+		(a.SourceSupported == nil && b.SourceSupported == nil ||
+			a.SourceSupported != nil && b.SourceSupported != nil && *a.SourceSupported == *b.SourceSupported) &&
 		a.State == b.State &&
 		a.RawStatus == b.RawStatus && a.Error == b.Error &&
 		a.TargetEndpoint == b.TargetEndpoint && a.TargetPort == b.TargetPort

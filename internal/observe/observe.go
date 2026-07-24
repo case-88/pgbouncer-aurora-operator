@@ -1411,6 +1411,9 @@ type MetadataFuncCheck struct {
 	Capable bool
 	Status  string
 	Err     string
+	// SourceSupported is known only after the source capability query ran.
+	// False allows later passes in the same deployment to use Green directly.
+	SourceSupported *bool
 	// GreenRetry and SourceErr are pass-local observability facts. They are
 	// never projected into CR status.
 	GreenRetry bool

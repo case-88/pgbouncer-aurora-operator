@@ -363,8 +363,10 @@ func (d SQLDiscovery) metadataFuncInterval(cr *v1alpha1.PgBouncerAurora) time.Du
 	return fallback
 }
 
-// CheckMetadataFunc runs the paced query on the source wire, then retries one
-// source error on the durable Green writer wire. Nil means not due.
+// CheckMetadataFunc runs the paced query on the source wire, then falls back
+// to the durable Green writer when the source fails or lacks the function.
+// A durable source capability result skips the known-unsupported wire on
+// later passes of the same deployment. Nil means not due.
 func (d SQLDiscovery) CheckMetadataFunc(ctx context.Context, cr *v1alpha1.PgBouncerAurora) *MetadataFuncCheck {
 	if d.Pool == nil {
 		return nil
@@ -400,23 +402,56 @@ func (d SQLDiscovery) CheckMetadataFunc(ctx context.Context, cr *v1alpha1.PgBoun
 	if port <= 0 {
 		port = 5432
 	}
+	greenEndpoint, greenPort, greenOK := metadataFuncGreenWriterTarget(cr)
+	sourceUnsupported := false
+	if status := cr.Status.BlueGreen.MetadataFunc; status != nil &&
+		status.DeploymentIdentifier != "" &&
+		status.DeploymentIdentifier == cr.Status.BlueGreen.DeploymentIdentifier {
+		switch {
+		case status.SourceSupported != nil:
+			sourceUnsupported = !*status.SourceSupported
+		case status.Supported != nil && !*status.Supported:
+			// Before SourceSupported existed, Unsupported could only come
+			// from the source because Green was retried only after errors.
+			sourceUnsupported = true
+		}
+	}
+	if sourceUnsupported {
+		supported := false
+		if greenOK && (greenEndpoint != endpoint || greenPort != port) {
+			check := d.checkMetadataFuncEndpoint(ctx, cr, key, greenEndpoint, greenPort, username, password, timeout)
+			check.GreenRetry = true
+			check.SourceSupported = &supported
+			return &check
+		}
+		return &MetadataFuncCheck{Checked: true, SourceSupported: &supported}
+	}
+
 	check := d.checkMetadataFuncEndpoint(ctx, cr, key, endpoint, port, username, password, timeout)
-	if check.Err == "" {
+	if check.Err == "" && check.Capable {
+		supported := true
+		check.SourceSupported = &supported
 		return &check
 	}
 	sourceErr := check.Err
-	greenEndpoint, greenPort, ok := metadataFuncGreenWriterTarget(cr)
-	if !ok || greenEndpoint == endpoint && greenPort == port {
+	sourceSupported := check.Capable
+	if check.Err == "" || check.Capable {
+		check.SourceSupported = &sourceSupported
+	}
+	if !greenOK || greenEndpoint == endpoint && greenPort == port {
 		return &check
 	}
 	retry := d.checkMetadataFuncEndpoint(ctx, cr, key, greenEndpoint, greenPort, username, password, timeout)
 	retry.GreenRetry = true
 	retry.SourceErr = sourceErr
+	retry.SourceSupported = check.SourceSupported
 	if retry.Err != "" {
-		retry.Err = fmt.Sprintf(
-			"source metadata %s:%d: %s; Green writer metadata %s:%d: %s",
-			endpoint, port, sourceErr, greenEndpoint, greenPort, retry.Err,
-		)
+		if sourceErr != "" {
+			retry.Err = fmt.Sprintf(
+				"source metadata %s:%d: %s; Green writer metadata %s:%d: %s",
+				endpoint, port, sourceErr, greenEndpoint, greenPort, retry.Err,
+			)
+		}
 	}
 	return &retry
 }

@@ -288,10 +288,14 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 		// A successful Green retry only annotates this existing change event;
 		// it never creates a per-cadence INFO line.
 		if check := s.Monitor.MetadataFunc; check != nil && check.GreenRetry && check.Err == "" {
-			event.Attrs = append(event.Attrs,
-				"metadataSource", "green-writer-retry",
-				"sourceError", check.SourceErr,
-			)
+			source := "green-writer-fallback"
+			if check.SourceErr != "" {
+				source = "green-writer-retry"
+			}
+			event.Attrs = append(event.Attrs, "metadataSource", source)
+			if check.SourceErr != "" {
+				event.Attrs = append(event.Attrs, "sourceError", check.SourceErr)
+			}
 		}
 		// A metadata error matters only while a deployment is known: after
 		// the deployment is deleted, Aurora clears the switchover metadata

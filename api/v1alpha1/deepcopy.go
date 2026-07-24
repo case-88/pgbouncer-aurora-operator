@@ -332,6 +332,7 @@ func (in *PgBouncerAuroraStatus) DeepCopyInto(out *PgBouncerAuroraStatus) {
 	if in.BlueGreen.MetadataFunc != nil {
 		out.BlueGreen.MetadataFunc = clonePtr(in.BlueGreen.MetadataFunc)
 		out.BlueGreen.MetadataFunc.Supported = clonePtr(in.BlueGreen.MetadataFunc.Supported)
+		out.BlueGreen.MetadataFunc.SourceSupported = clonePtr(in.BlueGreen.MetadataFunc.SourceSupported)
 		if in.BlueGreen.MetadataFunc.ObservedAt != nil {
 			out.BlueGreen.MetadataFunc.ObservedAt = in.BlueGreen.MetadataFunc.ObservedAt.DeepCopy()
 		}

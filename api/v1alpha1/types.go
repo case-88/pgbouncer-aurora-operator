@@ -778,11 +778,14 @@ type BlueGreenMetadataFuncStatus struct {
 	// deployment epoch in which it was observed.
 	DeploymentIdentifier string `json:"deploymentIdentifier,omitempty"`
 	// Supported is nil when the capability query failed, false when the
-	// function is absent, and true when the function exists.
-	Supported *bool                      `json:"supported,omitempty"`
-	State     BlueGreenMetadataFuncState `json:"state,omitempty"`
-	RawStatus string                     `json:"rawStatus,omitempty"`
-	Error     string                     `json:"error,omitempty"`
+	// selected endpoint lacks the function, and true when it exists.
+	Supported *bool `json:"supported,omitempty"`
+	// SourceSupported records the source endpoint capability separately.
+	// False lets the same deployment query the Green writer directly.
+	SourceSupported *bool                      `json:"sourceSupported,omitempty"`
+	State           BlueGreenMetadataFuncState `json:"state,omitempty"`
+	RawStatus       string                     `json:"rawStatus,omitempty"`
+	Error           string                     `json:"error,omitempty"`
 	// TargetEndpoint and TargetPort are the green cluster endpoint from the
 	// TARGET row — the primary bootstrap for target SQL discovery. The RDS
 	// API supplies the same facts only as the fallback.

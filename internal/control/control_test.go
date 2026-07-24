@@ -3060,24 +3060,47 @@ func TestBlueGreenImmediateDoesNotReuseUnsupportedFromAnotherDeployment(t *testi
 
 func TestReportMetadataFuncSeparatesSupportFromLifecycleState(t *testing.T) {
 	t.Run("unsupported", func(t *testing.T) {
+		sourceSupported := false
 		s := writerSnapshot(func(s *observe.Snapshot) {
-			s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: false}
+			s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{
+				Checked: true, Capable: false, SourceSupported: &sourceSupported,
+			}
 		})
 		got := reportMetadataFunc(s)
-		if got == nil || got.Supported == nil || *got.Supported || got.State != "" {
+		if got == nil || got.Supported == nil || *got.Supported ||
+			got.SourceSupported == nil || *got.SourceSupported || got.State != "" {
 			t.Fatalf("unsupported function status = %+v", got)
 		}
 	})
 
 	t.Run("supported", func(t *testing.T) {
+		sourceSupported := true
 		s := writerSnapshot(func(s *observe.Snapshot) {
 			s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{
-				Checked: true, Capable: true, Status: blueGreenInProgress,
+				Checked: true, Capable: true, SourceSupported: &sourceSupported, Status: blueGreenInProgress,
 			}
 		})
 		got := reportMetadataFunc(s)
-		if got == nil || got.Supported == nil || !*got.Supported || got.State != v1alpha1.BlueGreenMetadataFuncInProgress {
+		if got == nil || got.Supported == nil || !*got.Supported ||
+			got.SourceSupported == nil || !*got.SourceSupported ||
+			got.State != v1alpha1.BlueGreenMetadataFuncInProgress {
 			t.Fatalf("supported function status = %+v", got)
+		}
+	})
+
+	t.Run("Green fallback separates source support", func(t *testing.T) {
+		sourceSupported := false
+		s := writerSnapshot(func(s *observe.Snapshot) {
+			s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{
+				Checked: true, Capable: true, SourceSupported: &sourceSupported,
+				GreenRetry: true, Status: blueGreenInProgress,
+			}
+		})
+		got := reportMetadataFunc(s)
+		if got == nil || got.Supported == nil || !*got.Supported ||
+			got.SourceSupported == nil || *got.SourceSupported ||
+			got.State != v1alpha1.BlueGreenMetadataFuncInProgress {
+			t.Fatalf("Green fallback status = %+v", got)
 		}
 	})
 
@@ -3086,7 +3109,8 @@ func TestReportMetadataFuncSeparatesSupportFromLifecycleState(t *testing.T) {
 			s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Err: "capability query failed"}
 		})
 		got := reportMetadataFunc(s)
-		if got == nil || got.Supported != nil || got.State != v1alpha1.BlueGreenMetadataFuncError {
+		if got == nil || got.Supported != nil || got.SourceSupported != nil ||
+			got.State != v1alpha1.BlueGreenMetadataFuncError {
 			t.Fatalf("unknown capability status = %+v", got)
 		}
 	})
