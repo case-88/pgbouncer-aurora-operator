@@ -1926,6 +1926,81 @@ func TestOpenFailoverWindowNeverRetargetsFromLiveSQL(t *testing.T) {
 	}
 }
 
+func TestFailoverLoadsLegacyStableWindowAsSwitching(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		switchedAt := metav1.NewTime(s.Now.Add(-time.Second))
+		s.Resource.Status.Failover = v1alpha1.FailoverStatus{
+			Phase:      v1alpha1.FailoverStable,
+			OldWriter:  "db-1",
+			NewWriter:  "db-2",
+			SwitchedAt: &switchedAt,
+		}
+		s.Discovery.Writer = "db-2"
+		s.Discovery.Readers = []string{"db-0"}
+		s.RDS.Writer = "db-2"
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false}
+		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+	})
+
+	verdict := decideWriterOn(s)
+	if verdict.Phase != v1alpha1.FailoverSwitching || !verdict.WindowOpen ||
+		verdict.OldWriter != "db-1" || verdict.NewWriter != "db-2" {
+		t.Fatalf("legacy Stable window did not resume as Switching: %+v", verdict)
+	}
+	if !verdict.Target.Publish || verdict.Target.Desired.ApplyMode != contract.ApplyModeSwitch ||
+		!reflect.DeepEqual(verdict.Target.Desired.BackendHosts, []string{"db-2.abc.example"}) {
+		t.Fatalf("legacy window did not reissue its exact writer switch: %+v", verdict.Target)
+	}
+}
+
+func TestFailoverRejectsIncompleteWindowFacts(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		switchedAt := metav1.NewTime(s.Now.Add(-time.Second))
+		s.Resource.Status.Failover = v1alpha1.FailoverStatus{
+			Phase:      v1alpha1.FailoverWaiting,
+			OldWriter:  "db-1",
+			SwitchedAt: &switchedAt,
+		}
+	})
+
+	verdict := decideWriterOn(s)
+	if verdict.WindowOpen || verdict.Phase != v1alpha1.FailoverStable ||
+		verdict.OldWriter != "" || verdict.NewWriter != "" {
+		t.Fatalf("incomplete window facts became an executable command: %+v", verdict)
+	}
+}
+
+func TestFailoverSettledWindowRechecksReaderAckBeforeClose(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		switchedAt := metav1.NewTime(s.Now.Add(-time.Second))
+		s.Resource.Status.Failover = v1alpha1.FailoverStatus{
+			Phase:      v1alpha1.FailoverSettled,
+			OldWriter:  "db-1",
+			NewWriter:  "db-2",
+			SwitchedAt: &switchedAt,
+		}
+		s.Published.Writer.Desired.BackendHosts = []string{"db-2.abc.example"}
+		s.Published.Writer.Desired.ApplyMode = contract.ApplyModeReload
+		s.Published.Reader.Desired.DesiredGeneration = 7
+		s.Published.Reader.Desired.BackendHosts = []string{"db-0.abc.example", "db-1.abc.example"}
+		s.Workloads.Reader.Pods = []observe.PodFact{{
+			Name: "reader-0", Ready: true, HasAck: true,
+			Ack: contract.Ack{AppliedGeneration: 7},
+		}}
+		s.Discovery.Writer = "db-2"
+		s.Discovery.Readers = []string{"db-0", "db-1"}
+		s.RDS.Writer = "db-2"
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false}
+		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+	})
+
+	verdict := decideWriterOn(s)
+	if verdict.Phase != v1alpha1.FailoverSettled || verdict.WindowOpen ||
+		verdict.OldWriter != "" || verdict.NewWriter != "" || !verdict.SwitchedAt.IsZero() {
+		t.Fatalf("acked interrupted close did not clear the window: %+v", verdict)
+	}
+}
+
 func TestDeletingOldWriterNeverReentersReaderRouting(t *testing.T) {
 	var switchedAt metav1.Time
 	s := writerSnapshot(func(s *observe.Snapshot) {
@@ -5000,7 +5075,7 @@ func TestBlueGreenReaderKnownCoordinateChangeUsesReload(t *testing.T) {
 	}
 }
 
-func TestBlueGreenSuppressionKeepsFailoverStableAndSilent(t *testing.T) {
+func TestBlueGreenSuppressionKeepsFailoverCursorAndSilent(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.Discovery.Writer = "db-2"
 		s.Discovery.Endpoints["db-2"] = "db-2.abc.example"
@@ -5016,15 +5091,15 @@ func TestBlueGreenSuppressionKeepsFailoverStableAndSilent(t *testing.T) {
 		SwitchedAt: &metav1.Time{Time: s.Now.Add(-time.Second)},
 	}
 	writer = chooseWriter(s, DecideEvidence(s), blueGreen, DecideHealth(s))
-	if writer.Phase != v1alpha1.FailoverStable || !writer.WindowOpen || writer.OldWriter != "db-0" || writer.NewWriter != "db-1" {
-		t.Fatalf("suppression must preserve the open failover coordinates without a fake phase: %+v", writer)
+	if writer.Phase != v1alpha1.FailoverWaiting || !writer.WindowOpen || writer.OldWriter != "db-0" || writer.NewWriter != "db-1" {
+		t.Fatalf("suppression must preserve the open failover cursor and coordinates: %+v", writer)
 	}
 
 	next := s.Resource.Status
 	next.Failover = failoverStatus(writer)
 	next.BlueGreen.Source = blueGreen.Source
 	for _, event := range allStatusChangeEvents(reportChangeEvents(s, next, writer.Suppressed)) {
-		if event.Summary == "phase changed: Waiting -> Stable" {
+		if event.Source == logging.SourceFailover {
 			t.Fatalf("a suppressed failover must not emit a phase event: %#v", event)
 		}
 	}

@@ -686,10 +686,10 @@ const (
 // headline that holds the active scenario's own typed phase. Its Scenario is
 // typed above; no generic phase enum can describe all scenarios honestly.
 
-// FailoverStatus projects the failover scenario. NewWriter without SwitchedAt
-// is the detected candidate record. OldWriter/NewWriter with SwitchedAt are
-// the committed window record. The current reducer recovers from those window
-// facts while the phase-cursor migration remains pending.
+// FailoverStatus is the durable failover recovery record. NewWriter without
+// SwitchedAt is an uncommitted candidate; Phase plus OldWriter/NewWriter and
+// SwitchedAt select and rebuild a committed window. Published payloads and
+// exact agent acks locate progress inside that phase after restart.
 type FailoverStatus struct {
 	Phase      FailoverPhase `json:"phase,omitempty"`
 	OldWriter  string        `json:"oldWriter,omitempty"`

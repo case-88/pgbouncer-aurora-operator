@@ -313,11 +313,23 @@ func (h *harness) failNextRolePublish(role string) (client.Client, *bool) {
 		h.t.Fatal("acceptance client does not implement watch")
 	}
 	failed := false
+	failRolePublish := func(obj client.Object) error {
+		if cm, ok := obj.(*corev1.ConfigMap); ok && cm.Name == "sample-"+role && !failed {
+			failed = true
+			return fmt.Errorf("injected %s publish failure", role)
+		}
+		return nil
+	}
 	h.reconciler.ApplyClient = interceptor.NewClient(live, interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if err := failRolePublish(obj); err != nil {
+				return err
+			}
+			return c.Create(ctx, obj, opts...)
+		},
 		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-			if cm, ok := obj.(*corev1.ConfigMap); ok && cm.Name == "sample-"+role && !failed {
-				failed = true
-				return fmt.Errorf("injected %s publish failure", role)
+			if err := failRolePublish(obj); err != nil {
+				return err
 			}
 			return c.Update(ctx, obj, opts...)
 		},
@@ -808,6 +820,121 @@ func TestAcceptanceFailoverSwitchesOnceAndOldWriterReturnsAsReader(t *testing.T)
 	writer, _ = h.publishedDesired("writer")
 	if writer.BackendHosts[0] != "db-2.example" || writer.DesiredGeneration != 2 {
 		t.Fatalf("writer must stay settled: %+v", writer)
+	}
+}
+
+func TestAcceptanceFailoverCheckpointBeforeWriterPublishReissuesSwitch(t *testing.T) {
+	world := steadyWorld()
+	h := newHarness(t, world)
+	h.reconcile("bootstrap")
+
+	world.discovery.Writer = "db-2"
+	world.discovery.Readers = []string{"db-0"}
+	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false, Err: "down"}
+	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+
+	baseClient, writerPublishFailed := h.failNextRolePublish(contract.RoleWriter)
+	if _, err := h.reconciler.Reconcile(context.Background(), h.request); err == nil || !*writerPublishFailed {
+		t.Fatalf("failover must reach the injected writer publish failure: err=%v failed=%t", err, *writerPublishFailed)
+	}
+	if status := h.status().Failover; status.Phase != v1alpha1.FailoverSwitching ||
+		status.OldWriter != "db-1" || status.NewWriter != "db-2" || status.SwitchedAt == nil {
+		t.Fatalf("the failed publish must leave the exact failover checkpoint: %+v", status)
+	}
+	writer, _ := h.publishedDesired("writer")
+	if writer.DesiredGeneration != 1 || writer.BackendHosts[0] != "db-1.example" ||
+		writer.ApplyMode != contract.ApplyModeReload {
+		t.Fatalf("the injected failure unexpectedly changed the writer wire: %+v", writer)
+	}
+
+	now := h.reconciler.Observer.Now
+	h.reconciler = &Reconciler{Client: baseClient, Observer: observe.Observer{
+		Client: baseClient, SQL: world, Hosts: world, RDS: world, Now: now,
+	}}
+	h.reconcile("recover-failover-switch")
+	writer, _ = h.publishedDesired("writer")
+	if writer.DesiredGeneration != 2 || writer.BackendHosts[0] != "db-2.example" ||
+		writer.ApplyMode != contract.ApplyModeSwitch {
+		t.Fatalf("recovery must reissue the exact writer switch: %+v", writer)
+	}
+	if status := h.status().Failover; status.Phase != v1alpha1.FailoverSwitching {
+		t.Fatalf("recovery phase changed before exact writer ack: %+v", status)
+	}
+}
+
+func TestAcceptanceFailoverCheckpointBeforeReaderPublishReissuesSwap(t *testing.T) {
+	world := steadyWorld()
+	h := newHarness(t, world)
+	now := time.Unix(1752300000, 0)
+	h.setNow(now)
+	h.reconcile("bootstrap")
+
+	world.discovery.Writer = "db-2"
+	world.discovery.Readers = []string{"db-0"}
+	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false, Err: "down"}
+	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+	h.reconcile("switch")
+	writer, _ := h.publishedDesired("writer")
+	h.setWriterPodAck(writer.DesiredGeneration)
+
+	h.reconciler.Observer.ObservationTriggers = &oneShotTriggerSource{trigger: observe.ObservationTrigger{RDSImmediate: observe.RDSImmediateCore}}
+	h.reconcile("old-writer-rds-check")
+	h.reconciler.Observer.ObservationTriggers = nil
+	now = now.Add(11 * time.Second)
+	h.setNow(now)
+	h.reconcile("window-waiting")
+	h.reconcile("window-old-writer-unhealthy")
+	if health := h.status().Topology.Health["db-1"]; health.Phase != v1alpha1.HealthUnhealthy {
+		t.Fatalf("the old writer must be durably unhealthy before recovery: %+v", health)
+	}
+
+	world.discovery.Readers = []string{"db-0", "db-1"}
+	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	now = now.Add(time.Second)
+	h.setNow(now)
+	h.reconcile("old-writer-recovery-started")
+	reader, _ := h.publishedDesired("reader")
+	if reader.DesiredGeneration != 1 {
+		t.Fatalf("the first recovery pass published before the count and time floor: %+v", reader)
+	}
+	now = now.Add(11 * time.Second)
+	h.setNow(now)
+
+	baseClient, readerPublishFailed := h.failNextRolePublish(contract.RoleReader)
+	if _, err := h.reconciler.Reconcile(context.Background(), h.request); err == nil || !*readerPublishFailed {
+		reader, _ := h.publishedDesired("reader")
+		status := h.status()
+		t.Fatalf("failover must reach the injected reader publish failure: err=%v failed=%t failover=%+v health=%+v reader=%+v",
+			err, *readerPublishFailed, status.Failover, status.Topology.Health, reader)
+	}
+	if status := h.status().Failover; status.Phase != v1alpha1.FailoverSettling ||
+		status.OldWriter != "db-1" || status.NewWriter != "db-2" || status.SwitchedAt == nil {
+		t.Fatalf("the failed reader publish must leave the exact settling checkpoint: %+v", status)
+	}
+	reader, _ = h.publishedDesired("reader")
+	if reader.DesiredGeneration != 1 ||
+		!reflect.DeepEqual(reader.BackendHosts, []string{"db-0.example", "db-2.example"}) {
+		t.Fatalf("the injected failure unexpectedly changed the reader wire: %+v", reader)
+	}
+
+	h.reconciler = &Reconciler{Client: baseClient, Observer: observe.Observer{
+		Client: baseClient, SQL: world, Hosts: world, RDS: world, Now: func() time.Time { return now },
+	}}
+	h.reconcile("recover-reader-swap")
+	reader, _ = h.publishedDesired("reader")
+	if reader.DesiredGeneration != 2 ||
+		!reflect.DeepEqual(reader.BackendHosts, []string{"db-0.example", "db-1.example"}) {
+		t.Fatalf("recovery must reissue the exact reader swap: %+v", reader)
+	}
+	if status := h.status().Failover; status.Phase != v1alpha1.FailoverSettling {
+		t.Fatalf("recovery phase changed before exact reader ack: %+v", status)
+	}
+
+	h.setReaderPodAck(reader.DesiredGeneration)
+	h.reconcile("reader-swap-acked")
+	if status := h.status().Failover; status.Phase != v1alpha1.FailoverSettled ||
+		status.OldWriter != "" || status.NewWriter != "" || status.SwitchedAt != nil {
+		t.Fatalf("exact reader ack must settle and close the window: %+v", status)
 	}
 }
 

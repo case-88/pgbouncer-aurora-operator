@@ -1973,7 +1973,7 @@ func TestApplyRejectsInvalidConfigBeforeCheckpoint(t *testing.T) {
 	}
 }
 
-func TestSaveControlCheckpointStoresBlueGreenRecoveryPhase(t *testing.T) {
+func TestSaveControlCheckpointStoresRecoveryPhases(t *testing.T) {
 	cr := sampleCR()
 	cr.Status.Failover.Phase = v1alpha1.FailoverStable
 	cr.Status.BlueGreen.Phase = v1alpha1.BlueGreenSettling
@@ -1998,8 +1998,8 @@ func TestSaveControlCheckpointStoresBlueGreenRecoveryPhase(t *testing.T) {
 	if err := c.Get(context.Background(), client.ObjectKeyFromObject(cr), stored); err != nil {
 		t.Fatalf("read CR: %v", err)
 	}
-	if stored.Status.Failover.Phase != v1alpha1.FailoverStable {
-		t.Fatalf("this batch must not change the failover checkpoint contract: %s", stored.Status.Failover.Phase)
+	if stored.Status.Failover.Phase != v1alpha1.FailoverSwitching {
+		t.Fatalf("failover recovery phase = %s, want %s", stored.Status.Failover.Phase, v1alpha1.FailoverSwitching)
 	}
 	if stored.Status.BlueGreen.Phase != v1alpha1.BlueGreenCompleted {
 		t.Fatalf("blue/green recovery phase = %s, want %s", stored.Status.BlueGreen.Phase, v1alpha1.BlueGreenCompleted)
@@ -2044,7 +2044,7 @@ func TestApplyCheckpointFailureEmitsNoDecisionEvents(t *testing.T) {
 	}
 }
 
-func TestApplyPublishFailureKeepsCheckpointWithoutAdvancingFailoverPhase(t *testing.T) {
+func TestApplyPublishFailureKeepsFailoverRecoveryPhase(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
 	cr.Status.Failover.Phase = v1alpha1.FailoverStable
@@ -2087,8 +2087,8 @@ func TestApplyPublishFailureKeepsCheckpointWithoutAdvancingFailoverPhase(t *test
 	if err := base.Get(ctx, client.ObjectKeyFromObject(cr), stored); err != nil {
 		t.Fatalf("read checkpointed CR: %v", err)
 	}
-	if stored.Status.Failover.Phase != v1alpha1.FailoverStable {
-		t.Fatalf("failed apply advanced failover phase to %s", stored.Status.Failover.Phase)
+	if stored.Status.Failover.Phase != v1alpha1.FailoverSwitching {
+		t.Fatalf("failed apply lost failover recovery phase: %s", stored.Status.Failover.Phase)
 	}
 	if stored.Status.Failover.OldWriter != "db-0" || stored.Status.Failover.NewWriter != "db-1" {
 		t.Fatalf("failed apply lost durable checkpoint: %+v", stored.Status.Failover)

@@ -175,8 +175,26 @@ func loadFailover(s observe.Snapshot) WriterVerdict {
 	record := s.Resource.Status.Failover
 	// Re-derive the committed window independently from the candidate record.
 	// An expired window is simply not carried forward through projection.
-	if record.OldWriter != "" && record.SwitchedAt != nil &&
+	if record.OldWriter != "" && record.NewWriter != "" && record.SwitchedAt != nil &&
 		s.Now.Sub(record.SwitchedAt.Time) < failoverWindow {
+		verdict.Phase = record.Phase
+		switch verdict.Phase {
+		case v1alpha1.FailoverDetected,
+			v1alpha1.FailoverSwitching,
+			v1alpha1.FailoverWaiting,
+			v1alpha1.FailoverSettling,
+			v1alpha1.FailoverHeld:
+		case v1alpha1.FailoverSettled:
+			// A settled phase with live window facts is an interrupted close.
+			// Recheck the reader payload and exact ack before clearing it.
+			verdict.Phase = v1alpha1.FailoverSettling
+		default:
+			// Status written before failover phases became recovery cursors
+			// can carry an active window with Stable or an empty phase. Start
+			// from Switching and let the published payload plus exact ack
+			// advance it without replaying an already-applied one-shot.
+			verdict.Phase = v1alpha1.FailoverSwitching
+		}
 		verdict.CandidateWriter = ""
 		verdict.OldWriter = record.OldWriter
 		verdict.NewWriter = record.NewWriter
@@ -192,7 +210,6 @@ func loadFailover(s observe.Snapshot) WriterVerdict {
 
 func holdFailover(s observe.Snapshot) WriterVerdict {
 	verdict := loadFailover(s)
-	verdict.Phase = v1alpha1.FailoverStable
 	verdict.Tick = 0
 	verdict.Suppressed = true
 	return verdict
@@ -327,21 +344,26 @@ func confirmedOpenWindowCandidate(s observe.Snapshot, verdict WriterVerdict) str
 //	           acked it: the window record clears and the pass after
 //	           re-derives plain Stable.
 func settleWindow(s observe.Snapshot, verdict WriterVerdict, health HealthVerdict) WriterVerdict {
-	verdict = checkOldWriterRDS(s, verdict)
-	if verdict.OldWriterCheckPending {
-		verdict.ReaderAction = FailoverReaderKeepPromoted
-		verdict.Phase = v1alpha1.FailoverWaiting
-		return verdict
-	}
-	if !failoverReaderRecovered(s, verdict, health) {
-		// Keep the promoted writer available for reads while the old writer
-		// recovers. This is failover-owned fallback; ordinary reader admission
-		// must not replace it during the window.
-		verdict.ReaderAction = FailoverReaderKeepPromoted
-		verdict.Phase = v1alpha1.FailoverWaiting
-		return verdict
+	if verdict.Phase != v1alpha1.FailoverSettling {
+		verdict = checkOldWriterRDS(s, verdict)
+		if verdict.OldWriterCheckPending {
+			verdict.ReaderAction = FailoverReaderKeepPromoted
+			verdict.Phase = v1alpha1.FailoverWaiting
+			return verdict
+		}
+		if !failoverReaderRecovered(s, verdict, health) {
+			// Keep the promoted writer available for reads while the old writer
+			// recovers. This is failover-owned fallback; ordinary reader admission
+			// must not replace it during the window.
+			verdict.ReaderAction = FailoverReaderKeepPromoted
+			verdict.Phase = v1alpha1.FailoverWaiting
+			return verdict
+		}
 	}
 
+	// Settling means the swap decision is already durable. A restart only
+	// reissues that payload or waits for its exact ack; later probe wobble
+	// cannot send the recovery cursor back to Waiting.
 	verdict.ReaderAction = FailoverReaderSwapRecovered
 	if readerSwapLanded(s, verdict) {
 		verdict.Phase = v1alpha1.FailoverSettled

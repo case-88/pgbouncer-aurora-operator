@@ -235,7 +235,7 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 	if !failoverSuppressed && failoverPhaseOrStable(prior.Failover.Phase) != failoverPhaseOrStable(next.Failover.Phase) {
 		from := string(failoverPhaseOrStable(prior.Failover.Phase))
 		to := string(failoverPhaseOrStable(next.Failover.Phase))
-		events.Applied = append(events.Applied, logging.Event{
+		events.Checkpoint = append(events.Checkpoint, logging.Event{
 			Source:  logging.SourceFailover,
 			Summary: "phase changed: " + from + " -> " + to,
 			Attrs: []any{
