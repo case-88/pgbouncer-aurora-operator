@@ -390,7 +390,20 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 		switchTimeout = DefaultBlueGreenSwitchTimeout
 	}
 	if !verdict.SwitchedAt.IsZero() && s.Now.Sub(verdict.SwitchedAt) >= switchTimeout {
-		return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: completionSwitchTimeout}
+		verdict.CompletionSource = completionSwitchTimeout
+		if verdict.ReturnMode != "" {
+			return continueSourceReturn(s, verdict, health, signals)
+		}
+		writer, reader, _, ok := checkedSourceReturnTargets(s, health, false)
+		if !ok {
+			return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: completionSwitchTimeout}
+		}
+		verdict.Phase = v1alpha1.BlueGreenSettling
+		verdict.ReturnMode = v1alpha1.BlueGreenReturnReload
+		verdict.Source = writer.Desired.BackendHosts[0]
+		verdict.Target = writer
+		verdict.Reader = reader
+		return verdict
 	}
 	if verdict.ReturnMode != "" {
 		verdict.BlockedReason = ""

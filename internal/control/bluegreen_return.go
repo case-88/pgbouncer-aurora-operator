@@ -77,12 +77,15 @@ func sourceReturnTargets(s observe.Snapshot, verdict BlueGreenVerdict, health He
 	if sourceTopologyChangedThisPass(s) {
 		return RoleTarget{}, RoleTarget{}, false, false
 	}
-	return checkedSourceReturnTargets(s, health)
+	return checkedSourceReturnTargets(s, health, true)
 }
 
-// checkedSourceReturnTargets builds source writer and reader targets from monitor-verified durable discovery.
-func checkedSourceReturnTargets(s observe.Snapshot, health HealthVerdict) (RoleTarget, RoleTarget, bool, bool) {
-	if s.Resource == nil || !s.SourceMonitor.Ran {
+// checkedSourceReturnTargets builds source writer and reader targets from
+// durable discovery. Normal completion verifies the current monitor and
+// health facts; the hard timeout deliberately skips those gates before
+// handing an instance-endpoint wire back to ordinary control.
+func checkedSourceReturnTargets(s observe.Snapshot, health HealthVerdict, verify bool) (RoleTarget, RoleTarget, bool, bool) {
+	if s.Resource == nil || verify && !s.SourceMonitor.Ran {
 		return RoleTarget{}, RoleTarget{}, false, false
 	}
 	checkpoint := s.Resource.Status.Topology.LastDiscovery
@@ -90,12 +93,21 @@ func checkedSourceReturnTargets(s observe.Snapshot, health HealthVerdict) (RoleT
 	if checkpoint.Writer == "" || writerEndpoint == "" {
 		return RoleTarget{}, RoleTarget{}, false, false
 	}
+	writer := reloadWriterTarget(s, writerEndpoint)
+	if !verify {
+		readers := map[string]string{}
+		for _, name := range checkpoint.Readers {
+			if name != "" && name != checkpoint.Writer && checkpoint.Endpoints[name] != "" {
+				readers[name] = checkpoint.Endpoints[name]
+			}
+		}
+		return writer, readerTargetFromHosts(s, sortedHosts(readers), writer), true, true
+	}
 	check, ok := s.SourceMonitor.Hosts[checkpoint.Writer]
 	if !ok || !check.Reachable || check.ReadOnly || check.InRecovery ||
 		!health.Healthy(s, checkpoint.Writer) {
 		return RoleTarget{}, RoleTarget{}, false, false
 	}
-	writer := reloadWriterTarget(s, writerEndpoint)
 	reader, settled := returnReaderTarget(s, checkpoint, writer, health)
 	return writer, reader, settled, true
 }
@@ -223,7 +235,9 @@ func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict, health H
 		// live topology change lands before its monitor pass, so hold both roles
 		// until the next pass can validate and replace the whole return command.
 		if !sourceTopologyChangedThisPass(s) {
-			writer, reader, readerSettled, ok = checkedSourceReturnTargets(s, health)
+			writer, reader, readerSettled, ok = checkedSourceReturnTargets(
+				s, health, verdict.CompletionSource != completionSwitchTimeout,
+			)
 		}
 		if ok {
 			verdict.Source = writer.Desired.BackendHosts[0]
@@ -278,13 +292,16 @@ func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict, health H
 	}
 	// Keep the window durable until the terminal source still agrees after all
 	// wire and acknowledgement checks.
-	if !signals.completed {
+	if !signals.completed && verdict.CompletionSource != completionSwitchTimeout {
 		verdict.Target = keepPublished(s.Published.Writer)
 		verdict.Reader = keepPublished(s.Published.Reader)
 		verdict.Phase = v1alpha1.BlueGreenSettling
 		return verdict
 	}
 	switch {
+	case verdict.CompletionSource == completionSwitchTimeout:
+		// The hard deadline already chose the terminal source. Preserve it
+		// after the forced name payload reaches every Pod.
 	case signals.metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted:
 		verdict.CompletionSource = completionMetadataFunc
 	case signals.completed:

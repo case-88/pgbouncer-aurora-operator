@@ -7411,20 +7411,97 @@ func TestBlueGreenSettlingRearmsTerminalRDSAfterResult(t *testing.T) {
 	}
 }
 
-func TestBlueGreenSwitchTimeoutClosesBeforeTheReturnJump(t *testing.T) {
+func TestBlueGreenSwitchTimeoutReturnsNamesBeforeClosing(t *testing.T) {
 	s := servingGreenCoordinateFixture(t)
 	switchedAt := metav1.NewTime(s.Now.Add(-DefaultBlueGreenSwitchTimeout - time.Second))
-	s.Resource.Status.BlueGreen.ReturnMode = v1alpha1.BlueGreenReturnReload
 	s.Resource.Status.BlueGreen.SwitchedAt = &switchedAt
-	// Validation cannot run, but the switch deadline is the whole window's
-	// hard ceiling. Ordinary failover/readers take ownership after it closes.
+	// The hard deadline ends endpoint validation, but it must not hand the
+	// temporary IP wire to ordinary failover/readers.
 	s.SourceMonitor = observe.MonitorObservation{}
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Phase != v1alpha1.BlueGreenCompleted || verdict.CompletionSource != completionSwitchTimeout {
-		t.Fatalf("the switch deadline must close before the return jump: %+v", verdict)
+	if verdict.Phase != v1alpha1.BlueGreenSettling ||
+		verdict.ReturnMode != v1alpha1.BlueGreenReturnReload ||
+		verdict.CompletionSource != completionSwitchTimeout {
+		t.Fatalf("the switch deadline must start the durable name return: %+v", verdict)
 	}
-	if verdict.OwnsWriter || verdict.OwnsReader {
-		t.Fatalf("the closed window must release both routing roles: %+v", verdict)
+	if !verdict.OwnsWriter || !verdict.OwnsReader ||
+		!reflect.DeepEqual(verdict.Target.Desired.BackendHosts, []string{"db-1.abc.example"}) ||
+		!reflect.DeepEqual(verdict.Reader.Desired.BackendHosts, []string{"db-0.abc.example", "db-2.abc.example"}) ||
+		verdict.Target.Desired.ApplyMode != contract.ApplyModeReload ||
+		verdict.Reader.Desired.ApplyMode != contract.ApplyModeReload {
+		t.Fatalf("the timeout cleanup must reload the whole instance-name wire: %+v", verdict)
+	}
+}
+
+func TestBlueGreenSwitchTimeoutClosesAfterBothNameReturnAcks(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		writerConverged bool
+		readerConverged bool
+		completed       bool
+	}{
+		{name: "writer pending", readerConverged: true},
+		{name: "reader pending", writerConverged: true},
+		{name: "both converged", writerConverged: true, readerConverged: true, completed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := servingGreenCoordinateFixture(t)
+			switchedAt := metav1.NewTime(s.Now.Add(-DefaultBlueGreenSwitchTimeout - time.Second))
+			s.Resource.Status.BlueGreen.SwitchedAt = &switchedAt
+			s.Resource.Status.BlueGreen.ReturnMode = v1alpha1.BlueGreenReturnReload
+			s.Resource.Status.BlueGreen.CompletionSource = completionSwitchTimeout
+			s.Resource.Status.BlueGreen.Source = "db-1.abc.example"
+			s.SourceMonitor = observe.MonitorObservation{}
+
+			writer := reloadWriterTarget(s, "db-1.abc.example")
+			writer.Desired.ContractVersion = contract.Version
+			writer.Desired.DesiredGeneration = 8
+			reader := readerTargetFromHosts(s, []string{"db-0.abc.example", "db-2.abc.example"}, writer)
+			reader.Desired.ContractVersion = contract.Version
+			reader.Desired.DesiredGeneration = 9
+			s.Published.Writer = observe.RolePublished{Exists: true, Desired: writer.Desired}
+			s.Published.Reader = observe.RolePublished{Exists: true, Desired: reader.Desired}
+
+			writerAck := writer.Desired
+			if !tc.writerConverged {
+				writerAck.DesiredGeneration--
+			}
+			readerAck := reader.Desired
+			if !tc.readerConverged {
+				readerAck.DesiredGeneration--
+			}
+			s.Workloads.Writer = upgradeReadyRole("agent:test", writerAck)
+			s.Workloads.Reader = upgradeReadyRole("agent:test", readerAck)
+
+			verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+			if tc.completed {
+				if verdict.Phase != v1alpha1.BlueGreenCompleted ||
+					verdict.CompletionSource != completionSwitchTimeout ||
+					verdict.OwnsWriter || verdict.OwnsReader {
+					t.Fatalf("both exact role acks must close the timeout cleanup: %+v", verdict)
+				}
+				return
+			}
+			if verdict.Phase != v1alpha1.BlueGreenSettling ||
+				verdict.ReturnMode != v1alpha1.BlueGreenReturnReload ||
+				!verdict.OwnsWriter || !verdict.OwnsReader {
+				t.Fatalf("either unacked role must keep timeout cleanup ownership: %+v", verdict)
+			}
+		})
+	}
+}
+
+func TestBlueGreenSwitchTimeoutClosesWithoutANameCheckpoint(t *testing.T) {
+	s := servingGreenCoordinateFixture(t)
+	switchedAt := metav1.NewTime(s.Now.Add(-DefaultBlueGreenSwitchTimeout - time.Second))
+	s.Resource.Status.BlueGreen.SwitchedAt = &switchedAt
+	s.Resource.Status.Topology.LastDiscovery = v1alpha1.DiscoveryStatus{}
+	s.Discovery = observe.DiscoveryObservation{}
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.Phase != v1alpha1.BlueGreenCompleted ||
+		verdict.CompletionSource != completionSwitchTimeout ||
+		verdict.OwnsWriter || verdict.OwnsReader {
+		t.Fatalf("the hard deadline must close when no instance-name payload can be built: %+v", verdict)
 	}
 }
 
@@ -7553,18 +7630,19 @@ func TestBlueGreenReturnHoldsReadersWithoutReaderEndpointProof(t *testing.T) {
 	}
 }
 
-// The operator switch deadline does not extend with an Aurora IN_PROGRESS
-// claim. At the deadline ordinary failover/readers resume ownership.
-func TestBlueGreenSwitchTimeoutClosesWhileClaimed(t *testing.T) {
+// An Aurora IN_PROGRESS claim cannot extend endpoint validation past the
+// operator deadline. Only the existing apply acknowledgement barrier remains.
+func TestBlueGreenSwitchTimeoutReturnsNamesWhileClaimed(t *testing.T) {
 	s := servingGreenCoordinateFixture(t)
 	switchedAt := metav1.NewTime(s.Now.Add(-DefaultBlueGreenSwitchTimeout - time.Minute))
-	s.Resource.Status.BlueGreen.ReturnMode = v1alpha1.BlueGreenReturnReload
 	s.Resource.Status.BlueGreen.SwitchedAt = &switchedAt
 	s.SourceMonitor = observe.MonitorObservation{}
 	s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Phase != v1alpha1.BlueGreenCompleted || verdict.CompletionSource != completionSwitchTimeout {
-		t.Fatalf("a claimed switchover must not extend the switch deadline: %+v", verdict)
+	if verdict.Phase != v1alpha1.BlueGreenSettling ||
+		verdict.ReturnMode != v1alpha1.BlueGreenReturnReload ||
+		verdict.CompletionSource != completionSwitchTimeout {
+		t.Fatalf("a claimed switchover must use the timeout name cleanup: %+v", verdict)
 	}
 }
 
@@ -7583,8 +7661,10 @@ func TestBlueGreenSwitchTimeoutUsesOperatorSetting(t *testing.T) {
 	switchedAt = metav1.NewTime(s.Now.Add(-2*time.Minute - time.Second))
 	s.Resource.Status.BlueGreen.SwitchedAt = &switchedAt
 	verdict = DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Phase != v1alpha1.BlueGreenCompleted || verdict.CompletionSource != completionSwitchTimeout {
-		t.Fatalf("the operator timeout must replace the default deadline: %+v", verdict)
+	if verdict.Phase != v1alpha1.BlueGreenSettling ||
+		verdict.ReturnMode != v1alpha1.BlueGreenReturnReload ||
+		verdict.CompletionSource != completionSwitchTimeout {
+		t.Fatalf("the operator timeout must start the name cleanup at its configured deadline: %+v", verdict)
 	}
 }
 
