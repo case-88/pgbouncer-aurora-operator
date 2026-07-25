@@ -77,15 +77,15 @@ func sourceReturnTargets(s observe.Snapshot, verdict BlueGreenVerdict, health He
 	if sourceTopologyChangedThisPass(s) {
 		return RoleTarget{}, RoleTarget{}, false, false
 	}
-	return checkedSourceReturnTargets(s, health, true)
+	return checkpointReturnTargets(s, health, true)
 }
 
-// checkedSourceReturnTargets builds source writer and reader targets from
+// checkpointReturnTargets builds source writer and reader targets from
 // durable discovery. Normal completion verifies the current monitor and
 // health facts; the hard timeout deliberately skips those gates before
 // handing an instance-endpoint wire back to ordinary control.
-func checkedSourceReturnTargets(s observe.Snapshot, health HealthVerdict, verify bool) (RoleTarget, RoleTarget, bool, bool) {
-	if s.Resource == nil || verify && !s.SourceMonitor.Ran {
+func checkpointReturnTargets(s observe.Snapshot, health HealthVerdict, verify bool) (RoleTarget, RoleTarget, bool, bool) {
+	if s.Resource == nil || (verify && !s.SourceMonitor.Ran) {
 		return RoleTarget{}, RoleTarget{}, false, false
 	}
 	checkpoint := s.Resource.Status.Topology.LastDiscovery
@@ -235,7 +235,7 @@ func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict, health H
 		// live topology change lands before its monitor pass, so hold both roles
 		// until the next pass can validate and replace the whole return command.
 		if !sourceTopologyChangedThisPass(s) {
-			writer, reader, readerSettled, ok = checkedSourceReturnTargets(
+			writer, reader, readerSettled, ok = checkpointReturnTargets(
 				s, health, verdict.CompletionSource != completionSwitchTimeout,
 			)
 		}

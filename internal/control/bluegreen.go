@@ -394,7 +394,7 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 		if verdict.ReturnMode != "" {
 			return continueSourceReturn(s, verdict, health, signals)
 		}
-		writer, reader, _, ok := checkedSourceReturnTargets(s, health, false)
+		writer, reader, _, ok := checkpointReturnTargets(s, health, false)
 		if !ok {
 			return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: completionSwitchTimeout}
 		}
