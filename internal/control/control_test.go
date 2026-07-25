@@ -3906,6 +3906,41 @@ func TestBlueGreenWriteLockConfirmsFrozenSourceCoordinate(t *testing.T) {
 	}
 }
 
+func TestBlueGreenCompletionMonitorsCurrentInstanceEndpoints(t *testing.T) {
+	for _, completionSource := range []string{"metadata", "rds immediate"} {
+		t.Run(completionSource, func(t *testing.T) {
+			s := canonicalReturnSnapshot(t)
+			s.Resource.Status.BlueGreen.Coordinates = &v1alpha1.BlueGreenCoordinateSetStatus{
+				Members: []v1alpha1.BlueGreenMemberCoordinateStatus{
+					{Lane: v1alpha1.BlueGreenLaneSource, ObservedLabel: "db-1", Address: "10.0.0.11", Port: 5432},
+					{Lane: v1alpha1.BlueGreenLaneSource, ObservedLabel: "db-0", Address: "10.0.0.10", Port: 5432},
+				},
+			}
+			if completionSource == "rds immediate" {
+				s.Resource.Status.BlueGreen.MetadataFunc = nil
+				s.RDS = observe.RDSObservation{
+					Outcome:         observe.RDSOutcomeSuccess,
+					Immediate:       true,
+					ImmediateScope:  observe.RDSImmediateBlueGreen,
+					ImmediateReason: observe.RDSImmediateBlueGreenTerminal,
+					ObservedAt:      s.Now.Add(-2 * time.Second),
+					BlueGreen:       blueGreenView(blueGreenCompleted),
+				}
+			}
+
+			verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+			for name, endpoint := range map[string]string{
+				"db-1": "db-1.canonical.example",
+				"db-0": "db-0.canonical.example",
+			} {
+				if got := verdict.Observation.Monitor.Targets[name]; got != endpoint {
+					t.Fatalf("completed source target %s = %q, want current endpoint %q", name, got, endpoint)
+				}
+			}
+		})
+	}
+}
+
 func TestBlueGreenRawSourceOutageDoesNotOpenWindow(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

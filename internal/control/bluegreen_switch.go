@@ -197,10 +197,10 @@ func blueGreenObservationRequest(s observe.Snapshot, verdict BlueGreenVerdict) O
 		request.TargetDiscovery = observationLane(s.Now, steadyDiscoveryInterval(s))
 	}
 	if (verdict.Phase == v1alpha1.BlueGreenPrepared || verdict.Phase == v1alpha1.BlueGreenSuspected) &&
-		addSourceMonitorTargets(s, &request) {
+		addSourceMonitorTargets(s, verdict.Coordinates, &request) {
 		return request
 	}
-	if completionObserved && addSourceMonitorTargets(s, &request) {
+	if completionObserved && addSourceMonitorTargets(s, nil, &request) {
 		addClusterWriterProbe(s, &request)
 		return request
 	}
@@ -272,9 +272,9 @@ func blueGreenCompletionObserved(s observe.Snapshot, verdict BlueGreenVerdict) b
 		(view.Status == blueGreenCompleted || !view.Exists)
 }
 
-// addSourceMonitorTargets probes frozen source addresses once coordinates
-// exist, so a later DNS move to Green cannot replace the physical baseline.
-func addSourceMonitorTargets(s observe.Snapshot, request *ObservationRequest) bool {
+// addSourceMonitorTargets probes frozen addresses before completion and the
+// current instance endpoints after completion.
+func addSourceMonitorTargets(s observe.Snapshot, coordinates *v1alpha1.BlueGreenCoordinateSetStatus, request *ObservationRequest) bool {
 	if s.Resource == nil || request == nil {
 		return false
 	}
@@ -283,7 +283,7 @@ func addSourceMonitorTargets(s observe.Snapshot, request *ObservationRequest) bo
 		return false
 	}
 	sourceAddresses := map[string]string{}
-	if coordinates := s.Resource.Status.BlueGreen.Coordinates; coordinates != nil {
+	if coordinates != nil {
 		for _, member := range coordinates.Members {
 			if member.Lane == v1alpha1.BlueGreenLaneSource && member.ObservedLabel != "" && member.Address != "" {
 				sourceAddresses[member.ObservedLabel] = member.Address
