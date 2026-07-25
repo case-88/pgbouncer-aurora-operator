@@ -137,12 +137,11 @@ func instanceEndpoint(name, domain string) string {
 	return name + "." + domain
 }
 
-// ProbePool holds monitor and metadata connections. Entries are keyed by CR
-// and endpoint coordinate, so labels can change without replacing a wire.
+// ProbePool holds direct-monitor connections. Entries are keyed by CR and
+// endpoint coordinate, so labels can change without replacing a wire.
 type ProbePool struct {
 	mu          sync.Mutex
 	conns       map[poolKey]*pooledConn
-	metadataAt  map[string]time.Time
 	reuseCount  int
 	maxLifetime time.Duration
 	dial        func(context.Context, string) (probeConn, error)
@@ -219,7 +218,7 @@ func (p *ProbePool) prune(cr string, retained map[ProbeTarget]bool) {
 	}
 }
 
-// Forget closes every wire and pacing record owned by a deleted CR.
+// Forget closes every monitor wire owned by a deleted CR.
 func (p *ProbePool) Forget(cr string) {
 	p.mu.Lock()
 	var stale []*pooledConn
@@ -230,7 +229,6 @@ func (p *ProbePool) Forget(cr string) {
 		stale = append(stale, entry)
 		delete(p.conns, key)
 	}
-	delete(p.metadataAt, cr)
 	p.mu.Unlock()
 	for _, entry := range stale {
 		entry.mu.Lock()

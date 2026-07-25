@@ -153,6 +153,8 @@ func (noopMetadataDiscovery) CheckMetadataFunc(context.Context, *v1alpha1.PgBoun
 	return nil
 }
 
+func (noopMetadataDiscovery) ForgetMetadataFunc(string, string) {}
+
 type blockingDiscoverer struct {
 	noopMetadataDiscovery
 	started chan struct{}
@@ -183,6 +185,8 @@ func (d blockingMetadataDiscovery) CheckMetadataFunc(context.Context, *v1alpha1.
 	<-d.release
 	return nil
 }
+
+func (blockingMetadataDiscovery) ForgetMetadataFunc(string, string) {}
 
 type recordingMonitor struct {
 	NoopProbeMaintenance

@@ -27,6 +27,8 @@ type SQLDiscoverer interface {
 	// CheckMetadataFunc produces the paced fast-switchover metadata answer,
 	// or nil when the cadence has not elapsed.
 	CheckMetadataFunc(ctx context.Context, cr *v1alpha1.PgBouncerAurora) *MetadataFuncCheck
+	// ForgetMetadataFunc removes a deleted CR's in-process cadence fact.
+	ForgetMetadataFunc(namespace, name string)
 }
 
 // TargetSQLDiscoverer is the independent target-cluster SQL lane. It reuses
@@ -312,6 +314,16 @@ type Observer struct {
 	// pass abstains instead. Zero means the default.
 	RDSRefreshInterval   time.Duration
 	RDSBlueGreenInterval time.Duration
+}
+
+// Forget releases process-local observation state for a deleted CR.
+func (o Observer) Forget(namespace, name string) {
+	if o.SQL != nil {
+		o.SQL.ForgetMetadataFunc(namespace, name)
+	}
+	if o.Hosts != nil {
+		o.Hosts.ForgetProbes(namespace, name)
+	}
 }
 
 // Observe collects every fact for one pass. Reads only; failures land in
@@ -1014,11 +1026,10 @@ func monitorEndpointsWithTargets(cr *v1alpha1.PgBouncerAurora, scope MonitorScop
 	return endpoints, port
 }
 
-// retainedProbeTargets is the one pass-wide answer to "which pooled wires
+// retainedProbeTargets is the one pass-wide answer to "which monitor wires
 // stay alive": every source monitor target, the whole green plan (active,
 // candidate, and DNS coordinates — even rounds skipped this pass), the IPs
-// the DNS round just revealed, and the metadata endpoint, which must survive
-// ordinary passes between its paced checks.
+// the DNS round just revealed, and the cluster writer handoff probe.
 func retainedProbeTargets(cr *v1alpha1.PgBouncerAurora, plan greenProbePlan, green greenProbeResult, rdsFresh bool) map[ProbeTarget]bool {
 	retained := map[ProbeTarget]bool{}
 	sourceEndpoints, sourcePort := monitorEndpointsWithTargets(cr, MonitorScopeFull, nil, rdsFresh)
@@ -1041,9 +1052,6 @@ func retainedProbeTargets(cr *v1alpha1.PgBouncerAurora, plan greenProbePlan, gre
 		if port <= 0 {
 			port = 5432
 		}
-		retained[ProbeTarget{Endpoint: endpoint, Port: port}] = true
-	}
-	if endpoint, port, ok := metadataFuncGreenWriterTarget(cr); ok {
 		retained[ProbeTarget{Endpoint: endpoint, Port: port}] = true
 	}
 	return retained

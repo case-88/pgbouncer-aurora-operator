@@ -76,10 +76,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	cr := &v1alpha1.PgBouncerAurora{}
 	if err := r.applyClient().Get(ctx, req.NamespacedName, cr); err != nil {
 		if apierrors.IsNotFound(err) {
-			// A deleted CR releases its pooled probe wires and pacing record.
-			if r.Observer.Hosts != nil {
-				r.Observer.Hosts.ForgetProbes(req.Namespace, req.Name)
-			}
+			// A deleted CR releases its process-local observation state.
+			r.Observer.Forget(req.Namespace, req.Name)
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err

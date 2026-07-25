@@ -1688,16 +1688,34 @@ func (m *forgetRecordingMonitor) ForgetProbes(namespace, name string) {
 	m.forgot = append(m.forgot, namespace+"/"+name)
 }
 
+type forgetRecordingDiscovery struct {
+	forgot []string
+}
+
+func (d *forgetRecordingDiscovery) Discover(context.Context, *v1alpha1.PgBouncerAurora) observe.DiscoveryObservation {
+	return observe.DiscoveryObservation{}
+}
+
+func (d *forgetRecordingDiscovery) CheckMetadataFunc(context.Context, *v1alpha1.PgBouncerAurora) *observe.MetadataFuncCheck {
+	return nil
+}
+
+func (d *forgetRecordingDiscovery) ForgetMetadataFunc(namespace, name string) {
+	d.forgot = append(d.forgot, namespace+"/"+name)
+}
+
 func TestReconcileNotFoundForgetsProbeWires(t *testing.T) {
 	scheme := acceptanceScheme(t)
 	empty := fake.NewClientBuilder().WithScheme(scheme).
 		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
 		Build()
 	monitor := &forgetRecordingMonitor{}
+	discovery := &forgetRecordingDiscovery{}
 	r := &Reconciler{
 		Client:      empty,
 		ApplyClient: empty,
 		Observer: observe.Observer{
+			SQL:   discovery,
 			Hosts: monitor,
 			Now:   func() time.Time { return time.Unix(1752300000, 0) },
 		},
@@ -1708,5 +1726,8 @@ func TestReconcileNotFoundForgetsProbeWires(t *testing.T) {
 	}
 	if len(monitor.forgot) != 1 || monitor.forgot[0] != "default/gone" {
 		t.Fatalf("a deleted CR must forget its probe wires exactly once: %v", monitor.forgot)
+	}
+	if len(discovery.forgot) != 1 || discovery.forgot[0] != "default/gone" {
+		t.Fatalf("a deleted CR must forget its metadata cadence exactly once: %v", discovery.forgot)
 	}
 }

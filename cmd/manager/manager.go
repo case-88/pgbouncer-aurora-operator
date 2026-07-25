@@ -152,14 +152,13 @@ func run(cfg Config) error {
 		StatusRefreshInterval: cfg.StatusRefreshInterval,
 		Observer: observe.Observer{
 			Client: directClient,
-			SQL: observe.SQLDiscovery{
+			SQL: &observe.SQLDiscovery{
 				Client:                       manager.GetClient(),
 				Timeout:                      cfg.DiscoveryTimeout,
-				MetadataTimeout:              cfg.MonitorTimeout,
+				MetadataTimeout:              cfg.MetadataFuncTimeout,
 				MetadataFuncPreparedInterval: cfg.MetadataFuncPreparedInterval,
 				MetadataFuncWindowInterval:   cfg.MetadataFuncWindowInterval,
 				MetadataFuncIdleInterval:     cfg.MetadataFuncIdleInterval,
-				Pool:                         probePool,
 			},
 			TargetDiscoveryGate: observe.NewTargetDiscoveryGate(),
 			Hosts: observe.HostChecks{

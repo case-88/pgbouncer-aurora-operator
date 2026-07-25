@@ -68,6 +68,7 @@ spec:
             - --discovery-timeout=3s
             - --monitor-interval=10s
             - --monitor-timeout=3s
+            - --metadata-func-timeout=1s
             # Bounds one CR's direct-monitor fan-out. Total concurrent direct
             # checks are this value times the active reconcile worker count.
             - --monitor-workers-per-cr=10

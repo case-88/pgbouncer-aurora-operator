@@ -27,6 +27,7 @@ type Config struct {
 	MonitorWorkersPerCR          int
 	MonitorConnReuse             int
 	MonitorConnLifetime          time.Duration
+	MetadataFuncTimeout          time.Duration
 	MetadataFuncPreparedInterval time.Duration
 	MetadataFuncWindowInterval   time.Duration
 	MetadataFuncIdleInterval     time.Duration
@@ -76,6 +77,8 @@ func LoadConfig() (Config, error) {
 		"probes served by one pooled monitor connection before it reconnects")
 	flag.DurationVar(&cfg.MonitorConnLifetime, "monitor-conn-lifetime", observe.DefaultMonitorConnLifetime,
 		"maximum age of a pooled monitor connection before it reconnects")
+	flag.DurationVar(&cfg.MetadataFuncTimeout, "metadata-func-timeout", observe.DefaultMetadataFuncTimeout,
+		"whole-call timeout for one source/Green metadata function observation")
 	flag.DurationVar(&cfg.MetadataFuncPreparedInterval, "metadata-func-prepared-interval", observe.DefaultMetadataFuncPreparedInterval,
 		"fast-switchover metadata check cadence while a blue/green deployment is prepared")
 	flag.DurationVar(&cfg.MetadataFuncWindowInterval, "metadata-func-window-interval", observe.DefaultMetadataFuncWindowInterval,
@@ -132,6 +135,9 @@ func LoadConfig() (Config, error) {
 	}
 	if cfg.RDSImmediateTimeout <= 0 {
 		return Config{}, fmt.Errorf("--rds-api-immediate-timeout must be greater than zero")
+	}
+	if cfg.MetadataFuncTimeout <= 0 {
+		return Config{}, fmt.Errorf("--metadata-func-timeout must be greater than zero")
 	}
 	cfg.LogFormat = format
 	return cfg, nil

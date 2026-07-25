@@ -68,6 +68,8 @@ func (w *fakeWorld) Check(context.Context, *v1alpha1.PgBouncerAurora, map[string
 func (w *fakeWorld) CheckMetadataFunc(context.Context, *v1alpha1.PgBouncerAurora) *observe.MetadataFuncCheck {
 	return w.monitor.MetadataFunc
 }
+func (w *fakeWorld) ForgetMetadataFunc(string, string) {}
+
 func (w *fakeWorld) ObservePeriodic(context.Context, *v1alpha1.PgBouncerAurora) observe.RDSObservation {
 	return w.rds
 }
