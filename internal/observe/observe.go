@@ -387,6 +387,11 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	if o.Hosts != nil && trigger.MonitorDue {
 		go func() { monitorDone <- o.monitor(ctx, cr, trigger.MonitorScope, trigger.MonitorTargets) }()
 	}
+	metadataDone := make(chan *MetadataFuncCheck, 1)
+	metadataStarted := o.SQL != nil && o.Hosts != nil && trigger.MonitorDue
+	if metadataStarted {
+		go func() { metadataDone <- o.SQL.CheckMetadataFunc(ctx, cr) }()
+	}
 	// One green plan per pass: probeGreen and the retained-wire set below
 	// must see the same targets, or pruning would close planned wires.
 	greenPlan := planGreenProbes(cr, trigger.MonitorScope)
@@ -447,10 +452,10 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 		}
 		s.BlueGreenTargetMonitor = green.Monitor
 		s.BlueGreenCoordinateMonitor = green.Coordinates
-		// Discovery owns the metadata query; the source monitor assembly point
-		// consumes its paced answer once after the source probe round.
-		if o.SQL != nil {
-			s.SourceMonitor.MetadataFunc = o.SQL.CheckMetadataFunc(ctx, cr)
+		// Metadata has its own fresh connection and starts beside direct
+		// monitoring; the snapshot still joins both facts in this pass.
+		if metadataStarted {
+			s.SourceMonitor.MetadataFunc = <-metadataDone
 		}
 		s.Monitor = copyMonitorObservation(s.SourceMonitor)
 		mergeMonitorObservation(&s.Monitor, s.BlueGreenTargetMonitor)
