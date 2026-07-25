@@ -3,3 +3,4 @@ docs/
 charts/**/*.tgz
 charts/**/charts/
 charts/**/Chart.lock
+AGENTS.md
