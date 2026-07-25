@@ -1970,6 +1970,44 @@ func TestFailoverRejectsIncompleteWindowFacts(t *testing.T) {
 	}
 }
 
+func TestFailoverExpiredRecoveryPhasesDoNotReplayRouting(t *testing.T) {
+	for _, phase := range []v1alpha1.FailoverPhase{
+		v1alpha1.FailoverSwitching,
+		v1alpha1.FailoverWaiting,
+		v1alpha1.FailoverSettling,
+		v1alpha1.FailoverHeld,
+	} {
+		t.Run(string(phase), func(t *testing.T) {
+			s := writerSnapshot(func(s *observe.Snapshot) {
+				switchedAt := metav1.NewTime(s.Now.Add(-failoverWindow - time.Second))
+				s.Resource.Status.Failover = v1alpha1.FailoverStatus{
+					Phase:      phase,
+					OldWriter:  "db-1",
+					NewWriter:  "db-2",
+					SwitchedAt: &switchedAt,
+				}
+				s.Published.Writer.Desired.BackendHosts = []string{"db-2.abc.example"}
+				s.Published.Writer.Desired.ApplyMode = contract.ApplyModeReload
+				s.Discovery.Writer = "db-2"
+				s.Discovery.Readers = []string{"db-0"}
+				s.RDS.Writer = "db-2"
+				s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false}
+				s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+			})
+
+			decision := Decide(s)
+			if decision.Report.Failover.Phase != v1alpha1.FailoverStable ||
+				decision.Report.Failover.OldWriter != "" || decision.Report.Failover.NewWriter != "" ||
+				decision.Report.Failover.SwitchedAt != nil {
+				t.Fatalf("expired %s cursor remained executable: %+v", phase, decision.Report.Failover)
+			}
+			if decision.Writer.Desired.ApplyMode == contract.ApplyModeSwitch {
+				t.Fatalf("expired %s cursor replayed a destructive writer command: %+v", phase, decision.Writer.Desired)
+			}
+		})
+	}
+}
+
 func TestFailoverSettledWindowRechecksReaderAckBeforeClose(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		switchedAt := metav1.NewTime(s.Now.Add(-time.Second))
@@ -1983,10 +2021,16 @@ func TestFailoverSettledWindowRechecksReaderAckBeforeClose(t *testing.T) {
 		s.Published.Writer.Desired.ApplyMode = contract.ApplyModeReload
 		s.Published.Reader.Desired.DesiredGeneration = 7
 		s.Published.Reader.Desired.BackendHosts = []string{"db-0.abc.example", "db-1.abc.example"}
-		s.Workloads.Reader.Pods = []observe.PodFact{{
-			Name: "reader-0", Ready: true, HasAck: true,
-			Ack: contract.Ack{AppliedGeneration: 7},
-		}}
+		s.Workloads.Reader.Pods = []observe.PodFact{
+			{
+				Name: "reader-0", Ready: true, HasAck: true,
+				Ack: contract.Ack{AppliedGeneration: 7},
+			},
+			{
+				Name: "reader-1", Ready: true, HasAck: true,
+				Ack: contract.Ack{AppliedGeneration: 6},
+			},
+		}
 		s.Discovery.Writer = "db-2"
 		s.Discovery.Readers = []string{"db-0", "db-1"}
 		s.RDS.Writer = "db-2"
@@ -1994,6 +2038,13 @@ func TestFailoverSettledWindowRechecksReaderAckBeforeClose(t *testing.T) {
 		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
 	})
 
+	partial := decideWriterOn(s)
+	if partial.Phase != v1alpha1.FailoverSettling || !partial.WindowOpen ||
+		partial.OldWriter != "db-1" || partial.NewWriter != "db-2" {
+		t.Fatalf("partial reader ack closed the interrupted window: %+v", partial)
+	}
+
+	s.Workloads.Reader.Pods[1].Ack.AppliedGeneration = 7
 	verdict := decideWriterOn(s)
 	if verdict.Phase != v1alpha1.FailoverSettled || verdict.WindowOpen ||
 		verdict.OldWriter != "" || verdict.NewWriter != "" || !verdict.SwitchedAt.IsZero() {

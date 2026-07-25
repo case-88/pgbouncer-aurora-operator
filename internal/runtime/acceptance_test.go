@@ -938,6 +938,68 @@ func TestAcceptanceFailoverCheckpointBeforeReaderPublishReissuesSwap(t *testing.
 	}
 }
 
+func TestAcceptanceChainedFailoverSurvivesRestartAfterFirstVote(t *testing.T) {
+	world := steadyWorld()
+	h := newHarness(t, world)
+	now := time.Unix(1752300000, 0)
+	h.setNow(now)
+	h.reconcile("bootstrap")
+
+	world.discovery.Writer = "db-2"
+	world.discovery.Readers = []string{"db-0"}
+	world.rds.Writer = "db-2"
+	world.monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false, Err: "down"}
+	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+	now = now.Add(time.Second)
+	h.setNow(now)
+	h.reconcile("first-failover")
+	writer, _ := h.publishedDesired("writer")
+	h.setWriterPodAck(writer.DesiredGeneration)
+	h.reconciler.Observer.ObservationTriggers = &oneShotTriggerSource{trigger: observe.ObservationTrigger{RDSImmediate: observe.RDSImmediateCore}}
+	h.reconcile("first-window-rds-check")
+	h.reconciler.Observer.ObservationTriggers = nil
+
+	world.discovery.Writer = "db-3"
+	world.discovery.Readers = []string{"db-0", "db-2"}
+	world.discovery.Endpoints["db-3"] = "db-3.example"
+	world.rds.Writer = "db-3"
+	world.monitor.Hosts["db-3"] = observe.HostCheck{Reachable: true}
+	refreshRDSWorker(context.Background(), h.rdsWorker, h.request.NamespacedName)
+	now = now.Add(time.Second)
+	h.setNow(now)
+	h.reconcile("third-writer-first-vote")
+
+	first := h.status()
+	if first.Failover.Phase != v1alpha1.FailoverDetected ||
+		first.Failover.OldWriter != "db-1" || first.Failover.NewWriter != "db-2" ||
+		first.Topology.LastDiscovery.Writer != "db-3" {
+		t.Fatalf("the first chained vote was not durably checkpointed: failover=%+v discovery=%+v",
+			first.Failover, first.Topology.LastDiscovery)
+	}
+	writer, _ = h.publishedDesired("writer")
+	if writer.DesiredGeneration != 2 || writer.BackendHosts[0] != "db-2.example" {
+		t.Fatalf("the first chained vote changed routing: %+v", writer)
+	}
+
+	baseClient := h.reconciler.Client
+	now = now.Add(time.Second)
+	h.reconciler = &Reconciler{Client: baseClient, Observer: observe.Observer{
+		Client: baseClient, SQL: world, Hosts: world, RDS: world, Now: func() time.Time { return now },
+	}}
+	h.reconcile("third-writer-second-vote-after-restart")
+
+	second := h.status().Failover
+	if second.Phase != v1alpha1.FailoverSwitching ||
+		second.OldWriter != "db-2" || second.NewWriter != "db-3" || second.SwitchedAt == nil {
+		t.Fatalf("the repeated chained vote did not supersede the window: %+v", second)
+	}
+	writer, _ = h.publishedDesired("writer")
+	if writer.DesiredGeneration != 3 || writer.ApplyMode != contract.ApplyModeSwitch ||
+		writer.BackendHosts[0] != "db-3.example" {
+		t.Fatalf("the repeated chained vote did not publish one exact switch: %+v", writer)
+	}
+}
+
 func TestAcceptanceFailoverDoesNotWaitForStaleRDSCache(t *testing.T) {
 	world := steadyWorld()
 	h := newHarness(t, world)
