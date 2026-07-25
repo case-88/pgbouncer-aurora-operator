@@ -1,5 +1,5 @@
-// Shared PostgreSQL connection materials. Discovery dials fresh; monitor and
-// metadata probes reuse the same process-scoped pool.
+// Shared PostgreSQL connection materials. Discovery and metadata checks dial
+// fresh connections; only direct monitor probes reuse the process-scoped pool.
 package observe
 
 import (
