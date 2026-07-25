@@ -154,20 +154,14 @@ func applyControlCheckpoint(current v1alpha1.PgBouncerAuroraStatus, checkpoint c
 	next.Topology.LastDiscovery = checkpoint.LastDiscovery
 	next.Topology.Health = checkpoint.Health
 
-	// Display phases belong to SaveAppliedStatus and advance only after side
-	// effects succeed; the checkpoint owns the remaining durable facts.
+	// Failover keeps its existing post-apply phase contract in this batch.
 	failoverPhase := next.Failover.Phase
 	next.Failover = checkpoint.Failover
 	next.Failover.Phase = failoverPhase
 
-	blueGreenPhase := next.BlueGreen.Phase
-	sameEpoch := next.BlueGreen.DeploymentIdentifier == checkpoint.BlueGreen.DeploymentIdentifier
+	// Blue/green phases are recovery cursors and must land before routing
+	// side effects so a restart can re-issue the exact apply mode.
 	next.BlueGreen = checkpoint.BlueGreen
-	if sameEpoch {
-		next.BlueGreen.Phase = blueGreenPhase
-	} else {
-		next.BlueGreen.Phase = ""
-	}
 	next.AgentUpgrade = checkpoint.AgentUpgrade
 	return next
 }

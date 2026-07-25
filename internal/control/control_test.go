@@ -783,7 +783,7 @@ func TestAgentUpgradeEventsAreQuietOutsideMeaningfulChanges(t *testing.T) {
 	t.Run("Smart continuation does not create another start event", func(t *testing.T) {
 		s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, observe.UpgradeTriggerStartup)
 		first := Decide(s)
-		if events := infoEvents(first.Events); len(events) != 1 || events[0].Summary != "phase changed: None -> Upgrading" {
+		if events := infoEvents(first.CheckpointEvents); len(events) != 1 || events[0].Summary != "phase changed: None -> Upgrading" {
 			t.Fatalf("Smart start event = %#v", events)
 		}
 
@@ -793,7 +793,7 @@ func TestAgentUpgradeEventsAreQuietOutsideMeaningfulChanges(t *testing.T) {
 		s.Workloads.Reader.AgentSidecarImage = "agent:new"
 		s.Now = s.Now.Add(time.Second)
 		second := Decide(s)
-		if events := infoEvents(second.Events); second.Upgrade.Current != contract.RoleWriter || len(events) != 0 {
+		if events := infoEvents(second.CheckpointEvents); second.Upgrade.Current != contract.RoleWriter || len(events) != 0 {
 			t.Fatalf("Smart continuation must be quiet while selecting writer: upgrade=%#v events=%#v", second.Upgrade, events)
 		}
 	})
@@ -1958,13 +1958,13 @@ func TestDeletingOldWriterNeverReentersReaderRouting(t *testing.T) {
 		t.Fatalf("deleting old writer was not latched: %+v", waiting.Report.Failover)
 	}
 	deletingConfirmed := false
-	for _, event := range waiting.Events {
+	for _, event := range waiting.CheckpointEvents {
 		if event.Summary == "old writer deleting confirmed" {
 			deletingConfirmed = true
 		}
 	}
 	if !deletingConfirmed {
-		t.Fatalf("the deleting latch must log one confirmation event: %#v", waiting.Events)
+		t.Fatalf("the deleting latch must log one confirmation event: %#v", waiting.CheckpointEvents)
 	}
 	if got, want := waiting.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts; !reflect.DeepEqual(got, want) {
 		t.Fatalf("deleting old writer re-entered reader routing: got=%v want=%v", got, want)
@@ -3078,7 +3078,7 @@ func TestBlueGreenPreparedWriterHealthEventRequestsImmediateOnce(t *testing.T) {
 		}
 	})
 
-	t.Run("prepared writer health event and writable Green confirm immediately", func(t *testing.T) {
+	t.Run("prepared writer health event confirms before writable Green switch", func(t *testing.T) {
 		s := blueGreenStartSnapshotFixture()
 		prepared := Decide(s)
 		s.Resource.Status = prepared.Report
@@ -3089,13 +3089,22 @@ func TestBlueGreenPreparedWriterHealthEventRequestsImmediateOnce(t *testing.T) {
 		s.BlueGreenTargetMonitor.Hosts["green-writer"] = target
 		rebuildCompatibilityMonitor(&s)
 
-		verdict := DecideBlueGreen(s, DecideEvidence(s), HealthVerdict{
+		health := HealthVerdict{
 			Status: map[string]v1alpha1.InstanceHealthStatus{"db-1": unhealthy},
-		})
-		if verdict.Phase != v1alpha1.BlueGreenSwitchingResume ||
-			!verdict.Target.Publish || verdict.Target.Desired.ApplyMode != contract.ApplyModeSwitch ||
-			verdict.Observation.RDSImmediate.Scope != observe.RDSImmediateNone {
-			t.Fatalf("the health event and writable Green must publish the one-shot switch in the same pass: %+v", verdict)
+		}
+		confirmed := DecideBlueGreen(s, DecideEvidence(s), health)
+		if confirmed.Phase != v1alpha1.BlueGreenConfirmed ||
+			confirmed.Target.Publish || confirmed.Reader.Publish ||
+			confirmed.Observation.RDSImmediate.Scope != observe.RDSImmediateNone {
+			t.Fatalf("the health event must checkpoint confirmation without routing: %+v", confirmed)
+		}
+
+		s.Resource.Status.BlueGreen = reportBlueGreen(s, confirmed)
+		s.Now = s.Now.Add(100 * time.Millisecond)
+		switched := DecideBlueGreen(s, DecideEvidence(s), health)
+		if switched.Phase != v1alpha1.BlueGreenSwitchingResume ||
+			!switched.Target.Publish || switched.Target.Desired.ApplyMode != contract.ApplyModeSwitch {
+			t.Fatalf("the confirmed writable Green must publish one switch on the next pass: %+v", switched)
 		}
 	})
 
@@ -3742,9 +3751,28 @@ func TestBlueGreenUsesOneShotWhenGreenAlreadyOpen(t *testing.T) {
 	}
 }
 
+func TestBlueGreenConfirmationStopsBeforeRouting(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
+		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
+		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
+	})
+	s.Resource.Status.BlueGreen.Source = ""
+	s.Resource.Status.BlueGreen.ConfirmedAt = nil
+	s.Resource.Status.BlueGreen.Phase = v1alpha1.BlueGreenPrepared
+
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.Phase != v1alpha1.BlueGreenConfirmed {
+		t.Fatalf("first confirmed phase = %s, want %s", verdict.Phase, v1alpha1.BlueGreenConfirmed)
+	}
+	if verdict.Target.Publish || verdict.Reader.Publish {
+		t.Fatalf("confirmation must not publish routing: writer=%+v reader=%+v", verdict.Target, verdict.Reader)
+	}
+}
+
 // Prepared already owns the verified target SQL checkpoint and coordinates.
-// IN_PROGRESS consumes those facts immediately instead of waiting for a target
-// checkpoint whose timestamp is newer than confirmation.
+// Confirmation stores no route; the following pass consumes the saved target
+// without waiting for a newer SQL checkpoint.
 func TestBlueGreenInProgressUsesPreparedTargetImmediately(t *testing.T) {
 	s := blueGreenStartSnapshotFixture()
 	prepared := Decide(s)
@@ -3755,10 +3783,16 @@ func TestBlueGreenInProgressUsesPreparedTargetImmediately(t *testing.T) {
 	s.Monitor = s.SourceMonitor
 	s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenInProgress}
 
-	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if !verdict.Target.Publish || verdict.Target.Desired.ApplyMode != contract.ApplyModeHold ||
-		verdict.Phase != v1alpha1.BlueGreenSwitching {
-		t.Fatalf("IN_PROGRESS must use the prepared target and switch immediately: %+v", verdict)
+	confirmed := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if confirmed.Phase != v1alpha1.BlueGreenConfirmed || confirmed.Target.Publish || confirmed.Reader.Publish {
+		t.Fatalf("IN_PROGRESS must checkpoint confirmation without routing: %+v", confirmed)
+	}
+	s.Resource.Status.BlueGreen = reportBlueGreen(s, confirmed)
+	s.Now = s.Now.Add(100 * time.Millisecond)
+	switched := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if !switched.Target.Publish || switched.Target.Desired.ApplyMode != contract.ApplyModeHold ||
+		switched.Phase != v1alpha1.BlueGreenSwitching {
+		t.Fatalf("the confirmed pass must use the prepared target without newer SQL: %+v", switched)
 	}
 }
 
@@ -3774,10 +3808,16 @@ func TestBlueGreenTargetIdentityMismatchCannotUseOneShot(t *testing.T) {
 	s.Monitor = s.SourceMonitor
 	s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenInProgress}
 
-	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if !verdict.Target.Publish || verdict.Target.Desired.ApplyMode != contract.ApplyModeHold ||
-		verdict.Phase != v1alpha1.BlueGreenSwitching {
-		t.Fatalf("an identity mismatch must keep the initial switch on HOLD: %+v", verdict)
+	confirmed := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if confirmed.Phase != v1alpha1.BlueGreenConfirmed || confirmed.Target.Publish || confirmed.Reader.Publish {
+		t.Fatalf("an identity mismatch must not bypass the confirmation checkpoint: %+v", confirmed)
+	}
+	s.Resource.Status.BlueGreen = reportBlueGreen(s, confirmed)
+	s.Now = s.Now.Add(100 * time.Millisecond)
+	switched := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if !switched.Target.Publish || switched.Target.Desired.ApplyMode != contract.ApplyModeHold ||
+		switched.Phase != v1alpha1.BlueGreenSwitching {
+		t.Fatalf("an identity mismatch must keep the confirmed switch on HOLD: %+v", switched)
 	}
 }
 
@@ -3895,14 +3935,22 @@ func TestBlueGreenWriteLockConfirmsFrozenSourceCoordinate(t *testing.T) {
 	rebuildCompatibilityMonitor(&s)
 
 	confirmed := Decide(s)
-	if confirmed.Report.BlueGreen.Phase != v1alpha1.BlueGreenSwitching ||
-		confirmed.Writer.Desired.ApplyMode != contract.ApplyModeHold ||
-		!confirmed.Writer.Publish {
-		t.Fatalf("the frozen Source writer lock must immediately publish HOLD: %+v", confirmed)
+	if confirmed.Report.BlueGreen.Phase != v1alpha1.BlueGreenConfirmed ||
+		confirmed.Writer.Publish || confirmed.Reader.Publish {
+		t.Fatalf("the frozen Source writer lock must checkpoint confirmation first: %+v", confirmed)
 	}
 	if confirmed.Report.BlueGreen.Source != "db-1.abc.example" ||
 		confirmed.Report.BlueGreen.ConfirmedAt == nil {
 		t.Fatalf("the direct confirmation must anchor the source and timestamp: %+v", confirmed.Report.BlueGreen)
+	}
+
+	s.Resource.Status = confirmed.Report
+	s.Now = s.Now.Add(100 * time.Millisecond)
+	switched := Decide(s)
+	if switched.Report.BlueGreen.Phase != v1alpha1.BlueGreenSwitching ||
+		switched.Writer.Desired.ApplyMode != contract.ApplyModeHold ||
+		!switched.Writer.Publish {
+		t.Fatalf("the pass after confirmation must publish HOLD: %+v", switched)
 	}
 }
 
@@ -4014,9 +4062,16 @@ func TestBlueGreenImmediateRDSConfirmsPreparedWindow(t *testing.T) {
 	}
 
 	confirmed := Decide(s)
-	if confirmed.Report.BlueGreen.Phase != v1alpha1.BlueGreenSwitching ||
-		!confirmed.Writer.Publish || confirmed.Writer.Desired.ApplyMode != contract.ApplyModeHold {
-		t.Fatalf("immediate RDS IN_PROGRESS must confirm Prepared and publish HOLD: %+v", confirmed)
+	if confirmed.Report.BlueGreen.Phase != v1alpha1.BlueGreenConfirmed ||
+		confirmed.Writer.Publish || confirmed.Reader.Publish {
+		t.Fatalf("immediate RDS IN_PROGRESS must checkpoint confirmation without routing: %+v", confirmed)
+	}
+	s.Resource.Status = confirmed.Report
+	s.Now = s.Now.Add(100 * time.Millisecond)
+	switched := Decide(s)
+	if switched.Report.BlueGreen.Phase != v1alpha1.BlueGreenSwitching ||
+		!switched.Writer.Publish || switched.Writer.Desired.ApplyMode != contract.ApplyModeHold {
+		t.Fatalf("the pass after immediate confirmation must publish HOLD: %+v", switched)
 	}
 }
 
@@ -4617,8 +4672,8 @@ func TestBlueGreenPresenceSeparatesUncheckedFromAbsent(t *testing.T) {
 	}
 }
 
-// A prepared checkpoint and coordinates authorize the held jump on a Skipped
-// RDS pass when the frozen Source locks and Green is already writable.
+// A prepared checkpoint and coordinates authorize confirmation on a cached
+// RDS pass; the following pass uses the same durable facts for one switch.
 func TestBlueGreenJumpsFromDurableGreenOnSkippedPass(t *testing.T) {
 	s := blueGreenStartSnapshotFixture()
 	prepared := Decide(s)
@@ -4635,11 +4690,18 @@ func TestBlueGreenJumpsFromDurableGreenOnSkippedPass(t *testing.T) {
 	s.BlueGreenTargetMonitor.Hosts["green-writer"] = target
 	rebuildCompatibilityMonitor(&s)
 
-	decision := Decide(s)
-	if decision.Report.BlueGreen.Phase != v1alpha1.BlueGreenSwitchingResume ||
-		decision.Writer.Desired.ApplyMode != contract.ApplyModeSwitch ||
-		!decision.Writer.Publish {
-		t.Fatalf("the prepared writable Green must publish one switch on a skipped pass: %+v", decision)
+	confirmed := Decide(s)
+	if confirmed.Report.BlueGreen.Phase != v1alpha1.BlueGreenConfirmed ||
+		confirmed.Writer.Publish || confirmed.Reader.Publish {
+		t.Fatalf("the cached pass must checkpoint confirmation without routing: %+v", confirmed)
+	}
+	s.Resource.Status = confirmed.Report
+	s.Now = s.Now.Add(100 * time.Millisecond)
+	switched := Decide(s)
+	if switched.Report.BlueGreen.Phase != v1alpha1.BlueGreenSwitchingResume ||
+		switched.Writer.Desired.ApplyMode != contract.ApplyModeSwitch ||
+		!switched.Writer.Publish {
+		t.Fatalf("the confirmed writable Green must publish one switch: %+v", switched)
 	}
 }
 
@@ -4961,7 +5023,7 @@ func TestBlueGreenSuppressionKeepsFailoverStableAndSilent(t *testing.T) {
 	next := s.Resource.Status
 	next.Failover = failoverStatus(writer)
 	next.BlueGreen.Source = blueGreen.Source
-	for _, event := range reportChangeEvents(s, next, writer.Suppressed) {
+	for _, event := range allStatusChangeEvents(reportChangeEvents(s, next, writer.Suppressed)) {
 		if event.Summary == "phase changed: Waiting -> Stable" {
 			t.Fatalf("a suppressed failover must not emit a phase event: %#v", event)
 		}
@@ -4972,7 +5034,7 @@ func TestBlueGreenSuppressionKeepsFailoverStableAndSilent(t *testing.T) {
 	next.BlueGreen.Source = blueGreen.Source
 	next.BlueGreen.Phase = v1alpha1.BlueGreenSuspected
 	next.Failover.Phase = v1alpha1.FailoverSwitching
-	events := reportChangeEvents(s, next, false)
+	events := allStatusChangeEvents(reportChangeEvents(s, next, false))
 	found := false
 	for _, event := range events {
 		if event.Summary == "phase changed: Stable -> Switching" {
@@ -5313,7 +5375,7 @@ func TestMetadataFuncEventsAreChangeOnly(t *testing.T) {
 	next.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
 		State: v1alpha1.BlueGreenMetadataFuncInProgress, RawStatus: blueGreenInProgress,
 	}
-	events := reportChangeEvents(s, next, false)
+	events := allStatusChangeEvents(reportChangeEvents(s, next, false))
 	if len(events) != 1 || events[0].Summary != "metadataFunc state changed: Empty -> InProgress" || events[0].Err != nil {
 		t.Fatalf("metadataFunc state change event = %#v", events)
 	}
@@ -5326,14 +5388,14 @@ func TestMetadataFuncEventsAreChangeOnly(t *testing.T) {
 	}
 
 	s.Resource.Status = next
-	if events := reportChangeEvents(s, next, false); len(events) != 0 {
+	if events := allStatusChangeEvents(reportChangeEvents(s, next, false)); len(events) != 0 {
 		t.Fatalf("an unchanged metadataFunc state must be silent: %#v", events)
 	}
 	completed := next
 	completed.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
 		State: v1alpha1.BlueGreenMetadataFuncCompleted, RawStatus: blueGreenCompleted,
 	}
-	events = reportChangeEvents(s, completed, false)
+	events = allStatusChangeEvents(reportChangeEvents(s, completed, false))
 	if len(events) != 1 || events[0].Summary != "metadataFunc state changed: InProgress -> Completed" || events[0].Err != nil {
 		t.Fatalf("metadataFunc completion event = %#v", events)
 	}
@@ -5344,7 +5406,7 @@ func TestMetadataFuncEventsAreChangeOnly(t *testing.T) {
 	failed.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
 		State: v1alpha1.BlueGreenMetadataFuncError, Error: "permission denied",
 	}
-	events = reportChangeEvents(s, failed, false)
+	events = allStatusChangeEvents(reportChangeEvents(s, failed, false))
 	if len(events) != 1 || events[0].Err == nil {
 		t.Fatalf("the first metadataFunc error must emit one ERROR event: %#v", events)
 	}
@@ -5355,18 +5417,18 @@ func TestMetadataFuncEventsAreChangeOnly(t *testing.T) {
 	quietFailed.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
 		State: v1alpha1.BlueGreenMetadataFuncError, Error: "metadata gone",
 	}
-	events = reportChangeEvents(s, quietFailed, false)
+	events = allStatusChangeEvents(reportChangeEvents(s, quietFailed, false))
 	if len(events) != 1 || events[0].Err != nil {
 		t.Fatalf("a metadata error without a deployment must stay INFO: %#v", events)
 	}
 	s.Resource.Status = failed
-	if events := reportChangeEvents(s, failed, false); len(events) != 0 {
+	if events := allStatusChangeEvents(reportChangeEvents(s, failed, false)); len(events) != 0 {
 		t.Fatalf("the same metadataFunc error must not repeat: %#v", events)
 	}
 
 	recovered := failed
 	recovered.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{State: v1alpha1.BlueGreenMetadataFuncCompleted, RawStatus: blueGreenCompleted}
-	events = reportChangeEvents(s, recovered, false)
+	events = allStatusChangeEvents(reportChangeEvents(s, recovered, false))
 	if len(events) != 1 || events[0].Summary != "metadataFunc state changed: Error -> Completed" || events[0].Err != nil {
 		t.Fatalf("metadataFunc recovery must emit one INFO event: %#v", events)
 	}
@@ -5819,6 +5881,10 @@ func TestDecideRequeuesAtReclaimDeadline(t *testing.T) {
 	}
 }
 
+func allStatusChangeEvents(events statusChangeEvents) []logging.Event {
+	return append(append([]logging.Event(nil), events.Checkpoint...), events.Applied...)
+}
+
 // reportChangeEvents fires exactly once per durable state change: comparing
 // the projection against what the pass read means an unchanged projection is
 // silent, and empty prior phases normalize (""=Stable/Inactive) so a fresh CR
@@ -5830,7 +5896,7 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 
 	// Identical prior and next: silent.
 	same := s.Resource.Status
-	if events := reportChangeEvents(s, same, false); len(events) != 0 {
+	if events := allStatusChangeEvents(reportChangeEvents(s, same, false)); len(events) != 0 {
 		t.Fatalf("an unchanged projection must be silent: %#v", events)
 	}
 
@@ -5839,7 +5905,7 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 		Failover: v1alpha1.FailoverStatus{Phase: v1alpha1.FailoverStable},
 		Fallback: v1alpha1.FallbackStatus{Phase: v1alpha1.FallbackInactive},
 	}
-	if events := reportChangeEvents(s, next, false); len(events) != 0 {
+	if events := allStatusChangeEvents(reportChangeEvents(s, next, false)); len(events) != 0 {
 		t.Fatalf("normalized default phases must not log a transition: %#v", events)
 	}
 
@@ -5849,7 +5915,7 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 	explicitUnknown.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{
 		"db-0": {Phase: v1alpha1.HealthUnknown, FailureStreak: 1},
 	}
-	if events := reportChangeEvents(s, explicitUnknown, false); len(events) != 0 {
+	if events := allStatusChangeEvents(reportChangeEvents(s, explicitUnknown, false)); len(events) != 0 {
 		t.Fatalf("empty -> explicit Unknown must not log a health transition: %#v", events)
 	}
 	s.Resource.Status = explicitUnknown
@@ -5857,7 +5923,7 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 	nextUnknown.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{
 		"db-0": {Phase: v1alpha1.HealthUnknown, FailureStreak: 2},
 	}
-	if events := reportChangeEvents(s, nextUnknown, false); len(events) != 0 {
+	if events := allStatusChangeEvents(reportChangeEvents(s, nextUnknown, false)); len(events) != 0 {
 		t.Fatalf("Unknown streak changes must not log a health transition: %#v", events)
 	}
 	s.Resource.Status = v1alpha1.PgBouncerAuroraStatus{}
@@ -5874,7 +5940,7 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 		BlueGreen: v1alpha1.BlueGreenStatus{Phase: "Switching"},
 		Fallback:  v1alpha1.FallbackStatus{Phase: v1alpha1.FallbackActive, TargetWriter: "db-1"},
 	}
-	events := reportChangeEvents(s, next, false)
+	events := allStatusChangeEvents(reportChangeEvents(s, next, false))
 	summaries := map[string]int{}
 	for _, event := range events {
 		summaries[event.Summary]++
@@ -5893,7 +5959,7 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 
 	// The change committed (prior = next): the same projection is silent.
 	s.Resource.Status = next
-	if events := reportChangeEvents(s, next, false); len(events) != 0 {
+	if events := allStatusChangeEvents(reportChangeEvents(s, next, false)); len(events) != 0 {
 		t.Fatalf("a committed change must not log again: %#v", events)
 	}
 
@@ -5901,7 +5967,7 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 	moved := next
 	moved.Topology.Writer = "db-2"
 	moved.Topology.Readers = []string{"db-0"}
-	events = reportChangeEvents(s, moved, false)
+	events = allStatusChangeEvents(reportChangeEvents(s, moved, false))
 	summaries = map[string]int{}
 	for _, event := range events {
 		summaries[event.Summary]++
@@ -5938,12 +6004,12 @@ func TestDurableReaderMembersEventOmitsZeroDiscoveryTime(t *testing.T) {
 		return false
 	}
 
-	event := findEvent(reportChangeEvents(s, next, false))
+	event := findEvent(allStatusChangeEvents(reportChangeEvents(s, next, false)))
 	if hasAttr(event, "discoveryObservedAt") {
 		t.Fatalf("zero discovery time must be omitted: %#v", event.Attrs)
 	}
 	s.Discovery.ObservedAt = s.Now
-	event = findEvent(reportChangeEvents(s, next, false))
+	event = findEvent(allStatusChangeEvents(reportChangeEvents(s, next, false)))
 	if !hasAttr(event, "discoveryObservedAt") {
 		t.Fatalf("valid discovery time must be retained: %#v", event.Attrs)
 	}
@@ -5961,19 +6027,19 @@ func TestTopologySourceDisagreementEventsFireOnChangeOnly(t *testing.T) {
 		Conflicts:  []string{"sql writer db-1 differs from auxiliary rds writer db-stale"},
 	}
 
-	events := reportChangeEvents(s, next, false)
+	events := allStatusChangeEvents(reportChangeEvents(s, next, false))
 	if len(events) != 2 || events[0].Summary != "topology established" ||
 		events[1].Summary != "topology source disagreement detected" {
 		t.Fatalf("disagreement entry events = %#v", events)
 	}
 	s.Resource.Status = next
-	if events := reportChangeEvents(s, next, false); len(events) != 0 {
+	if events := allStatusChangeEvents(reportChangeEvents(s, next, false)); len(events) != 0 {
 		t.Fatalf("unchanged disagreement must be silent: %#v", events)
 	}
 
 	resolved := next
 	resolved.Topology.Conflicts = nil
-	events = reportChangeEvents(s, resolved, false)
+	events = allStatusChangeEvents(reportChangeEvents(s, resolved, false))
 	if len(events) != 1 || events[0].Summary != "topology source disagreement resolved" {
 		t.Fatalf("disagreement resolution events = %#v", events)
 	}
@@ -6003,14 +6069,14 @@ func TestReaderSetPhaseEventsIncludeTransitionInSummary(t *testing.T) {
 	next := s.Resource.Status
 	next.ReaderSet.Phase = v1alpha1.ReaderSetVerifying
 
-	events := reportChangeEvents(s, next, false)
+	events := allStatusChangeEvents(reportChangeEvents(s, next, false))
 	if len(events) != 1 || events[0].Summary != "set phase changed: Stable -> Verifying" {
 		t.Fatalf("reader-set phase event = %#v", events)
 	}
 
 	s.Resource.Status = next
 	next.ReaderSet.Phase = v1alpha1.ReaderSetStable
-	events = reportChangeEvents(s, next, false)
+	events = allStatusChangeEvents(reportChangeEvents(s, next, false))
 	if len(events) != 1 || events[0].Summary != "set phase changed: Verifying -> Stable" {
 		t.Fatalf("reader-set completion event = %#v", events)
 	}
@@ -6255,8 +6321,8 @@ func TestBlueGreenConfirmedWindowFreezesReaderPayload(t *testing.T) {
 		d.Report.BlueGreen.Phase != v1alpha1.BlueGreenSwitching {
 		t.Fatalf("the frozen Source lock must own an open confirmed window: %+v", d.Report.BlueGreen)
 	}
-	if !reflect.DeepEqual(d.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts) {
-		t.Fatalf("a confirmed window must freeze the reader payload: %v", d.Reader.Desired.BackendHosts)
+	if d.Reader.Publish {
+		t.Fatalf("a confirmed window must freeze readers without republishing: %+v", d.Reader)
 	}
 }
 
@@ -6399,7 +6465,7 @@ func TestBlueGreenAddressMismatchKeepsPreparedFacts(t *testing.T) {
 	}
 
 	// A real switch after the mismatch still consumes the retained Prepared
-	// facts and publishes the held jump immediately.
+	// facts, checkpoints confirmation, then publishes the held jump.
 	s.Resource.Status = resumed.Report
 	s.Now = s.Now.Add(time.Second)
 	s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: false}
@@ -6410,10 +6476,18 @@ func TestBlueGreenAddressMismatchKeepsPreparedFacts(t *testing.T) {
 	s.RDS.ObservedAt = s.Now
 	s.RDS.BlueGreen.Status = blueGreenInProgress
 	confirmed := Decide(s)
-	if confirmed.Report.BlueGreen.Phase != v1alpha1.BlueGreenSwitching ||
-		confirmed.Writer.Desired.ApplyMode != contract.ApplyModeHold {
+	if confirmed.Report.BlueGreen.Phase != v1alpha1.BlueGreenConfirmed ||
+		confirmed.Writer.Publish || confirmed.Reader.Publish {
 		t.Fatalf("confirmation after partial resume failed: phase=%s writer=%+v",
 			confirmed.Report.BlueGreen.Phase, confirmed.Writer.Desired)
+	}
+	s.Resource.Status = confirmed.Report
+	s.Now = s.Now.Add(100 * time.Millisecond)
+	switched := Decide(s)
+	if switched.Report.BlueGreen.Phase != v1alpha1.BlueGreenSwitching ||
+		switched.Writer.Desired.ApplyMode != contract.ApplyModeHold {
+		t.Fatalf("the pass after confirmation did not publish HOLD: phase=%s writer=%+v",
+			switched.Report.BlueGreen.Phase, switched.Writer.Desired)
 	}
 }
 

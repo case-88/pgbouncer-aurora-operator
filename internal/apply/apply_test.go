@@ -12,6 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/zapr"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
@@ -52,6 +56,21 @@ func publishedAt(t *testing.T, c client.Client) time.Time {
 
 // testNow is a fixed publish clock for tests that do not exercise the T2 timer.
 var testNow = time.Unix(1000, 0)
+
+func applyLogContext() (context.Context, *observer.ObservedLogs) {
+	core, observed := observer.New(zapcore.InfoLevel)
+	logger := zapr.NewLogger(zap.New(core))
+	return log.IntoContext(context.Background(), logger), observed
+}
+
+func applyLogMessageIndex(entries []observer.LoggedEntry, message string) int {
+	for i, entry := range entries {
+		if entry.Message == message {
+			return i
+		}
+	}
+	return -1
+}
 
 func testScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
@@ -1954,7 +1973,7 @@ func TestApplyRejectsInvalidConfigBeforeCheckpoint(t *testing.T) {
 	}
 }
 
-func TestSaveControlCheckpointPreservesDisplayPhases(t *testing.T) {
+func TestSaveControlCheckpointStoresBlueGreenRecoveryPhase(t *testing.T) {
 	cr := sampleCR()
 	cr.Status.Failover.Phase = v1alpha1.FailoverStable
 	cr.Status.BlueGreen.Phase = v1alpha1.BlueGreenSettling
@@ -1979,8 +1998,11 @@ func TestSaveControlCheckpointPreservesDisplayPhases(t *testing.T) {
 	if err := c.Get(context.Background(), client.ObjectKeyFromObject(cr), stored); err != nil {
 		t.Fatalf("read CR: %v", err)
 	}
-	if stored.Status.Failover.Phase != v1alpha1.FailoverStable || stored.Status.BlueGreen.Phase != v1alpha1.BlueGreenSettling {
-		t.Fatalf("checkpoint advanced display phases before apply: failover=%s blueGreen=%s", stored.Status.Failover.Phase, stored.Status.BlueGreen.Phase)
+	if stored.Status.Failover.Phase != v1alpha1.FailoverStable {
+		t.Fatalf("this batch must not change the failover checkpoint contract: %s", stored.Status.Failover.Phase)
+	}
+	if stored.Status.BlueGreen.Phase != v1alpha1.BlueGreenCompleted {
+		t.Fatalf("blue/green recovery phase = %s, want %s", stored.Status.BlueGreen.Phase, v1alpha1.BlueGreenCompleted)
 	}
 	if stored.Status.Failover.NewWriter != "db-1" || !stored.Status.Failover.OldWriterDeleting ||
 		stored.Status.BlueGreen.CommittedCoordinate != "db-0-green.example" {
@@ -1988,7 +2010,41 @@ func TestSaveControlCheckpointPreservesDisplayPhases(t *testing.T) {
 	}
 }
 
-func TestApplyPublishFailureKeepsCheckpointWithoutAdvancingDisplayPhase(t *testing.T) {
+func TestApplyCheckpointFailureEmitsNoDecisionEvents(t *testing.T) {
+	ctx, observedLogs := applyLogContext()
+	cr := sampleCR()
+	base := fake.NewClientBuilder().
+		WithScheme(testScheme(t)).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(cr).
+		Build()
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		SubResourcePatch: func(context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
+			return errors.New("injected checkpoint failure")
+		},
+	})
+	writerDesired := readerDesired()
+	writerDesired.Role = contract.RoleWriter
+	decision := control.Decision{
+		Checkpoint: control.ControlCheckpoint{BlueGreen: v1alpha1.BlueGreenStatus{Phase: v1alpha1.BlueGreenConfirmed}},
+		Report:     cr.Status,
+		Writer:     control.RoleTarget{Publish: true, Desired: writerDesired},
+		CheckpointEvents: []logging.Event{{
+			Summary: "phase changed: Prepared -> Confirmed",
+		}},
+		Events: []logging.Event{{Summary: "applied projection changed"}},
+	}
+
+	err := Apply(ctx, c, cr, decision)
+	if err == nil || !strings.Contains(err.Error(), "injected checkpoint failure") {
+		t.Fatalf("apply error = %v", err)
+	}
+	if entries := observedLogs.All(); len(entries) != 0 {
+		t.Fatalf("checkpoint failure emitted events: %#v", entries)
+	}
+}
+
+func TestApplyPublishFailureKeepsCheckpointWithoutAdvancingFailoverPhase(t *testing.T) {
 	ctx := context.Background()
 	cr := sampleCR()
 	cr.Status.Failover.Phase = v1alpha1.FailoverStable
@@ -2032,10 +2088,139 @@ func TestApplyPublishFailureKeepsCheckpointWithoutAdvancingDisplayPhase(t *testi
 		t.Fatalf("read checkpointed CR: %v", err)
 	}
 	if stored.Status.Failover.Phase != v1alpha1.FailoverStable {
-		t.Fatalf("failed apply advanced display phase to %s", stored.Status.Failover.Phase)
+		t.Fatalf("failed apply advanced failover phase to %s", stored.Status.Failover.Phase)
 	}
 	if stored.Status.Failover.OldWriter != "db-0" || stored.Status.Failover.NewWriter != "db-1" {
 		t.Fatalf("failed apply lost durable checkpoint: %+v", stored.Status.Failover)
+	}
+}
+
+func TestApplyPublishFailureKeepsBlueGreenRecoveryPhase(t *testing.T) {
+	ctx, observedLogs := applyLogContext()
+	cr := sampleCR()
+	cr.Status.BlueGreen = v1alpha1.BlueGreenStatus{
+		Phase:                v1alpha1.BlueGreenConfirmed,
+		DeploymentIdentifier: "bgd-test-1",
+		Source:               "db-0.example",
+	}
+	base := fake.NewClientBuilder().
+		WithScheme(testScheme(t)).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(cr).
+		Build()
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		Create: func(ctx context.Context, inner client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if configMap, ok := obj.(*corev1.ConfigMap); ok && configMap.Name == "sample-writer" {
+				return errors.New("injected writer publish failure")
+			}
+			return inner.Create(ctx, obj, opts...)
+		},
+	})
+	checkpoint := control.ControlCheckpoint{
+		BlueGreen: v1alpha1.BlueGreenStatus{
+			Phase:                v1alpha1.BlueGreenSwitchingResume,
+			DeploymentIdentifier: "bgd-test-1",
+			Source:               "db-0.example",
+			CommittedCoordinate:  "192.0.2.10",
+		},
+	}
+	report := cr.Status
+	report.BlueGreen = checkpoint.BlueGreen
+	writerDesired := readerDesired()
+	writerDesired.Role = contract.RoleWriter
+	writerDesired.BackendHosts = []string{"192.0.2.10"}
+	writerDesired.ApplyMode = contract.ApplyModeSwitch
+	decision := control.Decision{
+		Checkpoint: checkpoint,
+		Report:     report,
+		Writer:     control.RoleTarget{Publish: true, Desired: writerDesired},
+		CheckpointEvents: []logging.Event{{
+			Summary: "phase changed: Confirmed -> SwitchingResume",
+		}},
+		Events: []logging.Event{{Summary: "applied projection changed"}},
+	}
+
+	err := Apply(ctx, c, cr, decision)
+	if err == nil || !strings.Contains(err.Error(), "injected writer publish failure") {
+		t.Fatalf("apply error = %v", err)
+	}
+	stored := &v1alpha1.PgBouncerAurora{}
+	if err := base.Get(ctx, client.ObjectKeyFromObject(cr), stored); err != nil {
+		t.Fatalf("read checkpointed CR: %v", err)
+	}
+	if stored.Status.BlueGreen.Phase != v1alpha1.BlueGreenSwitchingResume {
+		t.Fatalf("failed apply recovery phase = %s, want %s", stored.Status.BlueGreen.Phase, v1alpha1.BlueGreenSwitchingResume)
+	}
+	if stored.Status.BlueGreen.Source != "db-0.example" ||
+		stored.Status.BlueGreen.CommittedCoordinate != "192.0.2.10" {
+		t.Fatalf("failed apply lost durable checkpoint: %+v", stored.Status.BlueGreen)
+	}
+	entries := observedLogs.All()
+	if phaseIndex := applyLogMessageIndex(entries, "phase changed: Confirmed -> SwitchingResume"); phaseIndex < 0 {
+		t.Fatalf("publish failure lost the checkpoint phase event: %#v", entries)
+	}
+	if routingIndex := applyLogMessageIndex(entries, "desired routing published"); routingIndex >= 0 {
+		t.Fatalf("failed publish emitted routing at index %d: %#v", routingIndex, entries)
+	}
+	if appliedIndex := applyLogMessageIndex(entries, "applied projection changed"); appliedIndex >= 0 {
+		t.Fatalf("failed publish emitted final projection at index %d: %#v", appliedIndex, entries)
+	}
+}
+
+func TestApplyStatusFailureEmitsOnlyCompletedBoundaries(t *testing.T) {
+	ctx, observedLogs := applyLogContext()
+	cr := sampleCR()
+	base := fake.NewClientBuilder().
+		WithScheme(testScheme(t)).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(cr).
+		Build()
+	statusPatches := 0
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, inner client.Client, subresource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			statusPatches++
+			if statusPatches == 2 {
+				return errors.New("injected applied status failure")
+			}
+			return inner.SubResource(subresource).Patch(ctx, obj, patch, opts...)
+		},
+	})
+	checkpoint := control.ControlCheckpoint{
+		BlueGreen: v1alpha1.BlueGreenStatus{
+			Phase:                v1alpha1.BlueGreenSwitchingResume,
+			DeploymentIdentifier: "bgd-test-1",
+			CommittedCoordinate:  "192.0.2.10",
+		},
+	}
+	report := cr.Status
+	report.BlueGreen = checkpoint.BlueGreen
+	report.Topology.Writer = "db-1"
+	writerDesired := readerDesired()
+	writerDesired.Role = contract.RoleWriter
+	writerDesired.BackendHosts = []string{"192.0.2.10"}
+	writerDesired.ApplyMode = contract.ApplyModeSwitch
+	decision := control.Decision{
+		Checkpoint: checkpoint,
+		Report:     report,
+		Writer:     control.RoleTarget{Publish: true, Desired: writerDesired},
+		CheckpointEvents: []logging.Event{{
+			Summary: "phase changed: Confirmed -> SwitchingResume",
+		}},
+		Events: []logging.Event{{Summary: "applied projection changed"}},
+	}
+
+	err := Apply(ctx, c, cr, decision)
+	if err == nil || !strings.Contains(err.Error(), "injected applied status failure") {
+		t.Fatalf("apply error = %v", err)
+	}
+	entries := observedLogs.All()
+	phaseIndex := applyLogMessageIndex(entries, "phase changed: Confirmed -> SwitchingResume")
+	routingIndex := applyLogMessageIndex(entries, "desired routing published")
+	if phaseIndex < 0 || routingIndex < 0 || phaseIndex >= routingIndex {
+		t.Fatalf("completed boundary order = %#v, want phase before routing", entries)
+	}
+	if appliedIndex := applyLogMessageIndex(entries, "applied projection changed"); appliedIndex >= 0 {
+		t.Fatalf("failed final status emitted projection at index %d: %#v", appliedIndex, entries)
 	}
 }
 

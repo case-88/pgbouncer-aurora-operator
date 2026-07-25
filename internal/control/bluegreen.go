@@ -353,7 +353,7 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	}
 	signals := checkBlueGreen(s, view, roles, prior, deploymentID)
 	if prior.Source == "" {
-		return startBlueGreen(s, health, view, roles, prior, deploymentID, signals, coordinates)
+		return startBlueGreen(s, health, view, prior, deploymentID, signals, coordinates)
 	}
 
 	phase := prior.Phase
@@ -461,7 +461,7 @@ func discardBlueGreenCandidates(coordinates *v1alpha1.BlueGreenCoordinateSetStat
 
 // startBlueGreen handles a deployment with no saved window. A writable Green
 // writer alone cannot open a window because it stays writable after completion.
-func startBlueGreen(s observe.Snapshot, health HealthVerdict, view observe.BlueGreenObservation, roles blueGreenRoles, prior v1alpha1.BlueGreenStatus, deploymentID string, signals blueGreenSignals, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) BlueGreenVerdict {
+func startBlueGreen(s observe.Snapshot, health HealthVerdict, view observe.BlueGreenObservation, prior v1alpha1.BlueGreenStatus, deploymentID string, signals blueGreenSignals, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) BlueGreenVerdict {
 	if deploymentID != "" && deploymentID == prior.LastCompletedDeploymentIdentifier {
 		// The deployment record outlives the switchover until its owner
 		// deletes it. A conclusive absence closes the durable window
@@ -499,12 +499,11 @@ func startBlueGreen(s observe.Snapshot, health HealthVerdict, view observe.BlueG
 	_, writerHealthEvent := preparedWriterHealthEvent(s, health)
 	switch {
 	case (signals.claimed || permitted && (blueWriteLocked(s, coordinates) || signals.greenOpen && writerHealthEvent)) && source != "":
-		verdict := BlueGreenVerdict{
-			OwnsWriter: true, OwnsReader: true, Reader: keepPublished(s.Published.Reader),
+		return BlueGreenVerdict{
+			OwnsWriter: true, OwnsReader: true,
 			Phase: v1alpha1.BlueGreenConfirmed, Source: source, ConfirmedAt: s.Now,
 			Coordinates: coordinates, Tick: tickWindow,
 		}
-		return switchToGreen(s, verdict, view, roles)
 	case permitted, preservePreparedOnUnchecked(prior, view):
 		return BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared, Tick: tickCounting}
 	default:

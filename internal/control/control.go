@@ -39,16 +39,21 @@ type TopologyTransition struct {
 // Decision is the complete verdict of one pass. Runtime and apply execute it
 // without recomputing scenario judgment.
 type Decision struct {
-	Evidence     EvidenceVerdict
-	Topology     TopologyTransition
-	Writer       RoleTarget
-	Reader       RoleTarget
-	Contract     AgentContractVerdict
-	Upgrade      AgentUpgradeVerdict
-	Workloads    WorkloadPlan
-	Gate         GateVerdict
-	Checkpoint   ControlCheckpoint
-	Report       v1alpha1.PgBouncerAuroraStatus
+	Evidence   EvidenceVerdict
+	Topology   TopologyTransition
+	Writer     RoleTarget
+	Reader     RoleTarget
+	Contract   AgentContractVerdict
+	Upgrade    AgentUpgradeVerdict
+	Workloads  WorkloadPlan
+	Gate       GateVerdict
+	Checkpoint ControlCheckpoint
+	Report     v1alpha1.PgBouncerAuroraStatus
+	// CheckpointEvents describe facts persisted by Checkpoint. Apply emits
+	// them only after SaveControlCheckpoint succeeds.
+	CheckpointEvents []logging.Event
+	// Events describe the complete applied projection. Apply emits them only
+	// after SaveAppliedStatus succeeds.
 	Events       []logging.Event
 	ReclaimPods  []ReclaimTarget
 	Now          time.Time
@@ -123,7 +128,9 @@ func Decide(s observe.Snapshot) Decision {
 		TopologyTransitionInProgress: d.Topology.InProgress,
 	})
 	d.Workloads = d.Upgrade.Workloads
-	d.Events = agentUpgradeEvents(s, d.Contract, d.Upgrade)
+	upgradeCheckpointEvents, upgradeAppliedEvents := agentUpgradeEvents(s, d.Contract, d.Upgrade)
+	d.CheckpointEvents = upgradeCheckpointEvents
+	d.Events = upgradeAppliedEvents
 
 	// Both roles always use the same negotiated contract dialect.
 	if d.Contract.ActiveVersion > 0 {
@@ -148,7 +155,9 @@ func Decide(s observe.Snapshot) Decision {
 	}
 	d.Report = buildReport(s, d, writer, readers, blueGreen, health, fallback, readerSet)
 	d.Checkpoint = buildControlCheckpoint(d.Report)
-	d.Events = append(d.Events, reportChangeEvents(s, d.Report, writer.Suppressed)...)
+	statusEvents := reportChangeEvents(s, d.Report, writer.Suppressed)
+	d.CheckpointEvents = append(d.CheckpointEvents, statusEvents.Checkpoint...)
+	d.Events = append(d.Events, statusEvents.Applied...)
 
 	d.Observation = mergeObservationRequests(
 		writerObservationRequest(s.Now, writer),

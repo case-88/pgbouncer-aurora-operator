@@ -38,13 +38,14 @@ func Apply(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, d
 			return err
 		}
 	}
-	// 1. Checkpoint the durable window facts before any side effect. If the
+	// 1. Checkpoint the durable phase and window facts before any side effect. If the
 	//    process dies after this and before the publish, the next pass sees
 	//    the open window and re-issues the payload it owes (never a reload
 	//    where a hold was owed). Deduped, so steady passes write nothing.
 	if err := SaveControlCheckpoint(ctx, c, cr, decision.Checkpoint); err != nil {
 		return err
 	}
+	logging.Emit(log.FromContext(ctx), decision.CheckpointEvents)
 
 	// 2. Converge the fixed workload shape, then apply any independently
 	// authorized agent image patches. Base convergence never owns an existing
@@ -83,7 +84,11 @@ func Apply(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, d
 	}
 
 	// 5. Write the full projection with the published generations stamped.
-	return SaveAppliedStatus(ctx, c, cr, decision.Report, writerReport, readerReport)
+	if err := SaveAppliedStatus(ctx, c, cr, decision.Report, writerReport, readerReport); err != nil {
+		return err
+	}
+	logging.Emit(log.FromContext(ctx), decision.Events)
+	return nil
 }
 
 func emitRoutingPublish(ctx context.Context, desired contract.Desired, report PublishReport) {

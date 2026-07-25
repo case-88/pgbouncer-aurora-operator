@@ -489,14 +489,13 @@ func activeAgentUpgrade(status v1alpha1.AgentUpgradeStatus) bool {
 // agentUpgradeEvents turns pure contract and upgrade verdicts into the small
 // operator event stream. The previous status is consulted only to suppress
 // repeats; it never participates in the control decision itself.
-func agentUpgradeEvents(s observe.Snapshot, compatibility AgentContractVerdict, upgrade AgentUpgradeVerdict) []logging.Event {
+func agentUpgradeEvents(s observe.Snapshot, compatibility AgentContractVerdict, upgrade AgentUpgradeVerdict) (checkpoint, applied []logging.Event) {
 	if s.Resource == nil {
-		return nil
+		return nil, nil
 	}
 	attrs := []any{"policy", string(upgrade.Policy), "targetImage", upgrade.TargetImage}
-	var events []logging.Event
 	if compatibility.Freeze && contractProblemChanged(s, compatibility.Phase) {
-		events = append(events, logging.Event{
+		applied = append(applied, logging.Event{
 			Source:  logging.SourceContract,
 			Summary: "incompatible: " + string(compatibility.Phase),
 			Detail:  "control mutation frozen",
@@ -508,7 +507,7 @@ func agentUpgradeEvents(s observe.Snapshot, compatibility AgentContractVerdict, 
 	prior := s.Resource.Status.AgentUpgrade
 	if s.UpgradeTrigger.AllowsCheck() && upgrade.Policy == v1alpha1.AgentUpgradeNone {
 		if roles := agentImageDriftRoles(s.Workloads, upgrade.TargetImage); len(roles) > 0 {
-			events = append(events, logging.Event{
+			applied = append(applied, logging.Event{
 				Source:  logging.SourceUpgrade,
 				Summary: "image drift observed",
 				Detail:  "policy=None; image unchanged",
@@ -531,7 +530,7 @@ func agentUpgradeEvents(s observe.Snapshot, compatibility AgentContractVerdict, 
 		case v1alpha1.AgentUpgradePhaseWaitingForConvergence:
 			detail = "waiting for Ready Pods and generation ack"
 		}
-		events = append(events, logging.Event{
+		checkpoint = append(checkpoint, logging.Event{
 			Source:  logging.SourceUpgrade,
 			Summary: "phase changed: " + string(from) + " -> " + string(to),
 			Detail:  detail,
@@ -541,7 +540,7 @@ func agentUpgradeEvents(s observe.Snapshot, compatibility AgentContractVerdict, 
 			),
 		})
 	}
-	return events
+	return checkpoint, applied
 }
 
 func upgradePhaseOrNone(phase v1alpha1.AgentUpgradePhase) v1alpha1.AgentUpgradePhase {

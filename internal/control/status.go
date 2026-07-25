@@ -13,8 +13,8 @@ import (
 )
 
 // ControlCheckpoint is the durable decision input that must survive before
-// apply performs any child-resource side effect. Display-only phases and
-// published generations deliberately stay in Report.
+// apply performs any child-resource side effect. Scenario phases are recovery
+// cursors; published generations stay in Report until their writes succeed.
 type ControlCheckpoint struct {
 	LastDiscovery v1alpha1.DiscoveryStatus
 	Health        map[string]v1alpha1.InstanceHealthStatus
@@ -135,14 +135,21 @@ func reportReaderSet(readers ReaderVerdict, executed bool) v1alpha1.ReaderSetSta
 	}
 }
 
+// statusChangeEvents keeps log records next to the status write that makes
+// each statement true.
+type statusChangeEvents struct {
+	Checkpoint []logging.Event
+	Applied    []logging.Event
+}
+
 // reportChangeEvents compares the durable status read by this pass with the
 // report it projects. A committed state change therefore logs exactly once.
-func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus, failoverSuppressed bool) []logging.Event {
+func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus, failoverSuppressed bool) statusChangeEvents {
 	prior := s.Resource.Status
-	var events []logging.Event
+	var events statusChangeEvents
 
 	if prior.Topology.Writer == "" && next.Topology.Writer != "" {
-		events = append(events, logging.Event{
+		events.Applied = append(events.Applied, logging.Event{
 			Source:  logging.SourceTopology,
 			Summary: "topology established",
 			Attrs: []any{
@@ -153,7 +160,7 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 		})
 	} else {
 		if prior.Topology.Writer != next.Topology.Writer && next.Topology.Writer != "" {
-			events = append(events, logging.Event{
+			events.Applied = append(events.Applied, logging.Event{
 				Source:  logging.SourceTopology,
 				Summary: "observed writer changed",
 				Attrs:   []any{"from", prior.Topology.Writer, "to", next.Topology.Writer, "confidence", next.Topology.Confidence},
@@ -170,7 +177,7 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 			if !s.Discovery.ObservedAt.IsZero() {
 				attrs = append(attrs, "discoveryObservedAt", s.Discovery.ObservedAt)
 			}
-			events = append(events, logging.Event{
+			events.Applied = append(events.Applied, logging.Event{
 				Source:  logging.SourceReaders,
 				Summary: "durable reader members changed",
 				Attrs:   attrs,
@@ -180,7 +187,7 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 
 	if !equalStringSlices(prior.Topology.Conflicts, next.Topology.Conflicts) {
 		if len(next.Topology.Conflicts) > 0 {
-			events = append(events, logging.Event{
+			events.Applied = append(events.Applied, logging.Event{
 				Source:  logging.SourceTopology,
 				Summary: "topology source disagreement detected",
 				Detail:  "source precedence applied; unsafe switch blocked",
@@ -192,7 +199,7 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 				},
 			})
 		} else {
-			events = append(events, logging.Event{
+			events.Applied = append(events.Applied, logging.Event{
 				Source:  logging.SourceTopology,
 				Summary: "topology source disagreement resolved",
 				Attrs: []any{
@@ -212,7 +219,7 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 		if beforePhase == nextPhase {
 			continue
 		}
-		events = append(events, logging.Event{
+		events.Checkpoint = append(events.Checkpoint, logging.Event{
 			Source:  logging.SourceHealth,
 			Summary: "instance changed: " + name + " " + string(beforePhase) + " -> " + string(nextPhase),
 			Detail:  "threshold reached",
@@ -228,7 +235,7 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 	if !failoverSuppressed && failoverPhaseOrStable(prior.Failover.Phase) != failoverPhaseOrStable(next.Failover.Phase) {
 		from := string(failoverPhaseOrStable(prior.Failover.Phase))
 		to := string(failoverPhaseOrStable(next.Failover.Phase))
-		events = append(events, logging.Event{
+		events.Applied = append(events.Applied, logging.Event{
 			Source:  logging.SourceFailover,
 			Summary: "phase changed: " + from + " -> " + to,
 			Attrs: []any{
@@ -239,7 +246,7 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 		})
 	}
 	if !failoverSuppressed && !prior.Failover.OldWriterDeleting && next.Failover.OldWriterDeleting {
-		events = append(events, logging.Event{
+		events.Checkpoint = append(events.Checkpoint, logging.Event{
 			Source:  logging.SourceFailover,
 			Summary: "old writer deleting confirmed",
 			Detail:  "reader return blocked for this window",
@@ -249,7 +256,7 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 	if prior.BlueGreen.Phase != next.BlueGreen.Phase {
 		from := phaseLabel(string(prior.BlueGreen.Phase), "None")
 		to := phaseLabel(string(next.BlueGreen.Phase), "None")
-		events = append(events, logging.Event{
+		events.Checkpoint = append(events.Checkpoint, logging.Event{
 			Source:  logging.SourceBlueGreen,
 			Summary: "phase changed: " + from + " -> " + to,
 			Attrs: []any{
@@ -267,7 +274,7 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 		if next.BlueGreen.BlockedReason == blueGreenBlockedSplitBrain {
 			event.Err = errors.New(next.BlueGreen.BlockedReason)
 		}
-		events = append(events, event)
+		events.Checkpoint = append(events.Checkpoint, event)
 	}
 	if !metadataFuncStatusEqual(prior.BlueGreen.MetadataFunc, next.BlueGreen.MetadataFunc) && next.BlueGreen.MetadataFunc != nil {
 		from := metadataFuncStateLabel(prior.BlueGreen.MetadataFunc)
@@ -298,13 +305,13 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 				next.BlueGreen.DeploymentIdentifier != "" {
 				event.Err = errors.New(next.BlueGreen.MetadataFunc.Error)
 			}
-			events = append(events, event)
+			events.Checkpoint = append(events.Checkpoint, event)
 		}
 	}
 	if fallbackPhaseOrInactive(prior.Fallback.Phase) != fallbackPhaseOrInactive(next.Fallback.Phase) {
 		from := string(fallbackPhaseOrInactive(prior.Fallback.Phase))
 		to := string(fallbackPhaseOrInactive(next.Fallback.Phase))
-		events = append(events, logging.Event{
+		events.Applied = append(events.Applied, logging.Event{
 			Source:  logging.SourceFallback,
 			Summary: "phase changed: " + from + " -> " + to,
 			Attrs: []any{
@@ -316,7 +323,7 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 		len(next.ReaderSet.Added) == 0 && len(next.ReaderSet.Removed) == 0 {
 		from := string(readerSetPhaseOrStable(prior.ReaderSet.Phase))
 		to := string(readerSetPhaseOrStable(next.ReaderSet.Phase))
-		events = append(events, logging.Event{
+		events.Applied = append(events.Applied, logging.Event{
 			Source:  logging.SourceReaders,
 			Summary: "set phase changed: " + from + " -> " + to,
 			Detail:  "no reader wire change",

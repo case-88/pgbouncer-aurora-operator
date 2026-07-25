@@ -1,5 +1,5 @@
-// CRD types: PgBouncerAurora spec and status. Status is a projection: every
-// phase written here must be recomputable from durable facts.
+// CRD types: PgBouncerAurora spec and status. Status contains both durable
+// reducer state and read-only projections; each scenario documents its phase.
 // +groupName=pgbouncer-aurora.io
 // +versionName=v1alpha1
 package v1alpha1
@@ -382,9 +382,9 @@ type TopologyPolicySpec struct {
 	HealthyThreshold int32 `json:"healthyThreshold,omitempty"`
 }
 
-// PgBouncerAuroraStatus is the observation-only projection. Restart rule:
-// wiping every phase here must not change the next decision — the streaks
-// counters are the one durable exception.
+// PgBouncerAuroraStatus combines observed projections with durable reducer
+// state. Blue/green, agent upgrade, and health are read back after restart;
+// other scenario phase contracts are documented on their status types.
 type PgBouncerAuroraStatus struct {
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
@@ -542,9 +542,11 @@ type TransitionStatus struct {
 // Scenario phases are named string enums, one vocabulary per scenario
 // (never a single generic Phase): the control verdict and the CR status
 // share the type, so a phase is a first-class value, not a loose literal.
-// Each is display-only — control never reads a phase back as a decision input.
+// Whether control reads a phase back depends on that scenario's contract.
 
-// FailoverPhase is the failover scenario's display vocabulary.
+// FailoverPhase is the failover scenario's vocabulary. The design requires a
+// durable recovery cursor; the current reducer still recovers from window
+// facts, and that migration remains a separate reviewed change.
 // Detected = a writer-change signal is visible but the corroboration gate
 // has not passed, so nothing moved. (No Verifying: a corroborated change
 // switches on its first pass — there is no counting stage.)
@@ -561,7 +563,7 @@ const (
 	FailoverHeld      FailoverPhase = "Held"
 )
 
-// BlueGreenPhase is the blue/green scenario's display vocabulary.
+// BlueGreenPhase is the blue/green scenario's durable recovery vocabulary.
 // +kubebuilder:validation:Enum=Prepared;Suspected;Confirmed;Switching;SwitchingResume;Holding;Resuming;Waiting;Settling;Completed
 type BlueGreenPhase string
 
@@ -640,7 +642,8 @@ const (
 	BlueGreenMetadataFuncOther       BlueGreenMetadataFuncState = "Other"
 )
 
-// ReaderSetPhase is the reader-set scenario's display vocabulary.
+// ReaderSetPhase is currently a reader-set projection recomputed from the
+// published reader payload and durable health facts.
 // +kubebuilder:validation:Enum=Stable;Verifying;Publishing;Active;Removed
 type ReaderSetPhase string
 
@@ -652,7 +655,8 @@ const (
 	ReaderSetRemoved    ReaderSetPhase = "Removed"
 )
 
-// FallbackPhase is the reader-fallback display vocabulary.
+// FallbackPhase is currently a projection recomputed from the intended and
+// published reader payloads.
 // +kubebuilder:validation:Enum=Inactive;Entering;Active;Exiting
 type FallbackPhase string
 
@@ -684,7 +688,8 @@ const (
 
 // FailoverStatus projects the failover scenario. NewWriter without SwitchedAt
 // is the detected candidate record. OldWriter/NewWriter with SwitchedAt are
-// the committed window record. Phase remains display-only.
+// the committed window record. The current reducer recovers from those window
+// facts while the phase-cursor migration remains pending.
 type FailoverStatus struct {
 	Phase      FailoverPhase `json:"phase,omitempty"`
 	OldWriter  string        `json:"oldWriter,omitempty"`
@@ -697,10 +702,10 @@ type FailoverStatus struct {
 	OldWriterCheckPending bool `json:"oldWriterCheckPending,omitempty"`
 }
 
-// BlueGreenStatus projects the blue/green scenario. Source, ConfirmedAt,
-// CommittedCoordinate, ReturnMode, and SwitchedAt double as the durable window record
-// (the status exception the streaks use — phase stays display-only):
-// SwitchedAt clocks the 30s RESUME give-up.
+// BlueGreenStatus is the durable blue/green recovery record. Phase selects the
+// reducer step; Source, ConfirmedAt, CommittedCoordinate, ReturnMode, and
+// SwitchedAt retain the facts needed to rebuild its payload. SwitchedAt clocks
+// the 30s RESUME give-up.
 type BlueGreenStatus struct {
 	Phase                             BlueGreenPhase `json:"phase,omitempty"`
 	DeploymentIdentifier              string         `json:"deploymentIdentifier,omitempty"`

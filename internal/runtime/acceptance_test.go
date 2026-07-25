@@ -13,6 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/zapr"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -23,6 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
@@ -273,14 +278,34 @@ func newHarness(t *testing.T, world *fakeWorld) *harness {
 
 func (h *harness) reconcile(step string) {
 	h.t.Helper()
-	if _, err := h.reconciler.Reconcile(context.Background(), h.request); err != nil {
+	h.reconcileContext(context.Background(), step)
+}
+
+func (h *harness) reconcileContext(ctx context.Context, step string) {
+	h.t.Helper()
+	if _, err := h.reconciler.Reconcile(ctx, h.request); err != nil {
 		h.t.Fatalf("%s reconcile failed: %v", step, err)
 	}
 }
 
-// failNextReaderPublish injects one reader ConfigMap write failure while all
-// earlier checkpoint and writer writes continue against the same live store.
-func (h *harness) failNextReaderPublish() (client.Client, *bool) {
+func acceptanceLogContext() (context.Context, *observer.ObservedLogs) {
+	core, observed := observer.New(zapcore.InfoLevel)
+	logger := zapr.NewLogger(zap.New(core))
+	return log.IntoContext(context.Background(), logger), observed
+}
+
+func logMessageIndex(entries []observer.LoggedEntry, message string) int {
+	for i, entry := range entries {
+		if entry.Message == message {
+			return i
+		}
+	}
+	return -1
+}
+
+// failNextRolePublish injects one desired ConfigMap write failure while all
+// earlier checkpoint writes continue against the same live store.
+func (h *harness) failNextRolePublish(role string) (client.Client, *bool) {
 	h.t.Helper()
 	base := h.reconciler.applyClient()
 	live, ok := base.(client.WithWatch)
@@ -290,9 +315,9 @@ func (h *harness) failNextReaderPublish() (client.Client, *bool) {
 	failed := false
 	h.reconciler.ApplyClient = interceptor.NewClient(live, interceptor.Funcs{
 		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-			if cm, ok := obj.(*corev1.ConfigMap); ok && cm.Name == "sample-reader" && !failed {
+			if cm, ok := obj.(*corev1.ConfigMap); ok && cm.Name == "sample-"+role && !failed {
 				failed = true
-				return fmt.Errorf("injected reader publish failure")
+				return fmt.Errorf("injected %s publish failure", role)
 			}
 			return c.Update(ctx, obj, opts...)
 		},
@@ -1085,18 +1110,28 @@ func TestAcceptanceDueImmediateRDSIsConsumedBeforeApply(t *testing.T) {
 	}
 	world.rds.BlueGreen.Status = "SWITCHOVER_IN_PROGRESS"
 
-	h.reconcile("request-and-consume-immediate")
+	logContext, observedLogs := acceptanceLogContext()
+	h.reconcileContext(logContext, "request-and-consume-immediate")
+	confirmedLogs := observedLogs.TakeAll()
+	rdsIndex := logMessageIndex(confirmedLogs, "observation completed")
+	confirmedIndex := logMessageIndex(confirmedLogs, "phase changed: Prepared -> Confirmed")
+	if rdsIndex < 0 || confirmedIndex < 0 || rdsIndex >= confirmedIndex {
+		t.Errorf("confirmation log order = %#v, want RDS observation before Confirmed", confirmedLogs)
+	}
+	if routingIndex := logMessageIndex(confirmedLogs, "desired routing published"); routingIndex >= 0 {
+		t.Errorf("confirmation pass logged routing at index %d: %#v", routingIndex, confirmedLogs)
+	}
 
 	if world.immediateCalls != 1 || len(world.immediateScopes) != 1 ||
 		world.immediateScopes[0] != observe.RDSImmediateBlueGreen {
 		t.Fatalf("same-pass immediate calls = %d scopes=%v", world.immediateCalls, world.immediateScopes)
 	}
 	writer, _ := h.publishedDesired("writer")
-	if writer.DesiredGeneration != 2 || writer.ApplyMode != contract.ApplyModeHold ||
-		!reflect.DeepEqual(writer.BackendHosts, []string{"192.0.2.10"}) {
-		t.Fatalf("only the final post-immediate decision may publish: writer=%+v bluegreen=%+v", writer, h.status().BlueGreen)
+	if writer.DesiredGeneration != 1 || writer.ApplyMode != contract.ApplyModeReload ||
+		!reflect.DeepEqual(writer.BackendHosts, []string{"db-1.example"}) {
+		t.Fatalf("the confirmation checkpoint must not publish routing: writer=%+v bluegreen=%+v", writer, h.status().BlueGreen)
 	}
-	if status := h.status().BlueGreen; status.Phase != v1alpha1.BlueGreenSwitching {
+	if status := h.status().BlueGreen; status.Phase != v1alpha1.BlueGreenConfirmed {
 		t.Fatalf("same-pass immediate result was not consumed before apply: %+v", status)
 	}
 	reader, _ := h.publishedDesired("reader")
@@ -1104,6 +1139,25 @@ func TestAcceptanceDueImmediateRDSIsConsumedBeforeApply(t *testing.T) {
 		if host == "db-3.example" {
 			t.Fatalf("coalesced Blue/Green metadata admitted deleting reader: %+v", reader)
 		}
+	}
+
+	h.reconcileContext(logContext, "execute-confirmed")
+	switchLogs := observedLogs.TakeAll()
+	switchingIndex := logMessageIndex(switchLogs, "phase changed: Confirmed -> Switching")
+	routingIndex := logMessageIndex(switchLogs, "desired routing published")
+	if switchingIndex < 0 || routingIndex < 0 || switchingIndex >= routingIndex {
+		t.Fatalf("switch log order = %#v, want Switching checkpoint before routing", switchLogs)
+	}
+	if world.immediateCalls != 1 {
+		t.Fatalf("the confirmed pass repeated immediate RDS: calls=%d", world.immediateCalls)
+	}
+	writer, _ = h.publishedDesired("writer")
+	if writer.DesiredGeneration != 2 || writer.ApplyMode != contract.ApplyModeHold ||
+		!reflect.DeepEqual(writer.BackendHosts, []string{"192.0.2.10"}) {
+		t.Fatalf("the pass after confirmation must publish HOLD: writer=%+v bluegreen=%+v", writer, h.status().BlueGreen)
+	}
+	if status := h.status().BlueGreen; status.Phase != v1alpha1.BlueGreenSwitching {
+		t.Fatalf("the confirmed checkpoint did not advance to Switching: %+v", status)
 	}
 }
 
@@ -1309,7 +1363,7 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 	h.reconcile("canonical-discovery-checkpoint")
 	h.setNow(time.Unix(1752300012, 0))
 	readerBeforeReturn, _ := h.publishedDesired("reader")
-	baseClient, readerPublishFailed := h.failNextReaderPublish()
+	baseClient, readerPublishFailed := h.failNextRolePublish(contract.RoleReader)
 	if _, err := h.reconciler.Reconcile(context.Background(), h.request); err == nil || !*readerPublishFailed {
 		t.Fatalf("canonical return must reach the injected reader publish failure: err=%v failed=%t", err, *readerPublishFailed)
 	}
@@ -1547,7 +1601,7 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 		}
 
 		readerBeforeHandoff, _ := h.publishedDesired("reader")
-		baseClient, readerPublishFailed := h.failNextReaderPublish()
+		baseClient, readerPublishFailed := h.failNextRolePublish(contract.RoleReader)
 		if _, err := h.reconciler.Reconcile(context.Background(), h.request); err == nil || !*readerPublishFailed {
 			t.Fatalf("target writer handoff must reach the injected reader publish failure: err=%v failed=%t", err, *readerPublishFailed)
 		}
@@ -2166,6 +2220,59 @@ func TestAcceptanceCheckpointBeforePublishReissuesHold(t *testing.T) {
 	writer, _ = h.publishedDesired("writer")
 	if writer.BackendHosts[0] != "192.0.2.10" || writer.ApplyMode != contract.ApplyModeHold {
 		t.Fatalf("recovery must re-issue the exact hold, never a bare reload: %+v", writer)
+	}
+}
+
+func TestAcceptanceCheckpointBeforePublishReissuesOneShot(t *testing.T) {
+	world := steadyWorld()
+	h := newHarness(t, world)
+	h.reconcile("bootstrap")
+
+	world.rds.BlueGreen = observe.BlueGreenObservation{
+		Checked: true, DeploymentIdentifier: "bgd-test-1", Exists: true, Status: "SWITCHOVER_IN_PROGRESS", TargetWriter: "db-1-green",
+		TargetMembers: map[string]observe.RDSInstance{
+			"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, DBI: "db-GRN"},
+		},
+	}
+	world.monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+	world.monitor.Hosts["db-1-green"] = observe.HostCheck{
+		Reachable: true, Identity: "db-1-green",
+		Address: "192.0.2.10", Port: 5432, AddressVerified: true,
+	}
+	h.refreshPeriodicRDS("prepared-rds")
+	h.setTargetDiscoveryCheckpoint("bgd-test-1", "db-1-green", nil, map[string]string{
+		"db-1-green": "db-1-green.example",
+	})
+
+	h.reconcile("confirm")
+	writer, _ := h.publishedDesired("writer")
+	if h.status().BlueGreen.Phase != v1alpha1.BlueGreenConfirmed ||
+		writer.DesiredGeneration != 1 || writer.ApplyMode != contract.ApplyModeReload {
+		t.Fatalf("confirmation must checkpoint without routing: status=%+v writer=%+v", h.status().BlueGreen, writer)
+	}
+
+	baseClient, writerPublishFailed := h.failNextRolePublish(contract.RoleWriter)
+	if _, err := h.reconciler.Reconcile(context.Background(), h.request); err == nil || !*writerPublishFailed {
+		t.Fatalf("one-shot must reach the injected writer publish failure: err=%v failed=%t", err, *writerPublishFailed)
+	}
+	if status := h.status().BlueGreen; status.Phase != v1alpha1.BlueGreenSwitchingResume ||
+		status.CommittedCoordinate != "192.0.2.10" {
+		t.Fatalf("the failed publish must leave the exact one-shot checkpoint: %+v", status)
+	}
+	writer, _ = h.publishedDesired("writer")
+	if writer.DesiredGeneration != 1 || writer.ApplyMode != contract.ApplyModeReload {
+		t.Fatalf("the injected failure unexpectedly changed the writer wire: %+v", writer)
+	}
+
+	h.reconciler.ApplyClient = baseClient
+	h.reconcile("recover-one-shot")
+	writer, _ = h.publishedDesired("writer")
+	if writer.DesiredGeneration != 2 || writer.ApplyMode != contract.ApplyModeSwitch ||
+		!reflect.DeepEqual(writer.BackendHosts, []string{"192.0.2.10"}) {
+		t.Fatalf("recovery must re-issue the exact one-shot: %+v", writer)
+	}
+	if status := h.status().BlueGreen; status.Phase != v1alpha1.BlueGreenSwitchingResume {
+		t.Fatalf("recovery phase changed before exact ack: %+v", status)
 	}
 }
 

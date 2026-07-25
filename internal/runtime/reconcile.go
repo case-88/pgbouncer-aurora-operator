@@ -111,13 +111,16 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		decision = control.Decide(snapshot)
 	}
 	reconcileLogger := log.FromContext(ctx)
-	rdsLogger := log.Log.WithName("observe.rds").WithValues("cr", cr.Name)
+	rdsLogger := reconcileLogger.WithName("observe.rds").WithValues("cr", cr.Name)
 	cacheWrite, cacheErr := apply.SaveRDSCache(ctx, r.applyClient(), cr, snapshot.RDS)
 	if cacheErr != nil {
 		// RDS cache persistence is supplementary. The current observation still
 		// reaches pure control, and a failure to cache it must not stall a
 		// failover or Blue/Green transition.
 		rdsLogger.Error(cacheErr, "write rds cache")
+	}
+	if cacheErr == nil || snapshot.RDS.Immediate {
+		logging.Emit(rdsLogger, observe.RDSCallEvents(cacheWrite.Prior, snapshot.RDS, cacheWrite.Next, decision.Observation.RDSImmediate))
 	}
 	// Permit recheck: the decision took time — apply starts only while the
 	// local renew is still inside the TTL, so two operators never write the
@@ -133,10 +136,6 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// succeeds. Due-now RDS requests were already consumed above.
 		r.Scheduler.ArmObservation(req.NamespacedName, decision.Observation)
 	}
-	if cacheErr == nil || snapshot.RDS.Immediate {
-		logging.Emit(rdsLogger, observe.RDSCallEvents(cacheWrite.Prior, snapshot.RDS, cacheWrite.Next, decision.Observation.RDSImmediate))
-	}
-	logging.Emit(reconcileLogger, decision.Events)
 	return ctrl.Result{RequeueAfter: decision.RequeueAfter}, nil
 }
 
