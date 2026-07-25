@@ -2145,30 +2145,6 @@ func TestAcceptanceSourceReturnRequiresBothSourcesComplete(t *testing.T) {
 	}
 }
 
-// setWriterConfigMap forces the published writer payload to a specific
-// host+mode — used to model a crash where the checkpoint landed but the
-// ConfigMap publish did (or did not) run.
-func (h *harness) setWriterConfigMap(host, mode string, generation int64) {
-	h.t.Helper()
-	desired := contract.Desired{
-		ContractVersion: contract.Version, DesiredGeneration: generation,
-		Role: contract.RoleWriter, BackendHosts: []string{host}, BackendPort: 5432,
-		ApplyMode: mode,
-	}
-	raw, err := contract.EncodeDesired(desired)
-	if err != nil {
-		h.t.Fatalf("encode: %v", err)
-	}
-	cm := &corev1.ConfigMap{}
-	if err := h.reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sample-writer"}, cm); err != nil {
-		h.t.Fatalf("get writer cm: %v", err)
-	}
-	cm.Data[contract.DesiredKey] = string(raw)
-	if err := h.reconciler.Update(context.Background(), cm); err != nil {
-		h.t.Fatalf("update writer cm: %v", err)
-	}
-}
-
 // The window record is checkpointed before the
 // ConfigMap publish. A crash between the two leaves the durable committed
 // coordinate set but the wire still on the old writer — the next pass
@@ -2200,26 +2176,31 @@ func TestAcceptanceCheckpointBeforePublishReissuesHold(t *testing.T) {
 		Reachable: true, ReadOnly: true, Identity: "db-1-green",
 		Address: "192.0.2.10", Port: 5432, AddressVerified: true,
 	}
-	h.reconcile("jump-and-checkpoint")
-	if h.status().BlueGreen.CommittedCoordinate != "192.0.2.10" {
-		t.Fatalf("the window must be checkpointed: %+v", h.status().BlueGreen)
+	baseClient, writerPublishFailed := h.failNextRolePublish(contract.RoleWriter)
+	if _, err := h.reconciler.Reconcile(context.Background(), h.request); err == nil || !*writerPublishFailed {
+		t.Fatalf("hold must reach the injected writer publish failure: err=%v failed=%t", err, *writerPublishFailed)
+	}
+	if status := h.status().BlueGreen; status.Phase != v1alpha1.BlueGreenSwitching ||
+		status.CommittedCoordinate != "192.0.2.10" {
+		t.Fatalf("the failed publish must leave the exact hold checkpoint: %+v", status)
 	}
 	writer, _ := h.publishedDesired("writer")
-	if writer.ApplyMode != contract.ApplyModeHold {
-		t.Fatalf("the jump publishes a hold: %+v", writer)
+	if writer.DesiredGeneration != 1 || writer.ApplyMode != contract.ApplyModeReload {
+		t.Fatalf("the injected failure unexpectedly changed the writer wire: %+v", writer)
 	}
 
-	// Model the crash: the checkpoint (status.blueGreen) is on disk, but
-	// roll the published ConfigMap back to the old writer as if the publish
-	// never ran.
-	h.setWriterConfigMap("db-1.example", contract.ApplyModeReload, 1)
-
-	// The next pass must re-issue the hold on the committed green
-	// coordinate — not a reload to it.
+	now := h.reconciler.Observer.Now
+	h.reconciler = &Reconciler{Client: baseClient, Observer: observe.Observer{
+		Client: baseClient, SQL: world, Hosts: world, RDS: world, Now: now,
+	}}
 	h.reconcile("recover")
 	writer, _ = h.publishedDesired("writer")
-	if writer.BackendHosts[0] != "192.0.2.10" || writer.ApplyMode != contract.ApplyModeHold {
+	if writer.DesiredGeneration != 2 || writer.BackendHosts[0] != "192.0.2.10" ||
+		writer.ApplyMode != contract.ApplyModeHold {
 		t.Fatalf("recovery must re-issue the exact hold, never a bare reload: %+v", writer)
+	}
+	if status := h.status().BlueGreen; status.Phase != v1alpha1.BlueGreenSwitching {
+		t.Fatalf("recovery phase changed before exact ack: %+v", status)
 	}
 }
 
@@ -2264,7 +2245,10 @@ func TestAcceptanceCheckpointBeforePublishReissuesOneShot(t *testing.T) {
 		t.Fatalf("the injected failure unexpectedly changed the writer wire: %+v", writer)
 	}
 
-	h.reconciler.ApplyClient = baseClient
+	now := h.reconciler.Observer.Now
+	h.reconciler = &Reconciler{Client: baseClient, Observer: observe.Observer{
+		Client: baseClient, SQL: world, Hosts: world, RDS: world, Now: now,
+	}}
 	h.reconcile("recover-one-shot")
 	writer, _ = h.publishedDesired("writer")
 	if writer.DesiredGeneration != 2 || writer.ApplyMode != contract.ApplyModeSwitch ||
