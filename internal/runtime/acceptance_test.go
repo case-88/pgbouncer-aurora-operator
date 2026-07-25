@@ -210,6 +210,14 @@ func (s *oneShotUpgradeTrigger) TakeUpgradeTrigger(key types.NamespacedName) obs
 	return trigger
 }
 
+type fixedManagerSelf struct {
+	observation observe.ManagerSelfObservation
+}
+
+func (s fixedManagerSelf) ObserveSelf(context.Context) observe.ManagerSelfObservation {
+	return s.observation
+}
+
 type oneShotTriggerSource struct {
 	trigger observe.ObservationTrigger
 }
@@ -337,6 +345,27 @@ func (h *harness) failNextRolePublish(role string) (client.Client, *bool) {
 	return base, &failed
 }
 
+func (h *harness) failNextAgentImagePatch(role string) (client.Client, *bool) {
+	h.t.Helper()
+	base := h.reconciler.applyClient()
+	live, ok := base.(client.WithWatch)
+	if !ok {
+		h.t.Fatal("acceptance client does not implement watch")
+	}
+	failed := false
+	h.reconciler.ApplyClient = interceptor.NewClient(live, interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if deployment, ok := obj.(*appsv1.Deployment); ok &&
+				deployment.Name == "sample-"+role && !failed {
+				failed = true
+				return fmt.Errorf("injected %s agent image patch failure", role)
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	return base, &failed
+}
+
 // refreshPeriodicRDS models one independent periodic cache-worker pass. Tests
 // call it only when their scenario needs a fresh RDS fact; reconcile itself
 // never reaches this producer.
@@ -366,6 +395,24 @@ func (h *harness) status() v1alpha1.PgBouncerAuroraStatus {
 		h.t.Fatalf("read cr: %v", err)
 	}
 	return cr.Status
+}
+
+func (h *harness) workloadImage(role, container string) string {
+	h.t.Helper()
+	deployment := &appsv1.Deployment{}
+	if err := h.reconciler.Get(context.Background(), types.NamespacedName{
+		Namespace: "default",
+		Name:      "sample-" + role,
+	}, deployment); err != nil {
+		h.t.Fatalf("read %s deployment: %v", role, err)
+	}
+	for _, candidate := range append(deployment.Spec.Template.Spec.InitContainers, deployment.Spec.Template.Spec.Containers...) {
+		if candidate.Name == container {
+			return candidate.Image
+		}
+	}
+	h.t.Fatalf("%s container %q missing", role, container)
+	return ""
 }
 
 func (h *harness) setTargetDiscoveryCheckpoint(deploymentIdentifier, writer string, readers []string, endpoints map[string]string) {
@@ -554,25 +601,10 @@ func TestAcceptanceAgentUpgradeStartsOnlyFromSchedulerAuthorization(t *testing.T
 		t.Fatalf("change desired image: %v", err)
 	}
 
-	image := func(role, container string) string {
-		h.t.Helper()
-		deployment := &appsv1.Deployment{}
-		if err := h.reconciler.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sample-" + role}, deployment); err != nil {
-			h.t.Fatalf("read %s deployment: %v", role, err)
-		}
-		for _, candidate := range append(deployment.Spec.Template.Spec.InitContainers, deployment.Spec.Template.Spec.Containers...) {
-			if candidate.Name == container {
-				return candidate.Image
-			}
-		}
-		h.t.Fatalf("%s container %q missing", role, container)
-		return ""
-	}
-
 	// A CR update/reconcile is not an upgrade authorization. Both existing
 	// templates must retain the observed image even though spec changed.
 	h.reconcile("ordinary-spec-update")
-	if image("reader", "agent") != "agent:test" || image("writer", "agent") != "agent:test" {
+	if h.workloadImage("reader", "agent") != "agent:test" || h.workloadImage("writer", "agent") != "agent:test" {
 		t.Fatalf("ordinary reconcile changed an existing agent image")
 	}
 
@@ -589,12 +621,199 @@ func TestAcceptanceAgentUpgradeStartsOnlyFromSchedulerAuthorization(t *testing.T
 		},
 	}}
 	h.reconcile("startup-authorized-smart-upgrade")
-	if image("reader", "agent") != "agent:new" || image("writer", "agent") != "agent:test" {
+	if h.workloadImage("reader", "agent") != "agent:new" || h.workloadImage("writer", "agent") != "agent:test" {
 		t.Fatalf("Smart must update reader only on its first authorized step")
 	}
 	status := h.status().AgentUpgrade
 	if status.TargetImage != "agent:new" || status.Current != contract.RoleReader || status.Phase != v1alpha1.AgentUpgradePhaseUpgrading {
 		t.Fatalf("durable Smart campaign status = %#v", status)
+	}
+}
+
+func TestAcceptanceAgentUpgradeCheckpointSurvivesPatchFailure(t *testing.T) {
+	world := steadyWorld()
+	h := newHarness(t, world)
+	h.reconcile("create-old-agent-workloads")
+
+	cr := &v1alpha1.PgBouncerAurora{}
+	if err := h.reconciler.Get(context.Background(), h.request.NamespacedName, cr); err != nil {
+		t.Fatalf("read CR: %v", err)
+	}
+	cr.Spec.Agent.Image = "agent:new"
+	cr.Spec.Agent.UpgradePolicy = v1alpha1.AgentUpgradeSmart
+	if err := h.reconciler.Update(context.Background(), cr); err != nil {
+		t.Fatalf("change desired image: %v", err)
+	}
+	h.reconciler.Observer.UpgradeTriggers = &oneShotUpgradeTrigger{triggers: map[types.NamespacedName]observe.UpgradeTrigger{
+		h.request.NamespacedName: {
+			Kind: observe.UpgradeTriggerStartup,
+			Manager: observe.ManagerSelfObservation{
+				Observed: true, Ready: true, LatestRevision: true, Image: "agent:operator",
+			},
+		},
+	}}
+
+	baseClient, patchFailed := h.failNextAgentImagePatch(contract.RoleReader)
+	if _, err := h.reconciler.Reconcile(context.Background(), h.request); err == nil || !*patchFailed {
+		t.Fatalf("upgrade must reach the injected reader patch failure: err=%v failed=%t", err, *patchFailed)
+	}
+	status := h.status().AgentUpgrade
+	if status.Phase != v1alpha1.AgentUpgradePhaseUpgrading ||
+		status.Current != contract.RoleReader || status.TargetImage != "agent:new" {
+		t.Fatalf("patch failure lost the durable upgrade checkpoint: %+v", status)
+	}
+	if h.workloadImage("reader", "agent") != "agent:test" {
+		t.Fatalf("the injected failure unexpectedly changed the reader image")
+	}
+
+	h.reconciler = &Reconciler{Client: baseClient, Observer: observe.Observer{
+		Client: baseClient, SQL: world, Hosts: world, RDS: world,
+		Now: func() time.Time { return time.Unix(1752300001, 0) },
+		ManagerSelf: fixedManagerSelf{observation: observe.ManagerSelfObservation{
+			Observed: true, Ready: true, LatestRevision: true, Image: "agent:operator",
+		}},
+	}}
+	h.reconcile("resume-upgrade-after-restart")
+	if h.workloadImage("reader", "agent") != "agent:new" ||
+		h.workloadImage("writer", "agent") != "agent:test" {
+		t.Fatalf("restart did not resume the checkpointed reader upgrade")
+	}
+	status = h.status().AgentUpgrade
+	if status.Phase != v1alpha1.AgentUpgradePhaseUpgrading ||
+		status.Current != contract.RoleReader || status.TargetImage != "agent:new" {
+		t.Fatalf("resumed upgrade changed phase before workload convergence: %+v", status)
+	}
+}
+
+func TestAcceptanceReaderProjectionReissuesAfterPublishFailure(t *testing.T) {
+	world := steadyWorld()
+	h := newHarness(t, world)
+	now := time.Unix(1752300000, 0)
+	h.setNow(now)
+	h.reconcile("bootstrap")
+
+	world.discovery.Readers = []string{"db-0", "db-2", "db-3"}
+	world.discovery.Endpoints["db-3"] = "db-3.example"
+	world.monitor.Hosts["db-3"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+	h.reconcile("reader-recovery-started")
+	now = now.Add(11 * time.Second)
+	h.setNow(now)
+
+	baseClient, readerPublishFailed := h.failNextRolePublish(contract.RoleReader)
+	if _, err := h.reconciler.Reconcile(context.Background(), h.request); err == nil || !*readerPublishFailed {
+		t.Fatalf("reader admission must reach the injected publish failure: err=%v failed=%t", err, *readerPublishFailed)
+	}
+	reader, _ := h.publishedDesired("reader")
+	if reader.DesiredGeneration != 1 ||
+		!reflect.DeepEqual(reader.BackendHosts, []string{"db-0.example", "db-2.example"}) {
+		t.Fatalf("the injected failure unexpectedly changed the reader wire: %+v", reader)
+	}
+	if health := h.status().Topology.Health["db-3"]; health.Phase != v1alpha1.HealthHealthy {
+		t.Fatalf("the reader decision fact was not checkpointed: %+v", health)
+	}
+
+	h.reconciler = &Reconciler{Client: baseClient, Observer: observe.Observer{
+		Client: baseClient, SQL: world, Hosts: world, RDS: world, Now: func() time.Time { return now },
+	}}
+	h.reconcile("resume-reader-admission-after-restart")
+	reader, _ = h.publishedDesired("reader")
+	if reader.DesiredGeneration != 2 ||
+		!reflect.DeepEqual(reader.BackendHosts, []string{"db-0.example", "db-2.example", "db-3.example"}) {
+		t.Fatalf("restart did not rederive the reader projection: %+v", reader)
+	}
+
+	h.reconciler = &Reconciler{Client: baseClient, Observer: observe.Observer{
+		Client: baseClient, SQL: world, Hosts: world, RDS: world,
+		Now: func() time.Time { return now.Add(time.Second) },
+	}}
+	h.reconcile("resume-after-reader-publish")
+	reader, _ = h.publishedDesired("reader")
+	if reader.DesiredGeneration != 2 ||
+		!reflect.DeepEqual(reader.BackendHosts, []string{"db-0.example", "db-2.example", "db-3.example"}) ||
+		h.status().ReaderSet.Phase != v1alpha1.ReaderSetStable {
+		t.Fatalf("post-publish restart did not converge without republish: reader=%+v readerSet=%+v",
+			reader, h.status().ReaderSet)
+	}
+}
+
+func TestAcceptanceFallbackProjectionRecoversAcrossPublishCrash(t *testing.T) {
+	world := steadyWorld()
+	h := newHarness(t, world)
+	now := time.Unix(1752300000, 0)
+	h.setNow(now)
+	h.reconcile("bootstrap")
+
+	cr := &v1alpha1.PgBouncerAurora{}
+	if err := h.reconciler.Get(context.Background(), h.request.NamespacedName, cr); err != nil {
+		t.Fatalf("read CR: %v", err)
+	}
+	observedAt := metav1.NewTime(now)
+	failingSince := metav1.NewTime(now.Add(-time.Minute))
+	for _, name := range []string{"db-0", "db-2"} {
+		cr.Status.Topology.Health[name] = v1alpha1.InstanceHealthStatus{
+			Phase:          v1alpha1.HealthUnhealthy,
+			FailureStreak:  3,
+			FailingSince:   &failingSince,
+			LastObservedAt: &observedAt,
+		}
+	}
+	if err := h.reconciler.Status().Update(context.Background(), cr); err != nil {
+		t.Fatalf("seed durable reader health: %v", err)
+	}
+	if health := h.status().Topology.Health; health["db-0"].Phase != v1alpha1.HealthUnhealthy ||
+		health["db-2"].Phase != v1alpha1.HealthUnhealthy {
+		t.Fatalf("durable reader health seed was not stored: %+v", health)
+	}
+	world.discovery.Readers = nil
+	world.monitor.Hosts["db-0"] = observe.HostCheck{Reachable: false, Err: "down"}
+	world.monitor.Hosts["db-2"] = observe.HostCheck{Reachable: false, Err: "down"}
+	h.reconciler.Observer.ObservationTriggers = &oneShotTriggerSource{
+		trigger: observe.ObservationTrigger{DiscoveryDue: true},
+	}
+
+	baseClient, readerPublishFailed := h.failNextRolePublish(contract.RoleReader)
+	if _, err := h.reconciler.Reconcile(context.Background(), h.request); err == nil || !*readerPublishFailed {
+		t.Fatalf("fallback must reach the injected publish failure: err=%v failed=%t", err, *readerPublishFailed)
+	}
+	reader, _ := h.publishedDesired("reader")
+	if reader.DesiredGeneration != 1 ||
+		!reflect.DeepEqual(reader.BackendHosts, []string{"db-0.example", "db-2.example"}) {
+		t.Fatalf("the injected failure unexpectedly changed the reader wire: %+v", reader)
+	}
+	if h.status().Fallback.Phase != v1alpha1.FallbackInactive {
+		t.Fatalf("fallback projection advanced without its payload: %+v", h.status().Fallback)
+	}
+
+	h.reconciler = &Reconciler{Client: baseClient, Observer: observe.Observer{
+		Client: baseClient, SQL: world, Hosts: world, RDS: world, Now: func() time.Time { return now },
+		ObservationTriggers: &oneShotTriggerSource{
+			trigger: observe.ObservationTrigger{DiscoveryDue: true},
+		},
+	}}
+	h.reconcile("resume-fallback-publish-after-restart")
+	reader, _ = h.publishedDesired("reader")
+	if reader.DesiredGeneration != 2 ||
+		!reflect.DeepEqual(reader.BackendHosts, []string{"db-1.example"}) {
+		status := h.status()
+		t.Fatalf("restart did not rederive the fallback payload: reader=%+v health=%+v topology=%+v fallback=%+v",
+			reader, status.Topology.Health, status.Topology, status.Fallback)
+	}
+	if h.status().Fallback.Phase != v1alpha1.FallbackEntering {
+		t.Fatalf("published fallback did not project Entering: %+v", h.status().Fallback)
+	}
+
+	h.reconciler = &Reconciler{Client: baseClient, Observer: observe.Observer{
+		Client: baseClient, SQL: world, Hosts: world, RDS: world,
+		Now: func() time.Time { return now.Add(time.Second) },
+		ObservationTriggers: &oneShotTriggerSource{
+			trigger: observe.ObservationTrigger{DiscoveryDue: true},
+		},
+	}}
+	h.reconcile("resume-after-fallback-publish")
+	reader, _ = h.publishedDesired("reader")
+	if reader.DesiredGeneration != 2 || h.status().Fallback.Phase != v1alpha1.FallbackActive {
+		t.Fatalf("post-publish restart did not converge without republish: reader=%+v fallback=%+v",
+			reader, h.status().Fallback)
 	}
 }
 
@@ -860,6 +1079,26 @@ func TestAcceptanceFailoverCheckpointBeforeWriterPublishReissuesSwitch(t *testin
 	if status := h.status().Failover; status.Phase != v1alpha1.FailoverSwitching {
 		t.Fatalf("recovery phase changed before exact writer ack: %+v", status)
 	}
+
+	h.reconciler = &Reconciler{Client: baseClient, Observer: observe.Observer{
+		Client: baseClient, SQL: world, Hosts: world, RDS: world, Now: now,
+	}}
+	h.reconcile("restart-after-writer-publish")
+	writer, _ = h.publishedDesired("writer")
+	if writer.DesiredGeneration != 2 || writer.BackendHosts[0] != "db-2.example" ||
+		writer.ApplyMode != contract.ApplyModeSwitch {
+		t.Fatalf("restart before writer ack changed the published one-shot: %+v", writer)
+	}
+	if status := h.status().Failover; status.Phase != v1alpha1.FailoverSwitching {
+		t.Fatalf("restart before writer ack moved the recovery cursor: %+v", status)
+	}
+
+	h.setWriterPodAck(writer.DesiredGeneration)
+	h.reconcile("writer-switch-acked")
+	writer, _ = h.publishedDesired("writer")
+	if writer.DesiredGeneration != 2 || writer.BackendHosts[0] != "db-2.example" {
+		t.Fatalf("exact writer ack replayed the destructive command: %+v", writer)
+	}
 }
 
 func TestAcceptanceFailoverCheckpointBeforeReaderPublishReissuesSwap(t *testing.T) {
@@ -868,6 +1107,8 @@ func TestAcceptanceFailoverCheckpointBeforeReaderPublishReissuesSwap(t *testing.
 	now := time.Unix(1752300000, 0)
 	h.setNow(now)
 	h.reconcile("bootstrap")
+	reader, _ := h.publishedDesired("reader")
+	h.setReaderPodAck(reader.DesiredGeneration)
 
 	world.discovery.Writer = "db-2"
 	world.discovery.Readers = []string{"db-0"}
@@ -893,7 +1134,7 @@ func TestAcceptanceFailoverCheckpointBeforeReaderPublishReissuesSwap(t *testing.
 	now = now.Add(time.Second)
 	h.setNow(now)
 	h.reconcile("old-writer-recovery-started")
-	reader, _ := h.publishedDesired("reader")
+	reader, _ = h.publishedDesired("reader")
 	if reader.DesiredGeneration != 1 {
 		t.Fatalf("the first recovery pass published before the count and time floor: %+v", reader)
 	}
@@ -928,6 +1169,19 @@ func TestAcceptanceFailoverCheckpointBeforeReaderPublishReissuesSwap(t *testing.
 	}
 	if status := h.status().Failover; status.Phase != v1alpha1.FailoverSettling {
 		t.Fatalf("recovery phase changed before exact reader ack: %+v", status)
+	}
+
+	h.reconciler = &Reconciler{Client: baseClient, Observer: observe.Observer{
+		Client: baseClient, SQL: world, Hosts: world, RDS: world, Now: func() time.Time { return now },
+	}}
+	h.reconcile("restart-after-reader-publish")
+	reader, _ = h.publishedDesired("reader")
+	if reader.DesiredGeneration != 2 ||
+		!reflect.DeepEqual(reader.BackendHosts, []string{"db-0.example", "db-1.example"}) {
+		t.Fatalf("restart before reader ack changed the published swap: %+v", reader)
+	}
+	if status := h.status().Failover; status.Phase != v1alpha1.FailoverSettling {
+		t.Fatalf("restart before reader ack moved the recovery cursor: %+v", status)
 	}
 
 	h.setReaderPodAck(reader.DesiredGeneration)

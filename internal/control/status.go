@@ -38,7 +38,15 @@ func buildReport(s observe.Snapshot, d Decision, writer WriterVerdict, readers R
 			PendingReaders: readers.Pending,
 			Conflicts:      append([]string(nil), reportedEvidence.Conflicts...),
 			LastDiscovery:  reportDiscoveryCheckpoint(s),
-			Health:         reportTopologyHealth(health, cachedWriter, cachedReaders, writer, reportedBlueGreen, blueGreen),
+			Health: reportTopologyHealth(
+				health,
+				cachedWriter,
+				cachedReaders,
+				s.Published.Reader.Desired.BackendHosts,
+				writer,
+				reportedBlueGreen,
+				blueGreen,
+			),
 		},
 		Failover:   failoverStatus(writer),
 		BlueGreen:  reportedBlueGreen,
@@ -369,13 +377,28 @@ func reportTopologyCache(s observe.Snapshot, evidence EvidenceVerdict, readers R
 	return writer, append([]string(nil), readers.Members...)
 }
 
-func reportTopologyHealth(health HealthVerdict, writer string, readers []string, failover WriterVerdict, blueGreen v1alpha1.BlueGreenStatus, verdict BlueGreenVerdict) map[string]v1alpha1.InstanceHealthStatus {
+func reportTopologyHealth(
+	health HealthVerdict,
+	writer string,
+	readers, publishedReaders []string,
+	failover WriterVerdict,
+	blueGreen v1alpha1.BlueGreenStatus,
+	verdict BlueGreenVerdict,
+) map[string]v1alpha1.InstanceHealthStatus {
 	names := map[string]bool{}
 	if writer != "" {
 		names[writer] = true
 	}
 	for _, name := range readers {
 		if name != "" {
+			names[name] = true
+		}
+	}
+	// A reader removal is not durable until its payload lands. Keep the
+	// published members' health facts so a publish failure can rederive the
+	// same projection after restart.
+	for _, host := range publishedReaders {
+		if name := instanceNameOf(host); name != "" {
 			names[name] = true
 		}
 	}
