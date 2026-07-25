@@ -344,6 +344,13 @@ func confirmedOpenWindowCandidate(s observe.Snapshot, verdict WriterVerdict) str
 //	           acked it: the window record clears and the pass after
 //	           re-derives plain Stable.
 func settleWindow(s observe.Snapshot, verdict WriterVerdict, health HealthVerdict) WriterVerdict {
+	if verdict.Phase == v1alpha1.FailoverSettling && verdict.OldWriterDeleting {
+		// Probe wobble cannot revoke a durable swap, but deleting is terminal:
+		// the old writer is not returning and must never re-enter the wire.
+		verdict.ReaderAction = FailoverReaderKeepPromoted
+		verdict.Phase = v1alpha1.FailoverWaiting
+		return verdict
+	}
 	if verdict.Phase != v1alpha1.FailoverSettling {
 		verdict = checkOldWriterRDS(s, verdict)
 		if verdict.OldWriterCheckPending {

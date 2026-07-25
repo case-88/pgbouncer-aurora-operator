@@ -2052,6 +2052,41 @@ func TestFailoverSettledWindowRechecksReaderAckBeforeClose(t *testing.T) {
 	}
 }
 
+func TestFailoverSettlingNeverReplaysADeletingOldWriter(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		switchedAt := metav1.NewTime(s.Now.Add(-time.Second))
+		s.Resource.Status.Failover = v1alpha1.FailoverStatus{
+			Phase:      v1alpha1.FailoverSettling,
+			OldWriter:  "db-1",
+			NewWriter:  "db-2",
+			SwitchedAt: &switchedAt,
+		}
+		s.Published.Writer.Desired.BackendHosts = []string{"db-2.abc.example"}
+		s.Published.Writer.Desired.ApplyMode = contract.ApplyModeReload
+		s.Published.Reader.Desired.BackendHosts = []string{"db-0.abc.example", "db-2.abc.example"}
+		s.Discovery.Writer = "db-2"
+		s.Discovery.Readers = []string{"db-0"}
+		s.RDS = observe.RDSObservation{
+			Outcome: observe.RDSOutcomeSuccess,
+			Writer:  "db-2",
+			Instances: map[string]observe.RDSInstance{
+				"db-1": {Status: "deleting", Endpoint: "db-1.abc.example", Port: 5432},
+			},
+		}
+		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
+		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: true}
+	})
+
+	decision := Decide(s)
+	if decision.Report.Failover.Phase != v1alpha1.FailoverWaiting ||
+		!decision.Report.Failover.OldWriterDeleting {
+		t.Fatalf("terminal deleting evidence did not stop the settling replay: %+v", decision.Report.Failover)
+	}
+	if got, want := decision.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts; !reflect.DeepEqual(got, want) {
+		t.Fatalf("a deleting old writer re-entered reader routing: got=%v want=%v", got, want)
+	}
+}
+
 func TestDeletingOldWriterNeverReentersReaderRouting(t *testing.T) {
 	var switchedAt metav1.Time
 	s := writerSnapshot(func(s *observe.Snapshot) {
