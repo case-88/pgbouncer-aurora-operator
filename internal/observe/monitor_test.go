@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -719,4 +720,156 @@ func TestMetadataFuncFallsBackToGreenWriter(t *testing.T) {
 			t.Fatalf("the source coordinate must not be retried: result=%+v dials=%d", check, dials)
 		}
 	})
+}
+
+func metadataDiscoveryTestWorld(t *testing.T, pool *ProbePool, withGreen bool) (SQLDiscovery, *v1alpha1.PgBouncerAurora) {
+	t.Helper()
+	scheme := k8sruntime.NewScheme()
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		t.Fatalf("scheme: %v", err)
+	}
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("crd scheme: %v", err)
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "manager"},
+		Data: map[string][]byte{
+			SecretKeyDiscoveryUsername: []byte("user"),
+			SecretKeyDiscoveryPassword: []byte("pass"),
+		},
+	}
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
+	cr := &v1alpha1.PgBouncerAurora{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "cr"},
+		Spec: v1alpha1.PgBouncerAuroraSpec{
+			Secrets: v1alpha1.SecretsSpec{Manager: "manager"},
+			Discovery: v1alpha1.DiscoverySpec{
+				ClusterName:    "pg",
+				EndpointDomain: "cozy.example",
+				Port:           5432,
+			},
+		},
+		Status: v1alpha1.PgBouncerAuroraStatus{
+			BlueGreen: v1alpha1.BlueGreenStatus{DeploymentIdentifier: "bgd-1"},
+		},
+	}
+	if withGreen {
+		cr.Status.BlueGreen.TargetDiscovery = &v1alpha1.BlueGreenTargetDiscoveryStatus{
+			DeploymentIdentifier: "bgd-1",
+			Writer:               "green-writer",
+			Endpoints:            map[string]string{"green-writer": "green-writer.cozy.example"},
+			Port:                 5432,
+		}
+	}
+	return SQLDiscovery{
+		Client:                       kube,
+		MetadataTimeout:              50 * time.Millisecond,
+		MetadataFuncPreparedInterval: time.Second,
+		Pool:                         pool,
+	}, cr
+}
+
+func TestMetadataFuncDialsFreshForEveryDueCheck(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	first := &e2eMetadataConn{status: "SWITCHOVER_IN_PROGRESS"}
+	second := &e2eMetadataConn{status: "SWITCHOVER_IN_PROGRESS"}
+	var dials int
+	pool := NewProbePool(10, time.Hour)
+	pool.now = func() time.Time { return now }
+	pool.dial = func(context.Context, string) (probeConn, error) {
+		dials++
+		if dials == 1 {
+			return first, nil
+		}
+		return second, nil
+	}
+	discovery, cr := metadataDiscoveryTestWorld(t, pool, false)
+
+	if check := discovery.CheckMetadataFunc(context.Background(), cr); check == nil || check.Err != "" {
+		t.Fatalf("first check: %+v", check)
+	}
+	now = now.Add(2 * time.Second)
+	if check := discovery.CheckMetadataFunc(context.Background(), cr); check == nil || check.Err != "" {
+		t.Fatalf("second check: %+v", check)
+	}
+	if dials != 2 || !first.closed || !second.closed {
+		t.Fatalf("dials=%d closed={%v,%v}, want one fresh closed connection per due check",
+			dials, first.closed, second.closed)
+	}
+}
+
+func TestMetadataFuncStartsSourceAndGreenTogether(t *testing.T) {
+	sourceStarted := make(chan struct{})
+	greenStarted := make(chan struct{})
+	releaseSource := make(chan struct{})
+	pool := NewProbePool(0, 0)
+	pool.dial = func(_ context.Context, dsn string) (probeConn, error) {
+		switch {
+		case strings.Contains(dsn, "host=pg.cluster-cozy.example "):
+			close(sourceStarted)
+			<-releaseSource
+			return &e2eMetadataConn{status: "SWITCHOVER_IN_PROGRESS"}, nil
+		case strings.Contains(dsn, "host=green-writer.cozy.example "):
+			close(greenStarted)
+			return &e2eMetadataConn{status: "SWITCHOVER_IN_POST_PROCESSING"}, nil
+		default:
+			return nil, errors.New("unexpected endpoint")
+		}
+	}
+	discovery, cr := metadataDiscoveryTestWorld(t, pool, true)
+	done := make(chan *MetadataFuncCheck, 1)
+	go func() { done <- discovery.CheckMetadataFunc(context.Background(), cr) }()
+
+	<-sourceStarted
+	select {
+	case <-greenStarted:
+		close(releaseSource)
+		check := <-done
+		if check == nil || check.Status != "SWITCHOVER_IN_PROGRESS" || check.GreenRetry {
+			t.Fatalf("source must keep authority when both endpoints answer: %+v", check)
+		}
+	case <-time.After(100 * time.Millisecond):
+		close(releaseSource)
+		<-done
+		t.Fatal("Green metadata check started only after the source completed")
+	}
+}
+
+func TestMetadataFuncEndpointsShareOneDeadline(t *testing.T) {
+	var mu sync.Mutex
+	deadlines := map[string]time.Time{}
+	pool := NewProbePool(0, 0)
+	pool.dial = func(ctx context.Context, dsn string) (probeConn, error) {
+		endpoint := "source"
+		if strings.Contains(dsn, "host=green-writer.cozy.example ") {
+			endpoint = "green"
+		}
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			return nil, errors.New("missing metadata deadline")
+		}
+		mu.Lock()
+		deadlines[endpoint] = deadline
+		mu.Unlock()
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	discovery, cr := metadataDiscoveryTestWorld(t, pool, true)
+	discovery.MetadataTimeout = 40 * time.Millisecond
+
+	check := discovery.CheckMetadataFunc(context.Background(), cr)
+	if check == nil || check.Err == "" {
+		t.Fatalf("both endpoint timeouts must be returned as one failure: %+v", check)
+	}
+	mu.Lock()
+	sourceDeadline, sourceOK := deadlines["source"]
+	greenDeadline, greenOK := deadlines["green"]
+	mu.Unlock()
+	if !sourceOK || !greenOK {
+		t.Fatalf("both endpoint deadlines must be observed: %+v", deadlines)
+	}
+	if delta := sourceDeadline.Sub(greenDeadline); delta < -time.Millisecond || delta > time.Millisecond {
+		t.Fatalf("source and Green used separate timeout windows: source=%s green=%s delta=%s",
+			sourceDeadline, greenDeadline, delta)
+	}
 }

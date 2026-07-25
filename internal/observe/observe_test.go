@@ -169,9 +169,25 @@ func (d blockingDiscoverer) Discover(context.Context, *v1alpha1.PgBouncerAurora)
 	}
 }
 
+type blockingMetadataDiscovery struct {
+	started chan struct{}
+	release <-chan struct{}
+}
+
+func (d blockingMetadataDiscovery) Discover(context.Context, *v1alpha1.PgBouncerAurora) DiscoveryObservation {
+	return DiscoveryObservation{}
+}
+
+func (d blockingMetadataDiscovery) CheckMetadataFunc(context.Context, *v1alpha1.PgBouncerAurora) *MetadataFuncCheck {
+	close(d.started)
+	<-d.release
+	return nil
+}
+
 type recordingMonitor struct {
 	NoopProbeMaintenance
 	started   chan struct{}
+	release   <-chan struct{}
 	endpoints map[string]string
 }
 
@@ -182,6 +198,9 @@ func (m *recordingMonitor) Check(_ context.Context, _ *v1alpha1.PgBouncerAurora,
 	}
 	if m.started != nil {
 		close(m.started)
+	}
+	if m.release != nil {
+		<-m.release
 	}
 	return MonitorObservation{Ran: true, Hosts: map[string]HostCheck{"db-old": {Reachable: true}}}
 }
@@ -301,6 +320,40 @@ func TestObserveStartsCachedMonitorBeforeSlowDiscoveryCompletes(t *testing.T) {
 	close(releaseDiscovery)
 	if err := <-done; err != nil {
 		t.Fatalf("observe: %v", err)
+	}
+}
+
+func TestObserveStartsMetadataBesideMonitor(t *testing.T) {
+	releaseMonitor := make(chan struct{})
+	releaseMetadata := make(chan struct{})
+	monitor := &recordingMonitor{started: make(chan struct{}), release: releaseMonitor}
+	metadata := blockingMetadataDiscovery{started: make(chan struct{}), release: releaseMetadata}
+	observer := Observer{
+		SQL:                 metadata,
+		Hosts:               monitor,
+		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{MonitorDue: true}},
+		Now:                 func() time.Time { return time.Unix(1752300000, 0) },
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := observer.Observe(context.Background(), cachedMonitorResource())
+		done <- err
+	}()
+
+	<-monitor.started
+	select {
+	case <-metadata.started:
+		close(releaseMonitor)
+		close(releaseMetadata)
+		if err := <-done; err != nil {
+			t.Fatalf("observe: %v", err)
+		}
+	case <-time.After(100 * time.Millisecond):
+		close(releaseMonitor)
+		<-metadata.started
+		close(releaseMetadata)
+		<-done
+		t.Fatal("metadata started only after the monitor completed")
 	}
 }
 
