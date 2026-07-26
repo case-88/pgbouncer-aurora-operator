@@ -13,6 +13,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
@@ -1222,6 +1223,14 @@ func (o Observer) probeGreen(ctx context.Context, cr *v1alpha1.PgBouncerAurora, 
 		if check, found := ipResults.Hosts[plan.first]; found &&
 			directCoordinateVerified(plan.first, coords.ip, plan.port, check) && !check.ReadOnly && !check.InRecovery {
 			check.AddressVerified = true
+			log.FromContext(ctx).WithName("bluegreen").WithValues("cr", cr.Name).Info(
+				"green writer write-open observed - source 2 became true before the pass joined slower observations",
+				"source", "green-writer-monitor",
+				"writer", plan.first,
+				"address", check.Address,
+				"port", check.Port,
+				"latencyMillis", check.LatencyMillis,
+			)
 			return greenProbeResult{Monitor: MonitorObservation{Ran: true, Hosts: map[string]HostCheck{plan.first: check}}}
 		}
 	}
