@@ -32,8 +32,8 @@ type SQLDiscoverer interface {
 }
 
 // TargetSQLDiscoverer is the independent target-cluster SQL lane. It reuses
-// the SQL implementation but deliberately excludes metadataFunc, which belongs
-// only to the source connection.
+// the SQL implementation but excludes the separately paced source/Green
+// metadata check.
 type TargetSQLDiscoverer interface {
 	DiscoverTarget(ctx context.Context, cr *v1alpha1.PgBouncerAurora, target TargetDiscoveryTarget) DiscoveryObservation
 }
@@ -1558,8 +1558,8 @@ type MetadataFuncCheck struct {
 type MonitorObservation struct {
 	Ran   bool
 	Hosts map[string]HostCheck
-	// MetadataFunc is the fast-switchover metadata check when this pass's
-	// paced source-wire run executed it; nil means not due this pass.
+	// MetadataFunc is the independent fast-switchover metadata result joined
+	// into the source and compatibility monitor views; nil means not due.
 	MetadataFunc *MetadataFuncCheck
 }
 

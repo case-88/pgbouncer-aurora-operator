@@ -508,6 +508,8 @@ func blueGreenTransitionReason(phase v1alpha1.BlueGreenPhase) string {
 		return "blue/green waits for the source writer"
 	case v1alpha1.BlueGreenSettling:
 		return "blue/green coordinates are settling"
+	case v1alpha1.BlueGreenSettled:
+		return "blue/green routing is settled"
 	case v1alpha1.BlueGreenCompleted:
 		return "blue/green switch completed"
 	default:

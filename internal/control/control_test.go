@@ -1601,6 +1601,12 @@ func TestTransitionStatusPrioritizesBlueGreen(t *testing.T) {
 	}
 }
 
+func TestBlueGreenSettledTransitionReason(t *testing.T) {
+	if got := blueGreenTransitionReason(v1alpha1.BlueGreenSettled); got != "blue/green routing is settled" {
+		t.Fatalf("Settled transition reason = %q", got)
+	}
+}
+
 func TestTopologyControlVerdictDistinguishesTransitionFromSteadyVisibleState(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -3525,7 +3531,8 @@ func TestBlueGreenCachedInProgressDoesNotOpenWindow(t *testing.T) {
 
 // A pass without a produced metadata answer cannot replay the switchover
 // signal: a cached checkpoint plus a stale durable state opens nothing. The
-// monitor wire is the only producer, and nil means "not due", never a signal.
+// independent metadata check is the only producer, and nil means "not
+// due", never a signal.
 func TestBlueGreenPassWithoutProducedAnswerDoesNotOpenWindow(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.Discovery.Source = observe.DiscoverySourceCached

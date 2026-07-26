@@ -627,7 +627,8 @@ const (
 )
 
 // BlueGreenMetadataFuncState is the typed result of
-// get_blue_green_fast_switchover_metadata on a paced monitor pass.
+// get_blue_green_fast_switchover_metadata on its independent discovery-owned
+// cadence.
 // Absence of MetadataFunc means no check has been recorded yet.
 // +kubebuilder:validation:Enum=Empty;Initiated;InProgress;PostProcessing;Completed;Failed;Error;Other
 type BlueGreenMetadataFuncState string
