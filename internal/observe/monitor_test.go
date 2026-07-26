@@ -766,8 +766,8 @@ func TestMetadataFuncFallsBackToGreenWriter(t *testing.T) {
 		}
 		discovery := SQLDiscovery{Client: client, metadataDial: pool.dial, metadataNow: pool.now}
 		check := discovery.CheckMetadataFunc(context.Background(), cr)
-		if check == nil || check.Err == "" || check.GreenRetry || dials != 1 {
-			t.Fatalf("stale target must not be retried: result=%+v dials=%d", check, dials)
+		if check != nil || dials != 1 {
+			t.Fatalf("a stale target must not be retried or project the source error: result=%+v dials=%d", check, dials)
 		}
 	})
 
@@ -782,8 +782,8 @@ func TestMetadataFuncFallsBackToGreenWriter(t *testing.T) {
 		}
 		discovery := SQLDiscovery{Client: client, metadataDial: pool.dial, metadataNow: pool.now}
 		check := discovery.CheckMetadataFunc(context.Background(), cr)
-		if check == nil || check.Err == "" || check.GreenRetry || dials != 1 {
-			t.Fatalf("the source coordinate must not be retried: result=%+v dials=%d", check, dials)
+		if check != nil || dials != 1 {
+			t.Fatalf("the source coordinate must not be retried or project its error: result=%+v dials=%d", check, dials)
 		}
 	})
 }

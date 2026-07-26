@@ -435,10 +435,13 @@ func (d *SQLDiscovery) CheckMetadataFunc(ctx context.Context, cr *v1alpha1.PgBou
 
 	if !greenOK || greenEndpoint == endpoint && greenPort == port {
 		check := d.checkMetadataFuncEndpoint(checkCtx, cr, endpoint, port, username, password, timeout)
-		if check.Err == "" || check.Capable {
-			supported := check.Capable
-			check.SourceSupported = &supported
+		if check.Err != "" {
+			// A transport/query failure is not a lifecycle answer. Without a
+			// same-deployment Green endpoint there is nothing final to project.
+			return nil
 		}
+		supported := check.Capable
+		check.SourceSupported = &supported
 		return &check
 	}
 

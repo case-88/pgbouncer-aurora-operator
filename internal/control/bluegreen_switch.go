@@ -426,10 +426,10 @@ func preparedWriterHealthEvent(s observe.Snapshot, health HealthVerdict) (string
 // resolves, the window stays Confirmed: open (suppressing failover) but
 // not moving.
 func switchToGreen(s observe.Snapshot, verdict BlueGreenVerdict, view observe.BlueGreenObservation, roles blueGreenRoles) BlueGreenVerdict {
-	if view.Partial || !roles.Certain || !targetEvidenceReady(s, verdict, view, roles) {
+	if view.Partial || !targetEvidenceReady(s, verdict, view, roles) {
 		// A live deployment with missing target facts is evidence of an
-		// incomplete read. An ambiguous direct role observation likewise cannot
-		// authorize a destructive switch.
+		// incomplete read. The first HOLD uses prepared identity and role facts;
+		// durable health and current writability belong to RESUME selection.
 		verdict.Phase = v1alpha1.BlueGreenConfirmed
 		return verdict
 	}
@@ -502,7 +502,10 @@ func targetEvidenceReady(s observe.Snapshot, verdict BlueGreenVerdict, view obse
 			return false
 		}
 		if name == checkpoint.Writer {
-			if !targetWriterCoordinateUsable(s, coordinate) {
+			if targetCoordinateHost(coordinate) == "" || !coordinate.IdentityVerified ||
+				coordinate.Candidate != nil || coordinate.InRecovery ||
+				coordinate.CoordinatePhase != v1alpha1.BlueGreenCoordinateIPVerified &&
+					coordinate.CoordinatePhase != v1alpha1.BlueGreenCoordinateDNSFallback {
 				return false
 			}
 			continue
