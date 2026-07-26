@@ -1845,8 +1845,21 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 	h.setReaderPodAck(reader.DesiredGeneration)
 	h.reconcile("return-acked")
 	status = h.status()
+	if status.BlueGreen.Phase != v1alpha1.BlueGreenPhase("Settled") ||
+		status.BlueGreen.Source == "" || status.BlueGreen.ReturnMode != v1alpha1.BlueGreenReturnReload {
+		t.Fatalf("the acked return must checkpoint Settled before closing: %+v", status.BlueGreen)
+	}
+	settledWriter, _ := h.publishedDesired("writer")
+	settledReader, _ := h.publishedDesired("reader")
+	h.reconcile("close-settled")
+	status = h.status()
 	if status.BlueGreen.Source != "" || status.BlueGreen.CommittedCoordinate != "" || status.BlueGreen.ReturnMode != "" {
-		t.Fatalf("the acked return closes the window: %+v", status.BlueGreen)
+		t.Fatalf("the reconcile after Settled must close the window: %+v", status.BlueGreen)
+	}
+	closedWriter, _ := h.publishedDesired("writer")
+	closedReader, _ := h.publishedDesired("reader")
+	if !reflect.DeepEqual(closedWriter, settledWriter) || !reflect.DeepEqual(closedReader, settledReader) {
+		t.Fatalf("closing Settled must not publish routing: writer=%+v reader=%+v", closedWriter, closedReader)
 	}
 	if status.BlueGreen.LastCompletedDeploymentIdentifier != "bgd-test-1" {
 		t.Fatalf("the completed deployment identity must remain latched: %+v", status.BlueGreen)

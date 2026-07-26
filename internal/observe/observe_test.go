@@ -1398,6 +1398,123 @@ type scriptedMonitor struct {
 	dialed  [][]string
 }
 
+// holdingGreenMonitor blocks every round except the committed Green writer
+// active IP, making tail-probe latency observable without sleeping in code.
+type holdingGreenMonitor struct {
+	NoopProbeMaintenance
+	writerIP string
+	release  <-chan struct{}
+	mu       sync.Mutex
+	calls    []map[string]string
+}
+
+func (m *holdingGreenMonitor) Check(_ context.Context, _ *v1alpha1.PgBouncerAurora, endpoints map[string]string, port int32) MonitorObservation {
+	copyEndpoints := copyStringMap(endpoints)
+	m.mu.Lock()
+	m.calls = append(m.calls, copyEndpoints)
+	m.mu.Unlock()
+	if len(endpoints) == 1 && endpoints["green-writer"] == m.writerIP {
+		return MonitorObservation{Ran: true, Hosts: map[string]HostCheck{
+			"green-writer": {
+				Reachable: true, Identity: "green-writer", Address: m.writerIP,
+				Port: port, AddressVerified: true,
+			},
+		}}
+	}
+	<-m.release
+	return MonitorObservation{Ran: true, Hosts: map[string]HostCheck{}}
+}
+
+// Holding needs only the committed writer's active IP to release RESUME. Slow
+// reader, candidate, DNS, and discovered-IP rounds move to the next fast pass.
+func TestObserveHoldingReturnsAfterWritableCommittedWriter(t *testing.T) {
+	release := make(chan struct{})
+	monitor := &holdingGreenMonitor{writerIP: "10.0.0.42", release: release}
+	cr := rdsTestResource()
+	cr.Status.BlueGreen.Phase = v1alpha1.BlueGreenHolding
+	cr.Status.BlueGreen.Source = "db-1.example"
+	cr.Status.BlueGreen.CommittedCoordinate = "10.0.0.42"
+	setTargetDiscoveryCheckpoint(cr, "green-writer", []string{"green-reader"}, map[string]string{
+		"green-writer": "green-writer.example",
+		"green-reader": "green-reader.example",
+	})
+	setDurableTargetCoordinate(cr, v1alpha1.BlueGreenMemberCoordinateStatus{
+		ObservedLabel: "green-writer", Endpoint: "green-writer.example", Port: 5432,
+		Address: "10.0.0.42", ActiveCoordinate: "10.0.0.42",
+		CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
+	})
+	cr.Status.BlueGreen.Coordinates.Members = append(cr.Status.BlueGreen.Coordinates.Members,
+		v1alpha1.BlueGreenMemberCoordinateStatus{
+			DeploymentIdentifier: cr.Status.BlueGreen.DeploymentIdentifier,
+			Lane:                 v1alpha1.BlueGreenLaneTarget, ObservedLabel: "green-reader",
+			Endpoint: "green-reader.example", Port: 5432, Address: "10.0.0.43",
+			ActiveCoordinate: "10.0.0.43", CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
+		})
+
+	done := make(chan greenProbeResult, 1)
+	go func() {
+		done <- (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, planGreenProbes(cr, MonitorScopeFull))
+	}()
+	select {
+	case result := <-done:
+		if !result.Monitor.Hosts["green-writer"].Reachable || result.Coordinates.Ran {
+			t.Fatalf("active-only result must carry writer reachability without coordinate observations: %+v", result)
+		}
+		monitor.mu.Lock()
+		defer monitor.mu.Unlock()
+		if len(monitor.calls) != 1 || !reflect.DeepEqual(monitor.calls[0], map[string]string{"green-writer": "10.0.0.42"}) {
+			t.Fatalf("writable committed writer must skip the Green tail: %v", monitor.calls)
+		}
+	case <-time.After(100 * time.Millisecond):
+		close(release)
+		<-done
+		t.Fatal("a writable committed writer was blocked by the remaining Green probe rounds")
+	}
+}
+
+// A non-writable committed writer cannot use the fast exit. The existing
+// candidate and DNS rounds must still run so a real Green failover can resolve.
+func TestObserveHoldingContinuesAfterNonWritableCommittedWriter(t *testing.T) {
+	monitor := &scriptedMonitor{answers: map[string]HostCheck{
+		"10.0.0.42": {
+			Reachable: true, ReadOnly: true, InRecovery: true, Identity: "green-writer",
+			Address: "10.0.0.42", Port: 5432,
+		},
+		"10.0.0.99": {
+			Reachable: true, Identity: "green-writer", Address: "10.0.0.99", Port: 5432,
+		},
+		"green-writer.example": {
+			Reachable: true, Identity: "green-writer", Address: "10.0.0.99", Port: 5432,
+		},
+	}}
+	cr := rdsTestResource()
+	cr.Status.BlueGreen.Phase = v1alpha1.BlueGreenHolding
+	cr.Status.BlueGreen.Source = "db-1.example"
+	cr.Status.BlueGreen.CommittedCoordinate = "10.0.0.42"
+	setTargetDiscoveryCheckpoint(cr, "green-writer", nil, map[string]string{
+		"green-writer": "green-writer.example",
+	})
+	firstSeen := metav1.NewTime(time.Unix(1752300000, 0))
+	setDurableTargetCoordinate(cr, v1alpha1.BlueGreenMemberCoordinateStatus{
+		ObservedLabel: "green-writer", Endpoint: "green-writer.example", Port: 5432,
+		Address: "10.0.0.42", ActiveCoordinate: "10.0.0.42",
+		CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
+		Candidate: &v1alpha1.BlueGreenCoordinateCandidateStatus{
+			ObservedLabel: "green-writer", Endpoint: "green-writer.example",
+			Address: "10.0.0.99", Port: 5432, FirstObservedAt: firstSeen,
+		},
+	})
+
+	result := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, planGreenProbes(cr, MonitorScopeFull))
+	member := result.Coordinates.Hosts["green-writer"]
+	if !result.Coordinates.Ran || !member.Active.Checked || !member.Candidate.Checked || !member.Candidate.Check.Reachable {
+		t.Fatalf("a non-writable active writer must continue through the existing candidate rounds: %+v", result)
+	}
+	if len(monitor.dialed) < 2 {
+		t.Fatalf("a non-writable active writer skipped the Green tail: %v", monitor.dialed)
+	}
+}
+
 func setTargetDiscoveryCheckpoint(cr *v1alpha1.PgBouncerAurora, writer string, readers []string, endpoints map[string]string) {
 	observedAt := metav1.NewTime(time.Unix(1752300000, 0))
 	cr.Status.BlueGreen.DeploymentIdentifier = "bgd-probe-1"

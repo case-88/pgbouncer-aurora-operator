@@ -2758,6 +2758,9 @@ func TestBlueGreenCommittedWriterWobbleHoldsWire(t *testing.T) {
 
 func TestBlueGreenTargetWriterFailoverRetargetsOnceAndSuppressesOrdinaryFailover(t *testing.T) {
 	s := servingGreenCoordinateFixture(t)
+	previousSwitch := metav1.NewTime(s.Now.Add(-30 * time.Second))
+	s.Resource.Status.BlueGreen.Phase = v1alpha1.BlueGreenSettling
+	s.Resource.Status.BlueGreen.SwitchedAt = &previousSwitch
 	s.Resource.Spec.TopologyPolicy.UnhealthyThreshold = 1
 	s.Resource.Spec.TopologyPolicy.HealthyThreshold = 1
 	s.Resource.Spec.TopologyPolicy.UnhealthyAfterSeconds = 1
@@ -2786,6 +2789,9 @@ func TestBlueGreenTargetWriterFailoverRetargetsOnceAndSuppressesOrdinaryFailover
 	if !blueGreen.Target.Publish || blueGreen.Target.Desired.ApplyMode != contract.ApplyModeSwitch ||
 		!reflect.DeepEqual(blueGreen.Target.Desired.BackendHosts, []string{"10.0.1.10"}) {
 		t.Fatalf("confirmed target-side writer failure must publish one Blue/Green retarget: %+v", blueGreen)
+	}
+	if blueGreen.Phase != v1alpha1.BlueGreenSwitchingResume || !blueGreen.SwitchedAt.Equal(previousSwitch.Time) {
+		t.Fatalf("a target-side failover must checkpoint a replayable one-shot without extending the window: %+v", blueGreen)
 	}
 	writer := chooseWriter(s, evidence, blueGreen, health)
 	if writer.Phase != v1alpha1.FailoverStable || writer.Target.Publish || !writer.Suppressed {
@@ -3949,11 +3955,39 @@ func TestBlueGreenInProgressUsesPreparedTargetImmediately(t *testing.T) {
 		t.Fatalf("IN_PROGRESS must checkpoint confirmation without routing: %+v", confirmed)
 	}
 	s.Resource.Status.BlueGreen = reportBlueGreen(s, confirmed)
+	for index := range s.Resource.Status.BlueGreen.Coordinates.Members {
+		member := &s.Resource.Status.BlueGreen.Coordinates.Members[index]
+		if member.Lane == v1alpha1.BlueGreenLaneTarget && member.ObservedLabel == "green-writer" {
+			member.MemberHealth = v1alpha1.InstanceHealthStatus{}
+		}
+	}
 	s.Now = s.Now.Add(100 * time.Millisecond)
 	switched := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 	if !switched.Target.Publish || switched.Target.Desired.ApplyMode != contract.ApplyModeHold ||
 		switched.Phase != v1alpha1.BlueGreenSwitching {
 		t.Fatalf("the confirmed pass must use the prepared target without newer SQL: %+v", switched)
+	}
+}
+
+// A durable Resuming cursor replays RESUME after a checkpoint-before-publish
+// crash even when the next direct probe has no writable answer.
+func TestBlueGreenResumingNeverBackstepsToHold(t *testing.T) {
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		openWindow(s, "db-1-green.abc.example")
+		s.Resource.Status.BlueGreen.Phase = v1alpha1.BlueGreenResuming
+		s.Published.Writer.Desired.ApplyMode = contract.ApplyModeHold
+		s.Published.Writer.Desired.DesiredGeneration = 2
+		s.RDS.BlueGreen = blueGreenView(blueGreenInProgress)
+		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
+		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Err: "probe timeout"}
+		writerPods(s, 2)
+	})
+
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.Phase != v1alpha1.BlueGreenResuming ||
+		verdict.Target.Desired.ApplyMode != contract.ApplyModeResume ||
+		!reflect.DeepEqual(verdict.Target.Desired.BackendHosts, []string{"db-1-green.abc.example"}) {
+		t.Fatalf("Resuming must replay RESUME instead of returning to HOLD: %+v", verdict)
 	}
 }
 
@@ -4379,6 +4413,54 @@ func TestBlueGreenCanonicalReturnCompletesOnlyAfterBothRoleAcks(t *testing.T) {
 				t.Fatalf("either unacked role must keep the canonical return durable: %+v", verdict)
 			}
 		})
+	}
+}
+
+// A one-member cluster may already publish the writer fallback under its
+// canonical name; exact payload and Pod acks must settle without IP remapping.
+func TestBlueGreenOneMemberCanonicalReplaySettlesBeforeCompletion(t *testing.T) {
+	s := canonicalReturnSnapshot(t)
+	s.Resource.Status.BlueGreen.ReturnMode = v1alpha1.BlueGreenReturnReload
+	s.Resource.Status.BlueGreen.Source = "db-1.canonical.example"
+	s.Resource.Status.Topology.LastDiscovery.Readers = nil
+	delete(s.Resource.Status.Topology.LastDiscovery.Endpoints, "db-0")
+	s.Discovery.Readers = nil
+	delete(s.Discovery.Endpoints, "db-0")
+	s.Monitor.Hosts[clusterReaderProbeName] = observe.HostCheck{
+		Reachable: true, Address: "192.0.2.10", Port: 5432,
+	}
+
+	writer := reloadWriterTarget(s, "db-1.canonical.example")
+	writer.Desired.ContractVersion = contract.Version
+	writer.Desired.DesiredGeneration = 8
+	reader := readerTargetFromHosts(s, nil, writer)
+	reader.Desired.ContractVersion = contract.Version
+	reader.Desired.DesiredGeneration = 9
+	s.Published.Writer = observe.RolePublished{Exists: true, Desired: writer.Desired}
+	s.Published.Reader = observe.RolePublished{Exists: true, Desired: reader.Desired}
+	s.Workloads.Writer = upgradeReadyRole("agent:test", writer.Desired)
+	s.Workloads.Reader = upgradeReadyRole("agent:test", reader.Desired)
+
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.Phase != v1alpha1.BlueGreenPhase("Settled") || verdict.Target.Publish || verdict.Reader.Publish {
+		t.Fatalf("an acked one-member canonical replay must checkpoint Settled without another publish: %+v", verdict)
+	}
+}
+
+// Settled is the durable post-ack cursor. The next reconcile closes the
+// window without revalidating endpoint or monitor facts.
+func TestBlueGreenSettledClosesWithoutRevalidation(t *testing.T) {
+	s := canonicalReturnSnapshot(t)
+	s.Resource.Status.BlueGreen.Phase = v1alpha1.BlueGreenPhase("Settled")
+	s.Resource.Status.BlueGreen.ReturnMode = v1alpha1.BlueGreenReturnReload
+	s.Resource.Status.BlueGreen.Source = "db-1.canonical.example"
+	s.SourceMonitor = observe.MonitorObservation{}
+	s.Monitor = observe.MonitorObservation{}
+	s.Discovery = observe.DiscoveryObservation{Ran: true, Err: "not available"}
+
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.Phase != v1alpha1.BlueGreenCompleted || verdict.Target.Publish || verdict.Reader.Publish {
+		t.Fatalf("Settled must close monotonically without another observation gate: %+v", verdict)
 	}
 }
 
@@ -5542,10 +5624,9 @@ func TestMetadataFuncEventsAreChangeOnly(t *testing.T) {
 	}
 	if got := events[0].Attrs; !reflect.DeepEqual(got, []any{
 		"rawStatus", blueGreenInProgress,
-		"metadataSource", "green-writer-retry",
-		"sourceError", "source connection refused",
+		"metadataSource", "green-writer-fallback",
 	}) {
-		t.Fatalf("fallback success must stay INFO with its source noted: %#v", got)
+		t.Fatalf("fallback success must expose only the final Green source: %#v", got)
 	}
 
 	s.Resource.Status = next

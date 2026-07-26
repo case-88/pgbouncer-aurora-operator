@@ -865,6 +865,20 @@ func TestMetadataFuncDialsFreshForEveryDueCheck(t *testing.T) {
 	}
 }
 
+// A source error without a same-deployment Green target produces no final
+// answer; control must preserve the prior lifecycle instead of logging Error.
+func TestMetadataFuncSourceErrorWithoutGreenTargetAbstains(t *testing.T) {
+	pool := NewProbePool(0, 0)
+	pool.dial = func(context.Context, string) (probeConn, error) {
+		return nil, errors.New("source dial failed")
+	}
+	discovery, cr := metadataDiscoveryTestWorld(t, pool, false)
+
+	if check := discovery.CheckMetadataFunc(context.Background(), cr); check != nil {
+		t.Fatalf("a source-only transport error must not become a final metadata answer: %+v", check)
+	}
+}
+
 func TestMetadataFuncForgetDropsCadence(t *testing.T) {
 	discovery := &SQLDiscovery{
 		metadataAt: map[string]time.Time{
