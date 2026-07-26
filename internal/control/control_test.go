@@ -7814,10 +7814,14 @@ func TestBlueGreenSwitchTimeoutClosesWithoutANameCheckpoint(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
 		completionSource string
+		metadataStatus   string
+		immediateRDS     bool
 		expect           string
 	}{
 		{name: "deadline is the only terminal fact", expect: completionSwitchTimeout},
 		{name: "observed terminal fact wins", completionSource: completionImmediateRDS, expect: completionImmediateRDS},
+		{name: "same-pass metadata completion wins", metadataStatus: blueGreenCompleted, expect: completionMetadataFunc},
+		{name: "same-pass RDS completion wins", immediateRDS: true, expect: completionImmediateRDS},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := servingGreenCoordinateFixture(t)
@@ -7826,6 +7830,19 @@ func TestBlueGreenSwitchTimeoutClosesWithoutANameCheckpoint(t *testing.T) {
 			s.Resource.Status.BlueGreen.CompletionSource = tc.completionSource
 			s.Resource.Status.Topology.LastDiscovery = v1alpha1.DiscoveryStatus{}
 			s.Discovery = observe.DiscoveryObservation{}
+			if tc.metadataStatus != "" {
+				s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: tc.metadataStatus}
+			}
+			if tc.immediateRDS {
+				s.Resource.Status.BlueGreen.MetadataFunc = nil
+				view := blueGreenView(blueGreenCompleted)
+				view.DeploymentIdentifier = s.Resource.Status.BlueGreen.DeploymentIdentifier
+				s.RDS = observe.RDSObservation{
+					Outcome: observe.RDSOutcomeSuccess, Immediate: true,
+					ImmediateScope: observe.RDSImmediateBlueGreen, ImmediateReason: observe.RDSImmediateBlueGreenTerminal,
+					BlueGreen: view,
+				}
+			}
 			verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 			if verdict.Phase != v1alpha1.BlueGreenCompleted ||
 				verdict.CompletionSource != tc.expect ||

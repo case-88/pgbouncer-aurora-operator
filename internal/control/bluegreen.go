@@ -389,9 +389,7 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 		switchTimeout = DefaultBlueGreenSwitchTimeout
 	}
 	if !verdict.SwitchedAt.IsZero() && s.Now.Sub(verdict.SwitchedAt) >= switchTimeout {
-		if verdict.CompletionSource == "" {
-			verdict.CompletionSource = completionSwitchTimeout
-		}
+		verdict.CompletionSource = terminalCompletionSource(signals, verdict.CompletionSource, completionSwitchTimeout)
 		if verdict.ReturnMode != "" {
 			return continueSourceReturn(s, verdict, health, signals)
 		}

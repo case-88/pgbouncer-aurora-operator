@@ -160,13 +160,7 @@ func serveGreen(s observe.Snapshot, health HealthVerdict, roles blueGreenRoles, 
 	// the committed coordinates, so jumping earlier buys nothing and risks
 	// reading the old world under its final names.
 	if signals.completed {
-		if signals.metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted {
-			verdict.CompletionSource = completionMetadataFunc
-		} else if signals.immediateRDS {
-			verdict.CompletionSource = completionImmediateRDS
-		} else {
-			verdict.CompletionSource = ""
-		}
+		verdict.CompletionSource = terminalCompletionSource(signals, verdict.CompletionSource, "")
 		return returnToSource(s, verdict, health, completionEvidenceAt(s, signals))
 	}
 	verdict.Target = reloadWriterTarget(s, verdict.Committed)

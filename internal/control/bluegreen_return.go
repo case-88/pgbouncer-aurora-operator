@@ -12,6 +12,21 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
+// terminalCompletionSource keeps a real terminal observation ahead of a
+// prior source and uses the caller's fallback only when this pass has none.
+func terminalCompletionSource(signals blueGreenSignals, current, fallback string) string {
+	switch {
+	case signals.metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted:
+		return completionMetadataFunc
+	case signals.completed && signals.immediateRDS:
+		return completionImmediateRDS
+	case current != "":
+		return current
+	default:
+		return fallback
+	}
+}
+
 // completionEvidenceAt returns only a conclusive, deployment-scoped terminal
 // observation. MetadataFunc is authoritative when available; the one-shot RDS
 // result supplies the timestamp only when that function abstained.
@@ -301,14 +316,11 @@ func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict, health H
 		verdict.Phase = v1alpha1.BlueGreenSettling
 		return verdict
 	}
-	switch {
-	case verdict.CompletionSource == completionSwitchTimeout:
+	if verdict.CompletionSource == completionSwitchTimeout {
 		// The hard deadline already chose the terminal source. Preserve it
 		// after the forced name payload reaches every Pod.
-	case signals.metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted:
-		verdict.CompletionSource = completionMetadataFunc
-	case signals.completed:
-		verdict.CompletionSource = completionImmediateRDS
+	} else {
+		verdict.CompletionSource = terminalCompletionSource(signals, verdict.CompletionSource, "")
 	}
 	verdict.Phase = v1alpha1.BlueGreenSettled
 	verdict.Target = RoleTarget{}
