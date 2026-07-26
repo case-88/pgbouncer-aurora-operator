@@ -4404,8 +4404,10 @@ func TestBlueGreenCanonicalReturnCompletesOnlyAfterBothRoleAcks(t *testing.T) {
 			s.Workloads.Reader = upgradeReadyRole("agent:test", readerAck)
 			verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 			if tc.completed {
-				if verdict.Phase != v1alpha1.BlueGreenCompleted || verdict.ReturnMode != "" || verdict.Source != "" || verdict.Target.Publish || verdict.Reader.Publish {
-					t.Fatalf("both exact role acks must close the durable return: %+v", verdict)
+				if verdict.Phase != v1alpha1.BlueGreenSettled ||
+					verdict.ReturnMode != v1alpha1.BlueGreenReturnReload || verdict.Source == "" ||
+					verdict.Target.Publish || verdict.Reader.Publish {
+					t.Fatalf("both exact role acks must checkpoint the settled return: %+v", verdict)
 				}
 				return
 			}
@@ -4442,7 +4444,7 @@ func TestBlueGreenOneMemberCanonicalReplaySettlesBeforeCompletion(t *testing.T) 
 	s.Workloads.Reader = upgradeReadyRole("agent:test", reader.Desired)
 
 	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Phase != v1alpha1.BlueGreenPhase("Settled") || verdict.Target.Publish || verdict.Reader.Publish {
+	if verdict.Phase != v1alpha1.BlueGreenSettled || verdict.Target.Publish || verdict.Reader.Publish {
 		t.Fatalf("an acked one-member canonical replay must checkpoint Settled without another publish: %+v", verdict)
 	}
 }
@@ -4451,7 +4453,7 @@ func TestBlueGreenOneMemberCanonicalReplaySettlesBeforeCompletion(t *testing.T) 
 // window without revalidating endpoint or monitor facts.
 func TestBlueGreenSettledClosesWithoutRevalidation(t *testing.T) {
 	s := canonicalReturnSnapshot(t)
-	s.Resource.Status.BlueGreen.Phase = v1alpha1.BlueGreenPhase("Settled")
+	s.Resource.Status.BlueGreen.Phase = v1alpha1.BlueGreenSettled
 	s.Resource.Status.BlueGreen.ReturnMode = v1alpha1.BlueGreenReturnReload
 	s.Resource.Status.BlueGreen.Source = "db-1.canonical.example"
 	s.SourceMonitor = observe.MonitorObservation{}
@@ -7791,10 +7793,11 @@ func TestBlueGreenSwitchTimeoutClosesAfterBothNameReturnAcks(t *testing.T) {
 
 			verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
 			if tc.completed {
-				if verdict.Phase != v1alpha1.BlueGreenCompleted ||
+				if verdict.Phase != v1alpha1.BlueGreenSettled ||
 					verdict.CompletionSource != completionSwitchTimeout ||
-					verdict.OwnsWriter || verdict.OwnsReader {
-					t.Fatalf("both exact role acks must close the timeout cleanup: %+v", verdict)
+					!verdict.OwnsWriter || !verdict.OwnsReader ||
+					verdict.Target.Publish || verdict.Reader.Publish {
+					t.Fatalf("both exact role acks must checkpoint the settled timeout cleanup: %+v", verdict)
 				}
 				return
 			}
@@ -7808,16 +7811,28 @@ func TestBlueGreenSwitchTimeoutClosesAfterBothNameReturnAcks(t *testing.T) {
 }
 
 func TestBlueGreenSwitchTimeoutClosesWithoutANameCheckpoint(t *testing.T) {
-	s := servingGreenCoordinateFixture(t)
-	switchedAt := metav1.NewTime(s.Now.Add(-DefaultBlueGreenSwitchTimeout - time.Second))
-	s.Resource.Status.BlueGreen.SwitchedAt = &switchedAt
-	s.Resource.Status.Topology.LastDiscovery = v1alpha1.DiscoveryStatus{}
-	s.Discovery = observe.DiscoveryObservation{}
-	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if verdict.Phase != v1alpha1.BlueGreenCompleted ||
-		verdict.CompletionSource != completionSwitchTimeout ||
-		verdict.OwnsWriter || verdict.OwnsReader {
-		t.Fatalf("the hard deadline must close when no instance-name payload can be built: %+v", verdict)
+	for _, tc := range []struct {
+		name             string
+		completionSource string
+		expect           string
+	}{
+		{name: "deadline is the only terminal fact", expect: completionSwitchTimeout},
+		{name: "observed terminal fact wins", completionSource: completionImmediateRDS, expect: completionImmediateRDS},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := servingGreenCoordinateFixture(t)
+			switchedAt := metav1.NewTime(s.Now.Add(-DefaultBlueGreenSwitchTimeout - time.Second))
+			s.Resource.Status.BlueGreen.SwitchedAt = &switchedAt
+			s.Resource.Status.BlueGreen.CompletionSource = tc.completionSource
+			s.Resource.Status.Topology.LastDiscovery = v1alpha1.DiscoveryStatus{}
+			s.Discovery = observe.DiscoveryObservation{}
+			verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+			if verdict.Phase != v1alpha1.BlueGreenCompleted ||
+				verdict.CompletionSource != tc.expect ||
+				verdict.OwnsWriter || verdict.OwnsReader {
+				t.Fatalf("the hard deadline must close without replacing a real terminal fact: %+v", verdict)
+			}
+		})
 	}
 }
 

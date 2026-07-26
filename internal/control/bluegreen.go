@@ -347,6 +347,9 @@ func terminalBlueGreenCompleted(verdict BlueGreenVerdict) bool {
 // precedence between them.
 func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health HealthVerdict, view observe.BlueGreenObservation, roles blueGreenRoles, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) BlueGreenVerdict {
 	prior := s.Resource.Status.BlueGreen
+	if prior.Phase == v1alpha1.BlueGreenSettled {
+		return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: prior.CompletionSource}
+	}
 	deploymentID := view.DeploymentIdentifier
 	if deploymentID == "" {
 		deploymentID = prior.DeploymentIdentifier
@@ -355,21 +358,18 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	if prior.Source == "" {
 		return startBlueGreen(s, health, view, prior, deploymentID, signals, coordinates)
 	}
-
 	phase := prior.Phase
 	if phase == "" {
 		phase = v1alpha1.BlueGreenHolding
 	}
 	verdict := BlueGreenVerdict{
-		OwnsWriter: true, OwnsReader: true, Reader: keepPublished(s.Published.Reader),
-		Phase: phase, Source: prior.Source,
-		Committed: prior.CommittedCoordinate, ReturnMode: prior.ReturnMode,
-		BlockedReason: prior.BlockedReason, Coordinates: coordinates, Tick: tickWindow,
+		OwnsWriter: true, OwnsReader: true, Reader: keepPublished(s.Published.Reader), Coordinates: coordinates, Tick: tickWindow,
+		Phase: phase, Source: prior.Source, Committed: prior.CommittedCoordinate, ReturnMode: prior.ReturnMode,
+		CompletionSource: prior.CompletionSource, BlockedReason: prior.BlockedReason,
 	}
 	if prior.ConfirmedAt != nil {
 		verdict.ConfirmedAt = prior.ConfirmedAt.Time
-	} else if prior.CommittedCoordinate != "" {
-		// Windows saved before ConfirmedAt use the best durable switch time.
+	} else if prior.CommittedCoordinate != "" { // Old windows use their best durable switch time.
 		verdict.ConfirmedAt = s.Now
 		if prior.SwitchedAt != nil {
 			verdict.ConfirmedAt = prior.SwitchedAt.Time
@@ -381,7 +381,6 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	if verdict.Committed != "" {
 		verdict.CommittedWriter = committedGreenWriter(verdict.Coordinates, verdict.Committed)
 	}
-
 	if signals.failed {
 		return failedWindow(s, verdict, health)
 	}
@@ -390,13 +389,15 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 		switchTimeout = DefaultBlueGreenSwitchTimeout
 	}
 	if !verdict.SwitchedAt.IsZero() && s.Now.Sub(verdict.SwitchedAt) >= switchTimeout {
-		verdict.CompletionSource = completionSwitchTimeout
+		if verdict.CompletionSource == "" {
+			verdict.CompletionSource = completionSwitchTimeout
+		}
 		if verdict.ReturnMode != "" {
 			return continueSourceReturn(s, verdict, health, signals)
 		}
 		writer, reader, _, ok := checkpointReturnTargets(s, health, false)
 		if !ok {
-			return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: completionSwitchTimeout}
+			return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: verdict.CompletionSource}
 		}
 		verdict.Phase = v1alpha1.BlueGreenSettling
 		verdict.ReturnMode = v1alpha1.BlueGreenReturnReload

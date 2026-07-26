@@ -1845,7 +1845,7 @@ func TestAcceptanceBlueGreenSwitchHoldsThroughRestartAndReturns(t *testing.T) {
 	h.setReaderPodAck(reader.DesiredGeneration)
 	h.reconcile("return-acked")
 	status = h.status()
-	if status.BlueGreen.Phase != v1alpha1.BlueGreenPhase("Settled") ||
+	if status.BlueGreen.Phase != v1alpha1.BlueGreenSettled ||
 		status.BlueGreen.Source == "" || status.BlueGreen.ReturnMode != v1alpha1.BlueGreenReturnReload {
 		t.Fatalf("the acked return must checkpoint Settled before closing: %+v", status.BlueGreen)
 	}
@@ -2129,8 +2129,15 @@ func TestAcceptanceBlueGreenAsymmetricSQLRolesSurviveMutationRestartAndCompletio
 	h.reconcile("canonical-return-acked")
 	record("canonical-return-acked")
 	status = h.status()
+	if status.BlueGreen.Phase != v1alpha1.BlueGreenSettled || status.BlueGreen.Source == "" ||
+		status.BlueGreen.ReturnMode != v1alpha1.BlueGreenReturnReload {
+		t.Fatalf("the acked canonical return must checkpoint Settled: %+v", status.BlueGreen)
+	}
+	h.reconcile("close-settled")
+	record("close-settled")
+	status = h.status()
 	if status.BlueGreen.Source != "" || status.BlueGreen.LastCompletedDeploymentIdentifier != "bgd-asymmetric" {
-		t.Fatalf("the acked canonical return must close and latch the deployment: %+v", status.BlueGreen)
+		t.Fatalf("the Settled checkpoint must close and latch the deployment on the next pass: %+v", status.BlueGreen)
 	}
 	// The reader never pause-kills. Its four real set changes are the initial
 	// Green set, one add, the target writer handoff (which also sheds the
@@ -2598,8 +2605,13 @@ func TestAcceptanceSourceReturnRequiresBothSourcesComplete(t *testing.T) {
 	reader, _ := h.publishedDesired("reader")
 	h.setReaderPodAck(reader.DesiredGeneration)
 	h.reconcile("return-acked")
+	if status := h.status().BlueGreen; status.Phase != v1alpha1.BlueGreenSettled ||
+		status.Source == "" || status.ReturnMode != v1alpha1.BlueGreenReturnReload {
+		t.Fatalf("the acked return checkpoints Settled: %+v", status)
+	}
+	h.reconcile("close-settled")
 	if h.status().BlueGreen.Source != "" || h.status().BlueGreen.ReturnMode != "" {
-		t.Fatalf("the acked return closes the window: %+v", h.status().BlueGreen)
+		t.Fatalf("the Settled checkpoint closes the window on the next pass: %+v", h.status().BlueGreen)
 	}
 }
 
@@ -3236,17 +3248,21 @@ func TestAcceptanceBlueGreenFaultFreeReaderWireMovesExactlyTwice(t *testing.T) {
 		t.Fatalf("a fault-free switch is exactly two reader reloads: reloads=%d destructive=%d", readerReloads, readerDestructive)
 	}
 
-	// Exact acks close the window; nothing moves afterwards.
+	// Exact acks checkpoint Settled; the next pass closes without moving a role.
 	writer, _ := h.publishedDesired("writer")
 	h.setWriterPodAck(writer.DesiredGeneration)
 	h.setReaderPodAck(reader.DesiredGeneration)
 	h.reconcile("return-acked")
 	holdStep("return-acked")
-	if h.status().BlueGreen.Source != "" || h.status().BlueGreen.ReturnMode != "" {
-		t.Fatalf("the acked return closes the window: %+v", h.status().BlueGreen)
+	if status := h.status().BlueGreen; status.Phase != v1alpha1.BlueGreenSettled ||
+		status.Source == "" || status.ReturnMode != v1alpha1.BlueGreenReturnReload {
+		t.Fatalf("the acked return checkpoints Settled: %+v", status)
 	}
 	h.reconcile("after-close")
 	holdStep("after-close")
+	if status := h.status().BlueGreen; status.Source != "" || status.ReturnMode != "" {
+		t.Fatalf("the Settled checkpoint closes the window on the next pass: %+v", status)
+	}
 	if readerReloads != 2 || readerDestructive != 0 {
 		t.Fatalf("the whole switch is exactly two reader reloads: reloads=%d destructive=%d", readerReloads, readerDestructive)
 	}

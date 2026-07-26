@@ -564,7 +564,7 @@ const (
 )
 
 // BlueGreenPhase is the blue/green scenario's durable recovery vocabulary.
-// +kubebuilder:validation:Enum=Prepared;Suspected;Confirmed;Switching;SwitchingResume;Holding;Resuming;Waiting;Settling;Completed
+// +kubebuilder:validation:Enum=Prepared;Suspected;Confirmed;Switching;SwitchingResume;Holding;Resuming;Waiting;Settling;Settled;Completed
 type BlueGreenPhase string
 
 const (
@@ -577,6 +577,7 @@ const (
 	BlueGreenResuming        BlueGreenPhase = "Resuming"
 	BlueGreenWaiting         BlueGreenPhase = "Waiting"
 	BlueGreenSettling        BlueGreenPhase = "Settling"
+	BlueGreenSettled         BlueGreenPhase = "Settled"
 	BlueGreenCompleted       BlueGreenPhase = "Completed"
 )
 

@@ -5250,6 +5250,7 @@ spec:
                     - Resuming
                     - Waiting
                     - Settling
+                    - Settled
                     - Completed
                     type: string
                   returnMode:

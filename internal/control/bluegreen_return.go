@@ -148,9 +148,12 @@ func returnReaderTarget(s observe.Snapshot, checkpoint v1alpha1.DiscoveryStatus,
 		}
 	}
 	if !answer.InRecovery {
-		if !unresolved && len(restored) == 0 &&
-			publishedGroupAddress(s, s.Published.Reader.Desired.BackendHosts, answer) {
-			return readerTargetFromHosts(s, nil, writer), true
+		if !unresolved && len(restored) == 0 {
+			target := readerTargetFromHosts(s, nil, writer)
+			if slices.Equal(s.Published.Reader.Desired.BackendHosts, target.Desired.BackendHosts) ||
+				publishedGroupAddress(s, s.Published.Reader.Desired.BackendHosts, answer) {
+				return target, true
+			}
 		}
 		return keepPublished(s.Published.Reader), false
 	}
@@ -307,7 +310,10 @@ func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict, health H
 	case signals.completed:
 		verdict.CompletionSource = completionImmediateRDS
 	}
-	return BlueGreenVerdict{Phase: v1alpha1.BlueGreenCompleted, CompletionSource: verdict.CompletionSource}
+	verdict.Phase = v1alpha1.BlueGreenSettled
+	verdict.Target = RoleTarget{}
+	verdict.Reader = RoleTarget{}
+	return verdict
 }
 
 // publishedDesiredMatches compares routing payloads while excluding generation and negotiated dialect.
