@@ -526,12 +526,13 @@ func TestSchedulerArmedObservationIsOneShot(t *testing.T) {
 			ObservationLaneRequest: observe.ObservationLaneRequest{NotBefore: now},
 			Scope:                  observe.MonitorScopeTargetsOnly,
 			Targets:                map[string]string{"db-2": "db-2.example"},
+			FirstTarget:            "db-2",
 		},
 	})
-	if trigger := s.TakeObservationTrigger(key, now); !trigger.DiscoveryDue || !trigger.TargetDiscoveryDue || !trigger.MonitorDue || trigger.MonitorScope != observe.MonitorScopeTargetsOnly || trigger.MonitorTargets["db-2"] != "db-2.example" {
+	if trigger := s.TakeObservationTrigger(key, now); !trigger.DiscoveryDue || !trigger.TargetDiscoveryDue || !trigger.MonitorDue || trigger.MonitorScope != observe.MonitorScopeTargetsOnly || trigger.MonitorTargets["db-2"] != "db-2.example" || trigger.MonitorFirstTarget != "db-2" {
 		t.Fatalf("armed trigger = %#v", trigger)
 	}
-	if trigger := s.TakeObservationTrigger(key, now); trigger.DiscoveryDue || trigger.TargetDiscoveryDue || trigger.MonitorDue || len(trigger.MonitorTargets) != 0 {
+	if trigger := s.TakeObservationTrigger(key, now); trigger.DiscoveryDue || trigger.TargetDiscoveryDue || trigger.MonitorDue || len(trigger.MonitorTargets) != 0 || trigger.MonitorFirstTarget != "" {
 		t.Fatalf("armed monitor must be consumed once, got %#v", trigger)
 	}
 }

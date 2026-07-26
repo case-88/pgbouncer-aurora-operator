@@ -1453,7 +1453,9 @@ func TestObserveHoldingReturnsAfterWritableCommittedWriter(t *testing.T) {
 
 	done := make(chan greenProbeResult, 1)
 	go func() {
-		done <- (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, planGreenProbes(cr, MonitorScopeFull))
+		plan := planGreenProbes(cr, MonitorScopeFull)
+		plan.first = "green-writer"
+		done <- (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, plan)
 	}()
 	select {
 	case result := <-done:

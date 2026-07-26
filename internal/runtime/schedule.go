@@ -172,7 +172,7 @@ func (s *Scheduler) TakeObservationTrigger(key types.NamespacedName, now time.Ti
 		request.RDSImmediate = observe.RDSImmediateLaneRequest{}
 	}
 	if laneDue(request.Monitor.ObservationLaneRequest, now) {
-		mergeMonitorTrigger(&trigger, request.Monitor.Scope, request.Monitor.Targets)
+		mergeMonitorTrigger(&trigger, request.Monitor.Scope, request.Monitor.Targets, request.Monitor.FirstTarget)
 		request.Monitor = observe.MonitorLaneRequest{}
 	}
 	if request.Any() {
@@ -217,6 +217,9 @@ func (s *Scheduler) ArmObservation(key types.NamespacedName, request observe.Obs
 			}
 		}
 	}
+	if scheduled.Monitor.FirstTarget == "" {
+		scheduled.Monitor.FirstTarget = request.Monitor.FirstTarget
+	}
 	s.observationSchedule[key] = scheduled
 }
 
@@ -231,13 +234,16 @@ func earlierLane(current, candidate observe.ObservationLaneRequest) observe.Obse
 	return current
 }
 
-func mergeMonitorTrigger(trigger *observe.ObservationTrigger, scope observe.MonitorScope, targets map[string]string) {
+func mergeMonitorTrigger(trigger *observe.ObservationTrigger, scope observe.MonitorScope, targets map[string]string, firstTarget string) {
 	if !trigger.MonitorDue {
 		trigger.MonitorScope = scope
 	} else if trigger.MonitorScope != observe.MonitorScopeTargetsOnly || scope != observe.MonitorScopeTargetsOnly {
 		trigger.MonitorScope = observe.MonitorScopeFull
 	}
 	trigger.MonitorDue = true
+	if trigger.MonitorFirstTarget == "" {
+		trigger.MonitorFirstTarget = firstTarget
+	}
 	if len(targets) == 0 {
 		return
 	}

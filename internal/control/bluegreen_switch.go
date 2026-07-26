@@ -187,6 +187,9 @@ func blueGreenObservationRequest(s observe.Snapshot, verdict BlueGreenVerdict) O
 			Scope:                  observe.MonitorScopeFull,
 		},
 	}
+	if verdict.Phase == v1alpha1.BlueGreenHolding {
+		request.Monitor.FirstTarget = verdict.CommittedWriter
+	}
 	if !completionObserved {
 		request.TargetDiscovery = observationLane(s.Now, steadyDiscoveryInterval(s))
 	}

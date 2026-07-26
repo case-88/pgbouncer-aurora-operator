@@ -3555,6 +3555,27 @@ func TestBlueGreenPreparedDeploymentDoesNotOwn(t *testing.T) {
 	}
 }
 
+func TestBlueGreenHoldingProbesCommittedWriterFirst(t *testing.T) {
+	s := writerSnapshot(nil)
+	holding := blueGreenObservationRequest(s, BlueGreenVerdict{
+		Phase:           v1alpha1.BlueGreenHolding,
+		CommittedWriter: "green-writer",
+		Tick:            100 * time.Millisecond,
+	})
+	if holding.Monitor.FirstTarget != "green-writer" {
+		t.Fatalf("Holding first target = %q, want committed writer", holding.Monitor.FirstTarget)
+	}
+
+	resuming := blueGreenObservationRequest(s, BlueGreenVerdict{
+		Phase:           v1alpha1.BlueGreenResuming,
+		CommittedWriter: "green-writer",
+		Tick:            100 * time.Millisecond,
+	})
+	if resuming.Monitor.FirstTarget != "" {
+		t.Fatalf("Resuming first target = %q, want none", resuming.Monitor.FirstTarget)
+	}
+}
+
 func TestBlueGreenFreshCacheProjectsPreparedPhase(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		s.RDS = observe.RDSObservation{

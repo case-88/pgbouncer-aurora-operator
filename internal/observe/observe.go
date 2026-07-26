@@ -157,6 +157,7 @@ type ObservationTrigger struct {
 	RDSImmediateTarget string
 	MonitorScope       MonitorScope
 	MonitorTargets     map[string]string
+	MonitorFirstTarget string
 }
 
 // ObservationLaneRequest schedules one observation lane no earlier than the
@@ -169,8 +170,9 @@ type ObservationLaneRequest struct {
 // direct-monitor lane. Timing remains independent from every SQL/RDS lane.
 type MonitorLaneRequest struct {
 	ObservationLaneRequest
-	Scope   MonitorScope
-	Targets map[string]string
+	Scope       MonitorScope
+	Targets     map[string]string
+	FirstTarget string
 }
 
 // RDSImmediateScope selects the API set for the single immediate RDS lane.
@@ -395,6 +397,7 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	// One green plan per pass: probeGreen and the retained-wire set below
 	// must see the same targets, or pruning would close planned wires.
 	greenPlan := planGreenProbes(cr, trigger.MonitorScope)
+	greenPlan.first = trigger.MonitorFirstTarget
 	greenDone := make(chan greenProbeResult, 1)
 	greenStarted := false
 	if o.Hosts != nil && trigger.MonitorDue {
@@ -448,7 +451,8 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 			// A first immediate observation may supply green coordinates that did
 			// not exist when the parallel lanes started.
 			greenPlan = late
-			green = o.probeGreen(ctx, cr, late)
+			greenPlan.first = trigger.MonitorFirstTarget
+			green = o.probeGreen(ctx, cr, greenPlan)
 		}
 		s.BlueGreenTargetMonitor = green.Monitor
 		s.BlueGreenCoordinateMonitor = green.Coordinates
@@ -1085,6 +1089,7 @@ type greenProbeCoords struct {
 type greenProbePlan struct {
 	probes map[string]greenProbeCoords
 	port   int32
+	first  string
 }
 
 // planGreenProbes pairs each green member's cached verified IP with its DNS
@@ -1207,16 +1212,30 @@ func (o Observer) probeGreen(ctx context.Context, cr *v1alpha1.PgBouncerAurora, 
 		return greenProbeResult{}
 	}
 
-	// Round 1: every cached verified IP, probed together for concurrency.
+	// Holding may name the committed writer as the first active IP. A writable
+	// answer releases control without waiting for reader or replacement rounds.
+	var ipResults MonitorObservation
+	firstChecked := false
+	if coords, ok := plan.probes[plan.first]; ok && coords.ip != "" {
+		ipResults = o.Hosts.Check(ctx, cr, map[string]string{plan.first: coords.ip}, plan.port)
+		firstChecked = true
+		if check, found := ipResults.Hosts[plan.first]; found &&
+			directCoordinateVerified(plan.first, coords.ip, plan.port, check) && !check.ReadOnly && !check.InRecovery {
+			check.AddressVerified = true
+			return greenProbeResult{Monitor: MonitorObservation{Ran: true, Hosts: map[string]HostCheck{plan.first: check}}}
+		}
+	}
+
+	// Round 1: every remaining cached verified IP, probed together.
 	ipTargets := map[string]string{}
 	for name, coords := range plan.probes {
-		if coords.ip != "" {
+		if coords.ip != "" && (!firstChecked || name != plan.first) {
 			ipTargets[name] = coords.ip
 		}
 	}
-	var ipResults MonitorObservation
 	if len(ipTargets) > 0 {
-		ipResults = o.Hosts.Check(ctx, cr, ipTargets, plan.port)
+		remaining := o.Hosts.Check(ctx, cr, ipTargets, plan.port)
+		mergeMonitorObservation(&ipResults, remaining)
 	}
 
 	// A persisted replacement candidate is checked independently from the active

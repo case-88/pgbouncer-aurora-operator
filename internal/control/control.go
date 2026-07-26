@@ -295,6 +295,9 @@ func mergeObservationRequests(requests ...ObservationRequest) ObservationRequest
 				}
 			}
 		}
+		if merged.Monitor.FirstTarget == "" {
+			merged.Monitor.FirstTarget = request.Monitor.FirstTarget
+		}
 	}
 	return merged
 }
