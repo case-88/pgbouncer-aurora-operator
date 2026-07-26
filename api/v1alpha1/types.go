@@ -706,7 +706,8 @@ type FailoverStatus struct {
 // BlueGreenStatus is the durable blue/green recovery record. Phase selects the
 // reducer step; Source, ConfirmedAt, CommittedCoordinate, ReturnMode, and
 // SwitchedAt retain the facts needed to rebuild its payload. SwitchedAt clocks
-// the 30s RESUME give-up.
+// both the 30s RESUME give-up and the overall switch timeout; a target-side
+// writer replacement does not reset it.
 type BlueGreenStatus struct {
 	Phase                             BlueGreenPhase `json:"phase,omitempty"`
 	DeploymentIdentifier              string         `json:"deploymentIdentifier,omitempty"`
