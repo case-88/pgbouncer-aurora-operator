@@ -2778,8 +2778,9 @@ func TestBlueGreenTargetWriterFailoverRetargetsOnceAndSuppressesOrdinaryFailover
 	rebuildCompatibilityMonitor(&s)
 
 	first := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
-	if first.Target.Desired.ApplyMode == contract.ApplyModeSwitch {
-		t.Fatalf("the first target role vote must not switch the writer: %+v", first.Target)
+	if first.Phase != v1alpha1.BlueGreenSettling || !first.SwitchedAt.Equal(previousSwitch.Time) ||
+		!reflect.DeepEqual(first.Target.Desired, s.Published.Writer.Desired) {
+		t.Fatalf("the first target role vote must preserve the serving episode: %+v", first)
 	}
 	s.Resource.Status.BlueGreen = reportBlueGreen(s, first)
 	s.Now = s.Now.Add(2 * time.Second)
@@ -2792,6 +2793,15 @@ func TestBlueGreenTargetWriterFailoverRetargetsOnceAndSuppressesOrdinaryFailover
 	}
 	if blueGreen.Phase != v1alpha1.BlueGreenSwitchingResume || !blueGreen.SwitchedAt.Equal(previousSwitch.Time) {
 		t.Fatalf("a target-side failover must checkpoint a replayable one-shot without extending the window: %+v", blueGreen)
+	}
+	checkpointOnly := s
+	checkpointOnly.Resource = s.Resource.DeepCopy()
+	checkpointOnly.Resource.Status.BlueGreen = reportBlueGreen(s, blueGreen)
+	checkpointOnly.Now = s.Now.Add(100 * time.Millisecond)
+	replayed := DecideBlueGreen(checkpointOnly, DecideEvidence(checkpointOnly), DecideHealth(checkpointOnly))
+	if replayed.Phase != v1alpha1.BlueGreenSwitchingResume || replayed.Target.Desired.ApplyMode != contract.ApplyModeSwitch ||
+		!reflect.DeepEqual(replayed.Target.Desired.BackendHosts, []string{"10.0.1.10"}) || !replayed.SwitchedAt.Equal(previousSwitch.Time) {
+		t.Fatalf("a checkpointed target-side failover must replay the same one-shot: %+v", replayed)
 	}
 	writer := chooseWriter(s, evidence, blueGreen, health)
 	if writer.Phase != v1alpha1.FailoverStable || writer.Target.Publish || !writer.Suppressed {
@@ -7377,6 +7387,9 @@ func TestBlueGreenPreparedWriterReplacementAdvancesCoordinateWithoutPublishing(t
 
 func TestBlueGreenSameNameWriterReplacementSplitBrainHolds(t *testing.T) {
 	s := servingGreenCoordinateFixture(t)
+	previousSwitch := metav1.NewTime(s.Now.Add(-30 * time.Second))
+	s.Resource.Status.BlueGreen.Phase = v1alpha1.BlueGreenSettling
+	s.Resource.Status.BlueGreen.SwitchedAt = &previousSwitch
 	s.Resource.Spec.TopologyPolicy.HealthyThreshold = 1
 	s.Resource.Spec.TopologyPolicy.HealthyAfterSeconds = 0
 	oldWriter := observe.HostCheck{
@@ -7391,6 +7404,8 @@ func TestBlueGreenSameNameWriterReplacementSplitBrainHolds(t *testing.T) {
 
 	decision := Decide(s)
 	if decision.Report.BlueGreen.BlockedReason != blueGreenBlockedSplitBrain ||
+		decision.Report.BlueGreen.Phase != v1alpha1.BlueGreenSettling ||
+		decision.Report.BlueGreen.SwitchedAt == nil || !decision.Report.BlueGreen.SwitchedAt.Equal(&previousSwitch) ||
 		!reflect.DeepEqual(decision.Writer.Desired.BackendHosts, s.Published.Writer.Desired.BackendHosts) {
 		t.Fatalf("same-name writable coordinates must hold the committed writer: writer=%+v bluegreen=%+v", decision.Writer, decision.Report.BlueGreen)
 	}

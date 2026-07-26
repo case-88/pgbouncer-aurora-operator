@@ -416,10 +416,10 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	}
 	if signals.completed {
 		verdict.Coordinates = discardBlueGreenCandidates(verdict.Coordinates)
-		return serveGreen(s, health, roles, verdict, signals)
-	}
-	if changed, ok := changeGreenWriter(s, roles, verdict); ok {
-		return changed
+	} else if verdict.Phase != v1alpha1.BlueGreenResuming { // Finish the saved RESUME before another writer episode.
+		if changed, ok := changeGreenWriter(s, roles, verdict); ok {
+			return changed
+		}
 	}
 	return serveGreen(s, health, roles, verdict, signals)
 }

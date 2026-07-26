@@ -46,8 +46,8 @@ func replayGreenSwitch(s observe.Snapshot, roles blueGreenRoles, verdict BlueGre
 	return verdict
 }
 
-// changeGreenWriter moves only after the old coordinate is durably
-// non-writable and the proposed coordinate is durably healthy and writable.
+// changeGreenWriter moves only after the old coordinate closes and the new
+// coordinate opens. It never extends the original switch deadline.
 func changeGreenWriter(s observe.Snapshot, roles blueGreenRoles, verdict BlueGreenVerdict) (BlueGreenVerdict, bool) {
 	nextWriter, found := targetCoordinateByLabel(verdict.Coordinates, roles.TargetWriter)
 	if roles.TargetWriter == "" || !found {
@@ -75,15 +75,13 @@ func changeGreenWriter(s observe.Snapshot, roles blueGreenRoles, verdict BlueGre
 		if !splitBrain {
 			verdict.BlockedReason = blueGreenBlockedWriterGate
 		}
-		verdict.Target = reloadWriterTarget(s, verdict.Committed)
-		verdict.Reader = holdReaderRoute(s)
-		verdict.Phase = v1alpha1.BlueGreenHolding
+		verdict.Target = keepPublished(s.Published.Writer)
+		verdict.Reader = keepPublished(s.Published.Reader)
 		return verdict, true
 	}
 	if oneShotPending(s.Published.Writer, s.Workloads.Writer) {
 		verdict.Target = keepPublished(s.Published.Writer)
 		verdict.Reader = keepPublished(s.Published.Reader)
-		verdict.Phase = v1alpha1.BlueGreenSwitching
 		return verdict, true
 	}
 
@@ -103,8 +101,7 @@ func changeGreenWriter(s observe.Snapshot, roles blueGreenRoles, verdict BlueGre
 	verdict.CommittedWriter = nextWriter.ObservedLabel
 	verdict.Committed = coordinate
 	verdict.BlockedReason = ""
-	verdict.SwitchedAt = s.Now
-	verdict.Phase = v1alpha1.BlueGreenSwitching
+	verdict.Phase = v1alpha1.BlueGreenSwitchingResume
 	return verdict, true
 }
 
@@ -118,6 +115,11 @@ func serveGreen(s observe.Snapshot, health HealthVerdict, roles blueGreenRoles, 
 	acked := roleWorkloadConverged(s.Published.Writer, s.Workloads.Writer)
 	switch s.Published.Writer.Desired.ApplyMode {
 	case contract.ApplyModeHold:
+		// The checkpoint won; a later probe cannot reopen the spent HOLD.
+		if verdict.Phase == v1alpha1.BlueGreenResuming {
+			verdict.Target = resumeWriterTarget(s, verdict.Committed)
+			return verdict
+		}
 		if !acked {
 			verdict.Target = keepPublished(s.Published.Writer)
 			verdict.Phase = v1alpha1.BlueGreenHolding
