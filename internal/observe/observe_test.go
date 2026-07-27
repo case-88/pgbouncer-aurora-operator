@@ -3202,11 +3202,13 @@ func TestCoordinatorPublishesGreenWriterBeforeBlockedSource(t *testing.T) {
 // Fresh SQL uses its own worker and replays the typed result until checkpoint ack.
 func TestCoordinatorSQLResultDoesNotWaitForDirectWorker(t *testing.T) {
 	uid := types.UID("uid-sql-independent")
+	observedAt := time.Unix(1_752_300_123, 0)
 	directStarted := make(chan struct{})
 	releaseDirect := make(chan struct{})
 	coordinator := NewObservationCoordinator(CoordinatorOptions{
 		DirectWorkers: 1,
 		SQLWorkers:    1,
+		Clock:         func() time.Time { return observedAt },
 		DirectExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, DirectSubscription) HostCheck {
 			close(directStarted)
 			<-releaseDirect
@@ -3227,7 +3229,9 @@ func TestCoordinatorSQLResultDoesNotWaitForDirectWorker(t *testing.T) {
 		return capture.Discovery != nil
 	})
 	replay := coordinator.Capture(uid, time.Now())
-	if capture.Discovery.Writer != "db-2" || !reflect.DeepEqual(replay.Discovery, capture.Discovery) || replay.Token != capture.Token {
+	if capture.Discovery.Writer != "db-2" || capture.Discovery.Source != DiscoverySourceLive ||
+		!capture.Discovery.ObservedAt.Equal(observedAt) ||
+		!reflect.DeepEqual(replay.Discovery, capture.Discovery) || replay.Token != capture.Token {
 		t.Fatalf("typed result did not replay independently: first=%#v replay=%#v", capture, replay)
 	}
 	coordinator.Ack(uid, capture.Token)

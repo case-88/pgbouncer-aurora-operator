@@ -997,6 +997,7 @@ func (c *ObservationCoordinator) storeDirect(task coordinatorDirectTask, check H
 
 // storeSQL retains one typed result until its checkpoint token is acknowledged.
 func (c *ObservationCoordinator) storeSQL(task coordinatorSQLTask, result coordinatorSQLResult) {
+	observedAt := c.options.Clock()
 	c.mu.Lock()
 	state := c.states[task.uid]
 	if state == nil || state.revision != task.revision {
@@ -1012,6 +1013,10 @@ func (c *ObservationCoordinator) storeSQL(task coordinatorSQLTask, result coordi
 	lane.cancel = nil
 	stored := false
 	if result.discovery != nil {
+		result.discovery.Source = DiscoverySourceLive
+		if result.discovery.Err == "" {
+			result.discovery.ObservedAt = observedAt
+		}
 		pending := &coordinatorDiscoveryPending{attempt: task.attempt, result: *result.discovery}
 		if task.lane == coordinatorSQLSource {
 			state.discovery = pending
