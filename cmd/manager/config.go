@@ -24,7 +24,7 @@ type Config struct {
 	MonitorTimeout                        time.Duration
 	MonitorInterval                       time.Duration
 	StatusRefreshInterval                 time.Duration
-	MonitorWorkers                        int
+	MaxWorkers                            int
 	MonitorConnReuse                      int
 	MonitorConnLifetime                   time.Duration
 	BlueGreenMetadataFuncTimeout          time.Duration
@@ -71,8 +71,8 @@ func LoadConfig() (Config, error) {
 		"steady per-CR direct monitor cadence; fast control windows request extra probes")
 	flag.DurationVar(&cfg.StatusRefreshInterval, "status-refresh-interval", web.DefaultRefreshInterval,
 		"status page snapshot cadence: one CR list per tick, also served to the browser as its poll interval")
-	flag.IntVar(&cfg.MonitorWorkers, "monitor-workers", observe.DefaultMonitorWorkers,
-		"operator-wide direct monitor worker count")
+	flag.IntVar(&cfg.MaxWorkers, "max-workers", observe.DefaultMaxWorkers,
+		"worker count for each isolated observation executor")
 	flag.IntVar(&cfg.MonitorConnReuse, "monitor-conn-reuse", observe.DefaultMonitorConnReuse,
 		"probes served by one pooled monitor connection before it reconnects")
 	flag.DurationVar(&cfg.MonitorConnLifetime, "monitor-conn-lifetime", observe.DefaultMonitorConnLifetime,
@@ -138,6 +138,9 @@ func LoadConfig() (Config, error) {
 	}
 	if cfg.BlueGreenMetadataFuncTimeout <= 0 {
 		return Config{}, fmt.Errorf("--bluegreen-metadata-func-timeout must be greater than zero")
+	}
+	if cfg.MaxWorkers <= 0 {
+		return Config{}, fmt.Errorf("--max-workers must be greater than zero")
 	}
 	cfg.LogFormat = format
 	return cfg, nil

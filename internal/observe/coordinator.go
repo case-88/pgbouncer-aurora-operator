@@ -12,12 +12,15 @@ import (
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 )
 
-const coordinatorTickInterval = 10 * time.Millisecond
+const (
+	coordinatorTickInterval  = 10 * time.Millisecond
+	maintenanceEventInterval = time.Second
+)
 
 // CoordinatorOptions supplies executor limits, cadence, clocks, and testable I/O seams.
 type CoordinatorOptions struct {
 	DirectWorkers   int
-	CriticalReserve int
+	CriticalWorkers int
 	SQLWorkers      int
 
 	MonitorInterval              time.Duration
@@ -216,11 +219,14 @@ type coordinatorState struct {
 	targetDiscovery *coordinatorDiscoveryPending
 	metadata        *coordinatorMetadataPending
 
-	nextAttempt   uint64
-	nextSequence  uint64
-	eventVersion  uint64
-	pendingEvent  uint64
-	eventOffering bool
+	nextAttempt    uint64
+	nextSequence   uint64
+	eventVersion   uint64
+	pendingEvent   uint64
+	pendingUrgent  bool
+	eventNotBefore time.Time
+	lastEventAt    time.Time
+	eventOffering  bool
 }
 
 // ObservationCoordinator owns process-local observation work and captured results.
@@ -311,21 +317,16 @@ func (c *ObservationCoordinator) Start(ctx context.Context) error {
 	if directWorkers <= 0 {
 		directWorkers = 1
 	}
-	criticalReserve := c.options.CriticalReserve
-	if criticalReserve < 0 {
-		criticalReserve = 0
-	}
-	// A reserve cannot disable normal maintenance entirely; startup config
-	// validation will reject this shape once the measured defaults are wired.
-	if criticalReserve >= directWorkers {
-		criticalReserve = directWorkers - 1
+	criticalWorkers := c.options.CriticalWorkers
+	if criticalWorkers < 0 {
+		criticalWorkers = 0
 	}
 	sqlWorkers := c.options.SQLWorkers
 	if sqlWorkers <= 0 {
 		sqlWorkers = 1
 	}
 	var workers sync.WaitGroup
-	for range directWorkers - criticalReserve {
+	for range directWorkers {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
@@ -333,7 +334,7 @@ func (c *ObservationCoordinator) Start(ctx context.Context) error {
 			}
 		}()
 	}
-	for range criticalReserve {
+	for range criticalWorkers {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
@@ -686,6 +687,7 @@ func (c *ObservationCoordinator) syncPlan(cr *v1alpha1.PgBouncerAurora, plan Obs
 		state.targetDiscovery = nil
 		state.metadata = nil
 		state.pendingEvent = 0
+		state.pendingUrgent = false
 		state.eventOffering = false
 	}
 	state.key = key
@@ -1081,6 +1083,7 @@ func (c *ObservationCoordinator) storeDirect(task coordinatorDirectTask, check H
 		return
 	}
 	stored := false
+	critical := false
 	discovered := false
 	for _, subscription := range task.subscriptions {
 		direct := state.direct[subscription.Key]
@@ -1097,6 +1100,7 @@ func (c *ObservationCoordinator) storeDirect(task coordinatorDirectTask, check H
 		state.edges = append(state.edges, sample)
 		state.levels[sample.Key] = sample
 		stored = true
+		critical = critical || subscription.Priority > 0
 		if subscription.Key.Coordinate != "dns" || !check.Reachable || check.Address == "" || check.Address == subscription.Endpoint {
 			continue
 		}
@@ -1144,6 +1148,15 @@ func (c *ObservationCoordinator) storeDirect(task coordinatorDirectTask, check H
 	if stored {
 		state.eventVersion++
 		state.pendingEvent = state.eventVersion
+		state.pendingUrgent = state.pendingUrgent || critical
+		if state.pendingUrgent {
+			state.eventNotBefore = time.Time{}
+		} else if state.eventNotBefore.IsZero() {
+			state.eventNotBefore = state.lastEventAt.Add(maintenanceEventInterval)
+			if !state.eventNotBefore.After(observedAt) {
+				state.eventNotBefore = time.Time{}
+			}
+		}
 	}
 	c.mu.Unlock()
 	if discovered {
@@ -1191,6 +1204,8 @@ func (c *ObservationCoordinator) storeSQL(task coordinatorSQLTask, result coordi
 	if stored {
 		state.eventVersion++
 		state.pendingEvent = state.eventVersion
+		state.pendingUrgent = true
+		state.eventNotBefore = time.Time{}
 	}
 	c.mu.Unlock()
 	if stored {
@@ -1206,11 +1221,18 @@ func (c *ObservationCoordinator) offerEvent(uid types.UID) {
 		c.mu.Unlock()
 		return
 	}
+	if !state.eventNotBefore.IsZero() && c.options.Clock().Before(state.eventNotBefore) {
+		c.mu.Unlock()
+		return
+	}
 	version := state.pendingEvent
+	urgent := state.pendingUrgent
+	state.pendingUrgent = false
 	key := state.key
 	sink := c.options.EventSink
 	if sink == nil {
 		state.pendingEvent = 0
+		state.eventNotBefore = time.Time{}
 		c.mu.Unlock()
 		return
 	}
@@ -1220,14 +1242,27 @@ func (c *ObservationCoordinator) offerEvent(uid types.UID) {
 	c.mu.Lock()
 	if state := c.states[uid]; state != nil {
 		state.eventOffering = false
-		if accepted && state.pendingEvent == version {
-			state.pendingEvent = 0
+		if !accepted {
+			state.pendingUrgent = state.pendingUrgent || urgent
+		} else {
+			acceptedAt := c.options.Clock()
+			state.lastEventAt = acceptedAt
+			if state.pendingEvent == version {
+				state.pendingEvent = 0
+				state.pendingUrgent = false
+				state.eventNotBefore = time.Time{}
+			} else if state.pendingUrgent {
+				state.eventNotBefore = time.Time{}
+			} else {
+				state.eventNotBefore = acceptedAt.Add(maintenanceEventInterval)
+			}
 		}
 	}
 	c.mu.Unlock()
 }
 
-// retryPendingEvents reoffers critical or typed results that previously met backpressure.
+// retryPendingEvents reoffers urgent results after backpressure and releases
+// coalesced maintenance results when their per-CR interval has elapsed.
 func (c *ObservationCoordinator) retryPendingEvents() {
 	c.mu.Lock()
 	uids := make([]types.UID, 0)

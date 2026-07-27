@@ -130,6 +130,13 @@ func serveGreen(s observe.Snapshot, health HealthVerdict, roles blueGreenRoles, 
 			verdict.Phase = v1alpha1.BlueGreenHolding
 			return verdict
 		}
+		// The HOLD ack is its own durable recovery boundary. Even when this
+		// snapshot already contains a writable Green sample, RESUME belongs to
+		// the next reconcile reading the saved Holding phase.
+		if verdict.Phase == v1alpha1.BlueGreenSwitching {
+			verdict.Phase = v1alpha1.BlueGreenHolding
+			return verdict
+		}
 		heldFor := s.Now.Sub(verdict.SwitchedAt)
 		resumeTimeout := s.BlueGreenSwitchResumeTimeout
 		if resumeTimeout <= 0 {

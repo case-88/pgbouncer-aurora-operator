@@ -2747,15 +2747,15 @@ func TestCoordinatorPublishesGreenWriterBeforeBlockedSource(t *testing.T) {
 	close(releaseSource)
 }
 
-// Normal saturation cannot consume the worker reserved for a later critical fact.
-func TestCoordinatorCriticalReserveSurvivesNormalSaturation(t *testing.T) {
+// Normal saturation cannot consume the independent executor for a later critical fact.
+func TestCoordinatorCriticalWorkersSurviveNormalSaturation(t *testing.T) {
 	normalStarted := make(chan string, 4)
 	criticalStarted := make(chan struct{}, 1)
 	releaseNormal := make(chan struct{})
 	defer close(releaseNormal)
 	coordinator := NewObservationCoordinator(CoordinatorOptions{
-		DirectWorkers:   4,
-		CriticalReserve: 1,
+		DirectWorkers:   3,
+		CriticalWorkers: 1,
 		DirectExecutor: func(ctx context.Context, _ *v1alpha1.PgBouncerAurora, subscription DirectSubscription) HostCheck {
 			if subscription.Priority > 0 {
 				criticalStarted <- struct{}{}
@@ -2788,7 +2788,7 @@ func TestCoordinatorCriticalReserveSurvivesNormalSaturation(t *testing.T) {
 	}
 	select {
 	case endpoint := <-normalStarted:
-		t.Fatalf("reserved critical worker started normal endpoint %s", endpoint)
+		t.Fatalf("critical-only worker started normal endpoint %s", endpoint)
 	case <-time.After(30 * time.Millisecond):
 	}
 
@@ -2802,6 +2802,147 @@ func TestCoordinatorCriticalReserveSurvivesNormalSaturation(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 		t.Fatal("critical endpoint waited behind saturated normal workers")
 	}
+}
+
+// Stable maintenance probes may update the raw cache at high frequency, but
+// they wake one CR at most once per second. Critical facts bypass that delay.
+func TestCoordinatorCoalescesMaintenanceEventsForOneSecond(t *testing.T) {
+	uid := types.UID("uid-maintenance-events")
+	now := time.Unix(1_752_300_000, 0)
+	var clockMu sync.Mutex
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(delta time.Duration) {
+		clockMu.Lock()
+		now = now.Add(delta)
+		clockMu.Unlock()
+	}
+	events := make(chan struct{}, 4)
+	coordinator := NewObservationCoordinator(CoordinatorOptions{
+		DirectWorkers:   1,
+		MonitorInterval: time.Hour,
+		Clock:           clock,
+		EventSink: func(types.NamespacedName) bool {
+			events <- struct{}{}
+			return true
+		},
+		DirectExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, DirectSubscription) HostCheck {
+			return HostCheck{Reachable: true, Identity: "db-1"}
+		},
+	})
+	startCoordinatorTest(t, coordinator)
+	cr := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "sample", UID: uid}}
+	coordinator.Sync(cr, ObservationPlan{Revision: 1, Direct: []DirectSubscription{{
+		Key:      DirectSubscriptionKey{Lane: DirectLaneSource, Member: "db-1", Coordinate: "instance"},
+		Endpoint: "db-1.example", Port: 5432, Cadence: time.Hour, Revision: 1,
+	}}})
+	select {
+	case <-events:
+	case <-time.After(time.Second):
+		t.Fatal("first maintenance result did not wake reconcile")
+	}
+	first := waitCoordinatorCapture(t, coordinator, uid, func(capture ObservationCapture) bool {
+		return len(capture.DirectEdges) == 1
+	})
+	coordinator.Ack(uid, first.Token)
+
+	advance(100 * time.Millisecond)
+	coordinator.Arm(uid, ObservationRequest{Monitor: MonitorLaneRequest{
+		ObservationLaneRequest: ObservationLaneRequest{NotBefore: clock()}, Scope: MonitorScopeFull,
+	}})
+	wake := waitCoordinatorCapture(t, coordinator, uid, func(capture ObservationCapture) bool {
+		return len(capture.DirectEdges) == 1
+	})
+	defer coordinator.Ack(uid, wake.Token)
+	select {
+	case <-events:
+		t.Fatal("maintenance result bypassed the one-second coalesce boundary")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	advance(900 * time.Millisecond)
+	select {
+	case <-events:
+	case <-time.After(time.Second):
+		t.Fatal("coalesced maintenance event was not delivered at one second")
+	}
+}
+
+func TestCoordinatorCoalescesMaintenanceArrivingDuringEventOffer(t *testing.T) {
+	uid := types.UID("uid-maintenance-event-race")
+	now := time.Unix(1_752_300_000, 0)
+	var clockMu sync.Mutex
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(delta time.Duration) {
+		clockMu.Lock()
+		now = now.Add(delta)
+		clockMu.Unlock()
+	}
+	firstOffer := make(chan struct{})
+	releaseOffer := make(chan struct{})
+	var eventMu sync.Mutex
+	eventCalls := 0
+	coordinator := NewObservationCoordinator(CoordinatorOptions{
+		DirectWorkers:   2,
+		MonitorInterval: time.Hour,
+		Clock:           clock,
+		EventSink: func(types.NamespacedName) bool {
+			eventMu.Lock()
+			eventCalls++
+			call := eventCalls
+			eventMu.Unlock()
+			if call == 1 {
+				close(firstOffer)
+				<-releaseOffer
+			}
+			return true
+		},
+		DirectExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, DirectSubscription) HostCheck {
+			return HostCheck{Reachable: true}
+		},
+	})
+	startCoordinatorTest(t, coordinator)
+	cr := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "sample", UID: uid}}
+	coordinator.Sync(cr, ObservationPlan{Revision: 1, Direct: []DirectSubscription{
+		{Key: DirectSubscriptionKey{Lane: DirectLaneSource, Member: "db-1", Coordinate: "instance"}, Endpoint: "db-1.example", Port: 5432, Cadence: time.Hour, Revision: 1},
+		{Key: DirectSubscriptionKey{Lane: DirectLaneSource, Member: "db-2", Coordinate: "instance"}, Endpoint: "db-2.example", Port: 5432, Cadence: time.Hour, Revision: 1},
+	}})
+	select {
+	case <-firstOffer:
+	case <-time.After(time.Second):
+		t.Fatal("first maintenance event was not offered")
+	}
+	wake := waitCoordinatorCapture(t, coordinator, uid, func(capture ObservationCapture) bool {
+		return len(capture.DirectEdges) == 2
+	})
+	defer coordinator.Ack(uid, wake.Token)
+	close(releaseOffer)
+	time.Sleep(30 * time.Millisecond)
+	eventMu.Lock()
+	if eventCalls != 1 {
+		t.Fatalf("maintenance result raced past coalesce boundary: calls=%d", eventCalls)
+	}
+	eventMu.Unlock()
+
+	advance(time.Second)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		eventMu.Lock()
+		calls := eventCalls
+		eventMu.Unlock()
+		if calls == 2 {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("pending maintenance event was not retried after one second")
 }
 
 // One CR cannot monopolize a priority queue: each CR keeps FIFO while UIDs rotate globally.

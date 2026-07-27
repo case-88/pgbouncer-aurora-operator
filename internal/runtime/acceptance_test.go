@@ -59,6 +59,20 @@ func acceptanceCR() *v1alpha1.PgBouncerAurora {
 	}
 }
 
+func acceptanceCheckpointedCR() *v1alpha1.PgBouncerAurora {
+	cr := acceptanceCR()
+	observedAt := metav1.NewTime(time.Unix(1_752_300_000, 0))
+	cr.Status.Topology = v1alpha1.TopologyStatus{
+		Confidence: "Confirmed", Writer: "db-1", Readers: []string{"db-0", "db-2"},
+		LastDiscovery: v1alpha1.DiscoveryStatus{
+			Writer: "db-1", Readers: []string{"db-0", "db-2"},
+			Endpoints: map[string]string{"db-0": "db-0.example", "db-1": "db-1.example", "db-2": "db-2.example"},
+			Port:      5432, ObservedAt: &observedAt,
+		},
+	}
+	return cr
+}
+
 type acceptanceClock struct {
 	mu  sync.Mutex
 	now time.Time
@@ -73,9 +87,10 @@ func (c *acceptanceClock) Now() time.Time {
 type acceptanceWorld struct {
 	mu sync.Mutex
 
-	discovery observe.DiscoveryObservation
-	direct    map[string]observe.HostCheck
-	immediate observe.RDSObservation
+	discovery  observe.DiscoveryObservation
+	direct     map[string]observe.HostCheck
+	directGate map[string]<-chan struct{}
+	immediate  observe.RDSObservation
 
 	immediateCalls  int
 	immediateScopes []observe.RDSImmediateScope
@@ -86,12 +101,12 @@ func steadyAcceptanceWorld() *acceptanceWorld {
 		discovery: observe.DiscoveryObservation{
 			Ran: true, Writer: "db-1", Readers: []string{"db-0", "db-2"},
 			Endpoints: map[string]string{"db-0": "db-0.example", "db-1": "db-1.example", "db-2": "db-2.example"},
-			Port:      5432,
+			Port:      5432, Endpoint: "sample-cluster.cluster-example", ServerIdentity: "db-1",
 		},
 		direct: map[string]observe.HostCheck{
-			"db-1": {Reachable: true, Identity: "db-1"},
-			"db-0": {Reachable: true, Identity: "db-0", ReadOnly: true, InRecovery: true},
-			"db-2": {Reachable: true, Identity: "db-2", ReadOnly: true, InRecovery: true},
+			"db-1": {Reachable: true, Identity: "db-1", Address: "192.0.2.11", Port: 5432},
+			"db-0": {Reachable: true, Identity: "db-0", Address: "192.0.2.10", Port: 5432, ReadOnly: true, InRecovery: true},
+			"db-2": {Reachable: true, Identity: "db-2", Address: "192.0.2.12", Port: 5432, ReadOnly: true, InRecovery: true},
 		},
 	}
 }
@@ -105,7 +120,17 @@ func (w *acceptanceWorld) sourceDiscovery(context.Context, *v1alpha1.PgBouncerAu
 	return result
 }
 
-func (w *acceptanceWorld) directCheck(_ context.Context, _ *v1alpha1.PgBouncerAurora, subscription observe.DirectSubscription) observe.HostCheck {
+func (w *acceptanceWorld) directCheck(ctx context.Context, _ *v1alpha1.PgBouncerAurora, subscription observe.DirectSubscription) observe.HostCheck {
+	w.mu.Lock()
+	gate := w.directGate[subscription.Key.Member]
+	w.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-ctx.Done():
+			return observe.HostCheck{Err: ctx.Err().Error()}
+		case <-gate:
+		}
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if check, ok := w.direct[subscription.Key.Member]; ok {
@@ -147,13 +172,14 @@ type acceptanceHarness struct {
 	request     ctrl.Request
 }
 
-func newAcceptanceHarness(t *testing.T, cr *v1alpha1.PgBouncerAurora, world *acceptanceWorld) *acceptanceHarness {
+func newAcceptanceHarness(t *testing.T, cr *v1alpha1.PgBouncerAurora, world *acceptanceWorld, objects ...client.Object) *acceptanceHarness {
 	t.Helper()
 	clock := &acceptanceClock{now: time.Unix(1_752_300_000, 0)}
+	objects = append([]client.Object{cr}, objects...)
 	base := fake.NewClientBuilder().
 		WithScheme(acceptanceScheme(t)).
 		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
-		WithObjects(cr).
+		WithObjects(objects...).
 		Build()
 	scheduler := &Scheduler{Client: base, Now: clock.Now}
 	coordinator := observe.NewObservationCoordinator(observe.CoordinatorOptions{
@@ -192,6 +218,24 @@ func newAcceptanceHarness(t *testing.T, cr *v1alpha1.PgBouncerAurora, world *acc
 	return h
 }
 
+func acceptanceDesiredConfigMap(t *testing.T, cr *v1alpha1.PgBouncerAurora, role string, hosts []string) *corev1.ConfigMap {
+	t.Helper()
+	raw, err := contract.EncodeDesired(contract.Desired{
+		DesiredGeneration: 1,
+		Role:              role,
+		BackendHosts:      append([]string(nil), hosts...),
+		BackendPort:       cr.Spec.Discovery.Port,
+		ApplyMode:         contract.ApplyModeReload,
+	})
+	if err != nil {
+		t.Fatalf("encode %s desired: %v", role, err)
+	}
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: cr.Namespace, Name: cr.Name + "-" + role},
+		Data:       map[string]string{contract.DesiredKey: string(raw)},
+	}
+}
+
 // reconcileOnce is exactly one production pump pass. It never drains events.
 func (h *acceptanceHarness) reconcileOnce(step string) error {
 	h.t.Helper()
@@ -222,6 +266,20 @@ func (h *acceptanceHarness) collectAndReconcile(step string) error {
 	return h.reconcileOnce(step)
 }
 
+func (h *acceptanceHarness) awaitCapture(step string, ready func(observe.ObservationCapture) bool) observe.ObservationCapture {
+	h.t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		capture := h.coordinator.Capture(types.UID("uid-sample"), h.clock.Now())
+		if ready(capture) {
+			return capture
+		}
+		time.Sleep(time.Millisecond)
+	}
+	h.t.Fatalf("%s timed out waiting for coordinator capture", step)
+	return observe.ObservationCapture{}
+}
+
 func (h *acceptanceHarness) status() v1alpha1.PgBouncerAuroraStatus {
 	h.t.Helper()
 	cr := &v1alpha1.PgBouncerAurora{}
@@ -244,29 +302,66 @@ func (h *acceptanceHarness) desired(role string) (contract.Desired, bool) {
 	return desired, true
 }
 
-// bootstrapSteady spells out the asynchronous initial sequence. The source
-// discovery event is checkpointed before a later watch registers direct work.
-func (h *acceptanceHarness) bootstrapSteady() {
-	h.t.Helper()
-	if err := h.reconcileOnce("register source plan"); err != nil {
-		h.t.Fatal(err)
+func TestAcceptanceColdBootstrapCheckpointsDiscovery(t *testing.T) {
+	h := newAcceptanceHarness(t, acceptanceCR(), steadyAcceptanceWorld())
+	if err := h.reconcileOnce("register source discovery"); err != nil {
+		t.Fatal(err)
 	}
-	if err := h.collectAndReconcile("checkpoint source discovery"); err != nil {
-		h.t.Fatal(err)
-	}
-	if err := h.reconcileOnce("register direct plan"); err != nil {
-		h.t.Fatal(err)
-	}
-	for _, step := range []string{"direct event 1", "direct event 2", "direct event 3"} {
-		if err := h.collectAndReconcile(step); err != nil {
-			h.t.Fatal(err)
+	var checkpointed observe.ObservationCapture
+	for attempt := 1; attempt <= 3; attempt++ {
+		capture := h.awaitCapture("source discovery", func(capture observe.ObservationCapture) bool {
+			return capture.Discovery != nil && capture.Discovery.Writer == "db-1"
+		})
+		h.awaitEvent("source discovery")
+		if err := h.reconcileOnce("checkpoint source discovery"); err != nil {
+			t.Fatal(err)
 		}
+		if h.status().Topology.LastDiscovery.Writer == "db-1" {
+			checkpointed = capture
+			break
+		}
+	}
+	if checkpointed.Token.DiscoveryAttempt == 0 {
+		t.Fatal("source discovery did not reach a durable checkpoint")
+	}
+	after := h.coordinator.Capture(types.UID("uid-sample"), h.clock.Now())
+	if after.Token.DiscoveryAttempt == checkpointed.Token.DiscoveryAttempt {
+		t.Fatal("checkpointed source discovery replayed after ack")
+	}
+	status := h.status()
+	if status.Topology.LastDiscovery.Writer != "db-1" || status.Topology.Writer != "db-1" ||
+		len(status.Topology.LastDiscovery.Endpoints) != 3 {
+		t.Fatalf("source discovery checkpoint = %+v", status.Topology)
 	}
 }
 
-func TestAcceptanceColdBootstrapConsumesCoordinatorEvents(t *testing.T) {
-	h := newAcceptanceHarness(t, acceptanceCR(), steadyAcceptanceWorld())
-	h.bootstrapSteady()
+func TestAcceptanceCoalescedDirectBatchCrossesRuntimePump(t *testing.T) {
+	h := newAcceptanceHarness(t, acceptanceCheckpointedCR(), steadyAcceptanceWorld())
+	if err := h.reconcileOnce("register direct plan"); err != nil {
+		t.Fatal(err)
+	}
+	var checkpointed observe.ObservationCapture
+	for attempt := 1; attempt <= 3; attempt++ {
+		capture := h.awaitCapture("coalesced direct batch", func(capture observe.ObservationCapture) bool {
+			return len(capture.DirectEdges) >= 3 && capture.Discovery != nil
+		})
+		h.awaitEvent("coalesced direct batch")
+		if err := h.reconcileOnce("checkpoint coalesced direct batch"); err != nil {
+			t.Fatal(err)
+		}
+		if len(h.status().Topology.Health) > 0 {
+			checkpointed = capture
+			break
+		}
+	}
+	if checkpointed.Token.DirectHighWatermark == 0 {
+		t.Fatal("coalesced direct batch did not reach a durable checkpoint")
+	}
+	for _, edge := range h.coordinator.Capture(types.UID("uid-sample"), h.clock.Now()).DirectEdges {
+		if edge.Sequence <= checkpointed.Token.DirectHighWatermark {
+			t.Fatalf("checkpointed direct edge replayed after ack: %#v", edge)
+		}
+	}
 
 	writer, ok := h.desired(contract.RoleWriter)
 	if !ok || !reflect.DeepEqual(writer.BackendHosts, []string{"db-1.example"}) || writer.DesiredGeneration != 1 {
@@ -286,32 +381,22 @@ func TestAcceptanceColdBootstrapConsumesCoordinatorEvents(t *testing.T) {
 
 func TestAcceptanceCheckpointFailureReplaysCapturedEdge(t *testing.T) {
 	world := steadyAcceptanceWorld()
-	h := newAcceptanceHarness(t, acceptanceCR(), world)
-	h.bootstrapSteady()
-
 	world.mu.Lock()
 	world.direct["db-1"] = observe.HostCheck{Err: "connection refused"}
 	world.mu.Unlock()
+	h := newAcceptanceHarness(t, acceptanceCheckpointedCR(), world)
+	if err := h.reconcileOnce("register direct plan"); err != nil {
+		t.Fatal(err)
+	}
 	now := h.clock.Now()
-	h.coordinator.Arm(types.UID("uid-sample"), observe.ObservationRequest{
-		Discovery: observe.ObservationLaneRequest{NotBefore: now},
-		Monitor: observe.MonitorLaneRequest{
-			ObservationLaneRequest: observe.ObservationLaneRequest{NotBefore: now}, Scope: observe.MonitorScopeFull,
-		},
-	})
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		capture := h.coordinator.Capture(types.UID("uid-sample"), now)
+	h.awaitCapture("writer failure", func(capture observe.ObservationCapture) bool {
 		for _, edge := range capture.DirectEdges {
 			if edge.Key.Member == "db-1" && edge.Check.Err != "" {
-				goto captured
+				return true
 			}
 		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatal("writer failure edge was not captured")
-
-captured:
+		return false
+	})
 	h.awaitEvent("checkpoint failure")
 	base := h.reconciler.applyClient()
 	live, ok := base.(client.WithWatch)
@@ -381,41 +466,36 @@ func TestAcceptanceImmediateRDSRefinesOnlyFinalDecision(t *testing.T) {
 			TargetMembers: map[string]observe.RDSInstance{"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, Status: "available"}},
 		},
 	}
-	h := newAcceptanceHarness(t, cr, world)
-	h.bootstrapSteady()
-	stored := &v1alpha1.PgBouncerAurora{}
-	if err := h.client.Get(context.Background(), h.request.NamespacedName, stored); err != nil {
-		t.Fatal(err)
-	}
-	stored.Status.Topology.Health["db-1"] = v1alpha1.InstanceHealthStatus{
-		Phase: v1alpha1.HealthHealthy, FailureStreak: 2, FailingSince: &failingSince, LastObservedAt: &observedAt,
-	}
-	if err := h.client.Status().Update(context.Background(), stored); err != nil {
-		t.Fatal(err)
-	}
+	releaseWriter := make(chan struct{})
 	world.mu.Lock()
 	world.direct["db-1"] = observe.HostCheck{Err: "connection refused"}
+	world.directGate = map[string]<-chan struct{}{"db-1": releaseWriter}
 	world.mu.Unlock()
-	h.coordinator.Arm(types.UID("uid-sample"), observe.ObservationRequest{Monitor: observe.MonitorLaneRequest{
-		ObservationLaneRequest: observe.ObservationLaneRequest{NotBefore: now}, Scope: observe.MonitorScopeFull,
-	}})
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		capture := h.coordinator.Capture(types.UID("uid-sample"), now)
-		for _, edge := range capture.DirectEdges {
-			if edge.Key.Member == "db-1" && edge.Check.Err != "" {
-				h.awaitEvent("same-pass immediate")
-				if err := h.reconcileOnce("same-pass immediate"); err != nil {
-					t.Fatal(err)
-				}
-				goto observed
-			}
-		}
-		time.Sleep(time.Millisecond)
+	h := newAcceptanceHarness(t, cr, world, acceptanceDesiredConfigMap(t, cr, contract.RoleWriter, []string{"db-1.example"}))
+	if err := h.reconcileOnce("register prepared direct plan"); err != nil {
+		t.Fatal(err)
 	}
-	t.Fatal("writer failure edge was not captured")
-
-observed:
+	close(releaseWriter)
+	for attempt := 1; attempt <= 3; attempt++ {
+		h.awaitCapture("prepared writer failure", func(capture observe.ObservationCapture) bool {
+			for _, edge := range capture.DirectEdges {
+				if edge.Key.Member == "db-1" && edge.Check.Err != "" {
+					return true
+				}
+			}
+			return false
+		})
+		h.awaitEvent("same-pass immediate")
+		if err := h.reconcileOnce("same-pass immediate"); err != nil {
+			t.Fatal(err)
+		}
+		world.mu.Lock()
+		calls := world.immediateCalls
+		world.mu.Unlock()
+		if calls > 0 {
+			break
+		}
+	}
 	world.mu.Lock()
 	calls := world.immediateCalls
 	scopes := append([]observe.RDSImmediateScope(nil), world.immediateScopes...)

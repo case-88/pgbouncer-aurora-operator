@@ -1326,13 +1326,11 @@ type MetadataFuncCheck struct {
 	TargetPort     int32
 }
 
-// MonitorObservation is the per-host direct check result.
+// MonitorObservation is a compatibility projection assembled from captured
+// direct samples for coordinate reduction; it never owns probe execution.
 type MonitorObservation struct {
 	Ran   bool
 	Hosts map[string]HostCheck
-	// MetadataFunc is the independent fast-switchover metadata result joined
-	// into the source and compatibility monitor views; nil means not due.
-	MetadataFunc *MetadataFuncCheck
 }
 
 // BlueGreenCoordinateMonitorObservation is the unmerged dual-coordinate view

@@ -69,9 +69,9 @@ spec:
             - --monitor-interval=10s
             - --monitor-timeout=3s
             - --bluegreen-metadata-func-timeout=1s
-            # Temporary global direct-monitor worker count; batch-7 saturation
-            # measurements must fix the production default before deployment.
-            - --monitor-workers=10
+            # Each observation executor gets this full capacity: shared direct,
+            # critical-only direct, and fresh SQL. SQL never shares direct slots.
+            - --max-workers=128
             # Status page snapshot cadence (one CR list per tick; the browser
             # polls at the same interval).
             - --status-refresh-interval=5s

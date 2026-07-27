@@ -15,9 +15,9 @@ import (
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 )
 
-// DefaultMonitorWorkers is temporary until the batch-7 saturation benchmark
-// fixes the operator-wide direct-monitor worker default.
-const DefaultMonitorWorkers = 10
+// DefaultMaxWorkers gives the shared direct, critical-only direct, and fresh
+// SQL executors their independent capacity under broad fan-out.
+const DefaultMaxWorkers = 128
 
 // HostChecks executes one coordinator-owned direct backend probe.
 type HostChecks struct {
