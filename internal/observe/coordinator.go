@@ -1,0 +1,979 @@
+package observe
+
+import (
+	"context"
+	"slices"
+	"sync"
+	"time"
+
+	"k8s.io/apimachinery/pkg/types"
+
+	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+)
+
+const coordinatorTickInterval = 10 * time.Millisecond
+
+// CoordinatorOptions supplies executor limits, cadence, clocks, and testable I/O seams.
+type CoordinatorOptions struct {
+	DirectWorkers   int
+	CriticalReserve int
+	SQLWorkers      int
+
+	MonitorInterval              time.Duration
+	MonitorTimeout               time.Duration
+	DiscoveryInterval            time.Duration
+	DiscoveryTimeout             time.Duration
+	MetadataFuncPreparedInterval time.Duration
+	MetadataFuncWindowInterval   time.Duration
+	MetadataFuncIdleInterval     time.Duration
+	MetadataFuncTimeout          time.Duration
+
+	Clock     func() time.Time
+	EventSink func(types.NamespacedName) bool
+
+	DirectExecutor          func(context.Context, *v1alpha1.PgBouncerAurora, DirectSubscription) HostCheck
+	SourceDiscoveryExecutor func(context.Context, *v1alpha1.PgBouncerAurora) DiscoveryObservation
+	TargetDiscoveryExecutor func(context.Context, *v1alpha1.PgBouncerAurora, TargetDiscoveryTarget) DiscoveryObservation
+	MetadataFuncExecutor    func(context.Context, *v1alpha1.PgBouncerAurora) *MetadataFuncCheck
+}
+
+// ObservationPlan is one CR UID's revision-fenced direct and fresh-SQL work.
+type ObservationPlan struct {
+	Revision uint64
+	Direct   []DirectSubscription
+
+	SourceDiscovery bool
+	TargetDiscovery *TargetDiscoveryTarget
+	MetadataFunc    bool
+	MetadataCadence time.Duration
+}
+
+// DirectSubscriptionKey identifies a semantic lane independently from its wire.
+type DirectSubscriptionKey struct {
+	Lane       string
+	Member     string
+	Coordinate string
+}
+
+// DirectSubscription binds one semantic key to one physical probe target.
+type DirectSubscription struct {
+	Key              DirectSubscriptionKey
+	Endpoint         string
+	Port             int32
+	ExpectedIdentity string
+	Cadence          time.Duration
+	Priority         int
+	Revision         uint64
+}
+
+// DirectSample is one completed raw probe result in coordinator sequence order.
+type DirectSample struct {
+	Key        DirectSubscriptionKey
+	Endpoint   string
+	Port       int32
+	Sequence   uint64
+	Revision   uint64
+	StartedAt  time.Time
+	ObservedAt time.Time
+	Check      HostCheck
+}
+
+// DirectLevelView contains only fresh samples from the current plan revision.
+type DirectLevelView struct {
+	Revision uint64
+	Samples  map[DirectSubscriptionKey]DirectSample
+}
+
+// ObservationCapture is an immutable view of completed direct and SQL facts.
+type ObservationCapture struct {
+	DirectEdges     []DirectSample
+	DirectLevels    DirectLevelView
+	Discovery       *DiscoveryObservation
+	TargetDiscovery *DiscoveryObservation
+	MetadataFunc    *MetadataFuncCheck
+	Token           ObservationToken
+}
+
+// ObservationToken identifies exactly which captured facts reached a checkpoint.
+type ObservationToken struct {
+	DirectHighWatermark    uint64
+	DiscoveryAttempt       uint64
+	TargetDiscoveryAttempt uint64
+	MetadataFuncAttempt    uint64
+}
+
+type coordinatorDirectState struct {
+	subscription DirectSubscription
+	queued       bool
+	inFlight     bool
+	attempt      uint64
+	lastStarted  time.Time
+	cancel       context.CancelFunc
+}
+
+type coordinatorDirectTask struct {
+	uid          types.UID
+	revision     uint64
+	attempt      uint64
+	cr           *v1alpha1.PgBouncerAurora
+	subscription DirectSubscription
+}
+
+type coordinatorSQLLane uint8
+
+const (
+	coordinatorSQLSource coordinatorSQLLane = iota + 1
+	coordinatorSQLTarget
+	coordinatorSQLMetadata
+)
+
+type coordinatorSQLState struct {
+	queued      bool
+	inFlight    bool
+	attempt     uint64
+	lastStarted time.Time
+	cancel      context.CancelFunc
+}
+
+type coordinatorSQLTask struct {
+	uid      types.UID
+	revision uint64
+	attempt  uint64
+	lane     coordinatorSQLLane
+	cr       *v1alpha1.PgBouncerAurora
+	target   TargetDiscoveryTarget
+}
+
+type coordinatorSQLResult struct {
+	discovery *DiscoveryObservation
+	metadata  *MetadataFuncCheck
+}
+
+type coordinatorDiscoveryPending struct {
+	attempt uint64
+	result  DiscoveryObservation
+}
+
+type coordinatorMetadataPending struct {
+	attempt uint64
+	result  MetadataFuncCheck
+}
+
+type coordinatorState struct {
+	key       types.NamespacedName
+	cr        *v1alpha1.PgBouncerAurora
+	plan      ObservationPlan
+	revision  uint64
+	suspended bool
+	armed     ObservationRequest
+
+	direct map[DirectSubscriptionKey]*coordinatorDirectState
+	levels map[DirectSubscriptionKey]DirectSample
+	edges  []DirectSample
+	sql    map[coordinatorSQLLane]*coordinatorSQLState
+
+	discovery       *coordinatorDiscoveryPending
+	targetDiscovery *coordinatorDiscoveryPending
+	metadata        *coordinatorMetadataPending
+
+	nextAttempt   uint64
+	nextSequence  uint64
+	eventVersion  uint64
+	pendingEvent  uint64
+	eventOffering bool
+}
+
+// ObservationCoordinator owns process-local observation work and captured results.
+type ObservationCoordinator struct {
+	mu      sync.Mutex
+	options CoordinatorOptions
+	states  map[types.UID]*coordinatorState
+	keys    map[types.NamespacedName]types.UID
+
+	directCritical []coordinatorDirectTask
+	directNormal   []coordinatorDirectTask
+	sqlQueue       []coordinatorSQLTask
+	directWake     chan struct{}
+	sqlWake        chan struct{}
+}
+
+// NewObservationCoordinator creates a dormant coordinator with no production wiring.
+func NewObservationCoordinator(options CoordinatorOptions) *ObservationCoordinator {
+	if options.Clock == nil {
+		options.Clock = time.Now
+	}
+	return &ObservationCoordinator{
+		options:    options,
+		states:     map[types.UID]*coordinatorState{},
+		keys:       map[types.NamespacedName]types.UID{},
+		directWake: make(chan struct{}, 1),
+		sqlWake:    make(chan struct{}, 1),
+	}
+}
+
+// NeedLeaderElection keeps observation workers on the elected manager only.
+func (*ObservationCoordinator) NeedLeaderElection() bool {
+	return true
+}
+
+// Start dispatches registered work until the manager context stops.
+func (c *ObservationCoordinator) Start(ctx context.Context) error {
+	directWorkers := c.options.DirectWorkers
+	if directWorkers <= 0 {
+		directWorkers = 1
+	}
+	sqlWorkers := c.options.SQLWorkers
+	if sqlWorkers <= 0 {
+		sqlWorkers = 1
+	}
+	var workers sync.WaitGroup
+	for range directWorkers {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for c.dispatchDirect(ctx) {
+			}
+		}()
+	}
+	for range sqlWorkers {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for c.dispatchSQL(ctx) {
+			}
+		}()
+	}
+
+	ticker := time.NewTicker(coordinatorTickInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			c.mu.Lock()
+			for _, state := range c.states {
+				for _, direct := range state.direct {
+					if direct.cancel != nil {
+						direct.cancel()
+					}
+				}
+				for _, lane := range state.sql {
+					if lane.cancel != nil {
+						lane.cancel()
+					}
+				}
+			}
+			c.mu.Unlock()
+			workers.Wait()
+			return nil
+		case <-ticker.C:
+			c.mu.Lock()
+			uids := make([]types.UID, 0, len(c.states))
+			for uid := range c.states {
+				uids = append(uids, uid)
+			}
+			c.mu.Unlock()
+			for _, uid := range uids {
+				c.enqueueDirect(uid)
+				c.enqueueSQL(uid)
+			}
+			c.retryPendingEvents()
+		}
+	}
+}
+
+// Sync registers or replaces one UID's revision-fenced observation plan.
+func (c *ObservationCoordinator) Sync(cr *v1alpha1.PgBouncerAurora, plan ObservationPlan) {
+	if cr == nil || cr.UID == "" {
+		return
+	}
+	c.syncPlan(cr, plan)
+	c.enqueueDirect(cr.UID)
+	c.enqueueSQL(cr.UID)
+}
+
+// Arm merges future non-RDS lane requests into an existing plan.
+func (c *ObservationCoordinator) Arm(uid types.UID, request ObservationRequest) {
+	c.mu.Lock()
+	state := c.states[uid]
+	if state == nil {
+		c.mu.Unlock()
+		return
+	}
+	if state.armed.Discovery.NotBefore.IsZero() ||
+		(!request.Discovery.NotBefore.IsZero() && request.Discovery.NotBefore.Before(state.armed.Discovery.NotBefore)) {
+		state.armed.Discovery = request.Discovery
+	}
+	if state.armed.TargetDiscovery.NotBefore.IsZero() ||
+		(!request.TargetDiscovery.NotBefore.IsZero() && request.TargetDiscovery.NotBefore.Before(state.armed.TargetDiscovery.NotBefore)) {
+		state.armed.TargetDiscovery = request.TargetDiscovery
+	}
+	if state.armed.Monitor.NotBefore.IsZero() ||
+		(!request.Monitor.NotBefore.IsZero() && request.Monitor.NotBefore.Before(state.armed.Monitor.NotBefore)) {
+		state.armed.Monitor.ObservationLaneRequest = request.Monitor.ObservationLaneRequest
+	}
+	if !request.Monitor.NotBefore.IsZero() {
+		if state.armed.Monitor.Scope == "" {
+			state.armed.Monitor.Scope = request.Monitor.Scope
+		} else if state.armed.Monitor.Scope != MonitorScopeTargetsOnly || request.Monitor.Scope != MonitorScopeTargetsOnly {
+			state.armed.Monitor.Scope = MonitorScopeFull
+		}
+	}
+	if len(request.Monitor.Targets) > 0 {
+		if state.armed.Monitor.Targets == nil {
+			state.armed.Monitor.Targets = map[string]string{}
+		}
+		for name, endpoint := range request.Monitor.Targets {
+			state.armed.Monitor.Targets[name] = endpoint
+		}
+	}
+	if request.Monitor.FirstTarget != "" {
+		state.armed.Monitor.FirstTarget = request.Monitor.FirstTarget
+	}
+	c.mu.Unlock()
+	c.enqueueDirect(uid)
+	c.enqueueSQL(uid)
+}
+
+// Capture copies completed current-revision facts without waiting for I/O.
+func (c *ObservationCoordinator) Capture(uid types.UID, now time.Time) ObservationCapture {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.captureLocked(uid, now)
+}
+
+// Ack removes only facts included in a successfully checkpointed capture.
+func (c *ObservationCoordinator) Ack(uid types.UID, token ObservationToken) {
+	c.mu.Lock()
+	c.ackLocked(uid, token)
+	c.mu.Unlock()
+	c.enqueueSQL(uid)
+}
+
+// Forget removes one UID's plan, work, cache, and pending results.
+func (c *ObservationCoordinator) Forget(uid types.UID) {
+	c.mu.Lock()
+	state := c.states[uid]
+	if state != nil {
+		for _, direct := range state.direct {
+			if direct.cancel != nil {
+				direct.cancel()
+			}
+		}
+		for _, lane := range state.sql {
+			if lane.cancel != nil {
+				lane.cancel()
+			}
+		}
+		if c.keys[state.key] == uid {
+			delete(c.keys, state.key)
+		}
+		delete(c.states, uid)
+	}
+	c.directCritical = slices.DeleteFunc(c.directCritical, func(task coordinatorDirectTask) bool { return task.uid == uid })
+	c.directNormal = slices.DeleteFunc(c.directNormal, func(task coordinatorDirectTask) bool { return task.uid == uid })
+	c.sqlQueue = slices.DeleteFunc(c.sqlQueue, func(task coordinatorSQLTask) bool { return task.uid == uid })
+	c.mu.Unlock()
+}
+
+// ForgetKey resolves the current UID before applying the destructive cleanup boundary.
+func (c *ObservationCoordinator) ForgetKey(key types.NamespacedName) {
+	c.mu.Lock()
+	uid := c.keys[key]
+	c.mu.Unlock()
+	if uid != "" {
+		c.Forget(uid)
+	}
+}
+
+// Retain removes only UIDs confirmed absent from the current API list.
+func (c *ObservationCoordinator) Retain(current map[types.UID]bool) {
+	c.mu.Lock()
+	forgotten := make([]types.UID, 0)
+	for uid := range c.states {
+		if !current[uid] {
+			forgotten = append(forgotten, uid)
+		}
+	}
+	c.mu.Unlock()
+	for _, uid := range forgotten {
+		c.Forget(uid)
+	}
+}
+
+// Suspend cancels queued and in-flight work while preserving captured state.
+func (c *ObservationCoordinator) Suspend(uid types.UID) {
+	c.mu.Lock()
+	state := c.states[uid]
+	if state != nil && !state.suspended {
+		state.suspended = true
+		for _, direct := range state.direct {
+			state.nextAttempt++
+			direct.attempt = state.nextAttempt
+			direct.queued = false
+			direct.inFlight = false
+			if direct.cancel != nil {
+				direct.cancel()
+			}
+			direct.cancel = nil
+		}
+		for _, lane := range state.sql {
+			state.nextAttempt++
+			lane.attempt = state.nextAttempt
+			lane.queued = false
+			lane.inFlight = false
+			if lane.cancel != nil {
+				lane.cancel()
+			}
+			lane.cancel = nil
+		}
+		c.directCritical = slices.DeleteFunc(c.directCritical, func(task coordinatorDirectTask) bool { return task.uid == uid })
+		c.directNormal = slices.DeleteFunc(c.directNormal, func(task coordinatorDirectTask) bool { return task.uid == uid })
+		c.sqlQueue = slices.DeleteFunc(c.sqlQueue, func(task coordinatorSQLTask) bool { return task.uid == uid })
+	}
+	c.mu.Unlock()
+}
+
+// Resume makes the preserved plan immediately eligible after claim recovery.
+func (c *ObservationCoordinator) Resume(uid types.UID) {
+	c.mu.Lock()
+	state := c.states[uid]
+	if state != nil && state.suspended {
+		state.suspended = false
+		for _, direct := range state.direct {
+			direct.lastStarted = time.Time{}
+		}
+		for _, lane := range state.sql {
+			lane.lastStarted = time.Time{}
+		}
+	}
+	c.mu.Unlock()
+	c.enqueueDirect(uid)
+	c.enqueueSQL(uid)
+}
+
+// syncPlan replaces stale revision state and preserves matching current tasks.
+func (c *ObservationCoordinator) syncPlan(cr *v1alpha1.PgBouncerAurora, plan ObservationPlan) {
+	uid := cr.UID
+	key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if oldUID := c.keys[key]; oldUID != "" && oldUID != uid {
+		if old := c.states[oldUID]; old != nil {
+			for _, direct := range old.direct {
+				if direct.cancel != nil {
+					direct.cancel()
+				}
+			}
+			for _, lane := range old.sql {
+				if lane.cancel != nil {
+					lane.cancel()
+				}
+			}
+			delete(c.states, oldUID)
+		}
+		c.directCritical = slices.DeleteFunc(c.directCritical, func(task coordinatorDirectTask) bool { return task.uid == oldUID })
+		c.directNormal = slices.DeleteFunc(c.directNormal, func(task coordinatorDirectTask) bool { return task.uid == oldUID })
+		c.sqlQueue = slices.DeleteFunc(c.sqlQueue, func(task coordinatorSQLTask) bool { return task.uid == oldUID })
+	}
+	state := c.states[uid]
+	if state == nil {
+		state = &coordinatorState{
+			key: key, direct: map[DirectSubscriptionKey]*coordinatorDirectState{},
+			levels: map[DirectSubscriptionKey]DirectSample{}, sql: map[coordinatorSQLLane]*coordinatorSQLState{},
+		}
+		c.states[uid] = state
+	}
+	if state.revision != plan.Revision {
+		for _, direct := range state.direct {
+			if direct.cancel != nil {
+				direct.cancel()
+			}
+		}
+		for _, lane := range state.sql {
+			if lane.cancel != nil {
+				lane.cancel()
+			}
+		}
+		state.direct = map[DirectSubscriptionKey]*coordinatorDirectState{}
+		state.levels = map[DirectSubscriptionKey]DirectSample{}
+		state.edges = nil
+		state.sql = map[coordinatorSQLLane]*coordinatorSQLState{}
+		state.discovery = nil
+		state.targetDiscovery = nil
+		state.metadata = nil
+		state.pendingEvent = 0
+		state.eventOffering = false
+	}
+	state.key = key
+	state.cr = cr.DeepCopy()
+	state.plan = plan
+	state.plan.Direct = append([]DirectSubscription(nil), plan.Direct...)
+	if plan.TargetDiscovery != nil {
+		target := *plan.TargetDiscovery
+		state.plan.TargetDiscovery = &target
+	}
+	state.revision = plan.Revision
+	c.keys[key] = uid
+
+	next := make(map[DirectSubscriptionKey]*coordinatorDirectState, len(plan.Direct))
+	for _, subscription := range plan.Direct {
+		if subscription.Revision == 0 {
+			subscription.Revision = plan.Revision
+		}
+		current := state.direct[subscription.Key]
+		if current != nil && current.subscription.Endpoint == subscription.Endpoint &&
+			current.subscription.Port == subscription.Port && current.subscription.Revision == subscription.Revision {
+			current.subscription = subscription
+			next[subscription.Key] = current
+			continue
+		}
+		if current != nil && current.cancel != nil {
+			current.cancel()
+		}
+		delete(state.levels, subscription.Key)
+		next[subscription.Key] = &coordinatorDirectState{subscription: subscription}
+	}
+	for key, current := range state.direct {
+		if next[key] == nil {
+			if current.cancel != nil {
+				current.cancel()
+			}
+			delete(state.levels, key)
+		}
+	}
+	state.direct = next
+	for _, lane := range []coordinatorSQLLane{coordinatorSQLSource, coordinatorSQLTarget, coordinatorSQLMetadata} {
+		if state.sql[lane] == nil {
+			state.sql[lane] = &coordinatorSQLState{}
+		}
+	}
+}
+
+// enqueueDirect queues each due semantic subscription without fabricating a result.
+func (c *ObservationCoordinator) enqueueDirect(uid types.UID) {
+	now := c.options.Clock()
+	queued := 0
+	c.mu.Lock()
+	state := c.states[uid]
+	if state == nil || state.suspended {
+		c.mu.Unlock()
+		return
+	}
+	force := !state.armed.Monitor.NotBefore.IsZero() && !state.armed.Monitor.NotBefore.After(now)
+	for _, direct := range state.direct {
+		if direct.queued || direct.inFlight {
+			continue
+		}
+		cadence := direct.subscription.Cadence
+		if !force && !direct.lastStarted.IsZero() && (cadence <= 0 || now.Sub(direct.lastStarted) < cadence) {
+			continue
+		}
+		state.nextAttempt++
+		direct.attempt = state.nextAttempt
+		direct.queued = true
+		task := coordinatorDirectTask{
+			uid: uid, revision: state.revision, attempt: direct.attempt,
+			cr: state.cr.DeepCopy(), subscription: direct.subscription,
+		}
+		if direct.subscription.Priority > 0 {
+			c.directCritical = append(c.directCritical, task)
+		} else {
+			c.directNormal = append(c.directNormal, task)
+		}
+		queued++
+	}
+	if force && queued > 0 {
+		state.armed.Monitor = MonitorLaneRequest{}
+	}
+	c.mu.Unlock()
+	for range queued {
+		select {
+		case c.directWake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// enqueueSQL queues one due attempt per enabled SQL lane.
+func (c *ObservationCoordinator) enqueueSQL(uid types.UID) {
+	now := c.options.Clock()
+	queued := 0
+	queuedSource := false
+	queuedTarget := false
+	c.mu.Lock()
+	state := c.states[uid]
+	if state == nil || state.suspended {
+		c.mu.Unlock()
+		return
+	}
+	for _, lane := range []coordinatorSQLLane{coordinatorSQLSource, coordinatorSQLTarget, coordinatorSQLMetadata} {
+		sql := state.sql[lane]
+		if sql == nil || sql.queued || sql.inFlight {
+			continue
+		}
+		enabled := false
+		cadence := c.options.DiscoveryInterval
+		forced := false
+		switch lane {
+		case coordinatorSQLSource:
+			enabled = state.plan.SourceDiscovery && c.options.SourceDiscoveryExecutor != nil && state.discovery == nil
+			forced = !state.armed.Discovery.NotBefore.IsZero() && !state.armed.Discovery.NotBefore.After(now)
+		case coordinatorSQLTarget:
+			enabled = state.plan.TargetDiscovery != nil && c.options.TargetDiscoveryExecutor != nil && state.targetDiscovery == nil
+			forced = !state.armed.TargetDiscovery.NotBefore.IsZero() && !state.armed.TargetDiscovery.NotBefore.After(now)
+		case coordinatorSQLMetadata:
+			enabled = state.plan.MetadataFunc && c.options.MetadataFuncExecutor != nil && state.metadata == nil
+			cadence = state.plan.MetadataCadence
+		}
+		if !enabled || (!forced && !sql.lastStarted.IsZero() && (cadence <= 0 || now.Sub(sql.lastStarted) < cadence)) {
+			continue
+		}
+		state.nextAttempt++
+		sql.attempt = state.nextAttempt
+		sql.queued = true
+		task := coordinatorSQLTask{uid: uid, revision: state.revision, attempt: sql.attempt, lane: lane, cr: state.cr.DeepCopy()}
+		if state.plan.TargetDiscovery != nil {
+			task.target = *state.plan.TargetDiscovery
+		}
+		c.sqlQueue = append(c.sqlQueue, task)
+		queued++
+		queuedSource = queuedSource || lane == coordinatorSQLSource
+		queuedTarget = queuedTarget || lane == coordinatorSQLTarget
+	}
+	if queuedSource && !state.armed.Discovery.NotBefore.IsZero() && !state.armed.Discovery.NotBefore.After(now) {
+		state.armed.Discovery = ObservationLaneRequest{}
+	}
+	if queuedTarget && !state.armed.TargetDiscovery.NotBefore.IsZero() && !state.armed.TargetDiscovery.NotBefore.After(now) {
+		state.armed.TargetDiscovery = ObservationLaneRequest{}
+	}
+	c.mu.Unlock()
+	for range queued {
+		select {
+		case c.sqlWake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// dispatchDirect executes one queued raw probe and stores only current attempts.
+func (c *ObservationCoordinator) dispatchDirect(ctx context.Context) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-c.directWake:
+	}
+	c.mu.Lock()
+	var task coordinatorDirectTask
+	if len(c.directCritical) > 0 {
+		task = c.directCritical[0]
+		c.directCritical = c.directCritical[1:]
+	} else if len(c.directNormal) > 0 {
+		task = c.directNormal[0]
+		c.directNormal = c.directNormal[1:]
+	} else {
+		c.mu.Unlock()
+		return true
+	}
+	if len(c.directCritical)+len(c.directNormal) > 0 {
+		select {
+		case c.directWake <- struct{}{}:
+		default:
+		}
+	}
+	state := c.states[task.uid]
+	var direct *coordinatorDirectState
+	if state != nil {
+		direct = state.direct[task.subscription.Key]
+	}
+	if state == nil || state.suspended || state.revision != task.revision || direct == nil ||
+		direct.attempt != task.attempt || !direct.queued {
+		c.mu.Unlock()
+		return true
+	}
+	direct.queued = false
+	direct.inFlight = true
+	direct.lastStarted = c.options.Clock()
+	runCtx, cancel := context.WithCancel(ctx)
+	direct.cancel = cancel
+	executor := c.options.DirectExecutor
+	started := direct.lastStarted
+	c.mu.Unlock()
+	if executor == nil {
+		cancel()
+		c.mu.Lock()
+		if state := c.states[task.uid]; state != nil && state.revision == task.revision {
+			if direct := state.direct[task.subscription.Key]; direct != nil && direct.attempt == task.attempt {
+				direct.inFlight = false
+				direct.cancel = nil
+			}
+		}
+		c.mu.Unlock()
+		return true
+	}
+	if c.options.MonitorTimeout > 0 {
+		var timeoutCancel context.CancelFunc
+		runCtx, timeoutCancel = context.WithTimeout(runCtx, c.options.MonitorTimeout)
+		defer timeoutCancel()
+	}
+	check := executor(runCtx, task.cr, task.subscription)
+	cancel()
+	c.storeDirect(task, check, started, c.options.Clock())
+	return true
+}
+
+// dispatchSQL executes one fresh SQL attempt without sharing direct workers.
+func (c *ObservationCoordinator) dispatchSQL(ctx context.Context) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-c.sqlWake:
+	}
+	c.mu.Lock()
+	if len(c.sqlQueue) == 0 {
+		c.mu.Unlock()
+		return true
+	}
+	task := c.sqlQueue[0]
+	c.sqlQueue = c.sqlQueue[1:]
+	if len(c.sqlQueue) > 0 {
+		select {
+		case c.sqlWake <- struct{}{}:
+		default:
+		}
+	}
+	state := c.states[task.uid]
+	var lane *coordinatorSQLState
+	if state != nil {
+		lane = state.sql[task.lane]
+	}
+	if state == nil || state.suspended || state.revision != task.revision || lane == nil ||
+		lane.attempt != task.attempt || !lane.queued {
+		c.mu.Unlock()
+		return true
+	}
+	lane.queued = false
+	lane.inFlight = true
+	lane.lastStarted = c.options.Clock()
+	runCtx, cancel := context.WithCancel(ctx)
+	lane.cancel = cancel
+	timeout := c.options.DiscoveryTimeout
+	if task.lane == coordinatorSQLMetadata {
+		timeout = c.options.MetadataFuncTimeout
+	}
+	c.mu.Unlock()
+	if timeout > 0 {
+		var timeoutCancel context.CancelFunc
+		runCtx, timeoutCancel = context.WithTimeout(runCtx, timeout)
+		defer timeoutCancel()
+	}
+	result := coordinatorSQLResult{}
+	switch task.lane {
+	case coordinatorSQLSource:
+		if c.options.SourceDiscoveryExecutor != nil {
+			observed := c.options.SourceDiscoveryExecutor(runCtx, task.cr)
+			result.discovery = &observed
+		}
+	case coordinatorSQLTarget:
+		if c.options.TargetDiscoveryExecutor != nil {
+			observed := c.options.TargetDiscoveryExecutor(runCtx, task.cr, task.target)
+			result.discovery = &observed
+		}
+	case coordinatorSQLMetadata:
+		if c.options.MetadataFuncExecutor != nil {
+			result.metadata = c.options.MetadataFuncExecutor(runCtx, task.cr)
+		}
+	}
+	cancel()
+	c.storeSQL(task, result)
+	return true
+}
+
+// storeDirect appends one accepted sample to both edge and latest-level views.
+func (c *ObservationCoordinator) storeDirect(task coordinatorDirectTask, check HostCheck, startedAt, observedAt time.Time) {
+	c.mu.Lock()
+	state := c.states[task.uid]
+	if state == nil || state.revision != task.revision {
+		c.mu.Unlock()
+		return
+	}
+	direct := state.direct[task.subscription.Key]
+	if direct == nil || direct.attempt != task.attempt || !direct.inFlight {
+		c.mu.Unlock()
+		return
+	}
+	direct.inFlight = false
+	direct.cancel = nil
+	state.nextSequence++
+	sample := DirectSample{
+		Key: task.subscription.Key, Endpoint: task.subscription.Endpoint, Port: task.subscription.Port,
+		Sequence: state.nextSequence, Revision: task.revision, StartedAt: startedAt, ObservedAt: observedAt, Check: check,
+	}
+	state.edges = append(state.edges, sample)
+	state.levels[sample.Key] = sample
+	state.eventVersion++
+	state.pendingEvent = state.eventVersion
+	c.mu.Unlock()
+	c.offerEvent(task.uid)
+}
+
+// storeSQL retains one typed result until its checkpoint token is acknowledged.
+func (c *ObservationCoordinator) storeSQL(task coordinatorSQLTask, result coordinatorSQLResult) {
+	c.mu.Lock()
+	state := c.states[task.uid]
+	if state == nil || state.revision != task.revision {
+		c.mu.Unlock()
+		return
+	}
+	lane := state.sql[task.lane]
+	if lane == nil || lane.attempt != task.attempt || !lane.inFlight {
+		c.mu.Unlock()
+		return
+	}
+	lane.inFlight = false
+	lane.cancel = nil
+	stored := false
+	if result.discovery != nil {
+		pending := &coordinatorDiscoveryPending{attempt: task.attempt, result: *result.discovery}
+		if task.lane == coordinatorSQLSource {
+			state.discovery = pending
+		} else {
+			state.targetDiscovery = pending
+		}
+		stored = true
+	}
+	if result.metadata != nil {
+		state.metadata = &coordinatorMetadataPending{attempt: task.attempt, result: *result.metadata}
+		stored = true
+	}
+	if stored {
+		state.eventVersion++
+		state.pendingEvent = state.eventVersion
+	}
+	c.mu.Unlock()
+	if stored {
+		c.offerEvent(task.uid)
+	}
+}
+
+// offerEvent clears a pending wake only when the sink accepts that exact version.
+func (c *ObservationCoordinator) offerEvent(uid types.UID) {
+	c.mu.Lock()
+	state := c.states[uid]
+	if state == nil || state.pendingEvent == 0 || state.eventOffering {
+		c.mu.Unlock()
+		return
+	}
+	version := state.pendingEvent
+	key := state.key
+	sink := c.options.EventSink
+	if sink == nil {
+		state.pendingEvent = 0
+		c.mu.Unlock()
+		return
+	}
+	state.eventOffering = true
+	c.mu.Unlock()
+	accepted := sink(key)
+	c.mu.Lock()
+	if state := c.states[uid]; state != nil {
+		state.eventOffering = false
+		if accepted && state.pendingEvent == version {
+			state.pendingEvent = 0
+		}
+	}
+	c.mu.Unlock()
+}
+
+// retryPendingEvents reoffers critical or typed results that previously met backpressure.
+func (c *ObservationCoordinator) retryPendingEvents() {
+	c.mu.Lock()
+	uids := make([]types.UID, 0)
+	for uid, state := range c.states {
+		if state.pendingEvent != 0 && !state.eventOffering {
+			uids = append(uids, uid)
+		}
+	}
+	c.mu.Unlock()
+	for _, uid := range uids {
+		c.offerEvent(uid)
+	}
+}
+
+// captureLocked copies a high-watermark-bounded immutable view under the coordinator lock.
+func (c *ObservationCoordinator) captureLocked(uid types.UID, now time.Time) ObservationCapture {
+	state := c.states[uid]
+	if state == nil {
+		return ObservationCapture{DirectLevels: DirectLevelView{Samples: map[DirectSubscriptionKey]DirectSample{}}}
+	}
+	capture := ObservationCapture{
+		DirectEdges:  append([]DirectSample(nil), state.edges...),
+		DirectLevels: DirectLevelView{Revision: state.revision, Samples: map[DirectSubscriptionKey]DirectSample{}},
+	}
+	for key, sample := range state.levels {
+		direct := state.direct[key]
+		if direct == nil || sample.Revision != state.revision {
+			continue
+		}
+		freshFor := 3 * direct.subscription.Cadence
+		if freshFor <= 0 || (c.options.MonitorInterval > 0 && c.options.MonitorInterval < freshFor) {
+			freshFor = c.options.MonitorInterval
+		}
+		if freshFor > 0 && now.After(sample.ObservedAt) && now.Sub(sample.ObservedAt) >= freshFor {
+			continue
+		}
+		capture.DirectLevels.Samples[key] = sample
+	}
+	if len(capture.DirectEdges) > 0 {
+		capture.Token.DirectHighWatermark = capture.DirectEdges[len(capture.DirectEdges)-1].Sequence
+	}
+	if state.discovery != nil {
+		result := state.discovery.result
+		result.Readers = append([]string(nil), result.Readers...)
+		result.Endpoints = copyStringMap(result.Endpoints)
+		capture.Discovery = &result
+		capture.Token.DiscoveryAttempt = state.discovery.attempt
+	}
+	if state.targetDiscovery != nil {
+		result := state.targetDiscovery.result
+		result.Readers = append([]string(nil), result.Readers...)
+		result.Endpoints = copyStringMap(result.Endpoints)
+		capture.TargetDiscovery = &result
+		capture.Token.TargetDiscoveryAttempt = state.targetDiscovery.attempt
+	}
+	if state.metadata != nil {
+		result := state.metadata.result
+		if result.SourceSupported != nil {
+			supported := *result.SourceSupported
+			result.SourceSupported = &supported
+		}
+		capture.MetadataFunc = &result
+		capture.Token.MetadataFuncAttempt = state.metadata.attempt
+	}
+	return capture
+}
+
+// ackLocked advances direct and typed-result high-watermarks after checkpoint success.
+func (c *ObservationCoordinator) ackLocked(uid types.UID, token ObservationToken) {
+	state := c.states[uid]
+	if state == nil {
+		return
+	}
+	if token.DirectHighWatermark != 0 {
+		kept := state.edges[:0]
+		for _, sample := range state.edges {
+			if sample.Sequence > token.DirectHighWatermark {
+				kept = append(kept, sample)
+			}
+		}
+		state.edges = kept
+	}
+	if state.discovery != nil && state.discovery.attempt == token.DiscoveryAttempt {
+		state.discovery = nil
+	}
+	if state.targetDiscovery != nil && state.targetDiscovery.attempt == token.TargetDiscoveryAttempt {
+		state.targetDiscovery = nil
+	}
+	if state.metadata != nil && state.metadata.attempt == token.MetadataFuncAttempt {
+		state.metadata = nil
+	}
+}

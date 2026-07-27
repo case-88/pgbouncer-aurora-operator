@@ -2921,3 +2921,199 @@ func TestPeriodicHoldSweepForgetsDeletedCRs(t *testing.T) {
 		t.Fatalf("deletedKept=%v aliveKept=%v, want expired holds swept and live holds kept", deletedKept, aliveKept)
 	}
 }
+
+// startCoordinatorTest runs one dormant coordinator and stops it with the test.
+func startCoordinatorTest(t *testing.T, coordinator *ObservationCoordinator) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- coordinator.Start(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("coordinator stopped with error: %v", err)
+		}
+	})
+}
+
+// waitCoordinatorCapture waits for a completed result without treating absence as failure.
+func waitCoordinatorCapture(t *testing.T, coordinator *ObservationCoordinator, uid types.UID, accept func(ObservationCapture) bool) ObservationCapture {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		capture := coordinator.Capture(uid, time.Now())
+		if accept(capture) {
+			return capture
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("timed out waiting for coordinator capture")
+	return ObservationCapture{}
+}
+
+// Ordered raw edges replay until checkpoint ack and disappear exactly once afterward.
+func TestCoordinatorPreservesOrderedMonitorEdges(t *testing.T) {
+	uid := types.UID("uid-ordered")
+	key := DirectSubscriptionKey{Lane: "source", Member: "db-1", Coordinate: "active"}
+	checks := make(chan HostCheck, 2)
+	checks <- HostCheck{Reachable: false, Err: "connection refused"}
+	checks <- HostCheck{Reachable: true, Identity: "db-1"}
+	coordinator := NewObservationCoordinator(CoordinatorOptions{
+		DirectWorkers: 1,
+		DirectExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, DirectSubscription) HostCheck {
+			return <-checks
+		},
+	})
+	startCoordinatorTest(t, coordinator)
+	cr := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "sample", UID: uid}}
+	plan := ObservationPlan{Revision: 1, Direct: []DirectSubscription{{
+		Key: key, Endpoint: "10.0.0.1", Port: 5432, Cadence: time.Hour, Revision: 1,
+	}}}
+	coordinator.Sync(cr, plan)
+	wake := waitCoordinatorCapture(t, coordinator, uid, func(capture ObservationCapture) bool {
+		return len(capture.DirectEdges) == 1
+	})
+	replay := coordinator.Capture(uid, time.Now())
+	if !reflect.DeepEqual(replay.DirectEdges, wake.DirectEdges) || replay.Token != wake.Token {
+		t.Fatalf("capture before ack did not replay token: first=%#v replay=%#v", wake, replay)
+	}
+	coordinator.Arm(uid, ObservationRequest{Monitor: MonitorLaneRequest{
+		ObservationLaneRequest: ObservationLaneRequest{NotBefore: time.Now()},
+	}})
+	capture := waitCoordinatorCapture(t, coordinator, uid, func(capture ObservationCapture) bool {
+		return len(capture.DirectEdges) == 2
+	})
+	if capture.DirectEdges[0].Sequence >= capture.DirectEdges[1].Sequence ||
+		capture.DirectEdges[0].Check.Reachable || !capture.DirectEdges[1].Check.Reachable {
+		t.Fatalf("ordered edges = %#v", capture.DirectEdges)
+	}
+	coordinator.Ack(uid, wake.Token)
+	after := coordinator.Capture(uid, time.Now())
+	if len(after.DirectEdges) != 1 || after.DirectEdges[0].Sequence != capture.DirectEdges[1].Sequence {
+		t.Fatalf("post-capture edge was removed by an older token: %#v", after.DirectEdges)
+	}
+	if level, ok := after.DirectLevels.Samples[key]; !ok || !level.Check.Reachable {
+		t.Fatalf("latest level lost after edge ack: %#v", after.DirectLevels)
+	}
+	if wake.Token.DirectHighWatermark >= capture.Token.DirectHighWatermark {
+		t.Fatalf("second edge did not advance high-watermark: first=%#v second=%#v", wake.Token, capture.Token)
+	}
+	coordinator.Ack(uid, after.Token)
+	if final := coordinator.Capture(uid, time.Now()); len(final.DirectEdges) != 0 {
+		t.Fatalf("second edge replayed after its own ack: %#v", final.DirectEdges)
+	}
+}
+
+// Missing and in-flight tasks stay unobserved until a concrete result completes.
+func TestCoordinatorTreatsMissingAndInFlightAsUnchecked(t *testing.T) {
+	uid := types.UID("uid-inflight")
+	started := make(chan struct{})
+	release := make(chan struct{})
+	coordinator := NewObservationCoordinator(CoordinatorOptions{
+		DirectWorkers: 1,
+		DirectExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, DirectSubscription) HostCheck {
+			close(started)
+			<-release
+			return HostCheck{Reachable: false, Err: "timeout"}
+		},
+	})
+	startCoordinatorTest(t, coordinator)
+	if capture := coordinator.Capture(types.UID("missing"), time.Now()); len(capture.DirectEdges) != 0 || len(capture.DirectLevels.Samples) != 0 {
+		t.Fatalf("missing task synthesized an observation: %#v", capture)
+	}
+	cr := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "sample", UID: uid}}
+	coordinator.Sync(cr, ObservationPlan{Revision: 1, Direct: []DirectSubscription{{
+		Key:      DirectSubscriptionKey{Lane: "source", Member: "db-1", Coordinate: "active"},
+		Endpoint: "10.0.0.1", Port: 5432, Cadence: time.Hour, Revision: 1,
+	}}})
+	<-started
+	if capture := coordinator.Capture(uid, time.Now()); len(capture.DirectEdges) != 0 || len(capture.DirectLevels.Samples) != 0 {
+		t.Fatalf("in-flight task synthesized an observation: %#v", capture)
+	}
+	close(release)
+	want := waitCoordinatorCapture(t, coordinator, uid, func(capture ObservationCapture) bool {
+		return len(capture.DirectEdges) == 1
+	})
+	if want.DirectEdges[0].Check.Err != "timeout" {
+		t.Fatalf("completed failure was not preserved: %#v", want.DirectEdges[0])
+	}
+}
+
+// A result from a canceled plan revision cannot enter the current capture.
+func TestCoordinatorRejectsStaleRevisionResult(t *testing.T) {
+	uid := types.UID("uid-revision")
+	oldStarted := make(chan struct{})
+	releaseOld := make(chan struct{})
+	coordinator := NewObservationCoordinator(CoordinatorOptions{
+		DirectWorkers: 2,
+		DirectExecutor: func(_ context.Context, _ *v1alpha1.PgBouncerAurora, subscription DirectSubscription) HostCheck {
+			if subscription.Endpoint == "10.0.0.1" {
+				close(oldStarted)
+				<-releaseOld
+				return HostCheck{Reachable: true, Identity: "old"}
+			}
+			return HostCheck{Reachable: true, Identity: "new"}
+		},
+	})
+	startCoordinatorTest(t, coordinator)
+	cr := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "sample", UID: uid}}
+	key := DirectSubscriptionKey{Lane: "target", Member: "db-1", Coordinate: "active"}
+	coordinator.Sync(cr, ObservationPlan{Revision: 1, Direct: []DirectSubscription{{
+		Key: key, Endpoint: "10.0.0.1", Port: 5432, Cadence: time.Hour, Revision: 1,
+	}}})
+	<-oldStarted
+	coordinator.Sync(cr, ObservationPlan{Revision: 2, Direct: []DirectSubscription{{
+		Key: key, Endpoint: "10.0.0.2", Port: 5432, Cadence: time.Hour, Revision: 2,
+	}}})
+	capture := waitCoordinatorCapture(t, coordinator, uid, func(capture ObservationCapture) bool {
+		level, ok := capture.DirectLevels.Samples[key]
+		return ok && level.Check.Identity == "new"
+	})
+	close(releaseOld)
+	time.Sleep(20 * time.Millisecond)
+	after := coordinator.Capture(uid, time.Now())
+	if len(after.DirectEdges) != 1 || after.DirectEdges[0].Revision != 2 || after.DirectEdges[0].Check.Identity != "new" {
+		t.Fatalf("stale revision entered capture: before=%#v after=%#v", capture, after)
+	}
+}
+
+// A rejected critical wake remains pending until the sink accepts it.
+func TestCoordinatorRetriesCriticalEventUntilAccepted(t *testing.T) {
+	uid := types.UID("uid-event")
+	accepted := make(chan struct{})
+	var mu sync.Mutex
+	attempts := 0
+	coordinator := NewObservationCoordinator(CoordinatorOptions{
+		DirectWorkers: 1,
+		DirectExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, DirectSubscription) HostCheck {
+			return HostCheck{Reachable: true, Identity: "db-1"}
+		},
+		EventSink: func(types.NamespacedName) bool {
+			mu.Lock()
+			defer mu.Unlock()
+			attempts++
+			if attempts == 2 {
+				close(accepted)
+			}
+			return attempts > 1
+		},
+	})
+	startCoordinatorTest(t, coordinator)
+	cr := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "sample", UID: uid}}
+	coordinator.Sync(cr, ObservationPlan{Revision: 1, Direct: []DirectSubscription{{
+		Key:      DirectSubscriptionKey{Lane: "target", Member: "db-1", Coordinate: "active"},
+		Endpoint: "10.0.0.1", Port: 5432, Cadence: time.Hour, Priority: 1, Revision: 1,
+	}}})
+	select {
+	case <-accepted:
+	case <-time.After(time.Second):
+		t.Fatal("critical event was not retried after the sink rejected it")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if attempts != 2 {
+		t.Fatalf("event attempts = %d, want exactly one retry", attempts)
+	}
+}

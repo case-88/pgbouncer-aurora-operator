@@ -68,6 +68,7 @@ var fixed = []string{
 	"internal/control/upgrade.go",
 	"internal/layout/layout_test.go",
 	"internal/logging/logging.go",
+	"internal/observe/coordinator.go",
 	"internal/observe/discovery.go",
 	"internal/observe/kube.go",
 	"internal/observe/monitor.go",
