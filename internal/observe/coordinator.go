@@ -120,6 +120,7 @@ type coordinatorDirectTask struct {
 	subscriptions []DirectSubscription
 }
 
+// coordinatorPhysicalKey deduplicates semantic subscriptions sharing one wire.
 type coordinatorPhysicalKey struct {
 	endpoint string
 	port     int32

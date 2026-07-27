@@ -246,6 +246,7 @@ func (p *ProbePool) Forget(uid types.UID) {
 	}
 }
 
+// redial replaces one locked pooled wire with a fresh PostgreSQL connection.
 func (p *ProbePool) redial(ctx context.Context, entry *pooledConn, dsn string) error {
 	conn, err := p.connect(ctx, dsn)
 	if err != nil {
