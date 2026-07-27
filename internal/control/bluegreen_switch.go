@@ -13,17 +13,32 @@ import (
 // advancePendingSwitch holds a suspected window until confirmation and never
 // publishes a Green route before the target facts resolve.
 func advancePendingSwitch(s observe.Snapshot, evidence EvidenceVerdict, view observe.BlueGreenObservation, roles blueGreenRoles, prior v1alpha1.BlueGreenStatus, verdict BlueGreenVerdict, signals blueGreenSignals) BlueGreenVerdict {
-	if signals.claimed || signals.greenOpen || blueWriteLocked(s, verdict.Coordinates) || !verdict.ConfirmedAt.IsZero() {
-		if verdict.ConfirmedAt.IsZero() {
-			verdict.ConfirmedAt = s.Now
-		}
+	if prior.Phase == v1alpha1.BlueGreenConfirmed || !verdict.ConfirmedAt.IsZero() {
 		verdict.Source = updateSourceWriter(s, evidence, verdict.Source)
 		return switchToGreen(s, verdict, view, roles)
 	}
-	if preserveSuspectedWithoutWriterMonitor(prior, s, view) {
-		verdict.Suspected = true
-		verdict.Phase = v1alpha1.BlueGreenSuspected
+	if prior.Phase != v1alpha1.BlueGreenSuspected {
+		return BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared, Tick: tickCounting}
+	}
+	if blueGreenPresence(view) == blueGreenDeploymentAbsent {
+		return BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared, Tick: tickCounting}
+	}
+	if signals.claimed || signals.greenOpen {
+		verdict.Suspected = false
+		verdict.Phase = v1alpha1.BlueGreenConfirmed
+		verdict.ConfirmedAt = s.Now
+		verdict.Source = updateSourceWriter(s, evidence, verdict.Source)
 		return verdict
+	}
+	if metadataFuncUnsupported(s, prior.DeploymentIdentifier) {
+		switch blueWriteLockState(s, verdict.Coordinates) {
+		case blueWriteLockLocked, blueWriteLockUnchecked:
+			verdict.Suspected = true
+			verdict.Phase = v1alpha1.BlueGreenSuspected
+			return verdict
+		case blueWriteLockClear:
+			// The exact frozen Source coordinate is writable again.
+		}
 	}
 	return BlueGreenVerdict{Phase: v1alpha1.BlueGreenPrepared, Tick: tickCounting}
 }
@@ -396,40 +411,20 @@ func metadataFuncUnavailable(s observe.Snapshot, deploymentID string) bool {
 		metadata.State == v1alpha1.BlueGreenMetadataFuncError
 }
 
-// requestPreparedRDS spends one best-effort Blue/Green read only when the
-// published writer first becomes durably unhealthy in Prepared.
-func requestPreparedRDS(s observe.Snapshot, health HealthVerdict, verdict *BlueGreenVerdict) {
-	if verdict == nil || verdict.Phase != v1alpha1.BlueGreenPrepared ||
+// requestSuspectedRDS spends one best-effort Blue/Green read on the transition
+// into Suspected. Continued passes and the same reconcile's result do not
+// create another request.
+func requestSuspectedRDS(s observe.Snapshot, verdict *BlueGreenVerdict) {
+	if verdict == nil || verdict.Phase != v1alpha1.BlueGreenSuspected || !verdict.Suspected ||
 		verdict.DeploymentIdentifier == "" ||
 		s.Trigger.RDSImmediate == observe.RDSImmediateBlueGreen ||
-		s.Resource == nil {
-		return
-	}
-	writer, event := preparedWriterHealthEvent(s, health)
-	if !event {
+		s.Resource == nil || s.Resource.Status.BlueGreen.Phase == v1alpha1.BlueGreenSuspected {
 		return
 	}
 	verdict.Observation.RDSImmediate = rdsImmediateLane(
 		s.Now, 0, observe.RDSImmediateBlueGreen,
-		observe.RDSImmediateBlueGreenHealth, writer,
+		observe.RDSImmediateBlueGreenSuspectedStart, instanceNameOf(verdict.Source),
 	)
-}
-
-// preparedWriterHealthEvent reports only the transition that may spend the
-// weak Blue/Green check. Continued Unhealthy passes are not new events.
-func preparedWriterHealthEvent(s observe.Snapshot, health HealthVerdict) (string, bool) {
-	if s.Resource == nil {
-		return "", false
-	}
-	writer := instanceNameOf(publishedWriterHost(s))
-	if writer == "" || !health.Unhealthy(s, writer) {
-		return "", false
-	}
-	priorBlueGreen := s.Resource.Status.BlueGreen
-	priorHealth := s.Resource.Status.Topology.Health[writer]
-	return writer, priorBlueGreen.Phase == "" ||
-		priorBlueGreen.Phase == v1alpha1.BlueGreenPrepared &&
-			priorHealth.Phase != v1alpha1.HealthUnhealthy
 }
 
 // switchToGreen resolves the green writer coordinate and publishes the

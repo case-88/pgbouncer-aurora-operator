@@ -2216,7 +2216,7 @@ func TestRDSCallEventsOneLinePerLiveCall(t *testing.T) {
 	for _, outcome := range []string{RDSOutcomeBusy, RDSOutcomeSkipped} {
 		denied := RDSObservation{
 			Outcome: outcome, Immediate: true,
-			ImmediateScope: RDSImmediateBlueGreen, ImmediateReason: RDSImmediateBlueGreenHealth,
+			ImmediateScope: RDSImmediateBlueGreen, ImmediateReason: RDSImmediateBlueGreenSuspectedStart,
 			ObservedAt: started,
 		}
 		events = RDSCallEvents(prior, denied, prior, emptyRequest)

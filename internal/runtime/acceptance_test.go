@@ -424,11 +424,10 @@ func TestAcceptanceCheckpointFailureReplaysCapturedEdge(t *testing.T) {
 	}
 }
 
-func TestAcceptanceImmediateRDSRefinesOnlyFinalDecision(t *testing.T) {
+func TestAcceptanceSuspectedImmediateAdvancesOnePhasePerReconcile(t *testing.T) {
 	now := time.Unix(1_752_300_000, 0)
 	cr := acceptanceCR()
 	observedAt := metav1.NewTime(now)
-	failingSince := metav1.NewTime(now.Add(-time.Minute))
 	unsupported := false
 	cr.Status.Topology = v1alpha1.TopologyStatus{
 		Confidence: "Confirmed", Writer: "db-1", Readers: []string{"db-0"},
@@ -437,7 +436,7 @@ func TestAcceptanceImmediateRDSRefinesOnlyFinalDecision(t *testing.T) {
 			Endpoints: map[string]string{"db-0": "db-0.example", "db-1": "db-1.example"}, Port: 5432, ObservedAt: &observedAt,
 		},
 		Health: map[string]v1alpha1.InstanceHealthStatus{
-			"db-1": {Phase: v1alpha1.HealthHealthy, FailureStreak: 2, FailingSince: &failingSince, LastObservedAt: &observedAt},
+			"db-1": {Phase: v1alpha1.HealthHealthy, RecoveryStreak: 1, LastObservedAt: &observedAt},
 			"db-0": {Phase: v1alpha1.HealthHealthy, RecoveryStreak: 1, LastObservedAt: &observedAt},
 		},
 	}
@@ -450,6 +449,20 @@ func TestAcceptanceImmediateRDSRefinesOnlyFinalDecision(t *testing.T) {
 			DeploymentIdentifier: "bgd-immediate", Writer: "db-1-green",
 			Endpoints: map[string]string{"db-1-green": "db-1-green.example"}, Port: 5432, ObservedAt: &observedAt,
 		},
+		Coordinates: &v1alpha1.BlueGreenCoordinateSetStatus{Members: []v1alpha1.BlueGreenMemberCoordinateStatus{
+			{
+				DeploymentIdentifier: "bgd-immediate", Lane: v1alpha1.BlueGreenLaneSource,
+				ObservedLabel: "db-1", Endpoint: "db-1.example", Address: "192.0.2.11", Port: 5432,
+				ActiveCoordinate: "192.0.2.11", CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
+				Reachable: true, IdentityVerified: true, AddressVerified: true,
+			},
+			{
+				DeploymentIdentifier: "bgd-immediate", Lane: v1alpha1.BlueGreenLaneTarget,
+				ObservedLabel: "db-1-green", Endpoint: "db-1-green.example", Address: "198.51.100.11", Port: 5432,
+				ActiveCoordinate: "198.51.100.11", CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
+				Reachable: true, IdentityVerified: true, AddressVerified: true, ReadOnly: true,
+			},
+		}},
 	}
 	cr.Status.RDS.BluegreenRefreshedAt = &observedAt
 	cr.Status.RDS.BlueGreen = v1alpha1.RDSCacheBlueGreenStatus{
@@ -458,6 +471,12 @@ func TestAcceptanceImmediateRDSRefinesOnlyFinalDecision(t *testing.T) {
 		TargetInventory: map[string]v1alpha1.RDSBlueGreenTargetMetadataStatus{"db-1-green": {Status: "available"}},
 	}
 	world := steadyAcceptanceWorld()
+	world.direct["db-1"] = observe.HostCheck{
+		Reachable: true, Identity: "db-1", Address: "192.0.2.11", Port: 5432, ReadOnly: true,
+	}
+	world.direct["db-1-green"] = observe.HostCheck{
+		Reachable: true, Identity: "db-1-green", Address: "198.51.100.11", Port: 5432, ReadOnly: true,
+	}
 	world.immediate = observe.RDSObservation{
 		Outcome: observe.RDSOutcomeSuccess, ObservedAt: now,
 		BlueGreen: observe.BlueGreenObservation{
@@ -466,33 +485,27 @@ func TestAcceptanceImmediateRDSRefinesOnlyFinalDecision(t *testing.T) {
 			TargetMembers: map[string]observe.RDSInstance{"db-1-green": {Endpoint: "db-1-green.example", Port: 5432, Status: "available"}},
 		},
 	}
-	releaseWriter := make(chan struct{})
-	world.mu.Lock()
-	world.direct["db-1"] = observe.HostCheck{Err: "connection refused"}
-	world.directGate = map[string]<-chan struct{}{"db-1": releaseWriter}
-	world.mu.Unlock()
-	h := newAcceptanceHarness(t, cr, world, acceptanceDesiredConfigMap(t, cr, contract.RoleWriter, []string{"db-1.example"}))
+	h := newAcceptanceHarness(t, cr, world,
+		acceptanceDesiredConfigMap(t, cr, contract.RoleWriter, []string{"db-1.example"}),
+		acceptanceDesiredConfigMap(t, cr, contract.RoleReader, []string{"db-0.example"}),
+	)
 	if err := h.reconcileOnce("register prepared direct plan"); err != nil {
 		t.Fatal(err)
 	}
-	close(releaseWriter)
-	for attempt := 1; attempt <= 3; attempt++ {
-		h.awaitCapture("prepared writer failure", func(capture observe.ObservationCapture) bool {
+	for attempt := 1; attempt <= 4; attempt++ {
+		h.awaitCapture("physical Source lock", func(capture observe.ObservationCapture) bool {
 			for _, edge := range capture.DirectEdges {
-				if edge.Key.Member == "db-1" && edge.Check.Err != "" {
+				if edge.Key.Member == "db-1" && edge.Check.Reachable && edge.Check.ReadOnly && !edge.Check.InRecovery {
 					return true
 				}
 			}
 			return false
 		})
-		h.awaitEvent("same-pass immediate")
-		if err := h.reconcileOnce("same-pass immediate"); err != nil {
+		h.awaitEvent("physical Source lock")
+		if err := h.reconcileOnce("checkpoint Suspected and observe immediate"); err != nil {
 			t.Fatal(err)
 		}
-		world.mu.Lock()
-		calls := world.immediateCalls
-		world.mu.Unlock()
-		if calls > 0 {
+		if h.status().BlueGreen.Phase == v1alpha1.BlueGreenSuspected {
 			break
 		}
 	}
@@ -503,11 +516,34 @@ func TestAcceptanceImmediateRDSRefinesOnlyFinalDecision(t *testing.T) {
 	if calls != 1 || !reflect.DeepEqual(scopes, []observe.RDSImmediateScope{observe.RDSImmediateBlueGreen}) {
 		t.Fatalf("immediate calls=%d scopes=%v", calls, scopes)
 	}
-	if phase := h.status().BlueGreen.Phase; phase != v1alpha1.BlueGreenConfirmed {
-		t.Fatalf("final decision phase = %s, want Confirmed", phase)
+	if phase := h.status().BlueGreen.Phase; phase != v1alpha1.BlueGreenSuspected {
+		t.Fatalf("same-pass immediate skipped Suspected: phase=%s", phase)
 	}
-	if writer, published := h.desired(contract.RoleWriter); !published ||
+	if writer, published := h.desired(contract.RoleWriter); !published || writer.DesiredGeneration != 1 ||
 		!reflect.DeepEqual(writer.BackendHosts, []string{"db-1.example"}) {
-		t.Fatalf("Confirmed pass changed routing before the next reconcile: %+v, exists=%t", writer, published)
+		t.Fatalf("Suspected changed routing: %+v, exists=%t", writer, published)
+	}
+
+	if err := h.reconcileOnce("consume cached immediate into Confirmed"); err != nil {
+		t.Fatal(err)
+	}
+	if phase := h.status().BlueGreen.Phase; phase != v1alpha1.BlueGreenConfirmed {
+		t.Fatalf("cached immediate phase = %s, want Confirmed", phase)
+	}
+	if writer, published := h.desired(contract.RoleWriter); !published || writer.DesiredGeneration != 1 ||
+		!reflect.DeepEqual(writer.BackendHosts, []string{"db-1.example"}) {
+		t.Fatalf("Confirmed changed routing: %+v, exists=%t", writer, published)
+	}
+
+	if err := h.reconcileOnce("publish HOLD from Confirmed"); err != nil {
+		t.Fatal(err)
+	}
+	if phase := h.status().BlueGreen.Phase; phase != v1alpha1.BlueGreenSwitching {
+		t.Fatalf("post-Confirmed phase = %s, want Switching", phase)
+	}
+	if writer, published := h.desired(contract.RoleWriter); !published || writer.DesiredGeneration != 2 ||
+		writer.ApplyMode != contract.ApplyModeHold ||
+		!reflect.DeepEqual(writer.BackendHosts, []string{"198.51.100.11"}) {
+		t.Fatalf("Switching HOLD = %+v, exists=%t", writer, published)
 	}
 }

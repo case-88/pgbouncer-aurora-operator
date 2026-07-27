@@ -330,7 +330,7 @@ func DecideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	verdict.BlockReaders = blockGreenReaders(s, evidence.Readers, map[string]bool{})
 	setBlueGreenID(s, &verdict)
 	verdict.Observation = blueGreenObservationRequest(s, verdict)
-	requestPreparedRDS(s, health, &verdict)
+	requestSuspectedRDS(s, &verdict)
 	requestTerminalRDS(s, &verdict)
 	return verdict
 }
@@ -356,7 +356,7 @@ func decideBlueGreen(s observe.Snapshot, evidence EvidenceVerdict, health Health
 	}
 	signals := checkBlueGreen(s, view, roles, prior, deploymentID)
 	if prior.Source == "" {
-		return startBlueGreen(s, health, view, prior, deploymentID, signals, coordinates)
+		return startBlueGreen(s, view, prior, deploymentID, signals, coordinates)
 	}
 	phase := prior.Phase
 	if phase == "" {
@@ -460,7 +460,7 @@ func discardBlueGreenCandidates(coordinates *v1alpha1.BlueGreenCoordinateSetStat
 
 // startBlueGreen handles a deployment with no saved window. A writable Green
 // writer alone cannot open a window because it stays writable after completion.
-func startBlueGreen(s observe.Snapshot, health HealthVerdict, view observe.BlueGreenObservation, prior v1alpha1.BlueGreenStatus, deploymentID string, signals blueGreenSignals, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) BlueGreenVerdict {
+func startBlueGreen(s observe.Snapshot, view observe.BlueGreenObservation, prior v1alpha1.BlueGreenStatus, deploymentID string, signals blueGreenSignals, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) BlueGreenVerdict {
 	if deploymentID != "" && deploymentID == prior.LastCompletedDeploymentIdentifier {
 		// The deployment record outlives the switchover until its owner
 		// deletes it. A conclusive absence closes the durable window
@@ -495,12 +495,19 @@ func startBlueGreen(s observe.Snapshot, health HealthVerdict, view observe.BlueG
 
 	source := publishedWriterHost(s)
 	permitted := deploymentPermitted(s, view, prior.LastCompletedDeploymentIdentifier)
-	_, writerHealthEvent := preparedWriterHealthEvent(s, health)
 	switch {
-	case (signals.claimed || permitted && (blueWriteLocked(s, coordinates) || signals.greenOpen && writerHealthEvent)) && source != "":
+	case metadataClaimsSwitch(signals.metadata) && source != "":
 		return BlueGreenVerdict{
 			OwnsWriter: true, OwnsReader: true,
 			Phase: v1alpha1.BlueGreenConfirmed, Source: source, ConfirmedAt: s.Now,
+			Coordinates: coordinates, Tick: tickWindow,
+		}
+	case permitted && metadataFuncUnsupported(s, deploymentID) &&
+		blueWriteLockState(s, coordinates) == blueWriteLockLocked && source != "":
+		return BlueGreenVerdict{
+			OwnsWriter: true, Suspected: true, OwnsReader: true,
+			Reader: keepPublished(s.Published.Reader),
+			Phase:  v1alpha1.BlueGreenSuspected, Source: source,
 			Coordinates: coordinates, Tick: tickWindow,
 		}
 	case permitted, preservePreparedOnUnchecked(prior, view):
@@ -508,6 +515,31 @@ func startBlueGreen(s observe.Snapshot, health HealthVerdict, view observe.BlueG
 	default:
 		return BlueGreenVerdict{}
 	}
+}
+
+// metadataClaimsSwitch is source 0: a supported metadata function explicitly
+// reports that the switchover has started. RDS is reserved for a Suspected
+// window and must not cold-open or skip the durable cursor from Prepared.
+func metadataClaimsSwitch(metadata metadataFuncLifecycle) bool {
+	return metadata.State == v1alpha1.BlueGreenMetadataFuncInProgress ||
+		metadata.State == v1alpha1.BlueGreenMetadataFuncPostProcess
+}
+
+// metadataFuncUnsupported enables source 1 only when the selected metadata
+// path is conclusively unsupported. A transient error or not-due pass retains
+// the last durable capability; true and unknown both keep source 1 disabled.
+func metadataFuncUnsupported(s observe.Snapshot, deploymentID string) bool {
+	if check, _, produced := liveMetadataFuncCheck(s); produced && check.Err == "" {
+		return !check.Capable
+	}
+	if s.Resource == nil || s.Resource.Status.BlueGreen.MetadataFunc == nil {
+		return false
+	}
+	metadata := s.Resource.Status.BlueGreen.MetadataFunc
+	if metadata.DeploymentIdentifier != "" && metadata.DeploymentIdentifier != deploymentID {
+		return false
+	}
+	return metadata.Supported != nil && !*metadata.Supported
 }
 
 type blueWriteLockObservation uint8
@@ -533,11 +565,13 @@ func blueWriteLockState(s observe.Snapshot, coordinates *v1alpha1.BlueGreenCoord
 	if !ok || check.Address != member.Address || check.Port != member.Port {
 		return blueWriteLockUnchecked
 	}
-	if check.Err == "" && check.Reachable && check.Identity == member.ObservedLabel &&
-		check.ReadOnly && !check.InRecovery {
-		return blueWriteLockLocked
+	if check.Err == "" && check.Reachable && check.Identity == member.ObservedLabel && !check.InRecovery {
+		if check.ReadOnly {
+			return blueWriteLockLocked
+		}
+		return blueWriteLockClear
 	}
-	return blueWriteLockClear
+	return blueWriteLockUnchecked
 }
 
 // sourceWriterCoordinate returns the frozen physical source member behind the
@@ -650,14 +684,6 @@ func preservePreparedOnUnchecked(prior v1alpha1.BlueGreenStatus, view observe.Bl
 		prior.DeploymentIdentifier != "" &&
 		view.DeploymentIdentifier == prior.DeploymentIdentifier &&
 		blueGreenPresence(view) == blueGreenDeploymentUnchecked
-}
-
-// preserveSuspectedWithoutWriterMonitor prevents a partial observation pass
-// from cancelling an open suspicion window. A checked deployment absence
-// remains a valid cancellation fact and falls through to the normal close path.
-func preserveSuspectedWithoutWriterMonitor(prior v1alpha1.BlueGreenStatus, s observe.Snapshot, view observe.BlueGreenObservation) bool {
-	return prior.Phase == v1alpha1.BlueGreenSuspected && blueWriteLockState(s, prior.Coordinates) == blueWriteLockUnchecked &&
-		blueGreenPresence(view) != blueGreenDeploymentAbsent
 }
 
 // deploymentKnown reports a blue/green deployment is present — either this
@@ -947,6 +973,9 @@ func reportMetadataFunc(s observe.Snapshot) *v1alpha1.BlueGreenMetadataFuncStatu
 		next.Supported = &supported
 	} else if check.Err == "" {
 		supported := false
+		next.Supported = &supported
+	} else if prior != nil && prior.Supported != nil {
+		supported := *prior.Supported
 		next.Supported = &supported
 	}
 	if next.State == v1alpha1.BlueGreenMetadataFuncCompleted &&

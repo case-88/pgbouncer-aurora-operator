@@ -156,10 +156,10 @@ func (s RDSImmediateScope) String() string {
 type RDSImmediateReason string
 
 const (
-	RDSImmediateReaderAdmission   RDSImmediateReason = "readerAdmission"
-	RDSImmediateFailoverWriter    RDSImmediateReason = "failoverOldWriter"
-	RDSImmediateBlueGreenHealth   RDSImmediateReason = "blueGreenWriterUnhealthy"
-	RDSImmediateBlueGreenTerminal RDSImmediateReason = "blueGreenTerminal"
+	RDSImmediateReaderAdmission         RDSImmediateReason = "readerAdmission"
+	RDSImmediateFailoverWriter          RDSImmediateReason = "failoverOldWriter"
+	RDSImmediateBlueGreenSuspectedStart RDSImmediateReason = "blueGreenSuspectedStart"
+	RDSImmediateBlueGreenTerminal       RDSImmediateReason = "blueGreenTerminal"
 )
 
 // RDSImmediateLaneRequest adds API scope to the single immediate RDS lane.
