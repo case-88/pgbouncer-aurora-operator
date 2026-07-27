@@ -5,6 +5,7 @@ package observe
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"reflect"
 	"strings"
@@ -2744,6 +2745,114 @@ func TestCoordinatorPublishesGreenWriterBeforeBlockedSource(t *testing.T) {
 		t.Fatalf("blocked source joined the Green result: %#v", capture.DirectEdges)
 	}
 	close(releaseSource)
+}
+
+// Normal saturation cannot consume the worker reserved for a later critical fact.
+func TestCoordinatorCriticalReserveSurvivesNormalSaturation(t *testing.T) {
+	normalStarted := make(chan string, 4)
+	criticalStarted := make(chan struct{}, 1)
+	releaseNormal := make(chan struct{})
+	defer close(releaseNormal)
+	coordinator := NewObservationCoordinator(CoordinatorOptions{
+		DirectWorkers:   4,
+		CriticalReserve: 1,
+		DirectExecutor: func(ctx context.Context, _ *v1alpha1.PgBouncerAurora, subscription DirectSubscription) HostCheck {
+			if subscription.Priority > 0 {
+				criticalStarted <- struct{}{}
+				return HostCheck{Reachable: true}
+			}
+			normalStarted <- subscription.Endpoint
+			select {
+			case <-ctx.Done():
+			case <-releaseNormal:
+			}
+			return HostCheck{Err: "released normal saturation"}
+		},
+	})
+	normalCR := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "normal", UID: "uid-normal"}}
+	normalPlan := ObservationPlan{Revision: 1}
+	for index := range 4 {
+		normalPlan.Direct = append(normalPlan.Direct, DirectSubscription{
+			Key:      DirectSubscriptionKey{Lane: DirectLaneSource, Member: fmt.Sprintf("normal-%d", index), Coordinate: "instance"},
+			Endpoint: fmt.Sprintf("normal-%d.example", index), Port: 5432, Cadence: time.Hour, Revision: 1,
+		})
+	}
+	coordinator.Sync(normalCR, normalPlan)
+	startCoordinatorTest(t, coordinator)
+	for range 3 {
+		select {
+		case <-normalStarted:
+		case <-time.After(time.Second):
+			t.Fatal("normal workers did not reach the expected shared-worker saturation")
+		}
+	}
+	select {
+	case endpoint := <-normalStarted:
+		t.Fatalf("reserved critical worker started normal endpoint %s", endpoint)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	criticalCR := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "critical", UID: "uid-critical"}}
+	coordinator.Sync(criticalCR, ObservationPlan{Revision: 1, Direct: []DirectSubscription{{
+		Key:      DirectSubscriptionKey{Lane: DirectLaneTarget, Member: "green-writer", Coordinate: "active"},
+		Endpoint: "192.0.2.10", Port: 5432, Cadence: time.Hour, Priority: 1, Revision: 1,
+	}}})
+	select {
+	case <-criticalStarted:
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("critical endpoint waited behind saturated normal workers")
+	}
+}
+
+// One CR cannot monopolize a priority queue: each CR keeps FIFO while UIDs rotate globally.
+func TestCoordinatorDispatchesDirectTasksRoundRobinAcrossCRs(t *testing.T) {
+	for _, priority := range []int{0, 1} {
+		for _, crCount := range []int{1, 10, 100} {
+			t.Run(fmt.Sprintf("priority-%d-crs-%d", priority, crCount), func(t *testing.T) {
+				executed := make(chan string, crCount*2)
+				coordinator := NewObservationCoordinator(CoordinatorOptions{
+					DirectWorkers: 1,
+					DirectExecutor: func(_ context.Context, cr *v1alpha1.PgBouncerAurora, subscription DirectSubscription) HostCheck {
+						executed <- string(cr.UID) + "/" + subscription.Key.Member
+						return HostCheck{Reachable: true}
+					},
+				})
+				for index := range crCount {
+					uid := types.UID(fmt.Sprintf("uid-%03d", index))
+					cr := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: fmt.Sprintf("cr-%03d", index), UID: uid}}
+					plan := ObservationPlan{Revision: 1}
+					for target := range 2 {
+						member := fmt.Sprintf("member-%d", target)
+						plan.Direct = append(plan.Direct, DirectSubscription{
+							Key:      DirectSubscriptionKey{Lane: DirectLaneSource, Member: member, Coordinate: "instance"},
+							Endpoint: fmt.Sprintf("%s.example", member), Port: int32(5400 + index), Cadence: time.Hour,
+							Priority: priority, Revision: 1,
+						})
+					}
+					coordinator.Sync(cr, plan)
+				}
+				startCoordinatorTest(t, coordinator)
+				got := make([]string, 0, crCount*2)
+				for range crCount * 2 {
+					select {
+					case item := <-executed:
+						got = append(got, item)
+					case <-time.After(time.Second):
+						t.Fatalf("dispatch stopped after %d/%d tasks", len(got), crCount*2)
+					}
+				}
+				want := make([]string, 0, crCount*2)
+				for target := range 2 {
+					for index := range crCount {
+						want = append(want, fmt.Sprintf("uid-%03d/member-%d", index, target))
+					}
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("dispatch order\n got: %v\nwant: %v", got, want)
+				}
+			})
+		}
+	}
 }
 
 // Fresh SQL uses its own worker and replays the typed result until checkpoint ack.

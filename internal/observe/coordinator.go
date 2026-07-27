@@ -230,11 +230,14 @@ type ObservationCoordinator struct {
 	states  map[types.UID]*coordinatorState
 	keys    map[types.NamespacedName]types.UID
 
-	directCritical []coordinatorDirectTask
-	directNormal   []coordinatorDirectTask
-	sqlQueue       []coordinatorSQLTask
-	directWake     chan struct{}
-	sqlWake        chan struct{}
+	directCritical      map[types.UID][]coordinatorDirectTask
+	directCriticalOrder []types.UID
+	directNormal        map[types.UID][]coordinatorDirectTask
+	directNormalOrder   []types.UID
+	sqlQueue            []coordinatorSQLTask
+	directCriticalWake  chan struct{}
+	directNormalWake    chan struct{}
+	sqlWake             chan struct{}
 }
 
 // NewObservationCoordinator creates a dormant coordinator and binds an optional raw monitor executor.
@@ -286,11 +289,14 @@ func NewObservationCoordinator(options CoordinatorOptions) *ObservationCoordinat
 		}
 	}
 	return &ObservationCoordinator{
-		options:    options,
-		states:     map[types.UID]*coordinatorState{},
-		keys:       map[types.NamespacedName]types.UID{},
-		directWake: make(chan struct{}, 1),
-		sqlWake:    make(chan struct{}, 1),
+		options:            options,
+		states:             map[types.UID]*coordinatorState{},
+		keys:               map[types.NamespacedName]types.UID{},
+		directCritical:     map[types.UID][]coordinatorDirectTask{},
+		directNormal:       map[types.UID][]coordinatorDirectTask{},
+		directCriticalWake: make(chan struct{}, 1),
+		directNormalWake:   make(chan struct{}, 1),
+		sqlWake:            make(chan struct{}, 1),
 	}
 }
 
@@ -305,16 +311,33 @@ func (c *ObservationCoordinator) Start(ctx context.Context) error {
 	if directWorkers <= 0 {
 		directWorkers = 1
 	}
+	criticalReserve := c.options.CriticalReserve
+	if criticalReserve < 0 {
+		criticalReserve = 0
+	}
+	// A reserve cannot disable normal maintenance entirely; startup config
+	// validation will reject this shape once the measured defaults are wired.
+	if criticalReserve >= directWorkers {
+		criticalReserve = directWorkers - 1
+	}
 	sqlWorkers := c.options.SQLWorkers
 	if sqlWorkers <= 0 {
 		sqlWorkers = 1
 	}
 	var workers sync.WaitGroup
-	for range directWorkers {
+	for range directWorkers - criticalReserve {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			for c.dispatchDirect(ctx) {
+			for c.dispatchDirect(ctx, false) {
+			}
+		}()
+	}
+	for range criticalReserve {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for c.dispatchDirect(ctx, true) {
 			}
 		}()
 	}
@@ -519,8 +542,10 @@ func (c *ObservationCoordinator) Forget(uid types.UID) {
 		}
 		delete(c.states, uid)
 	}
-	c.directCritical = slices.DeleteFunc(c.directCritical, func(task coordinatorDirectTask) bool { return task.uid == uid })
-	c.directNormal = slices.DeleteFunc(c.directNormal, func(task coordinatorDirectTask) bool { return task.uid == uid })
+	delete(c.directCritical, uid)
+	c.directCriticalOrder = slices.DeleteFunc(c.directCriticalOrder, func(queued types.UID) bool { return queued == uid })
+	delete(c.directNormal, uid)
+	c.directNormalOrder = slices.DeleteFunc(c.directNormalOrder, func(queued types.UID) bool { return queued == uid })
 	c.sqlQueue = slices.DeleteFunc(c.sqlQueue, func(task coordinatorSQLTask) bool { return task.uid == uid })
 	c.mu.Unlock()
 	if c.options.Hosts != nil && c.options.Hosts.Pool != nil {
@@ -579,8 +604,10 @@ func (c *ObservationCoordinator) Suspend(uid types.UID) {
 			}
 			lane.cancel = nil
 		}
-		c.directCritical = slices.DeleteFunc(c.directCritical, func(task coordinatorDirectTask) bool { return task.uid == uid })
-		c.directNormal = slices.DeleteFunc(c.directNormal, func(task coordinatorDirectTask) bool { return task.uid == uid })
+		delete(c.directCritical, uid)
+		c.directCriticalOrder = slices.DeleteFunc(c.directCriticalOrder, func(queued types.UID) bool { return queued == uid })
+		delete(c.directNormal, uid)
+		c.directNormalOrder = slices.DeleteFunc(c.directNormalOrder, func(queued types.UID) bool { return queued == uid })
 		c.sqlQueue = slices.DeleteFunc(c.sqlQueue, func(task coordinatorSQLTask) bool { return task.uid == uid })
 	}
 	c.mu.Unlock()
@@ -625,8 +652,10 @@ func (c *ObservationCoordinator) syncPlan(cr *v1alpha1.PgBouncerAurora, plan Obs
 			}
 			delete(c.states, oldUID)
 		}
-		c.directCritical = slices.DeleteFunc(c.directCritical, func(task coordinatorDirectTask) bool { return task.uid == oldUID })
-		c.directNormal = slices.DeleteFunc(c.directNormal, func(task coordinatorDirectTask) bool { return task.uid == oldUID })
+		delete(c.directCritical, oldUID)
+		c.directCriticalOrder = slices.DeleteFunc(c.directCriticalOrder, func(queued types.UID) bool { return queued == oldUID })
+		delete(c.directNormal, oldUID)
+		c.directNormalOrder = slices.DeleteFunc(c.directNormalOrder, func(queued types.UID) bool { return queued == oldUID })
 		c.sqlQueue = slices.DeleteFunc(c.sqlQueue, func(task coordinatorSQLTask) bool { return task.uid == oldUID })
 	}
 	state := c.states[uid]
@@ -723,7 +752,8 @@ func (c *ObservationCoordinator) syncPlan(cr *v1alpha1.PgBouncerAurora, plan Obs
 // enqueueDirect queues each due semantic subscription without fabricating a result.
 func (c *ObservationCoordinator) enqueueDirect(uid types.UID) {
 	now := c.options.Clock()
-	queued := 0
+	criticalQueued := 0
+	normalQueued := 0
 	c.mu.Lock()
 	state := c.states[uid]
 	if state == nil || state.suspended {
@@ -738,7 +768,12 @@ func (c *ObservationCoordinator) enqueueDirect(uid types.UID) {
 		}
 	}
 	groups := map[coordinatorPhysicalKey][]DirectSubscription{}
-	for _, direct := range state.direct {
+	groupOrder := make([]coordinatorPhysicalKey, 0, len(state.plan.Direct))
+	for _, planned := range state.plan.Direct {
+		direct := state.direct[planned.Key]
+		if direct == nil {
+			continue
+		}
 		physical := coordinatorPhysicalKey{endpoint: direct.subscription.Endpoint, port: direct.subscription.Port}
 		if busy[physical] {
 			continue
@@ -747,9 +782,13 @@ func (c *ObservationCoordinator) enqueueDirect(uid types.UID) {
 		if !force && !direct.lastStarted.IsZero() && (cadence <= 0 || now.Sub(direct.lastStarted) < cadence) {
 			continue
 		}
+		if len(groups[physical]) == 0 {
+			groupOrder = append(groupOrder, physical)
+		}
 		groups[physical] = append(groups[physical], direct.subscription)
 	}
-	for _, subscriptions := range groups {
+	for _, physical := range groupOrder {
+		subscriptions := groups[physical]
 		state.nextAttempt++
 		attempt := state.nextAttempt
 		priority := 0
@@ -766,19 +805,32 @@ func (c *ObservationCoordinator) enqueueDirect(uid types.UID) {
 			cr: state.cr.DeepCopy(), subscriptions: append([]DirectSubscription(nil), subscriptions...),
 		}
 		if priority > 0 {
-			c.directCritical = append(c.directCritical, task)
+			if len(c.directCritical[uid]) == 0 {
+				c.directCriticalOrder = append(c.directCriticalOrder, uid)
+			}
+			c.directCritical[uid] = append(c.directCritical[uid], task)
+			criticalQueued++
 		} else {
-			c.directNormal = append(c.directNormal, task)
+			if len(c.directNormal[uid]) == 0 {
+				c.directNormalOrder = append(c.directNormalOrder, uid)
+			}
+			c.directNormal[uid] = append(c.directNormal[uid], task)
+			normalQueued++
 		}
-		queued++
 	}
-	if force && queued > 0 {
+	if force && criticalQueued+normalQueued > 0 {
 		state.armed.Monitor = MonitorLaneRequest{}
 	}
 	c.mu.Unlock()
-	for range queued {
+	if criticalQueued > 0 {
 		select {
-		case c.directWake <- struct{}{}:
+		case c.directCriticalWake <- struct{}{}:
+		default:
+		}
+	}
+	if normalQueued > 0 {
+		select {
+		case c.directNormalWake <- struct{}{}:
 		default:
 		}
 	}
@@ -846,27 +898,58 @@ func (c *ObservationCoordinator) enqueueSQL(uid types.UID) {
 }
 
 // dispatchDirect executes one queued raw probe and stores only current attempts.
-func (c *ObservationCoordinator) dispatchDirect(ctx context.Context) bool {
-	select {
-	case <-ctx.Done():
-		return false
-	case <-c.directWake:
+func (c *ObservationCoordinator) dispatchDirect(ctx context.Context, criticalOnly bool) bool {
+	if criticalOnly {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-c.directCriticalWake:
+		}
+	} else {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-c.directCriticalWake:
+		case <-c.directNormalWake:
+		}
 	}
 	c.mu.Lock()
 	var task coordinatorDirectTask
-	if len(c.directCritical) > 0 {
-		task = c.directCritical[0]
-		c.directCritical = c.directCritical[1:]
-	} else if len(c.directNormal) > 0 {
-		task = c.directNormal[0]
-		c.directNormal = c.directNormal[1:]
+	if len(c.directCriticalOrder) > 0 {
+		uid := c.directCriticalOrder[0]
+		tasks := c.directCritical[uid]
+		task = tasks[0]
+		if len(tasks) == 1 {
+			delete(c.directCritical, uid)
+			c.directCriticalOrder = c.directCriticalOrder[1:]
+		} else {
+			c.directCritical[uid] = tasks[1:]
+			c.directCriticalOrder = append(c.directCriticalOrder[1:], uid)
+		}
+	} else if !criticalOnly && len(c.directNormalOrder) > 0 {
+		uid := c.directNormalOrder[0]
+		tasks := c.directNormal[uid]
+		task = tasks[0]
+		if len(tasks) == 1 {
+			delete(c.directNormal, uid)
+			c.directNormalOrder = c.directNormalOrder[1:]
+		} else {
+			c.directNormal[uid] = tasks[1:]
+			c.directNormalOrder = append(c.directNormalOrder[1:], uid)
+		}
 	} else {
 		c.mu.Unlock()
 		return true
 	}
-	if len(c.directCritical)+len(c.directNormal) > 0 {
+	if len(c.directCriticalOrder) > 0 {
 		select {
-		case c.directWake <- struct{}{}:
+		case c.directCriticalWake <- struct{}{}:
+		default:
+		}
+	}
+	if len(c.directNormalOrder) > 0 {
+		select {
+		case c.directNormalWake <- struct{}{}:
 		default:
 		}
 	}
