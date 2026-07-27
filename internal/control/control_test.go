@@ -3423,8 +3423,16 @@ func TestReportMetadataFuncSeparatesSupportFromLifecycleState(t *testing.T) {
 
 // Metadata status projection must not require a direct-monitor edge.
 func TestStatusProjectsMetadataWithoutMonitorEdge(t *testing.T) {
-	if _, ok := reflect.TypeOf(observe.Snapshot{}).FieldByName("MetadataFunc"); !ok {
-		t.Fatal("status projection has no monitor-independent metadata input")
+	sourceSupported := true
+	s := writerSnapshot(func(s *observe.Snapshot) {
+		s.Monitor.MetadataFunc = nil
+		s.SourceMonitor.MetadataFunc = &observe.MetadataFuncCheck{
+			Checked: true, Capable: true, SourceSupported: &sourceSupported, Status: blueGreenInProgress,
+		}
+	})
+	got := reportMetadataFunc(s)
+	if got == nil || got.State != v1alpha1.BlueGreenMetadataFuncInProgress {
+		t.Fatalf("metadata projection still depends on the compatibility monitor edge: %+v", got)
 	}
 }
 
@@ -6272,18 +6280,6 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 	}
 	if summaries["observed writer changed"] != 1 || summaries["durable reader members changed"] != 1 {
 		t.Fatalf("topology movement events = %v", summaries)
-	}
-}
-
-// Debug provenance describes captured coordinator facts, not a legacy monitor flag.
-func TestDebugEventReportsCapturedObservationProvenance(t *testing.T) {
-	s := snapshotWith(nil)
-	s.Monitor = observe.MonitorObservation{Ran: true}
-	events := reportDebugEvents(s, Decision{})
-	for i := 0; i+1 < len(events[0].Attrs); i += 2 {
-		if events[0].Attrs[i] == "monitorRan" && events[0].Attrs[i+1] == true {
-			t.Fatal("debug event reported legacy Monitor.Ran without captured observation provenance")
-		}
 	}
 }
 

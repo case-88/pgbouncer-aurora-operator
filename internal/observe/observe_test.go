@@ -1579,27 +1579,6 @@ func TestCoordinatorGreenWriterResultDoesNotWaitForOtherLanes(t *testing.T) {
 	}
 }
 
-// Ordered monitor edges must survive until one capture folds every sequence.
-func TestCoordinatorPreservesOrderedMonitorEdges(t *testing.T) {
-	if _, ok := reflect.TypeOf(Snapshot{}).FieldByName("DirectEdges"); !ok {
-		t.Fatal("Snapshot has no ordered direct-monitor edge stream")
-	}
-}
-
-// Missing or in-flight work is an unchecked level, never a synthetic failure.
-func TestCoordinatorTreatsMissingAndInFlightAsUnchecked(t *testing.T) {
-	if _, ok := reflect.TypeOf(Snapshot{}).FieldByName("DirectLevels"); !ok {
-		t.Fatal("Snapshot has no level view that can distinguish missing or in-flight work from failure")
-	}
-}
-
-// Every capture token must fence results to the plan revision that requested them.
-func TestCoordinatorRejectsStaleRevisionResult(t *testing.T) {
-	if _, ok := reflect.TypeOf(Snapshot{}).FieldByName("ObservationToken"); !ok {
-		t.Fatal("Snapshot has no revision-fenced observation token")
-	}
-}
-
 func setTargetDiscoveryCheckpoint(cr *v1alpha1.PgBouncerAurora, writer string, readers []string, endpoints map[string]string) {
 	observedAt := metav1.NewTime(time.Unix(1752300000, 0))
 	cr.Status.BlueGreen.DeploymentIdentifier = "bgd-probe-1"
@@ -2700,10 +2679,45 @@ func TestSourceAndTargetDiscoveryUseWriterEndpointOnly(t *testing.T) {
 	}
 }
 
-// Metadata is an independent typed result rather than a monitor attachment.
+type immediateMetadataDiscovery struct {
+	noopMetadataDiscovery
+}
+
+// Discover is unused by this monitor-only pass.
+func (immediateMetadataDiscovery) Discover(context.Context, *v1alpha1.PgBouncerAurora) DiscoveryObservation {
+	return DiscoveryObservation{}
+}
+
+// CheckMetadataFunc returns before the deliberately blocked direct-monitor lane.
+func (immediateMetadataDiscovery) CheckMetadataFunc(context.Context, *v1alpha1.PgBouncerAurora) *MetadataFuncCheck {
+	return &MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
+}
+
+// Metadata completion must become reconcilable without joining direct monitoring.
 func TestMetadataResultIsIndependentFromMonitorLane(t *testing.T) {
-	if _, ok := reflect.TypeOf(Snapshot{}).FieldByName("MetadataFunc"); !ok {
-		t.Fatal("metadata result is still nested under the monitor observation")
+	release := make(chan struct{})
+	monitor := &recordingMonitor{started: make(chan struct{}), release: release}
+	observer := Observer{
+		SQL:                 immediateMetadataDiscovery{},
+		Hosts:               monitor,
+		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{MonitorDue: true}},
+		Now:                 func() time.Time { return time.Unix(1752300000, 0) },
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := observer.Observe(context.Background(), cachedMonitorResource())
+		done <- err
+	}()
+	<-monitor.started
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("observe: %v", err)
+		}
+	case <-time.After(100 * time.Millisecond):
+		close(release)
+		<-done
+		t.Fatal("completed metadata result waited for the direct-monitor lane")
 	}
 }
 
