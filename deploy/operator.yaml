@@ -68,10 +68,10 @@ spec:
             - --discovery-timeout=3s
             - --monitor-interval=10s
             - --monitor-timeout=3s
-            - --metadata-func-timeout=1s
-            # Bounds one CR's direct-monitor fan-out. Total concurrent direct
-            # checks are this value times the active reconcile worker count.
-            - --monitor-workers-per-cr=10
+            - --bluegreen-metadata-func-timeout=1s
+            # Temporary global direct-monitor worker count; batch-7 saturation
+            # measurements must fix the production default before deployment.
+            - --monitor-workers=10
             # Status page snapshot cadence (one CR list per tick; the browser
             # polls at the same interval).
             - --status-refresh-interval=5s

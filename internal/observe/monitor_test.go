@@ -266,22 +266,26 @@ func TestMonitorPoolFreshDialQueryFailureNoRetry(t *testing.T) {
 	}
 }
 
-func TestMonitorPoolIdentityMismatchDropsWire(t *testing.T) {
+func TestMonitorPoolIdentityChangeRedialsBeforeProjection(t *testing.T) {
 	now := time.Now()
 	first := &fakeProbeConn{identity: "db-1"}
 	stale := &fakeProbeConn{identity: "db-2"}
 	dialer := &scriptedDialer{t: t, results: []dialResult{{conn: first}, {conn: stale}}}
 	m := poolChecks(dialer, &now)
 
-	if check := m.Check(context.Background(), poolTestCR(), map[string]string{"db-1": "db-1.example"}, 5432).Hosts["db-1"]; !check.Reachable {
+	probe := func() HostCheck {
+		raw := m.checkTargetRaw(context.Background(), poolTestCR(), "db-1.example", 5432, "user", "pass", time.Second)
+		return projectHostCheck("db-1", raw)
+	}
+	if check := probe(); !check.Reachable {
 		t.Fatalf("first probe not reachable: %s", check.Err)
 	}
 	first.identity = "db-2"
-	if check := m.Check(context.Background(), poolTestCR(), map[string]string{"db-1": "db-1.example"}, 5432).Hosts["db-1"]; check.Reachable || !strings.Contains(check.Err, "identity") {
+	if check := probe(); check.Reachable || !strings.Contains(check.Err, "identity") {
 		t.Fatalf("persistent mismatch must fail the probe, got %+v", check)
 	}
-	if dialer.dials != 2 || !first.closed || !stale.closed {
-		t.Fatalf("dials=%d closed={%v,%v}, want mismatching wires retried once then dropped",
+	if dialer.dials != 2 || !first.closed || stale.closed {
+		t.Fatalf("dials=%d closed={%v,%v}, want changed raw wire redialed and retained for semantic projection",
 			dialer.dials, first.closed, stale.closed)
 	}
 }
@@ -357,7 +361,7 @@ func TestMonitorPoolForgetClosesEverything(t *testing.T) {
 	if check := poolProbe(m, "db-1", "db-1.example"); !check.Reachable {
 		t.Fatalf("probe not reachable: %s", check.Err)
 	}
-	m.ForgetProbes("ns", "cr")
+	m.Pool.Forget(poolTestCR().UID)
 	if !conn.closed || len(m.Pool.conns) != 0 {
 		t.Fatalf("forget must close monitor wires: closed=%v conns=%d",
 			conn.closed, len(m.Pool.conns))
@@ -636,8 +640,8 @@ func TestMetadataFuncFallsBackToGreenWriter(t *testing.T) {
 			mu.Unlock()
 			return &e2eMetadataConn{status: "SWITCHOVER_IN_PROGRESS"}, nil
 		}
-		discovery := SQLDiscovery{Client: client, metadataDial: pool.dial, metadataNow: pool.now}
-		check := discovery.CheckMetadataFunc(context.Background(), baseCR.DeepCopy())
+		discovery := SQLDiscovery{Client: client, metadataDial: pool.dial}
+		check := discovery.ObserveMetadataFunc(context.Background(), baseCR.DeepCopy())
 		mu.Lock()
 		sourceDials, greenDials := dials["source"], dials["green"]
 		mu.Unlock()
@@ -663,8 +667,8 @@ func TestMetadataFuncFallsBackToGreenWriter(t *testing.T) {
 			mu.Unlock()
 			return &e2eMetadataConn{status: "SWITCHOVER_COMPLETED"}, nil
 		}
-		discovery := SQLDiscovery{Client: client, metadataDial: pool.dial, metadataNow: pool.now}
-		check := discovery.CheckMetadataFunc(context.Background(), baseCR.DeepCopy())
+		discovery := SQLDiscovery{Client: client, metadataDial: pool.dial}
+		check := discovery.ObserveMetadataFunc(context.Background(), baseCR.DeepCopy())
 		mu.Lock()
 		sourceDials, greenDials := dials["source"], dials["green"]
 		mu.Unlock()
@@ -691,8 +695,8 @@ func TestMetadataFuncFallsBackToGreenWriter(t *testing.T) {
 			mu.Unlock()
 			return &e2eMetadataConn{status: "SWITCHOVER_IN_PROGRESS"}, nil
 		}
-		discovery := SQLDiscovery{Client: client, metadataDial: pool.dial, metadataNow: pool.now}
-		check := discovery.CheckMetadataFunc(context.Background(), baseCR.DeepCopy())
+		discovery := SQLDiscovery{Client: client, metadataDial: pool.dial}
+		check := discovery.ObserveMetadataFunc(context.Background(), baseCR.DeepCopy())
 		mu.Lock()
 		sourceDials, greenDials := dials["source"], dials["green"]
 		mu.Unlock()
@@ -723,8 +727,8 @@ func TestMetadataFuncFallsBackToGreenWriter(t *testing.T) {
 			mu.Unlock()
 			return result, nil
 		}
-		discovery := SQLDiscovery{Client: client, metadataDial: pool.dial, metadataNow: pool.now}
-		check := discovery.CheckMetadataFunc(context.Background(), baseCR.DeepCopy())
+		discovery := SQLDiscovery{Client: client, metadataDial: pool.dial}
+		check := discovery.ObserveMetadataFunc(context.Background(), baseCR.DeepCopy())
 		mu.Lock()
 		sourceDials, greenDials := dials["source"], dials["green"]
 		mu.Unlock()
@@ -748,8 +752,8 @@ func TestMetadataFuncFallsBackToGreenWriter(t *testing.T) {
 			dials = append(dials, dsn)
 			return &e2eMetadataConn{status: "SWITCHOVER_IN_PROGRESS"}, nil
 		}
-		discovery := SQLDiscovery{Client: client, metadataDial: pool.dial, metadataNow: pool.now}
-		check := discovery.CheckMetadataFunc(context.Background(), cr)
+		discovery := SQLDiscovery{Client: client, metadataDial: pool.dial}
+		check := discovery.ObserveMetadataFunc(context.Background(), cr)
 		if check == nil || check.Err != "" || !check.GreenRetry ||
 			check.SourceSupported == nil || *check.SourceSupported ||
 			len(dials) != 1 || !strings.Contains(dials[0], "host="+greenEndpoint+" ") {
@@ -770,8 +774,8 @@ func TestMetadataFuncFallsBackToGreenWriter(t *testing.T) {
 			dials = append(dials, dsn)
 			return &e2eMetadataConn{status: "SWITCHOVER_IN_PROGRESS"}, nil
 		}
-		discovery := SQLDiscovery{Client: client, metadataDial: pool.dial, metadataNow: pool.now}
-		check := discovery.CheckMetadataFunc(context.Background(), cr)
+		discovery := SQLDiscovery{Client: client, metadataDial: pool.dial}
+		check := discovery.ObserveMetadataFunc(context.Background(), cr)
 		if check == nil || check.Err != "" || len(dials) != 1 ||
 			!strings.Contains(dials[0], "host="+greenEndpoint+" ") {
 			t.Fatalf("legacy direct Green result=%+v dials=%v", check, dials)
@@ -804,8 +808,8 @@ func TestMetadataFuncFallsBackToGreenWriter(t *testing.T) {
 			mu.Unlock()
 			return &e2eMetadataConn{status: status}, nil
 		}
-		discovery := SQLDiscovery{Client: client, metadataDial: pool.dial, metadataNow: pool.now}
-		check := discovery.CheckMetadataFunc(context.Background(), cr)
+		discovery := SQLDiscovery{Client: client, metadataDial: pool.dial}
+		check := discovery.ObserveMetadataFunc(context.Background(), cr)
 		mu.Lock()
 		sourceDials, greenDials := dials["source"], dials["green"]
 		mu.Unlock()
@@ -831,8 +835,8 @@ func TestMetadataFuncFallsBackToGreenWriter(t *testing.T) {
 			mu.Unlock()
 			return nil, errors.New("Green dial failed")
 		}
-		discovery := SQLDiscovery{Client: client, metadataDial: pool.dial, metadataNow: pool.now}
-		check := discovery.CheckMetadataFunc(context.Background(), baseCR.DeepCopy())
+		discovery := SQLDiscovery{Client: client, metadataDial: pool.dial}
+		check := discovery.ObserveMetadataFunc(context.Background(), baseCR.DeepCopy())
 		mu.Lock()
 		sourceDials, greenDials := dials["source"], dials["green"]
 		mu.Unlock()
@@ -852,8 +856,8 @@ func TestMetadataFuncFallsBackToGreenWriter(t *testing.T) {
 			dials++
 			return nil, errors.New("source dial failed")
 		}
-		discovery := SQLDiscovery{Client: client, metadataDial: pool.dial, metadataNow: pool.now}
-		check := discovery.CheckMetadataFunc(context.Background(), cr)
+		discovery := SQLDiscovery{Client: client, metadataDial: pool.dial}
+		check := discovery.ObserveMetadataFunc(context.Background(), cr)
 		if check != nil || dials != 1 {
 			t.Fatalf("a stale target must not be retried or project the source error: result=%+v dials=%d", check, dials)
 		}
@@ -868,8 +872,8 @@ func TestMetadataFuncFallsBackToGreenWriter(t *testing.T) {
 			dials++
 			return nil, errors.New("source dial failed")
 		}
-		discovery := SQLDiscovery{Client: client, metadataDial: pool.dial, metadataNow: pool.now}
-		check := discovery.CheckMetadataFunc(context.Background(), cr)
+		discovery := SQLDiscovery{Client: client, metadataDial: pool.dial}
+		check := discovery.ObserveMetadataFunc(context.Background(), cr)
 		if check != nil || dials != 1 {
 			t.Fatalf("the source coordinate must not be retried or project its error: result=%+v dials=%d", check, dials)
 		}
@@ -916,11 +920,9 @@ func metadataDiscoveryTestWorld(t *testing.T, pool *ProbePool, withGreen bool) (
 		}
 	}
 	return &SQLDiscovery{
-		Client:                       kube,
-		MetadataTimeout:              50 * time.Millisecond,
-		MetadataFuncPreparedInterval: time.Second,
-		metadataDial:                 pool.dial,
-		metadataNow:                  pool.now,
+		Client:          kube,
+		MetadataTimeout: 50 * time.Millisecond,
+		metadataDial:    pool.dial,
 	}, cr
 }
 
@@ -940,11 +942,11 @@ func TestMetadataFuncDialsFreshForEveryDueCheck(t *testing.T) {
 	}
 	discovery, cr := metadataDiscoveryTestWorld(t, pool, false)
 
-	if check := discovery.CheckMetadataFunc(context.Background(), cr); check == nil || check.Err != "" {
+	if check := discovery.ObserveMetadataFunc(context.Background(), cr); check == nil || check.Err != "" {
 		t.Fatalf("first check: %+v", check)
 	}
 	now = now.Add(2 * time.Second)
-	if check := discovery.CheckMetadataFunc(context.Background(), cr); check == nil || check.Err != "" {
+	if check := discovery.ObserveMetadataFunc(context.Background(), cr); check == nil || check.Err != "" {
 		t.Fatalf("second check: %+v", check)
 	}
 	if dials != 2 || !first.closed || !second.closed {
@@ -962,21 +964,8 @@ func TestMetadataFuncSourceErrorWithoutGreenTargetAbstains(t *testing.T) {
 	}
 	discovery, cr := metadataDiscoveryTestWorld(t, pool, false)
 
-	if check := discovery.CheckMetadataFunc(context.Background(), cr); check != nil {
+	if check := discovery.ObserveMetadataFunc(context.Background(), cr); check != nil {
 		t.Fatalf("a source-only transport error must not become a final metadata answer: %+v", check)
-	}
-}
-
-func TestMetadataFuncForgetDropsCadence(t *testing.T) {
-	discovery := &SQLDiscovery{
-		metadataAt: map[string]time.Time{
-			"ns/keep": time.Unix(1, 0),
-			"ns/drop": time.Unix(2, 0),
-		},
-	}
-	discovery.ForgetMetadataFunc("ns", "drop")
-	if _, found := discovery.metadataAt["ns/drop"]; found || len(discovery.metadataAt) != 1 {
-		t.Fatalf("deleted CR pacing remains: %+v", discovery.metadataAt)
 	}
 }
 
@@ -1000,7 +989,7 @@ func TestMetadataFuncStartsSourceAndGreenTogether(t *testing.T) {
 	}
 	discovery, cr := metadataDiscoveryTestWorld(t, pool, true)
 	done := make(chan *MetadataFuncCheck, 1)
-	go func() { done <- discovery.CheckMetadataFunc(context.Background(), cr) }()
+	go func() { done <- discovery.ObserveMetadataFunc(context.Background(), cr) }()
 
 	<-sourceStarted
 	select {
@@ -1039,7 +1028,7 @@ func TestMetadataFuncEndpointsShareOneDeadline(t *testing.T) {
 	discovery, cr := metadataDiscoveryTestWorld(t, pool, true)
 	discovery.MetadataTimeout = 40 * time.Millisecond
 
-	check := discovery.CheckMetadataFunc(context.Background(), cr)
+	check := discovery.ObserveMetadataFunc(context.Background(), cr)
 	if check == nil || check.Err == "" {
 		t.Fatalf("both endpoint timeouts must be returned as one failure: %+v", check)
 	}

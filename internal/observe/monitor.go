@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
@@ -16,139 +15,22 @@ import (
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 )
 
-// DefaultMonitorWorkersPerCR bounds one CR's direct-monitor lane. The global
-// reconcile worker limit bounds how many such lanes run at once.
-const DefaultMonitorWorkersPerCR = 10
+// DefaultMonitorWorkers is temporary until the batch-7 saturation benchmark
+// fixes the operator-wide direct-monitor worker default.
+const DefaultMonitorWorkers = 10
 
-// HostChecks is the real HostMonitor: it dials every given endpoint
-// concurrently and records per-host facts.
+// HostChecks executes one coordinator-owned direct backend probe.
 type HostChecks struct {
 	Client client.Client
 	// Timeout bounds one per-host check — an operator flag
 	// (--monitor-timeout), common to every CR; zero means the default.
 	Timeout time.Duration
-	// Workers bounds direct checks inside one CR's monitor lane. Zero keeps
-	// DefaultMonitorWorkersPerCR; the manager's --workers separately bounds
-	// the number of CR lanes that can run together.
-	Workers int
 	// Pool keeps probe connections alive across observation passes. A nil
 	// pool dials fresh for every probe.
 	Pool *ProbePool
 	// dial and now are test seams for the nil-pool path.
 	dial func(ctx context.Context, dsn string) (probeConn, error)
 	now  func() time.Time
-}
-
-// Check dials each instance endpoint once. A failed dial is a fact
-// (Reachable=false plus the error), never an aborted observation. Check is a
-// pure probe: pool pruning and the metadata check belong to Observe's
-// assembly point, because one Check call sees only its own round's targets.
-func (m HostChecks) Check(ctx context.Context, cr *v1alpha1.PgBouncerAurora, endpoints map[string]string, port int32) MonitorObservation {
-	out := MonitorObservation{Ran: true, Hosts: map[string]HostCheck{}}
-	if len(endpoints) == 0 {
-		return out
-	}
-
-	username, password, err := managerCredentials(m.Client, ctx, cr)
-	if err != nil {
-		for name := range endpoints {
-			out.Hosts[name] = HostCheck{Err: err.Error()}
-		}
-		return out
-	}
-
-	timeout := m.Timeout
-	if timeout <= 0 {
-		timeout = 3 * time.Second
-	}
-
-	workers := monitorWorkerCount(m.Workers, len(endpoints))
-	tasks := make(chan monitorTask)
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for task := range tasks {
-				raw := m.checkTargetRaw(ctx, cr, task.endpoint, port, username, password, timeout)
-				expected := expectedIdentityFor(task.name)
-				check := projectHostCheck(expected, raw)
-				if raw.Reachable && !check.Reachable && m.Pool != nil {
-					entry := m.Pool.entry(cr.UID, types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}, task.endpoint, port)
-					entry.mu.Lock()
-					entry.close()
-					entry.mu.Unlock()
-				}
-				mu.Lock()
-				out.Hosts[task.name] = check
-				mu.Unlock()
-			}
-		}()
-	}
-	for name, endpoint := range endpoints {
-		tasks <- monitorTask{name: name, endpoint: endpoint}
-	}
-	close(tasks)
-	wg.Wait()
-	return out
-}
-
-type monitorTask struct {
-	name     string
-	endpoint string
-}
-
-// expectedIdentityFor maps a monitor target key to its identity expectation.
-// "cluster:" keys probe an Aurora cluster DNS name whose answering instance
-// is the observation itself, so they carry no expectation.
-func expectedIdentityFor(name string) string {
-	if strings.HasPrefix(name, "cluster:") {
-		return ""
-	}
-	return name
-}
-
-func monitorWorkerCount(configured, targets int) int {
-	if targets <= 0 {
-		return 0
-	}
-	if configured <= 0 {
-		configured = DefaultMonitorWorkersPerCR
-	}
-	if configured > targets {
-		return targets
-	}
-	return configured
-}
-
-// PruneProbes applies the pass-wide retained set Observe assembled. A nil
-// pool has nothing to prune.
-func (m HostChecks) PruneProbes(cr *v1alpha1.PgBouncerAurora, retained map[ProbeTarget]bool) {
-	if m.Pool == nil {
-		return
-	}
-	m.Pool.prune(cr.UID, retained)
-}
-
-// ForgetProbes is the CR-deletion boundary: the runtime calls it on NotFound
-// so a deleted CR's wires and pacing record do not outlive it.
-func (m HostChecks) ForgetProbes(namespace, name string) {
-	if m.Pool == nil {
-		return
-	}
-	key := types.NamespacedName{Namespace: namespace, Name: name}
-	m.Pool.mu.Lock()
-	uids := make([]types.UID, 0, 1)
-	for uid, owner := range m.Pool.owners {
-		if owner == key {
-			uids = append(uids, uid)
-		}
-	}
-	m.Pool.mu.Unlock()
-	for _, uid := range uids {
-		m.Pool.Forget(uid)
-	}
 }
 
 // checkTargetRaw probes one physical endpoint without applying semantic identity policy.

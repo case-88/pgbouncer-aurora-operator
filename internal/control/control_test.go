@@ -18,10 +18,63 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
+// scenarioSnapshot keeps pre-coordinator monitor inputs inside tests. The
+// production Snapshot exposes only coordinator edges, levels, and typed facts.
+type scenarioSnapshot struct {
+	Now                          time.Time
+	Resource                     *v1alpha1.PgBouncerAurora
+	DiscoveryInterval            time.Duration
+	MonitorInterval              time.Duration
+	BlueGreenSwitchTimeout       time.Duration
+	BlueGreenSwitchResumeTimeout time.Duration
+	UpgradeTrigger               observe.UpgradeTrigger
+	Trigger                      observe.ObservationTrigger
+	Manager                      observe.ManagerSelfObservation
+	DirectEdges                  []observe.DirectSample
+	DirectLevels                 observe.DirectLevelView
+	ObservationToken             observe.ObservationToken
+	MetadataFunc                 *observe.MetadataFuncCheck
+	Discovery                    observe.DiscoveryObservation
+	BlueGreenTargetDiscovery     observe.DiscoveryObservation
+	RDS                          observe.RDSObservation
+	ReaderAdmissionDue           bool
+	Workloads                    observe.WorkloadObservation
+	Published                    observe.PublishedObservation
+
+	SourceMonitor              observe.MonitorObservation
+	BlueGreenTargetMonitor     observe.MonitorObservation
+	BlueGreenCoordinateMonitor observe.BlueGreenCoordinateMonitorObservation
+	Monitor                    observe.MonitorObservation
+}
+
+func (s scenarioSnapshot) production() observe.Snapshot {
+	return observe.Snapshot{
+		Now:                          s.Now,
+		Resource:                     s.Resource,
+		DiscoveryInterval:            s.DiscoveryInterval,
+		MonitorInterval:              s.MonitorInterval,
+		BlueGreenSwitchTimeout:       s.BlueGreenSwitchTimeout,
+		BlueGreenSwitchResumeTimeout: s.BlueGreenSwitchResumeTimeout,
+		UpgradeTrigger:               s.UpgradeTrigger,
+		Trigger:                      s.Trigger,
+		Manager:                      s.Manager,
+		DirectEdges:                  s.DirectEdges,
+		DirectLevels:                 s.DirectLevels,
+		ObservationToken:             s.ObservationToken,
+		MetadataFunc:                 s.MetadataFunc,
+		Discovery:                    s.Discovery,
+		BlueGreenTargetDiscovery:     s.BlueGreenTargetDiscovery,
+		RDS:                          s.RDS,
+		ReaderAdmissionDue:           s.ReaderAdmissionDue,
+		Workloads:                    s.Workloads,
+		Published:                    s.Published,
+	}
+}
+
 // syncLegacyObservation projects pre-coordinator fixtures through the same
 // semantic lane/slot model consumed by production control. It is test-only:
 // production has no fallback to the removed joined monitor view.
-func syncLegacyObservation(s *observe.Snapshot) {
+func syncLegacyObservation(s *scenarioSnapshot) {
 	if s.SourceMonitor.MetadataFunc != nil {
 		s.MetadataFunc = s.SourceMonitor.MetadataFunc
 	}
@@ -46,8 +99,13 @@ func syncLegacyObservation(s *observe.Snapshot) {
 	add := func(lane, member, coordinate, endpoint string, port int32, check observe.HostCheck) {
 		sequence++
 		key := observe.DirectSubscriptionKey{Lane: lane, Member: member, Coordinate: coordinate}
+		expectedIdentity := member
+		if strings.HasPrefix(member, "cluster:") {
+			expectedIdentity = ""
+		}
 		sample := observe.DirectSample{
-			Key: key, Endpoint: endpoint, Port: port, Sequence: sequence, Revision: revision,
+			Key: key, Endpoint: endpoint, Port: port, ExpectedIdentity: expectedIdentity,
+			Sequence: sequence, Revision: revision,
 			StartedAt: s.Now, ObservedAt: s.Now, Check: check,
 		}
 		s.DirectEdges = append(s.DirectEdges, sample)
@@ -175,38 +233,37 @@ func syncLegacyObservation(s *observe.Snapshot) {
 
 }
 
-func decideSnapshot(s observe.Snapshot) Decision {
+func productionSnapshot(s scenarioSnapshot) observe.Snapshot {
 	syncLegacyObservation(&s)
-	return Decide(s)
+	return s.production()
 }
 
-func decideEvidenceSnapshot(s observe.Snapshot) EvidenceVerdict {
-	syncLegacyObservation(&s)
-	return DecideEvidence(s)
+func decideSnapshot(s scenarioSnapshot) Decision {
+	return Decide(productionSnapshot(s))
 }
 
-func decideHealthSnapshot(s observe.Snapshot) HealthVerdict {
-	syncLegacyObservation(&s)
-	return DecideHealth(s)
+func decideEvidenceSnapshot(s scenarioSnapshot) EvidenceVerdict {
+	return DecideEvidence(productionSnapshot(s))
 }
 
-func decideBlueGreenSnapshot(s observe.Snapshot, evidence EvidenceVerdict, health HealthVerdict) BlueGreenVerdict {
-	syncLegacyObservation(&s)
-	return DecideBlueGreen(s, evidence, health)
+func decideHealthSnapshot(s scenarioSnapshot) HealthVerdict {
+	return DecideHealth(productionSnapshot(s))
 }
 
-func reportBlueGreenSnapshot(s observe.Snapshot, verdict BlueGreenVerdict) v1alpha1.BlueGreenStatus {
-	syncLegacyObservation(&s)
-	return reportBlueGreen(s, verdict)
+func decideBlueGreenSnapshot(s scenarioSnapshot, evidence EvidenceVerdict, health HealthVerdict) BlueGreenVerdict {
+	return DecideBlueGreen(productionSnapshot(s), evidence, health)
 }
 
-func reportMetadataFuncSnapshot(s observe.Snapshot) *v1alpha1.BlueGreenMetadataFuncStatus {
-	syncLegacyObservation(&s)
-	return reportMetadataFunc(s)
+func reportBlueGreenSnapshot(s scenarioSnapshot, verdict BlueGreenVerdict) v1alpha1.BlueGreenStatus {
+	return reportBlueGreen(productionSnapshot(s), verdict)
 }
 
-func snapshotWith(mutate func(*observe.Snapshot)) observe.Snapshot {
-	s := observe.Snapshot{
+func reportMetadataFuncSnapshot(s scenarioSnapshot) *v1alpha1.BlueGreenMetadataFuncStatus {
+	return reportMetadataFunc(productionSnapshot(s))
+}
+
+func snapshotWith(mutate func(*scenarioSnapshot)) scenarioSnapshot {
+	s := scenarioSnapshot{
 		Now: time.Unix(1752300000, 0),
 		Discovery: observe.DiscoveryObservation{
 			Ran:     true,
@@ -236,7 +293,7 @@ func snapshotWith(mutate func(*observe.Snapshot)) observe.Snapshot {
 func TestDecideEvidence(t *testing.T) {
 	cases := []struct {
 		name           string
-		mutate         func(*observe.Snapshot)
+		mutate         func(*scenarioSnapshot)
 		wantConfidence string
 		wantWriter     string
 		wantConflict   bool
@@ -249,7 +306,7 @@ func TestDecideEvidence(t *testing.T) {
 		},
 		{
 			name: "sql alone without monitor support is probable",
-			mutate: func(s *observe.Snapshot) {
+			mutate: func(s *scenarioSnapshot) {
 				s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
 				s.Monitor = observe.MonitorObservation{}
 			},
@@ -258,7 +315,7 @@ func TestDecideEvidence(t *testing.T) {
 		},
 		{
 			name: "sql plus writable monitor check confirms without rds",
-			mutate: func(s *observe.Snapshot) {
+			mutate: func(s *scenarioSnapshot) {
 				s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeBusy}
 			},
 			wantConfidence: ConfidenceConfirmed,
@@ -266,7 +323,7 @@ func TestDecideEvidence(t *testing.T) {
 		},
 		{
 			name: "rds abstains when sql failed without direct proof",
-			mutate: func(s *observe.Snapshot) {
+			mutate: func(s *scenarioSnapshot) {
 				s.Discovery = observe.DiscoveryObservation{Ran: true, Err: "connect timeout"}
 				s.Monitor = observe.MonitorObservation{}
 			},
@@ -275,7 +332,7 @@ func TestDecideEvidence(t *testing.T) {
 		},
 		{
 			name: "rds and writable monitor cannot replace missing sql truth",
-			mutate: func(s *observe.Snapshot) {
+			mutate: func(s *scenarioSnapshot) {
 				s.Discovery = observe.DiscoveryObservation{Ran: true, Err: "connect timeout"}
 				s.RDS.Writer = "db-2"
 				s.Monitor = observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
@@ -287,7 +344,7 @@ func TestDecideEvidence(t *testing.T) {
 		},
 		{
 			name: "stale rds disagreement does not override sql",
-			mutate: func(s *observe.Snapshot) {
+			mutate: func(s *scenarioSnapshot) {
 				s.RDS.Writer = "db-2"
 			},
 			wantConfidence: ConfidenceConfirmed,
@@ -296,7 +353,7 @@ func TestDecideEvidence(t *testing.T) {
 		},
 		{
 			name: "sql remains probable when stale rds disagrees and monitor abstains",
-			mutate: func(s *observe.Snapshot) {
+			mutate: func(s *scenarioSnapshot) {
 				s.RDS.Writer = "db-2"
 				s.Monitor = observe.MonitorObservation{}
 			},
@@ -306,7 +363,7 @@ func TestDecideEvidence(t *testing.T) {
 		},
 		{
 			name: "monitor vetoes a read-only claimed writer",
-			mutate: func(s *observe.Snapshot) {
+			mutate: func(s *scenarioSnapshot) {
 				s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 			},
 			wantConfidence: ConfidenceConflict,
@@ -315,7 +372,7 @@ func TestDecideEvidence(t *testing.T) {
 		},
 		{
 			name: "monitor vetoes a claimed writer in recovery",
-			mutate: func(s *observe.Snapshot) {
+			mutate: func(s *scenarioSnapshot) {
 				s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, InRecovery: true}
 			},
 			wantConfidence: ConfidenceConflict,
@@ -324,7 +381,7 @@ func TestDecideEvidence(t *testing.T) {
 		},
 		{
 			name: "nothing answered is unknown",
-			mutate: func(s *observe.Snapshot) {
+			mutate: func(s *scenarioSnapshot) {
 				s.Discovery = observe.DiscoveryObservation{Ran: true, Err: "down"}
 				s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeFailed}
 				s.Monitor = observe.MonitorObservation{}
@@ -353,7 +410,7 @@ func TestDecideEvidence(t *testing.T) {
 }
 
 func TestDecideEvidenceReadersExcludeWriterAndKeepUnreachable(t *testing.T) {
-	got := decideEvidenceSnapshot(snapshotWith(func(s *observe.Snapshot) {
+	got := decideEvidenceSnapshot(snapshotWith(func(s *scenarioSnapshot) {
 		// db-2 is unreachable this pass: it stays in the evidence view;
 		// removal timing belongs to the reader scenario's thresholds.
 		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: false, Err: "timeout"}
@@ -421,10 +478,10 @@ func readyManagerSelf() observe.ManagerSelfObservation {
 	}
 }
 
-func upgradeSnapshot(policy v1alpha1.AgentUpgradePolicy, trigger observe.UpgradeTriggerKind) observe.Snapshot {
+func upgradeSnapshot(policy v1alpha1.AgentUpgradePolicy, trigger observe.UpgradeTriggerKind) scenarioSnapshot {
 	writer := upgradeDesired(contract.RoleWriter, "db-1.example")
 	reader := upgradeDesired(contract.RoleReader, "db-0.example")
-	return observe.Snapshot{
+	return scenarioSnapshot{
 		Now: time.Unix(1752300000, 0),
 		Resource: &v1alpha1.PgBouncerAurora{
 			Spec: v1alpha1.PgBouncerAuroraSpec{
@@ -446,7 +503,7 @@ func upgradeSnapshot(policy v1alpha1.AgentUpgradePolicy, trigger observe.Upgrade
 
 func TestAgentUpgradeNeverStartsFromOrdinaryReconcile(t *testing.T) {
 	s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, observe.UpgradeTriggerNone)
-	got := decideAgentUpgrade(s, DecideAgentContract(s), AgentUpgradeGate{})
+	got := decideAgentUpgrade(s.production(), DecideAgentContract(s.production()), AgentUpgradeGate{})
 
 	if got.Started || got.Current != "" || got.Phase != v1alpha1.AgentUpgradePhaseNone {
 		t.Fatalf("ordinary reconcile started an upgrade: %#v", got)
@@ -463,7 +520,7 @@ func TestAgentUpgradeStartsOnlyFromStartupOrCron(t *testing.T) {
 	for _, trigger := range []observe.UpgradeTriggerKind{observe.UpgradeTriggerStartup, observe.UpgradeTriggerCron} {
 		t.Run(string(trigger), func(t *testing.T) {
 			s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, trigger)
-			got := decideAgentUpgrade(s, DecideAgentContract(s), AgentUpgradeGate{})
+			got := decideAgentUpgrade(s.production(), DecideAgentContract(s.production()), AgentUpgradeGate{})
 			if !got.Started || got.Current != contract.RoleReader || got.Phase != v1alpha1.AgentUpgradePhaseUpgrading {
 				t.Fatalf("trigger %q must start the reader stage: %#v", trigger, got)
 			}
@@ -481,7 +538,7 @@ func TestAgentUpgradeDoesNotStartFromIncompleteWorkloadObservation(t *testing.T)
 	s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, observe.UpgradeTriggerStartup)
 	s.Workloads.Err = "list deployments and pods"
 
-	got := decideAgentUpgrade(s, DecideAgentContract(s), AgentUpgradeGate{})
+	got := decideAgentUpgrade(s.production(), DecideAgentContract(s.production()), AgentUpgradeGate{})
 	if got.Started || got.Current != "" || got.Phase != v1alpha1.AgentUpgradePhaseNone {
 		t.Fatalf("incomplete workload observation started a campaign: %#v", got)
 	}
@@ -492,7 +549,7 @@ func TestAgentUpgradeDoesNotStartFromIncompleteWorkloadObservation(t *testing.T)
 
 func TestAgentUpgradeStartupCheckDoesNotStartCampaign(t *testing.T) {
 	s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, observe.UpgradeTriggerStartupCheck)
-	got := decideAgentUpgrade(s, DecideAgentContract(s), AgentUpgradeGate{})
+	got := decideAgentUpgrade(s.production(), DecideAgentContract(s.production()), AgentUpgradeGate{})
 
 	if got.Started || got.Current != "" || got.Phase != v1alpha1.AgentUpgradePhaseNone {
 		t.Fatalf("startup check started an upgrade: %#v", got)
@@ -507,7 +564,7 @@ func TestAgentUpgradeUsesActualManagerImageWhenSpecImageIsEmpty(t *testing.T) {
 	s.Resource.Spec.Agent.Image = ""
 	s.Manager.Image = "agent:manager-current"
 
-	got := decideAgentUpgrade(s, DecideAgentContract(s), AgentUpgradeGate{})
+	got := decideAgentUpgrade(s.production(), DecideAgentContract(s.production()), AgentUpgradeGate{})
 	if !got.Started || got.TargetImage != "agent:manager-current" || got.Current != contract.RoleReader {
 		t.Fatalf("implicit target must be the ready manager Pod image: %#v", got)
 	}
@@ -530,7 +587,7 @@ func TestAgentUpgradeRequiresReadyLatestManagerForNewCampaign(t *testing.T) {
 			s := upgradeSnapshot(v1alpha1.AgentUpgradeRollout, observe.UpgradeTriggerStartup)
 			tc.mutate(&s.Manager)
 
-			got := decideAgentUpgrade(s, DecideAgentContract(s), AgentUpgradeGate{})
+			got := decideAgentUpgrade(s.production(), DecideAgentContract(s.production()), AgentUpgradeGate{})
 			if got.Started || got.BlockedReason == "" {
 				t.Fatalf("unsafe manager must reject a new campaign: %#v", got)
 			}
@@ -552,7 +609,7 @@ func TestAgentUpgradeSmartContinuesAfterReaderConverges(t *testing.T) {
 	s.Workloads.Reader.AgentInitImage = "agent:new"
 	s.Workloads.Reader.AgentSidecarImage = "agent:new"
 
-	got := decideAgentUpgrade(s, DecideAgentContract(s), AgentUpgradeGate{})
+	got := decideAgentUpgrade(s.production(), DecideAgentContract(s.production()), AgentUpgradeGate{})
 	if got.Started || got.Current != contract.RoleWriter || got.Phase != v1alpha1.AgentUpgradePhaseUpgrading {
 		t.Fatalf("reader convergence must continue at writer without a new trigger: %#v", got)
 	}
@@ -567,7 +624,7 @@ func TestAgentUpgradeSmartContinuesAfterReaderConverges(t *testing.T) {
 func TestAgentUpgradeDefersImageStageDuringTopologyTransition(t *testing.T) {
 	t.Run("new campaign is recorded without starting a rollout", func(t *testing.T) {
 		s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, observe.UpgradeTriggerStartup)
-		got := decideAgentUpgrade(s, DecideAgentContract(s), AgentUpgradeGate{TopologyTransitionInProgress: true})
+		got := decideAgentUpgrade(s.production(), DecideAgentContract(s.production()), AgentUpgradeGate{TopologyTransitionInProgress: true})
 
 		if !got.Started || got.Current != contract.RoleReader || got.Phase != v1alpha1.AgentUpgradePhaseUpgrading {
 			t.Fatalf("authorized campaign must remain durable while deferred: %#v", got)
@@ -589,7 +646,7 @@ func TestAgentUpgradeDefersImageStageDuringTopologyTransition(t *testing.T) {
 		s.Workloads.Reader.AgentInitImage = "agent:new"
 		s.Workloads.Reader.AgentSidecarImage = "agent:new"
 
-		got := decideAgentUpgrade(s, DecideAgentContract(s), AgentUpgradeGate{TopologyTransitionInProgress: true})
+		got := decideAgentUpgrade(s.production(), DecideAgentContract(s.production()), AgentUpgradeGate{TopologyTransitionInProgress: true})
 		if got.Current != contract.RoleReader || got.Workloads.Writer.AgentSidecarImage != "agent:old" {
 			t.Fatalf("topology transition advanced Smart to writer: %#v", got)
 		}
@@ -600,7 +657,7 @@ func TestAgentUpgradeDefersImageStageDuringTopologyTransition(t *testing.T) {
 }
 
 func TestFailoverContinuesWhileSmartNextStageIsDeferred(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Resource.Spec.Agent = v1alpha1.AgentSpec{Image: "agent:new", UpgradePolicy: v1alpha1.AgentUpgradeSmart}
 		s.Resource.Status.AgentUpgrade = v1alpha1.AgentUpgradeStatus{
 			Policy:      v1alpha1.AgentUpgradeSmart,
@@ -682,7 +739,7 @@ func TestAgentUpgradeKeepsAuthorizedTargetWhenSpecChangesMidCampaign(t *testing.
 	}
 	s.Resource.Spec.Agent.Image = "agent:later"
 
-	got := decideAgentUpgrade(s, DecideAgentContract(s), AgentUpgradeGate{})
+	got := decideAgentUpgrade(s.production(), DecideAgentContract(s.production()), AgentUpgradeGate{})
 	if got.TargetImage != "agent:new" || got.Workloads.Reader.AgentSidecarImage != "agent:new" {
 		t.Fatalf("active campaign must keep its durable target: %#v", got)
 	}
@@ -701,8 +758,8 @@ func TestAgentUpgradeSmartWaitsForCurrentRolePendingAck(t *testing.T) {
 	s.Workloads.Reader.Pods[0].Ready = false
 	s.Workloads.Reader.Pods[0].HasAck = false
 
-	compatibility := DecideAgentContract(s)
-	got := decideAgentUpgrade(s, compatibility, AgentUpgradeGate{})
+	compatibility := DecideAgentContract(s.production())
+	got := decideAgentUpgrade(s.production(), compatibility, AgentUpgradeGate{})
 	if got.Phase != v1alpha1.AgentUpgradePhaseWaitingForConvergence || got.Current != contract.RoleReader {
 		t.Fatalf("reader pending ack must hold the current Smart role: %#v", got)
 	}
@@ -718,13 +775,13 @@ func TestAgentUpgradeCronRestartsMalformedBlockedCampaign(t *testing.T) {
 		TargetImage: "agent:old-target",
 		Phase:       v1alpha1.AgentUpgradePhaseBlocked,
 	}
-	blocked := decideAgentUpgrade(s, DecideAgentContract(s), AgentUpgradeGate{})
+	blocked := decideAgentUpgrade(s.production(), DecideAgentContract(s.production()), AgentUpgradeGate{})
 	if blocked.Started || blocked.TargetImage != "agent:old-target" || blocked.Phase != v1alpha1.AgentUpgradePhaseBlocked {
 		t.Fatalf("ordinary reconcile must preserve malformed blocked campaign: %#v", blocked)
 	}
 
 	s.UpgradeTrigger = observe.UpgradeTrigger{Kind: observe.UpgradeTriggerCron}
-	restarted := decideAgentUpgrade(s, DecideAgentContract(s), AgentUpgradeGate{})
+	restarted := decideAgentUpgrade(s.production(), DecideAgentContract(s.production()), AgentUpgradeGate{})
 	if !restarted.Started || restarted.TargetImage != "agent:new" ||
 		restarted.Current != contract.RoleReader || restarted.Phase != v1alpha1.AgentUpgradePhaseUpgrading {
 		t.Fatalf("cron must restart malformed blocked campaign: %#v", restarted)
@@ -735,7 +792,7 @@ func TestAgentUpgradePolicyMatrix(t *testing.T) {
 	t.Run("none preserves existing and creates missing with target", func(t *testing.T) {
 		s := upgradeSnapshot(v1alpha1.AgentUpgradeNone, observe.UpgradeTriggerStartup)
 		s.Workloads.Reader = observe.RoleWorkload{}
-		got := decideAgentUpgrade(s, DecideAgentContract(s), AgentUpgradeGate{})
+		got := decideAgentUpgrade(s.production(), DecideAgentContract(s.production()), AgentUpgradeGate{})
 		if got.Workloads.Writer.AgentSidecarImage != "agent:old" || got.Workloads.Reader.AgentSidecarImage != "agent:new" {
 			t.Fatalf("None image plan = %#v", got.Workloads)
 		}
@@ -743,7 +800,7 @@ func TestAgentUpgradePolicyMatrix(t *testing.T) {
 
 	t.Run("rollout changes both only when authorized", func(t *testing.T) {
 		s := upgradeSnapshot(v1alpha1.AgentUpgradeRollout, observe.UpgradeTriggerCron)
-		got := decideAgentUpgrade(s, DecideAgentContract(s), AgentUpgradeGate{})
+		got := decideAgentUpgrade(s.production(), DecideAgentContract(s.production()), AgentUpgradeGate{})
 		if !got.Started || got.Phase != v1alpha1.AgentUpgradePhaseRollout ||
 			got.Workloads.Reader.AgentSidecarImage != "agent:new" || got.Workloads.Writer.AgentSidecarImage != "agent:new" {
 			t.Fatalf("Rollout plan = %#v", got)
@@ -755,13 +812,13 @@ func TestAgentContractSafetyScopesPendingAckAndFreezesServingUnknown(t *testing.
 	s := upgradeSnapshot(v1alpha1.AgentUpgradeSmart, observe.UpgradeTriggerNone)
 	s.Workloads.Reader.Pods[0].Ready = false
 	s.Workloads.Reader.Pods[0].HasAck = false
-	pending := DecideAgentContract(s)
+	pending := DecideAgentContract(s.production())
 	if pending.Freeze || pending.Phase != AgentContractPendingAck || !pending.Pending[contract.RoleReader] {
 		t.Fatalf("new unready pod must be a scoped pending ack: %#v", pending)
 	}
 
 	s.Workloads.Reader.Pods[0].Ready = true
-	servingUnknown := DecideAgentContract(s)
+	servingUnknown := DecideAgentContract(s.production())
 	if !servingUnknown.Freeze || servingUnknown.Phase != AgentContractServingUnknown {
 		t.Fatalf("serving pod without ack must freeze: %#v", servingUnknown)
 	}
@@ -803,12 +860,12 @@ func TestGateVerdictCombinesCrossScenarioSafety(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			s := observe.Snapshot{
+			s := scenarioSnapshot{
 				Published: observe.PublishedObservation{Err: tt.published},
 				Workloads: observed,
 			}
 			s.Workloads.Err = tt.workloads
-			got := decideGate(s, AgentContractVerdict{Freeze: tt.freeze}, tt.plan)
+			got := decideGate(productionSnapshot(s), AgentContractVerdict{Freeze: tt.freeze}, tt.plan)
 			if got.Mode != tt.wantMode || got.PublishedReadIncomplete != tt.wantConfig ||
 				got.WorkloadReadIncomplete != tt.wantWork || got.ContractFreeze != tt.wantFreeze {
 				t.Fatalf("gate verdict = %#v", got)
@@ -878,7 +935,7 @@ func TestAgentContractNegotiatesTheHighestCommonVersion(t *testing.T) {
 		role.Pods[0].Ack.AppliedContractVersion = 1
 	}
 
-	got := DecideAgentContract(s)
+	got := DecideAgentContract(s.production())
 	if got.Freeze || got.Phase != AgentContractCompatible || got.ActiveVersion != contract.Version {
 		t.Fatalf("overlapping ranges must choose the newest common dialect: %#v", got)
 	}
@@ -991,7 +1048,7 @@ func TestAgentUpgradeEventsAreQuietOutsideMeaningfulChanges(t *testing.T) {
 // (streak at cap, recovery floor long since satisfied, fresh timestamp) unless
 // the fixture already seeded that name. Tests that verify the promotion gates
 // delete their candidate's record after building the snapshot.
-func seedEstablishedHealth(s *observe.Snapshot) {
+func seedEstablishedHealth(s *scenarioSnapshot) {
 	if s.Resource == nil || !s.Monitor.Ran {
 		return
 	}
@@ -1017,7 +1074,7 @@ func seedEstablishedHealth(s *observe.Snapshot) {
 	}
 }
 
-func readerSnapshot(mutate func(*observe.Snapshot)) observe.Snapshot {
+func readerSnapshot(mutate func(*scenarioSnapshot)) scenarioSnapshot {
 	s := snapshotWith(nil)
 	// Most pre-existing scenario fixtures exercise their own flow rather than
 	// health hysteresis. Pin one-pass recovery here; dedicated tests below cover
@@ -1056,18 +1113,17 @@ func readerSnapshot(mutate func(*observe.Snapshot)) observe.Snapshot {
 	return s
 }
 
-func decideReadersOn(s observe.Snapshot) ReaderVerdict {
-	syncLegacyObservation(&s)
+func decideReadersOn(s scenarioSnapshot) ReaderVerdict {
 	evidence := decideEvidenceSnapshot(s)
-	writer := decideWriter(s, evidence, decideHealthSnapshot(s))
+	writer := decideWriter(productionSnapshot(s), evidence, decideHealthSnapshot(s))
 	return decideReadersWithHealth(s, evidence, writer.Target, writer, decideHealthSnapshot(s))
 }
 
-func decideReadersWithHealth(s observe.Snapshot, evidence EvidenceVerdict, writer RoleTarget, failover WriterVerdict, health HealthVerdict) ReaderVerdict {
-	syncLegacyObservation(&s)
+func decideReadersWithHealth(s scenarioSnapshot, evidence EvidenceVerdict, writer RoleTarget, failover WriterVerdict, health HealthVerdict) ReaderVerdict {
 	keep, block := failoverReaderRules(failover)
-	block = blockGreenReaders(s, evidence.Readers, block)
-	return decideReaders(s, evidence, writer, keep, block, health)
+	production := productionSnapshot(s)
+	block = blockGreenReaders(production, evidence.Readers, block)
+	return decideReaders(production, evidence, writer, keep, block, health)
 }
 
 func TestHealthDefaultsRequireTwoRecoveriesAndThreeFailuresAcrossRestart(t *testing.T) {
@@ -1156,7 +1212,7 @@ func TestHealthTimestampDoesNotChurnOnFastProbe(t *testing.T) {
 }
 
 func TestReaderAdmissionWaitsForDefaultHealthRecovery(t *testing.T) {
-	s := readerSnapshot(func(s *observe.Snapshot) {
+	s := readerSnapshot(func(s *scenarioSnapshot) {
 		s.Resource.Spec.TopologyPolicy = v1alpha1.TopologyPolicySpec{}
 		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
 		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: true, ReadOnly: true}
@@ -1165,7 +1221,7 @@ func TestReaderAdmissionWaitsForDefaultHealthRecovery(t *testing.T) {
 	delete(s.Resource.Status.Topology.Health, "db-3")
 	evidence := decideEvidenceSnapshot(s)
 	firstHealth := decideHealthSnapshot(s)
-	writer := decideWriter(s, evidence, firstHealth)
+	writer := decideWriter(productionSnapshot(s), evidence, firstHealth)
 	first := decideReadersWithHealth(s, evidence, writer.Target, writer, firstHealth)
 	if len(first.Added) != 0 {
 		t.Fatalf("first default recovery must not admit: %+v", first)
@@ -1175,7 +1231,7 @@ func TestReaderAdmissionWaitsForDefaultHealthRecovery(t *testing.T) {
 	// Past the count AND the recovery time floor together.
 	s.Now = s.Now.Add(defaultHealthyAfter + time.Second)
 	secondHealth := decideHealthSnapshot(s)
-	writer = decideWriter(s, evidence, secondHealth)
+	writer = decideWriter(productionSnapshot(s), evidence, secondHealth)
 	second := decideReadersWithHealth(s, evidence, writer.Target, writer, secondHealth)
 	if !reflect.DeepEqual(second.Added, []string{"db-3"}) {
 		t.Fatalf("second default recovery must admit: %+v", second)
@@ -1183,14 +1239,14 @@ func TestReaderAdmissionWaitsForDefaultHealthRecovery(t *testing.T) {
 }
 
 func TestReaderRemovalUsesFreshUnhealthyWithoutDiscoveryCounter(t *testing.T) {
-	s := readerSnapshot(func(s *observe.Snapshot) {
+	s := readerSnapshot(func(s *scenarioSnapshot) {
 		s.Resource.Spec.TopologyPolicy = v1alpha1.TopologyPolicySpec{HealthyThreshold: 1}
 		s.Monitor.Hosts["db-2"] = observe.HostCheck{Reachable: false, Err: "timeout"}
 	})
 	evidence := decideEvidenceSnapshot(s)
 	for failure := 1; failure <= 3; failure++ {
 		health := decideHealthSnapshot(s)
-		writer := decideWriter(s, evidence, health)
+		writer := decideWriter(productionSnapshot(s), evidence, health)
 		verdict := decideReadersWithHealth(s, evidence, writer.Target, writer, health)
 		if failure < 3 && len(verdict.Removed) != 0 {
 			t.Fatalf("failure %d removed before threshold: %+v", failure, verdict)
@@ -1230,7 +1286,7 @@ func TestMonitorOnlyPassPreservesTopologyCache(t *testing.T) {
 }
 
 func TestReaderDurableCacheRetainsDiscoveredCandidateUntilHealthAdmission(t *testing.T) {
-	s := readerSnapshot(func(s *observe.Snapshot) {
+	s := readerSnapshot(func(s *scenarioSnapshot) {
 		s.Resource.Spec.TopologyPolicy = v1alpha1.TopologyPolicySpec{HealthyThreshold: 2}
 		s.Resource.Status.Topology.Readers = []string{"db-0", "db-2"}
 		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
@@ -1276,7 +1332,7 @@ func TestReaderDurableCacheRetainsDiscoveredCandidateUntilHealthAdmission(t *tes
 }
 
 func TestReaderDurableCacheDoesNotAdvanceMissingOnRDSOnlyPass(t *testing.T) {
-	s := readerSnapshot(func(s *observe.Snapshot) {
+	s := readerSnapshot(func(s *scenarioSnapshot) {
 		s.Resource.Status.Topology.Readers = []string{"db-0", "db-2", "db-3"}
 		// The periodic RDS cache predates db-3 and no SQL discovery completed
 		// on this pass. Metadata omission is not a SQL removal observation.
@@ -1299,7 +1355,7 @@ func TestReaderDurableCacheDoesNotAdvanceMissingOnRDSOnlyPass(t *testing.T) {
 }
 
 func TestReaderDurableCacheRemovesUnpublishedCandidateOnFreshDeleting(t *testing.T) {
-	s := readerSnapshot(func(s *observe.Snapshot) {
+	s := readerSnapshot(func(s *scenarioSnapshot) {
 		s.Resource.Status.Topology.Readers = []string{"db-0", "db-2", "db-3"}
 		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
 		s.RDS = observe.RDSObservation{
@@ -1322,7 +1378,7 @@ func TestReaderDurableCacheRemovesUnpublishedCandidateOnFreshDeleting(t *testing
 }
 
 func TestReaderDurableCacheRemovesUnpublishedCandidateWhenUnhealthy(t *testing.T) {
-	s := readerSnapshot(func(s *observe.Snapshot) {
+	s := readerSnapshot(func(s *scenarioSnapshot) {
 		s.Resource.Spec.TopologyPolicy.UnhealthyThreshold = 1
 		s.Resource.Status.Topology.Readers = []string{"db-0", "db-2", "db-3"}
 		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
@@ -1342,7 +1398,7 @@ func TestReaderDurableCacheRemovesUnpublishedCandidateWhenUnhealthy(t *testing.T
 }
 
 func TestReaderMissingFromDiscoveryKeepsMembership(t *testing.T) {
-	s := readerSnapshot(func(s *observe.Snapshot) {
+	s := readerSnapshot(func(s *scenarioSnapshot) {
 		s.Resource.Status.Topology.Readers = []string{"db-0", "db-2", "db-3"}
 		s.Discovery.Readers = []string{"db-0", "db-2"}
 	})
@@ -1377,7 +1433,7 @@ func TestOpenTransitionRequestsGenericFastMonitor(t *testing.T) {
 }
 
 func TestRDSWriterWithoutSQLDoesNotRequestFastDirectMonitor(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Discovery = observe.DiscoveryObservation{
 			Ran:       true,
 			Err:       "cluster endpoint is changing",
@@ -1404,7 +1460,7 @@ func TestRDSWriterWithoutSQLDoesNotRequestFastDirectMonitor(t *testing.T) {
 }
 
 func TestFailoverWindowRetainsPromotedWriterDespiteUnhealthyHealth(t *testing.T) {
-	s := readerSnapshot(func(s *observe.Snapshot) {
+	s := readerSnapshot(func(s *scenarioSnapshot) {
 		s.Published.Reader.Desired.BackendHosts = []string{"db-1.abc.example"}
 		observedAt := metav1.NewTime(s.Now)
 		s.Resource.Status.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{
@@ -1435,7 +1491,7 @@ func TestFailoverWindowRetainsPromotedWriterDespiteUnhealthyHealth(t *testing.T)
 }
 
 func TestOpenFailoverWindowOnlyProtectsItsTwoWriters(t *testing.T) {
-	s := readerSnapshot(func(s *observe.Snapshot) {
+	s := readerSnapshot(func(s *scenarioSnapshot) {
 		switchedAt := metav1.NewTime(s.Now.Add(-5 * time.Second))
 		s.Published.Writer = observe.RolePublished{
 			Exists: true,
@@ -1496,7 +1552,7 @@ func TestOpenFailoverWindowOnlyProtectsItsTwoWriters(t *testing.T) {
 // its first sighting. The production default recovery threshold is covered by
 // the dedicated health state-machine tests.
 func TestReadersConfirmedReaderJoinsImmediately(t *testing.T) {
-	s := readerSnapshot(func(s *observe.Snapshot) {
+	s := readerSnapshot(func(s *scenarioSnapshot) {
 		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
 		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 	})
@@ -1512,7 +1568,7 @@ func TestReadersConfirmedReaderJoinsImmediately(t *testing.T) {
 }
 
 func TestReadersBootstrapExcludesGreenClone(t *testing.T) {
-	s := readerSnapshot(func(s *observe.Snapshot) {
+	s := readerSnapshot(func(s *scenarioSnapshot) {
 		s.Published.Reader = observe.RolePublished{}
 		s.Discovery.Readers = []string{"db-0", "db-2", "db-2-green-abc123"}
 		s.Discovery.Endpoints["db-2-green-abc123"] = "db-2-green-abc123.abc.example"
@@ -1526,7 +1582,7 @@ func TestReadersBootstrapExcludesGreenClone(t *testing.T) {
 }
 
 func TestReadersAdmissionPrefersHealthyReaderWithoutFreshRDS(t *testing.T) {
-	s := readerSnapshot(func(s *observe.Snapshot) {
+	s := readerSnapshot(func(s *scenarioSnapshot) {
 		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
 		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 		s.RDS = observe.RDSObservation{
@@ -1539,14 +1595,14 @@ func TestReadersAdmissionPrefersHealthyReaderWithoutFreshRDS(t *testing.T) {
 	if !reflect.DeepEqual(verdict.Added, []string{"db-3"}) {
 		t.Fatalf("Prefer must admit the healthy reader without fresh RDS metadata: %+v", verdict)
 	}
-	events := readerAdmissionEvents(s, verdict)
+	events := readerAdmissionEvents(productionSnapshot(s), verdict)
 	if len(events) != 1 || events[0].Summary != "admitted with RDS metadata unavailable" {
 		t.Fatalf("Prefer admission event = %#v", events)
 	}
 }
 
 func TestReadersAdmissionRejectsFreshDeletingReader(t *testing.T) {
-	s := readerSnapshot(func(s *observe.Snapshot) {
+	s := readerSnapshot(func(s *scenarioSnapshot) {
 		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
 		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 		s.RDS = observe.RDSObservation{
@@ -1563,13 +1619,13 @@ func TestReadersAdmissionRejectsFreshDeletingReader(t *testing.T) {
 	if len(verdict.Added) != 0 {
 		t.Fatalf("fresh deleting metadata must reject the candidate: %+v", verdict)
 	}
-	if events := readerAdmissionEvents(s, verdict); len(events) != 0 {
+	if events := readerAdmissionEvents(productionSnapshot(s), verdict); len(events) != 0 {
 		t.Fatalf("a reader that was not admitted must not emit an admission event: %#v", events)
 	}
 }
 
 func TestDecideSuppressesReaderAdmissionEventWhenPublishIsHeld(t *testing.T) {
-	s := readerSnapshot(func(s *observe.Snapshot) {
+	s := readerSnapshot(func(s *scenarioSnapshot) {
 		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
 		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 		s.RDS = observe.RDSObservation{
@@ -1591,7 +1647,7 @@ func TestDecideSuppressesReaderAdmissionEventWhenPublishIsHeld(t *testing.T) {
 }
 
 func TestReadersUnconfirmedCandidateNeverJoins(t *testing.T) {
-	s := readerSnapshot(func(s *observe.Snapshot) {
+	s := readerSnapshot(func(s *scenarioSnapshot) {
 		s.Discovery.Readers = []string{"db-0", "db-2", "db-3"}
 		// db-3 shows in topology but the monitor cannot reach it.
 		s.Monitor.Hosts["db-3"] = observe.HostCheck{Reachable: false}
@@ -1608,7 +1664,7 @@ func TestReadersUnconfirmedCandidateNeverJoins(t *testing.T) {
 }
 
 func TestReadersUnhealthyListedReaderIsRemoved(t *testing.T) {
-	s := readerSnapshot(func(s *observe.Snapshot) {
+	s := readerSnapshot(func(s *scenarioSnapshot) {
 		// Still in the topology view, but the one-pass direct health policy
 		// makes it immediately Unhealthy (its failing streak already spans
 		// the demotion duration floor).
@@ -1626,7 +1682,7 @@ func TestReadersUnhealthyListedReaderIsRemoved(t *testing.T) {
 }
 
 func TestReadersLastRemovalFallsBackToWriter(t *testing.T) {
-	s := readerSnapshot(func(s *observe.Snapshot) {
+	s := readerSnapshot(func(s *scenarioSnapshot) {
 		s.Published.Reader.Desired.BackendHosts = []string{"db-0.abc.example"}
 		s.Resource.Spec.TopologyPolicy.UnhealthyThreshold = 1
 		s.Resource.Status.Topology.Readers = []string{"db-0"}
@@ -1656,7 +1712,7 @@ func TestReadersLastRemovalFallsBackToWriter(t *testing.T) {
 }
 
 func TestReadersRDSDeletingRemovesImmediately(t *testing.T) {
-	s := readerSnapshot(func(s *observe.Snapshot) {
+	s := readerSnapshot(func(s *scenarioSnapshot) {
 		s.RDS = observe.RDSObservation{
 			Outcome:   observe.RDSOutcomeSuccess,
 			FromCache: true,
@@ -1676,7 +1732,7 @@ func TestReadersRDSDeletingRemovesImmediately(t *testing.T) {
 }
 
 func TestReadersRDSDeletingRemovesDuringConflictWhenAnotherReaderRemains(t *testing.T) {
-	s := readerSnapshot(func(s *observe.Snapshot) {
+	s := readerSnapshot(func(s *scenarioSnapshot) {
 		// RDS disagrees on the writer, so normal topology movement is held.
 		// Its deleting fact for an already-published reader remains decisive.
 		s.RDS.Writer = "db-3"
@@ -1694,7 +1750,7 @@ func TestReadersRDSDeletingRemovesDuringConflictWhenAnotherReaderRemains(t *test
 }
 
 func TestReadersSameNameDBIChangeDoesNotChangeDesired(t *testing.T) {
-	s := readerSnapshot(func(s *observe.Snapshot) {
+	s := readerSnapshot(func(s *scenarioSnapshot) {
 		s.RDS = observe.RDSObservation{
 			Outcome:   observe.RDSOutcomeSuccess,
 			FromCache: true,
@@ -1713,7 +1769,7 @@ func TestReadersSameNameDBIChangeDoesNotChangeDesired(t *testing.T) {
 	}
 }
 
-func writerSnapshot(mutate func(*observe.Snapshot)) observe.Snapshot {
+func writerSnapshot(mutate func(*scenarioSnapshot)) scenarioSnapshot {
 	s := readerSnapshot(nil)
 	s.Published.Writer = observe.RolePublished{
 		Exists: true,
@@ -1776,7 +1832,7 @@ func statusCondition(t *testing.T, status v1alpha1.PgBouncerAuroraStatus, condit
 }
 
 func TestTransitionStatusPrioritizesBlueGreen(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.RDS.BlueGreen = blueGreenView(blueGreenInProgress)
 		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
 	})
@@ -1834,7 +1890,7 @@ func TestTopologyControlVerdictDistinguishesTransitionFromSteadyVisibleState(t *
 }
 
 func TestPreparedBlueGreenDoesNotHideFailoverHeadline(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		// An available deployment is Prepared only; it does not own the
 		// writer. A real corroborated failover must remain the headline.
 		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
@@ -1855,7 +1911,7 @@ func TestPreparedBlueGreenDoesNotHideFailoverHeadline(t *testing.T) {
 }
 
 func TestReaderFallbackStatusTransitions(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		// A fresh CR with no confirmed readers starts from the normal
 		// reader-machine fallback, not a failover or blue/green path.
 		s.Published.Reader = observe.RolePublished{}
@@ -1921,7 +1977,7 @@ func TestReaderFallbackStatusTransitions(t *testing.T) {
 }
 
 func TestReaderFallbackRepairsMixedWriterAndReaderPayload(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Published.Reader.Desired.BackendHosts = []string{"db-0.abc.example", "db-1.abc.example"}
 		s.Discovery.Writer = "db-1"
 		s.Discovery.Readers = []string{"db-0"}
@@ -1946,11 +2002,11 @@ func TestReaderFallbackRepairsMixedWriterAndReaderPayload(t *testing.T) {
 }
 
 func TestReaderFallbackStatusUsesPublishedWriterWhenPublishIsSuppressed(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Published.Reader.Desired.BackendHosts = []string{"db-1.abc.example"}
 	})
 	status := readerFallbackStatus(
-		s,
+		productionSnapshot(s),
 		RoleTarget{},
 		RoleTarget{Desired: contract.Desired{BackendHosts: []string{"db-2.abc.example"}}},
 	)
@@ -1960,7 +2016,7 @@ func TestReaderFallbackStatusUsesPublishedWriterWhenPublishIsSuppressed(t *testi
 }
 
 func TestEvidenceConflictConditionIsStableAcrossUnchangedPasses(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: true, ReadOnly: true}
 	})
 	first := decideSnapshot(s)
@@ -1984,7 +2040,7 @@ func TestEvidenceConflictConditionIsStableAcrossUnchangedPasses(t *testing.T) {
 }
 
 func TestFailoverWindowIsNotNormalReaderFallback(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Discovery.Writer = "db-2"
 		s.Discovery.Readers = []string{"db-0"}
 		s.RDS.Writer = "db-2"
@@ -1998,13 +2054,13 @@ func TestFailoverWindowIsNotNormalReaderFallback(t *testing.T) {
 	}
 }
 
-func decideWriterOn(s observe.Snapshot) WriterVerdict {
+func decideWriterOn(s scenarioSnapshot) WriterVerdict {
 	syncLegacyObservation(&s)
-	return decideWriter(s, decideEvidenceSnapshot(s), decideHealthSnapshot(s))
+	return decideWriter(productionSnapshot(s), decideEvidenceSnapshot(s), decideHealthSnapshot(s))
 }
 
 func TestWriterChangeSwitchesOnFirstLiveObservation(t *testing.T) {
-	flip := func(s *observe.Snapshot) {
+	flip := func(s *scenarioSnapshot) {
 		s.Discovery.Writer = "db-2"
 		s.Discovery.Readers = []string{"db-0"}
 		s.RDS.Writer = "db-2"
@@ -2033,8 +2089,8 @@ func TestWriterChangeSwitchesOnFirstLiveObservation(t *testing.T) {
 }
 
 func TestSoleReaderWaitsForNewerDiscoveryBeforeRemoval(t *testing.T) {
-	failingSnapshot := func() observe.Snapshot {
-		return writerSnapshot(func(s *observe.Snapshot) {
+	failingSnapshot := func() scenarioSnapshot {
+		return writerSnapshot(func(s *scenarioSnapshot) {
 			s.Published.Reader.Desired.BackendHosts = []string{"db-2.abc.example"}
 			s.Discovery.Writer = "db-1"
 			s.Discovery.Readers = nil
@@ -2093,7 +2149,7 @@ func TestSoleReaderWaitsForNewerDiscoveryBeforeRemoval(t *testing.T) {
 }
 
 func TestOpenFailoverWindowNeverRetargetsFromLiveSQL(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Published.Writer.Desired.BackendHosts = []string{"db-2.abc.example"}
 		s.Published.Writer.Desired.ApplyMode = contract.ApplyModeReload
 		switchedAt := metav1.NewTime(s.Now.Add(-time.Second))
@@ -2123,7 +2179,7 @@ func TestOpenFailoverWindowNeverRetargetsFromLiveSQL(t *testing.T) {
 }
 
 func TestFailoverLoadsLegacyStableWindowAsSwitching(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		switchedAt := metav1.NewTime(s.Now.Add(-time.Second))
 		s.Resource.Status.Failover = v1alpha1.FailoverStatus{
 			Phase:      v1alpha1.FailoverStable,
@@ -2150,7 +2206,7 @@ func TestFailoverLoadsLegacyStableWindowAsSwitching(t *testing.T) {
 }
 
 func TestFailoverRejectsIncompleteWindowFacts(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		switchedAt := metav1.NewTime(s.Now.Add(-time.Second))
 		s.Resource.Status.Failover = v1alpha1.FailoverStatus{
 			Phase:      v1alpha1.FailoverWaiting,
@@ -2174,7 +2230,7 @@ func TestFailoverExpiredRecoveryPhasesDoNotReplayRouting(t *testing.T) {
 		v1alpha1.FailoverHeld,
 	} {
 		t.Run(string(phase), func(t *testing.T) {
-			s := writerSnapshot(func(s *observe.Snapshot) {
+			s := writerSnapshot(func(s *scenarioSnapshot) {
 				switchedAt := metav1.NewTime(s.Now.Add(-failoverWindow - time.Second))
 				s.Resource.Status.Failover = v1alpha1.FailoverStatus{
 					Phase:      phase,
@@ -2205,7 +2261,7 @@ func TestFailoverExpiredRecoveryPhasesDoNotReplayRouting(t *testing.T) {
 }
 
 func TestFailoverSettledWindowRechecksReaderAckBeforeClose(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		switchedAt := metav1.NewTime(s.Now.Add(-time.Second))
 		s.Resource.Status.Failover = v1alpha1.FailoverStatus{
 			Phase:      v1alpha1.FailoverSettled,
@@ -2249,7 +2305,7 @@ func TestFailoverSettledWindowRechecksReaderAckBeforeClose(t *testing.T) {
 }
 
 func TestFailoverSettlingNeverReplaysADeletingOldWriter(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		switchedAt := metav1.NewTime(s.Now.Add(-time.Second))
 		s.Resource.Status.Failover = v1alpha1.FailoverStatus{
 			Phase:      v1alpha1.FailoverSettling,
@@ -2285,7 +2341,7 @@ func TestFailoverSettlingNeverReplaysADeletingOldWriter(t *testing.T) {
 
 func TestDeletingOldWriterNeverReentersReaderRouting(t *testing.T) {
 	var switchedAt metav1.Time
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Published.Writer.Desired.BackendHosts = []string{"db-2.abc.example"}
 		s.Published.Reader.Desired.BackendHosts = []string{"db-0.abc.example", "db-2.abc.example"}
 		switchedAt = metav1.NewTime(s.Now.Add(-5 * time.Second))
@@ -2368,7 +2424,7 @@ func TestDeletingOldWriterNeverReentersReaderRouting(t *testing.T) {
 }
 
 func TestFailoverChecksOldWriterOnceAfterWriterConvergence(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Published.Writer.Desired.BackendHosts = []string{"db-2.abc.example"}
 		s.Published.Writer.Desired.ApplyMode = contract.ApplyModeReload
 		s.Published.Reader.Desired.BackendHosts = []string{"db-0.abc.example", "db-2.abc.example"}
@@ -2431,7 +2487,7 @@ func TestFailoverImmediateUnavailableFallsBackToMonitor(t *testing.T) {
 		observe.RDSOutcomeTimeout,
 	} {
 		t.Run(outcome, func(t *testing.T) {
-			s := writerSnapshot(func(s *observe.Snapshot) {
+			s := writerSnapshot(func(s *scenarioSnapshot) {
 				s.Published.Writer.Desired.BackendHosts = []string{"db-2.abc.example"}
 				s.Published.Writer.Desired.ApplyMode = contract.ApplyModeReload
 				s.Published.Reader.Desired.BackendHosts = []string{"db-0.abc.example", "db-2.abc.example"}
@@ -2465,7 +2521,7 @@ func TestFailoverImmediateUnavailableFallsBackToMonitor(t *testing.T) {
 }
 
 func TestOpenFailoverWindowRequiresRepeatedThirdWriterBeforeSuperseding(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Published.Writer.Desired.BackendHosts = []string{"db-2.abc.example"}
 		s.Published.Writer.Desired.ApplyMode = contract.ApplyModeReload
 		switchedAt := metav1.NewTime(s.Now.Add(-time.Second))
@@ -2523,7 +2579,7 @@ func TestOpenFailoverWindowRequiresRepeatedThirdWriterBeforeSuperseding(t *testi
 	}
 	s.Now = s.Now.Add(time.Second)
 	s.Discovery.ObservedAt = s.Now
-	if candidate := confirmedOpenWindowCandidate(s, first); candidate != "db-3" {
+	if candidate := confirmedOpenWindowCandidate(productionSnapshot(s), first); candidate != "db-3" {
 		t.Fatalf("the first live vote was not recovered from the durable checkpoint: candidate=%q status=%+v", candidate, s.Resource.Status.Topology)
 	}
 
@@ -2540,7 +2596,7 @@ func TestOpenFailoverWindowRequiresRepeatedThirdWriterBeforeSuperseding(t *testi
 }
 
 func TestOpenFailoverWindowHoldsCachedThirdWriterAndCancelsOnLiveReturn(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Published.Writer.Desired.BackendHosts = []string{"db-2.abc.example"}
 		switchedAt := metav1.NewTime(s.Now.Add(-time.Second))
 		candidateAt := metav1.NewTime(s.Now.Add(-500 * time.Millisecond))
@@ -2588,7 +2644,7 @@ func TestOpenFailoverWindowHoldsCachedThirdWriterAndCancelsOnLiveReturn(t *testi
 }
 
 func TestWriterEndpointGapPreservesPublishedReaderCoordinate(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Published.Reader.Desired.BackendHosts = []string{"db-0.abc.example", "db-2.abc.example"}
 		s.Discovery.Writer = "db-2"
 		s.Discovery.Readers = []string{"db-0"}
@@ -2608,7 +2664,7 @@ func TestWriterEndpointGapPreservesPublishedReaderCoordinate(t *testing.T) {
 }
 
 func TestObservationLanesKeepFailoverMonitorFasterThanPreparedSQL(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
 		s.Published.Writer.Desired.BackendHosts = []string{"db-2.abc.example"}
 		switchedAt := metav1.NewTime(s.Now.Add(-time.Second))
@@ -2645,7 +2701,7 @@ func TestWriterSteadyRepublishesReload(t *testing.T) {
 }
 
 func TestWriterBootstrapIsNotFailover(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Published.Writer = observe.RolePublished{}
 	})
 
@@ -2659,7 +2715,7 @@ func TestWriterBootstrapIsNotFailover(t *testing.T) {
 }
 
 func TestCachedDiscoveryCannotCreateFailoverCandidate(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Discovery.Source = observe.DiscoverySourceCached
 		s.Discovery.Ran = false
 		s.Discovery.Writer = "db-2"
@@ -2675,7 +2731,7 @@ func TestCachedDiscoveryCannotCreateFailoverCandidate(t *testing.T) {
 }
 
 func TestWriterMissingEndpointForSameWriterIsNotFailover(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		delete(s.Discovery.Endpoints, "db-1")
 		delete(s.RDS.Instances, "db-1")
 	})
@@ -2688,14 +2744,14 @@ func TestWriterMissingEndpointForSameWriterIsNotFailover(t *testing.T) {
 
 func TestBlueGreenOwnershipWithoutWriterChangeDoesNotStartFailover(t *testing.T) {
 	s := writerSnapshot(nil)
-	verdict := chooseWriter(s, decideEvidenceSnapshot(s), BlueGreenVerdict{OwnsWriter: true}, decideHealthSnapshot(s))
+	verdict := chooseWriter(productionSnapshot(s), decideEvidenceSnapshot(s), BlueGreenVerdict{OwnsWriter: true}, decideHealthSnapshot(s))
 	if verdict.Phase != v1alpha1.FailoverStable || verdict.Target.Publish {
 		t.Fatalf("blue/green ownership alone must not create failover state: %+v", verdict)
 	}
 }
 
 func TestWriterRolloutConvergenceDoesNotStartFailover(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Workloads.Writer.Pods = []observe.PodFact{
 			{
 				Name:   "writer-old",
@@ -2719,7 +2775,7 @@ func TestWriterRolloutConvergenceDoesNotStartFailover(t *testing.T) {
 }
 
 func TestWriterChangeKeepsUnackedOneShotPayload(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Published.Writer.Desired.ApplyMode = contract.ApplyModeSwitch
 		s.Published.Writer.Desired.DesiredGeneration = 7
 		s.Workloads.Writer.Pods = []observe.PodFact{{Name: "writer-0", Ready: true}}
@@ -2747,7 +2803,7 @@ func TestWriterChangeKeepsUnackedOneShotPayload(t *testing.T) {
 // A stale RDS writer is auxiliary evidence: current SQL plus a direct writable
 // check switches without waiting for periodic RDS.
 func TestStaleRDSWriterDoesNotBlockSQLFailover(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Discovery.Writer = "db-2"
 		s.Discovery.Readers = []string{"db-0"}
 		s.RDS.Writer = "db-1"
@@ -2777,7 +2833,7 @@ func blueGreenView(status string) observe.BlueGreenObservation {
 	}
 }
 
-func setTargetDiscovery(s *observe.Snapshot, deploymentIdentifier, writer string, readers []string, endpoints map[string]string) {
+func setTargetDiscovery(s *scenarioSnapshot, deploymentIdentifier, writer string, readers []string, endpoints map[string]string) {
 	observedAt := metav1.NewTime(s.Now.Add(-time.Second))
 	port := int32(5432)
 	if s.Resource != nil && s.Resource.Spec.Discovery.Port > 0 {
@@ -2813,7 +2869,7 @@ func setTargetDiscovery(s *observe.Snapshot, deploymentIdentifier, writer string
 
 // setMonitorLanesFromMerged keeps older fixtures aligned with the runtime
 // observer, which retains source and target checks before merging them.
-func setMonitorLanesFromMerged(s *observe.Snapshot) {
+func setMonitorLanesFromMerged(s *scenarioSnapshot) {
 	metadata := s.SourceMonitor.MetadataFunc
 	if metadata == nil {
 		metadata = s.Monitor.MetadataFunc
@@ -2855,7 +2911,7 @@ func completeFixtureHostCheck(name, endpoint string, port int32, check observe.H
 	return check
 }
 
-func setTargetDiscoveryFromView(s *observe.Snapshot, view observe.BlueGreenObservation) {
+func setTargetDiscoveryFromView(s *scenarioSnapshot, view observe.BlueGreenObservation) {
 	readers := make([]string, 0, len(view.TargetMembers))
 	endpoints := make(map[string]string, len(view.TargetMembers))
 	for name, member := range view.TargetMembers {
@@ -2869,7 +2925,7 @@ func setTargetDiscoveryFromView(s *observe.Snapshot, view observe.BlueGreenObser
 }
 
 func TestBlueGreenRoleGroupsUseTargetSQLNotRDSRoles(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		view := blueGreenView(blueGreenInProgress)
 		view.TargetWriter = "rds-writer"
 		view.TargetMembers = map[string]observe.RDSInstance{
@@ -2898,7 +2954,7 @@ func TestBlueGreenRoleGroupsUseTargetSQLNotRDSRoles(t *testing.T) {
 }
 
 func TestBlueGreenMonitorCannotReselectTargetSQLWriter(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		view := blueGreenView(blueGreenInProgress)
 		view.TargetMembers["db-2-green"] = observe.RDSInstance{Endpoint: "db-2-green.example", Port: 5432, DBI: "db-GRN2"}
 		s.RDS.BlueGreen = view
@@ -2920,7 +2976,7 @@ func TestBlueGreenMonitorCannotReselectTargetSQLWriter(t *testing.T) {
 }
 
 func TestBlueGreenRDSMembersCannotReplaceMissingTargetSQL(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.RDS.BlueGreen = blueGreenView(blueGreenInProgress)
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
 	})
@@ -2934,7 +2990,7 @@ func TestBlueGreenRDSMembersCannotReplaceMissingTargetSQL(t *testing.T) {
 }
 
 func TestBlueGreenCommittedWriterWobbleHoldsWire(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		view := blueGreenView(blueGreenInProgress)
 		view.TargetMembers["db-2-green"] = observe.RDSInstance{Endpoint: "db-2-green.example", Port: 5432, DBI: "db-GRN2"}
 		s.RDS.BlueGreen = view
@@ -3003,7 +3059,7 @@ func TestBlueGreenTargetWriterFailoverRetargetsOnceAndSuppressesOrdinaryFailover
 		!reflect.DeepEqual(replayed.Target.Desired.BackendHosts, []string{"10.0.1.10"}) || !replayed.SwitchedAt.Equal(previousSwitch.Time) {
 		t.Fatalf("a checkpointed target-side failover must replay the same one-shot: %+v", replayed)
 	}
-	writer := chooseWriter(s, evidence, blueGreen, health)
+	writer := chooseWriter(productionSnapshot(s), evidence, blueGreen, health)
 	if writer.Phase != v1alpha1.FailoverStable || writer.Target.Publish || !writer.Suppressed {
 		t.Fatalf("ordinary failover must remain suppressed: %+v", writer)
 	}
@@ -3019,7 +3075,7 @@ func TestBlueGreenTargetWriterFailoverRetargetsOnceAndSuppressesOrdinaryFailover
 	if !reflect.DeepEqual(pending.Target.Desired, s.Published.Writer.Desired) || pending.Target.Desired.ApplyMode != contract.ApplyModeSwitch {
 		t.Fatalf("unacked target-side retarget must keep the exact one-shot payload: %+v", pending.Target.Desired)
 	}
-	pendingWriter := chooseWriter(s, decideEvidenceSnapshot(s), pending, decideHealthSnapshot(s))
+	pendingWriter := chooseWriter(productionSnapshot(s), decideEvidenceSnapshot(s), pending, decideHealthSnapshot(s))
 	if pendingWriter.Phase != v1alpha1.FailoverStable || pendingWriter.Target.Publish || !pendingWriter.Suppressed {
 		t.Fatalf("ordinary failover must stay silent while the target one-shot is pending: %+v", pendingWriter)
 	}
@@ -3035,7 +3091,7 @@ func TestBlueGreenTargetWriterFailoverRetargetsOnceAndSuppressesOrdinaryFailover
 }
 
 func TestBlueGreenRoleGroupsUseCurrentRolesNotRelations(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Discovery.Writer = "db-2"
 		s.Discovery.Readers = []string{"db-0", "db-1"}
 		s.Discovery.Endpoints = map[string]string{
@@ -3096,7 +3152,7 @@ func TestBlueGreenRoleGroupsUseCurrentRolesNotRelations(t *testing.T) {
 }
 
 func TestBlueGreenRoleGroupsIncludeTargetOnlyHealthyReader(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		view := blueGreenView(blueGreenInProgress)
 		view.TargetMembers["target-only-reader"] = observe.RDSInstance{
 			Endpoint: "target-only-reader.example", Port: 5432, DBI: "target-only-reader-dbi",
@@ -3118,7 +3174,7 @@ func TestBlueGreenRoleGroupsIncludeTargetOnlyHealthyReader(t *testing.T) {
 }
 
 func TestBlueGreenFreshMonitorVetoesButCannotOverrideTargetSQLWriterRole(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		view := blueGreenView(blueGreenInProgress)
 		view.TargetMembers["db-2-green"] = observe.RDSInstance{
 			Endpoint: "db-2-green.example", Port: 5432, DBI: "db-GRN2",
@@ -3139,8 +3195,8 @@ func TestBlueGreenFreshMonitorVetoesButCannotOverrideTargetSQLWriterRole(t *test
 }
 
 func TestBlueGreenAmbiguousTargetRoleBlocksDestructivePublish(t *testing.T) {
-	build := func(committed bool) observe.Snapshot {
-		return writerSnapshot(func(s *observe.Snapshot) {
+	build := func(committed bool) scenarioSnapshot {
+		return writerSnapshot(func(s *scenarioSnapshot) {
 			view := blueGreenView(blueGreenInProgress)
 			view.TargetMembers["db-2-green"] = observe.RDSInstance{
 				Endpoint: "db-2-green.example", Port: 5432, DBI: "db-GRN2",
@@ -3169,7 +3225,7 @@ func TestBlueGreenAmbiguousTargetRoleBlocksDestructivePublish(t *testing.T) {
 }
 
 func TestBlueGreenCompletedDeploymentIdentifierDoesNotReopen(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
 			Phase:                             v1alpha1.BlueGreenCompleted,
 			DeploymentIdentifier:              "bgd-test-1",
@@ -3189,8 +3245,8 @@ func TestBlueGreenCompletedDeploymentIdentifierDoesNotReopen(t *testing.T) {
 // coordinates stop being reported and probed. A cached or stale-present
 // view must NOT close it — the latch keeps protecting against those.
 func TestBlueGreenDeletedCompletedDeploymentClosesWindowRecord(t *testing.T) {
-	build := func(view observe.BlueGreenObservation) observe.Snapshot {
-		return writerSnapshot(func(s *observe.Snapshot) {
+	build := func(view observe.BlueGreenObservation) scenarioSnapshot {
+		return writerSnapshot(func(s *scenarioSnapshot) {
 			now := metav1.NewTime(s.Now)
 			s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
 				Phase:                             v1alpha1.BlueGreenCompleted,
@@ -3243,7 +3299,7 @@ func TestBlueGreenDeletedCompletedDeploymentClosesWindowRecord(t *testing.T) {
 }
 
 func TestBlueGreenDifferentDeploymentIdentifierOpensPrepared(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
 			Phase:                             v1alpha1.BlueGreenCompleted,
 			DeploymentIdentifier:              "bgd-old",
@@ -3262,7 +3318,7 @@ func TestBlueGreenDifferentDeploymentIdentifierOpensPrepared(t *testing.T) {
 
 func TestBlueGreenNewDeploymentClearsPriorDeploymentFactsBeforeWatchPass(t *testing.T) {
 	oldObserved := metav1.NewTime(time.Unix(1752300000, 0))
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
 			Phase:                             v1alpha1.BlueGreenCompleted,
 			DeploymentIdentifier:              "bgd-old",
@@ -3308,7 +3364,7 @@ func TestBlueGreenNewDeploymentClearsPriorDeploymentFactsBeforeWatchPass(t *test
 func TestBlueGreenNewDeploymentDoesNotRepeatUnsupportedEvent(t *testing.T) {
 	unsupported := false
 	observedAt := metav1.NewTime(time.Unix(1752300000, 0))
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
 			MetadataFunc: &v1alpha1.BlueGreenMetadataFuncStatus{
 				Supported:  &unsupported,
@@ -3350,7 +3406,7 @@ func TestBlueGreenNewDeploymentDoesNotRepeatUnsupportedEvent(t *testing.T) {
 
 func TestBlueGreenRepairsMixedDeploymentScope(t *testing.T) {
 	oldObserved := metav1.NewTime(time.Unix(1752300000, 0))
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		// Reproduce the live corrupt state: the RDS deployment identity advanced,
 		// but every subordinate lifecycle fact still belongs to the deployment
 		// recorded by LastCompletedDeploymentIdentifier.
@@ -3398,7 +3454,7 @@ func TestBlueGreenRepairsMixedDeploymentScope(t *testing.T) {
 func TestBlueGreenTerminalDeploymentDoesNotOpenPrepared(t *testing.T) {
 	for _, status := range []string{blueGreenCompleted, blueGreenFailed} {
 		t.Run(status, func(t *testing.T) {
-			s := writerSnapshot(func(s *observe.Snapshot) {
+			s := writerSnapshot(func(s *scenarioSnapshot) {
 				s.RDS.BlueGreen = blueGreenView(status)
 			})
 			verdict := decideBlueGreenSnapshot(s, decideEvidenceSnapshot(s), decideHealthSnapshot(s))
@@ -3421,7 +3477,7 @@ func TestBlueGreenPreparedWriterHealthEventRequestsImmediateOnce(t *testing.T) {
 	}
 
 	t.Run("new deployment enters prepared with an unhealthy writer", func(t *testing.T) {
-		s := writerSnapshot(func(s *observe.Snapshot) {
+		s := writerSnapshot(func(s *scenarioSnapshot) {
 			s.Now = now
 			s.RDS.BlueGreen = blueGreenView("AVAILABLE")
 			s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{}
@@ -3438,7 +3494,7 @@ func TestBlueGreenPreparedWriterHealthEventRequestsImmediateOnce(t *testing.T) {
 	})
 
 	t.Run("prepared writer becomes unhealthy", func(t *testing.T) {
-		s := writerSnapshot(func(s *observe.Snapshot) {
+		s := writerSnapshot(func(s *scenarioSnapshot) {
 			s.Now = now
 			s.RDS.BlueGreen = blueGreenView("AVAILABLE")
 			s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
@@ -3486,7 +3542,7 @@ func TestBlueGreenPreparedWriterHealthEventRequestsImmediateOnce(t *testing.T) {
 	})
 
 	t.Run("continued unhealthy is not a new event", func(t *testing.T) {
-		s := writerSnapshot(func(s *observe.Snapshot) {
+		s := writerSnapshot(func(s *scenarioSnapshot) {
 			s.Now = now
 			s.RDS.BlueGreen = blueGreenView("AVAILABLE")
 			s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
@@ -3512,7 +3568,7 @@ func TestBlueGreenPreparedWriterHealthEventRequestsImmediateOnce(t *testing.T) {
 			observe.RDSOutcomeFailed,
 		} {
 			t.Run(outcome, func(t *testing.T) {
-				s := writerSnapshot(func(s *observe.Snapshot) {
+				s := writerSnapshot(func(s *scenarioSnapshot) {
 					s.Now = now
 					s.RDS.BlueGreen = blueGreenView("AVAILABLE")
 					s.RDS.Outcome = outcome
@@ -3538,7 +3594,7 @@ func TestBlueGreenPreparedWriterHealthEventRequestsImmediateOnce(t *testing.T) {
 	})
 
 	t.Run("recovery followed by a new unhealthy transition rearms once", func(t *testing.T) {
-		s := writerSnapshot(func(s *observe.Snapshot) {
+		s := writerSnapshot(func(s *scenarioSnapshot) {
 			s.Now = now
 			s.RDS.BlueGreen = blueGreenView("AVAILABLE")
 			s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
@@ -3559,7 +3615,7 @@ func TestBlueGreenPreparedWriterHealthEventRequestsImmediateOnce(t *testing.T) {
 func TestReportMetadataFuncSeparatesSupportFromLifecycleState(t *testing.T) {
 	t.Run("unsupported", func(t *testing.T) {
 		sourceSupported := false
-		s := writerSnapshot(func(s *observe.Snapshot) {
+		s := writerSnapshot(func(s *scenarioSnapshot) {
 			s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{
 				Checked: true, Capable: false, SourceSupported: &sourceSupported,
 			}
@@ -3573,7 +3629,7 @@ func TestReportMetadataFuncSeparatesSupportFromLifecycleState(t *testing.T) {
 
 	t.Run("supported", func(t *testing.T) {
 		sourceSupported := true
-		s := writerSnapshot(func(s *observe.Snapshot) {
+		s := writerSnapshot(func(s *scenarioSnapshot) {
 			s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{
 				Checked: true, Capable: true, SourceSupported: &sourceSupported, Status: blueGreenInProgress,
 			}
@@ -3588,7 +3644,7 @@ func TestReportMetadataFuncSeparatesSupportFromLifecycleState(t *testing.T) {
 
 	t.Run("Green fallback separates source support", func(t *testing.T) {
 		sourceSupported := false
-		s := writerSnapshot(func(s *observe.Snapshot) {
+		s := writerSnapshot(func(s *scenarioSnapshot) {
 			s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{
 				Checked: true, Capable: true, SourceSupported: &sourceSupported,
 				GreenRetry: true, Status: blueGreenInProgress,
@@ -3603,7 +3659,7 @@ func TestReportMetadataFuncSeparatesSupportFromLifecycleState(t *testing.T) {
 	})
 
 	t.Run("capability unknown", func(t *testing.T) {
-		s := writerSnapshot(func(s *observe.Snapshot) {
+		s := writerSnapshot(func(s *scenarioSnapshot) {
 			s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Err: "capability query failed"}
 		})
 		got := reportMetadataFuncSnapshot(s)
@@ -3618,7 +3674,7 @@ func TestReportMetadataFuncSeparatesSupportFromLifecycleState(t *testing.T) {
 // Metadata status projection must not require a direct-monitor edge.
 func TestStatusProjectsMetadataWithoutMonitorEdge(t *testing.T) {
 	sourceSupported := true
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Monitor.MetadataFunc = nil
 		s.SourceMonitor.MetadataFunc = &observe.MetadataFuncCheck{
 			Checked: true, Capable: true, SourceSupported: &sourceSupported, Status: blueGreenInProgress,
@@ -3631,7 +3687,7 @@ func TestStatusProjectsMetadataWithoutMonitorEdge(t *testing.T) {
 }
 
 func TestBlueGreenMetadataFuncDecisionDoesNotRequestImmediate(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		view := blueGreenView("AVAILABLE")
 		view.TargetMembers = nil
 		s.RDS.BlueGreen = view
@@ -3645,8 +3701,8 @@ func TestBlueGreenMetadataFuncDecisionDoesNotRequestImmediate(t *testing.T) {
 }
 
 func TestBlueGreenActiveWindowAcceptsOnlySameIdentifierImmediateCache(t *testing.T) {
-	build := func(id string, immediate bool) observe.Snapshot {
-		return writerSnapshot(func(s *observe.Snapshot) {
+	build := func(id string, immediate bool) scenarioSnapshot {
+		return writerSnapshot(func(s *scenarioSnapshot) {
 			confirmedAt := metav1.NewTime(s.Now.Add(-2 * time.Second))
 			s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
 				DeploymentIdentifier: "bgd-test-1",
@@ -3690,7 +3746,7 @@ func TestBlueGreenActiveWindowAcceptsOnlySameIdentifierImmediateCache(t *testing
 	}
 }
 
-func openWindow(s *observe.Snapshot, committed string) {
+func openWindow(s *scenarioSnapshot, committed string) {
 	s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
 		Source:              "db-1.abc.example",
 		CommittedCoordinate: committed,
@@ -3704,7 +3760,7 @@ func openWindow(s *observe.Snapshot, committed string) {
 }
 
 func TestBlueGreenEntersOnInProgressAlone(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
 		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
 	})
@@ -3728,7 +3784,7 @@ func TestBlueGreenEntersOnInProgressAlone(t *testing.T) {
 // A periodic cache may describe a deployment that was switching minutes ago,
 // but only this scenario's immediate RDS call may open the durable window.
 func TestBlueGreenCachedInProgressDoesNotOpenWindow(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.RDS.FromCache = true
 		s.RDS.BlueGreen = blueGreenView(blueGreenInProgress)
 	})
@@ -3743,7 +3799,7 @@ func TestBlueGreenCachedInProgressDoesNotOpenWindow(t *testing.T) {
 // independent metadata check is the only producer, and nil means "not
 // due", never a signal.
 func TestBlueGreenPassWithoutProducedAnswerDoesNotOpenWindow(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Discovery.Source = observe.DiscoverySourceCached
 		s.Monitor.MetadataFunc = nil
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
@@ -3755,7 +3811,7 @@ func TestBlueGreenPassWithoutProducedAnswerDoesNotOpenWindow(t *testing.T) {
 }
 
 func TestBlueGreenPreparedDeploymentDoesNotOwn(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
 	})
 	s.Resource.Status.Topology.LastDiscovery = v1alpha1.DiscoveryStatus{
@@ -3783,7 +3839,7 @@ func TestBlueGreenPreparedDeploymentDoesNotOwn(t *testing.T) {
 
 func TestBlueGreenHoldingProbesCommittedWriterFirst(t *testing.T) {
 	s := writerSnapshot(nil)
-	holding := blueGreenObservationRequest(s, BlueGreenVerdict{
+	holding := blueGreenObservationRequest(productionSnapshot(s), BlueGreenVerdict{
 		Phase:           v1alpha1.BlueGreenHolding,
 		CommittedWriter: "green-writer",
 		Tick:            100 * time.Millisecond,
@@ -3792,7 +3848,7 @@ func TestBlueGreenHoldingProbesCommittedWriterFirst(t *testing.T) {
 		t.Fatalf("Holding first target = %q, want committed writer", holding.Monitor.FirstTarget)
 	}
 
-	resuming := blueGreenObservationRequest(s, BlueGreenVerdict{
+	resuming := blueGreenObservationRequest(productionSnapshot(s), BlueGreenVerdict{
 		Phase:           v1alpha1.BlueGreenResuming,
 		CommittedWriter: "green-writer",
 		Tick:            100 * time.Millisecond,
@@ -3803,7 +3859,7 @@ func TestBlueGreenHoldingProbesCommittedWriterFirst(t *testing.T) {
 }
 
 func TestBlueGreenFreshCacheProjectsPreparedPhase(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.RDS = observe.RDSObservation{
 			Outcome:   observe.RDSOutcomeSuccess,
 			FromCache: true,
@@ -3823,7 +3879,7 @@ func TestBlueGreenFreshCacheProjectsPreparedPhase(t *testing.T) {
 }
 
 func TestBlueGreenUnresolvedCoordinateConfirmsWithoutMoving(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		view := blueGreenView("SWITCHOVER_IN_PROGRESS")
 		view.TargetMembers = nil
 		s.RDS.BlueGreen = view
@@ -3841,7 +3897,7 @@ func TestBlueGreenUnresolvedCoordinateConfirmsWithoutMoving(t *testing.T) {
 // re-derives from status and the published payload, publishes only the
 // wire-normalizing reload, and keeps owning the writer.
 func TestBlueGreenHoldsCommittedThroughSkippedPasses(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		openWindow(s, "db-1-green.abc.example")
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
 	})
@@ -3856,11 +3912,11 @@ func TestBlueGreenHoldsCommittedThroughSkippedPasses(t *testing.T) {
 }
 
 func TestWriterStableWhileBlueGreenOwns(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Discovery.Writer = "db-2" // switchover shake, not a failover
 		s.RDS.Writer = "db-2"
 	})
-	verdict := chooseWriter(s, decideEvidenceSnapshot(s), BlueGreenVerdict{OwnsWriter: true}, decideHealthSnapshot(s))
+	verdict := chooseWriter(productionSnapshot(s), decideEvidenceSnapshot(s), BlueGreenVerdict{OwnsWriter: true}, decideHealthSnapshot(s))
 	if verdict.Target.Publish || verdict.Phase != v1alpha1.FailoverStable {
 		t.Fatalf("a confirmed blue/green window must suppress failover completely: %+v", verdict)
 	}
@@ -3885,7 +3941,7 @@ func TestBlueGreenCompletionReturnsToCanonicalAsReload(t *testing.T) {
 // window. The current committed coordinate remains authoritative until the
 // immediate RDS result or metadataFunc confirms the return gate.
 func TestBlueGreenCachedCompletionDoesNotCloseWindow(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		openWindow(s, "db-1-green.abc.example")
 		s.RDS.FromCache = true
 		s.RDS.BlueGreen = blueGreenView(blueGreenCompleted)
@@ -3915,7 +3971,7 @@ func TestBlueGreenVanishedDeploymentAfterCommitCompletes(t *testing.T) {
 }
 
 func TestBlueGreenFailedBeforeCommitStops(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		openWindow(s, "")
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_FAILED")
 	})
@@ -3926,7 +3982,7 @@ func TestBlueGreenFailedBeforeCommitStops(t *testing.T) {
 }
 
 func TestBlueGreenFailedAfterCommitWaitsForHealthySourceThenReturns(t *testing.T) {
-	failed := func(s *observe.Snapshot) {
+	failed := func(s *scenarioSnapshot) {
 		openWindow(s, "db-1-green.abc.example")
 		// FAILED owns rollback even after the normal switch deadline elapsed.
 		switchedAt := metav1.NewTime(s.Now.Add(-DefaultBlueGreenSwitchTimeout - time.Minute))
@@ -3934,7 +3990,7 @@ func TestBlueGreenFailedAfterCommitWaitsForHealthySourceThenReturns(t *testing.T
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_FAILED")
 	}
 
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		failed(s)
 		s.Monitor.Hosts["db-1"] = observe.HostCheck{Reachable: false}
 	})
@@ -3957,7 +4013,7 @@ func TestBlueGreenFailedAfterCommitWaitsForHealthySourceThenReturns(t *testing.T
 // metadataFunc rides the discovery connection, so it can confirm entry alone
 // while the ticketed RDS view is still Skipped (entry OR).
 func TestBlueGreenEntersOnMetadataFuncAlone(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
 		s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 	})
@@ -3973,7 +4029,7 @@ func TestBlueGreenEntersOnMetadataFuncAlone(t *testing.T) {
 // Return is blocked by OR: RDS may already say COMPLETED, but while
 // source 0 still claims IN_PROGRESS nothing goes back.
 func TestBlueGreenReturnBlockedWhileMetadataFuncInProgress(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		openWindow(s, "db-1-green.abc.example")
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_COMPLETED")
 		s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
@@ -3993,7 +4049,7 @@ func TestBlueGreenReturnBlockedWhileMetadataFuncInProgress(t *testing.T) {
 func TestBlueGreenGreenWriteOpenPromotesSuspectedWindow(t *testing.T) {
 	// A suspected window is already open (source 1 opened it), and a green
 	// clone answers writable this pass.
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{Source: "db-1.abc.example", DeploymentIdentifier: "bgd-test-1"}
 		setTargetDiscovery(s, "bgd-test-1", "db-1-green", nil, map[string]string{
 			"db-1-green": "db-1-green.abc.example",
@@ -4013,7 +4069,7 @@ func TestBlueGreenGreenWriteOpenPromotesSuspectedWindow(t *testing.T) {
 // no open window and no switch-state source is treated as steady, not a
 // re-entry.
 func TestBlueGreenGreenWriteOpenDoesNotColdOpen(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
 		// green writer writable, but the current writer is fine and no
 		// switch-state source claims anything (post-completion shape).
@@ -4040,8 +4096,8 @@ func TestBlueGreenGreenWriteOpenDoesNotBlockReturn(t *testing.T) {
 // The jump requires the direct IP to complete its two-step verification.
 // An unverified address holds the window instead of creating a DNS identity.
 func TestBlueGreenSwitchRequiresVerifiedIP(t *testing.T) {
-	base := func(verified bool) observe.Snapshot {
-		return writerSnapshot(func(s *observe.Snapshot) {
+	base := func(verified bool) scenarioSnapshot {
+		return writerSnapshot(func(s *scenarioSnapshot) {
 			s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
 			s.Monitor.Hosts["db-1-green"] = observe.HostCheck{
 				Reachable: true, ReadOnly: true,
@@ -4061,7 +4117,7 @@ func TestBlueGreenSwitchRequiresVerifiedIP(t *testing.T) {
 }
 
 func TestBlueGreenPartialViewDoesNotPublishSwitch(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.RDS = observe.RDSObservation{
 			Outcome: observe.RDSOutcomeSuccess,
 			BlueGreen: observe.BlueGreenObservation{
@@ -4095,7 +4151,7 @@ func hasTestHost(hosts []string, wanted string) bool {
 // The hold releases when the green writer opens for writes (source 2):
 // the committed hold becomes a resume generation, config untouched.
 func TestBlueGreenHoldReleasesWhenGreenOpens(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		openWindow(s, "db-1-green.abc.example")
 		s.Published.Writer.Desired.ApplyMode = contract.ApplyModeHold
 		at := metav1.NewTime(s.Now.Add(-2 * time.Second))
@@ -4123,8 +4179,8 @@ func TestBlueGreenHoldUsesOperatorResumeTimeout(t *testing.T) {
 		{name: "configured", timeout: 20 * time.Second, inside: 19 * time.Second, after: 21 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			base := func(heldFor time.Duration) observe.Snapshot {
-				return writerSnapshot(func(s *observe.Snapshot) {
+			base := func(heldFor time.Duration) scenarioSnapshot {
+				return writerSnapshot(func(s *scenarioSnapshot) {
 					s.BlueGreenSwitchResumeTimeout = tc.timeout
 					openWindow(s, "db-1-green.abc.example")
 					s.Published.Writer.Desired.ApplyMode = contract.ApplyModeHold
@@ -4153,7 +4209,7 @@ func TestBlueGreenHoldUsesOperatorResumeTimeout(t *testing.T) {
 // A Green writer already proven writable makes the initial command a one-shot
 // switch; no separate hold and resume generations are needed.
 func TestBlueGreenUsesOneShotWhenGreenAlreadyOpen(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true} // already writable
 		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
@@ -4166,7 +4222,7 @@ func TestBlueGreenUsesOneShotWhenGreenAlreadyOpen(t *testing.T) {
 }
 
 func TestBlueGreenConfirmationStopsBeforeRouting(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.RDS.BlueGreen = blueGreenView("SWITCHOVER_IN_PROGRESS")
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
 		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
@@ -4219,7 +4275,7 @@ func TestBlueGreenInProgressUsesPreparedTargetImmediately(t *testing.T) {
 // A durable Resuming cursor replays RESUME after a checkpoint-before-publish
 // crash even when the next direct probe has no writable answer.
 func TestBlueGreenResumingNeverBackstepsToHold(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		openWindow(s, "db-1-green.abc.example")
 		s.Resource.Status.BlueGreen.Phase = v1alpha1.BlueGreenResuming
 		s.Published.Writer.Desired.ApplyMode = contract.ApplyModeHold
@@ -4266,7 +4322,7 @@ func TestBlueGreenTargetIdentityMismatchCannotUseOneShot(t *testing.T) {
 // The readers jump to their green pair coordinates on the switch pass — as a
 // plain reload, never pause-kill: green readers are already serving.
 func TestBlueGreenReadersJumpToGreenCoordinates(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		view := blueGreenView("SWITCHOVER_IN_PROGRESS")
 		view.TargetMembers["db-0-green"] = observe.RDSInstance{Endpoint: "db-0-green.abc.example", Port: 5432, DBI: "db-GRN0"}
 		s.RDS.BlueGreen = view
@@ -4288,7 +4344,7 @@ func TestBlueGreenReadersJumpToGreenCoordinates(t *testing.T) {
 
 // A transient green clone name in the reader topology must never be added.
 func TestReadersRejectTransientGreenName(t *testing.T) {
-	s := readerSnapshot(func(s *observe.Snapshot) {
+	s := readerSnapshot(func(s *scenarioSnapshot) {
 		s.Discovery.Readers = []string{"db-0", "db-2", "db-2-green-a1b2c3"}
 		s.Discovery.Endpoints["db-2-green-a1b2c3"] = "db-2-green-a1b2c3.abc.example"
 		s.Monitor.Hosts["db-2-green-a1b2c3"] = observe.HostCheck{Reachable: true, ReadOnly: true}
@@ -4307,7 +4363,7 @@ func TestReadersRejectTransientGreenName(t *testing.T) {
 }
 
 func TestReadersRejectHistoricalGreenNameDespiteCompletedDeployment(t *testing.T) {
-	s := readerSnapshot(func(s *observe.Snapshot) {
+	s := readerSnapshot(func(s *scenarioSnapshot) {
 		name := "db-2-green-old123"
 		s.Resource.Status.BlueGreen.LastCompletedDeploymentIdentifier = "bgd-old"
 		s.Discovery.Readers = append(s.Discovery.Readers, name)
@@ -4329,7 +4385,7 @@ func TestReadersRejectHistoricalGreenNameDespiteCompletedDeployment(t *testing.T
 }
 
 func TestReadersAllowCanonicalGreenNameFromCurrentInventory(t *testing.T) {
-	s := readerSnapshot(func(s *observe.Snapshot) {
+	s := readerSnapshot(func(s *scenarioSnapshot) {
 		name := "db-2-green-live12"
 		s.Resource.Status.BlueGreen.LastCompletedDeploymentIdentifier = "bgd-complete"
 		s.Discovery.Readers = append(s.Discovery.Readers, name)
@@ -4529,7 +4585,7 @@ func TestBlueGreenSuspectedNeedsMonitorEvidenceToClear(t *testing.T) {
 	}
 	for name, view := range views {
 		t.Run(name, func(t *testing.T) {
-			s := writerSnapshot(func(s *observe.Snapshot) {
+			s := writerSnapshot(func(s *scenarioSnapshot) {
 				s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
 					Phase:                v1alpha1.BlueGreenSuspected,
 					DeploymentIdentifier: "bgd-test-1",
@@ -4585,7 +4641,7 @@ func TestBlueGreenSuspectedNeedsMonitorEvidenceToClear(t *testing.T) {
 // A suspected window whose suspicion clears without confirmation closes:
 // ownership returns (failover no longer suppressed).
 func TestBlueGreenSuspicionClearsWhenWriteLockLifts(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{Source: "db-1.abc.example"}
 		s.RDS.BlueGreen = observe.BlueGreenObservation{Checked: true, Exists: true, Status: "AVAILABLE"}
 		// writer writable again, no switch-state source claiming anything.
@@ -4631,10 +4687,10 @@ func TestBlueGreenCanonicalReturnCompletesOnlyAfterBothRoleAcks(t *testing.T) {
 			s := canonicalReturnSnapshot(t)
 			s.Resource.Status.BlueGreen.ReturnMode = v1alpha1.BlueGreenReturnReload
 			s.Resource.Status.BlueGreen.Source = "db-1.canonical.example"
-			writer := reloadWriterTarget(s, "db-1.canonical.example")
+			writer := reloadWriterTarget(productionSnapshot(s), "db-1.canonical.example")
 			writer.Desired.ContractVersion = contract.Version
 			writer.Desired.DesiredGeneration = 8
-			reader := readerTargetFromHosts(s, []string{"db-0.canonical.example"}, writer)
+			reader := readerTargetFromHosts(productionSnapshot(s), []string{"db-0.canonical.example"}, writer)
 			reader.Desired.ContractVersion = contract.Version
 			reader.Desired.DesiredGeneration = 9
 			s.Published.Writer = observe.RolePublished{Exists: true, Desired: writer.Desired}
@@ -4679,10 +4735,10 @@ func TestBlueGreenOneMemberCanonicalReplaySettlesBeforeCompletion(t *testing.T) 
 		Reachable: true, Address: "192.0.2.10", Port: 5432,
 	}
 
-	writer := reloadWriterTarget(s, "db-1.canonical.example")
+	writer := reloadWriterTarget(productionSnapshot(s), "db-1.canonical.example")
 	writer.Desired.ContractVersion = contract.Version
 	writer.Desired.DesiredGeneration = 8
-	reader := readerTargetFromHosts(s, nil, writer)
+	reader := readerTargetFromHosts(productionSnapshot(s), nil, writer)
 	reader.Desired.ContractVersion = contract.Version
 	reader.Desired.DesiredGeneration = 9
 	s.Published.Writer = observe.RolePublished{Exists: true, Desired: writer.Desired}
@@ -4821,7 +4877,7 @@ func TestBlueGreenCanonicalReturnFollowsLatestSQLAfterCheckpoint(t *testing.T) {
 // Pair realignment: while the window is confirmed but not yet committed,
 // a blue-internal failover repoints the source to the live blue writer.
 func TestBlueGreenReanchorsSourceOnBlueInternalFailover(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{Source: "db-1.abc.example"}
 		s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped} // no green coord yet
@@ -4838,7 +4894,7 @@ func TestBlueGreenReanchorsSourceOnBlueInternalFailover(t *testing.T) {
 
 // writerPods sets a serving writer workload with the given per-pod applied
 // generations.
-func writerPods(s *observe.Snapshot, gens ...int64) {
+func writerPods(s *scenarioSnapshot, gens ...int64) {
 	s.Workloads.Writer = roleWorkloadForGenerations("agent:test", s.Published.Writer.Desired, gens...)
 }
 
@@ -4847,8 +4903,8 @@ func writerPods(s *observe.Snapshot, gens ...int64) {
 // would let a coalescing watch skip the hold and no-op the resume on a
 // still-blue config.
 func TestBlueGreenHoldWaitsForItsOwnAck(t *testing.T) {
-	build := func(ackGens ...int64) observe.Snapshot {
-		return writerSnapshot(func(s *observe.Snapshot) {
+	build := func(ackGens ...int64) scenarioSnapshot {
+		return writerSnapshot(func(s *scenarioSnapshot) {
 			openWindow(s, "db-1-green.abc.example")
 			s.Published.Writer.Desired.ApplyMode = contract.ApplyModeHold
 			s.Published.Writer.Desired.DesiredGeneration = 2
@@ -4871,7 +4927,7 @@ func TestBlueGreenHoldWaitsForItsOwnAck(t *testing.T) {
 }
 
 func TestBlueGreenReplayRestoresHoldBeforeResume(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		published := s.Published.Writer
 		openWindow(s, "db-1-green.abc.example")
 		s.Published.Writer = published
@@ -4888,7 +4944,7 @@ func TestBlueGreenReplayRestoresHoldBeforeResume(t *testing.T) {
 }
 
 func TestBlueGreenReplayRestoresOneShotSwitch(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		published := s.Published.Writer
 		openWindow(s, "db-1-green.abc.example")
 		s.Resource.Status.BlueGreen.Phase = v1alpha1.BlueGreenSwitchingResume
@@ -4907,7 +4963,7 @@ func TestBlueGreenReplayRestoresOneShotSwitch(t *testing.T) {
 }
 
 func TestBlueGreenOneShotWaitsForEveryWriterAck(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.RDS.BlueGreen = blueGreenView(blueGreenInProgress)
 		s.Monitor.Hosts["db-1-green"] = observe.HostCheck{Reachable: true}
 		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
@@ -4943,8 +4999,8 @@ func TestBlueGreenOneShotWaitsForEveryWriterAck(t *testing.T) {
 // A published resume stays on the wire until acked, then
 // normalizes to a plain reload on the committed coordinate.
 func TestBlueGreenResumeNormalizesOnlyAfterAck(t *testing.T) {
-	build := func(ackGen int64) observe.Snapshot {
-		return writerSnapshot(func(s *observe.Snapshot) {
+	build := func(ackGen int64) scenarioSnapshot {
+		return writerSnapshot(func(s *scenarioSnapshot) {
 			openWindow(s, "db-1-green.abc.example")
 			s.Published.Writer.Desired.ApplyMode = contract.ApplyModeResume
 			s.Published.Writer.Desired.DesiredGeneration = 3
@@ -4968,8 +5024,8 @@ func TestBlueGreenResumeNormalizesOnlyAfterAck(t *testing.T) {
 // With multiple serving Pods, the one-shot stays until the last
 // Pod acks, not the first.
 func TestBlueGreenResumeWaitsForEveryPod(t *testing.T) {
-	build := func(a, b int64) observe.Snapshot {
-		return writerSnapshot(func(s *observe.Snapshot) {
+	build := func(a, b int64) scenarioSnapshot {
+		return writerSnapshot(func(s *scenarioSnapshot) {
 			openWindow(s, "db-1-green.abc.example")
 			s.Published.Writer.Desired.ApplyMode = contract.ApplyModeResume
 			s.Published.Writer.Desired.DesiredGeneration = 3
@@ -4991,7 +5047,7 @@ func TestBlueGreenResumeWaitsForEveryPod(t *testing.T) {
 // published, reader ConfigMap did not), a fresh pass re-issues the green
 // reader jump instead of stranding the readers on the old blue list.
 func TestBlueGreenReaderJumpReissuedOnPartialPublish(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		openWindow(s, "db-1-green.abc.example")
 		// The writer landed on green, but the reader payload is still the
 		// old blue list (its publish never ran).
@@ -5019,7 +5075,7 @@ func TestBlueGreenReaderJumpReissuedOnPartialPublish(t *testing.T) {
 // source 0 still silent (no COMPLETED), the window keeps serving green
 // instead of a premature return to the source.
 func TestBlueGreenInconclusiveViewDoesNotReturn(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		openWindow(s, "db-1-green.abc.example")
 		// Fresh RDS Success, but the blue/green describe errored: absent
 		// but NOT conclusive.
@@ -5070,7 +5126,7 @@ func TestBlueGreenMetadataFuncCompletedAllowsReturnAlone(t *testing.T) {
 // window able to jump — no waiting for the next 60s refresh.
 func TestBlueGreenPreparedSurvivesSkippedPass(t *testing.T) {
 	// Fresh pass sees the deployment: Prepared, and the green record projects.
-	fresh := writerSnapshot(func(s *observe.Snapshot) {
+	fresh := writerSnapshot(func(s *scenarioSnapshot) {
 		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
 	})
 	fv := decideBlueGreenSnapshot(fresh, decideEvidenceSnapshot(fresh), decideHealthSnapshot(fresh))
@@ -5079,7 +5135,7 @@ func TestBlueGreenPreparedSurvivesSkippedPass(t *testing.T) {
 	}
 	// Next pass reads the still-Fresh durable RDS cache: still Prepared,
 	// still 1s. A target SQL checkpoint alone must not open Prepared.
-	skipped := writerSnapshot(func(s *observe.Snapshot) {
+	skipped := writerSnapshot(func(s *scenarioSnapshot) {
 		view := blueGreenView("AVAILABLE")
 		view.FromCache = true
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSuccess, FromCache: true, BlueGreen: view}
@@ -5089,7 +5145,7 @@ func TestBlueGreenPreparedSurvivesSkippedPass(t *testing.T) {
 		t.Fatalf("the durable record must keep Prepared alive on a Skipped pass: %+v", sv)
 	}
 
-	checkpointOnly := writerSnapshot(func(s *observe.Snapshot) {
+	checkpointOnly := writerSnapshot(func(s *scenarioSnapshot) {
 		s.RDS = observe.RDSObservation{Outcome: observe.RDSOutcomeSkipped}
 		setTargetDiscovery(s, "bgd-test-1", "db-1-green", nil, map[string]string{
 			"db-1-green": "db-1-green.abc.example",
@@ -5101,7 +5157,7 @@ func TestBlueGreenPreparedSurvivesSkippedPass(t *testing.T) {
 }
 
 func TestBlueGreenPreparedSurvivesUncheckedCadenceBoundary(t *testing.T) {
-	prepared := writerSnapshot(func(s *observe.Snapshot) {
+	prepared := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
 			Phase:                v1alpha1.BlueGreenPrepared,
 			DeploymentIdentifier: "bgd-test-1",
@@ -5127,7 +5183,7 @@ func TestBlueGreenPreparedSurvivesUncheckedCadenceBoundary(t *testing.T) {
 		t.Fatalf("an unchecked cadence boundary changed lifecycle or routing: %+v", held)
 	}
 
-	absent := writerSnapshot(func(s *observe.Snapshot) {
+	absent := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Resource.Status.BlueGreen = prepared.Resource.Status.BlueGreen
 		s.RDS = observe.RDSObservation{
 			Outcome:   observe.RDSOutcomeSuccess,
@@ -5206,7 +5262,7 @@ func TestBlueGreenJumpsFromDurableGreenOnSkippedPass(t *testing.T) {
 
 // A prepared deployment does not steal a confirmed ordinary writer change.
 func TestBlueGreenPreparedYieldsToConfirmedFailover(t *testing.T) {
-	s := snapshotWith(func(s *observe.Snapshot) {
+	s := snapshotWith(func(s *scenarioSnapshot) {
 		s.Resource = &v1alpha1.PgBouncerAurora{}
 		s.Resource.Spec.Discovery.Port = 5432
 		s.Published.Writer = observe.RolePublished{Exists: true, Desired: contract.Desired{
@@ -5227,7 +5283,7 @@ func TestBlueGreenPreparedYieldsToConfirmedFailover(t *testing.T) {
 	if bg.Phase != v1alpha1.BlueGreenPrepared || bg.OwnsWriter || bg.OwnsReader {
 		t.Fatalf("an unconfirmed deployment must stay Prepared: %+v", bg)
 	}
-	writer := chooseWriter(s, decideEvidenceSnapshot(s), bg, decideHealthSnapshot(s))
+	writer := chooseWriter(productionSnapshot(s), decideEvidenceSnapshot(s), bg, decideHealthSnapshot(s))
 	if writer.Phase != v1alpha1.FailoverSwitching || !writer.Target.Publish || writer.NewWriter != "db-3" {
 		t.Fatalf("a confirmed failover must switch above mere blue/green suspicion: %+v", writer)
 	}
@@ -5236,7 +5292,7 @@ func TestBlueGreenPreparedYieldsToConfirmedFailover(t *testing.T) {
 // An asymmetric deployment with no green reader falls the reader
 // list back to the green writer coordinate — never an empty list.
 func TestBlueGreenReaderFallsBackToGreenWriterWhenNoGreenReader(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		view := blueGreenView("SWITCHOVER_IN_PROGRESS") // only db-1-green (the writer)
 		s.RDS.BlueGreen = view
 		setTargetDiscoveryFromView(s, s.RDS.BlueGreen)
@@ -5254,7 +5310,7 @@ func TestBlueGreenReaderFallsBackToGreenWriterWhenNoGreenReader(t *testing.T) {
 // did not provide a live reader list, even a reachable RDS instance must not
 // be admitted or published as a reader.
 func TestReadersDoNotUseRDSInstanceListAsMembershipSource(t *testing.T) {
-	s := snapshotWith(func(s *observe.Snapshot) {
+	s := snapshotWith(func(s *scenarioSnapshot) {
 		s.Resource = &v1alpha1.PgBouncerAurora{Spec: v1alpha1.PgBouncerAuroraSpec{
 			TopologyPolicy: v1alpha1.TopologyPolicySpec{HealthyThreshold: 1},
 		}}
@@ -5289,7 +5345,7 @@ func TestReadersDoNotUseRDSInstanceListAsMembershipSource(t *testing.T) {
 			t.Fatalf("RDS instances must not become reader candidates: %v", ev.Readers)
 		}
 	}
-	verdict := decideReaders(s, ev, RoleTarget{Publish: true, Desired: contract.Desired{BackendHosts: []string{"db-1.rds"}}}, nil, nil, decideHealthSnapshot(s))
+	verdict := decideReaders(productionSnapshot(s), ev, RoleTarget{Publish: true, Desired: contract.Desired{BackendHosts: []string{"db-1.rds"}}}, nil, nil, decideHealthSnapshot(s))
 	for _, host := range verdict.Target.Desired.BackendHosts {
 		if host == "db-2.rds" || host == "db-9.rds" {
 			t.Fatalf("RDS instances must not be published as readers: %v", verdict.Target.Desired.BackendHosts)
@@ -5301,8 +5357,8 @@ func TestReadersDoNotUseRDSInstanceListAsMembershipSource(t *testing.T) {
 // on the wire until every reader Pod acks it, then normalizes to a reload
 // — the reader mirror of the writer ack-gating.
 func TestBlueGreenReaderJumpNormalizesOnlyAfterAllPodsAck(t *testing.T) {
-	build := func(readerGens ...int64) observe.Snapshot {
-		return writerSnapshot(func(s *observe.Snapshot) {
+	build := func(readerGens ...int64) scenarioSnapshot {
+		return writerSnapshot(func(s *scenarioSnapshot) {
 			openWindow(s, "db-1-green.abc.example")
 			// The readers already jumped: published on green, switch mode.
 			s.Published.Reader = observe.RolePublished{Exists: true, Desired: contract.Desired{
@@ -5335,7 +5391,7 @@ func TestBlueGreenReaderJumpNormalizesOnlyAfterAllPodsAck(t *testing.T) {
 // wire must hold through that observation gap — not bounce to the green
 // writer fallback and back (measured twice on the live switchover).
 func TestBlueGreenReaderRenameGapHoldsWire(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		openWindow(s, "10.0.0.20")
 		// Landed: readers serve the green reader's verified IP.
 		s.Published.Reader = observe.RolePublished{Exists: true, Desired: contract.Desired{
@@ -5390,8 +5446,8 @@ func TestBlueGreenReaderRenameGapHoldsWire(t *testing.T) {
 // readers genuinely gone from target SQL — still falls back to the green
 // writer coordinate.
 func TestBlueGreenReaderConfirmedLossStillFallsBackToWriter(t *testing.T) {
-	build := func(unhealthyReader bool) observe.Snapshot {
-		return writerSnapshot(func(s *observe.Snapshot) {
+	build := func(unhealthyReader bool) scenarioSnapshot {
+		return writerSnapshot(func(s *scenarioSnapshot) {
 			openWindow(s, "10.0.0.20")
 			s.Published.Reader = observe.RolePublished{Exists: true, Desired: contract.Desired{
 				ContractVersion: 1, DesiredGeneration: 7, Role: contract.RoleReader,
@@ -5434,7 +5490,7 @@ func TestBlueGreenReaderConfirmedLossStillFallsBackToWriter(t *testing.T) {
 			s.Resource.Status.BlueGreen.Coordinates = &v1alpha1.BlueGreenCoordinateSetStatus{Members: members}
 		})
 	}
-	for name, s := range map[string]observe.Snapshot{
+	for name, s := range map[string]scenarioSnapshot{
 		"every reader confirmed Unhealthy": build(true),
 		"readers gone from target SQL":     build(false),
 	} {
@@ -5451,7 +5507,7 @@ func TestBlueGreenReaderConfirmedLossStillFallsBackToWriter(t *testing.T) {
 // the green DNS name) must NOT re-issue the reader jump — same physical
 // green reader, different representation.
 func TestBlueGreenReaderWobbleDoesNotReissue(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		openWindow(s, "db-1-green.abc.example")
 		// Published on the verified IP.
 		s.Published.Reader = observe.RolePublished{Exists: true, Desired: contract.Desired{
@@ -5475,7 +5531,7 @@ func TestBlueGreenReaderWobbleDoesNotReissue(t *testing.T) {
 }
 
 func TestBlueGreenReaderKnownCoordinateChangeUsesReload(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		openWindow(s, "db-1-green.abc.example")
 		s.Published.Reader = observe.RolePublished{Exists: true, Desired: contract.Desired{
 			ContractVersion: 1, DesiredGeneration: 4, Role: contract.RoleReader,
@@ -5500,12 +5556,12 @@ func TestBlueGreenReaderKnownCoordinateChangeUsesReload(t *testing.T) {
 }
 
 func TestBlueGreenSuppressionKeepsFailoverCursorAndSilent(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Discovery.Writer = "db-2"
 		s.Discovery.Endpoints["db-2"] = "db-2.abc.example"
 	})
 	blueGreen := BlueGreenVerdict{OwnsWriter: true, Source: "db-1.abc.example"}
-	writer := chooseWriter(s, decideEvidenceSnapshot(s), blueGreen, decideHealthSnapshot(s))
+	writer := chooseWriter(productionSnapshot(s), decideEvidenceSnapshot(s), blueGreen, decideHealthSnapshot(s))
 	if writer.Phase != v1alpha1.FailoverStable || writer.Target.Publish {
 		t.Fatalf("a blue/green-owned writer movement must not surface as failover: %+v", writer)
 	}
@@ -5514,7 +5570,7 @@ func TestBlueGreenSuppressionKeepsFailoverCursorAndSilent(t *testing.T) {
 		Phase: v1alpha1.FailoverWaiting, OldWriter: "db-0", NewWriter: "db-1",
 		SwitchedAt: &metav1.Time{Time: s.Now.Add(-time.Second)},
 	}
-	writer = chooseWriter(s, decideEvidenceSnapshot(s), blueGreen, decideHealthSnapshot(s))
+	writer = chooseWriter(productionSnapshot(s), decideEvidenceSnapshot(s), blueGreen, decideHealthSnapshot(s))
 	if writer.Phase != v1alpha1.FailoverWaiting || !writer.WindowOpen || writer.OldWriter != "db-0" || writer.NewWriter != "db-1" {
 		t.Fatalf("suppression must preserve the open failover cursor and coordinates: %+v", writer)
 	}
@@ -5522,7 +5578,7 @@ func TestBlueGreenSuppressionKeepsFailoverCursorAndSilent(t *testing.T) {
 	next := s.Resource.Status
 	next.Failover = failoverStatus(writer)
 	next.BlueGreen.Source = blueGreen.Source
-	for _, event := range allStatusChangeEvents(reportChangeEvents(s, next, writer.Suppressed)) {
+	for _, event := range allStatusChangeEvents(reportChangeEvents(productionSnapshot(s), next, writer.Suppressed)) {
 		if event.Source == logging.SourceFailover {
 			t.Fatalf("a suppressed failover must not emit a phase event: %#v", event)
 		}
@@ -5533,7 +5589,7 @@ func TestBlueGreenSuppressionKeepsFailoverCursorAndSilent(t *testing.T) {
 	next.BlueGreen.Source = blueGreen.Source
 	next.BlueGreen.Phase = v1alpha1.BlueGreenSuspected
 	next.Failover.Phase = v1alpha1.FailoverSwitching
-	events := allStatusChangeEvents(reportChangeEvents(s, next, false))
+	events := allStatusChangeEvents(reportChangeEvents(productionSnapshot(s), next, false))
 	found := false
 	for _, event := range events {
 		if event.Summary == "phase changed: Stable -> Switching" {
@@ -5606,7 +5662,7 @@ func TestMetadataFuncLifecycleVocabularyAndCompletedLatch(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.raw, func(t *testing.T) {
-			s := writerSnapshot(func(s *observe.Snapshot) {
+			s := writerSnapshot(func(s *scenarioSnapshot) {
 				if tt.want == v1alpha1.BlueGreenMetadataFuncCompleted {
 					s.Resource.Status.BlueGreen.DeploymentIdentifier = "bgd-test-1"
 					s.Resource.Status.BlueGreen.Source = "db-1.abc.example"
@@ -5620,7 +5676,7 @@ func TestMetadataFuncLifecycleVocabularyAndCompletedLatch(t *testing.T) {
 		})
 	}
 
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Resource.Status.BlueGreen.DeploymentIdentifier = "bgd-test-1"
 		s.Resource.Status.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
 			DeploymentIdentifier: "bgd-test-1",
@@ -5636,8 +5692,8 @@ func TestMetadataFuncLifecycleVocabularyAndCompletedLatch(t *testing.T) {
 }
 
 func TestBlueGreenCompletedEpochRecoveryRequiresLiveCanonicalSQL(t *testing.T) {
-	build := func(live bool) observe.Snapshot {
-		return writerSnapshot(func(s *observe.Snapshot) {
+	build := func(live bool) scenarioSnapshot {
+		return writerSnapshot(func(s *scenarioSnapshot) {
 			s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{DeploymentIdentifier: "bgd-test-1"}
 			s.RDS = observe.RDSObservation{
 				Outcome: observe.RDSOutcomeSuccess,
@@ -5694,7 +5750,7 @@ func TestMetadataFuncCompletedLatchIsDeploymentScoped(t *testing.T) {
 	})
 
 	t.Run("new deployment does not inherit completion", func(t *testing.T) {
-		s := writerSnapshot(func(s *observe.Snapshot) {
+		s := writerSnapshot(func(s *scenarioSnapshot) {
 			s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
 				DeploymentIdentifier: "bgd-old",
 				MetadataFunc: &v1alpha1.BlueGreenMetadataFuncStatus{
@@ -5721,7 +5777,7 @@ func TestBlueGreenConfirmedWindowSurvivesMetadataGapAndPostProcessing(t *testing
 		{Checked: true, Capable: true},
 		{Checked: true, Capable: true, Status: "SWITCHOVER_IN_POST_PROCESSING"},
 	} {
-		s := writerSnapshot(func(s *observe.Snapshot) {
+		s := writerSnapshot(func(s *scenarioSnapshot) {
 			confirmedAt := metav1.NewTime(s.Now.Add(-time.Second))
 			s.Resource.Status.BlueGreen = v1alpha1.BlueGreenStatus{
 				DeploymentIdentifier: "bgd-test-1",
@@ -5742,7 +5798,7 @@ func TestBlueGreenConfirmedWindowSurvivesMetadataGapAndPostProcessing(t *testing
 }
 
 func TestMetadataFuncLifecyclePriority(t *testing.T) {
-	initiated := writerSnapshot(func(s *observe.Snapshot) {
+	initiated := writerSnapshot(func(s *scenarioSnapshot) {
 		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
 		s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: blueGreenInitiated}
 	})
@@ -5766,7 +5822,7 @@ func TestMetadataFuncLifecyclePriority(t *testing.T) {
 	}
 }
 
-func canonicalReturnSnapshot(t *testing.T) observe.Snapshot {
+func canonicalReturnSnapshot(t *testing.T) scenarioSnapshot {
 	t.Helper()
 	s := writerSnapshot(nil)
 	completedAt := metav1.NewTime(s.Now.Add(-2 * time.Second))
@@ -5881,7 +5937,7 @@ func TestJumpTwoRejectsPreCompletionDirectSample(t *testing.T) {
 }
 
 func TestMetadataFuncEventsAreChangeOnly(t *testing.T) {
-	s := snapshotWith(func(s *observe.Snapshot) {
+	s := snapshotWith(func(s *scenarioSnapshot) {
 		s.Resource = &v1alpha1.PgBouncerAurora{}
 		s.Resource.Status.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
 			State: v1alpha1.BlueGreenMetadataFuncEmpty,
@@ -5899,7 +5955,7 @@ func TestMetadataFuncEventsAreChangeOnly(t *testing.T) {
 	next.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
 		State: v1alpha1.BlueGreenMetadataFuncInProgress, RawStatus: blueGreenInProgress,
 	}
-	events := allStatusChangeEvents(reportChangeEvents(s, next, false))
+	events := allStatusChangeEvents(reportChangeEvents(productionSnapshot(s), next, false))
 	if len(events) != 1 || events[0].Summary != "metadataFunc state changed: Empty -> InProgress" || events[0].Err != nil {
 		t.Fatalf("metadataFunc state change event = %#v", events)
 	}
@@ -5911,14 +5967,14 @@ func TestMetadataFuncEventsAreChangeOnly(t *testing.T) {
 	}
 
 	s.Resource.Status = next
-	if events := allStatusChangeEvents(reportChangeEvents(s, next, false)); len(events) != 0 {
+	if events := allStatusChangeEvents(reportChangeEvents(productionSnapshot(s), next, false)); len(events) != 0 {
 		t.Fatalf("an unchanged metadataFunc state must be silent: %#v", events)
 	}
 	completed := next
 	completed.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
 		State: v1alpha1.BlueGreenMetadataFuncCompleted, RawStatus: blueGreenCompleted,
 	}
-	events = allStatusChangeEvents(reportChangeEvents(s, completed, false))
+	events = allStatusChangeEvents(reportChangeEvents(productionSnapshot(s), completed, false))
 	if len(events) != 1 || events[0].Summary != "metadataFunc state changed: InProgress -> Completed" || events[0].Err != nil {
 		t.Fatalf("metadataFunc completion event = %#v", events)
 	}
@@ -5929,7 +5985,7 @@ func TestMetadataFuncEventsAreChangeOnly(t *testing.T) {
 	failed.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
 		State: v1alpha1.BlueGreenMetadataFuncError, Error: "permission denied",
 	}
-	events = allStatusChangeEvents(reportChangeEvents(s, failed, false))
+	events = allStatusChangeEvents(reportChangeEvents(productionSnapshot(s), failed, false))
 	if len(events) != 1 || events[0].Err == nil {
 		t.Fatalf("the first metadataFunc error must emit one ERROR event: %#v", events)
 	}
@@ -5940,25 +5996,25 @@ func TestMetadataFuncEventsAreChangeOnly(t *testing.T) {
 	quietFailed.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
 		State: v1alpha1.BlueGreenMetadataFuncError, Error: "metadata gone",
 	}
-	events = allStatusChangeEvents(reportChangeEvents(s, quietFailed, false))
+	events = allStatusChangeEvents(reportChangeEvents(productionSnapshot(s), quietFailed, false))
 	if len(events) != 1 || events[0].Err != nil {
 		t.Fatalf("a metadata error without a deployment must stay INFO: %#v", events)
 	}
 	s.Resource.Status = failed
-	if events := allStatusChangeEvents(reportChangeEvents(s, failed, false)); len(events) != 0 {
+	if events := allStatusChangeEvents(reportChangeEvents(productionSnapshot(s), failed, false)); len(events) != 0 {
 		t.Fatalf("the same metadataFunc error must not repeat: %#v", events)
 	}
 
 	recovered := failed
 	recovered.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{State: v1alpha1.BlueGreenMetadataFuncCompleted, RawStatus: blueGreenCompleted}
-	events = allStatusChangeEvents(reportChangeEvents(s, recovered, false))
+	events = allStatusChangeEvents(reportChangeEvents(productionSnapshot(s), recovered, false))
 	if len(events) != 1 || events[0].Summary != "metadataFunc state changed: Error -> Completed" || events[0].Err != nil {
 		t.Fatalf("metadataFunc recovery must emit one INFO event: %#v", events)
 	}
 }
 
 func TestBlueGreenOwnershipFreezesOrdinaryReaderState(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		openWindow(s, "db-1-green.abc.example")
 		s.Resource.Status.Topology.Readers = []string{"db-0"}
 		s.Published.Reader.Desired.BackendHosts = []string{"db-0.abc.example"}
@@ -5983,8 +6039,8 @@ func TestBlueGreenOwnershipFreezesOrdinaryReaderState(t *testing.T) {
 // SQL discovery can fail while RDS and monitor report a new writable writer.
 // Neither auxiliary source may replace the missing SQL topology truth.
 func TestWriterRDSAndMonitorNeverSwitchWithoutSQL(t *testing.T) {
-	build := func(monitorConfirms bool) observe.Snapshot {
-		return writerSnapshot(func(s *observe.Snapshot) {
+	build := func(monitorConfirms bool) scenarioSnapshot {
+		return writerSnapshot(func(s *scenarioSnapshot) {
 			// SQL discovery failed; RDS stands in with a new writer db-2.
 			s.Discovery = observe.DiscoveryObservation{Ran: true, Err: "connect timeout",
 				Endpoints: map[string]string{"db-2": "db-2.abc.example"}, Port: 5432}
@@ -5997,8 +6053,8 @@ func TestWriterRDSAndMonitorNeverSwitchWithoutSQL(t *testing.T) {
 			}
 		})
 	}
-	for _, snapshot := range []observe.Snapshot{build(false), build(true)} {
-		verdict := decideWriter(snapshot, decideEvidenceSnapshot(snapshot), decideHealthSnapshot(snapshot))
+	for _, snapshot := range []scenarioSnapshot{build(false), build(true)} {
+		verdict := decideWriter(productionSnapshot(snapshot), decideEvidenceSnapshot(snapshot), decideHealthSnapshot(snapshot))
 		if verdict.Target.Publish || verdict.Phase != v1alpha1.FailoverStable || verdict.Tick != 0 {
 			t.Fatalf("RDS-only writer must remain invisible to failover: %+v", verdict)
 		}
@@ -6006,8 +6062,8 @@ func TestWriterRDSAndMonitorNeverSwitchWithoutSQL(t *testing.T) {
 }
 
 func TestEvidenceRDSOnlyAlwaysAbstains(t *testing.T) {
-	build := func(check *observe.HostCheck) observe.Snapshot {
-		return writerSnapshot(func(s *observe.Snapshot) {
+	build := func(check *observe.HostCheck) scenarioSnapshot {
+		return writerSnapshot(func(s *scenarioSnapshot) {
 			s.Discovery = observe.DiscoveryObservation{}
 			s.RDS = observe.RDSObservation{
 				Outcome: observe.RDSOutcomeSuccess,
@@ -6024,7 +6080,7 @@ func TestEvidenceRDSOnlyAlwaysAbstains(t *testing.T) {
 		})
 	}
 
-	for _, snapshot := range []observe.Snapshot{
+	for _, snapshot := range []scenarioSnapshot{
 		build(nil),
 		build(&observe.HostCheck{Reachable: false, Err: "timeout"}),
 		build(&observe.HostCheck{Reachable: true, ReadOnly: true}),
@@ -6041,7 +6097,7 @@ func TestEvidenceRDSOnlyAlwaysAbstains(t *testing.T) {
 }
 
 func TestMonitorOnlyPassContinuesOpenFailoverWithoutRDSRearbitration(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Discovery = observe.DiscoveryObservation{}
 		s.Published.Writer.Desired.BackendHosts = []string{"db-2.abc.example"}
 		s.Published.Writer.Desired.ApplyMode = contract.ApplyModeReload
@@ -6094,7 +6150,7 @@ func TestMonitorOnlyPassContinuesOpenFailoverWithoutRDSRearbitration(t *testing.
 }
 
 func TestFailoverWindowKeepsPromotedWriterAsReaderFallbackUntilOldWriterHealthy(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Discovery.Writer = "db-2"
 		s.Discovery.Readers = []string{"db-0"}
 		s.Published.Writer.Desired.BackendHosts = []string{"db-2.abc.example"}
@@ -6120,7 +6176,7 @@ func TestFailoverWindowKeepsPromotedWriterAsReaderFallbackUntilOldWriterHealthy(
 }
 
 func TestMonitorOnlyPassReissuesCheckpointedFailoverBeforePublish(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.Discovery = observe.DiscoveryObservation{}
 		switchedAt := metav1.NewTime(s.Now.Add(-time.Second))
 		s.Resource.Status.Failover = v1alpha1.FailoverStatus{
@@ -6158,7 +6214,7 @@ func TestMonitorOnlyPassReissuesCheckpointedFailoverBeforePublish(t *testing.T) 
 // An unacked reader one-shot must not be overwritten by a new
 // switch generation when the coordinate is momentarily unknown.
 func TestBlueGreenReaderUnackedOneShotSurvivesCoordinateBlip(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		openWindow(s, "db-1-green.abc.example")
 		// A reader jump is on the wire (switch mode, gen 4) but not acked.
 		s.Published.Reader = observe.RolePublished{Exists: true, Desired: contract.Desired{
@@ -6178,7 +6234,7 @@ func TestBlueGreenReaderUnackedOneShotSurvivesCoordinateBlip(t *testing.T) {
 // With no green reader, a partial publish (readers still on old
 // blue) re-issues the green WRITER fallback rather than normalizing blue.
 func TestBlueGreenZeroGreenReaderPartialPublishReissuesFallback(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		openWindow(s, "db-1-green.abc.example")
 		// Readers still on old blue (partial publish); only the green writer
 		// exists (no green reader).
@@ -6201,7 +6257,7 @@ func TestBlueGreenZeroGreenReaderPartialPublishReissuesFallback(t *testing.T) {
 func TestBlueGreenReaderFallbackUpgradesWhenGreenReaderAppears(t *testing.T) {
 	// State: readers currently on the green WRITER fallback (a prior pass
 	// with no green reader), reloaded (acked one-shot already normalized).
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		openWindow(s, "db-1-green.abc.example")
 		s.Published.Reader = observe.RolePublished{Exists: true, Desired: contract.Desired{
 			ContractVersion: 1, DesiredGeneration: 2, Role: contract.RoleReader,
@@ -6232,7 +6288,7 @@ func TestDecideReclaimTargetsOnlyStuckPods(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	old := metav1.NewTime(now.Add(-time.Minute)).Time   // older than T2
 	young := metav1.NewTime(now.Add(-time.Second)).Time // younger than T2
-	s := observe.Snapshot{
+	s := scenarioSnapshot{
 		Now:      now,
 		Resource: &v1alpha1.PgBouncerAurora{},
 		Published: observe.PublishedObservation{
@@ -6248,7 +6304,7 @@ func TestDecideReclaimTargetsOnlyStuckPods(t *testing.T) {
 			{Name: "deleting", CreatedAt: old, Deleting: true},                                                                        // already going -> keep
 		}}},
 	}
-	got, _ := decideReclaim(s)
+	got, _ := decideReclaim(productionSnapshot(s))
 	want := map[string]bool{"stuck-old": true, "no-ack-old": true, "error-old": true}
 	if len(got) != len(want) {
 		t.Fatalf("reclaim set = %v, want %v", got, want)
@@ -6266,8 +6322,8 @@ func TestDecideReclaimTargetsOnlyStuckPods(t *testing.T) {
 func TestDecideReclaimGivesGraceFromPublishTime(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	old := metav1.NewTime(now.Add(-time.Hour)).Time // long-serving, age >> T2
-	base := func(publishedAt time.Time) observe.Snapshot {
-		return observe.Snapshot{
+	base := func(publishedAt time.Time) scenarioSnapshot {
+		return scenarioSnapshot{
 			Now:      now,
 			Resource: &v1alpha1.PgBouncerAurora{},
 			Published: observe.PublishedObservation{
@@ -6283,11 +6339,11 @@ func TestDecideReclaimGivesGraceFromPublishTime(t *testing.T) {
 	}
 
 	// Generation 6 published just now: the old Pod gets its grace — not reclaimed.
-	if got, _ := decideReclaim(base(now)); len(got) != 0 {
+	if got, _ := decideReclaim(productionSnapshot(base(now))); len(got) != 0 {
 		t.Fatalf("a just-published generation must grace the lagging Pod: %v", got)
 	}
 	// Published more than T2 ago and still lagging: reclaimed.
-	if got, _ := decideReclaim(base(now.Add(-time.Minute))); len(got) != 1 || got[0].Name != "old-lagging" {
+	if got, _ := decideReclaim(productionSnapshot(base(now.Add(-time.Minute)))); len(got) != 1 || got[0].Name != "old-lagging" {
 		t.Fatalf("past T2 from publish a lagging Pod must be reclaimed: %v", got)
 	}
 }
@@ -6298,7 +6354,7 @@ func TestDecideReclaimGivesGraceFromPublishTime(t *testing.T) {
 func TestDecideReclaimFailClosedWithoutPublishTime(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	old := metav1.NewTime(now.Add(-time.Hour)).Time
-	s := observe.Snapshot{
+	s := scenarioSnapshot{
 		Now:      now,
 		Resource: &v1alpha1.PgBouncerAurora{},
 		Published: observe.PublishedObservation{
@@ -6309,7 +6365,7 @@ func TestDecideReclaimFailClosedWithoutPublishTime(t *testing.T) {
 			{Name: "ancient-stuck", CreatedAt: old, HasAck: false},
 		}}},
 	}
-	if got, _ := decideReclaim(s); len(got) != 0 {
+	if got, _ := decideReclaim(productionSnapshot(s)); len(got) != 0 {
 		t.Fatalf("without a publish time nothing must be reclaimed (fail-closed): %v", got)
 	}
 }
@@ -6320,7 +6376,7 @@ func TestDecideReclaimFailClosedWithoutPublishTime(t *testing.T) {
 func TestDecideReclaimKeepsLastReadyPod(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	old := metav1.NewTime(now.Add(-time.Hour)).Time
-	s := observe.Snapshot{
+	s := scenarioSnapshot{
 		Now:      now,
 		Resource: &v1alpha1.PgBouncerAurora{},
 		Published: observe.PublishedObservation{
@@ -6334,7 +6390,7 @@ func TestDecideReclaimKeepsLastReadyPod(t *testing.T) {
 			{Name: "down-c", UID: "uc", Ready: false, CreatedAt: old, HasAck: false},
 		}}},
 	}
-	got, _ := decideReclaim(s)
+	got, _ := decideReclaim(productionSnapshot(s))
 	names := map[string]bool{}
 	for _, target := range got {
 		names[target.Name] = true
@@ -6358,7 +6414,7 @@ func TestDecideReclaimRequeuesBeforeDeadline(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	// Published 20s ago; T2 default is 30s, so ~10s of grace remains.
 	publishedAt := now.Add(-20 * time.Second)
-	s := observe.Snapshot{
+	s := scenarioSnapshot{
 		Now:      now,
 		Resource: &v1alpha1.PgBouncerAurora{},
 		Published: observe.PublishedObservation{
@@ -6368,7 +6424,7 @@ func TestDecideReclaimRequeuesBeforeDeadline(t *testing.T) {
 			{Name: "lagging", CreatedAt: publishedAt, HasAck: false},
 		}}},
 	}
-	got, requeue := decideReclaim(s)
+	got, requeue := decideReclaim(productionSnapshot(s))
 	if len(got) != 0 {
 		t.Fatalf("Pod still within T2 must not be reclaimed yet: %v", got)
 	}
@@ -6381,7 +6437,7 @@ func TestDecideReclaimRequeuesBeforeDeadline(t *testing.T) {
 // makes Decide requeue right after its deadline, even when the discovery
 // interval is much longer.
 func TestDecideRequeuesAtReclaimDeadline(t *testing.T) {
-	s := snapshotWith(func(s *observe.Snapshot) {
+	s := snapshotWith(func(s *scenarioSnapshot) {
 		s.Resource = &v1alpha1.PgBouncerAurora{}
 		// A discovery interval much longer than the T2 deadline.
 		s.DiscoveryInterval = 5 * time.Minute
@@ -6413,13 +6469,13 @@ func allStatusChangeEvents(events statusChangeEvents) []logging.Event {
 // silent, and empty prior phases normalize (""=Stable/Inactive) so a fresh CR
 // never logs a fake transition.
 func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
-	s := snapshotWith(func(s *observe.Snapshot) {
+	s := snapshotWith(func(s *scenarioSnapshot) {
 		s.Resource = &v1alpha1.PgBouncerAurora{}
 	})
 
 	// Identical prior and next: silent.
 	same := s.Resource.Status
-	if events := allStatusChangeEvents(reportChangeEvents(s, same, false)); len(events) != 0 {
+	if events := allStatusChangeEvents(reportChangeEvents(productionSnapshot(s), same, false)); len(events) != 0 {
 		t.Fatalf("an unchanged projection must be silent: %#v", events)
 	}
 
@@ -6428,7 +6484,7 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 		Failover: v1alpha1.FailoverStatus{Phase: v1alpha1.FailoverStable},
 		Fallback: v1alpha1.FallbackStatus{Phase: v1alpha1.FallbackInactive},
 	}
-	if events := allStatusChangeEvents(reportChangeEvents(s, next, false)); len(events) != 0 {
+	if events := allStatusChangeEvents(reportChangeEvents(productionSnapshot(s), next, false)); len(events) != 0 {
 		t.Fatalf("normalized default phases must not log a transition: %#v", events)
 	}
 
@@ -6438,7 +6494,7 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 	explicitUnknown.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{
 		"db-0": {Phase: v1alpha1.HealthUnknown, FailureStreak: 1},
 	}
-	if events := allStatusChangeEvents(reportChangeEvents(s, explicitUnknown, false)); len(events) != 0 {
+	if events := allStatusChangeEvents(reportChangeEvents(productionSnapshot(s), explicitUnknown, false)); len(events) != 0 {
 		t.Fatalf("empty -> explicit Unknown must not log a health transition: %#v", events)
 	}
 	s.Resource.Status = explicitUnknown
@@ -6446,7 +6502,7 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 	nextUnknown.Topology.Health = map[string]v1alpha1.InstanceHealthStatus{
 		"db-0": {Phase: v1alpha1.HealthUnknown, FailureStreak: 2},
 	}
-	if events := allStatusChangeEvents(reportChangeEvents(s, nextUnknown, false)); len(events) != 0 {
+	if events := allStatusChangeEvents(reportChangeEvents(productionSnapshot(s), nextUnknown, false)); len(events) != 0 {
 		t.Fatalf("Unknown streak changes must not log a health transition: %#v", events)
 	}
 	s.Resource.Status = v1alpha1.PgBouncerAuroraStatus{}
@@ -6463,7 +6519,7 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 		BlueGreen: v1alpha1.BlueGreenStatus{Phase: "Switching"},
 		Fallback:  v1alpha1.FallbackStatus{Phase: v1alpha1.FallbackActive, TargetWriter: "db-1"},
 	}
-	events := allStatusChangeEvents(reportChangeEvents(s, next, false))
+	events := allStatusChangeEvents(reportChangeEvents(productionSnapshot(s), next, false))
 	summaries := map[string]int{}
 	for _, event := range events {
 		summaries[event.Summary]++
@@ -6482,7 +6538,7 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 
 	// The change committed (prior = next): the same projection is silent.
 	s.Resource.Status = next
-	if events := allStatusChangeEvents(reportChangeEvents(s, next, false)); len(events) != 0 {
+	if events := allStatusChangeEvents(reportChangeEvents(productionSnapshot(s), next, false)); len(events) != 0 {
 		t.Fatalf("a committed change must not log again: %#v", events)
 	}
 
@@ -6490,7 +6546,7 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 	moved := next
 	moved.Topology.Writer = "db-2"
 	moved.Topology.Readers = []string{"db-0"}
-	events = allStatusChangeEvents(reportChangeEvents(s, moved, false))
+	events = allStatusChangeEvents(reportChangeEvents(productionSnapshot(s), moved, false))
 	summaries = map[string]int{}
 	for _, event := range events {
 		summaries[event.Summary]++
@@ -6501,7 +6557,7 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 }
 
 func TestDurableReaderMembersEventOmitsZeroDiscoveryTime(t *testing.T) {
-	s := snapshotWith(func(s *observe.Snapshot) {
+	s := snapshotWith(func(s *scenarioSnapshot) {
 		s.Resource = &v1alpha1.PgBouncerAurora{}
 		s.Resource.Status.Topology.Readers = []string{"db-0", "db-1"}
 	})
@@ -6527,12 +6583,12 @@ func TestDurableReaderMembersEventOmitsZeroDiscoveryTime(t *testing.T) {
 		return false
 	}
 
-	event := findEvent(allStatusChangeEvents(reportChangeEvents(s, next, false)))
+	event := findEvent(allStatusChangeEvents(reportChangeEvents(productionSnapshot(s), next, false)))
 	if hasAttr(event, "discoveryObservedAt") {
 		t.Fatalf("zero discovery time must be omitted: %#v", event.Attrs)
 	}
 	s.Discovery.ObservedAt = s.Now
-	event = findEvent(allStatusChangeEvents(reportChangeEvents(s, next, false)))
+	event = findEvent(allStatusChangeEvents(reportChangeEvents(productionSnapshot(s), next, false)))
 	if !hasAttr(event, "discoveryObservedAt") {
 		t.Fatalf("valid discovery time must be retained: %#v", event.Attrs)
 	}
@@ -6540,7 +6596,7 @@ func TestDurableReaderMembersEventOmitsZeroDiscoveryTime(t *testing.T) {
 
 func TestDebugEventReportsCapturedObservationProvenance(t *testing.T) {
 	key := observe.DirectSubscriptionKey{Lane: observe.DirectLaneSource, Member: "db-1", Coordinate: "instance"}
-	s := observe.Snapshot{
+	s := scenarioSnapshot{
 		Monitor: observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{
 			"legacy-only": {Reachable: true},
 		}},
@@ -6554,7 +6610,7 @@ func TestDebugEventReportsCapturedObservationProvenance(t *testing.T) {
 			MetadataFuncAttempt:    4,
 		},
 	}
-	event := reportDebugEvents(s, Decision{})[0]
+	event := reportDebugEvents(s.production(), Decision{})[0]
 	attrs := map[string]any{}
 	for i := 0; i+1 < len(event.Attrs); i += 2 {
 		key, ok := event.Attrs[i].(string)
@@ -6574,23 +6630,10 @@ func TestDebugEventReportsCapturedObservationProvenance(t *testing.T) {
 			t.Fatalf("%s = %#v, want %#v (attrs=%#v)", key, attrs[key], value, attrs)
 		}
 	}
-
-	legacyOnly := reportDebugEvents(observe.Snapshot{Monitor: s.Monitor}, Decision{})[0]
-	legacyAttrs := map[string]any{}
-	for i := 0; i+1 < len(legacyOnly.Attrs); i += 2 {
-		key, ok := legacyOnly.Attrs[i].(string)
-		if ok {
-			legacyAttrs[key] = legacyOnly.Attrs[i+1]
-		}
-	}
-	if legacyAttrs["directEdgeCount"] != 0 || legacyAttrs["directLevelCount"] != 0 ||
-		legacyAttrs["discoveryCaptured"] != false || legacyAttrs["metadataCaptured"] != false {
-		t.Fatalf("legacy Monitor facts leaked into capture provenance: %#v", legacyAttrs)
-	}
 }
 
 func TestTopologySourceDisagreementEventsFireOnChangeOnly(t *testing.T) {
-	s := snapshotWith(func(s *observe.Snapshot) {
+	s := snapshotWith(func(s *scenarioSnapshot) {
 		s.Resource = &v1alpha1.PgBouncerAurora{}
 		s.RDS.Writer = "db-stale"
 	})
@@ -6601,19 +6644,19 @@ func TestTopologySourceDisagreementEventsFireOnChangeOnly(t *testing.T) {
 		Conflicts:  []string{"sql writer db-1 differs from auxiliary rds writer db-stale"},
 	}
 
-	events := allStatusChangeEvents(reportChangeEvents(s, next, false))
+	events := allStatusChangeEvents(reportChangeEvents(productionSnapshot(s), next, false))
 	if len(events) != 2 || events[0].Summary != "topology established" ||
 		events[1].Summary != "topology source disagreement detected" {
 		t.Fatalf("disagreement entry events = %#v", events)
 	}
 	s.Resource.Status = next
-	if events := allStatusChangeEvents(reportChangeEvents(s, next, false)); len(events) != 0 {
+	if events := allStatusChangeEvents(reportChangeEvents(productionSnapshot(s), next, false)); len(events) != 0 {
 		t.Fatalf("unchanged disagreement must be silent: %#v", events)
 	}
 
 	resolved := next
 	resolved.Topology.Conflicts = nil
-	events = allStatusChangeEvents(reportChangeEvents(s, resolved, false))
+	events = allStatusChangeEvents(reportChangeEvents(productionSnapshot(s), resolved, false))
 	if len(events) != 1 || events[0].Summary != "topology source disagreement resolved" {
 		t.Fatalf("disagreement resolution events = %#v", events)
 	}
@@ -6636,21 +6679,21 @@ func TestReaderMembershipEventsPerDirection(t *testing.T) {
 }
 
 func TestReaderSetPhaseEventsIncludeTransitionInSummary(t *testing.T) {
-	s := snapshotWith(func(s *observe.Snapshot) {
+	s := snapshotWith(func(s *scenarioSnapshot) {
 		s.Resource = &v1alpha1.PgBouncerAurora{}
 		s.Resource.Status.ReaderSet.Phase = v1alpha1.ReaderSetStable
 	})
 	next := s.Resource.Status
 	next.ReaderSet.Phase = v1alpha1.ReaderSetVerifying
 
-	events := allStatusChangeEvents(reportChangeEvents(s, next, false))
+	events := allStatusChangeEvents(reportChangeEvents(productionSnapshot(s), next, false))
 	if len(events) != 1 || events[0].Summary != "set phase changed: Stable -> Verifying" {
 		t.Fatalf("reader-set phase event = %#v", events)
 	}
 
 	s.Resource.Status = next
 	next.ReaderSet.Phase = v1alpha1.ReaderSetStable
-	events = allStatusChangeEvents(reportChangeEvents(s, next, false))
+	events = allStatusChangeEvents(reportChangeEvents(productionSnapshot(s), next, false))
 	if len(events) != 1 || events[0].Summary != "set phase changed: Verifying -> Stable" {
 		t.Fatalf("reader-set completion event = %#v", events)
 	}
@@ -6714,7 +6757,7 @@ func blueGreenViewWithReaders(status string) observe.BlueGreenObservation {
 // The jump list is health-gated: only a monitor-confirmed Healthy
 // target reader enters. Unhealthy and Unknown targets stay out.
 func TestBlueGreenJumpExcludesConfirmedUnhealthyGreenReader(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.RDS.BlueGreen = blueGreenViewWithReaders("SWITCHOVER_IN_PROGRESS")
 		s.Monitor.MetadataFunc = &observe.MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_IN_PROGRESS"}
 		s.Monitor.Hosts["db-0-green"] = observe.HostCheck{Reachable: false}
@@ -6740,8 +6783,8 @@ func TestBlueGreenJumpExcludesConfirmedUnhealthyGreenReader(t *testing.T) {
 // an Unhealthy member leaves as a PLAIN RELOAD, its recovery re-admits it,
 // and with no healthy green reader the list falls back to the green writer.
 func TestBlueGreenWindowTracksGreenReaderHealth(t *testing.T) {
-	serving := func(mutate func(s *observe.Snapshot)) observe.Snapshot {
-		s := writerSnapshot(func(s *observe.Snapshot) {
+	serving := func(mutate func(s *scenarioSnapshot)) scenarioSnapshot {
+		s := writerSnapshot(func(s *scenarioSnapshot) {
 			view := blueGreenViewWithReaders("SWITCHOVER_IN_PROGRESS")
 			s.RDS.BlueGreen = view
 			s.Monitor.Hosts["db-0-green"] = observe.HostCheck{Reachable: true, ReadOnly: true, InRecovery: true}
@@ -6765,7 +6808,7 @@ func TestBlueGreenWindowTracksGreenReaderHealth(t *testing.T) {
 	}
 
 	// One member confirmed Unhealthy: republished without it, plain reload.
-	s := serving(func(s *observe.Snapshot) {
+	s := serving(func(s *scenarioSnapshot) {
 		observedAt := metav1.NewTime(s.Now)
 		setBlueGreenCoordinateHealth(t, s, "db-0-green", v1alpha1.InstanceHealthStatus{
 			Phase: v1alpha1.HealthUnhealthy, FailureStreak: 3, LastObservedAt: &observedAt,
@@ -6784,7 +6827,7 @@ func TestBlueGreenWindowTracksGreenReaderHealth(t *testing.T) {
 	}
 
 	// Both members confirmed Unhealthy: fall back to the green writer.
-	s = serving(func(s *observe.Snapshot) {
+	s = serving(func(s *scenarioSnapshot) {
 		observedAt := metav1.NewTime(s.Now)
 		for _, name := range []string{"db-0-green", "db-2-green"} {
 			setBlueGreenCoordinateHealth(t, s, name, v1alpha1.InstanceHealthStatus{
@@ -6798,7 +6841,7 @@ func TestBlueGreenWindowTracksGreenReaderHealth(t *testing.T) {
 	}
 
 	// Recovery: with the fallback published, a recovered member re-admits.
-	s = serving(func(s *observe.Snapshot) {
+	s = serving(func(s *scenarioSnapshot) {
 		s.Published.Reader.Desired.BackendHosts = []string{"db-1-green.abc.example"}
 		observedAt := metav1.NewTime(s.Now)
 		since := metav1.NewTime(s.Now.Add(-time.Minute))
@@ -6904,8 +6947,8 @@ func TestBlueGreenConfirmedWindowFreezesReaderPayload(t *testing.T) {
 // state machine, not one writable probe — a single good check on a source
 // that has not re-earned Healthy keeps settling.
 func TestBlueGreenReturnGatedByDurableHealth(t *testing.T) {
-	base := func(healthy bool) observe.Snapshot {
-		return writerSnapshot(func(s *observe.Snapshot) {
+	base := func(healthy bool) scenarioSnapshot {
+		return writerSnapshot(func(s *scenarioSnapshot) {
 			openWindow(s, "db-1-green.abc.example")
 			s.RDS.BlueGreen = blueGreenView("SWITCHOVER_COMPLETED")
 			// The source answers writable THIS pass either way.
@@ -6933,8 +6976,8 @@ func TestBlueGreenReturnGatedByDurableHealth(t *testing.T) {
 }
 
 func TestReaderSetActionProjectsOnlyWhenOrdinaryReaderOwnsMutation(t *testing.T) {
-	build := func(blueGreenOwns, suppress bool) observe.Snapshot {
-		return writerSnapshot(func(s *observe.Snapshot) {
+	build := func(blueGreenOwns, suppress bool) scenarioSnapshot {
+		return writerSnapshot(func(s *scenarioSnapshot) {
 			s.Discovery.Readers = []string{"db-0"}
 			if blueGreenOwns {
 				openWindow(s, "db-1-green.abc.example")
@@ -6948,7 +6991,7 @@ func TestReaderSetActionProjectsOnlyWhenOrdinaryReaderOwnsMutation(t *testing.T)
 
 	for _, tc := range []struct {
 		name string
-		s    observe.Snapshot
+		s    scenarioSnapshot
 	}{
 		{name: "blue green owns reader", s: build(true, false)},
 		{name: "mutation suppressed", s: build(false, true)},
@@ -6962,7 +7005,7 @@ func TestReaderSetActionProjectsOnlyWhenOrdinaryReaderOwnsMutation(t *testing.T)
 	}
 }
 
-func blueGreenStartSnapshotFixture() observe.Snapshot {
+func blueGreenStartSnapshotFixture() scenarioSnapshot {
 	s := writerSnapshot(nil)
 	s.RDS.BlueGreen = observe.BlueGreenObservation{
 		DeploymentIdentifier: "bgd-snapshot-1",
@@ -7344,7 +7387,7 @@ func TestBlueGreenCoordinatesAdvanceCandidateWhileActiveRemainsHealthy(t *testin
 	if member.ActiveCoordinate != "10.0.1.11" || member.AddressHealth.Phase != v1alpha1.HealthHealthy {
 		t.Fatalf("candidate verification must not demote the healthy active coordinate: %+v", member)
 	}
-	if member.Candidate == nil || member.Candidate.Gate.SuccessStreak != 2 || !blueGreenCoordinateCandidateReady(s, member.Candidate) {
+	if member.Candidate == nil || member.Candidate.Gate.SuccessStreak != 2 || !blueGreenCoordinateCandidateReady(productionSnapshot(s), member.Candidate) {
 		t.Fatalf("the independently verified candidate must finish its durable gate: %+v", member.Candidate)
 	}
 }
@@ -7745,7 +7788,7 @@ func TestBlueGreenWriterAliasesAtSameCoordinateAreNotSplitBrain(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if targetWriterSplitBrain(s, oldWriter, tt.writer, tt.proposed) {
+			if targetWriterSplitBrain(productionSnapshot(s), oldWriter, tt.writer, tt.proposed) {
 				t.Fatal("aliases that answer from the same Address:Port are one writer, not split brain")
 			}
 		})
@@ -7771,7 +7814,7 @@ func TestBlueGreenTargetHealthLivesOnlyInCoordinates(t *testing.T) {
 }
 
 func TestBlueGreenMonitorSignalsStayWithinTheirLanes(t *testing.T) {
-	s := writerSnapshot(func(*observe.Snapshot) {})
+	s := writerSnapshot(func(*scenarioSnapshot) {})
 	coordinates := &v1alpha1.BlueGreenCoordinateSetStatus{Members: []v1alpha1.BlueGreenMemberCoordinateStatus{{
 		Lane:          v1alpha1.BlueGreenLaneSource,
 		ObservedLabel: "db-1",
@@ -7787,10 +7830,10 @@ func TestBlueGreenMonitorSignalsStayWithinTheirLanes(t *testing.T) {
 	s.Monitor = s.BlueGreenTargetMonitor
 	syncLegacyObservation(&s)
 
-	if blueWriteLocked(s, coordinates) {
+	if blueWriteLocked(productionSnapshot(s), coordinates) {
 		t.Fatal("a target-lane read-only result must not lock the source writer")
 	}
-	if greenWriterOpenNow(s, "db-1") {
+	if greenWriterOpenNow(productionSnapshot(s), "db-1") {
 		t.Fatal("a target-lane read-only result must not report the Green writer open")
 	}
 
@@ -7798,7 +7841,7 @@ func TestBlueGreenMonitorSignalsStayWithinTheirLanes(t *testing.T) {
 		Reachable: true, ReadOnly: true, Identity: "db-1", Address: "10.0.1.11", Port: 5432,
 	}
 	syncLegacyObservation(&s)
-	if blueWriteLockState(s, coordinates) != blueWriteLockUnchecked {
+	if blueWriteLockState(productionSnapshot(s), coordinates) != blueWriteLockUnchecked {
 		t.Fatal("the same label at a different address is not the frozen Source writer")
 	}
 
@@ -7811,10 +7854,10 @@ func TestBlueGreenMonitorSignalsStayWithinTheirLanes(t *testing.T) {
 	s.Monitor = s.BlueGreenTargetMonitor
 	syncLegacyObservation(&s)
 
-	if !blueWriteLocked(s, coordinates) {
+	if !blueWriteLocked(productionSnapshot(s), coordinates) {
 		t.Fatal("the source-lane read-only result must lock the source writer")
 	}
-	if !greenWriterOpenNow(s, "db-1") {
+	if !greenWriterOpenNow(productionSnapshot(s), "db-1") {
 		t.Fatal("the target-lane writable result must report the Green writer open")
 	}
 }
@@ -7897,7 +7940,7 @@ func TestBlueGreenCompletionPreemptsTargetWriterHandoff(t *testing.T) {
 	}
 }
 
-func servingGreenCoordinateFixture(t *testing.T) observe.Snapshot {
+func servingGreenCoordinateFixture(t *testing.T) scenarioSnapshot {
 	t.Helper()
 	s := blueGreenCoordinateFixture()
 	initial := decideSnapshot(s)
@@ -7917,7 +7960,7 @@ func servingGreenCoordinateFixture(t *testing.T) observe.Snapshot {
 	return s
 }
 
-func blueGreenCoordinateFixture() observe.Snapshot {
+func blueGreenCoordinateFixture() scenarioSnapshot {
 	s := blueGreenStartSnapshotFixture()
 	s.Resource.Status.BlueGreen.DeploymentIdentifier = "bgd-snapshot-1"
 	writer := s.BlueGreenTargetMonitor.Hosts["green-writer"]
@@ -7927,7 +7970,7 @@ func blueGreenCoordinateFixture() observe.Snapshot {
 	return s
 }
 
-func setTargetCoordinateCheck(s *observe.Snapshot, name string, check observe.HostCheck) {
+func setTargetCoordinateCheck(s *scenarioSnapshot, name string, check observe.HostCheck) {
 	s.BlueGreenTargetMonitor.Ran = true
 	if s.BlueGreenTargetMonitor.Hosts == nil {
 		s.BlueGreenTargetMonitor.Hosts = map[string]observe.HostCheck{}
@@ -7936,7 +7979,7 @@ func setTargetCoordinateCheck(s *observe.Snapshot, name string, check observe.Ho
 	rebuildCompatibilityMonitor(s)
 }
 
-func rebuildCompatibilityMonitor(s *observe.Snapshot) {
+func rebuildCompatibilityMonitor(s *scenarioSnapshot) {
 	s.Monitor = observe.MonitorObservation{Ran: s.SourceMonitor.Ran || s.BlueGreenTargetMonitor.Ran, Hosts: map[string]observe.HostCheck{}}
 	for name, check := range s.SourceMonitor.Hosts {
 		s.Monitor.Hosts[name] = check
@@ -7946,7 +7989,7 @@ func rebuildCompatibilityMonitor(s *observe.Snapshot) {
 	}
 }
 
-func setTargetDualCoordinateChecks(s *observe.Snapshot, name string, active, candidate observe.HostCheck) {
+func setTargetDualCoordinateChecks(s *scenarioSnapshot, name string, active, candidate observe.HostCheck) {
 	s.BlueGreenTargetMonitor.Ran = true
 	if s.BlueGreenTargetMonitor.Hosts == nil {
 		s.BlueGreenTargetMonitor.Hosts = map[string]observe.HostCheck{}
@@ -7977,7 +8020,7 @@ func blueGreenCoordinateMember(t *testing.T, coordinates *v1alpha1.BlueGreenCoor
 	return member
 }
 
-func setBlueGreenCoordinateHealth(t *testing.T, s *observe.Snapshot, label string, health v1alpha1.InstanceHealthStatus) {
+func setBlueGreenCoordinateHealth(t *testing.T, s *scenarioSnapshot, label string, health v1alpha1.InstanceHealthStatus) {
 	t.Helper()
 	coordinates := s.Resource.Status.BlueGreen.Coordinates
 	if coordinates == nil {
@@ -8109,10 +8152,10 @@ func TestBlueGreenSwitchTimeoutClosesAfterBothNameReturnAcks(t *testing.T) {
 			s.Resource.Status.BlueGreen.Source = "db-1.abc.example"
 			s.SourceMonitor = observe.MonitorObservation{}
 
-			writer := reloadWriterTarget(s, "db-1.abc.example")
+			writer := reloadWriterTarget(productionSnapshot(s), "db-1.abc.example")
 			writer.Desired.ContractVersion = contract.Version
 			writer.Desired.DesiredGeneration = 8
-			reader := readerTargetFromHosts(s, []string{"db-0.abc.example", "db-2.abc.example"}, writer)
+			reader := readerTargetFromHosts(productionSnapshot(s), []string{"db-0.abc.example", "db-2.abc.example"}, writer)
 			reader.Desired.ContractVersion = contract.Version
 			reader.Desired.DesiredGeneration = 9
 			s.Published.Writer = observe.RolePublished{Exists: true, Desired: writer.Desired}
@@ -8249,7 +8292,7 @@ func TestBlueGreenDNSJumpDoesNotCloseTheWindow(t *testing.T) {
 }
 
 func TestSpentOneShotPodReplacementDoesNotFlapFailoverPhase(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		// The writer wire carries a long-spent switch one-shot; an upgrade
 		// campaign replaces the pod, whose ack has not landed yet.
 		s.Published.Writer.Desired.ApplyMode = contract.ApplyModeSwitch
@@ -8266,7 +8309,7 @@ func TestSpentOneShotPodReplacementDoesNotFlapFailoverPhase(t *testing.T) {
 }
 
 func TestMetadataFuncMonitorSourceDrivesLifecycle(t *testing.T) {
-	s := writerSnapshot(func(s *observe.Snapshot) {
+	s := writerSnapshot(func(s *scenarioSnapshot) {
 		s.RDS.BlueGreen = blueGreenView("AVAILABLE")
 		// The paced monitor-wire check is the production source: discovery
 		// carries no metadata answer at all.
@@ -8289,15 +8332,15 @@ func TestMetadataFuncMonitorSourceDrivesLifecycle(t *testing.T) {
 func TestBlueGreenReturnHoldsReadersWithoutReaderEndpointProof(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		seed func(s *observe.Snapshot)
+		seed func(s *scenarioSnapshot)
 	}{
-		{name: "unanswered", seed: func(s *observe.Snapshot) {
+		{name: "unanswered", seed: func(s *scenarioSnapshot) {
 			delete(s.Monitor.Hosts, clusterReaderProbeName)
 		}},
-		{name: "probe error", seed: func(s *observe.Snapshot) {
+		{name: "probe error", seed: func(s *scenarioSnapshot) {
 			s.Monitor.Hosts[clusterReaderProbeName] = observe.HostCheck{Err: "probe query: connection refused"}
 		}},
-		{name: "timeout", seed: func(s *observe.Snapshot) {
+		{name: "timeout", seed: func(s *scenarioSnapshot) {
 			s.Monitor.Hosts[clusterReaderProbeName] = observe.HostCheck{Err: "context deadline exceeded"}
 		}},
 	} {
@@ -8370,7 +8413,7 @@ func TestBlueGreenTerminalWaitsForClusterWriterEndpointHandoff(t *testing.T) {
 // serving, the restored name group may jump only once as many restored
 // names are durably healthy.
 func TestBlueGreenReturnWaitsForServingReaderCount(t *testing.T) {
-	build := func(nameHealthy bool) observe.Snapshot {
+	build := func(nameHealthy bool) scenarioSnapshot {
 		s := canonicalReturnSnapshot(t)
 		observedAt := metav1.NewTime(s.Now)
 		s.Resource.Status.BlueGreen.Coordinates = &v1alpha1.BlueGreenCoordinateSetStatus{Members: []v1alpha1.BlueGreenMemberCoordinateStatus{{
@@ -8413,7 +8456,7 @@ func TestBlueGreenReturnWaitsForServingReaderCount(t *testing.T) {
 // reload back for its confirmed recovery. (Real IP replacement has its own
 // pinned test: TestBlueGreenTargetReaderReplacementCommitsReadyCandidate.)
 func TestBlueGreenServingWireFollowsDurableHealthOnly(t *testing.T) {
-	base := func() observe.Snapshot { return servingGreenCoordinateFixture(t) }
+	base := func() scenarioSnapshot { return servingGreenCoordinateFixture(t) }
 
 	// (a) An unobserved pass — no probe answered for the member — publishes
 	// nothing: silence is not a health verdict.
@@ -8586,7 +8629,7 @@ func TestBlueGreenCoordinatesRenameAcrossUncheckedPassInheritsCoordinate(t *test
 // then accept the coordinate that representation actually answers from —
 // and still hold when the reader endpoint answers from anywhere else.
 func TestBlueGreenReturnProvesDNSFallbackWireByItsAnsweredCoordinate(t *testing.T) {
-	dnsFallbackReturnSnapshot := func() observe.Snapshot {
+	dnsFallbackReturnSnapshot := func() scenarioSnapshot {
 		s := canonicalReturnSnapshot(t)
 		s.Published.Reader.Desired.BackendHosts = []string{"green-reader.example"}
 		s.Resource.Status.BlueGreen.Coordinates = &v1alpha1.BlueGreenCoordinateSetStatus{

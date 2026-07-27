@@ -559,26 +559,15 @@ func TestSchedulerArmsAndConsumesOnlyRDSImmediate(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	key := types.NamespacedName{Namespace: "default", Name: "sample"}
 	s := &Scheduler{}
-	s.ArmObservation(key, observe.ObservationRequest{
-		Discovery:       observe.ObservationLaneRequest{NotBefore: now},
-		TargetDiscovery: observe.ObservationLaneRequest{NotBefore: now},
-		Monitor: observe.MonitorLaneRequest{
-			ObservationLaneRequest: observe.ObservationLaneRequest{NotBefore: now},
-			Scope:                  observe.MonitorScopeTargetsOnly,
-			Targets:                map[string]string{"db-2": "db-2.example"},
-			FirstTarget:            "db-2",
-		},
-		RDSImmediate: observe.RDSImmediateLaneRequest{
-			ObservationLaneRequest: observe.ObservationLaneRequest{NotBefore: now},
-			Scope:                  observe.RDSImmediateCore,
-			Reason:                 observe.RDSImmediateFailoverWriter,
-			Target:                 "db-1",
-		},
+	s.ArmImmediate(key, observe.RDSImmediateLaneRequest{
+		ObservationLaneRequest: observe.ObservationLaneRequest{NotBefore: now},
+		Scope:                  observe.RDSImmediateCore,
+		Reason:                 observe.RDSImmediateFailoverWriter,
+		Target:                 "db-1",
 	})
 	if trigger := s.TakeImmediateTrigger(key, now); trigger.RDSImmediate != observe.RDSImmediateCore ||
-		trigger.RDSImmediateReason != observe.RDSImmediateFailoverWriter || trigger.RDSImmediateTarget != "db-1" ||
-		trigger.DiscoveryDue || trigger.TargetDiscoveryDue || trigger.MonitorDue {
-		t.Fatalf("scheduler retained a non-RDS lane or lost immediate provenance: %#v", trigger)
+		trigger.RDSImmediateReason != observe.RDSImmediateFailoverWriter || trigger.RDSImmediateTarget != "db-1" {
+		t.Fatalf("scheduler lost immediate provenance: %#v", trigger)
 	}
 	if trigger := s.TakeImmediateTrigger(key, now); trigger.RDSImmediate != observe.RDSImmediateNone {
 		t.Fatalf("RDS immediate was not consumed once: %#v", trigger)
@@ -826,7 +815,7 @@ func TestSchedulerCronUpgradeTriggerHonorsIanaTimeZone(t *testing.T) {
 func TestSchedulerOrdinaryDueEnqueueNeverCreatesUpgradeTrigger(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	cr := v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sample"}}
-	s := &Scheduler{DiscoveryInterval: time.Second}
+	s := &Scheduler{}
 	s.enqueueDue([]v1alpha1.PgBouncerAurora{cr}, now)
 	key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
 	if got := s.TakeUpgradeTrigger(key); got.Kind != observe.UpgradeTriggerNone {
@@ -1206,11 +1195,7 @@ func TestSchedulerTickDoesNotWaitForBlockedPeriodicRDS(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("first periodic call did not start")
 	}
-	scheduler := &Scheduler{
-		Client:            c,
-		DiscoveryInterval: time.Minute,
-		MonitorInterval:   time.Minute,
-	}
+	scheduler := &Scheduler{Client: c}
 	tickDone := make(chan struct{})
 	go func() {
 		scheduler.tick(context.Background())
@@ -1294,13 +1279,14 @@ func TestSchedulerForgetUnseenClearsEveryKeyedMap(t *testing.T) {
 	key := types.NamespacedName{Namespace: "default", Name: "sample"}
 	oldUID := apitypes.UID("old")
 	s := &Scheduler{
-		lastEnqueue:         map[types.NamespacedName]time.Time{key: now},
-		lastDiscovery:       map[types.NamespacedName]time.Time{key: now},
-		lastMonitor:         map[types.NamespacedName]time.Time{key: now},
-		observationTriggers: map[types.NamespacedName]observe.ObservationTrigger{key: {MonitorDue: true}},
-		upgradeTriggers:     map[types.NamespacedName]observe.UpgradeTrigger{key: {Kind: observe.UpgradeTriggerCron}},
-		upgradeSchedules:    map[types.NamespacedName]upgradeSchedule{key: {expression: "* * * * *"}},
-		trackedUIDs:         map[types.NamespacedName]types.UID{key: oldUID},
+		lastEnqueue: map[types.NamespacedName]time.Time{key: now},
+		immediateSchedule: map[types.NamespacedName]observe.RDSImmediateLaneRequest{key: {
+			ObservationLaneRequest: observe.ObservationLaneRequest{NotBefore: now},
+			Scope:                  observe.RDSImmediateCore,
+		}},
+		upgradeTriggers:  map[types.NamespacedName]observe.UpgradeTrigger{key: {Kind: observe.UpgradeTriggerCron}},
+		upgradeSchedules: map[types.NamespacedName]upgradeSchedule{key: {expression: "* * * * *"}},
+		trackedUIDs:      map[types.NamespacedName]types.UID{key: oldUID},
 	}
 
 	s.forgetUnseen([]v1alpha1.PgBouncerAurora{{ObjectMeta: metav1.ObjectMeta{
@@ -1309,14 +1295,8 @@ func TestSchedulerForgetUnseenClearsEveryKeyedMap(t *testing.T) {
 	if _, ok := s.lastEnqueue[key]; ok {
 		t.Fatal("lastEnqueue survived a UID replacement")
 	}
-	if _, ok := s.lastDiscovery[key]; ok {
-		t.Fatal("lastDiscovery survived a UID replacement")
-	}
-	if _, ok := s.lastMonitor[key]; ok {
-		t.Fatal("lastMonitor survived a UID replacement")
-	}
-	if _, ok := s.observationTriggers[key]; ok {
-		t.Fatal("observation trigger survived a UID replacement")
+	if _, ok := s.immediateSchedule[key]; ok {
+		t.Fatal("RDS immediate schedule survived a UID replacement")
 	}
 	if _, ok := s.upgradeTriggers[key]; ok {
 		t.Fatal("upgrade trigger survived a UID replacement")

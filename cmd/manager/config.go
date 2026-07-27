@@ -15,40 +15,40 @@ import (
 )
 
 type Config struct {
-	MetricsAddr                  string
-	ProbeAddr                    string
-	EnableLeaderElection         bool
-	BaseInterval                 time.Duration
-	DiscoveryInterval            time.Duration
-	DiscoveryTimeout             time.Duration
-	MonitorTimeout               time.Duration
-	MonitorInterval              time.Duration
-	StatusRefreshInterval        time.Duration
-	MonitorWorkersPerCR          int
-	MonitorConnReuse             int
-	MonitorConnLifetime          time.Duration
-	MetadataFuncTimeout          time.Duration
-	MetadataFuncPreparedInterval time.Duration
-	MetadataFuncWindowInterval   time.Duration
-	MetadataFuncIdleInterval     time.Duration
-	BlueGreenSwitchTimeout       time.Duration
-	BlueGreenSwitchResumeTimeout time.Duration
-	Workers                      int
-	WatchNamespace               string
-	WatchNames                   string
-	OperatorID                   string
-	LeaderElectionID             string
-	ClaimTTL                     time.Duration
-	ClaimRenew                   time.Duration
-	RDSRatePerSecond             int
-	RDSAPIRegion                 string
-	RDSAPITimeout                time.Duration
-	RDSRefreshInterval           time.Duration
-	RDSBlueGreenInterval         time.Duration
-	RDSImmediatePerSecond        int
-	RDSImmediateTimeout          time.Duration
-	LogFormat                    logging.Format
-	LogDevelopment               bool
+	MetricsAddr                           string
+	ProbeAddr                             string
+	EnableLeaderElection                  bool
+	BaseInterval                          time.Duration
+	DiscoveryInterval                     time.Duration
+	DiscoveryTimeout                      time.Duration
+	MonitorTimeout                        time.Duration
+	MonitorInterval                       time.Duration
+	StatusRefreshInterval                 time.Duration
+	MonitorWorkers                        int
+	MonitorConnReuse                      int
+	MonitorConnLifetime                   time.Duration
+	BlueGreenMetadataFuncTimeout          time.Duration
+	BlueGreenMetadataFuncPreparedInterval time.Duration
+	BlueGreenMetadataFuncWindowInterval   time.Duration
+	BlueGreenMetadataFuncIdleInterval     time.Duration
+	BlueGreenSwitchTimeout                time.Duration
+	BlueGreenSwitchResumeTimeout          time.Duration
+	Workers                               int
+	WatchNamespace                        string
+	WatchNames                            string
+	OperatorID                            string
+	LeaderElectionID                      string
+	ClaimTTL                              time.Duration
+	ClaimRenew                            time.Duration
+	RDSRatePerSecond                      int
+	RDSAPIRegion                          string
+	RDSAPITimeout                         time.Duration
+	RDSRefreshInterval                    time.Duration
+	RDSBlueGreenInterval                  time.Duration
+	RDSImmediatePerSecond                 int
+	RDSImmediateTimeout                   time.Duration
+	LogFormat                             logging.Format
+	LogDevelopment                        bool
 }
 
 func LoadConfig() (Config, error) {
@@ -71,19 +71,19 @@ func LoadConfig() (Config, error) {
 		"steady per-CR direct monitor cadence; fast control windows request extra probes")
 	flag.DurationVar(&cfg.StatusRefreshInterval, "status-refresh-interval", web.DefaultRefreshInterval,
 		"status page snapshot cadence: one CR list per tick, also served to the browser as its poll interval")
-	flag.IntVar(&cfg.MonitorWorkersPerCR, "monitor-workers-per-cr", observe.DefaultMonitorWorkersPerCR,
-		"maximum concurrent direct monitor checks within one CR lane")
+	flag.IntVar(&cfg.MonitorWorkers, "monitor-workers", observe.DefaultMonitorWorkers,
+		"operator-wide direct monitor worker count")
 	flag.IntVar(&cfg.MonitorConnReuse, "monitor-conn-reuse", observe.DefaultMonitorConnReuse,
 		"probes served by one pooled monitor connection before it reconnects")
 	flag.DurationVar(&cfg.MonitorConnLifetime, "monitor-conn-lifetime", observe.DefaultMonitorConnLifetime,
 		"maximum age of a pooled monitor connection before it reconnects")
-	flag.DurationVar(&cfg.MetadataFuncTimeout, "metadata-func-timeout", observe.DefaultMetadataFuncTimeout,
+	flag.DurationVar(&cfg.BlueGreenMetadataFuncTimeout, "bluegreen-metadata-func-timeout", observe.DefaultMetadataFuncTimeout,
 		"whole-call timeout for one source/Green metadata function observation")
-	flag.DurationVar(&cfg.MetadataFuncPreparedInterval, "metadata-func-prepared-interval", observe.DefaultMetadataFuncPreparedInterval,
+	flag.DurationVar(&cfg.BlueGreenMetadataFuncPreparedInterval, "bluegreen-metadata-func-prepared-interval", observe.DefaultMetadataFuncPreparedInterval,
 		"fast-switchover metadata check cadence while a blue/green deployment is prepared")
-	flag.DurationVar(&cfg.MetadataFuncWindowInterval, "metadata-func-window-interval", observe.DefaultMetadataFuncWindowInterval,
+	flag.DurationVar(&cfg.BlueGreenMetadataFuncWindowInterval, "bluegreen-metadata-func-window-interval", observe.DefaultMetadataFuncWindowInterval,
 		"fast-switchover metadata check cadence while a blue/green window is open")
-	flag.DurationVar(&cfg.MetadataFuncIdleInterval, "metadata-func-idle-interval", observe.DefaultMetadataFuncIdleInterval,
+	flag.DurationVar(&cfg.BlueGreenMetadataFuncIdleInterval, "bluegreen-metadata-func-idle-interval", observe.DefaultMetadataFuncIdleInterval,
 		"fast-switchover metadata check cadence with no blue/green deployment")
 	flag.DurationVar(&cfg.BlueGreenSwitchTimeout, "bluegreen-switch-timeout", control.DefaultBlueGreenSwitchTimeout,
 		"hard ceiling measured from the actual Green writer publish")
@@ -136,8 +136,8 @@ func LoadConfig() (Config, error) {
 	if cfg.RDSImmediateTimeout <= 0 {
 		return Config{}, fmt.Errorf("--rds-api-immediate-timeout must be greater than zero")
 	}
-	if cfg.MetadataFuncTimeout <= 0 {
-		return Config{}, fmt.Errorf("--metadata-func-timeout must be greater than zero")
+	if cfg.BlueGreenMetadataFuncTimeout <= 0 {
+		return Config{}, fmt.Errorf("--bluegreen-metadata-func-timeout must be greater than zero")
 	}
 	cfg.LogFormat = format
 	return cfg, nil

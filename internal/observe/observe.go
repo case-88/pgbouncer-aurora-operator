@@ -16,31 +16,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 )
-
-// SQLDiscoverer, HostMonitor, and RDS observers are the injected external
-// observation sources. Fakes satisfy them in tests; the real
-// implementations live in discovery.go, monitor.go, and rds.go.
-type SQLDiscoverer interface {
-	Discover(ctx context.Context, cr *v1alpha1.PgBouncerAurora) DiscoveryObservation
-	// CheckMetadataFunc produces the paced fast-switchover metadata answer,
-	// or nil when the cadence has not elapsed.
-	CheckMetadataFunc(ctx context.Context, cr *v1alpha1.PgBouncerAurora) *MetadataFuncCheck
-	// ForgetMetadataFunc removes a deleted CR's in-process cadence fact.
-	ForgetMetadataFunc(namespace, name string)
-}
-
-// TargetSQLDiscoverer is the independent target-cluster SQL lane. It reuses
-// the SQL implementation but excludes the separately paced source/Green
-// metadata check.
-type TargetSQLDiscoverer interface {
-	DiscoverTarget(ctx context.Context, cr *v1alpha1.PgBouncerAurora, target TargetDiscoveryTarget) DiscoveryObservation
-}
 
 // TargetDiscoveryTarget is the slow RDS inventory needed to bootstrap fast
 // target SQL discovery. SQL remains the role and membership authority.
@@ -50,24 +30,6 @@ type TargetDiscoveryTarget struct {
 	WriterEndpoint       string
 	Port                 int32
 }
-
-// HostMonitor checks instance endpoints and owns probe-wire maintenance.
-// All three methods are compile-time contract: implementations cannot silently
-// miss pass-wide prune or CR-deletion cleanup.
-type HostMonitor interface {
-	Check(ctx context.Context, cr *v1alpha1.PgBouncerAurora, endpoints map[string]string, port int32) MonitorObservation
-	// PruneProbes applies the pass-wide retained wire set.
-	PruneProbes(cr *v1alpha1.PgBouncerAurora, retained map[ProbeTarget]bool)
-	// ForgetProbes closes everything a deleted CR owned.
-	ForgetProbes(namespace, name string)
-}
-
-// NoopProbeMaintenance is the explicit opt-out for HostMonitor fakes that
-// only probe: pruning and deletion cleanup do nothing.
-type NoopProbeMaintenance struct{}
-
-func (NoopProbeMaintenance) PruneProbes(*v1alpha1.PgBouncerAurora, map[ProbeTarget]bool) {}
-func (NoopProbeMaintenance) ForgetProbes(string, string)                                 {}
 
 // ImmediateRDSObserver supplies the one bounded RDS observation requested by
 // control. Periodic RDS reads still belong to runtime's central worker.
@@ -147,20 +109,11 @@ const (
 	MonitorScopeTargetsOnly MonitorScope = "TargetsOnly"
 )
 
-// ObservationTrigger is the scheduler-owned permission to spend one SQL
-// discovery and/or direct-monitor pass. MonitorTargets are transient observed
-// coordinates forwarded by a pure control request for corroboration; no
-// topology phase or scenario name crosses the runtime/observe boundary.
+// ObservationTrigger carries the scheduler-owned due RDS immediate fact.
 type ObservationTrigger struct {
-	DiscoveryDue       bool
-	TargetDiscoveryDue bool
-	MonitorDue         bool
 	RDSImmediate       RDSImmediateScope
 	RDSImmediateReason RDSImmediateReason
 	RDSImmediateTarget string
-	MonitorScope       MonitorScope
-	MonitorTargets     map[string]string
-	MonitorFirstTarget string
 }
 
 // ObservationLaneRequest schedules one observation lane no earlier than the
@@ -264,13 +217,6 @@ const (
 	DiscoverySourceCached DiscoverySource = "Cached"
 )
 
-// ObservationTriggerSource transfers the scheduler's one-shot monitor due
-// fact to the snapshot assembled for a reconcile. A nil source keeps direct
-// observer tests self-contained by monitoring every call.
-type ObservationTriggerSource interface {
-	TakeObservationTrigger(types.NamespacedName, time.Time) ObservationTrigger
-}
-
 // ImmediateTriggerSource transfers only the scheduler-owned due RDS request.
 // Direct and fresh-SQL cadence belongs to ObservationCoordinator.
 type ImmediateTriggerSource interface {
@@ -289,8 +235,6 @@ type ManagerSelfReader interface {
 // the same change.
 type Observer struct {
 	Client client.Client
-	SQL    SQLDiscoverer
-	Hosts  HostMonitor
 	RDS    ImmediateRDSObserver
 	Now    func() time.Time
 	// Coordinator owns every direct and fresh-SQL task outside Reconcile.
@@ -298,16 +242,10 @@ type Observer struct {
 	// ImmediateTriggers is the only scheduler observation input left in a
 	// reconcile pass; it carries due RDS immediate provenance only.
 	ImmediateTriggers ImmediateTriggerSource
-	// TargetDiscoveryGate is shared by every reconcile handled by this manager
-	// and prevents overlapping target SQL queries for one CR.
-	TargetDiscoveryGate *TargetDiscoveryGate
 	// UpgradeTriggers supplies startup checks and startup/cron campaign
 	// authorizations. It is absent in unit tests and ordinary reconciles,
 	// which then carry no trigger.
 	UpgradeTriggers UpgradeTriggerSource
-	// ObservationTriggers is a compatibility field for old fixtures. Production
-	// direct and fresh-SQL cadence is coordinator-owned; batch 6 removes it.
-	ObservationTriggers ObservationTriggerSource
 	// ManagerSelf supplies the actual leader Pod image and revision facts.
 	// Observe calls it only when a campaign may start/continue or a missing
 	// role needs the default agent image, never on ordinary steady passes.
@@ -1011,11 +949,15 @@ func (o Observer) buildObservationPlan(cr *v1alpha1.PgBouncerAurora, now time.Ti
 		if member == "" || endpoint == "" {
 			return
 		}
+		expectedIdentity := member
+		if strings.HasPrefix(member, "cluster:") {
+			expectedIdentity = ""
+		}
 		plan.Direct = append(plan.Direct, DirectSubscription{
 			Key:              DirectSubscriptionKey{Lane: lane, Member: member, Coordinate: coordinate},
 			Endpoint:         endpoint,
 			Port:             port,
-			ExpectedIdentity: expectedIdentityFor(member),
+			ExpectedIdentity: expectedIdentity,
 			Cadence:          cadence,
 			Priority:         priority,
 		})
@@ -1124,45 +1066,6 @@ func (o Observer) buildObservationPlan(cr *v1alpha1.PgBouncerAurora, now time.Ti
 		plan.Direct[index].Revision = plan.Revision
 	}
 	return plan
-}
-
-// retainedProbeTargets is the one pass-wide answer to "which monitor wires
-// stay alive": every source monitor target, the whole green plan (active,
-// candidate, and DNS coordinates — even rounds skipped this pass), the IPs
-// the DNS round just revealed, and the cluster writer handoff probe.
-func retainedProbeTargets(cr *v1alpha1.PgBouncerAurora, plan greenProbePlan, green greenProbeResult, rdsFresh bool) map[ProbeTarget]bool {
-	retained := map[ProbeTarget]bool{}
-	sourceEndpoints, sourcePort := monitorEndpointsWithTargets(cr, MonitorScopeFull, nil, rdsFresh)
-	for _, endpoint := range sourceEndpoints {
-		retained[ProbeTarget{Endpoint: endpoint, Port: sourcePort}] = true
-	}
-	for _, coords := range plan.probes {
-		for _, endpoint := range []string{coords.ip, coords.candidate, coords.dns} {
-			if endpoint != "" {
-				retained[ProbeTarget{Endpoint: endpoint, Port: plan.port}] = true
-			}
-		}
-	}
-	for _, address := range green.VerifiedIPs {
-		retained[ProbeTarget{Endpoint: address, Port: plan.port}] = true
-	}
-	spec := cr.Spec.Discovery
-	if endpoint := ClusterEndpoint(spec.ClusterName, "cluster", spec.EndpointDomain); endpoint != "" {
-		port := spec.Port
-		if port <= 0 {
-			port = 5432
-		}
-		retained[ProbeTarget{Endpoint: endpoint, Port: port}] = true
-	}
-	return retained
-}
-
-// monitor runs the independent direct-probe lane over either the durable
-// member cache or a control-selected target subset. Observe owns the separate
-// green-coordinate lane and merges both results before control runs.
-func (o Observer) monitor(ctx context.Context, cr *v1alpha1.PgBouncerAurora, scope MonitorScope, targets map[string]string) MonitorObservation {
-	endpoints, port := monitorEndpointsWithTargets(cr, scope, targets, o.rdsCacheFresh(cr, o.Now()))
-	return o.Hosts.Check(ctx, cr, endpoints, port)
 }
 
 // greenProbeCoords carries both coordinates for one green member: the cached
@@ -1284,232 +1187,6 @@ func targetDiscoveryMembers(cr *v1alpha1.PgBouncerAurora) (map[string]RDSInstanc
 	return instances, checkpoint.Writer, true
 }
 
-// probeGreen runs one ordered dual-coordinate check per green member. A cached
-// verified IP is tried first; DNS is touched only when that IP is absent or
-// fails, and a DNS-revealed address gets one direct verification attempt. The
-// merged HostCheck is reachable when either coordinate answers. This separates
-// "which coordinate is live" from "is the member alive" without paying for a
-// DNS probe on every healthy-IP pass.
-type greenProbeResult struct {
-	Monitor     MonitorObservation
-	Coordinates BlueGreenCoordinateMonitorObservation
-	// VerifiedIPs are the addresses the DNS round revealed and this pass
-	// dialed to verify; the retained-wire set keeps them pooled.
-	VerifiedIPs []string
-}
-
-func (o Observer) probeGreen(ctx context.Context, cr *v1alpha1.PgBouncerAurora, plan greenProbePlan) greenProbeResult {
-	if len(plan.probes) == 0 {
-		return greenProbeResult{}
-	}
-
-	// Holding may name the committed writer as the first active IP. A writable
-	// answer releases control without waiting for reader or replacement rounds.
-	var ipResults MonitorObservation
-	firstChecked := false
-	if coords, ok := plan.probes[plan.first]; ok && coords.ip != "" {
-		ipResults = o.Hosts.Check(ctx, cr, map[string]string{plan.first: coords.ip}, plan.port)
-		firstChecked = true
-		if check, found := ipResults.Hosts[plan.first]; found &&
-			directCoordinateVerified(plan.first, coords.ip, plan.port, check) && !check.ReadOnly && !check.InRecovery {
-			check.AddressVerified = true
-			log.FromContext(ctx).WithName("bluegreen").WithValues("cr", cr.Name).Info(
-				"green writer write-open observed - source 2 became true before the pass joined slower observations",
-				"source", "green-writer-monitor",
-				"writer", plan.first,
-				"address", check.Address,
-				"port", check.Port,
-				"latencyMillis", check.LatencyMillis,
-			)
-			return greenProbeResult{Monitor: MonitorObservation{Ran: true, Hosts: map[string]HostCheck{plan.first: check}}}
-		}
-	}
-
-	// Round 1: every remaining cached verified IP, probed together.
-	ipTargets := map[string]string{}
-	for name, coords := range plan.probes {
-		if coords.ip != "" && (!firstChecked || name != plan.first) {
-			ipTargets[name] = coords.ip
-		}
-	}
-	if len(ipTargets) > 0 {
-		remaining := o.Hosts.Check(ctx, cr, ipTargets, plan.port)
-		mergeMonitorObservation(&ipResults, remaining)
-	}
-
-	// A persisted replacement candidate is checked independently from the active
-	// IP. This keeps both realities observable until control atomically commits or
-	// drops the candidate; one merged HostCheck cannot represent that overlap.
-	candidateTargets := map[string]string{}
-	for name, coords := range plan.probes {
-		if coords.candidate != "" {
-			candidateTargets[name] = coords.candidate
-		}
-	}
-	var candidateResults MonitorObservation
-	if len(candidateTargets) > 0 {
-		candidateResults = o.Hosts.Check(ctx, cr, candidateTargets, plan.port)
-	}
-
-	// Round 2: the DNS endpoint for every member whose cached IP was absent or
-	// failed. Its inet_server_addr reveals the member's current IP.
-	dnsTargets := map[string]string{}
-	for name, coords := range plan.probes {
-		// A candidate remains a proposal only while the SQL-derived DNS endpoint
-		// still points at it. Keep sampling DNS during the overlap even when both
-		// direct coordinates answer, so old/new DNS alternation resets continuity.
-		if coords.candidate != "" {
-			if coords.dns != "" {
-				dnsTargets[name] = coords.dns
-			}
-			continue
-		}
-		if ip, ok := ipResults.Hosts[name]; ok && directCoordinateVerified(name, coords.ip, plan.port, ip) {
-			continue
-		}
-		if candidate, ok := candidateResults.Hosts[name]; ok && directCoordinateVerified(name, coords.candidate, plan.port, candidate) {
-			continue
-		}
-		if coords.dns != "" {
-			dnsTargets[name] = coords.dns
-		}
-	}
-	var dnsResults MonitorObservation
-	if len(dnsTargets) > 0 {
-		dnsResults = o.Hosts.Check(ctx, cr, dnsTargets, plan.port)
-	}
-
-	// Round 3: verify the IP that the DNS probe just revealed, so a freshly
-	// discovered or relocated member can promote to a directly-verified IP in
-	// this same pass rather than waiting a pass to try the new IP.
-	verifyTargets := map[string]string{}
-	for name := range plan.probes {
-		coords := plan.probes[name]
-		if dns, ok := dnsResults.Hosts[name]; ok && dns.Reachable && dns.Address != "" {
-			if ip, found := ipResults.Hosts[name]; found && dns.Address == coords.ip && directCoordinateVerified(name, coords.ip, plan.port, ip) {
-				continue
-			}
-			if candidate, found := candidateResults.Hosts[name]; found && dns.Address == coords.candidate && directCoordinateVerified(name, coords.candidate, plan.port, candidate) {
-				continue
-			}
-			verifyTargets[name] = dns.Address
-		}
-	}
-	var verifyResults MonitorObservation
-	verifiedIPs := make([]string, 0, len(verifyTargets))
-	for _, address := range verifyTargets {
-		verifiedIPs = append(verifiedIPs, address)
-	}
-	if len(verifyTargets) > 0 {
-		verifyResults = o.Hosts.Check(ctx, cr, verifyTargets, plan.port)
-	}
-
-	// Merge: a reachable IP (cached or freshly verified) is the verified primary
-	// wire; only the DNS name reachable is a DNS fallback carrying the observed
-	// IP for next pass; neither reachable is left to the health verdict.
-	out := MonitorObservation{Ran: true, Hosts: map[string]HostCheck{}}
-	coordinates := BlueGreenCoordinateMonitorObservation{
-		Ran:   true,
-		Hosts: map[string]BlueGreenMemberCoordinateObservation{},
-	}
-	for name := range plan.probes {
-		coords := plan.probes[name]
-		ipCheck, ipOK := ipResults.Hosts[name]
-		candidateCheck, candidateOK := candidateResults.Hosts[name]
-		dnsCheck, dnsOK := dnsResults.Hosts[name]
-		verifiedCheck, verifiedOK := verifyResults.Hosts[name]
-		activeVerified := ipOK && directCoordinateVerified(name, coords.ip, plan.port, ipCheck)
-		candidateVerified := candidateOK && directCoordinateVerified(name, coords.candidate, plan.port, candidateCheck)
-		discoveredCheck, discoveredOK := verifiedCheck, verifiedOK
-		if dnsOK && dnsCheck.Reachable {
-			switch {
-			case dnsCheck.Address == coords.ip && activeVerified:
-				discoveredCheck, discoveredOK = ipCheck, true
-			case dnsCheck.Address == coords.candidate && candidateVerified:
-				discoveredCheck, discoveredOK = candidateCheck, true
-			}
-		}
-		discoveredVerified := discoveredOK && directCoordinateVerified(name, dnsCheck.Address, plan.port, discoveredCheck)
-		coordinate := BlueGreenMemberCoordinateObservation{
-			Active:     coordinateProbeObservation(coords.ip, ipCheck, ipOK),
-			Candidate:  coordinateProbeObservation(coords.candidate, candidateCheck, candidateOK),
-			DNS:        coordinateProbeObservation(coords.dns, dnsCheck, dnsOK),
-			Discovered: coordinateProbeObservation(dnsCheck.Address, discoveredCheck, discoveredOK),
-		}
-		if activeVerified {
-			ipCheck.AddressVerified = true
-			out.Hosts[name] = ipCheck
-		} else if candidateVerified {
-			candidateCheck.AddressVerified = true
-			out.Hosts[name] = candidateCheck
-		} else if dnsOK && dnsCheck.Reachable {
-			if discoveredVerified {
-				verifiedCheck.AddressVerified = true
-				out.Hosts[name] = verifiedCheck
-			} else {
-				dnsCheck.AddressVerified = false
-				out.Hosts[name] = dnsCheck
-			}
-		} else if ipOK {
-			ipCheck.AddressVerified = false
-			out.Hosts[name] = ipCheck
-		} else if candidateOK {
-			candidateCheck.AddressVerified = false
-			out.Hosts[name] = candidateCheck
-		} else if dnsOK {
-			dnsCheck.AddressVerified = false
-			out.Hosts[name] = dnsCheck
-		}
-		coordinate.Active.Check.AddressVerified = activeVerified
-		coordinate.Candidate.Check.AddressVerified = candidateVerified
-		coordinate.Discovered.Check.AddressVerified = discoveredVerified
-		coordinates.Hosts[name] = coordinate
-	}
-	return greenProbeResult{Monitor: out, Coordinates: coordinates, VerifiedIPs: verifiedIPs}
-}
-
-func coordinateProbeObservation(dialed string, check HostCheck, checked bool) BlueGreenCoordinateProbeObservation {
-	return BlueGreenCoordinateProbeObservation{Checked: checked, Dialed: dialed, Check: check}
-}
-
-func directCoordinateVerified(identity, dialed string, port int32, check HostCheck) bool {
-	return identity != "" && dialed != "" && check.Err == "" && check.Reachable && check.Identity == identity && check.Address == dialed &&
-		check.Port > 0 && (port <= 0 || check.Port == port)
-}
-
-// mergeMonitorObservation overlays the independent Green lane onto the base
-// monitor result without changing either lane's scheduling decision.
-func mergeMonitorObservation(base *MonitorObservation, extra MonitorObservation) {
-	if !extra.Ran {
-		return
-	}
-	base.Ran = true
-	if base.Hosts == nil {
-		base.Hosts = map[string]HostCheck{}
-	}
-	for name, check := range extra.Hosts {
-		base.Hosts[name] = check
-	}
-}
-
-// copyMonitorObservation gives the compatibility overlay its own map so a
-// target member with the same label cannot overwrite the source raw lane.
-func copyMonitorObservation(in MonitorObservation) MonitorObservation {
-	out := MonitorObservation{Ran: in.Ran}
-	if in.MetadataFunc != nil {
-		check := *in.MetadataFunc
-		out.MetadataFunc = &check
-	}
-	if in.Hosts == nil {
-		return out
-	}
-	out.Hosts = make(map[string]HostCheck, len(in.Hosts))
-	for name, check := range in.Hosts {
-		out.Hosts[name] = check
-	}
-	return out
-}
-
 // Snapshot is everything one pass observed. Facts only — no judgment.
 // Failures are facts too: a failed source arrives as its zero value plus
 // an error string, never as a skipped control call.
@@ -1520,9 +1197,8 @@ type Snapshot struct {
 	// (--discovery-interval, common to every CR) — carried as a fact so
 	// control stays a pure function of the snapshot. Zero means default.
 	DiscoveryInterval time.Duration
-	// MonitorInterval is the normal direct-probe cadence. When Monitor.Ran is
-	// false, control compares durable health timestamps to this value instead
-	// of treating an old monitor result as current.
+	// MonitorInterval is the normal direct-probe cadence. Control compares
+	// durable health timestamps to this value when no fresh direct level exists.
 	MonitorInterval time.Duration
 	// BlueGreenSwitchTimeout is the hard ceiling measured from the actual
 	// Green writer publish. Zero means the control default.
@@ -1533,9 +1209,7 @@ type Snapshot struct {
 	// UpgradeTrigger is set only by the runtime scheduler's startup or cron
 	// path. It is a fact, not a topology verdict.
 	UpgradeTrigger UpgradeTrigger
-	// Trigger preserves which observation lanes this pass was authorized to
-	// spend. Control does not interpret it; reports use it to explain the
-	// provenance of a topology change.
+	// Trigger preserves the due RDS immediate provenance for this pass.
 	Trigger ObservationTrigger
 	// Manager is the leader manager Pod fact used only for agent-image
 	// defaulting and campaign safety. It is never a topology input.
@@ -1555,18 +1229,7 @@ type Snapshot struct {
 	// BlueGreenTargetDiscovery is independent of the source Discovery. Its
 	// metadataFunc is always empty and its deployment identity is mandatory.
 	BlueGreenTargetDiscovery DiscoveryObservation
-	// SourceMonitor and BlueGreenTargetMonitor retain lane-scoped raw facts
-	// even when the same observed label exists on both clusters. Blue/Green
-	// control reads these fields; Monitor remains the ordinary compatibility
-	// overlay until the G7 cleanup removes its legacy target projection.
-	SourceMonitor          MonitorObservation
-	BlueGreenTargetMonitor MonitorObservation
-	// BlueGreenCoordinateMonitor retains the separate active-IP, pending-IP,
-	// DNS, and DNS-discovered direct checks that the merged target monitor cannot
-	// represent. Control uses it only for the coordinate lifecycle.
-	BlueGreenCoordinateMonitor BlueGreenCoordinateMonitorObservation
-	Monitor                    MonitorObservation
-	RDS                        RDSObservation
+	RDS                      RDSObservation
 	// ReaderAdmissionDue adds Core metadata to this pass's single immediate
 	// request. It is an ephemeral observation fact, never durable status.
 	ReaderAdmissionDue bool

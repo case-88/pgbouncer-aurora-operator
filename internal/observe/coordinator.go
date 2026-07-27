@@ -3,6 +3,7 @@ package observe
 import (
 	"context"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -79,20 +80,21 @@ type DirectSubscription struct {
 
 // DirectSample is one completed raw probe result in coordinator sequence order.
 type DirectSample struct {
-	Key        DirectSubscriptionKey
-	Endpoint   string
-	Port       int32
-	Sequence   uint64
-	Revision   uint64
-	StartedAt  time.Time
-	ObservedAt time.Time
-	Check      HostCheck
+	Key              DirectSubscriptionKey
+	Endpoint         string
+	Port             int32
+	ExpectedIdentity string
+	Sequence         uint64
+	Revision         uint64
+	StartedAt        time.Time
+	ObservedAt       time.Time
+	Check            HostCheck
 }
 
 // ProjectedCheck applies the subscription's semantic identity contract while
 // preserving the raw sample itself for diagnostics and alternate reducers.
 func (s DirectSample) ProjectedCheck() HostCheck {
-	return projectHostCheck(expectedIdentityFor(s.Key.Member), s.Check)
+	return projectHostCheck(s.ExpectedIdentity, s.Check)
 }
 
 // DirectLevelView contains only fresh samples from the current plan revision.
@@ -448,8 +450,12 @@ func (c *ObservationCoordinator) Arm(uid types.UID, request ObservationRequest) 
 	}
 	for member, endpoint := range request.Monitor.Targets {
 		key := DirectSubscriptionKey{Lane: DirectLaneSource, Member: member, Coordinate: "requested"}
+		expectedIdentity := member
+		if strings.HasPrefix(member, "cluster:") {
+			expectedIdentity = ""
+		}
 		subscription := DirectSubscription{
-			Key: key, Endpoint: endpoint, Port: port, ExpectedIdentity: expectedIdentityFor(member),
+			Key: key, Endpoint: endpoint, Port: port, ExpectedIdentity: expectedIdentity,
 			Cadence: cadence, Priority: 1, Revision: state.revision,
 		}
 		if current := state.direct[key]; current != nil && current.subscription.Endpoint == endpoint && current.subscription.Port == port {
@@ -1002,7 +1008,7 @@ func (c *ObservationCoordinator) storeDirect(task coordinatorDirectTask, check H
 		direct.cancel = nil
 		state.nextSequence++
 		sample := DirectSample{
-			Key: subscription.Key, Endpoint: subscription.Endpoint, Port: subscription.Port,
+			Key: subscription.Key, Endpoint: subscription.Endpoint, Port: subscription.Port, ExpectedIdentity: subscription.ExpectedIdentity,
 			Sequence: state.nextSequence, Revision: task.revision, StartedAt: startedAt, ObservedAt: observedAt, Check: check,
 		}
 		state.edges = append(state.edges, sample)

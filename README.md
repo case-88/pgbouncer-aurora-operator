@@ -46,9 +46,9 @@ SQL discovery와 direct monitor는 독립 lane입니다.
   낼 수 있습니다. RDS가 먼저 발견한 writer 후보 endpoint는 probe를
   가속할 뿐, probe 또는 SQL corroboration 전에는 routing target이 아닙니다.
 
-`--workers`는 동시에 reconcile하는 CR 수입니다. 한 CR의 direct monitor
-fan-out은 `--monitor-workers-per-cr`으로 제한하며 기본값은 `10`입니다.
-따라서 최대 direct probe 동시성은 대략 두 값의 곱입니다.
+`--workers`는 동시에 reconcile하는 CR 수입니다. direct monitor는 reconcile
+밖의 coordinator가 실행하며 `--monitor-workers`가 operator 전체 worker 수를
+제한합니다. 기본값은 saturation 계측 뒤 확정합니다.
 
 RDS API는 모든 CR에 대해 operator가 관리합니다. 중앙 RDS worker가
 `status.rds` cache를 채우고, immediate reader admission/Blue/Green 확인도

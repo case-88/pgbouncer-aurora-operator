@@ -99,27 +99,6 @@ func TestAuroraEndpointComposition(t *testing.T) {
 	}
 }
 
-func TestMonitorWorkerCountBoundsOneCRLane(t *testing.T) {
-	tests := []struct {
-		name       string
-		configured int
-		targets    int
-		want       int
-	}{
-		{name: "empty", targets: 0, want: 0},
-		{name: "default", targets: 16, want: DefaultMonitorWorkersPerCR},
-		{name: "configured", configured: 4, targets: 16, want: 4},
-		{name: "never exceeds targets", configured: 32, targets: 2, want: 2},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := monitorWorkerCount(tt.configured, tt.targets); got != tt.want {
-				t.Fatalf("monitorWorkerCount(%d, %d) = %d, want %d", tt.configured, tt.targets, got, tt.want)
-			}
-		})
-	}
-}
-
 func TestHostCheckFromProbeRequiresCompleteMatchingSQLFact(t *testing.T) {
 	queryErr := errors.New("query failed")
 	if got := hostCheckFromProbe(false, "off", "", "", 0, time.Millisecond, queryErr); got.Reachable || !strings.Contains(got.Err, "probe query") {
@@ -144,98 +123,15 @@ type oneShotObservationTrigger struct {
 	trigger ObservationTrigger
 }
 
-func (s *oneShotObservationTrigger) TakeObservationTrigger(types.NamespacedName, time.Time) ObservationTrigger {
-	trigger := s.trigger
-	s.trigger = ObservationTrigger{}
-	return trigger
-}
-
 func (s *oneShotObservationTrigger) TakeImmediateTrigger(types.NamespacedName, time.Time) ObservationTrigger {
 	trigger := s.trigger
 	s.trigger = ObservationTrigger{}
 	return trigger
 }
 
-type noopMetadataDiscovery struct{}
-
-func (noopMetadataDiscovery) CheckMetadataFunc(context.Context, *v1alpha1.PgBouncerAurora) *MetadataFuncCheck {
-	return nil
-}
-
-func (noopMetadataDiscovery) ForgetMetadataFunc(string, string) {}
-
-type blockingDiscoverer struct {
-	noopMetadataDiscovery
-	started chan struct{}
-	release <-chan struct{}
-}
-
-func (d blockingDiscoverer) Discover(context.Context, *v1alpha1.PgBouncerAurora) DiscoveryObservation {
-	close(d.started)
-	<-d.release
-	return DiscoveryObservation{
-		Ran:       true,
-		Writer:    "db-new",
-		Endpoints: map[string]string{"db-new": "db-new.example"},
-	}
-}
-
-type blockingMetadataDiscovery struct {
-	started chan struct{}
-	release <-chan struct{}
-}
-
-func (d blockingMetadataDiscovery) Discover(context.Context, *v1alpha1.PgBouncerAurora) DiscoveryObservation {
-	return DiscoveryObservation{}
-}
-
-func (d blockingMetadataDiscovery) CheckMetadataFunc(context.Context, *v1alpha1.PgBouncerAurora) *MetadataFuncCheck {
-	close(d.started)
-	<-d.release
-	return nil
-}
-
-func (blockingMetadataDiscovery) ForgetMetadataFunc(string, string) {}
-
-type recordingMonitor struct {
-	NoopProbeMaintenance
-	started   chan struct{}
-	release   <-chan struct{}
-	endpoints map[string]string
-}
-
-func (m *recordingMonitor) Check(_ context.Context, _ *v1alpha1.PgBouncerAurora, endpoints map[string]string, _ int32) MonitorObservation {
-	m.endpoints = map[string]string{}
-	for name, endpoint := range endpoints {
-		m.endpoints[name] = endpoint
-	}
-	if m.started != nil {
-		close(m.started)
-	}
-	if m.release != nil {
-		<-m.release
-	}
-	return MonitorObservation{Ran: true, Hosts: map[string]HostCheck{"db-old": {Reachable: true}}}
-}
-
-type countingDiscoverer struct {
-	noopMetadataDiscovery
-	calls int
-}
-
-func (d *countingDiscoverer) Discover(context.Context, *v1alpha1.PgBouncerAurora) DiscoveryObservation {
-	d.calls++
-	return DiscoveryObservation{Ran: true}
-}
-
 type targetRecordingDiscoverer struct {
-	noopMetadataDiscovery
 	target TargetDiscoveryTarget
 	calls  int
-}
-
-func (d *targetRecordingDiscoverer) Discover(context.Context, *v1alpha1.PgBouncerAurora) DiscoveryObservation {
-	return DiscoveryObservation{Ran: true, Writer: "blue-writer"}
 }
 
 func (d *targetRecordingDiscoverer) DiscoverTarget(_ context.Context, _ *v1alpha1.PgBouncerAurora, target TargetDiscoveryTarget) DiscoveryObservation {
@@ -252,46 +148,6 @@ func (d *targetRecordingDiscoverer) DiscoverTarget(_ context.Context, _ *v1alpha
 		},
 		Port: target.Port,
 	}
-}
-
-type constantObservationTrigger struct {
-	trigger ObservationTrigger
-}
-
-func (s constantObservationTrigger) TakeObservationTrigger(types.NamespacedName, time.Time) ObservationTrigger {
-	return s.trigger
-}
-
-type blockingTargetDiscoverer struct {
-	noopMetadataDiscovery
-	mu      sync.Mutex
-	started chan struct{}
-	release <-chan struct{}
-	calls   int
-	active  int
-	max     int
-}
-
-func (d *blockingTargetDiscoverer) Discover(context.Context, *v1alpha1.PgBouncerAurora) DiscoveryObservation {
-	return DiscoveryObservation{Ran: true, Writer: "blue-writer"}
-}
-
-func (d *blockingTargetDiscoverer) DiscoverTarget(_ context.Context, _ *v1alpha1.PgBouncerAurora, target TargetDiscoveryTarget) DiscoveryObservation {
-	d.mu.Lock()
-	d.calls++
-	d.active++
-	if d.active > d.max {
-		d.max = d.active
-	}
-	if d.calls == 1 {
-		close(d.started)
-	}
-	d.mu.Unlock()
-	<-d.release
-	d.mu.Lock()
-	d.active--
-	d.mu.Unlock()
-	return DiscoveryObservation{Ran: true, DeploymentIdentifier: target.DeploymentIdentifier, Writer: "green-writer"}
 }
 
 func cachedMonitorResource() *v1alpha1.PgBouncerAurora {
@@ -1417,319 +1273,6 @@ func TestRDSObserveCoreImmediateUsesImmediateRate(t *testing.T) {
 	}
 }
 
-// scriptedMonitor answers Check from a canned table and records what it
-// was asked to dial — the two-step green probe harness.
-type scriptedMonitor struct {
-	NoopProbeMaintenance
-	mu      sync.Mutex
-	answers map[string]HostCheck // keyed by dialed endpoint
-	dialed  [][]string
-}
-
-// holdingGreenMonitor blocks every round except the committed Green writer
-// active IP, making tail-probe latency observable without sleeping in code.
-type holdingGreenMonitor struct {
-	NoopProbeMaintenance
-	writerIP string
-	release  <-chan struct{}
-	mu       sync.Mutex
-	calls    []map[string]string
-}
-
-func (m *holdingGreenMonitor) Check(_ context.Context, _ *v1alpha1.PgBouncerAurora, endpoints map[string]string, port int32) MonitorObservation {
-	copyEndpoints := copyStringMap(endpoints)
-	m.mu.Lock()
-	m.calls = append(m.calls, copyEndpoints)
-	m.mu.Unlock()
-	if len(endpoints) == 1 && endpoints["green-writer"] == m.writerIP {
-		return MonitorObservation{Ran: true, Hosts: map[string]HostCheck{
-			"green-writer": {
-				Reachable: true, Identity: "green-writer", Address: m.writerIP,
-				Port: port, AddressVerified: true,
-			},
-		}}
-	}
-	<-m.release
-	return MonitorObservation{Ran: true, Hosts: map[string]HostCheck{}}
-}
-
-// Holding needs only the committed writer's active IP to release RESUME. Slow
-// reader, candidate, DNS, and discovered-IP rounds move to the next fast pass.
-func TestObserveHoldingReturnsAfterWritableCommittedWriter(t *testing.T) {
-	release := make(chan struct{})
-	monitor := &holdingGreenMonitor{writerIP: "10.0.0.42", release: release}
-	cr := rdsTestResource()
-	cr.Status.BlueGreen.Phase = v1alpha1.BlueGreenHolding
-	cr.Status.BlueGreen.Source = "db-1.example"
-	cr.Status.BlueGreen.CommittedCoordinate = "10.0.0.42"
-	setTargetDiscoveryCheckpoint(cr, "green-writer", []string{"green-reader"}, map[string]string{
-		"green-writer": "green-writer.example",
-		"green-reader": "green-reader.example",
-	})
-	setDurableTargetCoordinate(cr, v1alpha1.BlueGreenMemberCoordinateStatus{
-		ObservedLabel: "green-writer", Endpoint: "green-writer.example", Port: 5432,
-		Address: "10.0.0.42", ActiveCoordinate: "10.0.0.42",
-		CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
-	})
-	cr.Status.BlueGreen.Coordinates.Members = append(cr.Status.BlueGreen.Coordinates.Members,
-		v1alpha1.BlueGreenMemberCoordinateStatus{
-			DeploymentIdentifier: cr.Status.BlueGreen.DeploymentIdentifier,
-			Lane:                 v1alpha1.BlueGreenLaneTarget, ObservedLabel: "green-reader",
-			Endpoint: "green-reader.example", Port: 5432, Address: "10.0.0.43",
-			ActiveCoordinate: "10.0.0.43", CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
-		})
-
-	done := make(chan greenProbeResult, 1)
-	go func() {
-		plan := planGreenProbes(cr, MonitorScopeFull)
-		plan.first = "green-writer"
-		done <- (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, plan)
-	}()
-	select {
-	case result := <-done:
-		if !result.Monitor.Hosts["green-writer"].Reachable || result.Coordinates.Ran {
-			t.Fatalf("active-only result must carry writer reachability without coordinate observations: %+v", result)
-		}
-		monitor.mu.Lock()
-		defer monitor.mu.Unlock()
-		if len(monitor.calls) != 1 || !reflect.DeepEqual(monitor.calls[0], map[string]string{"green-writer": "10.0.0.42"}) {
-			t.Fatalf("writable committed writer must skip the Green tail: %v", monitor.calls)
-		}
-	case <-time.After(100 * time.Millisecond):
-		close(release)
-		<-done
-		t.Fatal("a writable committed writer was blocked by the remaining Green probe rounds")
-	}
-}
-
-// A non-writable committed writer cannot use the fast exit. The existing
-// candidate and DNS rounds must still run so a real Green failover can resolve.
-func TestObserveHoldingContinuesAfterNonWritableCommittedWriter(t *testing.T) {
-	monitor := &scriptedMonitor{answers: map[string]HostCheck{
-		"10.0.0.42": {
-			Reachable: true, ReadOnly: true, InRecovery: true, Identity: "green-writer",
-			Address: "10.0.0.42", Port: 5432,
-		},
-		"10.0.0.99": {
-			Reachable: true, Identity: "green-writer", Address: "10.0.0.99", Port: 5432,
-		},
-		"green-writer.example": {
-			Reachable: true, Identity: "green-writer", Address: "10.0.0.99", Port: 5432,
-		},
-	}}
-	cr := rdsTestResource()
-	cr.Status.BlueGreen.Phase = v1alpha1.BlueGreenHolding
-	cr.Status.BlueGreen.Source = "db-1.example"
-	cr.Status.BlueGreen.CommittedCoordinate = "10.0.0.42"
-	setTargetDiscoveryCheckpoint(cr, "green-writer", nil, map[string]string{
-		"green-writer": "green-writer.example",
-	})
-	firstSeen := metav1.NewTime(time.Unix(1752300000, 0))
-	setDurableTargetCoordinate(cr, v1alpha1.BlueGreenMemberCoordinateStatus{
-		ObservedLabel: "green-writer", Endpoint: "green-writer.example", Port: 5432,
-		Address: "10.0.0.42", ActiveCoordinate: "10.0.0.42",
-		CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
-		Candidate: &v1alpha1.BlueGreenCoordinateCandidateStatus{
-			ObservedLabel: "green-writer", Endpoint: "green-writer.example",
-			Address: "10.0.0.99", Port: 5432, FirstObservedAt: firstSeen,
-		},
-	})
-
-	result := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, planGreenProbes(cr, MonitorScopeFull))
-	member := result.Coordinates.Hosts["green-writer"]
-	if !result.Coordinates.Ran || !member.Active.Checked || !member.Candidate.Checked || !member.Candidate.Check.Reachable {
-		t.Fatalf("a non-writable active writer must continue through the existing candidate rounds: %+v", result)
-	}
-	if len(monitor.dialed) < 2 {
-		t.Fatalf("a non-writable active writer skipped the Green tail: %v", monitor.dialed)
-	}
-}
-
-func setTargetDiscoveryCheckpoint(cr *v1alpha1.PgBouncerAurora, writer string, readers []string, endpoints map[string]string) {
-	observedAt := metav1.NewTime(time.Unix(1752300000, 0))
-	cr.Status.BlueGreen.DeploymentIdentifier = "bgd-probe-1"
-	cr.Status.BlueGreen.TargetDiscovery = &v1alpha1.BlueGreenTargetDiscoveryStatus{
-		DeploymentIdentifier: "bgd-probe-1",
-		Writer:               writer,
-		Readers:              append([]string(nil), readers...),
-		Endpoints:            copyStringMap(endpoints),
-		Port:                 5432,
-		ObservedAt:           &observedAt,
-	}
-}
-
-func (m *scriptedMonitor) Check(_ context.Context, _ *v1alpha1.PgBouncerAurora, endpoints map[string]string, _ int32) MonitorObservation {
-	var asked []string
-	out := MonitorObservation{Ran: true, Hosts: map[string]HostCheck{}}
-	for name, endpoint := range endpoints {
-		asked = append(asked, endpoint)
-		if check, ok := m.answers[endpoint]; ok {
-			out.Hosts[name] = check
-		} else {
-			out.Hosts[name] = HostCheck{Err: "no route"}
-		}
-	}
-	m.mu.Lock()
-	m.dialed = append(m.dialed, asked)
-	m.mu.Unlock()
-	return out
-}
-
-func TestObserveGreenProbeUsesDurableDirectIPOnly(t *testing.T) {
-	monitor := &scriptedMonitor{answers: map[string]HostCheck{
-		"10.0.0.42": {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "g-1", Address: "10.0.0.42", Port: 5432},
-	}}
-	cr := rdsTestResource()
-	setTargetDiscoveryCheckpoint(cr, "g-1", nil, map[string]string{"g-1": "g-1.example"})
-	setDurableTargetCoordinate(cr, v1alpha1.BlueGreenMemberCoordinateStatus{
-		ObservedLabel: "g-1", Endpoint: "g-1.example", Port: 5432, Address: "10.0.0.42",
-		ActiveCoordinate: "10.0.0.42", CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
-	})
-
-	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, planGreenProbes(cr, MonitorScopeFull))
-	if check := got.Monitor.Hosts["g-1"]; !check.Reachable || !check.AddressVerified {
-		t.Fatalf("the durable direct IP must remain the verified active coordinate: %+v", check)
-	}
-	if len(monitor.dialed) != 1 || !reflect.DeepEqual(monitor.dialed[0], []string{"10.0.0.42"}) {
-		t.Fatalf("steady direct-IP probing must not redial DNS: %v", monitor.dialed)
-	}
-}
-
-// setDurableTargetCoordinate seeds one target-lane coordinate on the current
-// reducer state so a probe reuses its verified IP the same way production does.
-func setDurableTargetCoordinate(cr *v1alpha1.PgBouncerAurora, member v1alpha1.BlueGreenMemberCoordinateStatus) {
-	member.DeploymentIdentifier = cr.Status.BlueGreen.DeploymentIdentifier
-	member.Lane = v1alpha1.BlueGreenLaneTarget
-	cr.Status.BlueGreen.Coordinates = &v1alpha1.BlueGreenCoordinateSetStatus{
-		Members: []v1alpha1.BlueGreenMemberCoordinateStatus{member},
-	}
-}
-
-func TestObserveGreenProbeUsesDurableDNSFallbackOnly(t *testing.T) {
-	monitor := &scriptedMonitor{answers: map[string]HostCheck{
-		"g-1.example": {Reachable: true, ReadOnly: true, InRecovery: true, Address: "10.0.0.99"},
-	}}
-	cr := rdsTestResource()
-	setTargetDiscoveryCheckpoint(cr, "g-1", nil, map[string]string{"g-1": "g-1.example"})
-	setDurableTargetCoordinate(cr, v1alpha1.BlueGreenMemberCoordinateStatus{
-		ObservedLabel: "g-1", Endpoint: "g-1.example", Port: 5432, Address: "10.0.0.42",
-		ActiveCoordinate: "g-1.example", CoordinatePhase: v1alpha1.BlueGreenCoordinateDNSFallback,
-	})
-
-	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, planGreenProbes(cr, MonitorScopeFull))
-	// The DNS name answers but the revealed IP (10.0.0.99) does not respond to a
-	// direct dial, so the member stays reachable on DNS fallback and does not
-	// promote to a verified IP. It probes DNS, then attempts the revealed IP as
-	// a recovery check — a member on DNS fallback keeps trying to regain direct
-	// IP each pass.
-	if check := got.Monitor.Hosts["g-1"]; !check.Reachable || check.AddressVerified {
-		t.Fatalf("DNS fallback must stay reachable without promoting the observed IP: %+v", check)
-	}
-	if len(monitor.dialed) != 2 || !reflect.DeepEqual(monitor.dialed[0], []string{"g-1.example"}) ||
-		!reflect.DeepEqual(monitor.dialed[1], []string{"10.0.0.99"}) {
-		t.Fatalf("DNS fallback probes DNS then verifies the revealed IP for recovery: %v", monitor.dialed)
-	}
-}
-
-func TestObserveGreenProbeKeepsVerifiedCoordinateAcrossRDSDBIChange(t *testing.T) {
-	monitor := &scriptedMonitor{answers: map[string]HostCheck{
-		"10.0.0.42": {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "g-1", Address: "10.0.0.42", Port: 5432},
-	}}
-	cr := rdsTestResource()
-	setTargetDiscoveryCheckpoint(cr, "g-1", nil, map[string]string{"g-1": "g-1.example"})
-	cr.Status.RDS.BlueGreen.DeploymentIdentifier = "bgd-probe-1"
-	cr.Status.RDS.BlueGreen.TargetInventory = map[string]v1alpha1.RDSBlueGreenTargetMetadataStatus{"g-1": {DBI: "db-NEW"}}
-	setDurableTargetCoordinate(cr, v1alpha1.BlueGreenMemberCoordinateStatus{
-		ObservedLabel: "g-1", Endpoint: "g-1.example", Port: 5432, Address: "10.0.0.42",
-		ActiveCoordinate: "10.0.0.42", CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
-	})
-	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, planGreenProbes(cr, MonitorScopeFull))
-	if check := got.Monitor.Hosts["g-1"]; !check.AddressVerified || check.Address != "10.0.0.42" {
-		t.Fatalf("RDS DBI metadata must not reset the SQL coordinate: %+v", check)
-	}
-	if len(monitor.dialed) != 1 || !reflect.DeepEqual(monitor.dialed[0], []string{"10.0.0.42"}) {
-		t.Fatalf("RDS DBI change must keep one direct-IP probe: %v", monitor.dialed)
-	}
-}
-
-func TestObserveGreenProbeKeepsActiveAndCandidateFactsSeparate(t *testing.T) {
-	monitor := &scriptedMonitor{answers: map[string]HostCheck{
-		"10.0.0.42":   {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "g-1", Address: "10.0.0.42", Port: 5432},
-		"10.0.0.99":   {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "g-1", Address: "10.0.0.99", Port: 5432},
-		"g-1.example": {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "g-1", Address: "10.0.0.42", Port: 5432},
-	}}
-	cr := rdsTestResource()
-	setTargetDiscoveryCheckpoint(cr, "g-1", nil, map[string]string{"g-1": "g-1.example"})
-	firstSeen := metav1.NewTime(time.Unix(1752300000, 0))
-	cr.Status.BlueGreen.Coordinates = &v1alpha1.BlueGreenCoordinateSetStatus{Members: []v1alpha1.BlueGreenMemberCoordinateStatus{{
-		DeploymentIdentifier: "bgd-probe-1",
-		Lane:                 v1alpha1.BlueGreenLaneTarget,
-		ObservedLabel:        "g-1",
-		Endpoint:             "g-1.example",
-		Address:              "10.0.0.42",
-		Port:                 5432,
-		ActiveCoordinate:     "10.0.0.42",
-		CoordinatePhase:      v1alpha1.BlueGreenCoordinateIPVerified,
-		Candidate: &v1alpha1.BlueGreenCoordinateCandidateStatus{
-			ObservedLabel:   "g-1",
-			Endpoint:        "g-1.example",
-			Address:         "10.0.0.99",
-			Port:            5432,
-			FirstObservedAt: firstSeen,
-		},
-	}}}
-
-	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, planGreenProbes(cr, MonitorScopeFull))
-	member := got.Coordinates.Hosts["g-1"]
-	if !member.Active.Checked || !member.Active.Check.Reachable || member.Active.Dialed != "10.0.0.42" {
-		t.Fatalf("active probe fact missing: %+v", member.Active)
-	}
-	if !member.Candidate.Checked || !member.Candidate.Check.Reachable || member.Candidate.Dialed != "10.0.0.99" {
-		t.Fatalf("candidate probe fact missing: %+v", member.Candidate)
-	}
-	if !member.DNS.Checked || !member.Discovered.Checked || member.Discovered.Dialed != "10.0.0.42" {
-		t.Fatalf("candidate overlap must retain the DNS-selected coordinate fact: %+v", member)
-	}
-	if check := got.Monitor.Hosts["g-1"]; check.Address != "10.0.0.42" {
-		t.Fatalf("compatibility monitor must continue to prefer the committed active coordinate: %+v", check)
-	}
-	if len(monitor.dialed) != 3 {
-		t.Fatalf("active, candidate, and DNS proposal must each be checked once: %v", monitor.dialed)
-	}
-}
-
-func TestObserveGreenProbeRejectsMismatchedDirectCoordinate(t *testing.T) {
-	monitor := &scriptedMonitor{answers: map[string]HostCheck{
-		"10.0.0.42":   {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "another-member", Address: "10.0.0.42", Port: 5432},
-		"g-1.example": {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "g-1", Address: "10.0.0.43", Port: 5432},
-		"10.0.0.43":   {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "g-1", Address: "10.0.0.43", Port: 5432},
-	}}
-	cr := rdsTestResource()
-	setTargetDiscoveryCheckpoint(cr, "g-1", nil, map[string]string{"g-1": "g-1.example"})
-	cr.Status.BlueGreen.Coordinates = &v1alpha1.BlueGreenCoordinateSetStatus{Members: []v1alpha1.BlueGreenMemberCoordinateStatus{{
-		DeploymentIdentifier: "bgd-probe-1",
-		Lane:                 v1alpha1.BlueGreenLaneTarget,
-		ObservedLabel:        "g-1",
-		Endpoint:             "g-1.example",
-		Address:              "10.0.0.42",
-		Port:                 5432,
-		ActiveCoordinate:     "10.0.0.42",
-		CoordinatePhase:      v1alpha1.BlueGreenCoordinateIPVerified,
-	}}}
-
-	got := (Observer{Hosts: monitor}).probeGreen(context.Background(), cr, planGreenProbes(cr, MonitorScopeFull))
-	member := got.Coordinates.Hosts["g-1"]
-	if member.Active.Check.AddressVerified {
-		t.Fatalf("a direct dial that reports another address must not verify the active coordinate: %+v", member.Active)
-	}
-	if !member.Discovered.Check.AddressVerified || member.Discovered.Check.Address != "10.0.0.43" {
-		t.Fatalf("DNS-discovered replacement must be independently verified: %+v", member.Discovered)
-	}
-	if check := got.Monitor.Hosts["g-1"]; !check.AddressVerified || check.Address != "10.0.0.43" {
-		t.Fatalf("the merged compatibility check must expose the verified replacement: %+v", check)
-	}
-}
-
 func TestPlanGreenProbesPreservesVerifiedCoordinateForSameSQLIdentity(t *testing.T) {
 	cr := rdsTestResource()
 	setTargetDiscoveryCheckpoint(cr, "g-writer", nil, map[string]string{"g-writer": "g-writer.example"})
@@ -1866,26 +1409,25 @@ func (r blockingWindowRDS) ObserveImmediate(context.Context, *v1alpha1.PgBouncer
 	return RDSObservation{Outcome: RDSOutcomeTimeout, Immediate: true}
 }
 
-type signalingGreenMonitor struct {
-	NoopProbeMaintenance
-	started chan struct{}
-	once    sync.Once
+func setTargetDiscoveryCheckpoint(cr *v1alpha1.PgBouncerAurora, writer string, readers []string, endpoints map[string]string) {
+	observedAt := metav1.NewTime(time.Unix(1752300000, 0))
+	cr.Status.BlueGreen.DeploymentIdentifier = "bgd-probe-1"
+	cr.Status.BlueGreen.TargetDiscovery = &v1alpha1.BlueGreenTargetDiscoveryStatus{
+		DeploymentIdentifier: "bgd-probe-1",
+		Writer:               writer,
+		Readers:              append([]string(nil), readers...),
+		Endpoints:            copyStringMap(endpoints),
+		Port:                 5432,
+		ObservedAt:           &observedAt,
+	}
 }
 
-func (m *signalingGreenMonitor) Check(_ context.Context, _ *v1alpha1.PgBouncerAurora, endpoints map[string]string, _ int32) MonitorObservation {
-	out := MonitorObservation{Ran: true, Hosts: map[string]HostCheck{}}
-	for name, endpoint := range endpoints {
-		check := HostCheck{Reachable: true}
-		if name == "g-1" {
-			m.once.Do(func() { close(m.started) })
-			check.Address = "10.0.0.42"
-			if endpoint == "10.0.0.42" {
-				check.AddressVerified = true
-			}
-		}
-		out.Hosts[name] = check
+func setDurableTargetCoordinate(cr *v1alpha1.PgBouncerAurora, member v1alpha1.BlueGreenMemberCoordinateStatus) {
+	member.DeploymentIdentifier = cr.Status.BlueGreen.DeploymentIdentifier
+	member.Lane = v1alpha1.BlueGreenLaneTarget
+	cr.Status.BlueGreen.Coordinates = &v1alpha1.BlueGreenCoordinateSetStatus{
+		Members: []v1alpha1.BlueGreenMemberCoordinateStatus{member},
 	}
-	return out
 }
 
 func TestObserveStartsGreenProbeBeforeImmediateReturns(t *testing.T) {
@@ -1977,9 +1519,8 @@ func TestObserveRDSWindowBoundary(t *testing.T) {
 		cr.Status.BlueGreen.Source = "db-blue.example"
 		rds := &countingWindowRDS{observation: RDSObservation{Outcome: RDSOutcomeSuccess, Immediate: true}}
 		observer := Observer{
-			RDS:                 rds,
-			ObservationTriggers: &oneShotObservationTrigger{},
-			Now:                 func() time.Time { return now },
+			RDS: rds,
+			Now: func() time.Time { return now },
 		}
 		if _, err := observer.Observe(context.Background(), cr); err != nil {
 			t.Fatalf("observe: %v", err)
@@ -2057,7 +1598,7 @@ func (r *readerAdmissionRDS) ObserveImmediate(context.Context, *v1alpha1.PgBounc
 	return r.admission
 }
 
-type readerAdmissionSQL struct{ noopMetadataDiscovery }
+type readerAdmissionSQL struct{}
 
 func (readerAdmissionSQL) Discover(context.Context, *v1alpha1.PgBouncerAurora) DiscoveryObservation {
 	return DiscoveryObservation{
@@ -2067,15 +1608,6 @@ func (readerAdmissionSQL) Discover(context.Context, *v1alpha1.PgBouncerAurora) D
 		Endpoints: map[string]string{"db-0": "db-0.example", "db-2": "db-2.example"},
 		Port:      5432,
 	}
-}
-
-type readerAdmissionMonitor struct{ NoopProbeMaintenance }
-
-func (readerAdmissionMonitor) Check(context.Context, *v1alpha1.PgBouncerAurora, map[string]string, int32) MonitorObservation {
-	return MonitorObservation{Ran: true, Hosts: map[string]HostCheck{
-		"db-0": {Reachable: true, ReadOnly: true},
-		"db-2": {Reachable: true, ReadOnly: true},
-	}}
 }
 
 func newReaderAdmissionObserver(t *testing.T, rds ImmediateRDSObserver, now time.Time) (Observer, *v1alpha1.PgBouncerAurora) {
@@ -2312,24 +1844,6 @@ func TestMonitorEndpointsUseTopologyCacheAndRDSOverride(t *testing.T) {
 	}
 	if _, found := endpoints["db-3"]; found {
 		t.Fatalf("RDS-only member must not enter monitor cache: %v", endpoints)
-	}
-}
-
-func TestObserveMonitorUsesComposedEndpointWhenRDSCacheStale(t *testing.T) {
-	now := time.Unix(1752300000, 0)
-	stale := metav1.NewTime(now.Add(-DefaultRDSRefreshInterval - time.Second))
-	cr := cachedMonitorResource()
-	cr.Status.RDS = v1alpha1.RDSCacheStatus{
-		RefreshedAt: &stale,
-		Instances: map[string]v1alpha1.RDSInstanceStatus{
-			"db-old": {Endpoint: "db-old.stale.rds", Port: 5432},
-		},
-	}
-	monitor := &recordingMonitor{}
-	observer := Observer{Hosts: monitor, Now: func() time.Time { return now }}
-	observer.monitor(context.Background(), cr, MonitorScopeFull, nil)
-	if got := monitor.endpoints["db-old"]; got != "db-old.example" {
-		t.Fatalf("stale RDS endpoint must fall back to composed DNS, got %q", got)
 	}
 }
 
@@ -2614,9 +2128,7 @@ func TestSourceAndTargetDiscoveryUseWriterEndpointOnly(t *testing.T) {
 	}
 }
 
-type immediateMetadataDiscovery struct {
-	noopMetadataDiscovery
-}
+type immediateMetadataDiscovery struct{}
 
 // Discover is unused by this monitor-only pass.
 func (immediateMetadataDiscovery) Discover(context.Context, *v1alpha1.PgBouncerAurora) DiscoveryObservation {

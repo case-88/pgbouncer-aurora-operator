@@ -8,10 +8,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
@@ -44,9 +42,7 @@ const (
 // guards discovery input freshness.
 const staleReplicaRow = 300 * time.Second
 
-// SQLDiscovery is the real SQLDiscoverer: it reads the manager secret,
-// composes Aurora's cluster endpoints, dials them in order, and parses the
-// replica status.
+// SQLDiscovery executes coordinator-owned fresh topology and metadata attempts.
 type SQLDiscovery struct {
 	Client client.Client
 	// Timeout bounds one discovery attempt — an operator flag
@@ -54,51 +50,9 @@ type SQLDiscovery struct {
 	Timeout time.Duration
 	// MetadataTimeout bounds the whole source/Green metadata check. It is
 	// independent from topology discovery and direct monitor timeouts.
-	MetadataTimeout              time.Duration
-	MetadataFuncPreparedInterval time.Duration
-	MetadataFuncWindowInterval   time.Duration
-	MetadataFuncIdleInterval     time.Duration
-	metadataMu                   sync.Mutex
-	metadataAt                   map[string]time.Time
-	metadataNow                  func() time.Time
-	metadataDial                 func(context.Context, string) (probeConn, error)
-	topologyDial                 func(context.Context, string) (postgresConn, error)
-}
-
-// TargetDiscoveryGate coalesces repeated permissions while one target query
-// for the same CR is already in flight.
-type TargetDiscoveryGate struct {
-	mu       sync.Mutex
-	inFlight map[types.NamespacedName]bool
-}
-
-func NewTargetDiscoveryGate() *TargetDiscoveryGate {
-	return &TargetDiscoveryGate{inFlight: map[types.NamespacedName]bool{}}
-}
-
-func (g *TargetDiscoveryGate) start(key types.NamespacedName) bool {
-	if g == nil {
-		return true
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.inFlight == nil {
-		g.inFlight = map[types.NamespacedName]bool{}
-	}
-	if g.inFlight[key] {
-		return false
-	}
-	g.inFlight[key] = true
-	return true
-}
-
-func (g *TargetDiscoveryGate) done(key types.NamespacedName) {
-	if g == nil {
-		return
-	}
-	g.mu.Lock()
-	delete(g.inFlight, key)
-	g.mu.Unlock()
+	MetadataTimeout time.Duration
+	metadataDial    func(context.Context, string) (probeConn, error)
+	topologyDial    func(context.Context, string) (postgresConn, error)
 }
 
 // replicaRow is one aurora_replica_status() row.
@@ -122,11 +76,6 @@ func scanReplicaRow(scanner rowScanner) (replicaRow, error) {
 	return row, nil
 }
 
-// Discover is the old Observer compatibility entry for source topology.
-func (d *SQLDiscovery) Discover(ctx context.Context, cr *v1alpha1.PgBouncerAurora) DiscoveryObservation {
-	return d.ObserveSourceTopology(ctx, cr)
-}
-
 // ObserveSourceTopology executes one source writer-cluster topology attempt.
 func (d *SQLDiscovery) ObserveSourceTopology(ctx context.Context, cr *v1alpha1.PgBouncerAurora) DiscoveryObservation {
 	spec := cr.Spec.Discovery
@@ -134,11 +83,6 @@ func (d *SQLDiscovery) ObserveSourceTopology(ctx context.Context, cr *v1alpha1.P
 		WriterEndpoint: ClusterEndpoint(spec.ClusterName, "cluster", spec.EndpointDomain),
 		Port:           spec.Port,
 	})
-}
-
-// DiscoverTarget is the old Observer compatibility entry for target topology.
-func (d *SQLDiscovery) DiscoverTarget(ctx context.Context, cr *v1alpha1.PgBouncerAurora, target TargetDiscoveryTarget) DiscoveryObservation {
-	return d.ObserveTargetTopology(ctx, cr, target)
 }
 
 // ObserveTargetTopology executes one same-deployment target writer-cluster attempt.
@@ -302,53 +246,6 @@ func (o Observer) mergeTargetDiscoveryCache(cr *v1alpha1.PgBouncerAurora, live D
 	}
 }
 
-func (d *SQLDiscovery) metadataFuncInterval(cr *v1alpha1.PgBouncerAurora) time.Duration {
-	interval, fallback := time.Duration(0), time.Duration(0)
-	switch phase := cr.Status.BlueGreen.Phase; {
-	case phase == "" || phase == v1alpha1.BlueGreenPrepared || phase == v1alpha1.BlueGreenCompleted:
-		if cr.Status.BlueGreen.DeploymentIdentifier == "" {
-			interval, fallback = d.MetadataFuncIdleInterval, DefaultMetadataFuncIdleInterval
-		} else {
-			interval, fallback = d.MetadataFuncPreparedInterval, DefaultMetadataFuncPreparedInterval
-		}
-	default:
-		interval, fallback = d.MetadataFuncWindowInterval, DefaultMetadataFuncWindowInterval
-	}
-	if interval > 0 {
-		return interval
-	}
-	return fallback
-}
-
-// CheckMetadataFunc is the old Observer compatibility entry that owns pacing.
-func (d *SQLDiscovery) CheckMetadataFunc(ctx context.Context, cr *v1alpha1.PgBouncerAurora) *MetadataFuncCheck {
-	if d == nil {
-		return nil
-	}
-	spec := cr.Spec.Discovery
-	endpoint := ClusterEndpoint(spec.ClusterName, "cluster", spec.EndpointDomain)
-	if endpoint == "" {
-		return nil
-	}
-	key := crKey(cr)
-	now := time.Now()
-	if d.metadataNow != nil {
-		now = d.metadataNow()
-	}
-	d.metadataMu.Lock()
-	if d.metadataAt == nil {
-		d.metadataAt = map[string]time.Time{}
-	}
-	last, seen := d.metadataAt[key]
-	if seen && now.Sub(last) < d.metadataFuncInterval(cr) {
-		d.metadataMu.Unlock()
-		return nil
-	}
-	d.metadataAt[key] = now
-	d.metadataMu.Unlock()
-	return d.ObserveMetadataFunc(ctx, cr)
-}
-
 // ObserveMetadataFunc executes one fresh source/Green attempt without pacing.
 func (d *SQLDiscovery) ObserveMetadataFunc(ctx context.Context, cr *v1alpha1.PgBouncerAurora) *MetadataFuncCheck {
 	if d == nil || cr == nil {
@@ -479,16 +376,6 @@ func (d *SQLDiscovery) checkMetadataFuncEndpoint(
 	}
 	defer conn.Close(context.Background())
 	return checkMetadataFunc(ctx, conn)
-}
-
-// ForgetMetadataFunc removes the in-process cadence fact for a deleted CR.
-func (d *SQLDiscovery) ForgetMetadataFunc(namespace, name string) {
-	if d == nil {
-		return
-	}
-	d.metadataMu.Lock()
-	delete(d.metadataAt, namespace+"/"+name)
-	d.metadataMu.Unlock()
 }
 
 // metadataFuncGreenWriterTarget returns only a same-deployment SQL checkpoint
