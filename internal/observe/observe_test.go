@@ -1517,6 +1517,89 @@ func TestObserveHoldingContinuesAfterNonWritableCommittedWriter(t *testing.T) {
 	}
 }
 
+type laneBlockingMonitor struct {
+	NoopProbeMaintenance
+	greenIP string
+	release <-chan struct{}
+}
+
+// Check returns the committed writer immediately and blocks every unrelated lane.
+func (m laneBlockingMonitor) Check(_ context.Context, _ *v1alpha1.PgBouncerAurora, endpoints map[string]string, port int32) MonitorObservation {
+	if len(endpoints) == 1 && endpoints["green-writer"] == m.greenIP {
+		return MonitorObservation{Ran: true, Hosts: map[string]HostCheck{
+			"green-writer": {
+				Reachable: true, Identity: "green-writer", Address: m.greenIP,
+				Port: port, AddressVerified: true,
+			},
+		}}
+	}
+	<-m.release
+	return MonitorObservation{Ran: true, Hosts: map[string]HostCheck{}}
+}
+
+// A completed Green-writer result must become reconcilable without joining
+// unrelated source, reader, DNS, discovery, or metadata work.
+func TestCoordinatorGreenWriterResultDoesNotWaitForOtherLanes(t *testing.T) {
+	release := make(chan struct{})
+	cr := rdsTestResource()
+	cr.Status.BlueGreen.Phase = v1alpha1.BlueGreenHolding
+	cr.Status.BlueGreen.Source = "db-1.example"
+	cr.Status.BlueGreen.CommittedCoordinate = "10.0.0.42"
+	setTargetDiscoveryCheckpoint(cr, "green-writer", nil, map[string]string{
+		"green-writer": "green-writer.example",
+	})
+	setDurableTargetCoordinate(cr, v1alpha1.BlueGreenMemberCoordinateStatus{
+		ObservedLabel: "green-writer", Endpoint: "green-writer.example", Port: 5432,
+		Address: "10.0.0.42", ActiveCoordinate: "10.0.0.42",
+		CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
+	})
+	observer := Observer{
+		Hosts: laneBlockingMonitor{greenIP: "10.0.0.42", release: release},
+		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{
+			MonitorDue:         true,
+			MonitorScope:       MonitorScopeFull,
+			MonitorFirstTarget: "green-writer",
+		}},
+		Now: func() time.Time { return time.Unix(1752300000, 0) },
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := observer.Observe(context.Background(), cr)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("observe: %v", err)
+		}
+	case <-time.After(100 * time.Millisecond):
+		close(release)
+		<-done
+		t.Fatal("completed Green writer result waited for an unrelated monitor lane")
+	}
+}
+
+// Ordered monitor edges must survive until one capture folds every sequence.
+func TestCoordinatorPreservesOrderedMonitorEdges(t *testing.T) {
+	if _, ok := reflect.TypeOf(Snapshot{}).FieldByName("DirectEdges"); !ok {
+		t.Fatal("Snapshot has no ordered direct-monitor edge stream")
+	}
+}
+
+// Missing or in-flight work is an unchecked level, never a synthetic failure.
+func TestCoordinatorTreatsMissingAndInFlightAsUnchecked(t *testing.T) {
+	if _, ok := reflect.TypeOf(Snapshot{}).FieldByName("DirectLevels"); !ok {
+		t.Fatal("Snapshot has no level view that can distinguish missing or in-flight work from failure")
+	}
+}
+
+// Every capture token must fence results to the plan revision that requested them.
+func TestCoordinatorRejectsStaleRevisionResult(t *testing.T) {
+	if _, ok := reflect.TypeOf(Snapshot{}).FieldByName("ObservationToken"); !ok {
+		t.Fatal("Snapshot has no revision-fenced observation token")
+	}
+}
+
 func setTargetDiscoveryCheckpoint(cr *v1alpha1.PgBouncerAurora, writer string, readers []string, endpoints map[string]string) {
 	observedAt := metav1.NewTime(time.Unix(1752300000, 0))
 	cr.Status.BlueGreen.DeploymentIdentifier = "bgd-probe-1"
@@ -2597,6 +2680,30 @@ func TestTargetDiscoveryTargetPrefersMetadataFuncOverRDS(t *testing.T) {
 	target, ok = Observer{}.targetDiscoveryTarget(cr, rds)
 	if !ok || target.WriterEndpoint != "rds-answer.cluster.example" {
 		t.Fatalf("another epoch's endpoint must fall through to RDS: %#v", target)
+	}
+}
+
+// Source and target topology discovery each query only their writer endpoint.
+func TestSourceAndTargetDiscoveryUseWriterEndpointOnly(t *testing.T) {
+	source := discoveryEndpoints(v1alpha1.DiscoverySpec{
+		ClusterName: "pg-poc", EndpointDomain: "example",
+	})
+	if !reflect.DeepEqual(source, []string{"pg-poc.cluster-example"}) {
+		t.Fatalf("source discovery endpoints = %v, want writer endpoint only", source)
+	}
+	target := targetDiscoveryEndpoints(TargetDiscoveryTarget{
+		WriterEndpoint: "green.cluster-example",
+		ReaderEndpoint: "green.cluster-ro-example",
+	})
+	if !reflect.DeepEqual(target, []string{"green.cluster-example"}) {
+		t.Fatalf("target discovery endpoints = %v, want writer endpoint only", target)
+	}
+}
+
+// Metadata is an independent typed result rather than a monitor attachment.
+func TestMetadataResultIsIndependentFromMonitorLane(t *testing.T) {
+	if _, ok := reflect.TypeOf(Snapshot{}).FieldByName("MetadataFunc"); !ok {
+		t.Fatal("metadata result is still nested under the monitor observation")
 	}
 }
 

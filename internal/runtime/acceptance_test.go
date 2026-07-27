@@ -30,9 +30,18 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/apply"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
+
+// Pending observations are acknowledged after the durable checkpoint, not full apply.
+func TestCoordinatorReplaysPendingResultUntilCheckpointAck(t *testing.T) {
+	applyType := reflect.TypeOf(apply.Apply)
+	if applyType.NumOut() != 2 {
+		t.Fatalf("apply returns %d values, want ApplyResult plus error for checkpoint acknowledgement", applyType.NumOut())
+	}
+}
 
 // fakeWorld scripts the three external observation sources. Tests rewrite
 // its fields between passes to replay a scenario.

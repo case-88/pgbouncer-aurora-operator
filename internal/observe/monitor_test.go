@@ -329,6 +329,29 @@ func TestMonitorPoolIsolatesCRs(t *testing.T) {
 	}
 }
 
+// A same-name replacement CR must never inherit the deleted UID's pooled wire.
+func TestCoordinatorDoesNotReuseResultAcrossUID(t *testing.T) {
+	now := time.Now()
+	first := &fakeProbeConn{identity: "db-1"}
+	second := &fakeProbeConn{identity: "db-1"}
+	dialer := &scriptedDialer{t: t, results: []dialResult{{conn: first}, {conn: second}}}
+	m := poolChecks(dialer, &now)
+	oldCR := poolTestCR()
+	oldCR.UID = "uid-old"
+	newCR := poolTestCR()
+	newCR.UID = "uid-new"
+
+	if check := m.checkOne(context.Background(), oldCR, "db-1", "db-1.example", 5432, "user", "pass", time.Second); !check.Reachable {
+		t.Fatalf("old CR probe not reachable: %s", check.Err)
+	}
+	if check := m.checkOne(context.Background(), newCR, "db-1", "db-1.example", 5432, "user", "pass", time.Second); !check.Reachable {
+		t.Fatalf("replacement CR probe not reachable: %s", check.Err)
+	}
+	if dialer.dials != 2 || first.queries != 1 {
+		t.Fatalf("replacement UID reused the old wire: dials=%d oldQueries=%d", dialer.dials, first.queries)
+	}
+}
+
 func TestMonitorNilPoolDialsEveryProbe(t *testing.T) {
 	now := time.Now()
 	first := &fakeProbeConn{identity: "db-1"}

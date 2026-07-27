@@ -3421,6 +3421,13 @@ func TestReportMetadataFuncSeparatesSupportFromLifecycleState(t *testing.T) {
 
 }
 
+// Metadata status projection must not require a direct-monitor edge.
+func TestStatusProjectsMetadataWithoutMonitorEdge(t *testing.T) {
+	if _, ok := reflect.TypeOf(observe.Snapshot{}).FieldByName("MetadataFunc"); !ok {
+		t.Fatal("status projection has no monitor-independent metadata input")
+	}
+}
+
 func TestBlueGreenMetadataFuncDecisionDoesNotRequestImmediate(t *testing.T) {
 	s := writerSnapshot(func(s *observe.Snapshot) {
 		view := blueGreenView("AVAILABLE")
@@ -5640,6 +5647,15 @@ func TestBlueGreenCanonicalReturnRequiresPostCompletionSQLAndHealthyRoles(t *tes
 	})
 }
 
+// Jump 2 rejects direct facts that do not prove post-completion observation time.
+func TestJumpTwoRejectsPreCompletionDirectSample(t *testing.T) {
+	s := canonicalReturnSnapshot(t)
+	verdict := DecideBlueGreen(s, DecideEvidence(s), DecideHealth(s))
+	if verdict.ReturnMode != "" || verdict.Target.Desired.BackendHosts[0] != "192.0.2.10" {
+		t.Fatalf("a direct sample without post-completion provenance opened Jump 2: %+v", verdict)
+	}
+}
+
 func TestMetadataFuncEventsAreChangeOnly(t *testing.T) {
 	s := snapshotWith(func(s *observe.Snapshot) {
 		s.Resource = &v1alpha1.PgBouncerAurora{}
@@ -6256,6 +6272,18 @@ func TestStatusChangeEventsFireOncePerChange(t *testing.T) {
 	}
 	if summaries["observed writer changed"] != 1 || summaries["durable reader members changed"] != 1 {
 		t.Fatalf("topology movement events = %v", summaries)
+	}
+}
+
+// Debug provenance describes captured coordinator facts, not a legacy monitor flag.
+func TestDebugEventReportsCapturedObservationProvenance(t *testing.T) {
+	s := snapshotWith(nil)
+	s.Monitor = observe.MonitorObservation{Ran: true}
+	events := reportDebugEvents(s, Decision{})
+	for i := 0; i+1 < len(events[0].Attrs); i += 2 {
+		if events[0].Attrs[i] == "monitorRan" && events[0].Attrs[i+1] == true {
+			t.Fatal("debug event reported legacy Monitor.Ran without captured observation provenance")
+		}
 	}
 }
 

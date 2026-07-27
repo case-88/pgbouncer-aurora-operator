@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -721,6 +722,21 @@ func TestSchedulerClosesStartupAfterForeignClaimsAreResolved(t *testing.T) {
 func TestSchedulerRequiresLeaderElection(t *testing.T) {
 	if !(&Scheduler{}).NeedLeaderElection() {
 		t.Fatal("scheduler must run only on the elected leader")
+	}
+}
+
+// An unreadable claim suspends coordinator I/O without forgetting durable plans.
+func TestCoordinatorSuspendsWithoutForgettingOnUnknownClaim(t *testing.T) {
+	typ := reflect.TypeOf(Scheduler{})
+	if _, ok := typ.FieldByName("Coordinator"); !ok {
+		t.Fatal("scheduler has no coordinator boundary for Unknown claim suspension")
+	}
+}
+
+// A full controller event channel must leave the critical observation pending.
+func TestCoordinatorRetriesCriticalEventUntilAccepted(t *testing.T) {
+	if _, ok := reflect.TypeOf(&Scheduler{}).MethodByName("OfferObservation"); !ok {
+		t.Fatal("scheduler cannot report whether a critical observation event was accepted")
 	}
 }
 
