@@ -594,9 +594,9 @@ func TestObserveDeliversMetadataFuncEndToEnd(t *testing.T) {
 	}
 }
 
-// TestMetadataFuncRetriesOnlyErrorsOnTheGreenWriter fixes the fallback
-// boundary: source errors retry once, while valid empty or unsupported
-// answers never spend a Green connection.
+// TestMetadataFuncFallsBackToGreenWriter fixes source authority: both endpoints
+// start together, but only a source error selects Green. Empty and Unsupported
+// remain final source answers; durable Unsupported makes later attempts Green-only.
 func TestMetadataFuncFallsBackToGreenWriter(t *testing.T) {
 	scheme := k8sruntime.NewScheme()
 	if err := clientgoscheme.AddToScheme(scheme); err != nil {
@@ -694,7 +694,7 @@ func TestMetadataFuncFallsBackToGreenWriter(t *testing.T) {
 		}
 	})
 
-	t.Run("unsupported source falls back", func(t *testing.T) {
+	t.Run("unsupported source keeps authority", func(t *testing.T) {
 		unsupported := false
 		var mu sync.Mutex
 		dials := map[string]int{}
@@ -716,10 +716,10 @@ func TestMetadataFuncFallsBackToGreenWriter(t *testing.T) {
 		mu.Lock()
 		sourceDials, greenDials := dials["source"], dials["green"]
 		mu.Unlock()
-		if check == nil || check.Err != "" || !check.Capable ||
+		if check == nil || check.Err != "" || check.Capable || check.Status != "" ||
 			check.SourceSupported == nil || *check.SourceSupported ||
-			!check.GreenRetry || check.SourceErr != "" || sourceDials != 1 || greenDials != 1 {
-			t.Fatalf("fallback result=%+v dials=%v", check, dials)
+			check.GreenRetry || check.SourceErr != "" || sourceDials != 1 || greenDials != 1 {
+			t.Fatalf("source result=%+v dials=%v", check, dials)
 		}
 	})
 
@@ -1073,5 +1073,33 @@ func TestMetadataFuncEndpointsShareOneDeadline(t *testing.T) {
 	if delta := sourceDeadline.Sub(greenDeadline); delta < -time.Millisecond || delta > time.Millisecond {
 		t.Fatalf("source and Green used separate timeout windows: source=%s green=%s delta=%s",
 			sourceDeadline, greenDeadline, delta)
+	}
+}
+
+// The coordinator binds the real one-attempt metadata adapter, not the paced wrapper.
+func TestCoordinatorUsesActualMetadataAdapter(t *testing.T) {
+	pool := NewProbePool(0, 0)
+	pool.dial = func(_ context.Context, dsn string) (probeConn, error) {
+		if !strings.Contains(dsn, "host=green-writer.cozy.example ") {
+			return nil, errors.New("unexpected metadata endpoint")
+		}
+		return &e2eMetadataConn{status: "SWITCHOVER_IN_PROGRESS"}, nil
+	}
+	discovery, cr := metadataDiscoveryTestWorld(t, pool, true)
+	cr.UID = "uid-metadata-adapter"
+	unsupported := false
+	cr.Status.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
+		DeploymentIdentifier: "bgd-1",
+		SourceSupported:      &unsupported,
+	}
+	coordinator := NewObservationCoordinator(CoordinatorOptions{SQL: discovery, SQLWorkers: 1})
+	startCoordinatorTest(t, coordinator)
+	coordinator.Sync(cr, ObservationPlan{Revision: 1, MetadataFunc: true})
+	capture := waitCoordinatorCapture(t, coordinator, cr.UID, func(capture ObservationCapture) bool {
+		return capture.MetadataFunc != nil
+	})
+	if capture.MetadataFunc.Status != "SWITCHOVER_IN_PROGRESS" || !capture.MetadataFunc.GreenRetry ||
+		capture.MetadataFunc.SourceSupported == nil || *capture.MetadataFunc.SourceSupported {
+		t.Fatalf("actual metadata adapter result = %+v", capture.MetadataFunc)
 	}
 }

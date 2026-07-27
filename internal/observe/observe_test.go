@@ -89,11 +89,9 @@ func TestAuroraEndpointComposition(t *testing.T) {
 		ClusterName:    "pg-poc",
 		EndpointDomain: "cozyhlufqrb3.ap-northeast-2.rds.amazonaws.com",
 	}
-	if got, want := discoveryEndpoints(spec), []string{
-		"pg-poc.cluster-cozyhlufqrb3.ap-northeast-2.rds.amazonaws.com",
-		"pg-poc.cluster-ro-cozyhlufqrb3.ap-northeast-2.rds.amazonaws.com",
-	}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("cluster endpoints = %v, want %v", got, want)
+	if got, want := ClusterEndpoint(spec.ClusterName, "cluster", spec.EndpointDomain),
+		"pg-poc.cluster-cozyhlufqrb3.ap-northeast-2.rds.amazonaws.com"; got != want {
+		t.Fatalf("cluster endpoint = %q, want %q", got, want)
 	}
 	if got, want := instanceEndpoint("pg-poc-1", spec.EndpointDomain), "pg-poc-1.cozyhlufqrb3.ap-northeast-2.rds.amazonaws.com"; got != want {
 		t.Fatalf("instance endpoint = %q, want %q", got, want)
@@ -429,12 +427,17 @@ func TestObserveRunsIndependentTargetDiscoveryFromDurableRDSEndpoints(t *testing
 	if discovery.calls != 1 || discovery.target.DeploymentIdentifier != "bgd-target-1" {
 		t.Fatalf("target discovery request = calls %d target %+v", discovery.calls, discovery.target)
 	}
-	if discovery.target.WriterEndpoint != "cluster-green.cluster-example" || discovery.target.ReaderEndpoint != "cluster-green.cluster-ro-example" {
+	if discovery.target.WriterEndpoint != "cluster-green.cluster-example" {
 		t.Fatalf("target endpoints = %+v", discovery.target)
 	}
 	got := snapshot.BlueGreenTargetDiscovery
 	if !got.DiscoveryLive() || got.Writer != "green-writer" {
 		t.Fatalf("independent target discovery = %+v", got)
+	}
+	plan := observer.buildObservationPlan(cr, now)
+	if plan.TargetDiscovery == nil || plan.TargetDiscovery.DeploymentIdentifier != "bgd-target-1" ||
+		plan.TargetDiscovery.WriterEndpoint != "cluster-green.cluster-example" {
+		t.Fatalf("fresh RDS cache did not bootstrap coordinator target plan: %+v", plan.TargetDiscovery)
 	}
 }
 
@@ -2620,8 +2623,7 @@ func TestTargetDiscoveryBootstrapDoesNotRequirePerMemberRDSCoordinates(t *testin
 	if !ok {
 		t.Fatalf("cluster endpoints must bootstrap target SQL without per-member RDS coordinates")
 	}
-	if target.DeploymentIdentifier != "bgd-1" || target.WriterEndpoint != "green.cluster.example" ||
-		target.ReaderEndpoint != "green.cluster-ro.example" || target.Port != 5432 {
+	if target.DeploymentIdentifier != "bgd-1" || target.WriterEndpoint != "green.cluster.example" || target.Port != 5432 {
 		t.Fatalf("unexpected target discovery bootstrap: %#v", target)
 	}
 }
@@ -2668,18 +2670,29 @@ func TestTargetDiscoveryTargetPrefersMetadataFuncOverRDS(t *testing.T) {
 
 // Source and target topology discovery each query only their writer endpoint.
 func TestSourceAndTargetDiscoveryUseWriterEndpointOnly(t *testing.T) {
-	source := discoveryEndpoints(v1alpha1.DiscoverySpec{
-		ClusterName: "pg-poc", EndpointDomain: "example",
-	})
-	if !reflect.DeepEqual(source, []string{"pg-poc.cluster-example"}) {
-		t.Fatalf("source discovery endpoints = %v, want writer endpoint only", source)
+	discovery, cr := metadataDiscoveryTestWorld(t, NewProbePool(0, 0), false)
+	var dials []string
+	discovery.topologyDial = func(_ context.Context, dsn string) (postgresConn, error) {
+		dials = append(dials, dsn)
+		return nil, errors.New("stop after endpoint capture")
 	}
-	target := targetDiscoveryEndpoints(TargetDiscoveryTarget{
-		WriterEndpoint: "green.cluster-example",
-		ReaderEndpoint: "green.cluster-ro-example",
+	source := discovery.ObserveSourceTopology(context.Background(), cr)
+	target := discovery.ObserveTargetTopology(context.Background(), cr, TargetDiscoveryTarget{
+		DeploymentIdentifier: "bgd-1",
+		WriterEndpoint:       "green.cluster-example",
+		Port:                 5432,
 	})
-	if !reflect.DeepEqual(target, []string{"green.cluster-example"}) {
-		t.Fatalf("target discovery endpoints = %v, want writer endpoint only", target)
+	if source.Err == "" || target.Err == "" || len(dials) != 2 {
+		t.Fatalf("writer attempts = source=%+v target=%+v dials=%v", source, target, dials)
+	}
+	if !strings.Contains(dials[0], "host=pg.cluster-cozy.example ") ||
+		!strings.Contains(dials[1], "host=green.cluster-example ") {
+		t.Fatalf("topology writer DSNs = %v", dials)
+	}
+	for _, dsn := range dials {
+		if strings.Contains(dsn, "cluster-ro") {
+			t.Fatalf("reader endpoint was queried: %s", dsn)
+		}
 	}
 }
 
@@ -3186,6 +3199,99 @@ func TestCoordinatorPublishesGreenWriterBeforeBlockedSource(t *testing.T) {
 	close(releaseSource)
 }
 
+// Fresh SQL uses its own worker and replays the typed result until checkpoint ack.
+func TestCoordinatorSQLResultDoesNotWaitForDirectWorker(t *testing.T) {
+	uid := types.UID("uid-sql-independent")
+	directStarted := make(chan struct{})
+	releaseDirect := make(chan struct{})
+	coordinator := NewObservationCoordinator(CoordinatorOptions{
+		DirectWorkers: 1,
+		SQLWorkers:    1,
+		DirectExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, DirectSubscription) HostCheck {
+			close(directStarted)
+			<-releaseDirect
+			return HostCheck{Err: "timeout"}
+		},
+		SourceDiscoveryExecutor: func(context.Context, *v1alpha1.PgBouncerAurora) DiscoveryObservation {
+			return DiscoveryObservation{Ran: true, Writer: "db-2"}
+		},
+	})
+	startCoordinatorTest(t, coordinator)
+	cr := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "sample", UID: uid}}
+	coordinator.Sync(cr, ObservationPlan{Revision: 1, SourceDiscovery: true, Direct: []DirectSubscription{{
+		Key:      DirectSubscriptionKey{Lane: "source", Member: "db-1", Coordinate: "instance"},
+		Endpoint: "db-1.example", Port: 5432, Cadence: time.Hour, Revision: 1,
+	}}})
+	<-directStarted
+	capture := waitCoordinatorCapture(t, coordinator, uid, func(capture ObservationCapture) bool {
+		return capture.Discovery != nil
+	})
+	replay := coordinator.Capture(uid, time.Now())
+	if capture.Discovery.Writer != "db-2" || !reflect.DeepEqual(replay.Discovery, capture.Discovery) || replay.Token != capture.Token {
+		t.Fatalf("typed result did not replay independently: first=%#v replay=%#v", capture, replay)
+	}
+	coordinator.Ack(uid, capture.Token)
+	if after := coordinator.Capture(uid, time.Now()); after.Discovery != nil {
+		t.Fatalf("checkpointed discovery replayed: %#v", after.Discovery)
+	}
+	close(releaseDirect)
+}
+
+// A fresh SQL result from an old plan revision cannot replace the current pending result.
+func TestCoordinatorRejectsStaleSQLRevisionResult(t *testing.T) {
+	uid := types.UID("uid-sql-revision")
+	oldStarted := make(chan struct{})
+	releaseOld := make(chan struct{})
+	var mu sync.Mutex
+	calls := 0
+	coordinator := NewObservationCoordinator(CoordinatorOptions{
+		SQLWorkers: 2,
+		SourceDiscoveryExecutor: func(_ context.Context, cr *v1alpha1.PgBouncerAurora) DiscoveryObservation {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+			if cr.Annotations["revision"] == "old" {
+				close(oldStarted)
+				<-releaseOld
+				return DiscoveryObservation{Ran: true, Writer: "old"}
+			}
+			return DiscoveryObservation{Ran: true, Writer: "new"}
+		},
+	})
+	startCoordinatorTest(t, coordinator)
+	cr := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "ns", Name: "sample", UID: uid, Annotations: map[string]string{"revision": "old"},
+	}}
+	oldPlan := ObservationPlan{Revision: 1, SourceDiscovery: true}
+	coordinator.Sync(cr, oldPlan)
+	<-oldStarted
+	coordinator.Sync(cr, oldPlan)
+	coordinator.Sync(cr, oldPlan)
+	time.Sleep(20 * time.Millisecond)
+	mu.Lock()
+	if calls != 1 {
+		mu.Unlock()
+		t.Fatalf("source discovery calls while in flight = %d, want 1", calls)
+	}
+	mu.Unlock()
+	next := cr.DeepCopy()
+	next.Annotations["revision"] = "new"
+	coordinator.Sync(next, ObservationPlan{Revision: 2, SourceDiscovery: true})
+	capture := waitCoordinatorCapture(t, coordinator, uid, func(capture ObservationCapture) bool {
+		return capture.Discovery != nil && capture.Discovery.Writer == "new"
+	})
+	close(releaseOld)
+	time.Sleep(20 * time.Millisecond)
+	if after := coordinator.Capture(uid, time.Now()); after.Discovery == nil || after.Discovery.Writer != "new" || after.Token != capture.Token {
+		t.Fatalf("stale SQL result entered capture: first=%#v after=%#v", capture, after)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 2 {
+		t.Fatalf("source discovery calls across revisions = %d, want 2", calls)
+	}
+}
+
 // The dormant plan builder derives every direct wire from durable topology and coordinates.
 func TestBuildObservationPlanUsesDurableCoordinates(t *testing.T) {
 	now := time.Unix(1752300000, 0)
@@ -3237,6 +3343,11 @@ func TestBuildObservationPlanUsesDurableCoordinates(t *testing.T) {
 	replay := (Observer{MonitorInterval: 10 * time.Second}).buildObservationPlan(cr.DeepCopy(), now.Add(time.Hour))
 	if replay.Revision != plan.Revision || !reflect.DeepEqual(replay.Direct, plan.Direct) {
 		t.Fatalf("wall clock changed a durable plan: first=%#v replay=%#v", plan, replay)
+	}
+	changedSource := cr.DeepCopy()
+	changedSource.Spec.Discovery.ClusterName = "replacement"
+	if next := (Observer{MonitorInterval: 10 * time.Second}).buildObservationPlan(changedSource, now); next.Revision == plan.Revision {
+		t.Fatal("source discovery endpoint change did not fence the old SQL attempt")
 	}
 	refreshedTarget := cr.DeepCopy()
 	refreshedAt := metav1.NewTime(cr.Status.BlueGreen.TargetDiscovery.ObservedAt.Add(time.Second))

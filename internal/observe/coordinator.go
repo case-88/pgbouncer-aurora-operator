@@ -31,6 +31,7 @@ type CoordinatorOptions struct {
 	Clock     func() time.Time
 	EventSink func(types.NamespacedName) bool
 	Hosts     *HostChecks
+	SQL       *SQLDiscovery
 
 	DirectExecutor          func(context.Context, *v1alpha1.PgBouncerAurora, DirectSubscription) HostCheck
 	SourceDiscoveryExecutor func(context.Context, *v1alpha1.PgBouncerAurora) DiscoveryObservation
@@ -209,6 +210,24 @@ func NewObservationCoordinator(options CoordinatorOptions) *ObservationCoordinat
 	if options.Clock == nil {
 		options.Clock = time.Now
 	}
+	if options.DiscoveryInterval <= 0 {
+		options.DiscoveryInterval = 3 * time.Second
+	}
+	if options.DiscoveryTimeout <= 0 {
+		options.DiscoveryTimeout = 3 * time.Second
+	}
+	if options.MetadataFuncPreparedInterval <= 0 {
+		options.MetadataFuncPreparedInterval = DefaultMetadataFuncPreparedInterval
+	}
+	if options.MetadataFuncWindowInterval <= 0 {
+		options.MetadataFuncWindowInterval = DefaultMetadataFuncWindowInterval
+	}
+	if options.MetadataFuncIdleInterval <= 0 {
+		options.MetadataFuncIdleInterval = DefaultMetadataFuncIdleInterval
+	}
+	if options.MetadataFuncTimeout <= 0 {
+		options.MetadataFuncTimeout = DefaultMetadataFuncTimeout
+	}
 	if options.DirectExecutor == nil && options.Hosts != nil {
 		hosts := options.Hosts
 		options.DirectExecutor = func(ctx context.Context, cr *v1alpha1.PgBouncerAurora, subscription DirectSubscription) HostCheck {
@@ -221,6 +240,17 @@ func NewObservationCoordinator(options CoordinatorOptions) *ObservationCoordinat
 				timeout = 3 * time.Second
 			}
 			return hosts.checkTargetRaw(ctx, cr, subscription.Endpoint, subscription.Port, username, password, timeout)
+		}
+	}
+	if options.SQL != nil {
+		if options.SourceDiscoveryExecutor == nil {
+			options.SourceDiscoveryExecutor = options.SQL.ObserveSourceTopology
+		}
+		if options.TargetDiscoveryExecutor == nil {
+			options.TargetDiscoveryExecutor = options.SQL.ObserveTargetTopology
+		}
+		if options.MetadataFuncExecutor == nil {
+			options.MetadataFuncExecutor = options.SQL.ObserveMetadataFunc
 		}
 	}
 	return &ObservationCoordinator{
@@ -306,6 +336,18 @@ func (c *ObservationCoordinator) Start(ctx context.Context) error {
 func (c *ObservationCoordinator) Sync(cr *v1alpha1.PgBouncerAurora, plan ObservationPlan) {
 	if cr == nil || cr.UID == "" {
 		return
+	}
+	if plan.MetadataFunc {
+		switch phase := cr.Status.BlueGreen.Phase; {
+		case phase == "" || phase == v1alpha1.BlueGreenPrepared || phase == v1alpha1.BlueGreenCompleted:
+			if cr.Status.BlueGreen.DeploymentIdentifier == "" {
+				plan.MetadataCadence = c.options.MetadataFuncIdleInterval
+			} else {
+				plan.MetadataCadence = c.options.MetadataFuncPreparedInterval
+			}
+		default:
+			plan.MetadataCadence = c.options.MetadataFuncWindowInterval
+		}
 	}
 	c.syncPlan(cr, plan)
 	if c.options.Hosts != nil && c.options.Hosts.Pool != nil {

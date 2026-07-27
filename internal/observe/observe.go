@@ -48,7 +48,6 @@ type TargetDiscoveryTarget struct {
 	DeploymentIdentifier string
 	ClusterIdentifier    string
 	WriterEndpoint       string
-	ReaderEndpoint       string
 	Port                 int32
 }
 
@@ -1046,6 +1045,13 @@ func (o Observer) buildObservationPlan(cr *v1alpha1.PgBouncerAurora, now time.Ti
 	if cr == nil {
 		return plan
 	}
+	spec := cr.Spec.Discovery
+	plan.SourceDiscovery = ClusterEndpoint(spec.ClusterName, "cluster", spec.EndpointDomain) != ""
+	plan.MetadataFunc = plan.SourceDiscovery
+	rds := o.mergeRDSCache(cr, RDSObservation{Outcome: RDSOutcomeSkipped}, now)
+	if target, ok := o.targetDiscoveryTarget(cr, rds); ok {
+		plan.TargetDiscovery = &target
+	}
 	cadence := o.MonitorInterval
 	if cadence <= 0 {
 		cadence = 10 * time.Second
@@ -1103,7 +1109,6 @@ func (o Observer) buildObservationPlan(cr *v1alpha1.PgBouncerAurora, now time.Ti
 	}
 
 	if cr.Status.BlueGreen.Phase == v1alpha1.BlueGreenSettling {
-		spec := cr.Spec.Discovery
 		port := spec.Port
 		if port <= 0 {
 			port = 5432
@@ -1135,6 +1140,20 @@ func (o Observer) buildObservationPlan(cr *v1alpha1.PgBouncerAurora, now time.Ti
 	write(string(cr.Status.Failover.Phase))
 	write(cr.Status.Failover.OldWriter)
 	write(cr.Status.Failover.NewWriter)
+	write(spec.ClusterName)
+	write(spec.EndpointDomain)
+	write(strconv.FormatInt(int64(spec.Port), 10))
+	write(spec.Database)
+	write(spec.SSLMode)
+	write(cr.Spec.Secrets.Manager)
+	write(strconv.FormatBool(plan.SourceDiscovery))
+	write(strconv.FormatBool(plan.MetadataFunc))
+	if plan.TargetDiscovery != nil {
+		write(plan.TargetDiscovery.DeploymentIdentifier)
+		write(plan.TargetDiscovery.ClusterIdentifier)
+		write(plan.TargetDiscovery.WriterEndpoint)
+		write(strconv.FormatInt(int64(plan.TargetDiscovery.Port), 10))
+	}
 	terminalAt := time.Time{}
 	if metadata := cr.Status.BlueGreen.MetadataFunc; metadata != nil &&
 		metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted && metadata.ObservedAt != nil {

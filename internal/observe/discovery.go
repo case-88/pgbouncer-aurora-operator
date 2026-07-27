@@ -62,6 +62,7 @@ type SQLDiscovery struct {
 	metadataAt                   map[string]time.Time
 	metadataNow                  func() time.Time
 	metadataDial                 func(context.Context, string) (probeConn, error)
+	topologyDial                 func(context.Context, string) (postgresConn, error)
 }
 
 // TargetDiscoveryGate coalesces repeated permissions while one target query
@@ -121,61 +122,32 @@ func scanReplicaRow(scanner rowScanner) (replicaRow, error) {
 	return row, nil
 }
 
-// Discover connects to the first answering endpoint and returns the
-// parsed topology. Every failure is a fact in the observation.
+// Discover is the old Observer compatibility entry for source topology.
 func (d *SQLDiscovery) Discover(ctx context.Context, cr *v1alpha1.PgBouncerAurora) DiscoveryObservation {
-	out := DiscoveryObservation{Ran: true}
-
-	username, password, err := managerCredentials(d.Client, ctx, cr)
-	if err != nil {
-		out.Err = err.Error()
-		return out
-	}
-
-	timeout := d.Timeout
-	if timeout <= 0 {
-		timeout = 3 * time.Second
-	}
-	port := cr.Spec.Discovery.Port
-	if port <= 0 {
-		port = 5432
-	}
-
-	endpoints := discoveryEndpoints(cr.Spec.Discovery)
-
-	var lastErr error
-	for _, endpoint := range endpoints {
-		rows, identity, err := d.query(ctx, cr, endpoint, port, username, password, timeout)
-		if err != nil {
-			lastErr = fmt.Errorf("%s: %w", endpoint, err)
-			continue
-		}
-		parsed := parseReplicaRows(rows, identity, cr.Spec.Discovery.EndpointDomain, port, time.Now())
-		parsed.Endpoint = endpoint
-		parsed.ServerIdentity = identity
-		return parsed
-	}
-	if lastErr != nil {
-		out.Err = lastErr.Error()
-	} else {
-		out.Err = "no discovery endpoint configured"
-	}
-	return out
+	return d.ObserveSourceTopology(ctx, cr)
 }
 
-// DiscoverTarget reads only topology from the RDS-supplied target cluster
-// endpoints. Member endpoints and roles still come from SQL; metadataFunc is
-// intentionally not executed on the target connection.
+// ObserveSourceTopology executes one source writer-cluster topology attempt.
+func (d *SQLDiscovery) ObserveSourceTopology(ctx context.Context, cr *v1alpha1.PgBouncerAurora) DiscoveryObservation {
+	spec := cr.Spec.Discovery
+	return d.ObserveTargetTopology(ctx, cr, TargetDiscoveryTarget{
+		WriterEndpoint: ClusterEndpoint(spec.ClusterName, "cluster", spec.EndpointDomain),
+		Port:           spec.Port,
+	})
+}
+
+// DiscoverTarget is the old Observer compatibility entry for target topology.
 func (d *SQLDiscovery) DiscoverTarget(ctx context.Context, cr *v1alpha1.PgBouncerAurora, target TargetDiscoveryTarget) DiscoveryObservation {
+	return d.ObserveTargetTopology(ctx, cr, target)
+}
+
+// ObserveTargetTopology executes one same-deployment target writer-cluster attempt.
+func (d *SQLDiscovery) ObserveTargetTopology(ctx context.Context, cr *v1alpha1.PgBouncerAurora, target TargetDiscoveryTarget) DiscoveryObservation {
 	out := DiscoveryObservation{Ran: true, DeploymentIdentifier: target.DeploymentIdentifier}
-	username, password, err := managerCredentials(d.Client, ctx, cr)
-	if err != nil {
-		out.Err = err.Error()
+	endpoint := strings.TrimSpace(target.WriterEndpoint)
+	if endpoint == "" {
+		out.Err = "no writer discovery endpoint configured"
 		return out
-	}
-	timeout := d.Timeout
-	if timeout <= 0 {
-		timeout = 3 * time.Second
 	}
 	dialPort := target.Port
 	if dialPort <= 0 {
@@ -188,40 +160,25 @@ func (d *SQLDiscovery) DiscoverTarget(ctx context.Context, cr *v1alpha1.PgBounce
 	if memberPort <= 0 {
 		memberPort = dialPort
 	}
-
-	var lastErr error
-	for _, endpoint := range targetDiscoveryEndpoints(target) {
-		rows, identity, err := d.query(ctx, cr, endpoint, dialPort, username, password, timeout)
-		if err != nil {
-			lastErr = fmt.Errorf("%s: %w", endpoint, err)
-			continue
-		}
-		parsed := parseReplicaRows(rows, identity, cr.Spec.Discovery.EndpointDomain, memberPort, time.Now())
-		parsed.DeploymentIdentifier = target.DeploymentIdentifier
-		parsed.Endpoint = endpoint
-		parsed.ServerIdentity = identity
-		return parsed
+	username, password, err := managerCredentials(d.Client, ctx, cr)
+	if err != nil {
+		out.Err = err.Error()
+		return out
 	}
-	if lastErr != nil {
-		out.Err = lastErr.Error()
-	} else {
-		out.Err = "no target discovery endpoint configured"
+	timeout := d.Timeout
+	if timeout <= 0 {
+		timeout = 3 * time.Second
 	}
-	return out
-}
-
-func targetDiscoveryEndpoints(target TargetDiscoveryTarget) []string {
-	seen := map[string]bool{}
-	var endpoints []string
-	for _, endpoint := range []string{target.WriterEndpoint, target.ReaderEndpoint} {
-		endpoint = strings.TrimSpace(endpoint)
-		if endpoint == "" || seen[endpoint] {
-			continue
-		}
-		seen[endpoint] = true
-		endpoints = append(endpoints, endpoint)
+	rows, identity, err := d.query(ctx, cr, endpoint, dialPort, username, password, timeout)
+	if err != nil {
+		out.Err = fmt.Sprintf("%s: %v", endpoint, err)
+		return out
 	}
-	return endpoints
+	parsed := parseReplicaRows(rows, identity, cr.Spec.Discovery.EndpointDomain, memberPort, time.Now())
+	parsed.DeploymentIdentifier = target.DeploymentIdentifier
+	parsed.Endpoint = endpoint
+	parsed.ServerIdentity = identity
+	return parsed
 }
 
 // mergeDiscoveryCache carries the last accepted SQL topology across a pass
@@ -293,10 +250,9 @@ func targetDiscoveryTargetFromRDS(view BlueGreenObservation) (TargetDiscoveryTar
 		DeploymentIdentifier: view.DeploymentIdentifier,
 		ClusterIdentifier:    view.TargetClusterIdentifier,
 		WriterEndpoint:       view.TargetWriterEndpoint,
-		ReaderEndpoint:       view.TargetReaderEndpoint,
 		Port:                 view.TargetPort,
 	}
-	return target, target.DeploymentIdentifier != "" && (target.WriterEndpoint != "" || target.ReaderEndpoint != "")
+	return target, target.DeploymentIdentifier != "" && target.WriterEndpoint != ""
 }
 
 func targetDiscoveryTargetFromCache(cache v1alpha1.RDSCacheBlueGreenStatus) (TargetDiscoveryTarget, bool) {
@@ -304,10 +260,9 @@ func targetDiscoveryTargetFromCache(cache v1alpha1.RDSCacheBlueGreenStatus) (Tar
 		DeploymentIdentifier: cache.DeploymentIdentifier,
 		ClusterIdentifier:    cache.TargetClusterIdentifier,
 		WriterEndpoint:       cache.TargetWriterEndpoint,
-		ReaderEndpoint:       cache.TargetReaderEndpoint,
 		Port:                 cache.TargetPort,
 	}
-	return target, target.DeploymentIdentifier != "" && (target.WriterEndpoint != "" || target.ReaderEndpoint != "")
+	return target, target.DeploymentIdentifier != "" && target.WriterEndpoint != ""
 }
 
 func hasDurableBlueGreenWindow(status v1alpha1.BlueGreenStatus) bool {
@@ -365,9 +320,7 @@ func (d *SQLDiscovery) metadataFuncInterval(cr *v1alpha1.PgBouncerAurora) time.D
 	return fallback
 }
 
-// CheckMetadataFunc runs one paced fresh check. Distinct source and Green
-// endpoints start together under one deadline; a valid source answer keeps
-// authority, while Green covers source errors and unsupported engines.
+// CheckMetadataFunc is the old Observer compatibility entry that owns pacing.
 func (d *SQLDiscovery) CheckMetadataFunc(ctx context.Context, cr *v1alpha1.PgBouncerAurora) *MetadataFuncCheck {
 	if d == nil {
 		return nil
@@ -393,7 +346,19 @@ func (d *SQLDiscovery) CheckMetadataFunc(ctx context.Context, cr *v1alpha1.PgBou
 	}
 	d.metadataAt[key] = now
 	d.metadataMu.Unlock()
+	return d.ObserveMetadataFunc(ctx, cr)
+}
 
+// ObserveMetadataFunc executes one fresh source/Green attempt without pacing.
+func (d *SQLDiscovery) ObserveMetadataFunc(ctx context.Context, cr *v1alpha1.PgBouncerAurora) *MetadataFuncCheck {
+	if d == nil || cr == nil {
+		return nil
+	}
+	spec := cr.Spec.Discovery
+	endpoint := ClusterEndpoint(spec.ClusterName, "cluster", spec.EndpointDomain)
+	if endpoint == "" {
+		return nil
+	}
 	timeout := d.MetadataTimeout
 	if timeout <= 0 {
 		timeout = DefaultMetadataFuncTimeout
@@ -459,17 +424,21 @@ func (d *SQLDiscovery) CheckMetadataFunc(ctx context.Context, cr *v1alpha1.PgBou
 		select {
 		case result := <-sourceDone:
 			source = &result
-			if source.Err == "" && source.Capable {
-				supported := true
+			if source.Err == "" {
+				supported := source.Capable
 				source.SourceSupported = &supported
+				if green == nil {
+					cancel()
+					<-greenDone
+				}
 				return source
 			}
 		case result := <-greenDone:
 			green = &result
 		}
 	}
-	sourceSupported := source.Capable
-	if source.Err == "" || source.Capable {
+	if source.Capable {
+		sourceSupported := true
 		source.SourceSupported = &sourceSupported
 	}
 	green.GreenRetry = true
@@ -553,7 +522,11 @@ func (d *SQLDiscovery) query(ctx context.Context, cr *v1alpha1.PgBouncerAurora, 
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	conn, err := dial(dialCtx, discoveryDSN(cr, endpoint, port, username, password, timeout))
+	connect := dial
+	if d.topologyDial != nil {
+		connect = d.topologyDial
+	}
+	conn, err := connect(dialCtx, discoveryDSN(cr, endpoint, port, username, password, timeout))
 	if err != nil {
 		return nil, "", err
 	}
@@ -678,15 +651,4 @@ func parseReplicaRows(rows []replicaRow, answeringIdentity, domain string, port 
 	}
 	sort.Strings(out.Readers)
 	return out
-}
-
-// discoveryEndpoints constructs Aurora's two cluster DNS names from the
-// cluster identifier and its endpoint suffix. Their order deliberately keeps
-// the writer endpoint first, then tries the reader endpoint after a writer
-// endpoint failure.
-func discoveryEndpoints(spec v1alpha1.DiscoverySpec) []string {
-	return []string{
-		ClusterEndpoint(spec.ClusterName, "cluster", spec.EndpointDomain),
-		ClusterEndpoint(spec.ClusterName, "cluster-ro", spec.EndpointDomain),
-	}
 }
