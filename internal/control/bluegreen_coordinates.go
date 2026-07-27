@@ -14,6 +14,8 @@ import (
 
 type blueGreenCoordinateLaneView struct {
 	lane              v1alpha1.BlueGreenLane
+	member            string
+	coordinate        string
 	discovery         observe.DiscoveryObservation
 	monitor           observe.MonitorObservation
 	coordinateMonitor observe.BlueGreenCoordinateMonitorObservation
@@ -35,18 +37,94 @@ func reduceBlueGreenCoordinates(s observe.Snapshot, verdict *BlueGreenVerdict, p
 			}
 		}
 	}
-	lanes := []blueGreenCoordinateLaneView{
-		newBlueGreenCoordinateLaneView(v1alpha1.BlueGreenLaneSource, s.Discovery, s.SourceMonitor, observe.BlueGreenCoordinateMonitorObservation{}, ""),
-		newBlueGreenCoordinateLaneView(v1alpha1.BlueGreenLaneTarget, s.BlueGreenTargetDiscovery, s.BlueGreenTargetMonitor, s.BlueGreenCoordinateMonitor, verdict.DeploymentIdentifier),
-	}
-	if len(members) == 0 && (len(lanes[0].roles) == 0 || !lanes[0].monitor.Ran || len(lanes[1].roles) == 0 || !lanes[1].monitor.Ran) {
-		return
-	}
-	for _, lane := range lanes {
-		if len(lane.roles) == 0 {
+	for _, sample := range s.DirectEdges {
+		var lane v1alpha1.BlueGreenLane
+		var discovery observe.DiscoveryObservation
+		viewDeploymentID := verdict.DeploymentIdentifier
+		switch sample.Key.Lane {
+		case observe.DirectLaneSource:
+			lane, discovery = v1alpha1.BlueGreenLaneSource, s.Discovery
+			// Source discovery is the original cluster topology and does not
+			// carry the target deployment identifier.
+			viewDeploymentID = ""
+		case observe.DirectLaneTarget:
+			lane, discovery = v1alpha1.BlueGreenLaneTarget, s.BlueGreenTargetDiscovery
+		default:
 			continue
 		}
-		members = reduceBlueGreenCoordinateLane(s, verdict.DeploymentIdentifier, members, lane)
+		// A direct edge advances one semantic member only. Keep the complete
+		// role map for alias/address ownership, but do not reinterpret every
+		// other member as missing once per independent wire result.
+		discovery.Source = observe.DiscoverySourceCached
+		check := sample.ProjectedCheck()
+		monitor := observe.MonitorObservation{Ran: true, Hosts: map[string]observe.HostCheck{}}
+		coordinates := observe.BlueGreenCoordinateMonitorObservation{}
+		if lane == v1alpha1.BlueGreenLaneTarget {
+			probe := observe.BlueGreenCoordinateProbeObservation{Checked: true, Dialed: sample.Endpoint, Check: check}
+			if sample.Key.Coordinate != "dns" && check.Reachable && check.Address == sample.Endpoint {
+				probe.Check.AddressVerified = true
+			}
+			if sample.Key.Coordinate == "active" || sample.Key.Coordinate == "dns" {
+				monitor.Hosts[sample.Key.Member] = probe.Check
+			}
+			member := observe.BlueGreenMemberCoordinateObservation{}
+			switch sample.Key.Coordinate {
+			case "active":
+				member.Active = probe
+			case "candidate":
+				member.Candidate = probe
+			case "dns":
+				member.DNS = probe
+			case "discovered":
+				member.Discovered = probe
+				if dns, dnsSample, ok := s.DirectLevels.Projected(observe.DirectLaneTarget, sample.Key.Member, "dns"); ok &&
+					dns.Reachable && dns.Address == sample.Endpoint {
+					member.DNS = observe.BlueGreenCoordinateProbeObservation{
+						Checked: true,
+						Dialed:  dnsSample.Endpoint,
+						Check:   dns,
+					}
+				}
+			default:
+				continue
+			}
+			coordinates = observe.BlueGreenCoordinateMonitorObservation{Ran: true, Hosts: map[string]observe.BlueGreenMemberCoordinateObservation{sample.Key.Member: member}}
+		} else {
+			monitor.Hosts[sample.Key.Member] = check
+		}
+		view := newBlueGreenCoordinateLaneView(lane, discovery, monitor, coordinates, viewDeploymentID)
+		view.member = sample.Key.Member
+		view.coordinate = sample.Key.Coordinate
+		if _, ok := view.roles[sample.Key.Member]; !ok {
+			for _, prior := range members {
+				if prior.Lane != lane || prior.ObservedLabel != sample.Key.Member {
+					continue
+				}
+				if view.roles == nil {
+					view.roles = map[string]v1alpha1.BlueGreenSQLRole{}
+				}
+				role := v1alpha1.BlueGreenSQLRoleReader
+				if lane == v1alpha1.BlueGreenLaneTarget && blueGreenMemberHasHost(prior, committedBlueGreenCoordinate(s)) {
+					role = v1alpha1.BlueGreenSQLRoleWriter
+				}
+				view.roles[sample.Key.Member] = role
+				endpoints := make(map[string]string, len(view.discovery.Endpoints)+1)
+				for name, endpoint := range view.discovery.Endpoints {
+					endpoints[name] = endpoint
+				}
+				endpoints[sample.Key.Member] = prior.Endpoint
+				view.discovery.Endpoints = endpoints
+				break
+			}
+		}
+		if len(view.roles) == 0 {
+			continue
+		}
+		edgeSnapshot := s
+		if !sample.ObservedAt.IsZero() {
+			edgeSnapshot.Now = sample.ObservedAt
+		}
+		members = reduceBlueGreenCoordinateLane(edgeSnapshot, verdict.DeploymentIdentifier, members, view)
 	}
 	if promote {
 		members = promoteReadyBlueGreenCoordinates(s, verdict.DeploymentIdentifier, members)
@@ -85,8 +163,14 @@ func sqlRoleMap(writer string, readers []string) map[string]v1alpha1.BlueGreenSQ
 func reduceBlueGreenCoordinateLane(s observe.Snapshot, deploymentID string, prior []v1alpha1.BlueGreenMemberCoordinateStatus, view blueGreenCoordinateLaneView) []v1alpha1.BlueGreenMemberCoordinateStatus {
 	consumed := make(map[int]bool)
 	names := make([]string, 0, len(view.roles))
-	for name := range view.roles {
-		names = append(names, name)
+	if view.member != "" {
+		if _, ok := view.roles[view.member]; ok {
+			names = append(names, view.member)
+		}
+	} else {
+		for name := range view.roles {
+			names = append(names, name)
+		}
 	}
 	sort.Strings(names)
 
@@ -119,10 +203,21 @@ func reduceBlueGreenCoordinateLane(s observe.Snapshot, deploymentID string, prio
 			consumed[index] = true
 			previous = copyBlueGreenMemberCoordinate(prior[index])
 		}
+		candidateLost := view.coordinate == "dns" && probes.DNS.Checked && probes.DNS.Check.Address == previous.Address ||
+			view.coordinate == "discovered" && probes.Discovered.Checked && probes.Discovered.Check.Address == previous.Address
+		if hasPrevious && previous.Candidate != nil && candidateLost {
+			// DNS returned to the serving address, so the replacement candidate
+			// lost continuity even if its own independent wire just answered.
+			probes.Candidate = observe.BlueGreenCoordinateProbeObservation{
+				Checked: true,
+				Check:   observe.HostCheck{Err: "DNS resolved to the active coordinate"},
+			}
+		}
 		obs := memberObservation{
 			deploymentID:  deploymentID,
 			lane:          view.lane,
 			label:         name,
+			coordinate:    view.coordinate,
 			endpoint:      endpoint,
 			port:          port,
 			role:          view.roles[name],
@@ -132,7 +227,20 @@ func reduceBlueGreenCoordinateLane(s observe.Snapshot, deploymentID string, prio
 			probes:        probes,
 			claimed:       coordinateClaimedByCurrentMember(prior, view, name, check, port),
 		}
-		out = append(out, advanceBlueGreenMemberCoordinate(s, previous, hasPrevious, obs))
+		next := advanceBlueGreenMemberCoordinate(s, previous, hasPrevious, obs)
+		if hasPrevious && previous.ActiveCoordinate != "" && view.lane == v1alpha1.BlueGreenLaneTarget &&
+			(view.coordinate == "candidate" || view.coordinate == "discovered") {
+			// A replacement-wire sample advances its candidate and writer-open
+			// gates only; it cannot rewrite the serving coordinate's health.
+			next.Reachable = previous.Reachable
+			next.IdentityVerified = previous.IdentityVerified
+			next.AddressVerified = previous.AddressVerified
+			next.ReadOnly = previous.ReadOnly
+			next.InRecovery = previous.InRecovery
+			next.MemberHealth = copyInstanceHealthStatus(previous.MemberHealth)
+			next.AddressHealth = copyInstanceHealthStatus(previous.AddressHealth)
+		}
+		out = append(out, next)
 	}
 
 	// A live target omission advances its own gate. Partial, cached, source-lane,
@@ -152,6 +260,7 @@ type memberObservation struct {
 	deploymentID  string
 	lane          v1alpha1.BlueGreenLane
 	label         string
+	coordinate    string
 	endpoint      string
 	port          int32
 	role          v1alpha1.BlueGreenSQLRole
@@ -192,7 +301,7 @@ func seedEmptyCoordinate(s observe.Snapshot, next, previous v1alpha1.BlueGreenMe
 	next.MemberHealth = confirmedHealthyStatus(healthyThreshold, s.Now)
 	if obs.lane == v1alpha1.BlueGreenLaneTarget {
 		next.AddressHealth = confirmedHealthyStatus(healthyThreshold, s.Now)
-		next.WriterRoleGate = advanceBlueGreenWriterRoleGate(s, next.WriterRoleGate, obs.role, previous, next, obs.check, obs.checked, obs.probes)
+		next.WriterRoleGate = advanceBlueGreenWriterRoleGate(s, next.WriterRoleGate, obs.role, previous, next, obs.check, obs.checked, obs.probes, obs.coordinate)
 	}
 	stampBlueGreenCoordinateObservation(&next, previous, hasPrevious, s.Now)
 	return next
@@ -202,7 +311,8 @@ func seedEmptyCoordinate(s observe.Snapshot, next, previous v1alpha1.BlueGreenMe
 func advanceBlueGreenMemberCoordinate(s observe.Snapshot, previous v1alpha1.BlueGreenMemberCoordinateStatus, hasPrevious bool, obs memberObservation) v1alpha1.BlueGreenMemberCoordinateStatus {
 	next := restampMemberIdentity(previous, obs)
 
-	if !obs.checked {
+	if !obs.checked && !obs.probes.Active.Checked && !obs.probes.Candidate.Checked &&
+		!obs.probes.DNS.Checked && !obs.probes.Discovered.Checked {
 		stampBlueGreenCoordinateObservation(&next, previous, hasPrevious, s.Now)
 		return next
 	}
@@ -242,7 +352,7 @@ func advanceBlueGreenMemberCoordinate(s observe.Snapshot, previous v1alpha1.Blue
 
 	advanceCoordinatePhase(s, &next, previous, obs, proposal, proposalChecked, hadActive, memberReachable)
 	if obs.lane == v1alpha1.BlueGreenLaneTarget {
-		next.WriterRoleGate = advanceBlueGreenWriterRoleGate(s, next.WriterRoleGate, obs.role, previous, next, obs.check, obs.checked, obs.probes)
+		next.WriterRoleGate = advanceBlueGreenWriterRoleGate(s, next.WriterRoleGate, obs.role, previous, next, obs.check, obs.checked, obs.probes, obs.coordinate)
 	}
 	stampBlueGreenCoordinateObservation(&next, previous, hasPrevious, s.Now)
 	return next
@@ -270,7 +380,6 @@ func advanceCoordinatePhase(s observe.Snapshot, next *v1alpha1.BlueGreenMemberCo
 	if !candidateSucceeded && obs.probes.Candidate.Checked && next.Candidate != nil {
 		next.Candidate = advanceBlueGreenCoordinateCandidate(next.Candidate, obs.label, obs.endpoint, obs.probes.Candidate.Check, false, s.Now, s.MonitorInterval, unhealthyThreshold, healthyThreshold, demotionFloor)
 	}
-
 	if hadActive && next.AddressHealth.Phase == v1alpha1.HealthUnhealthy && memberReachable && obs.endpoint != "" {
 		next.ActiveCoordinate = obs.endpoint
 		next.CoordinatePhase = v1alpha1.BlueGreenCoordinateDNSFallback
@@ -290,8 +399,8 @@ func promoteReadyBlueGreenCoordinates(s observe.Snapshot, deploymentID string, m
 	roles := newBlueGreenCoordinateLaneView(
 		v1alpha1.BlueGreenLaneTarget,
 		s.BlueGreenTargetDiscovery,
-		s.BlueGreenTargetMonitor,
-		s.BlueGreenCoordinateMonitor,
+		observe.MonitorObservation{},
+		observe.BlueGreenCoordinateMonitorObservation{},
 		deploymentID,
 	).roles
 	servingGreen := s.Resource.Status.BlueGreen.Source != "" &&
@@ -360,7 +469,7 @@ func advanceMissingBlueGreenMemberCoordinate(s observe.Snapshot, previous v1alph
 	if committedWriter {
 		next.WriterRoleGate = advanceBlueGreenWriterRoleGate(
 			s, next.WriterRoleGate, v1alpha1.BlueGreenSQLRoleWriter,
-			previous, next, check, checked, view.coordinateMonitor.Hosts[next.ObservedLabel],
+			previous, next, check, checked, view.coordinateMonitor.Hosts[next.ObservedLabel], view.coordinate,
 		)
 	}
 
@@ -409,23 +518,34 @@ func advanceMissingBlueGreenCoordinateHealth(s observe.Snapshot, next *v1alpha1.
 }
 
 // advanceBlueGreenWriterRoleGate tracks writable and non-writable evidence for target writer handoff.
-func advanceBlueGreenWriterRoleGate(s observe.Snapshot, previous v1alpha1.BlueGreenWriterRoleGateStatus, role v1alpha1.BlueGreenSQLRole, prior, current v1alpha1.BlueGreenMemberCoordinateStatus, fallback observe.HostCheck, fallbackChecked bool, probes observe.BlueGreenMemberCoordinateObservation) v1alpha1.BlueGreenWriterRoleGateStatus {
+func advanceBlueGreenWriterRoleGate(s observe.Snapshot, previous v1alpha1.BlueGreenWriterRoleGateStatus, role v1alpha1.BlueGreenSQLRole, prior, current v1alpha1.BlueGreenMemberCoordinateStatus, fallback observe.HostCheck, fallbackChecked bool, probes observe.BlueGreenMemberCoordinateObservation, coordinate string) v1alpha1.BlueGreenWriterRoleGateStatus {
 	next := previous
 	// Closing evidence belongs to the active address; opening evidence belongs
 	// to the candidate when one exists.
 	active, activeChecked := blueGreenRoleProbe(prior.Port, prior.Address, fallback, fallbackChecked, probes.Active)
-	proposed, proposedChecked := blueGreenRoleProbe(current.Port, "", fallback, fallbackChecked, probes.Candidate)
+	var proposed observe.HostCheck
+	proposedChecked := false
 	if current.Candidate == nil {
 		proposed, proposedChecked = active, activeChecked
+	} else if probes.Candidate.Checked && probes.Candidate.Check.Address == current.Candidate.Address {
+		proposed, proposedChecked = probes.Candidate.Check, true
 	} else if probes.Discovered.Checked && probes.Discovered.Check.Address == current.Candidate.Address {
 		proposed, proposedChecked = probes.Discovered.Check, true
+	} else if fallbackChecked && fallback.AddressVerified && fallback.Address == current.Candidate.Address {
+		proposed, proposedChecked = fallback, true
 	}
 
 	proposedWritable := proposedChecked && targetWriterCheckWritable(current, proposed)
-	nonWritableObserved := activeChecked || current.MemberHealth.Phase == v1alpha1.HealthUnhealthy
-	nonWritable := current.MemberHealth.Phase == v1alpha1.HealthUnhealthy
+	nonWritableObserved := activeChecked
+	nonWritable := false
 	if activeChecked {
 		nonWritable = !targetWriterCheckWritable(current, active)
+	} else if coordinate == "" && current.MemberHealth.Phase == v1alpha1.HealthUnhealthy {
+		// Legacy batched observations could carry durable member health without
+		// naming one coordinate. Ordered direct edges must not count that same
+		// durable fact again for every candidate/discovered wire.
+		nonWritableObserved = true
+		nonWritable = true
 	}
 	writableObserved := proposedChecked
 	if role == v1alpha1.BlueGreenSQLRoleReader && !activeChecked {

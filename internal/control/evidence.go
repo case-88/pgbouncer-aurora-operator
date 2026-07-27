@@ -68,10 +68,10 @@ func DecideEvidence(s observe.Snapshot) EvidenceVerdict {
 	// The monitor's veto: a claimed writer whose direct check answered
 	// read-only or in recovery contradicts the claim.
 	writerVeto := func(writer string) (string, bool) {
-		if !s.Monitor.Ran || writer == "" {
+		if writer == "" {
 			return "", false
 		}
-		check, ok := s.Monitor.Hosts[writer]
+		check, _, ok := s.DirectLevels.Projected(observe.DirectLaneSource, writer, "instance")
 		if !ok || !check.Reachable {
 			return "", false
 		}
@@ -111,10 +111,8 @@ func DecideEvidence(s observe.Snapshot) EvidenceVerdict {
 	}
 	// A reachable, writable direct check on the writer is a supporting
 	// observation of its own.
-	if s.Monitor.Ran {
-		if check, ok := s.Monitor.Hosts[writer]; ok && check.Reachable && !check.ReadOnly && !check.InRecovery {
-			supports++
-		}
+	if check, _, ok := s.DirectLevels.Projected(observe.DirectLaneSource, writer, "instance"); ok && check.Reachable && !check.ReadOnly && !check.InRecovery {
+		supports++
 	}
 	if supports >= 2 {
 		verdict.Confidence = ConfidenceConfirmed

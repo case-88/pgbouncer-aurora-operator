@@ -271,6 +271,12 @@ type ObservationTriggerSource interface {
 	TakeObservationTrigger(types.NamespacedName, time.Time) ObservationTrigger
 }
 
+// ImmediateTriggerSource transfers only the scheduler-owned due RDS request.
+// Direct and fresh-SQL cadence belongs to ObservationCoordinator.
+type ImmediateTriggerSource interface {
+	TakeImmediateTrigger(types.NamespacedName, time.Time) ObservationTrigger
+}
+
 // ManagerSelfReader observes the leader manager Pod's own runtime identity.
 // It is separate from per-CR workload observation because it belongs to the
 // operator process, not the managed data plane.
@@ -287,6 +293,11 @@ type Observer struct {
 	Hosts  HostMonitor
 	RDS    ImmediateRDSObserver
 	Now    func() time.Time
+	// Coordinator owns every direct and fresh-SQL task outside Reconcile.
+	Coordinator *ObservationCoordinator
+	// ImmediateTriggers is the only scheduler observation input left in a
+	// reconcile pass; it carries due RDS immediate provenance only.
+	ImmediateTriggers ImmediateTriggerSource
 	// TargetDiscoveryGate is shared by every reconcile handled by this manager
 	// and prevents overlapping target SQL queries for one CR.
 	TargetDiscoveryGate *TargetDiscoveryGate
@@ -294,9 +305,8 @@ type Observer struct {
 	// authorizations. It is absent in unit tests and ordinary reconciles,
 	// which then carry no trigger.
 	UpgradeTriggers UpgradeTriggerSource
-	// ObservationTriggers supplies the normal or control-requested monitor
-	// cadence. It is absent in direct unit tests, where each Observe call is a
-	// deliberate monitor pass.
+	// ObservationTriggers is a compatibility field for old fixtures. Production
+	// direct and fresh-SQL cadence is coordinator-owned; batch 6 removes it.
 	ObservationTriggers ObservationTriggerSource
 	// ManagerSelf supplies the actual leader Pod image and revision facts.
 	// Observe calls it only when a campaign may start/continue or a missing
@@ -323,11 +333,8 @@ type Observer struct {
 
 // Forget releases process-local observation state for a deleted CR.
 func (o Observer) Forget(namespace, name string) {
-	if o.SQL != nil {
-		o.SQL.ForgetMetadataFunc(namespace, name)
-	}
-	if o.Hosts != nil {
-		o.Hosts.ForgetProbes(namespace, name)
+	if o.Coordinator != nil {
+		o.Coordinator.ForgetKey(types.NamespacedName{Namespace: namespace, Name: name})
 	}
 }
 
@@ -342,7 +349,7 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 		BlueGreenSwitchTimeout:       o.BlueGreenSwitchTimeout,
 		BlueGreenSwitchResumeTimeout: o.BlueGreenSwitchResumeTimeout,
 	}
-	trigger := o.observationTrigger(cr, s.Now)
+	trigger := o.immediateTrigger(cr, s.Now)
 	s.Trigger = trigger
 	if o.UpgradeTriggers != nil {
 		s.UpgradeTrigger = o.UpgradeTriggers.TakeUpgradeTrigger(types.NamespacedName{
@@ -353,120 +360,33 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 			s.Manager = s.UpgradeTrigger.Manager
 		}
 	}
-	// The durable RDS cache is available before any network lane starts. This
-	// lets an already-known green target begin its direct probe in parallel
-	// with SQL discovery and a bounded immediate RDS call.
+	// The durable RDS cache is an input to the coordinator plan and to control.
+	// RDS immediate remains a later, explicitly requested same-pass exception.
 	s.RDS = o.mergeRDSCache(cr, RDSObservation{Outcome: RDSOutcomeSkipped}, s.Now)
-	// SQL discovery and direct monitoring are independent read lanes. Monitor
-	// consumes the durable member cache from status, never this pass's discovery
-	// result, so a slow cluster endpoint cannot delay direct checks of every
-	// known instance. Ordinary RDS data is also read from that durable cache;
-	// only an already-open window can add one inline immediate observation.
-	discoveryDone := make(chan DiscoveryObservation, 1)
-	if o.SQL != nil && trigger.DiscoveryDue {
-		go func() { discoveryDone <- o.SQL.Discover(ctx, cr) }()
-	}
-	targetDiscoveryDone := make(chan DiscoveryObservation, 1)
-	targetDiscoveryStarted := false
-	target, targetAvailable := o.targetDiscoveryTarget(cr, s.RDS)
-	if o.SQL != nil && trigger.TargetDiscoveryDue && targetAvailable {
-		key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
-		if o.TargetDiscoveryGate.start(key) {
-			targetDiscoveryStarted = true
-			go func() {
-				defer o.TargetDiscoveryGate.done(key)
-				discoverer, ok := o.SQL.(TargetSQLDiscoverer)
-				if !ok {
-					targetDiscoveryDone <- DiscoveryObservation{
-						Ran:                  true,
-						DeploymentIdentifier: target.DeploymentIdentifier,
-						Err:                  "target SQL discovery is not supported",
-					}
-					return
-				}
-				targetDiscoveryDone <- discoverer.DiscoverTarget(ctx, cr, target)
-			}()
+	if o.Coordinator != nil {
+		plan := o.buildObservationPlan(cr, s.Now)
+		o.Coordinator.Sync(cr, plan)
+		capture := o.Coordinator.Capture(cr.UID, s.Now)
+		s.DirectEdges = capture.DirectEdges
+		s.DirectLevels = capture.DirectLevels
+		s.ObservationToken = capture.Token
+		s.MetadataFunc = capture.MetadataFunc
+		if capture.Discovery != nil {
+			s.Discovery = *capture.Discovery
+		}
+		if capture.TargetDiscovery != nil {
+			s.BlueGreenTargetDiscovery = *capture.TargetDiscovery
 		}
 	}
-	monitorDone := make(chan MonitorObservation, 1)
-	if o.Hosts != nil && trigger.MonitorDue {
-		go func() { monitorDone <- o.monitor(ctx, cr, trigger.MonitorScope, trigger.MonitorTargets) }()
-	}
-	metadataDone := make(chan *MetadataFuncCheck, 1)
-	metadataStarted := o.SQL != nil && o.Hosts != nil && trigger.MonitorDue
-	if metadataStarted {
-		go func() { metadataDone <- o.SQL.CheckMetadataFunc(ctx, cr) }()
-	}
-	// One green plan per pass: probeGreen and the retained-wire set below
-	// must see the same targets, or pruning would close planned wires.
-	greenPlan := planGreenProbes(cr, trigger.MonitorScope)
-	greenPlan.first = trigger.MonitorFirstTarget
-	greenDone := make(chan greenProbeResult, 1)
-	greenStarted := false
-	if o.Hosts != nil && trigger.MonitorDue {
-		if len(greenPlan.probes) > 0 {
-			greenStarted = true
-			go func() { greenDone <- o.probeGreen(ctx, cr, greenPlan) }()
-		}
-	}
-	if o.SQL != nil && trigger.DiscoveryDue {
-		s.Discovery = <-discoveryDone
-		s.Discovery.Source = DiscoverySourceLive
-		if s.Discovery.Err == "" {
-			s.Discovery.ObservedAt = s.Now
-		}
-	}
-	if o.SQL == nil || !trigger.DiscoveryDue {
+	if s.Discovery.Source != DiscoverySourceLive {
 		s.Discovery = o.mergeDiscoveryCache(cr, s.Discovery, s.Now)
 	}
-	if targetDiscoveryStarted {
-		s.BlueGreenTargetDiscovery = <-targetDiscoveryDone
-		s.BlueGreenTargetDiscovery.Source = DiscoverySourceLive
-		if s.BlueGreenTargetDiscovery.DeploymentIdentifier == "" {
-			s.BlueGreenTargetDiscovery.DeploymentIdentifier = target.DeploymentIdentifier
-		}
-		if s.BlueGreenTargetDiscovery.Err == "" {
-			s.BlueGreenTargetDiscovery.ObservedAt = s.Now
-		}
-	} else {
+	if s.BlueGreenTargetDiscovery.Source != DiscoverySourceLive {
 		s.BlueGreenTargetDiscovery = o.mergeTargetDiscoveryCache(
 			cr,
 			s.BlueGreenTargetDiscovery,
 			targetDiscoveryIdentifier(cr, s.RDS),
 		)
-	}
-	// The synchronous RDS lane runs only from control's one-shot request.
-	// Merely having an open window never spends AWS calls.
-	if o.RDS != nil && trigger.RDSImmediate != RDSImmediateNone {
-		s, _ = o.ObserveImmediate(ctx, cr, s, RDSImmediateLaneRequest{
-			ObservationLaneRequest: ObservationLaneRequest{NotBefore: s.Now},
-			Scope:                  trigger.RDSImmediate,
-			Reason:                 trigger.RDSImmediateReason,
-			Target:                 trigger.RDSImmediateTarget,
-		})
-	}
-	if o.Hosts != nil && trigger.MonitorDue {
-		s.SourceMonitor = <-monitorDone
-		var green greenProbeResult
-		if greenStarted {
-			green = <-greenDone
-		} else if late := planGreenProbes(cr, trigger.MonitorScope); len(late.probes) > 0 {
-			// A first immediate observation may supply green coordinates that did
-			// not exist when the parallel lanes started.
-			greenPlan = late
-			greenPlan.first = trigger.MonitorFirstTarget
-			green = o.probeGreen(ctx, cr, greenPlan)
-		}
-		s.BlueGreenTargetMonitor = green.Monitor
-		s.BlueGreenCoordinateMonitor = green.Coordinates
-		// Metadata has its own fresh connection and starts beside direct
-		// monitoring; the snapshot still joins both facts in this pass.
-		if metadataStarted {
-			s.SourceMonitor.MetadataFunc = <-metadataDone
-		}
-		s.Monitor = copyMonitorObservation(s.SourceMonitor)
-		mergeMonitorObservation(&s.Monitor, s.BlueGreenTargetMonitor)
-		o.Hosts.PruneProbes(cr, retainedProbeTargets(cr, greenPlan, green, o.rdsCacheFresh(cr, s.Now)))
 	}
 	if o.Client != nil {
 		// Reader admission compares a candidate with the published host list,
@@ -499,6 +419,20 @@ func (o Observer) Observe(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (Sn
 	return s, nil
 }
 
+// Ack releases only capture facts already protected by a durable checkpoint.
+func (o Observer) Ack(uid types.UID, token ObservationToken) {
+	if o.Coordinator != nil {
+		o.Coordinator.Ack(uid, token)
+	}
+}
+
+// Arm gives future direct/discovery work back to the coordinator.
+func (o Observer) Arm(uid types.UID, request ObservationRequest) {
+	if o.Coordinator != nil {
+		o.Coordinator.Arm(uid, request)
+	}
+}
+
 // ObserveImmediate coalesces a due control request with reader admission and
 // adds at most one ticketed RDS answer to the current pass.
 func (o Observer) ObserveImmediate(
@@ -512,8 +446,16 @@ func (o Observer) ObserveImmediate(
 	}
 	controlDue := !control.NotBefore.IsZero() && !control.NotBefore.After(s.Now)
 	request := RDSImmediateLaneRequest{}
+	if s.Trigger.RDSImmediate != RDSImmediateNone {
+		request = RDSImmediateLaneRequest{
+			ObservationLaneRequest: ObservationLaneRequest{NotBefore: s.Now},
+			Scope:                  s.Trigger.RDSImmediate,
+			Reason:                 s.Trigger.RDSImmediateReason,
+			Target:                 s.Trigger.RDSImmediateTarget,
+		}
+	}
 	if controlDue {
-		request = control
+		request = request.Merge(control)
 	}
 	if s.ReaderAdmissionDue {
 		request = request.Merge(RDSImmediateLaneRequest{
@@ -541,11 +483,11 @@ func (o Observer) ObserveImmediate(
 	return s, true
 }
 
-func (o Observer) observationTrigger(cr *v1alpha1.PgBouncerAurora, now time.Time) ObservationTrigger {
-	if o.ObservationTriggers == nil {
-		return ObservationTrigger{DiscoveryDue: true, MonitorDue: true}
+func (o Observer) immediateTrigger(cr *v1alpha1.PgBouncerAurora, now time.Time) ObservationTrigger {
+	if o.ImmediateTriggers == nil {
+		return ObservationTrigger{}
 	}
-	return o.ObservationTriggers.TakeObservationTrigger(types.NamespacedName{
+	return o.ImmediateTriggers.TakeImmediateTrigger(types.NamespacedName{
 		Namespace: cr.Namespace,
 		Name:      cr.Name,
 	}, now)
@@ -567,7 +509,7 @@ func copyStringMap(in map[string]string) map[string]string {
 // discovery member only; runtime merges it with any control request before one
 // shared current-pass call.
 func readerAdmissionNeedsImmediate(s Snapshot) bool {
-	if s.Published.Err != "" || !s.Discovery.DiscoveryLive() || !s.Monitor.Ran {
+	if s.Published.Err != "" || !s.Discovery.DiscoveryLive() {
 		return false
 	}
 	if s.RDS.Outcome != RDSOutcomeBusy && s.RDS.Outcome != RDSOutcomeSkipped {
@@ -584,7 +526,7 @@ func readerAdmissionNeedsImmediate(s Snapshot) bool {
 		if published[name] || s.Discovery.Endpoints[name] == "" {
 			continue
 		}
-		check, ok := s.Monitor.Hosts[name]
+		check, _, ok := s.DirectLevels.Projected(DirectLaneSource, name, "instance")
 		if ok && check.Reachable && (check.ReadOnly || check.InRecovery) {
 			return true
 		}
@@ -1093,7 +1035,7 @@ func (o Observer) buildObservationPlan(cr *v1alpha1.PgBouncerAurora, now time.Ti
 		if failoverOpen && (member == cr.Status.Failover.OldWriter || member == cr.Status.Failover.NewWriter) {
 			priority = 1
 		}
-		add("source", member, "instance", endpoint, sourcePort, priority)
+		add(DirectLaneSource, member, "instance", endpoint, sourcePort, priority)
 	}
 
 	green := planGreenProbes(cr, MonitorScopeFull)
@@ -1103,9 +1045,9 @@ func (o Observer) buildObservationPlan(cr *v1alpha1.PgBouncerAurora, now time.Ti
 		if member == writer && blueGreenOpen {
 			priority = 1
 		}
-		add("target", member, "active", coordinates.ip, green.port, priority)
-		add("target", member, "candidate", coordinates.candidate, green.port, priority)
-		add("target", member, "dns", coordinates.dns, green.port, priority)
+		add(DirectLaneTarget, member, "active", coordinates.ip, green.port, priority)
+		add(DirectLaneTarget, member, "candidate", coordinates.candidate, green.port, priority)
+		add(DirectLaneTarget, member, "dns", coordinates.dns, green.port, priority)
 	}
 
 	if cr.Status.BlueGreen.Phase == v1alpha1.BlueGreenSettling {
@@ -1113,8 +1055,8 @@ func (o Observer) buildObservationPlan(cr *v1alpha1.PgBouncerAurora, now time.Ti
 		if port <= 0 {
 			port = 5432
 		}
-		add("handoff", "cluster:writer", "cluster", ClusterEndpoint(spec.ClusterName, "cluster", spec.EndpointDomain), port, 1)
-		add("handoff", "cluster:reader", "cluster-ro", ClusterEndpoint(spec.ClusterName, "cluster-ro", spec.EndpointDomain), port, 1)
+		add(DirectLaneHandoff, "cluster:writer", "cluster", ClusterEndpoint(spec.ClusterName, "cluster", spec.EndpointDomain), port, 1)
+		add(DirectLaneHandoff, "cluster:reader", "cluster-ro", ClusterEndpoint(spec.ClusterName, "cluster-ro", spec.EndpointDomain), port, 1)
 	}
 
 	sort.Slice(plan.Direct, func(i, j int) bool {
@@ -1598,6 +1540,16 @@ type Snapshot struct {
 	// Manager is the leader manager Pod fact used only for agent-image
 	// defaulting and campaign safety. It is never a topology input.
 	Manager ManagerSelfObservation
+
+	// DirectEdges advance bounded counters exactly once; DirectLevels answer
+	// current-state predicates. ObservationToken is acknowledged only after
+	// SaveControlCheckpoint succeeds.
+	DirectEdges      []DirectSample
+	DirectLevels     DirectLevelView
+	ObservationToken ObservationToken
+	// MetadataFunc is the independent fresh-SQL result. It is not coupled to
+	// whether any direct-monitor sample completed in this capture.
+	MetadataFunc *MetadataFuncCheck
 
 	Discovery DiscoveryObservation
 	// BlueGreenTargetDiscovery is independent of the source Discovery. Its

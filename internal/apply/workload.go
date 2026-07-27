@@ -31,10 +31,10 @@ const (
 	deploymentRenderAnnotation   = "pgbouncer-aurora.io/workload-render-hash"
 )
 
-// ApplyResult is the semantic outcome of one Deployment apply. Logging consumes
+// DeploymentApplyResult is the semantic outcome of one Deployment apply. Logging consumes
 // this result only after a successful write; it never re-reads Kubernetes or
 // re-interprets a merge patch to decide whether a change happened.
-type ApplyResult struct {
+type DeploymentApplyResult struct {
 	Created          bool
 	Patched          bool
 	RenderChanged    bool
@@ -142,8 +142,8 @@ func ensureDeployment(
 	c client.Client,
 	cr *v1alpha1.PgBouncerAurora,
 	desired *appsv1.Deployment,
-) (ApplyResult, error) {
-	result := ApplyResult{
+) (DeploymentApplyResult, error) {
+	result := DeploymentApplyResult{
 		Deployment:     desired.Name,
 		Role:           desired.Labels[LabelRole],
 		Replicas:       deploymentReplicas(desired.Spec.Replicas),
@@ -215,7 +215,7 @@ func ensureDeployment(
 	return result, nil
 }
 
-func logDeploymentApply(ctx context.Context, crName string, result ApplyResult) {
+func logDeploymentApply(ctx context.Context, crName string, result DeploymentApplyResult) {
 	if !result.Patched || !result.RenderChanged || len(result.ChangedFields) == 0 {
 		return
 	}

@@ -108,8 +108,13 @@ func changeGreenWriter(s observe.Snapshot, roles blueGreenRoles, verdict BlueGre
 // serveGreen finishes every pending apply command before it may return traffic
 // to the source names.
 func serveGreen(s observe.Snapshot, health HealthVerdict, roles blueGreenRoles, verdict BlueGreenVerdict, signals blueGreenSignals) BlueGreenVerdict {
-	if verdict.BlockedReason != "" && (s.BlueGreenTargetMonitor.Ran || s.BlueGreenCoordinateMonitor.Ran) {
-		verdict.BlockedReason = ""
+	if verdict.BlockedReason != "" {
+		for _, sample := range s.DirectEdges {
+			if sample.Key.Lane == observe.DirectLaneTarget {
+				verdict.BlockedReason = ""
+				break
+			}
+		}
 	}
 	verdict.Reader = chooseGreenReaders(s, roles, verdict.Coordinates)
 	acked := roleWorkloadConverged(s.Published.Writer, s.Workloads.Writer)
@@ -580,26 +585,14 @@ func targetWriterWritableNowAt(s observe.Snapshot, member v1alpha1.BlueGreenMemb
 	if coordinate == "" {
 		return false
 	}
-	if probes, found := s.BlueGreenCoordinateMonitor.Hosts[member.ObservedLabel]; found {
-		for _, probe := range []observe.BlueGreenCoordinateProbeObservation{
-			probes.Active,
-			probes.Candidate,
-			probes.Discovered,
-			probes.DNS,
-		} {
-			if probe.Checked && probe.Dialed == coordinate {
-				return targetWriterCheckWritable(member, probe.Check)
-			}
+	for _, slot := range []string{"active", "candidate", "discovered", "dns"} {
+		check, sample, ok := s.DirectLevels.Projected(observe.DirectLaneTarget, member.ObservedLabel, slot)
+		if !ok || (sample.Endpoint != coordinate && check.Address != coordinate) {
+			continue
 		}
+		return targetWriterCheckWritable(member, check)
 	}
-	if !s.BlueGreenTargetMonitor.Ran {
-		return false
-	}
-	check, ok := s.BlueGreenTargetMonitor.Hosts[member.ObservedLabel]
-	if !ok || (coordinate != member.Endpoint && check.Address != coordinate) {
-		return false
-	}
-	return targetWriterCheckWritable(member, check)
+	return false
 }
 
 // writable is the one writer-role fact: the host answered, accepts writes,
@@ -747,9 +740,11 @@ func holdReaderRoute(s observe.Snapshot) RoleTarget {
 // probe layer already rejects a mismatched answerer (hostCheckFromProbe
 // returns it unreachable), so Reachable itself proves the identity.
 func greenWriterOpenNow(s observe.Snapshot, greenWriter string) bool {
-	if !s.BlueGreenTargetMonitor.Ran {
-		return false
+	for _, slot := range []string{"active", "candidate", "discovered", "dns"} {
+		check, _, ok := s.DirectLevels.Projected(observe.DirectLaneTarget, greenWriter, slot)
+		if ok && writable(check) {
+			return true
+		}
 	}
-	check, ok := s.BlueGreenTargetMonitor.Hosts[greenWriter]
-	return ok && writable(check)
+	return false
 }

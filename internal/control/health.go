@@ -39,18 +39,23 @@ func DecideHealth(s observe.Snapshot) HealthVerdict {
 		}
 	}
 	verdict := HealthVerdict{Status: prior}
-	if !s.Monitor.Ran {
-		return verdict
-	}
-
 	unhealthyThreshold, healthyThreshold := healthPolicy(s)
 	demotionFloor := unhealthyAfter(s)
 	recoveryFloor := healthyAfter(s)
-	for name, check := range s.Monitor.Hosts {
-		previous := prior[name]
-		next := advanceHealth(previous, check.Reachable, unhealthyThreshold, healthyThreshold, demotionFloor, recoveryFloor, s.Now)
-		if healthStateChanged(previous, next) || shouldRefreshHealthTimestamp(previous.LastObservedAt, s.Now, s.MonitorInterval) {
-			observedAt := metav1.NewTime(s.Now)
+	for _, sample := range s.DirectEdges {
+		if sample.Key.Lane != observe.DirectLaneSource || sample.Key.Coordinate != "instance" {
+			continue
+		}
+		observedAt := sample.ObservedAt
+		if observedAt.IsZero() {
+			observedAt = s.Now
+		}
+		name := sample.Key.Member
+		check := sample.ProjectedCheck()
+		previous := verdict.Status[name]
+		next := advanceHealth(previous, check.Reachable, unhealthyThreshold, healthyThreshold, demotionFloor, recoveryFloor, observedAt)
+		if healthStateChanged(previous, next) || shouldRefreshHealthTimestamp(previous.LastObservedAt, observedAt, s.MonitorInterval) {
+			observedAt := metav1.NewTime(observedAt)
 			next.LastObservedAt = &observedAt
 		}
 		verdict.Status[name] = next

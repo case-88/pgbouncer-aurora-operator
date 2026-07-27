@@ -143,6 +143,37 @@ func run(cfg Config) error {
 		WatchNames:        managedNames,
 	}
 	probePool := observe.NewProbePool(cfg.MonitorConnReuse, cfg.MonitorConnLifetime)
+	hosts := &observe.HostChecks{
+		Client:  manager.GetClient(),
+		Timeout: cfg.MonitorTimeout,
+		Workers: cfg.MonitorWorkersPerCR,
+		Pool:    probePool,
+	}
+	sqlDiscovery := &observe.SQLDiscovery{
+		Client:                       manager.GetClient(),
+		Timeout:                      cfg.DiscoveryTimeout,
+		MetadataTimeout:              cfg.MetadataFuncTimeout,
+		MetadataFuncPreparedInterval: cfg.MetadataFuncPreparedInterval,
+		MetadataFuncWindowInterval:   cfg.MetadataFuncWindowInterval,
+		MetadataFuncIdleInterval:     cfg.MetadataFuncIdleInterval,
+	}
+	coordinator := observe.NewObservationCoordinator(observe.CoordinatorOptions{
+		DirectWorkers:                cfg.MonitorWorkersPerCR,
+		SQLWorkers:                   1,
+		MonitorInterval:              cfg.MonitorInterval,
+		MonitorTimeout:               cfg.MonitorTimeout,
+		DiscoveryInterval:            cfg.DiscoveryInterval,
+		DiscoveryTimeout:             cfg.DiscoveryTimeout,
+		MetadataFuncPreparedInterval: cfg.MetadataFuncPreparedInterval,
+		MetadataFuncWindowInterval:   cfg.MetadataFuncWindowInterval,
+		MetadataFuncIdleInterval:     cfg.MetadataFuncIdleInterval,
+		MetadataFuncTimeout:          cfg.MetadataFuncTimeout,
+		Clock:                        time.Now,
+		EventSink:                    scheduler.OfferObservation,
+		Hosts:                        hosts,
+		SQL:                          sqlDiscovery,
+	})
+	scheduler.Coordinator = coordinator
 	reconciler := &appruntime.Reconciler{
 		Client:                manager.GetClient(),
 		ApplyClient:           directClient,
@@ -151,23 +182,11 @@ func run(cfg Config) error {
 		Claims:                claims,
 		StatusRefreshInterval: cfg.StatusRefreshInterval,
 		Observer: observe.Observer{
-			Client: directClient,
-			SQL: &observe.SQLDiscovery{
-				Client:                       manager.GetClient(),
-				Timeout:                      cfg.DiscoveryTimeout,
-				MetadataTimeout:              cfg.MetadataFuncTimeout,
-				MetadataFuncPreparedInterval: cfg.MetadataFuncPreparedInterval,
-				MetadataFuncWindowInterval:   cfg.MetadataFuncWindowInterval,
-				MetadataFuncIdleInterval:     cfg.MetadataFuncIdleInterval,
-			},
-			TargetDiscoveryGate: observe.NewTargetDiscoveryGate(),
-			Hosts: observe.HostChecks{
-				Client:  manager.GetClient(),
-				Timeout: cfg.MonitorTimeout,
-				Workers: cfg.MonitorWorkersPerCR,
-				Pool:    probePool,
-			},
+			Client:                       directClient,
+			SQL:                          sqlDiscovery,
+			Hosts:                        hosts,
 			RDS:                          rdsDiscovery,
+			Coordinator:                  coordinator,
 			Now:                          time.Now,
 			DiscoveryInterval:            cfg.DiscoveryInterval,
 			MonitorInterval:              cfg.MonitorInterval,
@@ -176,7 +195,7 @@ func run(cfg Config) error {
 			RDSRefreshInterval:           cfg.RDSRefreshInterval,
 			RDSBlueGreenInterval:         cfg.RDSBlueGreenInterval,
 			UpgradeTriggers:              scheduler,
-			ObservationTriggers:          scheduler,
+			ImmediateTriggers:            scheduler,
 			ManagerSelf:                  managerSelf,
 		},
 		Scheduler: scheduler,

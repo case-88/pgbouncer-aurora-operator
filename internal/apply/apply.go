@@ -31,11 +31,16 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/logging"
 )
 
-// Apply runs the Decision's ordered steps and returns any plumbing error.
-func Apply(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, decision control.Decision) error {
+// ApplyResult separates the durable observation checkpoint from later side effects.
+type ApplyResult struct {
+	CheckpointSaved bool
+}
+
+// Apply runs the Decision's ordered steps and reports whether the observation token is checkpoint-safe.
+func Apply(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, decision control.Decision) (result ApplyResult, err error) {
 	if decision.Workloads.EnsureBase || decision.Writer.Publish || decision.Reader.Publish {
 		if _, err := validatePgBouncerConfig(cr); err != nil {
-			return err
+			return result, err
 		}
 	}
 	// 1. Checkpoint the durable phase and window facts before any side effect. If the
@@ -43,8 +48,9 @@ func Apply(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, d
 	//    the open window and re-issues the payload it owes (never a reload
 	//    where a hold was owed). Deduped, so steady passes write nothing.
 	if err := SaveControlCheckpoint(ctx, c, cr, decision.Checkpoint); err != nil {
-		return err
+		return result, err
 	}
+	result.CheckpointSaved = true
 	logging.Emit(log.FromContext(ctx), decision.CheckpointEvents)
 
 	// 2. Converge the fixed workload shape, then apply any independently
@@ -52,27 +58,26 @@ func Apply(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, d
 	// Deployment's agent images.
 	if decision.Workloads.EnsureBase {
 		if err := EnsureBaseWorkloads(ctx, c, cr, decision.Workloads); err != nil {
-			return err
+			return result, err
 		}
 	}
 	if decision.Workloads.Writer.SetAgentImages || decision.Workloads.Reader.SetAgentImages {
 		if err := PatchAgentImages(ctx, c, cr, decision.Workloads); err != nil {
-			return err
+			return result, err
 		}
 	}
 
 	// 3. Publish the role payloads.
 	var writerReport, readerReport PublishReport
-	var err error
 	if decision.Writer.Publish {
 		if writerReport, err = PublishDesired(ctx, c, cr, decision.Writer.Desired, decision.Now); err != nil {
-			return err
+			return result, err
 		}
 		emitRoutingPublish(ctx, decision.Writer.Desired, writerReport)
 	}
 	if decision.Reader.Publish {
 		if readerReport, err = PublishDesired(ctx, c, cr, decision.Reader.Desired, decision.Now); err != nil {
-			return err
+			return result, err
 		}
 		emitRoutingPublish(ctx, decision.Reader.Desired, readerReport)
 	}
@@ -80,15 +85,15 @@ func Apply(ctx context.Context, c client.Client, cr *v1alpha1.PgBouncerAurora, d
 	// 4. Reclaim stuck Pods: delete the agents that did not converge within
 	//    T2 (their replacements boot from init on the current generation).
 	if err := ReclaimPods(ctx, c, cr, decision.ReclaimPods); err != nil {
-		return err
+		return result, err
 	}
 
 	// 5. Write the full projection with the published generations stamped.
 	if err := SaveAppliedStatus(ctx, c, cr, decision.Report, writerReport, readerReport); err != nil {
-		return err
+		return result, err
 	}
 	logging.Emit(log.FromContext(ctx), decision.Events)
-	return nil
+	return result, nil
 }
 
 func emitRoutingPublish(ctx context.Context, desired contract.Desired, report PublishReport) {

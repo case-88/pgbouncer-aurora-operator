@@ -5,6 +5,7 @@ package observe
 import (
 	"context"
 	"errors"
+	"maps"
 	"reflect"
 	"strings"
 	"sync"
@@ -144,6 +145,12 @@ type oneShotObservationTrigger struct {
 }
 
 func (s *oneShotObservationTrigger) TakeObservationTrigger(types.NamespacedName, time.Time) ObservationTrigger {
+	trigger := s.trigger
+	s.trigger = ObservationTrigger{}
+	return trigger
+}
+
+func (s *oneShotObservationTrigger) TakeImmediateTrigger(types.NamespacedName, time.Time) ObservationTrigger {
 	trigger := s.trigger
 	s.trigger = ObservationTrigger{}
 	return trigger
@@ -300,100 +307,147 @@ func cachedMonitorResource() *v1alpha1.PgBouncerAurora {
 	}
 }
 
-func TestObserveStartsCachedMonitorBeforeSlowDiscoveryCompletes(t *testing.T) {
+func TestCoordinatorDirectResultDoesNotWaitForDiscovery(t *testing.T) {
+	uid := types.UID("uid-direct-before-discovery")
+	discoveryStarted := make(chan struct{})
 	releaseDiscovery := make(chan struct{})
-	monitor := &recordingMonitor{started: make(chan struct{})}
-	observer := Observer{
-		SQL:                 blockingDiscoverer{started: make(chan struct{}), release: releaseDiscovery},
-		Hosts:               monitor,
-		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{DiscoveryDue: true, MonitorDue: true}},
-		Now:                 func() time.Time { return time.Unix(1752300000, 0) },
-	}
-	done := make(chan error, 1)
-	go func() {
-		_, err := observer.Observe(context.Background(), cachedMonitorResource())
-		done <- err
-	}()
-
-	select {
-	case <-monitor.started:
-		if got := monitor.endpoints["db-old"]; got != "db-old.example" {
-			t.Fatalf("monitor must use durable cache endpoint, got %q", got)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("monitor waited for slow SQL discovery")
+	coordinator := NewObservationCoordinator(CoordinatorOptions{
+		DirectWorkers: 1,
+		SQLWorkers:    1,
+		DirectExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, DirectSubscription) HostCheck {
+			return HostCheck{Reachable: true, Identity: "db-old", Address: "192.0.2.10", Port: 5432}
+		},
+		SourceDiscoveryExecutor: func(context.Context, *v1alpha1.PgBouncerAurora) DiscoveryObservation {
+			close(discoveryStarted)
+			<-releaseDiscovery
+			return DiscoveryObservation{Ran: true, Writer: "db-new"}
+		},
+	})
+	startCoordinatorTest(t, coordinator)
+	cr := cachedMonitorResource()
+	cr.UID = uid
+	key := DirectSubscriptionKey{Lane: DirectLaneSource, Member: "db-old", Coordinate: "instance"}
+	coordinator.Sync(cr, ObservationPlan{Revision: 1, SourceDiscovery: true, Direct: []DirectSubscription{{
+		Key: key, Endpoint: "db-old.example", Port: 5432, Cadence: time.Hour, Revision: 1,
+	}}})
+	<-discoveryStarted
+	capture := waitCoordinatorCapture(t, coordinator, uid, func(capture ObservationCapture) bool {
+		_, ok := capture.DirectLevels.Sample(DirectLaneSource, "db-old", "instance")
+		return ok
+	})
+	if capture.Discovery != nil || len(capture.DirectEdges) != 1 || capture.DirectEdges[0].Key != key {
+		t.Fatalf("blocked discovery joined the direct result: %#v", capture)
 	}
 	close(releaseDiscovery)
-	if err := <-done; err != nil {
-		t.Fatalf("observe: %v", err)
-	}
 }
 
-func TestObserveStartsMetadataBesideMonitor(t *testing.T) {
-	releaseMonitor := make(chan struct{})
-	releaseMetadata := make(chan struct{})
-	monitor := &recordingMonitor{started: make(chan struct{}), release: releaseMonitor}
-	metadata := blockingMetadataDiscovery{started: make(chan struct{}), release: releaseMetadata}
-	observer := Observer{
-		SQL:                 metadata,
-		Hosts:               monitor,
-		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{MonitorDue: true}},
-		Now:                 func() time.Time { return time.Unix(1752300000, 0) },
+// Observe is a capture boundary, not an I/O boundary. Completed coordinator
+// facts are assembled into one Snapshot without another PostgreSQL call.
+func TestObserveCapturesCoordinatorWithoutPostgreSQLIO(t *testing.T) {
+	now := time.Unix(1_752_300_000, 0)
+	uid := types.UID("uid-capture-only")
+	var mu sync.Mutex
+	calls := map[string]int{}
+	record := func(lane string) {
+		mu.Lock()
+		calls[lane]++
+		mu.Unlock()
 	}
-	done := make(chan error, 1)
-	go func() {
-		_, err := observer.Observe(context.Background(), cachedMonitorResource())
-		done <- err
-	}()
+	coordinator := NewObservationCoordinator(CoordinatorOptions{
+		DirectWorkers: 2,
+		SQLWorkers:    3,
+		Clock:         func() time.Time { return now },
+		DirectExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, DirectSubscription) HostCheck {
+			record("direct")
+			return HostCheck{Reachable: true, Identity: "db-old", Address: "192.0.2.10", Port: 5432}
+		},
+		SourceDiscoveryExecutor: func(context.Context, *v1alpha1.PgBouncerAurora) DiscoveryObservation {
+			record("source")
+			return DiscoveryObservation{Ran: true, Writer: "db-old", Endpoints: map[string]string{"db-old": "db-old.example"}, Port: 5432}
+		},
+		TargetDiscoveryExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, TargetDiscoveryTarget) DiscoveryObservation {
+			record("target")
+			return DiscoveryObservation{Ran: true, DeploymentIdentifier: "bgd-capture", Writer: "green-writer", Endpoints: map[string]string{"green-writer": "green-writer.example"}, Port: 5432}
+		},
+		MetadataFuncExecutor: func(context.Context, *v1alpha1.PgBouncerAurora) *MetadataFuncCheck {
+			record("metadata")
+			return &MetadataFuncCheck{Checked: true, Capable: true, Status: "SWITCHOVER_INITIATED"}
+		},
+	})
+	startCoordinatorTest(t, coordinator)
+	cr := cachedMonitorResource()
+	cr.UID = uid
+	cr.Spec.Discovery.ClusterName = "sample"
+	cr.Status.BlueGreen.Phase = v1alpha1.BlueGreenPrepared
+	cr.Status.BlueGreen.DeploymentIdentifier = "bgd-capture"
+	cr.Status.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
+		DeploymentIdentifier: "bgd-capture",
+		TargetEndpoint:       "green.cluster.example",
+		TargetPort:           5432,
+	}
+	observer := Observer{Coordinator: coordinator, Now: func() time.Time { return now }}
+	coordinator.Sync(cr, observer.buildObservationPlan(cr, now))
+	want := waitCoordinatorCapture(t, coordinator, uid, func(capture ObservationCapture) bool {
+		return len(capture.DirectEdges) > 0 && capture.Discovery != nil &&
+			capture.TargetDiscovery != nil && capture.MetadataFunc != nil
+	})
+	mu.Lock()
+	before := maps.Clone(calls)
+	mu.Unlock()
 
-	<-monitor.started
-	select {
-	case <-metadata.started:
-		close(releaseMonitor)
-		close(releaseMetadata)
-		if err := <-done; err != nil {
-			t.Fatalf("observe: %v", err)
-		}
-	case <-time.After(100 * time.Millisecond):
-		close(releaseMonitor)
-		<-metadata.started
-		close(releaseMetadata)
-		<-done
-		t.Fatal("metadata started only after the monitor completed")
+	snapshot, err := observer.Observe(context.Background(), cr)
+	if err != nil {
+		t.Fatalf("observe capture: %v", err)
+	}
+	mu.Lock()
+	after := maps.Clone(calls)
+	mu.Unlock()
+	if !reflect.DeepEqual(after, before) {
+		t.Fatalf("Observe started PostgreSQL I/O: before=%v after=%v", before, after)
+	}
+	if !reflect.DeepEqual(snapshot.DirectEdges, want.DirectEdges) ||
+		snapshot.ObservationToken != want.Token || snapshot.Discovery.Source != DiscoverySourceLive ||
+		snapshot.BlueGreenTargetDiscovery.Source != DiscoverySourceLive || snapshot.MetadataFunc == nil {
+		t.Fatalf("coordinator capture was not assembled intact: snapshot=%#v capture=%#v", snapshot, want)
 	}
 }
 
 func TestObservationTriggerPreventsOverlappingDiscoveryForOneCR(t *testing.T) {
 	releaseDiscovery := make(chan struct{})
 	discoveryStarted := make(chan struct{})
-	triggers := &oneShotObservationTrigger{trigger: ObservationTrigger{DiscoveryDue: true}}
-	observer := Observer{
-		SQL:                 blockingDiscoverer{started: discoveryStarted, release: releaseDiscovery},
-		ObservationTriggers: triggers,
-		Now:                 func() time.Time { return time.Unix(1752300000, 0) },
-	}
-	firstDone := make(chan error, 1)
-	go func() {
-		_, err := observer.Observe(context.Background(), cachedMonitorResource())
-		firstDone <- err
-	}()
-	select {
-	case <-discoveryStarted:
-	case <-time.After(time.Second):
-		t.Fatal("first discovery did not start")
-	}
-
-	second, err := observer.Observe(context.Background(), cachedMonitorResource())
-	if err != nil {
-		t.Fatalf("second observe: %v", err)
-	}
-	if second.Discovery.DiscoveryAttemptedLive() {
-		t.Fatalf("consumed one-shot trigger started an overlapping discovery: %+v", second.Discovery)
+	var mu sync.Mutex
+	calls := 0
+	coordinator := NewObservationCoordinator(CoordinatorOptions{
+		SQLWorkers: 2,
+		SourceDiscoveryExecutor: func(context.Context, *v1alpha1.PgBouncerAurora) DiscoveryObservation {
+			mu.Lock()
+			calls++
+			if calls == 1 {
+				close(discoveryStarted)
+			}
+			mu.Unlock()
+			<-releaseDiscovery
+			return DiscoveryObservation{Ran: true, Writer: "db-old"}
+		},
+	})
+	startCoordinatorTest(t, coordinator)
+	cr := cachedMonitorResource()
+	cr.UID = "uid-source-inflight"
+	plan := ObservationPlan{Revision: 1, SourceDiscovery: true}
+	coordinator.Sync(cr, plan)
+	<-discoveryStarted
+	coordinator.Sync(cr, plan)
+	time.Sleep(20 * time.Millisecond)
+	mu.Lock()
+	gotCalls := calls
+	mu.Unlock()
+	if gotCalls != 1 {
+		t.Fatalf("source discovery calls while in flight = %d, want 1", gotCalls)
 	}
 	close(releaseDiscovery)
-	if err := <-firstDone; err != nil {
-		t.Fatalf("first observe: %v", err)
-	}
+	waitCoordinatorCapture(t, coordinator, cr.UID, func(capture ObservationCapture) bool {
+		return capture.Discovery != nil
+	})
 }
 
 func TestObserveRunsIndependentTargetDiscoveryFromDurableRDSEndpoints(t *testing.T) {
@@ -410,31 +464,31 @@ func TestObserveRunsIndependentTargetDiscoveryFromDurableRDSEndpoints(t *testing
 		TargetReaderEndpoint:    "cluster-green.cluster-ro-example",
 		TargetPort:              5432,
 	}
+	cr.UID = "uid-target-rds"
 	discovery := &targetRecordingDiscoverer{}
-	observer := Observer{
-		SQL: discovery,
-		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{
-			TargetDiscoveryDue: true,
-		}},
-		Now:                  func() time.Time { return now },
-		RDSBlueGreenInterval: 15 * time.Minute,
-	}
-
-	snapshot, err := observer.Observe(context.Background(), cr)
-	if err != nil {
-		t.Fatalf("observe: %v", err)
-	}
+	observer := Observer{Now: func() time.Time { return now }, RDSBlueGreenInterval: 15 * time.Minute}
+	plan := observer.buildObservationPlan(cr, now)
+	coordinator := NewObservationCoordinator(CoordinatorOptions{
+		SQLWorkers: 1,
+		TargetDiscoveryExecutor: func(ctx context.Context, resource *v1alpha1.PgBouncerAurora, target TargetDiscoveryTarget) DiscoveryObservation {
+			return discovery.DiscoverTarget(ctx, resource, target)
+		},
+	})
+	startCoordinatorTest(t, coordinator)
+	coordinator.Sync(cr, plan)
+	capture := waitCoordinatorCapture(t, coordinator, cr.UID, func(capture ObservationCapture) bool {
+		return capture.TargetDiscovery != nil
+	})
 	if discovery.calls != 1 || discovery.target.DeploymentIdentifier != "bgd-target-1" {
 		t.Fatalf("target discovery request = calls %d target %+v", discovery.calls, discovery.target)
 	}
 	if discovery.target.WriterEndpoint != "cluster-green.cluster-example" {
 		t.Fatalf("target endpoints = %+v", discovery.target)
 	}
-	got := snapshot.BlueGreenTargetDiscovery
+	got := *capture.TargetDiscovery
 	if !got.DiscoveryLive() || got.Writer != "green-writer" {
 		t.Fatalf("independent target discovery = %+v", got)
 	}
-	plan := observer.buildObservationPlan(cr, now)
 	if plan.TargetDiscovery == nil || plan.TargetDiscovery.DeploymentIdentifier != "bgd-target-1" ||
 		plan.TargetDiscovery.WriterEndpoint != "cluster-green.cluster-example" {
 		t.Fatalf("fresh RDS cache did not bootstrap coordinator target plan: %+v", plan.TargetDiscovery)
@@ -454,22 +508,10 @@ func TestObserveDoesNotStartTargetDiscoveryFromStaleRDSCache(t *testing.T) {
 		TargetReaderEndpoint:    "cluster-green.cluster-ro-example",
 		TargetPort:              5432,
 	}
-	discovery := &targetRecordingDiscoverer{}
-	observer := Observer{
-		SQL: discovery,
-		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{
-			TargetDiscoveryDue: true,
-		}},
-		Now:                  func() time.Time { return now },
-		RDSBlueGreenInterval: 15 * time.Minute,
-	}
-
-	snapshot, err := observer.Observe(context.Background(), cr)
-	if err != nil {
-		t.Fatalf("observe: %v", err)
-	}
-	if discovery.calls != 0 || snapshot.BlueGreenTargetDiscovery.DiscoveryAttemptedLive() {
-		t.Fatalf("stale cache started target discovery: calls=%d observation=%+v", discovery.calls, snapshot.BlueGreenTargetDiscovery)
+	observer := Observer{Now: func() time.Time { return now }, RDSBlueGreenInterval: 15 * time.Minute}
+	plan := observer.buildObservationPlan(cr, now)
+	if plan.TargetDiscovery != nil {
+		t.Fatalf("stale cache started target discovery plan: %+v", plan.TargetDiscovery)
 	}
 }
 
@@ -486,84 +528,63 @@ func TestObserveCoalescesTargetDiscoveryWhileOneQueryIsInFlight(t *testing.T) {
 		TargetReaderEndpoint:    "cluster-green.cluster-ro-example",
 		TargetPort:              5432,
 	}
+	cr.UID = "uid-target-inflight"
 	release := make(chan struct{})
-	discovery := &blockingTargetDiscoverer{started: make(chan struct{}), release: release}
-	observer := Observer{
-		SQL:                  discovery,
-		TargetDiscoveryGate:  NewTargetDiscoveryGate(),
-		ObservationTriggers:  constantObservationTrigger{trigger: ObservationTrigger{TargetDiscoveryDue: true}},
-		Now:                  func() time.Time { return now },
-		RDSBlueGreenInterval: 15 * time.Minute,
-	}
-	firstDone := make(chan error, 1)
-	go func() {
-		_, err := observer.Observe(context.Background(), cr)
-		firstDone <- err
-	}()
-	select {
-	case <-discovery.started:
-	case <-time.After(time.Second):
-		t.Fatal("first target discovery did not start")
-	}
-
-	secondDone := make(chan error, 1)
-	go func() {
-		_, err := observer.Observe(context.Background(), cr)
-		secondDone <- err
-	}()
-	select {
-	case err := <-secondDone:
-		if err != nil {
-			t.Fatalf("second observe: %v", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("coalesced target discovery waited for the in-flight query")
+	started := make(chan struct{})
+	var mu sync.Mutex
+	calls := 0
+	max := 0
+	active := 0
+	coordinator := NewObservationCoordinator(CoordinatorOptions{
+		SQLWorkers: 2,
+		TargetDiscoveryExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, TargetDiscoveryTarget) DiscoveryObservation {
+			mu.Lock()
+			calls++
+			active++
+			if active > max {
+				max = active
+			}
+			if calls == 1 {
+				close(started)
+			}
+			mu.Unlock()
+			<-release
+			mu.Lock()
+			active--
+			mu.Unlock()
+			return DiscoveryObservation{Ran: true, DeploymentIdentifier: "bgd-target-1", Writer: "green-writer"}
+		},
+	})
+	startCoordinatorTest(t, coordinator)
+	plan := (Observer{Now: func() time.Time { return now }, RDSBlueGreenInterval: 15 * time.Minute}).buildObservationPlan(cr, now)
+	coordinator.Sync(cr, plan)
+	<-started
+	coordinator.Sync(cr, plan)
+	time.Sleep(20 * time.Millisecond)
+	mu.Lock()
+	gotCalls, gotMax := calls, max
+	mu.Unlock()
+	if gotCalls != 1 || gotMax != 1 {
+		t.Fatalf("target discovery concurrency = calls %d max %d", gotCalls, gotMax)
 	}
 	close(release)
-	if err := <-firstDone; err != nil {
-		t.Fatalf("first observe: %v", err)
-	}
-	discovery.mu.Lock()
-	defer discovery.mu.Unlock()
-	if discovery.calls != 1 || discovery.max != 1 {
-		t.Fatalf("target discovery concurrency = calls %d max %d", discovery.calls, discovery.max)
-	}
-}
-
-func TestObserveMonitorOnlyTriggerSkipsDiscovery(t *testing.T) {
-	discovery := &countingDiscoverer{}
-	monitor := &recordingMonitor{}
-	observer := Observer{
-		SQL:                 discovery,
-		Hosts:               monitor,
-		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{MonitorDue: true}},
-		Now:                 func() time.Time { return time.Unix(1752300000, 0) },
-	}
-	snapshot, err := observer.Observe(context.Background(), cachedMonitorResource())
-	if err != nil {
-		t.Fatalf("observe: %v", err)
-	}
-	if discovery.calls != 0 || snapshot.Discovery.Ran == true {
-		t.Fatalf("monitor-only trigger must skip SQL discovery: calls=%d snapshot=%+v", discovery.calls, snapshot.Discovery)
-	}
-	if !snapshot.Monitor.Ran || monitor.endpoints["db-old"] != "db-old.example" {
-		t.Fatalf("monitor-only trigger must probe cache: monitor=%+v endpoints=%v", snapshot.Monitor, monitor.endpoints)
-	}
+	waitCoordinatorCapture(t, coordinator, cr.UID, func(capture ObservationCapture) bool {
+		return capture.TargetDiscovery != nil
+	})
 }
 
 func TestObserveMonitorTargetsDurableReaderCandidate(t *testing.T) {
-	monitor := &recordingMonitor{}
 	cr := cachedMonitorResource()
 	cr.Status.Topology.Readers = []string{"db-candidate"}
-	observer := Observer{
-		Hosts:               monitor,
-		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{MonitorDue: true}},
-		Now:                 func() time.Time { return time.Unix(1752300000, 0) },
+	plan := (Observer{MonitorInterval: 10 * time.Second}).buildObservationPlan(cr, time.Unix(1752300000, 0))
+	key := DirectSubscriptionKey{Lane: DirectLaneSource, Member: "db-candidate", Coordinate: "instance"}
+	var got string
+	for _, subscription := range plan.Direct {
+		if subscription.Key == key {
+			got = subscription.Endpoint
+		}
 	}
-	if _, err := observer.Observe(context.Background(), cr); err != nil {
-		t.Fatalf("observe: %v", err)
-	}
-	if got, want := monitor.endpoints["db-candidate"], "db-candidate.example"; got != want {
+	if want := "db-candidate.example"; got != want {
 		t.Fatalf("durable candidate monitor endpoint = %q, want %q", got, want)
 	}
 }
@@ -598,17 +619,11 @@ func TestMergeDiscoveryCacheFreshnessAndLiveFailure(t *testing.T) {
 	}
 }
 
-func TestObserveFastMonitorIncludesControlCandidate(t *testing.T) {
-	monitor := &recordingMonitor{}
+func TestObserveCarriesBlueGreenTimeoutOptions(t *testing.T) {
 	observer := Observer{
-		Hosts:                        monitor,
 		BlueGreenSwitchTimeout:       7 * time.Minute,
 		BlueGreenSwitchResumeTimeout: 23 * time.Second,
-		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{
-			MonitorDue:     true,
-			MonitorTargets: map[string]string{"db-new": "db-new.example"},
-		}},
-		Now: func() time.Time { return time.Unix(1752300000, 0) },
+		Now:                          func() time.Time { return time.Unix(1752300000, 0) },
 	}
 	snapshot, err := observer.Observe(context.Background(), cachedMonitorResource())
 	if err != nil {
@@ -620,27 +635,33 @@ func TestObserveFastMonitorIncludesControlCandidate(t *testing.T) {
 	if snapshot.BlueGreenSwitchResumeTimeout != 23*time.Second {
 		t.Fatalf("blue/green switch resume timeout = %v", snapshot.BlueGreenSwitchResumeTimeout)
 	}
-	if monitor.endpoints["db-old"] != "db-old.example" || monitor.endpoints["db-new"] != "db-new.example" {
-		t.Fatalf("fast monitor targets = %v", monitor.endpoints)
-	}
 }
 
-func TestObserveTargetOnlyMonitorExcludesDurableMembers(t *testing.T) {
-	monitor := &recordingMonitor{}
-	observer := Observer{
-		Hosts: monitor,
-		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{
-			MonitorDue:     true,
-			MonitorScope:   MonitorScopeTargetsOnly,
-			MonitorTargets: map[string]string{"db-new": "db-new.example"},
-		}},
-		Now: func() time.Time { return time.Unix(1752300000, 0) },
-	}
-	if _, err := observer.Observe(context.Background(), cachedMonitorResource()); err != nil {
-		t.Fatalf("observe: %v", err)
-	}
-	if !reflect.DeepEqual(monitor.endpoints, map[string]string{"db-new": "db-new.example"}) {
-		t.Fatalf("target-only monitor endpoints = %v", monitor.endpoints)
+func TestCoordinatorTargetOnlyRequestKeepsDurableMembers(t *testing.T) {
+	uid := types.UID("uid-target-only")
+	coordinator := NewObservationCoordinator(CoordinatorOptions{
+		DirectWorkers: 2,
+		DirectExecutor: func(_ context.Context, _ *v1alpha1.PgBouncerAurora, subscription DirectSubscription) HostCheck {
+			return HostCheck{Reachable: true, Identity: subscription.Key.Member, Address: subscription.Endpoint, Port: subscription.Port}
+		},
+	})
+	startCoordinatorTest(t, coordinator)
+	cr := cachedMonitorResource()
+	cr.UID = uid
+	plan := (Observer{MonitorInterval: 10 * time.Second}).buildObservationPlan(cr, time.Now())
+	coordinator.Sync(cr, plan)
+	coordinator.Arm(uid, ObservationRequest{Monitor: MonitorLaneRequest{
+		ObservationLaneRequest: ObservationLaneRequest{NotBefore: time.Now()},
+		Scope:                  MonitorScopeTargetsOnly,
+		Targets:                map[string]string{"db-new": "db-new.example"},
+	}})
+	capture := waitCoordinatorCapture(t, coordinator, uid, func(capture ObservationCapture) bool {
+		_, durable := capture.DirectLevels.Sample(DirectLaneSource, "db-old", "instance")
+		_, requested := capture.DirectLevels.Sample(DirectLaneSource, "db-new", "requested")
+		return durable && requested
+	})
+	if len(capture.DirectLevels.Samples) < 2 {
+		t.Fatalf("target-only request dropped durable subscriptions: %#v", capture.DirectLevels)
 	}
 }
 
@@ -1524,68 +1545,6 @@ func TestObserveHoldingContinuesAfterNonWritableCommittedWriter(t *testing.T) {
 	}
 }
 
-type laneBlockingMonitor struct {
-	NoopProbeMaintenance
-	greenIP string
-	release <-chan struct{}
-}
-
-// Check returns the committed writer immediately and blocks every unrelated lane.
-func (m laneBlockingMonitor) Check(_ context.Context, _ *v1alpha1.PgBouncerAurora, endpoints map[string]string, port int32) MonitorObservation {
-	if len(endpoints) == 1 && endpoints["green-writer"] == m.greenIP {
-		return MonitorObservation{Ran: true, Hosts: map[string]HostCheck{
-			"green-writer": {
-				Reachable: true, Identity: "green-writer", Address: m.greenIP,
-				Port: port, AddressVerified: true,
-			},
-		}}
-	}
-	<-m.release
-	return MonitorObservation{Ran: true, Hosts: map[string]HostCheck{}}
-}
-
-// A completed Green-writer result must become reconcilable without joining
-// unrelated source, reader, DNS, discovery, or metadata work.
-func TestCoordinatorGreenWriterResultDoesNotWaitForOtherLanes(t *testing.T) {
-	release := make(chan struct{})
-	cr := rdsTestResource()
-	cr.Status.BlueGreen.Phase = v1alpha1.BlueGreenHolding
-	cr.Status.BlueGreen.Source = "db-1.example"
-	cr.Status.BlueGreen.CommittedCoordinate = "10.0.0.42"
-	setTargetDiscoveryCheckpoint(cr, "green-writer", nil, map[string]string{
-		"green-writer": "green-writer.example",
-	})
-	setDurableTargetCoordinate(cr, v1alpha1.BlueGreenMemberCoordinateStatus{
-		ObservedLabel: "green-writer", Endpoint: "green-writer.example", Port: 5432,
-		Address: "10.0.0.42", ActiveCoordinate: "10.0.0.42",
-		CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
-	})
-	observer := Observer{
-		Hosts: laneBlockingMonitor{greenIP: "10.0.0.42", release: release},
-		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{
-			MonitorDue:         true,
-			MonitorScope:       MonitorScopeFull,
-			MonitorFirstTarget: "green-writer",
-		}},
-		Now: func() time.Time { return time.Unix(1752300000, 0) },
-	}
-	done := make(chan error, 1)
-	go func() {
-		_, err := observer.Observe(context.Background(), cr)
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("observe: %v", err)
-		}
-	case <-time.After(100 * time.Millisecond):
-		close(release)
-		<-done
-		t.Fatal("completed Green writer result waited for an unrelated monitor lane")
-	}
-}
-
 func setTargetDiscoveryCheckpoint(cr *v1alpha1.PgBouncerAurora, writer string, readers []string, endpoints map[string]string) {
 	observedAt := metav1.NewTime(time.Unix(1752300000, 0))
 	cr.Status.BlueGreen.DeploymentIdentifier = "bgd-probe-1"
@@ -1614,106 +1573,6 @@ func (m *scriptedMonitor) Check(_ context.Context, _ *v1alpha1.PgBouncerAurora, 
 	m.dialed = append(m.dialed, asked)
 	m.mu.Unlock()
 	return out
-}
-
-// The two-step green probe: the name dial discovers the IP, a second dial
-// straight to that IP verifies it as a coordinate. An IP that answers by
-// name but not directly stays unverified (the coordinate falls back to
-// the name in control).
-func TestObserveGreenProbeTwoStepVerifiesIP(t *testing.T) {
-	monitor := &scriptedMonitor{answers: map[string]HostCheck{
-		"g-1.example": {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "g-1", Address: "10.0.0.42", Port: 5432},
-		"10.0.0.42":   {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "g-1", Address: "10.0.0.42", Port: 5432},
-		"g-2.example": {Reachable: true, ReadOnly: true, InRecovery: true, Identity: "g-2", Address: "10.0.0.99", Port: 5432},
-		// 10.0.0.99 unanswered: reachable by name, not by direct IP.
-	}}
-	rds := &fakeRDSAPI{}
-	observer := Observer{
-		Hosts: monitor,
-		RDS:   rdsGreenView(rds),
-		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{
-			MonitorDue: true, RDSImmediate: RDSImmediateBlueGreen,
-		}},
-		Now: func() time.Time { return time.Unix(1752300000, 0) },
-	}
-	cr := rdsTestResource()
-	cr.Status.BlueGreen.Source = "db-1.example"
-	setTargetDiscoveryCheckpoint(cr, "g-1", []string{"g-2"}, map[string]string{
-		"g-1": "g-1.example",
-		"g-2": "g-2.example",
-	})
-	s, err := observer.Observe(context.Background(), cr)
-	if err != nil {
-		t.Fatalf("observe: %v", err)
-	}
-	one := s.Monitor.Hosts["g-1"]
-	if one.Address != "10.0.0.42" || !one.AddressVerified {
-		t.Fatalf("a directly-answering IP must verify: %+v", one)
-	}
-	two := s.Monitor.Hosts["g-2"]
-	if two.Address != "10.0.0.99" || two.AddressVerified {
-		t.Fatalf("an IP that never answered directly must stay unverified: %+v", two)
-	}
-	var greenDials [][]string
-	for _, dialed := range monitor.dialed {
-		if len(dialed) > 0 {
-			greenDials = append(greenDials, dialed)
-		}
-	}
-	if len(greenDials) != 2 || len(greenDials[0]) != 2 || len(greenDials[1]) != 2 {
-		t.Fatalf("initial verification must dial DNS once and discovered IPs once, got %v", monitor.dialed)
-	}
-}
-
-func TestObserveKeepsCanonicalAndTargetMonitorLanesSeparate(t *testing.T) {
-	now := time.Unix(1752300000, 0)
-	monitor := &scriptedMonitor{answers: map[string]HostCheck{
-		"shared.blue.example": {
-			Reachable: true, Identity: "shared", Address: "10.0.0.10", Port: 5432,
-		},
-		"shared-green.example": {
-			Reachable: true, ReadOnly: true, Identity: "shared", Address: "10.0.0.20", Port: 5432,
-		},
-		"10.0.0.20": {
-			Reachable: true, ReadOnly: true, Identity: "shared", Address: "10.0.0.20", Port: 5432,
-		},
-	}}
-	cr := rdsTestResource()
-	cr.Spec.Discovery.EndpointDomain = "blue.example"
-	cr.Status.Topology.Writer = "shared"
-	observedAt := metav1.NewTime(now.Add(-time.Second))
-	cr.Status.Topology.LastDiscovery = v1alpha1.DiscoveryStatus{
-		Writer:     "shared",
-		Endpoints:  map[string]string{"shared": "shared-blue.example"},
-		Port:       5432,
-		ObservedAt: &observedAt,
-	}
-	setTargetDiscoveryCheckpoint(cr, "shared", nil, map[string]string{
-		"shared": "shared-green.example",
-	})
-	observer := Observer{
-		Hosts: monitor,
-		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{
-			MonitorDue:   true,
-			MonitorScope: MonitorScopeFull,
-		}},
-		Now: func() time.Time { return now },
-	}
-
-	snapshot, err := observer.Observe(context.Background(), cr)
-	if err != nil {
-		t.Fatalf("observe: %v", err)
-	}
-	if got := snapshot.SourceMonitor.Hosts["shared"].Address; got != "10.0.0.10" {
-		t.Fatalf("canonical lane address = %q, want 10.0.0.10", got)
-	}
-	target := snapshot.BlueGreenTargetMonitor.Hosts["shared"]
-	if target.Address != "10.0.0.20" || !target.AddressVerified {
-		t.Fatalf("target lane must retain its separately verified coordinate: %+v", target)
-	}
-	if got := snapshot.Monitor.Hosts["shared"].Address; got != "10.0.0.20" {
-		t.Fatalf("compatibility monitor must retain the existing target overlay, got %q", got)
-	}
 }
 
 func TestObserveGreenProbeUsesDurableDirectIPOnly(t *testing.T) {
@@ -2032,25 +1891,38 @@ func (m *signalingGreenMonitor) Check(_ context.Context, _ *v1alpha1.PgBouncerAu
 func TestObserveStartsGreenProbeBeforeImmediateReturns(t *testing.T) {
 	release := make(chan struct{})
 	rds := blockingWindowRDS{started: make(chan struct{}), release: release}
-	monitor := &signalingGreenMonitor{started: make(chan struct{})}
 	cr := cachedMonitorResource()
+	cr.UID = "uid-immediate-independent"
 	cr.Status.BlueGreen.Source = "db-blue.example"
 	setTargetDiscoveryCheckpoint(cr, "g-1", nil, map[string]string{"g-1": "g-1.example"})
+	setDurableTargetCoordinate(cr, v1alpha1.BlueGreenMemberCoordinateStatus{
+		ObservedLabel: "g-1", Endpoint: "g-1.example", Port: 5432,
+		Address: "10.0.0.42", ActiveCoordinate: "10.0.0.42",
+		CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
+	})
+	coordinator := NewObservationCoordinator(CoordinatorOptions{
+		DirectWorkers: 1,
+		DirectExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, DirectSubscription) HostCheck {
+			return HostCheck{Reachable: true, Identity: "g-1", Address: "10.0.0.42", Port: 5432}
+		},
+	})
+	startCoordinatorTest(t, coordinator)
 	observer := Observer{
-		Hosts: monitor,
-		RDS:   rds,
-		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{
-			MonitorDue:     true,
-			RDSImmediate:   RDSImmediateBlueGreen,
-			MonitorScope:   MonitorScopeTargetsOnly,
-			MonitorTargets: map[string]string{"db-blue": "db-blue.example"},
-		}},
-		Now: func() time.Time { return time.Unix(1752300000, 0) },
+		Coordinator: coordinator,
+		RDS:         rds,
+		Now:         func() time.Time { return time.Unix(1752300000, 0) },
+	}
+	snapshot, err := observer.Observe(context.Background(), cr)
+	if err != nil {
+		t.Fatalf("observe: %v", err)
 	}
 	done := make(chan Snapshot, 1)
 	go func() {
-		snapshot, _ := observer.Observe(context.Background(), cr)
-		done <- snapshot
+		updated, _ := observer.ObserveImmediate(context.Background(), cr, snapshot, RDSImmediateLaneRequest{
+			ObservationLaneRequest: ObservationLaneRequest{NotBefore: snapshot.Now},
+			Scope:                  RDSImmediateBlueGreen,
+		})
+		done <- updated
 	}()
 
 	select {
@@ -2058,16 +1930,17 @@ func TestObserveStartsGreenProbeBeforeImmediateReturns(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("immediate RDS call did not start")
 	}
-	select {
-	case <-monitor.started:
-		// Green observation completed while the synchronous immediate call waited.
-	case <-time.After(time.Second):
-		t.Fatal("green probe waited for immediate RDS completion")
+	capture := waitCoordinatorCapture(t, coordinator, cr.UID, func(capture ObservationCapture) bool {
+		check, _, ok := capture.DirectLevels.Projected(DirectLaneTarget, "g-1", "active")
+		return ok && check.Reachable
+	})
+	if len(capture.DirectEdges) == 0 {
+		t.Fatalf("Green sample was not captured while immediate RDS waited: %#v", capture)
 	}
 	close(release)
-	snapshot := <-done
-	if check := snapshot.Monitor.Hosts["g-1"]; !check.Reachable || check.ReadOnly {
-		t.Fatalf("same-pass greenWriteOpen fact was not preserved: %+v", check)
+	updated := <-done
+	if !updated.RDS.Immediate || updated.RDS.Outcome != RDSOutcomeTimeout {
+		t.Fatalf("immediate result was not returned after release: %+v", updated.RDS)
 	}
 }
 
@@ -2128,13 +2001,17 @@ func TestObserveRDSWindowBoundary(t *testing.T) {
 			},
 		}}
 		observer := Observer{
-			RDS:                 rds,
-			ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{RDSImmediate: RDSImmediateBlueGreen}},
-			Now:                 func() time.Time { return now },
+			RDS:               rds,
+			ImmediateTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{RDSImmediate: RDSImmediateBlueGreen}},
+			Now:               func() time.Time { return now },
 		}
 		snapshot, err := observer.Observe(context.Background(), cr)
 		if err != nil {
 			t.Fatalf("observe: %v", err)
+		}
+		snapshot, observed := observer.ObserveImmediate(context.Background(), cr, snapshot, RDSImmediateLaneRequest{})
+		if !observed {
+			t.Fatal("the one-shot trigger did not execute its immediate observation")
 		}
 		if rds.calls != 1 || snapshot.RDS.FromCache || !snapshot.RDS.Immediate || snapshot.RDS.Writer != "db-live" {
 			t.Fatalf("the one-shot trigger must use the live immediate fact: calls=%d rds=%+v", rds.calls, snapshot.RDS)
@@ -2206,6 +2083,18 @@ func newReaderAdmissionObserver(t *testing.T, rds ImmediateRDSObserver, now time
 	cr := rdsTestResource()
 	cr.Name = "sample"
 	cr.Namespace = "default"
+	cr.UID = "uid-reader-admission"
+	cr.Spec.Discovery.EndpointDomain = "example"
+	cr.Spec.Discovery.Port = 5432
+	observedAt := metav1.NewTime(now.Add(-time.Second))
+	cr.Status.Topology.Writer = "db-1"
+	cr.Status.Topology.Readers = []string{"db-0"}
+	cr.Status.Topology.PendingReaders = map[string]metav1.Time{"db-2": observedAt}
+	cr.Status.Topology.LastDiscovery = v1alpha1.DiscoveryStatus{
+		Writer: "db-1", Readers: []string{"db-0", "db-2"},
+		Endpoints: map[string]string{"db-0": "db-0.example", "db-1": "db-1.example", "db-2": "db-2.example"},
+		Port:      5432, ObservedAt: &observedAt,
+	}
 	desired, err := contract.EncodeDesired(contract.Desired{
 		DesiredGeneration: 1,
 		Role:              contract.RoleReader,
@@ -2224,13 +2113,44 @@ func newReaderAdmissionObserver(t *testing.T, rds ImmediateRDSObserver, now time
 		ObjectMeta: metav1.ObjectMeta{Namespace: cr.Namespace, Name: cr.Name + "-reader"},
 		Data:       map[string]string{contract.DesiredKey: string(desired)},
 	}).Build()
-	return Observer{
-		Client: client,
-		SQL:    readerAdmissionSQL{},
-		Hosts:  readerAdmissionMonitor{},
-		RDS:    rds,
-		Now:    func() time.Time { return now },
-	}, cr
+	coordinator := NewObservationCoordinator(CoordinatorOptions{
+		DirectWorkers: 3,
+		SQLWorkers:    1,
+		Clock:         func() time.Time { return now },
+		DirectExecutor: func(_ context.Context, _ *v1alpha1.PgBouncerAurora, subscription DirectSubscription) HostCheck {
+			return HostCheck{
+				Reachable: true, ReadOnly: subscription.Key.Member != "db-1",
+				Identity: subscription.Key.Member, Address: subscription.Endpoint, Port: subscription.Port,
+			}
+		},
+		SourceDiscoveryExecutor: func(ctx context.Context, resource *v1alpha1.PgBouncerAurora) DiscoveryObservation {
+			return (readerAdmissionSQL{}).Discover(ctx, resource)
+		},
+	})
+	startCoordinatorTest(t, coordinator)
+	observer := Observer{
+		Client: client, Coordinator: coordinator, RDS: rds,
+		Now: func() time.Time { return now },
+	}
+	plan := observer.buildObservationPlan(cr, now)
+	if !plan.SourceDiscovery || len(plan.Direct) == 0 {
+		t.Fatalf("reader admission coordinator plan is incomplete: %#v", plan)
+	}
+	if _, err := observer.Observe(context.Background(), cr); err != nil {
+		t.Fatalf("prime reader admission coordinator: %v", err)
+	}
+	deadline := time.Now().Add(time.Second)
+	var capture ObservationCapture
+	for time.Now().Before(deadline) {
+		capture = coordinator.Capture(cr.UID, now)
+		_, ok := capture.DirectLevels.Sample(DirectLaneSource, "db-2", "instance")
+		if capture.Discovery != nil && ok {
+			return observer, cr
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("reader admission capture timed out: plan=%#v capture=%#v", plan, capture)
+	return observer, cr
 }
 
 func TestObserveReaderAdmissionDefersOneSharedImmediate(t *testing.T) {
@@ -2280,16 +2200,15 @@ func TestObserveReaderAdmissionSkipsImmediateWhenFreshOrFailed(t *testing.T) {
 			admission: RDSObservation{Outcome: RDSOutcomeTimeout, Err: "deadline"},
 		}
 		observer, cr := newReaderAdmissionObserver(t, rds, now)
-		observer.ObservationTriggers = &oneShotObservationTrigger{trigger: ObservationTrigger{
-			DiscoveryDue: true,
-			MonitorDue:   true,
+		observer.ImmediateTriggers = &oneShotObservationTrigger{trigger: ObservationTrigger{
 			RDSImmediate: RDSImmediateCore,
 		}}
 		s, err := observer.Observe(context.Background(), cr)
 		if err != nil {
 			t.Fatalf("observe: %v", err)
 		}
-		if rds.admissionCalls != 1 || s.ReaderAdmissionDue || s.RDS.Outcome != RDSOutcomeTimeout {
+		s, observed := observer.ObserveImmediate(context.Background(), cr, s, RDSImmediateLaneRequest{})
+		if !observed || rds.admissionCalls != 1 || s.RDS.Outcome != RDSOutcomeTimeout {
 			t.Fatalf("a failed immediate call must not request admission again: calls=%d due=%t rds=%+v",
 				rds.admissionCalls, s.ReaderAdmissionDue, s.RDS)
 		}
@@ -2298,16 +2217,15 @@ func TestObserveReaderAdmissionSkipsImmediateWhenFreshOrFailed(t *testing.T) {
 	t.Run("scheduled denial is still the only attempt", func(t *testing.T) {
 		rds := &readerAdmissionRDS{admission: RDSObservation{Outcome: RDSOutcomeSkipped}}
 		observer, cr := newReaderAdmissionObserver(t, rds, now)
-		observer.ObservationTriggers = &oneShotObservationTrigger{trigger: ObservationTrigger{
-			DiscoveryDue: true,
-			MonitorDue:   true,
+		observer.ImmediateTriggers = &oneShotObservationTrigger{trigger: ObservationTrigger{
 			RDSImmediate: RDSImmediateCore,
 		}}
 		s, err := observer.Observe(context.Background(), cr)
 		if err != nil {
 			t.Fatalf("observe: %v", err)
 		}
-		if rds.admissionCalls != 1 || !s.RDS.Immediate || !s.RDS.ReaderAdmission {
+		s, observed := observer.ObserveImmediate(context.Background(), cr, s, RDSImmediateLaneRequest{})
+		if !observed || rds.admissionCalls != 1 || !s.RDS.Immediate || !s.RDS.ReaderAdmission {
 			t.Fatalf("scheduled denial must remain the one shared attempt: calls=%d rds=%+v",
 				rds.admissionCalls, s.RDS)
 		}
@@ -2712,30 +2630,37 @@ func (immediateMetadataDiscovery) CheckMetadataFunc(context.Context, *v1alpha1.P
 
 // Metadata completion must become reconcilable without joining direct monitoring.
 func TestMetadataResultIsIndependentFromMonitorLane(t *testing.T) {
-	release := make(chan struct{})
-	monitor := &recordingMonitor{started: make(chan struct{}), release: release}
-	observer := Observer{
-		SQL:                 immediateMetadataDiscovery{},
-		Hosts:               monitor,
-		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{MonitorDue: true}},
-		Now:                 func() time.Time { return time.Unix(1752300000, 0) },
+	uid := types.UID("uid-metadata-independent")
+	directStarted := make(chan struct{})
+	releaseDirect := make(chan struct{})
+	coordinator := NewObservationCoordinator(CoordinatorOptions{
+		DirectWorkers: 1,
+		SQLWorkers:    1,
+		DirectExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, DirectSubscription) HostCheck {
+			close(directStarted)
+			<-releaseDirect
+			return HostCheck{Err: "timeout"}
+		},
+		MetadataFuncExecutor: immediateMetadataDiscovery{}.CheckMetadataFunc,
+	})
+	startCoordinatorTest(t, coordinator)
+	cr := cachedMonitorResource()
+	cr.UID = uid
+	coordinator.Sync(cr, ObservationPlan{
+		Revision: 1, MetadataFunc: true, MetadataCadence: time.Hour,
+		Direct: []DirectSubscription{{
+			Key:      DirectSubscriptionKey{Lane: DirectLaneSource, Member: "db-old", Coordinate: "instance"},
+			Endpoint: "db-old.example", Port: 5432, Cadence: time.Hour, Revision: 1,
+		}},
+	})
+	<-directStarted
+	capture := waitCoordinatorCapture(t, coordinator, uid, func(capture ObservationCapture) bool {
+		return capture.MetadataFunc != nil
+	})
+	if capture.MetadataFunc.Status != "SWITCHOVER_IN_PROGRESS" || len(capture.DirectEdges) != 0 {
+		t.Fatalf("blocked direct lane joined metadata: %#v", capture)
 	}
-	done := make(chan error, 1)
-	go func() {
-		_, err := observer.Observe(context.Background(), cachedMonitorResource())
-		done <- err
-	}()
-	<-monitor.started
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("observe: %v", err)
-		}
-	case <-time.After(100 * time.Millisecond):
-		close(release)
-		<-done
-		t.Fatal("completed metadata result waited for the direct-monitor lane")
-	}
+	close(releaseDirect)
 }
 
 func TestBlueGreenOfPreservesDeploymentIdentifier(t *testing.T) {
@@ -3020,6 +2945,116 @@ func TestCoordinatorPreservesOrderedMonitorEdges(t *testing.T) {
 	coordinator.Ack(uid, after.Token)
 	if final := coordinator.Capture(uid, time.Now()); len(final.DirectEdges) != 0 {
 		t.Fatalf("second edge replayed after its own ack: %#v", final.DirectEdges)
+	}
+}
+
+func TestCoordinatorArmForcesSourceDiscoveryAfterAck(t *testing.T) {
+	uid := types.UID("uid-source-rearm")
+	now := time.Unix(1_752_300_000, 0)
+	var mu sync.Mutex
+	calls := 0
+	coordinator := NewObservationCoordinator(CoordinatorOptions{
+		SQLWorkers:        1,
+		DiscoveryInterval: time.Hour,
+		Clock:             func() time.Time { return now },
+		SourceDiscoveryExecutor: func(context.Context, *v1alpha1.PgBouncerAurora) DiscoveryObservation {
+			mu.Lock()
+			defer mu.Unlock()
+			calls++
+			writer := "db-2"
+			if calls == 1 {
+				writer = "db-1"
+			}
+			return DiscoveryObservation{Ran: true, Writer: writer}
+		},
+	})
+	startCoordinatorTest(t, coordinator)
+	cr := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "sample", UID: uid}}
+	coordinator.Sync(cr, ObservationPlan{Revision: 1, SourceDiscovery: true})
+	first := waitCoordinatorCapture(t, coordinator, uid, func(capture ObservationCapture) bool {
+		return capture.Discovery != nil && capture.Discovery.Writer == "db-1"
+	})
+	coordinator.Ack(uid, first.Token)
+	coordinator.Arm(uid, ObservationRequest{Discovery: ObservationLaneRequest{NotBefore: now}})
+	second := waitCoordinatorCapture(t, coordinator, uid, func(capture ObservationCapture) bool {
+		return capture.Discovery != nil && capture.Discovery.Writer == "db-2"
+	})
+	if second.Token.DiscoveryAttempt == first.Token.DiscoveryAttempt {
+		t.Fatalf("forced source discovery reused attempt %d", second.Token.DiscoveryAttempt)
+	}
+}
+
+// A temporary claim read failure stops new I/O without erasing facts that a
+// later successful claim must still checkpoint.
+func TestCoordinatorSuspendPreservesCaptureAndResumeRestartsWork(t *testing.T) {
+	uid := types.UID("uid-suspend")
+	key := DirectSubscriptionKey{Lane: DirectLaneSource, Member: "db-1", Coordinate: "instance"}
+	checks := make(chan HostCheck, 2)
+	checks <- HostCheck{Reachable: true, Identity: "db-1"}
+	checks <- HostCheck{Reachable: false, Err: "connection refused"}
+	coordinator := NewObservationCoordinator(CoordinatorOptions{
+		DirectWorkers: 1,
+		DirectExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, DirectSubscription) HostCheck {
+			return <-checks
+		},
+	})
+	startCoordinatorTest(t, coordinator)
+	cr := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "sample", UID: uid}}
+	plan := ObservationPlan{Revision: 1, Direct: []DirectSubscription{{
+		Key: key, Endpoint: "db-1.example", Port: 5432, Cadence: time.Hour, Revision: 1,
+	}}}
+	coordinator.Sync(cr, plan)
+	first := waitCoordinatorCapture(t, coordinator, uid, func(capture ObservationCapture) bool {
+		return len(capture.DirectEdges) == 1
+	})
+
+	coordinator.Suspend(uid)
+	coordinator.Arm(uid, ObservationRequest{Monitor: MonitorLaneRequest{
+		ObservationLaneRequest: ObservationLaneRequest{NotBefore: time.Now()},
+	}})
+	time.Sleep(20 * time.Millisecond)
+	suspended := coordinator.Capture(uid, time.Now())
+	if !reflect.DeepEqual(suspended.DirectEdges, first.DirectEdges) || suspended.Token != first.Token {
+		t.Fatalf("suspend changed pending capture: first=%#v suspended=%#v", first, suspended)
+	}
+
+	coordinator.Resume(uid)
+	resumed := waitCoordinatorCapture(t, coordinator, uid, func(capture ObservationCapture) bool {
+		return len(capture.DirectEdges) == 2
+	})
+	if resumed.DirectEdges[1].Check.Err != "connection refused" {
+		t.Fatalf("resume did not restart the preserved plan: %#v", resumed.DirectEdges)
+	}
+}
+
+// Forget is the destructive UID boundary: queued/in-flight work and every
+// captured fact disappear, and a late executor result cannot recreate them.
+func TestCoordinatorForgetDropsCaptureAndRejectsLateResult(t *testing.T) {
+	uid := types.UID("uid-forget")
+	started := make(chan struct{})
+	release := make(chan struct{})
+	coordinator := NewObservationCoordinator(CoordinatorOptions{
+		DirectWorkers: 1,
+		DirectExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, DirectSubscription) HostCheck {
+			close(started)
+			<-release
+			return HostCheck{Reachable: true, Identity: "db-1"}
+		},
+	})
+	startCoordinatorTest(t, coordinator)
+	cr := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "sample", UID: uid}}
+	coordinator.Sync(cr, ObservationPlan{Revision: 1, Direct: []DirectSubscription{{
+		Key:      DirectSubscriptionKey{Lane: DirectLaneSource, Member: "db-1", Coordinate: "instance"},
+		Endpoint: "db-1.example", Port: 5432, Cadence: time.Hour, Revision: 1,
+	}}})
+	<-started
+	coordinator.Forget(uid)
+	close(release)
+	time.Sleep(20 * time.Millisecond)
+	if capture := coordinator.Capture(uid, time.Now()); len(capture.DirectEdges) != 0 ||
+		len(capture.DirectLevels.Samples) != 0 || capture.Discovery != nil ||
+		capture.TargetDiscovery != nil || capture.MetadataFunc != nil {
+		t.Fatalf("forgotten UID accepted a late result: %#v", capture)
 	}
 }
 

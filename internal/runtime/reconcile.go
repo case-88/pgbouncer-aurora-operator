@@ -126,13 +126,20 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if r.Claims != nil && !r.Claims.StillHeld(req.NamespacedName, cr.UID) {
 		return ctrl.Result{}, nil
 	}
-	if err := apply.Apply(ctx, r.applyClient(), cr, decision); err != nil {
-		return ctrl.Result{}, err
+	applyResult, applyErr := apply.Apply(ctx, r.applyClient(), cr, decision)
+	if applyResult.CheckpointSaved {
+		r.Observer.Ack(cr.UID, snapshot.ObservationToken)
 	}
-	if r.Scheduler != nil && decision.Observation.Any() {
-		// Future observation requests arm only after the report checkpoint
-		// succeeds. Due-now RDS requests were already consumed above.
-		r.Scheduler.ArmObservation(req.NamespacedName, decision.Observation)
+	if applyErr != nil {
+		return ctrl.Result{}, applyErr
+	}
+	if decision.Observation.Any() {
+		// Direct and fresh-SQL work is process-local coordinator state; only
+		// future RDS immediate requests remain scheduler-owned.
+		r.Observer.Arm(cr.UID, decision.Observation)
+		if r.Scheduler != nil {
+			r.Scheduler.ArmImmediate(req.NamespacedName, decision.Observation.RDSImmediate)
+		}
 	}
 	return ctrl.Result{RequeueAfter: decision.RequeueAfter}, nil
 }

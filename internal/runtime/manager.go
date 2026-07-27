@@ -67,6 +67,11 @@ func (r *Reconciler) SetupWithManager(manager ctrl.Manager) error {
 			return err
 		}
 	}
+	if r.Observer.Coordinator != nil {
+		if err := manager.Add(r.Observer.Coordinator); err != nil {
+			return err
+		}
+	}
 	if r.RDSWorker != nil {
 		if err := manager.Add(r.RDSWorker); err != nil {
 			return err

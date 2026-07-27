@@ -166,8 +166,8 @@ func conclusiveMetadataFuncState(state v1alpha1.BlueGreenMetadataFuncState) bool
 // wire is its only producer; nil means the cadence was not due, never an
 // abstention.
 func liveMetadataFuncCheck(s observe.Snapshot) (observe.MetadataFuncCheck, time.Time, bool) {
-	if s.Monitor.Ran && s.Monitor.MetadataFunc != nil && s.Monitor.MetadataFunc.Checked {
-		return *s.Monitor.MetadataFunc, s.Now, true
+	if s.MetadataFunc != nil && s.MetadataFunc.Checked {
+		return *s.MetadataFunc, s.Now, true
 	}
 	return observe.MetadataFuncCheck{}, time.Time{}, false
 }
@@ -523,10 +523,13 @@ const (
 // but remains Unchecked for the published blue writer.
 func blueWriteLockState(s observe.Snapshot, coordinates *v1alpha1.BlueGreenCoordinateSetStatus) blueWriteLockObservation {
 	member, ok := sourceWriterCoordinate(s, coordinates)
-	if !ok || member.Address == "" || member.Port <= 0 || !s.SourceMonitor.Ran {
+	if !ok || member.Address == "" || member.Port <= 0 {
 		return blueWriteLockUnchecked
 	}
-	check, ok := s.SourceMonitor.Hosts[member.ObservedLabel]
+	check, _, ok := s.DirectLevels.Projected(observe.DirectLaneSource, member.ObservedLabel, "requested")
+	if !ok {
+		check, _, ok = s.DirectLevels.Projected(observe.DirectLaneSource, member.ObservedLabel, "instance")
+	}
 	if !ok || check.Address != member.Address || check.Port != member.Port {
 		return blueWriteLockUnchecked
 	}
@@ -579,7 +582,7 @@ func updateSourceWriter(s observe.Snapshot, evidence EvidenceVerdict, current st
 	if evidence.Confidence != ConfidenceConfirmed || evidence.Writer != writer {
 		return current
 	}
-	check, ok := s.SourceMonitor.Hosts[writer]
+	check, _, ok := s.DirectLevels.Projected(observe.DirectLaneSource, writer, "instance")
 	if !ok || !check.Reachable || check.ReadOnly || check.InRecovery {
 		return current
 	}

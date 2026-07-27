@@ -57,6 +57,15 @@ type DirectSubscriptionKey struct {
 	Coordinate string
 }
 
+const (
+	// DirectLaneSource observes the durable source/core instance set.
+	DirectLaneSource = "source"
+	// DirectLaneTarget observes durable Blue/Green target coordinates.
+	DirectLaneTarget = "target"
+	// DirectLaneHandoff observes canonical cluster endpoint handoff.
+	DirectLaneHandoff = "handoff"
+)
+
 // DirectSubscription binds one semantic key to one physical probe target.
 type DirectSubscription struct {
 	Key              DirectSubscriptionKey
@@ -80,10 +89,31 @@ type DirectSample struct {
 	Check      HostCheck
 }
 
+// ProjectedCheck applies the subscription's semantic identity contract while
+// preserving the raw sample itself for diagnostics and alternate reducers.
+func (s DirectSample) ProjectedCheck() HostCheck {
+	return projectHostCheck(expectedIdentityFor(s.Key.Member), s.Check)
+}
+
 // DirectLevelView contains only fresh samples from the current plan revision.
 type DirectLevelView struct {
 	Revision uint64
 	Samples  map[DirectSubscriptionKey]DirectSample
+}
+
+// Sample returns one exact current-revision semantic subscription result.
+func (v DirectLevelView) Sample(lane, member, coordinate string) (DirectSample, bool) {
+	sample, ok := v.Samples[DirectSubscriptionKey{Lane: lane, Member: member, Coordinate: coordinate}]
+	return sample, ok && sample.Revision == v.Revision
+}
+
+// Projected returns the exact level after applying its semantic identity contract.
+func (v DirectLevelView) Projected(lane, member, coordinate string) (HostCheck, DirectSample, bool) {
+	sample, ok := v.Sample(lane, member, coordinate)
+	if !ok {
+		return HostCheck{}, DirectSample{}, false
+	}
+	return sample.ProjectedCheck(), sample, true
 }
 
 // ObservationCapture is an immutable view of completed direct and SQL facts.
@@ -408,6 +438,41 @@ func (c *ObservationCoordinator) Arm(uid types.UID, request ObservationRequest) 
 	if request.Monitor.FirstTarget != "" {
 		state.armed.Monitor.FirstTarget = request.Monitor.FirstTarget
 	}
+	port := state.cr.Spec.Discovery.Port
+	if port <= 0 {
+		port = 5432
+	}
+	cadence := c.options.MonitorInterval
+	if cadence <= 0 {
+		cadence = 10 * time.Second
+	}
+	for member, endpoint := range request.Monitor.Targets {
+		key := DirectSubscriptionKey{Lane: DirectLaneSource, Member: member, Coordinate: "requested"}
+		subscription := DirectSubscription{
+			Key: key, Endpoint: endpoint, Port: port, ExpectedIdentity: expectedIdentityFor(member),
+			Cadence: cadence, Priority: 1, Revision: state.revision,
+		}
+		if current := state.direct[key]; current != nil && current.subscription.Endpoint == endpoint && current.subscription.Port == port {
+			current.subscription = subscription
+			continue
+		}
+		if current := state.direct[key]; current != nil && current.cancel != nil {
+			current.cancel()
+		}
+		delete(state.levels, key)
+		state.direct[key] = &coordinatorDirectState{subscription: subscription}
+		replaced := false
+		for index := range state.plan.Direct {
+			if state.plan.Direct[index].Key == key {
+				state.plan.Direct[index] = subscription
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			state.plan.Direct = append(state.plan.Direct, subscription)
+		}
+	}
 	c.mu.Unlock()
 	c.enqueueDirect(uid)
 	c.enqueueSQL(uid)
@@ -622,6 +687,11 @@ func (c *ObservationCoordinator) syncPlan(cr *v1alpha1.PgBouncerAurora, plan Obs
 			dnsKey := key
 			dnsKey.Coordinate = "dns"
 			if sameRevision && key.Coordinate == "discovered" && next[dnsKey] != nil {
+				next[key] = current
+				state.plan.Direct = append(state.plan.Direct, current.subscription)
+				continue
+			}
+			if sameRevision && key.Coordinate == "requested" {
 				next[key] = current
 				state.plan.Direct = append(state.plan.Direct, current.subscription)
 				continue

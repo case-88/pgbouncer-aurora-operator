@@ -105,7 +105,7 @@ func (w *RDSWorker) refreshAll(ctx context.Context) {
 	}
 	w.pruneStartup(seen)
 	if w.Claims != nil {
-		scoped, _ = w.Claims.FilterHeld(ctx, scoped, time.Now())
+		scoped = w.Claims.FilterHeld(ctx, scoped, time.Now()).Held
 	}
 
 	dueChecker, canPrefilter := w.RDS.(observe.RDSPeriodicDueChecker)

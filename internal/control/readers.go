@@ -662,10 +662,7 @@ func readerFallbackStatus(s observe.Snapshot, reader, writer RoleTarget) v1alpha
 
 // readReady requires durable health and a current reachable, read-only check.
 func readReady(s observe.Snapshot, name string, health HealthVerdict) bool {
-	if !s.Monitor.Ran {
-		return false
-	}
-	check, ok := s.Monitor.Hosts[name]
+	check, _, ok := s.DirectLevels.Projected(observe.DirectLaneSource, name, "instance")
 	return health.Healthy(s, name) && ok && check.Reachable && (check.ReadOnly || check.InRecovery)
 }
 

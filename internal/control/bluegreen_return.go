@@ -74,10 +74,10 @@ func returnToSource(s observe.Snapshot, verdict BlueGreenVerdict, health HealthV
 
 // sourceReturnTargets starts source-name return only after endpoint handoff and a newer SQL checkpoint.
 func sourceReturnTargets(s observe.Snapshot, verdict BlueGreenVerdict, health HealthVerdict, completedAt time.Time) (RoleTarget, RoleTarget, bool, bool) {
-	writerAnswer, answered := s.Monitor.Hosts[clusterWriterProbeName]
+	writerAnswer, writerSample, answered := s.DirectLevels.Projected(observe.DirectLaneHandoff, clusterWriterProbeName, "cluster")
 	// Completion starts inspection; the cluster writer endpoint must also
 	// answer from the committed Green group before names may return.
-	if !answered || !writable(writerAnswer) ||
+	if !answered || !jumpTwoSampleFresh(s, writerSample, completedAt) || !writable(writerAnswer) ||
 		!publishedGroupAddress(s, []string{verdict.Committed}, writerAnswer) {
 		return RoleTarget{}, RoleTarget{}, false, false
 	}
@@ -100,7 +100,7 @@ func sourceReturnTargets(s observe.Snapshot, verdict BlueGreenVerdict, health He
 // health facts; the hard timeout deliberately skips those gates before
 // handing an instance-endpoint wire back to ordinary control.
 func checkpointReturnTargets(s observe.Snapshot, health HealthVerdict, verify bool) (RoleTarget, RoleTarget, bool, bool) {
-	if s.Resource == nil || (verify && !s.SourceMonitor.Ran) {
+	if s.Resource == nil {
 		return RoleTarget{}, RoleTarget{}, false, false
 	}
 	checkpoint := s.Resource.Status.Topology.LastDiscovery
@@ -118,8 +118,8 @@ func checkpointReturnTargets(s observe.Snapshot, health HealthVerdict, verify bo
 		}
 		return writer, readerTargetFromHosts(s, sortedHosts(readers), writer), true, true
 	}
-	check, ok := s.SourceMonitor.Hosts[checkpoint.Writer]
-	if !ok || !check.Reachable || check.ReadOnly || check.InRecovery ||
+	check, sample, ok := s.DirectLevels.Projected(observe.DirectLaneSource, checkpoint.Writer, "instance")
+	if !ok || !jumpTwoSampleFresh(s, sample, time.Time{}) || !check.Reachable || check.ReadOnly || check.InRecovery ||
 		!health.Healthy(s, checkpoint.Writer) {
 		return RoleTarget{}, RoleTarget{}, false, false
 	}
@@ -143,8 +143,8 @@ func checkpointReturnTargets(s observe.Snapshot, health HealthVerdict, verify bo
 // extra reload onto the writer is never free: a reconnect storm, skewed
 // balancing, and load on the busiest backend.
 func returnReaderTarget(s observe.Snapshot, checkpoint v1alpha1.DiscoveryStatus, writer RoleTarget, health HealthVerdict) (RoleTarget, bool) {
-	answer, answered := s.Monitor.Hosts[clusterReaderProbeName]
-	if !answered || !answer.Reachable {
+	answer, answerSample, answered := s.DirectLevels.Projected(observe.DirectLaneHandoff, clusterReaderProbeName, "cluster-ro")
+	if !answered || !jumpTwoSampleFresh(s, answerSample, time.Time{}) || !answer.Reachable {
 		return keepPublished(s.Published.Reader), false
 	}
 	restored := map[string]string{}
@@ -182,8 +182,8 @@ func returnReaderTarget(s observe.Snapshot, checkpoint v1alpha1.DiscoveryStatus,
 	}
 	endpointReady := publishedGroupAddress(s, s.Published.Reader.Desired.BackendHosts, answer)
 	for name := range restored {
-		check, ok := s.SourceMonitor.Hosts[name]
-		endpointReady = endpointReady || ok && check.Reachable && check.InRecovery &&
+		check, sample, ok := s.DirectLevels.Projected(observe.DirectLaneSource, name, "instance")
+		endpointReady = endpointReady || ok && jumpTwoSampleFresh(s, sample, time.Time{}) && check.Reachable && check.InRecovery &&
 			check.Address == answer.Address && check.Port == answer.Port
 	}
 	if !endpointReady {
@@ -223,9 +223,11 @@ func publishedGroupAddress(s observe.Snapshot, hosts []string, answer observe.Ho
 		if !published[host] {
 			continue
 		}
-		if check, ok := s.BlueGreenTargetMonitor.Hosts[member.ObservedLabel]; ok &&
-			check.Reachable && check.Address == answer.Address && check.Port == answer.Port {
-			return true
+		for _, slot := range []string{"active", "candidate", "discovered", "dns"} {
+			if check, _, ok := s.DirectLevels.Projected(observe.DirectLaneTarget, member.ObservedLabel, slot); ok &&
+				check.Reachable && check.Address == answer.Address && check.Port == answer.Port {
+				return true
+			}
 		}
 	}
 	return false
@@ -369,10 +371,27 @@ func failedWindow(s observe.Snapshot, verdict BlueGreenVerdict, health HealthVer
 // sourceHealthy requires saved health and a current writable check. Health
 // alone only debounces reachability and cannot prove write capability.
 func sourceHealthy(s observe.Snapshot, sourceHost string, health HealthVerdict) bool {
-	if !s.SourceMonitor.Ran {
-		return false
-	}
 	name := instanceNameOf(sourceHost)
-	check, ok := s.SourceMonitor.Hosts[name]
+	check, _, ok := s.DirectLevels.Projected(observe.DirectLaneSource, name, "instance")
 	return health.Healthy(s, name) && ok && writable(check)
+}
+
+// jumpTwoSampleFresh rejects any direct fact older than terminal completion
+// or the post-completion source discovery checkpoint, whichever is later.
+func jumpTwoSampleFresh(s observe.Snapshot, sample observe.DirectSample, completedAt time.Time) bool {
+	floor := completedAt
+	if s.Resource != nil {
+		if discovered := s.Resource.Status.Topology.LastDiscovery.ObservedAt; discovered != nil && discovered.Time.After(floor) {
+			floor = discovered.Time
+		}
+		if metadata := s.Resource.Status.BlueGreen.MetadataFunc; metadata != nil &&
+			metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted && metadata.ObservedAt != nil && metadata.ObservedAt.Time.After(floor) {
+			floor = metadata.ObservedAt.Time
+		}
+		if s.Resource.Status.BlueGreen.CompletionSource != "" && s.Resource.Status.RDS.BluegreenRefreshedAt != nil &&
+			s.Resource.Status.RDS.BluegreenRefreshedAt.Time.After(floor) {
+			floor = s.Resource.Status.RDS.BluegreenRefreshedAt.Time
+		}
+	}
+	return !floor.IsZero() && !sample.ObservedAt.Before(floor)
 }

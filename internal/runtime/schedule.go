@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -19,27 +20,19 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 )
 
-// Scheduler owns the operator's clock-driven observation loop:
-//
-//   - the observation tick: a fixed --base-interval ticker that enqueues
-//     a reconcile for every owned CR whose discovery or monitor due elapsed.
-//     Unlike RequeueAfter it never drifts with a slow pass and never stops
-//     under error backoff — the tick fires on schedule no matter what the
-//     last pass did. RequeueAfter stays the generic fast-window assist.
-//
-// The in-memory lastEnqueue map is pacing bookkeeping only — never an
-// observation or a decision input; a restart simply enqueues everything
-// once immediately.
+// Scheduler owns clock-driven claim/upgrade maintenance and future RDS
+// immediate wakes. ObservationCoordinator owns direct and fresh-SQL cadence;
+// its completed facts enter the same workqueue through OfferObservation.
 type Scheduler struct {
 	Client      client.Client
 	ManagerSelf observe.ManagerSelfReader
+	Coordinator *observe.ObservationCoordinator
 	// Claims, when set, is the same runtime ownership permit the pump uses.
 	// RDS cadence belongs to the separate leader-only RDSWorker.
 	Claims *OperatorClaims
 	Now    func() time.Time
-	// BaseInterval is the fixed tick (--base-interval, default 1s);
-	// DiscoveryInterval and MonitorInterval are independent per-CR due
-	// cadences for SQL discovery and direct health probes.
+	// BaseInterval is the fixed claim/upgrade/RDS-immediate tick. The two
+	// cadence fields below are compatibility state removed in batch 6.
 	BaseInterval      time.Duration
 	DiscoveryInterval time.Duration
 	MonitorInterval   time.Duration
@@ -132,7 +125,20 @@ func (s *Scheduler) tick(ctx context.Context) {
 	// or unclaimable CR gets no enqueue, no RDS spend, and no status write.
 	claimsComplete := true
 	if s.Claims != nil {
-		crs, claimsComplete = s.Claims.FilterHeld(ctx, crs, now)
+		filtered := s.Claims.FilterHeld(ctx, crs, now)
+		claimsComplete = len(filtered.Unknown) == 0
+		if s.Coordinator != nil {
+			for _, cr := range filtered.Held {
+				s.Coordinator.Resume(cr.UID)
+			}
+			for _, uid := range filtered.Foreign {
+				s.Coordinator.Forget(uid)
+			}
+			for _, uid := range filtered.Unknown {
+				s.Coordinator.Suspend(uid)
+			}
+		}
+		crs = filtered.Held
 	}
 	s.initializeUpgradeLifecycle(ctx, crs, initialCRs, claimsComplete, now)
 	s.enqueueCronUpgradeTriggers(ctx, crs, now)
@@ -146,34 +152,18 @@ func (s *Scheduler) now() time.Time {
 	return time.Now()
 }
 
-// TakeObservationTrigger transfers the one-shot discovery/monitor cadence
-// facts to observe. Consuming them before observe is safe: a failed pass
-// cannot turn a later watch into an unbounded probe loop, and the next due
-// tick will offer them again.
-func (s *Scheduler) TakeObservationTrigger(key types.NamespacedName, now time.Time) observe.ObservationTrigger {
+// TakeImmediateTrigger transfers one due scheduler-owned RDS request.
+func (s *Scheduler) TakeImmediateTrigger(key types.NamespacedName, now time.Time) observe.ObservationTrigger {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	trigger := s.observationTriggers[key]
-	delete(s.observationTriggers, key)
+	trigger := observe.ObservationTrigger{}
 
 	request := s.observationSchedule[key]
-	if laneDue(request.Discovery, now) {
-		trigger.DiscoveryDue = true
-		request.Discovery = observe.ObservationLaneRequest{}
-	}
-	if laneDue(request.TargetDiscovery, now) {
-		trigger.TargetDiscoveryDue = true
-		request.TargetDiscovery = observe.ObservationLaneRequest{}
-	}
 	if laneDue(request.RDSImmediate.ObservationLaneRequest, now) {
 		trigger.RDSImmediate = request.RDSImmediate.Scope
 		trigger.RDSImmediateReason = request.RDSImmediate.Reason
 		trigger.RDSImmediateTarget = request.RDSImmediate.Target
 		request.RDSImmediate = observe.RDSImmediateLaneRequest{}
-	}
-	if laneDue(request.Monitor.ObservationLaneRequest, now) {
-		mergeMonitorTrigger(&trigger, request.Monitor.Scope, request.Monitor.Targets, request.Monitor.FirstTarget)
-		request.Monitor = observe.MonitorLaneRequest{}
 	}
 	if request.Any() {
 		s.observationSchedule[key] = request
@@ -183,44 +173,42 @@ func (s *Scheduler) TakeObservationTrigger(key types.NamespacedName, now time.Ti
 	return trigger
 }
 
-// ArmObservation records control's generic request for the next pass. Runtime
-// never names a scenario here; control has already collapsed scenario cadence
-// into discovery, monitor, scope, and target facts.
-func (s *Scheduler) ArmObservation(key types.NamespacedName, request observe.ObservationRequest) {
+// TakeObservationTrigger is a temporary compatibility entry for tests and
+// old Observer fixtures; direct and SQL lanes no longer originate here.
+func (s *Scheduler) TakeObservationTrigger(key types.NamespacedName, now time.Time) observe.ObservationTrigger {
+	return s.TakeImmediateTrigger(key, now)
+}
+
+// ArmImmediate records only a future ticketed RDS request.
+func (s *Scheduler) ArmImmediate(key types.NamespacedName, request observe.RDSImmediateLaneRequest) {
+	if request.NotBefore.IsZero() {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.observationSchedule == nil {
 		s.observationSchedule = map[types.NamespacedName]observe.ObservationRequest{}
 	}
 	scheduled := s.observationSchedule[key]
-	scheduled.Discovery = earlierLane(scheduled.Discovery, request.Discovery)
-	scheduled.TargetDiscovery = earlierLane(scheduled.TargetDiscovery, request.TargetDiscovery)
-	scheduled.RDSImmediate = scheduled.RDSImmediate.Merge(request.RDSImmediate)
-	if !request.Monitor.NotBefore.IsZero() {
-		if scheduled.Monitor.NotBefore.IsZero() {
-			scheduled.Monitor.Scope = request.Monitor.Scope
-		} else if scheduled.Monitor.Scope != observe.MonitorScopeTargetsOnly || request.Monitor.Scope != observe.MonitorScopeTargetsOnly {
-			scheduled.Monitor.Scope = observe.MonitorScopeFull
-		}
-		scheduled.Monitor.ObservationLaneRequest = earlierLane(
-			scheduled.Monitor.ObservationLaneRequest,
-			request.Monitor.ObservationLaneRequest,
-		)
-	}
-	if len(request.Monitor.Targets) > 0 {
-		if scheduled.Monitor.Targets == nil {
-			scheduled.Monitor.Targets = make(map[string]string, len(request.Monitor.Targets))
-		}
-		for name, endpoint := range request.Monitor.Targets {
-			if name != "" && endpoint != "" {
-				scheduled.Monitor.Targets[name] = endpoint
-			}
-		}
-	}
-	if scheduled.Monitor.FirstTarget == "" {
-		scheduled.Monitor.FirstTarget = request.Monitor.FirstTarget
-	}
+	scheduled.RDSImmediate = scheduled.RDSImmediate.Merge(request)
 	s.observationSchedule[key] = scheduled
+}
+
+// ArmObservation is a temporary compatibility entry that retains only the
+// RDS immediate lane; coordinator-owned lanes are deliberately ignored.
+func (s *Scheduler) ArmObservation(key types.NamespacedName, request observe.ObservationRequest) {
+	s.ArmImmediate(key, request.RDSImmediate)
+}
+
+// OfferObservation puts one completed coordinator fact on the controller workqueue.
+func (s *Scheduler) OfferObservation(key types.NamespacedName) bool {
+	events := s.channel()
+	select {
+	case events <- event.GenericEvent{Object: &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name}}}:
+		return true
+	default:
+		return false
+	}
 }
 
 func laneDue(lane observe.ObservationLaneRequest, now time.Time) bool {
@@ -282,9 +270,14 @@ func (s *Scheduler) list(ctx context.Context) ([]v1alpha1.PgBouncerAurora, error
 // before claim filtering: a foreign-but-existing CR is not deleted state.
 func (s *Scheduler) forgetUnseen(crs []v1alpha1.PgBouncerAurora) {
 	seen := make(map[types.NamespacedName]types.UID, len(crs))
+	current := make(map[types.UID]bool, len(crs))
 	for i := range crs {
 		cr := &crs[i]
 		seen[types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}] = cr.UID
+		current[cr.UID] = true
+	}
+	if s.Coordinator != nil {
+		s.Coordinator.Retain(current)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -311,58 +304,25 @@ func (s *Scheduler) forgetUnseen(crs []v1alpha1.PgBouncerAurora) {
 	}
 }
 
-// enqueueDue offers a reconcile when either independent steady cadence is
-// due. The trigger preserves which lane is due: a monitor fast pass does not
-// spend a second SQL discovery, and a discovery-only pass does not spend a
-// direct host probe. The workqueue dedups against watch-driven and
-// RequeueAfter enqueues.
+// enqueueDue offers a reconcile only for a due future RDS immediate request.
+// Direct and fresh-SQL completions enqueue through OfferObservation.
 func (s *Scheduler) enqueueDue(crs []v1alpha1.PgBouncerAurora, now time.Time) {
-	discoveryDue := s.DiscoveryInterval
-	if discoveryDue <= 0 {
-		discoveryDue = 3 * time.Second
-	}
-	monitorDue := s.MonitorInterval
-	if monitorDue <= 0 {
-		monitorDue = 10 * time.Second
-	}
 	events := s.channel()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.lastEnqueue == nil {
 		s.lastEnqueue = map[types.NamespacedName]time.Time{}
 	}
-	if s.lastDiscovery == nil {
-		s.lastDiscovery = map[types.NamespacedName]time.Time{}
-	}
-	if s.lastMonitor == nil {
-		s.lastMonitor = map[types.NamespacedName]time.Time{}
-	}
-	if s.observationTriggers == nil {
-		s.observationTriggers = map[types.NamespacedName]observe.ObservationTrigger{}
-	}
 	for i := range crs {
 		cr := &crs[i]
 		key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
-		discoveryReady := dueAt(s.lastDiscovery[key], now, discoveryDue)
-		monitorReady := dueAt(s.lastMonitor[key], now, monitorDue) || monitorNeedsObservation(cr)
 		scheduledReady := observationRequestDue(s.observationSchedule[key], now)
-		if !discoveryReady && !monitorReady && !scheduledReady {
+		if !scheduledReady {
 			continue
 		}
 		select {
 		case events <- event.GenericEvent{Object: cr}:
 			s.lastEnqueue[key] = now
-			trigger := s.observationTriggers[key]
-			if discoveryReady {
-				s.lastDiscovery[key] = now
-				trigger.DiscoveryDue = true
-			}
-			if monitorReady {
-				trigger.MonitorDue = true
-				trigger.MonitorScope = observe.MonitorScopeFull
-				s.lastMonitor[key] = now
-			}
-			s.observationTriggers[key] = trigger
 		default:
 			// Full buffer: skip — the next tick re-offers.
 		}
@@ -370,10 +330,7 @@ func (s *Scheduler) enqueueDue(crs []v1alpha1.PgBouncerAurora, now time.Time) {
 }
 
 func observationRequestDue(request observe.ObservationRequest, now time.Time) bool {
-	return laneDue(request.Discovery, now) ||
-		laneDue(request.TargetDiscovery, now) ||
-		laneDue(request.Monitor.ObservationLaneRequest, now) ||
-		laneDue(request.RDSImmediate.ObservationLaneRequest, now)
+	return laneDue(request.RDSImmediate.ObservationLaneRequest, now)
 }
 
 func dueAt(last, now time.Time, interval time.Duration) bool {

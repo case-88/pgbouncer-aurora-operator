@@ -1956,9 +1956,12 @@ func TestApplyRejectsInvalidConfigBeforeCheckpoint(t *testing.T) {
 	decision.Report.Failover.Phase = v1alpha1.FailoverDetected
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithStatusSubresource(cr).WithObjects(cr).Build()
 
-	err := Apply(context.Background(), c, cr, decision)
+	result, err := Apply(context.Background(), c, cr, decision)
 	if err == nil || !strings.Contains(err.Error(), "operator-owned") {
 		t.Fatalf("invalid config error = %v", err)
+	}
+	if result.CheckpointSaved {
+		t.Fatal("preflight failure reported a saved checkpoint")
 	}
 	stored := &v1alpha1.PgBouncerAurora{}
 	if err := c.Get(context.Background(), client.ObjectKeyFromObject(cr), stored); err != nil {
@@ -2035,9 +2038,12 @@ func TestApplyCheckpointFailureEmitsNoDecisionEvents(t *testing.T) {
 		Events: []logging.Event{{Summary: "applied projection changed"}},
 	}
 
-	err := Apply(ctx, c, cr, decision)
+	result, err := Apply(ctx, c, cr, decision)
 	if err == nil || !strings.Contains(err.Error(), "injected checkpoint failure") {
 		t.Fatalf("apply error = %v", err)
+	}
+	if result.CheckpointSaved {
+		t.Fatal("checkpoint failure reported a saved checkpoint")
 	}
 	if entries := observedLogs.All(); len(entries) != 0 {
 		t.Fatalf("checkpoint failure emitted events: %#v", entries)
@@ -2079,9 +2085,12 @@ func TestApplyPublishFailureKeepsFailoverRecoveryPhase(t *testing.T) {
 		Writer:     control.RoleTarget{Publish: true, Desired: writerDesired},
 	}
 
-	err := Apply(ctx, c, cr, decision)
+	result, err := Apply(ctx, c, cr, decision)
 	if err == nil || !strings.Contains(err.Error(), "injected writer publish failure") {
 		t.Fatalf("apply error = %v", err)
+	}
+	if !result.CheckpointSaved {
+		t.Fatal("publish failure lost the saved checkpoint boundary")
 	}
 	stored := &v1alpha1.PgBouncerAurora{}
 	if err := base.Get(ctx, client.ObjectKeyFromObject(cr), stored); err != nil {
@@ -2140,9 +2149,12 @@ func TestApplyPublishFailureKeepsBlueGreenRecoveryPhase(t *testing.T) {
 		Events: []logging.Event{{Summary: "applied projection changed"}},
 	}
 
-	err := Apply(ctx, c, cr, decision)
+	result, err := Apply(ctx, c, cr, decision)
 	if err == nil || !strings.Contains(err.Error(), "injected writer publish failure") {
 		t.Fatalf("apply error = %v", err)
+	}
+	if !result.CheckpointSaved {
+		t.Fatal("publish failure lost the saved checkpoint boundary")
 	}
 	stored := &v1alpha1.PgBouncerAurora{}
 	if err := base.Get(ctx, client.ObjectKeyFromObject(cr), stored); err != nil {
@@ -2209,9 +2221,12 @@ func TestApplyStatusFailureEmitsOnlyCompletedBoundaries(t *testing.T) {
 		Events: []logging.Event{{Summary: "applied projection changed"}},
 	}
 
-	err := Apply(ctx, c, cr, decision)
+	result, err := Apply(ctx, c, cr, decision)
 	if err == nil || !strings.Contains(err.Error(), "injected applied status failure") {
 		t.Fatalf("apply error = %v", err)
+	}
+	if !result.CheckpointSaved {
+		t.Fatal("status failure lost the saved checkpoint boundary")
 	}
 	entries := observedLogs.All()
 	phaseIndex := applyLogMessageIndex(entries, "phase changed: Confirmed -> SwitchingResume")

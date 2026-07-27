@@ -519,9 +519,8 @@ func (c *e2eMetadataConn) QueryRow(_ context.Context, sql string, _ ...any) rowS
 
 func (c *e2eMetadataConn) Close(context.Context) error { c.closed = true; return nil }
 
-// TestObserveDeliversMetadataFuncEndToEnd pins the exact path that broke in
-// the metadata delivery incident: SQLDiscovery.CheckMetadataFunc ->
-// SourceMonitor -> copyMonitorObservation -> Snapshot.Monitor.
+// TestObserveDeliversMetadataFuncEndToEnd pins the production metadata path:
+// fresh SQL execution -> coordinator pending result -> immutable capture.
 func TestObserveDeliversMetadataFuncEndToEnd(t *testing.T) {
 	scheme := k8sruntime.NewScheme()
 	if err := clientgoscheme.AddToScheme(scheme); err != nil {
@@ -539,7 +538,7 @@ func TestObserveDeliversMetadataFuncEndToEnd(t *testing.T) {
 	}
 	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
 	cr := &v1alpha1.PgBouncerAurora{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "cr"},
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "cr", UID: "metadata-e2e"},
 		Spec: v1alpha1.PgBouncerAuroraSpec{
 			Secrets: v1alpha1.SecretsSpec{Manager: "manager"},
 			Discovery: v1alpha1.DiscoverySpec{
@@ -551,46 +550,27 @@ func TestObserveDeliversMetadataFuncEndToEnd(t *testing.T) {
 		Status: v1alpha1.PgBouncerAuroraStatus{Topology: v1alpha1.TopologyStatus{Writer: "db-1"}},
 	}
 	now := time.Unix(1752300000, 0)
-	pool := NewProbePool(0, 0)
-	pool.dial = func(context.Context, string) (probeConn, error) {
+	discovery := &SQLDiscovery{Client: client}
+	discovery.metadataDial = func(context.Context, string) (probeConn, error) {
 		return &e2eMetadataConn{identity: "db-1", status: "SWITCHOVER_IN_PROGRESS"}, nil
 	}
-	pool.now = func() time.Time { return now }
-	hosts := HostChecks{
-		Client: client,
-		Pool:   pool,
+	coordinator := NewObservationCoordinator(CoordinatorOptions{
+		SQL: discovery, SQLWorkers: 1, Clock: func() time.Time { return now },
+		MetadataFuncTimeout: time.Second,
+	})
+	startCoordinatorTest(t, coordinator)
+	coordinator.Sync(cr, ObservationPlan{Revision: 1, MetadataFunc: true, MetadataCadence: time.Hour})
+	capture := waitCoordinatorCapture(t, coordinator, cr.UID, func(capture ObservationCapture) bool {
+		return capture.MetadataFunc != nil
+	})
+	check := capture.MetadataFunc
+	if !check.Checked || check.Status != "SWITCHOVER_IN_PROGRESS" ||
+		check.TargetEndpoint != "green.cluster-example" || check.TargetPort != 5432 {
+		t.Fatalf("capture must carry the produced metadata answer: %+v", check)
 	}
-	observer := Observer{
-		Client:              client,
-		SQL:                 &SQLDiscovery{Client: client, metadataDial: pool.dial, metadataNow: pool.now},
-		Hosts:               hosts,
-		ObservationTriggers: &oneShotObservationTrigger{trigger: ObservationTrigger{MonitorDue: true}},
-		Now:                 func() time.Time { return now },
-	}
-
-	snapshot, err := observer.Observe(context.Background(), cr)
-	if err != nil {
-		t.Fatalf("observe: %v", err)
-	}
-	for lane, check := range map[string]*MetadataFuncCheck{
-		"SourceMonitor": snapshot.SourceMonitor.MetadataFunc,
-		"Monitor":       snapshot.Monitor.MetadataFunc,
-	} {
-		if check == nil || !check.Checked || check.Status != "SWITCHOVER_IN_PROGRESS" ||
-			check.TargetEndpoint != "green.cluster-example" || check.TargetPort != 5432 {
-			t.Fatalf("%s must carry the produced metadata answer: %+v", lane, check)
-		}
-	}
-
-	// The pacing gate holds inside the interval: the next pass produces nil
-	// and must not erase anything downstream by itself.
-	observer.ObservationTriggers = &oneShotObservationTrigger{trigger: ObservationTrigger{MonitorDue: true}}
-	second, err := observer.Observe(context.Background(), cr)
-	if err != nil {
-		t.Fatalf("second observe: %v", err)
-	}
-	if second.Monitor.MetadataFunc != nil {
-		t.Fatalf("inside the cadence the producer must return nil, got %+v", second.Monitor.MetadataFunc)
+	coordinator.Ack(cr.UID, capture.Token)
+	if second := coordinator.Capture(cr.UID, now); second.MetadataFunc != nil {
+		t.Fatalf("checkpointed metadata answer replayed: %+v", second.MetadataFunc)
 	}
 }
 

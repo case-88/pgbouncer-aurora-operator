@@ -295,7 +295,7 @@ func reportChangeEvents(s observe.Snapshot, next v1alpha1.PgBouncerAuroraStatus,
 			}
 			// A successful Green fallback only annotates this existing change event;
 			// it never creates a per-cadence INFO line.
-			if check := s.Monitor.MetadataFunc; check != nil && check.GreenRetry && check.Err == "" {
+			if check := s.MetadataFunc; check != nil && check.GreenRetry && check.Err == "" {
 				event.Attrs = append(event.Attrs, "metadataSource", "green-writer-fallback")
 			}
 			// A metadata error matters only while a deployment is known: after
@@ -342,7 +342,11 @@ func reportDebugEvents(s observe.Snapshot, d Decision) []logging.Event {
 		"readers", strings.Join(d.Evidence.Readers, ","),
 		"discoveryRan", s.Discovery.Ran,
 		"discoverySource", s.Discovery.Source,
-		"monitorRan", s.Monitor.Ran,
+		"directEdgeCount", len(s.DirectEdges),
+		"directLevelCount", len(s.DirectLevels.Samples),
+		"discoveryCaptured", s.ObservationToken.DiscoveryAttempt != 0,
+		"targetDiscoveryCaptured", s.ObservationToken.TargetDiscoveryAttempt != 0,
+		"metadataCaptured", s.ObservationToken.MetadataFuncAttempt != 0,
 		"rdsOutcome", s.RDS.Outcome,
 		"rdsFromCache", s.RDS.FromCache,
 		"publishWriter", d.Writer.Publish,

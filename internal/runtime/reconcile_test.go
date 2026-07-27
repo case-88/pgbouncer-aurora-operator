@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -163,6 +164,127 @@ func TestReconcileLoadsCRFromDirectClient(t *testing.T) {
 	if liveGets == 0 {
 		t.Fatal("reconcile never loaded the current CR from the direct client")
 	}
+}
+
+func newCoordinatorReconcileFixture(t *testing.T) (*v1alpha1.PgBouncerAurora, client.WithWatch, *observe.ObservationCoordinator, *Reconciler, ctrl.Request) {
+	t.Helper()
+	now := time.Unix(1_752_300_000, 0)
+	cr := acceptanceCR()
+	cr.UID = types.UID("uid-checkpoint-ack")
+	cr.Spec.Discovery.EndpointDomain = "example"
+	observedAt := metav1.NewTime(now)
+	healthySince := metav1.NewTime(now.Add(-time.Minute))
+	cr.Status.Topology = v1alpha1.TopologyStatus{
+		Confidence: "Confirmed",
+		Writer:     "db-1",
+		Readers:    []string{"db-0", "db-2"},
+		LastDiscovery: v1alpha1.DiscoveryStatus{
+			Writer: "db-1", Readers: []string{"db-0", "db-2"},
+			Endpoints: map[string]string{"db-0": "db-0.example", "db-1": "db-1.example", "db-2": "db-2.example"},
+			Port:      5432, ObservedAt: &observedAt,
+		},
+		Health: map[string]v1alpha1.InstanceHealthStatus{},
+	}
+	for _, member := range []string{"db-0", "db-1", "db-2"} {
+		cr.Status.Topology.Health[member] = v1alpha1.InstanceHealthStatus{
+			Phase: v1alpha1.HealthHealthy, RecoveryStreak: 1,
+			RecoveringSince: &healthySince, LastObservedAt: &observedAt,
+		}
+	}
+	base := fake.NewClientBuilder().
+		WithScheme(acceptanceScheme(t)).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(cr).
+		Build()
+	coordinator := observe.NewObservationCoordinator(observe.CoordinatorOptions{
+		DirectWorkers: 4,
+		SQLWorkers:    1,
+		Clock:         func() time.Time { return now },
+		DirectExecutor: func(_ context.Context, _ *v1alpha1.PgBouncerAurora, subscription observe.DirectSubscription) observe.HostCheck {
+			return observe.HostCheck{
+				Reachable: true, Identity: subscription.Key.Member,
+				ReadOnly: subscription.Key.Member != "db-1", InRecovery: subscription.Key.Member != "db-1",
+			}
+		},
+		SourceDiscoveryExecutor: func(context.Context, *v1alpha1.PgBouncerAurora) observe.DiscoveryObservation {
+			return observe.DiscoveryObservation{
+				Ran: true, Writer: "db-1", Readers: []string{"db-0", "db-2"},
+				Endpoints: map[string]string{"db-0": "db-0.example", "db-1": "db-1.example", "db-2": "db-2.example"}, Port: 5432,
+			}
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- coordinator.Start(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("coordinator stopped with error: %v", err)
+		}
+	})
+	reconciler := &Reconciler{
+		Client: base,
+		Observer: observe.Observer{
+			Client: base, Coordinator: coordinator, Now: func() time.Time { return now },
+			DiscoveryInterval: 3 * time.Second, MonitorInterval: 10 * time.Second,
+		},
+	}
+	loaded := &v1alpha1.PgBouncerAurora{}
+	key := client.ObjectKeyFromObject(cr)
+	if err := base.Get(context.Background(), key, loaded); err != nil {
+		t.Fatalf("load CR for coordinator plan: %v", err)
+	}
+	if _, err := reconciler.Observer.Observe(context.Background(), loaded); err != nil {
+		t.Fatalf("register coordinator plan: %v", err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if capture := coordinator.Capture(cr.UID, now); len(capture.DirectEdges) == 3 && capture.Discovery != nil {
+			return cr, base, coordinator, reconciler, ctrl.Request{NamespacedName: key}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("timed out waiting for coordinator direct and discovery capture")
+	return nil, nil, nil, nil, ctrl.Request{}
+}
+
+func TestCoordinatorReplaysPendingResultUntilCheckpointAck(t *testing.T) {
+	t.Run("checkpoint failure replays capture", func(t *testing.T) {
+		cr, base, coordinator, reconciler, request := newCoordinatorReconcileFixture(t)
+		failing := interceptor.NewClient(base, interceptor.Funcs{
+			SubResourcePatch: func(context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
+				return errors.New("injected checkpoint failure")
+			},
+		})
+		reconciler.ApplyClient = failing
+		before := coordinator.Capture(cr.UID, time.Unix(1_752_300_000, 0))
+		if _, err := reconciler.Reconcile(context.Background(), request); err == nil || !strings.Contains(err.Error(), "injected checkpoint failure") {
+			t.Fatalf("checkpoint failure = %v", err)
+		}
+		after := coordinator.Capture(cr.UID, time.Unix(1_752_300_000, 0))
+		if len(after.DirectEdges) != len(before.DirectEdges) || after.Token != before.Token {
+			t.Fatalf("checkpoint failure acknowledged capture: before=%#v after=%#v", before, after)
+		}
+	})
+
+	t.Run("publish failure acknowledges checkpointed capture", func(t *testing.T) {
+		cr, base, coordinator, reconciler, request := newCoordinatorReconcileFixture(t)
+		failing := interceptor.NewClient(base, interceptor.Funcs{
+			Create: func(ctx context.Context, inner client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if configMap, ok := obj.(*corev1.ConfigMap); ok && configMap.Name == "sample-writer" {
+					return errors.New("injected writer publish failure")
+				}
+				return inner.Create(ctx, obj, opts...)
+			},
+		})
+		reconciler.ApplyClient = failing
+		if _, err := reconciler.Reconcile(context.Background(), request); err == nil || !strings.Contains(err.Error(), "injected writer publish failure") {
+			t.Fatalf("publish failure = %v", err)
+		}
+		if after := coordinator.Capture(cr.UID, time.Unix(1_752_300_000, 0)); len(after.DirectEdges) != 0 || after.Discovery != nil {
+			t.Fatalf("checkpointed capture replayed after publish failure: %#v", after)
+		}
+	})
 }
 
 func encodeReconcileLogEntry(t *testing.T, format logging.Format, crName string) string {
@@ -417,105 +539,23 @@ func schedulerScheme(t *testing.T) *k8sruntime.Scheme {
 	return scheme
 }
 
-// The central tick enqueues a CR when its steady due elapsed and dedups
-// within the due window — drift-free pacing independent of pass outcomes.
-func TestSchedulerEnqueuesDueCRsOnce(t *testing.T) {
-	now := time.Unix(1752300000, 0)
-	a := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "a"}}
-	b := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "b"}}
-	s := &Scheduler{DiscoveryInterval: 3 * time.Second}
-
-	drain := func() []string {
-		var names []string
-		for {
-			select {
-			case ev := <-s.channel():
-				names = append(names, ev.Object.GetName())
-			default:
-				return names
-			}
-		}
+func TestSchedulerCoordinatorEventEnqueuesReconcile(t *testing.T) {
+	key := types.NamespacedName{Namespace: "default", Name: "sample"}
+	s := &Scheduler{}
+	if !s.OfferObservation(key) {
+		t.Fatal("coordinator event was rejected by an empty scheduler queue")
 	}
-
-	s.enqueueDue([]v1alpha1.PgBouncerAurora{*a, *b}, now)
-	if got := drain(); len(got) != 2 {
-		t.Fatalf("first tick must enqueue every CR, got %v", got)
-	}
-	// One second later: inside the due window, nothing re-enqueues.
-	s.enqueueDue([]v1alpha1.PgBouncerAurora{*a, *b}, now.Add(time.Second))
-	if got := drain(); len(got) != 0 {
-		t.Fatalf("a tick inside the due window must not re-enqueue: %v", got)
-	}
-	// Past the due: both go again.
-	s.enqueueDue([]v1alpha1.PgBouncerAurora{*a, *b}, now.Add(4*time.Second))
-	if got := drain(); len(got) != 2 {
-		t.Fatalf("a tick past the due must re-enqueue: %v", got)
-	}
-}
-
-func TestSchedulerSeparatesDiscoveryAndMonitorCadence(t *testing.T) {
-	now := time.Unix(1752300000, 0)
-	cr := v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sample"}}
-	key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
-	s := &Scheduler{DiscoveryInterval: 3 * time.Second, MonitorInterval: 10 * time.Second}
-
-	drainOne := func() {
-		t.Helper()
-		select {
-		case event := <-s.channel():
-			if event.Object.GetNamespace() != cr.Namespace || event.Object.GetName() != cr.Name {
-				t.Fatalf("scheduled %s/%s, want %s/%s", event.Object.GetNamespace(), event.Object.GetName(), cr.Namespace, cr.Name)
-			}
-		default:
-			t.Fatal("expected a scheduled reconcile")
-		}
-	}
-
-	s.enqueueDue([]v1alpha1.PgBouncerAurora{cr}, now)
-	drainOne()
-	if trigger := s.TakeObservationTrigger(key, now); !trigger.DiscoveryDue || !trigger.MonitorDue || trigger.MonitorScope != observe.MonitorScopeFull {
-		t.Fatalf("first due trigger = %#v, want both lanes", trigger)
-	}
-
-	s.enqueueDue([]v1alpha1.PgBouncerAurora{cr}, now.Add(3*time.Second))
-	drainOne()
-	if trigger := s.TakeObservationTrigger(key, now.Add(3*time.Second)); !trigger.DiscoveryDue || trigger.MonitorDue {
-		t.Fatalf("discovery-only trigger = %#v", trigger)
-	}
-
-	s.enqueueDue([]v1alpha1.PgBouncerAurora{cr}, now.Add(10*time.Second))
-	drainOne()
-	if trigger := s.TakeObservationTrigger(key, now.Add(10*time.Second)); !trigger.DiscoveryDue || !trigger.MonitorDue || trigger.MonitorScope != observe.MonitorScopeFull {
-		t.Fatalf("overlapping due trigger = %#v, want both lanes", trigger)
-	}
-}
-
-func TestSchedulerPromptsFirstMonitorForUnobservedCachedMember(t *testing.T) {
-	now := time.Unix(1752300000, 0)
-	cr := v1alpha1.PgBouncerAurora{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sample"},
-		Status:     v1alpha1.PgBouncerAuroraStatus{Topology: v1alpha1.TopologyStatus{Writer: "db-1"}},
-	}
-	key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
-	s := &Scheduler{
-		DiscoveryInterval: time.Hour,
-		MonitorInterval:   time.Hour,
-		lastDiscovery:     map[types.NamespacedName]time.Time{key: now},
-		lastMonitor:       map[types.NamespacedName]time.Time{key: now},
-	}
-
-	s.enqueueDue([]v1alpha1.PgBouncerAurora{cr}, now.Add(time.Second))
 	select {
-	case <-s.channel():
+	case event := <-s.channel():
+		if event.Object.GetNamespace() != key.Namespace || event.Object.GetName() != key.Name {
+			t.Fatalf("coordinator event = %s/%s, want %s", event.Object.GetNamespace(), event.Object.GetName(), key)
+		}
 	default:
-		t.Fatal("a cache member without health must request its first monitor")
-	}
-	if trigger := s.TakeObservationTrigger(key, now.Add(time.Second)); trigger.DiscoveryDue || !trigger.MonitorDue || trigger.MonitorScope != observe.MonitorScopeFull {
-		t.Fatalf("first health trigger = %#v, want monitor only", trigger)
+		t.Fatal("coordinator event did not enqueue a reconcile")
 	}
 }
 
-func TestSchedulerArmedObservationIsOneShot(t *testing.T) {
+func TestSchedulerArmsAndConsumesOnlyRDSImmediate(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	key := types.NamespacedName{Namespace: "default", Name: "sample"}
 	s := &Scheduler{}
@@ -528,12 +568,20 @@ func TestSchedulerArmedObservationIsOneShot(t *testing.T) {
 			Targets:                map[string]string{"db-2": "db-2.example"},
 			FirstTarget:            "db-2",
 		},
+		RDSImmediate: observe.RDSImmediateLaneRequest{
+			ObservationLaneRequest: observe.ObservationLaneRequest{NotBefore: now},
+			Scope:                  observe.RDSImmediateCore,
+			Reason:                 observe.RDSImmediateFailoverWriter,
+			Target:                 "db-1",
+		},
 	})
-	if trigger := s.TakeObservationTrigger(key, now); !trigger.DiscoveryDue || !trigger.TargetDiscoveryDue || !trigger.MonitorDue || trigger.MonitorScope != observe.MonitorScopeTargetsOnly || trigger.MonitorTargets["db-2"] != "db-2.example" || trigger.MonitorFirstTarget != "db-2" {
-		t.Fatalf("armed trigger = %#v", trigger)
+	if trigger := s.TakeImmediateTrigger(key, now); trigger.RDSImmediate != observe.RDSImmediateCore ||
+		trigger.RDSImmediateReason != observe.RDSImmediateFailoverWriter || trigger.RDSImmediateTarget != "db-1" ||
+		trigger.DiscoveryDue || trigger.TargetDiscoveryDue || trigger.MonitorDue {
+		t.Fatalf("scheduler retained a non-RDS lane or lost immediate provenance: %#v", trigger)
 	}
-	if trigger := s.TakeObservationTrigger(key, now); trigger.DiscoveryDue || trigger.TargetDiscoveryDue || trigger.MonitorDue || len(trigger.MonitorTargets) != 0 || trigger.MonitorFirstTarget != "" {
-		t.Fatalf("armed monitor must be consumed once, got %#v", trigger)
+	if trigger := s.TakeImmediateTrigger(key, now); trigger.RDSImmediate != observe.RDSImmediateNone {
+		t.Fatalf("RDS immediate was not consumed once: %#v", trigger)
 	}
 }
 
@@ -541,67 +589,24 @@ func TestSchedulerCoalescesImmediateRDSIntoOneBroadestRequest(t *testing.T) {
 	now := time.Unix(1752300000, 0)
 	key := types.NamespacedName{Namespace: "default", Name: "sample"}
 	s := &Scheduler{}
-	s.ArmObservation(key, observe.ObservationRequest{RDSImmediate: observe.RDSImmediateLaneRequest{
+	s.ArmImmediate(key, observe.RDSImmediateLaneRequest{
 		ObservationLaneRequest: observe.ObservationLaneRequest{NotBefore: now},
 		Scope:                  observe.RDSImmediateCore,
 		Reason:                 observe.RDSImmediateFailoverWriter,
 		Target:                 "db-1",
-	}})
-	s.ArmObservation(key, observe.ObservationRequest{RDSImmediate: observe.RDSImmediateLaneRequest{
+	})
+	s.ArmImmediate(key, observe.RDSImmediateLaneRequest{
 		ObservationLaneRequest: observe.ObservationLaneRequest{NotBefore: now},
 		Scope:                  observe.RDSImmediateBlueGreen,
 		Reason:                 observe.RDSImmediateBlueGreenTerminal,
-	}})
+	})
 
-	if trigger := s.TakeObservationTrigger(key, now); trigger.RDSImmediate != observe.RDSImmediateBlueGreen ||
+	if trigger := s.TakeImmediateTrigger(key, now); trigger.RDSImmediate != observe.RDSImmediateBlueGreen ||
 		trigger.RDSImmediateReason != observe.RDSImmediateBlueGreenTerminal {
 		t.Fatalf("coalesced immediate trigger = %#v, want BlueGreen terminal", trigger)
 	}
-	if trigger := s.TakeObservationTrigger(key, now); trigger.RDSImmediate != observe.RDSImmediateNone {
+	if trigger := s.TakeImmediateTrigger(key, now); trigger.RDSImmediate != observe.RDSImmediateNone {
 		t.Fatalf("immediate request was not consumed once: %#v", trigger)
-	}
-}
-
-func TestSchedulerFullMonitorDominatesTargetOnlyRequest(t *testing.T) {
-	now := time.Unix(1752300000, 0)
-	key := types.NamespacedName{Namespace: "default", Name: "sample"}
-	s := &Scheduler{observationTriggers: map[types.NamespacedName]observe.ObservationTrigger{
-		key: {MonitorDue: true},
-	}}
-	s.ArmObservation(key, observe.ObservationRequest{
-		Monitor: observe.MonitorLaneRequest{
-			ObservationLaneRequest: observe.ObservationLaneRequest{NotBefore: now},
-			Scope:                  observe.MonitorScopeTargetsOnly,
-			Targets:                map[string]string{"db-2": "db-2.example"},
-		},
-	})
-	trigger := s.TakeObservationTrigger(key, now)
-	if !trigger.MonitorDue || trigger.MonitorScope != observe.MonitorScopeFull {
-		t.Fatalf("normal full monitor must dominate target-only request: %#v", trigger)
-	}
-}
-
-func TestSchedulerPreservesIndependentLaneNotBefore(t *testing.T) {
-	now := time.Unix(1752300000, 0)
-	key := types.NamespacedName{Namespace: "default", Name: "sample"}
-	s := &Scheduler{}
-	s.ArmObservation(key, observe.ObservationRequest{
-		Discovery:       observe.ObservationLaneRequest{NotBefore: now.Add(time.Second)},
-		TargetDiscovery: observe.ObservationLaneRequest{NotBefore: now.Add(time.Second)},
-		Monitor: observe.MonitorLaneRequest{
-			ObservationLaneRequest: observe.ObservationLaneRequest{NotBefore: now.Add(100 * time.Millisecond)},
-			Scope:                  observe.MonitorScopeFull,
-		},
-	})
-
-	if trigger := s.TakeObservationTrigger(key, now.Add(50*time.Millisecond)); trigger.DiscoveryDue || trigger.TargetDiscoveryDue || trigger.MonitorDue {
-		t.Fatalf("an early watch consumed a future lane: %#v", trigger)
-	}
-	if trigger := s.TakeObservationTrigger(key, now.Add(100*time.Millisecond)); trigger.DiscoveryDue || trigger.TargetDiscoveryDue || !trigger.MonitorDue {
-		t.Fatalf("the 100ms pass must spend only monitor: %#v", trigger)
-	}
-	if trigger := s.TakeObservationTrigger(key, now.Add(time.Second)); !trigger.DiscoveryDue || !trigger.TargetDiscoveryDue || trigger.MonitorDue {
-		t.Fatalf("the 1s pass must retain both SQL lanes: %#v", trigger)
 	}
 }
 
@@ -649,9 +654,10 @@ func TestSchedulerWaitsForAllInitialClaimChecks(t *testing.T) {
 	s := &Scheduler{ManagerSelf: readyManagerSelf()}
 	crs := []v1alpha1.PgBouncerAurora{first, second}
 
-	held, complete := claims.FilterHeld(context.Background(), crs, now)
-	if complete || len(held) != 1 {
-		t.Fatalf("partial claim pass = held %d complete %t, want 1 false", len(held), complete)
+	filtered := claims.FilterHeld(context.Background(), crs, now)
+	held, complete := filtered.Held, len(filtered.Unknown) == 0
+	if complete || len(held) != 1 || len(filtered.Unknown) != 1 {
+		t.Fatalf("partial claim pass = %#v, want one held and one unknown", filtered)
 	}
 	s.initializeUpgradeLifecycle(context.Background(), held, len(crs), complete, now)
 	if s.lifecycle != upgradeLifecycleInitializing {
@@ -664,9 +670,10 @@ func TestSchedulerWaitsForAllInitialClaimChecks(t *testing.T) {
 		}
 	}
 
-	held, complete = claims.FilterHeld(context.Background(), crs, now.Add(time.Second))
-	if complete || len(held) != 1 {
-		t.Fatalf("claim retry wait = held %d complete %t, want 1 false", len(held), complete)
+	filtered = claims.FilterHeld(context.Background(), crs, now.Add(time.Second))
+	held, complete = filtered.Held, len(filtered.Unknown) == 0
+	if complete || len(held) != 1 || len(filtered.Unknown) != 1 {
+		t.Fatalf("claim retry wait = %#v, want one held and one unknown", filtered)
 	}
 	s.initializeUpgradeLifecycle(context.Background(), held, len(crs), complete, now.Add(time.Second))
 	if s.lifecycle != upgradeLifecycleInitializing {
@@ -674,9 +681,10 @@ func TestSchedulerWaitsForAllInitialClaimChecks(t *testing.T) {
 	}
 
 	now = now.Add(DefaultClaimRenew + time.Second)
-	held, complete = claims.FilterHeld(context.Background(), crs, now)
+	filtered = claims.FilterHeld(context.Background(), crs, now)
+	held, complete = filtered.Held, len(filtered.Unknown) == 0
 	if !complete || len(held) != 2 {
-		t.Fatalf("recovered claim pass = held %d complete %t, want 2 true", len(held), complete)
+		t.Fatalf("recovered claim pass = %#v, want two held", filtered)
 	}
 	s.initializeUpgradeLifecycle(context.Background(), held, len(crs), complete, now)
 	if s.lifecycle != upgradeLifecycleRunning {
@@ -1389,11 +1397,11 @@ func TestClaimTwoIdentitiesOneHolder(t *testing.T) {
 
 	// The scheduler uses the ownership subsystem's filter: only the holder
 	// keeps the CR.
-	if got, complete := a.FilterHeld(context.Background(), []v1alpha1.PgBouncerAurora{*cr}, now); len(got) != 1 || !complete {
-		t.Fatalf("the holder's claim filter must keep the CR: %d", len(got))
+	if got := a.FilterHeld(context.Background(), []v1alpha1.PgBouncerAurora{*cr}, now); len(got.Held) != 1 || len(got.Foreign) != 0 || len(got.Unknown) != 0 {
+		t.Fatalf("the holder's claim filter must keep the CR: %#v", got)
 	}
-	if got, complete := b.FilterHeld(context.Background(), []v1alpha1.PgBouncerAurora{*cr}, now); len(got) != 0 || !complete {
-		t.Fatalf("a non-holder's claim filter must drop the CR: %d", len(got))
+	if got := b.FilterHeld(context.Background(), []v1alpha1.PgBouncerAurora{*cr}, now); len(got.Held) != 0 || len(got.Foreign) != 1 || len(got.Unknown) != 0 {
+		t.Fatalf("a non-holder's claim filter must classify the CR foreign: %#v", got)
 	}
 
 	// status.operatorClaim records the holder, not the skipper.
@@ -1403,6 +1411,95 @@ func TestClaimTwoIdentitiesOneHolder(t *testing.T) {
 	}
 	if got.Status.OperatorClaim.OperatorID != "default/op-a" {
 		t.Fatalf("claim record = %+v", got.Status.OperatorClaim)
+	}
+}
+
+func TestSchedulerClaimTriStateControlsCoordinatorLifecycle(t *testing.T) {
+	now := time.Unix(1_752_300_000, 0)
+	var clockNanos atomic.Int64
+	clockNanos.Store(now.UnixNano())
+	nowFn := func() time.Time { return time.Unix(0, clockNanos.Load()) }
+	makeCR := func(name, uid string) *v1alpha1.PgBouncerAurora {
+		return &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default", Name: name, UID: types.UID(uid),
+		}}
+	}
+	held := makeCR("held", "uid-held")
+	foreign := makeCR("foreign", "uid-foreign")
+	unknown := makeCR("unknown", "uid-unknown")
+	base := fake.NewClientBuilder().WithScheme(claimScheme(t)).
+		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
+		WithObjects(held, foreign, unknown).Build()
+	foreignHolder := &OperatorClaims{Client: base, OperatorID: "default/op-b", Now: nowFn}
+	if ok, err := foreignHolder.Permit(context.Background(), foreign); err != nil || !ok {
+		t.Fatalf("seed foreign claim: held=%t err=%v", ok, err)
+	}
+	var failUnknown atomic.Bool
+	failUnknown.Store(true)
+	claimsClient := interceptor.NewClient(base, interceptor.Funcs{
+		Get: func(ctx context.Context, inner client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, isLease := obj.(*coordinationv1.Lease); isLease && key.Name == ClaimLeaseName(unknown.Name) && failUnknown.Load() {
+				return errors.New("injected lease read failure")
+			}
+			return inner.Get(ctx, key, obj, opts...)
+		},
+	})
+	claims := &OperatorClaims{Client: claimsClient, OperatorID: "default/op-a", Now: nowFn}
+	executed := make(chan string, 3)
+	coordinator := observe.NewObservationCoordinator(observe.CoordinatorOptions{
+		DirectWorkers: 3,
+		Clock:         nowFn,
+		DirectExecutor: func(_ context.Context, cr *v1alpha1.PgBouncerAurora, _ observe.DirectSubscription) observe.HostCheck {
+			executed <- cr.Name
+			return observe.HostCheck{Reachable: true, Identity: cr.Name}
+		},
+	})
+	for _, cr := range []*v1alpha1.PgBouncerAurora{held, foreign, unknown} {
+		coordinator.Sync(cr, observe.ObservationPlan{Revision: 1, Direct: []observe.DirectSubscription{{
+			Key:      observe.DirectSubscriptionKey{Lane: observe.DirectLaneSource, Member: cr.Name, Coordinate: "instance"},
+			Endpoint: cr.Name + ".example", Port: 5432, Cadence: time.Hour, Revision: 1,
+		}}})
+	}
+	scheduler := &Scheduler{Client: claimsClient, Claims: claims, Coordinator: coordinator, Now: nowFn}
+	scheduler.tick(context.Background())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- coordinator.Start(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("coordinator stopped with error: %v", err)
+		}
+	})
+	select {
+	case got := <-executed:
+		if got != held.Name {
+			t.Fatalf("first executable claim = %s, want %s", got, held.Name)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("held coordinator plan did not execute")
+	}
+	select {
+	case got := <-executed:
+		t.Fatalf("foreign or unknown plan executed: %s", got)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	failUnknown.Store(false)
+	now = now.Add(DefaultClaimRenew + time.Second)
+	clockNanos.Store(now.UnixNano())
+	scheduler.tick(context.Background())
+	select {
+	case got := <-executed:
+		if got != unknown.Name {
+			t.Fatalf("recovered claim executed %s, want %s", got, unknown.Name)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Unknown -> Held did not resume the preserved plan")
+	}
+	if capture := coordinator.Capture(foreign.UID, now); len(capture.DirectEdges) != 0 || len(capture.DirectLevels.Samples) != 0 {
+		t.Fatalf("foreign claim retained coordinator facts: %#v", capture)
 	}
 }
 
@@ -1585,8 +1682,8 @@ func TestClaimAPIErrorFailsClosed(t *testing.T) {
 	if held, err := a.Permit(context.Background(), cr); err == nil || held {
 		t.Fatalf("an unreadable lease must fail closed: held=%v err=%v", held, err)
 	}
-	if got, complete := a.FilterHeld(context.Background(), []v1alpha1.PgBouncerAurora{*cr}, now.Add(DefaultClaimRenew+time.Second)); len(got) != 0 || complete {
-		t.Fatalf("the claim filter must report an unreadable claim: held=%d complete=%t", len(got), complete)
+	if got := a.FilterHeld(context.Background(), []v1alpha1.PgBouncerAurora{*cr}, now.Add(DefaultClaimRenew+time.Second)); len(got.Held) != 0 || len(got.Unknown) != 1 {
+		t.Fatalf("the claim filter must report an unreadable claim: %#v", got)
 	}
 }
 
@@ -1664,9 +1761,9 @@ func TestClaimSkipsCRsOutsideWatchScope(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
-	held, complete := claims.FilterHeld(context.Background(), crs, now)
-	if !complete || len(held) != 1 || held[0].Name != "sample" {
-		t.Fatalf("only the in-scope CR may be claimed: held=%+v complete=%t", held, complete)
+	filtered := claims.FilterHeld(context.Background(), crs, now)
+	if len(filtered.Unknown) != 0 || len(filtered.Held) != 1 || filtered.Held[0].Name != "sample" {
+		t.Fatalf("only the in-scope CR may be claimed: %#v", filtered)
 	}
 	// No claim Lease may exist for the out-of-scope CR.
 	lease := &coordinationv1.Lease{}
@@ -1676,59 +1773,50 @@ func TestClaimSkipsCRsOutsideWatchScope(t *testing.T) {
 	}
 }
 
-type forgetRecordingMonitor struct {
-	observe.NoopProbeMaintenance
-	forgot []string
-}
-
-func (m *forgetRecordingMonitor) Check(context.Context, *v1alpha1.PgBouncerAurora, map[string]string, int32) observe.MonitorObservation {
-	return observe.MonitorObservation{Ran: true}
-}
-
-func (m *forgetRecordingMonitor) ForgetProbes(namespace, name string) {
-	m.forgot = append(m.forgot, namespace+"/"+name)
-}
-
-type forgetRecordingDiscovery struct {
-	forgot []string
-}
-
-func (d *forgetRecordingDiscovery) Discover(context.Context, *v1alpha1.PgBouncerAurora) observe.DiscoveryObservation {
-	return observe.DiscoveryObservation{}
-}
-
-func (d *forgetRecordingDiscovery) CheckMetadataFunc(context.Context, *v1alpha1.PgBouncerAurora) *observe.MetadataFuncCheck {
-	return nil
-}
-
-func (d *forgetRecordingDiscovery) ForgetMetadataFunc(namespace, name string) {
-	d.forgot = append(d.forgot, namespace+"/"+name)
-}
-
-func TestReconcileNotFoundForgetsProbeWires(t *testing.T) {
+func TestReconcileNotFoundForgetsCoordinatorUID(t *testing.T) {
 	scheme := acceptanceScheme(t)
 	empty := fake.NewClientBuilder().WithScheme(scheme).
 		WithStatusSubresource(&v1alpha1.PgBouncerAurora{}).
 		Build()
-	monitor := &forgetRecordingMonitor{}
-	discovery := &forgetRecordingDiscovery{}
+	uid := types.UID("uid-gone")
+	started := make(chan struct{})
+	release := make(chan struct{})
+	coordinator := observe.NewObservationCoordinator(observe.CoordinatorOptions{
+		DirectWorkers: 1,
+		DirectExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, observe.DirectSubscription) observe.HostCheck {
+			close(started)
+			<-release
+			return observe.HostCheck{Reachable: true, Identity: "db-1"}
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- coordinator.Start(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("coordinator stopped with error: %v", err)
+		}
+	})
+	coordinator.Sync(&v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "default", Name: "gone", UID: uid,
+	}}, observe.ObservationPlan{Revision: 1, Direct: []observe.DirectSubscription{{
+		Key:      observe.DirectSubscriptionKey{Lane: observe.DirectLaneSource, Member: "db-1", Coordinate: "instance"},
+		Endpoint: "db-1.example", Port: 5432, Cadence: time.Hour, Revision: 1,
+	}}})
+	<-started
 	r := &Reconciler{
 		Client:      empty,
 		ApplyClient: empty,
-		Observer: observe.Observer{
-			SQL:   discovery,
-			Hosts: monitor,
-			Now:   func() time.Time { return time.Unix(1752300000, 0) },
-		},
+		Observer:    observe.Observer{Coordinator: coordinator, Now: func() time.Time { return time.Unix(1752300000, 0) }},
 	}
 	request := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "gone"}}
 	if _, err := r.Reconcile(context.Background(), request); err != nil {
 		t.Fatalf("not-found reconcile: %v", err)
 	}
-	if len(monitor.forgot) != 1 || monitor.forgot[0] != "default/gone" {
-		t.Fatalf("a deleted CR must forget its probe wires exactly once: %v", monitor.forgot)
-	}
-	if len(discovery.forgot) != 1 || discovery.forgot[0] != "default/gone" {
-		t.Fatalf("a deleted CR must forget its metadata cadence exactly once: %v", discovery.forgot)
+	close(release)
+	time.Sleep(20 * time.Millisecond)
+	if capture := coordinator.Capture(uid, time.Now()); len(capture.DirectEdges) != 0 || len(capture.DirectLevels.Samples) != 0 {
+		t.Fatalf("not-found cleanup accepted a late result: %#v", capture)
 	}
 }

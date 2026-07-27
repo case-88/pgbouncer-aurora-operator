@@ -61,6 +61,13 @@ type claimRecord struct {
 	at  time.Time
 }
 
+// ClaimFilterResult preserves the ownership tri-state per CR.
+type ClaimFilterResult struct {
+	Held    []v1alpha1.PgBouncerAurora
+	Foreign []types.UID
+	Unknown []types.UID
+}
+
 func (c *OperatorClaims) ttl() time.Duration {
 	ttl := c.TTL
 	if ttl <= 0 {
@@ -147,10 +154,9 @@ func (c *OperatorClaims) SyncDue(key types.NamespacedName, uid types.UID, now ti
 // ownership subsystem so scheduler only works with the CRs it may schedule.
 // Complete is false when any claim could not be read; a valid foreign claim is
 // a completed decision and simply excludes that CR.
-func (c *OperatorClaims) FilterHeld(ctx context.Context, crs []v1alpha1.PgBouncerAurora, now time.Time) ([]v1alpha1.PgBouncerAurora, bool) {
+func (c *OperatorClaims) FilterHeld(ctx context.Context, crs []v1alpha1.PgBouncerAurora, now time.Time) ClaimFilterResult {
 	c.ForgetUnseen(crs)
-	held := make([]v1alpha1.PgBouncerAurora, 0, len(crs))
-	complete := true
+	result := ClaimFilterResult{Held: make([]v1alpha1.PgBouncerAurora, 0, len(crs))}
 	for i := range crs {
 		cr := &crs[i]
 		key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
@@ -159,21 +165,24 @@ func (c *OperatorClaims) FilterHeld(ctx context.Context, crs []v1alpha1.PgBounce
 			if err != nil {
 				// Fail-closed: an unreadable Lease stops this CR's workers.
 				log.Log.WithName("runtime.ownership").Error(err, "schedule: claim sync", "cr", cr.Name)
-				complete = false
+				result.Unknown = append(result.Unknown, cr.UID)
 				continue
 			}
 			if !ok {
+				result.Foreign = append(result.Foreign, cr.UID)
 				continue
 			}
 		} else if !c.StillHeld(key, cr.UID) {
-			if !c.recentlyDenied(key, cr.UID, now) {
-				complete = false
+			if c.recentlyDenied(key, cr.UID, now) {
+				result.Foreign = append(result.Foreign, cr.UID)
+			} else {
+				result.Unknown = append(result.Unknown, cr.UID)
 			}
 			continue
 		}
-		held = append(held, *cr)
+		result.Held = append(result.Held, *cr)
 	}
-	return held, complete
+	return result
 }
 
 func (c *OperatorClaims) recentlyDenied(key types.NamespacedName, uid types.UID, now time.Time) bool {
