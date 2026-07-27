@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
@@ -70,7 +71,15 @@ func (m HostChecks) Check(ctx context.Context, cr *v1alpha1.PgBouncerAurora, end
 		go func() {
 			defer wg.Done()
 			for task := range tasks {
-				check := m.checkOne(ctx, cr, task.name, task.endpoint, port, username, password, timeout)
+				raw := m.checkTargetRaw(ctx, cr, task.endpoint, port, username, password, timeout)
+				expected := expectedIdentityFor(task.name)
+				check := projectHostCheck(expected, raw)
+				if raw.Reachable && !check.Reachable && m.Pool != nil {
+					entry := m.Pool.entry(cr.UID, types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}, task.endpoint, port)
+					entry.mu.Lock()
+					entry.close()
+					entry.mu.Unlock()
+				}
 				mu.Lock()
 				out.Hosts[task.name] = check
 				mu.Unlock()
@@ -119,7 +128,7 @@ func (m HostChecks) PruneProbes(cr *v1alpha1.PgBouncerAurora, retained map[Probe
 	if m.Pool == nil {
 		return
 	}
-	m.Pool.prune(crKey(cr), retained)
+	m.Pool.prune(cr.UID, retained)
 }
 
 // ForgetProbes is the CR-deletion boundary: the runtime calls it on NotFound
@@ -128,14 +137,25 @@ func (m HostChecks) ForgetProbes(namespace, name string) {
 	if m.Pool == nil {
 		return
 	}
-	m.Pool.Forget(namespace + "/" + name)
+	key := types.NamespacedName{Namespace: namespace, Name: name}
+	m.Pool.mu.Lock()
+	uids := make([]types.UID, 0, 1)
+	for uid, owner := range m.Pool.owners {
+		if owner == key {
+			uids = append(uids, uid)
+		}
+	}
+	m.Pool.mu.Unlock()
+	for _, uid := range uids {
+		m.Pool.Forget(uid)
+	}
 }
 
-func (m HostChecks) checkOne(ctx context.Context, cr *v1alpha1.PgBouncerAurora, name, endpoint string, port int32, username, password string, timeout time.Duration) HostCheck {
+// checkTargetRaw probes one physical endpoint without applying semantic identity policy.
+func (m HostChecks) checkTargetRaw(ctx context.Context, cr *v1alpha1.PgBouncerAurora, endpoint string, port int32, username, password string, timeout time.Duration) HostCheck {
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	expectedIdentity := expectedIdentityFor(name)
 	dsn := discoveryDSN(cr, endpoint, port, username, password, timeout)
 	started := m.clock()
 	if m.Pool != nil {
@@ -148,13 +168,14 @@ func (m HostChecks) checkOne(ctx context.Context, cr *v1alpha1.PgBouncerAurora, 
 			return HostCheck{Err: err.Error()}
 		}
 		defer conn.Close(context.Background())
-		return probeHost(dialCtx, conn, expectedIdentity, started)
+		return probeHost(dialCtx, conn, started)
 	}
 
-	entry := m.Pool.entry(crKey(cr), endpoint, port)
+	entry := m.Pool.entry(cr.UID, types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}, endpoint, port)
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 
+	priorIdentity := entry.identity
 	reused := entry.conn != nil &&
 		entry.uses < m.Pool.reuseLimit() && started.Sub(entry.connectedAt) < m.Pool.connLifetime()
 	if !reused {
@@ -163,7 +184,7 @@ func (m HostChecks) checkOne(ctx context.Context, cr *v1alpha1.PgBouncerAurora, 
 			return HostCheck{Err: err.Error()}
 		}
 	}
-	check := probeHost(dialCtx, entry.conn, expectedIdentity, started)
+	check := probeHost(dialCtx, entry.conn, started)
 	if !check.Reachable && reused {
 		// A reused wire may be stale — broken, or silently re-pointed at
 		// another instance. One fresh dial decides whether the member or
@@ -172,10 +193,20 @@ func (m HostChecks) checkOne(ctx context.Context, cr *v1alpha1.PgBouncerAurora, 
 		if err := m.Pool.redial(dialCtx, entry, dsn); err != nil {
 			return HostCheck{Err: err.Error()}
 		}
-		check = probeHost(dialCtx, entry.conn, expectedIdentity, started)
+		check = probeHost(dialCtx, entry.conn, started)
+	}
+	if check.Reachable && reused && priorIdentity != "" && check.Identity != priorIdentity {
+		// A reused DNS wire may still point at the old Aurora instance. One
+		// fresh dial distinguishes a stale socket from an endpoint move.
+		entry.close()
+		if err := m.Pool.redial(dialCtx, entry, dsn); err != nil {
+			return HostCheck{Err: err.Error()}
+		}
+		check = probeHost(dialCtx, entry.conn, started)
 	}
 	if check.Reachable {
 		entry.uses++
+		entry.identity = check.Identity
 	} else {
 		// Only a successful observation keeps a pooled wire.
 		entry.close()
@@ -183,7 +214,7 @@ func (m HostChecks) checkOne(ctx context.Context, cr *v1alpha1.PgBouncerAurora, 
 	return check
 }
 
-func probeHost(ctx context.Context, conn probeConn, expectedIdentity string, started time.Time) HostCheck {
+func probeHost(ctx context.Context, conn probeConn, started time.Time) HostCheck {
 	var inRecovery bool
 	var readOnly string
 	var identity string
@@ -193,18 +224,13 @@ func probeHost(ctx context.Context, conn probeConn, expectedIdentity string, sta
 		"SELECT pg_is_in_recovery(), current_setting('transaction_read_only'), aurora_db_instance_identifier(), coalesce(host(inet_server_addr()), ''), inet_server_port()",
 	).Scan(&inRecovery, &readOnly, &identity, &address, &serverPort)
 	latency := time.Since(started)
-	return hostCheckFromProbe(expectedIdentity, inRecovery, readOnly, identity, address, serverPort, latency, err)
+	return hostCheckFromProbe(inRecovery, readOnly, identity, address, serverPort, latency, err)
 }
 
-// hostCheckFromProbe accepts a monitor fact only when the entire role/identity
-// query succeeded and the answering Aurora instance is the member requested by
-// control. A TCP connection alone is not health or role evidence.
-func hostCheckFromProbe(expectedIdentity string, inRecovery bool, readOnly, identity, address string, serverPort int32, latency time.Duration, queryErr error) HostCheck {
+// hostCheckFromProbe preserves every successful raw role and identity fact.
+func hostCheckFromProbe(inRecovery bool, readOnly, identity, address string, serverPort int32, latency time.Duration, queryErr error) HostCheck {
 	if queryErr != nil {
 		return HostCheck{Err: fmt.Sprintf("probe query: %v", queryErr)}
-	}
-	if expectedIdentity != "" && identity != expectedIdentity {
-		return HostCheck{Err: fmt.Sprintf("probe identity mismatch: expected %s, got %s", expectedIdentity, identity)}
 	}
 	return HostCheck{
 		Reachable:     true,
@@ -215,4 +241,14 @@ func hostCheckFromProbe(expectedIdentity string, inRecovery bool, readOnly, iden
 		Port:          serverPort,
 		LatencyMillis: latency.Milliseconds(),
 	}
+}
+
+// projectHostCheck applies the old semantic identity failure to a raw fact.
+func projectHostCheck(expectedIdentity string, raw HostCheck) HostCheck {
+	if !raw.Reachable || expectedIdentity == "" || raw.Identity == expectedIdentity {
+		return raw
+	}
+	raw.Reachable = false
+	raw.Err = fmt.Sprintf("probe identity mismatch: expected %s, got %s", expectedIdentity, raw.Identity)
+	return raw
 }

@@ -123,15 +123,19 @@ func TestMonitorWorkerCountBoundsOneCRLane(t *testing.T) {
 
 func TestHostCheckFromProbeRequiresCompleteMatchingSQLFact(t *testing.T) {
 	queryErr := errors.New("query failed")
-	if got := hostCheckFromProbe("db-1", false, "off", "", "", 0, time.Millisecond, queryErr); got.Reachable || !strings.Contains(got.Err, "probe query") {
+	if got := hostCheckFromProbe(false, "off", "", "", 0, time.Millisecond, queryErr); got.Reachable || !strings.Contains(got.Err, "probe query") {
 		t.Fatalf("query failure must be unreachable: %+v", got)
 	}
 
-	if got := hostCheckFromProbe("db-1", false, "off", "db-2", "192.0.2.2", 5432, time.Millisecond, nil); got.Reachable || !strings.Contains(got.Err, "identity") {
+	raw := hostCheckFromProbe(false, "off", "db-2", "192.0.2.2", 5432, time.Millisecond, nil)
+	if !raw.Reachable || raw.Identity != "db-2" {
+		t.Fatalf("raw identity mismatch must remain observable: %+v", raw)
+	}
+	if got := projectHostCheck("db-1", raw); got.Reachable || !strings.Contains(got.Err, "identity") {
 		t.Fatalf("identity mismatch must be unreachable: %+v", got)
 	}
 
-	got := hostCheckFromProbe("db-1", true, "on", "db-1", "192.0.2.1", 5432, 3*time.Millisecond, nil)
+	got := projectHostCheck("db-1", hostCheckFromProbe(true, "on", "db-1", "192.0.2.1", 5432, 3*time.Millisecond, nil))
 	if !got.Reachable || !got.InRecovery || !got.ReadOnly || got.Identity != "db-1" || got.Address != "192.0.2.1" || got.Port != 5432 || got.LatencyMillis != 3 {
 		t.Fatalf("complete matching probe was not projected: %+v", got)
 	}
@@ -3115,5 +3119,210 @@ func TestCoordinatorRetriesCriticalEventUntilAccepted(t *testing.T) {
 	defer mu.Unlock()
 	if attempts != 2 {
 		t.Fatalf("event attempts = %d, want exactly one retry", attempts)
+	}
+}
+
+// Semantic subscriptions sharing one physical endpoint execute one query and fan out one raw result.
+func TestCoordinatorDeduplicatesPhysicalDirectTarget(t *testing.T) {
+	uid := types.UID("uid-physical")
+	var mu sync.Mutex
+	calls := 0
+	coordinator := NewObservationCoordinator(CoordinatorOptions{
+		DirectWorkers: 2,
+		DirectExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, DirectSubscription) HostCheck {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+			return HostCheck{Reachable: true, Identity: "db-1", Address: "192.0.2.10", Port: 5432}
+		},
+	})
+	startCoordinatorTest(t, coordinator)
+	cr := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "sample", UID: uid}}
+	coordinator.Sync(cr, ObservationPlan{Revision: 1, Direct: []DirectSubscription{
+		{Key: DirectSubscriptionKey{Lane: "source", Member: "db-1", Coordinate: "instance"}, Endpoint: "db-1.example", Port: 5432, Cadence: time.Hour, Revision: 1},
+		{Key: DirectSubscriptionKey{Lane: "handoff", Member: "db-1", Coordinate: "cluster"}, Endpoint: "db-1.example", Port: 5432, Cadence: time.Hour, Revision: 1},
+	}})
+	capture := waitCoordinatorCapture(t, coordinator, uid, func(capture ObservationCapture) bool {
+		return len(capture.DirectEdges) == 2
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("physical endpoint calls = %d, want one query for two semantic edges: %#v", calls, capture.DirectEdges)
+	}
+}
+
+// A blocked source endpoint cannot delay a completed critical Green sample.
+func TestCoordinatorPublishesGreenWriterBeforeBlockedSource(t *testing.T) {
+	uid := types.UID("uid-independent-wire")
+	sourceStarted := make(chan struct{})
+	releaseSource := make(chan struct{})
+	coordinator := NewObservationCoordinator(CoordinatorOptions{
+		DirectWorkers: 2,
+		DirectExecutor: func(_ context.Context, _ *v1alpha1.PgBouncerAurora, subscription DirectSubscription) HostCheck {
+			if subscription.Endpoint == "source.example" {
+				close(sourceStarted)
+				<-releaseSource
+				return HostCheck{Err: "timeout"}
+			}
+			return HostCheck{Reachable: true, Identity: "green-writer", Address: "10.0.0.2", Port: 5432}
+		},
+	})
+	startCoordinatorTest(t, coordinator)
+	cr := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "sample", UID: uid}}
+	greenKey := DirectSubscriptionKey{Lane: "target", Member: "green-writer", Coordinate: "active"}
+	coordinator.Sync(cr, ObservationPlan{Revision: 1, Direct: []DirectSubscription{
+		{Key: DirectSubscriptionKey{Lane: "source", Member: "blue-writer", Coordinate: "endpoint"}, Endpoint: "source.example", Port: 5432, Cadence: time.Hour, Revision: 1},
+		{Key: greenKey, Endpoint: "10.0.0.2", Port: 5432, Cadence: time.Hour, Priority: 1, Revision: 1},
+	}})
+	<-sourceStarted
+	capture := waitCoordinatorCapture(t, coordinator, uid, func(capture ObservationCapture) bool {
+		level, ok := capture.DirectLevels.Samples[greenKey]
+		return ok && level.Check.Reachable
+	})
+	if len(capture.DirectEdges) != 1 || capture.DirectEdges[0].Key != greenKey {
+		t.Fatalf("blocked source joined the Green result: %#v", capture.DirectEdges)
+	}
+	close(releaseSource)
+}
+
+// The dormant plan builder derives every direct wire from durable topology and coordinates.
+func TestBuildObservationPlanUsesDurableCoordinates(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	cr := cachedMonitorResource()
+	cr.UID = "uid-plan"
+	cr.Spec.Discovery.ClusterName = "sample"
+	cr.Spec.Discovery.EndpointDomain = "example"
+	cr.Status.BlueGreen.Phase = v1alpha1.BlueGreenSettling
+	setTargetDiscoveryCheckpoint(cr, "green-writer", []string{"green-reader"}, map[string]string{
+		"green-writer": "green-writer.example",
+		"green-reader": "green-reader.example",
+	})
+	cr.Status.BlueGreen.Coordinates = &v1alpha1.BlueGreenCoordinateSetStatus{Members: []v1alpha1.BlueGreenMemberCoordinateStatus{
+		{
+			DeploymentIdentifier: "bgd-probe-1", Lane: v1alpha1.BlueGreenLaneTarget, ObservedLabel: "green-writer",
+			Endpoint: "green-writer.example", Address: "10.0.0.2", ActiveCoordinate: "10.0.0.2", Port: 5432,
+			CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
+			Candidate:       &v1alpha1.BlueGreenCoordinateCandidateStatus{Address: "10.0.0.3", Port: 5432},
+		},
+	}}
+	plan := (Observer{MonitorInterval: 10 * time.Second}).buildObservationPlan(cr, now)
+	got := map[DirectSubscriptionKey]DirectSubscription{}
+	for _, subscription := range plan.Direct {
+		got[subscription.Key] = subscription
+	}
+	want := map[DirectSubscriptionKey]string{
+		{Lane: "source", Member: cr.Status.Topology.Writer, Coordinate: "instance"}: instanceEndpoint(cr.Status.Topology.Writer, cr.Spec.Discovery.EndpointDomain),
+		{Lane: "target", Member: "green-writer", Coordinate: "active"}:              "10.0.0.2",
+		{Lane: "target", Member: "green-writer", Coordinate: "candidate"}:           "10.0.0.3",
+		{Lane: "target", Member: "green-writer", Coordinate: "dns"}:                 "green-writer.example",
+		{Lane: "target", Member: "green-reader", Coordinate: "dns"}:                 "green-reader.example",
+		{Lane: "handoff", Member: "cluster:writer", Coordinate: "cluster"}:          "sample.cluster-example",
+		{Lane: "handoff", Member: "cluster:reader", Coordinate: "cluster-ro"}:       "sample.cluster-ro-example",
+	}
+	for key, endpoint := range want {
+		subscription, ok := got[key]
+		if !ok || subscription.Endpoint != endpoint || subscription.Cadence != 100*time.Millisecond {
+			t.Fatalf("subscription %v = %+v, want endpoint=%s cadence=100ms", key, subscription, endpoint)
+		}
+	}
+	if got[DirectSubscriptionKey{Lane: "target", Member: "green-writer", Coordinate: "active"}].Priority != 1 ||
+		got[DirectSubscriptionKey{Lane: "target", Member: "green-writer", Coordinate: "dns"}].Priority != 1 ||
+		got[DirectSubscriptionKey{Lane: "handoff", Member: "cluster:writer", Coordinate: "cluster"}].Priority != 1 {
+		t.Fatalf("critical writer subscriptions were not prioritized: %#v", got)
+	}
+	if plan.Revision == 0 {
+		t.Fatal("durable plan revision must never be zero")
+	}
+	replay := (Observer{MonitorInterval: 10 * time.Second}).buildObservationPlan(cr.DeepCopy(), now.Add(time.Hour))
+	if replay.Revision != plan.Revision || !reflect.DeepEqual(replay.Direct, plan.Direct) {
+		t.Fatalf("wall clock changed a durable plan: first=%#v replay=%#v", plan, replay)
+	}
+	refreshedTarget := cr.DeepCopy()
+	refreshedAt := metav1.NewTime(cr.Status.BlueGreen.TargetDiscovery.ObservedAt.Add(time.Second))
+	refreshedTarget.Status.BlueGreen.TargetDiscovery.ObservedAt = &refreshedAt
+	if next := (Observer{MonitorInterval: 10 * time.Second}).buildObservationPlan(refreshedTarget, now); next.Revision != plan.Revision {
+		t.Fatal("timestamp-only target discovery refresh reset direct monitor revision")
+	}
+	changed := cr.DeepCopy()
+	changed.Status.BlueGreen.CompletionSource = "metadataFunc"
+	completedAt := metav1.NewTime(now)
+	changed.Status.BlueGreen.MetadataFunc = &v1alpha1.BlueGreenMetadataFuncStatus{
+		State: v1alpha1.BlueGreenMetadataFuncCompleted, ObservedAt: &completedAt,
+	}
+	terminal := (Observer{MonitorInterval: 10 * time.Second}).buildObservationPlan(changed, now)
+	if terminal.Revision == plan.Revision {
+		t.Fatal("terminal latch did not fence pre-completion direct samples")
+	}
+	discoveredAt := metav1.NewTime(now.Add(time.Second))
+	changed.Status.Topology.LastDiscovery.ObservedAt = &discoveredAt
+	jumpTwo := (Observer{MonitorInterval: 10 * time.Second}).buildObservationPlan(changed, now)
+	if jumpTwo.Revision == terminal.Revision {
+		t.Fatal("post-completion source discovery did not open a new Jump 2 revision")
+	}
+	restampedAt := metav1.NewTime(now.Add(2 * time.Second))
+	changed.Status.Topology.LastDiscovery.ObservedAt = &restampedAt
+	if next := (Observer{MonitorInterval: 10 * time.Second}).buildObservationPlan(changed, now); next.Revision != jumpTwo.Revision {
+		t.Fatal("later source discovery timestamp reset the established Jump 2 revision")
+	}
+}
+
+// Legacy Stable failover facts still restore the fast old/new writer plan.
+func TestBuildObservationPlanRestoresLegacyFailoverWindow(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	cr := cachedMonitorResource()
+	cr.Status.BlueGreen = v1alpha1.BlueGreenStatus{}
+	switchedAt := metav1.NewTime(now.Add(-time.Second))
+	cr.Status.Failover = v1alpha1.FailoverStatus{
+		Phase: v1alpha1.FailoverStable, OldWriter: cr.Status.Topology.Writer, NewWriter: "db-new", SwitchedAt: &switchedAt,
+	}
+	plan := (Observer{MonitorInterval: 10 * time.Second}).buildObservationPlan(cr, now)
+	found := 0
+	for _, subscription := range plan.Direct {
+		if subscription.Key.Member == cr.Status.Failover.OldWriter || subscription.Key.Member == cr.Status.Failover.NewWriter {
+			found++
+			if subscription.Cadence != 100*time.Millisecond || subscription.Priority != 1 {
+				t.Fatalf("legacy failover subscription = %+v, want fast critical", subscription)
+			}
+		}
+	}
+	if found != 2 {
+		t.Fatalf("legacy failover writer subscriptions = %d, want 2", found)
+	}
+}
+
+// A DNS answer creates one direct verification task that survives a same-revision Sync.
+func TestCoordinatorVerifiesDiscoveredIPAcrossSync(t *testing.T) {
+	uid := types.UID("uid-discovered")
+	ipStarted := make(chan struct{})
+	releaseIP := make(chan struct{})
+	coordinator := NewObservationCoordinator(CoordinatorOptions{
+		DirectWorkers: 1,
+		DirectExecutor: func(_ context.Context, _ *v1alpha1.PgBouncerAurora, subscription DirectSubscription) HostCheck {
+			if subscription.Endpoint == "green.example" {
+				return HostCheck{Reachable: true, Identity: "green", Address: "10.0.0.9", Port: 5432}
+			}
+			close(ipStarted)
+			<-releaseIP
+			return HostCheck{Reachable: true, Identity: "green", Address: "10.0.0.9", Port: 5432}
+		},
+	})
+	startCoordinatorTest(t, coordinator)
+	cr := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "sample", UID: uid}}
+	plan := ObservationPlan{Revision: 7, Direct: []DirectSubscription{{
+		Key:      DirectSubscriptionKey{Lane: "target", Member: "green", Coordinate: "dns"},
+		Endpoint: "green.example", Port: 5432, ExpectedIdentity: "green", Cadence: time.Hour, Revision: 7,
+	}}}
+	coordinator.Sync(cr, plan)
+	<-ipStarted
+	coordinator.Sync(cr, plan)
+	close(releaseIP)
+	discoveredKey := DirectSubscriptionKey{Lane: "target", Member: "green", Coordinate: "discovered"}
+	capture := waitCoordinatorCapture(t, coordinator, uid, func(capture ObservationCapture) bool {
+		level, ok := capture.DirectLevels.Samples[discoveredKey]
+		return ok && level.Endpoint == "10.0.0.9"
+	})
+	if len(capture.DirectEdges) != 2 || capture.DirectEdges[1].Key != discoveredKey {
+		t.Fatalf("DNS and direct verification edges = %#v", capture.DirectEdges)
 	}
 }

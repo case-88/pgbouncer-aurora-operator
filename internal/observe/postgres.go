@@ -142,22 +142,25 @@ func instanceEndpoint(name, domain string) string {
 type ProbePool struct {
 	mu          sync.Mutex
 	conns       map[poolKey]*pooledConn
+	owners      map[types.UID]types.NamespacedName
 	reuseCount  int
 	maxLifetime time.Duration
 	dial        func(context.Context, string) (probeConn, error)
 	now         func() time.Time
 }
 
+// NewProbePool creates an empty UID-scoped direct-monitor wire registry.
 func NewProbePool(reuseCount int, maxLifetime time.Duration) *ProbePool {
 	return &ProbePool{
 		conns:       map[poolKey]*pooledConn{},
+		owners:      map[types.UID]types.NamespacedName{},
 		reuseCount:  reuseCount,
 		maxLifetime: maxLifetime,
 	}
 }
 
 type poolKey struct {
-	cr       string
+	uid      types.UID
 	endpoint string
 	port     int32
 }
@@ -174,6 +177,7 @@ type pooledConn struct {
 	conn        probeConn
 	uses        int
 	connectedAt time.Time
+	identity    string
 }
 
 // close must run under the entry lock.
@@ -183,25 +187,29 @@ func (c *pooledConn) close() {
 		c.conn = nil
 	}
 	c.uses = 0
+	c.identity = ""
 }
 
-func (p *ProbePool) entry(cr, endpoint string, port int32) *pooledConn {
+// entry returns the one wire lock for a physical UID+endpoint+port target.
+func (p *ProbePool) entry(uid types.UID, owner types.NamespacedName, endpoint string, port int32) *pooledConn {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	key := poolKey{cr: cr, endpoint: endpoint, port: port}
+	key := poolKey{uid: uid, endpoint: endpoint, port: port}
 	entry, ok := p.conns[key]
 	if !ok {
 		entry = &pooledConn{}
 		p.conns[key] = entry
 	}
+	p.owners[uid] = owner
 	return entry
 }
 
-func (p *ProbePool) prune(cr string, retained map[ProbeTarget]bool) {
+// prune closes wires removed from one UID's current observation plan.
+func (p *ProbePool) prune(uid types.UID, retained map[ProbeTarget]bool) {
 	p.mu.Lock()
 	var stale []*pooledConn
 	for key, entry := range p.conns {
-		if key.cr != cr {
+		if key.uid != uid {
 			continue
 		}
 		if retained[ProbeTarget{Endpoint: key.endpoint, Port: key.port}] {
@@ -218,17 +226,18 @@ func (p *ProbePool) prune(cr string, retained map[ProbeTarget]bool) {
 	}
 }
 
-// Forget closes every monitor wire owned by a deleted CR.
-func (p *ProbePool) Forget(cr string) {
+// Forget closes every monitor wire owned by one CR UID.
+func (p *ProbePool) Forget(uid types.UID) {
 	p.mu.Lock()
 	var stale []*pooledConn
 	for key, entry := range p.conns {
-		if key.cr != cr {
+		if key.uid != uid {
 			continue
 		}
 		stale = append(stale, entry)
 		delete(p.conns, key)
 	}
+	delete(p.owners, uid)
 	p.mu.Unlock()
 	for _, entry := range stale {
 		entry.mu.Lock()

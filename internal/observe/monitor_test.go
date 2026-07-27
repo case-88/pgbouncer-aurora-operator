@@ -76,20 +76,36 @@ func (d *scriptedDialer) dial(context.Context, string) (probeConn, error) {
 }
 
 func poolTestCR() *v1alpha1.PgBouncerAurora {
-	return &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "cr"}}
+	return &v1alpha1.PgBouncerAurora{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "cr", UID: "uid-cr"},
+		Spec:       v1alpha1.PgBouncerAuroraSpec{Secrets: v1alpha1.SecretsSpec{Manager: "manager"}},
+	}
 }
 
 func poolChecks(dialer *scriptedDialer, now *time.Time) HostChecks {
+	scheme := k8sruntime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		panic(err)
+	}
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "manager"},
+		Data: map[string][]byte{
+			SecretKeyDiscoveryUsername: []byte("user"),
+			SecretKeyDiscoveryPassword: []byte("pass"),
+		},
+	}).Build()
 	pool := NewProbePool(0, 0)
 	pool.dial = dialer.dial
 	pool.now = func() time.Time { return *now }
 	return HostChecks{
-		Pool: pool,
+		Client: kube,
+		Pool:   pool,
 	}
 }
 
 func poolProbe(m HostChecks, member, endpoint string) HostCheck {
-	return m.checkOne(context.Background(), poolTestCR(), member, endpoint, 5432, "user", "pass", time.Second)
+	raw := m.checkTargetRaw(context.Background(), poolTestCR(), endpoint, 5432, "user", "pass", time.Second)
+	return projectHostCheck(member, raw)
 }
 
 func TestMonitorPoolReusesConnection(t *testing.T) {
@@ -184,7 +200,7 @@ func TestMonitorPoolSharedEndpointAcrossLanes(t *testing.T) {
 	if check := poolProbe(m, "db-1", "db-1.example"); !check.Reachable {
 		t.Fatalf("source-lane probe not reachable: %s", check.Err)
 	}
-	if check := m.checkOne(context.Background(), poolTestCR(), "db-1", "db-1.example", 5432, "user", "pass", time.Second); !check.Reachable {
+	if check := m.checkTargetRaw(context.Background(), poolTestCR(), "db-1.example", 5432, "user", "pass", time.Second); !check.Reachable {
 		t.Fatalf("target-lane probe not reachable: %s", check.Err)
 	}
 	if dialer.dials != 1 || conn.queries != 2 {
@@ -257,16 +273,50 @@ func TestMonitorPoolIdentityMismatchDropsWire(t *testing.T) {
 	dialer := &scriptedDialer{t: t, results: []dialResult{{conn: first}, {conn: stale}}}
 	m := poolChecks(dialer, &now)
 
-	if check := poolProbe(m, "db-1", "db-1.example"); !check.Reachable {
+	if check := m.Check(context.Background(), poolTestCR(), map[string]string{"db-1": "db-1.example"}, 5432).Hosts["db-1"]; !check.Reachable {
 		t.Fatalf("first probe not reachable: %s", check.Err)
 	}
 	first.identity = "db-2"
-	if check := poolProbe(m, "db-1", "db-1.example"); check.Reachable || !strings.Contains(check.Err, "identity") {
+	if check := m.Check(context.Background(), poolTestCR(), map[string]string{"db-1": "db-1.example"}, 5432).Hosts["db-1"]; check.Reachable || !strings.Contains(check.Err, "identity") {
 		t.Fatalf("persistent mismatch must fail the probe, got %+v", check)
 	}
 	if dialer.dials != 2 || !first.closed || !stale.closed {
 		t.Fatalf("dials=%d closed={%v,%v}, want mismatching wires retried once then dropped",
 			dialer.dials, first.closed, stale.closed)
+	}
+}
+
+// Raw collection preserves the answering identity; compatibility projection owns mismatch policy.
+func TestRawMonitorPreservesIdentityBeforeProjection(t *testing.T) {
+	now := time.Now()
+	conn := &fakeProbeConn{identity: "db-2"}
+	dialer := &scriptedDialer{t: t, results: []dialResult{{conn: conn}}}
+	m := poolChecks(dialer, &now)
+	raw := m.checkTargetRaw(context.Background(), poolTestCR(), "db-1.example", 5432, "user", "pass", time.Second)
+	if !raw.Reachable || raw.Identity != "db-2" || raw.Err != "" {
+		t.Fatalf("raw mismatch fact was erased: %+v", raw)
+	}
+	projected := projectHostCheck("db-1", raw)
+	if projected.Reachable || !strings.Contains(projected.Err, "identity mismatch") {
+		t.Fatalf("compatibility projection accepted mismatch: %+v", projected)
+	}
+}
+
+// A reused wire identity change gets one fresh confirmation without semantic filtering.
+func TestRawMonitorRedialsChangedWireAndPreservesNewIdentity(t *testing.T) {
+	now := time.Now()
+	first := &fakeProbeConn{identity: "db-1"}
+	second := &fakeProbeConn{identity: "db-2"}
+	dialer := &scriptedDialer{t: t, results: []dialResult{{conn: first}, {conn: second}}}
+	m := poolChecks(dialer, &now)
+	cr := poolTestCR()
+	if check := m.checkTargetRaw(context.Background(), cr, "db.example", 5432, "user", "pass", time.Second); !check.Reachable {
+		t.Fatalf("first raw probe failed: %+v", check)
+	}
+	first.identity = "db-2"
+	check := m.checkTargetRaw(context.Background(), cr, "db.example", 5432, "user", "pass", time.Second)
+	if !check.Reachable || check.Identity != "db-2" || dialer.dials != 2 || !first.closed || second.closed {
+		t.Fatalf("changed raw wire = %+v dials=%d closed={%v,%v}", check, dialer.dials, first.closed, second.closed)
 	}
 }
 
@@ -279,7 +329,7 @@ func TestMonitorPoolPruneClosesLeavers(t *testing.T) {
 	if check := poolProbe(m, "db-1", "db-1.example"); !check.Reachable {
 		t.Fatalf("probe not reachable: %s", check.Err)
 	}
-	m.Pool.prune(crKey(poolTestCR()), map[ProbeTarget]bool{{Endpoint: "db-2.example", Port: 5432}: true})
+	m.Pool.prune(poolTestCR().UID, map[ProbeTarget]bool{{Endpoint: "db-2.example", Port: 5432}: true})
 	if !conn.closed {
 		t.Fatal("a wire outside the retained set must close")
 	}
@@ -292,7 +342,7 @@ func TestMonitorPoolPruneClosesLeavers(t *testing.T) {
 	if check := poolProbe(m, "db-1", "db-1.example"); !check.Reachable {
 		t.Fatalf("redial not reachable: %s", check.Err)
 	}
-	m.Pool.prune(crKey(poolTestCR()), map[ProbeTarget]bool{{Endpoint: "db-1.example", Port: 5432}: true})
+	m.Pool.prune(poolTestCR().UID, map[ProbeTarget]bool{{Endpoint: "db-1.example", Port: 5432}: true})
 	if kept.closed {
 		t.Fatal("a retained wire must survive the prune")
 	}
@@ -323,7 +373,7 @@ func TestMonitorPoolIsolatesCRs(t *testing.T) {
 	if check := poolProbe(m, "db-1", "db-1.example"); !check.Reachable {
 		t.Fatalf("probe not reachable: %s", check.Err)
 	}
-	m.Pool.prune("other/cr", map[ProbeTarget]bool{})
+	m.Pool.prune("other-uid", map[ProbeTarget]bool{})
 	if conn.closed {
 		t.Fatal("pruning another CR must not close this CR's wires")
 	}
@@ -341,14 +391,49 @@ func TestCoordinatorDoesNotReuseResultAcrossUID(t *testing.T) {
 	newCR := poolTestCR()
 	newCR.UID = "uid-new"
 
-	if check := m.checkOne(context.Background(), oldCR, "db-1", "db-1.example", 5432, "user", "pass", time.Second); !check.Reachable {
+	if check := m.checkTargetRaw(context.Background(), oldCR, "db-1.example", 5432, "user", "pass", time.Second); !check.Reachable {
 		t.Fatalf("old CR probe not reachable: %s", check.Err)
 	}
-	if check := m.checkOne(context.Background(), newCR, "db-1", "db-1.example", 5432, "user", "pass", time.Second); !check.Reachable {
+	if check := m.checkTargetRaw(context.Background(), newCR, "db-1.example", 5432, "user", "pass", time.Second); !check.Reachable {
 		t.Fatalf("replacement CR probe not reachable: %s", check.Err)
 	}
 	if dialer.dials != 2 || first.queries != 1 {
 		t.Fatalf("replacement UID reused the old wire: dials=%d oldQueries=%d", dialer.dials, first.queries)
+	}
+}
+
+// Coordinator UID replacement and Forget close the exact pooled wires they own.
+func TestCoordinatorHostExecutorForgetsUIDWires(t *testing.T) {
+	now := time.Now()
+	first := &fakeProbeConn{identity: "db-1"}
+	second := &fakeProbeConn{identity: "db-1"}
+	dialer := &scriptedDialer{t: t, results: []dialResult{{conn: first}, {conn: second}}}
+	hosts := poolChecks(dialer, &now)
+	coordinator := NewObservationCoordinator(CoordinatorOptions{DirectWorkers: 1, MonitorTimeout: time.Second, Hosts: &hosts})
+	startCoordinatorTest(t, coordinator)
+	key := DirectSubscriptionKey{Lane: "source", Member: "db-1", Coordinate: "instance"}
+	plan := ObservationPlan{Revision: 1, Direct: []DirectSubscription{{
+		Key: key, Endpoint: "db-1.example", Port: 5432, ExpectedIdentity: "db-1", Cadence: time.Hour, Revision: 1,
+	}}}
+	oldCR := poolTestCR()
+	oldCR.UID = "uid-old"
+	coordinator.Sync(oldCR, plan)
+	waitCoordinatorCapture(t, coordinator, oldCR.UID, func(capture ObservationCapture) bool {
+		return capture.DirectLevels.Samples[key].Check.Reachable
+	})
+
+	newCR := poolTestCR()
+	newCR.UID = "uid-new"
+	coordinator.Sync(newCR, plan)
+	waitCoordinatorCapture(t, coordinator, newCR.UID, func(capture ObservationCapture) bool {
+		return capture.DirectLevels.Samples[key].Check.Reachable
+	})
+	if !first.closed || dialer.dials != 2 {
+		t.Fatalf("UID replacement retained the old wire: closed=%v dials=%d", first.closed, dialer.dials)
+	}
+	coordinator.Forget(newCR.UID)
+	if !second.closed || len(hosts.Pool.conns) != 0 {
+		t.Fatalf("Forget retained coordinator wires: closed=%v conns=%d", second.closed, len(hosts.Pool.conns))
 	}
 }
 

@@ -6,7 +6,10 @@ package observe
 import (
 	"context"
 	"errors"
+	"hash/fnv"
 	"reflect"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1034,6 +1037,132 @@ func monitorEndpointsWithTargets(cr *v1alpha1.PgBouncerAurora, scope MonitorScop
 		}
 	}
 	return endpoints, port
+}
+
+// buildObservationPlan projects only durable CR facts into coordinator work;
+// it never starts I/O or interprets a probe result.
+func (o Observer) buildObservationPlan(cr *v1alpha1.PgBouncerAurora, now time.Time) ObservationPlan {
+	plan := ObservationPlan{}
+	if cr == nil {
+		return plan
+	}
+	cadence := o.MonitorInterval
+	if cadence <= 0 {
+		cadence = 10 * time.Second
+	}
+	blueGreenOpen := cr.Status.BlueGreen.Phase != "" &&
+		cr.Status.BlueGreen.Phase != v1alpha1.BlueGreenSettled &&
+		cr.Status.BlueGreen.Phase != v1alpha1.BlueGreenCompleted
+	failoverOpen := cr.Status.Failover.Phase != v1alpha1.FailoverSettled &&
+		((cr.Status.Failover.Phase != "" && cr.Status.Failover.Phase != v1alpha1.FailoverStable) ||
+			(cr.Status.Failover.OldWriter != "" && cr.Status.Failover.NewWriter != "" && cr.Status.Failover.SwitchedAt != nil))
+	if blueGreenOpen || failoverOpen {
+		cadence = time.Second / 10
+	}
+	add := func(lane, member, coordinate, endpoint string, port int32, priority int) {
+		if member == "" || endpoint == "" {
+			return
+		}
+		plan.Direct = append(plan.Direct, DirectSubscription{
+			Key:              DirectSubscriptionKey{Lane: lane, Member: member, Coordinate: coordinate},
+			Endpoint:         endpoint,
+			Port:             port,
+			ExpectedIdentity: expectedIdentityFor(member),
+			Cadence:          cadence,
+			Priority:         priority,
+		})
+	}
+
+	source, sourcePort := monitorEndpointsWithTargets(cr, MonitorScopeFull, nil, o.rdsCacheFresh(cr, now))
+	for member, endpoint := range source {
+		priority := 0
+		if member == cr.Status.Topology.Writer &&
+			(cr.Status.BlueGreen.Phase == v1alpha1.BlueGreenPrepared ||
+				cr.Status.BlueGreen.Phase == v1alpha1.BlueGreenSuspected) {
+			priority = 1
+		}
+		if cr.Status.BlueGreen.Phase == v1alpha1.BlueGreenSettling {
+			priority = 1
+		}
+		if failoverOpen && (member == cr.Status.Failover.OldWriter || member == cr.Status.Failover.NewWriter) {
+			priority = 1
+		}
+		add("source", member, "instance", endpoint, sourcePort, priority)
+	}
+
+	green := planGreenProbes(cr, MonitorScopeFull)
+	_, writer, _ := targetDiscoveryMembers(cr)
+	for member, coordinates := range green.probes {
+		priority := 0
+		if member == writer && blueGreenOpen {
+			priority = 1
+		}
+		add("target", member, "active", coordinates.ip, green.port, priority)
+		add("target", member, "candidate", coordinates.candidate, green.port, priority)
+		add("target", member, "dns", coordinates.dns, green.port, priority)
+	}
+
+	if cr.Status.BlueGreen.Phase == v1alpha1.BlueGreenSettling {
+		spec := cr.Spec.Discovery
+		port := spec.Port
+		if port <= 0 {
+			port = 5432
+		}
+		add("handoff", "cluster:writer", "cluster", ClusterEndpoint(spec.ClusterName, "cluster", spec.EndpointDomain), port, 1)
+		add("handoff", "cluster:reader", "cluster-ro", ClusterEndpoint(spec.ClusterName, "cluster-ro", spec.EndpointDomain), port, 1)
+	}
+
+	sort.Slice(plan.Direct, func(i, j int) bool {
+		a, b := plan.Direct[i], plan.Direct[j]
+		if a.Key.Lane != b.Key.Lane {
+			return a.Key.Lane < b.Key.Lane
+		}
+		if a.Key.Member != b.Key.Member {
+			return a.Key.Member < b.Key.Member
+		}
+		return a.Key.Coordinate < b.Key.Coordinate
+	})
+	hash := fnv.New64a()
+	write := func(value string) {
+		_, _ = hash.Write([]byte(value))
+		_, _ = hash.Write([]byte{0})
+	}
+	write(string(cr.Status.BlueGreen.Phase))
+	write(cr.Status.BlueGreen.DeploymentIdentifier)
+	write(cr.Status.BlueGreen.CompletionSource)
+	write(cr.Status.BlueGreen.CommittedCoordinate)
+	write(string(cr.Status.BlueGreen.ReturnMode))
+	write(string(cr.Status.Failover.Phase))
+	write(cr.Status.Failover.OldWriter)
+	write(cr.Status.Failover.NewWriter)
+	terminalAt := time.Time{}
+	if metadata := cr.Status.BlueGreen.MetadataFunc; metadata != nil &&
+		metadata.State == v1alpha1.BlueGreenMetadataFuncCompleted && metadata.ObservedAt != nil {
+		terminalAt = metadata.ObservedAt.Time
+	} else if cr.Status.BlueGreen.CompletionSource != "" && cr.Status.RDS.BluegreenRefreshedAt != nil {
+		terminalAt = cr.Status.RDS.BluegreenRefreshedAt.Time
+	}
+	if discovered := cr.Status.Topology.LastDiscovery.ObservedAt; !terminalAt.IsZero() && discovered != nil && discovered.Time.After(terminalAt) {
+		write("source-after-terminal")
+	}
+	for _, subscription := range plan.Direct {
+		write(subscription.Key.Lane)
+		write(subscription.Key.Member)
+		write(subscription.Key.Coordinate)
+		write(subscription.Endpoint)
+		write(strconv.FormatInt(int64(subscription.Port), 10))
+		write(subscription.ExpectedIdentity)
+		write(strconv.FormatInt(int64(subscription.Cadence), 10))
+		write(strconv.Itoa(subscription.Priority))
+	}
+	plan.Revision = hash.Sum64()
+	if plan.Revision == 0 {
+		plan.Revision = 1
+	}
+	for index := range plan.Direct {
+		plan.Direct[index].Revision = plan.Revision
+	}
+	return plan
 }
 
 // retainedProbeTargets is the one pass-wide answer to "which monitor wires

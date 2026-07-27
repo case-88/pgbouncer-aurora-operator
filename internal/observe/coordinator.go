@@ -30,6 +30,7 @@ type CoordinatorOptions struct {
 
 	Clock     func() time.Time
 	EventSink func(types.NamespacedName) bool
+	Hosts     *HostChecks
 
 	DirectExecutor          func(context.Context, *v1alpha1.PgBouncerAurora, DirectSubscription) HostCheck
 	SourceDiscoveryExecutor func(context.Context, *v1alpha1.PgBouncerAurora) DiscoveryObservation
@@ -112,11 +113,16 @@ type coordinatorDirectState struct {
 }
 
 type coordinatorDirectTask struct {
-	uid          types.UID
-	revision     uint64
-	attempt      uint64
-	cr           *v1alpha1.PgBouncerAurora
-	subscription DirectSubscription
+	uid           types.UID
+	revision      uint64
+	attempt       uint64
+	cr            *v1alpha1.PgBouncerAurora
+	subscriptions []DirectSubscription
+}
+
+type coordinatorPhysicalKey struct {
+	endpoint string
+	port     int32
 }
 
 type coordinatorSQLLane uint8
@@ -197,10 +203,24 @@ type ObservationCoordinator struct {
 	sqlWake        chan struct{}
 }
 
-// NewObservationCoordinator creates a dormant coordinator with no production wiring.
+// NewObservationCoordinator creates a dormant coordinator and binds an optional raw monitor executor.
 func NewObservationCoordinator(options CoordinatorOptions) *ObservationCoordinator {
 	if options.Clock == nil {
 		options.Clock = time.Now
+	}
+	if options.DirectExecutor == nil && options.Hosts != nil {
+		hosts := options.Hosts
+		options.DirectExecutor = func(ctx context.Context, cr *v1alpha1.PgBouncerAurora, subscription DirectSubscription) HostCheck {
+			username, password, err := managerCredentials(hosts.Client, ctx, cr)
+			if err != nil {
+				return HostCheck{Err: err.Error()}
+			}
+			timeout := hosts.Timeout
+			if timeout <= 0 {
+				timeout = 3 * time.Second
+			}
+			return hosts.checkTargetRaw(ctx, cr, subscription.Endpoint, subscription.Port, username, password, timeout)
+		}
 	}
 	return &ObservationCoordinator{
 		options:    options,
@@ -287,6 +307,22 @@ func (c *ObservationCoordinator) Sync(cr *v1alpha1.PgBouncerAurora, plan Observa
 		return
 	}
 	c.syncPlan(cr, plan)
+	if c.options.Hosts != nil && c.options.Hosts.Pool != nil {
+		c.mu.Lock()
+		currentPlan := ObservationPlan{}
+		if state := c.states[cr.UID]; state != nil {
+			currentPlan = state.plan
+			currentPlan.Direct = append([]DirectSubscription(nil), state.plan.Direct...)
+		}
+		c.mu.Unlock()
+		retained := make(map[ProbeTarget]bool, len(currentPlan.Direct))
+		for _, subscription := range currentPlan.Direct {
+			if subscription.Endpoint != "" && subscription.Port > 0 {
+				retained[ProbeTarget{Endpoint: subscription.Endpoint, Port: subscription.Port}] = true
+			}
+		}
+		c.options.Hosts.Pool.prune(cr.UID, retained)
+	}
 	c.enqueueDirect(cr.UID)
 	c.enqueueSQL(cr.UID)
 }
@@ -373,6 +409,9 @@ func (c *ObservationCoordinator) Forget(uid types.UID) {
 	c.directNormal = slices.DeleteFunc(c.directNormal, func(task coordinatorDirectTask) bool { return task.uid == uid })
 	c.sqlQueue = slices.DeleteFunc(c.sqlQueue, func(task coordinatorSQLTask) bool { return task.uid == uid })
 	c.mu.Unlock()
+	if c.options.Hosts != nil && c.options.Hosts.Pool != nil {
+		c.options.Hosts.Pool.Forget(uid)
+	}
 }
 
 // ForgetKey resolves the current UID before applying the destructive cleanup boundary.
@@ -455,9 +494,10 @@ func (c *ObservationCoordinator) Resume(uid types.UID) {
 func (c *ObservationCoordinator) syncPlan(cr *v1alpha1.PgBouncerAurora, plan ObservationPlan) {
 	uid := cr.UID
 	key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
+	var replacedUID types.UID
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if oldUID := c.keys[key]; oldUID != "" && oldUID != uid {
+		replacedUID = oldUID
 		if old := c.states[oldUID]; old != nil {
 			for _, direct := range old.direct {
 				if direct.cancel != nil {
@@ -483,7 +523,8 @@ func (c *ObservationCoordinator) syncPlan(cr *v1alpha1.PgBouncerAurora, plan Obs
 		}
 		c.states[uid] = state
 	}
-	if state.revision != plan.Revision {
+	sameRevision := state.revision == plan.Revision
+	if !sameRevision {
 		for _, direct := range state.direct {
 			if direct.cancel != nil {
 				direct.cancel()
@@ -535,6 +576,13 @@ func (c *ObservationCoordinator) syncPlan(cr *v1alpha1.PgBouncerAurora, plan Obs
 	}
 	for key, current := range state.direct {
 		if next[key] == nil {
+			dnsKey := key
+			dnsKey.Coordinate = "dns"
+			if sameRevision && key.Coordinate == "discovered" && next[dnsKey] != nil {
+				next[key] = current
+				state.plan.Direct = append(state.plan.Direct, current.subscription)
+				continue
+			}
 			if current.cancel != nil {
 				current.cancel()
 			}
@@ -546,6 +594,10 @@ func (c *ObservationCoordinator) syncPlan(cr *v1alpha1.PgBouncerAurora, plan Obs
 		if state.sql[lane] == nil {
 			state.sql[lane] = &coordinatorSQLState{}
 		}
+	}
+	c.mu.Unlock()
+	if replacedUID != "" && c.options.Hosts != nil && c.options.Hosts.Pool != nil {
+		c.options.Hosts.Pool.Forget(replacedUID)
 	}
 }
 
@@ -560,22 +612,41 @@ func (c *ObservationCoordinator) enqueueDirect(uid types.UID) {
 		return
 	}
 	force := !state.armed.Monitor.NotBefore.IsZero() && !state.armed.Monitor.NotBefore.After(now)
+	busy := map[coordinatorPhysicalKey]bool{}
 	for _, direct := range state.direct {
 		if direct.queued || direct.inFlight {
+			busy[coordinatorPhysicalKey{endpoint: direct.subscription.Endpoint, port: direct.subscription.Port}] = true
+		}
+	}
+	groups := map[coordinatorPhysicalKey][]DirectSubscription{}
+	for _, direct := range state.direct {
+		physical := coordinatorPhysicalKey{endpoint: direct.subscription.Endpoint, port: direct.subscription.Port}
+		if busy[physical] {
 			continue
 		}
 		cadence := direct.subscription.Cadence
 		if !force && !direct.lastStarted.IsZero() && (cadence <= 0 || now.Sub(direct.lastStarted) < cadence) {
 			continue
 		}
+		groups[physical] = append(groups[physical], direct.subscription)
+	}
+	for _, subscriptions := range groups {
 		state.nextAttempt++
-		direct.attempt = state.nextAttempt
-		direct.queued = true
-		task := coordinatorDirectTask{
-			uid: uid, revision: state.revision, attempt: direct.attempt,
-			cr: state.cr.DeepCopy(), subscription: direct.subscription,
+		attempt := state.nextAttempt
+		priority := 0
+		for _, subscription := range subscriptions {
+			direct := state.direct[subscription.Key]
+			direct.attempt = attempt
+			direct.queued = true
+			if subscription.Priority > priority {
+				priority = subscription.Priority
+			}
 		}
-		if direct.subscription.Priority > 0 {
+		task := coordinatorDirectTask{
+			uid: uid, revision: state.revision, attempt: attempt,
+			cr: state.cr.DeepCopy(), subscriptions: append([]DirectSubscription(nil), subscriptions...),
+		}
+		if priority > 0 {
 			c.directCritical = append(c.directCritical, task)
 		} else {
 			c.directNormal = append(c.directNormal, task)
@@ -681,30 +752,41 @@ func (c *ObservationCoordinator) dispatchDirect(ctx context.Context) bool {
 		}
 	}
 	state := c.states[task.uid]
-	var direct *coordinatorDirectState
-	if state != nil {
-		direct = state.direct[task.subscription.Key]
-	}
-	if state == nil || state.suspended || state.revision != task.revision || direct == nil ||
-		direct.attempt != task.attempt || !direct.queued {
+	if state == nil || state.suspended || state.revision != task.revision {
 		c.mu.Unlock()
 		return true
 	}
-	direct.queued = false
-	direct.inFlight = true
-	direct.lastStarted = c.options.Clock()
+	valid := task.subscriptions[:0]
+	started := c.options.Clock()
 	runCtx, cancel := context.WithCancel(ctx)
-	direct.cancel = cancel
+	for _, subscription := range task.subscriptions {
+		direct := state.direct[subscription.Key]
+		if direct == nil || direct.attempt != task.attempt || !direct.queued {
+			continue
+		}
+		direct.queued = false
+		direct.inFlight = true
+		direct.lastStarted = started
+		direct.cancel = cancel
+		valid = append(valid, subscription)
+	}
+	if len(valid) == 0 {
+		cancel()
+		c.mu.Unlock()
+		return true
+	}
+	task.subscriptions = valid
 	executor := c.options.DirectExecutor
-	started := direct.lastStarted
 	c.mu.Unlock()
 	if executor == nil {
 		cancel()
 		c.mu.Lock()
 		if state := c.states[task.uid]; state != nil && state.revision == task.revision {
-			if direct := state.direct[task.subscription.Key]; direct != nil && direct.attempt == task.attempt {
-				direct.inFlight = false
-				direct.cancel = nil
+			for _, subscription := range task.subscriptions {
+				if direct := state.direct[subscription.Key]; direct != nil && direct.attempt == task.attempt {
+					direct.inFlight = false
+					direct.cancel = nil
+				}
 			}
 		}
 		c.mu.Unlock()
@@ -715,7 +797,7 @@ func (c *ObservationCoordinator) dispatchDirect(ctx context.Context) bool {
 		runCtx, timeoutCancel = context.WithTimeout(runCtx, c.options.MonitorTimeout)
 		defer timeoutCancel()
 	}
-	check := executor(runCtx, task.cr, task.subscription)
+	check := executor(runCtx, task.cr, task.subscriptions[0])
 	cancel()
 	c.storeDirect(task, check, started, c.options.Clock())
 	return true
@@ -796,24 +878,78 @@ func (c *ObservationCoordinator) storeDirect(task coordinatorDirectTask, check H
 		c.mu.Unlock()
 		return
 	}
-	direct := state.direct[task.subscription.Key]
-	if direct == nil || direct.attempt != task.attempt || !direct.inFlight {
-		c.mu.Unlock()
-		return
+	stored := false
+	discovered := false
+	for _, subscription := range task.subscriptions {
+		direct := state.direct[subscription.Key]
+		if direct == nil || direct.attempt != task.attempt || !direct.inFlight {
+			continue
+		}
+		direct.inFlight = false
+		direct.cancel = nil
+		state.nextSequence++
+		sample := DirectSample{
+			Key: subscription.Key, Endpoint: subscription.Endpoint, Port: subscription.Port,
+			Sequence: state.nextSequence, Revision: task.revision, StartedAt: startedAt, ObservedAt: observedAt, Check: check,
+		}
+		state.edges = append(state.edges, sample)
+		state.levels[sample.Key] = sample
+		stored = true
+		if subscription.Key.Coordinate != "dns" || !check.Reachable || check.Address == "" || check.Address == subscription.Endpoint {
+			continue
+		}
+		known := false
+		priority := subscription.Priority
+		for _, current := range state.direct {
+			if current.subscription.Key.Lane != subscription.Key.Lane || current.subscription.Key.Member != subscription.Key.Member {
+				continue
+			}
+			if current.subscription.Endpoint == check.Address {
+				known = true
+			}
+			if current.subscription.Priority > priority {
+				priority = current.subscription.Priority
+			}
+		}
+		if known {
+			continue
+		}
+		key := subscription.Key
+		key.Coordinate = "discovered"
+		if prior := state.direct[key]; prior != nil && prior.cancel != nil {
+			prior.cancel()
+		}
+		delete(state.levels, key)
+		candidate := DirectSubscription{
+			Key: key, Endpoint: check.Address, Port: subscription.Port,
+			ExpectedIdentity: subscription.ExpectedIdentity, Cadence: subscription.Cadence,
+			Priority: priority, Revision: task.revision,
+		}
+		state.direct[key] = &coordinatorDirectState{subscription: candidate}
+		replaced := false
+		for index := range state.plan.Direct {
+			if state.plan.Direct[index].Key == key {
+				state.plan.Direct[index] = candidate
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			state.plan.Direct = append(state.plan.Direct, candidate)
+		}
+		discovered = true
 	}
-	direct.inFlight = false
-	direct.cancel = nil
-	state.nextSequence++
-	sample := DirectSample{
-		Key: task.subscription.Key, Endpoint: task.subscription.Endpoint, Port: task.subscription.Port,
-		Sequence: state.nextSequence, Revision: task.revision, StartedAt: startedAt, ObservedAt: observedAt, Check: check,
+	if stored {
+		state.eventVersion++
+		state.pendingEvent = state.eventVersion
 	}
-	state.edges = append(state.edges, sample)
-	state.levels[sample.Key] = sample
-	state.eventVersion++
-	state.pendingEvent = state.eventVersion
 	c.mu.Unlock()
-	c.offerEvent(task.uid)
+	if discovered {
+		c.enqueueDirect(task.uid)
+	}
+	if stored {
+		c.offerEvent(task.uid)
+	}
 }
 
 // storeSQL retains one typed result until its checkpoint token is acknowledged.
