@@ -72,7 +72,7 @@ func LoadConfig() (Config, error) {
 	flag.DurationVar(&cfg.StatusRefreshInterval, "status-refresh-interval", web.DefaultRefreshInterval,
 		"status page snapshot cadence: one CR list per tick, also served to the browser as its poll interval")
 	flag.IntVar(&cfg.MaxWorkers, "max-workers", observe.DefaultMaxWorkers,
-		"worker count for each isolated observation executor")
+		"process-wide concurrent observation limit")
 	flag.IntVar(&cfg.MonitorConnReuse, "monitor-conn-reuse", observe.DefaultMonitorConnReuse,
 		"probes served by one pooled monitor connection before it reconnects")
 	flag.DurationVar(&cfg.MonitorConnLifetime, "monitor-conn-lifetime", observe.DefaultMonitorConnLifetime,

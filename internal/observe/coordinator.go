@@ -19,9 +19,7 @@ const (
 
 // CoordinatorOptions supplies executor limits, cadence, clocks, and testable I/O seams.
 type CoordinatorOptions struct {
-	DirectWorkers   int
-	CriticalWorkers int
-	SQLWorkers      int
+	MaxWorkers int
 
 	MonitorInterval              time.Duration
 	MonitorTimeout               time.Duration
@@ -192,6 +190,22 @@ type coordinatorSQLResult struct {
 	metadata  *MetadataFuncCheck
 }
 
+type coordinatorWorkKind uint8
+
+const (
+	coordinatorWorkDirect coordinatorWorkKind = iota + 1
+	coordinatorWorkSQL
+)
+
+type coordinatorWork struct {
+	kind    coordinatorWorkKind
+	direct  coordinatorDirectTask
+	sql     coordinatorSQLTask
+	ctx     context.Context
+	cancel  context.CancelFunc
+	started time.Time
+}
+
 type coordinatorDiscoveryPending struct {
 	attempt uint64
 	result  DiscoveryObservation
@@ -231,19 +245,19 @@ type coordinatorState struct {
 
 // ObservationCoordinator owns process-local observation work and captured results.
 type ObservationCoordinator struct {
-	mu      sync.Mutex
-	options CoordinatorOptions
-	states  map[types.UID]*coordinatorState
-	keys    map[types.NamespacedName]types.UID
+	mu            sync.Mutex
+	queueMu       sync.Mutex
+	options       CoordinatorOptions
+	states        map[types.UID]*coordinatorState
+	keys          map[types.NamespacedName]types.UID
+	activeWorkers int
 
 	directCritical      map[types.UID][]coordinatorDirectTask
 	directCriticalOrder []types.UID
 	directNormal        map[types.UID][]coordinatorDirectTask
 	directNormalOrder   []types.UID
 	sqlQueue            []coordinatorSQLTask
-	directCriticalWake  chan struct{}
-	directNormalWake    chan struct{}
-	sqlWake             chan struct{}
+	workWake            chan struct{}
 }
 
 // NewObservationCoordinator creates a dormant coordinator and binds an optional raw monitor executor.
@@ -295,14 +309,12 @@ func NewObservationCoordinator(options CoordinatorOptions) *ObservationCoordinat
 		}
 	}
 	return &ObservationCoordinator{
-		options:            options,
-		states:             map[types.UID]*coordinatorState{},
-		keys:               map[types.NamespacedName]types.UID{},
-		directCritical:     map[types.UID][]coordinatorDirectTask{},
-		directNormal:       map[types.UID][]coordinatorDirectTask{},
-		directCriticalWake: make(chan struct{}, 1),
-		directNormalWake:   make(chan struct{}, 1),
-		sqlWake:            make(chan struct{}, 1),
+		options:        options,
+		states:         map[types.UID]*coordinatorState{},
+		keys:           map[types.NamespacedName]types.UID{},
+		directCritical: map[types.UID][]coordinatorDirectTask{},
+		directNormal:   map[types.UID][]coordinatorDirectTask{},
+		workWake:       make(chan struct{}, 1),
 	}
 }
 
@@ -313,43 +325,11 @@ func (*ObservationCoordinator) NeedLeaderElection() bool {
 
 // Start dispatches registered work until the manager context stops.
 func (c *ObservationCoordinator) Start(ctx context.Context) error {
-	directWorkers := c.options.DirectWorkers
-	if directWorkers <= 0 {
-		directWorkers = 1
-	}
-	criticalWorkers := c.options.CriticalWorkers
-	if criticalWorkers < 0 {
-		criticalWorkers = 0
-	}
-	sqlWorkers := c.options.SQLWorkers
-	if sqlWorkers <= 0 {
-		sqlWorkers = 1
+	maxWorkers := c.options.MaxWorkers
+	if maxWorkers <= 0 {
+		maxWorkers = 1
 	}
 	var workers sync.WaitGroup
-	for range directWorkers {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
-			for c.dispatchDirect(ctx, false) {
-			}
-		}()
-	}
-	for range criticalWorkers {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
-			for c.dispatchDirect(ctx, true) {
-			}
-		}()
-	}
-	for range sqlWorkers {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
-			for c.dispatchSQL(ctx) {
-			}
-		}()
-	}
 
 	ticker := time.NewTicker(coordinatorTickInterval)
 	defer ticker.Stop()
@@ -372,6 +352,8 @@ func (c *ObservationCoordinator) Start(ctx context.Context) error {
 			c.mu.Unlock()
 			workers.Wait()
 			return nil
+		case <-c.workWake:
+			c.startReadyWorkers(ctx, maxWorkers, &workers)
 		case <-ticker.C:
 			c.mu.Lock()
 			uids := make([]types.UID, 0, len(c.states))
@@ -380,11 +362,50 @@ func (c *ObservationCoordinator) Start(ctx context.Context) error {
 			}
 			c.mu.Unlock()
 			for _, uid := range uids {
-				c.enqueueDirect(uid)
-				c.enqueueSQL(uid)
+				c.enqueue(uid, true, true)
 			}
 			c.retryPendingEvents()
+			c.startReadyWorkers(ctx, maxWorkers, &workers)
 		}
+	}
+}
+
+// startReadyWorkers spends the process-wide limit only for work already queued.
+func (c *ObservationCoordinator) startReadyWorkers(ctx context.Context, maxWorkers int, workers *sync.WaitGroup) {
+	for {
+		work, ok := c.claimWork(ctx, maxWorkers)
+		if !ok {
+			return
+		}
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			c.runWork(work)
+		}()
+	}
+}
+
+// wakeWorkers coalesces dispatch notifications without allocating idle workers.
+func (c *ObservationCoordinator) wakeWorkers() {
+	select {
+	case c.workWake <- struct{}{}:
+	default:
+	}
+}
+
+// enqueue makes all due lanes visible before a worker can claim this batch.
+func (c *ObservationCoordinator) enqueue(uid types.UID, direct, sql bool) {
+	c.queueMu.Lock()
+	queued := false
+	if direct {
+		queued = c.enqueueDirect(uid) || queued
+	}
+	if sql {
+		queued = c.enqueueSQL(uid) || queued
+	}
+	c.queueMu.Unlock()
+	if queued {
+		c.wakeWorkers()
 	}
 }
 
@@ -422,8 +443,7 @@ func (c *ObservationCoordinator) Sync(cr *v1alpha1.PgBouncerAurora, plan Observa
 		}
 		c.options.Hosts.Pool.prune(cr.UID, retained)
 	}
-	c.enqueueDirect(cr.UID)
-	c.enqueueSQL(cr.UID)
+	c.enqueue(cr.UID, true, true)
 }
 
 // Arm merges future non-RDS lane requests into an existing plan.
@@ -504,8 +524,7 @@ func (c *ObservationCoordinator) Arm(uid types.UID, request ObservationRequest) 
 		}
 	}
 	c.mu.Unlock()
-	c.enqueueDirect(uid)
-	c.enqueueSQL(uid)
+	c.enqueue(uid, true, true)
 }
 
 // Capture copies completed current-revision facts without waiting for I/O.
@@ -520,7 +539,7 @@ func (c *ObservationCoordinator) Ack(uid types.UID, token ObservationToken) {
 	c.mu.Lock()
 	c.ackLocked(uid, token)
 	c.mu.Unlock()
-	c.enqueueSQL(uid)
+	c.enqueue(uid, false, true)
 }
 
 // Forget removes one UID's plan, work, cache, and pending results.
@@ -628,8 +647,7 @@ func (c *ObservationCoordinator) Resume(uid types.UID) {
 		}
 	}
 	c.mu.Unlock()
-	c.enqueueDirect(uid)
-	c.enqueueSQL(uid)
+	c.enqueue(uid, true, true)
 }
 
 // syncPlan replaces stale revision state and preserves matching current tasks.
@@ -752,7 +770,7 @@ func (c *ObservationCoordinator) syncPlan(cr *v1alpha1.PgBouncerAurora, plan Obs
 }
 
 // enqueueDirect queues each due semantic subscription without fabricating a result.
-func (c *ObservationCoordinator) enqueueDirect(uid types.UID) {
+func (c *ObservationCoordinator) enqueueDirect(uid types.UID) bool {
 	now := c.options.Clock()
 	criticalQueued := 0
 	normalQueued := 0
@@ -760,7 +778,7 @@ func (c *ObservationCoordinator) enqueueDirect(uid types.UID) {
 	state := c.states[uid]
 	if state == nil || state.suspended {
 		c.mu.Unlock()
-		return
+		return false
 	}
 	force := !state.armed.Monitor.NotBefore.IsZero() && !state.armed.Monitor.NotBefore.After(now)
 	busy := map[coordinatorPhysicalKey]bool{}
@@ -824,22 +842,11 @@ func (c *ObservationCoordinator) enqueueDirect(uid types.UID) {
 		state.armed.Monitor = MonitorLaneRequest{}
 	}
 	c.mu.Unlock()
-	if criticalQueued > 0 {
-		select {
-		case c.directCriticalWake <- struct{}{}:
-		default:
-		}
-	}
-	if normalQueued > 0 {
-		select {
-		case c.directNormalWake <- struct{}{}:
-		default:
-		}
-	}
+	return criticalQueued+normalQueued > 0
 }
 
 // enqueueSQL queues one due attempt per enabled SQL lane.
-func (c *ObservationCoordinator) enqueueSQL(uid types.UID) {
+func (c *ObservationCoordinator) enqueueSQL(uid types.UID) bool {
 	now := c.options.Clock()
 	queued := 0
 	queuedSource := false
@@ -848,7 +855,7 @@ func (c *ObservationCoordinator) enqueueSQL(uid types.UID) {
 	state := c.states[uid]
 	if state == nil || state.suspended {
 		c.mu.Unlock()
-		return
+		return false
 	}
 	for _, lane := range []coordinatorSQLLane{coordinatorSQLSource, coordinatorSQLTarget, coordinatorSQLMetadata} {
 		sql := state.sql[lane]
@@ -891,187 +898,179 @@ func (c *ObservationCoordinator) enqueueSQL(uid types.UID) {
 		state.armed.TargetDiscovery = ObservationLaneRequest{}
 	}
 	c.mu.Unlock()
-	for range queued {
-		select {
-		case c.sqlWake <- struct{}{}:
-		default:
-		}
-	}
+	return queued > 0
 }
 
-// dispatchDirect executes one queued raw probe and stores only current attempts.
-func (c *ObservationCoordinator) dispatchDirect(ctx context.Context, criticalOnly bool) bool {
-	if criticalOnly {
-		select {
-		case <-ctx.Done():
-			return false
-		case <-c.directCriticalWake:
-		}
-	} else {
-		select {
-		case <-ctx.Done():
-			return false
-		case <-c.directCriticalWake:
-		case <-c.directNormalWake:
-		}
-	}
+// claimWork reserves one queued task under the global limit. Queued critical
+// evidence outranks fresh SQL, and maintenance direct checks run last.
+func (c *ObservationCoordinator) claimWork(ctx context.Context, maxWorkers int) (coordinatorWork, bool) {
+	c.queueMu.Lock()
+	defer c.queueMu.Unlock()
 	c.mu.Lock()
-	var task coordinatorDirectTask
-	if len(c.directCriticalOrder) > 0 {
-		uid := c.directCriticalOrder[0]
-		tasks := c.directCritical[uid]
-		task = tasks[0]
-		if len(tasks) == 1 {
-			delete(c.directCritical, uid)
-			c.directCriticalOrder = c.directCriticalOrder[1:]
-		} else {
-			c.directCritical[uid] = tasks[1:]
-			c.directCriticalOrder = append(c.directCriticalOrder[1:], uid)
-		}
-	} else if !criticalOnly && len(c.directNormalOrder) > 0 {
-		uid := c.directNormalOrder[0]
-		tasks := c.directNormal[uid]
-		task = tasks[0]
-		if len(tasks) == 1 {
-			delete(c.directNormal, uid)
-			c.directNormalOrder = c.directNormalOrder[1:]
-		} else {
-			c.directNormal[uid] = tasks[1:]
-			c.directNormalOrder = append(c.directNormalOrder[1:], uid)
-		}
-	} else {
-		c.mu.Unlock()
-		return true
+	defer c.mu.Unlock()
+	if c.activeWorkers >= maxWorkers {
+		return coordinatorWork{}, false
 	}
-	if len(c.directCriticalOrder) > 0 {
-		select {
-		case c.directCriticalWake <- struct{}{}:
-		default:
+	for {
+		if len(c.directCriticalOrder) > 0 || len(c.directNormalOrder) > 0 {
+			critical := len(c.directCriticalOrder) > 0
+			if !critical && len(c.sqlQueue) > 0 {
+				// Fresh topology facts outrank maintenance direct checks.
+				goto claimSQL
+			}
+			task, ok := c.popDirectLocked(critical)
+			if !ok {
+				continue
+			}
+			state := c.states[task.uid]
+			if state == nil || state.suspended || state.revision != task.revision {
+				continue
+			}
+			started := c.options.Clock()
+			runCtx, cancel := context.WithCancel(ctx)
+			valid := task.subscriptions[:0]
+			for _, subscription := range task.subscriptions {
+				direct := state.direct[subscription.Key]
+				if direct == nil || direct.attempt != task.attempt || !direct.queued {
+					continue
+				}
+				direct.queued = false
+				direct.inFlight = true
+				direct.lastStarted = started
+				direct.cancel = cancel
+				valid = append(valid, subscription)
+			}
+			if len(valid) == 0 {
+				cancel()
+				continue
+			}
+			task.subscriptions = valid
+			c.activeWorkers++
+			return coordinatorWork{
+				kind: coordinatorWorkDirect, direct: task,
+				ctx: runCtx, cancel: cancel, started: started,
+			}, true
 		}
-	}
-	if len(c.directNormalOrder) > 0 {
-		select {
-		case c.directNormalWake <- struct{}{}:
-		default:
+		if len(c.sqlQueue) == 0 {
+			return coordinatorWork{}, false
 		}
-	}
-	state := c.states[task.uid]
-	if state == nil || state.suspended || state.revision != task.revision {
-		c.mu.Unlock()
-		return true
-	}
-	valid := task.subscriptions[:0]
-	started := c.options.Clock()
-	runCtx, cancel := context.WithCancel(ctx)
-	for _, subscription := range task.subscriptions {
-		direct := state.direct[subscription.Key]
-		if direct == nil || direct.attempt != task.attempt || !direct.queued {
+
+	claimSQL:
+		task := c.sqlQueue[0]
+		c.sqlQueue = c.sqlQueue[1:]
+		state := c.states[task.uid]
+		var lane *coordinatorSQLState
+		if state != nil {
+			lane = state.sql[task.lane]
+		}
+		if state == nil || state.suspended || state.revision != task.revision || lane == nil ||
+			lane.attempt != task.attempt || !lane.queued {
 			continue
 		}
-		direct.queued = false
-		direct.inFlight = true
-		direct.lastStarted = started
-		direct.cancel = cancel
-		valid = append(valid, subscription)
+		lane.queued = false
+		lane.inFlight = true
+		lane.lastStarted = c.options.Clock()
+		runCtx, cancel := context.WithCancel(ctx)
+		lane.cancel = cancel
+		c.activeWorkers++
+		return coordinatorWork{kind: coordinatorWorkSQL, sql: task, ctx: runCtx, cancel: cancel}, true
 	}
-	if len(valid) == 0 {
-		cancel()
-		c.mu.Unlock()
-		return true
-	}
-	task.subscriptions = valid
-	executor := c.options.DirectExecutor
-	c.mu.Unlock()
-	if executor == nil {
-		cancel()
-		c.mu.Lock()
-		if state := c.states[task.uid]; state != nil && state.revision == task.revision {
-			for _, subscription := range task.subscriptions {
-				if direct := state.direct[subscription.Key]; direct != nil && direct.attempt == task.attempt {
-					direct.inFlight = false
-					direct.cancel = nil
-				}
-			}
-		}
-		c.mu.Unlock()
-		return true
-	}
-	if c.options.MonitorTimeout > 0 {
-		var timeoutCancel context.CancelFunc
-		runCtx, timeoutCancel = context.WithTimeout(runCtx, c.options.MonitorTimeout)
-		defer timeoutCancel()
-	}
-	check := executor(runCtx, task.cr, task.subscriptions[0])
-	cancel()
-	c.storeDirect(task, check, started, c.options.Clock())
-	return true
 }
 
-// dispatchSQL executes one fresh SQL attempt without sharing direct workers.
-func (c *ObservationCoordinator) dispatchSQL(ctx context.Context) bool {
-	select {
-	case <-ctx.Done():
-		return false
-	case <-c.sqlWake:
+// popDirectLocked dequeues one UID fairly within the selected priority class.
+func (c *ObservationCoordinator) popDirectLocked(critical bool) (coordinatorDirectTask, bool) {
+	tasksByUID := c.directNormal
+	order := &c.directNormalOrder
+	if critical {
+		tasksByUID = c.directCritical
+		order = &c.directCriticalOrder
 	}
-	c.mu.Lock()
-	if len(c.sqlQueue) == 0 {
-		c.mu.Unlock()
-		return true
+	if len(*order) == 0 {
+		return coordinatorDirectTask{}, false
 	}
-	task := c.sqlQueue[0]
-	c.sqlQueue = c.sqlQueue[1:]
-	if len(c.sqlQueue) > 0 {
-		select {
-		case c.sqlWake <- struct{}{}:
-		default:
+	uid := (*order)[0]
+	tasks := tasksByUID[uid]
+	task := tasks[0]
+	if len(tasks) == 1 {
+		delete(tasksByUID, uid)
+		*order = (*order)[1:]
+	} else {
+		tasksByUID[uid] = tasks[1:]
+		*order = append((*order)[1:], uid)
+	}
+	return task, true
+}
+
+// runWork executes one claimed observation with its lane-specific timeout.
+func (c *ObservationCoordinator) runWork(work coordinatorWork) {
+	defer c.finishWork()
+	switch work.kind {
+	case coordinatorWorkDirect:
+		executor := c.options.DirectExecutor
+		if executor == nil {
+			work.cancel()
+			c.mu.Lock()
+			if state := c.states[work.direct.uid]; state != nil && state.revision == work.direct.revision {
+				for _, subscription := range work.direct.subscriptions {
+					if direct := state.direct[subscription.Key]; direct != nil && direct.attempt == work.direct.attempt {
+						direct.inFlight = false
+						direct.cancel = nil
+					}
+				}
+			}
+			c.mu.Unlock()
+			return
 		}
+		runCtx := work.ctx
+		timeoutCancel := func() {}
+		if c.options.MonitorTimeout > 0 {
+			runCtx, timeoutCancel = context.WithTimeout(runCtx, c.options.MonitorTimeout)
+		}
+		check := executor(runCtx, work.direct.cr, work.direct.subscriptions[0])
+		timeoutCancel()
+		work.cancel()
+		c.storeDirect(work.direct, check, work.started, c.options.Clock())
+	case coordinatorWorkSQL:
+		timeout := c.options.DiscoveryTimeout
+		if work.sql.lane == coordinatorSQLMetadata {
+			timeout = c.options.MetadataFuncTimeout
+		}
+		runCtx := work.ctx
+		timeoutCancel := func() {}
+		if timeout > 0 {
+			runCtx, timeoutCancel = context.WithTimeout(runCtx, timeout)
+		}
+		result := coordinatorSQLResult{}
+		switch work.sql.lane {
+		case coordinatorSQLSource:
+			if c.options.SourceDiscoveryExecutor != nil {
+				observed := c.options.SourceDiscoveryExecutor(runCtx, work.sql.cr)
+				result.discovery = &observed
+			}
+		case coordinatorSQLTarget:
+			if c.options.TargetDiscoveryExecutor != nil {
+				observed := c.options.TargetDiscoveryExecutor(runCtx, work.sql.cr, work.sql.target)
+				result.discovery = &observed
+			}
+		case coordinatorSQLMetadata:
+			if c.options.MetadataFuncExecutor != nil {
+				result.metadata = c.options.MetadataFuncExecutor(runCtx, work.sql.cr)
+			}
+		}
+		timeoutCancel()
+		work.cancel()
+		c.storeSQL(work.sql, result)
 	}
-	state := c.states[task.uid]
-	var lane *coordinatorSQLState
-	if state != nil {
-		lane = state.sql[task.lane]
-	}
-	if state == nil || state.suspended || state.revision != task.revision || lane == nil ||
-		lane.attempt != task.attempt || !lane.queued {
-		c.mu.Unlock()
-		return true
-	}
-	lane.queued = false
-	lane.inFlight = true
-	lane.lastStarted = c.options.Clock()
-	runCtx, cancel := context.WithCancel(ctx)
-	lane.cancel = cancel
-	timeout := c.options.DiscoveryTimeout
-	if task.lane == coordinatorSQLMetadata {
-		timeout = c.options.MetadataFuncTimeout
+}
+
+// finishWork releases one global slot and dispatches the next queued task.
+func (c *ObservationCoordinator) finishWork() {
+	c.mu.Lock()
+	if c.activeWorkers > 0 {
+		c.activeWorkers--
 	}
 	c.mu.Unlock()
-	if timeout > 0 {
-		var timeoutCancel context.CancelFunc
-		runCtx, timeoutCancel = context.WithTimeout(runCtx, timeout)
-		defer timeoutCancel()
-	}
-	result := coordinatorSQLResult{}
-	switch task.lane {
-	case coordinatorSQLSource:
-		if c.options.SourceDiscoveryExecutor != nil {
-			observed := c.options.SourceDiscoveryExecutor(runCtx, task.cr)
-			result.discovery = &observed
-		}
-	case coordinatorSQLTarget:
-		if c.options.TargetDiscoveryExecutor != nil {
-			observed := c.options.TargetDiscoveryExecutor(runCtx, task.cr, task.target)
-			result.discovery = &observed
-		}
-	case coordinatorSQLMetadata:
-		if c.options.MetadataFuncExecutor != nil {
-			result.metadata = c.options.MetadataFuncExecutor(runCtx, task.cr)
-		}
-	}
-	cancel()
-	c.storeSQL(task, result)
-	return true
+	c.wakeWorkers()
 }
 
 // storeDirect appends one accepted sample to both edge and latest-level views.
@@ -1160,7 +1159,7 @@ func (c *ObservationCoordinator) storeDirect(task coordinatorDirectTask, check H
 	}
 	c.mu.Unlock()
 	if discovered {
-		c.enqueueDirect(task.uid)
+		c.enqueue(task.uid, true, false)
 	}
 	if stored {
 		c.offerEvent(task.uid)

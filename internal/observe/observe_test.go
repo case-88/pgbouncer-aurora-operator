@@ -169,8 +169,7 @@ func TestCoordinatorDirectResultDoesNotWaitForDiscovery(t *testing.T) {
 	discoveryStarted := make(chan struct{})
 	releaseDiscovery := make(chan struct{})
 	coordinator := NewObservationCoordinator(CoordinatorOptions{
-		DirectWorkers: 1,
-		SQLWorkers:    1,
+		MaxWorkers: 2,
 		DirectExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, DirectSubscription) HostCheck {
 			return HostCheck{Reachable: true, Identity: "db-old", Address: "192.0.2.10", Port: 5432}
 		},
@@ -211,9 +210,8 @@ func TestObserveCapturesCoordinatorWithoutPostgreSQLIO(t *testing.T) {
 		mu.Unlock()
 	}
 	coordinator := NewObservationCoordinator(CoordinatorOptions{
-		DirectWorkers: 2,
-		SQLWorkers:    3,
-		Clock:         func() time.Time { return now },
+		MaxWorkers: 5,
+		Clock:      func() time.Time { return now },
 		DirectExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, DirectSubscription) HostCheck {
 			record("direct")
 			return HostCheck{Reachable: true, Identity: "db-old", Address: "192.0.2.10", Port: 5432}
@@ -275,7 +273,7 @@ func TestObservationTriggerPreventsOverlappingDiscoveryForOneCR(t *testing.T) {
 	var mu sync.Mutex
 	calls := 0
 	coordinator := NewObservationCoordinator(CoordinatorOptions{
-		SQLWorkers: 2,
+		MaxWorkers: 2,
 		SourceDiscoveryExecutor: func(context.Context, *v1alpha1.PgBouncerAurora) DiscoveryObservation {
 			mu.Lock()
 			calls++
@@ -326,7 +324,7 @@ func TestObserveRunsIndependentTargetDiscoveryFromDurableRDSEndpoints(t *testing
 	observer := Observer{Now: func() time.Time { return now }, RDSBlueGreenInterval: 15 * time.Minute}
 	plan := observer.buildObservationPlan(cr, now)
 	coordinator := NewObservationCoordinator(CoordinatorOptions{
-		SQLWorkers: 1,
+		MaxWorkers: 1,
 		TargetDiscoveryExecutor: func(ctx context.Context, resource *v1alpha1.PgBouncerAurora, target TargetDiscoveryTarget) DiscoveryObservation {
 			return discovery.DiscoverTarget(ctx, resource, target)
 		},
@@ -393,7 +391,7 @@ func TestObserveCoalescesTargetDiscoveryWhileOneQueryIsInFlight(t *testing.T) {
 	max := 0
 	active := 0
 	coordinator := NewObservationCoordinator(CoordinatorOptions{
-		SQLWorkers: 2,
+		MaxWorkers: 2,
 		TargetDiscoveryExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, TargetDiscoveryTarget) DiscoveryObservation {
 			mu.Lock()
 			calls++
@@ -497,7 +495,7 @@ func TestObserveCarriesBlueGreenTimeoutOptions(t *testing.T) {
 func TestCoordinatorTargetOnlyRequestKeepsDurableMembers(t *testing.T) {
 	uid := types.UID("uid-target-only")
 	coordinator := NewObservationCoordinator(CoordinatorOptions{
-		DirectWorkers: 2,
+		MaxWorkers: 2,
 		DirectExecutor: func(_ context.Context, _ *v1alpha1.PgBouncerAurora, subscription DirectSubscription) HostCheck {
 			return HostCheck{Reachable: true, Identity: subscription.Key.Member, Address: subscription.Endpoint, Port: subscription.Port}
 		},
@@ -1444,7 +1442,7 @@ func TestObserveStartsGreenProbeBeforeImmediateReturns(t *testing.T) {
 		CoordinatePhase: v1alpha1.BlueGreenCoordinateIPVerified,
 	})
 	coordinator := NewObservationCoordinator(CoordinatorOptions{
-		DirectWorkers: 1,
+		MaxWorkers: 1,
 		DirectExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, DirectSubscription) HostCheck {
 			return HostCheck{Reachable: true, Identity: "g-1", Address: "10.0.0.42", Port: 5432}
 		},
@@ -1647,9 +1645,8 @@ func newReaderAdmissionObserver(t *testing.T, rds ImmediateRDSObserver, now time
 		Data:       map[string]string{contract.DesiredKey: string(desired)},
 	}).Build()
 	coordinator := NewObservationCoordinator(CoordinatorOptions{
-		DirectWorkers: 3,
-		SQLWorkers:    1,
-		Clock:         func() time.Time { return now },
+		MaxWorkers: 4,
+		Clock:      func() time.Time { return now },
 		DirectExecutor: func(_ context.Context, _ *v1alpha1.PgBouncerAurora, subscription DirectSubscription) HostCheck {
 			return HostCheck{
 				Reachable: true, ReadOnly: subscription.Key.Member != "db-1",
@@ -2147,8 +2144,7 @@ func TestMetadataResultIsIndependentFromMonitorLane(t *testing.T) {
 	directStarted := make(chan struct{})
 	releaseDirect := make(chan struct{})
 	coordinator := NewObservationCoordinator(CoordinatorOptions{
-		DirectWorkers: 1,
-		SQLWorkers:    1,
+		MaxWorkers: 2,
 		DirectExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, DirectSubscription) HostCheck {
 			close(directStarted)
 			<-releaseDirect
@@ -2416,7 +2412,7 @@ func TestCoordinatorPreservesOrderedMonitorEdges(t *testing.T) {
 	checks <- HostCheck{Reachable: false, Err: "connection refused"}
 	checks <- HostCheck{Reachable: true, Identity: "db-1"}
 	coordinator := NewObservationCoordinator(CoordinatorOptions{
-		DirectWorkers: 1,
+		MaxWorkers: 1,
 		DirectExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, DirectSubscription) HostCheck {
 			return <-checks
 		},
@@ -2467,7 +2463,7 @@ func TestCoordinatorArmForcesSourceDiscoveryAfterAck(t *testing.T) {
 	var mu sync.Mutex
 	calls := 0
 	coordinator := NewObservationCoordinator(CoordinatorOptions{
-		SQLWorkers:        1,
+		MaxWorkers:        1,
 		DiscoveryInterval: time.Hour,
 		Clock:             func() time.Time { return now },
 		SourceDiscoveryExecutor: func(context.Context, *v1alpha1.PgBouncerAurora) DiscoveryObservation {
@@ -2506,7 +2502,7 @@ func TestCoordinatorSuspendPreservesCaptureAndResumeRestartsWork(t *testing.T) {
 	checks <- HostCheck{Reachable: true, Identity: "db-1"}
 	checks <- HostCheck{Reachable: false, Err: "connection refused"}
 	coordinator := NewObservationCoordinator(CoordinatorOptions{
-		DirectWorkers: 1,
+		MaxWorkers: 1,
 		DirectExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, DirectSubscription) HostCheck {
 			return <-checks
 		},
@@ -2547,7 +2543,7 @@ func TestCoordinatorForgetDropsCaptureAndRejectsLateResult(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	coordinator := NewObservationCoordinator(CoordinatorOptions{
-		DirectWorkers: 1,
+		MaxWorkers: 1,
 		DirectExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, DirectSubscription) HostCheck {
 			close(started)
 			<-release
@@ -2577,7 +2573,7 @@ func TestCoordinatorTreatsMissingAndInFlightAsUnchecked(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	coordinator := NewObservationCoordinator(CoordinatorOptions{
-		DirectWorkers: 1,
+		MaxWorkers: 1,
 		DirectExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, DirectSubscription) HostCheck {
 			close(started)
 			<-release
@@ -2612,7 +2608,7 @@ func TestCoordinatorRejectsStaleRevisionResult(t *testing.T) {
 	oldStarted := make(chan struct{})
 	releaseOld := make(chan struct{})
 	coordinator := NewObservationCoordinator(CoordinatorOptions{
-		DirectWorkers: 2,
+		MaxWorkers: 2,
 		DirectExecutor: func(_ context.Context, _ *v1alpha1.PgBouncerAurora, subscription DirectSubscription) HostCheck {
 			if subscription.Endpoint == "10.0.0.1" {
 				close(oldStarted)
@@ -2651,7 +2647,7 @@ func TestCoordinatorRetriesCriticalEventUntilAccepted(t *testing.T) {
 	var mu sync.Mutex
 	attempts := 0
 	coordinator := NewObservationCoordinator(CoordinatorOptions{
-		DirectWorkers: 1,
+		MaxWorkers: 1,
 		DirectExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, DirectSubscription) HostCheck {
 			return HostCheck{Reachable: true, Identity: "db-1"}
 		},
@@ -2689,7 +2685,7 @@ func TestCoordinatorDeduplicatesPhysicalDirectTarget(t *testing.T) {
 	var mu sync.Mutex
 	calls := 0
 	coordinator := NewObservationCoordinator(CoordinatorOptions{
-		DirectWorkers: 2,
+		MaxWorkers: 2,
 		DirectExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, DirectSubscription) HostCheck {
 			mu.Lock()
 			calls++
@@ -2719,7 +2715,7 @@ func TestCoordinatorPublishesGreenWriterBeforeBlockedSource(t *testing.T) {
 	sourceStarted := make(chan struct{})
 	releaseSource := make(chan struct{})
 	coordinator := NewObservationCoordinator(CoordinatorOptions{
-		DirectWorkers: 2,
+		MaxWorkers: 2,
 		DirectExecutor: func(_ context.Context, _ *v1alpha1.PgBouncerAurora, subscription DirectSubscription) HostCheck {
 			if subscription.Endpoint == "source.example" {
 				close(sourceStarted)
@@ -2747,60 +2743,113 @@ func TestCoordinatorPublishesGreenWriterBeforeBlockedSource(t *testing.T) {
 	close(releaseSource)
 }
 
-// Normal saturation cannot consume the independent executor for a later critical fact.
-func TestCoordinatorCriticalWorkersSurviveNormalSaturation(t *testing.T) {
-	normalStarted := make(chan string, 4)
-	criticalStarted := make(chan struct{}, 1)
-	releaseNormal := make(chan struct{})
-	defer close(releaseNormal)
-	coordinator := NewObservationCoordinator(CoordinatorOptions{
-		DirectWorkers:   3,
-		CriticalWorkers: 1,
-		DirectExecutor: func(ctx context.Context, _ *v1alpha1.PgBouncerAurora, subscription DirectSubscription) HostCheck {
-			if subscription.Priority > 0 {
-				criticalStarted <- struct{}{}
-				return HostCheck{Reachable: true}
-			}
-			normalStarted <- subscription.Endpoint
-			select {
-			case <-ctx.Done():
-			case <-releaseNormal:
-			}
-			return HostCheck{Err: "released normal saturation"}
-		},
-	})
-	normalCR := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "normal", UID: "uid-normal"}}
-	normalPlan := ObservationPlan{Revision: 1}
-	for index := range 4 {
-		normalPlan.Direct = append(normalPlan.Direct, DirectSubscription{
-			Key:      DirectSubscriptionKey{Lane: DirectLaneSource, Member: fmt.Sprintf("normal-%d", index), Coordinate: "instance"},
-			Endpoint: fmt.Sprintf("normal-%d.example", index), Port: 5432, Cadence: time.Hour, Revision: 1,
-		})
-	}
-	coordinator.Sync(normalCR, normalPlan)
-	startCoordinatorTest(t, coordinator)
-	for range 3 {
+// One process-wide slot starts only queued work and preserves observation priority.
+func TestCoordinatorUsesOneGlobalLazyWorkerLimit(t *testing.T) {
+	started := make(chan string, 3)
+	release := make(chan struct{})
+	defer close(release)
+	wait := func(ctx context.Context, name string) {
+		started <- name
 		select {
-		case <-normalStarted:
-		case <-time.After(time.Second):
-			t.Fatal("normal workers did not reach the expected shared-worker saturation")
+		case <-ctx.Done():
+		case <-release:
 		}
 	}
+	coordinator := NewObservationCoordinator(CoordinatorOptions{
+		MaxWorkers: 1,
+		DirectExecutor: func(ctx context.Context, _ *v1alpha1.PgBouncerAurora, subscription DirectSubscription) HostCheck {
+			wait(ctx, subscription.Key.Member)
+			return HostCheck{Reachable: true, Identity: subscription.Key.Member}
+		},
+		SourceDiscoveryExecutor: func(ctx context.Context, _ *v1alpha1.PgBouncerAurora) DiscoveryObservation {
+			wait(ctx, "sql")
+			return DiscoveryObservation{Ran: true, Writer: "critical"}
+		},
+	})
+	startCoordinatorTest(t, coordinator)
 	select {
-	case endpoint := <-normalStarted:
-		t.Fatalf("critical-only worker started normal endpoint %s", endpoint)
+	case task := <-started:
+		t.Fatalf("idle coordinator started task %q", task)
+	case <-time.After(20 * time.Millisecond):
+	}
+	cr := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "sample", UID: "uid-global-limit"}}
+	coordinator.Sync(cr, ObservationPlan{Revision: 1, SourceDiscovery: true, Direct: []DirectSubscription{
+		{
+			Key:      DirectSubscriptionKey{Lane: DirectLaneSource, Member: "normal", Coordinate: "instance"},
+			Endpoint: "normal.example", Port: 5432, Cadence: time.Hour, Revision: 1,
+		},
+		{
+			Key:      DirectSubscriptionKey{Lane: DirectLaneSource, Member: "critical", Coordinate: "instance"},
+			Endpoint: "critical.example", Port: 5432, Cadence: time.Hour, Priority: 1, Revision: 1,
+		},
+	}})
+
+	if first := <-started; first != "critical" {
+		t.Fatalf("first global worker task = %q, want critical", first)
+	}
+	select {
+	case extra := <-started:
+		t.Fatalf("task %q exceeded the one-worker global limit", extra)
 	case <-time.After(30 * time.Millisecond):
 	}
-
-	criticalCR := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "critical", UID: "uid-critical"}}
-	coordinator.Sync(criticalCR, ObservationPlan{Revision: 1, Direct: []DirectSubscription{{
-		Key:      DirectSubscriptionKey{Lane: DirectLaneTarget, Member: "green-writer", Coordinate: "active"},
-		Endpoint: "192.0.2.10", Port: 5432, Cadence: time.Hour, Priority: 1, Revision: 1,
-	}}})
+	release <- struct{}{}
+	if second := <-started; second != "sql" {
+		t.Fatalf("second global worker task = %q, want fresh SQL", second)
+	}
 	select {
-	case <-criticalStarted:
-	case <-time.After(100 * time.Millisecond):
-		t.Fatal("critical endpoint waited behind saturated normal workers")
+	case extra := <-started:
+		t.Fatalf("task %q exceeded the one-worker global limit", extra)
+	case <-time.After(30 * time.Millisecond):
+	}
+	release <- struct{}{}
+	if third := <-started; third != "normal" {
+		t.Fatalf("third global worker task = %q, want normal direct", third)
+	}
+}
+
+// Sync must publish fresh SQL and normal direct work as one batch so a running
+// coordinator cannot spend the final slot before seeing the SQL task.
+func TestCoordinatorSyncQueuesSQLBeforeNormalDirect(t *testing.T) {
+	started := make(chan string, 2)
+	release := make(chan struct{})
+	defer close(release)
+	coordinator := NewObservationCoordinator(CoordinatorOptions{
+		MaxWorkers: 1,
+		DirectExecutor: func(ctx context.Context, _ *v1alpha1.PgBouncerAurora, _ DirectSubscription) HostCheck {
+			started <- "normal"
+			select {
+			case <-ctx.Done():
+			case <-release:
+			}
+			return HostCheck{Reachable: true}
+		},
+		SourceDiscoveryExecutor: func(ctx context.Context, _ *v1alpha1.PgBouncerAurora) DiscoveryObservation {
+			started <- "sql"
+			select {
+			case <-ctx.Done():
+			case <-release:
+			}
+			return DiscoveryObservation{Ran: true, Writer: "db-1"}
+		},
+	})
+	startCoordinatorTest(t, coordinator)
+	cr := &v1alpha1.PgBouncerAurora{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "sample", UID: "uid-atomic-batch"}}
+	coordinator.Sync(cr, ObservationPlan{Revision: 1, SourceDiscovery: true, Direct: []DirectSubscription{{
+		Key:      DirectSubscriptionKey{Lane: DirectLaneSource, Member: "normal", Coordinate: "instance"},
+		Endpoint: "normal.example", Port: 5432, Cadence: time.Hour, Revision: 1,
+	}}})
+
+	if first := <-started; first != "sql" {
+		t.Fatalf("first atomic-batch task = %q, want fresh SQL", first)
+	}
+	select {
+	case extra := <-started:
+		t.Fatalf("task %q exceeded the one-worker global limit", extra)
+	case <-time.After(30 * time.Millisecond):
+	}
+	release <- struct{}{}
+	if second := <-started; second != "normal" {
+		t.Fatalf("second atomic-batch task = %q, want normal direct", second)
 	}
 }
 
@@ -2822,7 +2871,7 @@ func TestCoordinatorCoalescesMaintenanceEventsForOneSecond(t *testing.T) {
 	}
 	events := make(chan struct{}, 4)
 	coordinator := NewObservationCoordinator(CoordinatorOptions{
-		DirectWorkers:   1,
+		MaxWorkers:      1,
 		MonitorInterval: time.Hour,
 		Clock:           clock,
 		EventSink: func(types.NamespacedName) bool {
@@ -2890,7 +2939,7 @@ func TestCoordinatorCoalescesMaintenanceArrivingDuringEventOffer(t *testing.T) {
 	var eventMu sync.Mutex
 	eventCalls := 0
 	coordinator := NewObservationCoordinator(CoordinatorOptions{
-		DirectWorkers:   2,
+		MaxWorkers:      2,
 		MonitorInterval: time.Hour,
 		Clock:           clock,
 		EventSink: func(types.NamespacedName) bool {
@@ -2952,7 +3001,7 @@ func TestCoordinatorDispatchesDirectTasksRoundRobinAcrossCRs(t *testing.T) {
 			t.Run(fmt.Sprintf("priority-%d-crs-%d", priority, crCount), func(t *testing.T) {
 				executed := make(chan string, crCount*2)
 				coordinator := NewObservationCoordinator(CoordinatorOptions{
-					DirectWorkers: 1,
+					MaxWorkers: 1,
 					DirectExecutor: func(_ context.Context, cr *v1alpha1.PgBouncerAurora, subscription DirectSubscription) HostCheck {
 						executed <- string(cr.UID) + "/" + subscription.Key.Member
 						return HostCheck{Reachable: true}
@@ -2996,16 +3045,16 @@ func TestCoordinatorDispatchesDirectTasksRoundRobinAcrossCRs(t *testing.T) {
 	}
 }
 
-// Fresh SQL uses its own worker and replays the typed result until checkpoint ack.
-func TestCoordinatorSQLResultDoesNotWaitForDirectWorker(t *testing.T) {
+// Spare global capacity lets fresh SQL run beside direct work; its typed result
+// still replays until checkpoint ack.
+func TestCoordinatorSQLResultUsesAvailableGlobalCapacity(t *testing.T) {
 	uid := types.UID("uid-sql-independent")
 	observedAt := time.Unix(1_752_300_123, 0)
 	directStarted := make(chan struct{})
 	releaseDirect := make(chan struct{})
 	coordinator := NewObservationCoordinator(CoordinatorOptions{
-		DirectWorkers: 1,
-		SQLWorkers:    1,
-		Clock:         func() time.Time { return observedAt },
+		MaxWorkers: 2,
+		Clock:      func() time.Time { return observedAt },
 		DirectExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, DirectSubscription) HostCheck {
 			close(directStarted)
 			<-releaseDirect
@@ -3046,7 +3095,7 @@ func TestCoordinatorRejectsStaleSQLRevisionResult(t *testing.T) {
 	var mu sync.Mutex
 	calls := 0
 	coordinator := NewObservationCoordinator(CoordinatorOptions{
-		SQLWorkers: 2,
+		MaxWorkers: 2,
 		SourceDiscoveryExecutor: func(_ context.Context, cr *v1alpha1.PgBouncerAurora) DiscoveryObservation {
 			mu.Lock()
 			calls++
@@ -3179,6 +3228,37 @@ func TestBuildObservationPlanUsesDurableCoordinates(t *testing.T) {
 	}
 }
 
+// Prepared watches at one second; only an opened Blue/Green window uses 100ms.
+func TestBuildObservationPlanUsesPreparedCadence(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	cr := cachedMonitorResource()
+	cr.UID = "uid-prepared-cadence"
+	cr.Status.BlueGreen.Phase = v1alpha1.BlueGreenPrepared
+	cr.Status.BlueGreen.DeploymentIdentifier = "bgd-prepared"
+	setTargetDiscoveryCheckpoint(cr, "green-writer", nil, map[string]string{
+		"green-writer": "green-writer.example",
+	})
+	observer := Observer{MonitorInterval: 10 * time.Second}
+	prepared := observer.buildObservationPlan(cr, now)
+	if len(prepared.Direct) == 0 {
+		t.Fatal("Prepared plan has no direct subscriptions")
+	}
+	for _, subscription := range prepared.Direct {
+		if subscription.Cadence != time.Second {
+			t.Fatalf("Prepared subscription %v cadence = %s, want 1s", subscription.Key, subscription.Cadence)
+		}
+	}
+
+	suspectedCR := cr.DeepCopy()
+	suspectedCR.Status.BlueGreen.Phase = v1alpha1.BlueGreenSuspected
+	suspected := observer.buildObservationPlan(suspectedCR, now)
+	for _, subscription := range suspected.Direct {
+		if subscription.Cadence != 100*time.Millisecond {
+			t.Fatalf("Suspected subscription %v cadence = %s, want 100ms", subscription.Key, subscription.Cadence)
+		}
+	}
+}
+
 // Legacy Stable failover facts still restore the fast old/new writer plan.
 func TestBuildObservationPlanRestoresLegacyFailoverWindow(t *testing.T) {
 	now := time.Unix(1752300000, 0)
@@ -3209,7 +3289,7 @@ func TestCoordinatorVerifiesDiscoveredIPAcrossSync(t *testing.T) {
 	ipStarted := make(chan struct{})
 	releaseIP := make(chan struct{})
 	coordinator := NewObservationCoordinator(CoordinatorOptions{
-		DirectWorkers: 1,
+		MaxWorkers: 1,
 		DirectExecutor: func(_ context.Context, _ *v1alpha1.PgBouncerAurora, subscription DirectSubscription) HostCheck {
 			if subscription.Endpoint == "green.example" {
 				return HostCheck{Reachable: true, Identity: "green", Address: "10.0.0.9", Port: 5432}

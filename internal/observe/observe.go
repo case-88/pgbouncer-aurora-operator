@@ -936,14 +936,18 @@ func (o Observer) buildObservationPlan(cr *v1alpha1.PgBouncerAurora, now time.Ti
 	if cadence <= 0 {
 		cadence = 10 * time.Second
 	}
-	blueGreenOpen := cr.Status.BlueGreen.Phase != "" &&
+	blueGreenTracking := cr.Status.BlueGreen.Phase != "" &&
 		cr.Status.BlueGreen.Phase != v1alpha1.BlueGreenSettled &&
 		cr.Status.BlueGreen.Phase != v1alpha1.BlueGreenCompleted
+	blueGreenWindowOpen := blueGreenTracking && cr.Status.BlueGreen.Phase != v1alpha1.BlueGreenPrepared
 	failoverOpen := cr.Status.Failover.Phase != v1alpha1.FailoverSettled &&
 		((cr.Status.Failover.Phase != "" && cr.Status.Failover.Phase != v1alpha1.FailoverStable) ||
 			(cr.Status.Failover.OldWriter != "" && cr.Status.Failover.NewWriter != "" && cr.Status.Failover.SwitchedAt != nil))
-	if blueGreenOpen || failoverOpen {
+	switch {
+	case blueGreenWindowOpen || failoverOpen:
 		cadence = time.Second / 10
+	case cr.Status.BlueGreen.Phase == v1alpha1.BlueGreenPrepared:
+		cadence = time.Second
 	}
 	add := func(lane, member, coordinate, endpoint string, port int32, priority int) {
 		if member == "" || endpoint == "" {
@@ -984,7 +988,7 @@ func (o Observer) buildObservationPlan(cr *v1alpha1.PgBouncerAurora, now time.Ti
 	_, writer, _ := targetDiscoveryMembers(cr)
 	for member, coordinates := range green.probes {
 		priority := 0
-		if member == writer && blueGreenOpen {
+		if member == writer && blueGreenTracking {
 			priority = 1
 		}
 		add(DirectLaneTarget, member, "active", coordinates.ip, green.port, priority)

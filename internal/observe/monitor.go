@@ -15,8 +15,7 @@ import (
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 )
 
-// DefaultMaxWorkers gives the shared direct, critical-only direct, and fresh
-// SQL executors their independent capacity under broad fan-out.
+// DefaultMaxWorkers bounds all concurrent coordinator observations process-wide.
 const DefaultMaxWorkers = 128
 
 // HostChecks executes one coordinator-owned direct backend probe.

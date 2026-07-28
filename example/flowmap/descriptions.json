@@ -5,7 +5,7 @@
     "params": ""
   },
   "manager.LoadConfig": {
-    "role": "operator flag를 Config로 파싱하고 검증한다. --workers는 reconcile 동시성, --max-workers는 관측 executor별 상한이다.",
+    "role": "operator flag를 Config로 파싱하고 검증한다. --workers는 reconcile 동시성, --max-workers는 프로세스 전체 동시 관측 상한이다.",
     "when": "operator 프로세스 시작 시 한 번.",
     "params": "command-line flags"
   },
@@ -34,10 +34,25 @@
     "when": "",
     "params": ""
   },
-  "observe.ObservationCoordinator.dispatchDirect": {
-    "role": "UID round-robin·UID 내부 FIFO로 direct task를 꺼낸다. 공용 worker는 critical 우선, critical-only worker는 critical만 처리한다.",
-    "when": "direct executor worker가 깨어날 때.",
-    "params": "context, criticalOnly"
+  "observe.ObservationCoordinator.claimWork": {
+    "role": "전역 슬롯이 남을 때 critical direct, fresh SQL, normal direct 순으로 하나의 작업을 reserve한다. direct 큐는 우선순위별 UID round-robin과 UID 내부 FIFO를 유지한다.",
+    "when": "실행 가능한 관측 작업을 찾을 때.",
+    "params": "manager context, global max-workers"
+  },
+  "observe.ObservationCoordinator.enqueue": {
+    "role": "한 CR에서 due인 direct와 fresh SQL task를 worker가 중간 상태를 보지 못하도록 한 batch로 queue한 뒤 dispatch를 한 번 깨운다.",
+    "when": "plan sync, future request arm, resume 또는 coordinator cadence가 due work를 재평가할 때.",
+    "params": "CR UID, direct/sql lane 선택"
+  },
+  "observe.ObservationCoordinator.startReadyWorkers": {
+    "role": "전역 상한에 남은 슬롯만큼 queued work를 claim하고 task마다 수명 한정 goroutine 하나를 시작한다.",
+    "when": "새 work notification 또는 coordinator cadence를 받을 때.",
+    "params": "manager context, global max-workers, worker wait group"
+  },
+  "observe.ObservationCoordinator.finishWork": {
+    "role": "완료된 task의 전역 슬롯을 반환하고 다음 queued work dispatch를 깨운다.",
+    "when": "direct 또는 fresh SQL worker가 종료할 때.",
+    "params": ""
   },
   "runtime.Reconciler.SetupWithManager": {
     "role": "reconciler와 그 watch(For/Owns), status page 서버, scheduler·RDSWorker runnable을 manager에 등록하고 scopedReconciler로 컨트롤러를 완성한다.",
@@ -490,7 +505,7 @@
     "params": "CR, ObservationPlan"
   },
   "observe.ObservationCoordinator.Start": {
-    "role": "direct 공용, direct critical 전용, fresh SQL executor를 시작한다. 각 executor는 --max-workers 전체 capacity를 독립적으로 받는다.",
+    "role": "하나의 process-wide --max-workers 상한 안에서 queued direct·fresh SQL 작업이 있을 때만 worker goroutine을 생성하고 종료 context에서 취소·join한다.",
     "when": "leader manager가 runnable을 시작한 뒤 종료 context까지.",
     "params": "manager context"
   },
@@ -1979,10 +1994,10 @@
     "when": "",
     "params": ""
   },
-  "observe.ObservationCoordinator.dispatchSQL": {
-    "role": "direct worker와 슬롯을 공유하지 않는 fresh SQL queue에서 source/target discovery 또는 metadata attempt를 실행한다.",
-    "when": "fresh SQL executor worker가 깨어날 때.",
-    "params": "context"
+  "observe.ObservationCoordinator.runWork": {
+    "role": "claim된 direct probe 또는 fresh SQL discovery/metadata attempt를 각 lane timeout과 cancel fence 안에서 실행하고 revision이 유효한 결과만 coordinator cache에 저장한다.",
+    "when": "lazy worker가 전역 슬롯 하나를 배정받은 뒤.",
+    "params": "claimed coordinator work"
   },
   "observe.uniqueStrings": {
     "role": "빈 문자열을 걸러내고 순서를 유지하면서 중복을 제거한 문자열 슬라이스를 반환한다.",

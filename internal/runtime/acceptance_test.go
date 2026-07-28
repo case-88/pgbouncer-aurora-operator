@@ -183,8 +183,7 @@ func newAcceptanceHarness(t *testing.T, cr *v1alpha1.PgBouncerAurora, world *acc
 		Build()
 	scheduler := &Scheduler{Client: base, Now: clock.Now}
 	coordinator := observe.NewObservationCoordinator(observe.CoordinatorOptions{
-		DirectWorkers:           8,
-		SQLWorkers:              3,
+		MaxWorkers:              11,
 		MonitorInterval:         time.Hour,
 		DiscoveryInterval:       time.Hour,
 		Clock:                   clock.Now,

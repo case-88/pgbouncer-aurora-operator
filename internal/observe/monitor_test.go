@@ -413,7 +413,7 @@ func TestCoordinatorHostExecutorForgetsUIDWires(t *testing.T) {
 	second := &fakeProbeConn{identity: "db-1"}
 	dialer := &scriptedDialer{t: t, results: []dialResult{{conn: first}, {conn: second}}}
 	hosts := poolChecks(dialer, &now)
-	coordinator := NewObservationCoordinator(CoordinatorOptions{DirectWorkers: 1, MonitorTimeout: time.Second, Hosts: &hosts})
+	coordinator := NewObservationCoordinator(CoordinatorOptions{MaxWorkers: 1, MonitorTimeout: time.Second, Hosts: &hosts})
 	startCoordinatorTest(t, coordinator)
 	key := DirectSubscriptionKey{Lane: "source", Member: "db-1", Coordinate: "instance"}
 	plan := ObservationPlan{Revision: 1, Direct: []DirectSubscription{{
@@ -559,7 +559,7 @@ func TestObserveDeliversMetadataFuncEndToEnd(t *testing.T) {
 		return &e2eMetadataConn{identity: "db-1", status: "SWITCHOVER_IN_PROGRESS"}, nil
 	}
 	coordinator := NewObservationCoordinator(CoordinatorOptions{
-		SQL: discovery, SQLWorkers: 1, Clock: func() time.Time { return now },
+		SQL: discovery, MaxWorkers: 1, Clock: func() time.Time { return now },
 		MetadataFuncTimeout: time.Second,
 	})
 	startCoordinatorTest(t, coordinator)
@@ -1061,7 +1061,7 @@ func TestCoordinatorUsesActualMetadataAdapter(t *testing.T) {
 		DeploymentIdentifier: "bgd-1",
 		SourceSupported:      &unsupported,
 	}
-	coordinator := NewObservationCoordinator(CoordinatorOptions{SQL: discovery, SQLWorkers: 1})
+	coordinator := NewObservationCoordinator(CoordinatorOptions{SQL: discovery, MaxWorkers: 1})
 	startCoordinatorTest(t, coordinator)
 	coordinator.Sync(cr, ObservationPlan{Revision: 1, MetadataFunc: true})
 	capture := waitCoordinatorCapture(t, coordinator, cr.UID, func(capture ObservationCapture) bool {

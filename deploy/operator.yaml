@@ -69,8 +69,8 @@ spec:
             - --monitor-interval=10s
             - --monitor-timeout=3s
             - --bluegreen-metadata-func-timeout=1s
-            # Each observation executor gets this full capacity: shared direct,
-            # critical-only direct, and fresh SQL. SQL never shares direct slots.
+            # Process-wide concurrent observation limit. Workers are created
+            # lazily; queue priority is critical direct, fresh SQL, normal direct.
             - --max-workers=128
             # Status page snapshot cadence (one CR list per tick; the browser
             # polls at the same interval).

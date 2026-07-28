@@ -152,9 +152,7 @@ func run(cfg Config) error {
 		MetadataTimeout: cfg.BlueGreenMetadataFuncTimeout,
 	}
 	coordinator := observe.NewObservationCoordinator(observe.CoordinatorOptions{
-		DirectWorkers:                cfg.MaxWorkers,
-		CriticalWorkers:              cfg.MaxWorkers,
-		SQLWorkers:                   cfg.MaxWorkers,
+		MaxWorkers:                   cfg.MaxWorkers,
 		MonitorInterval:              cfg.MonitorInterval,
 		MonitorTimeout:               cfg.MonitorTimeout,
 		DiscoveryInterval:            cfg.DiscoveryInterval,

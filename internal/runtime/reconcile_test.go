@@ -197,9 +197,8 @@ func newCoordinatorReconcileFixture(t *testing.T) (*v1alpha1.PgBouncerAurora, cl
 		WithObjects(cr).
 		Build()
 	coordinator := observe.NewObservationCoordinator(observe.CoordinatorOptions{
-		DirectWorkers: 4,
-		SQLWorkers:    1,
-		Clock:         func() time.Time { return now },
+		MaxWorkers: 5,
+		Clock:      func() time.Time { return now },
 		DirectExecutor: func(_ context.Context, _ *v1alpha1.PgBouncerAurora, subscription observe.DirectSubscription) observe.HostCheck {
 			return observe.HostCheck{
 				Reachable: true, Identity: subscription.Key.Member,
@@ -1427,8 +1426,8 @@ func TestSchedulerClaimTriStateControlsCoordinatorLifecycle(t *testing.T) {
 	claims := &OperatorClaims{Client: claimsClient, OperatorID: "default/op-a", Now: nowFn}
 	executed := make(chan string, 3)
 	coordinator := observe.NewObservationCoordinator(observe.CoordinatorOptions{
-		DirectWorkers: 3,
-		Clock:         nowFn,
+		MaxWorkers: 3,
+		Clock:      nowFn,
 		DirectExecutor: func(_ context.Context, cr *v1alpha1.PgBouncerAurora, _ observe.DirectSubscription) observe.HostCheck {
 			executed <- cr.Name
 			return observe.HostCheck{Reachable: true, Identity: cr.Name}
@@ -1762,7 +1761,7 @@ func TestReconcileNotFoundForgetsCoordinatorUID(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	coordinator := observe.NewObservationCoordinator(observe.CoordinatorOptions{
-		DirectWorkers: 1,
+		MaxWorkers: 1,
 		DirectExecutor: func(context.Context, *v1alpha1.PgBouncerAurora, observe.DirectSubscription) observe.HostCheck {
 			close(started)
 			<-release

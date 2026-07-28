@@ -47,11 +47,11 @@ SQL discovery와 direct monitor는 독립 lane입니다.
   가속할 뿐, probe 또는 SQL corroboration 전에는 routing target이 아닙니다.
 
 `--workers`는 동시에 reconcile하는 CR 수입니다. 관측 I/O는 reconcile 밖의
-coordinator가 실행합니다. `--max-workers`(기본 128)는 direct 공용,
-direct critical 전용, fresh SQL executor 각각의 worker 상한입니다. 공용
-worker는 critical을 우선하고 normal도 처리하며, critical 전용 worker는 normal
-포화가 critical 시작을 막지 않게 합니다. fresh SQL은 direct와 슬롯을 공유하지
-않습니다.
+coordinator가 실행합니다. `--max-workers`(기본 128)는 direct probe와
+fresh SQL을 합친 프로세스 전체 동시 관측 상한입니다. worker는 작업이
+있을 때만 생성하고, 빈 큐를 위한 고정 goroutine을 미리 만들지 않습니다.
+큐 우선순위는 critical direct, fresh SQL, normal direct 순이며 이미 실행 중인
+작업은 preempt하지 않습니다.
 
 RDS API는 모든 CR에 대해 operator가 관리합니다. 중앙 RDS worker가
 `status.rds` cache를 채우고, immediate reader admission/Blue/Green 확인도
