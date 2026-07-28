@@ -940,6 +940,7 @@ func (o Observer) buildObservationPlan(cr *v1alpha1.PgBouncerAurora, now time.Ti
 	blueGreenTracking := cr.Status.BlueGreen.Phase != "" &&
 		cr.Status.BlueGreen.Phase != v1alpha1.BlueGreenSettled &&
 		cr.Status.BlueGreen.Phase != v1alpha1.BlueGreenCompleted
+	terminalReturn := cr.Status.BlueGreen.ReturnMode != ""
 	blueGreenWindowOpen := blueGreenTracking && cr.Status.BlueGreen.Phase != v1alpha1.BlueGreenPrepared
 	failoverOpen := cr.Status.Failover.Phase != v1alpha1.FailoverSettled &&
 		((cr.Status.Failover.Phase != "" && cr.Status.Failover.Phase != v1alpha1.FailoverStable) ||
@@ -976,7 +977,7 @@ func (o Observer) buildObservationPlan(cr *v1alpha1.PgBouncerAurora, now time.Ti
 				cr.Status.BlueGreen.Phase == v1alpha1.BlueGreenSuspected) {
 			priority = 1
 		}
-		if cr.Status.BlueGreen.Phase == v1alpha1.BlueGreenSettling {
+		if cr.Status.BlueGreen.Phase == v1alpha1.BlueGreenSettling || terminalReturn {
 			priority = 1
 		}
 		if failoverOpen && (member == cr.Status.Failover.OldWriter || member == cr.Status.Failover.NewWriter) {
@@ -997,7 +998,7 @@ func (o Observer) buildObservationPlan(cr *v1alpha1.PgBouncerAurora, now time.Ti
 		add(DirectLaneTarget, member, "dns", coordinates.dns, green.port, priority)
 	}
 
-	if cr.Status.BlueGreen.Phase == v1alpha1.BlueGreenSettling {
+	if cr.Status.BlueGreen.Phase == v1alpha1.BlueGreenSettling || terminalReturn {
 		port := spec.Port
 		if port <= 0 {
 			port = 5432
@@ -1021,7 +1022,15 @@ func (o Observer) buildObservationPlan(cr *v1alpha1.PgBouncerAurora, now time.Ti
 		_, _ = hash.Write([]byte(value))
 		_, _ = hash.Write([]byte{0})
 	}
-	write(string(cr.Status.BlueGreen.Phase))
+	observationPhase := string(cr.Status.BlueGreen.Phase)
+	if terminalReturn && (cr.Status.BlueGreen.Phase == v1alpha1.BlueGreenWaiting ||
+		cr.Status.BlueGreen.Phase == v1alpha1.BlueGreenSettling) {
+		// Waiting was emitted by older operators for an incomplete Jump 2
+		// snapshot. Keep it in the same observation revision as Settling so an
+		// upgrade cannot discard the remaining cluster endpoint results.
+		observationPhase = "terminal-return"
+	}
+	write(observationPhase)
 	write(cr.Status.BlueGreen.DeploymentIdentifier)
 	write(cr.Status.BlueGreen.CompletionSource)
 	write(cr.Status.BlueGreen.CommittedCoordinate)

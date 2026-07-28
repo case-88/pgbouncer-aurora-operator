@@ -4822,7 +4822,7 @@ func TestBlueGreenCanonicalReturnWaitsForMonitorOfNewLiveSQL(t *testing.T) {
 		{
 			name:           "resumed return",
 			resume:         true,
-			wantPhase:      v1alpha1.BlueGreenWaiting,
+			wantPhase:      v1alpha1.BlueGreenSettling,
 			wantSource:     "db-1.canonical.example",
 			wantReturnMode: v1alpha1.BlueGreenReturnReload,
 		},
@@ -4852,6 +4852,73 @@ func TestBlueGreenCanonicalReturnWaitsForMonitorOfNewLiveSQL(t *testing.T) {
 				t.Fatalf("new live SQL must checkpoint before either return target changes: %+v", verdict)
 			}
 		})
+	}
+}
+
+// A return command is already a durable Jump 2 cursor. An asynchronous
+// snapshot with only part of the required direct facts must keep Settling;
+// Waiting would change the observation revision and discard the remaining
+// endpoint handoff results before they can converge.
+func TestBlueGreenCanonicalReturnPartialObservationDoesNotBackstep(t *testing.T) {
+	s := canonicalReturnSnapshot(t)
+	s.Resource.Status.BlueGreen.ReturnMode = v1alpha1.BlueGreenReturnReload
+	s.Resource.Status.BlueGreen.Source = "db-1.canonical.example"
+	delete(s.Monitor.Hosts, "db-1")
+	setMonitorLanesFromMerged(&s)
+
+	verdict := decideBlueGreenSnapshot(s, decideEvidenceSnapshot(s), decideHealthSnapshot(s))
+	if verdict.Phase != v1alpha1.BlueGreenSettling || verdict.ReturnMode != v1alpha1.BlueGreenReturnReload ||
+		!reflect.DeepEqual(verdict.Target.Desired.BackendHosts, s.Published.Writer.Desired.BackendHosts) ||
+		!reflect.DeepEqual(verdict.Reader.Desired.BackendHosts, s.Published.Reader.Desired.BackendHosts) {
+		t.Fatalf("a partial Jump 2 observation must hold Settling and the published routes: %+v", verdict)
+	}
+}
+
+// Independent target probes complete at different times. A reader edge says
+// nothing about the blocked writer coordinate and must not clear its reason.
+func TestBlueGreenUnrelatedTargetEdgeDoesNotClearWriterGate(t *testing.T) {
+	s := servingGreenCoordinateFixture(t)
+	s.Resource.Status.BlueGreen.BlockedReason = blueGreenBlockedWriterGate
+	syncLegacyObservation(&s)
+	for key := range s.DirectLevels.Samples {
+		if key.Lane == observe.DirectLaneTarget && key.Member == "green-writer" {
+			delete(s.DirectLevels.Samples, key)
+		}
+	}
+	edges := s.DirectEdges[:0]
+	for _, sample := range s.DirectEdges {
+		if sample.Key.Lane != observe.DirectLaneTarget || sample.Key.Member != "green-writer" {
+			edges = append(edges, sample)
+		}
+	}
+	s.DirectEdges = edges
+
+	snapshot := s.production()
+	evidence := DecideEvidence(snapshot)
+	roles := findBlueGreenRoles(snapshot, evidence, greenView(snapshot), s.Resource.Status.BlueGreen.Coordinates)
+	verdict := BlueGreenVerdict{
+		OwnsWriter: true, OwnsReader: true, Phase: v1alpha1.BlueGreenSettling,
+		DeploymentIdentifier: "bgd-snapshot-1", Source: "db-1.abc.example",
+		Committed: "10.0.1.11", CommittedWriter: "green-writer",
+		Coordinates:   s.Resource.Status.BlueGreen.Coordinates,
+		BlockedReason: blueGreenBlockedWriterGate,
+	}
+	got := serveGreen(snapshot, DecideHealth(snapshot), roles, verdict, blueGreenSignals{})
+	if got.BlockedReason != blueGreenBlockedWriterGate {
+		t.Fatalf("an unrelated target edge cleared the writer gate: %+v", got)
+	}
+
+	resolved := servingGreenCoordinateFixture(t)
+	syncLegacyObservation(&resolved)
+	resolvedSnapshot := resolved.production()
+	resolvedEvidence := DecideEvidence(resolvedSnapshot)
+	resolvedRoles := findBlueGreenRoles(
+		resolvedSnapshot, resolvedEvidence, greenView(resolvedSnapshot), resolved.Resource.Status.BlueGreen.Coordinates,
+	)
+	verdict.Coordinates = resolved.Resource.Status.BlueGreen.Coordinates
+	got = serveGreen(resolvedSnapshot, DecideHealth(resolvedSnapshot), resolvedRoles, verdict, blueGreenSignals{})
+	if got.BlockedReason != "" {
+		t.Fatalf("the committed target writer's writable edge did not clear the writer gate: %+v", got)
 	}
 }
 

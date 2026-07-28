@@ -123,13 +123,8 @@ func changeGreenWriter(s observe.Snapshot, roles blueGreenRoles, verdict BlueGre
 // serveGreen finishes every pending apply command before it may return traffic
 // to the source names.
 func serveGreen(s observe.Snapshot, health HealthVerdict, roles blueGreenRoles, verdict BlueGreenVerdict, signals blueGreenSignals) BlueGreenVerdict {
-	if verdict.BlockedReason != "" {
-		for _, sample := range s.DirectEdges {
-			if sample.Key.Lane == observe.DirectLaneTarget {
-				verdict.BlockedReason = ""
-				break
-			}
-		}
+	if verdict.BlockedReason != "" && targetWriterGateResolved(s, roles, verdict) {
+		verdict.BlockedReason = ""
 	}
 	verdict.Reader = chooseGreenReaders(s, roles, verdict.Coordinates)
 	acked := roleWorkloadConverged(s.Published.Writer, s.Workloads.Writer)
@@ -195,6 +190,27 @@ func serveGreen(s observe.Snapshot, health HealthVerdict, roles blueGreenRoles, 
 	verdict.Target = reloadWriterTarget(s, verdict.Committed)
 	verdict.Phase = v1alpha1.BlueGreenSettling
 	return verdict
+}
+
+// targetWriterGateResolved clears a prior coordinate-change reason only when
+// this capture directly proves the same target writer writable at the
+// committed coordinate. Independent reader edges cannot resolve a writer gate.
+func targetWriterGateResolved(s observe.Snapshot, roles blueGreenRoles, verdict BlueGreenVerdict) bool {
+	writer, found := targetCoordinateByLabel(verdict.Coordinates, roles.TargetWriter)
+	if !found || targetWriterProposedCoordinate(writer) != verdict.Committed {
+		return false
+	}
+	for _, sample := range s.DirectEdges {
+		if sample.Key.Lane != observe.DirectLaneTarget || sample.Key.Member != roles.TargetWriter {
+			continue
+		}
+		check := sample.ProjectedCheck()
+		if (sample.Endpoint == verdict.Committed || check.Address == verdict.Committed) &&
+			targetWriterCheckWritable(writer, check) {
+			return true
+		}
+	}
+	return false
 }
 
 // blueGreenObservationRequest owns the scenario's cadence and scope.

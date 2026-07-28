@@ -276,7 +276,10 @@ func continueSourceReturn(s observe.Snapshot, verdict BlueGreenVerdict, health H
 	}
 
 	if !ok {
-		verdict.Phase = v1alpha1.BlueGreenWaiting
+		// ReturnMode is the durable Jump 2 command. A partial asynchronous
+		// snapshot cannot move that cursor backward; keep the published Green
+		// routes while the remaining canonical endpoint facts arrive.
+		verdict.Phase = v1alpha1.BlueGreenSettling
 		verdict.Target = keepPublished(s.Published.Writer)
 		verdict.Reader = keepPublished(s.Published.Reader)
 		return verdict

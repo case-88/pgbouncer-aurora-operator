@@ -3399,6 +3399,47 @@ func TestBuildObservationPlanUsesPreparedCadence(t *testing.T) {
 	}
 }
 
+// Waiting and Settling are one terminal-return observation window. A phase
+// checkpoint between them must not drop the cluster endpoint subscriptions or
+// fence already completed direct samples behind a new revision.
+func TestBuildObservationPlanKeepsTerminalReturnAcrossWaitingAndSettling(t *testing.T) {
+	now := time.Unix(1752300000, 0)
+	cr := cachedMonitorResource()
+	cr.UID = "uid-terminal-return"
+	cr.Spec.Discovery.ClusterName = "sample"
+	cr.Spec.Discovery.EndpointDomain = "example"
+	cr.Status.BlueGreen.Phase = v1alpha1.BlueGreenSettling
+	cr.Status.BlueGreen.ReturnMode = v1alpha1.BlueGreenReturnReload
+	cr.Status.BlueGreen.Source = "db-1.example"
+
+	observer := Observer{MonitorInterval: 10 * time.Second}
+	settling := observer.buildObservationPlan(cr, now)
+	waitingCR := cr.DeepCopy()
+	waitingCR.Status.BlueGreen.Phase = v1alpha1.BlueGreenWaiting
+	waiting := observer.buildObservationPlan(waitingCR, now)
+
+	for _, key := range []DirectSubscriptionKey{
+		{Lane: DirectLaneHandoff, Member: "cluster:writer", Coordinate: "cluster"},
+		{Lane: DirectLaneHandoff, Member: "cluster:reader", Coordinate: "cluster-ro"},
+	} {
+		if !planHasDirectKey(settling, key) || !planHasDirectKey(waiting, key) {
+			t.Fatalf("terminal return subscription %v missing: settling=%+v waiting=%+v", key, settling.Direct, waiting.Direct)
+		}
+	}
+	if waiting.Revision != settling.Revision || !reflect.DeepEqual(waiting.Direct, settling.Direct) {
+		t.Fatalf("Waiting and Settling must share one terminal-return plan: settling=%+v waiting=%+v", settling, waiting)
+	}
+}
+
+func planHasDirectKey(plan ObservationPlan, key DirectSubscriptionKey) bool {
+	for _, subscription := range plan.Direct {
+		if subscription.Key == key {
+			return true
+		}
+	}
+	return false
+}
+
 // Legacy Stable failover facts still restore the fast old/new writer plan.
 func TestBuildObservationPlanRestoresLegacyFailoverWindow(t *testing.T) {
 	now := time.Unix(1752300000, 0)
