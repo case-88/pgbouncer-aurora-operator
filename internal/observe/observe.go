@@ -28,6 +28,7 @@ type TargetDiscoveryTarget struct {
 	DeploymentIdentifier string
 	ClusterIdentifier    string
 	WriterEndpoint       string
+	ReaderEndpoint       string
 	Port                 int32
 }
 
@@ -1040,6 +1041,7 @@ func (o Observer) buildObservationPlan(cr *v1alpha1.PgBouncerAurora, now time.Ti
 		write(plan.TargetDiscovery.DeploymentIdentifier)
 		write(plan.TargetDiscovery.ClusterIdentifier)
 		write(plan.TargetDiscovery.WriterEndpoint)
+		write(plan.TargetDiscovery.ReaderEndpoint)
 		write(strconv.FormatInt(int64(plan.TargetDiscovery.Port), 10))
 	}
 	terminalAt := time.Time{}

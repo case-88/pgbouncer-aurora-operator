@@ -2098,31 +2098,171 @@ func TestTargetDiscoveryTargetPrefersMetadataFuncOverRDS(t *testing.T) {
 	}
 }
 
-// Source and target topology discovery each query only their writer endpoint.
-func TestSourceAndTargetDiscoveryUseWriterEndpointOnly(t *testing.T) {
+type topologyTestConn struct {
+	identity string
+	rows     []replicaRow
+}
+
+func (c *topologyTestConn) QueryRow(context.Context, string, ...any) rowScanner {
+	return replicaRowScannerFunc(func(dest ...any) error {
+		*dest[0].(*string) = c.identity
+		return nil
+	})
+}
+
+func (c *topologyTestConn) Query(context.Context, string, ...any) (rowsScanner, error) {
+	return &topologyTestRows{rows: c.rows}, nil
+}
+
+func (*topologyTestConn) Close(context.Context) error { return nil }
+
+type topologyTestRows struct {
+	rows  []replicaRow
+	index int
+}
+
+func (r *topologyTestRows) Next() bool {
+	return r.index < len(r.rows)
+}
+
+func (r *topologyTestRows) Scan(dest ...any) error {
+	row := r.rows[r.index]
+	r.index++
+	*dest[0].(*string) = row.ServerID
+	*dest[1].(*string) = row.SessionID
+	if row.LastUpdate.IsZero() {
+		*dest[2].(**time.Time) = nil
+	} else {
+		lastUpdate := row.LastUpdate
+		*dest[2].(**time.Time) = &lastUpdate
+	}
+	return nil
+}
+
+func (*topologyTestRows) Err() error { return nil }
+func (*topologyTestRows) Close()     {}
+
+func TestSourceDiscoveryQueriesWriterAndReaderConcurrentlyThenFallsBack(t *testing.T) {
+	discovery, cr := metadataDiscoveryTestWorld(t, NewProbePool(0, 0), false)
+	discovery.Timeout = 200 * time.Millisecond
+	writerStarted := make(chan struct{})
+	readerStarted := make(chan struct{})
+	releaseWriter := make(chan struct{})
+	discovery.topologyDial = func(ctx context.Context, dsn string) (postgresConn, error) {
+		switch {
+		case strings.Contains(dsn, "host=pg.cluster-ro-cozy.example "):
+			close(readerStarted)
+			return &topologyTestConn{
+				identity: "db-new",
+				rows: []replicaRow{
+					{ServerID: "db-new", SessionID: masterSessionID},
+					{ServerID: "db-old", SessionID: "replica", LastUpdate: time.Now()},
+				},
+			}, nil
+		case strings.Contains(dsn, "host=pg.cluster-cozy.example "):
+			close(writerStarted)
+			select {
+			case <-releaseWriter:
+				return nil, errors.New("writer endpoint unavailable")
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		default:
+			return nil, fmt.Errorf("unexpected topology endpoint: %s", dsn)
+		}
+	}
+
+	result := make(chan DiscoveryObservation, 1)
+	go func() { result <- discovery.ObserveSourceTopology(context.Background(), cr) }()
+	for name, started := range map[string]<-chan struct{}{"writer": writerStarted, "reader": readerStarted} {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatalf("%s endpoint did not start concurrently", name)
+		}
+	}
+	select {
+	case got := <-result:
+		t.Fatalf("reader result bypassed writer priority: %+v", got)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(releaseWriter)
+	got := <-result
+	if got.Err != "" || got.Writer != "db-new" || got.ServerIdentity != "db-new" ||
+		got.Endpoint != "pg.cluster-ro-cozy.example" {
+		t.Fatalf("source reader fallback = %+v", got)
+	}
+}
+
+func TestSourceDiscoveryPrefersWriterAndCancelsReader(t *testing.T) {
+	discovery, cr := metadataDiscoveryTestWorld(t, NewProbePool(0, 0), false)
+	discovery.Timeout = 200 * time.Millisecond
+	readerStarted := make(chan struct{})
+	readerCanceled := make(chan struct{})
+	discovery.topologyDial = func(ctx context.Context, dsn string) (postgresConn, error) {
+		switch {
+		case strings.Contains(dsn, "host=pg.cluster-ro-cozy.example "):
+			close(readerStarted)
+			<-ctx.Done()
+			close(readerCanceled)
+			return nil, ctx.Err()
+		case strings.Contains(dsn, "host=pg.cluster-cozy.example "):
+			select {
+			case <-readerStarted:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return &topologyTestConn{
+				identity: "db-writer",
+				rows:     []replicaRow{{ServerID: "db-writer", SessionID: masterSessionID}},
+			}, nil
+		default:
+			return nil, fmt.Errorf("unexpected topology endpoint: %s", dsn)
+		}
+	}
+
+	got := discovery.ObserveSourceTopology(context.Background(), cr)
+	if got.Err != "" || got.Writer != "db-writer" || got.ServerIdentity != "db-writer" ||
+		got.Endpoint != "pg.cluster-cozy.example" {
+		t.Fatalf("source writer result = %+v", got)
+	}
+	select {
+	case <-readerCanceled:
+	default:
+		t.Fatal("reader fallback was not canceled and joined")
+	}
+}
+
+func TestSourceDiscoveryReportsBothEndpointFailures(t *testing.T) {
+	discovery, cr := metadataDiscoveryTestWorld(t, NewProbePool(0, 0), false)
+	discovery.topologyDial = func(_ context.Context, dsn string) (postgresConn, error) {
+		return nil, fmt.Errorf("dial failed: %s", dsn)
+	}
+
+	got := discovery.ObserveSourceTopology(context.Background(), cr)
+	if !strings.Contains(got.Err, "writer endpoint pg.cluster-cozy.example") ||
+		!strings.Contains(got.Err, "reader endpoint pg.cluster-ro-cozy.example") {
+		t.Fatalf("combined source discovery error = %q", got.Err)
+	}
+}
+
+func TestTargetDiscoveryStillUsesWriterEndpointOnly(t *testing.T) {
 	discovery, cr := metadataDiscoveryTestWorld(t, NewProbePool(0, 0), false)
 	var dials []string
 	discovery.topologyDial = func(_ context.Context, dsn string) (postgresConn, error) {
 		dials = append(dials, dsn)
 		return nil, errors.New("stop after endpoint capture")
 	}
-	source := discovery.ObserveSourceTopology(context.Background(), cr)
 	target := discovery.ObserveTargetTopology(context.Background(), cr, TargetDiscoveryTarget{
 		DeploymentIdentifier: "bgd-1",
 		WriterEndpoint:       "green.cluster-example",
 		Port:                 5432,
 	})
-	if source.Err == "" || target.Err == "" || len(dials) != 2 {
-		t.Fatalf("writer attempts = source=%+v target=%+v dials=%v", source, target, dials)
+	if target.Err == "" || len(dials) != 1 {
+		t.Fatalf("target writer attempt = target=%+v dials=%v", target, dials)
 	}
-	if !strings.Contains(dials[0], "host=pg.cluster-cozy.example ") ||
-		!strings.Contains(dials[1], "host=green.cluster-example ") {
-		t.Fatalf("topology writer DSNs = %v", dials)
-	}
-	for _, dsn := range dials {
-		if strings.Contains(dsn, "cluster-ro") {
-			t.Fatalf("reader endpoint was queried: %s", dsn)
-		}
+	if !strings.Contains(dials[0], "host=green.cluster-example ") || strings.Contains(dials[0], "cluster-ro") {
+		t.Fatalf("target topology DSN = %v", dials)
 	}
 }
 

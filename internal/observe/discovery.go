@@ -76,11 +76,13 @@ func scanReplicaRow(scanner rowScanner) (replicaRow, error) {
 	return row, nil
 }
 
-// ObserveSourceTopology executes one source writer-cluster topology attempt.
+// ObserveSourceTopology prefers the source writer cluster endpoint while
+// starting the reader endpoint as a concurrent fallback under one deadline.
 func (d *SQLDiscovery) ObserveSourceTopology(ctx context.Context, cr *v1alpha1.PgBouncerAurora) DiscoveryObservation {
 	spec := cr.Spec.Discovery
 	return d.ObserveTargetTopology(ctx, cr, TargetDiscoveryTarget{
 		WriterEndpoint: ClusterEndpoint(spec.ClusterName, "cluster", spec.EndpointDomain),
+		ReaderEndpoint: ClusterEndpoint(spec.ClusterName, "cluster-ro", spec.EndpointDomain),
 		Port:           spec.Port,
 	})
 }
@@ -113,15 +115,52 @@ func (d *SQLDiscovery) ObserveTargetTopology(ctx context.Context, cr *v1alpha1.P
 	if timeout <= 0 {
 		timeout = 3 * time.Second
 	}
-	rows, identity, err := d.query(ctx, cr, endpoint, dialPort, username, password, timeout)
-	if err != nil {
-		out.Err = fmt.Sprintf("%s: %v", endpoint, err)
+	type topologyResult struct {
+		endpoint string
+		rows     []replicaRow
+		identity string
+		err      error
+	}
+	query := func(queryCtx context.Context, queryEndpoint string) topologyResult {
+		rows, identity, err := d.query(queryCtx, cr, queryEndpoint, dialPort, username, password, timeout)
+		return topologyResult{endpoint: queryEndpoint, rows: rows, identity: identity, err: err}
+	}
+
+	selected := topologyResult{}
+	readerEndpoint := strings.TrimSpace(target.ReaderEndpoint)
+	if readerEndpoint == "" || readerEndpoint == endpoint {
+		selected = query(ctx, endpoint)
+	} else {
+		queryCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		writerDone := make(chan topologyResult, 1)
+		readerDone := make(chan topologyResult, 1)
+		go func() { writerDone <- query(queryCtx, endpoint) }()
+		go func() { readerDone <- query(queryCtx, readerEndpoint) }()
+
+		writer := <-writerDone
+		if writer.err == nil {
+			selected = writer
+			cancel()
+			<-readerDone
+		} else {
+			reader := <-readerDone
+			if reader.err == nil {
+				selected = reader
+			} else {
+				out.Err = fmt.Sprintf("writer endpoint %s: %v; reader endpoint %s: %v", endpoint, writer.err, readerEndpoint, reader.err)
+				return out
+			}
+		}
+	}
+	if selected.err != nil {
+		out.Err = fmt.Sprintf("%s: %v", selected.endpoint, selected.err)
 		return out
 	}
-	parsed := parseReplicaRows(rows, identity, cr.Spec.Discovery.EndpointDomain, memberPort, time.Now())
+	parsed := parseReplicaRows(selected.rows, selected.identity, cr.Spec.Discovery.EndpointDomain, memberPort, time.Now())
 	parsed.DeploymentIdentifier = target.DeploymentIdentifier
-	parsed.Endpoint = endpoint
-	parsed.ServerIdentity = identity
+	parsed.Endpoint = selected.endpoint
+	parsed.ServerIdentity = selected.identity
 	return parsed
 }
 
