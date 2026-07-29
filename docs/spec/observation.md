@@ -203,7 +203,7 @@ LIMIT 1;
 | `TargetEndpoint` · `TargetPort` | **green 클러스터 엔드포인트** |
 | `Err` | |
 
-`Status`는 `describe-blue-green-deployments`와 같은 어휘를 쓴다 — `SWITCHOVER_IN_PROGRESS` · `SWITCHOVER_COMPLETED` · `SWITCHOVER_FAILED`.
+`Status`는 `describe-blue-green-deployments`와 같은 어휘를 쓴다 — 값 목록은 아래 RDS 절에 있다.
 
 **TARGET 행이 green 클러스터 엔드포인트를 준다.** 이것이 target 쪽 SQL discovery의 1차 부트스트랩이고, RDS API는 그 대체 경로다.
 
@@ -219,7 +219,29 @@ LIMIT 1;
 |---|---|
 | `DescribeDBClusters` | `DBClusterArn` · `DBClusterIdentifier` · `Endpoint`(writer) · `ReaderEndpoint` · `Port` |
 | `DescribeDBInstances` | `DBClusterIdentifier`(묶는 키) · `Status` · `Endpoint` · `Port` · `AvailabilityZone` · **`DbiResourceId`** |
-| `DescribeBlueGreenDeployments` | `Source`(ARN) · `Target`(ARN) · `Status` |
+| `DescribeBlueGreenDeployments` | `BlueGreenDeploymentIdentifier` · `Source`(ARN) · `Target`(ARN) · `Status` · `SwitchoverDetails[]` |
+
+### 상태 값
+
+`BlueGreenDeployment.Status`
+
+| 값 | 뜻 |
+|---|---|
+| `PROVISIONING` | green 자원을 만드는 중 |
+| `AVAILABLE` | green이 준비됨 — 스위치 가능 |
+| `SWITCHOVER_IN_PROGRESS` | 전환 중 |
+| `SWITCHOVER_COMPLETED` | 전환 완료 |
+| `SWITCHOVER_FAILED` | 전환을 시도했으나 실패 |
+| `INVALID_CONFIGURATION` | green 구성이 잘못되어 **스위치가 불가능** |
+| `DELETING` | **스위치 없이** 배포 자체가 삭제되는 중 |
+
+`SwitchoverDetail.Status` — 위와 같되 `INVALID_CONFIGURATION`·`DELETING` 대신 **`MISSING_SOURCE`·`MISSING_TARGET`**(그쪽 자원이 삭제됨)이 있다.
+
+마지막 둘이 멤버 비대칭 사실이다 ([../scenarios/bluegreen.md](../scenarios/bluegreen.md)).
+
+`INVALID_CONFIGURATION`과 `DELETING`은 **스위치가 오지 않는다**는 뜻이므로 준비모드를 벗는 근거다.
+
+`Tasks[]`(`PENDING`·`IN_PROGRESS`·`COMPLETED`·`FAILED`)와 `StatusDetails`·`CreateTime`·`DeleteTime`도 온다.
 
 ### `DbiResourceId`가 유일한 불변 신원이다
 
@@ -249,7 +271,7 @@ LIMIT 1;
 
 | 필드 | 출처 |
 |---|---|
-| `Status` | `DBInstanceStatus` |
+| `Status` | `DBInstanceStatus` — 우리가 쓰는 값은 `available`과 **`deleting`** 이다. SDK가 enum으로 고정하지 않은 열린 집합이므로 아는 값만 판정하고 나머지는 그대로 보관한다 |
 | `Endpoint` · `Port` | `Endpoint.Address` · `Endpoint.Port` |
 | `AZ` | `AvailabilityZone` |
 | `DBI` | `DbiResourceId` |
