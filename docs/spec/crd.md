@@ -89,6 +89,20 @@ writer/reader 고정 Service의 설정. topology 변경으로는 절대 바뀌�
 
 ---
 
+## CRD는 server-side apply로 설치한다
+
+워크로드 표면을 전부 노출하므로 생성된 CRD가 크다. **`kubectl apply -f`는 실패한다** — client-side apply가 `last-applied-configuration` annotation에 원본을 통째로 넣는데, 그 상한이 262144 bytes다.
+
+```bash
+kubectl apply --server-side -f config/crd/
+```
+
+Helm은 `crds/` 디렉터리를 create로 설치하므로 그대로 동작한다.
+
+**필드를 줄여서 피할 수 있는 문제가 아니다.** 역할 override에서 `affinity`와 `topologySpreadConstraints`를 빼면 23% 줄지만 여전히 상한을 넘는다. 능력을 통째로 포기하지 않는 한 내려가지 않으므로, 줄이는 대신 설치 방식을 고정한다. etcd 객체 상한(1.5MB)에는 여유가 있다.
+
+---
+
 ## status
 
 네 갈래로 나뉜다. **가르는 기준은 "판단에 쓰이는가"** 이고, 그것이 이름에서 읽혀야 한다 ([I-9](invariants.md#i-9-내구-상태의-의미는-하나다)).

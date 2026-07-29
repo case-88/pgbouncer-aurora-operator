@@ -10,6 +10,11 @@ const module = "github.com/case-88/pgbouncer-aurora-operator"
 
 func pkg(name string) string { return module + "/internal/" + name }
 
+// api 는 사용자 대면 CRD 스키마다. 버전이 붙으므로 control 이 여기 묶이면
+// API 전환이 곧 판단 변경이 된다. 바깥 이름과 안쪽 이름을 잇는 번역은
+// 조립(observe)과 apply 두 곳에만 둔다.
+const api = module + "/api/v1alpha1"
+
 // clockCalls are the ways a package can read the wall clock. control takes
 // `now` as an argument precisely so that it never needs any of them: a tick
 // has exactly one instant, and a table test can name it.
@@ -33,6 +38,7 @@ var boundaries = map[string]Rules{
 			"k8s.io/", "sigs.k8s.io/", "github.com/aws/",
 			"net", "os", "math/rand", "crypto/rand",
 			pkg("observe"), pkg("apply"), pkg("runtime"), pkg("agent"), pkg("guard"),
+			api,
 		},
 		Calls: clockCalls,
 	},
@@ -51,7 +57,7 @@ var boundaries = map[string]Rules{
 	// agent sees the contract and nothing else. That is what stops it from
 	// having an opinion about topology.
 	"agent": {
-		Imports: []string{pkg("control"), pkg("observe"), pkg("apply"), pkg("runtime")},
+		Imports: []string{pkg("control"), pkg("observe"), pkg("apply"), pkg("runtime"), api},
 	},
 }
 

@@ -1,4 +1,2 @@
-example/
-charts/**/*.tgz
-charts/**/charts/
-charts/**/Chart.lock
+/bin/
+/example/
