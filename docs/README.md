@@ -67,6 +67,7 @@
 | [spec/state.md](spec/state.md) | 규범 | 무엇이 남고, 남은 것은 무슨 의미인가? | 거의 불변 | 150 |
 | [spec/boundaries.md](spec/boundaries.md) | 규범 | 각 계층이 무엇을 할 수 없는가? | 거의 불변 | 150 |
 | [spec/bluegreen.md](spec/bluegreen.md) | 규범 | Blue/Green 전환을 어떻게 알아채는가? | 거의 불변 | 150 |
+| [spec/agent.md](spec/agent.md) | 규범 | agent는 게시를 받아 무엇을 어떤 순서로 하는가? | 거의 불변 | 150 |
 | [spec/operator.md](spec/operator.md) | 규범 | 무엇이 플래그이고 무엇이 CR 필드인가? | 플래그 변경 시 | 150 |
 | [spec/crd.md](spec/crd.md) | 규범 | 각 spec/status 필드는 무엇을 뜻하는가? | 필드 추가 시 | 200 |
 | [runtime/concurrency.md](runtime/concurrency.md) | 규범 | 어떤 실행 주체가 존재해도 되는가? | 거의 불변 | 150 |

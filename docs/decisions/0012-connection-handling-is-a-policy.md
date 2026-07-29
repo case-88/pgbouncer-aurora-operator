@@ -24,7 +24,7 @@ host를 바꾸는 방법은 둘이다.
 |---|---|---|
 | reader 목록 변경 | `RELOAD` | — |
 | failover | `RELOAD` → (옵션) 선별 `KILL_CLIENT` | **안 끊음** |
-| Blue/Green | `PAUSE` → `RELOAD` → (옵션) 선별 `KILL_CLIENT` → `RESUME` | **끊음** |
+| Blue/Green | `PAUSE` ‖ (옵션) 선별 `KILL_CLIENT` → `RELOAD` → `RESUME` | **끊음** |
 
 **기본값이 반대인 데는 이유가 있다.** Blue/Green에서는 blue를 잠그는 것이 목적 자체다. failover에서는 Aurora가 이미 끊었으므로 우리가 또 끊으면 **그 사이 새 writer로 재연결한 client까지** 끊는다.
 
@@ -45,15 +45,24 @@ host를 바꾸는 방법은 둘이다.
 
 `KILL_CLIENT`는 `SHOW CLIENTS`의 **`id`** 를 받으므로 ③을 건너뛸 수 없다. `ptr`은 조인 키일 뿐 명령 인자가 아니다.
 
-`state = 'active'`는 따로 보지 않아도 된다. `close_needed`가 붙은 server는 풀로 반환되는 즉시 닫히므로, **`link`가 남아 있다는 것이 곧 client가 아직 붙들고 있다는 뜻**이다.
+`state`를 따로 보지 않아도 된다. `close_needed`가 붙은 server는 풀로 반환되는 즉시 닫히므로, **`link`가 남아 있다는 것이 곧 client가 아직 붙들고 있다는 뜻**이다. `PAUSE`가 없는 경로이므로 대기 큐도 없다.
 
-### Blue/Green — 같은 기준을 쓸 수 없다
+### Blue/Green — `KILL`이 `PAUSE`를 완료시킨다
 
-`PAUSE`는 **모든 server 연결이 끊길 때까지 반환하지 않는다**(pgbouncer 문서). 그러므로 `PAUSE`가 끝난 시점에 server 연결이 하나도 없고, 이어지는 `RELOAD` 뒤에도 `close_needed = 1`인 server 행이 **존재할 수 없다.** 위 절차를 그대로 쓰면 빈 집합을 고른다.
+`PAUSE`는 **모든 server 연결이 끊길 때까지 반환하지 않는다.** 붙들고 있는 client가 스스로 끝내지 않으면 영원히 안 끝나므로, **`PAUSE`를 끝내는 것은 다른 세션에서 날리는 `KILL_CLIENT`다.**
 
-Blue/Green의 `KILL`은 성격이 다르다. 끊을 대상이 *"옛 host를 붙든 backend"*가 아니라 **client 연결 자체**다 — `PAUSE`가 backend를 이미 끊었으므로 남은 것은 큐에서 대기하는 client이고, 그것을 끊어 애플리케이션이 새로 붙게 만드는 것이 `bgDropBlueConnections`의 의미다.
+```text
+세션 A   PAUSE ─────────────(블로킹)─────────────▶ 반환 → RELOAD → RESUME
+세션 B         SHOW CLIENTS → KILL_CLIENT → 반복 ↗
+```
 
-**대상 선별 규칙은 아직 정하지 않았다** ([scenarios/bluegreen.md](../scenarios/bluegreen.md)의 미확정).
+**순차로 쓰면 `KILL`에 절대 도달하지 못한다.** 그래서 `KILL`은 `RELOAD` 뒤가 아니라 `PAUSE`와 **동시에** 나간다.
+
+대상은 `close_needed`가 아니라 **`state = 'active' AND database <> 'pgbouncer'`** 다. `PAUSE`가 이미 backend를 닫으려 하고 있으므로 `close_needed`로 걸러 봐야 빈 집합이다.
+
+> **`waiting` client는 절대 죽이지 않는다.** 그들이 `PAUSE` 뒤에서 큐에 쌓인 요청이고, **그것을 살려 새 host로 넘기는 것이 `PAUSE`의 목적 전부다.**
+
+절차·연결 풀·데드라인은 [spec/agent.md](../spec/agent.md)가 소유한다.
 
 ### `pool_mode`를 보지 않는다
 
@@ -68,6 +77,8 @@ Blue/Green의 `KILL`은 성격이 다르다. 끊을 대상이 *"옛 host를 붙�
 | agent 에 별도 PAUSE 예산(`pausePhaseTimeout`) | 전환의 시간 예산이 둘이 되어 **어느 쪽이 먼저 터지는지가 설정에 좌우된다.** `switchTimeout`/`switchResumeTimeout` 이 이미 그 예산이다 |
 | `RELOAD`를 `KILL` 뒤에 | `PAUSE` 동안 쌓인 요청이 옛 host를 향해 큐에 들어간다. 끊어 놓고 잘못된 곳으로 보내는 셈이다 |
 | 드레인 유예를 두고 그 뒤 `KILL` | `PAUSE`가 이미 진행 중 작업의 완료를 기다린다. 별도 유예는 같은 대기를 두 번 만든다 |
+| `PAUSE` 와 `KILL` 을 한 세션에서 순차로 | `PAUSE` 가 반환되지 않으므로 **`KILL` 에 도달하지 못한다.** 교착이고, 로그에는 "PAUSE 대기 중"만 남는다 |
+| `waiting` client 도 함께 끊기 | 그들을 살려 새 host 로 넘기는 것이 `PAUSE` 의 목적이다. bare `KILL` 을 1.24+ 에서 쓰지 않는 이유이기도 하다 |
 | bare `KILL` | 그 데이터베이스의 모든 연결을 끊는다. admin 콘솔이 포함되면 `RESUME`을 보낼 수 없다 |
 | 언제나 `RELOAD`만 | `close_needed`가 남은 연결이 옛 host에 머문다. **게시는 성공했는데 라우팅이 안 바뀌는 상태가 조용히 생긴다** |
 | Blue/Green도 기본을 "안 끊음"으로 | catch-up 시간이 client 연결 수명에 좌우된다. 전환 시간을 예측할 수 없으면 창 크기를 정할 수 없다 |
