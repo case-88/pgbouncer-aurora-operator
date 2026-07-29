@@ -29,7 +29,17 @@ readers 없음                              →  [writer]
 
 **정렬은 장식이 아니다.** discovery는 쿼리가 준 순서대로 행을 돌려주므로, 그 순서가 목록에 새면 재정렬될 때마다 변경으로 보여 재게시가 일어난다. 재게시는 살아 있는 풀의 reload다.
 
+**`writerIsAlsoReader=true`여도 health 게이트는 그대로다.** writer가 unhealthy면 reader 목록에서 뺀다 — 옵션은 "넣을 후보"를 정하는 것이지 게이트를 면제하지 않는다.
+
 마지막 줄이 [I-11](../spec/invariants.md#i-11-reader-풀은-비지-않는다)이다. **어떤 조합에서도 비지 않는다.** `writerIsAlsoReader`는 writer가 실제 reader들과 함께 들어갈지를 정할 뿐, 읽기가 갈 곳을 가질지는 정하지 않는다 ([ADR 0009](../decisions/0009-reader-pool-is-never-empty.md)).
+
+### 게이트가 목록을 비우려 하면 I-11이 이긴다
+
+두 규칙은 한 지점에서 부딪힌다. 1멤버 클러스터에서 writer가 unhealthy면, 게이트는 빼라 하고 I-11은 비우지 말라 한다.
+
+> **마지막 남은 host는 unhealthy여도 빼지 않는다.**
+
+빼 봐야 갈 곳이 없다. 닿지 않는 host를 남기면 연결이 실패하지만, 빈 목록도 똑같이 실패하면서 **회복했을 때 스스로 돌아올 길까지 없앤다.** 남겨 두면 프로브가 계속 돌고 healthy가 되는 순간 그대로 산다.
 
 ---
 
@@ -65,7 +75,7 @@ reader 인스턴스가 하나도 남지 않아도 목록은 비지 않는다. �
 
 ## 나중에
 
-**zone aware / filter** — reader를 AZ 기준으로 고르거나 걸러내는 기능. 이때는 인스턴스의 AZ를 알아야 하므로 RDS 관측이 필요하고, 캐시에 없으면 immediate 호출을 요청하게 된다.
+**zone aware / filter** — AZ별로 reader 워크로드가 여러 벌 생기고, 각 벌의 host 목록에는 그 AZ의 인스턴스만 넣는다. 인스턴스의 AZ를 알아야 하므로 RDS 관측이 필요하고, 캐시에 없으면 immediate 호출을 요청하게 된다.
 
 경로는 이미 있다. control이 Decision에 "RDS 근거 필요"를 담고 같은 틱 안에서 동기로 받는다 ([ADR 0004](../decisions/0004-workers-observe-tick-decides.md)). **계산이 무거워지는 것이지 전환이 생기는 것이 아니므로, 그때도 커서는 필요 없다.**
 
@@ -73,8 +83,7 @@ reader 인스턴스가 하나도 남지 않아도 목록은 비지 않는다. �
 
 ## 미확정
 
-- **`writerIsAlsoReader=true`에서 writer가 unhealthy일 때** — 목록에서 빼면 reader가 줄고, 두면 닿지 않는 host가 남는다. 실제로 문제가 되는지부터 확인한다
-- **zone aware의 정책** — 같은 AZ 우선인지, 특정 AZ 제외인지, 사용자가 무엇을 지정하는지
+- **zone aware가 워크로드 개수를 바꾼다** — AZ별로 reader가 여러 벌 생기면 "고정 두 개의 data plane"([ADR 0001](../decisions/0001-fixed-two-dataplanes.md))과 부딪힌다. 개수를 **spec이 정하면** 그 결정은 유지되고(topology가 아니라 사용자가 워크로드를 만든다), **topology가 정하면** ADR 0001을 supersede 해야 한다. 기능을 시작하기 전에 먼저 정한다
 
 ---
 
@@ -90,4 +99,5 @@ reader 인스턴스가 하나도 남지 않아도 목록은 비지 않는다. �
 | `TestReader_ReturningHostWaitsForHealthGate` | 나타났다고 바로 넣지 않는다 |
 | `TestReader_FlappingHostStaysPut` | 연속 조건이 히스테리시스를 만든다 |
 | `TestReader_AllReadersGoneFallsBackToWriter` | 마지막 줄 |
+| `TestReader_LastHostSurvivesUnhealthyGate` | I-11이 게이트를 이긴다 |
 | `TestReader_YieldsToWriterWindow` | 창 중에는 목록을 바꾸지 않는다 |

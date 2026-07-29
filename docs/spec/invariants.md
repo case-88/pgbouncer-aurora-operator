@@ -142,6 +142,7 @@ phase는 **판단 입력**이다. 표시가 아니다. CR status의 값은 "다�
 
 - **거부되는 diff**: 어떤 topology·옵션 조합에서든 빈 reader 목록을 만들 수 있는 코드
 - **현재 E2**: `TestReaderPoolIsNeverEmpty` — topology × 옵션 전 조합
+- **health 게이트보다 우선한다.** 마지막 남은 host는 unhealthy여도 빼지 않는다 ([gates.md](gates.md))
 - **정본**: [ADR 0009](../decisions/0009-reader-pool-is-never-empty.md)
 
 ---
