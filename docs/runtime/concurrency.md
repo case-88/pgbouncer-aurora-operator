@@ -28,7 +28,7 @@
 | # | 주체 | 기동 조건 | 주기 | 수집/읽는 것 | 쓰는 곳 | leader | 종료 조건 |
 |---|---|---|---|---|---|---|---|
 | 1 | SQL discovery | ? | **3s** (기본) | `aurora_replica_status` | 캐시 | ? | ? |
-| 2 | monitor | (1)의 타겟 지도 | **10s** 기본<br/>**1s** B/G 준비모드 | healthy 판정 · writer 롤 · 읽기 전용 여부 · 인스턴스 이름 · IP/포트 | 캐시 | ? | ? |
+| 2 | monitor | (1)의 타겟 지도 | **10s** 기본<br/>**1s** B/G 준비모드<br/>**100ms** failover 창 | healthy 판정 · writer 롤 · 읽기 전용 여부 · 인스턴스 이름 · IP/포트 | 캐시 | ? | ? |
 | 3 | bluegreen metadata function | `spec.discovery.bluegreen` 활성 시<br/>**Blue writer · Green writer 각각** | idle **60s**<br/>prepared **1s**<br/>window **100ms** | `get_blue_green_fast_switchover_metadata()` — endpoint · role · status · update_stamp | 캐시 | ? | ? |
 | 4 | RDS 중앙 워커<br/>**CR별이 아님** | manager 기동 | periodic: operator 옵션<br/>+ **startup 즉시 1회**<br/>immediate: control의 명령, **같은 틱 안 동기** | 리전 벌크 describe — cluster · instance · bluegreen | 캐시 | **필요** | ctx |
 | 5 | control 틱 | 스스로 예약 | **1s** 기본 / **100ms** 고속<br/>(간격은 control이 정함) | 캐시 + CR | **CR 전부** · ConfigMap | ? | ? |
