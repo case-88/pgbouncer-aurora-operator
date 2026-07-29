@@ -27,6 +27,8 @@ monitor가 수집하는 writer 롤 정보는 확정에 쓰지 않는다. \
 | 지도 있음                | **writer instance endpoint 1** + **reader instance endpoint 랜덤 1** |
 | 1 member 클러스터        | reader가 곧 writer이므로 reader 쪽은 돌지 않는다                               |
 
+**인스턴스 endpoint로 가는 이유**는 `aurora_replica_status()`가 master 행을 두 개 돌려줄 수 있기 때문이다. cluster endpoint로 물으면 누가 답했는지 특정할 수 없어 중재의 가장 강한 근거를 잃는다 — 상세는 [observation.md](observation.md).
+
 ***
 
 ## 신선도 — 소스마다 성격이 다르다
@@ -36,7 +38,7 @@ monitor가 수집하는 writer 롤 정보는 확정에 쓰지 않는다. \
 ```sql
 SELECT server_id, CASE session_id WHEN 'MASTER_SESSION_ID' THEN 'writer' ELSE 'reader' END AS role, durable_lsn, cpu, last_update_timestamp
 FROM aurora_replica_status()
-WHERE EXTRACT(EPOCH FROM (NOW() - last_update_timestamp)) <= 180
+WHERE EXTRACT(EPOCH FROM (NOW() - last_update_timestamp)) <= 300
    OR last_update_timestamp IS NULL
    OR session_id = 'MASTER_SESSION_ID';
 ```

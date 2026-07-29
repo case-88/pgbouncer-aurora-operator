@@ -61,6 +61,7 @@
 |---|---|---|---|---|
 | [open-questions.md](open-questions.md) | 미결 | 틀리면 다시 짜야 하는 질문 중 아직 안 풀린 것은? | 답이 나오면 삭제 | 150 |
 | [spec/invariants.md](spec/invariants.md) | 규범 | 어떤 diff가 거부되는가? | 거의 불변 | 200 |
+| [spec/observation.md](spec/observation.md) | 규범 | 각 소스가 무엇을 던지고 무엇을 받는가? | 소스가 바뀔 때 | **없음** |
 | [spec/evidence.md](spec/evidence.md) | 규범 | 관측이 충돌하거나 없으면 무엇을 진실로 삼는가? | 거의 불변 | 150 |
 | [spec/gates.md](spec/gates.md) | 규범 | 관측 결과가 언제 backend 목록을 바꾸는가? | 거의 불변 | 150 |
 | [spec/state.md](spec/state.md) | 규범 | 무엇이 남고, 남은 것은 무슨 의미인가? | 거의 불변 | 150 |
