@@ -1,0 +1,93 @@
+# reader — 목록 산출
+
+**이 문서가 답하는 질문**: reader backend 목록에 무엇이 들어가는가.
+
+장르: 명세 · 수명: 요구사항 변경 시 · 분량 상한 200줄
+
+대응: `internal/control/reader.go` · acceptance 한 묶음 (E3)
+
+---
+
+## 커서가 없다
+
+reader 추가와 삭제는 **목록을 고쳐 한 번 게시하면 끝난다.** 중간 상태가 없으므로 커밋할 것이 없고, 커밋할 것이 없으면 커서가 필요 없다 ([ADR 0006](../decisions/0006-phase-is-a-transition-cursor.md)).
+
+그래서 이것은 전환이 아니라 **매 틱 다시 계산되는 판정**이다. `phase`도 `step`도 나오지 않는다.
+
+`writer.go`가 창을 여는 동안에는 이 판정이 잠시 주도권을 잃는다 ([writer.md](writer.md)).
+
+---
+
+## 목록
+
+```text
+readers 있음 + writerIsAlsoReader=false  →  readers
+readers 있음 + writerIsAlsoReader=true   →  readers + writer
+readers 없음                              →  [writer]
+                                             전부 정렬
+```
+
+**정렬은 장식이 아니다.** discovery는 쿼리가 준 순서대로 행을 돌려주므로, 그 순서가 목록에 새면 재정렬될 때마다 변경으로 보여 재게시가 일어난다. 재게시는 살아 있는 풀의 reload다.
+
+마지막 줄이 [I-11](../spec/invariants.md#i-11-reader-풀은-비지-않는다)이다. **어떤 조합에서도 비지 않는다.** `writerIsAlsoReader`는 writer가 실제 reader들과 함께 들어갈지를 정할 뿐, 읽기가 갈 곳을 가질지는 정하지 않는다 ([ADR 0009](../decisions/0009-reader-pool-is-never-empty.md)).
+
+---
+
+## 들어오고 나가는 규칙
+
+| 관측 | 하는 일 |
+|---|---|
+| discovery 목록에 나타남 | 프로브를 켠다. 아직 backend에 넣지 않는다 |
+| 프로브가 health 게이트 통과 | backend에 넣는다 |
+| 프로브가 unhealthy 게이트 통과 | backend에서 뺀다. **프로브는 계속 켜 둔다** |
+| discovery 목록에서 사라짐 | 프로브를 계속 돌린다 — 실패하면 위 규칙대로 빠진다 |
+| missing 게이트 통과 | **프로브를 끄고 타겟 지도에서 지운다** |
+
+**게이트가 둘이고 층이 다르다.** health 게이트는 backend에 넣고 빼는 것을 정하고, missing 게이트는 그 host를 프로브 타겟으로 계속 둘지를 정한다 ([gates.md](../spec/gates.md)).
+
+목록에서 사라졌다고 곧바로 프로브를 끄지 않는 이유는 failover 때문이다. 구 writer가 강등 재시작 동안 8.8~13.7초 사라지는데, 기본 유예 30초 안이라 타겟으로 남는다. **돌아올 때 프로브가 이미 돌고 있다.**
+
+health 게이트는 **연속 횟수와 지속 시간을 AND로 묶는다.** 잠깐의 DB 부하로 인한 지연·실패는 언제든 일어나고, 그때마다 backend를 흔들면 안 된다. 임계값은 `spec.topologyPolicy`가 정한다.
+
+넣는 조건과 빼는 조건이 대칭이라도 **"연속" 요구 자체가 히스테리시스**라, 실패와 성공이 번갈아 나는 backend는 어느 쪽 임계에도 걸리지 않고 제자리에 머문다.
+
+---
+
+## reader가 모두 사라지면 writer가 받는다
+
+reader 인스턴스가 하나도 남지 않아도 목록은 비지 않는다. 그 상황에서 가리킬 대상은 writer뿐이고, 호스트 없는 풀은 모든 읽기를 실패시킨다.
+
+이것을 fallback이라 부르지만 **별도의 상태가 아니다.** 위 목록 규칙의 세 번째 줄이 그대로 적용될 뿐이다. 상태가 없으니 진입도 해제도 없고, reader가 돌아오면 자동으로 원래대로 돌아간다.
+
+`writer.go`도 이 함수를 부른다. reader 목록을 만드는 책임이 한 곳에 있어야 failover든 reader 사망이든 같은 규칙을 탄다.
+
+---
+
+## 나중에
+
+**zone aware / filter** — reader를 AZ 기준으로 고르거나 걸러내는 기능. 이때는 인스턴스의 AZ를 알아야 하므로 RDS 관측이 필요하고, 캐시에 없으면 immediate 호출을 요청하게 된다.
+
+경로는 이미 있다. control이 Decision에 "RDS 근거 필요"를 담고 같은 틱 안에서 동기로 받는다 ([ADR 0004](../decisions/0004-workers-observe-tick-decides.md)). **계산이 무거워지는 것이지 전환이 생기는 것이 아니므로, 그때도 커서는 필요 없다.**
+
+---
+
+## 미확정
+
+- **`writerIsAlsoReader=true`에서 writer가 unhealthy일 때** — 목록에서 빼면 reader가 줄고, 두면 닿지 않는 host가 남는다. 실제로 문제가 되는지부터 확인한다
+- **zone aware의 정책** — 같은 AZ 우선인지, 특정 AZ 제외인지, 사용자가 무엇을 지정하는지
+
+---
+
+## acceptance
+
+| 이름 | 잠그는 것 |
+|---|---|
+| `TestReader_ListIsSorted` | 재정렬이 재게시를 만들지 않는다 |
+| `TestReader_NeverEmpty` | topology × 옵션 전 조합 ([I-11](../spec/invariants.md#i-11-reader-풀은-비지-않는다)) |
+| `TestReader_WriterJoinsWhenOptionSet` | 옵션은 대체가 아니라 추가 |
+| `TestReader_MissingHostStaysProbedUntilGate` | 사라졌다고 곧바로 프로브를 끄지 않는다 |
+| `TestReader_MissingGateRemovesTarget` | 유예를 넘기면 타겟에서 지운다 |
+| `TestReader_ReturningHostWaitsForHealthGate` | 나타났다고 바로 넣지 않는다 |
+| `TestReader_FlappingHostStaysPut` | 연속 조건이 히스테리시스를 만든다 |
+| `TestReader_AllReadersGoneFallsBackToWriter` | 마지막 줄 |
+| `TestReader_YieldsToWriterWindow` | 창 중에는 목록을 바꾸지 않는다 |

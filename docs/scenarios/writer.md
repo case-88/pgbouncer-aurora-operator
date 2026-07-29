@@ -1,0 +1,137 @@
+# writer — failover
+
+**이 문서가 답하는 질문**: writer가 바뀌면 무엇이 일어나야 하는가.
+
+장르: 명세 · 수명: 요구사항 변경 시 · 분량 상한 200줄
+
+대응: `internal/control/writer.go` · acceptance 한 묶음 (E3)
+
+***
+
+## 왜 단계가 필요한가
+
+writer 교체 자체는 한 번의 게시로 끝난다. 단계가 필요한 이유는 **reader 쪽**이다.
+
+```text
+전         writer=[w1]   reader=[r1, r2]
+w1 죽음 → r1 승격
+그냥 계산하면  writer=[r1]   reader=[r2]      ← reader가 2개에서 1개로
+```
+
+failover 직후 reader 하나가 writer로 빠져나가면 **남은 reader의 부하가 두 배**가 된다. 그런데 곧 돌아올 old writer가 그 자리를 채운다. 몇 초 뒤 되돌아올 축소를 지금 반영할 이유가 없다.
+
+그래서 **window** 를 연다 — old writer가 돌아올 때까지 reader 목록을 그대로 둔다.
+
+```text
+window 중   writer=[r1]   reader=[r1, r2]    ← reader 그대로. 게시할 것이 없다
+w1 회복 후  writer=[r1]   reader=[w1, r2]    ← 여기서 한 번 스왑
+```
+
+**window의 정체는 "reader 목록 동결"이다.** 그래서 reader ConfigMap은 창을 닫을 때 딱 한 번 바뀐다.
+
+***
+
+## 실측이 정하는 것
+
+2멤버 클러스터에서 failover를 30회 반복해 1초 간격으로 관측한 값이다. `t0`은 RDS `Started failover` 이벤트다.
+
+| t      | 사건                                                                                    | 이 시나리오에 주는 것      |
+| ------ | ------------------------------------------------------------------------------------- | ----------------- |
+| +6.2s  | 새 writer가 재시작 후 writer로 응답 시작. **`aurora_replica_status()`가 같은 순간 새 topology를 보여 준다** | 감지 가능한 가장 이른 시점   |
+| +6.4s  | 구 writer 재시작 시작. **`aurora_replica_status()`에서 사라진다**                                 | 아래                |
+| +15.3s | writer endpoint DNS가 새 writer로 전환                                                     | 우리는 여기까지 기다리지 않는다 |
+| +16.8s | 구 writer가 reader로 복귀. 목록에 다시 나타난다                                                     | 창을 닫는 시점          |
+| +41.6s | reader endpoint DNS가 구 writer로 전환 (최대 57.7s)                                          | 우리가 피하는 것         |
+
+**`aurora_replica_status()`가 endpoint DNS보다 9\~35초 빠르다.** 이것이 topology 권위를 endpoint가 아니라 이 뷰로 잡은 이유이자([ADR 0003](../decisions/0003-sql-discovery-is-writer-authority.md)), 이 operator가 빠른 이유다. discovery 3s 주기면 최악 +9.2s에 감지하므로 writer endpoint DNS(+15.3s)보다 앞선다.
+
+그리고 endpoint에 그대로 맡기면 **reader 트래픽이 약 35초간 writer 인스턴스로 향한다**(+6.2s\~+41.6s). 이 시나리오가 존재하는 이유의 절반이 그것이다.
+
+### 구 writer는 사라졌다가 돌아온다
+
++6.4s부터 +16.8s까지 **구 writer가** **`aurora_replica_status()`** **출력에서 아예 빠진다**(8.8\~13.7s). 2멤버 클러스터가 잠시 1멤버로 보인다.
+
+**그래도 이 시나리오는 아무것도 하지 않아도 된다.** 그 시점에 writer host는 이미 바뀌었고 구 writer는 애초에 reader host 목록에 없었으므로, 사라짐이 게시를 바꾸지 않는다. 유예 장치가 필요 없는 이유다 ([gates.md](../spec/gates.md)).
+
+창을 닫는 조건만 이 사실을 반영한다 — "구 writer가 healthy"가 아니라 **"구 writer가 목록에 다시 나타나고, 그다음 프로브가 health 게이트를 통과"** 다. 사라진 동안에는 프로브 타겟에도 없어 결과 자체가 없다.
+
+### 창은 주도권이다
+
+window 동안 `reader.go`는 자기 판단으로 reader 목록을 바꾸지 못한다. 그러지 않으면 승격된 인스턴스를 즉시 목록에서 빼서, 이 시나리오가 막으려는 축소를 그대로 일으킨다.
+
+창 안에서는 **monitor 프로브도 고속으로 돈다.** 구 writer의 복귀를 빨리 잡을수록 창이 짧아진다.
+
+***
+
+## 진입
+
+discovery가 확정한 writer가 직전에 게시된 writer와 다를 때 연다. 권위는 `aurora_replica_status()`이고, monitor 프로브는 writer를 확정하지 못한다 ([ADR 0003](../decisions/0003-sql-discovery-is-writer-authority.md)).
+
+근거가 부족하면 열지 않는다. 무엇이 부족인지는 [evidence.md](../spec/evidence.md)가 정한다.
+
+***
+
+## 단계
+
+| (phase, step)    | 커밋하는 것                                | 외부 동작                   | 다음으로 가는 조건                                |
+| ---------------- | ------------------------------------- | ----------------------- | ----------------------------------------- |
+| `Switch/Started` | newWriter · oldWriter · 게시 generation | **writer ConfigMap 게시** | —                                         |
+| `Switch/Done`    | 수렴한 generation                        | 없음                      | 게시 generation에 대한 agent ack 수렴            |
+| `Wait/Started`   | 대기 시작 시각                              | 없음                      | —                                         |
+| `Wait/Done`      | 회복 \| 만료                              | 없음                      | oldWriter가 **목록에 다시 나타나고** healthy, 또는 만료 |
+| `Settle/Started` | 스왑할 reader 목록 · 게시 generation         | **reader ConfigMap 게시** | —                                         |
+| `Settle/Done`    | 수렴한 generation                        | 없음                      | 게시 generation에 대한 ack 수렴 → **커서 해제**      |
+
+`Wait` 구간에는 외부 동작이 없다. 기다리기만 한다. 그래도 단계인 이유는 **만료 시계가 재시작을 넘어야 하기 때문**이다 — 시작 시각을 커밋하지 않으면 operator가 재시작할 때마다 시계가 처음부터 다시 간다 ([state.md](../spec/state.md)).
+
+`Settle`에서 게시하는 reader 목록은 두 갈래다.
+
+* **회복** — reader에서 newWriter를 빼고 oldWriter를 넣는다
+
+* **만료** — reader에서 newWriter만 뺀다. oldWriter는 넣지 않는다
+
+만료는 실패가 아니다. oldWriter를 기다리는 것을 포기하고 정상 상태로 돌아가는 것이다.
+
+***
+
+## reader 목록은 reader가 만든다
+
+`writer.go`는 "지금 window 중이다"라는 사실만 넘기고, 실제 목록은 `reader.go`가 만든다. reader 목록을 만드는 책임이 한 곳에 있어야 failover든 reader 사망이든 같은 규칙을 탄다.
+
+[I-11](../spec/invariants.md#i-11-reader-풀은-비지-않는다)은 이 시나리오 안에서도 그대로다. window 중이든 아니든 reader 풀은 비지 않는다.
+
+***
+
+## 중단과 재진입
+
+**window 중에 writer가 또 바뀌면 이 전환을 버리고 새로 연다.** Aurora 토폴로지 변경은 단방향이고, 최신 사실이 항상 이긴다 ([ADR 0006](../decisions/0006-phase-is-a-transition-cursor.md)).
+
+버려도 안전한 이유는 **모든 step 경계가 그렇게 설계되어 있기 때문**이다. 이 시나리오는 걸어 놓고 나중에 푸는 상태를 만들지 않는다 — 게시는 그 자체로 완결이고, `Wait`는 부작용이 없다.
+
+**근거가 부족해지면 아무것도 하지 않는다.** 커서는 그대로 두고 다음 틱을 기다린다 ([I-10](../spec/invariants.md#i-10-근거가-부족하면-판단하지-않는다)). 커서를 지우거나 되돌리지 않는다.
+
+***
+
+## 미확정
+
+* **`writerIsAlsoReader=true`일 때의 window** — 옵션이 켜져 있으면 oldWriter가 이미 reader 목록에 있었다. 재시작 중인 oldWriter를 window 동안 목록에 남길지, health 게이트가 빼도록 둘지 정해야 한다
+
+* **만료 상한** — 기본 30초 상수. 실측 복귀는 평균 +16.8s, 최대 +18.6s라 여유가 있다. 구 writer가 영영 돌아오지 않아도(2멤버에서 writer 인스턴스를 삭제한 경우) 그냥 닫으면 된다 — 이후 판단은 [reader.md](reader.md)가 이어받는다. 조절이 필요하다는 근거가 나오기 전까지 상수로 둔다
+
+***
+
+## acceptance
+
+| 이름                                                | 잠그는 것                                  |
+| ------------------------------------------------- | -------------------------------------- |
+| `TestWriterChange_OpensWindowAndPublishesWriter`  | 진입과 첫 게시                               |
+| `TestWriterChange_ReaderListFrozenDuringWindow`   | window의 정의 — reader ConfigMap이 바뀌지 않는다 |
+| `TestWriterChange_SwapsOnOldWriterRecovery`       | 회복 경로 — 목록 복귀 + health 게이트 통과          |
+| `TestWriterChange_ReaderCannotShrinkDuringWindow` | 창이 주도권을 갖는다                            |
+| `TestWriterChange_SwapsOnExpiry`                  | 만료 경로 — oldWriter를 넣지 않는다              |
+| `TestWriterChange_ExpiryClockSurvivesRestart`     | `Wait/Started`의 시작 시각 커밋               |
+| `TestWriterChange_SecondFailoverReplacesCursor`   | 최신 사실이 이긴다                             |
+| `TestWriterChange_HoldsWhenEvidenceMissing`       | 커서를 유지한 채 아무것도 하지 않는다                  |
+| `TestWriterChange_OneStepPerTick`                 | 한 틱에 한 단계                              |
+
+재시작 시험은 phase를 직접 주입하지 않는다. 실제 커밋과 게시 경계를 통과시킨다 ([gates.md](../build/gates.md)).

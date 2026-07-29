@@ -81,9 +81,13 @@ writer/reader 고정 Service의 설정. topology 변경으로는 절대 바뀌�
 | `unhealthyAfterSeconds` | 5 | 실패 지속 시간 |
 | `healthyThreshold` | 2 | 연속 성공 횟수 — **복구 판정 전용** |
 | `healthyAfterSeconds` | 5 | 성공 지속 시간 — 복구 판정 전용 |
+| `removeAfterMissingCount` | 3 | discovery 목록에서 연속 미관측 횟수 |
+| `removeAfterMissingSeconds` | 30 | 부재 지속 시간 |
 | `writerIsAlsoReader` | false | writer를 reader 풀에 **함께** 넣는다 |
 
-앞의 넷은 [evidence.md](evidence.md)의 health 게이트다. **횟수와 시간을 AND로 묶는다.**
+앞의 넷은 health 게이트, 다음 둘은 missing 게이트다. **둘 다 횟수와 시간을 AND로 묶는다.**
+
+게이트가 둘인 이유는 층이 다르기 때문이다 — health는 backend 목록에 넣고 빼는 것을, missing은 프로브 타겟으로 계속 둘지를 정한다 ([gates.md](gates.md)).
 
 `writerIsAlsoReader`는 writer가 실제 reader들과 함께 들어갈지를 정할 뿐, **읽기가 갈 곳을 가질지를 정하지 않는다.** reader 인스턴스가 없으면 옵션과 무관하게 writer를 가리킨다 ([I-11](invariants.md#i-11-reader-풀은-비지-않는다)).
 
