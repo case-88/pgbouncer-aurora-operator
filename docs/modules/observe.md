@@ -6,7 +6,7 @@
 
 대응: `internal/observe/coordinator.go`
 
-관측 결과를 어떻게 믿는지는 [../spec/evidence.md](../spec/evidence.md), 그것이 언제 목록을 바꾸는지는 [../spec/gates.md](../spec/gates.md), 무엇을 어떻게 물어보는지는 [../spec/observation.md](../spec/observation.md)가 정한다. 이 문서는 **누가 무엇을 관측하고 있는가**만 다룬다.
+무엇을 어떻게 물어보는지는 [../spec/observation.md](../spec/observation.md), 결과를 어디에 담는지는 [cache.md](cache.md), 계획을 누가 만드는지는 [control.md](control.md)가 정한다. 이 문서는 **누가 무엇을 관측하고 있는가**만 다룬다.
 
 ---
 
@@ -18,45 +18,7 @@ discovery 결과 ──▶ 타겟 지도 ──▶ monitor 워커 집합
                       └──▶ reader/writer 후보
 ```
 
-**backend 후보는 이 지도이지 discovery 목록이 아니다.** 지도에 넣고 빼는 규칙은 missing 게이트가 정한다 ([../spec/gates.md](../spec/gates.md)).
-
-둘을 구분하지 않으면 미싱 게이트가 아무 일도 하지 않는다 — 유예로 타겟만 남기고 backend에서는 즉시 빼 버리면 그 유예가 무엇을 지키는지 알 수 없다.
-
----
-
-## 계획은 control이 만든다
-
-코디네이터는 스스로 무엇을 볼지 정하지 않는다. **`Decision`에 실려 오는 계획을 받아 실행한다.** 계획의 필드는 [../spec/observation.md](../spec/observation.md)가 정한다.
-
-계획을 만드는 데 필요한 것이 전부 판정이기 때문이다.
-
-| 계획이 정하는 것 | 근거 | 누구의 판정인가 |
-|---|---|---|
-| 어떤 멤버를 보는가 | 타겟 지도 | missing 게이트 |
-| 어느 좌표로 보는가 | IP가 닿는가 | 주소 health |
-| 얼마나 자주 보는가 | 지금 어떤 창인가 | phase |
-
-관측 계층에 두면 이 셋을 거기서 **다시** 판정하게 되고, 판정이 두 곳이 된다 ([I-7](../spec/invariants.md#i-7-판단-호출은-하나다)).
-
-> 옛 구현의 코디네이터는 계획을 만들려고 `status.blueGreen.phase`·`status.failover.phase`·`status.topology.writer`를 되읽었다. **관측이 판정 결과를 되읽는 방향이 뒤집힘의 증거다.**
-
-**계획은 최종 상태형이다.** 코디네이터가 하는 일은 계획과 현재 워커 집합의 차이를 맞추는 것뿐이다. Blue/Green 창에서 "지도를 고정한다"는 것은 **창이 열린 동안 control이 같은 계획을 계속 내보낸다**는 뜻이다.
-
-늦게 도착한 결과는 revision이 아니라 **구독 키가 막는다.** 좌표가 키에 들어 있으므로 계획이 바뀌면 키가 달라지고, 키가 같다면 그 결과는 여전히 유효하다.
-
-### 주기
-
-| 모드 | monitor | discovery |
-|---|---|---|
-| 평상시 | 10s | 3s |
-| B/G 준비 | 1s | 3s |
-| failover · B/G 창 | **100ms** | 3s |
-
-**가속은 그 CR의 워커에만 걸린다.** 전역으로 올리면 CR 수만큼 CPU가 곱해진다.
-
-**discovery는 어느 모드에서도 올라가지 않는다.** 새 topology는 +6.2s에 보이고 3s 주기면 최악 +9.2s에 잡으므로, 더 조여도 Aurora가 더 일찍 알려 주지 않는다.
-
-창에서는 control 틱도 함께 100ms로 내려간다. 그것은 control 자신의 결정이라 이 패키지의 관심사가 아니다 ([../runtime/concurrency.md](../runtime/concurrency.md)).
+**backend 후보는 이 지도이지 discovery 목록이 아니다.** 지도에 넣고 빼는 규칙은 missing 게이트가 정한다 ([../spec/gates.md](../spec/gates.md)). 둘을 구분하지 않으면 미싱 게이트가 아무 일도 하지 않는다 — 유예로 타겟만 남기고 backend에서는 즉시 빼 버리면 그 유예가 무엇을 지키는지 알 수 없다.
 
 ---
 
@@ -77,17 +39,17 @@ discovery 결과 ──▶ 타겟 지도 ──▶ monitor 워커 집합
 
 **같은 wire를 공유하는 구독은 한 번만 dial한다.** 의미가 둘이어도 물리 대상이 같으면 프로브는 하나다.
 
-각 구독은 `ExpectedIdentity`를 갖는다. 다른 인스턴스가 답하면 그 결과는 도달 실패로 강등된다. **클러스터 엔드포인트 구독만 예외로 비워 둔다** — 누가 답할지 모르는 것이 바로 그 구독이 알고 싶은 것이다 ([../spec/observation.md](../spec/observation.md)).
+각 구독은 `ExpectedIdentity`를 갖는다. 다른 인스턴스가 답하면 그 결과는 도달 실패로 강등된다. **클러스터 엔드포인트 구독만 비워 둔다** — 누가 답할지 모르는 것이 바로 그 구독이 알고 싶은 것이다.
 
 ## 워커 집합은 지도의 함수다
 
-> **실행 중인 monitor 워커 집합은 항상 지도와 정확히 일치한다.**
+> **실행 중인 monitor 워커 집합은 항상 계획과 정확히 일치한다.**
 
-매 조정 시점에 지도와 실행 집합을 맞춘다(선언적 동기화). **개별 워커가 자기 수명을 스스로 정하지 않는다.**
+매 조정 시점에 계획과 실행 집합을 맞춘다(선언적 동기화). **개별 워커가 자기 수명을 스스로 정하지 않는다.**
 
-이 규칙이 없으면 지도에서 사라진 인스턴스를 계속 찌르는 워커가 남고, 그 결과가 캐시에 쌓인다. 없는 backend에 대한 `healthy`가 캐시에 남는 것이 이 프로젝트에서 가장 위험한 실패 모드다.
+이 규칙이 없으면 지도에서 사라진 인스턴스를 계속 찌르는 워커가 남고, 그 결과가 캐시에 쌓인다. 그래서 **워커 정지와 캐시 항목 삭제는 한 동작이다** ([cache.md](cache.md)).
 
-워커는 **타겟별로 격리**된다. 인스턴스 하나의 지연이나 실패가 다른 인스턴스 관측을 막지 않는다. 그래서 [../runtime/concurrency.md](../runtime/concurrency.md) 대장은 인스턴스마다 행을 늘리지 않고 `monitor` 한 행으로 유지한다 — **개수는 지도의 함수**이기 때문이다.
+워커는 **타겟별로 격리**된다. 인스턴스 하나의 지연이나 실패가 다른 인스턴스 관측을 막지 않는다. 그래서 [../runtime/concurrency.md](../runtime/concurrency.md) 대장은 인스턴스마다 행을 늘리지 않고 `monitor` 한 행으로 유지한다 — **개수는 계획의 함수**이기 때문이다.
 
 ---
 
@@ -118,15 +80,13 @@ blue 쪽은 이미 discovery가 돌고 있으므로 ②는 green에만 필요하
 
 **틱이 하는 일은 checkpoint를 읽어 계획을 만드는 것뿐이다.** 순수 계산이라 싸고, 계획이 같으면 워커 집합도 그대로다.
 
-green 멤버 목록이 내구 저장이어야 하는 이유는 **창 중에 재시작하면 좌표를 통째로 잃기 때문**이다. 다시 discovery를 도는 데 걸리는 시간이 곧 전환을 놓치는 시간이 된다.
-
-checkpoint는 **deployment 식별자로 울타리를 친다.** 이전 배포의 좌표를 이번 전환에 쓰지 않는다.
+green 멤버 목록이 내구 저장이어야 하는 이유는 **창 중에 재시작하면 좌표를 통째로 잃기 때문**이다. 다시 discovery를 도는 데 걸리는 시간이 곧 전환을 놓치는 시간이 된다. checkpoint는 **deployment 식별자로 울타리를 친다** — 이전 배포의 좌표를 이번 전환에 쓰지 않는다.
 
 ### 좌표는 둘이다 — IP와 이름
 
 **검증된 IP를 먼저 dial하고, 무너지면 이름으로 내려온다.** 폴백 상태인 멤버는 매 패스 DNS로 IP를 다시 발견하므로 **실패한 IP를 계속 재시도하지 않는다.**
 
-**교체 후보(`candidate`)는 두지 않는다.** 활성 IP를 붙든 채 새 IP를 저울질하는 구간이 우리 구조에 없기 때문이다. 전이 규칙과 그 근거는 [../spec/observation.md](../spec/observation.md)에 있다.
+**교체 후보(`candidate`)는 두지 않는다.** 좌표를 미리 확정해 붙들지 않고 **게시 직전에 고르기** 때문이다 ([control.md](control.md)). 전이 규칙은 [../spec/observation.md](../spec/observation.md)에 있다.
 
 ### SQL이 빠뜨린 것이 타겟을 지우지 않는다
 
@@ -138,20 +98,41 @@ checkpoint는 **deployment 식별자로 울타리를 친다.** 이전 배포의 
 
 ---
 
-## 캐시 규율
-
-- **잠그지 않는다.** 항목별 불변 스냅샷을 원자적 참조 교체로 갱신한다. 읽는 쪽이 쓰는 쪽을 기다리지 않는다
-- **잠금 구간 안에서 I/O를 하지 않는다.** 워커가 락을 쥔 채 프로브를 돌리면 control이 그동안 멈춘다
-- 카운터 누적까지가 워커의 일이다. 임계값과 비교해 결론짓는 것은 control이다 ([../spec/gates.md](../spec/gates.md))
-- **CR에 쓰지 않는다.** 캐시에만 쓴다 ([../runtime/concurrency.md](../runtime/concurrency.md))
-
----
-
 ## 조립은 여기 있지만 주체가 아니다
 
 캐시와 CR을 읽어 `Snapshot` 하나로 복사하는 단계도 이 패키지에 있다. 자기 주기를 갖지 않고 control 틱의 첫 단계로 실행된다.
 
 **복사이지 참조가 아니다.** 워커들이 계속 쓰는 중이므로, `Snapshot`이 캐시를 참조하면 control이 판단하는 도중에 값이 바뀐다. 그렇게 생긴 오류는 재현되지 않아 테스트로 잡을 수 없다.
+
+---
+
+## 함수
+
+```go
+type Coordinator struct{ /* cache, worker set, dialer */ }
+
+// 계획과 실행 중 워커 집합의 차이를 맞춘다. 시작·정지와 캐시 삭제만 한다.
+func (c *Coordinator) Sync(cr CRKey, plan control.ObservationPlan)
+
+// 그 CR의 워커를 전부 멈추고 캐시 항목을 지운다.
+func (c *Coordinator) Forget(cr CRKey)
+
+// control 틱의 첫 단계. 복사만 한다.
+func Assemble(c *Cache, cr *v1alpha1.PgBouncerAurora, now time.Time) control.Snapshot
+```
+
+`Sync`는 **판정을 담은 값을 만들지 않는다.** 반환값이 없는 것이 그 강제다 — 돌려줄 것이 있으면 그것을 누군가 판단에 쓰게 된다 (E1).
+
+---
+
+## acceptance
+
+| 이름 | 잠그는 것 |
+|---|---|
+| `TestCoordinator_WorkerSetMatchesPlan` | 계획에 없는 워커가 남지 않는다 |
+| `TestCoordinator_StoppingWorkerDropsCacheEntry` | 워커 정지와 캐시 삭제가 한 동작이다 |
+| `TestCoordinator_SharedWireDialsOnce` | 좌표 둘이 같은 wire면 프로브는 하나 |
+| `TestAssemble_CopiesNotReferences` | 조립 뒤 캐시를 바꿔도 Snapshot이 안 바뀐다 |
 
 ---
 
