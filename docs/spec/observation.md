@@ -8,6 +8,8 @@
 
 이 문서가 없으면 시나리오의 "프로브 결과", "green 좌표" 같은 말이 아무것도 가리키지 못한다.
 
+**소스는 다섯이다** — SQL discovery · monitor 프로브 · Blue/Green 메타데이터 함수 · RDS API · **Kubernetes**.
+
 ---
 
 ## 공통 규칙
@@ -245,6 +247,101 @@ deployment는 **cluster ARN**으로 잇는다 — `Source`가 우리 클러스�
 
 ---
 
+## Kubernetes
+
+세 갈래를 읽는다. 패스당 종류별 List 한 번이다.
+
+### ① 워크로드와 ack
+
+Pod를 `pgbouncer-aurora.io/cluster` 라벨로 List하고 `pgbouncer-aurora.io/role`로 나눈다. Deployment는 `<cr>-<role>` 이름으로 Get한다.
+
+**agent ack는 Pod annotation에 있다.** 계약이 정한 키에서 읽어 파싱하며, **파싱에 실패하면 ack가 없는 것으로 관측한다** — 실패를 위로 던지지 않는다.
+
+| Pod | Deployment |
+|---|---|
+| `Name` · `UID` · `Ready` · `Deleting` · `CreatedAt` | `Exists` · `DesiredReplicas` · `ReadyReplicas` · `UpdatedReplicas` · `AvailableReplicas` |
+| `HasAck` · `Ack` | `Generation` · `ObservedGeneration` |
+| | `AgentInitImage` · `AgentSidecarImage` |
+
+**Deployment가 없는 것은 에러가 아니다.** `Exists=false`라는 사실로 남는다.
+
+`Generation`과 `ObservedGeneration`의 차이가 곧 "이 Deployment가 아직 반영되지 않았다"는 사실이다.
+
+### ② 게시된 것
+
+`<cr>-<role>` ConfigMap을 Get해 계약 키에서 desired를 파싱한다.
+
+| 필드 | 뜻 |
+|---|---|
+| `Exists` | |
+| `Desired` | 파싱된 계약 payload — **게시된 host 목록이 여기 있다** |
+| `PublishedAt` | 게시 시각 (annotation, RFC3339Nano) |
+
+**없거나 파싱할 수 없으면 게시되지 않은 것으로 관측한다.** 다음 게시가 덮어쓸 것이므로 고쳐 읽으려 하지 않는다.
+
+### ③ manager 자신
+
+operator 자기 Pod를 읽고, **그 Pod의 ReplicaSet이 자기 Deployment의 최신 revision인지** 확인한다.
+
+| 필드 | 뜻 |
+|---|---|
+| `Observed` · `Err` | 읽기·소유 확인이 됐는가 |
+| `Ready` | Pod가 Ready인가 |
+| `Image` | **실제로 도는 Pod의** manager 컨테이너 이미지 (Deployment 템플릿 값이 아니다) |
+| `LatestRevision` | 최신 ReplicaSet인가 |
+
+**넷이 모두 만족해야 agent 이미지 캠페인을 시작하거나 진행할 수 있다.** 롤아웃 중인 구버전 manager가 agent를 옛 이미지로 되돌리면 안 되기 때문이다. 어느 단계에서 실패하든 기권 사실로 남기며, 그래도 관측과 status 표시는 계속한다.
+
+이것은 **토폴로지 입력이 아니다.** agent 이미지 기본값과 캠페인 안전에만 쓴다.
+
+---
+
+## 엣지와 레벨 — 프로브 결과는 두 모양으로 온다
+
+프로브 결과를 "현재 값"으로만 보면 **전이를 놓친다.**
+
+| | 무엇인가 | 무엇에 쓰나 |
+|---|---|---|
+| **엣지** | 완료된 샘플의 **시간순 스트림** | 전이 판정 — *"직전에 `read_only=false`였는데 지금 `true`"* |
+| **레벨** | 현재 값의 뷰 | 현재 상태 판정 — *"지금 healthy한가"* |
+
+Blue/Green 감지의 1조건이 정확히 엣지다. `read_only=true`만 보면 원래 read-only였던 인스턴스와 방금 잠긴 writer를 구별할 수 없다.
+
+**카운터는 엣지로 정확히 한 번씩 전진한다.** 레벨을 매 틱 세면 같은 사실을 여러 번 세게 된다 — health 게이트의 연속 횟수가 틱 주기에 좌우되어 버린다.
+
+### 토큰과 ack
+
+어디까지 반영했는지를 토큰이 표시한다.
+
+```text
+capture  →  판단  →  checkpoint 저장 성공  →  그때서야 ack
+```
+
+**checkpoint가 저장된 뒤에만 ack한다.** 그 전에 ack하면 재시작 시 그 사이의 엣지가 사라지고, 카운터가 세지 못한 전이가 생긴다.
+
+---
+
+## Snapshot에 담기는 것
+
+조립이 위 전부를 한 값으로 복사한다.
+
+| 묶음 | 내용 |
+|---|---|
+| 시각·자원 | `Now` · CR |
+| **주기 사실** | `DiscoveryInterval` · `MonitorInterval` · B/G 타임아웃들 — **control이 순수 함수로 남으려면 주기도 인자여야 한다** |
+| 트리거 | 업그레이드 트리거 · RDS immediate 출처 |
+| manager | 자기 관측 |
+| 프로브 | **엣지 · 레벨 · 토큰** |
+| SQL | discovery · target discovery · 메타데이터 함수 |
+| RDS | 관측 |
+| Kubernetes | 워크로드 · 게시된 것 |
+
+**주기가 Snapshot에 들어간다는 것이 중요하다.** control이 "이 관측이 낡았는가"를 판정하려면 정상 주기를 알아야 하는데, 그것을 밖에서 읽으면 순수성이 깨진다.
+
+**target discovery는 source discovery와 독립이다.** 별도 lane이며 자기 deployment 신원을 반드시 갖는다.
+
+---
+
 ## 프로브 타겟은 두 종류다
 
 지금까지 타겟 지도는 인스턴스만 담았는데, **Blue/Green 창에서는 클러스터 엔드포인트도 프로브해야 한다.**
@@ -266,6 +363,7 @@ deployment는 **cluster ARN**으로 잇는다 — `Source`가 우리 클러스�
 
 - **`live`/`cached` 규칙의 적용 범위** — "새 멤버 승인은 live만"이 discovery에만 적용되는지, monitor·RDS에도 같은 규칙이 필요한지
 - **`Checked`/`Exists`를 어느 소스까지 적용할지** — B/G 조회에는 확실히 필요하다. discovery와 monitor에도 같은 구분이 필요한 자리가 있는지
-- **캐시 항목의 정확한 형태** — 위 결과 타입들이 캐시에 어떻게 담기는지. health 카운터 네 값([gates.md](gates.md))이 어디에 붙는지
+- **health 카운터 네 값이 어디에 붙는지** — 엣지가 카운터를 전진시킨다는 것은 정해졌으나, 그 값이 구독 단위인지 멤버 단위인지 정해야 한다
 - **`DbiResourceId`를 어디까지 쓸지** — 5분 주기 관측이라 실시간 판정에는 못 쓴다. Blue/Green 이름 교체 검증에는 필요해 보인다
 - **B/G 창에서 클러스터 엔드포인트 프로브의 주기** — 인스턴스 프로브와 같은 100ms인지
+- **`ObservationPlan`을 control이 만드는가** — 옛 구현은 control이 계획을 주고 코디네이터가 실행했다. 우리 구조에서 그 계획이 `Decision`의 일부인지, 조립 단계의 산출물인지 정해야 한다
