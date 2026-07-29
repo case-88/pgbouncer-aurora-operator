@@ -1,0 +1,105 @@
+# operator 설정
+
+**이 문서가 답하는 질문**: 무엇이 operator 플래그이고 무엇이 CR 필드인가.
+
+장르: 규범 · 수명: 플래그 추가·삭제 시 · 분량 상한 150줄
+
+---
+
+## 가르는 기준 하나
+
+> **모든 CR에 같은 값이면 플래그, 클러스터마다 다른 값이면 CR 필드다.**
+
+주기·타임아웃·동시성은 운영 환경의 성질이지 클러스터의 성질이 아니다. 그래서 플래그다. 반대로 Blue/Green 스위치 타임아웃은 워크로드마다 달라 CR 필드다 ([bluegreen.md](bluegreen.md)).
+
+이 기준을 어기면 같은 값을 CR마다 반복해 적게 되거나, 클러스터마다 달라야 할 값을 전역으로 강제하게 된다.
+
+---
+
+## 신원과 범위
+
+| 플래그 | 기본 | 의미 |
+|---|---|---|
+| `--operator-id` | 빈 값 | **소유 그룹.** CR의 `spec.operatorID`와 일치할 때만 관리한다. 빈 값도 값이다 ([ADR 0010](../decisions/0010-ownership-is-declared-not-claimed.md)) |
+| `--watch-namespace` | 전체 | 감시 네임스페이스 제한 |
+| `--watch-names` | 전체 | 감시할 CR 이름 목록 |
+| `--leader-elect` | true | 같은 배포의 replica 중 하나만 활동 |
+
+**인스턴스 신원은 플래그가 아니다.** 파드 이름을 downward API로 받고, 읽을 수 없으면 랜덤으로 채운다. 소유 판정에 쓰이지 않으며 로그·status 표시용이다.
+
+부하가 문제가 되면 동시성을 조이는 대신 `--watch-namespace`/`--watch-names`로 **operator를 나눈다**.
+
+---
+
+## 틱
+
+| 플래그 | 기본 | 의미 |
+|---|---|---|
+| `--stable-tick` | 1s | 전환이 없을 때의 control 틱 간격 |
+| `--fast-tick` | 100ms | 전환 중 간격 |
+
+둘 다 **기본값**이다. 실제 간격은 매 틱 control이 정하고 runtime은 받은 숫자를 쓴다 ([ADR 0004](../decisions/0004-workers-observe-tick-decides.md)). CR이 덮어쓸 수 있다.
+
+---
+
+## 관측 주기와 타임아웃
+
+| 플래그 | 기본 | 의미 |
+|---|---|---|
+| `--discovery-interval` | 3s | `aurora_replica_status()` 주기 |
+| `--discovery-timeout` | 3s | 시도당 타임아웃 |
+| `--monitor-interval` | 10s | 백엔드 직접 프로브 주기 |
+| `--monitor-timeout` | 3s | 프로브당 타임아웃 |
+| `--monitor-conn-reuse` | — | 풀 연결 하나가 처리할 프로브 수 |
+| `--monitor-conn-lifetime` | — | 풀 연결 최대 수명 |
+
+준비 모드에서 monitor 주기가 올라가는 것은 control의 판정이지 플래그가 아니다.
+
+### Blue/Green 메타데이터 함수
+
+| 플래그 | 기본 | 의미 |
+|---|---|---|
+| `--bluegreen-metadata-func-timeout` | — | 호출당 타임아웃 |
+| `--bluegreen-metadata-func-idle-interval` | 60s | deployment 없을 때 |
+| `--bluegreen-metadata-func-prepared-interval` | 1s | deployment 있고 스위치 전 |
+| `--bluegreen-metadata-func-window-interval` | 100ms | 스위치 진행 중 |
+
+값은 AWS JDBC wrapper와 같다. 근거는 [bluegreen.md](bluegreen.md).
+
+### RDS API
+
+| 플래그 | 기본 | 의미 |
+|---|---|---|
+| `--rds-api-region` | SDK 기본 | 모든 RDS 호출의 리전 |
+| `--rds-api-interval` | 5m | periodic 벌크 describe 주기 |
+| `--rds-api-timeout` | 3s | 호출당 타임아웃 |
+| `--rds-api-per-second` | 10 | **토큰 버킷 충전율.** periodic·immediate 모두 호출 1회당 1장 |
+
+버킷 용량은 충전율에서 유도한다(1~2초분). 별도 플래그를 두지 않는다 — 파라미터가 둘이면 상호작용을 설명해야 하고 아무도 튜닝하지 못한다 ([ADR 0007](../decisions/0007-rds-central-worker-token-bucket.md)).
+
+cluster·instance·bluegreen describe는 **한 주기에 한꺼번에** 돈다. 중간에 토큰이 떨어져 반쪽 스냅샷이 남는 것을 막기 위해 필요한 장수를 미리 확보한다.
+
+---
+
+## 서빙과 로그
+
+| 플래그 | 기본 | 의미 |
+|---|---|---|
+| `--workers` | 4 | `MaxConcurrentReconciles` |
+| `--metrics-bind-address` | `:8080` | |
+| `--health-probe-bind-address` | `:8081` | |
+| `--status-refresh-interval` | — | status 페이지 스냅샷 주기 |
+| `--log-format` | plain | `plain` \| `json` |
+| `--log-development` | false | V(1) 진단 로그 |
+
+---
+
+## 두지 않는 플래그
+
+| 없앤 것 | 왜 |
+|---|---|
+| `--base-interval` | 중앙 스케줄러가 due CR을 큐잉하던 값. 틱이 CR별 self-scheduled로 바뀌어 자리가 없다 |
+| `--claim-ttl` · `--claim-renew` · `--leader-election-id` | Lease claim을 두지 않는다 ([ADR 0010](../decisions/0010-ownership-is-declared-not-claimed.md)) |
+| `--max-workers` | 관측 동시성을 조이면 프로브가 큐잉되고 감지가 늦어진다. 연결 계층에서는 감지 지연이 부하보다 비싸다. 자원 상한은 파드 리소스 제한으로 건다 |
+| `--rds-api-bluegreen-interval` | periodic 하나로 합쳤다 |
+| `--rds-api-immediate-per-second` | 토큰 버킷 하나가 periodic과 immediate를 함께 통제한다 |

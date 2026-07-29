@@ -34,7 +34,8 @@ monitor가 수집하는 writer 롤 정보는 확정에 쓰지 않는다. \
 ### SQL discovery: Aurora 내부 시각으로 쿼리에서 거른다
 
 ```sql
-SELECT * FROM aurora_replica_status()
+SELECT server_id, CASE session_id WHEN 'MASTER_SESSION_ID' THEN 'writer' ELSE 'reader' END AS role, durable_lsn, cpu, last_update_timestamp
+FROM aurora_replica_status()
 WHERE EXTRACT(EPOCH FROM (NOW() - last_update_timestamp)) <= 180
    OR last_update_timestamp IS NULL
    OR session_id = 'MASTER_SESSION_ID';
@@ -60,28 +61,9 @@ discovery와 달리 monitor 결과에는 Aurora가 붙여 주는 시각이 없�
 
 ***
 
-## Blue/Green switchover 감지
+## Blue/Green 감지는 따로 있다
 
-**주 경로는 메타데이터 함수다.**
-
-```sql
-SELECT id, endpoint, port, role, status, update_stamp, version FROM get_blue_green_fast_switchover_metadata('');
--- endpoint · port · role(SOURCE|TARGET) · status · version · update_stamp
-```
-
-가장 빠르게 대응할 수 있다. **Blue writer와 Green writer 양쪽을 동시 병렬로** 쿼리한다 — 함수 지원 여부가 인스턴스 단위이기 때문이다. Blue가 미지원 버전인데 Green이 지원 버전일 수 있고, 그 반대도 가능하다. **어느 한쪽에서만 결과가 나와도 감지된다.**
-
-**양쪽 다 미지원이면** 아래 경로를 쓴다.
-
-```text
-준비 --(Blue writer 쓰기 잠김)--> 의심 --(RDS immediate)--> 확정
-```
-
-**의심은 phase가 아니다.** RDS immediate가 같은 틱 안에서 동기로 끝나므로([ADR 0004](../decisions/0004-workers-observe-tick-decides.md)), 의심에서 확정까지 한 틱에 도달한다. [state.md](state.md)의 *"`Started`와* *`Done`이 같은 틱에 끝날 단계는 phase로 만들지 않는다"* 가 그대로 적용된다.
-
-**의심을 CR에 커밋하지 않는다.** immediate가 실패하면 저장하는 대신 다음 틱에 같은 관측(Blue writer 쓰기 잠김)에서 다시 재유도한다. 커밋하면 확정 커서와 의심 커서 두 종류가 생기고, 의심이 틀렸을 때 **후퇴가 발생한다** — [ADR 0006](../decisions/0006-phase-is-a-transition-cursor.md)이 금지하는 것이다.
-
-Green writer의 쓰기 개방 여부는 monitor가 수집한다. 준비모드에서는 monitor 주기가 1s로 가속된다.
+`aurora_replica_status()`는 **Blue/Green 스위치를 인지하지 못한다.** 다른 토폴로지 변경과 달리 이 전환은 writer 권위 소스에 나타나지 않으므로 전용 감지 경로를 쓴다 — [bluegreen.md](bluegreen.md).
 
 ***
 
@@ -109,7 +91,7 @@ Green writer의 쓰기 개방 여부는 monitor가 수집한다. 준비모드에
 | -------------------- | -------- | --- | ----------------- |
 | `unhealthyThreshold` | 연속 실패 횟수 | 3   | 항상                |
 | `unhealthyDuration`  | 실패 지속 시간 | 5s  | 항상                |
-| `healthyThreshold`   | 연속 성공 횟수 | 3   | **unhealthy일 때만** |
+| `healthyThreshold`   | 연속 성공 횟수 | 2   | **unhealthy일 때만** |
 | `healthyDuration`    | 성공 지속 시간 | 5s  | **unhealthy일 때만** |
 
 **healthy 쪽은 복구 판정 전용이다.** 이미 healthy인 대상에는 적용하지 않는다 — 다시 넣을 것이 없기 때문이다.

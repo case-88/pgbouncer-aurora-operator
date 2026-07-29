@@ -29,7 +29,7 @@
 |---|---|---|---|---|---|---|---|
 | 1 | SQL discovery | ? | **3s** (기본) | `aurora_replica_status` | 캐시 | ? | ? |
 | 2 | monitor | (1)의 타겟 지도 | **10s** 기본<br/>**1s** B/G 준비모드 | healthy 판정 · writer 롤 · 읽기 전용 여부 · 인스턴스 이름 · IP/포트 | 캐시 | ? | ? |
-| 3 | bluegreen metadata function | Blue/Green 대응 케이스<br/>**Blue writer · Green writer 각각** | **1s** (기본) | `get_blue_green_fast_switchover_metadata()` — endpoint · role · status · update_stamp | 캐시 | ? | ? |
+| 3 | bluegreen metadata function | `spec.discovery.bluegreen` 활성 시<br/>**Blue writer · Green writer 각각** | idle **60s**<br/>prepared **1s**<br/>window **100ms** | `get_blue_green_fast_switchover_metadata()` — endpoint · role · status · update_stamp | 캐시 | ? | ? |
 | 4 | RDS 중앙 워커<br/>**CR별이 아님** | manager 기동 | periodic: operator 옵션<br/>+ **startup 즉시 1회**<br/>immediate: control의 명령, **같은 틱 안 동기** | 리전 벌크 describe — cluster · instance · bluegreen | 캐시 | **필요** | ctx |
 | 5 | control 틱 | 스스로 예약 | **1s** 기본 / **100ms** 고속<br/>(간격은 control이 정함) | 캐시 + CR | **CR 전부** · ConfigMap | ? | ? |
 
@@ -60,7 +60,9 @@
 
 **3번도 타겟별로 격리된 별도 워커다.** Blue writer와 Green writer 양쪽을 **동시 병렬로** 쿼리한다. 함수 지원 여부가 **인스턴스 단위**이기 때문이다 — Blue가 미지원 버전인데 Green이 지원 버전일 수 있다. 어느 한쪽에서만 결과가 나와도 감지된다.
 
-준비 모드에서 돈다. B/G deployment가 생성된 뒤에야 실행이 가능하고, 그 전에는 함수 존재 체크만 된다(미지원 버전은 여기서 확인된다).
+주기가 상황에 따라 셋인 이유는 **`aurora_replica_status()`가 Blue/Green 스위치를 인지하지 못하기 때문**이다. 다른 시나리오는 discovery가 3초마다 알려 주지만 여기는 알려 줄 사람이 없어, 스위치 창에서는 control 틱과 같은 100ms까지 내려간다. 상세는 [../spec/bluegreen.md](../spec/bluegreen.md).
+
+이 워커는 `spec.discovery.bluegreen`이 꺼져 있으면 아예 뜨지 않는다.
 
 5번은 소스들을 종합적으로 보고 상황을 판정해 해당 시나리오로 진입한다.
 

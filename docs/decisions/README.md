@@ -34,3 +34,5 @@
 | [0007](0007-rds-central-worker-token-bucket.md) | RDS 호출은 중앙 워커의 토큰 버킷 하나로 통제한다 | 유효 |
 | [0008](0008-control-boundary-is-a-signature.md) | control 경계는 산문이 아니라 시그니처다 | 유효 |
 | [0009](0009-reader-pool-is-never-empty.md) | reader 풀은 비지 않는다 | 유효 |
+| [0010](0010-ownership-is-declared-not-claimed.md) | CR과 operator의 짝은 선언한다, 경쟁하지 않는다 | 유효 |
+| [0011](0011-agent-upgrade-is-a-separate-axis.md) | agent 업그레이드는 별도 축이고, contract가 맞지 않으면 관리하지 않는다 | 유효 |

@@ -64,6 +64,9 @@
 | [spec/evidence.md](spec/evidence.md) | 규범 | 관측이 충돌하거나 없으면 무엇을 진실로 삼는가? | 거의 불변 | 150 |
 | [spec/state.md](spec/state.md) | 규범 | 무엇이 남고, 남은 것은 무슨 의미인가? | 거의 불변 | 150 |
 | [spec/boundaries.md](spec/boundaries.md) | 규범 | 각 계층이 무엇을 할 수 없는가? | 거의 불변 | 150 |
+| [spec/bluegreen.md](spec/bluegreen.md) | 규범 | Blue/Green 전환을 어떻게 알아채는가? | 거의 불변 | 150 |
+| [spec/operator.md](spec/operator.md) | 규범 | 무엇이 플래그이고 무엇이 CR 필드인가? | 플래그 변경 시 | 150 |
+| [spec/crd.md](spec/crd.md) | 규범 | 각 spec/status 필드는 무엇을 뜻하는가? | 필드 추가 시 | 200 |
 | [runtime/concurrency.md](runtime/concurrency.md) | 규범 | 어떤 실행 주체가 존재해도 되는가? | 거의 불변 | 150 |
 | [decisions/](decisions/README.md)`NNNN-*.md` | ADR | 왜 그렇게 정했는가? | **영구, 수정 금지** | 100 |
 | [build/gates.md](build/gates.md) | 작업 | 배치를 시작·종료해도 되는가? | 방식이 바뀌면 교체 | 150 |
@@ -76,7 +79,6 @@
 | 경로 | 답하는 질문 | 언제 생기나 |
 |---|---|---|
 | `spec/contract.md` | operator와 agent는 무엇을 주고받는가? | contract 타입을 쓸 때 |
-| `spec/crd.md` | 각 spec/status 필드는 무엇을 뜻하는가? | CRD 타입을 쓸 때 |
 | `runtime/reconcile.md` | 한 사이클의 순서와 종료 지점은? | 펌프를 쓸 때 |
 | `modules/<pkg>.md` | 이 패키지 내부를 어떻게 나누는가? | 그 패키지를 쓸 때 |
 | `scenarios/<x>.md` | 이 상황에서 무엇이 일어나야 하는가? | 그 시나리오를 쓸 때 |
