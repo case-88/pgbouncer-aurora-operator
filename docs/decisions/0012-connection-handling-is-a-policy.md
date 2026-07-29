@@ -32,28 +32,28 @@ host를 바꾸는 방법은 둘이다.
 
 `PAUSE` 동안 쌓인 요청이 어느 host로 갈지는 **`RELOAD` 시점에 정해진다.** 늦추면 그동안의 대기 큐가 옛 host를 향해 쌓인다. 드레인이나 `KILL`을 앞에 두면 그만큼 잘못된 큐가 자란다.
 
-### 끊을 대상은 `close_needed`가 정한다
+### failover — 끊을 대상은 `close_needed`가 정한다
 
 ```text
 ① RELOAD
-② SHOW SERVERS  →  close_needed = 1 인 행의 link
-                     ( = 그 server 를 붙들고 있는 client 의 ptr )
-③ 그 client 들에 KILL_CLIENT
+② SHOW SERVERS  →  close_needed = 1 인 행의 link  ( = client 의 ptr )
+③ SHOW CLIENTS  →  ptr ∈ ②  인 행의 id
+④ KILL_CLIENT <id>
 ```
 
-`link`는 양방향이다 — `SHOW CLIENTS.link`가 상대 server의 `ptr`이고, `SHOW SERVERS.link`가 상대 client의 `ptr`이다. **server 쪽에서 출발한다.**
+`link`는 양방향이지만 **server 쪽에서 출발한다.** `close_needed = 1`인 집합이 전체 client보다 훨씬 작고, 무엇보다 **admin 콘솔 client는 backend server 연결을 갖지 않으므로 이 방향에서는 아예 나타나지 않는다.** 그것까지 끊으면 agent가 이어서 명령을 보낼 손을 자르는데, 방향을 이렇게 잡으면 실수할 자리 자체가 없다.
 
-| | server → client | client → server |
-|---|---|---|
-| 조회 | `SHOW SERVERS` 한 번 | `SHOW SERVERS` + `SHOW CLIENTS` |
-| 집합 크기 | `close_needed`만 | 전체 client를 훑어 걸러야 한다 |
-| admin 콘솔 | **구조적으로 제외** | `database <> 'pgbouncer'`로 걸러야 한다 |
+`KILL_CLIENT`는 `SHOW CLIENTS`의 **`id`** 를 받으므로 ③을 건너뛸 수 없다. `ptr`은 조인 키일 뿐 명령 인자가 아니다.
 
-세 번째 줄이 핵심이다. **admin 콘솔 client는 backend server 연결을 갖지 않으므로** `SHOW SERVERS`에서 출발하면 애초에 나타나지 않는다. 그것까지 끊으면 agent가 이어서 `RESUME`을 보낼 손을 자르는데, 방향을 이렇게 잡으면 **실수할 자리 자체가 없다.**
+`state = 'active'`는 따로 보지 않아도 된다. `close_needed`가 붙은 server는 풀로 반환되는 즉시 닫히므로, **`link`가 남아 있다는 것이 곧 client가 아직 붙들고 있다는 뜻**이다.
 
-`state = 'active'`도 마찬가지로 거의 구조적이다. `close_needed`가 붙은 server는 풀로 반환되는 즉시 닫히므로, **`link`가 남아 있다는 것이 곧 client가 아직 붙들고 있다는 뜻**이다.
+### Blue/Green — 같은 기준을 쓸 수 없다
 
-> `KILL_CLIENT`의 인자가 `ptr` 그대로인지 다른 식별자인지 **확인하지 않았다.** `ptr`이면 위 세 줄로 끝나고, 아니면 ②의 `link` 집합으로 `SHOW CLIENTS`를 한 번 더 조회해 식별자를 얻어야 한다. 그때도 방향은 그대로다.
+`PAUSE`는 **모든 server 연결이 끊길 때까지 반환하지 않는다**(pgbouncer 문서). 그러므로 `PAUSE`가 끝난 시점에 server 연결이 하나도 없고, 이어지는 `RELOAD` 뒤에도 `close_needed = 1`인 server 행이 **존재할 수 없다.** 위 절차를 그대로 쓰면 빈 집합을 고른다.
+
+Blue/Green의 `KILL`은 성격이 다르다. 끊을 대상이 *"옛 host를 붙든 backend"*가 아니라 **client 연결 자체**다 — `PAUSE`가 backend를 이미 끊었으므로 남은 것은 큐에서 대기하는 client이고, 그것을 끊어 애플리케이션이 새로 붙게 만드는 것이 `bgDropBlueConnections`의 의미다.
+
+**대상 선별 규칙은 아직 정하지 않았다** ([scenarios/bluegreen.md](../scenarios/bluegreen.md)의 미확정).
 
 ### `pool_mode`를 보지 않는다
 
@@ -65,6 +65,7 @@ host를 바꾸는 방법은 둘이다.
 |---|---|
 | `pool_mode`로 조작을 분기 | `close_needed`가 이미 아는 사실을 다시 판정한다. 게다가 조립이 역할별 override를 **병합한 뒤의** `pool_mode`를 읽어야 하므로, 병합 규칙이 apply와 조립 두 곳에 생긴다 |
 | client → server 방향으로 매핑 | `link`는 양방향이라 둘 다 되지만, 전체 client를 훑어 걸러야 하고 **admin 콘솔을 필터로 막아야 한다.** server에서 출발하면 그것이 구조적으로 제외된다 |
+| agent 에 별도 PAUSE 예산(`pausePhaseTimeout`) | 전환의 시간 예산이 둘이 되어 **어느 쪽이 먼저 터지는지가 설정에 좌우된다.** `switchTimeout`/`switchResumeTimeout` 이 이미 그 예산이다 |
 | `RELOAD`를 `KILL` 뒤에 | `PAUSE` 동안 쌓인 요청이 옛 host를 향해 큐에 들어간다. 끊어 놓고 잘못된 곳으로 보내는 셈이다 |
 | 드레인 유예를 두고 그 뒤 `KILL` | `PAUSE`가 이미 진행 중 작업의 완료를 기다린다. 별도 유예는 같은 대기를 두 번 만든다 |
 | bare `KILL` | 그 데이터베이스의 모든 연결을 끊는다. admin 콘솔이 포함되면 `RESUME`을 보낼 수 없다 |

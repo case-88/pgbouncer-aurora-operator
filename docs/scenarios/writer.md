@@ -112,7 +112,8 @@ discovery가 확정한 writer가 직전에 게시된 writer와 다를 때 연다
 Switch/Started  →  RELOAD
                    dropOldWriterConnections 이면 이어서
                      SHOW SERVERS  →  close_needed = 1 인 행의 link ( = client 의 ptr )
-                     그 client 들에 KILL_CLIENT
+                     SHOW CLIENTS  →  ptr 이 위에 있는 행의 id
+                     KILL_CLIENT <id>
 ```
 
 **기본은 끊지 않는다.** Aurora가 failover 시점에 이미 옛 writer 연결을 끊었으므로, 여기서 또 끊으면 **그 사이 새 writer로 재연결한 client까지** 끊는다 ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)).

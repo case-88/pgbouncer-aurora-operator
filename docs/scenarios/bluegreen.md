@@ -125,7 +125,11 @@ failover와 정반대다. 거기서는 Aurora가 이미 연결을 끊었지만, 
 
 끄면(`dropBlueConnections: false`) catch-up 시간이 **client 연결 수명에 좌우되어** 창 크기를 예측할 수 없다. 그래도 `PAUSE`-`RELOAD`-`RESUME`만으로 전환은 성립하므로 옵션으로 둔다 ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)).
 
-`KILL`은 선별적이다. `RELOAD` 뒤에 `close_needed = 1`인 server 행을 찾고, 그 행의 `link`가 가리키는 client를 `KILL_CLIENT`한다. **server에서 출발하므로 admin 콘솔은 나타나지 않는다** — 그것까지 끊으면 이어서 `RESUME`을 보낼 손이 없어진다 ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)).
+**여기서 끊는 것은 backend가 아니라 client 연결 자체다.** `PAUSE`가 *"모든 server 연결이 끊길 때까지 반환하지 않으므로"*(pgbouncer 문서) 그 시점에 backend는 이미 없다. 남은 것은 큐에서 대기하는 client이고, 그것을 끊어 애플리케이션이 새로 붙게 만드는 것이 이 옵션의 의미다.
+
+그래서 **failover의 `close_needed` 선별 기준을 여기 쓸 수 없다** — `PAUSE` 뒤에는 `close_needed`인 server 행이 존재할 수 없어 빈 집합을 고른다 ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)).
+
+`KILL_CLIENT`는 `SHOW CLIENTS`의 `id`를 받고, **`database = 'pgbouncer'`는 반드시 제외한다** — admin 콘솔을 끊으면 이어서 `RESUME`을 보낼 손이 없어진다.
 
 ### `Settle`에 `PAUSE`가 없는 이유
 
@@ -259,7 +263,8 @@ blue와 green의 멤버 수는 다를 수 있다(사용자가 스위치 전 gree
 ## 미확정
 
 - **한방의 조작이 `RELOAD`만으로 충분한지** — 이름이 이미 green을 가리키므로 새 연결은 저절로 옳게 간다. 다만 기존 server 연결이 폐기될 blue IP를 붙들고 있을 수 있어 `KILL`이 필요한지 확인해야 한다
-- **agent 조작 절차의 상세** — `pausePhaseTimeout` 에 걸렸을 때 끊고 갈지 창을 포기할지. 조작 순서와 `KILL` 선별 기준은 닫혔다 ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)). B/G 전용이 아니라 모든 게시에 공통이므로 `spec/agent.md`가 소유해야 한다
+- **`KILL` 대상 선별** — failover는 `close_needed`가 정하지만 여기서는 그 기준을 못 쓴다. `database <> 'pgbouncer'`인 client 전부인지, 특정 `state`만인지 정해야 한다. **이것만 정하면 조작 절차가 닫힌다**
+- **`switchTimeout`에 걸렸을 때** — `PAUSE`가 반환되지 않은 채 예산을 넘기면 끊고 갈지 창을 포기할지
 - **`RESUME` 포기 조건** — green writer가 끝내 열리지 않을 때 대기자를 언제 에러로 전환하는지
 - **메타데이터 함수의 두 번의 단절** — 전환 중 조회 실패, 완료 후 함수 무효. 그 부재를 무엇으로 읽을지
 - **연쇄 스위치오버** — 창 중에 또 다른 B/G가 시작되는 경우

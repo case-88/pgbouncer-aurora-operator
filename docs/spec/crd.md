@@ -45,6 +45,8 @@ Blue/Green 감지를 켜고 끈다. **꺼도 전환 자체는 된다** — write
 
 **타임아웃 둘이 플래그가 아니라 CR인 이유**: 스위치에 걸리는 시간이 워크로드마다 다르고, Aurora 콘솔에서도 스위치마다 지정한다.
 
+**`PAUSE`부터 `RESUME`까지의 상한도 이 둘이 갖는다.** agent 쪽에 별도 PAUSE 예산을 두지 않는다 — 전환의 의미상 예산은 하나여야 하고, 둘로 나누면 어느 쪽이 먼저 터지는지가 설정에 좌우된다 ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)).
+
 전환할 때 **blue 연결을 끊을지**는 여기가 아니라 `topologyPolicy.dropBlueConnections`다. 이 절은 *어떻게 감지하는가*를 정하고, 연결 처리는 failover와 나란히 놓고 골라야 하는 *어떻게 적용하는가*이기 때문이다.
 
 ### agent
@@ -56,7 +58,7 @@ Blue/Green 감지를 켜고 끈다. **꺼도 전환 자체는 된다** — write
 | `logFormat` | `plain` \| `json` |
 | `upgradePolicy` | `none` \| `rollout` \| `smart` ([ADR 0011](../decisions/0011-agent-upgrade-is-a-separate-axis.md)) |
 | `upgradeWindow` | cron 표현식. 각 발생이 새 이미지 캠페인을 허가한다. 이미 허가된 캠페인을 중단시키지는 않는다. 비우면 프로세스 시작 시에만 허가 |
-| `pausePhaseTimeout` · `podReclaimTimeout` | PAUSE·Pod 회수 상한. **드레인 유예는 없다** — 끊기로 한 연결은 `RELOAD` 직후 즉시 끊는다 ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)) |
+| `podReclaimTimeout` | Pod 회수 상한 |
 
 ### pgbouncer
 
