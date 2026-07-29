@@ -1,0 +1,35 @@
+# 결정 기록 (ADR)
+
+**이 문서가 답하는 질문**: 결정을 어떻게 기록하고, 어떻게 바꾸는가.
+
+---
+
+## 규칙
+
+1. **한 번 머지된 ADR은 수정하지 않는다.** 오타 수정도 하지 않는다.
+2. 결정이 바뀌면 **새 번호**로 쓰고, 옛 문서 맨 위에 `> Superseded by NNNN` 한 줄만 추가한다. 이 한 줄이 유일하게 허용되는 사후 편집이다.
+3. ADR은 **왜**를 기록한다. **무엇을**은 `spec/`이 갖는다. 둘을 섞으면 spec을 고칠 때마다 ADR을 고치고 싶어진다.
+4. 100줄을 넘으면 결정이 두 개 이상 섞인 것이다.
+
+오염은 대부분 기존 문장을 고쳐 쓰다가 생긴다. ADR을 불변으로 두는 이유는 정직함이 아니라 **문서가 자기 과거와 싸우지 않게 하기 위해서**다.
+
+## 언제 쓰는가
+
+- 불변식을 추가·삭제할 때
+- [open-questions.md](../open-questions.md)의 질문 하나를 닫을 때
+- 이미 있는 결정을 뒤집을 때
+
+배치 안의 일반적인 구현 판단에는 쓰지 않는다. 강제 등급을 올리는 것(E4 → E2)도 ADR 대상이 아니다 — 같은 규범을 더 잘 강제하는 것이지 결정 변경이 아니다.
+
+## 목록
+
+| 번호 | 제목 | 상태 |
+|---|---|---|
+| [0001](0001-fixed-two-dataplanes.md) | 고정된 두 개의 data plane | 유효 |
+| [0002](0002-topology-moves-backend-only.md) | topology 변경은 backend host 교체로만 표현한다 | 유효 |
+| [0003](0003-sql-discovery-is-writer-authority.md) | writer 권위는 SQL discovery다 | 유효 |
+| [0004](0004-workers-observe-tick-decides.md) | 관측은 별도 워커가, 판단은 self-scheduled 틱이 한다 | 유효 |
+| [0005](0005-no-evidence-no-action.md) | 근거가 없으면 판단하지 않는다 | 유효 |
+| [0006](0006-phase-is-a-transition-cursor.md) | 내구 상태는 전환 커서다 | 유효 |
+| [0007](0007-rds-central-worker-token-bucket.md) | RDS 호출은 중앙 워커의 토큰 버킷 하나로 통제한다 | 유효 |
+| [0008](0008-control-boundary-is-a-signature.md) | control 경계는 산문이 아니라 시그니처다 | 유효 |

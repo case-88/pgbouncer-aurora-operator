@@ -1,0 +1,108 @@
+# 계층 경계
+
+**이 문서가 답하는 질문**: 각 계층이 무엇을 할 수 없는가.
+
+장르: 규범 · 수명: 거의 불변 · 분량 상한 150줄
+
+불변식은 [invariants.md](invariants.md)가 소유한다. 이 문서는 그것을 계층별 금지로 투영하고, **각 금지를 무엇이 강제하는지** 적는다. 등급 정의는 [../README.md](../README.md#강제력-사다리).
+
+---
+
+## 의존 방향
+
+```text
+        ┌─────────┐
+        │ control │  아무것도 import 하지 않는다
+        └────┬────┘
+   Snapshot  │  Decision
+        ┌────┴────┐
+  조립 ─┤         ├─ apply
+        └────┬────┘
+             │
+        ┌────┴────┐
+        │ runtime │  전부 배선한다. 아무것도 판단하지 않는다
+        └─────────┘
+
+  워커 ──→ 캐시 ──→ 조립          agent ──→ contract 만
+```
+
+`Snapshot`과 `Decision`은 **control이 소유**한다. 조립이 observe 쪽 타입을 소유하면 control이 그것을 import하게 되고, 그러면 client 의존이 따라 들어온다.
+
+---
+
+## control
+
+**export 하는 것은 셋뿐이다.** `Decide` · `Snapshot` · `Decision`. 나머지는 전부 소문자로 둔다 — 그러면 runtime이나 apply가 시나리오 판정 함수를 부를 **방법이 없다** ([I-7](invariants.md#i-7-판단-호출은-하나다), E1). 같은 패키지의 테스트는 소문자도 부르므로 테스트를 위해 export할 필요는 없다.
+
+```go
+func Decide(snap Snapshot, now time.Time) Decision
+```
+
+| 금지 | 강제 |
+|---|---|
+| k8s client · aws sdk · 파일 · 네트워크 import | **E2** 금지 import 검사 |
+| `time.Now()` · `rand.*` 호출 | **E2** 금지 호출 검사 |
+| `Decide` 외 export | **E1** |
+
+비결정성 목록을 미리 완성하지 않는다. **막아 놓고, 막힐 때마다 인자로 추가한다.** 새로 필요해진 값은 두 갈래로 간다 — *관측의 일부*면 조립이 해소해 Snapshot에 사실로 넣고, *순수한 판단 재료*면 인자로 받는다.
+
+---
+
+## 조립
+
+캐시와 CR을 읽어 `Snapshot` 하나로 만든다. control 틱의 첫 단계이며 **주체가 아니다**.
+
+| 금지 | 이유 |
+|---|---|
+| 판정 | 판정은 control의 일이다 |
+| 자기 주기를 갖는 것 | control이 조립을 기다리게 되고 시나리오 진입이 늦어진다 |
+| 캐시 참조를 Snapshot에 담는 것 | 워커가 쓰는 동안 판단 도중 값이 바뀐다. **복사한다** |
+
+---
+
+## apply
+
+`Decision`을 실행한다. CR과 ConfigMap을 쓰는 유일한 곳이다.
+
+| 금지 | 이유 |
+|---|---|
+| host 재선정 · apply mode 변경 | 정책 재판정이다 |
+| 실행 순서 재결정 | Decision은 최종 상태형이다. 순서가 필요하면 step을 나눈다 |
+
+---
+
+## runtime
+
+호출 순서와 프로세스 수명만 갖는다.
+
+| 금지 | 강제 |
+|---|---|
+| 시나리오 조건문 | E4 — 리뷰에서 본다 |
+| 다음 틱 간격을 스스로 정하는 것 | Decision이 준 숫자를 그대로 쓴다 |
+| 대장에 없는 실행 주체 등록 | **E2** [../runtime/concurrency.md](../runtime/concurrency.md) 대장 lock |
+
+---
+
+## 워커
+
+| 금지 | 이유 |
+|---|---|
+| CR 쓰기 | control이 유일한 CR writer다 |
+| 임계값과 비교해 판정 | 카운터 누적까지가 관측의 집계다. 결론은 control |
+| 잠금 구간 안에서 I/O | control이 그동안 멈춘다 |
+
+---
+
+## agent
+
+`contract` 타입만 안다. 관측 타입과 결정 타입을 볼 수 없다 ([I-4](invariants.md#i-4-agent는-판단하지-않는다), E1). 보조로 **E2** import 검사.
+
+---
+
+## Snapshot과 Decision
+
+**표시는 `Decision`의 출력이지 `Snapshot`의 입력이 아니다.** control은 표시를 만들지만 읽지 않는다 — [I-9](invariants.md#i-9-내구-상태의-의미는-하나다)가 이 비대칭으로 강제된다.
+
+> **`Snapshot`에 필드를 추가하는 배치는 그 필드를 채우는 조립과, 그것을 쓰는 시나리오의 acceptance까지 함께 포함한다.**
+
+소비자만 만들고 생산자를 잊는 것이 구버전의 마지막 실사고였다 — 작동한 적 없는 안전 게이트. **E2**: 조립이 한 번도 채우지 않는 Snapshot 필드가 있으면 실패한다.
