@@ -32,16 +32,15 @@
 
 순서는 **강제 장치부터**다. 규범을 강제할 테스트가 없는 상태에서 구현을 먼저 하면 이전과 같아진다.
 
-| 배치 | 내용 | 잠그는 규범 |
-|---|---|---|
-| B-01 | 모듈 초기화, 계층별 빈 패키지, **금지 import·금지 호출 검사** | I-4 · I-7 · I-8 (E2) |
-| B-02 | `Decide(snap, now) Decision` 시그니처, control export 셋으로 제한 | I-7 · I-8 (E1) · [ADR 0008](../decisions/0008-control-boundary-is-a-signature.md) |
-| B-03 | `Snapshot`/`Decision` 타입 — 표시는 출력에만 | I-9 (E1) |
-| B-04 | 실행 주체 대장 lock 테스트 | [concurrency.md](../runtime/concurrency.md) (E2) |
-| B-05 | CRD 타입 — 커서와 표시 분리, health 게이트 파라미터 | I-9 (E1) |
-| B-06 | contract 타입 + golden JSON | `spec/contract.md` (E2) |
+| | 배치 | 내용 | 잠그는 규범 |
+|---|---|---|---|
+| ✅ | B-01 | 계층 골격 + **금지 import·금지 호출 검사** | I-4 · I-7 · I-8 (E2) |
+| ✅ | B-02 | `Decide` 시그니처 + 평상시 target 산출 | I-1 · I-7 · I-8 · I-10 · I-11 |
+| | B-03 | CRD 타입 — 커서와 표시 분리, `Options`의 출처 | I-9 (E1) |
+| | B-04 | runtime 틱 펌프 + 실행 주체 대장 lock | [concurrency.md](../runtime/concurrency.md) (E2) |
+| | B-05 | contract 타입 + golden JSON | `spec/contract.md` (E2) |
 
-**B-01 · B-04는 아무 기능도 없이 규칙만 강제하는 커밋이다.** 그게 의도다. 이 시점에 강제 장치가 없으면 나중에는 못 넣는다.
+**B-01은 아무 기능도 없이 규칙만 강제하는 커밋이었다.** 그게 의도였다. 이 시점에 강제 장치가 없으면 나중에는 못 넣는다.
 
 각 배치는 [gates.md](gates.md)의 시작·종료 게이트를 따른다. 읽는 문서는 [invariants.md](../spec/invariants.md) + 해당 문서 1개 + [open-questions.md](../open-questions.md), 합계 500줄 이하다.
 
@@ -52,3 +51,11 @@
 Q들이 닫히기 전에는 쓰지 않는다. 관측 → 적용 → 시나리오 순서가 될 것이나, 확정된 계획으로 적지 않는다.
 
 > 미리 세운 상세 계획은 대부분 틀리고, 틀린 계획이 문서 신뢰도를 깎는다. 1단계가 끝난 시점에 다시 쓴다.
+
+---
+
+## 릴리스 전에 되돌릴 것
+
+| 항목 | 왜 |
+|---|---|
+| 주석을 영어로 전환 | 지금은 설계를 따라가기 쉽도록 한글로 쓴다. 공개 저장소이므로 릴리스 전에는 영어여야 하고, 적어 두지 않으면 잊힌다 |

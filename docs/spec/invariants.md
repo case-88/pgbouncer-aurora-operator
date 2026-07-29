@@ -24,6 +24,7 @@
 | I-8 | control은 비결정성을 직접 부르지 않는다 | E4 | **E1** | 확정 |
 | I-9 | 내구 상태의 의미는 하나다 | E4 | **E1** | 확정 |
 | I-10 | 근거가 부족하면 판단하지 않는다 | E4 | E2 | 확정 |
+| I-11 | reader 풀은 비지 않는다 | **E2** | E2 | 확정 |
 
 ---
 
@@ -130,6 +131,18 @@ phase는 **판단 입력**이다. 표시가 아니다. CR status의 값은 "다�
 - **주의**: 관측 **실패**(타임아웃·unreachable)는 근거가 없는 것이 아니라 unhealthy라는 **근거**다. 부재는 미관측과 stall 강등뿐이다
 - **현재 E4** → **목표 E2**: 근거 부재 fixture에서 write가 0건인지 검사
 - **정본**: [evidence.md](evidence.md) · [ADR 0005](../decisions/0005-no-evidence-no-action.md)
+
+---
+
+## I-11. reader 풀은 비지 않는다
+
+게시되는 reader backend 목록에는 항상 최소 한 호스트가 있다. 호스트가 없는 풀은 모든 읽기를 실패시키고, 가리킬 대상은 언제나 최소 하나 — writer — 가 존재한다.
+
+`writerIsAlsoReader`는 **writer가 실제 reader들과 함께 들어갈지**를 정하는 옵션이지, 읽기가 갈 곳을 가질지를 정하는 옵션이 아니다. reader 인스턴스가 하나도 없으면 옵션과 무관하게 writer를 가리킨다.
+
+- **거부되는 diff**: 어떤 topology·옵션 조합에서든 빈 reader 목록을 만들 수 있는 코드
+- **현재 E2**: `TestReaderPoolIsNeverEmpty` — topology × 옵션 전 조합
+- **정본**: [ADR 0009](../decisions/0009-reader-pool-is-never-empty.md)
 
 ---
 

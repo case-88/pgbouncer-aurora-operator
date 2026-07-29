@@ -65,7 +65,7 @@ discovery와 달리 monitor 결과에는 Aurora가 붙여 주는 시각이 없�
 **주 경로는 메타데이터 함수다.**
 
 ```sql
-SELECT * FROM get_blue_green_fast_switchover_metadata('<client id>');
+SELECT id, endpoint, port, role, status, update_stamp, version FROM get_blue_green_fast_switchover_metadata('');
 -- endpoint · port · role(SOURCE|TARGET) · status · version · update_stamp
 ```
 
@@ -77,7 +77,7 @@ SELECT * FROM get_blue_green_fast_switchover_metadata('<client id>');
 준비 --(Blue writer 쓰기 잠김)--> 의심 --(RDS immediate)--> 확정
 ```
 
-**의심은 phase가 아니다.** RDS immediate가 같은 틱 안에서 동기로 끝나므로([ADR 0004](../decisions/0004-workers-observe-tick-decides.md)), 의심에서 확정까지 한 틱에 도달한다. [state.md](state.md)의 *"`Started`와 `Done`이 같은 틱에 끝날 단계는 phase로 만들지 않는다"* 가 그대로 적용된다.
+**의심은 phase가 아니다.** RDS immediate가 같은 틱 안에서 동기로 끝나므로([ADR 0004](../decisions/0004-workers-observe-tick-decides.md)), 의심에서 확정까지 한 틱에 도달한다. [state.md](state.md)의 *"`Started`와* *`Done`이 같은 틱에 끝날 단계는 phase로 만들지 않는다"* 가 그대로 적용된다.
 
 **의심을 CR에 커밋하지 않는다.** immediate가 실패하면 저장하는 대신 다음 틱에 같은 관측(Blue writer 쓰기 잠김)에서 다시 재유도한다. 커밋하면 확정 커서와 의심 커서 두 종류가 생기고, 의심이 틀렸을 때 **후퇴가 발생한다** — [ADR 0006](../decisions/0006-phase-is-a-transition-cursor.md)이 금지하는 것이다.
 
@@ -105,12 +105,12 @@ Green writer의 쓰기 개방 여부는 monitor가 수집한다. 준비모드에
 
 판정은 **연속 횟수와 지속 시간을 AND로 묶는다.** 횟수만 보면 1s 주기(준비모드)에서 3회가 3초라 지나치게 민감하고, 시간만 보면 단발 실패 후 시간만 흘러도 걸린다. 사용자가 환경에 맞게 강도를 조절한다.
 
-| 파라미터 | 의미 | 기본값 | 언제 세나 |
-|---|---|---|---|
-| `unhealthyThreshold` | 연속 실패 횟수 | 3 | 항상 |
-| `unhealthyDuration` | 실패 지속 시간 | 5s | 항상 |
-| `healthyThreshold` | 연속 성공 횟수 | 3 | **unhealthy일 때만** |
-| `healthyDuration` | 성공 지속 시간 | 5s | **unhealthy일 때만** |
+| 파라미터                 | 의미       | 기본값 | 언제 세나             |
+| -------------------- | -------- | --- | ----------------- |
+| `unhealthyThreshold` | 연속 실패 횟수 | 3   | 항상                |
+| `unhealthyDuration`  | 실패 지속 시간 | 5s  | 항상                |
+| `healthyThreshold`   | 연속 성공 횟수 | 3   | **unhealthy일 때만** |
+| `healthyDuration`    | 성공 지속 시간 | 5s  | **unhealthy일 때만** |
 
 **healthy 쪽은 복구 판정 전용이다.** 이미 healthy인 대상에는 적용하지 않는다 — 다시 넣을 것이 없기 때문이다.
 
@@ -123,8 +123,9 @@ consecutiveSuccesses · firstSuccessAt
 
 ### 워커와 control의 경계
 
-- **워커** — 프로브 결과와 **카운터 누적**까지. 관측의 집계이지 판정이 아니다
-- **control** — 카운터를 임계값과 비교해 **결론짓는 것**. 임계값은 CR spec에 있고 그것을 읽어 판정하는 것은 control이다 ([I-7](invariants.md#i-7-판단-호출은-하나다))
+* **워커** — 프로브 결과와 **카운터 누적**까지. 관측의 집계이지 판정이 아니다
+
+* **control** — 카운터를 임계값과 비교해 **결론짓는 것**. 임계값은 CR spec에 있고 그것을 읽어 판정하는 것은 control이다 ([I-7](invariants.md#i-7-판단-호출은-하나다))
 
 워커가 임계값을 알면 정책이 두 곳으로 흩어진다. 워커는 두 카운터를 늘 같은 규칙으로 누적하고 적당한 상한에서 멈추기만 한다(무한 증가 방지). **"지금 unhealthy인가"를 알아야 하는 쪽은 control뿐이며**, healthy 임계를 복구 상황에만 적용하는 것도 control의 판정이다. 워커가 상태를 알 필요가 없으므로 control이 캐시에 쓰는 경로를 만들지 않는다.
 
