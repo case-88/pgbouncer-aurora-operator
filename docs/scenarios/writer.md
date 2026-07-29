@@ -65,16 +65,19 @@ window 동안 `reader.go`는 자기 판단으로 reader 목록을 **줄이지** 
 
 ## fast mode
 
-창이 열려 있는 동안 **monitor 프로브만 100ms로 올린다. discovery는 원래 주기 그대로다.**
+창이 열려 있는 동안 **control 틱과 monitor 프로브를 함께 100ms로 올린다. discovery만 원래 주기 그대로다.**
 
 | | 창 밖 | 창 안 |
 |---|---|---|
-| discovery | 3s | **3s (그대로)** |
+| control 틱 | 1s | **100ms** |
 | monitor | 10s | **100ms** |
+| discovery | 3s | **3s (그대로)** |
 
-discovery를 올리지 않는 이유는 이미 충분히 빠르기 때문이다 — 새 topology는 +6.2s에 보이고 3s 주기면 최악 +9.2s에 잡는다. 더 조여도 Aurora가 더 일찍 알려 주지 않는다.
+**control 틱을 올리는 이유는 "한 틱에 한 단계" 때문이다.** 이 시나리오는 여섯 단계를 거치므로, 1s 틱이면 아무 지연이 없어도 전환에만 6초가 든다. 100ms면 0.6초다. 틱 속도가 곧 전환 속도다 ([state.md](../spec/state.md)).
 
 **monitor를 올리는 이유는 health 게이트 때문이다.** 새 writer가 재시작을 마치고 응답을 시작한 뒤 게이트를 통과해야 투입되는데, 10s 주기로는 `healthyThreshold`를 채우는 데만 수십 초가 걸린다. 100ms면 지속 시간 조건(`healthyAfterSeconds`)이 실질 기준이 되어 **5초 남짓에 통과**한다.
+
+**discovery를 올리지 않는 이유는 이미 충분히 빠르기 때문이다.** 새 topology는 +6.2s에 보이고 3s 주기면 최악 +9.2s에 잡는다. 더 조여도 Aurora가 더 일찍 알려 주지 않는다.
 
 2멤버 클러스터에서 이것이 특히 중요하다. 승격된 인스턴스가 곧 유일한 reader이므로, 그것이 healthy로 판정되는 시각이 곧 **읽기가 살아나는 시각**이다.
 

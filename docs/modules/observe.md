@@ -52,6 +52,8 @@ discovery 결과 ──▶ 타겟 지도 ──▶ monitor 워커 집합
 | B/G 준비 | 1s | 3s |
 | failover 창 | **100ms** | 3s |
 
+failover 창에서는 control 틱도 함께 100ms로 내려간다. 그것은 control 자신의 결정이라 이 패키지의 관심사가 아니다 ([../runtime/concurrency.md](../runtime/concurrency.md)).
+
 **discovery는 어느 모드에서도 올라가지 않는다.** 새 topology는 +6.2s에 보이고 3s 주기면 최악 +9.2s에 잡으므로, 더 조여도 Aurora가 더 일찍 알려 주지 않는다.
 
 워커가 스스로 상황을 판단해 주기를 바꾸면 정책이 두 곳으로 흩어진다 ([I-7](../spec/invariants.md#i-7-판단-호출은-하나다)).
