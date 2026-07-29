@@ -156,6 +156,41 @@ StartedAt < ObservedAt    완료 — 결과는 그 시각의 사실
 
 **`AddressVerified`가 아니면 IP를 좌표로 쓰지 않는다.** 서버가 보고한 IP가 우리 쪽에서 도달 가능하다는 보장이 없기 때문이다 — 다른 네트워크 경로, `verify-full` TLS의 IP 거부 등. 그때는 엔드포인트 이름으로 폴백한다.
 
+### 활성 좌표는 세 상태를 오간다
+
+멤버마다 **지금 무엇으로 dial하는가**를 하나 들고 있다. 내구 상태다.
+
+| 상태 | dial 대상 | 나가는 조건 |
+|---|---|---|
+| `DNSUnverified` | 엔드포인트 이름 | IP가 `AddressVerified` → `IPVerified` |
+| `IPVerified` | **IP** | 주소 health가 무너짐 → `DNSFallback` |
+| `DNSFallback` | 엔드포인트 이름 | IP가 다시 검증됨 → `IPVerified` |
+
+새로 나타난 이름은 `DNSUnverified`에서 시작한다. **신원과 역할이 확인된 뒤에야 IP가 활성 좌표로 올라간다.**
+
+#### 주소 health와 멤버 health를 나눈다
+
+| 카운터 | 세는 것 | 무엇을 움직이는가 |
+|---|---|---|
+| 주소 health | **그 IP로** 닿았는가 | 좌표 강등·복귀만 |
+| 멤버 health | **어느 좌표로든** 닿았는가 | backend 목록 |
+
+IP로 실패하고 이름으로 성공하면 **좌표만 강등하고 멤버는 healthy로 남는다.** 나누지 않으면 IP 하나가 안 닿는다는 이유로 멤버를 backend에서 빼게 된다 — 실제로는 잘 살아 있는데 우리 쪽 경로만 막힌 경우다.
+
+#### 교체 후보는 두지 않는다
+
+옛 구현은 활성 IP를 붙든 채 새로 관측된 IP를 `candidate`으로 따로 들고, 횟수·지속 게이트를 통과해야 승격시켰다. 인스턴스가 교체돼 옛 IP가 아직 응답하는 구간을 다루기 위한 장치다.
+
+**우리 구조에는 그 게이트를 걸 자리가 없다.**
+
+```text
+준비 모드    지도가 가변    →  IP가 바뀌면 그냥 갈아치운다
+창 중        지도가 고정    →  아예 따라가지 않는다
+창 종료 후   새 discovery   →  최종 instance endpoint를 다시 정한다
+```
+
+붙들면서 저울질하는 중간 구간이 없다. 창 중에 고정한 IP가 죽으면 **`DNSFallback`이 그대로 받는다.**
+
 ### 연결 재사용 규율
 
 프로브 연결은 패스를 넘어 재사용하되, 아래 셋 중 하나면 새로 dial한다.
@@ -517,6 +552,39 @@ capture  →  판단  →  checkpoint 저장 성공  →  그때서야 ack
 
 ---
 
+## 관측 계획
+
+**계획은 control이 만들어 `Decision`에 실어 보낸다.** 코디네이터는 계획과 현재 워커 집합의 차이만 맞춘다 ([../modules/observe.md](../modules/observe.md)).
+
+```text
+ObservationPlan
+  SourceDiscovery  bool                  blue 쪽 discovery 를 돌릴 것인가
+  TargetDiscovery  *TargetDiscovery      green 쪽 — 대상 클러스터 엔드포인트
+  MetadataFunc     bool                  B/G 메타데이터 함수를 돌릴 것인가
+  Direct           []DirectSubscription  프로브 구독 목록
+```
+
+```text
+DirectSubscription
+  Key               { Lane, Member, Coordinate }   의미 키
+  Endpoint, Port                                   물리 대상
+  ExpectedIdentity                                 이 이름이 답해야 한다
+  Cadence                                          이 구독의 주기
+```
+
+`Cadence`는 **CR 단위 모드에서 나온 값 하나**를 모든 구독이 함께 받는다. 가속은 CR 단위이기 때문이다.
+
+### `handoff` lane은 전환 마무리에만 켠다
+
+```text
+lane=handoff  member=cluster:writer  coordinate=cluster     <cluster>.<domain>
+lane=handoff  member=cluster:reader  coordinate=cluster-ro  <cluster>-ro.<domain>
+```
+
+`ExpectedIdentity`는 **비운다.** 누가 답하는지가 바로 이 구독이 알고 싶은 것이므로, 기대값을 두면 알고 싶은 사실이 도달 실패로 강등된다.
+
+---
+
 ## 미확정
 
 - **`live`/`cached` 규칙의 적용 범위** — "새 멤버 승인은 live만"이 discovery에만 적용되는지, monitor·RDS에도 같은 규칙이 필요한지
@@ -524,4 +592,4 @@ capture  →  판단  →  checkpoint 저장 성공  →  그때서야 ack
 - **health 카운터 네 값이 어디에 붙는지** — 엣지가 카운터를 전진시킨다는 것은 정해졌으나, 그 값이 구독 단위인지 멤버 단위인지 정해야 한다
 - **`DbiResourceId`를 어디까지 쓸지** — 5분 주기 관측이라 실시간 판정에는 못 쓴다. Blue/Green 이름 교체 검증에는 필요해 보인다
 - **B/G 창에서 클러스터 엔드포인트 프로브의 주기** — 인스턴스 프로브와 같은 100ms인지
-- **`ObservationPlan`을 control이 만드는가** — 옛 구현은 control이 계획을 주고 코디네이터가 실행했다. 우리 구조에서 그 계획이 `Decision`의 일부인지, 조립 단계의 산출물인지 정해야 한다
+- **구독 우선순위를 유지할 것인가** — 옛 구현은 슬롯이 밀릴 때 전환 당사자를 먼저 찔렀다. 100ms 창에서 실제로 밀리는지 재고 나서 정한다
