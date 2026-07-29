@@ -61,17 +61,9 @@ type ProbeEntry struct {
     StartedAt  time.Time
     ObservedAt time.Time
 }
-
-type Level struct {
-    Check HostCheck   // 마지막 프로브의 원시 결과
-    Since time.Time   // 이 상태가 시작된 시각
-    Count int         // 이 상태로 연속 관측된 샘플 수
-}
 ```
 
-**`Level`은 "지금 값"의 뷰다.** `Edge`가 완료된 샘플 하나하나의 스트림이라면 `Level`은 그것을 접은 요약이다 ([../spec/observation.md](../spec/observation.md)).
-
-**`Since`와 `Count`가 게이트의 두 입력이다.** 게이트는 "연속 N회 AND M초"이므로 ([../spec/gates.md](../spec/gates.md)), 그 둘만 있으면 임계값 비교는 어디서든 할 수 있다.
+`Edge`가 완료된 샘플 하나하나의 스트림이라면 **`Level`은 그것을 접은 요약**이다. 두 타입 다 [../spec/observation.md](../spec/observation.md)가 정의한다.
 
 워커가 하는 일은 이것뿐이다.
 
@@ -81,10 +73,6 @@ type Level struct {
         다른 상태         →  Since·Count 리셋
 언제나                    →  60초 넘은 Edge 잘라내기
 ```
-
-**엣지는 전이가 아니라 샘플이다.** 전이만 쌓으면 "10초째 계속 healthy"를 셀 수 없고, 카운터가 틱 주기에 좌우된다.
-
-**그래서 `Level`이 `Edges`의 중복이 아니다.** 엣지는 60초까지만 보지만 `Level.Since`는 5분째 이어지는 상태도 그대로 안다.
 
 **임계값과 비교하지 않는다.** 그것은 control의 일이다 ([I-7](../spec/invariants.md#i-7-판단-호출은-하나다)).
 

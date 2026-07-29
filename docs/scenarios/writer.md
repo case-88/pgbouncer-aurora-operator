@@ -104,6 +104,20 @@ discovery가 확정한 writer가 직전에 게시된 writer와 다를 때 연다
 | `Settle/Started` | 스왑할 reader 목록 · 게시 generation         | **reader ConfigMap 게시** | —                                         |
 | `Settle/Done`    | 수렴한 generation                        | 없음                      | 게시 generation에 대한 ack 수렴 → **커서 해제**      |
 
+### 게시가 곧 전환은 아니다
+
+`RELOAD`는 새 transaction만 새 host로 보내고 기존 backend는 자연 드레인한다. **`pool_mode`가 `session`이면 그 드레인이 끝나지 않는다** — client가 연결을 끊을 때까지 server 연결이 유지되므로, 오래 사는 client는 옛 writer에 남는다.
+
+| `pool_mode` | `Switch/Started`의 조작 |
+|---|---|
+| `statement` · `transaction` | `RELOAD` |
+| `session` | `PAUSE` → `RELOAD` → `RESUME` |
+| 위 + `dropOldWriterConnections: true` | 그 사이에 선별 `KILL_CLIENT` |
+
+**기본은 끊지 않는다.** Aurora가 failover 시점에 이미 옛 writer 연결을 끊었으므로, 여기서 또 끊으면 **그 사이 새 writer로 재연결한 client까지** 끊는다 ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)).
+
+**조작이 길어져도 단계는 그대로 하나다.** Aurora가 새 writer를 이미 열었으므로 `PAUSE`와 `RESUME` 사이에 기다릴 것이 없다 — Blue/Green이 두 phase인 것은 green이 열리기를 기다리기 때문이지 조작이 길어서가 아니다.
+
 **oldWriter가 `deleting`이면 기다리지 않는다.** unhealthy가 재시작인지 삭제인지는 프로브로 구별할 수 없으므로 RDS immediate로 확인한다. 삭제라면 돌아오지 않으므로 **만료를 기다리지 않고 창을 닫는다** — 2멤버에서 writer 인스턴스를 삭제한 경우가 이것이다.
 
 **대기는 단계가 아니다.** `Switch/Done`에 머물면서 oldWriter가 목록에 다시 나타나고 health 게이트를 통과하기를 기다린다. 만료 시계의 기준은 `Switch/Done`의 `since`이며, 그것이 이미 재시작을 넘는다 — 대기 전용 phase를 두면 같은 사실을 두 번 커밋하게 된다 ([state.md](../spec/state.md)).
@@ -151,5 +165,8 @@ discovery가 확정한 writer가 직전에 게시된 writer와 다를 때 연다
 | `TestWriterChange_SecondFailoverReplacesCursor`   | 최신 사실이 이긴다                             |
 | `TestWriterChange_HoldsWhenEvidenceMissing`       | 커서를 유지한 채 아무것도 하지 않는다                  |
 | `TestWriterChange_OneStepPerTick`                 | 한 틱에 한 단계                              |
+| `TestWriterChange_SessionPoolModePauses`          | `session`이면 `RELOAD`만으로 끝내지 않는다        |
+| `TestWriterChange_KillOnlyWhenPolicySet`          | 기본은 끊지 않는다                             |
+| `TestWriterChange_KillSparesAdminConsole`         | `database = 'pgbouncer'`는 죽이지 않는다      |
 
 재시작 시험은 phase를 직접 주입하지 않는다. 실제 커밋과 게시 경계를 통과시킨다 ([gates.md](../build/gates.md)).

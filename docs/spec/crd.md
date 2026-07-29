@@ -84,12 +84,20 @@ writer/reader 고정 Service의 설정. topology 변경으로는 절대 바뀌�
 | `removeAfterMissingCount` | 3 | discovery 목록에서 연속 미관측 횟수 |
 | `removeAfterMissingSeconds` | 30 | 부재 지속 시간 |
 | `writerIsAlsoReader` | false | writer를 reader 풀에 **함께** 넣는다 |
+| `dropOldWriterConnections` | false | failover 때 기존 client 연결을 끊는다 |
+| `dropBlueConnections` | **true** | Blue/Green 때 blue 연결을 끊는다 |
 
 앞의 넷은 health 게이트, 다음 둘은 missing 게이트다. **둘 다 횟수와 시간을 AND로 묶는다.**
 
 게이트가 둘인 이유는 층이 다르기 때문이다 — health는 backend 목록에 넣고 빼는 것을, missing은 프로브 타겟으로 계속 둘지를 정한다 ([gates.md](gates.md)).
 
 `writerIsAlsoReader`는 writer가 실제 reader들과 함께 들어갈지를 정할 뿐, **읽기가 갈 곳을 가질지를 정하지 않는다.** reader 인스턴스가 없으면 옵션과 무관하게 writer를 가리킨다 ([I-11](invariants.md#i-11-reader-풀은-비지-않는다)).
+
+#### 연결 policy 둘은 기본값이 반대다
+
+`dropBlueConnections`만 **비우면 켜진 값**이라 Go에서 포인터다. 기본값이 반대인 이유는 상황이 다르기 때문이다 — Blue/Green에서는 blue를 잠그는 것이 목적 자체이고, failover에서는 Aurora가 **이미** 옛 writer 연결을 끊었다 ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)).
+
+**실제 조작은 `pool_mode`가 함께 정한다.** `session`이면 `RELOAD`만으로는 오래 사는 client가 옛 host에 남으므로 `PAUSE`-`RELOAD`-`RESUME`을 탄다. 그 값은 `spec.pgbouncer.config`에 이미 있으므로 여기서 다시 선언하지 않는다.
 
 ---
 

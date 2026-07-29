@@ -43,6 +43,10 @@
 
 `Snapshot`의 **모양**은 확정이나 **필드 목록**은 열려 있다. 필드 추가는 재작성 유발이 아니므로 필요한 배치에서 채운다.
 
+**`pool_mode`가 들어가야 한다** ([ADR 0012](decisions/0012-connection-handling-is-a-policy.md)). 역할별 override가 병합된 뒤의 값을 조립이 뽑는다 — control이 병합 규칙을 알면 그 규칙이 두 곳에 생긴다.
+
+> **pgbouncer 기본값이 `session`이다.** 사용자가 `pool_mode`를 명시하지 않으면 failover가 `PAUSE` 경로를 탄다. 그것이 옳은 기본인지, 아니면 미지정을 `transaction`으로 볼지 **정해야 한다** — 후자는 pgbouncer와 다르게 해석하는 것이라 위험하다.
+
 아직 스펙이 없어 미룬 것: **agent ack · contract version · Pod ready · Deployment image.** 업그레이드 시나리오를 쓸 때 정한다. 그때 [옛 설계 문서와 이전 구현](https://github.com/case-88/pgbouncer-aurora-operator)을 참고 자료로 본다.
 
 추가할 때는 [boundaries.md](spec/boundaries.md)의 규칙을 지킨다 — **채우는 조립과 쓰는 acceptance를 같은 배치에.**

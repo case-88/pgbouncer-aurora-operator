@@ -10826,6 +10826,26 @@ spec:
                   TopologyPolicySpec 은 사용자가 조절하는 health 게이트와 topology 옵션이다.
                   docs/spec/evidence.md
                 properties:
+                  dropBlueConnections:
+                    description: |-
+                      DropBlueConnections 는 Blue/Green 전환에서 blue 연결을 끊을지 정한다.
+                      비우면 **끊는다** — 기본값이 true 라서 bool 이 아니라 포인터다.
+
+                      blue 쓰기를 일찍 잠글수록 logical replication catch-up 이 짧아진다.
+                      끄면 catch-up 시간이 client 연결 수명에 좌우되어 창 크기를 예측할 수
+                      없게 된다. AWS JDBC/Python wrapper 의 bgDropBlueConnections 와 같은
+                      선택이다. docs/decisions/0012-connection-handling-is-a-policy.md
+                    type: boolean
+                  dropOldWriterConnections:
+                    description: |-
+                      DropOldWriterConnections 는 failover 로 writer 를 바꿀 때 기존 client
+                      연결을 끊을지 정한다. 기본은 **끊지 않음**이다.
+
+                      Aurora 가 failover 시점에 이미 옛 writer 연결을 끊으므로, 여기서 또
+                      끊으면 그 사이 새 writer 로 재연결한 client 까지 끊게 된다. 전환 완료
+                      시점의 확정성을 client 연결 보존보다 우선하는 workload 만 켠다.
+                      docs/decisions/0012-connection-handling-is-a-policy.md
+                    type: boolean
                   healthyAfterSeconds:
                     description: |-
                       HealthyAfterSeconds 는 성공 지속 시간 하한이다. 0 이면 기본값 5.
@@ -10838,6 +10858,24 @@ spec:
                     description: |-
                       HealthyThreshold 는 연속 성공 횟수다. 0 이면 기본값 2.
                       복구 판정에만 쓴다 — 이미 healthy 인 대상에는 적용하지 않는다.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  removeAfterMissingCount:
+                    description: |-
+                      RemoveAfterMissingCount 는 discovery 목록에서 연속으로 안 보인 횟수다.
+                      0 이면 기본값 3.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  removeAfterMissingSeconds:
+                    description: |-
+                      RemoveAfterMissingSeconds 는 부재 지속 시간 하한이다. 0 이면 기본값 30.
+
+                      health 게이트와 층이 다르다. health 는 backend 목록에 넣고 빼는 것을,
+                      이것은 프로브 타겟으로 계속 둘지를 정한다. 구 writer 가 강등 재시작
+                      동안 8.8~13.7 초 사라지므로 30 초면 그 안에 돌아온다.
+                      docs/spec/gates.md
                     format: int32
                     minimum: 0
                     type: integer

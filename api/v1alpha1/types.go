@@ -327,6 +327,19 @@ type TopologyPolicySpec struct {
 	// +kubebuilder:validation:Minimum=0
 	HealthyAfterSeconds int32 `json:"healthyAfterSeconds,omitempty"`
 
+	// RemoveAfterMissingCount 는 discovery 목록에서 연속으로 안 보인 횟수다.
+	// 0 이면 기본값 3.
+	// +kubebuilder:validation:Minimum=0
+	RemoveAfterMissingCount int32 `json:"removeAfterMissingCount,omitempty"`
+	// RemoveAfterMissingSeconds 는 부재 지속 시간 하한이다. 0 이면 기본값 30.
+	//
+	// health 게이트와 층이 다르다. health 는 backend 목록에 넣고 빼는 것을,
+	// 이것은 프로브 타겟으로 계속 둘지를 정한다. 구 writer 가 강등 재시작
+	// 동안 8.8~13.7 초 사라지므로 30 초면 그 안에 돌아온다.
+	// docs/spec/gates.md
+	// +kubebuilder:validation:Minimum=0
+	RemoveAfterMissingSeconds int32 `json:"removeAfterMissingSeconds,omitempty"`
+
 	// WriterIsAlsoReader 는 writer 를 실제 reader 들과 **함께** reader 풀에
 	// 넣는다.
 	//
@@ -334,6 +347,24 @@ type TopologyPolicySpec struct {
 	// 이 값과 무관하게 writer 를 가리킨다 — 호스트 없는 풀은 모든 읽기를
 	// 실패시킨다. docs/decisions/0009-reader-pool-is-never-empty.md
 	WriterIsAlsoReader bool `json:"writerIsAlsoReader,omitempty"`
+
+	// DropOldWriterConnections 는 failover 로 writer 를 바꿀 때 기존 client
+	// 연결을 끊을지 정한다. 기본은 **끊지 않음**이다.
+	//
+	// Aurora 가 failover 시점에 이미 옛 writer 연결을 끊으므로, 여기서 또
+	// 끊으면 그 사이 새 writer 로 재연결한 client 까지 끊게 된다. 전환 완료
+	// 시점의 확정성을 client 연결 보존보다 우선하는 workload 만 켠다.
+	// docs/decisions/0012-connection-handling-is-a-policy.md
+	DropOldWriterConnections bool `json:"dropOldWriterConnections,omitempty"`
+
+	// DropBlueConnections 는 Blue/Green 전환에서 blue 연결을 끊을지 정한다.
+	// 비우면 **끊는다** — 기본값이 true 라서 bool 이 아니라 포인터다.
+	//
+	// blue 쓰기를 일찍 잠글수록 logical replication catch-up 이 짧아진다.
+	// 끄면 catch-up 시간이 client 연결 수명에 좌우되어 창 크기를 예측할 수
+	// 없게 된다. AWS JDBC/Python wrapper 의 bgDropBlueConnections 와 같은
+	// 선택이다. docs/decisions/0012-connection-handling-is-a-policy.md
+	DropBlueConnections *bool `json:"dropBlueConnections,omitempty"`
 }
 
 // PgBouncerAuroraStatus 는 네 갈래로 나뉜다. 가르는 기준은 "판단에 쓰이는가"

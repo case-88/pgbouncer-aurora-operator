@@ -10,7 +10,9 @@
 
 ## 현재 상태
 
-**0단계(결정) 완료. 코드 없음.** 재작성 유발 질문은 전부 닫혔다 — [open-questions.md](../open-questions.md) 참고.
+**0단계(결정) 완료. 1단계 B-01·B-02까지 코드 있음.** 재작성 유발 질문은 닫혔고, 남은 것은 필드·숫자 수준이다 — [open-questions.md](../open-questions.md) 참고.
+
+관측 트랙(D-08)이 시나리오 도중에 끼어들어 먼저 끝났다. **시나리오를 관측 없이 쓰다 막혔기 때문이고, 그 순서가 옳았다.** Blue/Green 시나리오는 열린 채로 남아 있다.
 
 ---
 
@@ -25,6 +27,10 @@
 | D-05 | RDS 호출 예산 | [concurrency.md](../runtime/concurrency.md) · ADR 0007 | ✅ |
 | D-06 | control 경계 시그니처 | [spec/boundaries.md](../spec/boundaries.md) · ADR 0008 | ✅ |
 | D-07 | leader 범위 | 불필요 결론 — `runtime/ownership.md` 만들지 않음 | ✅ |
+| D-08 | 관측 확정 — 소스별 입출력·캐시·계획 소유 | [spec/observation.md](../spec/observation.md) · [modules/cache.md](../modules/cache.md) · [modules/control.md](../modules/control.md) | 🔶 |
+| D-09 | 전환 시 연결 처리 policy | ADR 0012 · `spec.topologyPolicy` 두 필드 | ✅ |
+
+**D-08이 🔶인 이유**: 소스별 Go 타입 5개(`DiscoveryEntry`·`HostCheck`/`Edge`·`MetadataEntry`·`RDSEntry`·`KubeEntry`)가 아직 산문이다. 그것이 못 박히면 `Snapshot`·`Decision`이 따라 확정되고 함수 스펙이 닫힌다.
 
 ---
 
