@@ -225,13 +225,17 @@ LIMIT 1;
 
 인스턴스 이름은 Blue/Green에서 바뀌고 IP는 재시작하면 바뀔 수 있지만, **`DbiResourceId`는 물리 인스턴스를 따라간다.** 이름이 옮겨 다니는 상황에서 "같은 물건인가"를 판정할 유일한 근거다.
 
+### writer는 클러스터 멤버십이 정한다
+
+`DBClusterMember.IsClusterWriter`가 참인 멤버가 writer다. **이것은 SQL discovery의 writer 권위를 대체하지 않는다** ([ADR 0003](../decisions/0003-sql-discovery-is-writer-authority.md)) — 5분 주기라 실시간 판정에 쓸 수 없고, 메타데이터를 채우는 용도다.
+
 ### 받는 것
 
 **`RDSObservation`**
 
 | 필드 | 뜻 |
 |---|---|
-| `Outcome` | `Success` \| `Busy` \| `Skipped` \| `Timeout` \| `Failed` |
+| `Outcome` | `Success` \| `Busy`(티켓 거부) \| `Skipped` \| `Timeout` \| `Failed` |
 | `ObservedAt` · `Duration` | |
 | `Err` | `Timeout`/`Failed`일 때의 사유 — **사실이지 에러가 아니다** |
 | `FromCache` | 내구 캐시에서 되살렸는가 |
@@ -241,7 +245,16 @@ LIMIT 1;
 
 데이터 필드는 `Success`일 때만 의미가 있다.
 
-**`RDSInstance`** — `Status` · `Endpoint` · `Port` · `AZ` · `DBI`
+**`RDSInstance`** — 키는 `DBInstanceIdentifier`
+
+| 필드 | 출처 |
+|---|---|
+| `Status` | `DBInstanceStatus` |
+| `Endpoint` · `Port` | `Endpoint.Address` · `Endpoint.Port` |
+| `AZ` | `AvailabilityZone` |
+| `DBI` | `DbiResourceId` |
+
+**`DBI`만 바뀌고 hostname이 그대로면 재게시하지 않는다.** 인스턴스가 물리적으로 교체됐어도 backend가 가리키는 주소가 같으면 PgBouncer가 할 일이 없다. 물리 신원 변화는 status에 기록하되 generation을 올리지 않는다.
 
 **`BlueGreenObservation`**
 
@@ -252,10 +265,29 @@ LIMIT 1;
 | `DeploymentIdentifier` | |
 | `TargetClusterIdentifier` | |
 | `TargetWriterEndpoint` · `TargetReaderEndpoint` · `TargetPort` | green 부트스트랩 좌표 |
+| `Status` | deployment 상태 |
+| `Relations` | `SwitchoverDetails`의 인스턴스 쌍 — `SourceName` · `TargetName` · `Status` |
+| `Partial` | 아래 |
+
+`SwitchoverDetails`에서 **클러스터 쌍은 건너뛴다** — 그 사실은 target 클러스터 describe가 이미 갖고 있다. 인스턴스 쌍만 남기며 ARN은 이름으로 줄인다.
+
+**한쪽이 비어 있는 것도 사실이다.** `MISSING_SOURCE`·`MISSING_TARGET`은 멤버 비대칭을 뜻하므로 지우지 않고 남긴다 ([../scenarios/bluegreen.md](../scenarios/bluegreen.md)).
+
+**`Partial`은 부분 관측 표시다.** relation이 가리키는 target 멤버가 실제 멤버 목록에 없으면 참이 된다 — 조회는 성공했지만 그림이 덜 맞춰졌다는 뜻이고, control이 그걸 알고 판단해야 한다.
+
+`Relations`는 **감사 사실일 뿐이다.** 현재 target의 역할은 target 클러스터 describe와 직접 프로브가 정한다 — `SwitchoverDetails`는 생성 시점의 정적 값이라 그 뒤 양쪽에서 failover가 나면 어긋난다.
 
 deployment는 **cluster ARN**으로 잇는다 — `Source`가 우리 클러스터 ARN인 deployment를 찾고, 그 `Target` ARN으로 green 클러스터를 조회한다.
 
 **캐시가 스스로를 신선하게 만들면 안 된다.** `FromCache=true`인 결과로 신선도 시계를 다시 찍지 않는다. 그러지 않으면 낡은 캐시가 영원히 신선해진다.
+
+### 호출 규율
+
+> 락을 기다리지 않는다. 타임아웃을 넘겨 틱을 붙들지 않는다. **낡은 캐시를 새 관측인 척 넘기지 않는다.**
+
+티켓을 못 얻으면 즉시 `Busy`로 돌아온다 ([ADR 0007](../decisions/0007-rds-central-worker-token-bucket.md)).
+
+**periodic이 실패하면 잠시 보류한다.** 곧바로 다음 주기에 다시 때리면 실패가 반복될 때 예산만 태운다.
 
 ---
 
