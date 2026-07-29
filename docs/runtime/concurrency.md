@@ -14,7 +14,7 @@
 
 표의 열을 다 채우지 못하는 주체는 만들지 않는다. 채울 수 없다는 것은 그것이 무엇을 읽고 무엇을 쓰는지 아직 모른다는 뜻이고, 그 상태로 만든 워커가 이 프로젝트를 두 번 망쳤다.
 
-- **강제 등급 목표 E2**: manager에 등록된 runnable 이름 목록이 이 표와 다르면 실패하는 테스트. `internal/layout`의 파일 목록 lock과 같은 발상이다.
+- **강제 등급 목표 E2**: manager에 등록된 runnable 이름 목록이 이 표와 다르면 실패하는 테스트. `internal/guard`의 경계 검사와 같은 발상이다.
 - 표를 고치는 것과 코드를 고치는 것은 **같은 커밋**에 들어간다. 문서를 나중에 맞추지 않는다.
 
 ---
@@ -23,15 +23,15 @@
 
 관측 소스는 **넷**이고 각자 별도 워커로 각자 주기로 돈다. 이들을 종합해 상황을 판정하는 **control 틱**이 따로 있다.
 
-`?` 는 아직 안 정한 칸이다. 추론으로 채우지 않는다.
+모든 주체는 leader에서만 돈다. 비-leader replica에서 워커가 돌면 관측이 중복되고 외부 호출이 배로 늘기 때문이다 — manager leader election에 묶인 runnable로 등록한다 ([ADR 0010](../decisions/0010-ownership-is-declared-not-claimed.md)).
 
 | # | 주체 | 기동 조건 | 주기 | 수집/읽는 것 | 쓰는 곳 | leader | 종료 조건 |
 |---|---|---|---|---|---|---|---|
-| 1 | SQL discovery | ? | **3s** (기본) | `aurora_replica_status` | 캐시 | ? | ? |
-| 2 | monitor | (1)의 타겟 지도 | **10s** 기본<br/>**1s** B/G 준비모드<br/>**100ms** failover 창 | healthy 판정 · writer 롤 · 읽기 전용 여부 · 인스턴스 이름 · IP/포트 | 캐시 | ? | ? |
-| 3 | bluegreen metadata function | `spec.discovery.bluegreen` 활성 시<br/>**Blue writer · Green writer 각각** | idle **60s**<br/>prepared **1s**<br/>window **100ms** | `get_blue_green_fast_switchover_metadata()` — endpoint · role · status · update_stamp | 캐시 | ? | ? |
+| 1 | SQL discovery | CR 관리 시작 | **3s** (기본) | `aurora_replica_status` | 캐시 | 필요 | CR 삭제 · ctx |
+| 2 | monitor | (1)의 타겟 지도 | **10s** 기본<br/>**1s** B/G 준비모드<br/>**100ms** failover 창 | healthy 판정 · writer 롤 · 읽기 전용 여부 · 인스턴스 이름 · IP/포트 | 캐시 | 필요 | missing 게이트 · CR 삭제 |
+| 3 | bluegreen metadata function | `spec.discovery.bluegreen` 활성 시<br/>**Blue writer · Green writer 각각** | idle **60s**<br/>prepared **1s**<br/>window **100ms** | `get_blue_green_fast_switchover_metadata()` — endpoint · role · status · update_stamp | 캐시 | 필요 | `bluegreen` 비활성 · CR 삭제 |
 | 4 | RDS 중앙 워커<br/>**CR별이 아님** | manager 기동 | periodic: operator 옵션<br/>+ **startup 즉시 1회**<br/>immediate: control의 명령, **같은 틱 안 동기** | 리전 벌크 describe — cluster · instance · bluegreen | 캐시 | **필요** | ctx |
-| 5 | control 틱 | 스스로 예약 | **1s** 기본 / **100ms** 고속<br/>(간격은 control이 정함) | 캐시 + CR | **CR 전부** · ConfigMap | ? | ? |
+| 5 | control 틱 | 스스로 예약 | **1s** 기본 / **100ms** 고속<br/>(간격은 control이 정함) | 캐시 + CR | **CR 전부** · ConfigMap | 필요 | CR 삭제 · ctx |
 
 **워커는 캐시에만 쓴다. CR에 쓰는 주체는 control 틱 하나다.**
 
@@ -88,26 +88,6 @@
 **보강은 동기다.** 근거가 없으면 어차피 판단할 수 없으므로 틱을 넘기지 않는다. 비동기로 하면 "요청 발사 → 결과 대기 → 도착 확인"이라는 내구 상태기계가 생기는데, 그게 옛 설계의 queue/channel/gate가 자란 자리다. 대신 **호출은 반드시 짧은 타임아웃을 갖고, 타임아웃은 "근거 없음"으로 처리한다.**
 
 **근거가 없으면 판단하지 않는다.** 모르면 현재 PgBouncer 구성을 건드리지 않는다. 다음 틱들을 돌다 보면 근거가 쌓이고 그때 맞춘다. 모든 소스에 공통이다.
-
----
-
-## 남은 질문
-
-주체와 그 사이의 경계는 정해졌다. 표의 `?` 중 아래 셋만 남았다.
-
-### (a) 근거가 일부만 없을 때
-
-writer 근거는 있고 reader 근거만 없으면 role별로 독립 판단하는가, 전체를 동결하는가. reader fallback이 writer 상태에 의존하므로 완전 독립이 아닐 수 있다. [Q5](../open-questions.md)와 같은 항목이다.
-
-### (b) 티켓의 형태
-
-4-2 발사 제한을 어떤 규칙으로 두고 어디에 기록하는가(캐시 / CR). 100ms 고속 모드에서 매 틱 쏘면 초당 10회이고, RDS throttling은 계정 단위라 한 CR의 폭주가 전체를 죽인다. **승인 게이트가 아니라 발사 예산이다** — 옛 설계의 "티켓 승인" 표현을 그대로 옮기지 않는다.
-
-### (c) leader 범위
-
-manager leader election으로 충분한가, CR별 claim/lease가 필요한가. 필요하다면 무엇을 보호하는지 적는다. **이미 덮이는 것을 CR별로 다시 하지 않는다.**
-
----
 
 ## 이전 설계에서 넘어오지 않는 것
 
