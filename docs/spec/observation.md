@@ -203,7 +203,25 @@ LIMIT 1;
 | `TargetEndpoint` · `TargetPort` | **green 클러스터 엔드포인트** |
 | `Err` | |
 
-`Status`는 `describe-blue-green-deployments`와 같은 어휘를 쓴다 — 값 목록은 아래 RDS 절에 있다.
+### `Status` 값 — RDS API와 어휘가 다르다
+
+| 값 | 뜻 | AWS wrapper 단계 |
+|---|---|---|
+| `AVAILABLE` | 배포가 준비됨 | CREATED |
+| `SWITCHOVER_INITIATED` | **스위치가 임박** | PREPARATION |
+| `SWITCHOVER_IN_PROGRESS` | 전환 중 | IN_PROGRESS |
+| `SWITCHOVER_IN_POST_PROCESSING` | **전환은 끝났고 정리 중** | POST |
+| `SWITCHOVER_COMPLETED` | 완료 | COMPLETED |
+| `SWITCHOVER_FAILED` | 실패 | — |
+
+**함수에만 있는 것**: `SWITCHOVER_INITIATED` · `SWITCHOVER_IN_POST_PROCESSING`
+**RDS API에만 있는 것**: `PROVISIONING` · `INVALID_CONFIGURATION` · `DELETING`
+
+둘은 보완적이다. **함수는 전환 구간이 세밀하고, RDS는 수명주기가 세밀하다.** 그래서 함수를 못 쓸 때 RDS로 대신하면 전환 중의 해상도를 잃는다 — 의심 경로가 거친 이유가 이것이다.
+
+`SWITCHOVER_IN_POST_PROCESSING`은 **"전환은 끝났지만 이름과 DNS가 아직"** 인 구간을 정확히 가리킨다. 완료로 읽으면 안 된다.
+
+**모르는 값은 관측하되 수명주기 판정에서 기권한다.** 값이 늘어나도 조용히 오판하지 않는다.
 
 **TARGET 행이 green 클러스터 엔드포인트를 준다.** 이것이 target 쪽 SQL discovery의 1차 부트스트랩이고, RDS API는 그 대체 경로다.
 

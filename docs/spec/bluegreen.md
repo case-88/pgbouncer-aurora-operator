@@ -34,6 +34,12 @@ FROM get_blue_green_fast_switchover_metadata('<client id>'); -- 인자는 null �
 
 **Blue writer와 Green writer 양쪽을 동시 병렬로** 쿼리한다. 함수 지원 여부가 인스턴스 단위이기 때문이다 — Blue가 미지원 버전인데 Green이 지원 버전일 수 있고, 그 반대도 가능하다. 어느 한쪽에서만 결과가 나와도 감지된다.
 
+### 상태 값은 RDS API와 다르다
+
+함수는 `SWITCHOVER_INITIATED`(임박)와 `SWITCHOVER_IN_POST_PROCESSING`(전환 후 정리)을 준다. **RDS API에는 없는 해상도**다 ([observation.md](observation.md)).
+
+그래서 함수를 못 쓰면 잃는 것이 명확하다 — "곧 시작한다"와 "끝났지만 아직 정리 중"을 구별할 수 없어진다.
+
 ### 두 가지 관측을 섞지 않는다
 
 **함수가 있는가**와 **deployment가 있는가**는 다른 질문이고 다른 방법으로 답한다.
