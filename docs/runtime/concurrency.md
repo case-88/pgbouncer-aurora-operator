@@ -27,9 +27,9 @@
 
 | # | 주체 | 기동 조건 | 주기 | 수집/읽는 것 | 쓰는 곳 | leader | 종료 조건 |
 |---|---|---|---|---|---|---|---|
-| 1 | SQL discovery | CR 관리 시작 | **3s** (기본) | `aurora_replica_status` | 캐시 | 필요 | CR 삭제 · ctx |
-| 2 | monitor | (1)의 타겟 지도 | **10s** 기본<br/>**1s** B/G 준비모드<br/>**100ms** failover 창 | healthy 판정 · writer 롤 · 읽기 전용 여부 · 인스턴스 이름 · IP/포트 | 캐시 | 필요 | missing 게이트 · CR 삭제 |
-| 3 | bluegreen metadata function | `spec.discovery.bluegreen` 활성 시<br/>**Blue writer · Green writer 각각** | idle **60s**<br/>prepared **1s**<br/>window **100ms** | `get_blue_green_fast_switchover_metadata()` — endpoint · role · status · update_stamp | 캐시 | 필요 | `bluegreen` 비활성 · CR 삭제 |
+| 1 | SQL discovery | 계획의 `SourceDiscovery`·`TargetDiscovery` | **3s** (기본) | `aurora_replica_status` | 캐시 | 필요 | 계획에서 빠짐 · CR 삭제 · ctx |
+| 2 | monitor | 계획의 구독 하나 | **10s** 기본<br/>**1s** B/G 준비모드<br/>**100ms** failover 창 | healthy 판정 · writer 롤 · 읽기 전용 여부 · 인스턴스 이름 · IP/포트 | 캐시 | 필요 | **계획에서 빠짐** → 캐시 항목도 함께 삭제 |
+| 3 | bluegreen metadata function | 계획의 `MetadataFunc`<br/>**Blue writer · Green writer 각각** | idle **60s**<br/>prepared **1s**<br/>window **100ms** | `get_blue_green_fast_switchover_metadata()` — endpoint · role · status · update_stamp | 캐시 | 필요 | 계획에서 빠짐 · CR 삭제 |
 | 4 | RDS 중앙 워커<br/>**CR별이 아님** | manager 기동 | periodic: operator 옵션<br/>+ **startup 즉시 1회**<br/>immediate: control의 명령, **같은 틱 안 동기** | 리전 벌크 describe — cluster · instance · bluegreen | 캐시 | **필요** | ctx |
 | 5 | control 틱 | 스스로 예약 | **1s** 기본 / **100ms** 고속<br/>(간격은 control이 정함) | 캐시 + CR | **CR 전부** · ConfigMap | 필요 | CR 삭제 · ctx |
 
@@ -39,7 +39,7 @@
 
 재시작을 넘어야 하는 사실(RDS 메타데이터, B/G 매핑)도 control이 쓴다. **값이 바뀌지 않으면 쓰지 않는다.**
 
-**캐시는 잠그지 않는다.** 항목별 불변 스냅샷을 원자적 참조 교체로 갱신한다 — 워커는 새 값을 만들어 참조만 바꾸고, control은 참조를 읽는다. 읽는 쪽이 쓰는 쪽을 기다리지 않는다. 항목마다 시점이 조금씩 다를 수 있으나 항목 간 원자성은 필요하지 않다(소스마다 관측 시점이 다른 것은 이미 받아들인 전제다). **어떤 경우에도 잠금 구간 안에서 I/O를 하지 않는다.**
+**캐시는 잠그지 않는다.** 항목마다 갱신자가 하나이므로 원자적 참조 교체로 끝난다 — 자료구조와 그 근거는 [modules/cache.md](../modules/cache.md)가 소유한다. 여기서 중요한 것은 **항목 간 원자성이 필요하지 않다**는 점뿐이다. 소스마다 관측 시점이 다른 것은 이미 받아들인 전제다.
 
 **4번만 CR별이 아니라 하나다.** 리전 단위 벌크 조회라 CR이 몇 개든 호출 수가 늘지 않는다. 중복 호출을 막아야 하므로 leader에서만 돈다.
 
@@ -56,7 +56,9 @@
 
 **가속은 그 CR의 워커에만 적용된다.** 모드는 CR별로 판정되고 CR별로 게시된다. 전역으로 올리면 CR 수만큼 CPU가 곱해진다 — 한 클러스터의 failover 때문에 나머지 전부가 100ms로 도는 것은 실제로 operator를 무겁게 만든다.
 
-**워커 주기는 모드에 따라 바뀔 수 있다. 모드를 판정하는 것은 워커가 아니라 control이다.** control이 준비모드를 판정해 CR에 게시하고, 워커는 게시된 값을 읽어 자기 주기를 맞춘다. 워커가 스스로 상황을 판단해 주기를 바꾸면 [I-7](../spec/invariants.md#i-7-판단-호출은-하나다)이 깨진다 — control 틱 간격을 control이 정하는 것과 같은 구조다.
+**워커 주기는 모드에 따라 바뀌고, 모드를 판정하는 것은 워커가 아니라 control이다.** control이 **관측 계획에 주기를 담아** 내보내고 코디네이터가 그 주기로 워커를 돌린다 ([modules/control.md](../modules/control.md)).
+
+**워커가 CR을 되읽어 주기를 맞추지 않는다.** 그러면 관측 계층이 판정 결과를 소비하게 되고, 그것이 옛 구현에서 코디네이터가 `status.blueGreen.phase`를 읽던 자리다. 워커가 스스로 상황을 판단해 주기를 바꾸는 것도 같은 이유로 막는다 ([I-7](../spec/invariants.md#i-7-판단-호출은-하나다)).
 
 **2번은 타겟별로 격리된 별도 워커다.** 인스턴스 하나의 지연이나 실패가 다른 인스턴스 관측을 막지 않는다. 실행 중인 monitor 워커의 개수는 (1)의 결과에 따라 변하므로, 이 표는 인스턴스마다 행을 늘리지 않고 **2번 한 행으로 유지한다.**
 

@@ -44,3 +44,4 @@
 | [0009](0009-reader-pool-is-never-empty.md) | reader 풀은 비지 않는다 | 유효 |
 | [0010](0010-ownership-is-declared-not-claimed.md) | CR과 operator의 짝은 선언한다, 경쟁하지 않는다 | 유효 |
 | [0011](0011-agent-upgrade-is-a-separate-axis.md) | agent 업그레이드는 별도 축이고, contract가 맞지 않으면 관리하지 않는다 | 유효 |
+| [0012](0012-connection-handling-is-a-policy.md) | 전환 시 기존 연결을 끊을지는 policy로 고른다 | 유효 |
