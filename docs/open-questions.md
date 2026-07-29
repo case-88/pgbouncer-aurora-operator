@@ -26,6 +26,8 @@
 
 ## 아직 정하지 않은 숫자와 세부
 
+- **`spec.agent.drain`이 아직 필요한가** — 전환 시퀀스에서 드레인 유예가 사라졌다([ADR 0012](decisions/0012-connection-handling-is-a-policy.md)). 이 필드가 Pod 종료 시 graceful shutdown을 뜻하는 것이면 남고, 전환 드레인이면 `pausePhaseTimeout`과 겹친다. **CRD 필드를 지우는 것은 호환성 문제라 확인 없이 손대지 않았다**
+
 재작성 유발이 아니다. 해당 코드를 쓸 때 정하고, 정하면 이 목록에서 지운다.
 
 | 항목 | 어디서 정하나 |
@@ -43,9 +45,7 @@
 
 `Snapshot`의 **모양**은 확정이나 **필드 목록**은 열려 있다. 필드 추가는 재작성 유발이 아니므로 필요한 배치에서 채운다.
 
-**`pool_mode`가 들어가야 한다** ([ADR 0012](decisions/0012-connection-handling-is-a-policy.md)). 역할별 override가 병합된 뒤의 값을 조립이 뽑는다 — control이 병합 규칙을 알면 그 규칙이 두 곳에 생긴다.
-
-> **pgbouncer 기본값이 `session`이다.** 사용자가 `pool_mode`를 명시하지 않으면 failover가 `PAUSE` 경로를 탄다. 그것이 옳은 기본인지, 아니면 미지정을 `transaction`으로 볼지 **정해야 한다** — 후자는 pgbouncer와 다르게 해석하는 것이라 위험하다.
+**`pool_mode`는 들어가지 않는다.** 끊을 대상을 `close_needed`가 정하므로 control이 모드를 알 필요가 없다 ([ADR 0012](decisions/0012-connection-handling-is-a-policy.md)).
 
 아직 스펙이 없어 미룬 것: **agent ack · contract version · Pod ready · Deployment image.** 업그레이드 시나리오를 쓸 때 정한다. 그때 [옛 설계 문서와 이전 구현](https://github.com/case-88/pgbouncer-aurora-operator)을 참고 자료로 본다.
 

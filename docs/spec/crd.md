@@ -99,7 +99,7 @@ writer/reader 고정 Service의 설정. topology 변경으로는 절대 바뀌�
 
 `dropBlueConnections`만 **비우면 켜진 값**이라 Go에서 포인터다. 기본값이 반대인 이유는 상황이 다르기 때문이다 — Blue/Green에서는 blue를 잠그는 것이 목적 자체이고, failover에서는 Aurora가 **이미** 옛 writer 연결을 끊었다 ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)).
 
-**실제 조작은 `pool_mode`가 함께 정한다.** `session`이면 `RELOAD`만으로는 오래 사는 client가 옛 host에 남으므로 `PAUSE`-`RELOAD`-`RESUME`을 탄다. 그 값은 `spec.pgbouncer.config`에 이미 있으므로 여기서 다시 선언하지 않는다.
+**끊을 대상은 `pool_mode`가 아니라 `close_needed`가 정한다.** `RELOAD` 뒤에도 옛 설정을 붙들고 있는 server 연결만 pgbouncer가 그렇게 표시하므로, 그 연결에 붙은 client만 골라 끊는다. `pool_mode`를 읽어 분기하면 같은 사실을 두 경로로 판정하게 된다.
 
 ---
 

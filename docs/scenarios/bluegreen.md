@@ -102,7 +102,7 @@ green 멤버가 창 중에 바뀌었다면 그것은 다음 판정의 입력이�
 
 | (phase, step) | 커밋하는 것 | 외부 동작 |
 |---|---|---|
-| `Switch/Started` | 대상 green 좌표 · 게시 generation | **`PAUSE` → 드레인 → `KILL` → `RELOAD`** |
+| `Switch/Started` | 대상 green 좌표 · 게시 generation | **`PAUSE` → `RELOAD` → (옵션) `KILL_CLIENT`** |
 | `Switch/Done` | 수렴한 generation | 없음 |
 | `Resume/Started` | 게시 generation | **`RESUME`** |
 | `Resume/Done` | 수렴한 generation | 없음 |
@@ -111,15 +111,21 @@ green 멤버가 창 중에 바뀌었다면 그것은 다음 판정의 입력이�
 
 `Prepare`는 커서가 아니라 **모드**다. deployment가 있으면 폴링이 올라가고 그 상태로 며칠도 대기한다.
 
+**대기는 단계가 아니다** ([../spec/state.md](../spec/state.md)). `Switch/Done`에 머물며 green 개방을, `Resume/Done`에 머물며 표준명 복귀를 기다린다. 각 대기의 기준 시계는 그 `Done`의 `since`다.
+
+### `RELOAD`는 `PAUSE` 직후여야 한다
+
+`PAUSE` 동안 client 요청은 끊기지 않고 **큐에 쌓인다.** 그 큐가 어느 host를 향할지는 `RELOAD` 시점에 정해지므로, `RELOAD`를 늦추면 그동안 쌓인 요청이 **옛 host를 향한 큐**가 된다.
+
+그래서 드레인 유예나 `KILL`을 앞에 두지 않는다. `PAUSE`가 이미 진행 중 작업의 완료를 기다리므로 별도 유예는 같은 대기를 두 번 만들 뿐이다.
+
 ### `KILL`이 기본인 이유
 
 failover와 정반대다. 거기서는 Aurora가 이미 연결을 끊었지만, 여기서는 **아무도 끊지 않았고 blue를 잠그는 것이 목적 자체다.** blue 쓰기를 일찍 잠글수록 logical replication catch-up이 짧아진다.
 
-끄면(`dropBlueConnections: false`) catch-up 시간이 **client 연결 수명에 좌우되어** 창 크기를 예측할 수 없다. 그래도 연결 보존이 더 중요한 workload를 위해 옵션으로 둔다 ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)).
+끄면(`dropBlueConnections: false`) catch-up 시간이 **client 연결 수명에 좌우되어** 창 크기를 예측할 수 없다. 그래도 `PAUSE`-`RELOAD`-`RESUME`만으로 전환은 성립하므로 옵션으로 둔다 ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)).
 
-`KILL`은 선별적이다 — `SHOW CLIENTS`에서 `state='active' AND database <> 'pgbouncer'`인 것만 `KILL_CLIENT`한다. **admin 콘솔을 끊으면 이어서 `RESUME`을 보낼 손이 없어진다.**
-
-**대기는 단계가 아니다** ([../spec/state.md](../spec/state.md)). `Switch/Done`에 머물며 green 개방을, `Resume/Done`에 머물며 표준명 복귀를 기다린다. 각 대기의 기준 시계는 그 `Done`의 `since`다.
+`KILL`은 선별적이다. `RELOAD` 뒤에 `close_needed = 1`인 server 연결을 찾고, 거기 붙은 client 중 `state='active' AND database <> 'pgbouncer'`인 것만 `KILL_CLIENT`한다. **admin 콘솔을 끊으면 이어서 `RESUME`을 보낼 손이 없어진다.**
 
 ### `Settle`에 `PAUSE`가 없는 이유
 
@@ -146,8 +152,8 @@ failover와 정반대다. 거기서는 Aurora가 이미 연결을 끊었지만, 
 
 | | 조작 | 커밋 |
 |---|---|---|
-| **두방** — 진행 중에 잡음 | `PAUSE`-드레인-`KILL`-`RELOAD` … `RESUME` | `Switch` → `Resume` → `Settle` |
-| **한방** — 이미 끝난 뒤 | `PAUSE`-드레인-`KILL`-`RELOAD`-`RESUME` 한 번에 | `Switch` → `Settle` |
+| **두방** — 진행 중에 잡음 | `PAUSE`-`RELOAD`-`KILL` … `RESUME` | `Switch` → `Resume` → `Settle` |
+| **한방** — 이미 끝난 뒤 | `PAUSE`-`RELOAD`-`KILL`-`RESUME` 한 번에 | `Switch` → `Settle` |
 
 한방에 `Resume`이 없는 이유는 기다릴 것이 없기 때문이다. 이미 green이 열려 있다.
 
@@ -253,8 +259,7 @@ blue와 green의 멤버 수는 다를 수 있다(사용자가 스위치 전 gree
 ## 미확정
 
 - **한방의 조작이 `RELOAD`만으로 충분한지** — 이름이 이미 green을 가리키므로 새 연결은 저절로 옳게 간다. 다만 기존 server 연결이 폐기될 blue IP를 붙들고 있을 수 있어 `KILL`이 필요한지 확인해야 한다
-- **agent 조작 절차의 상세** — 드레인 유예와 T1/T2 데드라인. `KILL_CLIENT` 대 bare `KILL`은 닫혔다 ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)). B/G 전용이 아니라 모든 게시에 공통이므로 `spec/agent.md`가 소유해야 한다
-- **`PAUSE`가 안 끝날 때** — `session` mode에서 `dropBlueConnections: false`이면 client가 스스로 끊을 때까지 드레인이 안 끝난다. 데드라인에 걸렸을 때 끊고 갈지, 창을 포기할지 정해야 한다
+- **agent 조작 절차의 상세** — `pausePhaseTimeout` 에 걸렸을 때 끊고 갈지 창을 포기할지. 조작 순서와 `KILL` 선별 기준은 닫혔다 ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)). B/G 전용이 아니라 모든 게시에 공통이므로 `spec/agent.md`가 소유해야 한다
 - **`RESUME` 포기 조건** — green writer가 끝내 열리지 않을 때 대기자를 언제 에러로 전환하는지
 - **메타데이터 함수의 두 번의 단절** — 전환 중 조회 실패, 완료 후 함수 무효. 그 부재를 무엇으로 읽을지
 - **연쇄 스위치오버** — 창 중에 또 다른 B/G가 시작되는 경우
