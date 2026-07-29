@@ -88,6 +88,16 @@ green 멤버가 창 중에 바뀌었다면 그것은 다음 판정의 입력이�
 
 ---
 
+## 창은 `SWITCHOVER_IN_PROGRESS`에서 연다
+
+메타데이터 함수는 `SWITCHOVER_INITIATED`(임박)도 보여 주지만 **`SWITCHOVER_IN_PROGRESS`를 트리거로 삼는다.** RDS 경로도 같은 값을 본다.
+
+`INITIATED`는 스위치 명령 직후에 뜬다. 실측으로 blue 쓰기가 잠기는 것은 **+8.6초**이므로, `INITIATED`에서 `PAUSE`하면 실제 쓰기 공백(2.6초)보다 훨씬 긴 시간을 막게 된다.
+
+`INITIATED`는 관측하되 창을 열지 않는다 — 곧 온다는 예고이므로 폴링을 올릴 근거는 된다.
+
+---
+
 ## 단계
 
 | (phase, step) | 커밋하는 것 | 외부 동작 |
