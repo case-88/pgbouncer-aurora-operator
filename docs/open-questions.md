@@ -26,7 +26,6 @@
 
 ## 아직 정하지 않은 숫자와 세부
 
-- **`spec.agent.drain`이 아직 필요한가** — 전환 시퀀스에서 드레인 유예가 사라졌다([ADR 0012](decisions/0012-connection-handling-is-a-policy.md)). 이 필드가 Pod 종료 시 graceful shutdown을 뜻하는 것이면 남고, 전환 드레인이면 `pausePhaseTimeout`과 겹친다. **CRD 필드를 지우는 것은 호환성 문제라 확인 없이 손대지 않았다**
 
 재작성 유발이 아니다. 해당 코드를 쓸 때 정하고, 정하면 이 목록에서 지운다.
 

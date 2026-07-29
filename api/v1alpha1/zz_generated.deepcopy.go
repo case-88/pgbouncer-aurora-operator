@@ -17,7 +17,6 @@ import (
 func (in *AgentSpec) DeepCopyInto(out *AgentSpec) {
 	*out = *in
 	in.Resources.DeepCopyInto(&out.Resources)
-	out.Drain = in.Drain
 	out.PausePhaseTimeout = in.PausePhaseTimeout
 	out.PodReclaimTimeout = in.PodReclaimTimeout
 }

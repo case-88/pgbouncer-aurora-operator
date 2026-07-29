@@ -46,10 +46,13 @@ spec:
               플래그다 — 클러스터마다 다른 값만 CR 필드다. docs/spec/operator.md
             properties:
               agent:
-                description: AgentSpec 은 config-agent 와 그 업그레이드 정책을 정한다.
+                description: |-
+                  AgentSpec 은 config-agent 와 그 업그레이드 정책을 정한다.
+
+                  드레인 유예 필드는 없다. 끊기로 한 연결은 RELOAD 직후 즉시 끊는다 — 유예를
+                  두면 PAUSE 가 이미 하는 대기를 한 번 더 만든다.
+                  docs/decisions/0012-connection-handling-is-a-policy.md
                 properties:
-                  drain:
-                    type: string
                   image:
                     description: Image 를 비우면 operator 가 자기 이미지에 맞춘다.
                     type: string

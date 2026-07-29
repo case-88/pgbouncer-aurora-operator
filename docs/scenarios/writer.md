@@ -111,14 +111,15 @@ discovery가 확정한 writer가 직전에 게시된 writer와 다를 때 연다
 ```text
 Switch/Started  →  RELOAD
                    dropOldWriterConnections 이면 이어서
-                     SHOW SERVERS  →  close_needed = 1 인 ptr
-                     SHOW CLIENTS  →  link ∈ 위  AND  state='active'  AND  database <> 'pgbouncer'
-                     KILL_CLIENT
+                     SHOW SERVERS  →  close_needed = 1 인 행의 link ( = client 의 ptr )
+                     그 client 들에 KILL_CLIENT
 ```
 
 **기본은 끊지 않는다.** Aurora가 failover 시점에 이미 옛 writer 연결을 끊었으므로, 여기서 또 끊으면 **그 사이 새 writer로 재연결한 client까지** 끊는다 ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)).
 
 **`pool_mode`를 보지 않는다.** `close_needed`가 이미 그 사실을 담고 있다 — 긴 트랜잭션이든 오래 사는 session이든 같은 플래그로 드러난다.
+
+**server에서 client 방향으로 찾는다.** admin 콘솔 client는 backend 연결을 갖지 않으므로 이 방향에서는 **아예 나타나지 않는다** ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)).
 
 **`PAUSE`가 없다.** Aurora가 이미 옛 writer 연결을 끊었으므로 막을 것이 없다. Blue/Green이 `PAUSE`로 감싸는 것은 아무도 안 끊은 blue를 **우리가** 잠가야 하기 때문이다.
 

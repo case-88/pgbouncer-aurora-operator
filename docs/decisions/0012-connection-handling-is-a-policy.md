@@ -36,14 +36,24 @@ host를 바꾸는 방법은 둘이다.
 
 ```text
 ① RELOAD
-② SHOW SERVERS  →  close_needed = 1 인 행의 ptr 집합
-③ SHOW CLIENTS  →  link ∈ ②  AND  state = 'active'  AND  database <> 'pgbouncer'
-④ ③ 의 client 에 KILL_CLIENT
+② SHOW SERVERS  →  close_needed = 1 인 행의 link
+                     ( = 그 server 를 붙들고 있는 client 의 ptr )
+③ 그 client 들에 KILL_CLIENT
 ```
 
-**server 쪽을 먼저 좁힌다.** `close_needed = 1`이 곧 *"`RELOAD` 뒤에도 옛 설정을 붙들고 있는 연결"*의 정확한 정의이고, 그 집합은 전체 client 목록보다 훨씬 작다.
+`link`는 양방향이다 — `SHOW CLIENTS.link`가 상대 server의 `ptr`이고, `SHOW SERVERS.link`가 상대 client의 `ptr`이다. **server 쪽에서 출발한다.**
 
-`pgbouncer` 데이터베이스는 admin 콘솔이다. 그것까지 끊으면 **agent가 이어서 `RESUME`을 보낼 손을 자른다.**
+| | server → client | client → server |
+|---|---|---|
+| 조회 | `SHOW SERVERS` 한 번 | `SHOW SERVERS` + `SHOW CLIENTS` |
+| 집합 크기 | `close_needed`만 | 전체 client를 훑어 걸러야 한다 |
+| admin 콘솔 | **구조적으로 제외** | `database <> 'pgbouncer'`로 걸러야 한다 |
+
+세 번째 줄이 핵심이다. **admin 콘솔 client는 backend server 연결을 갖지 않으므로** `SHOW SERVERS`에서 출발하면 애초에 나타나지 않는다. 그것까지 끊으면 agent가 이어서 `RESUME`을 보낼 손을 자르는데, 방향을 이렇게 잡으면 **실수할 자리 자체가 없다.**
+
+`state = 'active'`도 마찬가지로 거의 구조적이다. `close_needed`가 붙은 server는 풀로 반환되는 즉시 닫히므로, **`link`가 남아 있다는 것이 곧 client가 아직 붙들고 있다는 뜻**이다.
+
+> `KILL_CLIENT`의 인자가 `ptr` 그대로인지 다른 식별자인지 **확인하지 않았다.** `ptr`이면 위 세 줄로 끝나고, 아니면 ②의 `link` 집합으로 `SHOW CLIENTS`를 한 번 더 조회해 식별자를 얻어야 한다. 그때도 방향은 그대로다.
 
 ### `pool_mode`를 보지 않는다
 
@@ -54,7 +64,7 @@ host를 바꾸는 방법은 둘이다.
 | 대안 | 기각 이유 |
 |---|---|
 | `pool_mode`로 조작을 분기 | `close_needed`가 이미 아는 사실을 다시 판정한다. 게다가 조립이 역할별 override를 **병합한 뒤의** `pool_mode`를 읽어야 하므로, 병합 규칙이 apply와 조립 두 곳에 생긴다 |
-| `SHOW CLIENTS`를 먼저 조회 | 대부분의 client는 `close_needed`와 무관하다. **큰 쪽을 먼저 훑고 작은 쪽으로 거르는 것은 순서가 거꾸로다** |
+| client → server 방향으로 매핑 | `link`는 양방향이라 둘 다 되지만, 전체 client를 훑어 걸러야 하고 **admin 콘솔을 필터로 막아야 한다.** server에서 출발하면 그것이 구조적으로 제외된다 |
 | `RELOAD`를 `KILL` 뒤에 | `PAUSE` 동안 쌓인 요청이 옛 host를 향해 큐에 들어간다. 끊어 놓고 잘못된 곳으로 보내는 셈이다 |
 | 드레인 유예를 두고 그 뒤 `KILL` | `PAUSE`가 이미 진행 중 작업의 완료를 기다린다. 별도 유예는 같은 대기를 두 번 만든다 |
 | bare `KILL` | 그 데이터베이스의 모든 연결을 끊는다. admin 콘솔이 포함되면 `RESUME`을 보낼 수 없다 |

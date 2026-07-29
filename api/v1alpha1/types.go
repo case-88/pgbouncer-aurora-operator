@@ -97,6 +97,10 @@ type BlueGreenSpec struct {
 }
 
 // AgentSpec 은 config-agent 와 그 업그레이드 정책을 정한다.
+//
+// 드레인 유예 필드는 없다. 끊기로 한 연결은 RELOAD 직후 즉시 끊는다 — 유예를
+// 두면 PAUSE 가 이미 하는 대기를 한 번 더 만든다.
+// docs/decisions/0012-connection-handling-is-a-policy.md
 type AgentSpec struct {
 	// Image 를 비우면 operator 가 자기 이미지에 맞춘다.
 	Image string `json:"image,omitempty"`
@@ -118,7 +122,6 @@ type AgentSpec struct {
 	// 프로세스 시작 시에만 허가한다.
 	UpgradeWindow string `json:"upgradeWindow,omitempty"`
 
-	Drain             metav1.Duration `json:"drain,omitempty"`
 	PausePhaseTimeout metav1.Duration `json:"pausePhaseTimeout,omitempty"`
 	PodReclaimTimeout metav1.Duration `json:"podReclaimTimeout,omitempty"`
 }

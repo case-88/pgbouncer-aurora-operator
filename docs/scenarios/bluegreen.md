@@ -125,7 +125,7 @@ failover와 정반대다. 거기서는 Aurora가 이미 연결을 끊었지만, 
 
 끄면(`dropBlueConnections: false`) catch-up 시간이 **client 연결 수명에 좌우되어** 창 크기를 예측할 수 없다. 그래도 `PAUSE`-`RELOAD`-`RESUME`만으로 전환은 성립하므로 옵션으로 둔다 ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)).
 
-`KILL`은 선별적이다. `RELOAD` 뒤에 `close_needed = 1`인 server 연결을 찾고, 거기 붙은 client 중 `state='active' AND database <> 'pgbouncer'`인 것만 `KILL_CLIENT`한다. **admin 콘솔을 끊으면 이어서 `RESUME`을 보낼 손이 없어진다.**
+`KILL`은 선별적이다. `RELOAD` 뒤에 `close_needed = 1`인 server 행을 찾고, 그 행의 `link`가 가리키는 client를 `KILL_CLIENT`한다. **server에서 출발하므로 admin 콘솔은 나타나지 않는다** — 그것까지 끊으면 이어서 `RESUME`을 보낼 손이 없어진다 ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)).
 
 ### `Settle`에 `PAUSE`가 없는 이유
 

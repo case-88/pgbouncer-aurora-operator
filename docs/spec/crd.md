@@ -56,7 +56,7 @@ Blue/Green 감지를 켜고 끈다. **꺼도 전환 자체는 된다** — write
 | `logFormat` | `plain` \| `json` |
 | `upgradePolicy` | `none` \| `rollout` \| `smart` ([ADR 0011](../decisions/0011-agent-upgrade-is-a-separate-axis.md)) |
 | `upgradeWindow` | cron 표현식. 각 발생이 새 이미지 캠페인을 허가한다. 이미 허가된 캠페인을 중단시키지는 않는다. 비우면 프로세스 시작 시에만 허가 |
-| `drain` · `pausePhaseTimeout` · `podReclaimTimeout` | 적용 시 드레인·PAUSE·Pod 회수 상한 |
+| `pausePhaseTimeout` · `podReclaimTimeout` | PAUSE·Pod 회수 상한. **드레인 유예는 없다** — 끊기로 한 연결은 `RELOAD` 직후 즉시 끊는다 ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)) |
 
 ### pgbouncer
 
