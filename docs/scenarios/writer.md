@@ -104,6 +104,8 @@ discovery가 확정한 writer가 직전에 게시된 writer와 다를 때 연다
 | `Settle/Started` | 스왑할 reader 목록 · 게시 generation         | **reader ConfigMap 게시** | —                                         |
 | `Settle/Done`    | 수렴한 generation                        | 없음                      | 게시 generation에 대한 ack 수렴 → **커서 해제**      |
 
+**oldWriter가 `deleting`이면 기다리지 않는다.** unhealthy가 재시작인지 삭제인지는 프로브로 구별할 수 없으므로 RDS immediate로 확인한다. 삭제라면 돌아오지 않으므로 **만료를 기다리지 않고 창을 닫는다** — 2멤버에서 writer 인스턴스를 삭제한 경우가 이것이다.
+
 **대기는 단계가 아니다.** `Switch/Done`에 머물면서 oldWriter가 목록에 다시 나타나고 health 게이트를 통과하기를 기다린다. 만료 시계의 기준은 `Switch/Done`의 `since`이며, 그것이 이미 재시작을 넘는다 — 대기 전용 phase를 두면 같은 사실을 두 번 커밋하게 된다 ([state.md](../spec/state.md)).
 
 운영자에게 보이는 "대기 중"은 표시의 일이다. `report`와 로그가 맡는다.
