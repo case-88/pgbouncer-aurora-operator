@@ -26,7 +26,35 @@
   워커 ──→ 캐시 ──→ 조립          agent ──→ contract 만
 ```
 
-`Snapshot`과 `Decision`은 **control이 소유**한다. 조립이 observe 쪽 타입을 소유하면 control이 그것을 import하게 되고, 그러면 client 의존이 따라 들어온다.
+### 타입은 어느 쪽이 소유하는가
+
+```text
+observe 소유                     ──조립(번역)──▶     control 소유
+HostCheck · Edge · Level                            Snapshot
+*Entry · Cache · rawObservations                    Decision
+                                                    ObservationPlan
+                                ◀──계획──           DirectSubscription · SubscriptionKey
+```
+
+**observe가 control을 import한다. 반대는 없다.** 방향이 하나여야 control에 client 의존이 안 따라 들어온다.
+
+그래서 `SubscriptionKey`도 **control 소유**다. 계획에 실려 나가는 값이므로 observe 쪽에 두면 control이 observe를 import하게 된다. 캐시는 그 키를 받아서 쓴다.
+
+반대로 `HostCheck`는 observe 소유다. 순수 구조체라 control이 import해도 컴파일은 되지만, 그 순간 형제 패키지 의존이 생기고 다음 필드가 client 타입일 때 막을 근거가 없어진다.
+
+### 번역은 두 곳에서만 한다
+
+> 바깥 세계의 모양과 control의 모양 사이를 옮기는 곳은 **조립(관측 입구)과 apply(적용 출구) 둘뿐이다.**
+
+```text
+SQL · RDS · k8s  ──▶  *Entry  ──조립──▶  Snapshot
+                                          │
+                                       Decision  ──apply──▶  CR · ConfigMap
+```
+
+조립이 `HostCheck`·`Edge`를 control이 정의한 모양으로 옮기고, apply가 `Decision`을 클러스터 리소스로 옮긴다. **그 사이 어디에도 변환이 없다.**
+
+셋째 번역 지점이 생기면 control의 모양이 바깥 모양을 따라가기 시작한다 — 필드 하나를 추가할 때 "관측이 이렇게 주니까"가 이유가 되고, 그때부터 판단이 소스의 사정에 묶인다.
 
 ---
 

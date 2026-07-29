@@ -12,27 +12,29 @@
 
 ## 스토어는 다섯이다
 
-| 스토어 | 키 | 쓰는 이 | 주기 |
-|---|---|---|---|
-| `discovery` | CR | 그 CR의 discovery 워커 | 3s |
-| `probe` | **구독 키** `{CR, lane, member, coordinate}` | 그 구독의 monitor 워커 | 10s · 1s · 100ms |
-| `metadata` | CR | 그 CR의 B/G 워커 | 60s · 1s · 100ms |
-| `rds` | **없음 — 전역 하나** | RDS 중앙 워커 | 5분 + immediate |
-| `kube` | CR | informer | watch |
+| 스토어 | 키 | 항목 | 갱신자 | 주기 |
+|---|---|---|---|---|
+| `discovery` | CR | `DiscoveryEntry` | 그 CR의 discovery 워커 | 3s |
+| `probe` | **구독 키** `{CR, lane, member, coordinate}` | `ProbeEntry` | 그 구독의 monitor 워커 | 10s · 1s · 100ms |
+| `metadata` | CR | `MetadataEntry` | 그 CR의 B/G 워커 | 60s · 1s · 100ms |
+| `rds` | **없음 — 전역 하나** | `RDSEntry` | RDS 중앙 워커 | 5분 + immediate |
+| `kube` | CR | `KubeEntry` | informer | watch |
 
 `rds`만 CR별이 아니다. 리전 벌크 조회라 CR이 몇 개든 결과가 하나이기 때문이다 ([ADR 0007](../decisions/0007-rds-central-worker-token-bucket.md)).
 
+**항목의 필드는 [../spec/observation.md](../spec/observation.md)가 정한다** — 소스가 무엇을 돌려주는지와 같은 자리에 있어야 어긋나지 않는다. 이 문서는 아래 `ProbeEntry`만 직접 다룬다. 그것만 원시 결과가 아니라 **누적**을 들기 때문이다.
+
 ---
 
-## 항목마다 쓰는 이가 정확히 하나다
+## 항목마다 갱신자가 정확히 하나다
 
 > **어떤 캐시 항목도 두 goroutine이 쓰지 않는다.**
 
-이 문서 전체가 이 한 줄 위에 서 있다. 위 표의 **키 설계가 그것을 만든다** — 구독 하나에 워커 하나이므로 구독 키가 곧 writer의 이름이다.
+이 문서 전체가 이 한 줄 위에 서 있다. 위 표의 **키 설계가 그것을 만든다** — 구독 하나에 워커 하나이므로 구독 키가 곧 갱신자의 이름이다.
 
-읽는 쪽은 **조립 하나**뿐이고 틱마다 한 번 읽는다.
+읽는 쪽은 **조립 하나**뿐이고 틱마다 한 번 읽는다. 갱신자가 하나이고 읽는 쪽이 하나이면 남는 경합은 그 둘 사이뿐이고, 그것은 원자적 참조 교체 하나로 끝난다.
 
-writer가 하나이고 reader가 하나이면 남는 경합은 그 둘 사이뿐이고, 그것은 원자적 참조 교체 하나로 끝난다.
+> **`writer`·`reader`는 Aurora 역할에만 쓴다.** 동시성 문맥에서는 `갱신자`·`읽는 쪽`이라 부른다 — 이 프로젝트에서 그 두 단어는 이미 예약되어 있다.
 
 ### 그래서 잠그지 않는다
 
@@ -55,27 +57,34 @@ writer가 하나이고 reader가 하나이면 남는 경합은 그 둘 사이뿐
 type ProbeEntry struct {
     Key        SubscriptionKey
     Level      Level     // 지금 어떤 상태이고 얼마나 그러했는가
-    Edges      []Edge    // 60초치 전이
+    Edges      []Edge    // 60초치 완료 샘플
     StartedAt  time.Time
     ObservedAt time.Time
 }
 
 type Level struct {
-    Check HostCheck
-    Since time.Time  // 이 상태가 시작된 시각
-    Count int        // 이 상태로 연속 관측된 횟수
+    Check HostCheck   // 마지막 프로브의 원시 결과
+    Since time.Time   // 이 상태가 시작된 시각
+    Count int         // 이 상태로 연속 관측된 샘플 수
 }
 ```
+
+**`Level`은 "지금 값"의 뷰다.** `Edge`가 완료된 샘플 하나하나의 스트림이라면 `Level`은 그것을 접은 요약이다 ([../spec/observation.md](../spec/observation.md)).
 
 **`Since`와 `Count`가 게이트의 두 입력이다.** 게이트는 "연속 N회 AND M초"이므로 ([../spec/gates.md](../spec/gates.md)), 그 둘만 있으면 임계값 비교는 어디서든 할 수 있다.
 
 워커가 하는 일은 이것뿐이다.
 
 ```text
-결과가 이전과 같은 상태  →  Count++
-                 다르면  →  Since·Count 리셋 + Edge 하나 push
-언제나                   →  60초 넘은 Edge 잘라내기
+결과가 도착할 때마다      →  Edge 하나 push
+        이전과 같은 상태  →  Count++
+        다른 상태         →  Since·Count 리셋
+언제나                    →  60초 넘은 Edge 잘라내기
 ```
+
+**엣지는 전이가 아니라 샘플이다.** 전이만 쌓으면 "10초째 계속 healthy"를 셀 수 없고, 카운터가 틱 주기에 좌우된다.
+
+**그래서 `Level`이 `Edges`의 중복이 아니다.** 엣지는 60초까지만 보지만 `Level.Since`는 5분째 이어지는 상태도 그대로 안다.
 
 **임계값과 비교하지 않는다.** 그것은 control의 일이다 ([I-7](../spec/invariants.md#i-7-판단-호출은-하나다)).
 
