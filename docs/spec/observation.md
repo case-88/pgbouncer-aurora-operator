@@ -231,12 +231,37 @@ LIMIT 1;
 
 ## RDS API
 
-세 가지를 부른다. **리전 벌크로 한 번에** 돌며, 페이지네이션이 있다.
+**"세 개를 부른다"가 아니라 체인이다.** 앞 호출의 결과가 다음 호출의 인자가 된다.
 
-| API | 쓰는 필드 |
+### 평상시 — 두 호출
+
+```text
+DescribeDBClusters      filter db-cluster-id = spec.discovery.clusterName
+  └─ DescribeDBInstances  filter db-cluster-id = 그 클러스터 이름
+```
+
+### Blue/Green — 세 호출
+
+메타데이터 함수를 못 쓸 때 이 경로가 좌표를 만든다.
+
+```text
+DescribeBlueGreenDeployments   filter source = 우리 클러스터 ARN
+  └─ DescribeDBClusters          target(과 source) ARN 으로
+       └─ DescribeDBInstances      그 클러스터 이름으로
+```
+
+**한 주기에 최대 다섯 호출**이 된다 — core 둘 + Blue/Green 셋. [ADR 0007](../decisions/0007-rds-central-worker-token-bucket.md)이 "필요한 장수를 한꺼번에 확보한다"고 한 것이 이 숫자다. 중간에 토큰이 떨어지면 반쪽 그림이 남는다.
+
+`db-cluster-id` 필터는 **값을 여러 개 받는다.** 관리 중인 클러스터 식별자를 한 필터에 묶으면 CR이 몇 개든 core 호출은 둘이다.
+
+페이지네이션은 `Marker` + `MaxRecords`(100)로 돈다. **페이지가 여러 장이어도 한 관측이다** — 토큰은 체인 단계 수로 센다.
+
+### 쓰는 필드
+
+| API | 필드 |
 |---|---|
-| `DescribeDBClusters` | `DBClusterArn` · `DBClusterIdentifier` · `Endpoint`(writer) · `ReaderEndpoint` · `Port` |
-| `DescribeDBInstances` | `DBClusterIdentifier`(묶는 키) · `Status` · `Endpoint` · `Port` · `AvailabilityZone` · **`DbiResourceId`** |
+| `DescribeDBClusters` | `DBClusterArn` · `DBClusterIdentifier` · `Endpoint`(writer) · `ReaderEndpoint` · `Port` · `DBClusterMembers[].IsClusterWriter` |
+| `DescribeDBInstances` | `DBClusterIdentifier`(묶는 키) · `DBInstanceIdentifier` · `DBInstanceStatus` · `DBInstanceClass` · `Endpoint.Address` · `Endpoint.Port` · `AvailabilityZone` · **`DbiResourceId`** |
 | `DescribeBlueGreenDeployments` | `BlueGreenDeploymentIdentifier` · `Source`(ARN) · `Target`(ARN) · `Status` · `SwitchoverDetails[]` |
 
 ### 상태 값
@@ -289,7 +314,8 @@ LIMIT 1;
 
 | 필드 | 출처 |
 |---|---|
-| `Status` | `DBInstanceStatus` — 우리가 쓰는 값은 `available`과 **`deleting`** 이다. SDK가 enum으로 고정하지 않은 열린 집합이므로 아는 값만 판정하고 나머지는 그대로 보관한다 |
+| `Status` | `DBInstanceStatus` — **판정에 쓰는 값은 `deleting` 하나뿐이다.** 나머지는 수십 가지라 보지 않고 그대로 보관만 한다 |
+| `Class` | `DBInstanceClass` (예: `db.t3.medium`) |
 | `Endpoint` · `Port` | `Endpoint.Address` · `Endpoint.Port` |
 | `AZ` | `AvailabilityZone` |
 | `DBI` | `DbiResourceId` |
