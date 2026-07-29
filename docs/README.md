@@ -71,7 +71,7 @@
 | [runtime/concurrency.md](runtime/concurrency.md) | 규범 | 어떤 실행 주체가 존재해도 되는가? | 거의 불변 | 150 |
 | [scenarios/writer.md](scenarios/writer.md) | 명세 | writer가 바뀌면 무엇이 일어나야 하는가? | 요구사항 변경 시 | 200 |
 | [scenarios/reader.md](scenarios/reader.md) | 명세 | reader 목록에 무엇이 들어가는가? | 요구사항 변경 시 | 200 |
-| [scenarios/bluegreen.md](scenarios/bluegreen.md) | 명세 | Blue/Green 전환 중 무엇이 일어나야 하는가? | 요구사항 변경 시 | 200 |
+| [scenarios/bluegreen.md](scenarios/bluegreen.md) | 명세 | Blue/Green 전환 중 무엇이 일어나야 하는가? | 요구사항 변경 시 | **없음** |
 | [modules/observe.md](modules/observe.md) | 설계 | 관측 워커 집합을 무엇이 정하는가? | 리팩터링 시 | 150 |
 | [decisions/](decisions/README.md)`NNNN-*.md` | ADR | 왜 그렇게 정했는가? | **영구, 수정 금지** | 100 |
 | [build/gates.md](build/gates.md) | 작업 | 배치를 시작·종료해도 되는가? | 방식이 바뀌면 교체 | 150 |
@@ -89,6 +89,8 @@
 | `scenarios/upgrade.md` | agent 업그레이드가 어떻게 진행되는가? | 그 판정을 쓸 때 |
 
 상한을 넘으면 분량 문제가 아니라 **장르가 섞인 것**이다. 쪼개기 전에 무엇이 섞였는지 먼저 본다.
+
+예외는 `scenarios/bluegreen.md` 하나다. 다른 시나리오를 다 합친 것보다 경우의 수가 많고, **줄이려다 놓친 조건이 실제로 사고를 냈다.** 상한을 두면 그 압력이 다시 생긴다.
 
 `scenarios/<x>.md` 는 `internal/control/<x>.go` 와 acceptance 테스트 묶음에 1:1로 대응한다 (E3). 커서를 갖는 전환뿐 아니라 `reader` 처럼 계산만 하는 판정도 같은 규칙을 따른다.
 

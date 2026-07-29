@@ -94,13 +94,15 @@ reader 인스턴스가 하나도 남지 않아도 목록은 비지 않는다. �
 
 **zone aware / filter** — AZ별로 reader 워크로드가 여러 벌 생기고, 각 벌의 host 목록에는 그 AZ의 인스턴스만 넣는다. 인스턴스의 AZ를 알아야 하므로 RDS 관측이 필요하고, 캐시에 없으면 immediate 호출을 요청하게 된다.
 
+**이 기능이 들어오면 워크로드가 둘이 아니게 된다.** [ADR 0001](../decisions/0001-fixed-two-dataplanes.md)은 그 시점까지만 유효하며 상태 줄에 그렇게 적혀 있다. 그때 supersede 하는 ADR을 쓴다.
+
 경로는 이미 있다. control이 Decision에 "RDS 근거 필요"를 담고 같은 틱 안에서 동기로 받는다 ([ADR 0004](../decisions/0004-workers-observe-tick-decides.md)). **계산이 무거워지는 것이지 전환이 생기는 것이 아니므로, 그때도 커서는 필요 없다.**
 
 ---
 
 ## 미확정
 
-- **zone aware가 워크로드 개수를 바꾼다** — AZ별로 reader가 여러 벌 생기면 "고정 두 개의 data plane"([ADR 0001](../decisions/0001-fixed-two-dataplanes.md))과 부딪힌다. 개수를 **spec이 정하면** 그 결정은 유지되고(topology가 아니라 사용자가 워크로드를 만든다), **topology가 정하면** ADR 0001을 supersede 해야 한다. 기능을 시작하기 전에 먼저 정한다
+- **zone aware의 정책** — 같은 AZ 우선인지 특정 AZ 제외인지, 사용자가 무엇을 지정하는지. 기능을 시작할 때 정한다
 
 ---
 
