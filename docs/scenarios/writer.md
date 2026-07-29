@@ -73,7 +73,7 @@ window 동안 `reader.go`는 자기 판단으로 reader 목록을 **줄이지** 
 | monitor | 10s | **100ms** |
 | discovery | 3s | **3s (그대로)** |
 
-**control 틱을 올리는 이유는 "한 틱에 한 단계" 때문이다.** 이 시나리오는 여섯 단계를 거치므로, 1s 틱이면 아무 지연이 없어도 전환에만 6초가 든다. 100ms면 0.6초다. 틱 속도가 곧 전환 속도다 ([state.md](../spec/state.md)).
+**control 틱을 올리는 이유는 "한 틱에 한 단계" 때문이다.** 이 시나리오는 네 번 커밋하므로, 1s 틱이면 아무 지연이 없어도 전환에만 4초가 든다. 100ms면 0.4초다. 틱 속도가 곧 전환 속도다 ([state.md](../spec/state.md)).
 
 **monitor를 올리는 이유는 health 게이트 때문이다.** 새 writer가 재시작을 마치고 응답을 시작한 뒤 게이트를 통과해야 투입되는데, 10s 주기로는 `healthyThreshold`를 채우는 데만 수십 초가 걸린다. 100ms면 지속 시간 조건(`healthyAfterSeconds`)이 실질 기준이 되어 **5초 남짓에 통과**한다.
 
@@ -101,12 +101,12 @@ discovery가 확정한 writer가 직전에 게시된 writer와 다를 때 연다
 | ---------------- | ------------------------------------- | ----------------------- | ----------------------------------------- |
 | `Switch/Started` | newWriter · oldWriter · 게시 generation | **writer ConfigMap 게시** | —                                         |
 | `Switch/Done`    | 수렴한 generation                        | 없음                      | 게시 generation에 대한 agent ack 수렴            |
-| `Wait/Started`   | 대기 시작 시각                              | 없음                      | —                                         |
-| `Wait/Done`      | 회복 \| 만료                              | 없음                      | oldWriter가 **목록에 다시 나타나고** healthy, 또는 만료 |
 | `Settle/Started` | 스왑할 reader 목록 · 게시 generation         | **reader ConfigMap 게시** | —                                         |
 | `Settle/Done`    | 수렴한 generation                        | 없음                      | 게시 generation에 대한 ack 수렴 → **커서 해제**      |
 
-`Wait` 구간에는 외부 동작이 없다. 기다리기만 한다. 그래도 단계인 이유는 **만료 시계가 재시작을 넘어야 하기 때문**이다 — 시작 시각을 커밋하지 않으면 operator가 재시작할 때마다 시계가 처음부터 다시 간다 ([state.md](../spec/state.md)).
+**대기는 단계가 아니다.** `Switch/Done`에 머물면서 oldWriter가 목록에 다시 나타나고 health 게이트를 통과하기를 기다린다. 만료 시계의 기준은 `Switch/Done`의 `since`이며, 그것이 이미 재시작을 넘는다 — 대기 전용 phase를 두면 같은 사실을 두 번 커밋하게 된다 ([state.md](../spec/state.md)).
+
+운영자에게 보이는 "대기 중"은 표시의 일이다. `report`와 로그가 맡는다.
 
 `Settle`에서 게시하는 reader 목록은 두 갈래다.
 
@@ -130,17 +130,9 @@ discovery가 확정한 writer가 직전에 게시된 writer와 다를 때 연다
 
 **window 중에 writer가 또 바뀌면 이 전환을 버리고 새로 연다.** Aurora 토폴로지 변경은 단방향이고, 최신 사실이 항상 이긴다 ([ADR 0006](../decisions/0006-phase-is-a-transition-cursor.md)).
 
-버려도 안전한 이유는 **모든 step 경계가 그렇게 설계되어 있기 때문**이다. 이 시나리오는 걸어 놓고 나중에 푸는 상태를 만들지 않는다 — 게시는 그 자체로 완결이고, `Wait`는 부작용이 없다.
+버려도 안전한 이유는 **모든 step 경계가 그렇게 설계되어 있기 때문**이다. 이 시나리오는 걸어 놓고 나중에 푸는 상태를 만들지 않는다 — 게시는 그 자체로 완결이고, 기다리는 구간에는 부작용이 없다.
 
 **근거가 부족해지면 아무것도 하지 않는다.** 커서는 그대로 두고 다음 틱을 기다린다 ([I-10](../spec/invariants.md#i-10-근거가-부족하면-판단하지-않는다)). 커서를 지우거나 되돌리지 않는다.
-
-***
-
-## 미확정
-
-* **`writerIsAlsoReader=true`일 때의 window** — 옵션이 켜져 있으면 oldWriter가 이미 reader 목록에 있었다. 재시작 중인 oldWriter를 window 동안 목록에 남길지, health 게이트가 빼도록 둘지 정해야 한다
-
-* **만료 상한** — 기본 30초 상수. 실측 복귀는 평균 +16.8s, 최대 +18.6s라 여유가 있다. 구 writer가 영영 돌아오지 않아도(2멤버에서 writer 인스턴스를 삭제한 경우) 그냥 닫으면 된다 — 이후 판단은 [reader.md](reader.md)가 이어받는다. 조절이 필요하다는 근거가 나오기 전까지 상수로 둔다
 
 ***
 
@@ -153,7 +145,7 @@ discovery가 확정한 writer가 직전에 게시된 writer와 다를 때 연다
 | `TestWriterChange_SwapsOnOldWriterRecovery`       | 회복 경로 — 목록 복귀 + health 게이트 통과          |
 | `TestWriterChange_ReaderCannotShrinkDuringWindow` | 창이 주도권을 갖는다                            |
 | `TestWriterChange_SwapsOnExpiry`                  | 만료 경로 — oldWriter를 넣지 않는다              |
-| `TestWriterChange_ExpiryClockSurvivesRestart`     | `Wait/Started`의 시작 시각 커밋               |
+| `TestWriterChange_ExpiryClockSurvivesRestart`     | 만료 기준은 `Switch/Done`의 `since` |
 | `TestWriterChange_SecondFailoverReplacesCursor`   | 최신 사실이 이긴다                             |
 | `TestWriterChange_HoldsWhenEvidenceMissing`       | 커서를 유지한 채 아무것도 하지 않는다                  |
 | `TestWriterChange_OneStepPerTick`                 | 한 틱에 한 단계                              |
