@@ -14,6 +14,8 @@
 
 **분량 상한은 두지 않는다.** 설계가 함수 스펙까지 내려가면 문서는 늘어날 수밖에 없고, 크기로 압박하면 한 주제를 억지로 쪼개게 된다 — 실제로 `modules/cache.md`가 그렇게 갈라졌다. 대신 늘어나는 문서는 `##` 절로 항해할 수 있어야 한다.
 
+[build/gates.md](build/gates.md)의 500줄은 **한 배치가 읽는 양**이지 문서 크기가 아니다. 그 숫자를 문서 크기로 읽으면 위 규칙과 정면으로 부딪히고, 실제로 그 오독으로 `spec/observation.md`를 쪼개려던 적이 있다. **읽을 것이 많으면 배치를 쪼갠다.**
+
 ---
 
 ## 강제력 사다리
@@ -74,6 +76,7 @@
 
 | 경로 | 장르 | 답하는 질문 | 수명 |
 |---|---|---|---|
+| [map.md](map.md) | 규범 | 어떤 파일이 있어야 하고 각 파일이 무엇을 담당하는가? | 계층이 바뀔 때 |
 | [open-questions.md](open-questions.md) | 미결 | 틀리면 다시 짜야 하는 질문 중 아직 안 풀린 것은? | 답이 나오면 삭제 |
 | [spec/invariants.md](spec/invariants.md) | 규범 | 어떤 diff가 거부되는가? | 거의 불변 |
 | [spec/observation.md](spec/observation.md) | 규범 | 각 소스가 무엇을 던지고 무엇을 받는가? | 소스가 바뀔 때 |
@@ -90,11 +93,14 @@
 | [scenarios/reader.md](scenarios/reader.md) | 명세 | reader 목록에 무엇이 들어가는가? | 요구사항 변경 시 |
 | [scenarios/bluegreen.md](scenarios/bluegreen.md) | 명세 | Blue/Green 전환 중 무엇이 일어나야 하는가? | 요구사항 변경 시 |
 | [modules/observe.md](modules/observe.md) | 설계 | 관측 워커 집합을 무엇이 정하는가? | 리팩터링 시 |
+| [modules/observe-worker.md](modules/observe-worker.md) | 설계 | 관측 워커 하나가 무엇을 소유하고 어떤 함수로 나뉘는가? | 리팩터링 시 |
+| [modules/observe-discovery.md](modules/observe-discovery.md) | 설계 | discovery가 무엇을 소유하고 어떤 함수로 나뉘는가? | 리팩터링 시 |
 | [modules/cache.md](modules/cache.md) | 설계 | 관측 결과를 무엇에 어떻게 담는가? | 리팩터링 시 |
 | [modules/control.md](modules/control.md) | 설계 | 틱 하나가 무엇을 받아 무엇을 내놓는가? | 리팩터링 시 |
 | [decisions/](decisions/README.md)`NNNN-*.md` | ADR | 왜 그렇게 정했는가? | **영구, 수정 금지** |
 | [build/gates.md](build/gates.md) | 작업 | 배치를 시작·종료해도 되는가? | 방식이 바뀌면 교체 |
 | [build/plan.md](build/plan.md) | 작업 | 다음에 무엇을 짜는가? | 끝나면 삭제 |
+| [build/gap.md](build/gap.md) | 작업 | 이전 빌드에 있는데 지금 설계에 없는 것은? | 이관 끝나면 삭제 |
 
 ### 나중에 생길 것
 
@@ -108,6 +114,31 @@
 | `scenarios/upgrade.md` | agent 업그레이드가 어떻게 진행되는가? | 그 판정을 쓸 때 |
 
 `scenarios/<x>.md` 는 `internal/control/<x>.go` 와 acceptance 테스트 묶음에 1:1로 대응한다 (E3). 커서를 갖는 전환뿐 아니라 `reader` 처럼 계산만 하는 판정도 같은 규칙을 따른다.
+
+### `modules/` 도 Go 파일과 1:1이다
+
+> `modules/<패키지>-<파일>.md` ↔ `internal/<패키지>/<파일>.go` (E3)
+
+**가르는 근거는 분량이 아니라 대응이다.** 위 `scenarios/` 규칙과 같은 것이고, 크기로 쪼개는 것과 다르다 — 어느 문서를 읽어야 하는지가 파일 이름에서 나온다.
+
+지금 있는 `modules/cache.md`·`observe.md`·`control.md`는 아직 없는 파일 여럿을 함께 담고 있다. **한꺼번에 재편하지 않는다.** 그 파일이 생기는 배치에서 자기 문서를 떼어 간다.
+
+### 타입과 함수는 문서가 정한다
+
+**설계는 함수 스펙까지 내려간다.** 타입 정의와 함수 시그니처를 `modules/*.md`와 `spec/*.md`에 **Go 블록으로** 적는다 — `spec/observation.md`의 관측 타입 다섯, `modules/cache.md`의 `Cache`가 그 형식이다.
+
+코드는 그것을 옮긴 것이다. **구조를 코드에서 정하지 않는다.**
+
+```text
+① 설계   문서에 타입·시그니처·계약    ->  합의
+② 구현   옮기고 본문을 채운다         ->  ①에 없는 이름을 만들지 않는다
+```
+
+②에서 새 이름이 필요해지면 **멈추고 ①로 돌아간다.** 코드에서 지어낸 이름은 리뷰를 거치지 않고, 그렇게 들어온 결정이 이 프로젝트를 반복해서 재작성으로 몰았다.
+
+문서가 코드를 복사하는 것(위 오염 방지 2)과 다르다. 복사가 금지되는 것은 **코드가 정본인 것**들이다 — 파일 목록, 상수 값, 생성물. 타입과 시그니처는 설계가 정본이다.
+
+절차는 [build/gates.md](build/gates.md)가 정한다.
 
 ---
 
