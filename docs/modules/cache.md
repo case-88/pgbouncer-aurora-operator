@@ -16,7 +16,7 @@
 |---|---|---|---|---|
 | `discovery` | CR | `DiscoveryEntry` | 그 CR의 discovery 워커 | 3s |
 | `probe` | **구독 키** `{CR, lane, member, coordinate}` | `ProbeEntry` | 그 구독의 monitor 워커 | 10s · 1s · 100ms |
-| `metadata` | CR | `MetadataEntry` | 그 CR의 B/G 워커 | 60s · 1s · 100ms |
+| `metadata` | CR | `BlueGreenMetadataEntry` | 그 CR의 B/G 워커 | 60s · 1s · 100ms |
 | `rds` | **없음 — 전역 하나** | `RDSEntry` | RDS 중앙 워커 | 5분 + immediate |
 | `kube` | CR | `KubeEntry` | informer | watch |
 
@@ -104,7 +104,7 @@ func NewCache() *Cache
 // 워커가 부른다
 func (c *Cache) PutProbe(key SubscriptionKey, res HostCheck, now time.Time)
 func (c *Cache) PutDiscovery(cr CRKey, obs DiscoveryObservation)
-func (c *Cache) PutMetadata(cr CRKey, obs MetadataFuncObservation)
+func (c *Cache) PutMetadata(cr CRKey, obs BlueGreenMetadataEntry)
 func (c *Cache) PutRDS(obs RDSObservation)
 func (c *Cache) PutKube(cr CRKey, obs KubeObservation)
 

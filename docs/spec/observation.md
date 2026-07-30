@@ -264,10 +264,10 @@ LIMIT 1;
 
 **deployment가 없으면 ②는 에러를 돌려준다.** 함수는 멀쩡히 존재한다. 그 에러가 곧 "아직 없다"는 사실이다 ([bluegreen.md](bluegreen.md)).
 
-### 받는 것 — `MetadataEntry`
+### 받는 것 — `BlueGreenMetadataEntry`
 
 ```go
-type MetadataEntry struct {
+type BlueGreenMetadataEntry struct {
     Checked        bool           // 확인을 시도했는가
     Capable        bool           // 함수가 존재하는가 (준비모드에서 판정)
     Status         SwitchStatus   // TARGET 행의 상태. 모르는 값도 그대로 담는다

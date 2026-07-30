@@ -27,10 +27,12 @@
 | D-05 | RDS 호출 예산 | [concurrency.md](../runtime/concurrency.md) · ADR 0007 | ✅ |
 | D-06 | control 경계 시그니처 | [spec/boundaries.md](../spec/boundaries.md) · ADR 0008 | ✅ |
 | D-07 | leader 범위 | 불필요 결론 — `runtime/ownership.md` 만들지 않음 | ✅ |
-| D-08 | 관측 확정 — 소스별 입출력·캐시·계획 소유 | [spec/observation.md](../spec/observation.md) · [modules/cache.md](../modules/cache.md) · [modules/control.md](../modules/control.md) | 🔶 |
-| D-09 | 전환 시 연결 처리 policy | ADR 0012 · `spec.topologyPolicy` 두 필드 | ✅ |
+| D-08 | 관측 확정 — 소스별 입출력·타입·캐시·계획 소유 | [spec/observation.md](../spec/observation.md) · [modules/cache.md](../modules/cache.md) · [modules/control.md](../modules/control.md) | ✅ |
+| D-09 | host 변경 메소드 넷 · 연결 처리 policy | ADR 0013 · [spec/agent.md](../spec/agent.md) · `topologyPolicy` 세 필드 | ✅ |
 
-**D-08이 🔶인 이유**: 소스별 Go 타입 5개(`DiscoveryEntry`·`HostCheck`/`Edge`·`MetadataEntry`·`RDSEntry`·`KubeEntry`)가 아직 산문이다. 그것이 못 박히면 `Snapshot`·`Decision`이 따라 확정되고 함수 스펙이 닫힌다.
+소스별 Go 타입 다섯(`DiscoveryEntry`·`HostCheck`/`Edge`·`BlueGreenMetadataEntry`·`RDSEntry`·`KubeEntry`)이 못 박혔다.
+
+**다음은 `Snapshot`과 `Decision`이다.** 안쪽이 확정됐으므로 바깥이 따라온다. 다만 그 사이에 **번역**이 있다 — [boundaries.md](../spec/boundaries.md)가 control이 observe 타입을 import하지 않도록 정했으므로, 조립이 위 다섯을 control 소유 모양으로 옮긴다. 그것이 끝나면 함수 스펙이 닫힌다.
 
 ---
 
