@@ -51,10 +51,11 @@
 | `--monitor-interval` | 10s | 백엔드 직접 프로브 주기 |
 | `--monitor-fast-interval` | 100ms | failover 창 안에서의 프로브 주기 |
 | `--monitor-timeout` | 3s | 프로브당 타임아웃 |
-| `--monitor-conn-reuse` | — | 풀 연결 하나가 처리할 프로브 수 |
-| `--monitor-conn-lifetime` | — | 풀 연결 최대 수명 |
+| `--conn-max-lifetime` | 15m | **관측 연결의 최대 수명.** discovery·monitor·메타데이터 셋 다 |
 
 어느 주기를 쓸지는 control의 판정이다. 플래그는 각 모드의 값만 정한다.
+
+**`--conn-max-lifetime`은 낡은 것을 붙들고 있는 창을 자른다.** 오래된 연결은 인스턴스가 다른 IP로 떠도 옛 IP를, Secret이 rotate돼도 옛 비밀번호를 계속 쓴다. 둘 다 조용해서 관측이 실패로 알려 주지 않는다 ([../modules/observe-worker.md](../modules/observe-worker.md)).
 
 **discovery 주기는 창 안에서도 올라가지 않는다.** 새 topology는 +6.2s에 보이고 3s 주기면 최악 +9.2s에 잡으므로, 더 조여도 Aurora가 더 일찍 알려 주지 않는다.
 

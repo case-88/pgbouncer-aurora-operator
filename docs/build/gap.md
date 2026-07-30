@@ -41,6 +41,8 @@
 | contract 버전 관리 | **직전 빌드 것을 가져온다** |
 | `decisions/` | 유지한다. 다만 앞으로 새 결정은 주제 파일의 `## 왜`에 적는다 |
 | Blue/Green | **스펙은 지금 정하고 구현은 맨 마지막**에 한다 |
+| `runtime` · `observe` | **현 구조가 낫다. 새로 짠다.** 이전 빌드 코드를 세밀히 옮기지 않는다 |
+| 관측 연결 | **워커가 소유하는 persistent 연결 + 수명 15분.** 만료를 발견하면 다음 사이클을 기다리지 않고 **즉시** 재연결한다. 재사용 횟수 상한은 두지 않는다 |
 | 문서 구조 | **주제 하나 = 파일 하나.** 장르(spec/modules/scenarios)로 나누지 않는다 |
 | contract 불일치 | **업그레이드 정책이 정한다.** `none`이면 아무것도 하지 않고, `rollout`·`smart`면 topology 제어만 멈추고 **업그레이드 축은 계속 돈다** |
 
@@ -68,10 +70,10 @@
 | `internal/agent` — `secrets.go` · `files.go` · `render.go` · `init.go` | ✅ |
 | `internal/apply` — `validate.go` 중심 | ✅ (부분) |
 | `internal/control` — `gate.go` · `health.go` · `reclaim.go` · `status.go` | ✅ (부분) |
-| `internal/runtime` — `schedule.go` · `upgrade.go` · `reconcile.go` | |
-| `internal/observe` — `kube.go` · `rds.go` · `postgres.go` | |
-| `internal/web` · `internal/logging` | |
-| `api/v1alpha1/types.go` 대조 | |
+| `internal/runtime` — `schedule.go` · `upgrade.go` · `reconcile.go` | ✅ |
+| `internal/observe` — `postgres.go` | ✅ (연결만) — 나머지는 현 구조로 새로 짠다 |
+| `internal/web` · `internal/logging` | ✅ |
+| `api/v1alpha1/types.go` 대조 | ✅ |
 
 ---
 
@@ -389,3 +391,174 @@ fail-closed   게시 시각을 모르는 역할은 통째로 건너뛴다 — �
 ADR은 수정하지 않으므로 **새 번호로 쓴다.** 0011을 supersede 하는 것이 아니라 *"두 축이 서로를 막지 않는다"*는 결론을 이 경우까지 넓히는 것이다 — [ADR 0015](../decisions/0015-judgment-has-a-priority.md)가 진입 타이밍에 대해 한 것과 같은 모양이다.
 
 이전 빌드의 `GateAgentOnly`가 이 결정의 구현이다. 다만 이전 것은 *"승인된 campaign만"*이라는 조건이 붙어 있어, 정책 기반으로 바꾸면 그 조건이 필요한지 다시 봐야 한다.
+
+
+---
+
+## 찾은 것 — runtime
+
+**대부분 gap이 아니다.** 구조가 바뀌어 원인이 사라졌다.
+
+| 이전 빌드 | 현 구조에서 |
+|---|---|
+| `claims.go` 419줄 — Lease claim | 쓰지 않는다 ([ADR 0010](../decisions/0010-ownership-is-declared-not-claimed.md)) |
+| `BaseInterval` — 중앙 고정 주기 틱 | CR별 self-scheduled. `--base-interval`은 [spec/operator.md](../spec/operator.md)의 *"없앤 플래그"*에 이미 있다 |
+| `ArmImmediate` — 스케줄러가 미래 RDS 요청을 들고 있다가 넘긴다 | `Decision.RDS`를 그 자리에서 동기로 쏜다. 상태기계가 없다 |
+| `ApplyClient` — uncached client로 CR을 읽는다 | *"커밋이 먼저"*로 푼다 — stale이면 `resourceVersion` 충돌로 막히고 그 틱은 아무것도 안 한다 ([spec/state.md](../spec/state.md)). 매 틱 uncached read보다 API 부하가 적다 |
+| *"이 파일은 시나리오 로직으로 자라지 않는다"* | [spec/boundaries.md](../spec/boundaries.md)의 runtime 절에 같은 규칙이 E4로 있다 |
+
+### 진짜 gap 둘
+
+**① CR 교체를 UID로 구별한다.**
+
+> `trackedUIDs`는 삭제된 CR과 **같은 이름의 교체**를 구별한다. 다른 맵은 전부 프로세스 로컬 pacing이고 어느 쪽 상태도 교체 객체로 새면 안 된다.
+
+지금 `CRKey`는 `{Namespace, Name}`뿐이다. CR을 지우고 같은 이름으로 다시 만들면 캐시 슬롯과 커서가 이전 것으로 남는다. `Coordinator.Forget(cr)`이 지우기는 하지만 **삭제 이벤트를 놓치거나 삭제·생성이 빠르게 일어나 informer가 뭉개면** 구별할 방법이 없다.
+
+**② `Initializing` / `Running` 두 상태.**
+
+> `Initializing`은 현재 leader manager Pod가 **최신 Deployment revision에서 Ready가 될 때까지 기다렸다가 정확히 한 번** 허가한다. `Running`은 **어떤 Kubernetes watch나 topology 이벤트도 이미지 업그레이드 트리거로 바꾸지 않는다.**
+
+campaign 시작 조건(*"startup 한 번 또는 cron만"*)의 실제 구현이다. 지금 설계는 조건만 있고 이 상태 구분이 없다.
+
+### 알아 둘 것
+
+`CRLocks`가 같은 CR의 reconcile을 직렬화한다. 이유는 *"image campaign 중에 이벤트가 한 CR을 동시에 enqueue할 수 있고, 그러면 두 패스가 서로 다른 워크로드 관측에서 나온 결정을 적용한다"*이다.
+
+**controller-runtime의 workqueue는 원래 같은 키를 동시에 처리하지 않는다.** 그런데도 넣었다는 것은 실제로 겪었다는 뜻일 수 있다. 지금 구조는 CR별 self-scheduled 틱이라 더 안전하지만, 틱과 watch가 같은 큐로 들어가는지는 펌프를 쓸 때 확인한다.
+
+| 찾은 것 | 갈 곳 |
+|---|---|
+| CR 교체 UID 구별 | `구조` (캐시 키와 코디네이터 수명) |
+| `Initializing`/`Running` | `upgrade` |
+
+
+---
+
+## 찾은 것 — observe
+
+`runtime`과 `observe`는 **현 구조가 낫다.** 이전 빌드 코드를 옮기지 않고 새로 짠다. 아래 하나만 가져온다.
+
+### 연결을 오래 붙들면 낡은 것을 붙든다
+
+이전 빌드는 monitor 풀에만 재사용을 두고 **횟수와 수명 상한**을 걸었다.
+
+> A pooled wire serves this many probes before reconnect and never outlives the age cap. **This bounds stale DNS and credential reuse.**
+
+`--monitor-conn-reuse`와 `--monitor-conn-lifetime`이 지금 [spec/operator.md](../spec/operator.md)에 있는데 **왜 있는지가 적혀 있지 않았다.** 이유가 이것이다.
+
+```text
+DNS      인스턴스가 다른 IP로 떠도 이미 맺힌 연결은 옛 IP를 계속 쓴다
+자격증명  Secret이 rotate돼도 이미 인증된 연결은 옛 비밀번호로 남는다
+```
+
+둘 다 **조용하다.** 연결은 살아 있고 쿼리도 성공하므로 관측이 실패로 알려 주지 않는다.
+
+**결정: 셋 다 persistent로 두되 수명 15분을 건다.** 이전 빌드처럼 discovery·메타데이터를 매번 새로 연결하지 않는다 — 100ms 창에서 메타데이터가 매번 연결하면 그것이 곧 감지 지연이다. 횟수 상한은 두지 않는다.
+
+### 알아 둘 것
+
+- **연결 키가 멤버 이름이 아니라 좌표다.** Blue/Green에서 이름이 바뀌어도 wire를 갈아 끼우지 않는다
+- **풀이 UID 스코프다.** `Forget(UID)`. runtime의 `trackedUIDs`와 같은 축이고, 이전 빌드는 UID를 일관되게 쓴다
+
+
+---
+
+## 찾은 것 — web · logging
+
+### status 페이지
+
+```text
+읽기 전용     워크로드를 안 읽고 Aurora를 안 부르고 control 결정을 재구성하지 않는다
+              "페이지는 projection의 관찰자이지 두 번째 status 계산기가 아니다"
+노출 범위     metadata + CR status만
+모든 replica  leader election 불필요 — 스냅샷 서빙에 리더십이 필요 없다
+K8s 읽기      틱당 CR list 한 번뿐. 컨트롤러 watch와 경쟁하지 않는다
+안전          nil Reader는 HTTP 에러로 표현한다 — 선택적 진단 페이지가 manager를 죽이지 않게
+              immutable last-known-good을 유지한다
+```
+
+지금 설계에는 `--status-refresh-interval` 플래그만 있다.
+
+### 로그
+
+형식은 둘뿐이다 — `plain`(사람)과 `json`(파이프라인). **zap의 hybrid console encoder는 일부러 노출하지 않는다**: 중간 표현은 안정적인 용도가 없다.
+
+`Event.Source`는 **의미 수준의 출처 어휘**다 — 그것을 만든 시나리오나 서브시스템이지 emit한 펌프가 아니다. plain은 고정폭 컬럼으로 찍고 **모든 이름이 그 폭에 맞아야 하며 런타임 테스트가 목록을 잠근다.**
+
+**그리고 겪어야 아는 것 하나.**
+
+> `sourceFieldKey`는 일부러 `"source"`가 아니다 — **이벤트가 그 키를 데이터 속성으로 정당하게 쓴다** (예: Blue/Green의 source 클러스터). 예약된 점 있는 키는 충돌하지 않는다.
+
+지금 설계도 `LaneSource`/`LaneTarget` 어휘를 쓰므로 그대로 부딪힌다.
+
+---
+
+## 찾은 것 — CR status 대조
+
+이전 빌드의 `PgBouncerAuroraStatus`는 서브 구조체 **열하나**다. 지금은 `ObservedGeneration` + `Conditions`뿐이다.
+
+**대부분 gap이 아니다.**
+
+| 이전 빌드 | 현 구조에서 |
+|---|---|
+| `TopologyStatus` · `RDSCacheStatus`(관측분) · `AddressHealth` · `*Streak`/`*Since` | 캐시가 들고 CR에는 커서만 남긴다. 이전 빌드는 캐시가 없어서 CR에 관측 상태를 뒀다 |
+| `FailoverStatus` · `BlueGreenStatus` · `ReaderSetStatus` — 각각 상태 enum 다섯씩 | **phase × step 커서가 대체한다** |
+| `OperatorClaim` · `LeaseName` | Lease를 쓰지 않는다 |
+| `PausePhaseTimeout` · `Drain` | [ADR 0013](../decisions/0013-host-change-is-two-axes.md)이 없앴다 |
+| `Candidate` · `CoordinatePhase` · `CommittedCoordinate` | [spec/observation.md](../spec/observation.md)가 교체 후보를 없앴다 |
+
+### 남은 것 셋 (하나는 gap이 아니다)
+
+**① Condition 타입 목록** `[미확정]`. 이전 빌드는 `AgentContract` · `EvidenceConflict` · `ReaderFallback` 셋을 정의한다. 지금은 `Conditions []metav1.Condition`만 있고 어떤 조건을 쓰는지 없다. [ADR 0014](../decisions/0014-invalid-spec-is-a-fact.md)가 *"눈에 띄는 condition"*을 요구하므로 목록이 필요하긴 한데, **이전 빌드의 셋이 맞는 셋인지 판단하지 못했다.** `crd`를 쓸 때 정한다.
+
+**② reader fallback 상태머신은 gap이 아니다.** 이전 빌드는 `Inactive → Entering → Active → Exiting` 넷을 뒀지만, [scenarios/reader.md](../scenarios/reader.md)가 **일부러 없앴다** — *"이것을 fallback이라 부르지만 별도의 상태가 아니다. 목록 규칙의 세 번째 줄이 그대로 적용될 뿐이다. 상태가 없으니 진입도 해제도 없고, reader가 돌아오면 자동으로 원래대로 돌아간다."*
+
+**③ RDS 결과를 CR에 캐시하는 형식** `[미확정]` — **gap은 아니다.** [runtime/concurrency.md](../runtime/concurrency.md)가 *"재시작을 넘어야 하는 사실(RDS 메타데이터, B/G 매핑)도 control이 쓴다"*로 이미 정했고, 쓰는 주체가 control 하나인 점에서 지금 구조가 낫다. 없는 것은 **형식**뿐이고, 이전 빌드의 `RDSCacheStatus`를 그대로 가져올 이유도 없다 — 재시작 후 5분을 기다리는 문제는 양쪽이 같다.
+
+**④ 완료된 Blue/Green을 기억하는 자리.** `LastCompletedDeploymentIdentifier`. [modules/observe.md](../modules/observe.md)가 *"checkpoint는 deployment 식별자로 울타리를 친다"*고 하지만 **"이미 끝낸 것"을 기억하는 필드는 없다.**
+
+| 찾은 것 | 갈 곳 |
+|---|---|
+| status 페이지 | `observability` (새로) |
+| 로그 형식 · `source` 키 충돌 | `observability` (새로) |
+| Condition 타입 목록 | `crd` |
+| RDS 내구 캐시 형식 · B/G 완료 울타리 | `state` |
+
+---
+
+## 훑기 끝
+
+여덟 대상을 다 봤다. **파일 목록은 20개가 맞다** — `observability` 하나가 추가로 확인됐고 나머지는 예상과 같다.
+
+
+---
+
+## cron은 runtime이 소유한다
+
+[ADR 0011](../decisions/0011-agent-upgrade-is-a-separate-axis.md)이 *"cron 문자열 파싱은 **조립**이 맡아 다음 허가 시각 하나로 환산한다"*고 했다. **그것을 바꾼다.**
+
+이유가 둘이다.
+
+**① 파싱 캐시를 둘 자리가 없다.** 조립은 틱의 첫 단계이고 상태가 없다. 매 틱 cron을 파싱하게 되고, 창에서는 100ms마다다. 잘못된 표현식이면 초당 열 번 파싱에 실패한다.
+
+이전 빌드가 정확히 그것을 막았다.
+
+> `upgradeSchedule`은 cron 파싱과 다음 발생을 캐시한다. **nil schedule은 잘못된 표현식을 기록해 1초 틱이 파싱을 재시도하지 않게 한다.** 표현식이 바뀌면 새 항목이 생긴다.
+
+**② 허가는 edge다.** *"cron 발생마다 정확히 한 번"*인데, 조립이 *"다음 허가 시각"*만 주면 control은 `now >= 그 시각`인 동안 **매 틱 허가로 읽는다.** 막으려면 마지막 허가 시각을 커서에 커밋해야 하고, 그것은 상태를 CR로 밀어내는 것이다.
+
+**워커와 다르다.** 관측 워커는 계획이 준 주기로 도는 고정 주기이고, cron 스케줄러는 자기 표현식에서 다음 발생을 계산한다 — 그래서 상태를 갖는다.
+
+**결정: 벽시계 스케줄러를 [runtime/concurrency.md](../runtime/concurrency.md) 대장에 6번 행으로 둔다.** 관측 워커들과 성격이 같다 — 자기 주기로 돌고 결과를 넘긴다. `Snapshot`은 `UpgradeWindowOpen bool` 하나만 받는다.
+
+### 함께 가져올 것 — 권한이 둘로 갈린다
+
+```text
+upgradeWindow 없음   Startup        실제로 campaign을 시작할 수 있다
+upgradeWindow 있음   StartupCheck   image drift·contract 안전만 보고한다
+                                    첫 cron 발생 전에 기존 Deployment를 바꾸지 않는다
+나중에 추가된 CR      synthetic startup을 받지 않는다
+```
+
+지금 설계는 *"startup 한 번 또는 cron"*까지만 있고 이 구분이 없다.

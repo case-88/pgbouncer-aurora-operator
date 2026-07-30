@@ -31,7 +31,10 @@
 | 2 | monitor | 계획의 구독 하나 | **10s** 기본<br/>**1s** B/G 준비모드<br/>**100ms** failover 창 | healthy 판정 · writer 롤 · 읽기 전용 여부 · 인스턴스 이름 · IP/포트 | 캐시 | 필요 | **계획에서 빠짐** → 캐시 항목도 함께 삭제 |
 | 3 | bluegreen metadata function | 계획의 `MetadataFunc`<br/>**Blue writer · Green writer 각각** | idle **60s**<br/>prepared **1s**<br/>window **100ms** | `get_blue_green_fast_switchover_metadata()` — endpoint · role · status · update_stamp | 캐시 | 필요 | 계획에서 빠짐 · CR 삭제 |
 | 4 | RDS 중앙 워커<br/>**CR별이 아님** | manager 기동<br/>**옵션과 무관** | periodic: operator 옵션<br/>+ **startup 즉시 1회**<br/>immediate: control의 명령, **같은 틱 안 동기** | 리전 벌크 describe — cluster · instance · bluegreen | 캐시 | **필요** | ctx |
+| 6 | **벽시계 스케줄러**<br/>agent 업그레이드 cron | manager 기동 | **1s** | `spec.agent.upgradeWindow` cron — 파싱과 다음 발생을 캐시한다 | 없음 — control 틱에 **허가 사건**만 넘긴다 | 필요 | ctx |
 | 5 | control 틱 | 스스로 예약 | **1s** 기본 / **100ms** 고속<br/>(간격은 control이 정함) | 캐시 + CR | **CR 전부** · ConfigMap | 필요 | CR 삭제 · ctx |
+
+**벽시계 스케줄러가 6번인 이유는 cron이 상태를 갖기 때문이다.** 조립은 틱의 첫 단계이고 상태가 없어서 파싱 캐시를 둘 자리가 없다 — 매 틱 파싱하게 되고, 100ms 창에서 잘못된 표현식이면 초당 열 번 실패한다. 그리고 허가는 **edge**다: *"다음 허가 시각"*만 넘기면 control이 그 시각 이후 매 틱 허가로 읽는다.
 
 **워커는 캐시에만 쓴다. CR에 쓰는 주체는 control 틱 하나다.**
 
