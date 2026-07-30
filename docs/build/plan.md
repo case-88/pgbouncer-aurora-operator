@@ -68,3 +68,4 @@ Q들이 닫히기 전에는 쓰지 않는다. 관측 → 적용 → 시나리오
 |---|---|
 | 주석을 영어로 전환 | 지금은 설계를 따라가기 쉽도록 한글로 쓴다. 공개 저장소이므로 릴리스 전에는 영어여야 하고, 적어 두지 않으면 잊힌다 |
 | **CRD `description` 도 함께** | `api/v1alpha1/types.go` 주석이 그대로 CRD 로 들어가므로, `kubectl explain` 이 한글을 보여 준다. 위 항목과 **같은 작업이고 별도로 잊기 쉽다** |
+| `spec.pgbouncer` 안내 설명 | 하위 설명을 트림하므로 `kubectl explain pgba.spec.pgbouncer.affinity` 가 비어 보인다. **지원이 덜 된 것으로 오해할 자리다.** 최상위 타입 주석에 *"하위는 `kubectl explain deployment` 를 보라"* 를 넣는다. **알파가 나오고 표면이 확정된 뒤에 한다** |
