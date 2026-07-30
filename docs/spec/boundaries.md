@@ -82,9 +82,15 @@ func Decide(snap Snapshot, now time.Time) Decision
 
 | 금지 | 이유 |
 |---|---|
-| 판정 | 판정은 control의 일이다 |
+| **topology 판정** | 판정은 control의 일이다 |
 | 자기 주기를 갖는 것 | control이 조립을 기다리게 되고 시나리오 진입이 늦어진다 |
 | 캐시 참조를 Snapshot에 담는 것 | 워커가 쓰는 동안 판단 도중 값이 바뀐다. **복사한다** |
+
+**spec 병합과 검증은 조립이 한다.** 금지된 것은 *"지금 writer가 누구인가"* 같은 topology 판정이고, *"이 입력이 성립하는가"*는 **번역의 전제 조건**이다 ([ADR 0014](../decisions/0014-invalid-spec-is-a-fact.md)).
+
+검증 결과는 판정이 아니라 **사실로** `Snapshot`에 담긴다 — [I-6](invariants.md#i-6-관측-실패는-에러가-아니라-사실이다)이 관측 실패를 다루는 것과 같은 모양이다. `Decide`가 그 사실을 보고 *"게시하지 않고 보고만"* 하는 `Decision`을 낸다.
+
+**병합이 조립 하나에 있으므로 apply는 다시 병합하지 않는다.** `Decision`의 값을 렌더할 뿐이다.
 
 ---
 
@@ -96,6 +102,8 @@ func Decide(snap Snapshot, now time.Time) Decision
 |---|---|
 | host 재선정 · apply mode 변경 | 정책 재판정이다 |
 | 실행 순서 재결정 | Decision은 최종 상태형이다. 순서가 필요하면 step을 나눈다 |
+| **요청받지 않은 status 쓰기** | 다음 틱의 control이 자기가 시키지 않은 것을 보게 된다. 거부 보고도 `Decision`을 거친다 ([ADR 0014](../decisions/0014-invalid-spec-is-a-fact.md)) |
+| **spec 병합** | 조립이 이미 했다. 두 곳에서 병합하면 어긋난다 |
 
 ---
 
@@ -130,6 +138,8 @@ func Decide(snap Snapshot, now time.Time) Decision
 ## Snapshot과 Decision
 
 **표시는 `Decision`의 출력이지 `Snapshot`의 입력이 아니다.** control은 표시를 만들지만 읽지 않는다 — [I-9](invariants.md#i-9-내구-상태의-의미는-하나다)가 이 비대칭으로 강제된다.
+
+**spec 검증 결과도 `Snapshot`의 필드다.** 조립이 병합하고 검증해 그 결과를 사실로 담으며, `Decide`가 그것을 보고 *"게시하지 않고 보고만"* 하는 `Decision`을 낸다 ([ADR 0014](../decisions/0014-invalid-spec-is-a-fact.md)).
 
 > **`Snapshot`에 필드를 추가하는 배치는 그 필드를 채우는 조립과, 그것을 쓰는 시나리오의 acceptance까지 함께 포함한다.**
 
