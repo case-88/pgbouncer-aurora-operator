@@ -59,6 +59,8 @@ w1 회복 후  writer=[r1]   reader=[w1, r2]    ← 여기서 한 번 스왑
 
 ### 창은 주도권이다
 
+주도권 계층은 [ADR 0015](../decisions/0015-judgment-has-a-priority.md)가 소유한다. 그 판정은 **시나리오 밖**에서 내려오므로 `writer.go`가 `reader.go`를 알지 않는다.
+
 window 동안 `reader.go`는 자기 판단으로 reader 목록을 **줄이지** 못한다. 그러지 않으면 승격된 인스턴스를 즉시 빼서, 이 시나리오가 막으려는 축소를 그대로 일으킨다. 늘리는 쪽(fallback, 복귀한 host)은 막지 않는다.
 
 ---

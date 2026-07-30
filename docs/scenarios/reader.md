@@ -14,7 +14,7 @@ reader 추가와 삭제는 **목록을 고쳐 한 번 게시하면 끝난다.** 
 
 그래서 이것은 전환이 아니라 **매 틱 다시 계산되는 판정**이다. `phase`도 `step`도 나오지 않는다.
 
-`writer.go`가 창을 여는 동안에는 이 판정이 잠시 주도권을 잃는다 ([writer.md](writer.md)).
+`writer.go`가 창을 여는 동안에는 이 판정이 잠시 주도권을 잃는다 ([writer.md](writer.md)). **그 사실은 정제 단계가 알려 주고 이 시나리오는 `writer.go`를 알지 않는다** ([ADR 0015](../decisions/0015-judgment-has-a-priority.md)).
 
 ---
 

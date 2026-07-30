@@ -85,7 +85,7 @@ type memberEvidence struct {
 
 ### 주도권도 정제 위에서 정한다
 
-한 토폴로지 교란에 한 시나리오만 반응한다. **B/G 창이 열려 있으면 failover 창을 억제하고**([../scenarios/bluegreen.md](../scenarios/bluegreen.md)), writer 창 중에는 reader가 목록을 줄이지 못한다([../scenarios/writer.md](../scenarios/writer.md)).
+계층과 근거는 [ADR 0015](../decisions/0015-judgment-has-a-priority.md)가 소유한다. 한 토폴로지 교란에 한 시나리오만 반응한다. **B/G 창이 열려 있으면 failover 창을 억제하고**([../scenarios/bluegreen.md](../scenarios/bluegreen.md)), writer 창 중에는 reader가 목록을 줄이지 못한다([../scenarios/writer.md](../scenarios/writer.md)).
 
 그 판정은 시나리오 **밖**에 있어야 한다. 안에 두면 서로를 알아야 하고, 서로를 아는 시나리오는 순서에 의존한다.
 
