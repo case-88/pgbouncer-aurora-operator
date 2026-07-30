@@ -264,15 +264,25 @@ LIMIT 1;
 
 **deployment가 없으면 ②는 에러를 돌려준다.** 함수는 멀쩡히 존재한다. 그 에러가 곧 "아직 없다"는 사실이다 ([bluegreen.md](bluegreen.md)).
 
-### 받는 것 — `MetadataFuncCheck`
+### 받는 것 — `MetadataEntry`
 
-| 필드 | 뜻 |
-|---|---|
-| `Checked` | 확인을 시도했는가 |
-| `Capable` | 함수가 존재하는가 |
-| `Status` | TARGET 행의 상태 |
-| `TargetEndpoint` · `TargetPort` | **green 클러스터 엔드포인트** |
-| `Err` | |
+```go
+type MetadataEntry struct {
+    Checked        bool           // 확인을 시도했는가
+    Capable        bool           // 함수가 존재하는가 (준비모드에서 판정)
+    Status         SwitchStatus   // TARGET 행의 상태. 모르는 값도 그대로 담는다
+    TargetEndpoint string         // green 클러스터 엔드포인트
+    TargetPort     int32
+    ObservedAt     time.Time
+    Err            string
+}
+
+type SwitchStatus string
+```
+
+**`Status`를 열거형으로 좁히지 않는다.** 문자열 그대로 담고 아는 값만 판정에 쓴다 — Aurora가 값을 늘렸을 때 **모르는 값을 조용히 오판하는 것이 파싱 실패보다 나쁘다** (아래 `Status` 절).
+
+`Capable`이 관측마다 재판정되지 않는 것에 주의한다. 준비모드의 판정을 창 내내 그대로 쓴다.
 
 ### 부재의 종류를 가르지 않는다
 
@@ -382,46 +392,68 @@ DescribeBlueGreenDeployments   filter source = 우리 클러스터 ARN
 
 `DBClusterMember.IsClusterWriter`가 참인 멤버가 writer다. **이것은 SQL discovery의 writer 권위를 대체하지 않는다** ([ADR 0003](../decisions/0003-sql-discovery-is-writer-authority.md)) — 5분 주기라 실시간 판정에 쓸 수 없고, 메타데이터를 채우는 용도다.
 
-### 받는 것
+### 받는 것 — `RDSEntry`
 
-**`RDSObservation`**
+```go
+type RDSEntry struct {
+    Outcome    RDSOutcome             // 아래
+    ObservedAt time.Time
+    Duration   time.Duration
+    Err        string                 // Timeout/Failed 의 사유 — 사실이지 에러가 아니다
+    FromCache  bool                   // 내구 캐시에서 되살렸는가
+    Writer     string                 // 클러스터 멤버십이 정한 writer
+    Instances  map[string]RDSInstance // DBInstanceIdentifier -> ...
+    BlueGreen  BlueGreenObservation
+}
 
-| 필드 | 뜻 |
-|---|---|
-| `Outcome` | `Success` \| `Busy`(티켓 거부) \| `Skipped` \| `Timeout` \| `Failed` |
-| `ObservedAt` · `Duration` | |
-| `Err` | `Timeout`/`Failed`일 때의 사유 — **사실이지 에러가 아니다** |
-| `FromCache` | 내구 캐시에서 되살렸는가 |
-| `Writer` | |
-| `Instances` | `name → RDSInstance` |
-| `BlueGreen` | 아래 |
+type RDSOutcome string // Success | Busy(티켓 거부) | Skipped | Timeout | Failed
 
-데이터 필드는 `Success`일 때만 의미가 있다.
+// RDSInstance 는 DescribeDBInstances 한 건에서 우리가 쓰는 것만 남긴 것이다.
+type RDSInstance struct {
+    Status   InstanceStatus // DBInstanceStatus — 판정에 쓰는 값은 deleting 하나뿐
+    Class    string         // DBInstanceClass (예: db.t3.medium)
+    Endpoint string         // Endpoint.Address
+    Port     int32          // Endpoint.Port
+    AZ       string         // AvailabilityZone
+    DBI      string         // DbiResourceId — 유일한 불변 신원
+}
 
-**`RDSInstance`** — 키는 `DBInstanceIdentifier`
+type InstanceStatus string
+```
 
-| 필드 | 출처 |
-|---|---|
-| `Status` | `DBInstanceStatus` — **판정에 쓰는 값은 `deleting` 하나뿐이다.** 나머지는 수십 가지라 보지 않고 그대로 보관만 한다 |
-| `Class` | `DBInstanceClass` (예: `db.t3.medium`) |
-| `Endpoint` · `Port` | `Endpoint.Address` · `Endpoint.Port` |
-| `AZ` | `AvailabilityZone` |
-| `DBI` | `DbiResourceId` |
+**데이터 필드는 `Outcome == Success`일 때만 의미가 있다.** `Busy`와 `Skipped`가 `Failed`와 구별되는 이유는 [I-10](invariants.md#i-10-근거가-부족하면-판단하지-않는다)이다 — *"토큰이 없어 안 물어봤다"*와 *"물어봤는데 깨졌다"*는 다음 틱에 다르게 행동할 근거다.
 
 **`DBI`만 바뀌고 hostname이 그대로면 재게시하지 않는다.** 인스턴스가 물리적으로 교체됐어도 backend가 가리키는 주소가 같으면 PgBouncer가 할 일이 없다. 물리 신원 변화는 status에 기록하되 generation을 올리지 않는다.
 
-**`BlueGreenObservation`**
+```go
+type BlueGreenObservation struct {
+    Checked                 bool             // source·target 양쪽이 확정적으로 답했는가
+    Exists                  bool             // Checked=true 일 때만 사실이다
+    DeploymentIdentifier    string
+    TargetClusterIdentifier string
+    TargetWriterEndpoint    string           // green 부트스트랩 좌표
+    TargetReaderEndpoint    string
+    TargetPort              int32
+    Status                  DeploymentStatus // 아래 — SwitchStatus 와 다른 타입이다
+    Relations               []SwitchoverRelation
+    Partial                 bool             // 아래
+}
 
-| 필드 | 뜻 |
-|---|---|
-| `Checked` | 조회가 **양쪽(source·target) 다** 확정적으로 답했는가 |
-| `Exists` | deployment가 있는가 — `Checked=true`일 때만 사실이다 |
-| `DeploymentIdentifier` | |
-| `TargetClusterIdentifier` | |
-| `TargetWriterEndpoint` · `TargetReaderEndpoint` · `TargetPort` | green 부트스트랩 좌표 |
-| `Status` | deployment 상태 |
-| `Relations` | `SwitchoverDetails`의 인스턴스 쌍 — `SourceName` · `TargetName` · `Status` |
-| `Partial` | 아래 |
+// SwitchoverRelation 은 SwitchoverDetails 의 인스턴스 쌍이다. 감사 사실이다.
+type SwitchoverRelation struct {
+    SourceName string
+    TargetName string
+    Status     string
+}
+
+type DeploymentStatus string
+```
+
+> **`DeploymentStatus`와 `SwitchStatus`는 다른 타입이다** (E1).
+
+RDS API와 메타데이터 함수의 상태 어휘가 다르다 — 함수에만 `SWITCHOVER_INITIATED`·`SWITCHOVER_IN_POST_PROCESSING`이 있고, RDS에만 `PROVISIONING`·`DELETING`이 있다(아래 `Status` 절). **한쪽 값을 다른 쪽 자리에 넣는 코드가 컴파일되지 않게** 타입으로 가른다.
+
+이 문서의 이전 초안이 정확히 그 실수를 했다 — 두 어휘가 같다고 적었고, 코드를 확인해서야 다르다는 것이 드러났다. **산문으로 경고하는 것보다 타입으로 막는 것이 값싸다.**
 
 `SwitchoverDetails`에서 **클러스터 쌍은 건너뛴다** — 그 사실은 target 클러스터 describe가 이미 갖고 있다. 인스턴스 쌍만 남기며 ARN은 이름으로 줄인다.
 
@@ -461,17 +493,55 @@ deployment는 **cluster ARN**으로 잇는다 — `Source`가 우리 클러스�
 
 세 갈래를 읽는다. 패스당 종류별 List 한 번이다.
 
+```go
+type KubeEntry struct {
+    ObservedAt time.Time
+    Workloads  map[Role]WorkloadObservation // writer | reader
+    Published  map[Role]ConfigMapObservation
+    Manager    ManagerObservation
+}
+
+type Role string // writer | reader
+```
+
+**`Role`로 키를 잡는 것이 [ADR 0001](../decisions/0001-fixed-two-dataplanes.md)의 타입 표현이다.** 워크로드가 항상 둘이므로 이름 문자열이 아니라 역할이 키다 — 세 번째 워크로드를 넣으려면 이 타입부터 바꿔야 하고, 그때가 그 ADR을 supersede할 시점이다 (E1).
+
 ### ① 워크로드와 ack
 
 Pod를 `pgbouncer-aurora.io/cluster` 라벨로 List하고 `pgbouncer-aurora.io/role`로 나눈다. Deployment는 `<cr>-<role>` 이름으로 Get한다.
 
 **agent ack는 Pod annotation에 있다.** 계약이 정한 키에서 읽어 파싱하며, **파싱에 실패하면 ack가 없는 것으로 관측한다** — 실패를 위로 던지지 않는다.
 
-| Pod | Deployment |
-|---|---|
-| `Name` · `UID` · `Ready` · `Deleting` · `CreatedAt` | `Exists` · `DesiredReplicas` · `ReadyReplicas` · `UpdatedReplicas` · `AvailableReplicas` |
-| `HasAck` · `Ack` | `Generation` · `ObservedGeneration` |
-| | `AgentInitImage` · `AgentSidecarImage` |
+```go
+type WorkloadObservation struct {
+    Pods       []PodObservation
+    Deployment DeploymentObservation
+}
+
+type PodObservation struct {
+    Name      string
+    UID       string
+    Ready     bool
+    Deleting  bool // deletionTimestamp 가 있는가
+    CreatedAt time.Time
+    HasAck    bool          // 파싱까지 성공했는가
+    Ack       contract.Ack  // HasAck=false 면 zero 다
+}
+
+type DeploymentObservation struct {
+    Exists             bool
+    DesiredReplicas    int32
+    ReadyReplicas      int32
+    UpdatedReplicas    int32
+    AvailableReplicas  int32
+    Generation         int64
+    ObservedGeneration int64
+    AgentInitImage     string
+    AgentSidecarImage  string
+}
+```
+
+**`HasAck`가 `Ack`와 따로 있는 이유는 파싱 실패다.** 파싱에 실패하면 **ack가 없는 것으로 관측**하고 실패를 위로 던지지 않는다 — 그러면 소비자가 zero 값을 *"generation 0을 적용했다"*로 오독할 수 있으므로 그것을 막는 불리언이 필요하다.
 
 **Deployment가 없는 것은 에러가 아니다.** `Exists=false`라는 사실로 남는다.
 
@@ -481,24 +551,32 @@ Pod를 `pgbouncer-aurora.io/cluster` 라벨로 List하고 `pgbouncer-aurora.io/r
 
 `<cr>-<role>` ConfigMap을 Get해 계약 키에서 desired를 파싱한다.
 
-| 필드 | 뜻 |
-|---|---|
-| `Exists` | |
-| `Desired` | 파싱된 계약 payload — **게시된 host 목록이 여기 있다** |
-| `PublishedAt` | 게시 시각 (annotation, RFC3339Nano) |
+```go
+type ConfigMapObservation struct {
+    Exists      bool
+    HasDesired  bool             // 파싱까지 성공했는가
+    Desired     contract.Desired // 게시된 host 목록이 여기 있다
+    PublishedAt time.Time        // annotation, RFC3339Nano
+}
+```
 
-**없거나 파싱할 수 없으면 게시되지 않은 것으로 관측한다.** 다음 게시가 덮어쓸 것이므로 고쳐 읽으려 하지 않는다.
+**없거나 파싱할 수 없으면 게시되지 않은 것으로 관측한다.** 다음 게시가 덮어쓸 것이므로 고쳐 읽으려 하지 않는다. `HasDesired`가 따로 있는 이유는 위 `HasAck`와 같다.
+
+**이 관측이 [I-5](invariants.md#i-5-모든-시나리오는-멱등하다)의 눈이다.** control이 *"내가 게시하려는 것이 이미 게시되어 있는가"*를 이 값으로 비교하므로, 파싱 실패를 *"빈 목록이 게시되어 있다"*로 읽으면 **매 틱 재게시하는 루프**가 된다.
 
 ### ③ manager 자신
 
 operator 자기 Pod를 읽고, **그 Pod의 ReplicaSet이 자기 Deployment의 최신 revision인지** 확인한다.
 
-| 필드 | 뜻 |
-|---|---|
-| `Observed` · `Err` | 읽기·소유 확인이 됐는가 |
-| `Ready` | Pod가 Ready인가 |
-| `Image` | **실제로 도는 Pod의** manager 컨테이너 이미지 (Deployment 템플릿 값이 아니다) |
-| `LatestRevision` | 최신 ReplicaSet인가 |
+```go
+type ManagerObservation struct {
+    Observed       bool   // 읽기와 소유 확인이 됐는가
+    Err            string
+    Ready          bool   // Pod 가 Ready 인가
+    Image          string // 실제로 도는 Pod 의 이미지 (Deployment 템플릿 값이 아니다)
+    LatestRevision bool   // 그 Pod 의 ReplicaSet 이 최신인가
+}
+```
 
 **넷이 모두 만족해야 agent 이미지 캠페인을 시작하거나 진행할 수 있다.** 롤아웃 중인 구버전 manager가 agent를 옛 이미지로 되돌리면 안 되기 때문이다. 어느 단계에서 실패하든 기권 사실로 남기며, 그래도 관측과 status 표시는 계속한다.
 
