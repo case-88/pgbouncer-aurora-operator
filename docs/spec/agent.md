@@ -103,11 +103,7 @@ hard는 admin 전송 자체가 죽은 경우다. 조작이 아예 안 나가므�
 
 **T1에서 Pod를 회수하지 않는다.** 긴 트랜잭션 하나 때문에 Pod가 죽는 것은 `KILL`보다 impact가 크다 — `dropBlueConnections: false`는 애초에 "부드럽게 가겠다"는 선언이다.
 
-### 끊지 않는 모드의 T1은 짧아야 한다
-
-`PAUSE`가 대기하는 동안 **신규 요청 전부가 멈춘다.** 아무도 끊지 않으려고 고른 옵션이 가장 큰 가용성 사고를 내면 안 된다.
-
-`dropBlueConnections: false`에서는 짧게 잡고 빨리 취소로 떨어진다. 어차피 그 뒤 결과가 `RELOAD`만 한 것과 같으므로 오래 버틸 이유가 없다.
+**끊지 않는 모드의 T1은 짧아야 한다.** `PAUSE`가 대기하는 동안 신규 요청 전부가 멈추므로, 아무도 끊지 않으려고 고른 옵션이 가장 큰 가용성 사고를 내면 안 된다. 어차피 취소 뒤 결과가 `RELOAD`만 한 것과 같으니 오래 버틸 이유가 없다.
 
 **두 값은 CR 필드가 아니다.** 전환의 시간 예산은 `spec.discovery.bluegreen`의 `switchTimeout`/`switchResumeTimeout` 하나뿐이고, operator가 남은 몫을 계산해 contract에 실어 보낸다. agent가 별도 예산을 갖게 하면 **어느 쪽이 먼저 터지는지가 설정에 좌우된다** ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)).
 
