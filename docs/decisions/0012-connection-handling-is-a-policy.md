@@ -49,14 +49,16 @@ host를 바꾸는 방법은 둘이다.
 
 ### Blue/Green — `KILL`이 `PAUSE`를 완료시킨다
 
-`PAUSE`는 **모든 server 연결이 끊길 때까지 반환하지 않는다.** 붙들고 있는 client가 스스로 끝내지 않으면 영원히 안 끝나므로, **`PAUSE`를 끝내는 것은 다른 세션에서 날리는 `KILL_CLIENT`다.**
+`PAUSE`는 **모든 server 연결이 끊길 때까지 응답하지 않는다.** 붙들고 있는 client가 스스로 끝내지 않으면 영원히 안 끝나므로, **`PAUSE`를 끝내는 것은 다른 세션에서 날리는 `KILL_CLIENT`다.**
 
 ```text
-세션 A   PAUSE ─────────────(블로킹)─────────────▶ 반환 → RELOAD → RESUME
+세션 A   PAUSE ─────────────(응답 없음)─────────────▶ 반환 → RELOAD → RESUME
 세션 B         SHOW CLIENTS → KILL_CLIENT → 반복 ↗
 ```
 
 **순차로 쓰면 `KILL`에 절대 도달하지 못한다.** 그래서 `KILL`은 `RELOAD` 뒤가 아니라 `PAUSE`와 **동시에** 나간다.
+
+**끊지 않기로 하면 취소가 유일한 탈출구다.** `RESUME`은 대기 중인 `PAUSE`를 대신 풀어 주지 못하므로, 예산이 끝나면 그 쿼리를 취소하고 `RELOAD`→`RESUME`으로 진행한다. 원자성만 잃고 전환은 완료된다 ([spec/agent.md](../spec/agent.md)).
 
 대상은 `close_needed`가 아니라 **`state = 'active' AND database <> 'pgbouncer'`** 다. `PAUSE`가 이미 backend를 닫으려 하고 있으므로 `close_needed`로 걸러 봐야 빈 집합이다.
 
@@ -77,7 +79,8 @@ host를 바꾸는 방법은 둘이다.
 | agent 에 별도 PAUSE 예산(`pausePhaseTimeout`) | 전환의 시간 예산이 둘이 되어 **어느 쪽이 먼저 터지는지가 설정에 좌우된다.** `switchTimeout`/`switchResumeTimeout` 이 이미 그 예산이다 |
 | `RELOAD`를 `KILL` 뒤에 | `PAUSE` 동안 쌓인 요청이 옛 host를 향해 큐에 들어간다. 끊어 놓고 잘못된 곳으로 보내는 셈이다 |
 | 드레인 유예를 두고 그 뒤 `KILL` | `PAUSE`가 이미 진행 중 작업의 완료를 기다린다. 별도 유예는 같은 대기를 두 번 만든다 |
-| `PAUSE` 와 `KILL` 을 한 세션에서 순차로 | `PAUSE` 가 반환되지 않으므로 **`KILL` 에 도달하지 못한다.** 교착이고, 로그에는 "PAUSE 대기 중"만 남는다 |
+| `PAUSE` 와 `KILL` 을 한 세션에서 순차로 | `PAUSE` 가 응답하지 않으므로 **`KILL` 에 도달하지 못한다.** 교착이고, 로그에는 "PAUSE 대기 중"만 남는다 |
+| 예산 초과 시 Pod 회수 | 긴 트랜잭션 하나로 Pod 가 죽는다. **`KILL` 보다 impact 가 크다** — 끊지 않기로 한 선택을 배신한다. 취소하고 진행하면 `RELOAD` 만 한 것과 같은 결과로 내려앉는다 |
 | `waiting` client 도 함께 끊기 | 그들을 살려 새 host 로 넘기는 것이 `PAUSE` 의 목적이다. bare `KILL` 을 1.24+ 에서 쓰지 않는 이유이기도 하다 |
 | bare `KILL` | 그 데이터베이스의 모든 연결을 끊는다. admin 콘솔이 포함되면 `RESUME`을 보낼 수 없다 |
 | 언제나 `RELOAD`만 | `close_needed`가 남은 연결이 옛 host에 머문다. **게시는 성공했는데 라우팅이 안 바뀌는 상태가 조용히 생긴다** |
