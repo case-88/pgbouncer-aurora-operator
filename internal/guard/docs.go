@@ -87,6 +87,7 @@ func CheckDocs(root string) ([]DocFinding, error) {
 	}
 
 	out := checkDocMap(docsDir, files)
+	out = append(out, checkADRIndex(docsDir, files)...)
 	for _, path := range files {
 		rel, _ := filepath.Rel(docsDir, path)
 		raw, err := os.ReadFile(path)
@@ -130,6 +131,56 @@ func checkDocMap(docsDir string, files []string) []DocFinding {
 		if !listed[rel] {
 			out = append(out, DocFinding{"README.md", 0,
 				"문서 지도에 " + rel + " 이 없다 — 지도에 없으면 아무도 읽지 않는다"})
+		}
+	}
+	return out
+}
+
+// checkADRIndex 는 decisions/README.md 의 표가 실제 ADR 파일 집합과 같은지 본다.
+//
+// 위 checkDocMap 은 개별 ADR 을 일부러 건너뛴다 — 문서 지도에 ADR 열여섯 개를
+// 낱개로 올릴 이유가 없기 때문이다. 그 예외가 구멍이 됐다. ADR 0014·0015 가
+// 인덱스에 없는 채로 며칠 있었고 어떤 검사도 알려 주지 않았다.
+//
+// 인덱스에 없는 ADR 은 결정이 내려진 적 없는 것과 같다. 아무도 그것을 찾지
+// 못하고, 그래서 다시 결정된다.
+func checkADRIndex(docsDir string, files []string) []DocFinding {
+	index := filepath.Join("decisions", "README.md")
+	raw, err := os.ReadFile(filepath.Join(docsDir, index))
+	if err != nil {
+		return []DocFinding{{index, 0, "읽을 수 없다: " + err.Error()}}
+	}
+
+	listed := map[string]bool{}
+	for _, m := range linkRe.FindAllStringSubmatch(string(raw), -1) {
+		t := strings.SplitN(m[1], "#", 2)[0]
+		// 같은 디렉터리의 파일만 ADR 후보다. `../open-questions.md` 같은
+		// 바깥 링크는 인덱스 표가 아니라 본문 설명이다.
+		if strings.ContainsAny(t, "/:") || !strings.HasSuffix(t, ".md") {
+			continue
+		}
+		listed[t] = true
+	}
+
+	onDisk := map[string]bool{}
+	var out []DocFinding
+	for _, path := range files {
+		rel, _ := filepath.Rel(docsDir, path)
+		name := filepath.Base(rel)
+		if filepath.Dir(rel) != "decisions" || name == "README.md" || name == "0000-template.md" {
+			continue
+		}
+		onDisk[name] = true
+		if !listed[name] {
+			out = append(out, DocFinding{index, 0,
+				"ADR 인덱스에 " + name + " 이 없다 — 찾지 못하는 결정은 다시 결정된다"})
+		}
+	}
+
+	for name := range listed {
+		if !onDisk[name] && name != "0000-template.md" {
+			out = append(out, DocFinding{index, 0,
+				"ADR 인덱스가 " + name + " 을 가리키는데 그런 파일이 없다"})
 		}
 	}
 	return out

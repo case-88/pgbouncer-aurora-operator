@@ -46,3 +46,6 @@
 | [0011](0011-agent-upgrade-is-a-separate-axis.md) | agent 업그레이드는 별도 축이고, contract가 맞지 않으면 관리하지 않는다 | 유효 |
 | [0012](0012-connection-handling-is-a-policy.md) | 전환 시 기존 연결을 끊을지는 policy로 고른다 | **0013이 대체** |
 | [0013](0013-host-change-is-two-axes.md) | 호스트 변경 조작은 kill 과 suspend 두 축의 합성이다 | 유효 |
+| [0014](0014-invalid-spec-is-a-fact.md) | 잘못된 spec은 사실로 담고, 우회 스위치를 두지 않는다 | 유효 |
+| [0015](0015-judgment-has-a-priority.md) | 판정에는 우선순위가 있다 | 유효 |
+| [0016](0016-recorded-not-authored-fakes.md) | 검증은 네 층이고 fake는 손으로 쓰지 않는다 | 유효 |
