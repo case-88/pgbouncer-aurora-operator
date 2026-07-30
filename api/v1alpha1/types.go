@@ -92,6 +92,22 @@ type BlueGreenSpec struct {
 	// 스위치마다 지정한다.
 	SwitchTimeout       metav1.Duration `json:"switchTimeout,omitempty"`
 	SwitchResumeTimeout metav1.Duration `json:"switchResumeTimeout,omitempty"`
+
+	// DropBlueConnections 는 전환 때 blue 를 붙들고 있는 client 를 끊을지
+	// 정한다. 비우면 **끊는다** — 기본값이 true 라서 포인터다.
+	//
+	// 끄면 그 client 는 자기 연결이 끝날 때까지 blue 를 계속 붙든다. blue 는
+	// 아직 살아 있으므로 오류는 아니지만 수렴이 늦다.
+	// docs/decisions/0013-host-change-is-three-axes.md
+	DropBlueConnections *bool `json:"dropBlueConnections,omitempty"`
+
+	// SuspendBlueWriteConnections 는 전환 동안 blue 쓰기를 PAUSE 로 멈출지
+	// 정한다. 비우면 **멈춘다** — 기본값이 true 라서 포인터다.
+	//
+	// 멈추면 그 사이 요청이 끊기지 않고 큐에 쌓였다가 새 host 로 나가므로
+	// logical replication catch-up 이 짧아진다. 대가는 그 구간의 지연이다.
+	// Kill 여부와 독립된 선택이다.
+	SuspendBlueWriteConnections *bool `json:"suspendBlueWriteConnections,omitempty"`
 }
 
 // AgentSpec 은 config-agent 와 그 업그레이드 정책을 정한다.
@@ -364,15 +380,6 @@ type TopologyPolicySpec struct {
 	// 시점의 확정성을 client 연결 보존보다 우선하는 workload 만 켠다.
 	// docs/decisions/0012-connection-handling-is-a-policy.md
 	DropOldWriterConnections bool `json:"dropOldWriterConnections,omitempty"`
-
-	// DropBlueConnections 는 Blue/Green 전환에서 blue 연결을 끊을지 정한다.
-	// 비우면 **끊는다** — 기본값이 true 라서 bool 이 아니라 포인터다.
-	//
-	// blue 쓰기를 일찍 잠글수록 logical replication catch-up 이 짧아진다.
-	// 끄면 catch-up 시간이 client 연결 수명에 좌우되어 창 크기를 예측할 수
-	// 없게 된다. AWS JDBC/Python wrapper 의 bgDropBlueConnections 와 같은
-	// 선택이다. docs/decisions/0012-connection-handling-is-a-policy.md
-	DropBlueConnections *bool `json:"dropBlueConnections,omitempty"`
 }
 
 // PgBouncerAuroraStatus 는 네 갈래로 나뉜다. 가르는 기준은 "판단에 쓰이는가"

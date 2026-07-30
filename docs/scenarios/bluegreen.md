@@ -113,23 +113,24 @@ green 멤버가 창 중에 바뀌었다면 그것은 다음 판정의 입력이�
 
 **대기는 단계가 아니다** ([../spec/state.md](../spec/state.md)). `Switch/Done`에 머물며 green 개방을, `Resume/Done`에 머물며 표준명 복귀를 기다린다. 각 대기의 기준 시계는 그 `Done`의 `since`다.
 
-### `KILL`이 `PAUSE`를 완료시킨다
+### 메소드를 고른다
 
-`PAUSE`는 모든 server 연결이 끊길 때까지 **응답하지 않는다.** 붙들고 있는 client가 스스로 끝내지 않으면 영원히 안 끝나므로, **`PAUSE`를 끝내는 것은 다른 세션에서 날리는 `KILL_CLIENT`다.** 순차로 쓰면 `KILL`에 도달하지 못한다.
+`Switch/Started`가 게시할 때 [메소드 넷](../spec/agent.md) 중 하나를 고른다. 두 옵션이 **독립**이므로 네 칸이 그대로 채워진다 — `pool_mode`는 보지 않는다.
 
-끊지 않기로 했으면(`dropBlueConnections: false`) 예산이 끝날 때 **그 쿼리를 취소한다** — `RESUME`으로는 못 푼다. 원자성을 잃을 뿐 전환은 완료된다.
+| `dropBlueConnections` | `suspendBlueWriteConnections` | 메소드 |
+|---|---|---|
+| `false` | `false` | `Reload` |
+| `false` | **`true`** (기본) | `PauseReloadResume` |
+| **`true`** (기본) | `false` | `ReloadKill` |
+| **`true`** (기본) | **`true`** (기본) | `PauseReloadKillResume` |
 
-`RELOAD`는 `PAUSE`가 풀린 **직후**다. `PAUSE` 동안 쌓인 요청이 어느 host로 갈지는 `RELOAD` 시점에 정해지므로 늦출수록 잘못된 큐가 자란다.
+**둘 다 기본이 켜짐**이므로 기본 경로는 `PauseReloadKillResume`다.
 
-절차·admin 연결 풀·데드라인은 [../spec/agent.md](../spec/agent.md)가 소유한다.
+**`suspend`가 하는 일**은 전환 동안 쓰기를 멈춰 그 사이 요청을 큐에 담는 것이다. 끊기지 않고 새 host로 나가므로 logical replication catch-up이 짧아진다. 대가는 그 구간의 지연이다.
 
-### `KILL`이 기본인 이유
+**`kill`이 하는 일**은 blue를 붙들고 있는 client를 끊어 놓아 주게 하는 것이다. 끄면 그 client는 자기 연결이 끝날 때까지 blue를 붙든다 — **blue는 아직 살아 있으므로 오류는 아니고 수렴이 늦을 뿐이다.** 그래서 `pool_mode`로 분기하지 않는다 ([ADR 0013](../decisions/0013-host-change-is-two-axes.md)).
 
-failover와 정반대다. 거기서는 Aurora가 이미 연결을 끊었지만, 여기서는 **아무도 끊지 않았고 blue를 잠그는 것이 목적 자체다.** blue 쓰기를 일찍 잠글수록 logical replication catch-up이 짧아진다.
-
-끄면 `PAUSE`가 client의 자연 종료만 기다리므로 **catch-up 시간이 client 연결 수명에 좌우되어** 창 크기를 예측할 수 없다. 그래도 전환 자체는 성립하므로 옵션으로 둔다 ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)).
-
-**여기서 끊는 것은 backend가 아니라 client 연결 자체다.** `PAUSE`가 backend를 이미 닫으려 하고 있으므로 **failover의 `close_needed` 선별 기준은 빈 집합을 고른다.** 대상은 `state = 'active' AND database <> 'pgbouncer'`이고, **`waiting` client는 죽이지 않는다** — 그들을 살려 새 host로 넘기는 것이 `PAUSE`의 목적이다.
+**`RESUME`은 별도 세대로 온다.** green writer가 열렸는지는 매니저만 알기 때문이고, 그래서 `Resume` phase가 따로 있다.
 
 ### `Settle`에 `PAUSE`가 없는 이유
 

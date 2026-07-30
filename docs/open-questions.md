@@ -44,7 +44,7 @@
 
 `Snapshot`의 **모양**은 확정이나 **필드 목록**은 열려 있다. 필드 추가는 재작성 유발이 아니므로 필요한 배치에서 채운다.
 
-**`pool_mode`는 들어가지 않는다.** 끊을 대상을 `close_needed`가 정하므로 control이 모드를 알 필요가 없다 ([ADR 0012](decisions/0012-connection-handling-is-a-policy.md)).
+**`pool_mode`는 들어가지 않는다.** 조작을 가르는 축이 kill과 suspend 둘뿐이므로 control이 pgbouncer 설정을 해석할 일이 없다 ([ADR 0013](decisions/0013-host-change-is-two-axes.md)).
 
 아직 스펙이 없어 미룬 것: **agent ack · contract version · Pod ready · Deployment image.** 업그레이드 시나리오를 쓸 때 정한다. 그때 [옛 설계 문서와 이전 구현](https://github.com/case-88/pgbouncer-aurora-operator)을 참고 자료로 본다.
 

@@ -104,25 +104,20 @@ discovery가 확정한 writer가 직전에 게시된 writer와 다를 때 연다
 | `Settle/Started` | 스왑할 reader 목록 · 게시 generation         | **reader ConfigMap 게시** | —                                         |
 | `Settle/Done`    | 수렴한 generation                        | 없음                      | 게시 generation에 대한 ack 수렴 → **커서 해제**      |
 
-### 게시가 곧 전환은 아니다
+### 메소드를 고른다
 
-`RELOAD`는 새 transaction만 새 host로 보내고 기존 backend는 자연 드레인한다. **이미 열린 server 연결은 옛 writer를 계속 붙들 수 있고**, pgbouncer는 그것을 `SHOW SERVERS`의 `close_needed`로 표시한다.
+`Switch/Started`가 게시할 때 [메소드 넷](../spec/agent.md) 중 하나를 고른다. **조작을 조립하지 않는다.**
 
-```text
-Switch/Started  →  RELOAD
-                   dropOldWriterConnections 이면 이어서
-                     SHOW SERVERS  →  close_needed = 1 인 행의 link ( = client 의 ptr )
-                     SHOW CLIENTS  →  ptr 이 위에 있는 행의 id
-                     KILL_CLIENT <id>
-```
+| `dropOldWriterConnections` | 메소드 |
+|---|---|
+| `false` (기본) | `Reload` |
+| `true` | `ReloadKill` |
 
-**기본은 끊지 않는다.** Aurora가 failover 시점에 이미 옛 writer 연결을 끊었으므로, 여기서 또 끊으면 **그 사이 새 writer로 재연결한 client까지** 끊는다 ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)).
+**failover는 `PAUSE` 경로를 쓰지 않는다.** Aurora가 이미 옛 writer 연결을 끊었으므로 멈출 쓰기가 남아 있지 않고, 거기서 `PAUSE`를 걸면 쓰기 공백만 늘린다 ([ADR 0013](../decisions/0013-host-change-is-two-axes.md)).
 
-**`pool_mode`를 보지 않는다.** `close_needed`가 이미 그 사실을 담고 있다 — 긴 트랜잭션이든 오래 사는 session이든 같은 플래그로 드러난다.
+같은 이유로 **기본은 끊지 않는다.** 여기서 또 끊으면 그 사이 새 writer로 재연결한 client까지 끊는다.
 
-**server에서 client 방향으로 찾는다.** admin 콘솔 client는 backend 연결을 갖지 않으므로 이 방향에서는 **아예 나타나지 않는다** ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)).
-
-**`PAUSE`가 없다.** Aurora가 이미 옛 writer 연결을 끊었으므로 막을 것이 없다. Blue/Green이 `PAUSE`로 감싸는 것은 아무도 안 끊은 blue를 **우리가** 잠가야 하기 때문이다.
+`pool_mode`도 보지 않는다 — 붙들고 있을 server 연결 자체가 Aurora 쪽에서 이미 사라졌다.
 
 **oldWriter가 `deleting`이면 기다리지 않는다.** unhealthy가 재시작인지 삭제인지는 프로브로 구별할 수 없으므로 RDS immediate로 확인한다. 삭제라면 돌아오지 않으므로 **만료를 기다리지 않고 창을 닫는다** — 2멤버에서 writer 인스턴스를 삭제한 경우가 이것이다.
 
@@ -171,8 +166,7 @@ Switch/Started  →  RELOAD
 | `TestWriterChange_SecondFailoverReplacesCursor`   | 최신 사실이 이긴다                             |
 | `TestWriterChange_HoldsWhenEvidenceMissing`       | 커서를 유지한 채 아무것도 하지 않는다                  |
 | `TestWriterChange_OneStepPerTick`                 | 한 틱에 한 단계                              |
-| `TestWriterChange_KillOnlyWhenPolicySet`          | 기본은 끊지 않는다                             |
-| `TestWriterChange_KillTargetsCloseNeededOnly`     | `close_needed` 없는 연결은 건드리지 않는다        |
-| `TestWriterChange_KillSparesAdminConsole`         | `database = 'pgbouncer'`는 죽이지 않는다      |
+| `TestWriterChange_PicksMethodByKillOption`        | 두 조합이 정확히 그 메소드를 고른다              |
+| `TestWriterChange_NeverUsesPauseMethods`          | failover 는 `PAUSE` 경로를 고르지 않는다        |
 
 재시작 시험은 phase를 직접 주입하지 않는다. 실제 커밋과 게시 경계를 통과시킨다 ([gates.md](../build/gates.md)).

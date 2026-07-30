@@ -51,11 +51,19 @@
 
 health는 backend 목록에 넣고 빼는 것을, missing은 프로브 타겟으로 계속 둘지를 정한다. **둘 다 횟수와 시간을 AND로 묶는다** ([gates.md](gates.md)).
 
-### 연결 policy 둘은 기본값이 반대다
+### 연결 정책은 축이 둘이다
 
-`dropBlueConnections`만 **비우면 켜진 값**이라 Go에서 포인터다. Blue/Green에서는 blue를 잠그는 것이 목적 자체이고, failover에서는 Aurora가 **이미** 옛 writer 연결을 끊었다.
+| 옵션 | 어디 | 기본 | 무엇을 정하나 |
+|---|---|---|---|
+| `dropOldWriterConnections` | `topologyPolicy` | `false` | failover 때 붙들고 있는 client를 끊는가 |
+| `bluegreen.dropBlueConnections` | `topologyPolicy.bluegreen` | **`true`** | 전환 때 blue를 붙들고 있는 client를 끊는가 |
+| `bluegreen.suspendBlueWriteConnections` | `topologyPolicy.bluegreen` | **`true`** | 전환 동안 쓰기를 `PAUSE`로 멈추는가 |
 
-**끊을 대상은 `pool_mode`가 아니라 `close_needed`가 정한다.** 모드를 읽어 분기하면 같은 사실을 두 경로로 판정하게 된다. Blue/Green은 `PAUSE`가 backend를 이미 닫으므로 기준이 또 다르다 — 절차는 [agent.md](agent.md)가 소유한다.
+**Blue/Green 쪽 둘은 비우면 켜진 값**이라 Go에서 포인터다. failover 쪽은 기본이 꺼짐이라 `bool`이다 — Aurora가 이미 연결을 끊었으므로 또 끊으면 그 사이 재연결한 client까지 끊는다.
+
+**suspend는 Blue/Green 전용이다.** failover에는 멈출 쓰기가 남아 있지 않다. 그래서 failover는 네 메소드 중 둘만 쓴다 ([ADR 0013](../decisions/0013-host-change-is-two-axes.md)).
+
+**`pool_mode`는 보지 않는다.** 조작을 가르는 것은 이 두 축뿐이고, control이 pgbouncer 설정을 해석하는 일은 없다.
 
 ### 전환 예산은 `bluegreen`의 두 타임아웃 하나뿐이다
 
