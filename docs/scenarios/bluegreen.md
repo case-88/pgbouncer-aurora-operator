@@ -110,10 +110,21 @@ green 멤버가 창 중에 바뀌었다면 그것은 다음 판정의 입력이�
 | `Settle/Started` | `Resume` 완료 AND **클러스터 writer·reader 엔드포인트 각각에 green IP 출현** | 표준명 좌표 · 게시 generation | **`RELOAD`만 — `PAUSE` 없음** |
 | `Settle/Done`    | `Settle/Started` ack 수렴 AND (메타데이터 `COMPLETED` OR `switchTimeout` 만료) | 수렴한 generation | 없음 → **커서 해제** |
 
-**조건에 `OR`가 들어간 두 자리가 이 시나리오의 견고함을 정한다.**
+### 메타데이터에 의존하는 모든 자리에 `OR` 대안이 있다
+
+| 단계 | 메타데이터 | 대안 |
+|---|---|---|
+| `Switch/Started` | `IN_PROGRESS` | **`Suspect` 확정** |
+| `Resume/Started` | `POST` | **green 쓰기 개방 관측** · `switchResumeTimeout` 만료 |
+| `Settle/Started` | *(안 쓴다)* | 클러스터 엔드포인트에 green IP |
+| `Settle/Done` | `COMPLETED` | `switchTimeout` 만료 |
+
+**이것이 이 시나리오의 견고함을 정한다.** 함수가 없어도, 전환 중에 에러를 내도, 완료 후 배포가 사라져도 **모든 단계가 진행된다.**
+
+그래서 **부재의 종류를 구분하지 않는다** — 조회 실패인지 빈 결과인지 가르려면 에러 문자열을 파싱해야 하고, 그렇게 얻는 것이 없다 ([../spec/observation.md](../spec/observation.md)).
 
 - `Switch/Started` — 함수를 못 쓰는 환경은 `IN_PROGRESS`를 **볼 수 없다.** `Suspect`가 그 길이다
-- `Resume/Started` — `SWITCHOVER_IN_POST_PROCESSING`은 **함수에만 있고 RDS API에는 없다** ([../spec/observation.md](../spec/observation.md)). 함수 없는 환경이 `POST`만 기다리면 매번 `switchResumeTimeout`을 꽉 채운다. **green 쓰기 개방은 프로브로 보이고 실측 +11.2s로 더 빠르다**
+- `Resume/Started` — `SWITCHOVER_IN_POST_PROCESSING`은 **함수에만 있고 RDS API에는 없다.** 함수 없는 환경이 `POST`만 기다리면 매번 `switchResumeTimeout`을 꽉 채운다. **green 쓰기 개방은 프로브로 보이고 실측 +11.2s로 더 빠르다**
 
 `Prepare`는 커서가 아니라 **모드**다. deployment가 있으면 폴링이 올라가고 그 상태로 며칠도 대기한다.
 
@@ -359,7 +370,7 @@ blue와 green의 멤버 수는 다를 수 있다(사용자가 스위치 전 gree
 
 ## 미확정
 
-* **`COMPLETED`를 못 볼 때 정상 종료를 앞당길 것인가** — `Found=false`로 배포 소멸은 가릴 수 있게 됐다([../spec/observation.md](../spec/observation.md)). 그것을 `COMPLETED`와 같이 취급해 `Settle/Done`을 앞당길지, 아니면 `switchTimeout` 만료를 기다릴지가 남았다. 후자는 실측 +80s대 완료에 `2m`을 쓰므로 **40초 동안 가속이 헛돈다**
+*(비어 있음 — 열린 것이 생기면 여기 적는다)*
 
 ***
 
