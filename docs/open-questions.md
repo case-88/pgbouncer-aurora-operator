@@ -8,7 +8,7 @@
 
 ---
 
-## 재작성 유발 질문 — 전부 닫혔다
+## 재작성 유발 질문 — 거의 닫혔다
 
 | 질문 | 답이 간 곳 |
 |---|---|
@@ -21,6 +21,8 @@
 | leader 범위 | manager leader election으로 충분. CR별 claim/lease 불필요 — CR을 쓰는 주체가 control 하나이고 워커는 leader runnable로 등록된다. `runtime/ownership.md`는 만들지 않는다 |
 
 **0단계가 끝났다.** 다음은 [build/plan.md](build/plan.md)의 1단계다.
+
+> **하나가 남아 있다** — `Status`를 `Decision`이 통째로 들 것인가 ([modules/control.md](modules/control.md)). 커서만 담고 표시는 apply가 만들면 *"control은 표시를 만들지만 읽지 않는다"*가 타입으로 강제된다. **타입 소유 문제라 나중에 바꾸면 재작성이다.**
 
 ---
 

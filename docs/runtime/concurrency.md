@@ -80,7 +80,9 @@
 - **immediate가 거부되면 지연시키지 않고 즉시 "근거 없음"으로 돌려준다.** 대기시키면 그것이 곧 큐다. 재시도는 다음 틱(100ms)이 알아서 한다 — [I-10](../spec/invariants.md#i-10-근거가-부족하면-판단하지-않는다)이 그동안 기존 구성을 지킨다
 - 별도의 최소 간격 파라미터를 두지 않는다. 버킷이 이미 그 일을 한다
 
-**immediate는 periodic 주기를 당기지 않는다.** 두 경로는 결과 캐시만 공유한다. 합치기는 동시에 들어온 immediate 요청끼리만 한다 — 합쳐진 호출은 토큰도 1장만 쓴다.
+**immediate는 periodic 주기를 당기지 않는다.** 두 경로는 결과 캐시만 공유한다.
+
+**동시 요청을 합치지 않는다.** 틱이 CR별로 격리되어 있어 같은 순간에 두 CR의 immediate가 들어오는 것을 조율할 자리가 없다 — 합치려면 대기가 생기고 그것이 곧 큐다 ([ADR 0007](../decisions/0007-rds-central-worker-token-bucket.md)).
 
 ### 5번 control 틱
 
@@ -95,9 +97,17 @@
 [판단]  Decide(Snapshot, now) -> Decision
 [보강]  Decision이 RDS를 요구하면 동기로 부르고
         보강된 Snapshot으로 Decide 재실행 (한 틱에 최대 1회)
-[적용]  apply
+[커밋]  CR status (커서) 쓰기                          <- 실패하면 여기서 끝난다
+[게시]  ConfigMap 쓰기
+[관측]  Coordinator.Sync(cr, Decision.Observation)     <- 워커를 켜고 끈다
 [예약]  Decision이 정한 간격으로 다음 틱 예약
 ```
+
+**커밋이 게시보다 먼저다** ([../spec/state.md](../spec/state.md)) — stale 판단이면 `resourceVersion` 충돌로 거부되어 외부 동작까지 가지 않는다.
+
+**`Sync`가 마지막이다.** 커서를 커밋하지 못한 판단으로 워커를 움직이면, **다음 틱이 자기가 시작한 적 없는 관측을 보게 된다.** 계획은 최종 상태형이므로 한 틱 늦어도 다음 틱이 같은 계획을 다시 낸다 ([../modules/control.md](../modules/control.md)).
+
+**게시가 실패해도 `Sync`는 한다.** 워커 집합은 게시 결과가 아니라 **판단의 함수**이고, 관측을 멈추면 다음 판단의 근거가 사라진다.
 
 **조립은 주체가 아니다.** 자기 주기를 갖지 않고 틱의 첫 단계로 실행된다. 조립에 주기가 생기면 control이 조립을 기다리게 되고, 그 지연이 시나리오 진입을 늦춘다.
 

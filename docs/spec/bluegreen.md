@@ -81,9 +81,11 @@ Blue와 Green 양쪽 다 함수를 못 쓰면 아래를 쓴다.
 준비 --(Blue writer 쓰기 잠김)--> 의심 --(RDS immediate)--> 확정
 ```
 
-**의심은 phase가 아니다.** RDS immediate가 같은 틱 안에서 동기로 끝나므로([ADR 0004](../decisions/0004-workers-observe-tick-decides.md)), 의심에서 확정까지 한 틱에 도달한다. [state.md](state.md)의 *"`Started`와* *`Done`이 같은 틱에 끝날 단계는 phase로 만들지 않는다"* 가 그대로 적용된다.
+**의심은 옵셔널 phase다.** 커밋하는 것은 의심 시각과 근거뿐이고 **아무것도 게시하지 않는다** ([../scenarios/bluegreen.md](../scenarios/bluegreen.md)).
 
-**의심을 CR에 커밋하지 않는다.** immediate가 실패하면 저장하는 대신 다음 틱에 같은 관측에서 다시 재유도한다. 커밋하면 확정 커서와 의심 커서 두 종류가 생기고, 의심이 틀렸을 때 **후퇴가 발생한다** — [ADR 0006](../decisions/0006-phase-is-a-transition-cursor.md)이 금지하는 것이다.
+이전 초안은 *"한 틱에 확정까지 도달하므로 phase가 아니다"*라고 적었다. **그 전제가 틀렸다** — RDS immediate는 토큰 버킷이 거부할 수 있고([ADR 0007](../decisions/0007-rds-central-worker-token-bucket.md)), 거부되면 다음 틱을 기다린다. 그동안 **가속과 근거를 어딘가 들고 있어야 한다.**
+
+*"커밋하면 후퇴가 생긴다"*는 우려도 해소됐다. 게시하지 않았으므로 커서를 버리는 것은 후퇴가 아니라 **취소**다 ([state.md](state.md)).
 
 Green writer의 쓰기 개방 여부는 monitor가 수집한다([evidence.md](evidence.md)). 준비 모드에서는 monitor 주기도 함께 올라간다.
 

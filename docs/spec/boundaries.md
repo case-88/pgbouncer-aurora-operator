@@ -60,7 +60,20 @@ SQL · RDS · k8s  ──▶  *Entry  ──조립──▶  Snapshot
 
 ## control
 
-**export 하는 것은 셋뿐이다.** `Decide` · `Snapshot` · `Decision`. 나머지는 전부 소문자로 둔다 — 그러면 runtime이나 apply가 시나리오 판정 함수를 부를 **방법이 없다** ([I-7](invariants.md#i-7-판단-호출은-하나다), E1). 같은 패키지의 테스트는 소문자도 부르므로 테스트를 위해 export할 필요는 없다.
+**export 하는 동작은 `Decide` 하나뿐이다.** 시나리오 판정 함수는 전부 소문자로 둔다 — 그러면 runtime이나 apply가 그것을 부를 **방법이 없다** ([I-7](invariants.md#i-7-판단-호출은-하나다), E1). 같은 패키지의 테스트는 소문자도 부르므로 테스트를 위해 export할 필요는 없다.
+
+**데이터 계약 타입은 필요한 만큼 export한다.** `Snapshot` · `Decision` · `ObservationPlan` · `DirectSubscription` · `SubscriptionKey` — 계획이 코디네이터로 나가고 조립이 `Snapshot`을 채우므로 그것들은 밖에서 보여야 한다.
+
+> 이전 초안은 *"export 하는 것은 셋뿐"*이라고 적었다. **`Coordinator.Sync(cr, plan control.ObservationPlan)`이 이미 넷째를 요구한다** — 세 개로는 현재 API를 타입 안전하게 표현할 수 없다.
+
+가르는 기준은 개수가 아니라 종류다.
+
+| | export | 왜 |
+|---|---|---|
+| **동작** | `Decide` 하나 | 판단 호출이 하나여야 한다 |
+| **데이터** | 필요한 만큼 | 경계를 넘는 값은 타입이 있어야 한다 |
+
+**E2가 그것을 지킨다** — control이 export하는 **함수**가 `Decide` 하나인지 검사한다. 타입은 세지 않는다.
 
 ```go
 func Decide(snap Snapshot, now time.Time) Decision

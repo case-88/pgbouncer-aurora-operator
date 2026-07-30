@@ -14,13 +14,31 @@
 
 | 스토어 | 키 | 항목 | 갱신자 | 주기 |
 |---|---|---|---|---|
-| `discovery` | CR | `DiscoveryEntry` | 그 CR의 discovery 워커 | 3s |
-| `probe` | **구독 키** `{CR, lane, member, coordinate}` | `ProbeEntry` | 그 구독의 monitor 워커 | 10s · 1s · 100ms |
-| `metadata` | CR | `BlueGreenMetadataEntry` | 그 CR의 B/G 워커 | 60s · 1s · 100ms |
+| `discovery` | `{CR, lane}` | `DiscoveryEntry` | 그 lane의 discovery 워커 | 3s |
+| `probe` | `{CR, lane, member, coordinate}` | `ProbeEntry` | 그 구독의 monitor 워커 | 10s · 1s · 100ms |
+| `metadata` | `{CR, lane}` | `BlueGreenMetadataEntry` | 그 쪽 B/G 워커 | 60s · 1s · 100ms |
 | `rds` | **없음 — 전역 하나** | `RDSEntry` | RDS 중앙 워커 | 5분 + immediate |
 | `kube` | CR | `KubeEntry` | informer | watch |
 
 `rds`만 CR별이 아니다. 리전 벌크 조회라 CR이 몇 개든 결과가 하나이기 때문이다 ([ADR 0007](../decisions/0007-rds-central-worker-token-bucket.md)).
+
+### `lane`이 키에 들어가야 하는 이유
+
+**워커가 CR당 하나가 아니다.** `discovery`는 source lane과 target lane이 별도로 돌고, `metadata`는 **Blue writer와 Green writer 양쪽을 동시 병렬로** 묻는다 ([../runtime/concurrency.md](../runtime/concurrency.md)).
+
+이전 초안은 둘 다 키를 CR 하나로 뒀다. **그러면 두 워커가 같은 슬롯을 덮어쓴다.**
+
+```text
+t0  Blue 워커   Capable=true · Status=IN_PROGRESS  를 쓴다
+t1  Green 워커  Capable=false                      를 쓴다   ← Blue 결과가 사라진다
+t2  조립이 읽는다  →  "함수를 못 쓴다" 로 판정
+```
+
+**아래 유일 갱신자 규칙이 통째로 깨지는 자리였다.**
+
+> **`blue`/`green`은 `source`/`target`과 같은 축이다.**
+
+Blue가 지금 쓰는 클러스터이고 green이 전환 대상이므로, [../modules/observe.md](../modules/observe.md)의 lane 어휘를 그대로 쓴다. 어휘를 하나로 두면 *"blue는 source인가"*를 매번 되묻지 않는다.
 
 **항목의 필드는 [../spec/observation.md](../spec/observation.md)가 정한다** — 소스가 무엇을 돌려주는지와 같은 자리에 있어야 어긋나지 않는다. 이 문서는 아래 `ProbeEntry`만 직접 다룬다. 그것만 원시 결과가 아니라 **누적**을 들기 때문이다.
 
@@ -34,12 +52,18 @@ type CRKey struct {
     Name      string
 }
 
+// LaneKey 는 CR 하나 안에서 lane 별로 갈리는 스토어의 키다.
+type LaneKey struct {
+    CR   CRKey
+    Lane Lane // source | target
+}
+
 type Cache struct {
     // mu 는 **키 집합만** 보호한다. 항목 내용은 보호하지 않는다.
     mu        sync.RWMutex
-    discovery map[CRKey]*atomic.Pointer[DiscoveryEntry]
+    discovery map[LaneKey]*atomic.Pointer[DiscoveryEntry]
     probe     map[SubscriptionKey]*atomic.Pointer[ProbeEntry]
-    metadata  map[CRKey]*atomic.Pointer[BlueGreenMetadataEntry]
+    metadata  map[LaneKey]*atomic.Pointer[BlueGreenMetadataEntry]
     kube      map[CRKey]*atomic.Pointer[KubeEntry]
 
     // rds 만 맵이 아니다 — 리전 벌크라 CR 이 몇 개든 결과가 하나다.
@@ -106,8 +130,10 @@ func (c *Cache) probeSlot(key SubscriptionKey) *probeSlot
 type ProbeEntry struct {
     Key        SubscriptionKey
     Level      Level     // 지금 어떤 상태이고 얼마나 그러했는가
-    Edges      []Edge    // 60초치 완료 샘플
-    StartedAt  time.Time
+    Edges      []Edge    // 아직 ack 되지 않은 완료 샘플
+    LastSeq    EdgeToken // 마지막으로 발급한 순번
+    LostEdges  int       // 상한을 넘겨 버린 개수. 0 이 아니면 카운트를 못 믿는다
+    StartedAt  time.Time // **결과가 오기 전에** 찍는다
     ObservedAt time.Time
 }
 ```
@@ -154,11 +180,12 @@ func NewCache() *Cache
 func (c *Cache) probeSlot(key SubscriptionKey) *probeSlot
 
 // 워커가 부른다 — 맵을 거치지 않는다
-func (s *probeSlot) Put(res HostCheck, now time.Time)
+func (s *probeSlot) Start(now time.Time)                  // 던지기 직전
+func (s *probeSlot) Put(res HostCheck, now time.Time)     // 답이 왔을 때
 
-// 워커가 부른다 — 이쪽은 CR 하나에 하나뿐이라 맵 조회로 충분하다
-func (c *Cache) PutDiscovery(cr CRKey, e DiscoveryEntry)
-func (c *Cache) PutMetadata(cr CRKey, e BlueGreenMetadataEntry)
+// 워커가 부른다 — lane 별로 하나씩이라 맵 조회로 충분하다
+func (c *Cache) PutDiscovery(k LaneKey, e DiscoveryEntry)
+func (c *Cache) PutMetadata(k LaneKey, e BlueGreenMetadataEntry)
 func (c *Cache) PutKube(cr CRKey, e KubeEntry)
 func (c *Cache) PutRDS(e RDSEntry)
 
@@ -169,15 +196,55 @@ func (c *Cache) dropCR(cr CRKey)
 // 조립만 부른다 — 틱당 한 번
 func (c *Cache) view(cr CRKey) cacheView
 
+// control 이 checkpoint 를 저장한 뒤에 부른다. 그 순번까지 버린다.
+func (c *Cache) ackEdges(upTo map[SubscriptionKey]EdgeToken)
+
 // nil 은 미관측이다. zero 값과 구별되어야 한다.
 type cacheView struct {
-    Discovery *DiscoveryEntry
+    Discovery map[Lane]*DiscoveryEntry
+    Metadata  map[Lane]*BlueGreenMetadataEntry
     Probes    []ProbeEntry
-    Metadata  *BlueGreenMetadataEntry
     RDS       *RDSEntry
     Kube      *KubeEntry
 }
 ```
+
+### 프로브 수명 전체가 API에 있어야 한다
+
+이전 초안은 `Put` 하나뿐이었다. **그러면 다섯 가지를 구현할 수 없다.**
+
+| 필요한 것 | 무엇이 없었나 |
+|---|---|
+| **stall 판정** | `StartedAt`을 **결과가 오기 전에** 찍는 호출이 없었다. `Put`은 답이 왔을 때 부르는 것이다 |
+| 어디까지 처리했는지 | 엣지에 순번이 없어 *"이만큼 봤다"*를 말할 수 없었다 |
+| ack 후 폐기 | 버리는 호출이 없어 엣지가 60초 상한까지 쌓였다 |
+| 넘침 표시 | 조용히 버려지면 **카운트가 틀린 줄도 모른다** |
+| lane 구분 | 위 ④ |
+
+`Start`와 `Put`이 갈리는 것이 **stall 판정의 전부다.** `StartedAt > ObservedAt`이 *"던졌는데 답이 안 왔다"*이고, 그 간격이 주기를 크게 넘으면 워커가 멈춘 것이다 ([../spec/evidence.md](../spec/evidence.md)).
+
+### 토큰은 구독별 순번이다
+
+```go
+type EdgeToken uint64
+
+type Edge struct {
+    Seq   EdgeToken
+    At    time.Time
+    Check HostCheck
+}
+```
+
+```text
+Put      Seq = LastSeq + 1 로 append
+view     엣지와 그 최대 Seq 를 함께 준다
+control  판단 → checkpoint 저장 성공
+ackEdges Seq <= 토큰 인 것을 버린다
+```
+
+**checkpoint가 저장된 뒤에만 ack한다.** 그 전에 버리면 재시작 시 그 사이 엣지가 사라지고, **카운터가 세지 못한 전이가 생긴다** ([../spec/observation.md](../spec/observation.md)).
+
+**ack이 정상 경로이고 60초는 상한이다.** 상한에 걸려 버린 것은 `LostEdges`에 남는다 — **조용히 버리지 않는 것이 상한값보다 중요하다.** control은 그 값이 0이 아니면 *"이번 카운트는 못 믿는다"*를 판단할 수 있다.
 
 ### 각 메소드가 하는 일
 
@@ -192,15 +259,21 @@ mu.Unlock
 
 **있으면 그대로 주는 것이 중요하다.** 새로 만들어 주면 워커가 재시작할 때마다 `Level.Count`가 0으로 돌아가고, **게이트가 매번 처음부터 세게 된다.**
 
+**`Start(now)` — 던지기 직전에 시각만 찍는다.**
+
+```text
+이전 항목 Load → StartedAt = now → Store
+```
+
 **`Put(res, now)` — 누적을 갱신한다. 락 없다.**
 
 ```text
 이전 항목 Load  (없으면 zero 에서 시작)
-  Edge 하나 append
+  Seq = LastSeq + 1 로 Edge append
   res.Reachable 이 이전과 같으면  →  Count++
                         다르면  →  Since = now · Count = 1
-  now - 60s 보다 오래된 Edge 를 앞에서 자른다
-  StartedAt · ObservedAt 갱신
+  60초를 넘긴 Edge 를 앞에서 자르고, 자른 개수를 LostEdges 에 더한다
+  ObservedAt = now
 새 항목 Store
 ```
 
@@ -226,6 +299,17 @@ mu.RUnlock
 ```
 
 **`Load`한 포인터가 가리키는 값을 다시 복사하지 않는다.** 항목이 불변이므로 포인터를 그대로 넘겨도 안전하고, 그것이 조립을 싸게 만든다. **불변 규율이 깨지면 이 최적화가 곧 버그가 된다** — `TestCache_ConcurrentPutAndView`가 그것을 지킨다.
+
+**`ackEdges(upTo)` — 처리된 엣지를 버린다. 락 없다.**
+
+```text
+구독마다  이전 항목 Load
+          Seq <= 토큰 인 Edge 를 앞에서 버린다
+          LostEdges 는 그대로 둔다   ← 유실 사실은 control 이 볼 때까지 남는다
+          새 항목 Store
+```
+
+**`LostEdges`를 여기서 지우지 않는다.** 유실은 *"이 카운트를 못 믿는다"*는 사실이고, control이 그것을 보고 판단을 바꿀 기회를 가져야 한다. 언제 지울지는 아직 정하지 않았다(미확정).
 
 **`dropProbe`·`dropCR` — 지우고, 남은 것을 확인한다.**
 

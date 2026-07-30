@@ -43,7 +43,7 @@
 | 관측 해석 | 프로브 결과가 언제 목록을 바꾸는가 | [gates.md](gates.md) |
 | 목록 산출 | writer를 reader 풀에 함께 넣는가 | [ADR 0009](../decisions/0009-reader-pool-is-never-empty.md) |
 | 전환 감지·예산 | Blue/Green을 감지하는가, 얼마를 쓰는가 | [bluegreen.md](bluegreen.md) |
-| 연결 처리 | 전환할 때 기존 연결을 끊는가 | [ADR 0012](../decisions/0012-connection-handling-is-a-policy.md) |
+| 연결 처리 | 전환할 때 기존 연결을 끊는가 | [ADR 0013](../decisions/0013-host-change-is-two-axes.md) |
 
 네 층이 한 갈래에 있는 이유는 **전부 "변화를 어떻게 해석하고 무엇을 할 것인가"** 이기 때문이다. 운영자가 이 operator를 튜닝할 때 보는 곳이 여기 하나여야 한다.
 

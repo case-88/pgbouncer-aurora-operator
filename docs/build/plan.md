@@ -32,7 +32,7 @@
 
 소스별 Go 타입 다섯(`DiscoveryEntry`·`HostCheck`/`Edge`·`BlueGreenMetadataEntry`·`RDSEntry`·`KubeEntry`)이 못 박혔다.
 
-**다음은 `Snapshot`과 `Decision`이다.** 안쪽이 확정됐으므로 바깥이 따라온다. 다만 그 사이에 **번역**이 있다 — [boundaries.md](../spec/boundaries.md)가 control이 observe 타입을 import하지 않도록 정했으므로, 조립이 위 다섯을 control 소유 모양으로 옮긴다. 그것이 끝나면 함수 스펙이 닫힌다.
+**다음은 `Snapshot`과 `Decision`이다**(표의 B-03). 안쪽이 확정됐으므로 바깥이 따라온다. 다만 그 사이에 **번역**이 있다 — [boundaries.md](../spec/boundaries.md)가 control이 observe 타입을 import하지 않도록 정했으므로, 조립이 위 다섯을 control 소유 모양으로 옮기고 **spec 검증 사실까지 담는다**([ADR 0014](../decisions/0014-invalid-spec-is-a-fact.md)).
 
 ---
 
@@ -44,7 +44,8 @@
 |---|---|---|---|
 | ✅ | B-01 | 계층 골격 + **금지 import·금지 호출 검사** | I-4 · I-7 · I-8 (E2) |
 | ✅ | B-02 | `Decide` 시그니처 + 평상시 target 산출 | I-1 · I-7 · I-8 · I-10 · I-11 |
-| | B-03 | CRD 타입 — 커서와 표시 분리, `Options`의 출처 | I-9 (E1) |
+| | B-03 | **`Snapshot`·`Decision` 타입** — 조립의 번역과 검증 사실 | I-9 · [ADR 0014](../decisions/0014-invalid-spec-is-a-fact.md) (E1) |
+| | B-03b | status 커서 타입 — 커서와 표시 분리 | I-9 (E1) |
 | | B-04 | runtime 틱 펌프 + 실행 주체 대장 lock | [concurrency.md](../runtime/concurrency.md) (E2) |
 | | B-05 | contract 타입 + golden JSON | `spec/contract.md` (E2) |
 

@@ -52,7 +52,9 @@ RDS          이 틱에서 동기로 받아야 할 RDS 근거 (없으면 없음)
 
 유일한 예외가 RDS immediate이고, 그것은 의도적으로 동기다. 그래서 그 틱은 ~1초짜리가 되고, 그래서 immediate은 드물어야 한다 ([ADR 0007](../decisions/0007-rds-central-worker-token-bucket.md)).
 
-**`Sync`를 부르는 것은 runtime이다.** 워커는 프로세스 내부 자원이고 [../runtime/concurrency.md](../runtime/concurrency.md) 대장이 그것을 소유한다. apply는 클러스터 바깥 상태(CR·ConfigMap)를 쓰는 곳이라 종류가 다르다.
+**`Sync`를 부르는 것은 runtime이고 틱의 마지막이다** ([../runtime/concurrency.md](../runtime/concurrency.md)). 워커는 프로세스 내부 자원이고 대장이 그것을 소유한다 — apply는 클러스터 바깥 상태(CR·ConfigMap)를 쓰는 곳이라 종류가 다르다.
+
+**커서를 커밋하지 못한 판단으로 워커를 움직이지 않는다.** 그러면 다음 틱이 **자기가 시작한 적 없는 관측**을 보게 된다. 계획이 최종 상태형이므로 한 틱 늦어도 다음 틱이 같은 계획을 다시 낸다.
 
 ### 계획이 판정인 이유
 
