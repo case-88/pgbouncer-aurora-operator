@@ -85,29 +85,48 @@ type DiscoverySpec struct {
 // 꺼도 전환 자체는 된다 — writer/reader 시나리오가 결국 따라간다. 다만
 // backend 연결이 끊긴 시간이 길어진다. docs/spec/bluegreen.md
 type BlueGreenSpec struct {
+	// Enabled 는 메타데이터 함수 수집과 Blue/Green 시나리오를 켠다.
+	//
+	// 꺼도 전환 자체는 된다 — writer/reader 시나리오가 결국 따라간다. 다만
+	// backend 연결이 끊긴 시간이 길어진다. RDS 중앙 워커는 이 값과 무관하게
+	// 뜨고, Blue/Green describe 만 건너뛴다.
 	Enabled bool `json:"enabled,omitempty"`
 
-	// SwitchTimeout 과 SwitchResumeTimeout 이 플래그가 아니라 CR 인 이유는
-	// 스위치에 걸리는 시간이 워크로드마다 다르기 때문이다. Aurora 콘솔에서도
-	// 스위치마다 지정한다.
-	SwitchTimeout       metav1.Duration `json:"switchTimeout,omitempty"`
+	// SwitchTimeout 은 **전환 창 전체의 상한**이다. Switch 단계에 들어간
+	// 시각부터 재고, 만료가 가까울 때 스위치가 아직 진행 중이면 연장된다.
+	//
+	// 실측에서 이름 교체 완료가 +35.8s, green 임시 이름 소멸이 +80~84s 였다.
+	// 기본값은 그 관측 범위를 덮는다.
+	// +kubebuilder:default="2m"
+	SwitchTimeout metav1.Duration `json:"switchTimeout,omitempty"`
+
+	// SwitchResumeTimeout 은 **PAUSE 를 걸어 둔 채 green writer 개방을
+	// 기다리는 상한**이다. Switch/Done 에 들어간 시각부터 잰다.
+	//
+	// 실측에서 green writer 가 쓰기 허용으로 풀린 것이 +11.2s 였다.
+	// agent.selfResumeAfter 는 반드시 이 값보다 커야 한다 — 작으면 정상
+	// 전환 중에 agent 가 스스로 풀어 버린다. docs/spec/agent.md
+	// +kubebuilder:default="30s"
 	SwitchResumeTimeout metav1.Duration `json:"switchResumeTimeout,omitempty"`
 
+	// 아래 둘이 조작을 고르는 두 축이고 서로 독립이다.
+	// docs/decisions/0013-host-change-is-two-axes.md
+
 	// DropBlueConnections 는 전환 때 blue 를 붙들고 있는 client 를 끊을지
-	// 정한다. 비우면 **끊는다** — 기본값이 true 라서 포인터다.
+	// 정한다.
 	//
 	// 끄면 그 client 는 자기 연결이 끝날 때까지 blue 를 계속 붙든다. blue 는
 	// 아직 살아 있으므로 오류는 아니지만 수렴이 늦다.
-	// docs/decisions/0013-host-change-is-three-axes.md
-	DropBlueConnections *bool `json:"dropBlueConnections,omitempty"`
+	// +kubebuilder:default=true
+	DropBlueConnections bool `json:"dropBlueConnections,omitempty"`
 
 	// SuspendBlueWriteConnections 는 전환 동안 blue 쓰기를 PAUSE 로 멈출지
-	// 정한다. 비우면 **멈춘다** — 기본값이 true 라서 포인터다.
+	// 정한다.
 	//
 	// 멈추면 그 사이 요청이 끊기지 않고 큐에 쌓였다가 새 host 로 나가므로
 	// logical replication catch-up 이 짧아진다. 대가는 그 구간의 지연이다.
-	// Kill 여부와 독립된 선택이다.
-	SuspendBlueWriteConnections *bool `json:"suspendBlueWriteConnections,omitempty"`
+	// +kubebuilder:default=true
+	SuspendBlueWriteConnections bool `json:"suspendBlueWriteConnections,omitempty"`
 }
 
 // AgentSpec 은 config-agent 와 그 업그레이드 정책을 정한다.
@@ -139,7 +158,7 @@ type AgentSpec struct {
 	UpgradeWindow string `json:"upgradeWindow,omitempty"`
 
 	// SelfResumeAfter 는 PAUSE 가 이만큼 지속되면 agent 가 **스스로**
-	// RESUME 하는 임계다. 비우면 기본값 1m, 0 이면 비활성.
+	// RESUME 하는 임계다. 0 이면 비활성.
 	//
 	// operator 부재 중에는 podReclaimTimeout 이 동작하지 못한다 — Pod 를
 	// 회수할 주체가 죽어 있기 때문이다. 이것이 그 구멍을 막는 유일한 장치다.
@@ -148,6 +167,7 @@ type AgentSpec struct {
 	// 스스로 되돌리는 로컬 안전장치이며 host 를 고르지 않는다.
 	// 반드시 bluegreen.switchResumeTimeout 보다 커야 한다 — 작으면 정상
 	// 전환 중에 발동해 검증 전 트래픽을 흘려보낸다. docs/spec/agent.md
+	// +kubebuilder:default="1m"
 	SelfResumeAfter metav1.Duration `json:"selfResumeAfter,omitempty"`
 
 	// PodReclaimTimeout 은 agent 가 지시에 응답하지 않을 때 operator 가
@@ -345,26 +365,31 @@ type TopologyPolicySpec struct {
 	// 민감하고, 시간만 보면 단발 실패 후 시간만 흘러도 걸리기 때문이다.
 	// docs/spec/gates.md
 
-	// UnhealthyThreshold 는 연속 실패 횟수다. 0 이면 기본값 3.
-	// +kubebuilder:validation:Minimum=0
+	// UnhealthyThreshold 는 연속 실패 횟수다.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:default=3
 	UnhealthyThreshold int32 `json:"unhealthyThreshold,omitempty"`
-	// UnhealthyAfter 는 실패 지속 시간 하한이다. 비우면 기본값 5s.
+	// UnhealthyAfter 는 실패 지속 시간 하한이다.
+	// +kubebuilder:default="5s"
 	UnhealthyAfter metav1.Duration `json:"unhealthyAfter,omitempty"`
 
-	// HealthyThreshold 는 연속 성공 횟수다. 0 이면 기본값 2.
+	// HealthyThreshold 는 연속 성공 횟수다.
 	// 복구 판정에만 쓴다 — 이미 healthy 인 대상에는 적용하지 않는다.
-	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:default=2
 	HealthyThreshold int32 `json:"healthyThreshold,omitempty"`
-	// HealthyAfter 는 성공 지속 시간 하한이다. 비우면 기본값 5s.
+	// HealthyAfter 는 성공 지속 시간 하한이다.
+	// +kubebuilder:default="5s"
 	// 삭제 중인 Aurora 인스턴스가 잠깐 프로브에 응답할 수 있어, 그 깜빡임이
 	// 다시 들어오는 것을 막는다.
 	HealthyAfter metav1.Duration `json:"healthyAfter,omitempty"`
 
 	// MissingThreshold 는 discovery 목록에서 연속으로 안 보인 횟수다.
-	// 0 이면 기본값 3.
-	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:default=3
 	MissingThreshold int32 `json:"missingThreshold,omitempty"`
-	// MissingAfter 는 부재 지속 시간 하한이다. 비우면 기본값 30s.
+	// MissingAfter 는 부재 지속 시간 하한이다.
+	// +kubebuilder:default="30s"
 	//
 	// health 게이트와 층이 다르다. health 는 backend 목록에 넣고 빼는 것을,
 	// 이것은 프로브 타겟으로 계속 둘지를 정한다. 구 writer 가 강등 재시작

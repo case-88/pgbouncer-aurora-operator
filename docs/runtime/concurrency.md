@@ -30,7 +30,7 @@
 | 1 | SQL discovery | 계획의 `SourceDiscovery`·`TargetDiscovery` | **3s** (기본) | `aurora_replica_status` | 캐시 | 필요 | 계획에서 빠짐 · CR 삭제 · ctx |
 | 2 | monitor | 계획의 구독 하나 | **10s** 기본<br/>**1s** B/G 준비모드<br/>**100ms** failover 창 | healthy 판정 · writer 롤 · 읽기 전용 여부 · 인스턴스 이름 · IP/포트 | 캐시 | 필요 | **계획에서 빠짐** → 캐시 항목도 함께 삭제 |
 | 3 | bluegreen metadata function | 계획의 `MetadataFunc`<br/>**Blue writer · Green writer 각각** | idle **60s**<br/>prepared **1s**<br/>window **100ms** | `get_blue_green_fast_switchover_metadata()` — endpoint · role · status · update_stamp | 캐시 | 필요 | 계획에서 빠짐 · CR 삭제 |
-| 4 | RDS 중앙 워커<br/>**CR별이 아님** | manager 기동 | periodic: operator 옵션<br/>+ **startup 즉시 1회**<br/>immediate: control의 명령, **같은 틱 안 동기** | 리전 벌크 describe — cluster · instance · bluegreen | 캐시 | **필요** | ctx |
+| 4 | RDS 중앙 워커<br/>**CR별이 아님** | manager 기동<br/>**옵션과 무관** | periodic: operator 옵션<br/>+ **startup 즉시 1회**<br/>immediate: control의 명령, **같은 틱 안 동기** | 리전 벌크 describe — cluster · instance · bluegreen | 캐시 | **필요** | ctx |
 | 5 | control 틱 | 스스로 예약 | **1s** 기본 / **100ms** 고속<br/>(간격은 control이 정함) | 캐시 + CR | **CR 전부** · ConfigMap | 필요 | CR 삭제 · ctx |
 
 **워커는 캐시에만 쓴다. CR에 쓰는 주체는 control 틱 하나다.**
@@ -41,9 +41,37 @@
 
 **캐시는 잠그지 않는다.** 항목마다 갱신자가 하나이므로 원자적 참조 교체로 끝난다 — 자료구조와 그 근거는 [modules/cache.md](../modules/cache.md)가 소유한다. 여기서 중요한 것은 **항목 간 원자성이 필요하지 않다**는 점뿐이다. 소스마다 관측 시점이 다른 것은 이미 받아들인 전제다.
 
-**4번만 CR별이 아니라 하나다.** 리전 단위 벌크 조회라 CR이 몇 개든 호출 수가 늘지 않는다. 중복 호출을 막아야 하므로 leader에서만 돈다.
+**워커 주기는 모드에 따라 바뀌고, 모드를 판정하는 것은 워커가 아니라 control이다.** control이 **관측 계획에 주기를 담아** 내보내고 코디네이터가 그 주기로 워커를 돌린다 ([modules/control.md](../modules/control.md)).
 
-### RDS 호출 예산 — 토큰 버킷 하나
+**워커가 CR을 되읽어 주기를 맞추지 않는다.** 그러면 관측 계층이 판정 결과를 소비하게 되고, 그것이 옛 구현에서 코디네이터가 `status.blueGreen.phase`를 읽던 자리다. 워커가 스스로 상황을 판단해 주기를 바꾸는 것도 같은 이유로 막는다 ([I-7](../spec/invariants.md#i-7-판단-호출은-하나다)).
+
+**가속은 그 CR의 워커에만 적용된다.** 모드는 CR별로 판정되고 CR별로 게시된다. 전역으로 올리면 CR 수만큼 CPU가 곱해진다 — 한 클러스터의 failover 때문에 나머지 전부가 100ms로 도는 것은 실제로 operator를 무겁게 만든다.
+
+---
+
+## 주체별 주석
+
+아래는 **표 순서대로** 읽는다.
+
+### 2번 monitor
+
+**타겟별로 격리된 별도 워커다.** 인스턴스 하나의 지연이나 실패가 다른 인스턴스 관측을 막지 않는다. 실행 중인 개수는 계획에 따라 변하므로, 이 표는 인스턴스마다 행을 늘리지 않고 **한 행으로 유지한다.**
+
+### 3번 bluegreen 메타데이터 함수
+
+**이것도 타겟별로 격리된 별도 워커다.** Blue writer와 Green writer 양쪽을 **동시 병렬로** 쿼리한다. 함수 지원 여부가 **인스턴스 단위**이기 때문이다 — Blue가 미지원 버전인데 Green이 지원 버전일 수 있다. 어느 한쪽에서만 결과가 나와도 감지된다.
+
+주기가 상황에 따라 셋인 이유는 **`aurora_replica_status()`가 Blue/Green 스위치를 인지하지 못하기 때문**이다. 다른 시나리오는 discovery가 3초마다 알려 주지만 여기는 알려 줄 사람이 없어, 스위치 창에서는 control 틱과 같은 100ms까지 내려간다. 상세는 [../spec/bluegreen.md](../spec/bluegreen.md).
+
+**`spec.topologyPolicy.bluegreen.enabled`가 꺼져 있으면 이 워커는 아예 뜨지 않는다.**
+
+### 4번 RDS 중앙 워커
+
+**이것만 CR별이 아니라 하나다.** 리전 단위 벌크 조회라 CR이 몇 개든 호출 수가 늘지 않는다. 중복 호출을 막아야 하므로 leader에서만 돈다.
+
+> **`bluegreen.enabled`가 꺼져도 이 워커는 뜬다.** 여러 CR이 공유하는 주체이므로 한 CR의 옵션으로 죽일 수 없다 — **Blue/Green describe 체인만 건너뛴다.** 3번과 다른 점이다.
+
+#### RDS 호출 예산 — 토큰 버킷 하나
 
 전역 버킷 하나가 **모든** RDS 호출을 통제한다. 충전율은 operator 옵션이고, 버킷 용량은 충전율의 1~2초분으로 잡아 짧은 burst만 허용한다. periodic이든 immediate든 **호출 1회당 1장**을 차감한다.
 
@@ -54,21 +82,9 @@
 
 **immediate는 periodic 주기를 당기지 않는다.** 두 경로는 결과 캐시만 공유한다. 합치기는 동시에 들어온 immediate 요청끼리만 한다 — 합쳐진 호출은 토큰도 1장만 쓴다.
 
-**가속은 그 CR의 워커에만 적용된다.** 모드는 CR별로 판정되고 CR별로 게시된다. 전역으로 올리면 CR 수만큼 CPU가 곱해진다 — 한 클러스터의 failover 때문에 나머지 전부가 100ms로 도는 것은 실제로 operator를 무겁게 만든다.
+### 5번 control 틱
 
-**워커 주기는 모드에 따라 바뀌고, 모드를 판정하는 것은 워커가 아니라 control이다.** control이 **관측 계획에 주기를 담아** 내보내고 코디네이터가 그 주기로 워커를 돌린다 ([modules/control.md](../modules/control.md)).
-
-**워커가 CR을 되읽어 주기를 맞추지 않는다.** 그러면 관측 계층이 판정 결과를 소비하게 되고, 그것이 옛 구현에서 코디네이터가 `status.blueGreen.phase`를 읽던 자리다. 워커가 스스로 상황을 판단해 주기를 바꾸는 것도 같은 이유로 막는다 ([I-7](../spec/invariants.md#i-7-판단-호출은-하나다)).
-
-**2번은 타겟별로 격리된 별도 워커다.** 인스턴스 하나의 지연이나 실패가 다른 인스턴스 관측을 막지 않는다. 실행 중인 monitor 워커의 개수는 (1)의 결과에 따라 변하므로, 이 표는 인스턴스마다 행을 늘리지 않고 **2번 한 행으로 유지한다.**
-
-**3번도 타겟별로 격리된 별도 워커다.** Blue writer와 Green writer 양쪽을 **동시 병렬로** 쿼리한다. 함수 지원 여부가 **인스턴스 단위**이기 때문이다 — Blue가 미지원 버전인데 Green이 지원 버전일 수 있다. 어느 한쪽에서만 결과가 나와도 감지된다.
-
-주기가 상황에 따라 셋인 이유는 **`aurora_replica_status()`가 Blue/Green 스위치를 인지하지 못하기 때문**이다. 다른 시나리오는 discovery가 3초마다 알려 주지만 여기는 알려 줄 사람이 없어, 스위치 창에서는 control 틱과 같은 100ms까지 내려간다. 상세는 [../spec/bluegreen.md](../spec/bluegreen.md).
-
-이 워커는 `spec.topologyPolicy.bluegreen`이 꺼져 있으면 아예 뜨지 않는다.
-
-5번은 소스들을 종합적으로 보고 상황을 판정해 해당 시나리오로 진입한다.
+소스들을 종합적으로 보고 상황을 판정해 해당 시나리오로 진입한다.
 
 ---
 

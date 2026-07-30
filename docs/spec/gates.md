@@ -33,8 +33,10 @@
 | ----------------------- | -------- | --- | ----------------- |
 | `unhealthyThreshold`    | 연속 실패 횟수 | 3   | 항상                |
 | `unhealthyAfter`        | 실패 지속 시간 | `5s` | 항상                |
-| `healthyThreshold`      | 연속 성공 횟수 | 3   | **unhealthy일 때만** |
+| `healthyThreshold`      | 연속 성공 횟수 | 2   | **unhealthy일 때만** |
 | `healthyAfter`          | 성공 지속 시간 | `5s` | **unhealthy일 때만** |
+
+> **기본값의 정본은 `+kubebuilder:default` 마커다.** 이 표는 판정 구조를 보여 주기 위한 것이고, 값이 어긋나면 코드가 맞다 — 실제로 이 표의 `healthyThreshold`가 코드와 어긋나 있었다.
 
 **healthy 쪽은 복구 판정 전용이다.** 이미 healthy인 대상에는 적용하지 않는다 — 다시 넣을 것이 없기 때문이다.
 

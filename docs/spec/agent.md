@@ -303,5 +303,5 @@ sweep의 오류는 무시하고 계속 돈다. 이미 사라진 client일 수 �
 ## 미확정
 
 - **annotation 키 이름과 페이로드 모양** — ack·monitor 두 키의 정확한 이름과 JSON 구조. `spec/contract.md`에서 정한다
-- **`selfResumeAfter` > `switchResumeTimeout` 검증을 어디서 하는가** — CEL 로 CRD 에서 막을지, control 이 거부할지
+- **`selfResumeAfter` > `switchResumeTimeout` 교차 검증** — 기본값은 `1m` > `30s` 로 맞춰 두었다. 사용자가 뒤집은 값을 넣는 것을 CEL 로 막을지 정해야 한다
 - **sweep 간격** — 너무 짧으면 admin 콘솔을 때리고, 길면 `PAUSE`가 늦게 풀린다

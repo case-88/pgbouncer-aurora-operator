@@ -89,8 +89,27 @@ Green writer의 쓰기 개방 여부는 monitor가 수집한다([evidence.md](ev
 
 ***
 
-## 스위치 타임아웃은 CR에 있다
+## 예산은 둘이고 재는 대상이 다르다
 
-`switchTimeout`과 `switchResumeTimeout`은 operator 플래그가 아니라 **CR의** **`spec.topologyPolicy.bluegreen`** **아래**에 둔다.
+| 필드 | 무엇을 재나 | 기준 시각 | 기본 |
+|---|---|---|---|
+| `switchTimeout` | **전환 창 전체** | `Switch`에 들어간 시각 | `2m` |
+| `switchResumeTimeout` | **`PAUSE`를 걸어 둔 채 green writer 개방을 기다리는 시간** | `Switch/Done`에 들어간 시각 | `30s` |
 
-스위치에 걸리는 시간이 워크로드마다 다르고, Aurora 콘솔에서도 스위치 자체에 타임아웃을 지정한다. **클러스터마다 다른 값은 CR 필드이고, 모든 CR에 같은 값은 operator 플래그다.** 이것이 두 곳을 가르는 기준이다.
+기본값의 근거는 실측이다 — green writer가 쓰기 허용으로 풀린 것이 **+11.2s**, 이름 교체 완료가 **+35.8s**, green 임시 이름 소멸이 **+80~84s**였다. `switchResumeTimeout`은 첫 값의 세 배 남짓이고, `switchTimeout`은 나머지 관측 범위를 덮는다.
+
+**`switchTimeout`은 컷오프가 아니라 연장된다.** 만료가 가까울 때 스위치가 아직 진행 중이면 늘린다 — 시계만 보고 닫으면 진행 중인 전환을 놓친다.
+
+### `agent.selfResumeAfter`와의 순서
+
+```text
+switchResumeTimeout (30s)  <  agent.selfResumeAfter (1m)  <  query_wait_timeout (120s)
+```
+
+**가운데가 왼쪽보다 작으면 안 된다.** agent의 자가 해제가 정상 전환 중에 발동해, 매니저가 green 개방을 검증하지 못한 상태로 트래픽을 흘려보낸다 ([../spec/agent.md](agent.md)).
+
+**오른쪽보다 크면 의미가 없다.** pgbouncer가 큐를 오류로 풀어 버린 뒤에 복구를 시도하게 된다.
+
+### 왜 플래그가 아니라 CR 필드인가
+
+스위치에 걸리는 시간이 워크로드마다 다르고, Aurora 콘솔에서도 스위치 자체에 타임아웃을 지정한다. **클러스터마다 다른 값은 CR 필드이고, 모든 CR에 같은 값은 operator 플래그다** ([operator.md](operator.md)).
