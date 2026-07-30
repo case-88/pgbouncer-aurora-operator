@@ -93,12 +93,12 @@ Green writer의 쓰기 개방 여부는 monitor가 수집한다([evidence.md](ev
 
 | 필드 | 무엇을 재나 | 기준 시각 | 기본 |
 |---|---|---|---|
-| `switchTimeout` | **전환 창 전체** | `Switch`에 들어간 시각 | `2m` |
-| `switchResumeTimeout` | **`PAUSE`를 걸어 둔 채 green writer 개방을 기다리는 시간** | `Switch/Done`에 들어간 시각 | `30s` |
+| `switchTimeout` | **관측이 고장났을 때 창을 강제로 닫는 시간** | `Switch`에 들어간 시각 | `2m` |
+| `switchResumeTimeout` | **`PAUSE`의 최대 시간** — `Resume`으로 강제 진입시킨다 | `Switch/Done`에 들어간 시각 | `30s` |
 
-기본값의 근거는 실측이다 — green writer가 쓰기 허용으로 풀린 것이 **+11.2s**, 이름 교체 완료가 **+35.8s**, green 임시 이름 소멸이 **+80~84s**였다. `switchResumeTimeout`은 첫 값의 세 배 남짓이고, `switchTimeout`은 나머지 관측 범위를 덮는다.
+**둘의 성격이 다르다.** `switchTimeout`은 *"관측을 못 믿게 됐으니 닫는다"*는 안전장치이고, `switchResumeTimeout`은 *"`PAUSE`를 이보다 오래 붙들지 않는다"*는 전이 타이머다. 만료 시 동작은 [../scenarios/bluegreen.md](../scenarios/bluegreen.md)가 phase별로 정한다.
 
-**`switchTimeout`은 컷오프가 아니라 연장된다.** 만료가 가까울 때 스위치가 아직 진행 중이면 늘린다 — 시계만 보고 닫으면 진행 중인 전환을 놓친다.
+기본값의 근거는 실측이다 — green writer 개방 **+11.2s**(→ 세 배가 `30s`), 이름 교체 완료 **+35.8s**, green 임시 이름 소멸 **+80~84s**. AWS wrapper가 `switchTimeout` 기본 3분을 쓴다.
 
 ### `agent.selfResumeAfter`와의 순서
 

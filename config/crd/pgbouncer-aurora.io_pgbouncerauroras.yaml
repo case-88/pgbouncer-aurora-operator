@@ -10864,21 +10864,28 @@ spec:
                       switchResumeTimeout:
                         default: 30s
                         description: |-
-                          SwitchResumeTimeout 은 **PAUSE 를 걸어 둔 채 green writer 개방을
-                          기다리는 상한**이다. Switch/Done 에 들어간 시각부터 잰다.
+                          SwitchResumeTimeout 은 **PAUSE 의 최대 시간**이다. Switch/Done 에서
+                          green writer 개방을 기다리는 동안 이 시간이 되면, 개방을 못 봤어도
+                          Resume/Started 로 **강제 진입**한다. 포기가 아니라 전이다.
 
-                          실측에서 green writer 가 쓰기 허용으로 풀린 것이 +11.2s 였다.
+                          계속 멈춰 있으면 pgbouncer query_wait_timeout 에 걸려 어차피 오류가
+                          되고 그때는 회복 경로도 없다. 실측 green 개방이 +11.2s 다.
                           agent.selfResumeAfter 는 반드시 이 값보다 커야 한다 — 작으면 정상
                           전환 중에 agent 가 스스로 풀어 버린다. docs/spec/agent.md
                         type: string
                       switchTimeout:
                         default: 2m
                         description: |-
-                          SwitchTimeout 은 **전환 창 전체의 상한**이다. Switch 단계에 들어간
-                          시각부터 재고, 만료가 가까울 때 스위치가 아직 진행 중이면 연장된다.
+                          SwitchTimeout 은 **관측이 고장났을 때 창을 강제로 닫는 시간**이다.
+                          만료되면 스위치오버가 완료된 것으로 간주하고 원본 discovery 의
+                          인스턴스 엔드포인트로 게시한 뒤 커서를 해제한다.
 
-                          실측에서 이름 교체 완료가 +35.8s, green 임시 이름 소멸이 +80~84s 였다.
-                          기본값은 그 관측 범위를 덮는다.
+                          창이 열려 있다는 것은 IP 좌표로 라우팅한다는 뜻이므로, 관측이 죽으면
+                          DB 가 정상인데도 잘못된 host 를 영원히 가리킬 수 있다. 그것을 막는
+                          유일한 장치다. 진행 중임을 관측한 동안에만 연장된다.
+
+                          AWS JDBC/Python wrapper 가 기본 3분을 쓴다.
+                          docs/scenarios/bluegreen.md
                         type: string
                     type: object
                   dropOldWriterConnections:
