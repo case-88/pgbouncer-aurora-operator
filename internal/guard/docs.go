@@ -41,8 +41,10 @@ var (
 	// 분량 상한은 없다. 장르가 섞였는지는 사람이 본다 — 자동으로 잡을 좋은
 	// 대리 지표가 없고, 크기로 강제하면 함수 스펙까지 내려가는 문서를
 	// 쪼개도록 압박한다. docs/README.md 가 이것을 E4 로 명시한다.
-	headerRe = regexp.MustCompile(`장르:\s*\S+.*수명:`)
-	linkRe   = regexp.MustCompile(`\]\(([^)]+)\)`)
+	headerRe   = regexp.MustCompile(`장르:\s*\S+.*수명:`)
+	linkRe     = regexp.MustCompile(`\]\(([^)]+)\)`)
+	headingRe  = regexp.MustCompile(`^#{1,6}\s+(.*)$`)
+	slugDropRe = regexp.MustCompile("[^\\p{L}\\p{N}\\s_-]")
 	// 문서가 언급하는 CR 경로. spec 으로 시작하는 점 표기만 본다.
 	specPathRe = regexp.MustCompile(`spec\.[a-zA-Z][a-zA-Z0-9.]*`)
 )
@@ -78,6 +80,11 @@ func CheckDocs(root string) ([]DocFinding, error) {
 		return nil, err
 	}
 
+	anchors, err := docAnchors(files)
+	if err != nil {
+		return nil, err
+	}
+
 	out := checkDocMap(docsDir, files)
 	for _, path := range files {
 		rel, _ := filepath.Rel(docsDir, path)
@@ -90,7 +97,7 @@ func CheckDocs(root string) ([]DocFinding, error) {
 		isADR := strings.HasPrefix(rel, "decisions/") && rel != "decisions/README.md"
 
 		out = append(out, checkShape(rel, lines, isADR)...)
-		out = append(out, checkLinks(docsDir, rel, lines)...)
+		out = append(out, checkLinks(docsDir, rel, lines, anchors)...)
 		out = append(out, checkCRPaths(rel, lines, specPaths, mapPaths)...)
 	}
 	return out, nil
@@ -162,24 +169,67 @@ func checkShape(rel string, lines []string, isADR bool) []DocFinding {
 	return out
 }
 
-// checkLinks 는 상대 링크가 실제 파일을 가리키는지 본다.
-func checkLinks(docsDir, rel string, lines []string) []DocFinding {
+// headingSlug 는 GitHub 이 헤딩에 붙이는 앵커 이름을 만든다.
+func headingSlug(text string) string {
+	t := strings.ToLower(strings.TrimSpace(text))
+	t = strings.ReplaceAll(t, "`", "")
+	t = strings.ReplaceAll(t, "*", "")
+	t = slugDropRe.ReplaceAllString(t, "")
+	t = strings.Join(strings.Fields(t), "-")
+	return strings.Trim(t, "-")
+}
+
+// docAnchors 는 파일마다 실제 존재하는 앵커 집합을 만든다.
+func docAnchors(files []string) (map[string]map[string]bool, error) {
+	out := map[string]map[string]bool{}
+	for _, path := range files {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		set := map[string]bool{}
+		for _, line := range strings.Split(string(raw), "\n") {
+			if m := headingRe.FindStringSubmatch(line); m != nil {
+				set[headingSlug(m[1])] = true
+			}
+		}
+		out[filepath.Clean(path)] = set
+	}
+	return out, nil
+}
+
+// checkLinks 는 상대 링크가 실제 파일과 앵커를 가리키는지 본다. 앵커가 빠지면
+// 링크는 조용히 문서 맨 위로 떨어진다 — 끊어진 것보다 찾기 어렵다.
+func checkLinks(docsDir, rel string, lines []string, anchors map[string]map[string]bool) []DocFinding {
 	var out []DocFinding
 	dir := filepath.Dir(filepath.Join(docsDir, rel))
 	for i, line := range lines {
 		for _, m := range linkRe.FindAllStringSubmatch(line, -1) {
-			target := m[1]
-			if strings.Contains(target, "://") || strings.HasPrefix(target, "#") {
+			raw := m[1]
+			if strings.Contains(raw, "://") {
 				continue
 			}
-			if idx := strings.Index(target, "#"); idx >= 0 {
-				target = target[:idx]
+			target, anchor, _ := strings.Cut(raw, "#")
+			var full string
+			switch {
+			case target == "":
+				full = filepath.Join(docsDir, rel) // 같은 문서 안
+			default:
+				full = filepath.Join(dir, target)
+				if _, err := os.Stat(full); err != nil {
+					out = append(out, DocFinding{rel, i + 1, "끊어진 링크 " + raw})
+					continue
+				}
 			}
-			if target == "" {
+			if anchor == "" {
 				continue
 			}
-			if _, err := os.Stat(filepath.Join(dir, target)); err != nil {
-				out = append(out, DocFinding{rel, i + 1, "끊어진 링크 " + m[1]})
+			set, known := anchors[filepath.Clean(full)]
+			if !known {
+				continue // md 가 아닌 대상
+			}
+			if !set[anchor] {
+				out = append(out, DocFinding{rel, i + 1, "없는 앵커 " + raw})
 			}
 		}
 	}

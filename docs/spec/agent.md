@@ -149,6 +149,26 @@ KILL_CLIENT <id>   반복
 
 ---
 
+## generation 완료는 두 조각으로만 판정한다
+
+> **설정 파일의 host 변경**과 **`RELOAD`**(`PAUSE` 계열이면 **`RESUME`**까지)만 성공하면 그 generation은 정상 완료다.
+
+| 조각 | 실패하면 |
+|---|---|
+| 설정 파일 쓰기 | **완료 아님** — 재시작하면 옛 host로 부팅한다 |
+| `RELOAD` | **완료 아님** — 라우팅이 안 바뀐다. 게시가 무효다 |
+| `RESUME` | **완료 아님** — 멈춘 채 남는다 |
+| `PAUSE` | 유감일 뿐. 원자성을 잃지만 전환은 된다 |
+| `KILL` | 유감일 뿐. 옛 host를 붙든 연결이 남아 수렴이 늦다 |
+
+**최선 조각의 실패는 오류가 아니라 사실로 ack에 담는다** ([I-6](invariants.md#i-6-관측-실패는-에러가-아니라-사실이다)과 같은 형태). 운영자는 "kill이 실패했다"를 볼 수 있고, 전환은 그것과 무관하게 진행된다.
+
+전부 성공해야 완료로 치면 **사용자가 고른 부가 옵션 하나가 전환 자체를 막는다.** kill은 impact를 줄이려고 켜는 것인데 그것이 전환을 실패시키면 목적이 뒤집힌다.
+
+이 기준이 `PAUSE` 응답 문제도 함께 닫는다 — **응답이 오지 않는 것 자체가 실패가 아니다.** 연결을 버리고 `RESUME`을 보내면 완료다.
+
+---
+
 ## 순서의 근거
 
 **`RELOAD`가 `KILL`보다 먼저다.** `close_needed`는 `RELOAD`가 세우는 표시이므로, **그 전에는 끊을 대상을 특정할 수 없다.**
@@ -177,7 +197,7 @@ sweep의 오류는 무시하고 계속 돈다. 이미 사라진 client일 수 �
 
 ### A를 버려도 `RESUME`은 반드시 보낸다
 
-**연결을 버리는 것은 pause를 푸는 것이 아니다.** `PAUSE`가 이미 접수되었으므로 pooler는 여전히 멈춰 있다. `RESUME`만이 그것을 푼다.
+**연결을 버리는 것은 pause를 푸는 것이 아니다.** `PAUSE`가 이미 접수되었으므로 pooler는 여전히 멈춰 있다. `RESUME`만이 그것을 풀고, **그래서 `RESUME`은 필수 조각이다**(위).
 
 이미 풀려 있는데 보내는 것은 무해하고, **안 보내서 멈춘 채 남는 것은 장애다.** 같은 이유로 `PAUSE`를 건 뒤 어느 단계가 실패해도 best-effort `RESUME`을 보낸다.
 
@@ -188,6 +208,11 @@ sweep의 오류는 무시하고 계속 돈다. 이미 사라진 client일 수 �
 | 이름 | 잠그는 것 |
 |---|---|
 | `TestAgent_MethodsAreExactlyFour` | 시나리오가 조작을 조립하지 못한다 |
+| `TestAgent_KillFailureStillAcksApplied` | 최선 조각이 실패해도 완료다 |
+| `TestAgent_PauseFailureStillAcksApplied` | 같음 |
+| `TestAgent_ReloadFailureAcksNotApplied` | 필수 조각은 완료를 막는다 |
+| `TestAgent_ResumeFailureAcksNotApplied` | 같음 |
+| `TestAgent_BestEffortFailureIsInAck` | 실패가 사실로 담긴다 |
 | `TestAgent_PauseHoldsItsOwnSession` | A와 B를 합치면 교착한다는 것을 재현·방지 |
 | `TestAgent_ReloadPrecedesKill` | `close_needed`가 세워진 뒤에 끊는다 |
 | `TestAgent_KillTargetsActiveOnly` | **`waiting` client가 살아남는다** |
