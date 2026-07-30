@@ -102,7 +102,8 @@ green 멤버가 창 중에 바뀌었다면 그것은 다음 판정의 입력이�
 
 | (phase, step)    | 판단 조건                                                            | 커밋하는 것                      | 외부 동작                                                       |
 | ---------------- | :--------------------------------------------------------------- | --------------------------- | ----------------------------------------------------------- |
-| `Switch/Started` | (메타데이터 `IN_PROGRESS` **OR** 의심 경로 확정) AND 현재 호스트가 blue | 대상 green 좌표 · 게시 generation | **`PAUSE` ‖ (옵션) `KILL_CLIENT` → `RELOAD`** |
+| `Suspect/Started` **(옵셔널)** | 메타데이터를 못 씀 AND blue writer `read_only=true` 관측 | 의심 시각 · 근거 | **없음 — 아무것도 게시하지 않는다** |
+| `Switch/Started` | (메타데이터 `IN_PROGRESS` **OR** `Suspect` 확정) AND 현재 호스트가 blue | 대상 green 좌표 · 게시 generation | **`PAUSE` ‖ (옵션) `KILL_CLIENT` → `RELOAD`** |
 | `Switch/Done`    | `Switch/Started` 게시 generation에 **agent ack 수렴** | 수렴한 generation | 없음 |
 | `Resume/Started` | `Switch` 완료 AND (**green writer 쓰기 개방 관측** **OR** 메타데이터 `POST` **OR** `switchResumeTimeout` 만료) | 게시 generation | **`RESUME`** |
 | `Resume/Done`    | `Resume/Started` 게시 generation에 ack 수렴 | 수렴한 generation | 없음 |
@@ -111,7 +112,7 @@ green 멤버가 창 중에 바뀌었다면 그것은 다음 판정의 입력이�
 
 **조건에 `OR`가 들어간 두 자리가 이 시나리오의 견고함을 정한다.**
 
-- `Switch/Started` — 함수를 못 쓰는 환경은 `IN_PROGRESS`를 **볼 수 없다.** 의심 경로가 그 길이다
+- `Switch/Started` — 함수를 못 쓰는 환경은 `IN_PROGRESS`를 **볼 수 없다.** `Suspect`가 그 길이다
 - `Resume/Started` — `SWITCHOVER_IN_POST_PROCESSING`은 **함수에만 있고 RDS API에는 없다** ([../spec/observation.md](../spec/observation.md)). 함수 없는 환경이 `POST`만 기다리면 매번 `switchResumeTimeout`을 꽉 채운다. **green 쓰기 개방은 프로브로 보이고 실측 +11.2s로 더 빠르다**
 
 `Prepare`는 커서가 아니라 **모드**다. deployment가 있으면 폴링이 올라가고 그 상태로 며칠도 대기한다.
@@ -149,7 +150,7 @@ green 멤버가 창 중에 바뀌었다면 그것은 다음 판정의 입력이�
 
 |  | RESUME 조건                           |
 | ------ | ----------------------------------- |
-| writer | **green writer의 read-write가 관측된 뒤** |
+| writer | **green writer 쓰기 개방 관측 OR 메타데이터 `POST` OR `switchResumeTimeout` 만료** |
 | reader | 즉시 — green reader는 처음부터 정상이다        |
 
 **전체 배리어를 두지 않는다.** writer가 열리기를 기다리느라 reader 트래픽까지 멈출 이유가 없다. 그리고 green이 아직 안 열렸는데 writer를 풀면 대기자들이 에러만 받는다.
@@ -183,11 +184,40 @@ green 멤버가 창 중에 바뀌었다면 그것은 다음 판정의 입력이�
                       → Switch (한방)
 ```
 
-**의심 구간에는 아무것도 게시하지 않는다.** 활성 설정이 blue로 남아 있으므로 재시작해도 blue로 부팅하고, 만료되면 **되돌릴 것이 없다.**
+**의심 구간에는 아무것도 게시하지 않는다.** 활성 설정이 blue로 남아 있으므로 재시작해도 blue로 부팅하고, 취소되면 **되돌릴 것이 없다.**
 
 **immediate가 실패해도 막히지 않는다.** green writer의 쓰기 개방은 그 자체로 강한 근거다 — 그것을 봤다는 것은 이미 전환이 끝났다는 뜻이므로 hold할 이유가 없다.
 
-의심은 phase가 아니다. 커서를 열지 않고, 실패하면 다음 틱에 같은 관측에서 재유도한다.
+### `Suspect`는 커서를 갖는다 — 옵셔널하고 후퇴 가능하다
+
+**옵셔널이다.** 메타데이터를 쓸 수 있으면 `IN_PROGRESS`를 바로 보고 `Switch`로 직행하므로 이 phase를 거치지 않는다.
+
+**커서를 갖는 이유는 재시작이다.** 커서가 없으면 재시작이 *"+8.6s에 read-only를 봤다"*는 사실과 가속을 함께 잃고, 다음 관측까지 다시 눈이 먼다. 실측에서 green 개방이 +11.2s이므로 **그 2.6초 구간을 잃는 것이 곧 전환을 놓치는 것이다.**
+
+커밋하는 것은 **의심 시각과 근거**뿐이다. 게시 generation이 없다 — 게시하지 않으므로.
+
+| 나가는 길 | 조건 |
+|---|---|
+| **`Switch`로 전진** | RDS immediate로 스위치 시작 확정 **OR** green writer 쓰기 개방 관측 |
+| **취소** | blue writer가 `read_only=false`로 돌아옴 — 오판이었다 |
+| **취소** | `switchTimeout` 만료 |
+
+> **후퇴가 아니라 커서 해제다.** 다만 그 해제가 **완료가 아니라 취소**를 뜻하는 유일한 자리다.
+
+[ADR 0006](../decisions/0006-phase-is-a-transition-cursor.md)의 "후퇴 없음"은 그대로다 — `Suspect`에서 `Switch`로만 가고 뒤로 가지 않는다. 커서 해제는 이미 그 규칙의 예외로 적혀 있다 ([../spec/state.md](../spec/state.md)).
+
+**새로운 것은 해제의 의미가 둘로 갈린다는 점이다.**
+
+| 해제 | 뜻 | 어디서 |
+|---|---|---|
+| 완료 | 전환이 끝났다 | `Settle/Done` |
+| **취소** | **전환이 일어나지 않았다** | **`Suspect`** |
+
+취소가 안전한 근거는 **부작용이 없다는 것 하나**다. `Suspect`는 게시하지 않으므로 커서를 버려도 세상에 아무 일도 일어나지 않는다. 다른 phase는 이미 게시했기 때문에 버리면 그 게시가 고아가 된다 — 그래서 그쪽 만료는 취소가 아니라 강행이다.
+
+**오판이 실재한다.** blue writer의 `read_only=true`는 B/G 말고도 나온다 — 수동 설정 변경, failover 중 강등. 그때 `Switch`로 밀고 나가면 **일어나지 않은 전환을 실행한다.** 그래서 되돌아갈 길이 필요하고, 그 길이 안전한 것이 이 phase의 설계 조건이다.
+
+**만료 동작이 `Switch` 이후와 반대인 것도 같은 이유다.** `Switch` 이후의 만료는 게시한 것을 마무리하려고 **강행**하지만, `Suspect`의 만료는 게시한 것이 없으니 **취소**한다.
 
 ***
 
@@ -207,10 +237,13 @@ AWS JDBC/Python wrapper가 기본 3분을 쓴다. 우리 기본값은 `2m`이다
 
 | 만료 시 phase | 걸려 있는 것 | 하는 일 |
 |---|---|---|
+| `Suspect/Started` | **없음 — 게시한 것이 없다** | **취소.** 커서만 지운다 |
 | `Switch/Started` | ack 대기 · suspend면 `PAUSE` | **`Resume`을 먼저 강제**하고 `Settle` 강행 |
 | `Switch/Done` | suspend면 `PAUSE` | 같음. 다만 보통 `switchResumeTimeout`이 먼저 터진다 |
 | `Resume/Started` · `Resume/Done` | 없음 | `Settle` 강행 |
 | `Settle/Started` | ack 대기 | 이미 표준명을 게시했다. 커서만 해제한다 |
+
+**`Suspect`만 강행이 아니라 취소다.** 게시한 것이 없으니 마무리할 것도 없다.
 
 **`PAUSE`가 걸려 있으면 무슨 일이 있어도 `RESUME`이 먼저 나간다.** 창을 닫으면서 멈춘 채 남기면 그것이 가장 나쁜 결말이다.
 
@@ -310,8 +343,6 @@ blue와 green의 멤버 수는 다를 수 있다(사용자가 스위치 전 gree
 
 * **`switchTimeout`에서 agent 데드라인을 어떻게 쪼개는가** — `PAUSE`가 끝내 반환되지 않을 때의 경로는 [../spec/agent.md](../spec/agent.md)가 정한다. 남은 예산을 어떤 비율로 나눌지가 남았다
 
-* **`RESUME`** **포기 조건** — green writer가 끝내 열리지 않을 때 대기자를 언제 에러로 전환하는지
-
 * **메타데이터 함수의 두 번의 단절** — 전환 중 조회 실패, 완료 후 함수 무효. 그 부재를 무엇으로 읽을지
 
 * **연쇄 스위치오버** — 창 중에 또 다른 B/G가 시작되는 경우
@@ -324,6 +355,10 @@ blue와 green의 멤버 수는 다를 수 있다(사용자가 스위치 전 gree
 | ------------------------------------------------ | -------------------- |
 | `TestBlueGreen_PrepareOpensNoCursor`             | `Prepare`는 모드다       |
 | `TestBlueGreen_SuspectPublishesNothing`          | 의심 구간은 게시하지 않는다      |
+| `TestBlueGreen_SuspectSurvivesRestart`           | 커서를 갖는 이유 — 가속과 근거가 남는다 |
+| `TestBlueGreen_SuspectCancelsOnReadWriteReturn`  | 오판이면 되돌아간다           |
+| `TestBlueGreen_SuspectCancelsOnExpiry`           | 만료는 강행이 아니라 취소다      |
+| `TestBlueGreen_SuspectIsSkippedWhenMetadataWorks` | 옵셔널 phase 다          |
 | `TestBlueGreen_TargetMapFreezesAtWindowOpen`     | 창 안에서 지도가 바뀌지 않는다    |
 | `TestBlueGreen_UsesIPNotName`                    | 좌표는 IP가 기본           |
 | `TestBlueGreen_FallsBackToNameWhenIPUnreachable` | IP 폴백                |
