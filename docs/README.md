@@ -101,6 +101,7 @@
 | [build/gates.md](build/gates.md) | 작업 | 배치를 시작·종료해도 되는가? | 방식이 바뀌면 교체 |
 | [build/plan.md](build/plan.md) | 작업 | 다음에 무엇을 짜는가? | 끝나면 삭제 |
 | [build/gap.md](build/gap.md) | 작업 | 이전 빌드에 있는데 지금 설계에 없는 것은? | 이관 끝나면 삭제 |
+| [build/decisions-needed.md](build/decisions-needed.md) | 작업 | 지금 막혀 있는 결정은 무엇인가? | 답이 채워지면 삭제 |
 
 ### 나중에 생길 것
 
