@@ -825,7 +825,7 @@ lane=handoff  member=cluster:reader  coordinate=cluster-ro  <cluster>-ro.<domain
 
 - **`live`/`cached` 규칙의 적용 범위** — "새 멤버 승인은 live만"이 discovery에만 적용되는지, monitor·RDS에도 같은 규칙이 필요한지
 - **`Checked`/`Exists`를 어느 소스까지 적용할지** — B/G 조회에는 확실히 필요하다. discovery와 monitor에도 같은 구분이 필요한 자리가 있는지
-- **멤버 health 합성 규칙** — 카운터가 구독 단위로 쌓이는 것은 정해졌다 ([../modules/cache.md](../modules/cache.md)). 좌표 둘이 서로 다른 시각에 성공했을 때 그것을 연속으로 볼지, 60초 엣지를 어떻게 겹칠지가 남았다
+- **멤버 health 합성의 구체 규칙** — **어디서 합성하는지는 정해졌다**(정제 단계, [../modules/control.md](../modules/control.md)). 좌표 둘이 서로 다른 시각에 성공했을 때 그것을 연속으로 볼지, 60초 엣지를 어떻게 겹칠지가 남았다
 - **`DbiResourceId`를 어디까지 쓸지** — 5분 주기 관측이라 실시간 판정에는 못 쓴다. Blue/Green 이름 교체 검증에는 필요해 보인다
 - **B/G 창에서 클러스터 엔드포인트 프로브의 주기** — 인스턴스 프로브와 같은 100ms인지
 - **구독 우선순위를 유지할 것인가** — 옛 구현은 슬롯이 밀릴 때 전환 당사자를 먼저 찔렀다. 100ms 창에서 실제로 밀리는지 재고 나서 정한다

@@ -92,7 +92,15 @@ discovery와 달리 monitor 결과에는 Aurora가 붙여 주는 시각이 없�
 
 ***
 
-## 관측을 목록으로 바꾸는 것은 게이트다
+## 이 규칙들은 틱의 한 단계다
+
+산문으로 흩어진 규칙이 아니라 **`Decide` 안의 첫 단계**다 ([../modules/control.md](../modules/control.md)).
+
+```text
+Snapshot  ──evidence(snap, now)──▶  evidenceSet  ──▶  시나리오들
+```
+
+**시나리오는 `Snapshot`을 보지 못한다** — 정제된 사실만 받는다(E1). 그러지 않으면 같은 `Snapshot`에서 시나리오마다 게이트를 다시 세고 **서로 다른 결론에 도달할 수 있다.**
 
 관측 결과가 언제 backend 목록을 바꾸는지는 [gates.md](gates.md)가 정한다. 이 문서는 그 앞까지 — 무엇을 사실로 받아들이는가 — 만 다룬다.
 

@@ -20,6 +20,77 @@ func Decide(snap Snapshot, now time.Time) Decision
 
 `Decide` · `Snapshot` · `Decision` 셋만 export한다. 시나리오 판정 함수가 소문자이므로 runtime이나 apply가 그것을 부를 **방법이 없다** ([../spec/boundaries.md](../spec/boundaries.md)).
 
+## 틱 하나는 정제부터 시작한다
+
+```text
+Snapshot
+   │
+   ▼  evidence(snap, now)          1차 정제 — 순수
+evidenceSet
+   │
+   ▼  어느 시나리오가 주도권을 갖는가
+   │
+   ▼  writer · reader · bluegreen · upgrade
+Decision
+```
+
+**정제 단계가 없으면 시나리오마다 같은 계산을 한다.** 그것만이면 낭비로 끝나지만, 더 나쁜 일이 생긴다.
+
+```text
+writer.go   "r1 은 healthy"     →  reader 목록에 r1 을 남긴다
+reader.go   "r1 은 unhealthy"   →  r1 을 뺀다
+                                   ← 같은 틱에 모순된 게시
+```
+
+같은 `Snapshot`에서 출발했는데도 **게이트를 각자 세면 결론이 갈릴 수 있다.** 정제를 한 번만 하고 그 결과를 나누면 그 자리가 없어진다.
+
+### 시나리오는 `Snapshot`을 보지 않는다
+
+```go
+func Decide(snap Snapshot, now time.Time) Decision {
+    ev := evidence(snap, now)
+    ...
+}
+
+// 시나리오 판정은 정제된 사실만 받는다 — Snapshot 이 인자에 없다 (E1)
+func decideWriter(ev evidenceSet, cur *cursor, now time.Time) ...
+func decideReader(ev evidenceSet) ...
+```
+
+**`Snapshot`을 인자에서 빼는 것이 강제 장치다.** 원시 관측을 볼 방법이 없으면 게이트를 다시 셀 방법도 없다.
+
+### 정제가 만드는 것
+
+```go
+type evidenceSet struct {
+    Sufficient bool                     // 부족하면 어느 시나리오도 열지 않는다
+    Reject     *specRejection           // ADR 0014
+    Writer     string                   // 중재와 freshness 를 통과한 확정
+    Members    map[string]memberEvidence
+    BlueGreen  blueGreenEvidence
+}
+
+type memberEvidence struct {
+    Role       Role
+    Healthy    bool   // 게이트 통과 결과 — **좌표 여럿을 합성한 것**
+    Missing    bool
+    Deleting   bool   // RDS 가 알려 준 것
+    Coordinate string // 게시 직전에 고를 좌표
+}
+```
+
+**`Healthy`가 합성의 자리다.** 캐시에는 좌표(구독) 단위 주소 health만 쌓이므로([cache.md](cache.md)), *"어느 좌표로든 닿았는가"*는 여기서 만든다. 규칙은 [../spec/evidence.md](../spec/evidence.md)와 [../spec/gates.md](../spec/gates.md)가 정한다.
+
+**`Coordinate`도 여기서 고른다.** *"좌표는 게시 직전에 고른다"*(아래)의 그 시점이 정제다 — 시나리오가 각자 고르면 writer와 reader가 같은 멤버를 다른 주소로 게시할 수 있다.
+
+### 주도권도 정제 위에서 정한다
+
+한 토폴로지 교란에 한 시나리오만 반응한다. **B/G 창이 열려 있으면 failover 창을 억제하고**([../scenarios/bluegreen.md](../scenarios/bluegreen.md)), writer 창 중에는 reader가 목록을 줄이지 못한다([../scenarios/writer.md](../scenarios/writer.md)).
+
+그 판정은 시나리오 **밖**에 있어야 한다. 안에 두면 서로를 알아야 하고, 서로를 아는 시나리오는 순서에 의존한다.
+
+---
+
 ## Decision이 담는 것
 
 ```text
@@ -116,5 +187,4 @@ Blue/Green의 1차 점프(green으로)와 2차 점프(이름 정상화 후)가 �
 
 ## 미확정
 
-- **`Decision.RDS`의 모양** — "무엇을 물어봐 달라"인지 "이 근거가 필요하다"인지. 앞은 control이 API 체인을 알게 되고, 뒤는 관측 쪽이 매핑을 갖는다
-- **`Status`를 `Decision`이 통째로 들 것인가** — 커서만 담고 표시는 apply가 만들면 control이 표시를 못 읽는 것이 타입으로 강제된다 ([../spec/state.md](../spec/state.md))
+- **`Decision.RDS`의 `EvidenceKind` 목록** — 모양은 *"이 근거가 필요하다"*로 정해졌다. [../spec/observation.md](../spec/observation.md)의 immediate 트리거 셋이 초기 목록이고, 늘어나는지 보면서 확정한다

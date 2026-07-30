@@ -24,25 +24,19 @@
 
 ---
 
-## 아직 열린 재작성 유발 질문 — 셋
+## 아직 열린 재작성 유발 질문 — 없다
 
 **틀리면 타입과 경계를 다시 짜야 하는 것만 여기 둔다.** 나머지 미확정은 그것을 소유한 문서의 `## 미확정` 절에 있고, **여기 복사하지 않는다** — 두 곳에 두면 어긋난다.
 
-### `Status`를 `Decision`이 통째로 들 것인가
+### 최근에 닫힌 셋
 
-커서만 담고 표시는 apply가 만들면 *"control은 표시를 만들지만 읽지 않는다"*가 **타입으로 강제된다**([spec/state.md](spec/state.md)). 통째로 들면 그 비대칭이 산문으로 내려간다.
+| 질문 | 답 | 어디서 |
+|---|---|---|
+| `Status`를 `Decision`이 통째로 들까 | **든다.** 강제는 `Decision`에서 빼는 것이 아니라 **`Snapshot`에 표시를 안 넣는 것**으로 한다 | [spec/boundaries.md](spec/boundaries.md) |
+| `Decision.RDS`의 모양 | ***"이 근거가 필요하다"*.** control은 API 체인을 알지 않고 매핑은 관측이 갖는다 | [spec/observation.md](spec/observation.md) |
+| 멤버 health를 누가 합성하나 | **정제 단계가 한다.** `Decide` 안의 첫 단계이고 시나리오는 `Snapshot`을 보지 못한다 | [modules/control.md](modules/control.md) |
 
-**나중에 바꾸면 `Decision`의 모양과 apply의 책임이 함께 움직인다.** [modules/control.md](modules/control.md)
-
-### `Decision.RDS`의 모양
-
-*"무엇을 물어봐 달라"*면 control이 API 체인을 알게 되고, *"이 근거가 필요하다"*면 관측 쪽이 매핑을 갖는다. **`boundaries.md`의 의존 방향이 여기 걸린다.** [modules/control.md](modules/control.md)
-
-### 멤버 health를 누가 어떻게 합성하는가
-
-카운터가 구독 단위로 쌓이는 것은 정해졌다([modules/cache.md](modules/cache.md)). **좌표 둘이 서로 다른 시각에 성공했을 때 그것을 연속으로 볼지**가 남았고, 그 답이 `Snapshot`에 멤버 단위 필드가 필요한지를 정한다. [spec/observation.md](spec/observation.md)
-
----
+앞의 둘은 **이미 다른 문서가 정해 놓은 것을 미확정으로 다시 열었던 것**이다. 셋째는 정제 단계를 세우면서 자리가 생겼다.
 
 ## 미확정 전수는 각 문서에 있다
 
@@ -52,7 +46,7 @@
 | [spec/crd.md](spec/crd.md) | 4 |
 | [spec/agent.md](spec/agent.md) | 3 |
 | [modules/cache.md](modules/cache.md) | 2 |
-| [modules/control.md](modules/control.md) | 2 |
+| [modules/control.md](modules/control.md) | 1 |
 | [modules/observe.md](modules/observe.md) | 1 |
 | [scenarios/reader.md](scenarios/reader.md) | 1 |
 
