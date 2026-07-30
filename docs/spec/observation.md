@@ -435,12 +435,12 @@ type BlueGreenObservation struct {
     TargetReaderEndpoint    string
     TargetPort              int32
     Status                  DeploymentStatus // 아래 — SwitchStatus 와 다른 타입이다
-    Relations               []SwitchoverRelation
+    Relations               []BlueGreenSwitchoverRelation
     Partial                 bool             // 아래
 }
 
-// SwitchoverRelation 은 SwitchoverDetails 의 인스턴스 쌍이다. 감사 사실이다.
-type SwitchoverRelation struct {
+// BlueGreenSwitchoverRelation 은 SwitchoverDetails 의 인스턴스 쌍이다. 감사 사실이다.
+type BlueGreenSwitchoverRelation struct {
     SourceName string
     TargetName string
     Status     string
