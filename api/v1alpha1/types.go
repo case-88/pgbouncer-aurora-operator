@@ -10,7 +10,7 @@ import (
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
-// +kubebuilder:resource:shortName=pga
+// +kubebuilder:resource:shortName=pgba
 
 // PgBouncerAurora 는 Aurora 클러스터 하나와 그 앞의 고정 PgBouncer 두 벌을 묶는다.
 type PgBouncerAurora struct {
