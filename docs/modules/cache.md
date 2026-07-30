@@ -179,7 +179,68 @@ type cacheView struct {
 }
 ```
 
-**`Put`이 `HostCheck`를 받아 `Level`을 만든다.** 호출자가 `Level`을 만들어 넘기지 못하게 한다 — 그러면 `Count`를 세는 곳이 여럿이 되고, 둘이 어긋나면 게이트가 조용히 틀린다 (E1).
+### 각 메소드가 하는 일
+
+**`probeSlot(key)` — 없으면 만든다.**
+
+```text
+mu.Lock
+  이미 있으면 그것을 준다        ← 재시작한 워커가 옛 누적을 이어받는다
+  없으면 빈 슬롯을 만들어 준다
+mu.Unlock
+```
+
+**있으면 그대로 주는 것이 중요하다.** 새로 만들어 주면 워커가 재시작할 때마다 `Level.Count`가 0으로 돌아가고, **게이트가 매번 처음부터 세게 된다.**
+
+**`Put(res, now)` — 누적을 갱신한다. 락 없다.**
+
+```text
+이전 항목 Load  (없으면 zero 에서 시작)
+  Edge 하나 append
+  res.Reachable 이 이전과 같으면  →  Count++
+                        다르면  →  Since = now · Count = 1
+  now - 60s 보다 오래된 Edge 를 앞에서 자른다
+  StartedAt · ObservedAt 갱신
+새 항목 Store
+```
+
+**임계값과 비교하지 않는다.** 넘침이 있었으면 그 사실도 항목에 담는다 ([../spec/observation.md](../spec/observation.md)).
+
+**`PutDiscovery`·`PutMetadata`·`PutKube`·`PutRDS` — 통째로 교체한다.**
+
+```text
+mu.RLock 로 슬롯을 찾고 (없으면 Lock 으로 만든다)
+  받은 값을 그대로 Store        ← 누적이 없다. 이전 값을 볼 필요가 없다
+```
+
+`probe`와 다른 점은 **누적하지 않는다**는 것이다. 이들은 매 관측이 완결된 그림이라 이전 값과 합칠 것이 없다.
+
+**`view(cr)` — 복사한다. 판정하지 않는다.**
+
+```text
+mu.RLock
+  각 스토어에서 이 CR 의 포인터를 Load
+  probe 는 키의 CR 이 일치하는 것만 모은다
+mu.RUnlock
+포인터가 없으면 nil 그대로 (미관측)
+```
+
+**`Load`한 포인터가 가리키는 값을 다시 복사하지 않는다.** 항목이 불변이므로 포인터를 그대로 넘겨도 안전하고, 그것이 조립을 싸게 만든다. **불변 규율이 깨지면 이 최적화가 곧 버그가 된다** — `TestCache_ConcurrentPutAndView`가 그것을 지킨다.
+
+**`dropProbe`·`dropCR` — 지우고, 남은 것을 확인한다.**
+
+```text
+mu.Lock
+  키를 지운다
+  probe 는 그 CR 의 모든 구독 키를 함께 지운다 (dropCR)
+mu.Unlock
+```
+
+**`rds`는 `dropCR`이 건드리지 않는다.** 전역 하나이고 여러 CR이 공유하므로, CR 하나가 사라진다고 지울 수 없다. 삭제된 CR의 `Clusters`·`BlueGreen` 항목은 **다음 periodic이 덮어쓸 때 자연히 사라진다** — 그 클러스터를 더 이상 조회하지 않으므로.
+
+### `Put`이 `Level`을 만든다
+
+호출자가 `Level`을 만들어 넘기지 못하게 한다 — 그러면 `Count`를 세는 곳이 여럿이 되고, 둘이 어긋나면 게이트가 조용히 틀린다 (E1).
 
 **슬롯이 `probe`에만 있는 이유**는 그것만 초당 수십 번 갱신되기 때문이다. discovery·metadata·kube는 CR당 하나이고 주기가 3s 이상이라 맵 조회 비용이 의미 없다. **필요한 곳에만 최적화를 둔다.**
 
@@ -199,6 +260,8 @@ type cacheView struct {
 | `TestCache_DropProbeRemovesEntry` | 지운 뒤에는 조회되지 않는다 |
 | `TestCache_WorkerNeverTouchesMap` | 뜨거운 경로에 맵 조회가 없다 |
 | `TestCache_ViewNilMeansUnobserved` | 미관측과 빈 결과를 구별한다 |
+| `TestCache_SlotReuseKeepsCount` | 워커가 재시작해도 누적이 이어진다 |
+| `TestCache_DropCRLeavesRDS` | 전역 스토어를 CR 삭제가 건드리지 않는다 |
 | `TestCache_ConcurrentPutAndView` | `-race`에서 워커 N개와 조립이 동시에 돌아도 깨끗하다 |
 
 ---
