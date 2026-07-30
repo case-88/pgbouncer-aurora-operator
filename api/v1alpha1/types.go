@@ -78,8 +78,6 @@ type DiscoverySpec struct {
 	Port     int32  `json:"port,omitempty"`
 	Database string `json:"database,omitempty"`
 	SSLMode  string `json:"sslMode,omitempty"`
-
-	BlueGreen BlueGreenSpec `json:"bluegreen,omitempty"`
 }
 
 // BlueGreenSpec 은 Blue/Green 감지를 켜고 끈다.
@@ -100,7 +98,7 @@ type BlueGreenSpec struct {
 //
 // 전환 조작의 시간 예산은 여기 없다. 드레인 유예는 아예 없고(끊기로 한 연결은
 // RELOAD 직후 즉시 끊는다), PAUSE 부터 RESUME 까지의 상한은
-// spec.discovery.bluegreen 의 switchTimeout/switchResumeTimeout 이 갖는다 —
+// spec.topologyPolicy.bluegreen 의 switchTimeout/switchResumeTimeout 이
 // 그것이 전환의 의미상 예산이고, 여기 또 두면 둘이 어긋난다.
 // docs/decisions/0012-connection-handling-is-a-policy.md
 type AgentSpec struct {
@@ -351,6 +349,12 @@ type TopologyPolicySpec struct {
 	// 이 값과 무관하게 writer 를 가리킨다 — 호스트 없는 풀은 모든 읽기를
 	// 실패시킨다. docs/decisions/0009-reader-pool-is-never-empty.md
 	WriterIsAlsoReader bool `json:"writerIsAlsoReader,omitempty"`
+
+	// BlueGreen 은 Blue/Green 감지와 그 전환의 시간 예산이다. discovery 가
+	// 아니라 여기 있는 이유는 그것이 "클러스터를 어떻게 찾는가"가 아니라
+	// "토폴로지 변화에 어떻게 반응하는가"이기 때문이다 — 아래 연결 처리
+	// 정책과 같은 축이다.
+	BlueGreen BlueGreenSpec `json:"bluegreen,omitempty"`
 
 	// DropOldWriterConnections 는 failover 로 writer 를 바꿀 때 기존 client
 	// 연결을 끊을지 정한다. 기본은 **끊지 않음**이다.

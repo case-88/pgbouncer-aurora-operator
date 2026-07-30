@@ -1,0 +1,305 @@
+package guard
+
+// 이 파일은 docs/README.md 의 문서 체계 규칙을 검사로 바꾼다.
+//
+// 그 규칙들은 원래 산문이었고, 지키는 장치가 사람의 기억뿐이었다. 문서가
+// 20개를 넘자 실제로 무너졌다 — 존재하지 않는 CRD 필드가 표에 남고, 편집이
+// 제목 위에 블록을 삽입하고, 폐기된 서술이 다른 파일에 살아남았다. 전부
+// 정규식 하나로 잡히는 것들이다.
+//
+// 강제 사다리는 자기 자신에게도 적용된다.
+
+import (
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+// DocFinding 은 문서 규칙 위반 하나다.
+type DocFinding struct {
+	File string
+	Line int // 0 이면 파일 전체
+	What string
+}
+
+func (f DocFinding) String() string {
+	if f.Line == 0 {
+		return fmt.Sprintf("%s: %s", f.File, f.What)
+	}
+	return fmt.Sprintf("%s:%d: %s", f.File, f.Line, f.What)
+}
+
+var (
+	// 장르: 설계 · 수명: 리팩터링 시 · 분량 상한 150줄
+	headerRe = regexp.MustCompile(`장르:\s*\S+.*수명:.*분량 상한\s*(\d+|없음)`)
+	linkRe   = regexp.MustCompile(`\]\(([^)]+)\)`)
+	// 문서가 언급하는 CR 경로. spec 으로 시작하는 점 표기만 본다.
+	specPathRe = regexp.MustCompile(`spec\.[a-zA-Z][a-zA-Z0-9.]*`)
+)
+
+// 헤더와 미확정 절을 요구하지 않는 문서. 각각 이유가 있다.
+var docExempt = map[string]string{
+	"README.md":           "체계 자신을 설명한다",
+	"open-questions.md":   "전체가 미확정이다",
+	"decisions/README.md": "색인이다",
+	"build/plan.md":       "작업 문서이고 끝나면 삭제한다",
+	"build/gates.md":      "작업 문서다",
+}
+
+// CheckDocs 는 docs/ 전체를 훑어 위반을 모은다. root 는 저장소 루트다.
+func CheckDocs(root string) ([]DocFinding, error) {
+	docsDir := filepath.Join(root, "docs")
+	var files []string
+	err := filepath.Walk(docsDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() && strings.HasSuffix(path, ".md") {
+			files = append(files, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	specPaths, mapPaths, err := crPaths(filepath.Join(root, "api", "v1alpha1", "types.go"))
+	if err != nil {
+		return nil, err
+	}
+
+	var out []DocFinding
+	for _, path := range files {
+		rel, _ := filepath.Rel(docsDir, path)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		text := string(raw)
+		lines := strings.Split(text, "\n")
+		isADR := strings.HasPrefix(rel, "decisions/") && rel != "decisions/README.md"
+
+		out = append(out, checkShape(rel, lines, isADR)...)
+		out = append(out, checkLinks(docsDir, rel, lines)...)
+		out = append(out, checkCRPaths(rel, lines, specPaths, mapPaths)...)
+	}
+	return out, nil
+}
+
+// checkShape 는 헤더·분량·미확정 절을 본다.
+func checkShape(rel string, lines []string, isADR bool) []DocFinding {
+	var out []DocFinding
+	n := len(lines)
+	if n > 0 && lines[n-1] == "" {
+		n-- // 파일 끝 개행
+	}
+
+	// 제목이 첫 줄이어야 한다. 잘못된 편집이 앞에 블록을 삽입하는 것을 잡는다.
+	if len(lines) == 0 || !strings.HasPrefix(lines[0], "# ") {
+		out = append(out, DocFinding{rel, 1, "첫 줄이 `# 제목`이 아니다"})
+	}
+
+	if isADR {
+		if n > 100 {
+			out = append(out, DocFinding{rel, 0, fmt.Sprintf("ADR 분량 %d줄 > 100", n)})
+		}
+		for _, want := range []string{"## 맥락", "## 결정", "## 대안과 기각 이유", "## 결과"} {
+			if !hasLine(lines, want) {
+				out = append(out, DocFinding{rel, 0, "ADR 에 " + want + " 절이 없다"})
+			}
+		}
+		return out
+	}
+
+	if _, ok := docExempt[rel]; ok {
+		return out
+	}
+
+	m := headerRe.FindStringSubmatch(strings.Join(lines[:min(12, len(lines))], "\n"))
+	if m == nil {
+		out = append(out, DocFinding{rel, 0, "머리말에 `장르: … 수명: … 분량 상한 N` 이 없다"})
+	} else if m[1] != "없음" {
+		budget, _ := strconv.Atoi(m[1])
+		if n > budget {
+			out = append(out, DocFinding{rel, 0,
+				fmt.Sprintf("분량 %d줄 > 상한 %d — 장르가 섞였는지 먼저 본다", n, budget)})
+		}
+	}
+
+	return out
+}
+
+// checkLinks 는 상대 링크가 실제 파일을 가리키는지 본다.
+func checkLinks(docsDir, rel string, lines []string) []DocFinding {
+	var out []DocFinding
+	dir := filepath.Dir(filepath.Join(docsDir, rel))
+	for i, line := range lines {
+		for _, m := range linkRe.FindAllStringSubmatch(line, -1) {
+			target := m[1]
+			if strings.Contains(target, "://") || strings.HasPrefix(target, "#") {
+				continue
+			}
+			if idx := strings.Index(target, "#"); idx >= 0 {
+				target = target[:idx]
+			}
+			if target == "" {
+				continue
+			}
+			if _, err := os.Stat(filepath.Join(dir, target)); err != nil {
+				out = append(out, DocFinding{rel, i + 1, "끊어진 링크 " + m[1]})
+			}
+		}
+	}
+	return out
+}
+
+// checkCRPaths 는 문서가 언급하는 spec.x.y 경로가 실제 CRD 필드인지 본다.
+// 유령 필드가 표에 남는 사고가 실제로 있었다.
+func checkCRPaths(rel string, lines []string, valid, maps map[string]bool) []DocFinding {
+	var out []DocFinding
+	for i, line := range lines {
+		for _, path := range specPathRe.FindAllString(line, -1) {
+			path = strings.TrimRight(path, ".")
+			if valid[path] || underMap(path, maps) {
+				continue
+			}
+			out = append(out, DocFinding{rel, i + 1, "CRD 에 없는 경로 " + path})
+		}
+	}
+	return out
+}
+
+// underMap 은 map 필드 아래의 자유형 키만 허용한다. 예를 들어
+// spec.pgbouncer.config.pgbouncer 아래의 키는 사용자가 정하므로 검사할 수
+// 없다. 구조체 아래로는 허용하지 않는다 — 그러면 옮겨간 필드를 놓친다.
+func underMap(path string, maps map[string]bool) bool {
+	for p := path; strings.Contains(p, "."); {
+		p = p[:strings.LastIndex(p, ".")]
+		if maps[p] {
+			return true
+		}
+	}
+	return false
+}
+
+// crPaths 는 types.go 를 파싱해 spec 아래의 모든 점 표기 경로를 만든다.
+func crPaths(typesFile string) (paths, maps map[string]bool, err error) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, typesFile, nil, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	structs := map[string]*ast.StructType{}
+	for _, decl := range file.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.TYPE {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			ts, ok := spec.(*ast.TypeSpec)
+			if !ok {
+				continue
+			}
+			if st, ok := ts.Type.(*ast.StructType); ok {
+				structs[ts.Name.Name] = st
+			}
+		}
+	}
+
+	out := map[string]bool{"spec": true}
+	mapAt := map[string]bool{}
+	var walk func(prefix, typeName string, depth int)
+	walk = func(prefix, typeName string, depth int) {
+		st, ok := structs[typeName]
+		if !ok || depth > 6 {
+			return
+		}
+		for _, f := range st.Fields.List {
+			name := jsonName(f.Tag)
+			inner := baseTypeName(f.Type)
+			if name == "" {
+				// 인라인 임베딩: 필드를 부모 경로에 그대로 붙인다.
+				if len(f.Names) == 0 || strings.Contains(tagValue(f.Tag), ",inline") {
+					walk(prefix, inner, depth+1)
+				}
+				continue
+			}
+			path := prefix + "." + name
+			out[path] = true
+			if _, isMap := f.Type.(*ast.MapType); isMap {
+				mapAt[path] = true
+			}
+			walk(path, inner, depth+1)
+		}
+	}
+	walk("spec", "PgBouncerAuroraSpec", 0)
+	return out, mapAt, nil
+}
+
+func jsonName(tag *ast.BasicLit) string {
+	v := tagValue(tag)
+	idx := strings.Index(v, `json:"`)
+	if idx < 0 {
+		return ""
+	}
+	rest := v[idx+len(`json:"`):]
+	end := strings.Index(rest, `"`)
+	if end < 0 {
+		return ""
+	}
+	name := strings.Split(rest[:end], ",")[0]
+	if name == "-" {
+		return ""
+	}
+	return name
+}
+
+func tagValue(tag *ast.BasicLit) string {
+	if tag == nil {
+		return ""
+	}
+	v, err := strconv.Unquote(tag.Value)
+	if err != nil {
+		return tag.Value
+	}
+	return v
+}
+
+func baseTypeName(e ast.Expr) string {
+	switch t := e.(type) {
+	case *ast.Ident:
+		return t.Name
+	case *ast.StarExpr:
+		return baseTypeName(t.X)
+	case *ast.ArrayType:
+		return baseTypeName(t.Elt)
+	case *ast.MapType:
+		return baseTypeName(t.Value)
+	case *ast.SelectorExpr:
+		return t.Sel.Name
+	}
+	return ""
+}
+
+func hasLine(lines []string, want string) bool {
+	for _, l := range lines {
+		if strings.TrimSpace(l) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}

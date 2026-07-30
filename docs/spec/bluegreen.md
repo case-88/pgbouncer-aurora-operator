@@ -18,7 +18,7 @@
 
 ## 지원 여부는 CR 옵션이다
 
-`spec.discovery.bluegreen`이 수집과 지원을 켜고 끈다. Blue/Green을 아예 쓰지 않는 환경이 있다.
+`spec.topologyPolicy.bluegreen`이 수집과 지원을 켜고 끈다. Blue/Green을 아예 쓰지 않는 환경이 있다.
 
 **꺼도 전환 자체는 된다.** Blue/Green 시나리오가 없어도 writer/reader 시나리오가 결국 새 토폴로지를 따라간다 — 다만 backend 연결이 끊긴 채로 있는 시간이 길어진다. 이 옵션이 사는 이유는 그 시간을 짧게 만드는 것이지, 전환을 가능하게 만드는 것이 아니다.
 
@@ -91,6 +91,6 @@ Green writer의 쓰기 개방 여부는 monitor가 수집한다([evidence.md](ev
 
 ## 스위치 타임아웃은 CR에 있다
 
-`switchTimeout`과 `switchResumeTimeout`은 operator 플래그가 아니라 **CR의** **`spec.discovery.bluegreen`** **아래**에 둔다.
+`switchTimeout`과 `switchResumeTimeout`은 operator 플래그가 아니라 **CR의** **`spec.topologyPolicy.bluegreen`** **아래**에 둔다.
 
 스위치에 걸리는 시간이 워크로드마다 다르고, Aurora 콘솔에서도 스위치 자체에 타임아웃을 지정한다. **클러스터마다 다른 값은 CR 필드이고, 모든 CR에 같은 값은 operator 플래그다.** 이것이 두 곳을 가르는 기준이다.

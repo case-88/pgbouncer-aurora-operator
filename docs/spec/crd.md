@@ -1,107 +1,75 @@
-# CRD 필드
+# CRD 구조
 
-**이 문서가 답하는 질문**: 각 spec/status 필드는 무엇을 뜻하는가.
+**이 문서가 답하는 질문**: spec을 가르는 기준은 무엇이고, 새 필드는 어디로 가는가.
 
-장르: 규범 · 수명: 필드 추가 시 · 분량 상한 200줄
+장르: 규범 · 수명: 갈래가 바뀔 때 · 분량 상한 150줄
 
-타입 정의와 validation 마커는 Go 코드가 정본이다. 이 문서는 **의미와 왜 그것이 CR에 있는지**만 갖는다.
+**필드별 의미는 여기 없다.** `api/v1alpha1/types.go`의 주석이 정본이다. 이 문서가 그것을 표로 복사했더니 **존재하지 않는 필드가 표에 남아 있었다** — 오염 방지 2번("코드에 정본이 있는 것을 복사하지 않는다")을 이 문서가 위반했던 것이다. 이제 여기 있는 것은 **가르는 기준**과 **필드 하나로 표현되지 않는 규칙**뿐이다.
+
+문서가 언급하는 CR 경로는 `internal/guard`의 문서 검사가 실제 json 태그와 대조한다 — 옮겨 간 필드도 여기서 걸린다 (E2).
 
 무엇이 CR 필드이고 무엇이 operator 플래그인지는 [operator.md](operator.md)가 정한다 — **모든 CR에 같은 값이면 플래그, 클러스터마다 다르면 CR 필드.**
 
 ---
 
-## spec
+## 갈래와 그것이 답하는 질문
 
-### operatorID
-
-이 CR을 맡을 operator를 선언한다. operator의 `--operator-id`와 일치할 때만 관리된다. 비워 두면 `--operator-id` 없이 뜬 operator가 맡는다 — 빈 값도 값이다 ([ADR 0010](../decisions/0010-ownership-is-declared-not-claimed.md)).
-
-### secrets
-
-| 필드 | 의미 |
+| 갈래 | 답하는 질문 |
 |---|---|
-| `manager` | 기계 계정 — discovery/monitor의 DB 로그인, PgBouncer admin/stats 계정 |
-| `user` | PgBouncer userlist |
+| `operatorID` | **누가 이 CR을 맡는가** ([ADR 0010](../decisions/0010-ownership-is-declared-not-claimed.md)) |
+| `secrets` | **무슨 자격으로 붙는가** |
+| `discovery` | **클러스터를 어떻게 찾고 붙는가** |
+| `pgbouncer` | **무엇을 배치하는가** |
+| `services` | **client가 어디로 붙는가** ([ADR 0001](../decisions/0001-fixed-two-dataplanes.md)) |
+| `topologyPolicy` | **Aurora가 변했을 때 어떻게 반응하는가** |
+| `agent` | **누가 적용하는가** |
 
-### discovery
+> 새 필드가 위 질문 중 **정확히 하나**에 답하지 않으면 갈래를 잘못 고른 것이다.
 
-Aurora 클러스터를 어떻게 찾고 접속하는가. **주기와 타임아웃은 여기 없다** — 모든 CR에 같으므로 플래그다.
+### 경계 판정
 
-| 필드 | 의미 |
-|---|---|
-| `clusterName` | Aurora DB cluster 식별자이자 cluster endpoint의 첫 DNS 레이블 |
-| `endpointDomain` | cluster prefix를 뺀 endpoint 접미사. writer·reader·instance endpoint를 이 안정적인 접미사에서 조합한다. 따로 흔들리는 URL을 각각 받지 않는 이유다 |
-| `port` · `database` · `sslMode` | 접속 파라미터 |
+`discovery`와 `topologyPolicy`가 실제로 헷갈린다. 판정은 한 문장이다.
 
-#### discovery.bluegreen
+> **이 값이 없어도 operator가 Aurora에 붙을 수 있는가?**
 
-Blue/Green 감지를 켜고 끈다. **꺼도 전환 자체는 된다** — writer/reader 시나리오가 결국 따라간다. 다만 backend 연결이 끊긴 시간이 길어진다 ([bluegreen.md](bluegreen.md)).
+붙을 수 있으면 `topologyPolicy`, 못 붙으면 `discovery`나 `secrets`다. `bluegreen`이 `discovery`에 있다가 옮겨 온 것이 이 판정이다 — 그것이 꺼져 있어도 접속은 되고 writer/reader 시나리오가 결국 따라간다. **연결의 조건이 아니라 반응의 방식이다.**
 
-| 필드 | 의미 |
-|---|---|
-| `enabled` | 메타데이터 함수 수집과 Blue/Green 시나리오 |
-| `switchTimeout` | 스위치 전체의 상한 |
-| `switchResumeTimeout` | 승인된 writer hold가 Green writer 개방을 기다리는 상한 |
+---
 
-**타임아웃 둘이 플래그가 아니라 CR인 이유**: 스위치에 걸리는 시간이 워크로드마다 다르고, Aurora 콘솔에서도 스위치마다 지정한다.
+## `topologyPolicy`가 담는 것
 
-**`PAUSE`부터 `RESUME`까지의 상한도 이 둘이 갖는다.** agent 쪽에 별도 PAUSE 예산을 두지 않는다 — 전환의 의미상 예산은 하나여야 하고, 둘로 나누면 어느 쪽이 먼저 터지는지가 설정에 좌우된다 ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)).
-
-전환할 때 **blue 연결을 끊을지**는 여기가 아니라 `topologyPolicy.dropBlueConnections`다. 이 절은 *어떻게 감지하는가*를 정하고, 연결 처리는 failover와 나란히 놓고 골라야 하는 *어떻게 적용하는가*이기 때문이다.
-
-### agent
-
-| 필드 | 의미 |
-|---|---|
-| `image` | 비우면 operator가 자기 이미지에 맞춘다 |
-| `imagePullPolicy` · `resources` | init과 sidecar **양쪽에** 적용된다. 둘은 구현 세부이지 별개 워크로드가 아니다 |
-| `logFormat` | `plain` \| `json` |
-| `upgradePolicy` | `none` \| `rollout` \| `smart` ([ADR 0011](../decisions/0011-agent-upgrade-is-a-separate-axis.md)) |
-| `upgradeWindow` | cron 표현식. 각 발생이 새 이미지 캠페인을 허가한다. 이미 허가된 캠페인을 중단시키지는 않는다. 비우면 프로세스 시작 시에만 허가 |
-| `podReclaimTimeout` | Pod 회수 상한 |
-
-### pgbouncer
-
-PgBouncer Deployment 공통 설정과 역할별 override. 병합 순서는 **공통 → writer/reader**.
-
-| 필드 | 의미 |
-|---|---|
-| `image` | |
-| `config` | `[pgbouncer]` · `[databases]` · `[users]` · `[peers]` 섹션 |
-| *(워크로드 필드 인라인)* | replicas · metadata · nodeSelector · affinity · tolerations · topologySpreadConstraints · resources · PDB 등 |
-| `writer` · `reader` | 역할별 override |
-
-워크로드 필드를 인라인으로 둔 이유는 공개 CR이 Kubernetes의 평평한 Deployment 템플릿 모양과 같아 보이게 하기 위해서다. 역할 override는 **실제로 달라야 하는 것만** 노출한다 — 큰 Pod 스키마를 CRD에 두 번 넣지 않는다.
-
-### services
-
-writer/reader 고정 Service의 설정. topology 변경으로는 절대 바뀌지 않는다 ([ADR 0001](../decisions/0001-fixed-two-dataplanes.md)).
-
-### topologyPolicy
-
-| 필드 | 기본 | 의미 |
+| 층 | 무엇을 정하나 | 어디서 정하나 |
 |---|---|---|
-| `unhealthyThreshold` | 3 | 연속 실패 횟수 |
-| `unhealthyAfterSeconds` | 5 | 실패 지속 시간 |
-| `healthyThreshold` | 2 | 연속 성공 횟수 — **복구 판정 전용** |
-| `healthyAfterSeconds` | 5 | 성공 지속 시간 — 복구 판정 전용 |
-| `removeAfterMissingCount` | 3 | discovery 목록에서 연속 미관측 횟수 |
-| `removeAfterMissingSeconds` | 30 | 부재 지속 시간 |
-| `writerIsAlsoReader` | false | writer를 reader 풀에 **함께** 넣는다 |
-| `dropOldWriterConnections` | false | failover 때 기존 client 연결을 끊는다 |
-| `dropBlueConnections` | **true** | Blue/Green 때 blue 연결을 끊는다 |
+| 관측 해석 | 프로브 결과가 언제 목록을 바꾸는가 | [gates.md](gates.md) |
+| 목록 산출 | writer를 reader 풀에 함께 넣는가 | [ADR 0009](../decisions/0009-reader-pool-is-never-empty.md) |
+| 전환 감지·예산 | Blue/Green을 감지하는가, 얼마를 쓰는가 | [bluegreen.md](bluegreen.md) |
+| 연결 처리 | 전환할 때 기존 연결을 끊는가 | [ADR 0012](../decisions/0012-connection-handling-is-a-policy.md) |
 
-앞의 넷은 health 게이트, 다음 둘은 missing 게이트다. **둘 다 횟수와 시간을 AND로 묶는다.**
+네 층이 한 갈래에 있는 이유는 **전부 "변화를 어떻게 해석하고 무엇을 할 것인가"** 이기 때문이다. 운영자가 이 operator를 튜닝할 때 보는 곳이 여기 하나여야 한다.
 
-게이트가 둘인 이유는 층이 다르기 때문이다 — health는 backend 목록에 넣고 빼는 것을, missing은 프로브 타겟으로 계속 둘지를 정한다 ([gates.md](gates.md)).
+### 게이트 둘은 층이 다르다
 
-`writerIsAlsoReader`는 writer가 실제 reader들과 함께 들어갈지를 정할 뿐, **읽기가 갈 곳을 가질지를 정하지 않는다.** reader 인스턴스가 없으면 옵션과 무관하게 writer를 가리킨다 ([I-11](invariants.md#i-11-reader-풀은-비지-않는다)).
+health는 backend 목록에 넣고 빼는 것을, missing은 프로브 타겟으로 계속 둘지를 정한다. **둘 다 횟수와 시간을 AND로 묶는다** ([gates.md](gates.md)).
 
-#### 연결 policy 둘은 기본값이 반대다
+### 연결 policy 둘은 기본값이 반대다
 
-`dropBlueConnections`만 **비우면 켜진 값**이라 Go에서 포인터다. 기본값이 반대인 이유는 상황이 다르기 때문이다 — Blue/Green에서는 blue를 잠그는 것이 목적 자체이고, failover에서는 Aurora가 **이미** 옛 writer 연결을 끊었다 ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)).
+`dropBlueConnections`만 **비우면 켜진 값**이라 Go에서 포인터다. Blue/Green에서는 blue를 잠그는 것이 목적 자체이고, failover에서는 Aurora가 **이미** 옛 writer 연결을 끊었다.
 
-**끊을 대상은 `pool_mode`가 아니라 `close_needed`가 정한다.** `RELOAD` 뒤에도 옛 설정을 붙들고 있는 server 연결만 pgbouncer가 그렇게 표시하므로, 그 연결에 붙은 client만 골라 끊는다. `pool_mode`를 읽어 분기하면 같은 사실을 두 경로로 판정하게 된다.
+**끊을 대상은 `pool_mode`가 아니라 `close_needed`가 정한다.** 모드를 읽어 분기하면 같은 사실을 두 경로로 판정하게 된다. Blue/Green은 `PAUSE`가 backend를 이미 닫으므로 기준이 또 다르다 — 절차는 [agent.md](agent.md)가 소유한다.
+
+### 전환 예산은 `bluegreen`의 두 타임아웃 하나뿐이다
+
+`switchTimeout`·`switchResumeTimeout`이 플래그가 아니라 CR인 이유는 스위치 소요가 워크로드마다 다르고 Aurora 콘솔에서도 스위치마다 지정하기 때문이다.
+
+**agent 쪽에 별도 예산을 두지 않는다.** `PAUSE`부터 `RESUME`까지의 상한도 이 둘에서 나온다 — 예산이 둘이면 어느 쪽이 먼저 터지는지가 설정에 좌우된다.
+
+---
+
+## 필드 하나로 표현되지 않는 규칙
+
+**`pgbouncer`의 워크로드 필드는 인라인이다.** 공개 CR이 Kubernetes의 평평한 Deployment 템플릿과 같아 보여야 하고, 역할 override는 **실제로 달라야 하는 것만** 노출한다 — 큰 Pod 스키마를 CRD에 두 번 넣지 않는다. 병합 순서는 **공통 → writer/reader**.
+
+**`agent`의 `imagePullPolicy`·`resources`는 init과 sidecar 양쪽에 적용된다.** 둘은 구현 세부이지 별개 워크로드가 아니다.
 
 ---
 
@@ -146,8 +114,13 @@ transition:
 
 전환이 없으면 `transition` 자체가 없다. `upgrade`도 같은 모양이며 **두 축은 서로를 막지 않는다** ([ADR 0011](../decisions/0011-agent-upgrade-is-a-separate-axis.md)).
 
-`payload`의 정확한 필드는 각 시나리오 배치에서 정한다. 지금 정하면 추측이다.
-
 ### 시각은 전부 "마지막 변경 시각"이다
 
 관측 시각을 저장하면 값이 매번 달라져 "바뀌지 않으면 쓰지 않는다"가 무력화되고 쓰기가 증폭된다. 판단에 필요한 관측 시각은 캐시에서 본다 ([state.md](state.md)).
+
+---
+
+## 미확정
+
+- **`payload`의 필드** — 각 시나리오 배치에서 정한다. 지금 정하면 추측이다
+- **`status`의 네 갈래가 아직 타입에 없다** — 지금은 `observedGeneration`과 `conditions`뿐이고, 각 갈래는 그것을 채우는 배치에서 더한다. 소비자 없는 필드를 미리 만들지 않는다

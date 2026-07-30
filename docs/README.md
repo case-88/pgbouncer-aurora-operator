@@ -51,6 +51,19 @@
 
 미확정인 것은 확신에 찬 문장으로 위장하지 않고 [open-questions.md](open-questions.md)에 남긴다. **열린 질문 섹션이 비어 있으면 그 문서는 거짓말을 하고 있다.**
 
+### 이 규칙들도 E2다
+
+위 셋과 분량 상한·링크·CR 경로는 `internal/guard`의 `TestDocs`가 검사한다. **체계 자신의 규칙이 E4로 남아 있던 동안 실제로 무너졌다** — 존재하지 않는 CRD 필드가 표에 남고, 편집이 제목 위에 블록을 삽입하고, 옮겨 간 필드 경로가 네 문서에 살아남았다. 전부 정규식으로 잡히는 것들이었다.
+
+| 검사 | 무엇을 막나 |
+|---|---|
+| 첫 줄이 `# 제목` | 편집이 파일 앞에 블록을 삽입하는 것 |
+| 머리말에 장르·수명·상한 | 장르를 밝히지 않은 문서 |
+| 분량 ≤ 상한 | 장르가 섞이는 것 |
+| 상대 링크 존재 | 파일을 옮기고 참조를 안 고치는 것 |
+| `spec.x.y` ↔ json 태그 | **유령 필드와 옮겨 간 필드** |
+| ADR ≤ 100줄 + 네 절 | ADR이 설계 문서로 자라는 것 |
+
 ---
 
 ## 문서 지도
@@ -69,7 +82,7 @@
 | [spec/bluegreen.md](spec/bluegreen.md) | 규범 | Blue/Green 전환을 어떻게 알아채는가? | 거의 불변 | 150 |
 | [spec/agent.md](spec/agent.md) | 규범 | agent는 게시를 받아 무엇을 어떤 순서로 하는가? | 거의 불변 | 150 |
 | [spec/operator.md](spec/operator.md) | 규범 | 무엇이 플래그이고 무엇이 CR 필드인가? | 플래그 변경 시 | 150 |
-| [spec/crd.md](spec/crd.md) | 규범 | 각 spec/status 필드는 무엇을 뜻하는가? | 필드 추가 시 | 200 |
+| [spec/crd.md](spec/crd.md) | 규범 | spec을 가르는 기준은 무엇이고 새 필드는 어디로 가는가? | 갈래가 바뀔 때 | 150 |
 | [runtime/concurrency.md](runtime/concurrency.md) | 규범 | 어떤 실행 주체가 존재해도 되는가? | 거의 불변 | 150 |
 | [scenarios/writer.md](scenarios/writer.md) | 명세 | writer가 바뀌면 무엇이 일어나야 하는가? | 요구사항 변경 시 | 200 |
 | [scenarios/reader.md](scenarios/reader.md) | 명세 | reader 목록에 무엇이 들어가는가? | 요구사항 변경 시 | 200 |

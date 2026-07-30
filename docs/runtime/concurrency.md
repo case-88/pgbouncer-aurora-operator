@@ -66,7 +66,7 @@
 
 주기가 상황에 따라 셋인 이유는 **`aurora_replica_status()`가 Blue/Green 스위치를 인지하지 못하기 때문**이다. 다른 시나리오는 discovery가 3초마다 알려 주지만 여기는 알려 줄 사람이 없어, 스위치 창에서는 control 틱과 같은 100ms까지 내려간다. 상세는 [../spec/bluegreen.md](../spec/bluegreen.md).
 
-이 워커는 `spec.discovery.bluegreen`이 꺼져 있으면 아예 뜨지 않는다.
+이 워커는 `spec.topologyPolicy.bluegreen`이 꺼져 있으면 아예 뜨지 않는다.
 
 5번은 소스들을 종합적으로 보고 상황을 판정해 해당 시나리오로 진입한다.
 
