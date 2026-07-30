@@ -1,21 +1,3 @@
-### `KILL`이 `PAUSE`를 완료시킨다
-
-`PAUSE`는 모든 server 연결이 끊길 때까지 **응답하지 않는다.** 붙들고 있는 client가 스스로 끝내지 않으면 영원히 안 끝나므로, **`PAUSE`를 끝내는 것은 다른 세션에서 날리는 `KILL_CLIENT`다.** 순차로 쓰면 `KILL`에 도달하지 못한다.
-
-끊지 않기로 했으면(`dropBlueConnections: false`) 예산이 끝날 때 **그 쿼리를 취소한다** — `RESUME`으로는 못 푼다. 원자성을 잃을 뿐 전환은 완료된다.
-
-`RELOAD`는 `PAUSE`가 반환된 **직후**다. `PAUSE` 동안 쌓인 요청이 어느 host로 갈지는 `RELOAD` 시점에 정해지므로 늦출수록 잘못된 큐가 자란다.
-
-절차·admin 연결 풀·데드라인은 [../spec/agent.md](../spec/agent.md)가 소유한다.
-
-### `KILL`이 기본인 이유
-
-failover와 정반대다. 거기서는 Aurora가 이미 연결을 끊었지만, 여기서는 **아무도 끊지 않았고 blue를 잠그는 것이 목적 자체다.** blue 쓰기를 일찍 잠글수록 logical replication catch-up이 짧아진다.
-
-끄면(`dropBlueConnections: false`) `PAUSE`가 client의 자연 종료만 기다리므로 **catch-up 시간이 client 연결 수명에 좌우되어** 창 크기를 예측할 수 없다. 그래도 전환 자체는 성립하므로 옵션으로 둔다 ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)).
-
-대상은 `state = 'active' AND database <> 'pgbouncer'`다. **`waiting` client는 죽이지 않는다** — 그들을 살려 새 host로 넘기는 것이 `PAUSE`의 목적이다.
-
 # bluegreen — 전환 단계
 
 **이 문서가 답하는 질문**: Blue/Green 스위치오버가 진행될 때 무엇이 일어나야 하는가.
@@ -131,23 +113,23 @@ green 멤버가 창 중에 바뀌었다면 그것은 다음 판정의 입력이�
 
 **대기는 단계가 아니다** ([../spec/state.md](../spec/state.md)). `Switch/Done`에 머물며 green 개방을, `Resume/Done`에 머물며 표준명 복귀를 기다린다. 각 대기의 기준 시계는 그 `Done`의 `since`다.
 
-### `RELOAD`는 `PAUSE` 직후여야 한다
+### `KILL`이 `PAUSE`를 완료시킨다
 
-`PAUSE` 동안 client 요청은 끊기지 않고 **큐에 쌓인다.** 그 큐가 어느 host를 향할지는 `RELOAD` 시점에 정해지므로, `RELOAD`를 늦추면 그동안 쌓인 요청이 **옛 host를 향한 큐**가 된다.
+`PAUSE`는 모든 server 연결이 끊길 때까지 **응답하지 않는다.** 붙들고 있는 client가 스스로 끝내지 않으면 영원히 안 끝나므로, **`PAUSE`를 끝내는 것은 다른 세션에서 날리는 `KILL_CLIENT`다.** 순차로 쓰면 `KILL`에 도달하지 못한다.
 
-그래서 드레인 유예나 `KILL`을 앞에 두지 않는다. `PAUSE`가 이미 진행 중 작업의 완료를 기다리므로 별도 유예는 같은 대기를 두 번 만들 뿐이다.
+끊지 않기로 했으면(`dropBlueConnections: false`) 예산이 끝날 때 **그 쿼리를 취소한다** — `RESUME`으로는 못 푼다. 원자성을 잃을 뿐 전환은 완료된다.
+
+`RELOAD`는 `PAUSE`가 풀린 **직후**다. `PAUSE` 동안 쌓인 요청이 어느 host로 갈지는 `RELOAD` 시점에 정해지므로 늦출수록 잘못된 큐가 자란다.
+
+절차·admin 연결 풀·데드라인은 [../spec/agent.md](../spec/agent.md)가 소유한다.
 
 ### `KILL`이 기본인 이유
 
 failover와 정반대다. 거기서는 Aurora가 이미 연결을 끊었지만, 여기서는 **아무도 끊지 않았고 blue를 잠그는 것이 목적 자체다.** blue 쓰기를 일찍 잠글수록 logical replication catch-up이 짧아진다.
 
-끄면(`dropBlueConnections: false`) catch-up 시간이 **client 연결 수명에 좌우되어** 창 크기를 예측할 수 없다. 그래도 `PAUSE`-`RELOAD`-`RESUME`만으로 전환은 성립하므로 옵션으로 둔다 ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)).
+끄면 `PAUSE`가 client의 자연 종료만 기다리므로 **catch-up 시간이 client 연결 수명에 좌우되어** 창 크기를 예측할 수 없다. 그래도 전환 자체는 성립하므로 옵션으로 둔다 ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)).
 
-**여기서 끊는 것은 backend가 아니라 client 연결 자체다.** `PAUSE`가 *"모든 server 연결이 끊길 때까지 반환하지 않으므로"*(pgbouncer 문서) 그 시점에 backend는 이미 없다. 남은 것은 큐에서 대기하는 client이고, 그것을 끊어 애플리케이션이 새로 붙게 만드는 것이 이 옵션의 의미다.
-
-그래서 **failover의 `close_needed` 선별 기준을 여기 쓸 수 없다** — `PAUSE` 뒤에는 `close_needed`인 server 행이 존재할 수 없어 빈 집합을 고른다 ([ADR 0012](../decisions/0012-connection-handling-is-a-policy.md)).
-
-`KILL_CLIENT`는 `SHOW CLIENTS`의 `id`를 받고, **`database = 'pgbouncer'`는 반드시 제외한다** — admin 콘솔을 끊으면 이어서 `RESUME`을 보낼 손이 없어진다.
+**여기서 끊는 것은 backend가 아니라 client 연결 자체다.** `PAUSE`가 backend를 이미 닫으려 하고 있으므로 **failover의 `close_needed` 선별 기준은 빈 집합을 고른다.** 대상은 `state = 'active' AND database <> 'pgbouncer'`이고, **`waiting` client는 죽이지 않는다** — 그들을 살려 새 host로 넘기는 것이 `PAUSE`의 목적이다.
 
 ### `Settle`에 `PAUSE`가 없는 이유
 
