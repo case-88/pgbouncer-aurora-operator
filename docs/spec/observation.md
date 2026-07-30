@@ -67,20 +67,41 @@ WHERE EXTRACT(EPOCH FROM (NOW() - last_update_timestamp)) <= 300
 
 **stale 컷오프 300초는 상수다.** `NOW()`도 `last_update_timestamp`도 Aurora 쪽 시계이므로 operator가 언제 관측했는지와 무관하다 — 시계를 하나로 유지하기 위해 필터를 SQL에 둔다.
 
-### 받는 것
+### 받는 것 — `DiscoveryEntry`
 
-| 필드 | 뜻 |
-|---|---|
-| `Ran` | 이번 패스에 lane이 돌았는가 |
-| `Err` | 실패 사유. 비어 있지 않으면 아래 값들은 무의미 |
-| `Source` | `live` \| `cached` |
-| `ObservedAt` | |
-| `Endpoint` | 접속한 주소 |
-| `ServerIdentity` | ①의 결과 — **답한 서버가 자기라고 말한 이름** |
-| `Writer` | 중재 결과 (아래) |
-| `Readers` | 정렬된 목록 |
-| `Endpoints` | `instance → endpoint` 맵 |
-| `Port` | backend 포트 |
+```go
+type DiscoveryEntry struct {
+    Ran            bool              // 이번 패스에 이 lane 이 돌았는가
+    Err            string            // 비어 있지 않으면 아래 값들은 무의미
+    Source         ObservationSource // live | cached
+    ObservedAt     time.Time
+    Endpoint       string            // 접속한 주소
+    ServerIdentity string            // ① 의 결과 — 답한 서버가 자기라고 말한 이름
+    Writer         string            // 중재 결과 (아래)
+    Readers        []string          // 정렬된 목록
+    Endpoints      map[string]string // instance -> endpoint
+    Port           int32
+    Rows           []ReplicaRow      // 중재의 원본. 왜 그 writer 인지 설명한다
+}
+
+// ReplicaRow 는 aurora_replica_status() 한 행이다. 필터를 통과한 것만 담긴다.
+type ReplicaRow struct {
+    ServerID   string
+    Role       InstanceRole // writer | reader
+    DurableLSN uint64
+    CPU        float64
+    UpdatedAt  *time.Time   // last_update_timestamp — 로컬 행은 NULL 이다
+}
+
+type ObservationSource string
+type InstanceRole string
+```
+
+**`UpdatedAt`이 포인터인 것이 중재의 핵심이다.** 로컬 행의 `last_update_timestamp`는 **NULL**이므로 zero time과 구별되어야 한다 — 그것을 "가장 오래된 값"으로 읽으면 **자기 자신에 대해 답한 가장 강한 근거가 시각 비교에서 진다**(아래).
+
+**`Rows`를 버리지 않는다.** `Writer` 하나만 남기면 *"왜 그것이 writer인가"*를 사후에 설명할 수 없다. 두 master 행 중재는 오판 시 원인을 알아야 하는 자리이고, **필터를 통과한 행만 담으므로 크기는 멤버 수에 비례한다.**
+
+`Source`·`Role`을 `string` 대신 이름 있는 타입으로 두는 것은 **`"writer"`를 오타 낸 코드가 컴파일되지 않게** 하려는 것이다 (E1).
 
 ### 두 master 행 중재
 
@@ -121,17 +142,28 @@ SELECT pg_is_in_recovery(),
 
 ### 받는 것 — `HostCheck`
 
-| 필드 | 뜻 |
-|---|---|
-| `Reachable` | 쿼리가 성공했는가 |
-| `InRecovery` | `pg_is_in_recovery()` |
-| `ReadOnly` | `transaction_read_only == 'on'` |
-| `Identity` | `aurora_db_instance_identifier()` |
-| `Address` | **서버가 스스로 보고한 IP** |
-| `Port` | |
-| `LatencyMillis` | |
-| `Err` | 실패 사유 |
-| `AddressVerified` | 아래 |
+```go
+// HostCheck 는 프로브 한 번의 원시 결과다. 만들어진 뒤 바뀌지 않는다.
+type HostCheck struct {
+    Reachable       bool          // 우리가 물어본 대상에 닿았는가
+    InRecovery      bool          // pg_is_in_recovery()
+    ReadOnly        bool          // transaction_read_only == 'on'
+    Identity        string        // aurora_db_instance_identifier()
+    Address         string        // 서버가 스스로 보고한 IP
+    Port            int32
+    AddressVerified bool          // 그 IP:port 로 직접 dial 해 확인했는가 (아래)
+    Latency         time.Duration
+    Err             string        // 비어 있지 않으면 위 값들은 무의미
+}
+```
+
+`Err`가 `error`가 아니라 `string`인 것은 [I-6](invariants.md#i-6-관측-실패는-에러가-아니라-사실이다)이다. **실패는 위로 던지는 것이 아니라 결과에 담기는 사실이고**, 캐시 항목이 불변 복사본이어야 하므로 값 타입이어야 한다.
+
+`Port`가 `int32`인 것은 RDS `Endpoint.Port`와 CRD가 그 폭이기 때문이다 — 경계마다 변환하지 않는다.
+
+> **`Reachable=false`인데 `Identity`가 채워져 있으면 다른 인스턴스가 답한 것이다.**
+
+신원 불일치는 `Reachable`을 내려서 표현한다(아래). 그래도 `Identity`가 남아 있으므로 *"응답은 왔지만 우리가 물어본 대상이 아니었다"*가 **필드를 늘리지 않고** 구별된다.
 
 `inet_server_port()`는 **접속한 포트를 그대로 돌려준다.** 프로브만으로는 인스턴스의 실제 포트를 알 수 없으므로, 다른 포트를 쓰는 대상은 RDS의 `Endpoint.Port`가 필요하다.
 
@@ -490,13 +522,25 @@ Blue/Green 감지의 1조건이 정확히 엣지다. `read_only=true`만 보면 
 **엣지는 전이가 아니라 샘플이다.** 상태가 바뀐 순간만 쌓으면 "10초째 계속 healthy"를 셀 수 없다.
 
 ```go
-// 엣지를 접은 요약. 지금 어떤 상태이고 얼마나 그러했는가.
+// Edge 는 완료된 샘플 하나다.
+type Edge struct {
+    At    time.Time
+    Check HostCheck
+}
+
+// Level 은 엣지를 접은 요약. 지금 어떤 상태이고 얼마나 그러했는가.
 type Level struct {
     Check HostCheck   // 마지막 프로브의 원시 결과
     Since time.Time   // 이 상태가 시작된 시각
     Count int         // 이 상태로 연속 관측된 샘플 수
 }
 ```
+
+**`Edge`가 `HostCheck` 전체를 나르는 것이 낭비가 아니다.** Go 문자열은 같은 원본에서 복사하면 헤더만 복사되므로, 600개 엣지가 같은 `Identity`를 들어도 실제 바이트는 하나다. 전이 판정에 필요한 필드만 골라 담으면 **디버깅에서 나머지를 잃는데, 얻는 메모리는 거의 없다.**
+
+**`Level`은 `Reachable`로만 상태를 가른다.** `Since`·`Count`가 한 쌍뿐이므로 두 기준을 동시에 셀 수 없고, 그것을 세는 소비자는 게이트 하나다 ([gates.md](gates.md)).
+
+그래서 **`ReadOnly` 전이는 `Level`이 아니라 엣지가 답한다.** Blue/Green 감지가 엣지를 필요로 하는 이유가 정확히 이것이다 — `Level`에 `ReadOnly` 카운터를 하나 더 붙이려는 유혹이 있지만, 그러면 **같은 사실을 두 모양으로 들고 둘이 어긋날 자리를 만든다.**
 
 **`Since`와 `Count`가 게이트의 두 입력이다.** 게이트가 "연속 N회 AND M초"이므로 ([gates.md](gates.md)) 그 둘만 있으면 임계값 비교는 어디서든 할 수 있다.
 
