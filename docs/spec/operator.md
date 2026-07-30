@@ -106,3 +106,19 @@ cluster·instance·bluegreen describe는 **한 주기에 한꺼번에** 돈다. 
 | `--max-workers` | 관측 동시성을 조이면 프로브가 큐잉되고 감지가 늦어진다. 연결 계층에서는 감지 지연이 부하보다 비싸다. 자원 상한은 파드 리소스 제한으로 건다 |
 | `--rds-api-bluegreen-interval` | periodic 하나로 합쳤다 |
 | `--rds-api-immediate-per-second` | 토큰 버킷 하나가 periodic과 immediate를 함께 통제한다 |
+
+---
+
+## 시간 파라미터의 접미사 규칙
+
+전부 `metav1.Duration`이고, **의미에 따라 접미사가 다르다.**
+
+| 접미사 | 의미 | 예 |
+|---|---|---|
+| `...After` | **이 상태가 이만큼 지속되면 판정한다** | `unhealthyAfter` · `missingAfter` · `selfResumeAfter` |
+| `...Timeout` | **이만큼 지나면 포기한다** | `switchTimeout` · `podReclaimTimeout` |
+
+`...Time`은 쓰지 않는다 — k8s에서 그 접미사는 `metav1.Time`(시각)이고, duration에 붙이면 `2026-07-30T02:48:54Z`를 기대하는 사용자가 `30s`로 거부당한다.
+
+**접미사를 하나로 통일하는 것이 목표가 아니다.** 판정 임계와 포기 상한은 다른 것이고, 같은 접미사로 묶으면 그 구분이 사라진다.
+

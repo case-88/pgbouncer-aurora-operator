@@ -96,7 +96,7 @@ func (h *pauseHandle) Abandon() {
 |---|---|
 | **A** | `PAUSE` 전용. **조작마다 열고 버리는 1회용**이다 (위) |
 | **B** | `RELOAD` · `KILL_CLIENT` · `RESUME` — A가 막혀 있는 동안 진행하는 모든 것 |
-| **C** | 모니터링. `SHOW TOTALS`·`SHOW STATE`를 주기마다 읽어 **Pod annotation에 게시** |
+| **C** | 모니터링. `SHOW TOTALS`·`SHOW STATE`를 **10초마다 읽고 1분마다 게시**. 자가 해제 감시도 여기 (아래) |
 
 **A와 B를 합칠 수 없다.** B가 하는 일이 곧 A를 풀어 주는 일인데, 같은 연결이면 자기가 풀어야 할 `PAUSE` 뒤에서 막힌다. 로그에는 "PAUSE 대기 중"만 남는 **가장 조용한 교착**이다.
 
@@ -146,6 +146,74 @@ SHOW SERVERS  →  close_needed = 1 인 레코드의 ptr
 SHOW CLIENTS  →  state = 'active' AND link = <ptr> 인 레코드의 id
 KILL_CLIENT <id>   반복
 ```
+
+---
+
+## C 세션 — 읽기와 게시를 분리한다
+
+| | 주기 | 왜 |
+|---|---|---|
+| 읽기 | **10s** | unix socket이라 사실상 공짜다 |
+| 게시 | **1m** | 비용은 전부 annotation write 쪽이다 |
+
+**`SHOW STATE`는 `yes`인 것만 게시한다.** `paused`가 목록에 없다는 것이 `paused: no`이므로 정보 손실이 없고, 평상시엔 `active` 한 줄이다. `RESUME`을 보냈는데 `paused`가 남아 있는 것이 정확히 보고 싶은 이상 상태다.
+
+**`SHOW TOTALS`는 `total_*`만, 관측 시각과 함께 게시한다.** `avg_*`는 제외한다 — pgbouncer의 임의 윈도우라 해석이 애매하고, `total_*` 두 시점을 비교하면 원하는 구간으로 직접 낼 수 있다. **누적값만 보내면 소비자가 미분할 수 없으므로 시각이 함께 가야 한다.**
+
+### annotation은 두 키로 나눈다
+
+| 키 | 성격 | 빈도 | 판단 입력 |
+|---|---|---|---|
+| ack | 세대 수렴 신호 | 저빈도, 전환 때만 | ✅ |
+| monitor | 보고 | **1분 고정** | ❌ |
+
+`total_*`는 단조 증가하므로 **monitor 키는 게시마다 반드시 바뀐다.** 한 키에 합치면 그 하트비트가 곧 1분 주기 reconcile 펌프가 된다.
+
+> **operator는 ack 키가 바뀔 때만 reconcile한다** (E2). watch predicate가 old/new annotation을 비교한다.
+
+**watch 트래픽이 줄는 것이 아니다** — API server는 모든 update를 보낸다. 줄어드는 것은 reconcile 횟수뿐이고, 그것이 목적이다.
+
+### Pod template annotation에 쓰지 않는다
+
+```text
+Pod.metadata.annotations                        ← 여기 쓴다
+Deployment.spec.template.metadata.annotations   ← 절대 쓰지 않는다
+```
+
+후자에 쓰면 **Pod가 전부 재생성된다.** 1분마다 바뀌는 값을 거기 쓰면 1분마다 rolling restart다. 코드에서 한 글자 차이라 **E2로 잠근다.**
+
+ArgoCD diff는 걱정하지 않아도 된다 — git에 있는 것은 CR 하나뿐이고 **Deployment와 Pod는 operator가 만들므로 desired에 없다.**
+
+---
+
+## `selfResumeAfter` — operator 부재를 견디는 유일한 장치
+
+`podReclaimTimeout`은 **operator가 살아 있어야 동작한다.** 죽은 operator는 Pod를 회수하지 못한다.
+
+> **operator 부재 + paused = 아무도 풀어 줄 수 없다.**
+
+그래서 C 세션이 감시하고, `PAUSE`가 `selfResumeAfter`(기본 1m)를 넘기면 **agent가 스스로 `RESUME`한다.**
+
+| 경로 | 타이머 기준 |
+|---|---|
+| 정상 | **`PAUSE`를 발행한 시각** — 자기가 보냈으므로 폴링으로 발견할 필요가 없다 |
+| **agent만 재시작** | 부팅 직후 `SHOW STATE`를 1회 즉시 읽고, `paused`면 **그 시각부터** |
+
+두 번째가 실제로 있는 경우다. agent는 사이드카이고 **pgbouncer는 별 컨테이너라, agent만 재시작하면 pgbouncer는 계속 멈춰 있는데 agent는 기억을 잃는다.** 언제부터 멈춰 있었는지 알 방법이 없으므로 **실제보다 늦게 잡는다** — 안전장치이므로 늦는 쪽이 맞다.
+
+### 반드시 `switchResumeTimeout`보다 커야 한다
+
+작으면 **정상 전환 중에 발동한다.** 매니저가 아직 green 개방을 검증하지 못한 상태로 트래픽이 흐르고, 큐에서 기다리던 것이 read-only 오류가 된다. 두 예산의 순서를 **검증으로 강제한다** — 그러면 함정이 아니라 불변식이다.
+
+### 자가 해제는 반드시 보고한다
+
+매니저가 돌아왔을 때 **자기가 걸어 놓은 pause가 이미 풀렸다는 것을 알아야 한다.** 모르면 `Resume` 세대를 다시 보내거나 걸려 있다고 착각한 채 판단한다. monitor 키에 그 사실을 담는다.
+
+### 이것은 판단이 아니다
+
+**agent는 topology를 판단하지 않는다** ([I-4](invariants.md#i-4-agent는-판단하지-않는다)). 이것은 *"내가 걸어 놓은 것을 스스로 되돌리는"* 로컬 안전장치이고 **host를 고르지 않는다.** 그 구분을 적어 두지 않으면 "agent도 판단할 수 있다"의 선례가 된다.
+
+참고로 pgbouncer `query_wait_timeout` 기본값이 120초라, **paused는 영구 정지가 아니라 2분 뒤 오류**다. 기본값 1분은 *"오류가 되기 전에 스스로 복구를 시도한다"*는 뜻이다.
 
 ---
 
@@ -224,10 +292,16 @@ sweep의 오류는 무시하고 계속 돈다. 이미 사라진 client일 수 �
 | `TestAgent_AbandonedPauseStillResumes` | 연결을 버려도 `RESUME`을 보낸다 |
 | `TestAgent_FailureAfterPauseAlwaysResumes` | 멈춘 채 남지 않는다 |
 | `TestAgent_MonitorSurvivesSwitch` | C 세션의 게시가 전환 중에도 끊기지 않는다 |
+| `TestAgent_MonitorKeyDoesNotTriggerReconcile` | 1분 하트비트가 reconcile 펌프가 되지 않는다 |
+| `TestAgent_NeverWritesPodTemplate` | rolling restart 를 유발하지 않는다 |
+| `TestAgent_SelfResumeAfterThreshold` | 임계를 넘기면 스스로 푼다 |
+| `TestAgent_SelfResumeTimerSurvivesAgentRestart` | 부팅 시 `paused` 를 발견하고 그 시각부터 센다 |
+| `TestAgent_SelfResumeIsReported` | 매니저가 자가 해제를 알 수 있다 |
 
 ---
 
 ## 미확정
 
-- **C 세션이 게시하는 필드** — `SHOW TOTALS`·`SHOW STATE`의 어느 값을 annotation에 올리는지. ack 페이로드와 함께 `spec/contract.md`에서 정한다
+- **annotation 키 이름과 페이로드 모양** — ack·monitor 두 키의 정확한 이름과 JSON 구조. `spec/contract.md`에서 정한다
+- **`selfResumeAfter` > `switchResumeTimeout` 검증을 어디서 하는가** — CEL 로 CRD 에서 막을지, control 이 거부할지
 - **sweep 간격** — 너무 짧으면 admin 콘솔을 때리고, 길면 `PAUSE`가 늦게 풀린다

@@ -45,8 +45,9 @@ var (
 	linkRe     = regexp.MustCompile(`\]\(([^)]+)\)`)
 	headingRe  = regexp.MustCompile(`^#{1,6}\s+(.*)$`)
 	slugDropRe = regexp.MustCompile("[^\\p{L}\\p{N}\\s_-]")
-	// 문서가 언급하는 CR 경로. spec 으로 시작하는 점 표기만 본다.
-	specPathRe = regexp.MustCompile(`spec\.[a-zA-Z][a-zA-Z0-9.]*`)
+	// 문서가 언급하는 CR 경로. 앞에 무언가.가 붙은 것은 다른 객체의 경로이므로
+	// 제외한다 — Deployment.spec.template 을 우리 CR 로 오인하지 않기 위해서다.
+	specPathRe = regexp.MustCompile(`(?:^|[^\w.])(spec\.[a-zA-Z][a-zA-Z0-9.]*)`)
 )
 
 // 헤더와 미확정 절을 요구하지 않는 문서. 각각 이유가 있다.
@@ -241,8 +242,8 @@ func checkLinks(docsDir, rel string, lines []string, anchors map[string]map[stri
 func checkCRPaths(rel string, lines []string, valid, maps map[string]bool) []DocFinding {
 	var out []DocFinding
 	for i, line := range lines {
-		for _, path := range specPathRe.FindAllString(line, -1) {
-			path = strings.TrimRight(path, ".")
+		for _, m := range specPathRe.FindAllStringSubmatch(line, -1) {
+			path := strings.TrimRight(m[1], ".")
 			if valid[path] || underMap(path, maps) {
 				continue
 			}

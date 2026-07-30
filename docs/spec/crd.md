@@ -49,7 +49,7 @@
 
 ### 게이트 둘은 층이 다르다
 
-health는 backend 목록에 넣고 빼는 것을, missing은 프로브 타겟으로 계속 둘지를 정한다. **둘 다 횟수와 시간을 AND로 묶는다** ([gates.md](gates.md)).
+health는 backend 목록에 넣고 빼는 것을, missing은 프로브 타겟으로 계속 둘지를 정한다. 게이트 셋은 모두 **`<조건>Threshold`(횟수) × `<조건>After`(지속)** 한 쌍이고 **둘을 AND로 묶는다** ([gates.md](gates.md)).
 
 ### 연결 정책은 축이 둘이다
 

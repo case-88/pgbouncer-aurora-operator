@@ -13,7 +13,7 @@
 | 게이트         | 입력           | 정하는 것              | 파라미터                      |
 | ----------- | ------------ | ------------------ | ------------------------- |
 | **health**  | 프로브 결과       | backend 목록에 넣고 뺀다  | `unhealthy*` · `healthy*` |
-| **missing** | discovery 목록 | **프로브 타겟으로 계속 둘지** | `removeAfterMissing*`     |
+| **missing** | discovery 목록 | **프로브 타겟으로 계속 둘지** | `missing*`     |
 
 닿지 않는 host는 프로브가 실패하고 health 게이트가 backend에서 뺀다. 그것과 별개로, **discovery 목록에서 사라진 인스턴스를 언제 "없어진 것"으로 인정할지**가 missing 게이트다. 인정하면 프로브를 끄고 타겟 지도에서 지운다.
 
@@ -32,9 +32,9 @@
 | 파라미터                    | 의미       | 기본값 | 언제 세나             |
 | ----------------------- | -------- | --- | ----------------- |
 | `unhealthyThreshold`    | 연속 실패 횟수 | 3   | 항상                |
-| `unhealthyAfterSeconds` | 실패 지속 시간 | 5   | 항상                |
+| `unhealthyAfter`        | 실패 지속 시간 | `5s` | 항상                |
 | `healthyThreshold`      | 연속 성공 횟수 | 3   | **unhealthy일 때만** |
-| `healthyAfterSeconds`   | 성공 지속 시간 | 5   | **unhealthy일 때만** |
+| `healthyAfter`          | 성공 지속 시간 | `5s` | **unhealthy일 때만** |
 
 **healthy 쪽은 복구 판정 전용이다.** 이미 healthy인 대상에는 적용하지 않는다 — 다시 넣을 것이 없기 때문이다.
 
@@ -61,8 +61,8 @@ consecutiveSuccesses · firstSuccessAt
 
 | 파라미터                        | 의미        | 기본값 |
 | --------------------------- | --------- | --- |
-| `removeAfterMissingCount`   | 연속 미관측 횟수 | 3   |
-| `removeAfterMissingSeconds` | 부재 지속 시간  | 30  |
+| `missingThreshold` | 연속 미관측 횟수 | 3    |
+| `missingAfter`     | 부재 지속 시간  | `30s` |
 
 여기도 **AND**다. discovery 3s 주기면 3회는 9초라, 실질 기준은 30초다.
 

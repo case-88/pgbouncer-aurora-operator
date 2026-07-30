@@ -138,6 +138,20 @@ type AgentSpec struct {
 	// 프로세스 시작 시에만 허가한다.
 	UpgradeWindow string `json:"upgradeWindow,omitempty"`
 
+	// SelfResumeAfter 는 PAUSE 가 이만큼 지속되면 agent 가 **스스로**
+	// RESUME 하는 임계다. 비우면 기본값 1m, 0 이면 비활성.
+	//
+	// operator 부재 중에는 podReclaimTimeout 이 동작하지 못한다 — Pod 를
+	// 회수할 주체가 죽어 있기 때문이다. 이것이 그 구멍을 막는 유일한 장치다.
+	//
+	// agent 가 topology 를 판단하는 것이 아니다. 자기가 걸어 놓은 것을
+	// 스스로 되돌리는 로컬 안전장치이며 host 를 고르지 않는다.
+	// 반드시 bluegreen.switchResumeTimeout 보다 커야 한다 — 작으면 정상
+	// 전환 중에 발동해 검증 전 트래픽을 흘려보낸다. docs/spec/agent.md
+	SelfResumeAfter metav1.Duration `json:"selfResumeAfter,omitempty"`
+
+	// PodReclaimTimeout 은 agent 가 지시에 응답하지 않을 때 operator 가
+	// Pod 를 회수하는 상한이다.
 	PodReclaimTimeout metav1.Duration `json:"podReclaimTimeout,omitempty"`
 }
 
@@ -326,37 +340,36 @@ type ExternalDNSSpec struct {
 // TopologyPolicySpec 은 사용자가 조절하는 health 게이트와 topology 옵션이다.
 // docs/spec/evidence.md
 type TopologyPolicySpec struct {
+	// 게이트 셋은 모두 <조건>Threshold(연속 횟수)와 <조건>After(지속 시간)
+	// 한 쌍이다. 둘을 AND 로 묶는 이유는 횟수만 보면 100ms 창에서 지나치게
+	// 민감하고, 시간만 보면 단발 실패 후 시간만 흘러도 걸리기 때문이다.
+	// docs/spec/gates.md
+
 	// UnhealthyThreshold 는 연속 실패 횟수다. 0 이면 기본값 3.
 	// +kubebuilder:validation:Minimum=0
 	UnhealthyThreshold int32 `json:"unhealthyThreshold,omitempty"`
-	// UnhealthyAfterSeconds 는 실패 지속 시간 하한이다. 0 이면 기본값 5.
-	//
-	// 횟수만 보면 100ms 창에서 지나치게 민감하고, 시간만 보면 단발 실패 후
-	// 시간만 흘러도 걸린다. 그래서 둘을 AND 로 묶는다.
-	// +kubebuilder:validation:Minimum=0
-	UnhealthyAfterSeconds int32 `json:"unhealthyAfterSeconds,omitempty"`
+	// UnhealthyAfter 는 실패 지속 시간 하한이다. 비우면 기본값 5s.
+	UnhealthyAfter metav1.Duration `json:"unhealthyAfter,omitempty"`
+
 	// HealthyThreshold 는 연속 성공 횟수다. 0 이면 기본값 2.
 	// 복구 판정에만 쓴다 — 이미 healthy 인 대상에는 적용하지 않는다.
 	// +kubebuilder:validation:Minimum=0
 	HealthyThreshold int32 `json:"healthyThreshold,omitempty"`
-	// HealthyAfterSeconds 는 성공 지속 시간 하한이다. 0 이면 기본값 5.
+	// HealthyAfter 는 성공 지속 시간 하한이다. 비우면 기본값 5s.
 	// 삭제 중인 Aurora 인스턴스가 잠깐 프로브에 응답할 수 있어, 그 깜빡임이
 	// 다시 들어오는 것을 막는다.
-	// +kubebuilder:validation:Minimum=0
-	HealthyAfterSeconds int32 `json:"healthyAfterSeconds,omitempty"`
+	HealthyAfter metav1.Duration `json:"healthyAfter,omitempty"`
 
-	// RemoveAfterMissingCount 는 discovery 목록에서 연속으로 안 보인 횟수다.
+	// MissingThreshold 는 discovery 목록에서 연속으로 안 보인 횟수다.
 	// 0 이면 기본값 3.
 	// +kubebuilder:validation:Minimum=0
-	RemoveAfterMissingCount int32 `json:"removeAfterMissingCount,omitempty"`
-	// RemoveAfterMissingSeconds 는 부재 지속 시간 하한이다. 0 이면 기본값 30.
+	MissingThreshold int32 `json:"missingThreshold,omitempty"`
+	// MissingAfter 는 부재 지속 시간 하한이다. 비우면 기본값 30s.
 	//
 	// health 게이트와 층이 다르다. health 는 backend 목록에 넣고 빼는 것을,
 	// 이것은 프로브 타겟으로 계속 둘지를 정한다. 구 writer 가 강등 재시작
-	// 동안 8.8~13.7 초 사라지므로 30 초면 그 안에 돌아온다.
-	// docs/spec/gates.md
-	// +kubebuilder:validation:Minimum=0
-	RemoveAfterMissingSeconds int32 `json:"removeAfterMissingSeconds,omitempty"`
+	// 동안 8.8~13.7 초 사라지므로 30s 면 그 안에 돌아온다.
+	MissingAfter metav1.Duration `json:"missingAfter,omitempty"`
 
 	// WriterIsAlsoReader 는 writer 를 실제 reader 들과 **함께** reader 풀에
 	// 넣는다.
@@ -376,11 +389,11 @@ type TopologyPolicySpec struct {
 	// 연결을 끊을지 정한다. 기본은 **끊지 않음**이다.
 	//
 	// Aurora 가 failover 시점에 이미 옛 writer 연결을 끊으므로, 여기서 또
-	// 끊으면 그 사이 새 writer 로 재연결한 client 까지 끊게 된다. 전환 완료
-	// 시점의 확정성을 client 연결 보존보다 우선하는 workload 만 켠다.
-	// docs/decisions/0012-connection-handling-is-a-policy.md
+	// 끊으면 그 사이 새 writer 로 재연결한 client 까지 끊게 된다.
+	// docs/decisions/0013-host-change-is-two-axes.md
 	DropOldWriterConnections bool `json:"dropOldWriterConnections,omitempty"`
 }
+
 
 // PgBouncerAuroraStatus 는 네 갈래로 나뉜다. 가르는 기준은 "판단에 쓰이는가"
 // 이고, 그것이 이름에서 읽혀야 한다. docs/spec/crd.md
