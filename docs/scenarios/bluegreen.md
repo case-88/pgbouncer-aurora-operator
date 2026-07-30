@@ -103,10 +103,10 @@ green 멤버가 창 중에 바뀌었다면 그것은 다음 판정의 입력이�
 | (phase, step)    | 판단 조건                                                            | 커밋하는 것                      | 외부 동작                                                       |
 | ---------------- | :--------------------------------------------------------------- | --------------------------- | ----------------------------------------------------------- |
 | `Suspect/Started` **(옵셔널)** | 메타데이터를 못 씀 AND blue writer `read_only=true` 관측 | 의심 시각 · 근거 | **없음 — 아무것도 게시하지 않는다** |
-| `Switch/Started` | (메타데이터 `IN_PROGRESS` **OR** `Suspect` 확정) AND 현재 호스트가 blue | 대상 green 좌표 · 게시 generation | **`PAUSE` ‖ (옵션) `KILL_CLIENT` → `RELOAD`** |
+| `Switch/Started` | (메타데이터 `IN_PROGRESS` **OR** `Suspect` 확정) AND 현재 호스트가 blue | 대상 green 좌표 · 게시 generation · **한방 여부** | 아래 — **한방/두방으로 갈린다** |
 | `Switch/Done`    | `Switch/Started` 게시 generation에 **agent ack 수렴** | 수렴한 generation | 없음 |
-| `Resume/Started` | `Switch` 완료 AND (**green writer 쓰기 개방 관측** **OR** 메타데이터 `POST` **OR** `switchResumeTimeout` 만료) | 게시 generation | **`RESUME`** |
-| `Resume/Done`    | `Resume/Started` 게시 generation에 ack 수렴 | 수렴한 generation | 없음 |
+| `Resume/Started` **(두방만)** | `Switch` 완료 AND (**green writer 쓰기 개방 관측** **OR** 메타데이터 `POST` **OR** `switchResumeTimeout` 만료) | 게시 generation | **`RESUME`** |
+| `Resume/Done` **(두방만)** | `Resume/Started` 게시 generation에 ack 수렴 | 수렴한 generation | 없음 |
 | `Settle/Started` | `Resume` 완료 AND **클러스터 writer·reader 엔드포인트 각각에 green IP 출현** | 표준명 좌표 · 게시 generation | **`RELOAD`만 — `PAUSE` 없음** |
 | `Settle/Done`    | `Settle/Started` ack 수렴 AND (메타데이터 `COMPLETED` OR `switchTimeout` 만료) | 수렴한 generation | 없음 → **커서 해제** |
 
@@ -119,18 +119,30 @@ green 멤버가 창 중에 바뀌었다면 그것은 다음 판정의 입력이�
 
 **대기는 단계가 아니다** ([../spec/state.md](../spec/state.md)). `Switch/Done`에 머물며 green 개방을, `Resume/Done`에 머물며 표준명 복귀를 기다린다. 각 대기의 기준 시계는 그 `Done`의 `since`다.
 
+### 한방인지 먼저 정한다
+
+> **`Switch/Started` 진입 시점에 green writer 쓰기 개방이 이미 관측되었는가.**
+
+그렇다면 **한방**이다 — 전환이 이미 끝났다는 뜻이다. `Suspect`에서 그것을 보고 들어오는 경로가 그것이다.
+
+**한방은 `suspend`를 무시한다.** 이미 끝났으므로 blue에 **멈출 쓰기가 남아 있지 않다.** `PAUSE`를 걸어도 구하는 것이 없고 응답이 안 올 위험만 진다 — failover에 `PAUSE`를 붙이지 않는 것과 **정확히 같은 논리**다 ([ADR 0013](../decisions/0013-host-change-is-two-axes.md)).
+
+그래서 `Resume` phase도 한방에는 없다. **거를 것이 아니라 애초에 생기지 않는다.**
+
 ### 메소드를 고른다
 
-`Switch/Started`가 게시할 때 [메소드 넷](../spec/agent.md) 중 하나를 고른다. 두 옵션이 **독립**이므로 네 칸이 그대로 채워진다 — `pool_mode`는 보지 않는다.
+`Switch/Started`가 게시할 때 [메소드 넷](../spec/agent.md) 중 하나를 고른다. `pool_mode`는 보지 않는다.
 
-| `dropBlueConnections` | `suspendBlueWriteConnections` | 메소드                     |
-| --------------------- | ----------------------------- | ----------------------- |
-| `false`               | `false`                       | `Reload`                |
-| `false`               | **`true`** (기본)               | `PauseReloadResume`     |
-| **`true`** (기본)       | `false`                       | `ReloadKill`            |
-| **`true`** (기본)       | **`true`** (기본)               | `PauseReloadKillResume` |
+| | `dropBlueConnections` | `suspendBlueWriteConnections` | 메소드 |
+|---|---|---|---|
+| **두방** | `false` | `false` | `Reload` |
+| **두방** | `false` | **`true`** (기본) | `PauseReloadResume` |
+| **두방** | **`true`** (기본) | `false` | `ReloadKill` |
+| **두방** | **`true`** (기본) | **`true`** (기본) | `PauseReloadKillResume` |
+| **한방** | `false` | *(무시)* | `Reload` |
+| **한방** | **`true`** (기본) | *(무시)* | `ReloadKill` |
 
-**둘 다 기본이 켜짐**이므로 기본 경로는 `PauseReloadKillResume`다.
+**둘 다 기본이 켜짐**이므로 두방의 기본 경로는 `PauseReloadKillResume`, 한방은 `ReloadKill`이다.
 
 **`suspend`가 하는 일**은 전환 동안 쓰기를 멈춰 그 사이 요청을 큐에 담는 것이다. 끊기지 않고 새 host로 나가므로 logical replication catch-up이 짧아진다. 대가는 그 구간의 지연이다.
 
@@ -161,14 +173,20 @@ green 멤버가 창 중에 바뀌었다면 그것은 다음 판정의 입력이�
 
 전환을 **진행 중에** 잡았는지 **끝난 뒤에** 잡았는지로 갈린다.
 
-|             | 조작                                    | 커밋                             |
-| ----------------- | ------------------------------------- | ------------------------------ |
-| **두방** — 진행 중에 잡음 | `PAUSE`-`RELOAD`-`KILL` … `RESUME`    | `Switch` → `Resume` → `Settle` |
-| **한방** — 이미 끝난 뒤  | `PAUSE`-`RELOAD`-`KILL`-`RESUME` 한 번에 | `Switch` → `Settle`            |
+|             | 판정                                    | 조작                                 | 커밋                             |
+| ----------------- | ------------------------------------- | ---------------------------------- | ------------------------------ |
+| **두방** — 진행 중에 잡음 | green 개방을 **아직 못 봤다**                  | `PAUSE`-`RELOAD`-`KILL` … `RESUME` | `Switch` → `Resume` → `Settle` |
+| **한방** — 이미 끝난 뒤  | `Switch` 진입 시점에 green 개방을 **이미 봤다**    | `RELOAD`-`KILL` (**`PAUSE` 없음**)   | `Switch` → `Settle`            |
 
-한방에 `Resume`이 없는 이유는 기다릴 것이 없기 때문이다. 이미 green이 열려 있다.
+한방에 `Resume`이 없는 이유는 **`PAUSE`를 걸지 않기 때문**이다. 기다릴 것이 없어서 건너뛰는 것이 아니라, 멈출 쓰기가 없어서 애초에 멈추지 않는다.
 
-> **`Switch/Done`은 이 프로젝트에서 유일하게 "걸어 놓은 상태"다.** 두방 경로는 `RESUME`을 미룬 채 커밋하므로, 그 지점에서 커서를 버리면 PgBouncer가 멈춘 채 남는다. *"모든 step 경계는 버려도 안전하다"*([writer.md](writer.md))의 유일한 예외이며, **만료되어도** **`RESUME`은 반드시 나가야 한다.**
+**한방도 green IP를 게시한다.** 이름이 이미 green을 가리켜도 그것으로 충분하지 않다 — **이름이 green을 가리키는 것과 pgbouncer가 그 이름을 green IP로 해석하는 것은 다르다.** `dns_max_ttl` 동안 옛 IP가 pooler 안에 캐시돼 있을 수 있고, IP 직결이 그것을 우회한다.
+
+문자열이 바뀌므로 `RELOAD`가 `close_needed`를 세우고 `KILL`이 대상을 찾을 수 있다. **게시하는 문자열이 그대로면 `RELOAD`는 아무 일도 하지 않는다** — 그것이 한방을 이름으로 처리하지 않는 실질적 이유다.
+
+**`KILL` 여부는 한방에서도 사용자 선택이다.** `dropBlueConnections`가 정하고 한방 전용 예외는 없다.
+
+> **`Switch/Done`은 이 프로젝트에서 유일하게 "걸어 놓은 상태"다.** 두방 경로만 그렇다 — `RESUME`을 미룬 채 커밋하므로 그 지점에서 커서를 버리면 PgBouncer가 멈춘 채 남는다. **한방은 `PAUSE`를 걸지 않으므로 이 위험이 없다.** *"모든 step 경계는 버려도 안전하다"*([writer.md](writer.md))의 유일한 예외이며, **만료되어도** **`RESUME`은 반드시 나가야 한다.**
 
 ***
 
@@ -244,6 +262,8 @@ AWS JDBC/Python wrapper가 기본 3분을 쓴다. 우리 기본값은 `2m`이다
 | `Settle/Started` | ack 대기 | 이미 표준명을 게시했다. 커서만 해제한다 |
 
 **`Suspect`만 강행이 아니라 취소다.** 게시한 것이 없으니 마무리할 것도 없다.
+
+**강행한 게시의 ack 수렴은 기다리지 않는다.** `switchTimeout`이 지난 뒤에 또 기다리면 만료가 무력화된다. 기다리지 않아도 유실되는 것이 없다 — **host 게시는 커서가 풀린 뒤 정상 수렴 루프가 같은 표준명을 계속 추구하고, `RESUME`은 `agent.selfResumeAfter`가 받는다.** 두 안전망이 이미 있다.
 
 **`PAUSE`가 걸려 있으면 무슨 일이 있어도 `RESUME`이 먼저 나간다.** 창을 닫으면서 멈춘 채 남기면 그것이 가장 나쁜 결말이다.
 
@@ -339,15 +359,7 @@ blue와 green의 멤버 수는 다를 수 있다(사용자가 스위치 전 gree
 
 ## 미확정
 
-* **한방의 조작이** **`RELOAD`만으로 충분한지** — 이름이 이미 green을 가리키므로 새 연결은 저절로 옳게 간다. 다만 기존 server 연결이 폐기될 blue IP를 붙들고 있을 수 있어 `KILL`이 필요한지 확인해야 한다
-
-* **만료 시 강행 게시의 ack 수렴을 기다리는가** — 기다리면 `switchTimeout`이 지났는데 또 기다리는 것이라 만료의 목적이 무력화된다. 안 기다리면 agent가 옛 좌표를 든 채 커서가 사라진다
-
-* **contract가 시간 값을 담아야 하는가** — agent 쪽 조작 데드라인을 없앴으므로 담을 것이 없어 보인다. `selfResumeAfter`만 필요하고 그것은 고정 설정이다. 정말 없는지 확인이 남았다
-
-* **메타데이터 함수의 두 번의 단절** — 전환 중 조회 실패, 완료 후 함수 무효. 그 부재를 무엇으로 읽을지
-
-* **연쇄 스위치오버** — 창 중에 또 다른 B/G가 시작되는 경우
+* **`COMPLETED`를 못 볼 때 정상 종료를 앞당길 것인가** — `Found=false`로 배포 소멸은 가릴 수 있게 됐다([../spec/observation.md](../spec/observation.md)). 그것을 `COMPLETED`와 같이 취급해 `Settle/Done`을 앞당길지, 아니면 `switchTimeout` 만료를 기다릴지가 남았다. 후자는 실측 +80s대 완료에 `2m`을 쓰므로 **40초 동안 가속이 헛돈다**
 
 ***
 
@@ -365,7 +377,9 @@ blue와 green의 멤버 수는 다를 수 있다(사용자가 스위치 전 gree
 | `TestBlueGreen_UsesIPNotName`                    | 좌표는 IP가 기본           |
 | `TestBlueGreen_FallsBackToNameWhenIPUnreachable` | IP 폴백                |
 | `TestBlueGreen_TwoShotHoldsUntilGreenWritable`   | 두방 경로                |
-| `TestBlueGreen_OneShotSkipsResume`               | 한방 경로                |
+| `TestBlueGreen_OneShotSkipsPause`                | 한방은 `PAUSE`를 걸지 않는다   |
+| `TestBlueGreen_OneShotIgnoresSuspendOption`      | 이미 끝난 전환에 멈출 쓰기가 없다  |
+| `TestBlueGreen_OneShotDecidedAtSwitchEntry`      | 한방 판정은 진입 시점의 관측이다   |
 | `TestBlueGreen_ReaderResumesWithoutWaiting`      | 역할별 개별 진행, 배리어 없음    |
 | `TestBlueGreen_ResumeAlwaysRunsOnExpiry`         | 걸어 놓은 것은 반드시 푼다      |
 | `TestBlueGreen_WindowExtendsOnlyWithEvidence`    | 근거 없이 연장하지 않는다       |
