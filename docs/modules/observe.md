@@ -139,4 +139,3 @@ func Assemble(c *Cache, cr *v1alpha1.PgBouncerAurora, now time.Time) control.Sna
 ## 미확정
 
 - **워커 기동·정지 비용** — 타겟이 자주 뜨고 지는 환경에서 goroutine 생성이 문제가 되는지. 되면 워커를 재사용하는 쪽을 본다
-- **구독 우선순위를 유지할 것인가** — 옛 구현은 슬롯이 밀릴 때 전환 당사자를 먼저 찔렀다. 100ms 창에서 실제로 밀리는지 재고 나서 정한다

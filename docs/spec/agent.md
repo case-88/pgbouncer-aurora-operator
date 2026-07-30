@@ -322,5 +322,5 @@ sweep의 오류는 무시하고 계속 돈다. 이미 사라진 client일 수 �
 - **세 키의 페이로드 타입** — 키 이름은 정해졌고 각 키의 JSON 구조가 남았다. `spec/contract.md`에서 정한다
 
 **contract는 시간 값을 담지 않는다.** agent 쪽 조작 데드라인을 두지 않으므로 전환마다 달라지는 시간이 없다. agent가 쓰는 시간은 `selfResumeAfter`·C 세션 주기·dial 타임아웃 셋뿐이고 **전부 전환과 무관하게 고정**이라 env로 준다. contract는 *"무엇을 어떤 메소드로 적용하라"*만 담는다.
-- **`selfResumeAfter` > `switchResumeTimeout` 교차 검증** — 기본값은 `1m` > `30s` 로 맞춰 두었다. 사용자가 뒤집은 값을 넣는 것을 CEL 로 막을지 정해야 한다
+- **`LostEdges`를 언제 지우는가** — control 이 유실을 보고 판단한 뒤여야 하지만, 그 "본 뒤"를 무엇으로 아는지 정해야 한다 ([../modules/cache.md](../modules/cache.md))
 - **sweep 간격** — 너무 짧으면 admin 콘솔을 때리고, 길면 `PAUSE`가 늦게 풀린다

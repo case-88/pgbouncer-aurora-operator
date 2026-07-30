@@ -22,9 +22,41 @@
 
 **0단계가 끝났다.** 다음은 [build/plan.md](build/plan.md)의 1단계다.
 
-> **하나가 남아 있다** — `Status`를 `Decision`이 통째로 들 것인가 ([modules/control.md](modules/control.md)). 커서만 담고 표시는 apply가 만들면 *"control은 표시를 만들지만 읽지 않는다"*가 타입으로 강제된다. **타입 소유 문제라 나중에 바꾸면 재작성이다.**
+---
+
+## 아직 열린 재작성 유발 질문 — 셋
+
+**틀리면 타입과 경계를 다시 짜야 하는 것만 여기 둔다.** 나머지 미확정은 그것을 소유한 문서의 `## 미확정` 절에 있고, **여기 복사하지 않는다** — 두 곳에 두면 어긋난다.
+
+### `Status`를 `Decision`이 통째로 들 것인가
+
+커서만 담고 표시는 apply가 만들면 *"control은 표시를 만들지만 읽지 않는다"*가 **타입으로 강제된다**([spec/state.md](spec/state.md)). 통째로 들면 그 비대칭이 산문으로 내려간다.
+
+**나중에 바꾸면 `Decision`의 모양과 apply의 책임이 함께 움직인다.** [modules/control.md](modules/control.md)
+
+### `Decision.RDS`의 모양
+
+*"무엇을 물어봐 달라"*면 control이 API 체인을 알게 되고, *"이 근거가 필요하다"*면 관측 쪽이 매핑을 갖는다. **`boundaries.md`의 의존 방향이 여기 걸린다.** [modules/control.md](modules/control.md)
+
+### 멤버 health를 누가 어떻게 합성하는가
+
+카운터가 구독 단위로 쌓이는 것은 정해졌다([modules/cache.md](modules/cache.md)). **좌표 둘이 서로 다른 시각에 성공했을 때 그것을 연속으로 볼지**가 남았고, 그 답이 `Snapshot`에 멤버 단위 필드가 필요한지를 정한다. [spec/observation.md](spec/observation.md)
 
 ---
+
+## 미확정 전수는 각 문서에 있다
+
+| 문서 | 개수 |
+|---|---|
+| [spec/observation.md](spec/observation.md) | 6 |
+| [spec/crd.md](spec/crd.md) | 4 |
+| [spec/agent.md](spec/agent.md) | 3 |
+| [modules/cache.md](modules/cache.md) | 2 |
+| [modules/control.md](modules/control.md) | 2 |
+| [modules/observe.md](modules/observe.md) | 1 |
+| [scenarios/reader.md](scenarios/reader.md) | 1 |
+
+**대부분은 "그 배치가 오면 정한다"거나 "실측 후 정한다"다.** 숫자(sweep 간격, 프로브 주기), 페이로드 타입(`contract.md`가 소유할 것), 아직 시작하지 않은 기능(zone aware)이 그렇다.
 
 ## 아직 정하지 않은 숫자와 세부
 

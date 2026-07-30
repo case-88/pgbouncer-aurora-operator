@@ -208,7 +208,7 @@ transition:
 
 ## 미확정
 
-- **어느 규칙을 ②③으로 올릴 것인가** — `strategy.type`(Enum) · `replicas`(Minimum) · PDB 배타(CEL) · `selfResumeAfter > switchResumeTimeout`(CEL)이 후보다. 올리면 저장 자체가 막히므로 ④의 알림 문제를 겪지 않는다
+- **어느 규칙을 ②③으로 올릴 것인가** — `strategy.type`(Enum) · `replicas`(Minimum) · PDB 배타(CEL) · `selfResumeAfter > switchResumeTimeout`(CEL)이 후보다. 올리면 저장 자체가 막히므로 ④의 알림 문제를 겪지 않는다. **`agent.md`의 교차 검증 항목이 이 항목의 일부다**
 - **거부 condition의 `Type`·`Reason` 문자열** — ④를 어떻게 다루는지는 [ADR 0014](../decisions/0014-invalid-spec-is-a-fact.md)가 닫았다. 관측 부족과 구별되는 표시여야 하고, 정확한 값은 `conditions`를 쓰는 배치에서 정한다
 - **`payload`의 필드** — 각 시나리오 배치에서 정한다. 지금 정하면 추측이다
 - **`status`의 네 갈래가 아직 타입에 없다** — 지금은 `observedGeneration`과 `conditions`뿐이고, 각 갈래는 그것을 채우는 배치에서 더한다. 소비자 없는 필드를 미리 만들지 않는다
