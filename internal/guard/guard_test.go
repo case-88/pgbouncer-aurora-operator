@@ -12,9 +12,13 @@ const module = "github.com/case-88/pgbouncer-aurora-operator"
 
 func pkg(name string) string { return module + "/internal/" + name }
 
-// api 는 사용자 대면 CRD 스키마다. 버전이 붙으므로 control 이 여기 묶이면
-// API 전환이 곧 판단 변경이 된다. 바깥 이름과 안쪽 이름을 잇는 번역은
-// 조립(observe)과 apply 두 곳에만 둔다.
+// api 는 사용자 대면 CRD 스키마다. agent 는 그것을 볼 수 없다 — 보면 topology
+// 를 해석할 수 있게 되고, 그것이 I-4 가 막는 것이다.
+//
+// control 은 볼 수 있다. 커서와 정책이 CR 에 있으므로 타입을 막으면 조립이
+// 그것을 손으로 번역해야 하고, 그 매핑을 빠뜨리면 커서가 조용히 사라진다.
+// 판단이 워크로드를 못 보게 하는 것은 import 금지가 아니라 Snapshot 에 그
+// 필드를 두지 않는 것으로 한다 (docs/spec/boundaries.md).
 const api = module + "/api/v1alpha1"
 
 // clockCalls are the ways a package can read the wall clock. control takes
@@ -40,7 +44,6 @@ var boundaries = map[string]Rules{
 			"k8s.io/", "sigs.k8s.io/", "github.com/aws/",
 			"net", "os", "math/rand", "crypto/rand",
 			pkg("observe"), pkg("apply"), pkg("runtime"), pkg("agent"), pkg("guard"),
-			api,
 		},
 		Calls: clockCalls,
 	},

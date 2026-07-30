@@ -171,7 +171,6 @@ func Decide(snap Snapshot, now time.Time) Decision
 ```guard
 control  import  k8s.io/ sigs.k8s.io/ github.com/aws/ net os math/rand crypto/rand
 control  import  internal/observe internal/apply internal/runtime internal/agent internal/guard
-control  import  api/v1alpha1
 control  call    time.Now time.Since time.Until time.After time.Tick time.Sleep time.NewTimer time.NewTicker
 observe  import  internal/apply internal/runtime internal/agent
 apply    import  internal/observe
