@@ -39,16 +39,17 @@ PAUSE
 
 취소는 admin 명령이 아니라 **전송 수준의 취소**다(쿼리 취소 또는 그 연결 폐기). 데드라인을 건 컨텍스트가 그 일을 한다.
 
-**두 경로 모두 `RESUME`을 보낸다. 이유만 다르다.**
+**`PAUSE`를 건드린 뒤에는 무슨 일이 있어도 `RESUME`을 보낸다.**
 
 | | `RESUME`이 하는 일 |
 |---|---|
 | 완료 경로 | 정상 해제 |
 | 취소 경로 | **안전망** — 취소가 pooler 쪽 pause 상태를 지웠다는 보장이 없다 |
+| 중간 실패 | best-effort 해제 |
 
-취소했다고 `RESUME`을 건너뛰면 **멈춘 채 남을 수 있다.** 이미 풀려 있는데 보내는 것은 무해하므로 언제나 보낸다.
+이미 풀려 있는데 보내는 것은 무해하고, 안 보내서 **멈춘 채 남는 것은 장애다.** `Switch/Done`이 유일하게 "걸어 놓은 상태"인 것과 같은 이유다.
 
-그리고 두 경로 모두 **`RELOAD`가 `RESUME`보다 먼저다.** 순서를 바꾸면 멈춰 있던 큐가 **옛 host로 풀린다.**
+그리고 세 경로 모두 **`RELOAD`가 `RESUME`보다 먼저다.** 순서를 바꾸면 멈춰 있던 큐가 **옛 host로 풀린다.**
 
 ## admin 연결은 최소 셋이다
 
@@ -124,10 +125,6 @@ hard는 admin 전송 자체가 죽은 경우다. 조작이 아예 안 나가므�
 `hold`가 `RESUME`을 안 하는 이유는 green writer가 아직 안 열렸기 때문이다. operator가 나중에 `resume` generation으로 푼다 ([../scenarios/bluegreen.md](../scenarios/bluegreen.md)).
 
 `resume`은 설정을 건드리지 않으므로, **hold 중에 재시작한 Pod는 unpaused로 부팅해 여기 들어오지 않고 ack만 한다.**
-
-### 중간에 실패하면 반드시 푼다
-
-pause phase 뒤 어느 단계가 실패해도 **best-effort `RESUME`을 보낸다.** 그러지 않으면 PgBouncer가 멈춘 채 남는다 — `Switch/Done`이 유일하게 "걸어 놓은 상태"인 것과 같은 이유다.
 
 ---
 
