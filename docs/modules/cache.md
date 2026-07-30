@@ -26,6 +26,55 @@
 
 ---
 
+## 모습
+
+```go
+type CRKey struct {
+    Namespace string
+    Name      string
+}
+
+type Cache struct {
+    // mu 는 **키 집합만** 보호한다. 항목 내용은 보호하지 않는다.
+    mu        sync.RWMutex
+    discovery map[CRKey]*atomic.Pointer[DiscoveryEntry]
+    probe     map[SubscriptionKey]*atomic.Pointer[ProbeEntry]
+    metadata  map[CRKey]*atomic.Pointer[BlueGreenMetadataEntry]
+    kube      map[CRKey]*atomic.Pointer[KubeEntry]
+
+    // rds 만 맵이 아니다 — 리전 벌크라 CR 이 몇 개든 결과가 하나다.
+    rds atomic.Pointer[RDSEntry]
+}
+```
+
+**`SubscriptionKey`는 control이 소유한다.** 관측 계획에 실려 나가는 값이므로 여기 두면 control이 observe를 import하게 된다 ([../spec/boundaries.md](../spec/boundaries.md)). 캐시는 그 키를 받아서 쓴다.
+
+### 뜨거운 경로에 락이 없다
+
+락이 있는 것이 *"잠그지 않는다"*와 모순처럼 보이는데, **보호 대상이 다르다.**
+
+| 무엇 | 빈도 | 어떻게 |
+|---|---|---|
+| 항목 내용 갱신 | 초당 수십~수백 | **`atomic.Pointer.Store`** — 락 없음 |
+| 키 추가·삭제 | **계획이 바뀔 때만** | `mu` 를 짧게 잡는다 |
+
+`atomic.Pointer`를 **맵 값으로** 두는 것이 이 분리를 만든다. 맵 전체를 `atomic.Pointer[map[...]]`로 두면 항목 하나 갱신에 맵을 복사해야 하고, 100ms 주기에서 그것이 곧 초당 수백 번의 맵 할당이다.
+
+### 워커는 맵을 조회하지 않는다
+
+```go
+// 코디네이터가 워커를 켤 때 그 구독의 슬롯을 만들어 넘긴다.
+func (c *Cache) probeSlot(key SubscriptionKey) *probeSlot
+```
+
+워커는 기동 시 받은 슬롯에 `Put`만 한다. **자기 뜨거운 경로에 맵 조회도 락도 없다.**
+
+읽는 쪽은 조립 하나이고 틱마다 한 번 `RLock`으로 전체를 훑는다 — **틱당 한 번이므로 경합이 사실상 없다.**
+
+이 구조가 **워커 정지와 슬롯 삭제가 한 동작이어야 하는 이유**도 설명한다(아래). 슬롯을 지워도 멈추지 않은 워커는 자기가 들고 있는 포인터에 계속 쓰고, **그 쓰기는 아무도 읽지 않는 곳으로 사라진다** — 조용히 관측을 잃는다.
+
+---
+
 ## 항목마다 갱신자가 정확히 하나다
 
 > **어떤 캐시 항목도 두 goroutine이 쓰지 않는다.**
@@ -36,7 +85,7 @@
 
 > **`writer`·`reader`는 Aurora 역할에만 쓴다.** 동시성 문맥에서는 `갱신자`·`읽는 쪽`이라 부른다 — 이 프로젝트에서 그 두 단어는 이미 예약되어 있다.
 
-### 그래서 잠그지 않는다
+### 항목은 통째로 교체한다
 
 ```text
 쓰기:  이전 항목을 읽어 새 항목을 만든다 → Store
@@ -101,25 +150,42 @@ type ProbeEntry struct {
 ```go
 func NewCache() *Cache
 
-// 워커가 부른다
-func (c *Cache) PutProbe(key SubscriptionKey, res HostCheck, now time.Time)
-func (c *Cache) PutDiscovery(cr CRKey, obs DiscoveryObservation)
-func (c *Cache) PutMetadata(cr CRKey, obs BlueGreenMetadataEntry)
-func (c *Cache) PutRDS(obs RDSObservation)
-func (c *Cache) PutKube(cr CRKey, obs KubeObservation)
+// 코디네이터가 부른다. 슬롯을 만들어 워커에게 넘긴다.
+func (c *Cache) probeSlot(key SubscriptionKey) *probeSlot
+
+// 워커가 부른다 — 맵을 거치지 않는다
+func (s *probeSlot) Put(res HostCheck, now time.Time)
+
+// 워커가 부른다 — 이쪽은 CR 하나에 하나뿐이라 맵 조회로 충분하다
+func (c *Cache) PutDiscovery(cr CRKey, e DiscoveryEntry)
+func (c *Cache) PutMetadata(cr CRKey, e BlueGreenMetadataEntry)
+func (c *Cache) PutKube(cr CRKey, e KubeEntry)
+func (c *Cache) PutRDS(e RDSEntry)
 
 // 코디네이터가 부른다 — 워커 정지와 짝이다
-func (c *Cache) DropProbe(key SubscriptionKey)
-func (c *Cache) DropCR(cr CRKey)
+func (c *Cache) dropProbe(key SubscriptionKey)
+func (c *Cache) dropCR(cr CRKey)
 
-// 조립만 부른다
-func (c *Cache) probesFor(cr CRKey) []ProbeEntry
-func (c *Cache) view(cr CRKey) rawObservations
+// 조립만 부른다 — 틱당 한 번
+func (c *Cache) view(cr CRKey) cacheView
+
+// nil 은 미관측이다. zero 값과 구별되어야 한다.
+type cacheView struct {
+    Discovery *DiscoveryEntry
+    Probes    []ProbeEntry
+    Metadata  *BlueGreenMetadataEntry
+    RDS       *RDSEntry
+    Kube      *KubeEntry
+}
 ```
 
-`PutProbe`가 `HostCheck`를 받아 `Level`을 만든다. **호출자가 `Level`을 만들어 넘기지 못하게 한다** — 그러면 Count를 세는 곳이 여럿이 된다 (E1).
+**`Put`이 `HostCheck`를 받아 `Level`을 만든다.** 호출자가 `Level`을 만들어 넘기지 못하게 한다 — 그러면 `Count`를 세는 곳이 여럿이 되고, 둘이 어긋나면 게이트가 조용히 틀린다 (E1).
 
-읽는 함수는 소문자다. 조립이 같은 패키지에 있으므로 export할 필요가 없고, export하지 않으면 control이나 apply가 캐시를 직접 읽을 **방법이 없다** ([../spec/boundaries.md](../spec/boundaries.md), E1).
+**슬롯이 `probe`에만 있는 이유**는 그것만 초당 수십 번 갱신되기 때문이다. discovery·metadata·kube는 CR당 하나이고 주기가 3s 이상이라 맵 조회 비용이 의미 없다. **필요한 곳에만 최적화를 둔다.**
+
+**`cacheView`의 포인터가 `nil`이면 미관측이다.** zero 값을 쓰면 *"관측했고 결과가 비었다"*와 구별되지 않는다 — `Checked`/`Exists`를 가르는 것과 같은 이유다 ([../spec/observation.md](../spec/observation.md)).
+
+**읽는 함수와 슬롯 타입은 소문자다.** 조립과 코디네이터가 같은 패키지에 있으므로 export할 필요가 없고, export하지 않으면 control이나 apply가 캐시를 직접 만질 **방법이 없다** ([../spec/boundaries.md](../spec/boundaries.md), E1).
 
 ---
 
@@ -131,6 +197,8 @@ func (c *Cache) view(cr CRKey) rawObservations
 | `TestCache_LevelResetsOnChange` | 상태가 바뀌면 Since·Count가 리셋되고 엣지가 하나 생긴다 |
 | `TestCache_EdgesExpireByTime` | 60초를 넘긴 엣지는 사라진다 |
 | `TestCache_DropProbeRemovesEntry` | 지운 뒤에는 조회되지 않는다 |
+| `TestCache_WorkerNeverTouchesMap` | 뜨거운 경로에 맵 조회가 없다 |
+| `TestCache_ViewNilMeansUnobserved` | 미관측과 빈 결과를 구별한다 |
 | `TestCache_ConcurrentPutAndView` | `-race`에서 워커 N개와 조립이 동시에 돌아도 깨끗하다 |
 
 ---
