@@ -19,33 +19,13 @@ monitor가 수집하는 writer 롤 정보는 확정에 쓰지 않는다. \
 
 ***
 
-## discovery 타겟 선정
-
-| 상황                   | 타겟                                                                 |
-| -------------------- | ------------------------------------------------------------------ |
-| 모니터 타겟 지도 없음 (최초 시작) | **cluster endpoint**                                               |
-| 지도 있음                | **writer instance endpoint 1** + **reader instance endpoint 랜덤 1** |
-| 1 member 클러스터        | reader가 곧 writer이므로 reader 쪽은 돌지 않는다                               |
-
-**인스턴스 endpoint로 가는 이유**는 `aurora_replica_status()`가 master 행을 두 개 돌려줄 수 있기 때문이다. cluster endpoint로 물으면 누가 답했는지 특정할 수 없어 중재의 가장 강한 근거를 잃는다 — 상세는 [observation.md](observation.md).
-
-***
-
 ## 신선도 — 소스마다 성격이 다르다
 
-### SQL discovery: Aurora 내부 시각으로 쿼리에서 거른다
+### SQL discovery: operator 쪽 유효기간을 두지 않는다
 
-```sql
-SELECT server_id, CASE session_id WHEN 'MASTER_SESSION_ID' THEN 'writer' ELSE 'reader' END AS role, durable_lsn, cpu, last_update_timestamp
-FROM aurora_replica_status()
-WHERE EXTRACT(EPOCH FROM (NOW() - last_update_timestamp)) <= 300
-   OR last_update_timestamp IS NULL
-   OR session_id = 'MASTER_SESSION_ID';
-```
+**필터가 SQL 안에 있고 시계가 Aurora 것이다** ([observation.md](observation.md)의 쿼리). `NOW()`도 `last_update_timestamp`도 Aurora 쪽 시각이므로 operator가 언제 관측했는지와 무관하다.
 
-`NOW()`와 `last_update_timestamp`는 **Aurora 쪽 시계**다. operator가 언제 관측했는지와 무관하다.
-
-**operator 쪽 유효기간은 두지 않는다.** 마지막으로 성공한 discovery 결과를 그대로 믿는다. 시계를 하나로 유지하기 위해서다.
+그래서 **마지막으로 성공한 discovery 결과를 그대로 믿는다.** 시계를 하나로 유지하기 위해서다.
 
 > **이것과 아래 "근거가 부족하다"는 범위가 다르다.** 헷갈리기 쉬운 자리다.
 
@@ -80,17 +60,11 @@ discovery와 달리 monitor 결과에는 Aurora가 붙여 주는 시각이 없�
 
 ## 관측 실패와 관측 부재는 다르다
 
-이 구분을 놓치면 재시작 직후 빈 캐시를 "전부 unhealthy"로 오독해 reader를 전부 빼버린다.
+구분 자체는 [observation.md](observation.md)의 `Checked`/`Exists`가 담는다. **판정 쪽 규칙은 하나다.**
 
-| 상태                                        | 성격     | control 입장        |
-| ----------------------------------------- | ------ | ----------------- |
-| 결과 있음 — healthy                           | 근거     | 판단한다              |
-| 결과 있음 — timeout · unreachable · read-only | **근거** | 판단한다 (unhealthy로) |
-| 결과 없음 — 미관측 · stall 강등                    | **부재** | 판단하지 않는다          |
+> **`Checked=false`를 "없다"로 읽지 않는다.**
 
-타임아웃은 "근거가 없는 것"이 아니라 **"백엔드에 문제가 있다는 근거"** 다. 실제로 DB에 문제가 있을 때 연결과 쿼리가 지연·타임아웃되기 때문이다. [I-6](invariants.md#i-6-관측-실패는-에러가-아니라-사실이다)의 구체적 모습이다.
-
-***
+일시적인 API 오류나 연결 실패가 "삭제됨"으로 읽히면 살아 있는 backend를 뺀다. 모르는 것은 **모르는 채로 두고 기존 구성을 유지한다** ([I-10](invariants.md#i-10-근거가-부족하면-판단하지-않는다)).
 
 ## 이 규칙들은 틱의 한 단계다
 
