@@ -36,8 +36,12 @@ func (f DocFinding) String() string {
 }
 
 var (
-	// 장르: 설계 · 수명: 리팩터링 시 · 분량 상한 150줄
-	headerRe = regexp.MustCompile(`장르:\s*\S+.*수명:.*분량 상한\s*(\d+|없음)`)
+	// 장르: 설계 · 수명: 리팩터링 시
+	//
+	// 분량 상한은 없다. 장르가 섞였는지는 사람이 본다 — 자동으로 잡을 좋은
+	// 대리 지표가 없고, 크기로 강제하면 함수 스펙까지 내려가는 문서를
+	// 쪼개도록 압박한다. docs/README.md 가 이것을 E4 로 명시한다.
+	headerRe = regexp.MustCompile(`장르:\s*\S+.*수명:`)
 	linkRe   = regexp.MustCompile(`\]\(([^)]+)\)`)
 	// 문서가 언급하는 CR 경로. spec 으로 시작하는 점 표기만 본다.
 	specPathRe = regexp.MustCompile(`spec\.[a-zA-Z][a-zA-Z0-9.]*`)
@@ -74,7 +78,7 @@ func CheckDocs(root string) ([]DocFinding, error) {
 		return nil, err
 	}
 
-	var out []DocFinding
+	out := checkDocMap(docsDir, files)
 	for _, path := range files {
 		rel, _ := filepath.Rel(docsDir, path)
 		raw, err := os.ReadFile(path)
@@ -92,7 +96,38 @@ func CheckDocs(root string) ([]DocFinding, error) {
 	return out, nil
 }
 
-// checkShape 는 헤더·분량·미확정 절을 본다.
+// checkDocMap 은 README 의 문서 지도가 실제 파일 집합과 같은지 본다.
+// 문서를 새로 만들고 지도에 안 넣으면 아무도 그것을 읽지 않는다.
+func checkDocMap(docsDir string, files []string) []DocFinding {
+	raw, err := os.ReadFile(filepath.Join(docsDir, "README.md"))
+	if err != nil {
+		return []DocFinding{{"README.md", 0, "읽을 수 없다: " + err.Error()}}
+	}
+	listed := map[string]bool{}
+	for _, m := range linkRe.FindAllStringSubmatch(string(raw), -1) {
+		t := m[1]
+		if strings.Contains(t, "://") || !strings.HasSuffix(strings.SplitN(t, "#", 2)[0], ".md") {
+			continue
+		}
+		listed[filepath.Clean(strings.SplitN(t, "#", 2)[0])] = true
+	}
+
+	var out []DocFinding
+	for _, path := range files {
+		rel, _ := filepath.Rel(docsDir, path)
+		// README 자신과 개별 ADR 은 지도에 낱개로 오르지 않는다.
+		if rel == "README.md" || (strings.HasPrefix(rel, "decisions/") && rel != "decisions/README.md") {
+			continue
+		}
+		if !listed[rel] {
+			out = append(out, DocFinding{"README.md", 0,
+				"문서 지도에 " + rel + " 이 없다 — 지도에 없으면 아무도 읽지 않는다"})
+		}
+	}
+	return out
+}
+
+// checkShape 는 첫 줄·머리말·ADR 모양을 본다.
 func checkShape(rel string, lines []string, isADR bool) []DocFinding {
 	var out []DocFinding
 	n := len(lines)
@@ -121,17 +156,9 @@ func checkShape(rel string, lines []string, isADR bool) []DocFinding {
 		return out
 	}
 
-	m := headerRe.FindStringSubmatch(strings.Join(lines[:min(12, len(lines))], "\n"))
-	if m == nil {
-		out = append(out, DocFinding{rel, 0, "머리말에 `장르: … 수명: … 분량 상한 N` 이 없다"})
-	} else if m[1] != "없음" {
-		budget, _ := strconv.Atoi(m[1])
-		if n > budget {
-			out = append(out, DocFinding{rel, 0,
-				fmt.Sprintf("분량 %d줄 > 상한 %d — 장르가 섞였는지 먼저 본다", n, budget)})
-		}
+	if !headerRe.MatchString(strings.Join(lines[:min(12, len(lines))], "\n")) {
+		out = append(out, DocFinding{rel, 0, "머리말에 `장르: … 수명: …` 이 없다"})
 	}
-
 	return out
 }
 

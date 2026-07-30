@@ -6,13 +6,13 @@
 
 ## 왜 이 형식인가
 
-이전 설계 문서는 1988줄이었고, 지켜지지 않았다. 부실해서가 아니라 **성격이 다른 문서 다섯 개가 한 파일에 눌려 있어서** 그랬다. 커버리지는 분량에 비례해 늘지만 준수율은 분량에 반비례해 떨어지고, 문서의 가치는 준수율 쪽에 있다.
+이전 설계 문서는 1988줄이었고, 지켜지지 않았다. **원인은 길이가 아니라 성격이 다른 문서 다섯 개가 한 파일에 눌려 있었던 것**이다 — 규범과 서술과 작업 메모가 섞이면 코드와 어긋났을 때 어느 쪽이 버그인지 판정할 수 없고, 판정할 수 없으면 편한 쪽으로 판정된다.
 
-이 체계의 목표는 완전한 설계가 아니라 **지켜지는 최소 집합**이다. 판정 기준은 하나다.
+그래서 이 체계가 요구하는 것은 짧음이 아니라 **문서마다 답하는 질문이 하나, 장르가 하나**라는 것이다.
 
-> 배치를 시작할 때마다 관련 문서를 통째로 다시 읽을 수 있는 분량인가?
+> 이 문서는 어떤 질문에 답하는가? 그 질문에 답하지 않는 문장이 여기 있는가?
 
-아니면 그건 설계 문서가 아니라 아카이브다.
+**분량 상한은 두지 않는다.** 설계가 함수 스펙까지 내려가면 문서는 늘어날 수밖에 없고, 크기로 압박하면 한 주제를 억지로 쪼개게 된다 — 실제로 `modules/cache.md`가 그렇게 갈라졌다. 대신 늘어나는 문서는 `##` 절로 항해할 수 있어야 한다.
 
 ---
 
@@ -53,16 +53,18 @@
 
 ### 이 규칙들도 E2다
 
-위 셋과 분량 상한·링크·CR 경로는 `internal/guard`의 `TestDocs`가 검사한다. **체계 자신의 규칙이 E4로 남아 있던 동안 실제로 무너졌다** — 존재하지 않는 CRD 필드가 표에 남고, 편집이 제목 위에 블록을 삽입하고, 옮겨 간 필드 경로가 네 문서에 살아남았다. 전부 정규식으로 잡히는 것들이었다.
+위 셋과 링크·CR 경로는 `internal/guard`의 `TestDocs`가 검사한다. **체계 자신의 규칙이 E4로 남아 있던 동안 실제로 무너졌다** — 존재하지 않는 CRD 필드가 표에 남고, 편집이 제목 위에 블록을 삽입하고, 옮겨 간 필드 경로가 네 문서에 살아남았다. 전부 정규식으로 잡히는 것들이었다.
 
 | 검사 | 무엇을 막나 |
 |---|---|
 | 첫 줄이 `# 제목` | 편집이 파일 앞에 블록을 삽입하는 것 |
-| 머리말에 장르·수명·상한 | 장르를 밝히지 않은 문서 |
-| 분량 ≤ 상한 | 장르가 섞이는 것 |
+| 머리말에 장르·수명 | 장르를 밝히지 않은 문서 |
 | 상대 링크 존재 | 파일을 옮기고 참조를 안 고치는 것 |
 | 문서의 CR 경로 ↔ json 태그 | **유령 필드와 옮겨 간 필드** |
 | ADR ≤ 100줄 + 네 절 | ADR이 설계 문서로 자라는 것 |
+| 문서 지도 ↔ 실제 파일 | 문서를 만들고 지도에 안 넣는 것 |
+
+**장르 섞임 자체는 E4다 — 강제 장치가 없다.** 자동으로 잡을 좋은 대리 지표를 찾지 못했다. `##` 개수도 아니다(`invariants.md`는 I-1~I-11이 각각 절이라 13개다). 리뷰에서 사람이 위 3문으로 본다.
 
 ---
 
@@ -70,29 +72,29 @@
 
 ### 지금 있는 것
 
-| 경로 | 장르 | 답하는 질문 | 수명 | 상한 |
-|---|---|---|---|---|
-| [open-questions.md](open-questions.md) | 미결 | 틀리면 다시 짜야 하는 질문 중 아직 안 풀린 것은? | 답이 나오면 삭제 | 150 |
-| [spec/invariants.md](spec/invariants.md) | 규범 | 어떤 diff가 거부되는가? | 거의 불변 | 200 |
-| [spec/observation.md](spec/observation.md) | 규범 | 각 소스가 무엇을 던지고 무엇을 받는가? | 소스가 바뀔 때 | **없음** |
-| [spec/evidence.md](spec/evidence.md) | 규범 | 관측이 충돌하거나 없으면 무엇을 진실로 삼는가? | 거의 불변 | 150 |
-| [spec/gates.md](spec/gates.md) | 규범 | 관측 결과가 언제 backend 목록을 바꾸는가? | 거의 불변 | 150 |
-| [spec/state.md](spec/state.md) | 규범 | 무엇이 남고, 남은 것은 무슨 의미인가? | 거의 불변 | 150 |
-| [spec/boundaries.md](spec/boundaries.md) | 규범 | 각 계층이 무엇을 할 수 없는가? | 거의 불변 | 150 |
-| [spec/bluegreen.md](spec/bluegreen.md) | 규범 | Blue/Green 전환을 어떻게 알아채는가? | 거의 불변 | 150 |
-| [spec/agent.md](spec/agent.md) | 규범 | agent는 게시를 받아 무엇을 어떤 순서로 하는가? | 거의 불변 | 150 |
-| [spec/operator.md](spec/operator.md) | 규범 | 무엇이 플래그이고 무엇이 CR 필드인가? | 플래그 변경 시 | 150 |
-| [spec/crd.md](spec/crd.md) | 규범 | spec을 가르는 기준은 무엇이고 새 필드는 어디로 가는가? | 갈래가 바뀔 때 | 150 |
-| [runtime/concurrency.md](runtime/concurrency.md) | 규범 | 어떤 실행 주체가 존재해도 되는가? | 거의 불변 | 150 |
-| [scenarios/writer.md](scenarios/writer.md) | 명세 | writer가 바뀌면 무엇이 일어나야 하는가? | 요구사항 변경 시 | 200 |
-| [scenarios/reader.md](scenarios/reader.md) | 명세 | reader 목록에 무엇이 들어가는가? | 요구사항 변경 시 | 200 |
-| [scenarios/bluegreen.md](scenarios/bluegreen.md) | 명세 | Blue/Green 전환 중 무엇이 일어나야 하는가? | 요구사항 변경 시 | **없음** |
-| [modules/observe.md](modules/observe.md) | 설계 | 관측 워커 집합을 무엇이 정하는가? | 리팩터링 시 | 150 |
-| [modules/cache.md](modules/cache.md) | 설계 | 관측 결과를 무엇에 어떻게 담는가? | 리팩터링 시 | 150 |
-| [modules/control.md](modules/control.md) | 설계 | 틱 하나가 무엇을 받아 무엇을 내놓는가? | 리팩터링 시 | 150 |
-| [decisions/](decisions/README.md)`NNNN-*.md` | ADR | 왜 그렇게 정했는가? | **영구, 수정 금지** | 100 |
-| [build/gates.md](build/gates.md) | 작업 | 배치를 시작·종료해도 되는가? | 방식이 바뀌면 교체 | 150 |
-| [build/plan.md](build/plan.md) | 작업 | 다음에 무엇을 짜는가? | 끝나면 삭제 | 제한 없음 |
+| 경로 | 장르 | 답하는 질문 | 수명 |
+|---|---|---|---|
+| [open-questions.md](open-questions.md) | 미결 | 틀리면 다시 짜야 하는 질문 중 아직 안 풀린 것은? | 답이 나오면 삭제 |
+| [spec/invariants.md](spec/invariants.md) | 규범 | 어떤 diff가 거부되는가? | 거의 불변 |
+| [spec/observation.md](spec/observation.md) | 규범 | 각 소스가 무엇을 던지고 무엇을 받는가? | 소스가 바뀔 때 |
+| [spec/evidence.md](spec/evidence.md) | 규범 | 관측이 충돌하거나 없으면 무엇을 진실로 삼는가? | 거의 불변 |
+| [spec/gates.md](spec/gates.md) | 규범 | 관측 결과가 언제 backend 목록을 바꾸는가? | 거의 불변 |
+| [spec/state.md](spec/state.md) | 규범 | 무엇이 남고, 남은 것은 무슨 의미인가? | 거의 불변 |
+| [spec/boundaries.md](spec/boundaries.md) | 규범 | 각 계층이 무엇을 할 수 없는가? | 거의 불변 |
+| [spec/bluegreen.md](spec/bluegreen.md) | 규범 | Blue/Green 전환을 어떻게 알아채는가? | 거의 불변 |
+| [spec/agent.md](spec/agent.md) | 규범 | agent는 게시를 받아 무엇을 어떤 순서로 하는가? | 거의 불변 |
+| [spec/operator.md](spec/operator.md) | 규범 | 무엇이 플래그이고 무엇이 CR 필드인가? | 플래그 변경 시 |
+| [spec/crd.md](spec/crd.md) | 규범 | spec을 가르는 기준은 무엇이고 새 필드는 어디로 가는가? | 갈래가 바뀔 때 |
+| [runtime/concurrency.md](runtime/concurrency.md) | 규범 | 어떤 실행 주체가 존재해도 되는가? | 거의 불변 |
+| [scenarios/writer.md](scenarios/writer.md) | 명세 | writer가 바뀌면 무엇이 일어나야 하는가? | 요구사항 변경 시 |
+| [scenarios/reader.md](scenarios/reader.md) | 명세 | reader 목록에 무엇이 들어가는가? | 요구사항 변경 시 |
+| [scenarios/bluegreen.md](scenarios/bluegreen.md) | 명세 | Blue/Green 전환 중 무엇이 일어나야 하는가? | 요구사항 변경 시 |
+| [modules/observe.md](modules/observe.md) | 설계 | 관측 워커 집합을 무엇이 정하는가? | 리팩터링 시 |
+| [modules/cache.md](modules/cache.md) | 설계 | 관측 결과를 무엇에 어떻게 담는가? | 리팩터링 시 |
+| [modules/control.md](modules/control.md) | 설계 | 틱 하나가 무엇을 받아 무엇을 내놓는가? | 리팩터링 시 |
+| [decisions/](decisions/README.md)`NNNN-*.md` | ADR | 왜 그렇게 정했는가? | **영구, 수정 금지** |
+| [build/gates.md](build/gates.md) | 작업 | 배치를 시작·종료해도 되는가? | 방식이 바뀌면 교체 |
+| [build/plan.md](build/plan.md) | 작업 | 다음에 무엇을 짜는가? | 끝나면 삭제 |
 
 ### 나중에 생길 것
 
@@ -104,10 +106,6 @@
 | `runtime/reconcile.md` | 한 사이클의 순서와 종료 지점은? | 펌프를 쓸 때 |
 | `modules/{apply,runtime,agent}.md` | 이 패키지 내부를 어떻게 나누는가? | 그 패키지를 쓸 때 |
 | `scenarios/upgrade.md` | agent 업그레이드가 어떻게 진행되는가? | 그 판정을 쓸 때 |
-
-상한을 넘으면 분량 문제가 아니라 **장르가 섞인 것**이다. 쪼개기 전에 무엇이 섞였는지 먼저 본다.
-
-예외는 `scenarios/bluegreen.md` 하나다. 다른 시나리오를 다 합친 것보다 경우의 수가 많고, **줄이려다 놓친 조건이 실제로 사고를 냈다.** 상한을 두면 그 압력이 다시 생긴다.
 
 `scenarios/<x>.md` 는 `internal/control/<x>.go` 와 acceptance 테스트 묶음에 1:1로 대응한다 (E3). 커서를 갖는 전환뿐 아니라 `reader` 처럼 계산만 하는 판정도 같은 규칙을 따른다.
 
@@ -121,4 +119,4 @@
 2. 대상 `scenarios/<x>.md` 또는 `modules/<x>.md` — 하나만
 3. [open-questions.md](open-questions.md) — 이 배치가 열린 질문을 건드리는지 확인용
 
-세 개 합쳐 500줄을 넘지 않는다. 이 숫자가 이 체계의 존재 이유다.
+**다 읽어야 하는 상황이면 배치가 너무 크다.** 문서가 커서 읽기 묶음이 부담스러워지면, 그것은 문서를 쪼갤 신호가 아니라 **배치를 쪼갤 신호다.**

@@ -2,7 +2,7 @@
 
 **이 문서가 답하는 질문**: Blue/Green 스위치오버가 진행될 때 무엇이 일어나야 하는가.
 
-장르: 명세 · 수명: 요구사항 변경 시 · 분량 상한 없음
+장르: 명세 · 수명: 요구사항 변경 시
 
 대응: `internal/control/bluegreen.go` · acceptance 한 묶음 (E3)
 

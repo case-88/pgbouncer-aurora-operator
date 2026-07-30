@@ -2,7 +2,7 @@
 
 **이 문서가 답하는 질문**: reader backend 목록에 무엇이 들어가는가.
 
-장르: 명세 · 수명: 요구사항 변경 시 · 분량 상한 200줄
+장르: 명세 · 수명: 요구사항 변경 시
 
 대응: `internal/control/reader.go` · acceptance 한 묶음 (E3)
 
