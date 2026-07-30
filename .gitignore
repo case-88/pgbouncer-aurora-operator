@@ -1,2 +1,8 @@
 /bin/
 /example/
+
+# live 하네스 — 실제 VPC·subnet·SG ID 와 ARN 이 들어간다. 공개 저장소이므로
+# 템플릿(config.example.yaml)만 커밋한다.
+/test/live/config.yaml
+# bootstrap 이 만든 것의 ID. teardown 이 이걸 보고 지운다.
+/test/live/.state/

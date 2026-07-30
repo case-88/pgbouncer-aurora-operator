@@ -47,8 +47,8 @@
 | ✅ | B-01 | 계층 골격 + **금지 import·금지 호출 검사** | I-4 · I-7 · I-8 (E2) |
 | ✅ | B-02 | `Decide` 시그니처 + 평상시 target 산출 | I-1 · I-7 · I-8 · I-10 · I-11 |
 | ✅ | B-02b | export 검사 · 금지 목록 문서 대조 | [boundaries.md](../spec/boundaries.md) (E2) |
-| | B-06 | **discovery 워커 + 캐시** — 실물 Aurora에 붙여 실측 | I-6 (E1) · [observation.md](../spec/observation.md) |
-| | B-07 | **monitor 워커 + 프로브** — 좌표·엣지·레벨 실측 | I-6 (E1) · [cache.md](../modules/cache.md) |
+| | B-06 | **discovery 워커 + 캐시** — 실물 Aurora에 붙여 실측 (`test/live/observe`) | I-6 (E1) · [observation.md](../spec/observation.md) |
+| | B-07 | **monitor 워커 + 프로브** — 좌표·엣지·레벨 실측 (`test/live/observe`) | I-6 (E1) · [cache.md](../modules/cache.md) |
 | | B-03 | **`Snapshot`·`Decision` 타입** — 조립의 번역과 검증 사실 | I-9 · [ADR 0014](../decisions/0014-invalid-spec-is-a-fact.md) (E1) · Snapshot producer 검사 (E2) |
 | | B-03b | status 커서 타입 — 커서와 표시 분리 | I-9 (E1) |
 | | B-04 | runtime 틱 펌프 + 실행 주체 대장 lock | [concurrency.md](../runtime/concurrency.md) (E2) |
@@ -67,6 +67,8 @@ D-08도 같은 이유로 시나리오 도중에 끼어들었고 그 순서가 �
 **대가는 소비자 없는 생산자가 잠깐 존재하는 것이다.** 캐시에 쌓이는데 아무도 읽지 않는다. *"소비자만 만들고 생산자를 잊는"* 실사고의 반대 방향이고, 이쪽은 로그로 확인할 수 있어 덜 위험하다. 다만 **판단이 쓸 수 있는 모양인지는 조립을 쓸 때까지 모른다.**
 
 그래서 B-06·B-07의 종료 게이트에 **실측값을 [open-questions.md](../open-questions.md)에 기록하는 것**을 넣는다. 그게 이 두 배치의 산출물이다. 코드만 돌고 숫자가 안 남으면 순서를 바꾼 이유가 없어진다.
+
+**하네스는 `test/live/observe`이고 k8s가 없어도 돈다** — operator도 CR도 agent도 없이 Aurora에 직접 붙는다. 전체 배선을 보는 `test/live/e2e`는 B-05가 끝나야 처음 돌 수 있다 ([test/live/README.md](../../test/live/README.md)).
 
 ---
 
