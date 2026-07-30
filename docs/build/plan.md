@@ -47,7 +47,10 @@
 | ✅ | B-01 | 계층 골격 + **금지 import·금지 호출 검사** | I-4 · I-7 · I-8 (E2) |
 | ✅ | B-02 | `Decide` 시그니처 + 평상시 target 산출 | I-1 · I-7 · I-8 · I-10 · I-11 |
 | ✅ | B-02b | export 검사 · 금지 목록 문서 대조 | [boundaries.md](../spec/boundaries.md) (E2) |
-| | B-06 | **discovery 워커 + 캐시** — 실물 Aurora에 붙여 실측 (`test/live/observe`) | I-6 (E1) · [observation.md](../spec/observation.md) |
+| | B-06a | discovery 순수 판정 — 중재·host 조합 | I-1 · [observe-discovery.md](../modules/observe-discovery.md) |
+| | B-06b | 캐시 discovery 스토어 + 슬롯 | [cache.md](../modules/cache.md) |
+| | B-06c | 워커 골격 — 연결 수명·주기·정지 | [observe-worker.md](../modules/observe-worker.md) · 대장 1번 행 |
+| | B-06d | discovery 소스 + 실측 (`test/live/observe`) | I-6 (E1) · [observation.md](../spec/observation.md) |
 | | B-07 | **monitor 워커 + 프로브** — 좌표·엣지·레벨 실측 (`test/live/observe`) | I-6 (E1) · [cache.md](../modules/cache.md) |
 | | B-03 | **`Snapshot`·`Decision` 타입** — 조립의 번역과 검증 사실 | I-9 · [ADR 0014](../decisions/0014-invalid-spec-is-a-fact.md) (E1) · Snapshot producer 검사 (E2) |
 | | B-03b | status 커서 타입 — 커서와 표시 분리 | I-9 (E1) |
@@ -65,6 +68,27 @@
 D-08도 같은 이유로 시나리오 도중에 끼어들었고 그 순서가 옳았다. 관측 없이 시나리오를 쓰다 막혔던 것과 같은 자리다.
 
 **대가는 소비자 없는 생산자가 잠깐 존재하는 것이다.** 캐시에 쌓이는데 아무도 읽지 않는다. *"소비자만 만들고 생산자를 잊는"* 실사고의 반대 방향이고, 이쪽은 로그로 확인할 수 있어 덜 위험하다. 다만 **판단이 쓸 수 있는 모양인지는 조립을 쓸 때까지 모른다.**
+
+### B-06은 넷으로 나뉜다
+
+한 배치에 다 넣으면 읽어야 할 문서가 셋(`observation.md` 절 + `cache.md` + `observe-worker.md`)이고, **한 배치 = 한 의미 변경**도 깨진다. 판정과 저장과 수명은 서로 다른 것이다.
+
+| | 무엇이 새로 정해지나 | 앞 배치가 필요한가 |
+|---|---|---|
+| a | 중재 규칙이 코드가 된다 | 아니다. 입력만 있으면 되는 순수 함수다 |
+| b | 갱신자 하나 규칙이 자료구조가 된다 | 아니다 |
+| c | 정지의 의미가 코드가 된다 | b — 슬롯에 넘길 것이 있어야 한다 |
+| d | 두 쿼리와 실측 | a·b·c 전부 |
+
+**a와 b는 서로 독립이라 순서가 없다.** 둘 다 DB도 k8s도 없이 전부 검증된다.
+
+### 코디네이터는 B-06에 없다
+
+`Coordinator.Sync(cr, plan)`의 `plan`은 control이 소유한다 ([observe.md](../modules/observe.md)). 그래서 **B-06에는 워커를 켜는 주체가 없다** — `d`의 실측이 워커를 직접 켠다.
+
+이것을 B-06의 결함으로 보지 않는다. 워커가 계획 없이도 켜지고 멈춰야 그 수명을 단독으로 시험할 수 있고, 코디네이터는 그 위에 얹히는 것이다. `control.ObservationPlan`이 생기는 것은 B-03이고 코디네이터는 그 뒤다.
+
+**단, `d`가 끝나도 operator는 아직 아무것도 관측하지 않는다.** 켜 주는 것이 없기 때문이다. 그 사실이 이 순서의 대가다.
 
 그래서 B-06·B-07의 종료 게이트에 **실측값을 [open-questions.md](../open-questions.md)에 기록하는 것**을 넣는다. 그게 이 두 배치의 산출물이다. 코드만 돌고 숫자가 안 남으면 순서를 바꾼 이유가 없어진다.
 

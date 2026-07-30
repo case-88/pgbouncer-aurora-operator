@@ -115,9 +115,29 @@ const (
 
 **`Role`은 Aurora 인스턴스 역할과 워크로드 역할에 같은 타입을 쓴다.** 둘이 1:1로 대응하는 것이 이 operator의 설계 자체이므로([ADR 0001](../decisions/0001-fixed-two-dataplanes.md)) 타입을 나누면 매 경계에서 변환만 늘어난다 — `KubeEntry.Workloads[RoleWriter]`와 `row.Role == RoleWriter`가 같은 축을 가리킨다.
 
+### failover 때 실제로 보이는 것
+
+2멤버 클러스터에 `rds failover-db-cluster`를 걸고 300ms 간격으로 594회 관측한 결과다.
+
+```text
+t=0       pg-poc-2 writer · pg-poc-0 reader
+t=+22s    새 writer 가 관측된다 — 구 writer 는 행에서 사라진 상태
+t=+32s    구 writer 가 행으로 돌아온다        <- 부재 약 11.9초
+```
+
+세 가지가 여기서 나온다.
+
+- **구 writer는 행에서 빠진다.** master 행으로 남아 있지 않는다
+- **그동안 reader 목록이 빈다** — 약 10.5초간 클러스터가 1멤버로 보인다. [I-11](invariants.md#i-11-reader-풀은-비지-않는다)이 가정이 아니라 **매 failover마다 발동하는 자리**다
+- 구 writer 부재 약 11.9초는 기존 실측 범위(8.8\~13.7s)와 일관된다
+
+관측 왕복은 같은 VPC 안에서 p50 21ms · p95 32ms였고, **닿지 않는 대상에 붙다 실패하는 데 약 1.3초**가 들었다. `--discovery-timeout`이 그 위에 서 있다.
+
 ### 두 master 행 중재
 
 **Aurora는 master 행을 두 개 반환할 수 있다.** 구 writer가 아직 남아 있을 때 그렇다.
+
+**위 실측에서는 나오지 않았다.** 깨끗한 API failover 594회 관측 중 0회이며, 구 writer는 master로 남는 대신 행에서 빠졌다. 옛 버전의 버그로 보이나 그 조건을 특정하지 못했으므로 **중재 규칙은 유지한다** — 나오지 않으면 걸리지 않고, 나올 때 없으면 writer를 잘못 고른다.
 
 ```text
 ① server_id == ServerIdentity 인 master 행이 있으면 그것이 writer   ← 가장 강하다
@@ -128,6 +148,8 @@ const (
 ①이 가장 강한 이유는 **로컬 행의 timestamp가 NULL**이라 시각 비교로는 이길 수 없기 때문이다. 자기 자신에 대해 답하는 인스턴스보다 확실한 근거는 없다.
 
 writer로 뽑힌 것은 readers에서 제거한다.
+
+여기서 만드는 것은 **후보 목록**이다. 실제로 backend에 들어갈지는 게이트와 시나리오가 정한다.
 
 ### desired host를 만드는 법
 
@@ -830,6 +852,8 @@ lane=handoff  member=cluster:reader  coordinate=cluster-ro  <cluster>-ro.<domain
 ---
 
 ## 미확정
+
+- **두 master 행이 나오는 조건** — 깨끗한 API failover에서는 재현되지 않았다(위). 강제 재부팅·네트워크 분리·Blue/Green 중 하나일 수 있고, 아니면 옛 버전에서만 나던 것일 수 있다. 조건을 모르면 **진 master 행을 reader로 볼지도 정할 수 없다** — 그 행이 무엇인지가 답을 정하기 때문이다
 
 - **`live`/`cached` 규칙의 적용 범위** — "새 멤버 승인은 live만"이 discovery에만 적용되는지, monitor·RDS에도 같은 규칙이 필요한지
 - **`Checked`/`Exists`를 어느 소스까지 적용할지** — B/G 조회에는 확실히 필요하다. discovery와 monitor에도 같은 구분이 필요한 자리가 있는지
