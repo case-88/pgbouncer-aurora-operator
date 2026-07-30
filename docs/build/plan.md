@@ -40,16 +40,48 @@
 
 순서는 **강제 장치부터**다. 규범을 강제할 테스트가 없는 상태에서 구현을 먼저 하면 이전과 같아진다.
 
+번호는 만들어진 순서이고, **표의 위아래가 실행 순서다.**
+
 | | 배치 | 내용 | 잠그는 규범 |
 |---|---|---|---|
 | ✅ | B-01 | 계층 골격 + **금지 import·금지 호출 검사** | I-4 · I-7 · I-8 (E2) |
 | ✅ | B-02 | `Decide` 시그니처 + 평상시 target 산출 | I-1 · I-7 · I-8 · I-10 · I-11 |
-| | B-03 | **`Snapshot`·`Decision` 타입** — 조립의 번역과 검증 사실 | I-9 · [ADR 0014](../decisions/0014-invalid-spec-is-a-fact.md) (E1) |
+| ✅ | B-02b | export 검사 · 금지 목록 문서 대조 | [boundaries.md](../spec/boundaries.md) (E2) |
+| | B-06 | **discovery 워커 + 캐시** — 실물 Aurora에 붙여 실측 | I-6 (E1) · [observation.md](../spec/observation.md) |
+| | B-07 | **monitor 워커 + 프로브** — 좌표·엣지·레벨 실측 | I-6 (E1) · [cache.md](../modules/cache.md) |
+| | B-03 | **`Snapshot`·`Decision` 타입** — 조립의 번역과 검증 사실 | I-9 · [ADR 0014](../decisions/0014-invalid-spec-is-a-fact.md) (E1) · Snapshot producer 검사 (E2) |
 | | B-03b | status 커서 타입 — 커서와 표시 분리 | I-9 (E1) |
 | | B-04 | runtime 틱 펌프 + 실행 주체 대장 lock | [concurrency.md](../runtime/concurrency.md) (E2) |
 | | B-05 | contract 타입 + golden JSON | `spec/contract.md` (E2) |
 
 **B-01은 아무 기능도 없이 규칙만 강제하는 커밋이었다.** 그게 의도였다. 이 시점에 강제 장치가 없으면 나중에는 못 넣는다.
+
+### 관측이 `Snapshot`보다 앞으로 왔다
+
+설계에 **실측되지 않은 숫자가 남아 있다.** discovery 3s 주기가 충분한지, 프로브 왕복이 100ms 창에 들어오는지, RDS API p95/p99가 얼마인지 ([open-questions.md](../open-questions.md)에 `모름`으로 있다).
+
+`Snapshot`을 먼저 만들면 조립이 관측 타입 다섯을 control 모양으로 옮기는데, **실측이 관측 타입을 고치면 조립도 따라 고친다.** 순서가 거꾸로다.
+
+D-08도 같은 이유로 시나리오 도중에 끼어들었고 그 순서가 옳았다. 관측 없이 시나리오를 쓰다 막혔던 것과 같은 자리다.
+
+**대가는 소비자 없는 생산자가 잠깐 존재하는 것이다.** 캐시에 쌓이는데 아무도 읽지 않는다. *"소비자만 만들고 생산자를 잊는"* 실사고의 반대 방향이고, 이쪽은 로그로 확인할 수 있어 덜 위험하다. 다만 **판단이 쓸 수 있는 모양인지는 조립을 쓸 때까지 모른다.**
+
+그래서 B-06·B-07의 종료 게이트에 **실측값을 [open-questions.md](../open-questions.md)에 기록하는 것**을 넣는다. 그게 이 두 배치의 산출물이다. 코드만 돌고 숫자가 안 남으면 순서를 바꾼 이유가 없어진다.
+
+---
+
+## 아직 주인이 없는 강제 장치
+
+[invariants.md](../spec/invariants.md)와 [boundaries.md](../spec/boundaries.md)가 목표 등급을 적어 놨는데 **어느 배치도 가져가지 않은 것들이다.** 2단계를 상세히 계획하지는 않지만, 어디에 붙어야 하는지는 적어 둔다 — 적지 않으면 오지 않는다.
+
+| 규범 | 목표 | 붙을 자리 |
+|---|---|---|
+| I-1 권위 소스 | E2 | 정제(evidence) 배치. 소스가 불일치하는 fixture로 table-driven |
+| I-2 client/database routing 분리 | **E1** | 렌더 배치. Service 렌더 함수가 topology 타입을 인자로 받지 않게 한다 |
+| I-3 topology change가 rollout을 만들지 않음 | E2 | 같은 렌더 배치. topology만 다른 두 입력의 PodTemplateSpec이 byte-identical |
+| I-5 멱등 | E2 | **acceptance 하네스 배치.** 첫 시나리오보다 먼저 온다 — 하네스가 케이스를 자동 생성해야 개별 테스트 작성자에게 안 맡긴다 |
+| I-6 관측 실패는 사실 | **E1** | B-06. `Observe`의 반환 타입에 `error`가 없게 한다 |
+| apply 절·워커 절·조립 절의 E2 넷 | E2 | 각 층이 생기는 배치. [boundaries.md](../spec/boundaries.md) 강제 열 참고 |
 
 각 배치는 [gates.md](gates.md)의 시작·종료 게이트를 따른다. 읽는 문서는 [invariants.md](../spec/invariants.md) + 해당 문서 1개 + [open-questions.md](../open-questions.md), 합계 500줄 이하다.
 

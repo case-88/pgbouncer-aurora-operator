@@ -70,8 +70,14 @@ type DiscoverySpec struct {
 	// EndpointDomain 은 cluster prefix 를 뺀 endpoint 접미사다.
 	// 예: "abcdefghijk.ap-northeast-2.rds.amazonaws.com"
 	//
-	// writer·reader·instance endpoint 를 이 안정적인 접미사에서 조합한다.
-	// 각각 따로 흔들리는 URL 을 받지 않기 위해서다.
+	// 셋을 이 접미사에서 조합한다. 각각 따로 흔들리는 URL 을 받지 않기 위해서다.
+	// writer 는 {clusterName}.cluster-{endpointDomain},
+	// reader 는 {clusterName}.cluster-ro-{endpointDomain},
+	// instance 는 {instanceName}.{endpointDomain} 이다.
+	//
+	// backend host 로 쓰는 것은 instance 뿐이다. cluster endpoint 는 Blue/Green
+	// 2차 점프 판정에만 쓴다 — 그 이름이 green 주소를 내놓는 시점이 이름
+	// 정상화의 신호다.
 	// +kubebuilder:validation:MinLength=1
 	EndpointDomain string `json:"endpointDomain"`
 
@@ -425,7 +431,6 @@ type TopologyPolicySpec struct {
 	// docs/decisions/0013-host-change-is-two-axes.md
 	DropOldWriterConnections bool `json:"dropOldWriterConnections,omitempty"`
 }
-
 
 // PgBouncerAuroraStatus 는 네 갈래로 나뉜다. 가르는 기준은 "판단에 쓰이는가"
 // 이고, 그것이 이름에서 읽혀야 한다. docs/spec/crd.md

@@ -98,7 +98,7 @@ Hosts        writer · reader backend 목록
 Status       CR에 쓸 내구 상태 (커서와 표시)
 NextTick     다음 틱까지의 간격
 Observation  관측 계획
-RDS          이 틱에서 동기로 받아야 할 RDS 근거 (없으면 없음)
+RDS          이 틱에 쏠 immediate 요청 (없으면 없음). 답은 다음 틱이 캐시에서 본다
 ```
 
 **전부 최종 상태형이다.** 실행 순서가 필요하면 필드를 늘리는 것이 아니라 step을 나눈다 ([ADR 0006](../decisions/0006-phase-is-a-transition-cursor.md)).
@@ -122,6 +122,40 @@ RDS          이 틱에서 동기로 받아야 할 RDS 근거 (없으면 없음)
 `Sync`는 goroutine을 켜고 끄기만 하고 결과를 기다리지 않는다. **반환값이 없는 것이 그 강제다** — 돌려줄 것이 있으면 그것을 기다리게 된다 (E1). 새로 켠 구독의 첫 관측은 자연히 **다음 틱 이후**에 반영된다.
 
 유일한 예외가 RDS immediate이고, 그것은 의도적으로 동기다. 그래서 그 틱은 ~1초짜리가 되고, 그래서 immediate은 드물어야 한다 ([ADR 0007](../decisions/0007-rds-central-worker-token-bucket.md)).
+
+### RDS immediate은 틱을 넘긴다
+
+`Decide`는 RDS를 부르지 않는다. *"이 근거가 필요하다"*를 `Decision.RDS`에 담아 내놓고 호출은 runtime이 한다.
+
+**답을 그 틱에 쓰지는 못한다.** 호출이 끝나면 결과는 캐시로 들어가고([ADR 0007](../decisions/0007-rds-central-worker-token-bucket.md)), 그것을 읽는 것은 다음 틱의 조립이다.
+
+```text
+틱 N    조립 → Decide → 커서 커밋 → Sync → RDS 호출 → 끝
+                        (CR 쓰기)   (가속)   (~1초)
+                        게시는 없다          답은 캐시로
+
+틱 N+1  조립(캐시에 답 있음) → Decide → 게시
+```
+
+순서에 이유가 있다.
+
+- **커서 커밋이 호출보다 먼저다.** CR 쓰기가 stale `resourceVersion`으로 막히면 호출도 하지 않는다. 낡은 판단으로 API 예산을 태우지 않는다 ([../spec/state.md](../spec/state.md))
+- **`Sync`가 호출보다 먼저다.** 가속을 먼저 반영해야 그 1초 동안 monitor가 짧은 주기로 수집한다. 뒤에 두면 1초를 버린다
+- **호출이 마지막이다.** 이 틱에 더 할 일이 없다
+
+### 커서가 주도권을 넘긴다
+
+틱을 넘기므로 다음 틱이 **자기가 무엇을 묻고 있었는지** 알아야 한다. 근거에서 다시 유도하게 두면 정제가 *"blue writer 쓰기가 잠겼던 상황이 지금도 성립하는가"*를 매번 재구성하고, 그 사이 관측이 흔들리면 **주도권이 다른 시나리오로 넘어간다** ([ADR 0015](../decisions/0015-judgment-has-a-priority.md)).
+
+그래서 호출 전에 `Suspect` 커서를 커밋한다. 다음 틱의 정제는 그 커서를 읽고 같은 시나리오에 주도권을 준다.
+
+| `Suspect`가 넘기는 것 | |
+|---|---|
+| 주도권 | 다음 틱이 Blue/Green 경로를 이어받는다 |
+| 가속 | 100ms 틱을 유지한다 |
+| `since` | 만료 시계의 기준 |
+
+게시하지 않으므로 **취소할 수 있다** ([../spec/state.md](../spec/state.md)). 답이 오지 않거나 스위치가 아니었으면 커서를 버린다.
 
 **`Sync`를 부르는 것은 runtime이고 틱의 마지막이다** ([../runtime/concurrency.md](../runtime/concurrency.md)). 워커는 프로세스 내부 자원이고 대장이 그것을 소유한다 — apply는 클러스터 바깥 상태(CR·ConfigMap)를 쓰는 곳이라 종류가 다르다.
 

@@ -62,12 +62,19 @@
 
 | 플래그 | 기본 | 의미 |
 |---|---|---|
+| `--bluegreen-metadata-func` | `pg_catalog.get_blue_green_fast_switchover_metadata` | 찾을 함수 이름 |
 | `--bluegreen-metadata-func-timeout` | — | 호출당 타임아웃 |
 | `--bluegreen-metadata-func-idle-interval` | 60s | deployment 없을 때 |
 | `--bluegreen-metadata-func-prepared-interval` | 1s | deployment 있고 스위치 전 |
 | `--bluegreen-metadata-func-window-interval` | 100ms | 스위치 진행 중 |
 
-값은 AWS JDBC wrapper와 같다. 근거는 [bluegreen.md](bluegreen.md).
+주기 값은 AWS JDBC wrapper와 같다. 근거는 [bluegreen.md](bluegreen.md).
+
+**함수 이름이 플래그인 이유는 둘이다.** AWS가 이름을 바꾸면 operator 재배포 없이 넘길 자리가 필요하고, **없는 이름을 넣으면 미지원 환경이 재현된다** — `to_regproc`가 NULL을 돌려주므로 지원 버전이 아닐 때와 관측상 같아진다.
+
+미지원 경로(의심 → RDS immediate → `Suspect` 커서)는 **함수가 있는 환경에서는 다른 방법으로 재현할 수 없다.** `REVOKE`는 듣지 않는다 — `pg_catalog`의 이 함수는 `PUBLIC`에 `EXECUTE`가 있어 특정 role에서 빼도 그 그랜트가 남는다.
+
+**CR 필드로 두지 않는다.** 사용자가 정할 값이 아니고, 모든 CR에 같다 ([crd.md](crd.md)).
 
 ### RDS API
 

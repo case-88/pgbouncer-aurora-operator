@@ -47,6 +47,8 @@ FROM get_blue_green_fast_switchover_metadata('<client id>'); -- 인자는 null �
 ```sql
 -- ① 함수가 있는가 = 이 인스턴스가 지원 버전인가
 SELECT to_regproc('pg_catalog.get_blue_green_fast_switchover_metadata');
+-- 이름은 --bluegreen-metadata-func 로 바꿀 수 있다. 없는 이름을 넣으면
+-- 미지원 환경이 재현된다 — 그것이 의심 경로를 시험하는 유일한 방법이다.
 
 -- ② deployment가 있는가 = 실제로 호출해 본다
 SELECT * FROM pg_catalog.get_blue_green_fast_switchover_metadata(null);
@@ -83,7 +85,9 @@ Blue와 Green 양쪽 다 함수를 못 쓰면 아래를 쓴다.
 
 **의심은 옵셔널 phase다.** 커밋하는 것은 의심 시각과 근거뿐이고 **아무것도 게시하지 않는다** ([../scenarios/bluegreen.md](../scenarios/bluegreen.md)).
 
-이전 초안은 *"한 틱에 확정까지 도달하므로 phase가 아니다"*라고 적었다. **그 전제가 틀렸다** — RDS immediate는 토큰 버킷이 거부할 수 있고([ADR 0007](../decisions/0007-rds-central-worker-token-bucket.md)), 거부되면 다음 틱을 기다린다. 그동안 **가속과 근거를 어딘가 들고 있어야 한다.**
+이전 초안은 *"한 틱에 확정까지 도달하므로 phase가 아니다"*라고 적었다. **그 전제가 틀렸다.** RDS immediate의 답은 캐시로 들어가고 그것을 읽는 것은 다음 틱이다 ([../modules/control.md](../modules/control.md)). 토큰 버킷이 거부하면 더 걸린다 ([ADR 0007](../decisions/0007-rds-central-worker-token-bucket.md)).
+
+어느 쪽이든 틱을 넘기므로 **주도권과 가속과 근거를 커서가 들고 있어야 한다.**
 
 *"커밋하면 후퇴가 생긴다"*는 우려도 해소됐다. 게시하지 않았으므로 커서를 버리는 것은 후퇴가 아니라 **취소**다 ([state.md](state.md)).
 
@@ -115,3 +119,21 @@ switchResumeTimeout (30s)  <  agent.selfResumeAfter (1m)  <  query_wait_timeout 
 ### 왜 플래그가 아니라 CR 필드인가
 
 스위치에 걸리는 시간이 워크로드마다 다르고, Aurora 콘솔에서도 스위치 자체에 타임아웃을 지정한다. **클러스터마다 다른 값은 CR 필드이고, 모든 CR에 같은 값은 operator 플래그다** ([operator.md](operator.md)).
+
+***
+
+## 참고 — AWS 쪽 상수
+
+우리가 정하지 않는 값들이다. 판단 근거로 쓰지 말고 맞춰야 할 상대로만 본다.
+
+| | |
+|---|---|
+| RDS switchover 타임아웃 | 30s\~3600s, **기본 300s.** 우리 `switchTimeout` 2m 보다 길 수 있다 |
+| 전환 중 blue 쿼리 | `AdminShutdown: terminating connection due to administrator command` |
+| green writer 쓰기 잠금 | `default_transaction_read_only=on`. 승격 완료까지 유지 |
+| Aurora DNS zone TTL | 5s. cluster endpoint 가 green 주소를 내는 시점의 하한 |
+| 전환 후 이름 | blue 는 `-old{n}` 으로 개명되고 읽기 전용 고정. deployment 를 지워도 유지 |
+
+두 번째가 *"전환 중 blue writer 프로브가 가끔 에러난다"*의 정체이고, 세 번째가 *"green writer 쓰기 개방"* 신호의 실제 메커니즘이다.
+
+출처: [Switching a blue/green deployment](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/blue-green-deployments-switching.html).

@@ -131,12 +131,18 @@ writer로 뽑힌 것은 readers에서 제거한다.
 
 ### desired host를 만드는 법
 
+`endpointDomain`은 **cluster prefix를 뺀 접미사**다. 여기서 셋이 나온다.
+
 ```text
-host = server_id + "." + spec.discovery.endpointDomain
-port = spec.discovery.port
+instance  server_id  + "."          + endpointDomain     ← backend host 는 이것
+writer    clusterName + ".cluster-"    + endpointDomain
+reader    clusterName + ".cluster-ro-" + endpointDomain
+port      spec.discovery.port
 ```
 
 **`server_id` 자체를 host로 쓰지 않는다.** 도메인을 붙여 조합한다. `Endpoints` 맵이 그 조합의 결과이며, 목록을 만드는 쪽은 이 맵을 쓴다.
+
+**cluster 엔드포인트는 backend host로 쓰지 않는다.** 이름이 가리키는 실체가 바뀌므로 게시하면 우리가 통제하지 못한다 — 그것을 대체하는 것이 이 operator의 존재 이유다. 쓰는 곳은 **Blue/Green 2차 점프 판정** 하나다. cluster writer 이름이 green 주소를 내놓는 시점이 이름 정상화의 신호다 ([bluegreen.md](bluegreen.md)).
 
 ---
 
@@ -437,9 +443,11 @@ const (
 
 `Tasks[]`(`PENDING`·`IN_PROGRESS`·`COMPLETED`·`FAILED`)와 `StatusDetails`·`CreateTime`·`DeleteTime`도 온다.
 
-### `DbiResourceId`가 유일한 불변 신원이다
+### `DbiResourceId`는 감사용이다
 
-인스턴스 이름은 Blue/Green에서 바뀌고 IP는 재시작하면 바뀔 수 있지만, **`DbiResourceId`는 물리 인스턴스를 따라간다.** 이름이 옮겨 다니는 상황에서 "같은 물건인가"를 판정할 유일한 근거다.
+인스턴스 이름은 Blue/Green에서 바뀌고 IP는 재시작하면 바뀔 수 있지만 `DbiResourceId`는 물리 인스턴스를 따라간다. 그래서 이름이 옮겨 다닌 뒤에 *"같은 물건이었나"*를 되짚을 수 있다.
+
+**판정에는 쓰지 않는다.** 아래 `IsClusterWriter`와 같은 이유로 5분 주기라 실시간 판정에 못 쓴다. 신원 판정은 discovery의 `ServerIdentity`(3s)와 프로브의 신원 확인(10s)이 한다.
 
 ### writer는 클러스터 멤버십이 정한다
 
@@ -488,7 +496,7 @@ type RDSInstance struct {
     Endpoint          string         // Endpoint.Address
     Port              int32          // Endpoint.Port
     AZ                string         // AvailabilityZone
-    DBI               string         // DbiResourceId — 유일한 불변 신원
+    DBI               string         // DbiResourceId — 감사용. 판정에 쓰지 않는다
 }
 
 // InstanceStatus 값은 수십 가지이고 소문자다. 우리가 아는 것은 하나뿐이다.
@@ -826,6 +834,5 @@ lane=handoff  member=cluster:reader  coordinate=cluster-ro  <cluster>-ro.<domain
 - **`live`/`cached` 규칙의 적용 범위** — "새 멤버 승인은 live만"이 discovery에만 적용되는지, monitor·RDS에도 같은 규칙이 필요한지
 - **`Checked`/`Exists`를 어느 소스까지 적용할지** — B/G 조회에는 확실히 필요하다. discovery와 monitor에도 같은 구분이 필요한 자리가 있는지
 - **멤버 health 합성의 구체 규칙** — **어디서 합성하는지는 정해졌다**(정제 단계, [../modules/control.md](../modules/control.md)). 좌표 둘이 서로 다른 시각에 성공했을 때 그것을 연속으로 볼지, 60초 엣지를 어떻게 겹칠지가 남았다
-- **`DbiResourceId`를 어디까지 쓸지** — 5분 주기 관측이라 실시간 판정에는 못 쓴다. Blue/Green 이름 교체 검증에는 필요해 보인다
 - **B/G 창에서 클러스터 엔드포인트 프로브의 주기** — 인스턴스 프로브와 같은 100ms인지
 - **구독 우선순위를 유지할 것인가** — 옛 구현은 슬롯이 밀릴 때 전환 당사자를 먼저 찔렀다. 100ms 창에서 실제로 밀리는지 재고 나서 정한다
