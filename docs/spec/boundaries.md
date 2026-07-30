@@ -93,11 +93,11 @@ func Decide(snap Snapshot, now time.Time) Decision
 
 캐시와 CR을 읽어 `Snapshot` 하나로 만든다. control 틱의 첫 단계이며 **주체가 아니다**.
 
-| 금지 | 이유 |
-|---|---|
-| **topology 판정** | 판정은 control의 일이다 |
-| 자기 주기를 갖는 것 | control이 조립을 기다리게 되고 시나리오 진입이 늦어진다 |
-| 캐시 참조를 Snapshot에 담는 것 | 워커가 쓰는 동안 판단 도중 값이 바뀐다. **복사한다** |
+| 금지 | 이유 | 강제 |
+|---|---|---|
+| **topology 판정** | 판정은 control의 일이다 | E4 → **E2** 조립이 게이트 임계값을 읽지 않는지 검사 |
+| 자기 주기를 갖는 것 | control이 조립을 기다리게 되고 시나리오 진입이 늦어진다 | **E1** 조립은 함수 하나이고 goroutine을 만들지 않는다 |
+| 캐시 참조를 Snapshot에 담는 것 | 워커가 쓰는 동안 판단 도중 값이 바뀐다. **복사한다** | **E2** `TestDecideDoesNotMutateSnapshot` + 캐시를 조립 뒤에 변경해도 `Snapshot`이 안 바뀌는 검사 |
 
 **spec 병합과 검증은 조립이 한다.** 금지된 것은 *"지금 writer가 누구인가"* 같은 topology 판정이고, *"이 입력이 성립하는가"*는 **번역의 전제 조건**이다 ([ADR 0014](../decisions/0014-invalid-spec-is-a-fact.md)).
 
@@ -111,12 +111,12 @@ func Decide(snap Snapshot, now time.Time) Decision
 
 `Decision`을 실행한다. CR과 ConfigMap을 쓰는 유일한 곳이다.
 
-| 금지 | 이유 |
-|---|---|
-| host 재선정 · apply mode 변경 | 정책 재판정이다 |
-| 실행 순서 재결정 | Decision은 최종 상태형이다. 순서가 필요하면 step을 나눈다 |
-| **요청받지 않은 status 쓰기** | 다음 틱의 control이 자기가 시키지 않은 것을 보게 된다. 거부 보고도 `Decision`을 거친다 ([ADR 0014](../decisions/0014-invalid-spec-is-a-fact.md)) |
-| **spec 병합** | 조립이 이미 했다. 두 곳에서 병합하면 어긋난다 |
+| 금지 | 이유 | 강제 |
+|---|---|---|
+| host 재선정 · apply mode 변경 | 정책 재판정이다 | E4 → **E2** apply가 `Decision`의 값을 그대로 쓰는지 golden |
+| 실행 순서 재결정 | Decision은 최종 상태형이다. 순서가 필요하면 step을 나눈다 | E4 |
+| **요청받지 않은 status 쓰기** | 다음 틱의 control이 자기가 시키지 않은 것을 보게 된다. 거부 보고도 `Decision`을 거친다 ([ADR 0014](../decisions/0014-invalid-spec-is-a-fact.md)) | E4 → **E2** 같은 `Decision` 2회 적용 시 두 번째가 no-op |
+| **spec 병합** | 조립이 이미 했다. 두 곳에서 병합하면 어긋난다 | E4 → **E1** 렌더 함수가 병합 전 spec 타입을 인자로 받지 않는다 |
 
 ---
 
@@ -134,11 +134,11 @@ func Decide(snap Snapshot, now time.Time) Decision
 
 ## 워커
 
-| 금지 | 이유 |
-|---|---|
-| CR 쓰기 | control이 유일한 CR writer다 |
-| 임계값과 비교해 판정 | 카운터 누적까지가 관측의 집계다. 결론은 control |
-| 잠금 구간 안에서 I/O | control이 그동안 멈춘다 |
+| 금지 | 이유 | 강제 |
+|---|---|---|
+| CR 쓰기 | control이 유일한 CR writer다 | **E1** 워커가 받는 것에 CR writer가 없다 |
+| 임계값과 비교해 판정 | 카운터 누적까지가 관측의 집계다. 결론은 control | E4 → **E2** 워커 패키지가 `spec.topologyPolicy` 게이트 필드를 읽지 않는지 검사 |
+| 잠금 구간 안에서 I/O | control이 그동안 멈춘다 | E4 |
 
 ---
 
@@ -156,4 +156,28 @@ func Decide(snap Snapshot, now time.Time) Decision
 
 > **`Snapshot`에 필드를 추가하는 배치는 그 필드를 채우는 조립과, 그것을 쓰는 시나리오의 acceptance까지 함께 포함한다.**
 
-소비자만 만들고 생산자를 잊는 것이 구버전의 마지막 실사고였다 — 작동한 적 없는 안전 게이트. **E2**: 조립이 한 번도 채우지 않는 Snapshot 필드가 있으면 실패한다.
+소비자만 만들고 생산자를 잊는 것이 구버전의 마지막 실사고였다 — 작동한 적 없는 안전 게이트. **E2**: 조립이 한 번도 채우지 않는 Snapshot 필드가 있으면 실패한다. 조립이 생기는 배치가 이 검사를 함께 낸다 ([../build/plan.md](../build/plan.md) B-03).
+
+---
+
+## 금지 목록
+
+위 절들이 *무엇을 금지하는가*를 말하고, 아래가 그 목록이다. `internal/guard`의 Go 표와 **대조된다** — 어느 한쪽에만 있으면 `TestBoundariesMatchDoc`이 실패한다.
+
+목록이 두 곳에 있는 것은 의도다. 코드에는 검사가 쓸 형태로, 문서에는 사람이 보고 **반론할 수 있게** 있어야 한다. 코드에만 두면 근거를 물을 자리가 없어진다 — 실제로 `api/v1alpha1` 금지가 그렇게 되어 주석 한 줄이 근거가 되었고, [ADR 0014](../decisions/0014-invalid-spec-is-a-fact.md)가 그 주석을 결정처럼 인용했다.
+
+우리 패키지는 모듈 접두 없이 적는다. 표준 라이브러리와 외부 모듈은 import 문에 쓰는 그대로 적는다.
+
+```guard
+control  import  k8s.io/ sigs.k8s.io/ github.com/aws/ net os math/rand crypto/rand
+control  import  internal/observe internal/apply internal/runtime internal/agent internal/guard
+control  import  api/v1alpha1
+control  call    time.Now time.Since time.Until time.After time.Tick time.Sleep time.NewTimer time.NewTicker
+observe  import  internal/apply internal/runtime internal/agent
+apply    import  internal/observe
+agent    import  internal/control internal/observe internal/apply internal/runtime api/v1alpha1
+```
+
+**형제 패키지 금지가 목록의 절반이다.** 순수 구조체라 import해도 컴파일은 되지만, 그 순간 방향이 생기고 다음 필드가 client 타입일 때 막을 근거가 없어진다 (위 [조립](#조립) 절).
+
+`time`을 별칭으로 import하는 것도 findings에 들어간다. 별칭이 있으면 위 call 검사를 그대로 지나간다.

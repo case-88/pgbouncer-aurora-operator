@@ -1,7 +1,9 @@
 package guard
 
 import (
+	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -91,6 +93,98 @@ func TestBoundariesHold(t *testing.T) {
 				t.Errorf("%s\n  see docs/spec/boundaries.md", f)
 			}
 		})
+	}
+}
+
+// controlExports is what control may expose as behaviour.
+//
+// boundaries.md: "동작은 Decide 하나, 데이터 타입은 필요한 만큼." Types are not
+// checked here — Snapshot and Decision have to be exported for anything to call
+// Decide at all. Behaviour is the half that has to stay at one.
+//
+// Adding a name here is allowed and cheap. It just has to happen in a diff
+// someone reads, which is the entire point: a scenario helper that quietly went
+// exported is how runtime ends up re-judging.
+var controlExports = []string{"Decide"}
+
+func TestControlExportsOneFunction(t *testing.T) {
+	got, err := ExportedFuncs(filepath.Join("..", "control"))
+	if err != nil {
+		t.Fatalf("scan control: %v", err)
+	}
+
+	want := map[string]bool{}
+	for _, n := range controlExports {
+		want[n] = true
+	}
+
+	for _, n := range got {
+		if !want[n] {
+			t.Errorf("control exports %q; only %v may be exported\n  see docs/spec/boundaries.md", n, controlExports)
+		}
+		delete(want, n)
+	}
+	for n := range want {
+		t.Errorf("control no longer exports %q; drop it from controlExports", n)
+	}
+}
+
+// TestBoundariesMatchDoc pins the Go table above to the list printed in
+// boundaries.md.
+//
+// Without it the two drift, and drift here is not symmetric: a ban that exists
+// only in Go has no written rationale, so the next person to hit it finds a
+// code comment and treats it as settled design. That happened — the ban on
+// importing api/v1alpha1 was never in any ADR, yet ADR 0014 cited it as a
+// reason. A test is what keeps the doc the place you argue with.
+func TestBoundariesMatchDoc(t *testing.T) {
+	doc := filepath.Join("..", "..", "docs", "spec", "boundaries.md")
+	fromDoc, err := RulesFromDoc(doc, module)
+	if err != nil {
+		t.Fatalf("read %s: %v", doc, err)
+	}
+
+	for _, name := range slices.Sorted(maps.Keys(boundaries)) {
+		t.Run(name, func(t *testing.T) {
+			docRules, ok := fromDoc[name]
+			if !ok {
+				t.Fatalf("boundaries.md has no line for %q", name)
+			}
+			diffSet(t, "import", boundaries[name].Imports, docRules.Imports)
+			diffSet(t, "call", boundaries[name].Calls, docRules.Calls)
+		})
+	}
+
+	for name := range fromDoc {
+		if _, ok := boundaries[name]; !ok {
+			t.Errorf("boundaries.md forbids things for %q but the Go table has no such package", name)
+		}
+	}
+}
+
+// diffSet reports both directions. Reporting only one lets a doc that quietly
+// dropped an entry look like a doc that never had it.
+func diffSet(t *testing.T, kind string, code, doc []string) {
+	t.Helper()
+
+	inDoc := map[string]bool{}
+	for _, e := range doc {
+		inDoc[e] = true
+	}
+	inCode := map[string]bool{}
+	for _, e := range code {
+		inCode[e] = true
+	}
+
+	for _, e := range slices.Sorted(maps.Keys(inCode)) {
+		if !inDoc[e] {
+			t.Errorf("%s %q is forbidden in Go but missing from boundaries.md", kind, e)
+		}
+	}
+	for _, e := range slices.Sorted(maps.Keys(inDoc)) {
+		if !inCode[e] {
+			t.Errorf("%s %q is listed in boundaries.md but not forbidden in Go", kind, e)
+		}
 	}
 }
 
