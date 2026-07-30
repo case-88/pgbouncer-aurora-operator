@@ -160,16 +160,23 @@ KILL_CLIENT <id>   반복
 
 **`SHOW TOTALS`는 `total_*`만, 관측 시각과 함께 게시한다.** `avg_*`는 제외한다 — pgbouncer의 임의 윈도우라 해석이 애매하고, `total_*` 두 시점을 비교하면 원하는 구간으로 직접 낼 수 있다. **누적값만 보내면 소비자가 미분할 수 없으므로 시각이 함께 가야 한다.**
 
-### annotation은 두 키로 나눈다
+### annotation은 세 키로 나눈다
 
-| 키 | 성격 | 빈도 | 판단 입력 |
+| 키 | 담는 것 | 빈도 | 판단 입력 |
 |---|---|---|---|
-| ack | 세대 수렴 신호 | 저빈도, 전환 때만 | ✅ |
-| monitor | 보고 | **1분 고정** | ❌ |
+| `pgbouncer-aurora.io/ack` | 세대 수렴 신호 | 저빈도, 전환 때만 | ✅ |
+| `pgbouncer-aurora.io/state` | `SHOW STATE`의 `yes`인 값들 | 바뀔 때만 | ❌ |
+| `pgbouncer-aurora.io/stats` | `SHOW TOTALS`의 `total_*` + 관측 시각 | **1분 고정** | ❌ |
 
-`total_*`는 단조 증가하므로 **monitor 키는 게시마다 반드시 바뀐다.** 한 키에 합치면 그 하트비트가 곧 1분 주기 reconcile 펌프가 된다.
+`total_*`는 단조 증가하므로 **`stats`는 게시마다 반드시 바뀐다.** 한 키에 합치면 그 하트비트가 곧 1분 주기 reconcile 펌프가 된다.
 
-> **operator는 ack 키가 바뀔 때만 reconcile한다** (E2). watch predicate가 old/new annotation을 비교한다.
+`state`를 `stats`와 나누는 이유는 **변동성이 다르기 때문**이다. `state`는 평상시 `active` 하나로 며칠도 그대로이고, 바뀌었다는 것 자체가 신호다 — `stats`에 묻으면 그 신호가 매분 갱신에 섞여 사라진다.
+
+> **`ack`에는 `state` 필드를 두지 않는다.** 옛 구현은 `applied`/`holding` 같은 값을 실었지만, **매니저는 자기가 어떤 세대를 보냈는지 알고 있으므로** hold 세대에 대한 ack가 곧 holding이다. 중복이고, 그 이름은 `SHOW STATE`가 가져간다.
+
+`ack`가 담는 것은 **수렴 사실과 최선 조각의 결과**다 — contract version · 적용한 generation · 현재 backend hosts · `KILL`/`PAUSE` 실패 사실 · 자가 해제 사실. 정확한 타입은 `spec/contract.md`가 소유한다.
+
+> **operator는 `ack` 키가 바뀔 때만 reconcile한다** (E2). watch predicate가 old/new annotation을 비교한다.
 
 **watch 트래픽이 줄는 것이 아니다** — API server는 모든 update를 보낸다. 줄어드는 것은 reconcile 횟수뿐이고, 그것이 목적이다.
 
@@ -207,7 +214,7 @@ ArgoCD diff는 걱정하지 않아도 된다 — git에 있는 것은 CR 하나�
 
 ### 자가 해제는 반드시 보고한다
 
-매니저가 돌아왔을 때 **자기가 걸어 놓은 pause가 이미 풀렸다는 것을 알아야 한다.** 모르면 `Resume` 세대를 다시 보내거나 걸려 있다고 착각한 채 판단한다. monitor 키에 그 사실을 담는다.
+매니저가 돌아왔을 때 **자기가 걸어 놓은 pause가 이미 풀렸다는 것을 알아야 한다.** 모르면 `Resume` 세대를 다시 보내거나 걸려 있다고 착각한 채 판단한다. **`ack` 키에 그 사실을 담는다** — 이것은 보고가 아니라 매니저의 판단이 알아야 하는 사실이다.
 
 ### 이것은 판단이 아니다
 
@@ -302,6 +309,6 @@ sweep의 오류는 무시하고 계속 돈다. 이미 사라진 client일 수 �
 
 ## 미확정
 
-- **annotation 키 이름과 페이로드 모양** — ack·monitor 두 키의 정확한 이름과 JSON 구조. `spec/contract.md`에서 정한다
+- **세 키의 페이로드 타입** — 키 이름은 정해졌고 각 키의 JSON 구조가 남았다. `spec/contract.md`에서 정한다
 - **`selfResumeAfter` > `switchResumeTimeout` 교차 검증** — 기본값은 `1m` > `30s` 로 맞춰 두었다. 사용자가 뒤집은 값을 넣는 것을 CEL 로 막을지 정해야 한다
 - **sweep 간격** — 너무 짧으면 admin 콘솔을 때리고, 길면 `PAUSE`가 늦게 풀린다

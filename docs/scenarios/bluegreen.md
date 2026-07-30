@@ -100,14 +100,19 @@ green 멤버가 창 중에 바뀌었다면 그것은 다음 판정의 입력이�
 
 ## 단계
 
-| (phase, step)    | 판단 조건                               | 커밋하는 것                      | 외부 동작                                                       |
-| ---------------- | :---------------------------------- | --------------------------- | ----------------------------------------------------------- |
-| `Switch/Started` | 메타데이터 `IN_PROGRESS` AND 현재 호스트 Blue | 대상 green 좌표 · 게시 generation | **`PAUSE`** **‖ (옵션)** **`KILL_CLIENT`** **→** **`RELOAD`** |
-| `Switch/Done`    | `Switch` 페이즈 완료                     | 수렴한 generation              | 없음                                                          |
-| `Resume/Started` | ㅁ                                   | 게시 generation               | **`RESUME`**                                                |
-| `Resume/Done`    | `Resume` 페이즈 완료                     | 수렴한 generation              | 없음                                                          |
-| `Settle/Started` |                               | 표준명 좌표 · 게시 generation      | **`RELOAD`만 —** **`PAUSE`** **없음**                          |
-| `Settle/Done`    | `Settle` 페이즈 완료                     | 수렴한 generation              | 없음 → **커서 해제**                                              |
+| (phase, step)    | 판단 조건                                                            | 커밋하는 것                      | 외부 동작                                                       |
+| ---------------- | :--------------------------------------------------------------- | --------------------------- | ----------------------------------------------------------- |
+| `Switch/Started` | (메타데이터 `IN_PROGRESS` **OR** 의심 경로 확정) AND 현재 호스트가 blue | 대상 green 좌표 · 게시 generation | **`PAUSE` ‖ (옵션) `KILL_CLIENT` → `RELOAD`** |
+| `Switch/Done`    | `Switch/Started` 게시 generation에 **agent ack 수렴** | 수렴한 generation | 없음 |
+| `Resume/Started` | `Switch` 완료 AND (**green writer 쓰기 개방 관측** **OR** 메타데이터 `POST` **OR** `switchResumeTimeout` 만료) | 게시 generation | **`RESUME`** |
+| `Resume/Done`    | `Resume/Started` 게시 generation에 ack 수렴 | 수렴한 generation | 없음 |
+| `Settle/Started` | `Resume` 완료 AND **클러스터 writer·reader 엔드포인트 각각에 green IP 출현** | 표준명 좌표 · 게시 generation | **`RELOAD`만 — `PAUSE` 없음** |
+| `Settle/Done`    | `Settle/Started` ack 수렴 AND (메타데이터 `COMPLETED` OR `switchTimeout` 만료) | 수렴한 generation | 없음 → **커서 해제** |
+
+**조건에 `OR`가 들어간 두 자리가 이 시나리오의 견고함을 정한다.**
+
+- `Switch/Started` — 함수를 못 쓰는 환경은 `IN_PROGRESS`를 **볼 수 없다.** 의심 경로가 그 길이다
+- `Resume/Started` — `SWITCHOVER_IN_POST_PROCESSING`은 **함수에만 있고 RDS API에는 없다** ([../spec/observation.md](../spec/observation.md)). 함수 없는 환경이 `POST`만 기다리면 매번 `switchResumeTimeout`을 꽉 채운다. **green 쓰기 개방은 프로브로 보이고 실측 +11.2s로 더 빠르다**
 
 `Prepare`는 커서가 아니라 **모드**다. deployment가 있으면 폴링이 올라가고 그 상태로 며칠도 대기한다.
 
@@ -194,15 +199,7 @@ green 멤버가 창 중에 바뀌었다면 그것은 다음 판정의 입력이�
 
 > 만료되면 **스위치오버가 완료된 것으로 간주하고 창을 닫는다.**
 
-AWS wrapper가 기본 3분을 쓴다. 우리 기본값은 `2m`이다.
-
-### 창 안에서의 정상 종료
-
-```text
-메타데이터 COMPLETED 관측  +  Settle/Done   →   상황 종료
-```
-
-**둘 다 필요하다.** `COMPLETED`만 봤다고 닫으면 표준명 복귀(2차 점프)가 안 끝난 채로 IP 좌표를 버린다.
+AWS JDBC/Python wrapper가 기본 3분을 쓴다. 우리 기본값은 `2m`이다.
 
 ### 만료 시 phase별로 하는 일
 
@@ -214,7 +211,6 @@ AWS wrapper가 기본 3분을 쓴다. 우리 기본값은 `2m`이다.
 | `Switch/Done` | suspend면 `PAUSE` | 같음. 다만 보통 `switchResumeTimeout`이 먼저 터진다 |
 | `Resume/Started` · `Resume/Done` | 없음 | `Settle` 강행 |
 | `Settle/Started` | ack 대기 | 이미 표준명을 게시했다. 커서만 해제한다 |
-| `Settle/Done` | — | 정상 종료 |
 
 **`PAUSE`가 걸려 있으면 무슨 일이 있어도 `RESUME`이 먼저 나간다.** 창을 닫으면서 멈춘 채 남기면 그것이 가장 나쁜 결말이다.
 
@@ -235,17 +231,17 @@ AWS wrapper가 기본 3분을 쓴다. 우리 기본값은 `2m`이다.
 
 상태 확인 수단이 없으면 RDS 조회를 요청하되 **그 결과를 기다리느라 흐름을 막지 않는다.** 못 받으면 연장 없이 닫힌다.
 
----
+***
 
 ## `switchResumeTimeout`은 `Resume`을 강제하는 타이머다
 
-**`PAUSE`의 최대 시간**이다. `Switch/Done`에서 green writer 개방을 기다리는 동안, 이 시간이 되면 **개방을 못 봤어도 `Resume/Started`로 강제 진입한다.**
+**`PAUSE`의 최대 시간**이다. `Switch/Done`에서 green 개방을 기다리는 동안 이 시간이 되면 **개방을 못 봤어도 `Resume/Started`로 강제 진입한다.**
 
 포기가 아니라 **전이**다. green이 아직 안 열렸다면 풀린 트래픽이 read-only 오류를 받지만, 계속 멈춰 있으면 `query_wait_timeout`에 걸려 어차피 오류가 되고 **그때는 회복 경로도 없다.**
 
-`switchTimeout`(`2m`)보다 훨씬 짧은 `30s`인 이유다 — 실측 green 개방이 `+11.2s`라 그 세 배면 충분하고, **`PAUSE`를 오래 붙들 이유가 없다.**
+`switchTimeout`(`2m`)보다 훨씬 짧은 `30s`인 이유다 — **`PAUSE`를 오래 붙들 이유가 없다.**
 
----
+***
 
 ## 실패와 롤백
 
@@ -335,7 +331,11 @@ blue와 green의 멤버 수는 다를 수 있다(사용자가 스위치 전 gree
 | `TestBlueGreen_OneShotSkipsResume`               | 한방 경로                |
 | `TestBlueGreen_ReaderResumesWithoutWaiting`      | 역할별 개별 진행, 배리어 없음    |
 | `TestBlueGreen_ResumeAlwaysRunsOnExpiry`         | 걸어 놓은 것은 반드시 푼다      |
-| `TestBlueGreen_WindowExtendsWhileInProgress`     | 만료는 컷오프가 아니다         |
+| `TestBlueGreen_WindowExtendsOnlyWithEvidence`    | 근거 없이 연장하지 않는다       |
+| `TestBlueGreen_ExpiryForcesSettleWithoutHealth`  | 만료는 검증 없이 이름으로 돌아간다  |
+| `TestBlueGreen_ExpiryResumesBeforeSettle`        | 멈춘 채 닫지 않는다           |
+| `TestBlueGreen_ResumeEntersOnGreenWritable`      | `POST` 없이도 `Resume`에 든다 |
+| `TestBlueGreen_SwitchEntersViaSuspectPath`       | 함수 없이도 창이 열린다         |
 | `TestBlueGreen_SettleReloadsWithoutPause`        | 이름 갈아타기에 `PAUSE`가 없다 |
 | `TestBlueGreen_FailedSwitchConvergesBackToBlue`  | 전용 롤백 없이 되돌아온다       |
 | `TestBlueGreen_TransientGreenNameNormalized`     | 새 호스트로 오인하지 않는다      |
