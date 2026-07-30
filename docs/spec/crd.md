@@ -73,6 +73,50 @@ health는 backend 목록에 넣고 빼는 것을, missing은 프로브 타겟으
 
 ---
 
+## 워크로드 표면은 전부가 아니다
+
+`spec.pgbouncer`가 Deployment/Pod 표면을 넓게 노출하지만 **전부는 아니고, 노출한 것 중에도 거부하는 값이 있다.** 가르는 기준은 하나다.
+
+> **operator가 그것을 소유하거나, 그 값이 이 operator의 보장을 깨는가.**
+
+### 아예 노출하지 않는 것
+
+| 필드 | 왜 |
+|---|---|
+| `restartPolicy` | Deployment는 `Always`뿐이다 |
+| `hostNetwork` · `hostPID` · `hostIPC` · `shareProcessNamespace` | 사이드카 agent가 admin 소켓을 통해서만 PgBouncer를 만진다는 전제를 깬다 |
+| `nodeName` | 스케줄러를 우회한다. `nodeSelector`·`affinity`로 표현한다 |
+| `activeDeadlineSeconds` | data plane Pod가 시간이 지나 죽는 것은 이 operator의 모델이 아니다 |
+| `automountServiceAccountToken` · `setHostnameAsFQDN` · `os` · `overhead` · `resourceClaims` · `schedulingGates` | 쓸 자리가 없다. **소비자가 생길 때 추가한다** |
+
+`containers`·`initContainers`도 통째로는 노출하지 않는다. PgBouncer 컨테이너는 표준 필드만 열고(`command`·`env`·`resources`·probe 등), 추가 컨테이너는 `sidecars`·`extraInitContainers`로 받는다.
+
+### 노출하지만 거부하는 값
+
+| 거부 | 왜 |
+|---|---|
+| `strategy.type = Recreate` | **고정 data plane과 agent 수렴 보장을 깬다.** `RollingUpdate`만 받는다 |
+| `replicas < 1` | 호스트 없는 풀은 모든 연결을 실패시킨다 |
+| `terminationGracePeriodSeconds < 0` | |
+| `deploymentMetadata.labels`·`podMetadata.labels`에 역할 label | **Service selector가 그것으로 client routing을 한다** ([I-2](invariants.md#i-2-client-routing과-database-routing을-나눈다)) |
+| 예약 볼륨 이름 — `config` · `manager-secret` · `user-secret` · `socket` | operator가 만들고 마운트한다 |
+| 예약 컨테이너 이름 — `pgbouncer` · `agent` · `agent-init` | 같음 |
+| 예약 경로와 겹치는 `volumeMounts` — `/etc/pgbouncer` · secret 마운트 둘 · socket 디렉터리 | 겹치면 **agent가 쓰는 설정이 가려진다** |
+| 정의되지 않은 볼륨을 참조하는 마운트 | Pod가 기동하지 못한다. 게시 전에 거부하는 편이 낫다 |
+| `unix_socket_dir`가 operator 소유 경로와 겹침 | agent가 admin 소켓을 찾지 못한다 |
+| `podDisruptionBudget`에 `minAvailable`·`maxUnavailable` 둘 다 또는 둘 다 아님 | 정확히 하나여야 한다 |
+| Service `type = ExternalName` | **PgBouncer data plane이 아니다** |
+| Service `protocol != TCP` | PgBouncer는 TCP다 |
+| 타입과 안 맞는 Service 필드 — `nodePort`·`externalTrafficPolicy`·LB 필드·`healthCheckNodePort`·`sessionAffinityConfig` | Kubernetes가 나중에 거부하는 것을 먼저 거부한다 |
+
+### 거부는 게시 전에 한다
+
+**잘못된 값을 Deployment로 만들어 Kubernetes가 거부하게 두지 않는다.** 그러면 실패가 apply 시점에 흩어지고, 운영자는 CR이 왜 반영되지 않는지 Deployment 이벤트를 뒤져야 한다.
+
+**역할별로 병합한 뒤 검증한다.** 공통이 멀쩡하고 override가 깨졌을 수도, 반대일 수도 있으므로 병합 결과를 본다.
+
+---
+
 ## 필드 하나로 표현되지 않는 규칙
 
 **`pgbouncer`의 워크로드 필드는 인라인이다.** 공개 CR이 Kubernetes의 평평한 Deployment 템플릿과 같아 보여야 하고, 역할 override는 **실제로 달라야 하는 것만** 노출한다 — 큰 Pod 스키마를 CRD에 두 번 넣지 않는다. 병합 순서는 **공통 → writer/reader**.
@@ -147,5 +191,6 @@ transition:
 
 ## 미확정
 
+- **거부 규칙을 어디가 강제하는가** — 지금은 apply 안의 검증 함수를 전제한다. CEL 로 CRD 가 막을 수 있는 것(`strategy.type`·`replicas`·PDB 배타)과 병합 뒤에만 알 수 있는 것(예약 이름·경로 겹침)을 갈라야 한다. **앞의 것은 E1 로 올릴 수 있다**
 - **`payload`의 필드** — 각 시나리오 배치에서 정한다. 지금 정하면 추측이다
 - **`status`의 네 갈래가 아직 타입에 없다** — 지금은 `observedGeneration`과 `conditions`뿐이고, 각 갈래는 그것을 채우는 배치에서 더한다. 소비자 없는 필드를 미리 만들지 않는다
