@@ -87,14 +87,24 @@ type DiscoveryEntry struct {
 // ReplicaRow 는 aurora_replica_status() 한 행이다. 필터를 통과한 것만 담긴다.
 type ReplicaRow struct {
     ServerID   string
-    Role       InstanceRole // writer | reader
+    Role       Role       // writer | reader
     DurableLSN uint64
     CPU        float64
     UpdatedAt  *time.Time   // last_update_timestamp — 로컬 행은 NULL 이다
 }
 
 type ObservationSource string
-type InstanceRole string
+type Role string
+
+const (
+    SourceLive   ObservationSource = "live"
+    SourceCached ObservationSource = "cached"
+)
+
+const (
+    RoleWriter Role = "writer"
+    RoleReader Role = "reader"
+)
 ```
 
 **`UpdatedAt`이 포인터인 것이 중재의 핵심이다.** 로컬 행의 `last_update_timestamp`는 **NULL**이므로 zero time과 구별되어야 한다 — 그것을 "가장 오래된 값"으로 읽으면 **자기 자신에 대해 답한 가장 강한 근거가 시각 비교에서 진다**(아래).
@@ -102,6 +112,8 @@ type InstanceRole string
 **`Rows`를 버리지 않는다.** `Writer` 하나만 남기면 *"왜 그것이 writer인가"*를 사후에 설명할 수 없다. 두 master 행 중재는 오판 시 원인을 알아야 하는 자리이고, **필터를 통과한 행만 담으므로 크기는 멤버 수에 비례한다.**
 
 `Source`·`Role`을 `string` 대신 이름 있는 타입으로 두는 것은 **`"writer"`를 오타 낸 코드가 컴파일되지 않게** 하려는 것이다 (E1).
+
+**`Role`은 Aurora 인스턴스 역할과 워크로드 역할에 같은 타입을 쓴다.** 둘이 1:1로 대응하는 것이 이 operator의 설계 자체이므로([ADR 0001](../decisions/0001-fixed-two-dataplanes.md)) 타입을 나누면 매 경계에서 변환만 늘어난다 — `KubeEntry.Workloads[RoleWriter]`와 `row.Role == RoleWriter`가 같은 축을 가리킨다.
 
 ### 두 master 행 중재
 
@@ -312,6 +324,17 @@ type SwitchStatus string
 | `SWITCHOVER_COMPLETED` | 완료 | COMPLETED |
 | `SWITCHOVER_FAILED` | 실패 | — |
 
+```go
+const (
+    SwitchAvailable        SwitchStatus = "AVAILABLE"
+    SwitchInitiated        SwitchStatus = "SWITCHOVER_INITIATED"
+    SwitchInProgress       SwitchStatus = "SWITCHOVER_IN_PROGRESS"
+    SwitchInPostProcessing SwitchStatus = "SWITCHOVER_IN_POST_PROCESSING"
+    SwitchCompleted        SwitchStatus = "SWITCHOVER_COMPLETED"
+    SwitchFailed           SwitchStatus = "SWITCHOVER_FAILED"
+)
+```
+
 **함수에만 있는 것**: `SWITCHOVER_INITIATED` · `SWITCHOVER_IN_POST_PROCESSING`
 **RDS API에만 있는 것**: `PROVISIONING` · `INVALID_CONFIGURATION` · `DELETING`
 
@@ -376,7 +399,37 @@ DescribeBlueGreenDeployments   filter source = 우리 클러스터 ARN
 | `INVALID_CONFIGURATION` | green 구성이 잘못되어 **스위치가 불가능** |
 | `DELETING` | **스위치 없이** 배포 자체가 삭제되는 중 |
 
-`SwitchoverDetail.Status` — 위와 같되 `INVALID_CONFIGURATION`·`DELETING` 대신 **`MISSING_SOURCE`·`MISSING_TARGET`**(그쪽 자원이 삭제됨)이 있다.
+```go
+const (
+    DeploymentProvisioning         DeploymentStatus = "PROVISIONING"
+    DeploymentAvailable            DeploymentStatus = "AVAILABLE"
+    DeploymentSwitchoverInProgress DeploymentStatus = "SWITCHOVER_IN_PROGRESS"
+    DeploymentSwitchoverCompleted  DeploymentStatus = "SWITCHOVER_COMPLETED"
+    DeploymentSwitchoverFailed     DeploymentStatus = "SWITCHOVER_FAILED"
+    DeploymentInvalidConfiguration DeploymentStatus = "INVALID_CONFIGURATION"
+    DeploymentDeleting             DeploymentStatus = "DELETING"
+)
+```
+
+`SwitchoverDetail.Status` — 위와 같되 `INVALID_CONFIGURATION`·`DELETING` 대신 **`MISSING_SOURCE`·`MISSING_TARGET`**(그쪽 자원이 삭제됨)이 있다. **어휘가 또 다르므로 타입도 또 다르다.**
+
+```go
+type RelationStatus string
+
+const (
+    RelationProvisioning         RelationStatus = "PROVISIONING"
+    RelationAvailable            RelationStatus = "AVAILABLE"
+    RelationSwitchoverInProgress RelationStatus = "SWITCHOVER_IN_PROGRESS"
+    RelationSwitchoverCompleted  RelationStatus = "SWITCHOVER_COMPLETED"
+    RelationSwitchoverFailed     RelationStatus = "SWITCHOVER_FAILED"
+    RelationMissingSource        RelationStatus = "MISSING_SOURCE" // 멤버 비대칭
+    RelationMissingTarget        RelationStatus = "MISSING_TARGET"
+)
+```
+
+> **어휘가 셋이다** — `SwitchStatus`(함수) · `DeploymentStatus`(배포) · `RelationStatus`(멤버 쌍).
+
+`AVAILABLE`은 셋 다 갖고 있고 `SWITCHOVER_INITIATED`는 하나만 갖는다. **문자열이 겹치기 때문에 타입으로 가르지 않으면 컴파일러가 아무것도 막아 주지 못한다** — 이 문서가 실제로 두 어휘를 같다고 적었던 자리다 (E1).
 
 마지막 둘이 멤버 비대칭 사실이다 ([../scenarios/bluegreen.md](../scenarios/bluegreen.md)).
 
@@ -395,33 +448,60 @@ DescribeBlueGreenDeployments   filter source = 우리 클러스터 ARN
 ### 받는 것 — `RDSEntry`
 
 ```go
+// RDSEntry 는 CR 별이 아니라 전역이다 — 리전 벌크 조회의 결과 하나다.
 type RDSEntry struct {
-    Outcome    RDSOutcome             // 아래
+    Outcome    RDSOutcome            // 아래
     ObservedAt time.Time
     Duration   time.Duration
-    Err        string                 // Timeout/Failed 의 사유 — 사실이지 에러가 아니다
-    FromCache  bool                   // 내구 캐시에서 되살렸는가
-    Writer     string                 // 클러스터 멤버십이 정한 writer
-    Instances  map[string]RDSInstance // DBInstanceIdentifier -> ...
-    BlueGreen  BlueGreenObservation
+    Err        string                // Timeout/Failed 의 사유 — 사실이지 에러가 아니다
+    FromCache  bool                  // 내구 캐시에서 되살렸는가
+
+    Clusters  map[string]RDSCluster  // DBClusterIdentifier -> ...
+    Instances map[string]RDSInstance // DBInstanceIdentifier -> ...
+    BlueGreen map[string]BlueGreenObservation // 우리 클러스터 식별자 -> ...
 }
 
-type RDSOutcome string // Success | Busy(티켓 거부) | Skipped | Timeout | Failed
+const (
+    RDSSuccess RDSOutcome = "Success"
+    RDSBusy    RDSOutcome = "Busy"    // 티켓 거부 — 안 물어봤다
+    RDSSkipped RDSOutcome = "Skipped" // 돌 필요가 없었다
+    RDSTimeout RDSOutcome = "Timeout"
+    RDSFailed  RDSOutcome = "Failed"
+)
+
+// RDSCluster 는 DescribeDBClusters 한 건이다.
+type RDSCluster struct {
+    ARN            string   // DBClusterArn — Blue/Green 을 잇는 키다
+    Identifier     string   // DBClusterIdentifier
+    WriterEndpoint string   // Endpoint
+    ReaderEndpoint string   // ReaderEndpoint
+    Port           int32
+    Writer         string   // IsClusterWriter 인 멤버
+    Members        []string // 멤버 식별자 전부. 정렬된다
+}
 
 // RDSInstance 는 DescribeDBInstances 한 건에서 우리가 쓰는 것만 남긴 것이다.
 type RDSInstance struct {
-    Status   InstanceStatus // DBInstanceStatus — 판정에 쓰는 값은 deleting 하나뿐
-    Class    string         // DBInstanceClass (예: db.t3.medium)
-    Endpoint string         // Endpoint.Address
-    Port     int32          // Endpoint.Port
-    AZ       string         // AvailabilityZone
-    DBI      string         // DbiResourceId — 유일한 불변 신원
+    ClusterIdentifier string         // DBClusterIdentifier — 묶는 키
+    Status            InstanceStatus // 판정에 쓰는 값은 deleting 하나뿐
+    Class             string         // DBInstanceClass (예: db.t3.medium)
+    Endpoint          string         // Endpoint.Address
+    Port              int32          // Endpoint.Port
+    AZ                string         // AvailabilityZone
+    DBI               string         // DbiResourceId — 유일한 불변 신원
 }
 
-type InstanceStatus string
+// InstanceStatus 값은 수십 가지이고 소문자다. 우리가 아는 것은 하나뿐이다.
+const InstanceDeleting InstanceStatus = "deleting"
 ```
 
-**데이터 필드는 `Outcome == Success`일 때만 의미가 있다.** `Busy`와 `Skipped`가 `Failed`와 구별되는 이유는 [I-10](invariants.md#i-10-근거가-부족하면-판단하지-않는다)이다 — *"토큰이 없어 안 물어봤다"*와 *"물어봤는데 깨졌다"*는 다음 틱에 다르게 행동할 근거다.
+> **`Clusters`·`BlueGreen`이 맵인 것은 `RDSEntry`가 전역이기 때문이다.**
+
+이전 초안은 `Writer string` 하나를 최상위에 뒀는데, **CR이 둘 이상이면 그 필드에 누구의 writer를 담을지 정할 수 없다.** 리전 벌크 조회를 CR별 스토어가 아니라 전역 하나로 둔 결정([ADR 0007](../decisions/0007-rds-central-worker-token-bucket.md))이 이 모양을 강제한다 — 조립이 자기 CR의 클러스터 식별자로 꺼낸다.
+
+**`InstanceStatus`가 소문자인 것에 주의한다.** RDS의 `DBInstanceStatus`는 `deleting`·`available`처럼 소문자이고, Blue/Green 쪽 상태는 `AVAILABLE`처럼 대문자다. **같은 API의 서로 다른 필드가 대소문자 규칙이 다르므로** 상수로 박아 두지 않으면 비교가 조용히 실패한다.
+
+**데이터 필드는 `Outcome == RDSSuccess`일 때만 의미가 있다.** `Busy`와 `Skipped`가 `Failed`와 구별되는 이유는 [I-10](invariants.md#i-10-근거가-부족하면-판단하지-않는다)이다 — *"토큰이 없어 안 물어봤다"*와 *"물어봤는데 깨졌다"*는 다음 틱에 다르게 행동할 근거다.
 
 **`DBI`만 바뀌고 hostname이 그대로면 재게시하지 않는다.** 인스턴스가 물리적으로 교체됐어도 backend가 가리키는 주소가 같으면 PgBouncer가 할 일이 없다. 물리 신원 변화는 status에 기록하되 generation을 올리지 않는다.
 
@@ -443,7 +523,7 @@ type BlueGreenObservation struct {
 type BlueGreenSwitchoverRelation struct {
     SourceName string
     TargetName string
-    Status     string
+    Status     RelationStatus
 }
 
 type DeploymentStatus string
@@ -500,8 +580,6 @@ type KubeEntry struct {
     Published  map[Role]ConfigMapObservation
     Manager    ManagerObservation
 }
-
-type Role string // writer | reader
 ```
 
 **`Role`로 키를 잡는 것이 [ADR 0001](../decisions/0001-fixed-two-dataplanes.md)의 타입 표현이다.** 워크로드가 항상 둘이므로 이름 문자열이 아니라 역할이 키다 — 세 번째 워크로드를 넣으려면 이 타입부터 바꿔야 하고, 그때가 그 ADR을 supersede할 시점이다 (E1).
