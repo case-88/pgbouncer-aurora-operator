@@ -53,7 +53,7 @@ Decision.Hold   "이번 틱은 게시하지 않는다"        control의 판정
 hold 세대       "PAUSE 하고 RESUME 은 안 한다"    agent의 조작
 ```
 
-**agent 쪽을 `pause 세대`로 부른다.** 실제 명령이 `PAUSE`이고, `Hold`는 control의 어휘로 남긴다.
+**agent 쪽을 `suspend 세대`로 부른다.** `suspend`가 이미 조작의 축 이름이고(`kill × suspend`), `PAUSE`/`RESUME`은 그 축을 실행하는 명령이다. `Hold`는 control의 어휘로 남는다.
 
 ## A-4. 업그레이드는 스케줄을 지킨다
 
@@ -79,10 +79,10 @@ fresh    live 값이 아직 유효한가
 **fresh 창은 `주기 + 타임아웃 + 1초`다.** 유도된 값이라 손잡이가 늘지 않는다. `+1초`는 틱 오버헤드다.
 
 ```text
-discovery       3s + 3s + 1s    = 7s
-monitor 평상시   10s + 3s + 1s   = 14s
-monitor 고속     100ms + 3s + 1s = 4.1s
-RDS             5m + 3s + 1s    = 5m 4s
+discovery       3s + 1.5s + 1s    = 5.5s
+monitor 평상시   10s + 1.5s + 1s   = 12.5s
+monitor 고속     100ms + 1.5s + 1s = 2.6s
+RDS             5m + 1.5s + 1s    = 5m 2.5s
 ```
 
 **이것은 "아예 못 쓴다"의 상한이다.** 전환 판정은 더 짧은 창을 스스로 요구할 수 있다 — *"얼마나 낡으면 못 쓰는가는 판정마다 다르다"*가 이미 규칙이다.

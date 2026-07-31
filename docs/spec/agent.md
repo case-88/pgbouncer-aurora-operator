@@ -172,7 +172,7 @@ KILL_CLIENT <id>   반복
 
 `state`를 `stats`와 나누는 이유는 **변동성이 다르기 때문**이다. `state`는 평상시 `active` 하나로 며칠도 그대로이고, 바뀌었다는 것 자체가 신호다 — `stats`에 묻으면 그 신호가 매분 갱신에 섞여 사라진다.
 
-> **`ack`에는 `state` 필드를 두지 않는다.** 옛 구현은 `applied`/`holding` 같은 값을 실었지만, **매니저는 자기가 어떤 세대를 보냈는지 알고 있으므로** hold 세대에 대한 ack가 곧 holding이다. 중복이고, 그 이름은 `SHOW STATE`가 가져간다.
+> **`ack`에는 `state` 필드를 두지 않는다.** 옛 구현은 `applied`/`holding` 같은 값을 실었지만, **매니저는 자기가 어떤 세대를 보냈는지 알고 있으므로** suspend 세대에 대한 ack가 곧 holding이다. 중복이고, 그 이름은 `SHOW STATE`가 가져간다.
 
 `ack`가 담는 것은 **수렴 사실과 최선 조각의 결과**다 — contract version · 적용한 generation · 현재 backend hosts · `KILL`/`PAUSE` 실패 사실 · 자가 해제 사실. 정확한 타입은 `spec/contract.md`가 소유한다.
 
@@ -231,10 +231,10 @@ ArgoCD diff는 걱정하지 않아도 된다 — git에 있는 것은 CR 하나�
 | 세대 | 필수 | 최선 |
 |---|---|---|
 | `Reload`·`ReloadKill` | 설정 파일 쓰기 · `RELOAD` | `KILL` |
-| **`PAUSE` 계열의 앞 세대(hold)** | 설정 파일 쓰기 · `RELOAD` | **`PAUSE`** · `KILL` |
+| **`PAUSE` 계열의 앞 세대(suspend)** | 설정 파일 쓰기 · `RELOAD` | **`PAUSE`** · `KILL` |
 | **`resume` 세대** | `RESUME` | — |
 
-> **hold 세대는 `RESUME`을 기다리지 않는다.** 기다리면 순환이 된다 — `RESUME`은 다음 세대가 내는 것이고, 그 세대를 내려면 hold 세대의 ack가 필요하다.
+> **suspend 세대는 `RESUME`을 기다리지 않는다.** 기다리면 순환이 된다 — `RESUME`은 다음 세대가 내는 것이고, 그 세대를 내려면 suspend 세대의 ack가 필요하다.
 
 이전 초안은 *"`PAUSE` 계열이면 `RESUME`까지 성공해야 완료"*라고 적었다. **hold는 `RESUME`을 하지 않으므로 영원히 미완료가 되고, 매니저는 ack를 못 받아 `resume` 세대를 낼 수 없다.**
 

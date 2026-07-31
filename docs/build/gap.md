@@ -48,7 +48,7 @@
 
 ### 해소된 오해
 
-- **`hold`가 무엇인가** — PAUSE·KILL·RELOAD 후 **RESUME을 일부러 하지 않는** 모드다. operator가 나중에 별도 `resume` 세대로 푼다. **지금 설계에 이미 있다** (`spec/agent.md`의 "hold 세대"/"resume 세대"). 게다가 지금 것이 낫다 — *"hold 세대는 `RESUME`을 기다리지 않는다. 기다리면 순환이 된다"*를 잡아 놨다
+- **`hold`가 무엇인가** — PAUSE·KILL·RELOAD 후 **RESUME을 일부러 하지 않는** 모드다. operator가 나중에 별도 `resume` 세대로 푼다. **지금 설계에 이미 있다** (`spec/agent.md`의 "suspend 세대"/"resume 세대"). 게다가 지금 것이 낫다 — *"suspend 세대는 `RESUME`을 기다리지 않는다. 기다리면 순환이 된다"*를 잡아 놨다
 - **reader가 reload 전용인가** — reader는 **언제나 `Reload`**이고 writer만 다르다. `spec/agent.md`에 이미 있다
 
 ---

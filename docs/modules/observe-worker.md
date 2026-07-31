@@ -85,7 +85,7 @@ DNS      인스턴스가 다른 IP 로 떠도 이미 맺힌 연결은 옛 IP 를
 ## 타임아웃 하나가 사이클 하나를 덮는다
 
 ```text
---discovery-timeout 3s
+--discovery-timeout 1.5s
    └─ 연결(필요하면) + 그 소스의 쿼리 전부
 ```
 

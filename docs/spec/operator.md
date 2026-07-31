@@ -47,13 +47,15 @@
 | 플래그 | 기본 | 의미 |
 |---|---|---|
 | `--discovery-interval` | 3s | `aurora_replica_status()` 주기 |
-| `--discovery-timeout` | 3s | 시도당 타임아웃 |
+| `--discovery-timeout` | 1.5s | 시도당 타임아웃 |
 | `--monitor-interval` | 10s | 백엔드 직접 프로브 주기 |
 | `--monitor-fast-interval` | 100ms | failover 창 안에서의 프로브 주기 |
-| `--monitor-timeout` | 3s | 프로브당 타임아웃 |
+| `--monitor-timeout` | 1.5s | 프로브당 타임아웃 |
 | `--conn-max-lifetime` | 15m | **관측 연결의 최대 수명.** discovery·monitor·메타데이터 셋 다 |
 
 어느 주기를 쓸지는 control의 판정이다. 플래그는 각 모드의 값만 정한다.
+
+**타임아웃 기본값이 1.5초인 이유는 실측이다.** 같은 VPC 안에서 정상 왕복이 p50 21ms · p95 32ms이고, **닿지 않는 대상은 약 1.3초에 스스로 실패한다.** 1.5초는 그 바로 위라 자연 실패를 자르지 않으면서, 매달리는 대상(강등 중 인스턴스)을 100ms 창이 감당할 수 있는 시간에 끊는다.
 
 **`--conn-max-lifetime`은 낡은 것을 붙들고 있는 창을 자른다.** 오래된 연결은 인스턴스가 다른 IP로 떠도 옛 IP를, Secret이 rotate돼도 옛 비밀번호를 계속 쓴다. 둘 다 조용해서 관측이 실패로 알려 주지 않는다 ([../modules/observe-worker.md](../modules/observe-worker.md)).
 
@@ -64,7 +66,7 @@
 | 플래그 | 기본 | 의미 |
 |---|---|---|
 | `--bluegreen-metadata-func` | `pg_catalog.get_blue_green_fast_switchover_metadata` | 찾을 함수 이름 |
-| `--bluegreen-metadata-func-timeout` | — | 호출당 타임아웃 |
+| `--bluegreen-metadata-func-timeout` | 1.5s | 호출당 타임아웃 |
 | `--bluegreen-metadata-func-idle-interval` | 60s | deployment 없을 때 |
 | `--bluegreen-metadata-func-prepared-interval` | 1s | deployment 있고 스위치 전 |
 | `--bluegreen-metadata-func-window-interval` | 100ms | 스위치 진행 중 |
@@ -83,7 +85,7 @@
 |---|---|---|
 | `--rds-api-region` | SDK 기본 | 모든 RDS 호출의 리전 |
 | `--rds-api-interval` | 5m | periodic 벌크 describe 주기 |
-| `--rds-api-timeout` | 3s | 호출당 타임아웃 |
+| `--rds-api-timeout` | 1.5s | 호출당 타임아웃 |
 | `--rds-api-per-second` | 10 | **토큰 버킷 충전율.** periodic·immediate 모두 호출 1회당 1장 |
 
 버킷 용량은 충전율에서 유도한다(1~2초분). 별도 플래그를 두지 않는다 — 파라미터가 둘이면 상호작용을 설명해야 하고 아무도 튜닝하지 못한다 ([ADR 0007](../decisions/0007-rds-central-worker-token-bucket.md)).
