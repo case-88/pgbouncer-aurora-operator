@@ -401,7 +401,9 @@ DescribeBlueGreenDeployments   filter source = 우리 클러스터 ARN
 
 **한 주기에 최대 다섯 호출**이 된다 — core 둘 + Blue/Green 셋. [ADR 0007](../decisions/0007-rds-central-worker-token-bucket.md)이 "필요한 장수를 한꺼번에 확보한다"고 한 것이 이 숫자다. 중간에 토큰이 떨어지면 반쪽 그림이 남는다.
 
-`db-cluster-id` 필터는 **값을 여러 개 받는다.** 관리 중인 클러스터 식별자를 한 필터에 묶으면 CR이 몇 개든 core 호출은 둘이다.
+필터는 **값을 여러 개 받는다.** 관리 중인 식별자를 한 필터에 묶으면 **CR이 몇 개든 다섯 호출**이다 — core의 `db-cluster-id`뿐 아니라 Blue/Green의 `source` ARN과 target 조회도 마찬가지다.
+
+**체인인 이유는 CR별이라서가 아니라 3의 결과가 4의 인자이기 때문이다.** target 클러스터 식별자는 Blue/Green 응답을 받아야 알 수 있다.
 
 페이지네이션은 `Marker` + `MaxRecords`(100)로 돈다. **페이지가 여러 장이어도 한 관측이다** — 토큰은 체인 단계 수로 센다.
 
