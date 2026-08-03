@@ -8,19 +8,25 @@
 
 ---
 
+## 워크로드는 이 시나리오가 만들지 않는다
+
+여기가 내놓는 것은 **backend host 목록 하나**다. Deployment·Service·PDB 는 `Decision.Workload` 가 나른다 ([control.md](control.md)) — spec 의 함수이므로 topology 와 축이 다르다.
+
+---
+
 ## 커서가 없다
 
-reader 추가와 삭제는 **목록을 고쳐 한 번 게시하면 끝난다.** 중간 상태가 없으므로 커밋할 것이 없고, 커밋할 것이 없으면 커서가 필요 없다 ([ADR 0006](../decisions/0006-phase-is-a-transition-cursor.md)).
+reader 추가와 삭제는 **목록을 고쳐 한 번 게시하면 끝난다.** 중간 상태가 없으므로 커밋할 것이 없고, 커밋할 것이 없으면 커서가 필요 없다 ([ADR 0006](decisions/0006-phase-is-a-transition-cursor.md)).
 
 그래서 이것은 전환이 아니라 **매 틱 다시 계산되는 판정**이다. `phase`도 `step`도 나오지 않는다.
 
-`writer.go`가 창을 여는 동안에는 이 판정이 잠시 주도권을 잃는다 ([writer.md](writer.md)). **그 사실은 정제 단계가 알려 주고 이 시나리오는 `writer.go`를 알지 않는다** ([ADR 0015](../decisions/0015-judgment-has-a-priority.md)).
+`writer.go`가 창을 여는 동안에는 이 판정이 잠시 주도권을 잃는다 ([writer.md](writer.md)). **그 사실은 정제 단계가 알려 주고 이 시나리오는 `writer.go`를 알지 않는다** ([ADR 0015](decisions/0015-judgment-has-a-priority.md)).
 
 ---
 
 ## 후보는 프로브 타겟 지도다
 
-목록에 들어갈 후보는 **discovery 결과가 아니라 프로브 타겟 지도**다. discovery는 타겟 지도를 만드는 입력일 뿐이고, 타겟에서 빠지는 시점은 missing 게이트가 정한다 ([gates.md](../spec/gates.md)).
+목록에 들어갈 후보는 **discovery 결과가 아니라 프로브 타겟 지도**다. discovery는 타겟 지도를 만드는 입력일 뿐이고, 타겟에서 빠지는 시점은 missing 게이트가 정한다 ([gates.md](gates.md)).
 
 이 구분이 없으면 미싱 게이트가 아무 일도 하지 않는다. 유예로 타겟만 남기고 backend에서는 즉시 빼 버리면, 그 유예가 무엇을 지키는지 알 수 없다.
 
@@ -48,7 +54,7 @@ readers 없음                              →  [writer]
 
 **`writerIsAlsoReader=true`여도 health 게이트는 그대로다.** writer가 unhealthy면 reader 목록에서 뺀다 — 옵션은 "넣을 후보"를 정하는 것이지 게이트를 면제하지 않는다.
 
-마지막 줄이 [I-11](../spec/invariants.md#i-11-reader-풀은-비지-않는다)이다. **어떤 조합에서도 비지 않는다.** `writerIsAlsoReader`는 writer가 실제 reader들과 함께 들어갈지를 정할 뿐, 읽기가 갈 곳을 가질지는 정하지 않는다 ([ADR 0009](../decisions/0009-reader-pool-is-never-empty.md)).
+마지막 줄이 [I-11](invariants.md#i-11-reader-풀은-비지-않는다)이다. **어떤 조합에서도 비지 않는다.** `writerIsAlsoReader`는 writer가 실제 reader들과 함께 들어갈지를 정할 뿐, 읽기가 갈 곳을 가질지는 정하지 않는다 ([ADR 0009](decisions/0009-reader-pool-is-never-empty.md)).
 
 ### 게이트가 목록을 비우려 하면 I-11이 이긴다
 
@@ -70,7 +76,7 @@ readers 없음                              →  [writer]
 | discovery 목록에서 사라짐 | 프로브를 계속 돌린다 — 실패하면 위 규칙대로 빠진다 |
 | missing 게이트 통과 | **프로브를 끄고 타겟 지도에서 지운다** |
 
-**게이트가 둘이고 층이 다르다.** health 게이트는 backend에 넣고 빼는 것을 정하고, missing 게이트는 그 host를 프로브 타겟으로 계속 둘지를 정한다 ([gates.md](../spec/gates.md)).
+**게이트가 둘이고 층이 다르다.** health 게이트는 backend에 넣고 빼는 것을 정하고, missing 게이트는 그 host를 프로브 타겟으로 계속 둘지를 정한다 ([gates.md](gates.md)).
 
 목록에서 사라졌다고 곧바로 프로브를 끄지 않는 이유는 failover 때문이다. 구 writer가 강등 재시작 동안 8.8~13.7초 사라지는데, 기본 유예 30초 안이라 타겟으로 남는다. **돌아올 때 프로브가 이미 돌고 있다.**
 
@@ -90,19 +96,35 @@ reader 인스턴스가 하나도 남지 않아도 목록은 비지 않는다. �
 
 ---
 
-## 나중에
+## 나중에 — zone aware / filter
 
-**zone aware / filter** — AZ별로 reader 워크로드가 여러 벌 생기고, 각 벌의 host 목록에는 그 AZ의 인스턴스만 넣는다. 인스턴스의 AZ를 알아야 하므로 RDS 관측이 필요하고, 캐시에 없으면 immediate 호출을 요청하게 된다.
+AZ 별로 reader 워크로드가 여러 벌 생기고, 각 벌의 host 목록에는 그 AZ 의 인스턴스만 넣는다.
 
-**이 기능이 들어오면 워크로드가 둘이 아니게 된다.** [ADR 0001](../decisions/0001-fixed-two-dataplanes.md)은 그 시점까지만 유효하며 상태 줄에 그렇게 적혀 있다. 그때 supersede 하는 ADR을 쓴다.
+**이 기능이 들어오면 워크로드가 둘이 아니게 된다.** [ADR 0001](decisions/0001-fixed-two-dataplanes.md)은 그 시점까지만 유효하며 상태 줄에 그렇게 적혀 있다. 그때 supersede 하는 ADR 을 쓴다.
 
-경로는 이미 있다. control이 Decision에 "RDS 근거 필요"를 담고 같은 틱 안에서 동기로 받는다 ([ADR 0004](../decisions/0004-workers-observe-tick-decides.md)). **계산이 무거워지는 것이지 전환이 생기는 것이 아니므로, 그때도 커서는 필요 없다.**
+### 무엇이 필요해지나
 
----
+```text
+인스턴스의 AZ         RDS 관측이 준다.  캐시에 없으면 immediate 를 요청한다
+CRD 표면             AZ 별 워크로드를 어떻게 선언하나
+```
+
+**AZ 는 판정 입력이 된다.** 그래서 `InstanceFacts` 가 그것을 든다 ([control.md](control.md)) — 지금은 아무도 안 읽지만, 읽는 쪽이 생길 때 관측 타입부터 고치지 않으려는 것이다.
+
+### 설계할 때 풀어야 할 것 둘
+
+```text
+AZ 로 목록을 줄인다   ->  그 AZ 가 비면 풀이 빈다.  I-11 과 부딪힌다
+순서만 바꾼다        ->  load_balance_hosts 설정과 하는 일이 겹친다
+```
+
+**둘 다 "무엇을 PgBouncer 에게 맡기고 무엇을 우리가 정하나" 라는 한 질문이다.** 지금 이 operator 의 backend 는 PgBouncer 가 고르고 우리는 목록과 순서만 준다 — 그 경계를 어디까지 옮길지가 이 기능의 설계 핵심이다.
+
+**커서는 그때도 필요 없다.** 계산이 무거워지는 것이지 전환이 생기는 것이 아니다.
 
 ## 미확정
 
-- **zone aware의 정책** — 같은 AZ 우선인지 특정 AZ 제외인지, 사용자가 무엇을 지정하는지. 기능을 시작할 때 정한다
+*(없음)*
 
 ---
 
@@ -111,7 +133,7 @@ reader 인스턴스가 하나도 남지 않아도 목록은 비지 않는다. �
 | 이름 | 잠그는 것 |
 |---|---|
 | `TestReader_ListIsSorted` | 재정렬이 재게시를 만들지 않는다 |
-| `TestReader_NeverEmpty` | topology × 옵션 전 조합 ([I-11](../spec/invariants.md#i-11-reader-풀은-비지-않는다)) |
+| `TestReader_NeverEmpty` | topology × 옵션 전 조합 ([I-11](invariants.md#i-11-reader-풀은-비지-않는다)) |
 | `TestReader_WriterJoinsWhenOptionSet` | 옵션은 대체가 아니라 추가 |
 | `TestReader_MissingHostStaysProbedUntilGate` | 사라졌다고 곧바로 프로브를 끄지 않는다 |
 | `TestReader_MissingGateRemovesTarget` | 유예를 넘기면 타겟에서 지운다 |

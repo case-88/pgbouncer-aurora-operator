@@ -4,7 +4,7 @@
 
 ## 맥락
 
-거부의 층이 넷이고 그중 하나는 거부가 아니다 ([spec/crd.md](../spec/crd.md)).
+거부의 층이 넷이고 그중 하나는 거부가 아니다 ([crd.md](../crd.md)).
 
 ```text
 ① 스키마 pruning     스키마에 없는 필드     조용히 삭제된다
@@ -42,7 +42,7 @@ Decide  그 사실을 보고 "게시하지 않고 보고만" 하는 Decision 을
 apply  Decision 을 실행한다 — conditions 를 스스로 만들지 않는다
 ```
 
-**[I-6](../spec/invariants.md#i-6-관측-실패는-에러가-아니라-사실이다)과 같은 모양이다.** 관측 실패를 에러로 던지지 않고 사실로 담는 것처럼, spec 오류도 던지지 않고 담는다.
+**[I-6](../invariants.md#i-6-관측-실패는-에러가-아니라-사실이다)과 같은 모양이다.** 관측 실패를 에러로 던지지 않고 사실로 담는 것처럼, spec 오류도 던지지 않고 담는다.
 
 **이것이 세 규칙을 동시에 지키는 유일한 배치다** — `Decide`가 순수하고(검증 결과가 인자로 온다), CR writer가 control 하나이고(보고도 `Decision`을 거친다), 병합이 한 곳이다(apply는 렌더만).
 
@@ -81,7 +81,7 @@ writer 워크로드: volume "config" 는 operator 소유다. 다른 이름을 �
 |---|---|
 | admission webhook | 인증서 수명·가용성·업그레이드 순서를 짊어진다. **webhook이 죽으면 CR을 아예 못 쓴다.** ②③이 저장 전 거부의 대부분을 덮고, 널리 쓰이는 대형 operator도 쓰지 않는다 |
 | `unsafeFlags`류 우회 | 우리 거부는 사용자의 위험 감수가 아니라 operator 소유 메커니즘이다. 게다가 **검사마다 분기가 생기고** 그 분기는 아무도 테스트하지 않는다 |
-| 검증을 `Decide` 안에서 | 병합을 해야 하고, 병합은 `api/v1alpha1`의 값을 다뤄야 한다. control은 그것을 import하지 않는다 ([boundaries.md](../spec/boundaries.md)) |
+| 검증을 `Decide` 안에서 | 병합을 해야 하고, 병합은 `api/v1alpha1`의 값을 다뤄야 한다. control은 그것을 import하지 않는다 ([boundaries.md](../boundaries.md)) |
 | 검증을 apply에서 하고 apply가 conditions를 쓴다 | apply가 **요청받지 않은 것을 쓰게 된다.** *"Decision을 실행한다"*가 깨지고, 다음 틱의 control은 자기가 시키지 않은 status를 보게 된다 |
 | 검증 실패를 `error`로 올려 controller-runtime이 재시도 | 사용자가 고칠 때까지 성공하지 않는다. **재시도할 것이 아니다** |
 | 모든 실패를 한 status 상태로 | 관측 부족과 입력 오류는 운영자가 할 일이 정반대다 |
@@ -89,7 +89,7 @@ writer 워크로드: volume "config" 는 operator 소유다. 다른 이름을 �
 
 ## 결과
 
-* **강제하는 것**: `Snapshot`에 검증 사실 필드 (E1) · `Decide`가 그 사실에서 "게시 없음 + 보고" `Decision`을 내는 acceptance (E2) · 거부 목록은 [spec/crd.md](../spec/crd.md)
+* **강제하는 것**: `Snapshot`에 검증 사실 필드 (E1) · `Decide`가 그 사실에서 "게시 없음 + 보고" `Decision`을 내는 acceptance (E2) · 거부 목록은 [crd.md](../crd.md)
 
 * **포기한 것**: **잘못된 spec도 CR로 저장된다.** webhook 없이는 막을 수 없고, ②③으로 올릴 수 있는 것만 저장 전에 걸린다. 사용자는 `kubectl apply`가 성공한 뒤 status를 봐야 무엇이 틀렸는지 안다
 

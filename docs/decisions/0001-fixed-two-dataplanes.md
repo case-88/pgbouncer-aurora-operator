@@ -1,6 +1,6 @@
 # 0001. 고정된 두 개의 data plane
 
-날짜: 2026-07-28 · 상태: **범위 한정** — zone aware/filter 도입 전까지 유효
+날짜: 2026-07-28 · 상태: **범위 한정** — zone aware/filter 도입 전까지 유효 ([reader.md](../reader.md))
 
 ## 맥락
 
@@ -29,6 +29,6 @@ Aurora topology가 어떻게 바뀌어도 이 개수와 이름은 변하지 않�
 
 ## 결과
 
-- **강제하는 것**: [I-2](../spec/invariants.md#i-2-client-routing과-database-routing을-나눈다) — client routing은 고정 Service가, database routing은 backend host가 맡는다
+- **강제하는 것**: [I-2](../invariants.md#i-2-client-routing과-database-routing을-나눈다) — client routing은 고정 Service가, database routing은 backend host가 맡는다
 - **포기한 것**: instance 단위의 세밀한 Kubernetes 수준 제어. instance별 리소스 분리나 instance별 정책은 불가능하다
 - **틀렸다는 신호**: reader 사이에 Kubernetes 수준에서 격리해야 할 요구(instance별 리소스 쿼터, instance별 네트워크 정책)가 실제로 생기는 경우. 그때는 role 축이 아니라 다른 축으로 나눠야 한다

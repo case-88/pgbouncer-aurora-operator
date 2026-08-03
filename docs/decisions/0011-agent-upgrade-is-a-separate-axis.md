@@ -1,5 +1,7 @@
 # 0011. agent 업그레이드는 별도 축이고, contract가 맞지 않으면 관리하지 않는다
 
+> **부분 Superseded** — cron 소유권은 [ADR 0018](0018-cron-is-a-wall-clock-subject.md)이, *"contract 가 맞지 않으면 관리하지 않는다"* 는 [ADR 0019](0019-contract-mismatch-is-unblocked-by-upgrade-policy.md)가 대체한다. 업그레이드가 별도 축이라는 결정은 유효하다.
+
 날짜: 2026-07-29 · 상태: **범위 한정** — 두 커서는 독립이지만 **진입 타이밍은 전환에 양보한다** ([0015](0015-judgment-has-a-priority.md))
 
 ## 맥락
@@ -16,7 +18,7 @@ agent는 PgBouncer Deployment의 init container이자 sidecar다. 이미지는 C
 
 Aurora가 일으킨 사건이 아니라 **operator 자신의 배포 작업**이고, 진입 조건도 관측이 아니라 시각이다. `smart`가 순서를 가지므로 이쪽도 phase/step을 갖는 커서다.
 
-**cron 때문에 벽시계 틱을 따로 두지 않는다.** control 틱이 이미 매초 `now`를 받으므로 정밀도는 충분하다. cron 문자열 파싱은 조립이 맡아 **"다음 허가 시각"** 하나로 환산하고, control은 `now`와 비교만 한다 — 그래야 순수성이 유지된다([I-8](../spec/invariants.md#i-8-control은-비결정성을-직접-부르지-않는다)).
+**cron 때문에 벽시계 틱을 따로 두지 않는다.** control 틱이 이미 매초 `now`를 받으므로 정밀도는 충분하다. cron 문자열 파싱은 조립이 맡아 **"다음 허가 시각"** 하나로 환산하고, control은 `now`와 비교만 한다 — 그래야 순수성이 유지된다([I-8](../invariants.md#i-8-control은-비결정성을-직접-부르지-않는다)).
 
 **업그레이드 중 reconcile을 차단하지 않는다.** [ADR 0002](0002-topology-moves-backend-only.md)가 topology는 ConfigMap으로, Pod spec 변경은 Deployment로 갈라 놓았으므로 두 경로가 겹치지 않는다.
 

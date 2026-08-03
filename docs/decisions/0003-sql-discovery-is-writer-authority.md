@@ -22,6 +22,6 @@ writer가 누구인지 알려 주는 소스가 셋이다 — `aurora_replica_sta
 
 ## 결과
 
-- **강제하는 것**: [spec/evidence.md](../spec/evidence.md)의 중재 규칙 전체
+- **강제하는 것**: [evidence.md](../evidence.md)의 중재 규칙 전체
 - **포기한 것**: `aurora_replica_status()`를 못 읽으면 writer를 알 수 없다. 그 상태는 [0005](0005-no-evidence-no-action.md)가 처리한다
 - **틀렸다는 신호**: `aurora_replica_status()`가 실제 topology보다 지속적으로 늦거나, MASTER_SESSION_ID가 오래 비어 있는 상황이 반복되는 경우

@@ -18,7 +18,7 @@ func pkg(name string) string { return module + "/internal/" + name }
 // control 은 볼 수 있다. 커서와 정책이 CR 에 있으므로 타입을 막으면 조립이
 // 그것을 손으로 번역해야 하고, 그 매핑을 빠뜨리면 커서가 조용히 사라진다.
 // 판단이 워크로드를 못 보게 하는 것은 import 금지가 아니라 Snapshot 에 그
-// 필드를 두지 않는 것으로 한다 (docs/spec/boundaries.md).
+// 필드를 두지 않는 것으로 한다 (docs/boundaries.md).
 const api = module + "/api/v1alpha1"
 
 // clockCalls are the ways a package can read the wall clock. control takes
@@ -30,7 +30,7 @@ var clockCalls = []string{
 	"time.NewTimer", "time.NewTicker",
 }
 
-// boundaries is docs/spec/boundaries.md, in a form that fails the build.
+// boundaries is docs/boundaries.md, in a form that fails the build.
 //
 // Adding a package here is cheap. Removing a rule is a design change and
 // belongs in an ADR first.
@@ -93,7 +93,7 @@ func TestBoundariesHold(t *testing.T) {
 				t.Fatalf("scan %s: %v", name, err)
 			}
 			for _, f := range findings {
-				t.Errorf("%s\n  see docs/spec/boundaries.md", f)
+				t.Errorf("%s\n  see docs/boundaries.md", f)
 			}
 		})
 	}
@@ -123,7 +123,7 @@ func TestControlExportsOneFunction(t *testing.T) {
 
 	for _, n := range got {
 		if !want[n] {
-			t.Errorf("control exports %q; only %v may be exported\n  see docs/spec/boundaries.md", n, controlExports)
+			t.Errorf("control exports %q; only %v may be exported\n  see docs/boundaries.md", n, controlExports)
 		}
 		delete(want, n)
 	}
@@ -141,7 +141,7 @@ func TestControlExportsOneFunction(t *testing.T) {
 // importing api/v1alpha1 was never in any ADR, yet ADR 0014 cited it as a
 // reason. A test is what keeps the doc the place you argue with.
 func TestBoundariesMatchDoc(t *testing.T) {
-	doc := filepath.Join("..", "..", "docs", "spec", "boundaries.md")
+	doc := filepath.Join("..", "..", "docs", "boundaries.md")
 	fromDoc, err := RulesFromDoc(doc, module)
 	if err != nil {
 		t.Fatalf("read %s: %v", doc, err)

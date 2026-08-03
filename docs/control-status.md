@@ -1,0 +1,228 @@
+# control/status — 커서 타입
+
+**이 문서가 답하는 질문**: 내구 상태를 무슨 타입으로 들고, 무엇이 그 규칙을 강제하는가.
+
+장르: 규범 · 수명: 커서 어휘가 바뀔 때
+
+대응: `internal/control/status.go`
+
+**커서가 무엇인지와 왜 그런지는 [state.md](state.md)가 갖는다.** 여기는 그것을 타입으로 내린 것만 다룬다.
+
+---
+
+# 커서는 CR 하나에 하나다
+
+주도권이 하나이므로 전환도 하나다 ([ADR 0015](decisions/0015-judgment-has-a-priority.md)). **두 전환이 동시에 진행되지 않는다** — Blue/Green 창이 열려 있으면 failover 창을 억제한다.
+
+```go
+// CursorFacts 는 CR status 에서 읽은 커서다. 없으면 Stable 이다.
+type CursorFacts struct {
+    Cursor *Cursor // nil 이면 진행 중인 전환이 없다
+}
+
+type Cursor struct {
+    Transition Transition // 무슨 전환인가
+    Phase      Phase
+    Step       Step
+    Since      time.Time  // 이 (phase, step) 이 된 시각. 모든 대기의 기준 시계
+
+    // 전환마다 커밋하는 것이 다르다. 하나만 non-nil 이다.
+    Writer    *WriterCursor
+    BlueGreen *BlueGreenCursor
+}
+```
+
+**`Since` 를 저장하지 않으면 재시작마다 만료가 리셋된다.** operator 가 만료 상한보다 짧은 주기로 재시작되면 만료가 영원히 오지 않는다 ([state.md](state.md)).
+
+## 시나리오가 아니라 전환이다
+
+커서가 가리키는 것은 **판정하는 코드**가 아니라 **지금 일어나고 있는 사건**이다 ([ADR 0006](decisions/0006-phase-is-a-transition-cursor.md)).
+
+```text
+시나리오   writer.go · bluegreen.go     판정하는 코드. 늘 거기 있다
+전환       지금 진행 중인 writer 교체 하나  사건. 시작하고 끝난다
+```
+
+**커서는 사건에 붙는다.** 그래서 `Transition` 이고, 끝나면 해제된다. 시나리오는 해제될 수 있는 것이 아니다.
+
+## phase 이름이 전환마다 겹친다
+
+`Switch` 와 `Settle` 은 **failover 에도 Blue/Green 에도 있고 뜻이 다르다.**
+
+```text
+WriterChange   Switch = writer 교체 게시        Settle = 스왑 게시
+BlueGreen      Switch = green IP 로 1차 점프    Settle = 표준명으로 2차 점프
+```
+
+**그래서 `Transition` 이 커서에 들어간다.** 빼면 `Switch/Done` 하나로 둘을 구별할 수 없고, 재시작한 틱이 **다른 전환의 마무리를 이어서 한다.**
+
+## 전환이 바뀌면 커서를 해제하고 새로 연다
+
+`Transition` 이 다르면 **phase 순번을 비교할 수 없다.** 하나의 축이 아니기 때문이다.
+
+```text
+BlueGreen/Settle/Done  →  WriterChange/Switch/Started
+                          후퇴가 아니다. 커서 해제 후 새 커서다
+```
+
+그래서 후퇴 판정은 **같은 `Transition` 안에서만** 한다(아래).
+
+---
+
+# phase 는 순번을 갖는다
+
+```go
+// Transition 은 지금 진행 중인 전환의 종류다.
+type Transition string
+
+const (
+    TransitionWriter    Transition = "WriterChange"
+    TransitionBlueGreen Transition = "BlueGreen"
+)
+
+type Step uint8
+
+const (
+    StepStarted Step = 1 // 밖을 건드리기 직전의 커밋
+    StepDone    Step = 2 // 그 결과를 확인한 커밋
+)
+
+// Phase 는 이름과 순번과 성질을 함께 든다.
+type Phase struct {
+    Transition Transition
+    Ord        uint8  // 같은 전환 안의 순서. 후퇴 판정의 축
+    Name       string
+    Publishes  bool   // 이 phase 의 Started 가 밖을 건드리는가
+}
+```
+
+**`Ord` 가 없으면 후퇴 금지를 산문으로만 쓸 수 있다.** 순번이 있으면 비교가 한 줄이다.
+
+```go
+// 같은 전환 안에서 (Ord, Step) 이 사전식으로 단조 증가해야 한다.
+func (c Cursor) precedes(next Cursor) bool
+```
+
+**`Publishes` 가 취소 가능 여부를 정한다.** 게시한 phase 를 취소하면 **활성 설정은 바뀌었는데 그것을 마무리할 커서가 사라진다** ([state.md](state.md)).
+
+## 전환별 phase 목록
+
+```go
+var writerPhases = []Phase{
+    {TransitionWriter, 1, "Switch", true},
+    {TransitionWriter, 2, "Settle", true},
+}
+
+var blueGreenPhases = []Phase{
+    {TransitionBlueGreen, 1, "Confirm", false}, // 함수를 쓸 때. 가속만
+    {TransitionBlueGreen, 1, "Suspect", false}, // 함수를 못 쓸 때. 배타적이다
+    {TransitionBlueGreen, 2, "Switch",  true},
+    {TransitionBlueGreen, 3, "Resume",  true},  // 두방만
+    {TransitionBlueGreen, 4, "Settle",  true},
+}
+```
+
+**`Confirm` 과 `Suspect` 가 같은 `Ord` 다.** 배타적이고 같은 층위이므로 순서가 없다 ([bluegreen.md](bluegreen.md)) — 하나에서 다른 하나로 가는 전이가 없어야 한다는 것을 순번이 표현한다.
+
+**`Resume` 은 두방에만 있다.** 한방은 `Switch/Done → Settle/Started` 로 간다. `Ord` 를 건너뛰는 것이므로 **허용 전이 쌍 목록**(아래)이 그것을 명시한다.
+
+---
+
+# 전환별 payload
+
+**`Started` 는 게시할 payload 를 재구성할 수 있는 것을 담는다.** 이름만 저장하면 재시작 후 *"무엇을 하려 했는지"* 를 다시 관측해서 정하게 되고, 그새 관측이 바뀌었으면 **다른 대상으로 전환한다** ([state.md](state.md)).
+
+```go
+type WriterCursor struct {
+    NewWriter  string
+    OldWriter  string
+    Generation int64 // 게시한 generation
+    Converged  int64 // Done 에서 채운다. 수렴 확인한 generation
+}
+
+type BlueGreenCursor struct {
+    TargetWriter  string   // 1차 점프 대상 green writer 좌표
+    TargetReaders []string // 게시한 순서 그대로
+    TargetPort    int32
+    JumpedIPs     []string // 인계 판정의 비교 대상 (bluegreen.md)
+    OneShot       bool     // PAUSE 가 없는 경로인가
+    Generation    int64
+    Converged     int64
+}
+
+```
+
+**`JumpedIPs` 가 커서에 있는 이유**는 인계 확인이 *"1차 점프 때 게시했던 바로 그 IP"* 와 비교하기 때문이다. 목록이 흔들리면 무엇과 비교할지가 사라진다 ([bluegreen.md](bluegreen.md)).
+
+**`TargetReaders` 의 순서가 의미다.** `load_balance_hosts` 가 그 순서를 본다.
+
+## 업그레이드는 커서를 갖지 않는다
+
+**관측만으로 같은 판단에 도달할 수 있으면 단계가 아니라 계산이다** ([state.md](state.md)).
+
+```text
+목표 이미지가 무엇인가       leader Pod 의 이미지 또는 spec.agent.image     관측이다
+어느 역할까지 갔나          각 Deployment 의 agent 이미지                  관측이다
+그 역할이 수렴했나           Pod 이미지 · revision · Ready · ack           관측이다
+```
+
+**셋 다 재시작 뒤 첫 틱이 다시 볼 수 있다.** 커서를 두면 관측과 커서가 어긋날 자리만 생긴다.
+
+---
+
+# 강제 장치
+
+[state.md](state.md)가 목표 등급을 적어 놨고, 위 타입이 그것을 실제로 만든다.
+
+| 규칙 | 등급 | 무엇이 만드나 |
+| --- | --- | --- |
+| 표시값을 판단에 못 쓴다 | **E1** | `Snapshot` 에 `ReportFacts` 가 없다 ([control.md](control.md)) |
+| `Started` 인데 payload 가 없으면 안 된다 | E2 | 커밋 시점에 `Step==StepStarted && payload==nil` 을 거부 |
+| 후퇴 금지 | E2 | `precedes` — 같은 `Transition` 안에서 `(Ord, Step)` 사전식 단조 |
+| 게시한 phase 는 취소 불가 | E2 | `Publishes` 인 phase 에서 커서를 지우는 전이를 거부 |
+| 한 틱 한 단계 | E2 | 한 틱의 커밋 횟수 |
+| 점프 금지 | E2 | 허용 전이 쌍 목록 |
+
+## 허용 전이 쌍이 목록인 이유
+
+`Ord` 단조만으로는 **건너뛰기를 막지 못한다.** `Switch/Done → Settle/Started` 는 한방에서 정상이고, `Confirm/Started → Settle/Started` 는 아니다.
+
+```go
+// at 은 커서가 서 있는 자리다. (from, to) 쌍의 목록에 여기 없는 전이는 거부한다.
+type at struct {
+    Transition Transition
+    Phase      string // Phase.Name
+    Step       Step
+}
+
+var allowed = map[[2]at]bool{ /* ... */ }
+```
+
+**`Transition` 이 키에 있어야 한다.** `Switch` 와 `Settle` 이 두 전환에 다 있고 뜻이 다르므로(위), 이름과 step 만으로 키를 잡으면 **`WriterChange/Switch` 다음에 `BlueGreen/Settle` 로 가는 전이가 허용된다.**
+
+**목록이 커지면 그것이 전환이 복잡해졌다는 신호다.** 지금은 전환 둘에 열 몇 개다.
+
+---
+
+***
+
+## 미확정
+
+*(없음)*
+
+***
+
+## acceptance
+
+| 이름 | 잠그는 것 |
+|---|---|
+| `TestCursor_NoBackwardWithinTransition` | 같은 전환 안 `(Ord, Step)` 단조 |
+| `TestCursor_TransitionChangeReleasesFirst` | 전환이 바뀌면 해제 후 새 커서 |
+| `TestCursor_StartedRequiresPayload` | payload 없는 `Started` 를 거부 |
+| `TestCursor_PublishedPhaseCannotCancel` | `Publishes` 인 phase 는 지워지지 않는다 |
+| `TestCursor_OneStepPerTick` | 한 틱에 한 단계 |
+| `TestCursor_OnlyAllowedTransitions` | 목록에 없는 전이를 거부 |
+| `TestCursor_AllowedPairsAreTransitionScoped` | 한 전환의 `Switch` 에서 다른 전환의 phase 로 못 간다 |
+| `TestCursor_ConfirmAndSuspectShareOrd` | 둘 사이 전이가 없다 |
+| `TestCursor_OneShotSkipsResume` | `Switch/Done → Settle/Started` 가 허용된다 |
+| `TestCursor_SinceSurvivesRestart` | 만료 시계가 리셋되지 않는다 |

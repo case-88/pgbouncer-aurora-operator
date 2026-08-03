@@ -4,9 +4,9 @@
 
 장르: 규범 · 수명: 계층이 바뀔 때
 
-**이 배치는 규범이다.** *"지금 이런 파일이 있다"*가 아니라 *"이런 파일이 있어야 한다"*이고, 어긋나면 코드가 틀린 것이다. 목표 등급 **E2** — 파일 목록과 이 표가 다르면 실패하는 검사([spec/boundaries.md](spec/boundaries.md)의 layout lock).
+**이 배치는 규범이다.** *"지금 이런 파일이 있다"*가 아니라 *"이런 파일이 있어야 한다"*이고, 어긋나면 코드가 틀린 것이다. 목표 등급 **E2** — 파일 목록과 이 표가 다르면 실패하는 검사([boundaries.md](boundaries.md)의 layout lock).
 
-각 파일이 **무엇을 할 수 없는지**는 [spec/boundaries.md](spec/boundaries.md), **언제 도는지**는 [runtime/concurrency.md](runtime/concurrency.md)가 소유한다. 여기는 **어디에 무엇이 사는가**만 담는다.
+각 파일이 **무엇을 할 수 없는지**는 [boundaries.md](boundaries.md), **언제 도는지**는 [concurrency.md](concurrency.md)가 소유한다. 여기는 **어디에 무엇이 사는가**만 담는다.
 
 **`(예정)`은 그 배치가 올 때 생긴다.** 미리 만들지 않는다.
 
@@ -18,16 +18,16 @@
 
 | 파일 | 담당 | 문서 |
 |---|---|---|
-| `control.go` | `Decide` · `Snapshot` · `Decision` · 기본 틱 | [modules/control.md](modules/control.md) |
-| `evidence.go` *(예정)* | 정제 — 게이트를 한 번만 세고 주도권을 정한다 | [spec/evidence.md](spec/evidence.md) · [ADR 0015](decisions/0015-judgment-has-a-priority.md) |
-| `plan.go` *(예정)* | `ObservationPlan` · `SubscriptionKey` · `DirectSubscription` | [spec/boundaries.md](spec/boundaries.md) |
-| `status.go` *(예정)* | 커서 타입 — 내구 상태의 의미 | [spec/state.md](spec/state.md) |
-| `writer.go` *(예정)* | writer failover 판정 | [scenarios/writer.md](scenarios/writer.md) |
-| `reader.go` *(예정)* | reader 목록 판정 | [scenarios/reader.md](scenarios/reader.md) |
-| `bluegreen.go` *(예정)* | Blue/Green 판정 | [scenarios/bluegreen.md](scenarios/bluegreen.md) |
-| `upgrade.go` *(예정)* | agent 업그레이드 판정 | `scenarios/upgrade.md` *(예정)* |
+| `control.go` | `Decide` · `Snapshot` · `Decision` · 기본 틱 | [control.md](control.md) |
+| `evidence.go` *(예정)* | 정제 — 게이트를 한 번만 세고 주도권을 정한다 | [evidence.md](evidence.md) · [ADR 0015](decisions/0015-judgment-has-a-priority.md) |
+| `plan.go` *(예정)* | `ObservationPlan` · `SubscriptionKey` · `DirectSubscription` | [boundaries.md](boundaries.md) |
+| `status.go` *(예정)* | 커서 타입 — 내구 상태의 의미 | [control-status.md](control-status.md) |
+| `writer.go` *(예정)* | writer failover 판정 | [writer.md](writer.md) |
+| `reader.go` *(예정)* | reader 목록 판정 | [reader.md](reader.md) |
+| `bluegreen.go` *(예정)* | Blue/Green 판정 | [bluegreen.md](bluegreen.md) |
+| `upgrade.go` *(예정)* | agent 업그레이드 판정 | [upgrade.md](upgrade.md) |
 
-**`<시나리오>.go` ↔ `scenarios/<시나리오>.md`는 1:1이다** (E3, [README.md](README.md)). 시나리오를 추가하면 파일과 문서가 함께 생긴다.
+**`<시나리오>.go` ↔ `<시나리오>.md`는 1:1이다** (E3, [README.md](README.md)). 시나리오를 추가하면 파일과 문서가 함께 생긴다.
 
 **export하는 함수는 `Decide` 하나다** — `TestControlExportsOneFunction`이 잠근다.
 
@@ -37,19 +37,19 @@
 
 | 파일 | 담당 | 문서 |
 |---|---|---|
-| `cache.go` *(예정)* | 스토어 다섯과 슬롯. 갱신자 하나 규칙 | [modules/cache.md](modules/cache.md) |
-| `worker.go` *(예정)* | 워커 골격 — 연결 수명·주기·정지 | [modules/observe-worker.md](modules/observe-worker.md) |
-| `discovery.go` *(예정)* | SQL discovery 소스 · 중재 · host 조합 | [modules/observe-discovery.md](modules/observe-discovery.md) |
-| `probe.go` *(예정)* | monitor 프로브 소스 · 엣지와 레벨 | [spec/observation.md](spec/observation.md) |
-| `metadata.go` *(예정)* | Blue/Green 메타데이터 함수 소스 | [spec/bluegreen.md](spec/bluegreen.md) |
-| `rds.go` *(예정)* | RDS 중앙 워커. CR별이 아니다 | [ADR 0007](decisions/0007-rds-central-worker-token-bucket.md) |
-| `kube.go` *(예정)* | informer가 읽는 워크로드·게시물·manager | [spec/observation.md](spec/observation.md) |
-| `coordinator.go` *(예정)* | 계획대로 워커 집합을 맞춘다 | [modules/observe.md](modules/observe.md) |
-| `assemble.go` *(예정)* | 캐시와 CR을 `Snapshot`으로 **복사** | [spec/boundaries.md](spec/boundaries.md) |
+| `cache.go` *(예정)* | 스토어 다섯과 슬롯. 갱신자 하나 규칙 | [observe-cache.md](observe-cache.md) |
+| `worker.go` *(예정)* | 워커 골격 — 연결 수명·주기·정지 | [observe-worker.md](observe-worker.md) |
+| `discovery.go` *(예정)* | SQL discovery 소스 · writer 판정 · host 조합 | [observe-discovery.md](observe-discovery.md) |
+| `probe.go` *(예정)* | monitor 프로브 소스 · 엣지와 레벨 | [observe-probe.md](observe-probe.md) |
+| `bluegreen_metadata.go` *(예정)* | **Blue/Green** 메타데이터 함수 소스 | [observe-bluegreen-metadata.md](observe-bluegreen-metadata.md) |
+| `rds.go` *(예정)* | RDS 중앙 워커. CR별이 아니다 | [observe-rds.md](observe-rds.md) |
+| `kube.go` *(예정)* | informer가 읽는 워크로드·게시물·manager | [observe-kube.md](observe-kube.md) |
+| `coordinator.go` *(예정)* | 계획대로 워커 집합을 맞춘다 | [observe-coordinator.md](observe-coordinator.md) |
+| `assemble.go` *(예정)* | 캐시와 CR을 `Snapshot`으로 **복사** | [observe-assemble.md](observe-assemble.md) |
 
 **코디네이터는 여기 있다.** control이 아니다. control이 소유하는 것은 그것이 읽는 **계획 타입**이고, 그래야 import 방향이 한쪽으로 유지된다.
 
-**소스 파일 다섯(`discovery`·`probe`·`metadata`·`rds`·`kube`)은 "무엇을 묻는가"만 안다.** 루프와 정지는 `worker.go`가 공유한다 — 셋이 같은 모양이기 때문이다.
+**소스 파일 다섯(`discovery`·`probe`·`bluegreen_metadata`·`rds`·`kube`)은 "무엇을 묻는가"만 안다.** 루프와 정지는 `worker.go`가 공유한다 — 셋이 같은 모양이기 때문이다.
 
 ## `internal/apply` — 실행
 
@@ -57,9 +57,9 @@
 
 | 파일 | 담당 | 문서 |
 |---|---|---|
-| `apply.go` *(예정)* | `Decision`을 받아 실행 | [spec/boundaries.md](spec/boundaries.md) |
-| `render.go` *(예정)* | Deployment·Service·ConfigMap 렌더 | `modules/apply.md` *(예정)* |
-| `merge.go` *(예정)* | spec 병합과 검증 — **조립이 부른다** | [ADR 0014](decisions/0014-invalid-spec-is-a-fact.md) |
+| `apply.go` *(예정)* | `Decision`을 받아 실행 | [boundaries.md](boundaries.md) · [workload.md](workload.md) |
+| `render.go` *(예정)* | Deployment·Service·ConfigMap 렌더 | [workload.md](workload.md) |
+| `merge.go` *(예정)* | spec 병합과 검증 — **조립이 부른다** | [workload.md](workload.md) |
 
 **병합은 한 곳뿐이다.** apply는 다시 병합하지 않는다.
 
@@ -69,8 +69,8 @@
 
 | 파일 | 담당 | 문서 |
 |---|---|---|
-| `manager.go` *(예정)* | manager · leader election · runnable 등록 | [runtime/concurrency.md](runtime/concurrency.md) |
-| `tick.go` *(예정)* | 틱 펌프. 조립 → `Decide` → apply → `Sync` | `runtime/reconcile.md` *(예정)* |
+| `manager.go` *(예정)* | manager · leader election · runnable 등록 | [concurrency.md](concurrency.md) |
+| `tick.go` *(예정)* | 틱 펌프. 조립 → `Decide` → apply → `Sync` | [reconcile.md](reconcile.md) |
 
 **다음 틱 간격을 스스로 정하지 않는다.** `Decision`이 준 숫자를 그대로 쓴다.
 
@@ -80,9 +80,15 @@
 
 | 파일 | 담당 | 문서 |
 |---|---|---|
-| `agent.go` *(예정)* | 게시를 읽고 ack를 쓴다 | [spec/agent.md](spec/agent.md) |
-| `session.go` *(예정)* | admin 세션 A/B/C | [spec/agent.md](spec/agent.md) |
-| `method.go` *(예정)* | host 변경 네 메소드 | [ADR 0013](decisions/0013-host-change-is-two-axes.md) |
+| `agent.go` *(예정)* | 게시를 읽고 ack를 쓴다 | [agent.md](agent.md) |
+| `session.go` *(예정)* | admin 세션 A/B/C | [agent.md](agent.md) |
+| `method.go` *(예정)* | `contract.ApplyMode` 넷의 절차 | [agent.md](agent.md) · [ADR 0013](decisions/0013-host-change-is-two-axes.md) |
+| `secrets.go` *(예정)* | manager·user Secret 을 **파일로** 읽는다. Secret API 를 부르지 않는다 | [agent-config.md](agent-config.md) |
+| `render.go` *(예정)* | `pgbouncer.ini` · `userlist.txt` 렌더. **순수·결정적** | [agent-config.md](agent-config.md) |
+| `files.go` *(예정)* | 원자적 쓰기 — temp → chmod → rename. **안 바뀌면 안 쓴다** | [agent-config.md](agent-config.md) |
+| `init.go` *(예정)* | `--init` 모드 — 첫 렌더와 generation 마커 | [agent-config.md](agent-config.md) |
+
+**설정을 만드는 것이 agent 의 절반이다.** operator 가 아니라 agent 가 manager Secret 을 읽으므로 `[pgbouncer]` 의 auth 설정도 여기서 렌더된다 ([agent-config.md](agent-config.md)). **init container 와 사이드카가 같은 함수를 부른다** — `--init` 은 별도 바이너리가 아니다.
 
 ## `internal/contract` — operator ↔ agent
 
@@ -90,7 +96,44 @@
 
 | 파일 | 담당 | 문서 |
 |---|---|---|
-| `contract.go` *(예정)* | `Desired` · `Ack` · 세대 | `spec/contract.md` *(예정)* |
+| `contract.go` *(예정)* | `Desired` · `Ack` · 세대 | [contract.md](contract.md) |
+| `runtime.go` *(예정)* | `RuntimeSettings` — `listen_addr` · `listen_port` · `unix_socket_dir` · `unix_socket_mode` · `auth_file` | [contract.md](contract.md) |
+
+**`RuntimeSettings` 가 여기 있는 이유**는 operator 의 워크로드 렌더(컨테이너 포트 · Service targetPort · 볼륨 경로)와 agent 의 INI 렌더가 **같은 값을 봐야 하기 때문**이다. 어긋나면 PgBouncer 가 Service 가 안 가리키는 데서 listen 한다 ([contract.md](contract.md)).
+
+## `internal/config` — 플래그
+
+operator 와 agent 가 각자 받는 것. **CR 필드와 가르는 기준은 [operator.md](operator.md)가 소유한다.**
+
+| 파일 | 담당 | 문서 |
+|---|---|---|
+| `manager.go` *(예정)* | operator 플래그 **정의와 파싱** | [operator.md](operator.md) |
+| `agent.go` *(예정)* | agent 플래그 — `--init` · 마운트 경로 | [operator.md](operator.md) |
+| `validate.go` *(예정)* | **값 검증** — 범위 · duration 양수 · 값 사이 관계 | [operator.md](operator.md) |
+
+**정의·파싱과 검증을 나눈다.** operator 플래그가 서른 남짓이라 한 파일에 넣으면 *"이 값이 왜 거부됐나"* 를 찾으러 플래그 선언 사이를 뒤져야 한다. 나누면 **검증 테스트가 겨냥할 대상이 파일 하나**가 된다.
+
+**진입점에 두지 않는다.** `cmd/` 안에 있으면 잘못된 값 거부를 테스트할 방법이 없다.
+
+## `internal/logging` — 로그
+
+| 파일 | 담당 | 문서 |
+|---|---|---|
+| `logging.go` *(예정)* | 형식 둘 · 예약 키 · `Source` 어휘 | [logging.md](logging.md) |
+
+## `internal/metrics` — 메트릭
+
+| 파일 | 담당 | 문서 |
+|---|---|---|
+| `metrics.go` *(예정)* | 지표 정의와 라벨. 기록은 각 계층이 한다 | [logging.md](logging.md) |
+
+## `internal/web` — status 페이지
+
+CR status 만 읽는다. **판정하지 않는다.**
+
+| 파일 | 담당 | 문서 |
+|---|---|---|
+| `web.go` *(예정)* | 서빙 · 스냅샷 갱신 · last-known-good | [web.md](web.md) |
 
 ## `internal/guard` — 강제 장치
 
@@ -105,20 +148,40 @@
 
 ## `internal` 밖
 
+### `api/v1alpha1` — CRD 스키마
+
+| 파일 | 담당 | 문서 |
+|---|---|---|
+| `groupversion.go` | scheme 등록. controller-gen 관례 | — |
+| `spec.go` *(예정)* | `PgBouncerAuroraSpec` 과 갈래 여섯 | [crd.md](crd.md) |
+| `status.go` *(예정)* | `PgBouncerAuroraStatus` — 네 갈래와 커서 | [crd.md](crd.md) · [control-status.md](control-status.md) |
+| `workload.go` *(예정)* | `spec.pgbouncer` 워크로드 표면과 거부 마커 | [workload.md](workload.md) |
+| `zz_generated.deepcopy.go` | 생성물. 손으로 고치지 않는다 | — |
+
+**`types.go` 하나로 두지 않는다.** 지금 449 줄인데 **status 가 아직 비어 있다** — crd.md 의 네 갈래와 [control-status.md](control-status.md)의 커서를 넣으면 그 배가 된다.
+
+**나누는 축은 크기가 아니라 소유 문서다.** 지금은 한 파일을 세 문서가 나눠 소유하고 있어서, 커서 타입을 고칠 때 워크로드 표면과 같은 파일을 열게 된다 — 문서 1:1 규칙([README.md](README.md))이 여기서만 깨져 있었다.
+
+### 그 밖
+
 | 경로 | 담당 | 문서 |
 |---|---|---|
-| `api/v1alpha1/types.go` | CRD 스키마. 사용자 대면 | [spec/crd.md](spec/crd.md) |
-| `cmd/` *(예정)* | operator와 agent 바이너리 진입점 | [spec/operator.md](spec/operator.md) |
-| `hack/trimcrd/` | 생성된 CRD에서 워크로드 description 제거 | [spec/crd.md](spec/crd.md) |
+| `cmd/manager/main.go` *(예정)* | operator 진입점 — 플래그를 읽고 manager 를 띄운다 | [operator.md](operator.md) |
+| `cmd/agent/main.go` *(예정)* | agent 진입점 — `--init` 이면 한 번 렌더하고 끝, 아니면 사이드카 | [agent.md](agent.md) |
+| `hack/trimcrd/main.go` | 생성된 CRD에서 워크로드 description 제거 | [crd.md](crd.md) |
 | `config/crd/` | 생성물. 손으로 고치지 않는다 | — |
 | `test/live/` | 실제 Aurora·k8s 하네스와 기록 | [ADR 0016](decisions/0016-recorded-not-authored-fakes.md) |
+
+**`cmd/` 는 파일 하나씩으로 둔다.** 나눌 것이 없어서다 — 플래그 파싱은 `internal/config`, 배선은 `internal/runtime` 과 `internal/agent` 가 갖는다. `main` 에 로직이 생기면 그것이 나눌 신호가 아니라 **잘못된 자리에 놓였다는 신호**다.
 
 ---
 
 ## 파일이 새로 필요할 때
 
-1. **어느 패키지인가** — [spec/boundaries.md](spec/boundaries.md)의 금지 목록이 답을 좁힌다
+1. **어느 패키지인가** — [boundaries.md](boundaries.md)의 금지 목록이 답을 좁힌다
 2. **이 표에 줄을 더한다** — 담당 한 줄과 정본 문서
-3. **`modules/<패키지>-<파일>.md`가 필요한가** — 시그니처에 담기지 않는 근거가 있으면 만든다 ([README.md](README.md))
+3. **`<패키지>-<파일>.md`가 필요한가** — 시그니처에 담기지 않는 근거가 있으면 만든다 ([README.md](README.md))
 
-**표에 없는 파일을 만들지 않는다.** [runtime/concurrency.md](runtime/concurrency.md)가 실행 주체에 대해 같은 규칙을 갖는 것과 같은 이유다 — 어디에 사는지 말할 수 없는 것은 무엇을 하는지도 아직 모르는 것이다.
+**진입점은 `main` 하나씩이고 로직이 없다.** 플래그 파싱은 `internal/config`, 배선은 `internal/runtime` 과 `internal/agent` 다 — `main` 에 든 것은 테스트할 방법이 없다.
+
+**표에 없는 파일을 만들지 않는다.** [concurrency.md](concurrency.md)가 실행 주체에 대해 같은 규칙을 갖는 것과 같은 이유다 — 어디에 사는지 말할 수 없는 것은 무엇을 하는지도 아직 모르는 것이다.

@@ -4,16 +4,17 @@
 
 장르: 규범 · 수명: 거의 불변
 
-불변식은 [invariants.md](invariants.md)가 소유한다. 이 문서는 그것을 계층별 금지로 투영하고, **각 금지를 무엇이 강제하는지** 적는다. 등급 정의는 [../README.md](../README.md#강제력-사다리).
+불변식은 [invariants.md](invariants.md)가 소유한다. 이 문서는 그것을 계층별 금지로 투영하고, **각 금지를 무엇이 강제하는지** 적는다. 등급 정의는 [../README.md](README.md#강제력-사다리).
 
 ---
 
 ## 의존 방향
 
 ```text
-        ┌─────────┐
-        │ control │  아무것도 import 하지 않는다
-        └────┬────┘
+        ┌──────────────────────────┐
+        │ control                  │  아무것도 import 하지 않는다
+        │   정제 ──▶ 시나리오들      │
+        └────┬─────────────────────┘
    Snapshot  │  Decision
         ┌────┴────┐
   조립 ─┤         ├─ apply
@@ -26,6 +27,8 @@
   워커 ──→ 캐시 ──→ 조립          agent ──→ contract 만
 ```
 
+**조립은 밖이고 정제는 안이다.** 둘을 가르는 선이 곧 `Snapshot` 이다 (아래 [정제](#정제)).
+
 ### 타입은 어느 쪽이 소유하는가
 
 ```text
@@ -34,7 +37,14 @@ HostCheck · Edge · Level                            Snapshot
 *Entry · Cache · rawObservations                    Decision
                                                     ObservationPlan
                                 ◀──계획──           DirectSubscription · SubscriptionKey
+
+                    contract 소유
+                    Role · ApplyMode · Desired · Ack · RuntimeSettings
+                    ▲       ▲          ▲
+                 observe  control    agent      셋 다 import 한다
 ```
+
+**wire 에 실리고 셋이 다 쓰는 것은 `contract` 가 갖는다.** `Role` 이 그렇다 — observe 에 두면 control 이 observe 를 import 해야 하고, control 에 두면 agent 가 control 을 import 해야 한다([I-4](invariants.md#i-4-agent는-판단하지-않는다)). **셋 다 import 해도 되는 자리가 `contract` 하나뿐이다.**
 
 **observe가 control을 import한다. 반대는 없다.** 방향이 하나여야 control에 client 의존이 안 따라 들어온다.
 
@@ -64,7 +74,7 @@ SQL · RDS · k8s  ──▶  *Entry  ──조립──▶  Snapshot
 
 **데이터 계약 타입은 필요한 만큼 export한다.** `Snapshot` · `Decision` · `ObservationPlan` · `DirectSubscription` · `SubscriptionKey` — 계획이 코디네이터로 나가고 조립이 `Snapshot`을 채우므로 그것들은 밖에서 보여야 한다.
 
-> 이전 초안은 *"export 하는 것은 셋뿐"*이라고 적었다. **`Coordinator.Sync(cr, plan control.ObservationPlan)`이 이미 넷째를 요구한다** — 세 개로는 현재 API를 타입 안전하게 표현할 수 없다.
+> 이전 초안은 *"export 하는 것은 셋뿐"*이라고 적었다. **`Coordinator.Sync(plan control.ObservationPlan)`이 이미 넷째를 요구한다** — 세 개로는 현재 API를 타입 안전하게 표현할 수 없다.
 
 가르는 기준은 개수가 아니라 종류다.
 
@@ -99,7 +109,7 @@ func Decide(snap Snapshot, now time.Time) Decision
 | 자기 주기를 갖는 것 | control이 조립을 기다리게 되고 시나리오 진입이 늦어진다 | **E1** 조립은 함수 하나이고 goroutine을 만들지 않는다 |
 | 캐시 참조를 Snapshot에 담는 것 | 워커가 쓰는 동안 판단 도중 값이 바뀐다. **복사한다** | **E2** `TestDecideDoesNotMutateSnapshot` + 캐시를 조립 뒤에 변경해도 `Snapshot`이 안 바뀌는 검사 |
 
-**spec 병합과 검증은 조립이 한다.** 금지된 것은 *"지금 writer가 누구인가"* 같은 topology 판정이고, *"이 입력이 성립하는가"*는 **번역의 전제 조건**이다 ([ADR 0014](../decisions/0014-invalid-spec-is-a-fact.md)).
+**spec 병합과 검증은 조립이 한다.** 금지된 것은 *"지금 writer가 누구인가"* 같은 topology 판정이고, *"이 입력이 성립하는가"*는 **번역의 전제 조건**이다 ([ADR 0014](decisions/0014-invalid-spec-is-a-fact.md)).
 
 검증 결과는 판정이 아니라 **사실로** `Snapshot`에 담긴다 — [I-6](invariants.md#i-6-관측-실패는-에러가-아니라-사실이다)이 관측 실패를 다루는 것과 같은 모양이다. `Decide`가 그 사실을 보고 *"게시하지 않고 보고만"* 하는 `Decision`을 낸다.
 
@@ -107,16 +117,45 @@ func Decide(snap Snapshot, now time.Time) Decision
 
 ---
 
+## 정제
+
+`Snapshot`을 읽어 게이트를 한 번만 세고 이번 틱의 주도권을 정한다. **control 안이다** ([evidence.md](evidence.md)).
+
+조립과 헷갈리기 쉬워서 가르는 기준을 적어 둔다.
+
+| | 무엇을 만지나 | 어느 계층 | 그래서 |
+|---|---|---|---|
+| **조립** | 캐시와 CR | **observe** | 캐시를 아는 코드는 순수할 수 없다. `Decide` 안에 들어오면 *"같은 입력에 같은 출력"* 이 깨진다 |
+| **정제** | `Snapshot` 하나 | **control** | 게이트를 세는 것이 판정이다. 관측 계층에 두면 판정하는 곳이 둘이 된다 ([I-7](invariants.md#i-7-판단-호출은-하나다)) |
+
+**가르는 것은 이름이 아니라 인자다.** 조립은 캐시를 인자로 받고 정제는 `Snapshot` 을 받는다 — 그래서 정제는 캐시를 볼 **방법이 없다**(E1). 위 두 절의 금지가 그대로 여기에도 걸린다: 조립은 topology 판정을 못 하고, 워커는 임계값과 비교하지 못한다. **남는 자리가 정제 하나뿐이다.**
+
+| 금지 | 이유 | 강제 |
+|---|---|---|
+| 캐시·CR·시계 접근 | 순수해야 재생 테스트가 성립한다 | **E1** 인자가 `Snapshot`과 `now` 뿐이다 |
+| `evidenceSet` 을 export | runtime·apply 가 판정 재료를 만들거나 볼 수 있게 된다 | **E1** 타입이 소문자다 |
+| 시나리오가 `Snapshot` 을 보는 것 | 게이트를 각자 다시 세면 같은 틱에 모순된 게시가 나온다 | **E1** 시나리오 함수 인자에 `Snapshot` 이 없다 |
+
+---
+
 ## apply
 
-`Decision`을 실행한다. CR과 ConfigMap을 쓰는 유일한 곳이다.
+`Decision`을 실행한다. CR·ConfigMap·워크로드를 쓰는 유일한 곳이다.
+
+```text
+Decision.Workload    ->  Deployment · Service · PDB 렌더와 적용
+Decision.AgentImage  ->  그 역할의 컨테이너 이미지 patch. 맵에 없는 역할은 손대지 않는다
+Decision.Publish     ->  ConfigMap
+Decision.Status      ->  CR status
+```
 
 | 금지 | 이유 | 강제 |
 |---|---|---|
 | host 재선정 · apply mode 변경 | 정책 재판정이다 | E4 → **E2** apply가 `Decision`의 값을 그대로 쓰는지 golden |
 | 실행 순서 재결정 | Decision은 최종 상태형이다. 순서가 필요하면 step을 나눈다 | E4 |
-| **요청받지 않은 status 쓰기** | 다음 틱의 control이 자기가 시키지 않은 것을 보게 된다. 거부 보고도 `Decision`을 거친다 ([ADR 0014](../decisions/0014-invalid-spec-is-a-fact.md)) | E4 → **E2** 같은 `Decision` 2회 적용 시 두 번째가 no-op |
+| **요청받지 않은 status 쓰기** | 다음 틱의 control이 자기가 시키지 않은 것을 보게 된다. 거부 보고도 `Decision`을 거친다 ([ADR 0014](decisions/0014-invalid-spec-is-a-fact.md)) | E4 → **E2** 같은 `Decision` 2회 적용 시 두 번째가 no-op |
 | **spec 병합** | 조립이 이미 했다. 두 곳에서 병합하면 어긋난다 | E4 → **E1** 렌더 함수가 병합 전 spec 타입을 인자로 받지 않는다 |
+| **권한 없는 역할의 이미지 쓰기** | 롤아웃 중인 Deployment 를 일반 reconcile 이 되돌린다 | **E1** `Decision.AgentImage` 맵에 없는 역할은 값 자체가 없다 |
 
 ---
 
@@ -128,7 +167,7 @@ func Decide(snap Snapshot, now time.Time) Decision
 |---|---|
 | 시나리오 조건문 | E4 — 리뷰에서 본다 |
 | 다음 틱 간격을 스스로 정하는 것 | Decision이 준 숫자를 그대로 쓴다 |
-| 대장에 없는 실행 주체 등록 | **E2** [../runtime/concurrency.md](../runtime/concurrency.md) 대장 lock |
+| 대장에 없는 실행 주체 등록 | **E2** [concurrency.md](concurrency.md) 대장 lock |
 
 ---
 
@@ -152,11 +191,11 @@ func Decide(snap Snapshot, now time.Time) Decision
 
 **표시는 `Decision`의 출력이지 `Snapshot`의 입력이 아니다.** control은 표시를 만들지만 읽지 않는다 — [I-9](invariants.md#i-9-내구-상태의-의미는-하나다)가 이 비대칭으로 강제된다.
 
-**spec 검증 결과도 `Snapshot`의 필드다.** 조립이 병합하고 검증해 그 결과를 사실로 담으며, `Decide`가 그것을 보고 *"게시하지 않고 보고만"* 하는 `Decision`을 낸다 ([ADR 0014](../decisions/0014-invalid-spec-is-a-fact.md)).
+**spec 검증 결과도 `Snapshot`의 필드다.** 조립이 병합하고 검증해 그 결과를 사실로 담으며, `Decide`가 그것을 보고 *"게시하지 않고 보고만"* 하는 `Decision`을 낸다 ([ADR 0014](decisions/0014-invalid-spec-is-a-fact.md)).
 
 > **`Snapshot`에 필드를 추가하는 배치는 그 필드를 채우는 조립과, 그것을 쓰는 시나리오의 acceptance까지 함께 포함한다.**
 
-소비자만 만들고 생산자를 잊는 것이 구버전의 마지막 실사고였다 — 작동한 적 없는 안전 게이트. **E2**: 조립이 한 번도 채우지 않는 Snapshot 필드가 있으면 실패한다. 조립이 생기는 배치가 이 검사를 함께 낸다 ([../build/plan.md](../build/plan.md) B-03).
+소비자만 만들고 생산자를 잊는 것이 구버전의 마지막 실사고였다 — 작동한 적 없는 안전 게이트. **E2**: 조립이 한 번도 채우지 않는 Snapshot 필드가 있으면 실패한다. 조립이 생기는 배치가 이 검사를 함께 낸다 ([build/plan.md](build/plan.md) B-03).
 
 ---
 
@@ -164,7 +203,7 @@ func Decide(snap Snapshot, now time.Time) Decision
 
 위 절들이 *무엇을 금지하는가*를 말하고, 아래가 그 목록이다. `internal/guard`의 Go 표와 **대조된다** — 어느 한쪽에만 있으면 `TestBoundariesMatchDoc`이 실패한다.
 
-목록이 두 곳에 있는 것은 의도다. 코드에는 검사가 쓸 형태로, 문서에는 사람이 보고 **반론할 수 있게** 있어야 한다. 코드에만 두면 근거를 물을 자리가 없어진다 — 실제로 `api/v1alpha1` 금지가 그렇게 되어 주석 한 줄이 근거가 되었고, [ADR 0014](../decisions/0014-invalid-spec-is-a-fact.md)가 그 주석을 결정처럼 인용했다.
+목록이 두 곳에 있는 것은 의도다. 코드에는 검사가 쓸 형태로, 문서에는 사람이 보고 **반론할 수 있게** 있어야 한다. 코드에만 두면 근거를 물을 자리가 없어진다 — 실제로 `api/v1alpha1` 금지가 그렇게 되어 주석 한 줄이 근거가 되었고, [ADR 0014](decisions/0014-invalid-spec-is-a-fact.md)가 그 주석을 결정처럼 인용했다.
 
 우리 패키지는 모듈 접두 없이 적는다. 표준 라이브러리와 외부 모듈은 import 문에 쓰는 그대로 적는다.
 

@@ -34,7 +34,7 @@ func init() { SchemeBuilder.Register(&PgBouncerAurora{}, &PgBouncerAuroraList{})
 // PgBouncerAuroraSpec 은 원하는 상태다.
 //
 // 모든 CR 에 같은 값인 주기·타임아웃·동시성은 여기 없다. 그것들은 operator
-// 플래그다 — 클러스터마다 다른 값만 CR 필드다. docs/spec/operator.md
+// 플래그다 — 클러스터마다 다른 값만 CR 필드다. docs/operator.md
 type PgBouncerAuroraSpec struct {
 	// OperatorID 는 이 CR 을 맡을 operator 를 선언한다. operator 의
 	// --operator-id 와 일치할 때만 관리된다. 비우면 --operator-id 없이 뜬
@@ -89,7 +89,7 @@ type DiscoverySpec struct {
 // BlueGreenSpec 은 Blue/Green 감지를 켜고 끈다.
 //
 // 꺼도 전환 자체는 된다 — writer/reader 시나리오가 결국 따라간다. 다만
-// backend 연결이 끊긴 시간이 길어진다. docs/spec/bluegreen.md
+// backend 연결이 끊긴 시간이 길어진다. docs/bluegreen.md
 type BlueGreenSpec struct {
 	// Enabled 는 메타데이터 함수 수집과 Blue/Green 시나리오를 켠다.
 	//
@@ -107,7 +107,7 @@ type BlueGreenSpec struct {
 	// 유일한 장치다. 진행 중임을 관측한 동안에만 연장된다.
 	//
 	// AWS JDBC/Python wrapper 가 기본 3분을 쓴다.
-	// docs/scenarios/bluegreen.md
+	// docs/bluegreen.md
 	// +kubebuilder:default="2m"
 	SwitchTimeout metav1.Duration `json:"switchTimeout,omitempty"`
 
@@ -118,7 +118,7 @@ type BlueGreenSpec struct {
 	// 계속 멈춰 있으면 pgbouncer query_wait_timeout 에 걸려 어차피 오류가
 	// 되고 그때는 회복 경로도 없다. 실측 green 개방이 +11.2s 다.
 	// agent.selfResumeAfter 는 반드시 이 값보다 커야 한다 — 작으면 정상
-	// 전환 중에 agent 가 스스로 풀어 버린다. docs/spec/agent.md
+	// 전환 중에 agent 가 스스로 풀어 버린다. docs/agent.md
 	// +kubebuilder:default="30s"
 	SwitchResumeTimeout metav1.Duration `json:"switchResumeTimeout,omitempty"`
 
@@ -179,7 +179,7 @@ type AgentSpec struct {
 	// agent 가 topology 를 판단하는 것이 아니다. 자기가 걸어 놓은 것을
 	// 스스로 되돌리는 로컬 안전장치이며 host 를 고르지 않는다.
 	// 반드시 bluegreen.switchResumeTimeout 보다 커야 한다 — 작으면 정상
-	// 전환 중에 발동해 검증 전 트래픽을 흘려보낸다. docs/spec/agent.md
+	// 전환 중에 발동해 검증 전 트래픽을 흘려보낸다. docs/agent.md
 	// +kubebuilder:default="1m"
 	SelfResumeAfter metav1.Duration `json:"selfResumeAfter,omitempty"`
 
@@ -371,12 +371,12 @@ type ExternalDNSSpec struct {
 }
 
 // TopologyPolicySpec 은 사용자가 조절하는 health 게이트와 topology 옵션이다.
-// docs/spec/evidence.md
+// docs/evidence.md
 type TopologyPolicySpec struct {
 	// 게이트 셋은 모두 <조건>Threshold(연속 횟수)와 <조건>After(지속 시간)
 	// 한 쌍이다. 둘을 AND 로 묶는 이유는 횟수만 보면 100ms 창에서 지나치게
 	// 민감하고, 시간만 보면 단발 실패 후 시간만 흘러도 걸리기 때문이다.
-	// docs/spec/gates.md
+	// docs/gates.md
 
 	// UnhealthyThreshold 는 연속 실패 횟수다.
 	// +kubebuilder:validation:Minimum=1
@@ -433,7 +433,7 @@ type TopologyPolicySpec struct {
 }
 
 // PgBouncerAuroraStatus 는 네 갈래로 나뉜다. 가르는 기준은 "판단에 쓰이는가"
-// 이고, 그것이 이름에서 읽혀야 한다. docs/spec/crd.md
+// 이고, 그것이 이름에서 읽혀야 한다. docs/crd.md
 //
 // transition·upgrade(진행 중인 커서)와 collect(기억해 둔 관측), report(보고
 // 전용)는 각각 그 필드를 채우는 배치에서 더해진다. 소비자 없는 필드를 미리

@@ -60,13 +60,13 @@ host를 바꾸는 방법은 둘이다.
 
 **순차로 쓰면 `KILL`에 절대 도달하지 못한다.** 그래서 `KILL`은 `RELOAD` 뒤가 아니라 `PAUSE`와 **동시에** 나간다.
 
-**끊지 않기로 하면 취소가 유일한 탈출구다.** `RESUME`은 대기 중인 `PAUSE`를 대신 풀어 주지 못하므로, 예산이 끝나면 그 쿼리를 취소하고 `RELOAD`→`RESUME`으로 진행한다. 원자성만 잃고 전환은 완료된다 ([spec/agent.md](../spec/agent.md)).
+**끊지 않기로 하면 취소가 유일한 탈출구다.** `RESUME`은 대기 중인 `PAUSE`를 대신 풀어 주지 못하므로, 예산이 끝나면 그 쿼리를 취소하고 `RELOAD`→`RESUME`으로 진행한다. 원자성만 잃고 전환은 완료된다 ([agent.md](../agent.md)).
 
 대상은 `close_needed`가 아니라 **`state = 'active' AND database <> 'pgbouncer'`** 다. `PAUSE`가 이미 backend를 닫으려 하고 있으므로 `close_needed`로 걸러 봐야 빈 집합이다.
 
 > **`waiting` client는 절대 죽이지 않는다.** 그들이 `PAUSE` 뒤에서 큐에 쌓인 요청이고, **그것을 살려 새 host로 넘기는 것이 `PAUSE`의 목적 전부다.**
 
-절차·연결 풀·데드라인은 [spec/agent.md](../spec/agent.md)가 소유한다.
+절차·연결 풀·데드라인은 [agent.md](../agent.md)가 소유한다.
 
 ### `pool_mode`를 보지 않는다
 
@@ -91,7 +91,7 @@ host를 바꾸는 방법은 둘이다.
 
 ## 결과
 
-* **강제하는 것**: `spec.topologyPolicy`의 두 필드 (E1) · [scenarios/writer.md](../scenarios/writer.md)와 [scenarios/bluegreen.md](../scenarios/bluegreen.md)의 외부 동작 열 (E2)
+* **강제하는 것**: `spec.topologyPolicy`의 두 필드 (E1) · [writer.md](../writer.md)와 [bluegreen.md](../bluegreen.md)의 외부 동작 열 (E2)
 
 * **포기한 것**: agent의 조작이 단일 명령이 아니라 **4단계 절차**가 된다. `SHOW SERVERS`·`SHOW CLIENTS`를 파싱해야 하므로 contract가 "명령"이 아니라 "절차"를 담는다. 그 대가로 `pool_mode` 해석이 control 쪽에서 사라졌다
 

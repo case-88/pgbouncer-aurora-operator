@@ -34,6 +34,6 @@ reader 역할의 backend 목록을 무엇으로 채울지에는 두 갈래가 �
 
 ## 결과
 
-- **강제하는 것**: [I-11](../spec/invariants.md#i-11-reader-풀은-비지-않는다). `TestReaderPoolIsNeverEmpty`가 topology × 옵션 전 조합을 돈다
+- **강제하는 것**: [I-11](../invariants.md#i-11-reader-풀은-비지-않는다). `TestReaderPoolIsNeverEmpty`가 topology × 옵션 전 조합을 돈다
 - **포기한 것**: 읽기 트래픽을 writer로부터 완전히 격리하고 싶은 사용자는 이 operator만으로는 그렇게 할 수 없다. reader 인스턴스를 두어야 한다
 - **틀렸다는 신호**: 단일 멤버 클러스터에서 읽기 부하가 writer를 실제로 무너뜨린 사례가 나올 때. 그때는 빈 풀을 허용하는 것이 아니라, 그 상황을 운영자에게 경고하는 쪽을 먼저 본다

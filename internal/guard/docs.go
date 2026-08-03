@@ -41,13 +41,17 @@ var (
 	// 분량 상한은 없다. 장르가 섞였는지는 사람이 본다 — 자동으로 잡을 좋은
 	// 대리 지표가 없고, 크기로 강제하면 함수 스펙까지 내려가는 문서를
 	// 쪼개도록 압박한다. docs/README.md 가 이것을 E4 로 명시한다.
-	headerRe   = regexp.MustCompile(`장르:\s*\S+.*수명:`)
-	linkRe     = regexp.MustCompile(`\]\(([^)]+)\)`)
-	headingRe  = regexp.MustCompile(`^#{1,6}\s+(.*)$`)
-	slugDropRe = regexp.MustCompile("[^\\p{L}\\p{N}\\s_-]")
+	headerRe = regexp.MustCompile(`장르:\s*\S+.*수명:`)
+	linkRe   = regexp.MustCompile(`\]\(([^)]+)\)`)
+	// 텍스트가 파일명 모양인 링크. 그 이름은 대상과 같아야 한다.
+	namedLinkRe = regexp.MustCompile(`\[([^\]]*[a-z0-9-]+\.md)\]\(([^)]+)\)`)
+	headingRe   = regexp.MustCompile(`^#{1,6}\s+(.*)$`)
+	slugDropRe  = regexp.MustCompile("[^\\p{L}\\p{N}\\s_-]")
 	// 문서가 언급하는 CR 경로. 앞에 무언가.가 붙은 것은 다른 객체의 경로이므로
 	// 제외한다 — Deployment.spec.template 을 우리 CR 로 오인하지 않기 위해서다.
+	// 파일 이름(spec.go)은 CR 경로가 아니다 — 확장자로 끝나면 잡지 않는다.
 	specPathRe = regexp.MustCompile(`(?:^|[^\w.])(spec\.[a-zA-Z][a-zA-Z0-9.]*)`)
+	goFileRe   = regexp.MustCompile(`\.go$`)
 )
 
 // 헤더와 미확정 절을 요구하지 않는 문서. 각각 이유가 있다.
@@ -88,6 +92,19 @@ func CheckDocs(root string) ([]DocFinding, error) {
 
 	out := checkDocMap(docsDir, files)
 	out = append(out, checkADRIndex(docsDir, files)...)
+
+	byRel := map[string][]string{}
+	for _, path := range files {
+		rel, _ := filepath.Rel(docsDir, path)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		byRel[rel] = strings.Split(string(raw), "\n")
+	}
+	out = append(out, checkDocGo(byRel)...)
+	out = append(out, checkTickedNames(docsDir, byRel)...)
+
 	for _, path := range files {
 		rel, _ := filepath.Rel(docsDir, path)
 		raw, err := os.ReadFile(path)
@@ -100,6 +117,7 @@ func CheckDocs(root string) ([]DocFinding, error) {
 
 		out = append(out, checkShape(rel, lines, isADR)...)
 		out = append(out, checkLinks(docsDir, rel, lines, anchors)...)
+		out = append(out, checkLinkNames(rel, lines)...)
 		out = append(out, checkCRPaths(rel, lines, specPaths, mapPaths)...)
 	}
 	return out, nil
@@ -250,6 +268,31 @@ func docAnchors(files []string) (map[string]map[string]bool, error) {
 	return out, nil
 }
 
+// checkLinkNames 는 링크 텍스트가 파일명 모양일 때 그 이름이 대상과 같은지 본다.
+//
+// 대상만 검사하면 문서를 옮겼을 때 **텍스트가 옛 경로로 남는다.** 링크는 멀쩡히
+// 동작하므로 아무도 모르고, 읽는 사람만 없는 경로를 본다. 실제로 문서를 평평하게
+// 편 뒤 마흔 곳 넘게 그렇게 남아 있었다.
+func checkLinkNames(rel string, lines []string) []DocFinding {
+	var out []DocFinding
+	for i, line := range lines {
+		for _, m := range namedLinkRe.FindAllStringSubmatch(line, -1) {
+			text, target := m[1], m[2]
+			if strings.Contains(target, "://") {
+				continue
+			}
+			path := strings.SplitN(target, "#", 2)[0]
+			// 경로 그대로도, basename 도 받는다 — build/gates.md 처럼
+			// 디렉터리를 보여 주는 편이 나은 자리가 있다.
+			if text != path && text != filepath.Base(path) {
+				out = append(out, DocFinding{rel, i + 1,
+					"링크 이름 " + text + " 이 대상 " + path + " 과 다르다"})
+			}
+		}
+	}
+	return out
+}
+
 // checkLinks 는 상대 링크가 실제 파일과 앵커를 가리키는지 본다. 앵커가 빠지면
 // 링크는 조용히 문서 맨 위로 떨어진다 — 끊어진 것보다 찾기 어렵다.
 func checkLinks(docsDir, rel string, lines []string, anchors map[string]map[string]bool) []DocFinding {
@@ -295,7 +338,7 @@ func checkCRPaths(rel string, lines []string, valid, maps map[string]bool) []Doc
 	for i, line := range lines {
 		for _, m := range specPathRe.FindAllStringSubmatch(line, -1) {
 			path := strings.TrimRight(m[1], ".")
-			if valid[path] || underMap(path, maps) {
+			if valid[path] || underMap(path, maps) || goFileRe.MatchString(path) {
 				continue
 			}
 			out = append(out, DocFinding{rel, i + 1, "CRD 에 없는 경로 " + path})

@@ -4,11 +4,11 @@
 
 장르: 규범 · 수명: 거의 불변
 
-각 항목은 **현재 등급**과 **목표 등급**을 갖는다. 등급 정의는 [../README.md](../README.md#강제력-사다리). 목표 등급이 현재보다 높은 항목은 그 등급으로 올리는 것이 배치 작업의 일부다. `E4`로 남는 항목은 리뷰에서 사람이 직접 봐야 하는 목록이다.
+각 항목은 **현재 등급**과 **목표 등급**을 갖는다. 등급 정의는 [../README.md](README.md#강제력-사다리). 목표 등급이 현재보다 높은 항목은 그 등급으로 올리는 것이 배치 작업의 일부다. `E4`로 남는 항목은 리뷰에서 사람이 직접 봐야 하는 목록이다.
 
-**어느 배치가 어느 항목을 올리는지는 [../build/plan.md](../build/plan.md)가 갖는다.** 목표 등급만 적고 주인을 안 적으면 오지 않는다.
+**어느 배치가 어느 항목을 올리는지는 [build/plan.md](build/plan.md)가 갖는다.** 목표 등급만 적고 주인을 안 적으면 오지 않는다.
 
-**상태** 열: `확정` = 이대로 간다 · `미확정` = 열린 질문에 종속, 답 나오기 전 관련 코드 금지.
+**상태** 열: `확정` = 이대로 간다 · `미확정` = 그 문서의 `## 미확정` 항목에 종속, 답 나오기 전 관련 코드 금지. **지금은 전부 확정이다.**
 
 ---
 
@@ -36,7 +36,7 @@ writer는 SQL discovery가, health는 monitor가, cluster/instance 메타데이�
 
 - **거부되는 diff**: 권위가 아닌 소스로 그 사실을 확정하는 코드 — 특히 monitor 프로브로 writer를 정하는 것
 - **현재 E4** → **목표 E2**: 소스가 불일치하는 fixture에 대한 table-driven 판정 테스트
-- **정본**: [evidence.md](evidence.md) · [ADR 0003](../decisions/0003-sql-discovery-is-writer-authority.md)
+- **정본**: [evidence.md](evidence.md) · [ADR 0003](decisions/0003-sql-discovery-is-writer-authority.md)
 
 ---
 
@@ -85,7 +85,7 @@ operator가 desired와 apply mode를 정한다. agent는 실행하고 ack한다.
 실패·타임아웃·부분 관측은 Snapshot에 사실로 담고 control이 판단한다. runtime의 에러 처리는 "CR을 못 읽었다" 수준의 배관 에러만 다룬다.
 
 - **거부되는 diff**: 관측이 실패했다는 이유로 control 호출을 건너뛰는 코드
-- **현재 E4** → **목표 E1**: `Observe`가 관측 실패를 `error`로 반환하지 않게 한다. 반환 타입에 error가 없으면 건너뛸 수 없다.
+- **현재 E4** → **목표 E1**: **소스 함수**가 관측 실패를 `error` 로 반환하지 않게 한다 ([observe-worker.md](observe-worker.md)). 반환 타입에 error 가 없으면 건너뛸 수 없다.
 - 배관 에러와 관측 사실을 타입 수준에서 갈라놓는 것이 이 항목의 전부다
 
 ---
@@ -96,9 +96,9 @@ runtime은 `control.Decide` 하나만 호출한다. runtime과 apply가 control�
 
 - **거부되는 diff**: runtime이나 apply에 시나리오 조건문이 생기는 것
 - **현재 E4** → **목표 E1**: control 패키지가 `Decide`와 그 입출력 타입 외에 아무것도 export 하지 않는다. 그러면 부를 수가 없다.
-- **미확정 부분**: Decision이 실행 순서를 담는 타입 형태는 Q2
+- **실행 순서를 담는 방법은 정해졌다** — `Decision` 은 **전부 최종 상태형**이고, 순서가 필요하면 필드를 늘리는 것이 아니라 step 을 나눈다 ([control.md](control.md) · [ADR 0006](decisions/0006-phase-is-a-transition-cursor.md))
 
-> 이전 설계에는 여기에 "허용 예외"가 하나 붙어 있었다(deployment 교체 시 이전 epoch 사실 제거). **그 예외를 그대로 옮기지 않는다.** 예외가 필요했던 원인을 Q2에서 다시 본다.
+> 이전 설계에는 여기에 "허용 예외"가 하나 붙어 있었다(deployment 교체 시 이전 epoch 사실 제거). **그 예외를 옮기지 않았다.** 원인이 사라졌기 때문이다 — CR 교체는 UID 로 가리고([reconcile.md](reconcile.md)), 이전 배포의 좌표는 `deploymentIdentifier` 울타리가 막는다([crd.md](crd.md)).
 
 ---
 
@@ -119,7 +119,7 @@ phase는 **판단 입력**이다. 표시가 아니다. CR status의 값은 "다�
 - **거부되는 diff**: 표시값을 판단에 쓰는 코드. 한 값이 두 의미로 읽히는 스키마
 - **현재 E4** → **목표 E1**: `Decide`의 입력 타입에 표시값을 넣지 않는다. 없으면 쓸 방법이 없다
 - 보조 **E2**: `Started`인데 payload 없음 · 후퇴 · 한 틱 두 단계 검사
-- **정본**: [state.md](state.md) · [ADR 0006](../decisions/0006-phase-is-a-transition-cursor.md)
+- **정본**: [state.md](state.md) · [ADR 0006](decisions/0006-phase-is-a-transition-cursor.md)
 
 ---
 
@@ -132,7 +132,7 @@ phase는 **판단 입력**이다. 표시가 아니다. CR status의 값은 "다�
 - **거부되는 diff**: 근거 부재 상태에서 ConfigMap generation을 올리는 코드. last known good을 CR에 별도 저장하는 스키마
 - **주의**: 관측 **실패**(타임아웃·unreachable)는 근거가 없는 것이 아니라 unhealthy라는 **근거**다. 부재는 미관측과 stall 강등뿐이다
 - **현재 E4** → **목표 E2**: 근거 부재 fixture에서 write가 0건인지 검사
-- **정본**: [evidence.md](evidence.md) · [ADR 0005](../decisions/0005-no-evidence-no-action.md)
+- **정본**: [evidence.md](evidence.md) · [ADR 0005](decisions/0005-no-evidence-no-action.md)
 
 ---
 
@@ -145,10 +145,10 @@ phase는 **판단 입력**이다. 표시가 아니다. CR status의 값은 "다�
 - **거부되는 diff**: 어떤 topology·옵션 조합에서든 빈 reader 목록을 만들 수 있는 코드
 - **현재 E2**: `TestReaderPoolIsNeverEmpty` — topology × 옵션 전 조합
 - **health 게이트보다 우선한다.** 마지막 남은 host는 unhealthy여도 빼지 않는다 ([gates.md](gates.md))
-- **정본**: [ADR 0009](../decisions/0009-reader-pool-is-never-empty.md)
+- **정본**: [ADR 0009](decisions/0009-reader-pool-is-never-empty.md)
 
 ---
 
 ## 이 문서를 고치는 법
 
-불변식 추가·삭제는 [decisions/](../decisions/)에 ADR을 남긴다. 등급을 올리는 것(E4 → E2 등)은 ADR 없이 배치 안에서 한다 — 그건 같은 규범을 더 잘 강제하는 것이지 결정 변경이 아니다.
+불변식 추가·삭제는 [decisions/](decisions/)에 ADR을 남긴다. 등급을 올리는 것(E4 → E2 등)은 ADR 없이 배치 안에서 한다 — 그건 같은 규범을 더 잘 강제하는 것이지 결정 변경이 아니다.

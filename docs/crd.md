@@ -16,11 +16,11 @@
 
 | 갈래 | 답하는 질문 |
 |---|---|
-| `operatorID` | **누가 이 CR을 맡는가** ([ADR 0010](../decisions/0010-ownership-is-declared-not-claimed.md)) |
+| `operatorID` | **누가 이 CR을 맡는가** ([ADR 0010](decisions/0010-ownership-is-declared-not-claimed.md)) |
 | `secrets` | **무슨 자격으로 붙는가** |
 | `discovery` | **클러스터를 어떻게 찾고 붙는가** |
 | `pgbouncer` | **무엇을 배치하는가** |
-| `services` | **client가 어디로 붙는가** ([ADR 0001](../decisions/0001-fixed-two-dataplanes.md)) |
+| `services` | **client가 어디로 붙는가** ([ADR 0001](decisions/0001-fixed-two-dataplanes.md)) |
 | `topologyPolicy` | **Aurora가 변했을 때 어떻게 반응하는가** |
 | `agent` | **누가 적용하는가** |
 
@@ -41,9 +41,9 @@
 | 층 | 무엇을 정하나 | 어디서 정하나 |
 |---|---|---|
 | 관측 해석 | 프로브 결과가 언제 목록을 바꾸는가 | [gates.md](gates.md) |
-| 목록 산출 | writer를 reader 풀에 함께 넣는가 | [ADR 0009](../decisions/0009-reader-pool-is-never-empty.md) |
+| 목록 산출 | writer를 reader 풀에 함께 넣는가 | [ADR 0009](decisions/0009-reader-pool-is-never-empty.md) |
 | 전환 감지·예산 | Blue/Green을 감지하는가, 얼마를 쓰는가 | [bluegreen.md](bluegreen.md) |
-| 연결 처리 | 전환할 때 기존 연결을 끊는가 | [ADR 0013](../decisions/0013-host-change-is-two-axes.md) |
+| 연결 처리 | 전환할 때 기존 연결을 끊는가 | [ADR 0013](decisions/0013-host-change-is-two-axes.md) |
 
 네 층이 한 갈래에 있는 이유는 **전부 "변화를 어떻게 해석하고 무엇을 할 것인가"** 이기 때문이다. 운영자가 이 operator를 튜닝할 때 보는 곳이 여기 하나여야 한다.
 
@@ -61,15 +61,31 @@ health는 backend 목록에 넣고 빼는 것을, missing은 프로브 타겟으
 
 **Blue/Green 쪽 둘은 비우면 켜진 값**이라 Go에서 포인터다. failover 쪽은 기본이 꺼짐이라 `bool`이다 — Aurora가 이미 연결을 끊었으므로 또 끊으면 그 사이 재연결한 client까지 끊는다.
 
-**suspend는 Blue/Green 전용이다.** failover에는 멈출 쓰기가 남아 있지 않다. 그래서 failover는 네 메소드 중 둘만 쓴다 ([ADR 0013](../decisions/0013-host-change-is-two-axes.md)).
+**suspend는 Blue/Green 전용이다.** failover에는 멈출 쓰기가 남아 있지 않다. 그래서 failover는 네 메소드 중 둘만 쓴다 ([ADR 0013](decisions/0013-host-change-is-two-axes.md)).
 
 **`pool_mode`는 보지 않는다.** 조작을 가르는 것은 이 두 축뿐이고, control이 pgbouncer 설정을 해석하는 일은 없다.
 
-### 전환 예산은 `bluegreen`의 두 타임아웃 하나뿐이다
+### 전환 예산은 셋이다
 
-`switchTimeout`·`switchResumeTimeout`이 플래그가 아니라 CR인 이유는 스위치 소요가 워크로드마다 다르고 Aurora 콘솔에서도 스위치마다 지정하기 때문이다.
+| 필드 | 어디 | 기본 | 무엇의 상한인가 |
+|---|---|---|---|
+| `oldWriterWaitTimeout` | `topologyPolicy` | `30s` | failover 창 — 구 writer 가 돌아오기를 기다리는 시간 ([writer.md](writer.md)) |
+| `bluegreen.switchTimeout` | `topologyPolicy.bluegreen` | `2m` | Blue/Green 창 전체 ([bluegreen.md](bluegreen.md)) |
+| `bluegreen.switchResumeTimeout` | `topologyPolicy.bluegreen` | `30s` | `PAUSE` 부터 `RESUME` 까지 |
 
-**agent 쪽에 별도 예산을 두지 않는다.** `PAUSE`부터 `RESUME`까지의 상한도 이 둘에서 나온다 — 예산이 둘이면 어느 쪽이 먼저 터지는지가 설정에 좌우된다.
+**셋 다 플래그가 아니라 CR 인 이유는 클러스터마다 다르기 때문이다.** 스위치 소요는 워크로드마다 다르고 Aurora 콘솔에서도 스위치마다 지정한다. 구 writer 의 강등 재시작도 인스턴스 클래스에 따라 다르다(실측 8.8\~13.7s).
+
+`agent` 갈래에 하나 더 있다.
+
+| 필드 | 기본 | 무엇의 상한인가 |
+|---|---|---|
+| `agent.podReclaimTimeout` | `5m` | agent 가 게시를 받고도 ack 하지 않는 것을 견디는 시간 ([upgrade.md](upgrade.md)) |
+
+**이것만 유독 긴 이유는 파괴적이기 때문이다.** 넘기면 Pod 를 지운다. `switchResumeTimeout`(30s) 보다 훨씬 길어야 **정상 전환 중에 멀쩡한 Pod 를 죽이지 않는다** — suspend 세대의 ack 는 수렴이므로 여기 걸리지 않지만, 느린 `PAUSE` 가 겹치면 시계가 그만큼 밀린다.
+
+**`oldWriterWaitTimeout` 이 만료돼도 실패가 아니다.** 구 writer 를 기다리는 것을 포기하고 정상 상태로 돌아가는 것이며, reader 목록에서 새 writer 만 뺀다 ([writer.md](writer.md)).
+
+**agent 쪽에 별도 예산을 두지 않는다.** `PAUSE`부터 `RESUME`까지의 상한도 위 셋에서 나온다 — 예산이 넷이면 어느 쪽이 먼저 터지는지가 설정에 좌우된다.
 
 ---
 
@@ -179,11 +195,12 @@ Helm은 `crds/` 디렉터리를 create로 설치하므로 그대로 동작한다
 
 | | 판단 입력 | 무엇이 들어가나 | 언제 쓰나 |
 |---|---|---|---|
-| `transition` | ✅ | 진행 중인 topology 전환의 커서 | 단계가 전진할 때만 |
-| `upgrade` | ✅ | 진행 중인 agent 업그레이드의 커서 | 단계가 전진할 때만 |
-| `collect` | ✅ | 다시 얻기 느려 기억해 두는 관측 — RDS 메타데이터, B/G 매핑 | 값이 바뀔 때만 |
-| `report` | ❌ | 보고 — 현재 writer/readers, 게시된 hosts, 인스턴스 health, 담당 파드 | 값이 바뀔 때만 |
+| `transition` | ✅ | **진행 중인 전환 하나**의 커서 ([control-status.md](control-status.md)) | 단계가 전진할 때만 |
+| `collect` | ✅ | 다시 얻기 느려 기억해 두는 관측 | 값이 바뀔 때만 |
+| `report` | ❌ | 보고 — `ReportFacts` (아래) | 값이 바뀔 때만 |
 | `conditions` | ❌ | 표준 조건 배열 | 전이할 때만 |
+
+**`upgrade` 를 따로 두지 않는다.** agent 업그레이드는 **커서를 갖지 않는다** — 목표 이미지·진행 역할·수렴 여부가 전부 관측에서 나온다 ([control-status.md](control-status.md)).
 
 **`report`는 control이 읽지 않는다.** 조립이 이것을 `Snapshot`에 넣지 않으므로 control은 볼 방법이 없다(E1). 이름이 그 사실을 미리 알려 준다(E3).
 
@@ -191,14 +208,31 @@ Helm은 `crds/` 디렉터리를 create로 설치하므로 그대로 동작한다
 
 ```yaml
 transition:
-  scenario: writer      # 어느 전환인가
+  transition: WriterChange   # WriterChange | BlueGreen
   phase: Switch
-  step: Started         # Started | Done
-  since: <시각>          # 이 단계에 들어온 시각. 만료 계산의 기준
-  payload: {...}        # 재시작 후 같은 명령을 재생하는 데 필요한 것
+  step: Started              # Started | Done
+  since: <시각>               # 이 단계에 들어온 시각. 만료 계산의 기준
+  payload: {...}             # 재시작 후 같은 명령을 재생하는 데 필요한 것
 ```
 
-전환이 없으면 `transition` 자체가 없다. `upgrade`도 같은 모양이며 **두 축은 서로를 막지 않는다** ([ADR 0011](../decisions/0011-agent-upgrade-is-a-separate-axis.md)).
+**전환이 없으면 `transition` 자체가 없다.** 그리고 **동시에 둘이 열리지 않는다** — 주도권이 하나이므로 커서도 하나다 ([ADR 0015](decisions/0015-judgment-has-a-priority.md)).
+
+### `collect` 가 담는 것
+
+```yaml
+collect:
+  rds:
+    observedAt: <시각>
+    cluster: {...}        # 이 CR 의 클러스터 하나
+    instances: {...}
+  blueGreen:
+    deploymentIdentifier: bgd-xxxx   # 이 값이 울타리다
+    targetMembers: [...]             # green 멤버 목록
+```
+
+**둘 다 다시 얻는 데 오래 걸린다.** RDS 는 5분 주기이고, green 멤버 목록은 창 중에 재시작하면 **다시 discovery 를 도는 시간이 곧 전환을 놓치는 시간**이다 ([bluegreen.md](bluegreen.md)).
+
+**`deploymentIdentifier` 로 울타리를 친다** — 이전 배포의 좌표를 이번 전환에 쓰지 않는다.
 
 ### 시각은 전부 "마지막 변경 시각"이다
 
@@ -206,9 +240,69 @@ transition:
 
 ---
 
+## condition 과 report
+
+### `Type` 은 다섯이다
+
+| `Type` | 참일 때 | 거짓일 때의 `Reason` |
+|---|---|---|
+| `Ready` | 게시가 관측과 일치한다 | `PendingAck` · `EvidenceUnknown` · `NoCommonContract` |
+| `SpecAccepted` | 병합·검증을 통과했다 | `SpecRejected` — 거절 목록이 `message` 에 들어간다 |
+| `AgentCompatible` | 살아 있는 agent 전부와 공통 contract 가 있다 | `NoCommonContract` |
+| `ReaderFallback` | reader 풀에 writer 가 들어가 있다 | `FallbackInactive` |
+| `Transitioning` | 전환 커서가 열려 있다 | `Stable` |
+
+**`Type` 이 상태이고 `Reason` 이 이유다.** `Reason` 을 `Type` 으로 만들면 조건이 무한히 는다.
+
+### 판정 근거가 갈릴 때의 `Reason`
+
+| `Reason` | 무엇을 뜻하나 |
+|---|---|
+| `EvidenceConflict` | 소스가 서로 다르게 말한다 ([evidence.md](evidence.md)) |
+| `EvidenceUnknown` | 근거가 부족해 판단하지 않았다 ([I-10](invariants.md#i-10-근거가-부족하면-판단하지-않는다)) |
+| `PendingAck` | 게시했고 수렴을 기다린다 |
+| `NoCommonContract` | freeze 중이다 ([contract.md](contract.md)) |
+| `SpecRejected` | 검증에서 거절됐다 ([workload.md](workload.md)) |
+
+**전환 중의 `Reason` 은 전환 이름을 쓴다** — `WriterChange` · `BlueGreen` · `AgentUpgrade` ([control-status.md](control-status.md)).
+
+### `report` 는 표시 전용이다
+
+```go
+// ReportFacts 는 control 이 만들기만 하고 읽지 못한다 (I-9, E1).
+type ReportFacts struct {
+    Writer       string            // 지금 writer 라고 판정한 것
+    Readers      []string          // 게시 순서 그대로
+    Published    map[Role][]string // 실제로 ConfigMap 에 나가 있는 것
+    Health       map[string]string // 인스턴스 -> healthy · unhealthy · unknown
+    AckedPods    map[Role][]string // 게시 generation 에 수렴한 Pod
+    Gate         Gate              // 이번 틱에 무엇이 나갈 수 있었나 ([gates.md](gates.md))
+    LastObserved time.Time
+}
+```
+
+**`Writer` 와 `Published` 를 나눈 이유**는 *"판정은 바뀌었는데 아직 안 나갔다"* 를 보여 주기 위해서다. 하나로 합치면 그 구간이 안 보인다.
+
+**`Gate` 가 여기 있어야 그 구간에 이유가 붙는다.** 둘이 다른데 게이트가 `Open` 이면 *"아직 수렴 중"* 이고, `Closed` 면 *"쓰기가 막혀 있다"* 다 — **같은 화면이 전혀 다른 뜻이 되므로 사유 없이는 운영자가 구별할 수 없다.**
+
+## CRD 스키마로 올리는 검증
+
+**표현할 수 있는 것은 전부 올린다.** 올리면 **저장 자체가 막히므로** 사용자가 `kubectl apply` 에서 바로 안다 — 우리가 나중에 condition 으로 알리는 것보다 낫다.
+
+| 규칙 | 어떻게 |
+|---|---|
+| `strategy.type` 은 `RollingUpdate` 만 | `+kubebuilder:validation:Enum` |
+| `replicas >= 1` | `Minimum=1` |
+| `terminationGracePeriodSeconds >= 0` | `Minimum=0` |
+| `listen_port` 1~65535 | `Minimum` · `Maximum` |
+| `unix_socket_mode` 네 자리 8진수 | `Pattern` |
+| PDB 의 `minAvailable`/`maxUnavailable` 정확히 하나 | CEL |
+| `selfResumeAfter > switchResumeTimeout` | CEL ([agent.md](agent.md)) |
+
+**나머지는 CEL 로도 안 된다.** 이름 중복·경로 겹침·operator 소유 이름 같은 것은 **우리 상수 목록을 알아야 판정되므로** 코드에서 본다 ([workload.md](workload.md)).
+
+---
+
 ## 미확정
 
-- **어느 규칙을 ②③으로 올릴 것인가** — `strategy.type`(Enum) · `replicas`(Minimum) · PDB 배타(CEL) · `selfResumeAfter > switchResumeTimeout`(CEL)이 후보다. 올리면 저장 자체가 막히므로 ④의 알림 문제를 겪지 않는다. **`agent.md`의 교차 검증 항목이 이 항목의 일부다**
-- **거부 condition의 `Type`·`Reason` 문자열** — ④를 어떻게 다루는지는 [ADR 0014](../decisions/0014-invalid-spec-is-a-fact.md)가 닫았다. 관측 부족과 구별되는 표시여야 하고, 정확한 값은 `conditions`를 쓰는 배치에서 정한다
-- **`payload`의 필드** — 각 시나리오 배치에서 정한다. 지금 정하면 추측이다
-- **`status`의 네 갈래가 아직 타입에 없다** — 지금은 `observedGeneration`과 `conditions`뿐이고, 각 갈래는 그것을 채우는 배치에서 더한다. 소비자 없는 필드를 미리 만들지 않는다
+*(없음)*

@@ -1,0 +1,564 @@
+# control — 판단
+
+**이 문서가 답하는 질문**: 틱 하나가 무엇을 받아 무엇을 내놓는가.
+
+장르: 설계 · 수명: 리팩터링 시
+
+대응: `internal/control/`
+
+시나리오별 규칙은 각 시나리오 문서가, 게이트 임계값은 [gates.md](gates.md)가, 무엇이 남는지는 [state.md](state.md)가 정한다. 이 문서는 **판단의 입출력 모양**만 다룬다.
+
+---
+
+## 입구는 하나다
+
+```go
+func Decide(snap Snapshot, now time.Time) Decision
+```
+
+시계도, 네트워크도, Kubernetes도 없다. 같은 입력에 항상 같은 출력이 나온다 ([ADR 0008](decisions/0008-control-boundary-is-a-signature.md), E1).
+
+`Decide` · `Snapshot` · `Decision` 셋만 export한다. 시나리오 판정 함수가 소문자이므로 runtime이나 apply가 그것을 부를 **방법이 없다** ([boundaries.md](boundaries.md)).
+
+## `Snapshot` — 조립이 복사해 넣는 것
+
+```go
+// Snapshot 은 캐시와 CR 의 값 복사본이다. 틱 내내 바뀌지 않는다.
+// 필드는 전부 control 소유 타입이다 — observe 타입이 여기 들어오면
+// control 이 observe 를 import 하게 되고 방향이 뒤집힌다 (E1).
+type Snapshot struct {
+    Spec    SpecFacts      // 병합·검증까지 끝난 사용자 spec
+    Cursor  CursorFacts    // CR status 에서 읽은 커서. 내구 상태
+    Cadence CadenceFacts   // 주기와 예산. 아래
+
+    Topology map[Lane]*TopologyFacts // discovery 결과
+    Probes   []ProbeFacts            // 구독 하나에 하나
+    BlueGreenMetadata *BlueGreenMetadataFacts // 함수 결과. green 우선으로 고른 하나
+    RDS       *RDSFacts  // 이 CR 의 RDS 관측
+    RDSTicket *RDSTicket // 쏘고 답을 기다리는 중이면 non-nil. 그동안 다시 안 쏜다
+    Kube     *KubeFacts              // 워크로드·게시물·manager
+    Resolve  map[string]ResolvedName // 이름 -> 지금 그 이름이 가리키는 IP
+
+    UpgradeWindowOpen bool // 벽시계 스케줄러가 준 허가 edge
+}
+```
+
+**`nil` 은 미관측이다.** zero 값을 쓰면 *"관측했고 결과가 비었다"* 와 구별되지 않는다 ([observe-cache.md](observe-cache.md)).
+
+### `now` 는 여기 없다
+
+`Decide(snap, now)` 가 따로 받는다. **넣으면 `Snapshot` 하나로 두 번 판단할 때 시각이 따라와** *"같은 입력에 같은 출력"* 이 시각까지 포함한 말이 된다 — 재생 테스트가 시각을 손대지 못한다.
+
+### 주기가 왜 입력인가
+
+```go
+type CadenceFacts struct {
+    Discovery, Monitor time.Duration // 지금 모드의 값
+    StableTick, FastTick time.Duration
+    SwitchTimeout, SwitchResumeTimeout time.Duration
+    SelfResumeAfter time.Duration
+}
+```
+
+control 이 *"이 관측이 낡았는가"* 를 판정하려면 **정상 주기를 알아야 한다.** 밖에서 읽으면 순수성이 깨지므로 인자로 들어온다.
+
+### 번역 — 관측 타입에서 무엇을 버리는가
+
+**전부 옮기면 번역이 이름만 바꾸는 일이 된다.** 판정에 안 쓰는 필드를 빼는 것이 이 경계의 값이다.
+
+```go
+// 아래 축 넷은 control 이 소유한다. 계획에 실려 나가거나 판정이 값을 비교하므로
+// observe 에 두면 control 이 observe 를 import 하게 된다 ([boundaries.md](boundaries.md)).
+type Lane string
+type Coordinate string
+type ObservationSource string
+type SwitchStatus string      // Blue/Green 함수의 상태 어휘
+type DeploymentStatus string  // RDS 배포의 상태 어휘. 위와 다른 타입이다 (E1)
+type RDSOutcome string
+
+const (
+    LaneSource Lane = "source" // 지금 쓰는 클러스터
+    LaneTarget Lane = "target" // Blue/Green 전환 대상
+
+    CoordEndpoint Coordinate = "endpoint" // 인스턴스 엔드포인트 이름
+    CoordIP       Coordinate = "ip"       // 그 이름이 가리키던 IP
+
+    SourceLive   ObservationSource = "live"
+    SourceCached ObservationSource = "cached"
+)
+
+type TopologyFacts struct {
+    Checked    bool
+    From       contract.Role // writer | reader 엔드포인트 중 어느 쪽이 답했나
+    ObservedAt time.Time
+    Source     ObservationSource // live | cached
+    Writer     string
+    Readers    []string
+    Endpoints  map[string]string
+    Port       int32
+}
+
+type ProbeFacts struct {
+    Key        SubscriptionKey
+    Reachable  bool
+    ReadOnly   bool
+    InRecovery bool
+    Identity   string
+    Since      time.Time   // 이 상태가 시작된 시각
+    Count      int         // 연속 관측 수
+    Edges      []EdgeFacts // ReadOnly 전이 판정용
+    StartedAt  time.Time
+    ObservedAt time.Time
+}
+
+// EdgeFacts 는 전이 판정에 쓰는 것만 남긴 샘플이다.
+// observe 의 `Edge` 는 `HostCheck` 를 통째로 나르지만(디버깅), 판정이 보는 것은 다섯뿐이다.
+type EdgeFacts struct {
+    Seq       uint64 // 구독별 순번. "여기까지 봤다" 를 말하는 단위
+    At        time.Time
+    Reachable bool
+    ReadOnly  bool
+    Identity  string // 그 샘플에 답한 인스턴스. 아래
+}
+
+// **`Identity` 를 버리지 않는 이유는 자르는 주체가 control 이기 때문이다.**
+// 캐시는 대상이 바뀌어도 버퍼를 비우지 않고 *"섞이는 것이 걱정이면 읽을 때
+// 끊는다"* 로 미룬다 ([observe-probe.md](observe-probe.md)). 읽는 쪽이 control
+// 이므로 자를 재료를 여기서 잃으면 그 규칙이 성립하지 않는다.
+
+type BlueGreenMetadataFacts struct {
+    Checked    bool
+    Capable    bool
+    Status     SwitchStatus
+    TargetEndpoint string
+    TargetPort     int32
+    ObservedAt time.Time
+}
+
+type RDSFacts struct {
+    Outcome    RDSOutcome
+    ObservedAt time.Time
+    FromCache  bool
+    Cluster    *ClusterFacts             // 이 CR 의 것 하나
+    Instances  map[string]InstanceFacts  // 그 클러스터의 멤버만
+    BlueGreen  *BlueGreenDeploymentFacts // 이 CR 의 것 하나
+}
+
+type ClusterFacts struct {
+    Identifier     string
+    WriterEndpoint string
+    ReaderEndpoint string
+    Port           int32
+    Writer         string   // IsClusterWriter 인 멤버
+    Members        []string // 정렬된다
+}
+
+// InstanceFacts 는 판정이 쓰는 것만 남긴다 — RDS 가 주는 상태 값은 수십 개인데
+// 우리가 아는 것은 `deleting` 하나뿐이므로 문자열을 나르지 않고 접어서 든다.
+type InstanceFacts struct {
+    Deleting bool
+    Endpoint string
+    Port     int32
+    AZ       string // zone aware 가 읽는다 ([reader.md](reader.md)). 지금은 소비자가 없다
+}
+
+type BlueGreenDeploymentFacts struct {
+    Checked                 bool
+    Exists                  bool // Checked=true 일 때만 사실이다
+    DeploymentIdentifier    string
+    TargetClusterIdentifier string
+    TargetWriterEndpoint    string
+    TargetReaderEndpoint    string
+    TargetPort              int32
+    Status                  DeploymentStatus
+    Partial                 bool // 그림이 덜 맞춰졌다
+}
+
+type KubeFacts struct {
+    ObservedAt time.Time
+    Pods       map[Role][]PodFacts
+    Deployment map[Role]DeploymentFacts
+    Published  map[Role]PublishedFacts
+    Manager    ManagerFacts
+}
+
+type PodFacts struct {
+    Name      string
+    UID       string // 회수는 UID 로 지운다 ([upgrade.md](upgrade.md))
+    Ready     bool
+    Deleting  bool
+    CreatedAt time.Time
+    HasAck    bool
+    Ack       contract.Ack
+}
+
+type DeploymentFacts struct {
+    Exists             bool
+    DesiredReplicas    int32
+    ReadyReplicas      int32
+    Generation         int64
+    ObservedGeneration int64
+    AgentInitImage     string
+    AgentSidecarImage  string
+}
+
+type PublishedFacts struct {
+    Exists      bool
+    HasDesired  bool
+    Desired     contract.Desired
+    PublishedAt time.Time // 없으면 zero — 그 역할의 회수를 통째로 건너뛴다
+}
+
+type ManagerFacts struct {
+    Observed       bool
+    Ready          bool
+    Image          string
+    LatestRevision bool
+}
+```
+
+**무엇을 버렸는지가 이 절의 요점이다.**
+
+| 버린 것 | 왜 |
+| --- | --- |
+| `DiscoveryEntry.Rows` | 원본 행이다. **판정은 이미 끝났고** 설명은 표시의 일이다 |
+| `Err` 문자열 전부 | 조회가 실패했다는 사실은 `Checked=false` 가 이미 나른다 ([observe.md](observe.md)). 문자열은 사람이 볼 것이다 |
+| `Latency` · `DialedIP` | 운영 표시다. 판정이 쓰지 않는다 |
+| `RDSInstance.DBI` · `Class` | 감사용이다 ([observe-rds.md](observe-rds.md)). **`AZ` 는 남긴다** — zone aware 가 읽을 값이다 |
+| `RDSInstance.Status` 문자열 | 아는 값이 `deleting` 하나뿐이라 `bool` 로 접는다 |
+| `BlueGreenSwitchoverRelation` | 쌍은 라우팅에 쓰지 않는다 ([bluegreen.md](bluegreen.md)) |
+| `Level` · `HostCheck` | `ProbeFacts` 가 `Since`·`Count` 를 평평하게 들고, 엣지는 넷만 남긴다 |
+| `DeploymentObservation` 의 `UpdatedReplicas`·`AvailableReplicas` | 수렴 판정은 `ObservedGeneration` 과 ack 가 한다 |
+| `ManagerObservation.Err` | 실패 여부는 `Observed=false` 가 나른다 |
+
+**버린 것은 전부 `report` 로 간다** — 사람이 볼 자리는 있어야 한다 ([crd.md](crd.md)).
+
+### 번역 타입이 관측 타입을 재사용하지 않는다
+
+**이름이 비슷해도 다른 타입이다.** `RDSInstance`(observe) 와 `InstanceFacts`(control) 는 필드가 다르고, `Edge` 와 `EdgeFacts` 도 다르다.
+
+재사용하면 **위 표가 거짓말이 된다** — 버린다고 적어 놓고 구조체를 그대로 넘기면 아무것도 안 버린 것이다. 그리고 control 이 observe 를 import 하게 되어 방향이 뒤집힌다 ([boundaries.md](boundaries.md), E1).
+
+**축 타입(`Lane`·`Coordinate`·`SwitchStatus`·`DeploymentStatus`·`RDSOutcome`)은 control 이 소유하고 observe 가 그것을 쓴다.** 판정이 값을 비교하는 것들이고, 계획에 실려 나가는 것도 있다 — `SubscriptionKey` 를 control 이 갖는 것과 같은 이유다.
+
+### 표시값은 들어오지 않는다 — E1
+
+`status.report` 는 **조립이 `Snapshot` 에 넣지 않는다.** 그러므로 control 은 그것을 볼 방법이 없다 ([crd.md](crd.md)의 `report`).
+
+강제를 *"`Decision` 에서 빼는 것"* 이 아니라 **`Snapshot` 에 안 넣는 것**으로 하는 이유는, 빼는 쪽은 나중에 누가 다시 넣을 수 있지만 **없는 것은 읽을 수가 없기** 때문이다.
+
+## 틱 하나는 정제부터 시작한다
+
+```text
+Snapshot
+   │
+   ▼  evidence(snap, now)          1차 정제 — 순수
+evidenceSet
+   │
+   ▼  어느 시나리오가 주도권을 갖는가
+   │
+   ▼  writer · reader · bluegreen · upgrade
+Decision
+```
+
+**정제는 [evidence.md](evidence.md)가 갖는다** — `evidenceSet` 과 그 안의 타입 전부, 게이트를 한 번만 세는 이유, 주도권, monitor 거부권이 거기 있다. 이 문서는 그 앞뒤 — `Decide` 의 입출력 모양 — 만 다룬다.
+
+**여기서 알아야 할 것은 하나다.** 시나리오 판정 함수는 `Snapshot` 을 인자로 받지 않는다.
+
+```go
+func decideWriter(ev evidenceSet, cur *cursor, now time.Time) ...
+```
+
+**빼는 것이 강제 장치다** — 원시 관측을 볼 방법이 없으면 게이트를 다시 셀 방법도 없다 (E1).
+
+---
+
+## `Decision` — 이 틱에 무엇을 할 것인가
+
+```go
+type Decision struct {
+    Workload    *WorkloadIntent      // Deployment · Service · PDB. nil 이면 안 건드린다
+    AgentImage  map[Role]AgentImages // 이미지 쓰기 권한을 받은 역할만
+    Reclaim     []Reclaim            // 지울 Pod. 비어 있으면 아무것도 안 지운다
+    Publish     map[Role]Publication // backend host. 역할마다 하나
+    Status      StatusWrite          // CR 에 쓸 것 — 커서와 표시
+    Observation ObservationPlan      // 워커 집합이 이래야 한다
+    RDS         *RDSRequest          // nil 이면 이 틱에 안 쏜다
+    Gate        Gate                 // 이번 틱에 무엇이 나갔나 (gates.md)
+    NextTick    time.Duration        // 다음 틱까지
+}
+
+// WorkloadIntent 는 이 CR 의 워크로드가 이래야 한다는 최종 상태다.
+// 병합·검증이 끝난 spec 을 그대로 나른다 — apply 는 다시 병합하지 않는다
+// ([boundaries.md](boundaries.md)).
+type WorkloadIntent struct {
+    Spec SpecFacts
+}
+
+// AgentImages 는 그 역할의 컨테이너 이미지 둘이다.
+type AgentImages struct {
+    Init    string
+    Sidecar string
+}
+
+// Reclaim 은 지울 Pod 하나다. 안전 규칙은 [upgrade.md](upgrade.md)가 갖는다.
+type Reclaim struct {
+    Role Role
+    Name string // 로그와 표시용
+    UID  string // **이것이 여전히 맞을 때만 지운다** — 같은 이름의 교체 Pod 를 죽이지 않는다
+}
+
+// Publication 하나가 ConfigMap 하나가 된다.
+type Publication struct {
+    Generation int64      // control 이 매긴다. 단조 증가
+    Hosts      []string   // 순서가 의미다 — load_balance_hosts 가 이 순서를 본다
+    Port       int32
+    Mode       ApplyMode  // 메소드 넷 + resume
+    SkipReloadAfter int64 // 0 이면 없음. contract.md 의 선택 필드
+}
+
+// StatusWrite 는 CR 에 쓸 것 전부다. 커서와 표시가 한 쓰기에 담긴다.
+type StatusWrite struct {
+    Cursor CursorFacts  // 다음 틱의 판단 입력
+    Report ReportFacts  // 사람이 보는 것. control 은 만들기만 하고 읽지 못한다
+}
+
+// RDSRequest 는 "이 근거가 필요하다" 다. API 체인을 control 이 알지 않는다.
+type RDSRequest struct {
+    Kind    EvidenceKind
+    Cluster string
+}
+
+// EvidenceKind 는 셋이다. 전부 "관측만으로는 구별이 안 되는" 자리다
+// ([observe-rds.md](observe-rds.md)).
+type EvidenceKind string
+
+const (
+    // blue writer 쓰기 잠김이 스위치인가 다른 이유인가
+    EvidenceBlueGreenStart EvidenceKind = "BlueGreenStart"
+    // 메타데이터 함수가 없을 때 전환이 끝났는가
+    EvidenceBlueGreenEnd   EvidenceKind = "BlueGreenEnd"
+    // failover 창의 old writer 가 재시작인가 삭제인가
+    EvidenceWriterDeleted  EvidenceKind = "WriterDeleted"
+)
+```
+
+**전부 최종 상태형이다.** 실행 순서가 필요하면 필드를 늘리는 것이 아니라 step 을 나눈다 ([ADR 0006](decisions/0006-phase-is-a-transition-cursor.md)).
+
+### 워크로드와 게시가 다른 필드인 이유
+
+**`Publication` 하나는 ConfigMap 하나가 되고 워크로드는 Deployment·Service·PDB 가 된다.** 축이 셋 다 다르다.
+
+```text
+              무엇이 입력인가        언제 바뀌나            게이트가 어떻게 막나
+워크로드       spec 만              spec 이 바뀔 때만       Closed 에서만 막힌다
+agent 이미지   upgrade 판정         campaign 중에만        AgentImageOnly 는 통과시킨다
+게시          관측 + 시나리오       topology 가 바뀔 때마다  Closed · AgentImageOnly 둘 다 막는다
+```
+
+**워크로드는 관측을 기다리지 않는다.** `spec.pgbouncer` 만 보면 만들 수 있고, 오히려 **Deployment 가 먼저 떠야 agent 가 붙고 ack 가 나온다.** CR 을 갓 만들어 discovery 결과가 아직 없는 틱에도 워크로드는 나간다 — 그때 `Publish` 는 비어 있고 그것이 정상이다 ([I-10](invariants.md#i-10-근거가-부족하면-판단하지-않는다)).
+
+**시나리오가 만들지 않는다.** `writer.go`·`reader.go` 는 topology 판정이고 워크로드는 spec 의 함수다. 축이 다르므로 `Decide` 안의 별도 자리에서 만든다 — 시나리오에 넣으면 **topology 가 안 바뀌었다는 이유로 워크로드가 안 만들어진다.**
+
+### 회수는 이름이 아니라 UID 로 나간다
+
+**`Name` 만 보내면 그 사이에 교체된 Pod 를 죽인다.** apply 는 `UID` 가 여전히 맞을 때만 삭제하고, 안 맞으면 조용히 건너뛴다 — 그 Pod 는 이미 우리가 지우려던 것이 아니다.
+
+`Name` 을 함께 싣는 이유는 **로그와 표시가 UID 만으로는 읽히지 않기 때문**이다. 판정에는 쓰지 않는다.
+
+### `AgentImage` 가 맵이고 비어 있을 수 있다
+
+**관측된 이미지는 연속성 사실이지 쓰기 권한이 아니다** ([upgrade.md](upgrade.md)).
+
+```text
+campaign 이 지금 고른 역할   ->  그 역할만 맵에 담는다
+그 외                      ->  맵에 없다. apply 가 현재 값을 보존한다
+```
+
+**맵에 없는 것과 빈 문자열이 다르다.** 빈 문자열을 담으면 apply 가 그것을 *"이미지를 지워라"* 로 읽고, 그러면 롤아웃 중인 Deployment 를 일반 reconcile 이 되돌린다.
+
+### 억제는 필드를 비우는 것이다
+
+```text
+Open             전부 나간다
+AgentImageOnly   Workload = nil · Publish 비움 · Reclaim 비움.  AgentImage 만 남는다
+Closed           넷 다 비운다
+```
+
+**게이트가 값을 고치지 않고 지운다.** 고치면 *"판정은 이랬는데 저렇게 나갔다"* 를 표시가 설명할 수 없다 ([gates.md](gates.md)).
+
+**`Gate` 는 판정이 아니라 기록이다.** 억제는 `Decide` 안에서 이미 적용되어 나가므로 apply 는 이 값을 보지 않는다 — 그것이 여기 있는 이유는 *"왜 이번 틱에 아무것도 안 나갔나"* 를 표시가 답할 수 있어야 하기 때문이다 ([gates.md](gates.md)).
+
+### `Publish` 가 비면 게시하지 않는다
+
+**빈 목록을 게시하는 것과 게시하지 않는 것은 다르다.** 근거가 부족하면 후자다 — 맵에 그 역할이 없으면 apply 가 그 ConfigMap 을 건드리지 않는다 ([I-10](invariants.md#i-10-근거가-부족하면-판단하지-않는다)).
+
+`Hosts` 가 빈 슬라이스인 `Publication` 은 **만들지 않는다.** 만들 수 있게 두면 *"근거가 없어서"* 와 *"정말 비었다"* 가 같은 모양이 된다.
+
+### 커서와 표시가 한 쓰기다
+
+`StatusWrite` 가 둘을 함께 담는 이유는 **control 이 판단에 실제로 쓴 근거를 커서 커밋과 같은 쓰기에 담기 위해서**다 ([concurrency.md](concurrency.md)). 따로 쓰면 근거와 결정의 시점이 어긋나 *"왜 이때 바뀌었는지"* 를 설명하지 못한다.
+
+**`ReportFacts` 는 `Snapshot` 에 없다.** 만들기만 하고 읽지 못하는 것이 I-9 의 E1 이다.
+
+---
+
+## 관측 계획은 control이 만든다
+
+```go
+// ObservationPlan 은 "워커 집합이 이래야 한다" 는 최종 상태다.
+// control 이 소유하고 observe 가 읽는다 ([ADR 0017](decisions/0017-control-exports-are-four.md)).
+type ObservationPlan struct {
+    SourceDiscovery bool                // blue 쪽 discovery 를 돌릴 것인가
+    TargetDiscovery *TargetDiscovery    // green 쪽 — nil 이면 안 돈다
+    BlueGreenMetadataFunc bool          // Blue/Green 메타데이터 함수를 돌릴 것인가
+    Direct          []DirectSubscription
+    Cadence         time.Duration       // 이 CR 의 모드에서 나온 값 하나
+}
+
+type TargetDiscovery struct {
+    Endpoint string // green 클러스터 엔드포인트
+    Port     int32
+}
+
+// SubscriptionKey 는 의미만 담는다. CR 은 코디네이터가 붙인다
+// ([observe-cache.md](observe-cache.md)).
+type SubscriptionKey struct {
+    Lane       Lane
+    Member     string
+    Coordinate Coordinate
+}
+
+type DirectSubscription struct {
+    Key              SubscriptionKey
+    Endpoint         string // 어디로 붙나 — 이름이든 IP 든
+    Port             int32
+    ExpectedIdentity string // 이 인스턴스가 답해야 한다. 프로브 대상은 늘 인스턴스라 비지 않는다
+}
+
+// ResolvedName 은 이름 하나가 지금 가리키는 곳이다.
+type ResolvedName struct {
+    IP string
+    At time.Time
+}
+```
+
+**`Cadence` 가 구독마다가 아니라 계획에 하나 있다.** 가속은 CR 단위이기 때문이다 ([operator.md](operator.md)).
+
+코디네이터는 스스로 무엇을 볼지 정하지 않는다. **`Decision`에 실려 오는 계획을 받아 실행한다.**
+
+### 계획을 만드는 것은 관측하는 것이 아니다
+
+> **틱 안에서 discovery도 프로브도 돌지 않는다.** `Decide`는 캐시 복사본만 보고 계획을 **계산**한다.
+
+```text
+틱 N    조립 (캐시 복사)  →  Decide (순수 계산)  →  Sync (워커 켬·끔)
+                                                      │
+틱 N+k  ◀───────── 새 워커의 첫 결과가 캐시에 ─────────┘
+```
+
+`Sync`는 goroutine을 켜고 끄기만 하고 결과를 기다리지 않는다. **반환값이 없는 것이 그 강제다** — 돌려줄 것이 있으면 그것을 기다리게 된다 (E1). 새로 켠 구독의 첫 관측은 자연히 **다음 틱 이후**에 반영된다.
+
+**RDS immediate 도 같다** — 쏘기만 하고 기다리지 않으므로 답은 다음 틱의 조립이 읽는다 ([ADR 0020](decisions/0020-rds-immediate-is-asynchronous.md)). immediate 이 드물어야 하는 이유는 틱을 막아서가 아니라 **토큰 예산을 나눠 쓰기 때문**이다 ([ADR 0007](decisions/0007-rds-central-worker-token-bucket.md)).
+
+### RDS immediate은 틱을 넘긴다
+
+`Decide`는 RDS를 부르지 않는다. *"이 근거가 필요하다"*를 `Decision.RDS`에 담아 내놓고 호출은 runtime이 한다.
+
+**답을 그 틱에 쓰지는 못한다.** 호출이 끝나면 결과는 캐시로 들어가고([ADR 0007](decisions/0007-rds-central-worker-token-bucket.md)), 그것을 읽는 것은 다음 틱의 조립이다.
+
+```text
+틱 N    조립 → Decide → 커서 커밋 → 게시 → Sync → RDS 쏨 → 끝
+                        (CR 쓰기)          (가속)  (안 기다림)
+                                                   답은 캐시로
+
+틱 N+1  조립(캐시에 답 있음) → Decide → 게시
+```
+
+순서에 이유가 있다.
+
+- **커서 커밋이 호출보다 먼저다.** CR 쓰기가 stale `resourceVersion`으로 막히면 호출도 하지 않는다. 낡은 판단으로 API 예산을 태우지 않는다 ([state.md](state.md))
+- **`Sync`가 호출보다 먼저다.** 가속을 먼저 반영해야 그 1초 동안 monitor가 짧은 주기로 수집한다. 뒤에 두면 1초를 버린다
+- **호출이 마지막이다.** 이 틱에 더 할 일이 없다
+
+### 커서가 주도권을 넘긴다
+
+틱을 넘기므로 다음 틱이 **자기가 무엇을 묻고 있었는지** 알아야 한다. 근거에서 다시 유도하게 두면 정제가 *"blue writer 쓰기가 잠겼던 상황이 지금도 성립하는가"*를 매번 재구성하고, 그 사이 관측이 흔들리면 **주도권이 다른 시나리오로 넘어간다** ([ADR 0015](decisions/0015-judgment-has-a-priority.md)).
+
+그래서 호출 전에 `Suspect` 커서를 커밋한다. 다음 틱의 정제는 그 커서를 읽고 같은 시나리오에 주도권을 준다.
+
+| `Suspect`가 넘기는 것 | |
+|---|---|
+| 주도권 | 다음 틱이 Blue/Green 경로를 이어받는다 |
+| 가속 | 100ms 틱을 유지한다 |
+| `since` | 만료 시계의 기준 |
+
+게시하지 않으므로 **취소할 수 있다** ([state.md](state.md)). 답이 오지 않거나 스위치가 아니었으면 커서를 버린다.
+
+**`Sync`를 부르는 것은 runtime이고 틱의 마지막이다** ([concurrency.md](concurrency.md)). 워커는 프로세스 내부 자원이고 대장이 그것을 소유한다 — apply는 클러스터 바깥 상태(CR·ConfigMap)를 쓰는 곳이라 종류가 다르다.
+
+**커서를 커밋하지 못한 판단으로 워커를 움직이지 않는다.** 그러면 다음 틱이 **자기가 시작한 적 없는 관측**을 보게 된다. 계획이 최종 상태형이므로 한 틱 늦어도 다음 틱이 같은 계획을 다시 낸다.
+
+### 계획이 판정인 이유
+
+계획을 만드는 데 필요한 것이 전부 판정이기 때문이다.
+
+| 계획이 정하는 것 | 근거 | 누구의 판정인가 |
+|---|---|---|
+| 어떤 멤버를 보는가 | 타겟 지도 | missing 게이트 |
+| 어느 좌표로 보는가 | IP가 닿는가 | 주소 health |
+| 얼마나 자주 보는가 | 지금 어떤 창인가 | phase |
+
+관측 계층에 두면 이 셋을 거기서 **다시** 판정하게 되고, 판정이 두 곳이 된다 ([I-7](invariants.md#i-7-판단-호출은-하나다)).
+
+> 옛 구현의 코디네이터는 계획을 만들려고 `status.blueGreen.phase`·`status.failover.phase`·`status.topology.writer`를 되읽었다. **관측이 판정 결과를 되읽는 방향이 뒤집힘의 증거다.**
+
+**계획은 최종 상태형이다.** 코디네이터가 하는 일은 계획과 현재 워커 집합의 차이를 맞추는 것뿐이다. Blue/Green 창에서 "지도를 고정한다"는 것은 **창이 열린 동안 같은 계획을 계속 내보낸다**는 뜻이다.
+
+늦게 도착한 결과는 세대 번호가 아니라 **구독 키가 막는다.** 좌표가 키에 들어 있으므로 계획이 바뀌면 키가 달라지고, 키가 같다면 그 결과는 여전히 유효하다.
+
+### 주기도 계획의 일부다
+
+| 모드 | monitor | discovery | control 틱 |
+|---|---|---|---|
+| 평상시 | 10s | 3s | 1s |
+| B/G 준비 | 1s | 3s | 1s |
+| failover · B/G 창 | **100ms** | 3s | **100ms** |
+
+**메타데이터 함수는 이 표에 없다.** 축이 다르기 때문이다 — 저 셋은 *"지금 어떤 창인가"* 를 따르는데, 메타데이터 함수는 **Blue/Green deployment 가 있는가와 그것이 어디까지 갔는가**를 따른다 (60s · 1s · 100ms, [operator.md](operator.md)). failover 창이 열려도 그 값은 움직이지 않는다.
+
+**가속은 그 CR에만 걸린다.** 전역으로 올리면 CR 수만큼 CPU가 곱해진다.
+
+**discovery는 어느 모드에서도 올라가지 않는다.** 새 topology는 +6.2s에 보이고 3s 주기면 최악 +9.2s에 잡으므로, 더 조여도 Aurora가 더 일찍 알려 주지 않는다.
+
+---
+
+## 좌표는 게시 직전에 고른다
+
+> host 목록을 바꾸는 **그 틱의 스냅샷**에서 그때 healthy한 것으로 writer·reader의 `ip:port`를 고른다.
+
+미리 확정해 들고 있다가 쓰지 않는다.
+
+이것이 `candidate` 좌표를 없앤 진짜 근거다 ([observe-probe.md](observe-probe.md)). 미리 확정해 두지 않으므로 **"붙들고 있던 것과 새로 나타난 것"이라는 대립 자체가 생기지 않는다.**
+
+전환 중에 green 인스턴스가 죽어 다른 호스트에서 다른 IP로 떠도 마찬가지다. discovery는 계속 돌고 있으므로 새 IP가 타겟 지도에 들어오고 health 판정을 받는다. **점프 직전에 고르면 그 결과가 그대로 반영된다.**
+
+Blue/Green의 1차 점프(green으로)와 2차 점프(이름 정상화 후)가 같은 구조다 ([bluegreen.md](bluegreen.md)).
+
+**대신 좌표를 얻는 사슬을 짧게 유지해야 한다.** 고를 시점에 최신 관측이 이미 캐시에 있어야 하므로, 점프 직전에 추가 프로브를 도는 설계는 그만큼 전환을 늦춘다.
+
+---
+
+## 조립은 판정하지 않는다
+
+`Snapshot`은 캐시와 CR을 복사한 것이다. **거기에 `Fresh` 같은 판정 결과는 들어가지 않는다.**
+
+값과 `ObservedAt`을 함께 복사하고, **얼마나 낡으면 못 쓰는가는 판정마다 다르므로 여기서 정한다.** discovery는 마지막 관측을 그냥 믿고, 전환 판정은 훨씬 짧은 창만 인정한다.
+
+멤버 health도 여기서 합성한다 — 캐시에는 구독 단위 주소 health만 쌓이므로, 한 멤버의 구독들을 겹쳐 "어느 좌표로든 닿았는가"를 만드는 것이 판정 쪽 일이다 ([observe-cache.md](observe-cache.md)).
+
+---
+
+## 미확정
+
+*(없음)*

@@ -8,5 +8,5 @@
 // The Snapshot is a value copy, never a reference into the cache. Workers
 // keep writing while control is deciding.
 //
-// Boundary: docs/spec/boundaries.md
+// Boundary: docs/boundaries.md
 package observe

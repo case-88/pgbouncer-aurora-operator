@@ -1,6 +1,6 @@
 # 0007. RDS 호출은 중앙 워커의 토큰 버킷 하나로 통제한다
 
-날짜: 2026-07-29 · 상태: 유효
+날짜: 2026-07-29 · 상태: **범위 한정** — *"immediate 를 같은 틱에서 동기로 기다린다"* 는 [0020](0020-rds-immediate-is-asynchronous.md)이 대체한다. 중앙 워커와 토큰 버킷은 유효하다
 
 ## 맥락
 
@@ -35,7 +35,7 @@ RDS 호출은 **CR별이 아니라 중앙 워커 하나**가 한다. leader에�
 
 ## 결과
 
-* **강제하는 것**: [runtime/concurrency.md](../runtime/concurrency.md) 대장 4번과 호출 예산 절
+* **강제하는 것**: [concurrency.md](../concurrency.md) 대장 4번과 호출 예산 절
 
 * **포기한 것**: immediate를 쏘는 틱은 \~1초짜리 틱이 된다. 동기를 고른 대가이며, 그래서 immediate는 드물어야 한다. Blue/Green 감지에서 메타데이터 함수가 주 경로이고 의심 경로가 보조인 이유이기도 하다
 

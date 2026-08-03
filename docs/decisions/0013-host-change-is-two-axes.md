@@ -70,7 +70,7 @@ admin 콘솔(`database = 'pgbouncer'`)은 `link`가 비어 있어 이 경로에 
 
 `PAUSE`는 응답이 오지 않는다. 그러나 **명령은 보내는 순간 PgBouncer process에 접수되므로** 우리 쪽 연결은 되돌릴 수 없는 명령의 영수증일 뿐이다.
 
-그래서 취소하지 않고 **버린다.** 매니저의 오픈 지시를 받으면 응답이 왔든 안 왔든 그 연결을 폐기하고 `RESUME`을 보낸다 — **버리는 것은 pause를 푸는 것이 아니므로 `RESUME`은 반드시 나간다.** 절차는 [spec/agent.md](../spec/agent.md)가 소유한다.
+그래서 취소하지 않고 **버린다.** 매니저의 오픈 지시를 받으면 응답이 왔든 안 왔든 그 연결을 폐기하고 `RESUME`을 보낸다 — **버리는 것은 pause를 푸는 것이 아니므로 `RESUME`은 반드시 나간다.** 절차는 [agent.md](../agent.md)가 소유한다.
 
 agent 쪽 데드라인을 두지 않는다. 전환을 언제 포기할지는 창을 소유한 매니저의 판단이고, 응답이 아예 없으면 `agent.podReclaimTimeout`이 받는다.
 
@@ -90,7 +90,7 @@ agent 쪽 데드라인을 두지 않는다. 전환을 언제 포기할지는 창
 
 ## 결과
 
-* **강제하는 것**: `spec.topologyPolicy.dropOldWriterConnections`와 `spec.topologyPolicy.bluegreen`의 두 필드 (E1) · [spec/agent.md](../spec/agent.md)의 조작 표와 acceptance (E2)
+* **강제하는 것**: `spec.topologyPolicy.dropOldWriterConnections`와 `spec.topologyPolicy.bluegreen`의 두 필드 (E1) · [agent.md](../agent.md)의 조작 표와 acceptance (E2)
 
 * **포기한 것**: agent 조작이 단일 명령이 아니라 **여러 세션에 걸친 절차**가 된다. `SHOW SERVERS`·`SHOW CLIENTS`를 파싱해야 하고 `PAUSE` 경로는 두 세대에 걸치므로, contract가 "명령"이 아니라 **메소드 이름과 그 절차**를 담는다
 

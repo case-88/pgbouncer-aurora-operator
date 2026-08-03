@@ -1,0 +1,322 @@
+# observe/rds — RDS API
+
+**이 문서가 답하는 질문**: RDS 에 무엇을 어떤 순서로 묻고 무엇을 받는가.
+
+장르: 규범 · 수명: 소스가 바뀔 때
+
+대응: `internal/observe/rds.go`
+
+---
+
+## RDS API
+
+**"세 개를 부른다"가 아니라 체인이다.** 앞 호출의 결과가 다음 호출의 인자가 된다.
+
+**그리고 전부 벌크다.** 필터는 값을 여러 개 받으므로 관리 중인 식별자를 한 필터에 묶는다 — **CR이 몇 개든 호출 수가 같다.**
+
+### 평상시 — 두 호출
+
+```text
+DescribeDBClusters      db-cluster-id = 관리 중인 클러스터 식별자 전부
+  └─ DescribeDBInstances  db-cluster-id = 같은 목록
+```
+
+### Blue/Green — 세 호출
+
+메타데이터 함수를 못 쓸 때 이 경로가 좌표를 만든다.
+
+```text
+DescribeBlueGreenDeployments   source = 관리 중인 클러스터 ARN 전부
+  └─ DescribeDBClusters          응답의 target ARN 전부
+       └─ DescribeDBInstances      그 클러스터 이름 전부
+```
+
+**체인인 이유는 CR별이라서가 아니다.** 첫 호출의 응답을 받아야 target 클러스터 식별자를 알기 때문이다. 세 단계 각각은 여전히 한 번의 벌크 호출이다.
+
+**한 주기에 최대 다섯 호출**이 된다 — core 둘 + Blue/Green 셋. [ADR 0007](decisions/0007-rds-central-worker-token-bucket.md)이 *"필요한 장수를 한꺼번에 확보한다"*고 한 것이 이 숫자다. 중간에 토큰이 떨어지면 반쪽 그림이 남는다.
+
+페이지네이션은 `Marker` + `MaxRecords`(100)로 돈다. **페이지가 여러 장이어도 한 관측이다** — 토큰은 체인 단계 수로 센다.
+
+### 쓰는 필드
+
+| API | 필드 |
+|---|---|
+| `DescribeDBClusters` | `DBClusterArn` · `DBClusterIdentifier` · `Endpoint`(writer) · `ReaderEndpoint` · `Port` · `DBClusterMembers[].IsClusterWriter` |
+| `DescribeDBInstances` | `DBClusterIdentifier`(묶는 키) · `DBInstanceIdentifier` · `DBInstanceStatus` · `DBInstanceClass` · `Endpoint.Address` · `Endpoint.Port` · `AvailabilityZone` · **`DbiResourceId`** |
+| `DescribeBlueGreenDeployments` | `BlueGreenDeploymentIdentifier` · `Source`(ARN) · `Target`(ARN) · `Status` · `SwitchoverDetails[]` |
+
+### 상태 값
+
+`BlueGreenDeployment.Status`
+
+| 값 | 뜻 |
+|---|---|
+| `PROVISIONING` | green 자원을 만드는 중 |
+| `AVAILABLE` | green이 준비됨 — 스위치 가능 |
+| `SWITCHOVER_IN_PROGRESS` | 전환 중 |
+| `SWITCHOVER_COMPLETED` | 전환 완료 |
+| `SWITCHOVER_FAILED` | 전환을 시도했으나 실패 |
+| `INVALID_CONFIGURATION` | green 구성이 잘못되어 **스위치가 불가능** |
+| `DELETING` | **스위치 없이** 배포 자체가 삭제되는 중 |
+
+```go
+const (
+    DeploymentProvisioning         DeploymentStatus = "PROVISIONING"
+    DeploymentAvailable            DeploymentStatus = "AVAILABLE"
+    DeploymentSwitchoverInProgress DeploymentStatus = "SWITCHOVER_IN_PROGRESS"
+    DeploymentSwitchoverCompleted  DeploymentStatus = "SWITCHOVER_COMPLETED"
+    DeploymentSwitchoverFailed     DeploymentStatus = "SWITCHOVER_FAILED"
+    DeploymentInvalidConfiguration DeploymentStatus = "INVALID_CONFIGURATION"
+    DeploymentDeleting             DeploymentStatus = "DELETING"
+)
+```
+
+`SwitchoverDetail.Status` — 위와 같되 `INVALID_CONFIGURATION`·`DELETING` 대신 **`MISSING_SOURCE`·`MISSING_TARGET`**(그쪽 자원이 삭제됨)이 있다. **어휘가 또 다르므로 타입도 또 다르다.**
+
+```go
+type RelationStatus string
+
+const (
+    RelationProvisioning         RelationStatus = "PROVISIONING"
+    RelationAvailable            RelationStatus = "AVAILABLE"
+    RelationSwitchoverInProgress RelationStatus = "SWITCHOVER_IN_PROGRESS"
+    RelationSwitchoverCompleted  RelationStatus = "SWITCHOVER_COMPLETED"
+    RelationSwitchoverFailed     RelationStatus = "SWITCHOVER_FAILED"
+    RelationMissingSource        RelationStatus = "MISSING_SOURCE" // 멤버 비대칭
+    RelationMissingTarget        RelationStatus = "MISSING_TARGET"
+)
+```
+
+> **어휘가 셋이다** — `SwitchStatus`(함수) · `DeploymentStatus`(배포) · `RelationStatus`(멤버 쌍).
+
+`AVAILABLE`은 셋 다 갖고 있고 `SWITCHOVER_INITIATED`는 하나만 갖는다. **문자열이 겹치기 때문에 타입으로 가르지 않으면 컴파일러가 아무것도 막아 주지 못한다** — 이 문서가 실제로 두 어휘를 같다고 적었던 자리다 (E1).
+
+마지막 둘이 멤버 비대칭 사실이다 ([bluegreen.md](bluegreen.md)).
+
+`INVALID_CONFIGURATION`과 `DELETING`은 **스위치가 오지 않는다**는 뜻이므로 준비모드를 벗는 근거다.
+
+`Tasks[]`(`PENDING`·`IN_PROGRESS`·`COMPLETED`·`FAILED`)와 `StatusDetails`·`CreateTime`·`DeleteTime`도 온다.
+
+### `DbiResourceId`는 감사용이다
+
+인스턴스 이름은 Blue/Green에서 바뀌고 IP는 재시작하면 바뀔 수 있지만 `DbiResourceId`는 물리 인스턴스를 따라간다. 그래서 이름이 옮겨 다닌 뒤에 *"같은 물건이었나"*를 되짚을 수 있다.
+
+**판정에는 쓰지 않는다.** 아래 `IsClusterWriter`와 같은 이유로 5분 주기라 실시간 판정에 못 쓴다. 신원 판정은 **프로브가 연결 초기화 때 읽는 `aurora_db_instance_identifier()`** 하나다 ([observe-probe.md](observe-probe.md)) — discovery 는 신원을 아예 묻지 않는다 ([observe-discovery.md](observe-discovery.md)).
+
+### writer는 클러스터 멤버십이 정한다
+
+`DBClusterMember.IsClusterWriter`가 참인 멤버가 writer다. **이것은 SQL discovery의 writer 권위를 대체하지 않는다** ([ADR 0003](decisions/0003-sql-discovery-is-writer-authority.md)) — 5분 주기라 실시간 판정에 쓸 수 없고, 메타데이터를 채우는 용도다.
+
+### 받는 것 — `RDSEntry`
+
+**호출은 리전 벌크 하나이고 결과는 CR 별로 나눠 쓴다.** 그러지 않으면 **CR 하나만 물어본 immediate 결과가 나머지 CR 의 값을 지운다** — periodic 은 리전 전체를 담아 오지만 immediate 은 한 클러스터만 묻기 때문이다(위).
+
+```go
+// RDSOutcome · DeploymentStatus 는 control 이 소유한다 ([control.md](control.md)) —
+// 판정이 값을 비교한다. RelationStatus 와 InstanceStatus 는 판정이 안 보므로 여기 남는다.
+
+// RDSEntry 는 이 CR 몫이다. periodic 이 벌크 답을 CR 별로 쪼개 쓴다.
+type RDSEntry struct {
+    Outcome    RDSOutcome            // 아래
+    ObservedAt time.Time
+    Duration   time.Duration
+    Err        string                // Timeout/Failed 의 사유 — 사실이지 에러가 아니다
+    FromCache  bool                  // 내구 캐시에서 되살렸는가
+
+    Cluster   *RDSCluster            // 이 CR 의 클러스터 하나
+    Instances map[string]RDSInstance // 그 클러스터의 멤버만
+    BlueGreen *BlueGreenObservation   // 이 CR 의 deployment 하나
+}
+
+const (
+    RDSSuccess RDSOutcome = "Success"
+    RDSBusy    RDSOutcome = "Busy"    // 티켓 거부 — 안 물어봤다
+    RDSSkipped RDSOutcome = "Skipped" // 돌 필요가 없었다
+    RDSTimeout RDSOutcome = "Timeout"
+    RDSFailed  RDSOutcome = "Failed"
+)
+
+// RDSCluster 는 DescribeDBClusters 한 건이다.
+type RDSCluster struct {
+    ARN            string   // DBClusterArn — Blue/Green 을 잇는 키다
+    Identifier     string   // DBClusterIdentifier
+    WriterEndpoint string   // Endpoint
+    ReaderEndpoint string   // ReaderEndpoint
+    Port           int32
+    Writer         string   // IsClusterWriter 인 멤버
+    Members        []string // 멤버 식별자 전부. 정렬된다
+}
+
+// RDSInstance 는 DescribeDBInstances 한 건에서 우리가 쓰는 것만 남긴 것이다.
+// InstanceStatus 는 RDS 가 준 문자열 그대로다. 열거형으로 좁히지 않는다 —
+// 모르는 값을 조용히 오판하는 것이 파싱 실패보다 나쁘다.
+type InstanceStatus string
+
+type RDSInstance struct {
+    ClusterIdentifier string         // DBClusterIdentifier — 묶는 키
+    Status            InstanceStatus // 판정에 쓰는 값은 deleting 하나뿐. 원문 그대로 담는다
+    Class             string         // DBInstanceClass (예: db.t3.medium)
+    Endpoint          string         // Endpoint.Address
+    Port              int32          // Endpoint.Port
+    AZ                string         // AvailabilityZone
+    DBI               string         // DbiResourceId — 감사용. 판정에 쓰지 않는다
+}
+
+// InstanceStatus 값은 수십 가지이고 소문자다. 우리가 아는 것은 하나뿐이다.
+const InstanceDeleting InstanceStatus = "deleting"
+```
+
+> **슬롯이 CR 별이므로 `Cluster` 와 `BlueGreen` 이 단수다.**
+
+이전 초안은 이 스토어를 전역 하나로 두어 셋 다 맵이었고, 조립이 자기 CR 식별자로 꺼냈다. **그 모양은 immediate 을 표현하지 못한다** — 한 클러스터만 물어 온 답을 그대로 `Store` 하면 나머지 CR 이 지워지고, 지우지 않으려면 맵을 병합해야 하는데 그것은 *"항목은 통째로 교체한다"* 를 깨는 유일한 예외가 된다.
+
+**슬롯을 나누면 그 예외가 필요 없다.**
+
+**`InstanceStatus`가 소문자인 것에 주의한다.** RDS의 `DBInstanceStatus`는 `deleting`·`available`처럼 소문자이고, Blue/Green 쪽 상태는 `AVAILABLE`처럼 대문자다. **같은 API의 서로 다른 필드가 대소문자 규칙이 다르므로** 상수로 박아 두지 않으면 비교가 조용히 실패한다.
+
+**데이터 필드는 `Outcome == RDSSuccess`일 때만 의미가 있다.** `Busy`와 `Skipped`가 `Failed`와 구별되는 이유는 [I-10](invariants.md#i-10-근거가-부족하면-판단하지-않는다)이다 — *"토큰이 없어 안 물어봤다"*와 *"물어봤는데 깨졌다"*는 다음 틱에 다르게 행동할 근거다.
+
+**`DBI`만 바뀌고 hostname이 그대로면 재게시하지 않는다.** 인스턴스가 물리적으로 교체됐어도 backend가 가리키는 주소가 같으면 PgBouncer가 할 일이 없다. 물리 신원 변화는 status에 기록하되 generation을 올리지 않는다.
+
+```go
+type BlueGreenObservation struct {
+    Checked                 bool             // source·target 양쪽이 확정적으로 답했는가
+    Exists                  bool             // Checked=true 일 때만 사실이다
+    DeploymentIdentifier    string
+    TargetClusterIdentifier string
+    TargetWriterEndpoint    string           // green 부트스트랩 좌표
+    TargetReaderEndpoint    string
+    TargetPort              int32
+    Status                  DeploymentStatus // 아래 — SwitchStatus 와 다른 타입이다
+    Relations               []BlueGreenSwitchoverRelation
+    Partial                 bool             // 아래
+}
+
+
+// BlueGreenSwitchoverRelation 은 SwitchoverDetails 의 인스턴스 쌍이다. 감사 사실이다.
+type BlueGreenSwitchoverRelation struct {
+    SourceName string
+    TargetName string
+    Status     RelationStatus
+}
+```
+
+> **`DeploymentStatus`와 `SwitchStatus`는 다른 타입이다** (E1).
+
+RDS API와 메타데이터 함수의 상태 어휘가 다르다 — 함수에만 `SWITCHOVER_INITIATED`·`SWITCHOVER_IN_POST_PROCESSING`이 있고, RDS에만 `PROVISIONING`·`DELETING`이 있다(아래 `Status` 절). **한쪽 값을 다른 쪽 자리에 넣는 코드가 컴파일되지 않게** 타입으로 가른다.
+
+이 문서의 이전 초안이 정확히 그 실수를 했다 — 두 어휘가 같다고 적었고, 코드를 확인해서야 다르다는 것이 드러났다. **산문으로 경고하는 것보다 타입으로 막는 것이 값싸다.**
+
+`SwitchoverDetails`에서 **클러스터 쌍은 건너뛴다** — 그 사실은 target 클러스터 describe가 이미 갖고 있다. 인스턴스 쌍만 남기며 ARN은 이름으로 줄인다.
+
+**한쪽이 비어 있는 것도 사실이다.** `MISSING_SOURCE`·`MISSING_TARGET`은 멤버 비대칭을 뜻하므로 지우지 않고 남긴다 ([bluegreen.md](bluegreen.md)).
+
+**`Partial`은 부분 관측 표시다.** relation이 가리키는 target 멤버가 실제 멤버 목록에 없으면 참이 된다 — 조회는 성공했지만 그림이 덜 맞춰졌다는 뜻이고, control이 그걸 알고 판단해야 한다.
+
+`Relations`는 **감사 사실일 뿐이다.** 현재 target의 역할은 target 클러스터 describe와 직접 프로브가 정한다 — `SwitchoverDetails`는 생성 시점의 정적 값이라 그 뒤 양쪽에서 failover가 나면 어긋난다.
+
+deployment는 **cluster ARN**으로 잇는다 — `Source`가 우리 클러스터 ARN인 deployment를 찾고, 그 `Target` ARN으로 green 클러스터를 조회한다.
+
+**캐시가 스스로를 신선하게 만들면 안 된다.** `FromCache=true`인 결과로 신선도 시계를 다시 찍지 않는다. 그러지 않으면 낡은 캐시가 영원히 신선해진다.
+
+### immediate는 전환 판정에만 쓴다
+
+| 트리거 | 관측만으로 구별이 안 되는 것 |
+|---|---|
+| Blue/Green 시작 확정 | blue writer 쓰기 잠김이 스위치인가 다른 이유인가 |
+| Blue/Green 종료 확정 | 메타데이터 함수가 없으면 전환이 끝났는지 알 길이 없다 |
+| failover 창의 old writer | unhealthy가 재시작인가 **삭제**인가 |
+
+셋 다 **전환이 진행 중일 때**이고, 셋 다 프로브와 discovery로는 답할 수 없는 질문이다.
+
+**셋 다 한 호출이면 답이 나온다.**
+
+```text
+BlueGreenStart   DescribeBlueGreenDeployments   내 클러스터의 deployment Status
+BlueGreenEnd     같음
+WriterDeleted    DescribeDBInstances            이 인스턴스가 deleting 인가
+```
+
+> **immediate 은 체인을 돌지 않는다.** 좌표를 만드는 3단 체인(위)은 periodic 의 일이고, immediate 은 **급한 질문 하나**다. 체인을 돌면 예산이 배수가 되고, 그만큼 티켓을 오래 붙들게 된다(아래).
+
+**평상시 판단에는 쓰지 않는다.** 새 멤버 승인처럼 급하지 않은 것은 periodic 캐시로 한다 — immediate 은 토큰을 즉시 한 장 먹으므로([ADR 0007](decisions/0007-rds-central-worker-token-bucket.md)), 기다려도 되는 일에 그 대가를 치를 이유가 없다.
+
+### 티켓이 곧 요청 영수증이다
+
+**버킷에서 1장 빼는 순간 누가·무엇을·언제 가 정해진다.** 그것을 따로 기록하지 않고 그대로 쓴다.
+
+```go
+// RDSTicket 은 발급받고 아직 답이 안 온 immediate 요청이다.
+// CR 하나에 최대 하나 — 틱이 CR 별로 직렬화되므로 둘이 될 수 없다.
+type RDSTicket struct {
+    Kind        EvidenceKind
+    RequestedAt time.Time
+}
+```
+
+```text
+같은 Kind 의 티켓을 들고 있다   ->  그 근거는 아직 없다.  다시 요구하지 않는다
+Kind 가 다른 티켓을 들고 있다   ->  버리고 새로 요구한다 (아래)
+티켓이 없다                    ->  캐시를 본다.  부족하면 요구한다
+```
+
+**막는 것은 그 `Kind` 하나다.** 다른 시나리오도, 같은 시나리오의 다른 나가는 길도 계속 돈다 — Blue/Green `Suspect` 은 RDS 말고도 **green writer 쓰기 개방**과 **blue 의 read-only 복귀**로 빠져나가고, 그 둘은 monitor 가 본다 ([bluegreen.md](bluegreen.md)). **`Kind` 하나가 없는 것과 판정이 멈추는 것은 다르다** ([I-10](invariants.md#i-10-근거가-부족하면-판단하지-않는다)).
+
+#### `Kind` 가 바뀌면 옛 티켓을 버린다
+
+주도권은 하나이므로 한 틱에 요구하는 `Kind` 도 하나다([ADR 0015](decisions/0015-judgment-has-a-priority.md)). 그런데 **주도권이 넘어가면 묻는 질문이 바뀐다.**
+
+```text
+failover 창에서 WriterDeleted 티켓을 들고 있다
+   -> Blue/Green 이 열려 주도권을 가져간다
+   -> 이제 BlueGreenStart 가 필요하다
+   -> 옛 티켓을 버리고 새로 받는다
+```
+
+**버린 티켓의 답이 나중에 도착해도 해롭지 않다.** 그것도 캐시에 쓰이고, 그 답을 필요로 하는 판정이 없을 뿐이다 — 캐시는 사실을 담는 자리이지 요청의 자리가 아니다.
+
+**이것이 재발사를 막는다.** 왕복이 ~1초인데 고속 틱이 100ms 이므로, 티켓이 없으면 **답 하나 받는 동안 열 번 쏘고 버킷을 통째로 먹는다.**
+
+**`Busy` 와 다르다.** 거부는 **티켓을 못 받은 것**이라 다음 틱에 다시 요구한다 — *"immediate 가 거부되면 대기시키지 않는다"* 가 그대로 유지된다([ADR 0007](decisions/0007-rds-central-worker-token-bucket.md)).
+
+#### 티켓은 그 CR 슬롯에 답이 쓰이면 소멸한다
+
+```text
+호출 성공     ->  캐시 write        ->  소멸
+타임아웃      ->  Outcome=Timeout   ->  소멸
+API 실패      ->  Outcome=Failed    ->  소멸
+```
+
+**셋 다 캐시에 쓰므로 별도 정리가 필요 없다.**
+
+#### 유효기간은 백스톱이다 — `--rds-api-timeout` + 1초
+
+위 셋으로 안 지워지는 경로는 **워커가 죽는 것** 하나뿐이다. 그때 티켓이 남으면 **그 CR 의 그 판정이 영원히 근거를 못 받는다** — Blue/Green 창이 안 닫히고 failover 창이 만료까지 간다.
+
+`+1초` 는 fresh 창과 같은 이유다 — 정확히 타임아웃과 같게 두면 **`Outcome=Timeout` 이 캐시에 닿기 직전에 티켓이 만료되어** 그 틈에 한 장을 더 쓴다.
+
+**유도된 값이라 손잡이가 늘지 않는다.** 그리고 정확할 필요가 없다 — 새는 것을 언젠가 회수하는 것이 전부다.
+
+### 호출 규율
+
+> 락을 기다리지 않는다. 타임아웃을 넘겨 틱을 붙들지 않는다. **낡은 캐시를 새 관측인 척 넘기지 않는다.**
+
+티켓을 못 얻으면 즉시 `Busy`로 돌아온다 ([ADR 0007](decisions/0007-rds-central-worker-token-bucket.md)).
+
+**periodic이 실패하면 잠시 보류한다.** 곧바로 다음 주기에 다시 때리면 실패가 반복될 때 예산만 태운다.
+
+---
+
+***
+
+## 미확정
+
+*(없음)*
+***
+
+## acceptance
+
+| 이름 | 잠그는 것 |
+|---|---|
+| `TestRDSChainStopsOnEmptyStep` | 앞 단계가 비면 뒤를 부르지 않는다 |
+| `TestRDSBusyIsNotFailure` | 티켓 거부는 실패가 아니라 사실이다 |

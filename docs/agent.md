@@ -6,30 +6,32 @@
 
 대응: `internal/agent/` · acceptance 한 묶음 (E2)
 
-**어느 메소드를 고르는지**는 [ADR 0013](../decisions/0013-host-change-is-two-axes.md)이 정한다. 이 문서는 **메소드 넷의 정의와 실행**만 다룬다.
+**어느 메소드를 고르는지**는 [ADR 0013](decisions/0013-host-change-is-two-axes.md)이 정한다. 이 문서는 **메소드 넷의 정의와 실행**만 다룬다.
 
 ---
 
 ## 메소드는 넷이고, 늘지 않는다
 
-```go
-type HostChangeMethod string
+**타입을 따로 두지 않는다.** wire 에 실리는 [`contract.ApplyMode`](contract.md) 그대로 쓴다.
 
-const (
-    Reload                HostChangeMethod = "Reload"
-    ReloadKill            HostChangeMethod = "ReloadKill"
-    PauseReloadResume     HostChangeMethod = "PauseReloadResume"
-    PauseReloadKillResume HostChangeMethod = "PauseReloadKillResume"
-)
+```go
+// contract 가 소유한다. 다섯 값 중 앞 넷이 메소드다.
+contract.ModeReload
+contract.ModeReloadKill
+contract.ModePauseReloadResume
+contract.ModePauseReloadKillResume
+contract.ModeResume   // 메소드가 아니다 — 파일을 안 바꾸는 generation 이다
 ```
 
-**시나리오는 이 넷 중 하나를 고를 뿐 조작을 조립하지 않는다** (E1). 새 조합이 필요해 보이면 그것은 새 메소드를 추가할 신호이고, 추가하려면 [ADR 0013](../decisions/0013-host-change-is-two-axes.md)의 축이 늘어났다는 뜻이다.
+**agent 쪽에 같은 넷을 다른 타입으로 또 두지 않는다.** agent 는 contract 타입만 알고([I-4](invariants.md#i-4-agent는-판단하지-않는다)), control 도 `Publication.Mode` 로 같은 타입을 쓴다 — 세 번째 표현을 만들면 **wire 값과 내부 값을 옮기는 자리가 생기고, 그 자리가 곧 오타가 조용히 사는 곳**이다 (E1).
+
+**시나리오는 이 넷 중 하나를 고를 뿐 조작을 조립하지 않는다** (E1). 새 조합이 필요해 보이면 그것은 새 메소드를 추가할 신호이고, 추가하려면 [ADR 0013](decisions/0013-host-change-is-two-axes.md)의 축이 늘어났다는 뜻이다.
 
 | 시나리오 | 고르는 방법 |
 |---|---|
-| [reader](../scenarios/reader.md) | **언제나 `Reload`** — 옛 reader도 살아 있다 |
-| [writer](../scenarios/writer.md) (failover) | `kill` — **`PAUSE` 경로를 쓰지 않는다** |
-| [bluegreen](../scenarios/bluegreen.md) | `kill` × `suspend` |
+| [reader](reader.md) | **언제나 `reload`** — 옛 reader도 살아 있다 |
+| [writer](writer.md) (failover) | `kill` — **`PAUSE` 경로를 쓰지 않는다** |
+| [bluegreen](bluegreen.md) | `kill` × `suspend` |
 
 ---
 
@@ -108,14 +110,14 @@ C를 따로 두는 이유는 전환 중에도 게시가 끊기지 않아야 하�
 
 ## 넷의 절차
 
-### `Reload`
+### `reload`
 
 ```text
 ① 설정 파일의 host 를 바꾼다
 ② B: RELOAD
 ```
 
-### `ReloadKill`
+### `reloadKill`
 
 ```text
 ① 설정 파일의 host 를 바꾼다
@@ -123,7 +125,7 @@ C를 따로 두는 이유는 전환 중에도 게시가 끊기지 않아야 하�
 ③ B: sweep (아래)
 ```
 
-### `PauseReloadResume`
+### `pauseReloadResume`
 
 ```text
 ① 설정 파일의 host 를 바꾼다
@@ -135,11 +137,13 @@ C를 따로 두는 이유는 전환 중에도 게시가 끊기지 않아야 하�
    B: RESUME
 ```
 
-### `PauseReloadKillResume`
+### `pauseReloadKillResume`
 
 위와 같고 ③ 뒤에 **B: sweep**이 붙는다.
 
 ### sweep
+
+**100ms 마다 한 라운드다.** `PAUSE` 가 draining 하는 동안 남은 `ACTIVE` 클라이언트를 반복해 `KILL_CLIENT` 한다. 예산 전체가 `switchResumeTimeout`(30s)이므로 100ms 는 그 안에서 넉넉하다 — 더 짧으면 admin 콘솔만 때리고, 길면 `PAUSE` 가 늦게 풀린다.
 
 ```text
 SHOW SERVERS  →  close_needed = 1 인 레코드의 ptr
@@ -168,13 +172,33 @@ KILL_CLIENT <id>   반복
 | `pgbouncer-aurora.io/state` | `SHOW STATE`의 `yes`인 값들 | 바뀔 때만 | ❌ |
 | `pgbouncer-aurora.io/stats` | `SHOW TOTALS`의 `total_*` + 관측 시각 | **1분 고정** | ❌ |
 
+```yaml
+# pgbouncer-aurora.io/state
+["active"]        # SHOW STATE 에서 yes 인 것만. 평상시 한 줄이다
+
+# pgbouncer-aurora.io/stats
+observedAt: 2026-07-31T09:50:00Z
+totals:
+  total_xact_count: 12345
+  total_query_count: 67890
+  total_received: 1048576
+  total_sent: 2097152
+  total_xact_time: 4200
+  total_query_time: 3900
+  total_wait_time: 120
+```
+
+**`state` 가 배열인 이유**는 `yes` 인 것만 담기 때문이다. `paused` 가 목록에 없다는 것이 곧 `paused: no` 이므로 정보 손실이 없다.
+
+**`stats` 에 `observedAt` 이 함께 가는 이유**는 `total_*` 가 누적이라 **소비자가 미분할 수 없기** 때문이다.
+
 `total_*`는 단조 증가하므로 **`stats`는 게시마다 반드시 바뀐다.** 한 키에 합치면 그 하트비트가 곧 1분 주기 reconcile 펌프가 된다.
 
 `state`를 `stats`와 나누는 이유는 **변동성이 다르기 때문**이다. `state`는 평상시 `active` 하나로 며칠도 그대로이고, 바뀌었다는 것 자체가 신호다 — `stats`에 묻으면 그 신호가 매분 갱신에 섞여 사라진다.
 
 > **`ack`에는 `state` 필드를 두지 않는다.** 옛 구현은 `applied`/`holding` 같은 값을 실었지만, **매니저는 자기가 어떤 세대를 보냈는지 알고 있으므로** suspend 세대에 대한 ack가 곧 holding이다. 중복이고, 그 이름은 `SHOW STATE`가 가져간다.
 
-`ack`가 담는 것은 **수렴 사실과 최선 조각의 결과**다 — contract version · 적용한 generation · 현재 backend hosts · `KILL`/`PAUSE` 실패 사실 · 자가 해제 사실. 정확한 타입은 `spec/contract.md`가 소유한다.
+`ack`가 담는 것은 **수렴 사실과 최선 조각의 결과**다 — contract version · 적용한 generation · 현재 backend hosts · `KILL`/`PAUSE` 실패 사실 · 자가 해제 사실. 정확한 타입은 [contract.md](contract.md)가 소유한다.
 
 > **operator는 `ack` 키가 바뀔 때만 reconcile한다** (E2). watch predicate가 old/new annotation을 비교한다.
 
@@ -226,11 +250,11 @@ ArgoCD diff는 걱정하지 않아도 된다 — git에 있는 것은 CR 하나�
 
 ## generation 완료는 세대 종류가 정한다
 
-**"필수 조각"은 메소드가 아니라 세대 단위로 정해진다.** `PauseReloadKillResume`은 두 세대에 걸쳐 있고, 각 세대의 완료 조건이 다르다.
+**"필수 조각"은 메소드가 아니라 세대 단위로 정해진다.** `pauseReloadKillResume`은 두 세대에 걸쳐 있고, 각 세대의 완료 조건이 다르다.
 
 | 세대 | 필수 | 최선 |
 |---|---|---|
-| `Reload`·`ReloadKill` | 설정 파일 쓰기 · `RELOAD` | `KILL` |
+| `reload`·`reloadKill` | 설정 파일 쓰기 · `RELOAD` | `KILL` |
 | **`PAUSE` 계열의 앞 세대(suspend)** | 설정 파일 쓰기 · `RELOAD` | **`PAUSE`** · `KILL` |
 | **`resume` 세대** | `RESUME` | — |
 
@@ -274,9 +298,9 @@ sweep의 오류는 무시하고 계속 돈다. 이미 사라진 client일 수 �
 
 ## `RESUME`은 별도 지시로 온다
 
-`PAUSE`를 건 세대와 `RESUME`을 내는 세대가 **다르다.** agent는 스스로 풀지 않는다 — green writer가 열렸는지는 매니저만 안다 ([../scenarios/bluegreen.md](../scenarios/bluegreen.md)).
+`PAUSE`를 건 세대와 `RESUME`을 내는 세대가 **다르다.** agent는 스스로 풀지 않는다 — green writer가 열렸는지는 매니저만 안다 ([bluegreen.md](bluegreen.md)).
 
-**agent 쪽 데드라인을 두지 않는다.** 전환을 언제 포기할지는 창을 소유한 매니저의 판단이고, agent가 아예 응답하지 않으면 `agent.podReclaimTimeout`이 Pod를 회수한다.
+**agent 쪽 데드라인을 두지 않는다.** 전환을 언제 포기할지는 창을 소유한 매니저의 판단이고, agent가 아예 응답하지 않으면 `agent.podReclaimTimeout`이 Pod를 회수한다 — 그 회수의 안전 규칙은 [upgrade.md](upgrade.md)가 갖는다.
 
 `resume` 세대는 설정을 건드리지 않는다. 그래서 **hold 중에 재시작한 Pod는 unpaused로 부팅해 이 절차에 들어오지 않고 ack만 한다.**
 
@@ -292,7 +316,8 @@ sweep의 오류는 무시하고 계속 돈다. 이미 사라진 client일 수 �
 
 | 이름 | 잠그는 것 |
 |---|---|
-| `TestAgent_MethodsAreExactlyFour` | 시나리오가 조작을 조립하지 못한다 |
+| `TestAgent_MethodsAreExactlyFour` | `ApplyMode` 다섯 중 절차가 있는 것은 넷이다 |
+| `TestAgent_NoSecondMethodType` | agent 가 `ApplyMode` 를 자기 타입으로 옮기지 않는다 |
 | `TestAgent_KillFailureStillAcksApplied` | 최선 조각이 실패해도 완료다 |
 | `TestAgent_PauseFailureStillAcksApplied` | 같음 |
 | `TestAgent_ReloadFailureAcksNotApplied` | 필수 조각은 완료를 막는다 |
@@ -317,10 +342,12 @@ sweep의 오류는 무시하고 계속 돈다. 이미 사라진 client일 수 �
 
 ---
 
+## contract 는 시간 값을 담지 않는다
+
+agent 쪽 조작 데드라인을 두지 않으므로 전환마다 달라지는 시간이 없다. agent 가 쓰는 시간은 `selfResumeAfter`·C 세션 주기·dial 타임아웃 셋뿐이고 **전부 전환과 무관하게 고정**이라 env 로 준다. contract 는 *"무엇을 어떤 메소드로 적용하라"* 만 담는다.
+
+---
+
 ## 미확정
 
-- **세 키의 페이로드 타입** — 키 이름은 정해졌고 각 키의 JSON 구조가 남았다. `spec/contract.md`에서 정한다
-
-**contract는 시간 값을 담지 않는다.** agent 쪽 조작 데드라인을 두지 않으므로 전환마다 달라지는 시간이 없다. agent가 쓰는 시간은 `selfResumeAfter`·C 세션 주기·dial 타임아웃 셋뿐이고 **전부 전환과 무관하게 고정**이라 env로 준다. contract는 *"무엇을 어떤 메소드로 적용하라"*만 담는다.
-- **`LostEdges`를 언제 지우는가** — control 이 유실을 보고 판단한 뒤여야 하지만, 그 "본 뒤"를 무엇으로 아는지 정해야 한다 ([../modules/cache.md](../modules/cache.md))
-- **sweep 간격** — 너무 짧으면 admin 콘솔을 때리고, 길면 `PAUSE`가 늦게 풀린다
+*(없음)*

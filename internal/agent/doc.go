@@ -5,5 +5,5 @@
 // which is what keeps it from forming an opinion about topology. The operator
 // says what the desired state is; the agent carries it out and reports back.
 //
-// Boundary: docs/spec/boundaries.md
+// Boundary: docs/boundaries.md
 package agent

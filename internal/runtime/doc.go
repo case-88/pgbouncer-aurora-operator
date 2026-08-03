@@ -5,8 +5,8 @@
 // interval is 100ms rather than 1s.
 //
 // Every execution subject registered here must appear in the ledger in
-// docs/runtime/concurrency.md. One that cannot fill the ledger's columns has
+// docs/concurrency.md. One that cannot fill the ledger's columns has
 // no business existing.
 //
-// Boundary: docs/spec/boundaries.md
+// Boundary: docs/boundaries.md
 package runtime

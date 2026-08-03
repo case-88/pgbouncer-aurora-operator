@@ -1,5 +1,7 @@
 # 0008. control 경계는 산문이 아니라 시그니처다
 
+> **부분 Superseded** — export 목록은 [ADR 0017](0017-control-exports-are-four.md)이 대체한다. 경계를 시그니처로 강제한다는 결정은 유효하다.
+
 날짜: 2026-07-29 · 상태: 유효
 
 ## 맥락
@@ -33,6 +35,6 @@ func Decide(snap Snapshot, now time.Time) Decision
 
 ## 결과
 
-- **강제하는 것**: [spec/boundaries.md](../spec/boundaries.md) 전체. [I-7](../spec/invariants.md#i-7-판단-호출은-하나다) · [I-8](../spec/invariants.md#i-8-control은-비결정성을-직접-부르지-않는다) · [I-9](../spec/invariants.md#i-9-내구-상태의-의미는-하나다)가 E1으로 내려간다
+- **강제하는 것**: [boundaries.md](../boundaries.md) 전체. [I-7](../invariants.md#i-7-판단-호출은-하나다) · [I-8](../invariants.md#i-8-control은-비결정성을-직접-부르지-않는다) · [I-9](../invariants.md#i-9-내구-상태의-의미는-하나다)가 E1으로 내려간다
 - **포기한 것**: `Decide`의 인자 목록이 길어진다. 필요한 값이 늘 때마다 시그니처를 고쳐야 하고, 그 변경이 호출부에 드러난다 — 이는 비용이 아니라 의도된 가시성이다
 - **틀렸다는 신호**: 인자로 넘기기 어려운 비결정성이 반복해서 나올 때. 그것은 경계를 옮길 신호이지 예외를 만들 신호가 아니다
