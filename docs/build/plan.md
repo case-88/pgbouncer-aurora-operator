@@ -234,7 +234,7 @@
 | | 배치 | 내용 | 읽는 문서 | 잠그는 것 |
 |---|---|---|---|---|
 | | B-03b | 커서 — `OpenedAt` · `Receipt` · 전이 쌍 목록 | [control-status.md](../control-status.md) | I-9 (E1) · 커서 강제 여섯 |
-| | B-03 | `Snapshot` · `Decision` · **조립** | [control.md](../control.md) · [observe-assemble.md](../observe-assemble.md) | I-9 · ADR 0014 (E1) |
+| | B-03 | `Snapshot` · `Decision` · **조립** · **양방향 미사용 필드 검사** | [control.md](../control.md) · [observe-assemble.md](../observe-assemble.md) · [boundaries.md](../boundaries.md) | I-9 · ADR 0014 (E1) |
 | | B-08 | 정제 — 게이트·주도권·좌표·missing | [evidence.md](../evidence.md) · [gates.md](../gates.md) | I-1 (E2) · I-7 |
 
 ### 통합
