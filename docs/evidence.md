@@ -99,12 +99,17 @@ RDS              5m    + 1.5s + 1s  =  5m 2.5s    <- --rds-api-timeout
 **티켓이 그 자리를 없앤다** ([observe-rds.md](observe-rds.md)).
 
 ```text
-같은 Kind 의 티켓이 있다   ->  그 근거는 아직 없다.  RDS 캐시를 안 본다
-Kind 가 다르다            ->  버리고 새로 요구한다
-티켓이 없다               ->  RDS 캐시를 본다.  fresh 창으로 판정한다
+Idle                          ->  요구한다
+Pending                       ->  그 근거는 아직 없다.  다시 요구하지 않는다
+Completed 이고 Query 가 같다   ->  그 답을 쓴다
+Completed 인데 Query 가 다르다 ->  내 질문이 아니다.  새로 요구한다
 ```
 
-티켓은 **답이 캐시에 닿을 때** 소멸하므로, 티켓이 없다는 것 자체가 *"내 질문 뒤의 답이 캐시에 있다"* 는 뜻이다. **시각을 비교할 필요가 없다.**
+**`Query` 가 같은지로 가른다.** 상태 하나로는 *"누구의 답인가"* 를 답할 수 없고, 시각으로 가르면 RDS fresh 창이 5분이라 옛 답이 통과한다.
+
+**`Query` 에 `Episode` 가 들어 있는 이유**는 같은 질문을 다른 전환 회차에 또 묻기 때문이다 ([control.md](control.md)).
+
+**periodic 과 섞이지 않는다.** immediate 이 답한 것은 상자에 있고, periodic 의 전체 그림은 `RDSFacts` 에 그대로 있다 — **immediate 은 API 하나만 부르므로 전체를 덮으면 나머지가 사라진다** ([observe-rds.md](observe-rds.md)).
 
 **막히는 것은 RDS 근거 하나뿐이다.** discovery·프로브·메타데이터는 그대로 읽고, 그 근거로 갈 수 있는 길이 있으면 간다 — Blue/Green `Suspect` 이 RDS 답보다 **green 쓰기 개방**을 먼저 보는 것이 그 예다([bluegreen.md](bluegreen.md)).
 
@@ -183,6 +188,21 @@ type blueGreenEvidence struct {
 **`Status` 와 `Deployment` 를 둘 다 드는 이유**는 어휘가 다르고 해상도가 다르기 때문이다. 함수에만 `INITIATED`·`POST` 가 있고 RDS 에만 `PROVISIONING`·`DELETING` 이 있다 — 하나로 접으면 함수를 못 쓰는 환경에서 전환 구간의 해상도를 잃는다 ([observe-bluegreen-metadata.md](observe-bluegreen-metadata.md)).
 
 **전부 소문자다.** runtime 이나 apply 가 이 타입을 만들거나 볼 **방법이 없다** ([boundaries.md](boundaries.md), E1). `Reject` 만 대문자 타입을 드는데, 그것은 `SpecFacts` 에서 그대로 옮겨 온 값이기 때문이다 ([workload.md](workload.md)).
+
+### missing 게이트도 여기서 센다
+
+`TopologyFacts.Missing` 이 멤버별 누적을 나르고([observe-cache.md](observe-cache.md)), 정제가 임계값과 비교해 **타겟 지도에 남길지**를 정한다.
+
+```text
+Missing 이 없다                  ->  지도에 있다
+Count 와 Since 가 둘 다 임계 미만  ->  지도에 남긴다.  유예 중이다
+둘 다 넘겼다                     ->  memberEvidence.Missing = true
+                                     계획의 Probes 에서 뺀다 -> 워커가 멎고 슬롯이 지워진다
+```
+
+**그 결과가 곧 타겟 지도다** — 계획의 `Probes` 가 그것이고, 코디네이터는 실행만 한다([observe-coordinator.md](observe-coordinator.md)).
+
+**`Healthy` 와 층이 다르다.** health 는 *"backend 목록에 둘 것인가"* 이고 missing 은 *"프로브를 계속 할 것인가"* 다 — 사라진 멤버도 유예 동안은 계속 찌른다([gates.md](gates.md)).
 
 ### `Healthy` 가 합성의 자리다
 
@@ -267,6 +287,9 @@ monitor 가 A 에게 직접 물어 InRecovery=true 를 들고 있다  (fresh 할
 | `TestEvidence_InRecoveryBlocksPublish` | 거부권이 게시를 막되 새 writer 를 고르지 않는다 |
 | `TestEvidence_HostChosenOncePerMember` | writer 와 reader 가 같은 멤버를 다른 주소로 게시하지 않는다 |
 | `TestEvidence_InsufficientOpensNothing` | 근거가 부족하면 어느 시나리오도 열리지 않는다 |
-| `TestEvidence_HeldTicketBlocksRDSEvidence` | 같은 `Kind` 의 티켓이 있으면 캐시의 옛 답을 근거로 안 쓴다 |
-| `TestEvidence_HeldTicketDoesNotBlockOtherEvidence` | RDS 를 기다리는 동안 프로브 근거로 전진한다 |
-| `TestEvidence_DifferentKindReplacesTicket` | 주도권이 바뀌면 옛 티켓을 버린다 |
+| `TestEvidence_PendingBlocksRDSEvidence` | `Pending` 이면 periodic 의 옛 답을 근거로 안 쓴다 |
+| `TestEvidence_PendingDoesNotBlockOtherEvidence` | RDS 를 기다리는 동안 프로브 근거로 전진한다 |
+| `TestEvidence_CompletedOtherQueryIsNotEvidence` | 다른 질문의 답을 내 답으로 안 읽는다 |
+| `TestEvidence_NewEpisodeReasksSameQuestion` | 회차가 바뀌면 같은 질문을 다시 묻는다 |
+| `TestEvidence_MissingWithinGraceStaysProbed` | 유예 안이면 계획에서 안 뺀다 |
+| `TestEvidence_MissingGateDropsTarget` | 둘 다 넘기면 계획에서 뺀다 |

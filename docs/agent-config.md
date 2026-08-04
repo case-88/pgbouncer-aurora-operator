@@ -55,11 +55,13 @@ backend host      control 이 정한 순서 그대로 둔다
 
 결정적이어야 하는 이유는 **안 바뀌면 안 쓰기** 위해서다(아래). 같은 입력에 다른 바이트가 나오면 매번 쓰고 매번 `RELOAD` 한다.
 
-## 사용자 설정이 이긴다 — 단, 계정은 덧붙인다
+## 사용자 설정이 이긴다 — 예외 둘
 
-`auth_type`·`auth_file` 의 기본값을 agent 가 넣고 사용자가 준 값이 그것을 덮는다.
+`auth_type` 의 기본값을 agent 가 넣고 사용자가 준 값이 그것을 덮는다.
 
-**`admin_users` 와 `stats_users` 만 다르다.** manager 콘솔 계정을 **사용자 값 뒤에 덧붙이고 중복을 지운다.**
+**`auth_file` 은 예외다.** operator 소유이므로 검증 단계에서 거절되고([아래](#operator-가-소유한-설정은-wire-에서-거절한다)) 렌더에 사용자 값이 도달하지 않는다 — agent 가 만든 파일을 가리켜야 하는데 사용자가 다른 경로를 주면 **manager 계정이 없는 userlist 를 읽게 되고 사이드카가 admin 명령을 못 한다.**
+
+**`admin_users` 와 `stats_users` 는 덮이되 덧붙는다.** manager 콘솔 계정을 **사용자 값 뒤에 덧붙이고 중복을 지운다.**
 
 > **`admin_users` 에 우리 계정이 없으면 사이드카가 admin 명령을 못 한다.** 그러면 이 operator 가 아무것도 못 한다.
 
@@ -134,11 +136,13 @@ database 의 host/port  거절 — control 이 정한 값이 주입된다
 
 ```text
 init container   게시된 payload 로 첫 pgbouncer.ini 를 렌더
-                 generation 마커를 파일로 남기고 종료
+                 **렌더 세대** 마커를 파일로 남기고 종료
 
-사이드카         그 마커로 applied generation 을 시드
+사이드카         그 마커로 "파일이 이미 이 세대다" 를 안다
                  -> 불필요한 기동 RELOAD 를 건너뛴다
 ```
+
+> **마커는 ack 세대가 아니다.** *"파일이 어느 세대로 렌더됐나"* 일 뿐이고, **절차를 밟았는지는 사이드카가 밟고 나서 답한다** ([agent.md](agent.md)). 둘을 같은 숫자로 두면 **부팅만 한 Pod 가 절차를 밟았다고 말한다.**
 
 **payload 가 아직 없으면 마커에 `0` 을 쓰고 baked-in 설정을 그대로 둔다.** 마커가 없거나 비어 있어도 `0` 이고 **에러가 아니다** — 첫 기동이 그렇다.
 

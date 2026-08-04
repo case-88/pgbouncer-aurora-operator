@@ -14,7 +14,11 @@
 
 > **워크로드를 읽지 않고, Aurora 를 부르지 않고, control 결정을 재구성하지 않는다.**
 
-노출 범위는 **CR 의 metadata 와 status 뿐**이다. 그것 말고 다른 입력을 받는 순간 **status 를 두 번 계산하는 코드**가 되고, 둘이 어긋나면 어느 쪽이 맞는지 말할 수 없다.
+노출 범위는 **CR 의 metadata 와 status**, 그리고 **표시 상자**뿐이다. 그것 말고 다른 입력을 받는 순간 **status 를 두 번 계산하는 코드**가 되고, 둘이 어긋나면 어느 쪽이 맞는지 말할 수 없다.
+
+**표시 상자가 예외가 아닌 이유는 거기에 계산할 것이 없기 때문이다** ([observe-kube.md](observe-kube.md)). agent 가 쓴 문자열 둘이고, 화면이 그것을 파싱해 그리는 것이 전부다 — **판정은 하나도 들어 있지 않다.** 판단 결과는 여전히 CR status 에서만 온다.
+
+**그것이 관측 캐시가 아닌 것도 중요하다.** 캐시를 열면 topology 도 probe 도 보이고, 그 순간 화면이 *"지금 writer 는 누구인가"* 를 스스로 답할 수 있게 된다.
 
 ## 모든 replica 가 서빙한다
 
@@ -51,7 +55,7 @@ Reader 가 nil     ->  HTTP 에러로 표현한다.  panic 하지 않는다
 
 | 이름 | 잠그는 것 |
 |---|---|
-| `TestWeb_ReadsOnlyCRStatus` | 워크로드도 Aurora 도 안 읽는다 |
+| `TestWeb_ReadsOnlyCRStatus` | CR status 와 표시 상자 말고는 안 읽는다. **관측 캐시를 열지 않는다** |
 | `TestWeb_ServesFromNonLeader` | 리더십이 필요 없다 |
 | `TestWeb_NilReaderIsHTTPError` | manager 를 죽이지 않는다 |
 | `TestWeb_KeepsLastKnownGood` | 갱신 실패에 빈 페이지를 안 준다 |

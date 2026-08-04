@@ -24,15 +24,51 @@ type Cursor struct {
     Transition Transition // 무슨 전환인가
     Phase      Phase
     Step       Step
-    Since      time.Time  // 이 (phase, step) 이 된 시각. 모든 대기의 기준 시계
+    Since      time.Time  // 이 (phase, step) 이 된 시각. 단계별 대기의 기준
+    OpenedAt   time.Time  // 이 전환이 처음 열린 시각. **전환 끝까지 안 바뀐다**
+    Exit       ExitPath   // 정상 · 만료 · 실패. 강행 경로를 재시작이 알아야 한다
 
     // 전환마다 커밋하는 것이 다르다. 하나만 non-nil 이다.
     Writer    *WriterCursor
     BlueGreen *BlueGreenCursor
 }
+
+// ExitPath 는 이 전환이 어떤 길로 끝나고 있는가다.
+type ExitPath string
+
+const (
+    ExitNormal  ExitPath = ""        // 아직 정상 경로
+    ExitTimeout ExitPath = "Timeout" // switchTimeout 만료. 검증 없이 강행 중
+    ExitFailed  ExitPath = "Failed"  // FAILED 또는 롤백
+)
 ```
 
 **`Since` 를 저장하지 않으면 재시작마다 만료가 리셋된다.** operator 가 만료 상한보다 짧은 주기로 재시작되면 만료가 영원히 오지 않는다 ([state.md](state.md)).
+
+## `OpenedAt` 이 `Since` 와 따로 있는 이유
+
+**`switchTimeout` 은 창이 처음 열린 시각부터 잰다** ([bluegreen.md](bluegreen.md)). 그런데 `Since` 는 phase 가 전진할 때마다 갱신되므로 **최초 시각을 잃는다.**
+
+```text
+Confirm/Started   Since = t0   OpenedAt = t0
+Switch/Started    Since = t1   OpenedAt = t0   ← switchTimeout 은 여기서도 t0 기준
+Settle/Started    Since = t2   OpenedAt = t0
+```
+
+**둘이 재는 것이 다르다.** `Since` 는 *"이 단계에 얼마나 머물렀나"*(단계별 대기)이고, `OpenedAt` 은 *"이 전환이 얼마나 됐나"*(전체 예산)다.
+
+## `Exit` 이 없으면 강행 경로를 재시작이 복원하지 못한다
+
+만료나 `FAILED` 에서는 health 와 ack 를 건너뛰고 강행한다([bluegreen.md](bluegreen.md)). **그 사실이 커서에 없으면 재시작한 틱이 정상 경로로 착각한다.**
+
+```text
+Resume/Started 에서 재시작
+   Exit 이 없다   ->  이 뒤가 green settle 인지 blue 롤백인지 알 수 없다
+   Exit=Failed    ->  롤백이다.  blue 로 되돌린다
+   Exit=Timeout   ->  표준명으로 강행 settle 이다
+```
+
+**`RESUME` 이 남았는지는 따로 안 든다** — `Published[writer].Mode` 가 suspend 계열이면 아직 풀어야 한다는 뜻이므로 유도된다(아래).
 
 ## 시나리오가 아니라 전환이다
 
@@ -133,11 +169,22 @@ var blueGreenPhases = []Phase{
 **`Started` 는 게시할 payload 를 재구성할 수 있는 것을 담는다.** 이름만 저장하면 재시작 후 *"무엇을 하려 했는지"* 를 다시 관측해서 정하게 되고, 그새 관측이 바뀌었으면 **다른 대상으로 전환한다** ([state.md](state.md)).
 
 ```go
+// Receipt 은 그 역할에 **실제로 게시한 것**의 영수증이다.
+// 재시작한 틱이 이것만으로 같은 payload 를 다시 만든다.
+type Receipt struct {
+    Generation      int64
+    Hosts           []string           // 게시한 순서 그대로
+    Port            int32
+    Mode            contract.ApplyMode // 그때 고른 메소드
+    SkipReloadAfter int64              // 0 이면 없음
+    Converged       int64              // Done 에서 채운다. 수렴 확인한 generation
+}
+
 type WriterCursor struct {
-    NewWriter  string
-    OldWriter  string
-    Generation int64 // 게시한 generation
-    Converged  int64 // Done 에서 채운다. 수렴 확인한 generation
+    NewWriter string
+    OldWriter string
+    // 역할마다 따로 든다 — Switch 는 writer 를, Settle 은 reader 를 게시한다
+    Published map[contract.Role]Receipt
 }
 
 type BlueGreenCursor struct {
@@ -146,10 +193,24 @@ type BlueGreenCursor struct {
     TargetPort    int32
     JumpedIPs     []string // 인계 판정의 비교 대상 (bluegreen.md)
     OneShot       bool     // PAUSE 가 없는 경로인가
-    Generation    int64
-    Converged     int64
+    Published     map[contract.Role]Receipt
 }
+```
 
+## generation 은 역할마다 따로다
+
+`Publication` 하나가 ConfigMap 하나가 되고([control.md](control.md)) ConfigMap 은 역할마다 하나이므로, **generation 도 역할마다 흐른다.**
+
+이전 초안은 `Generation`·`Converged` 를 커서에 하나씩 뒀다. **그러면 writer 와 reader 의 마지막 게시를 동시에 볼 수 없다** — Blue/Green 은 둘 다 보고 판정하고([bluegreen.md](bluegreen.md)의 *"역할 적용 완료"*), writer 도 `Switch` 에 writer 를 `Settle` 에 reader 를 게시한다.
+
+## `Receipt` 이 payload 를 통째로 드는 이유
+
+[state.md](state.md)는 `Started` 가 **정확히 같은 payload 를 재생**할 수 있어야 한다고 한다. 이름만 저장하면 재시작한 틱이 *"무엇을 하려 했는지"* 를 다시 관측해서 정하고, 그새 관측이 바뀌었으면 **다른 대상으로 전환한다.**
+
+```text
+Settle/Started 커밋 -> ConfigMap 쓰기 전에 죽음
+   Receipt 이 없다   ->  최신 관측으로 reader 목록과 메소드를 다시 고른다
+   Receipt 이 있다   ->  적힌 그대로 다시 쓴다.  두 번 써도 결과가 같다 (I-5)
 ```
 
 **`JumpedIPs` 가 커서에 있는 이유**는 인계 확인이 *"1차 점프 때 게시했던 바로 그 IP"* 와 비교하기 때문이다. 목록이 흔들리면 무엇과 비교할지가 사라진다 ([bluegreen.md](bluegreen.md)).
@@ -225,4 +286,8 @@ var allowed = map[[2]at]bool{ /* ... */ }
 | `TestCursor_AllowedPairsAreTransitionScoped` | 한 전환의 `Switch` 에서 다른 전환의 phase 로 못 간다 |
 | `TestCursor_ConfirmAndSuspectShareOrd` | 둘 사이 전이가 없다 |
 | `TestCursor_OneShotSkipsResume` | `Switch/Done → Settle/Started` 가 허용된다 |
-| `TestCursor_SinceSurvivesRestart` | 만료 시계가 리셋되지 않는다 |
+| `TestCursor_SinceSurvivesRestart` | 단계 대기 시계가 리셋되지 않는다 |
+| `TestCursor_OpenedAtSurvivesPhaseAdvance` | 전체 예산 시계는 phase 가 전진해도 그대로다 |
+| `TestCursor_ReceiptReplaysExactPayload` | 게시 직전에 죽어도 같은 것을 다시 쓴다 |
+| `TestCursor_PerRoleGeneration` | writer 와 reader 의 수렴을 따로 본다 |
+| `TestCursor_ForcedExitSurvivesRestart` | 강행 경로가 정상 경로로 안 읽힌다 |

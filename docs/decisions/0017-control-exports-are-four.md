@@ -20,7 +20,7 @@ func (c *Coordinator) Sync(plan control.ObservationPlan)
 
 **넷이다** — `Decide` · `Snapshot` · `Decision` · `ObservationPlan`.
 
-`SubscriptionKey` 와 `DirectSubscription` 은 `ObservationPlan` 안에 있으므로 그것을 통해 보인다.
+`SubscriptionKey` 같은 하위 타입은 `ObservationPlan` 안에 있으므로 그것을 통해 보인다.
 
 **숫자를 규칙으로 삼지 않는다.** 규칙은 *"판단이 아닌 것은 export 하지 않는다"* 이고, 숫자는 그 규칙이 지금 만들어 낸 결과다. `TestControlExportsOneFunction` 이 **함수**는 하나임을 잠그고, 타입 목록은 [boundaries.md](../boundaries.md)가 갖는다.
 

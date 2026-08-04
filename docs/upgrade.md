@@ -31,6 +31,27 @@ upgradeWindow 있음        startup 에서는 점검만 하고 시작하지 않�
 | `Startup` | **실제로 campaign 을 시작한다** (`upgradeWindow` 가 없을 때) |
 | `StartupCheck` | image drift 와 contract 안전만 **보고한다.** 기존 Deployment 를 바꾸지 않는다 |
 
+### 승인은 재시작을 넘어야 한다
+
+`upgradeWindow` 가 있는 CR 에서 operator 가 재시작하면 **관측만으로는 구별이 안 된다.**
+
+```text
+역할 하나만 새 이미지다
+   승인된 campaign 이 진행 중인가        ->  이어 간다
+   누가 손으로 이미지를 바꾼 drift 인가   ->  건드리지 않는다.  `None` 처럼 둔다
+```
+
+`StartupCheck` 에는 시작 권한이 없으므로([위](#그래서-권한이-둘로-갈린다)) 잘못 이어 가면 **창 밖에서 롤아웃이 돈다.**
+
+> **승인한 대상 이미지를 `status.collect.approvedAgentImage` 에 남긴다** ([control.md](control.md)).
+
+```text
+관측된 부분 이미지 == approvedAgentImage   ->  승인된 continuation 이다.  이어 간다
+다르거나 값이 없다                        ->  drift 다.  다음 창까지 안 건드린다
+```
+
+**커서가 아니라 collect 인 이유는 수명이다.** campaign 은 커서를 갖지 않고([아래](#campaign-은-커서를-갖지-않는다)) 관측으로 복원하는데, **승인 사실만은 관측에 없다.**
+
 **나중에 추가된 CR 은 synthetic startup 을 받지 않는다.** 받으면 CR 을 하나 만들 때마다 그 CR 의 agent 가 즉시 교체되고, 그것은 사용자가 요청한 적 없는 재시작이다.
 
 ## `Initializing` 과 `Running`
@@ -207,5 +228,6 @@ cron 파싱과 다음 발생 계산은 [runtime 대장 6번](concurrency.md)의 
 | `TestUpgrade_PinSurvivesReleaseChange` | pin 은 release 로 안 바뀐다 |
 | `TestUpgrade_SmartWaitsForAckNotReady` | Ready 만으로 writer 로 넘어가지 않는다 |
 | `TestUpgrade_ReconcilePreservesUnownedImage` | 권한 없는 role 의 이미지를 보존한다 |
+| `TestUpgrade_DriftIsNotContinuation` | 승인 기록이 없는 부분 이미지를 이어 가지 않는다 |
 | `TestUpgrade_BadCronIsRecordedNotRetried` | 초당 한 번 파싱 실패하지 않는다 |
 | `TestUpgrade_FreezeAllowsApprovedCampaignOnly` | 불일치가 새 campaign 을 만들지 않는다 |

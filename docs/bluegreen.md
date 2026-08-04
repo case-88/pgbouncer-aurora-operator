@@ -809,6 +809,8 @@ Switch/Started 커밋
 
 * 사용자가 `verify-full`을 명시하면 **준비모드부터** **`require`로 낮춘다**. B/G 대응의 특이 사항으로 알린다
 
+  > **낮춘 값은 게시로 나간다.** `Publication.ServerTLSMode` 가 그것을 나르고([control.md](control.md)), 빈 값이면 사용자 설정 그대로다. 별도 경로를 두지 않는 이유는 **강등과 복원이 backend host 교체와 같은 generation 에 실려야** 하기 때문이다 — 따로 나가면 host 는 green 인데 TLS 는 아직 `verify-full` 인 구간이 생긴다.
+
 **강등은 B/G 동안만이고 끝나면 되돌린다.** IP 좌표를 쓰는 것이 B/G 대응 전용이므로, 그 사유가 사라지면 사용자가 지정한 값으로 복원한다.
 
 ```text
@@ -885,7 +887,8 @@ RDS 가 알려 주는 `MISSING_SOURCE`·`MISSING_TARGET` 은 **비대칭이 있�
 | `TestBlueGreen_SuspectCancelsOnReadWriteReturn`        | 오판이면 되돌아간다              |
 | `TestBlueGreen_SuspectCancelsOnExpiry`                 | 만료는 강행이 아니라 취소다         |
 | `TestBlueGreen_SuspectIsSkippedWhenMetadataWorks`      | 옵셔널 phase 다             |
-| `TestBlueGreen_TargetMapFreezesAtWindowOpen`           | 창 안에서 지도가 바뀌지 않는다       |
+| `TestBlueGreen_FirstJumpTargetIsFixed`                 | 1차 점프 대상만 커서에 고정된다      |
+| `TestBlueGreen_SecondJumpRechoosesFromMap`             | 2차는 그때의 healthy 에서 다시 고른다 |
 | `TestBlueGreen_UsesIPNotName`                          | 좌표는 IP가 기본              |
 | `TestBlueGreen_FallsBackToNameWhenIPUnreachable`       | IP 폴백                   |
 | `TestBlueGreen_TwoShotHoldsUntilGreenWritable`         | 두방 경로                   |
@@ -894,7 +897,7 @@ RDS 가 알려 주는 `MISSING_SOURCE`·`MISSING_TARGET` 은 **비대칭이 있�
 | `TestBlueGreen_OneShotDecidedAtSwitchEntry`            | 한방 판정은 진입 시점의 관측이다      |
 | `TestBlueGreen_ReaderResumesWithoutWaiting`            | 역할별 개별 진행, 배리어 없음       |
 | `TestBlueGreen_ResumeAlwaysRunsOnExpiry`               | 걸어 놓은 것은 반드시 푼다         |
-| `TestBlueGreen_WindowExtendsOnlyWithEvidence`          | 근거 없이 연장하지 않는다          |
+| `TestBlueGreen_WindowNeverExtends`                     | 어떤 근거로도 연장하지 않는다        |
 | `TestBlueGreen_ExpiryForcesSettleWithoutHealth`        | 만료는 검증 없이 이름으로 돌아간다     |
 | `TestBlueGreen_ExpiryResumesBeforeSettle`              | 멈춘 채 닫지 않는다             |
 | `TestBlueGreen_ResumeEntersOnGreenWritable`            | `POST` 없이도 `Resume`에 든다 |

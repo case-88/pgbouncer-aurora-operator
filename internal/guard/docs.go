@@ -49,8 +49,9 @@ var (
 	slugDropRe  = regexp.MustCompile("[^\\p{L}\\p{N}\\s_-]")
 	// 문서가 언급하는 CR 경로. 앞에 무언가.가 붙은 것은 다른 객체의 경로이므로
 	// 제외한다 — Deployment.spec.template 을 우리 CR 로 오인하지 않기 위해서다.
-	// 파일 이름(spec.go)은 CR 경로가 아니다 — 확장자로 끝나면 잡지 않는다.
-	specPathRe = regexp.MustCompile(`(?:^|[^\w.])(spec\.[a-zA-Z][a-zA-Z0-9.]*)`)
+	// CR 경로는 소문자로 시작한다. `spec.Targets` 처럼 대문자면 Go 필드다.
+	// 파일 이름(spec.go)도 CR 경로가 아니다 — 확장자로 끝나면 잡지 않는다.
+	specPathRe = regexp.MustCompile(`(?:^|[^\w.])(spec\.[a-z][a-zA-Z0-9.]*)`)
 	goFileRe   = regexp.MustCompile(`\.go$`)
 )
 

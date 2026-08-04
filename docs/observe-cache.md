@@ -17,7 +17,7 @@
 | `bluegreenMetadata` | CR | `BlueGreenMetadataEntry` | 그 CR 의 B/G 워커 | 60s · 1s · 100ms |
 | `resolve` | CR | `ResolveEntry` | 그 CR 의 resolve 루프 | 1s |
 | `rds` | CR | `RDSEntry` | RDS 중앙 워커 | 5분 + immediate |
-| `rdsTicket` | CR | `RDSTicket` | RDS 중앙 워커 | 발급·소멸 시 |
+| `rdsImmediate` | CR | `immediateBox` | RDS 중앙 워커 | 발급·완료·만료 시 |
 | `kube` | CR | `KubeEntry` | informer | watch |
 
 **`rds` 도 CR 별이다.** 호출은 리전 벌크 하나지만([ADR 0007](decisions/0007-rds-central-worker-token-bucket.md)) **결과는 CR 별로 나눠 쓴다** — 그러지 않으면 CR 하나만 물어본 immediate 결과가 나머지 CR 의 값을 지운다([observe-rds.md](observe-rds.md)).
@@ -79,10 +79,11 @@ type Cache struct {
     resolve   map[CRKey]*atomic.Pointer[ResolveEntry]
     kube      map[CRKey]*atomic.Pointer[KubeEntry]
 
-    rds       map[CRKey]*atomic.Pointer[RDSEntry]
-    // 발급받고 아직 답이 안 온 immediate 요청. CR 당 최대 하나
-    // ([observe-rds.md](observe-rds.md)).
-    rdsTicket map[CRKey]*atomic.Pointer[RDSTicket]
+    rds map[CRKey]*atomic.Pointer[RDSEntry] // periodic 이 만든 전체 그림
+
+    // immediate 의 상태와 답을 **한 값으로** 든다. 둘로 나누면 읽는 쪽이
+    // 찢어진 그림을 본다 ([observe-rds.md](observe-rds.md)).
+    rdsImmediate map[CRKey]*atomic.Pointer[immediateBox]
 }
 ```
 
@@ -130,6 +131,26 @@ control 이 만드는 것   { Lane, Member, Coordinate }        의미만
 | 키 추가·삭제 | **계획이 바뀔 때만** | `mu` 를 짧게 잡는다 |
 
 `atomic.Pointer`를 **맵 값으로** 두는 것이 이 분리를 만든다. 맵 전체를 `atomic.Pointer[map[...]]`로 두면 항목 하나 갱신에 맵을 복사해야 하고, 100ms 주기에서 그것이 곧 초당 수백 번의 맵 할당이다.
+
+### discovery 슬롯도 누적한다 — missing 카운터
+
+**`probe` 만 누적하는 것이 아니다.** missing 게이트는 멤버별 **연속 미관측 횟수와 최초 부재 시각**을 요구하는데([gates.md](gates.md)), 그것은 *"관측의 부재"* 라 프로브가 셀 수 없다.
+
+```go
+// discovery 슬롯은 이전 목록과 새 목록을 비교해 Missing 을 누적한다.
+func (c *Cache) discoverySlot(key LaneKey) *discoverySlot
+func (s *discoverySlot) Put(e DiscoveryEntry, now time.Time)
+```
+
+```text
+Checked=false 인 패스   ->  세지 않는다.  조회 실패와 멤버 부재는 다르다
+멤버가 목록에 있다       ->  그 멤버의 Missing 을 지운다
+멤버가 목록에 없다       ->  Count++ · Since 는 처음 사라진 시각 그대로
+```
+
+**임계값과 비교하지 않는다.** 그것은 control 의 일이다 — *"워커는 카운터를 늘 같은 규칙으로 누적하고, control 이 임계값과 비교해 결론짓는다"* 가 이미 규칙이다([gates.md](gates.md)). **probe 에만 적용하던 그 경계를 discovery 에도 그대로 쓴다.**
+
+**재시작하면 0 에서 시작한다.** 그동안은 미관측이라 판단하지 않고 기존 구성이 유지된다([I-10](invariants.md#i-10-근거가-부족하면-판단하지-않는다)) — 프로세스 로컬로 두는 대가이고, gates.md 가 health 카운터에 대해 이미 받아들인 것과 같다.
 
 ### 워커는 맵을 조회하지 않는다
 
@@ -185,7 +206,6 @@ type ProbeEntry struct {
     Key        ProbeKey
     Level      Level     // 지금 어떤 상태이고 얼마나 그러했는가
     Edges      []Edge    // 최근 60초 샘플. 읽어도 줄지 않는다
-    LastSeq    EdgeToken // 마지막으로 발급한 순번. control 이 여기까지 봤다고 말할 단위
     StartedAt  time.Time // **결과가 오기 전에** 찍는다
     ObservedAt time.Time
 }
@@ -245,9 +265,11 @@ func (c *Cache) PutRDS(cr CRKey, e RDSEntry)
 // 코디네이터의 resolve 루프가 부른다
 func (c *Cache) PutResolve(cr CRKey, e ResolveEntry)
 
-// RDS 중앙 워커가 부른다 — 발급과 소멸이 짝이다
-func (c *Cache) PutRDSTicket(cr CRKey, t RDSTicket)
-func (c *Cache) dropRDSTicket(cr CRKey)
+// RDS 중앙 워커만 부른다. 셋 다 상자를 통째로 교체한다 —
+// 상태와 답이 한 포인터에 있으므로 중간 그림이 보이지 않는다.
+func (c *Cache) putRDSPending(cr CRKey, b immediateBox)
+func (c *Cache) completeRDSIfCurrent(cr CRKey, id uint64, r RDSResult)
+func (c *Cache) expireRDSPending(cr CRKey, now time.Time)
 
 // 코디네이터가 부른다 — 워커 정지와 짝이다
 func (c *Cache) dropProbe(key ProbeKey)
@@ -262,9 +284,9 @@ type cacheView struct {
     Discovery map[Lane]*DiscoveryEntry
     BlueGreenMetadata *BlueGreenMetadataEntry
     Probes    []ProbeEntry
-    Resolve   *ResolveEntry
-    RDS       *RDSEntry
-    RDSTicket *RDSTicket
+    Resolve      *ResolveEntry
+    RDS          *RDSEntry     // periodic
+    RDSImmediate *immediateBox // 상태와 답이 한 값이다
     Kube      *KubeEntry
 }
 ```
@@ -281,31 +303,24 @@ type cacheView struct {
 
 `Start`와 `Put`이 갈리는 것이 **stall 판정의 전부다.** `StartedAt > ObservedAt`이 *"던졌는데 답이 안 왔다"*이고, 그 간격이 주기를 크게 넘으면 워커가 멈춘 것이다 ([evidence.md](evidence.md)).
 
-### 순번은 control 이 자기 표시를 놓을 단위다
+### 순번과 checkpoint 를 두지 않는다
 
-```go
-type EdgeToken uint64   // Edge 는 위에서 정의했다
-```
+이전 초안은 엣지마다 순번을 발급하고 control 이 *"여기까지 봤다"* 를 적어, **밀려난 전이가 있는지** 판정하게 했다. **그 프로토콜을 두지 않는다.**
 
-```text
-Put      Seq = LastSeq + 1 로 append
-view     엣지와 그 최대 Seq 를 함께 준다
-control  판단 -> checkpoint 저장 -> "여기까지 봤다" 를 자기 쪽에 적는다
-```
-
-**캐시는 그 표시를 모른다.** control 이 어디까지 봤는지는 control 이 들고 있고, 캐시는 60초가 지나 밀려나는 것 외에 아무것도 버리지 않는다(위).
-
-이전 초안은 `ackEdges`로 control 이 캐시를 줄이게 했다. **그러면 한 항목을 쓰는 놈이 둘이 되어 갱신자 하나 규칙이 깨진다.**
-
-**유실은 캐시가 세지 않는다.** 셀 수가 없다 — *"이 샘플을 control 이 봤는가"* 는 control 의 표시를 알아야 답할 수 있고, 캐시는 그것을 모른다.
-
-**control 이 자기 표시로 안다.**
+밀려나려면 control 이 60초 동안 안 읽어야 한다.
 
 ```text
-버퍼의 가장 오래된 Seq  >  내 표시 + 1   ->  그 사이가 밀려났다. 못 본 전이가 있다
+창       프로브 100ms · 틱 100ms   ->  매 틱 한 개.  600 칸 버퍼가 안 찬다
+평상시   프로브 10s   · 틱 1s      ->  60초에 여섯 개
 ```
 
-비교할 재료가 이미 둘 다 있다 — 버퍼의 첫 `Seq` 와 control 이 들고 있는 표시. **캐시에 세는 필드를 두면 그 값이 누구 기준인지 답할 수 없다.**
+**60초를 못 읽는 경우는 프로세스가 죽은 것이고, 그러면 캐시도 함께 사라진다.** 성립할 자리가 없는 규칙이다.
+
+**소비자도 없었다.** *"못 본 전이가 있다"* 를 알았을 때 무엇을 하는지가 어느 시나리오에도 없고, 표시를 담을 필드도 `ProbeFacts` 에도 CR status 에도 없었다.
+
+> 규칙을 지우는 가장 좋은 방법은 **그 규칙이 성립할 자리를 없애는 것**이다.
+
+**순서는 `At` 이 답한다.** 프로브 주기가 100ms 이상이므로 같은 시각에 둘이 들어오지 않는다.
 
 ### 각 메소드가 하는 일
 
@@ -330,7 +345,7 @@ mu.Unlock
 
 ```text
 이전 항목 Load  (없으면 zero 에서 시작)
-  Seq = LastSeq + 1 로 Edge append
+  Edge append
   res.Reachable 이 이전과 같으면  →  Count++
                         다르면  →  Since = now · Count = 1
   60초를 넘긴 Edge 를 앞에서 자른다   ← 세지 않는다. 판정은 읽는 쪽이 한다
@@ -370,7 +385,7 @@ mu.Lock
 mu.Unlock
 ```
 
-**`dropCR` 이 `rds` 와 `rdsTicket` 도 지운다.** 전부 CR 별이므로 예외가 없다 — 이전 초안은 `rds` 만 전역이라 *"지울 수 없다"* 는 예외를 두고 있었다.
+**`dropCR` 이 `rds` 와 `rdsImmediate` 도 지운다.** 전부 CR 별이므로 예외가 없다 — 이전 초안은 `rds` 만 전역이라 *"지울 수 없다"* 는 예외를 두고 있었다.
 
 ### `Put`이 `Level`을 만든다
 
@@ -404,6 +419,10 @@ mu.Unlock
 | `TestCache_WorkerNeverTouchesMap` | 뜨거운 경로에 맵 조회가 없다 |
 | `TestCache_ViewNilMeansUnobserved` | 미관측과 빈 결과를 구별한다 |
 | `TestCache_SlotReuseKeepsCount` | 워커가 재시작해도 누적이 이어진다 |
-| `TestCache_ImmediateDoesNotClobberOtherCR` | 한 CR 의 immediate 결과가 다른 CR 값을 안 지운다 |
+| `TestCache_MissingCountsOnlyCheckedPasses` | 조회 실패한 패스를 부재로 세지 않는다 |
+| `TestCache_MissingResetsOnReturn` | 멤버가 돌아오면 누적이 지워진다 |
+| `TestCache_ImmediateDoesNotClobberPeriodic` | immediate 답이 periodic 의 전체 그림을 안 덮는다 |
+| `TestCache_LateCompletionIgnored` | 옛 `ticketID` 의 완료가 새 요청을 안 건드린다 |
+| `TestCache_ImmediateStateAndAnswerAreOneRead` | 상태와 답이 찢어져 읽히지 않는다 |
 | `TestCache_ResolveKeepsLastGoodOnFailure` | 실패한 이름은 이전 값과 옛 `At` 을 그대로 든다 |
 | `TestCache_ConcurrentPutAndView` | `-race`에서 워커 N개와 조립이 동시에 돌아도 깨끗하다 |

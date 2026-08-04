@@ -184,27 +184,72 @@
 
 **메트릭 기록은 각 계층이 자기 배치에서 한다.** B-0a 는 지표와 라벨을 **정의만** 한다 ([map.md](../map.md)).
 
-### 관측과 판단의 뼈대
+### 순서는 의존이 정한다
 
-| | 배치 | 내용 | 잠그는 것 |
-|---|---|---|---|
-| | B-00 | 이름 resolve 루프 + 코디네이터 CR 판별 | [observe-coordinator.md](../observe-coordinator.md) |
-| | B-06a | discovery writer 판정·host 조합 — 순수 함수 | I-1 · [observe-discovery.md](../observe-discovery.md) |
-| | B-06b | 캐시 스토어 + 슬롯 | [observe-cache.md](../observe-cache.md) |
-| | B-06c | 워커 골격 — 연결 수명·주기·정지 | [observe-worker.md](../observe-worker.md) |
-| | B-06d | discovery 소스 + 실측 | I-6 (E1) · [observe-discovery.md](../observe-discovery.md) |
-| | B-07 | monitor 워커 + 프로브 + 실측 | I-6 (E1) · [observe-probe.md](../observe-probe.md) |
-| | B-03 | `Snapshot` · `Decision` · **조립**(`observe/assemble.go`) · `control/plan.go` | I-9 · ADR 0014 (E1) |
-| | B-03b | 커서 타입 구현 | I-9 (E1) · [control-status.md](../control-status.md) |
-| | B-04 | runtime 틱 펌프 — CR 별 self-scheduled · CR 별 뮤텍스 | [reconcile.md](../reconcile.md) |
-| | B-05 | contract 타입 + golden | [contract.md](../contract.md) (E2) |
+**타입 → 생산자 → 소비자 → 통합** 이다. 단순 번호순이 아니다.
+
+```text
+계약 타입        contract · control 의 경계 타입
+   │             (Decision 이 contract.Role · ApplyMode 를 쓰므로 먼저다)
+   ▼
+저장             캐시 스토어와 슬롯
+   │
+   ▼
+생산자           워커 골격 → 소스 넷 → resolve · RDS
+   │
+   ▼
+소비자           Snapshot · 조립 · 커서 · 정제
+   │
+   ▼
+통합             틱 펌프 · 코디네이터 · apply
+```
+
+### 계약 타입
+
+| | 배치 | 내용 | 읽는 문서 | 잠그는 것 |
+|---|---|---|---|---|
+| | **B-05** | `contract` — `Role` · `ApplyMode` · `Desired` · `Ack` · `RuntimeSettings` + golden | [contract.md](../contract.md) | wire 가 조용히 안 바뀐다 (E2) |
+| | **B-03t** | `control` 경계 타입 — 축 · `WorkerSpec` · `DialTarget` · 번역 타입 · `RDSPendingFacts` | [control.md](../control.md) | control 이 observe 를 import 하지 않는다 (E1) |
+
+**B-05 가 맨 앞이다.** `Decision` 이 `contract.Role` 과 `contract.ApplyMode` 를 쓰므로 그것 없이는 `control` 타입을 옮길 수 없다.
+
+### 저장과 생산자
+
+| | 배치 | 내용 | 읽는 문서 | 잠그는 것 |
+|---|---|---|---|---|
+| | B-06a | discovery writer 판정·host 조합 — **순수 함수** | [observe-discovery.md](../observe-discovery.md) | I-1 |
+| | B-06b | 캐시 스토어 일곱 + 슬롯 + missing 누적 | [observe-cache.md](../observe-cache.md) | 갱신자 하나 · 뜨거운 경로에 락 없음 |
+| | B-06c | 워커 골격 — 연결 수명·주기·정지·backoff | [observe-worker.md](../observe-worker.md) | 정지는 동기 (E2) |
+| | B-06d | discovery 소스 + 실측 | [observe-discovery.md](../observe-discovery.md) | I-6 (E1) |
+| | B-07 | monitor 프로브 소스 + 실측 | [observe-probe.md](../observe-probe.md) | I-6 (E1) |
+| | **B-07b** | **Blue/Green 메타데이터 소스** — 연결 둘 · green 우선 | [observe-bluegreen-metadata.md](../observe-bluegreen-metadata.md) | `Capable` 은 연결에 붙는다 |
+| | **B-07c** | **RDS 중앙 워커** — 토큰 버킷 · 우편함 · 비행 상한 | [observe-rds.md](../observe-rds.md) · [ADR 0020](../decisions/0020-rds-immediate-is-asynchronous.md) | 늦은 완료가 새 요청을 안 건드린다 |
+| | **B-07d** | **Kube informer** — 워크로드·게시물·manager | [observe-kube.md](../observe-kube.md) | 읽기 실패를 부재로 안 읽는다 |
+| | B-00 | resolve 루프 + 코디네이터 — `Sync` 전체 spec 비교 | [observe-coordinator.md](../observe-coordinator.md) | spec 이 바뀌면 워커를 갈되 슬롯은 남긴다 |
+
+**B-00 이 생산자 맨 뒤다.** 코디네이터는 워커 골격과 소스 넷이 다 있어야 켜고 끌 것이 생긴다.
+
+### 소비자
+
+| | 배치 | 내용 | 읽는 문서 | 잠그는 것 |
+|---|---|---|---|---|
+| | B-03b | 커서 — `OpenedAt` · `Receipt` · 전이 쌍 목록 | [control-status.md](../control-status.md) | I-9 (E1) · 커서 강제 여섯 |
+| | B-03 | `Snapshot` · `Decision` · **조립** | [control.md](../control.md) · [observe-assemble.md](../observe-assemble.md) | I-9 · ADR 0014 (E1) |
+| | B-08 | 정제 — 게이트·주도권·좌표·missing | [evidence.md](../evidence.md) · [gates.md](../gates.md) | I-1 (E2) · I-7 |
+
+### 통합
+
+| | 배치 | 내용 | 읽는 문서 | 잠그는 것 |
+|---|---|---|---|---|
+| | B-09 | apply 계층 전체 — 병합·렌더·거절·클러스터 쓰기 | [workload.md](../workload.md) · [crd.md](../crd.md) | **I-2 (E1)** · I-3 (E2) |
+| | B-04 | 틱 펌프 — 순서 · CR 별 뮤텍스 · `TryImmediate` 배선 | [reconcile.md](../reconcile.md) | 커밋 실패면 아무것도 안 나간다 |
+
+**B-09 가 B-04 앞이다.** 틱이 `apply.Merge` 와 `apply.ApplyWorkload` 를 부르므로 그것들이 먼저 있어야 한다.
 
 ### 그 위에 얹히는 것
 
 | 배치 | 내용 | 읽는 문서 | 잠그는 것 |
 |---|---|---|---|
-| B-08 | 정제 — 게이트를 한 번만 세고, 멤버 health 를 합성하고, 주도권을 정하고, 좌표를 고른다 | [evidence.md](../evidence.md) · [gates.md](../gates.md) | I-1 (E2) · I-7 |
-| B-09 | apply 계층 전체 — 렌더·병합·거절·워크로드 정규화, 그리고 **`apply.go` 의 클러스터 쓰기** | [workload.md](../workload.md) · [crd.md](../crd.md) | **I-2 (E1)** · I-3 (E2) |
 | B-10 | agent — 세션 A/B/C · 메소드 넷 + `resume` 세대 · Secret · ini/userlist 렌더 · 원자적 쓰기 · `--init` | [agent.md](../agent.md) · [agent-config.md](../agent-config.md) | 파일 멱등과 명령 멱등의 분리 |
 | B-11 | acceptance 하네스 — 멱등 케이스 자동 생성 · 실측 fixture 재생 | [../gates.md](../gates.md) · ADR 0016 | **I-5 (E2)** |
 | B-12 | 시나리오 `writer` | [writer.md](../writer.md) | 커서 강제 여섯 |

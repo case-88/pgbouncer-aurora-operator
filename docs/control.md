@@ -18,7 +18,9 @@ func Decide(snap Snapshot, now time.Time) Decision
 
 시계도, 네트워크도, Kubernetes도 없다. 같은 입력에 항상 같은 출력이 나온다 ([ADR 0008](decisions/0008-control-boundary-is-a-signature.md), E1).
 
-`Decide` · `Snapshot` · `Decision` 셋만 export한다. 시나리오 판정 함수가 소문자이므로 runtime이나 apply가 그것을 부를 **방법이 없다** ([boundaries.md](boundaries.md)).
+**export 하는 함수는 `Decide` 하나다.** 시나리오 판정 함수가 소문자이므로 runtime이나 apply가 그것을 부를 **방법이 없다** ([boundaries.md](boundaries.md)).
+
+**데이터 타입은 경계를 건너는 만큼 export 한다** — `Snapshot` · `Decision` · `ObservationPlan` 과 그 안의 것들 ([ADR 0017](decisions/0017-control-exports-are-four.md)).
 
 ## `Snapshot` — 조립이 복사해 넣는 것
 
@@ -29,13 +31,14 @@ func Decide(snap Snapshot, now time.Time) Decision
 type Snapshot struct {
     Spec    SpecFacts      // 병합·검증까지 끝난 사용자 spec
     Cursor  CursorFacts    // CR status 에서 읽은 커서. 내구 상태
+    Collect CollectFacts   // 커서 밖의 내구 사실. 아래
     Cadence CadenceFacts   // 주기와 예산. 아래
 
     Topology map[Lane]*TopologyFacts // discovery 결과
     Probes   []ProbeFacts            // 구독 하나에 하나
     BlueGreenMetadata *BlueGreenMetadataFacts // 함수 결과. green 우선으로 고른 하나
     RDS       *RDSFacts  // 이 CR 의 RDS 관측
-    RDSTicket *RDSTicket // 쏘고 답을 기다리는 중이면 non-nil. 그동안 다시 안 쏜다
+    RDSPending RDSPendingFacts // immediate 요청이 지금 어느 상태인가. 아래
     Kube     *KubeFacts              // 워크로드·게시물·manager
     Resolve  map[string]ResolvedName // 이름 -> 지금 그 이름이 가리키는 IP
 
@@ -96,6 +99,14 @@ type TopologyFacts struct {
     Readers    []string
     Endpoints  map[string]string
     Port       int32
+
+    // 지금 목록에 없는 멤버와 누적. 정제가 missing 게이트를 여기서 센다.
+    Missing map[string]MissingFacts
+}
+
+type MissingFacts struct {
+    Since time.Time
+    Count int
 }
 
 type ProbeFacts struct {
@@ -114,7 +125,6 @@ type ProbeFacts struct {
 // EdgeFacts 는 전이 판정에 쓰는 것만 남긴 샘플이다.
 // observe 의 `Edge` 는 `HostCheck` 를 통째로 나르지만(디버깅), 판정이 보는 것은 다섯뿐이다.
 type EdgeFacts struct {
-    Seq       uint64 // 구독별 순번. "여기까지 봤다" 를 말하는 단위
     At        time.Time
     Reachable bool
     ReadOnly  bool
@@ -142,6 +152,43 @@ type RDSFacts struct {
     Cluster    *ClusterFacts             // 이 CR 의 것 하나
     Instances  map[string]InstanceFacts  // 그 클러스터의 멤버만
     BlueGreen  *BlueGreenDeploymentFacts // 이 CR 의 것 하나
+}
+
+// RDSPendingFacts 는 이 CR 의 immediate 요청 상태다.
+// **값 하나다** — `nil` 하나에 미발급·대기·완료·교체·만료를 겹쳐 담으면
+// 상태 둘을 따로 읽다가 찢어진 그림을 본다 ([observe-rds.md](observe-rds.md)).
+type RDSPendingFacts struct {
+    State RDSPendingState
+    Query RDSQuery // 무엇을 물었나. State=Idle 이면 무의미하다
+
+    // State=Completed 일 때만 의미가 있다
+    Outcome    RDSOutcome
+    Answer     RDSAnswerFacts
+    ObservedAt time.Time
+}
+
+type RDSPendingState string
+
+const (
+    RDSIdle      RDSPendingState = "Idle"      // 물어본 적 없다. 요구할 수 있다
+    RDSPending   RDSPendingState = "Pending"   // 발급받고 답을 기다린다
+    RDSCompleted RDSPendingState = "Completed" // 이 질문의 답이 여기 있다
+)
+
+// RDSQuery 는 "무엇을 물었나" 다. 같은 질문인지를 이것으로 가른다.
+type RDSQuery struct {
+    Kind    EvidenceKind
+    Cluster string
+    Subject string // 그 질문이 가리키는 인스턴스. WriterDeleted 가 쓴다
+    Episode string // 이 전환 회차. 커서가 있으면 그 커서의 신원, 없으면 빈다
+}
+
+// RDSAnswerFacts 는 immediate 이 받아 온 것이다. 질문마다 모양이 다르므로
+// 쓰는 쪽만 non-nil 이다. **periodic 결과와 다른 자리에 산다** — immediate 은
+// API 하나만 부르므로 periodic 의 전체 그림을 덮으면 나머지가 사라진다.
+type RDSAnswerFacts struct {
+    BlueGreen *BlueGreenDeploymentFacts // BlueGreenStart · BlueGreenEnd
+    Instance  *InstanceFacts            // WriterDeleted
 }
 
 type ClusterFacts struct {
@@ -175,6 +222,7 @@ type BlueGreenDeploymentFacts struct {
 }
 
 type KubeFacts struct {
+    Checked    bool // false 면 아래는 무의미하다. 빈 것과 못 읽은 것을 가른다
     ObservedAt time.Time
     Pods       map[Role][]PodFacts
     Deployment map[Role]DeploymentFacts
@@ -191,6 +239,8 @@ type PodFacts struct {
     HasAck    bool
     Ack       contract.Ack
 }
+
+> **agent 의 표시용 annotation 둘은 여기 없다.** `Snapshot` 에 없으므로 판단은 볼 방법이 없고([observe-kube.md](observe-kube.md)), CR status 도 거치지 않는다.
 
 type DeploymentFacts struct {
     Exists             bool
@@ -277,7 +327,7 @@ func decideWriter(ev evidenceSet, cur *cursor, now time.Time) ...
 
 ```go
 type Decision struct {
-    Workload    *WorkloadIntent      // Deployment · Service · PDB. nil 이면 안 건드린다
+    Workload    bool                 // 워크로드를 맞출 것인가. 무엇으로는 여기 없다 (아래)
     AgentImage  map[Role]AgentImages // 이미지 쓰기 권한을 받은 역할만
     Reclaim     []Reclaim            // 지울 Pod. 비어 있으면 아무것도 안 지운다
     Publish     map[Role]Publication // backend host. 역할마다 하나
@@ -286,13 +336,6 @@ type Decision struct {
     RDS         *RDSRequest          // nil 이면 이 틱에 안 쏜다
     Gate        Gate                 // 이번 틱에 무엇이 나갔나 (gates.md)
     NextTick    time.Duration        // 다음 틱까지
-}
-
-// WorkloadIntent 는 이 CR 의 워크로드가 이래야 한다는 최종 상태다.
-// 병합·검증이 끝난 spec 을 그대로 나른다 — apply 는 다시 병합하지 않는다
-// ([boundaries.md](boundaries.md)).
-type WorkloadIntent struct {
-    Spec SpecFacts
 }
 
 // AgentImages 는 그 역할의 컨테이너 이미지 둘이다.
@@ -313,15 +356,33 @@ type Publication struct {
     Generation int64      // control 이 매긴다. 단조 증가
     Hosts      []string   // 순서가 의미다 — load_balance_hosts 가 이 순서를 본다
     Port       int32
-    Mode       ApplyMode  // 메소드 넷 + resume
+    Mode       contract.ApplyMode // 메소드 넷 + resume
     SkipReloadAfter int64 // 0 이면 없음. contract.md 의 선택 필드
+
+    // Blue/Green 창 동안만 사용자 값을 낮춘다. 빈 값이면 사용자 설정 그대로다
+    // ([bluegreen.md](bluegreen.md)).
+    ServerTLSMode string
 }
 
 // StatusWrite 는 CR 에 쓸 것 전부다. 커서와 표시가 한 쓰기에 담긴다.
 type StatusWrite struct {
-    Cursor CursorFacts  // 다음 틱의 판단 입력
-    Report ReportFacts  // 사람이 보는 것. control 은 만들기만 하고 읽지 못한다
+    Cursor  CursorFacts  // 다음 틱의 판단 입력
+    Collect CollectFacts // 커서 **밖**의 내구 사실. 아래
+    Report  ReportFacts  // 사람이 보는 것. control 은 만들기만 하고 읽지 못한다
 }
+
+// CollectFacts 는 다시 얻기 느려 기억해 두는 것이다 ([crd.md](crd.md)).
+// **커서와 수명이 다르다** — 커서는 전환이 끝나면 해제되고 이것은 남는다.
+type CollectFacts struct {
+    LastCompletedDeployment string   // 이미 끝낸 Blue/Green ([state.md](state.md))
+    BlueGreenTargets        []string // green 멤버 목록. 창 중 재시작 대비
+    ApprovedAgentImage      string   // 승인된 campaign 의 대상 이미지 ([upgrade.md](upgrade.md))
+    RDS                     *RDSCollect
+}
+
+// RDSCollect 는 재시작을 넘어야 하는 RDS 사실이다.
+// **필드는 아직 미확정이다** — 자리만 정해져 있고 B-03 이 채운다 ([state.md](state.md)).
+type RDSCollect struct{}
 
 // RDSRequest 는 "이 근거가 필요하다" 다. API 체인을 control 이 알지 않는다.
 type RDSRequest struct {
@@ -345,6 +406,30 @@ const (
 
 **전부 최종 상태형이다.** 실행 순서가 필요하면 필드를 늘리는 것이 아니라 step 을 나눈다 ([ADR 0006](decisions/0006-phase-is-a-transition-cursor.md)).
 
+### `Workload` 가 `bool` 인 이유 — control 은 k8s 를 못 든다
+
+**렌더 입력을 `Decision` 에 실을 수 없다.** 그 안에 `PodSpec`·`Affinity` 같은 k8s 타입이 들어가는데 **control 은 그것을 import 할 수 없다**([boundaries.md](boundaries.md)). 실으려면 control 이 k8s 스키마를 통째로 다시 정의해야 하고, 그러면 그것이 세 번째 번역 지점이 된다.
+
+**그래서 축을 나눈다.**
+
+```text
+해도 되는가    Decision.Workload      control 이 답한다 — spec 이 유효한가 · 게이트가 열렸나
+무엇으로       runtime 이 든 병합 결과   apply 가 그대로 렌더한다
+```
+
+**병합은 틱마다 한 번, runtime 이 부른다.**
+
+```text
+merged := apply.Merge(cr)                        <- 한 번만 병합한다
+snap   := observe.Assemble(cache, merged, now)   <- 판단이 쓰는 것만 SpecFacts 로
+dec    := control.Decide(snap, now)
+dec.Workload -> apply.ApplyWorkload(merged, dec.AgentImage)   <- **같은 merged 다**
+```
+
+**같은 객체를 넘기므로 apply 가 CR 을 다시 읽지 않는다.** 재조회하면 `Snapshot` 과 다른 `resourceVersion` 의 spec 을 섞게 되고, 그 차이는 재현되지 않는다.
+
+**조립이 `merge.go` 를 부르지 않는다.** 부르면 observe 가 apply 를 import 하게 되고 방향이 뒤집힌다 — **runtime 이 둘 다 부르는 자리**다.
+
 ### 워크로드와 게시가 다른 필드인 이유
 
 **`Publication` 하나는 ConfigMap 하나가 되고 워크로드는 Deployment·Service·PDB 가 된다.** 축이 셋 다 다르다.
@@ -366,6 +451,12 @@ agent 이미지   upgrade 판정         campaign 중에만        AgentImageOnl
 
 `Name` 을 함께 싣는 이유는 **로그와 표시가 UID 만으로는 읽히지 않기 때문**이다. 판정에는 쓰지 않는다.
 
+### `Episode` 가 질문의 일부인 이유
+
+같은 `{Kind, Cluster, Subject}` 를 **다른 전환 회차에** 또 물을 수 있다. `Completed` 가 남아 있으면 옛 답을 이번 회차의 답으로 읽는다 — RDS fresh 창이 5분이라 시각으로도 안 걸러진다.
+
+**커서가 있으면 그 커서의 신원이 회차다.** 커서는 전환 하나에 하나이고 전환이 바뀌면 해제되므로([control-status.md](control-status.md)), 그것이 곧 *"같은 회차인가"* 를 답한다. 커서 없는 질문(zone aware)은 비워 둔다 — 새 멤버의 AZ 는 회차와 무관하다.
+
 ### `AgentImage` 가 맵이고 비어 있을 수 있다
 
 **관측된 이미지는 연속성 사실이지 쓰기 권한이 아니다** ([upgrade.md](upgrade.md)).
@@ -381,8 +472,8 @@ campaign 이 지금 고른 역할   ->  그 역할만 맵에 담는다
 
 ```text
 Open             전부 나간다
-AgentImageOnly   Workload = nil · Publish 비움 · Reclaim 비움.  AgentImage 만 남는다
-Closed           넷 다 비운다
+AgentImageOnly   Workload = false · Publish · Reclaim 비움.  AgentImage 만 남는다
+Closed           넷 다 끈다
 ```
 
 **게이트가 값을 고치지 않고 지운다.** 고치면 *"판정은 이랬는데 저렇게 나갔다"* 를 표시가 설명할 수 없다 ([gates.md](gates.md)).
@@ -401,6 +492,10 @@ Closed           넷 다 비운다
 
 **`ReportFacts` 는 `Snapshot` 에 없다.** 만들기만 하고 읽지 못하는 것이 I-9 의 E1 이다.
 
+**`CollectFacts` 는 `Snapshot` 에 있다.** 그것이 `Report` 와 갈리는 지점이다 — collect 는 **다음 틱의 판단 입력**이므로 읽어야 하고([crd.md](crd.md)), report 는 표시라 읽으면 안 된다.
+
+**커서 안에 두지 않는 이유는 수명이다.** `LastCompletedDeployment` 는 *"이 전환이 이미 끝났나"* 를 답하는데, **커서는 끝나면 해제되므로 그때 함께 사라진다** ([state.md](state.md)).
+
 ---
 
 ## 관측 계획은 control이 만든다
@@ -408,17 +503,50 @@ Closed           넷 다 비운다
 ```go
 // ObservationPlan 은 "워커 집합이 이래야 한다" 는 최종 상태다.
 // control 이 소유하고 observe 가 읽는다 ([ADR 0017](decisions/0017-control-exports-are-four.md)).
+//
+// **주기가 소스마다 다르므로 계획에 하나로 담을 수 없다.** 평상시에도
+// discovery 3s · monitor 10s · 메타데이터 60s 다. 워커가 소스 종류를 보고
+// 주기를 다시 고르면 *"주기는 control 이 정한다"* 가 깨진다.
 type ObservationPlan struct {
-    SourceDiscovery bool                // blue 쪽 discovery 를 돌릴 것인가
-    TargetDiscovery *TargetDiscovery    // green 쪽 — nil 이면 안 돈다
-    BlueGreenMetadataFunc bool          // Blue/Green 메타데이터 함수를 돌릴 것인가
-    Direct          []DirectSubscription
-    Cadence         time.Duration       // 이 CR 의 모드에서 나온 값 하나
+    Discovery map[Lane]WorkerSpec // lane 마다 워커 하나. 각자 연결 둘
+    BlueGreen *WorkerSpec         // CR 당 하나. nil 이면 안 돈다
+    Probes    map[SubscriptionKey]ProbeSpec
+    Resolve   []string // resolve 루프가 풀 이름 전부
 }
 
-type TargetDiscovery struct {
-    Endpoint string // green 클러스터 엔드포인트
+// WorkerSpec 은 **워커 하나를 만드는 데 필요한 전부**다.
+// `Sync` 가 이것을 통째로 비교한다 — 하나라도 다르면 다른 워커다(아래).
+type WorkerSpec struct {
+    Targets  []DialTarget  // 그 소스가 요구하는 연결 전부
+    Every    time.Duration // 이 소스의 주기
+    Budget   time.Duration // 사이클 하나를 덮는 타임아웃 (--postgres-timeout)
+    Lifetime time.Duration // 연결 수명 (--postgres-connect-interval)
+}
+
+// DialTarget 은 붙을 곳 하나다. **이름이든 IP 든 여기서 갈린다** —
+// Blue/Green 창의 source 를 IP 에 고정하는 것도 계획이 여기 IP 를 적어 주는 것이지
+// 워커가 판단하는 것이 아니다.
+type DialTarget struct {
+    Address  string // 인스턴스 엔드포인트 이름 또는 IP
     Port     int32
+    Database string  // spec.discovery.database
+    TLS      TLSMode // spec.discovery.sslMode
+    Auth     AuthRef
+}
+
+type TLSMode string
+
+// AuthRef 는 자격증명이 **어디 있는지**다. 값을 담지 않는 것이 규칙이다 —
+// 담으면 그것이 Snapshot 과 로그와 status 로 번진다.
+type AuthRef struct {
+    SecretName  string
+    UserKey     string
+    PasswordKey string
+}
+
+type ProbeSpec struct {
+    Spec             WorkerSpec // 연결 하나
+    ExpectedIdentity string     // 다른 인스턴스가 답하면 도달 실패로 강등한다
 }
 
 // SubscriptionKey 는 의미만 담는다. CR 은 코디네이터가 붙인다
@@ -429,13 +557,6 @@ type SubscriptionKey struct {
     Coordinate Coordinate
 }
 
-type DirectSubscription struct {
-    Key              SubscriptionKey
-    Endpoint         string // 어디로 붙나 — 이름이든 IP 든
-    Port             int32
-    ExpectedIdentity string // 이 인스턴스가 답해야 한다. 프로브 대상은 늘 인스턴스라 비지 않는다
-}
-
 // ResolvedName 은 이름 하나가 지금 가리키는 곳이다.
 type ResolvedName struct {
     IP string
@@ -443,7 +564,9 @@ type ResolvedName struct {
 }
 ```
 
-**`Cadence` 가 구독마다가 아니라 계획에 하나 있다.** 가속은 CR 단위이기 때문이다 ([operator.md](operator.md)).
+**가속은 CR 단위이지만 주기는 소스마다 다르다.** control 이 *"지금 어떤 창인가"* 를 판정하고, 그 창에서 각 소스가 쓸 값을 골라 `WorkerSpec.Every` 에 적어 준다 ([operator.md](operator.md)). **워커는 왜 그 값인지 모른다.**
+
+**`Auth` 가 계획에 실린다.** `DialTarget` 이 그것을 요구하는데 계획에 없으면 코디네이터가 CR 을 다시 읽어야 하고, 그러면 관측 계층이 `Snapshot` 과 다른 spec 을 볼 수 있다.
 
 코디네이터는 스스로 무엇을 볼지 정하지 않는다. **`Decision`에 실려 오는 계획을 받아 실행한다.**
 
@@ -515,7 +638,9 @@ type ResolvedName struct {
 
 **계획은 최종 상태형이다.** 코디네이터가 하는 일은 계획과 현재 워커 집합의 차이를 맞추는 것뿐이다. Blue/Green 창에서 "지도를 고정한다"는 것은 **창이 열린 동안 같은 계획을 계속 내보낸다**는 뜻이다.
 
-늦게 도착한 결과는 세대 번호가 아니라 **구독 키가 막는다.** 좌표가 키에 들어 있으므로 계획이 바뀌면 키가 달라지고, 키가 같다면 그 결과는 여전히 유효하다.
+늦게 도착한 결과는 **워커 교체가 막는다.** 계획의 `WorkerSpec` 이 하나라도 달라지면 코디네이터가 그 워커를 **동기로 멈추고** 다시 켜므로([observe-coordinator.md](observe-coordinator.md)), 멈춘 워커의 늦은 쓰기는 존재하지 않는다.
+
+**의미 키만으로는 못 막는다.** 키는 *"무엇을 알고 싶은가"* 이고 주소·포트·자격증명은 거기 없다.
 
 ### 주기도 계획의 일부다
 

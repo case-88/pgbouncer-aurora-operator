@@ -84,6 +84,69 @@ active = operator 범위
 
 ---
 
+# 무엇으로 주고받나
+
+```text
+Desired   ConfigMap <cr>-<role> 의 data["desired.json"]
+          operator 가 쓰고 agent 가 읽는다
+
+Ack       Pod annotation "pgbouncer-aurora.io/ack"
+          agent 가 자기 Pod 에 쓰고 operator 가 읽는다
+```
+
+**키 이름은 contract 가 소유한다.** 양쪽이 같은 문자열을 봐야 하므로 여기 말고 둘 자리가 없다.
+
+## agent 는 자기 역할의 ConfigMap 하나만 watch 한다
+
+```go
+Watch:  ConfigMaps(ns).Watch(ctx, ListOptions{
+            FieldSelector: "metadata.name=" + configMapName,
+        })
+```
+
+**역할 하나의 Pod 전부가 같은 ConfigMap 을 공유한다.** 그래서 Pod 마다 폴링하는 것보다 훨씬 가볍다 — replica 가 늘어도 API 부하가 그만큼 늘지 않는다.
+
+**끊기면 호출자가 다시 연다.** watch 는 서버가 언제든 닫으므로 재연결이 정상 경로다.
+
+## 부재의 종류를 가른다
+
+```text
+ConfigMap 이 없다        ->  아직 게시된 것이 없다.  에러가 아니다
+desired 키가 없거나 빈다  ->  같음
+있는데 파싱이 안 된다     ->  **에러다**
+```
+
+**앞의 둘과 셋째가 다르다.** 앞은 *"아직 적용할 것이 없다"* 이고 셋째는 *"뭔가 잘못됐다"* 다 — 뭉개면 깨진 payload 를 *"게시 안 됨"* 으로 읽고 조용히 지나간다.
+
+## ack 는 strategic-merge patch 로 쓴다
+
+```go
+PostAck: Pods(ns).Patch(ctx, podName, types.StrategicMergePatchType, patch)
+         // metadata.annotations 의 그 키 하나만 건드린다
+```
+
+**그 annotation 하나만 건드리는 것이 요점이다.** 그래서 두 성질이 공짜로 나온다.
+
+```text
+교체된 Pod   ack 없이 시작한다.  이전 Pod 의 ack 를 물려받지 않는다
+삭제된 Pod   자기 stale ack 를 가지고 사라진다
+```
+
+**Pod 가 그 상태를 소유한다.** operator 가 남의 ack 를 지우거나 옮길 자리가 없다.
+
+## 권한
+
+```text
+agent      configmaps  get · watch      자기 역할의 것
+           pods        patch            자기 Pod
+operator   configmaps  get · list · watch · create · update
+           pods        get · list · watch · patch
+```
+
+**agent 에 Secret 권한은 없다** — 마운트로 읽으므로 API 를 안 부른다([agent-config.md](agent-config.md)).
+
+---
+
 # wire
 
 ## operator 가 쓰는 것 — `Desired`
@@ -160,29 +223,63 @@ generation N+1   applyMode: resume               파일이 그대로다
 ```yaml
 minSupportedContract: 1
 maxSupportedContract: 2
-appliedContractVersion: 1
 appliedGeneration: 8
-backendHosts: [db-0.example]     # 실제로 적용된 것
-failures: [kill]                 # KILL/PAUSE 가 실패했으면. 없으면 빈 목록
 selfResumed: false               # 자가 해제가 일어났는가
 ```
 
 ```go
 // Ack 는 agent 가 Pod annotation 에 쓰는 것이다.
 type Ack struct {
-    MinSupportedContract   int
-    MaxSupportedContract   int
-    AppliedContractVersion int
-    AppliedGeneration      int64
-    BackendHosts           []string // 실제로 적용된 것
-    Failures               []string // KILL/PAUSE 가 실패했으면. 없으면 빈 목록
-    SelfResumed            bool
+    MinSupportedContract int   // 이 둘이 dialect 교집합을 만든다 (위)
+    MaxSupportedContract int
+    AppliedGeneration    int64 // 이것 하나가 수렴 판정이다 (아래)
+    SelfResumed          bool  // 매니저가 green 개방을 검증 못 한 채 흘려보냈을 수 있다
+                               // ([bluegreen.md](bluegreen.md))
 }
+
+**넷이 전부이고, 넷 다 판단이 실제로 쓴다.** 늘리려면 *"이 값이 달라지면 매니저가 다르게 행동하는가"* 에 답이 있어야 한다 — 없으면 [`state` 키](agent.md)로 간다.
 ```
+
+### generation 은 게시 단위다 — 조각마다 두지 않는다
+
+```text
+generation 8   게시 하나.  "이 payload 를 적용하라" 는 지시 하나
+               그 안에 파일 쓰기 · RELOAD · PAUSE · KILL 이 들어 있다
+```
+
+**조각에 세대를 붙이면 조각 수만큼 세대가 생긴다.** `RELOAD` 도 `KILL` 도 자기 세대를 갖지 않는데 `PAUSE` 만 가질 이유가 없다.
+
+**조각별 사실은 `ack` 가 담지 않는다.** 축이 둘이고 **키도 둘이다.**
+
+```text
+ack.appliedGeneration   그 세대의 절차를 밟았는가       판단 입력
+state                   그중 어느 최선 조각이 실패했나   표시
+```
+
+**판단이 쓰는 것과 사람이 보는 것을 같은 키에 담지 않는다.** `ack` 는 바뀌면 reconcile 을 깨우므로([agent.md](agent.md)), 표시 값이 거기 있으면 **판단이 안 쓰는 변화에 틱이 깨어난다.**
+
+### `appliedGeneration` 이 곧 "그 세대의 절차를 밟았다" 이다
+
+**필드를 늘려 멈춤을 따로 증명하지 않는다.** 대신 **그 세대를 읽은 Pod 는 부팅이든 아니든 그 절차를 밟는다** ([agent.md](agent.md)).
+
+```text
+suspend 세대 8 을 읽었다  ->  PAUSE 를 보낸다.  부팅 중이어도 보낸다
+                              그다음 8 을 ack 한다
+```
+
+**`PAUSE` 는 보내는 순간 접수되므로**(위) 응답을 못 받아도 멈춘 것이고, 실패하는 유일한 경로는 dial 실패다 — 그것은 `state` 에 남는다.
+
+> 이전 초안은 init marker 가 `appliedGeneration` 을 seed 하게 두어, **파일을 렌더한 것과 절차를 밟은 것이 같은 숫자로 표현됐다.** 그러면 hold 중에 부팅한 Pod 가 멈추지 않고 *"멈췄다"* 고 답한다 ([agent-config.md](agent-config.md)).
+
+**`SHOW STATE` 를 판단 입력으로 올리지 않는다.** 그쪽은 1분 주기 표시이고([agent.md](agent.md)), 판정이 그것을 기다리면 전환이 분 단위가 된다.
 
 **범위가 둘인 것이 교집합을 가능하게 한다**(위). 하나만 쓰면 *"이 agent 가 무엇까지 알아듣나"* 를 알 수 없어 operator 가 항상 최소값으로 말하게 된다.
 
-**`Failures` 가 문자열 목록인 이유**는 최선 조각의 실패가 **사실**이기 때문이다 ([agent.md](agent.md)). 실패가 완료를 막지 않으므로 이 값이 비어 있지 않아도 `AppliedGeneration` 은 채워진다.
+**적용된 host 목록과 적용한 contract version 은 여기 없다.** 둘 다 `appliedGeneration` 이 이미 답하는 것을 다시 말할 뿐이다 — **그 세대를 적용했다면 그 세대의 host 를 그 세대의 dialect 로 적용한 것이다.**
+
+그래도 사람은 보고 싶어 하므로 [`state` 키](agent.md)로 간다. **거기서 둘이 어긋나 있으면 그것이 곧 agent 버그**이고, 매니저가 그것으로 다르게 행동할 일은 없다.
+
+**최선 조각의 실패도 여기 없다.** `KILL`·`PAUSE` 가 실패해도 **매니저가 다르게 행동하지 않는다** — 전환은 그대로 진행된다([agent.md](agent.md)). 판단이 안 쓰는 값을 판단 입력 키에 두면 그것이 바뀔 때마다 reconcile 이 깨어난다.
 
 ### `state` 를 두지 않는다
 
@@ -190,7 +287,7 @@ type Ack struct {
 
 **매니저는 자기가 어떤 세대를 보냈는지 안다** — suspend 세대에 대한 ack 가 곧 `holding` 이다. 중복이고, 그 이름은 [`SHOW STATE` 가 가져간다](agent.md).
 
-`error` 는 상태가 아니라 **사실**이다. 무엇이 실패했는지가 `failures` 에 담기고, `state: error` 하나로 뭉개면 *"무엇이"* 가 사라진다.
+`error` 는 상태가 아니라 **사실**이다. 무엇이 실패했는지는 `state` 키가 담고, `state: error` 하나로 뭉개면 *"무엇이"* 가 사라진다.
 
 **범위를 둘로 쓰는 것이 교집합을 가능하게 한다.** 하나만 쓰면 *"이 agent 가 무엇까지 알아듣나"* 를 알 수 없어 operator 가 항상 최소값으로 말하게 된다.
 

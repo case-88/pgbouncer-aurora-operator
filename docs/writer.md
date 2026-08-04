@@ -65,9 +65,11 @@ w1 회복 후  writer=[r1]   reader=[w1, r2]    ← 여기서 한 번 스왑
 
 +6.4s부터 +16.8s까지 **구 writer가** **`aurora_replica_status()`** **출력에서 아예 빠진다**(8.8\~13.7s). 2멤버 클러스터가 잠시 1멤버로 보인다.
 
-**그래도 이 시나리오는 아무것도 하지 않아도 된다.** 그 시점에 writer host는 이미 바뀌었고 구 writer는 애초에 reader host 목록에 없었으므로, 사라짐이 게시를 바꾸지 않는다. 유예 장치가 필요 없는 이유다 ([gates.md](gates.md)).
+**그래도 이 시나리오는 게시를 바꾸지 않는다.** 그 시점에 writer host 는 이미 바뀌었고 구 writer 는 애초에 reader host 목록에 없었다.
 
-창을 닫는 조건만 이 사실을 반영한다 — "구 writer가 healthy"가 아니라 **"구 writer가 목록에 다시 나타나고, 그다음 프로브가 health 게이트를 통과"** 다. 사라진 동안에는 프로브 타겟에도 없어 결과 자체가 없다.
+**하지만 프로브는 계속 돈다.** 부재 8.8\~13.7초는 missing 유예 30초 안이므로 **타겟 지도에 그대로 남는다** ([gates.md](gates.md)). 사라지자마자 빼면 missing 게이트가 할 일이 없어진다 — *"인정하면 프로브를 끄고 지운다"* 가 그 게이트의 정의다.
+
+창을 닫는 조건이 그 덕을 본다 — **"구 writer 가 목록에 다시 나타나고, 그다음 프로브가 health 게이트를 통과"** 인데, **프로브가 이미 돌고 있으므로 나타난 직후부터 센다.** 껐다 켜면 `healthyThreshold` 를 처음부터 세게 되어 그만큼 창이 길어진다.
 
 ### 창은 주도권이다
 
@@ -172,7 +174,8 @@ discovery가 확정한 writer가 직전에 게시된 writer와 다를 때 연다
 | 이름                                                | 잠그는 것                                  |
 | ------------------------------------------------- | -------------------------------------- |
 | `TestWriterChange_OpensWindowAndPublishesWriter`  | 진입과 첫 게시                               |
-| `TestWriterChange_ReaderListFrozenDuringWindow`   | 창의 정의 — reader ConfigMap이 바뀌지 않는다 |
+| `TestWriterChange_ReaderListDoesNotShrink`        | 창의 정의 — **줄지 않는다.** 늘어나는 것은 막지 않는다 |
+| `TestWriterChange_FallbackPublishesDuringWindow`   | 2멤버에서 reader 가 없으면 창 안에서도 게시한다 |
 | `TestWriterChange_SwapsOnOldWriterRecovery`       | 회복 경로 — 목록 복귀 + health 게이트 통과          |
 | `TestWriterChange_ReaderCannotShrinkDuringWindow` | 창이 주도권을 갖는다                            |
 | `TestWriterChange_SwapsOnExpiry`                  | 만료 경로 — oldWriter를 넣지 않는다              |

@@ -181,10 +181,11 @@ failover  ->  writer 가 재시작  ->  우리 연결이 끊긴다
 ```go
 // 연결 하나의 상태. 워커가 소유하므로 락이 없다.
 type link struct {
-    conn     Conn      // 코디네이터의 Dialer 가 준 것 (observe-coordinator.md)
-    openedAt time.Time // 수명 만료 판정
-    fails    int       // 연속 실패 횟수. backoff 의 지수
-    nextTry  time.Time // 이 시각 전에는 다시 붙지 않는다
+    target   control.DialTarget // **재연결이 여기로 돌아온다**
+    conn     Conn               // 코디네이터의 Dialer 가 준 것
+    openedAt time.Time          // 수명 만료 판정
+    fails    int                // 연속 실패 횟수. backoff 의 지수
+    nextTry  time.Time          // 이 시각 전에는 다시 붙지 않는다
 }
 ```
 
@@ -286,11 +287,11 @@ discovery는 애초에 주기가 안 바뀐다(대장 1번 행). monitor와 메�
 // R 은 그 소스의 결과 타입이다 — 타입 매개변수가 있으므로
 // **discovery 워커에 프로브 슬롯을 넘기는 코드가 컴파일되지 않는다** (E1).
 type worker[R any] struct {
-    links  []*link       // 소스가 요구하는 연결 전부. 개수는 소스마다 정해져 있다
-    source source[R]     // 무엇을 묻는가
-    sink   sink[R]       // 결과를 어디에 담는가
-    every  time.Duration // 수명 동안 고정. 다르면 다른 워커다 (위)
-    budget time.Duration // 사이클 하나를 덮는 타임아웃 (위)
+    spec   control.WorkerSpec // 무엇에 어떻게 붙나. 수명 동안 고정이다
+    dial   Dialer             // **재연결이 여기로 온다.** 워커는 어떻게 여는지 모른다
+    links  []*link            // spec.Targets 하나에 하나
+    source source[R]          // 무엇을 묻는가
+    sink   sink[R]            // 결과를 어디에 담는가
 
     stopped chan struct{} // 닫히면 루프가 나간다
     done    chan struct{} // 루프가 나가며 닫는다 — Stop 이 이것을 기다린다
@@ -308,15 +309,19 @@ type sink[R any] interface {
     Put(r R, now time.Time) // 답이 왔을 때
 }
 
-func newWorker[R any](links []*link, src source[R], dst sink[R],
-                      every, budget time.Duration) *worker[R]
+// spec 이 연결 개수·주기·예산·수명을 다 정한다. 인자가 흩어지지 않는다.
+func newWorker[R any](spec control.WorkerSpec, dial Dialer,
+                      src source[R], dst sink[R]) *worker[R]
 
 // Run 은 즉시 한 번 관측하고, 그 뒤로 주기만큼 자며 돈다. 티커를 쓰지 않는다 (위).
+// **ctx 는 leader 컨텍스트에서 내려온다** — 리더십을 잃으면 관측도 끊긴다.
 func (w *worker[R]) Run(ctx context.Context)
 
 // Stop 은 동기다. 진행 중인 관측을 기다리고 연결을 닫는다. 여러 번 불러도 안전하다.
 func (w *worker[R]) Stop()
 ```
+
+**시계와 지터를 타입으로 강제하지 않는다.** 만료 지터와 backoff 는 되돌리기 쉬운 구현 세부이고, 필드로 주입하든 헬퍼로 두든 위 규칙이 달라지지 않는다 — **설계가 한 모양을 강제할 이유가 없는 자리**다.
 
 **`Start` 를 실제로 쓰는 것은 프로브 슬롯뿐이다.** 나머지 둘은 아무것도 하지 않는다 — stall 판정이 프로브 전용이기 때문이다([evidence.md](evidence.md)). 그래도 인터페이스에 두는 이유는 **골격이 셋 다 같아야 정지 규칙의 테스트가 한 벌이기 때문**이다(위).
 

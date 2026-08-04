@@ -209,7 +209,6 @@ Blue/Green 감지의 1조건이 정확히 엣지다. `read_only=true`만 보면 
 ```go
 // Edge 는 완료된 샘플 하나다.
 type Edge struct {
-    Seq   EdgeToken  // 구독별 순번. control 이 "여기까지 봤다" 를 말하는 단위
     At    time.Time
     Check HostCheck
 }
@@ -269,7 +268,7 @@ type Level struct {
 
 **시간이 지나 밀려나는 것은 판단이 아니다.** 워커가 하는 일은 **적는 것**과 **60초 넘은 것을 밀어내는 것** 둘뿐이고, 둘 다 의견이 들어가지 않는다.
 
-**밀려난 것을 캐시가 세지 않는다.** *"이것을 control 이 봤는가"* 는 control 의 표시를 알아야 답할 수 있고 캐시는 그것을 모른다. **읽는 쪽이 버퍼의 첫 `Seq` 와 자기 표시를 비교해 판정한다** ([observe-cache.md](observe-cache.md)).
+**밀려난 것을 세지 않는다.** control 이 매 틱 읽으므로 60초 버퍼가 밀릴 자리가 없고, *"못 본 전이"* 를 소비하는 판정도 없다 ([observe-cache.md](observe-cache.md)).
 
 사실 control이 분 단위로 멈추면 어떤 상한도 못 버틴다. **상한값보다 그 판정이 있다는 것이 중요하다.**
 

@@ -39,10 +39,15 @@ var boundaries = map[string]Rules{
 	// no randomness, and no sibling package: every input arrives as an
 	// argument. Only contract is allowed, since a Decision names the payload
 	// that will be published.
+	//
+	// encoding/json is banned for a different reason than the rest. Turning a
+	// Decision into bytes is apply's job; an encoder here means the wire is
+	// being built in the wrong place. It also means a decision can never pry
+	// open the agent's display annotations, whatever else changes.
 	"control": {
 		Imports: []string{
 			"k8s.io/", "sigs.k8s.io/", "github.com/aws/",
-			"net", "os", "math/rand", "crypto/rand",
+			"net", "os", "math/rand", "crypto/rand", "encoding/json",
 			pkg("observe"), pkg("apply"), pkg("runtime"), pkg("agent"), pkg("guard"),
 		},
 		Calls: clockCalls,

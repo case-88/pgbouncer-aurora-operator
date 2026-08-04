@@ -237,65 +237,141 @@ BlueGreenEnd     같음
 WriterDeleted    DescribeDBInstances            이 인스턴스가 deleting 인가
 ```
 
-> **immediate 은 체인을 돌지 않는다.** 좌표를 만드는 3단 체인(위)은 periodic 의 일이고, immediate 은 **급한 질문 하나**다. 체인을 돌면 예산이 배수가 되고, 그만큼 티켓을 오래 붙들게 된다(아래).
+> **immediate 은 체인을 돌지 않는다.** 좌표를 만드는 3단 체인(위)은 periodic 의 일이고, immediate 은 **급한 질문 하나**다. 체인을 돌면 예산이 배수가 되고, 그만큼 우편함을 오래 붙들게 된다(아래).
 
 **평상시 판단에는 쓰지 않는다.** 새 멤버 승인처럼 급하지 않은 것은 periodic 캐시로 한다 — immediate 은 토큰을 즉시 한 장 먹으므로([ADR 0007](decisions/0007-rds-central-worker-token-bucket.md)), 기다려도 되는 일에 그 대가를 치를 이유가 없다.
 
-### 티켓이 곧 요청 영수증이다
+### immediate 은 우편함 하나로 관리한다
 
-**버킷에서 1장 빼는 순간 누가·무엇을·언제 가 정해진다.** 그것을 따로 기록하지 않고 그대로 쓴다.
+**버킷에서 1장 빼는 순간 누가·무엇을·언제 가 정해진다.** 그것을 CR 별 우편함 하나에 담는다 — control 이 보는 모양은 [control.md](control.md)의 `RDSPendingFacts` 다.
 
 ```go
-// RDSTicket 은 발급받고 아직 답이 안 온 immediate 요청이다.
-// CR 하나에 최대 하나 — 틱이 CR 별로 직렬화되므로 둘이 될 수 없다.
-type RDSTicket struct {
-    Kind        EvidenceKind
-    RequestedAt time.Time
+// immediateBox 는 CR 하나의 immediate 상태다. **포인터 하나로 원자 교체한다.**
+// 상태를 둘로 나누면 읽는 쪽이 찢어진 그림을 본다 (아래).
+type immediateBox struct {
+    state    RDSPendingState
+    ticketID uint64   // 발급마다 증가. 늦게 온 답을 가려낸다
+    query    RDSQuery
+    expires  time.Time // Pending 일 때. --rds-api-timeout + 1초
+
+    outcome    RDSOutcome // Completed 일 때
+    answer     RDSAnswerFacts
+    observedAt time.Time
 }
 ```
 
-```text
-같은 Kind 의 티켓을 들고 있다   ->  그 근거는 아직 없다.  다시 요구하지 않는다
-Kind 가 다른 티켓을 들고 있다   ->  버리고 새로 요구한다 (아래)
-티켓이 없다                    ->  캐시를 본다.  부족하면 요구한다
+```go
+// RDSWorker 는 대장 4번의 중앙 워커다. 전역 하나이고 CR 별이 아니다.
+type RDSWorker struct {
+    cache  *Cache
+    bucket *tokenBucket // 전역 하나. 충전율은 --rds-api-per-second
+
+    // 비행 중인 호출. 상한이 있어야 100ms 틱이 goroutine 을 무한히 만들지 않는다.
+    inflight chan struct{}
+}
+
+// RDSResult 는 호출 하나의 결과다. 성공·타임아웃·실패 셋 다 여기로 온다 —
+// 실패도 사실이므로 error 로 위로 던지지 않는다 (I-6).
+type RDSResult struct {
+    Outcome    RDSOutcome
+    Answer     RDSAnswerFacts
+    Err        string
+    ObservedAt time.Time
+}
+
+// TryImmediate 는 토큰 획득과 Pending 게시를 **한 동작으로** 한다.
+// 토큰을 못 얻으면 상자를 건드리지 않고 ok=false 를 준다.
+func (w *RDSWorker) TryImmediate(cr CRKey, q RDSQuery) (ticketID uint64, ok bool)
+
+// CompleteIfCurrent 는 id 가 지금 티켓일 때만 Pending -> Completed 한다.
+// **늦게 온 답은 조용히 버려진다.**
+func (w *RDSWorker) CompleteIfCurrent(cr CRKey, id uint64, r RDSResult)
 ```
 
-**막는 것은 그 `Kind` 하나다.** 다른 시나리오도, 같은 시나리오의 다른 나가는 길도 계속 돈다 — Blue/Green `Suspect` 은 RDS 말고도 **green writer 쓰기 개방**과 **blue 의 read-only 복귀**로 빠져나가고, 그 둘은 monitor 가 본다 ([bluegreen.md](bluegreen.md)). **`Kind` 하나가 없는 것과 판정이 멈추는 것은 다르다** ([I-10](invariants.md#i-10-근거가-부족하면-판단하지-않는다)).
-
-#### `Kind` 가 바뀌면 옛 티켓을 버린다
-
-주도권은 하나이므로 한 틱에 요구하는 `Kind` 도 하나다([ADR 0015](decisions/0015-judgment-has-a-priority.md)). 그런데 **주도권이 넘어가면 묻는 질문이 바뀐다.**
+#### 판정이 보는 것은 셋이다
 
 ```text
-failover 창에서 WriterDeleted 티켓을 들고 있다
-   -> Blue/Green 이 열려 주도권을 가져간다
-   -> 이제 BlueGreenStart 가 필요하다
-   -> 옛 티켓을 버리고 새로 받는다
+Idle                          물어본 적 없다.  요구할 수 있다
+Pending                       발급받고 답을 기다린다.  다시 요구하지 않는다
+Completed + Query 가 같다     이 질문의 답이다.  쓴다
+Completed + Query 가 다르다   내 질문이 아니다.  새로 요구한다
 ```
 
-**버린 티켓의 답이 나중에 도착해도 해롭지 않다.** 그것도 캐시에 쓰이고, 그 답을 필요로 하는 판정이 없을 뿐이다 — 캐시는 사실을 담는 자리이지 요청의 자리가 아니다.
+**막는 것은 그 질문 하나다.** 다른 시나리오도, 같은 시나리오의 다른 나가는 길도 계속 돈다 — Blue/Green `Suspect` 은 RDS 말고도 **green writer 쓰기 개방**과 **blue 의 read-only 복귀**로 빠져나가고, 그 둘은 monitor 가 본다 ([bluegreen.md](bluegreen.md)).
 
-**이것이 재발사를 막는다.** 왕복이 ~1초인데 고속 틱이 100ms 이므로, 티켓이 없으면 **답 하나 받는 동안 열 번 쏘고 버킷을 통째로 먹는다.**
+**이것이 재발사를 막는다.** 왕복이 ~1초인데 고속 틱이 100ms 이므로, 없으면 **답 하나 받는 동안 열 번 쏘고 버킷을 통째로 먹는다.**
 
-**`Busy` 와 다르다.** 거부는 **티켓을 못 받은 것**이라 다음 틱에 다시 요구한다 — *"immediate 가 거부되면 대기시키지 않는다"* 가 그대로 유지된다([ADR 0007](decisions/0007-rds-central-worker-token-bucket.md)).
+**`Busy` 는 상자에 안 들어간다.** 토큰을 못 얻은 것은 **제출 결과**이지 관측이 아니다 — 상자는 `Idle` 로 남고 다음 틱이 다시 요구한다. *"immediate 가 거부되면 대기시키지 않는다"* 가 그대로 유지된다([ADR 0007](decisions/0007-rds-central-worker-token-bucket.md)).
 
-#### 티켓은 그 CR 슬롯에 답이 쓰이면 소멸한다
+#### `ticketID` 가 없으면 늦은 답이 후속 요청을 죽인다
 
 ```text
-호출 성공     ->  캐시 write        ->  소멸
-타임아웃      ->  Outcome=Timeout   ->  소멸
-API 실패      ->  Outcome=Failed    ->  소멸
+t0  티켓 A = WriterDeleted.  호출 A 비행 중
+t1  주도권 변경 → 티켓 B = BlueGreenStart.  호출 B 비행 중
+t2  호출 A 가 늦게 완료
+      id 없이 완료하면   ->  상자가 Completed(A) 가 되고 B 를 기다리던 판정이
+                            A 의 답을 자기 답으로 읽는다
+      CompleteIfCurrent  ->  id 가 B 것이 아니므로 버린다.  상자는 Pending(B) 그대로
 ```
 
-**셋 다 캐시에 쓰므로 별도 정리가 필요 없다.**
+**"버린 티켓의 답은 무해하다" 가 성립하려면 id 로 막아야 한다.** 답이 캐시에 들어가는 것은 무해하지만, **상태를 건드리는 것은 무해하지 않다.**
 
-#### 유효기간은 백스톱이다 — `--rds-api-timeout` + 1초
+#### 상자가 하나인 이유는 찢어짐이다
 
-위 셋으로 안 지워지는 경로는 **워커가 죽는 것** 하나뿐이다. 그때 티켓이 남으면 **그 CR 의 그 판정이 영원히 근거를 못 받는다** — Blue/Green 창이 안 닫히고 failover 창이 만료까지 간다.
+상태와 답을 서로 다른 슬롯에 두면 읽는 쪽이 이렇게 본다.
 
-`+1초` 는 fresh 창과 같은 이유다 — 정확히 타임아웃과 같게 두면 **`Outcome=Timeout` 이 캐시에 닿기 직전에 티켓이 만료되어** 그 틈에 한 장을 더 쓴다.
+```text
+view        옛 답 Load
+완료        새 답 Store
+완료        대기 해제 Store
+view        대기 해제 Load
+            ─────────────────────
+            "답이 왔다" 인데 들고 있는 것은 옛 답
+```
 
-**유도된 값이라 손잡이가 늘지 않는다.** 그리고 정확할 필요가 없다 — 새는 것을 언젠가 회수하는 것이 전부다.
+판정이 **상태 자체를 증명으로 쓰므로**([evidence.md](evidence.md)) 둘은 독립 항목이 아니라 **하나의 논리 상태**다. 포인터 하나로 바꾸면 그 자리가 없어진다.
+
+#### periodic 결과를 덮지 않는다
+
+immediate 은 **API 하나만 부른다**(위). 그 답을 periodic 슬롯에 통째로 쓰면 나머지가 사라진다.
+
+```text
+periodic   {Cluster, Instances, BlueGreen}   전부
+immediate  BlueGreen 하나만
+통째 교체   -> Cluster · Instances 소실
+```
+
+옛 값을 복사해 채우는 것은 더 나쁘다 — **낡은 값에 새 `ObservedAt` 을 찍어 fresh 로 승격**한다.
+
+**그래서 슬롯이 둘이다.** periodic 은 `rds` 에 전체 그림을, immediate 은 상자에 그 질문의 답만 담는다. 판정은 *"내 질문의 답이 상자에 있으면 그것을, 없으면 periodic 을"* 본다.
+
+#### 만료는 백스톱이다 — `--rds-api-timeout` + 1초
+
+정상 경로에선 안 쓰인다.
+
+```text
+호출 성공 · 타임아웃 · API 실패   ->  CompleteIfCurrent 가 Completed 로 바꾼다
+워커가 죽음                      ->  ★ 만료가 회수 ★
+```
+
+**마지막 하나만을 위한 것이다.** 없으면 그 CR 의 그 판정이 **영원히** 근거를 못 받는다.
+
+`+1초` 는 fresh 창과 같은 이유다 — 정확히 타임아웃과 같게 두면 `Outcome=Timeout` 이 상자에 닿기 직전에 만료되어 그 틈에 한 장을 더 쓴다.
+
+**만료는 `Idle` 로 되돌린다.** 그냥 지우는 것과 같아 보이지만 다르다 — 만료된 티켓의 `ticketID` 는 다시 쓰이지 않으므로, **늦게 온 옛 답이 새 요청을 건드리지 못한다.**
+
+#### 비행 중인 호출에 상한을 둔다
+
+토큰 버킷은 **호출 시작률**만 제한한다. 왕복이 ~1초이고 CR 이 여럿이면 **이미 시작된 호출이 동시에 여럿** 살아 있을 수 있다.
+
+```text
+CR 이 20 개 · 전부 창이 열림   ->  immediate 20 개가 동시에 비행
+periodic 도 그 사이에 돈다
+```
+
+`inflight` 채널이 그 수를 막는다. **꽉 차 있으면 `TryImmediate` 는 토큰을 쓰지 않고 `ok=false` 를 준다** — `Busy` 와 같은 자리이고, 다음 틱이 다시 요구한다.
+
+**goroutine 의 주인은 워커다.** manager 가 워커를 멈출 때 비행 중인 호출을 기다린다 — 워커 정지가 동기인 것과 같은 이유다([observe-worker.md](observe-worker.md)). ctx 는 leader 컨텍스트에서 내려오므로 **리더십을 잃으면 호출도 끊긴다.**
 
 ### 호출 규율
 

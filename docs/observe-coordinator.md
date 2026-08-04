@@ -8,15 +8,19 @@
 
 ---
 
-## 타겟 지도가 정본이다
+## 타겟 지도는 계획이고, 계획은 control 이 만든다
 
 ```text
-discovery 결과 ──▶ 타겟 지도 ──▶ monitor 워커 집합
-                      │
-                      └──▶ reader/writer 후보
+discovery 결과 + Missing 누적  ──▶  정제가 missing 게이트를 센다
+                                        │
+                                   ObservationPlan.Probes    ← 이것이 타겟 지도다
+                                        │
+                                   코디네이터가 그대로 실행한다
 ```
 
-**backend 후보는 이 지도이지 discovery 목록이 아니다.** 지도에 넣고 빼는 규칙은 missing 게이트가 정한다 ([gates.md](gates.md)). 둘을 구분하지 않으면 미싱 게이트가 아무 일도 하지 않는다 — 유예로 타겟만 남기고 backend에서는 즉시 빼 버리면 그 유예가 무엇을 지키는지 알 수 없다.
+**코디네이터는 지도를 만들지 않는다.** 받은 계획과 도는 워커 집합의 차이만 맞춘다 — 판정이 여기 있으면 관측 계층이 판단하는 것이 되고 [I-7](invariants.md#i-7-판단-호출은-하나다)이 깨진다.
+
+**backend 후보와 프로브 타겟은 다른 층이다.** 지도에 넣고 빼는 규칙은 missing 게이트가, backend 에 넣고 빼는 것은 health 게이트가 정한다 ([gates.md](gates.md)). 둘을 구분하지 않으면 미싱 게이트가 아무 일도 하지 않는다 — 유예로 타겟만 남기고 backend에서는 즉시 빼 버리면 그 유예가 무엇을 지키는지 알 수 없다.
 
 ---
 
@@ -48,9 +52,9 @@ type Coordinator struct {
     dial  Dialer  // 접속 정보 -> 연결. 워커에게 넘긴다 (아래)
 
     // 지금 돌고 있는 워커 전부. 계획과 이것을 diff 하는 것이 Sync 다.
-    discovery map[Lane]*worker            // lane 당 하나. 각자 연결 둘
-    bluegreenMetadata *worker             // CR 당 하나. blue·green 연결 둘
-    probe     map[control.SubscriptionKey]*worker // CR 별이므로 의미 키만으로 충분하다
+    discovery         map[Lane]*worker[DiscoveryEntry]  // lane 당 하나. 각자 연결 둘
+    bluegreenMetadata *worker[BlueGreenMetadataEntry]    // CR 당 하나. blue·green 연결 둘
+    probe             map[control.SubscriptionKey]*worker[HostCheck]
 
     resolve *resolveLoop // 워커가 아니다 (아래). CR 당 하나
 }
@@ -59,25 +63,11 @@ func NewCoordinator(cr CRKey, cache *Cache, dial Dialer) *Coordinator
 
 // Dialer 는 접속 정보 하나로 연결 하나를 연다. 워커가 그것을 소유한다.
 // 재연결도 여기로 다시 온다 — 워커는 어떻게 여는지 모른다.
+//
+// `DialTarget` 과 `AuthRef` 는 control 이 소유한다 ([control.md](control.md)) —
+// 계획에 실려 나오는 값이므로 여기 두면 control 이 observe 를 import 해야 한다.
 type Dialer interface {
-    Dial(ctx context.Context, target DialTarget) (Conn, error)
-}
-
-// DialTarget 은 계획이 준 물리 대상이다. 이름이든 IP 든 여기서 갈린다.
-// Blue/Green 창의 source 를 IP 에 고정하는 것도 여기다 — 계획이 IP 를 적어 주면
-// 워커는 그것만 문다. 별도 플래그가 필요 없다.
-type DialTarget struct {
-    Address string // 인스턴스 엔드포인트 이름 또는 IP
-    Port    int32
-    Auth    AuthRef // 어느 Secret 의 어느 키인가 — 값은 여기 담지 않는다
-}
-
-// AuthRef 는 자격증명이 어디 있는지다. 값을 담지 않는 것이 규칙이다 —
-// 담으면 그것이 Snapshot 과 로그와 status 로 번진다.
-type AuthRef struct {
-    SecretName string
-    UserKey    string
-    PasswordKey string
+    Dial(ctx context.Context, target control.DialTarget) (Conn, error)
 }
 
 // Conn 은 소스가 쿼리를 던지는 대상이다. 워커가 수명을 관리한다.
@@ -161,12 +151,35 @@ func Assemble(c *Cache, cr *v1alpha1.PgBouncerAurora, now time.Time) control.Sna
 ### `Sync` 가 하는 일
 
 ```text
-계획이 요구하는 집합  vs  위 맵 셋의 키 집합
+계획이 요구하는 집합  vs  지금 도는 워커 집합
 
-계획에만 있다   ->  슬롯을 만들고 워커를 켠다
-둘 다 있다      ->  주기가 같으면 그대로. 다르면 멈추고 다시 켠다
-워커에만 있다   ->  멈추고(동기) 캐시 항목을 지운다
+계획에만 있다              ->  슬롯을 만들고 워커를 켠다
+둘 다 있고 spec 이 같다     ->  그대로
+둘 다 있고 spec 이 다르다   ->  멈추고 다시 켠다.  **슬롯은 그대로 둔다**
+워커에만 있다              ->  멈추고(동기) 캐시 항목을 지운다
 ```
+
+### 비교는 `WorkerSpec` 통째로 한다
+
+**키와 주기만 비교하면 물리 대상이 바뀐 것을 놓친다.**
+
+```text
+틱 N     {target, db-1, ip}  Address=A  Port=5432
+틱 N+1   같은 키              Address=B  ← green 이 다른 IP 로 떴다
+키·주기만 비교  ->  같다고 보고 기존 워커 유지
+결과            ->  워커는 계속 A 를 관측한다
+```
+
+의미 키는 *"무엇을 알고 싶은가"* 이지 *"어디에 붙는가"* 가 아니다([observe.md](observe.md)). **주소·포트·자격증명·TLS·주기·예산·수명 중 하나라도 다르면 다른 워커다.**
+
+### spec 만 바뀌면 슬롯을 보존한다
+
+```text
+구독이 계획에서 빠짐        ->  멈추고 슬롯을 지운다
+같은 구독의 spec 만 바뀜    ->  멈추고 다시 켜되 **같은 슬롯을 넘긴다**
+```
+
+**물리 대상이 바뀌었다고 캐시를 비우면 안 된다.** 그 변화 자체가 control 이 읽어야 할 사실이고([observe-probe.md](observe-probe.md)의 *"대상이 바뀌어도 비우지 않는다"*), 게이트가 세던 연속 횟수도 함께 사라진다([observe-cache.md](observe-cache.md)).
 
 > **평상시 `Sync` 는 아무것도 하지 않는다.** 계획이 그대로면 diff 가 비고, 워커는 자기 주기로 계속 돌고 있다. **틱마다 워커를 띄우거나 관측을 실행하지 않는다** — 워커의 수명과 control 틱은 서로 독립이다.
 
@@ -190,5 +203,6 @@ func Assemble(c *Cache, cr *v1alpha1.PgBouncerAurora, now time.Time) control.Sna
 |---|---|
 | `TestCoordinator_WorkerSetMatchesPlan` | 계획에 없는 워커가 남지 않는다 |
 | `TestCoordinator_StoppingWorkerDropsCacheEntry` | 워커 정지와 캐시 삭제가 한 동작이다 |
-| `TestCoordinator_SharedWireDialsOnce` | 좌표 둘이 같은 wire면 프로브는 하나 |
+| `TestCoordinator_SpecChangeRestartsWorker` | 주소만 바뀌어도 워커를 갈아 끼운다 |
+| `TestCoordinator_SpecChangeKeepsSlot` | 그때 누적과 엣지 버퍼가 살아남는다 |
 | `TestCoordinator_StopDropsOnlyOwnCR` | 자기 CR 것만 지운다 |

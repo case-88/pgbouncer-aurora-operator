@@ -36,7 +36,7 @@ observe 소유                     ──조립(번역)──▶     control 소
 HostCheck · Edge · Level                            Snapshot
 *Entry · Cache · rawObservations                    Decision
                                                     ObservationPlan
-                                ◀──계획──           DirectSubscription · SubscriptionKey
+                                ◀──계획──           WorkerSpec · DialTarget · SubscriptionKey
 
                     contract 소유
                     Role · ApplyMode · Desired · Ack · RuntimeSettings
@@ -72,7 +72,9 @@ SQL · RDS · k8s  ──▶  *Entry  ──조립──▶  Snapshot
 
 **export 하는 동작은 `Decide` 하나뿐이다.** 시나리오 판정 함수는 전부 소문자로 둔다 — 그러면 runtime이나 apply가 그것을 부를 **방법이 없다** ([I-7](invariants.md#i-7-판단-호출은-하나다), E1). 같은 패키지의 테스트는 소문자도 부르므로 테스트를 위해 export할 필요는 없다.
 
-**데이터 계약 타입은 필요한 만큼 export한다.** `Snapshot` · `Decision` · `ObservationPlan` · `DirectSubscription` · `SubscriptionKey` — 계획이 코디네이터로 나가고 조립이 `Snapshot`을 채우므로 그것들은 밖에서 보여야 한다.
+**데이터 계약 타입은 필요한 만큼 export한다.** `Snapshot` · `Decision` · `ObservationPlan` 과 그 안에 실려 나가는 것들(`WorkerSpec` · `DialTarget` · `SubscriptionKey` …) — 계획이 코디네이터로 나가고 조립이 `Snapshot`을 채우므로 밖에서 보여야 한다.
+
+**그래서 개수를 세지 않는다.** 규칙은 *"export 하는 **함수**는 `Decide` 하나, 경계를 건너는 **데이터 타입**은 필요한 만큼"* 이다 — 숫자를 규칙으로 삼으면 필드 하나 늘 때마다 규칙이 틀린다.
 
 > 이전 초안은 *"export 하는 것은 셋뿐"*이라고 적었다. **`Coordinator.Sync(plan control.ObservationPlan)`이 이미 넷째를 요구한다** — 세 개로는 현재 API를 타입 안전하게 표현할 수 없다.
 
@@ -92,8 +94,13 @@ func Decide(snap Snapshot, now time.Time) Decision
 | 금지 | 강제 |
 |---|---|
 | k8s client · aws sdk · 파일 · 네트워크 import | **E2** 금지 import 검사 |
+| `encoding/json` import | **E2** 금지 import 검사 |
 | `time.Now()` · `rand.*` 호출 | **E2** 금지 호출 검사 |
 | `Decide` 외 export | **E1** |
+
+**`encoding/json` 이 목록에 있는 이유는 직렬화가 control 의 일이 아니기 때문이다.** `Decision` 은 *무엇을 게시할지* 를 이름으로 말하고, **그것을 바이트로 만드는 것은 apply 다.** control 에 인코더가 생겼다는 것은 wire 를 여기서 만들고 있다는 뜻이다.
+
+곁따라 오는 것이 하나 더 있다 — **판단이 agent 의 표시용 annotation 을 뜯어 볼 수단이 없어진다.** 그 둘은 애초에 `Snapshot` 에 없지만([observe-kube.md](observe-kube.md)), 누가 나중에 넣더라도 **읽을 방법이 없다.**
 
 비결정성 목록을 미리 완성하지 않는다. **막아 놓고, 막힐 때마다 인자로 추가한다.** 새로 필요해진 값은 두 갈래로 간다 — *관측의 일부*면 조립이 해소해 Snapshot에 사실로 넣고, *순수한 판단 재료*면 인자로 받는다.
 
@@ -143,11 +150,23 @@ func Decide(snap Snapshot, now time.Time) Decision
 `Decision`을 실행한다. CR·ConfigMap·워크로드를 쓰는 유일한 곳이다.
 
 ```text
-Decision.Workload    ->  Deployment · Service · PDB 렌더와 적용
+Decision.Workload    ->  Deployment · Service · PDB 를 **runtime 이 넘긴 병합 결과로** 렌더
 Decision.AgentImage  ->  그 역할의 컨테이너 이미지 patch. 맵에 없는 역할은 손대지 않는다
+Decision.Reclaim     ->  Pod 삭제. UID 가 맞을 때만
 Decision.Publish     ->  ConfigMap
 Decision.Status      ->  CR status
 ```
+
+**`Decision` 은 "해도 되는가" 를 나르고 "무엇으로" 는 병합 결과가 나른다.** control 이 k8s 타입을 들 수 없기 때문이다 ([control.md](control.md)).
+
+```text
+runtime  ->  apply.Merge(cr)            병합·검증.  한 틱에 한 번
+         ->  observe.Assemble(cache, merged, now)
+         ->  control.Decide(snap, now)
+         ->  apply.ApplyWorkload(merged, ...)   **같은 merged**
+```
+
+**조립이 `merge.go` 를 부르지 않는다** — 부르면 observe 가 apply 를 import 한다. runtime 이 둘 다 부른다.
 
 | 금지 | 이유 | 강제 |
 |---|---|---|
@@ -208,7 +227,7 @@ Decision.Status      ->  CR status
 우리 패키지는 모듈 접두 없이 적는다. 표준 라이브러리와 외부 모듈은 import 문에 쓰는 그대로 적는다.
 
 ```guard
-control  import  k8s.io/ sigs.k8s.io/ github.com/aws/ net os math/rand crypto/rand
+control  import  k8s.io/ sigs.k8s.io/ github.com/aws/ net os math/rand crypto/rand encoding/json
 control  import  internal/observe internal/apply internal/runtime internal/agent internal/guard
 control  call    time.Now time.Since time.Until time.After time.Tick time.Sleep time.NewTimer time.NewTicker
 observe  import  internal/apply internal/runtime internal/agent

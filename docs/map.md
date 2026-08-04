@@ -20,7 +20,7 @@
 |---|---|---|
 | `control.go` | `Decide` · `Snapshot` · `Decision` · 기본 틱 | [control.md](control.md) |
 | `evidence.go` *(예정)* | 정제 — 게이트를 한 번만 세고 주도권을 정한다 | [evidence.md](evidence.md) · [ADR 0015](decisions/0015-judgment-has-a-priority.md) |
-| `plan.go` *(예정)* | `ObservationPlan` · `SubscriptionKey` · `DirectSubscription` | [boundaries.md](boundaries.md) |
+| `plan.go` *(예정)* | `ObservationPlan` · `WorkerSpec` · `DialTarget` · `SubscriptionKey` | [control.md](control.md) |
 | `status.go` *(예정)* | 커서 타입 — 내구 상태의 의미 | [control-status.md](control-status.md) |
 | `writer.go` *(예정)* | writer failover 판정 | [writer.md](writer.md) |
 | `reader.go` *(예정)* | reader 목록 판정 | [reader.md](reader.md) |
@@ -59,7 +59,7 @@
 |---|---|---|
 | `apply.go` *(예정)* | `Decision`을 받아 실행 | [boundaries.md](boundaries.md) · [workload.md](workload.md) |
 | `render.go` *(예정)* | Deployment·Service·ConfigMap 렌더 | [workload.md](workload.md) |
-| `merge.go` *(예정)* | spec 병합과 검증 — **조립이 부른다** | [workload.md](workload.md) |
+| `merge.go` *(예정)* | spec 병합과 검증 — **runtime 이 부르고 결과를 조립과 apply 양쪽에 넘긴다** | [workload.md](workload.md) |
 
 **병합은 한 곳뿐이다.** apply는 다시 병합하지 않는다.
 

@@ -15,12 +15,16 @@
 **apply 가 아니다.** 잘못된 spec 은 **관측된 사실**이므로 판단 입력이어야 한다 ([ADR 0014](decisions/0014-invalid-spec-is-a-fact.md)).
 
 ```text
-조립  ->  병합·검증  ->  Snapshot 에 "이 spec 은 유효한가" 가 실린다
-                        control 이 그것을 보고 판단한다
-apply ->  다시 병합하지 않는다
+runtime ->  apply.Merge(cr)     한 틱에 한 번.  결과를 들고 있는다
+        ->  조립에 넘긴다        Snapshot 에 "이 spec 은 유효한가" 가 실린다
+        ->  apply 에 넘긴다      **같은 결과**로 렌더한다
 ```
 
 **병합이 한 곳뿐이어야 하는 이유**는 두 곳에서 병합하면 control 이 본 것과 apply 가 쓴 것이 달라질 수 있기 때문이다. 그 차이는 재현되지 않는다.
+
+**부르는 것은 조립이 아니라 runtime 이다.** 조립은 observe 에 있고 `merge.go` 는 apply 에 있어, 조립이 부르면 **observe 가 apply 를 import** 한다([boundaries.md](boundaries.md)). runtime 은 둘 다 부를 수 있다.
+
+**apply 는 CR 을 다시 읽지 않는다.** 같은 병합 결과를 받으므로 `Snapshot` 과 다른 `resourceVersion` 을 섞을 자리가 없다.
 
 ---
 
@@ -148,11 +152,11 @@ listen_addr · listen_port · unix_socket_dir · unix_socket_mode · auth_file
 
 # 무엇이 렌더를 부르나
 
-`Decision.Workload` 다 ([control.md](control.md)). **병합·검증이 끝난 spec 을 그대로 들고 오므로 렌더는 다시 병합하지 않는다.**
+`Decision.Workload` 가 **허가**이고, 렌더할 **내용**은 runtime 이 넘긴 병합 결과다 ([control.md](control.md)).
 
 ```text
-Decision.Workload = nil   ->  이번 틱에 워크로드를 건드리지 않는다
-                              spec 이 거절됐거나(ADR 0014) 게이트가 막았다(gates.md)
+Decision.Workload = false  ->  이번 틱에 워크로드를 건드리지 않는다
+                               spec 이 거절됐거나(ADR 0014) 게이트가 막았다(gates.md)
 ```
 
 **agent 이미지는 여기 없다.** `Decision.AgentImage` 가 따로 들고 오고, **맵에 없는 역할의 이미지는 apply 가 현재 값을 보존한다** ([upgrade.md](upgrade.md)).

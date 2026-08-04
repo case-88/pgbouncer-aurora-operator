@@ -141,4 +141,4 @@ AZ 로 목록을 줄인다   ->  그 AZ 가 비면 풀이 빈다.  I-11 과 부�
 | `TestReader_FlappingHostStaysPut` | 연속 조건이 히스테리시스를 만든다 |
 | `TestReader_AllReadersGoneFallsBackToWriter` | 마지막 줄 |
 | `TestReader_LastHostSurvivesUnhealthyGate` | I-11이 게이트를 이긴다 |
-| `TestReader_YieldsToWriterWindow` | 창 중에는 목록을 바꾸지 않는다 |
+| `TestReader_CannotShrinkDuringWriterWindow` | 창 중에 목록을 줄이지 못한다. 늘리는 것은 된다 |

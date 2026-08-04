@@ -85,6 +85,15 @@ type DiscoveryEntry struct {
     Endpoints      map[string]string // instance -> endpoint
     Port           int32
     Rows           []ReplicaRow      // 판정의 원본. 표시와 디버깅이 쓴다
+
+    // 지금 목록에 없는 멤버와 얼마나 그러했나. **슬롯이 누적한다**
+    // ([observe-cache.md](observe-cache.md)). 임계값 비교는 control 이 한다.
+    Missing map[string]MissingLevel
+}
+
+type MissingLevel struct {
+    Since time.Time // 처음 사라진 시각
+    Count int       // 확정적으로 돈 패스 중 안 보인 횟수
 }
 
 // ReplicaRow 는 aurora_replica_status() 한 행이다. 필터를 통과한 것만 담긴다.

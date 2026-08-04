@@ -27,9 +27,9 @@
 
 | # | 주체 | 기동 조건 | 주기 | 수집/읽는 것 | 쓰는 곳 | leader | 종료 조건 |
 |---|---|---|---|---|---|---|---|
-| 1 | SQL discovery<br/>**연결 둘을 동시에** | 계획의 `SourceDiscovery`·`TargetDiscovery` | 연결 **600s**<br/>쿼리 **3s** (기본)<br/>재연결 직후 즉시 | `aurora_replica_status` — 클러스터 엔드포인트로 붙는다 | 캐시 | 필요 | 계획에서 빠짐 · CR 삭제 · ctx |
+| 1 | SQL discovery<br/>**연결 둘을 동시에** | 계획의 `Discovery[lane]` | 연결 **600s**<br/>쿼리 **3s** (기본)<br/>재연결 직후 즉시 | `aurora_replica_status` — 클러스터 엔드포인트로 붙는다 | 캐시 | 필요 | 계획에서 빠짐 · CR 삭제 · ctx |
 | 2 | monitor | 계획의 구독 하나 | 연결 **600s**<br/>확인 **10s** 기본<br/>**1s** B/G 준비모드<br/>**100ms** failover 창 | 연결 시 `pg_is_in_recovery`·인스턴스 이름<br/>주기마다 읽기 전용 여부 | 캐시 | 필요 | **계획에서 빠짐** → 캐시 항목도 함께 삭제 |
-| 3 | Blue/Green 메타데이터 함수<br/>**연결 둘을 동시에** | 계획의 `BlueGreenMetadataFunc` | 연결 **600s**<br/>평상시 **60s**<br/>준비모드 **1s**<br/>창 **100ms** | `get_blue_green_fast_switchover_metadata()` — blue·green 에 동시에. **green 우선** | 캐시 | 필요 | 계획에서 빠짐 · CR 삭제 |
+| 3 | Blue/Green 메타데이터 함수<br/>**연결 둘을 동시에** | 계획의 `BlueGreen` | 연결 **600s**<br/>평상시 **60s**<br/>준비모드 **1s**<br/>창 **100ms** | `get_blue_green_fast_switchover_metadata()` — blue·green 에 동시에. **green 우선** | 캐시 | 필요 | 계획에서 빠짐 · CR 삭제 |
 | 7 | **resolve 루프**<br/>워커가 아니다 | 코디네이터 생성 — **CR 하나에 하나** | **1s 고정**<br/>플래그 없음 | 계획이 준 이름 전부 → 지금의 IP. **붙지 않는다** | 캐시 | 필요 | CR 삭제 · ctx |
 | 4 | RDS 중앙 워커<br/>**CR별이 아님** | manager 기동<br/>**옵션과 무관** | periodic: operator 옵션<br/>+ **startup 즉시 1회**<br/>immediate: control의 명령, **쏘고 결과는 다음 틱** | 리전 벌크 describe — cluster · instance · bluegreen | 캐시 | **필요** | ctx |
 | 6 | **벽시계 스케줄러**<br/>agent 업그레이드 cron | manager 기동 | **다음 발생까지 잔다**<br/>주기가 없다 | `spec.agent.upgradeWindow` cron — 파싱과 다음 발생을 캐시한다 | 없음 — control 틱에 **허가 사건**만 넘긴다 | 필요 | ctx |

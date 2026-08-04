@@ -169,10 +169,9 @@ CR status에는 두 종류가 들어간다.
 
 그래서 **마지막으로 끝낸 deployment 식별자 하나**를 남긴다.
 
-```go
-// 커서와 나란히 status 에 산다. 커서가 없어도 남는다.
-LastCompletedDeployment string
-```
+`status.collect` 에 산다 — `StatusWrite.Collect` 가 그것을 나른다([control.md](control.md)).
+
+`CollectFacts.LastCompletedDeployment` 가 그 필드다.
 
 **커서 안에 둘 수 없다.** 커서는 해제되는 것이고 이 값은 해제 뒤에 필요하다.
 
@@ -184,7 +183,7 @@ LastCompletedDeployment string
 
 ## 미확정
 
-- **RDS 내구 캐시의 형식** — 재시작을 넘어야 하는 RDS 사실을 control 이 CR 에 쓴다는 **구조는 정해졌다**([concurrency.md](concurrency.md)). 어떤 필드로 담을지가 남았고, 그것을 쓰는 배치(B-03)에서 정한다. 이전 빌드의 `RDSCacheStatus` 를 그대로 가져올 이유는 없다 — 재시작 후 5분을 기다리는 문제는 양쪽이 같다.
+- **`RDSCollect` 의 필드** — 자리는 정해졌다(`StatusWrite.Collect.RDS`). 어떤 필드로 담을지가 남았고 그것을 쓰는 배치(B-03)에서 정한다. 이전 빌드의 `RDSCacheStatus` 를 그대로 가져올 이유는 없다 — 재시작 후 5분을 기다리는 문제는 양쪽이 같다.
 
 ---
 

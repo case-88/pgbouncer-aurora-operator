@@ -169,12 +169,15 @@ KILL_CLIENT <id>   반복
 | 키 | 담는 것 | 빈도 | 판단 입력 |
 |---|---|---|---|
 | `pgbouncer-aurora.io/ack` | 세대 수렴 신호 | 저빈도, 전환 때만 | ✅ |
-| `pgbouncer-aurora.io/state` | `SHOW STATE`의 `yes`인 값들 | 바뀔 때만 | ❌ |
-| `pgbouncer-aurora.io/stats` | `SHOW TOTALS`의 `total_*` + 관측 시각 | **1분 고정** | ❌ |
+| `pgbouncer-aurora.io/state` | `SHOW STATE`의 `yes` + **조각 실패** + **적용한 dialect·host** | 바뀔 때만 | ❌ |
+| `pgbouncer-aurora.io/stats` | `SHOW TOTALS`의 `total_*` + **host 별 연결 수** + 관측 시각 | **1분 고정** | ❌ |
 
 ```yaml
 # pgbouncer-aurora.io/state
-["active"]        # SHOW STATE 에서 yes 인 것만. 평상시 한 줄이다
+pgbouncer: ["active"]     # SHOW STATE 에서 yes 인 것만. 평상시 한 줄이다
+failures: [kill]          # 마지막 세대에서 실패한 최선 조각. 없으면 빈 목록
+appliedContract: 1        # 마지막으로 적용한 dialect
+backendHosts: [db-0.example]   # 지금 설정 파일에 들어 있는 것
 
 # pgbouncer-aurora.io/stats
 observedAt: 2026-07-31T09:50:00Z
@@ -186,9 +189,24 @@ totals:
   total_xact_time: 4200
   total_query_time: 3900
   total_wait_time: 120
+hosts:                        # SHOW DATABASES 롤업. host 마다 하나
+  db-0.example: {current: 12, waiting: 0}
+  db-1.example: {current: 8,  waiting: 0}
 ```
 
-**`state` 가 배열인 이유**는 `yes` 인 것만 담기 때문이다. `paused` 가 목록에 없다는 것이 곧 `paused: no` 이므로 정보 손실이 없다.
+**`hosts` 는 `SHOW DATABASES` 를 host 별로 합친 것이다.** 한 host 가 `[databases]` 항목 여럿에 걸쳐 있으므로 그것들을 더한다.
+
+**이것이 있어야 status 페이지가 *"이 backend 에 연결이 몇 개 붙어 있나"* 를 보여 준다.** operator 가 PgBouncer 에 직접 붙지 않고도 알 수 있는 유일한 경로다.
+
+> **판단에는 쓰지 않는다.** 연결 수로 backend 를 고르기 시작하면 그것이 곧 라우팅 판정이 되고, 이 operator 의 backend 는 PgBouncer 가 고른다([reader.md](reader.md)). 그래서 `ack` 가 아니라 `stats` 다.
+
+**`pgbouncer` 가 배열인 이유**는 `yes` 인 것만 담기 때문이다. `paused` 가 목록에 없다는 것이 곧 `paused: no` 이므로 정보 손실이 없다.
+
+**`failures` 가 여기 있는 이유**는 그것이 **표시**이기 때문이다. `KILL`·`PAUSE` 가 실패해도 매니저는 다르게 행동하지 않으므로([아래](#generation-완료는-세대-종류가-정한다)) 판단 입력이 아니고, `ack` 에 두면 **판단이 안 쓰는 변화에 reconcile 이 깨어난다.**
+
+**`appliedContract` 와 `backendHosts` 도 같은 이유로 여기다.** `appliedGeneration` 이 이미 *"그 세대를 적용했다"* 를 말하므로 판단이 이 둘을 볼 이유가 없고([contract.md](contract.md)), **어긋나 있으면 그것은 판단 재료가 아니라 버그의 증거**다.
+
+**넷의 변동성이 같다.** 조각 실패도 `pgbouncer` 상태도 평상시 그대로이고, **바뀌었다는 것 자체가 신호**다 — 그래서 `stats` 가 아니라 여기다.
 
 **`stats` 에 `observedAt` 이 함께 가는 이유**는 `total_*` 가 누적이라 **소비자가 미분할 수 없기** 때문이다.
 
@@ -196,9 +214,13 @@ totals:
 
 `state`를 `stats`와 나누는 이유는 **변동성이 다르기 때문**이다. `state`는 평상시 `active` 하나로 며칠도 그대로이고, 바뀌었다는 것 자체가 신호다 — `stats`에 묻으면 그 신호가 매분 갱신에 섞여 사라진다.
 
-> **`ack`에는 `state` 필드를 두지 않는다.** 옛 구현은 `applied`/`holding` 같은 값을 실었지만, **매니저는 자기가 어떤 세대를 보냈는지 알고 있으므로** suspend 세대에 대한 ack가 곧 holding이다. 중복이고, 그 이름은 `SHOW STATE`가 가져간다.
+> **`ack`에는 `state` 필드를 두지 않는다.** `applied`·`holding` 같은 상태 이름은 매니저가 자기가 보낸 세대로 알 수 있고, 그 이름은 `SHOW STATE` 가 가져간다.
+>
+> 그것이 성립하려면 **ack 가 "절차를 밟았다" 를 뜻해야 한다.** 아래 부팅 규칙이 그것을 지킨다.
 
-`ack`가 담는 것은 **수렴 사실과 최선 조각의 결과**다 — contract version · 적용한 generation · 현재 backend hosts · `KILL`/`PAUSE` 실패 사실 · 자가 해제 사실. 정확한 타입은 [contract.md](contract.md)가 소유한다.
+`ack`가 담는 것은 **판단이 쓰는 것만**이다 — contract version · 적용한 generation · 현재 backend hosts · 자가 해제 사실. 정확한 타입은 [contract.md](contract.md)가 소유한다.
+
+**`KILL`·`PAUSE` 실패는 여기 없다.** 매니저가 그것으로 다르게 행동하지 않으므로 판단 입력이 아니고, `state` 키로 간다(위).
 
 > **operator는 `ack` 키가 바뀔 때만 reconcile한다** (E2). watch predicate가 old/new annotation을 비교한다.
 
@@ -272,7 +294,11 @@ ArgoCD diff는 걱정하지 않아도 된다 — git에 있는 것은 CR 하나�
 | `PAUSE` | 유감일 뿐. 원자성을 잃지만 전환은 된다 |
 | `KILL` | 유감일 뿐. 옛 host를 붙든 연결이 남아 수렴이 늦다 |
 
-**최선 조각의 실패는 오류가 아니라 사실로 ack에 담는다** ([I-6](invariants.md#i-6-관측-실패는-에러가-아니라-사실이다)과 같은 형태). 운영자는 "kill이 실패했다"를 볼 수 있고, 전환은 그것과 무관하게 진행된다.
+**필수 조각이 실패하면 같은 세대를 다시 시도한다.** ack 를 내지 않으므로 매니저는 그 Pod 를 미수렴으로 보고, agent 는 다음 사이클에 같은 payload 로 재시도한다 — **재시도 상태를 따로 들지 않는다.** 게시가 그대로 있으므로 다시 읽으면 같은 세대다.
+
+**최선 조각의 실패는 오류가 아니라 사실이다** ([I-6](invariants.md#i-6-관측-실패는-에러가-아니라-사실이다)과 같은 형태). 운영자는 "kill이 실패했다"를 볼 수 있고, 전환은 그것과 무관하게 진행된다.
+
+**그 사실은 `state` 키가 담는다. `ack` 가 아니다.** 매니저는 그 값으로 **다르게 행동하지 않으므로** 판단 입력이 아니고, `ack` 는 바뀌면 reconcile 을 깨우므로([아래](#annotation은-세-키로-나눈다)) 표시 값을 거기 두면 **판단이 안 쓰는 변화에 틱이 깨어난다** ([contract.md](contract.md)).
 
 전부 성공해야 완료로 치면 **사용자가 고른 부가 옵션 하나가 전환 자체를 막는다.** kill은 impact를 줄이려고 켜는 것인데 그것이 전환을 실패시키면 목적이 뒤집힌다.
 
@@ -302,7 +328,22 @@ sweep의 오류는 무시하고 계속 돈다. 이미 사라진 client일 수 �
 
 **agent 쪽 데드라인을 두지 않는다.** 전환을 언제 포기할지는 창을 소유한 매니저의 판단이고, agent가 아예 응답하지 않으면 `agent.podReclaimTimeout`이 Pod를 회수한다 — 그 회수의 안전 규칙은 [upgrade.md](upgrade.md)가 갖는다.
 
-`resume` 세대는 설정을 건드리지 않는다. 그래서 **hold 중에 재시작한 Pod는 unpaused로 부팅해 이 절차에 들어오지 않고 ack만 한다.**
+`resume` 세대는 설정을 건드리지 않는다. 그 세대로 부팅한 Pod 는 풀 것이 없으므로 `RESUME` 없이 ack 한다.
+
+### 부팅한 Pod 도 그 세대의 절차를 밟는다
+
+**게시는 최종 상태형이다.** 그것을 읽은 Pod 는 부팅 중이든 아니든 **그 상태로 수렴해야 한다.**
+
+```text
+suspend 세대로 부팅   ->  A 세션을 열어 PAUSE 를 보낸다.  그다음 ack
+resume  세대로 부팅   ->  풀 것이 없다.  ack 만 한다
+```
+
+**멈출 트래픽이 없어도 보낸다.** `PAUSE` 는 이미 있는 것을 끊는 것이 아니라 **앞으로 올 것을 막는 것**이고, 부팅한 Pod 는 곧 트래픽을 받는다.
+
+**응답을 못 받아도 상관없다.** A 세션은 원래 버리는 1회용이고 `Abandon` 이 있다(위). readiness 는 PgBouncer 컨테이너의 TCP probe 라 agent 가 무엇을 보내든 무관하다.
+
+> **init marker 는 ack 세대를 시드하지 않는다.** 그것은 *"파일이 어느 세대로 렌더됐나"* 이고 **불필요한 기동 `RELOAD` 를 건너뛰는 근거일 뿐**이다 ([agent-config.md](agent-config.md)). 그것으로 ack 를 시드하면 **파일을 렌더한 것이 절차를 밟은 것으로 읽힌다** — 그러면 멈추지 않은 Pod 를 매니저가 *"멈췄다"* 로 본다.
 
 ### A를 버려도 `RESUME`은 반드시 보낸다
 
@@ -339,6 +380,9 @@ sweep의 오류는 무시하고 계속 돈다. 이미 사라진 client일 수 �
 | `TestAgent_SelfResumeAfterThreshold` | 임계를 넘기면 스스로 푼다 |
 | `TestAgent_SelfResumeTimerSurvivesAgentRestart` | 부팅 시 `paused` 를 발견하고 그 시각부터 센다 |
 | `TestAgent_SelfResumeIsReported` | 매니저가 자가 해제를 알 수 있다 |
+| `TestAgent_BootingPodPausesToo` | suspend 세대로 부팅해도 `PAUSE` 를 보낸다 |
+| `TestAgent_MarkerDoesNotSeedAck` | 렌더 마커가 ack 세대를 만들지 않는다 |
+| `TestAgent_RetriesRequiredPieceUntilAcked` | 필수 조각이 실패하면 같은 세대를 다시 시도한다 |
 
 ---
 
