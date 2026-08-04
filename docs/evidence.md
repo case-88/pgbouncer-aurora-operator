@@ -107,7 +107,7 @@ Completed 인데 Query 가 다르다 ->  내 질문이 아니다.  새로 요구
 
 **`Query` 가 같은지로 가른다.** 상태 하나로는 *"누구의 답인가"* 를 답할 수 없고, 시각으로 가르면 RDS fresh 창이 5분이라 옛 답이 통과한다.
 
-**`Query` 에 `Episode` 가 들어 있는 이유**는 같은 질문을 다른 전환 회차에 또 묻기 때문이다 ([control.md](control.md)).
+**전환이 끝나면 우편함이 비워진다.** 그래서 옛 회차의 답이 다음 전환에 남지 않고, 질문에 회차를 실을 필요가 없다 ([control.md](control.md)).
 
 **periodic 과 섞이지 않는다.** immediate 이 답한 것은 상자에 있고, periodic 의 전체 그림은 `RDSFacts` 에 그대로 있다 — **immediate 은 API 하나만 부르므로 전체를 덮으면 나머지가 사라진다** ([observe-rds.md](observe-rds.md)).
 
@@ -241,7 +241,7 @@ func decideReader(ev evidenceSet) topology
 type topology struct {
     Publish map[contract.Role]Publication
     Cursor  *Cursor       // nil 이면 커서를 건드리지 않는다. reader 는 언제나 nil
-    RDS     *RDSRequest   // 이 판정이 근거가 모자라 요구하는 것
+    RDS     *RDSQuery     // 이 판정이 근거가 모자라 요구하는 것. 워커가 그대로 받는다
     Next    time.Duration // 이 시나리오가 원하는 다음 틱
 }
 ```
@@ -303,6 +303,7 @@ monitor 가 A 에게 직접 물어 InRecovery=true 를 들고 있다  (fresh 할
 | `TestEvidence_PendingBlocksRDSEvidence` | `Pending` 이면 periodic 의 옛 답을 근거로 안 쓴다 |
 | `TestEvidence_PendingDoesNotBlockOtherEvidence` | RDS 를 기다리는 동안 프로브 근거로 전진한다 |
 | `TestEvidence_CompletedOtherQueryIsNotEvidence` | 다른 질문의 답을 내 답으로 안 읽는다 |
-| `TestEvidence_NewEpisodeReasksSameQuestion` | 회차가 바뀌면 같은 질문을 다시 묻는다 |
+| `TestEvidence_CursorReleaseClearsMailbox` | 전환이 끝나면 우편함이 `Idle` 로 돌아간다 |
+| `TestEvidence_NextTransitionReasksSameQuestion` | 빈 상자에서 시작하므로 같은 질문을 다시 묻는다 |
 | `TestEvidence_MissingWithinGraceStaysProbed` | 유예 안이면 계획에서 안 뺀다 |
 | `TestEvidence_MissingGateDropsTarget` | 둘 다 넘기면 계획에서 뺀다 |

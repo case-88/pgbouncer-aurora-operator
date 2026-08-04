@@ -10,15 +10,33 @@
 
 ---
 
-# 검증은 조립이 부른다
+# 병합과 검증은 한 번만 한다
 
-**apply 가 아니다.** 잘못된 spec 은 **관측된 사실**이므로 판단 입력이어야 한다 ([ADR 0014](decisions/0014-invalid-spec-is-a-fact.md)).
+**apply 가 한다.** k8s 타입을 다루는 유일한 계층이고, 그 결과를 실제로 렌더하는 것도 거기다.
+
+**그런데 결과는 판단 입력이기도 하다.** 잘못된 spec 은 **관측된 사실**이므로 `Snapshot` 에 실려야 한다 ([ADR 0014](decisions/0014-invalid-spec-is-a-fact.md)).
+
+```go
+// 결과가 둘로 갈린다. 나가는 곳이 다르기 때문이다
+func Merge(cr *v1alpha1.PgBouncerAurora) (RenderInput, control.SpecFacts, error)
+
+// RenderInput 은 apply 가 렌더에 쓰는 것이다. k8s 타입이 들어 있으므로
+// **apply 밖으로 나가지 않는다** ([boundaries.md](boundaries.md)).
+type RenderInput struct {
+    CR       *v1alpha1.PgBouncerAurora               // services · secrets 는 여기서 직접 읽는다 (아래)
+    Workload map[contract.Role]v1alpha1.WorkloadSpec // 공통에 역할 override 를 얹은 결과
+    Settings map[contract.Role]map[string]string     // 같은 방식으로 병합한 pgbouncer 설정
+    Runtime  contract.RuntimeSettings                // 공통 전용 키. CR 당 하나다 (아래)
+}
+```
 
 ```text
-runtime ->  apply.Merge(cr)     한 틱에 한 번.  결과를 들고 있는다
-        ->  조립에 넘긴다        Snapshot 에 "이 spec 은 유효한가" 가 실린다
-        ->  apply 에 넘긴다      **같은 결과**로 렌더한다
+runtime ->  apply.Merge(cr)                     한 틱에 한 번
+        ->  observe.Assemble(cache, spec, ...)  Snapshot 에 "이 spec 은 유효한가" 가 실린다
+        ->  apply.ApplyWorkload(in, ...)        **같은 병합**으로 렌더한다
 ```
+
+**`SpecFacts` 만 조립으로 가는 것이 요점이다.** `RenderInput` 을 넘기면 인자 타입 때문에 **observe 가 apply 를 import** 하고, 호출자가 runtime 이어도 그것은 바뀌지 않는다.
 
 **병합이 한 곳뿐이어야 하는 이유**는 두 곳에서 병합하면 control 이 본 것과 apply 가 쓴 것이 달라질 수 있기 때문이다. 그 차이는 재현되지 않는다.
 

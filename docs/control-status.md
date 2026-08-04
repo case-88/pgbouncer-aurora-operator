@@ -139,6 +139,8 @@ type Phase struct {
 func (c Cursor) precedes(next Cursor) bool
 ```
 
+**커서를 해제할 때 그 CR 의 RDS 우편함을 `Idle` 로 되돌린다.** 그것이 회차 구분이다 — 다음 전환이 옛 답을 자기 답으로 읽지 않는다 ([control.md](control.md)).
+
 **`Publishes` 가 취소 가능 여부를 정한다.** 게시한 phase 를 취소하면 **활성 설정은 바뀌었는데 그것을 마무리할 커서가 사라진다** ([state.md](state.md)).
 
 ## 전환별 phase 목록

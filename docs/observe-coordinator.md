@@ -141,7 +141,7 @@ func (c *Coordinator) Sync(plan control.ObservationPlan)
 func (c *Coordinator) Stop()
 
 // control 틱의 첫 단계. 복사만 한다.
-func Assemble(c *Cache, cr *v1alpha1.PgBouncerAurora, now time.Time) control.Snapshot
+func Assemble(c *Cache, spec control.SpecFacts, now time.Time) control.Snapshot
 ```
 
 **`Sync`가 CR을 인자로 받지 않는다.** 받을 것이 없다 — 자기가 누구인지 이미 안다. 이것이 위 E1의 실제 모습이다.

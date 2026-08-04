@@ -116,11 +116,11 @@ func Decide(snap Snapshot, now time.Time) Decision
 | 자기 주기를 갖는 것 | control이 조립을 기다리게 되고 시나리오 진입이 늦어진다 | **E1** 조립은 함수 하나이고 goroutine을 만들지 않는다 |
 | 캐시 참조를 Snapshot에 담는 것 | 워커가 쓰는 동안 판단 도중 값이 바뀐다. **복사한다** | **E2** `TestDecideDoesNotMutateSnapshot` + 캐시를 조립 뒤에 변경해도 `Snapshot`이 안 바뀌는 검사 |
 
-**spec 병합과 검증은 조립이 한다.** 금지된 것은 *"지금 writer가 누구인가"* 같은 topology 판정이고, *"이 입력이 성립하는가"*는 **번역의 전제 조건**이다 ([ADR 0014](decisions/0014-invalid-spec-is-a-fact.md)).
+**spec 병합과 검증은 apply가 한다.** k8s 타입을 다루는 유일한 계층이고, 그 결과를 실제로 렌더하는 것도 거기다 ([아래](#apply)).
 
-검증 결과는 판정이 아니라 **사실로** `Snapshot`에 담긴다 — [I-6](invariants.md#i-6-관측-실패는-에러가-아니라-사실이다)이 관측 실패를 다루는 것과 같은 모양이다. `Decide`가 그 사실을 보고 *"게시하지 않고 보고만"* 하는 `Decision`을 낸다.
+조립은 그 결과를 **사실로** `Snapshot`에 담는다 — [I-6](invariants.md#i-6-관측-실패는-에러가-아니라-사실이다)이 관측 실패를 다루는 것과 같은 모양이다. `Decide`가 그 사실을 보고 *"게시하지 않고 보고만"* 하는 `Decision`을 낸다 ([ADR 0014](decisions/0014-invalid-spec-is-a-fact.md)).
 
-**병합이 조립 하나에 있으므로 apply는 다시 병합하지 않는다.** `Decision`의 값을 렌더할 뿐이다.
+**병합이 한 자리에 있으므로 아무도 다시 병합하지 않는다.** 조립은 `SpecFacts` 를 받고, apply는 자기가 만든 렌더 입력을 쓴다.
 
 ---
 
@@ -159,14 +159,32 @@ Decision.Status      ->  CR status
 
 **`Decision` 은 "해도 되는가" 를 나르고 "무엇으로" 는 병합 결과가 나른다.** control 이 k8s 타입을 들 수 없기 때문이다 ([control.md](control.md)).
 
-```text
-runtime  ->  apply.Merge(cr)            병합·검증.  한 틱에 한 번
-         ->  observe.Assemble(cache, merged, now)
-         ->  control.Decide(snap, now)
-         ->  apply.ApplyWorkload(merged, ...)   **같은 merged**
+```go
+// 병합·검증. 한 틱에 한 번. 결과가 둘로 갈린다
+func Merge(cr *v1alpha1.PgBouncerAurora) (RenderInput, control.SpecFacts, error)
+
+func ApplyWorkload(in RenderInput, images map[contract.Role]AgentImages) error
 ```
 
-**조립이 `merge.go` 를 부르지 않는다** — 부르면 observe 가 apply 를 import 한다. runtime 이 둘 다 부른다.
+```text
+runtime  ->  apply.Merge(cr)                      -> in, spec
+         ->  observe.Assemble(cache, spec, now)   -> snap
+         ->  control.Decide(snap, now)            -> dec
+         ->  apply.ApplyWorkload(in, dec.AgentImage)
+```
+
+**결과가 둘로 갈리는 것이 요점이다.**
+
+```text
+RenderInput   PodSpec · replicas · PDB · Service.  k8s 타입이 들어 있다
+              apply 안에서만 산다
+control.SpecFacts   Valid · Reject · 조작 축 셋 · BackendPort · UpgradePolicy · AgentImagePin
+              bool·string·int32 뿐이다 ([workload.md](workload.md))
+```
+
+**`SpecFacts` 를 control 이 소유하므로 observe 가 그것을 받아도 방향이 맞다** — observe→control 은 이미 허용이다(위). `RenderInput` 을 넘겼으면 **observe 가 apply 를 import** 하게 되고, 호출자가 runtime 이어도 인자 타입은 import 다.
+
+**조립이 `merge.go` 를 부르지 않는다** — 부르면 같은 import 가 생긴다. runtime 이 둘 다 부른다.
 
 | 금지 | 이유 | 강제 |
 |---|---|---|

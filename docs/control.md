@@ -175,12 +175,12 @@ const (
     RDSCompleted RDSPendingState = "Completed" // 이 질문의 답이 여기 있다
 )
 
-// RDSQuery 는 "무엇을 물었나" 다. 같은 질문인지를 이것으로 가른다.
+// RDSQuery 는 "무엇을 물었나" 다. 우편함이 이것으로 같은 질문인지 가른다.
+// **판단이 요구하는 것도 이 타입이다** — Decision.RDS 가 이것을 그대로 나른다.
 type RDSQuery struct {
     Kind    EvidenceKind
-    Cluster string
-    Subject string // 그 질문이 가리키는 인스턴스. WriterDeleted 가 쓴다
-    Episode string // 이 전환 회차. 커서가 있으면 그 커서의 신원, 없으면 빈다
+    Cluster string // 물어볼 클러스터. API 인자이기도 하다
+    Subject string // 질문이 가리키는 대상. 클러스터 전체를 묻는 종류는 비운다
 }
 
 // RDSAnswerFacts 는 immediate 이 받아 온 것이다. 질문마다 모양이 다르므로
@@ -335,7 +335,7 @@ type Decision struct {
     Publish     map[Role]Publication // backend host. 역할마다 하나
     Status      StatusWrite          // CR 에 쓸 것 — 커서와 표시
     Observation ObservationPlan      // 워커 집합이 이래야 한다
-    RDS         *RDSRequest          // nil 이면 이 틱에 안 쏜다
+    RDS         *RDSQuery            // nil 이면 이 틱에 안 쏜다. 워커가 그대로 받는다
     Gate        Gate                 // 이번 틱에 무엇이 나갔나 (gates.md)
     NextTick    time.Duration        // 다음 틱까지
 }
@@ -384,12 +384,6 @@ type CollectFacts struct {
 > **RDS 사실은 여기 없다.** 워커가 기동 시 첫 주기를 즉시 발사하므로 재시작 직후 공백이
 > 짧다([evidence.md](evidence.md)). 기다릴 것이 없으면 기억할 이유도 없다.
 
-// RDSRequest 는 "이 근거가 필요하다" 다. API 체인을 control 이 알지 않는다.
-type RDSRequest struct {
-    Kind    EvidenceKind
-    Cluster string
-}
-
 // EvidenceKind 는 셋이다. 전부 "관측만으로는 구별이 안 되는" 자리다
 // ([observe-rds.md](observe-rds.md)).
 type EvidenceKind string
@@ -421,12 +415,14 @@ const (
 
 ```text
 merged := apply.Merge(cr)                        <- 한 번만 병합한다
-snap   := observe.Assemble(cache, merged, now)   <- 판단이 쓰는 것만 SpecFacts 로
+snap   := observe.Assemble(cache, spec, now)   <- 판단이 쓰는 것만 SpecFacts 로
 dec    := control.Decide(snap, now)
-dec.Workload -> apply.ApplyWorkload(merged, dec.AgentImage)   <- **같은 merged 다**
+dec.Workload -> apply.ApplyWorkload(in, dec.AgentImage)   <- **같은 병합의 것**
 ```
 
-**같은 객체를 넘기므로 apply 가 CR 을 다시 읽지 않는다.** 재조회하면 `Snapshot` 과 다른 `resourceVersion` 의 spec 을 섞게 되고, 그 차이는 재현되지 않는다.
+**한 번 병합한 것을 둘로 나눠 쓰므로 apply 가 CR 을 다시 읽지 않는다.** 재조회하면 `Snapshot` 과 다른 `resourceVersion` 의 spec 을 섞게 되고, 그 차이는 재현되지 않는다.
+
+**`SpecFacts` 만 조립으로 가는 이유**는 `RenderInput` 에 k8s 타입이 있기 때문이다 — 인자에 넣으면 observe 가 apply 를 import 한다 ([boundaries.md](boundaries.md)).
 
 **조립이 `merge.go` 를 부르지 않는다.** 부르면 observe 가 apply 를 import 하게 되고 방향이 뒤집힌다 — **runtime 이 둘 다 부르는 자리**다.
 
@@ -451,11 +447,24 @@ agent 이미지   upgrade 판정         campaign 중에만        AgentImageOnl
 
 `Name` 을 함께 싣는 이유는 **로그와 표시가 UID 만으로는 읽히지 않기 때문**이다. 판정에는 쓰지 않는다.
 
-### `Episode` 가 질문의 일부인 이유
+### 질문이 평평한 이유
 
-같은 `{Kind, Cluster, Subject}` 를 **다른 전환 회차에** 또 물을 수 있다. `Completed` 가 남아 있으면 옛 답을 이번 회차의 답으로 읽는다 — RDS fresh 창이 5분이라 시각으로도 안 걸러진다.
+우편함이 `Query` 를 `==` 로 비교한다([evidence.md](evidence.md)). **필드가 전부 비교 가능해야 그 한 줄이 성립한다** — 슬라이스나 맵을 넣거나 종류마다 다른 타입을 두면 비교가 함수가 되고, 그 함수가 종류마다 갈린다.
 
-**커서가 있으면 그 커서의 신원이 회차다.** 커서는 전환 하나에 하나이고 전환이 바뀌면 해제되므로([control-status.md](control-status.md)), 그것이 곧 *"같은 회차인가"* 를 답한다. 커서 없는 질문(zone aware)은 비워 둔다 — 새 멤버의 AZ 는 회차와 무관하다.
+**`Subject` 는 한 종류의 것이 아니다.** 클러스터 전체를 묻는 종류는 비우고, 대상을 가리키는 종류만 채운다. 지금은 `WriterDeleted` 하나가 채우지만 그것은 종류가 셋이라서지 필드의 성질이 아니다.
+
+### 회차는 질문에 없다 — 커서 해제가 우편함을 비운다
+
+같은 질문을 **다른 전환에서** 또 물을 수 있고, `Completed` 가 남아 있으면 옛 답을 이번 답으로 읽는다. RDS fresh 창이 5분이라 시각으로도 안 걸러진다.
+
+**전환이 끝나면 커서가 해제되고**([state.md](state.md)) 그때 그 CR 의 우편함을 `Idle` 로 되돌린다. 다음 전환은 빈 상자에서 시작하므로 **회차를 질문에 실을 이유가 없다.**
+
+```text
+전환 A 종료  ->  커서 해제  ->  우편함 Idle
+전환 B 시작  ->  Idle 이니 새로 요구한다
+```
+
+**커서 없는 질문은 애초에 회차가 없다.** zone aware 가 묻는 새 멤버의 AZ 는 전환과 무관하다.
 
 ### `AgentImage` 가 맵이고 비어 있을 수 있다
 
