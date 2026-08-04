@@ -316,8 +316,10 @@ Decision
 **여기서 알아야 할 것은 하나다.** 시나리오 판정 함수는 `Snapshot` 을 인자로 받지 않는다.
 
 ```go
-func decideWriter(ev evidenceSet, cur *cursor, now time.Time) ...
+func decideWriter(ev evidenceSet, cur *cursor, now time.Time) topology
 ```
+
+**반환 타입 `topology` 는 [evidence.md](evidence.md)가 소유한다** — 게시·커서·RDS 요구·다음 틱 넷이고, `Decision` 이 아니다.
 
 **빼는 것이 강제 장치다** — 원시 관측을 볼 방법이 없으면 게이트를 다시 셀 방법도 없다 (E1).
 
@@ -377,12 +379,10 @@ type CollectFacts struct {
     LastCompletedDeployment string   // 이미 끝낸 Blue/Green ([state.md](state.md))
     BlueGreenTargets        []string // green 멤버 목록. 창 중 재시작 대비
     ApprovedAgentImage      string   // 승인된 campaign 의 대상 이미지 ([upgrade.md](upgrade.md))
-    RDS                     *RDSCollect
 }
 
-// RDSCollect 는 재시작을 넘어야 하는 RDS 사실이다.
-// **필드는 아직 미확정이다** — 자리만 정해져 있고 B-03 이 채운다 ([state.md](state.md)).
-type RDSCollect struct{}
+> **RDS 사실은 여기 없다.** 워커가 기동 시 첫 주기를 즉시 발사하므로 재시작 직후 공백이
+> 짧다([evidence.md](evidence.md)). 기다릴 것이 없으면 기억할 이유도 없다.
 
 // RDSRequest 는 "이 근거가 필요하다" 다. API 체인을 control 이 알지 않는다.
 type RDSRequest struct {

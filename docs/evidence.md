@@ -233,9 +233,22 @@ func Decide(snap Snapshot, now time.Time) Decision {
 }
 
 // 시나리오 판정은 정제된 사실만 받는다 — Snapshot 이 인자에 없다 (E1)
-func decideWriter(ev evidenceSet, cur *cursor, now time.Time) ...
-func decideReader(ev evidenceSet) ...
+func decideWriter(ev evidenceSet, cur *cursor, now time.Time) topology
+func decideReader(ev evidenceSet) topology
+
+// topology 는 주도권을 가진 시나리오 하나가 낸 것이다. Decide 가 이것을
+// Decision 에 접는다 — 세 시나리오가 같은 모양을 내므로 접는 코드가 하나다.
+type topology struct {
+    Publish map[contract.Role]Publication
+    Cursor  *Cursor       // nil 이면 커서를 건드리지 않는다. reader 는 언제나 nil
+    RDS     *RDSRequest   // 이 판정이 근거가 모자라 요구하는 것
+    Next    time.Duration // 이 시나리오가 원하는 다음 틱
+}
 ```
+
+**`topology` 가 `Decision` 이 아닌 것이 중요하다.** 시나리오가 `Decision` 을 통째로 내면 워크로드도 업그레이드도 회수도 건드릴 수 있고, 그러면 **주도권이 topology 축을 넘어간다** ([ADR 0015](decisions/0015-judgment-has-a-priority.md)).
+
+**`reader` 가 `Cursor` 를 안 내는 것도 타입으로는 못 막는다.** 언제나 `nil` 이라는 것은 acceptance 가 잡는다 — 세 시나리오에 각각 다른 반환 타입을 두면 접는 코드가 셋이 되고, 그 셋이 어긋나는 것이 더 비싸다.
 
 **`Snapshot` 을 인자에서 빼는 것이 강제 장치다.** 원시 관측을 볼 방법이 없으면 게이트를 다시 셀 방법도 없다.
 

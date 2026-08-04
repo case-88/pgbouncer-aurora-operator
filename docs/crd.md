@@ -221,16 +221,14 @@ transition:
 
 ```yaml
 collect:
-  rds:
-    observedAt: <시각>
-    cluster: {...}        # 이 CR 의 클러스터 하나
-    instances: {...}
   blueGreen:
     deploymentIdentifier: bgd-xxxx   # 이 값이 울타리다
     targetMembers: [...]             # green 멤버 목록
 ```
 
-**둘 다 다시 얻는 데 오래 걸린다.** RDS 는 5분 주기이고, green 멤버 목록은 창 중에 재시작하면 **다시 discovery 를 도는 시간이 곧 전환을 놓치는 시간**이다 ([bluegreen.md](bluegreen.md)).
+**다시 얻는 데 오래 걸리는 것만 여기 온다.** green 멤버 목록은 창 중에 재시작하면 **다시 discovery 를 도는 시간이 곧 전환을 놓치는 시간**이다 ([bluegreen.md](bluegreen.md)).
+
+**RDS 사실은 오지 않는다.** 워커가 기동 시 첫 주기를 즉시 발사하므로([evidence.md](evidence.md)) 공백이 짧다 — 기다릴 것이 없으면 기억할 이유도 없다.
 
 **`deploymentIdentifier` 로 울타리를 친다** — 이전 배포의 좌표를 이번 전환에 쓰지 않는다.
 

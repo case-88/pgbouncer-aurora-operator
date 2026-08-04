@@ -256,7 +256,26 @@ type at struct {
     Step       Step
 }
 
-var allowed = map[[2]at]bool{ /* ... */ }
+var allowed = map[[2]at]bool{
+    // WriterChange
+    {{Writer, "Switch", Started}, {Writer, "Switch", Done}}:    true,
+    {{Writer, "Switch", Done}, {Writer, "Settle", Started}}:    true,
+    {{Writer, "Settle", Started}, {Writer, "Settle", Done}}:    true,
+
+    // BlueGreen — Confirm 과 Suspect 는 Started 뿐이다. 배타적이라 서로 오가지 않는다
+    {{BG, "Confirm", Started}, {BG, "Switch", Started}}:        true,
+    {{BG, "Suspect", Started}, {BG, "Switch", Started}}:        true,
+    {{BG, "Switch", Started}, {BG, "Switch", Done}}:            true,
+    {{BG, "Switch", Done}, {BG, "Resume", Started}}:            true, // 두방
+    {{BG, "Switch", Done}, {BG, "Settle", Started}}:            true, // 한방 — Ord 를 건너뛴다
+    {{BG, "Resume", Started}, {BG, "Resume", Done}}:            true,
+    {{BG, "Resume", Done}, {BG, "Settle", Started}}:            true,
+    {{BG, "Settle", Started}, {BG, "Settle", Done}}:            true,
+
+    // 강제 탈출 — 만료와 FAILED 가 쓴다 ([bluegreen.md](bluegreen.md))
+    {{BG, "Switch", Started}, {BG, "Resume", Started}}:         true, // RESUME 을 먼저 강제한다
+    {{BG, "Resume", Started}, {BG, "Settle", Started}}:         true, // ack 를 안 기다리고 강행
+}
 ```
 
 **`Transition` 이 키에 있어야 한다.** `Switch` 와 `Settle` 이 두 전환에 다 있고 뜻이 다르므로(위), 이름과 step 만으로 키를 잡으면 **`WriterChange/Switch` 다음에 `BlueGreen/Settle` 로 가는 전이가 허용된다.**

@@ -1,6 +1,7 @@
 package guard
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -225,3 +226,48 @@ func hasPrefixed(defined map[string]bool, ref string) bool {
 	}
 	return false
 }
+
+// 문서의 Go 블록은 설계의 정본인데, **비어 있어도 문법은 맞다.** 빈 struct 본문과
+// `{ /* ... */ }` 리터럴과 반환 타입 없는 func 은 전부 파싱을 통과하고, 이름이
+// 문서에 있으므로 "그 타입이 있나" 를 세는 검사도 통과한다.
+//
+// 그래서 실제로 `type RDSCollect struct{}` 와 허용 전이 쌍 placeholder 가
+// "설계 완료" 라고 보고된 채로 남아 있었다. 자리만 잡은 것은 설계가 아니다.
+//
+// 미확정인 것 자체는 잘못이 아니다. 문서의 "미확정" 절에 적으면 된다 — 잘못은
+// 그것이 완성된 선언처럼 보이는 것이다.
+func checkDocGoStubs(files map[string][]string) []DocFinding {
+	var out []DocFinding
+	for rel, lines := range files {
+		text := strings.Join(lines, "\n")
+		for _, block := range reGoFence.FindAllStringSubmatchIndex(text, -1) {
+			body := text[block[2]:block[3]]
+			base := strings.Count(text[:block[2]], "\n") + 1
+			for i, line := range strings.Split(body, "\n") {
+				var kind string
+				switch {
+				case reEmptyStruct.MatchString(line):
+					kind = "empty type"
+				case reStubLiteral.MatchString(line):
+					kind = "placeholder literal"
+				case reElidedResult.MatchString(line):
+					kind = "func without result"
+				default:
+					continue
+				}
+				out = append(out, DocFinding{rel, base + i,
+					fmt.Sprintf("%s: %s", kind, strings.TrimSpace(line))})
+			}
+		}
+	}
+	return out
+}
+
+var (
+	// `chan struct{}` 는 신호이지 설계 구멍이 아니다. 선언된 타입만 본다.
+	reEmptyStruct = regexp.MustCompile(`^\s*type\s+\w+\s+struct\s*{\s*}\s*$`)
+	// 본문이 주석 하나뿐인 복합 리터럴.
+	reStubLiteral = regexp.MustCompile(`=\s*[\w\[\]{}*.]*\s*{\s*/\*.*\*/\s*}`)
+	// 인자 목록을 닫은 뒤가 `...` 이면 무엇을 돌려주는지 정해지지 않은 것이다.
+	reElidedResult = regexp.MustCompile(`^\s*func\s+\w+\(.*\)\s*\.\.\.\s*$`)
+)

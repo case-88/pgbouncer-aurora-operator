@@ -104,6 +104,7 @@ func CheckDocs(root string) ([]DocFinding, error) {
 		byRel[rel] = strings.Split(string(raw), "\n")
 	}
 	out = append(out, checkDocGo(byRel)...)
+	out = append(out, checkDocGoStubs(byRel)...)
 	out = append(out, checkTickedNames(docsDir, byRel)...)
 
 	for _, path := range files {
