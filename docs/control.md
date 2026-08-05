@@ -244,6 +244,11 @@ type InstanceFacts struct {
     Endpoint string
     Port     int32
     AZ       string // zone aware 가 읽는다 ([reader.md](reader.md)). 지금은 소비자가 없다
+
+    // 아래 셋은 판정이 안 쓴다. report 로 나간다 ([crd.md](crd.md)).
+    DBI    string // DbiResourceId — 이름이 옮겨 다녀도 물리를 따라간다
+    Class  string // DBInstanceClass
+    Status string // RDS 원문 그대로. Deleting 은 이것을 접은 것이다
 }
 
 type BlueGreenDeploymentFacts struct {
@@ -256,6 +261,18 @@ type BlueGreenDeploymentFacts struct {
     TargetPort              int32
     Status                  DeploymentStatus
     Partial                 bool // 그림이 덜 맞춰졌다
+
+    // 아래 셋은 판정이 안 쓴다. report 로 나간다 ([crd.md](crd.md)).
+    CreateTime time.Time
+    Tasks      []BlueGreenTask
+    Members    map[string][]string // 클러스터 -> 인스턴스 이름. source 와 target 둘
+}
+
+// BlueGreenTask 는 Tasks[] 한 건이다. 판정에 쓰지 않는다 —
+// 준비가 어디까지 갔는지를 사람이 보는 값이고, report 로 나간다.
+type BlueGreenTask struct {
+    Name   string
+    Status string
 }
 
 type KubeFacts struct {
@@ -310,9 +327,8 @@ type ManagerFacts struct {
 | --- | --- |
 | `DiscoveryEntry.Rows` | 원본 행이다. **판정은 이미 끝났고** 설명은 표시의 일이다 |
 | `Err` 문자열 전부 | 조회가 실패했다는 사실은 `Checked=false` 가 이미 나른다 ([observe.md](observe.md)). 문자열은 사람이 볼 것이다 |
-| `Latency` · `DialedIP` | 운영 표시다. 판정이 쓰지 않는다 |
-| `RDSInstance.DBI` · `Class` | 감사용이다 ([observe-rds.md](observe-rds.md)). **`AZ` 는 남긴다** — zone aware 가 읽을 값이다 |
-| `RDSInstance.Status` 문자열 | 아는 값이 `deleting` 하나뿐이라 `bool` 로 접는다 |
+| `Latency` | 운영 표시다. 판정이 쓰지 않는다 |
+| `RDSInstance.Status` 를 `Deleting` 으로 접는 것 | 판정이 아는 값이 `deleting` 하나뿐이다. **원문도 함께 남긴다** — `report` 가 쓴다 |
 | `BlueGreenSwitchoverRelation` | 쌍은 라우팅에 쓰지 않는다 ([bluegreen.md](bluegreen.md)) |
 | `Level` · `HostCheck` | `ProbeFacts` 가 `Since`·`Count` 를 평평하게 들고, 엣지는 넷만 남긴다 |
 | `DeploymentObservation` 의 `UpdatedReplicas`·`AvailableReplicas` | 수렴 판정은 `ObservedGeneration` 과 ack 가 한다 |
@@ -428,7 +444,7 @@ type EvidenceKind string
 const (
     // blue writer 쓰기 잠김이 스위치인가 다른 이유인가
     EvidenceBlueGreenStart EvidenceKind = "BlueGreenStart"
-    // 메타데이터 함수가 없을 때 전환이 끝났는가
+    // Blue/Green 메타데이터 함수가 없을 때 전환이 끝났는가
     EvidenceBlueGreenEnd   EvidenceKind = "BlueGreenEnd"
     // failover 창의 old writer 가 재시작인가 삭제인가
     EvidenceWriterDeleted  EvidenceKind = "WriterDeleted"
@@ -551,7 +567,7 @@ Closed           넷 다 끈다
 // control 이 소유하고 observe 가 읽는다 ([ADR 0017](decisions/0017-control-exports-are-four.md)).
 //
 // **주기가 소스마다 다르므로 계획에 하나로 담을 수 없다.** 평상시에도
-// discovery 3s · monitor 10s · 메타데이터 60s 다. 워커가 소스 종류를 보고
+// discovery 3s · monitor 10s · B/G 메타데이터 60s 다. 워커가 소스 종류를 보고
 // 주기를 다시 고르면 *"주기는 control 이 정한다"* 가 깨진다.
 type ObservationPlan struct {
     Discovery map[Lane]WorkerSpec // lane 마다 워커 하나. 각자 연결 둘
@@ -696,7 +712,7 @@ type ResolvedName struct {
 | B/G 준비 | 1s | 3s | 1s |
 | failover · B/G 창 | **100ms** | 3s | **100ms** |
 
-**메타데이터 함수는 이 표에 없다.** 축이 다르기 때문이다 — 저 셋은 *"지금 어떤 창인가"* 를 따르는데, 메타데이터 함수는 **Blue/Green deployment 가 있는가와 그것이 어디까지 갔는가**를 따른다 (60s · 1s · 100ms, [operator.md](operator.md)). failover 창이 열려도 그 값은 움직이지 않는다.
+**Blue/Green 메타데이터 함수는 이 표에 없다.** 축이 다르기 때문이다 — 저 셋은 *"지금 어떤 창인가"* 를 따르는데, Blue/Green 메타데이터 함수는 **Blue/Green deployment 가 있는가와 그것이 어디까지 갔는가**를 따른다 (60s · 1s · 100ms, [operator.md](operator.md)). failover 창이 열려도 그 값은 움직이지 않는다.
 
 **가속은 그 CR에만 걸린다.** 전역으로 올리면 CR 수만큼 CPU가 곱해진다.
 

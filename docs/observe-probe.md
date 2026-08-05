@@ -49,7 +49,6 @@ type HostCheck struct {
     ReadOnly   bool          // transaction_read_only == 'on'.  주기마다 읽는다
     InRecovery bool          // pg_is_in_recovery().  지금 연결의 초기화 값
     Identity   string        // aurora_db_instance_identifier().  같음
-    DialedIP   bool          // 이름이 아니라 IP:port 로 붙어서 얻은 결과인가
     Latency    time.Duration
     Err        string        // 비어 있지 않으면 위 값들은 무의미
 }
@@ -72,7 +71,7 @@ type HostCheck struct {
 | | 포트 출처 | 왜 |
 |---|---|---|
 | 평상시 | **`spec.discovery.port`** | **클러스터 포트와 인스턴스 포트는 늘 같고 바뀌지 않는다.** 물어볼 것이 없다 |
-| Blue/Green | **메타데이터의 `TargetPort`** 또는 RDS `Endpoint.Port` | **green 은 다른 포트일 수 있다.** blue 가 1234여도 green 이 1234라는 보장이 없고 콘솔에서 바꿀 수 있다 |
+| Blue/Green | **Blue/Green 메타데이터의 `TargetPort`** 또는 RDS `Endpoint.Port` | **green 은 다른 포트일 수 있다.** blue 가 1234여도 green 이 1234라는 보장이 없고 콘솔에서 바꿀 수 있다 |
 
 **green 의 포트를 `spec.discovery.port`로 가정하면 안 된다.** 그 값은 blue 의 것이다.
 
@@ -119,16 +118,23 @@ StartedAt < ObservedAt    완료 — 결과는 그 시각의 사실
 들고 있는 IP  !=  지금 resolve 결과   →   낡았다
 ```
 
-**IP dial 이 실패하고 이름 dial 이 성공하는 상황은 "경로가 다르다"가 아니다.** 이름으로 붙어도 결국 같은 IP 로 간다 — 드라이버가 resolve 해서 그리로 붙기 때문이다. **다른 것은 시점뿐이다.**
-
 ```text
 들고 있는 IP   과거 어느 시점에 resolve 해서 적어 둔 값
 이름으로 dial  지금 resolve 한 값
 ```
 
-그래서 그 차이는 거의 언제나 **인스턴스가 교체돼 IP 가 바뀌었다**는 뜻이고, 답은 이름으로 물러나는 것이 아니라 **IP 를 갱신하는 것**이다.
+**둘이 다르면 인스턴스가 교체돼 IP 가 바뀐 것이고, 답은 IP 를 갱신하는 것이다.**
 
-진짜 예외는 하나다 — **TLS `verify-full`은 IP 로 붙는 것을 거부한다.** 이때만 이름이 유일한 길이 된다.
+### 좌표 둘을 하나로 줄이지 않는다
+
+**이름과 IP 는 서로를 대신하지 못한다.** 스위치 순간 이름이 가리키는 실체가 바뀌므로, 두 좌표가 각각 답해야 *"이 이름이 아직 그 물리를 가리키는가"* 를 알 수 있다 ([bluegreen.md](bluegreen.md)).
+
+```text
+이름만 본다   이름이 옮겨간 것을 못 본다.  엉뚱한 기계가 healthy 로 보인다
+IP 만 본다    이름이 정상으로 돌아온 것을 못 본다.  2차 점프를 영원히 못 한다
+```
+
+> 이전 초안은 *"이름으로 붙어도 결국 같은 IP 로 가므로 다른 것은 시점뿐"* 이라며 좌표를 하나로 줄이려 했고, 그 유일한 예외로 **TLS `verify-full` 이 IP 접속을 거부하는 경우**를 들었다. **그 예외는 없다** — 전환 창 동안 `server_tls_sslmode` 를 `require` 로 내리는 것이 설계이고([bluegreen.md](bluegreen.md)), 그러면 IP 로 붙는 것이 막히지 않는다. 예외가 없으니 규칙도 근거를 잃는다.
 
 > **CA 는 operator Deployment 에 마운트한다** — 관측 연결은 operator 가 맺으므로 `spec.pgbouncer.volumes` 로는 닿지 않는다. 볼륨과 `PGSSLROOTCERT` 로 준다.
 

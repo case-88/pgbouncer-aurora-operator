@@ -23,7 +23,7 @@ DescribeDBClusters      db-cluster-id = 관리 중인 클러스터 식별자 전
 
 ### Blue/Green — 세 호출
 
-메타데이터 함수를 못 쓸 때 이 경로가 좌표를 만든다.
+Blue/Green 메타데이터 함수를 못 쓸 때 이 경로가 좌표를 만든다.
 
 ```text
 DescribeBlueGreenDeployments   source = 관리 중인 클러스터 ARN 전부
@@ -43,7 +43,7 @@ DescribeBlueGreenDeployments   source = 관리 중인 클러스터 ARN 전부
 |---|---|
 | `DescribeDBClusters` | `DBClusterArn` · `DBClusterIdentifier` · `Endpoint`(writer) · `ReaderEndpoint` · `Port` · `DBClusterMembers[].IsClusterWriter` |
 | `DescribeDBInstances` | `DBClusterIdentifier`(묶는 키) · `DBInstanceIdentifier` · `DBInstanceStatus` · `DBInstanceClass` · `Endpoint.Address` · `Endpoint.Port` · `AvailabilityZone` · **`DbiResourceId`** |
-| `DescribeBlueGreenDeployments` | `BlueGreenDeploymentIdentifier` · `Source`(ARN) · `Target`(ARN) · `Status` · `SwitchoverDetails[]` |
+| `DescribeBlueGreenDeployments` | `BlueGreenDeploymentIdentifier` · `Source`(ARN) · `Target`(ARN) · `Status` · `CreateTime` · `Tasks[]` · `SwitchoverDetails[]` |
 
 ### 상태 값
 
@@ -180,9 +180,12 @@ type BlueGreenObservation struct {
     TargetReaderEndpoint    string
     TargetPort              int32
     Status                  control.DeploymentStatus // 아래 — SwitchStatus 와 다른 타입이다
+    CreateTime              time.Time        // 배포가 만들어진 시각
+    Tasks                   []control.BlueGreenTask // 준비 작업의 진행. 표시다
     Relations               []BlueGreenSwitchoverRelation
     Partial                 bool             // 아래
 }
+
 
 
 // BlueGreenSwitchoverRelation 은 SwitchoverDetails 의 인스턴스 쌍이다. 감사 사실이다.
@@ -195,7 +198,7 @@ type BlueGreenSwitchoverRelation struct {
 
 > **`DeploymentStatus`와 `SwitchStatus`는 다른 타입이다** (E1).
 
-RDS API와 메타데이터 함수의 상태 어휘가 다르다 — 함수에만 `SWITCHOVER_INITIATED`·`SWITCHOVER_IN_POST_PROCESSING`이 있고, RDS에만 `PROVISIONING`·`DELETING`이 있다(아래 `Status` 절). **한쪽 값을 다른 쪽 자리에 넣는 코드가 컴파일되지 않게** 타입으로 가른다.
+RDS API와 Blue/Green 메타데이터 함수의 상태 어휘가 다르다 — 함수에만 `SWITCHOVER_INITIATED`·`SWITCHOVER_IN_POST_PROCESSING`이 있고, RDS에만 `PROVISIONING`·`DELETING`이 있다(아래 `Status` 절). **한쪽 값을 다른 쪽 자리에 넣는 코드가 컴파일되지 않게** 타입으로 가른다.
 
 이 문서의 이전 초안이 정확히 그 실수를 했다 — 두 어휘가 같다고 적었고, 코드를 확인해서야 다르다는 것이 드러났다. **산문으로 경고하는 것보다 타입으로 막는 것이 값싸다.**
 
@@ -216,7 +219,7 @@ deployment는 **cluster ARN**으로 잇는다 — `Source`가 우리 클러스�
 | 트리거 | 관측만으로 구별이 안 되는 것 |
 |---|---|
 | Blue/Green 시작 확정 | blue writer 쓰기 잠김이 스위치인가 다른 이유인가 |
-| Blue/Green 종료 확정 | 메타데이터 함수가 없으면 전환이 끝났는지 알 길이 없다 |
+| Blue/Green 종료 확정 | Blue/Green 메타데이터 함수가 없으면 전환이 끝났는지 알 길이 없다 |
 | failover 창의 old writer | unhealthy가 재시작인가 **삭제**인가 |
 
 셋 다 **전환이 진행 중일 때**이고, 셋 다 프로브와 discovery로는 답할 수 없는 질문이다.

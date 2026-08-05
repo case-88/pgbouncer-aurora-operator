@@ -197,6 +197,17 @@ blue 의 읽기 전용 구간은 **2.6초**다(실측 +8.6s \~ +11.2s). operator
 
 이름은 창의 **일부만** 덮는다. green 이름과 표준명의 교대에는 순서·간격 보장이 없다.
 
+### 좌표 둘은 준비모드부터 잡는다
+
+```text
+green 이 없다     좌표 하나 — 이름.  이름이 흔들릴 일이 없다
+green 이 보인다   좌표 둘 — 이름과 IP.  양쪽 lane 다
+```
+
+**green deployment 가 있다는 것이 곧 언제든 창이 열릴 수 있다는 뜻이다.** `Suspect` 경로는 창이 갑자기 열리므로 그때 IP 를 확인하기 시작하면 늦고, 준비모드는 며칠 갈 수 있어 미리 잡아 둘 시간이 충분하다(위).
+
+**대가는 프로브 워커가 두 배가 되는 것**이고, 준비모드가 며칠이면 그동안 계속 두 배다. 그것을 아끼려고 창이 열린 뒤에 잡으면 **가장 급한 순간에 사슬 하나를 더 돌게 된다.**
+
 > 이전 초안은 "이름이 IP보다 빨리 복구된다"고 적었는데, 그 실측은 **폐기되는 blue 인스턴스의 IP**였다. 우리가 가야 할 green의 IP는 처음부터 끝까지 살아 있다.
 
 **IP를 못 읽으면 green 엔드포인트 이름으로 폴백한다.** IP는 VPC 내부에서만 유효하고, operator 프로브 성공이 agent 도달성의 근사다.
@@ -438,11 +449,22 @@ green 멤버 목록이 내구 저장이어야 하는 이유는 **창 중에 재�
 
 ***
 
-## transient green 이름을 새 호스트로 오인하지 않는다
+## 이름을 정규화하지 않는다
 
-스위치 중 `aurora_replica_status`에 자동 생성 green 이름(`<원본>-green-<6자>`)이 잠깐 뜬다. discovery가 이 접미사를 **표준명으로 정규화**하므로 목록에는 표준명만 들어간다 — 기존 backend를 갈아 끼우는 것이지 새 호스트가 생기는 것이 아니다.
+스위치가 이름을 통째로 갈아 끼운다. green 은 `-green-<6자>` 접미사를 잃고 표준명을 가져가고, blue 는 `-oldN` 을 받는다. **어느 쪽도 접미사가 붙어 있으리라는 보장이 없다** — 배포 생성 뒤 사용자가 직접 추가한 멤버는 그 패턴이 아니다.
 
-사용자가 green에서 직접 추가한 멤버는 이 패턴이 아니므로 정규화되지 않고, 스위치 후 자기 이름으로 등장해 일반 reader 경로를 탄다.
+**그 흔들림을 이름 접기로 덮으려 하면 안 된다.**
+
+```text
+pg-1-green-fa49xd 을 pg-1 로 접는다
+   -> 옛 구독의 기대 이름도 pg-1 이 된다
+   -> 스위치 뒤 그 기계가 "pg-1" 이라고 답해도 불일치가 안 난다
+   -> 꺼져야 할 옛 구독이 영원히 healthy 로 남는다
+```
+
+**흔들림은 좌표 둘이 견딘다**(위). 이름과 IP 를 각각 프로브하고, 신원은 `aurora_db_instance_identifier()` 가 판정한다 ([observe-probe.md](observe-probe.md)). 이름이 옮겨간 것을 **보는 것**이 목적이지 없애는 것이 아니다.
+
+> AWS JDBC wrapper 의 Blue/Green 플러그인이 초기에 *"green DNS 가 사라지면 green 이름을 원래 이름으로 교체"* 하는 방식을 썼고, 지금은 **연결을 맺을 때 hostname 을 IP 로 치환하고 DNS 가 안정되면 치환을 중단하는** 방식으로 옮겨 갔다. 우리 1차 점프(green IP)와 2차 점프(표준명)가 같은 구조이며, **전환 완료 판정을 시각이 아니라 두 좌표가 다 답하는 것으로 한다**는 점이 다르다.
 
 ***
 
@@ -914,7 +936,7 @@ RDS 가 알려 주는 `MISSING_SOURCE`·`MISSING_TARGET` 은 **비대칭이 있�
 | `TestBlueGreen_SwitchEntersViaSuspectPath`             | 함수 없이도 창이 열린다           |
 | `TestBlueGreen_SettleReloadsWithoutPause`              | 이름 갈아타기에 `PAUSE`가 없다    |
 | `TestBlueGreen_FailedSwitchConvergesBackToBlue`        | 전용 롤백 없이 되돌아온다          |
-| `TestBlueGreen_TransientGreenNameNormalized`           | 새 호스트로 오인하지 않는다         |
+| `TestBlueGreen_RenamedMemberDropsOldSubscription`      | 옛 이름이 신원 불일치로 꺼진다        |
 | `TestBlueGreen_SuppressesFailoverWindow`               | 한 교란에 한 시나리오            |
 | `TestBlueGreen_AccelerationIsPerCR`                    | 다른 CR은 그대로              |
 | `TestBlueGreen_OneStepPerTick`                         | 한 틱에 한 단계               |

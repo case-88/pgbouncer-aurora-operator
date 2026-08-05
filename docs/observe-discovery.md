@@ -167,7 +167,7 @@ port      spec.discovery.port
 
 ```text
 source lane   spec.discovery.port
-target lane   메타데이터의 TargetPort 또는 RDS Endpoint.Port
+target lane   Blue/Green 메타데이터의 TargetPort 또는 RDS Endpoint.Port
 ```
 
 green 이 blue 와 같은 포트라는 보장이 없으므로, 조합한 host 와 그때 쓴 포트를 함께 들어야 한다.
@@ -242,7 +242,7 @@ target   green — Blue/Green 창에서만
 
 **캐시 키는 `{CR, lane}` 이다.** 워커가 결과 하나를 내므로 슬롯도 하나다.
 
-접속 정보가 다를 뿐 소스 함수는 하나다. green 좌표는 메타데이터 함수나 RDS 체인이 준다.
+접속 정보가 다를 뿐 소스 함수는 하나다. green 좌표는 Blue/Green 메타데이터 함수나 RDS 체인이 준다.
 
 ***
 

@@ -14,7 +14,7 @@
 last_update_timestamp 가 NULL 이 되는 조건과 지속
 writer 강등 재시작이 관측에서 사라지는 시간
 cluster endpoint 가 green 주소를 내놓는 시점
-메타데이터 함수가 없을 때의 에러 문구
+Blue/Green 메타데이터 함수가 없을 때의 에러 문구
 RDS API 의 실제 지연과 throttling
 ```
 

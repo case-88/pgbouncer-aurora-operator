@@ -63,15 +63,15 @@
 | 플래그 | 기본 | 의미 |
 |---|---|---|
 | `--discovery-interval` | 3s | `aurora_replica_status()` 주기 |
-| **`--postgres-timeout`** | **1.5s** | **사이클 하나를 덮는다.** discovery·monitor·메타데이터 셋 다 |
-| `--postgres-connect-interval` | 600s | **관측 연결 하나를 얼마나 오래 쓰나.** discovery·monitor·메타데이터 셋 다. 만료되면 즉시 재연결 |
+| **`--postgres-timeout`** | **1.5s** | **사이클 하나를 덮는다.** discovery·monitor·B/G 메타데이터 셋 다 |
+| `--postgres-connect-interval` | 600s | **관측 연결 하나를 얼마나 오래 쓰나.** discovery·monitor·B/G 메타데이터 셋 다. 만료되면 즉시 재연결 |
 | `--monitor-interval` | 10s | 살아 있는 연결에 `transaction_read_only` 를 묻는 주기 |
 | `--monitor-prepared-interval` | 1s | Blue/Green 준비모드 |
 | `--monitor-fast-interval` | 100ms | 창 |
 
 어느 주기를 쓸지는 control의 판정이다. 플래그는 각 모드의 값만 정한다.
 
-**`--postgres-timeout` 하나가 셋을 덮는다.** discovery·monitor·메타데이터 함수는 **연결과 쿼리 구조가 같으므로** 예산을 따로 둘 이유가 없다. 손잡이가 셋이면 셋이 어긋난 채로 운영되고, 어느 것이 먼저 터지는지가 설정에 좌우된다.
+**`--postgres-timeout` 하나가 셋을 덮는다.** discovery·monitor·Blue/Green 메타데이터 함수는 **연결과 쿼리 구조가 같으므로** 예산을 따로 둘 이유가 없다. 손잡이가 셋이면 셋이 어긋난 채로 운영되고, 어느 것이 먼저 터지는지가 설정에 좌우된다.
 
 **소스가 아니라 사이클을 덮는다.** 연결이 필요하면 그것까지 포함해 하나의 예산이다 — 연결과 쿼리에 따로 걸면 최악이 두 배가 되고, 그것이 곧 discovery 주기 전부다 ([observe-worker.md](observe-worker.md)).
 
