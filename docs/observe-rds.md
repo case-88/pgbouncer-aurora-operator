@@ -286,7 +286,49 @@ func (w *RDSWorker) TryImmediate(cr CRKey, q RDSQuery) (ticketID uint64, ok bool
 // CompleteIfCurrent 는 id 가 지금 티켓일 때만 Pending -> Completed 한다.
 // **늦게 온 답은 조용히 버려진다.**
 func (w *RDSWorker) CompleteIfCurrent(cr CRKey, id uint64, r RDSResult)
+
+// RDSAPI 는 우리가 쓰는 세 호출뿐이다. 테스트가 이것만 채우면 되고,
+// **SDK 타입이 observe 안에서 멈춘다** — control 은 이 이름을 볼 수 없다.
+type RDSAPI interface {
+    DescribeDBClusters(ctx context.Context, ids []string) ([]RDSCluster, error)
+    DescribeDBInstances(ctx context.Context, clusterIDs []string) ([]RDSInstance, error)
+    DescribeBlueGreenDeployments(ctx context.Context, sourceARNs []string) ([]BlueGreenObservation, error)
+}
+
+// 생성과 구동. 다른 워커와 같은 모양이다 ([observe-worker.md](observe-worker.md)).
+func NewRDSWorker(api RDSAPI, cache *Cache, c RDSConfig) *RDSWorker
+func (w *RDSWorker) Run(ctx context.Context)
+func (w *RDSWorker) Stop()
+
+// 도는 대상. 코디네이터가 CR 을 붙이고 뗀다
+func (w *RDSWorker) Register(cr CRKey, cluster string)
+func (w *RDSWorker) Unregister(cr CRKey)
+
+type RDSConfig struct {
+    Every   time.Duration // --rds-periodic-interval
+    Timeout time.Duration // --rds-api-timeout
+    Rate    float64       // --rds-api-per-second
+    Burst   int
+    Inflight int          // 동시 비행 상한
+}
 ```
+
+#### 종료는 날아가던 답을 버린다
+
+```text
+Stop()  ->  ctx 취소.  즉시 돌아온다
+날아가던 호출  ->  ctx 로 끊긴다.  답이 와도 캐시에 안 닿는다
+```
+
+**기다려서 얻을 것이 없다.** 우편함은 메모리에 있고 재시작하면 사라지므로, 답을 받아 넣어 봐야 다음 프로세스가 못 본다 — **다시 뜨면 빈 상자에서 다시 묻는다.**
+
+**그런데 기다리면 종료가 `--rds-api-timeout` 만큼 늦는다.** 그 시간은 watch 를 닫고 마지막 status 를 쓰는 데 써야 하고, 그쪽은 내구 상태라 실제로 손해가 난다.
+
+#### 만료도 티켓으로 가른다
+
+`expireRDSPending(cr, id, now)` 가 `id` 를 받는 이유는 `CompleteIfCurrent` 와 같다 — **만료 시계가 도는 사이에 새 티켓이 발급될 수 있고**, `id` 가 없으면 만료가 남의 요청을 지운다.
+
+**부르는 것은 워커의 `Run` 루프다.** 상자를 소유한 쪽이 회수도 해야 CR 마다 타이머를 두지 않는다.
 
 #### 판정이 보는 것은 셋이다
 

@@ -269,7 +269,7 @@ func (c *Cache) PutResolve(cr CRKey, e ResolveEntry)
 // 상태와 답이 한 포인터에 있으므로 중간 그림이 보이지 않는다.
 func (c *Cache) putRDSPending(cr CRKey, b immediateBox)
 func (c *Cache) completeRDSIfCurrent(cr CRKey, id uint64, r RDSResult)
-func (c *Cache) expireRDSPending(cr CRKey, now time.Time)
+func (c *Cache) expireRDSPending(cr CRKey, id uint64, now time.Time)
 
 // 코디네이터가 부른다 — 워커 정지와 짝이다
 func (c *Cache) dropProbe(key ProbeKey)
