@@ -159,6 +159,26 @@ Decision.Status      ->  CR status
 
 **`Decision` 은 "해도 되는가" 를 나르고 "무엇으로" 는 병합 결과가 나른다.** control 이 k8s 타입을 들 수 없기 때문이다 ([control.md](control.md)).
 
+### CR status 를 쓰는 곳은 `save.go` 하나다
+
+```go
+// 이 파일 밖에 Status() 호출이 있으면 안 된다.
+func SaveStatus(ctx context.Context, c client.Client,
+                observed *v1alpha1.PgBouncerAurora, w control.StatusWrite) error
+```
+
+**한 자리로 모으는 이유는 규율을 한 번만 쓰기 위해서다.** 흩어지면 어느 경로가 무엇을 덮는지 아무도 모른다.
+
+```text
+UID 확인        판단하는 사이 CR 이 지워졌다 다시 만들어졌으면 쓰지 않는다
+소유 필드만     우리 네 갈래만 덮고 나머지는 읽은 그대로 둔다
+옛 resourceVersion 으로 patch
+```
+
+**fresh read 를 하지 않고 재시도도 하지 않는다.** 우리가 읽은 CR 의 `resourceVersion` 으로 쓰는 것이 곧 *"이 판단이 아직 유효한가"* 를 묻는 것이다 ([reconcile.md](reconcile.md)) — 다시 읽고 쓰면 **낡은 관측으로 만든 결정이 그대로 나간다.** 충돌은 재시도할 오류가 아니라 *"이 틱은 죽었다"* 는 신호이고, 다음 틱이 새 관측으로 다시 판단한다.
+
+> 이전 빌드도 `save.go` 하나에 모았지만 그쪽은 fresh read 와 bounded retry 로 **무조건 쓰는** 구조였다. 파일 경계는 같고 안쪽 규율이 반대다.
+
 ```go
 // 병합·검증. 한 틱에 한 번. 결과가 둘로 갈린다
 func Merge(cr *v1alpha1.PgBouncerAurora) (RenderInput, control.SpecFacts, error)

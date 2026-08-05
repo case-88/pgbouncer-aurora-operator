@@ -101,7 +101,7 @@ const (
 
 인스턴스 이름은 Blue/Green에서 바뀌고 IP는 재시작하면 바뀔 수 있지만 `DbiResourceId`는 물리 인스턴스를 따라간다. 그래서 이름이 옮겨 다닌 뒤에 *"같은 물건이었나"*를 되짚을 수 있다.
 
-**판정에는 쓰지 않는다.** 아래 `IsClusterWriter`와 같은 이유로 5분 주기라 실시간 판정에 못 쓴다. 신원 판정은 **프로브가 연결 초기화 때 읽는 `aurora_db_instance_identifier()`** 하나다 ([observe-probe.md](observe-probe.md)) — discovery 는 신원을 아예 묻지 않는다 ([observe-discovery.md](observe-discovery.md)).
+**판정에는 쓰지 않는다.** 아래 `IsClusterWriter`와 같은 이유로 5분 주기라 실시간 판정에 못 쓴다. 신원 판정은 **프로브가 매번 읽는 `aurora_db_instance_identifier()`** 하나다 ([observe-probe.md](observe-probe.md)) — discovery 는 신원을 아예 묻지 않는다 ([observe-discovery.md](observe-discovery.md)).
 
 ### writer는 클러스터 멤버십이 정한다
 

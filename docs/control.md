@@ -110,8 +110,11 @@ type DeploymentStatus string  // RDS 배포의 상태 어휘. 위와 다른 타�
 type RDSOutcome string
 
 const (
-    LaneSource Lane = "source" // 지금 쓰는 클러스터
-    LaneTarget Lane = "target" // Blue/Green 전환 대상
+    // source 는 평상시부터 언제나 있고, greenTarget 은 Blue/Green 때만 생긴다.
+    // source 이름을 안 바꾸는 것이 요점이다 — 바꾸면 구독 키가 달라져
+    // 준비모드 진입에 멤버마다 워커가 재기동된다 ([bluegreen.md](bluegreen.md)).
+    LaneSource Lane = "source"      // 지금 쓰는 클러스터
+    LaneTarget Lane = "greenTarget" // Blue/Green 전환 대상
 
     CoordEndpoint Coordinate = "endpoint" // 인스턴스 엔드포인트 이름
     CoordIP       Coordinate = "ip"       // 그 이름이 가리키던 IP

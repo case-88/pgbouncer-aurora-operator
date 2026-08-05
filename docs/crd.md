@@ -244,7 +244,7 @@ collect:
 
 | `Type` | 참일 때 | 거짓일 때의 `Reason` |
 |---|---|---|
-| `Ready` | 게시가 관측과 일치한다 | `PendingAck` · `EvidenceUnknown` · `NoCommonContract` |
+| `Ready` | 게시가 관측과 일치한다 | `PendingAck` · `EvidenceUnknown` · `NoCommonContract` · `SelfResumed` |
 | `SpecAccepted` | 병합·검증을 통과했다 | `SpecRejected` — 거절 목록이 `message` 에 들어간다 |
 | `AgentCompatible` | 살아 있는 agent 전부와 공통 contract 가 있다 | `NoCommonContract` |
 | `ReaderFallback` | reader 풀에 writer 가 들어가 있다 | `FallbackInactive` |
@@ -261,6 +261,7 @@ collect:
 | `PendingAck` | 게시했고 수렴을 기다린다 |
 | `NoCommonContract` | freeze 중이다 ([contract.md](contract.md)) |
 | `SpecRejected` | 검증에서 거절됐다 ([workload.md](workload.md)) |
+| `SelfResumed` | agent 가 스스로 `RESUME` 했다 ([agent.md](agent.md)). **매니저가 green 개방을 검증하지 못한 채 흘려보냈을 수 있다** ([bluegreen.md](bluegreen.md)) |
 
 **전환 중의 `Reason` 은 전환 이름을 쓴다** — `WriterChange` · `BlueGreen` · `AgentUpgrade` ([control-status.md](control-status.md)).
 
@@ -272,16 +273,87 @@ type ReportFacts struct {
     Writer       string            // 지금 writer 라고 판정한 것
     Readers      []string          // 게시 순서 그대로
     Published    map[Role][]string // 실제로 ConfigMap 에 나가 있는 것
-    Health       map[string]string // 인스턴스 -> healthy · unhealthy · unknown
+    Health       map[Lane]map[string]string // lane -> 인스턴스 -> healthy · unhealthy · unknown
     AckedPods    map[Role][]string // 게시 generation 에 수렴한 Pod
     Gate         Gate              // 이번 틱에 무엇이 나갈 수 있었나 ([gates.md](gates.md))
+    Metadata     MetadataFacts     // RDS 가 준 것 (아래)
+    SelfResumed  []string          // 자가 해제가 일어난 Pod ([agent.md](agent.md))
     LastObserved time.Time
+}
+
+// MetadataFacts 는 RDS API 가 준 사실이다. 판정은 이것으로 하지 않는다 —
+// 5분 주기라 실시간 판정에 못 쓰고([observe-rds.md](observe-rds.md)),
+// 여기 있는 이유는 운영자가 클러스터 모양을 볼 자리가 필요해서다.
+type MetadataFacts struct {
+    Cluster   ClusterMeta            // DescribeDBClusters. 이 클러스터 하나
+    Instance  map[string]InstanceMeta // DescribeDBInstances. 그 멤버들
+    BlueGreen *BlueGreenMeta          // nil 이면 배포가 없다 (아래)
+}
+
+type ClusterMeta struct {
+    Identifier string
+    Writer     string // IsClusterWriter 인 멤버
+    Port       int32
+}
+
+type InstanceMeta struct {
+    DBI    string // DbiResourceId — 이름이 옮겨 다녀도 물리를 따라간다
+    AZ     string
+    Class  string
+    Status string // RDS 원문 그대로. 소문자다
+}
+
+type BlueGreenMeta struct {
+    MetadataFunction MetadataFunctionMeta // 함수를 쓸 수 있는가
+    DeploymentIdentifier string
+    Status               DeploymentStatus
+    CreateTime           time.Time
+    Partial              bool
+    Tasks                []BlueGreenTask
+
+    // 클러스터 -> 인스턴스 이름. 상세는 위 Cluster·Instance 가 든다
+    Source map[string][]string
+    Target map[string][]string
+
+    ObservedAt time.Time
+}
+
+type MetadataFunctionMeta struct {
+    Capable      bool
+    CapableBlue  bool
+    CapableGreen bool
+    From         Lane   // 이 결과를 준 쪽
+    Err          string
 }
 ```
 
 **`Writer` 와 `Published` 를 나눈 이유**는 *"판정은 바뀌었는데 아직 안 나갔다"* 를 보여 주기 위해서다. 하나로 합치면 그 구간이 안 보인다.
 
+### `Health` 가 lane 별인 이유
+
+```yaml
+health:
+  source:                        # 지금 쓰는 클러스터. 언제나 있다
+    db-0: healthy
+    db-1: healthy
+  greenTarget:                   # Blue/Green 때만. 없으면 전환이 없다
+    db-0-green-a1b2c3: healthy
+    db-1-green-a1b2c3: unhealthy   # 아직 안 떴다
+```
+
+**전환 중에는 양쪽에 같은 이름이 있을 수 있다.** 스위치가 이름을 갈아 끼우는 구간이 그렇다 — 하나로 합치면 나중 것이 앞 것을 덮고, *"green 이 아직 안 떴나"* 를 물을 수 없게 된다 ([bluegreen.md](bluegreen.md)).
+
+**`greenTarget` 키가 없다는 것 자체가 "전환이 없다" 이다.** 별도 플래그를 두지 않는다.
+
 > **agent 의 표시용 annotation 둘은 여기 들어오지 않는다.** `stats` 는 `total_*` 가 단조 증가라 **1분마다 반드시 바뀌므로**, 여기 넣으면 바로 위 규칙이 무력화되고 **CR 하나마다 1분짜리 쓰기가 영구로 깔린다.** 그 둘은 [프로세스 안에서 화면까지 간다](observe-kube.md).
+
+### `Metadata` 와 `SelfResumed` 가 여기 있는 이유
+
+**`Metadata` 는 판정이 안 쓰는 RDS 사실이다.** `DbiResourceId` 는 이름이 옮겨 다녀도 물리를 따라가므로 전환 뒤 *"같은 물건이었나"* 를 되짚을 수 있고([observe-rds.md](observe-rds.md)), `MetadataFunction.Capable` 이 거짓이면 **전환이 왜 느린지**가 읽힌다 — 함수를 쓰면 `INITIATED` 를 바로 보고 `Switch` 로 가는데, 못 쓰면 blue 가 잠기는 것을 보고 RDS 왕복을 기다린다 ([bluegreen.md](bluegreen.md)).
+
+**`SelfResumed` 는 사고에 가깝다.** 자가 해제가 정상 전환 중에 발동했다는 것은 매니저가 `switchResumeTimeout` 안에 `RESUME` 을 내지 못했다는 뜻이다 ([bluegreen.md](bluegreen.md)의 예산 순서). 그래서 `report` 에만 두지 않고 **`Ready` 의 `Reason`** 으로도 올린다 — 알림을 걸 수 있어야 한다.
+
+**`MetadataFunction.Capable` 은 조건으로 올리지 않는다.** 함수 권한을 안 준 환경에서는 그것이 정상 운영이라 알릴 것이 없다.
 
 **`Gate` 가 여기 있어야 그 구간에 이유가 붙는다.** 둘이 다른데 게이트가 `Open` 이면 *"아직 수렴 중"* 이고, `Closed` 면 *"쓰기가 막혀 있다"* 다 — **같은 화면이 전혀 다른 뜻이 되므로 사유 없이는 운영자가 구별할 수 없다.**
 

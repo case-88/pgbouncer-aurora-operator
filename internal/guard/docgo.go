@@ -38,7 +38,7 @@ var docGoBuiltin = map[string]bool{
 	"time": true, "sync": true, "atomic": true, "context": true, "sql": true,
 	"metav1": true, "corev1": true, "appsv1": true, "v1alpha1": true,
 	"contract": true, "control": true, "observe": true, "apply": true,
-	"pgx": true,
+	"pgx": true, "client": true, // client 는 controller-runtime 의 client 패키지다
 }
 
 // docGoPending 은 아직 설계되지 않은 타입이다. 참조는 있는데 정의가 없는 것이

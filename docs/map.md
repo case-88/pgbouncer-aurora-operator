@@ -60,8 +60,11 @@
 | `apply.go` *(예정)* | `Decision`을 받아 실행 | [boundaries.md](boundaries.md) · [workload.md](workload.md) |
 | `render.go` *(예정)* | Deployment·Service·ConfigMap 렌더 | [workload.md](workload.md) |
 | `merge.go` *(예정)* | spec 병합과 검증 — **runtime 이 부르고 결과를 조립과 apply 양쪽에 넘긴다** | [workload.md](workload.md) |
+| `save.go` *(예정)* | **CR status 쓰기. 여기 말고는 `Status()` 호출이 없다** | [boundaries.md](boundaries.md) |
 
 **병합은 한 곳뿐이다.** apply는 다시 병합하지 않는다.
+
+**status 쓰기도 한 곳뿐이다.** 파일이 하나라 다른 데 생기면 diff 에 보인다 (E3).
 
 ## `internal/runtime` — 배선
 

@@ -10,20 +10,22 @@
 
 ## monitor 프로브
 
-### 던지는 것 — 연결할 때와 주기마다가 다르다
+### 던지는 것 — 언제나 같은 셋이다
 
 ```sql
--- 연결 직후 한 번
+-- 연결 직후에도, 주기마다도 같은 것을 던진다
 SELECT pg_is_in_recovery(),
-       aurora_db_instance_identifier();
-
--- 주기마다
-SELECT current_setting('transaction_read_only');
+       aurora_db_instance_identifier(),
+       current_setting('transaction_read_only');
 ```
 
-**앞 둘은 바뀌면 재시작을 동반한다.** reader 가 writer 로 승격하면 그 인스턴스는 재시작하고 우리 연결이 끊긴다 — 그러면 재연결하면서 다시 읽는다. **연결이 살아 있는 동안 그 값이 바뀌는 경로가 없다.**
+**셋 다 매번 읽는다.** 한 왕복에 세 칼럼이므로 비용이 하나일 때와 같고, 그러면 *"이 값은 언제 것인가"* 를 물을 자리가 없어진다.
 
-**`transaction_read_only` 만 다르다.** 실측이 그렇게 말한다.
+**특히 `aurora_db_instance_identifier()` 를 초기화에만 두면 안 된다.** Aurora 는 인스턴스 이름을 살아 있는 연결 위에서 바꾼다 — Blue/Green 스위치 때 green 이 `-green-<6자>` 를 잃고 표준명을 가져가는 것이 재시작 없이 일어난다([bluegreen.md](bluegreen.md)의 실측 `+35.8s`). 초기화 값을 들고 있으면 **최대 연결 수명만큼 옛 이름을 맞다고 답하게 된다.**
+
+> blue 쪽 개명(`-oldN`)은 재시작을 동반하므로 연결이 끊기고 다시 읽는다. **둘이 다르다는 것이 매번 읽어야 하는 이유다.**
+
+**`transaction_read_only` 는 원래부터 매번이었다.** 실측이 그렇게 말한다.
 
 ```text
 +8.6s   blue writer 가 읽기 전용으로 잠긴다.  연결은 아직 살아 있다
@@ -36,9 +38,9 @@ SELECT current_setting('transaction_read_only');
 
 왕복 비용이 같다. **`Ping()` 도 한 왕복이고 1컬럼 `SELECT` 도 한 왕복이다.** 같은 값을 치르고 read-only 전환을 놓칠 이유가 없다.
 
-#### 연결 쿼리가 실패하면 unhealthy 한 번이다
+#### 쿼리가 실패하면 unhealthy 한 번이다
 
-값을 못 읽은 연결은 쓸 수 없다. **연결은 됐는데 초기화가 실패한 것도 도달 실패다.**
+값을 못 읽은 연결은 쓸 수 없다. **연결은 됐는데 쿼리가 실패한 것도 도달 실패다.**
 
 ### 받는 것 — `HostCheck`
 
@@ -46,15 +48,15 @@ SELECT current_setting('transaction_read_only');
 // HostCheck 는 프로브 한 번의 원시 결과다. 만들어진 뒤 바뀌지 않는다.
 type HostCheck struct {
     Reachable  bool          // 우리가 물어본 대상에 닿았는가
-    ReadOnly   bool          // transaction_read_only == 'on'.  주기마다 읽는다
-    InRecovery bool          // pg_is_in_recovery().  지금 연결의 초기화 값
-    Identity   string        // aurora_db_instance_identifier().  같음
+    ReadOnly   bool          // transaction_read_only == 'on'
+    InRecovery bool          // pg_is_in_recovery()
+    Identity   string        // aurora_db_instance_identifier()
     Latency    time.Duration
     Err        string        // 비어 있지 않으면 위 값들은 무의미
 }
 ```
 
-**`InRecovery`·`Identity` 는 매 프로브에 실려 오지만 값의 출처는 연결 초기화다.** 따로 들면 소비자가 *"이건 언제 것인가"* 를 매번 물어야 한다.
+**셋 다 그 프로브 시점의 값이다.** 따로 드는 것이 없으므로 소비자가 *"이건 언제 것인가"* 를 물을 일이 없다.
 
 `Err`가 `error`가 아니라 `string`인 것은 [I-6](invariants.md#i-6-관측-실패는-에러가-아니라-사실이다)이다. **실패는 위로 던지는 것이 아니라 결과에 담기는 사실이고**, 캐시 항목이 불변 복사본이어야 하므로 값 타입이어야 한다.
 
@@ -195,7 +197,7 @@ IP로 실패하고 이름으로 성공하면 **좌표만 강등하고 멤버는 
 
 기대한 `Identity`와 다른 인스턴스가 답하면 그 결과는 **`Reachable=false`로 강등**한다. 응답 자체는 왔지만 우리가 물어본 대상이 아니다.
 
-**판정 시점은 연결 초기화다.** `Identity` 를 그때 읽으므로, 붙어 있는 동안 대상이 바뀌는 경로가 없다 — 바뀌려면 재연결해야 하고 그때 다시 본다.
+**판정은 프로브마다 한다.** 이름이 살아 있는 연결 위에서 바뀌므로(위), 붙을 때 한 번 본 값으로는 옮겨간 것을 놓친다.
 
 #### 기대 신원은 discovery 가 준 `server_id` 다
 

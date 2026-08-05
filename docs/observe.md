@@ -74,7 +74,7 @@ Checked=true  · Exists=false →  없다   (확정적으로 사라졌다)
 | 이 인스턴스가 괜찮은가 | **프로브** — 붙어서 묻는다 |
 | 이 이름이 지금 누구를 가리키는가 | **resolve** — 붙지 않는다 |
 
-**클러스터 엔드포인트는 프로브하지 않는다.** 프로브로 하면 붙어서 `aurora_db_instance_identifier()` 를 봐야 하는데, 그 값은 **연결 초기화 때만 읽으므로** 이름이 옮겨간 것을 보려면 매번 재연결해야 한다. resolve 는 붙지 않고 매번 새로 본다 ([observe-coordinator.md](observe-coordinator.md)).
+**클러스터 엔드포인트는 프로브하지 않는다.** 우리가 알고 싶은 것은 *"그 이름이 지금 어디를 가리키나"* 인데, 프로브는 **붙어야** 답하고 그 답도 *"닿은 곳이 누구인가"* 다. **resolve 는 붙지 않고 이름 하나로 그것을 바로 답한다** ([observe-coordinator.md](observe-coordinator.md)) — 연결도 신원 확인도 필요 없다.
 
 Blue/Green 창이 이것을 쓴다. **클러스터 엔드포인트가 green 의 IP 를 내놓으면 전환이 완료된 것**이다 — cluster endpoint 는 전환을 가장 늦게 따라오므로, 그것이 따라잡았다는 것이 곧 나머지가 다 끝났다는 뜻이다 ([bluegreen.md](bluegreen.md)).
 
