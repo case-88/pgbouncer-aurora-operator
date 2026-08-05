@@ -60,14 +60,14 @@ type CRKey struct {
 // LaneKey 는 CR 하나 안에서 lane 별로 갈리는 스토어의 키다.
 type LaneKey struct {
     CR   CRKey
-    Lane Lane // source | target
+    Lane control.Lane // source | target
 }
 
 // ProbeKey 는 캐시의 프로브 스토어 키다. LaneKey 와 같은 모양 —
 // control 이 준 의미 키에 코디네이터가 자기 CR 을 붙인 것이다.
 type ProbeKey struct {
     CR  CRKey
-    Sub control.SubscriptionKey // { Lane, Member, Coordinate } — CR 이 없다
+    Sub control.SubscriptionKey // { control.Lane, Member, Coordinate } — CR 이 없다
 }
 
 type Cache struct {
@@ -281,7 +281,7 @@ func (c *Cache) view(cr CRKey) cacheView
 // nil 은 미관측이다. zero 값과 구별되어야 한다.
 type cacheView struct {
     CR        CRKey     // 누구 것인가. 다른 CR 것과 섞이지 않게 한다
-    Discovery map[Lane]*DiscoveryEntry
+    Discovery map[control.Lane]*DiscoveryEntry
     BlueGreenMetadata *BlueGreenMetadataEntry
     Probes    []ProbeEntry
     Resolve      *ResolveEntry

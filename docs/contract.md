@@ -205,6 +205,21 @@ const (
 
 **agent 도 control 도 이 타입을 그대로 쓴다.** 같은 넷을 각자 자기 타입으로 두면 경계마다 변환이 생기고, 그 변환이 오타가 사는 자리가 된다 ([agent.md](agent.md)).
 
+### TLS 강등은 `settings` 로 나간다 — 전용 필드가 아니다
+
+Blue/Green 창 동안 `server_tls_sslmode` 를 낮춘다([bluegreen.md](bluegreen.md)). 그 값이 wire 를 타는 자리는 `settings` 다.
+
+```text
+Publication.ServerTLSMode 가 비었다      settings 의 사용자 값 그대로 나간다
+Publication.ServerTLSMode 가 차 있다     settings["server_tls_sslmode"] 를 덮는다
+```
+
+**전환 값이 사용자 값보다 세다.** 안 그러면 강등이 일어나지 않고, 그 순간 backend 는 green IP 인데 인증서는 표준명 것이라 붙지 못한다.
+
+**복원 명령이 따로 없다.** 창이 닫히면 `ServerTLSMode` 가 다시 비고, 그 다음 게시가 사용자 값을 싣는다 — **게시가 최종 상태형이므로 되돌리는 것도 게시 하나다.**
+
+**전용 필드를 안 만드는 이유**는 agent 가 그것을 특별히 다룰 일이 없기 때문이다. 렌더는 `settings` 를 그대로 INI 로 옮기므로 **키 하나가 늘고 마는 것**이고, 전용 필드를 두면 agent 에 그 필드만을 위한 분기가 생긴다.
+
 ### `resume` 은 파일을 안 바꾸는 generation 이다
 
 `RESUME` 은 [별도 지시로 온다](agent.md) — 설정 파일을 건드리지 않고 멈춘 것을 풀기만 한다.

@@ -211,14 +211,18 @@
 | | **B-05** | `contract` — `Role` · `ApplyMode` · `Desired` · `Ack` · `RuntimeSettings` + golden | [contract.md](../contract.md) | wire 가 조용히 안 바뀐다 (E2) |
 | | **B-03t** | `control` 경계 타입 — 축 · `WorkerSpec` · `DialTarget` · 번역 타입 · `RDSPendingFacts` | [control.md](../control.md) | control 이 observe 를 import 하지 않는다 (E1) |
 
+| | **B-06t** | `observe` 관측 타입 — 소스 넷이 캐시에 넣는 것 전부 | [observe-discovery.md](../observe-discovery.md) · [observe-probe.md](../observe-probe.md) · [observe-bluegreen-metadata.md](../observe-bluegreen-metadata.md) · [observe-rds.md](../observe-rds.md) · [observe-kube.md](../observe-kube.md) | 캐시가 저장할 것이 먼저 있다 |
+
 **B-05 가 맨 앞이다.** `Decision` 이 `contract.Role` 과 `contract.ApplyMode` 를 쓰므로 그것 없이는 `control` 타입을 옮길 수 없다.
+
+**타입 배치가 셋인 것은 계층이 셋이기 때문이다.** `B-05`·`B-03t`·`B-06t` 가 각각 contract·control·observe 의 타입만 옮기고, 그 뒤 배치들이 그것을 채운다. **타입과 구현을 같은 배치에 두면 소비자가 생산자보다 앞서는 자리가 생긴다** — 캐시(B-06b)가 저장할 타입은 소스 배치(B-07b·c·d)에 있었다.
 
 ### 저장과 생산자
 
 | | 배치 | 내용 | 읽는 문서 | 잠그는 것 |
 |---|---|---|---|---|
 | | B-06a | discovery writer 판정·host 조합 — **순수 함수** | [observe-discovery.md](../observe-discovery.md) | I-1 |
-| | B-06b | 캐시 스토어 일곱 + 슬롯 + missing 누적 | [observe-cache.md](../observe-cache.md) | 갱신자 하나 · 뜨거운 경로에 락 없음 |
+| | B-06b | 캐시 스토어 일곱 + 슬롯 + missing 누적 — **타입은 B-06t 가 냈다** | [observe-cache.md](../observe-cache.md) | 갱신자 하나 · 뜨거운 경로에 락 없음 |
 | | B-06c | 워커 골격 — 연결 수명·주기·정지·backoff | [observe-worker.md](../observe-worker.md) | 정지는 동기 (E2) |
 | | B-06d | discovery 소스 + 실측 | [observe-discovery.md](../observe-discovery.md) | I-6 (E1) |
 | | B-07 | monitor 프로브 소스 + 실측 | [observe-probe.md](../observe-probe.md) | I-6 (E1) |
@@ -245,6 +249,8 @@
 | | B-04 | 틱 펌프 — 순서 · CR 별 뮤텍스 · `TryImmediate` 배선 | [reconcile.md](../reconcile.md) | 커밋 실패면 아무것도 안 나간다 |
 
 **B-09 가 B-04 앞이다.** 틱이 `apply.Merge` 와 `apply.ApplyWorkload` 를 부르므로 그것들이 먼저 있어야 한다.
+
+**B-03 은 B-09 를 기다리지 않는다.** 조립이 받는 것은 `control.SpecFacts` 이고 그 타입은 B-03t 가 냈다 — `apply.Merge` 는 그것을 **채우는** 쪽이므로 뒤에 와도 컴파일이 닫힌다 ([boundaries.md](../boundaries.md)).
 
 ### 그 위에 얹히는 것
 

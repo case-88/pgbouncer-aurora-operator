@@ -177,7 +177,8 @@ type Receipt struct {
     Generation      int64
     Hosts           []string           // 게시한 순서 그대로
     Port            int32
-    Mode            contract.ApplyMode // 그때 고른 메소드
+    Mode            contract.ApplyMode
+    ServerTLSMode   string             // 빈 값이면 사용자 설정 그대로였다 // 그때 고른 메소드
     SkipReloadAfter int64              // 0 이면 없음
     Converged       int64              // Done 에서 채운다. 수렴 확인한 generation
 }

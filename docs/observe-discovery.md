@@ -76,10 +76,10 @@ WHERE (last_update_timestamp >= NOW() - INTERVAL '5 minutes'
 type DiscoveryEntry struct {
     Checked        bool              // 이번 패스에 이 lane 이 확정적으로 돌았는가
     Err            string            // 비어 있지 않으면 아래 값들은 무의미
-    Source         ObservationSource // live | cached
+    Source         control.ObservationSource // live | cached
     ObservedAt     time.Time
     Endpoint       string            // 결과를 준 엔드포인트
-    From           Role              // writer | reader — 어느 쪽이 답했나
+    From           contract.Role              // writer | reader — 어느 쪽이 답했나
     Writer         string            // 판정 결과 (아래)
     Readers        []string          // 정렬된 목록
     Endpoints      map[string]string // instance -> endpoint
@@ -99,7 +99,7 @@ type MissingLevel struct {
 // ReplicaRow 는 aurora_replica_status() 한 행이다. 필터를 통과한 것만 담긴다.
 type ReplicaRow struct {
     ServerID   string
-    Role       Role       // writer | reader
+    Role       contract.Role       // writer | reader
     DurableLSN uint64
     CPU        float64
     UpdatedAt  *time.Time   // last_update_timestamp — 로컬 행은 NULL 이다

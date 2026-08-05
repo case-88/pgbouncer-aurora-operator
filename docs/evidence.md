@@ -150,7 +150,7 @@ type evidenceSet struct {
 }
 
 type memberEvidence struct {
-    Role     Role
+    Role     contract.Role
     Healthy  bool   // 게이트 통과 결과 — **좌표 여럿을 합성한 것**
     Missing  bool
     Deleting bool   // RDS 가 알려 준 것

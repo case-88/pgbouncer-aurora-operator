@@ -89,9 +89,9 @@ type BlueGreenMetadataEntry struct {
     Capable      bool // CapableBlue || CapableGreen
     CapableBlue  bool // blue 에 함수가 있는가
     CapableGreen bool // green 에 함수가 있는가
-    From         Lane // 이 결과를 준 쪽. green 우선이므로 대개 target 이다
+    From         control.Lane // 이 결과를 준 쪽. green 우선이므로 대개 target 이다
 
-    Status         SwitchStatus // TARGET 행의 상태. 모르는 값도 그대로 담는다
+    Status         control.SwitchStatus // TARGET 행의 상태. 모르는 값도 그대로 담는다
     TargetEndpoint string       // green 클러스터 엔드포인트
     TargetPort     int32
     ObservedAt     time.Time
@@ -154,12 +154,12 @@ Capable        둘 중 하나라도 있으면 true
 
 ```go
 const (
-    SwitchAvailable        SwitchStatus = "AVAILABLE"
-    SwitchInitiated        SwitchStatus = "SWITCHOVER_INITIATED"
-    SwitchInProgress       SwitchStatus = "SWITCHOVER_IN_PROGRESS"
-    SwitchInPostProcessing SwitchStatus = "SWITCHOVER_IN_POST_PROCESSING"
-    SwitchCompleted        SwitchStatus = "SWITCHOVER_COMPLETED"
-    SwitchFailed           SwitchStatus = "SWITCHOVER_FAILED"
+    SwitchAvailable        control.SwitchStatus = "AVAILABLE"
+    SwitchInitiated        control.SwitchStatus = "SWITCHOVER_INITIATED"
+    SwitchInProgress       control.SwitchStatus = "SWITCHOVER_IN_PROGRESS"
+    SwitchInPostProcessing control.SwitchStatus = "SWITCHOVER_IN_POST_PROCESSING"
+    SwitchCompleted        control.SwitchStatus = "SWITCHOVER_COMPLETED"
+    SwitchFailed           control.SwitchStatus = "SWITCHOVER_FAILED"
 )
 ```
 

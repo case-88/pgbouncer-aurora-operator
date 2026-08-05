@@ -52,7 +52,7 @@ type Coordinator struct {
     dial  Dialer  // 접속 정보 -> 연결. 워커에게 넘긴다 (아래)
 
     // 지금 돌고 있는 워커 전부. 계획과 이것을 diff 하는 것이 Sync 다.
-    discovery         map[Lane]*worker[DiscoveryEntry]  // lane 당 하나. 각자 연결 둘
+    discovery         map[control.Lane]*worker[DiscoveryEntry]  // lane 당 하나. 각자 연결 둘
     bluegreenMetadata *worker[BlueGreenMetadataEntry]    // CR 당 하나. blue·green 연결 둘
     probe             map[control.SubscriptionKey]*worker[HostCheck]
 

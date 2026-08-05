@@ -61,13 +61,13 @@ DescribeBlueGreenDeployments   source = 관리 중인 클러스터 ARN 전부
 
 ```go
 const (
-    DeploymentProvisioning         DeploymentStatus = "PROVISIONING"
-    DeploymentAvailable            DeploymentStatus = "AVAILABLE"
-    DeploymentSwitchoverInProgress DeploymentStatus = "SWITCHOVER_IN_PROGRESS"
-    DeploymentSwitchoverCompleted  DeploymentStatus = "SWITCHOVER_COMPLETED"
-    DeploymentSwitchoverFailed     DeploymentStatus = "SWITCHOVER_FAILED"
-    DeploymentInvalidConfiguration DeploymentStatus = "INVALID_CONFIGURATION"
-    DeploymentDeleting             DeploymentStatus = "DELETING"
+    DeploymentProvisioning         control.DeploymentStatus = "PROVISIONING"
+    DeploymentAvailable            control.DeploymentStatus = "AVAILABLE"
+    DeploymentSwitchoverInProgress control.DeploymentStatus = "SWITCHOVER_IN_PROGRESS"
+    DeploymentSwitchoverCompleted  control.DeploymentStatus = "SWITCHOVER_COMPLETED"
+    DeploymentSwitchoverFailed     control.DeploymentStatus = "SWITCHOVER_FAILED"
+    DeploymentInvalidConfiguration control.DeploymentStatus = "INVALID_CONFIGURATION"
+    DeploymentDeleting             control.DeploymentStatus = "DELETING"
 )
 ```
 
@@ -112,12 +112,12 @@ const (
 **호출은 리전 벌크 하나이고 결과는 CR 별로 나눠 쓴다.** 그러지 않으면 **CR 하나만 물어본 immediate 결과가 나머지 CR 의 값을 지운다** — periodic 은 리전 전체를 담아 오지만 immediate 은 한 클러스터만 묻기 때문이다(위).
 
 ```go
-// RDSOutcome · DeploymentStatus 는 control 이 소유한다 ([control.md](control.md)) —
+// RDSOutcome 과 DeploymentStatus 는 값까지 control 이 소유한다 ([control.md](control.md)) —
 // 판정이 값을 비교한다. RelationStatus 와 InstanceStatus 는 판정이 안 보므로 여기 남는다.
 
 // RDSEntry 는 이 CR 몫이다. periodic 이 벌크 답을 CR 별로 쪼개 쓴다.
 type RDSEntry struct {
-    Outcome    RDSOutcome            // 아래
+    Outcome    control.RDSOutcome            // 아래
     ObservedAt time.Time
     Duration   time.Duration
     Err        string                // Timeout/Failed 의 사유 — 사실이지 에러가 아니다
@@ -127,14 +127,6 @@ type RDSEntry struct {
     Instances map[string]RDSInstance // 그 클러스터의 멤버만
     BlueGreen *BlueGreenObservation   // 이 CR 의 deployment 하나
 }
-
-const (
-    RDSSuccess RDSOutcome = "Success"
-    RDSBusy    RDSOutcome = "Busy"    // 티켓 거부 — 안 물어봤다
-    RDSSkipped RDSOutcome = "Skipped" // 돌 필요가 없었다
-    RDSTimeout RDSOutcome = "Timeout"
-    RDSFailed  RDSOutcome = "Failed"
-)
 
 // RDSCluster 는 DescribeDBClusters 한 건이다.
 type RDSCluster struct {
@@ -187,7 +179,7 @@ type BlueGreenObservation struct {
     TargetWriterEndpoint    string           // green 부트스트랩 좌표
     TargetReaderEndpoint    string
     TargetPort              int32
-    Status                  DeploymentStatus // 아래 — SwitchStatus 와 다른 타입이다
+    Status                  control.DeploymentStatus // 아래 — SwitchStatus 와 다른 타입이다
     Relations               []BlueGreenSwitchoverRelation
     Partial                 bool             // 아래
 }
@@ -249,13 +241,13 @@ WriterDeleted    DescribeDBInstances            이 인스턴스가 deleting 인
 // immediateBox 는 CR 하나의 immediate 상태다. **포인터 하나로 원자 교체한다.**
 // 상태를 둘로 나누면 읽는 쪽이 찢어진 그림을 본다 (아래).
 type immediateBox struct {
-    state    RDSPendingState
+    state    control.RDSPendingState
     ticketID uint64   // 발급마다 증가. 늦게 온 답을 가려낸다
-    query    RDSQuery
+    query    control.RDSQuery
     expires  time.Time // Pending 일 때. --rds-api-timeout + 1초
 
-    outcome    RDSOutcome // Completed 일 때
-    answer     RDSAnswerFacts
+    outcome    control.RDSOutcome // Completed 일 때
+    answer     control.RDSAnswerFacts
     observedAt time.Time
 }
 ```
@@ -273,15 +265,15 @@ type RDSWorker struct {
 // RDSResult 는 호출 하나의 결과다. 성공·타임아웃·실패 셋 다 여기로 온다 —
 // 실패도 사실이므로 error 로 위로 던지지 않는다 (I-6).
 type RDSResult struct {
-    Outcome    RDSOutcome
-    Answer     RDSAnswerFacts
+    Outcome    control.RDSOutcome
+    Answer     control.RDSAnswerFacts
     Err        string
     ObservedAt time.Time
 }
 
 // TryImmediate 는 토큰 획득과 Pending 게시를 **한 동작으로** 한다.
 // 토큰을 못 얻으면 상자를 건드리지 않고 ok=false 를 준다.
-func (w *RDSWorker) TryImmediate(cr CRKey, q RDSQuery) (ticketID uint64, ok bool)
+func (w *RDSWorker) TryImmediate(cr CRKey, q control.RDSQuery) (ticketID uint64, ok bool)
 
 // CompleteIfCurrent 는 id 가 지금 티켓일 때만 Pending -> Completed 한다.
 // **늦게 온 답은 조용히 버려진다.**

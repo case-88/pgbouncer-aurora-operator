@@ -46,19 +46,22 @@ var docGoBuiltin = map[string]bool{
 // 그 타입을 설계하면 여기서 지운다.
 var docGoPending = map[string]string{}
 
+// ref 는 Go 블록 안에서 쓰인 타입 이름 하나다.
+type ref struct {
+	name string
+	file string
+	line int
+}
+
 type docGoDecl struct {
 	file string
 	line int
+	pkg  string // 이 문서가 대응하는 패키지. 없으면 빈 문자열
 }
 
 // checkDocGo 는 docs 전체의 Go 블록을 모아 위 둘을 본다.
 func checkDocGo(files map[string][]string) []DocFinding {
 	declared := map[string][]docGoDecl{}
-	type ref struct {
-		name string
-		file string
-		line int
-	}
 	var refs []ref
 
 	// 제네릭 타입 매개변수는 타입이 아니다. `type worker[R any]` 의 R 은
@@ -72,6 +75,11 @@ func checkDocGo(files map[string][]string) []DocFinding {
 		}
 	}
 
+	pkgOf := map[string]string{}
+	for rel, lines := range files {
+		pkgOf[rel] = docPackage(lines)
+	}
+
 	for rel, lines := range files {
 		text := strings.Join(lines, "\n")
 		for _, block := range reGoFence.FindAllStringSubmatchIndex(text, -1) {
@@ -80,7 +88,7 @@ func checkDocGo(files map[string][]string) []DocFinding {
 
 			for _, m := range reTypeDecl.FindAllStringSubmatchIndex(body, -1) {
 				name := body[m[2]:m[3]]
-				declared[name] = append(declared[name], docGoDecl{rel, base + strings.Count(body[:m[0]], "\n")})
+				declared[name] = append(declared[name], docGoDecl{rel, base + strings.Count(body[:m[0]], "\n"), pkgOf[rel]})
 			}
 			// 상수 블록의 타입도 선언으로 치지는 않되 참조로 본다.
 			for _, m := range reConstTyp.FindAllStringSubmatch(body, -1) {
@@ -147,8 +155,66 @@ func checkDocGo(files map[string][]string) []DocFinding {
 			What: "타입 " + r.name + " 을 참조하는데 어느 문서도 정의하지 않는다",
 		})
 	}
+	return append(out, checkDocGoPackages(refs, declared, pkgOf)...)
+}
+
+// 이름이 어디 있는지는 봤으니 이제 **어느 패키지에** 있는지 본다.
+//
+// 문서의 Go 블록은 한 패키지 것처럼 읽히지만 실제로는 여러 패키지가 섞여 있다.
+// `observe` 문서에서 control 소유 타입을 `control.` 없이 쓰면 사람 눈에는
+// 자연스러운데 **컴파일은 안 된다.** 지금까지 그것이 통과했다.
+//
+// 각 문서가 어느 패키지인지는 머리말 `대응:` 줄이 이미 말한다.
+func checkDocGoPackages(refs []ref, declared map[string][]docGoDecl, pkgOf map[string]string) []DocFinding {
+	var out []DocFinding
+	seen := map[string]bool{}
+	for _, r := range refs {
+		here := pkgOf[r.file]
+		if here == "" || strings.Contains(r.name, ".") {
+			continue // 패키지를 모르는 문서이거나 이미 한정된 이름이다
+		}
+		ds := declared[r.name]
+		if len(ds) == 0 {
+			continue // 미정의는 위에서 이미 보고했다
+		}
+		owner := ds[0].pkg
+		if owner == "" || owner == here {
+			continue
+		}
+		key := r.file + " " + r.name
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, DocFinding{
+			File: r.file, Line: r.line,
+			What: "타입 " + r.name + " 은 " + owner + " 의 것인데 한정 없이 쓴다 — " + owner + "." + r.name,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].File != out[j].File {
+			return out[i].File < out[j].File
+		}
+		return out[i].Line < out[j].Line
+	})
 	return out
 }
+
+// docPackage 는 머리말 `대응:` 줄에서 첫 internal/<이름> 을 집는다.
+func docPackage(lines []string) string {
+	for _, l := range lines {
+		if !strings.HasPrefix(l, "대응:") {
+			continue
+		}
+		if m := rePkgPath.FindStringSubmatch(l); m != nil {
+			return m[1]
+		}
+		return ""
+	}
+	return ""
+}
+
+var rePkgPath = regexp.MustCompile(`internal/(\w+)`)
 
 func identsOf(s string) []string {
 	var out []string

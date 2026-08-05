@@ -50,29 +50,9 @@ runtime ->  apply.Merge(cr)                     한 틱에 한 번
 
 병합·검증이 끝나면 **판단이 실제로 쓰는 것만** `Snapshot` 으로 간다 ([control.md](control.md)).
 
-```go
-// SpecFacts 는 CR spec 중 판단이 쓰는 것만 추린 것이다.
-type SpecFacts struct {
-    Valid  bool            // 검증을 통과했는가
-    Reject []SpecRejection // Valid=false 일 때 무엇이 왜 거절됐는가
+**타입은 [control.md](control.md)가 소유한다.** `Snapshot` 의 필드이므로 거기 있어야 하고, apply 에 두면 **조립이 apply 를 import** 한다 ([boundaries.md](boundaries.md)).
 
-    // 조작을 가르는 두 축 — applyMode 를 고르는 데 쓴다
-    DropOldWriterConnections bool
-    DropBlueConnections      bool
-    SuspendBlueWrites        bool
-
-    BlueGreenEnabled bool
-    BackendPort      int32  // spec.discovery.port
-
-    UpgradePolicy string // None · Rollout · Smart
-    AgentImagePin string // spec.agent.image. 비면 leader 이미지를 쓴다
-}
-
-type SpecRejection struct {
-    Path   string // 거절된 필드의 경로. 사용자가 고칠 자리를 가리킨다
-    Reason string
-}
-```
+`apply.Merge` 는 그것을 **채우는** 쪽이다.
 
 ## CR 을 통째로 넘기지 않는다
 
@@ -180,6 +160,24 @@ Decision.Workload = false  ->  이번 틱에 워크로드를 건드리지 않는
 **agent 이미지는 여기 없다.** `Decision.AgentImage` 가 따로 들고 오고, **맵에 없는 역할의 이미지는 apply 가 현재 값을 보존한다** ([upgrade.md](upgrade.md)).
 
 ---
+
+# 게시물은 여기서 만들어진다
+
+`Decision.Publish` 의 `Publication` 하나가 ConfigMap 하나가 된다. **그 변환이 apply 의 것이다** — control 은 `contract.Desired` 를 만들지 않는다.
+
+```go
+// 병합된 설정 위에 이번 게시의 값을 얹는다.
+func desiredFrom(p control.Publication, in RenderInput, role contract.Role) contract.Desired
+```
+
+```text
+in.Settings[role]           바탕이 된다
+in.Runtime                  listen_port 등 공통 전용 키를 덮는다
+p.Hosts · p.Port · p.Mode   그대로 실린다
+p.ServerTLSMode             비어 있지 않으면 settings 를 덮는다 ([contract.md](contract.md))
+```
+
+**control 이 이 함수를 부를 수 없다.** `RenderInput` 이 인자에 있으므로 그쪽에서는 타입이 보이지 않는다 (E1).
 
 # 렌더가 지키는 것
 

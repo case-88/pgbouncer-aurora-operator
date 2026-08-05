@@ -65,9 +65,39 @@ type CadenceFacts struct {
 
 control 이 *"이 관측이 낡았는가"* 를 판정하려면 **정상 주기를 알아야 한다.** 밖에서 읽으면 순수성이 깨지므로 인자로 들어온다.
 
+```go
+// SpecFacts 는 CR spec 중 판단이 쓰는 것만 추린 것이다.
+type SpecFacts struct {
+    Valid  bool            // 검증을 통과했는가
+    Reject []SpecRejection // Valid=false 일 때 무엇이 왜 거절됐는가
+
+    // 조작을 가르는 두 축 — applyMode 를 고르는 데 쓴다
+    DropOldWriterConnections bool
+    DropBlueConnections      bool
+    SuspendBlueWrites        bool
+
+    BlueGreenEnabled bool
+    BackendPort      int32  // spec.discovery.port
+
+    UpgradePolicy string // None · Rollout · Smart
+    AgentImagePin string // spec.agent.image. 비면 leader 이미지를 쓴다
+}
+
+type SpecRejection struct {
+    Path   string // 거절된 필드의 경로. 사용자가 고칠 자리를 가리킨다
+    Reason string
+}
+```
+
+**`SpecFacts` 가 control 소유인 이유**는 `Snapshot` 의 필드이기 때문이다. 채우는 것은 `apply.Merge` 지만([workload.md](workload.md)), 타입이 apply 에 있으면 **조립이 apply 를 import** 하게 된다 ([boundaries.md](boundaries.md)).
+
+**k8s 타입이 하나도 없는 것이 그것을 가능하게 한다.** 전부 bool·string·int32 다 — `PodSpec` 이 하나라도 있으면 이 자리에 못 둔다.
+
 ### 번역 — 관측 타입에서 무엇을 버리는가
 
 **전부 옮기면 번역이 이름만 바꾸는 일이 된다.** 판정에 안 쓰는 필드를 빼는 것이 이 경계의 값이다.
+
+**축 타입은 값까지 여기 있어야 한다.** `Outcome == RDSSuccess` 를 쓰려면 그 이름이 control 에 있어야 하고, observe 에 두면 control 이 observe 를 import 한다.
 
 ```go
 // 아래 축 넷은 control 이 소유한다. 계획에 실려 나가거나 판정이 값을 비교하므로
@@ -88,6 +118,13 @@ const (
 
     SourceLive   ObservationSource = "live"
     SourceCached ObservationSource = "cached"
+
+    // 판정이 이 값들을 비교하므로 값도 여기 있어야 한다 ([observe-rds.md](observe-rds.md)).
+    RDSSuccess RDSOutcome = "Success"
+    RDSBusy    RDSOutcome = "Busy"    // 티켓 거부 — 안 물어봤다
+    RDSSkipped RDSOutcome = "Skipped" // 돌 필요가 없었다
+    RDSTimeout RDSOutcome = "Timeout"
+    RDSFailed  RDSOutcome = "Failed"
 )
 
 type TopologyFacts struct {
@@ -224,9 +261,9 @@ type BlueGreenDeploymentFacts struct {
 type KubeFacts struct {
     Checked    bool // false 면 아래는 무의미하다. 빈 것과 못 읽은 것을 가른다
     ObservedAt time.Time
-    Pods       map[Role][]PodFacts
-    Deployment map[Role]DeploymentFacts
-    Published  map[Role]PublishedFacts
+    Pods       map[contract.Role][]PodFacts
+    Deployment map[contract.Role]DeploymentFacts
+    Published  map[contract.Role]PublishedFacts
     Manager    ManagerFacts
 }
 
@@ -330,9 +367,9 @@ func decideWriter(ev evidenceSet, cur *cursor, now time.Time) topology
 ```go
 type Decision struct {
     Workload    bool                 // 워크로드를 맞출 것인가. 무엇으로는 여기 없다 (아래)
-    AgentImage  map[Role]AgentImages // 이미지 쓰기 권한을 받은 역할만
+    AgentImage  map[contract.Role]AgentImages // 이미지 쓰기 권한을 받은 역할만
     Reclaim     []Reclaim            // 지울 Pod. 비어 있으면 아무것도 안 지운다
-    Publish     map[Role]Publication // backend host. 역할마다 하나
+    Publish     map[contract.Role]Publication // backend host. 역할마다 하나
     Status      StatusWrite          // CR 에 쓸 것 — 커서와 표시
     Observation ObservationPlan      // 워커 집합이 이래야 한다
     RDS         *RDSQuery            // nil 이면 이 틱에 안 쏜다. 워커가 그대로 받는다
@@ -348,7 +385,7 @@ type AgentImages struct {
 
 // Reclaim 은 지울 Pod 하나다. 안전 규칙은 [upgrade.md](upgrade.md)가 갖는다.
 type Reclaim struct {
-    Role Role
+    Role contract.Role
     Name string // 로그와 표시용
     UID  string // **이것이 여전히 맞을 때만 지운다** — 같은 이름의 교체 Pod 를 죽이지 않는다
 }

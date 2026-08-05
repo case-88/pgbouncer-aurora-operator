@@ -18,8 +18,8 @@ type KubeEntry struct {
     Err        string // 비어 있지 않으면 아래 값들은 무의미하다
     ObservedAt time.Time
 
-    Workloads map[Role]WorkloadObservation // writer | reader
-    Published map[Role]ConfigMapObservation
+    Workloads map[contract.Role]WorkloadObservation // writer | reader
+    Published map[contract.Role]ConfigMapObservation
     Manager   ManagerObservation
 }
 ```
