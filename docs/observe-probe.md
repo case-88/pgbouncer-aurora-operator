@@ -193,6 +193,19 @@ IP로 실패하고 이름으로 성공하면 **좌표만 강등하고 멤버는 
 
 **판정 시점은 연결 초기화다.** `Identity` 를 그때 읽으므로, 붙어 있는 동안 대상이 바뀌는 경로가 없다 — 바뀌려면 재연결해야 하고 그때 다시 본다.
 
+#### 기대 신원은 discovery 가 준 `server_id` 다
+
+계획이 구독마다 그 값을 실어 준다 ([control.md](control.md)의 `ProbeSpec.ExpectedIdentity`). 다른 출처가 없다 — 인스턴스 이름을 아는 경로가 discovery 하나뿐이다.
+
+```text
+discovery   aurora_replica_status() 의 server_id            누가 멤버인가
+probe       aurora_db_instance_identifier()                 이 연결이 누구에게 닿았나
+```
+
+**두 함수가 같은 문자열을 준다는 것이 이 비교의 전제다.** 다르면 모든 프로브가 늘 불일치로 떨어지므로, 전제가 아니라 **첫 실측에서 확인할 항목**이다 ([build/plan.md](build/plan.md) 의 실측 배치).
+
+**`aurora_db_instance_identifier()` 를 discovery 가 대신 못 하는 이유**는 그것이 *"클러스터가 말하는 멤버 목록"* 이고 프로브가 묻는 것은 *"이 연결이 실제로 닿은 곳"* 이기 때문이다 ([observe-rds.md](observe-rds.md)의 *"discovery 는 신원을 아예 묻지 않는다"*). 이름이 옮겨 다니는 구간에서는 **둘이 어긋나는 것 자체가 신호다** — 스위치 뒤 옛 이름 구독이 꺼지는 것이 그 어긋남이다 ([bluegreen.md](bluegreen.md)).
+
 ---
 
 ***
