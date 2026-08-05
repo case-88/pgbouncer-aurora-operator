@@ -221,16 +221,22 @@ transition:
 
 ```yaml
 collect:
-  blueGreen:
-    deploymentIdentifier: bgd-xxxx   # 이 값이 울타리다
-    targetMembers: [...]             # green 멤버 목록
+  blueGreen:                          # 지금 보고 있는 배포. 없으면 이 키가 없다
+    deploymentIdentifier: bgd-xxxx    # 이 값이 울타리다
+    targetMembers: [...]              # green 멤버 목록
+  lastCompletedDeployment: bgd-yyyy   # 이미 끝낸 것. 위와 다른 뜻이다 (아래)
+  approvedAgentImage: ghcr.io/...:v2  # 승인된 campaign 의 대상 ([upgrade.md](upgrade.md))
 ```
 
 **다시 얻는 데 오래 걸리는 것만 여기 온다.** green 멤버 목록은 창 중에 재시작하면 **다시 discovery 를 도는 시간이 곧 전환을 놓치는 시간**이다 ([bluegreen.md](bluegreen.md)).
 
 **RDS 사실은 오지 않는다.** 워커가 기동 시 첫 주기를 즉시 발사하므로([evidence.md](evidence.md)) 공백이 짧다 — 기다릴 것이 없으면 기억할 이유도 없다.
 
-**`deploymentIdentifier` 로 울타리를 친다** — 이전 배포의 좌표를 이번 전환에 쓰지 않는다.
+**`deploymentIdentifier` 로 울타리를 친다** — 이전 배포의 좌표를 이번 전환에 쓰지 않는다. **그래서 `targetMembers` 와 한 덩어리여야 한다** — 따로 두면 목록만 남고 어느 배포 것인지 모르는 상태가 생긴다.
+
+**`lastCompletedDeployment` 는 울타리가 아니다.** *"이 배포는 이미 끝냈다"* 를 답할 뿐이라 **지금 모으고 있는 목록에 울타리를 칠 수 없다** ([state.md](state.md)). 그래서 `blueGreen` 밖에 있다.
+
+**`approvedAgentImage` 는 campaign 이 수렴하면 지운다.** 남겨 두면 나중에 누가 손으로 그 이미지로 바꿨을 때 **끝난 campaign 의 연장으로 오판한다** ([upgrade.md](upgrade.md)).
 
 ### 시각은 전부 "마지막 변경 시각"이다
 

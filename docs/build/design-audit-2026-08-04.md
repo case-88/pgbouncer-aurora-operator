@@ -852,3 +852,398 @@ control 이 읽지 않는 Snapshot·Ack 필드          생산자 쪽만 잠겨 
 ## 유지한 것
 
 `observe-discovery.md` 가 인스턴스 엔드포인트를 `server_id + endpointDomain` 으로 조합하는 것은 유지한다. RDS 도 같은 값을 주지만 **좌표를 만들 수 있는 경로가 셋(SQL discovery · Blue/Green 메타데이터 함수 · RDS API)이라 하나가 소유해야 하기 때문**이고, 그 근거를 문서에 적었다.
+
+
+---
+
+
+- 검토일: 2026-08-05
+- 기준 commit: Git `HEAD e782a1e7e049cd7bd01676d71aaee8f2a9ead527`
+- 실제 검토 snapshot: 위 commit + 최종 검증 시점 working tree
+- 출발점: [README.md](../README.md)의 문서 지도
+검증 직전 `agent.md`, `bluegreen.md`, `contract.md`, `observe-cache.md`, `observe-probe.md`가 다시 갱신됐다. 아래 판정은 그 변경까지 포함한 현재 working tree를 기준으로 한다.
+
+## 결론
+
+**「아홉 항목 전부 닫았고 미해결이 없다」는 대응 기록의 결론은 아직 사실이 아니다.**
+
+이번 snapshot은 이전 감사 때보다 분명히 좋아졌다. RDS immediate 호출의 비동기 순서, 질문과 답의 ticket correlation, missing/identity 소유권, merge/apply 경계, build DAG는 실제로 닫혔다. 이 부분을 다시 문제 삼으면 과잉 감사다.
+
+하지만 현재 문서 그대로 첫 배치부터 끝까지 밀어붙이면 구현자가 다음 세 계약을 코드 안에서 새로 결정해야 한다.
+
+1. cursor가 끝날 때 RDS mailbox를 누가 어떤 side effect로 `Idle`로 바꾸는가
+2. durable `collect`가 현재 Blue/Green deployment의 target 목록과 승인된 agent campaign을 어떤 wire 모양과 수명으로 보존하는가
+3. one-shot `Switch/Started`의 강제 종료가 `Resume` 없이 어떤 허용 전이로 `Settle`에 도달하는가
+
+따라서 현재 상태는 다음과 같이 판정한다.
+
+- generic worker, cache, discovery/probe source처럼 위 결정과 독립적인 구현은 시작할 수 있다.
+- [plan.md](plan.md)의 첫 계약 배치부터 순서대로 **중단 없이** 진행할 완성도는 아니다.
+
+## 대응 기록 항목별 최종 판정
+
+| 항목 | 최종 판정 | 근거 |
+|---|---|---|
+| P0-1 RDS 호출 순서 | **해결** | ADR 0020의 async ticket 흐름으로 같은 tick 완료 전제를 제거했다 |
+| P0-2 실행 입력·correlation | **대부분 해결** | `DialTarget`, `link`, per-CR `immediateBox`, ticket compare-and-complete가 있다 |
+| P0-2 mailbox/lifecycle | **미해결** | cursor release reset owner가 없고, `RDSWorker.Stop` 의미가 한 문서 안에서 충돌한다 |
+| P0-3 target map·missing owner | **해결** | discovery가 raw missing을 누적하고 control이 gate를 세며 coordinator는 plan만 실행한다 |
+| P0-4 cursor payload·timeout | **대부분 해결** | `OpenedAt`, 역할별 `Receipt`, `ExitPath`가 생겼다 |
+| P0-4 forced transition | **미해결** | 대응 기록은 14개라 했지만 현재 map은 13개이고 one-shot timeout 경로가 닫히지 않는다 |
+| P0-4 durable target checkpoint | **미해결** | CRD가 요구하는 current deployment fence가 `CollectFacts`에 없다 |
+| P0-5 부팅 Pod·required retry | **해결** | 부팅 Pod도 suspend 절차를 밟고 필수 조각 실패는 Ack 없이 재시도한다 |
+| P0-5 PAUSE/Ack 의미 | **해결** | Ack는 필수 조각 성공과 best-effort 조각 시도를 뜻하며 실제 holding 증명이 아니다 |
+| P0-5 campaign 재시작 | **미해결** | `ApprovedAgentImage`가 control type에만 있고 CRD wire와 해제 수명이 없다 |
+| P0-6 merge/apply owner | **해결** | runtime이 `apply.Merge`, `observe.Assemble`, `control.Decide`, apply를 연결한다 |
+| P0-6 TLS wire | **해결** | `Publication.ServerTLSMode`가 `Desired.settings`로 간다 |
+| P0-6 TLS 강제력 | **부분 해결** | 강등·복원 규칙은 있으나 generation trigger와 acceptance가 없다 |
+| P0-7 build DAG | **해결** | contract/control/observe type batch가 생산자와 소비자보다 앞선다 |
+| P1 writer shrink/freeze | **해결** | “창 중 축소 금지, 증가는 허용”으로 통일됐다 |
+| P1 옛 B/G acceptance 이름 | **해결** | 현재 본문에 없는 옛 이름을 되살릴 이유가 없다 |
+
+---
+
+## 1. RDS — Episode가 아니라 mailbox release가 남았다
+
+### 해결된 것
+
+[control.md](../control.md)과 [observe-rds.md](../observe-rds.md)를 대조하면 다음은 이제 구현 가능하다.
+
+- `Decision.RDS *RDSQuery`가 worker까지 정확한 질문을 나른다.
+- `RDSQuery{Kind, Cluster, Subject}`가 같은 질문인지 비교할 수 있다.
+- periodic 전체 그림과 immediate 한 질문의 답이 다른 slot에 산다.
+- `TryImmediate`가 ticket을 발급하고 `CompleteIfCurrent`가 늦은 completion을 버린다.
+- `immediateBox`가 상태·질문·답을 값 하나로 교체해 torn read를 막는다.
+- `RDSEntry`가 CR별 mailbox를 소유한다.
+
+이 부분에 다시 `Episode`를 넣으면 durable 회차와 process-local ticket이라는 두 fence가 생긴다. 현재 요구사항에는 필요 없다.
+
+### blocker — cursor release에서 cache로 가는 명령이 없다
+
+[control.md](../control.md), [control-status.md](../control-status.md), [evidence.md](../evidence.md)는 전환 종료 시 그 CR의 mailbox를 `Idle`로 돌린다고 동일하게 적는다. acceptance 이름도 `TestEvidence_CursorReleaseClearsMailbox`다.
+
+그러나 현재 실행 경계에는 그 동작이 없다.
+
+- `control.Decide`는 pure function이라 cache를 직접 변경하지 못한다.
+- `Decision`과 `StatusWrite`에는 mailbox consume/reset intent가 없다.
+- 공개된 cache 동작은 pending 게시, current ticket completion, expiry, CR drop뿐이다.
+- runtime이 cursor release와 mailbox reset을 한 동작으로 묶는 계약도 없다.
+
+```text
+전환 A가 query Q의 Completed를 소비
+→ cursor release
+→ mailbox reset side effect 없음
+→ 전환 B가 같은 query Q를 요구
+→ 옛 Completed(Q)를 현재 답으로 읽을 수 있음
+```
+
+ticket은 “늦은 답이 새 요청을 덮는 것”을 막는다. 이미 남아 있는 current completion을 “소비 완료”로 만드는 기능은 아니다.
+
+`[결정 필요]` reset owner를 하나 정해야 한다. 가장 작은 선택은 control이 release와 함께 reset intent를 내고 runtime이 `CR + ticketID` compare-and-clear를 수행하는 것이다. 이름은 달라도 되지만, cursor status write와 reset 중 하나만 성공한 crash 경계에서 재실행해도 안전해야 한다.
+
+### blocker — RDSWorker.Stop이 즉시 반환과 동기 종료를 동시에 약속한다
+
+[observe-rds.md](../observe-rds.md)의 앞 절은 다음을 말한다.
+
+```text
+Stop → context cancel → 즉시 반환
+inflight 결과는 버림
+```
+
+같은 문서의 inflight 절은 manager가 진행 중 호출을 기다리며 worker stop은 동기라고 말한다. [observe-worker.md](../observe-worker.md)의 공통 규칙도 `Stop이 돌아온 뒤에는 그 worker가 더 쓰지 않는다`다.
+
+둘은 같은 `Stop()` 계약일 수 없다. 결과가 다음 process에 필요 없다는 사실은 **goroutine owner가 종료됐다는 사실**과 다르다.
+
+Go의 검증된 일반 패턴도 cancel과 join을 분리하지 않는다. [`errgroup.Wait`](https://pkg.go.dev/golang.org/x/sync/errgroup#Group.Wait)는 시작한 goroutine이 모두 반환할 때까지 기다리고, Go의 [pipeline cancellation 문서](https://go.dev/blog/pipelines)는 upstream goroutine이 반드시 종료되도록 cancellation과 `WaitGroup`을 함께 둔다.
+
+`[제안]` RDS API가 context와 timeout을 이미 받으므로 `Stop`은 cancel 후 inflight를 기다리는 쪽이 더 단순하다. 종료 지연이 정말 문제라면 “즉시 반환하는 `Stop`”과 “완료를 기다리는 `Wait`”를 분리해야지, 한 메소드에 두 의미를 쓰면 안 된다.
+
+### exact type도 아직 덜 닫혔다
+
+현재 `RDSWorker` struct에는 `cache`, `bucket`, `inflight`만 있다. 그러나 같은 문서의 constructor와 method를 구현하려면 최소한 API client, config, CR registry, run context/cancel, ticket sequence, goroutine join 상태가 어딘가에 있어야 한다.
+
+이것은 새 architecture가 필요하다는 뜻은 아니다. README가 “문서의 type과 signature를 옮겨 구현한다”고 정했으므로, B-07c 전에 private field 또는 그 상태를 소유하는 내부 type을 문서에 적어야 한다는 뜻이다.
+
+### stale 문장
+
+[evidence.md](../evidence.md)는 아직 “RDS cache가 global slot 하나이고 periodic과 immediate가 같은 자리에 쓴다”고 적는다. 현재 [observe-rds.md](../observe-rds.md)의 per-CR mailbox와 두 slot 설계에 반대되는 옛 설명이다.
+
+---
+
+## 2. durable collect — CRD wire와 control type이 다르다
+
+### current Blue/Green target checkpoint
+
+[crd.md](../crd.md)는 다음 묶음을 한 checkpoint로 정의한다.
+
+```text
+blueGreen.deploymentIdentifier
+blueGreen.targetMembers
+```
+
+deployment identifier가 “이 target 목록은 이번 deployment의 것”임을 증명하는 fence다.
+
+반면 [control.md](../control.md)의 `CollectFacts`는 다음처럼 평평하다.
+
+```text
+LastCompletedDeployment
+BlueGreenTargets
+ApprovedAgentImage
+```
+
+[state.md](../state.md)는 `LastCompletedDeployment`와 checkpoint fence가 **다른 의미**라고 명시한다.
+
+- `LastCompletedDeployment`: 이 deployment를 이미 끝냈는가
+- current checkpoint identifier: 이 target 목록이 이번 deployment에서 수집됐는가
+
+따라서 `LastCompletedDeployment`로 `BlueGreenTargets`를 울타리 칠 수 없다. current deployment ID와 target members를 분리할 수 없는 하나의 durable value로 맞춰야 한다.
+
+```text
+deployment A의 target 목록 저장
+→ A 완료
+→ deployment B 관측
+→ process 재시작 또는 status 조립
+→ 평평한 BlueGreenTargets만 보면 A와 B를 type으로 구분할 수 없음
+```
+
+이 finding은 기존 P0-3의 “raw target owner가 없다”와 다르다. raw 관측 owner는 해결됐다. 여기서 빠진 것은 **durable wire의 checkpoint identity**다.
+
+### approved campaign도 wire와 수명이 없다
+
+[upgrade.md](../upgrade.md)는 재시작 뒤 승인된 campaign과 수동 drift를 구분하기 위해 `status.collect.approvedAgentImage`를 요구한다. `CollectFacts.ApprovedAgentImage`도 있다.
+
+그러나 [crd.md](../crd.md)의 `collect` wire에는 이 field가 없다. 저장 경로가 없으므로 type 하나만 추가한 현재 상태로는 restart continuation을 구현할 수 없다.
+
+또한 approval을 언제 지우거나 새 target으로 교체하는지 적혀 있지 않다.
+
+```text
+campaign X 완료
+→ approvedAgentImage=X가 계속 남음
+→ 나중에 한 역할이 수동으로 X로 drift
+→ 현재 규칙은 “부분 이미지 == approvedAgentImage”만 보고
+  끝난 campaign의 continuation으로 오판할 수 있음
+```
+
+`[결정 필요]` approval의 수명을 “campaign이 완전히 수렴할 때까지”로 할지, target image와 campaign identity를 함께 보존할지 정해야 한다. 최소한 현재 desired target과 일치하지 않는 옛 approval은 continuation 권한이 될 수 없어야 한다.
+
+---
+
+## 3. Blue/Green forced transition — 14개라고 했지만 현재 13개다
+
+「대응 기록」은 [control-status.md](../control-status.md)에 강제 탈출까지 포함한 허용 pair 14개를 열거했다고 적었다. 현재 map을 실제로 세면 writer 3개, Blue/Green regular 8개, forced 2개로 **13개**다.
+
+숫자만 틀린 것이 아니다. 다음 세 문장이 만나는 경로가 없다.
+
+- [bluegreen.md](../bluegreen.md): one-shot은 PAUSE를 하지 않으므로 `Resume` phase가 없다.
+- [bluegreen.md](../bluegreen.md): `Switch/Started`가 timeout이면 Ack를 기다리지 않고 `Settle`을 강행한다.
+- [control-status.md](../control-status.md): 현재 forced pair는 `Switch/Started → Resume/Started`와 `Resume/Started → Settle/Started`뿐이다.
+
+one-shot timeout에 필요한 직접 경로는 다음이다.
+
+```text
+BlueGreen Switch/Started
+→ BlueGreen Settle/Started
+```
+
+또는 “강제 종료일 때만 one-shot도 빈 `Resume` phase를 통과한다”는 별도 규칙을 택할 수 있다. 하지만 후자는 현재의 “one-shot에는 Resume이 없다”와 `TestCursor_OneShotSkipsResume` 의미를 바꾼다.
+
+`[제안]` 현재 모델을 유지하려면 direct forced pair를 추가하는 쪽이 가장 작다. 그리고 정상 one-shot `Switch/Done → Settle/Started`와 timeout one-shot `Switch/Started → Settle/Started`를 각각 acceptance로 잠가야 한다.
+
+### exact Go 예제도 compile 가능한 이름이 아니다
+
+`allowed` 예제는 `Writer`, `BG`, `Started`, `Done`을 쓴다. 선언된 이름은 `TransitionWriter`, `TransitionBlueGreen`, `StepStarted`, `StepDone`다. alias 정의는 없다.
+
+doc guard가 통과해도 이 문제는 잡히지 않는다. guard는 composite literal의 값 식별자를 compile하지 않기 때문이다.
+
+---
+
+## 4. PAUSE/Ack — best-effort 정책으로 닫혔다
+
+### 확인된 PgBouncer 동작
+
+[PgBouncer 공식 사용 문서](https://www.pgbouncer.org/usage.html)는 `PAUSE`가 모든 server connection이 정리될 때까지 응답하지 않는다고 명시한다.
+
+[공식 `admin.c`](https://github.com/pgbouncer/pgbouncer/blob/master/src/admin.c)를 보면 PgBouncer는 명령을 parse한 뒤 먼저 `cf_pause_mode = P_PAUSE` 또는 `db_paused = true`를 설정하고, 기존 transaction·session이 빠질 때까지 admin 응답만 보류한다. 따라서 **server-side parse 뒤에는 응답 완료를 기다리지 않아도 pause가 이미 적용돼 있다.**
+
+agent가 `conn.Exec`를 시작했다는 사실만으로 server-side parse를 증명하지는 않는다. 그러나 현재 contract는 그 증명을 Ack 조건으로 요구하지 않는다. `PAUSE`는 전환의 원자성을 높이는 best-effort 조각이며, 실패해도 뒤 작업을 지연시키지 않는다고 이미 결정했다.
+
+### 확정된 Ack 의미
+
+```text
+suspend generation G 수신
+→ 설정 파일 쓰기와 RELOAD 성공                 필수
+→ PAUSE와 KILL 시도                            best-effort
+→ best-effort 실패는 state에 기록
+→ AppliedGeneration=G Ack
+```
+
+`AppliedGeneration=G`는 **필수 조각이 성공했고 최선 조각을 시도했다**는 뜻이다. 실제 `holding`을 증명하지 않는다. 따라서 다음도 같은 contract 안에서 모순 없이 성립한다.
+
+- `PAUSE` dial·write·permission·command 실패가 나도 generation은 수렴한다.
+- `Switch/Done`은 게시 generation의 적용 수렴점이지, 모든 Pod의 실제 pause barrier가 아니다.
+- 실패는 `state`에 보여 주되 control 판단과 Pod 회수 조건으로 쓰지 않는다.
+- 두방 경로는 일부 Pod라도 paused일 가능성이 있으므로 성공 여부와 무관하게 별도 generation의 `RESUME`을 반드시 게시한다.
+
+`podReclaimTimeout`은 필수 조각 실패 등으로 Ack가 없는 Pod를 회수한다. `selfResumeAfter`는 실제로 paused인 Pod가 manager를 잃었을 때 푼다. 둘은 `PAUSE` 실패를 보상하는 장치가 아니며, 그럴 필요도 없다. `PAUSE` 실패 시 원자성 이점을 잃는 것은 이 가용성 선택의 명시적인 대가다.
+
+### 문서와 acceptance
+
+- [contract.md](../contract.md)는 suspend Ack를 실제 `holding`으로 부르지 않는다.
+- [upgrade.md](../upgrade.md)는 존재하지 않는 `error ack`와 PAUSE 비수렴을 회수 조건에서 제거했다.
+- [agent.md](../agent.md)는 `TestAgent_PauseFailureStillAcksApplied`와 `TestAgent_BestEffortFailureIsInState`로 경계를 잠근다.
+- [bluegreen.md](../bluegreen.md)는 실제 hold 보장 대신 `RESUME` 게시를 green 개방 또는 timeout까지 미루는 control 동작을 검증한다.
+
+따라서 PAUSE/Ack는 더 이상 architecture 미해결이나 B-05·B-10의 blocker가 아니다.
+
+---
+
+## 5. TLS — architecture는 닫혔고 E2가 남았다
+
+다음 경로는 이미 설계돼 있다.
+
+```text
+준비모드 진입
+→ Publication.ServerTLSMode=require
+→ Desired.settings의 server_tls_sslmode override
+→ generation + RELOAD
+
+준비모드 종료(완료·실패·취소)
+→ Publication.ServerTLSMode=""
+→ 사용자 settings 복원
+→ generation + RELOAD
+```
+
+따라서 이것을 P0-6 architecture 미해결로 다시 분류하면 과장이다.
+
+남은 빈칸은 exact enforcement다.
+
+- 준비모드는 cursor가 아니므로 어떤 pure function이 enter/exit edge를 publication drift로 바꾸는지 적혀 있지 않다.
+- host가 바뀌지 않고 TLS mode만 바뀌어도 generation을 증가시키는 equality 규칙이 없다.
+- enter, normal completion, FAILED, timeout/cancel 각각의 복원 acceptance가 없다.
+
+`[제안]` 최종 desired 비교에 host·port·mode뿐 아니라 effective settings를 포함하고, TLS-only 차이도 새 generation을 만들게 하면 별도 복원 state가 필요 없다. 아래 네 케이스만 acceptance로 잠그면 된다.
+
+- prepare enter에서 강등
+- normal completion에서 복원
+- FAILED에서 복원
+- 게시 없는 Confirm/Suspect 취소에서 prepare 종료와 함께 복원
+
+---
+
+## 6. 실제로 해결된 항목
+
+### P0-3 missing/identity owner
+
+이전 감사 표현은 철회하는 것이 맞다.
+
+- discovery slot이 멤버별 `Missing{Count, Since}`를 누적한다.
+- probe history는 identity가 바뀌어도 raw data를 지우지 않는다.
+- `EdgeFacts.Identity`가 control boundary를 넘는다.
+- control이 읽을 때 identity 경계를 자르고 missing/health gate를 센다.
+- `ObservationPlan.Probes`가 target map이고 coordinator는 그 plan만 실행한다.
+
+관측 계층은 변경·추가·삭제 사실을 보존하고 control이 판단한다는 원칙과 일치한다.
+
+### P0-6 merge/apply owner
+
+소유권과 import 방향은 닫혔다.
+
+```text
+apply.Merge(cr)                 → RenderInput + control.SpecFacts
+observe.Assemble(cache, spec)   → Snapshot
+control.Decide(snap, now)       → Decision
+apply                           → workload/config/status side effects
+```
+
+control은 k8s type을 보지 않고, observe는 apply를 import하지 않으며, runtime이 둘을 조립한다.
+
+### P0-7 build DAG
+
+`B-05 → B-03t/B-06t → storage/producer → consumer → integration` 순서는 성립한다. `B-03`은 type owner인 `B-03t`에만 의존하고 실제 producer인 `B-09`를 기다릴 필요가 없다.
+
+다만 “DAG가 성립한다”와 “첫 batch의 계약이 모두 확정됐다”는 다른 말이다. Ack, durable collect, transition pair가 닫혀야 해당 batch를 그대로 구현할 수 있다.
+
+---
+
+## 7. 문서 정합성·guard 범위의 남은 항목
+
+아래는 architecture를 다시 정할 문제는 아니지만, README가 요구하는 “문서 type/signature를 그대로 옮긴다”는 기준에는 걸린다.
+
+1. [boundaries.md](../boundaries.md)의 `ApplyWorkload(... map[contract.Role]AgentImages)`는 실제 owner인 `control.AgentImages`로 package를 밝혀야 한다.
+2. [control.md](../control.md)의 runtime 예시는 `merged`를 만들고 `spec`·`in`을 사용하는 등 local 이름이 맞지 않는다.
+3. [map.md](../map.md)는 source 다섯이 loop/stop을 generic `worker.go`에서 공유한다고 쓰지만, RDS는 별도 `RDSWorker`이고 kube는 informer다.
+4. [evidence.md](../evidence.md)의 global RDS slot 설명은 current per-CR mailbox와 반대다.
+5. [plan.md](plan.md)의 “미확정 둘은 B-03·B-16”은 무엇이 B-03에 남았는지 현재 문서와 다시 맞춰야 한다.
+6. [bluegreen.md](../bluegreen.md)는 “구현 전에 닫을 것 없음”이라고 하지만 운영 표시/Reason 의미는 B-16 결정으로 남아 있다. 구현 blocker는 아니어도 “레포 전체 미해결 없음”은 아니다.
+
+현재 doc guard가 이 모두를 잡지 못하는 것은 이상하지 않다. 그것은 compiler가 아니라 제한된 structural checker다. 보고서나 README에서 “Go block compile 검증”이라고 부르면 검사 범위를 과장하게 된다.
+
+---
+
+## 8. 개발 배치에 미치는 영향
+
+### 지금 시작해도 되는 것
+
+- `B-06a` discovery pure logic
+- `B-06b` cache/slot과 missing 누적
+- `B-06c` generic worker lifecycle
+- `B-06d` discovery source와 live fixture
+- `B-05` contract type과 `B-10` agent의 확정된 best-effort 절차
+- parser·renderer의 독립 단위
+
+### 먼저 closure가 필요한 것
+
+| 배치 | 먼저 닫을 것 |
+|---|---|
+| `B-03t` | `CollectFacts`와 CRD `collect`의 동일한 durable shape |
+| `B-03b` | one-shot forced transition pair와 exact constant 이름 |
+| `B-07c` | mailbox reset API/owner, `RDSWorker.Stop`, exact private state |
+| `B-04` | cursor status commit과 mailbox reset side effect의 crash-safe 순서 |
+| `B-09` | current checkpoint와 approved image의 실제 CRD wire |
+| `B-14` | one-shot timeout의 direct forced transition |
+| `B-15b` | approval write·continue·clear lifecycle |
+
+따라서 “아무 개발도 시작하면 안 된다”도 과장이고, “plan을 그대로 쭉 따라가면 된다”도 과장이다. **관측의 독립 layer는 시작 가능하지만, 첫 contract/control batch를 닫지 않고 end-to-end로 밀면 다시 설계로 돌아오게 된다.**
+
+---
+
+## 9. 권장 closure 순서
+
+1. `collect.blueGreen{deploymentIdentifier,targetMembers}`와 agent campaign approval의 wire·수명을 CRD와 `CollectFacts`에서 같은 type으로 맞춘다.
+2. one-shot `Switch/Started` timeout의 direct forced pair를 정한다.
+3. cursor release가 RDS mailbox compare-and-clear를 실행하는 owner와 crash 순서를 정한다.
+4. `RDSWorker.Stop`을 cancel+wait 또는 stop/wait 분리 중 하나로 통일하고 exact state를 적는다.
+5. TLS-only desired change가 generation을 만드는 규칙과 네 acceptance를 추가한다.
+6. stale 문장과 exact Go 이름을 고치고 guard의 검사 범위를 README에 정확히 적는다.
+
+1~4가 architecture/ownership closure다. 5~6은 이미 선택한 설계를 함수와 test로 내리는 일이다.
+
+---
+
+## 검증
+
+현재 snapshot에서 다음을 실행했다.
+
+```bash
+go test ./internal/guard -run TestDocs -v
+go test ./...
+```
+
+- doc guard: **PASS** — `TestDocs`
+- 전체 Go test: **PASS** — `go test ./...`
+
+테스트가 통과하더라도 위 finding이 자동으로 사라지지는 않는다. 현재 guard는 composite literal을 compile하지 않고, 구현 전 acceptance는 문서에 이름만 있는 경우가 많다.
+
+---
+
+## 최종 판정
+
+`[확인된 사실]` P0-1의 RDS async ordering, P0-3의 missing/identity owner, P0-6의 merge/apply owner, P0-7 build DAG는 현재 문서에서 해결됐다.
+
+`[확인된 사실]` RDS mailbox release, durable collect wire, one-shot forced transition은 현재 문서끼리 직접 충돌하거나 실행 경로가 없다.
+
+`[확인된 사실]` TLS 강등·복원 architecture는 이미 있다. 남은 것은 exact generation rule과 acceptance다.
+
+`[강한 추론]` 위 세 core closure는 전체 구조를 다시 만드는 일이 아니라 현재 type과 state machine을 서로 맞추는 마지막 pass다. 다만 이 pass를 생략하면 B-03/B-04/B-07c/B-09/B-14/B-15b 구현 중 같은 결정을 코드에서 다시 하게 된다.
+
+따라서 현재 설계는 **부분 개발 시작 가능**, 그러나 **계획을 처음부터 끝까지 수월하게 밀어붙일 완성도는 아직 아니다**로 판정한다.

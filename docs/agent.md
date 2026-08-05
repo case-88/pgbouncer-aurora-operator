@@ -39,13 +39,13 @@ contract.ModeResume   // 메소드가 아니다 — 파일을 안 바꾸는 gene
 
 > *"The command will not return before all server connections have been disconnected."* — pgbouncer 문서
 
-**이 한 줄이 나머지 전부를 정한다.** `PAUSE`는 PgBouncer 서버에 **즉시 적용되지만** 명령의 응답은 붙들고 있는 transaction·session이 끝날 때까지 오지 않는다. 오래 걸리면 영원히 오지 않는다.
+**이 한 줄이 나머지 전부를 정한다.** PgBouncer가 `PAUSE` 명령을 parse하면 pause 상태를 **즉시 설정하지만**, 명령의 응답은 붙들고 있는 transaction·session이 끝날 때까지 오지 않는다. 오래 걸리면 영원히 오지 않는다.
 
 그래서 `PAUSE`를 보낸 연결로는 아무것도 더 할 수 없고, **조작이 여러 세션에 걸친 절차가 된다.**
 
 ### 그 연결은 명령의 영수증일 뿐이다
 
-> **`PAUSE`는 보내는 순간 PgBouncer process에 접수된다.** 우리 쪽 연결을 버려도 pause 상태는 그대로다.
+> **PgBouncer가 `PAUSE`를 parse한 뒤에는** 우리 쪽 연결을 버려도 pause 상태가 그대로다. 다만 agent가 `Exec`를 시작했다는 사실만으로 server-side parse까지 증명하지는 않는다. 이 증명을 기다리지 않는 이유는 아래에서 정한 대로 `PAUSE`가 best-effort이기 때문이다.
 
 이 사실이 설계를 정한다. 응답을 못 받는 연결을 **취소하려 하지 않고 버린다.** 되돌릴 수 없는 명령의 영수증을 붙들고 관리할 이유가 없다.
 
@@ -214,9 +214,9 @@ hosts:                        # SHOW DATABASES 롤업. host 마다 하나
 
 `state`를 `stats`와 나누는 이유는 **변동성이 다르기 때문**이다. `state`는 평상시 `active` 하나로 며칠도 그대로이고, 바뀌었다는 것 자체가 신호다 — `stats`에 묻으면 그 신호가 매분 갱신에 섞여 사라진다.
 
-> **`ack`에는 `state` 필드를 두지 않는다.** `applied`·`holding` 같은 상태 이름은 매니저가 자기가 보낸 세대로 알 수 있고, 그 이름은 `SHOW STATE` 가 가져간다.
+> **`ack`에는 `state` 필드를 두지 않는다.** `AppliedGeneration`은 필수 조각이 성공했고 최선 조각을 시도했다는 뜻이지, 실제 `holding`을 증명하지 않는다. 실제 PgBouncer 상태는 `SHOW STATE`가 가져간다.
 >
-> 그것이 성립하려면 **ack 가 "절차를 밟았다" 를 뜻해야 한다.** 아래 부팅 규칙이 그것을 지킨다.
+> 아래 부팅 규칙도 같은 계약을 지킨다. 부팅 Pod 역시 필수 조각을 적용하고 `PAUSE`를 시도한 뒤 ack한다.
 
 `ack`가 담는 것은 **판단이 쓰는 것만**이다 — 지원 범위 · 적용한 generation · 자가 해제 사실, 넷뿐이다. 정확한 타입은 [contract.md](contract.md)가 소유한다.
 
@@ -226,7 +226,7 @@ hosts:                        # SHOW DATABASES 롤업. host 마다 하나
 
 **watch 트래픽이 줄는 것이 아니다** — API server는 모든 update를 보낸다. 줄어드는 것은 reconcile 횟수뿐이고, 그것이 목적이다.
 
-### Pod template annotation에 쓰지 않는다
+### annotation 은 Pod 에 쓴다 — template 이 아니다
 
 ```text
 Pod.metadata.annotations                        ← 여기 쓴다
@@ -298,14 +298,14 @@ ArgoCD diff는 걱정하지 않아도 된다 — git에 있는 것은 CR 하나�
 
 **필수로 만들면 실패 하나가 전환 전체를 멈춘다.** 그런데 이 구간에서 멈추는 것이 흘려보내는 것보다 나쁘다 — blue 는 이미 쓰기가 닫혔거나 곧 닫히므로, 기다려 봐야 그 요청들은 애플리케이션 타임아웃에 걸린다. **`PAUSE` 는 원자성을 높이는 것이지 전환의 조건이 아니다.**
 
-멈춘 김에 매니저와 agent 사이가 원래 **약한 연결**이라는 것도 같이 본다. ConfigMap 을 게시하고 저쪽이 읽고 ack 를 남기는 것이 전부다. 그게 깨지면 안전망 둘이 받는다.
+매니저와 agent 사이는 ConfigMap을 게시하고 agent가 읽어 ack를 남기는 약한 연결이다. 다만 아래 두 안전망은 **`PAUSE` 실패를 보상하는 장치가 아니다.**
 
 ```text
 ack 가 아예 안 온다        podReclaimTimeout(5m) 이 그 Pod 를 지운다 ([upgrade.md](upgrade.md))
 멈춘 채로 오래 남는다       자가 해제가 스스로 RESUME 한다 (아래)
 ```
 
-**그래서 "이 Pod 가 진짜 멈췄나" 를 wire 로 증명할 필요가 없다.** 안 멈췄으면 유감이고, 아예 응답이 없으면 회수되고, 너무 오래 멈춰 있으면 스스로 푼다 — 세 경우 다 답이 있다.
+**"이 Pod가 진짜 멈췄나"를 wire로 증명하지 않는 것은 의도적인 가용성 선택이다.** `podReclaimTimeout`은 필수 조각 실패 등으로 ack가 없는 Pod를 회수하고, 자가 해제는 실제로 paused인 Pod가 manager를 잃었을 때 푼다. `PAUSE` 자체가 실패한 Pod는 둘의 대상이 아니며, 실패 사실만 `state`에 남기고 전환은 계속한다.
 
 > `SHOW STATE` 로 `paused=yes` 를 확인하고 ack 하자는 안이 나올 수 있다. **B 세션이 `PAUSE` 뒤에서 막히므로 C 세션이 읽어야 하고**(위), 그러면 세션 사이 순서 보장이 새로 필요하다. 얻는 것은 pgbouncer 가 명령을 받고도 무시하는 경우 하나뿐이고, 그것은 `state` 키에 보여 사람이 잡는다.
 
@@ -378,7 +378,7 @@ resume  세대로 부팅   ->  풀 것이 없다.  ack 만 한다
 | `TestAgent_PauseFailureStillAcksApplied` | 같음 |
 | `TestAgent_ReloadFailureAcksNotApplied` | 필수 조각은 완료를 막는다 |
 | `TestAgent_ResumeFailureAcksNotApplied` | 같음 |
-| `TestAgent_BestEffortFailureIsInAck` | 실패가 사실로 담긴다 |
+| `TestAgent_BestEffortFailureIsInState` | 최선 조각 실패는 `ack`가 아니라 `state`에 남는다 |
 | `TestAgent_PauseHoldsItsOwnSession` | A와 B를 합치면 교착한다는 것을 재현·방지 |
 | `TestAgent_ReloadPrecedesKill` | `close_needed`가 세워진 뒤에 끊는다 |
 | `TestAgent_KillTargetsActiveOnly` | **`waiting` client가 살아남는다** |

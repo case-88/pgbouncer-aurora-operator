@@ -271,6 +271,10 @@ func (c *Cache) putRDSPending(cr CRKey, b immediateBox)
 func (c *Cache) completeRDSIfCurrent(cr CRKey, id uint64, r RDSResult)
 func (c *Cache) expireRDSPending(cr CRKey, id uint64, now time.Time)
 
+// 조립이 부른다 — 답을 근거로 쓰면서 그 자리를 비운다.
+// id 가 지금 티켓일 때만 지운다. 그 사이 새 질문이 발급됐으면 건드리지 않는다.
+func (c *Cache) consumeRDSIfCurrent(cr CRKey, id uint64)
+
 // 코디네이터가 부른다 — 워커 정지와 짝이다
 func (c *Cache) dropProbe(key ProbeKey)
 func (c *Cache) dropCR(cr CRKey)
@@ -303,7 +307,7 @@ type cacheView struct {
 
 `Start`와 `Put`이 갈리는 것이 **stall 판정의 전부다.** `StartedAt > ObservedAt`이 *"던졌는데 답이 안 왔다"*이고, 그 간격이 주기를 크게 넘으면 워커가 멈춘 것이다 ([evidence.md](evidence.md)).
 
-### 순번과 checkpoint 를 두지 않는다
+### 소비자가 매 틱 읽으므로 순번이 필요 없다
 
 이전 초안은 엣지마다 순번을 발급하고 control 이 *"여기까지 봤다"* 를 적어, **밀려난 전이가 있는지** 판정하게 했다. **그 프로토콜을 두지 않는다.**
 

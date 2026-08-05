@@ -255,34 +255,43 @@ type Ack struct {
 **넷이 전부이고, 넷 다 판단이 실제로 쓴다.** 늘리려면 *"이 값이 달라지면 매니저가 다르게 행동하는가"* 에 답이 있어야 한다 — 없으면 [`state` 키](agent.md)로 간다.
 ```
 
-### generation 은 게시 단위다 — 조각마다 두지 않는다
+### 게시 하나에 generation 하나
 
 ```text
 generation 8   게시 하나.  "이 payload 를 적용하라" 는 지시 하나
-               그 안에 파일 쓰기 · RELOAD · PAUSE · KILL 이 들어 있다
+               그 안에 필수 조각(파일 쓰기 · RELOAD)과
+               최선 조각(PAUSE · KILL)이 들어 있다
 ```
 
 **조각에 세대를 붙이면 조각 수만큼 세대가 생긴다.** `RELOAD` 도 `KILL` 도 자기 세대를 갖지 않는데 `PAUSE` 만 가질 이유가 없다.
 
+**`RESUME` 은 조각이 아니라 게시다.** 매니저가 창을 닫기로 판단한 뒤에 내는 별도 지시이므로 [자기 generation 을 갖는다](#resume-은-파일을-안-바꾸는-generation-이다).
+
+```text
+generation N     applyMode: pauseReloadResume
+generation N+1   applyMode: resume
+```
+
 **조각별 사실은 `ack` 가 담지 않는다.** 축이 둘이고 **키도 둘이다.**
 
 ```text
-ack.appliedGeneration   그 세대의 절차를 밟았는가       판단 입력
-state                   그중 어느 최선 조각이 실패했나   표시
+ack.appliedGeneration   필수 조각 성공 후 최선 조각을 시도했는가   판단 입력
+state                   그중 어느 최선 조각이 실패했나            표시
 ```
 
 **판단이 쓰는 것과 사람이 보는 것을 같은 키에 담지 않는다.** `ack` 는 바뀌면 reconcile 을 깨우므로([agent.md](agent.md)), 표시 값이 거기 있으면 **판단이 안 쓰는 변화에 틱이 깨어난다.**
 
-### `appliedGeneration` 이 곧 "그 세대의 절차를 밟았다" 이다
+### `appliedGeneration`은 필수 조각의 성공과 최선 조각의 시도를 뜻한다
 
-**필드를 늘려 멈춤을 따로 증명하지 않는다.** 대신 **그 세대를 읽은 Pod 는 부팅이든 아니든 그 절차를 밟는다** ([agent.md](agent.md)).
+**필드를 늘려 실제 멈춤을 따로 증명하지 않는다.** 대신 **그 세대를 읽은 Pod는 부팅이든 아니든 필수 조각을 성공시키고 최선 조각을 시도한다** ([agent.md](agent.md)).
 
 ```text
-suspend 세대 8 을 읽었다  ->  PAUSE 를 보낸다.  부팅 중이어도 보낸다
-                              그다음 8 을 ack 한다
+suspend 세대 8 을 읽었다  ->  설정 파일 쓰기 · RELOAD 성공
+                           ->  PAUSE · KILL 시도. 실패는 state 에 기록
+                           ->  8 을 ack
 ```
 
-**`PAUSE` 는 보내는 순간 접수되므로**(위) 응답을 못 받아도 멈춘 것이고, 실패하는 유일한 경로는 dial 실패다 — 그것은 `state` 에 남는다.
+PgBouncer는 **`PAUSE`를 parse하면 pause 상태를 먼저 설정하고** 기존 transaction·session이 빠질 때까지 응답을 보류한다. agent는 그 응답이나 `SHOW STATE` 확인을 ack 조건으로 삼지 않는다. dial·write·permission·command 오류를 포함한 `PAUSE` 실패는 `state`에 남기되, best-effort 조각이므로 generation 수렴을 막지 않는다.
 
 > 이전 초안은 init marker 가 `appliedGeneration` 을 seed 하게 두어, **파일을 렌더한 것과 절차를 밟은 것이 같은 숫자로 표현됐다.** 그러면 hold 중에 부팅한 Pod 가 멈추지 않고 *"멈췄다"* 고 답한다 ([agent-config.md](agent-config.md)).
 
@@ -300,7 +309,7 @@ suspend 세대 8 을 읽었다  ->  PAUSE 를 보낸다.  부팅 중이어도 �
 
 이전 초안은 `ready`·`applying`·`holding`·`error` 를 실었다. **`agent.md` 와 정면으로 부딪혔고 그쪽이 맞다.**
 
-**매니저는 자기가 어떤 세대를 보냈는지 안다** — suspend 세대에 대한 ack 가 곧 `holding` 이다. 중복이고, 그 이름은 [`SHOW STATE` 가 가져간다](agent.md).
+**매니저는 자기가 어떤 세대를 보냈는지 알지만, suspend 세대의 ack를 실제 `holding` 증명으로 읽지 않는다.** Ack는 필수 조각의 적용과 `PAUSE` 시도까지만 뜻한다. 실제 pause 상태는 [`SHOW STATE`가 표시용으로 가져간다](agent.md).
 
 `error` 는 상태가 아니라 **사실**이다. 무엇이 실패했는지는 `state` 키가 담고, `state: error` 하나로 뭉개면 *"무엇이"* 가 사라진다.
 

@@ -50,7 +50,9 @@
 
 **코디네이터는 여기 있다.** control이 아니다. control이 소유하는 것은 그것이 읽는 **계획 타입**이고, 그래야 import 방향이 한쪽으로 유지된다.
 
-**소스 파일 다섯(`discovery`·`probe`·`bluegreen_metadata`·`rds`·`kube`)은 "무엇을 묻는가"만 안다.** 루프와 정지는 `worker.go`가 공유한다 — 셋이 같은 모양이기 때문이다.
+**`discovery`·`probe`·`bluegreen_metadata` 셋은 "무엇을 묻는가"만 안다.** 루프와 정지는 `worker.go` 가 공유한다 — 셋이 같은 모양이기 때문이다.
+
+**`rds` 와 `kube` 는 그 골격을 쓰지 않는다.** RDS 는 CR 별이 아니라 전역 워커 하나이고([observe-rds.md](observe-rds.md)), kube 는 우리가 루프를 도는 것이 아니라 informer 가 밀어 준다([observe-kube.md](observe-kube.md)).
 
 ## `internal/apply` — 실행
 

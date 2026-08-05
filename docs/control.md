@@ -432,9 +432,16 @@ type StatusWrite struct {
 // CollectFacts 는 다시 얻기 느려 기억해 두는 것이다 ([crd.md](crd.md)).
 // **커서와 수명이 다르다** — 커서는 전환이 끝나면 해제되고 이것은 남는다.
 type CollectFacts struct {
-    LastCompletedDeployment string   // 이미 끝낸 Blue/Green ([state.md](state.md))
-    BlueGreenTargets        []string // green 멤버 목록. 창 중 재시작 대비
-    ApprovedAgentImage      string   // 승인된 campaign 의 대상 이미지 ([upgrade.md](upgrade.md))
+    BlueGreen *BlueGreenCollect // 지금 보고 있는 배포. nil 이면 없다 (아래)
+    LastCompletedDeployment string // 이미 끝낸 Blue/Green ([state.md](state.md))
+    ApprovedAgentImage      string // 승인된 campaign 의 대상 ([upgrade.md](upgrade.md))
+}
+
+// BlueGreenCollect 는 식별자와 목록을 **한 값으로** 든다.
+// 나누면 "이 목록이 어느 배포 것인가" 를 잃는다 ([crd.md](crd.md)).
+type BlueGreenCollect struct {
+    DeploymentIdentifier string
+    TargetMembers        []string
 }
 
 > **RDS 사실은 여기 없다.** 워커가 기동 시 첫 주기를 즉시 발사하므로 재시작 직후 공백이
@@ -470,9 +477,9 @@ const (
 **병합은 틱마다 한 번, runtime 이 부른다.**
 
 ```text
-merged := apply.Merge(cr)                        <- 한 번만 병합한다
-snap   := observe.Assemble(cache, spec, now)   <- 판단이 쓰는 것만 SpecFacts 로
-dec    := control.Decide(snap, now)
+in, spec := apply.Merge(cr)                     <- 한 번만 병합한다. 결과가 둘로 갈린다
+snap     := observe.Assemble(cache, spec, now)  <- 판단이 쓰는 것만 SpecFacts 로
+dec      := control.Decide(snap, now)
 dec.Workload -> apply.ApplyWorkload(in, dec.AgentImage)   <- **같은 병합의 것**
 ```
 
@@ -509,16 +516,22 @@ agent 이미지   upgrade 판정         campaign 중에만        AgentImageOnl
 
 **`Subject` 는 한 종류의 것이 아니다.** 클러스터 전체를 묻는 종류는 비우고, 대상을 가리키는 종류만 채운다. 지금은 `WriterDeleted` 하나가 채우지만 그것은 종류가 셋이라서지 필드의 성질이 아니다.
 
-### 회차는 질문에 없다 — 커서 해제가 우편함을 비운다
+### 회차는 질문에 없다 — 읽는 순간 비운다
 
 같은 질문을 **다른 전환에서** 또 물을 수 있고, `Completed` 가 남아 있으면 옛 답을 이번 답으로 읽는다. RDS fresh 창이 5분이라 시각으로도 안 걸러진다.
 
-**전환이 끝나면 커서가 해제되고**([state.md](state.md)) 그때 그 CR 의 우편함을 `Idle` 로 되돌린다. 다음 전환은 빈 상자에서 시작하므로 **회차를 질문에 실을 이유가 없다.**
+**조립이 그 답을 근거로 쓰면서 상자를 비운다.** 답은 한 번 소비되면 끝이므로 다음 전환은 언제나 빈 상자에서 시작하고, **회차를 질문에 실을 이유가 없다.**
 
 ```text
-전환 A 종료  ->  커서 해제  ->  우편함 Idle
-전환 B 시작  ->  Idle 이니 새로 요구한다
+조립이 Completed 를 읽어 Snapshot 에 넣는다  ->  같은 자리를 Idle 로 되돌린다
+다음에 같은 질문이 필요하면  ->  Idle 이니 새로 요구한다
 ```
+
+**티켓이 그대로일 때만 비운다** ([observe-cache.md](observe-cache.md)의 `consumeRDSIfCurrent`). 읽는 사이 워커가 새 티켓을 발급했으면 그것은 다음 질문의 것이므로 건드리지 않는다.
+
+**커서 해제를 기다리지 않는 이유는 소비 시점이 더 이르기 때문이다.** 커서가 열려 있는 동안에도 같은 질문을 다시 물을 수 있고, 그때 옛 답이 남아 있으면 안 된다.
+
+> **재시작 경계가 없다.** 우편함은 메모리에 있어 프로세스와 함께 사라진다 — *"비우기 전에 죽으면"* 이라는 자리가 아예 없다.
 
 **커서 없는 질문은 애초에 회차가 없다.** zone aware 가 묻는 새 멤버의 AZ 는 전환과 무관하다.
 

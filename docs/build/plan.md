@@ -135,7 +135,7 @@
 
 **그리고 더 큰 것이 같이 나왔다.** control 쪽 문서가 observe 소유 타입 아홉을 쓰고 있었다(`Lane`·`Coordinate`·`Edge`·`RDSInstance` 등). control 은 observe 를 import 할 수 없으므로 **컴파일이 안 되는 상태**였다. 축은 control 로 옮기고, 구조체는 control 이 자기 좁은 쌍둥이(`EdgeFacts`·`InstanceFacts`·`ClusterFacts`·`BlueGreenDeploymentFacts`)를 갖게 했다 — [control.md](../control.md)의 *"무엇을 버리는가"* 표가 그것을 이미 요구하고 있었다.
 
-**설계 배치가 끝났다.** `docGoPending` 은 비었고, 참조만 되고 정의가 없는 타입도 없다. 미확정 둘은 각각 B-03 · B-16 이 가져간다.
+**설계 배치가 끝났다.** `docGoPending` 은 비었고, 참조만 되고 정의가 없는 타입도 없다. 남은 미확정은 **Blue/Green 운영 표시의 `Reason` 의미** 하나이고 B-16 이 가져간다 ([bluegreen.md](../bluegreen.md)).
 
 ### D-19 가 바꾼 것
 

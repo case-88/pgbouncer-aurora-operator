@@ -139,8 +139,6 @@ type Phase struct {
 func (c Cursor) precedes(next Cursor) bool
 ```
 
-**커서를 해제할 때 그 CR 의 RDS 우편함을 `Idle` 로 되돌린다.** 그것이 회차 구분이다 — 다음 전환이 옛 답을 자기 답으로 읽지 않는다 ([control.md](control.md)).
-
 **`Publishes` 가 취소 가능 여부를 정한다.** 게시한 phase 를 취소하면 **활성 설정은 바뀌었는데 그것을 마무리할 커서가 사라진다** ([state.md](state.md)).
 
 ## 전환별 phase 목록
@@ -259,31 +257,41 @@ type at struct {
     Step       Step
 }
 
+const (
+    W = TransitionWriter
+    B = TransitionBlueGreen
+    S = StepStarted
+    D = StepDone
+)
+
 var allowed = map[[2]at]bool{
     // WriterChange
-    {{Writer, "Switch", Started}, {Writer, "Switch", Done}}:    true,
-    {{Writer, "Switch", Done}, {Writer, "Settle", Started}}:    true,
-    {{Writer, "Settle", Started}, {Writer, "Settle", Done}}:    true,
+    {{W, "Switch", S}, {W, "Switch", D}}:    true,
+    {{W, "Switch", D}, {W, "Settle", S}}:    true,
+    {{W, "Settle", S}, {W, "Settle", D}}:    true,
 
     // BlueGreen — Confirm 과 Suspect 는 Started 뿐이다. 배타적이라 서로 오가지 않는다
-    {{BG, "Confirm", Started}, {BG, "Switch", Started}}:        true,
-    {{BG, "Suspect", Started}, {BG, "Switch", Started}}:        true,
-    {{BG, "Switch", Started}, {BG, "Switch", Done}}:            true,
-    {{BG, "Switch", Done}, {BG, "Resume", Started}}:            true, // 두방
-    {{BG, "Switch", Done}, {BG, "Settle", Started}}:            true, // 한방 — Ord 를 건너뛴다
-    {{BG, "Resume", Started}, {BG, "Resume", Done}}:            true,
-    {{BG, "Resume", Done}, {BG, "Settle", Started}}:            true,
-    {{BG, "Settle", Started}, {BG, "Settle", Done}}:            true,
+    {{B, "Confirm", S}, {B, "Switch", S}}:   true,
+    {{B, "Suspect", S}, {B, "Switch", S}}:   true,
+    {{B, "Switch", S}, {B, "Switch", D}}:    true,
+    {{B, "Switch", D}, {B, "Resume", S}}:    true, // 두방
+    {{B, "Switch", D}, {B, "Settle", S}}:    true, // 한방 — Ord 를 건너뛴다
+    {{B, "Resume", S}, {B, "Resume", D}}:    true,
+    {{B, "Resume", D}, {B, "Settle", S}}:    true,
+    {{B, "Settle", S}, {B, "Settle", D}}:    true,
 
     // 강제 탈출 — 만료와 FAILED 가 쓴다 ([bluegreen.md](bluegreen.md))
-    {{BG, "Switch", Started}, {BG, "Resume", Started}}:         true, // RESUME 을 먼저 강제한다
-    {{BG, "Resume", Started}, {BG, "Settle", Started}}:         true, // ack 를 안 기다리고 강행
+    {{B, "Switch", S}, {B, "Resume", S}}:    true, // 두방 — RESUME 을 먼저 강제한다
+    {{B, "Resume", S}, {B, "Settle", S}}:    true, // 두방 — ack 를 안 기다리고 강행
+    {{B, "Switch", S}, {B, "Settle", S}}:    true, // **한방 — Resume 이 없으므로 직행한다**
 }
 ```
 
 **`Transition` 이 키에 있어야 한다.** `Switch` 와 `Settle` 이 두 전환에 다 있고 뜻이 다르므로(위), 이름과 step 만으로 키를 잡으면 **`WriterChange/Switch` 다음에 `BlueGreen/Settle` 로 가는 전이가 허용된다.**
 
-**목록이 커지면 그것이 전환이 복잡해졌다는 신호다.** 지금은 전환 둘에 열 몇 개다.
+**한방의 강제 탈출이 직행인 이유**는 그 경로에 `Resume` phase 가 없기 때문이다 ([bluegreen.md](bluegreen.md)). 두방이 쓰는 `Switch/Started → Resume/Started` 를 한방에도 태우면 *"한방에는 `Resume` 이 없다"* 가 깨진다 — **없는 단계를 빈 채로 통과시키는 것보다 쌍 하나를 더 두는 편이 작다.**
+
+**목록이 커지면 그것이 전환이 복잡해졌다는 신호다.** 지금은 전환 둘에 열넷이다.
 
 ---
 
@@ -307,7 +315,8 @@ var allowed = map[[2]at]bool{
 | `TestCursor_OnlyAllowedTransitions` | 목록에 없는 전이를 거부 |
 | `TestCursor_AllowedPairsAreTransitionScoped` | 한 전환의 `Switch` 에서 다른 전환의 phase 로 못 간다 |
 | `TestCursor_ConfirmAndSuspectShareOrd` | 둘 사이 전이가 없다 |
-| `TestCursor_OneShotSkipsResume` | `Switch/Done → Settle/Started` 가 허용된다 |
+| `TestCursor_OneShotSkipsResume` | 정상 한방 — `Switch/Done → Settle/Started` |
+| `TestCursor_OneShotTimeoutGoesDirect` | 만료 한방 — `Switch/Started → Settle/Started` |
 | `TestCursor_SinceSurvivesRestart` | 단계 대기 시계가 리셋되지 않는다 |
 | `TestCursor_OpenedAtSurvivesPhaseAdvance` | 전체 예산 시계는 phase 가 전진해도 그대로다 |
 | `TestCursor_ReceiptReplaysExactPayload` | 게시 직전에 죽어도 같은 것을 다시 쓴다 |

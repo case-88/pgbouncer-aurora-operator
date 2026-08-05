@@ -50,6 +50,17 @@ upgradeWindow 있음        startup 에서는 점검만 하고 시작하지 않�
 다르거나 값이 없다                        ->  drift 다.  다음 창까지 안 건드린다
 ```
 
+**campaign 이 수렴하면 지운다.** 남겨 두면 그 값이 영구 통행증이 된다.
+
+```text
+campaign X 가 전 역할 수렴  ->  approvedAgentImage 를 비운다
+
+비우지 않으면
+   나중에 한 역할이 손으로 X 로 바뀐다
+   -> "부분 이미지 == approvedAgentImage" 가 참이 된다
+   -> 끝난 campaign 의 연장으로 읽고 창 밖에서 나머지를 롤아웃한다
+```
+
 **커서가 아니라 collect 인 이유는 수명이다.** campaign 은 커서를 갖지 않고([아래](#campaign-은-커서를-갖지-않는다)) 관측으로 복원하는데, **승인 사실만은 관측에 없다.**
 
 **나중에 추가된 CR 은 synthetic startup 을 받지 않는다.** 받으면 CR 을 하나 만들 때마다 그 CR 의 agent 가 즉시 교체되고, 그것은 사용자가 요청한 적 없는 재시작이다.
@@ -77,10 +88,11 @@ agent 가 게시를 받고도 ack 하지 않으면 그 Pod 는 수렴하지 못�
 
 ```text
 serving(비삭제) Pod 중 자기 역할의 게시 generation 을 ack 하지 않은 것
-  ack 없음 · 옛 generation · error ack
+  ack 없음 · 옛 generation
 
 suspend 세대의 ack 는 수렴이다 — 건드리지 않는다
-  막힌 PAUSE 는 그 자체로 비수렴이라 따로 표현된다
+  PAUSE 실패도 best-effort 실패이므로 수렴이다
+  실패 사실은 state 에 남고 회수 조건으로 쓰지 않는다
 ```
 
 ### 시계는 둘 중 늦은 쪽부터 잰다

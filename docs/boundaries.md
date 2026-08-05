@@ -183,7 +183,7 @@ UID 확인        판단하는 사이 CR 이 지워졌다 다시 만들어졌으
 // 병합·검증. 한 틱에 한 번. 결과가 둘로 갈린다
 func Merge(cr *v1alpha1.PgBouncerAurora) (RenderInput, control.SpecFacts, error)
 
-func ApplyWorkload(in RenderInput, images map[contract.Role]AgentImages) error
+func ApplyWorkload(in RenderInput, images map[contract.Role]control.AgentImages) error
 ```
 
 ```text

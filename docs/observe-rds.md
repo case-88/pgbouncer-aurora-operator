@@ -258,11 +258,20 @@ type immediateBox struct {
 ```go
 // RDSWorker 는 대장 4번의 중앙 워커다. 전역 하나이고 CR 별이 아니다.
 type RDSWorker struct {
+    api    RDSAPI
     cache  *Cache
+    cfg    RDSConfig
     bucket *tokenBucket // 전역 하나. 충전율은 --rds-api-per-second
 
     // 비행 중인 호출. 상한이 있어야 100ms 틱이 goroutine 을 무한히 만들지 않는다.
     inflight chan struct{}
+    wg       sync.WaitGroup // Stop 이 이것을 기다린다 (아래)
+
+    cancel context.CancelFunc // Run 이 채우고 Stop 이 부른다
+
+    mu       sync.Mutex        // 아래 둘만 지킨다. 뜨거운 경로가 아니다
+    managed  map[CRKey]string  // 도는 CR -> 그 클러스터 식별자
+    ticketID uint64            // 발급 일련번호. 0 은 "없음" 이다
 }
 
 // RDSResult 는 호출 하나의 결과다. 성공·타임아웃·실패 셋 다 여기로 온다 —
@@ -308,16 +317,19 @@ type RDSConfig struct {
 }
 ```
 
-#### 종료는 날아가던 답을 버린다
+#### `Stop` 은 취소하고 기다린다
 
 ```text
-Stop()  ->  ctx 취소.  즉시 돌아온다
-날아가던 호출  ->  ctx 로 끊긴다.  답이 와도 캐시에 안 닿는다
+Stop()  ->  ctx 취소  ->  날아가던 호출이 끊긴다  ->  그 goroutine 들이 끝나기를 기다린다
 ```
 
-**기다려서 얻을 것이 없다.** 우편함은 메모리에 있고 재시작하면 사라지므로, 답을 받아 넣어 봐야 다음 프로세스가 못 본다 — **다시 뜨면 빈 상자에서 다시 묻는다.**
+**돌아온 뒤에는 이 워커가 캐시를 더 쓰지 않는다.** 다른 워커와 같은 계약이다 ([observe-worker.md](observe-worker.md)).
 
-**그런데 기다리면 종료가 `--rds-api-timeout` 만큼 늦는다.** 그 시간은 watch 를 닫고 마지막 status 를 쓰는 데 써야 하고, 그쪽은 내구 상태라 실제로 손해가 난다.
+**즉시 돌아오면 그 보장이 사라진다.** *"답이 필요 없다"* 와 *"goroutine 이 끝났다"* 는 다른 말이고, 앞의 것만으로 뒤의 것을 대신할 수 없다 — 살아 있는 goroutine 은 이미 지운 슬롯에 쓸 수 있다.
+
+**늦어 봐야 `--rds-api-timeout` 하나다.** 호출마다 그 데드라인이 걸려 있으므로 취소가 안 먹어도 그 안에 끝난다.
+
+> `errgroup.Wait` 도 Go 의 pipeline 관례도 취소와 대기를 나누지 않는다. 나눠야 할 만큼 종료가 급하면 `Stop` 과 `Wait` 를 **두 메소드로** 두어야지, 한 메소드가 두 뜻을 갖게 하면 안 된다.
 
 #### 만료도 티켓으로 가른다
 

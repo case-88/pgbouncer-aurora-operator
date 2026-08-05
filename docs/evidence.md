@@ -94,7 +94,7 @@ RDS              5m    + 1.5s + 1s  =  5m 2.5s    <- --rds-api-timeout
 
 ### RDS immediate 을 요구한 판정은 티켓이 소멸할 때까지 기다린다
 
-**RDS 캐시는 전역 슬롯 하나이고 periodic 과 immediate 이 같은 자리에 쓴다.** 위 창이 5분이라, 그냥 두면 **한참 전 periodic 답이 fresh 로 읽힌다** — 아직 오지도 않은 immediate 대신에.
+**periodic 과 immediate 은 CR 별로 다른 자리에 산다** ([observe-rds.md](observe-rds.md)). 그래도 우편함을 봐야 하는 이유는 **위 창이 5분**이라, 그냥 두면 **한참 전 periodic 답이 fresh 로 읽히기** 때문이다 — 아직 오지도 않은 immediate 대신에.
 
 **티켓이 그 자리를 없앤다** ([observe-rds.md](observe-rds.md)).
 
@@ -107,7 +107,7 @@ Completed 인데 Query 가 다르다 ->  내 질문이 아니다.  새로 요구
 
 **`Query` 가 같은지로 가른다.** 상태 하나로는 *"누구의 답인가"* 를 답할 수 없고, 시각으로 가르면 RDS fresh 창이 5분이라 옛 답이 통과한다.
 
-**전환이 끝나면 우편함이 비워진다.** 그래서 옛 회차의 답이 다음 전환에 남지 않고, 질문에 회차를 실을 필요가 없다 ([control.md](control.md)).
+**답은 읽는 순간 비워진다.** 그래서 옛 답이 다음 질문에 남지 않고, 질문에 회차를 실을 필요가 없다 ([control.md](control.md)).
 
 **periodic 과 섞이지 않는다.** immediate 이 답한 것은 상자에 있고, periodic 의 전체 그림은 `RDSFacts` 에 그대로 있다 — **immediate 은 API 하나만 부르므로 전체를 덮으면 나머지가 사라진다** ([observe-rds.md](observe-rds.md)).
 
@@ -303,7 +303,7 @@ monitor 가 A 에게 직접 물어 InRecovery=true 를 들고 있다  (fresh 할
 | `TestEvidence_PendingBlocksRDSEvidence` | `Pending` 이면 periodic 의 옛 답을 근거로 안 쓴다 |
 | `TestEvidence_PendingDoesNotBlockOtherEvidence` | RDS 를 기다리는 동안 프로브 근거로 전진한다 |
 | `TestEvidence_CompletedOtherQueryIsNotEvidence` | 다른 질문의 답을 내 답으로 안 읽는다 |
-| `TestEvidence_CursorReleaseClearsMailbox` | 전환이 끝나면 우편함이 `Idle` 로 돌아간다 |
-| `TestEvidence_NextTransitionReasksSameQuestion` | 빈 상자에서 시작하므로 같은 질문을 다시 묻는다 |
+| `TestEvidence_ConsumingAnswerClearsMailbox` | 답을 근거로 쓰면 그 자리가 `Idle` 로 돌아간다 |
+| `TestEvidence_ReasksAfterConsume` | 소비한 뒤 같은 질문이 필요하면 다시 묻는다 |
 | `TestEvidence_MissingWithinGraceStaysProbed` | 유예 안이면 계획에서 안 뺀다 |
 | `TestEvidence_MissingGateDropsTarget` | 둘 다 넘기면 계획에서 뺀다 |

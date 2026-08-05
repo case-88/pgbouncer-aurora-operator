@@ -584,7 +584,7 @@ SWITCHOVER_IN_PROGRESS   실제로 진행 중이다
 | `Confirm/Started` **(함수 있을 때)** | 메타데이터 `INITIATED`                                                                               | 확인 시각 · 근거                              | **없음 — 고속으로만 올린다**                 |
 | `Suspect/Started` **(함수 없을 때)** | 메타데이터를 못 씀 AND blue writer `read_only=true` 관측                                                  | 의심 시각 · 근거                              | **없음 — 아무것도 게시하지 않는다**             |
 | `Switch/Started`                | (메타데이터 `IN_PROGRESS` **OR** `Suspect` 확정) AND 현재 게시 중인 호스트가 blue 다. `Confirm` 을 거쳤으면 그 커서에서 전진한다 | 대상 green 좌표 · 게시 generation · **한방 여부** | 아래 — **한방/두방으로 갈린다**               |
-| `Switch/Done`                   | `Switch/Started` 게시 generation에 **agent ack 수렴**                                                | 수렴한 generation                          | 없음                                 |
+| `Switch/Done`                   | `Switch/Started` 게시 generation에 **agent ack 수렴** — 필수 조각 성공과 `PAUSE` 시도이며 실제 holding 증명은 아니다 | 수렴한 generation                          | 없음                                 |
 | `Resume/Started` **(두방만)**      | `Switch` 완료 AND (**green writer 쓰기 개방 관측** **OR** 메타데이터 `POST` **OR** `switchResumeTimeout` 만료) | 게시 generation                           | **`RESUME`**                       |
 | `Resume/Done` **(두방만)**         | `Resume/Started` 게시 generation에 ack 수렴 AND Reader도 한방 Generation ack 수렴                         | 수렴한 generation                          | 없음                                 |
 | `Settle/Started`                | **역할 적용 완료**(아래) AND **클러스터 writer·reader 엔드포인트에 1차 점프 대상 green IP 출현**                         | 표준명 좌표 · 게시 generation                  | **`RELOAD`만 —** **`PAUSE`** **없음** |
@@ -667,7 +667,7 @@ writer·reader 엔드포인트 각각에서 **1차 점프 때 게시했던 바�
 
 **`dropBlueConnections`는 갈래를 정하지 않는다.** host를 바꾼 뒤 blue를 붙든 client를 끊을지만 정한다. 끄면 그 client는 자기 연결이 끝날 때까지 blue를 붙든다 — **blue는 아직 살아 있으므로 오류는 아니고 수렴이 늦을 뿐이다.** 그래서 `pool_mode`로 분기하지 않는다.
 
-**`suspend`가 하는 일**은 전환 동안 쓰기를 멈춰 그 사이 요청을 큐에 담는 것이다. 끊기지 않고 새 host로 나가므로 logical replication catch-up이 짧아진다. 대가는 그 구간의 지연이다.
+**`suspend`의 목적**은 전환 동안 쓰기를 멈춰 그 사이 요청을 큐에 담는 것이다. 성공하면 요청이 끊기지 않고 새 host로 나가므로 logical replication catch-up 구간을 넘길 수 있다. 다만 `PAUSE`는 best-effort라 실패해도 전환을 막지 않으며, 그 경우 이 원자성 이점은 잃는다.
 
 **`RESUME`은 별도 세대로 온다.** green writer가 열렸는지는 매니저만 알기 때문이고, 그래서 `Resume` phase가 따로 있다.
 
@@ -707,7 +707,7 @@ writer·reader 엔드포인트 각각에서 **1차 점프 때 게시했던 바�
 
 **`KILL`** **여부는 한방에서도 사용자 선택이다.** `dropBlueConnections`가 정하고 한방 전용 예외는 없다.
 
-> **`Switch/Done`은 이 프로젝트에서 유일하게 "걸어 놓은 상태"다.** `PAUSE`가 실제로 실행된 두방 경로만 그렇다 — `RESUME`을 미룬 채 커밋하므로 그 지점에서 커서를 버리면 PgBouncer가 멈춘 채 남는다. **한방은** **`PAUSE`를 걸지 않으므로 이 위험이 없다.** *"모든 step 경계는 버려도 안전하다"*([writer.md](writer.md))의 유일한 예외이며, **만료되어도** **`RESUME`은 반드시 나가야 한다.**
+> **`Switch/Done`은 이 프로젝트에서 유일하게 `PAUSE`가 걸렸을 가능성을 보존해야 하는 상태다.** Ack는 실제 holding을 증명하지 않지만, 일부 또는 전부가 paused일 수 있다. 따라서 두방 경로는 성공 여부와 무관하게 `RESUME`을 반드시 내보낸 뒤 커서를 해제한다. **한방은** `PAUSE`를 시도하지 않으므로 이 회수 의무가 없다. *"모든 step 경계는 버려도 안전하다"*([writer.md](writer.md))의 유일한 예외다.
 
 ***
 
@@ -793,7 +793,7 @@ AWS JDBC/Python wrapper가 기본 3분을 쓴다. 우리 기본값은 `2m`이다
 
 **`Settle`** **강행은 health 게이트를 건너뛴다.** 관측을 믿을 수 없어 닫는 것이므로, 그 관측으로 healthy를 기다리면 영원히 끝나지 않는다. 표준 엔드포인트 이름은 DNS가 결국 옳은 곳을 가리키므로 **모르는 채로 이름에 맡기는 것이 IP를 붙들고 있는 것보다 안전하다.**
 
-### 연장하지 않는다
+### `switchTimeout` 은 고정이다
 
 **`switchTimeout`을 도입한 이유가 연장을 없애는 것이다.** 상태를 보고 창을 늘리는 경로를 두면 \*"닫히지 않을 수 있는 창"\*이 되고, 그러면 이 예산이 막으려던 유일한 실패가 되살아난다.
 
@@ -836,7 +836,7 @@ AWS JDBC/Python wrapper가 기본 3분을 쓴다. 우리 기본값은 `2m`이다
 
 **종료 규칙은 만료와 같다** — `RESUME`이 먼저 나가고, 게시의 ack 수렴은 기다리지 않는다.
 
-### 별도 롤백 절차는 없다
+### 되돌리는 것도 게시 하나다
 
 되돌림은 **커서를 해제하는 것**이다. 해제하면 정상 계산이 다시 blue를 가리키고 같은 수렴 루프가 되돌린다 — 최신 사실이 이긴다. 롤백 전용 게시를 만들지 않는다.
 
@@ -934,9 +934,23 @@ RDS 가 알려 주는 `MISSING_SOURCE`·`MISSING_TARGET` 은 **비대칭이 있�
 
 ### 설계 확정 전에 정할 것
 
-|                    | 무엇이 갈리나                                                                                                                                                                                                                     |
-| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **운영 표시**                | phase·step · 무엇이 방아쇠였나(메타데이터/RDS/원본 잠김/green writable) · writer·reader 메소드 · 한방/두방 · IP인가 이름인가 · 강제 `Resume`·`Settle` · `FAILED` 복귀 · agent 자가 해제 · TLS 강등과 복원 · 메타데이터 오류. **CRD 모양은 다른 문서가 갖되 B/G 고유 Reason의 의미는 여기가 갖는다** |
+**무엇을 보여 줄지는 정해졌다** — 아래가 어디로 나가는지 전부 자리가 있다 ([crd.md](crd.md)).
+
+```text
+phase · step                    status.transition
+무엇이 방아쇠였나                 phase 이름이 답한다 — Confirm 이면 메타데이터, Suspect 이면 원본 잠김
+writer · reader 메소드            Receipt.Mode
+한방/두방                        BlueGreenCursor.OneShot
+IP 인가 이름인가                  BlueGreenCursor.TargetWriter 의 좌표
+강제 Resume · Settle · FAILED    Cursor.Exit
+agent 자가 해제                  report.SelfResumed + Ready 의 Reason
+TLS 강등과 복원                  Receipt.ServerTLSMode
+메타데이터 오류                   report.metadata.bluegreen.metadataFunction
+```
+
+|                    | 무엇이 갈리나                                                                                     |
+| ------------------ | ------------------------------------------------------------------------------------------- |
+| **B/G 고유 `Reason`** | 위 사실들을 condition 의 `Reason` 으로 얼마나 올릴 것인가. 지금 올린 것은 `SelfResumed` 하나다 — 나머지는 `report` 에만 있어 알림을 걸 수 없다. **B-16 이 가져간다** |
 
 ***
 
@@ -954,7 +968,8 @@ RDS 가 알려 주는 `MISSING_SOURCE`·`MISSING_TARGET` 은 **비대칭이 있�
 | `TestBlueGreen_SecondJumpRechoosesFromMap`             | 2차는 그때의 healthy 에서 다시 고른다 |
 | `TestBlueGreen_UsesIPNotName`                          | 좌표는 IP가 기본              |
 | `TestBlueGreen_FallsBackToNameWhenIPUnreachable`       | IP 폴백                   |
-| `TestBlueGreen_TwoShotHoldsUntilGreenWritable`         | 두방 경로                   |
+| `TestBlueGreen_TwoShotDefersResumeUntilGreenWritable` | 두방은 green 개방 또는 timeout까지 `RESUME` 게시를 미룬다 |
+| `TestBlueGreen_PauseFailureDoesNotBlockSwitch`        | `PAUSE` 실패는 표시만 남기고 `Switch` 수렴을 막지 않는다 |
 | `TestBlueGreen_OneShotSkipsPause`                      | 한방은 `PAUSE`를 걸지 않는다     |
 | `TestBlueGreen_OneShotIgnoresSuspendOption`            | 이미 끝난 전환에 멈출 쓰기가 없다     |
 | `TestBlueGreen_OneShotDecidedAtSwitchEntry`            | 한방 판정은 진입 시점의 관측이다      |
