@@ -51,7 +51,7 @@ discovery 결과 + Missing 누적  ──▶  정제가 missing 게이트를 센
 type Coordinator struct {
     cr    CRKey   // 담당하는 CR. 만들 때 정해지고 바뀌지 않는다
     cache *Cache  // 전역 하나를 공유한다
-    dial  Dialer  // 접속 정보 -> 연결. 워커에게 넘긴다 (아래)
+    dial  Dialer  // 접속 정보 -> 연결. 워커에게 넘길 뿐 자기가 쓰지 않는다
 
     // 지금 돌고 있는 워커 전부. 계획과 이것을 diff 하는 것이 Sync 다.
     discovery         map[control.Lane]*worker[DiscoveryEntry]  // lane 당 하나. 각자 연결 둘
@@ -62,26 +62,9 @@ type Coordinator struct {
 }
 
 func NewCoordinator(cr CRKey, cache *Cache, dial Dialer) *Coordinator
-
-// Dialer 는 접속 정보 하나로 연결 하나를 연다. 워커가 그것을 소유한다.
-// 재연결도 여기로 다시 온다 — 워커는 어떻게 여는지 모른다.
-//
-// `DialTarget` 과 `AuthRef` 는 control 이 소유한다 ([control.md](control.md)) —
-// 계획에 실려 나오는 값이므로 여기 두면 control 이 observe 를 import 해야 한다.
-type Dialer interface {
-    Dial(ctx context.Context, target control.DialTarget) (Conn, error)
-}
-
-// Conn 은 소스가 쿼리를 던지는 대상이다. 워커가 수명을 관리한다.
-// pgx 를 그대로 노출하지 않는 이유는 워커 루프 전체를 fake 연결로 테스트하기
-// 위해서다 — 수명 만료·backoff·재연결 직후 즉시 관측은 전부 워커의 규칙이고,
-// 그것을 실제 Aurora 없이 잠글 수 있어야 한다 ([observe-worker.md](observe-worker.md)).
-type Conn interface {
-    Query(ctx context.Context, sql string, args ...any) (Rows, error)
-    IsClosed() bool // 왕복이 없다. 이것이 참이면 워커가 다시 연다
-    Close() error
-}
 ```
+
+**`Dialer` 와 `Conn` 은 [observe-worker.md](observe-worker.md)가 갖는다.** 코디네이터는 받아서 넘기기만 하고 자기가 열지도 쓰지도 않는다.
 
 ### 왜 전역 하나가 아니라 CR별인가
 

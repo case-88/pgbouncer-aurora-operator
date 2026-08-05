@@ -172,7 +172,40 @@ failover  ->  writer 가 재시작  ->  우리 연결이 끊긴다
 
 **드라이버는 주지 않는다.** `pgx.Conn` 의 `Connect` 는 한 번 시도하고 끝이고 재연결 개념이 없다. `pgconn` 의 fallback 은 **호스트 후보를 순회**하는 것이지 재시도가 아니다. `pgxpool` 의 `MaxConnLifetimeJitter` 는 **수명 만료 지터**이지 backoff 가 아니다.
 
-**그래서 우리가 구현하고, 우리가 구현하므로 인터페이스 뒤에 둔다.** pgx 를 무는 곳은 `Dialer` 하나뿐이다.
+**그래서 우리가 구현하고, 우리가 구현하므로 인터페이스 뒤에 둔다.**
+
+```go
+// Dialer 는 접속 정보 하나로 연결 하나를 연다. 워커가 그것을 소유한다.
+// 재연결도 여기로 다시 온다 — 워커는 어떻게 여는지 모른다.
+//
+// `DialTarget` 과 `AuthRef` 는 control 이 소유한다 ([control.md](control.md)) —
+// 계획에 실려 나오는 값이므로 여기 두면 control 이 observe 를 import 해야 한다.
+type Dialer interface {
+    Dial(ctx context.Context, target control.DialTarget) (Conn, error)
+}
+
+// Conn 은 소스가 쿼리를 던지는 대상이다. 워커가 수명을 관리한다.
+// pgx 를 그대로 노출하지 않는 이유는 워커 루프 전체를 fake 연결로 테스트하기
+// 위해서다 — 수명 만료·backoff·재연결 직후 즉시 관측은 전부 워커의 규칙이고,
+// 그것을 실제 Aurora 없이 잠글 수 있어야 한다 (아래).
+type Conn interface {
+    Query(ctx context.Context, sql string, args ...any) (Rows, error)
+    IsClosed() bool // 왕복이 없다. 이것이 참이면 워커가 다시 연다
+    Close() error
+}
+```
+
+**`pgx` 를 무는 곳은 `postgres.go` 하나다** ([map.md](map.md)). 다른 파일에 그 import 가 생기면 **연결을 여는 규칙이 둘이 된 것**이고, diff 에 보인다 (E3).
+
+`DialTarget` 이 든 것을 드라이버 설정으로 옮기는 일도 전부 거기다.
+
+```text
+TLS      TLSMode -> pgx 의 sslmode.  CA 는 PGSSLROOTCERT 로 준다
+자격     AuthRef -> 마운트된 Secret 에서 읽어 붙인다
+타임아웃  --postgres-timeout 을 ctx 와 드라이버 양쪽에 건다 (아래)
+```
+
+**이것들은 "어떻게 여는가" 이지 "무엇을 묻는가" 가 아니다.** 소스 문서에 흩어 두면 소스마다 조금씩 다르게 열게 된다.
 
 **풀을 쓰지 않는 이유도 여기 있다.** `pgxpool` 을 쓰면 연결을 우리가 아니라 풀이 소유하고, *"지금 이 연결이 언제 열렸나"* 를 우리가 모른다 — 수명과 재연결 시점이 우리 판정에 걸려 있는데 그것을 남에게 맡기게 된다.
 

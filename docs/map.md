@@ -39,6 +39,7 @@
 |---|---|---|
 | `cache.go` *(예정)* | 스토어 다섯과 슬롯. 갱신자 하나 규칙 | [observe-cache.md](observe-cache.md) |
 | `worker.go` *(예정)* | 워커 골격 — 연결 수명·주기·정지 | [observe-worker.md](observe-worker.md) |
+| `postgres.go` *(예정)* | `Dialer` · `Conn` — **`pgx` 를 무는 유일한 곳.** TLS·자격·타임아웃을 드라이버 설정으로 옮긴다 | [observe-worker.md](observe-worker.md) |
 | `discovery.go` *(예정)* | SQL discovery 소스 · writer 판정 · host 조합 | [observe-discovery.md](observe-discovery.md) |
 | `probe.go` *(예정)* | monitor 프로브 소스 · 엣지와 레벨 | [observe-probe.md](observe-probe.md) |
 | `bluegreen_metadata.go` *(예정)* | **Blue/Green** 메타데이터 함수 소스 | [observe-bluegreen-metadata.md](observe-bluegreen-metadata.md) |
