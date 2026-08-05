@@ -174,16 +174,19 @@ green 이 blue 와 같은 포트라는 보장이 없으므로, 조합한 host �
 
 **`server_id`** **자체를 host로 쓰지 않는다.** 도메인을 붙여 조합한다. `Endpoints` 맵이 그 조합의 결과이며, 목록을 만드는 쪽은 이 맵을 쓴다.
 
-### RDS 가 주는 엔드포인트를 안 쓰는 이유는 주기다
+### 인스턴스 엔드포인트는 언제나 여기서 만든다
 
-`DescribeDBInstances` 가 `Endpoint.Address` 를 그대로 준다 ([observe-rds.md](observe-rds.md)). 그런데 **그쪽은 5분 주기다.**
+`DescribeDBInstances` 도 `Endpoint.Address` 를 준다 ([observe-rds.md](observe-rds.md)). 그런데 **좌표를 만들 수 있는 경로가 셋이다.**
 
 ```text
-discovery   3s    새 멤버가 뜨면 그 틱에 backend host 를 만들어야 한다
-RDS         5m    같은 값을 주지만 최악 5분 늦다
+SQL discovery              server_id + endpointDomain
+Blue/Green 메타데이터 함수   target 클러스터 엔드포인트
+RDS API                    Endpoint.Address
 ```
 
-**failover 나 Blue/Green 창은 초 단위로 돈다.** 거기서 host 하나를 5분 기다리면 그 멤버는 창이 닫힐 때까지 목록에 못 들어온다.
+**셋이 만든 값이 서로 다르면 같은 인스턴스가 다른 이름으로 목록에 들어온다.** 어느 경로가 답했는지에 따라 backend 가 달라지고, 그 차이는 재현되지 않는다.
+
+**그래서 인스턴스 엔드포인트는 SQL discovery 하나가 만든다.** 다른 둘은 **클러스터 엔드포인트**를 준다 — 거기 붙어서 멤버를 알아내는 것이 discovery 의 일이고, 인스턴스 좌표는 그 결과다 ([bluegreen.md](bluegreen.md)의 사슬 ①②③).
 
 **조합이 안전한 이유는 `endpointDomain` 을 우리가 짓지 않기 때문이다** — 붙어 있는 클러스터 엔드포인트에서 잘라 낸 접미사다. 그 이름으로 지금 실제로 연결이 되어 있으므로 도메인 부분은 관측된 사실이고, 앞에 붙는 것은 `aurora_replica_status()` 가 준 `server_id` 다. **양쪽 다 관측이고 우리가 만든 문자열이 아니다.**
 
