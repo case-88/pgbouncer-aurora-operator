@@ -141,7 +141,6 @@
 | [control.md](control.md) | 설계 | 틱 하나가 무엇을 받아 무엇을 내놓는가? | 리팩터링 시 |
 | [decisions/](decisions/README.md)`NNNN-*.md` | ADR | 왜 그렇게 정했는가? | **영구, 수정 금지** |
 | [build/plan.md](build/plan.md) | 작업 | 다음에 무엇을 짜고, 배치를 언제 열고 닫는가? | 끝나면 삭제 |
-| [build/design-audit-2026-08-04.md](build/design-audit-2026-08-04.md) | 작업 | 1차 설계 문서가 구현 가능한 하나의 계약으로 닫혔는가? | findings를 닫으면 삭제 |
 
 ### 나중에 생길 것
 
