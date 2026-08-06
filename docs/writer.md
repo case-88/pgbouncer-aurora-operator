@@ -75,7 +75,11 @@ w1 회복 후  writer=[r1]   reader=[w1, r2]    ← 여기서 한 번 스왑
 
 주도권 계층은 [ADR 0015](decisions/0015-judgment-has-a-priority.md)가 소유한다. 그 판정은 **시나리오 밖**에서 내려오므로 `writer.go`가 `reader.go`를 알지 않는다.
 
-창 동안 `reader.go`는 자기 판단으로 reader 목록을 **줄이지** 못한다. 그러지 않으면 승격된 인스턴스를 즉시 빼서, 이 시나리오가 막으려는 축소를 그대로 일으킨다. 늘리는 쪽(fallback, 복귀한 host)은 막지 않는다.
+창 동안 **`reader.go` 는 돌지 않는다.** 주도권이 이 시나리오에 있으므로 한 틱에 topology 판정은 하나뿐이다 ([evidence.md](evidence.md)).
+
+**목록이 필요하면 이 시나리오가 `readerList(ev)` 를 부른다.** 만드는 책임은 여전히 `reader.go` 하나이고([아래](#reader-목록은-reader가-만든다)), 창 중에는 **축소를 적용하지 않고** 부른다 — 그러지 않으면 승격된 인스턴스를 즉시 빼서 이 시나리오가 막으려는 축소를 그대로 일으킨다.
+
+**부르는 자리는 둘뿐이다** — `Switch` 의 fallback(위)과 `Settle` 의 재계산(아래). 그 사이에는 reader ConfigMap 이 나가지 않는다.
 
 ---
 
@@ -95,7 +99,11 @@ w1 회복 후  writer=[r1]   reader=[w1, r2]    ← 여기서 한 번 스왑
 
 **discovery를 올리지 않는 이유는 이미 충분히 빠르기 때문이다.** 새 topology는 +6.2s에 보이고 3s 주기면 최악 +9.2s에 잡는다. 더 조여도 Aurora가 더 일찍 알려 주지 않는다.
 
-2멤버 클러스터에서 이것이 특히 중요하다. 승격된 인스턴스가 곧 유일한 reader이므로, 그것이 healthy로 판정되는 시각이 곧 **읽기가 살아나는 시각**이다.
+**2멤버에서 얻는 것은 읽기가 아니라 쓰기다.** 승격된 인스턴스가 게이트를 통과하는 시각이 곧 writer 게시가 나가는 시각이고, 그때까지 **쓰기가 갈 곳이 없다.**
+
+**읽기는 그 사이에도 같은 인스턴스를 가리키고 있다.** 창이 reader 목록을 그대로 두고([위](#왜-단계가-필요한가)), 마지막 남은 host 는 unhealthy 여도 빠지지 않는다 ([I-11](invariants.md#i-11-reader-풀은-비지-않는다)). **게시가 안 바뀌므로 주기를 올려서 읽기가 빨라질 자리가 없다** — 읽기가 안 되는 구간은 그 인스턴스가 물리적으로 죽어 있는 동안이고 그것은 Aurora 가 정한다.
+
+3멤버 이상에서는 읽기 쪽에도 걸린다. 돌아온 구 writer 가 `Settle` 에서 목록에 들어가려면 같은 게이트를 통과해야 한다.
 
 창은 `topologyPolicy.oldWriterWaitTimeout`(기본 **30초**)에 닫힌다 ([crd.md](crd.md)). 닫히면 두 주기 모두 원래대로 돌아간다.
 
@@ -135,19 +143,63 @@ discovery가 확정한 writer가 직전에 게시된 writer와 다를 때 연다
 
 `pool_mode`도 보지 않는다 — 붙들고 있을 server 연결 자체가 Aurora 쪽에서 이미 사라졌다.
 
-**oldWriter가 `deleting`이면 기다리지 않는다.** unhealthy가 재시작인지 삭제인지는 프로브로 구별할 수 없으므로 RDS immediate로 확인한다. 삭제라면 돌아오지 않으므로 **만료를 기다리지 않고 창을 닫는다** — 2멤버에서 writer 인스턴스를 삭제한 경우가 이것이다.
+### 삭제된 writer는 돌아오지 않는다
+
+사용자가 writer 인스턴스를 지우면 Aurora 가 failover 를 일으킨다. 이 시나리오가 여는 창은 **구 writer 가 reader 로 돌아오기를 기다리는 것**인데, **지워진 것은 돌아오지 않는다.**
+
+**그런데 관측으로는 재시작과 구별이 안 된다.**
+
+```text
+재시작    aurora_replica_status() 에서 사라진다.  프로브가 unhealthy
+삭제      같다
+```
+
+`+6.4s ~ +16.8s` 의 부재(위)와 영구 부재가 **같은 모양**이다. 그래서 `deleting` 을 아는 유일한 곳인 RDS 에 묻는다 ([observe-rds.md](observe-rds.md)의 `WriterDeleted`).
+
+#### 언제 묻나
+
+`Switch/Done` 에 들어간 뒤, **구 writer 가 목록에서 사라진 것을 본 틱**에 요구한다. 그 전에는 물을 이유가 없다 — 아직 목록에 있으면 기다릴 대상이 있는 것이다.
+
+```text
+Decision.RDS = {Kind: WriterDeleted, Cluster: <이 클러스터>, Subject: <구 writer>}
+```
+
+**`Subject` 가 필요한 유일한 종류다.** 나머지 둘은 클러스터 전체를 묻는다 ([control.md](control.md)).
+
+**쏘기 전에 커서가 이미 커밋돼 있다.** `Switch/Done` 이 그것이고, 답은 다음 틱의 조립이 읽는다 ([ADR 0020](decisions/0020-rds-immediate-is-asynchronous.md)). 답을 기다리는 동안 우편함이 `Pending` 이므로 **다시 요구하지 않는다** ([evidence.md](evidence.md)).
+
+#### 답이 무엇이든 창은 닫힌다 — 시각만 다르다
+
+```text
+RDS Status 가 deleting   즉시 Settle 로 간다
+그 밖의 Status           계속 기다린다.  구 writer 가 돌아오면 회복 경로
+답이 없다                만료(30초)까지 기다린다.  RDS 는 가속이지 유일한 길이 아니다
+```
+
+**판정은 `InstanceFacts.Status` 원문과 `deleting` 을 비교한다** ([control.md](control.md)). 접은 `bool` 을 따로 들지 않는다 — 같은 사실이 두 필드가 된다.
+
+**삭제 확인은 만료 경로를 앞당기는 것이지 다른 경로가 아니다.** `Settle` 이 하는 일이 같다 — reader 에서 newWriter 를 빼고 oldWriter 는 넣지 않는다(아래). **최대 30초를 아낀다.**
+
+2멤버에서 이것이 특히 크다. 승격된 인스턴스가 유일한 reader 인데 그것을 reader 목록에서 빼면 풀이 비므로, `I-11` 이 그것을 fallback 으로 다시 넣는다 ([아래](#reader-목록은-reader가-만든다)). **그 결론에 30초 일찍 도달한다.**
+
+> **`deleting` 이 늦게 뜰 수 있다.** RDS 가 상태를 바꾸기 전에 물으면 *"그 밖"* 으로 답하고, 그러면 기다리는 쪽으로 간다. 다음 틱에 다시 요구하지 않으므로([위](#언제-묻나)) **그 회차는 만료로 닫힌다** — 늦게 아는 것이 잘못 닫는 것보다 낫다.
 
 **대기는 단계가 아니다.** `Switch/Done`에 머물면서 oldWriter가 목록에 다시 나타나고 health 게이트를 통과하기를 기다린다. 만료 시계의 기준은 `Switch/Done`의 `since`이며, 그것이 이미 재시작을 넘는다 — 대기 전용 phase를 두면 같은 사실을 두 번 커밋하게 된다 ([state.md](state.md)).
 
 운영자에게 보이는 "대기 중"은 표시의 일이다. `report`와 로그가 맡는다.
 
-`Settle`에서 게시하는 reader 목록은 두 갈래다.
+### `Settle` 은 목록을 다시 만든다 — 델타가 아니다
 
-* **회복** — reader에서 newWriter를 빼고 oldWriter를 넣는다
+`readerList(ev)` 를 그 시점 사실로 부른다 ([아래](#reader-목록은-reader가-만든다)). 결과가 이렇게 보인다.
 
-* **만료** — reader에서 newWriter만 뺀다. oldWriter는 넣지 않는다
+```text
+회복   newWriter 가 빠지고 oldWriter 가 들어온다
+만료   newWriter 만 빠진다.  oldWriter 는 없다
+```
 
-만료는 실패가 아니다. oldWriter를 기다리는 것을 포기하고 정상 상태로 돌아가는 것이다.
+**빼고 넣는 것이 아니라 다시 만드는 것이다.** 델타로 하면 **창 중에 나타난 다른 reader 를 놓친다** — discovery 는 창 중에도 돌고([위](#fast-mode)) 프로브도 게이트를 세고 있으므로, 재계산하면 그것들이 함께 들어간다.
+
+만료는 실패가 아니다. oldWriter 를 기다리는 것을 포기하고 정상 상태로 돌아가는 것이다.
 
 ***
 
@@ -177,8 +229,10 @@ discovery가 확정한 writer가 직전에 게시된 writer와 다를 때 연다
 | `TestWriterChange_ReaderListDoesNotShrink`        | 창의 정의 — **줄지 않는다.** 늘어나는 것은 막지 않는다 |
 | `TestWriterChange_FallbackPublishesDuringWindow`   | 2멤버에서 reader 가 없으면 창 안에서도 게시한다 |
 | `TestWriterChange_SwapsOnOldWriterRecovery`       | 회복 경로 — 목록 복귀 + health 게이트 통과          |
-| `TestWriterChange_ReaderCannotShrinkDuringWindow` | 창이 주도권을 갖는다                            |
+| `TestWriterChange_ReaderScenarioDoesNotRun`       | 창이 주도권을 갖는다 — reader 판정이 안 돈다  |
 | `TestWriterChange_SwapsOnExpiry`                  | 만료 경로 — oldWriter를 넣지 않는다              |
+| `TestWriterChange_DeletedWriterClosesWindowEarly` | 삭제 확인이 만료를 앞당긴다. 결과는 만료 경로와 같다 |
+| `TestWriterChange_AsksDeletionOnceWhilePending`   | 답을 기다리는 동안 다시 요구하지 않는다      |
 | `TestWriterChange_ExpiryClockSurvivesRestart`     | 만료 기준은 `Switch/Done`의 `since` |
 | `TestWriterChange_SecondFailoverReplacesCursor`   | 최신 사실이 이긴다                             |
 | `TestWriterChange_HoldsWhenEvidenceMissing`       | 커서를 유지한 채 아무것도 하지 않는다                  |

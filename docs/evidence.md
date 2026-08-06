@@ -229,6 +229,14 @@ reader.go   "r1 은 unhealthy"   →  r1 을 뺀다
 ```go
 func Decide(snap Snapshot, now time.Time) Decision {
     ev := evidence(snap, now)
+
+    // topology 축은 **하나만** 돈다. 정제가 고른 것이다 ([ADR 0015](decisions/0015-judgment-has-a-priority.md)).
+    var t topology
+    switch ev.Lead {
+    case LeadBlueGreen: t = decideBlueGreen(ev, cur, now)
+    case LeadWriter:    t = decideWriter(ev, cur, now)
+    case LeadReader:    t = decideReader(ev)
+    }
     ...
 }
 
@@ -236,8 +244,12 @@ func Decide(snap Snapshot, now time.Time) Decision {
 func decideWriter(ev evidenceSet, cur *cursor, now time.Time) topology
 func decideReader(ev evidenceSet) topology
 
+// reader 목록을 만드는 것은 reader.go 하나다 ([writer.md](writer.md)).
+// 주도권을 가진 시나리오가 무엇이든 이 함수를 부른다 — 파일이 다를 뿐 같은 패키지다.
+func readerList(ev evidenceSet) []string
+
 // topology 는 주도권을 가진 시나리오 하나가 낸 것이다. Decide 가 이것을
-// Decision 에 접는다 — 세 시나리오가 같은 모양을 내므로 접는 코드가 하나다.
+// Decision 에 접는다 — 셋 중 하나만 도므로 합치는 코드가 없다.
 type topology struct {
     Publish map[contract.Role]Publication
     Cursor  *Cursor       // nil 이면 커서를 건드리지 않는다. reader 는 언제나 nil
@@ -248,13 +260,25 @@ type topology struct {
 
 **`topology` 가 `Decision` 이 아닌 것이 중요하다.** 시나리오가 `Decision` 을 통째로 내면 워크로드도 업그레이드도 회수도 건드릴 수 있고, 그러면 **주도권이 topology 축을 넘어간다** ([ADR 0015](decisions/0015-judgment-has-a-priority.md)).
 
+### 셋 중 하나만 도는 것이 요점이다
+
+**둘 이상이 돌면 같은 틱에 모순된 게시가 나간다** — writer 는 r1 을 남기고 reader 는 뺀다. ADR 0015 가 *"전부 병렬로 반응"* 을 그 이유로 기각했다.
+
+```text
+Publish 가 하나뿐이다        합치는 규칙이 필요 없다
+시나리오가 서로를 모른다      고르는 것은 정제다
+readerList 를 셋이 부른다    목록을 만드는 책임은 여전히 reader.go 하나다
+```
+
+**창 중에 `reader.go` 가 안 도는 것이지 reader 목록이 안 만들어지는 것이 아니다.** writer 가 `Settle` 에서 `readerList(ev)` 를 부르고, 그때 축소를 적용할지는 그 시나리오가 정한다 ([writer.md](writer.md)).
+
 **`reader` 가 `Cursor` 를 안 내는 것도 타입으로는 못 막는다.** 언제나 `nil` 이라는 것은 acceptance 가 잡는다 — 세 시나리오에 각각 다른 반환 타입을 두면 접는 코드가 셋이 되고, 그 셋이 어긋나는 것이 더 비싸다.
 
 **`Snapshot` 을 인자에서 빼는 것이 강제 장치다.** 원시 관측을 볼 방법이 없으면 게이트를 다시 셀 방법도 없다.
 
 ### 주도권도 여기서 정한다
 
-계층과 근거는 [ADR 0015](decisions/0015-judgment-has-a-priority.md)가 소유한다. 한 토폴로지 교란에 한 시나리오만 반응한다 — **B/G 창이 열려 있으면 failover 창을 억제하고**([bluegreen.md](bluegreen.md)), writer 창 중에는 reader 가 목록을 줄이지 못한다([writer.md](writer.md)).
+계층과 근거는 [ADR 0015](decisions/0015-judgment-has-a-priority.md)가 소유한다. 한 토폴로지 교란에 한 시나리오만 반응한다 — **B/G 창이 열려 있으면 failover 가 안 돌고**([bluegreen.md](bluegreen.md)), writer 창 중에는 reader 가 안 돈다([writer.md](writer.md)).
 
 그 판정은 시나리오 **밖**에 있어야 한다. 안에 두면 서로를 알아야 하고, 서로를 아는 시나리오는 순서에 의존한다.
 

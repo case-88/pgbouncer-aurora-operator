@@ -360,9 +360,11 @@ Snapshot
    ▼  evidence(snap, now)          1차 정제 — 순수
 evidenceSet
    │
-   ▼  어느 시나리오가 주도권을 갖는가
+   ▼  정제가 주도권을 고른다
    │
-   ▼  writer · reader · bluegreen · upgrade
+   ▼  bluegreen | writer | reader     ← **셋 중 하나만 돈다**
+   │
+   ▼  워크로드 · 업그레이드 · 회수      ← topology 와 축이 다르다. 늘 돈다
 Decision
 ```
 

@@ -20,7 +20,16 @@ reader 추가와 삭제는 **목록을 고쳐 한 번 게시하면 끝난다.** 
 
 그래서 이것은 전환이 아니라 **매 틱 다시 계산되는 판정**이다. `phase`도 `step`도 나오지 않는다.
 
-`writer.go`가 창을 여는 동안에는 이 판정이 잠시 주도권을 잃는다 ([writer.md](writer.md)). **그 사실은 정제 단계가 알려 주고 이 시나리오는 `writer.go`를 알지 않는다** ([ADR 0015](decisions/0015-judgment-has-a-priority.md)).
+`writer.go` 나 `bluegreen.go` 가 창을 여는 동안에는 **이 시나리오가 돌지 않는다.** 한 틱에 topology 판정은 하나뿐이다 ([evidence.md](evidence.md)).
+
+**그래도 목록을 만드는 책임은 여기 남는다.** 주도권을 가진 시나리오가 `readerList(ev)` 를 부른다 — 파일이 다를 뿐 같은 패키지이므로 복사가 아니라 호출이다.
+
+```go
+// reader.go 가 소유한다. 창 중이면 축소를 적용하지 않고 부른다 ([writer.md](writer.md))
+func readerList(ev evidenceSet) []string
+```
+
+**고르는 것은 정제이고 이 시나리오는 `writer.go` 를 알지 않는다** ([ADR 0015](decisions/0015-judgment-has-a-priority.md)).
 
 ---
 
@@ -151,4 +160,5 @@ immediate 을 쏘는 자리는 커서를 갖는다
 | `TestReader_FlappingHostStaysPut` | 연속 조건이 히스테리시스를 만든다 |
 | `TestReader_AllReadersGoneFallsBackToWriter` | 마지막 줄 |
 | `TestReader_LastHostSurvivesUnhealthyGate` | I-11이 게이트를 이긴다 |
-| `TestReader_CannotShrinkDuringWriterWindow` | 창 중에 목록을 줄이지 못한다. 늘리는 것은 된다 |
+| `TestReader_ScenarioDoesNotRunDuringWindow` | 창 중에는 이 시나리오가 안 돈다 |
+| `TestReader_ListSkipsShrinkDuringWindow` | 그때 `readerList` 는 축소를 적용하지 않는다 |
