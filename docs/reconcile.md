@@ -18,19 +18,21 @@
 [커밋]  CR status (커서) 쓰기                        <- 실패하면 여기서 끝난다
 [게시]  ConfigMap 쓰기
 [관측]  Coordinator.Sync(Decision.Observation)       <- 워커를 켜고 끈다
-[요청]  Decision 이 RefreshRDS 면 갱신을 당긴다 — 기다리지 않는다
+[요청]  RefreshRDS 가 있으면 worker.Refresh(cr, After) — 기다리지 않는다
 [예약]  Decision 이 정한 간격으로 다음 틱 예약
 ```
 
 **이 순서에 우연은 없다.** 각 자리마다 그 자리여야 하는 이유가 있다.
 
-# RDS 갱신 요청이 커밋보다 뒤다
+# 전환 판정의 갱신 요청이 커밋보다 뒤다
 
-**커밋이 막힌 판단으로 갱신을 당기면 API 예산을 태운다.** 그 판단은 이미 무효이고, 당겨진 갱신을 받을 커서도 없다.
+**커밋이 막힌 판단으로 갱신을 당기면 API 예산을 태운다.** 그 판단은 이미 무효이고, 당겨진 회차를 받을 커서도 없다.
 
-**순서가 근거 판정에도 걸린다.** 판정은 *"내 커서의 `Since` 뒤에 시작한 갱신인가"* 로 자기 근거를 가르는데([evidence.md](evidence.md)), **커밋이 그 `Since` 를 확정한다.** 커밋 전에 당기면 기준 시각이 아직 없다.
+**순서가 근거 판정에도 걸린다.** 판정은 *"내가 실은 하한 뒤에 **시작한** 회차인가"* 로 자기 근거를 가르는데([evidence.md](evidence.md)), 전환 판정에서 그 하한은 커서의 `Since` 다 — **커밋이 그것을 확정한다.** 커밋 전에 당기면 기준 시각이 아직 없다.
 
-**커밋하고 요청 전에 죽는 것은 안전하다.** 커서가 남아 있으므로 다음 틱이 같은 판단에 이르고 다시 당긴다 ([ADR 0020](decisions/0020-rds-immediate-is-asynchronous.md)).
+**커밋하고 요청 전에 죽는 것은 안전하다.** 커서가 남아 있으므로 다음 틱이 같은 판단에 이르고 다시 당긴다 ([ADR 0021](decisions/0021-rds-refresh-is-one-pipeline.md)).
+
+**커서를 만들지 않는 자리는 여기 매이지 않는다.** 새 reader 의 AZ 는 하한이 *"그 이름을 처음 본 시각"* 이라 커밋과 무관하고, 전진을 기다리지도 않는다 — `Sync` 단계에서 당겨도 잃는 것이 없다 ([reader.md](reader.md)).
 
 # 커밋이 게시보다 먼저다
 
@@ -86,7 +88,7 @@ RDS 결과를 받아 재실행하지 않는다.
 
 **기다릴 수 없기 때문이다.** RDS 왕복은 1초쯤이고 고속 틱은 100ms다 — 기다리면 그 한 틱이 열 틱 분량을 먹는다.
 
-**대신 그 틱은 커서를 반드시 커밋한다.** 쏘기만 하고 아무것도 남기지 않으면 다음 틱이 *"내가 왜 RDS 를 쐈는지"* 를 모르고, 그 사이 다른 시나리오가 주도권을 가져갈 수 있다.
+**대신 전진을 기다리는 판정은 커서를 반드시 커밋한다.** 당기기만 하고 아무것도 남기지 않으면 다음 틱이 *"내가 왜 RDS 를 당겼는지"* 를 모르고, 그 사이 다른 시나리오가 주도권을 가져갈 수 있다.
 
 **결과는 캐시로 들어가고 다음 틱의 조립이 읽는다.** 완료 채널도 도착 확인도 없다.
 
@@ -157,6 +159,8 @@ trackedUIDs map[CRKey]types.UID
 | `TestTick_SyncRunsEvenWhenPublishFails` | 관측이 멈추지 않는다 |
 | `TestTick_SyncSkippedWhenCommitFails` | 커밋 못 한 판단으로 워커를 안 움직인다 |
 | `TestTick_DecideCalledOnce` | RDS 결과로 재실행하지 않는다 |
+| `TestTick_RefreshCarriesAfter` | 당김 요청이 하한을 함께 싣는다 |
+| `TestTick_RefreshAfterCommit` | 커밋 못 한 판단으로 안 당긴다 |
 | `TestTick_IntervalComesFromDecision` | runtime 이 간격을 안 고른다 |
 | `TestTick_OneCRNeverRunsTwice` | 틱과 watch 가 같은 CR 을 동시에 안 돈다 |
 | `TestTick_SameNameNewUIDDropsEverything` | 교체된 CR 이 이전 커서를 물려받지 않는다 |

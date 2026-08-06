@@ -119,6 +119,7 @@
 | ✅ D-19 | **관측 워커 개편** — discovery 가 클러스터 엔드포인트 둘을 동시에, monitor 는 연결과 확인을 나눔 | [observe-discovery.md](../observe-discovery.md) · [observe-worker.md](../observe-worker.md) · [observe-probe.md](../observe-probe.md) |
 
 | ✅ D-21 | **급한 RDS 근거** — 별도 immediate 경로를 없애고 주기를 당기는 것으로 닫음 | [ADR 0020](../decisions/0020-rds-immediate-is-asynchronous.md) |
+| ✅ D-22 | **갱신 파이프라인 하나** — 우편함·티켓을 없애고 하한 비교로 닫음 | [ADR 0021](../decisions/0021-rds-refresh-is-one-pipeline.md) |
 | ✅ D-20 | **참조만 되고 정의가 없던 구조체 다섯** — 아래 | [observe-worker.md](../observe-worker.md) · [observe-cache.md](../observe-cache.md) · [observe-coordinator.md](../observe-coordinator.md) · [evidence.md](../evidence.md) |
 
 ### D-20 이 닫은 것
@@ -227,7 +228,9 @@
 | | B-06d | discovery 소스 + 실측 | [observe-discovery.md](../observe-discovery.md) | I-6 (E1) |
 | | B-07 | monitor 프로브 소스 + 실측 | [observe-probe.md](../observe-probe.md) | I-6 (E1) |
 | | **B-07b** | **Blue/Green 메타데이터 소스** — 연결 둘 · green 우선 | [observe-bluegreen-metadata.md](../observe-bluegreen-metadata.md) | `Capable` 은 연결에 붙는다 |
-| | **B-07c** | **RDS 중앙 워커** — 토큰 버킷 · 주기 당김 · 비행 상한 | [observe-rds.md](../observe-rds.md) · [ADR 0020](../decisions/0020-rds-immediate-is-asynchronous.md) | 요청 뒤에 시작한 갱신만 근거다 |
+| | **B-07c** | **RDS 중앙 워커** — 토큰 버킷 · 비행 상한 · `Register`/`Unregister` | [observe-rds.md](../observe-rds.md) · [ADR 0021](../decisions/0021-rds-refresh-is-one-pipeline.md) | 시도와 성공을 나눠 든다 |
+| | **B-07e** | **갱신 당김** — `Refresh(cr, after)` · 전역 직렬 회차 · 요청 합치기 | [observe-rds.md](../observe-rds.md) · [concurrency.md](../concurrency.md) | 두 회차가 동시에 안 돈다 (E2) |
+| | **B-07f** | **실패 원자성과 백오프** — 반쪽 그림 금지 · 워커 지수 백오프 · 페이지당 토큰 | [observe-rds.md](../observe-rds.md) | 실패가 직전 성공을 안 지운다 (E2) |
 | | **B-07d** | **Kube informer** — 워크로드·게시물·manager | [observe-kube.md](../observe-kube.md) | 읽기 실패를 부재로 안 읽는다 |
 | | B-00 | resolve 루프 + 코디네이터 — `Sync` 전체 spec 비교 | [observe-coordinator.md](../observe-coordinator.md) | spec 이 바뀌면 워커를 갈되 슬롯은 남긴다 |
 

@@ -358,7 +358,7 @@ type Decision struct {
     Publish     map[contract.Role]Publication // backend host. 역할마다 하나
     Status      StatusWrite          // CR 에 쓸 것 — 커서와 표시
     Observation ObservationPlan      // 워커 집합이 이래야 한다
-    RefreshRDS  bool                 // 다음 RDS 갱신을 즉시 당긴다 (아래)
+    RefreshRDS  *RDSRefresh          // RDS 갱신을 당긴다. nil 이면 안 당긴다 (아래)
     Gate        Gate                 // 이번 틱에 무엇이 나갔나 (gates.md)
     NextTick    time.Duration        // 다음 틱까지
 }
@@ -512,29 +512,52 @@ agent 이미지   upgrade 판정         campaign 중에만        AgentImageOnl
 
 `Name` 을 함께 싣는 이유는 **로그와 표시가 UID 만으로는 읽히지 않기 때문**이다. 판정에는 쓰지 않는다.
 
-### `RefreshRDS` 는 값 하나다
+### `RefreshRDS` 는 하한 하나다
 
-**무엇을 물을지 담지 않는다.** 당겨진 갱신도 주기 갱신과 **똑같은 전체 그림**을 만들기 때문이다 ([observe-rds.md](observe-rds.md)) — 질문을 골라 실어 보낼 것이 없다.
-
-```text
-Decision.RefreshRDS = true   ->  runtime 이 worker.Refresh(cr) 를 부른다
-                                 워커가 그 CR 의 다음 갱신을 즉시 당긴다
+```go
+// RDSRefresh 는 갱신 당김 요청이다.  무엇을 물을지는 담지 않는다 —
+// 당겨진 회차도 주기 회차와 **똑같은 전체 그림**을 만들기 때문이다.
+type RDSRefresh struct {
+    After time.Time // 이 시각 뒤에 **시작한** 갱신이라야 내 근거다
+}
 ```
 
-**요청이 여러 틱에 걸쳐 반복돼도 갱신은 합쳐진다.** 100ms 틱이 계속 참을 내도 API 호출이 틱 수만큼 늘지 않는다.
+**질문이 아니라 하한을 싣는다.** 워커에게 필요한 것은 *"무엇을"* 이 아니라 *"언제 뒤의 것이라야 하나"* 다 ([observe-rds.md](observe-rds.md)).
+
+```text
+Decision.RefreshRDS != nil   ->  runtime 이 worker.Refresh(cr, After) 를 부른다
+                                 이미 그 하한을 넘긴 성공이 있으면 워커가 그 자리에서 거른다
+```
+
+**요청이 여러 틱에 걸쳐 반복돼도 회차는 합쳐진다.** 100ms 틱이 계속 요청을 내도 API 호출이 틱 수만큼 늘지 않는다.
 
 ### 요청 뒤에 시작한 갱신만 자기 근거다
 
-당기는 것만으로는 부족하다. **요청하는 순간 이미 도는 중이던 갱신**이 있으면 그 결과는 요청 전의 사실인데, 완료 시각만 보면 새것처럼 보인다.
+당기는 것만으로는 부족하다. **요청하는 순간 이미 도는 중이던 회차**가 있으면 그 결과는 요청 전의 사실인데, 완료 시각만 보면 새것처럼 보인다.
 
 ```text
-RDSFacts.StartedAt  >  Cursor.Since   ->  내가 물은 뒤에 시작했다.  내 근거다
-                    <=                ->  그 전의 것이다.  아직 근거가 없다
+LastSuccess.StartedAt  >  After   ->  내가 물은 뒤에 시작했다.  내 근거다
+                       <=         ->  그 전의 것이다.  아직 근거가 없다
 ```
 
-**기준 시각이 `Cursor.Since` 인 이유**는 요청하기 전에 그 단계를 커밋했기 때문이다 — 그것이 곧 *"내가 묻기 시작한 때"* 다.
+**시작 시각인 것이 요점이다.** 완료 시각은 요청보다 뒤여도 데이터는 그 전의 것일 수 있다.
 
-**워커 쪽도 함께 성립해야 한다.** 요청이 오면 도는 중이어도 끝난 뒤 한 번 더 돈다 ([observe-rds.md](observe-rds.md)). 그러지 않으면 이미 도는 갱신을 기다리다 영영 조건을 못 넘는다.
+**워커 쪽도 함께 성립해야 한다.** 요청이 오면 도는 중이어도 끝난 뒤 한 회차 더 돈다 ([observe-rds.md](observe-rds.md)). 그러지 않으면 이미 도는 회차를 기다리다 영영 조건을 못 넘는다.
+
+### `After` 는 부르는 자리가 정한다
+
+**커서가 있어야 부를 수 있는 것이 아니다.** 커서는 *"어느 판정이 여러 틱에 걸쳐 기다리나"* 를 답하고, `After` 는 *"어느 시각 뒤의 사실이라야 하나"* 를 답한다 — 겹치는 자리가 많을 뿐 같은 것이 아니다.
+
+| 자리 | `After` | 커서 |
+| --- | --- | --- |
+| Blue/Green 시작 — 잠김이 스위치인가 | 의심을 시작한 근거의 `Since` | 있다 |
+| Blue/Green 종료 — 전환이 끝났나 | 그 단계의 `Since` | 있다 |
+| old writer 삭제 — 재시작인가 삭제인가 | **없어진 것을 실제로 관측한 시각** | 있다 |
+| 새 reader 의 AZ | 그 이름을 처음 본 시각(`FirstSeenAt`) | **없다** |
+
+**old writer 자리가 단계의 `Since` 가 아닌 이유**는 창이 열린 뒤 한참 지나 사라질 수 있기 때문이다. 창이 열린 시각을 하한으로 쓰면 **사라지기 전에 시작한 회차**가 조건을 넘겨 *"아직 있다"* 를 근거로 굳힌다.
+
+**AZ 자리가 커서를 만들지 않는 이유**는 그 판정이 전진을 기다리지 않기 때문이다 ([reader.md](reader.md)). 사실이 도착할 때까지 그 멤버의 편입만 미루고, 나머지는 평소대로 돈다.
 
 ### `AgentImage` 가 맵이고 비어 있을 수 있다
 
@@ -661,7 +684,7 @@ type ResolvedName struct {
 
 `Sync`는 goroutine을 켜고 끄기만 하고 결과를 기다리지 않는다. **반환값이 없는 것이 그 강제다** — 돌려줄 것이 있으면 그것을 기다리게 된다 (E1). 새로 켠 구독의 첫 관측은 자연히 **다음 틱 이후**에 반영된다.
 
-**RDS 갱신도 같다** — 당기기만 하고 기다리지 않으므로 결과는 다음 틱의 조립이 읽는다 ([ADR 0020](decisions/0020-rds-immediate-is-asynchronous.md)). 당김이 드물어야 하는 이유는 틱을 막아서가 아니라 **토큰 예산을 나눠 쓰기 때문**이다 ([ADR 0007](decisions/0007-rds-central-worker-token-bucket.md)).
+**RDS 갱신도 같다** — 당기기만 하고 기다리지 않으므로 결과는 다음 틱의 조립이 읽는다 ([ADR 0021](decisions/0021-rds-refresh-is-one-pipeline.md)). 당김이 드물어야 하는 이유는 틱을 막아서가 아니라 **토큰 예산을 나눠 쓰기 때문**이다 ([ADR 0007](decisions/0007-rds-central-worker-token-bucket.md)).
 
 ### RDS 갱신은 틱을 넘긴다
 
@@ -673,7 +696,7 @@ type ResolvedName struct {
 틱 N    조립 → Decide → 커서 커밋 → 게시 → Sync → Refresh 요청 → 끝
                         (CR 쓰기)          (가속)  (안 기다림)
 
-틱 N+1  조립 → StartedAt 이 Cursor.Since 뒤인가 → 맞으면 그 근거로 전진
+틱 N+1  조립 → LastSuccess.StartedAt 이 After 뒤인가 → 맞으면 그 근거로 전진
 ```
 
 순서에 이유가 있다.

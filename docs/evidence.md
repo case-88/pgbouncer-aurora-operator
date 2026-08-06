@@ -99,15 +99,30 @@ RDS              5m    + 1.5s + 1s  =  5m 2.5s    <- --rds-api-timeout
 **시작 시각이 그 자리를 없앤다.**
 
 ```text
-RDSFacts.StartedAt  >  Cursor.Since   ->  내가 물은 뒤에 시작한 갱신이다.  쓴다
-                    <=                ->  그 전의 것이다.  아직 근거가 없다
+LastSuccess.StartedAt  >  After   ->  내가 요구한 뒤에 시작한 회차다.  쓴다
+                       <=         ->  그 전의 것이다.  아직 근거가 없다
 ```
 
-**완료 시각이 아니라 시작 시각이다.** 요청하는 순간 이미 도는 중이던 갱신은 **완료가 요청보다 뒤여도 데이터는 그 전의 것**이다 ([observe-rds.md](observe-rds.md)).
+**완료 시각이 아니라 시작 시각이다.** 요청하는 순간 이미 도는 중이던 회차는 **완료가 요청보다 뒤여도 데이터는 그 전의 것**이다 ([observe-rds.md](observe-rds.md)).
 
-**결과가 사는 자리는 하나다.** 주기 갱신과 당겨진 갱신이 같은 슬롯을 통째로 교체하므로 *"어느 쪽 답인가"* 를 물을 일이 없다.
+**`After` 는 그 판정이 정한다.** 전환 판정은 커밋한 커서의 `Since` 이고, old writer 삭제는 **없어진 것을 실제로 관측한 시각**이다 ([control.md](control.md)).
+
+**실패는 이 문을 못 연다.** 실패해도 `LastSuccess` 가 그대로라 `StartedAt` 이 안 움직인다 — 옛 성공이 새 근거로 둔갑하지 않는다.
+
+**결과가 사는 자리는 하나다.** 주기 회차와 당겨진 회차가 같은 슬롯을 통째로 교체하므로 *"어느 쪽 답인가"* 를 물을 일이 없다.
 
 **막히는 것은 RDS 근거 하나뿐이다.** discovery·프로브·메타데이터는 그대로 읽고, 그 근거로 갈 수 있는 길이 있으면 간다 — Blue/Green `Suspect` 이 RDS 답보다 **green 쓰기 개방**을 먼저 보는 것이 그 예다([bluegreen.md](bluegreen.md)).
+
+### 전진을 안 기다리는 자리는 다르게 막는다
+
+**AZ 는 전진이 아니라 편입을 미룬다.** zone aware 가 들어오면 AZ 를 모르는 새 멤버가 생기는데, 그것은 시나리오가 다음 단계로 못 가는 것이 아니라 **그 멤버 하나가 아직 어느 벌에도 못 들어가는 것**이다 ([reader.md](reader.md)).
+
+```text
+전환 판정   커서가 하한을 준다.  근거가 없으면 그 단계에 머문다
+AZ         FirstSeenAt 이 하한이다.  근거가 없으면 그 멤버만 보류한다
+```
+
+**그래서 커서가 없다.** 커서는 여러 틱에 걸친 전진을 들기 위한 것이고, 여기서는 들 전진이 없다.
 
 **`live`·`cached` 와 다른 축이다.** 앞의 둘은 *"이 값이 어디서 왔나"* 이고([observe.md](observe.md)), fresh 는 *"live 값이 아직 유효한가"* 다. 내구 상태에서 되살린 `cached` 값에는 이 창을 적용하지 않는다 — 그것은 애초에 낡은 것을 알고 쓰는 것이다.
 
@@ -297,7 +312,7 @@ func preserveExisting(current, candidate []string) []string
 type topology struct {
     Publish map[contract.Role]Publication
     Cursor  *Cursor       // nil 이면 커서를 건드리지 않는다. reader 는 언제나 nil
-    RefreshRDS bool       // 이 판정이 RDS 갱신을 당겨야 하는가
+    RefreshRDS *RDSRefresh // 이 판정이 요구하는 갱신 하한. nil 이면 안 당긴다
     Next    time.Duration // 이 시나리오가 원하는 다음 틱
 }
 ```
@@ -370,8 +385,6 @@ monitor 가 A 에게 직접 물어 InRecovery=true 를 들고 있다  (fresh 할
 | `TestEvidence_InsufficientOpensNothing` | 근거가 부족하면 어느 시나리오도 열리지 않는다 |
 | `TestEvidence_StaleRefreshIsNotEvidence` | 요청 전에 시작한 갱신은 그 판정의 근거가 아니다 |
 | `TestEvidence_WaitingForRefreshDoesNotBlockOthers` | RDS 를 기다리는 동안 프로브 근거로 전진한다 |
-| `TestEvidence_CompletedOtherQueryIsNotEvidence` | 다른 질문의 답을 내 답으로 안 읽는다 |
-
-| `TestEvidence_ReasksAfterConsume` | 소비한 뒤 같은 질문이 필요하면 다시 묻는다 |
+| `TestEvidence_FailedRefreshDoesNotAdvanceEvidence` | 실패가 옛 성공을 새 근거로 만들지 않는다 |
 | `TestEvidence_MissingWithinGraceStaysProbed` | 유예 안이면 계획에서 안 뺀다 |
 | `TestEvidence_MissingGateDropsTarget` | 둘 다 넘기면 계획에서 뺀다 |

@@ -163,19 +163,21 @@ discovery가 확정한 writer가 직전에 게시된 writer와 다를 때 연다
 삭제      같다
 ```
 
-`+6.4s ~ +16.8s` 의 부재(위)와 영구 부재가 **같은 모양**이다. 그래서 `deleting` 을 아는 유일한 곳인 RDS 에 묻는다 ([observe-rds.md](observe-rds.md)의 `WriterDeleted`).
+`+6.4s ~ +16.8s` 의 부재(위)와 영구 부재가 **같은 모양**이다. 그래서 `deleting` 을 아는 유일한 곳인 RDS 를 본다 — 갱신을 당겨 새 그림을 받는다 ([observe-rds.md](observe-rds.md)).
 
-#### 언제 묻나
+#### 언제 당기나
 
-`Switch/Done` 에 들어간 뒤, **구 writer 가 목록에서 사라진 것을 본 틱**에 요구한다. 그 전에는 물을 이유가 없다 — 아직 목록에 있으면 기다릴 대상이 있는 것이다.
+`Switch/Done` 에 들어간 뒤, **구 writer 가 목록에서 사라진 것을 본 틱**에 당긴다. 그 전에는 당길 이유가 없다 — 아직 목록에 있으면 기다릴 대상이 있는 것이다.
 
 ```text
-Decision.RDS = {Kind: WriterDeleted, Cluster: <이 클러스터>, Subject: <구 writer>}
+Decision.RefreshRDS = &RDSRefresh{After: <사라진 것을 관측한 시각>}
 ```
 
-**`Subject` 가 필요한 유일한 종류다.** 나머지 둘은 클러스터 전체를 묻는다 ([control.md](control.md)).
+**하한이 단계의 `Since` 가 아니다.** 창이 열린 뒤 한참 지나 사라질 수 있고, 그때 창이 열린 시각을 하한으로 쓰면 **사라지기 전에 시작한 회차**가 조건을 넘겨 *"아직 available 이다"* 를 근거로 굳힌다 ([control.md](control.md)).
 
-**요청 전에 커서가 이미 커밋돼 있다.** `Switch/Done` 이 그것이고, 그 `Since` 가 곧 *"내가 묻기 시작한 때"* 다 — **그 뒤에 시작한 갱신만 이 판정의 근거다** ([evidence.md](evidence.md)). 결과는 다음 틱의 조립이 읽는다 ([ADR 0020](decisions/0020-rds-immediate-is-asynchronous.md)).
+**무엇을 물을지는 싣지 않는다.** 당겨진 회차도 주기와 똑같은 전체 그림을 만든다 — 구 writer 는 그 그림 안에 있다.
+
+**결과는 다음 틱의 조립이 읽는다** ([ADR 0021](decisions/0021-rds-refresh-is-one-pipeline.md)). 판정은 `LastSuccess.StartedAt > After` 인 그림만 자기 근거로 친다 ([evidence.md](evidence.md)).
 
 #### 답이 무엇이든 창은 닫힌다 — 시각만 다르다
 
@@ -187,11 +189,13 @@ RDS Status 가 deleting   즉시 Settle 로 간다
 
 **판정은 `InstanceFacts.Status` 원문과 `deleting` 을 비교한다** ([control.md](control.md)). 접은 `bool` 을 따로 들지 않는다 — 같은 사실이 두 필드가 된다.
 
+**목록에서 아예 없어진 것도 답이다.** 삭제가 끝나면 `deleting` 을 거쳐 인벤토리에서 사라지므로, 하한을 넘긴 그림에 그 이름이 없으면 그것으로 닫는다.
+
 **삭제 확인은 만료 경로를 앞당기는 것이지 다른 경로가 아니다.** `Settle` 이 하는 일이 같다 — reader 에서 newWriter 를 빼고 oldWriter 는 넣지 않는다(아래). **최대 30초를 아낀다.**
 
 2멤버에서 이것이 특히 크다. 승격된 인스턴스가 유일한 reader 인데 그것을 reader 목록에서 빼면 풀이 비므로, `I-11` 이 그것을 fallback 으로 다시 넣는다 ([아래](#reader-목록은-reader가-만든다)). **그 결론에 30초 일찍 도달한다.**
 
-> **`deleting` 이 늦게 뜰 수 있다.** RDS 가 상태를 바꾸기 전에 물으면 *"그 밖"* 으로 답하고, 그러면 기다리는 쪽으로 간다. 다음 틱에 다시 요구하지 않으므로([위](#언제-묻나)) **그 회차는 만료로 닫힌다** — 늦게 아는 것이 잘못 닫는 것보다 낫다.
+> **`deleting` 이 늦게 뜰 수 있다.** RDS 가 상태를 바꾸기 전에 당기면 그림에 `available` 이 남아 있고, 그러면 기다리는 쪽으로 간다. 사라진 것을 본 틱에만 당기므로([위](#언제-당기나)) **그 회차는 만료로 닫힐 수 있다** — 늦게 아는 것이 잘못 닫는 것보다 낫다.
 
 **대기는 단계가 아니다.** `Switch/Done`에 머물면서 oldWriter가 목록에 다시 나타나고 health 게이트를 통과하기를 기다린다. 만료 시계의 기준은 `Switch/Done`의 `since`이며, 그것이 이미 재시작을 넘는다 — 대기 전용 phase를 두면 같은 사실을 두 번 커밋하게 된다 ([state.md](state.md)).
 
@@ -241,7 +245,8 @@ RDS Status 가 deleting   즉시 Settle 로 간다
 | `TestWriterChange_ReaderScenarioDoesNotRun`       | 창이 주도권을 갖는다 — reader 판정이 안 돈다  |
 | `TestWriterChange_SwapsOnExpiry`                  | 만료 경로 — oldWriter를 넣지 않는다              |
 | `TestWriterChange_DeletedWriterClosesWindowEarly` | 삭제 확인이 만료를 앞당긴다. 결과는 만료 경로와 같다 |
-| `TestWriterChange_AsksDeletionOnceWhilePending`   | 답을 기다리는 동안 다시 요구하지 않는다      |
+| `TestWriterChange_RefreshAfterIsDeletionObservedAt` | 하한이 단계 `Since` 가 아니라 사라진 것을 본 시각이다 |
+| `TestWriterChange_StaleRDSIsNotEvidence`          | 하한 전에 시작한 그림으로 닫지 않는다          |
 | `TestWriterChange_ExpiryClockSurvivesRestart`     | 만료 기준은 `Switch/Done`의 `since` |
 | `TestWriterChange_SecondFailoverReplacesCursor`   | 최신 사실이 이긴다                             |
 | `TestWriterChange_HoldsWhenEvidenceMissing`       | 커서를 유지한 채 아무것도 하지 않는다                  |

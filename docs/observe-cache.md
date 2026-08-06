@@ -257,7 +257,7 @@ func (s *probeSlot) Put(res HostCheck, now time.Time)     // 답이 왔을 때
 func (c *Cache) PutDiscovery(k LaneKey, e DiscoveryEntry)
 func (c *Cache) PutBlueGreenMetadata(cr CRKey, e BlueGreenMetadataEntry)
 func (c *Cache) PutKube(cr CRKey, e KubeEntry)
-func (c *Cache) PutRDS(cr CRKey, e RDSEntry)
+func (c *Cache) PutRDS(cr CRKey, e RDSEntry) // 시도와 성공을 **한 값으로** 바꾼다 (아래)
 
 // 코디네이터의 resolve 루프가 부른다
 func (c *Cache) PutResolve(cr CRKey, e ResolveEntry)
@@ -276,10 +276,23 @@ type cacheView struct {
     BlueGreenMetadata *BlueGreenMetadataEntry
     Probes    []ProbeEntry
     Resolve      *ResolveEntry
-    RDS          *RDSEntry     // periodic
+    RDS          *RDSEntry     // 주기 · 당김이 같은 자리를 쓴다
     Kube      *KubeEntry
 }
 ```
+
+### RDS 슬롯은 실패해도 직전 성공을 든다
+
+`RDSEntry` 는 `LatestAttempt` 와 `LastSuccess` 를 함께 든다 ([observe-rds.md](observe-rds.md)).
+
+```text
+성공    둘 다 새 값으로 담아 Put
+실패    LatestAttempt 만 새 값.  LastSuccess 는 직전 것을 그대로 실어 Put
+```
+
+**둘을 한 `Put` 으로 바꾸는 것이 요점이다.** 나눠 쓰면 조립이 *"실패했는데 성공 그림은 새것"* 인 중간 상태를 읽는다.
+
+**읽어서 이어 싣는 것이 안전한 이유**는 그 슬롯의 쓰는 쪽이 워커 하나뿐이고 회차가 직렬이기 때문이다.
 
 ### 프로브 수명 전체가 API에 있어야 한다
 
@@ -411,8 +424,8 @@ mu.Unlock
 | `TestCache_SlotReuseKeepsCount` | 워커가 재시작해도 누적이 이어진다 |
 | `TestCache_MissingCountsOnlyCheckedPasses` | 조회 실패한 패스를 부재로 세지 않는다 |
 | `TestCache_MissingResetsOnReturn` | 멤버가 돌아오면 누적이 지워진다 |
-| `TestCache_RefreshReplacesWholeEntry` | 당겨진 갱신도 전체 그림을 통째로 교체한다 |
-
-| `TestCache_ImmediateStateAndAnswerAreOneRead` | 상태와 답이 찢어져 읽히지 않는다 |
+| `TestCache_RefreshReplacesWholeEntry` | 당겨진 회차도 전체 그림을 통째로 교체한다 |
+| `TestCache_RDSFailureKeepsLastSuccess` | 실패한 시도가 직전 성공을 지우지 않는다 |
+| `TestCache_RDSAttemptAndSuccessAreOneRead` | 시도와 성공이 찢어져 읽히지 않는다 |
 | `TestCache_ResolveKeepsLastGoodOnFailure` | 실패한 이름은 이전 값과 옛 `At` 을 그대로 든다 |
 | `TestCache_ConcurrentPutAndView` | `-race`에서 워커 N개와 조립이 동시에 돌아도 깨끗하다 |

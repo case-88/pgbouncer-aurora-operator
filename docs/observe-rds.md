@@ -115,17 +115,29 @@ const (
 // RDSOutcome 과 DeploymentStatus 는 값까지 control 이 소유한다 ([control.md](control.md)) —
 // 판정이 값을 비교한다. RelationStatus 와 InstanceStatus 는 판정이 안 보므로 여기 남는다.
 
-// RDSEntry 는 이 CR 몫이다. periodic 이 벌크 답을 CR 별로 쪼개 쓴다.
+// RDSEntry 는 이 CR 몫이다. 갱신 회차가 벌크 답을 CR 별로 쪼개 쓴다.
+// **시도와 성공을 나눠 든다** — 실패가 직전 성공을 지우면 안 되기 때문이다 (아래).
 type RDSEntry struct {
-    Outcome    control.RDSOutcome            // 아래
+    LatestAttempt RDSAttempt   // 마지막 시도. 성공이든 아니든
+    LastSuccess   *RDSSnapshot // 마지막 성공. nil 이면 아직 한 번도 없다
+}
+
+type RDSAttempt struct {
+    StartedAt  time.Time
     ObservedAt time.Time
     Duration   time.Duration
-    Err        string                // Timeout/Failed 의 사유 — 사실이지 에러가 아니다
-    FromCache  bool                  // 내구 캐시에서 되살렸는가
+    Outcome    control.RDSOutcome
+    Err        string // Timeout/Failed 의 사유 — 사실이지 에러가 아니다
+}
+
+type RDSSnapshot struct {
+    StartedAt  time.Time // 이 회차가 **시작한** 시각. 판정이 자기 근거인지 가른다 (아래)
+    ObservedAt time.Time
+    FromCache  bool // 내구 캐시에서 되살렸는가
 
     Cluster   *RDSCluster            // 이 CR 의 클러스터 하나
     Instances map[string]RDSInstance // 그 클러스터의 멤버만
-    BlueGreen *BlueGreenObservation   // 이 CR 의 deployment 하나
+    BlueGreen *BlueGreenObservation  // 이 CR 의 deployment 하나
 }
 
 // RDSCluster 는 DescribeDBClusters 한 건이다.
@@ -227,10 +239,20 @@ control 요청 ─┘
 **당겨진 갱신도 periodic 과 똑같다.** 같은 체인을 돌고 같은 전체 그림을 만들고 같은 슬롯에 원자적으로 게시한다 — **결과가 사는 자리가 하나뿐이다.**
 
 ```go
-// 그 CR 의 다음 갱신을 즉시 당긴다. 이미 도는 중이면 끝난 뒤 한 번 더 돈다.
-// 여러 요청은 하나로 합쳐진다.
-func (w *RDSWorker) Refresh(cr CRKey)
+// 이 CR 이 **after 뒤에 시작한** 갱신을 필요로 한다고 알린다.
+// 이미 그런 성공이 있으면 아무것도 안 한다. 여러 요청은 CR 별 하한으로 합쳐진다.
+func (w *RDSWorker) Refresh(cr CRKey, after time.Time)
 ```
+
+**조회 범위는 요청한 CR 이 아니라 `managed` 전체다.** 벌크 조회는 CR 수에 비례하지 않으므로(위) 나눠 봐야 호출만 늘고, 회차가 둘이 되면 직렬화가 깨진다.
+
+```text
+그 CR 의 LastSuccess.StartedAt > after   ->  아무것도 안 한다
+지금 도는 회차가 after 뒤에 시작했다        ->  그것을 기다린다
+아니면                                   ->  wanted[cr] 에 하한을 적고 즉시 깨운다
+```
+
+**`bool` 이 아니라 시각인 이유**는 고속 틱 때문이다. `true` 만 내면 회차가 도는 동안에도 계속 참이라 **끝날 때마다 불필요한 후속 회차**가 생긴다. 하한이 있으면 이미 만족된 요청은 그 자리에서 걸러진다.
 
 #### 무엇이 이것을 부르나
 
@@ -239,10 +261,11 @@ func (w *RDSWorker) Refresh(cr CRKey)
 | Blue/Green 시작 확정 | blue writer 쓰기 잠김이 스위치인가 다른 이유인가 |
 | Blue/Green 종료 확정 | Blue/Green 메타데이터 함수가 없으면 전환이 끝났는지 알 길이 없다 |
 | failover 창의 old writer | unhealthy 가 재시작인가 **삭제**인가 |
+| 새 reader 의 AZ | discovery 는 AZ 를 모른다. RDS 만 준다 ([reader.md](reader.md)) |
 
-셋 다 **전환이 진행 중일 때**이고, 셋 다 프로브와 discovery 로는 답할 수 없다.
+앞의 셋은 **전환이 진행 중일 때**이고 커서를 갖는다. **넷째는 커서가 없다** — 그래서 `Refresh` 는 커서를 요구하지 않는다.
 
-**평상시에는 안 부른다.** 새 멤버 승인처럼 급하지 않은 것은 주기가 알아서 가져온다.
+**넷 다 프로브와 discovery 로는 답할 수 없다.**
 
 #### 요청 뒤에 시작한 갱신만 근거다
 
@@ -263,9 +286,50 @@ t2  t0 의 갱신이 끝나고 ObservedAt=t2 로 게시된다
 판정   그 갱신이 **언제 시작했나** 를 본다.  요청 시각보다 뒤여야 자기 근거다
 ```
 
-**`RDSEntry` 가 시작 시각을 함께 든다**(위 `StartedAt`). 완료 시각만으로는 위 구간을 가릴 수 없다.
+**`RDSSnapshot` 이 시작 시각을 든다**(위 `StartedAt`). 완료 시각만으로는 위 구간을 가릴 수 없다.
 
-**판정이 쓰는 기준 시각은 커서의 `Since` 다** — 요청하기 전에 그 단계를 커밋했으므로([control.md](control.md)) 그것이 곧 *"내가 묻기 시작한 때"* 다.
+**하한은 트리거마다 다르다.** 커서가 있으면 그 단계의 `Since` 이고, 없으면 그 판정이 자기 시각을 낸다 ([control.md](control.md)).
+
+#### 회차는 한 번에 하나다
+
+**주기든 당김이든 같은 루프가 돈다.** 둘이 동시에 돌면 같은 슬롯에 두 결과가 쓰이고, 어느 쪽이 최신인지 시각으로만 가려야 한다.
+
+```text
+도는 중에 요청이 온다   ->  wanted 에 적는다.  회차를 새로 시작하지 않는다
+회차가 끝난다           ->  wanted 에 남은 것이 있으면 한 회차 더 돈다
+```
+
+**고정 debounce 를 두지 않는다.** 첫 요청이 즉시 깨우고, 그 뒤 들어온 것은 자연히 다음 회차로 합쳐진다 — `client-go` 의 workqueue 가 같은 키를 합치는 방식과 같다.
+
+#### 실패가 직전 성공을 지우지 않는다
+
+```text
+성공        LatestAttempt 와 LastSuccess 를 함께 갱신
+실패·타임아웃  LatestAttempt 만 갱신.  LastSuccess 는 그대로
+```
+
+**판정이 쓰는 것은 `LastSuccess` 다.** 실패 사실은 표시와 진단의 것이고, 그것으로 직전 그림을 지우면 **한 번의 API 실패가 그 CR 의 근거를 통째로 없앤다.**
+
+**옛 성공이 새것으로 둔갑하면 안 된다.** `LastSuccess.StartedAt` 이 그대로이므로 요청 하한을 못 넘긴다 — 현재 구성을 유지하는 데는 쓰이되 **fresh 근거로는 안 쓰인다.**
+
+**페이지 중간에 실패하면 아무것도 게시하지 않는다.** 반쪽 그림은 *"멤버가 사라졌다"* 로 읽힌다.
+
+#### 재시도는 워커의 백오프를 탄다
+
+**control 틱이 RDS 재시도 주기가 되면 안 된다.** 창에서 틱이 100ms 인데 실패할 때마다 다시 부르면 초당 열 번 때린다.
+
+```text
+실패        SDK 재시도가 끝난 뒤 워커가 지수 백오프로 물러난다
+그 사이 요청  wanted 에 쌓이되 백오프가 끝나야 돈다
+```
+
+**백오프 값은 내부 정책으로 시작한다.** 플래그를 먼저 만들지 않는다 — 실측 뒤에 필요하면 그때 노출한다 ([operator.md](operator.md)의 *"두지 않는 플래그"*).
+
+#### 토큰은 HTTP 요청마다 쓴다
+
+논리 단계가 아니라 **실제 왕복마다** 한 장이다. `DescribeDBInstances` 는 한 페이지에 100건이라 멤버가 많으면 한 단계가 여러 요청이 된다.
+
+**단계당 한 장으로 세면 페이지가 늘 때 예산을 과소 계산한다.**
 
 #### 우편함이 없다
 
@@ -281,14 +345,15 @@ t2  t0 의 갱신이 끝나고 ObservedAt=t2 로 게시된다
 
 > AWS JDBC wrapper 도 같은 구조다 — 주기 갱신과 `forceRefresh` 가 **같은 공유 토폴로지 캐시**를 쓴다. 별도 요청 상태를 두지 않는다.
 
-#### 합쳐서 한 번만 돈다
+#### 합쳐서 한 회차로 돈다
 
 ```text
-같은 CR 에 요청이 여러 번   ->  하나로 합친다.  갱신은 한 번 더 돌 뿐이다
-100ms 틱이 계속 요청        ->  같음.  API 호출이 틱 수만큼 늘지 않는다
+같은 CR 에 요청이 여러 번    ->  하한만 갱신된다.  회차는 하나다
+여러 CR 이 동시에 요청       ->  managed 전체를 도는 한 회차가 전부를 채운다
+100ms 틱이 계속 요청         ->  하한이 이미 만족되면 그 자리에서 걸러진다
 ```
 
-**토큰 버킷과 비행 상한은 그대로다.** 갱신 하나가 체인 여러 호출을 돌므로 그 예산은 여전히 필요하다.
+**토큰 버킷과 비행 상한은 그대로다.** 회차 하나가 여러 왕복을 돌므로 그 예산은 여전히 필요하다.
 
 ### 워커
 
@@ -303,12 +368,21 @@ type RDSWorker struct {
     // 비행 중인 갱신. 상한이 있어야 CR 이 여럿일 때 goroutine 이 무한히 늘지 않는다.
     inflight chan struct{}
 
-    mu        sync.Mutex      // 아래 다섯을 지킨다. 뜨거운 경로가 아니다
+    mu        sync.Mutex      // 아래 여섯을 지킨다. 뜨거운 경로가 아니다
     ctx       context.Context // Run 이 채운다. 비행 중인 호출이 이것을 쓴다 (아래)
     accepting bool            // false 면 Refresh 가 전부 거부한다
-    wg        sync.WaitGroup  // 승인된 갱신만 여기 든다
+    wg        sync.WaitGroup  // 도는 회차 하나만 여기 든다
     managed   map[CRKey]RDSRegistration
-    pending   map[CRKey]bool // 당김 요청이 밀려 있다. 여러 번 와도 하나다 (위)
+    wanted    map[CRKey]time.Time // CR 별 필요한 하한. 만족되면 지운다 (위)
+    running   *rdsRun            // 지금 도는 회차. nil 이면 없다
+
+    wake chan struct{} // 용량 1. 즉시 깨우는 신호
+}
+
+// rdsRun 은 도는 회차 하나다. **동시에 하나뿐이다** (아래).
+type rdsRun struct {
+    startedAt time.Time
+    scope     []CRKey // 이 회차가 담는 CR. 시작 시점의 managed 다
 }
 
 // RDSRegistration 은 그 CR 에 대해 무엇을 물을지다.
@@ -418,7 +492,12 @@ Refresh   mu 안에서 accepting 확인 + wg.Add 까지 끝내고 **락을 푼 �
 | `TestRDSRunReturnsAfterInflightDone` | `Run` 반환 뒤에는 캐시를 더 쓰지 않는다 |
 | `TestRDSRegisterWakesFirstRound` | 새 CR 이 5분을 기다리지 않는다 |
 | `TestRDSUnregisterDropsLateResult` | 뗀 CR 의 늦은 답이 캐시에 안 닿는다 |
-| `TestRDSRefreshCoalesces` | 요청이 여러 번 와도 갱신은 한 번 더 돌 뿐이다 |
-| `TestRDSRefreshDuringRunSchedulesAnother` | 도는 중에 요청이 오면 끝난 뒤 한 번 더 돈다 |
-| `TestRDSRefreshReplacesWholeEntry` | 당겨진 갱신도 주기와 같은 전체 그림을 만든다 |
-| `TestRDSEntryCarriesStartedAt` | 완료 시각과 시작 시각을 함께 든다 |
+| `TestRDSRefreshCoalescesAcrossCRs` | 여러 CR 의 요청이 한 회차로 합쳐진다 |
+| `TestRDSRefreshSatisfiedIsNoop` | 하한을 이미 넘긴 요청은 회차를 만들지 않는다 |
+| `TestRDSRefreshDuringRunSchedulesOne` | 도는 중에 온 요청은 끝난 뒤 한 회차로 |
+| `TestRDSOnlyOneRunAtATime` | 주기와 당김이 동시에 돌지 않는다 |
+| `TestRDSFailureKeepsLastSuccess` | 실패가 직전 성공을 지우지 않는다 |
+| `TestRDSFailureDoesNotAdvanceStartedAt` | 옛 성공이 새 하한을 못 넘긴다 |
+| `TestRDSPartialPageNotPublished` | 페이지 중간 실패는 반쪽 그림을 안 남긴다 |
+| `TestRDSRetryUsesWorkerBackoff` | 100ms 틱이 재시도 주기가 되지 않는다 |
+| `TestRDSTokenPerHTTPRequest` | 페이지마다 한 장을 쓴다 |

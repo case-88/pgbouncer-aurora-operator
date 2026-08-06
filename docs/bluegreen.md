@@ -621,7 +621,7 @@ SWITCHOVER_IN_PROGRESS   실제로 진행 중이다
 | `Switch/Started` | `IN_PROGRESS` | **`Suspect`** **확정**                          |
 | `Resume/Started` | `POST`        | **green 쓰기 개방 관측** · `switchResumeTimeout` 만료 |
 | `Settle/Started` | *(안 쓴다)*      | 클러스터 엔드포인트에 green IP                          |
-| `Settle/Done`    | `COMPLETED`   | `switchTimeout` 만료                            |
+| `Settle/Done`    | `COMPLETED`   | **당겨진 RDS 회차의 `SWITCHOVER_COMPLETED`** · `switchTimeout` 만료 |
 
 **이것이 이 시나리오의 견고함을 정한다.** 함수가 없어도, 전환 중에 에러를 내도, 완료 후 배포가 사라져도 **모든 단계가 진행된다.**
 
@@ -630,6 +630,16 @@ SWITCHOVER_IN_PROGRESS   실제로 진행 중이다
 * `Switch/Started` — 함수를 못 쓰는 환경은 `IN_PROGRESS`를 **볼 수 없다.** `Suspect`가 그 길이다
 
 * `Resume/Started` — `SWITCHOVER_IN_POST_PROCESSING`은 **함수에만 있고 RDS API에는 없다.** 함수 없는 환경이 `POST`만 기다리면 매번 `switchResumeTimeout`을 꽉 채운다. **green 쓰기 개방은 프로브로 보이고 실측 +11.2s로 더 빠르다**
+
+* `Settle/Done` — 함수를 못 쓰면 `COMPLETED` 를 볼 데가 RDS 뿐인데 **주기가 5분이라 `switchTimeout`(2m)보다 길다.** 그대로 두면 함수 없는 환경은 **매번 만료로 닫는다.** 그래서 `Settle/Started` 에 들어간 뒤 **갱신을 당긴다.**
+
+  ```text
+  Decision.RefreshRDS = &RDSRefresh{After: <Settle/Started 의 Since>}
+  ```
+
+  **하한이 그 단계의 `Since` 인 이유**는 그 시각 전의 그림에는 아직 `SWITCHOVER_IN_PROGRESS` 가 남아 있기 때문이다. 커서를 커밋한 뒤 당기므로 다음 틱이 그것을 받는다 ([reconcile.md](reconcile.md)).
+
+  **만료는 그대로 살아 있다.** 갱신이 실패해도 `switchTimeout` 이 닫으므로, 당김은 **만료를 앞당기는 가속**이지 새 의존이 아니다.
 
 `Prepare`는 커서가 아니라 **모드**다. deployment가 있으면 폴링이 올라가고 그 상태로 며칠도 대기한다.
 
