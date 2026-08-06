@@ -126,7 +126,12 @@ func (c *Coordinator) Sync(plan control.ObservationPlan)
 func (c *Coordinator) Stop()
 
 // control 틱의 첫 단계. 복사만 한다.
-func Assemble(c *Cache, spec control.SpecFacts, now time.Time) control.Snapshot
+//
+// `CRKey` 가 인자에 있는 이유는 캐시 스토어가 전부 그 키로 갈려 있기 때문이다
+// ([observe-cache.md](observe-cache.md)). CR 을 통째로 받지 않는 이유는
+// k8s 타입이 들어오면 조립이 그것을 판단 재료로 쓰게 되기 때문이고
+// ([workload.md](workload.md)), `CRKey` 는 이름과 네임스페이스뿐이라 그렇지 않다.
+func Assemble(c *Cache, cr CRKey, spec control.SpecFacts, now time.Time) control.Snapshot
 ```
 
 **`Sync`가 CR을 인자로 받지 않는다.** 받을 것이 없다 — 자기가 누구인지 이미 안다. 이것이 위 E1의 실제 모습이다.

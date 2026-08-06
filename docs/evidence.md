@@ -153,7 +153,7 @@ type memberEvidence struct {
     Role     contract.Role
     Healthy  bool   // 게이트 통과 결과 — **좌표 여럿을 합성한 것**
     Missing  bool
-    Deleting bool   // RDS 가 알려 준 것
+    Deleting bool   // RDS Status 가 deleting 인가. 정제가 접는다
     Host     string // 게시 직전에 고른 좌표. 이름이거나 IP 다
 }
 ```
@@ -303,7 +303,8 @@ monitor 가 A 에게 직접 물어 InRecovery=true 를 들고 있다  (fresh 할
 | `TestEvidence_PendingBlocksRDSEvidence` | `Pending` 이면 periodic 의 옛 답을 근거로 안 쓴다 |
 | `TestEvidence_PendingDoesNotBlockOtherEvidence` | RDS 를 기다리는 동안 프로브 근거로 전진한다 |
 | `TestEvidence_CompletedOtherQueryIsNotEvidence` | 다른 질문의 답을 내 답으로 안 읽는다 |
-| `TestEvidence_ConsumingAnswerClearsMailbox` | 답을 근거로 쓰면 그 자리가 `Idle` 로 돌아간다 |
+| `TestEvidence_ConsumingSuccessClearsMailbox` | 성공한 답을 근거로 쓰면 그 자리가 `Idle` 로 돌아간다 |
+| `TestEvidence_FailureStaysUntilCursorRelease` | 실패는 그 회차 내내 남아 재요청을 막는다 |
 | `TestEvidence_ReasksAfterConsume` | 소비한 뒤 같은 질문이 필요하면 다시 묻는다 |
 | `TestEvidence_MissingWithinGraceStaysProbed` | 유예 안이면 계획에서 안 뺀다 |
 | `TestEvidence_MissingGateDropsTarget` | 둘 다 넘기면 계획에서 뺀다 |

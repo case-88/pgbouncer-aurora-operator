@@ -32,7 +32,7 @@ type RenderInput struct {
 
 ```text
 runtime ->  apply.Merge(cr)                     한 틱에 한 번
-        ->  observe.Assemble(cache, spec, ...)  Snapshot 에 "이 spec 은 유효한가" 가 실린다
+        ->  observe.Assemble(cache, key, spec, ...)  Snapshot 에 "이 spec 은 유효한가" 가 실린다
         ->  apply.ApplyWorkload(in, ...)        **같은 병합**으로 렌더한다
 ```
 

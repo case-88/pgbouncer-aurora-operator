@@ -139,6 +139,8 @@ type Phase struct {
 func (c Cursor) precedes(next Cursor) bool
 ```
 
+**커서를 해제할 때 그 CR 의 RDS 우편함에 실패로 굳은 답이 있으면 회수한다** ([control.md](control.md)). 회차가 끝나야 같은 질문을 다시 물을 자격이 생긴다.
+
 **`Publishes` 가 취소 가능 여부를 정한다.** 게시한 phase 를 취소하면 **활성 설정은 바뀌었는데 그것을 마무리할 커서가 사라진다** ([state.md](state.md)).
 
 ## 전환별 phase 목록
@@ -175,8 +177,8 @@ type Receipt struct {
     Generation      int64
     Hosts           []string           // 게시한 순서 그대로
     Port            int32
-    Mode            contract.ApplyMode
-    ServerTLSMode   string             // 빈 값이면 사용자 설정 그대로였다 // 그때 고른 메소드
+    Mode            contract.ApplyMode // 그때 고른 메소드
+    ServerTLSMode   string             // 빈 값이면 사용자 설정 그대로였다
     SkipReloadAfter int64              // 0 이면 없음
     Converged       int64              // Done 에서 채운다. 수렴 확인한 generation
 }

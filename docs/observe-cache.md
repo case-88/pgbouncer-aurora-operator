@@ -271,9 +271,16 @@ func (c *Cache) putRDSPending(cr CRKey, b immediateBox)
 func (c *Cache) completeRDSIfCurrent(cr CRKey, id uint64, r RDSResult)
 func (c *Cache) expireRDSPending(cr CRKey, id uint64, now time.Time)
 
-// 조립이 부른다 — 답을 근거로 쓰면서 그 자리를 비운다.
+// 조립이 부른다 — **성공한 답**을 근거로 쓰면서 그 자리를 비운다.
 // id 가 지금 티켓일 때만 지운다. 그 사이 새 질문이 발급됐으면 건드리지 않는다.
+//
+// 실패한 답은 여기서 안 지운다 — 지우면 다음 틱이 곧바로 다시 쏘고,
+// RDS 가 죽어 있는 동안 100ms 마다 토큰을 태운다 ([concurrency.md](concurrency.md)).
 func (c *Cache) consumeRDSIfCurrent(cr CRKey, id uint64)
+
+// 커서를 해제할 때 부른다. **실패로 굳은 답을 회수한다.**
+// 회차가 끝나야 같은 질문을 다시 물을 자격이 생긴다.
+func (c *Cache) clearRDSPending(cr CRKey)
 
 // 코디네이터가 부른다 — 워커 정지와 짝이다
 func (c *Cache) dropProbe(key ProbeKey)

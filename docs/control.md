@@ -243,7 +243,6 @@ type ClusterFacts struct {
 // InstanceFacts 는 판정이 쓰는 것만 남긴다 — RDS 가 주는 상태 값은 수십 개인데
 // 우리가 아는 것은 `deleting` 하나뿐이므로 문자열을 나르지 않고 접어서 든다.
 type InstanceFacts struct {
-    Deleting bool
     Endpoint string
     Port     int32
     AZ       string // zone aware 가 읽는다 ([reader.md](reader.md)). 지금은 소비자가 없다
@@ -251,7 +250,7 @@ type InstanceFacts struct {
     // 아래 셋은 판정이 안 쓴다. report 로 나간다 ([crd.md](crd.md)).
     DBI    string // DbiResourceId — 이름이 옮겨 다녀도 물리를 따라간다
     Class  string // DBInstanceClass
-    Status string // RDS 원문 그대로. Deleting 은 이것을 접은 것이다
+    Status string // RDS 원문 그대로. 판정이 아는 값은 deleting 하나다
 }
 
 type BlueGreenDeploymentFacts struct {
@@ -331,7 +330,7 @@ type ManagerFacts struct {
 | `DiscoveryEntry.Rows` | 원본 행이다. **판정은 이미 끝났고** 설명은 표시의 일이다 |
 | `Err` 문자열 전부 | 조회가 실패했다는 사실은 `Checked=false` 가 이미 나른다 ([observe.md](observe.md)). 문자열은 사람이 볼 것이다 |
 | `Latency` | 운영 표시다. 판정이 쓰지 않는다 |
-| `RDSInstance.Status` 를 `Deleting` 으로 접는 것 | 판정이 아는 값이 `deleting` 하나뿐이다. **원문도 함께 남긴다** — `report` 가 쓴다 |
+| `RDSInstance.Status` 를 `bool` 로 접는 것 | 접은 값과 원문을 둘 다 들면 **같은 사실이 두 필드**가 된다. 원문 하나만 남기고 판정이 `deleting` 과 비교한다 |
 | `BlueGreenSwitchoverRelation` | 쌍은 라우팅에 쓰지 않는다 ([bluegreen.md](bluegreen.md)) |
 | `Level` · `HostCheck` | `ProbeFacts` 가 `Since`·`Count` 를 평평하게 들고, 엣지는 넷만 남긴다 |
 | `DeploymentObservation` 의 `UpdatedReplicas`·`AvailableReplicas` | 수렴 판정은 `ObservedGeneration` 과 ack 가 한다 |
@@ -478,7 +477,7 @@ const (
 
 ```text
 in, spec := apply.Merge(cr)                     <- 한 번만 병합한다. 결과가 둘로 갈린다
-snap     := observe.Assemble(cache, spec, now)  <- 판단이 쓰는 것만 SpecFacts 로
+snap     := observe.Assemble(cache, key, spec, now)  <- 판단이 쓰는 것만 SpecFacts 로
 dec      := control.Decide(snap, now)
 dec.Workload -> apply.ApplyWorkload(in, dec.AgentImage)   <- **같은 병합의 것**
 ```
@@ -520,16 +519,20 @@ agent 이미지   upgrade 판정         campaign 중에만        AgentImageOnl
 
 같은 질문을 **다른 전환에서** 또 물을 수 있고, `Completed` 가 남아 있으면 옛 답을 이번 답으로 읽는다. RDS fresh 창이 5분이라 시각으로도 안 걸러진다.
 
-**조립이 그 답을 근거로 쓰면서 상자를 비운다.** 답은 한 번 소비되면 끝이므로 다음 전환은 언제나 빈 상자에서 시작하고, **회차를 질문에 실을 이유가 없다.**
+**비우는 자리가 둘이고 나누는 기준은 성공이다.**
 
 ```text
-조립이 Completed 를 읽어 Snapshot 에 넣는다  ->  같은 자리를 Idle 로 되돌린다
-다음에 같은 질문이 필요하면  ->  Idle 이니 새로 요구한다
+Completed{성공}   조립이 근거로 쓰면서 비운다      다음에 필요하면 다시 묻는다
+Completed{실패}   조립은 "근거 없음" 으로 읽고 둔다  커서를 해제할 때 비운다
 ```
 
-**티켓이 그대로일 때만 비운다** ([observe-cache.md](observe-cache.md)의 `consumeRDSIfCurrent`). 읽는 사이 워커가 새 티켓을 발급했으면 그것은 다음 질문의 것이므로 건드리지 않는다.
+**성공을 바로 비우는 이유**는 커서가 열려 있는 동안에도 같은 질문을 다시 물을 수 있기 때문이다. 답을 붙들고 있으면 두 번째 물음이 첫 번째 답을 받는다.
 
-**커서 해제를 기다리지 않는 이유는 소비 시점이 더 이르기 때문이다.** 커서가 열려 있는 동안에도 같은 질문을 다시 물을 수 있고, 그때 옛 답이 남아 있으면 안 된다.
+**실패를 안 비우는 이유**는 그 회차에 다시 쏘지 않기로 했기 때문이다 ([concurrency.md](concurrency.md)). **RDS 는 가속이지 유일한 길이 아니므로** 답을 못 받았으면 그 판정은 다른 경로로 간다 — 비우면 다음 틱이 곧바로 같은 질문을 다시 낸다.
+
+> **그래서 `immediate` 을 쏘는 자리는 커서를 갖는다.** 커서 없이 쏘면 실패한 답을 비울 곳이 없다 ([reader.md](reader.md) · [ADR 0020](decisions/0020-rds-immediate-is-asynchronous.md)).
+
+**티켓이 그대로일 때만 비운다** ([observe-cache.md](observe-cache.md)). 읽는 사이 워커가 새 티켓을 발급했으면 그것은 다음 질문의 것이므로 건드리지 않는다.
 
 > **재시작 경계가 없다.** 우편함은 메모리에 있어 프로세스와 함께 사라진다 — *"비우기 전에 죽으면"* 이라는 자리가 아예 없다.
 
