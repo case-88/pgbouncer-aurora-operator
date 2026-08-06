@@ -104,7 +104,7 @@ level=info cr=ns/db transition=BlueGreen phase=Switch step=Started
 
 ## `tick_interval` 이 `tick_duration` 과 별개인 이유
 
-**틱이 빨라도 간격이 밀릴 수 있다.** RDS immediate 를 쏘거나 CR 쓰기가 충돌하면 다음 틱이 늦는다.
+**틱이 빨라도 간격이 밀릴 수 있다.** CR 쓰기가 충돌하면 다음 틱이 늦는다.
 
 ```text
 duration 짧다 + interval 김   ->  스케줄러가 밀렸다

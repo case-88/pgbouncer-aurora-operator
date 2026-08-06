@@ -52,4 +52,4 @@
 | [0017](0017-control-exports-are-four.md) | control 이 export 하는 것은 넷이다 | 유효 |
 | [0018](0018-cron-is-a-wall-clock-subject.md) | cron 은 벽시계 주체가 소유한다 | 유효 |
 | [0019](0019-contract-mismatch-is-unblocked-by-upgrade-policy.md) | contract 불일치는 업그레이드 정책이 푼다 | 유효 |
-| [0020](0020-rds-immediate-is-asynchronous.md) | RDS immediate 은 비동기다 | 유효 |
+| [0020](0020-rds-immediate-is-asynchronous.md) | 급한 RDS 근거는 주기를 당겨서 얻는다 | 유효 |

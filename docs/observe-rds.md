@@ -109,7 +109,7 @@ const (
 
 ### 받는 것 — `RDSEntry`
 
-**호출은 리전 벌크 하나이고 결과는 CR 별로 나눠 쓴다.** 그러지 않으면 **CR 하나만 물어본 immediate 결과가 나머지 CR 의 값을 지운다** — periodic 은 리전 전체를 담아 오지만 immediate 은 한 클러스터만 묻기 때문이다(위).
+**호출은 리전 벌크 하나이고 결과는 CR 별로 나눠 쓴다.** 한 CR 을 위해 갱신을 당겨도 **그 CR 의 항목만 바뀐다** — 전역 하나에 담으면 당김이 나머지 CR 의 값까지 흔든다.
 
 ```go
 // RDSOutcome 과 DeploymentStatus 는 값까지 control 이 소유한다 ([control.md](control.md)) —
@@ -160,7 +160,7 @@ const InstanceDeleting InstanceStatus = "deleting"
 
 > **슬롯이 CR 별이므로 `Cluster` 와 `BlueGreen` 이 단수다.**
 
-이전 초안은 이 스토어를 전역 하나로 두어 셋 다 맵이었고, 조립이 자기 CR 식별자로 꺼냈다. **그 모양은 immediate 을 표현하지 못한다** — 한 클러스터만 물어 온 답을 그대로 `Store` 하면 나머지 CR 이 지워지고, 지우지 않으려면 맵을 병합해야 하는데 그것은 *"항목은 통째로 교체한다"* 를 깨는 유일한 예외가 된다.
+이전 초안은 이 스토어를 전역 하나로 두어 셋 다 맵이었고, 조립이 자기 CR 식별자로 꺼냈다. **그 모양은 CR 별 당김을 표현하지 못한다** — 한 CR 을 위해 돈 갱신 결과를 그대로 `Store` 하면 나머지 CR 이 지워지고, 지우지 않으려면 맵을 병합해야 하는데 그것은 *"항목은 통째로 교체한다"* 를 깨는 유일한 예외가 된다.
 
 **슬롯을 나누면 그 예외가 필요 없다.**
 
@@ -214,46 +214,83 @@ deployment는 **cluster ARN**으로 잇는다 — `Source`가 우리 클러스�
 
 **캐시가 스스로를 신선하게 만들면 안 된다.** `FromCache=true`인 결과로 신선도 시계를 다시 찍지 않는다. 그러지 않으면 낡은 캐시가 영원히 신선해진다.
 
-### immediate는 전환 판정에만 쓴다
+### 급하면 다음 주기를 당긴다
+
+주기가 5분이라 전환 판정에는 늦다. 그때 **같은 갱신을 즉시 당긴다.**
+
+```text
+주기 타이머  ─┐
+              ├─▶  같은 Refresh 를 실행한다  ─▶  rds 슬롯을 통째로 교체
+control 요청 ─┘
+```
+
+**당겨진 갱신도 periodic 과 똑같다.** 같은 체인을 돌고 같은 전체 그림을 만들고 같은 슬롯에 원자적으로 게시한다 — **결과가 사는 자리가 하나뿐이다.**
+
+```go
+// 그 CR 의 다음 갱신을 즉시 당긴다. 이미 도는 중이면 끝난 뒤 한 번 더 돈다.
+// 여러 요청은 하나로 합쳐진다.
+func (w *RDSWorker) Refresh(cr CRKey)
+```
+
+#### 무엇이 이것을 부르나
 
 | 트리거 | 관측만으로 구별이 안 되는 것 |
 |---|---|
 | Blue/Green 시작 확정 | blue writer 쓰기 잠김이 스위치인가 다른 이유인가 |
 | Blue/Green 종료 확정 | Blue/Green 메타데이터 함수가 없으면 전환이 끝났는지 알 길이 없다 |
-| failover 창의 old writer | unhealthy가 재시작인가 **삭제**인가 |
+| failover 창의 old writer | unhealthy 가 재시작인가 **삭제**인가 |
 
-셋 다 **전환이 진행 중일 때**이고, 셋 다 프로브와 discovery로는 답할 수 없는 질문이다.
+셋 다 **전환이 진행 중일 때**이고, 셋 다 프로브와 discovery 로는 답할 수 없다.
 
-**셋 다 한 호출이면 답이 나온다.**
+**평상시에는 안 부른다.** 새 멤버 승인처럼 급하지 않은 것은 주기가 알아서 가져온다.
+
+#### 요청 뒤에 시작한 갱신만 근거다
+
+**당기는 것으로는 부족하다.** 요청하는 순간 이미 도는 중인 갱신이 있으면, 그 결과는 **요청 전의 사실**이다.
 
 ```text
-BlueGreenStart   DescribeBlueGreenDeployments   내 클러스터의 deployment Status
-BlueGreenEnd     같음
-WriterDeleted    DescribeDBInstances            이 인스턴스가 deleting 인가
+t0  갱신 시작
+t1  control 이 Refresh 를 요청한다
+t2  t0 의 갱신이 끝나고 ObservedAt=t2 로 게시된다
+       -> 시각만 보면 t1 뒤라서 새것처럼 보인다
+       -> 그런데 데이터는 t0 의 것이다
 ```
 
-> **immediate 은 체인을 돌지 않는다.** 좌표를 만드는 3단 체인(위)은 periodic 의 일이고, immediate 은 **급한 질문 하나**다. 체인을 돌면 예산이 배수가 되고, 그만큼 우편함을 오래 붙들게 된다(아래).
+그래서 **둘이 함께 성립해야 한다.**
 
-**평상시 판단에는 쓰지 않는다.** 새 멤버 승인처럼 급하지 않은 것은 periodic 캐시로 한다 — immediate 은 토큰을 즉시 한 장 먹으므로([ADR 0007](decisions/0007-rds-central-worker-token-bucket.md)), 기다려도 되는 일에 그 대가를 치를 이유가 없다.
-
-### immediate 은 우편함 하나로 관리한다
-
-**버킷에서 1장 빼는 순간 누가·무엇을·언제 가 정해진다.** 그것을 CR 별 우편함 하나에 담는다 — control 이 보는 모양은 [control.md](control.md)의 `RDSPendingFacts` 다.
-
-```go
-// immediateBox 는 CR 하나의 immediate 상태다. **포인터 하나로 원자 교체한다.**
-// 상태를 둘로 나누면 읽는 쪽이 찢어진 그림을 본다 (아래).
-type immediateBox struct {
-    state    control.RDSPendingState
-    ticketID uint64   // 발급마다 증가. 늦게 온 답을 가려낸다
-    query    control.RDSQuery
-    expires  time.Time // Pending 일 때. --rds-api-timeout + 1초
-
-    outcome    control.RDSOutcome // Completed 일 때
-    answer     control.RDSAnswerFacts
-    observedAt time.Time
-}
+```text
+워커   요청이 오면 도는 중이어도 끝난 뒤 한 번 더 돈다
+판정   그 갱신이 **언제 시작했나** 를 본다.  요청 시각보다 뒤여야 자기 근거다
 ```
+
+**`RDSEntry` 가 시작 시각을 함께 든다**(위 `StartedAt`). 완료 시각만으로는 위 구간을 가릴 수 없다.
+
+**판정이 쓰는 기준 시각은 커서의 `Since` 다** — 요청하기 전에 그 단계를 커밋했으므로([control.md](control.md)) 그것이 곧 *"내가 묻기 시작한 때"* 다.
+
+#### 우편함이 없다
+
+이전 초안은 요청마다 티켓을 발급하고 그 답을 CR 별 우편함에 담았다. **갱신을 당기는 것으로 같은 문제가 풀리므로 그 구조가 통째로 사라진다.**
+
+```text
+없어진 것   immediateBox · ticketID · Pending/Completed 상태
+            소비 후 비우기 · 커서 해제 시 회수 · 만료 백스톱
+남은 것     rds 슬롯 하나 · 주기 하나 · Refresh 하나
+```
+
+**늦게 온 답이 새 요청을 덮는 문제도 없다.** 결과가 슬롯 하나를 통째로 교체하고, 판정은 시각으로 자기 것인지 가른다 — 상태 기계가 아니라 **비교 한 줄**이다.
+
+> AWS JDBC wrapper 도 같은 구조다 — 주기 갱신과 `forceRefresh` 가 **같은 공유 토폴로지 캐시**를 쓴다. 별도 요청 상태를 두지 않는다.
+
+#### 합쳐서 한 번만 돈다
+
+```text
+같은 CR 에 요청이 여러 번   ->  하나로 합친다.  갱신은 한 번 더 돌 뿐이다
+100ms 틱이 계속 요청        ->  같음.  API 호출이 틱 수만큼 늘지 않는다
+```
+
+**토큰 버킷과 비행 상한은 그대로다.** 갱신 하나가 체인 여러 호출을 돌므로 그 예산은 여전히 필요하다.
+
+### 워커
 
 ```go
 // RDSWorker 는 대장 4번의 중앙 워커다. 전역 하나이고 CR 별이 아니다.
@@ -263,15 +300,15 @@ type RDSWorker struct {
     cfg    RDSConfig
     bucket *tokenBucket // 전역 하나. 충전율은 --rds-api-per-second
 
-    // 비행 중인 호출. 상한이 있어야 100ms 틱이 goroutine 을 무한히 만들지 않는다.
+    // 비행 중인 갱신. 상한이 있어야 CR 이 여럿일 때 goroutine 이 무한히 늘지 않는다.
     inflight chan struct{}
 
-    mu        sync.Mutex // 아래 넷을 지킨다. 뜨거운 경로가 아니다
+    mu        sync.Mutex      // 아래 다섯을 지킨다. 뜨거운 경로가 아니다
     ctx       context.Context // Run 이 채운다. 비행 중인 호출이 이것을 쓴다 (아래)
-    accepting bool            // false 면 TryImmediate 가 전부 거부한다
-    wg        sync.WaitGroup  // 승인된 호출만 여기 든다
+    accepting bool            // false 면 Refresh 가 전부 거부한다
+    wg        sync.WaitGroup  // 승인된 갱신만 여기 든다
     managed   map[CRKey]RDSRegistration
-    ticketID  uint64 // 발급 일련번호. 0 은 "없음" 이다
+    pending   map[CRKey]bool // 당김 요청이 밀려 있다. 여러 번 와도 하나다 (위)
 }
 
 // RDSRegistration 은 그 CR 에 대해 무엇을 물을지다.
@@ -280,23 +317,6 @@ type RDSRegistration struct {
     Cluster          string
     BlueGreenEnabled bool // false 면 그 CR 의 B/G describe 만 뺀다
 }
-
-// RDSResult 는 호출 하나의 결과다. 성공·타임아웃·실패 셋 다 여기로 온다 —
-// 실패도 사실이므로 error 로 위로 던지지 않는다 (I-6).
-type RDSResult struct {
-    Outcome    control.RDSOutcome
-    Answer     control.RDSAnswerFacts
-    Err        string
-    ObservedAt time.Time
-}
-
-// TryImmediate 는 토큰 획득과 Pending 게시를 **한 동작으로** 한다.
-// 토큰을 못 얻으면 상자를 건드리지 않고 ok=false 를 준다.
-func (w *RDSWorker) TryImmediate(cr CRKey, q control.RDSQuery) (ticketID uint64, ok bool)
-
-// CompleteIfCurrent 는 id 가 지금 티켓일 때만 Pending -> Completed 한다.
-// **늦게 온 답은 조용히 버려진다.**
-func (w *RDSWorker) CompleteIfCurrent(cr CRKey, id uint64, r RDSResult)
 
 // RDSAPI 는 우리가 쓰는 세 호출뿐이다. 테스트가 이것만 채우면 되고,
 // **SDK 타입이 observe 안에서 멈춘다** — control 은 이 이름을 볼 수 없다.
@@ -317,11 +337,11 @@ func (w *RDSWorker) Register(cr CRKey, reg RDSRegistration)
 func (w *RDSWorker) Unregister(cr CRKey)
 
 type RDSConfig struct {
-    Every   time.Duration // --rds-api-interval
-    Timeout time.Duration // --rds-api-timeout
-    Rate    float64       // --rds-api-per-second
-    Burst   int
-    Inflight int          // 동시 비행 상한
+    Every    time.Duration // --rds-api-interval
+    Timeout  time.Duration // --rds-api-timeout
+    Rate     float64       // --rds-api-per-second
+    Burst    int
+    Inflight int // 동시 비행 상한
 }
 ```
 
@@ -331,152 +351,50 @@ type RDSConfig struct {
 
 ```text
 leader runnable 시작   ->  Run(leaderCtx)
-                           periodic 루프가 돌고 immediate 접수가 열린다
+                           주기 루프가 돌고 Refresh 접수가 열린다
 
 leaderCtx 취소         ->  신규 접수부터 닫는다
-                       ->  비행 중인 호출의 ctx 가 취소된다
+                       ->  비행 중인 갱신의 ctx 가 취소된다
                        ->  승인된 goroutine 을 전부 기다린다
                        ->  Run 이 반환한다
 ```
 
-**`Run` 이 반환한 뒤에는 이 워커가 캐시를 더 쓰지 않는다.** 다른 워커의 `Stop` 계약과 같은 보장이고, 주는 쪽이 메소드가 아니라 context 라는 것만 다르다.
+**`Run` 이 반환한 뒤에는 이 워커가 캐시를 더 쓰지 않는다.**
 
-#### 신규 접수를 먼저 닫아야 한다
+#### 신규 갱신을 먼저 닫아야 한다
 
 `WaitGroup` 은 `Wait` 가 도는 중에 `Add` 하면 계약 위반이다.
 
 ```text
-Wait 시작
-   동시에 TryImmediate 가 wg.Add        ← 여기가 깨진다
+종료      mu 를 잡는다  ->  accepting=false  ->  **mu 를 푼다**  ->  cancel  ->  wg.Wait
+Refresh   mu 안에서 accepting 확인 + wg.Add 까지 끝내고 **락을 푼 뒤** goroutine 시작
 ```
 
-그래서 순서를 이렇게 잡는다.
-
-```text
-종료          mu 를 잡는다
-              accepting = false
-              **mu 를 푼다**          <- 여기서 풀어야 한다
-              cancel()
-              wg.Wait()
-
-TryImmediate  mu 안에서 accepting 확인 + wg.Add 까지 끝내고
-              **락을 푼 뒤** goroutine 을 시작한다
-```
-
-**`Wait` 를 락 안에서 하면 교착이다.** 비행 중인 goroutine 이 끝나려면 `CompleteIfCurrent` 가 상자를 바꿔야 하고 그것도 `mu` 를 잡는다 — 종료가 `mu` 를 쥔 채 기다리면 그 goroutine 이 락을 못 얻고, `wg.Done` 도 영영 안 온다.
-
-**`accepting=false` 만 락 안에서 하면 충분하다.** 그 뒤로는 새 `wg.Add` 가 없으므로 `Wait` 가 밖에서 돌아도 안전하다.
-
-**`accepting=false` 뒤의 `TryImmediate` 는 전부 거부한다.** `Busy` 와 같은 자리이므로 상자를 안 건드리고, 그 CR 의 다음 틱은 근거 없이 간다.
+**`Wait` 를 락 안에서 하면 교착이다.** 비행 중인 goroutine 이 끝나려면 `pending` 을 지워야 하고 그것도 `mu` 를 잡는다 — 종료가 `mu` 를 쥔 채 기다리면 그 goroutine 이 락을 못 얻고 `wg.Done` 도 영영 안 온다.
 
 #### 새 CR 은 다음 주기를 기다리지 않는다
 
-`Register` 는 **그 CR 몫의 첫 조회를 즉시 깨운다.** periodic 이 5분 주기이므로 그냥 두면 새 CR 이 최악 5분 동안 RDS 사실 없이 돈다.
+`Register` 는 **그 CR 몫의 첫 조회를 즉시 깨운다.** 주기가 5분이므로 그냥 두면 새 CR 이 최악 5분 동안 RDS 사실 없이 돈다.
 
-**`Unregister` 뒤에 도착한 답은 버린다.** `managed` 에 없는 CR 의 결과는 쓸 자리가 없다 — 그 CR 의 캐시 항목은 코디네이터가 이미 지웠다 ([observe-coordinator.md](observe-coordinator.md)).
+**`Unregister` 뒤에 도착한 갱신 결과는 버린다.** `managed` 에 없는 CR 의 결과는 쓸 자리가 없다 — 그 CR 의 캐시 항목은 코디네이터가 이미 지웠다 ([observe-coordinator.md](observe-coordinator.md)).
 
 #### `ctx` 를 struct 가 드는 이유
 
-`TryImmediate` 는 `ctx` 를 인자로 받지 않는다 — 부르는 쪽은 control 틱이고 그 틱의 수명은 이 호출과 무관하다. **비행 중인 호출이 써야 할 것은 leader 의 수명**이므로 `Run` 이 그것을 struct 에 넣어 둔다.
+`Refresh` 는 `ctx` 를 인자로 받지 않는다 — 부르는 쪽은 control 틱이고 그 틱의 수명은 이 갱신과 무관하다. **비행 중인 호출이 써야 할 것은 leader 의 수명**이므로 `Run` 이 그것을 struct 에 넣어 둔다.
 
 **없으면 취소가 안 닿는다.** `cancel` 만 들고 `ctx` 를 안 들면 SDK 호출에 넘길 것이 없어, leader 를 잃은 옛 워커가 나중에 캐시를 쓸 수 있다.
 
-#### 만료도 티켓으로 가른다
+#### 비행 중인 갱신에 상한을 둔다
 
-`expireRDSPending(cr, id, now)` 가 `id` 를 받는 이유는 `CompleteIfCurrent` 와 같다 — **만료 시계가 도는 사이에 새 티켓이 발급될 수 있고**, `id` 가 없으면 만료가 남의 요청을 지운다.
+토큰 버킷은 **호출 시작률**만 제한한다. 갱신 하나가 체인 여러 호출을 돌고 CR 이 여럿이면 **이미 시작된 것이 동시에 여럿** 살아 있을 수 있다.
 
-**부르는 것은 워커의 `Run` 루프다.** 상자를 소유한 쪽이 회수도 해야 CR 마다 타이머를 두지 않는다.
-
-#### 판정이 보는 것은 셋이다
-
-```text
-Idle                          물어본 적 없다.  요구할 수 있다
-Pending                       발급받고 답을 기다린다.  다시 요구하지 않는다
-Completed + Query 가 같다     이 질문의 답이다.  쓴다
-Completed + Query 가 다르다   내 질문이 아니다.  새로 요구한다
-```
-
-**막는 것은 그 질문 하나다.** 다른 시나리오도, 같은 시나리오의 다른 나가는 길도 계속 돈다 — Blue/Green `Suspect` 은 RDS 말고도 **green writer 쓰기 개방**과 **blue 의 read-only 복귀**로 빠져나가고, 그 둘은 monitor 가 본다 ([bluegreen.md](bluegreen.md)).
-
-**이것이 재발사를 막는다.** 왕복이 ~1초인데 고속 틱이 100ms 이므로, 없으면 **답 하나 받는 동안 열 번 쏘고 버킷을 통째로 먹는다.**
-
-**`Busy` 는 상자에 안 들어간다.** 토큰을 못 얻은 것은 **제출 결과**이지 관측이 아니다 — 상자는 `Idle` 로 남고 다음 틱이 다시 요구한다. *"immediate 가 거부되면 대기시키지 않는다"* 가 그대로 유지된다([ADR 0007](decisions/0007-rds-central-worker-token-bucket.md)).
-
-#### `ticketID` 가 없으면 늦은 답이 후속 요청을 죽인다
-
-```text
-t0  티켓 A = WriterDeleted.  호출 A 비행 중
-t1  주도권 변경 → 티켓 B = BlueGreenStart.  호출 B 비행 중
-t2  호출 A 가 늦게 완료
-      id 없이 완료하면   ->  상자가 Completed(A) 가 되고 B 를 기다리던 판정이
-                            A 의 답을 자기 답으로 읽는다
-      CompleteIfCurrent  ->  id 가 B 것이 아니므로 버린다.  상자는 Pending(B) 그대로
-```
-
-**"버린 티켓의 답은 무해하다" 가 성립하려면 id 로 막아야 한다.** 답이 캐시에 들어가는 것은 무해하지만, **상태를 건드리는 것은 무해하지 않다.**
-
-#### 상자가 하나인 이유는 찢어짐이다
-
-상태와 답을 서로 다른 슬롯에 두면 읽는 쪽이 이렇게 본다.
-
-```text
-view        옛 답 Load
-완료        새 답 Store
-완료        대기 해제 Store
-view        대기 해제 Load
-            ─────────────────────
-            "답이 왔다" 인데 들고 있는 것은 옛 답
-```
-
-판정이 **상태 자체를 증명으로 쓰므로**([evidence.md](evidence.md)) 둘은 독립 항목이 아니라 **하나의 논리 상태**다. 포인터 하나로 바꾸면 그 자리가 없어진다.
-
-#### periodic 결과를 덮지 않는다
-
-immediate 은 **API 하나만 부른다**(위). 그 답을 periodic 슬롯에 통째로 쓰면 나머지가 사라진다.
-
-```text
-periodic   {Cluster, Instances, BlueGreen}   전부
-immediate  BlueGreen 하나만
-통째 교체   -> Cluster · Instances 소실
-```
-
-옛 값을 복사해 채우는 것은 더 나쁘다 — **낡은 값에 새 `ObservedAt` 을 찍어 fresh 로 승격**한다.
-
-**그래서 슬롯이 둘이다.** periodic 은 `rds` 에 전체 그림을, immediate 은 상자에 그 질문의 답만 담는다. 판정은 *"내 질문의 답이 상자에 있으면 그것을, 없으면 periodic 을"* 본다.
-
-#### 만료는 백스톱이다 — `--rds-api-timeout` + 1초
-
-정상 경로에선 안 쓰인다.
-
-```text
-호출 성공 · 타임아웃 · API 실패   ->  CompleteIfCurrent 가 Completed 로 바꾼다
-워커가 죽음                      ->  ★ 만료가 회수 ★
-```
-
-**마지막 하나만을 위한 것이다.** 없으면 그 CR 의 그 판정이 **영원히** 근거를 못 받는다.
-
-`+1초` 는 fresh 창과 같은 이유다 — 정확히 타임아웃과 같게 두면 `Outcome=Timeout` 이 상자에 닿기 직전에 만료되어 그 틈에 한 장을 더 쓴다.
-
-**만료는 `Idle` 로 되돌린다.** 그냥 지우는 것과 같아 보이지만 다르다 — 만료된 티켓의 `ticketID` 는 다시 쓰이지 않으므로, **늦게 온 옛 답이 새 요청을 건드리지 못한다.**
-
-#### 비행 중인 호출에 상한을 둔다
-
-토큰 버킷은 **호출 시작률**만 제한한다. 왕복이 ~1초이고 CR 이 여럿이면 **이미 시작된 호출이 동시에 여럿** 살아 있을 수 있다.
-
-```text
-CR 이 20 개 · 전부 창이 열림   ->  immediate 20 개가 동시에 비행
-periodic 도 그 사이에 돈다
-```
-
-`inflight` 채널이 그 수를 막는다. **꽉 차 있으면 `TryImmediate` 는 토큰을 쓰지 않고 `ok=false` 를 준다** — `Busy` 와 같은 자리이고, 다음 틱이 다시 요구한다.
-
-**goroutine 의 주인은 워커다.** manager 가 워커를 멈출 때 비행 중인 호출을 기다린다 — 워커 정지가 동기인 것과 같은 이유다([observe-worker.md](observe-worker.md)). ctx 는 leader 컨텍스트에서 내려오므로 **리더십을 잃으면 호출도 끊긴다.**
+`inflight` 채널이 그 수를 막는다. **꽉 차 있으면 `Refresh` 는 `pending` 만 세우고 돌아온다** — 자리가 나면 그때 돈다.
 
 ### 호출 규율
 
 > 락을 기다리지 않는다. 타임아웃을 넘겨 틱을 붙들지 않는다. **낡은 캐시를 새 관측인 척 넘기지 않는다.**
 
-티켓을 못 얻으면 즉시 `Busy`로 돌아온다 ([ADR 0007](decisions/0007-rds-central-worker-token-bucket.md)).
+토큰을 못 얻으면 즉시 `Busy` 로 돌아온다 ([ADR 0007](decisions/0007-rds-central-worker-token-bucket.md)).
 
 **periodic이 실패하면 잠시 보류한다.** 곧바로 다음 주기에 다시 때리면 실패가 반복될 때 예산만 태운다.
 
@@ -494,9 +412,13 @@ periodic 도 그 사이에 돈다
 | 이름 | 잠그는 것 |
 |---|---|
 | `TestRDSChainStopsOnEmptyStep` | 앞 단계가 비면 뒤를 부르지 않는다 |
-| `TestRDSBusyIsNotFailure` | 티켓 거부는 실패가 아니라 사실이다 |
-| `TestRDSStopRejectsNewSubmissions` | `accepting=false` 뒤의 `TryImmediate` 는 전부 거부 |
+| `TestRDSBusyIsNotFailure` | 토큰 부족은 실패가 아니라 사실이다 |
+| `TestRDSStopRejectsNewSubmissions` | `accepting=false` 뒤의 `Refresh` 는 전부 거부 |
 | `TestRDSStopWaitsWithoutHoldingLock` | 비행 중인 완료가 락을 얻어 끝난다 — 교착이 없다 |
 | `TestRDSRunReturnsAfterInflightDone` | `Run` 반환 뒤에는 캐시를 더 쓰지 않는다 |
 | `TestRDSRegisterWakesFirstRound` | 새 CR 이 5분을 기다리지 않는다 |
 | `TestRDSUnregisterDropsLateResult` | 뗀 CR 의 늦은 답이 캐시에 안 닿는다 |
+| `TestRDSRefreshCoalesces` | 요청이 여러 번 와도 갱신은 한 번 더 돌 뿐이다 |
+| `TestRDSRefreshDuringRunSchedulesAnother` | 도는 중에 요청이 오면 끝난 뒤 한 번 더 돈다 |
+| `TestRDSRefreshReplacesWholeEntry` | 당겨진 갱신도 주기와 같은 전체 그림을 만든다 |
+| `TestRDSEntryCarriesStartedAt` | 완료 시각과 시작 시각을 함께 든다 |

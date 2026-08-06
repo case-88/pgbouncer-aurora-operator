@@ -175,7 +175,7 @@ Decision.RDS = {Kind: WriterDeleted, Cluster: <이 클러스터>, Subject: <구 
 
 **`Subject` 가 필요한 유일한 종류다.** 나머지 둘은 클러스터 전체를 묻는다 ([control.md](control.md)).
 
-**쏘기 전에 커서가 이미 커밋돼 있다.** `Switch/Done` 이 그것이고, 답은 다음 틱의 조립이 읽는다 ([ADR 0020](decisions/0020-rds-immediate-is-asynchronous.md)). 답을 기다리는 동안 우편함이 `Pending` 이므로 **다시 요구하지 않는다** ([evidence.md](evidence.md)).
+**요청 전에 커서가 이미 커밋돼 있다.** `Switch/Done` 이 그것이고, 그 `Since` 가 곧 *"내가 묻기 시작한 때"* 다 — **그 뒤에 시작한 갱신만 이 판정의 근거다** ([evidence.md](evidence.md)). 결과는 다음 틱의 조립이 읽는다 ([ADR 0020](decisions/0020-rds-immediate-is-asynchronous.md)).
 
 #### 답이 무엇이든 창은 닫힌다 — 시각만 다르다
 

@@ -8,7 +8,7 @@
 
 ---
 
-## 스토어는 일곱이다
+## 스토어는 여섯이다
 
 | 스토어 | 키 | 항목 | 갱신자 | 주기 |
 |---|---|---|---|---|
@@ -16,11 +16,10 @@
 | `probe` | `{CR, lane, member, coordinate}` | `ProbeEntry` | 그 구독의 monitor 워커 | 10s · 1s · 100ms |
 | `bluegreenMetadata` | CR | `BlueGreenMetadataEntry` | 그 CR 의 B/G 워커 | 60s · 1s · 100ms |
 | `resolve` | CR | `ResolveEntry` | 그 CR 의 resolve 루프 | 1s |
-| `rds` | CR | `RDSEntry` | RDS 중앙 워커 | 5분 + immediate |
-| `rdsImmediate` | CR | `immediateBox` | RDS 중앙 워커 | 발급·완료·만료 시 |
+| `rds` | CR | `RDSEntry` | RDS 중앙 워커 | 5분 · 당겨지면 그때 |
 | `kube` | CR | `KubeEntry` | informer | watch |
 
-**`rds` 도 CR 별이다.** 호출은 리전 벌크 하나지만([ADR 0007](decisions/0007-rds-central-worker-token-bucket.md)) **결과는 CR 별로 나눠 쓴다** — 그러지 않으면 CR 하나만 물어본 immediate 결과가 나머지 CR 의 값을 지운다([observe-rds.md](observe-rds.md)).
+**`rds` 도 CR 별이다.** 호출은 리전 벌크 하나지만([ADR 0007](decisions/0007-rds-central-worker-token-bucket.md)) **결과는 CR 별로 나눠 쓴다** — 한 CR 의 갱신이 나머지 CR 의 값을 건드리지 않는다([observe-rds.md](observe-rds.md)).
 
 **갱신자는 여전히 하나다.** 중앙 워커 하나가 슬롯 N 개를 다 쓰므로 두 goroutine 이 같은 슬롯에 쓸 일이 없다.
 
@@ -79,11 +78,9 @@ type Cache struct {
     resolve   map[CRKey]*atomic.Pointer[ResolveEntry]
     kube      map[CRKey]*atomic.Pointer[KubeEntry]
 
-    rds map[CRKey]*atomic.Pointer[RDSEntry] // periodic 이 만든 전체 그림
-
-    // immediate 의 상태와 답을 **한 값으로** 든다. 둘로 나누면 읽는 쪽이
-    // 찢어진 그림을 본다 ([observe-rds.md](observe-rds.md)).
-    rdsImmediate map[CRKey]*atomic.Pointer[immediateBox]
+    // 주기 갱신과 당겨진 갱신이 **같은 자리**에 쓴다 ([observe-rds.md](observe-rds.md)).
+    // 결과가 사는 곳이 하나뿐이라 "어느 쪽 답인가" 를 물을 일이 없다.
+    rds map[CRKey]*atomic.Pointer[RDSEntry]
 }
 ```
 
@@ -265,17 +262,6 @@ func (c *Cache) PutRDS(cr CRKey, e RDSEntry)
 // 코디네이터의 resolve 루프가 부른다
 func (c *Cache) PutResolve(cr CRKey, e ResolveEntry)
 
-// RDS 중앙 워커만 부른다. 셋 다 상자를 통째로 교체한다 —
-// 상태와 답이 한 포인터에 있으므로 중간 그림이 보이지 않는다.
-func (c *Cache) putRDSPending(cr CRKey, b immediateBox)
-func (c *Cache) completeRDSIfCurrent(cr CRKey, id uint64, r RDSResult)
-func (c *Cache) expireRDSPending(cr CRKey, id uint64, now time.Time)
-
-// 커서를 해제할 때 runtime 이 부른다 — **그 회차의 답을 회수한다.**
-// `Completed` 는 답의 내용과 무관하게 여기까지 남는다 (아래).
-// 회차가 끝나야 같은 질문을 다시 물을 자격이 생긴다.
-func (c *Cache) ClearRDSOnCursorRelease(cr CRKey)
-
 // 코디네이터가 부른다 — 워커 정지와 짝이다
 func (c *Cache) dropProbe(key ProbeKey)
 func (c *Cache) dropCR(cr CRKey)
@@ -291,7 +277,6 @@ type cacheView struct {
     Probes    []ProbeEntry
     Resolve      *ResolveEntry
     RDS          *RDSEntry     // periodic
-    RDSImmediate *immediateBox // 상태와 답이 한 값이다
     Kube      *KubeEntry
 }
 ```
@@ -390,7 +375,7 @@ mu.Lock
 mu.Unlock
 ```
 
-**`dropCR` 이 `rds` 와 `rdsImmediate` 도 지운다.** 전부 CR 별이므로 예외가 없다 — 이전 초안은 `rds` 만 전역이라 *"지울 수 없다"* 는 예외를 두고 있었다.
+**`dropCR` 이 `rds` 도 지운다.** 전부 CR 별이므로 예외가 없다 — 이전 초안은 `rds` 만 전역이라 *"지울 수 없다"* 는 예외를 두고 있었다.
 
 ### `Put`이 `Level`을 만든다
 
@@ -426,8 +411,8 @@ mu.Unlock
 | `TestCache_SlotReuseKeepsCount` | 워커가 재시작해도 누적이 이어진다 |
 | `TestCache_MissingCountsOnlyCheckedPasses` | 조회 실패한 패스를 부재로 세지 않는다 |
 | `TestCache_MissingResetsOnReturn` | 멤버가 돌아오면 누적이 지워진다 |
-| `TestCache_ImmediateDoesNotClobberPeriodic` | immediate 답이 periodic 의 전체 그림을 안 덮는다 |
-| `TestCache_LateCompletionIgnored` | 옛 `ticketID` 의 완료가 새 요청을 안 건드린다 |
+| `TestCache_RefreshReplacesWholeEntry` | 당겨진 갱신도 전체 그림을 통째로 교체한다 |
+
 | `TestCache_ImmediateStateAndAnswerAreOneRead` | 상태와 답이 찢어져 읽히지 않는다 |
 | `TestCache_ResolveKeepsLastGoodOnFailure` | 실패한 이름은 이전 값과 옛 `At` 을 그대로 든다 |
 | `TestCache_ConcurrentPutAndView` | `-race`에서 워커 N개와 조립이 동시에 돌아도 깨끗하다 |

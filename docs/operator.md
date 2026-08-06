@@ -106,7 +106,7 @@
 
 **함수 이름이 플래그인 이유는 둘이다.** AWS가 이름을 바꾸면 operator 재배포 없이 넘길 자리가 필요하고, **없는 이름을 넣으면 미지원 환경이 재현된다** — `to_regproc`가 NULL을 돌려주므로 지원 버전이 아닐 때와 관측상 같아진다.
 
-미지원 경로(의심 → RDS immediate → `Suspect` 커서)는 **함수가 있는 환경에서는 다른 방법으로 재현할 수 없다.** `REVOKE`는 듣지 않는다 — `pg_catalog`의 이 함수는 `PUBLIC`에 `EXECUTE`가 있어 특정 role에서 빼도 그 그랜트가 남는다.
+미지원 경로(의심 → RDS 갱신 당김 → `Suspect` 커서)는 **함수가 있는 환경에서는 다른 방법으로 재현할 수 없다.** `REVOKE`는 듣지 않는다 — `pg_catalog`의 이 함수는 `PUBLIC`에 `EXECUTE`가 있어 특정 role에서 빼도 그 그랜트가 남는다.
 
 **CR 필드로 두지 않는다.** 사용자가 정할 값이 아니고, 모든 CR에 같다 ([crd.md](crd.md)).
 
@@ -117,7 +117,7 @@
 | `--rds-api-region` | SDK 기본 | 모든 RDS 호출의 리전 |
 | `--rds-api-interval` | 5m | periodic 벌크 describe 주기 |
 | `--rds-api-timeout` | 1.5s | 호출당 타임아웃 |
-| `--rds-api-per-second` | 10 | **토큰 버킷 충전율.** periodic·immediate 모두 호출 1회당 1장 |
+| `--rds-api-per-second` | 10 | **토큰 버킷 충전율.** 주기든 당김이든 호출 1회당 1장 |
 
 버킷 용량은 충전율에서 유도한다(1~2초분). 별도 플래그를 두지 않는다 — 파라미터가 둘이면 상호작용을 설명해야 하고 아무도 튜닝하지 못한다 ([ADR 0007](decisions/0007-rds-central-worker-token-bucket.md)).
 
@@ -146,7 +146,7 @@ cluster·instance·bluegreen describe는 **한 주기에 한꺼번에** 돈다. 
 | `--claim-ttl` · `--claim-renew` · `--leader-election-id` | Lease claim을 두지 않는다 ([ADR 0010](decisions/0010-ownership-is-declared-not-claimed.md)) |
 | `--max-workers` | 관측 동시성을 조이면 프로브가 큐잉되고 감지가 늦어진다. 연결 계층에서는 감지 지연이 부하보다 비싸다. 자원 상한은 파드 리소스 제한으로 건다 |
 | `--rds-api-bluegreen-interval` | periodic 하나로 합쳤다 |
-| `--rds-api-immediate-per-second` | 토큰 버킷 하나가 periodic과 immediate를 함께 통제한다 |
+| `--rds-api-immediate-per-second` | 갱신 경로가 하나뿐이라 나눌 것이 없다 |
 
 ---
 

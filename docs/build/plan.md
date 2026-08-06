@@ -118,7 +118,7 @@
 | ✅ D-18 | 로그 어휘 · 메트릭 · status 페이지 | [logging.md](../logging.md) · [web.md](../web.md) |
 | ✅ D-19 | **관측 워커 개편** — discovery 가 클러스터 엔드포인트 둘을 동시에, monitor 는 연결과 확인을 나눔 | [observe-discovery.md](../observe-discovery.md) · [observe-worker.md](../observe-worker.md) · [observe-probe.md](../observe-probe.md) |
 
-| ✅ D-21 | **RDS immediate 프로토콜** — ADR 둘이 동기라 못박은 것을 비동기로 닫음 | [ADR 0020](../decisions/0020-rds-immediate-is-asynchronous.md) |
+| ✅ D-21 | **급한 RDS 근거** — 별도 immediate 경로를 없애고 주기를 당기는 것으로 닫음 | [ADR 0020](../decisions/0020-rds-immediate-is-asynchronous.md) |
 | ✅ D-20 | **참조만 되고 정의가 없던 구조체 다섯** — 아래 | [observe-worker.md](../observe-worker.md) · [observe-cache.md](../observe-cache.md) · [observe-coordinator.md](../observe-coordinator.md) · [evidence.md](../evidence.md) |
 
 ### D-20 이 닫은 것
@@ -209,7 +209,7 @@
 | | 배치 | 내용 | 읽는 문서 | 잠그는 것 |
 |---|---|---|---|---|
 | | **B-05** | `contract` — `Role` · `ApplyMode` · `Desired` · `Ack` · `RuntimeSettings` + golden | [contract.md](../contract.md) | wire 가 조용히 안 바뀐다 (E2) |
-| | **B-03t** | `control` 경계 타입 — 축 · `WorkerSpec` · `DialTarget` · 번역 타입 · `RDSPendingFacts` | [control.md](../control.md) | control 이 observe 를 import 하지 않는다 (E1) |
+| | **B-03t** | `control` 경계 타입 — 축 · `WorkerSpec` · `DialTarget` · 번역 타입 | [control.md](../control.md) | control 이 observe 를 import 하지 않는다 (E1) |
 
 | | **B-06t** | `observe` 관측 타입 — 소스 넷이 캐시에 넣는 것 전부 | [observe-discovery.md](../observe-discovery.md) · [observe-probe.md](../observe-probe.md) · [observe-bluegreen-metadata.md](../observe-bluegreen-metadata.md) · [observe-rds.md](../observe-rds.md) · [observe-kube.md](../observe-kube.md) | 캐시가 저장할 것이 먼저 있다 |
 
@@ -227,7 +227,7 @@
 | | B-06d | discovery 소스 + 실측 | [observe-discovery.md](../observe-discovery.md) | I-6 (E1) |
 | | B-07 | monitor 프로브 소스 + 실측 | [observe-probe.md](../observe-probe.md) | I-6 (E1) |
 | | **B-07b** | **Blue/Green 메타데이터 소스** — 연결 둘 · green 우선 | [observe-bluegreen-metadata.md](../observe-bluegreen-metadata.md) | `Capable` 은 연결에 붙는다 |
-| | **B-07c** | **RDS 중앙 워커** — 토큰 버킷 · 우편함 · 비행 상한 | [observe-rds.md](../observe-rds.md) · [ADR 0020](../decisions/0020-rds-immediate-is-asynchronous.md) | 늦은 완료가 새 요청을 안 건드린다 |
+| | **B-07c** | **RDS 중앙 워커** — 토큰 버킷 · 주기 당김 · 비행 상한 | [observe-rds.md](../observe-rds.md) · [ADR 0020](../decisions/0020-rds-immediate-is-asynchronous.md) | 요청 뒤에 시작한 갱신만 근거다 |
 | | **B-07d** | **Kube informer** — 워크로드·게시물·manager | [observe-kube.md](../observe-kube.md) | 읽기 실패를 부재로 안 읽는다 |
 | | B-00 | resolve 루프 + 코디네이터 — `Sync` 전체 spec 비교 | [observe-coordinator.md](../observe-coordinator.md) | spec 이 바뀌면 워커를 갈되 슬롯은 남긴다 |
 
@@ -246,7 +246,7 @@
 | | 배치 | 내용 | 읽는 문서 | 잠그는 것 |
 |---|---|---|---|---|
 | | B-09 | apply 계층 전체 — 병합·렌더·거절·클러스터 쓰기 | [workload.md](../workload.md) · [crd.md](../crd.md) | **I-2 (E1)** · I-3 (E2) |
-| | B-04 | 틱 펌프 — 순서 · CR 별 뮤텍스 · `TryImmediate` 배선 | [reconcile.md](../reconcile.md) | 커밋 실패면 아무것도 안 나간다 |
+| | B-04 | 틱 펌프 — 순서 · CR 별 뮤텍스 · `Refresh` 배선 | [reconcile.md](../reconcile.md) | 커밋 실패면 아무것도 안 나간다 |
 
 **B-09 가 B-04 앞이다.** 틱이 `apply.Merge` 와 `apply.ApplyWorkload` 를 부르므로 그것들이 먼저 있어야 한다.
 

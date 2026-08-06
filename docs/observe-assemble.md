@@ -26,7 +26,7 @@
 |---|---|
 | 시각·자원 | `Now` · CR |
 | **주기 사실** | `DiscoveryInterval` · `MonitorInterval` · B/G 타임아웃들 — **control이 순수 함수로 남으려면 주기도 인자여야 한다** |
-| 트리거 | 업그레이드 트리거 · RDS immediate 출처 |
+| 트리거 | 업그레이드 트리거 · RDS 갱신 요청 출처 |
 | manager | 자기 관측 |
 | 프로브 | **엣지 · 레벨 · 토큰** |
 | SQL | discovery · target discovery · Blue/Green 메타데이터 함수 |

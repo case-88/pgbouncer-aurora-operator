@@ -1,6 +1,6 @@
 # 0004. 관측은 별도 워커가, 판단은 self-scheduled 틱이 한다
 
-날짜: 2026-07-28 · 상태: **범위 한정** — *"immediate 를 같은 틱에서 동기로 기다린다"* 는 [0020](0020-rds-immediate-is-asynchronous.md)이 대체한다. 워커·틱 분리는 유효하다
+날짜: 2026-07-28 · 상태: **범위 한정** — 4-2(immediate 를 같은 틱에서 동기로)는 [0020](0020-rds-immediate-is-asynchronous.md)이 대체한다. 워커·틱 분리는 유효하다
 
 ## 맥락
 

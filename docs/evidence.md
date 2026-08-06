@@ -92,24 +92,20 @@ RDS              5m    + 1.5s + 1s  =  5m 2.5s    <- --rds-api-timeout
 
 **이것은 "아예 못 쓴다" 의 상한이다.** 전환 판정은 더 짧은 창을 스스로 요구할 수 있다 — *"얼마나 낡으면 못 쓰는가는 판정마다 다르다"* 가 이미 규칙이다([control.md](control.md)).
 
-### RDS immediate 을 요구한 판정은 티켓이 소멸할 때까지 기다린다
+### 갱신을 요구한 판정은 그 갱신이 도착할 때까지 기다린다
 
-**periodic 과 immediate 은 CR 별로 다른 자리에 산다** ([observe-rds.md](observe-rds.md)). 그래도 우편함을 봐야 하는 이유는 **위 창이 5분**이라, 그냥 두면 **한참 전 periodic 답이 fresh 로 읽히기** 때문이다 — 아직 오지도 않은 immediate 대신에.
+**fresh 창이 5분이라 그냥 두면 한참 전 답이 새것으로 읽힌다.** 갱신을 당겨 놓고도 옛 값으로 판단하게 된다.
 
-**티켓이 그 자리를 없앤다** ([observe-rds.md](observe-rds.md)).
+**시작 시각이 그 자리를 없앤다.**
 
 ```text
-Idle                          ->  요구한다
-Pending                       ->  그 근거는 아직 없다.  다시 요구하지 않는다
-Completed 이고 Query 가 같다   ->  그 답을 쓴다
-Completed 인데 Query 가 다르다 ->  내 질문이 아니다.  새로 요구한다
+RDSFacts.StartedAt  >  Cursor.Since   ->  내가 물은 뒤에 시작한 갱신이다.  쓴다
+                    <=                ->  그 전의 것이다.  아직 근거가 없다
 ```
 
-**`Query` 가 같은지로 가른다.** 상태 하나로는 *"누구의 답인가"* 를 답할 수 없고, 시각으로 가르면 RDS fresh 창이 5분이라 옛 답이 통과한다.
+**완료 시각이 아니라 시작 시각이다.** 요청하는 순간 이미 도는 중이던 갱신은 **완료가 요청보다 뒤여도 데이터는 그 전의 것**이다 ([observe-rds.md](observe-rds.md)).
 
-**답은 읽는 순간 비워진다.** 그래서 옛 답이 다음 질문에 남지 않고, 질문에 회차를 실을 필요가 없다 ([control.md](control.md)).
-
-**periodic 과 섞이지 않는다.** immediate 이 답한 것은 상자에 있고, periodic 의 전체 그림은 `RDSFacts` 에 그대로 있다 — **immediate 은 API 하나만 부르므로 전체를 덮으면 나머지가 사라진다** ([observe-rds.md](observe-rds.md)).
+**결과가 사는 자리는 하나다.** 주기 갱신과 당겨진 갱신이 같은 슬롯을 통째로 교체하므로 *"어느 쪽 답인가"* 를 물을 일이 없다.
 
 **막히는 것은 RDS 근거 하나뿐이다.** discovery·프로브·메타데이터는 그대로 읽고, 그 근거로 갈 수 있는 길이 있으면 간다 — Blue/Green `Suspect` 이 RDS 답보다 **green 쓰기 개방**을 먼저 보는 것이 그 예다([bluegreen.md](bluegreen.md)).
 
@@ -221,7 +217,7 @@ SQL 이 준 target 엔드포인트  ==  RDS 가 준 TargetWriterEndpoint
 
 **RDS 가 답을 못 주는 동안에는 관측만 계속하고 현재 구성을 유지한다** ([I-10](invariants.md#i-10-근거가-부족하면-판단하지-않는다)).
 
-> **immediate 을 쓰지 않는다.** 준비모드는 며칠 갈 수 있으므로([bluegreen.md](bluegreen.md)) 다음 periodic(5분)을 기다리면 된다. 급하지 않은 것에 토큰을 쓰지 않는다는 규칙 그대로다 ([observe-rds.md](observe-rds.md)).
+> **갱신을 당기지 않는다.** 준비모드는 며칠 갈 수 있으므로([bluegreen.md](bluegreen.md)) 다음 주기(5분)를 기다리면 된다. 급하지 않은 것에 토큰을 쓰지 않는다는 규칙 그대로다 ([observe-rds.md](observe-rds.md)).
 
 **`StatusFrom` 이 있어야 후퇴 판정이 성립한다.** 워커 하나가 blue·green 양쪽에 묻고 green 을 우선해 **결과 하나**를 내므로([observe-bluegreen-metadata.md](observe-bluegreen-metadata.md)), 답한 쪽이 바뀌면 상태도 함께 흔들린다. **같은 lane 끼리만 비교**해야 그것을 후퇴로 오인하지 않는다.
 
@@ -301,7 +297,7 @@ func preserveExisting(current, candidate []string) []string
 type topology struct {
     Publish map[contract.Role]Publication
     Cursor  *Cursor       // nil 이면 커서를 건드리지 않는다. reader 는 언제나 nil
-    RDS     *RDSQuery     // 이 판정이 근거가 모자라 요구하는 것. 워커가 그대로 받는다
+    RefreshRDS bool       // 이 판정이 RDS 갱신을 당겨야 하는가
     Next    time.Duration // 이 시나리오가 원하는 다음 틱
 }
 ```
@@ -372,11 +368,10 @@ monitor 가 A 에게 직접 물어 InRecovery=true 를 들고 있다  (fresh 할
 | `TestEvidence_InRecoveryBlocksPublish` | 거부권이 게시를 막되 새 writer 를 고르지 않는다 |
 | `TestEvidence_HostChosenOncePerMember` | writer 와 reader 가 같은 멤버를 다른 주소로 게시하지 않는다 |
 | `TestEvidence_InsufficientOpensNothing` | 근거가 부족하면 어느 시나리오도 열리지 않는다 |
-| `TestEvidence_PendingBlocksRDSEvidence` | `Pending` 이면 periodic 의 옛 답을 근거로 안 쓴다 |
-| `TestEvidence_PendingDoesNotBlockOtherEvidence` | RDS 를 기다리는 동안 프로브 근거로 전진한다 |
+| `TestEvidence_StaleRefreshIsNotEvidence` | 요청 전에 시작한 갱신은 그 판정의 근거가 아니다 |
+| `TestEvidence_WaitingForRefreshDoesNotBlockOthers` | RDS 를 기다리는 동안 프로브 근거로 전진한다 |
 | `TestEvidence_CompletedOtherQueryIsNotEvidence` | 다른 질문의 답을 내 답으로 안 읽는다 |
-| `TestEvidence_AnswerStaysUntilCursorRelease` | 답의 내용과 무관하게 그 회차 내내 남아 재요청을 막는다 |
-| `TestEvidence_CursorReleaseClearsMailbox` | 커서를 해제하면 비워진다 |
+
 | `TestEvidence_ReasksAfterConsume` | 소비한 뒤 같은 질문이 필요하면 다시 묻는다 |
 | `TestEvidence_MissingWithinGraceStaysProbed` | 유예 안이면 계획에서 안 뺀다 |
 | `TestEvidence_MissingGateDropsTarget` | 둘 다 넘기면 계획에서 뺀다 |

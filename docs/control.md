@@ -38,7 +38,6 @@ type Snapshot struct {
     Probes   []ProbeFacts            // 구독 하나에 하나
     BlueGreenMetadata *BlueGreenMetadataFacts // 함수 결과. green 우선으로 고른 하나
     RDS       *RDSFacts  // 이 CR 의 RDS 관측
-    RDSPending RDSPendingFacts // immediate 요청이 지금 어느 상태인가. 아래
     Kube     *KubeFacts              // 워크로드·게시물·manager
     Resolve  map[string]ResolvedName // 이름 -> 지금 그 이름이 가리키는 IP
 
@@ -124,7 +123,7 @@ const (
 
     // 판정이 이 값들을 비교하므로 값도 여기 있어야 한다 ([observe-rds.md](observe-rds.md)).
     RDSSuccess RDSOutcome = "Success"
-    RDSBusy    RDSOutcome = "Busy"    // 티켓 거부 — 안 물어봤다
+    RDSBusy    RDSOutcome = "Busy"    // 토큰이 없어 못 돌았다
     RDSSkipped RDSOutcome = "Skipped" // 돌 필요가 없었다
     RDSTimeout RDSOutcome = "Timeout"
     RDSFailed  RDSOutcome = "Failed"
@@ -187,48 +186,12 @@ type BlueGreenMetadataFacts struct {
 
 type RDSFacts struct {
     Outcome    RDSOutcome
+    StartedAt  time.Time // 이 갱신이 시작한 시각. 요청 뒤에 시작했는지를 이걸로 본다
     ObservedAt time.Time
     FromCache  bool
     Cluster    *ClusterFacts             // 이 CR 의 것 하나
     Instances  map[string]InstanceFacts  // 그 클러스터의 멤버만
     BlueGreen  *BlueGreenDeploymentFacts // 이 CR 의 것 하나
-}
-
-// RDSPendingFacts 는 이 CR 의 immediate 요청 상태다.
-// **값 하나다** — `nil` 하나에 미발급·대기·완료·교체·만료를 겹쳐 담으면
-// 상태 둘을 따로 읽다가 찢어진 그림을 본다 ([observe-rds.md](observe-rds.md)).
-type RDSPendingFacts struct {
-    State RDSPendingState
-    Query RDSQuery // 무엇을 물었나. State=Idle 이면 무의미하다
-
-    // State=Completed 일 때만 의미가 있다
-    Outcome    RDSOutcome
-    Answer     RDSAnswerFacts
-    ObservedAt time.Time
-}
-
-type RDSPendingState string
-
-const (
-    RDSIdle      RDSPendingState = "Idle"      // 물어본 적 없다. 요구할 수 있다
-    RDSPending   RDSPendingState = "Pending"   // 발급받고 답을 기다린다
-    RDSCompleted RDSPendingState = "Completed" // 이 질문의 답이 여기 있다
-)
-
-// RDSQuery 는 "무엇을 물었나" 다. 우편함이 이것으로 같은 질문인지 가른다.
-// **판단이 요구하는 것도 이 타입이다** — Decision.RDS 가 이것을 그대로 나른다.
-type RDSQuery struct {
-    Kind    EvidenceKind
-    Cluster string // 물어볼 클러스터. API 인자이기도 하다
-    Subject string // 질문이 가리키는 대상. 클러스터 전체를 묻는 종류는 비운다
-}
-
-// RDSAnswerFacts 는 immediate 이 받아 온 것이다. 질문마다 모양이 다르므로
-// 쓰는 쪽만 non-nil 이다. **periodic 결과와 다른 자리에 산다** — immediate 은
-// API 하나만 부르므로 periodic 의 전체 그림을 덮으면 나머지가 사라진다.
-type RDSAnswerFacts struct {
-    BlueGreen *BlueGreenDeploymentFacts // BlueGreenStart · BlueGreenEnd
-    Instance  *InstanceFacts            // WriterDeleted
 }
 
 type ClusterFacts struct {
@@ -395,7 +358,7 @@ type Decision struct {
     Publish     map[contract.Role]Publication // backend host. 역할마다 하나
     Status      StatusWrite          // CR 에 쓸 것 — 커서와 표시
     Observation ObservationPlan      // 워커 집합이 이래야 한다
-    RDS         *RDSQuery            // nil 이면 이 틱에 안 쏜다. 워커가 그대로 받는다
+    RefreshRDS  bool                 // 다음 RDS 갱신을 즉시 당긴다 (아래)
     Gate        Gate                 // 이번 틱에 무엇이 나갔나 (gates.md)
     NextTick    time.Duration        // 다음 틱까지
 }
@@ -498,18 +461,6 @@ TargetMembers        = A 의 엔드포인트에서 모은 것     ← 타입으�
 > **RDS 사실은 여기 없다.** 워커가 기동 시 첫 주기를 즉시 발사하므로 재시작 직후 공백이
 > 짧다([evidence.md](evidence.md)). 기다릴 것이 없으면 기억할 이유도 없다.
 
-// EvidenceKind 는 셋이다. 전부 "관측만으로는 구별이 안 되는" 자리다
-// ([observe-rds.md](observe-rds.md)).
-type EvidenceKind string
-
-const (
-    // blue writer 쓰기 잠김이 스위치인가 다른 이유인가
-    EvidenceBlueGreenStart EvidenceKind = "BlueGreenStart"
-    // Blue/Green 메타데이터 함수가 없을 때 전환이 끝났는가
-    EvidenceBlueGreenEnd   EvidenceKind = "BlueGreenEnd"
-    // failover 창의 old writer 가 재시작인가 삭제인가
-    EvidenceWriterDeleted  EvidenceKind = "WriterDeleted"
-)
 ```
 
 **전부 최종 상태형이다.** 실행 순서가 필요하면 필드를 늘리는 것이 아니라 step 을 나눈다 ([ADR 0006](decisions/0006-phase-is-a-transition-cursor.md)).
@@ -561,43 +512,29 @@ agent 이미지   upgrade 판정         campaign 중에만        AgentImageOnl
 
 `Name` 을 함께 싣는 이유는 **로그와 표시가 UID 만으로는 읽히지 않기 때문**이다. 판정에는 쓰지 않는다.
 
-### 질문이 평평한 이유
+### `RefreshRDS` 는 값 하나다
 
-우편함이 `Query` 를 `==` 로 비교한다([evidence.md](evidence.md)). **필드가 전부 비교 가능해야 그 한 줄이 성립한다** — 슬라이스나 맵을 넣거나 종류마다 다른 타입을 두면 비교가 함수가 되고, 그 함수가 종류마다 갈린다.
-
-**`Subject` 는 한 종류의 것이 아니다.** 클러스터 전체를 묻는 종류는 비우고, 대상을 가리키는 종류만 채운다. 지금은 `WriterDeleted` 하나가 채우지만 그것은 종류가 셋이라서지 필드의 성질이 아니다.
-
-### 회차는 질문에 없다 — 읽는 순간 비운다
-
-같은 질문을 **다른 전환에서** 또 물을 수 있고, `Completed` 가 남아 있으면 옛 답을 이번 답으로 읽는다. RDS fresh 창이 5분이라 시각으로도 안 걸러진다.
-
-**`Completed` 는 답의 내용과 무관하게 커서 해제까지 남는다.**
+**무엇을 물을지 담지 않는다.** 당겨진 갱신도 주기 갱신과 **똑같은 전체 그림**을 만들기 때문이다 ([observe-rds.md](observe-rds.md)) — 질문을 골라 실어 보낼 것이 없다.
 
 ```text
-찾던 것을 찾았다      판정이 그것으로 전진한다.  커서가 해제되며 함께 비워진다
-찾던 것이 아니었다    "아직 아니다" 로 읽는다.  상자에 남아 다시 안 묻는다
-답을 못 받았다        "근거 없음" 으로 읽는다.  같음
+Decision.RefreshRDS = true   ->  runtime 이 worker.Refresh(cr) 를 부른다
+                                 워커가 그 CR 의 다음 갱신을 즉시 당긴다
 ```
 
-**`Outcome` 을 기준으로 삼으면 안 된다.** 그것은 *"API 가 답했나"* 이지 *"원하는 사실을 확인했나"* 가 아니다.
+**요청이 여러 틱에 걸쳐 반복돼도 갱신은 합쳐진다.** 100ms 틱이 계속 참을 내도 API 호출이 틱 수만큼 늘지 않는다.
+
+### 요청 뒤에 시작한 갱신만 자기 근거다
+
+당기는 것만으로는 부족하다. **요청하는 순간 이미 도는 중이던 갱신**이 있으면 그 결과는 요청 전의 사실인데, 완료 시각만 보면 새것처럼 보인다.
 
 ```text
-WriterDeleted 를 묻는다
-   Status=deleting     찾았다
-   Status=available    Outcome 은 Success 지만 찾은 것은 아니다
+RDSFacts.StartedAt  >  Cursor.Since   ->  내가 물은 뒤에 시작했다.  내 근거다
+                    <=                ->  그 전의 것이다.  아직 근거가 없다
 ```
 
-**앞의 둘이 `Outcome` 으로는 같으므로**, 성공을 비우는 규칙을 두면 `available` 답이 즉시 비워지고 다음 틱이 같은 질문을 다시 낸다 — 100ms 틱이면 30초 창 내내 묻는다.
+**기준 시각이 `Cursor.Since` 인 이유**는 요청하기 전에 그 단계를 커밋했기 때문이다 — 그것이 곧 *"내가 묻기 시작한 때"* 다.
 
-**그 회차에 다시 안 쏘는 것이 규칙이다** ([concurrency.md](concurrency.md)). RDS 는 가속이지 유일한 길이 아니므로, 답이 무엇이든 그 판정은 자기 경로로 간다.
-
-> **그래서 `immediate` 을 쏘는 자리는 커서를 갖는다.** 커서 없이 쏘면 회수할 곳이 없다 ([reader.md](reader.md) · [ADR 0020](decisions/0020-rds-immediate-is-asynchronous.md)).
-
-**한 커서 안에서 같은 질문을 반복할 경로가 없다는 것이 이 규칙의 조건이다.** 셋 다 그렇다 — `BlueGreenStart` 는 확정되면 `Switch` 로 가고, `BlueGreenEnd` 는 `Settle` 에서 한 번, `WriterDeleted` 는 `Switch/Done` 에서 한 번이다. 반복이 필요해지면 소비 기준을 *"읽었다"* 가 아니라 **"그 답으로 phase 를 커밋했다"** 로 옮겨야 한다.
-
-> **재시작 경계가 없다.** 우편함은 메모리에 있어 프로세스와 함께 사라진다 — *"비우기 전에 죽으면"* 이라는 자리가 아예 없다.
-
-**커서 없는 질문은 애초에 회차가 없다.** zone aware 가 묻는 새 멤버의 AZ 는 전환과 무관하다.
+**워커 쪽도 함께 성립해야 한다.** 요청이 오면 도는 중이어도 끝난 뒤 한 번 더 돈다 ([observe-rds.md](observe-rds.md)). 그러지 않으면 이미 도는 갱신을 기다리다 영영 조건을 못 넘는다.
 
 ### `AgentImage` 가 맵이고 비어 있을 수 있다
 
@@ -724,27 +661,26 @@ type ResolvedName struct {
 
 `Sync`는 goroutine을 켜고 끄기만 하고 결과를 기다리지 않는다. **반환값이 없는 것이 그 강제다** — 돌려줄 것이 있으면 그것을 기다리게 된다 (E1). 새로 켠 구독의 첫 관측은 자연히 **다음 틱 이후**에 반영된다.
 
-**RDS immediate 도 같다** — 쏘기만 하고 기다리지 않으므로 답은 다음 틱의 조립이 읽는다 ([ADR 0020](decisions/0020-rds-immediate-is-asynchronous.md)). immediate 이 드물어야 하는 이유는 틱을 막아서가 아니라 **토큰 예산을 나눠 쓰기 때문**이다 ([ADR 0007](decisions/0007-rds-central-worker-token-bucket.md)).
+**RDS 갱신도 같다** — 당기기만 하고 기다리지 않으므로 결과는 다음 틱의 조립이 읽는다 ([ADR 0020](decisions/0020-rds-immediate-is-asynchronous.md)). 당김이 드물어야 하는 이유는 틱을 막아서가 아니라 **토큰 예산을 나눠 쓰기 때문**이다 ([ADR 0007](decisions/0007-rds-central-worker-token-bucket.md)).
 
-### RDS immediate은 틱을 넘긴다
+### RDS 갱신은 틱을 넘긴다
 
-`Decide`는 RDS를 부르지 않는다. *"이 근거가 필요하다"*를 `Decision.RDS`에 담아 내놓고 호출은 runtime이 한다.
+`Decide` 는 RDS 를 부르지 않는다. *"지금 갱신이 필요하다"* 를 `Decision.RefreshRDS` 에 담아 내놓고 요청은 runtime 이 한다.
 
-**답을 그 틱에 쓰지는 못한다.** 호출이 끝나면 결과는 캐시로 들어가고([ADR 0007](decisions/0007-rds-central-worker-token-bucket.md)), 그것을 읽는 것은 다음 틱의 조립이다.
+**답을 그 틱에 쓰지는 못한다.** 갱신이 끝나면 결과는 `rds` 슬롯으로 들어가고, 그것을 읽는 것은 다음 틱의 조립이다.
 
 ```text
-틱 N    조립 → Decide → 커서 커밋 → 게시 → Sync → RDS 쏨 → 끝
+틱 N    조립 → Decide → 커서 커밋 → 게시 → Sync → Refresh 요청 → 끝
                         (CR 쓰기)          (가속)  (안 기다림)
-                                                   답은 캐시로
 
-틱 N+1  조립(캐시에 답 있음) → Decide → 게시
+틱 N+1  조립 → StartedAt 이 Cursor.Since 뒤인가 → 맞으면 그 근거로 전진
 ```
 
 순서에 이유가 있다.
 
-- **커서 커밋이 호출보다 먼저다.** CR 쓰기가 stale `resourceVersion`으로 막히면 호출도 하지 않는다. 낡은 판단으로 API 예산을 태우지 않는다 ([state.md](state.md))
-- **`Sync`가 호출보다 먼저다.** 가속을 먼저 반영해야 그 1초 동안 monitor가 짧은 주기로 수집한다. 뒤에 두면 1초를 버린다
-- **호출이 마지막이다.** 이 틱에 더 할 일이 없다
+- **커서 커밋이 요청보다 먼저다.** CR 쓰기가 stale `resourceVersion` 으로 막히면 요청도 하지 않는다. 낡은 판단으로 API 예산을 태우지 않는다 ([state.md](state.md))
+- **`Sync` 가 요청보다 먼저다.** 가속을 먼저 반영해야 그 사이 monitor 가 짧은 주기로 수집한다
+- **요청이 마지막이다.** 이 틱에 더 할 일이 없다
 
 ### 커서가 주도권을 넘긴다
 
