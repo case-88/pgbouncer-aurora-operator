@@ -311,6 +311,8 @@ func NewRDSWorker(api RDSAPI, cache *Cache, c RDSConfig) *RDSWorker
 func (w *RDSWorker) Run(ctx context.Context) error
 
 // 도는 대상. 워커 수명과 무관하게 목록만 바꾼다 (아래).
+// **runtime 의 틱이 부른다** — CR 을 맡을 때 Register, 놓을 때 Unregister 다
+// ([reconcile.md](reconcile.md)의 CR 교체 판별과 같은 자리).
 func (w *RDSWorker) Register(cr CRKey, reg RDSRegistration)
 func (w *RDSWorker) Unregister(cr CRKey)
 
@@ -348,14 +350,30 @@ Wait 시작
    동시에 TryImmediate 가 wg.Add        ← 여기가 깨진다
 ```
 
-그래서 **같은 락 안에서** 순서를 잡는다.
+그래서 순서를 이렇게 잡는다.
 
 ```text
-종료        mu 안에서 accepting=false  ->  cancel  ->  wg.Wait
-TryImmediate  mu 안에서 accepting 확인 + wg.Add 까지 끝내고 락을 푼 뒤 goroutine 시작
+종료          mu 를 잡는다
+              accepting = false
+              **mu 를 푼다**          <- 여기서 풀어야 한다
+              cancel()
+              wg.Wait()
+
+TryImmediate  mu 안에서 accepting 확인 + wg.Add 까지 끝내고
+              **락을 푼 뒤** goroutine 을 시작한다
 ```
 
+**`Wait` 를 락 안에서 하면 교착이다.** 비행 중인 goroutine 이 끝나려면 `CompleteIfCurrent` 가 상자를 바꿔야 하고 그것도 `mu` 를 잡는다 — 종료가 `mu` 를 쥔 채 기다리면 그 goroutine 이 락을 못 얻고, `wg.Done` 도 영영 안 온다.
+
+**`accepting=false` 만 락 안에서 하면 충분하다.** 그 뒤로는 새 `wg.Add` 가 없으므로 `Wait` 가 밖에서 돌아도 안전하다.
+
 **`accepting=false` 뒤의 `TryImmediate` 는 전부 거부한다.** `Busy` 와 같은 자리이므로 상자를 안 건드리고, 그 CR 의 다음 틱은 근거 없이 간다.
+
+#### 새 CR 은 다음 주기를 기다리지 않는다
+
+`Register` 는 **그 CR 몫의 첫 조회를 즉시 깨운다.** periodic 이 5분 주기이므로 그냥 두면 새 CR 이 최악 5분 동안 RDS 사실 없이 돈다.
+
+**`Unregister` 뒤에 도착한 답은 버린다.** `managed` 에 없는 CR 의 결과는 쓸 자리가 없다 — 그 CR 의 캐시 항목은 코디네이터가 이미 지웠다 ([observe-coordinator.md](observe-coordinator.md)).
 
 #### `ctx` 를 struct 가 드는 이유
 
@@ -477,3 +495,8 @@ periodic 도 그 사이에 돈다
 |---|---|
 | `TestRDSChainStopsOnEmptyStep` | 앞 단계가 비면 뒤를 부르지 않는다 |
 | `TestRDSBusyIsNotFailure` | 티켓 거부는 실패가 아니라 사실이다 |
+| `TestRDSStopRejectsNewSubmissions` | `accepting=false` 뒤의 `TryImmediate` 는 전부 거부 |
+| `TestRDSStopWaitsWithoutHoldingLock` | 비행 중인 완료가 락을 얻어 끝난다 — 교착이 없다 |
+| `TestRDSRunReturnsAfterInflightDone` | `Run` 반환 뒤에는 캐시를 더 쓰지 않는다 |
+| `TestRDSRegisterWakesFirstRound` | 새 CR 이 5분을 기다리지 않는다 |
+| `TestRDSUnregisterDropsLateResult` | 뗀 CR 의 늦은 답이 캐시에 안 닿는다 |

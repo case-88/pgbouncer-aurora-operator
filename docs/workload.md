@@ -177,7 +177,16 @@ p.Hosts · p.Port · p.Mode   그대로 실린다
 p.ServerTLSMode             비어 있지 않으면 settings 를 덮는다 ([contract.md](contract.md))
 ```
 
-### generation 은 `Desired` 전체가 정한다
+### 새 generation 인지는 apply 가 정한다
+
+**control 이 번호를 매기고 apply 가 그것을 쓸지 정한다.** 둘이 나뉘는 이유는 **직전에 무엇이 나갔는지를 apply 만 알기 때문**이다 — 그것은 ConfigMap 에 있고, control 은 관측된 `Published` 를 볼 뿐 자기가 방금 만든 payload 와 바이트 단위로 비교하지 않는다.
+
+```text
+control   Publication 을 만든다.  Generation 은 직전 + 1 로 매긴다
+apply     직전 게시와 통째로 비교한다
+             같다  ->  쓰지 않는다.  옛 generation 이 그대로 남는다
+             다르다 ->  쓴다
+```
 
 **직전 게시와 통째로 비교한다.** host 만 보지 않는다 — `settings` 하나만 달라도 새 generation 이 나가고 agent 가 `RELOAD` 한다.
 

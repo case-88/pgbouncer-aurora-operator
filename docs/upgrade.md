@@ -45,6 +45,22 @@ upgradeWindow 있음        startup 에서는 점검만 하고 시작하지 않�
 
 > **승인한 것을 `status.collect.approvedCampaign` 에 남긴다** — 이미지와 그때의 정책 둘이다 ([control.md](control.md)).
 
+**읽는 경로도 그것 하나다.** 조립이 `status.collect` 를 `Snapshot.Collect` 로 복사하고([observe-assemble.md](observe-assemble.md)), 판정이 거기서 읽는다. **커서가 아니므로 `Snapshot.Cursor` 에는 없다.**
+
+```go
+// topology 축이 아니므로 시나리오 밖에서 언제나 돈다 ([control.md](control.md)).
+func reduceUpgrade(ev evidenceSet, prev CollectFacts, now time.Time) upgradePlan
+```
+
+**쓰기는 이미지 patch 보다 먼저다.**
+
+```text
+[커밋]  status.collect.approvedCampaign 쓰기
+[적용]  Deployment 이미지 patch
+```
+
+반대면 **patch 는 나갔는데 승인이 없는 상태**가 생기고, 재시작한 틱이 그것을 drift 로 읽는다.
+
 ```text
 approvedCampaign 이 있다   ->  그 이미지가 campaign 대상이다.  이어 간다
                               **진행도가 0이어도 그렇다** (아래)
@@ -173,6 +189,19 @@ operator 를 v2 로 롤아웃하는 중
 | `Smart` | **reader 가 먼저.** 수렴한 뒤 writer 하나 |
 
 `Smart` 의 수렴 조건은 넷이다 — target 이미지 · 최신 revision · healthy Pod · **정확한 ack**.
+
+**넷을 무엇이 답하나.**
+
+```text
+target 이미지    DeploymentFacts.AgentSidecarImage == ApprovedCampaign.Image
+최신 revision    ObservedGeneration == Generation  AND  UpdatedReplicas == DesiredReplicas
+healthy Pod      ReadyReplicas == DesiredReplicas
+정확한 ack       그 역할의 serving Pod 전부가 게시 generation 을 ack
+```
+
+**`UpdatedReplicas` 가 있어야 한다.** `ObservedGeneration` 만 보면 *"컨트롤러가 새 template 을 봤다"* 까지고, **Pod 가 실제로 갈아탔는지**는 답하지 않는다 — 롤아웃 도중에도 그 값은 이미 같다.
+
+**Pod 쪽 이미지도 본다.** `PodFacts.AgentSidecarImage` 가 그것이다 — Deployment 가 새 이미지를 들고 있어도 옛 Pod 가 아직 살아 있으면 그 Pod 의 ack 는 옛 agent 의 것이다.
 
 **ack 까지 봐야 하는 이유**는 Pod 가 Ready 인 것과 agent 가 실제로 새 contract 로 말하는 것이 다르기 때문이다. Ready 만 보고 writer 로 넘어가면, reader 는 새 이미지인데 아직 옛 dialect 를 ack 하는 상태에서 writer 를 건드리게 된다.
 

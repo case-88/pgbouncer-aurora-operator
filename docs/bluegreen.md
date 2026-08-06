@@ -109,14 +109,14 @@ FAILED 를 봤다                              ->  롤백이다
 준비모드
   ├─ monitor가 blue writer의 read_only=true 감지          (실측 +8.6s)
   └─ OR  green writer 쓰기 개방을 먼저 봤다               <- 신호를 놓쳤을 때
-       └─ 의심 · fast mode 가속 · 아직 아무것도 게시하지 않는다
+       └─ 의심 · fast mode 가속 · 아직 host 를 게시하지 않는다
             ├─ RDS immediate 성공 → 스위치 시작 이후 확인 → Switch (두방)
             └─ immediate 거부·타임아웃
                  └─ green writer 쓰기 개방 관측            (실측 +11.2s)
                       → Switch (한방)
 ```
 
-**의심 구간에는 아무것도 게시하지 않는다.** 활성 설정이 blue로 남아 있으므로 재시작해도 blue로 부팅하고, 취소되면 **되돌릴 것이 없다.**
+**의심 구간에는 host 를 게시하지 않는다.** 활성 backend 가 blue로 남아 있으므로 재시작해도 blue로 부팅하고, 취소되면 **되돌릴 host 가 없다.** TLS 는 준비모드 진입에 이미 낮춰져 있고, 취소되면 준비모드가 끝날 때 복원된다(아래).
 
 ### green 개방을 먼저 보는 길이 왜 필요한가
 
@@ -124,7 +124,7 @@ blue 의 읽기 전용 구간은 **2.6초**다(실측 +8.6s \~ +11.2s). operator
 
 깨어 보니 green writer 가 이미 쓰기 가능하다. 함수를 쓸 수 있으면 물어보면 되지만 **못 쓰는 환경에서는 물어볼 데가 없다.**
 
-그래서 그 관측 하나로 `Suspect` 를 연다. **여는 것뿐이고 게시는 없다** — 그 뒤는 위와 같은 길이다. RDS immediate 가 답하면 확정되고, 못 답하면 취소 예산이 받는다.
+그래서 그 관측 하나로 `Suspect` 를 연다. **여는 것뿐이고 host 게시는 없다** — 그 뒤는 위와 같은 길이다. RDS immediate 가 답하면 확정되고, 못 답하면 취소 예산이 받는다.
 
 > **`Confirm` 과 배타라는 규칙은 그대로다.** 함수를 쓸 수 있으면 `INITIATED` 를 보므로 이 조건까지 오지 않는다.
 
@@ -515,7 +515,18 @@ pg-1-green-fa49xd 을 pg-1 로 접는다
 
 ## 준비모드가 창을 미리 만들어 둔다
 
-green deployment가 보이면 준비모드다. **`Prepare`는 커서가 아니라 모드다** — 게시하지 않고 며칠도 대기한다.
+green deployment가 보이면 준비모드다. **`Prepare`는 커서가 아니라 모드다** — 며칠도 대기한다.
+
+**host 는 게시하지 않는다.** 활성 backend 는 blue 그대로이고, 그래서 재시작해도 blue 로 부팅하고 취소되면 되돌릴 것이 없다.
+
+**TLS 는 게시한다.** 진입할 때 `server_tls_sslmode` 를 `require` 로 낮추는 것이 여기다 ([아래](#tls-조건)) — host 가 그대로여도 `settings` 가 달라지므로 새 generation 이 나가고 agent 가 `RELOAD` 한다 ([workload.md](workload.md)).
+
+```text
+Prepare 진입   Hosts=blue 그대로  ·  server_tls_sslmode=require   ← 게시가 나간다
+Prepare 종료   Hosts=blue 그대로  ·  사용자 값 복원              ← 또 나간다
+```
+
+**미리 낮추는 이유는 `Suspect` 이 갑자기 열리기 때문이다.** 창이 열린 뒤에 낮추면 1차 점프 앞에 게시가 하나 더 붙고, 그 사이 IP 로 붙는 연결이 `verify-full` 에 막힌다.
 
 그동안 셋을 해 둔다.
 

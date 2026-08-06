@@ -294,7 +294,9 @@ type PodFacts struct {
     CreatedAt time.Time
     HasAck    bool
     Ack       contract.Ack
-}
+
+    // 이 Pod 가 실제로 무엇으로 도는가. 이미지 campaign 이 이것으로 수렴을 본다
+    AgentSidecarImage string
 
 > **agent 의 표시용 annotation 둘은 여기 없다.** `Snapshot` 에 없으므로 판단은 볼 방법이 없고([observe-kube.md](observe-kube.md)), CR status 도 거치지 않는다.
 
@@ -302,6 +304,7 @@ type DeploymentFacts struct {
     Exists             bool
     DesiredReplicas    int32
     ReadyReplicas      int32
+    UpdatedReplicas    int32 // 새 template 으로 갈아탄 수. 롤아웃 완료 판정 (아래)
     Generation         int64
     ObservedGeneration int64
     AgentInitImage     string
@@ -333,7 +336,7 @@ type ManagerFacts struct {
 | `RDSInstance.Status` 를 `bool` 로 접는 것 | 접은 값과 원문을 둘 다 들면 **같은 사실이 두 필드**가 된다. 원문 하나만 남기고 판정이 `deleting` 과 비교한다 |
 | `BlueGreenSwitchoverRelation` | 쌍은 라우팅에 쓰지 않는다 ([bluegreen.md](bluegreen.md)) |
 | `Level` · `HostCheck` | `ProbeFacts` 가 `Since`·`Count` 를 평평하게 들고, 엣지는 넷만 남긴다 |
-| `DeploymentObservation` 의 `UpdatedReplicas`·`AvailableReplicas` | 수렴 판정은 `ObservedGeneration` 과 ack 가 한다 |
+| `DeploymentObservation` 의 `AvailableReplicas` | `ReadyReplicas` 와 겹친다. `minReadySeconds` 를 안 쓰므로 둘이 같다 |
 | `ManagerObservation.Err` | 실패 여부는 `Observed=false` 가 나른다 |
 
 **버린 것은 전부 `report` 로 간다** — 사람이 볼 자리는 있어야 한다 ([crd.md](crd.md)).
@@ -413,6 +416,7 @@ type Reclaim struct {
 // Publication 하나가 ConfigMap 하나가 된다.
 type Publication struct {
     Generation int64      // control 이 매긴다. 단조 증가
+                         // **쓸지는 apply 가 정한다** — 같은 payload 면 안 쓴다 ([workload.md](workload.md))
     Hosts      []string   // 순서가 의미다 — load_balance_hosts 가 이 순서를 본다
     Port       int32
     Mode       contract.ApplyMode // 메소드 넷 + resume
@@ -442,6 +446,9 @@ type CollectFacts struct {
 // 나누면 "이 목록이 어느 배포 것인가" 를 잃는다 ([crd.md](crd.md)).
 type BlueGreenCollect struct {
     DeploymentIdentifier string
+
+    // **그 목록을 어느 좌표에서 모았나.** 셋이 한 값이어야 울타리가 성립한다 (아래)
+    TargetWriterEndpoint string
     TargetMembers        []string
 }
 
@@ -472,6 +479,17 @@ FAILED · 취소 · 부재               BlueGreen 을 지운다.  LastCompleted
 ```
 
 **`DeploymentIdentifier` 가 없으면 만들지 않는다.** SQL 함수는 신원을 안 주므로([evidence.md](evidence.md)) RDS 가 답할 때까지 `BlueGreen` 은 `nil` 이다 — 그동안 discovery 와 프로브는 돌지만 **내구 checkpoint 로 저장하지 않는다.**
+
+**신원만으로는 울타리가 안 된다.** 목록을 어느 좌표에서 모았는지가 함께 있어야 한다.
+
+```text
+DeploymentIdentifier = B
+TargetMembers        = A 의 엔드포인트에서 모은 것     ← 타입으로 구별할 방법이 없다
+```
+
+배포 A 가 끝나고 B 가 오면 신원만 갈아 끼우고 목록은 그대로 남을 수 있다. **셋을 한 값으로 두고 통째로 교체한다** — `TargetWriterEndpoint` 가 지금 관측과 다르면 그 묶음은 남의 것이다.
+
+**RDS 의 `Source` ARN 도 대조한다** ([evidence.md](evidence.md)). 이 CR 의 클러스터가 그 배포의 source 가 맞아야 묶는다.
 
 **업그레이드 승인과 Pod 회수도 같은 자리에 있다.** 셋 다 topology 축이 아니므로 시나리오 밖에서 언제나 돈다 ([ADR 0015](decisions/0015-judgment-has-a-priority.md)의 *"워크로드 수렴은 시나리오가 아니다"*).
 
