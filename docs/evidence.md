@@ -147,6 +147,10 @@ type evidenceSet struct {
     Writer     string          // 판정과 fresh 창을 통과한 확정
     Members    map[string]memberEvidence
     BlueGreen  blueGreenEvidence
+
+    // 지금 reader ConfigMap 에 나가 있는 것. Snapshot.Kube.Published 에서 복사한다.
+    // **"무엇이 healthy 한가" 와 다른 사실**이라 Members 로 대신할 수 없다 (아래).
+    PublishedReaders []string
 }
 
 type memberEvidence struct {
@@ -281,13 +285,15 @@ func decideWriter(ev evidenceSet, cur *cursor, now time.Time) topology
 func decideReader(ev evidenceSet) topology
 
 // reader 목록을 만드는 것은 reader.go 하나다 ([writer.md](writer.md)).
-// 주도권을 가진 시나리오가 무엇이든 이 함수를 부른다 — 파일이 다를 뿐 같은 패키지다.
+// **source lane 의** reader 목록을 만든다. reader 시나리오와 writer 시나리오가 부른다.
+// Blue/Green 은 부르지 않는다 — 거기는 target lane 의 green 멤버에서 고르고,
+// 그 판정은 blueGreenEvidence.TargetMembers 가 나른다 ([bluegreen.md](bluegreen.md)).
 //
 // 지금 healthy 한 후보만 만든다. **창 중 축소 금지는 여기 없다** — 그것은
 // "무엇이 healthy 한가" 가 아니라 "무엇을 이미 게시했나" 의 문제다 (아래).
 func readerList(ev evidenceSet) []string
 
-// 창 중에는 그 위에 이것을 씌운다. 현재 게시 목록을 인자로 받는다.
+// 창 중에는 그 위에 이것을 씌운다. 현재 게시 목록은 ev.PublishedReaders 다.
 func preserveExisting(current, candidate []string) []string
 
 // topology 는 주도권을 가진 시나리오 하나가 낸 것이다. Decide 가 이것을
@@ -309,7 +315,7 @@ type topology struct {
 ```text
 Publish 가 하나뿐이다        합치는 규칙이 필요 없다
 시나리오가 서로를 모른다      고르는 것은 정제다
-readerList 를 셋이 부른다    목록을 만드는 책임은 여전히 reader.go 하나다
+readerList 는 둘이 부른다    reader 와 writer.  Blue/Green 은 target lane 을 따로 고른다
 ```
 
 **창 중에 `reader.go` 가 안 도는 것이지 reader 목록이 안 만들어지는 것이 아니다.** writer 가 `Settle` 에서 `readerList(ev)` 를 부르고, 그때 축소를 적용할지는 그 시나리오가 정한다 ([writer.md](writer.md)).

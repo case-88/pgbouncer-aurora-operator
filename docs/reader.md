@@ -32,7 +32,9 @@ func readerList(ev evidenceSet) []string
 func preserveExisting(current, candidate []string) []string
 ```
 
-**둘로 나누는 이유는 `ev` 에 현재 게시 목록이 없기 때문이다.** `evidenceSet` 은 *"지금 무엇이 healthy 한가"* 를 답하고, *"무엇을 이미 게시했나"* 는 커서의 `Receipt` 이나 관측된 ConfigMap 이 답한다 — 다른 사실이다.
+**둘로 나누는 이유는 두 사실이 다르기 때문이다.** *"지금 무엇이 healthy 한가"* 는 프로브가 답하고, *"무엇을 이미 게시했나"* 는 **관측된 ConfigMap** 이 답한다 — `evidenceSet.PublishedReaders` 가 그것이고 조립이 `Snapshot.Kube.Published[reader].Desired.Hosts` 에서 복사한다 ([evidence.md](evidence.md)).
+
+**커서의 `Receipt` 이 아니라 관측을 쓴다.** 창에 처음 들어가는 틱에는 커서가 아직 없거나 reader `Receipt` 이 비어 있어, 그것으로는 *"직전에 무엇을 게시했나"* 를 답할 수 없다.
 
 ```text
 현재 게시   [r1, r2]
