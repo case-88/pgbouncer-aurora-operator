@@ -225,7 +225,9 @@ collect:
     deploymentIdentifier: bgd-xxxx    # 이 값이 울타리다
     targetMembers: [...]              # green 멤버 목록
   lastCompletedDeployment: bgd-yyyy   # 이미 끝낸 것. 위와 다른 뜻이다 (아래)
-  approvedAgentImage: ghcr.io/...:v2  # 승인된 campaign 의 대상 ([upgrade.md](upgrade.md))
+  approvedCampaign:                   # 승인된 agent campaign ([upgrade.md](upgrade.md))
+    image: ghcr.io/...:v2
+    policy: Smart                     # 승인 시점의 정책. 도중에 spec 이 바뀌어도 이것을 따른다
 ```
 
 **다시 얻는 데 오래 걸리는 것만 여기 온다.** green 멤버 목록은 창 중에 재시작하면 **다시 discovery 를 도는 시간이 곧 전환을 놓치는 시간**이다 ([bluegreen.md](bluegreen.md)).
@@ -236,7 +238,9 @@ collect:
 
 **`lastCompletedDeployment` 는 울타리가 아니다.** *"이 배포는 이미 끝냈다"* 를 답할 뿐이라 **지금 모으고 있는 목록에 울타리를 칠 수 없다** ([state.md](state.md)). 그래서 `blueGreen` 밖에 있다.
 
-**`approvedAgentImage` 는 campaign 이 수렴하면 지운다.** 남겨 두면 나중에 누가 손으로 그 이미지로 바꿨을 때 **끝난 campaign 의 연장으로 오판한다** ([upgrade.md](upgrade.md)).
+**`approvedCampaign` 은 campaign 이 수렴하면 지운다.** 남겨 두면 나중에 누가 손으로 그 이미지로 바꿨을 때 **끝난 campaign 의 연장으로 오판한다** ([upgrade.md](upgrade.md)).
+
+**진행도는 여기 없다.** 어느 역할까지 갔는지는 Deployment 의 이미지를 보면 알 수 있으므로 관측으로 복원한다.
 
 ### 시각은 전부 "마지막 변경 시각"이다
 

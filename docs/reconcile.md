@@ -16,6 +16,7 @@
 [조립]  캐시 + CR 을 읽어 Snapshot 하나로 복사한다     <- 주체가 아니다. control 밖이다
 [판단]  Decide(Snapshot, now) -> Decision
 [커밋]  CR status (커서) 쓰기                        <- 실패하면 여기서 끝난다
+[회수]  커서를 해제했으면 RDS 우편함을 비운다            <- 커밋 성공 뒤여야 한다 (아래)
 [게시]  ConfigMap 쓰기
 [관측]  Coordinator.Sync(Decision.Observation)       <- 워커를 켜고 끈다
 [요청]  Decision 이 RDS 를 요구하면 쏜다 — 기다리지 않는다
@@ -23,6 +24,23 @@
 ```
 
 **이 순서에 우연은 없다.** 각 자리마다 그 자리여야 하는 이유가 있다.
+
+## 우편함 회수가 커밋 뒤다
+
+`Decision.Status` 가 커서를 해제하면 runtime 이 `ClearRDSOnCursorRelease(cr)` 를 부른다 ([observe-cache.md](observe-cache.md)).
+
+```text
+먼저 비우고 커밋한다
+   -> 커밋 전에 죽는다
+   -> CR 에는 커서가 그대로 남아 있다
+   -> 재시작하면 같은 회차인데 상자가 비어 있어 **RDS 를 다시 부른다**
+
+커밋하고 비운다
+   -> 비우기 전에 죽어도 상자는 메모리라 함께 사라진다
+   -> 재시작이 빈 상자에서 시작한다.  같은 결과다
+```
+
+**한쪽만 성공하는 경우가 한쪽에만 있다.** 그래서 순서가 정해진다.
 
 ---
 

@@ -43,23 +43,39 @@ upgradeWindow 있음        startup 에서는 점검만 하고 시작하지 않�
 
 `StartupCheck` 에는 시작 권한이 없으므로([위](#그래서-권한이-둘로-갈린다)) 잘못 이어 가면 **창 밖에서 롤아웃이 돈다.**
 
-> **승인한 대상 이미지를 `status.collect.approvedAgentImage` 에 남긴다** ([control.md](control.md)).
+> **승인한 것을 `status.collect.approvedCampaign` 에 남긴다** — 이미지와 그때의 정책 둘이다 ([control.md](control.md)).
 
 ```text
-관측된 부분 이미지 == approvedAgentImage   ->  승인된 continuation 이다.  이어 간다
-다르거나 값이 없다                        ->  drift 다.  다음 창까지 안 건드린다
+approvedCampaign 이 있다   ->  그 이미지가 campaign 대상이다.  이어 간다
+                              **진행도가 0이어도 그렇다** (아래)
+없다                      ->  drift 다.  다음 창까지 안 건드린다
 ```
+
+**승인 자체가 통행증이지 진행도가 아니다.**
+
+```text
+approvedCampaign commit 성공
+   -> 첫 Deployment patch 전에 죽는다
+   -> 재시작.  두 역할 다 옛 이미지.  진행도 0
+   -> "부분 이미지 == 승인 이미지" 로 판정하면 이것이 거짓이라 drift 로 읽는다
+      승인해 놓고 아무도 안 이어받는다
+```
+
+**그래서 승인이 있으면 그 이미지가 target 이다.** operator 의 leader 이미지가 그새 바뀌어도 **진행 중인 campaign 의 대상은 안 바뀐다** — 사용자가 `spec.agent.image` 를 명시적으로 고쳐야 기존 승인이 취소된다.
+
+**정책도 함께 고정한다.** campaign 도중 `upgradePolicy` 가 `Smart` 에서 `Rollout` 으로 바뀌면 **어느 쪽으로 진행할지 알 수 없다** — 승인한 방식대로 끝낸다.
 
 **campaign 이 수렴하면 지운다.** 남겨 두면 그 값이 영구 통행증이 된다.
 
 ```text
-campaign X 가 전 역할 수렴  ->  approvedAgentImage 를 비운다
+전 역할이 승인 이미지로 수렴하고 Ready·ack 까지 확인  ->  approvedCampaign 을 비운다
 
 비우지 않으면
-   나중에 한 역할이 손으로 X 로 바뀐다
-   -> "부분 이미지 == approvedAgentImage" 가 참이 된다
-   -> 끝난 campaign 의 연장으로 읽고 창 밖에서 나머지를 롤아웃한다
+   나중에 한 역할이 손으로 그 이미지로 바뀐다
+   -> 승인이 아직 있으므로 continuation 으로 읽고 창 밖에서 나머지를 롤아웃한다
 ```
+
+**비운 뒤에 같은 이미지가 일부에서 보이면 그것은 drift 다.** 승인이 없으므로 다음 창까지 안 건드린다.
 
 **커서가 아니라 collect 인 이유는 수명이다.** campaign 은 커서를 갖지 않고([아래](#campaign-은-커서를-갖지-않는다)) 관측으로 복원하는데, **승인 사실만은 관측에 없다.**
 
@@ -236,6 +252,11 @@ cron 파싱과 다음 발생 계산은 [runtime 대장 6번](concurrency.md)의 
 | `TestUpgrade_OnlyStartupOrCronStarts` | 목록의 이벤트들이 시작시키지 못한다 |
 | `TestUpgrade_WindowSetMeansStartupCheckOnly` | 창이 있으면 startup 이 바꾸지 않는다 |
 | `TestUpgrade_LateCRGetsNoSyntheticStartup` | 나중에 만든 CR 이 즉시 교체되지 않는다 |
+| `TestUpgrade_ApprovalBeforeFirstPatchSurvives` | 승인만 커밋하고 죽어도 이어 간다. 진행도 0 |
+| `TestUpgrade_PartialRolloutSurvives` | 첫 역할 patch 뒤 죽어도 이어 간다 |
+| `TestUpgrade_ClearHappensAfterConvergence` | 전 역할 수렴·ack 뒤에 승인을 지운다 |
+| `TestUpgrade_DriftAfterClearIsNotContinuation` | 지운 뒤 같은 이미지가 보여도 이어 가지 않는다 |
+| `TestUpgrade_PolicyIsPinnedToApproval` | campaign 도중 spec 정책이 바뀌어도 승인한 방식을 따른다 |
 | `TestUpgrade_TargetNeedsLatestRevisionLeader` | 옛 leader 가 되감지 못한다 |
 | `TestUpgrade_PinSurvivesReleaseChange` | pin 은 release 로 안 바뀐다 |
 | `TestUpgrade_SmartWaitsForAckNotReady` | Ready 만으로 writer 로 넘어가지 않는다 |

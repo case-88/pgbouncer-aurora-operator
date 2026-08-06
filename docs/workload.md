@@ -177,6 +177,21 @@ p.Hosts · p.Port · p.Mode   그대로 실린다
 p.ServerTLSMode             비어 있지 않으면 settings 를 덮는다 ([contract.md](contract.md))
 ```
 
+### generation 은 `Desired` 전체가 정한다
+
+**직전 게시와 통째로 비교한다.** host 만 보지 않는다 — `settings` 하나만 달라도 새 generation 이 나가고 agent 가 `RELOAD` 한다.
+
+```text
+Hosts=blue  Mode=reload  server_tls_sslmode=verify-full
+Hosts=blue  Mode=reload  server_tls_sslmode=require      ← host 는 같지만 다른 게시다
+```
+
+**Blue/Green 의 TLS 강등이 이것을 그대로 탄다.** 준비모드에 진입하면 `Publication.ServerTLSMode` 가 `require` 를 싣고, 그 값이 `settings` 를 덮으므로 `Desired` 가 달라진다. 창이 끝나면 그 필드가 다시 비고 사용자 값이 돌아온다 — **별도 복원 상태를 들지 않는다.**
+
+**창 중에 사용자가 `settings` 를 고쳤다면 끝난 뒤 그 최신 값으로 돌아간다.** spec 이 정본이므로 *"전환 전의 옛 설정"* 을 따로 기억하지 않는다.
+
+> 이전 빌드도 `Desired` 를 통째로 비교했다(`samePayload`). **거기 없던 것은 비교가 아니라 강등 자체다** — 사용자 `settings` 를 그대로 복사해서, Blue/Green 중 IP 로 게시하면서도 `verify-full` 이 그대로 나갔다.
+
 **control 이 이 함수를 부를 수 없다.** `RenderInput` 이 인자에 있으므로 그쪽에서는 타입이 보이지 않는다 (E1).
 
 # 렌더가 지키는 것

@@ -265,13 +265,20 @@ type RDSWorker struct {
 
     // 비행 중인 호출. 상한이 있어야 100ms 틱이 goroutine 을 무한히 만들지 않는다.
     inflight chan struct{}
-    wg       sync.WaitGroup // Stop 이 이것을 기다린다 (아래)
 
-    cancel context.CancelFunc // Run 이 채우고 Stop 이 부른다
+    mu        sync.Mutex // 아래 넷을 지킨다. 뜨거운 경로가 아니다
+    ctx       context.Context // Run 이 채운다. 비행 중인 호출이 이것을 쓴다 (아래)
+    accepting bool            // false 면 TryImmediate 가 전부 거부한다
+    wg        sync.WaitGroup  // 승인된 호출만 여기 든다
+    managed   map[CRKey]RDSRegistration
+    ticketID  uint64 // 발급 일련번호. 0 은 "없음" 이다
+}
 
-    mu       sync.Mutex        // 아래 둘만 지킨다. 뜨거운 경로가 아니다
-    managed  map[CRKey]string  // 도는 CR -> 그 클러스터 식별자
-    ticketID uint64            // 발급 일련번호. 0 은 "없음" 이다
+// RDSRegistration 은 그 CR 에 대해 무엇을 물을지다.
+// `Cluster` 만으로는 Blue/Green describe 를 건너뛸지 알 수 없다.
+type RDSRegistration struct {
+    Cluster          string
+    BlueGreenEnabled bool // false 면 그 CR 의 B/G describe 만 뺀다
 }
 
 // RDSResult 는 호출 하나의 결과다. 성공·타임아웃·실패 셋 다 여기로 온다 —
@@ -299,17 +306,16 @@ type RDSAPI interface {
     DescribeBlueGreenDeployments(ctx context.Context, sourceARNs []string) ([]BlueGreenObservation, error)
 }
 
-// 생성과 구동. 다른 워커와 같은 모양이다 ([observe-worker.md](observe-worker.md)).
+// 생성과 구동. **Stop 이 없다** — 수명이 leader context 하나다 (아래).
 func NewRDSWorker(api RDSAPI, cache *Cache, c RDSConfig) *RDSWorker
-func (w *RDSWorker) Run(ctx context.Context)
-func (w *RDSWorker) Stop()
+func (w *RDSWorker) Run(ctx context.Context) error
 
-// 도는 대상. 코디네이터가 CR 을 붙이고 뗀다
-func (w *RDSWorker) Register(cr CRKey, cluster string)
+// 도는 대상. 워커 수명과 무관하게 목록만 바꾼다 (아래).
+func (w *RDSWorker) Register(cr CRKey, reg RDSRegistration)
 func (w *RDSWorker) Unregister(cr CRKey)
 
 type RDSConfig struct {
-    Every   time.Duration // --rds-periodic-interval
+    Every   time.Duration // --rds-api-interval
     Timeout time.Duration // --rds-api-timeout
     Rate    float64       // --rds-api-per-second
     Burst   int
@@ -317,19 +323,45 @@ type RDSConfig struct {
 }
 ```
 
-#### `Stop` 은 취소하고 기다린다
+#### 수명은 leader context 하나다
+
+**`Stop()` 을 두지 않는다.** 이 워커는 CR 과 함께 뜨고 지는 것이 아니라 **leader 인 동안 하나**다. `Register`·`Unregister` 는 도는 대상 목록만 바꾸고 워커를 켜거나 끄지 않는다.
 
 ```text
-Stop()  ->  ctx 취소  ->  날아가던 호출이 끊긴다  ->  그 goroutine 들이 끝나기를 기다린다
+leader runnable 시작   ->  Run(leaderCtx)
+                           periodic 루프가 돌고 immediate 접수가 열린다
+
+leaderCtx 취소         ->  신규 접수부터 닫는다
+                       ->  비행 중인 호출의 ctx 가 취소된다
+                       ->  승인된 goroutine 을 전부 기다린다
+                       ->  Run 이 반환한다
 ```
 
-**돌아온 뒤에는 이 워커가 캐시를 더 쓰지 않는다.** 다른 워커와 같은 계약이다 ([observe-worker.md](observe-worker.md)).
+**`Run` 이 반환한 뒤에는 이 워커가 캐시를 더 쓰지 않는다.** 다른 워커의 `Stop` 계약과 같은 보장이고, 주는 쪽이 메소드가 아니라 context 라는 것만 다르다.
 
-**즉시 돌아오면 그 보장이 사라진다.** *"답이 필요 없다"* 와 *"goroutine 이 끝났다"* 는 다른 말이고, 앞의 것만으로 뒤의 것을 대신할 수 없다 — 살아 있는 goroutine 은 이미 지운 슬롯에 쓸 수 있다.
+#### 신규 접수를 먼저 닫아야 한다
 
-**늦어 봐야 `--rds-api-timeout` 하나다.** 호출마다 그 데드라인이 걸려 있으므로 취소가 안 먹어도 그 안에 끝난다.
+`WaitGroup` 은 `Wait` 가 도는 중에 `Add` 하면 계약 위반이다.
 
-> `errgroup.Wait` 도 Go 의 pipeline 관례도 취소와 대기를 나누지 않는다. 나눠야 할 만큼 종료가 급하면 `Stop` 과 `Wait` 를 **두 메소드로** 두어야지, 한 메소드가 두 뜻을 갖게 하면 안 된다.
+```text
+Wait 시작
+   동시에 TryImmediate 가 wg.Add        ← 여기가 깨진다
+```
+
+그래서 **같은 락 안에서** 순서를 잡는다.
+
+```text
+종료        mu 안에서 accepting=false  ->  cancel  ->  wg.Wait
+TryImmediate  mu 안에서 accepting 확인 + wg.Add 까지 끝내고 락을 푼 뒤 goroutine 시작
+```
+
+**`accepting=false` 뒤의 `TryImmediate` 는 전부 거부한다.** `Busy` 와 같은 자리이므로 상자를 안 건드리고, 그 CR 의 다음 틱은 근거 없이 간다.
+
+#### `ctx` 를 struct 가 드는 이유
+
+`TryImmediate` 는 `ctx` 를 인자로 받지 않는다 — 부르는 쪽은 control 틱이고 그 틱의 수명은 이 호출과 무관하다. **비행 중인 호출이 써야 할 것은 leader 의 수명**이므로 `Run` 이 그것을 struct 에 넣어 둔다.
+
+**없으면 취소가 안 닿는다.** `cancel` 만 들고 `ctx` 를 안 들면 SDK 호출에 넘길 것이 없어, leader 를 잃은 옛 워커가 나중에 캐시를 쓸 수 있다.
 
 #### 만료도 티켓으로 가른다
 

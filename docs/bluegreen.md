@@ -959,6 +959,9 @@ TLS 강등과 복원                  Receipt.ServerTLSMode
 | 이름                                                     | 잠그는 것                   |
 | ------------------------------------------------------ | ----------------------- |
 | `TestBlueGreen_PrepareOpensNoCursor`                   | `Prepare`는 모드다          |
+| `TestBlueGreen_TLSOnlyChangeBumpsGeneration` | host 가 같아도 강등이 새 generation 을 만든다 |
+| `TestBlueGreen_RestoresTLSOnCompletion` | 정상 완료에 사용자 값이 돌아온다 |
+| `TestBlueGreen_RestoresTLSOnFailedOrCancel` | FAILED · 취소에도 돌아온다 |
 | `TestBlueGreen_SuspectPublishesNothing`                | 의심 구간은 게시하지 않는다         |
 | `TestBlueGreen_SuspectSurvivesRestart`                 | 커서를 갖는 이유 — 가속과 근거가 남는다 |
 | `TestBlueGreen_SuspectCancelsOnReadWriteReturn`        | 오판이면 되돌아간다              |

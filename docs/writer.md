@@ -77,7 +77,14 @@ w1 회복 후  writer=[r1]   reader=[w1, r2]    ← 여기서 한 번 스왑
 
 창 동안 **`reader.go` 는 돌지 않는다.** 주도권이 이 시나리오에 있으므로 한 틱에 topology 판정은 하나뿐이다 ([evidence.md](evidence.md)).
 
-**목록이 필요하면 이 시나리오가 `readerList(ev)` 를 부른다.** 만드는 책임은 여전히 `reader.go` 하나이고([아래](#reader-목록은-reader가-만든다)), 창 중에는 **축소를 적용하지 않고** 부른다 — 그러지 않으면 승격된 인스턴스를 즉시 빼서 이 시나리오가 막으려는 축소를 그대로 일으킨다.
+**목록이 필요하면 이 시나리오가 두 함수를 부른다** ([아래](#reader-목록은-reader가-만든다)). 만드는 책임은 여전히 `reader.go` 하나다.
+
+```go
+candidate := readerList(ev)                    // 지금 healthy 한 것
+hosts     := preserveExisting(current, candidate) // 이미 게시된 것을 빼지 않는다
+```
+
+**`current` 는 직전에 게시한 reader 목록이다.** 그것이 없으면 *"`r1` 을 뺄지"* 와 *"`r1` 이 원래 없었는지"* 를 구별할 수 없다 — 승격된 인스턴스를 즉시 빼서 이 시나리오가 막으려는 축소를 그대로 일으킨다.
 
 **부르는 자리는 둘뿐이다** — `Switch` 의 fallback(위)과 `Settle` 의 재계산(아래). 그 사이에는 reader ConfigMap 이 나가지 않는다.
 

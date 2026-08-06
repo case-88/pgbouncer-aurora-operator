@@ -435,7 +435,7 @@ type StatusWrite struct {
 type CollectFacts struct {
     BlueGreen *BlueGreenCollect // 지금 보고 있는 배포. nil 이면 없다 (아래)
     LastCompletedDeployment string // 이미 끝낸 Blue/Green ([state.md](state.md))
-    ApprovedAgentImage      string // 승인된 campaign 의 대상 ([upgrade.md](upgrade.md))
+    ApprovedCampaign *ApprovedCampaign // 승인된 agent campaign. nil 이면 없다 ([upgrade.md](upgrade.md))
 }
 
 // BlueGreenCollect 는 식별자와 목록을 **한 값으로** 든다.
@@ -444,6 +444,38 @@ type BlueGreenCollect struct {
     DeploymentIdentifier string
     TargetMembers        []string
 }
+
+// ApprovedCampaign 은 **무엇을 어떤 방식으로 하도록 승인했는가**다.
+// 이미지만 저장하면 campaign 도중 spec 의 정책이 바뀔 때 어느 쪽을 따를지 알 수 없다.
+// 진행도(어느 역할까지 갔나)는 관측으로 복원하므로 여기 없다 ([upgrade.md](upgrade.md)).
+type ApprovedCampaign struct {
+    Image  string
+    Policy string // 승인 시점의 upgradePolicy. 그대로 유지한다
+}
+```
+
+### `Collect` 는 시나리오가 만들지 않는다
+
+**주도권을 가진 시나리오 하나만 도는데**(위) `Collect` 의 세 값은 **축이 다르다.** `topology` 반환값에 넣으면 그 틱에 안 돈 시나리오의 값이 사라진다.
+
+```go
+// Decide 안에서 topology 와 나란히 돈다. 커서와 무관하게 **언제나** 실행된다.
+func reduceCollect(ev evidenceSet, prev CollectFacts) CollectFacts
+```
+
+```text
+새 배포 D 를 본다                 BlueGreen 을 {D, 그때의 멤버} 로 만든다
+같은 D 의 멤버가 바뀐다            TargetMembers 만 갈아 끼운다
+다른 배포 E 가 보인다              묶음을 통째로 E 것으로 바꾼다
+COMPLETED                        LastCompletedDeployment=D 를 쓰고 BlueGreen 을 지운다
+FAILED · 취소 · 부재               BlueGreen 을 지운다.  LastCompleted 는 안 건드린다
+```
+
+**`DeploymentIdentifier` 가 없으면 만들지 않는다.** SQL 함수는 신원을 안 주므로([evidence.md](evidence.md)) RDS 가 답할 때까지 `BlueGreen` 은 `nil` 이다 — 그동안 discovery 와 프로브는 돌지만 **내구 checkpoint 로 저장하지 않는다.**
+
+**업그레이드 승인과 Pod 회수도 같은 자리에 있다.** 셋 다 topology 축이 아니므로 시나리오 밖에서 언제나 돈다 ([ADR 0015](decisions/0015-judgment-has-a-priority.md)의 *"워크로드 수렴은 시나리오가 아니다"*).
+
+```go
 
 > **RDS 사실은 여기 없다.** 워커가 기동 시 첫 주기를 즉시 발사하므로 재시작 직후 공백이
 > 짧다([evidence.md](evidence.md)). 기다릴 것이 없으면 기억할 이유도 없다.
@@ -521,20 +553,29 @@ agent 이미지   upgrade 판정         campaign 중에만        AgentImageOnl
 
 같은 질문을 **다른 전환에서** 또 물을 수 있고, `Completed` 가 남아 있으면 옛 답을 이번 답으로 읽는다. RDS fresh 창이 5분이라 시각으로도 안 걸러진다.
 
-**비우는 자리가 둘이고 나누는 기준은 성공이다.**
+**`Completed` 는 답의 내용과 무관하게 커서 해제까지 남는다.**
 
 ```text
-Completed{성공}   조립이 근거로 쓰면서 비운다      다음에 필요하면 다시 묻는다
-Completed{실패}   조립은 "근거 없음" 으로 읽고 둔다  커서를 해제할 때 비운다
+찾던 것을 찾았다      판정이 그것으로 전진한다.  커서가 해제되며 함께 비워진다
+찾던 것이 아니었다    "아직 아니다" 로 읽는다.  상자에 남아 다시 안 묻는다
+답을 못 받았다        "근거 없음" 으로 읽는다.  같음
 ```
 
-**성공을 바로 비우는 이유**는 커서가 열려 있는 동안에도 같은 질문을 다시 물을 수 있기 때문이다. 답을 붙들고 있으면 두 번째 물음이 첫 번째 답을 받는다.
+**`Outcome` 을 기준으로 삼으면 안 된다.** 그것은 *"API 가 답했나"* 이지 *"원하는 사실을 확인했나"* 가 아니다.
 
-**실패를 안 비우는 이유**는 그 회차에 다시 쏘지 않기로 했기 때문이다 ([concurrency.md](concurrency.md)). **RDS 는 가속이지 유일한 길이 아니므로** 답을 못 받았으면 그 판정은 다른 경로로 간다 — 비우면 다음 틱이 곧바로 같은 질문을 다시 낸다.
+```text
+WriterDeleted 를 묻는다
+   Status=deleting     찾았다
+   Status=available    Outcome 은 Success 지만 찾은 것은 아니다
+```
 
-> **그래서 `immediate` 을 쏘는 자리는 커서를 갖는다.** 커서 없이 쏘면 실패한 답을 비울 곳이 없다 ([reader.md](reader.md) · [ADR 0020](decisions/0020-rds-immediate-is-asynchronous.md)).
+**앞의 둘이 `Outcome` 으로는 같으므로**, 성공을 비우는 규칙을 두면 `available` 답이 즉시 비워지고 다음 틱이 같은 질문을 다시 낸다 — 100ms 틱이면 30초 창 내내 묻는다.
 
-**티켓이 그대로일 때만 비운다** ([observe-cache.md](observe-cache.md)). 읽는 사이 워커가 새 티켓을 발급했으면 그것은 다음 질문의 것이므로 건드리지 않는다.
+**그 회차에 다시 안 쏘는 것이 규칙이다** ([concurrency.md](concurrency.md)). RDS 는 가속이지 유일한 길이 아니므로, 답이 무엇이든 그 판정은 자기 경로로 간다.
+
+> **그래서 `immediate` 을 쏘는 자리는 커서를 갖는다.** 커서 없이 쏘면 회수할 곳이 없다 ([reader.md](reader.md) · [ADR 0020](decisions/0020-rds-immediate-is-asynchronous.md)).
+
+**한 커서 안에서 같은 질문을 반복할 경로가 없다는 것이 이 규칙의 조건이다.** 셋 다 그렇다 — `BlueGreenStart` 는 확정되면 `Switch` 로 가고, `BlueGreenEnd` 는 `Settle` 에서 한 번, `WriterDeleted` 는 `Switch/Done` 에서 한 번이다. 반복이 필요해지면 소비 기준을 *"읽었다"* 가 아니라 **"그 답으로 phase 를 커밋했다"** 로 옮겨야 한다.
 
 > **재시작 경계가 없다.** 우편함은 메모리에 있어 프로세스와 함께 사라진다 — *"비우기 전에 죽으면"* 이라는 자리가 아예 없다.
 

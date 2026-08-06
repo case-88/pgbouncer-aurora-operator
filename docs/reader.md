@@ -25,9 +25,24 @@ reader 추가와 삭제는 **목록을 고쳐 한 번 게시하면 끝난다.** 
 **그래도 목록을 만드는 책임은 여기 남는다.** 주도권을 가진 시나리오가 `readerList(ev)` 를 부른다 — 파일이 다를 뿐 같은 패키지이므로 복사가 아니라 호출이다.
 
 ```go
-// reader.go 가 소유한다. 창 중이면 축소를 적용하지 않고 부른다 ([writer.md](writer.md))
+// reader.go 가 소유한다. 지금 healthy 한 후보만 만든다
 func readerList(ev evidenceSet) []string
+
+// 창 중에는 그 위에 씌운다. 이미 게시된 것을 빼지 않는다
+func preserveExisting(current, candidate []string) []string
 ```
+
+**둘로 나누는 이유는 `ev` 에 현재 게시 목록이 없기 때문이다.** `evidenceSet` 은 *"지금 무엇이 healthy 한가"* 를 답하고, *"무엇을 이미 게시했나"* 는 커서의 `Receipt` 이나 관측된 ConfigMap 이 답한다 — 다른 사실이다.
+
+```text
+현재 게시   [r1, r2]
+지금 사실   r1 unhealthy · r2 healthy · r3 healthy
+
+readerList(ev)                       [r2, r3]
+preserveExisting(현재, 후보)          [r1, r2, r3]
+```
+
+**`ev` 하나로는 이 둘을 구별할 수 없다.** `r1` 이 원래 게시돼 있었다는 사실이 거기 없다.
 
 **고르는 것은 정제이고 이 시나리오는 `writer.go` 를 알지 않는다** ([ADR 0015](decisions/0015-judgment-has-a-priority.md)).
 

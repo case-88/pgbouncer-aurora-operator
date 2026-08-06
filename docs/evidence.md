@@ -167,8 +167,12 @@ type blueGreenEvidence struct {
     Capable bool // 함수를 쓸 수 있다. 한쪽이라도 되면 참
 
     Status     SwitchStatus     // 함수가 준 것. 못 쓰면 빈다
+    StatusFrom Lane             // 그 값을 준 쪽. 같은 lane 끼리만 후퇴를 비교한다
     Deployment DeploymentStatus // RDS 가 준 것. 함수를 못 쓸 때의 대체 경로다
     Regressed  bool             // target 후퇴 또는 FAILED — 롤백 신호
+
+    // RDS 만 주는 신원. 없으면 빈 문자열이다 (아래)
+    DeploymentIdentifier string
 
     // green 좌표와 멤버
     TargetEndpoint string
@@ -184,6 +188,38 @@ type blueGreenEvidence struct {
 ```
 
 **넷이 전부 `bool` 인 것이 요점이다.** 시나리오는 *"green writer 에 붙어 `transaction_read_only` 가 off 였나"* 를 묻지 않는다 — 그 합성은 여기서 끝나고, 시나리오는 열린 문만 본다 ([bluegreen.md](bluegreen.md)의 단계 표가 그대로 이 넷을 쓴다).
+
+#### 신원은 RDS 만 준다
+
+**SQL 메타데이터 함수에는 deployment 식별자가 없다** ([observe-bluegreen-metadata.md](observe-bluegreen-metadata.md)). 그쪽이 주는 것은 상태와 target 엔드포인트뿐이다.
+
+```text
+SQL 함수    빠르다(1s).  상태와 좌표를 준다.  신원이 없다
+RDS API     느리다(5m).  **신원의 유일한 출처다**
+```
+
+**그래서 둘의 역할이 갈린다.**
+
+```text
+SQL 로 target 엔드포인트를 먼저 보면   discovery·프로브를 미리 돌린다.  허용
+RDS 신원과 묶이기 전                  targetMembers 를 내구 checkpoint 로 저장하지 않는다
+                                     Switch 진입도 보류한다
+```
+
+**신원 없이 저장하면 그 목록이 어느 배포 것인지 영영 모른다** ([crd.md](crd.md)). 다음 배포가 와도 구별할 방법이 없다.
+
+**묶는 조건은 좌표가 같은 것이다.**
+
+```text
+CR 의 source 클러스터 ARN  ==  RDS deployment 의 Source ARN
+SQL 이 준 target 엔드포인트  ==  RDS 가 준 TargetWriterEndpoint
+```
+
+**RDS 가 답을 못 주는 동안에는 관측만 계속하고 현재 구성을 유지한다** ([I-10](invariants.md#i-10-근거가-부족하면-판단하지-않는다)).
+
+> **immediate 을 쓰지 않는다.** 준비모드는 며칠 갈 수 있으므로([bluegreen.md](bluegreen.md)) 다음 periodic(5분)을 기다리면 된다. 급하지 않은 것에 토큰을 쓰지 않는다는 규칙 그대로다 ([observe-rds.md](observe-rds.md)).
+
+**`StatusFrom` 이 있어야 후퇴 판정이 성립한다.** 워커 하나가 blue·green 양쪽에 묻고 green 을 우선해 **결과 하나**를 내므로([observe-bluegreen-metadata.md](observe-bluegreen-metadata.md)), 답한 쪽이 바뀌면 상태도 함께 흔들린다. **같은 lane 끼리만 비교**해야 그것을 후퇴로 오인하지 않는다.
 
 **`Status` 와 `Deployment` 를 둘 다 드는 이유**는 어휘가 다르고 해상도가 다르기 때문이다. 함수에만 `INITIATED`·`POST` 가 있고 RDS 에만 `PROVISIONING`·`DELETING` 이 있다 — 하나로 접으면 함수를 못 쓰는 환경에서 전환 구간의 해상도를 잃는다 ([observe-bluegreen-metadata.md](observe-bluegreen-metadata.md)).
 
@@ -246,7 +282,13 @@ func decideReader(ev evidenceSet) topology
 
 // reader 목록을 만드는 것은 reader.go 하나다 ([writer.md](writer.md)).
 // 주도권을 가진 시나리오가 무엇이든 이 함수를 부른다 — 파일이 다를 뿐 같은 패키지다.
+//
+// 지금 healthy 한 후보만 만든다. **창 중 축소 금지는 여기 없다** — 그것은
+// "무엇이 healthy 한가" 가 아니라 "무엇을 이미 게시했나" 의 문제다 (아래).
 func readerList(ev evidenceSet) []string
+
+// 창 중에는 그 위에 이것을 씌운다. 현재 게시 목록을 인자로 받는다.
+func preserveExisting(current, candidate []string) []string
 
 // topology 는 주도권을 가진 시나리오 하나가 낸 것이다. Decide 가 이것을
 // Decision 에 접는다 — 셋 중 하나만 도므로 합치는 코드가 없다.
@@ -327,8 +369,8 @@ monitor 가 A 에게 직접 물어 InRecovery=true 를 들고 있다  (fresh 할
 | `TestEvidence_PendingBlocksRDSEvidence` | `Pending` 이면 periodic 의 옛 답을 근거로 안 쓴다 |
 | `TestEvidence_PendingDoesNotBlockOtherEvidence` | RDS 를 기다리는 동안 프로브 근거로 전진한다 |
 | `TestEvidence_CompletedOtherQueryIsNotEvidence` | 다른 질문의 답을 내 답으로 안 읽는다 |
-| `TestEvidence_ConsumingSuccessClearsMailbox` | 성공한 답을 근거로 쓰면 그 자리가 `Idle` 로 돌아간다 |
-| `TestEvidence_FailureStaysUntilCursorRelease` | 실패는 그 회차 내내 남아 재요청을 막는다 |
+| `TestEvidence_AnswerStaysUntilCursorRelease` | 답의 내용과 무관하게 그 회차 내내 남아 재요청을 막는다 |
+| `TestEvidence_CursorReleaseClearsMailbox` | 커서를 해제하면 비워진다 |
 | `TestEvidence_ReasksAfterConsume` | 소비한 뒤 같은 질문이 필요하면 다시 묻는다 |
 | `TestEvidence_MissingWithinGraceStaysProbed` | 유예 안이면 계획에서 안 뺀다 |
 | `TestEvidence_MissingGateDropsTarget` | 둘 다 넘기면 계획에서 뺀다 |
