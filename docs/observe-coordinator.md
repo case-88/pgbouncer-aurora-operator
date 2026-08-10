@@ -131,7 +131,9 @@ func (c *Coordinator) Stop()
 // ([observe-cache.md](observe-cache.md)). CR 을 통째로 받지 않는 이유는
 // k8s 타입이 들어오면 조립이 그것을 판단 재료로 쓰게 되기 때문이고
 // ([workload.md](workload.md)), `CRKey` 는 이름과 네임스페이스뿐이라 그렇지 않다.
-func Assemble(c *Cache, cr CRKey, spec control.SpecFacts, now time.Time) control.Snapshot
+// epoch 은 이 틱의 Register 가 준 값이다. RDS 캐시가 그것과 다르면 담지 않는다
+// ([observe-rds.md](observe-rds.md)).
+func Assemble(c *Cache, cr CRKey, spec control.SpecFacts, epoch uint64, now time.Time) control.Snapshot
 ```
 
 **`Sync`가 CR을 인자로 받지 않는다.** 받을 것이 없다 — 자기가 누구인지 이미 안다. 이것이 위 E1의 실제 모습이다.

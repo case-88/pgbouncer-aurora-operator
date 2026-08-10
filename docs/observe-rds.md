@@ -118,6 +118,9 @@ const (
 // RDSEntry 는 이 CR 몫이다. 갱신 회차가 벌크 답을 CR 별로 쪼개 쓴다.
 // **시도와 성공을 나눠 든다** — 실패가 직전 성공을 지우면 안 되기 때문이다 (아래).
 type RDSEntry struct {
+    // 어느 등록으로 얻은 것인가. 조립이 지금 등록과 대조한다 (아래).
+    RegistrationEpoch uint64
+
     LatestAttempt RDSAttempt   // 마지막 시도. 성공이든 아니든
     LastSuccess   *RDSSnapshot // 마지막 성공. nil 이면 아직 한 번도 없다
 }
@@ -314,6 +317,12 @@ t2  t0 의 갱신이 끝나고 ObservedAt=t2 로 게시된다
 
 **페이지 중간에 실패하면 아무것도 게시하지 않는다.** 반쪽 그림은 *"멤버가 사라졌다"* 로 읽힌다.
 
+```text
+회차 동안   페이지를 임시 버퍼에 쌓는다
+끝까지 성공  그때 한 번에 슬롯으로 옮긴다
+중간 실패    버퍼를 통째로 버린다.  LastSuccess 는 그대로
+```
+
 #### 재시도는 워커의 백오프를 탄다
 
 **control 틱이 RDS 재시도 주기가 되면 안 된다.** 창에서 틱이 100ms 인데 실패할 때마다 다시 부르면 초당 열 번 때린다.
@@ -327,7 +336,9 @@ t2  t0 의 갱신이 끝나고 ObservedAt=t2 로 게시된다
 
 #### 호출률은 요청마다 센다
 
-논리 단계가 아니라 **실제 왕복마다**다 ([ADR 0022](decisions/0022-rds-calls-are-rate-limited-not-budgeted.md)). `DescribeDBInstances` 는 한 페이지에 100건이라 멤버가 많으면 한 단계가 여러 요청이 된다.
+논리 단계가 아니라 **SDK 페이지 호출마다**다 ([ADR 0022](decisions/0022-rds-calls-are-rate-limited-not-budgeted.md)). `DescribeDBInstances` 는 한 페이지에 100건이라 멤버가 많으면 한 단계가 여러 호출이 된다.
+
+> **"HTTP 요청마다" 가 아니다.** SDK 가 안에서 재시도하는 왕복까지 세려면 middleware 에 limiter 를 넣어야 하는데, **지금 요구에는 과하다.** 우리가 세는 것은 우리가 부르는 횟수다.
 
 ```go
 limiter *rate.Limiter // rate.NewLimiter(rate.Limit(cfg.PerSecond), 1)
@@ -374,8 +385,9 @@ type RDSWorker struct {
     cfg     RDSConfig
     limiter *rate.Limiter // 전역 하나. --rds-api-per-second · burst=1
 
-    mu       sync.Mutex          // 아래 넷을 지킨다. 뜨거운 경로가 아니다
-    managed  map[CRKey]rdsManaged
+    mu        sync.Mutex         // 아래 다섯을 지킨다. 뜨거운 경로가 아니다
+    nextEpoch uint64             // 되돌아가지 않는다. Unregister 도 안 내린다
+    managed   map[CRKey]rdsManaged
     wanted   map[CRKey]time.Time // CR 별 필요한 하한. 만족한 것만 지운다 (아래)
     failures int                 // 연속 실패 수. 성공하면 0
     retryAt  time.Time           // 이 시각 전에는 새 회차를 시작하지 않는다
@@ -407,10 +419,12 @@ type RDSRegistration struct {
 
 // RDSAPI 는 우리가 쓰는 세 호출뿐이다. 테스트가 이것만 채우면 되고,
 // **SDK 타입이 observe 안에서 멈춘다** — control 은 이 이름을 볼 수 없다.
+// **페이지 단위다.** 전체를 한 번에 돌려주면 워커가 페이지마다 예약권과
+// 호출 타임아웃을 걸 자리가 없다 — 그 둘은 SDK 호출 하나에 붙는 것이다.
 type RDSAPI interface {
-    DescribeDBClusters(ctx context.Context, ids []string) ([]RDSCluster, error)
-    DescribeDBInstances(ctx context.Context, clusterIDs []string) ([]RDSInstance, error)
-    DescribeBlueGreenDeployments(ctx context.Context, sourceARNs []string) ([]BlueGreenObservation, error)
+    DescribeDBClustersPage(ctx context.Context, ids []string, marker string) (items []RDSCluster, next string, err error)
+    DescribeDBInstancesPage(ctx context.Context, clusterIDs []string, marker string) (items []RDSInstance, next string, err error)
+    DescribeBlueGreenDeploymentsPage(ctx context.Context, sourceARNs []string, marker string) (items []BlueGreenObservation, next string, err error)
 }
 
 // 생성과 구동. **Stop 이 없다** — 수명이 leader context 하나다 (아래).
@@ -420,7 +434,7 @@ func (w *RDSWorker) Run(ctx context.Context) error
 // 도는 대상. 워커 수명과 무관하게 목록만 바꾼다 (아래).
 // **runtime 의 틱이 부른다** — CR 을 맡을 때 Register, 놓을 때 Unregister 다
 // ([reconcile.md](reconcile.md)의 CR 교체 판별과 같은 자리).
-func (w *RDSWorker) Register(cr CRKey, reg RDSRegistration) // 멱등 upsert
+func (w *RDSWorker) Register(cr CRKey, reg RDSRegistration) uint64 // 멱등 upsert. 지금 epoch 을 준다
 func (w *RDSWorker) Unregister(cr CRKey)
 
 // Burst 는 없다 — 언제나 1 이다. 몰아 쏠 주체가 없으므로 플래그로 열지 않는다.
@@ -467,7 +481,7 @@ mu 안에서 wanted 를 올린다  ->  wake 에 non-blocking 신호  ->  즉시 
 
 **`ctx` 도 struct 가 들지 않는다.** `Run` 이 인자로 받아 `runDue` 에 그대로 넘긴다 — 도는 주체가 `Run` 자신이라 건네줄 곳이 없다.
 
-**종료는 `ctx` 취소 하나다.** 돌던 회차의 SDK 호출과 `limiter.Wait` 가 그 `ctx` 로 풀리고, `runDue` 가 반환하면 `Run` 이 반환한다. **`Run` 이 반환한 뒤에는 이 워커가 캐시를 더 쓰지 않는다.**
+**종료는 `ctx` 취소 하나다.** 돌던 회차의 SDK 호출과 예약권 대기가 그 `ctx` 로 풀리고, `runDue` 가 반환하면 `Run` 이 반환한다. **`Run` 이 반환한 뒤에는 이 워커가 캐시를 더 쓰지 않는다.**
 
 #### 새 CR 은 다음 주기를 기다리지 않는다
 
@@ -480,11 +494,13 @@ mu 안에서 wanted 를 올린다  ->  wake 에 non-blocking 신호  ->  즉시 
 #### 세대를 값 비교 대신 쓴다
 
 ```text
-Register(cr, reg)   managed[cr] 이 없다        ->  epoch = 다음 번호
+Register(cr, reg)   managed[cr] 이 없다        ->  nextEpoch++ 를 배정한다
                     reg 가 지금 것과 같다        ->  그대로 둔다.  멱등이다
-                    reg 가 다르다              ->  reg 를 갈고 epoch 를 올린다
-Unregister(cr)      managed 에서 지운다.  번호는 되돌리지 않는다
+                    reg 가 다르다              ->  nextEpoch++ 로 갈아 끼운다
+Unregister(cr)      managed 와 wanted 를 함께 지운다.  nextEpoch 는 그대로
 ```
+
+**`Unregister` 가 `wanted` 도 지운다.** 안 지우면 뗀 CR 의 요구가 남아 **회차를 계속 깨운다.**
 
 **뗐다 붙이면 같은 등록이라도 다른 세대다.** 번호를 되돌리지 않으므로, `Unregister` 와 `Register` 사이에 시작한 회차의 결과가 **되붙은 CR 의 것으로 오인되지 않는다.** 내용만 비교하면 그 구간을 가릴 수 없다 — 값이 같기 때문이다.
 
@@ -499,13 +515,39 @@ Unregister mu 를 잡는다 -> managed 에서 지운다 -> mu 를 푼다
 
 **그래서 `Unregister` 가 코디네이터의 캐시 삭제보다 먼저다.** 순서가 반대면 지운 슬롯을 아직 `managed` 에 있는 CR 의 게시가 되살린다 ([reconcile.md](reconcile.md)).
 
+#### epoch 은 캐시에도 실린다
+
+**게시 직전 대조만으로는 부족하다.** 등록 A 의 결과가 **이미 캐시에 들어간 뒤** spec 이 B 로 바뀌면, 그 값은 늦게 온 것이 아니라 **먼저 와 있던 것**이라 아무도 못 막는다.
+
+```text
+t0  등록 A 로 회차가 돌아 캐시에 들어간다
+t1  spec 이 바뀐다.  epoch 이 오른다
+t2  다음 회차가 아직 안 돌았다
+       -> 조립이 A 의 클러스터 그림을 B 의 사실로 읽는다
+```
+
+그래서 `RDSEntry` 가 `RegistrationEpoch` 을 들고, **조립이 지금 epoch 과 대조한다**(위).
+
+```text
+RDSEntry.RegistrationEpoch == 지금 epoch   ->  RDS 사실을 Snapshot 에 넣는다
+다르다                                    ->  넣지 않는다.  캐시에는 남겨 둔다
+```
+
+**지우지 않고 가리는 것이 요점이다.** 다음 회차가 그 자리를 덮으므로 지울 이유가 없고, 지우면 **실패가 이어질 때 되돌아갈 값도 없다.**
+
 #### 회차가 끝나면 만족한 것만 지운다
 
 ```text
 Refresh       wanted[cr] = max(wanted[cr], after)
-성공한 회차 S  S.startedAt > wanted[cr] 인 CR 만 wanted 에서 지운다
 실패·타임아웃   wanted 를 지우지 않는다
+
+성공한 회차 S  아래 셋을 **모두** 만족한 CR 만 지운다
+                 지금 managed[cr].epoch == S.scope[cr].epoch
+                 그 CR 의 RDSEntry 를 실제로 게시했다
+                 S.startedAt > wanted[cr]
 ```
+
+**epoch 이 달라 결과를 버렸는데 `wanted` 까지 지우면** 새 등록의 첫 조회 요구가 사라져 **그 CR 이 다음 주기까지 눈먼다.**
 
 **무조건 지우면 도는 중에 올라간 하한을 잃는다.**
 
@@ -533,48 +575,57 @@ t3  A 종료.  A.startedAt = t0
 
 **회차가 직렬이라 백오프도 전역 하나로 충분하다.** CR 별로 들 이유가 없다 — 실패하는 것은 벌크 호출이지 특정 CR 이 아니다.
 
-#### 다음 실행 시각은 두 축의 `max` 다
+#### 백오프와 호출률은 층이 다르다
 
-**실패 백오프와 호출률 제한은 다른 것이다.** 하나는 *"RDS 가 지금 답을 못 준다"* 이고 하나는 *"우리가 너무 자주 부른다"* 다. 섞으면 한 번의 API 실패가 호출률을 조이고, 호출률에 걸린 것이 실패로 세어진다.
-
-```text
-retryAt    실패 백오프가 정한 시각.  성공하면 사라진다
-readyAt    호출률이 다음 한 장을 내주는 시각.  실패와 무관하다
-
-다음 실행 = max(readyAt, retryAt)
-```
-
-**둘 중 하나만 보면 헛깨움이 된다.** `retryAt` 만 보고 깨우면 일어나자마자 호출률에 걸려 다시 자고, `readyAt` 만 보고 깨우면 백오프가 안 끝났는데 돈다.
+**섞지 않는다.** 하나는 *"RDS 가 지금 답을 못 준다"* 이고 하나는 *"우리가 너무 자주 부른다"* 다.
 
 ```text
-runDue 진입   now < max(readyAt, retryAt) 이면 아무것도 안 하고 반환한다
-실패로 끝남    retryAt 을 밀고 타이머를 그 max 에 다시 건다
-성공으로 끝남  retryAt 을 지운다.  타이머는 readyAt 만 보고 건다
+retryAt   회차를 **시작할지**를 정한다.  실패 백오프.  성공하면 사라진다
+예약권     회차 **안에서** 호출 하나하나의 간격을 정한다.  실패와 무관하다
 ```
 
-**예약한 장을 안 쓰면 돌려준다.** `readyAt` 을 물으려고 잡아 둔 것을 그대로 버리면 **쓰지도 않은 호출이 예산에서 빠진다.**
+**한 상태로 합칠 이유가 없다.** 백오프는 루프의 것이고 예약권은 회차 안의 것이라, 서로를 기다리는 자리가 없다.
+
+```text
+runDue 진입   now < retryAt 이면 아무것도 안 하고 반환한다
+실패로 끝남    retryAt 을 밀고 타이머를 그 시각에 건다
+성공으로 끝남  retryAt 을 지우고 타이머를 멈춘다
+```
 
 **`select` 에 타이머가 없으면 백오프가 안 풀린다.** `wake` 는 요청이 와야 오고 `ticker` 는 5분이라, 백오프 중에 들어온 요구가 **최악 다음 주기까지 잠든다.** 반대로 타이머 없이 `wake` 만 믿고 재시도하면 그 자리가 곧 바쁜 대기가 된다.
 
-**깨어난 이유를 구별하지 않는다.** 어느 채널로 깼든 `runDue` 가 두 시각과 `wanted` 를 다시 보고 정한다 — 깬 이유로 분기하면 *"타이머로 깼는데 요구가 이미 만족됐다"* 같은 조합을 따로 다뤄야 한다.
+**깨어난 이유를 구별하지 않는다.** 어느 채널로 깼든 `runDue` 가 `retryAt` 과 `wanted` 를 다시 보고 정한다.
 
-#### 호출률 대기는 호출 타임아웃 밖이다
+#### 예약권 한 장이 곧 호출 한 번이다
 
 ```go
-w.limiter.Wait(ctx)                              // leader ctx. 마감이 없다
+res := w.limiter.Reserve()                 // 호출권 한 장. 여기서 소비된다
+if err := wait(ctx, res.DelayFrom(now)); err != nil {
+    res.CancelAt(time.Now())               // 안 쓸 것이면 돌려준다
+    return err
+}
 callCtx, cancel := context.WithTimeout(ctx, w.cfg.Timeout) // --rds-api-timeout
-w.api.DescribeDBClusters(callCtx, ...)
+defer cancel()
+page, next, err := w.api.DescribeDBClustersPage(callCtx, ids, marker)
 ```
 
-**순서가 뒤집히면 호출이 나가기도 전에 만료된다.** 타임아웃을 먼저 걸고 그 `ctx` 로 기다리면, 상한에 걸려 자는 시간이 **`--rds-api-timeout` 예산을 먹는다** — 1.5s 예산에서 0.4s 를 자면 실제 호출에는 1.1s 만 남고, 더 자면 **`Timeout` 으로 실패 처리되어 백오프까지 탄다.** 호출이 느린 것과 우리가 스스로 재운 것은 다른 사실이다.
+**`Reserve` 와 `Wait` 를 함께 쓰면 호출권을 두 번 먹는다.** 예약으로 시각을 재고 다시 `Wait` 로 받으면 **같은 호출에 두 장**이 나가 실효 상한이 절반이 된다.
 
-**대기는 `ctx` 취소로 풀린다.** 종료가 즉시 닿아야 하므로 대기에 쓰는 것도 leader `ctx` 다.
+**안 쓴 예약은 `CancelAt` 으로 돌려준다.** 취소로 대기가 풀렸는데 그냥 버리면 **쏘지도 않은 호출이 예산에서 빠진다.**
 
-#### `ctx` 를 struct 가 드는 이유
+**대기는 leader `ctx` 로 한다.** 종료가 즉시 닿아야 하고, `--rds-api-timeout` 은 **대기가 끝난 뒤에** 건다.
 
-`Refresh` 는 `ctx` 를 인자로 받지 않는다 — 부르는 쪽은 control 틱이고 그 틱의 수명은 이 갱신과 무관하다. **비행 중인 호출이 써야 할 것은 leader 의 수명**이므로 `Run` 이 그것을 struct 에 넣어 둔다.
+**순서가 뒤집히면 호출이 나가기도 전에 만료된다.** 타임아웃을 먼저 걸고 그 `ctx` 로 기다리면 자는 시간이 **호출 예산을 먹는다** — 1.5s 에서 0.4s 를 자면 실제 호출에 1.1s 만 남고, 더 자면 **`Timeout` 으로 실패 처리되어 백오프까지 탄다.** 우리가 스스로 재운 것과 RDS 가 느린 것은 다른 사실이다.
 
-**없으면 취소가 안 닿는다.** `cancel` 만 들고 `ctx` 를 안 들면 SDK 호출에 넘길 것이 없어, leader 를 잃은 옛 워커가 나중에 캐시를 쓸 수 있다.
+**페이지마다 새로 예약한다.** 한 단계가 여러 페이지면 그만큼 장을 쓴다.
+
+#### `ctx` 는 struct 가 들지 않는다
+
+`Refresh` 는 `ctx` 를 인자로 받지 않는다 — 부르는 쪽은 control 틱이고 그 틱의 수명은 이 갱신과 무관하다. **그렇다고 struct 에 넣을 이유도 없다.**
+
+회차를 도는 것이 `Run` 자신이므로 `Run(ctx)` 가 받은 것을 `runDue` 에 그대로 넘긴다. **건네줄 다른 goroutine 이 없다.**
+
+**초안은 struct 에 들었다.** `Refresh` 가 goroutine 을 띄우던 때의 것이고, 단일 루프로 바꾸면서 그 필요가 사라졌다.
 
 #### 비행 상한을 따로 두지 않는다
 
@@ -620,16 +671,21 @@ w.api.DescribeDBClusters(callCtx, ...)
 | `TestRDSFailureDoesNotAdvanceStartedAt` | 옛 성공이 새 하한을 못 넘긴다 |
 | `TestRDSPartialPageNotPublished` | 페이지 중간 실패는 반쪽 그림을 안 남긴다 |
 | `TestRDSRetryUsesWorkerBackoff` | 100ms 틱이 재시도 주기가 되지 않는다 |
-| `TestRDSRatePerHTTPRequest` | 페이지마다 센다 |
+| `TestRDSRatePerPageCall` | 페이지 호출마다 예약권 한 장 |
+| `TestRDSReserveNotDoubleSpent` | `Reserve` 와 `Wait` 를 겹쳐 쓰지 않는다 |
+| `TestRDSUnusedReservationCanceled` | 안 쓴 예약을 돌려준다 |
+| `TestRDSPagesBufferedUntilComplete` | 중간 실패면 버퍼를 통째로 버린다 |
 | `TestRDSWantedKeepsHigherBoundRaisedMidRun` | 도는 중에 올라간 하한을 안 잃는다 |
 | `TestRDSWantedNotClearedOnFailure` | 실패는 요구를 지우지 않는다 |
 | `TestRDSBackoffBlocksEarlyWake` | `retryAt` 전에는 깨워도 안 돈다 |
 | `TestRDSBackoffWakesByTimer` | 백오프가 다음 주기를 안 기다리고 스스로 풀린다 |
-| `TestRDSNextRunIsMaxOfReadyAndRetry` | 두 축 중 늦은 쪽을 따른다 |
 | `TestRDSRateLimitDoesNotCountAsFailure` | 호출률이 백오프를 밀지 않는다 |
-| `TestRDSUnusedReservationReturned` | 안 쓴 예약이 예산을 안 먹는다 |
 | `TestRDSRateWaitNotChargedToCallTimeout` | 자느라 쓴 시간이 호출 예산을 안 먹는다 |
 | `TestRDSEpochMismatchDropsCR` | 등록 세대가 바뀐 CR 의 결과를 버린다 |
 | `TestRDSReregisterGetsNewEpoch` | 뗐다 붙이면 같은 등록이라도 옛 결과를 안 받는다 |
 | `TestRDSPublishAndUnregisterAreAtomic` | 지워진 슬롯이 되살아나지 않는다 |
 | `TestRDSRegisterIsIdempotent` | 같은 등록을 다시 넣어도 세대가 안 오른다 |
+| `TestRDSEpochNeverGoesBackward` | `Unregister` 뒤 재등록도 새 번호를 받는다 |
+| `TestRDSUnregisterClearsWanted` | 뗀 CR 이 회차를 계속 깨우지 않는다 |
+| `TestRDSWantedKeptWhenEpochMismatched` | 버린 결과로 요구를 지우지 않는다 |
+| `TestAssembleSkipsStaleEpochRDS` | 옛 등록의 캐시를 Snapshot 에 안 넣는다 |

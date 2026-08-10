@@ -243,6 +243,10 @@ type BlueGreenCursor struct {
     // 이 커서가 어느 배포의 것인가. **진입할 때 박고 창 내내 안 바꾼다** (아래).
     DeploymentIdentifier string
 
+    // D 를 계속 관측하기 위한 뿌리 좌표. 진입할 때 박는다 (아래).
+    TargetWriterEndpoint string
+    TargetReaderEndpoint string
+
     // **게시한 것은 여기 없다.** Published 의 Receipt 이 그 답이다 (아래).
     TargetReaders []string // Settle 이 게시할 것. 아직 어느 Receipt 에도 없다
     TargetPort    int32
@@ -266,6 +270,38 @@ Switch 진입   그때의 DeploymentIdentifier 를 커서에 박는다
 **관측이 갈아타는 것과 창이 갈아타는 것은 다르다.** 배포 D 가 끝나고 E 가 곧바로 생기면 `CollectFacts.BlueGreen` 은 E 로 바뀐다([control.md](control.md)). 그때 커서가 그것을 따라가면 **D 를 마무리하던 중에 E 의 좌표로 게시한다.**
 
 **커서와 collect 는 답하는 것이 다르다.** 커서는 *"지금 내가 무엇을 마무리하고 있나"* 이고 collect 는 *"지금 무엇이 관측되나"* 다. 둘이 어긋나면 **커서가 이긴다** — 창을 닫는 것은 커서다.
+
+### 어긋날 때 무엇을 가리나
+
+*"커서가 이긴다"* 만으로는 부족하다. **어느 사실을 `unknown` 으로 가리는지**까지 정해야 한다.
+
+```text
+ev.DeploymentIdentifier == 커서의 것
+    -> 그 사실들을 D 판단에 쓴다
+
+다르다
+    -> D 에 대해서는 unknown.  아래가 전부 막힌다
+         IN_PROGRESS · COMPLETED · FAILED
+         green writer 쓰기 개방
+         target writer/reader 좌표
+         target 멤버 health
+    -> E 의 사실은 Collect 갱신에만 쓴다
+```
+
+**막지 않으면 E 의 사실이 D 를 전진시킨다.** E 가 막 생겨 `IN_PROGRESS` 인데 그것을 D 의 근거로 읽으면, **D 는 이미 끝났는데 다시 스위치 중이라고 판단한다.**
+
+**SQL 함수 사실에는 배포 신원이 없다.** 그래서 좌표로 대조한다.
+
+```text
+메타데이터의 target endpoint/port == 커서에 박은 D 의 좌표   ->  쓴다
+다르다                                                    ->  unknown
+```
+
+### 관측 계획은 커서가 유지한다
+
+`Collect` 가 E 로 갈아타도 **D 의 target lane 구독은 끊기지 않아야 한다** — 끊기면 마무리에 필요한 프로브가 사라진다.
+
+그래서 커서가 **뿌리 좌표**를 든다(위 `TargetWriterEndpoint`·`TargetReaderEndpoint`·`TargetPort`). 관측 계획은 **활성 커서가 있으면 그것에서, 없으면 `Collect` 에서** 만든다.
 
 ## generation 은 역할마다 따로다
 

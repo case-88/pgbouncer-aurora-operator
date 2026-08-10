@@ -52,7 +52,14 @@ var (
 	// CR 경로는 소문자로 시작한다. `spec.Targets` 처럼 대문자면 Go 필드다.
 	// 파일 이름(spec.go)도 CR 경로가 아니다 — 확장자로 끝나면 잡지 않는다.
 	specPathRe = regexp.MustCompile(`(?:^|[^\w.])(spec\.[a-z][a-zA-Z0-9.]*)`)
-	goFileRe   = regexp.MustCompile(`\.go$`)
+	// spec. 접두어 없이 쓴 경로. 문서는 `topologyPolicy.switchTimeout` 처럼
+	// 갈래 이름부터 적는 일이 잦고, 그것이 검사 사각지대였다 — 없는 필드가
+	// 그렇게 살아남은 적이 있다. 갈래 이름은 types.go 에서 뽑는다.
+	groupPathRe = regexp.MustCompile(`(?:^|[^\w.])([a-z][a-zA-Z0-9]*\.[a-z][a-zA-Z0-9.]*)`)
+	goFileRe    = regexp.MustCompile(`\.go$`)
+	// 파일 이름과 도메인은 CR 경로가 아니다. 문서 안에 md·ini·yaml 과
+	// apiVersion 의 그룹 도메인이 점 표기로 흔하다.
+	fileNameRe = regexp.MustCompile(`\.(go|md|ini|ya?ml|json|sh|txt|conf|io|com|net|org|dev)$`)
 )
 
 // 헤더와 미확정 절을 요구하지 않는 문서. 각각 이유가 있다.
@@ -336,6 +343,18 @@ func checkLinks(docsDir, rel string, lines []string, anchors map[string]map[stri
 // checkCRPaths 는 문서가 언급하는 spec.x.y 경로가 실제 CRD 필드인지 본다.
 // 유령 필드가 표에 남는 사고가 실제로 있었다.
 func checkCRPaths(rel string, lines []string, valid, maps map[string]bool) []DocFinding {
+	// spec 바로 아래의 갈래 이름들. 문서가 이것으로 시작하면 CR 경로로 본다.
+	groups := map[string]bool{}
+	for path := range valid {
+		rest, ok := strings.CutPrefix(path, "spec.")
+		if !ok {
+			continue
+		}
+		if name, _, found := strings.Cut(rest, "."); found {
+			groups[name] = true
+		}
+	}
+
 	var out []DocFinding
 	for i, line := range lines {
 		for _, m := range specPathRe.FindAllStringSubmatch(line, -1) {
@@ -344,6 +363,20 @@ func checkCRPaths(rel string, lines []string, valid, maps map[string]bool) []Doc
 				continue
 			}
 			out = append(out, DocFinding{rel, i + 1, "CRD 에 없는 경로 " + path})
+		}
+		seen := map[string]bool{}
+		for _, m := range groupPathRe.FindAllStringSubmatch(line, -1) {
+			bare := strings.TrimRight(m[1], ".")
+			group, _, _ := strings.Cut(bare, ".")
+			if !groups[group] || fileNameRe.MatchString(bare) || seen[bare] {
+				continue
+			}
+			seen[bare] = true
+			path := "spec." + bare
+			if valid[path] || underMap(path, maps) {
+				continue
+			}
+			out = append(out, DocFinding{rel, i + 1, "CRD 에 없는 경로 " + bare})
 		}
 	}
 	return out

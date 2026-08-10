@@ -815,11 +815,35 @@ AWS JDBC/Python wrapper가 기본 3분을 쓴다. 우리 기본값은 `2m`이다
 | `Switch/Started`                 | ack 대기 · suspend면 `PAUSE` | **`Resume`을 먼저 강제**하고 `Settle` 강행       |
 | `Switch/Done`                    | suspend면 `PAUSE`          | 같음. 다만 보통 `switchResumeTimeout`이 먼저 터진다 |
 | `Resume/Started` · `Resume/Done` | 없음                        | `Settle` 강행                             |
-| `Settle/Started`                 | ack 대기                    | 이미 표준명을 게시했다. `EndedAt` 만 찍는다                  |
+| `Settle/Started`                 | ack 대기                    | **표준명 게시가 내구화됐는지 먼저 본다.** 그 뒤에만 `EndedAt` (아래) |
 
 **`Suspect`만 강행이 아니라 취소다.** 게시한 것이 없으니 마무리할 것도 없다.
 
-**강행한 게시의 ack 수렴은 기다리지 않는다.** `switchTimeout`이 지난 뒤에 또 기다리면 만료가 무력화된다. 기다리지 않아도 유실되는 것이 없다 — **host 게시는 커서가 풀린 뒤 정상 수렴 루프가 같은 표준명을 계속 추구하고,** **`RESUME`은** **`agent.selfResumeAfter`가 받는다.** 두 안전망이 이미 있다.
+**강행한 게시의 ack 수렴은 기다리지 않는다.** `switchTimeout`이 지난 뒤에 또 기다리면 만료가 무력화된다. 기다리지 않아도 유실되는 것이 없다 — **host 게시는 전환이 끝난 뒤 정상 수렴 루프가 같은 표준명을 계속 추구하고,** **`RESUME`은** **`agent.selfResumeAfter`가 받는다.** 두 안전망이 이미 있다.
+
+### 그러나 게시가 나갔는지는 확인한다
+
+**ack 은 건너뛰어도 내구 게시는 건너뛸 수 없다.** 틱 순서가 **커밋 → 게시**이므로([reconcile.md](reconcile.md)) 한 틱에 둘 다 하면 이 구멍이 열린다.
+
+```text
+같은 틱에 EndedAt 커밋 + 표준명 게시
+    커밋 성공  ->  게시 직전에 죽는다
+    재시작     ->  커서가 이미 끝나 있어 아무도 재생하지 않는다
+    남는 것    ->  green IP 를 가리키는 옛 게시.  그 IP 는 곧 죽는다
+```
+
+**그래서 강행 종료도 두 틱이다.** 새 phase 를 만들지는 않는다.
+
+```text
+틱 N    Settle/Started 에 머문 채 Exit=Timeout 을 커밋한다
+        Receipt 과 실제 게시가 다르면 같은 Publication 을 재생한다
+틱 N+1  Snapshot.Kube.Published 가 Receipt 과 같다
+        -> ack 은 안 기다리고 EndedAt 을 찍는다
+```
+
+**`Exit=Timeout` 이 그 사이를 잇는다.** 재시작해도 *"이건 강행 중이던 창"* 이 커서에 남아 있어([control-status.md](control-status.md)) 같은 경로로 다시 온다.
+
+**`RESUME` 도 같다.** `PAUSE` 가 걸렸을 가능성이 있으면 **그 `Receipt` 의 게시가 내구화된 것을 본 뒤에만** `Settle` 로 가거나 `EndedAt` 을 찍는다 — 안 그러면 회수 의무를 남긴 채 창이 닫힌다.
 
 **`PAUSE`가 걸려 있으면 무슨 일이 있어도** **`RESUME`이 먼저 나간다.** 창을 닫으면서 멈춘 채 남기면 그것이 가장 나쁜 결말이다.
 
@@ -1044,6 +1068,8 @@ TLS 강등과 복원                  Receipt.ServerTLSMode
 | `TestBlueGreen_FinishOnlyAtSettleDone`                 | AWS COMPLETED 로 checkpoint 를 안 지운다 |
 | `TestBlueGreen_FinishKeepsOtherDeploymentCheckpoint`   | D 종료가 E 의 울타리를 안 지운다      |
 | `TestBlueGreen_ForcedEndIsRecorded`                    | 강행 종료도 LastDeployment 에 남는다  |
+| `TestBlueGreen_ForcedEndWaitsForDurablePublish`        | 게시가 안 나갔으면 EndedAt 을 안 찍는다 |
+| `TestBlueGreen_ForcedEndReplaysUnpublishedReceipt`     | 죽었다 살아나면 같은 것을 다시 쓴다   |
 | `TestBlueGreen_CancelWithoutPublishIsNotRecorded`      | 게시 없는 취소는 안 남는다          |
 | `TestBlueGreen_EndAndRecordShareOneCommit`             | EndedAt 과 기록이 같은 커밋으로 나간다 |
 | `TestBlueGreen_DeletedMidWindowClosesByExpiry`         | 창 도중 배포가 사라져도 강행으로 닫는다  |

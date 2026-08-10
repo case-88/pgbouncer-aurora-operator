@@ -185,6 +185,11 @@ type AgentSpec struct {
 
 	// PodReclaimTimeout 은 agent 가 지시에 응답하지 않을 때 operator 가
 	// Pod 를 회수하는 상한이다.
+	//
+	// 유독 긴 이유는 파괴적이기 때문이다 — 넘기면 Pod 를 지운다.
+	// bluegreen.switchResumeTimeout(30s) 보다 훨씬 길어야 정상 전환 중에
+	// 멀쩡한 Pod 를 죽이지 않는다. docs/crd.md
+	// +kubebuilder:default="5m"
 	PodReclaimTimeout metav1.Duration `json:"podReclaimTimeout,omitempty"`
 }
 

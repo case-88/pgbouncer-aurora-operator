@@ -489,6 +489,18 @@ t3  우리는 아직 D 를 마무리 중.  커서가 Settle/Done 에서 끝난�
 
 **두 필드가 답하는 것이 다르다.** `LastDeployment` 는 *"D 를 이미 처리했다"* 라 지금 무엇이 보이든 참이고, `BlueGreen` 은 *"지금 무엇이 관측되나"* 라 **남의 것을 지우면 안 된다.**
 
+#### 쓰는 쪽만 있으면 소용이 없다
+
+**관측을 받을 때 이 값을 읽어 막는다.**
+
+```text
+관측된 배포 == LastDeployment
+    -> BlueGreenCollect 를 다시 만들지 않는다
+    -> 새 Blue/Green 커서를 열지 않는다
+```
+
+**AWS 는 끝난 배포를 한동안 계속 돌려준다.** 읽는 울타리가 없으면 방금 마무리한 그것이 **다음 틱에 새 전환으로 다시 열린다** — 기록하는 이유가 통째로 사라진다.
+
 **취소·실패도 같다.** D 가 실패했다고 E 의 묶음을 지우지 않는다.
 
 ### AWS 의 `COMPLETED` 로 끝내지 않는다
@@ -510,10 +522,15 @@ RDS COMPLETED    스위치오버는 끝났다
 func reduceCollect(ev evidenceSet, prev CollectFacts, cur *Cursor) CollectFacts
 ```
 
+```go
+// 이 커서가 그 배포를 소모했는가. 순수 함수 하나면 충분하다.
+func consumesDeployment(c *Cursor) bool
+```
+
 ```text
-cur.BlueGreen != nil  이고  cur.EndedAt != 0
-    게시한 적이 있다   ->  우리가 처리했다.  cur.BlueGreen.DeploymentIdentifier 를 쓴다
-    게시한 적이 없다   ->  취소다.  LastDeployment 를 안 건드린다
+c.BlueGreen != nil  이고  c.EndedAt != 0
+    Published 에 Receipt 이 있다   ->  소모했다.  DeploymentIdentifier 를 쓴다
+    없다                          ->  취소다.  LastDeployment 를 안 건드린다
 ```
 
 **기준이 "완주했나" 가 아니라 "게시했나" 다.** 완주만 기록하면 **강행 종료가 빠진다.**
@@ -550,6 +567,31 @@ Suspect · Confirm 취소       게시한 것이 없다.  기록하지 않는다
 ```
 
 **`EndedAt` 과 `LastDeployment` 가 같은 `StatusWrite` 로 나간다.** 나뉘면 *"끝났다고는 적혔는데 처리 기록은 없는"* 틱이 생기고, 그 사이에 죽으면 **같은 배포가 다시 열린다.** 커밋은 하나이므로 둘 다 나가거나 둘 다 안 나간다.
+
+#### 결합 순서
+
+```go
+next := snap.Cursor.Cursor      // 시나리오가 안 건드리면 그대로
+if t.Cursor != nil {
+    next = t.Cursor             // EndedAt 이 방금 찍힌 것도 여기로 온다
+}
+
+status := StatusWrite{
+    Cursor:  CursorFacts{Cursor: next},
+    Collect: reduceCollect(ev, snap.Collect, next),
+}
+```
+
+```text
+1. 관측을 Collect 에 반영한다
+2. 이번 틱의 종료 커서를 반영한다
+3. 그 배포의 checkpoint 를 지운다 — 신원이 같을 때만
+4. Cursor 와 Collect 를 한 번에 커밋한다
+```
+
+**`t.Cursor == nil` 은 여전히 "건드리지 않는다" 다.** 끝낼 때는 **직전 커서를 복사해 `EndedAt` 을 찍은 값**을 반환한다 — 지우는 것이 아니다.
+
+**`EndedAt` 을 매 틱 `now` 로 다시 찍지 않는다.** 끝난 커서는 새 전환이 덮을 때까지 **불변**이다. 다시 찍으면 종착 시각이 계속 밀려 *"언제 끝났나"* 가 거짓말이 된다.
 
 **종료 사건 값을 따로 만들지 않는다.** 만들면 같은 사실의 표현이 둘이 되어 어긋날 수 있다 — 커서는 끝났는데 사건을 안 내면 checkpoint 가 영영 남고, 커서와 다른 신원을 실으면 **엉뚱한 배포를 끝냈다고 적는다.** 신원을 커서에 박은 이유가 *"울타리를 한 곳에만 둔다"* 인데 그것을 그 자리에서 깨는 셈이다.
 

@@ -13,6 +13,7 @@
 # 순서
 
 ```text
+[등록]  RDSWorker.Register(cr, reg) -> epoch          <- 조립보다 먼저여야 한다 (아래)
 [조립]  캐시 + CR 을 읽어 Snapshot 하나로 복사한다     <- 주체가 아니다. control 밖이다
 [판단]  Decide(Snapshot, now) -> Decision
 [커밋]  CR status (커서) 쓰기                        <- 실패하면 여기서 끝난다
@@ -145,7 +146,7 @@ RDS 워커는 전역 하나라 코디네이터 밖에 있다([observe-rds.md](ob
 
 ```text
 CR 을 잡았거나 spec 이 바뀜
-    RDSWorker.Register(cr, reg)      멱등 upsert.  내용이 같으면 아무 일도 없다
+    epoch := RDSWorker.Register(cr, reg)   멱등 upsert.  내용이 같으면 번호가 안 오른다
 
 CR 삭제 · UID 교체 · 소유권 상실
     RDSWorker.Unregister(cr)         ← 먼저
@@ -154,7 +155,15 @@ CR 삭제 · UID 교체 · 소유권 상실
 
 **`Unregister` 가 캐시 삭제보다 먼저여야 한다.** 반대로 하면 아직 `managed` 에 남아 있는 CR 몫을 도는 회차가 **방금 지운 슬롯을 다시 만든다** ([observe-cache.md](observe-cache.md)).
 
-**`Register` 가 `Sync` 보다 먼저인 이유**는 다르다. RDS 는 주기가 5분이라 늦게 붙으면 그만큼 사실이 늦고, `Register` 자체가 첫 회차를 깨우기 때문이다.
+**`Register` 는 조립보다 먼저다.** 조립이 RDS 사실을 담을지 말지를 **지금 epoch 으로 가르기 때문**이다 ([observe-rds.md](observe-rds.md)) — 조립 뒤에 등록하면 그 틱은 무엇과 대조할지 모른다.
+
+```text
+CR 읽기 -> apply.Merge 로 spec 확정 -> Register 로 epoch 확정
+       -> Assemble(cache, cr, spec, epoch, now) -> Decide
+       -> 커밋 -> 게시 -> Sync -> Refresh
+```
+
+**`Sync` 보다 먼저인 이유는 또 다르다.** RDS 는 주기가 5분이라 늦게 붙으면 그만큼 사실이 늦고, `Register` 자체가 첫 회차를 깨운다.
 
 **멱등이라 매 틱 불러도 된다.** 등록 내용이 같으면 세대가 오르지 않으므로 도는 회차의 결과가 버려지지 않는다 ([observe-rds.md](observe-rds.md)).
 

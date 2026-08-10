@@ -24,9 +24,11 @@ limiter *rate.Limiter // rate.NewLimiter(rate.Limit(cfg.PerSecond), 1)
 
 * **`burst = 1`** — 몰아 쏘기를 아예 허용하지 않는다. 허용할 이유가 없다
 
-* **각 HTTP 요청 전에 `limiter.Wait(ctx)`** — 논리 단계가 아니라 실제 왕복마다다. 페이지네이션 페이지도 한 번씩 센다
+* **각 페이지 호출 전에 `limiter.Reserve()` 한 장** — 논리 단계가 아니라 SDK 호출마다다. `Reserve` 와 `Wait` 를 겹쳐 쓰면 **같은 호출에 두 장**이 나간다. 안 쓴 예약은 `CancelAt` 으로 돌려준다
 
 * **못 얻으면 거부하지 않고 기다린다.** 기다리는 것은 워커 goroutine 하나이고, 회차가 하나뿐이라 **뒤에 쌓일 것이 없다**
+
+* **실패 백오프와 층이 다르다.** 백오프는 *회차를 시작할지*, 예약권은 *회차 안의 호출 간격*이다. 한 상태로 합치지 않는다
 
 * **직접 구현하지 않는다.** `golang.org/x/time/rate` 가 이미 indirect 로 들어와 있다(`v0.9.0`)
 
