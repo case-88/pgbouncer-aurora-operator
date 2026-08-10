@@ -38,6 +38,24 @@
 
 **target discovery는 source discovery와 독립이다.** 별도 lane이며 자기 deployment 신원을 반드시 갖는다.
 
+```go
+// epoch 은 이 틱의 RDSWorker.Register 가 준 값이다 ([reconcile.md](reconcile.md)).
+func Assemble(c *Cache, cr CRKey, spec control.SpecFacts, epoch uint64, now time.Time) control.Snapshot
+```
+
+**RDS 사실은 등록 세대가 맞을 때만 담는다.**
+
+```text
+RDSEntry.RegistrationEpoch == epoch   ->  담는다
+다르다                                ->  담지 않는다.  캐시에는 남겨 둔다
+```
+
+**게시 직전 대조로는 못 막는 것이 있다.** 그쪽은 **늦게 도착한 결과**를 막는데, 등록 A 의 결과가 **이미 캐시에 들어간 뒤** spec 이 B 로 바뀌면 그것은 늦게 온 것이 아니라 **먼저 와 있던 것**이다 ([observe-rds.md](observe-rds.md)).
+
+**지우지 않고 가린다.** 다음 회차가 그 자리를 덮으므로 지울 이유가 없고, 지우면 실패가 이어질 때 되돌아갈 값도 없다.
+
+**그래서 `Register` 가 조립보다 먼저다.** 대조할 `epoch` 이 그때 정해진다.
+
 **RDS 는 시도와 성공이 따로 온다.** 조립이 `RDSEntry` 를 그대로 나눠 담는다 ([observe-cache.md](observe-cache.md)).
 
 ```text

@@ -188,7 +188,7 @@ func ApplyWorkload(in RenderInput, images map[contract.Role]control.AgentImages)
 
 ```text
 runtime  ->  apply.Merge(cr)                      -> in, spec
-         ->  observe.Assemble(cache, key, spec, now)   -> snap
+         ->  observe.Assemble(cache, key, spec, epoch, now)   -> snap
          ->  control.Decide(snap, now)            -> dec
          ->  apply.ApplyWorkload(in, dec.AgentImage)
 ```

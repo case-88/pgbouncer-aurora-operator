@@ -190,7 +190,22 @@ type Phase struct {
 func (c Cursor) precedes(next Cursor) bool
 ```
 
-**`Publishes` 가 취소 가능 여부를 정한다.** 게시한 phase 를 취소하면 **활성 설정은 바뀌었는데 그것을 마무리할 커서가 사라진다** ([state.md](state.md)).
+**`Publishes` 가 취소 가능 여부를 정한다.** 게시한 phase 를 끝내려면 **그 게시를 마무리한 뒤여야 한다** — 안 그러면 활성 설정은 바뀌었는데 아무도 마무리하지 않는다 ([state.md](state.md)).
+
+### 검증기가 보는 것은 네 가지다
+
+**`precedes` 하나로는 부족하다.** 그것은 *같은 전환 안의 전진*만 답한다.
+
+```text
+EndedAt  0 -> 값        허용된 종착 위치에서만.  아무 단계에서나 못 끝낸다
+EndedAt  값 -> 다른 값   **금지.** 종착 시각은 불변이다
+활성 커서 -> 다른 Transition   **금지.** 진행 중인 것을 두고 갈아탈 수 없다
+종료 커서 -> 새 Transition     허용.  **앞 커서와 순서를 비교하지 않는다**
+```
+
+**`EndedAt` 이 불변인 것이 특히 중요하다.** 끝난 커서는 새 전환이 덮을 때까지 매 틱 다시 읽히는데, 거기에 `now` 를 다시 찍으면 **종착 시각이 계속 밀려** *"언제 끝났나"* 가 거짓말이 된다.
+
+**허용된 종착 위치**는 전환마다 다르다 — 완주 지점(`Settle/Done`)과 취소 지점(게시 없는 phase), 그리고 **게시를 마무리한 강행 종료**다 ([bluegreen.md](bluegreen.md)).
 
 ## 전환별 phase 목록
 
@@ -359,7 +374,7 @@ TargetWriter 같은 좌표를 한 번 더 들고 있었다
 | 표시값을 판단에 못 쓴다 | **E1** | `Snapshot` 에 `ReportFacts` 가 없다 ([control.md](control.md)) |
 | `Started` 인데 payload 가 없으면 안 된다 | E2 | 커밋 시점에 `Step==StepStarted && payload==nil` 을 거부 |
 | 후퇴 금지 | E2 | `precedes` — 같은 `Transition` 안에서 `(Ord, Step)` 사전식 단조 |
-| 게시한 phase 는 취소 불가 | E2 | `Publishes` 인 phase 에서 커서를 지우는 전이를 거부 |
+| 게시한 phase 는 취소 불가 | E2 | `Publishes` 인 phase 에서 **마무리 없이** `EndedAt` 을 찍는 전이를 거부 |
 | 한 틱 한 단계 | E2 | 한 틱의 커밋 횟수 |
 | 점프 금지 | E2 | 허용 전이 쌍 목록 |
 
@@ -426,12 +441,15 @@ var allowed = map[[2]at]bool{
 | 이름 | 잠그는 것 |
 |---|---|
 | `TestCursor_NoBackwardWithinTransition` | 같은 전환 안 `(Ord, Step)` 단조 |
-| `TestCursor_TransitionChangeReleasesFirst` | 전환이 바뀌면 끝내고 새 커서 |
+| `TestCursor_ActiveCursorBlocksOtherTransition` | 진행 중인 것을 두고 갈아타지 못한다 |
+| `TestCursor_EndedAtIsImmutable` | 종착 시각을 다시 안 찍는다 |
+| `TestCursor_EndOnlyAtAllowedPhase` | 아무 단계에서나 못 끝낸다 |
+| `TestCursor_NewTransitionSkipsPrecedes` | 종료 커서 위에는 순서 비교를 안 한다 |
 | `TestCursor_EndedCursorSurvives` | 끝나도 종착 기록이 남는다 |
 | `TestCursor_EndedIsNotInProgress` | `EndedAt` 이 있으면 진행 중으로 안 읽는다 |
 | `TestCursor_NewTransitionOverwritesRecord` | 기록은 마지막 하나다 |
 | `TestCursor_StartedRequiresPayload` | payload 없는 `Started` 를 거부 |
-| `TestCursor_PublishedPhaseCannotCancel` | `Publishes` 인 phase 는 지워지지 않는다 |
+| `TestCursor_PublishedPhaseNeedsFinishing` | `Publishes` 인 phase 는 마무리 없이 못 끝낸다 |
 | `TestCursor_OneStepPerTick` | 한 틱에 한 단계 |
 | `TestCursor_OnlyAllowedTransitions` | 목록에 없는 전이를 거부 |
 | `TestCursor_AllowedPairsAreTransitionScoped` | 한 전환의 `Switch` 에서 다른 전환의 phase 로 못 간다 |

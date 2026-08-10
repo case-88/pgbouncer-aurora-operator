@@ -221,9 +221,16 @@ type blueGreenEvidence struct {
     // RDS 만 주는 신원. 없으면 빈 문자열이다 (아래)
     DeploymentIdentifier string
 
-    // green 좌표와 멤버
-    TargetEndpoint string
-    TargetPort     int32
+    // green 좌표와 멤버. **둘 다 있어야 커서가 뿌리 좌표를 든다**
+    // ([control-status.md](control-status.md)) — 시나리오는 Snapshot 을 못 보므로
+    // 여기 없는 것은 커서에 넣을 방법이 없다 (E1).
+    //
+    // **출처가 둘이다.** RDS 는 둘 다 주고, 메타데이터 함수는 writer 하나만
+    // 주므로 reader 는 접미사 규칙으로 유도한다 ([bluegreen.md](bluegreen.md)).
+    // 정제가 그 유도를 끝내서 담는다 — 시나리오가 문자열을 만지지 않는다.
+    TargetWriterEndpoint string
+    TargetReaderEndpoint string
+    TargetPort           int32
     TargetMembers  map[string]memberEvidence // health 합성이 끝난 것
 
     // 전이를 여는 관측 넷

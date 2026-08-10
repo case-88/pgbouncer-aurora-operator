@@ -515,7 +515,7 @@ RDS COMPLETED    스위치오버는 끝났다
 
 **여기서 checkpoint 를 지우면 마무리에 필요한 target 좌표를 잃는다.** 그리고 `LastDeployment` 의 뜻은 *"operator 가 이미 처리한 배포"* 이므로([state.md](state.md)) AWS 의 상태로 쓰면 **처리하지 않은 것을 처리했다고 적는다.**
 
-**쓰는 자리는 `Settle/Done` 이다** — ack 이 수렴하고 `EndedAt` 이 찍히는 그 시점이다 ([bluegreen.md](bluegreen.md)).
+**쓰는 자리는 커서가 끝나는 그 틱이다** — `Settle/Done` 완주든 게시 뒤 강행 종료든, `EndedAt` 이 찍히는 자리에서 함께 쓴다 ([bluegreen.md](bluegreen.md)).
 
 ```go
 // 커서가 어떻게 바뀌는지를 함께 받는다. **별도 종료 사건 값을 만들지 않는다.**
@@ -634,7 +634,7 @@ TargetMembers        = A 의 엔드포인트에서 모은 것     ← 타입으�
 
 ```text
 in, spec := apply.Merge(cr)                     <- 한 번만 병합한다. 결과가 둘로 갈린다
-snap     := observe.Assemble(cache, key, spec, now)  <- 판단이 쓰는 것만 SpecFacts 로
+snap     := observe.Assemble(cache, key, spec, epoch, now)  <- 판단이 쓰는 것만 SpecFacts 로
 dec      := control.Decide(snap, now)
 dec.Workload -> apply.ApplyWorkload(in, dec.AgentImage)   <- **같은 병합의 것**
 ```

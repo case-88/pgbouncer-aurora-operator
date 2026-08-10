@@ -854,7 +854,7 @@ AWS JDBC/Python wrapper가 기본 3분을 쓴다. 우리 기본값은 `2m`이다
 | health 게이트   | **target desired의 durable write**                     |
 | agent ack 수렴 | **`PAUSE`** **가능성이 있을 때** **`RESUME`의 durable write** |
 
-**둘 다 재생 가능해야 한다** — 같은 generation을 다시 써도 결과가 같으므로 이미 게시됐는지 확인할 필요가 없다.
+**둘 다 재생 가능해야 한다** — 같은 generation을 다시 써도 결과가 같으므로 **재게시 전에는** 이미 나갔는지 확인할 필요가 없다. **전환을 끝내기 전에는 확인한다** — `EndedAt` 을 찍고 나면 아무도 재생하지 않기 때문이다([위](#그러나-게시가-나갔는지는-확인한다)).
 
 **`Settle`** **강행은 health 게이트를 건너뛴다.** 관측을 믿을 수 없어 닫는 것이므로, 그 관측으로 healthy를 기다리면 영원히 끝나지 않는다. 표준 엔드포인트 이름은 DNS가 결국 옳은 곳을 가리키므로 **모르는 채로 이름에 맡기는 것이 IP를 붙들고 있는 것보다 안전하다.**
 
@@ -1065,7 +1065,7 @@ TLS 강등과 복원                  Receipt.ServerTLSMode
 | `TestBlueGreen_AccelerationIsPerCR`                    | 다른 CR은 그대로              |
 | `TestBlueGreen_OneStepPerTick`                         | 한 틱에 한 단계               |
 | `TestBlueGreen_CursorKeepsDeploymentIdentity`          | 창 도중 관측이 갈아타도 커서는 안 바뀐다  |
-| `TestBlueGreen_FinishOnlyAtSettleDone`                 | AWS COMPLETED 로 checkpoint 를 안 지운다 |
+| `TestBlueGreen_AWSCompletedDoesNotFinish`              | AWS COMPLETED 로 checkpoint 를 안 지운다 |
 | `TestBlueGreen_FinishKeepsOtherDeploymentCheckpoint`   | D 종료가 E 의 울타리를 안 지운다      |
 | `TestBlueGreen_ForcedEndIsRecorded`                    | 강행 종료도 LastDeployment 에 남는다  |
 | `TestBlueGreen_ForcedEndWaitsForDurablePublish`        | 게시가 안 나갔으면 EndedAt 을 안 찍는다 |
