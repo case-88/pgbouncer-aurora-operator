@@ -144,18 +144,20 @@ blue 의 읽기 전용 구간은 **2.6초**다(실측 +8.6s \~ +11.2s). operator
 | **취소**           | blue writer가 `read_only=false`로 돌아옴 — 오판이었다           |
 | **취소**           | `switchTimeout` 만료                                    |
 
-> **후퇴가 아니라 커서 해제다.** 다만 그 해제가 **완료가 아니라 취소**를 뜻하는 유일한 자리다.
+> **후퇴가 아니라 전환의 끝이다.** 다만 그 끝이 **완료가 아니라 취소**를 뜻하는 유일한 자리다 — `EndedAt` 은 찍히되 `Suspect` 단계에서 찍힌다.
 
-[ADR 0006](decisions/0006-phase-is-a-transition-cursor.md)의 "후퇴 없음"은 그대로다 — `Suspect`에서 `Switch`로만 가고 뒤로 가지 않는다. 커서 해제는 이미 그 규칙의 예외로 적혀 있다 ([state.md](state.md)).
+[ADR 0006](decisions/0006-phase-is-a-transition-cursor.md)의 "후퇴 없음"은 그대로다 — `Suspect`에서 `Switch`로만 가고 뒤로 가지 않는다. **전환이 끝나는 것은 후퇴가 아니다** ([ADR 0023](decisions/0023-ended-cursor-stays-as-the-record.md)).
 
-**새로운 것은 해제의 의미가 둘로 갈린다는 점이다.**
+**새로운 것은 끝나는 의미가 둘로 갈린다는 점이다.**
 
-| 해제     | 뜻                | 어디서           |
+| 끝      | 뜻                | 어디서           |
 | ------ | ---------------- | ------------- |
 | 완료     | 전환이 끝났다          | `Settle/Done` |
 | **취소** | **전환이 일어나지 않았다** | **`Suspect`** |
 
-취소가 안전한 근거는 **부작용이 없다는 것 하나**다. `Suspect`는 게시하지 않으므로 커서를 버려도 세상에 아무 일도 일어나지 않는다. 다른 phase는 이미 게시했기 때문에 버리면 그 게시가 고아가 된다 — 그래서 그쪽 만료는 취소가 아니라 강행이다.
+**둘 다 `EndedAt` 을 찍는다.** 어느 쪽이었는지는 **어느 단계에서 끝났나**가 답한다.
+
+취소가 안전한 근거는 **부작용이 없다는 것 하나**다. `Suspect`는 게시하지 않으므로 그대로 끝내도 세상에 아무 일도 일어나지 않는다. 다른 phase는 이미 게시했기 때문에 버리면 그 게시가 고아가 된다 — 그래서 그쪽 만료는 취소가 아니라 강행이다.
 
 **오판이 실재한다.** blue writer의 `read_only=true`는 B/G 말고도 나온다 — 수동 설정 변경, failover 중 강등. 그때 `Switch`로 밀고 나가면 **일어나지 않은 전환을 실행한다.** 그래서 되돌아갈 길이 필요하고, 그 길이 안전한 것이 이 phase의 설계 조건이다.
 
@@ -599,7 +601,7 @@ SWITCHOVER_IN_PROGRESS   실제로 진행 중이다
 | `Resume/Started` **(두방만)**      | `Switch` 완료 AND (**green writer 쓰기 개방 관측** **OR** 메타데이터 `POST` **OR** `switchResumeTimeout` 만료) | 게시 generation                           | **`RESUME`**                       |
 | `Resume/Done` **(두방만)**         | `Resume/Started` 게시 generation에 ack 수렴 AND Reader도 한방 Generation ack 수렴                         | 수렴한 generation                          | 없음                                 |
 | `Settle/Started`                | **역할 적용 완료**(아래) AND **클러스터 writer·reader 엔드포인트에 1차 점프 대상 green IP 출현**                         | 표준명 좌표 · 게시 generation                  | **`RELOAD`만 —** **`PAUSE`** **없음** |
-| `Settle/Done`                   | `Settle/Started` ack 수렴 AND (메타데이터 `COMPLETED` OR `switchTimeout` 만료)                           | 수렴한 generation                          | 없음 → **커서 해제**                     |
+| `Settle/Done`                   | `Settle/Started` ack 수렴 AND (메타데이터 `COMPLETED` OR `switchTimeout` 만료)                           | 수렴한 generation                          | 없음 → **전환 종료** |
 
 ### `Settle` 앞의 완료점은 경로마다 다르다
 
@@ -621,7 +623,7 @@ SWITCHOVER_IN_PROGRESS   실제로 진행 중이다
 | `Switch/Started` | `IN_PROGRESS` | **`Suspect`** **확정**                          |
 | `Resume/Started` | `POST`        | **green 쓰기 개방 관측** · `switchResumeTimeout` 만료 |
 | `Settle/Started` | *(안 쓴다)*      | 클러스터 엔드포인트에 green IP                          |
-| `Settle/Done`    | `COMPLETED`   | **당겨진 RDS 회차의 `SWITCHOVER_COMPLETED`** · `switchTimeout` 만료 |
+| `Settle/Done`    | `COMPLETED`   | **하한을 밀며 반복한 RDS 회차의 `SWITCHOVER_COMPLETED`** · `switchTimeout` 만료 |
 
 **이것이 이 시나리오의 견고함을 정한다.** 함수가 없어도, 전환 중에 에러를 내도, 완료 후 배포가 사라져도 **모든 단계가 진행된다.**
 
@@ -634,14 +636,32 @@ SWITCHOVER_IN_PROGRESS   실제로 진행 중이다
 * `Settle/Done` — 함수를 못 쓰면 `COMPLETED` 를 볼 데가 RDS 뿐인데 **주기가 5분이라 `switchTimeout`(2m)보다 길다.** 그대로 두면 함수 없는 환경은 **매번 만료로 닫는다.** 그래서 `Settle/Started` 에 들어간 뒤 **갱신을 당긴다.**
 
   ```text
-  Decision.RefreshRDS = &RDSRefresh{After: <Settle/Started 의 Since>}
+  첫 요청            After = Settle/Started 의 Since
+  아직 IN_PROGRESS   After = LastSuccess.StartedAt.  다시 요청한다
+  COMPLETED · 만료   요청을 멈춘다
   ```
 
-  **하한이 그 단계의 `Since` 인 이유**는 그 시각 전의 그림에는 아직 `SWITCHOVER_IN_PROGRESS` 가 남아 있기 때문이다. 커서를 커밋한 뒤 당기므로 다음 틱이 그것을 받는다 ([reconcile.md](reconcile.md)).
+  **한 번만 당기면 안 된다.** 첫 회차가 `SWITCHOVER_IN_PROGRESS` 를 보면 그 하한은 이미 만족되어 **이후 요청이 전부 noop 이 되고**, 주기 5분이 `switchTimeout` 2분보다 길어 **매번 만료로 닫힌다.** 그러면 이 대안 경로가 있으나 마나다.
 
-  **만료는 그대로 살아 있다.** 갱신이 실패해도 `switchTimeout` 이 닫으므로, 당김은 **만료를 앞당기는 가속**이지 새 의존이 아니다.
+  **하한을 직전 성공의 시작 시각으로 민다.** *"방금 본 것보다 뒤에 시작한 그림을 다오"* 가 되므로 회차마다 한 칸씩 전진한다. 호출량은 워커의 호출률 상한과 실패 백오프가 잡는다 ([observe-rds.md](observe-rds.md)).
+
+  **반복 여부를 워커가 알 필요는 없다.** 결과의 의미를 아는 것은 control 이므로 **다시 요구하는 것도 control 이다** — 워커에 트리거별 상태를 넣으면 우편함이 다른 이름으로 돌아온다.
+
+  **만료는 그대로 살아 있다.** 갱신이 계속 실패해도 `switchTimeout` 이 닫으므로, 당김은 **만료를 앞당기는 가속**이지 새 의존이 아니다.
 
 `Prepare`는 커서가 아니라 **모드**다. deployment가 있으면 폴링이 올라가고 그 상태로 며칠도 대기한다.
+
+**게시한 적이 있으면 적는다.** collect 는 커서의 `Published` 를 보고 정한다 — 어느 역할에든 `Receipt` 이 있으면 `LastDeployment` 를 쓰고 checkpoint 를 지운다 ([control.md](control.md)). 별도 종료 사건 값은 없다.
+
+**`Settle/Done` 완주만 적으면 강행 종료가 빠진다.** `Settle/Started` 에서 만료된 D 는 기록되지 않고, 그 뒤 writer 전환이 종착 기록을 덮으면 **AWS 에 남아 있는 D 가 새 전환으로 다시 열린다.**
+
+**AWS 의 `COMPLETED` 로 지우면 안 된다.** 그때는 아직 `Resume`·`Settle` 과 ack 수렴이 남아 있을 수 있고, checkpoint 를 먼저 지우면 **마무리에 필요한 target 좌표를 잃는다.**
+
+**신원은 커서에서 가져온다** ([control-status.md](control-status.md)). 그 사이 관측이 다음 배포로 갈아탔어도 우리가 끝낸 것은 커서에 박힌 그 배포다.
+
+**그래서 collect 는 신원을 대조하고 지운다.** 관측이 이미 다음 배포 E 로 갈아탄 뒤라면 `LastDeployment` 만 쓰고 **E 의 묶음은 건드리지 않는다** ([control.md](control.md)).
+
+> **배포를 지우고 새로 만들면?** `Switch` 이전이면 blue writer 가 `read_only=false` 로 돌아오므로 취소 조건이 곧 발동한다(위). `Switch` 이후면 스위치오버가 이미 일어난 것이라 **커서에 박힌 좌표로 마무리하고**, `COMPLETED` 를 못 보면 `switchTimeout` 이 강행으로 닫는다 — 그때 표준 이름은 이미 green 을 가리킨다.
 
 **대기는 단계가 아니다** ([state.md](state.md)). `Switch/Done`에 머물며 green 개방을, `Resume/Done`에 머물며 표준명 복귀를 기다린다. 각 대기의 기준 시계는 그 `Done`의 `since`다.
 
@@ -728,7 +748,7 @@ writer·reader 엔드포인트 각각에서 **1차 점프 때 게시했던 바�
 
 **`KILL`** **여부는 한방에서도 사용자 선택이다.** `dropBlueConnections`가 정하고 한방 전용 예외는 없다.
 
-> **`Switch/Done`은 이 프로젝트에서 유일하게 `PAUSE`가 걸렸을 가능성을 보존해야 하는 상태다.** Ack는 실제 holding을 증명하지 않지만, 일부 또는 전부가 paused일 수 있다. 따라서 두방 경로는 성공 여부와 무관하게 `RESUME`을 반드시 내보낸 뒤 커서를 해제한다. **한방은** `PAUSE`를 시도하지 않으므로 이 회수 의무가 없다. *"모든 step 경계는 버려도 안전하다"*([writer.md](writer.md))의 유일한 예외다.
+> **`Switch/Done`은 이 프로젝트에서 유일하게 `PAUSE`가 걸렸을 가능성을 보존해야 하는 상태다.** Ack는 실제 holding을 증명하지 않지만, 일부 또는 전부가 paused일 수 있다. 따라서 두방 경로는 성공 여부와 무관하게 `RESUME`을 반드시 내보낸 뒤 전환을 끝낸다. **한방은** `PAUSE`를 시도하지 않으므로 이 회수 의무가 없다. *"모든 step 경계는 버려도 안전하다"*([writer.md](writer.md))의 유일한 예외다.
 
 ***
 
@@ -787,15 +807,15 @@ AWS JDBC/Python wrapper가 기본 3분을 쓴다. 우리 기본값은 `2m`이다
 
 ### 만료 시 phase별로 하는 일
 
-목표는 하나다 — **가장 최근 원본 discovery의 인스턴스 엔드포인트로 게시하고 커서를 해제한다.** IP 좌표를 버리고 이름으로 돌아가는 것이며, `Settle`이 하려던 일을 검증 없이 강행하는 것이다.
+목표는 하나다 — **가장 최근 원본 discovery의 인스턴스 엔드포인트로 게시하고 전환을 끝낸다.** IP 좌표를 버리고 이름으로 돌아가는 것이며, `Settle`이 하려던 일을 검증 없이 강행하는 것이다.
 
 | 만료 시 phase                       | 걸려 있는 것                   | 하는 일                                    |
 | -------------------------------- | ------------------------- | --------------------------------------- |
-| `Suspect/Started`                | **없음 — 게시한 것이 없다**        | **취소.** 커서만 지운다                         |
+| `Suspect/Started`                | **없음 — 게시한 것이 없다**        | **취소.** `EndedAt` 만 찍는다                  |
 | `Switch/Started`                 | ack 대기 · suspend면 `PAUSE` | **`Resume`을 먼저 강제**하고 `Settle` 강행       |
 | `Switch/Done`                    | suspend면 `PAUSE`          | 같음. 다만 보통 `switchResumeTimeout`이 먼저 터진다 |
 | `Resume/Started` · `Resume/Done` | 없음                        | `Settle` 강행                             |
-| `Settle/Started`                 | ack 대기                    | 이미 표준명을 게시했다. 커서만 해제한다                  |
+| `Settle/Started`                 | ack 대기                    | 이미 표준명을 게시했다. `EndedAt` 만 찍는다                  |
 
 **`Suspect`만 강행이 아니라 취소다.** 게시한 것이 없으니 마무리할 것도 없다.
 
@@ -859,7 +879,7 @@ AWS JDBC/Python wrapper가 기본 3분을 쓴다. 우리 기본값은 `2m`이다
 
 ### 되돌리는 것도 게시 하나다
 
-되돌림은 **커서를 해제하는 것**이다. 해제하면 정상 계산이 다시 blue를 가리키고 같은 수렴 루프가 되돌린다 — 최신 사실이 이긴다. 롤백 전용 게시를 만들지 않는다.
+되돌림은 **전환을 끝내는 것**이다. 끝내면 정상 계산이 다시 blue를 가리키고 같은 수렴 루프가 되돌린다 — 최신 사실이 이긴다. 롤백 전용 게시를 만들지 않는다.
 
 이것은 [ADR 0006](decisions/0006-phase-is-a-transition-cursor.md)의 "후퇴 없음"과 충돌하지 않는다. **phase가 뒤로 가는 것이 아니라 전환이 끝나는 것**이다. 되돌아가는 것은 호스트이지 커서가 아니다.
 
@@ -875,7 +895,7 @@ Switch/Started 커밋
 
 여기서 커서만 해제하면 정상 계산은 blue로 수렴하지만 **이미 멈춘 Pod에게 풀라고 말할 주체가 사라진다.** 다음 게시가 `RELOAD`뿐이면 그 Pod는 멈춘 채 남는다.
 
-> **불변식:** **`PAUSE`가 실행됐을 가능성이 있으면, 실패든 만료든 커서 해제 전에** **`RESUME`** **의무를 남긴다.**
+> **불변식:** **`PAUSE`가 실행됐을 가능성이 있으면, 실패든 만료든 `EndedAt` 을 찍기 전에** **`RESUME`** **의무를 남긴다.**
 
 `agent.selfResumeAfter`는 **manager 부재를 위한 최후 안전망**이지 정상 실패 경로의 대체가 아니다. 그것에 기대면 복구가 `selfResumeAfter`만큼 늦어진다.
 
@@ -962,7 +982,7 @@ phase · step                    status.transition
 무엇이 방아쇠였나                 phase 이름이 답한다 — Confirm 이면 메타데이터, Suspect 이면 원본 잠김
 writer · reader 메소드            Receipt.Mode
 한방/두방                        BlueGreenCursor.OneShot
-IP 인가 이름인가                  BlueGreenCursor.TargetWriter 의 좌표
+IP 인가 이름인가                  Receipt.Hosts 의 좌표
 강제 Resume · Settle · FAILED    Cursor.Exit
 agent 자가 해제                  report.SelfResumed + Ready 의 Reason
 TLS 강등과 복원                  Receipt.ServerTLSMode
@@ -1020,3 +1040,11 @@ TLS 강등과 복원                  Receipt.ServerTLSMode
 | `TestBlueGreen_SuppressesFailoverWindow`               | 한 교란에 한 시나리오            |
 | `TestBlueGreen_AccelerationIsPerCR`                    | 다른 CR은 그대로              |
 | `TestBlueGreen_OneStepPerTick`                         | 한 틱에 한 단계               |
+| `TestBlueGreen_CursorKeepsDeploymentIdentity`          | 창 도중 관측이 갈아타도 커서는 안 바뀐다  |
+| `TestBlueGreen_FinishOnlyAtSettleDone`                 | AWS COMPLETED 로 checkpoint 를 안 지운다 |
+| `TestBlueGreen_FinishKeepsOtherDeploymentCheckpoint`   | D 종료가 E 의 울타리를 안 지운다      |
+| `TestBlueGreen_ForcedEndIsRecorded`                    | 강행 종료도 LastDeployment 에 남는다  |
+| `TestBlueGreen_CancelWithoutPublishIsNotRecorded`      | 게시 없는 취소는 안 남는다          |
+| `TestBlueGreen_EndAndRecordShareOneCommit`             | EndedAt 과 기록이 같은 커밋으로 나간다 |
+| `TestBlueGreen_DeletedMidWindowClosesByExpiry`         | 창 도중 배포가 사라져도 강행으로 닫는다  |
+| `TestBlueGreen_EndRefreshRepeatsUntilCompleted`        | IN_PROGRESS 면 하한을 밀어 다시 묻는다   |

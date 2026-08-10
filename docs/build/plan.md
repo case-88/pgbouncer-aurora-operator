@@ -136,7 +136,9 @@
 
 **그리고 더 큰 것이 같이 나왔다.** control 쪽 문서가 observe 소유 타입 아홉을 쓰고 있었다(`Lane`·`Coordinate`·`Edge`·`RDSInstance` 등). control 은 observe 를 import 할 수 없으므로 **컴파일이 안 되는 상태**였다. 축은 control 로 옮기고, 구조체는 control 이 자기 좁은 쌍둥이(`EdgeFacts`·`InstanceFacts`·`ClusterFacts`·`BlueGreenDeploymentFacts`)를 갖게 했다 — [control.md](../control.md)의 *"무엇을 버리는가"* 표가 그것을 이미 요구하고 있었다.
 
-**설계 배치가 끝났다.** `docGoPending` 은 비었고, 참조만 되고 정의가 없는 타입도 없다. 남은 미확정은 **Blue/Green 운영 표시의 `Reason` 의미** 하나이고 B-16 이 가져간다 ([bluegreen.md](../bluegreen.md)).
+**설계 배치가 끝났다.** `docGoPending` 은 비었고, 참조만 되고 정의가 없는 타입도 없다.
+
+남은 미확정은 **Blue/Green 운영 표시의 `Reason` 의미** 하나이고 B-16 이 가져간다 ([bluegreen.md](../bluegreen.md)). **닫은 것을 여기 적지 않는다** — 이 줄이 *"더 볼 것 없다"* 로 읽혀 재검토를 막은 적이 있다.
 
 ### D-19 가 바꾼 것
 
@@ -228,9 +230,9 @@
 | | B-06d | discovery 소스 + 실측 | [observe-discovery.md](../observe-discovery.md) | I-6 (E1) |
 | | B-07 | monitor 프로브 소스 + 실측 | [observe-probe.md](../observe-probe.md) | I-6 (E1) |
 | | **B-07b** | **Blue/Green 메타데이터 소스** — 연결 둘 · green 우선 | [observe-bluegreen-metadata.md](../observe-bluegreen-metadata.md) | `Capable` 은 연결에 붙는다 |
-| | **B-07c** | **RDS 중앙 워커** — 토큰 버킷 · 비행 상한 · `Register`/`Unregister` | [observe-rds.md](../observe-rds.md) · [ADR 0021](../decisions/0021-rds-refresh-is-one-pipeline.md) | 시도와 성공을 나눠 든다 |
+| | **B-07c** | **RDS 중앙 워커** — 호출률 상한 · `Register`/`Unregister` | [observe-rds.md](../observe-rds.md) · [ADR 0021](../decisions/0021-rds-refresh-is-one-pipeline.md) · [ADR 0022](../decisions/0022-rds-calls-are-rate-limited-not-budgeted.md) | 시도와 성공을 나눠 든다 |
 | | **B-07e** | **갱신 당김** — `Refresh(cr, after)` · 전역 직렬 회차 · 요청 합치기 | [observe-rds.md](../observe-rds.md) · [concurrency.md](../concurrency.md) | 두 회차가 동시에 안 돈다 (E2) |
-| | **B-07f** | **실패 원자성과 백오프** — 반쪽 그림 금지 · 워커 지수 백오프 · 페이지당 토큰 | [observe-rds.md](../observe-rds.md) | 실패가 직전 성공을 안 지운다 (E2) |
+| | **B-07f** | **실패 원자성과 백오프** — 반쪽 그림 금지 · 워커 지수 백오프 · 페이지마다 호출률 | [observe-rds.md](../observe-rds.md) | 실패가 직전 성공을 안 지운다 (E2) |
 | | **B-07d** | **Kube informer** — 워크로드·게시물·manager | [observe-kube.md](../observe-kube.md) | 읽기 실패를 부재로 안 읽는다 |
 | | B-00 | resolve 루프 + 코디네이터 — `Sync` 전체 spec 비교 | [observe-coordinator.md](../observe-coordinator.md) | spec 이 바뀌면 워커를 갈되 슬롯은 남긴다 |
 
@@ -265,13 +267,13 @@
 | B-13 | 시나리오 `reader` | [reader.md](../reader.md) | I-11 |
 | B-14 | 시나리오 `bluegreen` | [bluegreen.md](../bluegreen.md) | 전이 쌍 목록 |
 | B-15a | **벽시계 스케줄러** — cron 파싱·다음 발생 캐시·허가 edge | [concurrency.md](../concurrency.md) 대장 6번 · [ADR 0018](../decisions/0018-cron-is-a-wall-clock-subject.md) | `Snapshot` 이 `UpgradeWindowOpen` 하나만 받는다 (E1) |
-| B-15b | campaign 판정 — 시작 조건 · `Initializing`/`Running` · 대상 이미지 · 정책 셋 | [upgrade.md](../upgrade.md) | **이미지 쓰기 권한** · 최신 revision 게이트 |
+| B-15b | rollout 판정 — 시작 조건 · `Initializing`/`Running` · 대상 이미지 · 정책 셋 | [upgrade.md](../upgrade.md) | **이미지 쓰기 권한** · 최신 revision 게이트 |
 | B-15c | **Pod 회수** — 안전 규칙 다섯 | [upgrade.md](../upgrade.md) | UID 삭제 · 역할마다 하나는 남긴다 |
 | B-16 | 표시 — `status.report` · status 페이지 | [crd.md](../crd.md) · [web.md](../web.md) | `ReportFacts` |
 
-**B-15 가 셋으로 나뉜다.** [upgrade.md](../upgrade.md)가 절 열 개짜리이고 안에 성격이 다른 셋이 들어 있다 — **벽시계 주체 하나**(대장에 등재된다), **campaign 판정**(순수), **Pod 삭제**(파괴적이고 안전 규칙이 다섯이다). 한 배치로 묶으면 읽는 문서가 500줄을 넘고 *"한 배치 = 한 의미 변경"* 도 깨진다.
+**B-15 가 셋으로 나뉜다.** [upgrade.md](../upgrade.md)가 절 열 개짜리이고 안에 성격이 다른 셋이 들어 있다 — **벽시계 주체 하나**(대장에 등재된다), **rollout 판정**(순수), **Pod 삭제**(파괴적이고 안전 규칙이 다섯이다). 한 배치로 묶으면 읽는 문서가 500줄을 넘고 *"한 배치 = 한 의미 변경"* 도 깨진다.
 
-**B-15a 가 나머지 둘보다 앞이다.** 허가 edge 가 없으면 campaign 이 시작될 자리가 없다.
+**B-15a 가 나머지 둘보다 앞이다.** 허가 edge 가 없으면 rollout 이 시작될 자리가 없다.
 
 **B-11 이 시나리오 넷보다 앞이다.** 하네스가 멱등 케이스를 자동 생성해야 하고, 개별 테스트 작성자에게 맡기면 빠뜨린 시나리오가 생기고 빠뜨린 줄도 모른다.
 

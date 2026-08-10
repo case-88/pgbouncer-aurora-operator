@@ -183,12 +183,25 @@ p.ServerTLSMode             비어 있지 않으면 settings 를 덮는다 ([con
 
 ```text
 control   Publication 을 만든다.  Generation 은 직전 + 1 로 매긴다
-apply     직전 게시와 통째로 비교한다
+apply     직전 게시와 **DesiredGeneration 을 뺀 나머지 전부**를 비교한다
              같다  ->  쓰지 않는다.  옛 generation 이 그대로 남는다
              다르다 ->  쓴다
 ```
 
-**직전 게시와 통째로 비교한다.** host 만 보지 않는다 — `settings` 하나만 달라도 새 generation 이 나가고 agent 가 `RELOAD` 한다.
+**`DesiredGeneration` 을 비교에서 뺀다.** 그것도 `Desired` 안에 있으므로([contract.md](contract.md)) 통째로 비교하면 **번호가 언제나 달라 매 틱 다시 쓰고 agent 가 계속 `RELOAD` 한다.**
+
+```go
+// 번호를 뺀 나머지가 같으면 그 게시는 이미 나가 있다.
+func sameDesiredContent(prev, next contract.Desired) bool
+```
+
+비교에 들어가는 것은 나머지 **전부**다 — `ContractVersion` · `Role` · `BackendHosts`(순서 포함) · `BackendPort` · `ApplyMode` · `SkipReloadAfterGeneration` · TLS 가 반영된 `Settings` · `Databases` · `Users`.
+
+**번호는 control 이 계속 매긴다.** 커서의 `Receipt.Generation` 이 **게시 전에 커밋**되므로([control-status.md](control-status.md)) 그 시점에 번호가 있어야 한다 — apply 가 매기면 커서가 무엇을 기다릴지 모른다.
+
+**번호를 빼고 비교하면 그것으로 충분하다.** 내용이 같으면 apply 가 안 쓰고 ConfigMap 은 `N` 에 머문다. 다음 틱의 control 은 다시 `N` 을 관측해 다시 `N+1` 을 만들고, apply 는 다시 건너뛴다 — **같은 후보가 반복될 뿐 번호가 오르지 않는다.**
+
+**나머지는 여전히 통째로 본다.** host 만 보지 않는다 — `settings` 하나만 달라도 새 generation 이 나가고 agent 가 `RELOAD` 한다.
 
 ```text
 Hosts=blue  Mode=reload  server_tls_sslmode=verify-full
@@ -271,3 +284,5 @@ if volume.Secret.DefaultMode == nil { ... }
 | `TestApply_IsIdempotent` | 하네스가 생성한 전 케이스 |
 | `TestApply_WorkloadGoesOutWithoutObservation` | 관측이 없는 첫 틱에도 워크로드가 나간다 |
 | `TestApply_NilWorkloadTouchesNothing` | `Workload=nil` 이면 Deployment 를 안 건드린다 |
+| `TestApply_SameContentKeepsGeneration` | 내용이 같으면 번호가 안 오른다 — 쓰기·RELOAD 루프가 없다 |
+| `TestApply_TLSOnlyChangeBumpsGeneration` | TLS 만 바뀌어도 새 generation 이 나간다 |

@@ -39,6 +39,7 @@ var docGoBuiltin = map[string]bool{
 	"metav1": true, "corev1": true, "appsv1": true, "v1alpha1": true,
 	"contract": true, "control": true, "observe": true, "apply": true,
 	"pgx": true, "client": true, // client 는 controller-runtime 의 client 패키지다
+	"rate": true, // golang.org/x/time/rate — 이미 indirect 로 들어와 있다
 }
 
 // docGoPending 은 아직 설계되지 않은 타입이다. 참조는 있는데 정의가 없는 것이

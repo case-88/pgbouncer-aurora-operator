@@ -65,9 +65,9 @@ active = operator 범위
 
 **모르는 채로 게시하는 것보다 멈추는 것이 낫다.** 잘못 해석된 지시는 PgBouncer 를 엉뚱한 backend 로 보내지만, 멈춤은 현재 구성을 유지한다 ([I-10](invariants.md#i-10-근거가-부족하면-판단하지-않는다)).
 
-**freeze 중에도 예외가 하나 있다.** 이미 승인된 image campaign 은 **호환되지 않는 agent 를 교체하기 위해** 대상 Deployment 의 agent image 만 patch 할 수 있다 ([upgrade.md](upgrade.md)).
+**freeze 중에도 예외가 하나 있다.** 이미 승인된 image rollout 은 **호환되지 않는 agent 를 교체하기 위해** 대상 Deployment 의 agent image 만 patch 할 수 있다 ([upgrade.md](upgrade.md)).
 
-> **contract 불일치가 새 campaign 을 시작시키지는 않는다.** 그러면 freeze 가 자기를 푸는 장치가 되고, 그 경로는 아무도 승인한 적이 없다.
+> **contract 불일치가 새 rollout 을 시작시키지는 않는다.** 그러면 freeze 가 자기를 푸는 장치가 되고, 그 경로는 아무도 승인한 적이 없다.
 
 ### freeze 를 무엇이 푸는가 — `upgradePolicy` 가 정한다
 
@@ -159,7 +159,7 @@ backendHosts: [db-0.example]
 backendPort: 5432
 applyMode: reload          # reload · reloadKill · pauseReloadResume · pauseReloadKillResume · resume
 settings: {pool_mode: transaction, listen_port: "6432"}
-databases: {"*": {load_balance_hosts: round-robin}}
+databases: {}             # host/port 는 control 이 주입한다
 users: {}
 ```
 
@@ -180,7 +180,7 @@ type Desired struct {
     ContractVersion   int
     DesiredGeneration int64
     Role              Role
-    BackendHosts      []string // 순서가 의미다 — load_balance_hosts 가 이 순서를 본다
+    BackendHosts      []string // 순서가 **결정적**이어야 한다 — 비교가 이 슬라이스를 본다
     BackendPort       int32
     ApplyMode         ApplyMode
     SkipReloadAfterGeneration int64 // 0 이면 없음. 선택 필드 (아래)

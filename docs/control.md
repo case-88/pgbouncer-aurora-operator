@@ -123,7 +123,6 @@ const (
 
     // 판정이 이 값들을 비교하므로 값도 여기 있어야 한다 ([observe-rds.md](observe-rds.md)).
     RDSSuccess RDSOutcome = "Success"
-    RDSBusy    RDSOutcome = "Busy"    // 토큰이 없어 못 돌았다
     RDSSkipped RDSOutcome = "Skipped" // 돌 필요가 없었다
     RDSTimeout RDSOutcome = "Timeout"
     RDSFailed  RDSOutcome = "Failed"
@@ -184,9 +183,24 @@ type BlueGreenMetadataFacts struct {
     ObservedAt time.Time
 }
 
+// RDSFacts 는 시간축이 둘이다 — 마지막 **시도**와 마지막 **성공**.
+// 하나로 접으면 10:00 성공 그림이 10:01 실패 시각을 달고 나와,
+// StartedAt > After 가 거짓으로 통과한다.
 type RDSFacts struct {
+    LatestAttempt RDSAttemptFacts
+    LastSuccess   *RDSSuccessFacts // nil 이면 아직 한 번도 없다
+}
+
+// RDSAttemptFacts 는 마지막 시도다. 표시와 진단이 쓴다.
+type RDSAttemptFacts struct {
     Outcome    RDSOutcome
-    StartedAt  time.Time // 이 갱신이 시작한 시각. 요청 뒤에 시작했는지를 이걸로 본다
+    StartedAt  time.Time
+    ObservedAt time.Time
+}
+
+// RDSSuccessFacts 는 마지막 성공 그림이다. **판정이 쓰는 것은 이쪽뿐이다.**
+type RDSSuccessFacts struct {
+    StartedAt  time.Time // 이 회차가 시작한 시각. 요청 뒤에 시작했는지를 이걸로 본다
     ObservedAt time.Time
     FromCache  bool
     Cluster    *ClusterFacts             // 이 CR 의 것 하나
@@ -258,7 +272,7 @@ type PodFacts struct {
     HasAck    bool
     Ack       contract.Ack
 
-    // 이 Pod 가 실제로 무엇으로 도는가. 이미지 campaign 이 이것으로 수렴을 본다
+    // 이 Pod 가 실제로 무엇으로 도는가. 이미지 rollout 이 이것으로 수렴을 본다
     AgentSidecarImage string
 
 > **agent 의 표시용 annotation 둘은 여기 없다.** `Snapshot` 에 없으므로 판단은 볼 방법이 없고([observe-kube.md](observe-kube.md)), CR status 도 거치지 않는다.
@@ -380,7 +394,7 @@ type Reclaim struct {
 type Publication struct {
     Generation int64      // control 이 매긴다. 단조 증가
                          // **쓸지는 apply 가 정한다** — 같은 payload 면 안 쓴다 ([workload.md](workload.md))
-    Hosts      []string   // 순서가 의미다 — load_balance_hosts 가 이 순서를 본다
+    Hosts      []string   // 순서가 **결정적**이어야 한다 (workload.md 의 비교)
     Port       int32
     Mode       contract.ApplyMode // 메소드 넷 + resume
     SkipReloadAfter int64 // 0 이면 없음. contract.md 의 선택 필드
@@ -398,11 +412,11 @@ type StatusWrite struct {
 }
 
 // CollectFacts 는 다시 얻기 느려 기억해 두는 것이다 ([crd.md](crd.md)).
-// **커서와 수명이 다르다** — 커서는 전환이 끝나면 해제되고 이것은 남는다.
+// **커서와 수명이 다르다** — 커서의 종착 기록은 다음 전환이 덮고 이것은 남는다.
 type CollectFacts struct {
     BlueGreen *BlueGreenCollect // 지금 보고 있는 배포. nil 이면 없다 (아래)
-    LastCompletedDeployment string // 이미 끝낸 Blue/Green ([state.md](state.md))
-    ApprovedCampaign *ApprovedCampaign // 승인된 agent campaign. nil 이면 없다 ([upgrade.md](upgrade.md))
+    LastDeployment string // 우리가 이미 처리한 Blue/Green ([state.md](state.md))
+    AgentRollout *AgentRollout // 승인된 agent rollout. nil 이면 없다 ([upgrade.md](upgrade.md))
 }
 
 // BlueGreenCollect 는 식별자와 목록을 **한 값으로** 든다.
@@ -415,12 +429,24 @@ type BlueGreenCollect struct {
     TargetMembers        []string
 }
 
-// ApprovedCampaign 은 **무엇을 어떤 방식으로 하도록 승인했는가**다.
-// 이미지만 저장하면 campaign 도중 spec 의 정책이 바뀔 때 어느 쪽을 따를지 알 수 없다.
+// AgentRollout 은 **무엇을 어떤 방식으로 하도록 승인했는가**다.
+// **이것은 업그레이드 축의 커서다** — 사건에 붙고, 다음 틱이 읽어 판단에 쓰고,
+// 수렴하면 지운다. `transition` 에 못 사는 이유는 축이 달라 동시에 돌기 때문이다
+// ([crd.md](crd.md)). 그래서 커서 규율이 여기에도 걸린다 (아래).
+// 이미지만 저장하면 rollout 도중 spec 의 정책이 바뀔 때 어느 쪽을 따를지 알 수 없다.
 // 진행도(어느 역할까지 갔나)는 관측으로 복원하므로 여기 없다 ([upgrade.md](upgrade.md)).
-type ApprovedCampaign struct {
+//
+// **ImagePin 이 따로 있는 이유는 재시작이다.** Image 만 저장하면 그 값이
+// 사용자가 못 박은 것인지 leader 기본값인지 구별할 수 없어, 나중에
+// `spec.agent.image` 가 비었을 때 *"핀을 풀었다"* 와 *"원래 없었다"* 를 가를 수 없다.
+// bool 로 접으면 어느 값이었는지를 잃어 취소 판정을 재현하지 못한다.
+type AgentRollout struct {
     Image  string
     Policy string // 승인 시점의 upgradePolicy. 그대로 유지한다
+
+    // 승인 시점의 `spec.agent.image` **원문**. 빈 문자열이면 사용자가 안 적었고
+    // Image 는 leader 기본값에서 온 것이다.
+    ImagePin string
 }
 ```
 
@@ -430,16 +456,102 @@ type ApprovedCampaign struct {
 
 ```go
 // Decide 안에서 topology 와 나란히 돈다. 커서와 무관하게 **언제나** 실행된다.
-func reduceCollect(ev evidenceSet, prev CollectFacts) CollectFacts
+func reduceCollect(ev evidenceSet, prev CollectFacts, cur *Cursor) CollectFacts
 ```
 
 ```text
 새 배포 D 를 본다                 BlueGreen 을 {D, 그때의 멤버} 로 만든다
 같은 D 의 멤버가 바뀐다            TargetMembers 만 갈아 끼운다
 다른 배포 E 가 보인다              묶음을 통째로 E 것으로 바꾼다
-COMPLETED                        LastCompletedDeployment=D 를 쓰고 BlueGreen 을 지운다
-FAILED · 취소 · 부재               BlueGreen 을 지운다.  LastCompleted 는 안 건드린다
+FAILED · 부재(조회 성공)            그 배포의 묶음이면 지운다.  LastDeployment 는 안 건드린다
+조회 실패                          아무것도 안 한다.  부재로 읽지 않는다
+커서가 D 를 **게시하고** 끝냈다      LastDeployment=D.  묶음은 **D 것일 때만** 지운다
 ```
+
+### 종료 사건은 신원이 맞을 때만 묶음을 건드린다
+
+**커서와 관측이 서로 다른 배포를 보고 있을 수 있다.**
+
+```text
+t0  D 로 Switch 진입.  커서에 D 를 박는다
+t1  D 의 스위치오버가 끝나고, 운영자가 D 를 지우고 E 를 새로 만든다
+t2  관측이 E 를 본다        ->  BlueGreen 묶음이 E 것이 된다
+t3  우리는 아직 D 를 마무리 중.  커서가 Settle/Done 에서 끝난다  ->  D 를 끝냈다
+```
+
+여기서 묶음을 그냥 지우면 **시작도 안 한 E 의 울타리를 지운다.**
+
+```text
+지금 묶음이 D 것    LastDeployment=D · 묶음을 지운다
+지금 묶음이 E 것    LastDeployment=D 만 쓴다.  묶음은 E 그대로
+묶음이 이미 없다     LastDeployment=D 만 쓴다
+```
+
+**두 필드가 답하는 것이 다르다.** `LastDeployment` 는 *"D 를 이미 처리했다"* 라 지금 무엇이 보이든 참이고, `BlueGreen` 은 *"지금 무엇이 관측되나"* 라 **남의 것을 지우면 안 된다.**
+
+**취소·실패도 같다.** D 가 실패했다고 E 의 묶음을 지우지 않는다.
+
+### AWS 의 `COMPLETED` 로 끝내지 않는다
+
+**AWS 가 끝난 것과 우리가 끝난 것이 다르다.**
+
+```text
+RDS COMPLETED    스위치오버는 끝났다
+                    -> 아직 Resume 도 Settle 도 남아 있을 수 있다
+                    -> 아직 agent 의 generation ack 을 기다리는 중일 수 있다
+```
+
+**여기서 checkpoint 를 지우면 마무리에 필요한 target 좌표를 잃는다.** 그리고 `LastDeployment` 의 뜻은 *"operator 가 이미 처리한 배포"* 이므로([state.md](state.md)) AWS 의 상태로 쓰면 **처리하지 않은 것을 처리했다고 적는다.**
+
+**쓰는 자리는 `Settle/Done` 이다** — ack 이 수렴하고 `EndedAt` 이 찍히는 그 시점이다 ([bluegreen.md](bluegreen.md)).
+
+```go
+// 커서가 어떻게 바뀌는지를 함께 받는다. **별도 종료 사건 값을 만들지 않는다.**
+func reduceCollect(ev evidenceSet, prev CollectFacts, cur *Cursor) CollectFacts
+```
+
+```text
+cur.BlueGreen != nil  이고  cur.EndedAt != 0
+    게시한 적이 있다   ->  우리가 처리했다.  cur.BlueGreen.DeploymentIdentifier 를 쓴다
+    게시한 적이 없다   ->  취소다.  LastDeployment 를 안 건드린다
+```
+
+**기준이 "완주했나" 가 아니라 "게시했나" 다.** 완주만 기록하면 **강행 종료가 빠진다.**
+
+```text
+D 가 Settle/Started 에서 만료   ->  EndedAt 은 찍히지만 Settle/Done 이 아니다
+                                   -> LastDeployment 에 D 가 없다
+그 뒤 writer 전환이 종착 기록을 덮는다
+AWS 에 D 가 아직 보인다
+   -> D 가 **새 Blue/Green 으로 다시 열린다**
+```
+
+강행 종료는 *"전환이 없었다"* 가 아니라 *"게시한 것을 마무리하고 닫았다"* 다. 그러니 **처리한 것으로 남아야 한다.**
+
+```text
+Settle/Done 정상 완주        기록한다
+게시 뒤 강행 종료             필수 복구 게시를 마친 뒤 기록한다
+Suspect · Confirm 취소       게시한 것이 없다.  기록하지 않는다
+```
+
+**게시 여부는 `Published` 가 답한다.** 어느 역할에든 `Receipt` 이 있으면 게시한 것이다 — 별도 플래그를 두지 않는다.
+
+**복구 게시를 마친 뒤에 기록하는 것이 중요하다.** 표준명 강행 게시가 나가기 전에 처리로 적으면, 그 사이에 죽었을 때 **아무도 마무리하지 않은 채 다시 열리지도 않는다.**
+
+**이름에 `Completed` 가 없는 이유가 이것이다.** 완주와 강행을 함께 담으므로 *"우리가 다룬 마지막 배포"* 가 맞는 말이다.
+
+**직전 커서를 따로 받을 필요가 없다.** 끝난 커서가 그 자리에 남으므로 **이번 틱의 커서 하나**만 보면 된다 — 인자가 둘이면 *"직전에는 있었는데 지금은 없다"* 를 호출자가 만들어 줘야 하고, 그것이 곧 종료 사건 값이다.
+
+**그 커서는 `Snapshot` 의 것이 아니라 이번 판정이 만든 것이다.**
+
+```text
+받는 것    이번 틱의 시나리오가 낸 커서 — EndedAt 이 방금 찍힌 그것
+아닌 것    Snapshot.Cursor — 아직 EndedAt 이 없다
+```
+
+**`EndedAt` 과 `LastDeployment` 가 같은 `StatusWrite` 로 나간다.** 나뉘면 *"끝났다고는 적혔는데 처리 기록은 없는"* 틱이 생기고, 그 사이에 죽으면 **같은 배포가 다시 열린다.** 커밋은 하나이므로 둘 다 나가거나 둘 다 안 나간다.
+
+**종료 사건 값을 따로 만들지 않는다.** 만들면 같은 사실의 표현이 둘이 되어 어긋날 수 있다 — 커서는 끝났는데 사건을 안 내면 checkpoint 가 영영 남고, 커서와 다른 신원을 실으면 **엉뚱한 배포를 끝냈다고 적는다.** 신원을 커서에 박은 이유가 *"울타리를 한 곳에만 둔다"* 인데 그것을 그 자리에서 깨는 셈이다.
 
 **`DeploymentIdentifier` 가 없으면 만들지 않는다.** SQL 함수는 신원을 안 주므로([evidence.md](evidence.md)) RDS 가 답할 때까지 `BlueGreen` 은 `nil` 이다 — 그동안 discovery 와 프로브는 돌지만 **내구 checkpoint 로 저장하지 않는다.**
 
@@ -498,7 +610,7 @@ dec.Workload -> apply.ApplyWorkload(in, dec.AgentImage)   <- **같은 병합의 
 ```text
               무엇이 입력인가        언제 바뀌나            게이트가 어떻게 막나
 워크로드       spec 만              spec 이 바뀔 때만       Closed 에서만 막힌다
-agent 이미지   upgrade 판정         campaign 중에만        AgentImageOnly 는 통과시킨다
+agent 이미지   upgrade 판정         rollout 중에만        AgentImageOnly 는 통과시킨다
 게시          관측 + 시나리오       topology 가 바뀔 때마다  Closed · AgentImageOnly 둘 다 막는다
 ```
 
@@ -511,6 +623,17 @@ agent 이미지   upgrade 판정         campaign 중에만        AgentImageOnl
 **`Name` 만 보내면 그 사이에 교체된 Pod 를 죽인다.** apply 는 `UID` 가 여전히 맞을 때만 삭제하고, 안 맞으면 조용히 건너뛴다 — 그 Pod 는 이미 우리가 지우려던 것이 아니다.
 
 `Name` 을 함께 싣는 이유는 **로그와 표시가 UID 만으로는 읽히지 않기 때문**이다. 판정에는 쓰지 않는다.
+
+### RDS 사실은 시간축이 둘이다
+
+```text
+10:00 성공  ->  LatestAttempt 와 LastSuccess 를 함께 갱신
+10:01 실패  ->  LatestAttempt 만 갱신.  LastSuccess 는 10:00 것 그대로
+```
+
+**하나로 접으면 안 되는 이유가 판정에 있다.** 접힌 값에 10:01 을 실으면 **10:00 그림이 10:01 에 조회된 것처럼 보여** `StartedAt > After` 가 거짓으로 통과한다. 10:00 을 실으면 마지막 실패 시각을 표현할 데가 없다.
+
+**판정은 `LastSuccess` 만 본다.** `LatestAttempt` 는 표시와 진단의 것이다 — 실패로 직전 그림을 지우면 **한 번의 API 실패가 그 CR 의 근거를 통째로 없앤다** ([observe-rds.md](observe-rds.md)).
 
 ### `RefreshRDS` 는 하한 하나다
 
@@ -548,12 +671,16 @@ LastSuccess.StartedAt  >  After   ->  내가 물은 뒤에 시작했다.  내 �
 
 **커서가 있어야 부를 수 있는 것이 아니다.** 커서는 *"어느 판정이 여러 틱에 걸쳐 기다리나"* 를 답하고, `After` 는 *"어느 시각 뒤의 사실이라야 하나"* 를 답한다 — 겹치는 자리가 많을 뿐 같은 것이 아니다.
 
-| 자리 | `After` | 커서 |
-| --- | --- | --- |
-| Blue/Green 시작 — 잠김이 스위치인가 | 의심을 시작한 근거의 `Since` | 있다 |
-| Blue/Green 종료 — 전환이 끝났나 | 그 단계의 `Since` | 있다 |
-| old writer 삭제 — 재시작인가 삭제인가 | **없어진 것을 실제로 관측한 시각** | 있다 |
-| 새 reader 의 AZ | 그 이름을 처음 본 시각(`FirstSeenAt`) | **없다** |
+| 자리 | 첫 `After` | 반복 | 커서 |
+| --- | --- | --- | --- |
+| Blue/Green 시작 — 잠김이 스위치인가 | 의심을 시작한 근거의 `Since` | **한다** — 확정이나 취소까지 | 있다 |
+| Blue/Green 종료 — 전환이 끝났나 | 그 단계의 `Since` | **한다** — `COMPLETED` 나 만료까지 | 있다 |
+| old writer 삭제 — 재시작인가 삭제인가 | **없어진 것을 실제로 관측한 시각** | **안 한다** — 성공 한 번으로 끝 | 있다 |
+| 새 reader 의 AZ | 그 이름을 처음 본 시각(`FirstSeenAt`) | **한다** — AZ 가 올 때까지 | **없다** |
+
+**반복하는 자리는 하한을 `LastSuccess.StartedAt` 으로 민다.** *"방금 본 것보다 뒤에 시작한 그림을 다오"* 다. 첫 `After` 를 계속 쓰면 한 번 만족된 뒤로 **모든 요청이 noop** 이 되어 주기(5분)를 기다리게 된다.
+
+**old writer 만 반복하지 않는 이유**는 RDS 가 거기서 **최대 30초를 줄여 주는 가속**이기 때문이다. 너무 일찍 물어 `available` 을 보면 삭제를 놓치지만, 그것은 **잘못 닫는 것이 아니라 원래대로 30초를 기다리는 것**이다 ([writer.md](writer.md)).
 
 **old writer 자리가 단계의 `Since` 가 아닌 이유**는 창이 열린 뒤 한참 지나 사라질 수 있기 때문이다. 창이 열린 시각을 하한으로 쓰면 **사라지기 전에 시작한 회차**가 조건을 넘겨 *"아직 있다"* 를 근거로 굳힌다.
 
@@ -564,7 +691,7 @@ LastSuccess.StartedAt  >  After   ->  내가 물은 뒤에 시작했다.  내 �
 **관측된 이미지는 연속성 사실이지 쓰기 권한이 아니다** ([upgrade.md](upgrade.md)).
 
 ```text
-campaign 이 지금 고른 역할   ->  그 역할만 맵에 담는다
+rollout 이 지금 고른 역할   ->  그 역할만 맵에 담는다
 그 외                      ->  맵에 없다. apply 가 현재 값을 보존한다
 ```
 
@@ -596,7 +723,7 @@ Closed           넷 다 끈다
 
 **`CollectFacts` 는 `Snapshot` 에 있다.** 그것이 `Report` 와 갈리는 지점이다 — collect 는 **다음 틱의 판단 입력**이므로 읽어야 하고([crd.md](crd.md)), report 는 표시라 읽으면 안 된다.
 
-**커서 안에 두지 않는 이유는 수명이다.** `LastCompletedDeployment` 는 *"이 전환이 이미 끝났나"* 를 답하는데, **커서는 끝나면 해제되므로 그때 함께 사라진다** ([state.md](state.md)).
+**커서 안에 두지 않는 이유는 수명이다.** 끝난 커서가 *"가장 최근 전환이 무엇이었나"* 는 답하지만([ADR 0023](decisions/0023-ended-cursor-stays-as-the-record.md)), **다음 전환이 그 자리를 덮는다** — 그 뒤에도 *"이 배포를 처리했나"* 를 답해야 하므로 따로 산다 ([state.md](state.md)).
 
 ---
 
@@ -684,7 +811,7 @@ type ResolvedName struct {
 
 `Sync`는 goroutine을 켜고 끄기만 하고 결과를 기다리지 않는다. **반환값이 없는 것이 그 강제다** — 돌려줄 것이 있으면 그것을 기다리게 된다 (E1). 새로 켠 구독의 첫 관측은 자연히 **다음 틱 이후**에 반영된다.
 
-**RDS 갱신도 같다** — 당기기만 하고 기다리지 않으므로 결과는 다음 틱의 조립이 읽는다 ([ADR 0021](decisions/0021-rds-refresh-is-one-pipeline.md)). 당김이 드물어야 하는 이유는 틱을 막아서가 아니라 **토큰 예산을 나눠 쓰기 때문**이다 ([ADR 0007](decisions/0007-rds-central-worker-token-bucket.md)).
+**RDS 갱신도 같다** — 당기기만 하고 기다리지 않으므로 결과는 다음 틱의 조립이 읽는다 ([ADR 0021](decisions/0021-rds-refresh-is-one-pipeline.md)). 당김이 드물어야 하는 이유는 틱을 막아서가 아니라 **계정 단위 호출률을 나눠 쓰기 때문**이다 ([ADR 0022](decisions/0022-rds-calls-are-rate-limited-not-budgeted.md)).
 
 ### RDS 갱신은 틱을 넘긴다
 

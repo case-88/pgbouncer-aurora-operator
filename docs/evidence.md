@@ -136,6 +136,27 @@ RDS 는 기동 시 첫 주기를 즉시 발사하므로 재시작 직후 공백�
 
 ***
 
+## reader 목록의 순서는 정해져 있다
+
+**순서가 흔들리면 내용이 같은데도 새 generation 이 나간다.** 게시물 비교가 슬라이스를 보므로([workload.md](workload.md)), map 순회 순서가 매 틱 새면 **agent 가 계속 `RELOAD`** 한다.
+
+```text
+readerList        healthy 후보를 **결정적 순서**로 낸다 (이름 오름차순)
+preserveExisting  1. current 순서를 그대로 둔다
+                  2. candidate 중 current 에 없는 것만 뒤에 붙인다
+                  3. 중복을 지운다
+```
+
+```text
+current    [r2, r1]
+candidate  [r1, r3]
+결과        [r2, r1, r3]
+```
+
+**기존 순서를 재정렬하지 않는 것이 요점이다.** 창 중에 순서를 새로 매기면 축소는 안 해도 **게시물이 달라져 generation 이 오른다** — 축소를 막으려던 자리에서 다른 변경을 만든다.
+
+**분배와는 무관하다.** `load_balance_hosts` 가 `round-robin` 으로 고정이라([agent-config.md](agent-config.md)) 순서는 PgBouncer 의 선택에 영향을 주지 않는다. 순서를 고정하는 이유는 **비교의 결정성** 하나다.
+
 ## 관측 실패와 관측 부재는 다르다
 
 구분 자체는 [observe.md](observe.md)의 `Checked`/`Exists`가 담는다. **판정 쪽 규칙은 하나다.**
@@ -143,6 +164,16 @@ RDS 는 기동 시 첫 주기를 즉시 발사하므로 재시작 직후 공백�
 > **`Checked=false`를 "없다"로 읽지 않는다.**
 
 일시적인 API 오류나 연결 실패가 "삭제됨"으로 읽히면 살아 있는 backend를 뺀다. 모르는 것은 **모르는 채로 두고 기존 구성을 유지한다** ([I-10](invariants.md#i-10-근거가-부족하면-판단하지-않는다)).
+
+**판정 타입도 둘을 들어야 한다.** 규칙만 있고 필드가 하나면 지킬 방법이 없다 — `blueGreenEvidence` 가 그래서 `Checked`/`Exists` 둘이다(아래).
+
+```text
+Checked=false               조회를 못 했다        -> 모른다.  아무것도 지우지 않는다
+Checked=true, Exists=false  조회했고 없다         -> 없다.   그때만 묶음을 정리한다
+Checked=true, Exists=true   있다
+```
+
+**이것이 Blue/Green 울타리와 직접 얽힌다.** collect 의 *"부재면 그 배포의 묶음을 지운다"* 가([control.md](control.md)) 조회 실패를 부재로 읽으면 **살아서 전환 중인 배포의 `TargetMembers` 를 지운다.**
 
 ## 정제가 만드는 것
 
@@ -177,8 +208,9 @@ type memberEvidence struct {
 // blueGreenEvidence 는 Blue/Green 판정이 쓰는 사실을 여기서 합성한 것이다.
 // **시나리오는 Snapshot 을 보지 못하므로 여기 없는 것은 볼 수 없다** (E1).
 type blueGreenEvidence struct {
-    // 준비모드의 조건
-    Present bool // deployment 가 있다
+    // 준비모드의 조건. **둘이어야 한다** — 하나면 "모른다" 와 "없다" 가 섞인다
+    Checked bool // 조회 자체가 됐다. false 면 RDS 를 못 봤다는 뜻이다
+    Exists  bool // 조회했고 deployment 가 있다. Checked=false 면 의미 없다
     Capable bool // 함수를 쓸 수 있다. 한쪽이라도 되면 참
 
     Status     SwitchStatus     // 함수가 준 것. 못 쓰면 빈다
@@ -232,7 +264,7 @@ SQL 이 준 target 엔드포인트  ==  RDS 가 준 TargetWriterEndpoint
 
 **RDS 가 답을 못 주는 동안에는 관측만 계속하고 현재 구성을 유지한다** ([I-10](invariants.md#i-10-근거가-부족하면-판단하지-않는다)).
 
-> **갱신을 당기지 않는다.** 준비모드는 며칠 갈 수 있으므로([bluegreen.md](bluegreen.md)) 다음 주기(5분)를 기다리면 된다. 급하지 않은 것에 토큰을 쓰지 않는다는 규칙 그대로다 ([observe-rds.md](observe-rds.md)).
+> **갱신을 당기지 않는다.** 준비모드는 며칠 갈 수 있으므로([bluegreen.md](bluegreen.md)) 다음 주기(5분)를 기다리면 된다. 급하지 않은 것에 호출을 쓰지 않는다는 규칙 그대로다 ([observe-rds.md](observe-rds.md)).
 
 **`StatusFrom` 이 있어야 후퇴 판정이 성립한다.** 워커 하나가 blue·green 양쪽에 묻고 green 을 우선해 **결과 하나**를 내므로([observe-bluegreen-metadata.md](observe-bluegreen-metadata.md)), 답한 쪽이 바뀌면 상태도 함께 흔들린다. **같은 lane 끼리만 비교**해야 그것을 후퇴로 오인하지 않는다.
 
@@ -305,6 +337,7 @@ func decideReader(ev evidenceSet) topology
 func readerList(ev evidenceSet) []string
 
 // 창 중에는 그 위에 이것을 씌운다. 현재 게시 목록은 ev.PublishedReaders 다.
+// **기존 순서를 유지하고 새것만 뒤에 붙인다** (아래).
 func preserveExisting(current, candidate []string) []string
 
 // topology 는 주도권을 가진 시나리오 하나가 낸 것이다. Decide 가 이것을

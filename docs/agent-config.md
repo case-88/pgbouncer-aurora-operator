@@ -48,10 +48,12 @@ user secret      userlist.txt 하나
 
 ```text
 맵으로 오는 절     키를 정렬한다
-backend host      control 이 정한 순서 그대로 둔다
+backend host      control 이 준 순서 그대로 둔다
 ```
 
-**backend 만 정렬하지 않는 것이 중요하다.** 순서가 곧 의미다 — PgBouncer 의 `load_balance_hosts` 가 그 순서를 본다. 정렬하면 control 의 결정을 우리가 덮어쓴다.
+**backend 를 여기서 정렬하지 않는 이유는 의미가 아니라 소유권이다.** 순서를 결정적으로 만드는 것은 control 의 일이고([evidence.md](evidence.md)), agent 가 한 번 더 정렬하면 **같은 사실을 두 곳에서 보장**하게 된다 — 한쪽을 고치면 다른 쪽이 조용히 덮는다.
+
+> `load_balance_hosts` 는 **round-robin 으로 고정**이므로([아래](#operator-가-고정하는-pgbouncer-옵션)) 분배는 순서를 타지 않는다. 순서를 지키는 이유는 **비교가 슬라이스를 보기 때문**이다 ([workload.md](workload.md)).
 
 결정적이어야 하는 이유는 **안 바뀌면 안 쓰기** 위해서다(아래). 같은 입력에 다른 바이트가 나오면 매번 쓰고 매번 `RELOAD` 한다.
 
@@ -82,12 +84,31 @@ userlist 는 **username 으로 중복을 지운다.** 사용자 줄이 먼저 �
 
 ---
 
+# operator 가 고정하는 PgBouncer 옵션
+
+> **이 operator 가 성립하려면 이 값이어야 하는 것들이다.** 사용자가 적어도 받지 않는다.
+
+| 옵션 | 값 | 왜 고정인가 |
+|---|---|---|
+| `load_balance_hosts` | `round-robin` | backend 목록을 **여러 host 로 주는 것**이 이 operator 의 방식이다. 다른 값이면 목록의 첫 항목만 쓰여 **reader 를 여러 대 게시하는 의미가 사라진다** |
+| `server_round_robin` | `1` | 서버 연결을 LIFO 로 재사용하면 목록 앞쪽에 쏠린다. 위와 짝이다 |
+| `auth_file` | operator 경로 | agent 가 만든 userlist 를 가리켜야 한다. 다른 경로면 **manager 계정이 없는 파일**을 읽어 사이드카가 admin 명령을 못 한다 |
+| database 의 `host`·`port` | control 이 주입 | 이 operator 가 하는 일 자체다 |
+
+**고정과 기본값은 다르다.** `auth_type` 은 기본값이라 사용자가 덮을 수 있고([위](#사용자-설정이-이긴다-예외-둘)), 여기 넷은 덮을 수 없다.
+
+**거절은 검증 단계다** — 렌더까지 가지 않는다(아래).
+
+> **순서와 무관하다.** `round-robin` 이므로 host 목록의 순서는 분배에 영향을 주지 않는다. 순서를 결정적으로 두는 이유는 따로 있다 — 게시물 비교가 슬라이스를 보기 때문이다([workload.md](workload.md)).
+
 # operator 가 소유한 설정은 wire 에서 거절한다
 
 사용자가 CR 에 적어도 받지 않는다. **렌더 단계가 아니라 검증 단계에서 막는다** ([workload.md](workload.md)).
 
 ```text
 auth_file           거절 — "operator-owned and cannot be configured"
+load_balance_hosts  거절 — round-robin 고정 (위)
+server_round_robin  거절 — 1 고정 (위)
 listen_addr         빈 값 거절
 listen_port         1~65535 정수
 unix_socket_dir     절대경로 · 루트 아님 · 기본 /var/run/pgbouncer

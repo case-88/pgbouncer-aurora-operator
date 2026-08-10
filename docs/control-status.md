@@ -15,18 +15,22 @@
 주도권이 하나이므로 전환도 하나다 ([ADR 0015](decisions/0015-judgment-has-a-priority.md)). **두 전환이 동시에 진행되지 않는다** — Blue/Green 창이 열려 있으면 failover 창을 억제한다.
 
 ```go
-// CursorFacts 는 CR status 에서 읽은 커서다. 없으면 Stable 이다.
+// CursorFacts 는 CR status 에서 읽은 커서다.
+// nil 이면 **이 CR 이 아직 전환을 한 번도 안 겪었다**는 뜻이다.
 type CursorFacts struct {
-    Cursor *Cursor // nil 이면 진행 중인 전환이 없다
+    Cursor *Cursor
 }
 
+// Cursor 는 진행 중인 전환이자, 끝난 뒤에는 **그 전환의 종착 기록**이다.
+// 끝났다고 지우지 않는다 — 지우면 무엇이 언제 어떻게 끝났는지가 통째로 사라진다 (아래).
 type Cursor struct {
     Transition Transition // 무슨 전환인가
     Phase      Phase
     Step       Step
     Since      time.Time  // 이 (phase, step) 이 된 시각. 단계별 대기의 기준
     OpenedAt   time.Time  // 이 전환이 처음 열린 시각. **전환 끝까지 안 바뀐다**
-    Exit       ExitPath   // 정상 · 만료 · 실패. 강행 경로를 재시작이 알아야 한다
+    EndedAt    time.Time  // 0 이면 진행 중. 값이 있으면 종착 기록이다 (아래)
+    Exit       ExitPath   // 어느 길로 갔나. **끝났는지를 뜻하지 않는다** (아래)
 
     // 전환마다 커밋하는 것이 다르다. 하나만 non-nil 이다.
     Writer    *WriterCursor
@@ -44,6 +48,51 @@ const (
 ```
 
 **`Since` 를 저장하지 않으면 재시작마다 만료가 리셋된다.** operator 가 만료 상한보다 짧은 주기로 재시작되면 만료가 영원히 오지 않는다 ([state.md](state.md)).
+
+## 끝난 커서를 지우지 않는다
+
+**`nil` 로 지우면 종착 기록이 함께 사라진다.** 커서는 *"무슨 전환이 언제 열려 어느 단계에서 어떤 길로 끝났나"* 를 이미 전부 들고 있는데, 해제하면서 그것을 버리면 **어젯밤 failover 가 있었는지조차 CR 로 답할 수 없다.**
+
+```text
+EndedAt == 0    진행 중이다.  판정이 이 커서를 이어받는다
+EndedAt != 0    끝났다.  종착 기록이다.  판정은 진행 중인 전환이 없다고 본다
+Cursor == nil   이 CR 은 전환을 한 번도 안 겪었다
+```
+
+**`Exit` 으로는 못 가른다.** `ExitNormal` 이 빈 문자열이라 *"아직 정상 경로"* 와 구별되지 않고, `Timeout`·`Failed` 는 **강행하는 동안에도** 붙는 값이라([아래](#exit-이-없으면-강행-경로를-재시작이-복원하지-못한다)) 종료를 뜻하지 않는다. `Exit` 은 **경로**이지 종료 여부가 아니다.
+
+**새 전환이 열리면 그 자리를 덮는다.** 배열로 쌓지 않는다 — 쌓으면 CR 이 로그가 되고, 그것은 이벤트와 메트릭의 일이다 ([logging.md](logging.md)).
+
+### 활성 판정은 한 줄이고, 그것만 쓴다
+
+```go
+active := cur != nil && cur.EndedAt.IsZero()
+```
+
+**이 조건을 쓰는 자리가 정해져 있다.**
+
+```text
+주도권       활성 커서가 있으면 그 전환이 주도권을 갖는다 (ADR 0015)
+고속 주기     활성일 때만 100ms 로 내려간다
+만료 계산     활성일 때만 Since · OpenedAt 으로 잰다
+게시 재생     활성일 때만 Receipt 을 재생한다
+```
+
+**`cur != nil` 을 활성으로 읽는 자리를 남기지 않는다.** 남기면 **끝난 전환이 영원히 진행 중**이 되어 100ms 틱이 멎지 않고, 만료가 이미 지난 `Since` 로 계속 계산되고, 다 끝난 게시를 재생한다.
+
+### 덮는 것은 후퇴가 아니다
+
+종료 커서 위에 새 커서를 놓을 때 **앞 커서와 단계를 비교하지 않는다.**
+
+```text
+transition=blueGreen · Settle/Done · EndedAt!=0
+   -> transition=writer · Switch/Started 로 덮는다
+      Settle > Switch 이지만 후퇴가 아니다.  **다른 회차다**
+```
+
+`(phase, step)` 단조 증가는 **같은 전환 안에서만** 성립한다 ([state.md](state.md)).
+
+**종착 기록도 판단 입력이다.** *"이 Blue/Green 을 이미 끝냈나"* 를 여기서 읽는다 — 그래서 표시가 아니라 `transition` 에 그대로 남는다 ([state.md](state.md)).
 
 ## `OpenedAt` 이 `Since` 와 따로 있는 이유
 
@@ -79,7 +128,9 @@ Resume/Started 에서 재시작
 전환       지금 진행 중인 writer 교체 하나  사건. 시작하고 끝난다
 ```
 
-**커서는 사건에 붙는다.** 그래서 `Transition` 이고, 끝나면 해제된다. 시나리오는 해제될 수 있는 것이 아니다.
+**커서는 사건에 붙는다.** 그래서 `Transition` 이고, 끝나면 `EndedAt` 이 찍힌다. 시나리오는 끝날 수 있는 것이 아니다.
+
+**커서가 이것 하나는 아니다.** `AgentRollout` 도 사건에 붙고 다음 틱이 읽는 커서인데, **축이 달라 동시에 돌므로** 이 자리를 나눠 쓸 수 없어 `collect` 에 산다 ([upgrade.md](upgrade.md)). 여기서 다루는 것은 **topology 전환의 커서**다.
 
 ## phase 이름이 전환마다 겹친다
 
@@ -92,13 +143,13 @@ BlueGreen      Switch = green IP 로 1차 점프    Settle = 표준명으로 2�
 
 **그래서 `Transition` 이 커서에 들어간다.** 빼면 `Switch/Done` 하나로 둘을 구별할 수 없고, 재시작한 틱이 **다른 전환의 마무리를 이어서 한다.**
 
-## 전환이 바뀌면 커서를 해제하고 새로 연다
+## 전환이 바뀌면 앞을 끝내고 새로 연다
 
 `Transition` 이 다르면 **phase 순번을 비교할 수 없다.** 하나의 축이 아니기 때문이다.
 
 ```text
 BlueGreen/Settle/Done  →  WriterChange/Switch/Started
-                          후퇴가 아니다. 커서 해제 후 새 커서다
+                          후퇴가 아니다. 앞 전환을 끝내고 새 커서다
 ```
 
 그래서 후퇴 판정은 **같은 `Transition` 안에서만** 한다(아래).
@@ -189,14 +240,32 @@ type WriterCursor struct {
 }
 
 type BlueGreenCursor struct {
-    TargetWriter  string   // 1차 점프 대상 green writer 좌표
-    TargetReaders []string // 게시한 순서 그대로
+    // 이 커서가 어느 배포의 것인가. **진입할 때 박고 창 내내 안 바꾼다** (아래).
+    DeploymentIdentifier string
+
+    // **게시한 것은 여기 없다.** Published 의 Receipt 이 그 답이다 (아래).
+    TargetReaders []string // Settle 이 게시할 것. 아직 어느 Receipt 에도 없다
     TargetPort    int32
     JumpedIPs     []string // 인계 판정의 비교 대상 (bluegreen.md)
     OneShot       bool     // PAUSE 가 없는 경로인가
     Published     map[contract.Role]Receipt
 }
 ```
+
+## 커서가 배포 신원을 고정한다
+
+**진입할 때 한 번 박고 창 내내 안 바꾼다.** 관측은 계속 갱신되므로, 신원을 관측에서 매 틱 다시 읽으면 **전환 도중에 울타리가 바뀐다.**
+
+```text
+Switch 진입   그때의 DeploymentIdentifier 를 커서에 박는다
+창 도중       관측이 다른 배포 E 를 보고한다
+                 -> 커서의 것과 다르다.  이 창은 계속 D 의 것이다
+끝남          EndedAt 이 찍힌다.  신원은 종착 기록으로 남는다
+```
+
+**관측이 갈아타는 것과 창이 갈아타는 것은 다르다.** 배포 D 가 끝나고 E 가 곧바로 생기면 `CollectFacts.BlueGreen` 은 E 로 바뀐다([control.md](control.md)). 그때 커서가 그것을 따라가면 **D 를 마무리하던 중에 E 의 좌표로 게시한다.**
+
+**커서와 collect 는 답하는 것이 다르다.** 커서는 *"지금 내가 무엇을 마무리하고 있나"* 이고 collect 는 *"지금 무엇이 관측되나"* 다. 둘이 어긋나면 **커서가 이긴다** — 창을 닫는 것은 커서다.
 
 ## generation 은 역할마다 따로다
 
@@ -216,7 +285,20 @@ Settle/Started 커밋 -> ConfigMap 쓰기 전에 죽음
 
 **`JumpedIPs` 가 커서에 있는 이유**는 인계 확인이 *"1차 점프 때 게시했던 바로 그 IP"* 와 비교하기 때문이다. 목록이 흔들리면 무엇과 비교할지가 사라진다 ([bluegreen.md](bluegreen.md)).
 
-**`TargetReaders` 의 순서가 의미다.** `load_balance_hosts` 가 그 순서를 본다.
+**`TargetReaders` 의 순서를 그대로 든다.** 재생할 때 같은 바이트가 나와야 하기 때문이다 — 순서가 흔들리면 같은 내용에 새 generation 이 나간다.
+
+### 게시한 좌표를 커서가 또 들지 않는다
+
+이전 초안에는 `TargetWriter` 도 있었다. **`Published[writer].Hosts` 와 같은 값이다.**
+
+```text
+Receipt      게시 직전에 커밋된다.  재시작하면 "적힌 그대로 다시 쓴다" (위)
+TargetWriter 같은 좌표를 한 번 더 들고 있었다
+```
+
+**같은 사실이 두 자리면 어긋난다.** 재생은 `Receipt` 을 쓰는데 판정이 `TargetWriter` 를 보면, 한쪽만 고쳤을 때 **게시한 것과 판정 근거가 갈린다.**
+
+**`TargetReaders` 는 남는다.** `Switch` 에서 정하고 `Settle` 에서 게시하므로, 그 사이에는 **어느 `Receipt` 에도 없는 결정**이다 — 재시작하면 그것을 잃는다.
 
 ## 업그레이드는 커서를 갖지 않는다
 
@@ -308,7 +390,10 @@ var allowed = map[[2]at]bool{
 | 이름 | 잠그는 것 |
 |---|---|
 | `TestCursor_NoBackwardWithinTransition` | 같은 전환 안 `(Ord, Step)` 단조 |
-| `TestCursor_TransitionChangeReleasesFirst` | 전환이 바뀌면 해제 후 새 커서 |
+| `TestCursor_TransitionChangeReleasesFirst` | 전환이 바뀌면 끝내고 새 커서 |
+| `TestCursor_EndedCursorSurvives` | 끝나도 종착 기록이 남는다 |
+| `TestCursor_EndedIsNotInProgress` | `EndedAt` 이 있으면 진행 중으로 안 읽는다 |
+| `TestCursor_NewTransitionOverwritesRecord` | 기록은 마지막 하나다 |
 | `TestCursor_StartedRequiresPayload` | payload 없는 `Started` 를 거부 |
 | `TestCursor_PublishedPhaseCannotCancel` | `Publishes` 인 phase 는 지워지지 않는다 |
 | `TestCursor_OneStepPerTick` | 한 틱에 한 단계 |

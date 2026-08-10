@@ -1,6 +1,6 @@
 # 0007. RDS 호출은 중앙 워커의 토큰 버킷 하나로 통제한다
 
-날짜: 2026-07-29 · 상태: **범위 한정** — **immediate 라는 별도 경로 자체**를 [0020](0020-rds-immediate-is-asynchronous.md)이 없앴다. 동기 대기 · immediate 우선 · *"주기를 당기지 않는다"* 셋 다 대체됐다. **중앙 워커 하나와 전역 토큰 버킷은 유효하다**
+날짜: 2026-07-29 · 상태: **범위 한정** — **immediate 라는 별도 경로 자체**를 [0020](0020-rds-immediate-is-asynchronous.md)이 없앴고, **버킷 조항**(용량·burst·일괄 확보·거부)은 [0022](0022-rds-calls-are-rate-limited-not-budgeted.md)가 호출률 상한으로 대체했다. **중앙 워커 하나만 그대로다**
 
 ## 맥락
 

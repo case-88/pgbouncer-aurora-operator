@@ -38,8 +38,8 @@
 | [0003](0003-sql-discovery-is-writer-authority.md) | writer 권위는 SQL discovery다 | 유효 |
 | [0004](0004-workers-observe-tick-decides.md) | 관측은 별도 워커가, 판단은 self-scheduled 틱이 한다 | **범위 한정** — 0020 |
 | [0005](0005-no-evidence-no-action.md) | 근거가 없으면 판단하지 않는다 | 유효 |
-| [0006](0006-phase-is-a-transition-cursor.md) | 내구 상태는 전환 커서다 | 유효 |
-| [0007](0007-rds-central-worker-token-bucket.md) | RDS 호출은 중앙 워커의 토큰 버킷 하나로 통제한다 | **범위 한정** — 0020 |
+| [0006](0006-phase-is-a-transition-cursor.md) | 내구 상태는 전환 커서다 | **범위 한정** — 0023 |
+| [0007](0007-rds-central-worker-token-bucket.md) | RDS 호출은 중앙 워커의 토큰 버킷 하나로 통제한다 | **범위 한정** — 0020 · 0022 |
 | [0008](0008-control-boundary-is-a-signature.md) | control 경계는 산문이 아니라 시그니처다 | 유효 |
 | [0009](0009-reader-pool-is-never-empty.md) | reader 풀은 비지 않는다 | 유효 |
 | [0010](0010-ownership-is-declared-not-claimed.md) | CR과 operator의 짝은 선언한다, 경쟁하지 않는다 | 유효 |
@@ -54,3 +54,5 @@
 | [0019](0019-contract-mismatch-is-unblocked-by-upgrade-policy.md) | contract 불일치는 업그레이드 정책이 푼다 | 유효 |
 | [0020](0020-rds-immediate-is-asynchronous.md) | RDS immediate 은 비동기다 | **0021 이 대체** |
 | [0021](0021-rds-refresh-is-one-pipeline.md) | RDS 갱신은 파이프라인 하나다 | 유효 |
+| [0022](0022-rds-calls-are-rate-limited-not-budgeted.md) | RDS 호출은 예산이 아니라 호출률로 통제한다 | 유효 |
+| [0023](0023-ended-cursor-stays-as-the-record.md) | 끝난 커서는 지우지 않고 종착 기록으로 남는다 | 유효 |

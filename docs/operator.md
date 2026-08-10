@@ -117,11 +117,11 @@
 | `--rds-api-region` | SDK 기본 | 모든 RDS 호출의 리전 |
 | `--rds-api-interval` | 5m | periodic 벌크 describe 주기 |
 | `--rds-api-timeout` | 1.5s | 호출당 타임아웃 |
-| `--rds-api-per-second` | 10 | **토큰 버킷 충전율.** 주기든 당김이든 호출 1회당 1장 |
+| `--rds-api-per-second` | 10 | **describe 호출률 상한.** 주기든 당김이든 HTTP 왕복마다 센다 |
 
-버킷 용량은 충전율에서 유도한다(1~2초분). 별도 플래그를 두지 않는다 — 파라미터가 둘이면 상호작용을 설명해야 하고 아무도 튜닝하지 못한다 ([ADR 0007](decisions/0007-rds-central-worker-token-bucket.md)).
+**burst 를 허용하지 않는다.** 용량 플래그를 따로 두지 않는다 — 파라미터가 둘이면 상호작용을 설명해야 하고 아무도 튜닝하지 못한다 ([ADR 0022](decisions/0022-rds-calls-are-rate-limited-not-budgeted.md)).
 
-cluster·instance·bluegreen describe는 **한 주기에 한꺼번에** 돈다. 중간에 토큰이 떨어져 반쪽 스냅샷이 남는 것을 막기 위해 필요한 장수를 미리 확보한다.
+상한에 걸리면 **거부하지 않고 기다렸다 계속한다.** 회차가 조금 길어질 뿐 반쪽 스냅샷이 남지 않는다 — 페이지 수는 응답을 받아야 알기 때문에 미리 확보해 두는 것이 애초에 불가능하다.
 
 ---
 
@@ -147,6 +147,7 @@ cluster·instance·bluegreen describe는 **한 주기에 한꺼번에** 돈다. 
 | `--max-workers` | 관측 동시성을 조이면 프로브가 큐잉되고 감지가 늦어진다. 연결 계층에서는 감지 지연이 부하보다 비싸다. 자원 상한은 파드 리소스 제한으로 건다 |
 | `--rds-api-bluegreen-interval` | periodic 하나로 합쳤다 |
 | `--rds-api-immediate-per-second` | 갱신 경로가 하나뿐이라 나눌 것이 없다 |
+| `--writer-change-timeout` | **AWS 가 failover 소요를 사용자에게 묻지 않는다.** 실측 8.8~13.7s 를 30s 상수가 전부 덮는다 ([crd.md](crd.md)) |
 
 ---
 

@@ -135,7 +135,7 @@ Decide
   agent 이미지를 고치는 것도 완전한 Deployment·Pod 관측이 필요하다
 
 contract freeze 이고 계획이 agent 이미지를 바꾼다  ->  AgentImageOnly
-  승인된 campaign 만 여기 해당한다 (upgrade.md)
+  승인된 rollout 만 여기 해당한다 (upgrade.md)
 
 게시물 읽기가 불완전하거나 contract freeze   ->  Closed
 ```

@@ -114,7 +114,7 @@ hosts     := preserveExisting(ev.PublishedReaders, candidate) // 이미 게시�
 
 3멤버 이상에서는 읽기 쪽에도 걸린다. 돌아온 구 writer 가 `Settle` 에서 목록에 들어가려면 같은 게이트를 통과해야 한다.
 
-창은 `topologyPolicy.oldWriterWaitTimeout`(기본 **30초**)에 닫힌다 ([crd.md](crd.md)). 닫히면 두 주기 모두 원래대로 돌아간다.
+창은 `writerChangeTimeout`(**30초**)에 닫힌다. **내부 상수이고 CR 도 플래그도 아니다** — AWS 가 failover 소요를 사용자에게 묻지 않으므로 우리도 손잡이를 만들지 않는다 ([crd.md](crd.md)). 닫히면 두 주기 모두 원래대로 돌아간다.
 
 **가속은 이 CR에만 걸린다.** 다른 CR의 워커와 틱은 그대로다.
 
@@ -135,7 +135,7 @@ discovery가 확정한 writer가 직전에 게시된 writer와 다를 때 연다
 | `Switch/Started` | newWriter · oldWriter · 게시 generation | **writer ConfigMap 게시** | —                                         |
 | `Switch/Done`    | 수렴한 generation                        | 없음                      | 게시 generation에 대한 agent ack 수렴            |
 | `Settle/Started` | 스왑할 reader 목록 · 게시 generation         | **reader ConfigMap 게시** | —                                         |
-| `Settle/Done`    | 수렴한 generation                        | 없음                      | 게시 generation에 대한 ack 수렴 → **커서 해제**      |
+| `Settle/Done`    | 수렴한 generation                        | 없음                      | 게시 generation에 대한 ack 수렴 → **전환 종료(`EndedAt`)** |
 
 ### 메소드를 고른다
 
@@ -178,6 +178,8 @@ Decision.RefreshRDS = &RDSRefresh{After: <사라진 것을 관측한 시각>}
 **무엇을 물을지는 싣지 않는다.** 당겨진 회차도 주기와 똑같은 전체 그림을 만든다 — 구 writer 는 그 그림 안에 있다.
 
 **결과는 다음 틱의 조립이 읽는다** ([ADR 0021](decisions/0021-rds-refresh-is-one-pipeline.md)). 판정은 `LastSuccess.StartedAt > After` 인 그림만 자기 근거로 친다 ([evidence.md](evidence.md)).
+
+**성공 한 번으로 끝낸다.** 그 그림이 `available` 이면 하한을 밀어 다시 묻지 않는다 — 여기서 RDS 는 **최대 30초를 줄여 주는 가속**이지 창을 닫는 유일한 근거가 아니다. 너무 일찍 물어 삭제를 놓치면 **잘못 닫는 것이 아니라 원래대로 만료를 기다리는 것**이다 ([control.md](control.md)).
 
 #### 답이 무엇이든 창은 닫힌다 — 시각만 다르다
 
@@ -247,6 +249,8 @@ RDS Status 가 deleting   즉시 Settle 로 간다
 | `TestWriterChange_DeletedWriterClosesWindowEarly` | 삭제 확인이 만료를 앞당긴다. 결과는 만료 경로와 같다 |
 | `TestWriterChange_RefreshAfterIsDeletionObservedAt` | 하한이 단계 `Since` 가 아니라 사라진 것을 본 시각이다 |
 | `TestWriterChange_StaleRDSIsNotEvidence`          | 하한 전에 시작한 그림으로 닫지 않는다          |
+| `TestWriterChange_AvailableDoesNotReask`          | 성공 한 번을 받으면 같은 창에서 다시 안 묻는다   |
+| `TestWriterChange_ClosesByExpiryWhenWriterGone`   | 구 writer 가 안 돌아오면 30초 만료로 닫는다     |
 | `TestWriterChange_ExpiryClockSurvivesRestart`     | 만료 기준은 `Switch/Done`의 `since` |
 | `TestWriterChange_SecondFailoverReplacesCursor`   | 최신 사실이 이긴다                             |
 | `TestWriterChange_HoldsWhenEvidenceMissing`       | 커서를 유지한 채 아무것도 하지 않는다                  |

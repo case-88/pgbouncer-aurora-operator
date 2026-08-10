@@ -10,7 +10,7 @@
 
 ---
 
-# campaign 은 두 경로로만 시작한다
+# rollout 은 두 경로로만 시작한다
 
 ```text
 upgradeWindow 비어 있음   leader process startup 에서 한 번
@@ -18,17 +18,17 @@ upgradeWindow 있음        startup 에서는 점검만 하고 시작하지 않�
                           첫 cron 발생에서 시작한다
 ```
 
-> **failover · Blue/Green · reader 변경 · Pod/Deployment watch · health 변화 · 일반 reconcile · 스케줄러 틱은 campaign 을 시작하지 못한다.**
+> **failover · Blue/Green · reader 변경 · Pod/Deployment watch · health 변화 · 일반 reconcile · 스케줄러 틱은 rollout 을 시작하지 못한다.**
 
 이 목록이 길다는 것이 요점이다. **이미지 교체는 Pod 를 재시작시키므로**, 아무 이벤트나 그것을 시작할 수 있으면 토폴로지가 흔들릴 때마다 데이터플레인이 함께 흔들린다.
 
-**이미 승인된 campaign 의 수렴 관찰과 `Smart` 의 reader → writer 진행은 continuation 이지 새 시작이 아니다.**
+**이미 승인된 rollout 의 수렴 관찰과 `Smart` 의 reader → writer 진행은 continuation 이지 새 시작이 아니다.**
 
 ## 그래서 권한이 둘로 갈린다
 
 | | 무엇을 할 수 있나 |
 | --- | --- |
-| `Startup` | **실제로 campaign 을 시작한다** (`upgradeWindow` 가 없을 때) |
+| `Startup` | **실제로 rollout 을 시작한다** (`upgradeWindow` 가 없을 때) |
 | `StartupCheck` | image drift 와 contract 안전만 **보고한다.** 기존 Deployment 를 바꾸지 않는다 |
 
 ### 승인은 재시작을 넘어야 한다
@@ -37,13 +37,13 @@ upgradeWindow 있음        startup 에서는 점검만 하고 시작하지 않�
 
 ```text
 역할 하나만 새 이미지다
-   승인된 campaign 이 진행 중인가        ->  이어 간다
+   승인된 rollout 이 진행 중인가        ->  이어 간다
    누가 손으로 이미지를 바꾼 drift 인가   ->  건드리지 않는다.  `None` 처럼 둔다
 ```
 
 `StartupCheck` 에는 시작 권한이 없으므로([위](#그래서-권한이-둘로-갈린다)) 잘못 이어 가면 **창 밖에서 롤아웃이 돈다.**
 
-> **승인한 것을 `status.collect.approvedCampaign` 에 남긴다** — 이미지와 그때의 정책 둘이다 ([control.md](control.md)).
+> **승인한 것을 `status.collect.agentRollout` 에 남긴다** — 이미지와 그때의 정책 둘이다 ([control.md](control.md)).
 
 **읽는 경로도 그것 하나다.** 조립이 `status.collect` 를 `Snapshot.Collect` 로 복사하고([observe-assemble.md](observe-assemble.md)), 판정이 거기서 읽는다. **커서가 아니므로 `Snapshot.Cursor` 에는 없다.**
 
@@ -55,14 +55,14 @@ func reduceUpgrade(ev evidenceSet, prev CollectFacts, now time.Time) upgradePlan
 **쓰기는 이미지 patch 보다 먼저다.**
 
 ```text
-[커밋]  status.collect.approvedCampaign 쓰기
+[커밋]  status.collect.agentRollout 쓰기
 [적용]  Deployment 이미지 patch
 ```
 
 반대면 **patch 는 나갔는데 승인이 없는 상태**가 생기고, 재시작한 틱이 그것을 drift 로 읽는다.
 
 ```text
-approvedCampaign 이 있다   ->  그 이미지가 campaign 대상이다.  이어 간다
+agentRollout 이 있다   ->  그 이미지가 rollout 대상이다.  이어 간다
                               **진행도가 0이어도 그렇다** (아래)
 없다                      ->  drift 다.  다음 창까지 안 건드린다
 ```
@@ -70,21 +70,21 @@ approvedCampaign 이 있다   ->  그 이미지가 campaign 대상이다.  이�
 **승인 자체가 통행증이지 진행도가 아니다.**
 
 ```text
-approvedCampaign commit 성공
+agentRollout commit 성공
    -> 첫 Deployment patch 전에 죽는다
    -> 재시작.  두 역할 다 옛 이미지.  진행도 0
    -> "부분 이미지 == 승인 이미지" 로 판정하면 이것이 거짓이라 drift 로 읽는다
       승인해 놓고 아무도 안 이어받는다
 ```
 
-**그래서 승인이 있으면 그 이미지가 target 이다.** operator 의 leader 이미지가 그새 바뀌어도 **진행 중인 campaign 의 대상은 안 바뀐다** — 사용자가 `spec.agent.image` 를 명시적으로 고쳐야 기존 승인이 취소된다.
+**그래서 승인이 있으면 그 이미지가 target 이다.** operator 의 leader 이미지가 그새 바뀌어도 **진행 중인 rollout 의 대상은 안 바뀐다** — 사용자가 `spec.agent.image` 를 명시적으로 고쳐야 기존 승인이 취소된다.
 
-**정책도 함께 고정한다.** campaign 도중 `upgradePolicy` 가 `Smart` 에서 `Rollout` 으로 바뀌면 **어느 쪽으로 진행할지 알 수 없다** — 승인한 방식대로 끝낸다.
+**정책도 함께 고정한다.** rollout 도중 `upgradePolicy` 가 `Smart` 에서 `Rollout` 으로 바뀌면 **어느 쪽으로 진행할지 알 수 없다** — 승인한 방식대로 끝낸다.
 
-**campaign 이 수렴하면 지운다.** 남겨 두면 그 값이 영구 통행증이 된다.
+**rollout 이 수렴하면 지운다.** 남겨 두면 그 값이 영구 통행증이 된다.
 
 ```text
-전 역할이 승인 이미지로 수렴하고 Ready·ack 까지 확인  ->  approvedCampaign 을 비운다
+전 역할이 승인 이미지로 수렴하고 Ready·ack 까지 확인  ->  agentRollout 을 비운다
 
 비우지 않으면
    나중에 한 역할이 손으로 그 이미지로 바뀐다
@@ -93,7 +93,7 @@ approvedCampaign commit 성공
 
 **비운 뒤에 같은 이미지가 일부에서 보이면 그것은 drift 다.** 승인이 없으므로 다음 창까지 안 건드린다.
 
-**커서가 아니라 collect 인 이유는 수명이다.** campaign 은 커서를 갖지 않고([아래](#campaign-은-커서를-갖지-않는다)) 관측으로 복원하는데, **승인 사실만은 관측에 없다.**
+**`transition` 이 아니라 `collect` 인 이유는 축이다** ([아래](#rollout-커서는-transition-에-못-산다)). 진행도는 관측으로 복원하지만 **승인 사실과 그때의 조건은 관측에 없다.**
 
 **나중에 추가된 CR 은 synthetic startup 을 받지 않는다.** 받으면 CR 을 하나 만들 때마다 그 CR 의 agent 가 즉시 교체되고, 그것은 사용자가 요청한 적 없는 재시작이다.
 
@@ -193,7 +193,7 @@ operator 를 v2 로 롤아웃하는 중
 **넷을 무엇이 답하나.**
 
 ```text
-target 이미지    DeploymentFacts.AgentSidecarImage == ApprovedCampaign.Image
+target 이미지    DeploymentFacts.AgentSidecarImage == AgentRollout.Image
 최신 revision    ObservedGeneration == Generation  AND  UpdatedReplicas == DesiredReplicas
 healthy Pod      ReadyReplicas == DesiredReplicas
 정확한 ack       그 역할의 serving Pod 전부가 게시 generation 을 ack
@@ -217,9 +217,31 @@ writer 가 수렴 안 함   ->  거기서 멈춘다
 
 **writer 와 reader 의 이미지가 다른 채로 도는 구간이 생긴다.** 그 상태로도 서비스는 정상이다 — contract 교집합이 둘을 함께 보므로 **공통 dialect 로 말한다**([contract.md](contract.md)).
 
-## campaign 은 커서를 갖지 않는다
+## rollout 커서는 `transition` 에 못 산다
 
-진행 상태가 전부 관측에서 나온다 ([control-status.md](control-status.md)).
+**`AgentRollout` 은 커서다.** 사건에 붙고, 다음 틱이 읽어 판단에 쓰고, 수렴하면 지운다 — [control-status.md](control-status.md)가 정의한 커서의 성질 그대로다.
+
+그런데 `transition` 에 못 들어간다.
+
+```text
+transition   topology 전환 하나.  주도권이 하나라 동시에 둘이 안 열린다 (ADR 0015)
+rollout      워크로드 축.  failover 나 Blue/Green 과 **동시에 돈다**
+```
+
+**한 자리를 나눠 쓰면 둘 중 하나가 밀린다.** failover 중에는 승인을 못 들고 있게 되고, 그러면 재시작 뒤 rollout 이 통째로 사라진다.
+
+### 그래서 커서 규율은 어디까지 걸리나
+
+```text
+걸린다    게시(이미지 patch) 전에 커밋한다 — 승인 없이 바꾼 이미지는 회수할 근거가 없다
+          재시작이 이어받는다 — 승인이 남아 있으면 그 이미지와 정책으로 계속한다
+          끝나면 지운다 — 남기면 영구 통행증이 된다
+
+안 걸린다  후퇴 금지 · 단계 전진.  단계가 없다 — 어디까지 갔나는 관측이 답한다
+          EndedAt 종착 기록.  마지막 rollout 을 CR 에 남기지 않는다
+```
+
+**진행도만 관측에서 나온다.** 어느 역할까지 갔는지, 수렴했는지는 Deployment 와 Pod 이 답한다 — 그것까지 저장하면 **같은 사실이 두 자리**가 된다.
 
 ---
 
@@ -230,7 +252,7 @@ writer 가 수렴 안 함   ->  거기서 멈춘다
 관측된 이미지는 **연속성 사실일 뿐 쓰기 권한이 아니다.**
 
 ```text
-campaign 이 지금 고른 role 에만   명시적 이미지 쓰기 권한이 있다
+rollout 이 지금 고른 role 에만   명시적 이미지 쓰기 권한이 있다
 그 권한이 없는 role 의 이미지는   apply 가 현재 값을 보존한다
 ```
 
@@ -258,11 +280,11 @@ cron 파싱과 다음 발생 계산은 [runtime 대장 6번](concurrency.md)의 
 
 # freeze 와의 관계
 
-공통 contract 가 없어 [freeze](contract.md) 중이어도, **이미 승인된 campaign 은 대상 Deployment 의 agent 이미지만 patch 할 수 있다.**
+공통 contract 가 없어 [freeze](contract.md) 중이어도, **이미 승인된 rollout 은 대상 Deployment 의 agent 이미지만 patch 할 수 있다.**
 
 호환되지 않는 agent 를 교체하는 것이 freeze 를 벗어나는 유일한 길이기 때문이다.
 
-> **다만 contract 불일치가 새 campaign 을 시작시키지는 않는다.** 그러면 freeze 가 스스로를 푸는 장치가 되고, 그 경로는 승인을 거치지 않는다.
+> **다만 contract 불일치가 새 rollout 을 시작시키지는 않는다.** 그러면 freeze 가 스스로를 푸는 장치가 되고, 그 경로는 승인을 거치지 않는다.
 
 ---
 
@@ -285,11 +307,11 @@ cron 파싱과 다음 발생 계산은 [runtime 대장 6번](concurrency.md)의 
 | `TestUpgrade_PartialRolloutSurvives` | 첫 역할 patch 뒤 죽어도 이어 간다 |
 | `TestUpgrade_ClearHappensAfterConvergence` | 전 역할 수렴·ack 뒤에 승인을 지운다 |
 | `TestUpgrade_DriftAfterClearIsNotContinuation` | 지운 뒤 같은 이미지가 보여도 이어 가지 않는다 |
-| `TestUpgrade_PolicyIsPinnedToApproval` | campaign 도중 spec 정책이 바뀌어도 승인한 방식을 따른다 |
+| `TestUpgrade_PolicyIsPinnedToApproval` | rollout 도중 spec 정책이 바뀌어도 승인한 방식을 따른다 |
 | `TestUpgrade_TargetNeedsLatestRevisionLeader` | 옛 leader 가 되감지 못한다 |
 | `TestUpgrade_PinSurvivesReleaseChange` | pin 은 release 로 안 바뀐다 |
 | `TestUpgrade_SmartWaitsForAckNotReady` | Ready 만으로 writer 로 넘어가지 않는다 |
 | `TestUpgrade_ReconcilePreservesUnownedImage` | 권한 없는 role 의 이미지를 보존한다 |
 | `TestUpgrade_DriftIsNotContinuation` | 승인 기록이 없는 부분 이미지를 이어 가지 않는다 |
 | `TestUpgrade_BadCronIsRecordedNotRetried` | 초당 한 번 파싱 실패하지 않는다 |
-| `TestUpgrade_FreezeAllowsApprovedCampaignOnly` | 불일치가 새 campaign 을 만들지 않는다 |
+| `TestUpgrade_FreezeAllowsApprovedRolloutOnly` | 불일치가 새 rollout 을 만들지 않는다 |

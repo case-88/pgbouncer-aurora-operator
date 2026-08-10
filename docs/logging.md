@@ -99,7 +99,7 @@ level=info cr=ns/db transition=BlueGreen phase=Switch step=Started
 | `pgba_worker_count` | gauge | `cr` `kind` | 계획과 실행이 맞는가 |
 | `pgba_publish_total` | counter | `cr` `role` `outcome` | 게시가 성공하는가 |
 | `pgba_transition_duration_seconds` | histogram | `cr` `transition` | 전환이 얼마나 걸리나 |
-| `pgba_rds_call_total` | counter | `outcome` | 토큰 예산이 모자라는가 |
+| `pgba_rds_call_total` | counter | `outcome` | 실패가 반복되는가 |
 | `pgba_agent_ack_lag_seconds` | gauge | `cr` `role` | agent 가 따라오는가 |
 
 ## `tick_interval` 이 `tick_duration` 과 별개인 이유

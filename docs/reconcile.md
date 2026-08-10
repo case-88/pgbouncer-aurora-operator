@@ -139,6 +139,25 @@ trackedUIDs map[CRKey]types.UID
 
 정리할 때 **기록된 UID 와 지금 보이는 UID 를 비교한다.** 다르면 이전 것을 통째로 버린다 — 커서도 캐시도 코디네이터도.
 
+# RDS 등록은 붙일 때 먼저, 뗄 때도 먼저다
+
+RDS 워커는 전역 하나라 코디네이터 밖에 있다([observe-rds.md](observe-rds.md)). 그래서 **등록과 해제를 이 순서가 직접 부른다.**
+
+```text
+CR 을 잡았거나 spec 이 바뀜
+    RDSWorker.Register(cr, reg)      멱등 upsert.  내용이 같으면 아무 일도 없다
+
+CR 삭제 · UID 교체 · 소유권 상실
+    RDSWorker.Unregister(cr)         ← 먼저
+    Coordinator 정리 · 캐시 삭제       ← 그 다음
+```
+
+**`Unregister` 가 캐시 삭제보다 먼저여야 한다.** 반대로 하면 아직 `managed` 에 남아 있는 CR 몫을 도는 회차가 **방금 지운 슬롯을 다시 만든다** ([observe-cache.md](observe-cache.md)).
+
+**`Register` 가 `Sync` 보다 먼저인 이유**는 다르다. RDS 는 주기가 5분이라 늦게 붙으면 그만큼 사실이 늦고, `Register` 자체가 첫 회차를 깨우기 때문이다.
+
+**멱등이라 매 틱 불러도 된다.** 등록 내용이 같으면 세대가 오르지 않으므로 도는 회차의 결과가 버려지지 않는다 ([observe-rds.md](observe-rds.md)).
+
 **`CRKey` 에 UID 를 넣지 않는다.** 넣으면 모든 키가 길어지고 로그가 안 읽힌다. **이 맵 하나가 교체를 감지하는 유일한 자리**다.
 
 ---
@@ -161,6 +180,8 @@ trackedUIDs map[CRKey]types.UID
 | `TestTick_DecideCalledOnce` | RDS 결과로 재실행하지 않는다 |
 | `TestTick_RefreshCarriesAfter` | 당김 요청이 하한을 함께 싣는다 |
 | `TestTick_RefreshAfterCommit` | 커밋 못 한 판단으로 안 당긴다 |
+| `TestTick_UnregisterBeforeCacheDrop` | 지운 슬롯이 되살아나지 않는다 |
+| `TestTick_RegisterIsIdempotentPerTick` | 매 틱 등록해도 도는 회차를 안 버린다 |
 | `TestTick_IntervalComesFromDecision` | runtime 이 간격을 안 고른다 |
 | `TestTick_OneCRNeverRunsTwice` | 틱과 watch 가 같은 CR 을 동시에 안 돈다 |
 | `TestTick_SameNameNewUIDDropsEverything` | 교체된 CR 이 이전 커서를 물려받지 않는다 |

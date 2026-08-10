@@ -141,7 +141,7 @@ CRD 표면             AZ 별 워크로드를 어떻게 선언하나
 
 ```text
 AZ 로 목록을 줄인다   ->  그 AZ 가 비면 풀이 빈다.  I-11 과 부딪힌다
-순서만 바꾼다        ->  load_balance_hosts 설정과 하는 일이 겹친다
+순서만 바꾼다        ->  round-robin 고정이라 순서로는 아무것도 못 바꾼다
 ```
 
 **둘 다 "무엇을 PgBouncer 에게 맡기고 무엇을 우리가 정하나" 라는 한 질문이다.** 지금 이 operator 의 backend 는 PgBouncer 가 고르고 우리는 목록과 순서만 준다 — 그 경계를 어디까지 옮길지가 이 기능의 설계 핵심이다.
@@ -155,8 +155,10 @@ AZ 로 목록을 줄인다   ->  그 AZ 가 비면 풀이 빈다.  I-11 과 부�
 ```text
 AZ 를 모르는 멤버가 보인다   ->  Refresh(cr, FirstSeenAt).  그 멤버의 편입만 미룬다
 StartedAt > FirstSeenAt     ->  그 그림의 AZ 를 쓴다.  해당 벌에 넣는다
-그 그림에도 AZ 가 없다        ->  계속 미룬다.  다음 회차를 본다
+그 그림에도 AZ 가 없다        ->  하한을 그 StartedAt 으로 밀고 다시 요구한다
 ```
+
+**하한을 밀지 않으면 한 번으로 끝난다.** 새 인스턴스가 RDS 인벤토리에 아직 안 올라온 사이에 회차가 돌면 그 하한은 만족돼 버리고, 이후 요청이 전부 noop 이 되어 **주기 5분을 기다린다.**
 
 **미루는 것은 그 멤버뿐이다.** 나머지 목록은 평소대로 게시되고 틱도 멈추지 않는다 — 전진을 기다리는 것이 아니라서 커서가 필요 없는 것이다.
 
@@ -182,4 +184,6 @@ StartedAt > FirstSeenAt     ->  그 그림의 AZ 를 쓴다.  해당 벌에 넣�
 | `TestReader_AllReadersGoneFallsBackToWriter` | 마지막 줄 |
 | `TestReader_LastHostSurvivesUnhealthyGate` | I-11이 게이트를 이긴다 |
 | `TestReader_ScenarioDoesNotRunDuringWindow` | 창 중에는 이 시나리오가 안 돈다 |
-| `TestReader_ListSkipsShrinkDuringWindow` | 그때 `readerList` 는 축소를 적용하지 않는다 |
+| `TestReader_ListIgnoresPublishedDuringWindow` | `readerList` 는 축소 금지를 모른다 — 그건 `preserveExisting` 일이다 |
+| `TestReader_OrderIsDeterministic` | 같은 사실이면 같은 순서가 나온다 |
+| `TestReader_PreserveKeepsPublishedOrder` | 기존 순서 유지 · 새것만 뒤 · 중복 없음 |

@@ -12,6 +12,84 @@
 
 ---
 
+## CR 하나의 모습
+
+**정본은 `api/v1alpha1/types.go` 다**(위). 여기 있는 것은 **갈래가 어떻게 맞물리는지 보이는 최소 예시**이고, 값은 전부 실제 필드와 기본값이다.
+
+```yaml
+apiVersion: pgbouncer.imweb.io/v1alpha1
+kind: PgBouncerAurora
+metadata:
+  name: orders
+  namespace: db
+spec:
+  operatorID: prod                      # 비어 있어도 값이다 (ADR 0010)
+
+  secrets:
+    manager: orders-manager             # operator 가 admin 콘솔에 쓸 계정
+    user: orders-user                   # PgBouncer 가 백엔드에 붙을 계정
+
+  discovery:
+    clusterName: orders-aurora
+    endpointDomain: cluster-abc.ap-northeast-2.rds.amazonaws.com
+    port: 5432
+    database: postgres
+    sslMode: verify-full
+
+  agent:
+    image: ghcr.io/imweb/pgbouncer-agent:v0.3.0
+    logFormat: plain                    # plain | json
+    upgradePolicy: rollout              # none | rollout | smart
+    upgradeWindow: "0 3 * * *"          # 없으면 기동 때만 (upgrade.md)
+    selfResumeAfter: 1m                 # switchResumeTimeout 보다 커야 한다 (CEL)
+    podReclaimTimeout: 5m               # 넘기면 Pod 를 지운다. 파괴적이라 길다
+
+  pgbouncer:
+    image: ghcr.io/imweb/pgbouncer:1.24
+    replicas: 2                         # 공통. 역할이 덮을 수 있다
+    config:
+      pgbouncer:
+        pool_mode: transaction
+        listen_port: "6432"
+      databases:
+        "*": {}                         # host/port 는 control 이 주입한다
+      users: {}
+    writer:
+      replicas: 2
+    reader:
+      replicas: 4                       # 역할 override 는 다른 것만 적는다
+
+  services:
+    writer:
+      type: ClusterIP
+      port: 6432
+    reader:
+      type: ClusterIP
+      port: 6432
+
+  topologyPolicy:
+    unhealthyThreshold: 3               # 횟수 x 지속을 AND 로 묶는다 (gates.md)
+    unhealthyAfter: 5s
+    healthyThreshold: 2
+    healthyAfter: 5s
+    missingThreshold: 3
+    missingAfter: 30s
+    writerIsAlsoReader: false           # 풀이 비면 이 값과 무관하게 writer 를 넣는다
+    dropOldWriterConnections: false     # failover 는 기본 끊지 않음
+    bluegreen:
+      enabled: true
+      switchTimeout: 2m
+      switchResumeTimeout: 30s
+      dropBlueConnections: true         # 비우면 켜진 값이라 포인터다
+      suspendBlueWriteConnections: true
+```
+
+**`pgbouncer` 아래 워크로드 필드는 인라인이다.** 위 예시에는 `replicas` 만 보이지만 `nodeSelector`·`affinity`·`tolerations`·`volumes`·`sidecars`·`podDisruptionBudget` 등 Deployment/Pod 표면이 그 자리에 그대로 온다(아래 *"워크로드 표면은 전부가 아니다"*).
+
+**`writer`·`reader` override 는 실제로 달라야 하는 것만 적는다.** 병합 순서는 **공통 → 역할**이다.
+
+---
+
 ## 갈래와 그것이 답하는 질문
 
 | 갈래 | 답하는 질문 |
@@ -65,15 +143,26 @@ health는 backend 목록에 넣고 빼는 것을, missing은 프로브 타겟으
 
 **`pool_mode`는 보지 않는다.** 조작을 가르는 것은 이 두 축뿐이고, control이 pgbouncer 설정을 해석하는 일은 없다.
 
-### 전환 예산은 셋이다
+### 전환 예산은 둘만 CR 이다
 
 | 필드 | 어디 | 기본 | 무엇의 상한인가 |
 |---|---|---|---|
-| `oldWriterWaitTimeout` | `topologyPolicy` | `30s` | failover 창 — 구 writer 가 돌아오기를 기다리는 시간 ([writer.md](writer.md)) |
 | `bluegreen.switchTimeout` | `topologyPolicy.bluegreen` | `2m` | Blue/Green 창 전체 ([bluegreen.md](bluegreen.md)) |
 | `bluegreen.switchResumeTimeout` | `topologyPolicy.bluegreen` | `30s` | `PAUSE` 부터 `RESUME` 까지 |
 
-**셋 다 플래그가 아니라 CR 인 이유는 클러스터마다 다르기 때문이다.** 스위치 소요는 워크로드마다 다르고 Aurora 콘솔에서도 스위치마다 지정한다. 구 writer 의 강등 재시작도 인스턴스 클래스에 따라 다르다(실측 8.8\~13.7s).
+**둘이 플래그가 아니라 CR 인 이유는 클러스터마다 다르기 때문이다.** 스위치 소요는 워크로드마다 다르고 **Aurora 콘솔이 스위치마다 지정하게 한다** — 사용자가 이미 그 값을 정하는 세계다.
+
+### failover 창은 손잡이가 아니다
+
+`writerChangeTimeout` **`30s` 는 내부 상수다.** CR 필드도 플래그도 아니다 ([writer.md](writer.md)).
+
+**Blue/Green 과 대칭이 아닌 이유가 여기 있다.** 스위치오버는 **AWS 가 사용자에게 시간을 묻지만**, failover 는 묻지 않는다 — Aurora 가 알아서 하고 사용자가 정할 값이 없다. 우리가 손잡이를 만들면 **AWS 에 없는 축을 발명하는 것**이다.
+
+**실측이 그 판단을 받친다.** 구 writer 의 강등 재시작은 인스턴스 클래스에 따라 **8.8\~13.7s** 이고, `30s` 는 그 최악의 두 배가 넘는다. 한 값이 관측된 범위를 전부 덮으므로 **튜닝할 것이 없다.**
+
+**짧게 고칠 수 있게 두면 손해만 난다.** 창을 일찍 닫으면 돌아올 구 writer 를 기다리지 않고 reader 목록을 확정한다 — 얻는 것은 없고 잃는 것만 있는 방향이다.
+
+**틀렸다는 신호**는 만료가 상시로 관측되는 것이다. 그때는 값을 노출할 것이 아니라 **왜 구 writer 가 30초 안에 안 돌아오는지**를 먼저 본다.
 
 `agent` 갈래에 하나 더 있다.
 
@@ -83,9 +172,9 @@ health는 backend 목록에 넣고 빼는 것을, missing은 프로브 타겟으
 
 **이것만 유독 긴 이유는 파괴적이기 때문이다.** 넘기면 Pod 를 지운다. `switchResumeTimeout`(30s) 보다 훨씬 길어야 **정상 전환 중에 멀쩡한 Pod 를 죽이지 않는다** — suspend 세대의 ack 는 수렴이므로 여기 걸리지 않지만, 느린 `PAUSE` 가 겹치면 시계가 그만큼 밀린다.
 
-**`oldWriterWaitTimeout` 이 만료돼도 실패가 아니다.** 구 writer 를 기다리는 것을 포기하고 정상 상태로 돌아가는 것이며, reader 목록에서 새 writer 만 뺀다 ([writer.md](writer.md)).
+**`writerChangeTimeout` 이 만료돼도 실패가 아니다.** 구 writer 를 기다리는 것을 포기하고 정상 상태로 돌아가는 것이며, reader 목록에서 새 writer 만 뺀다 ([writer.md](writer.md)).
 
-**agent 쪽에 별도 예산을 두지 않는다.** `PAUSE`부터 `RESUME`까지의 상한도 위 셋에서 나온다 — 예산이 넷이면 어느 쪽이 먼저 터지는지가 설정에 좌우된다.
+**agent 쪽에 별도 예산을 두지 않는다.** `PAUSE`부터 `RESUME`까지의 상한도 위 값들에서 나온다 — 예산이 하나 더 늘면 어느 쪽이 먼저 터지는지가 설정에 좌우된다.
 
 ---
 
@@ -195,12 +284,14 @@ Helm은 `crds/` 디렉터리를 create로 설치하므로 그대로 동작한다
 
 | | 판단 입력 | 무엇이 들어가나 | 언제 쓰나 |
 |---|---|---|---|
-| `transition` | ✅ | **진행 중인 전환 하나**의 커서 ([control-status.md](control-status.md)) | 단계가 전진할 때만 |
+| `transition` | ✅ | **전환 하나**의 커서. 끝나도 남아 **종착 기록**이 된다 ([control-status.md](control-status.md)) | 단계가 전진할 때 · 끝날 때 |
 | `collect` | ✅ | 다시 얻기 느려 기억해 두는 관측 | 값이 바뀔 때만 |
 | `report` | ❌ | 보고 — `ReportFacts` (아래) | 값이 바뀔 때만 |
 | `conditions` | ❌ | 표준 조건 배열 | 전이할 때만 |
 
-**`upgrade` 를 따로 두지 않는다.** agent 업그레이드는 **커서를 갖지 않는다** — 목표 이미지·진행 역할·수렴 여부가 전부 관측에서 나온다 ([control-status.md](control-status.md)).
+**`upgrade` 를 따로 두지 않는다.** agent 업그레이드에는 **`transition` 커서가 없다** — `transition` 은 topology 전환 하나만 가리키고([ADR 0015](decisions/0015-judgment-has-a-priority.md)) 업그레이드는 그것과 **다른 축이라 동시에 돈다.** 한 자리를 나눠 쓸 수 없다.
+
+**대신 `collect.agentRollout` 이 그 일을 한다.** *"관측만으로 복원된다"* 는 사실이 아니다 — 승인 시점의 정책과 이미지 핀은 **관측으로 되살릴 수 없어서** 저장하는 것이고, 저장한다는 것이 곧 커서다 ([control-status.md](control-status.md)).
 
 **`report`는 control이 읽지 않는다.** 조립이 이것을 `Snapshot`에 넣지 않으므로 control은 볼 방법이 없다(E1). 이름이 그 사실을 미리 알려 준다(E3).
 
@@ -212,10 +303,15 @@ transition:
   phase: Switch
   step: Started              # Started | Done
   since: <시각>               # 이 단계에 들어온 시각. 만료 계산의 기준
+  openedAt: <시각>            # 이 전환이 열린 시각
+  endedAt: <시각>             # 없으면 진행 중. 있으면 종착 기록이다
+  exit: Timeout              # 없거나 Timeout | Failed. 어느 길로 갔나
   payload: {...}             # 재시작 후 같은 명령을 재생하는 데 필요한 것
 ```
 
-**전환이 없으면 `transition` 자체가 없다.** 그리고 **동시에 둘이 열리지 않는다** — 주도권이 하나이므로 커서도 하나다 ([ADR 0015](decisions/0015-judgment-has-a-priority.md)).
+**`transition` 이 아예 없으면 이 CR 이 전환을 한 번도 안 겪은 것이다.** 끝났다고 지우지 않는다 — 지우면 *"어젯밤 failover 가 있었나"* 를 CR 로 답할 수 없다 ([control-status.md](control-status.md)).
+
+**동시에 둘이 열리지 않는다** — 주도권이 하나이므로 커서도 하나다 ([ADR 0015](decisions/0015-judgment-has-a-priority.md)). 새 전환이 열리면 앞 기록을 덮는다.
 
 ### `collect` 가 담는 것
 
@@ -224,8 +320,8 @@ collect:
   blueGreen:                          # 지금 보고 있는 배포. 없으면 이 키가 없다
     deploymentIdentifier: bgd-xxxx    # 이 값이 울타리다
     targetMembers: [...]              # green 멤버 목록
-  lastCompletedDeployment: bgd-yyyy   # 이미 끝낸 것. 위와 다른 뜻이다 (아래)
-  approvedCampaign:                   # 승인된 agent campaign ([upgrade.md](upgrade.md))
+  lastDeployment: bgd-yyyy   # 이미 끝낸 것. 위와 다른 뜻이다 (아래)
+  agentRollout:                   # 승인된 agent rollout ([upgrade.md](upgrade.md))
     image: ghcr.io/...:v2
     policy: Smart                     # 승인 시점의 정책. 도중에 spec 이 바뀌어도 이것을 따른다
 ```
@@ -236,9 +332,9 @@ collect:
 
 **`deploymentIdentifier` 로 울타리를 친다** — 이전 배포의 좌표를 이번 전환에 쓰지 않는다. **그래서 `targetMembers` 와 한 덩어리여야 한다** — 따로 두면 목록만 남고 어느 배포 것인지 모르는 상태가 생긴다.
 
-**`lastCompletedDeployment` 는 울타리가 아니다.** *"이 배포는 이미 끝냈다"* 를 답할 뿐이라 **지금 모으고 있는 목록에 울타리를 칠 수 없다** ([state.md](state.md)). 그래서 `blueGreen` 밖에 있다.
+**`lastDeployment` 는 울타리가 아니다.** *"이 배포는 이미 끝냈다"* 를 답할 뿐이라 **지금 모으고 있는 목록에 울타리를 칠 수 없다** ([state.md](state.md)). 그래서 `blueGreen` 밖에 있다.
 
-**`approvedCampaign` 은 campaign 이 수렴하면 지운다.** 남겨 두면 나중에 누가 손으로 그 이미지로 바꿨을 때 **끝난 campaign 의 연장으로 오판한다** ([upgrade.md](upgrade.md)).
+**`agentRollout` 은 rollout 이 수렴하면 지운다.** 남겨 두면 나중에 누가 손으로 그 이미지로 바꿨을 때 **끝난 rollout 의 연장으로 오판한다** ([upgrade.md](upgrade.md)).
 
 **진행도는 여기 없다.** 어느 역할까지 갔는지는 Deployment 의 이미지를 보면 알 수 있으므로 관측으로 복원한다.
 
