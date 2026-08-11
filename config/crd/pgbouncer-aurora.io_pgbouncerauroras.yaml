@@ -42,7 +42,7 @@ spec:
                 PgBouncerAuroraSpec 은 원하는 상태다.
 
                 모든 CR 에 같은 값인 주기·타임아웃·동시성은 여기 없다. 그것들은 operator
-                플래그다 — 클러스터마다 다른 값만 CR 필드다. docs/spec/operator.md
+                플래그다 — 클러스터마다 다른 값만 CR 필드다. docs/operator.md
               properties:
                 agent:
                   description: |-
@@ -69,9 +69,14 @@ spec:
                         - json
                       type: string
                     podReclaimTimeout:
+                      default: 5m
                       description: |-
                         PodReclaimTimeout 은 agent 가 지시에 응답하지 않을 때 operator 가
                         Pod 를 회수하는 상한이다.
+
+                        유독 긴 이유는 파괴적이기 때문이다 — 넘기면 Pod 를 지운다.
+                        bluegreen.switchResumeTimeout(30s) 보다 훨씬 길어야 정상 전환 중에
+                        멀쩡한 Pod 를 죽이지 않는다. docs/crd.md
                       type: string
                     resources:
                       description: ResourceRequirements describes the compute resource requirements.
@@ -144,7 +149,7 @@ spec:
                         agent 가 topology 를 판단하는 것이 아니다. 자기가 걸어 놓은 것을
                         스스로 되돌리는 로컬 안전장치이며 host 를 고르지 않는다.
                         반드시 bluegreen.switchResumeTimeout 보다 커야 한다 — 작으면 정상
-                        전환 중에 발동해 검증 전 트래픽을 흘려보낸다. docs/spec/agent.md
+                        전환 중에 발동해 검증 전 트래픽을 흘려보낸다. docs/agent.md
                       type: string
                     upgradePolicy:
                       default: rollout
@@ -5282,7 +5287,7 @@ spec:
                 topologyPolicy:
                   description: |-
                     TopologyPolicySpec 은 사용자가 조절하는 health 게이트와 topology 옵션이다.
-                    docs/spec/evidence.md
+                    docs/evidence.md
                   properties:
                     bluegreen:
                       description: |-
@@ -5327,7 +5332,7 @@ spec:
                             계속 멈춰 있으면 pgbouncer query_wait_timeout 에 걸려 어차피 오류가
                             되고 그때는 회복 경로도 없다. 실측 green 개방이 +11.2s 다.
                             agent.selfResumeAfter 는 반드시 이 값보다 커야 한다 — 작으면 정상
-                            전환 중에 agent 가 스스로 풀어 버린다. docs/spec/agent.md
+                            전환 중에 agent 가 스스로 풀어 버린다. docs/agent.md
                           type: string
                         switchTimeout:
                           default: 2m
@@ -5341,7 +5346,7 @@ spec:
                             유일한 장치다. 진행 중임을 관측한 동안에만 연장된다.
 
                             AWS JDBC/Python wrapper 가 기본 3분을 쓴다.
-                            docs/scenarios/bluegreen.md
+                            docs/bluegreen.md
                           type: string
                       type: object
                     dropOldWriterConnections:
@@ -5412,7 +5417,7 @@ spec:
             status:
               description: |-
                 PgBouncerAuroraStatus 는 네 갈래로 나뉜다. 가르는 기준은 "판단에 쓰이는가"
-                이고, 그것이 이름에서 읽혀야 한다. docs/spec/crd.md
+                이고, 그것이 이름에서 읽혀야 한다. docs/crd.md
 
                 transition·upgrade(진행 중인 커서)와 collect(기억해 둔 관측), report(보고
                 전용)는 각각 그 필드를 채우는 배치에서 더해진다. 소비자 없는 필드를 미리
