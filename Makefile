@@ -3,8 +3,8 @@
 .PHONY: generate
 generate: ## deepcopy 와 CRD 매니페스트를 다시 만든다
 	go tool controller-gen object:headerFile=/dev/null paths=./api/...
-	go tool controller-gen crd paths=./api/... output:crd:dir=config/crd
-	go run ./hack/trimcrd config/crd/pgbouncer-aurora.io_pgbouncerauroras.yaml
+	go tool controller-gen crd paths=./api/... output:crd:dir=deploy
+	go run ./hack/trimcrd deploy/pgbouncer-aurora.io_pgbouncerauroras.yaml && mv deploy/pgbouncer-aurora.io_pgbouncerauroras.yaml deploy/crd.yaml
 
 .PHONY: test
 test:

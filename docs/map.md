@@ -175,8 +175,24 @@ CR status 만 읽는다. **판정하지 않는다.**
 | `cmd/manager/main.go` *(예정)* | operator 진입점 — 플래그를 읽고 manager 를 띄운다 | [operator.md](operator.md) |
 | `cmd/agent/main.go` *(예정)* | agent 진입점 — `--init` 이면 한 번 렌더하고 끝, 아니면 사이드카 | [agent.md](agent.md) |
 | `hack/trimcrd/main.go` | 생성된 CRD에서 워크로드 description 제거 | [crd.md](crd.md) |
-| `config/crd/` | 생성물. 손으로 고치지 않는다 | — |
+| `deploy/` | 설치 매니페스트. **한 겹이다**(아래) | [rbac.md](rbac.md) · [crd.md](crd.md) |
 | `test/live/` | 실제 Aurora·k8s 하네스와 기록 | [ADR 0016](decisions/0016-recorded-not-authored-fakes.md) |
+
+### `deploy/` 는 한 겹이다
+
+> **`deploy/` 아래에 디렉터리를 만들지 않는다.** 파일만 둔다.
+
+```text
+deploy/crd.yaml              생성물. 손으로 고치지 않는다 (crd.md)
+deploy/rbac.yaml             ServiceAccount · Role · Binding 둘 (rbac.md)
+deploy/manager.yaml          operator Deployment
+```
+
+**kubebuilder 기본은 `config/{crd,rbac,manager,default}` 로 나누고 kustomize base/overlay 를 얹는다.** 그것을 안 따르는 이유는 **얹을 overlay 가 없기 때문**이다 — 이 operator 의 설치 변형은 `--watch-namespace` 하나이고, 그것은 매니페스트 구조가 아니라 **플래그**다 ([operator.md](operator.md)).
+
+**한 겹이면 `kubectl apply -f deploy/` 가 그대로 된다.** 겹이 생기면 `-R` 이 필요해지고, 그때부터 *"무엇이 base 이고 무엇이 overlay 인가"* 를 설명해야 한다.
+
+**파일 이름이 곧 그 파일의 전부다.** 나눌 만큼 커지면 그것은 디렉터리를 팔 신호가 아니라 **설치 표면이 늘었다는 신호**이고, 먼저 그것을 의심한다.
 
 **`cmd/` 는 파일 하나씩으로 둔다.** 나눌 것이 없어서다 — 플래그 파싱은 `internal/config`, 배선은 `internal/runtime` 과 `internal/agent` 가 갖는다. `main` 에 로직이 생기면 그것이 나눌 신호가 아니라 **잘못된 자리에 놓였다는 신호**다.
 

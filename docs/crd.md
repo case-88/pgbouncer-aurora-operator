@@ -252,8 +252,10 @@ server-side field validation이 `kubectl apply`에서 에러를 내 주지만(k8
 워크로드 표면을 전부 노출하므로 생성된 CRD가 크다. **`kubectl apply -f`는 실패한다** — client-side apply가 `last-applied-configuration` annotation에 원본을 통째로 넣는데, 그 상한이 262144 bytes다.
 
 ```bash
-kubectl apply --server-side -f config/crd/
+kubectl apply --server-side -f deploy/
 ```
+
+**`deploy/` 는 한 겹이라 `-R` 이 필요 없다** ([map.md](map.md)).
 
 Helm은 `crds/` 디렉터리를 create로 설치하므로 그대로 동작한다.
 
