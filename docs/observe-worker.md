@@ -201,7 +201,7 @@ type Conn interface {
 
 ```text
 TLS      TLSMode -> pgx 의 sslmode.  CA 는 PGSSLROOTCERT 로 준다
-자격     AuthRef -> 마운트된 Secret 에서 읽어 붙인다
+자격     AuthRef -> 그 Secret 을 API 로 읽어 붙인다 ([rbac.md](rbac.md))
 타임아웃  --postgres-timeout 을 ctx 와 드라이버 양쪽에 건다 (아래)
 ```
 

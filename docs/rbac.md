@@ -34,25 +34,35 @@ operator        manager Deployment 가 쓴다.  판정하고 게시한다
 | `poddisruptionbudgets` | `get` `list` `watch` `create` `update` `patch` | 선택 필드가 있을 때만 만든다 |
 | `pods` | `get` `list` `watch` | ack · 이미지 · Ready ([observe-kube.md](observe-kube.md)) |
 | `pods` | `delete` | **회수 하나뿐이다** ([upgrade.md](upgrade.md)) |
+| `secrets` | `get` `list` `watch` | **관측 연결의 자격** ([observe-worker.md](observe-worker.md)). 아래 |
 | `events` | `create` `patch` | 운영자에게 보이는 사건 ([logging.md](logging.md)) |
 | `leases` | `get` `list` `watch` `create` `update` | leader election |
 
 **`delete` 가 `pods` 에만 있다.** Deployment·Service·ConfigMap 은 **지우지 않는다** — CR 이 사라지면 ownerReference 로 garbage collector 가 지운다. 우리가 `delete` 를 들면 **버그 하나가 데이터플레인을 지울 수 있다.**
 
-**`secrets` 가 없다.** 아래를 보라.
-
 **`create` 가 `pods` 에 없다.** Pod 는 Deployment 가 만든다. 우리가 만들면 그것은 롤아웃 밖의 Pod 이고 아무도 관리하지 않는다.
 
-## Secret 을 API 로 읽지 않는다
+## `secrets` 는 읽되 나르지 않는다
 
-**operator 가 Secret 을 읽어 ConfigMap 에 적으면 그것이 곧 비밀 유출이다** ([agent-config.md](agent-config.md)). `AuthRef` 가 값이 아니라 **위치**만 드는 것도([control.md](control.md)) 같은 이유다 — 값을 담으면 `Snapshot` 과 로그와 status 로 번진다.
+**둘은 다른 일이다.**
+
+```text
+읽는다   CR 이 가리킨 manager Secret 에서 계정을 꺼내 **우리 연결을 연다**
+나른다   그 값을 게시물에 적어 남에게 넘긴다   <- 이것을 안 한다
+```
+
+[agent-config.md](agent-config.md)가 금지하는 것은 **뒤쪽**이다 — operator 가 INI 를 렌더하면 `admin_users` 를 쓰려고 Secret 값을 **ConfigMap 에 적게 되고**, 그것이 비밀을 평문 자원으로 옮기는 것이다. 그래서 렌더를 agent 가 한다.
+
+**앞쪽은 막을 이유가 없다.** discovery·monitor·Blue/Green 메타데이터가 전부 SQL 이라 **자격 없이는 아무것도 관측하지 못한다.** 그리고 CR 마다 다른 Secret 을 가리키므로([crd.md](crd.md)의 `secrets`) **API 로 읽는 것 말고 방법이 없다** — 마운트는 Pod 기동 시점에 고정이라 CR 이 늘 때마다 operator 재기동이 된다.
+
+**값은 연결에서 끝난다.** `AuthRef` 가 값이 아니라 **위치**만 드는 것이 그 강제다([control.md](control.md)) — 값을 담으면 `Snapshot` 과 로그와 status 로 번진다.
 
 ```text
 데이터플레인   Secret 을 볼륨으로 마운트한다.  agent 가 파일로 읽는다
-operator      관측 연결의 자격도 파일에서 읽는다 ([observe-worker.md](observe-worker.md))
+operator      API 로 읽어 연결에만 쓴다.  어디에도 다시 쓰지 않는다
 ```
 
-> **[결정 필요] 여러 네임스페이스의 CR 을 맡을 때 그 파일이 어디서 오는가.** 지금 문서는 *"마운트된 Secret 에서 읽는다"* 인데, **마운트는 Pod 기동 시점에 고정**이라 CR 이 늘 때마다 operator 재기동이 된다. `secrets get` 을 좁은 범위로 여는 쪽과, CR 을 네임스페이스별 operator 로 나누는 쪽([operator.md](operator.md)의 `--watch-namespace`) 중 무엇인지 정해야 하고, **그 답이 이 표에 `secrets` 를 더할지를 정한다.**
+**`list` `watch` 가 함께 필요한 이유**는 rotate 다. 값이 바뀐 것을 알아야 `--postgres-connect-interval` 이 자르는 창을 기다리지 않고 다시 연다 ([observe-worker.md](observe-worker.md)).
 
 ## 범위는 감시 범위를 따라간다
 
@@ -109,4 +119,4 @@ operator      관측 연결의 자격도 파일에서 읽는다 ([observe-worker
 
 ## 미확정
 
-**여러 네임스페이스에서 관측 자격을 어떻게 얻는가** — 위 *"Secret 을 API 로 읽지 않는다"*. 답에 따라 `secrets get` 이 표에 들어온다.
+*(없음)*
