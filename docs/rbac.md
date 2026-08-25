@@ -1,6 +1,6 @@
 # RBAC 와 IAM — 무엇을 허용해야 도는가
 
-**이 문서가 답하는 질문**: operator 와 데이터플레인이 각각 무슨 권한을 필요로 하는가.
+**이 문서가 답하는 질문**: operator 와 agent 가 각각 무슨 권한을 필요로 하는가.
 
 장르: 규범 · 수명: 만지는 자원이 바뀔 때
 
@@ -13,11 +13,11 @@
 # 신원이 둘이다
 
 ```text
-operator        manager Deployment 가 쓴다.  판정하고 게시한다
-데이터플레인      PgBouncer Pod 가 쓴다.  agent 사이드카가 자기 Pod 에 ack 를 쓴다
+operator   manager Deployment 가 쓴다.  판정하고 게시한다
+agent      PgBouncer Pod 의 사이드카가 쓴다.  자기 Pod 에 ack 를 쓴다
 ```
 
-**둘을 한 ServiceAccount 로 묶지 않는다.** agent 는 CR 도 Deployment 도 만지지 않는데, 묶으면 **데이터플레인 Pod 하나가 뚫리면 클러스터의 워크로드를 쓸 수 있다.**
+**둘을 한 ServiceAccount 로 묶지 않는다.** agent 는 CR 도 Deployment 도 만지지 않는데, 묶으면 **PgBouncer Pod 하나가 뚫리면 클러스터의 워크로드를 쓸 수 있다.**
 
 ---
 
@@ -58,8 +58,8 @@ operator        manager Deployment 가 쓴다.  판정하고 게시한다
 **값은 연결에서 끝난다.** `AuthRef` 가 값이 아니라 **위치**만 드는 것이 그 강제다([control.md](control.md)) — 값을 담으면 `Snapshot` 과 로그와 status 로 번진다.
 
 ```text
-데이터플레인   Secret 을 볼륨으로 마운트한다.  agent 가 파일로 읽는다
-operator      API 로 읽어 연결에만 쓴다.  어디에도 다시 쓰지 않는다
+agent      Secret 을 볼륨으로 마운트해 파일로 읽는다
+operator   API 로 읽어 연결에만 쓴다.  어디에도 다시 쓰지 않는다
 ```
 
 **`list` `watch` 가 함께 필요한 이유**는 rotate 다. 값이 바뀐 것을 알아야 `--postgres-connect-interval` 이 자르는 창을 기다리지 않고 다시 연다 ([observe-worker.md](observe-worker.md)).
@@ -77,7 +77,7 @@ operator      API 로 읽어 연결에만 쓴다.  어디에도 다시 쓰지 �
 
 ---
 
-# 데이터플레인이 필요한 것
+# agent 가 필요한 것
 
 | 자원 | 동사 | 왜 |
 |---|---|---|
@@ -85,7 +85,7 @@ operator      API 로 읽어 연결에만 쓴다.  어디에도 다시 쓰지 �
 
 **그게 전부다.** agent 는 PgBouncer 를 admin 소켓으로 만지고 설정은 마운트된 ConfigMap 에서 읽는다 — **API 로 가져올 것이 없다.**
 
-**"자기 Pod 만" 은 RBAC 으로 표현되지 않는다.** Kubernetes 에 그런 범위가 없으므로 **네임스페이스 안의 `pods patch`** 가 된다. 그것이 이 신원을 데이터플레인 전용으로 좁게 유지해야 하는 이유다.
+**"자기 Pod 만" 은 RBAC 으로 표현되지 않는다.** Kubernetes 에 그런 범위가 없으므로 **네임스페이스 안의 `pods patch`** 가 된다. 그것이 이 신원에 이 한 줄 말고 아무것도 주지 않아야 하는 이유다.
 
 > **`get` 이 왜 필요한가.** patch 전에 현재 annotation 을 읽어 **세 키 중 자기 것만 갈아 끼우기** 위해서다. 통째로 쓰면 다른 키가 지워진다.
 
