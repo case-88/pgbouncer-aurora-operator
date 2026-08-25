@@ -135,6 +135,7 @@
 | [agent.md](agent.md) | 규범 | agent는 게시를 받아 무엇을 어떤 순서로 하는가? | 거의 불변 |
 | [operator.md](operator.md) | 규범 | 무엇이 플래그이고 무엇이 CR 필드인가? | 플래그 변경 시 |
 | [crd.md](crd.md) | 규범 | spec을 가르는 기준은 무엇이고 새 필드는 어디로 가는가? | 갈래가 바뀔 때 |
+| [rbac.md](rbac.md) | 규범 | operator 와 데이터플레인이 각각 무슨 권한을 필요로 하는가? | 만지는 자원이 바뀔 때 |
 | [concurrency.md](concurrency.md) | 규범 | 어떤 실행 주체가 존재해도 되는가? | 거의 불변 |
 | [writer.md](writer.md) | 명세 | writer가 바뀌면 무엇이 일어나야 하는가? | 요구사항 변경 시 |
 | [reader.md](reader.md) | 명세 | reader 목록에 무엇이 들어가는가? | 요구사항 변경 시 |
