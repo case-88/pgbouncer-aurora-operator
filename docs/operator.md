@@ -1,8 +1,10 @@
 # operator 설정
 
-**이 문서가 답하는 질문**: 무엇이 operator 플래그이고 무엇이 CR 필드인가.
+**이 문서가 답하는 질문**: 무엇이 process 플래그이고 무엇이 CR 필드이며, 어떤 값이면 기동을 거부하는가.
 
 장르: 규범 · 수명: 플래그 추가·삭제 시
+
+대응: `internal/config/manager.go` · `agent.go` · `validate.go`
 
 ---
 
@@ -28,6 +30,23 @@
 **인스턴스 신원은 플래그가 아니다.** 파드 이름을 downward API로 받고, 읽을 수 없으면 랜덤으로 채운다. 소유 판정에 쓰이지 않으며 로그·status 표시용이다.
 
 부하가 문제가 되면 동시성을 조이는 대신 `--watch-namespace`/`--watch-names`로 **operator를 나눈다**.
+
+`--watch-names`는 comma-separated이고 flag를 반복할 수도 있다. parse 뒤 공백을 제거하고 중복을 없애 이름 오름차순으로 정렬한다. 빈 flag는 전체이고, 값 안의 빈 항목은 거부한다. `--watch-namespace`가 비어 있으면 같은 이름을 모든 namespace에서 관리한다.
+
+---
+
+## agent CLI
+
+공개 flag는 `--init` 하나다.
+
+```text
+없음     sidecar mode
+--init   첫 config를 렌더하고 generation marker를 쓴 뒤 종료
+```
+
+Secret·Desired·output config·socket·marker 경로는 flag가 아니다. operator가 Deployment와 volume mount를 렌더하므로 경로도 operator 소유 상수다. 경로를 바꿀 때는 workload render와 agent를 같은 commit에서 고친다. 사용자가 한쪽만 바꿔 서로 다른 파일을 읽게 할 표면을 만들지 않는다.
+
+알 수 없는 agent flag는 기동 오류다.
 
 ---
 
@@ -136,6 +155,8 @@
 | `--log-format` | plain | `plain` \| `json` |
 | `--log-development` | false | V(1) 진단 로그 |
 
+`--metrics-bind-address=0`이면 metrics server를 띄우지 않는다. 그 밖의 주소는 controller-runtime 기본과 같은 cluster HTTP다. metric에는 CR·member·Pod 이름이 있으므로 public Service·Ingress를 만들지 않는다. HTTPS·TokenReview·SubjectAccessReview·certificate 배선은 실제 요구가 생길 때 별도 설계한다.
+
 ---
 
 ## 두지 않는 플래그
@@ -163,4 +184,112 @@
 `...Time`은 쓰지 않는다 — k8s에서 그 접미사는 `metav1.Time`(시각)이고, duration에 붙이면 `2026-07-30T02:48:54Z`를 기대하는 사용자가 `30s`로 거부당한다.
 
 **접미사를 하나로 통일하는 것이 목표가 아니다.** 판정 임계와 포기 상한은 다른 것이고, 같은 접미사로 묶으면 그 구분이 사라진다.
+
+---
+
+## Go 계약
+
+```go
+type LogFormat string
+
+const (
+    LogPlain LogFormat = "plain"
+    LogJSON  LogFormat = "json"
+)
+
+type ManagerOptions struct {
+    OperatorID     string
+    WatchNamespace string
+    WatchNames     []string
+    LeaderElect    bool
+
+    ReconcileInterval     time.Duration
+    ReconcileFastInterval time.Duration
+
+    DiscoveryInterval       time.Duration
+    PostgresTimeout         time.Duration
+    PostgresConnectInterval time.Duration
+    MonitorInterval         time.Duration
+    MonitorPreparedInterval time.Duration
+    MonitorFastInterval     time.Duration
+
+    BlueGreenMetadataFunc             string
+    BlueGreenMetadataFuncInterval     time.Duration
+    BlueGreenMetadataPreparedInterval time.Duration
+    BlueGreenMetadataFastInterval     time.Duration
+
+    RDSAPIRegion    string
+    RDSAPIInterval  time.Duration
+    RDSAPITimeout   time.Duration
+    RDSAPIPerSecond float64
+
+    Workers                  int
+    MetricsBindAddress       string
+    HealthProbeBindAddress   string
+    StatusRefreshInterval    time.Duration
+    LogFormat                LogFormat
+    LogDevelopment           bool
+}
+
+type AgentOptions struct {
+    Init bool
+}
+
+func ParseManager(args []string) (ManagerOptions, error)
+func ParseAgent(args []string) (AgentOptions, error)
+func ValidateManager(o ManagerOptions) error
+```
+
+`ParseManager`와 `ParseAgent`는 global flag set을 쓰지 않는다. `args`를 직접 받으므로 같은 process의 table test가 서로 오염되지 않는다. manager parsing은 기본값 적용·`watch-names` 정규화·`ValidateManager`까지 끝낸 값만 돌려준다.
+
+`ManagerOptions`와 `AgentOptions`는 파싱 결과이지 runtime 의존성 묶음이 아니다. Kubernetes client·AWS client·logger를 넣지 않는다.
+
+---
+
+## 검증은 안전 조건만 본다
+
+아래는 기동을 거부한다.
+
+```text
+모든 duration                   <= 0
+--workers                       <= 0
+--rds-api-per-second            <= 0
+--log-format                    plain/json 이 아님
+metrics/health bind address     0도 아니고 유효한 host:port도 아님
+--bluegreen-metadata-func       schema.identifier 모양이 아님
+--watch-names                   빈 항목 또는 Kubernetes object name이 아님
+알 수 없는 manager/agent flag
+```
+
+Blue/Green 함수 이름은 unquoted PostgreSQL identifier 하나 또는 `schema.identifier`만 받는다. SQL query는 여전히 값을 parameter로 넘긴다 — 문법 검사가 escaping을 대신하지 않는다.
+
+주기 사이의 상대 순서는 검증하지 않는다.
+
+```text
+fast = normal   가속을 사실상 끄는 유효한 운영값
+fast > normal   이름과 기대는 반대지만 runtime 안전성은 깨지지 않는다
+```
+
+`fast <= prepared <= normal`을 이름만으로 기동 invariant로 만들지 않는다. warning도 내지 않는다 — config package가 logger에 의존하고, 허용한 값을 오류처럼 보이게 만들기 때문이다.
+
+---
+
+## 미확정
+
+*(없음)*
+
+---
+
+## acceptance
+
+| 이름 | 잠그는 것 |
+|---|---|
+| `TestManagerOptions_DefaultsMatchDoc` | 표의 기본값과 parser가 같다 |
+| `TestManagerOptions_EveryDocumentedFlagParses` | 문서 표면과 실제 flag가 양방향으로 같다 |
+| `TestManagerOptions_WatchNamesNormalize` | 반복·comma 입력이 같은 정렬 집합이 된다 |
+| `TestManagerOptions_RejectsUnsafeValues` | 실행 불가능한 값이 기동을 막는다 |
+| `TestManagerOptions_AllowsAnyCadenceOrdering` | 이름의 기대를 validation으로 만들지 않는다 |
+| `TestManagerOptions_MetricsZeroDisablesServer` | controller-runtime의 disable 의미를 보존한다 |
+| `TestAgentOptions_OnlyInitExists` | 경로 knob가 agent CLI에 생기지 않는다 |
+| `TestOptions_ParseDoesNotUseGlobalFlags` | test와 복수 parser가 서로 오염되지 않는다 |
 

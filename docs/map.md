@@ -114,8 +114,8 @@ operator 와 agent 가 각자 받는 것. **CR 필드와 가르는 기준은 [op
 | 파일 | 담당 | 문서 |
 |---|---|---|
 | `manager.go` *(예정)* | operator 플래그 **정의와 파싱** | [operator.md](operator.md) |
-| `agent.go` *(예정)* | agent 플래그 — `--init` · 마운트 경로 | [operator.md](operator.md) |
-| `validate.go` *(예정)* | **값 검증** — 범위 · duration 양수 · 값 사이 관계 | [operator.md](operator.md) |
+| `agent.go` *(예정)* | agent flag `--init` 하나. 경로는 operator 소유 | [operator.md](operator.md) |
+| `validate.go` *(예정)* | **안전 조건 검증** — 양수 · enum · 주소 · 이름 문법 | [operator.md](operator.md) |
 
 **정의·파싱과 검증을 나눈다.** operator 플래그가 서른 남짓이라 한 파일에 넣으면 *"이 값이 왜 거부됐나"* 를 찾으러 플래그 선언 사이를 뒤져야 한다. 나누면 **검증 테스트가 겨냥할 대상이 파일 하나**가 된다.
 

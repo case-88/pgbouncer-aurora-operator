@@ -192,6 +192,10 @@
 
 `한 tick 한 줄`도 둘로 나뉜다. B-0a는 Event 하나가 물리적 한 줄인지 잠그고, B-04는 no-op tick 0줄·상태 변경 tick summary 최대 1줄을 잠근다. 존재하지 않는 tick을 B-0a에서 미리 만들지 않는다.
 
+**B-0c에서 agent가 공개하는 flag는 `--init` 하나다.** Secret·config·socket·marker 경로는 workload render와 agent가 함께 소유한다. cadence의 상대 순서는 검증하지 않고 실행 불가능하거나 위험한 값만 거부한다.
+
+**B-0d의 metrics server는 cluster HTTP `:8080`이고 `0`이면 꺼진다.** CR·member·Pod 이름을 내므로 public Service·Ingress는 만들지 않는다. TLS·Kubernetes auth는 요구가 생길 때 별도 설계한다.
+
 ### 순서는 의존이 정한다
 
 **타입 → 생산자 → 소비자 → 통합** 이다. 단순 번호순이 아니다.
