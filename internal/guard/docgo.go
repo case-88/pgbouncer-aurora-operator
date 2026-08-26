@@ -38,6 +38,7 @@ var docGoBuiltin = map[string]bool{
 	"time": true, "sync": true, "atomic": true, "context": true, "sql": true,
 	"metav1": true, "corev1": true, "appsv1": true, "v1alpha1": true,
 	"contract": true, "control": true, "observe": true, "apply": true,
+	"logging": true, "metrics": true, "logr": true, "prometheus": true,
 	"pgx": true, "client": true, // client 는 controller-runtime 의 client 패키지다
 	"rate": true, // golang.org/x/time/rate — 이미 indirect 로 들어와 있다
 }

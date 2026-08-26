@@ -114,7 +114,8 @@
 | [agent-config.md](agent-config.md) | 규범 | agent는 무엇을 읽어 무슨 파일을 어떻게 쓰는가? | 렌더 대상이 바뀔 때 |
 | [upgrade.md](upgrade.md) | 규범 | agent 이미지를 언제 무슨 권한으로 바꾸는가? | 정책이 바뀔 때 |
 | [workload.md](workload.md) | 규범 | 사용자 spec을 무엇과 합쳐 무엇을 만들고 무엇을 거절하는가? | 렌더 대상이 바뀔 때 |
-| [logging.md](logging.md) | 규범 | 무엇을 어떤 어휘로 남기고 무엇을 메트릭으로 내보내는가? | 어휘가 바뀔 때 |
+| [logging.md](logging.md) | 규범 | PGBA 운영 event를 어떤 타입과 어휘로 남기는가? | 로그 계약이 바뀔 때 |
+| [metrics.md](metrics.md) | 규범 | 어떤 운영 질문을 무슨 metric과 label로 답하는가? | metric 계약이 바뀔 때 |
 | [web.md](web.md) | 규범 | 운영자에게 무엇을 어떻게 보여 주는가? | 표시 대상이 바뀔 때 |
 | [control-status.md](control-status.md) | 규범 | 내구 상태를 무슨 타입으로 들고 무엇이 그 규칙을 강제하는가? | 커서 어휘가 바뀔 때 |
 | [reconcile.md](reconcile.md) | 규범 | 틱 하나가 무엇을 어떤 순서로 하는가? | 순서가 바뀔 때 |

@@ -56,3 +56,4 @@
 | [0021](0021-rds-refresh-is-one-pipeline.md) | RDS 갱신은 파이프라인 하나다 | 유효 |
 | [0022](0022-rds-calls-are-rate-limited-not-budgeted.md) | RDS 호출은 예산이 아니라 호출률로 통제한다 | 유효 |
 | [0023](0023-ended-cursor-stays-as-the-record.md) | 끝난 커서는 지우지 않고 종착 기록으로 남는다 | 유효 |
+| [0024](0024-telemetry-is-an-operational-contract.md) | telemetry 표면은 처음부터 운영 계약이다 | 유효 |

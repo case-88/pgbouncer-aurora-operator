@@ -115,7 +115,7 @@
 | ✅ D-15 | 커서 타입 · `SpecFacts` · condition 어휘 | [control-status.md](../control-status.md) · [crd.md](../crd.md) |
 | ✅ D-16 | **모니터 구조** — 이름을 IP 로 푸는 주체와 CR 교체 판별 | [observe-coordinator.md](../observe-coordinator.md) |
 | ✅ D-17 | **번역 타입 다섯** — 관측 타입에서 무엇을 버리고 control 로 넘기는가 | [control.md](../control.md) |
-| ✅ D-18 | 로그 어휘 · 메트릭 · status 페이지 | [logging.md](../logging.md) · [web.md](../web.md) |
+| ✅ D-18 | 로그 어휘 · 메트릭 · status 페이지 | [logging.md](../logging.md) · [metrics.md](../metrics.md) · [web.md](../web.md) |
 | ✅ D-19 | **관측 워커 개편** — discovery 가 클러스터 엔드포인트 둘을 동시에, monitor 는 연결과 확인을 나눔 | [observe-discovery.md](../observe-discovery.md) · [observe-worker.md](../observe-worker.md) · [observe-probe.md](../observe-probe.md) |
 
 | ✅ D-21 | **급한 RDS 근거** — 별도 immediate 경로를 없애고 주기를 당기는 것으로 닫음 | [ADR 0020](../decisions/0020-rds-immediate-is-asynchronous.md) |
@@ -177,15 +177,20 @@
 
 | | 배치 | 내용 | 읽는 문서 | 잠그는 것 |
 |---|---|---|---|---|
-| | **B-0a** | 로그와 메트릭 — 형식 둘 · 예약 키 · `Source` 어휘 열다섯 · 지표 정의 | [logging.md](../logging.md) | `Source` 목록이 닫혀 있다 (E2) |
-| | **B-0b** | 플래그 — 정의·파싱·검증 (`manager` · `agent` · `validate`) | [operator.md](../operator.md) | 잘못된 값이 기동을 막는다 (E2) |
-| | **B-0c** | `cmd/manager/main.go` + manager 배선 — leader election · runnable 등록 | [concurrency.md](../concurrency.md) · [operator.md](../operator.md) | **실행 주체 대장 lock (E2)** |
+| | **B-0a** | logging 계약 — typed Event · plain/json · concrete Emitter | [logging.md](../logging.md) | component·context·data 외부 계약이 닫혀 있다 (E2) |
+| | **B-0b** | metrics 계약 — descriptor · method · series 생명주기 | [metrics.md](../metrics.md) | 이름·종류·label 외부 계약이 닫혀 있다 (E2) |
+| | **B-0c** | 플래그 — 정의·파싱·검증 (`manager` · `agent` · `validate`) | [operator.md](../operator.md) | 잘못된 값이 기동을 막는다 (E2) |
+| | **B-0d** | `cmd/manager/main.go` + manager 배선 — leader election · runnable 등록 | [concurrency.md](../concurrency.md) · [operator.md](../operator.md) | **실행 주체 대장 lock (E2)** |
 
-**B-0c 가 대장 lock 을 가져간다.** [concurrency.md](../concurrency.md)가 *"이 표에 없는 실행 주체는 존재할 수 없다"* 를 E2 로 잠근다고 해 놓았는데, **그 검사는 manager 에 등록된 runnable 목록을 봐야 한다.** 워커를 다 짠 뒤에 붙이면 그 사이에 등재 안 된 goroutine 이 생겨도 아무도 모른다.
+**B-0d가 대장 lock을 가져간다.** [concurrency.md](../concurrency.md)가 *"이 표에 없는 실행 주체는 존재할 수 없다"*를 E2로 잠근다고 해 놓았는데, **그 검사는 manager에 등록된 runnable 목록을 봐야 한다.** 워커를 다 짠 뒤에 붙이면 그 사이에 등재 안 된 goroutine이 생겨도 아무도 모른다.
 
-**B-0c 가 끝나도 바이너리는 뜨기만 하고 아무것도 관측하지 않는다.** 그것이 이 배치의 정상 결과다 — 등록된 runnable 이 없는 manager 가 leader 를 잡고 서 있는다.
+**B-0d가 끝나도 바이너리는 뜨기만 하고 아무것도 관측하지 않는다.** 그것이 이 배치의 정상 결과다 — 등록된 runnable이 없는 manager가 leader를 잡고 서 있는다.
 
-**메트릭 기록은 각 계층이 자기 배치에서 한다.** B-0a 는 지표와 라벨을 **정의만** 한다 ([map.md](../map.md)).
+**메트릭 기록은 각 계층이 자기 배치에서 한다.** B-0b는 지표와 label을 **정의만** 한다 ([map.md](../map.md)).
+
+**B-0a와 B-0b는 adapter와 기록 call site를 만들지 않는다.** B-0a는 Event·encoder 계약을, B-0b는 주입받은 registry에 descriptor와 method를 낸다. manager·agent sink는 각 process 배치가, metric 기록은 각 생산자·소비자 배치가 붙인다.
+
+`한 tick 한 줄`도 둘로 나뉜다. B-0a는 Event 하나가 물리적 한 줄인지 잠그고, B-04는 no-op tick 0줄·상태 변경 tick summary 최대 1줄을 잠근다. 존재하지 않는 tick을 B-0a에서 미리 만들지 않는다.
 
 ### 순서는 의존이 정한다
 

@@ -125,13 +125,13 @@ operator 와 agent 가 각자 받는 것. **CR 필드와 가르는 기준은 [op
 
 | 파일 | 담당 | 문서 |
 |---|---|---|
-| `logging.go` *(예정)* | 형식 둘 · 예약 키 · `Source` 어휘 | [logging.md](logging.md) |
+| `logging.go` *(예정)* | typed Event · 형식 둘 · context/data · `Component` 어휘 | [logging.md](logging.md) |
 
 ## `internal/metrics` — 메트릭
 
 | 파일 | 담당 | 문서 |
 |---|---|---|
-| `metrics.go` *(예정)* | 지표 정의와 라벨. 기록은 각 계층이 한다 | [logging.md](logging.md) |
+| `metrics.go` *(예정)* | 지표 정의·라벨·series 생명주기. 기록은 각 계층이 한다 | [metrics.md](metrics.md) |
 
 ## `internal/web` — status 페이지
 
