@@ -180,9 +180,9 @@
 | | **B-0a** | logging 계약 — typed Event · plain/json · concrete Emitter | [logging.md](../logging.md) | component·context·data 외부 계약이 닫혀 있다 (E2) |
 | | **B-0b** | metrics 계약 — descriptor · method · series 생명주기 | [metrics.md](../metrics.md) | 이름·종류·label 외부 계약이 닫혀 있다 (E2) |
 | | **B-0c** | 플래그 — 정의·파싱·검증 (`manager` · `agent` · `validate`) | [operator.md](../operator.md) | 잘못된 값이 기동을 막는다 (E2) |
-| | **B-0d** | `cmd/manager/main.go` + manager 배선 — leader election · runnable 등록 | [concurrency.md](../concurrency.md) · [operator.md](../operator.md) | **실행 주체 대장 lock (E2)** |
+| | **B-0d** | `cmd/manager/main.go` + manager 배선 — leader election · health/readiness · runnable 등록 | [runtime-manager.md](../runtime-manager.md) · [concurrency.md](../concurrency.md) | 등록 subject가 대장 밖에 없다 (E2) |
 
-**B-0d가 대장 lock을 가져간다.** [concurrency.md](../concurrency.md)가 *"이 표에 없는 실행 주체는 존재할 수 없다"*를 E2로 잠근다고 해 놓았는데, **그 검사는 manager에 등록된 runnable 목록을 봐야 한다.** 워커를 다 짠 뒤에 붙이면 그 사이에 등재 안 된 goroutine이 생겨도 아무도 모른다.
+**B-0d는 등록된 subject가 대장 밖에 없는지만 잠근다.** 아직 구현되지 않은 주체를 no-op으로 만들지 않는다. 각 subject 배치가 자기 등록을 acceptance로 잡고, 마지막 실행 주체 B-15a가 manager 등록 목록과 대장의 exact equality를 잠근다.
 
 **B-0d가 끝나도 바이너리는 뜨기만 하고 아무것도 관측하지 않는다.** 그것이 이 배치의 정상 결과다 — 등록된 runnable이 없는 manager가 leader를 잡고 서 있는다.
 
@@ -195,6 +195,8 @@
 **B-0c에서 agent가 공개하는 flag는 `--init` 하나다.** Secret·config·socket·marker 경로는 workload render와 agent가 함께 소유한다. cadence의 상대 순서는 검증하지 않고 실행 불가능하거나 위험한 값만 거부한다.
 
 **B-0d의 metrics server는 cluster HTTP `:8080`이고 `0`이면 꺼진다.** CR·member·Pod 이름을 내므로 public Service·Ingress는 만들지 않는다. TLS·Kubernetes auth는 요구가 생길 때 별도 설계한다.
+
+**Lease identity는 operator-id에서 유도하고 readiness는 cache sync를 뜻한다.** follower도 cache가 준비된 정상 standby다. leadership을 readiness로 표시하지 않는다 ([ADR 0025](../decisions/0025-leader-lease-follows-operator-id.md) · [ADR 0026](../decisions/0026-readiness-means-cache-synced.md)).
 
 ### 순서는 의존이 정한다
 

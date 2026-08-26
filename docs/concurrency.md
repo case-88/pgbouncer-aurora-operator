@@ -14,8 +14,9 @@
 
 표의 열을 다 채우지 못하는 주체는 만들지 않는다. 채울 수 없다는 것은 그것이 무엇을 읽고 무엇을 쓰는지 아직 모른다는 뜻이고, 그 상태로 만든 워커가 이 프로젝트를 두 번 망쳤다.
 
-- **강제 등급 목표 E2**: manager에 등록된 runnable 이름 목록이 이 표와 다르면 실패하는 테스트. `internal/guard`의 경계 검사와 같은 발상이다.
-- 표를 고치는 것과 코드를 고치는 것은 **같은 커밋**에 들어간다. 문서를 나중에 맞추지 않는다.
+- **B-0d 목표 E2**: manager에 등록된 실행 주체가 이 표 밖에 있으면 실패한다. 아직 구현되지 않은 표의 행을 no-op으로 등록하지 않는다.
+- 각 실행 주체의 구현 배치가 자기 등록을 acceptance로 잠근다. 마지막 실행 주체 B-15a에서 manager 등록 목록과 이 표의 exact equality를 검사한다.
+- 표를 고치는 것과 코드를 고치는 것은 **같은 commit**에 들어간다. 문서를 나중에 맞추지 않는다.
 
 ---
 
@@ -23,7 +24,9 @@
 
 관측 소스는 **다섯**이고 각자 별도 주체로 각자 주기로 돈다. 이들을 종합해 상황을 판정하는 **control 틱**이 따로 있다.
 
-모든 주체는 leader에서만 돈다. 비-leader replica에서 워커가 돌면 관측이 중복되고 외부 호출이 배로 늘기 때문이다 — manager leader election에 묶인 runnable로 등록한다 ([ADR 0010](decisions/0010-ownership-is-declared-not-claimed.md)).
+모든 표의 주체는 leader에서만 돈다. 비-leader replica에서 워커가 돌면 관측이 중복되고 외부 호출이 배로 늘기 때문이다 — manager leader election에 묶인 runnable로 등록한다 ([ADR 0010](decisions/0010-ownership-is-declared-not-claimed.md) · [ADR 0025](decisions/0025-leader-lease-follows-operator-id.md)).
+
+controller-runtime의 informer cache는 표의 실행 주체가 아니다. 모든 replica에서 leader election 전에 시작하고 sync한다. 그래서 follower도 `/readyz`를 통과하는 정상 standby다 ([ADR 0026](decisions/0026-readiness-means-cache-synced.md)).
 
 | # | 주체 | 기동 조건 | 주기 | 수집/읽는 것 | 쓰는 곳 | leader | 종료 조건 |
 |---|---|---|---|---|---|---|---|

@@ -119,6 +119,7 @@
 | [web.md](web.md) | 규범 | 운영자에게 무엇을 어떻게 보여 주는가? | 표시 대상이 바뀔 때 |
 | [control-status.md](control-status.md) | 규범 | 내구 상태를 무슨 타입으로 들고 무엇이 그 규칙을 강제하는가? | 커서 어휘가 바뀔 때 |
 | [reconcile.md](reconcile.md) | 규범 | 틱 하나가 무엇을 어떤 순서로 하는가? | 순서가 바뀔 때 |
+| [runtime-manager.md](runtime-manager.md) | 규범 | manager가 어떤 신원과 순서로 시작하고 언제 Ready가 되는가? | manager 배선이 바뀔 때 |
 | [observe.md](observe.md) | 규범 | 관측 계층이 공통으로 지키는 것과 관측 계획은? | 계층이 바뀔 때 |
 | [observe-discovery.md](observe-discovery.md) | 규범 | discovery는 무엇을 묻고 무엇을 돌려주는가? | 소스가 바뀔 때 |
 | [observe-probe.md](observe-probe.md) | 규범 | 프로브는 무엇을 묻고 결과가 어떤 두 모양으로 오는가? | 소스가 바뀔 때 |
@@ -151,7 +152,6 @@
 | 경로 | 답하는 질문 | 언제 생기나 |
 |---|---|---|
 | `control-plan.md` *(예정)* | 관측 계획 타입의 모양은? | `plan.go` 를 쓸 때 |
-| `runtime-manager.md` *(예정)* | manager 배선과 leader 등록은? | `manager.go` 를 쓸 때 |
 
 ### 문서는 Go 파일과 1:1이다
 

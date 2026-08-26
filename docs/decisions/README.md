@@ -57,3 +57,5 @@
 | [0022](0022-rds-calls-are-rate-limited-not-budgeted.md) | RDS 호출은 예산이 아니라 호출률로 통제한다 | 유효 |
 | [0023](0023-ended-cursor-stays-as-the-record.md) | 끝난 커서는 지우지 않고 종착 기록으로 남는다 | 유효 |
 | [0024](0024-telemetry-is-an-operational-contract.md) | telemetry 표면은 처음부터 운영 계약이다 | 유효 |
+| [0025](0025-leader-lease-follows-operator-id.md) | leader Lease identity는 operator-id를 따른다 | 유효 |
+| [0026](0026-readiness-means-cache-synced.md) | readiness는 cache sync를 뜻한다 | 유효 |

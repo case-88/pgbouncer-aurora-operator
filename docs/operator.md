@@ -25,13 +25,14 @@
 | `--operator-id` | 빈 값 | **소유 그룹.** CR의 `spec.operatorID`와 일치할 때만 관리한다. 빈 값도 값이다 ([ADR 0010](decisions/0010-ownership-is-declared-not-claimed.md)) |
 | `--watch-namespace` | 전체 | 감시 네임스페이스 제한 |
 | `--watch-names` | 전체 | 감시할 CR 이름 목록 |
-| `--leader-elect` | true | 같은 배포의 replica 중 하나만 활동 |
+| `--leader-elect` | true | 같은 `operator-id` 소유 그룹의 replica 중 하나만 활동 ([ADR 0025](decisions/0025-leader-lease-follows-operator-id.md)) |
 
 **인스턴스 신원은 플래그가 아니다.** 파드 이름을 downward API로 받고, 읽을 수 없으면 랜덤으로 채운다. 소유 판정에 쓰이지 않으며 로그·status 표시용이다.
 
 부하가 문제가 되면 동시성을 조이는 대신 `--watch-namespace`/`--watch-names`로 **operator를 나눈다**.
 
 `--watch-names`는 comma-separated이고 flag를 반복할 수도 있다. parse 뒤 공백을 제거하고 중복을 없애 이름 오름차순으로 정렬한다. 빈 flag는 전체이고, 값 안의 빈 항목은 거부한다. `--watch-namespace`가 비어 있으면 같은 이름을 모든 namespace에서 관리한다.
+
 
 ---
 

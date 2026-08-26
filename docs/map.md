@@ -75,7 +75,7 @@
 
 | 파일 | 담당 | 문서 |
 |---|---|---|
-| `manager.go` *(예정)* | manager · leader election · runnable 등록 | [concurrency.md](concurrency.md) |
+| `manager.go` *(예정)* | manager · leader election · health/readiness · runnable 등록 | [runtime-manager.md](runtime-manager.md) |
 | `tick.go` *(예정)* | 틱 펌프. 조립 → `Decide` → apply → `Sync` | [reconcile.md](reconcile.md) |
 
 **다음 틱 간격을 스스로 정하지 않는다.** `Decision`이 준 숫자를 그대로 쓴다.
