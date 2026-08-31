@@ -34,7 +34,7 @@ func init() { SchemeBuilder.Register(&PgBouncerAurora{}, &PgBouncerAuroraList{})
 // PgBouncerAuroraSpec 은 원하는 상태다.
 //
 // 모든 CR 에 같은 값인 주기·타임아웃·동시성은 여기 없다. 그것들은 operator
-// 플래그다 — 클러스터마다 다른 값만 CR 필드다. docs/operator.md
+// 플래그다 — 클러스터마다 다른 값만 CR 필드다. .docs/configuration.md
 type PgBouncerAuroraSpec struct {
 	// OperatorID 는 이 CR 을 맡을 operator 를 선언한다. operator 의
 	// --operator-id 와 일치할 때만 관리된다. 비우면 --operator-id 없이 뜬
@@ -89,7 +89,7 @@ type DiscoverySpec struct {
 // BlueGreenSpec 은 Blue/Green 감지를 켜고 끈다.
 //
 // 꺼도 전환 자체는 된다 — writer/reader 시나리오가 결국 따라간다. 다만
-// backend 연결이 끊긴 시간이 길어진다. docs/bluegreen.md
+// backend 연결이 끊긴 시간이 길어진다.
 type BlueGreenSpec struct {
 	// Enabled 는 메타데이터 함수 수집과 Blue/Green 시나리오를 켠다.
 	//
@@ -107,7 +107,6 @@ type BlueGreenSpec struct {
 	// 유일한 장치다. 진행 중임을 관측한 동안에만 연장된다.
 	//
 	// AWS JDBC/Python wrapper 가 기본 3분을 쓴다.
-	// docs/bluegreen.md
 	// +kubebuilder:default="2m"
 	SwitchTimeout metav1.Duration `json:"switchTimeout,omitempty"`
 
@@ -118,12 +117,11 @@ type BlueGreenSpec struct {
 	// 계속 멈춰 있으면 pgbouncer query_wait_timeout 에 걸려 어차피 오류가
 	// 되고 그때는 회복 경로도 없다. 실측 green 개방이 +11.2s 다.
 	// agent.selfResumeAfter 는 반드시 이 값보다 커야 한다 — 작으면 정상
-	// 전환 중에 agent 가 스스로 풀어 버린다. docs/agent.md
+	// 전환 중에 agent 가 스스로 풀어 버린다.
 	// +kubebuilder:default="30s"
 	SwitchResumeTimeout metav1.Duration `json:"switchResumeTimeout,omitempty"`
 
 	// 아래 둘이 조작을 고르는 두 축이고 서로 독립이다.
-	// docs/decisions/0013-host-change-is-two-axes.md
 
 	// DropBlueConnections 는 전환 때 blue 를 붙들고 있는 client 를 끊을지
 	// 정한다.
@@ -148,7 +146,6 @@ type BlueGreenSpec struct {
 // RELOAD 직후 즉시 끊는다), PAUSE 부터 RESUME 까지의 상한은
 // spec.topologyPolicy.bluegreen 의 switchTimeout/switchResumeTimeout 이
 // 그것이 전환의 의미상 예산이고, 여기 또 두면 둘이 어긋난다.
-// docs/decisions/0012-connection-handling-is-a-policy.md
 type AgentSpec struct {
 	// Image 를 비우면 operator 가 자기 이미지에 맞춘다.
 	Image string `json:"image,omitempty"`
@@ -179,7 +176,7 @@ type AgentSpec struct {
 	// agent 가 topology 를 판단하는 것이 아니다. 자기가 걸어 놓은 것을
 	// 스스로 되돌리는 로컬 안전장치이며 host 를 고르지 않는다.
 	// 반드시 bluegreen.switchResumeTimeout 보다 커야 한다 — 작으면 정상
-	// 전환 중에 발동해 검증 전 트래픽을 흘려보낸다. docs/agent.md
+	// 전환 중에 발동해 검증 전 트래픽을 흘려보낸다.
 	// +kubebuilder:default="1m"
 	SelfResumeAfter metav1.Duration `json:"selfResumeAfter,omitempty"`
 
@@ -188,7 +185,7 @@ type AgentSpec struct {
 	//
 	// 유독 긴 이유는 파괴적이기 때문이다 — 넘기면 Pod 를 지운다.
 	// bluegreen.switchResumeTimeout(30s) 보다 훨씬 길어야 정상 전환 중에
-	// 멀쩡한 Pod 를 죽이지 않는다. docs/crd.md
+	// 멀쩡한 Pod 를 죽이지 않는다. .docs/agent-upgrade.md
 	// +kubebuilder:default="5m"
 	PodReclaimTimeout metav1.Duration `json:"podReclaimTimeout,omitempty"`
 }
@@ -202,7 +199,6 @@ const (
 
 // AgentUpgradePolicy 는 허가된 agent 이미지 캠페인이 고정 Deployment 두 벌을
 // 어떻게 바꾸는지 정한다. 허가 자체는 시각 사건이지 topology 사건이 아니다.
-// docs/decisions/0011-agent-upgrade-is-a-separate-axis.md
 type AgentUpgradePolicy string
 
 const (
@@ -337,7 +333,7 @@ type PodDisruptionBudgetSpec struct {
 }
 
 // ServicesSpec 은 고정 Service 두 개를 설정한다. topology 변경으로는 절대
-// 바뀌지 않는다. docs/decisions/0001-fixed-two-dataplanes.md
+// 바뀌지 않는다.
 type ServicesSpec struct {
 	Writer ServiceSpec `json:"writer,omitempty"`
 	Reader ServiceSpec `json:"reader,omitempty"`
@@ -376,12 +372,12 @@ type ExternalDNSSpec struct {
 }
 
 // TopologyPolicySpec 은 사용자가 조절하는 health 게이트와 topology 옵션이다.
-// docs/evidence.md
+// .docs/configuration.md
 type TopologyPolicySpec struct {
 	// 게이트 셋은 모두 <조건>Threshold(연속 횟수)와 <조건>After(지속 시간)
 	// 한 쌍이다. 둘을 AND 로 묶는 이유는 횟수만 보면 100ms 창에서 지나치게
 	// 민감하고, 시간만 보면 단발 실패 후 시간만 흘러도 걸리기 때문이다.
-	// docs/gates.md
+	// .docs/configuration.md
 
 	// UnhealthyThreshold 는 연속 실패 횟수다.
 	// +kubebuilder:validation:Minimum=1
@@ -419,7 +415,7 @@ type TopologyPolicySpec struct {
 	//
 	// 읽기가 갈 곳을 가질지를 정하지는 않는다. reader 인스턴스가 하나도 없으면
 	// 이 값과 무관하게 writer 를 가리킨다 — 호스트 없는 풀은 모든 읽기를
-	// 실패시킨다. docs/decisions/0009-reader-pool-is-never-empty.md
+	// 실패시킨다.
 	WriterIsAlsoReader bool `json:"writerIsAlsoReader,omitempty"`
 
 	// BlueGreen 은 Blue/Green 감지와 그 전환의 시간 예산이다. discovery 가
@@ -433,12 +429,11 @@ type TopologyPolicySpec struct {
 	//
 	// Aurora 가 failover 시점에 이미 옛 writer 연결을 끊으므로, 여기서 또
 	// 끊으면 그 사이 새 writer 로 재연결한 client 까지 끊게 된다.
-	// docs/decisions/0013-host-change-is-two-axes.md
 	DropOldWriterConnections bool `json:"dropOldWriterConnections,omitempty"`
 }
 
 // PgBouncerAuroraStatus 는 네 갈래로 나뉜다. 가르는 기준은 "판단에 쓰이는가"
-// 이고, 그것이 이름에서 읽혀야 한다. docs/crd.md
+// 이고, 그것이 이름에서 읽혀야 한다. .docs/configuration.md
 //
 // transition·upgrade(진행 중인 커서)와 collect(기억해 둔 관측), report(보고
 // 전용)는 각각 그 필드를 채우는 배치에서 더해진다. 소비자 없는 필드를 미리

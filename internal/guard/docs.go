@@ -1,6 +1,6 @@
 package guard
 
-// 이 파일은 docs/README.md 의 문서 체계 규칙을 검사로 바꾼다.
+// 이 파일은 .docs/overview.md 의 문서 체계 규칙을 검사로 바꾼다.
 //
 // 그 규칙들은 원래 산문이었고, 지키는 장치가 사람의 기억뿐이었다. 문서가
 // 20개를 넘자 실제로 무너졌다 — 존재하지 않는 CRD 필드가 표에 남고, 편집이
@@ -40,13 +40,14 @@ var (
 	//
 	// 분량 상한은 없다. 장르가 섞였는지는 사람이 본다 — 자동으로 잡을 좋은
 	// 대리 지표가 없고, 크기로 강제하면 함수 스펙까지 내려가는 문서를
-	// 쪼개도록 압박한다. docs/README.md 가 이것을 E4 로 명시한다.
+	// 쪼개도록 압박한다. .docs/overview.md가 이것을 E4 로 명시한다.
 	headerRe = regexp.MustCompile(`장르:\s*\S+.*수명:`)
 	linkRe   = regexp.MustCompile(`\]\(([^)]+)\)`)
 	// 텍스트가 파일명 모양인 링크. 그 이름은 대상과 같아야 한다.
-	namedLinkRe = regexp.MustCompile(`\[([^\]]*[a-z0-9-]+\.md)\]\(([^)]+)\)`)
-	headingRe   = regexp.MustCompile(`^#{1,6}\s+(.*)$`)
-	slugDropRe  = regexp.MustCompile("[^\\p{L}\\p{N}\\s_-]")
+	namedLinkRe   = regexp.MustCompile(`\[([^\]]*[a-z0-9-]+\.md)\]\(([^)]+)\)`)
+	codeDocPathRe = regexp.MustCompile(`(?:\.docs|docs)/[A-Za-z0-9_./-]+\.md`)
+	headingRe     = regexp.MustCompile(`^#{1,6}\s+(.*)$`)
+	slugDropRe    = regexp.MustCompile("[^\\p{L}\\p{N}\\s_-]")
 	// 문서가 언급하는 CR 경로. 앞에 무언가.가 붙은 것은 다른 객체의 경로이므로
 	// 제외한다 — Deployment.spec.template 을 우리 CR 로 오인하지 않기 위해서다.
 	// CR 경로는 소문자로 시작한다. `spec.Targets` 처럼 대문자면 Go 필드다.
@@ -65,19 +66,24 @@ var (
 // 헤더와 미확정 절을 요구하지 않는 문서. 각각 이유가 있다.
 var docExempt = map[string]string{
 	"README.md":           "체계 자신을 설명한다",
-	"open-questions.md":   "전체가 미확정이다",
 	"decisions/README.md": "색인이다",
 	"build/plan.md":       "작업 문서이고 끝나면 삭제한다",
 	"build/gates.md":      "작업 문서다",
 }
 
-// CheckDocs 는 docs/ 전체를 훑어 위반을 모은다. root 는 저장소 루트다.
+// CheckDocs 는 .docs/ 전체를 훑어 위반을 모은다. root 는 저장소 루트다.
 func CheckDocs(root string) ([]DocFinding, error) {
-	docsDir := filepath.Join(root, "docs")
+	return checkDocs(filepath.Join(root, ".docs"), filepath.Join(root, "api", "v1alpha1", "types.go"))
+}
+
+func checkDocs(docsDir, typesFile string) ([]DocFinding, error) {
 	var files []string
 	err := filepath.Walk(docsDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
+		}
+		if info.IsDir() && path == filepath.Join(docsDir, "archive") {
+			return filepath.SkipDir
 		}
 		if !info.IsDir() && strings.HasSuffix(path, ".md") {
 			files = append(files, path)
@@ -88,7 +94,7 @@ func CheckDocs(root string) ([]DocFinding, error) {
 		return nil, err
 	}
 
-	specPaths, mapPaths, err := crPaths(filepath.Join(root, "api", "v1alpha1", "types.go"))
+	specPaths, mapPaths, err := crPaths(typesFile)
 	if err != nil {
 		return nil, err
 	}
@@ -99,7 +105,9 @@ func CheckDocs(root string) ([]DocFinding, error) {
 	}
 
 	out := checkDocMap(docsDir, files)
-	out = append(out, checkADRIndex(docsDir, files)...)
+	if _, err := os.Stat(filepath.Join(docsDir, "decisions", "README.md")); err == nil {
+		out = append(out, checkADRIndex(docsDir, files)...)
+	}
 
 	byRel := map[string][]string{}
 	for _, path := range files {
@@ -128,16 +136,150 @@ func CheckDocs(root string) ([]DocFinding, error) {
 		out = append(out, checkLinks(docsDir, rel, lines, anchors)...)
 		out = append(out, checkLinkNames(rel, lines)...)
 		out = append(out, checkCRPaths(rel, lines, specPaths, mapPaths)...)
+		out = append(out, checkFences(rel, lines)...)
 	}
 	return out, nil
 }
 
-// checkDocMap 은 README 의 문서 지도가 실제 파일 집합과 같은지 본다.
-// 문서를 새로 만들고 지도에 안 넣으면 아무도 그것을 읽지 않는다.
-func checkDocMap(docsDir string, files []string) []DocFinding {
-	raw, err := os.ReadFile(filepath.Join(docsDir, "README.md"))
+// checkFrozenDocs는 동결한 archive가 현재 API·Go 선언과 같다고 요구하지 않는다.
+// 파일 지도, ADR 색인, 문서 모양과 내부 링크만 검사한다.
+func checkFrozenDocs(docsDir string) ([]DocFinding, error) {
+	var files []string
+	err := filepath.Walk(docsDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() && strings.HasSuffix(path, ".md") {
+			files = append(files, path)
+		}
+		return nil
+	})
 	if err != nil {
-		return []DocFinding{{"README.md", 0, "읽을 수 없다: " + err.Error()}}
+		return nil, err
+	}
+	anchors, err := docAnchors(files)
+	if err != nil {
+		return nil, err
+	}
+	out := checkDocMap(docsDir, files)
+	out = append(out, checkADRIndex(docsDir, files)...)
+	for _, path := range files {
+		rel, _ := filepath.Rel(docsDir, path)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		lines := strings.Split(string(raw), "\n")
+		isADR := strings.HasPrefix(rel, "decisions/") && rel != "decisions/README.md"
+		out = append(out, checkShape(rel, lines, isADR)...)
+		out = append(out, checkLinks(docsDir, rel, lines, anchors)...)
+		out = append(out, checkLinkNames(rel, lines)...)
+		out = append(out, checkFences(rel, lines)...)
+	}
+	return out, nil
+}
+
+// checkActiveDocs는 .docs의 모양, 지도, 링크를 검사한다.
+// 공개 type과 Go snippet 정합성은 별도 corpus 검증이 담당한다.
+func checkActiveDocs(root string) ([]DocFinding, error) {
+	var files []string
+	docsDir := filepath.Join(root, ".docs")
+	err := filepath.Walk(docsDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() && path == filepath.Join(docsDir, "archive") {
+			return filepath.SkipDir
+		}
+		if !info.IsDir() && strings.HasSuffix(path, ".md") {
+			files = append(files, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	anchors, err := docAnchors(files)
+	if err != nil {
+		return nil, err
+	}
+	var out = checkDocMap(docsDir, files)
+	for _, path := range files {
+		rel, _ := filepath.Rel(docsDir, path)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		lines := strings.Split(string(raw), "\n")
+		out = append(out, checkShape(rel, lines, false)...)
+		out = append(out, checkLinks(docsDir, rel, lines, anchors)...)
+		out = append(out, checkLinkNames(rel, lines)...)
+		out = append(out, checkFences(rel, lines)...)
+	}
+	return out, nil
+}
+
+func checkFences(rel string, lines []string) []DocFinding {
+	open := 0
+	for index, line := range lines {
+		if !strings.HasPrefix(strings.TrimSpace(line), "```") {
+			continue
+		}
+		if open == 0 {
+			open = index + 1
+		} else {
+			open = 0
+		}
+	}
+	if open != 0 {
+		return []DocFinding{{rel, open, "닫히지 않은 Markdown code fence"}}
+	}
+	return nil
+}
+
+func checkCodeDocLinks(root string) ([]DocFinding, error) {
+	var out []DocFinding
+	for _, directory := range []string{"api", "internal"} {
+		base := filepath.Join(root, directory)
+		err := filepath.Walk(base, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			if info.IsDir() || !strings.HasSuffix(path, ".go") {
+				return nil
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			rel, _ := filepath.Rel(root, path)
+			for index, line := range strings.Split(string(raw), "\n") {
+				for _, target := range codeDocPathRe.FindAllString(line, -1) {
+					if _, err := os.Stat(filepath.Join(root, target)); err != nil {
+						out = append(out, DocFinding{rel, index + 1, "존재하지 않는 문서 참조 " + target})
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// checkDocMap 은 지도 문서가 실제 파일 집합과 같은지 본다.
+// 문서를 새로 만들고 지도에 안 넣으면 아무도 읽지 않는다.
+func checkDocMap(docsDir string, files []string) []DocFinding {
+	mapName := "README.md"
+	if _, err := os.Stat(filepath.Join(docsDir, mapName)); err != nil {
+		mapName = "overview.md"
+	}
+
+	raw, err := os.ReadFile(filepath.Join(docsDir, mapName))
+	if err != nil {
+		return []DocFinding{{mapName, 0, "읽을 수 없다: " + err.Error()}}
 	}
 	listed := map[string]bool{}
 	for _, m := range linkRe.FindAllStringSubmatch(string(raw), -1) {
@@ -151,12 +293,12 @@ func checkDocMap(docsDir string, files []string) []DocFinding {
 	var out []DocFinding
 	for _, path := range files {
 		rel, _ := filepath.Rel(docsDir, path)
-		// README 자신과 개별 ADR 은 지도에 낱개로 오르지 않는다.
-		if rel == "README.md" || (strings.HasPrefix(rel, "decisions/") && rel != "decisions/README.md") {
+		// 지도 문서 자신과 개별 ADR 은 지도에 낱개로 오르지 않는다.
+		if rel == mapName || (strings.HasPrefix(rel, "decisions/") && rel != "decisions/README.md") {
 			continue
 		}
 		if !listed[rel] {
-			out = append(out, DocFinding{"README.md", 0,
+			out = append(out, DocFinding{mapName, 0,
 				"문서 지도에 " + rel + " 이 없다 — 지도에 없으면 아무도 읽지 않는다"})
 		}
 	}
@@ -181,8 +323,8 @@ func checkADRIndex(docsDir string, files []string) []DocFinding {
 	listed := map[string]bool{}
 	for _, m := range linkRe.FindAllStringSubmatch(string(raw), -1) {
 		t := strings.SplitN(m[1], "#", 2)[0]
-		// 같은 디렉터리의 파일만 ADR 후보다. `../open-questions.md` 같은
-		// 바깥 링크는 인덱스 표가 아니라 본문 설명이다.
+		// 같은 디렉터리의 파일만 ADR 후보다. `../`처럼 바깥 링크는
+		// 인덱스 표가 아니라 본문 설명이다.
 		if strings.ContainsAny(t, "/:") || !strings.HasSuffix(t, ".md") {
 			continue
 		}
@@ -267,7 +409,15 @@ func docAnchors(files []string) (map[string]map[string]bool, error) {
 			return nil, err
 		}
 		set := map[string]bool{}
+		inFence := false
 		for _, line := range strings.Split(string(raw), "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), "```") {
+				inFence = !inFence
+				continue
+			}
+			if inFence {
+				continue
+			}
 			if m := headingRe.FindStringSubmatch(line); m != nil {
 				set[headingSlug(m[1])] = true
 			}
@@ -284,7 +434,15 @@ func docAnchors(files []string) (map[string]map[string]bool, error) {
 // 편 뒤 마흔 곳 넘게 그렇게 남아 있었다.
 func checkLinkNames(rel string, lines []string) []DocFinding {
 	var out []DocFinding
+	inFence := false
 	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "```") {
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			continue
+		}
 		for _, m := range namedLinkRe.FindAllStringSubmatch(line, -1) {
 			text, target := m[1], m[2]
 			if strings.Contains(target, "://") {
@@ -307,7 +465,15 @@ func checkLinkNames(rel string, lines []string) []DocFinding {
 func checkLinks(docsDir, rel string, lines []string, anchors map[string]map[string]bool) []DocFinding {
 	var out []DocFinding
 	dir := filepath.Dir(filepath.Join(docsDir, rel))
+	inFence := false
 	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "```") {
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			continue
+		}
 		for _, m := range linkRe.FindAllStringSubmatch(line, -1) {
 			raw := m[1]
 			if strings.Contains(raw, "://") {

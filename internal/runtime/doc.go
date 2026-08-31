@@ -5,8 +5,8 @@
 // interval is 100ms rather than 1s.
 //
 // Every execution subject registered here must appear in the ledger in
-// docs/concurrency.md. One that cannot fill the ledger's columns has
-// no business existing.
+// .docs/operations.md#실행-주체-대장. One that cannot fill the ledger's
+// columns has no business existing.
 //
-// Boundary: docs/boundaries.md
+// Boundary: .docs/overview.md
 package runtime

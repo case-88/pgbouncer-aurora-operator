@@ -1,24 +1,23 @@
 # pgbouncer-aurora-operator
 
-Aurora topology를 관측하고, 고정된 두 PgBouncer(writer/reader)의 backend host를 안전하게 맞추는 Kubernetes operator.
+**이 문서가 답하는 질문**: 이 제품은 무엇이며 어디서부터 읽는가?
 
-topology가 바뀌어도 Kubernetes routing은 건드리지 않는다. Deployment와 Service는 고정이고, 바뀌는 것은 PgBouncer의 backend host뿐이다. → [ADR 0001](docs/decisions/0001-fixed-two-dataplanes.md) · [ADR 0002](docs/decisions/0002-topology-moves-backend-only.md)
 
----
+## 이 프로젝트가 해결하는 문제
 
-## 현재
+`pgbouncer-aurora-operator`는 Aurora 토폴로지를 관측해 고정된 Writer/Reader PgBouncer의 백엔드 호스트를 안전하게 맞추는 Kubernetes 오퍼레이터다.
 
-재개발 중이며 코드가 없다. **설계를 먼저 닫는다** — 문서에 타입과 시그니처가 없는 것은 짜지 않는다.
+애플리케이션이 접속하는 Service와 Deployment의 식별값은 토폴로지가 바뀌어도 유지한다. 데이터베이스 연결 경로만 역할 ConfigMap의 `Desired`로 게시하고, 각 Pod의 Agent가 로컬 PgBouncer에 적용한 뒤 `Ack`로 증명한다.
 
-## 문서
+이 README는 현재 제품과 현재 문서 진입점만 설명한다. 설계 근거, 실패·재시작 의미와 정확한 선언은 아래 설계 문서에서 확인한다.
 
-**[docs/README.md](docs/README.md) 부터 읽는다.** 무엇부터 읽어야 하는지가 거기 있다.
+## 설계 문서
 
-| | |
-|---|---|
-| [docs/invariants.md](docs/invariants.md) | 어떤 diff가 거부되는가 |
-| [docs/boundaries.md](docs/boundaries.md) | 각 계층이 무엇을 못 하는가 |
-| [docs/build/plan.md](docs/build/plan.md) | 다음에 무엇을 하는가 |
+처음에는 [정본 설계 문서](.docs/overview.md)를 읽는다. 제품이 해결하는 문제, 전체 구조, 책임 경계와 질문별 다음 문서를 한곳에서 설명한다.
+
+문서별 상세 규칙과 시나리오는 `.docs/overview.md`의 문서 지도를 따라간다. 별도 C4 웹 화면은 제공하지 않는다.
+
+정확한 API·상태·불변식과 실패 계약의 기준은 `.docs/`의 Markdown 문서다.
 
 ## 라이선스
 

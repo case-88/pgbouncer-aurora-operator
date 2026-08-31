@@ -29,11 +29,11 @@
 
 **산출물은 pass/fail이 아니라 숫자다.**
 
-설계 문서에 실측되지 않은 값이 남아 있다. discovery 3s 주기가 충분한지, 프로브 왕복이 100ms 창에 들어오는지, RDS API가 얼마나 걸리는지 ([open-questions.md](../../docs/open-questions.md)에 `모름`으로 있다).
+설계 문서에 실측되지 않은 값이 남아 있다. discovery 3s 주기가 충분한지, 프로브 왕복이 100ms 창에 들어오는지, RDS API가 얼마나 걸리는지 ([관측 설계 문서](../../.docs/observation-control-execution.md)에 `모름`으로 있다).
 
 `failover`가 여기서 특히 값이 크다. **게시가 없어도 관측만으로 설계의 핵심 숫자가 검증된다** — writer 강등 재시작 8.8\~13.7s, 새 topology +6.2s, green writer 개방 +11.2s. 전부 관측 층에서 나온 숫자다.
 
-그래서 이 층의 종료 게이트는 **실측값을 [open-questions.md](../../docs/open-questions.md)에 적는 것**이다. 코드만 돌고 숫자가 안 남으면 이 층을 만든 이유가 없어진다.
+그래서 이 층의 종료 게이트는 **실측값을 [관측 설계 문서](../../.docs/observation-control-execution.md)에 적는 것**이다. 코드만 돌고 숫자가 안 남으면 이 층을 만든 이유가 없어진다.
 
 ## `e2e/` — 배선
 
@@ -80,7 +80,7 @@
 
 클러스터 생성이 10분 단위라 매 실행마다 만들면 반복이 불가능해진다. 미리 만들어 두고 설정이 가리킨다.
 
-최소 2멤버여야 한다. failover로 역할이 바뀌는 것을 봐야 하기 때문이다. 1멤버 클러스터는 reader 풀이 writer를 가리키는 경로([I-11](../../docs/spec/invariants.md#i-11-reader-풀은-비지-않는다))만 확인한다.
+최소 2멤버여야 한다. failover로 역할이 바뀌는 것을 봐야 하기 때문이다. 1멤버 클러스터는 reader 풀이 writer를 가리키는 경로([overview.md](../../.docs/overview.md))만 확인한다.
 
 **멤버 목록은 설정에 받지 않는다.** RDS API의 `DBClusterMembers`가 권위이고, failover하면 적어 둔 값이 그 순간 낡는다.
 
@@ -118,4 +118,4 @@
 | `e2e/` | 시나리오 러너 | B-05 뒤 |
 | `testdata/recorded/` | 기록 | **커밋 여부는 크기를 보고 정한다.** 마스킹이 먼저다 |
 
-`timeouts` 절의 숫자는 지금 **설계 문서의 가정**이다. 실측하면 여기가 아니라 [open-questions.md](../../docs/open-questions.md)가 갱신돼야 한다.
+`timeouts` 절의 숫자는 지금 **설계 문서의 가정**이다. 실측하면 여기가 아니라 [관측 설계 문서](../../.docs/observation-control-execution.md)가 갱신돼야 한다.

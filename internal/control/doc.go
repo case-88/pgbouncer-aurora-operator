@@ -8,5 +8,5 @@
 // or AWS client. Every non-deterministic value arrives as an argument, which
 // is why Decide takes `now`. internal/guard fails the build if that slips.
 //
-// Boundary: docs/boundaries.md
+// Boundary: .docs/overview.md
 package control

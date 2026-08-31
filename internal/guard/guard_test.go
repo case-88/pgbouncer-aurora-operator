@@ -18,7 +18,7 @@ func pkg(name string) string { return module + "/internal/" + name }
 // control 은 볼 수 있다. 커서와 정책이 CR 에 있으므로 타입을 막으면 조립이
 // 그것을 손으로 번역해야 하고, 그 매핑을 빠뜨리면 커서가 조용히 사라진다.
 // 판단이 워크로드를 못 보게 하는 것은 import 금지가 아니라 Snapshot 에 그
-// 필드를 두지 않는 것으로 한다 (docs/boundaries.md).
+// 필드를 두지 않는 것으로 한다 (.docs/overview.md).
 const api = module + "/api/v1alpha1"
 
 // clockCalls are the ways a package can read the wall clock. control takes
@@ -30,7 +30,7 @@ var clockCalls = []string{
 	"time.NewTimer", "time.NewTicker",
 }
 
-// boundaries is docs/boundaries.md, in a form that fails the build.
+// boundaries is .docs/overview.md, in a form that fails the build.
 //
 // Adding a package here is cheap. Removing a rule is a design change and
 // belongs in an ADR first.
@@ -98,7 +98,7 @@ func TestBoundariesHold(t *testing.T) {
 				t.Fatalf("scan %s: %v", name, err)
 			}
 			for _, f := range findings {
-				t.Errorf("%s\n  see docs/boundaries.md", f)
+				t.Errorf("%s\n  see .docs/overview.md", f)
 			}
 		})
 	}
@@ -128,7 +128,7 @@ func TestControlExportsOneFunction(t *testing.T) {
 
 	for _, n := range got {
 		if !want[n] {
-			t.Errorf("control exports %q; only %v may be exported\n  see docs/boundaries.md", n, controlExports)
+			t.Errorf("control exports %q; only %v may be exported\n  see .docs/overview.md", n, controlExports)
 		}
 		delete(want, n)
 	}
@@ -137,16 +137,10 @@ func TestControlExportsOneFunction(t *testing.T) {
 	}
 }
 
-// TestBoundariesMatchDoc pins the Go table above to the list printed in
-// boundaries.md.
-//
-// Without it the two drift, and drift here is not symmetric: a ban that exists
-// only in Go has no written rationale, so the next person to hit it finds a
-// code comment and treats it as settled design. That happened — the ban on
-// importing api/v1alpha1 was never in any ADR, yet ADR 0014 cited it as a
-// reason. A test is what keeps the doc the place you argue with.
+// TestBoundariesMatchDoc는 Go guard 표와 active 책임 경계 문서를 대조한다.
+// 경계를 바꾸면 구현, 문서와 이 표를 같은 변경에서 갱신해야 한다.
 func TestBoundariesMatchDoc(t *testing.T) {
-	doc := filepath.Join("..", "..", "docs", "boundaries.md")
+	doc := filepath.Join("..", "..", ".docs", "overview.md")
 	fromDoc, err := RulesFromDoc(doc, module)
 	if err != nil {
 		t.Fatalf("read %s: %v", doc, err)
@@ -156,7 +150,7 @@ func TestBoundariesMatchDoc(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			docRules, ok := fromDoc[name]
 			if !ok {
-				t.Fatalf("boundaries.md has no line for %q", name)
+				t.Fatalf("overview.md has no boundary line for %q", name)
 			}
 			diffSet(t, "import", boundaries[name].Imports, docRules.Imports)
 			diffSet(t, "call", boundaries[name].Calls, docRules.Calls)
@@ -165,7 +159,7 @@ func TestBoundariesMatchDoc(t *testing.T) {
 
 	for name := range fromDoc {
 		if _, ok := boundaries[name]; !ok {
-			t.Errorf("boundaries.md forbids things for %q but the Go table has no such package", name)
+			t.Errorf("overview.md forbids things for %q but the Go table has no such package", name)
 		}
 	}
 }
@@ -186,12 +180,12 @@ func diffSet(t *testing.T, kind string, code, doc []string) {
 
 	for _, e := range slices.Sorted(maps.Keys(inCode)) {
 		if !inDoc[e] {
-			t.Errorf("%s %q is forbidden in Go but missing from boundaries.md", kind, e)
+			t.Errorf("%s %q is forbidden in Go but missing from overview.md", kind, e)
 		}
 	}
 	for _, e := range slices.Sorted(maps.Keys(inDoc)) {
 		if !inCode[e] {
-			t.Errorf("%s %q is listed in boundaries.md but not forbidden in Go", kind, e)
+			t.Errorf("%s %q is listed in overview.md but not forbidden in Go", kind, e)
 		}
 	}
 }

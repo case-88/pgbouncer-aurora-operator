@@ -9,7 +9,7 @@ import (
 //
 // A nil *Topology means the evidence was not enough to name a writer:
 // discovery timed out, returned no rows after the freshness filter, or turned
-// up no MASTER_SESSION_ID. See docs/evidence.md.
+// up no MASTER_SESSION_ID. See .docs/observation-control-execution.md.
 //
 // Readers is empty on a single-member cluster. There the writer serves reads
 // as well, so the reader role points back at it rather than at nothing.

@@ -1,6 +1,6 @@
 // This file exists to prove the guard actually catches something.
 //
-// It is deliberately in violation of docs/boundaries.md. It lives under
+// It is deliberately in violation of .docs/overview.md. It lives under
 // testdata/, which the go tool ignores, so it never reaches a build. If a
 // refactor ever breaks Scan into a no-op, the fixture test goes red here
 // instead of every real check silently passing.

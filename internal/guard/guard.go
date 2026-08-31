@@ -1,4 +1,4 @@
-// Package guard turns the layer boundaries in docs/boundaries.md into
+// Package guard turns the layer boundaries in .docs/overview.md into
 // checks that fail the build.
 //
 // The boundaries used to be prose. Prose loses: code that violates it still
@@ -126,7 +126,7 @@ func importMatches(path, pattern string) bool {
 //
 // Types are deliberately not counted. A value that crosses a boundary needs a
 // name, so the data types have to be exported; behaviour crossing a boundary
-// is the thing the boundary is about. docs/boundaries.md draws the line
+// is the thing the boundary is about. .docs/overview.md draws the line
 // there and this is the half of it a test can see.
 func ExportedFuncs(dir string) ([]string, error) {
 	entries, err := os.ReadDir(dir)

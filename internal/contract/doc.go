@@ -5,5 +5,5 @@
 // golden fixture rather than by prose, because a wire format that drifts
 // silently is worse than one that never existed.
 //
-// Boundary: docs/contract.md
+// Boundary: .docs/agent-contract.md
 package contract

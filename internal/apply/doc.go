@@ -5,5 +5,5 @@
 // Decision carries a desired end state, not a sequence: when order matters
 // the scenario owes another step, not this package a sort.
 //
-// Boundary: docs/boundaries.md
+// Boundary: .docs/overview.md
 package apply

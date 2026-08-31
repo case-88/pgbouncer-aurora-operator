@@ -6,7 +6,7 @@
 // 중복으로 나를 이유가 없다.
 //
 // 우리 필드 설명은 전부 남는다 — 그것이 필드 의미의 정본이고
-// (docs/spec/crd.md) `kubectl explain` 이 그것을 보여 주는 유일한 경로다.
+// (.docs/configuration.md) `kubectl explain` 이 그것을 보여 주는 유일한 경로다.
 package main
 
 import (
