@@ -1,11 +1,40 @@
 # 운영, 권한과 관측성
 장르: 규범 · 수명: 운영 배선이 바뀔 때
 
-이 문서는 `Manager` 프로세스가 어떻게 시작하고, 어떤 복제본이 외부 변경을 실행하며, 종료·리더 교체·권한·상태 화면·로그·메트릭을 어떻게 다루는지 설명한다.
+## 목차
 
-`Manager`는 감시하도록 설정된 namespace와 CR 이름 범위, 그리고 watch 조건을 통과한 `PgBouncerAurora`만 관리한다. CR 안에 담당 `Manager` 이름을 적어 소유자를 정하지 않는다.
+- [Manager가 시작되는 순서](#manager가-시작되는-순서)
+- [감시 범위와 관리 대상 선택](#감시-범위와-관리-대상-선택)
+- [Lease와 리더 교체](#lease와-리더-교체)
+  - [Lease를 잃었을 때](#lease를-잃었을-때)
+- [실행 주체 대장](#실행-주체-대장)
+  - [중앙 RDS worker](#중앙-rds-worker)
+  - [Agent 교체 시각 관리자](#agent-교체-시각-관리자)
+- [CR별 tick의 직렬 실행](#cr별-tick의-직렬-실행)
+- [종료와 실행 주체 합류](#종료와-실행-주체-합류)
+- [Manager option](#manager-option)
+  - [리더와 감시 범위](#리더와-감시-범위)
+  - [Tick과 관측](#tick과-관측)
+  - [Blue/Green metadata](#bluegreen-metadata)
+  - [RDS](#rds)
+  - [상태·메트릭·로그](#상태메트릭로그)
+  - [option은 기동 전에 검증한다](#option은-기동-전에-검증한다)
+  - [option 표면의 경계](#option-표면의-경계)
+- [권한을 두 신원으로 나눈다](#권한을-두-신원으로-나눈다)
+  - [Operator 권한](#operator-권한)
+  - [Agent 권한](#agent-권한)
+  - [AWS 권한](#aws-권한)
+- [상태 화면이 보여 주는 것](#상태-화면이-보여-주는-것)
+- [CR status의 네 갈래](#cr-status의-네-갈래)
+- [로그는 사건을 남긴다](#로그는-사건을-남긴다)
+- [메트릭은 운영 질문에 답한다](#메트릭은-운영-질문에-답한다)
+- [운영자가 반드시 구분해야 하는 상태](#운영자가-반드시-구분해야-하는-상태)
 
-여러 `Manager` 복제본이 같은 감시 대상을 볼 수 있으므로, Kubernetes Lease로 한 번에 하나만 외부 변경을 실행한다. 다른 복제본은 같은 informer cache를 준비한 대기자다.
+`Manager`는 이 operator의 controller 프로세스다. 프로세스 시작과 리더 교체, 관측 실행 주체의 수명, Kubernetes 쓰기, 상태 화면과 telemetry의 운영 경계를 소유한다.
+
+관리 대상은 `Manager`가 감시하도록 설정한 namespace와 CR 이름 범위 안에서 watch 조건을 통과한 `PgBouncerAurora`다. watch 조건은 CR 이름, 삭제 여부, 관리 대상 label처럼 informer가 전달한 CR을 실제 관리 대상으로 받아들일지를 가르는 조건이다. CR 안에 담당 `Manager` 이름을 적어 소유자를 정하지 않는다.
+
+여러 `Manager` 복제본이 같은 대상을 볼 수 있으므로 Kubernetes Lease가 한 번에 하나만 외부 변경을 실행하게 한다. 외부 변경은 CR status와 workload·ConfigMap 쓰기, Pod 회수처럼 cluster 상태를 바꾸는 동작이다. 다른 복제본은 같은 informer cache를 준비한 대기자다. informer cache는 API 서버에서 LIST·watch한 Kubernetes 객체를 프로세스 안에서 읽기용으로 유지하는 저장소다.
 
 ```text
 모든 Manager replica
@@ -18,9 +47,9 @@ Lease를 얻지 못한 follower
     -> cache 동기화 · 읽기 전용 상태 화면
 ```
 
-## Manager가 시작되는 순서
+# Manager가 시작되는 순서
 
-`Manager`는 다음 순서를 지킨다.
+시작 순서는 새 리더가 완성되지 않은 Kubernetes 상태를 근거로 외부 변경을 시작하지 않게 하는 준비 경계다. 모든 복제본이 읽기 입력과 HTTP 진단 표면을 먼저 준비한 뒤, Lease를 얻은 복제본만 쓰기 주체를 시작한다.
 
 ```text
 1. 상태 확인·메트릭 HTTP 서버 시작
@@ -42,7 +71,7 @@ HTTP 서버가 열렸다는 사실만으로 `ready`라고 하지 않는다. 첫 
 
 리더 여부는 `ready` 조건이 아니다. follower도 cache가 동기화된 정상 대기자이므로 `ready`다.
 
-## 감시 범위와 관리 대상 선택
+# 감시 범위와 관리 대상 선택
 
 관리 대상은 `Manager`의 설정으로 고른다.
 
@@ -57,7 +86,7 @@ HTTP 서버가 열렸다는 사실만으로 `ready`라고 하지 않는다. 첫 
 
 감시 범위가 겹치는 여러 Manager를 운영하려면 namespace와 이름 범위를 겹치지 않게 나눈다. CR에 별도 소유자 선언이나 CR마다 별도 Lease를 추가해 해결하지 않는다.
 
-## Lease와 리더 교체
+# Lease와 리더 교체
 
 같은 감시 범위에서 실행되는 `Manager` 복제본은 하나의 Lease를 두고 경쟁한다. Lease는 외부 변경을 실행할 수 있는 리더를 고르는 장치다.
 
@@ -72,7 +101,9 @@ Pod 회수
 
 Follower도 informer cache와 읽기 전용 상태 화면을 유지할 수 있다.
 
-### Lease를 잃었을 때
+## Lease를 잃었을 때
+
+Lease 상실은 현재 복제본이 외부 변경 권한을 잃었다는 수명 사건이다. 이전 리더의 실행 주체를 끝까지 합류시키지 않으면 새 리더와 외부 요청이 겹칠 수 있으므로, 취소 전달과 종료 대기를 마친 뒤 프로세스 자체를 끝낸다.
 
 ```text
 Lease 갱신 실패
@@ -86,37 +117,111 @@ Lease 갱신 실패
     -> 실제 Kubernetes 상태를 다시 읽고 새 수명 시작
 ```
 
-이미 API 서버로 보낸 요청이 취소 결과와 함께 반영됐는지는 알 수 없다. 이전 리더가 성공했다고 추측해 다음 효과를 시작하지 않는다. 새 리더가 CR status, 실제 workload, 역할 ConfigMap과 Pod Ack를 다시 읽어 남은 일을 계산한다.
+이미 API 서버로 보낸 요청이 취소 결과와 함께 반영됐는지는 알 수 없다. 이전 리더가 성공했다고 추측해 다음 효과를 시작하지 않는다. 새 리더가 CR status, 실제 workload, 역할 ConfigMap의 Contract별 key와 Pod Ack tuple을 다시 읽어 남은 일을 계산한다.
 
-## 실행 주체 대장
+# 실행 주체 대장
 
-자기 수명과 종료 조건이 있는 실행 주체는 다음 대장에만 등록한다. 표에 없는 별도 goroutine, ticker, worker pool과 watch loop를 만들지 않는다.
+실행 주체는 자기 수명과 입력, 출력, 종료 조건을 가진 독립 실행 단위다. 이 대장은 `Manager`가 직접 시작하고 끝내야 하는 실행 주체를 한곳에서 추적한다.
 
-| 번호 | 실행 주체 | 범위 | 주기 또는 시작 | 쓰는 곳 | 종료 |
-|---:|---|---|---|---|---|
-| 1 | SQL discovery worker | CR·lane | 3초, 시작 직후 한 번 | discovery cache | 계획 제거·CR 종료·context |
-| 2 | monitor worker | CR·인스턴스·좌표 | 10초, 준비 1초, 전환 100ms | probe cache | 계획 제거·CR 종료·context |
-| 3 | Blue/Green metadata worker | CR | 배포 없음 60초, 준비 1초, 전환 100ms | metadata cache | 계획 제거·CR 종료·context |
-| 4 | 중앙 RDS worker | 리더 전체 | 시작 직후와 5분, refresh로 앞당김 | CR별 RDS cache | leader context |
-| 5 | control tick actor | CR 하나 | 자체 `NextTick`과 watch 알림 | CR status·workload·ConfigMap | CR 삭제·소유권 상실·leader context |
-| 6 | Agent 교체 시각 관리자 | 리더 전체 | cron 다음 발생까지 대기 | 교체 허가 사건 | leader context |
-| 7 | DNS `resolve` 반복 작업 | CR 하나 | 1초 고정 | resolve cache | CR 종료·context |
+대장에 입력이나 종료 조건이 빠지면 중복 외부 호출과 늦은 cache 쓰기를 누가 멈춰야 하는지 알 수 없다. 그래서 새 goroutine, ticker, worker pool, watch loop를 추가하려면 먼저 아래 행을 완성해야 한다.
 
-Informer cache는 이 대장에 들어가는 project worker가 아니다. 모든 복제본에서 리더 선출 전에 framework가 시작하고 동기화한다.
+| 번호 | 실행 주체 | 범위 | 시작·주기·시간 경계 | 읽는 입력 | 쓰는 곳 | 종료 |
+|---:|---|---|---|---|---|---|
+| 1 | discovery worker | CR·lane | 회차 3초, 회차 제한 1.5초, 연결 수명 600초. Blue/Green에서는 성공한 SQL 뒤 DNS를 같은 회차 안에서 한 번 확인 | writer·reader cluster endpoint, 관측 연결 자격 | lane별 discovery cache | 계획 제거·CR 종료·context |
+| 2 | monitor worker | CR·인스턴스·좌표 | 평상시 10초, 준비 1초, 전환 100ms. 회차 제한 1.5초, 연결 수명 600초 | 인스턴스 이름 또는 IP, 관측 연결 자격 | probe cache | 계획 제거·CR 종료·context |
+| 3 | Blue/Green metadata worker | CR | 배포 없음 60초, 준비 1초, 전환 100ms. 회차 제한 1.5초, 연결 수명 600초 | source·target endpoint, metadata 함수, 관측 연결 자격 | metadata cache | 계획 제거·CR 종료·context |
+| 4 | 중앙 RDS worker | 리더 전체 | 리더 시작 직후, 5분 주기, `RefreshRDS` 요청. SDK 호출마다 1.5초, 전체 호출률 초당 10회 | 관리 대상 CR 전체, RDS API | CR별 RDS cache | leader context |
+| 5 | status snapshot refresher | process | cache sync 뒤 시작, `--status-refresh-interval` | informer cache의 CR·Agent Pod 목록 | 불변 last-known-good status snapshot | process context |
+| 6 | control tick actor | CR 하나 | 자체 `NextTick`과 watch 알림 | CR, 관측 cache, CR별 pending approval edge로 조립한 `Snapshot` | CR status·workload·ConfigMap Contract key·관측 계획 | CR 삭제·관리 대상 제외·leader context |
+| 7 | Agent 교체 시각 관리자 | 리더 전체 | cron의 다음 발생까지 잠든다. polling 주기 없음 | CR별 `spec.agent.upgradeWindow`, 내구 `agentApproval.id` | `{id, source, occurredAt}` 허가 edge | leader context |
 
-RDS는 CR별 worker를 만들지 않는다. 리전 일괄 조회와 호출률 제한을 한곳에서 하기 위해 중앙 worker 하나를 둔다. 결과만 CR별 cache 항목으로 나눈다.
+다음 그림은 framework 표면과 수명·소유 경계 안에 대장의 일곱 주체를 배치해 replica, leader, CR 단위 종료 책임을 보여 준다.
 
-DNS `resolve`는 CR마다 하나를 항상 둔다. Blue/Green 대상이 없을 때는 이름 목록이 비어 있고, 대상이 생기거나 바뀌면 같은 반복 작업에 목록을 넘긴다. 연결을 소유하지 않으므로 이름 목록이 바뀔 때 작업 전체를 다시 만들지 않는다.
+```text
+모든 Manager replica
+│  종료: process context
+├─ informer cache
+├─ HTTP 진단 표면
+├─ status snapshot refresher
+└─ Lease를 얻은 leader
+   │  종료: leader context
+   ├─ 중앙 RDS worker
+   ├─ Agent 교체 시각 관리자
+   └─ CR별 runtime
+      │  종료: CR 삭제 · 관리 대상 제외 · leader context
+      ├─ control tick actor
+      └─ observe.Coordinator
+         ├─ discovery worker
+         │  └─ DNS 확인: 별도 주체가 아니라 같은 discovery 회차 안의 단계
+         ├─ monitor worker
+         └─ Blue/Green metadata worker
+```
 
-## CR별 tick의 직렬 실행
+표의 입력은 주체가 읽을 수 있는 경계를, 출력은 단일 writer가 되어야 하는 위치를 나타낸다. 관측 worker의 계획과 `Snapshot` 의미는 [관측·제어·실행 설계](observation-control-execution.md)를 따른다.
 
-한 CR의 tick은 `runtime`의 실행 단위 하나가 소유한다.
+Informer cache는 모든 복제본에서 리더 선출 전에 framework가 시작하고 동기화하므로 이 대장의 project worker가 아니다. project 코드가 별도 informer loop를 얹으면 그 loop는 새 실행 주체이므로 대장에 들어와야 한다.
+
+RDS 조회는 리전 일괄 조회와 호출률 제한을 공유해야 하므로 CR마다 worker를 만들지 않는다. 중앙 worker 하나가 결과만 CR별 cache 항목으로 나눈다.
+
+DNS는 별도 실행 주체가 아니다. Blue/Green mode의 source·target discovery worker가 SQL에 성공한 경우에만 그 결과의 member hostname을 같은 회차에서 한 번 resolve하고, topology와 member IP 좌표를 한 generation으로 게시한다. SQL 실패 시에는 DNS를 실행하지 않고 member IP 좌표도 갱신하지 않는다.
+
+## 중앙 RDS worker
+
+중앙 RDS worker는 리더 수명 하나에서 관리 대상 전체를 벌크 조회하고 완성된 결과를 CR별 RDS cache로 나누는 실행 주체다. 같은 리전 그림의 관측 시각이 CR마다 어긋나지 않게 하고 전역 호출률을 한곳에서 지키려면 worker도 하나여야 한다.
+
+```text
+리더 시작 ───────────────────────────────┐
+5분 periodic timer ──────────────────────┤
+Decision.RefreshRDS(After) 비동기 요청 ──┴─> 전역 직렬 회차 하나
+                                               │
+                                               ├─ cluster·instance·Blue/Green 페이지 조회
+                                               ├─ SDK HTTP 호출마다 timeout·호출률 제한
+                                               └─ 완성된 결과를 CR별 RDS cache에 교체
+```
+
+`RefreshRDS(After)`는 그 시각 뒤에 시작한 성공 회차가 필요하다는 하한 요청이다. runtime은 관련 cursor를 CR status에 커밋한 뒤 이 요청을 보내며, 결과를 기다리지 않는다. 이미 하한을 만족한 성공 결과가 있으면 새 회차를 만들지 않는다. 회차 중 들어온 요청은 그 회차가 끝난 뒤 필요한 후속 회차 최대 하나로 합친다.
+
+회차가 실패해도 직전 성공 결과를 지우지 않는다. worker가 지수 backoff 뒤 다시 시도하며, control tick이 실패를 보고 100ms마다 재요청하는 경로는 만들지 않는다. 호출률 대기는 회차 안의 실제 SDK 호출 간격을, 실패 backoff는 다음 회차 시작을 늦춘다. 둘은 같은 상태가 아니다.
+
+leader context가 취소되면 호출률 대기와 SDK 호출까지 취소하고 진행 중인 회차를 끝낸 뒤 합류한다. 새 리더는 이전 프로세스의 메모리 cache를 이어받았다고 가정하지 않고 시작 즉시 새 회차를 실행한다.
+
+## Agent 교체 시각 관리자
+
+Agent 교체 시각 관리자는 CR별 `spec.agent.upgradeWindow` cron을 파싱하고 다음 허가 시각까지 잠드는 벽시계 주체다. 분 단위 사건을 1초나 100ms마다 확인하면 아무 변화가 없는 동안 계속 깨어나므로 polling tick을 두지 않는다.
+
+cron의 예정 시각을 event ID로 사용하고, 새 leader는 가장 최근 도래한 시각을 CR `status.collect.agentApproval.id`와 비교해 미처리 edge만 복원한다. 발생 시점에는 이미지를 고르지 않고 CR별 runtime에 `{id, source, occurredAt}`만 전달한다. runtime은 승인 또는 최종 거절 status commit이 성공할 때까지 edge를 latch한다. 이미지 선택과 교체 판단은 [Agent 교체 설계](agent-upgrade.md)가 정한다.
+
+# CR별 tick의 직렬 실행
+
+CR별 tick은 watch 알림이나 `Decision.NextTick` timer가 깨우는 한 번의 판단·실행 회차다. 두 입력이 겹쳐 같은 CR의 판단과 API 쓰기가 동시에 실행되면 같은 관측에서 서로 다른 효과를 시작할 수 있으므로 직렬 경계가 필요하다.
+
+한 CR의 tick은 `runtime`의 실행 단위 하나가 소유한다. `runtime`과 `Decision`의 상세 경계는 [관측·제어·실행 설계](observation-control-execution.md)를 따른다.
 
 ```text
 Kubernetes watch 알림 ─┐
                        ├─> CR별 실행 단위 하나 ─> tick 하나
 Decision.NextTick 타이머 ─┘
 ```
+
+한 tick의 실행 순서는 다음과 같다. 상세 타입과 실패 계약은 [관측·제어·실행 설계](observation-control-execution.md)가 정하고, 여기서는 실행 주체 사이의 순서만 고정한다.
+
+```text
+watch 또는 timer
+  -> cache·CR·pending approval edge를 Snapshot으로 조립
+  -> Decide(Snapshot, now) 한 번
+  -> CR UID·resourceVersion 확인
+     상태 내용이 바뀌면 CR status 먼저 커밋
+  -> commit 성공 뒤 consume 지시가 있으면 approval edge latch 해제
+  -> 일반 workload 수렴
+  -> cutover면 현행 Contract key 추가·옛 key 보존 -> Agent image
+  -> 일반 topology의 현행 `Desired` 게시
+  -> 안전한 옛 key 정리와 허가된 Pod 회수
+  -> Coordinator.Sync(ObservationPlan)
+  -> 필요한 RefreshRDS 요청을 비동기로 제출
+  -> Decision.NextTick 예약
+```
+
+CR UID·resourceVersion 확인이나 status 커밋이 실패하면 그 판단의 뒤쪽 외부 효과를 시작하지 않고 pending approval edge도 유지한다. 반면 status 커밋 뒤 게시가 실패해도 관측 계획은 동기화한다. 다음 판단에 필요한 관측까지 멈추면 게시 실패를 복구할 근거가 사라지기 때문이다.
 
 controller-runtime의 작업 대기열은 같은 key의 알림을 합칠 수 있지만, 자체 timer는 그 대기열 밖에 있다. 따라서 둘이 같은 CR을 동시에 깨울 수 있다.
 
@@ -130,7 +235,9 @@ CR별 실행 단위는 다음을 보장한다.
 
 `Reconcile`은 key를 실행 단위에 전달하는 얇은 진입점이다. `Reconcile`에서 `Snapshot`, `Decision`, API write와 timer를 직접 만들지 않는다.
 
-## 종료와 실행 주체 합류
+# 종료와 실행 주체 합류
+
+종료와 합류는 새 외부 변경을 닫은 뒤 모든 실행 주체의 늦은 쓰기가 끝났음을 확인하고 Lease를 놓는 수명 경계다. 합류 전에 cache를 지우거나 새 리더에게 넘기면 이전 worker의 결과가 새 수명에 섞일 수 있다.
 
 정상 종료는 프로세스 context 취소로 시작한다.
 
@@ -151,34 +258,61 @@ CR별 실행 단위는 다음을 보장한다.
 
 Worker `Stop`이 반환된 뒤에는 해당 worker가 cache에 쓰지 않는다는 보장이 있어야 한다. worker를 멈추기 전에 cache 항목을 지우면 늦게 도착한 결과가 지운 항목을 되살릴 수 있다.
 
-## Manager option
+# Manager option
 
 모든 CR에 공통인 실행 정책은 `Manager` option이다. CR마다 다른 topology와 연결 정책은 CR field다.
 
-### 리더와 감시 범위
+## 리더와 감시 범위
+
+리더와 감시 범위 option은 어떤 CR을 읽고 같은 범위의 복제본 중 누가 외부 변경을 실행할지를 정한다. CR별 소유자 표면을 하나 더 만들면 Lease와 소유권이 갈릴 수 있으므로 이 세 option만 사용한다.
+
+| option | 기본값 | 의미 |
+|---|---:|---|
+| `--watch-namespace` | 전체 namespace | 읽고 관리할 namespace 범위 |
+| `--watch-names` | 전체 이름 | 관리할 CR 이름 집합. 빈 값이나 `*`는 범위 안 전체 |
+| `--leader-elect` | `true` | 같은 감시 범위의 복제본 중 하나만 외부 변경을 실행할지 |
+
+## Tick과 관측
+
+시간 option은 서로 다른 세 질문에 답한다. 관측 주기는 다음 회차를 언제 시작할지, `--postgres-timeout`은 이미 시작한 회차를 언제 완료된 실패로 끝낼지, `--postgres-connect-interval`과 재연결 backoff는 연결을 언제 버리고 다시 시도할지를 정한다.
+
+세 시간을 나누지 않으면 느린 회차 때문에 다음 시작이 늦어진 것과, deadline 안에 끝난 timeout과, 낡거나 끊긴 연결을 다시 여는 중인 상태를 구분할 수 없다. 반대로 option을 더 잘게 쪼개면 연결과 query 제한이 차례로 적용되어 한 회차의 최악 시간이 두 배가 된다.
 
 ```text
---watch-namespace
---watch-names
---leader-elect
-```
+관측 완료 ── 관측 주기 ──> 다음 회차 시작
+                              │
+                              ├─ 연결이 필요하면 열기
+                              └─ query와 성공한 SQL 뒤의 DNS 단계
+                                  └─ 전체가 --postgres-timeout 하나 안에서 끝남
 
-### Tick과 관측
+연결 생성 ── --postgres-connect-interval + 만료 jitter ──> 연결 교체
+연결 실패 ── 즉시 첫 재시도 ──> 지수 backoff + jitter ──> 다시 연결
+```
 
 | option | 기본값 | 의미 |
 |---|---:|---|
 | `--reconcile-interval` | `1s` | 안정 상태 tick의 기본값 |
 | `--reconcile-fast-interval` | `100ms` | failover·Blue/Green 창의 기본값 |
-| `--discovery-interval` | `3s` | `aurora_replica_status()` 조회 주기 |
-| `--postgres-timeout` | `1.5s` | 연결과 query를 포함한 한 관측 회차 제한 |
-| `--postgres-connect-interval` | `600s` | 관측 연결을 다시 만드는 수명 |
-| `--monitor-interval` | `10s` | 평상시 monitor 주기 |
-| `--monitor-prepared-interval` | `1s` | Blue/Green 준비 모드 monitor 주기 |
-| `--monitor-fast-interval` | `100ms` | 전환 중 monitor 주기 |
+| `--discovery-interval` | `3s` | `aurora_replica_status()` 조회 회차를 시작하는 주기 |
+| `--postgres-timeout` | `1.5s` | 연결과 query를 포함한 한 PostgreSQL 관측 회차 제한 |
+| `--postgres-connect-interval` | `600s` | 관측 연결을 버리고 다시 만드는 수명과 재연결 backoff 상한 |
+| `--monitor-interval` | `10s` | 평상시 monitor 회차를 시작하는 주기 |
+| `--monitor-prepared-interval` | `1s` | Blue/Green 준비 mode monitor 회차를 시작하는 주기 |
+| `--monitor-fast-interval` | `100ms` | 전환 중 monitor 회차를 시작하는 주기 |
 
-`--postgres-timeout`은 SQL discovery, monitor와 Blue/Green metadata가 함께 사용한다. 연결 제한과 query 제한을 따로 두어 한 회차의 최악 시간이 두 배가 되게 하지 않는다.
+관측 worker는 한 회차가 끝난 뒤 해당 관측 주기만큼 쉬고 다음 회차를 시작한다. 밀린 tick을 몰아서 실행하지 않으므로 timeout이 반복돼도 관측 주기가 재시도 빈도의 하한으로 남는다.
 
-### Blue/Green metadata
+`--postgres-timeout`은 SQL discovery, monitor, Blue/Green metadata에 적용한다. Blue/Green discovery에서 SQL이 성공해 DNS를 확인하면 그 단계도 같은 회차 제한 안에 있고, 연결이 둘인 회차도 하나의 deadline 아래 동시에 질의한다. 정상 왕복은 같은 VPC에서 p50 21ms·p95 32ms였고, 도달할 수 없는 대상은 약 1.3초에 스스로 실패했다. 기본값 1.5초는 그 자연 실패를 자르지 않으면서 강등 중인 인스턴스가 회차를 계속 붙들지 못하게 한다.
+
+별도 `--postgres-connect-timeout` option은 두지 않는다. `--postgres-timeout`을 driver의 connect에도 적용해 DNS lookup처럼 context 취소만으로 끊기 어려운 연결 경로까지 같은 회차 예산으로 막는다. RDS API, Kubernetes informer와 쓰기, control tick, Agent의 PgBouncer 명령에는 이 option을 적용하지 않는다.
+
+`--postgres-connect-interval`은 연결이 성공한 뒤의 수명이다. 이미 열린 연결은 DNS가 새 IP를 가리키거나 Secret이 rotate돼도 옛 IP와 자격을 계속 쓸 수 있고, query가 성공하면 그 낡음을 실패로 알리지 않는다. 수명이 끝나면 jitter를 더한 시각에 연결을 버리고 즉시 새 연결과 관측을 시도한다.
+
+재연결이 실패하면 첫 실패 뒤에는 즉시 한 번 더 시도하고, 이후에는 지수 backoff와 jitter를 적용한다. backoff 상한은 `--postgres-connect-interval`이며, 성공하면 실패 횟수와 backoff를 초기화한다. 이 대기는 다음 연결 시도를 늦출 뿐 이미 완료된 관측 결과나 관측 주기의 뜻을 바꾸지 않는다.
+
+## Blue/Green metadata
+
+Blue/Green metadata option은 배포 유무와 전환 상태를 PostgreSQL 함수로 확인하는 관측 회차를 설정한다. 일반 discovery가 Blue/Green switch를 직접 알려 주지 않으므로 전환 창에서는 이 관측만 더 빠르게 돌린다.
 
 | option | 기본값 | 의미 |
 |---|---:|---|
@@ -189,18 +323,22 @@ Worker `Stop`이 반환된 뒤에는 해당 worker가 cache에 쓰지 않는다�
 
 함수 이름은 모든 CR에 공통인 프로세스 옵션이다. CR마다 다른 값으로 두지 않는다.
 
-### RDS
+## RDS
+
+RDS option은 리더 전체가 공유하는 중앙 worker의 API 회차와 호출률을 정한다. CR별 호출로 나누면 같은 리전의 페이지 조회가 중복되고 전역 호출률을 지킬 수 없으므로 한 회차로 묶는다.
 
 | option | 기본값 | 의미 |
 |---|---:|---|
 | `--rds-api-region` | SDK 기본값 | 모든 RDS 호출의 리전 |
 | `--rds-api-interval` | `5m` | 중앙 일괄 조회 주기 |
-| `--rds-api-timeout` | `1.5s` | RDS 호출 제한 |
+| `--rds-api-timeout` | `1.5s` | SDK HTTP 호출 하나의 제한. 전체 일괄 회차 제한이 아님 |
 | `--rds-api-per-second` | `10` | 페이지 호출률 상한. 몰아 쏘지 않음 |
 
-호출률 제한에 걸리면 회차를 버리지 않고 기다린다. 실패 뒤 지수 대기는 다음 회차를 늦추며, 두 규칙은 별개다.
+호출률 제한은 burst를 허용하지 않고 SDK HTTP 호출마다 적용한다. 상한에 걸리면 회차를 버리지 않고 기다린다. 실패 뒤 지수 backoff는 다음 회차의 시작을 늦추며, 호출 사이의 대기와는 별개다.
 
-### 상태·메트릭·로그
+## 상태·메트릭·로그
+
+이 option 묶음은 controller 작업 대기열과 운영 표면을 연다. CR별 tick 직렬화나 로그 field 의미를 바꾸는 값이 아니라, HTTP 주소·갱신 주기·출력 형식을 정하는 프로세스 배선이다.
 
 | option | 기본값 | 의미 |
 |---|---:|---|
@@ -213,9 +351,11 @@ Worker `Stop`이 반환된 뒤에는 해당 worker가 cache에 쓰지 않는다�
 
 `--workers`를 늘리는 것만으로 한 CR의 동시성을 해결하지 않는다. 작업 대기열 워커와 자체 tick 실행 단위의 직렬 경계는 서로 다르다.
 
-### option은 기동 전에 검증한다
+메트릭에는 CR·member·Pod 이름이 label로 들어가므로 public Service나 Ingress를 만들지 않는다. HTTPS와 Kubernetes 인증·인가가 필요해지면 이 주소 option과 섞지 않고 별도 운영 표면으로 설계한다.
 
-Manager는 다음을 만족하지 않는 설정으로 시작하지 않는다.
+## option은 기동 전에 검증한다
+
+기동 전 검증은 모든 CR에 공통인 프로세스 설정이 실행 가능한지를 확인하는 경계다. 잘못된 공통값으로 일부 CR만 관측하게 두면 같은 프로세스 안에서 안전 조건이 갈리므로 `Manager` 전체를 시작하지 않는다.
 
 ```text
 모든 duration                 0보다 커야 함
@@ -228,12 +368,14 @@ metrics·health 주소           0 또는 유효한 host:port
 알 수 없는 flag               기동 오류
 ```
 
-이 검증은 Manager를 띄운 뒤 condition으로 알리는 문제가 아니다. 잘못된 프로세스 설정은 어떤 CR도 안전하게 관측·판단할 수 없으므로 기동 단계에서 드러내야 한다.
+이 실패는 CR condition으로 알릴 문제가 아니다. `Manager`가 뜨기 전의 option에는 안전하게 상태를 쓸 관리 대상도 없으므로 기동 오류로 드러낸다.
+
+시간 option은 양수이면 서로의 상대 순서를 검증하지 않는다. 예를 들어 fast와 normal이 같거나 fast가 더 커도 runtime 안전 경계는 깨지지 않으므로 기동 오류나 warning으로 바꾸지 않는다.
 
 
-### 만들지 않는 option
+## option 표면의 경계
 
-다음은 현재 설계에 두지 않는다.
+option은 운영자가 실제로 독립 조정할 수 있는 축만 노출한다. 같은 수명이나 Lease 규칙을 두 이름으로 제어하면 값의 조합마다 의미가 달라지고, 어느 값을 우선할지 새 계약이 필요해진다.
 
 ```text
 --base-interval
@@ -246,13 +388,25 @@ metrics·health 주소           0 또는 유효한 host:port
 --writer-change-timeout
 ```
 
-CR별 owner claim과 그 갱신 주기를 별도로 만들지 않는다. 감시 범위와 하나의 Lease가 Manager의 실행 범위를 정한다.
+`--base-interval`은 중앙 스케줄러가 시각이 된 CR을 큐에 넣던 주기지만, 각 CR의 control tick이 `Decision.NextTick`으로 다음 회차를 자체 예약하므로 조정할 대상이 없다.
 
-## 권한을 두 신원으로 나눈다
+CR별 owner claim과 그 갱신 주기는 감시 범위와 하나의 Lease가 이미 답하므로 만들지 않는다. `--leader-election-id`는 같은 감시 범위의 복제본이 공유해야 하는 Lease를 임의로 갈라 리더 둘을 만들 수 있으므로 노출하지 않고, Lease 이름과 위치는 Manager 배포의 운영 설정으로 정한다.
 
-Operator와 `Agent`는 서로 다른 ServiceAccount를 사용한다.
+`--max-workers`는 관측 동시성을 조이는 값이다. 관측 worker를 줄이면 `probe`가 큐에서 기다려 전환 감지가 늦어지고, 연결 계층에서는 감지 지연이 호출 부하보다 비싸다. 자원 상한은 이 option이 아니라 Pod 리소스 제한으로 건다. controller-runtime 작업 대기열 크기는 `--workers`가 이미 따로 노출한다.
 
-### Operator 권한
+`--rds-api-bluegreen-interval`과 `--rds-api-immediate-per-second`는 정기 조회와 앞당긴 조회가 같은 회차·같은 cache·같은 전역 호출률을 쓰므로 갱신 경로를 나눌 것이 없다.
+
+`--writer-change-timeout`은 Aurora failover API가 목표 소요 시간을 입력받지 않으므로 사용자가 조정해 얻을 수 있는 제어가 없다. 실측한 구 writer 부재 8.8~13.7초를 내부 상수 `writerChangeTimeout` 30초가 전부 덮으므로 CR field도 Manager option도 아닌 내부 시나리오 상수로 둔다. 같은 30초 시나리오는 [reader/writer 전환 시나리오](reader-writer-scenarios.md)에, CR 표면에 두지 않는 이유는 [설정 표면](configuration.md)에 있다.
+
+관측 연결 timeout도 `--postgres-timeout`에 포함되므로 별도 option을 추가하지 않는다.
+
+# 권한을 두 신원으로 나눈다
+
+Operator와 `Agent`는 서로 다른 ServiceAccount를 사용한다. Agent가 붙은 PgBouncer Pod 하나가 침해돼도 CR·workload·RDS를 바꿀 권한까지 얻지 않게 하는 최소 권한 경계다.
+
+## Operator 권한
+
+Operator 신원은 판단 입력을 읽고, 고정 data plane과 역할별 Contract key의 `Desired`를 게시·보존·정리하며, leader를 고르는 데 필요한 동작만 가진다. 코드가 아래에 없는 자원이나 동사를 요구한다면 권한 누락으로만 보지 말고 소유 경계가 바뀐 것인지 먼저 검토한다.
 
 | 자원 | 필요한 동작 | 이유 |
 |---|---|---|
@@ -261,16 +415,22 @@ Operator와 `Agent`는 서로 다른 ServiceAccount를 사용한다.
 | `pgbouncerauroras/finalizers` | `update` | 삭제 시 정리 |
 | `deployments` | `get`, `list`, `watch`, `create`, `update`, `patch` | 고정 writer·reader workload |
 | `services` | `get`, `list`, `watch`, `create`, `update`, `patch` | 고정 client 경로 |
-| `configmaps` | `get`, `list`, `watch`, `create`, `update`, `patch` | 역할별 Desired 게시 |
+| `configmaps` | `get`, `list`, `watch`, `create`, `update`, `patch` | 역할별 Contract key의 `Desired` 게시·보존·정리 |
 | `poddisruptionbudgets` | `get`, `list`, `watch`, `create`, `update`, `patch` | 선택한 역할 보호 |
 | `pods` | `get`, `list`, `watch`, `delete` | Ack·Ready 관측과 응답 없는 Pod 회수 |
 | `secrets` | `get`, `list`, `watch` | 관측 연결 자격과 교체 감지 |
 | `events` | `create`, `patch` | 거부·전환 사건 보고 |
 | `leases` | `get`, `list`, `watch`, `create`, `update` | 리더 선출 |
 
-Deployment·Service·ConfigMap은 직접 삭제하지 않는다. CR의 ownerReference와 Kubernetes garbage collector가 정리한다. Pod 삭제는 `podReclaimTimeout`에 따른 회수 하나만 허용한다.
+Operator는 CR이 가리킨 Secret을 API로 읽어 PostgreSQL 관측 연결을 여는 데만 사용한다. Secret 값을 ConfigMap·CR status·로그로 다시 쓰지 않는다. `list`와 `watch`는 rotation을 알아 `--postgres-connect-interval` 만료 전에도 기존 연결을 버리고 새 자격으로 열기 위해 필요하다.
 
-### Agent 권한
+`--watch-namespace`가 없으면 cluster 범위의 CR과 관리 대상을 보므로 ClusterRole과 ClusterRoleBinding을 사용한다. namespace를 제한하면 그 namespace의 인스턴스 자원은 Role과 RoleBinding으로 좁힌다. 부하를 줄이려고 권한 범위를 넓히지 않고 감시 범위를 나눈다.
+
+Deployment·Service·ConfigMap·PDB 객체는 직접 삭제하지 않는다. CR의 ownerReference와 Kubernetes garbage collector가 정리한다. Contract cutover가 끝난 뒤 역할 ConfigMap의 옛 data key를 제거하는 patch는 객체 삭제가 아니다. Pod 삭제는 `podReclaimTimeout`에 따른 회수 하나만 허용한다.
+
+## Agent 권한
+
+Agent 신원은 자기 역할 ConfigMap에서 자기 바이너리 Contract의 `Desired` key를 읽고 적용 결과를 자기 Pod annotation에 쓰는 data plane 신원이다. 다른 Contract key를 fallback으로 읽거나 판단·workload 변경에 참여하지 않으므로 아래 두 자원 밖의 권한을 갖지 않는다.
 
 ```text
 pods       get · patch
@@ -281,7 +441,11 @@ Agent는 자기 Pod annotation을 patch하고 자기 역할 ConfigMap을 읽는�
 
 Secret은 API 권한을 주지 않는다. Pod에 mount된 파일을 읽는다.
 
-### AWS 권한
+Kubernetes RBAC는 namespace 안에서 “자기 Pod 하나만 patch”를 직접 표현하지 못한다. 따라서 Agent ServiceAccount에는 Pod `get`·`patch` 밖의 쓰기 권한을 추가하지 않고, `get`은 기존 annotation 중 Agent 소유 key만 바꾸기 위해 사용한다.
+
+## AWS 권한
+
+AWS 권한은 Aurora의 cluster·instance·Blue/Green 배포를 관측하는 읽기 셋이다. Operator는 switchover를 시작하거나 RDS 자원을 생성·변경·삭제하지 않는다.
 
 ```json
 {
@@ -295,80 +459,87 @@ Secret은 API 권한을 주지 않는다. Pod에 mount된 파일을 읽는다.
 }
 ```
 
-RDS에 전환·생성·삭제 권한을 주지 않는다. `Describe` 호출이 resource 단위 조건을 받지 않는 API이므로 범위는 위 세 동작으로 제한한다.
+`Resource: "*"`는 세 `Describe` API가 resource 단위 권한 제한을 받지 않기 때문에 필요하다. 동작은 위 세 가지로 닫아 두며 `rds:*`를 허용하지 않는다.
 
-자격증명은 IRSA를 사용한다. 액세스 키를 Kubernetes Secret에 직접 넣지 않는다.
+자격증명은 IRSA로 Pod의 ServiceAccount와 AWS role을 연결한다. 장기 액세스 키를 Kubernetes Secret에 넣으면 회전이 사람의 일이 되고 비밀을 다시 운반하게 되므로 사용하지 않는다.
 
-## 상태 화면은 두 번째 판단기가 아니다
+# 상태 화면이 보여 주는 것
 
-상태 화면은 모든 replica에서 제공한다. 리더만 제공하면 follower로 들어온 운영 요청이 빈 화면을 받기 때문이다.
+상태 화면은 CR이 이미 가진 판단 결과와 Agent가 남긴 원문을 운영자에게 보여 주는 읽기 전용 snapshot이다. topology와 건강을 다시 계산하면 `control`과 다른 두 번째 판단 경로가 생기고, 둘이 어긋났을 때 어느 쪽이 맞는지 판정할 수 없다.
 
-화면이 읽는 것은 다음뿐이다.
+모든 replica가 상태 화면을 제공한다. leader만 제공하면 follower로 들어온 운영 요청이 빈 화면을 받아 정상 대기자를 장애로 오해할 수 있다.
+
+화면은 `--status-refresh-interval`마다 informer cache에서 CR 목록과 Agent Pod 목록을 각각 한 번 읽어 불변 snapshot을 완성한다. Pod에서는 다음 두 annotation의 원문만 꺼낸다.
 
 ```text
 CR metadata와 status
 Agent가 Pod annotation에 남긴 state·stats 원문
 ```
 
-화면은 Aurora, Deployment, observation cache를 직접 읽지 않는다. writer·reader와 건강 상태를 다시 계산하면 `control`과 다른 두 번째 판단 경로가 생긴다.
+화면은 Pod의 Ack·Ready·이미지나 Deployment를 해석하지 않고, Aurora와 observation cache도 읽지 않는다. `state`와 `stats`는 표시할 때만 해석하며 writer·reader와 건강 상태를 다시 판정하지 않는다.
 
-상태 화면 갱신이 실패하면 마지막으로 완성한 화면을 유지한다. nil reader 때문에 Manager를 종료하지 않는다.
+갱신이 실패하면 마지막으로 완성한 불변 snapshot을 유지한다. reader가 nil이면 HTTP 오류로 표현하되 진단 화면 실패 때문에 `Manager`를 종료하지 않는다.
 
-## CR status의 네 갈래
+# CR status의 네 갈래
+
+CR status는 재시작 뒤 다음 판단에 다시 쓰는 내구 상태와, 운영자에게만 보여 주는 표시 상태를 나눈다. 이 경계를 섞으면 비어 있거나 잠시 낡을 수 있는 표시값이 topology 변경의 근거가 된다.
 
 | 갈래 | 용도 | 다음 판단에서 읽는가 |
 |---|---|---:|
 | `transition` | topology 전환의 phase·step·payload·종료 기록 | 예 |
-| `collect` | Blue/Green target 묶음, 마지막 처리 배포, Agent 교체 승인 | 예 |
+| `collect` | Blue/Green target 묶음, 마지막 처리 배포, 마지막 허가 edge와 Agent 교체 승인·cutover `Desired` | 예 |
 | `report` | 현재 writer·reader·health·게시·RDS metadata 표시 | 아니오 |
 | `conditions` | Ready·SpecAccepted·AgentCompatible·ReaderFallback·Transitioning | 아니오 |
 
-`report`에 관측을 복사했다고 `control`이 그 값을 읽지 않는다. 표시값이 비어 있거나 잠시 낡은 것을 이유로 topology를 바꾸지 않는다.
+`control`은 `transition`과 `collect`만 다음 `Snapshot`의 판단 입력으로 받는다. `report`에 관측을 복사해도 되읽지 않고, 표시값이 비었거나 잠시 낡았다는 이유로 topology를 바꾸지 않는다.
 
-## 로그는 사건을 남긴다
+`transition`이 없으면 이 CR에서 topology 전환이 아직 시작되지 않은 것이다. `EndedAt`이 있으면 전환이 끝나 종착 기록으로 남은 것이므로 진행 중으로 읽지 않는다.
 
-Manager와 `Agent`가 공유하는 것은 사건의 의미와 plain·json 형식이다. 로그 출력기와 초기화는 각 프로세스가 소유한다.
+# 로그는 사건을 남긴다
 
-운영 사건은 `component`, 공통 `context`, 사건별 `data`로 나눈다.
+운영 로그는 `Manager`와 `Agent`가 일어난 사건을 같은 어휘로 남기는 운영 계약이다. dashboard·alert·query가 field와 값에 의존하므로 내부 함수나 파일 이름이 바뀌어도 이 어휘를 함께 바꾸지 않는다. 각 프로세스는 자기 출력기와 초기화를 소유하되 `plain`과 `json`에서 같은 의미를 낸다.
+
+한 사건은 소유 subsystem인 `component`, 공통 검색 좌표인 context field, 사건별 추가 값인 `data`로 나눈다. 자유로운 `data` key가 같은 이름의 공통 field를 덮을 수 없게 분리한다.
+
+| 층 | field 또는 값 | 의미 |
+|---|---|---|
+| 기록 | `ts`, `level`, `component`, `msg`, `error` | 기록 시각, 중요도, 사건 소유자, 메시지와 오류 |
+| context | `cr`, `uid`, `role`, `member`, `target` | 대상 CR과 역할·구성원 좌표 |
+| context | `transition`, `phase`, `step`, `contract`, `generation`, `outcome`, `exit` | 전환과 Contract별 게시 tuple, 사건 결과 좌표 |
+| data | 사건별 key | 공통 검색 좌표가 아닌 추가 값 |
+
+`component`는 사건을 만든 subsystem이다.
 
 ```text
-component
-    evidence · writer · reader · bluegreen · upgrade
-    discovery · monitor · bg_metadata · dns · rds · kube
-    reconcile · apply · agent · web
-
-context
-    cr · uid · role · member · target
-    transition · phase · step · generation · outcome · exit
-
-data
-    사건별 추가 값
+판단    evidence · writer · reader · bluegreen · upgrade
+관측    discovery · monitor · bg_metadata · rds · kube
+실행    reconcile · apply · agent
+표시    web
 ```
 
-운영 사건의 공통 값은 `ts`, `level`, `component`, `msg`, `error`, `cr`, `uid`, `role`, `member`, `target`, `transition`, `phase`, `step`, `generation`, `outcome`, `exit`이다. 사건별 값은 `data` 아래에 둔다.
-`level`은 `error`, `info`, `debug` 세 단계다. `outcome`은 `ok`, `error`, `timeout`, `conflict`, `refused`, `throttled` 중 하나를 사용한다.
+discovery 사건에는 DNS 수행 여부만 `data.dns = checked | skipped`로 남긴다. `checked`는 Blue/Green의 성공한 SQL 결과에서 member hostname을 확인했음을, `skipped`는 평상시이거나 SQL이 실패해 DNS를 실행하지 않았음을 뜻한다.
 
-`plain`과 `json`은 같은 의미와 필드를 다른 모양으로 표현한다. 시각은 실제 기록을 맡은 출력기가 UTC RFC3339 millisecond로 찍고, 관측 시각은 `data`에 따로 둔다. 100밀리초마다 반복되는 정상 관측은 높은 단계 로그로 계속 남기지 않고, 실제 상태 변화와 운영자가 조치할 오류만 올린다.
+`data.phase = sql | dns`는 사용하지 않는다. DNS를 별도 phase로 부르지 않기로 했으므로 로그 어휘가 그 폐기한 실행 모델을 되살리면 안 된다. 다만 공통 context의 `phase`는 topology 전환 단계를 나타내므로 그대로 사용한다.
 
-정상 관측과 `source` lane은 반복해 노출하지 않는다. Blue/Green 대상 관측일 때만 `target=true`를 붙인다.
+`level`은 즉시 조치가 필요한 `error`, 상태가 바뀐 `info`, `--log-development`에서만 내는 판단 근거 `debug`로 닫는다. `outcome`은 `ok`, `error`, `timeout`, `conflict`, `refused`, `throttled` 중 하나다. 자유로운 오류 문장을 `outcome`처럼 사용하지 않는다.
 
-다음과 같은 사건을 안정된 이름으로 남긴다.
+`plain`과 `json`은 같은 field와 의미를 다른 모양으로 표현한다. 출력기는 실제 기록 시각을 UTC RFC3339 millisecond의 `ts`로 찍고, 관측 시각은 `data.observed_at`에 따로 둔다. 두 시각을 합치면 scheduling이나 queueing 지연을 관측 지연으로 볼 수 없다.
 
-- writer·reader topology 변화
-- 관측 실패와 timeout
-- 근거 부족으로 변경을 막음
-- 상태 충돌
-- ConfigMap 게시 성공·실패
-- 전환 시작·완료·timeout·failed·canceled
-- Agent Ack 지연
-- Pod 회수
+context field는 정해진 순서로, `data` key는 이름순으로 출력한다. 메시지·오류·data 문자열의 줄바꿈은 `\n`으로 escape하여 사건 하나가 물리적 로그 한 줄을 넘지 않게 한다.
 
-함수 호출이 끝났다는 로그를 모든 틱에 남기지 않는다. 정상 수렴은 낮은 진단 단계로 보내고, 실제 상태 전이와 운영자가 조치해야 하는 오류만 높은 단계로 남긴다.
+정상 관측과 `source` lane은 반복해 노출하지 않는다. Blue/Green target을 실제로 관측한 사건에만 `target=true`를 붙인다.
 
-## 메트릭은 운영 질문에 답한다
+안정된 사건 이름을 쓰는 대상은 writer·reader topology 변화, 관측 실패와 timeout, 근거 부족에 따른 변경 차단, 상태 충돌, Agent 허가 승인·거절, Contract key 게시·정리, 전환 시작·종료, Agent Ack 지연과 Pod 회수다.
 
-메트릭 이름과 label은 운영 계약이다.
-메트릭 등록소는 `Manager`가 주입한다. 패키지 전역 등록소에 묶지 않아 실행 단위와 검증 환경이 서로 섞이지 않는다.
+아무 변화가 없는 tick은 summary 로그를 남기지 않는다. 상태가 바뀐 tick은 판단 결과를 summary 한 줄에 담고, 함수가 끝났다는 로그를 단계마다 추가하지 않는다. 100ms 정상 관측은 `info`로 반복하지 않고 실제 상태 전이와 운영자가 조치할 오류만 높은 level로 올린다.
+
+# 메트릭은 운영 질문에 답한다
+
+메트릭 이름, 종류와 label은 운영 질문을 안정된 query로 답하게 하는 계약이다. dashboard와 alert가 이 조합에 의존하므로 내부 패키지나 함수가 바뀌어도 함께 바꾸지 않는다.
+
+메트릭 등록소는 `Manager`가 주입한다. 패키지 전역 등록소를 공유하면 서로 다른 실행 단위와 검증 환경의 시계열이 섞이고 중복 등록의 원인을 숨기게 된다.
+
+`histogram`은 반복되는 시간 표본의 분포를, `gauge`는 현재 값이나 age를, `counter`는 실제로 일어난 외부 동작의 누적 횟수를 나타낸다.
 
 | 이름 | 종류 | label | 답하는 질문 |
 |---|---|---|---|
@@ -384,9 +555,24 @@ data
 | `pgba_rds_call_total` | counter | `outcome` | RDS 호출이 실패·timeout·제한되는가 |
 | `pgba_agent_ack_lag_seconds` | gauge | `cr`, `role`, `pod` | 어떤 Pod의 Agent 적용이 늦는가 |
 
-실제 외부 동작만 counter로 센다. `Decision.Publish`가 있어도 내용이 같아 ConfigMap 쓰기를 생략하면 게시 성공으로 세지 않는다.
+관측 age는 마지막으로 완료된 결과의 `ObservedAt`부터 잰다. 성공뿐 아니라 timeout과 연결 실패도 완료된 관측 결과이므로 worker가 계속 결과를 내면 age가 갱신된다. `StartedAt`만 있고 결과가 오지 않는 worker stall은 age를 갱신하지 않는다. 완료된 실패와 결과 없음의 상세 경계는 [관측·제어·실행 설계](observation-control-execution.md)를 따른다.
 
-`source`와 정상 관측은 기본 메트릭 갈래에 두고, 실제 Blue/Green 대상이 있을 때만 대상 메트릭 갈래를 만든다. CR·구성원·Pod가 사라지면 관련 시계열도 삭제한다.
+관측 age metric의 `component` 어휘도 닫혀 있다.
+
+```text
+pgba_observation_age_seconds               discovery · bg_metadata · rds · kube
+pgba_member_observation_age_seconds        monitor
+pgba_target_observation_age_seconds        discovery
+pgba_target_member_observation_age_seconds monitor
+```
+
+DNS는 성공한 discovery 회차 안의 단계이므로 독립 age나 observer kind를 만들지 않는다.
+
+정상 `source` 관측은 기본 metric family에 두고, 실제 Blue/Green target이 있을 때만 target family를 만든다. 기본 경로마다 `source`나 `target=false` label을 반복해 시계열을 늘리지 않는다.
+
+`pgba_observer_count`는 `discovery`, `monitor`, `bg_metadata` 주체의 계획값 `desired`와 실제값 `running`을 같은 좌표에서 보여 준다. DNS는 discovery 회차의 단계이므로 별도 kind로 세지 않고, 중앙 RDS worker와 control tick도 CR별 관측 주체 수에 넣지 않는다.
+
+실제 외부 동작만 counter로 센다. `Decision.Publish`가 있어도 현행 Contract key 내용이 같아 쓰기를 생략하면 `pgba_publish_total`을 올리지 않는다. clean cutover의 새 `Desired` key 추가는 게시 한 건이며 옛 key 정리는 게시가 아니다. RDS는 논리 회차가 아니라 pagination을 포함한 실제 HTTP 왕복마다 `pgba_rds_call_total` 한 건으로 센다.
 
 틱 실행 시간과 예약 지연은 따로 잰다.
 
@@ -395,17 +581,21 @@ tick duration = tick 종료 시각 - tick 시작 시각
 schedule lag  = 실제 시작 시각 - 예약 시작 시각
 ```
 
-`pgba_observer_count`는 계획한 주체(`desired`)와 실제 실행 중인 주체(`running`)를 함께 보여 준다. 중앙 RDS worker와 control tick은 CR별 관측 주체 수에 넣지 않는다. CR·구성원·Pod가 사라지면 관련 메트릭 시계열도 함께 지운다.
+둘을 합치면 실행이 느린 것과 실행 주체가 제때 CPU를 얻지 못한 것을 구분할 수 없다. 두 값은 반복 표본이므로 histogram으로 남긴다.
 
-Agent Ack 지연은 다음 두 시각 중 늦은 시각을 기준으로 잰다.
+Agent Ack 지연은 현행 Contract 목표를 기준으로 다음 두 시각 중 늦은 시각부터 잰다.
 
 ```text
-현재 시각 - max(Pod 생성 시각, 해당 역할의 Desired 게시 시각)
+현재 시각 - max(Pod 생성 시각, 해당 역할의 현행 Contract key 게시 시각)
 ```
 
-게시 시각이나 Kubernetes 관측이 없으면 임의의 0으로 채우지 않고 해당 시계열을 만들지 않는다.
+현재 `(Contract, generation)`을 Ack한 Pod는 0으로 기록한다. 현행 key 게시 시각이나 Kubernetes 관측이 없으면 임의의 0으로 채우지 않고 시계열을 만들지 않는다.
 
-## 운영자가 반드시 구분해야 하는 상태
+CR·구성원·Pod가 사라지면 관련 시계열도 삭제한다. 같은 namespace와 이름의 CR이라도 UID가 바뀌면 이전 수명의 시계열을 지워 새 CR이 옛 counter와 age를 이어받지 않게 한다.
+
+# 운영자가 반드시 구분해야 하는 상태
+
+운영 상태는 프로세스 생존, cache 준비, Desired 적용, workload 준비, 전환 수명을 각각 나타낸다. 서로 다른 실패와 진행 상태를 하나의 “준비 안 됨”으로 합치면 어떤 주체를 확인하고 조치해야 하는지 알 수 없다.
 
 ```text
 /healthz 실패
@@ -414,8 +604,8 @@ Agent Ack 지연은 다음 두 시각 중 늦은 시각을 기준으로 잰다.
 /readyz 실패
     process는 살아 있지만 informer cache 첫 동기화 전
 
-Agent Ack 없음
-    Agent가 현재 Desired의 필수 적용을 아직 보고하지 않음
+Agent Ack 없음 또는 tuple 불일치
+    Agent가 현행 Desired의 (Contract, generation) 적용을 아직 보고하지 않음
 
 Deployment Ready
     Pod가 준비됐다는 뜻이지 Desired 적용 완료는 아님

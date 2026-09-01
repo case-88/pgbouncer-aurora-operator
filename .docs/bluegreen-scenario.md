@@ -1,6 +1,52 @@
 # Blue/Green 전환 시나리오
 장르: 명세 · 수명: Blue/Green 요구가 바뀔 때
 
+## 목차
+
+- [이 시나리오에서 쓰는 관측](#이-시나리오에서-쓰는-관측)
+- [Blue/Green 지원 여부](#bluegreen-지원-여부)
+- [전환을 어떻게 알아채는가](#전환을-어떻게-알아채는가)
+  - [주 경로: Blue/Green 메타데이터 함수](#주-경로-bluegreen-메타데이터-함수)
+  - [배포가 없을 때와 함수가 실패할 때](#배포가-없을-때와-함수가-실패할-때)
+  - [함수가 없을 때: `Suspect`](#함수가-없을-때-suspect)
+  - [함수가 있을 때: `Confirm`](#함수가-있을-때-confirm)
+- [전환 동안 실제로 바뀌는 시간과 좌표](#전환-동안-실제로-바뀌는-시간과-좌표)
+  - [green에서는 IP를 우선한다](#green에서는-ip를-우선한다)
+  - [blue에서는 IP를 고정한다](#blue에서는-ip를-고정한다)
+  - [이름과 IP는 같은 generation에서 만들고 따로 확인한다](#이름과-ip는-같은-generation에서-만들고-따로-확인한다)
+  - [discovery가 topology와 member IP를 한 generation으로 만드는 법](#discovery가-topology와-member-ip를-한-generation으로-만드는-법)
+  - [이름 접미사로 구성원을 정규화하지 않는다](#이름-접미사로-구성원을-정규화하지-않는다)
+- [준비 모드](#준비-모드)
+  - [준비 모드는 커서가 아니라 모드다](#준비-모드는-커서가-아니라-모드다)
+  - [준비 모드와 전환 창의 주기](#준비-모드와-전환-창의-주기)
+- [전환 단계](#전환-단계)
+  - [역할마다 `Resume`을 기다리는 조건이 다르다](#역할마다-resume을-기다리는-조건이-다르다)
+  - [`Settle` 앞의 조건은 경로마다 다르다](#settle-앞의-조건은-경로마다-다르다)
+  - [metadata가 없을 때의 대체 조건](#metadata가-없을-때의-대체-조건)
+- [한방과 두방](#한방과-두방)
+  - [구분 기준](#구분-기준)
+  - [한방](#한방)
+  - [두방](#두방)
+- [1차 점프와 2차 점프](#1차-점프와-2차-점프)
+  - [1차 점프: target IP 게시를 세대마다 고정한다](#1차-점프-target-ip-게시를-세대마다-고정한다)
+  - [표준 이름의 인계는 source SQL generation으로 확인한다](#표준-이름의-인계는-source-sql-generation으로-확인한다)
+  - [2차 점프: 표준 이름으로 돌아간다](#2차-점프-표준-이름으로-돌아간다)
+- [Blue/Green 배포 묶음과 수명](#bluegreen-배포-묶음과-수명)
+- [시간 제한과 만료](#시간-제한과-만료)
+  - [두 시간 제한은 서로 다른 것을 잰다](#두-시간-제한은-서로-다른-것을-잰다)
+  - [전체 창의 시계는 처음 열린 때부터 잰다](#전체-창의-시계는-처음-열린-때부터-잰다)
+  - [`switchTimeout`이 만료되면](#switchtimeout이-만료되면)
+  - [`PAUSE`가 실행됐을 가능성이 있는 경우](#pause가-실행됐을-가능성이-있는-경우)
+- [전환 실패와 되돌림](#전환-실패와-되돌림)
+- [Agent 적용과 전환 완료](#agent-적용과-전환-완료)
+- [전환 중 구성원 수가 다를 때](#전환-중-구성원-수가-다를-때)
+- [Blue/Green이 진행 중일 때 blue 내부 failover](#bluegreen이-진행-중일-때-blue-내부-failover)
+- [상태와 재시작](#상태와-재시작)
+  - [Cursor](#cursor)
+  - [`collect`](#collect)
+- [이 시나리오의 핵심 규칙](#이-시나리오의-핵심-규칙)
+- [운영 표시는 공통 status 계약을 따른다](#운영-표시는-공통-status-계약을-따른다)
+
 이 문서는 Aurora Blue/Green 전환을 어떻게 감지하고, 어떤 좌표로 바꾸며, 여러 틱에 걸쳐 어떻게 끝내는지를 설명한다.
 
 `reader-writer-scenarios.md`의 장애 조치는 인스턴스의 역할이 바뀌는 사건이다. Blue/Green은 이름이 가리키는 물리 클러스터 전체가 바뀌는 사건이다. 두 사건은 비슷해 보여도 위험이 다르다.
@@ -22,30 +68,56 @@ Blue/Green 관측
 
 ## 이 시나리오에서 쓰는 관측
 
-`SQL discovery`는 구성원의 이름과 역할을 찾는다. `monitor`는 각 구성원에 직접 연결한다. Blue/Green 메타데이터 함수는 전환 단계를 빠르게 알려 주고, RDS는 배포 식별자와 원본·대상 관계를 보충한다. DNS `resolve`는 이름이 현재 어느 IP를 가리키는지만 확인한다.
+Blue/Green 판단은 SQL discovery, `monitor`, Blue/Green 메타데이터 함수, RDS라는 네 관측을 함께 쓴다. discovery는 Aurora 구성원과 역할을 찾고, `monitor`는 그 구성원에 실제로 닿아 신원과 상태를 확인한다. 메타데이터 함수는 Aurora 내부 전환 단계를 읽고, RDS는 deployment 신원과 source·target 관계를 제공한다.
+
+한 관측만 사용하면 이름 이동, 물리 신원, 전환 단계 중 일부를 놓친다. 그래서 네 source를 함께 관측하되, 모든 단계가 네 결과를 동시에 요구하지는 않는다. RDS의 deployment 신원처럼 반드시 필요한 사실은 생략하지 않고, 메타데이터 함수가 없는 단계는 아래에 정한 `monitor`·RDS 대체 조건으로 진행한다.
+
+Blue/Green에서 generation은 성공한 discovery SQL 결과와 그 결과의 member hostname에서 같은 회차에 확인한 IP를 묶은 관측 세대다. 이 문서는 generation을 전환 조건에 어떻게 쓰는지만 설명한다.
 
 ```text
-SQL discovery
-    현재 blue·green 클러스터의 writer·reader 인스턴스와 이름
+source·target discovery worker
+    입력: cluster writer·reader endpoint
+    시간: SQL과 뒤따르는 DNS 한 번을 같은 --postgres-timeout 안에서 수행
+    상태: lane별 discovery cache slot 하나
 
-monitor
-    이름 또는 IP 좌표가 실제로 어느 인스턴스에 닿는지
+    SQL 성공 ──> writer·reader topology
+                    │ 그 결과의 member hostname만
+                    ▼
+                 DNS 한 번
+                    │
+                    └─> topology + member IP를 같은 generation으로 게시
 
-Blue/Green 메타데이터 함수
-    INITIATED · IN_PROGRESS · POST_PROCESSING 같은 세밀한 전환 상태
+    SQL 실패 ──> DNS 생략
+                 member IP 갱신 없음
+                 직전 성공 generation 유지
 
-RDS
-    배포 식별자, 원본·대상 관계, 인스턴스 상태·포트·가용 영역
+monitor worker
+    입력: generation이 만든 instance 이름 또는 IP
+    시간: probe 회차마다 --postgres-timeout
+    상태: coordinate별 probe cache slot 하나
+    실패: 끝난 timeout은 실패 관측, 결과가 오지 않는 stall은 Unknown
 
-DNS resolve
-    특정 이름이 지금 반환하는 IP와 이름의 이동 여부
+Blue/Green metadata worker
+    입력: source·target 연결
+    시간: 두 질의를 같은 --postgres-timeout 안에서 동시에 수행
+    출력: INITIATED · IN_PROGRESS · POST_PROCESSING 등 전환 상태
+
+중앙 RDS worker
+    입력: deployment와 instance 목록
+    출력: 배포 식별자, source·target 관계, port와 가용 영역
 ```
 
-이 관측들은 서로 대신할 수 없다. 메타데이터 함수는 배포 식별자를 주지 않고, RDS는 전환 구간을 충분히 빠르게 알려 주지 않으며, `monitor`는 이름이 가리키는 대상만 확인한다.
+`--postgres-timeout`과 `--postgres-connect-interval`, 관측 주기, 실패 backoff는 서로 다른 시간이다. Blue/Green fast mode는 control tick·monitor·metadata 주기만 바꾸며 connection 수명이나 timeout을 바꾸지 않는다. 옵션 의미와 기본값은 [운영 문서](operations.md), 시간과 실패 구분은 [관측·판단·실행 문서](observation-control-execution.md)를 따른다.
+
+이 관측들은 서로 대신하지 않는다. 메타데이터 함수는 deployment 식별자를 주지 않고, RDS는 전환 구간을 충분히 빠르게 알려 주지 않는다. member IP 집합은 도달성과 신원을 증명하지 못하므로 `monitor` 결과가 따로 필요하다.
+
+`control`은 Snapshot을 Evidence로 정제해 scenario를 판단하고 ObservationPlan을 만든다. `runtime`은 CR별 tick과 `observe.Coordinator` 수명을 소유하며, CR status 커밋이 성공한 뒤 plan을 전달한다. Coordinator는 그 plan대로 worker와 cache slot을 동기화할 뿐 조건을 고르지 않는다. 이 문서의 “전환을 확인했다”는 Evidence가 아래 단계의 조건을 만족했다는 뜻이다.
+
+미관측·빈 결과·Freshness, cache slot 단일 writer, plan 결정과 적용의 경계는 이 문서에서 다시 정의하지 않는다. 모두 [관측·판단·실행 문서](observation-control-execution.md)를 정본으로 따른다.
 
 ## Blue/Green 지원 여부
 
-CR의 `spec.topologyPolicy.bluegreen.enabled`가 Blue/Green 관측과 전용 시나리오를 켜고 끈다.
+`spec.topologyPolicy.bluegreen.enabled`는 Blue/Green 전용 관측과 시나리오를 사용할지 정하는 CR option이다.
 
 꺼도 Aurora 전환 자체가 사라지는 것은 아니다. 전용 시나리오가 동작하지 않으므로 writer·reader 시나리오가 결국 새 topology를 따라가지만, backend 연결이 끊긴 시간이 더 길어질 수 있다.
 
@@ -53,9 +125,15 @@ CR의 `spec.topologyPolicy.bluegreen.enabled`가 Blue/Green 관측과 전용 시
 
 ## 전환을 어떻게 알아채는가
 
+전환 감지는 Aurora의 빠른 메타데이터 상태를 우선하고, 그 함수를 쓸 수 없을 때 SQL probe와 RDS 사실로 보완하는 과정이다. 빠른 상태 하나에만 의존하면 함수가 없거나 source가 먼저 종료된 환경에서 전환 입구를 잃는다.
+
 ### 주 경로: Blue/Green 메타데이터 함수
 
-메타데이터 워커 하나가 원본과 대상 연결을 함께 가지고 양쪽에 동시에 질의한다.
+Blue/Green 메타데이터 함수는 Aurora 내부의 전환 상태와 target endpoint·port를 SQL로 읽는 관측이다.
+
+전환 중 source가 먼저 종료될 수 있으므로 source 연결 하나만으로는 다음 단계를 놓친다.
+
+metadata worker 하나가 source와 target 연결을 함께 가지고 양쪽에 동시에 질의한다.
 
 ```text
 green이 답함              -> green 결과 사용
@@ -106,17 +184,23 @@ SWITCHOVER_FAILED
 
 `SWITCHOVER_INITIATED`와 `SWITCHOVER_IN_POST_PROCESSING`은 RDS API에는 없는 세밀한 상태다. 함수를 사용할 수 없으면 이 정보를 잃고 다른 관측 경로를 사용한다.
 
+목록에 없는 상태 값은 원문 그대로 관측하되 단계 판정에는 쓰지 않는다. Aurora가 새 값을 추가했을 때 익숙한 상태로 잘못 해석하는 것보다 판단을 보류하는 편이 안전하다.
+
 결과와 함께 어느 연결에서 답했는지 `From`을 보존한다. 대상 결과끼리 비교할 때만 진행 단계의 후퇴를 판정한다. 대상이 실패해 원본으로 잠시 내려온 결과는 대상의 단계가 후퇴했다는 근거가 아니다.
 
 ### 배포가 없을 때와 함수가 실패할 때
 
 배포가 없을 때 상태 질의가 오류를 돌려줄 수 있다. 전환 중에는 blue writer가 읽기 전용으로 잠기거나 종료돼 질의가 실패할 수 있다.
 
-이 두 오류를 오류 문자열로 억지로 구분하지 않는다. 각 전환 단계에는 `monitor`, DNS와 RDS를 사용하는 대체 조건과 전체 시간 제한이 있다. 관측 결과에는 실패 사실을 담고, 시나리오는 사용 가능한 다른 근거를 사용한다.
+오류 응답의 모양은 Aurora 버전과 전환 상태에 따라 달라 두 상황을 안정적으로 가르지 못한다. 그래서 오류 문자열로 배포 부재와 연결 실패를 억지로 구분하지 않는다.
+
+각 전환 단계에는 `monitor`, 두 discovery lane의 성공 generation과 RDS를 사용하는 대체 조건이 있다. 관측 결과에는 실패 사실을 담고, 시나리오는 사용 가능한 다른 근거를 사용한다.
 
 ### 함수가 없을 때: `Suspect`
 
-함수가 없으면 `IN_PROGRESS`를 직접 볼 수 없다. 다음 두 관측 중 하나로 전환을 의심한다.
+`Suspect`는 메타데이터 함수 없이도 전환 가능성을 추적하되 아직 host는 바꾸지 않는 선택 단계다.
+
+함수가 없으면 `IN_PROGRESS`를 직접 볼 수 없다. 그래서 다음 두 관측 중 하나로 의심을 연다.
 
 ```text
 1. blue writer의 monitor가 read_only=true를 확인
@@ -141,12 +225,16 @@ blue writer가 다시 read_only=false가 됨
 
 ### 함수가 있을 때: `Confirm`
 
-함수가 `SWITCHOVER_INITIATED`를 알려 주면 `Confirm/Started` 커서를 기록한다. 이것은 Aurora가 곧 전환할 것이라는 확인이며, 아직 host를 게시하는 단계가 아니다.
+`Confirm`은 메타데이터 함수가 전환 시작을 알린 뒤 실제 host 게시 전까지 빠른 관측을 준비하는 선택 단계다.
+
+이 단계를 두면 Aurora가 전환을 시작하기 전에 관측 주기를 당길 수 있다.
+
+함수가 `SWITCHOVER_INITIATED`를 알려 주면 `Confirm/Started` 커서에 확인 시각과 근거를 기록한다.
 
 ```text
 Confirm/Started
     -> control 틱·monitor·메타데이터 관측을 빠르게 함
-    -> host와 TLS 변경은 아직 게시하지 않음
+    -> host는 아직 바꾸지 않고 준비 모드의 TLS 값을 유지
 ```
 
 함수가 `FAILED`를 알려 주거나 전환이 취소되면 게시한 것이 없으므로 커서를 끝내고 Blue/Green 준비를 해제한다.
@@ -155,7 +243,7 @@ Confirm/Started
 
 ## 전환 동안 실제로 바뀌는 시간과 좌표
 
-한 번의 실제 추적에서 다음 순서가 관측됐다.
+아래 값은 Blue/Green 전환 1회를 따라가며 기록한 것으로, 앞의 일반 failover 실측과는 다른 측정이다.
 
 ```text
 전환 시작 기준 시각 t0
@@ -172,6 +260,10 @@ Confirm/Started
 실제 쓰기 공백은 약 2.6초다. 나머지 수십 초는 이름과 DNS가 따라오는 시간이다.
 
 ### green에서는 IP를 우선한다
+
+전환 좌표는 backend가 새 target 물리를 찾아갈 때 쓰는 이름 또는 IP다.
+
+이름은 수십 초 동안 늦거나 사라질 수 있지만 target instance IP는 실측 전환 창 전체에서 유지됐다.
 
 ```text
 green 인스턴스 IP       창 전체에서 살아 있음
@@ -199,14 +291,18 @@ source 좌표
 
 blue IP가 닿지 않는 것은 원본 물리가 종료된 사실일 수 있지만, 그것을 곧 unhealthy 또는 삭제로 읽지 않는다. source IP의 목적은 도달성보다 원본 관측 신원을 유지하는 것이다.
 
-### 이름과 IP는 별도로 관측한다
+### 이름과 IP는 같은 generation에서 만들고 따로 확인한다
+
+하나의 discovery generation은 같은 SQL 결과에서 나온 member 이름과 IP를 함께 식별한다.
+
+두 좌표를 같은 세대로 묶어야 이름이 어느 물리의 IP와 짝인지 비교할 수 있다.
 
 ```text
-이름 좌표
-    DNS를 거쳐 이름으로 연결
-
-IP 좌표
-    resolve가 확인한 IP로 직접 연결
+성공한 SQL 결과의 member
+          │
+          ├─ 이름 좌표 ── member hostname으로 직접 연결
+          │
+          └─ IP 좌표 ─── 같은 회차의 DNS가 확인한 IP로 직접 연결
 ```
 
 두 좌표는 서로 다른 `probe` 구독과 cache 항목이다. 한쪽이 실패했다고 다른 쪽 결과를 덮지 않는다.
@@ -214,47 +310,70 @@ IP 좌표
 - backend 목록에는 어느 좌표로든 기대한 인스턴스에 닿으면 넣을 수 있다.
 - IP에서 이름으로 바꾸는 2차 전환에서는 이름 좌표와 IP 좌표가 모두 같은 대상에 닿아야 한다.
 
-### `resolve`가 하는 일
+### discovery가 topology와 member IP를 한 generation으로 만드는 법
 
-`resolve`는 CR마다 하나의 반복 작업으로 항상 존재한다. Blue/Green 대상이 없으면 확인할 이름 목록이 비어 있다. 대상 이름이 생기거나 바뀌면 같은 반복 작업에 새 목록을 준다. 연결을 소유하지 않으므로 중단하고 다시 만들지 않는다.
+여기서는 앞서 정의한 generation을 source와 target lane에서 만드는 과정을 설명한다.
 
-주기는 1초로 고정한다. Aurora DNS 영역의 TTL이 5초이므로 5초를 기다리면 최악의 경우 5초를 더 잃고, 1초보다 짧게 해도 같은 DNS 답을 반복할 가능성이 크다.
+SQL topology와 member IP를 서로 다른 회차에서 갱신하면 어느 이름이 어느 물리의 IP인지 섞인다. 그래서 두 결과를 성공한 SQL 한 회차에 묶어야 한다.
+
+Blue/Green 준비가 시작되면 source와 target discovery worker가 각자의 SQL discovery를 실행한다. SQL이 성공하면 그 결과에 들어 있는 member hostname만 같은 회차에서 한 번 DNS로 확인한다. cluster writer·reader endpoint는 SQL 연결 입력일 뿐, member IP 집합이나 게시 후보에 넣지 않는다.
 
 ```text
-대상 이름 목록
-    -> 1초마다 DNS 조회
-    -> 이름별 현재 IP와 조회 시각
-    -> 다음 control 틱
-    -> target 이름 probe와 IP probe 계획
+lane의 SQL 성공
+    │
+    ├─ topology
+    └─ 결과에 포함된 member hostname ── DNS 한 번 ── member IP
+                                                   │
+                                                   ▼
+                                      같은 lane의 generation 하나
+                                                   │
+                                                   ▼
+                             Coordinator가 이름·IP monitor를 동기화
 ```
 
-특정 이름의 DNS 조회가 실패해도 직전 IP를 삭제하지 않는다. 그 이름의 조회 시각을 갱신하지 않아 낡은 값임을 판단할 수 있게 한다.
+준비 모드에서 처음 완성한 generation을 start generation으로 고정한다. 이후 성공 회차는 topology와 member IP 집합 전체를 current generation으로 교체한다. 개별 hostname 확인이 실패하면 그 hostname의 현재 IP 좌표를 만들지 않으며, 직전 IP를 새 current 값으로 꾸미지 않는다.
 
-원래 blue 이름들이 준비 때 기록한 IP와 모두 달라졌는지는 `resolve` 결과만으로 확인할 수 있다. blue SQL 연결이 죽어도 `resolve`는 계속되어 2차 전환의 이름 정상화 확인을 진행할 수 있다.
+SQL이 실패하면 DNS를 실행하지 않고 member IP도 갱신하지 않는다. 직전 성공 generation은 그대로 남지만 새 관측으로 간주하지 않는다. 따라서 source의 표준 이름으로 돌아가는 2차 전환은 source SQL이 target 물리에 다시 연결돼 새 current generation을 만들 때까지 진행하지 않는다.
+
+### 이름 접미사로 구성원을 정규화하지 않는다
+
+Aurora는 전환 중 target 임시 이름의 접미사를 떼고 source에는 `-oldN`을 붙일 수 있다. 이 변화를 문자열 규칙으로 접어 버리면 서로 다른 물리를 같은 구성원으로 오인해 오래된 probe 구독을 건강하다고 남길 수 있다.
+
+구성원 이름은 discovery가 관측한 그대로 보존한다. 이름과 IP를 각각 probe하고, 인스턴스가 SQL로 답한 신원을 기대한 member와 비교한다. 이름 변경은 없애야 할 잡음이 아니라 source와 target의 관측 지점이 갈렸음을 알려 주는 사실이다.
+
+직접 추가한 구성원은 임시 접미사 규칙을 따르지 않을 수 있으므로 이름 패턴으로 source·target 쌍을 만들지 않는다.
 
 ## 준비 모드
 
+준비 모드는 deployment를 발견했지만 아직 전환이 시작되지 않은 동안 target 관측과 TLS를 미리 갖추는 상태다.
+
+실제 창에서 준비를 시작하면 첫 SQL·probe 결과를 기다리는 시간이 그대로 backend 단절 시간에 붙는다.
+
 ### 준비 모드는 커서가 아니라 모드다
 
-Blue/Green 배포가 발견되면 준비 모드에 들어간다. 준비 모드는 며칠 동안 유지될 수 있다. 아직 전환 창이 열린 것은 아니다.
+준비 모드는 내구 전환 cursor의 phase가 아니라, 현재 deployment 유무에서 계산하는 모드다.
 
-준비 모드에서 host를 게시하지 않는다. 현재 PgBouncer는 blue를 계속 가리키므로 Pod가 재시작해도 blue로 부팅하고, 전환이 취소돼도 되돌릴 host가 없다.
+배포는 며칠 동안 유지될 수 있다. 이를 전환 cursor로 열면 실제 전환 전에 전체 시간 제한이 끝날 수 있다.
 
-다만 IP 좌표를 사용해야 할 가능성에 대비해 TLS 설정은 준비 모드부터 바꾼다.
+Blue/Green 배포가 발견되면 target 관측과 TLS 준비를 시작한다.
+
+host는 게시하지 않는다. 현재 PgBouncer가 blue를 계속 가리켜야 Pod가 재시작해도 blue로 부팅하고, 전환이 취소돼도 되돌릴 host가 생기지 않기 때문이다.
 
 ```text
 준비 모드 진입
     Hosts = 현재 blue 그대로
     server_tls_sslmode = require
-    -> 설정이 달라졌으므로 Desired 새 세대 게시
+    -> 게시하려는 역할별 설정인 Desired의 새 세대 게시
 
 준비 모드 해제
     Hosts = 현재 blue 그대로
     server_tls_sslmode = 사용자 값 복원
-    -> 다시 Desired 새 세대 게시
+    -> Desired 새 세대 게시
 ```
 
 사용자가 `verify-full`을 쓰더라도 IP 직결과 hostname 검증을 함께 사용할 수 없으므로 준비 모드부터 `require`로 낮춘다. 전환이 끝나거나 취소되면 사용자 설정으로 되돌린다.
+
+TLS 복원은 종료 경로의 최종 상태 게시와 함께 이뤄진다. 정상 경로는 `Settle/Started`에서 표준 이름과 그 시점의 사용자 TLS 값을 게시하고 `Settle/Done`에서 적용을 확인해 끝낸다. `Confirm`·`Suspect`에서 취소하면 host를 바꾸지 않은 최종 상태 게시에 사용자 TLS 값을 담고, 전환 실패로 blue를 다시 게시하면 blue 주소와 사용자 TLS 값을 함께 담는다. 전환이 끝나 override가 비면 [execution-rendering.md](execution-rendering.md)가 정한 대로 그 시점의 사용자 설정을 다시 렌더하므로 준비 때의 값을 따로 저장해 복원하지 않는다.
 
 준비 모드에서는 다음을 미리 시작한다.
 
@@ -266,95 +385,157 @@ Blue/Green 배포가 발견되면 준비 모드에 들어간다. 준비 모드�
 | source blue IP | 이름이 다른 물리를 가리키는 것을 막기 위해 |
 | 대상 IP의 health | 1차 점프 때 확인과 게시를 이어 붙이지 않기 위해 |
 
-실행 주체 수는 다음처럼 늘어난다.
+실행 주체는 다음처럼 바뀐다. monitor 수는 실제 member와 좌표 수에 따라 달라 고정 합계로 세지 않는다.
 
 ```text
 평상시
-    source discovery 1
-    source monitor 2
-    metadata 1
-    resolve 1
-    = 5
+    source discovery
+        SQL 3초, DNS 없음
+    source name monitor[*]
+    metadata
 
 준비 모드
-    source·target discovery 2
-    source·target monitor 4
-    metadata 1
-    resolve 1
-    = 8
+    source discovery
+        SQL 3초, 성공 회차에서 member DNS 한 번
+    target discovery 추가
+        SQL 3초, 성공 회차에서 member DNS 한 번
+    source blue start-IP monitor[*] 추가
+    target name·current-IP monitor[*] 추가
+    metadata의 target 연결 추가
 
 전환 창
-    실행 주체 수는 8 그대로
-    필요한 주기만 빠르게 함
+    실행 주체 종류는 준비 모드와 같음
+    control tick·monitor·metadata만 100밀리초로 가속
+    discovery SQL은 계속 3초
+    DNS는 각 SQL 성공 회차에만 한 번
 ```
 
-전환 창에서 worker를 새로 늘리지 않는다. 준비 모드에서 이미 대상 관측을 시작했기 때문이다.
+전환 창에서 DNS 실행 주체나 monitor 종류를 뒤늦게 추가하지 않는다. 준비 모드에서 이미 두 lane의 generation과 대상 관측을 시작했기 때문이다.
 
 ### 준비 모드와 전환 창의 주기
 
-| 상태 | control 틱 | monitor | 메타데이터 함수 | SQL discovery |
-|---|---:|---:|---:|---:|
-| 배포 없음 | 1초 | 10초 | 60초 | 3초 |
-| 준비 모드 | 1초 | 1초 | 1초 | 3초 |
-| `Confirm`·`Suspect` | 100밀리초 | 100밀리초 | 100밀리초 | 3초 |
-| 전환 창 | 100밀리초 | 100밀리초 | 100밀리초 | 3초 |
+준비 모드와 전환 창은 같은 worker 종류를 유지하면서 필요한 신호의 관측 주기만 바꾼다.
 
-Blue/Green 배포가 있어도 전환이 아직 시작되지 않은 준비 모드는 1초다. `INITIATED`를 보거나 `Suspect`가 열리면 다음 신호를 빨리 잡기 위해 100밀리초로 올린다.
+창이 열린 뒤 DNS 실행 경로를 새로 만들면 가장 급한 순간에 관측 준비 시간이 붙는다.
+
+| 상태 | control 틱 | monitor | 메타데이터 함수 | discovery |
+|---|---:|---:|---:|---:|
+| 배포 없음 | 1초 | 10초 | 60초 | source SQL 3초, DNS 없음 |
+| 준비 모드 | 1초 | 1초 | 1초 | 두 lane SQL 3초, 성공 회차마다 DNS 한 번 |
+| `Confirm`·`Suspect` | 100밀리초 | 100밀리초 | 100밀리초 | 두 lane SQL 3초, 성공 회차마다 DNS 한 번 |
+| 전환 창 | 100밀리초 | 100밀리초 | 100밀리초 | 두 lane SQL 3초, 성공 회차마다 DNS 한 번 |
+
+Blue/Green 배포가 있어도 전환이 아직 시작되지 않은 준비 모드는 1초다. `INITIATED`를 보거나 `Suspect`가 열리면 다음 신호를 빨리 잡기 위해 control tick·monitor·metadata를 100밀리초로 올린다. SQL topology는 계속 3초이고 DNS는 SQL 성공 회차에 포함되므로 따로 가속하지 않는다.
 
 ## 전환 단계
 
-한 번의 `Decision`은 다음 단계 중 하나만 전진시킨다. `Started`는 외부 게시 직전의 커밋이고, `Done`은 그 게시 세대가 필요한 Pod에 적용됐음을 확인한 커밋이다.
+전환 단계는 외부 게시 의도를 커서에 남기고 적용 확인까지 이어 가는 상태 순서다.
+
+한 번에 여러 단계를 넘으면 앞 게시를 Pod가 적용했는지 확인하기 전에 다음 게시가 시작될 수 있다. 그래서 한 번의 `Decision`은 다음 단계 중 하나만 전진시킨다.
+
+`Started`는 외부 게시 직전의 커밋이고, `Done`은 그 게시 tuple이 필요한 Pod에 적용됐음을 확인한 커밋이다.
 
 | 단계 | 들어가는 조건 | 커밋하는 것 | 외부 동작 | 다음 단계 |
 |---|---|---|---|---|
 | `Confirm/Started` | 함수가 `SWITCHOVER_INITIATED`를 반환 | 확인 시각과 근거 | 없음. 관측만 빠르게 함 | `Switch` 또는 취소 |
 | `Suspect/Started` | 함수 없음 + blue writer 잠김 또는 green writer 개방 | 의심 시각과 근거 | 없음. host는 그대로 | `Switch` 또는 취소 |
-| `Switch/Started` | `IN_PROGRESS` 또는 `Suspect` 확정, 현재 게시가 blue | green 좌표, 게시 세대, 한방·두방 여부 | green IP로 writer 게시 | `Switch/Done` |
-| `Switch/Done` | writer 게시 세대의 Ack 수렴 | 수렴한 세대 | 없음 | `Resume` 또는 `Settle` |
-| `Resume/Started` | 두방 경로에서 writer는 green writer 개방·`POST`·시간 만료 중 하나, reader는 즉시 적용 가능 | writer resume 세대 | writer에 `RESUME`, reader는 이미 게시한 한방 세대를 확인 | `Resume/Done` |
-| `Resume/Done` | writer의 resume 세대와 reader의 한방 게시 세대가 각각 Ack 수렴 | 두 역할의 수렴 세대 | 없음 | `Settle` |
-| `Settle/Started` | 역할별 마지막 게시 수렴 + cluster endpoint에서 1차 green IP 확인 | 표준 이름 좌표와 게시 세대 | `RELOAD`만. `PAUSE` 없음 | `Settle/Done` |
-| `Settle/Done` | 표준 이름 게시 Ack 수렴 + metadata `COMPLETED` 또는 전체 시간 만료 | 수렴한 세대와 종료 시각 | 없음. 전환 종료 | 안정 상태 |
+| `Switch/Started` | `IN_PROGRESS` 또는 `Suspect` 확정, 현재 게시가 blue | target 좌표, 게시 Contract·세대, 한방·두방 여부 | target IP를 현행 Contract key에 게시 | `Switch/Done` |
+| `Switch/Done` | writer target-IP 게시 tuple의 Ack 수렴 | 수렴한 tuple | 없음 | target 갱신, `Resume` 또는 `Settle` |
+| `Resume/Started` | 두방 경로에서 writer는 target writer 개방·`SWITCHOVER_IN_POST_PROCESSING`·시간 만료 중 하나, reader는 즉시 적용 가능 | writer resume Contract·세대 | writer에 `RESUME`, reader는 이미 게시한 한방 tuple을 확인 | `Resume/Done` |
+| `Resume/Done` | writer의 resume tuple과 reader의 한방 게시 tuple이 각각 Ack 수렴 | 두 역할의 수렴 tuple | 없음 | target 갱신 또는 `Settle` |
+| `Settle/Started` | 역할별 마지막 게시가 안전하게 넘어갔고 source 인계가 확인됨 | 표준 이름 좌표와 게시 tuple | 현행 Contract key에 `RELOAD`만 게시. `PAUSE` 없음 | `Settle/Done` |
+| `Settle/Done` | 표준 이름 게시가 내구화되고, Ack tuple과 metadata·RDS 완료가 수렴했거나 `Settle/Started` 뒤 전체 시간이 만료 | 수렴한 tuple과 종료 시각 | 없음. 전환 종료 | 안정 상태 |
+
+다음 그림은 앞 절의 전환 추적 시간축을 위에 두고, 그 아래에 전환 단계와 두 번의 좌표 게시, 두 시간 제한이 어디서 시작하는지를 나란히 보여 준다. 단계의 위치는 시각에 고정되지 않는다. 각 단계는 자기 관측 조건이 충족될 때 전진한다.
+
+```text
+관측 시간축
+t0     +8.6s        +11.0s   +11.2s        +24.6s          +35.8s     +39.1s      +80~84s
+       blue writer  blue     green writer  blue 명단이     이름 교체  원래 이름   green 임시
+       읽기 전용    종료     쓰기 개방     green으로 전환  완료       연결 복구   이름 소멸
+
+단계와 게시
+Confirm 또는 Suspect     게시 없음. 관측만 가속한다
+        ▼
+Switch/Started           1차 점프. target IP를 현행 Contract key에 게시한다
+        ▼
+Switch/Done              writer 게시 tuple의 Ack가 수렴했다
+        ├─ 한방          Resume 단계가 없다
+        └─ 두방          Resume/Started ─ RESUME 게시 ─ Resume/Done
+        ▼
+Settle/Started           source 표준 SQL 성공 generation과 target IP가 역할별로 유일하게 일치할 때만
+                         2차 점프. 표준 이름을 현행 Contract key에 게시한다
+        ▼
+Settle/Done              전환 종료
+
+두 시간 제한이 시작하는 곳
+switchResumeTimeout      Switch/Done부터 30초. PAUSE를 붙드는 최대 시간을 자른다
+switchTimeout            처음 열린 Confirm/Started · Suspect/Started · Switch/Started부터 2분.
+                         중간 게시와 PAUSE 방치를 자르되 source 인계 증거를 기다리는 일은 자르지 않는다
+```
 
 ### 역할마다 `Resume`을 기다리는 조건이 다르다
 
-두방 경로에서 `Resume`은 writer와 reader를 같은 조건으로 묶지 않는다.
+`Resume`의 진입 조건은 `PAUSE` 뒤 writer와 reader traffic을 언제 다시 열지 정한다.
+
+writer를 너무 일찍 열면 쓰기가 읽기 전용 오류를 받고, reader를 writer와 함께 묶으면 정상인 읽기 traffic까지 멈춘다. 그래서 두 역할은 같은 조건을 쓰지 않는다.
 
 | 역할 | 다음 조건 | 이유 |
 |---|---|---|
 | writer | green writer 쓰기 개방 관측 또는 metadata `SWITCHOVER_IN_POST_PROCESSING` 또는 `switchResumeTimeout` 만료 | writer를 너무 일찍 풀면 대기 중인 쓰기가 읽기 전용 오류를 받음 |
 | reader | 즉시 | green reader는 처음부터 정상이고, writer가 열리기를 기다리느라 읽기 traffic을 묶을 이유가 없음 |
 
-따라서 writer가 `RESUME`을 기다리는 동안 reader의 한방 게시와 Ack 수렴은 독립적으로 진행한다. `Resume/Done`은 writer의 resume 세대 Ack와 reader의 한방 게시 세대 Ack가 모두 맞는지만 확인한다.
+따라서 writer가 `RESUME`을 기다리는 동안 reader의 한방 게시와 Ack 수렴은 독립적으로 진행한다. `Resume/Done`은 writer의 resume tuple과 reader의 한방 게시 tuple이 모두 맞는지만 확인한다.
 
 ### `Settle` 앞의 조건은 경로마다 다르다
 
-`Resume`은 `PAUSE`를 사용한 두방 경로에만 있다. 따라서 `Settle`의 선행 조건을 `Resume/Done`이라고 고정하면 한방 경로가 영원히 끝나지 않는다.
+`Settle`의 선행 조건은 각 역할의 마지막 게시를 안전하게 넘긴 뒤 표준 이름 게시를 시작할 수 있는지를 나타낸다.
+
+`Resume`은 `PAUSE`를 사용한 두방 경로에만 있다. 선행 조건을 `Resume/Done`이라고 고정하면 한방 경로가 영원히 끝나지 않는다.
 
 ```text
-writer 두방    Resume 게시 세대 Ack 수렴
-writer 한방    Switch 게시 세대 Ack 수렴
-reader         reader 게시 세대 Ack 수렴
+정상 경로
+  writer 두방    Resume 게시 tuple Ack 수렴
+  writer 한방    Switch 게시 tuple Ack 수렴
+  reader         reader 게시 tuple Ack 수렴
+
+Exit=Timeout 뒤
+  역할별 최신 target IP Desired tuple의 내구 게시 확인
+  PAUSE 가능성이 있으면 RESUME Desired tuple의 내구 게시 확인
 ```
 
-`Settle`은 “앞 phase가 무엇이었는가”가 아니라 각 역할의 마지막 게시가 수렴했는지를 확인한다.
+정상 경로는 Ack 수렴을 쓰고, timeout 안전 경로는 target IP와 `RESUME`의 내구 게시를 쓴다.
+
+`Settle`은 어느 경로에서도 source 표준 discovery가 SQL에 성공해 만든 current generation의 member IP와 target current generation IP가 역할별로 유일하게 일치해야 한다.
 
 ### metadata가 없을 때의 대체 조건
+
+대체 조건은 metadata 함수가 주지 못하는 사실을 다른 관측으로 확인하는 경로다.
+
+metadata가 없는 환경에서 실행 가능한 대체 조건이 없으면 전환 단계가 영원히 멈춘다. 그래서 실제 worker가 만들 수 있는 관측만 다음 표에 둔다.
 
 | 단계 | metadata 조건 | 대체 조건 |
 |---|---|---|
 | `Switch/Started` | `IN_PROGRESS` | `Suspect`가 전환으로 확정됨 |
-| `Resume/Started` | `SWITCHOVER_IN_POST_PROCESSING` | green writer 쓰기 개방 또는 `switchResumeTimeout` 만료 |
-| `Settle/Started` | 사용하지 않음 | cluster writer·reader endpoint에서 1차 green IP 확인 |
-| `Settle/Done` | `COMPLETED` | RDS `Refresh`의 새 회차가 완료를 알려 주거나 `switchTimeout` 만료 |
+| `Resume/Started` | `SWITCHOVER_IN_POST_PROCESSING` | target writer 쓰기 개방 또는 `switchResumeTimeout` 만료 |
+| `Settle/Started` | 사용하지 않음 | source 표준 discovery가 SQL에 성공해 만든 current generation의 member IP와 target current generation IP가 역할별로 유일하게 일치 |
+| `Settle/Done` | `COMPLETED` | `Settle/Started` 뒤 RDS `Refresh`의 새 성공 회차가 완료를 알림. source 인계를 확인한 뒤의 `switchTimeout` 만료는 Ack 대기만 생략 |
 
-함수가 없는 환경에서도 모든 단계가 진행되도록 대체 조건을 둔다.
+함수가 없는 환경에서도 `Switch`와 `Resume`은 대체 조건으로 진행한다. `Settle`은 source SQL 성공 generation이 없으면 시작하지 않는다.
+
+`Settle/Started` 뒤 metadata 완료를 볼 수 없으면 control이 RDS `Refresh`를 반복해서 요청한다. 첫 요청 하한은 `Settle/Started` 시각이고, 아직 `IN_PROGRESS`인 성공 결과를 받으면 다음 하한을 그 회차의 시작 시각으로 민다. 같은 결과만 만족하는 요청이 되지 않게 “방금 본 회차보다 뒤에 시작한 그림”을 요구하며, 중앙 RDS worker의 호출률 제한과 backoff는 [관측·판단·실행 문서](observation-control-execution.md)를 따른다.
 
 ## 한방과 두방
 
+한방과 두방은 target IP를 적용할 때 `PAUSE`를 사용했는지에 따라 갈리는 전환 경로다.
+
+둘을 나누지 않으면 멈춘 적 없는 경로에 불필요한 `RESUME`을 만들거나, 멈췄을 수 있는 Pod를 해제하지 않고 끝낼 수 있다.
+
 ### 구분 기준
 
-한방인지 두방인지는 전환을 감지한 시각이 아니라, 선택한 적용 방법에 `PAUSE`가 포함되는지로 정한다.
+구분 기준은 선택한 적용 방법에 `PAUSE`가 포함되는지다.
+
+전환을 감지한 시각으로 나누면 실제로 멈추지 않은 Pod에 불필요한 `RESUME`을 게시하거나, 멈춘 Pod의 해제를 빠뜨릴 수 있다. 그래서 다음 표처럼 적용 방법으로 한방과 두방을 고른다.
 
 | green writer 상태 | `suspendBlueWriteConnections` | `dropBlueConnections` | 방법 | 경로 |
 |---|---:|---:|---|---|
@@ -367,41 +548,45 @@ reader         reader 게시 세대 Ack 수렴
 
 두 옵션의 기본값은 모두 켜짐이므로, green writer가 아직 개방되지 않았다면 기본 경로는 두방이다. 이미 green writer가 개방된 뒤 발견하면 `PAUSE`를 걸 이유가 없어 한방이다.
 
-`dropBlueConnections`는 한방·두방을 정하는 값이 아니다. Host를 바꾼 뒤 이전 blue 연결을 끊을지만 정한다.
+`dropBlueConnections`는 한방·두방을 정하는 값이 아니다. host를 바꾼 뒤 이전 blue 연결을 끊을지만 정한다.
 
 ### 한방
+
+한방은 `PAUSE` 없이 target IP를 게시하고 곧바로 표준 이름 인계를 기다리는 경로다. 이미 target writer가 열렸거나 사용자가 suspend를 끈 경우에 쓸 수 있다.
 
 ```text
 Switch/Started
     green IP를 게시
     reload 또는 reloadKill 실행
 Switch/Done
-    writer 게시 Ack 확인
+    writer 게시 Ack tuple 확인
 Settle/Started
-    표준 이름과 IP의 인계 확인
+    source SQL generation과 target IP의 유일 일치 확인
     표준 이름을 게시하고 reload
 Settle/Done
-    표준 이름 게시 Ack와 완료 조건 확인
+    표준 이름 게시 Ack tuple과 완료 조건 확인
 ```
 
 한방에는 `Resume` 단계가 없다. `PAUSE`를 걸지 않았으므로 풀어야 할 정지가 없기 때문이다.
 
 ### 두방
 
+두방은 target IP 게시 앞에 `PAUSE`를 시도하고 target writer가 열리면 별도 세대로 `RESUME`하는 경로다. 이 사이의 관측이 쓰기 요청을 새 target으로 넘길 시간을 만든다.
+
 ```text
 Switch/Started
     A 연결에서 PAUSE 시작
     B 연결에서 green IP를 RELOAD
-    필요하면 B 연결에서 sweep
+    필요하면 B 연결에서 이전 blue client 연결 정리
 Switch/Done
-    suspend 세대의 필수 적용과 PAUSE 시도 Ack 확인
+    suspend tuple의 필수 적용과 PAUSE 시도 Ack 확인
 Resume/Started
-    green writer 개방·POST·시간 만료 중 하나
+    green writer 개방·SWITCHOVER_IN_POST_PROCESSING·시간 만료 중 하나
     B 연결에서 RESUME
 Resume/Done
-    resume 세대와 reader 게시 Ack 확인
+    resume tuple과 reader 게시 Ack tuple 확인
 Settle/Started
-    표준 이름과 IP가 인계된 뒤 표준 이름을 RELOAD
+    source SQL generation과 target IP가 유일하게 맞으면 표준 이름을 RELOAD
 Settle/Done
     표준 이름 게시와 완료 조건 확인
 ```
@@ -412,54 +597,91 @@ Settle/Done
 
 ## 1차 점프와 2차 점프
 
-### 1차 점프: green IP를 고정한다
+1차 점프는 이름이 흔들리는 동안 target IP로 이동하는 게시이고, 2차 점프는 source SQL이 인계를 증명한 뒤 표준 이름으로 돌아가는 게시다. 두 게시 사이가 길어질 수 있으므로 target 교체를 따라가는 규칙이 필요하다.
 
-`Switch/Started`에서 게시한 green IP 목록과 port를 cursor의 `Receipt`에 기록한다. 이 목록은 1차 점프의 실제 게시값이므로 전환 창 동안 바꾸지 않는다.
+### 1차 점프: target IP 게시를 세대마다 고정한다
 
-`Switch/Started` 전에 게시할 내용과 세대를 CR status에 커밋한다. 재시작 뒤 `Receipt`가 있으면 최신 관측으로 다시 고르지 않고 같은 payload를 다시 게시한다.
+`Receipt`는 한 번의 실제 게시값과 `(Contract, generation)`을 커서에 남긴 기록이다.
 
-green 구성원이 전환 중 다른 IP로 다시 떠도 1차 게시를 그때그때 바꾸지 않는다. 전환을 마친 뒤 2차 점프에서 새로 건강한 좌표를 고른다.
+재시작 뒤 같은 게시 내용을 재생하려면 게시 전에 이 기록이 필요하다.
 
-### 인계 확인
+`Switch/Started` 전에 게시할 target 역할, IP, port, Contract와 generation을 Receipt에 커밋한다. 재시작 뒤 같은 Receipt가 남아 있으면 최신 관측으로 다시 고르지 않고 그 게시를 먼저 재생한다.
 
-Cluster writer와 reader endpoint가 1차 점프 때 게시했던 green IP를 반환하면 인계가 끝난 것으로 본다. Reader endpoint에서 green writer IP가 나오는 것은 reader fallback 중에는 정상이다.
+내구 게시 뒤 source 인계를 기다리는 동안 target discovery의 성공 current generation이 바뀔 수 있다. target member가 교체됐거나 역할별 IP 집합이 달라졌다면 control은 최신 target generation에서 역할과 IP를 다시 고르고 새 Receipt와 게시 세대를 커밋한다. 기존 Receipt를 진행 중에 고치는 것이 아니라 새 게시를 순서대로 남긴다.
 
-이 확인은 “무엇을 게시할까”와 다른 질문이다.
+target 갱신은 `RELOAD` 또는 정책에 따른 `KILL_CLIENT`만 사용하고 이미 끝난 `PAUSE`를 다시 걸지 않는다. 새 target SQL generation이나 필요한 좌표 근거가 없으면 기존 게시를 추측으로 바꾸지 않는다.
 
-- 인계 확인은 cursor에 고정한 1차 IP와 현재 endpoint 응답을 비교한다.
-- 2차 게시 대상은 그 시점의 최신 target 관측에서 다시 고른다.
+이 갱신 경로는 `switchTimeout` 뒤에도 계속 유효하다. source SQL 인계가 늦어도 오래된 target IP를 무기한 방치하지 않고, 최신 target generation을 관측할 때마다 같은 규칙으로 IP 게시를 따라간다.
+
+### 표준 이름의 인계는 source SQL generation으로 확인한다
+
+인계 확인은 source의 표준 cluster endpoint로 실행한 SQL discovery가 target 물리를 구성원으로 보고한 사실이다.
+
+표준 이름을 너무 일찍 게시하면 아직 blue를 가리키는 이름으로 되돌아갈 수 있다. source SQL 성공 current generation의 member IP가 target current generation IP와 유일하게 맞아야 한다.
+
+```text
+source의 표준 writer·reader cluster endpoint
+                    │
+                    ▼
+source discovery SQL 성공
+                    │
+                    ├─ topology
+                    └─ 그 결과의 member hostname을 DNS로 한 번 확인
+                                      │
+                                      ▼
+                         source current generation
+```
+
+cluster endpoint의 DNS 주소 자체는 비교하지 않는다. endpoint는 source SQL 연결 입력이고, 인계 증거는 그 SQL이 만든 member IP와 target IP의 일치다.
+
+source SQL이 복구되지 않으면 표준 이름 전환을 추측하지 않는다. 그동안 내구화한 target IP 게시를 유지하되, target current generation이 바뀌면 앞 절의 새 Receipt 경로로 최신 IP를 다시 게시한다.
 
 ### 2차 점프: 표준 이름으로 돌아간다
 
-2차 점프는 green IP에서 표준 인스턴스 이름으로 바꾸는 일이다. 따라서 다음 조건이 모두 필요하다.
+2차 점프는 green IP에서 표준 인스턴스 이름으로 바꾸는 게시다.
+
+표준 이름은 오래 쓸 최종 좌표지만 전환 중에는 아직 blue를 가리킬 수 있다. 그래서 게시할 target member마다 다음 조건이 모두 필요하다.
 
 ```text
-1차 green IP가 cluster writer·reader endpoint에 나타남
+source 표준 discovery가 SQL에 성공해 만든 current generation이 있음
 AND
-게시할 green member가 있음
+target current generation에 게시할 member와 현재 IP가 있음
 AND
-그 member의 이름 좌표가 기대한 물리에 도달함
+그 target IP와 유일하게 일치하는 source 표준 member 이름이 있음
 AND
-그 member의 IP 좌표도 기대한 물리에 도달함
+그 표준 이름 좌표가 target member 신원에 도달함
+AND
+그 target IP 좌표도 같은 신원에 도달함
 ```
 
-IP 하나만 건강하면 안 된다. 이름이 아직 blue를 가리키면 표준 이름을 게시하는 순간 blue로 돌아갈 수 있다.
+IP 하나만 건강하면 안 된다. source 표준 이름이 아직 blue를 가리키면 그 이름을 게시하는 순간 blue로 돌아갈 수 있다.
 
-2차 게시 대상은 target lane의 최신 `SQL discovery`와 `monitor` 결과에서 다시 만든다. green의 구성원 수가 blue와 다를 수 있으므로 인스턴스 쌍으로 대응시키지 않고 writer·reader 역할군으로 계산한다.
+2차 게시의 역할과 member는 target lane의 최신 generation에서 고른다. 여기서 `Fresh`는 관측 종류별 허용 간격 안에 있는 완료 결과를 뜻한다. 게시할 표준 이름은 source와 target 양쪽의 `Fresh` current generation IP가 유일하게 일치할 때만 고른다. 여러 이름이나 member가 같은 IP에 걸리면 conflict이고 게시하지 않는다. green의 구성원 수가 blue와 다를 수 있으므로 준비 때 인스턴스 쌍을 미리 맞추지 않는다.
 
 ## Blue/Green 배포 묶음과 수명
 
-메타데이터 함수는 대상 endpoint를 주지만 배포 식별자를 주지 않는다. RDS가 준 배포 식별자와 원본 ARN이 현재 CR의 cluster와 맞을 때만 다음 값을 하나의 묶음으로 인정한다.
+Blue/Green 배포 묶음은 한 deployment의 신원과 source·target 관측 기준을 같은 수명으로 보존한 집합이다.
+
+메타데이터 함수는 대상 endpoint를 주지만 배포 식별자를 주지 않는다. 신원과 구성원 자료를 따로 저장하면 어느 deployment의 좌표인지 잃는다.
+
+RDS가 준 배포 식별자와 원본 ARN이 현재 CR의 cluster와 맞을 때만 다음 값을 하나의 묶음으로 인정한다.
 
 ```text
-DeploymentIdentifier
-TargetWriterEndpoint
-TargetReaderEndpoint
-TargetPort
-TargetMembers
+Blue/Green 배포 신원
+├─ source
+│  ├─ writer·reader endpoint
+│  └─ start generation: topology + member IP
+└─ target
+   ├─ writer·reader endpoint와 port
+   ├─ member 목록
+   └─ start generation: topology + member IP
 ```
 
 이 묶음은 CR `status.collect.blueGreen`에 보존할 수 있다. 배포 식별자와 구성원 목록을 따로 저장하지 않는다. 따로 저장하면 목록이 어느 배포에 속하는지 잃는다.
+
+target port는 메타데이터 함수의 `TargetPort`를 우선하고, 함수를 쓸 수 없으면 RDS instance endpoint의 port를 쓴다. source의 `spec.discovery.port`와 같다고 가정하지 않는다.
+
+RDS의 source-target `Relations`와 `MISSING_SOURCE`·`MISSING_TARGET`은 배포를 감사하는 사실이다. 구성원 수가 다를 수 있으므로 이 관계를 routing 쌍이나 게시 후보로 쓰지 않는다.
 
 현재 관측이 D에서 E로 바뀌었는데 CR cursor가 아직 D를 마무리하고 있을 수 있다.
 
@@ -476,20 +698,28 @@ D 게시를 마무리하고 종료
 
 `LastDeployment`는 “이미 처리한 배포인가”를 답하고, `blueGreen` 묶음은 “지금 관측되는 배포는 무엇인가”를 답한다. 둘을 하나로 합치지 않는다.
 
-전환을 정상 완료했거나 게시 뒤 강제 종료했다면 게시한 배포를 `LastDeployment`에 남긴다. `Confirm`·`Suspect`에서 취소한 경우에는 게시한 것이 없으므로 남기지 않는다.
+전환을 정상 완료했거나 실패 회수 게시를 끝내 실제로 종료했다면 해당 deployment를 `LastDeployment`에 남긴다. `Confirm`·`Suspect`에서 취소한 경우에는 게시한 것이 없으므로 남기지 않는다.
 
 AWS가 `COMPLETED`를 알려 줬다고 곧바로 묶음을 지우지 않는다. Manager가 아직 `RESUME`, `Settle`과 Pod Ack를 기다릴 수 있고, target 좌표가 마무리에 필요할 수 있다.
 
 ## 시간 제한과 만료
 
+시간 제한은 source 인계 증거를 대신하지 않고 `PAUSE` 가능성과 내구 게시를 방치하지 않게 하는 안전 경계다.
+
+정상 전환은 source SQL 성공 generation이 표준 이름의 인계를 증명할 때까지 기다린다.
+
 ### 두 시간 제한은 서로 다른 것을 잰다
+
+두 제한은 전체 전환의 안전 회수와 `PAUSE` 최대 시간을 각각 잰다. 값을 섞으면 source 인계 증거를 기다리는 시간과 쓰기 정지를 풀어야 하는 시간이 같은 동작을 만들게 된다.
 
 | 값 | 재는 것 | 기준 시각 | 기본값 |
 |---|---|---|---:|
-| `switchTimeout` | 관측이 고장났을 때 Blue/Green 창을 닫기까지 | `Confirm/Started`, `Suspect/Started` 또는 `Switch/Started` 중 처음 열린 cursor | 2분 |
+| `switchTimeout` | source 인계 관측이 늦을 때 `PAUSE`와 중간 게시를 안전하게 회수하기까지 | `Confirm/Started`, `Suspect/Started` 또는 `Switch/Started` 중 처음 열린 cursor | 2분 |
 | `switchResumeTimeout` | `PAUSE`를 붙들 수 있는 최대 시간 | `Switch/Done` | 30초 |
 
-`switchTimeout`은 창을 영원히 열어 두지 않는 안전장치다. `switchResumeTimeout`은 정지된 쓰기를 너무 오래 붙들지 않는 전환 단계의 제한이다.
+두 기본값은 앞의 전환 추적이 보여 준 시간 범위를 덮는다. `switchResumeTimeout` 30초는 t0 뒤 +11.2초에 green writer가 쓰기 개방된 값의 약 세 배다. `switchTimeout` 2분은 이름 교체 완료 +35.8초와 green 임시 이름 소멸 +80~84초를 모두 덮는다. 함수를 쓸 수 없는 환경에서 `Settle/Done`을 RDS로만 확인하면 중앙 RDS 주기 5분이 `switchTimeout` 2분보다 길어 매번 만료 경로로 닫히므로, `Settle/Started` 뒤 `Refresh`로 완료 확인 회차를 앞당긴다.
+
+`switchTimeout`은 source SQL 성공 없이 표준 이름을 게시하는 조건이 아니다. `switchResumeTimeout`은 target writer 개방을 끝내 관측하지 못해도 정지된 쓰기를 풀기 위한 전이 조건이다.
 
 ```text
 switchResumeTimeout 30s < agent.selfResumeAfter 1m < query_wait_timeout 120s
@@ -498,6 +728,8 @@ switchResumeTimeout 30s < agent.selfResumeAfter 1m < query_wait_timeout 120s
 `selfResumeAfter`가 더 짧으면 정상 전환 중 Agent가 Manager보다 먼저 쓰기를 풀 수 있다. 더 길어도 PgBouncer가 먼저 요청을 오류로 풀어 버린 뒤에야 복구하게 된다.
 
 ### 전체 창의 시계는 처음 열린 때부터 잰다
+
+전체 창의 시계는 전환 가능성을 처음 확인한 커서에서 시작한다. 단계가 바뀔 때 다시 시작하면 관측이 계속 실패하는 동안 안전 회수 시점도 계속 밀릴 수 있다.
 
 ```text
 함수로 INITIATED 확인   Confirm/Started 시각
@@ -509,34 +741,20 @@ switchResumeTimeout 30s < agent.selfResumeAfter 1m < query_wait_timeout 120s
 
 ### `switchTimeout`이 만료되면
 
-목표는 가장 최근 원본 discovery가 가리키는 표준 인스턴스 이름으로 돌아가 Blue/Green 창을 닫는 것이다. 관측을 더 믿을 수 없으므로 강제 종료에서는 health와 Ack 수렴을 계속 기다리지 않는다.
+만료는 정상 `Settle` 조건과 별개의 안전 경로를 연다. source 표준 discovery가 SQL에 성공하지 않았다면 `Settle/Started`로 들어가지 않고 표준 이름도 게시하지 않는다.
 
-| 만료 시점 | 게시된 것 | 동작 |
+| 만료 시점 | 게시된 것 | 안전 동작 |
 |---|---|---|
-| `Suspect/Started` | 없음 | `EndedAt`만 기록하고 취소 |
-| `Switch/Started` | green IP 게시 진행 중 | `PAUSE` 가능성이 있으면 `RESUME`을 먼저 준비하고 `Settle` 강행 |
-| `Switch/Done` | green IP 게시 완료, `PAUSE` 가능성 | `RESUME`을 먼저 강행하고 `Settle` 진행 |
-| `Resume/Started`·`Resume/Done` | green IP와 resume 게시 | `Settle` 강행 |
-| `Settle/Started` | 표준 이름 게시 진행 중 | 표준 이름 `Desired`가 실제 ConfigMap에 내구화됐는지 확인한 뒤 종료 |
+| `Confirm/Started`·`Suspect/Started` | host 게시 없음 | `EndedAt`을 기록해 취소하고 TLS 준비값을 복원 |
+| `Switch/Started`·`Switch/Done` | target IP 게시, `PAUSE` 가능성 | `RESUME` 의무를 먼저 내구 게시하고 target IP 게시 tuple을 확인. source 인계를 계속 기다림 |
+| `Resume/Started`·`Resume/Done` | target IP와 resume 게시 | `RESUME` tuple의 내구 게시를 확인하고 source 인계를 계속 기다림 |
+| `Settle/Started` | source 인계를 확인한 뒤 표준 이름 게시 진행 중 | 표준 이름 Desired tuple과 TLS 복원값이 실제 ConfigMap key에 내구화됐는지 확인한 뒤 Ack를 더 기다리지 않고 종료 |
 
-강행 종료도 한 번의 status 쓰기로 끝내지 않는다.
+pre-Settle 만료에서는 cursor에 `Exit=Timeout`을 남기되 `EndedAt`은 기록하지 않는다. 재시작 뒤에도 target IP 게시와 `RESUME` 의무를 재생하고, source SQL 성공 generation이 도착하면 정상 `Settle` 조건을 다시 평가해야 하기 때문이다.
 
-```text
-틱 N
-    Settle/Started와 Exit=Timeout을 commit
-    표준 이름 게시 내용과 세대를 Receipt에 기록
+source 인계를 기다리는 동안 target current generation이 바뀌면 [1차 점프 절](#1차-점프-target-ip-게시를-세대마다-고정한다)의 새 Receipt 경로로 최신 target IP를 게시한다. timeout은 target 관측과 갱신을 멈추는 신호가 아니다.
 
-틱 N+1
-    실제 ConfigMap이 Receipt와 같은지 확인
-    -> 같으면 Ack를 기다리지 않고 EndedAt 기록
-```
-
-`EndedAt`을 먼저 기록하고 죽으면 green IP를 가리키는 옛 게시가 남은 채 아무도 표준 이름 게시를 재생하지 않는다. 따라서 내구 게시 확인이 종료 기록보다 먼저다.
-
-강행에서는 target health와 Agent Ack를 건너뛸 수 있지만 다음은 건너뛰지 못한다.
-
-- target `Desired`의 내구 게시
-- `PAUSE`가 실행됐을 가능성이 있을 때 `RESUME`의 내구 게시
+`Settle/Started`는 이미 source SQL 성공과 IP 유일 일치를 커밋한 상태다. 이 단계에서만 만료가 Agent Ack 대기를 생략할 수 있으며, 표준 이름 Desired와 TLS 복원값의 내구 게시까지는 건너뛰지 못한다.
 
 ### `PAUSE`가 실행됐을 가능성이 있는 경우
 
@@ -554,13 +772,13 @@ Agent의 `selfResumeAfter`는 Manager가 사라졌을 때의 최후 안전망이
 
 ## 전환 실패와 되돌림
 
-`SWITCHOVER_FAILED` 또는 대상 상태의 후퇴를 확인하면 다음처럼 처리한다.
+전환 실패는 Aurora가 `SWITCHOVER_FAILED`를 알리거나 같은 target 출처의 상태가 이전보다 뒤로 간 사건이다. 이미 게시한 단계에 따라 회수할 의무가 다르므로 다음처럼 처리한다.
 
 | 현재 단계 | 동작 |
 |---|---|
 | `Confirm`·`Suspect` | 게시한 것이 없으므로 창을 닫고 종료 |
 | `Switch/Started`·`Switch/Done` | `RESUME` 가능성을 먼저 처리하고 blue 주소를 게시 |
-| `Resume/Started`·`Resume/Done` | blue 주소를 게시하고 종료 |
+| `Resume/Started`·`Resume/Done` | 남은 `RESUME` 의무를 먼저 내구 게시하고 blue 주소를 게시한 뒤 종료 |
 | `Settle/*` | 전환이 이미 끝난 뒤라 실패를 이 경로로 처리하지 않음 |
 
 blue가 아직 읽기 전용이어도 blue 주소를 게시한다. blue가 다시 쓰기 가능해질 때까지 기다리면 실패한 green을 계속 가리키게 된다.
@@ -569,15 +787,21 @@ blue가 아직 읽기 전용이어도 blue 주소를 게시한다. blue가 다�
 
 ## Agent 적용과 전환 완료
 
-`Switch/Done`에서 Ack는 필수 조각의 성공과 `PAUSE`·`KILL_CLIENT` 시도를 뜻한다. 실제로 PgBouncer가 paused 상태인지 `SHOW STATE`로 확인해 기다리지 않는다.
+Agent 적용은 control이 게시한 `(Contract, generation)`을 Pod의 PgBouncer 조작으로 옮기고 그 결과를 Ack로 돌려주는 과정이다.
 
-두방 경로는 `Resume/Started`에서 별도 `resume` 세대를 게시한다. `writer`의 `RESUME` 조건은 green writer 쓰기 개방 관측, metadata `POST`, `switchResumeTimeout` 만료 중 하나다. `reader`의 `RESUME` 조건은 즉시다. green reader는 처음부터 정상이며, writer가 풀리기를 기다리느라 reader traffic까지 묶지 않는다.
+여러 Pod가 같은 tuple을 적용해야 다음 단계로 갈 수 있으므로 각 Agent의 Ack를 모은다.
+
+`Switch/Done`의 Ack는 필수 조각의 성공과 `PAUSE`·`KILL_CLIENT` 시도를 뜻하지만, 실제 paused 상태를 `SHOW STATE`로 확인한 증거는 아니다.
+
+두방 경로는 `Resume/Started`에서 별도 `resume` tuple을 게시한다. `writer`의 `RESUME` 조건은 green writer 쓰기 개방 관측, metadata `SWITCHOVER_IN_POST_PROCESSING`, `switchResumeTimeout` 만료 중 하나다. `reader`의 `RESUME` 조건은 즉시다. green reader는 처음부터 정상이며, writer가 풀리기를 기다리느라 reader traffic까지 묶지 않는다.
 
 `Settle/Started`의 게시에는 `PAUSE`를 넣지 않는다. 이미 green으로 가고 있는 연결을 표준 이름으로 바꾸는 일이므로, 다시 멈추면 얻는 것보다 잃는 것이 많다.
 
+Contract clean cutover가 필요하면 새 Blue/Green 효과를 멈추고 현재 Receipt 의미로 Contract별 key를 병행해 Agent를 reader·writer 순서로 교체한다. 두 역할이 현행 tuple에 수렴하면 Receipt의 host·port·mode는 그대로 두고 tuple만 cutover 결과로 다시 묶은 뒤 현재 phase를 계속한다.
+
 ## 전환 중 구성원 수가 다를 때
 
-Blue와 green의 구성원 수가 같다고 가정하지 않는다.
+Blue와 target의 구성원 수는 deployment를 준비하는 동안 달라질 수 있다. source-target instance를 일대일로 묶으면 증설·감축한 target의 역할군을 게시할 수 없다.
 
 ```text
 blue  writer 1 + reader 1 = 2
@@ -588,7 +812,11 @@ RDS의 `MISSING_SOURCE`, `MISSING_TARGET`은 양쪽 구성원이 서로 다를 �
 
 ## Blue/Green이 진행 중일 때 blue 내부 failover
 
-전환 창 동안 source `SQL discovery`는 계속 원본 역할을 갱신한다. Blue/Green 시나리오는 어디로 갈지 정하고, writer 역할의 판단을 대신하지 않는다.
+Blue/Green 창 안에서도 source cluster 자체의 writer failover가 일어날 수 있다.
+
+이를 Blue/Green 인계로 오인하면 target으로 갈 좌표를 정하기 전에 일반 역할 변화와 섞인다.
+
+source SQL discovery는 원본 역할을 계속 갱신하고, Blue/Green 시나리오는 target으로 갈 좌표만 결정한다.
 
 `Suspect`가 사실은 일반 failover였으면 새 writer가 다시 쓰기 가능해지고 `Suspect` 취소 조건이 작동한다. `Settle`까지 끝난 뒤 blue 내부에서 일어난 다음 failover는 일반 writer 시나리오가 받는다.
 
@@ -596,9 +824,11 @@ Blue/Green cursor가 활성화된 동안 일반 writer 시나리오와 reader �
 
 ## 상태와 재시작
 
+Blue/Green 상태는 재시작 뒤 같은 전환 신원과 게시 의무를 복구하기 위한 내구 기록이다. worker connection과 cache는 사라지므로 관측값 자체와 재생해야 할 의도를 구분해 남겨야 한다.
+
 ### Cursor
 
-Blue/Green cursor에는 다음을 남긴다.
+`Cursor`는 진행 중이거나 마지막으로 끝난 Blue/Green 전환의 phase·step·신원과 게시 의무를 남기는 내구 상태다. 진행 중에는 판단과 재생에 쓰고, 끝나면 `EndedAt`이 있는 종착 기록으로 남는다.
 
 ```text
 Transition = BlueGreen
@@ -608,53 +838,64 @@ OpenedAt       전체 전환이 열린 시각
 EndedAt        종료 기록. 끝나기 전에는 0
 Exit           정상·Timeout·Failed 경로
 DeploymentIdentifier
+SourceStartTopology
+SourceStartMemberIPs
 TargetWriterEndpoint
 TargetReaderEndpoint
 TargetPort
 TargetReaders
-JumpedIPs
+역할별 최신 target IP 게시 Receipt
 OneShot
 역할별 Published Receipt
 ```
 
-`Receipt`에는 실제 게시한 역할의 세대, host 순서, port, 적용 방법, TLS 임시값과 수렴한 세대를 넣는다.
+`Receipt`에는 실제 게시한 역할의 Contract, generation, host 순서, port, 적용 방법, TLS 임시값과 수렴 tuple을 넣는다.
 
-`Started`는 게시 완료가 아니다. 게시 전에 `Receipt`를 commit하면 재시작한 `Manager`가 같은 payload를 다시 만들 수 있다.
+`Started`는 게시 완료가 아니다. 게시 전에 `Receipt`를 commit하면 재시작한 `Manager`가 같은 게시 내용과 tuple을 다시 만들 수 있다.
 
 ```text
 Receipt 없음   최신 관측으로 아직 게시할 것을 정하지 못했거나 취소 가능한 단계
-Receipt 있음   적힌 payload와 세대를 그대로 재생
+Receipt 있음   적힌 게시 내용과 tuple을 그대로 재생
 ```
 
 ### `collect`
 
-`collect`에는 현재 관측 중인 Blue/Green 묶음과 이미 처리한 마지막 배포를 둔다. Cursor가 D를 마무리하는 동안 관측이 E로 바뀌어도 D의 target 좌표를 E로 바꾸지 않는다.
+`collect`는 현재 관측 중인 Blue/Green deployment 묶음과 이미 처리한 마지막 deployment를 보존하는 상태 영역이다.
+
+Cursor가 D를 마무리하는 동안 관측이 E로 바뀔 수 있다. 두 신원을 섞으면 D의 전환을 E의 상태와 좌표로 끝내게 되므로, 묶음에는 두 lane의 start topology와 member IP 집합을 함께 남긴다.
+
+D를 마무리하는 판단은 D의 source 기준을 유지한다. 다만 D가 게시한 target member가 교체되면 D 신원을 유지한 채 D의 최신 target current generation으로 IP 게시를 갱신한다.
 
 전환을 끝내고 게시한 것이 확인된 뒤에 `LastDeployment`를 기록한다. 게시하지 않은 `Confirm`·`Suspect` 취소에는 기록하지 않는다.
 
-Manager가 재시작하면 cursor와 collect는 남지만 worker connection, probe Edge, cache, timer와 `Snapshot`은 사라진다. 새 `Manager`는 cursor가 고정한 D의 payload와 실제 ConfigMap을 읽고 같은 전환을 계속한다.
+Manager가 재시작하면 cursor와 collect는 남지만 worker connection, probe Edge, cache, timer와 `Snapshot`은 사라진다. 새 Manager는 같은 deployment의 source start generation을 discovery worker의 기준 상태로 넣는다. current generation은 재시작 뒤 성공한 SQL과 같은 회차의 DNS로 다시 만들어야 한다. cursor의 미완료 Receipt와 실제 ConfigMap의 Contract key를 먼저 대조해 게시를 재생하고, 새 target 성공 generation이 확인되면 같은 deployment 안에서 target IP 갱신을 계속한다. 보존한 기준만으로 새 member나 새 게시 좌표를 꾸미지 않는다.
 
 ## 이 시나리오의 핵심 규칙
+
+아래 목록은 앞 절의 메커니즘에서 따라오는 경계만 모은 요약이다. 이 목록만으로 새 판정을 만들지 않고, 단계 표와 관측 경로가 같은 조건을 가져야 한다.
 
 - Blue/Green은 일반 failover와 다른 사건이다.
 - 함수가 있으면 `Confirm`, 없으면 `Suspect`를 사용한다.
 - `Confirm`·`Suspect`는 host를 게시하지 않고 빠른 관측만 준비한다.
-- 준비 모드에서 target worker, 이름·IP probe와 TLS를 미리 준비한다.
-- `resolve`는 CR마다 하나로 항상 존재하고, 바뀌는 것은 이름 목록이다.
-- `resolve`는 Blue/Green target probe의 좌표를 준비하는 작업이지 일반 writer·reader 판정이 아니다.
-- green IP는 1차 게시에서 cursor에 고정한다.
-- 표준 이름으로 돌아가는 2차 게시에서는 이름과 IP가 모두 건강해야 한다.
+- 준비 모드에서 target discovery, 두 lane generation, 이름·IP probe와 TLS를 미리 준비한다.
+- discovery SQL이 성공하면 그 결과의 member hostname만 같은 회차에서 한 번 DNS로 확인한다. 별도 DNS worker·cache·ticker는 없다.
+- SQL 실패 시 DNS를 실행하거나 member IP를 갱신하지 않는다.
+- source start topology와 member IP는 collect와 cursor에 묶어 재시작과 다음 deployment 사이에서 섞이지 않게 한다.
+- target IP 게시는 Receipt 하나 안에서는 고정하지만, target current generation이 바뀌면 새 Receipt로 최신 IP를 게시한다.
+- 표준 이름으로 돌아가는 2차 게시에서는 source SQL 성공 current generation과 target current generation의 IP가 유일하게 맞고, 이름과 IP probe가 모두 같은 신원에 닿아야 한다.
 - 전환 단계는 `Confirm/Suspect → Switch → Resume(두방만) → Settle`이다.
 - 한 틱에 한 단계만 전진한다.
 - `switchTimeout`은 처음 열린 시각부터 재며 단계 진행으로 연장하지 않는다.
 - `switchResumeTimeout`은 `PAUSE`를 오래 붙들지 않기 위한 별도 제한이다.
 - `PAUSE` 가능성이 있으면 실패·만료 뒤 `RESUME`을 먼저 처리한다.
-- 강행 종료도 실제 표준 이름 게시를 확인한 뒤 `EndedAt`을 기록한다.
+- source SQL 성공 전의 timeout은 표준 이름을 게시하지 않는다. target 교체는 최신 target generation의 IP 재게시로 따라간다.
+- source 인계 뒤의 강행 종료도 실제 표준 이름 게시를 확인한 뒤 `EndedAt`을 기록한다.
 - 성공한 게시를 rollback하지 않는다. 새 최종 상태를 다시 게시한다.
-- 현재 관측이 다른 배포를 가리켜도 cursor의 전환 신원을 바꾸지 않는다.
-- 게시한 배포는 `LastDeployment`로 기억하고, 관측 중인 배포 묶음과 섞지 않는다.
-- metadata와 RDS가 없더라도 각 단계의 대체 조건과 전체 시간 제한으로 끝날 수 있어야 한다.
+- 현재 관측이 다른 deployment를 가리켜도 cursor의 전환 신원을 바꾸지 않는다.
+- 게시한 deployment는 `LastDeployment`로 기억하고, 관측 중인 deployment 묶음과 섞지 않는다.
+- 메타데이터 함수가 없어도 `Switch`와 `Resume`에는 `monitor`와 RDS를 이용한 대체 조건이 있다. RDS가 확정한 deployment 신원은 여전히 필요하고, `Settle`은 source SQL 성공 generation을 기다린다.
+- Contract clean cutover 동안에는 현재 phase와 게시 의미를 유지하고 Contract별 ConfigMap key로 Agent를 교체한 뒤 Receipt tuple을 현행 값으로 다시 묶는다.
 
-## 아직 정하지 않은 것
+## 운영 표시는 공통 status 계약을 따른다
 
-Blue/Green의 상태·보고 값은 이미 정해진 위치에 있다. 다만 `report`와 condition의 `Reason`에 Blue/Green 고유 사실을 어디까지 올릴지는 별도 결정이 필요하다. 현재는 `SelfResumed`를 `Ready`의 중요한 이유로 올리고, 나머지 상세는 `report`에 둔다.
+Blue/Green 고유 진행 정보는 `report`에 표시하고 공통 condition 체계를 새 분류로 갈라놓지 않는다. Agent의 self-resume이 발생하면 정상 제어 경로를 벗어났다는 뜻이므로 `SelfResumed`를 `Ready`의 중요한 `Reason`으로 올린다.

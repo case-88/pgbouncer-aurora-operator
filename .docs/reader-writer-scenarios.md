@@ -1,444 +1,276 @@
 # Reader와 Writer 시나리오
 장르: 명세 · 수명: 시나리오 요구가 바뀔 때
 
-이 문서는 Aurora의 일반적인 구성 변화와 장애 조치를 `Manager`가 어떻게 처리하는지 설명한다.
+## 목차
 
-이 문서의 전제는 CR 하나가 고정된 writer PgBouncer와 고정된 reader PgBouncer를 한 벌씩 가진다는 것이다. Writer와 reader의 Kubernetes Service·Deployment는 topology가 바뀌어도 그대로다. 이 문서가 바꾸는 것은 각 PgBouncer의 backend 주소 목록과 그 주소를 바꾸는 적용 방법이다.
+- [문서의 질문과 경계](#문서의-질문과-경계)
+- [시나리오가 받는 사실과 내보내는 효과](#시나리오가-받는-사실과-내보내는-효과)
+- [Reader는 현재 목록을 한 번 게시한다](#reader는-현재-목록을-한-번-게시한다)
+- [Reader 구성원의 진입과 이탈](#reader-구성원의-진입과-이탈)
+- [Writer 장애 조치는 reader 축소 금지 창을 연다](#writer-장애-조치는-reader-축소-금지-창을-연다)
+- [Writer 창은 네 커밋으로 Apply를 완결한다](#writer-창은-네-커밋으로-apply를-완결한다)
+- [이전 writer의 복귀·삭제·만료가 Settle로 합류한다](#이전-writer의-복귀삭제만료가-settle로-합류한다)
+- [Runtime은 주기와 재시작을 이어 간다](#runtime은-주기와-재시작을-이어-간다)
+- [근거 부족과 새 failover는 현재 상태를 안전하게 다룬다](#근거-부족과-새-failover는-현재-상태를-안전하게-다룬다)
+- [확인해야 할 결과](#확인해야-할-결과)
+- [이 문서의 범위 밖](#이-문서의-범위-밖)
 
-```text
-쓰기 client -> writer Service -> 고정 writer Deployment -> writer Desired -> Aurora writer
-읽기 client -> reader Service -> 고정 reader Deployment -> reader Desired -> Aurora reader 목록
-```
+이 문서는 Aurora의 평상시 reader 변화와 writer 장애 조치를 관측부터 적용 뒤 확인까지 따라간다. CR 하나에는 writer PgBouncer와 reader PgBouncer가 한 벌씩 있고, topology가 바뀌어도 Kubernetes Service와 Deployment는 그대로다. 바뀌는 것은 PgBouncer가 사용할 backend 인스턴스 이름 목록이다.
 
-먼저 두 시나리오의 차이를 분명히 한다.
+## 문서의 질문과 경계
 
-```text
-reader 시나리오
-    지금 건강한 reader 목록을 계산해 한 번 게시한다
-    중간에 기다리거나 여러 단계로 외부 상태를 바꾸지 않는다
-    topology 커서가 없다
-
-writer 시나리오
-    writer가 바뀌고 이전 writer가 돌아오거나 사라지는 시간을 다룬다
-    reader 목록이 잠시 줄어들지 않도록 여러 틱에 걸쳐 진행한다
-    topology 커서가 있다
-```
-
-한 틱에 topology 판단은 하나만 실행한다. Blue/Green 전환이 진행 중이면 이 문서의 writer·reader 판단을 억제하고, Blue/Green이 없고 writer 전환이 진행 중이면 reader 시나리오를 억제한다.
-
-## 공통 배경: 어떤 목록을 만드는가
-
-`SQL discovery`는 `aurora_replica_status()`로 현재 cluster의 writer와 reader 구성원을 찾는다. `monitor`는 각 인스턴스에 직접 연결해 건강 상태를 확인한다.
+Reader·writer 시나리오는 정제된 현재 사실을 받아 다음 backend 목록과 필요한 전환 상태를 결정하는 control 규칙이다. 두 시나리오를 함께 설명하는 이유는 writer가 바뀔 때 Aurora의 이전 writer가 잠시 reader 목록에서도 사라져 두 목록의 변경을 따로 처리할 수 없기 때문이다.
 
 ```text
-SQL discovery       누가 writer이고 어떤 인스턴스가 구성원인가
-monitor probe       그 인스턴스의 주소가 지금 연결되는가
+쓰기 client -> writer Service -> 고정 writer Deployment -> writer backend 이름 -> Aurora writer
+읽기 client -> reader Service -> 고정 reader Deployment -> reader backend 이름 목록 -> Aurora readers
 ```
 
-`monitor`는 SQL discovery가 정한 writer를 대신 선택하지 않는다. SQL discovery가 writer라고 한 인스턴스가 직접 확인에서 읽기 전용이라고 답하면 그 writer 게시를 막는 거부 근거로만 쓴다.
+Reader 시나리오는 현재 건강한 목록을 한 번 계산한다. Writer 시나리오는 이전 writer의 복귀를 기다리는 동안 reader 목록 축소를 늦추므로 여러 tick에 걸친 전환 상태를 남긴다. 한 tick에는 Blue/Green, writer, reader 가운데 topology 판단 하나만 실행한다.
 
-Reader 목록은 `monitor`가 확인한 좌표별 상태를 `control`이 인스턴스별로 합친 결과에서 만든다. 관측 cache에는 좌표 하나의 상태만 있으므로, 같은 인스턴스의 이름 좌표와 IP 좌표 중 어느 하나라도 연결되는지는 `control`이 한 번 계산한다.
+이 문서는 Deployment·Service·PDB를 만들거나 바꾸지 않는다. Workload는 CR 설정의 함수이며 topology 판단과 다른 축이다. ConfigMap의 렌더링 형식과 Agent 명령의 세부 계약은 [실행과 렌더링 문서](execution-rendering.md)를 함께 참조한다.
 
-## Reader 목록 시나리오
+## 시나리오가 받는 사실과 내보내는 효과
 
-### 이 시나리오가 담당하는 것
+시나리오의 입력은 Observe의 원자료가 아니라 control이 한 번 정제한 Evidence다. 원자료를 각 시나리오가 다시 읽으면 같은 인스턴스를 writer 쪽에서는 건강하다고 보고 reader 쪽에서는 건강하지 않다고 보는 모순이 생길 수 있다.
 
-Reader 시나리오는 다음 reader backend 목록 하나를 만든다.
-
-- 현재 건강한 reader 인스턴스
-- `writerIsAlsoReader`가 켜졌을 때 건강한 writer
-- reader가 하나도 없을 때의 writer 대체 주소
-
-Deployment·Service·PDB를 만들거나 바꾸는 것은 이 시나리오의 책임이 아니다. 그것은 CR의 workload 설정을 반영하는 `Decision.Workload`가 담당한다.
-
-### Reader에는 topology 커서가 없다
-
-Reader 추가·삭제는 현재 사실로 목록을 다시 만들고 ConfigMap 한 번을 게시하면 끝난다. 게시한 뒤 반드시 다른 게시를 해야 하는 중간 상태가 없으므로, 여러 틱을 이어 주는 커서를 만들지 않는다.
+Observe는 SQL discovery, 인스턴스 이름 monitor, RDS, Kubernetes 관측을 각 cache slot에 기록한다. Runtime은 그 cache와 CR을 Snapshot으로 조립한다. Evidence는 Snapshot에서 확정 writer, 구성원별 health·missing, 현재 게시 목록, 근거 부족 여부를 한 번 계산한다. 이 경계와 Freshness의 공통 설명은 [관측·판단·실행 문서](observation-control-execution.md)를 참조한다.
 
 ```text
-현재 사실 읽기
-    -> reader 목록 계산
-    -> reader Desired 한 번 게시
-    -> 다음 틱에 현재 상태 확인
+실행 주체와 입력
+
+Aurora SQL ── discovery 3s ─┐
+인스턴스 이름 ─ monitor ────┼─> observe cache의 단일 writer slot
+RDS API ─ 주기/Refresh ─────┤          │
+Kubernetes informer ─────────┘          │ Runtime이 Snapshot 조립
+                                        ▼
+control: Evidence 정제
+  - writer 권위, health, missing, 현재 게시, 근거 부족
+  - topology 주도권 하나 선택
+                                        │
+                                        ▼
+reader 또는 writer 시나리오
+  - Decision의 게시 의도·cursor·RDS Refresh·다음 tick
+  - ObservationPlan의 discovery·metadata·monitor 정책과 주기
+                                        │ 상태를 먼저 커밋
+                 ┌──────────────────────┴─────────────────────┐
+                 ▼                                            ▼
+Runtime -> observe.Coordinator                    공통 쓰기 권한 -> Apply
+plan을 기계적으로 적용                            ConfigMap의 현행 Contract key 게시
+worker 집합·주기·slot 수명 동기화                  -> Agent reload/reloadKill
+                 │                                -> 역할 Pod의 (Contract, generation) Ack
+                 └──────── 다음 Snapshot <───────────────┘
+
+실패 경로
+  discovery 실패       -> missing을 세지 않고 직전 성공 generation 유지
+  완료된 monitor 실패  -> health 실패 사실로 정제
+  worker stall          -> 결과가 없으므로 Unknown, 현재 게시 유지
+  쓰기 권한이 닫힘      -> 판단과 보고는 남고 Apply만 나가지 않음
+  Ack 미수렴            -> cursor가 현재 단계에 머물고 다음 tick에서 재확인
 ```
 
-Reader 목록 계산은 매 틱 다시 할 수 있다. Writer나 Blue/Green 커서가 활성화되면 Reader 시나리오 자체가 실행되지 않는다.
+시간 3종의 뜻과 기본값은 `operations.md`가 정본이다. 이 문서에서 중요한 사용 지점은 관측 주기가 다음 회차를 시작하고, `--postgres-timeout`이 시작한 discovery·monitor 회차의 연결과 query를 함께 제한하며, `--postgres-connect-interval`과 실패 backoff는 연결 수명을 따로 다룬다는 것이다. timeout으로 끝나 `ObservedAt`이 남은 실패와 아무 결과가 없는 worker stall은 같은 값이 아니다.
 
-### 후보는 SQL 목록이 아니라 관측 계획의 대상이다
+SQL discovery가 반환한 인스턴스 이름은 writer 권위이면서 monitor와 backend 게시에 바로 쓸 수 있는 좌표다. 따라서 평상시 discovery와 게시에는 DNS 단계가 필요 없다. 같은 인스턴스 이름으로 monitor하고 backend에 게시한다. Endpoint DNS는 writer 선택, reader 선택, 전환 완료, 게시 후보의 근거가 아니다. Blue/Green에서만 성공한 SQL 회차 안의 DNS 단계가 필요하며 그 경로는 이 문서 범위 밖이다.
 
-SQL discovery 목록에 나타났다고 바로 reader backend가 되지 않는다.
+`Receipt`는 게시 직전에 확정한 Contract, backend 이름·적용 방법·generation을 재시작 뒤 같은 Apply에 쓰도록 남긴 내구 기록이다. 실제 Apply를 결정하는 tick에서는 현재 Evidence로 이름을 고르지만, Receipt를 이미 커밋한 Apply는 재시작 뒤 그 tuple과 이름 목록만 재생한다.
+
+## Reader는 현재 목록을 한 번 게시한다
+
+Reader 시나리오는 현재 Evidence로 다음 reader backend 목록 하나를 만드는 무상태 판단이다. 게시 뒤 반드시 이어서 해야 할 외부 변경이 없으므로 topology cursor가 필요하지 않다. Runtime이 다음 tick을 시작하면 같은 계산을 다시 한다.
+
+이 목록은 Aurora reader endpoint를 대신한다. PgBouncer는 endpoint 뒤의 현재 reader inventory를 스스로 열거하지 않으므로, 시나리오가 사용할 인스턴스를 직접 고르고 comma-separated host list로 게시해야 한다. Agent는 그 목록을 `[databases]`의 `host`에 넣고, `load_balance_hosts=round-robin`과 `server_round_robin=1`로 새 server connection과 기존 server connection의 사용을 reader 전체에 분산한다.
+
+목록은 다음 순서로 만든다.
 
 ```text
-새 인스턴스 발견
-    -> monitor 대상에 등록
-    -> health 조건을 통과
-    -> reader backend 후보
+건강한 reader가 있음, writerIsAlsoReader=false
+    -> 건강한 reader만
+
+건강한 reader가 있음, writerIsAlsoReader=true
+    -> 건강한 reader와 건강한 writer
+
+건강한 reader가 없음
+    -> writer 하나를 fallback으로 사용
 ```
 
-반대로 SQL discovery에서 잠시 사라졌다고 바로 monitor 대상에서 지우지 않는다.
+후보는 인스턴스 이름 오름차순으로 정렬한다. SQL 행이나 map 순서가 목록에 새면 내용이 같은데도 새 generation과 reload가 생기기 때문이다. `writerIsAlsoReader`는 건강한 reader가 있을 때 writer를 함께 넣을지만 정한다. reader 풀이 비었을 때 writer fallback을 허용할지는 정하지 않는다.
+
+빈 reader 목록은 모든 읽기 연결을 실패시키고 마지막 host가 회복했을 때 자동으로 돌아올 경로도 없앤다. 그러므로 Reader 목록은 비우지 않으며, 마지막 host는 unhealthy여도 제거하지 않는다.
+
+Reader 판단은 `Decision`에 게시 의도를 내고 공통 쓰기 권한을 지난다. Apply가 reader ConfigMap의 현행 Contract key를 게시하면 Agent가 backend 목록을 다시 읽고, Runtime은 역할 Pod의 Ack tuple을 다음 Snapshot에서 확인한다. 같은 Evidence와 같은 현재 게시를 다시 계산한 두 번째 tick은 ConfigMap 쓰기나 Agent 명령을 만들지 않는다.
+
+목록을 만드는 규칙이 여러 시나리오에 흩어지면 같은 Evidence에서 서로 다른 reader 목록이 나올 수 있다. 그래서 Writer나 Blue/Green 전환이 주도권을 가진 동안 reader 시나리오 자체는 실행하지 않는다. 다만 writer 시나리오는 같은 reader 목록 계산을 호출해 현재 건강 후보를 얻는다.
+
+## Reader 구성원의 진입과 이탈
+
+Reader 구성원의 수명은 backend 포함 여부를 정하는 health gate와 monitor 대상 수명을 정하는 missing gate가 함께 관리한다. 두 gate를 나누는 이유는 failover 중 이전 writer처럼 discovery에서 잠시 사라진 인스턴스를 계속 확인해야 하기 때문이다.
+
+새 reader는 다음 경로로 들어온다.
 
 ```text
-SQL 목록에서 사라짐
-    -> missing 조건을 세는 동안 monitor 유지
-    -> monitor가 실패하면 health 조건으로 backend에서 제외
-    -> missing 조건까지 모두 넘으면 monitor 중지와 cache 항목 삭제
+Observe: 성공한 discovery가 새 인스턴스 이름을 포함한 generation 게시
+  -> Coordinator: 이미 전달받은 monitor 정책으로 이름 좌표 worker와 slot 동기화
+  -> Observe: 같은 cache slot에 성공 횟수와 지속 시간 누적
+  -> 다음 Snapshot과 Evidence: health gate를 통과한 reader 사실 생성
+  -> reader 판단: 이름순 후보에 포함
+  -> Apply: reader ConfigMap 게시와 Agent 적용
 ```
 
-이렇게 두 게이트를 나누는 이유는 Aurora 장애 조치 때 이전 writer가 잠시 목록에서 사라졌다가 reader로 돌아오기 때문이다. 관측을 끊지 않고 계속 확인해야 돌아온 직후부터 건강 조건을 셀 수 있다.
+새 이름을 발견한 것과 건강하다고 확인한 것은 다른 사실이다. health gate를 통과하기 전에는 새 reader를 backend에 넣지 않고 기존 게시를 유지한다.
 
-### Reader 목록 계산
+기존 reader가 성공한 discovery 결과에서 사라지면 missing 횟수와 최초 부재 시각을 누적한다. `control`은 `missingThreshold`와 `missingAfter`를 `ObservationPlan`의 monitor 정책으로 정한다. `observe.Coordinator`는 두 조건을 모두 넘기 전까지 discovery generation에서 유도한 이름 monitor와 cache slot을 유지한다. discovery 회차 자체가 실패했으면 부재를 세지 않는다. 조회 실패를 삭제로 읽으면 살아 있는 reader의 monitor를 끄게 된다.
 
 ```text
-reader가 있음, writerIsAlsoReader=false
-    -> reader만
-
-reader가 있음, writerIsAlsoReader=true
-    -> reader와 writer
-
-reader가 없음
-    -> writer 하나
+성공한 discovery에서 이름이 사라짐
+  -> missing 유예 중: monitor와 cache slot 유지
+  -> monitor가 unhealthy gate 통과: backend에서는 제외 가능
+  -> missing gate도 통과: Coordinator가 worker를 동기 종료하고 slot 정리
 ```
 
-결과는 인스턴스 이름을 기준으로 정렬한다. map이나 SQL 행이 반환한 순서에 의존하지 않는다.
+Health도 횟수와 지속 시간을 모두 본다. 연속 실패가 `unhealthyThreshold` 이상이고 실패 지속 시간이 `unhealthyAfter` 이상이면 unhealthy가 된다. 이미 unhealthy인 대상은 연속 성공이 `healthyThreshold` 이상이고 성공 지속 시간이 `healthyAfter` 이상일 때만 회복한다. 성공과 실패가 번갈아 나오면 어느 쪽도 통과하지 않아 현재 상태를 유지한다.
 
-`writerIsAlsoReader`는 writer를 실제 reader와 함께 넣을지 정하는 값이다. reader 풀이 비어도 writer를 가리킬지 말지를 정하는 값이 아니다.
+마지막 reader host에는 빈 목록 금지가 health 제거보다 우선한다. 반대로 missing gate까지 통과해 관측 대상에서 사라진 인스턴스는 목록 후보가 아니며 slot도 남기지 않는다. 같은 프로세스 안에서 plan 변경 때문에 worker만 다시 시작할 때는 [관측·판단·실행 문서](observation-control-execution.md)의 cache slot 단일 writer와 수명 계약에 따라 기존 카운터를 이어 간다.
 
-### Reader 풀이 비지 않는 이유
+## Writer 장애 조치는 reader 축소 금지 창을 연다
 
-어떤 topology와 옵션 조합에서도 reader `Desired`의 주소 목록을 빈 목록으로 만들지 않는다.
+Writer 전환 창은 새 writer를 게시한 뒤 이전 writer가 reader로 돌아오거나 대기 시간이 끝날 때까지 reader 목록 축소를 늦추는 상태다. 두 인스턴스 cluster에서는 reader가 writer로 승격되는 순간 실제 reader가 잠시 0개처럼 보여, 현재 사실을 매 tick 그대로 게시하면 읽기 용량이 불필요하게 줄어든다.
 
 ```text
-reader가 모두 사라짐
-    -> writer 주소를 reader 자리에 넣음
+장애 조치 전       writer=old-writer   reader=[reader-1]
+새 writer 승격     writer=reader-1     reader=[]
+이전 writer 복귀   writer=reader-1     reader=[old-writer]
 ```
 
-마지막 host가 건강하지 않더라도 그 host를 제거하지 않는다. 빈 목록은 모든 읽기 연결을 실패시키며, host가 회복했을 때 자동으로 돌아올 경로도 없앤다.
+전환 창 안에서는 writer를 새 이름으로 게시할 수 있지만 현재 reader 게시 목록을 줄이지 않는다. 새로 건강해진 reader는 뒤에 붙일 수 있으므로 창의 뜻은 동결이 아니라 축소 금지다. reader가 하나도 없어 fallback이 필요하면 writer 게시와 함께 reader fallback도 게시한다.
 
-이 규칙은 `writerIsAlsoReader=false`일 때도 적용된다. 옵션은 “정상 reader가 있을 때 writer를 추가할지”만 정한다.
+창 안의 reader 목록은 현재 ConfigMap에 게시된 순서를 먼저 그대로 두고, 현재 건강 후보 가운데 게시 목록에 없는 이름만 결정적 순서로 뒤에 붙이며 중복을 제거한다. 기존 순서를 다시 정렬하면 목록을 줄이지 않았는데도 새 generation과 reload를 만들기 때문이다.
 
-### Reader가 추가되는 경우
+2멤버 Aurora 클러스터에서 RDS `Started failover` 이벤트를 t0로 삼아 장애 조치를 30회 반복하고 1초 간격으로 관측했다. 새 writer는 +6.2초에 응답을 시작하며 SQL discovery에 보였고, 이전 writer는 +6.4초에 목록에서 사라져 +16.8초에 reader로 돌아왔다. 이전 writer의 부재는 8.8초에서 13.7초였다. Writer endpoint DNS 전환은 +15.3초, reader endpoint DNS 전환은 +41.6초였으므로 DNS를 기다리면 SQL discovery보다 늦다.
 
-새 reader가 SQL discovery에 나타난다.
+별도로 300밀리초 간격으로 594회 관측한 failover 추적에서는 새 writer가 약 22초에 보였고 이전 writer가 약 32초에 돌아왔으며, 그 사이 reader 목록이 약 10.5초간 비었다. 이 공백 때문에 reader 축소 금지 창은 매 failover마다 필요하다.
+
+이 실측은 DNS를 쓰라는 뜻이 아니다. Writer 전환은 SQL discovery가 확정한 인스턴스 이름이 현재 게시 writer와 달라졌을 때 연다. Monitor의 역할 결과는 `Fresh`한 `InRecovery=true`일 때 잘못된 writer 게시를 거부할 뿐 새 writer를 고르지 않는다. 근거가 부족하면 창을 열지 않고 현재 게시를 유지한다.
+
+## Writer 창은 네 커밋으로 Apply를 완결한다
+
+Writer 창은 외부 게시 직전의 `Started`와 해당 tuple의 Agent Ack를 확인한 `Done`을 writer·reader에 각각 적용하는 네 단계 전환이다. 상태를 먼저 커밋하는 이유는 Manager가 어느 경계에서 재시작해도 같은 Apply를 재생할 수 있게 하기 위해서다.
+
+| 단계 | 커밋하는 상태 | 외부 효과 | 다음 조건 |
+|---|---|---|---|
+| `Switch/Started` | 새 writer·이전 writer·writer Receipt·tuple | writer 현행 Contract key 게시. 필요하면 reader fallback도 함께 게시 | 게시를 시작했으면 같은 Receipt만 재생 |
+| `Switch/Done` | writer tuple 수렴과 `Since` | 없음 | 역할 Pod의 writer Ack tuple 수렴 |
+| `Settle/Started` | 새로 계산한 reader 목록·reader Receipt·tuple | reader 현행 Contract key 게시 | 게시를 시작했으면 같은 Receipt만 재생 |
+| `Settle/Done` | reader tuple 수렴과 종료 시각 | 없음 | reader Ack tuple 수렴 뒤 전환 종료 |
+
+다음 그림은 네 커밋과 외부 게시, Ack 수렴, 30초 창이 닫혀 reader 게시로 이어지는 순서를 보여 준다.
 
 ```text
-1. discovery가 새 인스턴스 이름을 반환한다
-2. control이 그 인스턴스를 monitor 대상에 넣는다
-3. monitor가 health 조건을 세기 시작한다
-4. 조건을 통과하면 reader 목록에 넣는다
-5. reader Desired를 게시한다
+시간 ──────────────────────────────────────────────────────────────────────────────>
+
+[Switch/Started 커밋]
+        │
+        ├─ writer 현행 Contract key 게시
+        └─ 필요 시 reader fallback을 현행 Contract key에 동시 게시
+                         │
+                 writer Ack 수렴을 기다림
+                         ▼
+[Switch/Done 커밋: Since] ──────────────── 30초 창 ────────────────┐
+                         │                                         │
+                         ├─ 이전 writer 복귀                       │
+                         ├─ RDS 삭제 확인                          ├─ 창 닫힘
+                         └─ 30초 만료 ─────────────────────────────┘
+                                                                   ▼
+[Settle/Started 커밋] ── reader 현행 Contract key 게시 ── reader Ack 수렴을 기다림
+                                                                   │
+                                                                   ▼
+                                                        [Settle/Done 커밋]
 ```
 
-새 인스턴스가 발견된 것과 건강한 것으로 확인된 것은 다르다. health 조건을 기다리는 동안 기존 reader 목록은 유지한다.
+한 tick에는 phase와 step 하나만 전진한다. `Started` 커밋에는 재생에 필요한 Contract, host·port·mode·generation이 있어야 한다. Receipt가 없는 `Started` 상태에서는 최신 Evidence로 payload를 새로 고르지 않고 근거 부족으로 머문다.
 
-새 reader의 가용 영역처럼 SQL discovery만으로 알 수 없는 값이 필요한 경우에는 RDS 중앙 worker에 `Refresh(cr, After)`를 요청한다. 이 문제는 topology 전환을 여러 단계로 기다리는 일이 아니므로 별도 커서를 만들지 않는다. 나머지 reader 목록은 멈추지 않는다.
+Writer `Switch`의 Apply 방법은 `dropOldWriterConnections`가 false면 `reload`, true면 `reloadKill`이다. `reloadKill`은 설정을 읽은 뒤 `close_needed`인 이전 server 연결의 client를 끊는다. Failover는 Aurora가 이미 이전 writer 연결을 끊은 사건이므로 `PAUSE`를 사용하지 않는다. `PAUSE`는 새 writer로 다시 연결한 client까지 멈춰 쓰기 공백만 늘린다.
 
-### Reader가 사라지는 경우
+`writerChangeTimeout` 30초는 창을 처음 연 `OpenedAt`이 아니라 `Switch/Done`에 들어간 `Since`부터 잰다. Writer ConfigMap 게시와 Agent Ack에 걸린 시간은 이전 writer의 복귀를 기다리는 시간에 포함하지 않는다. 이 값은 내부 시나리오 상수이며 CR field나 process flag가 아니다. [configuration.md](configuration.md)는 같은 값을 일반 failover의 30초 창으로 설명하고, [operations.md](operations.md)는 `--writer-change-timeout` option을 만들지 않는 이유를 적어 둔다.
 
-기존 reader가 SQL discovery 목록에서 사라진다.
+Writer Apply는 writer ConfigMap만 바꾸는 것이 원칙이다. 창 안에서 reader 목록을 줄이지 않는다. 빈 reader 풀을 막는 fallback만 writer 게시와 같은 tick에 reader Apply를 허용한다.
+
+## 이전 writer의 복귀·삭제·만료가 Settle로 합류한다
+
+`Settle`은 이전 reader 목록에 주소 하나를 더하거나 빼는 델타가 아니라 그 시점의 Evidence로 전체 reader 목록을 다시 만드는 단계다. 창 안에도 discovery와 monitor가 계속 돌아 새 reader가 생길 수 있으므로 델타만 적용하면 그 구성원을 놓친다.
+
+이전 writer가 discovery에서 사라져도 missing 유예가 끝나기 전에는 monitor 대상과 cache slot을 유지한다. 이름 monitor가 이미 돌고 있으므로 이전 writer가 reader로 돌아온 직후부터 health 성공 횟수와 지속 시간을 이어서 셀 수 있다. Health gate를 통과하면 Settle 목록에 넣는다.
+
+이전 writer가 재시작 중인지 삭제됐는지는 SQL discovery와 monitor만으로 구별하기 어렵다. `Switch/Done` 뒤 이전 writer가 성공한 discovery에서 사라진 것을 본 tick에는 RDS 중앙 worker에 `Refresh(cr, After)`를 한 번 요청한다. `After`는 창의 `Since`가 아니라 사라짐을 관측한 시각이다.
+
+요청 뒤 시작한 성공 회차만 삭제 근거다. `LastSuccess.StartedAt > After`인 완성된 inventory에서 instance 상태가 `DELETING`이거나 이름이 없으면 즉시 Settle로 간다. 새 결과가 `AVAILABLE`이면 같은 창에서 After를 밀어 다시 요청하지 않고 원래 timeout을 기다린다. RDS 실패나 요청 전에 시작한 결과도 창을 닫지 않는다.
 
 ```text
-1. discovery 성공 회차에서 부재 횟수와 최초 부재 시각을 누적한다
-2. missingThreshold와 missingAfter를 모두 넘기 전까지 monitor를 유지한다
-3. monitor가 계속 healthy면 backend 목록에서 바로 빼지 않는다
-4. health가 unhealthy 조건을 통과하면 backend에서는 뺄 수 있다
-5. missing 조건을 모두 넘기면 monitor와 cache 항목을 지운다
+이전 writer 복귀 + health 통과
+  -> 새 writer는 reader 후보에서 제외
+  -> 이전 writer와 창 중 새로 건강해진 reader를 포함
+
+RDS로 삭제 확인 또는 timeout 만료
+  -> 새 writer는 reader 후보에서 제외
+  -> 이전 writer는 포함하지 않음
+  -> 다른 reader가 없으면 writer fallback
 ```
 
-SQL discovery 회차 자체가 실패한 경우에는 부재를 세지 않는다. 조회 실패를 인스턴스 삭제로 읽으면 살아 있는 reader를 제거하게 된다.
+삭제 확인은 timeout 경로를 앞당길 뿐 다른 결과를 만들지 않는다. RDS가 답하지 않아도 `Switch/Done`의 `Since`부터 30초가 지나면 정상적으로 Settle한다. 만료는 장애 오류가 아니라 이전 writer를 더 기다리지 않기로 한 안전한 종료이며, RDS 때문에 창을 무한히 유지하지 않는다.
 
-### Reader health 게이트
+## Runtime은 주기와 재시작을 이어 간다
 
-한 번의 실패로 reader를 빼지 않는다.
+Runtime은 한 CR의 tick을 직렬로 이어 writer 전환과 관측 작업의 수명을 유지하는 실행 주체다. Writer 창은 여러 tick과 재시작을 건너므로, 각 tick의 timer·worker·Snapshot이 따로 움직이면 같은 단계를 중복 Apply하거나 서로 다른 시점의 관측을 섞을 수 있다.
+
+Runtime은 timer·watch 알림, observe.Coordinator 수명, 다음 Snapshot 조립을 소유하고, 시나리오가 요청한 다음 tick과 ObservationPlan을 적용한다. 평상시에는 control tick 1초, SQL discovery 3초, monitor 10초를 사용한다. Writer 창 안에서는 이 CR의 control tick과 monitor만 100밀리초로 올리고 SQL discovery는 3초를 유지한다. 단계 하나를 tick 하나에만 커밋하고 돌아온 이전 writer의 health를 빠르게 확인해야 하기 때문이다. Aurora가 새 topology를 보여 주는 시각은 discovery를 더 자주 실행해도 앞당겨지지 않는다.
 
 ```text
-unhealthy
-    연속 실패 횟수 >= unhealthyThreshold
-    AND 실패 지속 시간 >= unhealthyAfter
-
-recovered
-    현재 unhealthy
-    AND 연속 성공 횟수 >= healthyThreshold
-    AND 성공 지속 시간 >= healthyAfter
+                    평상시   writer 창 안
+control tick          1s       100ms
+monitor               10s      100ms
+SQL discovery          3s        3s
 ```
 
-성공과 실패가 번갈아 나오면 어느 조건도 넘지 않아 현재 목록을 유지한다. 복구 조건은 이미 unhealthy인 인스턴스를 다시 넣을 때만 사용한다.
+가속은 해당 CR에만 적용한다. 다른 CR의 tick과 monitor를 바꾸지 않는다. `Settle/Done` 뒤에는 control tick과 monitor를 평상시 주기로 되돌린다.
 
-마지막 reader host는 unhealthy여도 남긴다. 이것이 reader 목록을 항상 비우지 않는 규칙과 health 게이트가 만나는 지점이다.
+Manager가 writer 창에서 재시작해도 CR에는 Transition·Phase·Step·Since·OpenedAt과 writer·reader Receipt가 남는다. 새 Manager는 실제 ConfigMap의 Contract key와 Pod Ack를 다시 읽고, `Started` Receipt가 있으면 같은 payload와 tuple만 재생한다. 해당 key가 이미 같은 내용이면 Apply는 쓰기를 생략한다. 메모리의 준비된 명령이나 timer를 재생하지 않는다.
 
-### Reader 목록의 순서와 게시
+Reader 시나리오는 cursor가 없다. Manager 재시작 뒤 cache가 비어 있으면 discovery와 health 근거가 다시 쌓일 때까지 현재 Desired를 유지한다. 완료된 실패와 worker stall, 미관측, 성공한 빈 결과의 차이는 [관측·판단·실행 문서](observation-control-execution.md)의 Evidence 규칙을 그대로 따른다.
 
-현재 건강한 후보를 인스턴스 이름의 결정적인 순서로 만든다.
+## 근거 부족과 새 failover는 현재 상태를 안전하게 다룬다
 
-Writer 전환 창 안에서 Reader 목록을 다시 계산할 때는 현재 ConfigMap에 게시된 순서를 먼저 보존하고 새 후보만 뒤에 붙인다.
+진행 중 상황에 대한 반응은 이미 성공한 Apply를 되돌리지 않으면서 최신 확정 사실을 따라가는 규칙이다. 이 경계가 없으면 오래된 cursor를 끝내느라 더 최신 writer 게시를 늦추거나, 근거가 잠시 사라졌다는 이유로 정상 게시를 지울 수 있다.
 
-```text
-현재 게시       [r2, r1]
-현재 건강 후보  [r1, r3]
-결과            [r2, r1, r3]
-```
+근거가 부족해지면 현재 게시와 cursor 단계에 머문다. Cursor를 뒤로 돌리거나 종료 시각을 새로 기록하지 않는다. Ack가 아직 수렴하지 않았으면 같은 tuple을 다음 tick에서 다시 확인한다.
 
-기존 reader를 창 중에 제거하지 않는 것이 writer 시나리오의 책임이다. Reader 시나리오의 `readerList`는 현재 건강 후보만 만든다. 두 책임을 합치지 않는다.
+Writer 창 안에서 SQL discovery가 또 다른 writer를 확정하면 현재 writer 전환 cursor를 최신 writer를 위한 새 `WriterChange`로 교체한다. 진행 중 전환을 끝낼 때까지 새 writer를 기다리지 않는다. 각 Apply는 `(Contract, generation)` 단위로 완결돼 있으므로 이미 성공한 ConfigMap 게시를 rollback하지 않고, 새 전환이 현재 게시를 기준으로 다시 시작한다.
 
-### Reader 시나리오의 재시작과 반복
+Blue/Green cursor가 활성화됐거나 SQL discovery writer가 유일하지 않거나, 필요한 Evidence가 부족하거나, writer 후보가 `Fresh`한 monitor에서 읽기 전용으로 확인되면 writer 판단을 시작하거나 전진하지 않는다. Contract clean cutover 중에는 topology Evidence와 cursor를 유지하되 새 reader·writer 게시 효과를 만들지 않는다. cutover가 끝나면 기존 Receipt의 host·port·mode는 유지하고 tuple만 현행 Ack에 다시 묶은 뒤 현재 단계에서 계속한다. 현재 CR이 삭제 중이거나 소유 대상이 아닐 때도 외부 Apply를 만들지 않는다. 공통 쓰기 권한은 판단 결과를 바꾸지 않고 허용되지 않은 Apply만 억제한다.
 
-Reader 시나리오는 CR 상태의 topology 커서를 읽거나 만들지 않는다. Manager가 재시작하면 cache가 비어 있을 수 있으므로 health와 discovery 근거가 다시 쌓일 때까지 현재 `Desired`를 유지한다.
+## 확인해야 할 결과
 
-같은 사실과 같은 현재 `Desired`로 다시 계산하면 두 번째 게시는 외부 변경을 만들지 않는다.
+확인 결과는 시나리오의 입력과 현재 상태가 같을 때 반드시 같은 외부 효과가 나오는 관찰 가능한 계약이다. 구현 함수나 내부 struct 목록 대신 게시 내용, 단계, 주기, 재시작 뒤 효과를 확인해야 설계가 바뀌어도 같은 안전성을 지킬 수 있다.
 
-## Writer 장애 조치 시나리오
+| 상황 | 기대 결과 | 경계 |
+|---|---|---|
+| reader 추가 | health gate 뒤 이름순 목록에 추가 | discovery 등장만으로 넣지 않음 |
+| reader 일시 부재 | missing 유예 중 monitor와 slot 유지 | discovery 실패를 부재로 세지 않음 |
+| reader flap | 연속 횟수·시간을 모두 못 넘으면 현재 목록 유지 | 한 번의 성공·실패로 흔들지 않음 |
+| reader 전멸 | writer fallback으로 목록 유지 | 마지막 host를 unhealthy만으로 제거하지 않음 |
+| writer 변경 | `Switch`에서 writer 현행 Contract key 게시 | Pod rollout이나 endpoint DNS 대기 없음 |
+| writer Apply | 옵션에 따라 reload 또는 reloadKill | PAUSE를 사용하지 않음 |
+| writer 창 | reader 게시 목록 축소 금지, 새 후보 추가 허용 | 빈 풀 fallback은 즉시 게시 |
+| 이전 writer 복귀 | Settle에서 전체 reader 목록 재계산 | 이전 목록에 한 주소만 더하지 않음 |
+| 이전 writer 삭제 | 요청 뒤 시작한 RDS 근거로 timeout을 앞당김 | AVAILABLE이면 반복 Refresh하지 않음 |
+| RDS 무응답 | `Switch/Done`의 `Since`부터 30초 뒤 Settle | RDS를 창 종료의 유일한 길로 만들지 않음 |
+| 창 중 두 번째 failover | 최신 writer 전환으로 cursor 교체 | 진행 중 전환 완료를 기다리지 않음 |
+| 재시작 | Receipt·Contract별 ConfigMap key·Ack tuple로 같은 게시 재생 | 메모리 명령이나 새 payload 선택 없음 |
+| 같은 사실의 다음 tick | 외부 쓰기 없음 | 같은 ConfigMap을 다시 게시하지 않음 |
 
-### 왜 reader 목록까지 함께 다루는가
-
-Writer가 바뀌면 Aurora가 이전 writer를 잠시 cluster 목록에서 뺀다. 두 인스턴스 cluster라면 그 짧은 동안 실제 reader가 0개처럼 보인다.
-
-```text
-장애 조치 전
-    writer = old-writer
-    reader = [reader-1]
-
-새 writer 승격
-    writer = reader-1
-    reader = []
-
-이전 writer 복귀
-    writer = reader-1
-    reader = [old-writer]
-```
-
-이 변화만 매 틱 그대로 게시하면 새 writer를 writer로 바꾸는 순간 reader 목록도 줄어든다. 곧 돌아올 이전 writer를 기다리지 않고 reader를 줄이면 남은 reader 하나에 부하가 몰린다.
-
-Writer 시나리오의 창은 “reader 목록을 당장 줄이지 않는다”는 뜻이다.
-
-```text
-창 안
-    writer는 새 writer로 게시할 수 있음
-    reader 목록은 현재 게시 목록을 유지
-
-창 종료
-    이전 writer가 돌아오면 새 목록으로 교체
-    돌아오지 않으면 이전 writer 없이 새 목록으로 교체
-```
-
-필요한 fallback은 창 안에도 게시한다. 두 인스턴스 cluster에서 reader가 없으면 writer를 reader 목록에 넣어 빈 pool을 막는다.
-
-### 장애 조치가 실제로 보이는 시간
-
-관측된 대표 흐름은 다음과 같다.
-
-```text
-t0       장애 조치 시작
-t0+6.2s  새 writer가 writer로 보이기 시작
-t0+6.4s  이전 writer가 discovery 목록에서 사라짐
-t0+15.3s writer endpoint DNS가 새 writer로 전환
-t0+16.8s 이전 writer가 reader로 돌아옴
-t0+41.6s reader endpoint DNS가 이전 writer를 반환
-```
-
-이 오퍼레이터는 endpoint DNS가 따라올 때까지 기다리지 않고 SQL discovery가 새 writer를 보이면 반응한다. 이전 writer의 8.8초에서 13.7초 부재는 기본 missing 유예 30초 안이다.
-
-### 진입 조건
-
-`SQL discovery`가 확정한 현재 writer가 이전에 게시된 writer와 달라졌을 때 창을 연다. writer 권위는 SQL discovery에 있고, monitor의 역할 결과만으로 창을 열지 않는다.
-
-근거가 부족하면 창을 열지 않는다. 이전 게시를 유지하고 다음 틱에서 다시 확인한다.
-
-### Writer 창의 단계
-
-```text
-Switch/Started
-    새 writer를 writer ConfigMap에 게시하기 직전
-    새 writer·이전 writer·게시 세대를 커서에 기록
-
-Switch/Done
-    writer ConfigMap 세대의 Agent Ack 수렴 확인
-
-Settle/Started
-    reader 목록을 새 사실로 다시 만들기 직전
-    reader 게시 세대와 목록을 커서에 기록
-
-Settle/Done
-    reader ConfigMap 세대의 Ack 수렴 확인
-    writer·reader가 안정된 뒤 전환 종료
-```
-
-`Started`는 외부 게시 직전의 커밋이고, `Done`은 그 게시가 역할 Pod에 적용됐음을 확인한 커밋이다. 한 틱에 phase와 step을 두 단계씩 건너뛰지 않는다.
-
-`OpenedAt`은 전환 창이 처음 열린 시각을 기록하지만, 일반 장애 조치의 `writerChangeTimeout`은 그 시각부터 재지 않는다. `writerChangeTimeout` 30초는 `Switch/Done`에 들어온 시각인 cursor의 `Since`부터 잰다. writer 게시와 Agent Ack에 걸린 시간은 이전 writer를 기다리는 시간에 포함하지 않는다.
-
-### Writer 게시 방법
-
-Failover는 Aurora가 이미 이전 writer 연결을 끊는 사건이다. 그래서 `PAUSE`를 사용하지 않는다.
-
-```text
- dropOldWriterConnections=false  -> reload
- dropOldWriterConnections=true   -> reloadKill
-```
-
-`reloadKill`은 설정을 다시 읽은 뒤 `close_needed`인 이전 server 연결의 client를 찾아 `KILL_CLIENT`한다. `PAUSE`를 사용하면 이미 끊겼거나 새 writer로 재연결한 client까지 다시 멈출 수 있다.
-
-Writer 장애 조치의 `Switch`는 writer ConfigMap만 바꾼다. reader ConfigMap은 창 중에 줄이지 않는다. 다만 reader가 하나도 없어 writer fallback이 필요하면 writer 목록과 함께 게시한다.
-
-### 창의 빠른 주기
-
-창 안에서는 이 CR의 control 틱과 monitor를 100밀리초로 올린다. `SQL discovery`는 3초를 유지한다.
-
-```text
-                    평상시   창 안
-control 틱           1s       100ms
-monitor              10s      100ms
-SQL discovery        3s       3s
-```
-
-Control 틱을 빠르게 하는 이유는 단계 하나를 한 틱에 하나씩 커밋하기 때문이다. Monitor를 빠르게 하는 이유는 새 writer와 돌아온 이전 writer의 health 조건을 짧은 시간에 확인하기 위해서다. SQL discovery를 빠르게 해도 Aurora가 새 topology를 더 일찍 보여 주지는 않는다.
-
-가속은 이 CR에만 적용한다. 다른 CR의 관측과 틱을 100밀리초로 올리지 않는다.
-
-### 이전 writer가 잠시 사라진 동안
-
-이전 writer가 discovery 목록에서 사라져도 missing 유예가 끝나기 전까지 해당 monitor 대상을 유지한다.
-
-```text
-목록에서 사라짐
-    -> 이전 writer를 target map에서 즉시 지우지 않음
-    -> monitor 계속 실행
-    -> 돌아오면 health 조건 확인
-```
-
-돌아온 이전 writer가 health 조건을 통과하면 `Settle`에서 reader 목록에 다시 넣는다. 이미 monitor가 돌고 있어 새로 health 횟수를 처음부터 세지 않는다.
-
-### 이전 writer가 실제로 삭제된 경우
-
-이전 writer가 재시작 중인지 삭제된 것인지는 SQL discovery와 monitor만으로 구별하기 어렵다. 이전 writer가 목록에서 사라진 것을 본 틱에 RDS 중앙 worker에 `Refresh`를 요청한다.
-
-```text
-Refresh(cr, After = 이전 writer가 사라진 것을 관측한 시각)
-```
-
-RDS 결과가 요청 뒤에 시작한 회차에서 다음을 보여 주면 삭제로 인정할 수 있다.
-
-- 해당 instance가 `DELETING` 상태임
-- 해당 instance가 완성된 inventory에서 사라짐
-
-요청보다 먼저 시작한 회차가 요청 뒤에 끝났다는 이유만으로 새 근거로 인정하지 않는다. `LastSuccess.StartedAt > After`를 확인한다.
-
-삭제가 확인되면 이전 writer가 돌아오기를 더 기다리지 않고 `Settle`로 간다. 결과는 이전 writer를 reader 목록에 넣지 않는 만료 경로와 같다.
-
-RDS가 답하지 않거나 너무 일찍 `AVAILABLE`을 반환하면 창을 계속 유지한다. RDS는 창을 닫는 유일한 근거가 아니라 `Switch/Done`의 `Since`부터 재는 30초를 앞당기는 보조 경로다. 확인하지 못하면 내부 `writerChangeTimeout` 30초가 그 시각부터 창을 닫는다.
-
-### `Settle`에서 목록을 다시 만든다
-
-`Settle`은 이전 reader 목록에 주소 하나를 덧붙이거나 하나를 빼는 델타 계산이 아니다. 그 시점의 `readerList`를 다시 만든다.
-
-```text
-이전 writer가 돌아옴
-    -> 새 writer를 reader 후보에서 제외
-    -> 돌아온 이전 writer와 창 중 새로 건강해진 reader를 포함
-
-이전 writer가 삭제되거나 창 만료
-    -> 새 writer를 reader 후보에서 제외
-    -> 이전 writer는 넣지 않음
-    -> reader가 없으면 writer fallback
-```
-
-창 중에 새 reader가 생겼을 수 있으므로 전체 목록을 다시 만들어야 한다. 기존 목록과의 차이만 계산하면 창 중에 생긴 reader를 놓친다.
-
-### Writer 창의 종료
-
-`Settle/Done`은 reader 게시 세대의 Ack가 수렴했을 때 끝난다. 이전 writer가 돌아오지 않아도 `Switch/Done`의 `Since`부터 센 `writerChangeTimeout` 30초가 만료되면 정상 상태로 돌아간다. 만료는 장애 오류가 아니라 이전 writer를 기다리지 않기로 한 안전한 종료다.
-
-전환이 끝나면 control 틱과 monitor 주기를 평상시로 되돌린다.
-
-### Writer 시나리오가 억제되는 경우
-
-- Blue/Green 커서가 활성화됨
-- `SQL discovery` writer가 유일하지 않음
-- 필요한 관측이 부족함
-- writer 후보가 monitor에서 읽기 전용이라고 확인됨
-- 현재 CR이 삭제 중이거나 소유 대상이 아님
-
-근거가 부족해진 경우 커서를 뒤로 돌리거나 종료 기록을 새로 찍지 않는다. 같은 단계에 머물며 다음 틱을 기다린다.
-
-### Writer 창에서 다시 writer가 바뀌는 경우
-
-창이 열린 동안 최신 SQL discovery가 또 다른 writer를 확정하면 기존 전환을 그대로 이어서 새 writer를 덮어 게시하지 않는다. 기존 전환을 끝내고 새 writer change를 새 전환으로 연다.
-
-서로 다른 `Transition`의 phase 순서를 비교하지 않는다. `BlueGreen/Settle/Done` 다음에 `WriterChange/Switch/Started`가 오는 것은 후퇴가 아니라 별도 전환이 시작된 것이다.
-
-### Writer 재시작
-
-Manager가 창 중간에 재시작하면 다음 값은 CR에 남아 있다.
-
-```text
-transition
-    Transition=WriterChange
-    Phase와 Step
-    Since와 OpenedAt
-    writer·reader Receipt
-```
-
-새 Manager는 현재 ConfigMap과 Pod Ack를 직접 읽는다. 메모리에 있던 준비된 명령이나 타이머를 재생하지 않는다.
-
-`Switch/Started`의 Receipt가 이미 있으면 같은 writer payload와 세대를 다시 적용할 수 있다. `Settle/Started`의 reader Receipt가 있으면 같은 reader payload를 다시 적용한다. 실제 ConfigMap이 이미 같은 내용이면 적용기는 쓰기를 생략한다.
-
-`Receipt`가 없으면 최신 관측에서 게시할 payload를 다시 고르지 않는다. `Started` 커밋에는 재생에 필요한 host·port·mode·generation이 함께 있어야 한다.
-
-### Writer 시나리오의 규칙
-
-- writer 권위는 `SQL discovery`에 있다.
-- failover는 `PAUSE`를 사용하지 않는다.
-- writer 변경은 Pod 롤아웃이 아니라 writer ConfigMap 게시다.
-- 창 중 reader 목록은 줄이지 않는다.
-- reader 목록이 비면 writer fallback을 사용한다.
-- 이전 writer가 사라졌다고 즉시 monitor를 끄지 않는다.
-- 이전 writer 삭제 확인은 RDS `Refresh`로 앞당길 수 있지만 RDS를 기다려 창을 무한히 유지하지 않는다.
-- `Settle`은 현재 전체 reader 목록을 다시 만든다.
-- 한 틱에 하나의 phase·step만 전진한다.
-- 게시한 내용을 마무리하지 않은 채 커서를 끝내지 않는다.
-- 성공한 게시를 되돌리지 않는다.
-- 근거가 부족하면 현재 게시와 커서를 유지한다.
-- 같은 현재 상태를 다시 처리하면 외부 변경을 만들지 않는다.
-
-## 두 시나리오가 공유하는 판정 규칙
-
-### health와 missing은 서로 다른 층이다
-
-```text
-health
-    이 인스턴스를 backend 주소 목록에 둘 것인가
-
-missing
-    이 인스턴스를 monitor 대상에 계속 둘 것인가
-```
-
-Failover 중 이전 writer처럼 목록에서 잠시 사라진 인스턴스를 계속 확인해야 하므로 두 층을 합치지 않는다.
-
-### 관측 실패는 부재가 아니다
-
-`SQL discovery`나 RDS 조회에 실패한 것을 empty 결과로 바꾸지 않는다. 실패는 “이번에 답을 얻지 못함”이라는 관측 사실이고, empty는 “답을 얻었으며 실제로 없음”이라는 다른 사실이다.
-
-### 게시 주소는 게시하는 틱에서 고른다
-
-전환 중 미리 고정한 건강 후보를 오래 들고 있지 않는다. 실제 주소를 바꾸는 틱의 정제된 사실에서 주소를 선택한다. 다만 Blue/Green 1차 점프처럼 재시작 뒤 같은 게시를 재생해야 하는 값은 `Receipt`에 남긴다.
-
-### 확인해야 할 동작
-
-```text
-reader 목록은 항상 비지 않는다
-reader 목록 순서는 결정적이다
-reader missing 유예 중 monitor는 계속 돈다
-reader health 조건 전에는 목록을 흔들지 않는다
-writer 창은 reader 목록을 줄이지 않는다
-writer 창은 monitor를 빠르게 하고 discovery는 그대로 둔다
-writer는 dropOldWriterConnections에 따라 reload 또는 reloadKill을 쓴다
-writer는 PAUSE 경로를 쓰지 않는다
-이전 writer가 돌아오면 Settle에서 목록을 다시 만든다
-이전 writer가 삭제되면 RDS Refresh로 창을 앞당길 수 있다
-RDS가 없으면 `Switch/Done`의 `Since`부터 센 내부 `writerChangeTimeout` 30초가 창을 닫는다
-창 중 새로운 writer가 나오면 새 전환으로 교체한다
-재시작 뒤 Receipt와 실제 ConfigMap으로 같은 게시를 재생한다
-같은 상태의 두 번째 틱은 외부 변경을 만들지 않는다
-```
+이 표는 세부 test 이름이나 구현 배치를 정하지 않는다. 실제 검증은 커밋→Apply→Ack 경계와 Runtime 재시작을 통과해야 하며, phase를 직접 주입해 중간 경계를 건너뛰면 안 된다.
 
 ## 이 문서의 범위 밖
 
-가용 영역별 reader Deployment, filter별 여러 reader pool, instance별 Kubernetes 자원 분리는 현재 고정된 두 data plane 전제를 바꾼다. 그런 기능을 추가할 때는 이 문서의 reader 목록 계산에 옵션 하나를 더하는 방식으로 처리하지 않고, 새로운 자원 수명과 routing 규칙을 별도로 결정한다.
+가용 영역별 reader Deployment, filter별 여러 reader pool, instance별 Kubernetes 자원은 고정된 두 data plane 전제를 바꾸는 별도 기능이다. 현재 reader 목록 계산에 옵션 하나를 추가하면 workload 수명과 routing 책임이 뒤섞인다.
+
+그 기능이 필요해지면 CRD 표면, 여러 workload의 소유권, RDS metadata Freshness, 빈 zone의 fallback을 새 설계로 함께 결정한다. 이 문서는 그 미래 기능의 RDS Refresh 하한이나 임시 cursor를 미리 정하지 않는다.
