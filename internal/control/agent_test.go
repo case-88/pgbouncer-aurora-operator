@@ -341,3 +341,44 @@ func TestCleanCutoverOneStepPerTick(t *testing.T) {
 		t.Fatalf("cutover must finish: %+v", d.Status.Collect.AgentRollout)
 	}
 }
+
+// D-106: 현행 key 가 이미 있는 그룹에서 Ack 하나가 깨져도 cutover 목표는 그 key 자체다. 번호 1 로 되감아 충돌하지 않는다.
+func TestCutoverKeepsExistingCurrentKey(t *testing.T) {
+	s := agentSnapshot(UpgradeRollout)
+	for g, gf := range s.Kubernetes.Groups {
+		gf.ConfigMap = &ConfigMapFacts{Current: &PublishedFacts{Generation: 5, Hosts: []string{host("orders-1")}, Port: 5432,
+			Mode: ModeReload, SettingsDigest: "d", PublishedAt: t0}}
+		gf.Pods[0].AckState = AckBroken
+		s.Kubernetes.Groups[g] = gf
+	}
+	s.Approval = edge("start")
+	d := Decide(s)
+	s = next(s, d)
+	d = Decide(s)
+	r := d.Status.Collect.AgentRollout
+	if r == nil || len(r.CutoverDesired) == 0 {
+		t.Fatalf("cutover must start: %+v reasons=%v", r, d.Gate.Reasons)
+	}
+	for g, pub := range r.CutoverDesired {
+		t.Logf("%s cutover desired gen=%d hosts=%v", g, pub.Generation, pub.Hosts)
+		if pub.Generation != 5 {
+			t.Fatalf("%s: cutover must keep the existing key generation, got %d", g, pub.Generation)
+		}
+		if _, add := d.Cutover[g]; add && d.Cutover[g].AddCurrentKey {
+			t.Fatalf("%s: an existing key must not be added again", g)
+		}
+	}
+}
+
+// A6: Blue/Green 의 최신 Receipt 가 TargetIPPublished 쪽이면 그것을 재결속하고, 더 오래된 쪽이 최신으로 뒤집히지 않는다.
+func TestRebindBlueGreenLatestReceipt(t *testing.T) {
+	c := &Cursor{Transition: TransitionBlueGreen, Phase: PhaseSwitch, Step: StepDone, BlueGreen: &BlueGreenPayload{
+		Published:         map[PgBouncerGroup]Receipt{writerGroup: {ContractVersion: 1, Generation: 3, Hosts: []string{"old"}}},
+		TargetIPPublished: map[PgBouncerGroup]Receipt{writerGroup: {ContractVersion: 1, Generation: 4, Hosts: []string{"10.0.1.1"}}},
+	}}
+	rebindReceipts(c, 2, map[PgBouncerGroup]Publication{writerGroup: {Generation: 1}})
+	r, _ := latestReceipt(c.BlueGreen, writerGroup)
+	if r.Hosts[0] != "10.0.1.1" || r.Generation != 1 || r.ContractVersion != 2 {
+		t.Fatalf("latest after rebind = %+v", r)
+	}
+}

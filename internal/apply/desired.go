@@ -152,11 +152,12 @@ func PlanPublish(in RenderInput, g control.PgBouncerGroup, pub control.Publicati
 	return true, d, nil
 }
 
-// CutoverBytes 는 승인 기록에 고정할 cutover Desired 를 desiredGeneration=1 의 wire 바이트로 만든다.
+// CutoverBytes 는 승인 기록에 고정할 cutover Desired 를 wire 바이트로 만든다. 번호는 control 이 정한 pub.Generation 이다 —
+// 새로 더할 key 는 1, 현행 key 가 이미 있는 그룹은 그 key 의 번호다(§5.11c 6.4).
 func CutoverBytes(in RenderInput, pubs map[control.PgBouncerGroup]control.Publication) (map[control.PgBouncerGroup][]byte, error) {
 	out := make(map[control.PgBouncerGroup][]byte, len(pubs))
 	for _, g := range control.SortedGroups(pubs) {
-		d, err := Desired(in, g, pubs[g], 1)
+		d, err := Desired(in, g, pubs[g], pubs[g].Generation)
 		if err != nil {
 			return nil, err
 		}

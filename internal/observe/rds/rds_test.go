@@ -388,3 +388,32 @@ func TestRunSchedule(t *testing.T) {
 	cancel()
 	<-done
 }
+
+func TestInstanceARN(t *testing.T) {
+	for arn, want := range map[string]bool{
+		"arn:aws:rds:ap-northeast-2:123456789012:db:orders-1":                    true,
+		"arn:aws:rds:ap-northeast-2:123456789012:cluster:orders":                 false,
+		"arn:aws:rds:ap-northeast-2:123456789012:cluster-endpoint:orders-custom": false,
+		"arn:aws-cn:rds:cn-north-1:123456789012:db:orders-1-green-abcdef":        true,
+	} {
+		if got := isInstanceARN(arn); got != want {
+			t.Fatalf("isInstanceARN(%q) = %v", arn, got)
+		}
+	}
+}
+
+// 같은 내용을 다시 Register 하면 번호가 그대로다. 수명이 바뀐 CR 은 Unregister 를 거쳐야 새 번호를 받는다 —
+// runtime 의 resetLifetime 이 이것에 기댄다.
+func TestReregisterAfterUnregisterGetsNewEpoch(t *testing.T) {
+	w := New(&fakeAPI{}, &sink{}, Config{}, clocktest.New(time.Unix(0, 0)))
+	cr := observation.CRKey{Namespace: "db", Name: "orders"}
+	reg := Registration{Cluster: "orders"}
+	e1 := w.Register(cr, reg)
+	if e2 := w.Register(cr, reg); e2 != e1 {
+		t.Fatalf("same registration changed epoch: %d -> %d", e1, e2)
+	}
+	w.Unregister(cr)
+	if e3 := w.Register(cr, reg); e3 == e1 {
+		t.Fatalf("re-registration after Unregister kept epoch %d", e1)
+	}
+}

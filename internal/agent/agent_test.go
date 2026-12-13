@@ -689,6 +689,11 @@ func TestReloadOwedAfterFailure(t *testing.T) {
 	if n := strings.Count(strings.Join(sqls(f.rec.all()), ","), "RELOAD"); n != 2 {
 		t.Fatalf("RELOAD count = %d: the retry must not skip the owed reload", n)
 	}
+	// Agent 가 재시작해도(새 Applier, 메모리 상태 없음) 지워진 marker 때문에 RELOAD 를 생략하지 않는다.
+	m, err := ReadMarker(f.app.Paths.Marker)
+	if err != nil || m.ContractVersion != 0 || m.DesiredGeneration != 0 {
+		t.Fatalf("marker after rewrite = %+v %v", m, err)
+	}
 }
 
 // 자가 해제 기록은 pause 를 건 세대에만 붙는다.

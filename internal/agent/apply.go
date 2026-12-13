@@ -51,9 +51,6 @@ type Applier struct {
 	// group·role 은 Env 의 두 값이다. 게시물의 신원과 각각 견준다.
 	group, role string
 
-	// reloadOwed 는 파일을 바꾼 뒤 RELOAD 가 아직 성공하지 않았다는 빚이다. Apply 를 부르는 goroutine 하나만 만진다.
-	reloadOwed bool
-
 	mu          sync.Mutex
 	ack         contract.Ack // 이 Pod 가 마지막으로 보고한 값
 	hasAck      bool         // false 면 이 Pod 는 아직 Ack 가 없다(새 Pod)
@@ -171,9 +168,18 @@ func (a *Applier) Apply(ctx context.Context, raw []byte) Outcome {
 		return OutcomeFailed
 	}
 	unchanged := !iniChanged && !ulChanged
-	if !unchanged {
-		// 파일을 바꿨으면 RELOAD 가 성공할 때까지 빚이 남는다. 재시도에서 파일이 "그대로" 가 돼도 생략하지 않는다.
-		a.reloadOwed = true
+	if !unchanged && (a.Marker.ContractVersion != 0 || a.Marker.DesiredGeneration != 0) {
+		// sidecar 가 init 의 렌더를 바꿨다. marker 의 (cv, gen) 은 더 이상 "PgBouncer 가 이 파일로 기동했다" 를 뜻하지
+		// 않으므로 지운다. RELOAD 가 실패한 뒤의 재시도나 Agent 재시작이 "파일 그대로 + marker 일치" 로 RELOAD 를
+		// 생략하지 않게 하는 내구 상태다(§5.14 — 재시도 상태를 메모리에 두지 않는다). socket 좌표는 그대로 둔다.
+		m := a.Marker
+		m.ContractVersion, m.DesiredGeneration = 0, 0
+		if err := WriteMarker(a.Paths.Marker, m); err != nil {
+			a.Log.Error("clear render marker", err, log...)
+			a.state().applyError("clear render marker: " + err.Error())
+			return OutcomeFailed
+		}
+		a.Marker = m
 	}
 	tuple := contract.Ack{ContractVersion: d.ContractVersion, AppliedGeneration: d.DesiredGeneration}
 
@@ -183,14 +189,13 @@ func (a *Applier) Apply(ctx context.Context, raw []byte) Outcome {
 		pauseSent = a.pause(ctx, tuple)
 	}
 
-	if a.reloadOwed || !a.skipReload(d, cur, has, unchanged) {
+	if !a.skipReload(d, cur, has, unchanged) {
 		if err := a.B.exec(ctx, "RELOAD"); err != nil {
 			a.cleanupResume(ctx, pauseSent)
 			a.Log.Error("RELOAD failed", err, log...)
 			a.state().applyError("RELOAD: " + err.Error())
 			return OutcomeFailed
 		}
-		a.reloadOwed = false
 	}
 
 	if d.ApplyMode.Kills() {

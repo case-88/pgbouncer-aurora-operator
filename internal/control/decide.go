@@ -42,7 +42,7 @@ func Decide(s Snapshot) Decision {
 	agent := agentDecide(t, s.Approval, s.Manager, s.Kubernetes, topologyOpen, &d)
 	d.Approval = agent.action
 	if agent.cutoverDone {
-		rebindReceipts(cursor, s.ContractVersion)
+		rebindReceipts(cursor, s.ContractVersion, s.Collect.AgentRollout.CutoverDesired)
 	}
 	// 그룹 생성 보류는 Blue/Green 창과 Agent 승인 중에만이다. writer 전환 창에서 막으면 Deployment 가 없는
 	// 그룹의 첫 게시 창이 Ack 를 영원히 기다린다(§5.11 3단계, §5.12, D-97).
@@ -56,7 +56,8 @@ func Decide(s Snapshot) Decision {
 
 	// 5단계: gate 와 효과 마스킹.
 	var reclaimNext time.Duration
-	cutoverReady := agent.rollout != nil && len(agent.rollout.CutoverDesired) > 0
+	// 재결속 tick(cutoverDone) 도 AgentCutoverOnly 다 — 마지막 정리 tick 에 일반 workload 변경이 섞이지 않는다(§5.11c 6.5).
+	cutoverReady := (agent.rollout != nil && len(agent.rollout.CutoverDesired) > 0) || agent.cutoverDone
 	d.Gate = gate(s, ev, cutoverReady)
 	if createWhy != "" {
 		d.Gate.Reasons = append(d.Gate.Reasons, "first deployment not created: "+createWhy)
@@ -65,10 +66,12 @@ func Decide(s Snapshot) Decision {
 	switch d.Gate.State {
 	case GateOpen:
 		d.Workload = true
-		// 6단계: Pod 회수.
-		refs, soonest := reclaim(t, topologyOpen)
-		d.Reclaim = refs
-		reclaimNext = soonest
+		// 6단계: Pod 회수. 교체가 일시정지된 동안(D-83)에는 회수도 멈춘다.
+		if !agent.paused {
+			refs, soonest := reclaim(t, topologyOpen)
+			d.Reclaim = refs
+			reclaimNext = soonest
+		}
 	case GateAgentCutoverOnly:
 		clear(d.Publish)
 		d.Reclaim = nil

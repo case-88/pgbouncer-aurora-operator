@@ -453,10 +453,7 @@ func copyCursor(c *Cursor) *Cursor {
 		b.TargetReaders = append([]string(nil), c.BlueGreen.TargetReaders...)
 		b.TargetIPPublished = copyReceipts(c.BlueGreen.TargetIPPublished)
 		b.Published = copyReceipts(c.BlueGreen.Published)
-		if c.BlueGreen.SourceStart != nil {
-			s := *c.BlueGreen.SourceStart
-			b.SourceStart = &s
-		}
+		b.SourceStart = copyStart(c.BlueGreen.SourceStart)
 		out.BlueGreen = &b
 	}
 	return &out

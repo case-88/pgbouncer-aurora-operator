@@ -109,6 +109,11 @@ func (a *AWSAPI) DescribeBlueGreenDeployments(ctx context.Context, sources []str
 			d.Tasks = append(d.Tasks, observation.BlueGreenTask{Name: aws.ToString(t.Name), Status: observation.TaskStatus(aws.ToString(t.Status))})
 		}
 		for _, s := range b.SwitchoverDetails {
+			// SwitchoverDetails 에는 cluster:·cluster-endpoint:·db: 멤버가 섞여 온다. instance 관계만 target instance
+			// 목록과 견줄 수 있으므로 db: 멤버만 옮긴다. 나머지를 섞으면 Partial 이 언제나 참이 된다.
+			if !isInstanceARN(aws.ToString(s.SourceMember)) || !isInstanceARN(aws.ToString(s.TargetMember)) {
+				continue
+			}
 			d.Relations = append(d.Relations, observation.Relation{
 				SourceName: instanceName(aws.ToString(s.SourceMember)), TargetName: instanceName(aws.ToString(s.TargetMember)),
 				Status: observation.RelationStatus(aws.ToString(s.Status)),
@@ -117,6 +122,12 @@ func (a *AWSAPI) DescribeBlueGreenDeployments(ctx context.Context, sources []str
 		ds = append(ds, d)
 	}
 	return ds, aws.ToString(out.Marker), nil
+}
+
+// isInstanceARN 은 RDS DB instance ARN(arn:<partition>:rds:<region>:<account>:db:<name>)인지다.
+func isInstanceARN(arn string) bool {
+	parts := strings.Split(arn, ":")
+	return len(parts) == 7 && parts[2] == "rds" && parts[5] == "db"
 }
 
 // instanceName 은 SwitchoverDetails 의 멤버 ARN(arn:…:db:<name>)에서 instance 이름을 꺼낸다.

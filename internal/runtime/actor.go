@@ -234,7 +234,12 @@ func (a *actor) tick(ctx context.Context) (time.Duration, bool) {
 // resetLifetime 은 새 CR 수명을 시작한다. 옛 관측을 멈추고 지운 뒤 새 Coordinator 를 띄운다.
 func (a *actor) resetLifetime(ctx context.Context, uid types.UID) {
 	if a.co != nil {
+		// Stop → Unregister → DeleteCR(§5.13). 등록을 남기면 옛 수명의 회차가 새 수명의 slot 을 되살리고,
+		// 마지막 성공 기록 때문에 새 수명의 첫 Refresh 가 "이미 만족" 으로 무시된다.
 		a.co.Stop()
+		if a.m.deps.RDS != nil {
+			a.m.deps.RDS.Unregister(a.key)
+		}
 		a.m.deps.Cache.DeleteCR(a.key)
 	}
 	a.uid = uid

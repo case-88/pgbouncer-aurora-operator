@@ -13,7 +13,9 @@ type agentOutcome struct {
 	// cutoverDone 은 모든 그룹의 옛 key 부재와 현행 Ack 수렴을 확인해 같은 status commit 에서
 	// Receipt 재결속과 rollout 삭제를 함께 하는 tick 이다(6.5).
 	cutoverDone bool
-	reasons     []string
+	// paused 는 D-83 일시정지다(pin 변경·목표 Contract 불일치). 남은 image patch·cutover·Pod 회수를 멈춘다.
+	paused  bool
+	reasons []string
 }
 
 // agentDecide 는 허가 edge, 승인 기록, 관측으로 Agent 축을 판단한다(§5.11c).
@@ -51,11 +53,11 @@ func agentDecide(t Tick, approval *ApprovalEvent, mgr ManagerFacts, k *Kubernete
 	}
 	// 승인 뒤 pin 이 바뀌었거나 저장된 목표 Contract 를 이 Manager 가 해석할 수 없으면 남은 효과를 멈추고 보존한다(D-83).
 	if o.AgentImage != r.SpecImageAtApproval {
-		out.reasons = append(out.reasons, "spec.agent.image changed since approval: replacement paused")
+		out.reasons, out.paused = append(out.reasons, "spec.agent.image changed since approval: replacement paused"), true
 		return out
 	}
 	if r.TargetContract != 0 && r.TargetContract != t.ContractVersion {
-		out.reasons = append(out.reasons, "approved target contract is not this manager's contract: replacement paused")
+		out.reasons, out.paused = append(out.reasons, "approved target contract is not this manager's contract: replacement paused"), true
 		return out
 	}
 	if k == nil {
@@ -184,6 +186,17 @@ func cutoverDesired(t Tick, k *KubernetesFacts) (map[PgBouncerGroup]Publication,
 		if k.Groups[g].Deployment == nil {
 			continue
 		}
+		// 현행 Contract key 가 이미 있는 그룹은 더할 key 가 없다. 그 key 의 내용과 번호를 그대로 목표로 고정한다 —
+		// 번호 1 로 고정하면 D-84 충돌로 영구히 멈춘다(예: 정상 운영 중 Ack 하나가 깨진 경우).
+		if cur := t.Evidence.Published[g]; cur != nil && !cur.Broken {
+			tls := cur.ServerTLSMode
+			if tls == t.Evidence.SpecServerTLS[g] {
+				tls = ""
+			}
+			out[g] = Publication{ContractVersion: t.ContractVersion, Generation: cur.Generation,
+				Hosts: append([]string(nil), cur.Hosts...), Port: cur.Port, Mode: cur.Mode, ServerTLSMode: tls, SkipReloadAfter: cur.SkipReloadAfter}
+			continue
+		}
 		var pub Publication
 		if rc, ok := receipts[g]; ok && len(rc.Hosts) > 0 {
 			pub = Publication{Hosts: append([]string(nil), rc.Hosts...), Port: rc.Port, Mode: rc.Mode, ServerTLSMode: rc.ServerTLSMode}
@@ -213,7 +226,8 @@ func stableHosts(t Tick, g PgBouncerGroup) ([]string, bool) {
 	return hosts, ok && len(hosts) > 0
 }
 
-// activeReceipts 는 활성 cursor 가 고정한 그룹별 Receipt 다. 전환이 없으면 nil 이다.
+// activeReceipts 는 활성 topology cursor 의 그룹별 최신 Receipt 다. Blue/Green 은 Published 와 TargetIPPublished 중
+// 나중 것이다(§5.11b 5.5).
 func activeReceipts(c *Cursor) map[PgBouncerGroup]Receipt {
 	switch {
 	case !c.Active():
@@ -221,16 +235,49 @@ func activeReceipts(c *Cursor) map[PgBouncerGroup]Receipt {
 	case c.Writer != nil:
 		return c.Writer.Published
 	case c.BlueGreen != nil:
-		return c.BlueGreen.Published
+		out := map[PgBouncerGroup]Receipt{}
+		for g := range c.BlueGreen.Published {
+			out[g], _ = latestReceipt(c.BlueGreen, g)
+		}
+		for g := range c.BlueGreen.TargetIPPublished {
+			out[g], _ = latestReceipt(c.BlueGreen, g)
+		}
+		return out
 	}
 	return nil
 }
 
-// rebindReceipts 는 cutover 완료 tick 에 Receipt 의 host·port·mode 를 둔 채 Contract·번호·수렴 기록을 cutover 결과로 다시 묶는다(6.5).
-func rebindReceipts(c *Cursor, contract int32) {
-	for g, rc := range activeReceipts(c) {
-		rc.ContractVersion, rc.Generation, rc.ConvergedGeneration = contract, 1, 1
-		activeReceipts(c)[g] = rc
+// rebindReceipts 는 cutover 가 끝난 tick 에 활성 Receipt 를 cutover 결과의 (Contract, desiredGeneration) 에 다시 묶는다.
+// host·port·mode 는 그대로다(§5.11c 6.5). Blue/Green 은 최신 Receipt 를 다시 묶고, 더 오래된 쪽은 번호를 0 으로 내려
+// 최신 판정이 뒤집히지 않게 한다.
+func rebindReceipts(c *Cursor, contract int32, desired map[PgBouncerGroup]Publication) {
+	bind := func(m map[PgBouncerGroup]Receipt, g PgBouncerGroup, latest bool) {
+		rc, ok := m[g]
+		if !ok {
+			return
+		}
+		gen := int64(0)
+		if latest {
+			gen = desired[g].Generation
+		}
+		rc.ContractVersion, rc.Generation, rc.ConvergedGeneration = contract, gen, gen
+		m[g] = rc
+	}
+	switch {
+	case !c.Active():
+	case c.Writer != nil:
+		for g := range c.Writer.Published {
+			bind(c.Writer.Published, g, true)
+		}
+	case c.BlueGreen != nil:
+		b := c.BlueGreen
+		for g := range activeReceipts(c) {
+			p, okp := b.Published[g]
+			ti, okt := b.TargetIPPublished[g]
+			pubLatest := okp && (!okt || p.Generation >= ti.Generation)
+			bind(b.Published, g, pubLatest)
+			bind(b.TargetIPPublished, g, !pubLatest)
+		}
 	}
 }
 

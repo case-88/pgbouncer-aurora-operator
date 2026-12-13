@@ -128,6 +128,9 @@ func (e Executor) Effects(ctx context.Context, in RenderInput, d control.Decisio
 func (e Executor) publish(ctx context.Context, in RenderInput, d control.Decision, cms map[control.PgBouncerGroup]*corev1.ConfigMap) error {
 	for _, g := range publishOrder(d.Publish) {
 		cm := cms[g]
+		if cm == nil && d.HoldGroupCreate {
+			continue // 새 그룹의 ConfigMap 도 그룹 생성이다. 보류 창이 끝난 뒤 만든다(§5.11 3단계)
+		}
 		var current []byte
 		if cm != nil {
 			if s, ok := cm.Data[contract.CurrentKey]; ok {
