@@ -360,8 +360,8 @@ func TestFirstTickOpensWriterChange(t *testing.T) {
 	if d.Gate.State != GateOpen || d.NextTick != 100*time.Millisecond {
 		t.Fatalf("gate=%s next=%s", d.Gate.State, d.NextTick)
 	}
-	if !d.HoldGroupCreate {
-		t.Fatal("an open writer change must hold group creation")
+	if d.HoldGroupCreate {
+		t.Fatal("a writer change window must not hold group creation")
 	}
 }
 
@@ -470,5 +470,77 @@ func TestWriterWindowDoesNotShrinkReaders(t *testing.T) {
 	d = Decide(w.snapshot())
 	if p, ok := d.Publish[defaultReaderGroup]; ok && len(p.Hosts) < 2 {
 		t.Fatalf("reader list shrank inside the window: %v", p.Hosts)
+	}
+}
+
+// reader 그룹이 없는 CR 도 writer 창이 끝난다.
+func TestWriterOnlyWindowCompletes(t *testing.T) {
+	w := stableWorld()
+	w.groups = nil
+	w.published = map[PgBouncerGroup]*PublishedFacts{}
+	w.acked = map[PgBouncerGroup]int64{}
+	d := Decide(w.snapshot())
+	wantCursor(t, d, PhaseSwitch, StepStarted)
+	for _, want := range []struct {
+		ph Phase
+		st Step
+	}{{PhaseSwitch, StepDone}, {PhaseSettle, StepStarted}, {PhaseSettle, StepDone}} {
+		w.commit(d, true, 100*time.Millisecond)
+		d = Decide(w.snapshot())
+		wantCursor(t, d, want.ph, want.st)
+	}
+	if d.Status.Transition.Active() || d.Status.Transition.EndedAt.IsZero() {
+		t.Fatal("writer-only window did not end")
+	}
+}
+
+// B 게시가 나가기 전에 writer 가 A 로 돌아오면 B 를 계속 재생하지 않고 A 로 새 창을 연다.
+func TestWriterReturnsBeforePublish(t *testing.T) {
+	w := failoverWorld()
+	d := Decide(w.snapshot())
+	wantPublish(t, d, writerGroup, 8, "orders-2")
+	w.transition = d.Status.Transition // 게시는 아직 key 에 쓰이지 않았다
+	w.now = w.now.Add(100 * time.Millisecond)
+	w.writer, w.readers = "orders-1", []string{"orders-2", "orders-3"}
+	w.health["orders-1"], w.health["orders-2"] = up(false), up(true)
+	d = Decide(w.snapshot())
+	c := wantCursor(t, d, PhaseSwitch, StepStarted)
+	if c.Writer.NewWriter != host("orders-1") {
+		t.Fatalf("window kept the stale writer: %+v", c.Writer)
+	}
+	wantPublish(t, d, writerGroup, 7, "orders-1")
+}
+
+// Kubernetes 를 모르는 tick 에는 Switch/Done 을 닫지 않는다.
+func TestSwitchDoneHoldsWithoutKubernetes(t *testing.T) {
+	w := failoverWorld()
+	d := Decide(w.snapshot())
+	w.commit(d, true, 100*time.Millisecond)
+	d = Decide(w.snapshot())
+	wantCursor(t, d, PhaseSwitch, StepDone)
+	w.commit(d, true, 100*time.Millisecond)
+	s := w.snapshot()
+	s.Kubernetes = nil
+	d = Decide(s)
+	wantCursor(t, d, PhaseSwitch, StepDone)
+}
+
+// Settle 중 spec 에서 빠진 그룹은 기다리지 않는다.
+func TestSettleIgnoresRemovedGroup(t *testing.T) {
+	w := failoverWorld()
+	d := Decide(w.snapshot())
+	for i := 0; i < 2; i++ {
+		w.commit(d, true, 100*time.Millisecond)
+		d = Decide(w.snapshot())
+	}
+	wantCursor(t, d, PhaseSettle, StepStarted)
+	w.commit(d, false, 100*time.Millisecond)
+	w.acked[defaultReaderGroup] = w.published[defaultReaderGroup].Generation
+	w.groups = w.groups[:1] // analytics 제거
+	delete(w.published, analyticsGroup)
+	d = Decide(w.snapshot())
+	wantCursor(t, d, PhaseSettle, StepDone)
+	if _, ok := d.Publish[analyticsGroup]; ok {
+		t.Fatal("published a group that left the spec")
 	}
 }

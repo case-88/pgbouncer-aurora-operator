@@ -175,7 +175,9 @@ func readerCandidatesExcept(t Tick, g PgBouncerGroup, skip string) (hosts []stri
 	isDefault := g == defaultReaderGroup
 	if len(picked) > 0 {
 		if isDefault && t.Options.WriterIsAlsoReader {
-			if wh, usable := writerUsable(ev); usable && healthyIn(ev.Health[ev.Writer], true) {
+			// writer 도 reader 와 같은 방향 있는 health gate 를 지난다. 목록 안이면 한 번의 실패나 모름으로 빼지 않는다.
+			if wh := ev.Endpoints[ev.Writer]; ev.WriterState == WriterPresent && wh != "" && !writerVetoed(ev) &&
+				healthyIn(ev.Health[ev.Writer], inHosts(cur, wh)) {
 				picked = append(picked, named{ev.Writer, wh})
 			}
 		}
@@ -378,19 +380,31 @@ func converged(t Tick, g PgBouncerGroup, contract int32, gen int64) bool {
 // 열면 Switch/Started cursor 를 돌려주고 d.Publish 에 writer 게시(기본 그룹에 필요하면 reader fallback)를 넣는다.
 // 열지 않으면 nil 이다.
 func openWriterChange(t Tick, d *Decision) *Cursor {
-	ev := t.Evidence
-	// 현행 게시를 확인하지 못한 tick 에는 "게시와 다르다" 를 판단할 근거가 없다. 조회 실패를 미게시로 읽지 않는다.
-	if !ev.KubernetesKnown || !ev.DiscoveryLive || ev.WriterState != WriterPresent || writerVetoed(ev) || ev.Port == 0 {
+	host, ok := confirmedWriter(t.Evidence)
+	if !ok {
 		return nil
 	}
-	host := ev.Endpoints[ev.Writer]
-	if host == "" {
-		return nil
-	}
-	cur := ev.Published[writerGroup]
+	cur := t.Evidence.Published[writerGroup]
 	if cur != nil && (cur.Broken || (len(cur.Hosts) == 1 && cur.Hosts[0] == host)) {
 		return nil
 	}
+	return newWriterWindow(t, d, host)
+}
+
+// confirmedWriter 는 새 창을 열 근거가 있는 writer host 다. 현행 게시를 확인하지 못한 tick 에는
+// "게시와 다르다" 를 판단할 근거가 없으므로 열지 않는다. 조회 실패를 미게시로 읽지 않는다.
+func confirmedWriter(ev Evidence) (string, bool) {
+	if !ev.KubernetesKnown || !ev.DiscoveryLive || ev.WriterState != WriterPresent || writerVetoed(ev) || ev.Port == 0 {
+		return "", false
+	}
+	host := ev.Endpoints[ev.Writer]
+	return host, host != ""
+}
+
+// newWriterWindow 는 host 를 writer 로 게시하는 Switch/Started cursor 를 만들고 같은 tick 의 게시를 d 에 넣는다.
+func newWriterWindow(t Tick, d *Decision, host string) *Cursor {
+	ev := t.Evidence
+	cur := ev.Published[writerGroup]
 	var old string
 	if cur != nil && len(cur.Hosts) > 0 {
 		old = cur.Hosts[0]
@@ -464,12 +478,10 @@ func writerScenario(t Tick, d *Decision) *Cursor {
 		return c
 	}
 	// 5.6 창 안에서 또 다른 writer 가 확정되면 최신 writer 로 새 창을 연다.
-	if ev.DiscoveryLive && ev.WriterState == WriterPresent && !writerVetoed(ev) {
-		if host := ev.Endpoints[ev.Writer]; host != "" && host != w.NewWriter {
-			if nc := openWriterChange(t, d); nc != nil {
-				return nc
-			}
-		}
+	// 비교 대상은 현행 게시가 아니라 이 창의 NewWriter 다. 게시가 아직 나가지 않은 사이 writer 가 원래 host 로
+	// 돌아오면 게시와는 같아 보이지만, 옛 Receipt(SQL 이 writer 가 아니라고 한 host)를 계속 재생하면 안 된다.
+	if host, ok := confirmedWriter(ev); ok && host != w.NewWriter {
+		return newWriterWindow(t, d, host)
 	}
 	// writer Receipt 는 창이 끝날 때까지 재생한다. 번호만 다시 매기고 Receipt 에 반영한다.
 	wr, hasWriter := w.Published[writerGroup]
@@ -491,13 +503,16 @@ func writerScenario(t Tick, d *Decision) *Cursor {
 		}
 	case c.Phase == PhaseSwitch && c.Step == StepDone:
 		windowReaders(t, d, w)
+		if !ev.KubernetesKnown {
+			break // 현행 게시를 모르는 tick 에 Settle 목록을 Receipt 로 굳히지 않는다. 만료는 다음 tick 에 닫힌다
+		}
 		returned, closed := writerWindowClosed(t, d, c, w)
 		if !closed {
 			break
 		}
 		lists := settleReaders(t, w, returned)
-		if len(lists) == 0 {
-			break // 게시할 목록이 하나도 없으면 Switch/Done 에 머문다(5.5)
+		if len(lists) == 0 && len(t.Options.ReaderGroups) > 0 {
+			break // 게시할 목록이 하나도 없으면 Switch/Done 에 머문다(5.5). reader 그룹이 없는 CR 은 정리할 목록이 없다
 		}
 		for g := range w.Published {
 			if g.Role == RoleReader {
@@ -517,6 +532,10 @@ func writerScenario(t Tick, d *Decision) *Cursor {
 			if g.Role != RoleReader {
 				continue
 			}
+			if _, inSpec := readerOptions(t.Options, g); !inSpec {
+				delete(w.Published, g) // spec 에서 빠진 그룹은 Pod 가 사라지므로 기다리지 않는다
+				continue
+			}
 			readers++
 			r := w.Published[g]
 			pub := replay(t, g, r)
@@ -529,7 +548,7 @@ func writerScenario(t Tick, d *Decision) *Cursor {
 			}
 			w.Published[g] = r
 		}
-		if all && readers > 0 {
+		if all && (readers > 0 || len(t.Options.ReaderGroups) == 0) {
 			c.Step, c.Since, c.EndedAt = StepDone, t.Now, t.Now
 		}
 	}
@@ -540,6 +559,10 @@ func writerScenario(t Tick, d *Decision) *Cursor {
 func replayReaders(t Tick, d *Decision, w *WriterChangePayload) {
 	for _, g := range SortedGroups(w.Published) {
 		if g.Role != RoleReader {
+			continue
+		}
+		if _, inSpec := readerOptions(t.Options, g); !inSpec {
+			delete(w.Published, g)
 			continue
 		}
 		r := w.Published[g]
@@ -557,7 +580,8 @@ func windowReaders(t Tick, d *Decision, w *WriterChangePayload) {
 	for _, rg := range t.Options.ReaderGroups {
 		g := PgBouncerGroup{Role: RoleReader, Name: rg.Name}
 		cur := ev.Published[g]
-		if r, ok := w.Published[g]; ok && (cur == nil || !sameHosts(cur.Hosts, r.Hosts)) {
+		// fallback Receipt 는 아직 게시되지 않았을 때만 재생한다. 게시된 뒤에는 목록을 줄이지 않는 규칙만 탄다.
+		if r, ok := w.Published[g]; ok && cur == nil {
 			pub := replay(t, g, r)
 			d.Publish[g] = pub
 			r.Generation = pub.Generation
