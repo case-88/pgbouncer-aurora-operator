@@ -13,16 +13,22 @@ import (
 	"time"
 
 	"go.uber.org/zap/zapcore"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/apply"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/config"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observation"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe/cache"
@@ -82,10 +88,7 @@ func run(opt config.Manager) error {
 		return err
 	}
 
-	cacheOpts := ctrlcache.Options{}
-	if opt.WatchNamespace != "" {
-		cacheOpts.DefaultNamespaces = map[string]ctrlcache.Config{opt.WatchNamespace: {}}
-	}
+	cacheOpts := cacheOptions(opt.WatchNamespace)
 	// 상태 화면은 모든 복제본이 metrics 주소의 /status 로 낸다. Service·Ingress 를 만들지 않는다(§5.15).
 	refresher := &runtime.Refresher{Namespace: opt.WatchNamespace, Interval: opt.StatusRefreshInterval, Clock: observation.RealClock{}}
 	if len(opt.WatchNames) > 0 {
@@ -177,4 +180,28 @@ func (s *syncedFlag) check(_ *http.Request) error {
 	default:
 		return errors.New("informer cache not synced")
 	}
+}
+
+// cacheOptions 는 informer 가 담는 범위를 좁힌다. 지정하지 않으면 cluster 의 Pod·ReplicaSet·ConfigMap·Deployment·
+// Service·PDB·Secret 이 전부 managedFields 째 메모리에 오른다. 우리가 만든 객체는 모두 app.kubernetes.io/name 을
+// 갖고(apply.GroupLabels, ReplicaSet 은 template label 을 잇는다), 이 객체들을 읽는 List 는 모두 그 label 로 고른다.
+// Secret 은 사용자가 만들어 label 이 없으므로 고르지 못하고 managedFields 만 뺀다.
+// 같은 이름의 남의 객체는 cache 에서 보이지 않으므로 Get 은 NotFound, Create 는 AlreadyExists 로 드러난다.
+func cacheOptions(watchNamespace string) ctrlcache.Options {
+	ours := labels.SelectorFromSet(labels.Set{apply.LabelName: apply.AppName})
+	o := ctrlcache.Options{
+		DefaultTransform: ctrlcache.TransformStripManagedFields(),
+		ByObject: map[client.Object]ctrlcache.ByObject{
+			&corev1.Pod{}:                   {Label: ours},
+			&appsv1.ReplicaSet{}:            {Label: ours},
+			&appsv1.Deployment{}:            {Label: ours},
+			&corev1.ConfigMap{}:             {Label: ours},
+			&corev1.Service{}:               {Label: ours},
+			&policyv1.PodDisruptionBudget{}: {Label: ours},
+		},
+	}
+	if watchNamespace != "" {
+		o.DefaultNamespaces = map[string]ctrlcache.Config{watchNamespace: {}}
+	}
+	return o
 }
