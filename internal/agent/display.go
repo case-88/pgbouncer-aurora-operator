@@ -1,0 +1,249 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"sync"
+	"time"
+)
+
+// AnnotationStore 는 표시용 state·stats annotation 쓰기다.
+type AnnotationStore interface {
+	StoreDisplay(ctx context.Context, state, stats string) error
+}
+
+// recentLimit 는 실패 목록에 남기는 최근 개수다.
+const recentLimit = 5
+
+// State 는 state annotation 에 실을 내용이다. Manager 의 판단 입력이 아니라 사람이 보는 표시다.
+type State struct {
+	mu sync.Mutex
+
+	applyErrors      []string // 필수 적용 실패. 최근 다섯 개
+	bestEffortErrors []string // PAUSE·KILL_CLIENT·정리 RESUME 실패. 최근 다섯 개
+
+	lastContract   int32
+	lastGeneration int64
+	lastMode       string
+	lastAppliedAt  time.Time
+
+	active, paused string    // 마지막 SHOW STATE 의 값
+	observedAt     time.Time // 그 관측 시각
+}
+
+func appendRecent(list []string, msg string) []string {
+	list = append(list, msg)
+	if len(list) > recentLimit {
+		list = list[len(list)-recentLimit:]
+	}
+	return list
+}
+
+func (s *State) applyError(msg string) {
+	s.mu.Lock()
+	s.applyErrors = appendRecent(s.applyErrors, msg)
+	s.mu.Unlock()
+}
+
+func (s *State) bestEffortError(msg string) {
+	s.mu.Lock()
+	s.bestEffortErrors = appendRecent(s.bestEffortErrors, msg)
+	s.mu.Unlock()
+}
+
+func (s *State) applied(cv int32, gen int64, mode string, at time.Time) {
+	s.mu.Lock()
+	s.lastContract, s.lastGeneration, s.lastMode, s.lastAppliedAt = cv, gen, mode, at.UTC()
+	s.mu.Unlock()
+}
+
+func (s *State) observed(active, paused string, at time.Time) {
+	s.mu.Lock()
+	s.active, s.paused, s.observedAt = active, paused, at.UTC()
+	s.mu.Unlock()
+}
+
+type stateDoc struct {
+	Active           string    `json:"active,omitempty"`
+	Paused           string    `json:"paused,omitempty"`
+	ObservedAt       time.Time `json:"observedAt,omitzero"`
+	LastContract     int32     `json:"lastContract,omitempty"`
+	LastGeneration   int64     `json:"lastGeneration,omitempty"`
+	LastMode         string    `json:"lastMode,omitempty"`
+	LastAppliedAt    time.Time `json:"lastAppliedAt,omitzero"`
+	ApplyErrors      []string  `json:"applyErrors,omitempty"`
+	BestEffortErrors []string  `json:"bestEffortErrors,omitempty"`
+}
+
+func (s *State) json() string {
+	s.mu.Lock()
+	doc := stateDoc{
+		Active: s.active, Paused: s.paused, ObservedAt: s.observedAt,
+		LastContract: s.lastContract, LastGeneration: s.lastGeneration, LastMode: s.lastMode, LastAppliedAt: s.lastAppliedAt,
+		ApplyErrors:      append([]string(nil), s.applyErrors...),
+		BestEffortErrors: append([]string(nil), s.bestEffortErrors...),
+	}
+	s.mu.Unlock()
+	b, _ := json.Marshal(doc)
+	return string(b)
+}
+
+// statsDoc 은 stats annotation 이다. total_* 은 누적값이라 관측 시각과 함께 둔다. avg_* 는 넣지 않는다.
+type statsDoc struct {
+	ObservedAt  time.Time        `json:"observedAt,omitzero"`
+	Totals      map[string]int64 `json:"totals,omitempty"`
+	ServersHost map[string]int   `json:"serversByHost,omitempty"`
+}
+
+// Display 는 C 연결 주체다. 표시와 자가 해제 감시만 한다. 판단하지 않는다.
+type Display struct {
+	C               *link // SHOW * 전용 장수 연결
+	B               *link // 안전망 RESUME. Applier 와 같은 연결이다
+	Store           AnnotationStore
+	State           *State
+	Clock           func() time.Time
+	Log             Logger
+	SelfResumeAfter time.Duration
+	OnSelfResume    func(ctx context.Context) error // Ack.selfResumed 를 남긴다
+	ReadEvery       time.Duration
+	PublishEvery    time.Duration
+
+	mu          sync.Mutex
+	pausedSince time.Time // zero 면 재고 있지 않다
+	stats       statsDoc
+	lastPublish time.Time
+}
+
+// notePause 는 Applier 가 PAUSE 를 발행한 시각을 알린다(정상 경로의 측정 시작).
+func (d *Display) notePause(at time.Time) {
+	d.mu.Lock()
+	d.pausedSince = at
+	d.mu.Unlock()
+}
+
+// clearPause 는 RESUME 성공을 알린다.
+func (d *Display) clearPause() {
+	d.mu.Lock()
+	d.pausedSince = time.Time{}
+	d.mu.Unlock()
+}
+
+// Run 은 ReadEvery 마다 읽고 PublishEvery 마다 annotation 을 갱신한다. 표시 실패는 적용을 막지 않는다.
+func (d *Display) Run(ctx context.Context) {
+	t := time.NewTicker(d.ReadEvery)
+	defer t.Stop()
+	for {
+		d.tick(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// tick 은 한 회차 읽기·자가 해제·게시다. 테스트는 가짜 시계로 이것을 직접 부른다.
+func (d *Display) tick(ctx context.Context) {
+	now := d.Clock()
+	d.read(ctx, now)
+	d.watchdog(ctx, now)
+	d.mu.Lock()
+	due := d.lastPublish.IsZero() || now.Sub(d.lastPublish) >= d.PublishEvery
+	stats := d.stats
+	d.mu.Unlock()
+	if !due || d.Store == nil {
+		return
+	}
+	b, _ := json.Marshal(stats)
+	if err := d.Store.StoreDisplay(ctx, d.State.json(), string(b)); err != nil {
+		if ctx.Err() == nil {
+			d.Log.Error("publish display annotations", err)
+		}
+		return
+	}
+	d.mu.Lock()
+	d.lastPublish = now
+	d.mu.Unlock()
+}
+
+func (d *Display) read(ctx context.Context, now time.Time) {
+	rows, err := d.C.query(ctx, "SHOW STATE")
+	if err != nil {
+		if ctx.Err() == nil {
+			d.Log.Error("SHOW STATE", err)
+		}
+		return
+	}
+	st := stateRows(rows)
+	paused := st["paused"]
+	if paused == "" {
+		paused = "no" // 행이 없으면 paused=no 로 읽는다
+	}
+	d.State.observed(st["active"], paused, now)
+	d.mu.Lock()
+	switch {
+	case paused == "yes" && d.pausedSince.IsZero():
+		d.pausedSince = now // 재시작 경로: 실제 시작 시각을 추측하지 않고 발견한 시각부터 잰다
+	case paused != "yes":
+		d.pausedSince = time.Time{}
+	}
+	d.mu.Unlock()
+
+	stats := statsDoc{ObservedAt: now.UTC()}
+	if rows, err := d.C.query(ctx, "SHOW TOTALS"); err == nil {
+		stats.Totals = make(map[string]int64)
+		for _, r := range rows {
+			if name := r["name"]; strings.HasPrefix(name, "total_") {
+				if v, perr := parseInt(r["value"]); perr == nil {
+					stats.Totals[name] = v
+				}
+			}
+		}
+	} else if ctx.Err() == nil {
+		d.Log.Error("SHOW TOTALS", err)
+	}
+	if rows, err := d.C.query(ctx, "SHOW SERVERS"); err == nil {
+		stats.ServersHost = make(map[string]int)
+		for _, r := range rows {
+			if addr := r["addr"]; addr != "" {
+				stats.ServersHost[addr]++
+			}
+		}
+	} else if ctx.Err() == nil {
+		d.Log.Error("SHOW SERVERS", err)
+	}
+	d.mu.Lock()
+	d.stats = stats
+	d.mu.Unlock()
+}
+
+// watchdog 은 pause 가 SelfResumeAfter 를 넘기면 B 로 RESUME 을 보낸다. Manager 부재만 완화한다.
+func (d *Display) watchdog(ctx context.Context, now time.Time) {
+	d.mu.Lock()
+	since := d.pausedSince
+	d.mu.Unlock()
+	if since.IsZero() || now.Sub(since) < d.SelfResumeAfter {
+		return
+	}
+	err := d.B.exec(ctx, "RESUME")
+	if alreadyResumed(err) {
+		// 다른 경로가 먼저 풀었다. 이 Agent 가 푼 것이 아니므로 selfResumed 를 남기지 않는다.
+		d.clearPause()
+		return
+	}
+	if err != nil {
+		if ctx.Err() == nil {
+			d.Log.Error("self RESUME", err)
+			d.State.bestEffortError("self RESUME: " + err.Error())
+		}
+		return
+	}
+	d.clearPause()
+	d.Log.Info("self resumed after pause timeout", "pausedSince", since.UTC())
+	if d.OnSelfResume != nil {
+		if err := d.OnSelfResume(ctx); err != nil && ctx.Err() == nil {
+			d.Log.Error("record selfResumed", err)
+		}
+	}
+}
