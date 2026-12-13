@@ -9,6 +9,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -287,5 +288,48 @@ func TestDeploymentEqualSeesUserChanges(t *testing.T) {
 	want.Spec.Template.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{RunAsNonRoot: ptr.To(true)}
 	if deploymentEqual(cur, want) {
 		t.Fatal("a container field set in the CR must converge")
+	}
+
+	// 지운 경우: 실제 객체에는 남아 있고 렌더에서는 빠진 field 도 수렴해야 한다.
+	removed := map[string]func(c *corev1.Container){
+		"resources": func(c *corev1.Container) {
+			c.Resources = corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}}
+		},
+		"command":         func(c *corev1.Container) { c.Command = []string{"/bin/old"} },
+		"securityContext": func(c *corev1.Container) { c.SecurityContext = &corev1.SecurityContext{RunAsNonRoot: ptr.To(true)} },
+		"lifecycle": func(c *corev1.Container) {
+			c.Lifecycle = &corev1.Lifecycle{PreStop: &corev1.LifecycleHandler{Sleep: &corev1.SleepAction{Seconds: 5}}}
+		},
+		"livenessProbe": func(c *corev1.Container) {
+			c.LivenessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt(6432)}}}
+		},
+	}
+	for name, set := range removed {
+		cur := base.DeepCopy()
+		set(&cur.Spec.Template.Spec.Containers[0])
+		if deploymentEqual(cur, base) {
+			t.Errorf("removing %s from the CR must update the deployment", name)
+		}
+	}
+}
+
+// API server 가 채우는 기본값만 다른 container 는 같다고 본다(매 tick update 가 돌지 않는다).
+func TestContainerEqualIgnoresServerDefaults(t *testing.T) {
+	want := corev1.Container{Name: "x", Image: "repo/x:v1",
+		Ports:          []corev1.ContainerPort{{ContainerPort: 1}},
+		ReadinessProbe: &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Port: intstr.FromInt(1)}}},
+		Env:            []corev1.EnvVar{{Name: "N", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}}}}
+	cur := containerDefaults(want)
+	if cur.ImagePullPolicy != corev1.PullIfNotPresent || cur.ReadinessProbe.PeriodSeconds != 10 || cur.ReadinessProbe.HTTPGet.Scheme != corev1.URISchemeHTTP {
+		t.Fatalf("defaults = %+v", cur)
+	}
+	if !containerEqual(&cur, &want) {
+		t.Fatal("server defaults alone must not count as a difference")
+	}
+	for img, pol := range map[string]corev1.PullPolicy{"x": corev1.PullAlways, "x:latest": corev1.PullAlways,
+		"reg:5000/x": corev1.PullAlways, "reg:5000/x:v1": corev1.PullIfNotPresent, "x@sha256:abc": corev1.PullIfNotPresent} {
+		if got := defaultPullPolicy(img); got != pol {
+			t.Errorf("defaultPullPolicy(%q) = %s, want %s", img, got, pol)
+		}
 	}
 }

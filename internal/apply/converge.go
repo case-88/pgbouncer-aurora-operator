@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -11,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
@@ -191,7 +193,7 @@ func deploymentEqual(cur, want *appsv1.Deployment) bool {
 		}
 	}
 	for i := range ws.Volumes {
-		if cs.Volumes[i].Name != ws.Volumes[i].Name || !equality.Semantic.DeepDerivative(ws.Volumes[i].VolumeSource, cs.Volumes[i].VolumeSource) {
+		if !equality.Semantic.DeepEqual(volumeDefaults(cs.Volumes[i]), volumeDefaults(ws.Volumes[i])) {
 			return false
 		}
 	}
@@ -200,41 +202,117 @@ func deploymentEqual(cur, want *appsv1.Deployment) bool {
 
 // containerEqual 은 API server 기본값(terminationMessagePath 등)을 보지 않고 우리가 적은 field 만 견준다.
 func containerEqual(a, b *corev1.Container) bool {
-	// want(b)가 정한 field 는 모두 같아야 하고, want 가 비운 field 는 API server 기본값을 인정한다(DeepDerivative).
-	// container 전체를 보므로 securityContext·envFrom·lifecycle 같은 사용자 field 의 변경도 수렴한다.
-	// 목록 길이는 따로 본다 — DeepDerivative 는 want 의 빈 slice 를 "모름" 으로 건너뛴다.
-	if len(a.Ports) != len(b.Ports) || len(a.Env) != len(b.Env) || len(a.VolumeMounts) != len(b.VolumeMounts) || len(a.EnvFrom) != len(b.EnvFrom) {
-		return false
-	}
-	// probe 는 지운 경우도 수렴해야 하므로 따로 본다(readiness 기본값을 렌더가 늘 채운다).
-	// DeepDerivative 는 want 의 int 0 을 "모름" 으로 건너뛰지 않으므로, API server 가 int 기본값을 채우는 probe 는
-	// 떼어 내고 probeEqual 로 따로 본다.
-	wb, ab := *b, *a
-	wb.LivenessProbe, wb.ReadinessProbe, wb.StartupProbe = nil, nil, nil
-	ab.LivenessProbe, ab.ReadinessProbe, ab.StartupProbe = nil, nil, nil
-	return equality.Semantic.DeepDerivative(wb, ab) &&
-		probeEqual(a.LivenessProbe, b.LivenessProbe) && probeEqual(a.ReadinessProbe, b.ReadinessProbe) && probeEqual(a.StartupProbe, b.StartupProbe)
+	// §5.12 "우리가 렌더하는 field 전체" 를 본다. API server 가 채우는 기본값은 양쪽에 같은 규칙으로 채운 뒤
+	// container 전체를 Semantic.DeepEqual 로 견준다. 그래서 사용자가 resources·command·securityContext·lifecycle 같은
+	// field 를 지운 경우도 "다르다" 가 되어 수렴한다(DeepDerivative 는 want 의 빈 field 를 건너뛰어 이것을 놓친다).
+	ca, cb := containerDefaults(*a), containerDefaults(*b)
+	return equality.Semantic.DeepEqual(ca, cb)
 }
 
-// probeEqual 은 API server 가 채우는 probe 기본값(timeout·success·failure threshold)을 want 가 비워 둔 자리에서는 보지 않는다.
-func probeEqual(cur, want *corev1.Probe) bool {
-	if want == nil || cur == nil {
-		return want == nil && cur == nil
+// containerDefaults 는 API server 가 Deployment 의 pod template container 에 채우는 기본값(core/v1 SetDefaults_*)을
+// 똑같이 채운 사본이다. 기본값을 이미 가진 쪽에는 아무 영향이 없다.
+func containerDefaults(c corev1.Container) corev1.Container {
+	c = *c.DeepCopy()
+	if c.ImagePullPolicy == "" {
+		c.ImagePullPolicy = defaultPullPolicy(c.Image)
 	}
-	c := cur.DeepCopy()
-	if want.TimeoutSeconds == 0 {
-		c.TimeoutSeconds = 0
+	if c.TerminationMessagePath == "" {
+		c.TerminationMessagePath = corev1.TerminationMessagePathDefault
 	}
-	if want.SuccessThreshold == 0 {
-		c.SuccessThreshold = 0
+	if c.TerminationMessagePolicy == "" {
+		c.TerminationMessagePolicy = corev1.TerminationMessageReadFile
 	}
-	if want.FailureThreshold == 0 {
-		c.FailureThreshold = 0
+	for i := range c.Ports {
+		if c.Ports[i].Protocol == "" {
+			c.Ports[i].Protocol = corev1.ProtocolTCP
+		}
 	}
-	if want.PeriodSeconds == 0 {
-		c.PeriodSeconds = 0
+	for i := range c.Env {
+		if vf := c.Env[i].ValueFrom; vf != nil && vf.FieldRef != nil && vf.FieldRef.APIVersion == "" {
+			vf.FieldRef.APIVersion = "v1"
+		}
 	}
-	return equality.Semantic.DeepEqual(c, want)
+	probeDefaults(c.LivenessProbe)
+	probeDefaults(c.ReadinessProbe)
+	probeDefaults(c.StartupProbe)
+	if c.Lifecycle != nil {
+		for _, h := range []*corev1.LifecycleHandler{c.Lifecycle.PostStart, c.Lifecycle.PreStop} {
+			if h != nil {
+				httpGetDefaults(h.HTTPGet)
+			}
+		}
+	}
+	return c
+}
+
+// defaultPullPolicy 는 tag 가 없거나 latest 면 Always, 아니면 IfNotPresent 다(digest 로 고정한 image 도 IfNotPresent).
+func defaultPullPolicy(image string) corev1.PullPolicy {
+	if strings.Contains(image, "@") {
+		return corev1.PullIfNotPresent
+	}
+	name := image[strings.LastIndexByte(image, '/')+1:]
+	i := strings.LastIndexByte(name, ':')
+	if i < 0 || name[i+1:] == "latest" {
+		return corev1.PullAlways
+	}
+	return corev1.PullIfNotPresent
+}
+
+func probeDefaults(p *corev1.Probe) {
+	if p == nil {
+		return
+	}
+	if p.TimeoutSeconds == 0 {
+		p.TimeoutSeconds = 1
+	}
+	if p.PeriodSeconds == 0 {
+		p.PeriodSeconds = 10
+	}
+	if p.SuccessThreshold == 0 {
+		p.SuccessThreshold = 1
+	}
+	if p.FailureThreshold == 0 {
+		p.FailureThreshold = 3
+	}
+	httpGetDefaults(p.HTTPGet)
+}
+
+func httpGetDefaults(h *corev1.HTTPGetAction) {
+	if h == nil {
+		return
+	}
+	if h.Path == "" {
+		h.Path = "/"
+	}
+	if h.Scheme == "" {
+		h.Scheme = corev1.URISchemeHTTP
+	}
+}
+
+// volumeDefaults 는 API server 가 volume source 에 채우는 기본값을 똑같이 채운 사본이다.
+func volumeDefaults(v corev1.Volume) corev1.Volume {
+	v = *v.DeepCopy()
+	mode := ptr.To(corev1.SecretVolumeSourceDefaultMode)
+	switch {
+	case v.Secret != nil && v.Secret.DefaultMode == nil:
+		v.Secret.DefaultMode = mode
+	case v.ConfigMap != nil && v.ConfigMap.DefaultMode == nil:
+		v.ConfigMap.DefaultMode = ptr.To(corev1.ConfigMapVolumeSourceDefaultMode)
+	case v.DownwardAPI != nil && v.DownwardAPI.DefaultMode == nil:
+		v.DownwardAPI.DefaultMode = ptr.To(corev1.DownwardAPIVolumeSourceDefaultMode)
+	case v.Projected != nil && v.Projected.DefaultMode == nil:
+		v.Projected.DefaultMode = ptr.To(corev1.ProjectedVolumeSourceDefaultMode)
+	case v.HostPath != nil && v.HostPath.Type == nil:
+		v.HostPath.Type = ptr.To(corev1.HostPathUnset)
+	}
+	if v.DownwardAPI != nil {
+		for i := range v.DownwardAPI.Items {
+			if f := v.DownwardAPI.Items[i].FieldRef; f != nil && f.APIVersion == "" {
+				f.APIVersion = "v1"
+			}
+		}
+	}
+	return v
 }
 
 // upsertService 는 서버가 할당한 값을 비교보다 먼저 want 로 옮겨 보존한다.
