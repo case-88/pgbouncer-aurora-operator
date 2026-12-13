@@ -11,6 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -19,6 +20,7 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observation"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observation/clocktest"
 )
 
@@ -371,5 +373,35 @@ func TestDeploymentEqualAgainstAPIServerDefaults(t *testing.T) {
 		if got := defaultPullPolicy(img); got != pol {
 			t.Errorf("defaultPullPolicy(%q) = %s, want %s", img, got, pol)
 		}
+	}
+}
+
+// admission webhook 이 생성 때 채운 loadBalancerClass 를 덮으려 하지 않는다. 덮으려 하면 매 tick 422 로 거부되고
+// Effects 가 그 자리에서 멈춘다(AWS Load Balancer Controller 의 기본 mutating webhook 이 이렇게 채운다).
+func TestServiceKeepsWebhookLoadBalancerClass(t *testing.T) {
+	ctx := context.Background()
+	cr := createCR(t)
+	cr.Spec.Services.Writer.Type = corev1.ServiceTypeLoadBalancer
+	in, _ := Merge(cr)
+	e := Executor{Client: k8s, Clock: observation.RealClock{}}
+	want := Service(in, writerG)
+	created := want.DeepCopy()
+	created.Spec.LoadBalancerClass = ptr.To("service.k8s.aws/nlb")
+	created.OwnerReferences = []metav1.OwnerReference{OwnerRef(cr)}
+	if err := k8s.Create(ctx, created); err != nil {
+		t.Fatal(err)
+	}
+	rv := created.ResourceVersion
+	for i := 0; i < 2; i++ {
+		if err := e.upsertService(ctx, cr, Service(in, writerG)); err != nil {
+			t.Fatalf("tick %d: %v", i, err)
+		}
+	}
+	var got corev1.Service
+	if err := k8s.Get(ctx, client.ObjectKeyFromObject(created), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.ResourceVersion != rv || got.Spec.LoadBalancerClass == nil || *got.Spec.LoadBalancerClass != "service.k8s.aws/nlb" {
+		t.Fatalf("service rewritten: rv %s -> %s class=%v", rv, got.ResourceVersion, got.Spec.LoadBalancerClass)
 	}
 }

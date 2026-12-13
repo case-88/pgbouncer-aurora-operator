@@ -380,6 +380,13 @@ func (e Executor) upsertService(ctx context.Context, cr *v1alpha1.PgBouncerAuror
 	if w.HealthCheckNodePort == 0 {
 		w.HealthCheckNodePort = cur.Spec.HealthCheckNodePort
 	}
+	// loadBalancerClass 는 한 번 정해지면 바꿀 수 없다. CR 이 비워 두었는데 서버나 admission webhook(예: AWS Load
+	// Balancer Controller 의 기본 mutating webhook)이 채웠다면 그 값을 잇는다. 잇지 않으면 매 tick nil 로 Update 해
+	// 422 로 거부되고, Effects 가 그 자리에서 멈춰 뒤의 게시까지 막힌다. CR 이 다른 값을 적으면 그대로 견주어
+	// 거부를 드러낸다 — 바꾸려면 Service 를 다시 만들어야 한다.
+	if w.LoadBalancerClass == nil {
+		w.LoadBalancerClass = cur.Spec.LoadBalancerClass
+	}
 	want.Spec = w
 	if serviceEqual(&cur, want) {
 		return nil
