@@ -1,11 +1,8 @@
-// §5.14 · internal/agent · 렌더: Desired + mount 된 Secret 파일 → pgbouncer.ini · userlist.txt
-//
-// Secret 은 API 가 아니라 파일로 읽는다(1차). 같은 입력은 같은 바이트다. init container 와 sidecar 가 같은 함수를 쓴다.
-// 이 패키지는 internal/control·observe·apply·runtime·api/v1alpha1 을 모른다(§5.2).
+// §5.14 · Secret 과 Desired 를 파일 바이트로 만든다. 이 파일은 바깥과 이야기하지 않는다
+
 package agent
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -17,43 +14,44 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/pgbouncer"
 )
 
-// Secrets 는 mount 파일에서 읽은 값이다. 로그·annotation 에 쓰지 않는다.
+// Secrets 는 mount 파일에서 읽은 값이다. 로그·annotation·Desired 어디에도 쓰지 않는다.
 type Secrets struct {
 	AdminUser, AdminPassword string
 	StatsUser, StatsPassword string
-	// Userlist 는 user Secret 의 userlist.txt 원문이다. 없으면 빈 문자열.
-	Userlist string
+	Userlist                 string // user Secret 의 userlist.txt 원문. 없으면 빈 문자열
 }
 
-// ReadSecrets 는 manager Secret 네 파일과 user Secret 의 userlist.txt 를 읽는다. user Secret 은 없어도 된다.
+// Files 는 렌더 결과 바이트다.
+type Files struct {
+	INI      []byte
+	Userlist []byte
+}
+
+// ReadSecrets 는 mount된 Secret 파일을 읽는다. manager 의 네 파일은 필수이고
+// user 의 userlist.txt 만 없어도 된다. 없는 것과 못 읽는 것은 다르다.
 func ReadSecrets(managerDir, userDir string) (Secrets, error) {
-	read := func(key string) (string, error) {
-		b, err := os.ReadFile(filepath.Join(managerDir, key))
-		if err != nil {
-			return "", fmt.Errorf("manager secret %s: %w", key, err)
-		}
-		return strings.TrimRight(string(b), "\r\n"), nil
-	}
 	var s Secrets
-	var err error
-	if s.AdminUser, err = read(contract.SecretKeyAdminUsername); err != nil {
-		return Secrets{}, err
+	required := []struct {
+		name string
+		dst  *string
+	}{
+		{contract.SecretKeyAdminUsername, &s.AdminUser},
+		{contract.SecretKeyAdminPassword, &s.AdminPassword},
+		{contract.SecretKeyStatsUsername, &s.StatsUser},
+		{contract.SecretKeyStatsPassword, &s.StatsPassword},
 	}
-	if s.AdminPassword, err = read(contract.SecretKeyAdminPassword); err != nil {
-		return Secrets{}, err
+	for _, r := range required {
+		value, err := readSecretFile(filepath.Join(managerDir, r.name))
+		if err != nil {
+			return Secrets{}, err
+		}
+		*r.dst = value
 	}
-	if s.StatsUser, err = read(contract.SecretKeyStatsUsername); err != nil {
-		return Secrets{}, err
-	}
-	if s.StatsPassword, err = read(contract.SecretKeyStatsPassword); err != nil {
-		return Secrets{}, err
-	}
-	if s.AdminUser == "" || s.AdminPassword == "" || s.StatsUser == "" || s.StatsPassword == "" {
-		return Secrets{}, errors.New("manager secret: 네 key 가 모두 비어 있지 않아야 한다")
-	}
+
 	b, err := os.ReadFile(filepath.Join(userDir, contract.SecretKeyUserlist))
 	switch {
 	case errors.Is(err, os.ErrNotExist):
+		// 사용자 목록이 없다. manager 계정만으로 렌더한다. 오류가 아니다.
 	case err != nil:
 		return Secrets{}, fmt.Errorf("user secret: %w", err)
 	default:
@@ -62,54 +60,77 @@ func ReadSecrets(managerDir, userDir string) (Secrets, error) {
 	return s, nil
 }
 
-// Files 는 렌더 결과다.
-type Files struct {
-	INI      []byte
-	Userlist []byte
+func readSecretFile(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("manager secret %s: %w", filepath.Base(path), err)
+	}
+	if len(b) == 0 {
+		return "", fmt.Errorf("manager secret %s 가 비었다", filepath.Base(path))
+	}
+	return string(b), nil
 }
 
-// Render 는 Desired 와 Secret 을 합쳐 두 파일의 바이트를 만든다.
+// Render 는 Desired 와 Secret 으로 pgbouncer.ini 와 userlist.txt 바이트를 만든다.
+// 상태를 읽지 않고 파일도 쓰지 않으므로 같은 입력이면 언제나 같은 바이트다.
 func Render(d contract.Desired, s Secrets) (Files, error) {
-	cfg := pgbouncer.Config{Settings: pgbouncer.Section(d.Settings), Databases: toSections(d.Databases), Users: toSections(d.Users)}
-	final := pgbouncer.Finalize(cfg, pgbouncer.Final{BackendHosts: d.BackendHosts, BackendPort: int(d.BackendPort), AuthFile: contract.FileUserlist, AdminUser: s.AdminUser, StatsUser: s.StatsUser})
-	ul, err := renderUserlist(s)
+	cfg := pgbouncer.Config{
+		Settings:  pgbouncer.Section(d.Settings),
+		Databases: toSections(d.Databases),
+		Users:     toSections(d.Users),
+	}
+	final := pgbouncer.Finalize(cfg, pgbouncer.Final{
+		BackendHosts: d.BackendHosts,
+		BackendPort:  int(d.BackendPort),
+		AuthFile:     contract.FileUserlist,
+		AdminUser:    s.AdminUser,
+		StatsUser:    s.StatsUser,
+	})
+	userlist, err := renderUserlist(s)
 	if err != nil {
 		return Files{}, err
 	}
-	return Files{INI: pgbouncer.INI(final), Userlist: ul}, nil
+	return Files{INI: pgbouncer.INI(final), Userlist: userlist}, nil
 }
 
 func toSections(m map[string]map[string]string) map[string]pgbouncer.Section {
 	if m == nil {
 		return nil
 	}
+	// map 의 타입만 바꾼다. 값은 문자열이라 복사할 것이 없다.
 	out := make(map[string]pgbouncer.Section, len(m))
-	for k, v := range m {
-		out[k] = pgbouncer.Section(v)
+	for name, sec := range m {
+		out[name] = pgbouncer.Section(sec)
 	}
 	return out
 }
 
-// renderUserlist 는 사용자 목록 뒤에 manager 계정을 더하고 중복을 없앤다. 같은 이름에 다른 password 면 실패다.
+// renderUserlist 는 사용자 원문 뒤에 manager 의 admin·stats 계정을 더하고 이름순으로 정렬한다.
+// 같은 이름에 다른 password 가 있으면 어느 쪽이 맞는지 정할 근거가 없으므로 실패한다.
 func renderUserlist(s Secrets) ([]byte, error) {
-	users := map[string]string{}
-	add := func(name, pw string) error {
-		if old, ok := users[name]; ok && old != pw {
-			return fmt.Errorf("userlist: 사용자 %q 에 서로 다른 password 가 있다", name)
+	entries := make(map[string]string)
+	add := func(name, password string) error {
+		if name == "" {
+			return nil
 		}
-		users[name] = pw
+		if existing, ok := entries[name]; ok && existing != password {
+			return fmt.Errorf("userlist: 사용자 %q 의 password 가 둘이다", name)
+		}
+		entries[name] = password
 		return nil
 	}
+
 	for i, line := range strings.Split(s.Userlist, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, ";") || strings.HasPrefix(line, "#") {
+		line = strings.TrimSuffix(line, "\r")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
 			continue
 		}
-		name, pw, err := parseUserlistLine(line)
-		if err != nil {
-			return nil, fmt.Errorf("userlist.txt %d행: %w", i+1, err)
+		name, password, ok := parseUserlistLine(line)
+		if !ok {
+			return nil, fmt.Errorf("userlist: %d번째 줄이 \"이름\" \"password\" 형식이 아니다", i+1)
 		}
-		if err := add(name, pw); err != nil {
+		if err := add(name, password); err != nil {
 			return nil, err
 		}
 	}
@@ -119,70 +140,58 @@ func renderUserlist(s Secrets) ([]byte, error) {
 	if err := add(s.StatsUser, s.StatsPassword); err != nil {
 		return nil, err
 	}
-	names := make([]string, 0, len(users))
-	for n := range users {
-		names = append(names, n)
+
+	names := make([]string, 0, len(entries))
+	for name := range entries {
+		names = append(names, name)
 	}
 	sort.Strings(names)
-	var b bytes.Buffer
-	for _, n := range names {
-		b.WriteString(quote(n))
+
+	var b strings.Builder
+	for _, name := range names {
+		b.WriteString(quoteUserlist(name))
 		b.WriteByte(' ')
-		b.WriteString(quote(users[n]))
+		b.WriteString(quoteUserlist(entries[name]))
 		b.WriteByte('\n')
 	}
-	return b.Bytes(), nil
+	return []byte(b.String()), nil
 }
 
-// parseUserlistLine 은 PgBouncer 형식 `"user" "password"` 한 줄이다. 따옴표 안의 "" 는 " 하나다.
-func parseUserlistLine(line string) (string, string, error) {
-	fields, err := quotedFields(line)
-	if err != nil {
-		return "", "", err
-	}
-	if len(fields) < 2 {
-		return "", "", fmt.Errorf("`\"user\" \"password\"` 형식이 아니다: %q", line)
-	}
-	return fields[0], fields[1], nil
-}
-
-func quotedFields(line string) ([]string, error) {
-	var out []string
-	i := 0
-	for i < len(line) {
-		for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
-			i++
+// parseUserlistLine 은 큰따옴표로 감싼 필드 둘을 읽는다. 값 안의 "" 는 " 하나다.
+func parseUserlistLine(line string) (name, password string, ok bool) {
+	rest := strings.TrimSpace(line)
+	fields := make([]string, 0, 2)
+	for len(fields) < 2 {
+		rest = strings.TrimLeft(rest, " \t")
+		if !strings.HasPrefix(rest, `"`) {
+			return "", "", false
 		}
-		if i >= len(line) {
-			break
-		}
-		if line[i] != '"' {
-			return nil, fmt.Errorf("따옴표로 시작하지 않는다: %q", line[i:])
-		}
-		i++
-		var sb strings.Builder
+		var value strings.Builder
 		closed := false
-		for i < len(line) {
-			c := line[i]
-			if c == '"' {
-				if i+1 < len(line) && line[i+1] == '"' {
-					sb.WriteByte('"')
+		i := 1
+		for i < len(rest) {
+			if rest[i] == '"' {
+				if i+1 < len(rest) && rest[i+1] == '"' {
+					value.WriteByte('"')
 					i += 2
 					continue
 				}
-				closed = true
 				i++
+				closed = true
 				break
 			}
-			sb.WriteByte(c)
+			value.WriteByte(rest[i])
 			i++
 		}
 		if !closed {
-			return nil, fmt.Errorf("닫히지 않은 따옴표: %q", line)
+			return "", "", false
 		}
-		out = append(out, sb.String())
+		fields = append(fields, value.String())
+		rest = rest[i:]
 	}
-	return out, nil
+	return fields[0], fields[1], true
 }
 
-func quote(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
+func quoteUserlist(v string) string {
+	return `"` + strings.ReplaceAll(v, `"`, `""`) + `"`
+}

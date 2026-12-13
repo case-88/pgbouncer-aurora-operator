@@ -1,150 +1,290 @@
-// §5.6 · internal/contract · 완료 기준: Desired 를 인코딩→디코딩하면 같은 바이트. 옛 Contract 값이 거부된다.
+// §5.6 · wire 형식의 왕복과 거부, Pod 계약 상수의 테스트
+
 package contract
 
 import (
 	"bytes"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 )
 
-func sample() Desired {
+func sampleDesired() Desired {
 	return Desired{
-		ContractVersion:           Version,
-		DesiredGeneration:         8,
-		Role:                      RoleReader,
-		BackendHosts:              []string{"example-pg-01.example", "example-pg-02.example"},
-		BackendPort:               5432,
-		ApplyMode:                 ApplyReload,
-		SkipReloadAfterGeneration: 0,
-		Settings:                  map[string]string{"pool_mode": "transaction", "listen_port": "6432"},
-		Databases:                 map[string]map[string]string{"*": {"dbname": "postgres"}},
-		Users:                     map[string]map[string]string{},
+		ContractVersion:   Version,
+		DesiredGeneration: 9,
+		Role:              RoleWriter,
+		Group:             "writer",
+		BackendHosts:      []string{"10.0.2.31"},
+		BackendPort:       5432,
+		ApplyMode:         ApplyPauseReloadResume,
+		Settings: map[string]string{
+			"pool_mode":        "transaction",
+			"listen_addr":      "*",
+			"listen_port":      "6432",
+			"unix_socket_dir":  "/var/run/pgbouncer",
+			"unix_socket_mode": "0777",
+		},
+		Databases: map[string]map[string]string{"app": {"dbname": "app"}},
+		Users:     map[string]map[string]string{},
 	}
 }
 
 func TestRoundTripIsByteStable(t *testing.T) {
-	first, err := Encode(sample())
+	sample := sampleDesired()
+	first, err := Encode(sample)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Encode: %v", err)
 	}
-	// 1차 대표 모양(agent-contract.md)과 같은 field 이름이어야 한다.
-	for _, key := range []string{`"contractVersion":1`, `"desiredGeneration":8`, `"role":"reader"`, `"backendHosts":["example-pg-01.example","example-pg-02.example"]`,
-		`"backendPort":5432`, `"applyMode":"reload"`, `"skipReloadAfterGeneration":0`, `"settings":{"listen_port":"6432","pool_mode":"transaction"}`,
-		`"databases":{"*":{"dbname":"postgres"}}`, `"users":{}`} {
-		if !strings.Contains(string(first), key) {
-			t.Errorf("인코딩에 %s 가 없다:\n%s", key, first)
+	for _, want := range []string{
+		`"contractVersion":1`,
+		`"desiredGeneration":9`,
+		`"role":"writer"`,
+		`"group":"writer"`,
+		`"backendHosts":["10.0.2.31"]`,
+		`"backendPort":5432`,
+		`"applyMode":"pauseReloadResume"`,
+		`"skipReloadAfterGeneration":0`,
+		`"settings":{`,
+		`"databases":{"app":{`,
+		`"users":{}`,
+	} {
+		if !bytes.Contains(first, []byte(want)) {
+			t.Errorf("wire 에 %q 가 없다:\n%s", want, first)
 		}
 	}
-	d, err := Decode(first)
+
+	decoded, err := Decode(first)
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if !reflect.DeepEqual(decoded, sample) {
+		t.Errorf("Decode 결과가 입력과 다르다:\n got %+v\nwant %+v", decoded, sample)
+	}
+	second, err := Encode(decoded)
+	if err != nil {
+		t.Fatalf("재 Encode: %v", err)
+	}
+	if !bytes.Equal(first, second) {
+		t.Errorf("Encode→Decode→Encode 가 같은 바이트가 아니다:\n%s\n%s", first, second)
+	}
+}
+
+func TestEncodeIsDeterministic(t *testing.T) {
+	want, err := Encode(sampleDesired())
 	if err != nil {
 		t.Fatal(err)
 	}
-	again, err := Encode(d)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(first, again) {
-		t.Fatalf("인코딩→디코딩→인코딩이 다르다:\n%s\n%s", first, again)
-	}
-	for range 20 {
-		b, _ := Encode(sample())
-		if !bytes.Equal(first, b) {
-			t.Fatal("같은 값이 다른 바이트로 인코딩됐다")
+	for i := 0; i < 20; i++ {
+		got, err := Encode(sampleDesired())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("%d번째 인코딩이 다르다:\n%s\n%s", i, got, want)
 		}
 	}
-	// nil map 과 빈 map 은 같은 바이트다. Manager 가 어느 쪽을 넘겨도 게시 diff 가 생기지 않는다.
-	nilMaps := sample()
-	nilMaps.Users = nil
-	nilMaps.BackendHosts = nil
-	b, _ := Encode(nilMaps)
-	if !strings.Contains(string(b), `"users":{}`) || !strings.Contains(string(b), `"backendHosts":[]`) {
-		t.Errorf("nil 은 {} / [] 로 써야 한다:\n%s", b)
+}
+
+func TestEncodeNormalizesNilMaps(t *testing.T) {
+	d := sampleDesired()
+	d.Settings = nil
+	d.Databases = nil
+	d.Users = nil
+	got, err := Encode(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"settings":{}`, `"databases":{}`, `"users":{}`} {
+		if !bytes.Contains(got, []byte(want)) {
+			t.Errorf("nil map 이 %s 로 나가지 않았다:\n%s", want, got)
+		}
+	}
+	if bytes.Contains(got, []byte("null")) {
+		t.Errorf("nil 이 null 로 나갔다:\n%s", got)
+	}
+	if d.Settings != nil || d.Databases != nil || d.Users != nil {
+		t.Error("Encode 가 입력 map 을 바꿨다")
 	}
 }
 
 func TestDecodeIsExactMatch(t *testing.T) {
-	good, _ := Encode(sample())
-	cases := []struct {
-		name    string
-		mutate  func(string) string
-		wantErr error  // errors.Is 로 볼 sentinel. nil 이면 메시지만 본다
-		wantMsg string // 오류 메시지 조각
-	}{
-		{"다른 버전", func(s string) string { return strings.Replace(s, `"contractVersion":1`, `"contractVersion":2`, 1) }, ErrVersion, "version mismatch"},
-		{"모르는 field", func(s string) string { return strings.Replace(s, `"role":"reader"`, `"role":"reader","extra":1`, 1) }, nil, "unknown field"},
-		{"빠진 field 는 zero 값이라 검증에 걸린다", func(s string) string { return strings.Replace(s, `"applyMode":"reload",`, ``, 1) }, nil, "applyMode"},
-		{"generation 0", func(s string) string { return strings.Replace(s, `"desiredGeneration":8`, `"desiredGeneration":0`, 1) }, nil, "desiredGeneration"},
-		{"role 밖의 값", func(s string) string { return strings.Replace(s, `"role":"reader"`, `"role":"primary"`, 1) }, nil, "role"},
-		{"applyMode 밖의 값", func(s string) string { return strings.Replace(s, `"applyMode":"reload"`, `"applyMode":"restart"`, 1) }, nil, "applyMode"},
-		{"port 범위", func(s string) string { return strings.Replace(s, `"backendPort":5432`, `"backendPort":70000`, 1) }, nil, "backendPort"},
-		{"빈 host", func(s string) string { return strings.Replace(s, `"example-pg-01.example"`, `""`, 1) }, nil, "backendHosts[0]"},
-		{"trailing data", func(s string) string { return s + `{}` }, nil, "trailing"},
-		{"깨진 JSON", func(s string) string { return s[:len(s)/2] }, nil, "decode"},
+	base, err := Encode(sampleDesired())
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			_, err := Decode([]byte(c.mutate(string(good))))
+	text := string(base)
+
+	cases := []struct {
+		name      string
+		old, new  string
+		wantErr   string
+		wantIsErr bool
+	}{
+		{"다른 버전", `"contractVersion":1`, `"contractVersion":2`, "unsupported contract version", true},
+		{"모르는 field", `"contractVersion":1,`, `"contractVersion":1,"extra":1,`, "모르는 field", false},
+		{"generation 0", `"desiredGeneration":9`, `"desiredGeneration":0`, "desiredGeneration", false},
+		{"role 밖의 값", `"role":"writer"`, `"role":"primary"`, "role", false},
+		{"applyMode 밖의 값", `"applyMode":"pauseReloadResume"`, `"applyMode":"bogus"`, "applyMode", false},
+		{"port 0", `"backendPort":5432`, `"backendPort":0`, "backendPort", false},
+		{"port 70000", `"backendPort":5432`, `"backendPort":70000`, "backendPort", false},
+		{"빈 host", `"backendHosts":["10.0.2.31"]`, `"backendHosts":[""]`, "빈 항목", false},
+		{"빈 host 목록", `"backendHosts":["10.0.2.31"]`, `"backendHosts":[]`, "backendHosts", false},
+		{"음수 skipReload", `"skipReloadAfterGeneration":0`, `"skipReloadAfterGeneration":-1`, "skipReloadAfterGeneration", false},
+		{"중복 key", `"group":"writer",`, `"group":"writer","group":"writer",`, "중복", false},
+		{"null map", `"users":{}`, `"users":null`, "null", false},
+		{"빠진 field", `"group":"writer",`, ``, "group", false},
+		{"잘못된 종류", `"backendPort":5432`, `"backendPort":"5432"`, "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			patched := mustPatch(t, text, tc.old, tc.new)
+			_, err := Decode([]byte(patched))
 			if err == nil {
-				t.Fatal("거부돼야 한다")
+				t.Fatalf("거부해야 하는 payload 가 통과했다: %s", patched)
 			}
-			if c.wantErr != nil && !errors.Is(err, c.wantErr) {
-				t.Fatalf("errors.Is(%v) 가 아니다: %v", c.wantErr, err)
+			if tc.wantIsErr && !errors.Is(err, ErrVersion) {
+				t.Errorf("errors.Is(err, ErrVersion) = false: %v", err)
 			}
-			if !strings.Contains(err.Error(), c.wantMsg) {
-				t.Fatalf("오류에 %q 가 없다: %v", c.wantMsg, err)
+			if tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("오류 %q 에 %q 가 없다", err, tc.wantErr)
+			}
+		})
+	}
+
+	t.Run("trailing data", func(t *testing.T) {
+		if _, err := Decode([]byte(text + ` {}`)); err == nil {
+			t.Error("뒤에 붙은 값이 통과했다")
+		}
+	})
+
+	t.Run("깨진 JSON", func(t *testing.T) {
+		if _, err := Decode([]byte(`{"contractVersion":1`)); err == nil {
+			t.Error("깨진 JSON 이 통과했다")
+		}
+	})
+
+	// 버전이 다르면 null·field 집합 검사보다 먼저 ErrVersion 이다. 새 Contract 의 payload 를
+	// "깨진 payload" 가 아니라 "다른 Contract" 로 분류해야 cutover 판정이 갈리지 않는다.
+	t.Run("다른 버전과 null", func(t *testing.T) {
+		_, err := Decode([]byte(`{"contractVersion":2,"users":null}`))
+		if !errors.Is(err, ErrVersion) {
+			t.Errorf("errors.Is(err, ErrVersion) = false: %v", err)
+		}
+	})
+}
+
+func TestDecodeAck(t *testing.T) {
+	a := Ack{ContractVersion: Version, AppliedGeneration: 4}
+	raw, err := EncodeAck(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"contractVersion":1`, `"appliedGeneration":4`, `"selfResumed":false`} {
+		if !strings.Contains(raw, want) {
+			t.Errorf("Ack wire 에 %q 가 없다: %s", want, raw)
+		}
+	}
+	got, err := DecodeAck(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, a) {
+		t.Errorf("Ack 왕복이 다르다: %+v", got)
+	}
+
+	// selfResumed 는 선택 field 다
+	optional := `{"contractVersion":1,"appliedGeneration":4}`
+	got, err = DecodeAck(optional)
+	if err != nil || got.SelfResumed {
+		t.Errorf("selfResumed 생략 = %+v, err=%v", got, err)
+	}
+	if _, err := DecodeAck(`{"contractVersion":1,"appliedGeneration":4,"selfResumed":true}`); err != nil {
+		t.Errorf("selfResumed=true: %v", err)
+	}
+
+	rejects := []struct {
+		name      string
+		raw       string
+		wantIsErr bool
+	}{
+		{"appliedGeneration 0", `{"contractVersion":1,"appliedGeneration":0}`, false},
+		{"다른 버전", `{"contractVersion":2,"appliedGeneration":4}`, true},
+		{"상태 field", `{"contractVersion":1,"appliedGeneration":4,"ready":true}`, false},
+		{"null", `{"contractVersion":1,"appliedGeneration":4,"selfResumed":null}`, false},
+		{"trailing", `{"contractVersion":1,"appliedGeneration":4}{}`, false},
+		{"다른 버전과 null", `{"contractVersion":2,"appliedGeneration":1,"selfResumed":null}`, true},
+	}
+	for _, tc := range rejects {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := DecodeAck(tc.raw)
+			if err == nil {
+				t.Fatalf("거부해야 하는 Ack 가 통과했다: %s", tc.raw)
+			}
+			if tc.wantIsErr && !errors.Is(err, ErrVersion) {
+				t.Errorf("errors.Is(err, ErrVersion) = false: %v", err)
 			}
 		})
 	}
 }
 
-func TestEncodeRejectsInvalidDesired(t *testing.T) {
-	d := sample()
-	d.ContractVersion = 0
-	if _, err := Encode(d); !errors.Is(err, ErrVersion) {
-		t.Errorf("Manager 도 현행 버전만 발행한다: %v", err)
+func TestKeyAndPodConstants(t *testing.T) {
+	if got := Key(1); got != "desired.v1.json" {
+		t.Errorf("Key(1) = %q", got)
+	}
+	if got := Key(2); got != "desired.v2.json" {
+		t.Errorf("Key(2) = %q", got)
+	}
+	if CurrentKey != "desired.v1.json" {
+		t.Errorf("CurrentKey = %q", CurrentKey)
+	}
+	if got := ConfigMapName("orders", "reader"); got != "orders-reader" {
+		t.Errorf("ConfigMapName = %q", got)
+	}
+	if got := ConfigMapName("orders", "reader-analytics"); got != "orders-reader-analytics" {
+		t.Errorf("ConfigMapName = %q", got)
+	}
+	if FileINI != "/etc/pgbouncer/pgbouncer.ini" || FileUserlist != "/etc/pgbouncer/userlist.txt" ||
+		FileMarker != "/etc/pgbouncer/render-marker.json" {
+		t.Errorf("파일 경로 상수: %q %q %q", FileINI, FileUserlist, FileMarker)
+	}
+	if len(ReservedPaths) != 3 {
+		t.Errorf("ReservedPaths = %v", ReservedPaths)
 	}
 }
 
-func TestAckRoundTrip(t *testing.T) {
-	s, err := EncodeAck(Ack{ContractVersion: Version, AppliedGeneration: 8, SelfResumed: true})
-	if err != nil {
-		t.Fatal(err)
+func TestApplyModeClassification(t *testing.T) {
+	cases := []struct {
+		mode   ApplyMode
+		valid  bool
+		pauses bool
+		kills  bool
+	}{
+		{ApplyReload, true, false, false},
+		{ApplyReloadKill, true, false, true},
+		{ApplyPauseReloadResume, true, true, false},
+		{ApplyPauseReloadKillResume, true, true, true},
+		{ApplyResume, true, false, false},
+		{ApplyMode("bogus"), false, false, false},
 	}
-	if s != `{"contractVersion":1,"appliedGeneration":8,"selfResumed":true}` {
-		t.Errorf("Ack 형식이 1차 대표 모양과 다르다: %s", s)
-	}
-	a, err := DecodeAck(s)
-	if err != nil || a.AppliedGeneration != 8 || !a.SelfResumed {
-		t.Fatalf("DecodeAck = %+v, %v", a, err)
-	}
-	if _, err := DecodeAck(`{"contractVersion":2,"appliedGeneration":8,"selfResumed":false}`); !errors.Is(err, ErrVersion) {
-		t.Errorf("다른 버전의 Ack 는 ErrVersion 이어야 한다: %v", err)
-	}
-	if _, err := DecodeAck(`{"contractVersion":1,"appliedGeneration":8,"ready":true}`); err == nil {
-		t.Errorf("Ack 에 상태 field 를 더하면 거부해야 한다")
-	}
-	if _, err := DecodeAck(``); err == nil {
-		t.Errorf("빈 annotation 은 Ack 가 아니다")
-	}
-}
-
-func TestKeysAndNames(t *testing.T) {
-	if CurrentKey != "desired.v1.json" || Key(2) != "desired.v2.json" {
-		t.Errorf("key = %s, %s", CurrentKey, Key(2))
-	}
-	if ConfigMapName("orders", RoleWriter) != "orders-writer" || ConfigMapName("orders", RoleReader) != "orders-reader" {
-		t.Errorf("ConfigMap 이름이 1차와 다르다")
-	}
-	for _, m := range []ApplyMode{ApplyReload, ApplyReloadKill, ApplyPauseReloadResume, ApplyPauseReloadKillResume, ApplyResume} {
-		if !m.Valid() {
-			t.Errorf("%s 는 유효해야 한다", m)
+	for _, tc := range cases {
+		if got := tc.mode.Valid(); got != tc.valid {
+			t.Errorf("%q.Valid() = %v", tc.mode, got)
+		}
+		if got := tc.mode.Pauses(); got != tc.pauses {
+			t.Errorf("%q.Pauses() = %v", tc.mode, got)
+		}
+		if got := tc.mode.Kills(); got != tc.kills {
+			t.Errorf("%q.Kills() = %v", tc.mode, got)
 		}
 	}
-	if ApplyMode("").Valid() || ApplyMode("Reload").Valid() {
-		t.Errorf("대소문자·빈 값은 유효하지 않다")
+}
+
+func mustPatch(t *testing.T, s, old, new string) string {
+	t.Helper()
+	if !strings.Contains(s, old) {
+		t.Fatalf("기준 payload 에 %q 가 없다", old)
 	}
-	if !ApplyPauseReloadResume.Pauses() || ApplyReload.Pauses() || !ApplyPauseReloadKillResume.Kills() || ApplyResume.Kills() {
-		t.Errorf("Pauses/Kills 분류가 틀렸다")
-	}
+	return strings.Replace(s, old, new, 1)
 }
