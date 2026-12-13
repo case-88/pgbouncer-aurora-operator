@@ -62,7 +62,7 @@ func (p *projector) add(lane observation.Lane, member string, kind observation.C
 	p.out[key] = pg.Subscription{
 		Key:              key,
 		ExpectedIdentity: identity,
-		Target: pg.DialTarget{Host: address, Port: port, Database: p.plan.Database, SSLMode: p.plan.SSLMode,
+		Target: pg.DialTarget{Host: address, Port: port, Database: p.plan.Database, SSLMode: coordinateSSLMode(kind, p.plan.SSLMode),
 			Username: p.plan.Credentials.Username, Password: p.plan.Credentials.Password},
 		Every: p.plan.Monitor.Every,
 	}
@@ -143,4 +143,15 @@ func endpointFor(d *observation.Discovery, domain, id string) string {
 		return ""
 	}
 	return id + "." + domain
+}
+
+// coordinateSSLMode 는 IP 좌표의 TLS mode 다. RDS 인증서에는 IP SAN 이 없어 verify-full 은 IP 직결에서 언제나
+// 실패한다(5.11b·5.5 가 PgBouncer 쪽에서 같은 이유로 낮춘다). 그래서 IP 좌표만 verify-ca 로 낮춘다 — 인증서 체인은
+// PGSSLROOTCERT(이미지의 RDS global bundle)로 계속 검증하고 hostname 대조만 뺀다. 신원은 TLS 가 아니라 질의한
+// aurora_db_instance_identifier 와 ExpectedIdentity 의 대조가 확인한다. 이름 좌표는 사용자 값을 그대로 쓴다.
+func coordinateSSLMode(kind observation.CoordinateKind, mode string) string {
+	if kind == observation.CoordinateIP && mode == "verify-full" {
+		return "verify-ca"
+	}
+	return mode
 }

@@ -509,3 +509,33 @@ func TestCoordinatorTargetRemoval(t *testing.T) {
 		t.Fatal("the source lane must stay")
 	}
 }
+
+// RDS 인증서에는 IP SAN 이 없으므로 verify-full 은 IP 좌표에서 verify-ca 로 낮춘다. 이름 좌표는 그대로 둔다.
+func TestProjectIPCoordinatesAvoidHostnameCheck(t *testing.T) {
+	blue := []string{"pg-0", "pg-1"}
+	source := &observation.Discovery{
+		Start:   bgGeneration("x", blue, []string{"10.0.0.1", "10.0.0.2"}),
+		Current: bgGeneration("x", blue, []string{"10.0.0.1", "10.0.0.2"}),
+	}
+	plan := bgPlan(observation.PhasePrepare)
+	plan.SSLMode = "verify-full"
+	subs := Project(plan, source, nil, t0)
+	var ips, names int
+	for k, s := range subs {
+		switch k.Coordinate.Kind {
+		case observation.CoordinateIP:
+			ips++
+			if s.Target.SSLMode != "verify-ca" {
+				t.Fatalf("ip coordinate %v uses %q", k, s.Target.SSLMode)
+			}
+		case observation.CoordinateName:
+			names++
+			if s.Target.SSLMode != "verify-full" {
+				t.Fatalf("name coordinate %v uses %q", k, s.Target.SSLMode)
+			}
+		}
+	}
+	if ips == 0 || names == 0 {
+		t.Fatalf("fixture must yield both kinds: ip=%d name=%d", ips, names)
+	}
+}
