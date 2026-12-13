@@ -15,7 +15,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	"github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
@@ -268,5 +270,119 @@ func TestPublishSurvivesWorkloadFailure(t *testing.T) {
 		Publish: map[control.PgBouncerGroup]control.Publication{writer: moved}}, cms, nil)
 	if got := read(); got.DesiredGeneration != 2 {
 		t.Fatalf("a port change must wait for the workload: generation %d", got.DesiredGeneration)
+	}
+}
+
+// Q5: reader 그룹 하나의 Service 쓰기가 실패한 tick 은 고정 순서에서 그 뒤의 workload 단계(남은 그룹·대표 Service·
+// 그룹 정리)를 하지 않고, 게이트 patch 와 Pod 모양이 같은 게시는 낸다(D-113). 앞 단계는 되돌리지 않는다.
+// 실패가 풀린 두 번째 tick 은 같은 입력으로 나머지를 모두 수렴한다.
+func TestEffectsPartialFailureConvergesNextTick(t *testing.T) {
+	ctx := context.Background()
+	cr := createCR(t)
+	e := Executor{Client: k8s, Clock: observation.RealClock{}}
+	writer := control.PgBouncerGroup{Role: control.RoleWriter}
+	reader := control.PgBouncerGroup{Role: control.RoleReader}
+	oldG := control.PgBouncerGroup{Role: control.RoleReader, Name: "old"}
+
+	// 준비: "old" 그룹까지 수렴시키고 writer 를 한 번 게시한다.
+	cr.Spec.PgBouncer.AdditionalReaders = map[string]v1alpha1.AdditionalReaderSpec{"old": {}}
+	in0, rj := Merge(cr)
+	if len(rj) > 0 {
+		t.Fatal(rj)
+	}
+	if err := e.Effects(ctx, in0, control.Decision{Workload: true, AgentImage: images("agent:v1", writer, reader, oldG),
+		Publish: map[control.PgBouncerGroup]control.Publication{writer: writerPublication()}}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	pod := replicaSetPod(t, cr, reader, "orders-reader-abc-q5")
+
+	// 다음 spec: "old" 를 빼고 "analytics" 를 더하고, writer replicas 와 대표 Service annotation 을 바꾼다.
+	next := cr.DeepCopy()
+	next.Spec.PgBouncer.AdditionalReaders = map[string]v1alpha1.AdditionalReaderSpec{"analytics": {}}
+	next.Spec.PgBouncer.Writer.Replicas = ptr.To[int32](3)
+	next.Spec.Services.Reader.Annotations = map[string]string{"q5": "second-tick"}
+	in, rj := Merge(next)
+	if len(rj) > 0 {
+		t.Fatal(rj)
+	}
+	failover := writerPublication()
+	failover.Generation, failover.Hosts = 2, []string{"orders-2.c9x1.rds"}
+	d := control.Decision{Workload: true, AgentImage: images("agent:v1", writer, reader, analyticsG),
+		Traffic: map[control.PgBouncerGroup]bool{reader: false},
+		Publish: map[control.PgBouncerGroup]control.Publication{writer: failover}}
+
+	analyticsName := control.GroupName(cr.Name, analyticsG)
+	failing := Executor{Clock: e.Clock, Client: interceptor.NewClient(k8s, interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, o client.Object, opts ...client.CreateOption) error {
+			if _, ok := o.(*corev1.Service); ok && o.GetName() == analyticsName {
+				return errors.New("injected: exceeded quota")
+			}
+			return c.Create(ctx, o, opts...)
+		},
+	})}
+	key := func(name string) client.ObjectKey { return client.ObjectKey{Namespace: cr.Namespace, Name: name} }
+	exists := func(o client.Object, name string) bool { return k8s.Get(ctx, key(name), o) == nil }
+	state := func() (writerReplicas int32, readerSvcAnn string, traffic string, generation int64) {
+		var dep appsv1.Deployment
+		if err := k8s.Get(ctx, key(control.GroupName(cr.Name, writer)), &dep); err != nil {
+			t.Fatal(err)
+		}
+		var svc corev1.Service
+		if err := k8s.Get(ctx, key(control.GroupName(cr.Name, reader)), &svc); err != nil {
+			t.Fatal(err)
+		}
+		var p corev1.Pod
+		if err := k8s.Get(ctx, client.ObjectKeyFromObject(pod), &p); err != nil {
+			t.Fatal(err)
+		}
+		var cm corev1.ConfigMap
+		if err := k8s.Get(ctx, key(contract.ConfigMapName(cr.Name, writer.String())), &cm); err != nil {
+			t.Fatal(err)
+		}
+		got, err := contract.Decode([]byte(cm.Data[contract.CurrentKey]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return *dep.Spec.Replicas, svc.Annotations["q5"], p.Labels[LabelTraffic], got.DesiredGeneration
+	}
+
+	// 첫 tick: analytics Service 에서 실패
+	cms, err := e.Precheck(ctx, next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = failing.Effects(ctx, in, d, cms, nil)
+	if err == nil || !strings.Contains(err.Error(), "injected") {
+		t.Fatalf("the injected failure must surface: %v", err)
+	}
+	replicas, ann, traffic, gen := state()
+	t.Logf("tick 1: writer replicas=%d reader svc q5=%q traffic=%q generation=%d", replicas, ann, traffic, gen)
+	if !exists(&appsv1.Deployment{}, analyticsName) || exists(&corev1.Service{}, analyticsName) {
+		t.Fatal("the analytics deployment stays (no rollback) and its service is missing")
+	}
+	if replicas == 3 || ann != "" {
+		t.Fatal("the writer group and the representative service come after the failure and must wait")
+	}
+	if !exists(&appsv1.Deployment{}, control.GroupName(cr.Name, oldG)) {
+		t.Fatal("dropped groups must not be deleted in a failed tick")
+	}
+	if traffic != "false" || gen != 2 {
+		t.Fatalf("the gate patch and the same-shape publication still go out (D-113): traffic=%q generation=%d", traffic, gen)
+	}
+
+	// 두 번째 tick: 같은 입력, 실패 없음
+	if cms, err = e.Precheck(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Effects(ctx, in, d, cms, nil); err != nil {
+		t.Fatal(err)
+	}
+	replicas, ann, traffic, gen = state()
+	if !exists(&corev1.Service{}, analyticsName) || replicas != 3 || ann != "second-tick" || traffic != "false" || gen != 2 {
+		t.Fatalf("tick 2 must converge: analytics svc=%v writer replicas=%d reader svc q5=%q traffic=%q generation=%d",
+			exists(&corev1.Service{}, analyticsName), replicas, ann, traffic, gen)
+	}
+	if exists(&appsv1.Deployment{}, control.GroupName(cr.Name, oldG)) {
+		t.Fatal("tick 2 must delete the dropped group")
 	}
 }

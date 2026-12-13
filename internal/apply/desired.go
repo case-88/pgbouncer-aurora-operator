@@ -128,9 +128,24 @@ func SHA(b []byte) string {
 
 // PlanPublish 는 실제 key 와 후보를 비교해 쓸지 정한다. 번호는 control 이 정하고 apply 는 번호를 만들지 않는다(D-55).
 // current 는 그룹 ConfigMap 의 현행 key(contract.CurrentKey) 바이트다. nil 이면 "현행 없음" 이다.
+// pub.ReuseCurrent 면 이번 RenderInput 으로 렌더하지 않는다. 현행 key 의 내용에 desiredGeneration 과 applyMode 만 바꾼
+// 것이 후보다 — spec 이 거부된 tick 의 RESUME 이 거부된 설정을 함께 내보내지 않게 하기 위해서다(§5.11 5단계).
+// 그때 현행 key 가 없거나 해석할 수 없으면 이어 쓸 내용이 없으므로 쓰지 않는다.
 func PlanPublish(in RenderInput, g control.PgBouncerGroup, pub control.Publication, current []byte) (write bool, d contract.Desired, err error) {
 	if pub.Generation == 0 {
 		return false, contract.Desired{}, fmt.Errorf("%w: generation is 0", ErrGenerationConflict)
+	}
+	var cur contract.Desired
+	if pub.ReuseCurrent {
+		if current == nil {
+			return false, contract.Desired{}, nil
+		}
+		if cur, err = contract.Decode(current); err != nil {
+			return false, contract.Desired{}, nil
+		}
+		d = cur
+		d.DesiredGeneration, d.ApplyMode = pub.Generation, contract.ApplyMode(pub.Mode)
+		return comparePublish(cur, d)
 	}
 	d, err = Desired(in, g, pub, pub.Generation)
 	if err != nil {
@@ -139,15 +154,19 @@ func PlanPublish(in RenderInput, g control.PgBouncerGroup, pub control.Publicati
 	if current == nil {
 		return true, d, nil
 	}
-	cur, derr := contract.Decode(current)
-	if derr != nil {
+	if cur, err = contract.Decode(current); err != nil {
 		return true, d, nil // 깨진 현행 key 는 새 게시로 덮는다
 	}
+	return comparePublish(cur, d)
+}
+
+// comparePublish 는 해석한 현행 key 와 후보를 견준다. 내용이 같으면 쓰지 않고, 다른데 번호가 앞서지 않으면 충돌이다.
+func comparePublish(cur, d contract.Desired) (bool, contract.Desired, error) {
 	if SameContent(cur, d) {
 		return false, d, nil // 내용이 같으면 번호와 무관하게 쓰지 않는다
 	}
-	if pub.Generation <= cur.DesiredGeneration {
-		return false, d, fmt.Errorf("%w: key has %d, receipt fixed %d", ErrGenerationConflict, cur.DesiredGeneration, pub.Generation)
+	if d.DesiredGeneration <= cur.DesiredGeneration {
+		return false, d, fmt.Errorf("%w: key has %d, receipt fixed %d", ErrGenerationConflict, cur.DesiredGeneration, d.DesiredGeneration)
 	}
 	return true, d, nil
 }

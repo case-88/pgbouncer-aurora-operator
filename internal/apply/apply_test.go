@@ -106,8 +106,13 @@ func TestMergeRejects(t *testing.T) {
 	cr.Name = strings.Repeat("o", 50)
 	pb := &cr.Spec.PgBouncer
 	pb.Writer.DeploymentMetadata.Labels = map[string]string{"app.kubernetes.io/name": "x"}
-	pb.Volumes = []corev1.Volume{{Name: contract.VolumeSocket}}
-	pb.Sidecars = []corev1.Container{{Name: contract.ContainerAgent, VolumeMounts: []corev1.VolumeMount{{Name: "cache", MountPath: "/c"}}}}
+	pb.PodMetadata.Annotations = map[string]string{contract.AnnotationAck: `{"contractVersion":1,"appliedGeneration":9}`, "team": "db"}
+	pb.Reader.DeploymentMetadata.Annotations = map[string]string{AnnotationAgentHash: "x"}
+	pb.Volumes = []corev1.Volume{{Name: contract.VolumeSocket}, {Name: volumeAPIAccess},
+		{Name: "my-token", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{
+			{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Path: "token"}}}}}}}
+	pb.Sidecars = []corev1.Container{{Name: contract.ContainerAgent, VolumeMounts: []corev1.VolumeMount{
+		{Name: "cache", MountPath: "/c"}, {Name: volumeAPIAccess, MountPath: "/t"}}}}
 	pb.VolumeMounts = []corev1.VolumeMount{
 		{Name: "socket", MountPath: "/etc/pgbouncer/sub"},
 		{Name: "config", MountPath: "/etc/pgbouncer-extra"},
@@ -119,9 +124,14 @@ func TestMergeRejects(t *testing.T) {
 	_, rejects := Merge(cr)
 	want := []string{
 		"spec.pgbouncer.additionalReaders.averylongkeyname: resource name",
+		"spec.pgbouncer.podMetadata.annotations.pgbouncer-aurora.io/ack: operator-owned annotation",
+		"spec.pgbouncer.reader.deploymentMetadata.annotations.pgbouncer-aurora.io/agent-config-hash: operator-owned annotation",
 		"spec.pgbouncer.sidecars.agent: reserved container name",
 		"spec.pgbouncer.sidecars.agent.volumeMounts.cache: mounts undefined volume",
+		"spec.pgbouncer.sidecars.agent.volumeMounts.kube-api-access: agent-only volume",
 		"spec.pgbouncer.volumeMounts.socket: overlaps operator-owned path /etc/pgbouncer",
+		"spec.pgbouncer.volumes.kube-api-access: reserved volume name",
+		"spec.pgbouncer.volumes.my-token: service account token is reserved for the agent",
 		"spec.pgbouncer.volumes.socket: reserved volume name",
 		"spec.pgbouncer.writer.deploymentMetadata.labels.app.kubernetes.io/name: operator-owned label",
 		"spec.services.reader.nodePort: requires type NodePort or LoadBalancer",
@@ -139,8 +149,9 @@ func TestMergeRejects(t *testing.T) {
 		}
 	}
 	for _, r := range rejects {
-		if strings.Contains(r, "/etc/pgbouncer-extra") || strings.HasPrefix(r, "spec.pgbouncer.volumeMounts.config") {
-			t.Errorf("path prefix must not overlap: %q", r)
+		if strings.Contains(r, "/etc/pgbouncer-extra") || strings.HasPrefix(r, "spec.pgbouncer.volumeMounts.config") ||
+			strings.Contains(r, "annotations.team") {
+			t.Errorf("unexpected reject (path prefix overlap or user annotation): %q", r)
 		}
 	}
 	if !sort.StringsAreSorted(rejects) {
@@ -155,6 +166,31 @@ func TestMergeRejects(t *testing.T) {
 
 func testSecrets() agent.Secrets {
 	return agent.Secrets{AdminUser: "pgba_admin", AdminPassword: "a", StatsUser: "pgba_stats", StatsPassword: "s"}
+}
+
+// control 은 contract 를 import 하지 못한다(import guard). 두 패키지에 복제된 다섯 mode·두 role 문자열을 둘 다
+// import 하는 이 패키지에서 묶는다. 한쪽만 바뀌면 Desired 가 형 변환만 하므로 Encode 가 런타임에 게시를 거부한다.
+func TestControlEnumsMatchContract(t *testing.T) {
+	modes := []struct {
+		c control.Mode
+		w contract.ApplyMode
+	}{
+		{control.ModeReload, contract.ApplyReload},
+		{control.ModeReloadKill, contract.ApplyReloadKill},
+		{control.ModePauseReloadResume, contract.ApplyPauseReloadResume},
+		{control.ModePauseReloadKillResume, contract.ApplyPauseReloadKillResume},
+		{control.ModeResume, contract.ApplyResume},
+	}
+	for _, m := range modes {
+		if string(m.c) != string(m.w) || !contract.ApplyMode(m.c).Valid() || m.c.Pauses() != m.w.Pauses() || m.c.Kills() != m.w.Kills() {
+			t.Errorf("control mode %q and contract mode %q disagree", m.c, m.w)
+		}
+	}
+	for c, w := range map[control.Role]contract.Role{control.RoleWriter: contract.RoleWriter, control.RoleReader: contract.RoleReader} {
+		if string(c) != string(w) {
+			t.Errorf("control role %q and contract role %q disagree", c, w)
+		}
+	}
 }
 
 func TestDesiredThroughRender(t *testing.T) {
@@ -279,6 +315,48 @@ func TestSettingsDigestSurvivesWire(t *testing.T) {
 		}
 		if SettingsDigest(d) != SettingsDigest(back) {
 			t.Fatalf("%s: digest changed across the wire", g)
+		}
+	}
+}
+
+// spec 이 거부된 tick 의 RESUME(ReuseCurrent)은 이번 RenderInput 으로 렌더하지 않는다. 현행 key 의 내용에
+// desiredGeneration 과 applyMode 만 바꿔 쓰므로 거부된 설정이 writer key 로 나가지 않는다. 현행 key 가 없거나
+// 해석할 수 없으면 쓰지 않는다.
+func TestPlanPublishReuseCurrent(t *testing.T) {
+	in, _ := Merge(exampleCR(t))
+	paused := control.Publication{Generation: 4, Hosts: []string{"10.0.1.1"}, Port: 5432,
+		Mode: control.ModePauseReloadKillResume, ServerTLSMode: "require"}
+	cur, err := Desired(in, writerG, paused, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	curBytes, err := contract.Encode(cur)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 거부된 spec 이 렌더 입력에 들여온 값.
+	in.Groups[writerG].Config.Settings["max_client_conn"] = "rejected"
+	resume := control.Publication{Generation: 5, Hosts: []string{"10.0.1.1"}, Port: 5432,
+		Mode: control.ModeResume, ServerTLSMode: "require", ReuseCurrent: true}
+
+	write, d, err := PlanPublish(in, writerG, resume, curBytes)
+	if err != nil || !write || d.DesiredGeneration != 5 || d.ApplyMode != contract.ApplyMode(control.ModeResume) {
+		t.Fatalf("write=%v err=%v gen=%d mode=%s", write, err, d.DesiredGeneration, d.ApplyMode)
+	}
+	if d.Settings["max_client_conn"] != cur.Settings["max_client_conn"] || len(d.Settings) != len(cur.Settings) {
+		t.Fatalf("settings must stay as published: %v", d.Settings["max_client_conn"])
+	}
+
+	written, err := contract.Encode(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if write, _, err := PlanPublish(in, writerG, control.Publication{Generation: 6, Mode: control.ModeResume, ReuseCurrent: true}, written); write || err != nil {
+		t.Fatalf("an already resumed key must not be written again: write=%v err=%v", write, err)
+	}
+	for name, current := range map[string][]byte{"no current key": nil, "broken current key": []byte("{")} {
+		if write, _, err := PlanPublish(in, writerG, resume, current); write || err != nil {
+			t.Fatalf("%s: write=%v err=%v", name, write, err)
 		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -114,6 +115,8 @@ func (e Executor) upsertDeployment(ctx context.Context, in RenderInput, g contro
 	mergeInto(&next.Spec.Template.ObjectMeta, &want.Spec.Template.ObjectMeta)
 	ps, ws := &next.Spec.Template.Spec, &want.Spec.Template.Spec
 	ps.ServiceAccountName = ws.ServiceAccountName
+	ps.AutomountServiceAccountToken = ws.AutomountServiceAccountToken
+	ps.SecurityContext = ws.SecurityContext
 	ps.TerminationGracePeriodSeconds = ws.TerminationGracePeriodSeconds
 	ps.NodeSelector = ws.NodeSelector
 	ps.Affinity = ws.Affinity
@@ -176,8 +179,10 @@ func deploymentEqual(cur, want *appsv1.Deployment) bool {
 	}
 	cs, ws := &ct.Spec, &wt.Spec
 	if cs.ServiceAccountName != ws.ServiceAccountName ||
+		!equality.Semantic.DeepEqual(cs.AutomountServiceAccountToken, ws.AutomountServiceAccountToken) ||
+		!podSecurityContextEqual(cs.SecurityContext, ws.SecurityContext) ||
 		!equality.Semantic.DeepEqual(cs.TerminationGracePeriodSeconds, ws.TerminationGracePeriodSeconds) ||
-		!subset(ws.NodeSelector, cs.NodeSelector) ||
+		!maps.Equal(cs.NodeSelector, ws.NodeSelector) || // 정확 비교. 지운 key 도 수렴한다. nil 과 빈 map 은 같다
 		!equality.Semantic.DeepEqual(cs.Affinity, ws.Affinity) ||
 		!equality.Semantic.DeepEqual(cs.Tolerations, ws.Tolerations) {
 		return false
@@ -201,6 +206,19 @@ func deploymentEqual(cur, want *appsv1.Deployment) bool {
 		}
 	}
 	return true
+}
+
+// podSecurityContextEqual 은 API server 가 nil Pod securityContext 를 빈 구조체로 채우는 것(SetDefaults_PodSpec)을
+// 감안해 nil 과 빈 값을 같게 본다.
+func podSecurityContextEqual(a, b *corev1.PodSecurityContext) bool {
+	empty := &corev1.PodSecurityContext{}
+	if a == nil {
+		a = empty
+	}
+	if b == nil {
+		b = empty
+	}
+	return equality.Semantic.DeepEqual(a, b)
 }
 
 // containerEqual 은 API server 기본값(terminationMessagePath 등)을 보지 않고 우리가 적은 field 만 견준다.

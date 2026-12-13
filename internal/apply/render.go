@@ -23,6 +23,41 @@ const defaultServicePort = 6432
 // defaultReaderGroup 은 이름 없는 reader 그룹이다. 대표 reader Service 의 이름과 metadata label 이 이 그룹을 가리킨다.
 var defaultReaderGroup = control.PgBouncerGroup{Role: control.RoleReader}
 
+// volumeAPIAccess 는 Agent 두 container 에만 mount 하는 ServiceAccount token volume 이다. Pod 는 token 자동 mount 를
+// 끄므로 PgBouncer·사용자 container 에는 token 이 없다. Agent 는 이 이름을 모르고 표준 경로만 읽으므로
+// (rest.InClusterConfig) contract 가 아니라 이 패키지의 상수다.
+const volumeAPIAccess = "kube-api-access"
+
+// apiAccessDir 은 client-go 의 in-cluster 설정이 token·ca.crt·namespace 를 읽는 표준 경로다.
+const apiAccessDir = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+// apiAccessVolume 은 kubelet 이 자동 mount 하던 것과 같은 세 파일(token·ca.crt·namespace)을 투영한다.
+// token 은 kubelet 이 만료 전에 갈아 끼우고 client-go 가 파일을 다시 읽는다.
+func apiAccessVolume() corev1.Volume {
+	return corev1.Volume{Name: volumeAPIAccess, VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
+		DefaultMode: ptr.To(corev1.ProjectedVolumeSourceDefaultMode),
+		Sources: []corev1.VolumeProjection{
+			{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Path: "token", ExpirationSeconds: ptr.To[int64](3600)}},
+			{ConfigMap: &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "kube-root-ca.crt"},
+				Items: []corev1.KeyToPath{{Key: "ca.crt", Path: "ca.crt"}}}},
+			{DownwardAPI: &corev1.DownwardAPIProjection{Items: []corev1.DownwardAPIVolumeFile{
+				{Path: "namespace", FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.namespace"}}}}},
+		},
+	}}}
+}
+
+// agentSecurityContext 는 Agent 두 container 의 securityContext 다. operator 가 정하고 CR 로 바꿀 수 없다.
+// Pod Security Admission restricted 를 채운다. Agent 는 mount 한 volume 안에만 쓰므로 root filesystem 은 읽기 전용이다.
+func agentSecurityContext() *corev1.SecurityContext {
+	return &corev1.SecurityContext{
+		RunAsNonRoot:             ptr.To(true),
+		AllowPrivilegeEscalation: ptr.To(false),
+		ReadOnlyRootFilesystem:   ptr.To(true),
+		Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+		SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+	}
+}
+
 // Deployment 는 §5.12 Deployment 렌더 표의 최종 상태다. ownerReferences 는 Executor 가 쓰기 직전에 채운다.
 func Deployment(in RenderInput, g control.PgBouncerGroup, agentImage string) *appsv1.Deployment {
 	cr, gi := in.CR, in.Groups[g]
@@ -46,12 +81,13 @@ func Deployment(in RenderInput, g control.PgBouncerGroup, agentImage string) *ap
 		if spec.Secrets.User != "" {
 			m = append(m, corev1.VolumeMount{Name: contract.VolumeUserSecret, MountPath: contract.UserSecretDir, ReadOnly: true})
 		}
-		return m
+		return append(m, corev1.VolumeMount{Name: volumeAPIAccess, MountPath: apiAccessDir, ReadOnly: true})
 	}
 	agentContainer := func(name string, args []string) corev1.Container {
 		return corev1.Container{
 			Name: name, Image: agentImage, ImagePullPolicy: spec.Agent.ImagePullPolicy, Args: args,
 			Env: cloneEnv(agentEnv), VolumeMounts: agentMounts(), Resources: *spec.Agent.Resources.DeepCopy(),
+			SecurityContext: agentSecurityContext(),
 		}
 	}
 	initAgent := agentContainer(contract.ContainerAgentInit, []string{"--init"})
@@ -75,6 +111,7 @@ func Deployment(in RenderInput, g control.PgBouncerGroup, agentImage string) *ap
 		Ports:   []corev1.ContainerPort{{Name: "pgbouncer", ContainerPort: int32(gi.ListenPort), Protocol: corev1.ProtocolTCP}},
 		Env:     cloneEnv(w.Env), Resources: *w.Resources.DeepCopy(),
 		LivenessProbe: w.LivenessProbe.DeepCopy(), ReadinessProbe: readiness, StartupProbe: w.StartupProbe.DeepCopy(),
+		SecurityContext: w.SecurityContext.DeepCopy(),
 		VolumeMounts: append([]corev1.VolumeMount{
 			{Name: contract.VolumeConfig, MountPath: contract.ConfigDir, ReadOnly: true},
 			{Name: contract.VolumeSocket, MountPath: gi.SocketDir},
@@ -90,6 +127,7 @@ func Deployment(in RenderInput, g control.PgBouncerGroup, agentImage string) *ap
 		volumes = append(volumes, corev1.Volume{Name: contract.VolumeUserSecret, VolumeSource: corev1.VolumeSource{
 			Secret: &corev1.SecretVolumeSource{SecretName: spec.Secrets.User, Optional: ptr.To(true), DefaultMode: ptr.To(secretDefaultMode)}}})
 	}
+	volumes = append(volumes, apiAccessVolume())
 	for i := range w.Volumes {
 		volumes = append(volumes, *w.Volumes[i].DeepCopy())
 	}
@@ -148,6 +186,8 @@ func Deployment(in RenderInput, g control.PgBouncerGroup, agentImage string) *ap
 				},
 				Spec: corev1.PodSpec{
 					ServiceAccountName:            contract.AgentServiceAccount,
+					AutomountServiceAccountToken:  ptr.To(false), // token 은 Agent 두 container 에만 volumeAPIAccess 로 준다
+					SecurityContext:               w.PodSecurityContext.DeepCopy(),
 					TerminationGracePeriodSeconds: grace,
 					NodeSelector:                  maps.Clone(w.NodeSelector),
 					Affinity:                      AffinityFor(w.Affinity, zoneNodeLabel(in), gi.Zone).DeepCopy(),
@@ -180,6 +220,7 @@ type agentHashInput struct {
 	LivenessProbe   *corev1.Probe               `json:"livenessProbe"`
 	ReadinessProbe  *corev1.Probe               `json:"readinessProbe"`
 	StartupProbe    *corev1.Probe               `json:"startupProbe"`
+	SecurityContext *corev1.SecurityContext     `json:"securityContext"`
 }
 
 // agentHash 는 두 Agent container 의 구성을 JSON 으로 직렬화한 SHA-256 의 앞 8바이트다.
@@ -187,7 +228,7 @@ func agentHash(cs ...corev1.Container) string {
 	in := make([]agentHashInput, len(cs))
 	for i, c := range cs {
 		in[i] = agentHashInput{c.Image, c.ImagePullPolicy, c.Command, c.Args, c.Env, c.VolumeMounts, c.Resources,
-			c.LivenessProbe, c.ReadinessProbe, c.StartupProbe}
+			c.LivenessProbe, c.ReadinessProbe, c.StartupProbe, c.SecurityContext}
 	}
 	b, _ := json.Marshal(in)
 	sum := sha256.Sum256(b)

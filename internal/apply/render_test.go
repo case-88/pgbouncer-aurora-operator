@@ -2,6 +2,7 @@ package apply
 
 import (
 	"context"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -45,7 +46,7 @@ func TestDeploymentRender(t *testing.T) {
 	if strings.Join(initC.Args, " ") != "--init" || len(side.Args) != 0 || initC.Image != "agent:v1" || side.Image != "agent:v1" {
 		t.Fatalf("agent containers: %+v / %+v", initC, side)
 	}
-	if len(initC.Env) != 7 || len(initC.VolumeMounts) != 3 || len(ps.Volumes) != 3 {
+	if len(initC.Env) != 7 || len(initC.VolumeMounts) != 4 || len(ps.Volumes) != 4 {
 		t.Fatalf("env=%d mounts=%d volumes=%d (user secret empty)", len(initC.Env), len(initC.VolumeMounts), len(ps.Volumes))
 	}
 	if !ps.Containers[0].VolumeMounts[0].ReadOnly || initC.VolumeMounts[0].ReadOnly {
@@ -68,7 +69,7 @@ func TestDeploymentRender(t *testing.T) {
 	cr.Spec.Secrets.User = "orders-user"
 	in, _ = Merge(cr)
 	withUser := Deployment(in, writerG, "agent:v1")
-	if v := withUser.Spec.Template.Spec.Volumes; len(v) != 4 || v[3].Secret.SecretName != "orders-user" || !*v[3].Secret.Optional {
+	if v := withUser.Spec.Template.Spec.Volumes; len(v) != 5 || v[3].Secret.SecretName != "orders-user" || !*v[3].Secret.Optional {
 		t.Fatalf("user secret volume = %+v", v)
 	}
 	hash := func(x *appsv1.Deployment) string { return x.Spec.Template.Annotations[AnnotationAgentHash] }
@@ -80,6 +81,65 @@ func TestDeploymentRender(t *testing.T) {
 	}
 	if hash(Deployment(in, writerG, "agent:v1")) != hash(withUser) {
 		t.Fatal("same input must render the same hash")
+	}
+}
+
+// ServiceAccount token 은 Agent 두 container 에만 들어가고(A6), Agent 는 operator 가 정한 securityContext 를,
+// PgBouncer container 와 Pod 는 CR 의 securityContext 를 받는다(A7).
+func TestDeploymentRenderSecurity(t *testing.T) {
+	cr := exampleCR(t)
+	podSC := &corev1.PodSecurityContext{RunAsNonRoot: ptr.To(true), FSGroup: ptr.To[int64](70)}
+	pgbSC := &corev1.SecurityContext{RunAsUser: ptr.To[int64](70), ReadOnlyRootFilesystem: ptr.To(true)}
+	cr.Spec.PgBouncer.PodSecurityContext, cr.Spec.PgBouncer.SecurityContext = podSC, pgbSC
+	cr.Spec.PgBouncer.Sidecars = []corev1.Container{{Name: "exporter", Image: "x"}}
+	in, rejects := Merge(cr)
+	if len(rejects) != 0 {
+		t.Fatal(rejects)
+	}
+	ps := Deployment(in, readerG, "agent:v1").Spec.Template.Spec
+	if ps.AutomountServiceAccountToken == nil || *ps.AutomountServiceAccountToken {
+		t.Fatal("the pod must not automount the service account token")
+	}
+	if !equality.Semantic.DeepEqual(ps.SecurityContext, podSC) {
+		t.Fatalf("pod securityContext = %+v", ps.SecurityContext)
+	}
+	tokenMount := func(c corev1.Container) *corev1.VolumeMount {
+		for i := range c.VolumeMounts {
+			if c.VolumeMounts[i].Name == volumeAPIAccess {
+				return &c.VolumeMounts[i]
+			}
+		}
+		return nil
+	}
+	for _, c := range []corev1.Container{ps.InitContainers[0], ps.Containers[1]} {
+		m := tokenMount(c)
+		if m == nil || m.MountPath != "/var/run/secrets/kubernetes.io/serviceaccount" || !m.ReadOnly {
+			t.Errorf("%s token mount = %+v", c.Name, m)
+		}
+		sc := c.SecurityContext
+		if sc == nil || !*sc.RunAsNonRoot || *sc.AllowPrivilegeEscalation || !*sc.ReadOnlyRootFilesystem ||
+			len(sc.Capabilities.Drop) != 1 || sc.Capabilities.Drop[0] != "ALL" || sc.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
+			t.Errorf("%s securityContext = %+v", c.Name, sc)
+		}
+	}
+	for _, c := range []corev1.Container{ps.Containers[0], ps.Containers[2]} {
+		if tokenMount(c) != nil {
+			t.Errorf("%s must not get the service account token", c.Name)
+		}
+	}
+	if !equality.Semantic.DeepEqual(ps.Containers[0].SecurityContext, pgbSC) || ps.Containers[2].SecurityContext != nil {
+		t.Fatalf("pgbouncer securityContext = %+v, sidecar = %+v", ps.Containers[0].SecurityContext, ps.Containers[2].SecurityContext)
+	}
+	var token *corev1.Volume
+	for i := range ps.Volumes {
+		if ps.Volumes[i].Name == volumeAPIAccess {
+			token = &ps.Volumes[i]
+		}
+	}
+	if token == nil || token.Projected == nil || len(token.Projected.Sources) != 3 ||
+		token.Projected.Sources[0].ServiceAccountToken == nil || token.Projected.Sources[1].ConfigMap.Name != "kube-root-ca.crt" ||
+		token.Projected.Sources[2].DownwardAPI.Items[0].FieldRef.FieldPath != "metadata.namespace" {
+		t.Fatalf("token volume = %+v", token)
 	}
 }
 
@@ -293,6 +353,34 @@ func TestDeploymentEqualSeesUserChanges(t *testing.T) {
 		t.Fatal("a container field set in the CR must converge")
 	}
 
+	// Pod 수준 field 도 본다: token 자동 mount, Pod securityContext, 지운 nodeSelector key(정확 비교).
+	podLevel := map[string]func(s *corev1.PodSpec){
+		"automountServiceAccountToken": func(s *corev1.PodSpec) { s.AutomountServiceAccountToken = nil },
+		"podSecurityContext":           func(s *corev1.PodSpec) { s.SecurityContext = &corev1.PodSecurityContext{RunAsUser: ptr.To[int64](0)} },
+		"removed nodeSelector key": func(s *corev1.PodSpec) {
+			s.NodeSelector = maps.Clone(s.NodeSelector)
+			if s.NodeSelector == nil {
+				s.NodeSelector = map[string]string{}
+			}
+			s.NodeSelector["pool"] = "removed-from-cr"
+		},
+	}
+	for name, set := range podLevel {
+		cur := base.DeepCopy()
+		set(&cur.Spec.Template.Spec)
+		if deploymentEqual(cur, base) {
+			t.Errorf("%s: the deployment must converge to the render", name)
+		}
+	}
+	// API server 는 nil Pod securityContext 를 빈 구조체로 채운다. nil 과 빈 nodeSelector 도 같다.
+	want = base.DeepCopy()
+	want.Spec.Template.Spec.SecurityContext, want.Spec.Template.Spec.NodeSelector = nil, nil
+	cur = want.DeepCopy()
+	cur.Spec.Template.Spec.SecurityContext, cur.Spec.Template.Spec.NodeSelector = &corev1.PodSecurityContext{}, map[string]string{}
+	if !deploymentEqual(cur, want) {
+		t.Fatal("nil and empty pod securityContext/nodeSelector must compare equal")
+	}
+
 	// 지운 경우: 실제 객체에는 남아 있고 렌더에서는 빠진 field 도 수렴해야 한다.
 	removed := map[string]func(c *corev1.Container){
 		"resources": func(c *corev1.Container) {
@@ -321,6 +409,11 @@ func TestDeploymentEqualSeesUserChanges(t *testing.T) {
 func TestDeploymentEqualAgainstAPIServerDefaults(t *testing.T) {
 	ctx := context.Background()
 	cr := createCR(t)
+	// CR 의 securityContext 두 field 도 서버 기본값과 어긋나지 않아야 한다.
+	cr.Spec.PgBouncer.PodSecurityContext = &corev1.PodSecurityContext{RunAsNonRoot: ptr.To(true), RunAsUser: ptr.To[int64](70),
+		FSGroup: ptr.To[int64](70), SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}}
+	cr.Spec.PgBouncer.SecurityContext = &corev1.SecurityContext{AllowPrivilegeEscalation: ptr.To(false),
+		Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}}
 	in, _ := Merge(cr)
 	want := Deployment(in, writerG, "repo/agent:latest@sha256:0000000000000000000000000000000000000000000000000000000000000000")
 	spec := &want.Spec.Template.Spec

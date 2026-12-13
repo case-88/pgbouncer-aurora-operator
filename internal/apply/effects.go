@@ -22,6 +22,8 @@ import (
 // patchTraffic 은 살아 있는 Pod 의 traffic label 만 판정대로 맞춘다(Effects 3번). 판정은 하지 않는다.
 // Deployment template 은 건드리지 않는다 — template 은 언제나 "true" 이고 ReplicaSet selector 에는 이 key 가 없다.
 // 소유 확인은 controller ReplicaSet 이름이 그룹 이름으로 시작하는지다(§5.12). UID 증명은 회수의 몫이다.
+// patch 는 읽은 resourceVersion 을 조건으로 건다. 그사이 Pod 가 바뀌었으면(새 리더의 판정 포함) 409 로 그 tick 을
+// 끝내고 다음 tick 이 새 값을 읽어 다시 판단한다. 낡은 판단이 남의 새 쓰기를 덮지 않는다.
 func (e Executor) patchTraffic(ctx context.Context, in RenderInput, traffic map[control.PgBouncerGroup]bool) error {
 	for _, g := range control.SortedGroups(traffic) {
 		if g.Role != control.RoleReader {
@@ -45,7 +47,7 @@ func (e Executor) patchTraffic(ctx context.Context, in RenderInput, traffic map[
 			}
 			before := p.DeepCopy()
 			p.Labels[LabelTraffic] = want
-			if err := e.Client.Patch(ctx, p, client.MergeFrom(before)); err != nil && !apierrors.IsNotFound(err) {
+			if err := e.Client.Patch(ctx, p, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil && !apierrors.IsNotFound(err) {
 				return fmt.Errorf("patch traffic %s/%s: %w", p.Namespace, p.Name, err)
 			}
 		}

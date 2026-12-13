@@ -12,6 +12,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
@@ -127,6 +128,48 @@ func TestTrafficPatchesOnlyLivePods(t *testing.T) {
 	_ = k8s.Get(ctx, client.ObjectKeyFromObject(dying), dying)
 	dying.Finalizers = nil
 	_ = k8s.Update(ctx, dying)
+}
+
+// traffic patch 는 읽은 resourceVersion 을 조건으로 건다. 읽은 뒤 다른 주체(예: 새 리더)가 Pod 를 바꿨으면 덮지 않고
+// 409 로 그 tick 을 끝내며, 다음 tick 이 새 값을 읽어 다시 맞춘다.
+func TestTrafficPatchIsConditional(t *testing.T) {
+	ctx := context.Background()
+	cr := createCR(t)
+	in, _ := Merge(cr)
+	e := Executor{Client: k8s, Clock: clocktest.New(time.Now())}
+	converge(t, e, in, writerG, readerG)
+	p := replicaSetPod(t, cr, readerG, "orders-reader-abc-1")
+
+	raced := false
+	racing := interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, o client.Object, patch client.Patch, opts ...client.PatchOption) error {
+		if !raced {
+			raced = true
+			var cur corev1.Pod
+			if err := c.Get(ctx, client.ObjectKeyFromObject(o), &cur); err != nil {
+				return err
+			}
+			cur.Annotations = map[string]string{"written-by": "new-leader"}
+			if err := c.Update(ctx, &cur); err != nil {
+				return err
+			}
+		}
+		return c.Patch(ctx, o, patch, opts...)
+	}}
+	stale := Executor{Client: interceptor.NewClient(k8s, racing), Clock: e.Clock}
+	gate := control.Decision{Traffic: map[control.PgBouncerGroup]bool{readerG: false}}
+	err := stale.Effects(ctx, in, gate, nil, nil)
+	var got corev1.Pod
+	_ = k8s.Get(ctx, client.ObjectKeyFromObject(p), &got)
+	if !apierrors.IsConflict(err) || got.Labels[LabelTraffic] != "true" {
+		t.Fatalf("a patch from a stale read must be refused: err=%v traffic=%q", err, got.Labels[LabelTraffic])
+	}
+	if err := e.Effects(ctx, in, gate, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = k8s.Get(ctx, client.ObjectKeyFromObject(p), &got)
+	if got.Labels[LabelTraffic] != "false" || got.Annotations["written-by"] != "new-leader" {
+		t.Fatalf("the next tick must converge on the fresh pod: labels=%v annotations=%v", got.Labels, got.Annotations)
+	}
 }
 
 func TestDeleteGroupOnlyWhenSpecDropsIt(t *testing.T) {

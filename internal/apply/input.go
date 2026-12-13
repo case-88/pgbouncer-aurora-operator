@@ -72,7 +72,7 @@ var operatorLabelKeys = map[string]bool{
 }
 
 var (
-	reservedVolumes    = []string{contract.VolumeConfig, contract.VolumeManagerSecret, contract.VolumeUserSecret, contract.VolumeSocket}
+	reservedVolumes    = []string{contract.VolumeConfig, contract.VolumeManagerSecret, contract.VolumeUserSecret, contract.VolumeSocket, volumeAPIAccess}
 	reservedContainers = []string{contract.ContainerPgBouncer, contract.ContainerAgent, contract.ContainerAgentInit}
 )
 
@@ -286,8 +286,7 @@ func mergeMap(base, over map[string]string) map[string]string {
 
 // checkWorkload 는 공통 WorkloadSpec 에만 있는 field(volumes·sidecars·mount·strategy)와 override 와 겹치는 field 를 본다.
 func checkWorkload(rj *rejects, prefix string, w *v1alpha1.WorkloadSpec) {
-	checkLabels(rj, prefix+".deploymentMetadata.labels", w.DeploymentMetadata.Labels)
-	checkLabels(rj, prefix+".podMetadata.labels", w.PodMetadata.Labels)
+	checkMetadata(rj, prefix, w.DeploymentMetadata, w.PodMetadata)
 	if w.Replicas != nil && *w.Replicas < 1 {
 		rj.add(prefix+".replicas", "must be at least 1")
 	}
@@ -303,6 +302,14 @@ func checkWorkload(rj *rejects, prefix string, w *v1alpha1.WorkloadSpec) {
 	for _, v := range w.Volumes {
 		if isReserved(reservedVolumes, v.Name) {
 			rj.add(prefix+".volumes."+v.Name, "reserved volume name")
+		}
+		if v.Projected != nil {
+			for _, s := range v.Projected.Sources {
+				if s.ServiceAccountToken != nil {
+					// 이 Pod 의 ServiceAccount 는 Agent 의 것이다. 사용자 volume 으로 token 을 투영하면 Agent 권한이 다른 container 로 샌다.
+					rj.add(prefix+".volumes."+v.Name, "service account token is reserved for the agent")
+				}
+			}
 		}
 		defined[v.Name] = true
 	}
@@ -322,18 +329,35 @@ func checkWorkload(rj *rejects, prefix string, w *v1alpha1.WorkloadSpec) {
 }
 
 func checkOverride(rj *rejects, prefix string, o *v1alpha1.WorkloadOverrideSpec) {
-	checkLabels(rj, prefix+".deploymentMetadata.labels", o.DeploymentMetadata.Labels)
-	checkLabels(rj, prefix+".podMetadata.labels", o.PodMetadata.Labels)
+	checkMetadata(rj, prefix, o.DeploymentMetadata, o.PodMetadata)
 	if o.Replicas != nil && *o.Replicas < 1 {
 		rj.add(prefix+".replicas", "must be at least 1")
 	}
 	checkPDB(rj, prefix+".podDisruptionBudget", o.PodDisruptionBudget)
 }
 
+func checkMetadata(rj *rejects, prefix string, deployment, pod v1alpha1.TemplateMetadataSpec) {
+	checkLabels(rj, prefix+".deploymentMetadata.labels", deployment.Labels)
+	checkLabels(rj, prefix+".podMetadata.labels", pod.Labels)
+	checkAnnotations(rj, prefix+".deploymentMetadata.annotations", deployment.Annotations)
+	checkAnnotations(rj, prefix+".podMetadata.annotations", pod.Annotations)
+}
+
 func checkLabels(rj *rejects, prefix string, labels map[string]string) {
 	for k := range labels {
 		if operatorLabelKeys[k] || strings.HasPrefix(k, LabelPrefix) {
 			rj.add(prefix+"."+k, "operator-owned label")
+		}
+	}
+}
+
+// checkAnnotations 는 pgbouncer-aurora.io/ 접두사 annotation 을 거부한다. Agent 가 쓰는 ack·state·stats 와
+// AnnotationAgentHash 가 이 자리다. 사용자가 podMetadata 로 ack 를 미리 심으면 새 Pod 가 아무것도 적용하기 전에
+// 수렴으로 읽힌다.
+func checkAnnotations(rj *rejects, prefix string, annotations map[string]string) {
+	for k := range annotations {
+		if strings.HasPrefix(k, LabelPrefix) {
+			rj.add(prefix+"."+k, "operator-owned annotation")
 		}
 	}
 }
@@ -353,7 +377,11 @@ func checkPDB(rj *rejects, p string, pdb *v1alpha1.PodDisruptionBudgetSpec) {
 
 func checkMountsDefined(rj *rejects, prefix string, mounts []corev1.VolumeMount, defined map[string]bool) {
 	for _, m := range mounts {
-		if !defined[m.Name] {
+		switch {
+		case m.Name == volumeAPIAccess:
+			// token 을 Agent 밖으로 내보내지 않는다. Pod 의 ServiceAccount 가 Agent 의 것이라 사용자 container 에 줄 token 은 없다.
+			rj.add(prefix+m.Name, "agent-only volume")
+		case !defined[m.Name]:
 			rj.add(prefix+m.Name, "mounts undefined volume")
 		}
 	}
