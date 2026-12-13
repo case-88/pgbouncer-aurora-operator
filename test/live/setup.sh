@@ -160,20 +160,31 @@ if "${KCTL[@]}" get secret "$MANAGER_SECRET" -n "$NAMESPACE" >/dev/null 2>&1; th
   ok "$MANAGER_SECRET 이미 있다"
 else
   info "$MANAGER_SECRET 이 없다. 값은 화면에 찍히지 않는다"
-  printf '       DB username: '; read -r DBU
-  printf '       DB password: '; read -rs DBP; echo
+  # key 넷은 contract/pod.go 의 SecretKey* 와 같다. admin_* 는 manager 의 Aurora 관측 계정이자
+  # PgBouncer admin console 계정이고, stats_* 는 PgBouncer stats 계정이다.
+  printf '       DB admin username: '; read -r DBU
+  printf '       DB admin password: '; read -rs DBP; echo
+  printf '       PgBouncer stats username: '; read -r STU
+  printf '       PgBouncer stats password: '; read -rs STP; echo
   "${KCTL[@]}" create secret generic "$MANAGER_SECRET" -n "$NAMESPACE" \
-      --from-literal=username="$DBU" --from-literal=password="$DBP" >/dev/null
-  unset DBP
+      --from-literal=admin_username="$DBU" --from-literal=admin_password="$DBP" \
+      --from-literal=stats_username="$STU" --from-literal=stats_password="$STP" >/dev/null
+  unset DBP STP
   ok "$MANAGER_SECRET 생성"
 fi
+# 이미 있던 Secret 이 옛 key(username/password)로 만들어졌으면 Agent 가 기동하지 못한다. key 만 확인한다.
+KEYS=$("${KCTL[@]}" get secret "$MANAGER_SECRET" -n "$NAMESPACE" -o go-template='{{range $k, $v := .data}}{{$k}} {{end}}' 2>/dev/null)
+for k in admin_username admin_password stats_username stats_password; do
+  case " $KEYS " in *" $k "*) ;; *) die "$MANAGER_SECRET 에 $k 가 없다" "kubectl --context $MK_PROFILE -n $NAMESPACE delete secret $MANAGER_SECRET 후 다시 setup" ;; esac
+done
+ok "$MANAGER_SECRET key 넷 확인"
 if "${KCTL[@]}" get secret "$USERLIST_SECRET" -n "$NAMESPACE" >/dev/null 2>&1; then
   ok "$USERLIST_SECRET 이미 있다"
 else
-  info "$USERLIST_SECRET 이 없다 — PgBouncer userlist.txt 파일이 필요하다"
+  info "$USERLIST_SECRET 이 없다. 없으면 userlist 에 manager 계정만 실린다(선택)"
+  info "앱 사용자를 넣으려면:"
   info "kubectl --context $MK_PROFILE create secret generic $USERLIST_SECRET -n $NAMESPACE \\"
   info "  --from-file=userlist.txt=<경로>"
-  bad "건너뛴다. e2e 를 돌리기 전에 만들어야 한다"
 fi
 
 # ── 9. 이미지 ─────────────────────────────────────────────────────────────
