@@ -26,6 +26,10 @@ type bgEnv struct {
 	unsupported bool
 	// rdsRound 가 있으면 RDS 성공 회차를 이것으로 바꾼다.
 	rdsRound *observation.RDSRound
+	// dupTargetIP: 인계 뒤 source 이름 둘이 같은 green IP 로 resolve 된다.
+	dupTargetIP bool
+	// nameUnknown: source 이름 좌표 probe 가 아직 없다(Known=false).
+	nameUnknown bool
 }
 
 func (e *bgEnv) gip(i int) string {
@@ -75,6 +79,9 @@ func (e *bgEnv) snapshot() Snapshot {
 		ip := blueIP(i)
 		if e.handedOver && i < len(e.green) {
 			ip = greenIP(i)
+			if e.dupTargetIP {
+				ip = greenIP(0)
+			}
 		}
 		cur.MemberIPs[host(id)] = observation.MemberIP{Address: ip}
 	}
@@ -112,6 +119,9 @@ func (e *bgEnv) snapshot() Snapshot {
 	for i, id := range blue {
 		ro := i > 0 || e.blueLocked
 		probe(observation.LaneSource, id, observation.CoordinateIP, blueIP(i), id, id, ro)
+		if e.nameUnknown {
+			continue
+		}
 		if e.handedOver && i < len(e.green) {
 			// settle 투영: 표준 이름이 green member 에 닿는다.
 			probe(observation.LaneSource, id, observation.CoordinateName, host(id), e.green[i], e.green[i], i > 0 || !e.greenWritable)
@@ -592,5 +602,106 @@ func TestBlueGreenCursorWithoutPayload(t *testing.T) {
 	d := Decide(e.snapshot())
 	if c := d.Status.Transition; c == nil || c.Phase != PhaseConfirm {
 		t.Fatalf("cursor without payload: %+v", c)
+	}
+}
+
+// twoWayToResumeDone 은 두방 전환을 Resume/Done 까지 진행한다.
+func twoWayToResumeDone(t *testing.T, e *bgEnv) {
+	t.Helper()
+	twoWayToSwitchDone(t, e)
+	e.greenWritable = true
+	e.step(t, true)
+	if d := e.step(t, true); phaseOf(d) != "Resume/Done" {
+		t.Fatalf("setup: %s", phaseOf(d))
+	}
+}
+
+// source 이름 둘이 같은 target IP 를 가리키면 짝을 지을 수 없다. 인계하지 않고 머문다(5.11b:910).
+func TestBlueGreenDuplicateTargetIPBlocksHandover(t *testing.T) {
+	e := newBG()
+	twoWayToResumeDone(t, e)
+	e.handedOver, e.dupTargetIP = true, true
+	for i := 0; i < 3; i++ {
+		if d := e.step(t, true); phaseOf(d) != "Resume/Done" || d.Status.Transition.Exit != "" {
+			t.Fatalf("ambiguous handover must hold: %s exit=%q", phaseOf(d), d.Status.Transition.Exit)
+		}
+	}
+}
+
+// source 이름 좌표를 아직 모르면 Settle 로 가지 않고 실패로 세지도 않는다(5.11b:911).
+func TestBlueGreenUnknownNameCoordinateWaits(t *testing.T) {
+	e := newBG()
+	twoWayToResumeDone(t, e)
+	e.handedOver, e.nameUnknown = true, true
+	for i := 0; i < 3; i++ {
+		if d := e.step(t, true); phaseOf(d) != "Resume/Done" || d.Status.Transition.Exit != "" {
+			t.Fatalf("unknown name coordinate must wait: %s exit=%q", phaseOf(d), d.Status.Transition.Exit)
+		}
+	}
+	e.nameUnknown = false
+	if d := e.step(t, true); phaseOf(d) != "Settle/Started" {
+		t.Fatalf("known coordinate hands over: %s", phaseOf(d))
+	}
+}
+
+// newBGGroups 는 기본 reader 그룹에 추가 reader 그룹을 더한 전환 세상이다.
+func newBGGroups(names ...string) *bgEnv {
+	e := newBG()
+	for _, n := range names {
+		g := PgBouncerGroup{Role: RoleReader, Name: n}
+		e.w.groups = append(e.w.groups, ReaderGroupOptions{Name: n})
+		e.w.published[g] = &PublishedFacts{Generation: 1, Hosts: []string{host("orders-2"), host("orders-3")}, Port: 5432, Mode: ModeReload, SettingsDigest: "d"}
+		e.w.acked[g] = 1
+	}
+	return e
+}
+
+// reader 그룹이 셋이어도 그룹마다 target IP 와 표준 이름을 게시하고 끝까지 간다(5.11b:916).
+func TestBlueGreenThreeReaderGroups(t *testing.T) {
+	e := newBGGroups("analytics", "batch")
+	groups := []PgBouncerGroup{defaultReaderGroup, {Role: RoleReader, Name: "analytics"}, {Role: RoleReader, Name: "batch"}, writerGroup}
+	twoWayToSwitchDone(t, e)
+	for _, g := range groups {
+		if r, ok := e.w.transition.BlueGreen.TargetIPPublished[g]; !ok || len(r.Hosts) == 0 {
+			t.Fatalf("group %s must get a target IP receipt: %+v", g, e.w.transition.BlueGreen.TargetIPPublished)
+		}
+	}
+	e.greenWritable = true
+	e.step(t, true)
+	e.step(t, true)
+	e.handedOver = true
+	d := e.step(t, true)
+	if phaseOf(d) != "Settle/Started" {
+		t.Fatalf("settle: %s", phaseOf(d))
+	}
+	for _, g := range groups {
+		p, ok := d.Publish[g]
+		if !ok || p.ServerTLSMode != "" || p.Hosts[0] == greenIP(0) || p.Hosts[0] == greenIP(1) {
+			t.Fatalf("group %s must get its canonical names: %+v", g, p)
+		}
+	}
+	e.status = observation.SwitchCompleted
+	if d = e.step(t, true); phaseOf(d) != "Settle/Done" || d.Status.Transition.Exit != ExitNormal {
+		t.Fatalf("three groups finish: %s exit=%q", phaseOf(d), d.Status.Transition.Exit)
+	}
+}
+
+// 그룹 하나의 Ack 가 늦으면 지금 단계 표대로 전환 전체가 그 단계에 머문다(5.11b:585-586). 만료가 상한이다.
+func TestBlueGreenSlowGroupHoldsTheStep(t *testing.T) {
+	e := newBGGroups("analytics")
+	slow := PgBouncerGroup{Role: RoleReader, Name: "analytics"}
+	twoWayToSwitchDone(t, e)
+	e.greenWritable = true
+	d := e.step(t, true) // Resume/Started
+	e.w.acked[slow] = 0
+	for g, p := range d.Publish {
+		if g != slow {
+			e.w.acked[g] = p.Generation
+		}
+	}
+	e.w.transition, e.collect = d.Status.Transition, d.Status.Collect
+	d = Decide(e.snapshot())
+	if phaseOf(d) != "Resume/Started" {
+		t.Fatalf("a slow group holds the step: %s", phaseOf(d))
 	}
 }
