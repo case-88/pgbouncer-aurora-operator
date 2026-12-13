@@ -1,0 +1,648 @@
+package control
+
+import (
+	"sort"
+	"time"
+
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observation"
+)
+
+// writerChangeTimeout 은 Switch/Done 의 Since 부터 이전 writer 의 복귀를 기다리는 내부 상수다.
+// CR field 도 process flag 도 아니다. 1차 설계가 일반 failover 창을 30초로 고정했다.
+const writerChangeTimeout = 30 * time.Second
+
+var (
+	writerGroup        = PgBouncerGroup{Role: RoleWriter}
+	defaultReaderGroup = PgBouncerGroup{Role: RoleReader}
+)
+
+func readerOptions(o Options, g PgBouncerGroup) (ReaderGroupOptions, bool) {
+	if g.Role != RoleReader {
+		return ReaderGroupOptions{}, false
+	}
+	for _, rg := range o.ReaderGroups {
+		if rg.Name == g.Name {
+			return rg, true
+		}
+	}
+	return ReaderGroupOptions{}, false
+}
+
+// selectMembers 는 그룹 하나의 후보 server_id 목록이다(4.2).
+// 현재 writer 를 빼고, zone 이 있으면 그 AZ 의 멤버만 남기고, include 교집합과 exclude 차집합을 적용한다.
+// 아직 health gate 를 지나지 않았다. ok=false 는 zone 을 쓴 그룹인데 RDS AZ 자료가 없다는 뜻이고,
+// 그때 호출한 쪽은 그 그룹의 목록을 새로 만들지 않는다(D-90). 처음 보는 멤버의 Refresh 하한은 zoneRefresh 가 낸다.
+func selectMembers(t Tick, g PgBouncerGroup) (ids []string, ok bool) {
+	ev := t.Evidence
+	rg, found := readerOptions(t.Options, g)
+	if !found || ev.SourceCurrent == nil {
+		return nil, false
+	}
+	if rg.Zone != "" && len(ev.MemberZones) == 0 {
+		return nil, false
+	}
+	var include map[string]bool
+	if len(rg.Include) > 0 {
+		include = make(map[string]bool, len(rg.Include))
+		for _, n := range rg.Include {
+			include[n] = true
+		}
+	}
+	exclude := make(map[string]bool, len(rg.Exclude))
+	for _, n := range rg.Exclude {
+		exclude[n] = true
+	}
+	readers := ev.SourceCurrent.Topology.Readers
+	ids = make([]string, 0, len(readers))
+	for _, id := range readers {
+		if id == ev.Writer {
+			continue
+		}
+		if rg.Zone != "" && ev.MemberZones[id] != rg.Zone {
+			continue
+		}
+		if include != nil && !include[id] {
+			continue
+		}
+		if exclude[id] {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids, true
+}
+
+// zoneRefresh 는 zone 을 쓴 그룹이 있을 때 AZ 를 모르는 처음 보는 멤버의 RDS 회차 하한이다(4.3).
+// 하한 뒤에 시작한 성공 회차가 이미 있으면 같은 요청을 반복하지 않는다. 없으면 zero 다.
+func zoneRefresh(t Tick) time.Time {
+	ev := t.Evidence
+	usesZone := false
+	for _, rg := range t.Options.ReaderGroups {
+		if rg.Zone != "" {
+			usesZone = true
+			break
+		}
+	}
+	if !usesZone || ev.SourceCurrent == nil {
+		return time.Time{}
+	}
+	var after time.Time
+	for _, id := range ev.SourceCurrent.Topology.Readers {
+		if id == ev.Writer || ev.MemberZones[id] != "" {
+			continue
+		}
+		seen, ok := ev.FirstSeen[id]
+		if !ok || seen.IsZero() {
+			continue
+		}
+		if ev.RDSSuccess != nil && ev.RDSSuccess.StartedAt.After(seen) {
+			continue // 하한 뒤의 성공 회차가 답했다. 다시 당기지 않는다
+		}
+		if seen.After(after) {
+			after = seen
+		}
+	}
+	return after
+}
+
+func inHosts(p *PublishedFacts, host string) bool {
+	if p == nil || p.Broken {
+		return false
+	}
+	for _, h := range p.Hosts {
+		if h == host {
+			return true
+		}
+	}
+	return false
+}
+
+// writerUsable 은 fallback 에 쓸 writer 가 확정됐고 Fresh 하게 도달했으며 거부권이 없는지다.
+func writerUsable(ev Evidence) (string, bool) {
+	if ev.WriterState != WriterPresent || ev.Port == 0 {
+		return "", false
+	}
+	host := ev.Endpoints[ev.Writer]
+	mh := ev.Health[ev.Writer]
+	if host == "" || !mh.Known || !mh.Reachable || mh.ReadOnly || mh.InRecovery {
+		return "", false
+	}
+	return host, true
+}
+
+// writerVetoed 는 monitor 의 거부권이다. Fresh 하게 도달했고 읽기 전용이거나 복구 중이면 그 writer 의 게시를 거부한다.
+func writerVetoed(ev Evidence) bool {
+	mh := ev.Health[ev.Writer]
+	return mh.Known && mh.Reachable && (mh.ReadOnly || mh.InRecovery)
+}
+
+// readerCandidates 는 지금 Evidence 로 만든 그룹 하나의 reader host 목록이다.
+// 규칙은 4.1~4.7 이다. fallback 은 writer 를 대신 넣었다는 표시이고, 기본 reader 그룹에서만 참이 된다.
+// ok=false 는 게시할 후보를 만들 수 없다는 뜻이므로 호출한 쪽이 그 그룹의 현재 게시를 그대로 두어야 한다.
+func readerCandidates(t Tick, g PgBouncerGroup) (hosts []string, fallback bool, ok bool) {
+	return readerCandidatesExcept(t, g, "")
+}
+
+func readerCandidatesExcept(t Tick, g PgBouncerGroup, skip string) (hosts []string, fallback bool, ok bool) {
+	ev := t.Evidence
+	if !ev.Discovered || ev.Port == 0 {
+		return nil, false, false
+	}
+	ids, ok := selectMembers(t, g)
+	if !ok {
+		return nil, false, false
+	}
+	cur := ev.Published[g]
+	type named struct{ id, host string }
+	picked := make([]named, 0, len(ids)+1)
+	for _, id := range ids {
+		host := ev.Endpoints[id]
+		if id == skip || host == "" {
+			continue
+		}
+		mh, known := ev.Health[id]
+		if !known {
+			if !inHosts(cur, host) {
+				continue
+			}
+			mh = MemberHealth{} // 모르면 목록 안의 이름은 유지한다
+		}
+		if healthyIn(mh, inHosts(cur, host)) {
+			picked = append(picked, named{id, host})
+		}
+	}
+	isDefault := g == defaultReaderGroup
+	if len(picked) > 0 {
+		if isDefault && t.Options.WriterIsAlsoReader {
+			if wh, usable := writerUsable(ev); usable && healthyIn(ev.Health[ev.Writer], true) {
+				picked = append(picked, named{ev.Writer, wh})
+			}
+		}
+		sort.Slice(picked, func(i, j int) bool { return picked[i].id < picked[j].id })
+		hosts = make([]string, len(picked))
+		for i, p := range picked {
+			hosts[i] = p.host
+		}
+		return hosts, false, true
+	}
+	if !isDefault {
+		return nil, false, false // 추가 그룹은 fallback 하지 않는다. 현행 게시가 남는다
+	}
+	if wh, usable := writerUsable(ev); usable {
+		return []string{wh}, true, true
+	}
+	return nil, false, false
+}
+
+// tlsOverride 는 이 tick 의 게시가 실을 TLS override 다. 준비 묶음이 있으면 require, 아니면 사용자 설정 그대로다.
+func tlsOverride(t Tick) string {
+	if t.Collect.BlueGreen != nil {
+		return TLSRequire
+	}
+	return ""
+}
+
+func sameHosts(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// sameContent 는 번호를 뺀 다섯 값과 설정 변경 여부로 내용이 같은지 본다(6.1).
+func sameContent(cur *PublishedFacts, settingsChanged bool, want Publication) bool {
+	return cur != nil && !cur.Broken && !settingsChanged &&
+		sameHosts(cur.Hosts, want.Hosts) && cur.Port == want.Port && cur.Mode == want.Mode &&
+		cur.ServerTLSMode == want.ServerTLSMode && cur.SkipReloadAfter == want.SkipReloadAfter
+}
+
+// proposeGeneration 은 이 tick 에 게시할 desiredGeneration 이다(6.1).
+// cur 은 그 그룹의 현행 Contract key 이고, nil 이면 첫 게시라 1 을 돌려준다.
+// settingsChanged 는 ev.SettingsChanged[g] 의 값이고, 항목이 없으면 false 를 넘긴다.
+// want 는 이 tick 에 게시하려는 내용이다. Generation field 는 읽지 않는다 — 그 값을 정하는 것이 이 함수다.
+func proposeGeneration(cur *PublishedFacts, settingsChanged bool, want Publication) int64 {
+	if cur == nil || cur.Broken || cur.Generation < 1 {
+		return 1
+	}
+	if sameContent(cur, settingsChanged, want) {
+		return cur.Generation
+	}
+	return cur.Generation + 1
+}
+
+// numbered 는 게시 의도에 이 tick 의 번호를 채운다.
+func numbered(t Tick, g PgBouncerGroup, pub Publication) Publication {
+	pub.ContractVersion = t.ContractVersion
+	pub.Generation = proposeGeneration(t.Evidence.Published[g], t.Evidence.SettingsChanged[g], pub)
+	return pub
+}
+
+// stablePublication 은 hosts 로 안정 게시 의도를 만든다. host 와 port 가 현행과 같으면 현행 mode 를 유지해
+// 같은 사실에서 새 세대가 생기지 않게 한다.
+func stablePublication(t Tick, g PgBouncerGroup, hosts []string) Publication {
+	ev := t.Evidence
+	pub := Publication{Hosts: hosts, Port: int32(ev.Port), Mode: ModeReload, ServerTLSMode: tlsOverride(t)}
+	if cur := ev.Published[g]; cur != nil && !cur.Broken && sameHosts(cur.Hosts, hosts) && cur.Port == pub.Port && cur.Mode != "" {
+		pub.Mode = cur.Mode
+	}
+	return numbered(t, g, pub)
+}
+
+// readerPublications 는 이 tick 에 게시할 reader 그룹별 게시 의도다(4.1).
+// 목록을 만들 수 없는 그룹은 map 에 넣지 않는다 — 그 그룹은 현행 게시를 유지한다.
+func readerPublications(t Tick, groups []PgBouncerGroup) map[PgBouncerGroup]*Publication {
+	out := make(map[PgBouncerGroup]*Publication, len(groups))
+	for _, g := range groups {
+		if g.Role != RoleReader {
+			continue
+		}
+		hosts, _, ok := readerCandidates(t, g)
+		if !ok || len(hosts) == 0 {
+			continue
+		}
+		pub := stablePublication(t, g, hosts)
+		out[g] = &pub
+	}
+	return out
+}
+
+// writerPublication 은 안정 tick 에 게시할 writer 그룹의 게시 의도다.
+// 현행 key 에 writer 게시가 있고 writer 전환이 열리지 않은 경우에만 쓴다 — 첫 게시는 openWriterChange 가 만든다.
+func writerPublication(t Tick) Publication {
+	cur := t.Evidence.Published[writerGroup]
+	return stablePublication(t, writerGroup, append([]string(nil), cur.Hosts...))
+}
+
+// trafficVerdicts 는 reader 그룹별 traffic 게이트 판정이다(4.10).
+// 모든 reader 그룹이 false 면 D-93 에 따라 전부 true 로 되돌린 값을 돌려준다. 그때 allBad 가 참이다.
+func trafficVerdicts(t Tick, groups []PgBouncerGroup) (verdicts map[PgBouncerGroup]bool, allBad bool) {
+	verdicts = make(map[PgBouncerGroup]bool, len(groups))
+	readers := 0
+	allBad = true
+	for _, g := range groups {
+		if g.Role != RoleReader {
+			continue
+		}
+		readers++
+		v := t.Evidence.Traffic[g]
+		verdicts[g] = v
+		if v {
+			allBad = false
+		}
+	}
+	if readers == 0 {
+		return verdicts, false
+	}
+	if allBad {
+		for g := range verdicts {
+			verdicts[g] = true
+		}
+	}
+	return verdicts, allBad
+}
+
+// readerNoShrink 는 writer 창 안의 그룹 하나의 reader 목록이다(5.3).
+// cur 의 순서를 그대로 앞에 두고, 현재 건강 후보 중 없는 이름만 뒤에 붙이며 중복을 제거한다.
+func readerNoShrink(t Tick, g PgBouncerGroup, cur *PublishedFacts) []string {
+	var out []string
+	seen := map[string]bool{}
+	if cur != nil && !cur.Broken {
+		out = make([]string, 0, len(cur.Hosts)+2)
+		for _, h := range cur.Hosts {
+			if !seen[h] {
+				seen[h] = true
+				out = append(out, h)
+			}
+		}
+	}
+	hosts, fallback, ok := readerCandidates(t, g)
+	if !ok || (fallback && len(out) > 0) {
+		return out // fallback writer 는 이미 목록이 있는 그룹에 덧붙이지 않는다
+	}
+	for _, h := range hosts {
+		if !seen[h] {
+			seen[h] = true
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// writerMode 는 writer 전환의 적용 방법이다. PAUSE 계열을 쓰지 않는다(5.2).
+func writerMode(o Options) Mode {
+	if o.DropOldWriterConnections {
+		return ModeReloadKill
+	}
+	return ModeReload
+}
+
+func receiptOf(p Publication) Receipt {
+	return Receipt{
+		ContractVersion: p.ContractVersion, Generation: p.Generation, Hosts: append([]string(nil), p.Hosts...),
+		Port: p.Port, Mode: p.Mode, ServerTLSMode: p.ServerTLSMode, SkipReloadAfter: p.SkipReloadAfter,
+	}
+}
+
+// replay 는 Receipt 내용으로 이 tick 의 게시 의도를 만든다. 번호만 관측에서 다시 계산한다.
+func replay(t Tick, g PgBouncerGroup, r Receipt) Publication {
+	return numbered(t, g, Publication{
+		Hosts: append([]string(nil), r.Hosts...), Port: r.Port, Mode: r.Mode,
+		ServerTLSMode: r.ServerTLSMode, SkipReloadAfter: r.SkipReloadAfter,
+	})
+}
+
+// converged 는 그룹의 serving Pod 전부가 (현행 Contract, gen) 을 Ack 했는지다. Pod 가 없으면 수렴이 아니다.
+func converged(t Tick, g PgBouncerGroup, contract int32, gen int64) bool {
+	if contract != t.ContractVersion {
+		return false
+	}
+	serving := t.Evidence.Serving[g]
+	if len(serving) == 0 {
+		return false
+	}
+	for _, p := range serving {
+		if p.AckState != AckOK || p.AckGeneration != gen {
+			return false
+		}
+	}
+	return true
+}
+
+// openWriterChange 는 안정 상태에서 창을 열어야 하는지 본다(5.1).
+// 열면 Switch/Started cursor 를 돌려주고 d.Publish 에 writer 게시(기본 그룹에 필요하면 reader fallback)를 넣는다.
+// 열지 않으면 nil 이다.
+func openWriterChange(t Tick, d *Decision) *Cursor {
+	ev := t.Evidence
+	// 현행 게시를 확인하지 못한 tick 에는 "게시와 다르다" 를 판단할 근거가 없다. 조회 실패를 미게시로 읽지 않는다.
+	if !ev.KubernetesKnown || !ev.DiscoveryLive || ev.WriterState != WriterPresent || writerVetoed(ev) || ev.Port == 0 {
+		return nil
+	}
+	host := ev.Endpoints[ev.Writer]
+	if host == "" {
+		return nil
+	}
+	cur := ev.Published[writerGroup]
+	if cur != nil && (cur.Broken || (len(cur.Hosts) == 1 && cur.Hosts[0] == host)) {
+		return nil
+	}
+	var old string
+	if cur != nil && len(cur.Hosts) > 0 {
+		old = cur.Hosts[0]
+	}
+	wpub := numbered(t, writerGroup, Publication{
+		Hosts: []string{host}, Port: int32(ev.Port), Mode: writerMode(t.Options), ServerTLSMode: tlsOverride(t),
+	})
+	pay := &WriterChangePayload{
+		NewWriter: host, OldWriter: old,
+		Published: map[PgBouncerGroup]Receipt{writerGroup: receiptOf(wpub)},
+	}
+	d.Publish[writerGroup] = wpub
+	if _, inSpec := readerOptions(t.Options, defaultReaderGroup); inSpec && ev.Published[defaultReaderGroup] == nil {
+		rpub := numbered(t, defaultReaderGroup, Publication{
+			Hosts: []string{host}, Port: int32(ev.Port), Mode: ModeReload, ServerTLSMode: tlsOverride(t),
+		})
+		pay.Published[defaultReaderGroup] = receiptOf(rpub)
+		d.Publish[defaultReaderGroup] = rpub
+	}
+	return &Cursor{
+		Transition: TransitionWriterChange, Phase: PhaseSwitch, Step: StepStarted,
+		Since: t.Now, OpenedAt: t.Now, Writer: pay,
+	}
+}
+
+// copyCursor 는 cursor 를 깊게 복사한다. Snapshot 의 값을 고치지 않기 위해서다.
+func copyCursor(c *Cursor) *Cursor {
+	if c == nil {
+		return nil
+	}
+	out := *c
+	if c.Writer != nil {
+		w := *c.Writer
+		w.Published = copyReceipts(c.Writer.Published)
+		out.Writer = &w
+	}
+	if c.BlueGreen != nil {
+		b := *c.BlueGreen
+		b.TargetReaders = append([]string(nil), c.BlueGreen.TargetReaders...)
+		b.TargetIPPublished = copyReceipts(c.BlueGreen.TargetIPPublished)
+		b.Published = copyReceipts(c.BlueGreen.Published)
+		if c.BlueGreen.SourceStart != nil {
+			s := *c.BlueGreen.SourceStart
+			b.SourceStart = &s
+		}
+		out.BlueGreen = &b
+	}
+	return &out
+}
+
+func copyReceipts(m map[PgBouncerGroup]Receipt) map[PgBouncerGroup]Receipt {
+	if m == nil {
+		return nil
+	}
+	out := make(map[PgBouncerGroup]Receipt, len(m))
+	for g, r := range m {
+		r.Hosts = append([]string(nil), r.Hosts...)
+		out[g] = r
+	}
+	return out
+}
+
+// writerScenario 는 활성 WriterChange cursor 를 한 단계만 전진시킨다(5.2~5.6).
+// t.Cursor 를 복사해 고친 cursor 를 돌려주고, 그 값이 status 에 커밋된다.
+// 창 안에서 또 다른 writer 가 확정되면 새 cursor 로 교체한다.
+func writerScenario(t Tick, d *Decision) *Cursor {
+	ev := t.Evidence
+	c := copyCursor(t.Cursor)
+	w := c.Writer
+	if w == nil {
+		return c
+	}
+	// 5.6 창 안에서 또 다른 writer 가 확정되면 최신 writer 로 새 창을 연다.
+	if ev.DiscoveryLive && ev.WriterState == WriterPresent && !writerVetoed(ev) {
+		if host := ev.Endpoints[ev.Writer]; host != "" && host != w.NewWriter {
+			if nc := openWriterChange(t, d); nc != nil {
+				return nc
+			}
+		}
+	}
+	// writer Receipt 는 창이 끝날 때까지 재생한다. 번호만 다시 매기고 Receipt 에 반영한다.
+	wr, hasWriter := w.Published[writerGroup]
+	var wpub Publication
+	if hasWriter {
+		wpub = replay(t, writerGroup, wr)
+		d.Publish[writerGroup] = wpub
+		wr.Generation = wpub.Generation
+		w.Published[writerGroup] = wr
+	}
+
+	switch {
+	case c.Phase == PhaseSwitch && c.Step == StepStarted:
+		replayReaders(t, d, w)
+		if hasWriter && converged(t, writerGroup, wr.ContractVersion, wpub.Generation) {
+			wr.ConvergedGeneration = wpub.Generation
+			w.Published[writerGroup] = wr
+			c.Step, c.Since = StepDone, t.Now
+		}
+	case c.Phase == PhaseSwitch && c.Step == StepDone:
+		windowReaders(t, d, w)
+		returned, closed := writerWindowClosed(t, d, c, w)
+		if !closed {
+			break
+		}
+		lists := settleReaders(t, w, returned)
+		if len(lists) == 0 {
+			break // 게시할 목록이 하나도 없으면 Switch/Done 에 머문다(5.5)
+		}
+		for g := range w.Published {
+			if g.Role == RoleReader {
+				delete(w.Published, g)
+			}
+		}
+		for _, g := range SortedGroups(lists) {
+			pub := stablePublication(t, g, lists[g])
+			d.Publish[g] = pub
+			w.Published[g] = receiptOf(pub)
+		}
+		c.Phase, c.Step, c.Since = PhaseSettle, StepStarted, t.Now
+	case c.Phase == PhaseSettle && c.Step == StepStarted:
+		all := true
+		readers := 0
+		for _, g := range SortedGroups(w.Published) {
+			if g.Role != RoleReader {
+				continue
+			}
+			readers++
+			r := w.Published[g]
+			pub := replay(t, g, r)
+			d.Publish[g] = pub
+			r.Generation = pub.Generation
+			if converged(t, g, r.ContractVersion, pub.Generation) {
+				r.ConvergedGeneration = pub.Generation
+			} else {
+				all = false
+			}
+			w.Published[g] = r
+		}
+		if all && readers > 0 {
+			c.Step, c.Since, c.EndedAt = StepDone, t.Now, t.Now
+		}
+	}
+	return c
+}
+
+// replayReaders 는 Switch/Started 가 함께 고정한 reader fallback Receipt 를 재생한다.
+func replayReaders(t Tick, d *Decision, w *WriterChangePayload) {
+	for _, g := range SortedGroups(w.Published) {
+		if g.Role != RoleReader {
+			continue
+		}
+		r := w.Published[g]
+		pub := replay(t, g, r)
+		d.Publish[g] = pub
+		r.Generation = pub.Generation
+		w.Published[g] = r
+	}
+}
+
+// windowReaders 는 Switch/Done 창 안의 reader 게시다(5.3). 목록을 줄이지 않고, 길어질 때만 게시한다.
+// Switch/Started 가 고정한 fallback Receipt 가 있는 그룹은 그 Receipt 를 기준 목록으로 삼는다.
+func windowReaders(t Tick, d *Decision, w *WriterChangePayload) {
+	ev := t.Evidence
+	for _, rg := range t.Options.ReaderGroups {
+		g := PgBouncerGroup{Role: RoleReader, Name: rg.Name}
+		cur := ev.Published[g]
+		if r, ok := w.Published[g]; ok && (cur == nil || !sameHosts(cur.Hosts, r.Hosts)) {
+			pub := replay(t, g, r)
+			d.Publish[g] = pub
+			r.Generation = pub.Generation
+			w.Published[g] = r
+			continue
+		}
+		if cur == nil || cur.Broken {
+			continue
+		}
+		list := readerNoShrink(t, g, cur)
+		if len(list) <= len(cur.Hosts) {
+			continue
+		}
+		d.Publish[g] = numbered(t, g, Publication{
+			Hosts: list, Port: cur.Port, Mode: ModeReload, ServerTLSMode: tlsOverride(t),
+		})
+	}
+}
+
+// writerWindowClosed 는 Switch/Done 창을 닫는 세 근거를 본다(5.4). returned 는 이전 writer 의 건강한 복귀다.
+func writerWindowClosed(t Tick, d *Decision, c *Cursor, w *WriterChangePayload) (returned, closed bool) {
+	ev := t.Evidence
+	if w.OldWriter == "" {
+		return false, true // 기다릴 이전 writer 가 없다(첫 게시)
+	}
+	oldID := memberByHost(ev, w.OldWriter)
+	if oldID != ev.Writer {
+		if mh, ok := ev.Health[oldID]; ok && healthyIn(mh, false) {
+			return true, true
+		}
+	}
+	switch {
+	case w.RefreshAfter.IsZero():
+		if since, absent := missingObserved(ev, oldID); absent {
+			w.RefreshAfter = since
+			d.RefreshRDS = since
+		}
+	case !w.RefreshResolved:
+		r := ev.RDSSuccess
+		if r == nil || !r.StartedAt.After(w.RefreshAfter) {
+			d.RefreshRDS = w.RefreshAfter
+		} else if !rdsHasInstance(r, oldID) {
+			return false, true
+		} else {
+			w.RefreshResolved = true
+		}
+	}
+	return false, t.Now.Sub(c.Since) >= writerChangeTimeout
+}
+
+// settleReaders 는 Settle 단계의 그룹별 전체 reader 목록이다(5.5). key 는 PgBouncerGroup 이다.
+// oldWriterReturned 는 이전 writer 가 health gate 의 회복 조건을 통과해 돌아왔는지다.
+// 목록을 만들 수 없는 그룹은 map 에 없고, map 자체가 비면 Settle 로 넘어가지 않는다.
+func settleReaders(t Tick, w *WriterChangePayload, oldWriterReturned bool) map[PgBouncerGroup][]string {
+	skip := ""
+	if !oldWriterReturned && w.OldWriter != "" {
+		skip = memberByHost(t.Evidence, w.OldWriter)
+	}
+	out := make(map[PgBouncerGroup][]string, len(t.Options.ReaderGroups))
+	for _, rg := range t.Options.ReaderGroups {
+		g := PgBouncerGroup{Role: RoleReader, Name: rg.Name}
+		if hosts, _, ok := readerCandidatesExcept(t, g, skip); ok && len(hosts) > 0 {
+			out[g] = hosts
+		}
+	}
+	return out
+}
+
+// missingObserved 는 그 인스턴스가 성공한 discovery 에서 사라진 것을 봤는지와 최초 부재 시각이다.
+// 이 시각이 RDS Refresh 하한(WriterChangePayload.RefreshAfter)의 값이 된다(5.4).
+func missingObserved(ev Evidence, id string) (since time.Time, absent bool) {
+	m, ok := ev.Missing[id]
+	if !ok || m.Count < 1 || m.Since.IsZero() {
+		return time.Time{}, false
+	}
+	return m.Since, true
+}
+
+// rdsHasInstance 는 마지막 RDS 성공 inventory 에 그 인스턴스가 삭제 중이 아닌 상태로 있는지다.
+// Instance.Status 는 소문자이므로 "deleting" 과 소문자로 비교한다.
+func rdsHasInstance(round *observation.RDSRound, id string) bool {
+	for _, in := range round.Instances {
+		if in.Identifier == id {
+			return in.Status != "deleting"
+		}
+	}
+	return false
+}

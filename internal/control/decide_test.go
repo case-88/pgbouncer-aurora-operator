@@ -1,0 +1,474 @@
+package control
+
+import (
+	"fmt"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observation"
+)
+
+var t0 = time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC)
+
+const testDomain = "c9x1.rds"
+
+func host(id string) string { return id + "." + testDomain }
+
+var (
+	analyticsGroup = PgBouncerGroup{Role: RoleReader, Name: "analytics"}
+	azGroup        = PgBouncerGroup{Role: RoleReader, Name: "az"}
+)
+
+// world 는 한 tick 의 바깥 사실이다. snapshot 이 이 값으로 Snapshot 을 만든다.
+type world struct {
+	now     time.Time
+	writer  string
+	readers []string
+	// health 는 server_id 별 probe 결과다. 없는 멤버는 probe 가 없다(미관측).
+	health map[string]probeState
+	groups []ReaderGroupOptions
+	// published 는 그룹별 현행 key. 없는 그룹은 ConfigMap 이 없다.
+	published map[PgBouncerGroup]*PublishedFacts
+	// acked 는 그룹별 serving Pod 가 Ack 한 generation 이다. 없으면 Pod 하나가 AckAbsent.
+	acked      map[PgBouncerGroup]int64
+	transition *Cursor
+	rds        *observation.RDS
+}
+
+type probeState struct {
+	reachable, readOnly bool
+	// steadySince 는 지금 상태가 이어진 시작 시각이다.
+	steadySince time.Time
+}
+
+func up(readOnly bool) probeState {
+	return probeState{reachable: true, readOnly: readOnly, steadySince: t0.Add(-time.Hour)}
+}
+
+func stableWorld() *world {
+	return &world{
+		now:     t0,
+		writer:  "orders-1",
+		readers: []string{"orders-2", "orders-3"},
+		health: map[string]probeState{
+			"orders-1": up(false), "orders-2": up(true), "orders-3": up(true),
+		},
+		groups: []ReaderGroupOptions{{Name: "", InReaderService: true}},
+		published: map[PgBouncerGroup]*PublishedFacts{
+			writerGroup:        pubf(7, "orders-1"),
+			defaultReaderGroup: pubf(4, "orders-2", "orders-3"),
+		},
+		acked: map[PgBouncerGroup]int64{writerGroup: 7, defaultReaderGroup: 4},
+	}
+}
+
+func pubf(gen int64, ids ...string) *PublishedFacts {
+	hs := make([]string, len(ids))
+	for i, id := range ids {
+		hs[i] = host(id)
+	}
+	return &PublishedFacts{Generation: gen, Hosts: hs, Port: 5432, Mode: ModeReload, SettingsDigest: "d"}
+}
+
+func testTiming() Timing {
+	return Timing{
+		ReconcileInterval: time.Second, ReconcileFastInterval: 100 * time.Millisecond,
+		DiscoveryInterval: 3 * time.Second, PostgresTimeout: 2 * time.Second,
+		MonitorInterval: 10 * time.Second, MonitorPreparedInterval: time.Second, MonitorFastInterval: 100 * time.Millisecond,
+	}
+}
+
+func (w *world) snapshot() Snapshot {
+	seen := w.now.Add(-50 * time.Millisecond)
+	endpoints := map[string]string{w.writer: host(w.writer)}
+	for _, r := range w.readers {
+		endpoints[r] = host(r)
+	}
+	probes := map[observation.ProbeKey]observation.Probe{}
+	for id, st := range w.health {
+		k := observation.ProbeKey{Lane: observation.LaneSource, Member: id,
+			Coordinate: observation.Coordinate{Kind: observation.CoordinateName, Address: host(id)}}
+		probes[k] = observation.Probe{
+			Key: k, ObservedAt: seen,
+			Last:  &observation.ProbeResult{ObservedAt: seen, Reachable: st.reachable, ReadOnly: st.readOnly, InRecovery: st.readOnly},
+			Level: observation.Level{Reachable: st.reachable, Count: 100, Since: st.steadySince},
+		}
+	}
+	k := &KubernetesFacts{Groups: map[PgBouncerGroup]GroupFacts{}}
+	for _, g := range append([]PgBouncerGroup{writerGroup}, groupsOf(w.groups)...) {
+		gf := GroupFacts{SpecSettingsDigest: "d", Deployment: &DeploymentFacts{}}
+		if p := w.published[g]; p != nil {
+			cp := *p
+			cp.Hosts = append([]string(nil), p.Hosts...)
+			gf.ConfigMap = &ConfigMapFacts{Current: &cp}
+		}
+		pod := PodFacts{Name: g.String() + "-a", Ready: true, AckState: AckAbsent}
+		if gen, ok := w.acked[g]; ok {
+			pod.AckState, pod.AckGeneration = AckOK, gen
+		}
+		gf.Pods = []PodFacts{pod}
+		k.Groups[g] = gf
+	}
+	return Snapshot{
+		Now:             w.now,
+		CR:              CRFacts{Namespace: "db", Name: "orders", UID: "u1", Generation: 1},
+		ContractVersion: 1,
+		Timing:          testTiming(),
+		Options: Options{
+			ClusterName: "orders", EndpointDomain: testDomain, Port: 5432,
+			UnhealthyThreshold: 3, UnhealthyAfter: 30 * time.Second,
+			HealthyThreshold: 3, HealthyAfter: 30 * time.Second,
+			ReaderGroups: w.groups,
+		},
+		Transition: w.transition,
+		Discovery: map[observation.Lane]observation.Discovery{
+			observation.LaneSource: {
+				Lane: observation.LaneSource,
+				Current: &observation.Generation{
+					Number: 1, ObservedAt: seen, Source: observation.GenerationLive,
+					Topology: observation.Topology{
+						Writer: w.writer, WriterCount: 1, Readers: append([]string(nil), w.readers...),
+						Endpoints: endpoints, Port: 5432,
+					},
+				},
+				LatestAttempt: observation.Attempt{StartedAt: seen, ObservedAt: seen, Checked: true},
+			},
+		},
+		Probes:     probes,
+		RDS:        w.rds,
+		Kubernetes: k,
+	}
+}
+
+func groupsOf(rgs []ReaderGroupOptions) []PgBouncerGroup {
+	out := make([]PgBouncerGroup, len(rgs))
+	for i, rg := range rgs {
+		out[i] = PgBouncerGroup{Role: RoleReader, Name: rg.Name}
+	}
+	return out
+}
+
+// commit 은 apply·Agent 가 한 일을 다음 tick 의 세상에 반영한다: 게시가 key 에 쓰이고 Pod 가 Ack 한다.
+// ack=false 면 게시만 반영하고 Pod 는 이전 세대에 머문다.
+func (w *world) commit(d Decision, ack bool, step time.Duration) {
+	for g, p := range d.Publish {
+		w.published[g] = &PublishedFacts{Generation: p.Generation, Hosts: append([]string(nil), p.Hosts...),
+			Port: p.Port, Mode: p.Mode, ServerTLSMode: p.ServerTLSMode, SettingsDigest: "d"}
+		if ack {
+			w.acked[g] = p.Generation
+		}
+	}
+	w.transition = d.Status.Transition
+	w.now = w.now.Add(step)
+}
+
+func pubLine(g PgBouncerGroup, p Publication) string {
+	return fmt.Sprintf("publish %-18s contract=%d gen=%d hosts=%v mode=%s", g.String(), p.ContractVersion, p.Generation, p.Hosts, p.Mode)
+}
+
+func logDecision(t *testing.T, d Decision) {
+	t.Helper()
+	for _, g := range SortedGroups(d.Publish) {
+		t.Log(pubLine(g, d.Publish[g]))
+	}
+	t.Logf("gate=%s reasons=%v next=%s workload=%v", d.Gate.State, d.Gate.Reasons, d.NextTick, d.Workload)
+	if c := d.Status.Transition; c != nil {
+		t.Logf("cursor=%s/%s since=%s opened=%s ended=%s exit=%q", c.Phase, c.Step,
+			c.Since.Format("15:04:05"), c.OpenedAt.Format("15:04:05"), c.EndedAt, c.Exit)
+	}
+	for _, c := range d.Status.Conditions {
+		t.Logf("condition %-16s status=%-5v reason=%s", c.Type, c.Status, c.Reason)
+	}
+}
+
+func wantPublish(t *testing.T, d Decision, g PgBouncerGroup, gen int64, ids ...string) {
+	t.Helper()
+	p, ok := d.Publish[g]
+	if !ok {
+		t.Fatalf("Publish has no %s; keys=%v", g, SortedGroups(d.Publish))
+	}
+	want := make([]string, len(ids))
+	for i, id := range ids {
+		want[i] = host(id)
+	}
+	if p.Generation != gen || !reflect.DeepEqual(p.Hosts, want) || p.ContractVersion != 1 {
+		t.Fatalf("%s = contract %d gen %d hosts %v, want contract 1 gen %d hosts %v", g, p.ContractVersion, p.Generation, p.Hosts, gen, want)
+	}
+}
+
+func wantCursor(t *testing.T, d Decision, ph Phase, st Step) *Cursor {
+	t.Helper()
+	c := d.Status.Transition
+	if c == nil || c.Transition != TransitionWriterChange || c.Phase != ph || c.Step != st {
+		t.Fatalf("cursor = %+v, want WriterChange %s/%s", c, ph, st)
+	}
+	return c
+}
+
+func condition(d Decision, typ string) Condition {
+	for _, c := range d.Status.Conditions {
+		if c.Type == typ {
+			return c
+		}
+	}
+	return Condition{Type: "missing"}
+}
+
+// --- 12단계 ---
+
+func TestFirstGoalSingleReader(t *testing.T) {
+	d := Decide(stableWorld().snapshot())
+	logDecision(t, d)
+	wantPublish(t, d, defaultReaderGroup, 4, "orders-2", "orders-3")
+	wantPublish(t, d, writerGroup, 7, "orders-1")
+	if d.Gate.State != GateOpen || !d.Workload || d.NextTick != time.Second {
+		t.Fatalf("gate=%s workload=%v next=%s, want Open true 1s", d.Gate.State, d.Workload, d.NextTick)
+	}
+	if !reflect.DeepEqual(d.Traffic, map[PgBouncerGroup]bool{defaultReaderGroup: true}) {
+		t.Fatalf("traffic = %v", d.Traffic)
+	}
+	want := map[string]struct {
+		status bool
+		reason string
+	}{
+		CondSpecAccepted:    {true, ReasonAccepted},
+		CondAgentCompatible: {true, ReasonContractMatch},
+		CondReady:           {true, ReasonPublished},
+		CondReaderFallback:  {false, ReasonFallbackInactive},
+		CondTransitioning:   {false, ReasonStable},
+	}
+	if len(d.Status.Conditions) != 5 {
+		t.Fatalf("conditions = %d, want 5", len(d.Status.Conditions))
+	}
+	for typ, w := range want {
+		if c := condition(d, typ); c.Status != w.status || c.Reason != w.reason {
+			t.Fatalf("condition %s = %v/%s, want %v/%s", typ, c.Status, c.Reason, w.status, w.reason)
+		}
+	}
+}
+
+func TestKubernetesNilSingleReader(t *testing.T) {
+	s := stableWorld().snapshot()
+	s.Kubernetes = nil
+	d := Decide(s)
+	logDecision(t, d)
+	if d.Gate.State != GateClosed || len(d.Publish) != 0 || d.Workload {
+		t.Fatalf("gate=%s publish=%d workload=%v, want Closed 0 false", d.Gate.State, len(d.Publish), d.Workload)
+	}
+	if c := condition(d, CondReady); c.Status || c.Reason != ReasonEvidenceUnknown {
+		t.Fatalf("Ready = %v/%s", c.Status, c.Reason)
+	}
+	if c := condition(d, CondSpecAccepted); !c.Status {
+		t.Fatal("SpecAccepted must stay true while kubernetes facts are missing")
+	}
+	if d.NextTick != time.Second {
+		t.Fatalf("next = %s, want 1s", d.NextTick)
+	}
+}
+
+func TestSameSnapshotSameDecision(t *testing.T) {
+	w := stableWorld()
+	w.published[defaultReaderGroup] = pubf(4, "orders-3", "orders-2")
+	s := w.snapshot()
+	before := fmt.Sprintf("%v", s.Kubernetes.Groups[defaultReaderGroup].ConfigMap.Current.Hosts)
+	a, b := Decide(s), Decide(s)
+	if !reflect.DeepEqual(a, b) {
+		t.Fatalf("Decide is not deterministic:\n%+v\n%+v", a.Publish, b.Publish)
+	}
+	if after := fmt.Sprintf("%v", s.Kubernetes.Groups[defaultReaderGroup].ConfigMap.Current.Hosts); after != before {
+		t.Fatalf("Decide changed the snapshot: %s -> %s", before, after)
+	}
+}
+
+func TestReaderDisabledOnlyWriter(t *testing.T) {
+	w := stableWorld()
+	w.groups = nil
+	delete(w.published, defaultReaderGroup)
+	d := Decide(w.snapshot())
+	logDecision(t, d)
+	if len(d.Publish) != 1 {
+		t.Fatalf("publish keys = %v, want writer only", SortedGroups(d.Publish))
+	}
+	wantPublish(t, d, writerGroup, 7, "orders-1")
+	if len(d.Traffic) != 0 {
+		t.Fatalf("traffic keys = %d, want 0", len(d.Traffic))
+	}
+}
+
+// --- 13a ---
+
+func TestReaderCandidatesSortedByInstanceName(t *testing.T) {
+	w := stableWorld()
+	w.published[defaultReaderGroup] = pubf(4, "orders-3", "orders-2")
+	d := Decide(w.snapshot())
+	logDecision(t, d)
+	wantPublish(t, d, defaultReaderGroup, 5, "orders-2", "orders-3")
+	wantPublish(t, d, writerGroup, 7, "orders-1")
+}
+
+func zoneWorld() *world {
+	w := stableWorld()
+	w.groups = append(w.groups, ReaderGroupOptions{Name: "az", Zone: "ap-northeast-2a"})
+	w.published[azGroup] = pubf(6, "orders-2", "orders-3")
+	w.acked[azGroup] = 6
+	return w
+}
+
+func TestZoneGroupHeldWithoutRDS(t *testing.T) {
+	d := Decide(zoneWorld().snapshot())
+	logDecision(t, d)
+	if _, ok := d.Publish[azGroup]; ok {
+		t.Fatalf("zone group published without RDS AZ facts: %+v", d.Publish[azGroup])
+	}
+	wantPublish(t, d, defaultReaderGroup, 4, "orders-2", "orders-3")
+}
+
+func TestZoneGroupOmitsMemberWithoutAZ(t *testing.T) {
+	w := zoneWorld()
+	w.rds = &observation.RDS{LastSuccess: &observation.RDSRound{
+		Outcome: observation.RDSSuccess, StartedAt: t0.Add(-time.Minute),
+		Instances: []observation.Instance{
+			{Identifier: "orders-1", AvailabilityZone: "ap-northeast-2a"},
+			{Identifier: "orders-2", AvailabilityZone: "ap-northeast-2a"},
+			{Identifier: "orders-3"},
+		},
+	}}
+	d := Decide(w.snapshot())
+	logDecision(t, d)
+	wantPublish(t, d, azGroup, 7, "orders-2")
+}
+
+// --- 13b ---
+
+func TestFirstTickOpensWriterChange(t *testing.T) {
+	w := stableWorld()
+	w.groups = append(w.groups, ReaderGroupOptions{Name: "analytics"})
+	w.published = map[PgBouncerGroup]*PublishedFacts{}
+	w.acked = map[PgBouncerGroup]int64{}
+	d := Decide(w.snapshot())
+	logDecision(t, d)
+	c := wantCursor(t, d, PhaseSwitch, StepStarted)
+	if !c.Since.Equal(t0) || !c.OpenedAt.Equal(t0) || c.Writer.OldWriter != "" || c.Writer.NewWriter != host("orders-1") {
+		t.Fatalf("cursor = %+v writer=%+v", c, c.Writer)
+	}
+	wantPublish(t, d, writerGroup, 1, "orders-1")
+	wantPublish(t, d, defaultReaderGroup, 1, "orders-1")
+	if _, ok := d.Publish[analyticsGroup]; ok {
+		t.Fatal("an additional reader group must not get a writer fallback")
+	}
+	if d.Gate.State != GateOpen || d.NextTick != 100*time.Millisecond {
+		t.Fatalf("gate=%s next=%s", d.Gate.State, d.NextTick)
+	}
+	if !d.HoldGroupCreate {
+		t.Fatal("an open writer change must hold group creation")
+	}
+}
+
+// --- 13c ---
+
+func failoverWorld() *world {
+	w := stableWorld()
+	w.groups = append(w.groups, ReaderGroupOptions{Name: "analytics", Exclude: []string{"orders-1"}})
+	w.published[analyticsGroup] = pubf(1, "orders-2", "orders-3")
+	w.acked[analyticsGroup] = 1
+	w.published[defaultReaderGroup] = pubf(4, "orders-2", "orders-3")
+	// orders-2 가 승격됐다. orders-1 은 reader 로 돌아왔다.
+	w.writer = "orders-2"
+	w.readers = []string{"orders-1", "orders-3"}
+	w.health["orders-1"] = up(true)
+	w.health["orders-2"] = up(false)
+	return w
+}
+
+func TestWriterFailoverSequence(t *testing.T) {
+	w := failoverWorld()
+
+	d := Decide(w.snapshot())
+	logDecision(t, d)
+	c := wantCursor(t, d, PhaseSwitch, StepStarted)
+	if c.Writer.OldWriter != host("orders-1") || c.Writer.NewWriter != host("orders-2") {
+		t.Fatalf("writer payload = %+v", c.Writer)
+	}
+	wantPublish(t, d, writerGroup, 8, "orders-2")
+	if _, ok := d.Publish[defaultReaderGroup]; ok {
+		t.Fatal("Switch/Started must not republish a reader group that already has a list")
+	}
+
+	// writer Ack 전에는 머문다.
+	w.commit(d, false, 100*time.Millisecond)
+	d = Decide(w.snapshot())
+	wantCursor(t, d, PhaseSwitch, StepStarted)
+	wantPublish(t, d, writerGroup, 8, "orders-2")
+
+	w.commit(d, true, 100*time.Millisecond)
+	d = Decide(w.snapshot())
+	logDecision(t, d)
+	done := wantCursor(t, d, PhaseSwitch, StepDone)
+	if !done.Since.Equal(w.now) {
+		t.Fatalf("Switch/Done since = %s, want %s", done.Since, w.now)
+	}
+
+	w.commit(d, true, 100*time.Millisecond)
+	d = Decide(w.snapshot())
+	logDecision(t, d)
+	wantCursor(t, d, PhaseSettle, StepStarted)
+	wantPublish(t, d, defaultReaderGroup, 5, "orders-1", "orders-3")
+	wantPublish(t, d, analyticsGroup, 2, "orders-3")
+
+	w.commit(d, true, 100*time.Millisecond)
+	d = Decide(w.snapshot())
+	logDecision(t, d)
+	end := wantCursor(t, d, PhaseSettle, StepDone)
+	if !end.EndedAt.Equal(w.now) || end.Exit != "" {
+		t.Fatalf("Settle/Done ended=%s exit=%q", end.EndedAt, end.Exit)
+	}
+
+	// 종착 기록 다음 tick 은 안정 주기로 돌아온다.
+	w.commit(d, true, time.Second)
+	d = Decide(w.snapshot())
+	if d.NextTick != time.Second || d.Status.Transition.Active() {
+		t.Fatalf("after Settle/Done next=%s active=%v", d.NextTick, d.Status.Transition.Active())
+	}
+}
+
+func TestWriterFailoverExpires(t *testing.T) {
+	w := failoverWorld()
+	delete(w.health, "orders-1") // 이전 writer 의 health 를 Fresh 하게 보지 못한다
+
+	d := Decide(w.snapshot())
+	w.commit(d, true, 100*time.Millisecond)
+	d = Decide(w.snapshot())
+	done := wantCursor(t, d, PhaseSwitch, StepDone)
+
+	w.commit(d, true, 29*time.Second+900*time.Millisecond)
+	d = Decide(w.snapshot())
+	wantCursor(t, d, PhaseSwitch, StepDone) // 29.9초: 아직 기다린다
+
+	w.commit(d, true, 1100*time.Millisecond)
+	d = Decide(w.snapshot())
+	logDecision(t, d)
+	c := wantCursor(t, d, PhaseSettle, StepStarted)
+	if c.Exit != "" || w.now.Sub(done.Since) < writerChangeTimeout {
+		t.Fatalf("expired window: exit=%q elapsed=%s", c.Exit, w.now.Sub(done.Since))
+	}
+	wantPublish(t, d, defaultReaderGroup, 5, "orders-3")
+}
+
+// 창 안에서 reader 목록은 줄지 않는다(5.3).
+func TestWriterWindowDoesNotShrinkReaders(t *testing.T) {
+	w := failoverWorld()
+	d := Decide(w.snapshot())
+	w.commit(d, true, 100*time.Millisecond)
+	d = Decide(w.snapshot())
+	wantCursor(t, d, PhaseSwitch, StepDone)
+
+	// Switch/Done 창 안에서 orders-3 이 사라졌다. 창이 닫히기 전에는 목록을 줄이지 않는다.
+	delete(w.health, "orders-1")
+	w.health["orders-3"] = probeState{reachable: false, steadySince: t0.Add(-time.Hour)}
+	w.commit(d, true, 100*time.Millisecond)
+	d = Decide(w.snapshot())
+	if p, ok := d.Publish[defaultReaderGroup]; ok && len(p.Hosts) < 2 {
+		t.Fatalf("reader list shrank inside the window: %v", p.Hosts)
+	}
+}
