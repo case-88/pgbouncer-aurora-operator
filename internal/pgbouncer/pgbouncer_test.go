@@ -12,6 +12,16 @@ import (
 // 검사 대상 값을 인자로 받으므로, 테스트가 그 값을 글자로 넣는다.
 var reservedPaths = []string{"/etc/pgbouncer", "/etc/pgbouncer-secrets/manager", "/etc/pgbouncer-secrets/user"}
 
+// mustINI 는 직렬화 경계를 지키는 입력에 쓴다.
+func mustINI(t *testing.T, c Config) []byte {
+	t.Helper()
+	b, err := INI(c)
+	if err != nil {
+		t.Fatalf("INI: %v", err)
+	}
+	return b
+}
+
 func TestMergeIsKeyLevelForSettingsAndEntryLevelForDatabases(t *testing.T) {
 	common := Config{
 		Settings:  Section{"pool_mode": "transaction", "max_client_conn": "1000"},
@@ -163,14 +173,95 @@ func TestValidateRejectsOwnershipAndFormat(t *testing.T) {
 		t.Errorf("[databases] 가 빈 설정이 거부되지 않았다: %v", err)
 	}
 
-	// operator 소유 key 셋
-	for _, key := range []string{"load_balance_hosts", "server_round_robin"} {
+	// operator 소유 key 넷. conffile 을 받으면 다음 RELOAD 가 Agent 가 렌더한 파일 대신 그 파일을 읽는다
+	for _, key := range []string{"conffile", "load_balance_hosts", "server_round_robin"} {
 		bad := Config{
 			Settings:  Section{"unix_socket_dir": "/var/run/pgbouncer", "unix_socket_mode": "0777", key: "x"},
 			Databases: map[string]Section{"app": {}},
 		}
 		if err := Validate(bad, reservedPaths); err == nil || !strings.Contains(err.Error(), key) {
 			t.Errorf("[pgbouncer] %q 가 거부되지 않았다: %v", key, err)
+		}
+	}
+}
+
+// 줄 구조를 바꾸는 입력은 Validate 도 INI 도 거부한다. Agent 는 ConfigMap 을 직접 고친 경우를 위해 INI 에서 같은 보호를 받는다.
+func TestValidateAndINIRejectLineInjection(t *testing.T) {
+	valid := func() Config {
+		return Config{
+			Settings: Section{
+				"listen_addr":      "*",
+				"listen_port":      "6432",
+				"unix_socket_dir":  "/var/run/pgbouncer",
+				"unix_socket_mode": "0777",
+			},
+			Databases: map[string]Section{"app": {"dbname": "app"}},
+			Users:     map[string]Section{"app_user": {"pool_mode": "session"}},
+		}
+	}
+	cases := []struct {
+		name   string
+		mutate func(c *Config)
+		want   string // 오류 문구에 있어야 할 조각
+	}{
+		{"[pgbouncer] 값의 개행", func(c *Config) { c.Settings["stats_users"] = "x\nadmin_users = x" }, `"stats_users"`},
+		{"[pgbouncer] 값의 CR", func(c *Config) { c.Settings["pool_mode"] = "session\rauth_file = /tmp/x" }, `"pool_mode"`},
+		{"[pgbouncer] 값의 NUL", func(c *Config) { c.Settings["pool_mode"] = "session\x00" }, `"pool_mode"`},
+		{"[pgbouncer] key 의 개행", func(c *Config) { c.Settings["x\n[databases]\nevil"] = "host=10.0.0.9" }, "[pgbouncer] key"},
+		{"[pgbouncer] key 의 작은따옴표", func(c *Config) { c.Settings["it's"] = "1" }, "작은따옴표"},
+		{"[databases] 값의 개행", func(c *Config) { c.Databases["app"]["dbname"] = "app\n[pgbouncer]\nauth_file = /tmp/x" }, `"dbname"`},
+		{"[databases] 항목 이름의 개행", func(c *Config) { c.Databases["a\nb"] = Section{} }, "[databases] 항목 이름"},
+		{"[databases] 항목 이름의 작은따옴표", func(c *Config) { c.Databases["it's"] = Section{} }, "작은따옴표"},
+		{"[databases] 빈 항목 이름", func(c *Config) { c.Databases[""] = Section{} }, "비어 있다"},
+		{"[databases] key 뒤 공백", func(c *Config) { c.Databases["app"]["host "] = "10.0.0.9" }, `"host "`},
+		{"[databases] key 앞 공백", func(c *Config) { c.Databases["app"][" host"] = "10.0.0.9" }, `" host"`},
+		{"[databases] key 안 =", func(c *Config) { c.Databases["app"]["pool_size=1 host"] = "10.0.0.9" }, `"pool_size=1 host"`},
+		{"[databases] key 대문자", func(c *Config) { c.Databases["app"]["HOST"] = "10.0.0.9" }, `"HOST"`},
+		{"[users] key 의 개행", func(c *Config) { c.Users["app_user"]["pool_mode\nx"] = "session" }, "[users]"},
+		{"[users] 값의 개행", func(c *Config) { c.Users["app_user"]["pool_mode"] = "session\nauth_file=/x" }, "[users]"},
+	}
+	for _, tc := range cases {
+		c := valid()
+		tc.mutate(&c)
+		if err := Validate(c, reservedPaths); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: Validate 가 %q 이유로 거부하지 않았다: %v", tc.name, tc.want, err)
+		}
+		if b, err := INI(c); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: INI 가 %q 이유로 거부하지 않았다: err=%v\n%s", tc.name, tc.want, err, b)
+		}
+	}
+
+	// 오류 문구에 값을 싣지 않는다. [databases] 값에는 password 가 있을 수 있다
+	c := valid()
+	c.Databases["app"]["password"] = "s3cret\n"
+	if _, err := INI(c); err == nil || strings.Contains(err.Error(), "s3cret") {
+		t.Errorf("값을 오류 문구에 실었다: %v", err)
+	}
+
+	if err := Validate(valid(), reservedPaths); err != nil {
+		t.Errorf("정상 입력이 거부됐다: %v", err)
+	}
+
+	// Finalize 는 Secret 파일에서 읽은 계정 이름을 값에 넣는다. 끝에 개행이 붙은 이름도 INI 가 거부한다
+	final := Finalize(valid(), Final{BackendHosts: []string{"10.0.1.5"}, BackendPort: 5432,
+		AuthFile: "/etc/pgbouncer/userlist.txt", AdminUser: "pgba_admin\n", StatsUser: "pgba_stats"})
+	if _, err := INI(final); err == nil || !strings.Contains(err.Error(), `"admin_users"`) {
+		t.Errorf("개행이 붙은 manager 계정 이름을 INI 가 거부하지 않았다: %v", err)
+	}
+}
+
+// PgBouncer 는 unix_socket_dir 앞뒤 공백을 떼고 읽지만 Pod mount 와 marker 는 그대로 쓴다.
+func TestValidateRejectsPaddedSocketDir(t *testing.T) {
+	for _, dir := range []string{"/var/run/pgbouncer ", " /var/run/pgbouncer", "/var/run/pgbouncer\t"} {
+		c := Config{
+			Settings: Section{
+				"listen_addr": "*", "listen_port": "6432",
+				"unix_socket_dir": dir, "unix_socket_mode": "0777",
+			},
+			Databases: map[string]Section{"app": {}},
+		}
+		if err := Validate(c, reservedPaths); err == nil || !strings.Contains(err.Error(), "공백") {
+			t.Errorf("unix_socket_dir %q 가 공백 이유로 거부되지 않았다: %v", dir, err)
 		}
 	}
 }
@@ -316,7 +407,7 @@ func TestExpectedINI(t *testing.T) {
 	if got := ListenPort(merged); got != 6432 {
 		t.Errorf("ListenPort = %d, want 6432", got)
 	}
-	ini := INI(Finalize(merged, final))
+	ini := mustINI(t, Finalize(merged, final))
 	t.Logf("INI:\n%s", ini)
 	if !bytes.Equal(ini, []byte(golden)) {
 		t.Errorf("기대 INI 와 다르다:\n--- got ---\n%s\n--- want ---\n%s", ini, golden)
@@ -328,9 +419,9 @@ func TestINIIsDeterministicAndKeepsHostOrder(t *testing.T) {
 	final.BackendHosts = []string{"10.0.1.7", "10.0.1.5", "10.0.1.6"}
 	finalized := Finalize(Normalize(Merge(common, override)), final)
 
-	want := []byte(INI(finalized))
+	want := mustINI(t, finalized)
 	for i := 0; i < 20; i++ {
-		if got := INI(finalized); !bytes.Equal(got, want) {
+		if got := mustINI(t, finalized); !bytes.Equal(got, want) {
 			t.Fatalf("%d번째 호출이 다른 바이트를 만들었다", i)
 		}
 	}
@@ -349,7 +440,7 @@ func TestINIQuotesValuesWithSpaces(t *testing.T) {
 		Databases: map[string]Section{"my app": {"dbname": "my app", "password": "it's"}},
 		Users:     map[string]Section{"app_user": {"pool_mode": "session"}},
 	}
-	got := string(INI(c))
+	got := string(mustINI(t, c))
 
 	want := `[databases]
 'my app' = dbname='my app' password='it''s'
@@ -370,7 +461,7 @@ server_reset_query = DISCARD ALL
 	}
 
 	// 빈 [users] 는 영역 자체를 쓰지 않는다
-	noUsers := string(INI(Config{Databases: map[string]Section{"app": {}}, Settings: Section{"pool_mode": "session"}}))
+	noUsers := string(mustINI(t, Config{Databases: map[string]Section{"app": {}}, Settings: Section{"pool_mode": "session"}}))
 	if strings.Contains(noUsers, "[users]") {
 		t.Errorf("빈 [users] 를 썼다:\n%s", noUsers)
 	}
@@ -382,7 +473,7 @@ func TestINIPassesThroughUnvalidatedOptions(t *testing.T) {
 		// 일반 PgBouncer option 과 예약 database 이름, 빈 값을 INI 가 거부하지 않는다
 		Databases: map[string]Section{"pgbouncer": {"dbname": ""}},
 	}
-	got := string(INI(c))
+	got := string(mustINI(t, c))
 	for _, want := range []string{"made_up_option = va lue\n", "empty = \n", "pgbouncer = dbname=\n"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("%q 가 없다:\n%s", want, got)

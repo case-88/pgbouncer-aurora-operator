@@ -38,7 +38,12 @@ func Normalize(c Config) Config {
 func Validate(c Config, reservedPaths []string) error {
 	var errs []error
 
-	for _, key := range []string{"auth_file", "load_balance_hosts", "server_round_robin"} {
+	if err := Syntax(c); err != nil {
+		errs = append(errs, err)
+	}
+
+	// conffile 은 RELOAD 가 읽을 설정 파일 경로다. 사용자가 바꾸면 Agent 가 렌더한 파일을 읽지 않는다.
+	for _, key := range []string{"auth_file", "conffile", "load_balance_hosts", "server_round_robin"} {
 		if _, ok := c.Settings[key]; ok {
 			errs = append(errs, fmt.Errorf("[pgbouncer] %q 는 operator 소유다", key))
 		}
@@ -68,6 +73,9 @@ func Validate(c Config, reservedPaths []string) error {
 	dir := c.Settings["unix_socket_dir"]
 	if strings.TrimSpace(dir) == "" {
 		errs = append(errs, errors.New("unix_socket_dir 는 비어 있을 수 없다"))
+	} else if strings.TrimSpace(dir) != dir {
+		// PgBouncer 는 값 앞뒤 공백을 떼고 읽는다. Pod mount 경로·marker 는 이 문자열을 그대로 쓰므로 갈라진다.
+		errs = append(errs, fmt.Errorf("unix_socket_dir 앞뒤에 공백이 있을 수 없다: %q", dir))
 	} else {
 		if !path.IsAbs(dir) {
 			errs = append(errs, fmt.Errorf("unix_socket_dir 는 절대 경로여야 한다: %q", dir))
