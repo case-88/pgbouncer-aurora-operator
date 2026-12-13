@@ -350,7 +350,7 @@ make check      # generate + test + diagram check + "generated files are committ
 make image IMAGE=… PLATFORM=linux/arm64
 ```
 
-The live harness for a dedicated Aurora cluster lives in [`test/live/`](test/live/README.md). `internal/guard` fails the test suite when a package import breaks the layering rules.
+The live harness for a dedicated Aurora cluster lives in [`test/live/`](test/live/README.md).
 
 ## Project status
 
