@@ -153,12 +153,14 @@ type ReportStatus struct {
 	Groups    map[string]GroupReport     `json:"groups,omitempty"`
 	Published map[string]PublishedReport `json:"published,omitempty"`
 	// Health 의 밖의 key 는 lane(source·target), 안의 key 는 인스턴스 이름이다.
-	Health       map[string]map[string]string `json:"health,omitempty"`
-	AckedPods    map[string][]string          `json:"ackedPods,omitempty"`
-	Gate         string                       `json:"gate,omitempty"`
-	Metadata     *MetadataReport              `json:"metadata,omitempty"`
-	SelfResumed  []string                     `json:"selfResumed,omitempty"`
-	LastObserved *metav1.Time                 `json:"lastObserved,omitempty"`
+	Health    map[string]map[string]string `json:"health,omitempty"`
+	AckedPods map[string][]string          `json:"ackedPods,omitempty"`
+	Gate      string                       `json:"gate,omitempty"`
+	// GateReasons 는 gate 판정의 이유다(Decision.Gate.Reasons). Open 이어도 남는다.
+	GateReasons  []string        `json:"gateReasons,omitempty"`
+	Metadata     *MetadataReport `json:"metadata,omitempty"`
+	SelfResumed  []string        `json:"selfResumed,omitempty"`
+	LastObserved *metav1.Time    `json:"lastObserved,omitempty"`
 }
 
 // GroupReport 는 그룹 하나의 표시다.

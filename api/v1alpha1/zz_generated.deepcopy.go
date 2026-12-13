@@ -670,6 +670,11 @@ func (in *ReportStatus) DeepCopyInto(out *ReportStatus) {
 			(*out)[key] = outVal
 		}
 	}
+	if in.GateReasons != nil {
+		in, out := &in.GateReasons, &out.GateReasons
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
 	if in.Metadata != nil {
 		in, out := &in.Metadata, &out.Metadata
 		*out = new(MetadataReport)
@@ -1123,6 +1128,16 @@ func (in *WorkloadSpec) DeepCopyInto(out *WorkloadSpec) {
 	if in.PodDisruptionBudget != nil {
 		in, out := &in.PodDisruptionBudget, &out.PodDisruptionBudget
 		*out = new(PodDisruptionBudgetSpec)
+		(*in).DeepCopyInto(*out)
+	}
+	if in.PodSecurityContext != nil {
+		in, out := &in.PodSecurityContext, &out.PodSecurityContext
+		*out = new(corev1.PodSecurityContext)
+		(*in).DeepCopyInto(*out)
+	}
+	if in.SecurityContext != nil {
+		in, out := &in.SecurityContext, &out.SecurityContext
+		*out = new(corev1.SecurityContext)
 		(*in).DeepCopyInto(*out)
 	}
 }

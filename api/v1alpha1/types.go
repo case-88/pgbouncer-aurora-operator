@@ -250,6 +250,10 @@ type WorkloadSpec struct {
 	ExtraInitContainers []corev1.Container `json:"extraInitContainers,omitempty"`
 	// PodDisruptionBudget 은 그룹 Deployment 하나를 보호한다.
 	PodDisruptionBudget *PodDisruptionBudgetSpec `json:"podDisruptionBudget,omitempty"`
+	// PodSecurityContext 는 Pod 수준 securityContext 다. Pod Security Admission restricted namespace 에 필요하다.
+	PodSecurityContext *corev1.PodSecurityContext `json:"podSecurityContext,omitempty"`
+	// SecurityContext 는 PgBouncer container 의 securityContext 다. Agent 두 container 는 operator 가 정한다.
+	SecurityContext *corev1.SecurityContext `json:"securityContext,omitempty"`
 }
 
 // WorkloadOverrideSpec 은 그룹별로 실제로 달라질 수 있는 workload 값이다.
