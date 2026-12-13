@@ -21,6 +21,7 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observation"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observation/clocktest"
 )
 
@@ -204,5 +205,68 @@ func TestPrecheck(t *testing.T) {
 	}
 	if len(cms) != 1 || cms[reader] == nil || cms[control.PgBouncerGroup{Role: control.RoleWriter}] != nil {
 		t.Fatalf("precheck = %v", cms)
+	}
+}
+
+// workload 를 맞추지 못하는 tick 에도 Pod 모양을 바꾸지 않는 게시는 나간다. 계속되는 workload 오류 하나가 failover
+// 게시를 영원히 막지 않게 한다(D-113). listen_port 를 바꾸는 게시는 workload 가 맞춰질 때까지 미룬다.
+func TestPublishSurvivesWorkloadFailure(t *testing.T) {
+	ctx := context.Background()
+	cr := createCR(t)
+	in, _ := Merge(cr)
+	e := Executor{Client: k8s, Clock: observation.RealClock{}}
+	writer := control.PgBouncerGroup{Role: control.RoleWriter}
+	first := writerPublication()
+	if err := e.Effects(ctx, in, control.Decision{Publish: map[control.PgBouncerGroup]control.Publication{writer: first}}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	// 남의 Deployment 가 writer 그룹 이름을 차지해 workload 수렴이 계속 실패한다.
+	foreign := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: control.GroupName(cr.Name, writer), Namespace: cr.Namespace},
+		Spec: appsv1.DeploymentSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"x": "y"}},
+			Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"x": "y"}},
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "busybox"}}}}}}
+	if err := k8s.Create(ctx, foreign); err != nil {
+		t.Fatal(err)
+	}
+	read := func() contract.Desired {
+		var cm corev1.ConfigMap
+		if err := k8s.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: contract.ConfigMapName(cr.Name, writer.String())}, &cm); err != nil {
+			t.Fatal(err)
+		}
+		d, err := contract.Decode([]byte(cm.Data[contract.CurrentKey]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+
+	failover := first
+	failover.Generation, failover.Hosts = 2, []string{"orders-2.c9x1.rds"}
+	cms, _ := e.Precheck(ctx, cr)
+	err := e.Effects(ctx, in, control.Decision{Workload: true, AgentImage: images("agent:v1"),
+		Publish: map[control.PgBouncerGroup]control.Publication{writer: failover}}, cms, nil)
+	if err == nil {
+		t.Fatal("the foreign deployment must surface as an error")
+	}
+	if got := read(); got.DesiredGeneration != 2 || got.BackendHosts[0] != "orders-2.c9x1.rds" {
+		t.Fatalf("the failover publication must go out despite the workload error: %+v", got)
+	}
+
+	// listen_port 를 바꾸는 게시는 Pod 와 어긋나므로 workload 실패 중에는 내지 않는다.
+	if cr.Spec.PgBouncer.Config.PgBouncer == nil {
+		cr.Spec.PgBouncer.Config.PgBouncer = map[string]string{}
+	}
+	cr.Spec.PgBouncer.Config.PgBouncer["listen_port"] = "6440"
+	in2, rej := Merge(cr)
+	if len(rej) > 0 {
+		t.Fatalf("rejects: %v", rej)
+	}
+	moved := failover
+	moved.Generation = 3
+	cms, _ = e.Precheck(ctx, cr)
+	_ = e.Effects(ctx, in2, control.Decision{Workload: true, AgentImage: images("agent:v1"),
+		Publish: map[control.PgBouncerGroup]control.Publication{writer: moved}}, cms, nil)
+	if got := read(); got.DesiredGeneration != 2 {
+		t.Fatalf("a port change must wait for the workload: generation %d", got.DesiredGeneration)
 	}
 }

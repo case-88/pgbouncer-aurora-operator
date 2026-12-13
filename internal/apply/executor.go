@@ -84,18 +84,27 @@ func (e Executor) CommitStatus(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 //	8 cutover 옛 key 정리    (23단계)
 //	9 Pod 회수               (23단계)
 func (e Executor) Effects(ctx context.Context, in RenderInput, d control.Decision, cms map[control.PgBouncerGroup]*corev1.ConfigMap, cutover map[control.PgBouncerGroup][]byte) error {
+	// 1~3 단계의 실패는 그 자리에서 끝내지 않는다. 끝내면 admission 거부·quota 처럼 계속되는 workload 오류 하나가
+	// 모든 그룹의 Desired 게시를 막아 failover 가 영원히 나가지 않는다. 대신 남은 단계 중 Pod 모양을 바꾸지 않는
+	// 게시만 내고 그 오류를 돌려준다(D-113).
+	var early error
 	if d.Workload {
 		// 1 그룹별 수렴, 2 대표 reader Service
 		if err := e.convergeGroups(ctx, in, d); err != nil {
-			return err
-		}
-		if err := e.convergeReaderService(ctx, in); err != nil {
-			return fmt.Errorf("reader service: %w", err)
+			early = err
+		} else if err := e.convergeReaderService(ctx, in); err != nil {
+			early = fmt.Errorf("reader service: %w", err)
 		}
 	}
 	// 3 traffic label. workload 권한을 보지 않는다 — 게시가 막힌 tick 에도 트래픽은 판정을 따른다
 	if err := e.patchTraffic(ctx, in, d.Traffic); err != nil {
-		return err
+		early = errors.Join(early, err)
+	}
+	if early != nil {
+		if err := e.publish(ctx, in, d, cms, true); err != nil {
+			return errors.Join(early, err)
+		}
+		return early
 	}
 	if d.Workload {
 		// 4 사라진 그룹 정리
@@ -114,7 +123,7 @@ func (e Executor) Effects(ctx context.Context, in RenderInput, d control.Decisio
 		}
 	}
 	// 7 Desired 게시
-	if err := e.publish(ctx, in, d, cms); err != nil {
+	if err := e.publish(ctx, in, d, cms, false); err != nil {
 		return err
 	}
 	// 8 cutover 옛 key 정리, 9 Pod 회수
@@ -125,7 +134,10 @@ func (e Executor) Effects(ctx context.Context, in RenderInput, d control.Decisio
 }
 
 // publish 는 7번이다. writer 그룹 다음 키 정렬한 reader 그룹 순서로, d.Publish 에 있는 그룹만 쓴다.
-func (e Executor) publish(ctx context.Context, in RenderInput, d control.Decision, cms map[control.PgBouncerGroup]*corev1.ConfigMap) error {
+// sameShapeOnly 이면 지금 실행 중인 Pod 의 모양(listen_port·unix_socket_dir)을 바꾸지 않는 게시만 낸다. 그 두 값은
+// Pod template 과 Agent marker 가 쥐고 있어, workload 를 맞추지 못한 tick 에 바꿔 게시하면 PgBouncer 가 듣는 곳과
+// 어긋난다. 현행 key 가 없는 그룹(새 그룹)도 내지 않는다.
+func (e Executor) publish(ctx context.Context, in RenderInput, d control.Decision, cms map[control.PgBouncerGroup]*corev1.ConfigMap, sameShapeOnly bool) error {
 	for _, g := range publishOrder(d.Publish) {
 		cm := cms[g]
 		if cm == nil && d.HoldGroupCreate {
@@ -141,7 +153,7 @@ func (e Executor) publish(ctx context.Context, in RenderInput, d control.Decisio
 		if err != nil {
 			return fmt.Errorf("publish %s: %w", g, err)
 		}
-		if !write {
+		if !write || (sameShapeOnly && !samePodShape(desired, current)) {
 			continue
 		}
 		if err := e.writeKey(ctx, in.CR, g, desired, cm, true); err != nil {
@@ -211,4 +223,24 @@ func (e Executor) writeRaw(ctx context.Context, cr *v1alpha1.PgBouncerAurora, g 
 	obj.Annotations[PublishedAtAnnotation(key)] = at
 	obj.Annotations[SHAAnnotation(key)] = sha
 	return e.Client.Update(ctx, obj)
+}
+
+// podShapeKeys 는 Pod template·Agent marker 가 고정하는 PgBouncer 설정이다(D-103).
+var podShapeKeys = [...]string{"listen_port", "unix_socket_dir"}
+
+// samePodShape 는 현행 게시와 새 게시가 Pod 모양에서 같은가다. 현행이 없거나 깨졌으면 false 다.
+func samePodShape(next contract.Desired, current []byte) bool {
+	if len(current) == 0 {
+		return false
+	}
+	cur, err := contract.Decode(current)
+	if err != nil {
+		return false
+	}
+	for _, k := range podShapeKeys {
+		if cur.Settings[k] != next.Settings[k] {
+			return false
+		}
+	}
+	return true
 }
