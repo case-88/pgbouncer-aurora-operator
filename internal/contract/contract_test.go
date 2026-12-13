@@ -104,8 +104,15 @@ func TestEncodeNormalizesNilMaps(t *testing.T) {
 	if bytes.Contains(got, []byte("null")) {
 		t.Errorf("nil 이 null 로 나갔다:\n%s", got)
 	}
-	if d.Settings != nil || d.Databases != nil || d.Users != nil {
-		t.Error("Encode 가 입력 map 을 바꿨다")
+
+	// 안쪽 nil 항목을 정규화하더라도 호출자의 map 은 그대로다.
+	in := sampleDesired()
+	in.Databases = map[string]map[string]string{"app": nil}
+	if _, err := Encode(in); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := in.Databases["app"]; !ok || v != nil {
+		t.Errorf("Encode 가 입력 map 을 바꿨다: %#v", in.Databases)
 	}
 }
 
@@ -128,7 +135,7 @@ func TestDecodeIsExactMatch(t *testing.T) {
 		{"role 밖의 값", `"role":"writer"`, `"role":"primary"`, "role", false},
 		{"applyMode 밖의 값", `"applyMode":"pauseReloadResume"`, `"applyMode":"bogus"`, "applyMode", false},
 		{"port 0", `"backendPort":5432`, `"backendPort":0`, "backendPort", false},
-		{"port 70000", `"backendPort":5432`, `"backendPort":70000`, "backendPort", false},
+		{"port 65536", `"backendPort":5432`, `"backendPort":65536`, "backendPort", false},
 		{"빈 host", `"backendHosts":["10.0.2.31"]`, `"backendHosts":[""]`, "빈 항목", false},
 		{"빈 host 목록", `"backendHosts":["10.0.2.31"]`, `"backendHosts":[]`, "backendHosts", false},
 		{"음수 skipReload", `"skipReloadAfterGeneration":0`, `"skipReloadAfterGeneration":-1`, "skipReloadAfterGeneration", false},
@@ -152,6 +159,12 @@ func TestDecodeIsExactMatch(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("port 65535", func(t *testing.T) {
+		if _, err := Decode([]byte(mustPatch(t, text, `"backendPort":5432`, `"backendPort":65535`))); err != nil {
+			t.Errorf("상한 65535 가 거부됐다: %v", err)
+		}
+	})
 
 	t.Run("trailing data", func(t *testing.T) {
 		if _, err := Decode([]byte(text + ` {}`)); err == nil {

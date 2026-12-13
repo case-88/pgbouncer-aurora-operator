@@ -70,7 +70,8 @@ func TestOverrideCannotTouchCommonOnlyKeys(t *testing.T) {
 	if err == nil {
 		t.Fatal("공통 전용 key 다섯을 모두 건드렸는데 통과했다")
 	}
-	for _, key := range commonOnlyKeys {
+	// 구현의 목록이 아니라 명세의 다섯 key 를 글자로 확인한다.
+	for _, key := range []string{"listen_addr", "listen_port", "unix_socket_dir", "unix_socket_mode", "auth_file"} {
 		if !strings.Contains(err.Error(), key) {
 			t.Errorf("위반 목록에 %q 가 없다: %v", key, err)
 		}
@@ -94,10 +95,6 @@ func TestNormalizeFillsOnlyMissing(t *testing.T) {
 			t.Errorf("Normalize 의 %s = %q, want %q", key, got.Settings[key], want)
 		}
 	}
-	if empty.Settings != nil {
-		t.Error("입력 Config 를 바꿨다")
-	}
-
 	// 사용자가 적은 값은 그대로 둔다
 	user := Config{Settings: Section{
 		"listen_addr":     "10.0.0.1",
@@ -112,14 +109,30 @@ func TestNormalizeFillsOnlyMissing(t *testing.T) {
 	if got.Settings["unix_socket_mode"] != DefaultUnixSocketMode {
 		t.Errorf("빠진 unix_socket_mode 를 채우지 않았다: %v", got.Settings)
 	}
+	// 입력 map 을 공유하지 않는다: 결과를 고쳐도, 채운 뒤에도 user 는 그대로다
+	got.Settings["listen_addr"] = "changed"
+	if _, filled := user.Settings["unix_socket_mode"]; filled || user.Settings["listen_addr"] != "10.0.0.1" {
+		t.Errorf("Normalize 가 입력을 바꿨다: %v", user.Settings)
+	}
 
 	// 빈 문자열은 "적지 않음" 이 아니다. Normalize 는 그대로 두고 Validate 가 거부한다
-	blank := Normalize(Config{Settings: Section{"listen_addr": ""}})
+	blank := Normalize(Config{Settings: Section{"listen_addr": ""}, Databases: map[string]Section{"app": {"dbname": "app"}}})
 	if blank.Settings["listen_addr"] != "" {
 		t.Errorf("빈 listen_addr 를 %q 로 바꿨다", blank.Settings["listen_addr"])
 	}
-	if err := Validate(blank, reservedPaths); err == nil {
-		t.Error("빈 listen_addr 를 Validate 가 통과시켰다")
+	if err := Validate(blank, reservedPaths); err == nil || !strings.Contains(err.Error(), "listen_addr") {
+		t.Errorf("빈 listen_addr 를 Validate 가 listen_addr 이유로 거부하지 않았다: %v", err)
+	}
+
+	// listen_port 는 앞자리 0 없는 10진수만 받는다. PgBouncer 는 "06432" 를 8진수로 읽는다.
+	for port, ok := range map[string]bool{"6432": true, "1": true, "65535": true, "06432": false, "+6432": false, "0x1920": false, "65536": false, "0": false} {
+		c := Normalize(Config{Settings: Section{"listen_port": port}, Databases: map[string]Section{"app": {"dbname": "app"}}})
+		if got := ListenPort(c) != 0; got != ok {
+			t.Errorf("ListenPort(%q) accepted=%v, want %v", port, got, ok)
+		}
+		if err := Validate(c, reservedPaths); (err == nil) != ok {
+			t.Errorf("Validate(listen_port=%q) err=%v, want accepted=%v", port, err, ok)
+		}
 	}
 }
 

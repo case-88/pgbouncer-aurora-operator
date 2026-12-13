@@ -122,6 +122,16 @@ func TestCRDIsAcceptedByAPIServerValidation(t *testing.T) {
 		t.Errorf("CRD 가 API server 검증을 통과하지 못한다: %v", errs)
 	}
 
+	// trim 은 Kubernetes 하위 설명만 지우고 operator 필드 설명은 남긴다.
+	spec := internal.Properties["spec"]
+	pgb := spec.Properties["pgbouncer"]
+	if pgb.Description == "" || pgb.Properties["additionalReaders"].Description == "" {
+		t.Error("operator field descriptions were trimmed")
+	}
+	if d := pgb.Properties["affinity"].Properties["nodeAffinity"].Description; d != "" {
+		t.Errorf("kubernetes sub-field description survived trim: %q", d)
+	}
+
 	// 1차 설계의 예시 CR 은 그대로 통과한다
 	example := loadCRFile(t, exampleCRPath)
 	structuraldefaulting.Default(example, structural)
@@ -143,7 +153,28 @@ func TestCRDIsAcceptedByAPIServerValidation(t *testing.T) {
 		}, "spec.agent.logFormat"},
 		{"listen_port 70000", func(spec map[string]interface{}) {
 			child(t, child(t, spec, "pgbouncer"), "config")["pgbouncer"] = map[string]interface{}{"listen_port": "70000"}
-		}, "listen_port must be 1..65535"},
+		}, "listen_port must be a decimal 1..65535"},
+		{"listen_port abc", func(spec map[string]interface{}) {
+			child(t, child(t, spec, "pgbouncer"), "config")["pgbouncer"] = map[string]interface{}{"listen_port": "abc"}
+		}, "listen_port must be a decimal 1..65535"},
+		{"listen_port leading zero", func(spec map[string]interface{}) {
+			child(t, child(t, spec, "pgbouncer"), "config")["pgbouncer"] = map[string]interface{}{"listen_port": "06432"}
+		}, "listen_port must be a decimal 1..65535"},
+		{"strategy Recreate", func(spec map[string]interface{}) {
+			child(t, spec, "pgbouncer")["strategy"] = map[string]interface{}{"type": "Recreate"}
+		}, "spec.pgbouncer.strategy.type"},
+		{"terminationGracePeriodSeconds -1", func(spec map[string]interface{}) {
+			child(t, spec, "pgbouncer")["terminationGracePeriodSeconds"] = -1
+		}, "spec.pgbouncer.terminationGracePeriodSeconds"},
+		{"writer service ExternalName", func(spec map[string]interface{}) {
+			ensure(spec, "services", "writer")["type"] = "ExternalName"
+		}, "spec.services.writer.type"},
+		{"reader service SameZone", func(spec map[string]interface{}) {
+			ensure(spec, "services", "reader")["trafficDistribution"] = "SameZone"
+		}, "spec.services.reader.trafficDistribution"},
+		{"additionalReaders key Az_A", func(spec map[string]interface{}) {
+			child(t, spec, "pgbouncer")["additionalReaders"] = map[string]interface{}{"Az_A": map[string]interface{}{}}
+		}, "additionalReaders keys must be RFC 1123 labels"},
 		{"unix_socket_mode 777", func(spec map[string]interface{}) {
 			child(t, child(t, spec, "pgbouncer"), "config")["pgbouncer"] = map[string]interface{}{"unix_socket_mode": "777"}
 		}, "unix_socket_mode must be a four-digit octal number"},
@@ -269,6 +300,20 @@ func lookup(obj map[string]interface{}, path ...string) (interface{}, bool) {
 		}
 	}
 	return cur, true
+}
+
+// ensure 는 path 의 객체를 돌려주고, 없으면 만든다.
+func ensure(obj map[string]interface{}, path ...string) map[string]interface{} {
+	cur := obj
+	for _, key := range path {
+		next, ok := cur[key].(map[string]interface{})
+		if !ok {
+			next = map[string]interface{}{}
+			cur[key] = next
+		}
+		cur = next
+	}
+	return cur
 }
 
 func child(t *testing.T, obj map[string]interface{}, key string) map[string]interface{} {

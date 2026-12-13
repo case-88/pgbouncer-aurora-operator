@@ -41,7 +41,6 @@ func TestScratchFakeClock(t *testing.T) {
 	if _, ok := receive(t, t3, "3s"); !ok {
 		t.Fatal("3s 타이머가 울리지 않았다")
 	}
-	t.Logf("fire order: [1s 2s 3s]")
 }
 
 func TestFakeClockFiresEarliestFirstAndHonorsStop(t *testing.T) {
@@ -53,13 +52,20 @@ func TestFakeClockFiresEarliestFirstAndHonorsStop(t *testing.T) {
 	stopped := clock.NewTimer(500 * time.Millisecond)
 	stopped.Stop()
 
-	clock.Advance(3 * time.Second)
-
+	// 이른 마감만 지난 시점에는 이른 타이머만 울린다.
+	clock.Advance(1500 * time.Millisecond)
 	if _, ok := receive(t, early, "early"); !ok {
-		t.Fatal("1s 타이머가 울리지 않았다")
+		t.Fatal("1s 타이머가 1.5s 에 울리지 않았다")
 	}
+	select {
+	case <-late.C():
+		t.Fatal("2s 타이머가 1.5s 에 울렸다")
+	default:
+	}
+
+	clock.Advance(1500 * time.Millisecond)
 	if _, ok := receive(t, late, "late"); !ok {
-		t.Fatal("2s 타이머가 울리지 않았다")
+		t.Fatal("2s 타이머가 3s 에 울리지 않았다")
 	}
 	select {
 	case <-stopped.C():

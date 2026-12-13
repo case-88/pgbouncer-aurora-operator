@@ -29,14 +29,14 @@ type TransitionStatus struct {
 	// Step 은 Started(Receipt 커밋, 외부 적용 미확인) 또는 Done(Ack 수렴 확인)이다.
 	Step string `json:"step,omitempty"`
 	// Since 는 현재 단계가 마지막으로 바뀐 시각이다.
-	Since metav1.Time `json:"since,omitempty"`
+	Since metav1.Time `json:"since"`
 	// OpenedAt 은 전환이 열린 시각이다.
-	OpenedAt metav1.Time `json:"openedAt,omitempty"`
+	OpenedAt metav1.Time `json:"openedAt"`
 	// EndedAt 이 없으면 진행 중이다.
 	EndedAt *metav1.Time   `json:"endedAt,omitempty"`
 	Exit    TransitionExit `json:"exit,omitempty"`
 	// Payload 는 전환 종류에 맞는 갈래 하나만 채운다.
-	Payload *TransitionPayload `json:"payload,omitempty"`
+	Payload TransitionPayload `json:"payload,omitempty"`
 }
 
 // TransitionPayload 는 전환 종류별 cursor 다.
@@ -47,7 +47,7 @@ type TransitionPayload struct {
 
 // WriterChangePayload 는 writer 변경 전환의 좌표다.
 type WriterChangePayload struct {
-	NewWriter string `json:"newWriter,omitempty"`
+	NewWriter string `json:"newWriter"`
 	OldWriter string `json:"oldWriter,omitempty"`
 	// Published 의 key 는 그룹 g.String() 이다.
 	Published       map[string]Receipt `json:"published,omitempty"`
@@ -57,13 +57,13 @@ type WriterChangePayload struct {
 
 // BlueGreenPayload 는 Blue/Green 전환의 cursor 다.
 type BlueGreenPayload struct {
-	DeploymentIdentifier string           `json:"deploymentIdentifier,omitempty"`
+	DeploymentIdentifier string           `json:"deploymentIdentifier"`
 	SourceStart          *StartGeneration `json:"sourceStart,omitempty"`
 	TargetWriterEndpoint string           `json:"targetWriterEndpoint,omitempty"`
 	TargetReaderEndpoint string           `json:"targetReaderEndpoint,omitempty"`
 	TargetPort           int32            `json:"targetPort,omitempty"`
 	TargetReaders        []string         `json:"targetReaders,omitempty"`
-	OneShot              bool             `json:"oneShot,omitempty"`
+	OneShot              bool             `json:"oneShot"`
 	// TargetIPPublished·Published 의 key 는 그룹 g.String() 이다.
 	TargetIPPublished map[string]Receipt `json:"targetIPPublished,omitempty"`
 	Published         map[string]Receipt `json:"published,omitempty"`
@@ -94,7 +94,7 @@ type CollectStatus struct {
 
 // BlueGreenCollect 는 배포 식별자와 두 lane 의 관측 기준이다.
 type BlueGreenCollect struct {
-	DeploymentIdentifier string            `json:"deploymentIdentifier,omitempty"`
+	DeploymentIdentifier string            `json:"deploymentIdentifier"`
 	Source               LaneCollect       `json:"source,omitempty"`
 	Target               TargetLaneCollect `json:"target,omitempty"`
 }
@@ -128,17 +128,17 @@ type StartGeneration struct {
 
 // AgentApproval 은 마지막으로 처리한 허가 사건의 결과다.
 type AgentApproval struct {
-	ID         string          `json:"id,omitempty"`
-	Source     string          `json:"source,omitempty"`
-	OccurredAt metav1.Time     `json:"occurredAt,omitempty"`
+	ID         string          `json:"id"`
+	Source     string          `json:"source"`
+	OccurredAt metav1.Time     `json:"occurredAt"`
 	Outcome    ApprovalOutcome `json:"outcome,omitempty"`
 	Reason     string          `json:"reason,omitempty"`
 }
 
 // AgentRollout 은 승인된 교체의 통행 권한과 cutover 목표다.
 type AgentRollout struct {
-	ApprovalID          string             `json:"approvalID,omitempty"`
-	Policy              AgentUpgradePolicy `json:"policy,omitempty"`
+	ApprovalID          string             `json:"approvalID"`
+	Policy              AgentUpgradePolicy `json:"policy"`
 	SpecImageAtApproval string             `json:"specImageAtApproval,omitempty"`
 	Image               string             `json:"image,omitempty"`
 	TargetContract      int32              `json:"targetContract,omitempty"`
@@ -191,7 +191,7 @@ type MetadataReport struct {
 
 // InstanceReport 는 인스턴스 하나의 표시다.
 type InstanceReport struct {
-	Name     string `json:"name,omitempty"`
+	Name     string `json:"name"`
 	Status   string `json:"status,omitempty"`
 	IsWriter bool   `json:"isWriter,omitempty"`
 }

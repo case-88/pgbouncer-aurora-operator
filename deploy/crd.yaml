@@ -1238,8 +1238,8 @@ spec:
                             map 전체를 보는 CEL 이 검사한다.
                           type: object
                           x-kubernetes-validations:
-                            - message: listen_port must be 1..65535
-                              rule: '!(''listen_port'' in self) || (self[''listen_port''].matches(''^[0-9]+$'') && int(self[''listen_port'']) >= 1 && int(self[''listen_port'']) <= 65535)'
+                            - message: listen_port must be a decimal 1..65535 without a leading zero
+                              rule: '!(''listen_port'' in self) || (self[''listen_port''].matches(''^[1-9][0-9]{0,4}$'') && int(self[''listen_port'']) >= 1 && int(self[''listen_port'']) <= 65535)'
                             - message: unix_socket_mode must be a four-digit octal number
                               rule: '!(''unix_socket_mode'' in self) || self[''unix_socket_mode''].matches(''^[0-7]{4}$'')'
                         users:
@@ -2659,8 +2659,8 @@ spec:
                                 map 전체를 보는 CEL 이 검사한다.
                               type: object
                               x-kubernetes-validations:
-                                - message: listen_port must be 1..65535
-                                  rule: '!(''listen_port'' in self) || (self[''listen_port''].matches(''^[0-9]+$'') && int(self[''listen_port'']) >= 1 && int(self[''listen_port'']) <= 65535)'
+                                - message: listen_port must be a decimal 1..65535 without a leading zero
+                                  rule: '!(''listen_port'' in self) || (self[''listen_port''].matches(''^[1-9][0-9]{0,4}$'') && int(self[''listen_port'']) >= 1 && int(self[''listen_port'']) <= 65535)'
                                 - message: unix_socket_mode must be a four-digit octal number
                                   rule: '!(''unix_socket_mode'' in self) || self[''unix_socket_mode''].matches(''^[0-7]{4}$'')'
                             users:
@@ -5032,8 +5032,8 @@ spec:
                                 map 전체를 보는 CEL 이 검사한다.
                               type: object
                               x-kubernetes-validations:
-                                - message: listen_port must be 1..65535
-                                  rule: '!(''listen_port'' in self) || (self[''listen_port''].matches(''^[0-9]+$'') && int(self[''listen_port'']) >= 1 && int(self[''listen_port'']) <= 65535)'
+                                - message: listen_port must be a decimal 1..65535 without a leading zero
+                                  rule: '!(''listen_port'' in self) || (self[''listen_port''].matches(''^[1-9][0-9]{0,4}$'') && int(self[''listen_port'']) >= 1 && int(self[''listen_port'']) <= 65535)'
                                 - message: unix_socket_mode must be a four-digit octal number
                                   rule: '!(''unix_socket_mode'' in self) || self[''unix_socket_mode''].matches(''^[0-7]{4}$'')'
                             users:
@@ -5426,6 +5426,10 @@ spec:
                           type: string
                         source:
                           type: string
+                      required:
+                        - id
+                        - occurredAt
+                        - source
                       type: object
                     agentRollout:
                       description: AgentRollout 은 승인된 교체의 통행 권한과 cutover 목표다.
@@ -5450,6 +5454,9 @@ spec:
                         targetContract:
                           format: int32
                           type: integer
+                      required:
+                        - approvalID
+                        - policy
                       type: object
                     blueGreen:
                       description: BlueGreenCollect 는 배포 식별자와 두 lane 의 관측 기준이다.
@@ -5533,6 +5540,8 @@ spec:
                             writerEndpoint:
                               type: string
                           type: object
+                      required:
+                        - deploymentIdentifier
                       type: object
                     lastDeployment:
                       type: string
@@ -5669,6 +5678,8 @@ spec:
                                 type: string
                               status:
                                 type: string
+                            required:
+                              - name
                             type: object
                           type: array
                       type: object
@@ -5831,6 +5842,9 @@ spec:
                               type: array
                             targetWriterEndpoint:
                               type: string
+                          required:
+                            - deploymentIdentifier
+                            - oneShot
                           type: object
                         writer:
                           description: WriterChangePayload 는 writer 변경 전환의 좌표다.
@@ -5874,6 +5888,8 @@ spec:
                               type: string
                             refreshResolved:
                               type: boolean
+                          required:
+                            - newWriter
                           type: object
                       type: object
                     phase:
@@ -5892,6 +5908,9 @@ spec:
                         - WriterChange
                         - BlueGreen
                       type: string
+                  required:
+                    - openedAt
+                    - since
                   type: object
               type: object
           type: object

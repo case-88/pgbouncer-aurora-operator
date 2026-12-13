@@ -61,8 +61,8 @@ func Validate(c Config, reservedPaths []string) error {
 	}
 
 	port := c.Settings["listen_port"]
-	if p, err := strconv.Atoi(port); err != nil || p < 1 || p > 65535 {
-		errs = append(errs, fmt.Errorf("listen_port 는 1~65535 여야 한다: %q", port))
+	if ListenPort(c) == 0 {
+		errs = append(errs, fmt.Errorf("listen_port 는 앞자리 0 없는 10진수 1~65535 여야 한다: %q", port))
 	}
 
 	dir := c.Settings["unix_socket_dir"]
@@ -89,10 +89,15 @@ func Validate(c Config, reservedPaths []string) error {
 	return errors.Join(errs...)
 }
 
-// ListenPort 는 Normalize·Validate 를 지난 listen_port 를 정수로 바꾼다.
-// 전제를 어긴 값이면 0 이다.
+// ListenPort 는 Normalize·Validate 를 지난 listen_port 를 정수로 바꾼다. 전제를 어긴 값이면 0 이다.
+// 앞자리 0 이나 부호가 붙은 값은 받지 않는다. PgBouncer 는 정수 설정을 strtol(base 0)로 읽어
+// "06432" 를 8진수 3354 로 듣는다. 그러면 Service targetPort 와 실제 수신 port 가 갈라진다.
 func ListenPort(c Config) int {
-	p, err := strconv.Atoi(c.Settings["listen_port"])
+	s := c.Settings["listen_port"]
+	if s == "" || s[0] < '1' || s[0] > '9' {
+		return 0
+	}
+	p, err := strconv.Atoi(s)
 	if err != nil || p < 1 || p > 65535 {
 		return 0
 	}

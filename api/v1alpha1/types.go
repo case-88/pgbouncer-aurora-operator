@@ -197,7 +197,7 @@ type PgBouncerSpec struct {
 type PgBouncerConfigSpec struct {
 	// PgBouncer 는 [pgbouncer] 영역이다. 값이 문자열이라 listen_port 범위와 unix_socket_mode 형식은
 	// map 전체를 보는 CEL 이 검사한다.
-	// +kubebuilder:validation:XValidation:rule="!('listen_port' in self) || (self['listen_port'].matches('^[0-9]+$') && int(self['listen_port']) >= 1 && int(self['listen_port']) <= 65535)",message="listen_port must be 1..65535"
+	// +kubebuilder:validation:XValidation:rule="!('listen_port' in self) || (self['listen_port'].matches('^[1-9][0-9]{0,4}$') && int(self['listen_port']) >= 1 && int(self['listen_port']) <= 65535)",message="listen_port must be a decimal 1..65535 without a leading zero"
 	// +kubebuilder:validation:XValidation:rule="!('unix_socket_mode' in self) || self['unix_socket_mode'].matches('^[0-7]{4}$')",message="unix_socket_mode must be a four-digit octal number"
 	PgBouncer map[string]string `json:"pgbouncer,omitempty"`
 	// Databases 는 [databases] 다. 항목 이름이 key 이고 값이 그 항목의 설정 map 이다.

@@ -368,3 +368,24 @@ func writeSecret(t *testing.T, dir, name, value string) {
 		t.Fatal(err)
 	}
 }
+
+func TestWriteAtomicLeavesNoTempOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	// 대상 경로가 비어 있지 않은 디렉터리라 rename 이 실패한다.
+	path := filepath.Join(dir, "pgbouncer.ini")
+	if err := os.MkdirAll(filepath.Join(path, "child"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteAtomic(path, []byte("x\n")); err == nil {
+		t.Fatal("rename 이 실패해야 하는데 성공했다")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name() != "pgbouncer.ini" {
+			t.Errorf("실패 뒤 임시 파일이 남았다: %s", e.Name())
+		}
+	}
+}
