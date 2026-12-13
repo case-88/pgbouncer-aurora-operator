@@ -519,6 +519,72 @@ func TestBlueGreenWriterIPRefreshAfterResume(t *testing.T) {
 	if w := d.Publish[writerGroup]; w.Hosts[0] != "10.0.9.9" || w.Mode == ModeResume || w.Mode.Pauses() {
 		t.Fatalf("writer must follow the moved green IP without pausing: %+v", w)
 	}
+	// 두 번째 변화도 따라간다. 첫 갱신 뒤 최신 Receipt 는 갱신 세대이므로 RESUME 가드에 다시 걸리지 않는다.
+	e.step(t, true)
+	e.movedWriterIP = "10.0.9.10"
+	d = e.step(t, true)
+	if w := d.Publish[writerGroup]; w.Hosts[0] != "10.0.9.10" {
+		t.Fatalf("writer must follow a second green IP move: %+v", w)
+	}
+}
+
+// writer 쓰기 개방과 green writer IP 변화가 같은 tick 에 보이면, RESUME 이 경계를 넘을 때까지 host 를 바꾸지 않고
+// 그 뒤 더 큰 번호로 새 IP 를 게시한다. resume 세대는 Agent 가 파일을 쓰지 않으므로 거기 실린 host 는 적용되지 않는다.
+func TestBlueGreenWriterIPMoveWithResumeSameTick(t *testing.T) {
+	e := newBG()
+	twoWayToSwitchDone(t, e)
+	e.greenWritable = true
+	e.movedWriterIP = "10.0.9.9"
+	d := e.step(t, true) // Resume/Started
+	w := d.Publish[writerGroup]
+	if w.Mode != ModeResume {
+		t.Fatalf("setup: writer must publish RESUME: %+v", w)
+	}
+	if w.Hosts[0] == "10.0.9.9" {
+		t.Fatalf("RESUME must not carry the moved host: %+v", w)
+	}
+	resumeGen := w.Generation
+	var moved Publication
+	for i := 0; i < 4; i++ {
+		d = e.step(t, true)
+		if p := d.Publish[writerGroup]; len(p.Hosts) > 0 && p.Hosts[0] == "10.0.9.9" {
+			moved = p
+			break
+		}
+	}
+	if moved.Generation <= resumeGen || moved.Mode == ModeResume {
+		t.Fatalf("after RESUME the writer must move with a larger generation: resume=%d moved=%+v", resumeGen, moved)
+	}
+}
+
+// Settle 단계에서 실패로 끝낸 전환은 처리한 배포로 남기지 않는다(5.11b 7.2, D-111).
+func TestBlueGreenSettleFailureNotRecorded(t *testing.T) {
+	e := newBG()
+	twoWayToSwitchDone(t, e)
+	e.greenWritable = true
+	e.step(t, true)
+	e.step(t, true)
+	e.handedOver = true
+	var d Decision
+	for i := 0; i < 4; i++ {
+		d = e.step(t, true)
+		if phaseOf(d) == "Settle/Started" {
+			break
+		}
+	}
+	if phaseOf(d) != "Settle/Started" {
+		t.Fatalf("setup: %s", phaseOf(d))
+	}
+	e.status = observation.SwitchFailed
+	for i := 0; i < 6 && d.Status.Transition.EndedAt.IsZero(); i++ {
+		d = e.step(t, true)
+	}
+	if d.Status.Transition.EndedAt.IsZero() || d.Status.Transition.Exit != ExitFailed {
+		t.Fatalf("settle failure must end with Failed: %+v", d.Status.Transition)
+	}
+	if got := d.Status.Collect.LastDeployment; got != "" {
+		t.Fatalf("a failed settle must not record the deployment: %q", got)
+	}
 }
 
 // 준비 모드의 TLS 변경 세대는 현행 reloadKill 을 물려받지 않는다. TLS 변경은 server 를 다시 맺게 하므로
@@ -748,5 +814,18 @@ func TestBlueGreenOneGroupHandoverFails(t *testing.T) {
 	}
 	if r := d.Publish[defaultReaderGroup]; len(r.Hosts) != 1 || r.Hosts[0] != host("orders-2") {
 		t.Fatalf("the other group keeps its handed-over reader names: %+v", r)
+	}
+}
+
+// 같은 host 에서 사용자 설정만 바뀐 새 세대는 현행 reloadKill 을 물려받지 않는다. 물려받으면 설정 변경 하나로
+// Agent 가 client 연결을 끊는다(dropOldWriterConnections 로 failover 한 뒤의 writer key 가 그렇다).
+func TestSettingsChangeDoesNotInheritKill(t *testing.T) {
+	w := stableWorld()
+	w.published[writerGroup].Mode = ModeReloadKill
+	w.published[writerGroup].SettingsDigest = "old"
+	d := Decide(w.snapshot())
+	p := d.Publish[writerGroup]
+	if p.Generation <= w.published[writerGroup].Generation || p.Mode != ModeReload {
+		t.Fatalf("a settings change must publish a new reload generation: cur=%+v want=%+v", w.published[writerGroup], p)
 	}
 }

@@ -796,9 +796,15 @@ func bgRefreshTargetIPs(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor)
 	b := c.BlueGreen
 	for _, g := range groups {
 		if g == writerGroup {
-			// RESUME 세대가 아직 경계를 넘지 않았으면 갱신으로 덮지 않는다(같은 번호면 Published 가 이긴다).
-			// 넘은 뒤에는 현행 key 번호가 RESUME 번호 이상이라 갱신 Receipt 가 더 큰 번호를 받는다(5.11b:913).
-			if r, ok := b.Published[writerGroup]; ok && r.Mode == ModeResume && !passed(t, c, writerGroup, r) {
+			// PAUSE 가 걸려 있을 수 있는 동안(RESUME 이 아직 내구 게시되지 않음)은 writer host 를 바꾸지 않는다.
+			// 같은 tick 에 RESUME 세대가 그 host 를 싣고 이기면 Agent 는 resume 세대의 파일을 쓰지 않으므로 새 host 가
+			// 적용되지 않는다. writer 는 어차피 멈춰 있어 옮길 traffic 이 없다.
+			if b.ResumeObligation {
+				continue
+			}
+			// 최신 Receipt 가 RESUME 이고 아직 경계를 넘지 않았으면 덮지 않는다(같은 번호면 Published 가 이긴다).
+			// 경계를 넘은 뒤나 이미 갱신 Receipt 가 최신이면 갱신을 계속한다(5.11b:913, 5.6).
+			if r, ok := latestReceipt(b, writerGroup); ok && r.Mode == ModeResume && !passed(t, c, writerGroup, r) {
 				continue
 			}
 		}
@@ -887,7 +893,8 @@ func bgAbort(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor) *Cursor {
 			}
 			// TLS 를 사용자 값으로 되돌리는 새 세대는 reload 다. 현행 mode 는 TLS 가 이미 같을 때만 물려받는다(5.14 sweep).
 			mode := ModeReload
-			if cur.Mode != "" && cur.ServerTLSMode == effectiveTLS("", t.Evidence.SpecServerTLS[g]) {
+			if cur.Mode != "" && sameContent(cur, t.Evidence.SettingsChanged[g],
+				Publication{Hosts: cur.Hosts, Port: cur.Port, Mode: cur.Mode}, t.Evidence.SpecServerTLS[g]) {
 				mode = cur.Mode
 			}
 			pub := numbered(t, g, Publication{Hosts: append([]string(nil), cur.Hosts...), Port: cur.Port, Mode: mode})

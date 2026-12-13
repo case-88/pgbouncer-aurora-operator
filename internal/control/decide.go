@@ -115,7 +115,7 @@ func Decide(s Snapshot) Decision {
 	// 표준 이름까지 넘어간 전환(Settle 에서 끝남)만 그 배포를 처리한 것으로 남긴다(D-111). blue 로 되돌린 전환은
 	// 남기지 않는다 — AWS 는 실패한 배포를 그대로 두므로 사용자가 같은 배포로 다시 전환하면 다시 준비해야 한다.
 	if bg := activeBlueGreen(s.Transition); bg != nil && !cursor.Active() && cursor.BlueGreen != nil &&
-		cursor.Phase == PhaseSettle {
+		cursor.Phase == PhaseSettle && cursor.Exit != ExitFailed {
 		collect.LastDeployment = bg.DeploymentIdentifier
 	}
 	d.Status = StatusOut{
