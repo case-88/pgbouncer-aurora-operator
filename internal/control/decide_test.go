@@ -575,3 +575,41 @@ func TestUserTLSSettingDoesNotBumpGeneration(t *testing.T) {
 		t.Fatalf("override left in place must be republished: %+v", d.Publish)
 	}
 }
+
+func TestFirstCreateImages(t *testing.T) {
+	w := stableWorld()
+	base := w.snapshot()
+	noDep := func(s Snapshot) Snapshot {
+		gf := s.Kubernetes.Groups[defaultReaderGroup]
+		gf.Deployment = nil
+		s.Kubernetes.Groups[defaultReaderGroup] = gf
+		return s
+	}
+	cases := []struct {
+		name string
+		opt  string
+		mgr  ManagerFacts
+		want string
+	}{
+		{"pin wins", "agent:pin", ManagerFacts{Image: "mgr:v1", ReadyLatestLeader: true}, "agent:pin"},
+		{"ready latest leader", "", ManagerFacts{Image: "mgr:v1", ReadyLatestLeader: true}, "mgr:v1"},
+		{"not latest leader", "", ManagerFacts{Image: "mgr:v1"}, ""},
+		{"unknown manager", "", ManagerFacts{}, ""},
+	}
+	for _, tc := range cases {
+		s := noDep(w.snapshot())
+		s.Options.AgentImage, s.Manager = tc.opt, tc.mgr
+		d := Decide(s)
+		if got := d.AgentImage[defaultReaderGroup]; got != tc.want {
+			t.Errorf("%s: image = %q", tc.name, got)
+		}
+		if _, ok := d.AgentImage[writerGroup]; ok {
+			t.Errorf("%s: an existing deployment must not get an image", tc.name)
+		}
+	}
+	base.Kubernetes = nil
+	base.Manager = ManagerFacts{Image: "mgr:v1", ReadyLatestLeader: true}
+	if d := Decide(base); len(d.AgentImage) != 0 {
+		t.Fatalf("unknown kubernetes facts must not approve images: %v", d.AgentImage)
+	}
+}

@@ -34,6 +34,7 @@ func Decide(s Snapshot) Decision {
 	// 그룹 생성 보류는 Blue/Green 창(과 19단계의 Agent 승인)에서만이다. writer 전환 창에서 막으면 Deployment 가 없는
 	// 그룹의 첫 게시 창이 Ack 를 영원히 기다린다(§5.11 3단계, §5.12).
 	d.HoldGroupCreate = cursor.Active() && cursor.Transition == TransitionBlueGreen
+	firstCreateImages(s, groups, &d) // 이유 문자열은 19단계가 승인 경로에서 status 에 쓴다
 
 	// gate 전에 판단 목표를 남긴다. Ready 는 gate 가 지운 Publish 가 아니라 이 목표와 실제 게시를 비교한다(D-76).
 	intents := make(map[PgBouncerGroup]Publication, len(d.Publish))

@@ -15,6 +15,7 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/yaml"
@@ -360,5 +361,91 @@ func TestReadKubernetesFacts(t *testing.T) {
 	g := f.Groups[gone]
 	if g.ConfigMap == nil || g.ConfigMap.Current == nil || !g.ConfigMap.Current.Broken || g.SpecSettingsDigest != "" {
 		t.Fatalf("group removed from spec: %+v", g)
+	}
+}
+
+func TestReadWorkloadFacts(t *testing.T) {
+	ctx := context.Background()
+	nsSeq++
+	ns := fmt.Sprintf("runtime-workload-%d", nsSeq)
+	if err := k8s.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
+		t.Fatal(err)
+	}
+	cr := exampleCR(t)
+	cr.Namespace = ns
+	if err := k8s.Create(ctx, cr); err != nil {
+		t.Fatal(err)
+	}
+	in, _ := apply.Merge(cr)
+	writer := control.PgBouncerGroup{Role: control.RoleWriter}
+	dep := apply.Deployment(in, writer, "agent:v1")
+	dep.OwnerReferences = []metav1.OwnerReference{apply.OwnerRef(cr)}
+	if err := k8s.Create(ctx, dep); err != nil {
+		t.Fatal(err)
+	}
+	ctrl := true
+	mkRS := func(name, rev, hash string, replicas int32, owner types.UID) *appsv1.ReplicaSet {
+		t.Helper()
+		labels := apply.SelectorLabels(cr.Name, writer)
+		labels[appsv1.DefaultDeploymentUniqueLabelKey] = hash
+		rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: labels,
+			Annotations:     map[string]string{"deployment.kubernetes.io/revision": rev},
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: dep.Name, UID: owner, Controller: &ctrl}}},
+			Spec: appsv1.ReplicaSetSpec{Replicas: &replicas, Selector: &metav1.LabelSelector{MatchLabels: labels},
+				Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels}, Spec: dep.Spec.Template.Spec}}}
+		if err := k8s.Create(ctx, rs); err != nil {
+			t.Fatal(err)
+		}
+		return rs
+	}
+	oldRS := mkRS("w-old", "1", "aaa", 1, dep.UID)
+	newRS := mkRS("w-new", "2", "bbb", 2, dep.UID)
+	mkRS("w-foreign", "9", "zzz", 5, "someone-else")
+	mkPod := func(name string, rs *appsv1.ReplicaSet, ack string) {
+		t.Helper()
+		labels := apply.TemplateLabels(cr.Name, writer, false)
+		labels[appsv1.DefaultDeploymentUniqueLabelKey] = rs.Labels[appsv1.DefaultDeploymentUniqueLabelKey]
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: labels,
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: &ctrl}}},
+			Spec: dep.Spec.Template.Spec}
+		if ack != "" {
+			p.Annotations = map[string]string{contract.AnnotationAck: ack}
+		}
+		if err := k8s.Create(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkPod("p-ok", newRS, `{"contractVersion":1,"appliedGeneration":4,"selfResumed":true}`)
+	mkPod("p-version", newRS, `{"contractVersion":2,"appliedGeneration":9,"selfResumed":false,"extra":1}`)
+	mkPod("p-broken", oldRS, `{not json`)
+	mkPod("p-absent", oldRS, "")
+
+	f := readKubernetes(ctx, k8s, cr, in)
+	if f == nil {
+		t.Fatal("facts = nil")
+	}
+	gf := f.Groups[writer]
+	df := gf.Deployment
+	if df == nil || df.AgentImage != "agent:v1" || df.AgentInitImage != "agent:v1" || df.LatestRevision != "bbb" || df.OldRevisionDesired != 1 {
+		t.Fatalf("deployment facts = %+v", df)
+	}
+	if df.AgentConfigHash == "" || gf.SpecAgentConfigHash != df.AgentConfigHash {
+		t.Fatalf("agent hash: deployment %q spec %q", df.AgentConfigHash, gf.SpecAgentConfigHash)
+	}
+	states := map[string]control.AckState{}
+	for _, p := range gf.Pods {
+		states[p.Name] = p.AckState
+		if p.Name == "p-ok" && (p.AckGeneration != 4 || !p.SelfResumed || p.Revision != "bbb") {
+			t.Fatalf("p-ok = %+v", p)
+		}
+	}
+	want := map[string]control.AckState{"p-ok": control.AckOK, "p-version": control.AckVersion, "p-broken": control.AckBroken, "p-absent": control.AckAbsent}
+	if len(states) != 4 {
+		t.Fatalf("pods = %v", states)
+	}
+	for n, s := range want {
+		if states[n] != s {
+			t.Errorf("%s: ack state %s, want %s", n, states[n], s)
+		}
 	}
 }

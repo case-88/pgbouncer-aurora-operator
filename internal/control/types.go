@@ -531,9 +531,9 @@ type PublishedFacts struct {
 	// Generation 은 그 key 의 desiredGeneration 이다. 다음 번호 계산의 기준이다.
 	Generation int64
 	// Hosts 는 게시된 backend 순서 그대로다. 정렬하지 않는다.
-	Hosts         []string
-	Port          int32
-	Mode Mode
+	Hosts []string
+	Port  int32
+	Mode  Mode
 	// ServerTLSMode 는 게시물 settings 의 server_tls_sslmode 실효 값이다. override 와 사용자 설정을 구분하지 않는다.
 	ServerTLSMode string
 	// SkipReloadAfter 는 현행 Desired 의 skipReloadAfterGeneration 이다. 번호 비교에서 생략하지 않는다.

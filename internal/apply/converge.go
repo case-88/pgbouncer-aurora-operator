@@ -1,0 +1,315 @@
+package apply
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
+)
+
+// convergeGroups 는 Effects 1번이다. 키 정렬한 reader 그룹 → writer, 그룹 안은 Deployment → Service → PDB.
+func (e Executor) convergeGroups(ctx context.Context, in RenderInput, d control.Decision) error {
+	for _, g := range control.CutoverOrder(control.SortedGroups(in.Groups)) {
+		if err := e.upsertDeployment(ctx, in, g, d.AgentImage[g]); err != nil {
+			return fmt.Errorf("group %s deployment: %w", g, err)
+		}
+		if svc := Service(in, g); svc != nil {
+			if err := e.upsertService(ctx, in.CR, svc); err != nil {
+				return fmt.Errorf("group %s service: %w", g, err)
+			}
+		}
+		if err := e.upsertPDB(ctx, in, g); err != nil {
+			return fmt.Errorf("group %s pdb: %w", g, err)
+		}
+	}
+	return nil
+}
+
+// convergeReaderService 는 Effects 2번이다. 편입 그룹이 없으면 기존 대표 Service 를 지운다.
+func (e Executor) convergeReaderService(ctx context.Context, in RenderInput) error {
+	if want := ReaderService(in); want != nil {
+		return e.upsertService(ctx, in.CR, want)
+	}
+	var cur corev1.Service
+	key := client.ObjectKey{Namespace: in.CR.Namespace, Name: control.GroupName(in.CR.Name, defaultReaderGroup)}
+	if err := e.Client.Get(ctx, key, &cur); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if !ownedBy(&cur, in.CR) {
+		return fmt.Errorf("service %s is not owned by %s", key, in.CR.UID)
+	}
+	return client.IgnoreNotFound(e.Client.Delete(ctx, &cur, client.Preconditions{UID: &cur.UID}))
+}
+
+// upsertDeployment 는 읽고 → 소유자 확인 → 비교 → 다르면 쓴다. 허가된 image 가 없으면 현재 Agent image 를 잇는다.
+func (e Executor) upsertDeployment(ctx context.Context, in RenderInput, g control.PgBouncerGroup, image string) error {
+	var cur appsv1.Deployment
+	key := client.ObjectKey{Namespace: in.CR.Namespace, Name: control.GroupName(in.CR.Name, g)}
+	err := e.Client.Get(ctx, key, &cur)
+	switch {
+	case apierrors.IsNotFound(err):
+		if image == "" {
+			return errors.New("no agent image approved for a new deployment")
+		}
+		want := Deployment(in, g, image)
+		want.OwnerReferences = []metav1.OwnerReference{OwnerRef(in.CR)}
+		return e.Client.Create(ctx, want)
+	case err != nil:
+		return err
+	}
+	if !ownedBy(&cur, in.CR) {
+		return fmt.Errorf("deployment %s is not owned by %s", key, in.CR.UID)
+	}
+	var want *appsv1.Deployment
+	if image != "" {
+		want = Deployment(in, g, image)
+	} else {
+		cur := currentAgentImage(&cur)
+		if cur == "" {
+			return errors.New("current deployment has no agent container and no image is approved")
+		}
+		want = Deployment(in, g, cur)
+	}
+	if deploymentEqual(&cur, want) {
+		return nil
+	}
+	next := cur.DeepCopy()
+	mergeInto(&next.ObjectMeta, &want.ObjectMeta)
+	next.Spec.Replicas = want.Spec.Replicas
+	next.Spec.Strategy = want.Spec.Strategy
+	mergeInto(&next.Spec.Template.ObjectMeta, &want.Spec.Template.ObjectMeta)
+	ps, ws := &next.Spec.Template.Spec, &want.Spec.Template.Spec
+	ps.ServiceAccountName = ws.ServiceAccountName
+	ps.TerminationGracePeriodSeconds = ws.TerminationGracePeriodSeconds
+	ps.NodeSelector = ws.NodeSelector
+	ps.Affinity = ws.Affinity
+	ps.Tolerations = ws.Tolerations
+	ps.InitContainers = ws.InitContainers
+	ps.Containers = ws.Containers
+	ps.Volumes = ws.Volumes
+	return e.Client.Update(ctx, next)
+}
+
+// currentAgentImage 는 이름이 agent 인 container 의 image 다. index 로 찾지 않는다(D-43).
+func currentAgentImage(d *appsv1.Deployment) string {
+	for _, c := range d.Spec.Template.Spec.Containers {
+		if c.Name == contract.ContainerAgent {
+			return c.Image
+		}
+	}
+	return ""
+}
+
+// mergeInto 는 want 의 label·annotation 을 cur 에 더한다. 남이 붙인 key 는 지우지 않는다.
+func mergeInto(cur, want *metav1.ObjectMeta) {
+	if len(want.Labels) > 0 && cur.Labels == nil {
+		cur.Labels = map[string]string{}
+	}
+	for k, v := range want.Labels {
+		cur.Labels[k] = v
+	}
+	if len(want.Annotations) > 0 && cur.Annotations == nil {
+		cur.Annotations = map[string]string{}
+	}
+	for k, v := range want.Annotations {
+		cur.Annotations[k] = v
+	}
+}
+
+func subset(want, cur map[string]string) bool {
+	for k, v := range want {
+		if c, ok := cur[k]; !ok || c != v {
+			return false
+		}
+	}
+	return true
+}
+
+// deploymentEqual 은 우리가 렌더한 field 전체를 본다(§5.12 비교와 patch).
+func deploymentEqual(cur, want *appsv1.Deployment) bool {
+	if !subset(want.Labels, cur.Labels) || !subset(want.Annotations, cur.Annotations) {
+		return false
+	}
+	ct, wt := &cur.Spec.Template, &want.Spec.Template
+	if !subset(wt.Labels, ct.Labels) || !subset(wt.Annotations, ct.Annotations) {
+		return false
+	}
+	if cur.Spec.Replicas == nil || want.Spec.Replicas == nil || *cur.Spec.Replicas != *want.Spec.Replicas {
+		return false
+	}
+	if !equality.Semantic.DeepEqual(cur.Spec.Strategy, want.Spec.Strategy) {
+		return false
+	}
+	cs, ws := &ct.Spec, &wt.Spec
+	if cs.ServiceAccountName != ws.ServiceAccountName ||
+		!equality.Semantic.DeepEqual(cs.TerminationGracePeriodSeconds, ws.TerminationGracePeriodSeconds) ||
+		!subset(ws.NodeSelector, cs.NodeSelector) ||
+		!equality.Semantic.DeepEqual(cs.Affinity, ws.Affinity) ||
+		!equality.Semantic.DeepEqual(cs.Tolerations, ws.Tolerations) {
+		return false
+	}
+	if len(cs.InitContainers) != len(ws.InitContainers) || len(cs.Containers) != len(ws.Containers) || len(cs.Volumes) != len(ws.Volumes) {
+		return false
+	}
+	for i := range ws.InitContainers {
+		if !containerEqual(&cs.InitContainers[i], &ws.InitContainers[i]) {
+			return false
+		}
+	}
+	for i := range ws.Containers {
+		if !containerEqual(&cs.Containers[i], &ws.Containers[i]) {
+			return false
+		}
+	}
+	for i := range ws.Volumes {
+		if cs.Volumes[i].Name != ws.Volumes[i].Name || !equality.Semantic.DeepEqual(cs.Volumes[i].VolumeSource, ws.Volumes[i].VolumeSource) {
+			return false
+		}
+	}
+	return true
+}
+
+// containerEqual 은 API server 기본값(terminationMessagePath 등)을 보지 않고 우리가 적은 field 만 견준다.
+func containerEqual(a, b *corev1.Container) bool {
+	if a.Name != b.Name || a.Image != b.Image || (b.ImagePullPolicy != "" && a.ImagePullPolicy != b.ImagePullPolicy) {
+		return false
+	}
+	if !equality.Semantic.DeepEqual(a.Command, b.Command) || !equality.Semantic.DeepEqual(a.Args, b.Args) {
+		return false
+	}
+	if len(a.Ports) != len(b.Ports) {
+		return false
+	}
+	for i := range b.Ports {
+		if a.Ports[i].Name != b.Ports[i].Name || a.Ports[i].ContainerPort != b.Ports[i].ContainerPort || a.Ports[i].Protocol != b.Ports[i].Protocol {
+			return false
+		}
+	}
+	return equality.Semantic.DeepEqual(a.Env, b.Env) &&
+		equality.Semantic.DeepEqual(a.VolumeMounts, b.VolumeMounts) &&
+		equality.Semantic.DeepEqual(a.Resources, b.Resources) &&
+		probeEqual(a.LivenessProbe, b.LivenessProbe) &&
+		probeEqual(a.ReadinessProbe, b.ReadinessProbe) &&
+		probeEqual(a.StartupProbe, b.StartupProbe)
+}
+
+// probeEqual 은 API server 가 채우는 probe 기본값(timeout·success·failure threshold)을 want 가 비워 둔 자리에서는 보지 않는다.
+func probeEqual(cur, want *corev1.Probe) bool {
+	if want == nil || cur == nil {
+		return want == nil && cur == nil
+	}
+	c := cur.DeepCopy()
+	if want.TimeoutSeconds == 0 {
+		c.TimeoutSeconds = 0
+	}
+	if want.SuccessThreshold == 0 {
+		c.SuccessThreshold = 0
+	}
+	if want.FailureThreshold == 0 {
+		c.FailureThreshold = 0
+	}
+	if want.PeriodSeconds == 0 {
+		c.PeriodSeconds = 0
+	}
+	return equality.Semantic.DeepEqual(c, want)
+}
+
+// upsertService 는 서버가 할당한 값을 비교보다 먼저 want 로 옮겨 보존한다.
+func (e Executor) upsertService(ctx context.Context, cr *v1alpha1.PgBouncerAurora, want *corev1.Service) error {
+	var cur corev1.Service
+	err := e.Client.Get(ctx, client.ObjectKeyFromObject(want), &cur)
+	switch {
+	case apierrors.IsNotFound(err):
+		want.OwnerReferences = []metav1.OwnerReference{OwnerRef(cr)}
+		return e.Client.Create(ctx, want)
+	case err != nil:
+		return err
+	}
+	if !ownedBy(&cur, cr) {
+		return fmt.Errorf("service %s is not owned by %s", client.ObjectKeyFromObject(want), cr.UID)
+	}
+	w := want.Spec
+	w.ClusterIP, w.ClusterIPs = cur.Spec.ClusterIP, cur.Spec.ClusterIPs
+	w.IPFamilies, w.IPFamilyPolicy = cur.Spec.IPFamilies, cur.Spec.IPFamilyPolicy
+	if w.Ports[0].NodePort == 0 && len(cur.Spec.Ports) == 1 {
+		w.Ports[0].NodePort = cur.Spec.Ports[0].NodePort
+	}
+	if w.HealthCheckNodePort == 0 {
+		w.HealthCheckNodePort = cur.Spec.HealthCheckNodePort
+	}
+	want.Spec = w
+	if serviceEqual(&cur, want) {
+		return nil
+	}
+	next := cur.DeepCopy()
+	mergeInto(&next.ObjectMeta, &want.ObjectMeta)
+	next.Spec = want.Spec
+	return e.Client.Update(ctx, next)
+}
+
+func serviceEqual(cur, want *corev1.Service) bool {
+	c, w := &cur.Spec, &want.Spec
+	if !subset(want.Labels, cur.Labels) || !subset(want.Annotations, cur.Annotations) ||
+		c.Type != w.Type || !subset(w.Selector, c.Selector) || len(c.Selector) != len(w.Selector) || len(c.Ports) != 1 {
+		return false
+	}
+	cp, wp := c.Ports[0], w.Ports[0]
+	if cp.Name != wp.Name || cp.Port != wp.Port || cp.TargetPort != wp.TargetPort || cp.Protocol != wp.Protocol || cp.NodePort != wp.NodePort {
+		return false
+	}
+	return (w.ExternalTrafficPolicy == "" || c.ExternalTrafficPolicy == w.ExternalTrafficPolicy) &&
+		(w.InternalTrafficPolicy == nil || equality.Semantic.DeepEqual(c.InternalTrafficPolicy, w.InternalTrafficPolicy)) &&
+		(w.SessionAffinity == "" || c.SessionAffinity == w.SessionAffinity) &&
+		(w.SessionAffinityConfig == nil || equality.Semantic.DeepEqual(c.SessionAffinityConfig, w.SessionAffinityConfig)) &&
+		c.HealthCheckNodePort == w.HealthCheckNodePort &&
+		equality.Semantic.DeepEqual(c.LoadBalancerClass, w.LoadBalancerClass) &&
+		equality.Semantic.DeepEqual(c.LoadBalancerSourceRanges, w.LoadBalancerSourceRanges) &&
+		(w.AllocateLoadBalancerNodePorts == nil || equality.Semantic.DeepEqual(c.AllocateLoadBalancerNodePorts, w.AllocateLoadBalancerNodePorts)) &&
+		equality.Semantic.DeepEqual(c.TrafficDistribution, w.TrafficDistribution)
+}
+
+// upsertPDB 는 spec 에서 podDisruptionBudget 이 사라지면 그룹의 PDB 를 지운다.
+func (e Executor) upsertPDB(ctx context.Context, in RenderInput, g control.PgBouncerGroup) error {
+	want := PDB(in, g)
+	var cur policyv1.PodDisruptionBudget
+	key := client.ObjectKey{Namespace: in.CR.Namespace, Name: control.GroupName(in.CR.Name, g)}
+	err := e.Client.Get(ctx, key, &cur)
+	switch {
+	case apierrors.IsNotFound(err):
+		if want == nil {
+			return nil
+		}
+		want.OwnerReferences = []metav1.OwnerReference{OwnerRef(in.CR)}
+		return e.Client.Create(ctx, want)
+	case err != nil:
+		return err
+	}
+	if !ownedBy(&cur, in.CR) {
+		return fmt.Errorf("pdb %s is not owned by %s", key, in.CR.UID)
+	}
+	if want == nil {
+		return client.IgnoreNotFound(e.Client.Delete(ctx, &cur, client.Preconditions{UID: &cur.UID}))
+	}
+	if subset(want.Labels, cur.Labels) &&
+		equality.Semantic.DeepEqual(cur.Spec.Selector, want.Spec.Selector) &&
+		equality.Semantic.DeepEqual(cur.Spec.MinAvailable, want.Spec.MinAvailable) &&
+		equality.Semantic.DeepEqual(cur.Spec.MaxUnavailable, want.Spec.MaxUnavailable) &&
+		equality.Semantic.DeepEqual(cur.Spec.UnhealthyPodEvictionPolicy, want.Spec.UnhealthyPodEvictionPolicy) {
+		return nil
+	}
+	next := cur.DeepCopy()
+	mergeInto(&next.ObjectMeta, &want.ObjectMeta)
+	next.Spec = want.Spec
+	return e.Client.Update(ctx, next)
+}

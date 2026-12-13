@@ -81,6 +81,16 @@ func (e Executor) CommitStatus(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 //	8 cutover 옛 key 정리    (23단계)
 //	9 Pod 회수               (23단계)
 func (e Executor) Effects(ctx context.Context, in RenderInput, d control.Decision, cms map[control.PgBouncerGroup]*corev1.ConfigMap, cutover map[control.PgBouncerGroup][]byte) error {
+	if d.Workload {
+		// 1 그룹별 수렴, 2 대표 reader Service. 3~6·8~9번은 23단계에서 채운다.
+		if err := e.convergeGroups(ctx, in, d); err != nil {
+			return err
+		}
+		if err := e.convergeReaderService(ctx, in); err != nil {
+			return fmt.Errorf("reader service: %w", err)
+		}
+	}
+	// 7 Desired 게시
 	return e.publish(ctx, in, d, cms)
 }
 

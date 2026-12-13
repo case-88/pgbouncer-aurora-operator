@@ -1,0 +1,183 @@
+package apply
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observation/clocktest"
+)
+
+func pdbSpec(v intstr.IntOrString) v1alpha1.PodDisruptionBudgetSpec {
+	return v1alpha1.PodDisruptionBudgetSpec{MaxUnavailable: &v}
+}
+
+func TestDeploymentRender(t *testing.T) {
+	cr := exampleCR(t)
+	cr.Spec.Secrets.User = ""
+	in, rejects := Merge(cr)
+	if len(rejects) != 0 {
+		t.Fatal(rejects)
+	}
+	d := Deployment(in, writerG, "agent:v1")
+	ps := d.Spec.Template.Spec
+	if d.Name != cr.Name+"-writer" || ps.InitContainers[0].Name != contract.ContainerAgentInit ||
+		ps.Containers[0].Name != contract.ContainerPgBouncer || ps.Containers[1].Name != contract.ContainerAgent {
+		t.Fatalf("names/order: %s %v", d.Name, ps)
+	}
+	initC, side := ps.InitContainers[0], ps.Containers[1]
+	if strings.Join(initC.Args, " ") != "--init" || len(side.Args) != 0 || initC.Image != "agent:v1" || side.Image != "agent:v1" {
+		t.Fatalf("agent containers: %+v / %+v", initC, side)
+	}
+	if len(initC.Env) != 7 || len(initC.VolumeMounts) != 3 || len(ps.Volumes) != 3 {
+		t.Fatalf("env=%d mounts=%d volumes=%d (user secret empty)", len(initC.Env), len(initC.VolumeMounts), len(ps.Volumes))
+	}
+	if !ps.Containers[0].VolumeMounts[0].ReadOnly || initC.VolumeMounts[0].ReadOnly {
+		t.Fatal("config volume: pgbouncer read-only, agent writable")
+	}
+	rp := ps.Containers[0].ReadinessProbe
+	if rp == nil || rp.TCPSocket == nil || rp.TCPSocket.Port.IntValue() != in.Groups[writerG].ListenPort {
+		t.Fatalf("default readiness = %+v", rp)
+	}
+	s := d.Spec.Strategy
+	if s.Type != appsv1.RollingUpdateDeploymentStrategyType || s.RollingUpdate.MaxUnavailable.IntValue() != 0 || s.RollingUpdate.MaxSurge.String() != "25%" {
+		t.Fatalf("strategy = %+v", s)
+	}
+	for k := range d.Spec.Selector.MatchLabels {
+		if k == LabelTraffic || k == LabelManagedBy {
+			t.Fatalf("selector must stay immutable-safe: %v", d.Spec.Selector.MatchLabels)
+		}
+	}
+
+	cr.Spec.Secrets.User = "orders-user"
+	in, _ = Merge(cr)
+	withUser := Deployment(in, writerG, "agent:v1")
+	if v := withUser.Spec.Template.Spec.Volumes; len(v) != 4 || v[3].Secret.SecretName != "orders-user" || !*v[3].Secret.Optional {
+		t.Fatalf("user secret volume = %+v", v)
+	}
+	hash := func(x *appsv1.Deployment) string { return x.Spec.Template.Annotations[AnnotationAgentHash] }
+	if hash(withUser) == hash(d) {
+		t.Fatal("adding the user mount must change the agent hash")
+	}
+	if hash(Deployment(in, writerG, "agent:v2")) == hash(withUser) {
+		t.Fatal("image is part of the agent hash")
+	}
+	if hash(Deployment(in, writerG, "agent:v1")) != hash(withUser) {
+		t.Fatal("same input must render the same hash")
+	}
+}
+
+func TestAffinityFor(t *testing.T) {
+	if AffinityFor(nil, "zone", "") != nil {
+		t.Fatal("no zone keeps input")
+	}
+	user := &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+		NodeSelectorTerms: []corev1.NodeSelectorTerm{
+			{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "a", Operator: corev1.NodeSelectorOpExists}}},
+			{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "b", Operator: corev1.NodeSelectorOpExists}}},
+		}}}}
+	out := AffinityFor(user, "topology.kubernetes.io/zone", "ap-northeast-2a")
+	for i, term := range out.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms {
+		last := term.MatchExpressions[len(term.MatchExpressions)-1]
+		if len(term.MatchExpressions) != 2 || last.Values[0] != "ap-northeast-2a" {
+			t.Fatalf("term %d = %+v", i, term)
+		}
+	}
+	if len(user.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms[0].MatchExpressions) != 1 {
+		t.Fatal("user affinity mutated in place")
+	}
+	if got := AffinityFor(nil, "z", "a"); len(got.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms) != 1 {
+		t.Fatalf("nil affinity = %+v", got)
+	}
+}
+
+func TestServiceAndPDBRender(t *testing.T) {
+	cr := exampleCR(t)
+	in, _ := Merge(cr)
+	if Service(in, readerG) != nil {
+		t.Fatal("the default reader group's service slot belongs to ReaderService")
+	}
+	w := Service(in, writerG)
+	if w.Spec.Selector[LabelTraffic] != "true" || w.Spec.Ports[0].TargetPort.IntValue() != in.Groups[writerG].ListenPort {
+		t.Fatalf("writer service = %+v", w.Spec)
+	}
+	rs := ReaderService(in)
+	if rs == nil || rs.Name != cr.Name+"-reader" || rs.Spec.Selector[LabelReaderService] != "true" || rs.Spec.Selector[LabelGroup] != "" {
+		t.Fatalf("reader service = %+v", rs)
+	}
+	if PDB(in, writerG) != nil {
+		t.Fatal("no podDisruptionBudget means no PDB")
+	}
+	cr.Spec.PgBouncer.PodDisruptionBudget = &policyPDB
+	in, _ = Merge(cr)
+	p := PDB(in, writerG)
+	if p == nil || p.Spec.MaxUnavailable.IntValue() != 1 || p.Spec.Selector.MatchLabels[LabelTraffic] != "" {
+		t.Fatalf("pdb = %+v", p)
+	}
+}
+
+var policyPDB = pdbSpec(intstr.FromInt(1))
+
+// --- envtest: Effects 1·2번 ---
+
+func TestConvergeWorkloads(t *testing.T) {
+	ctx := context.Background()
+	cr := createCR(t)
+	in, _ := Merge(cr)
+	e := Executor{Client: k8s, Clock: clocktest.New(time.Now())}
+	d := control.Decision{Workload: true, AgentImage: map[control.PgBouncerGroup]string{writerG: "agent:v1", readerG: "agent:v1"}}
+	if err := e.Effects(ctx, in, d, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	var dep appsv1.Deployment
+	if err := k8s.Get(ctx, client.ObjectKey{Namespace: cr.Namespace, Name: cr.Name + "-writer"}, &dep); err != nil {
+		t.Fatal(err)
+	}
+	var rsvc corev1.Service
+	if err := k8s.Get(ctx, client.ObjectKey{Namespace: cr.Namespace, Name: cr.Name + "-reader"}, &rsvc); err != nil {
+		t.Fatal(err)
+	}
+	rv := map[string]string{"dep": dep.ResourceVersion, "svc": rsvc.ResourceVersion}
+
+	// 같은 입력의 두 번째 tick: 허가 없는 그룹은 현재 image 를 잇고 아무것도 쓰지 않는다.
+	if err := e.Effects(ctx, in, control.Decision{Workload: true}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = k8s.Get(ctx, client.ObjectKeyFromObject(&dep), &dep)
+	_ = k8s.Get(ctx, client.ObjectKeyFromObject(&rsvc), &rsvc)
+	if dep.ResourceVersion != rv["dep"] || rsvc.ResourceVersion != rv["svc"] {
+		t.Fatalf("idempotent tick rewrote objects: dep %s->%s svc %s->%s", rv["dep"], dep.ResourceVersion, rv["svc"], rsvc.ResourceVersion)
+	}
+
+	// listen_port 변경은 container port·probe·targetPort 를 함께 바꾼다.
+	cr2 := cr.DeepCopy()
+	cr2.Spec.PgBouncer.Config.PgBouncer["listen_port"] = "6433"
+	in2, _ := Merge(cr2)
+	if err := e.Effects(ctx, in2, control.Decision{Workload: true}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = k8s.Get(ctx, client.ObjectKeyFromObject(&dep), &dep)
+	if dep.Spec.Template.Spec.Containers[0].Ports[0].ContainerPort != 6433 || currentAgentImage(&dep) != "agent:v1" {
+		t.Fatalf("port not converged or image not kept: %+v", dep.Spec.Template.Spec.Containers[0].Ports)
+	}
+
+	// 새 그룹에 허가된 image 가 없으면 만들지 않고 오류다.
+	cr3 := cr.DeepCopy()
+	cr3.Spec.PgBouncer.AdditionalReaders = map[string]v1alpha1.AdditionalReaderSpec{"analytics": {}}
+	in3, rj := Merge(cr3)
+	if len(rj) != 0 {
+		t.Fatal(rj)
+	}
+	if err := e.Effects(ctx, in3, control.Decision{Workload: true}, nil, nil); err == nil || !strings.Contains(err.Error(), "no agent image") {
+		t.Fatalf("new group without image: %v", err)
+	}
+}
