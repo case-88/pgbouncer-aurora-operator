@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -649,5 +650,35 @@ func TestStartupEdgeForCRWithoutWindow(t *testing.T) {
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// 관측 cache 의 모든 field 가 Snapshot 에 실린다. View 에 field 가 늘었는데 observed 를 고치지 않으면 실패한다.
+// (Metadata 가 빠져 Blue/Green 이 운영에서 한 번도 열리지 않던 결함의 재발 방지)
+func TestObservedCarriesEveryViewField(t *testing.T) {
+	v := cache.View{
+		Discovery: map[observation.Lane]observation.Discovery{observation.LaneSource: {}},
+		Probes:    map[observation.ProbeKey]observation.Probe{{}: {}},
+		Metadata:  &observation.Metadata{},
+		RDS:       &observation.RDS{LatestAttempt: observation.RDSRound{Registration: 1}},
+	}
+	rv := reflect.ValueOf(v)
+	for i := 0; i < rv.NumField(); i++ {
+		if rv.Field(i).IsZero() {
+			t.Fatalf("fixture must set View.%s", rv.Type().Field(i).Name)
+		}
+	}
+	var s control.Snapshot
+	observed(&s, v, 1)
+	sv := reflect.ValueOf(s)
+	for i := 0; i < rv.NumField(); i++ {
+		name := rv.Type().Field(i).Name
+		f := sv.FieldByName(name)
+		if !f.IsValid() {
+			t.Fatalf("Snapshot has no field %s", name)
+		}
+		if f.IsZero() {
+			t.Fatalf("View.%s does not reach the Snapshot", name)
+		}
 	}
 }

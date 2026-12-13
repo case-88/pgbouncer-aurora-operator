@@ -20,6 +20,7 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observation"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observe/cache"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe/rds"
 	"github.com/go-logr/logr"
 )
@@ -191,13 +192,11 @@ func (a *actor) tick(ctx context.Context) (time.Duration, bool) {
 		Timing:          m.timing,
 		Transition:      cur,
 		Collect:         col,
-		Discovery:       view.Discovery,
-		Probes:          view.Probes,
 		FirstSeen:       maps.Clone(a.firstSeen),
 		Kubernetes:      readKubernetes(ctx, m.deps.Client, &cr, in),
-		RDS:             rdsFor(view.RDS, epoch),
 		Approval:        a.latched(),
 	}
+	observed(&snap, view, epoch)
 	if m.deps.ManagerFacts != nil {
 		snap.Manager = m.deps.ManagerFacts(ctx)
 	}
@@ -430,4 +429,13 @@ func (a *actor) setSchedule(cr *v1alpha1.PgBouncerAurora, log logr.Logger) {
 		a.m.deps.Recorder.Eventf(cr, corev1.EventTypeWarning, "InvalidUpgradeWindow",
 			"spec.agent.upgradeWindow %q: %v", spec, err)
 	}
+}
+
+// observed 는 관측 cache 의 사본을 Snapshot 에 옮긴다. View 의 field 가 늘면 여기도 늘어야 하므로 한 곳에 둔다
+// (TestObservedCarriesEveryViewField 가 빠진 field 를 잡는다).
+func observed(s *control.Snapshot, v cache.View, epoch uint64) {
+	s.Discovery = v.Discovery
+	s.Probes = v.Probes
+	s.Metadata = v.Metadata
+	s.RDS = rdsFor(v.RDS, epoch)
 }
