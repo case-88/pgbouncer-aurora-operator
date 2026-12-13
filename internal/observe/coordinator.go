@@ -29,6 +29,7 @@ type Coordinator struct {
 	plan      *observation.ObservationPlan
 	discovery map[observation.Lane]*laneWorker
 	monitors  map[observation.ProbeKey]*monitorWorker
+	metadata  *metaWorker
 }
 
 type laneWorker struct {
@@ -36,6 +37,14 @@ type laneWorker struct {
 	cred   observation.Credentials
 	db, tl string // plan.Database, plan.SSLMode
 	slot   *cache.DiscoverySlot
+	runner *pg.Runner
+}
+
+type metaWorker struct {
+	spec   observation.MetadataSpec
+	cred   observation.Credentials
+	db, tl string
+	slot   *cache.MetadataSlot
 	runner *pg.Runner
 }
 
@@ -119,6 +128,7 @@ func (c *Coordinator) loop(ctx context.Context) {
 			continue
 		}
 		c.syncDiscovery(ctx)
+		c.syncMetadata(ctx)
 		c.syncMonitors(ctx)
 	}
 }
@@ -135,6 +145,11 @@ func (c *Coordinator) teardown() {
 		l.runner.Stop()
 		c.cache.DeleteDiscovery(c.cr, lane)
 		delete(c.discovery, lane)
+	}
+	if c.metadata != nil {
+		c.metadata.runner.Stop()
+		c.cache.DeleteMetadata(c.cr)
+		c.metadata = nil
 	}
 }
 

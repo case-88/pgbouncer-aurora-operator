@@ -13,6 +13,7 @@ type Cache struct {
 	discovery map[observation.CRKey]map[observation.Lane]*DiscoverySlot
 	probe     map[observation.CRKey]map[observation.ProbeKey]*ProbeSlot
 	rds       map[observation.CRKey]*RDSSlot
+	metadata  map[observation.CRKey]*MetadataSlot
 }
 
 // New 는 빈 캐시를 만든다.
@@ -21,6 +22,7 @@ func New() *Cache {
 		discovery: map[observation.CRKey]map[observation.Lane]*DiscoverySlot{},
 		probe:     map[observation.CRKey]map[observation.ProbeKey]*ProbeSlot{},
 		rds:       map[observation.CRKey]*RDSSlot{},
+		metadata:  map[observation.CRKey]*MetadataSlot{},
 	}
 }
 
@@ -95,4 +97,5 @@ func (c *Cache) DeleteCR(cr observation.CRKey) {
 	delete(c.discovery, cr)
 	delete(c.probe, cr)
 	delete(c.rds, cr)
+	delete(c.metadata, cr)
 }

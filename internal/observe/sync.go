@@ -16,36 +16,81 @@ func sameLaneTarget(l *laneWorker, spec observation.DiscoverySpec, cred observat
 	return a == b && l.cred == cred && l.db == db && l.tl == tl
 }
 
-// syncDiscovery 는 source lane 하나를 plan 에 맞춘다. 없어진 것을 먼저 끝내고 새 것을 시작한다.
+// syncDiscovery 는 lane 들을 plan 에 맞춘다(§5.10 diff). 없어진 lane 을 먼저 끝내고 새 lane 을 시작한다 —
+// target lane 이 사라지는 tick 에 두 worker 가 같은 slot 을 겹쳐 쓰지 않게 하는 순서다.
 func (c *Coordinator) syncDiscovery(ctx context.Context) {
 	p := c.plan
-	lane := observation.LaneSource
-	want := p.Source.Writer.Host != ""
-	cur := c.discovery[lane]
-	if cur != nil {
-		switch {
-		case want && cur.spec.Every == p.Source.Every && cur.spec.Mode == p.Source.Mode &&
-			sameLaneTarget(cur, p.Source, p.Credentials, p.Database, p.SSLMode):
-			return
-		case want && sameLaneTarget(cur, p.Source, p.Credentials, p.Database, p.SSLMode):
-			// Mode·Every 만 바뀌었다. worker 만 다시 띄우고 Start 와 부재 누적이 든 slot 은 지킨다.
-			cur.runner.Stop()
-			cur.spec.Every, cur.spec.Mode = p.Source.Every, p.Source.Mode
-			cur.runner = c.startDiscovery(ctx, cur)
-			return
-		default:
-			cur.runner.Stop()
-			c.cache.DeleteDiscovery(c.cr, lane)
-			delete(c.discovery, lane)
-		}
+	want := map[observation.Lane]observation.DiscoverySpec{}
+	if p.Source.Writer.Host != "" {
+		want[observation.LaneSource] = p.Source
 	}
-	if !want {
+	if p.Target != nil {
+		want[observation.LaneTarget] = *p.Target
+	}
+	for lane, cur := range c.discovery {
+		spec, ok := want[lane]
+		if ok && sameLaneTarget(cur, spec, p.Credentials, p.Database, p.SSLMode) {
+			continue
+		}
+		cur.runner.Stop()
+		c.cache.DeleteDiscovery(c.cr, lane)
+		delete(c.discovery, lane)
+	}
+	for lane, spec := range want {
+		if cur := c.discovery[lane]; cur != nil {
+			if cur.spec.Every != spec.Every || cur.spec.Mode != spec.Mode {
+				// Mode·Every 만 바뀌었다. worker 만 다시 띄우고 Start 와 부재 누적이 든 slot 은 지킨다.
+				cur.runner.Stop()
+				cur.spec.Every, cur.spec.Mode = spec.Every, spec.Mode
+				cur.runner = c.startDiscovery(ctx, cur)
+			}
+			continue
+		}
+		l := &laneWorker{spec: spec, cred: p.Credentials, db: p.Database, tl: p.SSLMode}
+		l.slot = c.cache.EnsureDiscovery(c.cr, lane, spec.DeploymentIdentifier, spec.StartGeneration)
+		l.runner = c.startDiscovery(ctx, l)
+		c.discovery[lane] = l
+	}
+}
+
+// syncMetadata 는 metadata worker 하나를 plan 에 맞춘다. slot 은 누적이 없어 재시작에도 지우지 않는다.
+func (c *Coordinator) syncMetadata(ctx context.Context) {
+	p := c.plan
+	if p.Metadata == nil {
+		if c.metadata != nil {
+			c.metadata.runner.Stop()
+			c.cache.DeleteMetadata(c.cr)
+			c.metadata = nil
+		}
 		return
 	}
-	l := &laneWorker{spec: p.Source, cred: p.Credentials, db: p.Database, tl: p.SSLMode}
-	l.slot = c.cache.EnsureDiscovery(c.cr, lane, p.Source.DeploymentIdentifier, p.Source.StartGeneration)
-	l.runner = c.startDiscovery(ctx, l)
-	c.discovery[lane] = l
+	want := metaWorker{spec: cloneMeta(*p.Metadata), cred: p.Credentials, db: p.Database, tl: p.SSLMode}
+	if m := c.metadata; m != nil {
+		if sameMeta(m, &want) {
+			return
+		}
+		m.runner.Stop()
+	}
+	want.slot = c.cache.EnsureMetadata(c.cr)
+	w := pg.NewMetadataWorker(want.spec, want.db, want.tl, want.cred, c.deps, want.slot)
+	want.runner = pg.Start(ctx, w.Run)
+	c.metadata = &want
+}
+
+func sameMeta(a, b *metaWorker) bool {
+	if a.spec.Function != b.spec.Function || a.spec.Every != b.spec.Every || a.spec.Source != b.spec.Source ||
+		(a.spec.Target == nil) != (b.spec.Target == nil) || a.cred != b.cred || a.db != b.db || a.tl != b.tl {
+		return false
+	}
+	return a.spec.Target == nil || *a.spec.Target == *b.spec.Target
+}
+
+func cloneMeta(m observation.MetadataSpec) observation.MetadataSpec {
+	if m.Target != nil {
+		t := *m.Target
+		m.Target = &t
+	}
+	return m
 }
 
 func (c *Coordinator) startDiscovery(ctx context.Context, l *laneWorker) *pg.Runner {
@@ -56,12 +101,14 @@ func (c *Coordinator) startDiscovery(ctx context.Context, l *laneWorker) *pg.Run
 // syncMonitors 는 Project 결과와 실행 중 monitor 를 맞춘다.
 // 연결 대상·기대 신원이 바뀐 좌표는 slot 을 초기화하고, 주기만 바뀐 좌표는 slot 을 지킨다.
 func (c *Coordinator) syncMonitors(ctx context.Context) {
-	var source *observation.Discovery
-	if l := c.discovery[observation.LaneSource]; l != nil {
-		d := l.slot.Value()
-		source = &d
+	lane := func(l observation.Lane) *observation.Discovery {
+		if w := c.discovery[l]; w != nil {
+			d := w.slot.Value()
+			return &d
+		}
+		return nil
 	}
-	want := Project(*c.plan, source, nil, c.deps.Clock.Now())
+	want := Project(*c.plan, lane(observation.LaneSource), lane(observation.LaneTarget), c.deps.Clock.Now())
 
 	for key, m := range c.monitors {
 		sub, ok := want[key]

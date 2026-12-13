@@ -144,6 +144,12 @@ type conn struct {
 }
 
 func (c *conn) Query(_ context.Context, sql string, _ ...any) (pg.Rows, error) {
+	if strings.HasPrefix(sql, "SELECT to_regproc") {
+		return &rows{data: [][]any{{true}}}, nil
+	}
+	if strings.Contains(sql, "BLUE_GREEN_DEPLOYMENT_TARGET") {
+		return &rows{data: [][]any{{"green.x", int32(5432), "AVAILABLE"}}}, nil
+	}
 	if sql == pg.DiscoverySQL {
 		var lsn *int64
 		var cpu *float64
@@ -375,4 +381,131 @@ type stubResolver struct{}
 
 func (stubResolver) LookupHost(context.Context, string) ([]string, error) {
 	return []string{"10.0.0.1"}, nil
+}
+
+// bgGeneration 은 이름과 IP 를 함께 가진 generation 이다. ips 는 member 순서대로다.
+func bgGeneration(domain string, members []string, ips []string) *observation.Generation {
+	g := &observation.Generation{Number: 1, Topology: observation.Topology{Endpoints: map[string]string{}, Port: 5432},
+		MemberIPs: map[string]observation.MemberIP{}}
+	for i, m := range members {
+		role := observation.RoleReader
+		if i == 0 {
+			role = observation.RoleWriter
+		}
+		host := m + "." + domain
+		g.Topology.Rows = append(g.Topology.Rows, observation.ReplicaRow{ServerID: m, Role: role})
+		g.Topology.Endpoints[m] = host
+		if ips[i] != "" {
+			g.MemberIPs[host] = observation.MemberIP{Address: ips[i]}
+		}
+	}
+	return g
+}
+
+func bgPlan(phase observation.Phase) observation.ObservationPlan {
+	p := normalPlan()
+	p.Phase = phase
+	t := p.Source
+	t.Lane, t.Writer.Host, t.EndpointDomain = observation.LaneTarget, "green.x", "x"
+	p.Target = &t
+	return p
+}
+
+func TestProjectPhases(t *testing.T) {
+	blue := []string{"pg-0", "pg-1"}
+	green := []string{"pg-0-green", "pg-1-green"}
+	source := &observation.Discovery{
+		Start:   bgGeneration("x", blue, []string{"10.0.0.1", "10.0.0.2"}),
+		Current: bgGeneration("x", blue, []string{"10.0.0.1", "10.0.0.2"}),
+	}
+	target := &observation.Discovery{Current: bgGeneration("x", green, []string{"10.0.1.1", "10.0.1.2"})}
+
+	normal := Project(normalPlan(), &observation.Discovery{Current: generation(blue...)}, nil, t0)
+	prepare := Project(bgPlan(observation.PhasePrepare), source, target, t0)
+	sw := Project(bgPlan(observation.PhaseSwitch), source, target, t0)
+	// settle: 표준 이름 pg-0.x 가 이제 green pg-0-green 의 IP 로 resolve 된다. pg-1.x 는 아직 blue 다.
+	settledSource := &observation.Discovery{Start: source.Start, Current: bgGeneration("x", blue, []string{"10.0.1.1", "10.0.0.2"})}
+	settle := Project(bgPlan(observation.PhaseSettle), settledSource, target, t0)
+	for _, c := range []struct {
+		name string
+		m    map[observation.ProbeKey]pg.Subscription
+		want int
+	}{{"normal", normal, 2}, {"prepare", prepare, 8}, {"switch", sw, 6}, {"settle", settle, 5}} {
+		t.Logf("%s: %d %v", c.name, len(c.m), coords(c.m))
+		if len(c.m) != c.want {
+			t.Fatalf("%s: %d coordinates, want %d", c.name, len(c.m), c.want)
+		}
+	}
+	for k := range sw {
+		if k.Lane == observation.LaneSource && k.Coordinate.Kind == observation.CoordinateName {
+			t.Fatalf("switch must not keep source name coordinates: %v", k)
+		}
+	}
+	nameKey := observation.ProbeKey{Lane: observation.LaneSource, Member: "pg-0",
+		Coordinate: observation.Coordinate{Kind: observation.CoordinateName, Address: "pg-0.x"}}
+	if s, ok := settle[nameKey]; !ok || s.ExpectedIdentity != "pg-0-green" {
+		t.Fatalf("settle name coordinate must expect the target member: %+v", s)
+	}
+
+	// 같은 IP 에 source 이름 둘이 붙으면 settle 좌표를 만들지 않는다.
+	dup := &observation.Discovery{Current: bgGeneration("x", blue, []string{"10.0.1.1", "10.0.1.1"})}
+	for k := range Project(bgPlan(observation.PhaseSettle), dup, target, t0) {
+		if k.Lane == observation.LaneSource {
+			t.Fatalf("an ip shared by two source names must not yield a settle coordinate: %v", k)
+		}
+	}
+	// source Current 가 없어도 Start 의 blue IP 좌표는 만든다.
+	startOnly := &observation.Discovery{Start: source.Start}
+	if n := len(Project(bgPlan(observation.PhaseSwitch), startOnly, nil, t0)); n != 2 {
+		t.Fatalf("switch from a restored start: %d coordinates, want 2", n)
+	}
+}
+
+func TestMetadataSlot(t *testing.T) {
+	c := cache.New()
+	cr := observation.CRKey{Namespace: "db", Name: "orders"}
+	s := c.EnsureMetadata(cr)
+	s.Put(observation.Metadata{Checked: true, From: observation.LaneTarget,
+		Support: map[observation.Lane]observation.Support{observation.LaneSource: observation.SupportNo, observation.LaneTarget: observation.SupportYes}})
+	s.Begin(t0)
+	v := c.Load(cr)
+	if v.Metadata == nil || !v.Metadata.StartedAt.Equal(t0) || !v.Metadata.Checked {
+		t.Fatalf("metadata = %+v", v.Metadata)
+	}
+	v.Metadata.Support[observation.LaneSource] = observation.SupportYes
+	again := c.Load(cr).Metadata
+	t.Logf("view source=%s cache source=%s from=%s", v.Metadata.Support[observation.LaneSource], again.Support[observation.LaneSource], again.From)
+	if again.Support[observation.LaneSource] != observation.SupportNo {
+		t.Fatal("view mutation leaked into the cache")
+	}
+	c.DeleteCR(cr)
+	if c.Load(cr).Metadata != nil {
+		t.Fatal("DeleteCR must remove metadata")
+	}
+}
+
+func TestCoordinatorTargetRemoval(t *testing.T) {
+	f := start(t)
+	defer f.c.Stop()
+	p := bgPlan(observation.PhasePrepare)
+	p.Metadata = &observation.MetadataSpec{Function: "rds_tools.show_topology", Every: time.Second,
+		Source: observation.Endpoint{Host: "cluster.x", Port: 5432}, Target: &observation.Endpoint{Host: "green.x", Port: 5432}}
+	f.c.Sync(p)
+	eventually(t, "target lane and metadata", func() bool {
+		v := f.cache.Load(f.cr)
+		return len(v.Discovery) == 2 && v.Metadata != nil && v.Metadata.Checked
+	})
+	v := f.cache.Load(f.cr)
+	t.Logf("discovery=%d metadata=%v", len(v.Discovery), v.Metadata != nil)
+
+	f.c.Sync(normalPlan())
+	eventually(t, "target lane and metadata removed", func() bool {
+		v := f.cache.Load(f.cr)
+		return len(v.Discovery) == 1 && v.Metadata == nil
+	})
+	v = f.cache.Load(f.cr)
+	t.Logf("discovery=%d metadata=%v", len(v.Discovery), v.Metadata != nil)
+	if _, ok := v.Discovery[observation.LaneSource]; !ok {
+		t.Fatal("the source lane must stay")
+	}
 }
