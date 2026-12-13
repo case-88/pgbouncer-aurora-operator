@@ -1,21 +1,375 @@
 # pgbouncer-aurora-operator
 
-**이 문서가 답하는 질문**: 이 제품은 무엇이며 어디서부터 읽는가?
+[![License](https://img.shields.io/github/license/case-88/pgbouncer-aurora-operator)](LICENSE)
+[![Go](https://img.shields.io/badge/go-1.27-00ADD8?logo=go&logoColor=white)](go.mod)
+[![Kubernetes](https://img.shields.io/badge/kubernetes-1.34%20API-326CE5?logo=kubernetes&logoColor=white)](#requirements)
+[![Status](https://img.shields.io/badge/status-v0.3.0--alpha-orange)](#project-status)
 
-## 이 프로젝트가 해결하는 문제
+`pgbouncer-aurora-operator` runs PgBouncer in front of **Aurora PostgreSQL** and keeps its backend hosts in step with the cluster's real topology. Applications connect to fixed Writer and Reader Services. When Aurora fails over, scales its readers, or switches a Blue/Green deployment, the operator decides the new backend list, publishes it to each PgBouncer group, and waits until every serving Pod proves it has loaded that exact version.
 
-`pgbouncer-aurora-operator`는 Aurora 토폴로지를 관측해 고정된 Writer/Reader PgBouncer의 백엔드 호스트를 안전하게 맞추는 Kubernetes 오퍼레이터다.
+The names your applications use never change. Only the path behind them does — and it changes through PgBouncer's own `RELOAD`, `PAUSE`/`RESUME` and `KILL_CLIENT` instead of Pod restarts.
 
-애플리케이션이 접속하는 Service와 Deployment의 식별값은 토폴로지가 바뀌어도 유지한다. 데이터베이스 연결 경로만 그룹 ConfigMap의 `Desired`로 게시하고, 각 Pod의 Agent가 로컬 PgBouncer에 적용한 뒤 `Ack`로 증명한다.
+> [!NOTE]
+> **v0.3.0-alpha** is a ground-up rewrite. The design lives in [`.blueprint/`](.blueprint/README.md); each layer is covered by unit and envtest suites. Rehearsals against a real Aurora cluster (failover, reader add/delete, Blue/Green switchover) have **not** been run yet — see [Project status](#project-status).
 
-이 README는 현재 제품과 현재 문서 진입점만 설명한다. 설계 근거, 실패·재시작 의미와 정확한 선언은 아래 설계 문서에서 확인한다.
+## Table of contents
 
-## 설계 문서
+- [Why it exists](#why-it-exists)
+- [How it works](#how-it-works)
+  - [Key features](#key-features)
+  - [Groups and Services](#groups-and-services)
+  - [What happens on a topology change](#what-happens-on-a-topology-change)
+- [Limitations and operating assumptions](#limitations-and-operating-assumptions)
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Configuration](#configuration)
+  - [PgBouncerAurora resource](#pgbounceraurora-resource)
+  - [Secrets](#secrets)
+  - [Manager flags](#manager-flags)
+- [Observability](#observability)
+- [Development](#development)
+- [Project status](#project-status)
+- [License](#license)
 
-설계를 읽으려면 [.blueprint/](.blueprint/README.md)에서 시작한다. Go 문법은 알지만 구현 관례가 익숙하지 않은 경우에도 상황·판단 이유·입력과 출력·작성 순서를 따라갈 수 있도록 안내한다. 직접 구현하려면 [튜토리얼](.blueprint/tutorial/README.md)의 단계표를 따른다.
+## Why it exists
 
-[1차 설계 문서 지도](.docs/overview.md)는 제품의 배경과 원문 근거를 확인하는 보충 자료다. 구현에 필요한 계약·시나리오는 `.blueprint/` 안에 설명하며, 원문 링크로 누락을 대신하지 않는다.
+A plain "PgBouncer in front of Aurora" setup breaks down in three places.
 
-## 라이선스
+1. **The Aurora reader endpoint does not spread a pool.** It picks an instance once, at DNS resolution. A long-lived pool connection stays pinned there, so reads pile onto one reader.
+2. **Endpoint DNS lags behind failover.** After a failover the cluster endpoint points at the new writer, but cached records can keep PgBouncer talking to the old one long after the switch.
+3. **Topology changes need a human.** Pointing PgBouncer at instance endpoints fixes the first two problems but freezes the instance list: new readers, replaced instances and Blue/Green switchovers all need someone to edit and roll the configuration.
+
+This operator closes that gap. It reads the topology from Aurora itself (`aurora_replica_status()`), turns it into an explicit list of instance hosts per PgBouncer group, and applies that list in place — without renaming Services or restarting Pods.
+
+## How it works
+
+```mermaid
+flowchart LR
+  subgraph Cluster[Kubernetes]
+    CR[PgBouncerAurora]
+    subgraph Manager[Manager · leader]
+      Observe[observe<br/>SQL · RDS · metadata]
+      Decide[control<br/>pure decision]
+      Apply[apply<br/>Kubernetes writes]
+    end
+    CM[(Group ConfigMap<br/>desired.vN.json)]
+    subgraph Pod[PgBouncer Pod]
+      Agent[Agent sidecar]
+      PGB[PgBouncer]
+    end
+    SvcW[Writer Service]
+    SvcR[Reader Service]
+  end
+  Aurora[(Aurora PostgreSQL)]
+  RDS[AWS RDS API]
+  App[Applications]
+
+  CR --> Decide
+  Observe --> Decide --> Apply
+  Apply --> CM
+  Apply --> CR
+  CM -- watch --> Agent
+  Agent -- RELOAD · PAUSE · RESUME --> PGB
+  Agent -. Ack annotation .-> Decide
+  Observe --> Aurora
+  Observe --> RDS
+  App --> SvcW & SvcR --> PGB --> Aurora
+```
+
+Every reconcile tick follows the same four steps.
+
+| Step | Who | What happens |
+|---|---|---|
+| **Observe** | Manager (`internal/observe`) | SQL discovery through the cluster endpoints, per-instance health probes, a leader-wide RDS poller, and Blue/Green switchover metadata. Results land in an in-memory cache, each with the time it was taken. |
+| **Decide** | Manager (`internal/control`) | One pure function turns the snapshot into a decision: which hosts each group publishes, how to apply them, which Pods receive traffic, and what to write to status. Facts that are stale or missing close the gate rather than guessing. |
+| **Publish** | Manager (`internal/apply`) | The status is committed first (conditional on `resourceVersion`); only then are ConfigMaps, Deployments, Services and PDBs written. A failed commit stops the tick, so nothing is ever published that status does not record. |
+| **Apply & Ack** | Agent (`internal/agent`) | The sidecar watches its group's ConfigMap, renders `pgbouncer.ini`, runs the requested Admin-console sequence, and writes an **Ack** to its Pod annotation. The next tick sees the Ack and only then treats the change as done. |
+
+### Key features
+
+- **Fixed names, moving backends.** Services and Deployments keep their identity; only the `[databases]` host list changes.
+- **Proof of application.** A publication counts as converged only when every serving Pod has Acked its exact generation — not when the ConfigMap was written.
+- **Fast writer failover.** On a writer change the tick rate drops to 100 ms, monitors speed up, and the new writer is published as soon as discovery confirms it and a probe reaches it.
+- **Directional health gate for readers.** A reader leaves the list after consecutive failures over a minimum time, and returns only after consecutive successes. One probe blip never flaps the list.
+- **Blue/Green switchover with connection pausing.** Before AWS flips the endpoints, PgBouncer is paused on the blue writer, re-pointed to green IPs with `RESUME`, then handed over to the canonical names. If the switchover fails, the operator resumes and rolls back to blue.
+- **Zone-aware reader groups.** Additional reader groups can pin to an AZ, include or exclude instances, and join a shared reader Service with `trafficDistribution: PreferSameZone`.
+- **Safe Agent upgrades.** Agent image changes and wire-contract changes roll out only after an approval (a cron window or a leader start). `smart` moves one group at a time with the writer last; a wire-contract change always cuts over group by group.
+- **No hidden second brain.** The status screen and every reported condition come from the same decision the operator acts on.
+
+### Groups and Services
+
+Each `PgBouncerAurora` produces a small, fixed set of PgBouncer **groups**. A group is one Deployment, one ConfigMap and one Service.
+
+| Group | Objects | Backends |
+|---|---|---|
+| `writer` | `<cr>-writer` | The current writer instance. Always present. |
+| `reader` (default) | `<cr>-reader` | Every healthy reader. Falls back to the writer when no reader is healthy (`ReaderFallback` condition). Disable with `spec.pgbouncer.reader.enabled: false`. |
+| `reader-<key>` | `<cr>-reader-<key>` | Readers filtered by `zone`, `include` and `exclude` from `spec.pgbouncer.additionalReaders.<key>`. Up to four. |
+
+The **representative reader Service** `<cr>-reader` selects the default reader group plus every additional group with `inReaderService: true`. Reader Pods carry a `pgbouncer-aurora.io/traffic` label that the operator flips to `false` on live Pods when a group must not take traffic (for example, nothing it could serve is healthy), so the Service stops routing there. The Deployment template always says `true`, so the flip never triggers a rollout.
+
+### What happens on a topology change
+
+| Event | Operator response |
+|---|---|
+| **Writer failover** | Opens a writer-change window (100 ms ticks, 30 s budget). Publishes the new writer as soon as live discovery confirms it, waits for every writer Pod to Ack, then refreshes the reader lists. With `dropOldWriterConnections`, clients still holding the old writer are killed after `RELOAD`. |
+| **Reader added** | Joins the reader lists once its probes pass the healthy gate. |
+| **Reader removed or failing** | Leaves the lists after `unhealthyThreshold` failures over `unhealthyAfter`, or after `missingThreshold` absences over `missingAfter`. |
+| **Blue/Green switchover** | Prepare → Switch (target IPs, optional `PAUSE`) → Resume → Settle (canonical names) → done. Timeouts and failures always publish `RESUME` first, then roll back to blue. |
+| **Spec change** | Merged and validated; a rejected spec closes the gate and reports `SpecAccepted=False` instead of publishing anything. |
+
+## Limitations and operating assumptions
+
+**PgBouncer is a connection pooler, not a high-availability proxy.** This operator updates where PgBouncer points; it cannot keep a connection alive across a database role change.
+
+- **Failover still drops connections.** When the Aurora writer changes, transactions running on the old writer fail. No proxy layer removes that.
+- **Blue/Green pausing is bounded.** `PAUSE` holds new queries while endpoints flip. The Agent releases it on its own after `spec.agent.selfResumeAfter` (default `1m`) even if the Manager is unreachable.
+- **Reader fallback is built in.** With no healthy reader, the default reader group serves from the writer. If your application checks roles, read connections should accept a primary (`targetServerType=preferSecondary` or `any`).
+- **Reconnects are the application's job.** Detecting disconnects, retrying, and choosing a role per query stay in the application and its driver.
+
+### Recommended application settings
+
+> Conservative starting points. Tune them against your own workload and timeouts.
+
+| Item | Recommendation |
+|---|---|
+| Connection validation | Use your pool's validation or keepalive so closed connections are caught before the application receives them. |
+| Maximum lifetime | Finite pool connection lifetime (around 15 minutes). |
+| Idle timeout | Shorter than any server-side idle cleanup. |
+| Retry | Short backoff on connection acquisition. Retry transactions only when they are idempotent. |
+| Pool size | `application instances × pool size` comfortably below PgBouncer's `max_client_conn`. |
+| Login timeout | 2–3 seconds, so a brief database pause fails fast. |
+
+Point write traffic at `<cr>-writer` and read traffic at `<cr>-reader` (port `spec.services.*.port`, default `6432`):
+
+```text
+postgresql://orders-writer.db.svc.cluster.local:6432/app
+postgresql://orders-reader.db.svc.cluster.local:6432/app
+```
+
+## Requirements
+
+### Runtime
+
+| Component | Requirement | Notes |
+|---|---|---|
+| Kubernetes | 1.34 API | The code targets `client-go v0.34` / `controller-runtime v0.22` and is tested against an envtest 1.34.1 API server. Older clusters are not yet verified. |
+| Aurora PostgreSQL | `aurora_replica_status()` available | Discovery and the instance identity check depend on it. |
+| PgBouncer | **1.25.2** baseline, 1.24.0 minimum | The rendered `[databases]` entries always carry `load_balance_hosts`, which older releases reject. Pin the image by digest after checking `pgbouncer --version`. |
+| AWS IAM | `rds:DescribeDBClusters`, `rds:DescribeDBInstances`, `rds:DescribeBlueGreenDeployments` | See [`deploy/iam-policy.json`](deploy/iam-policy.json). IRSA is recommended on EKS. RDS failures never block SQL discovery. |
+| Network | Manager and PgBouncer Pods reach Aurora | TLS uses the AWS RDS global CA bundle baked into the image (`PGSSLROOTCERT`). |
+
+### Build and test
+
+| Tool | Version |
+|---|---|
+| Go | 1.27.2 (from `go.mod`) |
+| Docker Buildx | Recent BuildKit, for `make image` |
+| kubectl | Matching your cluster |
+| `controller-gen`, `setup-envtest` | Pinned as Go tools in `go.mod`; no separate install |
+
+## Installation
+
+The operator ships as one image that contains both binaries (`/manager` and `/agent`). Build it, then install in this order.
+
+**1. Build and push the image**
+
+```bash
+make image IMAGE=<registry>/pgbouncer-aurora-operator:<tag> PLATFORM=linux/amd64
+docker push <registry>/pgbouncer-aurora-operator:<tag>
+```
+
+**2. Install the CRD and the Manager**
+
+```bash
+kubectl apply --server-side -f deploy/crd.yaml   # the CRD is too large for client-side apply
+sed 's#image: IMAGE#image: <registry>/pgbouncer-aurora-operator:<tag>#' deploy/manager.yaml \
+  | kubectl apply -f -
+```
+
+This creates the `pgbouncer-aurora-system` namespace, the Manager ServiceAccount and ClusterRole, and a two-replica Deployment with leader election.
+
+**3. Grant the Agent RBAC in every namespace that holds a `PgBouncerAurora`**
+
+```bash
+kubectl -n db apply -f deploy/agent-rbac.yaml
+```
+
+The Agent can only `get`/`watch` ConfigMaps and `get`/`patch` Pods in its own namespace. It never reads Secrets through the API.
+
+**4. Create the Secrets** (see [Secrets](#secrets))
+
+```bash
+kubectl -n db create secret generic orders-manager \
+  --from-literal=admin_username=pgbouncer_admin --from-literal=admin_password='…' \
+  --from-literal=stats_username=pgbouncer_stats --from-literal=stats_password='…'
+kubectl -n db create secret generic orders-user --from-file=userlist.txt
+```
+
+**5. Create the resource**
+
+```bash
+kubectl apply -f deploy/example-cr.yaml   # edit images, cluster name and endpoint domain first
+kubectl -n db get pgbounceraurora orders -o jsonpath='{.status.conditions}' | jq
+```
+
+## Configuration
+
+### PgBouncerAurora resource
+
+A complete example is in [`deploy/example-cr.yaml`](deploy/example-cr.yaml). Defaults below come from the CRD.
+
+<details open>
+<summary><b><code>spec.discovery</code></b> — where Aurora lives</summary>
+
+| Field | Default | Description |
+|---|---|---|
+| `clusterName` | — | Aurora cluster identifier. Endpoints are built as `<clusterName>.cluster[-ro]-<endpointDomain>`. |
+| `endpointDomain` | — | e.g. `abc123.ap-northeast-2.rds.amazonaws.com`. |
+| `port` | `5432` | Aurora port. |
+| `database` | `postgres` | Database used for discovery and probes. |
+| `sslMode` | `verify-full` | TLS mode for the Manager's own connections. |
+
+</details>
+
+<details>
+<summary><b><code>spec.pgbouncer</code></b> — groups, configuration and workload</summary>
+
+| Field | Default | Description |
+|---|---|---|
+| `image` | — | PgBouncer image. See [Requirements](#requirements). |
+| `config.pgbouncer` / `databases` / `users` | — | The three INI sections. Keys the operator owns (`auth_file`, `load_balance_hosts`, `server_round_robin`, and each database's `host`, `port`, `load_balance_hosts`) are rejected, `[databases]` needs at least one entry, and `listen_port` must be a plain decimal. |
+| `replicas`, `resources`, `affinity`, `tolerations`, `nodeSelector`, probes, `env`, `volumes`, `sidecars`, … | `replicas: 1` | Workload settings shared by every group. |
+| `podDisruptionBudget` | — | One PDB per group when set. |
+| `writer`, `reader` | — | Per-role overrides (`replicas`, `resources`, `config`, …). `reader.enabled` (default `true`) turns the default reader group on or off. |
+| `additionalReaders.<key>` | — | Extra reader groups: `zone`, `include`, `exclude`, `inReaderService` (default `false`). Keys are RFC 1123 labels other than `writer`/`reader`. |
+| `zoneNodeLabel` | `topology.kubernetes.io/zone` | Node label used to place zone-pinned groups. |
+
+</details>
+
+<details>
+<summary><b><code>spec.services</code></b> — the Writer and Reader Services</summary>
+
+`writer` and `reader` each take `type` (default `ClusterIP`), `port` (default `6432`), `labels`, `annotations`, `nodePort`, `externalTrafficPolicy`, `internalTrafficPolicy`, `trafficDistribution` (`PreferSameZone`), `sessionAffinity`, `loadBalancerClass`, `loadBalancerSourceRanges` and `allocateLoadBalancerNodePorts`. A fixed `nodePort` applies only to the representative reader Service.
+
+</details>
+
+<details>
+<summary><b><code>spec.topologyPolicy</code></b> — how fast lists change</summary>
+
+| Field | Default | Description |
+|---|---|---|
+| `unhealthyThreshold` / `unhealthyAfter` | `3` / `5s` | Consecutive failures and minimum time before a reader leaves a list. |
+| `healthyThreshold` / `healthyAfter` | `2` / `5s` | Consecutive successes and minimum time before it returns. |
+| `missingThreshold` / `missingAfter` | `3` / `30s` | Absences from discovery before an instance is treated as gone. |
+| `writerIsAlsoReader` | `false` | Also list the writer in the default reader group while real readers exist. |
+| `dropOldWriterConnections` | `false` | `KILL_CLIENT` clients still on the old writer after a failover publish. |
+| `bluegreen.enabled` | `true` | Track Blue/Green deployments for this cluster. |
+| `bluegreen.switchTimeout` | `2m` | Budget for the whole switchover before recovery starts. |
+| `bluegreen.switchResumeTimeout` | `30s` | Longest pause before `RESUME` in a two-step switch. |
+| `bluegreen.suspendBlueWriteConnections` | `true` | Hold writes with `PAUSE` while the green writer is not yet writable. |
+| `bluegreen.dropBlueConnections` | `true` | `KILL_CLIENT` clients still connected to blue after the hosts change. |
+
+</details>
+
+<details>
+<summary><b><code>spec.agent</code></b> — the PgBouncer sidecar</summary>
+
+| Field | Default | Description |
+|---|---|---|
+| `image` | Manager image | Pin for the Agent image. Empty means "the image the leading Manager runs". |
+| `imagePullPolicy`, `resources` | — | Applied to both the init container and the sidecar. |
+| `logFormat` | `plain` | `plain` or `json`. |
+| `upgradePolicy` | `rollout` | After an approval, `rollout` replaces the Agent image in every group, `smart` one group at a time (readers first, writer last), `none` never. |
+| `upgradeWindow` | — | Cron expression (`0 3 * * *`, `CRON_TZ=Asia/Seoul 0 3 * * *`, `@daily`) that opens an approval. Empty means one approval per leader start. `@every` is rejected. |
+| `selfResumeAfter` | `1m` | The Agent's own safety net: `RESUME` if a pause outlives this. |
+| `podReclaimTimeout` | `5m` | How long a serving Pod may fail to Ack the current publication before the operator deletes it. |
+
+</details>
+
+### Secrets
+
+| Secret | Keys | Used by |
+|---|---|---|
+| `spec.secrets.manager` | `admin_username`, `admin_password`, `stats_username`, `stats_password` | The Manager uses `admin_*` for discovery and probes (the account needs those privileges). The Agent mounts the file to reach PgBouncer's Admin console. |
+| `spec.secrets.user` (optional) | `userlist.txt` | Rendered into PgBouncer's `auth_file`. Without it only the manager accounts are listed. |
+
+### Manager flags
+
+| Flag | Default | Description |
+|---|---|---|
+| `--watch-namespace` | all | Namespace to manage. |
+| `--watch-names` | all | Comma-separated CR names. |
+| `--leader-elect` | `true` | Only one replica changes the world. |
+| `--reconcile-interval` / `--reconcile-fast-interval` | `1s` / `100ms` | Tick interval when stable / inside a failover or switchover window. |
+| `--discovery-interval` | `3s` | SQL discovery cadence. |
+| `--monitor-interval` / `-prepared-` / `-fast-` | `10s` / `1s` / `100ms` | Probe cadence: normal, Blue/Green prepared, switching. |
+| `--postgres-timeout` | `1.5s` | Limit for one observation round. |
+| `--postgres-connect-interval` | `10m` | Observation connection lifetime and reconnect backoff cap. |
+| `--bluegreen-metadata-func` | `pg_catalog.get_blue_green_fast_switchover_metadata` | Switchover metadata function. |
+| `--rds-api-region` / `--rds-api-interval` | SDK default / `5m` | RDS poller region and cadence. |
+| `--rds-api-timeout` / `--rds-api-per-second` | `1.5s` / `10` | Per-call limit and page-rate cap. |
+| `--metrics-bind-address` | `:8080` | Metrics and `/status`. |
+| `--health-probe-bind-address` | `:8081` | `/healthz` and `/readyz`. |
+| `--status-refresh-interval` | `5s` | Status screen refresh. |
+| `--log-format` | `plain` | `plain` or `json`. |
+
+Run `/manager --help` for the full list.
+
+## Observability
+
+**Conditions.** Every CR reports five conditions:
+
+| Condition | Meaning when `True` |
+|---|---|
+| `Ready` | Every group's publication is Acked by every serving Pod. Otherwise the reason says why: `PendingAck`, `EvidenceUnknown`, `ContractMismatch`, `SelfResumed`. |
+| `SpecAccepted` | The spec merged and validated. `SpecRejected` lists every violation. |
+| `AgentCompatible` | Serving Agents speak the current wire contract. |
+| `ReaderFallback` | The default reader group is serving from the writer. |
+| `Transitioning` | A writer change or Blue/Green switchover is in progress. |
+
+`status.transition`, `status.collect` and `status.report` carry the active window, the last approval and Agent rollout, and a per-group report of what is published and acknowledged.
+
+**Status screen.** Every replica — leader or not — serves an uninterpreted snapshot of all managed CRs and their Agent annotations:
+
+```bash
+kubectl -n pgbouncer-aurora-system port-forward deploy/pgbouncer-aurora-operator 8080:8080
+curl -s localhost:8080/status | jq '.TakenAt, (.Items | length)'
+```
+
+It returns `503` until the first snapshot is taken, so "no CRs" and "not read yet" never look alike. It exposes CR, instance and Pod names — do not put a Service or Ingress in front of it.
+
+**Events.** Invalid `upgradeWindow` expressions, condition changes and a removed representative reader Service are reported as Kubernetes events.
+
+## Development
+
+```bash
+make build      # bin/manager and bin/agent
+make test       # go vet + go test -race, with envtest wired in
+make check      # generate + test + diagram check + "generated files are committed"
+make image IMAGE=… PLATFORM=linux/arm64
+```
+
+| Path | What it is |
+|---|---|
+| [`.blueprint/`](.blueprint/README.md) | The design: building blocks, runtime and deployment views, decision log, glossary. |
+| [`.blueprint/tutorial/`](.blueprint/tutorial/README.md) | A 25-step path that builds the operator from an empty repository, one verified layer at a time. |
+| [`test/live/`](test/live/README.md) | The live harness for a dedicated Aurora cluster. |
+
+Package imports follow the rules in [`.blueprint/05-building-blocks`](.blueprint/05-building-blocks/README.md); `internal/guard` fails the test suite when an import breaks them.
+
+## Project status
+
+| Area | Verified by |
+|---|---|
+| Decision logic (writer change, reader lists, Blue/Green, Agent rollout) | Unit tests, `-race` |
+| Kubernetes writes (status commit, publication, workloads, traffic gate, group deletion, cutover, Pod reclaim) | envtest against a real 1.34.1 API server |
+| Agent apply sequences (`PAUSE`/`RELOAD`/`KILL_CLIENT`/`RESUME`, self-resume, no `CancelRequest`) | Fakes plus a real Unix-socket test |
+| Build, image, CRD generation | `make check`, `make image` |
+| **Real cluster install and Aurora rehearsals** | **Not yet run** |
+
+Until the live rehearsals pass on a dedicated Aurora cluster, treat this release as alpha and do not point it at production.
+
+## License
 
 [Apache 2.0](LICENSE)
