@@ -1,0 +1,292 @@
+package runtime
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"sync"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/apply"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observation"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
+)
+
+// actor 는 CR 하나의 tick goroutine 이다. 아래 값은 run 을 도는 goroutine 하나만 만진다.
+// 예외는 wake 와 latch 두 개다 — Notify·deliver 가 다른 goroutine 에서 들어오므로 채널과 latchMu 로 지킨다.
+type actor struct {
+	m    *Manager
+	key  observation.CRKey
+	uid  types.UID            // 빈 값이면 아직 한 번도 Get 하지 못했다
+	co   *observe.Coordinator // uid 수명 하나의 관측
+	wake chan struct{}        // 용량 1
+	done chan struct{}        // run 이 정리까지 끝내고 닫는다
+
+	latchMu sync.Mutex
+	latch   *control.ApprovalEvent // 24단계의 scheduler 가 채운다
+
+	firstSeen    map[string]time.Time
+	firstSeenGen int64
+}
+
+func newActor(m *Manager, key observation.CRKey) *actor {
+	return &actor{
+		m:         m,
+		key:       key,
+		wake:      make(chan struct{}, 1),
+		done:      make(chan struct{}),
+		firstSeen: make(map[string]time.Time),
+	}
+}
+
+// notify 는 non-blocking 이다. 이미 깨움이 쌓여 있으면 하나로 합친다.
+func (a *actor) notify() {
+	select {
+	case a.wake <- struct{}{}:
+	default:
+	}
+}
+
+// run 은 tick 을 직렬로 돈다. ctx 가 끝나거나 CR 이 사라지면 정리하고 돌아온다.
+func (a *actor) run(ctx context.Context) {
+	defer a.cleanup()
+	clock := a.m.deps.Clock
+	// 첫 tick 은 깨움(spawn 이 넣는다)을 기다린다.
+	select {
+	case <-ctx.Done():
+		return
+	case <-a.wake:
+	}
+	for {
+		next, stop := a.tick(ctx)
+		if stop {
+			return
+		}
+		t := clock.NewTimer(next)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return
+		case <-a.wake:
+			t.Stop()
+		case <-t.C():
+		}
+	}
+}
+
+// cleanup 순서: ① Coordinator.Stop ② (20단계) RDS Unregister ③ cache.DeleteCR ④ done 닫기.
+// ⑤ actors 에서 자기 삭제는 spawnLocked 의 goroutine 이 한다.
+func (a *actor) cleanup() {
+	if a.co != nil {
+		a.co.Stop()
+	}
+	a.m.deps.Cache.DeleteCR(a.key)
+	close(a.done)
+}
+
+// tick 은 §5.13 5번의 순서로 한 번 돈다. 다음 간격과 actor 종료 여부를 돌려준다.
+func (a *actor) tick(ctx context.Context) (time.Duration, bool) {
+	m := a.m
+	log := m.deps.Log.WithValues("namespace", a.key.Namespace, "name", a.key.Name)
+
+	// 1 CR Get·UID·삭제 확인. 읽지 못한 것과 없는 것은 다르다.
+	var cr v1alpha1.PgBouncerAurora
+	if err := m.deps.Client.Get(ctx, client.ObjectKey{Namespace: a.key.Namespace, Name: a.key.Name}, &cr); err != nil {
+		if apierrors.IsNotFound(err) {
+			return 0, true
+		}
+		if ctx.Err() == nil {
+			log.Error(err, "read custom resource")
+		}
+		return m.deps.Options.ReconcileInterval, false
+	}
+	if !cr.DeletionTimestamp.IsZero() || !m.inScope(a.key) {
+		return 0, true
+	}
+	if cr.UID != a.uid {
+		a.resetLifetime(ctx, cr.UID)
+	}
+
+	// 2 Merge·SpecFacts
+	in, rejects := apply.Merge(&cr)
+
+	// 3 rds.Register·sched.Set 은 20·24단계에서 채운다.
+
+	// 4 Snapshot 조립
+	cur, col := fromStatus(cr.Status)
+	view := m.deps.Cache.Load(a.key)
+	a.updateFirstSeen(view.Discovery)
+	snap := control.Snapshot{
+		Now: m.deps.Clock.Now(),
+		CR: control.CRFacts{
+			Namespace:    cr.Namespace,
+			Name:         cr.Name,
+			UID:          string(cr.UID),
+			Generation:   cr.Generation,
+			Deleting:     !cr.DeletionTimestamp.IsZero(),
+			SpecRejected: rejects,
+		},
+		Options:         apply.SpecFacts(in),
+		ContractVersion: contract.Version,
+		Timing:          m.timing,
+		Transition:      cur,
+		Collect:         col,
+		Discovery:       view.Discovery,
+		Probes:          view.Probes,
+		FirstSeen:       maps.Clone(a.firstSeen),
+		Kubernetes:      readKubernetes(ctx, m.deps.Client, &cr, in),
+	}
+	if m.deps.ManagerFacts != nil {
+		snap.Manager = m.deps.ManagerFacts(ctx)
+	}
+
+	// 5 판단은 정확히 한 번
+	d := control.Decide(snap)
+
+	// 6 Precheck. 실패하면 status 도 쓰지 않는다.
+	cms, err := m.exec.Precheck(ctx, &cr)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Error(err, "precheck group config maps")
+		}
+		return m.nextOr(d.NextTick), false
+	}
+
+	// 7 status 변환과 조건부 커밋. 내용이 같아도 커밋한다(D-46).
+	cutover, err := fixCutover(in, d.Status.Collect.AgentRollout, cr.Status)
+	if err != nil {
+		log.Error(err, "render cutover desired")
+		return m.nextOr(d.NextTick), false
+	}
+	status, trimmed := toStatus(d.Status, cutover, cr.Status, cr.Generation, snap.Now)
+	for _, t := range trimmed {
+		log.Info("condition message truncated", "type", t)
+	}
+	if err := m.exec.CommitStatus(ctx, &cr, status); err != nil {
+		switch {
+		case ctx.Err() != nil:
+		case errors.Is(err, apply.ErrStale):
+			log.V(1).Info("status commit stale", "err", err.Error())
+		default:
+			log.Error(err, "commit status")
+		}
+		return m.nextOr(d.NextTick), false
+	}
+	if !statusEqual(cr.Status, status) {
+		log.V(1).Info("status changed", "generation", cr.Generation)
+	}
+
+	// 8 승인 latch 소비는 24단계에서 채운다.
+
+	// 9~14 효과. 실패해도 관측과 예약은 계속한다.
+	if err := m.exec.Effects(ctx, in, d, cms, cutover); err != nil && ctx.Err() == nil {
+		log.Error(err, "apply effects")
+	}
+
+	// 15 자격을 채우고 관측 계획을 넘긴다. 자격을 읽지 못하면 넘기지 않는다.
+	plan := d.Observation
+	if creds, err := a.credentials(ctx, &cr); err != nil {
+		if ctx.Err() == nil {
+			log.Error(err, "read manager secret; keeping current observation plan")
+		}
+	} else {
+		plan.Credentials = creds
+		a.co.Sync(plan)
+	}
+
+	// 16 RefreshRDS 는 20단계에서 채운다.
+
+	// 17 다음 tick
+	return m.nextOr(d.NextTick), false
+}
+
+// resetLifetime 은 새 CR 수명을 시작한다. 옛 관측을 멈추고 지운 뒤 새 Coordinator 를 띄운다.
+func (a *actor) resetLifetime(ctx context.Context, uid types.UID) {
+	if a.co != nil {
+		a.co.Stop()
+		a.m.deps.Cache.DeleteCR(a.key)
+	}
+	a.uid = uid
+	a.co = observe.New(a.key, a.m.deps.Cache, a.m.deps.PG)
+	a.co.Start(ctx)
+	clear(a.firstSeen)
+	a.firstSeenGen = 0
+}
+
+// updateFirstSeen 은 §5.13 4단계의 FirstSeen 규칙이다. source lane 의 live generation 이 바뀐 tick 에만 갱신한다.
+func (a *actor) updateFirstSeen(disc map[observation.Lane]observation.Discovery) {
+	src := disc[observation.LaneSource].Current
+	if src == nil || src.Source != observation.GenerationLive || src.Number == a.firstSeenGen {
+		return
+	}
+	members := make(map[string]struct{}, len(src.Topology.Readers)+1)
+	if src.Topology.Writer != "" {
+		members[src.Topology.Writer] = struct{}{}
+	}
+	for _, r := range src.Topology.Readers {
+		members[r] = struct{}{}
+	}
+	for id := range members {
+		if _, ok := a.firstSeen[id]; !ok {
+			a.firstSeen[id] = src.ObservedAt
+		}
+	}
+	for id := range a.firstSeen {
+		if _, ok := members[id]; !ok {
+			delete(a.firstSeen, id)
+		}
+	}
+	a.firstSeenGen = src.Number
+}
+
+// credentials 는 manager Secret 의 admin_username·admin_password 를 informer cache 에서 읽는다.
+func (a *actor) credentials(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (observation.Credentials, error) {
+	var s corev1.Secret
+	if err := a.m.deps.Client.Get(ctx, client.ObjectKey{Namespace: cr.Namespace, Name: cr.Spec.Secrets.Manager}, &s); err != nil {
+		return observation.Credentials{}, err
+	}
+	u, p := string(s.Data["admin_username"]), string(s.Data["admin_password"])
+	if u == "" || p == "" {
+		return observation.Credentials{}, errNoCredentials
+	}
+	return observation.Credentials{Username: u, Password: p}, nil
+}
+
+// fixCutover 는 cutover Publication 을 status 에 넣을 wire 바이트로 고정한다.
+// 직전 status 의 같은 그룹 문자열이 현행 Contract 로 읽히면 그대로 잇고, 아니면 새로 만든다(§5.13 cutover 규칙).
+func fixCutover(in apply.RenderInput, r *control.AgentRollout, prev v1alpha1.PgBouncerAuroraStatus) (map[control.PgBouncerGroup][]byte, error) {
+	if r == nil || len(r.CutoverDesired) == 0 {
+		return nil, nil
+	}
+	var prevRaw map[string]string
+	if c := prev.Collect; c != nil && c.AgentRollout != nil && c.AgentRollout.ApprovalID == r.ApprovalID {
+		prevRaw = c.AgentRollout.CutoverDesired
+	}
+	out := make(map[control.PgBouncerGroup][]byte, len(r.CutoverDesired))
+	missing := make(map[control.PgBouncerGroup]control.Publication)
+	for g, pub := range r.CutoverDesired {
+		if raw, ok := prevRaw[g.String()]; ok {
+			if _, err := contract.Decode([]byte(raw)); err == nil {
+				out[g] = []byte(raw)
+				continue
+			}
+		}
+		missing[g] = pub
+	}
+	if len(missing) > 0 {
+		fresh, err := apply.CutoverBytes(in, missing)
+		if err != nil {
+			return nil, err
+		}
+		maps.Copy(out, fresh)
+	}
+	return out, nil
+}

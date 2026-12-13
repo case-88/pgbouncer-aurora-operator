@@ -1,0 +1,305 @@
+package runtime
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-logr/logr"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	"sigs.k8s.io/yaml"
+
+	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/apply"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/config"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observation"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observation/clocktest"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observe/cache"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observe/pg"
+)
+
+var k8s client.Client
+
+// nsSeq 는 envtest 를 -count 로 여러 번 돌려도 namespace 가 겹치지 않게 한다.
+var nsSeq int
+
+func TestMain(m *testing.M) {
+	env := &envtest.Environment{CRDDirectoryPaths: []string{"../../deploy"}, ErrorIfCRDPathMissing: true}
+	cfg, err := env.Start()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "envtest:", err)
+		os.Exit(1)
+	}
+	scheme := k8sruntime.NewScheme()
+	for _, add := range []func(*k8sruntime.Scheme) error{corev1.AddToScheme, appsv1.AddToScheme, policyv1.AddToScheme, v1alpha1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			fmt.Fprintln(os.Stderr, "scheme:", err)
+			os.Exit(1)
+		}
+	}
+	k8s, err = client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "client:", err)
+		os.Exit(1)
+	}
+	code := m.Run()
+	if err := env.Stop(); err != nil {
+		fmt.Fprintln(os.Stderr, "envtest stop:", err)
+	}
+	os.Exit(code)
+}
+
+// --- status round trip (클러스터 불필요) ---
+
+func TestStatusRoundTrip(t *testing.T) {
+	t0 := time.Date(2026, 1, 2, 3, 4, 5, 600_000_000, time.UTC)
+	sg := &control.StartGeneration{Number: 3, ObservedAt: t0.Truncate(time.Second), Writer: "a", Readers: []string{"b"},
+		Endpoints: map[string]string{"a": "a.x"}, MemberIPs: map[string]string{"a.x": "10.0.0.1"}, Port: 5432}
+	out := control.StatusOut{
+		Transition: &control.Cursor{
+			Transition: control.TransitionBlueGreen, Phase: control.Phase("Switch"), Step: control.Step("Started"),
+			Since: t0, OpenedAt: t0,
+			BlueGreen: &control.BlueGreenPayload{
+				DeploymentIdentifier: "bgd-1", SourceStart: sg, OneShot: true,
+				Published: map[control.PgBouncerGroup]control.Receipt{
+					{Role: control.RoleWriter}: {ContractVersion: 1, Generation: 4, Hosts: []string{"h"}, Port: 5432, Mode: control.ModeReload},
+				},
+			},
+		},
+		Collect: control.Collect{
+			LastDeployment: "bgd-0",
+			BlueGreen: &control.BlueGreenCollect{DeploymentIdentifier: "bgd-1",
+				Source: control.LaneCollect{WriterEndpoint: "w", Start: sg},
+				Target: control.TargetLaneCollect{Port: 5432, Members: []string{"t1"}}},
+			AgentApproval: &control.AgentApproval{ID: "cron:x", Source: SourceCron, OccurredAt: t0.Truncate(time.Second), Outcome: control.ApprovalOutcome("Approved")},
+		},
+		Conditions: []control.Condition{{Type: "Ready", Status: true, Reason: "Stable", Message: "ok"}},
+	}
+	st, _ := toStatus(out, nil, v1alpha1.PgBouncerAuroraStatus{}, 7, t0)
+	if st.ObservedGeneration != 7 || st.Conditions[0].ObservedGeneration != 7 {
+		t.Fatalf("observedGeneration = %d / %d", st.ObservedGeneration, st.Conditions[0].ObservedGeneration)
+	}
+	if got := st.Conditions[0].LastTransitionTime.Time; !got.Equal(t0.Truncate(time.Second)) {
+		t.Fatalf("lastTransitionTime = %v", got)
+	}
+
+	// 직렬화 왕복: metav1.Time 은 초 단위·지역 시간대로 돌아온다.
+	raw, err := yaml.Marshal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back v1alpha1.PgBouncerAuroraStatus
+	if err := yaml.Unmarshal(raw, &back); err != nil {
+		t.Fatal(err)
+	}
+	if !statusEqual(st, back) {
+		t.Fatalf("status changed through the wire:\n%s", raw)
+	}
+	cur, col := fromStatus(back)
+	if cur == nil || cur.BlueGreen == nil || cur.Writer != nil {
+		t.Fatalf("cursor payload = %+v", cur)
+	}
+	if !cur.Since.Equal(t0.Truncate(time.Second)) || cur.BlueGreen.SourceStart.Number != 3 ||
+		cur.BlueGreen.Published[control.PgBouncerGroup{Role: control.RoleWriter}].Generation != 4 {
+		t.Fatalf("cursor lost values: %+v", cur.BlueGreen)
+	}
+	if col.BlueGreen == nil || col.BlueGreen.Source.Start == nil || !col.BlueGreen.Source.Start.ObservedAt.Equal(sg.ObservedAt) {
+		t.Fatalf("collect start lost or re-stamped: %+v", col.BlueGreen)
+	}
+	if col.AgentApproval == nil || col.AgentApproval.ID != "cron:x" || col.LastDeployment != "bgd-0" {
+		t.Fatalf("collect = %+v", col)
+	}
+
+	// 같은 내용을 다음 tick 에 다시 만들면 status 가 같다(lastTransitionTime 을 잇는다).
+	out.Transition, out.Collect = cur, col
+	again, _ := toStatus(out, nil, back, 7, t0.Add(time.Minute))
+	if !statusEqual(back, again) {
+		t.Fatal("re-rendering an unchanged decision changed the status")
+	}
+	// 값이 바뀌면 시각이 새로 찍힌다.
+	out.Conditions[0].Status = false
+	flipped, _ := toStatus(out, nil, back, 7, t0.Add(time.Minute))
+	if flipped.Conditions[0].LastTransitionTime.Time.Equal(back.Conditions[0].LastTransitionTime.Time) {
+		t.Fatal("lastTransitionTime must move when the status flips")
+	}
+}
+
+func TestConditionMessageTruncated(t *testing.T) {
+	long := strings.Repeat("가", maxConditionMessage) // 3바이트 문자라 바이트 수가 상한을 넘는다
+	st, trimmed := toStatus(control.StatusOut{Conditions: []control.Condition{{Type: "SpecValid", Reason: "Rejected", Message: long}}},
+		nil, v1alpha1.PgBouncerAuroraStatus{}, 1, time.Unix(0, 0))
+	msg := st.Conditions[0].Message
+	if len(msg) > maxConditionMessage || !strings.HasPrefix(long, msg) || len(trimmed) != 1 {
+		t.Fatalf("len=%d trimmed=%v", len(msg), trimmed)
+	}
+}
+
+func TestCutoverOtherContractKeepsRaw(t *testing.T) {
+	prev := v1alpha1.PgBouncerAuroraStatus{Collect: &v1alpha1.CollectStatus{AgentRollout: &v1alpha1.AgentRollout{
+		ApprovalID: "a1", TargetContract: contract.Version + 1, CutoverDesired: map[string]string{"writer": `{"contractVersion":2}`},
+	}}}
+	_, col := fromStatus(prev)
+	if col.AgentRollout.CutoverDesired != nil {
+		t.Fatal("other-contract cutover must not be decoded")
+	}
+	st, _ := toStatus(control.StatusOut{Collect: col}, nil, prev, 1, time.Unix(0, 0))
+	if got := st.Collect.AgentRollout.CutoverDesired["writer"]; got != `{"contractVersion":2}` {
+		t.Fatalf("raw cutover = %q", got)
+	}
+}
+
+// --- readKubernetes ---
+
+type failingReader struct{ client.Reader }
+
+func (failingReader) List(context.Context, client.ObjectList, ...client.ListOption) error {
+	return errors.New("cache not synced")
+}
+
+func TestReadKubernetesFailureIsNil(t *testing.T) {
+	cr := exampleCR(t)
+	in, _ := apply.Merge(cr)
+	if f := readKubernetes(context.Background(), failingReader{}, cr, in); f != nil {
+		t.Fatalf("a failed List must yield nil, got %+v", f)
+	}
+}
+
+func TestContractOfKey(t *testing.T) {
+	for key, want := range map[string]int32{"desired.v1.json": 1, "desired.v12.json": 12, "desired.v01.json": 0, "desired.v0.json": 0, "desired.vx.json": 0, "other": 0, "desired.v1.yaml": 0} {
+		got, ok := contractOfKey(key)
+		if got != want || ok != (want != 0) {
+			t.Errorf("contractOfKey(%q) = %d,%v", key, got, ok)
+		}
+	}
+}
+
+// --- envtest: tick 한 번 ---
+
+func exampleCR(t *testing.T) *v1alpha1.PgBouncerAurora {
+	t.Helper()
+	b, err := os.ReadFile("../../deploy/example-cr.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cr v1alpha1.PgBouncerAurora
+	if err := yaml.UnmarshalStrict(b, &cr); err != nil {
+		t.Fatal(err)
+	}
+	return &cr
+}
+
+// blockingDialer 는 ctx 가 끝날 때까지 돌아오지 않는다. worker 가 손으로 넣은 cache 값을 덮지 못하게 한다.
+type blockingDialer struct{}
+
+func (blockingDialer) Dial(ctx context.Context, _ pg.DialTarget) (pg.Conn, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+type noResolver struct{}
+
+func (noResolver) LookupHost(ctx context.Context, _ string) ([]string, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestManagerTick(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	nsSeq++
+	ns := fmt.Sprintf("runtime-tick-%d", nsSeq)
+	if err := k8s.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
+		t.Fatal(err)
+	}
+	cr := exampleCR(t)
+	cr.Namespace = ns
+	if err := k8s.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: cr.Spec.Secrets.Manager},
+		Data: map[string][]byte{"admin_username": []byte("u"), "admin_password": []byte("p")}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := k8s.Create(ctx, cr); err != nil {
+		t.Fatal(err)
+	}
+
+	clock := clocktest.New(time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC))
+	c := cache.New()
+	key := observation.CRKey{Namespace: ns, Name: cr.Name}
+	now := clock.Now()
+	writer := "orders-1"
+	host := writer + "." + cr.Spec.Discovery.EndpointDomain
+	c.EnsureDiscovery(key, observation.LaneSource, "", nil).Put(pg.DiscoveryRound{
+		Attempt: observation.Attempt{StartedAt: now, ObservedAt: now, Checked: true},
+		Success: &pg.DiscoverySuccess{Topology: observation.Topology{
+			Writer: writer, WriterCount: 1, Endpoints: map[string]string{writer: host}, Port: 5432,
+		}},
+	})
+	pk := observation.ProbeKey{Lane: observation.LaneSource, Member: writer,
+		Coordinate: observation.Coordinate{Kind: observation.CoordinateName, Address: host}}
+	c.EnsureProbe(key, pk, writer).Put(observation.ProbeResult{StartedAt: now, ObservedAt: now, Reachable: true, Identity: writer})
+
+	opts := config.DefaultManager()
+	m := New(Deps{
+		Client:       k8s,
+		Cache:        c,
+		PG:           pg.Deps{Dialer: blockingDialer{}, Resolver: noResolver{}, Clock: clock, Rand: func() float64 { return 0 }, Timeout: time.Second, Lifetime: time.Minute},
+		Clock:        clock,
+		Options:      opts,
+		ManagerFacts: func(context.Context) control.ManagerFacts { return control.ManagerFacts{} },
+		Log:          logr.Discard(),
+	})
+	done := make(chan error, 1)
+	go func() { done <- m.Start(ctx) }()
+
+	cmName := contract.ConfigMapName(cr.Name, "writer")
+	var cm corev1.ConfigMap
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		err := k8s.Get(ctx, client.ObjectKey{Namespace: ns, Name: cmName}, &cm)
+		if err == nil && cm.Data[contract.CurrentKey] != "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			var got v1alpha1.PgBouncerAurora
+			_ = k8s.Get(ctx, client.ObjectKeyFromObject(cr), &got)
+			t.Fatalf("writer config map not published (err=%v); status=%+v", err, got.Status.Conditions)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	d, err := contract.Decode([]byte(cm.Data[contract.CurrentKey]))
+	if err != nil || d.DesiredGeneration < 1 || len(d.BackendHosts) != 1 || d.BackendHosts[0] != host {
+		t.Fatalf("desired = %+v err=%v", d, err)
+	}
+	var got v1alpha1.PgBouncerAurora
+	if err := k8s.Get(ctx, client.ObjectKeyFromObject(cr), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.ObservedGeneration != got.Generation || len(got.Status.Conditions) == 0 {
+		t.Fatalf("status not committed: %+v", got.Status)
+	}
+	t.Logf("published generation=%d hosts=%v conditions=%d", d.DesiredGeneration, d.BackendHosts, len(got.Status.Conditions))
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Start did not join actors after cancel")
+	}
+	if v := c.Load(key); len(v.Discovery) != 0 || len(v.Probes) != 0 {
+		t.Fatalf("cache not cleared after actor exit: %+v", v)
+	}
+}
