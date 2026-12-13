@@ -70,20 +70,20 @@ const backoffBase = time.Second
 var errBackoff = errors.New("reconnect backoff")
 
 // backoff 는 fails 번째 연속 Dial 실패 뒤의 대기다. 첫 실패는 같은 회차에서 곧바로 다시 연다.
-// 둘째부터 1s·2^(fails-2) 에 0~25% jitter 를 더하고, 기본값과 최종값 모두 Lifetime 을 넘지 않는다.
-func backoff(fails int, deps Deps) time.Duration {
+// 둘째부터 1s·2^(fails-2) 에 0~25% jitter 를 더하고, 기본값과 최종값 모두 limit 을 넘지 않는다.
+func backoff(fails int, limit time.Duration, rand func() float64) time.Duration {
 	if fails <= 1 {
 		return 0
 	}
-	d := deps.Lifetime
+	d := limit
 	if shift := fails - 2; shift < 62 {
 		if b := backoffBase << shift; b > 0 && b < d {
 			d = b
 		}
 	}
-	d += time.Duration(float64(d) * deps.Rand() * 0.25)
-	if d > deps.Lifetime {
-		d = deps.Lifetime
+	d += time.Duration(float64(d) * rand() * 0.25)
+	if d > limit {
+		d = limit
 	}
 	return d
 }
@@ -96,6 +96,8 @@ type link struct {
 	expireAt time.Time // openedAt + Lifetime + jitter(10%)
 	fails    int
 	nextTry  time.Time
+	// maxWait 은 재연결 backoff 상한이다. 0 이면 Lifetime 이다. discovery 만 더 짧은 값을 둔다.
+	maxWait time.Duration
 	// init 은 Dial 직후 한 번 실행하는 source 초기화다. metadata 만 쓴다. nil 이면 없다.
 	init func(ctx context.Context, c Conn) error
 }
@@ -117,13 +119,25 @@ func (l *link) ensure(ctx context.Context, deps Deps) (Conn, error) {
 	// openedAt·nextTry 는 Dial 이 끝난 시각에서 잰다. Dial 이 timeout 까지 걸리면 그 시간이 backoff 를 먹지 않게 한다.
 	done := deps.Clock.Now()
 	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			// 우리가 끊은 Dial 이다(Stop, 또는 쓰지 않을 reader 질의를 끊음). 대상의 실패로 세지 않는다.
+			// 회차 마감(DeadlineExceeded)은 대상이 답하지 못한 것이라 센다.
+			return nil, err
+		}
 		l.fails++
-		l.nextTry = done.Add(backoff(l.fails, deps))
+		l.nextTry = done.Add(backoff(l.fails, l.backoffLimit(deps), deps.Rand))
 		return nil, err
 	}
 	l.conn, l.fails, l.openedAt = c, 0, done
 	l.expireAt = done.Add(deps.Lifetime + time.Duration(float64(deps.Lifetime)*deps.Rand()*0.1))
 	return c, nil
+}
+
+func (l *link) backoffLimit(deps Deps) time.Duration {
+	if l.maxWait > 0 && l.maxWait < deps.Lifetime {
+		return l.maxWait
+	}
+	return deps.Lifetime
 }
 
 func (l *link) open(ctx context.Context, deps Deps) (Conn, error) {

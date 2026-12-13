@@ -357,6 +357,65 @@ func TestModeChangeKeepsSlots(t *testing.T) {
 	}
 }
 
+// control 이 실제로 만드는 평상시 → 준비 → 평상시 plan 전이다. source lane 의 배포 ID 가 "" 와 실제 ID 사이에서만
+// 바뀌면 slot 을 이어 쓴다 — generation 번호가 이어지고, Start 만 그 구간의 기준으로 바뀐다.
+func TestDeploymentAttachKeepsSourceSlot(t *testing.T) {
+	f := start(t)
+	defer f.c.Stop()
+	source := func() observation.Discovery { return f.cache.Load(f.cr).Discovery[observation.LaneSource] }
+
+	f.c.Sync(normalPlan())
+	eventually(t, "normal round", func() bool { d := source(); return d.Current != nil })
+	if n := source().Current.Number; n != 1 {
+		t.Fatalf("first generation = %d", n)
+	}
+
+	prepare := bgPlan(observation.PhasePrepare)
+	prepare.Source.Mode, prepare.Source.DeploymentIdentifier = observation.ModeBlueGreen, "bgd-1"
+	prepare.Target.Mode, prepare.Target.DeploymentIdentifier = observation.ModeBlueGreen, "bgd-1"
+	f.c.Sync(prepare)
+	eventually(t, "blue/green round on the source lane", func() bool {
+		d := source()
+		return d.DeploymentIdentifier == "bgd-1" && d.Current != nil && d.Current.MemberIPs != nil
+	})
+	d := source()
+	t.Logf("prepare: generation=%d start=%v", d.Current.Number, d.Start != nil)
+	if d.Current.Number != 2 || d.Start == nil || d.Start.Number != 2 {
+		t.Fatalf("normal → prepare must keep the slot: current=%d start=%+v", d.Current.Number, d.Start)
+	}
+
+	f.c.Sync(normalPlan())
+	eventually(t, "normal round after prepare", func() bool {
+		d := source()
+		return d.DeploymentIdentifier == "" && d.Current != nil && d.Current.MemberIPs == nil
+	})
+	d = source()
+	t.Logf("back to normal: generation=%d start=%v", d.Current.Number, d.Start != nil)
+	if d.Current.Number != 3 || d.Start != nil {
+		t.Fatalf("prepare → normal must keep the slot and drop Start: current=%d start=%+v", d.Current.Number, d.Start)
+	}
+}
+
+// 실제 배포 ID 끼리 바뀌면 다른 배포의 기준이므로 slot 을 새로 만든다.
+func TestDeploymentChangeResetsSourceSlot(t *testing.T) {
+	f := start(t)
+	defer f.c.Stop()
+	source := func() observation.Discovery { return f.cache.Load(f.cr).Discovery[observation.LaneSource] }
+	plan := func(id string) observation.ObservationPlan {
+		p := bgPlan(observation.PhasePrepare)
+		p.Source.Mode, p.Source.DeploymentIdentifier = observation.ModeBlueGreen, id
+		p.Target.Mode, p.Target.DeploymentIdentifier = observation.ModeBlueGreen, id
+		return p
+	}
+	f.c.Sync(plan("bgd-1"))
+	eventually(t, "first deployment", func() bool { d := source(); return d.DeploymentIdentifier == "bgd-1" && d.Current != nil })
+	f.c.Sync(plan("bgd-2"))
+	eventually(t, "second deployment", func() bool { d := source(); return d.DeploymentIdentifier == "bgd-2" && d.Current != nil })
+	if n := source().Current.Number; n != 1 {
+		t.Fatalf("a different deployment must start a new slot: generation=%d", n)
+	}
+}
+
 type stuckDialer struct {
 	entered chan<- struct{}
 	release <-chan struct{}

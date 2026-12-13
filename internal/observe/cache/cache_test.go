@@ -132,7 +132,7 @@ func TestProbeLevel(t *testing.T) {
 	put(21*time.Second, false)
 	p := s.Value()
 	t.Logf("level: reachable=%v count=%d since=%s edges=%d", p.Level.Reachable, p.Level.Count, p.Level.Since.Format("15:04:05"), len(p.Edges))
-	if p.Level.Reachable || p.Level.Count != 1 || !p.Level.Since.Equal(t0.Add(21*time.Second)) || len(p.Edges) != 3 {
+	if p.Level.Reachable || p.Level.Count != 1 || !p.Level.Since.Equal(t0.Add(21*time.Second)) || len(p.Edges) != 1 {
 		t.Fatalf("level = %+v edges=%d", p.Level, len(p.Edges))
 	}
 	if !p.ObservedAt.Equal(t0.Add(21*time.Second)) || p.Last == nil || p.Last.Reachable {
@@ -140,12 +140,52 @@ func TestProbeLevel(t *testing.T) {
 	}
 
 	// 정확히 60초 차이는 남기고, 그보다 앞선 것만 버린다
-	put(61*time.Second, false)
-	if e := s.Value().Edges; len(e) != 4 || !e[0].ObservedAt.Equal(t0.Add(1*time.Second)) {
-		t.Fatalf("edges after 61s = %d first=%s", len(e), e[0].ObservedAt)
+	put(71*time.Second, false)
+	if e := s.Value().Edges; len(e) != 1 || !e[0].ObservedAt.Equal(t0.Add(11*time.Second)) {
+		t.Fatalf("edges after 71s = %+v", e)
 	}
-	if l := s.Value().Level; l.Count != 2 || !l.Since.Equal(t0.Add(21*time.Second)) {
+	put(72*time.Second, false)
+	if e := s.Value().Edges; len(e) != 0 {
+		t.Fatalf("edges after 72s = %+v", e)
+	}
+	if l := s.Value().Level; l.Count != 3 || !l.Since.Equal(t0.Add(21*time.Second)) {
 		t.Fatalf("same state must keep Since: %+v", l)
+	}
+}
+
+// Edges 는 쓰기 상태가 이어진 구간마다 마지막 표본만 남긴다. 구간이 창 밖에서 시작했어도 마지막 표본이 창 안에
+// 남아, 그 뒤의 쓰기 가능 → 읽기 전용 변화의 직전 상태가 보인다.
+func TestProbeEdgesKeepWriteStateChanges(t *testing.T) {
+	s := &ProbeSlot{}
+	put := func(at time.Duration, reachable, readOnly bool) {
+		s.Put(observation.ProbeResult{ObservedAt: t0.Add(at), Reachable: reachable, ReadOnly: readOnly})
+	}
+	for at := time.Duration(0); at <= 70*time.Second; at += 100 * time.Millisecond {
+		put(at, true, false)
+	}
+	put(70*time.Second+500*time.Millisecond, false, false) // 응답 없음은 쓰기 상태를 말하지 않는다
+	put(71*time.Second, true, true)
+	put(72*time.Second, true, true)
+	put(73*time.Second, true, true)
+
+	e := s.Value().Edges
+	for i, r := range e {
+		t.Logf("edge %d at=%s readOnly=%v", i, r.ObservedAt.Sub(t0), r.ReadOnly)
+	}
+	want := []struct {
+		at       time.Duration
+		readOnly bool
+	}{{70 * time.Second, false}, {73 * time.Second, true}}
+	if len(e) != len(want) {
+		t.Fatalf("edges = %d, want %d", len(e), len(want))
+	}
+	for i, w := range want {
+		if !e[i].ObservedAt.Equal(t0.Add(w.at)) || e[i].ReadOnly != w.readOnly || !e[i].Reachable {
+			t.Fatalf("edge %d = %+v, want at=%s readOnly=%v", i, e[i], w.at, w.readOnly)
+		}
+	}
+	if again := s.Value().Edges; len(again) != len(e) {
+		t.Fatal("reading must not shrink Edges")
 	}
 }
 

@@ -2,11 +2,14 @@ package pg
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/url"
 	"strconv"
+	"sync/atomic"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // PgxDialer 는 DialTarget 으로 단일 *pgx.Conn 을 연다. pool 이 아니다 — 연결 수명은 link 가 소유한다.
@@ -28,11 +31,30 @@ func (PgxDialer) Dial(ctx context.Context, t DialTarget) (Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	var established atomic.Bool
+	cfg.DialFunc = noDialAfter(&established, cfg.DialFunc)
 	c, err := pgx.ConnectConfig(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
+	established.Store(true)
 	return pgxConn{c}, nil
+}
+
+// errCancelDial 은 연결이 선 뒤의 dial 을 거절한 오류다.
+var errCancelDial = errors.New("observation connection never opens a cancel request connection")
+
+// noDialAfter 는 established 가 선 뒤의 dial 을 거절한다. 연결이 선 뒤 pgconn 이 dial 하는 것은 마감·취소로 끊긴
+// 질의의 CancelRequest 뿐이다(asyncClose). 관측 질의는 짧은 읽기 전용이라 서버 쪽 취소를 포기해도 되고, 연결은
+// 어차피 닫힌다. 거절하지 않으면 끊긴 질의마다 TLS 연결이 하나 더 열리고 그 goroutine 이 최대 15초 남는다.
+// 연결을 세우는 동안의 dial(sslmode 의 TLS 대체 시도 등)은 막지 않는다.
+func noDialAfter(established *atomic.Bool, dial pgconn.DialFunc) pgconn.DialFunc {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if established.Load() {
+			return nil, errCancelDial
+		}
+		return dial(ctx, network, addr)
+	}
 }
 
 type pgxConn struct{ c *pgx.Conn }

@@ -8,14 +8,14 @@ import (
 // Put 은 완료된 회차를 반영한다. 실패 회차는 LatestAttempt 만 바꾸고 Current·Start·Missing 을 지킨다.
 // 시각은 결과의 ObservedAt 을 그대로 쓴다. cache 는 시계를 보지 않는다.
 func (s *DiscoverySlot) Put(round pg.DiscoveryRound) {
-	d := s.Value()
+	d := s.load()
 	d.LatestAttempt = round.Attempt
 	if round.Success == nil {
 		s.v.Store(&d)
 		return
 	}
 	s.gen++
-	// Value 가 이미 깊은 사본이고 round 는 worker 가 넘긴 뒤 다시 만지지 않으므로 그대로 담는다.
+	// round 는 worker 가 넘긴 뒤 다시 만지지 않고, 저장한 generation 도 고치지 않으므로 그대로 담는다.
 	next := &observation.Generation{
 		Number:     s.gen,
 		Topology:   round.Success.Topology,
@@ -27,7 +27,7 @@ func (s *DiscoverySlot) Put(round pg.DiscoveryRound) {
 	d.Missing = accumulateMissing(d.Missing, d.Current, next)
 	d.Current = next
 	if d.Start == nil && complete(next) {
-		d.Start = next.Clone()
+		d.Start = next // 같은 불변 값을 가리킨다. 밖으로 나갈 때 Value 가 따로 복사한다
 	}
 	s.v.Store(&d)
 }

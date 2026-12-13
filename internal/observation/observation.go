@@ -186,7 +186,9 @@ type Probe struct {
 	// Last 는 마지막 완료 결과다. 완료된 적이 없으면 nil.
 	Last  *ProbeResult
 	Level Level
-	// Edges 는 최근 EdgeWindow 안에 완료된 결과를 시간순으로 둔 것이다.
+	// Edges 는 최근 EdgeWindow 안의 응답한 결과 중 쓰기 상태(ReadOnly·InRecovery)가 이어진 구간마다 마지막
+	// 결과를 시간순으로 둔 것이다. 이웃한 두 결과의 쓰기 상태가 다르면 그 사이에 바뀐 것이다.
+	// 연속 횟수는 Level 이 센다.
 	Edges []ProbeResult
 }
 

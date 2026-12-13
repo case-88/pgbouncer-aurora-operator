@@ -145,10 +145,61 @@ func TestLinkBackoff(t *testing.T) {
 		t.Fatalf("expire: err=%v same=%v oldClosed=%v dials=%d", err, c2 == c, c.(*fakeConn).IsClosed(), d.count("h"))
 	}
 
-	if got := backoff(40, deps); got != deps.Lifetime {
+	if got := backoff(40, deps.Lifetime, deps.Rand); got != deps.Lifetime {
 		t.Fatalf("backoff(40) = %s, want cap %s", got, deps.Lifetime)
 	}
-	t.Logf("backoff cap=%s", backoff(40, deps))
+	t.Logf("backoff cap=%s", backoff(40, deps.Lifetime, deps.Rand))
+}
+
+// discovery link 의 재연결 대기는 30초에서 멈춘다. monitor link 는 Lifetime 까지 늘어난다.
+func TestDiscoveryBackoffLimit(t *testing.T) {
+	clock := clocktest.New(t0)
+	d := &fakeDialer{dial: func(context.Context, DialTarget) (Conn, error) { return nil, errors.New("refused") }}
+	deps := testDeps(clock, d)
+	disc := NewDiscoveryWorker(discoverySpec(observation.ModeNormal), "postgres", "require", observation.Credentials{}, deps, &discoverySink{})
+	mon := NewMonitorWorker(Subscription{ExpectedIdentity: "pg-0", Target: DialTarget{Host: "pg-0.x"}, Every: time.Second}, deps, newProbeSink())
+	waits := func(l *link) time.Duration {
+		var last time.Duration
+		for i := 0; i < 20; i++ {
+			if w := l.nextTry.Sub(clock.Now()); w > 0 {
+				clock.Advance(w)
+			}
+			_, _ = l.ensure(context.Background(), deps)
+			last = l.nextTry.Sub(clock.Now())
+		}
+		return last
+	}
+	dw, mw := waits(&disc.writer), waits(&mon.link)
+	t.Logf("after 20 failures: discovery wait=%s monitor wait=%s", dw, mw)
+	if dw != discoveryMaxWait || mw != deps.Lifetime {
+		t.Fatalf("discovery wait=%s (want %s), monitor wait=%s (want %s)", dw, discoveryMaxWait, mw, deps.Lifetime)
+	}
+}
+
+// 우리가 취소한 Dial 은 대상의 실패가 아니다. 다음 ensure 가 backoff 없이 다시 연다. 마감은 실패로 센다.
+func TestCanceledDialIsNotAFailure(t *testing.T) {
+	clock := clocktest.New(t0)
+	d := &fakeDialer{dial: func(ctx context.Context, _ DialTarget) (Conn, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+	deps := testDeps(clock, d)
+	l := link{target: DialTarget{Host: "h"}}
+	for i := 0; i < 3; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, _ = l.ensure(ctx, deps)
+	}
+	if l.fails != 0 || !l.nextTry.IsZero() {
+		t.Fatalf("canceled dials counted: fails=%d nextTry=%s", l.fails, l.nextTry)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+	defer cancel()
+	_, _ = l.ensure(ctx, deps)
+	t.Logf("after 3 canceled dials and 1 deadline: fails=%d dials=%d", l.fails, d.count("h"))
+	if l.fails != 1 {
+		t.Fatalf("a deadline must count: fails=%d", l.fails)
+	}
 }
 
 func TestRunnerStop(t *testing.T) {
@@ -434,6 +485,73 @@ func TestCanceledRoundIsNotPut(t *testing.T) {
 	w.round(ctx)
 	if begins, res := sink.snapshot(); len(begins) != 1 || len(res) != 0 {
 		t.Fatalf("canceled round: begins=%d results=%d", len(begins), len(res))
+	}
+}
+
+// ctxResolver 는 net.Resolver 처럼 끝난 ctx 에서는 답하지 않는다.
+type ctxResolver map[string][]string
+
+func (f ctxResolver) LookupHost(ctx context.Context, h string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return f[h], nil
+}
+
+// Blue/Green 회차에서 reader 질의가 매달려도 writer 가 답했으면 같은 회차 DNS 가 IP 를 채우고, 회차는 마감까지
+// 붙들리지 않는다. 끊긴 reader 질의는 Dial 실패로 세지 않는다.
+func TestDiscoveryBlueGreenHungReaderKeepsDNS(t *testing.T) {
+	clock := clocktest.New(t0)
+	entered := make(chan struct{}, 1)
+	hung := blockingConn(entered)
+	d := &fakeDialer{dial: func(_ context.Context, tg DialTarget) (Conn, error) {
+		if tg.Host == "cluster" {
+			return &fakeConn{query: func(context.Context, string) (Rows, error) {
+				<-entered // reader 질의가 매달린 뒤에 답한다
+				return &fakeRows{rows: [][]any{row("pg-0", "writer")}}, nil
+			}}, nil
+		}
+		return hung, nil
+	}}
+	deps := testDeps(clock, d)
+	deps.Timeout = 300 * time.Millisecond
+	deps.Resolver = ctxResolver{"pg-0." + testDomain: {"10.0.0.2"}}
+	sink := &discoverySink{}
+	w := NewDiscoveryWorker(discoverySpec(observation.ModeBlueGreen), "postgres", "require", observation.Credentials{}, deps, sink)
+
+	began := time.Now()
+	w.round(context.Background())
+	took := time.Since(began)
+	r := sink.rounds[0]
+	ip := r.Success.MemberIPs["pg-0."+testDomain]
+	t.Logf("took=%s from=%s ip=%q err=%q readerClosed=%v readerFails=%d", took, r.Success.From, ip.Address, ip.Err, hung.IsClosed(), w.reader.fails)
+	if r.Success.From != observation.SideWriter || ip.Address != "10.0.0.2" || ip.Err != "" {
+		t.Fatalf("hung reader must not starve DNS: %+v", r.Success.MemberIPs)
+	}
+	if took >= deps.Timeout-deps.Timeout/dnsShare || !hung.IsClosed() || w.reader.fails != 0 {
+		t.Fatalf("round must cut the reader query: took=%s closed=%v fails=%d", took, hung.IsClosed(), w.reader.fails)
+	}
+}
+
+// Blue/Green 회차에서 writer 질의가 SQL 마감까지 매달려도, reader 결과로 성공한 회차의 DNS 에는 마감이 남는다.
+func TestDiscoveryBlueGreenHungWriterKeepsDNS(t *testing.T) {
+	clock := clocktest.New(t0)
+	d := &fakeDialer{dial: func(_ context.Context, tg DialTarget) (Conn, error) {
+		if tg.Host == "cluster" {
+			return blockingConn(nil), nil
+		}
+		return replicaRows(row("pg-0", "writer")), nil
+	}}
+	deps := testDeps(clock, d)
+	deps.Timeout = 300 * time.Millisecond
+	deps.Resolver = ctxResolver{"pg-0." + testDomain: {"10.0.0.2"}}
+	sink := &discoverySink{}
+	NewDiscoveryWorker(discoverySpec(observation.ModeBlueGreen), "postgres", "require", observation.Credentials{}, deps, sink).round(context.Background())
+	r := sink.rounds[0]
+	ip := r.Success.MemberIPs["pg-0."+testDomain]
+	t.Logf("from=%s ip=%q err=%q attemptErr=%q", r.Success.From, ip.Address, ip.Err, r.Attempt.Err)
+	if r.Success.From != observation.SideReader || ip.Address != "10.0.0.2" || ip.Err != "" || r.Attempt.Err != "" {
+		t.Fatalf("hung writer must not starve DNS: %+v", r)
 	}
 }
 

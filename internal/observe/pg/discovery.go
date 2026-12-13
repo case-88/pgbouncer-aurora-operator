@@ -24,6 +24,14 @@ WHERE ( last_update_timestamp >= NOW() - INTERVAL '5 minutes'
 // errNoRow 는 한 행을 기대한 쿼리가 행 없이 끝났다는 뜻이다.
 var errNoRow = errors.New("query returned no row")
 
+// discoveryMaxWait 는 discovery link 의 재연결 backoff 상한이다. monitor·metadata 는 Lifetime 그대로다.
+// discovery 는 writer 권위의 유일한 SQL 출처라, 긴 장애 뒤 복구를 수 분씩 늦게 알면 그 공백이 곧 게시 공백이다.
+const discoveryMaxWait = 30 * time.Second
+
+// dnsShare 는 Blue/Green 회차에서 SQL 이 쓰지 못하게 남겨 두는 회차 마감의 몫이다(Timeout/dnsShare).
+// SQL 이 마감까지 매달려도 같은 회차 DNS 가 쓸 시간이 남는다.
+const dnsShare = 3
+
 // DiscoverySuccess 는 답을 얻은 회차의 내용이다.
 type DiscoverySuccess struct {
 	Topology  observation.Topology
@@ -60,8 +68,8 @@ func NewDiscoveryWorker(spec observation.DiscoverySpec, database, sslMode string
 	}
 	return &DiscoveryWorker{
 		spec:   spec,
-		writer: link{target: target(spec.Writer)},
-		reader: link{target: target(spec.Reader)},
+		writer: link{target: target(spec.Writer), maxWait: discoveryMaxWait},
+		reader: link{target: target(spec.Reader), maxWait: discoveryMaxWait},
 		deps:   deps,
 		sink:   sink,
 	}
@@ -89,13 +97,28 @@ func (w *DiscoveryWorker) round(ctx context.Context) {
 	w.sink.Begin(startedAt)
 	rctx, cancel := context.WithTimeout(ctx, w.deps.Timeout)
 	defer cancel()
+	bluegreen := w.spec.Mode == observation.ModeBlueGreen
 
-	var wr, rr sideResult
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() { defer wg.Done(); wr = w.query(rctx, &w.writer) }()
-	go func() { defer wg.Done(); rr = w.query(rctx, &w.reader) }()
-	wg.Wait()
+	// Blue/Green 회차의 SQL 은 회차 마감에서 DNS 몫을 뺀 시각까지만 쓴다.
+	sqlCtx := rctx
+	if bluegreen {
+		var sqlCancel context.CancelFunc
+		sqlCtx, sqlCancel = context.WithTimeout(rctx, w.deps.Timeout-w.deps.Timeout/dnsShare)
+		defer sqlCancel()
+	}
+	readerCtx, cutReader := context.WithCancel(sqlCtx)
+	defer cutReader()
+	wch, rch := make(chan sideResult, 1), make(chan sideResult, 1)
+	go func() { wch <- w.query(sqlCtx, &w.writer) }()
+	go func() { rch <- w.query(readerCtx, &w.reader) }()
+
+	// writer 가 답한 Blue/Green 회차는 reader 를 기다리지 않고 DNS 로 넘어간다. 그 결과는 쓰지 않기 때문이다.
+	wr := <-wch
+	var rr sideResult
+	readerPending := bluegreen && wr.err == nil
+	if !readerPending {
+		rr = <-rch
+	}
 
 	round := DiscoveryRound{Attempt: observation.Attempt{StartedAt: startedAt}}
 	var rows []observation.ReplicaRow
@@ -115,6 +138,11 @@ func (w *DiscoveryWorker) round(ctx context.Context) {
 			s.MemberIPs = resolveSameRound(rctx, w.deps, s.Topology.Endpoints)
 		}
 		round.Success = s
+	}
+	if readerPending {
+		// DNS 가 끝날 때까지 답하지 못한 reader 질의는 끊는다. 회차를 그 질의의 마감까지 붙들지 않는다.
+		cutReader()
+		<-rch
 	}
 	if ctx.Err() != nil {
 		return // 우리가 멈춘 회차다. 반쯤 채운 generation 을 게시하지 않는다

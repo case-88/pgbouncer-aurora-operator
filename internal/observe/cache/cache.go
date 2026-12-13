@@ -41,12 +41,7 @@ func (c *Cache) EnsureDiscovery(cr observation.CRKey, lane observation.Lane, dep
 		return s
 	}
 	s := &DiscoverySlot{}
-	d := observation.Discovery{Lane: lane, DeploymentIdentifier: deploymentIdentifier}
-	if start != nil {
-		d.Start = start.Clone()
-		d.Start.Source = observation.GenerationCached
-		s.gen = start.Number
-	}
+	d := observation.Discovery{Lane: lane, DeploymentIdentifier: deploymentIdentifier, Start: s.seedStart(start)}
 	s.v.Store(&d)
 	lanes[lane] = s
 	return s

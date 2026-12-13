@@ -8,11 +8,16 @@ import (
 )
 
 // sameLaneTarget 은 slot 을 이어 써도 되는지다. Mode·Every 와 되살린 StartGeneration 은 비교하지 않는다.
+// 배포 ID 는 "" 와 실제 ID 사이에서만 바뀌었으면 같은 lane 으로 본다 — 평상시↔준비 전환은 같은 cluster 를 계속
+// 보는 것이고, 평상시 slot 에는 다른 배포의 기준(Start)이 없다. 실제 ID 끼리 바뀌면 다른 배포라 이어 붙이지 않는다.
 func sameLaneTarget(l *laneWorker, spec observation.DiscoverySpec, cred observation.Credentials, db, tl string) bool {
 	a, b := l.spec, spec
 	a.Every, b.Every = 0, 0
 	a.Mode, b.Mode = "", ""
 	a.StartGeneration, b.StartGeneration = nil, nil
+	if a.DeploymentIdentifier == "" || b.DeploymentIdentifier == "" {
+		a.DeploymentIdentifier, b.DeploymentIdentifier = "", ""
+	}
 	return a == b && l.cred == cred && l.db == db && l.tl == tl
 }
 
@@ -38,12 +43,18 @@ func (c *Coordinator) syncDiscovery(ctx context.Context) {
 	}
 	for lane, spec := range want {
 		if cur := c.discovery[lane]; cur != nil {
-			if cur.spec.Every != spec.Every || cur.spec.Mode != spec.Mode {
-				// Mode·Every 만 바뀌었다. worker 만 다시 띄우고 Start 와 부재 누적이 든 slot 은 지킨다.
-				cur.runner.Stop()
-				cur.spec.Every, cur.spec.Mode = spec.Every, spec.Mode
-				cur.runner = c.startDiscovery(ctx, cur)
+			rebase := cur.spec.DeploymentIdentifier != spec.DeploymentIdentifier
+			if !rebase && cur.spec.Every == spec.Every && cur.spec.Mode == spec.Mode {
+				continue
 			}
+			// Mode·Every 나 배포 ID 의 붙고 떨어짐만 바뀌었다. worker 만 다시 띄우고 Current 와 부재 누적이 든 slot 은
+			// 지킨다. 배포 ID 가 바뀌면 멈춘 사이에 Start 를 plan 의 기준으로 바꾼다(평상시로 돌아가면 nil).
+			cur.runner.Stop()
+			if rebase {
+				cur.slot.Rebase(spec.DeploymentIdentifier, spec.StartGeneration)
+			}
+			cur.spec = spec
+			cur.runner = c.startDiscovery(ctx, cur)
 			continue
 		}
 		l := &laneWorker{spec: spec, cred: p.Credentials, db: p.Database, tl: p.SSLMode}
