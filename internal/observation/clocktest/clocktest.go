@@ -88,3 +88,17 @@ func (t *fakeTimer) Stop() bool {
 	t.stopped = true
 	return true
 }
+
+// Pending 은 아직 발화하지도 멈추지도 않은 타이머 수다. worker 가 다음 대기를 걸었는지
+// 확인한 뒤 Advance 해야 테스트가 회차를 놓치지 않는다.
+func (c *FakeClock) Pending() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, t := range c.timers {
+		if !t.stopped && !t.fired {
+			n++
+		}
+	}
+	return n
+}
